@@ -1,0 +1,2079 @@
+This file is a merged representation of a subset of the codebase, containing specifically included files, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of a subset of the repository's contents that is considered the most important context.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Only files matching these patterns are included: tvb_framework/tvb/config/**
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+tvb_framework/
+  tvb/
+    config/
+      init/
+        alembic/
+          versions/
+            __init__.py
+            32d4bf9f8cab_update_db_002.py
+            32d4bf9f8def_update_db_003.py
+            32d4bf9f8ghj_update_db_004.py
+            ec2859bb9114_update_db_001.py
+          env.py
+        __init__.py
+        datatypes_registry.py
+        initializer.py
+        introspector_registry.py
+        model_manager.py
+      logger/
+        __init__.py
+        cluster_handler.py
+        dev_logger_config.conf
+        elasticsearch_handler.py
+        logger_config.conf
+      __init__.py
+      algorithm_categories.py
+      profile_settings.py
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="tvb_framework/tvb/config/init/alembic/versions/__init__.py">
+
+</file>
+
+<file path="tvb_framework/tvb/config/init/alembic/versions/32d4bf9f8cab_update_db_002.py">
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Framework Package. This package holds all Data Management, and
+# Web-UI helpful to run brain-simulations. To use it, you also need to download
+# TheVirtualBrain-Scientific Package (for simulators). See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""
+Revision ID: 32d4bf9f8cab
+Create Date: 2021-06-03
+
+"""
+
+from alembic import op
+from sqlalchemy.engine.reflection import Inspector
+from sqlalchemy import Column, Boolean
+from tvb.core.neotraits.db import Base
+from tvb.basic.logger.builder import get_logger
+
+# revision identifiers, used by Alembic.
+revision = '32d4bf9f8cab'
+down_revision = 'ec2859bb9114'
+conn = op.get_bind()
+LOGGER = get_logger(__name__)
+
+
+def upgrade():
+    # Get tables
+    inspector = Inspector.from_engine(conn)
+    table_names = inspector.get_table_names()
+    tables = Base.metadata.tables
+
+    if 'DataTypeMatrix' in table_names:
+        new_column_1 = Column('has_valid_time_series', Boolean, default=True)
+        op.add_column('DataTypeMatrix', new_column_1)
+        datatype_matrix_table = tables['DataTypeMatrix']
+        conn.execute(datatype_matrix_table.update().values({"has_valid_time_series": True}))
+
+    new_column_2 = Column('queue_full', Boolean, default=False)
+    op.add_column('OPERATIONS', new_column_2)
+
+    operations_table = tables['OPERATIONS']
+    conn.execute(operations_table.update().values({"queue_full": False}))
+    conn.execute('COMMIT')
+
+
+def downgrade():
+    """
+    Downgrade currently not supported
+    """
+    pass
+</file>
+
+<file path="tvb_framework/tvb/config/init/alembic/versions/32d4bf9f8def_update_db_003.py">
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Framework Package. This package holds all Data Management, and
+# Web-UI helpful to run brain-simulations. To use it, you also need to download
+# TheVirtualBrain-Scientific Package (for simulators). See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""
+Revision ID: 32d4bf9f8def
+Create Date: 2022-11-04
+
+"""
+from alembic import op
+from sqlalchemy import Column, Boolean, Integer, String
+from tvb.core.neotraits.db import Base
+
+# revision identifiers, used by Alembic.
+revision = '32d4bf9f8def'
+down_revision = '32d4bf9f8cab'
+
+conn = op.get_bind()
+
+
+def upgrade():
+    # Get tables
+    tables = Base.metadata.tables
+
+    new_column_1 = Column('disable_imports', Boolean, default=False)
+    op.add_column('PROJECTS', new_column_1)
+    new_column_2 = Column('max_operation_size', Integer, default=None)
+    op.add_column('PROJECTS', new_column_2)
+
+    existent_column = Column('name', String)
+
+    projects_table = tables['PROJECTS']
+    conn.execute(projects_table.update().values({"disable_imports": False}))
+    conn.execute(projects_table.update().values({"disable_imports": True, "max_operation_size": 1500}).where(
+        existent_column == 'Default_Project'))
+
+    conn.execute('COMMIT')
+
+
+def downgrade():
+    """
+    Downgrade currently not supported
+    """
+    pass
+</file>
+
+<file path="tvb_framework/tvb/config/init/alembic/versions/32d4bf9f8ghj_update_db_004.py">
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Framework Package. This package holds all Data Management, and
+# Web-UI helpful to run brain-simulations. To use it, you also need to download
+# TheVirtualBrain-Scientific Package (for simulators). See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""
+Revision ID: 32d4bf9f8ghj
+Create Date: 2024-03-28
+
+"""
+from alembic import op
+from sqlalchemy import Column, String
+
+# revision identifiers, used by Alembic.
+revision = '32d4bf9f8ghj'
+down_revision = '32d4bf9f8def'
+
+
+def upgrade():
+    """
+    Add new column for cloud distributions
+    """
+    new_column_1 = Column('host_ip', String, default="")
+    op.add_column('OPERATION_PROCESS_IDENTIFIERS', new_column_1)
+
+
+def downgrade():
+    """
+    Downgrade currently not supported
+    """
+    pass
+</file>
+
+<file path="tvb_framework/tvb/config/init/alembic/versions/ec2859bb9114_update_db_001.py">
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Framework Package. This package holds all Data Management, and
+# Web-UI helpful to run brain-simulations. To use it, you also need to download
+# TheVirtualBrain-Scientific Package (for simulators). See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""
+Revision ID: ec2859bb9114
+Create Date: 2021-01-29
+"""
+
+from alembic import op
+from sqlalchemy.engine.reflection import Inspector
+from sqlalchemy import Column, String, Integer
+import uuid
+import json
+from sqlalchemy.sql.schema import UniqueConstraint
+from tvb.basic.profile import TvbProfile
+from tvb.core.neotraits.db import Base
+from tvb.basic.logger.builder import get_logger
+
+# revision identifiers, used by Alembic.
+revision = 'ec2859bb9114'
+down_revision = None
+conn = op.get_bind()
+LOGGER = get_logger(__name__)
+
+
+def _migrate_range_params(ranges):
+    new_ranges = []
+    for range in ranges:
+        list_range = eval(range)
+
+        if list_range is None:
+            new_ranges.append('None')
+            continue
+
+        # in the range param name if the range param is not a gid param then
+        # all the characters between the first and last underscore (including them)
+        # must be deleted and replaced with a dot
+
+        param_name = list_range[0]
+        param_range = list_range[1]
+        if '_' in param_name:
+            if param_name.count('_') > 1:
+                first_us = param_name.index('_')
+                last_us = param_name.rfind('_')
+                string_to_be_replaced = param_name[first_us:last_us + 1]
+                param_name = param_name.replace(string_to_be_replaced, '.')
+
+            param_name = "\"" + param_name + "\""
+
+            # in the old version the range was a list of all values that the param had, but in the new one we
+            # need only the minimum, maximum and step value
+            range_dict = dict()
+            range_dict['\"lo\"'] = param_range[0]
+            range_dict['\"hi\"'] = param_range[-1]
+            range_dict['\"step\"'] = param_range[1] - param_range[0]
+            new_ranges.append([param_name, range_dict])
+        else:
+            # We have a gid param
+            new_ranges.append(['\"' + param_name + '\"', 'null'])
+    return new_ranges
+
+
+def _update_range_parameters(burst_config_table, operation_groups_table, range1, range2, op_group_id):
+
+    conn.execute(burst_config_table.update().
+                 where(burst_config_table.c.fk_operation_group == op_group_id).
+                 values({'range1': range1}))
+
+    conn.execute(operation_groups_table.update().
+                 where(operation_groups_table.c.id == op_group_id).
+                 values({'range1': range1}))
+
+    if range2 != 'None':
+        conn.execute(burst_config_table.update().
+                     where(burst_config_table.c.fk_operation_group == op_group_id).
+                     values({'range2': range2}))
+
+        conn.execute(operation_groups_table.update().
+                     where(operation_groups_table.c.id == op_group_id).
+                     values({'range2': range2}))
+
+
+def upgrade():
+    # Define columns that need to be added/deleted
+    user_columns = [Column('gid', String),
+                    Column('display_name', String)]
+    burst_columns = [Column('range1', String), Column('range2', String), Column('fk_simulation', Integer),
+                     Column('fk_operation_group', Integer), Column('fk_metric_operation_group', Integer)]
+    op_column = Column('view_model_disk_size', Integer)
+
+    # Get tables
+    inspector = Inspector.from_engine(conn)
+    table_names = inspector.get_table_names()
+    tables = Base.metadata.tables
+
+    try:
+        op.rename_table('BURST_CONFIGURATIONS', 'BurstConfiguration')
+
+        # Dropping tables which don't exist in the new version
+        op.drop_table('MAPPED_LOOK_UP_TABLE_DATA')
+        op.drop_table('MAPPED_DATATYPE_MEASURE_DATA')
+        op.drop_table('MAPPED_SPATIAL_PATTERN_VOLUME_DATA')
+        op.drop_table('MAPPED_SIMULATION_STATE_DATA')
+        op.drop_table('WORKFLOW_STEPS')
+        op.drop_table('WORKFLOW_VIEW_STEPS')
+
+        # Dropping tables which will be repopulated from the H5 files
+        op.drop_table('MAPPED_COHERENCE_SPECTRUM_DATA')
+        op.drop_table('MAPPED_COMPLEX_COHERENCE_SPECTRUM_DATA')
+        op.drop_table('MAPPED_CONNECTIVITY_ANNOTATIONS_DATA')
+        op.drop_table('MAPPED_CONNECTIVITY_MEASURE_DATA')
+        op.drop_table('MAPPED_CONNECTIVITY_DATA')
+        op.drop_table('MAPPED_CORRELATION_COEFFICIENTS_DATA')
+        op.drop_table('MAPPED_COVARIANCE_DATA')
+        op.drop_table('MAPPED_CROSS_CORRELATION_DATA')
+        op.drop_table('MAPPED_FCD_DATA')
+        op.drop_table('MAPPED_FOURIER_SPECTRUM_DATA')
+        op.drop_table('MAPPED_INDEPENDENT_COMPONENTS_DATA')
+        op.drop_table('MAPPED_LOCAL_CONNECTIVITY_DATA')
+        op.drop_table('MAPPED_PRINCIPAL_COMPONENTS_DATA')
+        op.drop_table('MAPPED_PROJECTION_MATRIX_DATA')
+        op.drop_table('MAPPED_REGION_MAPPING_DATA')
+        op.drop_table('MAPPED_REGION_VOLUME_MAPPING_DATA')
+        op.drop_table('MAPPED_TIME_SERIES_REGION_DATA')
+        op.drop_table('MAPPED_TIME_SERIES_EEG_DATA')
+        op.drop_table('MAPPED_TIME_SERIES_MEG_DATA')
+        op.drop_table('MAPPED_TIME_SERIES_SEEG_DATA')
+        op.drop_table('MAPPED_TIME_SERIES_SURFACE_DATA')
+        op.drop_table('MAPPED_TIME_SERIES_VOLUME_DATA')
+        op.drop_table('MAPPED_TIME_SERIES_DATA')
+        op.drop_table('MAPPED_SENSORS_DATA')
+        op.drop_table('MAPPED_TRACTS_DATA')
+        op.drop_table('MAPPED_STIMULI_REGION_DATA')
+        op.drop_table('MAPPED_STIMULI_SURFACE_DATA')
+        op.drop_table('MAPPED_STRUCTURAL_MRI_DATA')
+        op.drop_table('MAPPED_SURFACE_DATA')
+        op.drop_table('MAPPED_VALUE_WRAPPER_DATA')
+        op.drop_table('MAPPED_VOLUME_DATA')
+        op.drop_table('MAPPED_WAVELET_COEFFICIENTS_DATA')
+        op.drop_table('DATA_TYPES_GROUPS')
+        op.drop_table('MAPPED_ARRAY_DATA')
+        op.drop_table('MAPPED_SPATIO_TEMPORAL_PATTERN_DATA')
+        op.drop_table('MAPPED_SPATIAL_PATTERN_DATA')
+        op.drop_table('WORKFLOWS')
+
+        # Delete migrate_version if exists
+        if 'migrate_version' in table_names:
+            op.drop_table('migrate_version')
+    except Exception as excep:
+        LOGGER.exception(excep)
+
+    # Migrating USERS table
+    if TvbProfile.current.db.SELECTED_DB == 'postgres':
+        op.add_column('USERS', user_columns[0])
+        op.add_column('USERS', user_columns[1])
+        op.create_unique_constraint('USERS_gid_key', 'USERS', ['gid'])
+    else:
+        with op.batch_alter_table('USERS', table_args=(UniqueConstraint('gid'),)) as batch_op:
+            batch_op.add_column(user_columns[0])
+            batch_op.add_column(user_columns[1])
+
+    users_table = tables['USERS']
+    user_ids = conn.execute("""SELECT U.id FROM "USERS" U""").fetchall()
+    for id in user_ids:
+        conn.execute(users_table.update().where(users_table.c.id == id[0]).
+                     values({"gid": uuid.uuid4().hex, "display_name": users_table.c.username}))
+    conn.execute('COMMIT')
+
+    # Migrating BurstConfiguration table
+    burst_config_table = tables['BurstConfiguration']
+    for column in burst_columns:
+        op.add_column('BurstConfiguration', column)
+
+    try:
+        op.alter_column('BurstConfiguration', '_dynamic_ids', new_column_name='dynamic_ids')
+        op.alter_column('BurstConfiguration', '_simulator_configuration', new_column_name='simulator_gid')
+        conn.execute(burst_config_table.delete().where(burst_config_table.c.status == 'error'))
+
+        ranges = conn.execute("""SELECT OG.id, OG.range1, OG.range2 from "OPERATION_GROUPS" OG """).fetchall()
+
+        ranges_1 = []
+        ranges_2 = []
+
+        for r in ranges:
+            ranges_1.append(str(r[1]))
+            ranges_2.append(str(r[2]))
+
+        new_ranges_1 = _migrate_range_params(ranges_1)
+        new_ranges_2 = _migrate_range_params(ranges_2)
+
+        # Migrating Operation Groups
+        operation_groups_table = tables['OPERATION_GROUPS']
+        operation_groups = conn.execute("""SELECT * FROM "OPERATION_GROUPS" """).fetchall()
+
+        for op_g in operation_groups:
+            operation = conn.execute("""SELECT fk_operation_group, parameters, meta_data FROM "OPERATIONS" O """
+                                     """WHERE O.fk_operation_group = """ + str(op_g[0])).fetchone()
+            burst_id = eval(operation[2])['Burst_Reference']
+
+            # Find if operation refers to an operation group or a metric operation group
+            if 'time_series' in operation[1]:
+                conn.execute(burst_config_table.update().where(burst_config_table.c.id == burst_id).
+                             values({"fk_metric_operation_group": operation[0]}))
+            else:
+                conn.execute(burst_config_table.update().where(burst_config_table.c.id == burst_id).
+                             values({"fk_operation_group": operation[0]}))
+
+        for i in range(len(ranges_1)):
+            range1 = str(new_ranges_1[i]).replace('\'', '')
+            range2 = str(new_ranges_2[i]).replace('\'', '')
+            _update_range_parameters(burst_config_table, operation_groups_table, range1, range2, ranges[i][0])
+
+        conn.execute('COMMIT')
+    except Exception as excep:
+        LOGGER.exception(excep)
+
+    # Finish BurstConfiguration migration by deleting unused column and adding foreign keys
+    with op.batch_alter_table('BurstConfiguration') as batch_op:
+        batch_op.drop_column('workflows_number')
+        batch_op.create_foreign_key('bc_fk_simulation', 'OPERATIONS', ['fk_simulation'], ['id'])
+        batch_op.create_foreign_key('bc_fk_operation_group', 'OPERATION_GROUPS', ['fk_operation_group'], ['id'])
+        batch_op.create_foreign_key('bc_metric_operation_group', 'OPERATION_GROUPS',
+                                    ['fk_metric_operation_group'],['id'])
+    conn.execute('COMMIT')
+
+    # MIGRATING Operations
+    op_table = tables['OPERATIONS']
+    try:
+        burst_ref_metadata = conn.execute("""SELECT id, meta_data FROM "OPERATIONS" """
+                                          """WHERE meta_data like '%%Burst_Reference%%' """).fetchall()
+        op.alter_column('OPERATIONS', 'parameters', new_column_name='view_model_gid')
+
+        for metadata in burst_ref_metadata:
+            metadata_dict = eval(str(metadata[1]))
+            conn.execute(op_table.update().where(op_table.c.id == metadata[0]).
+                         values({'view_model_gid': json.dumps(metadata_dict['Burst_Reference'])}))
+
+        op.rename_table('BurstConfiguration', 'BURST_CONFIGURATION')
+        conn.execute('COMMIT')
+    except Exception as excep:
+        LOGGER.exception(excep)
+
+    with op.batch_alter_table('OPERATIONS') as batch_op:
+        batch_op.add_column(op_column)
+        batch_op.drop_column('meta_data')
+    conn.execute('COMMIT')
+
+    try:
+        op.drop_table('ALGORITHMS')
+        op.drop_table('ALGORITHM_CATEGORIES')
+        op.drop_table('DATA_TYPES')
+    except Exception as excep:
+        try:
+            conn.execute("""DROP TABLE if exists "ALGORITHMS" cascade; """)
+            conn.execute("""DROP TABLE if exists "ALGORITHM_CATEGORIES" cascade; """)
+            conn.execute("""DROP TABLE if exists "DATA_TYPES" cascade; """)
+        except Exception as excep:
+            LOGGER.exception(excep)
+        LOGGER.exception(excep)
+
+
+def downgrade():
+    """
+    Downgrade currently not supported
+    """
+    pass
+</file>
+
+<file path="tvb_framework/tvb/config/init/alembic/env.py">
+"""
+This file is autogenerated by alembic, and it is needed for database migration.
+"""
+
+from logging.config import fileConfig
+from sqlalchemy import engine_from_config
+from sqlalchemy import pool
+from alembic import context
+
+# this is the Alembic Config object, which provides
+# access to the values within the .ini file in use.
+config = context.config
+
+# Interpret the config file for Python logging.
+# This line sets up loggers basically.
+if config.config_file_name is not None:
+    fileConfig(config.config_file_name)
+
+# add your model's MetaData object here
+# for 'autogenerate' support
+# from myapp import mymodel
+# target_metadata = mymodel.Base.metadata
+from tvb.core.neotraits.db import Base
+target_metadata = Base.metadata
+
+# other values from the config, defined by the needs of env.py,
+# can be acquired:
+# my_important_option = config.get_main_option("my_important_option")
+# ... etc.
+
+
+def run_migrations_offline() -> None:
+    """Run migrations in 'offline' mode.
+
+    This configures the context with just a URL
+    and not an Engine, though an Engine is acceptable
+    here as well.  By skipping the Engine creation
+    we don't even need a DBAPI to be available.
+
+    Calls to context.execute() here emit the given string to the
+    script output.
+
+    """
+    url = config.get_main_option("sqlalchemy.url")
+    context.configure(
+        url=url,
+        target_metadata=target_metadata,
+        literal_binds=True,
+        dialect_opts={"paramstyle": "named"},
+    )
+
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+def run_migrations_online() -> None:
+    """Run migrations in 'online' mode.
+
+    In this scenario we need to create an Engine
+    and associate a connection with the context.
+
+    """
+    connectable = engine_from_config(
+        config.get_section(config.config_ini_section, {}),
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+    )
+
+    with connectable.connect() as connection:
+        context.configure(
+            connection=connection, target_metadata=target_metadata
+        )
+
+        with context.begin_transaction():
+            context.run_migrations()
+
+
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    run_migrations_online()
+</file>
+
+<file path="tvb_framework/tvb/config/init/__init__.py">
+
+</file>
+
+<file path="tvb_framework/tvb/config/init/datatypes_registry.py">
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Framework Package. This package holds all Data Management, and
+# Web-UI helpful to run brain-simulations. To use it, you also need to download
+# TheVirtualBrain-Scientific Package (for simulators). See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+from tvb.core.entities.file.simulator.burst_configuration_h5 import BurstConfigurationH5
+from tvb.core.entities.model.model_burst import BurstConfiguration
+from tvb.datatypes.connectivity import Connectivity
+from tvb.datatypes.fcd import Fcd
+from tvb.datatypes.graph import ConnectivityMeasure, CorrelationCoefficients, Covariance
+from tvb.datatypes.local_connectivity import LocalConnectivity
+from tvb.datatypes.mode_decompositions import PrincipalComponents, IndependentComponents
+from tvb.datatypes.patterns import StimuliRegion, StimuliSurface, SpatioTemporalPattern
+from tvb.datatypes.projections import ProjectionMatrix, make_proj_matrix, ProjectionsTypeEnum
+from tvb.datatypes.region_mapping import RegionVolumeMapping, RegionMapping
+from tvb.datatypes.sensors import Sensors, make_sensors, SensorTypesEnum
+from tvb.datatypes.spectral import CoherenceSpectrum, ComplexCoherenceSpectrum, FourierSpectrum, WaveletCoefficients
+from tvb.datatypes.structural import StructuralMRI
+from tvb.datatypes.surfaces import Surface, make_surface, SurfaceTypesEnum
+from tvb.datatypes.temporal_correlations import CrossCorrelation
+from tvb.datatypes.time_series import TimeSeries, TimeSeriesRegion, TimeSeriesSurface, TimeSeriesVolume
+from tvb.datatypes.time_series import TimeSeriesEEG, TimeSeriesMEG, TimeSeriesSEEG
+from tvb.datatypes.tracts import Tracts
+from tvb.datatypes.volumes import Volume
+from tvb.core.entities.file.simulator.simulation_history_h5 import SimulationHistoryH5, SimulationHistory
+from tvb.adapters.datatypes.h5.annotation_h5 import ConnectivityAnnotationsH5, ConnectivityAnnotations
+from tvb.adapters.datatypes.h5.connectivity_h5 import ConnectivityH5
+from tvb.adapters.datatypes.h5.fcd_h5 import FcdH5
+from tvb.adapters.datatypes.h5.graph_h5 import ConnectivityMeasureH5, CorrelationCoefficientsH5, CovarianceH5
+from tvb.adapters.datatypes.h5.local_connectivity_h5 import LocalConnectivityH5
+from tvb.adapters.datatypes.h5.mapped_value_h5 import ValueWrapperH5, ValueWrapper
+from tvb.core.entities.file.simulator.datatype_measure_h5 import DatatypeMeasureH5, DatatypeMeasure
+from tvb.adapters.datatypes.h5.mode_decompositions_h5 import PrincipalComponentsH5, IndependentComponentsH5
+from tvb.adapters.datatypes.h5.patterns_h5 import StimuliRegionH5, StimuliSurfaceH5
+from tvb.adapters.datatypes.h5.projections_h5 import ProjectionMatrixH5
+from tvb.adapters.datatypes.h5.region_mapping_h5 import RegionMappingH5, RegionVolumeMappingH5
+from tvb.adapters.datatypes.h5.sensors_h5 import SensorsH5
+from tvb.adapters.datatypes.h5.spectral_h5 import CoherenceSpectrumH5, ComplexCoherenceSpectrumH5
+from tvb.adapters.datatypes.h5.spectral_h5 import FourierSpectrumH5, WaveletCoefficientsH5
+from tvb.adapters.datatypes.h5.structural_h5 import StructuralMRIH5
+from tvb.adapters.datatypes.h5.surface_h5 import SurfaceH5
+from tvb.adapters.datatypes.h5.temporal_correlations_h5 import CrossCorrelationH5
+from tvb.adapters.datatypes.h5.time_series_h5 import TimeSeriesH5, TimeSeriesRegionH5, TimeSeriesSurfaceH5
+from tvb.adapters.datatypes.h5.time_series_h5 import TimeSeriesVolumeH5, TimeSeriesEEGH5, TimeSeriesMEGH5
+from tvb.adapters.datatypes.h5.time_series_h5 import TimeSeriesSEEGH5
+from tvb.adapters.datatypes.h5.tracts_h5 import TractsH5
+from tvb.adapters.datatypes.h5.volumes_h5 import VolumeH5
+from tvb.adapters.datatypes.db.annotation import ConnectivityAnnotationsIndex
+from tvb.adapters.datatypes.db.connectivity import ConnectivityIndex
+from tvb.adapters.datatypes.db.fcd import FcdIndex
+from tvb.adapters.datatypes.db.graph import ConnectivityMeasureIndex, CorrelationCoefficientsIndex
+from tvb.adapters.datatypes.db.graph import CovarianceIndex
+from tvb.adapters.datatypes.db.local_connectivity import LocalConnectivityIndex
+from tvb.adapters.datatypes.db.mapped_value import DatatypeMeasureIndex, ValueWrapperIndex
+from tvb.adapters.datatypes.db.mode_decompositions import PrincipalComponentsIndex, IndependentComponentsIndex
+from tvb.adapters.datatypes.db.patterns import StimuliRegionIndex, StimuliSurfaceIndex, SpatioTemporalPatternIndex
+from tvb.adapters.datatypes.db.projections import ProjectionMatrixIndex
+from tvb.adapters.datatypes.db.region_mapping import RegionVolumeMappingIndex, RegionMappingIndex
+from tvb.adapters.datatypes.db.sensors import SensorsIndex
+from tvb.adapters.datatypes.db.simulation_history import SimulationHistoryIndex
+from tvb.adapters.datatypes.db.spectral import CoherenceSpectrumIndex, ComplexCoherenceSpectrumIndex
+from tvb.adapters.datatypes.db.spectral import FourierSpectrumIndex, WaveletCoefficientsIndex
+from tvb.adapters.datatypes.db.structural import StructuralMRIIndex
+from tvb.adapters.datatypes.db.surface import SurfaceIndex
+from tvb.adapters.datatypes.db.temporal_correlations import CrossCorrelationIndex
+from tvb.adapters.datatypes.db.time_series import TimeSeriesIndex, TimeSeriesRegionIndex, TimeSeriesSurfaceIndex
+from tvb.adapters.datatypes.db.time_series import TimeSeriesVolumeIndex, TimeSeriesEEGIndex, TimeSeriesMEGIndex
+from tvb.adapters.datatypes.db.time_series import TimeSeriesSEEGIndex
+from tvb.adapters.datatypes.db.tracts import TractsIndex
+from tvb.adapters.datatypes.db.volume import VolumeIndex
+
+from tvb.core.neocom.h5 import REGISTRY
+
+
+# an alternative approach is to make each h5file declare if it has a corresponding datatype
+# then in a metaclass hook each class creation and populate a map
+def populate_datatypes_registry():
+    REGISTRY.register_datatype(Connectivity, ConnectivityH5, ConnectivityIndex)
+    REGISTRY.register_datatype(None, BurstConfigurationH5, BurstConfiguration)
+    REGISTRY.register_datatype(LocalConnectivity, LocalConnectivityH5, LocalConnectivityIndex)
+    REGISTRY.register_datatype(ProjectionMatrix, ProjectionMatrixH5, ProjectionMatrixIndex, make_proj_matrix,
+                               ProjectionsTypeEnum)
+    REGISTRY.register_datatype(RegionVolumeMapping, RegionVolumeMappingH5, RegionVolumeMappingIndex)
+    REGISTRY.register_datatype(RegionMapping, RegionMappingH5, RegionMappingIndex)
+    REGISTRY.register_datatype(Sensors, SensorsH5, SensorsIndex, make_sensors, SensorTypesEnum)
+    REGISTRY.register_datatype(SimulationHistory, SimulationHistoryH5, SimulationHistoryIndex)
+    REGISTRY.register_datatype(CoherenceSpectrum, CoherenceSpectrumH5, CoherenceSpectrumIndex)
+    REGISTRY.register_datatype(ComplexCoherenceSpectrum, ComplexCoherenceSpectrumH5, ComplexCoherenceSpectrumIndex)
+    REGISTRY.register_datatype(FourierSpectrum, FourierSpectrumH5, FourierSpectrumIndex)
+    REGISTRY.register_datatype(WaveletCoefficients, WaveletCoefficientsH5, WaveletCoefficientsIndex)
+    REGISTRY.register_datatype(StructuralMRI, StructuralMRIH5, StructuralMRIIndex)
+    REGISTRY.register_datatype(Surface, SurfaceH5, SurfaceIndex, make_surface, SurfaceTypesEnum)
+    REGISTRY.register_datatype(CrossCorrelation, CrossCorrelationH5, CrossCorrelationIndex)
+    REGISTRY.register_datatype(TimeSeries, TimeSeriesH5, TimeSeriesIndex)
+    REGISTRY.register_datatype(TimeSeriesRegion, TimeSeriesRegionH5, TimeSeriesRegionIndex)
+    REGISTRY.register_datatype(TimeSeriesSurface, TimeSeriesSurfaceH5, TimeSeriesSurfaceIndex)
+    REGISTRY.register_datatype(TimeSeriesVolume, TimeSeriesVolumeH5, TimeSeriesVolumeIndex)
+    REGISTRY.register_datatype(TimeSeriesEEG, TimeSeriesEEGH5, TimeSeriesEEGIndex)
+    REGISTRY.register_datatype(TimeSeriesMEG, TimeSeriesMEGH5, TimeSeriesMEGIndex)
+    REGISTRY.register_datatype(TimeSeriesSEEG, TimeSeriesSEEGH5, TimeSeriesSEEGIndex)
+    REGISTRY.register_datatype(Tracts, TractsH5, TractsIndex)
+    REGISTRY.register_datatype(Volume, VolumeH5, VolumeIndex)
+    REGISTRY.register_datatype(PrincipalComponents, PrincipalComponentsH5, PrincipalComponentsIndex)
+    REGISTRY.register_datatype(IndependentComponents, IndependentComponentsH5, IndependentComponentsIndex)
+    REGISTRY.register_datatype(ConnectivityMeasure, ConnectivityMeasureH5, ConnectivityMeasureIndex)
+    REGISTRY.register_datatype(CorrelationCoefficients, CorrelationCoefficientsH5, CorrelationCoefficientsIndex)
+    REGISTRY.register_datatype(Covariance, CovarianceH5, CovarianceIndex)
+    REGISTRY.register_datatype(Fcd, FcdH5, FcdIndex)
+    REGISTRY.register_datatype(SpatioTemporalPattern, None, SpatioTemporalPatternIndex)
+    REGISTRY.register_datatype(StimuliRegion, StimuliRegionH5, StimuliRegionIndex)
+    REGISTRY.register_datatype(StimuliSurface, StimuliSurfaceH5, StimuliSurfaceIndex)
+    REGISTRY.register_datatype(DatatypeMeasure, DatatypeMeasureH5, DatatypeMeasureIndex)
+    REGISTRY.register_datatype(ConnectivityAnnotations, ConnectivityAnnotationsH5, ConnectivityAnnotationsIndex)
+    REGISTRY.register_datatype(ValueWrapper, ValueWrapperH5, ValueWrapperIndex)
+</file>
+
+<file path="tvb_framework/tvb/config/init/initializer.py">
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Framework Package. This package holds all Data Management, and 
+# Web-UI helpful to run brain-simulations. To use it, you also need to download
+# TheVirtualBrain-Scientific Package (for simulators). See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""
+.. moduleauthor:: Lia Domide <lia.domide@codemart.ro>
+"""
+from datetime import datetime
+import shutil
+import threading
+from tvb.adapters.datatypes.db import DATATYPE_REMOVERS
+from tvb.basic.logger.builder import get_logger
+from tvb.basic.profile import TvbProfile
+from tvb.config import VIEW_MODEL2ADAPTER
+from tvb.config.init.datatypes_registry import populate_datatypes_registry
+from tvb.config.init.introspector_registry import IntrospectionRegistry
+from tvb.config.init.model_manager import initialize_startup, reset_database
+from tvb.core import removers_factory
+from tvb.core.code_versions.code_update_manager import CodeUpdateManager
+from tvb.core.entities.file.files_update_manager import FilesUpdateManager
+from tvb.core.entities.model.model_operation import Algorithm, AlgorithmCategory
+from tvb.core.entities.model.model_project import User, ROLE_ADMINISTRATOR
+from tvb.core.entities.storage import dao, transactional, SA_SESSIONMAKER
+from tvb.core.entities.storage.session_maker import build_db_engine
+from tvb.core.neotraits.db import Base
+from tvb.core.services.project_service import initialize_storage
+from tvb.core.services.settings_service import SettingsService
+from tvb.core.services.user_service import UserService
+
+
+def reset():
+    """
+    Service Layer for Database reset.
+    """
+    reset_database()
+
+
+def command_initializer(persist_settings=True, skip_import=False):
+    if persist_settings and TvbProfile.is_first_run():
+        settings_service = SettingsService()
+        settings = {}
+        # Save default settings
+        for key, setting in settings_service.configurable_keys.items():
+            settings[key] = setting['value']
+        settings_service.save_settings(**settings)
+    TvbProfile.set_profile(TvbProfile.COMMAND_PROFILE)
+    # Build new db engine in case DB URL value changed
+    new_db_engine = build_db_engine()
+    SA_SESSIONMAKER.configure(bind=new_db_engine)
+
+    # Initialize application
+    initialize(skip_import)
+
+
+def initialize(skip_import=False, skip_updates=False):
+    """
+    Initialize when Application is starting.
+    Check for new algorithms or new DataTypes.
+    """
+    SettingsService().check_db_url(TvbProfile.current.db.DB_URL)
+
+    # Initialize DB
+    is_db_empty = initialize_startup()
+
+    # Create Projects storage root in case it does not exist.
+    initialize_storage()
+
+    # Populate DB algorithms, by introspection
+    start_introspection_time = datetime.now()
+    # Introspection is always done, even if DB was not empty.
+    introspector = Introspector()
+    introspector.introspect()
+
+    to_invalidate = dao.get_non_validated_entities(start_introspection_time)
+    for entity in to_invalidate:
+        entity.removed = True
+    dao.store_entities(to_invalidate)
+
+    if not TvbProfile.is_first_run() and not skip_updates:
+        # Create default users.
+        if is_db_empty:
+            dao.store_entity(
+                User(TvbProfile.current.web.admin.SYSTEM_USER_NAME, TvbProfile.current.web.admin.SYSTEM_USER_NAME, None,
+                     None, True, None))
+            UserService().create_user(username=TvbProfile.current.web.admin.ADMINISTRATOR_NAME,
+                                      display_name=TvbProfile.current.web.admin.ADMINISTRATOR_DISPLAY_NAME,
+                                      password=TvbProfile.current.web.admin.ADMINISTRATOR_PASSWORD,
+                                      email=TvbProfile.current.web.admin.ADMINISTRATOR_EMAIL,
+                                      role=ROLE_ADMINISTRATOR, skip_import=skip_import)
+
+        # In case actions related to latest code-changes are needed, make sure they are executed.
+        CodeUpdateManager().run_all_updates()
+
+        # In case the H5 version changed, run updates on all DataTypes
+        thread = None
+        if TvbProfile.current.version.DATA_CHECKED_TO_VERSION < TvbProfile.current.version.DATA_VERSION:
+            thread = threading.Thread(target=FilesUpdateManager().run_all_updates)
+            thread.start()
+
+        # Clean tvb-first-time-run temporary folder, as we are no longer at the first run:
+        shutil.rmtree(TvbProfile.current.FIRST_RUN_STORAGE, True)
+        return thread
+
+
+class Introspector(object):
+
+    def __init__(self):
+        self.introspection_registry = IntrospectionRegistry()
+        self.logger = get_logger(self.__class__.__module__)
+
+    def introspect(self):
+        self._ensure_datatype_tables_are_created()
+        populate_datatypes_registry()
+        for algo_category_class in IntrospectionRegistry.ADAPTERS:
+            algo_category_id = self._populate_algorithm_categories(algo_category_class)
+            self._populate_algorithms(algo_category_class, algo_category_id)
+        removers_factory.update_dictionary(DATATYPE_REMOVERS)
+
+    @staticmethod
+    def _ensure_datatype_tables_are_created():
+        session = SA_SESSIONMAKER()
+        Base.metadata.create_all(bind=session.connection())
+        session.commit()
+        session.close()
+
+    @staticmethod
+    def _populate_algorithm_categories(algo_category):
+        algo_category_instance = dao.filter_category(algo_category.category_name, algo_category.rawinput,
+                                                     algo_category.display, algo_category.launchable,
+                                                     algo_category.order_nr)
+
+        if algo_category_instance is not None:
+            algo_category_instance.last_introspection_check = datetime.now()
+            algo_category_instance.removed = False
+        else:
+            algo_category_instance = AlgorithmCategory(algo_category.category_name, algo_category.launchable,
+                                                       algo_category.rawinput, algo_category.display,
+                                                       algo_category.defaultdatastate, algo_category.order_nr,
+                                                       datetime.now())
+        algo_category_instance = dao.store_entity(algo_category_instance)
+
+        return algo_category_instance.id
+
+    @transactional
+    def _populate_algorithms(self, algo_category_class, algo_category_id):
+        # type: (type, int) -> None
+        for adapter_class in self.introspection_registry.ADAPTERS[algo_category_class]:
+            try:
+                if not adapter_class.can_be_active():
+                    self.logger.warning("Skipped Adapter(probably because MATLAB not found):" + str(adapter_class))
+
+                stored_adapter = Algorithm(adapter_class.__module__, adapter_class.__name__, algo_category_id,
+                                           adapter_class.get_group_name(), adapter_class.get_group_description(),
+                                           adapter_class.get_ui_name(), adapter_class.get_ui_description(),
+                                           adapter_class.get_ui_subsection(), datetime.now())
+                adapter_inst = adapter_class()
+
+                adapter_form = adapter_inst.get_form()
+                required_datatype = adapter_form.get_required_datatype()
+                if required_datatype is not None:
+                    required_datatype = required_datatype.__name__
+                filters = adapter_form.get_filters()
+                if filters is not None:
+                    filters = filters.to_json()
+
+                stored_adapter.required_datatype = required_datatype
+                stored_adapter.datatype_filter = filters
+                stored_adapter.parameter_name = adapter_form.get_input_name()
+                stored_adapter.outputlist = str(adapter_inst.get_output())
+
+                inst_from_db = dao.get_algorithm_by_module(adapter_class.__module__, adapter_class.__name__)
+                if inst_from_db is not None:
+                    stored_adapter.id = inst_from_db.id
+
+                stored_adapter = dao.store_entity(stored_adapter, inst_from_db is not None)
+
+                view_model_class = adapter_form.get_view_model()
+                VIEW_MODEL2ADAPTER[view_model_class] = stored_adapter
+
+                adapter_class.stored_adapter = stored_adapter
+            except Exception:
+                self.logger.exception("Could not introspect Adapters file:" + adapter_class.__module__)
+</file>
+
+<file path="tvb_framework/tvb/config/init/introspector_registry.py">
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Framework Package. This package holds all Data Management, and
+# Web-UI helpful to run brain-simulations. To use it, you also need to download
+# TheVirtualBrain-Scientific Package (for simulators). See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+import inspect
+from importlib import import_module
+import tvb.adapters.uploaders
+import tvb.adapters.visualizers
+import tvb.adapters.datatypes.db
+from tvb.adapters.analyzers import ALL_ANALYZERS
+from tvb.adapters.creators import ALL_CREATORS
+from tvb.adapters.simulator import ALL_SIMULATORS
+from tvb.adapters.uploaders import ALL_UPLOADERS
+from tvb.adapters.visualizers import ALL_VISUALIZERS
+from tvb.adapters.datatypes.db import ALL_DATATYPES
+from tvb.config.algorithm_categories import *
+from tvb.basic.logger.builder import get_logger
+from tvb.core.adapters.abcadapter import ABCAdapter
+from tvb.core.entities.model.model_datatype import DataType
+from tvb.adapters.analyzers.metrics_group_timeseries import TimeseriesMetricsAdapter
+from tvb.adapters.simulator.simulator_adapter import SimulatorAdapter
+from tvb.adapters.visualizers.connectivity import ConnectivityViewer
+from tvb.adapters.visualizers.pse_discrete import DiscretePSEAdapter
+from tvb.adapters.visualizers.pse_isocline import IsoclinePSEAdapter
+
+LOGGER = get_logger(__name__)
+
+
+def import_adapters(adapters_top_module, all_adapter_files):
+    """
+    @:param adapters_top_module: top module under which the ABCAdapter instances are searched for
+    @:param all_adapter_files: list of strings representing python submodules. We will import these,
+    relative to 'adapters_top_module' and introspect ass concrete subclasses of ABCAdapter defined inside
+    @:returns: list of ABCAdapter subclasses
+    """
+    result = []
+    for adapters_file in all_adapter_files:
+        try:
+            adapters_module = import_module("." + adapters_file, adapters_top_module.__name__)
+            for ad_class in dir(adapters_module):
+                ad_class = adapters_module.__dict__[ad_class]
+                if inspect.isclass(ad_class) and ad_class.__module__ == adapters_module.__name__ and not \
+                        inspect.isabstract(ad_class) and issubclass(ad_class, ABCAdapter):
+                    if ad_class.can_be_active():
+                        result.append(ad_class)
+                    else:
+                        LOGGER.warning("Skipped Adapter(probably because MATLAB not found):" + str(ad_class))
+
+        except Exception:
+            LOGGER.exception("Could not introspect Adapters file:" + adapters_file)
+    return result
+
+
+def import_dt_index(dt_top_module, all_dt_files):
+    """
+    @:param dt_top_module: top module under which the DataType instances are searched for
+    @:param all_dt_files: list of strings representing python submodules. We will import these,
+    relative to 'dt_top_module' and introspect ass concrete subclasses of DataType defined inside
+    @:returns: list of Dt Index subclasses
+    """
+    result = []
+    for adapters_file in all_dt_files:
+        try:
+            adapters_module = import_module("." + adapters_file, dt_top_module.__name__)
+            for ad_class in dir(adapters_module):
+                ad_class = adapters_module.__dict__[ad_class]
+                if inspect.isclass(ad_class) and not inspect.isabstract(ad_class) and issubclass(ad_class, DataType):
+                    result.append(ad_class)
+
+        except ImportError:
+            LOGGER.exception("Could not introspect Adapters file:" + adapters_file)
+    return result
+
+
+class IntrospectionRegistry(object):
+    """
+    This registry gathers classes that have a role in generating DB tables and rows.
+    It is used at introspection time, for the following operations:
+        - fill-in all rows in the ALGORITHM_CATEGORIES table
+        - fill-in all rows in the ALGORITHMS table
+        - generate DB tables for all datatype indexes
+        - keep an evidence of the datatype index removers
+    All classes that subclass AlgorithmCategoryConfig, ABCAdapter, ABCRemover, HasTraitsIndex should be imported here
+    and added to the proper dictionary/list.
+    e.g. Each new class of type HasTraitsIndex should be imported here and added to the DATATYPES list.
+    """
+    ADAPTERS = {
+        AnalyzeAlgorithmCategoryConfig: import_adapters(tvb.adapters.analyzers, ALL_ANALYZERS),
+        SimulateAlgorithmCategoryConfig: import_adapters(tvb.adapters.simulator, ALL_SIMULATORS),
+        UploadAlgorithmCategoryConfig: import_adapters(tvb.adapters.uploaders, ALL_UPLOADERS),
+        ViewAlgorithmCategoryConfig: import_adapters(tvb.adapters.visualizers, ALL_VISUALIZERS),
+        CreateAlgorithmCategoryConfig: import_adapters(tvb.adapters.creators, ALL_CREATORS),
+    }
+
+    DATATYPES = import_dt_index(tvb.adapters.datatypes.db, ALL_DATATYPES)
+
+    SIMULATOR_MODULE = SimulatorAdapter.__module__
+    SIMULATOR_CLASS = SimulatorAdapter.__name__
+
+    CONNECTIVITY_MODULE = ConnectivityViewer.__module__
+    CONNECTIVITY_CLASS = ConnectivityViewer.__name__
+
+    ALLEN_CREATOR_MODULE = "tvb.adapters.creators.allen_creator"
+    ALLEN_CREATOR_CLASS = "AllenConnectomeBuilder"
+
+    SIIBRA_CREATOR_MODULE = "tvb.adapters.creators.siibra_creator"
+    SIIBRA_CREATOR_CLASS = "SiibraCreator"
+
+    MEASURE_METRICS_MODULE = TimeseriesMetricsAdapter.__module__
+    MEASURE_METRICS_CLASS = TimeseriesMetricsAdapter.__name__
+
+    DISCRETE_PSE_ADAPTER_MODULE = DiscretePSEAdapter.__module__
+    DISCRETE_PSE_ADAPTER_CLASS = DiscretePSEAdapter.__name__
+
+    ISOCLINE_PSE_ADAPTER_MODULE = IsoclinePSEAdapter.__module__
+    ISOCLINE_PSE_ADAPTER_CLASS = IsoclinePSEAdapter.__name__
+</file>
+
+<file path="tvb_framework/tvb/config/init/model_manager.py">
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Framework Package. This package holds all Data Management, and
+# Web-UI helpful to run brain-simulations. To use it, you also need to download
+# TheVirtualBrain-Scientific Package (for simulators). See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""
+.. moduleauthor:: Lia Domide <lia.domide@codemart.ro>
+.. moduleauthor:: Yann Gordon <yann@invalid.tvb>
+"""
+import os
+import shutil
+
+import tvb.config.init.alembic.versions as scripts
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import inspect
+from sqlalchemy.sql import text
+from tvb.basic.logger.builder import get_logger
+from tvb.basic.profile import TvbProfile
+from tvb.core.entities.storage import SA_SESSIONMAKER
+from tvb.core.neotraits.db import Base
+
+LOGGER = get_logger(__name__)
+
+
+def initialize_startup():
+    """ Force DB tables create, in case no data is already found."""
+    is_db_empty = False
+    session = SA_SESSIONMAKER()
+    inspector = inspect(session.connection())
+    table_names = inspector.get_table_names()
+    if len(table_names) < 1:
+        LOGGER.debug("Database access exception, maybe DB is empty")
+        is_db_empty = True
+    session.close()
+
+    versions_repo = TvbProfile.current.db.DB_VERSIONING_REPO
+    alembic_cfg = Config()
+    alembic_cfg.set_main_option('script_location', versions_repo)
+    alembic_cfg.set_main_option('sqlalchemy.url', TvbProfile.current.db.DB_URL)
+
+    if is_db_empty:
+        LOGGER.info("Initializing Database")
+        if os.path.exists(versions_repo):
+            shutil.rmtree(versions_repo)
+
+        _update_sql_scripts()
+        session = SA_SESSIONMAKER()
+        Base.metadata.create_all(bind=session.connection())
+        session.commit()
+        session.close()
+
+        command.stamp(alembic_cfg, 'head')
+        LOGGER.info("Database Default Tables created successfully!")
+    else:
+        _update_sql_scripts()
+
+        if 'migrate_version' in table_names:
+            db_version = session.execute(text("""SELECT version from migrate_version""")).fetchone()[0]
+
+            if db_version == 18:
+                command.stamp(alembic_cfg, 'head')
+                session.execute(text("""DROP TABLE "migrate_version";"""))
+                session.commit()
+
+                return is_db_empty
+
+        if 'alembic_version' in table_names:
+            db_version = session.execute(text("""SELECT version_num from alembic_version""")).fetchone()
+            if not db_version:
+                command.stamp(alembic_cfg, 'head')
+
+        with session.connection() as connection:
+            alembic_cfg.attributes['connection'] = connection
+            command.upgrade(alembic_cfg, TvbProfile.current.version.DB_STRUCTURE_VERSION)
+        LOGGER.info("Database already has some data, will not be re-created!")
+
+        # Alembic throws an error if we use alembic_cfg with a connection that has been already closed
+        del alembic_cfg.attributes['connection']
+        command.stamp(alembic_cfg, 'head')
+
+    return is_db_empty
+
+
+def reset_database():
+    """
+    Remove all tables in DB.
+    """
+    LOGGER.warning("Your Database tables will be deleted.")
+    try:
+        session = SA_SESSIONMAKER()
+        LOGGER.debug("Delete connection initiated.")
+        inspector = inspect(session.connection())
+        for table in inspector.get_table_names():
+            try:
+                LOGGER.debug("Removing:" + table)
+                session.execute(text("DROP TABLE \"%s\" CASCADE" % table))
+            except Exception:
+                try:
+                    session.execute(text("DROP TABLE %s" % table))
+                except Exception as excep1:
+                    LOGGER.error("Could no drop table %s", table)
+                    LOGGER.exception(excep1)
+
+        session.commit()
+        LOGGER.info("Database was cleanup!")
+    except Exception as excep:
+        LOGGER.warning(excep)
+    finally:
+        session.close()
+
+
+def _update_sql_scripts():
+    """
+    When a new release is done, make sure old DB scripts are updated.
+    """
+    scripts_folder = os.path.dirname(scripts.__file__)
+    versions_folder = os.path.join(TvbProfile.current.db.DB_VERSIONING_REPO, 'versions')
+    if os.path.exists(versions_folder):
+        shutil.rmtree(versions_folder)
+    ignore_patters = shutil.ignore_patterns('.svn')
+    shutil.copytree(scripts_folder, versions_folder, ignore=ignore_patters)
+    shutil.copyfile(os.path.join(os.path.dirname(__file__), 'alembic/env.py'),
+                    os.path.join(versions_folder, os.pardir, 'env.py'))
+</file>
+
+<file path="tvb_framework/tvb/config/logger/__init__.py">
+
+</file>
+
+<file path="tvb_framework/tvb/config/logger/cluster_handler.py">
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Framework Package. This package holds all Data Management, and 
+# Web-UI helpful to run brain-simulations. To use it, you also need to download
+# TheVirtualBrain-Scientific Package (for simulators). See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""
+.. moduleauthor:: Calin Pavel <calin.pavel@codemart.ro>
+"""
+
+import logging
+import os
+from logging.handlers import MemoryHandler
+
+from tvb.basic.logger.simple_handler import SimpleTimedRotatingFileHandler
+from tvb.basic.profile import TvbProfile
+
+
+class ClusterTimedRotatingFileHandler(MemoryHandler):
+    """
+    This is a custom rotating file handler which computes the name of the file depending on the 
+    execution environment (web node, cluster node or hpc)
+    """
+
+    # Name of the log file where code from Web application will be stored
+    WEB_LOG_FILE = "web_application.log"
+
+    # Name of the file where to write logs from the code executed on cluster nodes
+    ASYNC_OP_LOG_FILE = "operations_executions.log"
+
+    # Size of the buffer which store log entries in memory
+    # in number of lines
+    BUFFER_CAPACITY = 20
+
+    def __init__(self, when='h', interval=1, backupCount=0):
+        """
+        Constructor for logging formatter.
+        """
+        # Formatting string
+        format_str = '%(asctime)s - %(levelname)s'
+        if TvbProfile.current.cluster.IN_OPERATION_EXECUTION_PROCESS or TvbProfile.current.hpc.IN_OPERATION_EXECUTION_PROCESS:
+            log_file = self.ASYNC_OP_LOG_FILE
+            if TvbProfile.current.cluster.IS_RUNNING_ON_CLUSTER_NODE:
+                node_name = TvbProfile.current.cluster.CLUSTER_NODE_NAME
+                if node_name is not None:
+                    format_str += ' [node:' + str(node_name) + '] '
+            else:
+                format_str += ' [proc:' + str(os.getpid()) + '] '
+        else:
+            log_file = self.WEB_LOG_FILE
+
+        format_str += ' - %(name)s - %(message)s'
+
+        rotating_file_handler = SimpleTimedRotatingFileHandler(log_file, when, interval, backupCount)
+        rotating_file_handler.setFormatter(logging.Formatter(format_str))
+
+        MemoryHandler.__init__(self, capacity=self.BUFFER_CAPACITY, target=rotating_file_handler)
+</file>
+
+<file path="tvb_framework/tvb/config/logger/dev_logger_config.conf">
+############################################
+## TVB - logging configuration. ##
+############################################
+[loggers]
+keys=root, tvb, tvb_trace_user, tvb_core_entities_file, tvb_simulator, cherrypy, sqlalchemy, sqlalchemyEcho, rst2pdf, numba, matplotlib, elastic_transport
+
+[handlers]
+keys=consoleHandler,fileHandler,cherrypyFileHandler,sqlalchemyFileHandler, traceUserFileHandler, elasticSearchHandler
+
+[formatters]
+keys=simpleFormatter
+
+[logger_root]
+level=DEBUG
+handlers=consoleHandler, fileHandler
+propagate=0
+
+############################################
+## tvb specific logging                   ##
+############################################
+[logger_tvb]
+level=DEBUG
+handlers=consoleHandler, fileHandler
+qualname=tvb
+propagate=0
+
+[logger_tvb_trace_user]
+level=NOTSET
+handlers=traceUserFileHandler, elasticSearchHandler
+qualname=tvb_user_actions
+propagate=0
+
+[logger_tvb_core_entities_file]
+level=INFO
+handlers=consoleHandler, fileHandler
+qualname=tvb.core.entities.file
+propagate=0
+
+[logger_tvb_simulator]
+level=DEBUG
+handlers=consoleHandler, fileHandler
+qualname=tvb.simulator
+propagate=0
+
+
+############################################
+## third party libraries log config       ##
+############################################
+
+[logger_rst2pdf]
+level=ERROR
+handlers=consoleHandler, fileHandler
+qualname=rst2pdf
+propagate=0
+
+[logger_cherrypy]
+level=INFO
+handlers=cherrypyFileHandler
+qualname=cherrypy
+propagate=0
+
+[logger_sqlalchemy]
+level=WARNING
+handlers=fileHandler
+qualname=sqlalchemy
+
+[logger_sqlalchemyEcho]
+level=INFO
+handlers=sqlalchemyFileHandler
+qualname=sqlalchemy.engine
+propagate=0
+
+[logger_numba]
+level=ERROR
+handlers=fileHandler
+qualname=numba
+propagate=0
+
+[logger_matplotlib]
+level=ERROR
+handlers=consoleHandler, fileHandler
+qualname=matplotlib
+propagate=0
+
+[logger_elastic_transport]
+level=ERROR
+handlers=consoleHandler, fileHandler
+qualname=elastic_transport
+propagate=0
+
+############################################
+## Handlers                               ##
+############################################
+
+[handler_consoleHandler]
+class=StreamHandler
+level=INFO
+formatter=simpleFormatter
+args=(sys.stdout,)
+
+[handler_fileHandler]
+class= tvb.config.logger.cluster_handler.ClusterTimedRotatingFileHandler
+level=DEBUG
+# Generate a new file every midnight and keep logs for 30 days
+args=('midnight', 1, 30)
+
+[handler_cherrypyFileHandler]
+class=tvb.basic.logger.simple_handler.SimpleTimedRotatingFileHandler
+level=INFO
+formatter=simpleFormatter
+# Generate a new file every midnight and keep logs for 30 days
+args=('cherrypy.log', 'midnight', 1, 30)
+
+[handler_traceUserFileHandler]
+class=tvb.basic.logger.simple_handler.SimpleTimedRotatingFileHandler
+level=NOTSET
+formatter=simpleFormatter
+# Generate a new file every midnight and keep logs for 30 days
+args=('trace_user.log', 'midnight', 1, 30)
+
+[handler_sqlalchemyFileHandler]
+class=tvb.basic.logger.simple_handler.SimpleTimedRotatingFileHandler
+level=INFO
+formatter=simpleFormatter
+# Generate a new file every midnight and keep logs for 1 day
+args=('sqlalchemy.log', 'midnight', 1, 1)
+
+
+[handler_elasticSearchHandler]
+class=tvb.config.logger.elasticsearch_handler.ElasticQueueHandler
+level=NOTSET
+formatter=simpleFormatter
+
+############################################
+## Formatters                             ##
+############################################
+
+[formatter_simpleFormatter]
+format=%(asctime)s - %(levelname)s - %(name)s - %(message)s
+datefmt=%Y-%m-%dT%H:%M:%S
+</file>
+
+<file path="tvb_framework/tvb/config/logger/elasticsearch_handler.py">
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Framework Package. This package holds all Data Management, and
+# Web-UI helpful to run brain-simulations. To use it, you also need to download
+# TheVirtualBrain-Scientific Package (for simulators). See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""
+.. moduleauthor:: Horge Rares <rares.horge@codemart.ro>
+"""
+import json
+from logging import Handler, LogRecord, getLogger, ERROR
+from logging.handlers import QueueListener, QueueHandler
+from queue import Queue
+from tvb.basic.profile import TvbProfile
+
+
+if not TvbProfile.current.TRACE_USER_ACTIONS:
+
+    class ElasticQueueHandler(Handler):
+        def emit(self, record: LogRecord) -> None:
+            pass
+
+else:
+
+    from elasticsearch import Elasticsearch
+
+    logger = getLogger("elastic_transport")
+
+    def _convert_to_bulk_format(record):
+
+        return [{"index": {}},
+                {"@timestamp": record.asctime,
+                 "message": record.message,
+                 "controller_method": record.controller_method if hasattr(record, 'controller_method') else "",
+                 "user": {
+                     "user_id": record.user_id if hasattr(record, 'user_id') else ""
+                    }
+                 }]
+
+    def _compute_json_size_in_bytes(json_obj):
+        json_string = json.dumps(json_obj)
+        byte_ = bytes(json_string, "utf-8")
+        return len(byte_)
+
+    class ElasticSendHandler(Handler):
+        def __init__(self):
+            """
+            Initializes the custom http handler
+            """
+            try:
+                super().__init__()
+                self._client = Elasticsearch(
+                    TvbProfile.current.ELASTICSEARCH_URL,
+                    api_key=TvbProfile.current.ELASTICSEARCH_API_KEY,
+                    request_timeout=TvbProfile.current.ELASTICSEARCH_REQUEST_TIMEOUT
+                )
+                self.threshold = TvbProfile.current.ELASTICSEARCH_BUFFER_THRESHOLD
+                self.buffer = []
+                self.buffer_size = 0
+                self.operation_size = _compute_json_size_in_bytes({"index": {}})
+            except Exception as e:
+                logger.log(ERROR, "could not create Elasticsearch connection object", exc_info=e)
+
+        def emit(self, record: LogRecord):
+            """
+            This function gets called when a log event gets emitted. It recieves a
+            record, formats it and sends it to the url
+            Parameters:
+                record: a log record
+            """
+            if hasattr(self, "_client"):
+
+                operation, data = _convert_to_bulk_format(record)
+                data_size = self.operation_size + _compute_json_size_in_bytes(data)
+
+                if data_size > self.threshold:
+                    removed_characters_nr = min(data_size - self.threshold, len(data['message']))
+                    # truncate the log message to respect the threshold
+                    data['message'] = data['message'][:-removed_characters_nr]
+                    data_size -= removed_characters_nr
+
+                if self.buffer_size + data_size > self.threshold:
+                    try:
+                        response = self._client.bulk(
+                            index=TvbProfile.current.ELASTICSEARCH_LOGGING_INDEX,
+                            operations=self.buffer
+                        )
+                        if response['errors']:
+                            logger.log(ERROR, "could not send bulk request to elasticsearch server", stack_info=True)
+                    except Exception as e:
+                        logger.log(ERROR, f"could not send bulk request to elasticsearch server", exc_info=e)
+
+                    self.buffer = []
+                    self.buffer_size = 0
+
+                self.buffer += [operation, data]
+                self.buffer_size += data_size
+
+        def close(self) -> None:
+            if hasattr(self, "_client"):
+                self._client.close()
+                self.buffer = []
+            return super().close()
+
+
+    class ElasticQueueHandler(QueueHandler):
+
+        def __init__(self):
+            # sets the queue attribute
+            super().__init__(Queue(-1))
+            self.sending_handler = ElasticSendHandler()
+            self._listener = QueueListener(self.queue, self.sending_handler)
+            self._listener.start()
+
+        def close(self) -> None:
+            self._listener.stop()
+            self.sending_handler.close()
+            return super().close()
+</file>
+
+<file path="tvb_framework/tvb/config/logger/logger_config.conf">
+############################################
+## TVB - logging configuration. ##
+############################################
+[loggers]
+keys=root, tvb, tvb_trace_user, tvb_core_entities_file, tvb_simulator, tvb_traits, cherrypy, sqlalchemy, rst2pdf, numba, matplotlib, elastic_transport
+
+[handlers]
+keys=consoleHandler,fileHandler,cherrypyFileHandler, traceUserFileHandler, elasticSearchHandler
+
+[formatters]
+keys=simpleFormatter
+
+[logger_root]
+level=WARNING
+handlers=fileHandler
+propagate=0
+
+############################################
+## tvb specific logging                   ##
+############################################
+[logger_tvb]
+level=INFO
+handlers=fileHandler
+qualname=tvb
+propagate=0
+
+[logger_tvb_trace_user]
+level=NOTSET
+handlers=traceUserFileHandler, elasticSearchHandler
+qualname=tvb_user_actions
+propagate=0
+
+[logger_tvb_core_entities_file]
+level=WARNING
+handlers=fileHandler
+qualname=tvb.core.entities.file
+propagate=0
+
+[logger_tvb_simulator]
+level=WARNING
+handlers=fileHandler
+qualname=tvb.simulator
+propagate=0
+
+[logger_tvb_traits]
+level=ERROR
+handlers=fileHandler
+qualname=tvb.traits
+propagate=0
+
+
+############################################
+## third party libraries log config       ##
+############################################
+
+[logger_rst2pdf]
+level=ERROR
+handlers=consoleHandler, fileHandler
+qualname=rst2pdf
+propagate=0
+
+[logger_cherrypy]
+level=INFO
+handlers=cherrypyFileHandler
+qualname=cherrypy
+propagate=0
+
+[logger_sqlalchemy]
+level=ERROR
+handlers=fileHandler
+qualname=sqlalchemy
+propagate=0
+
+[logger_numba]
+level=ERROR
+handlers=fileHandler
+qualname=numba
+propagate=0
+
+[logger_matplotlib]
+level=ERROR
+handlers=consoleHandler, fileHandler
+qualname=matplotlib
+propagate=0
+
+[logger_elastic_transport]
+level=ERROR
+handlers=consoleHandler, fileHandler
+qualname=elastic_transport
+propagate=0
+
+############################################
+## Handlers                               ##
+############################################
+
+[handler_consoleHandler]
+class=StreamHandler
+level=ERROR
+formatter=simpleFormatter
+args=(sys.stdout,)
+
+[handler_fileHandler]
+class= tvb.config.logger.cluster_handler.ClusterTimedRotatingFileHandler
+level=INFO
+# Generate a new file every midnight and keep logs for 30 days
+args=('midnight', 1, 30)
+
+[handler_cherrypyFileHandler]
+class=tvb.basic.logger.simple_handler.SimpleTimedRotatingFileHandler
+level=INFO
+formatter=simpleFormatter
+# Generate a new file every midnight and keep logs for 30 days
+args=('cherrypy.log', 'midnight', 1, 30)
+
+[handler_traceUserFileHandler]
+class=tvb.basic.logger.simple_handler.SimpleTimedRotatingFileHandler
+level=NOTSET
+formatter=simpleFormatter
+# Generate a new file every midnight and keep logs for 30 days
+args=('trace_user.log', 'midnight', 1, 30)
+
+
+[handler_elasticSearchHandler]
+class=tvb.config.logger.elasticsearch_handler.ElasticQueueHandler
+level=NOTSET
+formatter=simpleFormatter
+
+
+############################################
+## Formatters                             ##
+############################################
+
+[formatter_simpleFormatter]
+format=%(asctime)s - %(levelname)s - %(name)s - %(message)s
+datefmt=%Y-%m-%dT%H:%M:%S
+</file>
+
+<file path="tvb_framework/tvb/config/__init__.py">
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Framework Package. This package holds all Data Management, and 
+# Web-UI helpful to run brain-simulations. To use it, you also need to download
+# TheVirtualBrain-Scientific Package (for simulators). See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+""" 
+TVB generic configurations are here.
+
+E.g. Scientific libraries modules are plugged, to avoid close dependencies.
+E.g. A list with all the modules where adapters are implemented.
+"""
+# There are kept here for being used inside tvb.core
+# We can not move all these in IntrospectovRegistry, due to circular dependencies
+
+from tvb.analyzers import METRICS
+
+ALGORITHMS = METRICS
+
+SIMULATION_DATATYPE_CLASS = "SimulationState"
+
+TVB_IMPORTER_MODULE = "tvb.adapters.uploaders.tvb_importer"
+TVB_IMPORTER_CLASS = "TVBImporter"
+
+SIMULATOR_MODULE = "tvb.adapters.simulator.simulator_adapter"
+SIMULATOR_CLASS = "SimulatorAdapter"
+
+CONNECTIVITY_CREATOR_MODULE = 'tvb.adapters.creators.connectivity_creator'
+CONNECTIVITY_CREATOR_CLASS = 'ConnectivityCreator'
+
+MEASURE_METRICS_MODULE = 'tvb.adapters.analyzers.metrics_group_timeseries'
+MEASURE_METRICS_CLASS = 'TimeseriesMetricsAdapter'
+MEASURE_METRICS_MODEL_CLASS = 'TimeseriesMetricsAdapterModel'
+
+DEFAULT_PROJECT_GID = '2cc58a73-25c1-11e5-a7af-14109fe3bf71'
+
+VIEW_MODEL2ADAPTER = {}
+
+DATATYPE_MEASURE_INDEX_MODULE = 'tvb.adapters.datatypes.db.mapped_value'
+DATATYPE_MEASURE_INDEX_CLASS = 'DatatypeMeasureIndex'
+</file>
+
+<file path="tvb_framework/tvb/config/algorithm_categories.py">
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Framework Package. This package holds all Data Management, and
+# Web-UI helpful to run brain-simulations. To use it, you also need to download
+# TheVirtualBrain-Scientific Package (for simulators). See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+DEFAULTDATASTATE_RAW_DATA = 'RAW_DATA'
+DEFAULTDATASTATE_INTERMEDIATE = 'INTERMEDIATE'
+
+
+class AlgorithmCategoryConfig(object):
+    """
+    Base class to define defaults for an algorithm category entity.
+    To be overiden inside each algorithm category module: analyzers, creators, simulator, uploaders, visualizers.
+    Subclasses will be used at introspection time, in order to fill the ALGORITHM_CATEGORIES table with data.
+    """
+    category_name = None
+    rawinput = False
+    display = False
+    launchable = False
+    defaultdatastate = DEFAULTDATASTATE_INTERMEDIATE
+    order_nr = 999
+
+
+class AnalyzeAlgorithmCategoryConfig(AlgorithmCategoryConfig):
+    category_name = 'Analyze'
+    launchable = True
+    order_nr = 1
+
+
+class CreateAlgorithmCategoryConfig(AlgorithmCategoryConfig):
+    category_name = 'Create'
+    defaultdatastate = DEFAULTDATASTATE_RAW_DATA
+    order_nr = 0
+
+
+class SimulateAlgorithmCategoryConfig(AlgorithmCategoryConfig):
+    category_name = 'Simulate'
+    order_nr = 0
+
+
+class UploadAlgorithmCategoryConfig(AlgorithmCategoryConfig):
+    category_name = 'Upload'
+    rawinput = True
+    defaultdatastate = DEFAULTDATASTATE_RAW_DATA
+    order_nr = 999
+
+
+class ViewAlgorithmCategoryConfig(AlgorithmCategoryConfig):
+    category_name = 'View'
+    display = True
+    launchable = True
+    order_nr = 3
+</file>
+
+<file path="tvb_framework/tvb/config/profile_settings.py">
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Framework Package. This package holds all Data Management, and 
+# Web-UI helpful to run brain-simulations. To use it, you also need to download
+# TheVirtualBrain-Scientific Package (for simulators). See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""
+TVB global configurations are predefined/read from here, for working with Framework.
+
+.. moduleauthor:: Lia Domide <lia.domide@codemart.ro>
+"""
+
+import os
+import sys
+import tvb.config.init
+from tvb.basic.config import stored
+from tvb.basic.config.profile_settings import BaseSettingsProfile
+from tvb.basic.config.settings import DBSettings
+from tvb.basic.logger import builder
+from tvb.basic.logger.builder import LoggerBuilder
+from tvb.config.init.datatypes_registry import populate_datatypes_registry
+
+
+class WebSettingsProfile(BaseSettingsProfile):
+    """
+    Setting for working with storage and web interface
+    """
+    LOGGER_CONFIG_FILE_NAME = "logger_config.conf"
+
+    def initialize_profile(self, change_logger_in_dev=True):
+        """
+        Specific initialization when functioning with storage
+        """
+        super(WebSettingsProfile, self).initialize_profile()
+
+        if change_logger_in_dev and not self.env.is_distribution():
+            self.LOGGER_CONFIG_FILE_NAME = "dev_logger_config.conf"
+
+        populate_datatypes_registry()
+        builder.GLOBAL_LOGGER_BUILDER = LoggerBuilder('tvb.config.logger')
+
+    def initialize_for_deployment(self):
+        """
+        Specific initialization for deployment and framework settings
+        """
+        super(WebSettingsProfile, self).initialize_for_deployment()
+
+        inside_static_folder = os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(tvb.config.init.__file__))))
+        self.web.CHERRYPY_CONFIGURATION['/statichelp']['tools.staticdir.root'] = inside_static_folder
+
+        # We want to disable warnings we get from sqlalchemy for traited attributes when we are in deployment mode.
+        import warnings
+        from sqlalchemy import exc as sa_exc
+
+        warnings.simplefilter("ignore", category=sa_exc.SAWarning)
+
+
+class CommandSettingsProfile(WebSettingsProfile):
+    """
+    Profile which allows you to work in tvb with storage enable, but in console mode.
+    """
+
+
+class TestSQLiteProfile(WebSettingsProfile):
+    """
+    Defines settings for running tests on an SQLite database.
+    """
+
+    # Use a different configuration file, to make it possible to run multiple instances in the same time
+    TVB_CONFIG_FILE = os.path.expanduser(os.path.join("~", '.test.tvb.configuration'))
+
+    DEFAULT_STORAGE = os.path.expanduser(os.path.join('~', 'TVB_TEST'))
+
+    REVISION_NUMBER = 1
+    CODE_CHECKED_TO_VERSION = sys.maxsize
+    TRADE_CRASH_SAFETY_FOR_SPEED = True
+
+    def __init__(self):
+        super(TestSQLiteProfile, self).__init__()
+
+        self.web.RENDER_HTML = False
+        # NOTE: overwriting MAX_THREADS_NUMBER won't work in a test profile, as it needs a restart
+        # self.MAX_THREADS_NUMBER = self.manager.get_attribute(stored.KEY_MAX_THREAD_NR, 2, int)
+
+        self.TVB_STORAGE = self.manager.get_attribute(stored.KEY_STORAGE, self.DEFAULT_STORAGE, str)
+        # For tests we will place logs in workspace (current folder), to have them visible from Hudson.
+        self.TVB_LOG_FOLDER = "TEST_OUTPUT"
+        self.TVB_TEMP_FOLDER = os.path.join(self.TVB_STORAGE, "TEMP")
+
+        self.db = DBSettings(self.manager, self.DEFAULT_STORAGE, self.TVB_STORAGE)
+        self.db.DB_URL = 'sqlite:///' + os.path.join(self.TVB_STORAGE, "tvb-database.db")
+        self.db.SELECTED_DB = 'sqlite'
+
+        self.hpc.CRYPT_DATADIR = self.manager.get_attribute(stored.KEY_CRYPT_DATADIR,
+                                                            os.path.join(self.TVB_STORAGE, '.data'))
+        self.hpc.CRYPT_PASSDIR = self.manager.get_attribute(stored.KEY_CRYPT_PASSDIR,
+                                                            os.path.join(self.TVB_STORAGE, '.pass'))
+
+        self.file_storage = self.manager.get_attribute(stored.KEY_FILE_STORAGE, 'h5')
+
+    def initialize_profile(self, change_logger_in_dev=False):
+        super(TestSQLiteProfile, self).initialize_profile(change_logger_in_dev=change_logger_in_dev)
+
+    def initialize_for_deployment(self):
+        """
+        This profile will not be used in deployment, so we try to avoid problems due to too much initialization
+        """
+        pass
+
+
+class TestPostgresProfile(TestSQLiteProfile):
+    """
+    Defines settings for running tests on a Postgres database.
+    """
+
+    def __init__(self):
+        super(TestPostgresProfile, self).__init__()
+
+        # Used DB url: IP,PORT. The DB needs to be created in advance.
+        self.db.DB_URL = 'postgresql+psycopg://postgres:root@127.0.0.1:5432/tvb-test?user=postgres&password=postgres'
+        self.db.SELECTED_DB = 'postgres'
+</file>
+
+</files>
