@@ -70,12 +70,13 @@ class InterProjection(BaseProjection):
         Source subnetwork whose states are read via the history buffer.
     target : Subnetwork
         Target subnetwork whose coupling-variable array receives the signal.
-    mode_map : ndarray of int, shape (n_src_modes, n_tgt_modes), optional
+    mode_map : ndarray of float64, shape (n_src_modes, n_tgt_modes), optional
         Linear map from source modes to target modes applied after the
         weighted sum.  Must have shape
         ``(source.model.number_of_modes, target.model.number_of_modes)``
-        if provided explicitly.  Defaults to ``np.ones(...)`` (uniform
-        contribution across all mode pairs).
+        if provided explicitly.  When omitted, defaults to
+        ``np.repeat(w_src[:, None], n_tgt_modes, axis=1)`` if the source
+        model defines ``mode_weights``, or ``np.ones(...)`` otherwise.
 
     Notes
     -----
@@ -92,7 +93,7 @@ class InterProjection(BaseProjection):
 
     source: Subnetwork = t.Attr(Subnetwork)
     target: Subnetwork = t.Attr(Subnetwork)
-    mode_map = t.NArray(dtype=np.int_, required=False, default=None)
+    mode_map = t.NArray(dtype=np.float64, required=False, default=None)
 
     def __init__(self, **kwargs):
         """Resolve cvar names eagerly and validate the mode map.
@@ -138,10 +139,24 @@ class InterProjection(BaseProjection):
 
         # Default mode map if not provided
         if self.mode_map is None:
-            self.mode_map = np.ones(
-                (self.source.model.number_of_modes, self.target.model.number_of_modes),
-                dtype=np.int_,
-            )
+            src_weights = getattr(self.source.model, "mode_weights", None)
+            if src_weights is not None:
+                w_src = np.asarray(src_weights, dtype=np.float64).ravel()
+                if w_src.shape != (self.source.model.number_of_modes,):
+                    raise ValueError(
+                        f"source.model.mode_weights shape {w_src.shape} does not match "
+                        f"source.model.number_of_modes ({self.source.model.number_of_modes})"
+                    )
+                self.mode_map = np.repeat(
+                    w_src[:, np.newaxis],
+                    self.target.model.number_of_modes,
+                    axis=1,
+                )
+            else:
+                self.mode_map = np.ones(
+                    (self.source.model.number_of_modes, self.target.model.number_of_modes),
+                    dtype=np.float64,
+                )
         elif self.mode_map.shape != (
             self.source.model.number_of_modes,
             self.target.model.number_of_modes,
