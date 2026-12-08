@@ -32,12 +32,15 @@ open "tvb_gui/build-macos/TVB Studio.app"
 | Binding | Action |
 |---|---|
 | `F1`..`F6` / `Ctrl+1..6` | Switch workspace (`DATA`, `MOSAIC`, `SWEEP`, `SBI/CDE`, `Shift+F5`/`Ctrl+5 ANALYZE`, `VIZ`; `Cmd` works alongside `Ctrl` on macOS) |
+| `F7` / `Ctrl+I` | Toggle System Telemetry HUD (CPU / RAM / H5 Disk meters, sparklines & cache guards) |
+| `F8` / `Ctrl+U` | Toggle Interactive Training Missions (`[` / `]` step nav, `[AUTO-DO STEP]`, XP ranks) |
 | `Ctrl+K` or `:` | Open fuzzy Command Palette |
-| `y` / `p` | Yank selected tree datatype GID / Paste-Drop into focused slot (drag-and-drop alternative) |
+| `y` / `p` / `m` | Yank selected GID / Paste-Drop / Mark or Unmark dataset for Cohort batch runs |
+| `Ctrl+G` | Cycle Project Data Tree grouping (`FLAT` / `SUBJ` / `TYPE` / `TAG`) |
 | `F5` / `Ctrl+R` | Launch active workspace simulation / sweep / Monte Carlo / training / inference |
 | `Esc` | Cancel running job (10 ms interrupt) or close modal |
 | `j` / `k` / `Enter` | Navigate Project Data Tree & inspect / visualize |
 | `WASD` / `Q` / `E` / `1..4` | Orbit, zoom & camera presets in 3D Brain Viewport |
 | `H` / `W` / `B` / `Space` | Split hemispheres, wireframe, region borders, scrub animation |
-| `Ctrl+T` | Cycle retro theme (`PHOSPHOR-CRT` / `AMBER-TERMINAL` / `SYNTHWAVE`) |
+| `Ctrl+T` / `Shift+T` | Cycle retro theme (`PHOSPHOR-CRT` / `AMBER` / `SYNTHWAVE` / `BORLAND-TUI`) / Toggle CRT bezel |
 | `?` | Toggle Keyboard Command Matrix |

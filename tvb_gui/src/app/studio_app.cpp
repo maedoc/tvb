@@ -12,9 +12,12 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <map>
+#include <set>
 
 #include "../analyzers/native_analyzers.hpp"
 #include "../io/importers.hpp"
+#include "../ui/telemetry_hud.hpp"
 #include "../ui/theme.hpp"
 #include "../ui/trait_inspector.hpp"
 #include "../workspaces/workspaces.hpp"
@@ -61,9 +64,17 @@ void AppContext::toast(const std::string& msg) {
 void AppContext::refresh_project_state() {
   if (!dao) return;
   projects = dao->list_projects();
+  project_summaries = dao->list_project_summaries();
   project_records = dao->list_datatypes(active_project.id);
   provenance_edges = dao->get_provenance_edges(active_project.id);
+  cached_total_tvb_bytes = dao->total_tracked_disk_bytes();
   catalog_items = io::list_catalog_with_cache_status(dao->storage_root());
+  std::unordered_set<std::string> valid_gids;
+  for (const auto& r : project_records) valid_gids.insert(r.gid);
+  for (auto it = marked_gids.begin(); it != marked_gids.end();) {
+    if (valid_gids.find(*it) == valid_gids.end()) it = marked_gids.erase(it);
+    else ++it;
+  }
   if (!project_records.empty() && selected_tree_idx < 0) {
     selected_tree_idx = 0;
   }
@@ -236,6 +247,114 @@ void AppContext::pin_to_prior(const SweepTargetInfo& st) {
   toast("Pinned [" + st.key + "] to SBI Prior [F4]");
 }
 
+uint64_t AppContext::estimate_loaded_cache_bytes() const {
+  uint64_t b = 0;
+  if (active_conn) {
+    b += active_conn->weights.size() * sizeof(double);
+    b += active_conn->tract_lengths.size() * sizeof(double);
+    b += active_conn->centres.size() * sizeof(double);
+  }
+  if (active_surf) {
+    b += active_surf->vertices.size() * sizeof(double);
+    b += active_surf->triangles.size() * sizeof(int64_t);
+  }
+  if (active_rm) b += active_rm->array_data.size() * sizeof(int64_t);
+  if (active_proj) b += active_proj->projection_data.size() * sizeof(double);
+  if (active_vol) b += active_vol->voxels.size() * sizeof(float);
+  if (active_tracts) {
+    b += active_tracts->vertices.size() * sizeof(float);
+    b += active_tracts->tract_start_idx.size() * sizeof(uint64_t);
+  }
+  if (active_ts) b += active_ts->data.size() * sizeof(float);
+  if (overlay_ts_b) b += overlay_ts_b->data.size() * sizeof(float);
+  if (overlay_ts_c) b += overlay_ts_c->data.size() * sizeof(float);
+  if (active_bank) {
+    b += active_bank->theta.size() * sizeof(float);
+    b += active_bank->features.size() * sizeof(float);
+  }
+  if (active_posterior) b += active_posterior->tvbn_blob.size();
+  if (active_posterior_result) b += active_posterior_result->samples.size() * sizeof(double);
+  if (active_analysis) b += active_analysis->array_data.size() * sizeof(double);
+  if (active_pse) b += active_pse->metric_values.size() * sizeof(double);
+  return b;
+}
+
+uint64_t AppContext::purge_inactive_ram_cache() {
+  const uint64_t before = estimate_loaded_cache_bytes();
+  auto reset_if = [&](auto& opt) {
+    if (opt && opt->gid.str() != selected_gid) opt.reset();
+  };
+  reset_if(active_conn);
+  reset_if(active_surf);
+  reset_if(active_rm);
+  reset_if(active_sensors);
+  reset_if(active_proj);
+  reset_if(active_vol);
+  reset_if(active_tracts);
+  reset_if(active_ts);
+  overlay_ts_b.reset();
+  overlay_ts_c.reset();
+  reset_if(active_bank);
+  reset_if(active_calibration);
+  reset_if(active_posterior_result);
+  reset_if(active_analysis);
+  reset_if(active_pse);
+  if (active_posterior && active_posterior->gid.str() != selected_gid &&
+      active_posterior->gid.str() != sbi_ui.post_gid) {
+    active_posterior.reset();
+  }
+  const uint64_t after = estimate_loaded_cache_bytes();
+  const uint64_t freed = (before > after) ? (before - after) : 0ULL;
+  toast("Purged inactive RAM cache (" + core::format_bytes(freed) + " freed).");
+  return freed;
+}
+
+std::vector<std::string> AppContext::resolve_cohort_timeseries_gids() const {
+  std::vector<std::string> out;
+  for (const auto& r : project_records) {
+    if (r.type.find("TimeSeries") != std::string::npos &&
+        marked_gids.find(r.gid) != marked_gids.end()) {
+      out.push_back(r.gid);
+    }
+  }
+  if (!out.empty()) return out;
+
+  if (!active_subject.empty()) {
+    for (const auto& r : project_records) {
+      if (r.type.find("TimeSeries") != std::string::npos && r.subject == active_subject) {
+        out.push_back(r.gid);
+      }
+    }
+    if (!out.empty()) return out;
+  }
+
+  for (const auto& r : project_records) {
+    if (r.type.find("TimeSeries") != std::string::npos) out.push_back(r.gid);
+  }
+  return out;
+}
+
+void AppContext::focus_subject(const std::string& subj) {
+  active_subject = subj;
+  if (subj.empty()) {
+    toast("Cleared active cohort subject focus.");
+    return;
+  }
+  std::string conn_g, mosaic_g, ts_g, post_g;
+  for (const auto& r : project_records) {
+    if (r.subject != subj) continue;
+    if (r.type.find("Connectivity") != std::string::npos) conn_g = r.gid;
+    else if (r.type.find("MosaicNetwork") != std::string::npos) mosaic_g = r.gid;
+    else if (r.type.find("TimeSeries") != std::string::npos) ts_g = r.gid;
+    else if (r.type.find("PosteriorResult") != std::string::npos) post_g = r.gid;
+  }
+  if (!conn_g.empty()) select_and_load_gid(conn_g);
+  if (!mosaic_g.empty()) select_and_load_gid(mosaic_g);
+  if (!ts_g.empty()) select_and_load_gid(ts_g);
+  if (!post_g.empty()) select_and_load_gid(post_g);
+  toast("Focused subject: " + subj);
+}
+
 bool AppContext::accept_gid_slot(const char* slot_label,
                                  const std::vector<std::string>& allowed_types,
                                  std::string& inout_gid) {
@@ -350,10 +469,24 @@ std::vector<ui::PaletteCommand> StudioApp::build_palette_commands() {
       {"Nav", "Go to SBI / CDE Inference Cockpit", "F4", [this]() { set_workspace(ui::WorkspaceId::Sbi); }},
       {"Nav", "Go to Analyzers Workspace", "Shift+F5", [this]() { set_workspace(ui::WorkspaceId::Analyze); }},
       {"Nav", "Go to 2D/3D Visualization Studio", "F6", [this]() { set_workspace(ui::WorkspaceId::Viz); }},
+      {"HUD", "Toggle Interactive Training Missions", "F8", [this]() { ctx_.tutorial.open = !ctx_.tutorial.open; }},
+      {"HUD", "Toggle System Telemetry HUD (CPU/RAM/Disk)", "F7", [this]() { ctx_.show_telemetry_panel = !ctx_.show_telemetry_panel; }},
+      {"HUD", "Toggle CRT Scanlines & Corner Reticle", "Shift+T", []() { ui::toggle_crt_overlay(); }},
+      {"HUD", "Cycle Project Tree Grouping (Flat/Subj/Type/Tag)", "Ctrl+G", [this]() {
+         ctx_.tree_group_mode = static_cast<AppContext::TreeGroupMode>((static_cast<int>(ctx_.tree_group_mode) + 1) % 4);
+       }},
       {"Data", "Download & Import TVB Starter Pack", "", [this]() {
          ctx_.jobs.launch_download_starter_pack(*ctx_.dao, ctx_.active_project.id);
        }},
       {"Data", "Generate Synthetic 8-Node Brain Kit", "", [this]() { ctx_.generate_synthetic_test_kit(); }},
+      {"Cohort", "Generate 4-Subject Synthetic Cohort", "", [this]() {
+         ctx_.jobs.launch_synthetic_cohort_generation(*ctx_.dao, ctx_.active_project.id, 4, "");
+       }},
+      {"Cohort", "Open Projects & Cohort Matrix Tab", "", [this]() {
+         ctx_.data_subtab = 1;
+         set_workspace(ui::WorkspaceId::Data);
+       }},
+      {"Sys", "Purge Inactive In-RAM Datatype Cache", "", [this]() { ctx_.purge_inactive_ram_cache(); }},
       {"Data", "Scan & Sync Project Folder (.h5)", "", [this]() {
          int n = ctx_.dao->scan_and_sync_project_folder(ctx_.active_project.id);
          ctx_.refresh_project_state();
@@ -361,9 +494,9 @@ std::vector<ui::PaletteCommand> StudioApp::build_palette_commands() {
        }},
       {"Exec", "Run Active Workspace Simulation / Job", "F5", [this]() { trigger_active_workspace_run(); }},
       {"Exec", "Cancel Active Background Job", "Esc", [this]() { ctx_.jobs.request_cancel(); }},
-      {"UI", "Cycle Retro Theme (CRT / Amber / Synthwave)", "Ctrl+T", []() { ui::cycle_theme(); }},
+      {"UI", "Cycle Retro Theme (CRT / Amber / Synthwave / Borland)", "Ctrl+T", []() { ui::cycle_theme(); }},
       {"UI", "Reset Current Workspace Dock Layout", "", [this]() { ctx_.request_layout_rebuild = true; }},
-      {"Help", "Show Keyboard Shortcuts Matrix", "?", [this]() { show_help_modal_ = true; }},
+      {"Help", "Show Keyboard Shortcuts Matrix", "?", [this]() { show_help_modal_ = !show_help_modal_; }},
   };
 }
 
@@ -417,23 +550,51 @@ void StudioApp::render_top_hud() {
   }
   ImGui::SameLine();
 
+  const std::optional<ui::WorkspaceId> tut_target = ui::tutorial_target_workspace(ctx_);
   const char* ws_labels[6] = {
       "F1:DATA", "F2:MOSAIC", "F3:SWEEP", "F4:SBI/CDE", "ANALYZE", "F6:VIZ"};
   for (int i = 0; i < 6; ++i) {
     if (i > 0) ImGui::SameLine();
     const bool active = (static_cast<int>(ctx_.active_workspace) == i);
+    const bool tut_hl = tut_target.has_value() && static_cast<int>(*tut_target) == i;
     if (active) {
       ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.35f));
       ImGui::PushStyleColor(ImGuiCol_Border, pal.accent);
+    } else if (tut_hl) {
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.secondary.x, pal.secondary.y, pal.secondary.z, 0.22f));
+      ImGui::PushStyleColor(ImGuiCol_Border, pal.secondary);
     }
     if (ImGui::Button(ws_labels[i])) set_workspace(static_cast<ui::WorkspaceId>(i));
-    if (active) ImGui::PopStyleColor(2);
+    if (active || tut_hl) ImGui::PopStyleColor(2);
+  }
+
+  if (!ctx_.active_subject.empty()) {
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.secondary.x, pal.secondary.y, pal.secondary.z, 0.25f));
+    const std::string sb = "SUBJ:" + ctx_.active_subject + " [x]";
+    if (ImGui::SmallButton(sb.c_str())) ctx_.active_subject.clear();
+    ImGui::PopStyleColor();
   }
 
   ImGui::SameLine();
   if (ImGui::SmallButton("GET DATA")) {
     ctx_.jobs.launch_download_starter_pack(*ctx_.dao, ctx_.active_project.id);
   }
+  ImGui::SameLine();
+  if (ctx_.tutorial.open) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.secondary.x, pal.secondary.y, pal.secondary.z, 0.35f));
+  if (ImGui::SmallButton("MISSIONS")) ctx_.tutorial.open = !ctx_.tutorial.open;
+  if (ctx_.tutorial.open) ImGui::PopStyleColor();
+
+  ImGui::SameLine();
+  if (ctx_.show_telemetry_panel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.32f));
+  if (ImGui::SmallButton("SYS")) ctx_.show_telemetry_panel = !ctx_.show_telemetry_panel;
+  if (ctx_.show_telemetry_panel) ImGui::PopStyleColor();
+
+  ImGui::SameLine();
+  if (ui::crt_overlay_enabled()) ImGui::PushStyleColor(ImGuiCol_Border, pal.accent);
+  if (ImGui::SmallButton("CRT")) ui::toggle_crt_overlay();
+  if (ui::crt_overlay_enabled()) ImGui::PopStyleColor();
+
   ImGui::SameLine();
   if (ImGui::SmallButton(pal.name)) ui::cycle_theme();
   ImGui::SameLine();
@@ -459,36 +620,77 @@ void StudioApp::render_top_hud() {
 void StudioApp::render_left_project_tree() {
   const auto& pal = ui::active_palette();
   if (ImGui::Begin("PROJECT DATA TREE")) {
-    ImGui::SetNextItemWidth(-70.0f);
-    ImGui::InputTextWithHint("##tree_flt", "Filter GID/Type/Title...", tree_filter_buf_, sizeof(tree_filter_buf_));
+    ImGui::SetNextItemWidth(-60.0f);
+    ImGui::InputTextWithHint("##tree_flt", "Filter Subj/GID/Type/Title...", tree_filter_buf_, sizeof(tree_filter_buf_));
     ImGui::SameLine();
     if (ImGui::SmallButton("SYNC")) {
       ctx_.dao->scan_and_sync_project_folder(ctx_.active_project.id);
       ctx_.refresh_project_state();
     }
 
+    const char* g_labels[4] = {"FLAT", "SUBJ", "TYPE", "TAG"};
+    for (int g = 0; g < 4; ++g) {
+      if (g > 0) ImGui::SameLine();
+      const bool act = (static_cast<int>(ctx_.tree_group_mode) == g);
+      if (act) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.30f));
+      if (ImGui::SmallButton(g_labels[g])) {
+        ctx_.tree_group_mode = static_cast<AppContext::TreeGroupMode>(g);
+      }
+      if (act) ImGui::PopStyleColor();
+    }
+    ImGui::SameLine();
+    ImGui::TextColored(ctx_.marked_gids.empty() ? pal.text_dim : pal.secondary,
+                       "MK:%zu", ctx_.marked_gids.size());
+
     const std::string flt(tree_filter_buf_);
-    ImGui::BeginChild("##dt_list", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    std::vector<int> filtered_indices;
+    filtered_indices.reserve(ctx_.project_records.size());
     for (int i = 0; i < static_cast<int>(ctx_.project_records.size()); ++i) {
       const auto& rec = ctx_.project_records[static_cast<size_t>(i)];
-      const std::string badge = short_type_badge(rec.type);
-      const std::string line = "[" + badge + "] " + rec.title + " " + rec.shape_summary;
       if (!flt.empty()) {
-        std::string hay = line + " " + rec.gid;
+        const std::string hay =
+            short_type_badge(rec.type) + " " + rec.title + " " + rec.subject + " " +
+            rec.user_tags[0] + " " + rec.shape_summary + " " + rec.gid;
         auto it = std::search(hay.begin(), hay.end(), flt.begin(), flt.end(), [](char a, char b) {
           return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
         });
         if (it == hay.end()) continue;
       }
+      filtered_indices.push_back(i);
+    }
 
+    ImGui::SameLine();
+    if (ImGui::SmallButton("ALL")) {
+      for (int idx : filtered_indices) {
+        ctx_.marked_gids.insert(ctx_.project_records[static_cast<size_t>(idx)].gid);
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("CLR")) ctx_.marked_gids.clear();
+
+    bool tree_deleted = false;
+    auto render_tree_row = [&](int i) {
+      const auto& rec = ctx_.project_records[static_cast<size_t>(i)];
+      const std::string badge = short_type_badge(rec.type);
       const bool sel = (rec.gid == ctx_.selected_gid);
       const bool yanked = (rec.gid == ctx_.yanked_gid);
-      if (yanked) ImGui::PushStyleColor(ImGuiCol_Text, pal.secondary);
+      const bool marked = (ctx_.marked_gids.find(rec.gid) != ctx_.marked_gids.end());
+
+      std::string prefix;
+      if (marked) prefix += "* ";
+      if (rec.is_linked) prefix += "[LNK] ";
+      if (!rec.subject.empty() && rec.subject != "John Doe" &&
+          ctx_.tree_group_mode != AppContext::TreeGroupMode::BySubject) {
+        prefix += "{" + rec.subject + "} ";
+      }
+      const std::string line = prefix + "[" + badge + "] " + rec.title + " " + rec.shape_summary;
+
+      if (yanked || marked) ImGui::PushStyleColor(ImGuiCol_Text, yanked ? pal.accent : pal.secondary);
       if (ImGui::Selectable((line + "##" + rec.gid).c_str(), sel)) {
         ctx_.selected_tree_idx = i;
         ctx_.select_and_load_gid(rec.gid);
       }
-      if (yanked) ImGui::PopStyleColor();
+      if (yanked || marked) ImGui::PopStyleColor();
 
       if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_None)) {
         ImGui::SetDragDropPayload("TVB_GID", rec.gid.c_str(), rec.gid.size() + 1);
@@ -501,6 +703,14 @@ void StudioApp::render_left_project_tree() {
           ctx_.yanked_type = rec.type;
           ctx_.yanked_title = rec.title;
         }
+        if (ImGui::MenuItem(marked ? "Unmark Cohort [m]" : "Mark Cohort [m]")) {
+          if (marked) ctx_.marked_gids.erase(rec.gid);
+          else ctx_.marked_gids.insert(rec.gid);
+        }
+        if (!rec.subject.empty() && rec.subject != "John Doe" &&
+            ImGui::MenuItem("Focus Subject")) {
+          ctx_.focus_subject(rec.subject);
+        }
         if (ImGui::MenuItem("Open in VIZ [F6]")) {
           ctx_.select_and_load_gid(rec.gid);
           set_workspace(ui::WorkspaceId::Viz);
@@ -510,16 +720,95 @@ void StudioApp::render_left_project_tree() {
           ctx_.select_and_load_gid(rec.gid);
           if (ctx_.active_conn) {
             ctx_.editing_mosaic = MosaicConfigData::make_default_for_connectivity(*ctx_.active_conn);
+            ctx_.editing_mosaic->subject = ctx_.active_conn->subject;
+            ctx_.editing_mosaic->user_tags = ctx_.active_conn->user_tags;
             set_workspace(ui::WorkspaceId::Mosaic);
           }
         }
-        if (ImGui::MenuItem("Delete Datatype")) {
+        if (ctx_.projects.size() > 1 && ImGui::BeginMenu("Link to Project")) {
+          for (const auto& pr : ctx_.projects) {
+            if (pr.id == ctx_.active_project.id) continue;
+            if (ImGui::MenuItem(pr.name.c_str())) {
+              std::string err;
+              if (ctx_.dao->link_datatype_to_project(rec.gid, pr.id, &err)) {
+                ctx_.refresh_project_state();
+                ctx_.toast("Linked [" + rec.title + "] -> " + pr.name);
+              } else {
+                ctx_.toast("Link failed: " + err);
+              }
+            }
+          }
+          ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem(rec.is_linked ? "Unlink from Project" : "Delete Datatype")) {
           ctx_.dao->delete_datatype(ctx_.active_project.id, rec.gid);
           ctx_.refresh_project_state();
+          tree_deleted = true;
           ImGui::EndPopup();
-          break;
+          return;
         }
         ImGui::EndPopup();
+      }
+    };
+
+    ImGui::BeginChild("##dt_list", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    if (ctx_.tree_group_mode == AppContext::TreeGroupMode::Flat) {
+      ImGuiListClipper clipper;
+      clipper.Begin(static_cast<int>(filtered_indices.size()));
+      while (clipper.Step()) {
+        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+          if (tree_deleted) break;
+          render_tree_row(filtered_indices[static_cast<size_t>(row)]);
+        }
+      }
+    } else {
+      struct GroupBucket {
+        std::vector<int> indices;
+        int64_t bytes = 0;
+      };
+      std::map<std::string, GroupBucket> groups;
+      for (int idx : filtered_indices) {
+        const auto& rec = ctx_.project_records[static_cast<size_t>(idx)];
+        std::string gkey;
+        if (ctx_.tree_group_mode == AppContext::TreeGroupMode::BySubject) {
+          gkey = rec.subject.empty() ? "John Doe" : rec.subject;
+        } else if (ctx_.tree_group_mode == AppContext::TreeGroupMode::ByType) {
+          gkey = short_type_badge(rec.type) + " // " + rec.type;
+        } else {
+          gkey = rec.user_tags[0].empty() ? "(UNTAGGED)" : rec.user_tags[0];
+        }
+        auto& bk = groups[gkey];
+        bk.indices.push_back(idx);
+        bk.bytes += std::max<int64_t>(0, rec.disk_size);
+      }
+
+      for (const auto& [gkey, bk] : groups) {
+        if (tree_deleted) break;
+        ImGui::PushID(gkey.c_str());
+        char hdr[160];
+        std::snprintf(hdr, sizeof(hdr), "%s (%zu, %s)", gkey.c_str(), bk.indices.size(),
+                      core::format_bytes(static_cast<uint64_t>(bk.bytes)).c_str());
+        const ImGuiTreeNodeFlags tflags =
+            ImGuiTreeNodeFlags_AllowOverlap | ImGuiTreeNodeFlags_DefaultOpen;
+        const bool open = ImGui::TreeNodeEx(hdr, tflags);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("MK")) {
+          for (int idx : bk.indices) {
+            ctx_.marked_gids.insert(ctx_.project_records[static_cast<size_t>(idx)].gid);
+          }
+        }
+        if (ctx_.tree_group_mode == AppContext::TreeGroupMode::BySubject) {
+          ImGui::SameLine();
+          if (ImGui::SmallButton("FOC")) ctx_.focus_subject(gkey);
+        }
+        if (open) {
+          for (int idx : bk.indices) {
+            if (tree_deleted) break;
+            render_tree_row(idx);
+          }
+          ImGui::TreePop();
+        }
+        ImGui::PopID();
       }
     }
     ImGui::EndChild();
@@ -546,20 +835,55 @@ void StudioApp::render_left_project_tree() {
     };
 
     HasTraits* cur_obj = nullptr;
-    if (auto rec = ctx_.dao->find_record(ctx_.selected_gid)) {
-      if (rec->type.find("Connectivity") != std::string::npos && ctx_.active_conn) cur_obj = &(*ctx_.active_conn);
-      else if (rec->type.find("Surface") != std::string::npos && ctx_.active_surf) cur_obj = &(*ctx_.active_surf);
-      else if (rec->type.find("RegionMapping") != std::string::npos && ctx_.active_rm) cur_obj = &(*ctx_.active_rm);
-      else if (rec->type.find("Sensors") != std::string::npos && ctx_.active_sensors) cur_obj = &(*ctx_.active_sensors);
-      else if (rec->type.find("Projection") != std::string::npos && ctx_.active_proj) cur_obj = &(*ctx_.active_proj);
-      else if (rec->type.find("TimeSeries") != std::string::npos && ctx_.active_ts) cur_obj = &(*ctx_.active_ts);
-      else if (rec->type.find("MosaicNetwork") != std::string::npos && ctx_.editing_mosaic) cur_obj = &(*ctx_.editing_mosaic);
-      else if (rec->type.find("SimulationBank") != std::string::npos && ctx_.active_bank) cur_obj = &(*ctx_.active_bank);
-      else if (rec->type.find("AmortizedPosterior") != std::string::npos && ctx_.active_posterior) cur_obj = &(*ctx_.active_posterior);
-      else if (rec->type.find("Calibration") != std::string::npos && ctx_.active_calibration) cur_obj = &(*ctx_.active_calibration);
-      else if (rec->type.find("PosteriorResult") != std::string::npos && ctx_.active_posterior_result) cur_obj = &(*ctx_.active_posterior_result);
-      else if (rec->type.find("DataTypeGroup") != std::string::npos && ctx_.active_pse) cur_obj = &(*ctx_.active_pse);
+    auto rec_opt = ctx_.dao->find_record(ctx_.selected_gid);
+    if (rec_opt) {
+      const auto& rec = *rec_opt;
+      if (rec.type.find("Connectivity") != std::string::npos && ctx_.active_conn) cur_obj = &(*ctx_.active_conn);
+      else if (rec.type.find("Surface") != std::string::npos && ctx_.active_surf) cur_obj = &(*ctx_.active_surf);
+      else if (rec.type.find("RegionMapping") != std::string::npos && ctx_.active_rm) cur_obj = &(*ctx_.active_rm);
+      else if (rec.type.find("Sensors") != std::string::npos && ctx_.active_sensors) cur_obj = &(*ctx_.active_sensors);
+      else if (rec.type.find("Projection") != std::string::npos && ctx_.active_proj) cur_obj = &(*ctx_.active_proj);
+      else if (rec.type.find("TimeSeries") != std::string::npos && ctx_.active_ts) cur_obj = &(*ctx_.active_ts);
+      else if (rec.type.find("MosaicNetwork") != std::string::npos && ctx_.editing_mosaic) cur_obj = &(*ctx_.editing_mosaic);
+      else if (rec.type.find("SimulationBank") != std::string::npos && ctx_.active_bank) cur_obj = &(*ctx_.active_bank);
+      else if (rec.type.find("AmortizedPosterior") != std::string::npos && ctx_.active_posterior) cur_obj = &(*ctx_.active_posterior);
+      else if (rec.type.find("Calibration") != std::string::npos && ctx_.active_calibration) cur_obj = &(*ctx_.active_calibration);
+      else if (rec.type.find("PosteriorResult") != std::string::npos && ctx_.active_posterior_result) cur_obj = &(*ctx_.active_posterior_result);
+      else if (rec.type.find("DataTypeGroup") != std::string::npos && ctx_.active_pse) cur_obj = &(*ctx_.active_pse);
       else if (ctx_.active_analysis) cur_obj = &(*ctx_.active_analysis);
+
+      static std::string last_meta_gid;
+      static char meta_subj[128]{};
+      static char meta_tag[64]{};
+      static char meta_state[64]{};
+      if (last_meta_gid != rec.gid) {
+        std::snprintf(meta_subj, sizeof(meta_subj), "%s", rec.subject.c_str());
+        std::snprintf(meta_tag, sizeof(meta_tag), "%s", rec.user_tags[0].c_str());
+        std::snprintf(meta_state, sizeof(meta_state), "%s", rec.state.c_str());
+        last_meta_gid = rec.gid;
+      }
+
+      ui::draw_section_banner("META", "Subject & Cohort Tags");
+      ImGui::SetNextItemWidth(105.0f); ImGui::InputTextWithHint("Subj", "sub-01", meta_subj, sizeof(meta_subj));
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(75.0f); ImGui::InputTextWithHint("Tag", "CTRL", meta_tag, sizeof(meta_tag));
+      ImGui::SetNextItemWidth(105.0f); ImGui::InputTextWithHint("State", "RAW_DATA", meta_state, sizeof(meta_state));
+      ImGui::SameLine();
+      if (ImGui::SmallButton("SAVE META")) {
+        auto tags = rec.user_tags;
+        tags[0] = meta_tag;
+        const std::string title_val = cur_obj ? cur_obj->title : rec.title;
+        if (ctx_.dao->update_datatype_metadata(rec.gid, title_val, meta_subj, meta_state, tags)) {
+          if (cur_obj) {
+            cur_obj->subject = meta_subj;
+            cur_obj->state = meta_state;
+            cur_obj->user_tags = tags;
+          }
+          ctx_.refresh_project_state();
+          ctx_.toast("Updated metadata for " + rec.title);
+        }
+      }
+      ImGui::Separator();
     }
 
     if (cur_obj) {
@@ -585,10 +909,12 @@ void StudioApp::render_bottom_status_bar() {
   const std::string yank_str = ctx_.yanked_gid.empty()
       ? "NONE" : (ctx_.yanked_title + " (" + ctx_.yanked_gid.substr(0, 8) + ")");
   ImGui::TextColored(pal.secondary, "YANK[y/p]: %s", yank_str.c_str());
-  ImGui::SameLine(0.0f, 20.0f);
+  ImGui::SameLine(0.0f, 16.0f);
   ImGui::TextColored(pal.accent, "%s", ctx_.last_toast.c_str());
-  ImGui::SameLine(vp->WorkSize.x - 290.0f);
-  ImGui::TextColored(pal.text_dim, "Ctrl+K/: Cmd  |  F5 Run  |  ? Keys  |  %.0f FPS",
+  ImGui::SameLine(std::max(440.0f, vp->WorkSize.x - 535.0f));
+  ui::render_status_bar_telemetry_strip(ctx_.resource_monitor, &ctx_.show_telemetry_panel);
+  ImGui::SameLine();
+  ImGui::TextColored(pal.text_dim, " | %.0f FPS | F7 Sys | F8 Miss | ?",
                      ImGui::GetIO().Framerate);
   ImGui::End();
   ImGui::PopStyleVar();
@@ -604,6 +930,16 @@ void StudioApp::render_frame() {
       ctx_.select_and_load_gid(ev.created_gids.back());
     }
   }
+
+  uint64_t active_proj_disk = 0;
+  for (const auto& r : ctx_.project_records) {
+    if (!r.is_linked && r.disk_size > 0) active_proj_disk += static_cast<uint64_t>(r.disk_size);
+  }
+  ctx_.resource_monitor.tick(ctx_.estimate_loaded_cache_bytes(),
+                             active_proj_disk,
+                             ctx_.cached_total_tvb_bytes,
+                             ctx_.dao ? ctx_.dao->storage_root() : "");
+  ui::tick_tutorial(ctx_);
 
   // Global keyboard shortcuts
   const bool modal_open = cmd_palette_.is_open() || show_help_modal_;
@@ -622,6 +958,23 @@ void StudioApp::render_frame() {
   if (kev.toggle_help_overlay) show_help_modal_ = !show_help_modal_;
   if (kev.switch_workspace) set_workspace(kev.target_workspace);
   if (kev.cycle_theme) ui::cycle_theme();
+  if (kev.toggle_crt_overlay) ui::toggle_crt_overlay();
+  if (kev.toggle_telemetry) ctx_.show_telemetry_panel = !ctx_.show_telemetry_panel;
+  if (kev.toggle_tutorial) ctx_.tutorial.open = !ctx_.tutorial.open;
+  if (kev.cycle_tree_grouping) {
+    ctx_.tree_group_mode = static_cast<AppContext::TreeGroupMode>(
+        (static_cast<int>(ctx_.tree_group_mode) + 1) % 4);
+  }
+  if (kev.tutorial_step_delta != 0 && ctx_.tutorial.open) {
+    ctx_.tutorial.step_idx = std::max(0, ctx_.tutorial.step_idx + kev.tutorial_step_delta);
+  }
+  if (kev.toggle_mark_selected && !ctx_.selected_gid.empty()) {
+    if (ctx_.marked_gids.find(ctx_.selected_gid) != ctx_.marked_gids.end()) {
+      ctx_.marked_gids.erase(ctx_.selected_gid);
+    } else {
+      ctx_.marked_gids.insert(ctx_.selected_gid);
+    }
+  }
   if (kev.run_active_job) trigger_active_workspace_run();
 
   if (kev.tree_move_delta != 0 && !ctx_.project_records.empty()) {
@@ -675,8 +1028,11 @@ void StudioApp::render_frame() {
 
   render_bottom_status_bar();
 
+  ui::render_telemetry_window(ctx_, &ctx_.show_telemetry_panel);
+  ui::render_tutorial_window(ctx_);
   cmd_palette_.render(build_palette_commands());
   ui::render_shortcut_help_modal(&show_help_modal_);
+  ui::draw_crt_bezel_overlay();
 }
 
 }  // namespace app

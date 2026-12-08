@@ -15,9 +15,12 @@ namespace ui {
 const std::vector<KeyHelpEntry>& shortcut_help_entries() {
   static const std::vector<KeyHelpEntry> kEntries = {
       {"F1..F6 / Ctrl+1..6", "Switch workspace (DATA / MOSAIC / SWEEP / SBI / ANALYZE / VIZ; Cmd=Ctrl on macOS)", "Global"},
+      {"F7  /  Ctrl+I", "Toggle System Telemetry HUD (CPU / RAM / Disk)", "Global"},
+      {"F8  /  Ctrl+U", "Toggle Interactive Tutorial Missions ([ / ] Prev/Next step)", "Global"},
       {"Ctrl+K  or  :", "Open Command Palette (Cmd+K on macOS)", "Global"},
       {"Ctrl+Tab", "Cycle focus across docked panes (Cmd+Tab on macOS)", "Global"},
-      {"y  /  p", "Yank selected GID / Paste-Drop into active slot", "Global"},
+      {"y / p / m", "Yank GID / Paste-Drop / Mark or Unmark for Cohort Batch", "Global"},
+      {"Ctrl+G", "Cycle Tree Grouping (FLAT / SUBJ / TYPE / TAG)", "Tree"},
       {"Ctrl+R  or  F5", "Run active workspace primary job (Cmd+R on macOS)", "Global"},
       {"Esc", "Cancel running background job or close modal", "Global"},
       {"j / k / Up / Dn", "Navigate Project Data Tree items", "Tree"},
@@ -25,7 +28,7 @@ const std::vector<KeyHelpEntry>& shortcut_help_entries() {
       {"WASD / Q / E", "Orbit / Zoom 3D Brain Viewport camera", "3D Viz"},
       {"1 / 2 / 3 / 4", "Coronal / Sagittal / Axial / Isometric camera preset", "3D Viz"},
       {"H / W / B / Space", "Split hemispheres / Wireframe / ROI borders / Animate", "3D Viz"},
-      {"Ctrl+T", "Cycle retro palette (PHOSPHOR-CRT / AMBER / SYNTHWAVE; Cmd+T on macOS)", "Global"},
+      {"Ctrl+T / Shift+T", "Cycle retro theme (CRT / AMBER / SYNTHWAVE / BORLAND) / Toggle CRT bezel", "Global"},
       {"?", "Toggle this keyboard cheat-sheet", "Global"},
   };
   return kEntries;
@@ -50,8 +53,24 @@ KeyActionEvent poll_global_shortcuts(bool modal_open) {
     ev.run_active_job = true;
     return ev;
   }
+  if (mod && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_T, false)) {
+    ev.toggle_crt_overlay = true;
+    return ev;
+  }
   if (mod && ImGui::IsKeyPressed(ImGuiKey_T, false)) {
     ev.cycle_theme = true;
+    return ev;
+  }
+  if (mod && ImGui::IsKeyPressed(ImGuiKey_G, false)) {
+    ev.cycle_tree_grouping = true;
+    return ev;
+  }
+  if ((mod && ImGui::IsKeyPressed(ImGuiKey_I, false)) || ImGui::IsKeyPressed(ImGuiKey_F7, false)) {
+    ev.toggle_telemetry = true;
+    return ev;
+  }
+  if ((mod && ImGui::IsKeyPressed(ImGuiKey_U, false)) || ImGui::IsKeyPressed(ImGuiKey_F8, false)) {
+    ev.toggle_tutorial = true;
     return ev;
   }
   if (mod && ImGui::IsKeyPressed(ImGuiKey_Tab, false)) {
@@ -98,6 +117,9 @@ KeyActionEvent poll_global_shortcuts(bool modal_open) {
 
   if (ImGui::IsKeyPressed(ImGuiKey_Y, false)) ev.yank_selected = true;
   if (ImGui::IsKeyPressed(ImGuiKey_P, false)) ev.paste_yanked = true;
+  if (ImGui::IsKeyPressed(ImGuiKey_M, false)) ev.toggle_mark_selected = true;
+  if (ImGui::IsKeyPressed(ImGuiKey_LeftBracket, false)) ev.tutorial_step_delta = -1;
+  if (ImGui::IsKeyPressed(ImGuiKey_RightBracket, false)) ev.tutorial_step_delta = 1;
   if (ImGui::IsKeyPressed(ImGuiKey_J, false) || ImGui::IsKeyPressed(ImGuiKey_DownArrow, true))
     ev.tree_move_delta = 1;
   if (ImGui::IsKeyPressed(ImGuiKey_K, false) || ImGui::IsKeyPressed(ImGuiKey_UpArrow, true))

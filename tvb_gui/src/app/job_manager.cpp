@@ -7,13 +7,20 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 
+#include <nlohmann/json.hpp>
+
+#include "../analyzers/native_analyzers.hpp"
+#include "../io/importers.hpp"
 #include "src/tvb_infer.hpp"
 #include "src/tvb_mc_sampler.hpp"
 #include "src/tvb_runner.hpp"
 #include "src/tvb_sweep.hpp"
+#include "tvb_features.hpp"
 
 namespace tvb_gui {
 namespace app {
@@ -244,12 +251,17 @@ bool JobManager::launch_single_simulation(
         const int64_t op_id = dao.register_operation(project_id, "MosaicSimulation", "4-FINISHED", inputs);
         std::vector<std::string> all_inputs = inputs;
         if (!c_copy.gid.is_null() && all_inputs.empty()) all_inputs.push_back(c_copy.gid.str());
+        const std::string src_subj = (!m_copy.subject.empty() && m_copy.subject != "John Doe")
+            ? m_copy.subject : c_copy.subject;
+        const auto& src_tags = !m_copy.user_tags[0].empty() ? m_copy.user_tags : c_copy.user_tags;
 
         for (size_t mi = 0; mi < plan->monitors.size(); ++mi) {
           const auto& cm = plan->monitors[mi];
           TimeSeriesData ts;
           ts.time_series_type = monitor_ts_type(m_copy.monitors[mi].kind);
           ts.title = m_copy.title + " - " + lowered->monitor_labels[mi];
+          ts.subject = src_subj;
+          ts.user_tags = src_tags;
           ts.shape = std::array<int64_t, 4>{
               std::max<int64_t>(1, emitted_steps[mi]), cm.n_voi, cm.n_space, cm.n_out_modes};
           ts.sample_period = cm.period;
@@ -379,6 +391,9 @@ bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id
 
         PseSweepGroupData pse;
         pse.title = "PSE (" + spec.mosaic.title + ")";
+        pse.subject = (!spec.mosaic.subject.empty() && spec.mosaic.subject != "John Doe")
+            ? spec.mosaic.subject : spec.conn.subject;
+        pse.user_tags = !spec.mosaic.user_tags[0].empty() ? spec.mosaic.user_tags : spec.conn.user_tags;
         pse.mosaic_gid = spec.mosaic.gid;
         pse.axes = spec.axes;
         pse.n_points = n_points;
@@ -506,6 +521,9 @@ bool JobManager::launch_monte_carlo_bank(dao::ProjectDao& dao, int64_t project_i
 
         SimulationBankData bank;
         bank.title = spec.bank_title;
+        bank.subject = (!spec.mosaic.subject.empty() && spec.mosaic.subject != "John Doe")
+            ? spec.mosaic.subject : spec.conn.subject;
+        bank.user_tags = !spec.mosaic.user_tags[0].empty() ? spec.mosaic.user_tags : spec.conn.user_tags;
         bank.theta = std::move(res.theta);
         bank.features = std::move(res.features);
         bank.valid_mask = std::move(res.valid_mask);
@@ -517,7 +535,15 @@ bool JobManager::launch_monte_carlo_bank(dao::ProjectDao& dao, int64_t project_i
         bank.param_names = spec.param_names;
         bank.feature_names = res.feature_names;
         bank.prior_spec_json = spec.prior_spec_json;
-        bank.feature_config_json = spec.feature_config_json;
+        if (spec.feature_config_json.empty() || spec.feature_config_json == "{}") {
+          bank.feature_config_json = nlohmann::json({
+              {"feature_names", fspec.feature_names},
+              {"burn_in_ms", fspec.feature_params.burn_in_ms},
+              {"spatial_reduction", "MeanStd"},
+          }).dump();
+        } else {
+          bank.feature_config_json = spec.feature_config_json;
+        }
         bank.simulator_gid = spec.mosaic.gid.str();
 
         const int64_t op_id = dao.register_operation(project_id, "MonteCarloBank", "4-FINISHED", spec.inputs);
@@ -576,6 +602,8 @@ bool JobManager::launch_cde_training(dao::ProjectDao& dao, int64_t project_id,
 
         AmortizedPosteriorData ap;
         ap.title = spec.title;
+        ap.subject = spec.bank.subject;
+        ap.user_tags = spec.bank.user_tags;
         ap.tvbn_blob = post.to_bytes();
         const auto lh = post.loss_histories();
         const auto vlh = post.val_loss_histories();
@@ -685,6 +713,8 @@ bool JobManager::launch_calibration(dao::ProjectDao& dao, int64_t project_id,
 
         PosteriorCalibrationData rep;
         rep.title = "Calibration (" + spec.posterior.title + ")";
+        rep.subject = spec.posterior.subject;
+        rep.user_tags = spec.posterior.user_tags;
         rep.sbc_ranks = std::move(ranks);
         rep.coverage_levels = levels;
         rep.central_coverage = std::move(c_cov);
@@ -731,6 +761,11 @@ bool JobManager::launch_inference(dao::ProjectDao& dao, int64_t project_id,
           throw std::runtime_error("x_obs feature dimension mismatch (expected " +
                                    std::to_string(F) + ").");
         }
+        for (double xv : spec.x_obs) {
+          if (!std::isfinite(xv)) {
+            throw std::runtime_error("Observed summary features contain NaN/Inf.");
+          }
+        }
 
         const int64_t N = std::max<int64_t>(50, spec.n_samples);
         std::vector<double> samples(static_cast<size_t>(N * D));
@@ -750,6 +785,16 @@ bool JobManager::launch_inference(dao::ProjectDao& dao, int64_t project_id,
 
         PosteriorResultData res;
         res.title = spec.title;
+        res.subject = spec.posterior.subject;
+        res.user_tags = spec.posterior.user_tags;
+        for (const auto& ig : spec.inputs) {
+          if (ig == spec.posterior.gid.str()) continue;
+          if (auto irec = dao.find_record(ig)) {
+            res.subject = irec->subject;
+            res.user_tags = irec->user_tags;
+            break;
+          }
+        }
         res.simulator_gid = spec.simulator_gid;
         res.n_samples = N;
         res.param_dim = D;
@@ -846,6 +891,417 @@ bool JobManager::launch_download_item(dao::ProjectDao& dao, int64_t project_id,
         ev.success = true;
         ev.created_gids = std::move(gids);
         ev.message = "Downloaded & imported " + item.name;
+        return ev;
+      });
+}
+
+bool JobManager::launch_synthetic_cohort_generation(dao::ProjectDao& dao, int64_t project_id,
+                                                    int n_subjects, const std::string& cohort_tag,
+                                                    double sim_length_ms) {
+  const int count = std::clamp(n_subjects, 1, 64);
+  const double len_ms = std::max(40.0, sim_length_ms);
+  return launch_generic_task(
+      JobKind::CohortBatch, "Generating Synthetic Cohort...",
+      [this, &dao, project_id, count, cohort_tag, len_ms](
+          const std::atomic<bool>& cancel) -> JobCompletionEvent {
+        JobCompletionEvent ev;
+        ev.kind = JobKind::CohortBatch;
+        ev.title = "Synthetic Cohort";
+
+        for (int i = 0; i < count; ++i) {
+          if (cancel.load()) throw JobCancelled();
+          char sub_buf[32];
+          std::snprintf(sub_buf, sizeof(sub_buf), "sub-%02d", i + 1);
+          const std::string subj(sub_buf);
+          const std::string tag = cohort_tag.empty() ? ((i % 2 == 0) ? "CTRL" : "CASE") : cohort_tag;
+
+          auto conn = ConnectivityData::make_synthetic_test(8, 0.20 + 0.018 * static_cast<double>(i));
+          const double wscale = 0.85 + 0.05 * static_cast<double>(i);
+          for (double& w : conn.weights) w *= wscale;
+          conn.title = subj + "_Conn8";
+          conn.subject = subj;
+          conn.user_tags[0] = tag;
+
+          auto mosaic = MosaicConfigData::make_default_for_connectivity(conn, "Generic2dOscillator");
+          mosaic.title = subj + "_Mosaic";
+          mosaic.subject = subj;
+          mosaic.user_tags[0] = tag;
+          mosaic.simulation_length_ms = len_ms;
+          const double g_val = 0.06 + 0.025 * static_cast<double>(i);
+          if (!mosaic.subnets.empty()) mosaic.subnets[0].intra_a = g_val;
+          char gbuf[32];
+          std::snprintf(gbuf, sizeof(gbuf), "G=%.3f", g_val);
+          conn.user_tags[1] = gbuf;
+          mosaic.user_tags[1] = gbuf;
+
+          std::string err;
+          auto lowered = mosaic.lower_to_ir(conn, nullptr, nullptr, nullptr, nullptr, &err);
+          if (!lowered) throw std::runtime_error(err);
+          auto net = tvb::ir::compile_network(lowered->net);
+          auto plan = tvb::ir::plan_monitors(net, lowered->mons);
+          tvb::ir::IrRunner runner(net, plan);
+          auto outs = runner.run(lowered->total_steps);
+          runner.finalize_partial_tails();
+          auto tails = runner.drain();
+          for (size_t mi = 0; mi < std::min(outs.size(), tails.size()); ++mi) {
+            outs[mi].data.insert(outs[mi].data.end(), tails[mi].data.begin(), tails[mi].data.end());
+            outs[mi].n_emit += tails[mi].n_emit;
+          }
+          if (cancel.load()) throw JobCancelled();
+
+          const int64_t op_id = dao.register_operation(project_id, "CohortSyntheticGen", "4-FINISHED", {});
+          if (!dao.store_connectivity(project_id, conn, op_id, {}, &err)) throw std::runtime_error(err);
+          if (!dao.store_mosaic(project_id, mosaic, &conn, op_id, {conn.gid.str()}, &err)) {
+            throw std::runtime_error(err);
+          }
+
+          ev.created_gids.push_back(conn.gid.str());
+          ev.created_types.push_back("Connectivity");
+          ev.created_gids.push_back(mosaic.gid.str());
+          ev.created_types.push_back("MosaicNetwork");
+
+          if (!plan->monitors.empty()) {
+            const auto& cm = plan->monitors[0];
+            TimeSeriesData ts;
+            ts.time_series_type = "TimeSeriesRegion";
+            ts.title = subj + "_TimeSeries";
+            ts.subject = subj;
+            ts.user_tags = mosaic.user_tags;
+            const int64_t n_emit = (!outs.empty()) ? outs[0].n_emit : 0;
+            ts.shape = {std::max<int64_t>(1, n_emit), cm.n_voi, cm.n_space, cm.n_out_modes};
+            ts.sample_period = cm.period;
+            ts.connectivity_gid = conn.gid;
+            ts.space_labels = conn.region_labels;
+            if (!outs.empty() && !outs[0].data.empty()) ts.data = std::move(outs[0].data);
+            else ts.data.assign(static_cast<size_t>(cm.n_voi * cm.n_space * cm.n_out_modes), 0.0f);
+            ts.configure();
+            if (!dao.store_timeseries(project_id, ts, op_id, {mosaic.gid.str(), conn.gid.str()}, &err)) {
+              throw std::runtime_error(err);
+            }
+            ev.created_gids.push_back(ts.gid.str());
+            ev.created_types.push_back("TimeSeriesRegion");
+          }
+
+          set_status("Cohort subject " + std::to_string(i + 1) + "/" + std::to_string(count),
+                     static_cast<double>(i + 1) / static_cast<double>(count));
+        }
+
+        ev.success = true;
+        ev.message = "Generated " + std::to_string(count) + "-subject cohort (" +
+                     std::to_string(ev.created_gids.size()) + " datatypes).";
+        return ev;
+      });
+}
+
+bool JobManager::launch_cohort_directory_import(dao::ProjectDao& dao, int64_t project_id,
+                                                const std::string& dir_path,
+                                                const std::string& cohort_tag) {
+  return launch_generic_task(
+      JobKind::CohortBatch, "Scanning Cohort Directory...",
+      [this, &dao, project_id, dir_path, cohort_tag](
+          const std::atomic<bool>& cancel) -> JobCompletionEvent {
+        JobCompletionEvent ev;
+        ev.kind = JobKind::CohortBatch;
+        ev.title = "Cohort Directory Import";
+
+        const auto cands = io::scan_cohort_directory(dir_path);
+        if (cands.empty()) {
+          throw std::runtime_error("No importable neuroimaging files found in " + dir_path);
+        }
+
+        int n_files_ok = 0;
+        for (size_t k = 0; k < cands.size(); ++k) {
+          if (cancel.load()) throw JobCancelled();
+          const auto& c = cands[k];
+          auto res = io::import_file_auto(dao, project_id, c.path);
+          if (res.ok) {
+            ++n_files_ok;
+            for (const auto& gid : res.imported_gids) {
+              if (auto rec = dao.find_record(gid)) {
+                const std::string final_subj =
+                    (!rec->subject.empty() && rec->subject != "John Doe")
+                        ? rec->subject : c.inferred_subject;
+                auto tags = rec->user_tags;
+                if (!cohort_tag.empty()) tags[0] = cohort_tag;
+                dao.update_datatype_metadata(gid, rec->title, final_subj, rec->state, tags);
+              }
+              ev.created_gids.push_back(gid);
+            }
+            ev.created_types.insert(ev.created_types.end(),
+                                    res.imported_types.begin(), res.imported_types.end());
+          }
+          set_status("Importing cohort " + std::to_string(k + 1) + "/" + std::to_string(cands.size()),
+                     static_cast<double>(k + 1) / static_cast<double>(cands.size()));
+        }
+
+        if (n_files_ok == 0) {
+          throw std::runtime_error("Failed importing scanned cohort files from " + dir_path);
+        }
+        ev.success = true;
+        ev.message = "Imported " + std::to_string(n_files_ok) + "/" +
+                     std::to_string(cands.size()) + " cohort files.";
+        return ev;
+      });
+}
+
+bool JobManager::launch_cohort_analyzer(dao::ProjectDao& dao, int64_t project_id,
+                                        const std::vector<std::string>& ts_gids,
+                                        int analyzer_idx, int fcd_win, int fcd_step, int max_lag) {
+  std::vector<std::string> unique_gids;
+  std::set<std::string> seen;
+  for (const auto& g : ts_gids) {
+    if (!g.empty() && seen.insert(g).second) unique_gids.push_back(g);
+  }
+  return launch_generic_task(
+      JobKind::CohortBatch, "Running Cohort Batch Analyzer...",
+      [this, &dao, project_id, unique_gids, analyzer_idx, fcd_win, fcd_step, max_lag](
+          const std::atomic<bool>& cancel) -> JobCompletionEvent {
+        JobCompletionEvent ev;
+        ev.kind = JobKind::CohortBatch;
+        ev.title = "Cohort Batch Analyzer";
+        if (unique_gids.empty()) throw std::runtime_error("No TimeSeries selected for cohort analysis.");
+
+        std::vector<double> mean_acc;
+        std::vector<int64_t> mean_shape;
+        MatrixAnalysisData mean_tmpl;
+        std::vector<std::string> mean_inputs;
+        int mean_count = 0;
+
+        for (size_t i = 0; i < unique_gids.size(); ++i) {
+          if (cancel.load()) throw JobCancelled();
+          const std::string& gid = unique_gids[i];
+          auto rec = dao.find_record(gid);
+          auto ts = dao.load_timeseries(gid);
+          if (!rec || !ts) continue;
+
+          MatrixAnalysisData res;
+          switch (analyzer_idx) {
+            case 1: res = analyzers::compute_fcd(*ts, fcd_win, fcd_step); break;
+            case 2: res = analyzers::compute_cross_correlation(*ts, max_lag); break;
+            case 3: res = analyzers::compute_fourier_spectrum(*ts); break;
+            case 4: res = analyzers::compute_coherence_spectrum(*ts); break;
+            case 5: res = analyzers::compute_wavelet_scalogram(*ts); break;
+            case 6: res = analyzers::compute_pca(*ts); break;
+            case 0:
+            default: res = analyzers::compute_pearson_fc(*ts); break;
+          }
+          res.subject = rec->subject;
+          res.user_tags = rec->user_tags;
+          if (!rec->subject.empty() && rec->subject != "John Doe") {
+            res.title = rec->subject + " - " + res.analysis_kind;
+          }
+
+          std::string err;
+          const int64_t op_id = dao.register_operation(project_id, res.analysis_kind, "4-FINISHED", {gid});
+          if (dao.store_matrix_analysis(project_id, res, op_id, {gid}, &err)) {
+            ev.created_gids.push_back(res.gid.str());
+            ev.created_types.push_back(res.type_name());
+            if (mean_count == 0) {
+              mean_shape = res.shape;
+              mean_acc = res.array_data;
+              mean_tmpl = res;
+              mean_inputs.push_back(res.gid.str());
+              mean_count = 1;
+            } else if (res.shape == mean_shape && res.array_data.size() == mean_acc.size()) {
+              for (size_t k = 0; k < mean_acc.size(); ++k) mean_acc[k] += res.array_data[k];
+              mean_inputs.push_back(res.gid.str());
+              ++mean_count;
+            }
+          }
+          set_status("Analyzed " + std::to_string(i + 1) + "/" + std::to_string(unique_gids.size()),
+                     static_cast<double>(i + 1) / static_cast<double>(unique_gids.size()));
+        }
+
+        if (mean_count >= 2 && !mean_acc.empty()) {
+          for (double& v : mean_acc) v /= static_cast<double>(mean_count);
+          MatrixAnalysisData grp;
+          grp.analysis_kind = mean_tmpl.analysis_kind;
+          grp.title = "CohortMean_" + mean_tmpl.analysis_kind + "_N" + std::to_string(mean_count);
+          grp.subject = "COHORT_MEAN";
+          grp.user_tags[0] = "COHORT_MEAN";
+          grp.shape = std::move(mean_shape);
+          grp.array_data = std::move(mean_acc);
+          grp.labels = mean_tmpl.labels;
+          grp.frequencies = mean_tmpl.frequencies;
+          grp.time_axis = mean_tmpl.time_axis;
+          grp.connectivity_gid = mean_tmpl.connectivity_gid;
+          std::string err;
+          const int64_t mop = dao.register_operation(project_id, "CohortMean", "4-FINISHED", mean_inputs);
+          if (dao.store_matrix_analysis(project_id, grp, mop, mean_inputs, &err)) {
+            ev.created_gids.push_back(grp.gid.str());
+            ev.created_types.push_back(grp.type_name());
+          }
+        }
+
+        if (ev.created_gids.empty()) {
+          throw std::runtime_error("Cohort analyzer produced no valid results.");
+        }
+        ev.success = true;
+        ev.message = "Analyzed " + std::to_string(mean_count) + " cohort TimeSeries" +
+                     (mean_count >= 2 ? " + stored COHORT_MEAN." : ".");
+        return ev;
+      });
+}
+
+bool JobManager::launch_cohort_inference(dao::ProjectDao& dao, int64_t project_id,
+                                         const AmortizedPosteriorData& posterior,
+                                         const std::vector<std::string>& ts_gids,
+                                         int64_t n_samples, double burn_in_ms,
+                                         const ConnectivityData* fallback_conn) {
+  AmortizedPosteriorData p_copy = posterior;
+  std::optional<ConnectivityData> fconn_copy =
+      fallback_conn ? std::optional<ConnectivityData>(*fallback_conn) : std::nullopt;
+  std::vector<std::string> unique_gids;
+  std::set<std::string> seen;
+  for (const auto& g : ts_gids) {
+    if (!g.empty() && seen.insert(g).second) unique_gids.push_back(g);
+  }
+  return launch_generic_task(
+      JobKind::CohortBatch, "Running Cohort Amortized SBI...",
+      [this, &dao, project_id, p_copy = std::move(p_copy), fconn_copy, unique_gids, n_samples, burn_in_ms](
+          const std::atomic<bool>& cancel) mutable -> JobCompletionEvent {
+        JobCompletionEvent ev;
+        ev.kind = JobKind::CohortBatch;
+        ev.title = "Cohort SBI Inference";
+        if (unique_gids.empty()) throw std::runtime_error("No TimeSeries available for cohort SBI.");
+
+        std::string err;
+        if (!p_copy.ensure_hydrated(&err)) throw std::runtime_error(err);
+        const auto& post = *p_copy.runtime_posterior;
+        const int D = post.param_dim();
+        const int F = post.feature_dim();
+
+        std::vector<std::string> fnames = p_copy.feature_names.empty()
+            ? std::vector<std::string>{"mean", "std", "rms", "average_power"}
+            : p_copy.feature_names;
+        double burn = burn_in_ms;
+        if (!p_copy.feature_config_json.empty()) {
+          nlohmann::json fj = nlohmann::json::parse(p_copy.feature_config_json, nullptr, false);
+          if (fj.is_object()) {
+            if (fj.contains("feature_names") && fj["feature_names"].is_array() && !fj["feature_names"].empty()) {
+              fnames = fj["feature_names"].get<std::vector<std::string>>();
+            }
+            burn = fj.value("burn_in_ms", burn);
+          }
+        }
+
+        const int64_t N = std::max<int64_t>(50, n_samples);
+        for (size_t si = 0; si < unique_gids.size(); ++si) {
+          if (cancel.load()) throw JobCancelled();
+          const std::string& ts_gid = unique_gids[si];
+          auto rec = dao.find_record(ts_gid);
+          auto ts = dao.load_timeseries(ts_gid);
+          if (!rec || !ts || ts->shape[0] < 2) continue;
+
+          const int T = static_cast<int>(ts->shape[0]);
+          const int V = std::max(1, static_cast<int>(ts->shape[1]));
+          const int S = std::max(1, static_cast<int>(ts->shape[2]));
+          const int M = std::max(1, static_cast<int>(ts->shape[3]));
+          std::vector<double> transposed(static_cast<size_t>(V * S * M * T), 0.0);
+          for (int t = 0; t < T; ++t) {
+            for (int v = 0; v < V; ++v) {
+              for (int s = 0; s < S; ++s) {
+                for (int m = 0; m < M; ++m) {
+                  const size_t src_i = static_cast<size_t>(((t * V + v) * S + s) * M + m);
+                  const size_t dst_i = static_cast<size_t>(((v * S + s) * M + m) * T + t);
+                  if (src_i < ts->data.size()) transposed[dst_i] = static_cast<double>(ts->data[src_i]);
+                }
+              }
+            }
+          }
+
+          tvb::FeatureParams fp;
+          fp.fs = 1000.0 / std::max(1e-6, ts->sample_period);
+          fp.burn_in_ms = std::min(burn, 0.5 * static_cast<double>(T) * ts->sample_period);
+          fp.spatial_reduction = tvb::SpatialReduction::MeanStd;
+          if (!ts->connectivity_gid.is_null()) {
+            if (auto subj_c = dao.load_connectivity(ts->connectivity_gid.str())) {
+              fp.sc_tril = subj_c->tril_weights();
+            }
+          } else if (fconn_copy && !fconn_copy->weights.empty()) {
+            fp.sc_tril = fconn_copy->tril_weights();
+          }
+
+          auto batch = tvb::compute_batch_features_nd(transposed.data(), V, S, M, T, fnames, fp);
+          std::vector<double> x_obs;
+          for (const auto& b : batch) x_obs.insert(x_obs.end(), b.data.begin(), b.data.end());
+          if (static_cast<int>(x_obs.size()) != F) continue;
+          for (double& xv : x_obs) {
+            if (!std::isfinite(xv)) xv = 0.0;
+          }
+
+          std::vector<double> samples(static_cast<size_t>(N * D));
+          std::vector<double> logp(static_cast<size_t>(N));
+          post.sample(x_obs.data(), 1, N, 123u + static_cast<uint64_t>(si), samples.data());
+          post.log_prob(samples.data(), x_obs.data(), N, true, logp.data());
+
+          size_t best_idx = 0;
+          for (size_t k = 1; k < logp.size(); ++k) {
+            if (std::isfinite(logp[k]) && (!std::isfinite(logp[best_idx]) || logp[k] > logp[best_idx])) {
+              best_idx = k;
+            }
+          }
+
+          PosteriorResultData res;
+          res.title = (!rec->subject.empty() && rec->subject != "John Doe")
+              ? (rec->subject + " - SBI Posterior")
+              : (ts->title + " - SBI Posterior");
+          res.subject = rec->subject;
+          res.user_tags = rec->user_tags;
+          res.simulator_gid = ts_gid;
+          res.n_samples = N;
+          res.param_dim = D;
+          res.param_names = p_copy.param_names;
+          res.x_obs = std::move(x_obs);
+          res.map_estimate.resize(static_cast<size_t>(D));
+          res.posterior_mean.resize(static_cast<size_t>(D));
+          res.posterior_std.resize(static_cast<size_t>(D));
+          res.posterior_q05.resize(static_cast<size_t>(D));
+          res.posterior_q50.resize(static_cast<size_t>(D));
+          res.posterior_q95.resize(static_cast<size_t>(D));
+
+          std::vector<double> col(static_cast<size_t>(N));
+          for (int d = 0; d < D; ++d) {
+            res.map_estimate[static_cast<size_t>(d)] = samples[best_idx * static_cast<size_t>(D) + d];
+            double s = 0.0;
+            for (int64_t k = 0; k < N; ++k) {
+              const double v = samples[static_cast<size_t>(k * D + d)];
+              col[static_cast<size_t>(k)] = v;
+              s += v;
+            }
+            const double mu = s / static_cast<double>(N);
+            res.posterior_mean[static_cast<size_t>(d)] = mu;
+            double var = 0.0;
+            for (double v : col) var += (v - mu) * (v - mu);
+            res.posterior_std[static_cast<size_t>(d)] = std::sqrt(var / static_cast<double>(N));
+            std::sort(col.begin(), col.end());
+            res.posterior_q05[static_cast<size_t>(d)] = quantile_sorted(col, 0.05);
+            res.posterior_q50[static_cast<size_t>(d)] = quantile_sorted(col, 0.50);
+            res.posterior_q95[static_cast<size_t>(d)] = quantile_sorted(col, 0.95);
+          }
+
+          std::vector<double> H_mat;
+          post.active_subspace_matrix(res.x_obs.data(), samples.data(),
+                                      std::min<int64_t>(N, 256), H_mat,
+                                      res.active_eigenvalues, res.active_eigenvectors);
+          res.samples = std::move(samples);
+          res.log_prob = std::move(logp);
+
+          const std::vector<std::string> ins = {p_copy.gid.str(), ts_gid};
+          const int64_t op_id = dao.register_operation(project_id, "CohortAmortizedInfer", "4-FINISHED", ins);
+          if (dao.store_posterior_result(project_id, res, op_id, ins, &err)) {
+            ev.created_gids.push_back(res.gid.str());
+            ev.created_types.push_back("PosteriorResult");
+          }
+          set_status("Cohort SBI " + std::to_string(si + 1) + "/" + std::to_string(unique_gids.size()),
+                     static_cast<double>(si + 1) / static_cast<double>(unique_gids.size()));
+        }
+
+        if (ev.created_gids.empty()) {
+          throw std::runtime_error("Cohort SBI produced no matching PosteriorResults (check feature dims).");
+        }
+        ev.success = true;
+        ev.message = "Completed amortized SBI for " + std::to_string(ev.created_gids.size()) + " cohort subjects.";
         return ev;
       });
 }

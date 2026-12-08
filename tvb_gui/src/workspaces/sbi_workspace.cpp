@@ -11,8 +11,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <unordered_map>
 
+#include "../core/resource_monitor.hpp"
 #include "../ui/theme.hpp"
 #include "tvb_features.hpp"
 
@@ -286,6 +289,20 @@ void render_sbi_workspace(app::AppContext& ctx) {
       ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.30f));
       if (ImGui::Button("RUN MONTE CARLO BANK [F5]")) run_stage1_mc(ctx);
       ImGui::PopStyleColor();
+      if (ctx.editing_mosaic && ctx.active_conn) {
+        const double mon_p = ctx.editing_mosaic->monitors.empty()
+            ? 10.0 : ctx.editing_mosaic->monitors[0].period;
+        const auto est = core::estimate_workload(
+            ctx.active_conn->number_of_regions,
+            ctx.editing_mosaic->simulation_length_ms, mon_p,
+            std::max<int64_t>(1, sbi.n_sims), ctx.resource_monitor.snapshot());
+        ImGui::SameLine();
+        ImGui::TextColored(
+            (est.ram_warning || est.disk_warning) ? pal.warn : pal.text_dim,
+            "Est RAM: %s | Est Disk: %s",
+            core::format_bytes(est.est_working_ram_bytes).c_str(),
+            core::format_bytes(est.est_output_disk_bytes).c_str());
+      }
 
       ImGui::Text("Features:"); ImGui::SameLine();
       ImGui::Checkbox("mean", &sbi.feat_mean); ImGui::SameLine();
@@ -501,7 +518,144 @@ void render_sbi_workspace(app::AppContext& ctx) {
       if (ImGui::Button("SAMPLE POSTERIOR [F5]")) run_stage4_infer(ctx);
       ImGui::PopStyleColor();
 
-      if (ctx.active_posterior_result) {
+      const auto cohort_ts = ctx.resolve_cohort_timeseries_gids();
+      ImGui::SameLine();
+      char cbtn[96];
+      std::snprintf(cbtn, sizeof(cbtn), "BATCH INFER COHORT (%zu TS)", cohort_ts.size());
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.secondary.x, pal.secondary.y, pal.secondary.z, 0.25f));
+      if (ImGui::Button(cbtn) && !cohort_ts.empty()) {
+        if (!ctx.active_posterior && !sbi.post_gid.empty()) {
+          ctx.active_posterior = ctx.dao->load_posterior(sbi.post_gid);
+        }
+        if (ctx.active_posterior) {
+          ctx.jobs.launch_cohort_inference(
+              *ctx.dao, ctx.active_project.id, *ctx.active_posterior, cohort_ts,
+              sbi.inf_samples, sbi.burn_in_ms,
+              ctx.active_conn ? &(*ctx.active_conn) : nullptr);
+        } else {
+          ctx.toast("Assign or train an AmortizedPosterior first.");
+        }
+      }
+      ImGui::PopStyleColor();
+
+      std::vector<dao::DataTypeRecord> pr_recs;
+      for (const auto& r : ctx.project_records) {
+        if (r.type.find("PosteriorResult") != std::string::npos) pr_recs.push_back(r);
+      }
+      static int stage4_view = 0;  // 0=Single Corner Plot, 1=Cohort Forest Plot
+      if (pr_recs.size() >= 2) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton(stage4_view == 0 ? "VIEW: COHORT FOREST PLOT" : "VIEW: SINGLE CORNER PLOT")) {
+          stage4_view = (stage4_view == 0) ? 1 : 0;
+        }
+      } else {
+        stage4_view = 0;
+      }
+
+      if (stage4_view == 1 && pr_recs.size() >= 2) {
+        static std::unordered_map<std::string, PosteriorResultData> forest_cache;
+        static int forest_dim = 0;
+        if (forest_cache.size() > 128) forest_cache.clear();
+
+        struct ForestEntry {
+          std::string gid;
+          std::string label;
+          std::string tag;
+          const PosteriorResultData* pr = nullptr;
+        };
+        std::vector<ForestEntry> entries;
+        for (const auto& rec : pr_recs) {
+          auto it = forest_cache.find(rec.gid);
+          if (it == forest_cache.end()) {
+            if (auto loaded = ctx.dao->load_posterior_result(rec.gid)) {
+              it = forest_cache.emplace(rec.gid, std::move(*loaded)).first;
+            }
+          }
+          if (it != forest_cache.end() && it->second.param_dim > 0) {
+            std::string lbl = (!rec.subject.empty() && rec.subject != "John Doe")
+                ? rec.subject : rec.title;
+            entries.push_back({rec.gid, lbl, rec.user_tags[0], &it->second});
+          }
+        }
+
+        if (!entries.empty()) {
+          const int max_d = static_cast<int>(entries[0].pr->param_dim);
+          forest_dim = std::clamp(forest_dim, 0, std::max(0, max_d - 1));
+          const std::string p_name =
+              (forest_dim < static_cast<int>(entries[0].pr->param_names.size()))
+                  ? entries[0].pr->param_names[static_cast<size_t>(forest_dim)]
+                  : ("theta_" + std::to_string(forest_dim));
+          ImGui::SetNextItemWidth(160.0f);
+          if (ImGui::BeginCombo("Forest Parameter", p_name.c_str())) {
+            for (int d = 0; d < max_d; ++d) {
+              const std::string nm =
+                  (d < static_cast<int>(entries[0].pr->param_names.size()))
+                      ? entries[0].pr->param_names[static_cast<size_t>(d)]
+                      : ("theta_" + std::to_string(d));
+              if (ImGui::Selectable(nm.c_str(), d == forest_dim)) forest_dim = d;
+            }
+            ImGui::EndCombo();
+          }
+
+          const int cnt = static_cast<int>(entries.size());
+          std::vector<double> xs(static_cast<size_t>(cnt)), ys(static_cast<size_t>(cnt));
+          std::vector<double> neg(static_cast<size_t>(cnt)), pos(static_cast<size_t>(cnt));
+          std::vector<const char*> tick_lbls(static_cast<size_t>(cnt));
+          for (int i = 0; i < cnt; ++i) {
+            const auto* pr = entries[static_cast<size_t>(i)].pr;
+            const size_t d = static_cast<size_t>(std::min<int64_t>(forest_dim, pr->param_dim - 1));
+            xs[static_cast<size_t>(i)] = static_cast<double>(i);
+            const double mu = (d < pr->posterior_mean.size()) ? pr->posterior_mean[d] : 0.0;
+            const double q05 = (d < pr->posterior_q05.size()) ? pr->posterior_q05[d] : mu;
+            const double q95 = (d < pr->posterior_q95.size()) ? pr->posterior_q95[d] : mu;
+            ys[static_cast<size_t>(i)] = mu;
+            neg[static_cast<size_t>(i)] = std::max(0.0, mu - q05);
+            pos[static_cast<size_t>(i)] = std::max(0.0, q95 - mu);
+            tick_lbls[static_cast<size_t>(i)] = entries[static_cast<size_t>(i)].label.c_str();
+          }
+
+          const float avail_w = ImGui::GetContentRegionAvail().x;
+          const float avail_h = std::max(220.0f, ImGui::GetContentRegionAvail().y - 8.0f);
+          if (ImPlot::BeginPlot(("COHORT FOREST PLOT // " + p_name).c_str(),
+                                ImVec2(avail_w * 0.56f, avail_h))) {
+            ImPlot::SetupAxes("Subject", p_name.c_str(), ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+            ImPlot::SetupAxisTicks(ImAxis_X1, xs.data(), cnt, tick_lbls.data());
+            ImPlot::PlotErrorBars("90% CI", xs.data(), ys.data(), neg.data(), pos.data(), cnt,
+                                  ImPlotSpec(ImPlotProp_LineColor, pal.secondary, ImPlotProp_LineWeight, 2.0f));
+            ImPlot::PlotScatter("Mean", xs.data(), ys.data(), cnt,
+                                ImPlotSpec(ImPlotProp_Marker, ImPlotMarker_Circle,
+                                           ImPlotProp_MarkerSize, 6.0f,
+                                           ImPlotProp_MarkerFillColor, pal.accent));
+            ImPlot::EndPlot();
+          }
+          ImGui::SameLine();
+          if (ImGui::BeginTable("forest_tbl", 5,
+                                ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+                                ImVec2(0, avail_h))) {
+            ImGui::TableSetupColumn("Subject");
+            ImGui::TableSetupColumn("Tag");
+            ImGui::TableSetupColumn("MAP");
+            ImGui::TableSetupColumn("Mean+-Std");
+            ImGui::TableSetupColumn("[q05, q95]");
+            ImGui::TableHeadersRow();
+            for (const auto& e : entries) {
+              const size_t d = static_cast<size_t>(std::min<int64_t>(forest_dim, e.pr->param_dim - 1));
+              ImGui::PushID(e.gid.c_str());
+              ImGui::TableNextRow();
+              ImGui::TableSetColumnIndex(0);
+              if (ImGui::Selectable(e.label.c_str(), e.gid == ctx.selected_gid)) {
+                ctx.select_and_load_gid(e.gid);
+              }
+              ImGui::TableSetColumnIndex(1); ImGui::TextColored(pal.secondary, "%s", e.tag.c_str());
+              ImGui::TableSetColumnIndex(2); ImGui::Text("%.3g", e.pr->map_estimate[d]);
+              ImGui::TableSetColumnIndex(3); ImGui::Text("%.3g+-%.2g", e.pr->posterior_mean[d], e.pr->posterior_std[d]);
+              ImGui::TableSetColumnIndex(4); ImGui::Text("[%.3g, %.3g]", e.pr->posterior_q05[d], e.pr->posterior_q95[d]);
+              ImGui::PopID();
+            }
+            ImGui::EndTable();
+          }
+        }
+      } else if (ctx.active_posterior_result) {
         const auto& res = *ctx.active_posterior_result;
         const int D = static_cast<int>(std::min<int64_t>(5, res.param_dim));
         const int N = static_cast<int>(res.n_samples);

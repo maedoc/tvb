@@ -17,6 +17,7 @@ enum class ThemePreset {
   PhosphorCrt = 0,
   AmberTerminal = 1,
   Synthwave = 2,
+  BorlandTui = 3,
 };
 
 struct RetroPalette {
@@ -42,6 +43,11 @@ ThemePreset active_theme();
 void apply_theme(ThemePreset preset);
 void cycle_theme();
 void register_custom_colormaps();
+
+bool crt_overlay_enabled();
+void set_crt_overlay_enabled(bool enabled);
+void toggle_crt_overlay();
+void draw_crt_bezel_overlay();
 
 // Retro HUD helper widgets
 void draw_led_badge(const char* label, const ImVec4& col, bool active = true);

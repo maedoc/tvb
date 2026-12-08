@@ -934,5 +934,88 @@ ImportResult import_file_auto(dao::ProjectDao& dao, int64_t project_id,
   return res;
 }
 
+std::vector<CohortCandidateFile> scan_cohort_directory(const std::string& root_dir,
+                                                       const std::string& fallback_subject) {
+  std::vector<CohortCandidateFile> out;
+  std::error_code ec;
+  const fs::path root(root_dir);
+  if (root_dir.empty() || !fs::exists(root, ec) || !fs::is_directory(root, ec)) {
+    return out;
+  }
+
+  auto is_supported = [](const fs::path& p) -> bool {
+    const std::string fn = to_lower(p.filename().string());
+    if (fn.size() > 7 && fn.substr(fn.size() - 7) == ".nii.gz") return true;
+    const std::string ext = to_lower(p.extension().string());
+    return ext == ".h5" || ext == ".zip" || ext == ".csv" || ext == ".tsv" ||
+           ext == ".txt" || ext == ".npy" || ext == ".npz" || ext == ".obj" || ext == ".nii";
+  };
+
+  auto extract_sub_token = [](const std::string& comp) -> std::string {
+    std::string lc = to_lower(comp);
+    // Strip compound/single extension if present in leaf filename
+    if (lc.size() > 7 && lc.substr(lc.size() - 7) == ".nii.gz") {
+      lc = lc.substr(0, lc.size() - 7);
+    } else {
+      const size_t dot = lc.rfind('.');
+      if (dot != std::string::npos && dot > 0) lc = lc.substr(0, dot);
+    }
+    const std::string orig = comp.substr(0, lc.size());
+    if (lc.rfind("sub-", 0) == 0 && lc.size() > 4) {
+      const size_t sep = orig.find('_', 4);
+      return (sep == std::string::npos) ? orig : orig.substr(0, sep);
+    }
+    if (lc.rfind("sub_", 0) == 0 && lc.size() > 4) {
+      const size_t sep = orig.find('_', 4);
+      return (sep == std::string::npos) ? orig : orig.substr(0, sep);
+    }
+    return "";
+  };
+
+  for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec);
+       it != fs::recursive_directory_iterator(); it.increment(ec)) {
+    const fs::path p = it->path();
+    const std::string fname = p.filename().string();
+    if (!fname.empty() && fname[0] == '.') {
+      if (it->is_directory(ec)) it.disable_recursion_pending();
+      continue;
+    }
+    if (!it->is_regular_file(ec) || !is_supported(p)) continue;
+
+    fs::path rel = fs::relative(p, root, ec);
+    std::vector<std::string> parts;
+    for (const auto& part : rel) {
+      const std::string s = part.string();
+      if (!s.empty() && s != ".") parts.push_back(s);
+    }
+
+    std::string subj;
+    for (auto rit = parts.rbegin(); rit != parts.rend(); ++rit) {
+      subj = extract_sub_token(*rit);
+      if (!subj.empty()) break;
+    }
+    if (subj.empty()) {
+      const fs::path parent = p.parent_path();
+      if (!parent.empty() && parent != root && !parent.filename().empty()) {
+        subj = parent.filename().string();
+      } else {
+        subj = fallback_subject.empty() ? "CohortSubject" : fallback_subject;
+      }
+    }
+
+    CohortCandidateFile cand;
+    cand.path = p.string();
+    cand.inferred_subject = subj;
+    cand.bytes = static_cast<uint64_t>(it->file_size(ec));
+    out.push_back(std::move(cand));
+  }
+
+  std::sort(out.begin(), out.end(),
+            [](const CohortCandidateFile& a, const CohortCandidateFile& b) {
+              return a.path < b.path;
+            });
+  return out;
+}
+
 }  // namespace io
 }  // namespace tvb_gui

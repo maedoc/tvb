@@ -48,5 +48,17 @@ ImportResult import_obj_surface(dao::ProjectDao& dao, int64_t project_id,
 ImportResult import_nifti_volume(dao::ProjectDao& dao, int64_t project_id,
                                  const std::string& nii_path);
 
+struct CohortCandidateFile {
+  std::string path;
+  std::string inferred_subject;
+  uint64_t bytes = 0;
+};
+
+// Recursively scans a cohort/BIDS directory for supported neuroimaging files and
+// infers subject IDs (e.g. `sub-01` from folder/filename tokens).
+std::vector<CohortCandidateFile> scan_cohort_directory(
+    const std::string& root_dir,
+    const std::string& fallback_subject = "CohortSubject");
+
 }  // namespace io
 }  // namespace tvb_gui

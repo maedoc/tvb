@@ -211,9 +211,11 @@ int run_self_test(const std::string& storage_dir) {
   }
 
   ctx.refresh_project_state();
+  ctx.resource_monitor.force_sample(
+      ctx.estimate_loaded_cache_bytes(), 0ULL, ctx.cached_total_tvb_bytes, storage_dir);
   std::cout << "[SELF-TEST] Persisted " << ctx.project_records.size() << " datatypes.\n";
 
-  // 9. Headless SDL2 + Dear ImGui + ImPlot 6-Workspace UI Render Pass
+  // 9. Headless SDL2 + Dear ImGui + ImPlot 6-Workspace + Telemetry/Tutorial UI Render Pass
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
     std::cerr << "[SELF-TEST] SDL_Init failed: " << SDL_GetError() << "\n";
     return 1;
@@ -230,9 +232,18 @@ int run_self_test(const std::string& storage_dir) {
   io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
   io.Fonts->SetTexID(static_cast<ImTextureID>(1ULL));
 
-  tvb_gui::ui::apply_theme(tvb_gui::ui::ThemePreset::PhosphorCrt);
+  ctx.tutorial.open = true;
+  ctx.show_telemetry_panel = true;
+  const tvb_gui::ui::ThemePreset themes[4] = {
+      tvb_gui::ui::ThemePreset::PhosphorCrt,
+      tvb_gui::ui::ThemePreset::AmberTerminal,
+      tvb_gui::ui::ThemePreset::Synthwave,
+      tvb_gui::ui::ThemePreset::BorlandTui,
+  };
 
   for (int ws = 0; ws < 6; ++ws) {
+    tvb_gui::ui::apply_theme(themes[ws % 4]);
+    if (ws == 0) ctx.data_subtab = 1;  // Exercise Projects & Cohort Matrix tab
     app.set_workspace(static_cast<tvb_gui::ui::WorkspaceId>(ws));
     ImGui::NewFrame();
     app.render_frame();
@@ -243,6 +254,11 @@ int run_self_test(const std::string& storage_dir) {
       return 1;
     }
   }
+  ctx.data_subtab = 2;  // Exercise Provenance DAG tab
+  app.set_workspace(tvb_gui::ui::WorkspaceId::Data);
+  ImGui::NewFrame();
+  app.render_frame();
+  ImGui::Render();
 
   app.shutdown();
   ImPlot::DestroyContext();

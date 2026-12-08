@@ -6,16 +6,20 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "../core/datatypes.hpp"
+#include "../core/resource_monitor.hpp"
 #include "../dao/project_dao.hpp"
 #include "../io/data_downloader.hpp"
 #include "../ui/command_palette.hpp"
 #include "../ui/keymap.hpp"
+#include "../ui/tutorial.hpp"
 #include "../viz/gl_viewport.hpp"
 #include "../viz/plots_2d.hpp"
 #include "job_manager.hpp"
@@ -126,6 +130,17 @@ struct AppContext {
   SweepUiState sweep_ui;
   SbiUiState sbi_ui;
 
+  enum class TreeGroupMode { Flat = 0, BySubject = 1, ByType = 2, ByTag = 3 };
+  TreeGroupMode tree_group_mode = TreeGroupMode::Flat;
+  int data_subtab = 0;
+  std::unordered_set<std::string> marked_gids;
+  std::string active_subject;
+  std::vector<dao::ProjectSummary> project_summaries;
+  core::ResourceMonitor resource_monitor;
+  uint64_t cached_total_tvb_bytes = 0;
+  bool show_telemetry_panel = false;
+  ui::TutorialState tutorial;
+
   viz::GlViewport gl_viewport;
   viz::TimeSeriesPlotState ts_plot;
   viz::ConnectivityPlotState conn_plot;
@@ -141,6 +156,10 @@ struct AppContext {
   void generate_synthetic_test_kit();
   void pin_to_sweep(const SweepTargetInfo& st);
   void pin_to_prior(const SweepTargetInfo& st);
+  uint64_t estimate_loaded_cache_bytes() const;
+  uint64_t purge_inactive_ram_cache();
+  std::vector<std::string> resolve_cohort_timeseries_gids() const;
+  void focus_subject(const std::string& subj);
 
   // Unified drop target accepting BOTH mouse DragDrop ("TVB_GID") & keyboard [p] yank-paste.
   bool accept_gid_slot(const char* slot_label,

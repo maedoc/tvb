@@ -32,6 +32,7 @@ enum class JobKind {
   Inference,
   Analyzer,
   Download,
+  CohortBatch,
 };
 
 struct SweepJobSpec {
@@ -167,6 +168,25 @@ class JobManager {
 
   bool launch_download_item(dao::ProjectDao& dao, int64_t project_id,
                             const io::CatalogDataset& item);
+
+  bool launch_synthetic_cohort_generation(dao::ProjectDao& dao, int64_t project_id,
+                                          int n_subjects, const std::string& cohort_tag,
+                                          double sim_length_ms = 80.0);
+
+  bool launch_cohort_directory_import(dao::ProjectDao& dao, int64_t project_id,
+                                      const std::string& dir_path,
+                                      const std::string& cohort_tag);
+
+  bool launch_cohort_analyzer(dao::ProjectDao& dao, int64_t project_id,
+                              const std::vector<std::string>& ts_gids,
+                              int analyzer_idx, int fcd_win = 20, int fcd_step = 4,
+                              int max_lag = 20);
+
+  bool launch_cohort_inference(dao::ProjectDao& dao, int64_t project_id,
+                               const AmortizedPosteriorData& posterior,
+                               const std::vector<std::string>& ts_gids,
+                               int64_t n_samples = 400, double burn_in_ms = 20.0,
+                               const ConnectivityData* fallback_conn = nullptr);
 
   bool launch_generic_task(JobKind kind, const std::string& label,
                            std::function<JobCompletionEvent(const std::atomic<bool>&)> task);
