@@ -1,0 +1,220 @@
+// -*- coding: utf-8 -*-
+// TheVirtualBrain-Native-GUI ("tvb-studio").
+// Copyright (C) 2012-2025 Baycrest Centre for Geriatric Care and others.
+// Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+
+#include "workspaces.hpp"
+
+#include <imgui.h>
+#include <implot.h>
+
+#include <algorithm>
+#include <cmath>
+
+#include "../ui/theme.hpp"
+
+namespace tvb_gui {
+namespace workspaces {
+
+void run_sweep_workspace_primary(app::AppContext& ctx) {
+  auto& sui = ctx.sweep_ui;
+  if (!ctx.editing_mosaic && !sui.mosaic_gid.empty()) {
+    ctx.editing_mosaic = ctx.dao->load_mosaic(sui.mosaic_gid);
+  }
+  if (!ctx.editing_mosaic || !ctx.active_conn) {
+    ctx.toast("PSE Sweep requires Mosaic + Connectivity.");
+    return;
+  }
+  if (sui.pinned_targets.empty()) {
+    const auto avail = ctx.editing_mosaic->available_sweep_params();
+    if (!avail.empty()) ctx.pin_to_sweep(avail[0]);
+    if (avail.size() >= 3) ctx.pin_to_sweep(avail[2]);  // noise nsig
+  }
+  if (sui.pinned_targets.empty()) return;
+
+  app::SweepJobSpec job;
+  job.mosaic = *ctx.editing_mosaic;
+  job.conn = *ctx.active_conn;
+  if (ctx.active_surf) job.surf = *ctx.active_surf;
+  if (ctx.active_rm) job.rm = *ctx.active_rm;
+  if (ctx.active_proj) job.proj = *ctx.active_proj;
+  if (ctx.active_sensors) job.sensors = *ctx.active_sensors;
+  job.axis_targets = sui.pinned_targets;
+  job.simd_width = sui.simd_width;
+  job.n_threads = sui.n_threads;
+  job.inputs = {job.mosaic.gid.str(), job.conn.gid.str()};
+
+  for (size_t a = 0; a < sui.pinned_targets.size(); ++a) {
+    PseSweepAxis ax;
+    ax.name = sui.pinned_targets[a].key;
+    const double lo = sui.axis_ranges[a][0];
+    const double hi = sui.axis_ranges[a][1];
+    const int n = std::clamp(static_cast<int>(sui.axis_ranges[a][2]), 2, 64);
+    for (int i = 0; i < n; ++i) {
+      ax.values.push_back(lo + (hi - lo) * static_cast<double>(i) / static_cast<double>(n - 1));
+    }
+    job.axes.push_back(std::move(ax));
+  }
+  ctx.jobs.launch_parameter_sweep(*ctx.dao, ctx.active_project.id, std::move(job));
+}
+
+void render_sweep_workspace(app::AppContext& ctx) {
+  const auto& pal = ui::active_palette();
+  auto& sui = ctx.sweep_ui;
+
+  if (ImGui::Begin("PARAMETER SPACE EXPLORATION [F3]")) {
+    ui::draw_section_banner("PSE", "N-D SIMD SweepRunner Grid (Discrete Bubble + Isocline Contour)");
+
+    if (ctx.accept_gid_slot("MosaicNetwork", {"MosaicNetwork"}, sui.mosaic_gid)) {
+      if (auto m = ctx.dao->load_mosaic(sui.mosaic_gid)) ctx.editing_mosaic = *m;
+    }
+
+    if (ctx.editing_mosaic) {
+      const auto avail = ctx.editing_mosaic->available_sweep_params();
+      static int add_idx = 0;
+      add_idx = std::clamp(add_idx, 0, std::max(0, static_cast<int>(avail.size()) - 1));
+      if (!avail.empty()) {
+        ImGui::SetNextItemWidth(260.0f);
+        if (ImGui::BeginCombo("##add_sweep_p", avail[static_cast<size_t>(add_idx)].key.c_str())) {
+          for (size_t i = 0; i < avail.size(); ++i) {
+            if (ImGui::Selectable(avail[i].key.c_str(), static_cast<int>(i) == add_idx)) {
+              add_idx = static_cast<int>(i);
+            }
+          }
+          ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("+ ADD SWEEP AXIS")) ctx.pin_to_sweep(avail[static_cast<size_t>(add_idx)]);
+      }
+      ImGui::SameLine();
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.30f));
+      if (ImGui::Button("LAUNCH SIMD SWEEP [F5]")) run_sweep_workspace_primary(ctx);
+      ImGui::PopStyleColor();
+    }
+
+    for (size_t a = 0; a < sui.pinned_targets.size(); ++a) {
+      ImGui::PushID(static_cast<int>(a));
+      ImGui::TextColored(pal.accent, "Axis %zu: %s", a, sui.pinned_targets[a].key.c_str());
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(85.0f); ImGui::InputDouble("Min", &sui.axis_ranges[a][0], 0.05, 0.5, "%.3f");
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(85.0f); ImGui::InputDouble("Max", &sui.axis_ranges[a][1], 0.05, 0.5, "%.3f");
+      ImGui::SameLine();
+      int n = static_cast<int>(sui.axis_ranges[a][2]);
+      ImGui::SetNextItemWidth(65.0f);
+      if (ImGui::InputInt("Steps", &n)) sui.axis_ranges[a][2] = std::clamp(n, 2, 64);
+      ImGui::SameLine();
+      if (ImGui::SmallButton("DEL")) {
+        sui.pinned_targets.erase(sui.pinned_targets.begin() + static_cast<long>(a));
+        sui.axis_ranges.erase(sui.axis_ranges.begin() + static_cast<long>(a));
+        ImGui::PopID();
+        break;
+      }
+      ImGui::PopID();
+    }
+
+    ImGui::Separator();
+    if (!ctx.active_pse || ctx.active_pse->axes.empty()) {
+      ImGui::TextDisabled("Pin 1 or 2 parameters above (or press S in F2:MOSAIC) and click LAUNCH SIMD SWEEP.");
+      ImGui::End();
+      return;
+    }
+
+    const auto& pse = *ctx.active_pse;
+    const size_t M = pse.metric_names.size();
+    sui.metric_color = std::clamp(sui.metric_color, 0, static_cast<int>(M - 1));
+    sui.metric_size = std::clamp(sui.metric_size, 0, static_cast<int>(M - 1));
+
+    ImGui::SetNextItemWidth(130.0f);
+    if (ImGui::BeginCombo("Color Metric", pse.metric_names[static_cast<size_t>(sui.metric_color)].c_str())) {
+      for (size_t i = 0; i < M; ++i) {
+        if (ImGui::Selectable(pse.metric_names[i].c_str(), static_cast<int>(i) == sui.metric_color))
+          sui.metric_color = static_cast<int>(i);
+      }
+      ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(130.0f);
+    if (ImGui::BeginCombo("Bubble Size", pse.metric_names[static_cast<size_t>(sui.metric_size)].c_str())) {
+      for (size_t i = 0; i < M; ++i) {
+        if (ImGui::Selectable(pse.metric_names[i].c_str(), static_cast<int>(i) == sui.metric_size))
+          sui.metric_size = static_cast<int>(i);
+      }
+      ImGui::EndCombo();
+    }
+
+    const float avail_h = std::max(240.0f, ImGui::GetContentRegionAvail().y - 10.0f);
+    const float half_w = std::max(220.0f, (ImGui::GetContentRegionAvail().x - 16.0f) * 0.5f);
+
+    if (pse.axes.size() >= 2) {
+      const int nx = static_cast<int>(pse.axes[0].values.size());
+      const int ny = static_cast<int>(pse.axes[1].values.size());
+      const int pts = std::min<int>(nx * ny, static_cast<int>(pse.n_points));
+
+      std::vector<double> grid(static_cast<size_t>(nx * ny), 0.0);
+      std::vector<double> bx, by, bz_size;
+      double cmin = 1e30, cmax = -1e30, smax = 1e-9;
+
+      for (int p = 0; p < pts; ++p) {
+        const int ix = p / ny;
+        const int iy = p % ny;
+        const double cv = pse.metric_values[static_cast<size_t>(p * M + sui.metric_color)];
+        const double sv = std::fabs(pse.metric_values[static_cast<size_t>(p * M + sui.metric_size)]);
+        grid[static_cast<size_t>((ny - 1 - iy) * nx + ix)] = cv;
+        cmin = std::min(cmin, cv);
+        cmax = std::max(cmax, cv);
+        smax = std::max(smax, sv);
+        bx.push_back(pse.axes[0].values[static_cast<size_t>(ix)]);
+        by.push_back(pse.axes[1].values[static_cast<size_t>(iy)]);
+        bz_size.push_back(sv);
+      }
+      cmax = std::max(cmin + 1e-6, cmax);
+
+      // Left: Isocline Heatmap
+      ImPlot::PushColormap(pal.cmap_plasma);
+      if (ImPlot::BeginPlot("PSE ISOCLINE FIELD", ImVec2(half_w, avail_h), ImPlotFlags_NoLegend)) {
+        ImPlot::SetupAxes(pse.axes[0].name.c_str(), pse.axes[1].name.c_str());
+        ImPlot::PlotHeatmap("##pse_iso", grid.data(), ny, nx, cmin, cmax, nullptr,
+                            ImPlotPoint(pse.axes[0].values.front(), pse.axes[1].values.front()),
+                            ImPlotPoint(pse.axes[0].values.back(), pse.axes[1].values.back()));
+        ImPlot::EndPlot();
+      }
+      ImPlot::PopColormap();
+
+      ImGui::SameLine();
+      // Right: Discrete PSE Scatter-Bubble
+      if (ImPlot::BeginPlot("PSE DISCRETE BUBBLE GRID", ImVec2(half_w, avail_h), ImPlotFlags_NoLegend)) {
+        ImPlot::SetupAxes(pse.axes[0].name.c_str(), pse.axes[1].name.c_str());
+        ImPlot::SetupFinish();
+        ImDrawList* dl = ImPlot::GetPlotDrawList();
+        for (int p = 0; p < pts; ++p) {
+          const ImVec2 pix = ImPlot::PlotToPixels(bx[static_cast<size_t>(p)], by[static_cast<size_t>(p)]);
+          const float cn = static_cast<float>((pse.metric_values[static_cast<size_t>(p * M + sui.metric_color)] - cmin) / (cmax - cmin));
+          const float sn = static_cast<float>(bz_size[static_cast<size_t>(p)] / smax);
+          const ImVec4 col(0.15f + 0.85f * cn, 0.90f * (1.0f - 0.5f * cn), 0.30f + 0.65f * (1.0f - cn), 0.88f);
+          dl->AddCircleFilled(pix, 4.0f + 12.0f * sn, ImGui::ColorConvertFloat4ToU32(col));
+          dl->AddCircle(pix, 4.0f + 12.0f * sn, ImGui::ColorConvertFloat4ToU32(pal.border));
+        }
+        ImPlot::EndPlot();
+      }
+    } else {
+      // 1D sweep curve
+      const int nx = static_cast<int>(pse.axes[0].values.size());
+      std::vector<double> ys(static_cast<size_t>(nx));
+      for (int i = 0; i < nx; ++i) {
+        ys[static_cast<size_t>(i)] = pse.metric_values[static_cast<size_t>(i * M + sui.metric_color)];
+      }
+      if (ImPlot::BeginPlot("1D Parameter Sweep Response", ImVec2(-1.0f, avail_h))) {
+        ImPlot::SetupAxes(pse.axes[0].name.c_str(), pse.metric_names[static_cast<size_t>(sui.metric_color)].c_str());
+        ImPlot::PlotLine("metric", pse.axes[0].values.data(), ys.data(), nx,
+                         ImPlotSpec(ImPlotProp_LineColor, pal.accent, ImPlotProp_LineWeight, 2.0f,
+                                    ImPlotProp_Marker, ImPlotMarker_Circle));
+        ImPlot::EndPlot();
+      }
+    }
+  }
+  ImGui::End();
+}
+
+}  // namespace workspaces
+}  // namespace tvb_gui

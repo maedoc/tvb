@@ -1,0 +1,395 @@
+cmake_minimum_required(VERSION 3.24)
+project(tvb_gui LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Default macOS deployment target matching tvb_library C++17 requirements.
+if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
+  if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "arm64")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS deployment target")
+  else()
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum macOS deployment target")
+  endif()
+endif()
+if(APPLE)
+  add_compile_definitions(GL_SILENCE_DEPRECATION=1)
+endif()
+
+option(TVB_GUI_BUILD_TESTS "Build tvb_gui unit and integration tests" ON)
+option(TVB_CPP_MULTI_ISA "Enable multi-ISA x86_64 dispatch (SSE4.2 + AVX2)" ON)
+option(TVB_CPP_NATIVE_ARCH "Build with -march=native (not portable)" OFF)
+
+set(TVB_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tvb_library" CACHE PATH "Path to tvb_library")
+set(TVB_CPP_DIR "${TVB_LIB_DIR}/tvb/simulator/backend/cpp")
+
+if(NOT EXISTS "${TVB_CPP_DIR}/src/tvb_ir_specs.hpp")
+  message(FATAL_ERROR "Could not locate TVB C++17 engine headers at ${TVB_CPP_DIR}")
+endif()
+
+find_package(Threads REQUIRED)
+find_package(OpenGL REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+# Detect x86_64 multi-ISA cleanly (matches tvb_library/CMakeLists.txt).
+set(_tvb_proc "${CMAKE_SYSTEM_PROCESSOR}")
+if(NOT _tvb_proc)
+  set(_tvb_proc "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+endif()
+set(_tvb_is_x86_64 OFF)
+if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND _tvb_proc MATCHES "^(x86_64|AMD64|amd64)$")
+  set(_tvb_is_x86_64 ON)
+endif()
+set(_tvb_use_multi_isa_x86 OFF)
+if(_tvb_is_x86_64 AND TVB_CPP_MULTI_ISA AND NOT TVB_CPP_NATIVE_ARCH)
+  set(_tvb_use_multi_isa_x86 ON)
+endif()
+
+# -----------------------------------------------------------------------------
+# 1. Pre-generate built-in TVB C++17 model dfun kernels via dfungen.py
+# -----------------------------------------------------------------------------
+set(_tvb_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(_tvb_gen_cpp "${_tvb_gen_dir}/models_gen.cpp")
+set(_tvb_gen_json "${_tvb_gen_dir}/models_gen.json")
+set(_tvb_gen_kernels "${_tvb_gen_dir}/models_kernels_gen.hpp")
+set(_tvb_gen_meta_cpp "${_tvb_gen_dir}/models_meta_gen.cpp")
+
+file(MAKE_DIRECTORY "${_tvb_gen_dir}")
+
+if(NOT EXISTS "${_tvb_gen_kernels}" OR NOT EXISTS "${_tvb_gen_meta_cpp}" OR NOT EXISTS "${_tvb_gen_cpp}")
+  message(STATUS "Generating TVB built-in C++17 model kernels via dfungen.py...")
+  if(CMAKE_HOST_WIN32)
+    set(_tvb_pypath "${TVB_LIB_DIR};$ENV{PYTHONPATH}")
+  else()
+    set(_tvb_pypath "${TVB_LIB_DIR}:$ENV{PYTHONPATH}")
+  endif()
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${_tvb_pypath}"
+      "${Python3_EXECUTABLE}" "${TVB_CPP_DIR}/dfungen.py"
+      --emit "${_tvb_gen_cpp}"
+      --meta "${_tvb_gen_json}"
+      --emit-kernels "${_tvb_gen_kernels}"
+      --emit-meta-cpp "${_tvb_gen_meta_cpp}"
+      --entry-name tvb_builtin_dfun
+      --strict
+      --only-supported
+      --hermetic
+    WORKING_DIRECTORY "${TVB_LIB_DIR}"
+    RESULT_VARIABLE _dfungen_rc
+  )
+  if(NOT _dfungen_rc EQUAL 0)
+    message(FATAL_ERROR "dfungen.py failed with exit code ${_dfungen_rc}")
+  endif()
+endif()
+
+file(GLOB _tvb_model_modules CONFIGURE_DEPENDS "${TVB_LIB_DIR}/tvb/simulator/models/*.py")
+add_custom_command(
+  OUTPUT "${_tvb_gen_cpp}" "${_tvb_gen_json}" "${_tvb_gen_kernels}" "${_tvb_gen_meta_cpp}"
+  COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${TVB_LIB_DIR}"
+    "${Python3_EXECUTABLE}" "${TVB_CPP_DIR}/dfungen.py"
+    --emit "${_tvb_gen_cpp}"
+    --meta "${_tvb_gen_json}"
+    --emit-kernels "${_tvb_gen_kernels}"
+    --emit-meta-cpp "${_tvb_gen_meta_cpp}"
+    --entry-name tvb_builtin_dfun
+    --strict
+    --only-supported
+    --hermetic
+  DEPENDS "${TVB_CPP_DIR}/dfungen.py" ${_tvb_model_modules}
+  WORKING_DIRECTORY "${TVB_LIB_DIR}"
+  VERBATIM
+  COMMENT "Regenerating TVB C++17 model kernels"
+)
+add_custom_target(tvb_gui_generated_models
+  DEPENDS "${_tvb_gen_cpp}" "${_tvb_gen_json}" "${_tvb_gen_kernels}" "${_tvb_gen_meta_cpp}"
+)
+
+# -----------------------------------------------------------------------------
+# 2. Hermetic Static Third-Party Dependencies (FetchContent)
+# -----------------------------------------------------------------------------
+include(FetchContent)
+
+# Check if system zlib exists (Linux/macOS always have zlib; Windows may omit zlib).
+find_package(ZLIB QUIET)
+
+# 2a. SQLite 3.46.1 amalgamation
+FetchContent_Declare(
+  sqlite3_amalgamation
+  URL https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(sqlite3_amalgamation)
+add_library(tvb_sqlite3 STATIC
+  "${sqlite3_amalgamation_SOURCE_DIR}/sqlite3.c"
+)
+target_include_directories(tvb_sqlite3 PUBLIC "${sqlite3_amalgamation_SOURCE_DIR}")
+target_compile_definitions(tvb_sqlite3 PRIVATE
+  SQLITE_THREADSAFE=1
+  SQLITE_ENABLE_JSON1=1
+  SQLITE_DEFAULT_WAL_SYNCHRONOUS=1
+  SQLITE_ENABLE_FTS5=1
+)
+if(UNIX AND NOT APPLE)
+  target_link_libraries(tvb_sqlite3 PRIVATE ${CMAKE_DL_LIBS} Threads::Threads m)
+endif()
+
+# 2b. miniz 3.0.2 (ZIP & DEFLATE/GZIP for .zip, .npz, .nii.gz)
+FetchContent_Declare(
+  miniz_src
+  URL https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(miniz_src)
+add_library(tvb_miniz STATIC
+  "${miniz_src_SOURCE_DIR}/miniz.c"
+)
+target_include_directories(tvb_miniz PUBLIC "${miniz_src_SOURCE_DIR}")
+if(MSVC)
+  target_compile_definitions(tvb_miniz PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
+# 2c. nlohmann/json v3.11.3
+set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+set(JSON_Install OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+  nlohmann_json
+  URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(nlohmann_json)
+
+# 2d. Static libhdf5 1.14.4.3 (never bundles LZO!)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+set(ONLY_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(HDF5_BUILD_CPP_LIB OFF CACHE BOOL "" FORCE)
+set(HDF5_BUILD_HL_LIB OFF CACHE BOOL "" FORCE)
+set(HDF5_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(HDF5_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(HDF5_BUILD_UTILS OFF CACHE BOOL "" FORCE)
+set(HDF5_BUILD_GENERATORS OFF CACHE BOOL "" FORCE)
+set(HDF5_BUILD_DOC OFF CACHE BOOL "" FORCE)
+set(HDF5_BUILD_FORTRAN OFF CACHE BOOL "" FORCE)
+set(HDF5_BUILD_JAVA OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(HDF5_ENABLE_SZIP_SUPPORT OFF CACHE BOOL "" FORCE)
+set(HDF5_ENABLE_PARALLEL OFF CACHE BOOL "" FORCE)
+set(HDF5_ENABLE_HDFS OFF CACHE BOOL "" FORCE)
+set(HDF5_ENABLE_EMBEDDED_LIBINFO OFF CACHE BOOL "" FORCE)
+if(ZLIB_FOUND)
+  set(HDF5_ENABLE_Z_LIB_SUPPORT ON CACHE BOOL "" FORCE)
+else()
+  set(HDF5_ENABLE_Z_LIB_SUPPORT OFF CACHE BOOL "" FORCE)
+endif()
+FetchContent_Declare(
+  hdf5_src
+  URL https://github.com/HDFGroup/hdf5/archive/refs/tags/hdf5_1.14.4.3.tar.gz
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(hdf5_src)
+
+# HDF5's CMakeLists overrides global output directories into _deps/hdf5_src-build/bin;
+# restore build-root output directories for downstream targets.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+# 2e. Static SDL2 2.32.2
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_TEST OFF CACHE BOOL "" FORCE)
+set(SDL_WAYLAND OFF CACHE BOOL "" FORCE)
+set(SDL_AUDIO OFF CACHE BOOL "" FORCE)
+set(SDL_JOYSTICK OFF CACHE BOOL "" FORCE)
+set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
+set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
+set(SDL_POWER OFF CACHE BOOL "" FORCE)
+set(SDL_VULKAN OFF CACHE BOOL "" FORCE)
+set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+  sdl2_src
+  URL https://github.com/libsdl-org/SDL/releases/download/release-2.32.2/SDL2-2.32.2.tar.gz
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(sdl2_src)
+
+# 2f. Dear ImGui v1.91.8-docking
+FetchContent_Declare(
+  imgui_src
+  URL https://github.com/ocornut/imgui/archive/refs/tags/v1.91.8-docking.tar.gz
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(imgui_src)
+add_library(tvb_imgui STATIC
+  "${imgui_src_SOURCE_DIR}/imgui.cpp"
+  "${imgui_src_SOURCE_DIR}/imgui_draw.cpp"
+  "${imgui_src_SOURCE_DIR}/imgui_tables.cpp"
+  "${imgui_src_SOURCE_DIR}/imgui_widgets.cpp"
+  "${imgui_src_SOURCE_DIR}/backends/imgui_impl_sdl2.cpp"
+  "${imgui_src_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp"
+)
+target_include_directories(tvb_imgui PUBLIC
+  "${imgui_src_SOURCE_DIR}"
+  "${imgui_src_SOURCE_DIR}/backends"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui"
+)
+target_compile_definitions(tvb_imgui PUBLIC IMGUI_USER_CONFIG="tvb_imconfig.h")
+target_link_libraries(tvb_imgui PUBLIC SDL2::SDL2-static OpenGL::GL)
+
+# 2g. ImPlot v1.0
+FetchContent_Declare(
+  implot_src
+  URL https://github.com/epezent/implot/archive/refs/tags/v1.0.tar.gz
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(implot_src)
+add_library(tvb_implot STATIC
+  "${implot_src_SOURCE_DIR}/implot.cpp"
+  "${implot_src_SOURCE_DIR}/implot_items.cpp"
+)
+target_include_directories(tvb_implot PUBLIC "${implot_src_SOURCE_DIR}")
+target_link_libraries(tvb_implot PUBLIC tvb_imgui)
+
+# -----------------------------------------------------------------------------
+# 3. TVB Pure C++17 Scientific Core + GUI Core Static Library
+# -----------------------------------------------------------------------------
+set(TVB_GUI_CORE_SOURCES
+  "${_tvb_gen_cpp}"
+  "${_tvb_gen_meta_cpp}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/core/datatypes.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/dao/h5_io.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/dao/project_dao.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/io/importers.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/io/data_downloader.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/analyzers/native_analyzers.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/app/job_manager.cpp"
+)
+if(_tvb_use_multi_isa_x86)
+  list(APPEND TVB_GUI_CORE_SOURCES
+    "${TVB_CPP_DIR}/tvb_isa_sse42.cpp"
+    "${TVB_CPP_DIR}/tvb_isa_avx2.cpp"
+  )
+endif()
+
+add_library(tvb_gui_core STATIC ${TVB_GUI_CORE_SOURCES})
+add_dependencies(tvb_gui_core tvb_gui_generated_models)
+
+target_include_directories(tvb_gui_core PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${TVB_CPP_DIR}"
+  "${_tvb_gen_dir}"
+  "${hdf5_src_SOURCE_DIR}/src"
+  "${hdf5_src_BINARY_DIR}/src"
+)
+
+target_compile_definitions(tvb_gui_core PUBLIC
+  TVB_HAVE_BUILTIN_GEN=1
+  TVB_HAVE_GEN_KERNELS_HPP=1
+)
+if(_tvb_use_multi_isa_x86)
+  target_compile_definitions(tvb_gui_core PUBLIC TVB_MULTI_ISA_X86=1)
+endif()
+
+if(MSVC)
+  target_compile_options(tvb_gui_core PRIVATE /O2 /fp:precise /wd4068)
+  if(_tvb_use_multi_isa_x86)
+    set_source_files_properties("${TVB_CPP_DIR}/tvb_isa_sse42.cpp"
+      PROPERTIES COMPILE_OPTIONS "/O2;/fp:precise;/wd4068;/GL-" OBJECT_DEPENDS "${_tvb_gen_kernels}")
+    set_source_files_properties("${TVB_CPP_DIR}/tvb_isa_avx2.cpp"
+      PROPERTIES COMPILE_OPTIONS "/O2;/arch:AVX2;/fp:precise;/wd4068;/GL-" OBJECT_DEPENDS "${_tvb_gen_kernels}")
+  endif()
+else()
+  set(_tvb_simd_flag "")
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(_tvb_simd_flag "-fopenmp-simd")
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$")
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-fopenmp-simd" _tvb_have_omp_simd)
+    if(_tvb_have_omp_simd)
+      set(_tvb_simd_flag "-fopenmp-simd")
+    endif()
+  endif()
+  target_compile_options(tvb_gui_core PRIVATE -O3 -ffp-contract=off -Wno-unknown-pragmas ${_tvb_simd_flag})
+  if(_tvb_use_multi_isa_x86)
+    set_source_files_properties("${TVB_CPP_DIR}/tvb_isa_sse42.cpp"
+      PROPERTIES COMPILE_OPTIONS "-O3;-msse4.2;-mno-avx;-mno-fma;-ffp-contract=off;-fno-lto" OBJECT_DEPENDS "${_tvb_gen_kernels}")
+    set_source_files_properties("${TVB_CPP_DIR}/tvb_isa_avx2.cpp"
+      PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mno-avx512f;-mno-fma;-ffp-contract=off;-fno-lto" OBJECT_DEPENDS "${_tvb_gen_kernels}")
+  endif()
+endif()
+
+target_link_libraries(tvb_gui_core PUBLIC
+  hdf5-static
+  tvb_sqlite3
+  tvb_miniz
+  nlohmann_json::nlohmann_json
+  Threads::Threads
+)
+if(ZLIB_FOUND)
+  target_link_libraries(tvb_gui_core PUBLIC ZLIB::ZLIB)
+endif()
+if(UNIX AND NOT APPLE)
+  target_link_libraries(tvb_gui_core PUBLIC ${CMAKE_DL_LIBS})
+elseif(WIN32)
+  target_link_libraries(tvb_gui_core PUBLIC winhttp)
+endif()
+
+# -----------------------------------------------------------------------------
+# 4. Native GUI / Visualization Static Library & Main Executable: tvb-studio
+# -----------------------------------------------------------------------------
+add_library(tvb_gui_ui STATIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/theme.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/keymap.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/command_palette.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/trait_inspector.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/viz/gl_viewport.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/viz/plots_2d.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/app/studio_app.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/data_workspace.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/mosaic_workspace.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/sweep_workspace.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/sbi_workspace.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/analyze_workspace.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/viz_workspace.cpp"
+)
+target_include_directories(tvb_gui_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(tvb_gui_ui PUBLIC
+  tvb_gui_core
+  tvb_implot
+  tvb_imgui
+  SDL2::SDL2-static
+  OpenGL::GL
+)
+
+add_executable(tvb-studio
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp"
+)
+set_target_properties(tvb-studio PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(tvb-studio PRIVATE
+  tvb_gui_ui
+  SDL2::SDL2main
+)
+if(APPLE)
+  find_library(COCOA_FRAMEWORK Cocoa REQUIRED)
+  find_library(IOKIT_FRAMEWORK IOKit REQUIRED)
+  find_library(COREVIDEO_FRAMEWORK CoreVideo REQUIRED)
+  target_link_libraries(tvb-studio PRIVATE
+    ${COCOA_FRAMEWORK} ${IOKIT_FRAMEWORK} ${COREVIDEO_FRAMEWORK}
+  )
+endif()
+
+# -----------------------------------------------------------------------------
+# 5. Headless Core Unit & Integration Tests
+# -----------------------------------------------------------------------------
+if(TVB_GUI_BUILD_TESTS)
+  enable_testing()
+  add_executable(tvb_gui_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_main.cpp"
+  )
+  set_target_properties(tvb_gui_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(tvb_gui_tests PRIVATE tvb_gui_core)
+  add_test(NAME tvb_gui_tests COMMAND tvb_gui_tests)
+endif()

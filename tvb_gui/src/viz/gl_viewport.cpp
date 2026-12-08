@@ -1,0 +1,653 @@
+// -*- coding: utf-8 -*-
+// TheVirtualBrain-Native-GUI ("tvb-studio").
+// Copyright (C) 2012-2025 Baycrest Centre for Geriatric Care and others.
+// Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+
+#include "gl_viewport.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+
+#include "../ui/theme.hpp"
+#include "gl_loader.hpp"
+
+namespace tvb_gui {
+namespace viz {
+
+namespace {
+
+constexpr float kPi = 3.14159265f;
+
+const char* kVertSrc = R"GLSL(
+#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec3 aColor;
+uniform mat4 uMVP;
+out vec3 vNormal;
+out vec3 vColor;
+void main() {
+  gl_Position = uMVP * vec4(aPos, 1.0);
+  vNormal = aNormal;
+  vColor = aColor;
+}
+)GLSL";
+
+const char* kFragSrc = R"GLSL(
+#version 330 core
+in vec3 vNormal;
+in vec3 vColor;
+uniform int uLit;
+uniform vec3 uLightDir;
+out vec4 FragColor;
+void main() {
+  if (uLit == 0) {
+    FragColor = vec4(vColor, 1.0);
+    return;
+  }
+  vec3 n = normalize(vNormal);
+  float diff = max(abs(dot(n, normalize(uLightDir))), 0.0);
+  float rim = pow(1.0 - max(abs(n.z), 0.0), 2.0) * 0.18;
+  vec3 col = vColor * (0.32 + 0.72 * diff) + vec3(rim * 0.2, rim * 0.4, rim * 0.25);
+  FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+)GLSL";
+
+std::array<float, 16> mul_mat4(const std::array<float, 16>& a,
+                               const std::array<float, 16>& b) {
+  std::array<float, 16> r{};
+  for (int c = 0; c < 4; ++c) {
+    for (int row = 0; row < 4; ++row) {
+      float s = 0.0f;
+      for (int k = 0; k < 4; ++k) s += a[k * 4 + row] * b[c * 4 + k];
+      r[c * 4 + row] = s;
+    }
+  }
+  return r;
+}
+
+std::array<float, 16> make_perspective(float fovy_rad, float aspect, float zn, float zf) {
+  const float f = 1.0f / std::tan(fovy_rad * 0.5f);
+  std::array<float, 16> m{};
+  m[0] = f / std::max(0.05f, aspect);
+  m[5] = f;
+  m[10] = (zf + zn) / (zn - zf);
+  m[11] = -1.0f;
+  m[14] = (2.0f * zf * zn) / (zn - zf);
+  return m;
+}
+
+std::array<float, 16> make_look_at(float ex, float ey, float ez,
+                                   float cx, float cy, float cz,
+                                   float ux, float uy, float uz) {
+  float fx = cx - ex, fy = cy - ey, fz = cz - ez;
+  float fl = std::sqrt(fx * fx + fy * fy + fz * fz) + 1e-6f;
+  fx /= fl; fy /= fl; fz /= fl;
+
+  float sx = fy * uz - fz * uy;
+  float sy = fz * ux - fx * uz;
+  float sz = fx * uy - fy * ux;
+  float sl = std::sqrt(sx * sx + sy * sy + sz * sz) + 1e-6f;
+  sx /= sl; sy /= sl; sz /= sl;
+
+  float vx = sy * fz - sz * fy;
+  float vy = sz * fx - sx * fz;
+  float vz = sx * fy - sy * fx;
+
+  std::array<float, 16> m{};
+  m[0] = sx;  m[4] = sy;  m[8]  = sz;  m[12] = -(sx * ex + sy * ey + sz * ez);
+  m[1] = vx;  m[5] = vy;  m[9]  = vz;  m[13] = -(vx * ex + vy * ey + vz * ez);
+  m[2] = -fx; m[6] = -fy; m[10] = -fz; m[14] =  (fx * ex + fy * ey + fz * ez);
+  m[15] = 1.0f;
+  return m;
+}
+
+void value_to_colormap(float norm01, ImVec4& out_col) {
+  const float t = std::clamp(norm01, 0.0f, 1.0f);
+  if (t < 0.25f) {
+    float k = t / 0.25f;
+    out_col = ImVec4(0.05f, 0.15f + 0.35f * k, 0.35f + 0.35f * k, 1.0f);
+  } else if (t < 0.5f) {
+    float k = (t - 0.25f) / 0.25f;
+    out_col = ImVec4(0.05f + 0.15f * k, 0.50f + 0.45f * k, 0.70f - 0.35f * k, 1.0f);
+  } else if (t < 0.75f) {
+    float k = (t - 0.5f) / 0.25f;
+    out_col = ImVec4(0.20f + 0.75f * k, 0.95f - 0.15f * k, 0.35f - 0.25f * k, 1.0f);
+  } else {
+    float k = (t - 0.75f) / 0.25f;
+    out_col = ImVec4(0.95f + 0.05f * k, 0.80f - 0.55f * k, 0.10f + 0.05f * k, 1.0f);
+  }
+}
+
+void push_octa_sphere(std::vector<float>& verts, std::vector<unsigned int>& idx,
+                      float cx, float cy, float cz, float radius,
+                      float r, float g, float b) {
+  const unsigned int base = static_cast<unsigned int>(verts.size() / 9);
+  const float pts[6][3] = {
+      {0, 0, 1}, {1, 0, 0}, {0, 1, 0}, {-1, 0, 0}, {0, -1, 0}, {0, 0, -1}};
+  for (int i = 0; i < 6; ++i) {
+    verts.push_back(cx + pts[i][0] * radius);
+    verts.push_back(cy + pts[i][1] * radius);
+    verts.push_back(cz + pts[i][2] * radius);
+    verts.push_back(pts[i][0]);
+    verts.push_back(pts[i][1]);
+    verts.push_back(pts[i][2]);
+    verts.push_back(r);
+    verts.push_back(g);
+    verts.push_back(b);
+  }
+  const unsigned int faces[8][3] = {
+      {0, 1, 2}, {0, 2, 3}, {0, 3, 4}, {0, 4, 1},
+      {5, 2, 1}, {5, 3, 2}, {5, 4, 3}, {5, 1, 4},
+  };
+  for (int f = 0; f < 8; ++f) {
+    idx.push_back(base + faces[f][0]);
+    idx.push_back(base + faces[f][1]);
+    idx.push_back(base + faces[f][2]);
+  }
+}
+
+float sample_ts_value(const TimeSeriesData* ts, int t_idx, int space_idx) {
+  if (!ts || ts->data.empty() || ts->shape[0] <= 0 || ts->shape[2] <= 0) return 0.0f;
+  const int64_t T = ts->shape[0];
+  const int64_t V = std::max<int64_t>(1, ts->shape[1]);
+  const int64_t S = ts->shape[2];
+  const int64_t M = std::max<int64_t>(1, ts->shape[3]);
+  const int64_t t = std::clamp<int64_t>(t_idx, 0, T - 1);
+  if (space_idx < 0 || space_idx >= S) return 0.0f;
+  const size_t idx = static_cast<size_t>((t * V * S + space_idx) * M);
+  return (idx < ts->data.size()) ? ts->data[idx] : 0.0f;
+}
+
+}  // namespace
+
+GlViewport::~GlViewport() { shutdown(); }
+
+void GlViewport::shutdown() {
+  if (!gl_initialized_) return;
+  auto& gl = gl_procs();
+  if (gl.loaded) {
+    if (color_tex_) glDeleteTextures(1, &color_tex_);
+    if (depth_rb_) gl.DeleteRenderbuffers(1, &depth_rb_);
+    if (fbo_) gl.DeleteFramebuffers(1, &fbo_);
+    if (ebo_) gl.DeleteBuffers(1, &ebo_);
+    if (vbo_) gl.DeleteBuffers(1, &vbo_);
+    if (vao_) gl.DeleteVertexArrays(1, &vao_);
+    if (prog_) gl.DeleteProgram(prog_);
+  }
+  fbo_ = color_tex_ = depth_rb_ = prog_ = vao_ = vbo_ = ebo_ = 0;
+  gl_initialized_ = false;
+}
+
+bool GlViewport::ensure_gl() {
+  if (gl_initialized_) return true;
+  if (!init_gl_functions()) return false;
+  auto& gl = gl_procs();
+
+  auto compile = [&](GLenum type, const char* src) -> GLuint {
+    GLuint s = gl.CreateShader(type);
+    gl.ShaderSource(s, 1, &src, nullptr);
+    gl.CompileShader(s);
+    GLint ok = 0;
+    gl.GetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+      gl.DeleteShader(s);
+      return 0;
+    }
+    return s;
+  };
+  GLuint vs = compile(GL_VERTEX_SHADER, kVertSrc);
+  GLuint fs = compile(GL_FRAGMENT_SHADER, kFragSrc);
+  if (!vs || !fs) {
+    if (vs) gl.DeleteShader(vs);
+    if (fs) gl.DeleteShader(fs);
+    return false;
+  }
+  prog_ = gl.CreateProgram();
+  gl.AttachShader(prog_, vs);
+  gl.AttachShader(prog_, fs);
+  gl.LinkProgram(prog_);
+  gl.DeleteShader(vs);
+  gl.DeleteShader(fs);
+
+  gl.GenVertexArrays(1, &vao_);
+  gl.GenBuffers(1, &vbo_);
+  gl.GenBuffers(1, &ebo_);
+  gl_initialized_ = (prog_ != 0 && vao_ != 0);
+  return gl_initialized_;
+}
+
+bool GlViewport::ensure_fbo(int w, int h) {
+  w = std::clamp(w, 64, 4096);
+  h = std::clamp(h, 64, 4096);
+  if (fbo_ != 0 && fbo_w_ == w && fbo_h_ == h) return true;
+  auto& gl = gl_procs();
+  if (!gl.loaded) return false;
+
+  if (color_tex_) glDeleteTextures(1, &color_tex_);
+  if (depth_rb_) gl.DeleteRenderbuffers(1, &depth_rb_);
+  if (fbo_) gl.DeleteFramebuffers(1, &fbo_);
+
+  gl.GenFramebuffers(1, &fbo_);
+  gl.BindFramebuffer(GL_FRAMEBUFFER, fbo_);
+
+  glGenTextures(1, &color_tex_);
+  glBindTexture(GL_TEXTURE_2D, color_tex_);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex_, 0);
+
+  gl.GenRenderbuffers(1, &depth_rb_);
+  gl.BindRenderbuffer(GL_RENDERBUFFER, depth_rb_);
+  gl.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+  gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth_rb_);
+
+  const bool complete = (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+  gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+  fbo_w_ = w;
+  fbo_h_ = h;
+  return complete;
+}
+
+void GlViewport::build_geometry(const BrainSceneInput& scene) {
+  tri_vertices_.clear();
+  tri_indices_.clear();
+  line_vertices_.clear();
+
+  float ts_min = -1.0f, ts_max = 1.0f;
+  if (scene.timeseries && !scene.timeseries->data.empty()) {
+    const auto [it_min, it_max] =
+        std::minmax_element(scene.timeseries->data.begin(), scene.timeseries->data.end());
+    ts_min = *it_min;
+    ts_max = std::max(*it_min + 1e-4f, *it_max);
+  }
+  auto norm_val = [&](float v) -> float { return (v - ts_min) / (ts_max - ts_min); };
+
+  // Precompute subnetwork color mapping per region if Mosaic present
+  std::vector<int> reg_sub;
+  if (scene.mosaic && scene.connectivity && scene.connectivity->number_of_regions > 0) {
+    reg_sub.assign(static_cast<size_t>(scene.connectivity->number_of_regions), -1);
+    for (size_t s = 0; s < scene.mosaic->subnets.size(); ++s) {
+      for (int32_t r : scene.mosaic->subnets[s].node_indices) {
+        if (r >= 0 && r < static_cast<int32_t>(reg_sub.size())) reg_sub[static_cast<size_t>(r)] = static_cast<int>(s);
+      }
+    }
+  }
+
+  const ImVec4 sub_cols[6] = {
+      {0.20f, 1.00f, 0.40f, 1.0f}, {1.00f, 0.69f, 0.00f, 1.0f},
+      {0.00f, 0.90f, 1.00f, 1.0f}, {1.00f, 0.25f, 0.55f, 1.0f},
+      {0.65f, 0.45f, 1.00f, 1.0f}, {0.95f, 0.95f, 0.30f, 1.0f},
+  };
+
+  // Surface mesh for SurfaceActivity (or semi-dimmed anatomical reference for Sensors3D)
+  if (scene.surface && (mode == BrainVizMode::SurfaceActivity || mode == BrainVizMode::Sensors3D)) {
+    const auto& s = *scene.surface;
+    const size_t nv = static_cast<size_t>(s.number_of_vertices);
+    tri_vertices_.reserve(nv * 9);
+
+    for (size_t i = 0; i < nv; ++i) {
+      float x = static_cast<float>(s.vertices[i * 3 + 0]);
+      const float y = static_cast<float>(s.vertices[i * 3 + 1]);
+      const float z = static_cast<float>(s.vertices[i * 3 + 2]);
+      if (split_hemispheres && i < s.hemisphere_mask.size()) {
+        x += (s.hemisphere_mask[i] != 0) ? 18.0f : -18.0f;
+      }
+      const float nx = (i * 3 + 2 < s.vertex_normals.size()) ? static_cast<float>(s.vertex_normals[i * 3 + 0]) : 0.0f;
+      const float ny = (i * 3 + 2 < s.vertex_normals.size()) ? static_cast<float>(s.vertex_normals[i * 3 + 1]) : 0.0f;
+      const float nz = (i * 3 + 2 < s.vertex_normals.size()) ? static_cast<float>(s.vertex_normals[i * 3 + 2]) : 1.0f;
+
+      ImVec4 col(0.50f, 0.58f, 0.52f, 1.0f);
+      if (mode == BrainVizMode::Sensors3D) {
+        col = ImVec4(0.24f, 0.32f, 0.28f, 1.0f);
+      } else {
+        int reg = -1;
+        if (scene.region_mapping && i < scene.region_mapping->array_data.size()) {
+          reg = static_cast<int>(scene.region_mapping->array_data[i]);
+        }
+        if (scene.timeseries && !scene.timeseries->data.empty()) {
+          if (scene.timeseries->time_series_type == "TimeSeriesSurface" &&
+              static_cast<int64_t>(i) < scene.timeseries->shape[2]) {
+            value_to_colormap(norm_val(sample_ts_value(scene.timeseries, scrub_time_idx, static_cast<int>(i))), col);
+          } else if (reg >= 0 && reg < scene.timeseries->shape[2]) {
+            value_to_colormap(norm_val(sample_ts_value(scene.timeseries, scrub_time_idx, reg)), col);
+          }
+        } else if (reg >= 0 && reg < static_cast<int>(reg_sub.size()) && reg_sub[static_cast<size_t>(reg)] >= 0) {
+          col = sub_cols[reg_sub[static_cast<size_t>(reg)] % 6];
+        } else if (reg >= 0) {
+          value_to_colormap(static_cast<float>((reg * 37) % 100) / 100.0f, col);
+        }
+        if (reg >= 0 && reg == selected_region) {
+          col = ImVec4(1.0f, 0.95f, 0.35f, 1.0f);
+        }
+      }
+      tri_vertices_.insert(tri_vertices_.end(), {x, y, z, nx, ny, nz, col.x, col.y, col.z});
+    }
+
+    tri_indices_.reserve(s.triangles.size());
+    for (int64_t idx : s.triangles) {
+      tri_indices_.push_back(static_cast<unsigned int>(idx));
+    }
+
+    if (show_region_borders && scene.region_mapping &&
+        scene.region_mapping->array_data.size() >= nv) {
+      for (size_t t = 0; t + 2 < s.triangles.size(); t += 3) {
+        const int64_t r0 = scene.region_mapping->array_data[static_cast<size_t>(s.triangles[t])];
+        const int64_t r1 = scene.region_mapping->array_data[static_cast<size_t>(s.triangles[t + 1])];
+        const int64_t r2 = scene.region_mapping->array_data[static_cast<size_t>(s.triangles[t + 2])];
+        if (r0 != r1 || r1 != r2) {
+          for (int k = 0; k < 3; ++k) {
+            const size_t vi = static_cast<size_t>(s.triangles[t + static_cast<size_t>(k)]);
+            tri_vertices_[vi * 9 + 6] *= 0.78f;
+            tri_vertices_[vi * 9 + 7] *= 0.78f;
+            tri_vertices_[vi * 9 + 8] *= 0.78f;
+          }
+        }
+      }
+    }
+  }
+
+  // Connectome spheres & thresholded edges
+  if (scene.connectivity &&
+      (mode == BrainVizMode::Connectome3D ||
+       (mode == BrainVizMode::SurfaceActivity && !scene.surface))) {
+    const auto& c = *scene.connectivity;
+    const size_t N = static_cast<size_t>(c.number_of_regions);
+    double w_max = 1e-9;
+    for (double w : c.weights) w_max = std::max(w_max, std::fabs(w));
+
+    for (size_t i = 0; i < N; ++i) {
+      float x = static_cast<float>(c.centres[i * 3 + 0]);
+      const float y = static_cast<float>(c.centres[i * 3 + 1]);
+      const float z = static_cast<float>(c.centres[i * 3 + 2]);
+      if (split_hemispheres && i < c.hemispheres.size()) {
+        x += (c.hemispheres[i] != 0) ? 18.0f : -18.0f;
+      }
+      ImVec4 col = (i < c.hemispheres.size() && c.hemispheres[i] != 0)
+                       ? ImVec4(1.0f, 0.65f, 0.15f, 1.0f)
+                       : ImVec4(0.20f, 1.0f, 0.45f, 1.0f);
+      if (i < reg_sub.size() && reg_sub[i] >= 0) col = sub_cols[reg_sub[i] % 6];
+      if (scene.timeseries && !scene.timeseries->data.empty() &&
+          static_cast<int64_t>(i) < scene.timeseries->shape[2]) {
+        value_to_colormap(norm_val(sample_ts_value(scene.timeseries, scrub_time_idx, static_cast<int>(i))), col);
+      }
+      if (static_cast<int>(i) == selected_region) col = ImVec4(1.0f, 1.0f, 0.25f, 1.0f);
+      const float rad = (static_cast<int>(i) == selected_region) ? 5.2f : 3.4f;
+      push_octa_sphere(tri_vertices_, tri_indices_, x, y, z, rad, col.x, col.y, col.z);
+    }
+
+    if (show_edges) {
+      const double thresh = edge_threshold_norm * w_max;
+      for (size_t i = 0; i < N; ++i) {
+        float x0 = static_cast<float>(c.centres[i * 3 + 0]);
+        if (split_hemispheres && i < c.hemispheres.size()) x0 += (c.hemispheres[i] != 0) ? 18.0f : -18.0f;
+        const float y0 = static_cast<float>(c.centres[i * 3 + 1]);
+        const float z0 = static_cast<float>(c.centres[i * 3 + 2]);
+        for (size_t j = 0; j < N; ++j) {
+          if (i == j) continue;
+          const double w = std::fabs(c.weights[i * N + j]);
+          if (w < thresh) continue;
+          float x1 = static_cast<float>(c.centres[j * 3 + 0]);
+          if (split_hemispheres && j < c.hemispheres.size()) x1 += (c.hemispheres[j] != 0) ? 18.0f : -18.0f;
+          const float y1 = static_cast<float>(c.centres[j * 3 + 1]);
+          const float z1 = static_cast<float>(c.centres[j * 3 + 2]);
+          const float wn = static_cast<float>(w / w_max);
+          line_vertices_.insert(line_vertices_.end(),
+                                {x0, y0, z0, 0, 0, 1, 0.15f + 0.65f * wn, 0.65f * wn, 0.25f});
+          line_vertices_.insert(line_vertices_.end(),
+                                {x1, y1, z1, 0, 0, 1, 0.15f + 0.65f * wn, 0.65f * wn, 0.25f});
+        }
+      }
+    }
+  }
+
+  // Sensors markers
+  if (scene.sensors && mode == BrainVizMode::Sensors3D) {
+    const auto& sn = *scene.sensors;
+    for (int64_t i = 0; i < sn.number_of_sensors; ++i) {
+      const float x = static_cast<float>(sn.locations[static_cast<size_t>(i * 3 + 0)]);
+      const float y = static_cast<float>(sn.locations[static_cast<size_t>(i * 3 + 1)]);
+      const float z = static_cast<float>(sn.locations[static_cast<size_t>(i * 3 + 2)]);
+      ImVec4 col(1.0f, 0.72f, 0.10f, 1.0f);
+      if (scene.timeseries && !scene.timeseries->data.empty() && i < scene.timeseries->shape[2]) {
+        value_to_colormap(norm_val(sample_ts_value(scene.timeseries, scrub_time_idx, static_cast<int>(i))), col);
+      }
+      push_octa_sphere(tri_vertices_, tri_indices_, x, y, z, 2.8f, col.x, col.y, col.z);
+    }
+  }
+
+  // White-matter tracts
+  if (scene.tracts && mode == BrainVizMode::Tracts3D) {
+    const auto& tr = *scene.tracts;
+    for (size_t k = 0; k + 1 < tr.tract_start_idx.size(); ++k) {
+      const uint64_t a = tr.tract_start_idx[k];
+      const uint64_t b = tr.tract_start_idx[k + 1];
+      for (uint64_t p = a; p + 1 < b && (p + 1) * 3 + 2 < tr.vertices.size(); ++p) {
+        const float* p0 = &tr.vertices[p * 3];
+        const float* p1 = &tr.vertices[(p + 1) * 3];
+        const float dx = std::fabs(p1[0] - p0[0]);
+        const float dy = std::fabs(p1[1] - p0[1]);
+        const float dz = std::fabs(p1[2] - p0[2]);
+        const float n = std::sqrt(dx * dx + dy * dy + dz * dz) + 1e-6f;
+        line_vertices_.insert(line_vertices_.end(),
+                              {p0[0], p0[1], p0[2], 0, 0, 1, dx / n, dy / n, dz / n});
+        line_vertices_.insert(line_vertices_.end(),
+                              {p1[0], p1[1], p1[2], 0, 0, 1, dx / n, dy / n, dz / n});
+      }
+    }
+  }
+}
+
+void GlViewport::render_gl_scene(const BrainSceneInput& /*scene*/, int w, int h) {
+  auto& gl = gl_procs();
+  if (!gl.loaded || !ensure_fbo(w, h)) return;
+
+  gl.BindFramebuffer(GL_FRAMEBUFFER, fbo_);
+  glViewport(0, 0, w, h);
+  const auto& pal = ui::active_palette();
+  glClearColor(pal.bg_child.x, pal.bg_child.y, pal.bg_child.z, 1.0f);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  glEnable(GL_DEPTH_TEST);
+
+  const float yr = yaw_deg * kPi / 180.0f;
+  const float pr = std::clamp(pitch_deg, -85.0f, 85.0f) * kPi / 180.0f;
+  const float ex = pan_x + distance * std::cos(pr) * std::cos(yr);
+  const float ey = pan_y + distance * std::cos(pr) * std::sin(yr);
+  const float ez = distance * std::sin(pr);
+  const auto proj = make_perspective(45.0f * kPi / 180.0f,
+                                     static_cast<float>(w) / static_cast<float>(std::max(1, h)),
+                                     1.0f, 2000.0f);
+  const auto view = make_look_at(ex, ey, ez, pan_x, pan_y, 0.0f, 0.0f, 0.0f, 1.0f);
+  const auto mvp = mul_mat4(proj, view);
+
+  gl.UseProgram(prog_);
+  const GLint u_mvp = gl.GetUniformLocation(prog_, "uMVP");
+  const GLint u_lit = gl.GetUniformLocation(prog_, "uLit");
+  const GLint u_ldir = gl.GetUniformLocation(prog_, "uLightDir");
+  gl.UniformMatrix4fv(u_mvp, 1, GL_FALSE, mvp.data());
+  gl.Uniform3f(u_ldir, ex - pan_x, ey - pan_y, ez);
+
+  gl.BindVertexArray(vao_);
+  if (!tri_vertices_.empty() && !tri_indices_.empty()) {
+    gl.Uniform1i(u_lit, 1);
+    gl.BindBuffer(GL_ARRAY_BUFFER, vbo_);
+    gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(tri_vertices_.size() * sizeof(float)),
+                  tri_vertices_.data(), GL_DYNAMIC_DRAW);
+    gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
+    gl.BufferData(GL_ELEMENT_ARRAY_BUFFER,
+                  static_cast<GLsizeiptr>(tri_indices_.size() * sizeof(unsigned int)),
+                  tri_indices_.data(), GL_DYNAMIC_DRAW);
+    const GLsizei stride = static_cast<GLsizei>(9 * sizeof(float));
+    gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
+    gl.EnableVertexAttribArray(0);
+    gl.VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
+    gl.EnableVertexAttribArray(1);
+    gl.VertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.EnableVertexAttribArray(2);
+
+    if (wireframe) glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(tri_indices_.size()), GL_UNSIGNED_INT, nullptr);
+    if (wireframe) glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+  }
+
+  if (!line_vertices_.empty()) {
+    gl.Uniform1i(u_lit, 0);
+    gl.BindBuffer(GL_ARRAY_BUFFER, vbo_);
+    gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(line_vertices_.size() * sizeof(float)),
+                  line_vertices_.data(), GL_DYNAMIC_DRAW);
+    const GLsizei stride = static_cast<GLsizei>(9 * sizeof(float));
+    gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
+    gl.EnableVertexAttribArray(0);
+    gl.VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
+    gl.EnableVertexAttribArray(1);
+    gl.VertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(6 * sizeof(float)));
+    gl.EnableVertexAttribArray(2);
+    glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(line_vertices_.size() / 9));
+  }
+
+  gl.BindVertexArray(0);
+  gl.UseProgram(0);
+  glDisable(GL_DEPTH_TEST);
+  gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void GlViewport::render_software_fallback(const BrainSceneInput& scene,
+                                          const ImVec2& p0, const ImVec2& p1) {
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const auto& pal = ui::active_palette();
+  dl->AddRectFilled(p0, p1, ImGui::ColorConvertFloat4ToU32(pal.bg_child));
+  dl->AddRect(p0, p1, ImGui::ColorConvertFloat4ToU32(pal.border));
+
+  const float cx = (p0.x + p1.x) * 0.5f;
+  const float cy = (p0.y + p1.y) * 0.5f;
+  const float scale = std::min(p1.x - p0.x, p1.y - p0.y) * 0.35f / std::max(40.0f, distance * 0.35f);
+  const float yr = yaw_deg * kPi / 180.0f;
+  const float pr = pitch_deg * kPi / 180.0f;
+
+  auto project = [&](float x, float y, float z) -> ImVec2 {
+    const float x1 = x * std::cos(yr) - y * std::sin(yr);
+    const float y1 = x * std::sin(yr) + y * std::cos(yr);
+    const float z2 = z * std::cos(pr) - y1 * std::sin(pr);
+    return ImVec2(cx + x1 * scale, cy - z2 * scale);
+  };
+
+  if (scene.connectivity) {
+    const auto& c = *scene.connectivity;
+    const size_t N = static_cast<size_t>(c.number_of_regions);
+    const ImU32 ecol = ImGui::ColorConvertFloat4ToU32(ImVec4(pal.border.x, pal.border.y, pal.border.z, 0.6f));
+    const ImU32 ncol = ImGui::ColorConvertFloat4ToU32(pal.accent);
+    for (size_t i = 0; i < N; ++i) {
+      const ImVec2 a = project(static_cast<float>(c.centres[i * 3]),
+                               static_cast<float>(c.centres[i * 3 + 1]),
+                               static_cast<float>(c.centres[i * 3 + 2]));
+      for (size_t j = i + 1; j < N; ++j) {
+        if (std::fabs(c.weights[i * N + j]) > 0.0) {
+          const ImVec2 b = project(static_cast<float>(c.centres[j * 3]),
+                                   static_cast<float>(c.centres[j * 3 + 1]),
+                                   static_cast<float>(c.centres[j * 3 + 2]));
+          dl->AddLine(a, b, ecol, 1.0f);
+        }
+      }
+      dl->AddCircleFilled(a, 4.0f, ncol);
+    }
+  }
+  dl->AddText(ImVec2(p0.x + 8, p0.y + 8),
+              ImGui::ColorConvertFloat4ToU32(pal.text_dim),
+              "[3D VIEWPORT // SOFTWARE WIREFRAME FALLBACK]");
+}
+
+void GlViewport::handle_input(const ImVec2& canvas_p0, const ImVec2& canvas_sz,
+                              const BrainSceneInput& scene) {
+  ImGuiIO& io = ImGui::GetIO();
+  if (ImGui::IsItemHovered()) {
+    if (ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+      yaw_deg += io.MouseDelta.x * 0.45f;
+      pitch_deg = std::clamp(pitch_deg + io.MouseDelta.y * 0.45f, -85.0f, 85.0f);
+    }
+    if (ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
+      pan_x -= io.MouseDelta.x * 0.25f;
+      pan_y += io.MouseDelta.y * 0.25f;
+    }
+    if (std::fabs(io.MouseWheel) > 0.0f) {
+      distance = std::clamp(distance * std::pow(0.9f, io.MouseWheel), 35.0f, 800.0f);
+    }
+  }
+  if ((ImGui::IsWindowFocused() || ImGui::IsItemHovered()) && !io.WantTextInput) {
+    if (ImGui::IsKeyDown(ImGuiKey_A)) yaw_deg -= 1.8f;
+    if (ImGui::IsKeyDown(ImGuiKey_D)) yaw_deg += 1.8f;
+    if (ImGui::IsKeyDown(ImGuiKey_W)) pitch_deg = std::clamp(pitch_deg + 1.5f, -85.0f, 85.0f);
+    if (ImGui::IsKeyDown(ImGuiKey_S)) pitch_deg = std::clamp(pitch_deg - 1.5f, -85.0f, 85.0f);
+    if (ImGui::IsKeyDown(ImGuiKey_Q)) distance = std::clamp(distance - 2.5f, 35.0f, 800.0f);
+    if (ImGui::IsKeyDown(ImGuiKey_E)) distance = std::clamp(distance + 2.5f, 35.0f, 800.0f);
+    if (ImGui::IsKeyPressed(ImGuiKey_1, false)) { yaw_deg = 0.0f; pitch_deg = 0.0f; }
+    if (ImGui::IsKeyPressed(ImGuiKey_2, false)) { yaw_deg = 90.0f; pitch_deg = 0.0f; }
+    if (ImGui::IsKeyPressed(ImGuiKey_3, false)) { yaw_deg = 0.0f; pitch_deg = 84.0f; }
+    if (ImGui::IsKeyPressed(ImGuiKey_4, false)) { yaw_deg = -40.0f; pitch_deg = 22.0f; }
+    if (ImGui::IsKeyPressed(ImGuiKey_H, false)) split_hemispheres = !split_hemispheres;
+    if (ImGui::IsKeyPressed(ImGuiKey_B, false)) show_region_borders = !show_region_borders;
+    if (ImGui::IsKeyPressed(ImGuiKey_R, false)) {
+      yaw_deg = -40.0f; pitch_deg = 22.0f; distance = 220.0f; pan_x = 0.0f; pan_y = 0.0f;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) playing = !playing;
+  }
+  if (playing && scene.timeseries && scene.timeseries->shape[0] > 1) {
+    scrub_time_idx = (scrub_time_idx + 1) % static_cast<int>(scene.timeseries->shape[0]);
+  }
+  (void)canvas_p0;
+  (void)canvas_sz;
+}
+
+void GlViewport::render(const char* id, const BrainSceneInput& scene, const ImVec2& size) {
+  ImGui::PushID(id);
+  const char* mode_names[4] = {"SURFACE", "CONNECTOME", "SENSORS", "TRACTS"};
+  for (int m = 0; m < 4; ++m) {
+    if (m > 0) ImGui::SameLine();
+    const bool active = (static_cast<int>(mode) == m);
+    if (active) ImGui::PushStyleColor(ImGuiCol_Button, ui::active_palette().border_hi);
+    if (ImGui::SmallButton(mode_names[m])) mode = static_cast<BrainVizMode>(m);
+    if (active) ImGui::PopStyleColor();
+  }
+  ImGui::SameLine();
+  ImGui::Checkbox("Hemi[H]", &split_hemispheres);
+  ImGui::SameLine();
+  ImGui::Checkbox("Wire", &wireframe);
+  ImGui::SameLine();
+  if (mode == BrainVizMode::Connectome3D) {
+    ImGui::SetNextItemWidth(90.0f);
+    ImGui::SliderFloat("Thr", &edge_threshold_norm, 0.0f, 0.9f, "%.2f");
+    ImGui::SameLine();
+  }
+  if (scene.timeseries && scene.timeseries->shape[0] > 1) {
+    if (ImGui::SmallButton(playing ? "PAUSE" : "PLAY")) playing = !playing;
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(140.0f);
+    ImGui::SliderInt("t", &scrub_time_idx, 0, static_cast<int>(scene.timeseries->shape[0] - 1));
+  }
+
+  ImVec2 avail = ImGui::GetContentRegionAvail();
+  const float w = (size.x > 0.0f) ? size.x : std::max(120.0f, avail.x);
+  const float h = (size.y > 0.0f) ? size.y : std::max(160.0f, avail.y - 4.0f);
+
+  const ImVec2 p0 = ImGui::GetCursorScreenPos();
+  build_geometry(scene);
+
+  if (ensure_gl()) {
+    const ImVec2 fb_scale = ImGui::GetIO().DisplayFramebufferScale;
+    const int fb_w = std::max(64, static_cast<int>(w * std::max(1.0f, fb_scale.x)));
+    const int fb_h = std::max(64, static_cast<int>(h * std::max(1.0f, fb_scale.y)));
+    render_gl_scene(scene, fb_w, fb_h);
+    ImGui::Image(static_cast<ImTextureID>(color_tex_),
+                 ImVec2(w, h), ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f));
+    handle_input(p0, ImVec2(w, h), scene);
+  } else {
+    ImGui::InvisibleButton("##sw_canvas", ImVec2(w, h));
+    render_software_fallback(scene, p0, ImVec2(p0.x + w, p0.y + h));
+    handle_input(p0, ImVec2(w, h), scene);
+  }
+  ImGui::PopID();
+}
+
+}  // namespace viz
+}  // namespace tvb_gui
