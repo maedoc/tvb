@@ -150,6 +150,9 @@ examples.
 .. _C++ Balloon-Windkessel BOLD: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_balloon_windkessel.ipynb
 .. _C++ Multi-Rate Balloon-Windkessel Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/cpp_multirate_bw_sweep.ipynb
 .. _Simulate Gast-Solla-Kennedy Resting State: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/simulate_gast_solla_kennedy_resting_state.ipynb
+.. _SBI Evoked Montbrio Ridge Breaking: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_montbrio_evoked.ipynb
+.. _SBI Jansen-Rit CDE Comparison: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_jansen_rit_cde_comparison.ipynb
+.. _SBI Mosaic Whole-Brain BOLD: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_mosaic_whole_brain_bold.ipynb
 
 
 .. figure:: figures/analyze_region_corrcoef.png
@@ -478,6 +481,33 @@ Mosaic Simulation
       :target: `Simulate Gast-Solla-Kennedy Resting State`_
 
       `Simulate Gast-Solla-Kennedy Resting State`_
+
+
+Simulation-Based Inference
+--------------------------
+
+.. figure:: figures/stimuli.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `SBI Evoked Montbrio Ridge Breaking`_
+
+      `SBI Evoked Montbrio Ridge Breaking`_
+
+
+.. figure:: figures/simulate_region_jansen_rit.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `SBI Jansen-Rit CDE Comparison`_
+
+      `SBI Jansen-Rit CDE Comparison`_
+
+
+.. figure:: figures/exploring_the_bold_monitor.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `SBI Mosaic Whole-Brain BOLD`_
+
+      `SBI Mosaic Whole-Brain BOLD`_
 
 
 

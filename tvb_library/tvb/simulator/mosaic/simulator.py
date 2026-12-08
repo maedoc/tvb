@@ -49,7 +49,7 @@ import numpy as np
 from typing import List
 
 import tvb.basic.neotraits.api as t
-from tvb.simulator.monitors import EEG, MEG, iEEG, BalloonWindkessel, Monitor
+from tvb.simulator.monitors import EEG, MEG, iEEG, BalloonWindkessel, Monitor, Projection
 from .network import NetworkSet
 
 
@@ -79,29 +79,40 @@ class Simulator(t.HasTraits):
     _BACKEND_OPTIONS = ("python", "cpp")
     _RNG_MODE_OPTIONS = ("numpy", "philox")
 
-    nets: NetworkSet = t.Attr(NetworkSet)
+    nets: NetworkSet = t.Attr(NetworkSet, required=False, default=None)
     monitors: List[Monitor] = t.List(of=Monitor)
-    simulation_length: float = t.Float()
+    simulation_length: float = t.Float(default=0.0)
+    backend: str = t.Attr(
+        field_type=str,
+        default="python",
+        label="Backend",
+        doc="Execution backend: 'python' or 'cpp'.",
+    )
+    rng_mode: str = t.Attr(
+        field_type=str,
+        default="numpy",
+        label="RNG Mode",
+        doc="Stochastic noise RNG mode: 'numpy' or 'philox' (requires backend='cpp').",
+    )
 
-    def __init__(self, **kwargs):
-        backend = kwargs.pop("backend", "python")
-        if backend == "numba":
+    def _validate_backend_and_rng(self):
+        """Validate ``backend`` and ``rng_mode`` trait values and C++ availability."""
+        if self.backend == "numba":
             raise ValueError(
                 "backend='numba' has been retired; use backend='cpp' "
                 "(or backend='python')."
             )
-        if backend not in self._BACKEND_OPTIONS:
+        if self.backend not in self._BACKEND_OPTIONS:
             raise ValueError(
-                f"backend must be one of {self._BACKEND_OPTIONS}, got {backend!r}"
+                f"backend must be one of {self._BACKEND_OPTIONS}, got {self.backend!r}"
             )
-        rng_mode = kwargs.pop("rng_mode", "numpy")
-        if rng_mode not in self._RNG_MODE_OPTIONS:
+        if self.rng_mode not in self._RNG_MODE_OPTIONS:
             raise ValueError(
-                f"rng_mode must be one of {self._RNG_MODE_OPTIONS}, got {rng_mode!r}"
+                f"rng_mode must be one of {self._RNG_MODE_OPTIONS}, got {self.rng_mode!r}"
             )
-        if rng_mode == "philox" and backend != "cpp":
+        if self.rng_mode == "philox" and self.backend != "cpp":
             raise ValueError("rng_mode='philox' requires backend='cpp'")
-        if backend == "cpp":
+        if self.backend == "cpp":
             try:
                 from tvb.simulator.backend.cpp import CppBackend  # noqa: F401
             except ImportError as exc:
@@ -109,11 +120,13 @@ class Simulator(t.HasTraits):
                     "backend='cpp' requires the compiled '_cpp' extension "
                     "(Python >= 3.12 or WASM build with '_cpp')."
                 ) from exc
-        self.backend = backend
-        self.rng_mode = rng_mode
+
+    def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.validate_dts()
-        self.validate_vois()
+        self._validate_backend_and_rng()
+        if self.nets is not None:
+            self.validate_dts()
+            self.validate_vois()
 
     def validate_vois(self):
         """Configure monitor stock buffers based on total variables of interest.
@@ -142,6 +155,28 @@ class Simulator(t.HasTraits):
                 if hasattr(monitor, "compute_hrf") and monitor._interim_istep is None:
                     monitor.compute_hrf()
                 monitor._config_stock(total_vois, num_nodes, 1)
+            elif isinstance(monitor, Projection) and (
+                getattr(monitor, "_gain_is_explicit", False)
+                or getattr(monitor, "_gain", None) is not None
+            ):
+                vois = getattr(monitor, "variables_of_interest", None)
+                monitor.voi = (
+                    np.asarray(vois, dtype=int)
+                    if vois is not None
+                    else np.arange(total_vois, dtype=int)
+                )
+                if not getattr(monitor, "_gain_configuration_done", False):
+                    monitor._period_in_steps = max(1, int(monitor.period / self._dt0))
+                monitor._state = np.zeros(
+                    (monitor.gain.shape[0], len(monitor.voi)), dtype=np.float64
+                )
+                if getattr(monitor, "obsnoise", None) is not None:
+                    if getattr(monitor.obsnoise, "ntau", 0.0) > 0.0:
+                        monitor.obsnoise.configure_coloured(
+                            dt=self._dt0, shape=(monitor.gain.shape[0], len(monitor.voi))
+                        )
+                    else:
+                        monitor.obsnoise.configure_white(dt=self._dt0)
 
     def validate_dts(self):
         """Validate integration time steps across subnetworks and configure monitors.
@@ -156,14 +191,21 @@ class Simulator(t.HasTraits):
         Raises
         ------
         ValueError
-            If ``backend == "python"`` and subnetworks differ in ``dt``, or if
-            a compiled backend receives non-integer-multiple ``dt`` values.
+            If ``nets`` is empty, ``backend == "python"`` and subnetworks
+            differ in ``dt``, or if a compiled backend receives
+            non-integer-multiple ``dt`` values.
 
         Notes
         -----
-        Called automatically during ``__init__``; the validated base step size
-        is stored as ``self._dt0`` for use by ``configure`` and ``run``.
+        Called automatically during ``__init__`` when ``nets`` is provided; the
+        validated base step size is stored as ``self._dt0`` for use by
+        ``configure`` and ``run``.
         """
+        if self.nets is None or not getattr(self.nets, "subnets", None):
+            raise ValueError(
+                "Simulator.nets must contain at least one Subnetwork before configuring."
+            )
+        self._validate_backend_and_rng()
         self._validate_monitor_placement()
         if self.backend == "python":
             self._dt0 = self.nets.subnets[0].scheme.dt
@@ -180,7 +222,14 @@ class Simulator(t.HasTraits):
         for monitor in self.monitors:
             monitor: Monitor
             monitor._config_dt(self._dt0)
-            if not isinstance(monitor, BalloonWindkessel):
+            if isinstance(monitor, Projection) and (
+                getattr(monitor, "_gain_is_explicit", False)
+                or getattr(monitor, "_gain", None) is not None
+            ):
+                vois = getattr(monitor, "variables_of_interest", None)
+                if vois is not None:
+                    monitor.voi = np.asarray(vois, dtype=int)
+            elif not isinstance(monitor, BalloonWindkessel):
                 monitor.voi = slice(None)  # all vars
 
     def _validate_monitor_placement(self):
@@ -200,6 +249,9 @@ class Simulator(t.HasTraits):
 
     def configure(self):
         """Configure the simulator and its monitors."""
+        if self.nets is None:
+            raise ValueError("Simulator.nets must be set before configure().")
+        self._validate_backend_and_rng()
         self._validate_monitor_placement()
         if self.monitors:
             missing = [sn.name for sn in self.nets.subnets if sn.node_indices is None]
@@ -265,6 +317,9 @@ class Simulator(t.HasTraits):
         >>> [(t, d)] = sim.run(random_state=42)          # reproducible ICs
         >>> [(t, d)] = sim.run(initial_conditions=[ic])  # explicit ICs
         """
+        if self.nets is None:
+            raise ValueError("Simulator.nets must be set before run().")
+        self._validate_backend_and_rng()
         self._validate_monitor_placement()
         # Configure if not already done
         if not hasattr(self, "_dt0"):

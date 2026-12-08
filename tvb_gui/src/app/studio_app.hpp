@@ -1,0 +1,181 @@
+// -*- coding: utf-8 -*-
+// TheVirtualBrain-Native-GUI ("tvb-studio").
+// Copyright (C) 2012-2025 Baycrest Centre for Geriatric Care and others.
+// Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+
+#pragma once
+
+#include <array>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "../core/datatypes.hpp"
+#include "../dao/project_dao.hpp"
+#include "../io/data_downloader.hpp"
+#include "../ui/command_palette.hpp"
+#include "../ui/keymap.hpp"
+#include "../viz/gl_viewport.hpp"
+#include "../viz/plots_2d.hpp"
+#include "job_manager.hpp"
+
+namespace tvb_gui {
+namespace app {
+
+struct SweepUiState {
+  std::string mosaic_gid;
+  std::vector<SweepTargetInfo> pinned_targets;
+  std::vector<std::array<double, 3>> axis_ranges;  // [lo, hi, n_steps]
+  int simd_width = 8;
+  int n_threads = 0;
+  int metric_x = 0;
+  int metric_y = 1;
+  int metric_color = 4;  // rms
+  int metric_size = 1;   // std
+  std::string active_pse_gid;
+};
+
+struct PriorPinItem {
+  SweepTargetInfo target;
+  int kind_idx = 0;  // 0=BoxUniform, 1=Normal, 2=TruncatedNormal, 3=LogNormal, 4=Gamma
+  double p0 = 0.0;
+  double p1 = 1.0;
+  double p2 = 0.0;
+  double p3 = 1.0;
+};
+
+struct SbiUiState {
+  // Stage 1: Prior + Summary Features + MC SimulationBank
+  std::string mosaic_gid;
+  std::vector<PriorPinItem> prior_pins;
+  int64_t n_sims = 128;
+  uint64_t mc_seed = 42u;
+  double burn_in_ms = 100.0;
+  bool feat_mean = true;
+  bool feat_std = true;
+  bool feat_rms = true;
+  bool feat_kurtosis = false;
+  bool feat_avg_power = true;
+  bool feat_fc_summary = false;
+  bool feat_fcd_summary = false;
+  bool feat_kuramoto = false;
+
+  // Stage 2: CDE Training
+  std::string bank_gid;
+  int est_kind_idx = 2;  // 0=MDN, 1=MAF, 2=NSF, 3=AttnMAF
+  int hidden_w = 32;
+  int n_blocks = 3;
+  int n_bins = 8;
+  int ensemble_size = 1;
+  int n_epochs = 40;
+  float lr = 1e-3f;
+
+  // Stage 3: Calibration
+  std::string post_gid;
+  std::string cal_bank_gid;
+  int n_cal = 24;
+  int n_post_samples = 150;
+
+  // Stage 4: Inference
+  std::string obs_ts_gid;
+  std::vector<double> obs_x;
+  std::vector<double> ground_truth_theta;
+  int inf_samples = 600;
+  int subtab = 0;  // 0=Prior&MC, 1=TrainCDE, 2=Calibrate, 3=Infer&Subspace
+};
+
+struct AppContext {
+  std::unique_ptr<dao::ProjectDao> dao;
+  std::vector<dao::ProjectRecord> projects;
+  dao::ProjectRecord active_project;
+  std::vector<dao::DataTypeRecord> project_records;
+  std::vector<dao::ProvenanceEdge> provenance_edges;
+  std::vector<io::CatalogDataset> catalog_items;
+
+  JobManager jobs;
+  ui::WorkspaceId active_workspace = ui::WorkspaceId::Data;
+  bool request_layout_rebuild = true;
+  bool paste_yanked_this_frame = false;
+
+  std::string selected_gid;
+  int selected_tree_idx = -1;
+  std::string yanked_gid;
+  std::string yanked_type;
+  std::string yanked_title;
+
+  std::optional<ConnectivityData> active_conn;
+  std::optional<SurfaceData> active_surf;
+  std::optional<RegionMappingData> active_rm;
+  std::optional<SensorsData> active_sensors;
+  std::optional<ProjectionMatrixData> active_proj;
+  std::optional<VolumeMriData> active_vol;
+  std::optional<TractsData> active_tracts;
+  std::optional<TimeSeriesData> active_ts;
+  std::optional<TimeSeriesData> overlay_ts_b;
+  std::optional<TimeSeriesData> overlay_ts_c;
+  std::optional<MosaicConfigData> editing_mosaic;
+  std::optional<SimulationBankData> active_bank;
+  std::optional<AmortizedPosteriorData> active_posterior;
+  std::optional<PosteriorCalibrationData> active_calibration;
+  std::optional<PosteriorResultData> active_posterior_result;
+  std::optional<MatrixAnalysisData> active_analysis;
+  std::optional<PseSweepGroupData> active_pse;
+
+  int active_subnet_idx = 0;
+  SweepUiState sweep_ui;
+  SbiUiState sbi_ui;
+
+  viz::GlViewport gl_viewport;
+  viz::TimeSeriesPlotState ts_plot;
+  viz::ConnectivityPlotState conn_plot;
+  viz::PhasePlaneState phase_plane;
+  viz::NiftiSliceState nifti_plot;
+
+  std::string last_toast = "READY";
+  std::vector<std::string> log_lines;
+
+  void toast(const std::string& msg);
+  void refresh_project_state();
+  void select_and_load_gid(const std::string& gid);
+  void generate_synthetic_test_kit();
+  void pin_to_sweep(const SweepTargetInfo& st);
+  void pin_to_prior(const SweepTargetInfo& st);
+
+  // Unified drop target accepting BOTH mouse DragDrop ("TVB_GID") & keyboard [p] yank-paste.
+  bool accept_gid_slot(const char* slot_label,
+                       const std::vector<std::string>& allowed_types,
+                       std::string& inout_gid);
+};
+
+class StudioApp {
+ public:
+  bool init(const std::string& storage_root, std::string* err = nullptr);
+  void shutdown();
+
+  AppContext& context() { return ctx_; }
+  void handle_dropped_file(const std::string& path);
+  void render_frame();
+
+  // Triggered by main loop / headless self-test to switch programmatically.
+  void set_workspace(ui::WorkspaceId ws);
+
+ private:
+  AppContext ctx_;
+  ui::CommandPalette cmd_palette_;
+  bool show_help_modal_ = false;
+  char new_project_buf_[64]{};
+  char tree_filter_buf_[64]{};
+  unsigned int dock_id_ = 0;
+  bool dock_built_[6]{};
+
+  void render_top_hud();
+  void render_left_project_tree();
+  void render_bottom_status_bar();
+  void build_workspace_dock_layout(ui::WorkspaceId ws, unsigned int dockspace_id);
+  std::vector<ui::PaletteCommand> build_palette_commands();
+  void trigger_active_workspace_run();
+};
+
+}  // namespace app
+}  // namespace tvb_gui
