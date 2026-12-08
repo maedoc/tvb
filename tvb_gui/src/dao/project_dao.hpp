@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -42,6 +43,16 @@ struct DataTypeRecord {
   bool visible = true;
   bool invalid = false;
   bool is_nan = false;
+  std::array<std::string, 5> user_tags{};
+  int64_t owner_project_id = 0;
+  bool is_linked = false;
+};
+
+struct ProjectSummary {
+  ProjectRecord project;
+  int64_t datatype_count = 0;
+  int64_t subject_count = 0;
+  int64_t disk_bytes = 0;
 };
 
 struct ProvenanceEdge {
@@ -73,6 +84,7 @@ class ProjectDao {
                                               const std::string& description = "",
                                               std::string* err = nullptr);
   std::vector<ProjectRecord> list_projects();
+  std::vector<ProjectSummary> list_project_summaries();
   std::optional<ProjectRecord> get_project(int64_t project_id);
   bool delete_project(int64_t project_id, std::string* err = nullptr);
 
@@ -153,8 +165,17 @@ class ProjectDao {
   std::vector<DataTypeRecord> list_datatypes(int64_t project_id,
                                              const std::string& type_filter = "");
   std::vector<ProvenanceEdge> get_provenance_edges(int64_t project_id);
+  bool update_datatype_metadata(const std::string& gid,
+                                const std::string& title,
+                                const std::string& subject,
+                                const std::string& state,
+                                const std::array<std::string, 5>& user_tags,
+                                std::string* err = nullptr);
+  bool link_datatype_to_project(const std::string& gid, int64_t target_project_id,
+                                std::string* err = nullptr);
   bool delete_datatype(int64_t project_id, const std::string& gid, std::string* err = nullptr);
   int scan_and_sync_project_folder(int64_t project_id, std::string* err = nullptr);
+  uint64_t total_tracked_disk_bytes();
 
  private:
   std::string storage_root_;

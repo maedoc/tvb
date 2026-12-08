@@ -33,6 +33,12 @@ struct KeyActionEvent {
   int tree_move_delta = 0;
   bool inspect_selected = false;
   bool cycle_theme = false;
+  bool toggle_crt_overlay = false;
+  bool toggle_telemetry = false;
+  bool toggle_tutorial = false;
+  bool cycle_tree_grouping = false;
+  bool toggle_mark_selected = false;
+  int tutorial_step_delta = 0;
 };
 
 struct KeyHelpEntry {

@@ -239,6 +239,12 @@ CREATE TABLE IF NOT EXISTS TVB_STUDIO_PROVENANCE (
   output_gid TEXT,
   role TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_dt_subject ON DATA_TYPES(subject);
+CREATE INDEX IF NOT EXISTS idx_dt_type ON DATA_TYPES(type);
+CREATE INDEX IF NOT EXISTS idx_dt_tag1 ON DATA_TYPES(user_tag_1);
+CREATE INDEX IF NOT EXISTS idx_files_proj ON TVB_STUDIO_FILES(fk_project);
+CREATE INDEX IF NOT EXISTS idx_links_proj ON LINKS(fk_to_project);
 )SQL";
 
 std::string sanitize_folder_name(const std::string& raw) {
@@ -411,6 +417,48 @@ std::vector<ProjectRecord> ProjectDao::list_projects() {
   return out;
 }
 
+std::vector<ProjectSummary> ProjectDao::list_project_summaries() {
+  std::lock_guard<std::mutex> lock(db_mutex_);
+  std::vector<ProjectSummary> out;
+  if (!db_) return out;
+  Stmt st(db_, "SELECT id, name, description, gid, last_updated FROM PROJECTS ORDER BY id ASC;");
+  if (!st) return out;
+  while (sqlite3_step(st.get()) == SQLITE_ROW) {
+    ProjectSummary ps;
+    ps.project.id = sqlite3_column_int64(st.get(), 0);
+    ps.project.name = col_text(st.get(), 1);
+    ps.project.description = col_text(st.get(), 2);
+    ps.project.gid = col_text(st.get(), 3);
+    ps.project.last_updated = col_text(st.get(), 4);
+    out.push_back(std::move(ps));
+  }
+  for (auto& ps : out) {
+    {
+      Stmt q1(db_,
+              "SELECT COUNT(*) FROM DATA_TYPES d JOIN TVB_STUDIO_FILES f ON d.gid = f.gid "
+              "WHERE (f.fk_project = ?1 OR d.id IN (SELECT fk_from_datatype FROM LINKS WHERE fk_to_project = ?1));");
+      sqlite3_bind_int64(q1.get(), 1, ps.project.id);
+      if (sqlite3_step(q1.get()) == SQLITE_ROW) ps.datatype_count = sqlite3_column_int64(q1.get(), 0);
+    }
+    {
+      Stmt q2(db_,
+              "SELECT COUNT(DISTINCT COALESCE(NULLIF(TRIM(d.subject), ''), 'John Doe')) "
+              "FROM DATA_TYPES d JOIN TVB_STUDIO_FILES f ON d.gid = f.gid "
+              "WHERE (f.fk_project = ?1 OR d.id IN (SELECT fk_from_datatype FROM LINKS WHERE fk_to_project = ?1));");
+      sqlite3_bind_int64(q2.get(), 1, ps.project.id);
+      if (sqlite3_step(q2.get()) == SQLITE_ROW) ps.subject_count = sqlite3_column_int64(q2.get(), 0);
+    }
+    {
+      Stmt q3(db_,
+              "SELECT COALESCE(SUM(d.disk_size), 0) FROM DATA_TYPES d "
+              "JOIN TVB_STUDIO_FILES f ON d.gid = f.gid WHERE f.fk_project = ?1;");
+      sqlite3_bind_int64(q3.get(), 1, ps.project.id);
+      if (sqlite3_step(q3.get()) == SQLITE_ROW) ps.disk_bytes = sqlite3_column_int64(q3.get(), 0);
+    }
+  }
+  return out;
+}
+
 std::optional<ProjectRecord> ProjectDao::get_project(int64_t project_id) {
   std::lock_guard<std::mutex> lock(db_mutex_);
   if (!db_) return std::nullopt;
@@ -437,6 +485,12 @@ bool ProjectDao::delete_project(int64_t project_id, std::string* err) {
   }
   {
     std::lock_guard<std::mutex> lock(db_mutex_);
+    Stmt st0(db_,
+             "DELETE FROM LINKS WHERE fk_to_project=?1 OR fk_from_datatype IN "
+             "(SELECT d.id FROM DATA_TYPES d JOIN TVB_STUDIO_FILES f ON d.gid=f.gid WHERE f.fk_project=?1);");
+    sqlite3_bind_int64(st0.get(), 1, project_id);
+    sqlite3_step(st0.get());
+
     Stmt st1(db_, "DELETE FROM TVB_STUDIO_FILES WHERE fk_project=?1;");
     sqlite3_bind_int64(st1.get(), 1, project_id);
     sqlite3_step(st1.get());
@@ -884,7 +938,9 @@ std::optional<DataTypeRecord> ProjectDao::find_record(const std::string& gid) {
   Stmt st(db_,
           "SELECT d.id, d.gid, d.type, d.module, d.subject, d.state, d.create_date, "
           "COALESCE(f.title, d.type), COALESCE(f.h5_path, ''), COALESCE(f.shape_summary, ''), "
-          "COALESCE(d.fk_from_operation, 0), COALESCE(d.disk_size, 0), d.visible, d.invalid, d.is_nan "
+          "COALESCE(d.fk_from_operation, 0), COALESCE(d.disk_size, 0), d.visible, d.invalid, d.is_nan, "
+          "COALESCE(d.user_tag_1, ''), COALESCE(d.user_tag_2, ''), COALESCE(d.user_tag_3, ''), "
+          "COALESCE(d.user_tag_4, ''), COALESCE(d.user_tag_5, ''), COALESCE(f.fk_project, 0) "
           "FROM DATA_TYPES d LEFT JOIN TVB_STUDIO_FILES f ON d.gid = f.gid WHERE d.gid=?1;");
   if (!st) return std::nullopt;
   bind_text(st.get(), 1, gid);
@@ -905,6 +961,8 @@ std::optional<DataTypeRecord> ProjectDao::find_record(const std::string& gid) {
     r.visible = sqlite3_column_int(st.get(), 12) != 0;
     r.invalid = sqlite3_column_int(st.get(), 13) != 0;
     r.is_nan = sqlite3_column_int(st.get(), 14) != 0;
+    for (int i = 0; i < 5; ++i) r.user_tags[static_cast<size_t>(i)] = col_text(st.get(), 15 + i);
+    r.owner_project_id = sqlite3_column_int64(st.get(), 20);
     return r;
   }
   return std::nullopt;
@@ -945,9 +1003,11 @@ std::vector<DataTypeRecord> ProjectDao::list_datatypes(int64_t project_id,
   std::string sql =
       "SELECT d.id, d.gid, d.type, d.module, d.subject, d.state, d.create_date, "
       "COALESCE(f.title, d.type), COALESCE(f.h5_path, ''), COALESCE(f.shape_summary, ''), "
-      "COALESCE(d.fk_from_operation, 0), COALESCE(d.disk_size, 0), d.visible, d.invalid, d.is_nan "
+      "COALESCE(d.fk_from_operation, 0), COALESCE(d.disk_size, 0), d.visible, d.invalid, d.is_nan, "
+      "COALESCE(d.user_tag_1, ''), COALESCE(d.user_tag_2, ''), COALESCE(d.user_tag_3, ''), "
+      "COALESCE(d.user_tag_4, ''), COALESCE(d.user_tag_5, ''), COALESCE(f.fk_project, 0) "
       "FROM DATA_TYPES d JOIN TVB_STUDIO_FILES f ON d.gid = f.gid "
-      "WHERE f.fk_project = ?1";
+      "WHERE (f.fk_project = ?1 OR d.id IN (SELECT fk_from_datatype FROM LINKS WHERE fk_to_project = ?1))";
   if (!type_filter.empty()) sql += " AND d.type LIKE ?2";
   sql += " ORDER BY d.id ASC;";
 
@@ -975,6 +1035,9 @@ std::vector<DataTypeRecord> ProjectDao::list_datatypes(int64_t project_id,
     r.visible = sqlite3_column_int(st.get(), 12) != 0;
     r.invalid = sqlite3_column_int(st.get(), 13) != 0;
     r.is_nan = sqlite3_column_int(st.get(), 14) != 0;
+    for (int i = 0; i < 5; ++i) r.user_tags[static_cast<size_t>(i)] = col_text(st.get(), 15 + i);
+    r.owner_project_id = sqlite3_column_int64(st.get(), 20);
+    r.is_linked = (r.owner_project_id != 0 && r.owner_project_id != project_id);
     out.push_back(std::move(r));
   }
   return out;
@@ -1001,14 +1064,92 @@ std::vector<ProvenanceEdge> ProjectDao::get_provenance_edges(int64_t project_id)
   return out;
 }
 
+bool ProjectDao::update_datatype_metadata(const std::string& gid,
+                                          const std::string& title,
+                                          const std::string& subject,
+                                          const std::string& state,
+                                          const std::array<std::string, 5>& user_tags,
+                                          std::string* err) {
+  std::lock_guard<std::mutex> lock(db_mutex_);
+  if (!db_) {
+    if (err) *err = "Database not open.";
+    return false;
+  }
+  Stmt st(db_,
+          "UPDATE DATA_TYPES SET subject=?1, state=?2, "
+          "user_tag_1=?3, user_tag_2=?4, user_tag_3=?5, user_tag_4=?6, user_tag_5=?7, "
+          "fixed_generic_attributes=COALESCE(NULLIF(?8, ''), fixed_generic_attributes) "
+          "WHERE gid=?9;");
+  if (!st) {
+    if (err) *err = "Failed to prepare metadata update.";
+    return false;
+  }
+  bind_text(st.get(), 1, subject);
+  bind_text(st.get(), 2, state);
+  for (int i = 0; i < 5; ++i) bind_text(st.get(), 3 + i, user_tags[static_cast<size_t>(i)]);
+  const std::string fixed_attrs = title.empty() ? std::string() : json({{"title", title}}).dump();
+  bind_text(st.get(), 8, fixed_attrs);
+  bind_text(st.get(), 9, gid);
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  if (!title.empty()) {
+    Stmt sf(db_, "UPDATE TVB_STUDIO_FILES SET title=?1 WHERE gid=?2;");
+    bind_text(sf.get(), 1, title);
+    bind_text(sf.get(), 2, gid);
+    sqlite3_step(sf.get());
+  }
+  return true;
+}
+
+bool ProjectDao::link_datatype_to_project(const std::string& gid, int64_t target_project_id,
+                                          std::string* err) {
+  auto rec = find_record(gid);
+  if (!rec) {
+    if (err) *err = "Datatype not found for GID " + gid;
+    return false;
+  }
+  if (rec->owner_project_id == target_project_id) return true;
+
+  std::lock_guard<std::mutex> lock(db_mutex_);
+  if (!db_) return false;
+  {
+    Stmt chk(db_, "SELECT 1 FROM LINKS WHERE fk_from_datatype=?1 AND fk_to_project=?2;");
+    sqlite3_bind_int64(chk.get(), 1, rec->id);
+    sqlite3_bind_int64(chk.get(), 2, target_project_id);
+    if (sqlite3_step(chk.get()) == SQLITE_ROW) return true;
+  }
+  Stmt ins(db_, "INSERT INTO LINKS (fk_from_datatype, fk_to_project) VALUES (?1, ?2);");
+  sqlite3_bind_int64(ins.get(), 1, rec->id);
+  sqlite3_bind_int64(ins.get(), 2, target_project_id);
+  if (sqlite3_step(ins.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return true;
+}
+
 bool ProjectDao::delete_datatype(int64_t project_id, const std::string& gid, std::string* err) {
   auto rec = find_record(gid);
   if (!rec) {
     if (err) *err = "Datatype not found.";
     return false;
   }
+  if (rec->owner_project_id != 0 && rec->owner_project_id != project_id) {
+    std::lock_guard<std::mutex> lock(db_mutex_);
+    Stmt sl(db_, "DELETE FROM LINKS WHERE fk_from_datatype=?1 AND fk_to_project=?2;");
+    sqlite3_bind_int64(sl.get(), 1, rec->id);
+    sqlite3_bind_int64(sl.get(), 2, project_id);
+    sqlite3_step(sl.get());
+    return true;
+  }
   {
     std::lock_guard<std::mutex> lock(db_mutex_);
+    Stmt sl(db_, "DELETE FROM LINKS WHERE fk_from_datatype=?1;");
+    sqlite3_bind_int64(sl.get(), 1, rec->id);
+    sqlite3_step(sl.get());
+
     Stmt st1(db_, "DELETE FROM TVB_STUDIO_FILES WHERE gid=?1 AND fk_project=?2;");
     bind_text(st1.get(), 1, gid);
     sqlite3_bind_int64(st1.get(), 2, project_id);
@@ -1028,6 +1169,25 @@ bool ProjectDao::delete_datatype(int64_t project_id, const std::string& gid, std
     fs::remove(rec->h5_path, ec);
   }
   return true;
+}
+
+uint64_t ProjectDao::total_tracked_disk_bytes() {
+  uint64_t total = 0;
+  {
+    std::lock_guard<std::mutex> lock(db_mutex_);
+    if (db_) {
+      Stmt st(db_, "SELECT COALESCE(SUM(disk_size), 0) FROM DATA_TYPES;");
+      if (st && sqlite3_step(st.get()) == SQLITE_ROW) {
+        total = static_cast<uint64_t>(std::max<int64_t>(0, sqlite3_column_int64(st.get(), 0)));
+      }
+    }
+  }
+  std::error_code ec;
+  const fs::path dbp(db_path());
+  if (fs::exists(dbp, ec)) total += static_cast<uint64_t>(fs::file_size(dbp, ec));
+  const fs::path walp(db_path() + "-wal");
+  if (fs::exists(walp, ec)) total += static_cast<uint64_t>(fs::file_size(walp, ec));
+  return total;
 }
 
 int ProjectDao::scan_and_sync_project_folder(int64_t project_id, std::string* err) {

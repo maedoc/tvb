@@ -90,6 +90,26 @@ void render_sweep_workspace(app::AppContext& ctx) {
       ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.30f));
       if (ImGui::Button("LAUNCH SIMD SWEEP [F5]")) run_sweep_workspace_primary(ctx);
       ImGui::PopStyleColor();
+
+      int64_t est_pts = sui.pinned_targets.empty() ? 0 : 1;
+      for (size_t a = 0; a < sui.axis_ranges.size(); ++a) {
+        est_pts *= std::clamp<int64_t>(static_cast<int64_t>(sui.axis_ranges[a][2]), 2, 64);
+      }
+      if (est_pts > 0 && ctx.active_conn) {
+        const double mon_p = ctx.editing_mosaic->monitors.empty()
+            ? 10.0 : ctx.editing_mosaic->monitors[0].period;
+        const auto est = core::estimate_workload(
+            ctx.active_conn->number_of_regions,
+            ctx.editing_mosaic->simulation_length_ms, mon_p, est_pts,
+            ctx.resource_monitor.snapshot());
+        ImGui::SameLine();
+        ImGui::TextColored(
+            (est.ram_warning || est.disk_warning) ? pal.warn : pal.text_dim,
+            "Grid: %lld pts | Est RAM: %s | Est Disk: %s",
+            static_cast<long long>(est.n_runs),
+            core::format_bytes(est.est_working_ram_bytes).c_str(),
+            core::format_bytes(est.est_output_disk_bytes).c_str());
+      }
     }
 
     for (size_t a = 0; a < sui.pinned_targets.size(); ++a) {
