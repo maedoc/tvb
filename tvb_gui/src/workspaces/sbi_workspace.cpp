@@ -1,0 +1,610 @@
+// -*- coding: utf-8 -*-
+// TheVirtualBrain-Native-GUI ("tvb-studio").
+// Copyright (C) 2012-2025 Baycrest Centre for Geriatric Care and others.
+// Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+
+#include "workspaces.hpp"
+
+#include <imgui.h>
+#include <implot.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "../ui/theme.hpp"
+#include "tvb_features.hpp"
+
+namespace tvb_gui {
+namespace workspaces {
+
+namespace {
+
+using json = nlohmann::json;
+
+std::vector<std::string> collect_selected_features(const app::SbiUiState& s) {
+  std::vector<std::string> out;
+  if (s.feat_mean) out.push_back("mean");
+  if (s.feat_std) out.push_back("std");
+  if (s.feat_rms) out.push_back("rms");
+  if (s.feat_kurtosis) out.push_back("kurtosis");
+  if (s.feat_avg_power) out.push_back("average_power");
+  if (s.feat_fc_summary) out.push_back("fc_summary");
+  if (s.feat_fcd_summary) out.push_back("fcd_summary");
+  if (s.feat_kuramoto) out.push_back("kuramoto_sync");
+  if (out.empty()) out.push_back("mean");
+  return out;
+}
+
+std::vector<double> extract_x_obs_from_ts(const TimeSeriesData& ts,
+                                          const std::vector<std::string>& fnames,
+                                          double burn_in_ms,
+                                          const ConnectivityData* conn) {
+  const int T = static_cast<int>(ts.shape[0]);
+  const int V = std::max(1, static_cast<int>(ts.shape[1]));
+  const int S = std::max(1, static_cast<int>(ts.shape[2]));
+  const int M = std::max(1, static_cast<int>(ts.shape[3]));
+  // Transpose [T, V, S, M] -> [V, S, M, T] double for compute_batch_features_nd
+  std::vector<double> transposed(static_cast<size_t>(V * S * M * T), 0.0);
+  for (int t = 0; t < T; ++t) {
+    for (int v = 0; v < V; ++v) {
+      for (int s = 0; s < S; ++s) {
+        for (int m = 0; m < M; ++m) {
+          const size_t src_i = static_cast<size_t>(((t * V + v) * S + s) * M + m);
+          const size_t dst_i = static_cast<size_t>(((v * S + s) * M + m) * T + t);
+          if (src_i < ts.data.size()) transposed[dst_i] = static_cast<double>(ts.data[src_i]);
+        }
+      }
+    }
+  }
+  tvb::FeatureParams fp;
+  fp.fs = 1000.0 / std::max(1e-6, ts.sample_period);
+  fp.burn_in_ms = burn_in_ms;
+  fp.spatial_reduction = tvb::SpatialReduction::MeanStd;
+  if (conn && !conn->weights.empty()) fp.sc_tril = conn->tril_weights();
+
+  auto batch = tvb::compute_batch_features_nd(transposed.data(), V, S, M, T, fnames, fp);
+  std::vector<double> x_obs;
+  for (const auto& b : batch) {
+    x_obs.insert(x_obs.end(), b.data.begin(), b.data.end());
+  }
+  return x_obs;
+}
+
+tvb::infer::PriorSpec1D make_prior_1d(const app::PriorPinItem& pin) {
+  switch (pin.kind_idx) {
+    case 1:
+      return tvb::infer::PriorSpec1D::normal(pin.p0, std::max(1e-3, pin.p1), pin.target.key);
+    case 2:
+      return tvb::infer::PriorSpec1D::truncated_normal(
+          pin.p0, std::max(1e-3, pin.p1), pin.p2, std::max(pin.p2 + 1e-3, pin.p3), pin.target.key);
+    case 3:
+      return tvb::infer::PriorSpec1D::log_normal(pin.p0, std::max(1e-3, pin.p1), pin.target.key);
+    case 4:
+      return tvb::infer::PriorSpec1D::gamma(std::max(0.2, pin.p0), std::max(1e-3, pin.p1), pin.target.key);
+    default:
+      return tvb::infer::PriorSpec1D::box_uniform(
+          pin.p0, std::max(pin.p0 + 1e-4, pin.p1), pin.target.key);
+  }
+}
+
+void run_stage1_mc(app::AppContext& ctx) {
+  auto& sbi = ctx.sbi_ui;
+  if (!ctx.editing_mosaic && !sbi.mosaic_gid.empty()) {
+    ctx.editing_mosaic = ctx.dao->load_mosaic(sbi.mosaic_gid);
+  }
+  if (!ctx.editing_mosaic || !ctx.active_conn) {
+    ctx.toast("Stage 1 requires MosaicNetwork + Connectivity.");
+    return;
+  }
+  if (sbi.prior_pins.empty()) {
+    const auto avail = ctx.editing_mosaic->available_sweep_params();
+    if (!avail.empty()) ctx.pin_to_prior(avail[0]);
+    if (avail.size() >= 3) ctx.pin_to_prior(avail[2]);
+  }
+  if (sbi.prior_pins.empty()) return;
+
+  app::MonteCarloJobSpec job;
+  job.mosaic = *ctx.editing_mosaic;
+  job.conn = *ctx.active_conn;
+  if (ctx.active_surf) job.surf = *ctx.active_surf;
+  if (ctx.active_rm) job.rm = *ctx.active_rm;
+  if (ctx.active_proj) job.proj = *ctx.active_proj;
+  if (ctx.active_sensors) job.sensors = *ctx.active_sensors;
+
+  for (const auto& pin : sbi.prior_pins) {
+    job.prior.dims.push_back(make_prior_1d(pin));
+    tvb::infer::McOverrideTarget mt;
+    mt.target = pin.target.target;
+    mt.target_idx = pin.target.target_idx;
+    mt.param_idx = pin.target.param_idx;
+    mt.node_idx = pin.target.node_idx;
+    mt.stim_idx = pin.target.stim_idx;
+    job.targets.push_back(mt);
+    job.param_names.push_back(pin.target.key);
+  }
+  job.feature_names = collect_selected_features(sbi);
+  job.burn_in_ms = sbi.burn_in_ms;
+  job.n_sims = sbi.n_sims;
+  job.master_seed = sbi.mc_seed;
+  job.inputs = {job.mosaic.gid.str(), job.conn.gid.str()};
+  job.feature_config_json = json({
+      {"feature_names", job.feature_names},
+      {"burn_in_ms", job.burn_in_ms},
+      {"spatial_reduction", "MeanStd"},
+  }).dump();
+
+  ctx.jobs.launch_monte_carlo_bank(*ctx.dao, ctx.active_project.id, std::move(job));
+}
+
+void run_stage2_train(app::AppContext& ctx) {
+  auto& sbi = ctx.sbi_ui;
+  if (!ctx.active_bank && !sbi.bank_gid.empty()) {
+    ctx.active_bank = ctx.dao->load_simulation_bank(sbi.bank_gid);
+  }
+  if (!ctx.active_bank) {
+    ctx.toast("Drop or select a SimulationBank first.");
+    return;
+  }
+  app::TrainPosteriorJobSpec job;
+  job.bank = *ctx.active_bank;
+  const tvb::cde::CdeKind kinds[4] = {
+      tvb::cde::CdeKind::MDN, tvb::cde::CdeKind::MAF,
+      tvb::cde::CdeKind::NSF, tvb::cde::CdeKind::AttnMAF};
+  const char* knames[4] = {"MDN", "MAF", "NSF", "AttnMAF"};
+  const int ki = std::clamp(sbi.est_kind_idx, 0, 3);
+  job.cde_kind = kinds[ki];
+  job.estimator_name = knames[ki];
+  job.est_params.n_blocks = sbi.n_blocks;
+  job.est_params.n_bins = sbi.n_bins;
+  job.est_params.hidden_dims = {sbi.hidden_w, sbi.hidden_w};
+  job.est_params.ensemble_size = std::max(1, sbi.ensemble_size);
+  if (job.cde_kind == tvb::cde::CdeKind::AttnMAF) {
+    job.est_params.seq_len = 1;
+    job.est_params.token_dim = static_cast<int>(job.bank.feature_dim);
+  }
+  job.train_cfg.hidden_dims = {sbi.hidden_w, sbi.hidden_w};
+  job.train_cfg.n_epochs = std::max(5, sbi.n_epochs);
+  job.train_cfg.learning_rate = static_cast<double>(sbi.lr);
+  job.train_cfg.batch_size = std::min(128, std::max(16, static_cast<int>(job.bank.n_valid / 2)));
+  job.inputs = {job.bank.gid.str()};
+  ctx.jobs.launch_cde_training(*ctx.dao, ctx.active_project.id, std::move(job));
+}
+
+void run_stage3_cal(app::AppContext& ctx) {
+  auto& sbi = ctx.sbi_ui;
+  if (!ctx.active_posterior && !sbi.post_gid.empty()) {
+    ctx.active_posterior = ctx.dao->load_posterior(sbi.post_gid);
+  }
+  if (!ctx.active_bank && !sbi.cal_bank_gid.empty()) {
+    ctx.active_bank = ctx.dao->load_simulation_bank(sbi.cal_bank_gid);
+  }
+  if (!ctx.active_posterior || !ctx.active_bank) {
+    ctx.toast("Calibration requires AmortizedPosterior + SimulationBank.");
+    return;
+  }
+  app::CalibrationJobSpec job;
+  job.posterior = *ctx.active_posterior;
+  job.heldout_or_bank = *ctx.active_bank;
+  job.n_cal = sbi.n_cal;
+  job.n_post_samples = sbi.n_post_samples;
+  job.inputs = {job.posterior.gid.str(), job.heldout_or_bank.gid.str()};
+  ctx.jobs.launch_calibration(*ctx.dao, ctx.active_project.id, std::move(job));
+}
+
+void run_stage4_infer(app::AppContext& ctx) {
+  auto& sbi = ctx.sbi_ui;
+  if (!ctx.active_posterior && !sbi.post_gid.empty()) {
+    ctx.active_posterior = ctx.dao->load_posterior(sbi.post_gid);
+  }
+  if (!ctx.active_posterior || !ctx.active_posterior->ensure_hydrated()) {
+    ctx.toast("Assign a valid AmortizedPosterior first.");
+    return;
+  }
+  if (sbi.obs_x.size() != static_cast<size_t>(ctx.active_posterior->runtime_posterior->feature_dim())) {
+    if (ctx.active_bank && ctx.active_bank->n_valid > 0 &&
+        ctx.active_bank->feature_dim == ctx.active_posterior->runtime_posterior->feature_dim()) {
+      // Pick first held-out sample from active SimulationBank if no TimeSeries dropped
+      const int D = static_cast<int>(ctx.active_bank->param_dim);
+      const int F = static_cast<int>(ctx.active_bank->feature_dim);
+      sbi.obs_x.resize(static_cast<size_t>(F));
+      for (int f = 0; f < F; ++f) sbi.obs_x[static_cast<size_t>(f)] = ctx.active_bank->features[static_cast<size_t>(f)];
+      sbi.ground_truth_theta.resize(static_cast<size_t>(D));
+      for (int d = 0; d < D; ++d) sbi.ground_truth_theta[static_cast<size_t>(d)] = ctx.active_bank->theta[static_cast<size_t>(d)];
+    } else {
+      ctx.toast("Drop a matching TimeSeries or SimulationBank observation row.");
+      return;
+    }
+  }
+  app::InferenceJobSpec job;
+  job.posterior = *ctx.active_posterior;
+  job.x_obs = sbi.obs_x;
+  job.ground_truth_theta = sbi.ground_truth_theta;
+  job.n_samples = sbi.inf_samples;
+  job.inputs = {job.posterior.gid.str()};
+  if (!sbi.obs_ts_gid.empty()) job.inputs.push_back(sbi.obs_ts_gid);
+  ctx.jobs.launch_inference(*ctx.dao, ctx.active_project.id, std::move(job));
+}
+
+}  // namespace
+
+void run_sbi_workspace_primary(app::AppContext& ctx) {
+  switch (ctx.sbi_ui.subtab) {
+    case 0: run_stage1_mc(ctx); break;
+    case 1: run_stage2_train(ctx); break;
+    case 2: run_stage3_cal(ctx); break;
+    default: run_stage4_infer(ctx); break;
+  }
+}
+
+void render_sbi_workspace(app::AppContext& ctx) {
+  const auto& pal = ui::active_palette();
+  auto& sbi = ctx.sbi_ui;
+
+  if (ImGui::Begin("SBI / CDE INFERENCE COCKPIT [F4]")) {
+    ui::draw_section_banner("SBI/CDE", "Amortized Posterior Neural Density Estimation Cockpit");
+
+    const char* stages[4] = {
+        "1: PRIOR + MC BANK", "2: TRAIN CDE", "3: SBC CALIBRATION", "4: INFER + SUBSPACE"};
+    for (int i = 0; i < 4; ++i) {
+      if (i > 0) ImGui::SameLine();
+      const bool active = (sbi.subtab == i);
+      if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.35f));
+      if (ImGui::Button(stages[i])) sbi.subtab = i;
+      if (active) ImGui::PopStyleColor();
+    }
+    ImGui::Separator();
+
+    // ------------------------- STAGE 1 -------------------------
+    if (sbi.subtab == 0) {
+      if (ctx.accept_gid_slot("MosaicNetwork", {"MosaicNetwork"}, sbi.mosaic_gid)) {
+        if (auto m = ctx.dao->load_mosaic(sbi.mosaic_gid)) ctx.editing_mosaic = *m;
+      }
+      if (ctx.editing_mosaic) {
+        const auto avail = ctx.editing_mosaic->available_sweep_params();
+        static int pin_sel = 0;
+        pin_sel = std::clamp(pin_sel, 0, std::max(0, static_cast<int>(avail.size()) - 1));
+        if (!avail.empty()) {
+          ImGui::SetNextItemWidth(240.0f);
+          if (ImGui::BeginCombo("##prior_add", avail[static_cast<size_t>(pin_sel)].key.c_str())) {
+            for (size_t i = 0; i < avail.size(); ++i) {
+              if (ImGui::Selectable(avail[i].key.c_str(), static_cast<int>(i) == pin_sel))
+                pin_sel = static_cast<int>(i);
+            }
+            ImGui::EndCombo();
+          }
+          ImGui::SameLine();
+          if (ImGui::Button("+ PIN TO PRIOR")) ctx.pin_to_prior(avail[static_cast<size_t>(pin_sel)]);
+        }
+      }
+
+      ImGui::SetNextItemWidth(110.0f); ImGui::InputScalar("n_sims", ImGuiDataType_S64, &sbi.n_sims);
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(100.0f); ImGui::InputDouble("Burn-In (ms)", &sbi.burn_in_ms, 25.0, 100.0, "%.0f");
+      ImGui::SameLine();
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.30f));
+      if (ImGui::Button("RUN MONTE CARLO BANK [F5]")) run_stage1_mc(ctx);
+      ImGui::PopStyleColor();
+
+      ImGui::Text("Features:"); ImGui::SameLine();
+      ImGui::Checkbox("mean", &sbi.feat_mean); ImGui::SameLine();
+      ImGui::Checkbox("std", &sbi.feat_std); ImGui::SameLine();
+      ImGui::Checkbox("rms", &sbi.feat_rms); ImGui::SameLine();
+      ImGui::Checkbox("avg_power", &sbi.feat_avg_power); ImGui::SameLine();
+      ImGui::Checkbox("kurtosis", &sbi.feat_kurtosis); ImGui::SameLine();
+      ImGui::Checkbox("fc", &sbi.feat_fc_summary); ImGui::SameLine();
+      ImGui::Checkbox("fcd", &sbi.feat_fcd_summary); ImGui::SameLine();
+      ImGui::Checkbox("kuramoto", &sbi.feat_kuramoto);
+
+      const char* p_kinds[5] = {"BoxUniform", "Normal", "TruncNormal", "LogNormal", "Gamma"};
+      if (ImGui::BeginTable("prior_tbl", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+                            ImVec2(0, -80.0f))) {
+        ImGui::TableSetupColumn("Param", ImGuiTableColumnFlags_WidthFixed, 170.0f);
+        ImGui::TableSetupColumn("Distribution", ImGuiTableColumnFlags_WidthFixed, 120.0f);
+        ImGui::TableSetupColumn("p0 (lo/mu/k)", ImGuiTableColumnFlags_WidthFixed, 95.0f);
+        ImGui::TableSetupColumn("p1 (hi/sd/th)", ImGuiTableColumnFlags_WidthFixed, 95.0f);
+        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        for (size_t i = 0; i < sbi.prior_pins.size(); ++i) {
+          auto& pin = sbi.prior_pins[i];
+          ImGui::PushID(static_cast<int>(i));
+          ImGui::TableNextRow();
+          ImGui::TableSetColumnIndex(0); ImGui::TextColored(pal.accent, "%s", pin.target.key.c_str());
+          ImGui::TableSetColumnIndex(1); ImGui::SetNextItemWidth(-1.0f); ImGui::Combo("##dist", &pin.kind_idx, p_kinds, 5);
+          ImGui::TableSetColumnIndex(2); ImGui::SetNextItemWidth(-1.0f); ImGui::InputDouble("##p0", &pin.p0, 0.05, 0.2, "%.3g");
+          ImGui::TableSetColumnIndex(3); ImGui::SetNextItemWidth(-1.0f); ImGui::InputDouble("##p1", &pin.p1, 0.05, 0.2, "%.3g");
+          ImGui::TableSetColumnIndex(4);
+          if (ImGui::SmallButton("DEL")) {
+            sbi.prior_pins.erase(sbi.prior_pins.begin() + static_cast<long>(i));
+            ImGui::PopID();
+            break;
+          }
+          ImGui::PopID();
+        }
+        ImGui::EndTable();
+      }
+      const auto snap = ctx.jobs.live_snapshot();
+      if (snap.sim_attempted > 0) {
+        ImGui::TextColored(pal.accent, "MC Counter: %lld valid / %lld attempted",
+                           static_cast<long long>(snap.sim_valid),
+                           static_cast<long long>(snap.sim_attempted));
+      } else if (ctx.active_bank) {
+        ImGui::TextColored(pal.accent, "Active SimulationBank: %s (%lld valid, D=%lld, F=%lld)",
+                           ctx.active_bank->title.c_str(),
+                           static_cast<long long>(ctx.active_bank->n_valid),
+                           static_cast<long long>(ctx.active_bank->param_dim),
+                           static_cast<long long>(ctx.active_bank->feature_dim));
+      }
+    }
+
+    // ------------------------- STAGE 2 -------------------------
+    else if (sbi.subtab == 1) {
+      if (ctx.accept_gid_slot("SimulationBank", {"SimulationBank"}, sbi.bank_gid)) {
+        if (auto b = ctx.dao->load_simulation_bank(sbi.bank_gid)) ctx.active_bank = *b;
+      }
+      const char* ests[4] = {"MDN", "MAF", "NSF (Neural Spline Flow)", "AttnMAF"};
+      ImGui::SetNextItemWidth(200.0f); ImGui::Combo("Estimator", &sbi.est_kind_idx, ests, 4);
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(85.0f); ImGui::InputInt("Hidden", &sbi.hidden_w);
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(85.0f); ImGui::InputInt("Blocks", &sbi.n_blocks);
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(85.0f); ImGui::InputInt("Ensemble", &sbi.ensemble_size);
+      ImGui::SetNextItemWidth(85.0f); ImGui::InputInt("Epochs", &sbi.n_epochs);
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(100.0f); ImGui::InputFloat("LR", &sbi.lr, 1e-4f, 1e-3f, "%.1e");
+      ImGui::SameLine();
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.30f));
+      if (ImGui::Button("TRAIN AMORTIZED POSTERIOR [F5]")) run_stage2_train(ctx);
+      ImGui::PopStyleColor();
+
+      if (ctx.active_posterior && !ctx.active_posterior->loss_history.empty()) {
+        const auto& ap = *ctx.active_posterior;
+        ImGui::TextColored(pal.accent, "Trained %s (ensemble=%lld, blob=%zu KB)",
+                           ap.estimator_kind.c_str(),
+                           static_cast<long long>(ap.ensemble_size),
+                           ap.tvbn_blob.size() / 1024);
+        const float h = std::max(180.0f, ImGui::GetContentRegionAvail().y - 10.0f);
+        if (ImPlot::BeginPlot("CDE Training / Validation Loss", ImVec2(-1.0f, h))) {
+          ImPlot::SetupAxes("Epoch", "Negative Log-Likelihood");
+          ImPlot::PlotLine("Train NLL", ap.loss_history.data(), static_cast<int>(ap.loss_history.size()),
+                           1.0, 1.0,
+                           ImPlotSpec(ImPlotProp_LineColor, pal.accent, ImPlotProp_LineWeight, 2.0f));
+          if (!ap.val_loss_history.empty()) {
+            ImPlot::PlotLine("Val NLL", ap.val_loss_history.data(),
+                             static_cast<int>(ap.val_loss_history.size()),
+                             1.0, 1.0,
+                             ImPlotSpec(ImPlotProp_LineColor, pal.secondary, ImPlotProp_LineWeight, 2.0f));
+          }
+          ImPlot::EndPlot();
+        }
+      } else {
+        ImGui::TextDisabled("Drop a SimulationBank and click TRAIN AMORTIZED POSTERIOR.");
+      }
+    }
+
+    // ------------------------- STAGE 3 -------------------------
+    else if (sbi.subtab == 2) {
+      if (ctx.accept_gid_slot("AmortizedPosterior", {"AmortizedPosterior"}, sbi.post_gid)) {
+        if (auto p = ctx.dao->load_posterior(sbi.post_gid)) ctx.active_posterior = *p;
+      }
+      if (ctx.accept_gid_slot("Calibration Bank", {"SimulationBank"}, sbi.cal_bank_gid)) {
+        if (auto b = ctx.dao->load_simulation_bank(sbi.cal_bank_gid)) ctx.active_bank = *b;
+      }
+      ImGui::SetNextItemWidth(90.0f); ImGui::InputInt("n_cal", &sbi.n_cal);
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(100.0f); ImGui::InputInt("samples/trial", &sbi.n_post_samples);
+      ImGui::SameLine();
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.30f));
+      if (ImGui::Button("RUN SBC & HPD CALIBRATION [F5]")) run_stage3_cal(ctx);
+      ImGui::PopStyleColor();
+
+      if (ctx.active_calibration) {
+        const auto& cal = *ctx.active_calibration;
+        const int D = static_cast<int>(cal.param_dim);
+        const int L = static_cast<int>(cal.coverage_levels.size());
+        const float h = std::max(200.0f, ImGui::GetContentRegionAvail().y - 10.0f);
+        const float w3 = std::max(180.0f, (ImGui::GetContentRegionAvail().x - 20.0f) / 3.0f);
+
+        // 1. Expected Central & HPD Coverage
+        if (L > 0 && ImPlot::BeginPlot("Expected Coverage", ImVec2(w3, h))) {
+          ImPlot::SetupAxes("Nominal Level", "Empirical Coverage");
+          ImPlot::SetupAxesLimits(0.0, 1.0, 0.0, 1.0, ImPlotCond_Once);
+          const double diag[2] = {0.0, 1.0};
+          ImPlot::PlotLine("Ideal (y=x)", diag, diag, 2,
+                           ImPlotSpec(ImPlotProp_LineColor, pal.text_dim));
+          if (cal.hpd_coverage.size() == static_cast<size_t>(L)) {
+            ImPlot::PlotLine("Joint HPD", cal.coverage_levels.data(), cal.hpd_coverage.data(), L,
+                             ImPlotSpec(ImPlotProp_LineColor, pal.secondary, ImPlotProp_LineWeight, 2.0f,
+                                        ImPlotProp_Marker, ImPlotMarker_Circle));
+          }
+          if (D > 0 && cal.central_coverage.size() == static_cast<size_t>(L * D)) {
+            std::vector<double> c0(static_cast<size_t>(L));
+            for (int l = 0; l < L; ++l) c0[static_cast<size_t>(l)] = cal.central_coverage[static_cast<size_t>(l * D)];
+            ImPlot::PlotLine("Central (d=0)", cal.coverage_levels.data(), c0.data(), L,
+                             ImPlotSpec(ImPlotProp_LineColor, pal.accent, ImPlotProp_LineWeight, 2.0f));
+          }
+          ImPlot::EndPlot();
+        }
+        ImGui::SameLine();
+
+        // 2. SBC Rank Histogram (dim 0)
+        if (D > 0 && cal.n_calibration > 0 && ImPlot::BeginPlot("SBC Ranks (dim 0)", ImVec2(w3, h))) {
+          ImPlot::SetupAxes("Posterior Rank", "Count");
+          std::vector<double> ranks_d0(static_cast<size_t>(cal.n_calibration));
+          for (int64_t i = 0; i < cal.n_calibration; ++i) {
+            ranks_d0[static_cast<size_t>(i)] = static_cast<double>(cal.sbc_ranks[static_cast<size_t>(i * D)]);
+          }
+          ImPlot::PlotHistogram("SBC", ranks_d0.data(), static_cast<int>(cal.n_calibration), 10, 1.0,
+                                ImPlotRange(0.0, static_cast<double>(cal.n_posterior_samples)),
+                                ImPlotSpec(ImPlotProp_FillColor, pal.accent));
+          ImPlot::EndPlot();
+        }
+        ImGui::SameLine();
+
+        // 3. Shrinkage vs Z-score
+        if (!cal.shrinkage.empty() && !cal.zscore.empty() &&
+            ImPlot::BeginPlot("Shrinkage vs Z-Score", ImVec2(w3, h))) {
+          ImPlot::SetupAxes("Z-Score", "Posterior Shrinkage");
+          const int pts = static_cast<int>(std::min(cal.shrinkage.size(), cal.zscore.size()));
+          ImPlot::PlotScatter("Trials", cal.zscore.data(), cal.shrinkage.data(), pts,
+                              ImPlotSpec(ImPlotProp_Marker, ImPlotMarker_Circle,
+                                         ImPlotProp_MarkerFillColor, pal.secondary));
+          ImPlot::EndPlot();
+        }
+      } else {
+        ImGui::TextDisabled("Drop AmortizedPosterior + Bank and click RUN SBC & HPD CALIBRATION.");
+      }
+    }
+
+    // ------------------------- STAGE 4 -------------------------
+    else {
+      if (ctx.accept_gid_slot("AmortizedPosterior", {"AmortizedPosterior"}, sbi.post_gid)) {
+        if (auto p = ctx.dao->load_posterior(sbi.post_gid)) ctx.active_posterior = *p;
+      }
+      if (ctx.accept_gid_slot("Observed TimeSeries", {"TimeSeries"}, sbi.obs_ts_gid)) {
+        if (auto ts = ctx.dao->load_timeseries(sbi.obs_ts_gid)) {
+          ctx.active_ts = *ts;
+          std::vector<std::string> fnames = {"mean", "std", "rms", "average_power"};
+          double burn = sbi.burn_in_ms;
+          if (ctx.active_posterior && !ctx.active_posterior->feature_config_json.empty()) {
+            json fj = json::parse(ctx.active_posterior->feature_config_json, nullptr, false);
+            if (fj.is_object()) {
+              if (fj.contains("feature_names") && fj["feature_names"].is_array()) {
+                fnames = fj["feature_names"].get<std::vector<std::string>>();
+              }
+              burn = fj.value("burn_in_ms", burn);
+            }
+          }
+          sbi.obs_x = extract_x_obs_from_ts(*ts, fnames, burn,
+                                            ctx.active_conn ? &(*ctx.active_conn) : nullptr);
+          sbi.ground_truth_theta.clear();
+          ctx.toast("Extracted " + std::to_string(sbi.obs_x.size()) + " summary features from TimeSeries.");
+        }
+      }
+
+      ImGui::SetNextItemWidth(100.0f); ImGui::InputInt("Posterior Draws", &sbi.inf_samples);
+      ImGui::SameLine();
+      if (ImGui::Button("SYNTHESIZE TEST OBS & INFER") && ctx.active_bank && ctx.active_bank->n_valid > 0) {
+        const int row = static_cast<int>(ctx.active_bank->n_valid - 1);
+        const int D = static_cast<int>(ctx.active_bank->param_dim);
+        const int F = static_cast<int>(ctx.active_bank->feature_dim);
+        sbi.obs_x.resize(static_cast<size_t>(F));
+        sbi.ground_truth_theta.resize(static_cast<size_t>(D));
+        for (int f = 0; f < F; ++f) sbi.obs_x[static_cast<size_t>(f)] = ctx.active_bank->features[static_cast<size_t>(row * F + f)];
+        for (int d = 0; d < D; ++d) sbi.ground_truth_theta[static_cast<size_t>(d)] = ctx.active_bank->theta[static_cast<size_t>(row * D + d)];
+        run_stage4_infer(ctx);
+      }
+      ImGui::SameLine();
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.30f));
+      if (ImGui::Button("SAMPLE POSTERIOR [F5]")) run_stage4_infer(ctx);
+      ImGui::PopStyleColor();
+
+      if (ctx.active_posterior_result) {
+        const auto& res = *ctx.active_posterior_result;
+        const int D = static_cast<int>(std::min<int64_t>(5, res.param_dim));
+        const int N = static_cast<int>(res.n_samples);
+
+        const float avail_w = ImGui::GetContentRegionAvail().x;
+        const float avail_h = std::max(220.0f, ImGui::GetContentRegionAvail().y - 8.0f);
+
+        // Left: Corner Pair-Plot (DxD)
+        if (D >= 1 && ImPlot::BeginSubplots("Posterior Corner Plot", D, D,
+                                            ImVec2(avail_w * 0.56f, avail_h),
+                                            ImPlotSubplotFlags_NoLegend)) {
+          for (int row = 0; row < D; ++row) {
+            for (int col = 0; col < D; ++col) {
+              if (col > row) {
+                // Upper triangle placeholder empty plot
+                if (ImPlot::BeginPlot("##empty", ImVec2(), ImPlotFlags_CanvasOnly | ImPlotFlags_NoInputs)) {
+                  ImPlot::EndPlot();
+                }
+                continue;
+              }
+              std::vector<double> xc(static_cast<size_t>(N)), yr(static_cast<size_t>(N));
+              for (int i = 0; i < N; ++i) {
+                xc[static_cast<size_t>(i)] = res.samples[static_cast<size_t>(i * res.param_dim + col)];
+                yr[static_cast<size_t>(i)] = res.samples[static_cast<size_t>(i * res.param_dim + row)];
+              }
+              const std::string lbl = (col < static_cast<int>(res.param_names.size()))
+                  ? res.param_names[static_cast<size_t>(col)] : ("p" + std::to_string(col));
+              if (row == col) {
+                if (ImPlot::BeginPlot(lbl.c_str())) {
+                  ImPlot::PlotHistogram(lbl.c_str(), xc.data(), N, 18, 1.0, ImPlotRange(),
+                                        ImPlotSpec(ImPlotProp_FillColor, pal.accent,
+                                                   ImPlotProp_Flags, ImPlotHistogramFlags_Density));
+                  if (col < static_cast<int>(res.map_estimate.size())) {
+                    double mx = res.map_estimate[static_cast<size_t>(col)];
+                    ImPlot::PlotInfLines("MAP", &mx, 1, ImPlotSpec(ImPlotProp_LineColor, pal.secondary, ImPlotProp_LineWeight, 2.0f));
+                  }
+                  if (col < static_cast<int>(res.ground_truth_theta.size())) {
+                    double gx = res.ground_truth_theta[static_cast<size_t>(col)];
+                    ImPlot::PlotInfLines("GT", &gx, 1, ImPlotSpec(ImPlotProp_LineColor, pal.warn, ImPlotProp_LineWeight, 2.0f));
+                  }
+                  ImPlot::EndPlot();
+                }
+              } else {
+                if (ImPlot::BeginPlot("")) {
+                  ImPlot::PlotHistogram2D("2D", xc.data(), yr.data(), N, 18, 18);
+                  if (col < static_cast<int>(res.ground_truth_theta.size()) &&
+                      row < static_cast<int>(res.ground_truth_theta.size())) {
+                    double gx = res.ground_truth_theta[static_cast<size_t>(col)];
+                    double gy = res.ground_truth_theta[static_cast<size_t>(row)];
+                    ImPlot::PlotScatter("GT", &gx, &gy, 1,
+                                        ImPlotSpec(ImPlotProp_Marker, ImPlotMarker_Cross,
+                                                   ImPlotProp_MarkerSize, 7.0f,
+                                                   ImPlotProp_MarkerLineColor, pal.warn));
+                  }
+                  ImPlot::EndPlot();
+                }
+              }
+            }
+          }
+          ImPlot::EndSubplots();
+        }
+
+        ImGui::SameLine();
+        ImGui::BeginChild("##sbi_right", ImVec2(0, avail_h), ImGuiChildFlags_Borders);
+        ImGui::TextColored(pal.secondary, "CREDIBLE INTERVAL SUMMARY (90%% CI)");
+        if (ImGui::BeginTable("ci_tbl", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+          ImGui::TableSetupColumn("Param");
+          ImGui::TableSetupColumn("MAP");
+          ImGui::TableSetupColumn("Mean+-Std");
+          ImGui::TableSetupColumn("[q05, q95]");
+          ImGui::TableSetupColumn("Truth");
+          ImGui::TableHeadersRow();
+          for (int d = 0; d < static_cast<int>(res.param_dim); ++d) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(d < static_cast<int>(res.param_names.size()) ? res.param_names[static_cast<size_t>(d)].c_str() : "theta");
+            ImGui::TableSetColumnIndex(1); ImGui::Text("%.3g", res.map_estimate[static_cast<size_t>(d)]);
+            ImGui::TableSetColumnIndex(2); ImGui::Text("%.3g+-%.2g", res.posterior_mean[static_cast<size_t>(d)], res.posterior_std[static_cast<size_t>(d)]);
+            ImGui::TableSetColumnIndex(3); ImGui::Text("[%.3g, %.3g]", res.posterior_q05[static_cast<size_t>(d)], res.posterior_q95[static_cast<size_t>(d)]);
+            ImGui::TableSetColumnIndex(4);
+            if (d < static_cast<int>(res.ground_truth_theta.size()))
+              ImGui::TextColored(pal.warn, "%.3g", res.ground_truth_theta[static_cast<size_t>(d)]);
+            else
+              ImGui::TextDisabled("-");
+          }
+          ImGui::EndTable();
+        }
+        ImGui::Spacing();
+        if (!res.active_eigenvalues.empty() && ImPlot::BeginPlot("Active Subspace Eigenvalues", ImVec2(-1.0f, -1.0f))) {
+          ImPlot::SetupAxes("Mode", "Eigenvalue");
+          ImPlot::PlotBars("lambda", res.active_eigenvalues.data(),
+                           static_cast<int>(res.active_eigenvalues.size()), 0.65, 1.0,
+                           ImPlotSpec(ImPlotProp_FillColor, pal.secondary));
+          ImPlot::EndPlot();
+        }
+        ImGui::EndChild();
+      } else {
+        ImGui::TextDisabled("Select AmortizedPosterior + Bank/TimeSeries and click SYNTHESIZE or SAMPLE POSTERIOR.");
+      }
+    }
+  }
+  ImGui::End();
+}
+
+}  // namespace workspaces
+}  // namespace tvb_gui

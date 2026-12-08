@@ -1,0 +1,5 @@
+build/
+build-*/
+cmake-build-*/
+*.ini
+.DS_Store

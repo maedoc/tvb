@@ -1,0 +1,938 @@
+// -*- coding: utf-8 -*-
+// TheVirtualBrain-Native-GUI ("tvb-studio").
+// Copyright (C) 2012-2025 Baycrest Centre for Geriatric Care and others.
+// Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+
+#include "importers.hpp"
+
+#include <miniz.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+#include "../dao/h5_io.hpp"
+
+namespace tvb_gui {
+namespace io {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::string to_lower(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+std::string trim(const std::string& s) {
+  size_t a = 0;
+  while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+  size_t b = s.size();
+  while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+  return s.substr(a, b - a);
+}
+
+bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out, std::string* err = nullptr) {
+  std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+  if (!ifs) {
+    if (err) *err = "Cannot open file: " + path;
+    return false;
+  }
+  const auto sz = ifs.tellg();
+  if (sz < 0) return false;
+  out.resize(static_cast<size_t>(sz));
+  ifs.seekg(0, std::ios::beg);
+  if (sz > 0 && !ifs.read(reinterpret_cast<char*>(out.data()), sz)) {
+    if (err) *err = "Failed reading file: " + path;
+    return false;
+  }
+  return true;
+}
+
+bool gunzip_buffer(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
+  if (len < 18 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8) return false;
+  const uint8_t flg = src[3];
+  size_t pos = 10;
+  if (flg & 0x04) {
+    if (pos + 2 > len) return false;
+    const uint16_t xlen = static_cast<uint16_t>(src[pos]) | (static_cast<uint16_t>(src[pos + 1]) << 8);
+    pos += 2 + xlen;
+  }
+  if (flg & 0x08) {
+    while (pos < len && src[pos] != 0) ++pos;
+    ++pos;
+  }
+  if (flg & 0x10) {
+    while (pos < len && src[pos] != 0) ++pos;
+    ++pos;
+  }
+  if (flg & 0x02) pos += 2;
+  if (pos >= len - 8) return false;
+
+  size_t out_len = 0;
+  void* dec = tinfl_decompress_mem_to_heap(src + pos, len - pos - 8, &out_len, 0);
+  if (!dec) return false;
+  out.resize(out_len);
+  std::memcpy(out.data(), dec, out_len);
+  mz_free(dec);
+  return true;
+}
+
+std::vector<double> parse_numeric_row(const std::string& line) {
+  std::vector<double> vals;
+  std::string norm = line;
+  for (char& c : norm) {
+    if (c == ',' || c == ';' || c == '\t') c = ' ';
+  }
+  std::istringstream iss(norm);
+  double v = 0.0;
+  while (iss >> v) vals.push_back(v);
+  return vals;
+}
+
+std::vector<std::vector<double>> parse_numeric_matrix_text(const std::string& text) {
+  std::vector<std::vector<double>> rows;
+  std::istringstream iss(text);
+  std::string line;
+  while (std::getline(iss, line)) {
+    std::string t = trim(line);
+    if (t.empty() || t[0] == '#') continue;
+    auto r = parse_numeric_row(t);
+    if (!r.empty()) rows.push_back(std::move(r));
+  }
+  return rows;
+}
+
+struct NpyArray {
+  bool ok = false;
+  std::string descr;
+  bool fortran_order = false;
+  std::vector<int64_t> shape;
+  std::vector<double> as_double;
+};
+
+NpyArray parse_npy_memory(const uint8_t* bytes, size_t len) {
+  NpyArray res;
+  if (len < 12 || std::memcmp(bytes, "\x93NUMPY", 6) != 0) return res;
+  const uint8_t major = bytes[6];
+  size_t hdr_len = 0;
+  size_t hdr_off = 0;
+  if (major == 1) {
+    hdr_len = static_cast<size_t>(bytes[8]) | (static_cast<size_t>(bytes[9]) << 8);
+    hdr_off = 10;
+  } else if (major == 2 || major == 3) {
+    if (len < 14) return res;
+    hdr_len = static_cast<size_t>(bytes[8]) | (static_cast<size_t>(bytes[9]) << 8) |
+              (static_cast<size_t>(bytes[10]) << 16) | (static_cast<size_t>(bytes[11]) << 24);
+    hdr_off = 12;
+  } else {
+    return res;
+  }
+  if (hdr_off + hdr_len > len) return res;
+  const std::string hdr(reinterpret_cast<const char*>(bytes + hdr_off), hdr_len);
+
+  auto extract_quoted = [&](const std::string& key) -> std::string {
+    size_t k = hdr.find("'" + key + "'");
+    if (k == std::string::npos) k = hdr.find("\"" + key + "\"");
+    if (k == std::string::npos) return "";
+    size_t col = hdr.find(':', k);
+    if (col == std::string::npos) return "";
+    size_t q1 = hdr.find_first_of("'\"", col);
+    if (q1 == std::string::npos) return "";
+    char q = hdr[q1];
+    size_t q2 = hdr.find(q, q1 + 1);
+    if (q2 == std::string::npos) return "";
+    return hdr.substr(q1 + 1, q2 - q1 - 1);
+  };
+  res.descr = extract_quoted("descr");
+  res.fortran_order = (hdr.find("'fortran_order': True") != std::string::npos);
+
+  size_t sp = hdr.find("'shape'");
+  if (sp == std::string::npos) sp = hdr.find("\"shape\"");
+  if (sp != std::string::npos) {
+    size_t p1 = hdr.find('(', sp);
+    size_t p2 = hdr.find(')', p1 == std::string::npos ? sp : p1);
+    if (p1 != std::string::npos && p2 != std::string::npos) {
+      std::string inner = hdr.substr(p1 + 1, p2 - p1 - 1);
+      for (char& c : inner) if (c == ',') c = ' ';
+      std::istringstream iss(inner);
+      int64_t d = 0;
+      while (iss >> d) res.shape.push_back(d);
+    }
+  }
+  if (res.shape.empty()) return res;
+
+  size_t total = 1;
+  for (int64_t d : res.shape) total *= static_cast<size_t>(std::max<int64_t>(0, d));
+  const uint8_t* payload = bytes + hdr_off + hdr_len;
+  const size_t avail = len - (hdr_off + hdr_len);
+
+  res.as_double.resize(total);
+  if (res.descr == "<f8" || res.descr == "f8" || res.descr == "=f8") {
+    if (avail < total * 8) return res;
+    for (size_t i = 0; i < total; ++i) {
+      double v = 0.0;
+      std::memcpy(&v, payload + i * 8, 8);
+      res.as_double[i] = v;
+    }
+  } else if (res.descr == "<f4" || res.descr == "f4" || res.descr == "=f4") {
+    if (avail < total * 4) return res;
+    for (size_t i = 0; i < total; ++i) {
+      float v = 0.0f;
+      std::memcpy(&v, payload + i * 4, 4);
+      res.as_double[i] = static_cast<double>(v);
+    }
+  } else if (res.descr == "<i8" || res.descr == "i8" || res.descr == "=i8") {
+    if (avail < total * 8) return res;
+    for (size_t i = 0; i < total; ++i) {
+      int64_t v = 0;
+      std::memcpy(&v, payload + i * 8, 8);
+      res.as_double[i] = static_cast<double>(v);
+    }
+  } else if (res.descr == "<i4" || res.descr == "i4" || res.descr == "=i4") {
+    if (avail < total * 4) return res;
+    for (size_t i = 0; i < total; ++i) {
+      int32_t v = 0;
+      std::memcpy(&v, payload + i * 4, 4);
+      res.as_double[i] = static_cast<double>(v);
+    }
+  } else if (res.descr == "|u1" || res.descr == "u1" || res.descr == "|b1") {
+    if (avail < total) return res;
+    for (size_t i = 0; i < total; ++i) {
+      res.as_double[i] = static_cast<double>(payload[i]);
+    }
+  } else {
+    return res;
+  }
+
+  if (res.fortran_order && res.shape.size() == 2) {
+    const size_t R = static_cast<size_t>(res.shape[0]);
+    const size_t C = static_cast<size_t>(res.shape[1]);
+    std::vector<double> tmp(R * C);
+    for (size_t c = 0; c < C; ++c) {
+      for (size_t r = 0; r < R; ++r) {
+        tmp[r * C + c] = res.as_double[c * R + r];
+      }
+    }
+    res.as_double = std::move(tmp);
+    res.fortran_order = false;
+  }
+
+  res.ok = true;
+  return res;
+}
+
+std::string extract_zip_entry_text(mz_zip_archive& zip, int file_idx) {
+  size_t sz = 0;
+  void* ptr = mz_zip_reader_extract_to_heap(&zip, static_cast<mz_uint>(file_idx), &sz, 0);
+  if (!ptr) return "";
+  std::string s(static_cast<const char*>(ptr), sz);
+  mz_free(ptr);
+  return s;
+}
+
+}  // namespace
+
+ImportResult import_connectivity_zip(dao::ProjectDao& dao, int64_t project_id,
+                                     const std::string& zip_path) {
+  ImportResult res;
+  res.detected_kind = "Connectivity ZIP";
+
+  mz_zip_archive zip{};
+  if (!mz_zip_reader_init_file(&zip, zip_path.c_str(), 0)) {
+    res.message = "Failed to open ZIP: " + zip_path;
+    return res;
+  }
+
+  auto find_entry = [&](const std::string& suffix) -> int {
+    const mz_uint n = mz_zip_reader_get_num_files(&zip);
+    for (mz_uint i = 0; i < n; ++i) {
+      char fname[512];
+      mz_zip_reader_get_filename(&zip, i, fname, sizeof(fname));
+      std::string fn = to_lower(fs::path(fname).filename().string());
+      if (fn == suffix) return static_cast<int>(i);
+    }
+    return -1;
+  };
+
+  const int idx_w = find_entry("weights.txt");
+  if (idx_w < 0) {
+    mz_zip_reader_end(&zip);
+    res.message = "Connectivity ZIP missing weights.txt";
+    return res;
+  }
+
+  ConnectivityData conn;
+  conn.title = fs::path(zip_path).stem().string();
+
+  const auto w_rows = parse_numeric_matrix_text(extract_zip_entry_text(zip, idx_w));
+  if (w_rows.empty() || w_rows.size() != w_rows[0].size()) {
+    mz_zip_reader_end(&zip);
+    res.message = "weights.txt must be a non-empty square matrix.";
+    return res;
+  }
+  const size_t N = w_rows.size();
+  conn.number_of_regions = static_cast<int64_t>(N);
+  conn.weights.resize(N * N);
+  for (size_t i = 0; i < N; ++i) {
+    for (size_t j = 0; j < std::min(N, w_rows[i].size()); ++j) {
+      conn.weights[i * N + j] = w_rows[i][j];
+    }
+  }
+
+  if (const int idx_l = find_entry("tract_lengths.txt"); idx_l >= 0) {
+    const auto l_rows = parse_numeric_matrix_text(extract_zip_entry_text(zip, idx_l));
+    conn.tract_lengths.assign(N * N, 0.0);
+    for (size_t i = 0; i < std::min(N, l_rows.size()); ++i) {
+      for (size_t j = 0; j < std::min(N, l_rows[i].size()); ++j) {
+        conn.tract_lengths[i * N + j] = l_rows[i][j];
+      }
+    }
+  }
+
+  if (const int idx_c = find_entry("centres.txt"); idx_c >= 0) {
+    std::istringstream iss(extract_zip_entry_text(zip, idx_c));
+    std::string line;
+    conn.region_labels.clear();
+    conn.centres.clear();
+    while (std::getline(iss, line)) {
+      std::string t = trim(line);
+      if (t.empty() || t[0] == '#') continue;
+      std::istringstream ls(t);
+      std::string lbl;
+      double x = 0.0, y = 0.0, z = 0.0;
+      if (ls >> lbl >> x >> y >> z) {
+        conn.region_labels.push_back(lbl);
+        conn.centres.push_back(x);
+        conn.centres.push_back(y);
+        conn.centres.push_back(z);
+      }
+    }
+  }
+
+  if (const int idx_o = find_entry("orientations.txt"); idx_o >= 0) {
+    const auto o_rows = parse_numeric_matrix_text(extract_zip_entry_text(zip, idx_o));
+    conn.orientations.clear();
+    for (const auto& r : o_rows) {
+      if (r.size() >= 3) {
+        conn.orientations.push_back(r[0]);
+        conn.orientations.push_back(r[1]);
+        conn.orientations.push_back(r[2]);
+      }
+    }
+  }
+
+  if (const int idx_a = find_entry("areas.txt"); idx_a >= 0) {
+    const auto a_rows = parse_numeric_matrix_text(extract_zip_entry_text(zip, idx_a));
+    conn.areas.clear();
+    for (const auto& r : a_rows) if (!r.empty()) conn.areas.push_back(r[0]);
+  }
+
+  if (const int idx_cort = find_entry("cortical.txt"); idx_cort >= 0) {
+    const auto c_rows = parse_numeric_matrix_text(extract_zip_entry_text(zip, idx_cort));
+    conn.cortical.clear();
+    for (const auto& r : c_rows) if (!r.empty()) conn.cortical.push_back(r[0] != 0.0 ? 1 : 0);
+  }
+
+  if (const int idx_hemi = find_entry("hemisphere.txt"); idx_hemi >= 0) {
+    const auto h_rows = parse_numeric_matrix_text(extract_zip_entry_text(zip, idx_hemi));
+    conn.hemispheres.clear();
+    for (const auto& r : h_rows) if (!r.empty()) conn.hemispheres.push_back(r[0] != 0.0 ? 1 : 0);
+  }
+
+  mz_zip_reader_end(&zip);
+  conn.configure();
+
+  std::string err;
+  if (!dao.store_connectivity(project_id, conn, 0, {}, &err)) {
+    res.message = err;
+    return res;
+  }
+  res.ok = true;
+  res.imported_gids.push_back(conn.gid.str());
+  res.imported_types.push_back("Connectivity");
+  res.message = "Imported Connectivity (" + std::to_string(conn.number_of_regions) + " regions)";
+  return res;
+}
+
+ImportResult import_surface_zip(dao::ProjectDao& dao, int64_t project_id,
+                                const std::string& zip_path) {
+  ImportResult res;
+  res.detected_kind = "Surface ZIP";
+
+  mz_zip_archive zip{};
+  if (!mz_zip_reader_init_file(&zip, zip_path.c_str(), 0)) {
+    res.message = "Failed to open Surface ZIP: " + zip_path;
+    return res;
+  }
+
+  auto find_entry = [&](const std::string& suffix) -> int {
+    const mz_uint n = mz_zip_reader_get_num_files(&zip);
+    for (mz_uint i = 0; i < n; ++i) {
+      char fname[512];
+      mz_zip_reader_get_filename(&zip, i, fname, sizeof(fname));
+      std::string fn = to_lower(fs::path(fname).filename().string());
+      if (fn == suffix) return static_cast<int>(i);
+    }
+    return -1;
+  };
+
+  const int idx_v = find_entry("vertices.txt");
+  const int idx_t = find_entry("triangles.txt");
+  if (idx_v < 0 || idx_t < 0) {
+    mz_zip_reader_end(&zip);
+    res.message = "Surface ZIP missing vertices.txt or triangles.txt";
+    return res;
+  }
+
+  SurfaceData surf;
+  surf.title = fs::path(zip_path).stem().string();
+  const auto v_rows = parse_numeric_matrix_text(extract_zip_entry_text(zip, idx_v));
+  const auto t_rows = parse_numeric_matrix_text(extract_zip_entry_text(zip, idx_t));
+  mz_zip_reader_end(&zip);
+
+  surf.vertices.reserve(v_rows.size() * 3);
+  for (const auto& r : v_rows) {
+    if (r.size() >= 3) {
+      surf.vertices.push_back(r[0]);
+      surf.vertices.push_back(r[1]);
+      surf.vertices.push_back(r[2]);
+    }
+  }
+  surf.triangles.reserve(t_rows.size() * 3);
+  for (const auto& r : t_rows) {
+    if (r.size() >= 3) {
+      surf.triangles.push_back(static_cast<int64_t>(std::llround(r[0])));
+      surf.triangles.push_back(static_cast<int64_t>(std::llround(r[1])));
+      surf.triangles.push_back(static_cast<int64_t>(std::llround(r[2])));
+    }
+  }
+  surf.configure();
+
+  std::string err;
+  if (!dao.store_surface(project_id, surf, 0, {}, &err)) {
+    res.message = err;
+    return res;
+  }
+  res.ok = true;
+  res.imported_gids.push_back(surf.gid.str());
+  res.imported_types.push_back("Surface");
+  res.message = "Imported Surface (" + std::to_string(surf.number_of_vertices) + " vertices)";
+  return res;
+}
+
+ImportResult import_region_mapping_txt(dao::ProjectDao& dao, int64_t project_id,
+                                       const std::string& txt_path,
+                                       Uuid conn_gid, Uuid surf_gid) {
+  ImportResult res;
+  res.detected_kind = "RegionMapping TXT";
+  std::ifstream ifs(txt_path);
+  if (!ifs) {
+    res.message = "Cannot open RegionMapping file: " + txt_path;
+    return res;
+  }
+  RegionMappingData rm;
+  rm.title = fs::path(txt_path).stem().string();
+  rm.connectivity_gid = conn_gid;
+  rm.surface_gid = surf_gid;
+
+  int64_t val = 0;
+  std::string tok;
+  while (ifs >> tok) {
+    try {
+      val = std::stoll(tok);
+      rm.array_data.push_back(val);
+    } catch (...) {
+    }
+  }
+  if (rm.array_data.empty()) {
+    res.message = "No integer region indices found in " + txt_path;
+    return res;
+  }
+
+  std::vector<std::string> inputs;
+  if (!conn_gid.is_null()) inputs.push_back(conn_gid.str());
+  if (!surf_gid.is_null()) inputs.push_back(surf_gid.str());
+  std::string err;
+  if (!dao.store_region_mapping(project_id, rm, 0, inputs, &err)) {
+    res.message = err;
+    return res;
+  }
+  res.ok = true;
+  res.imported_gids.push_back(rm.gid.str());
+  res.imported_types.push_back("RegionMapping");
+  res.message = "Imported RegionMapping (" + std::to_string(rm.array_data.size()) + " vertices)";
+  return res;
+}
+
+ImportResult import_sensors_txt(dao::ProjectDao& dao, int64_t project_id,
+                                const std::string& txt_path,
+                                const std::string& modality) {
+  ImportResult res;
+  res.detected_kind = "Sensors TXT";
+  std::ifstream ifs(txt_path);
+  if (!ifs) {
+    res.message = "Cannot open Sensors file: " + txt_path;
+    return res;
+  }
+
+  SensorsData sensors;
+  sensors.title = fs::path(txt_path).stem().string();
+  const std::string lower_name = to_lower(sensors.title);
+  if (!modality.empty()) {
+    sensors.sensors_type = modality;
+  } else if (lower_name.find("meg") != std::string::npos) {
+    sensors.sensors_type = "MEG";
+  } else if (lower_name.find("seeg") != std::string::npos ||
+             lower_name.find("ieeg") != std::string::npos ||
+             lower_name.find("internal") != std::string::npos) {
+    sensors.sensors_type = "INTERNAL";
+  } else {
+    sensors.sensors_type = "EEG";
+  }
+
+  std::string line;
+  while (std::getline(ifs, line)) {
+    std::string t = trim(line);
+    if (t.empty() || t[0] == '#') continue;
+    for (char& c : t) if (c == ',' || c == '\t') c = ' ';
+    std::istringstream ls(t);
+    std::vector<std::string> tokens;
+    std::string tok;
+    while (ls >> tok) tokens.push_back(tok);
+    if (tokens.size() >= 4) {
+      sensors.labels.push_back(tokens[0]);
+      sensors.locations.push_back(std::stod(tokens[1]));
+      sensors.locations.push_back(std::stod(tokens[2]));
+      sensors.locations.push_back(std::stod(tokens[3]));
+      if (tokens.size() >= 7) {
+        sensors.has_orientation = true;
+        sensors.orientations.push_back(std::stod(tokens[4]));
+        sensors.orientations.push_back(std::stod(tokens[5]));
+        sensors.orientations.push_back(std::stod(tokens[6]));
+      }
+    } else if (tokens.size() == 3) {
+      sensors.locations.push_back(std::stod(tokens[0]));
+      sensors.locations.push_back(std::stod(tokens[1]));
+      sensors.locations.push_back(std::stod(tokens[2]));
+    }
+  }
+  sensors.configure();
+  if (!sensors.validate(&res.message)) return res;
+
+  std::string err;
+  if (!dao.store_sensors(project_id, sensors, 0, {}, &err)) {
+    res.message = err;
+    return res;
+  }
+  res.ok = true;
+  res.imported_gids.push_back(sensors.gid.str());
+  res.imported_types.push_back(sensors.type_name());
+  res.message = "Imported " + sensors.type_name() + " (" + std::to_string(sensors.number_of_sensors) + " sensors)";
+  return res;
+}
+
+ImportResult import_projection_npy(dao::ProjectDao& dao, int64_t project_id,
+                                   const std::string& npy_path,
+                                   const std::string& proj_type,
+                                   Uuid sources_gid, Uuid sensors_gid) {
+  ImportResult res;
+  res.detected_kind = "NumPy Projection NPY";
+  std::vector<uint8_t> bytes;
+  if (!read_file_bytes(npy_path, bytes, &res.message)) return res;
+  NpyArray arr = parse_npy_memory(bytes.data(), bytes.size());
+  if (!arr.ok || arr.shape.size() != 2) {
+    res.message = "Expected 2D NumPy matrix in " + npy_path;
+    return res;
+  }
+  ProjectionMatrixData pm;
+  pm.title = fs::path(npy_path).stem().string();
+  pm.projection_type = proj_type;
+  pm.n_sensors = arr.shape[0];
+  pm.n_sources = arr.shape[1];
+  pm.projection_data = std::move(arr.as_double);
+  pm.sources_gid = sources_gid;
+  pm.sensors_gid = sensors_gid;
+
+  std::vector<std::string> inputs;
+  if (!sources_gid.is_null()) inputs.push_back(sources_gid.str());
+  if (!sensors_gid.is_null()) inputs.push_back(sensors_gid.str());
+  std::string err;
+  if (!dao.store_projection(project_id, pm, 0, inputs, &err)) {
+    res.message = err;
+    return res;
+  }
+  res.ok = true;
+  res.imported_gids.push_back(pm.gid.str());
+  res.imported_types.push_back(pm.type_name());
+  res.message = "Imported " + pm.type_name() + " [" + std::to_string(pm.n_sensors) + "x" +
+                std::to_string(pm.n_sources) + "]";
+  return res;
+}
+
+ImportResult import_obj_surface(dao::ProjectDao& dao, int64_t project_id,
+                                const std::string& obj_path) {
+  ImportResult res;
+  res.detected_kind = "Wavefront OBJ Surface";
+  std::ifstream ifs(obj_path);
+  if (!ifs) {
+    res.message = "Cannot open OBJ file: " + obj_path;
+    return res;
+  }
+  SurfaceData surf;
+  surf.title = fs::path(obj_path).stem().string();
+  std::string line;
+  while (std::getline(ifs, line)) {
+    std::string t = trim(line);
+    if (t.rfind("v ", 0) == 0) {
+      std::istringstream ls(t.substr(2));
+      double x = 0.0, y = 0.0, z = 0.0;
+      if (ls >> x >> y >> z) {
+        surf.vertices.push_back(x);
+        surf.vertices.push_back(y);
+        surf.vertices.push_back(z);
+      }
+    } else if (t.rfind("f ", 0) == 0) {
+      std::istringstream ls(t.substr(2));
+      std::string tok;
+      std::vector<int64_t> poly;
+      while (ls >> tok) {
+        size_t sl = tok.find('/');
+        int64_t vi = std::stoll(sl == std::string::npos ? tok : tok.substr(0, sl));
+        if (vi > 0) poly.push_back(vi - 1);
+      }
+      for (size_t k = 1; k + 1 < poly.size(); ++k) {
+        surf.triangles.push_back(poly[0]);
+        surf.triangles.push_back(poly[k]);
+        surf.triangles.push_back(poly[k + 1]);
+      }
+    }
+  }
+  surf.configure();
+  if (!surf.validate(&res.message)) return res;
+
+  std::string err;
+  if (!dao.store_surface(project_id, surf, 0, {}, &err)) {
+    res.message = err;
+    return res;
+  }
+  res.ok = true;
+  res.imported_gids.push_back(surf.gid.str());
+  res.imported_types.push_back("Surface");
+  res.message = "Imported OBJ Surface (" + std::to_string(surf.number_of_vertices) + " vertices)";
+  return res;
+}
+
+ImportResult import_nifti_volume(dao::ProjectDao& dao, int64_t project_id,
+                                 const std::string& nii_path) {
+  ImportResult res;
+  res.detected_kind = "NIfTI VolumeMRI";
+  std::vector<uint8_t> raw;
+  if (!read_file_bytes(nii_path, raw, &res.message)) return res;
+
+  std::vector<uint8_t> nii;
+  if (raw.size() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B) {
+    if (!gunzip_buffer(raw.data(), raw.size(), nii)) {
+      res.message = "Failed to gunzip NIfTI file.";
+      return res;
+    }
+  } else {
+    nii = std::move(raw);
+  }
+  if (nii.size() < 348) {
+    res.message = "Invalid NIfTI-1 header (<348 bytes).";
+    return res;
+  }
+
+  auto read_i16 = [&](size_t off) -> int16_t {
+    int16_t v = 0;
+    std::memcpy(&v, nii.data() + off, 2);
+    return v;
+  };
+  auto read_f32 = [&](size_t off) -> float {
+    float v = 0.0f;
+    std::memcpy(&v, nii.data() + off, 4);
+    return v;
+  };
+
+  const int16_t ndim = read_i16(40);
+  const int16_t dx = std::max<int16_t>(1, read_i16(42));
+  const int16_t dy = std::max<int16_t>(1, read_i16(44));
+  const int16_t dz = std::max<int16_t>(1, read_i16(46));
+  const int16_t dt_dim = (ndim >= 4 && read_i16(48) > 0) ? read_i16(48) : 1;
+  const int16_t dtype = read_i16(70);
+  float vox_off = read_f32(108);
+  if (!std::isfinite(vox_off) || vox_off < 348.0f) vox_off = 352.0f;
+  float scl_slope = read_f32(112);
+  float scl_inter = read_f32(116);
+  if (!std::isfinite(scl_slope) || scl_slope == 0.0f) scl_slope = 1.0f;
+  if (!std::isfinite(scl_inter)) scl_inter = 0.0f;
+
+  VolumeMriData vol;
+  vol.title = fs::path(nii_path).stem().string();
+  vol.dim_x = dx;
+  vol.dim_y = dy;
+  vol.dim_z = dz;
+  vol.dim_t = dt_dim;
+  vol.voxel_size = {std::fabs(read_f32(80)), std::fabs(read_f32(84)), std::fabs(read_f32(88))};
+  for (double& vs : vol.voxel_size) if (vs <= 0.0) vs = 1.0;
+
+  const size_t total = static_cast<size_t>(dx) * dy * dz * dt_dim;
+  const size_t off = static_cast<size_t>(vox_off);
+  vol.voxels.resize(total, 0.0f);
+  if (dtype == 16 && off + total * 4 <= nii.size()) {
+    for (size_t i = 0; i < total; ++i) {
+      float v = 0.0f;
+      std::memcpy(&v, nii.data() + off + i * 4, 4);
+      vol.voxels[i] = v * scl_slope + scl_inter;
+    }
+  } else if (dtype == 64 && off + total * 8 <= nii.size()) {
+    for (size_t i = 0; i < total; ++i) {
+      double v = 0.0;
+      std::memcpy(&v, nii.data() + off + i * 8, 8);
+      vol.voxels[i] = static_cast<float>(v) * scl_slope + scl_inter;
+    }
+  } else if (dtype == 4 && off + total * 2 <= nii.size()) {
+    for (size_t i = 0; i < total; ++i) {
+      int16_t v = 0;
+      std::memcpy(&v, nii.data() + off + i * 2, 2);
+      vol.voxels[i] = static_cast<float>(v) * scl_slope + scl_inter;
+    }
+  } else if (dtype == 2 && off + total <= nii.size()) {
+    for (size_t i = 0; i < total; ++i) {
+      vol.voxels[i] = static_cast<float>(nii[off + i]) * scl_slope + scl_inter;
+    }
+  } else if (dtype == 8 && off + total * 4 <= nii.size()) {
+    for (size_t i = 0; i < total; ++i) {
+      int32_t v = 0;
+      std::memcpy(&v, nii.data() + off + i * 4, 4);
+      vol.voxels[i] = static_cast<float>(v) * scl_slope + scl_inter;
+    }
+  } else {
+    res.message = "Unsupported NIfTI datatype code " + std::to_string(dtype);
+    return res;
+  }
+
+  std::string err;
+  if (!dao.store_volume(project_id, vol, 0, {}, &err)) {
+    res.message = err;
+    return res;
+  }
+  res.ok = true;
+  res.imported_gids.push_back(vol.gid.str());
+  res.imported_types.push_back("StructuralMRI");
+  res.message = "Imported NIfTI MRI [" + std::to_string(dx) + "x" + std::to_string(dy) + "x" +
+                std::to_string(dz) + "]";
+  return res;
+}
+
+ImportResult import_file_auto(dao::ProjectDao& dao, int64_t project_id,
+                              const std::string& path) {
+  ImportResult res;
+  const std::string ext = to_lower(fs::path(path).extension().string());
+  const std::string fname = to_lower(fs::path(path).filename().string());
+
+  if (ext == ".h5" || ext == ".hdf5") {
+    res.detected_kind = "HDF5";
+    auto hdr = dao::inspect_h5_header(path, &res.message);
+    if (!hdr.valid) return res;
+    std::string err;
+    if (hdr.type_name == "Connectivity") {
+      if (auto dt = dao::read_connectivity_h5(path, &err)) {
+        if (dao.store_connectivity(project_id, *dt, 0, {}, &err)) {
+          res.ok = true;
+          res.imported_gids.push_back(dt->gid.str());
+          res.imported_types.push_back(dt->type_name());
+          res.message = "Imported Connectivity H5";
+          return res;
+        }
+      }
+    } else if (hdr.type_name == "Surface") {
+      if (auto dt = dao::read_surface_h5(path, &err)) {
+        if (dao.store_surface(project_id, *dt, 0, {}, &err)) {
+          res.ok = true;
+          res.imported_gids.push_back(dt->gid.str());
+          res.imported_types.push_back(dt->type_name());
+          res.message = "Imported Surface H5";
+          return res;
+        }
+      }
+    } else if (hdr.type_name.rfind("TimeSeries", 0) == 0) {
+      if (auto dt = dao::read_time_series_h5(path, &err)) {
+        if (dao.store_timeseries(project_id, *dt, 0, {}, &err)) {
+          res.ok = true;
+          res.imported_gids.push_back(dt->gid.str());
+          res.imported_types.push_back(dt->type_name());
+          res.message = "Imported " + dt->type_name() + " H5";
+          return res;
+        }
+      }
+    } else if (hdr.type_name == "MosaicNetwork") {
+      if (auto dt = dao::read_mosaic_network_h5(path, &err)) {
+        if (dao.store_mosaic(project_id, *dt, nullptr, 0, {}, &err)) {
+          res.ok = true;
+          res.imported_gids.push_back(dt->gid.str());
+          res.imported_types.push_back("MosaicNetwork");
+          res.message = "Imported MosaicNetwork H5";
+          return res;
+        }
+      }
+    } else if (hdr.type_name == "AmortizedPosterior") {
+      if (auto dt = dao::read_amortized_posterior_h5(path, &err)) {
+        if (dao.store_posterior(project_id, *dt, 0, {}, &err)) {
+          res.ok = true;
+          res.imported_gids.push_back(dt->gid.str());
+          res.imported_types.push_back("AmortizedPosterior");
+          res.message = "Imported AmortizedPosterior H5";
+          return res;
+        }
+      }
+    }
+    // Generic fallback: copy into project folder & folder sync
+    auto pr = dao.get_project(project_id);
+    if (pr) {
+      const fs::path dst = fs::path(dao.project_folder(pr->name)) / "1" / fs::path(path).filename();
+      std::error_code ec;
+      fs::create_directories(dst.parent_path(), ec);
+      fs::copy_file(path, dst, fs::copy_options::overwrite_existing, ec);
+      const int n = dao.scan_and_sync_project_folder(project_id, &err);
+      res.ok = n > 0 || err.empty();
+      res.imported_gids.push_back(hdr.gid.str());
+      res.imported_types.push_back(hdr.type_name);
+      res.message = "Synced H5 (" + hdr.type_name + ")";
+      return res;
+    }
+    res.message = err.empty() ? "Unsupported H5 datatype" : err;
+    return res;
+  }
+
+  if (ext == ".zip") {
+    mz_zip_archive zip{};
+    if (!mz_zip_reader_init_file(&zip, path.c_str(), 0)) {
+      res.message = "Corrupt ZIP file: " + path;
+      return res;
+    }
+    bool has_weights = false, has_verts = false, has_h5 = false;
+    const mz_uint n = mz_zip_reader_get_num_files(&zip);
+    for (mz_uint i = 0; i < n; ++i) {
+      char fn[512];
+      mz_zip_reader_get_filename(&zip, i, fn, sizeof(fn));
+      const std::string lfn = to_lower(fn);
+      if (lfn.find("weights.txt") != std::string::npos) has_weights = true;
+      if (lfn.find("vertices.txt") != std::string::npos) has_verts = true;
+      if (lfn.size() > 3 && lfn.substr(lfn.size() - 3) == ".h5") has_h5 = true;
+    }
+    mz_zip_reader_end(&zip);
+    if (has_weights) return import_connectivity_zip(dao, project_id, path);
+    if (has_verts) return import_surface_zip(dao, project_id, path);
+    if (has_h5) {
+      auto pr = dao.get_project(project_id);
+      if (!pr) return res;
+      mz_zip_archive zp{};
+      mz_zip_reader_init_file(&zp, path.c_str(), 0);
+      const fs::path target_dir = fs::path(dao.project_folder(pr->name)) / "1";
+      std::error_code ec;
+      fs::create_directories(target_dir, ec);
+      for (mz_uint i = 0; i < n; ++i) {
+        char fn[512];
+        mz_zip_reader_get_filename(&zp, i, fn, sizeof(fn));
+        if (to_lower(fn).find(".h5") == std::string::npos) continue;
+        size_t sz = 0;
+        void* p = mz_zip_reader_extract_to_heap(&zp, i, &sz, 0);
+        if (p) {
+          fs::path out_f = target_dir / fs::path(fn).filename();
+          std::ofstream ofs(out_f, std::ios::binary);
+          ofs.write(static_cast<const char*>(p), static_cast<std::streamsize>(sz));
+          mz_free(p);
+        }
+      }
+      mz_zip_reader_end(&zp);
+      const int cnt = dao.scan_and_sync_project_folder(project_id);
+      res.ok = cnt > 0;
+      res.detected_kind = "TVB H5 Bundle ZIP";
+      res.message = "Imported " + std::to_string(cnt) + " HDF5 file(s) from ZIP.";
+      return res;
+    }
+    res.message = "Unrecognized TVB ZIP layout.";
+    return res;
+  }
+
+  if (ext == ".npy") {
+    return import_projection_npy(dao, project_id, path);
+  }
+  if (ext == ".obj") {
+    return import_obj_surface(dao, project_id, path);
+  }
+  if (ext == ".nii" || (fname.size() > 7 && fname.substr(fname.size() - 7) == ".nii.gz")) {
+    return import_nifti_volume(dao, project_id, path);
+  }
+
+  if (ext == ".csv" || ext == ".tsv" || ext == ".txt") {
+    if (fname.find("regionmapping") != std::string::npos) {
+      return import_region_mapping_txt(dao, project_id, path);
+    }
+    if (fname.find("eeg") != std::string::npos || fname.find("meg") != std::string::npos ||
+        fname.find("seeg") != std::string::npos || fname.find("sensor") != std::string::npos) {
+      return import_sensors_txt(dao, project_id, path);
+    }
+    std::vector<uint8_t> bytes;
+    if (!read_file_bytes(path, bytes, &res.message)) return res;
+    const std::string text(bytes.begin(), bytes.end());
+    const auto mat = parse_numeric_matrix_text(text);
+    if (!mat.empty() && mat.size() == mat[0].size() && mat.size() >= 2) {
+      ConnectivityData conn;
+      conn.title = fs::path(path).stem().string();
+      const size_t N = mat.size();
+      conn.number_of_regions = static_cast<int64_t>(N);
+      conn.weights.resize(N * N);
+      for (size_t i = 0; i < N; ++i) {
+        for (size_t j = 0; j < N; ++j) conn.weights[i * N + j] = mat[i][j];
+      }
+      conn.configure();
+      if (dao.store_connectivity(project_id, conn, 0, {}, &res.message)) {
+        res.ok = true;
+        res.detected_kind = "Square Matrix CSV -> Connectivity";
+        res.imported_gids.push_back(conn.gid.str());
+        res.imported_types.push_back("Connectivity");
+        res.message = "Imported Connectivity (" + std::to_string(N) + "x" + std::to_string(N) + ")";
+        return res;
+      }
+    } else if (!mat.empty() && mat[0].size() >= 1) {
+      if (mat[0].size() == 1 && mat.size() > 16) {
+        return import_region_mapping_txt(dao, project_id, path);
+      }
+      // Generic TimeSeries T x C
+      TimeSeriesData ts;
+      ts.title = fs::path(path).stem().string();
+      const int64_t T = static_cast<int64_t>(mat.size());
+      const int64_t C = static_cast<int64_t>(mat[0].size());
+      ts.shape = {T, 1, C, 1};
+      ts.data.resize(static_cast<size_t>(T * C));
+      for (int64_t t = 0; t < T; ++t) {
+        for (int64_t c = 0; c < C; ++c) {
+          ts.data[static_cast<size_t>(t * C + c)] = static_cast<float>(mat[static_cast<size_t>(t)][static_cast<size_t>(c)]);
+        }
+      }
+      ts.configure();
+      if (dao.store_timeseries(project_id, ts, 0, {}, &res.message)) {
+        res.ok = true;
+        res.detected_kind = "CSV -> TimeSeries";
+        res.imported_gids.push_back(ts.gid.str());
+        res.imported_types.push_back(ts.type_name());
+        res.message = "Imported TimeSeries [" + std::to_string(T) + "x" + std::to_string(C) + "]";
+        return res;
+      }
+    }
+  }
+
+  res.message = "Unsupported or unrecognized file format: " + path;
+  return res;
+}
+
+}  // namespace io
+}  // namespace tvb_gui

@@ -1,0 +1,551 @@
+// -*- coding: utf-8 -*-
+// TheVirtualBrain-Native-GUI ("tvb-studio").
+// Copyright (C) 2012-2025 Baycrest Centre for Geriatric Care and others.
+// Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "../src/analyzers/native_analyzers.hpp"
+#include "../src/app/job_manager.hpp"
+#include "../src/core/datatypes.hpp"
+#include "../src/dao/h5_io.hpp"
+#include "../src/dao/project_dao.hpp"
+#include "../src/io/data_downloader.hpp"
+#include "../src/io/importers.hpp"
+#include "src/tvb_infer.hpp"
+#include "src/tvb_mc_sampler.hpp"
+#include "src/tvb_model_registry.hpp"
+#include "src/tvb_runner.hpp"
+#include "src/tvb_sweep.hpp"
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_failures = 0;
+
+struct TestEntry {
+  const char* name;
+  void (*fn)();
+};
+
+std::vector<TestEntry>& test_registry() {
+  static std::vector<TestEntry> r;
+  return r;
+}
+
+struct TestRegistrar {
+  TestRegistrar(const char* n, void (*fn)()) { test_registry().push_back({n, fn}); }
+};
+
+#define TVB_TEST(name)                                   \
+  static void test_##name();                             \
+  static TestRegistrar reg_##name(#name, &test_##name);  \
+  static void test_##name()
+
+#define CHECK(cond)                                                            \
+  do {                                                                         \
+    if (!(cond)) {                                                             \
+      std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": " << #cond    \
+                << "\n";                                                       \
+      ++g_failures;                                                            \
+    }                                                                          \
+  } while (0)
+
+#define CHECK_NEAR(a, b, tol)                                                  \
+  do {                                                                         \
+    const double va = static_cast<double>(a);                                  \
+    const double vb = static_cast<double>(b);                                  \
+    if (!(std::isfinite(va) && std::isfinite(vb) && std::fabs(va - vb) <= tol)) { \
+      std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": " << #a       \
+                << " (" << va << ") != " << #b << " (" << vb << ")\n";         \
+      ++g_failures;                                                            \
+    }                                                                          \
+  } while (0)
+
+fs::path fresh_temp_dir(const std::string& tag) {
+  fs::path p = fs::temp_directory_path() / ("tvb_gui_test_" + tag);
+  std::error_code ec;
+  fs::remove_all(p, ec);
+  fs::create_directories(p, ec);
+  return p;
+}
+
+TVB_TEST(uuid_and_model_catalog) {
+  auto u1 = tvb_gui::Uuid::generate();
+  auto u2 = tvb_gui::Uuid::generate();
+  CHECK(!u1.is_null());
+  CHECK(u1 != u2);
+
+  const std::string urn = u1.to_urn();
+  CHECK(urn.rfind("urn:uuid:", 0) == 0);
+  auto parsed = tvb_gui::Uuid::parse(urn);
+  CHECK(parsed.has_value());
+  CHECK(*parsed == u1);
+  CHECK(tvb_gui::Uuid::from_string(u1.str()) == u1);
+
+  const auto& cat = tvb_gui::builtin_model_catalog();
+  CHECK(cat.size() == 30u);
+  const auto& reg = tvb::ir::ModelRegistry::instance();
+  for (const auto& entry : cat) {
+    const auto* info = reg.find_by_name(entry.name);
+    CHECK(info != nullptr);
+    if (info) {
+      CHECK(static_cast<int>(entry.svar_names.size()) == info->n_svar);
+      CHECK(static_cast<int>(entry.params.size()) == info->n_parm);
+    }
+  }
+}
+
+TVB_TEST(mosaic_multirate_ir_and_sim) {
+  auto conn = tvb_gui::ConnectivityData::make_synthetic_test(6, 0.2);
+  CHECK(conn.validate());
+
+  tvb_gui::MosaicConfigData mosaic;
+  mosaic.connectivity_gid = conn.gid;
+  mosaic.conduction_speed = 4.0;
+  mosaic.simulation_length_ms = 50.0;
+
+  tvb_gui::SubnetworkConfig sn0;
+  sn0.name = "Cortex_Fast";
+  sn0.node_indices = {0, 1, 2};
+  sn0.dt = 0.25;
+  sn0.integrator = tvb::ir::IntegratorKind::HeunStochastic;
+  sn0.noise_nsig = 0.002;
+  sn0.apply_model_defaults("Generic2dOscillator");
+
+  tvb_gui::SubnetworkConfig sn1;
+  sn1.name = "Thalamus_JR";
+  sn1.node_indices = {3, 4, 5};
+  sn1.dt = 0.5;
+  sn1.integrator = tvb::ir::IntegratorKind::Heun;
+  sn1.apply_model_defaults("JansenRit");
+  sn1.intra_coupling_kind = tvb::ir::CouplingKind::SigmoidalJansenRit;
+  sn1.intra_a = 0.5;
+
+  mosaic.subnets = {sn0, sn1};
+
+  tvb_gui::InterProjectionConfig ip;
+  ip.name = "cortico_thalamic";
+  ip.src_subnet = 0;
+  ip.tgt_subnet = 1;
+  ip.src_cvar = 0;
+  ip.tgt_cvar = 0;
+  ip.coupling_kind = tvb::ir::CouplingKind::Linear;
+  ip.coupling_a = 0.12;
+  mosaic.inter_projections = {ip};
+
+  tvb_gui::MonitorConfig m_tavg;
+  m_tavg.kind = tvb::ir::MonitorKind::TemporalAverage;
+  m_tavg.period = 2.0;
+  m_tavg.voi_indices = {0};
+
+  tvb_gui::MonitorConfig m_bw;
+  m_bw.kind = tvb::ir::MonitorKind::BalloonWindkessel;
+  m_bw.period = 10.0;
+  m_bw.voi_indices = {0};
+  mosaic.monitors = {m_tavg, m_bw};
+
+  std::string err;
+  auto lowered = mosaic.lower_to_ir(conn, nullptr, nullptr, nullptr, nullptr, &err);
+  CHECK(lowered.has_value());
+  if (!lowered) {
+    std::cerr << "lower_to_ir failed: " << err << "\n";
+    return;
+  }
+
+  auto net = tvb::ir::compile_network(lowered->net);
+  auto plan = tvb::ir::plan_monitors(net, lowered->mons);
+  tvb::ir::IrRunner runner(net, plan);
+  auto outs = runner.run(lowered->total_steps);
+  CHECK(outs.size() == 2u);
+  CHECK(outs[0].n_emit > 0);
+  CHECK(outs[1].n_emit > 0);
+  for (float v : outs[0].data) CHECK(std::isfinite(v));
+
+  const std::string spec_json = mosaic.to_json_spec();
+  auto restored = tvb_gui::MosaicConfigData::from_json_spec(spec_json);
+  CHECK(restored.subnets.size() == 2u);
+  CHECK(restored.inter_projections.size() == 1u);
+  CHECK(restored.monitors.size() == 2u);
+  CHECK(!mosaic.available_sweep_params().empty());
+}
+
+TVB_TEST(h5_roundtrips_and_overflow_json) {
+  const fs::path tmp = fresh_temp_dir("h5");
+
+  // 1. Connectivity + OverflowSafeJson (>48KB test)
+  auto conn = tvb_gui::ConnectivityData::make_synthetic_test(8, 0.25);
+  conn.saved_selection_json = std::string(60000, 'x');  // > 48KB forces _attr_json dataset
+  const std::string conn_h5 = (tmp / "conn.h5").string();
+  CHECK(tvb_gui::dao::write_connectivity_h5(conn_h5, conn));
+  auto hdr = tvb_gui::dao::inspect_h5_header(conn_h5);
+  CHECK(hdr.valid);
+  CHECK(hdr.type_name == "Connectivity");
+  CHECK(hdr.gid == conn.gid);
+  auto conn2 = tvb_gui::dao::read_connectivity_h5(conn_h5);
+  CHECK(conn2.has_value());
+  CHECK(conn2->number_of_regions == 8);
+  CHECK(conn2->saved_selection_json.size() == 60000u);
+  CHECK(conn2->region_labels[0] == conn.region_labels[0]);
+
+  // 2. Surface
+  auto surf = tvb_gui::SurfaceData::make_synthetic_sphere(6, 10, 60.0);
+  const std::string surf_h5 = (tmp / "surf.h5").string();
+  CHECK(tvb_gui::dao::write_surface_h5(surf_h5, surf));
+  auto surf2 = tvb_gui::dao::read_surface_h5(surf_h5);
+  CHECK(surf2.has_value());
+  CHECK(surf2->number_of_vertices == surf.number_of_vertices);
+  CHECK(surf2->number_of_triangles == surf.number_of_triangles);
+
+  // 3. TimeSeries + hyperslab
+  tvb_gui::TimeSeriesData ts;
+  ts.shape = {20, 1, 4, 1};
+  ts.sample_period = 2.0;
+  ts.data.resize(20 * 4);
+  for (int t = 0; t < 20; ++t) {
+    for (int s = 0; s < 4; ++s) ts.data[t * 4 + s] = static_cast<float>(t * 10 + s);
+  }
+  ts.configure();
+  const std::string ts_h5 = (tmp / "ts.h5").string();
+  CHECK(tvb_gui::dao::write_time_series_h5(ts_h5, ts));
+  auto ts_full = tvb_gui::dao::read_time_series_h5(ts_h5);
+  CHECK(ts_full.has_value() && ts_full->shape[0] == 20);
+  auto ts_slice = tvb_gui::dao::read_time_series_hyperslab_h5(ts_h5, 5, 6);
+  CHECK(ts_slice.has_value());
+  CHECK(ts_slice->shape[0] == 6);
+  CHECK_NEAR(ts_slice->data[0], 50.0f, 1e-5);
+  CHECK_NEAR(ts_slice->start_time, 10.0, 1e-6);
+
+  // 4. SBI AmortizedPosterior with real C++ NSF NpePosterior::fit() & tvbn_blob
+  tvb::infer::ProductPrior prior;
+  prior.dims.push_back(tvb::infer::PriorSpec1D::box_uniform(0.0, 1.0));
+  prior.dims.push_back(tvb::infer::PriorSpec1D::box_uniform(-1.0, 1.0));
+
+  const int N = 48, D = 2, F = 2;
+  std::vector<float> th(N * D), feat(N * F);
+  for (int i = 0; i < N; ++i) {
+    const float u0 = 0.05f + 0.9f * (static_cast<float>(i % 7) / 6.0f);
+    const float u1 = -0.8f + 1.6f * (static_cast<float>(i / 7) / 6.0f);
+    th[i * 2 + 0] = u0;
+    th[i * 2 + 1] = u1;
+    feat[i * 2 + 0] = 2.0f * u0 + 0.3f * u1;
+    feat[i * 2 + 1] = -u1 + 0.2f * u0;
+  }
+  tvb::infer::EstimatorParams ep;
+  ep.hidden_dims = {16, 16};
+  ep.n_blocks = 2;
+  ep.ensemble_size = 1;
+  tvb::cde::TrainConfig tc;
+  tc.n_epochs = 8;
+  tc.batch_size = 16;
+  tc.seed = 7u;
+
+  tvb::infer::NpePosterior post;
+  post.fit(prior, th.data(), feat.data(), N, F, tvb::cde::CdeKind::NSF, ep, tc);
+
+  tvb_gui::AmortizedPosteriorData ap;
+  ap.tvbn_blob = post.to_bytes();
+  ap.loss_history = post.loss_histories()[0];
+  ap.val_loss_history = post.val_loss_histories()[0];
+  ap.estimator_kind = "NSF";
+  ap.ensemble_size = 1;
+  ap.param_names = {"p0", "p1"};
+  ap.feature_names = {"f0", "f1"};
+  const std::string ap_h5 = (tmp / "posterior.h5").string();
+  CHECK(tvb_gui::dao::write_amortized_posterior_h5(ap_h5, ap));
+
+  auto ap2 = tvb_gui::dao::read_amortized_posterior_h5(ap_h5);
+  CHECK(ap2.has_value());
+  CHECK(ap2->runtime_posterior.has_value());
+  CHECK(ap2->runtime_posterior->param_dim() == 2);
+  CHECK(ap2->runtime_posterior->feature_dim() == 2);
+}
+
+TVB_TEST(project_dao_crud_provenance_and_folder_sync) {
+  const fs::path tmp = fresh_temp_dir("dao");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+
+  auto proj = dao.ensure_default_project();
+  CHECK(proj.id > 0);
+
+  auto conn = tvb_gui::ConnectivityData::make_synthetic_test(6, 0.25);
+  CHECK(dao.store_connectivity(proj.id, conn));
+
+  auto mosaic = tvb_gui::MosaicConfigData::make_default_for_connectivity(conn);
+  const int64_t op_id = dao.register_operation(proj.id, "CreateMosaic", "4-FINISHED", {conn.gid.str()});
+  CHECK(dao.store_mosaic(proj.id, mosaic, &conn, op_id, {conn.gid.str()}));
+
+  auto items = dao.list_datatypes(proj.id);
+  CHECK(items.size() == 2u);
+  auto edges = dao.get_provenance_edges(proj.id);
+  CHECK(edges.size() == 1u);
+  CHECK(edges[0].input_gid == conn.gid.str());
+  CHECK(edges[0].output_gid == mosaic.gid.str());
+
+  // Drop orphan .h5 directly into project folder and sync
+  auto surf = tvb_gui::SurfaceData::make_synthetic_sphere(5, 8, 50.0);
+  const fs::path orphan = fs::path(dao.project_folder(proj.name)) / "orphan_surface.h5";
+  CHECK(tvb_gui::dao::write_surface_h5(orphan.string(), surf));
+  CHECK(dao.scan_and_sync_project_folder(proj.id) == 1);
+  CHECK(dao.list_datatypes(proj.id).size() == 3u);
+
+  auto loaded_mosaic = dao.load_mosaic(mosaic.gid.str());
+  CHECK(loaded_mosaic.has_value());
+  CHECK(loaded_mosaic->subnets.size() == 1u);
+  CHECK(dao.delete_datatype(proj.id, mosaic.gid.str()));
+  CHECK(dao.list_datatypes(proj.id).size() == 2u);
+}
+
+TVB_TEST(importers_zip_csv_obj_npy_nifti_and_downloader) {
+  const fs::path tmp = fresh_temp_dir("io");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+
+  // 1. CSV square matrix -> Connectivity
+  {
+    const fs::path csv = tmp / "w.csv";
+    FILE* f = std::fopen(csv.c_str(), "w");
+    std::fprintf(f, "0.0, 0.4, 0.1\n0.4, 0.0, 0.3\n0.1, 0.3, 0.0\n");
+    std::fclose(f);
+    auto r = tvb_gui::io::import_file_auto(dao, proj.id, csv.string());
+    CHECK(r.ok);
+    CHECK(r.imported_types.size() == 1u && r.imported_types[0] == "Connectivity");
+  }
+
+  // 2. Wavefront OBJ -> Surface
+  {
+    const fs::path obj = tmp / "tet.obj";
+    FILE* f = std::fopen(obj.c_str(), "w");
+    std::fprintf(f, "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 2 3\nf 1 2 4\nf 2 3 4\n");
+    std::fclose(f);
+    auto r = tvb_gui::io::import_file_auto(dao, proj.id, obj.string());
+    CHECK(r.ok);
+    CHECK(r.imported_types[0] == "Surface");
+  }
+
+  // 3. NumPy .npy v1.0 <f8 -> ProjectionMatrix
+  {
+    const fs::path npy = tmp / "proj.npy";
+    std::string dict = "{'descr': '<f8', 'fortran_order': False, 'shape': (2, 4), }";
+    while ((10 + dict.size() + 1) % 64 != 0) dict.push_back(' ');
+    dict.push_back('\n');
+    const uint16_t hlen = static_cast<uint16_t>(dict.size());
+    FILE* f = std::fopen(npy.c_str(), "wb");
+    std::fwrite("\x93NUMPY\x01\x00", 1, 8, f);
+    std::fwrite(&hlen, 2, 1, f);
+    std::fwrite(dict.data(), 1, dict.size(), f);
+    double vals[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    std::fwrite(vals, sizeof(double), 8, f);
+    std::fclose(f);
+    auto r = tvb_gui::io::import_file_auto(dao, proj.id, npy.string());
+    CHECK(r.ok);
+    auto pm = dao.load_projection(r.imported_gids[0]);
+    CHECK(pm.has_value() && pm->n_sensors == 2 && pm->n_sources == 4);
+    CHECK_NEAR(pm->projection_data[7], 8.0, 1e-9);
+  }
+
+  // 4. Minimal NIfTI-1 (.nii) 4x4x4 float32
+  {
+    const fs::path nii = tmp / "vol.nii";
+    std::vector<uint8_t> hdr(352, 0);
+    int16_t dims[8] = {3, 4, 4, 4, 1, 1, 1, 1};
+    std::memcpy(hdr.data() + 40, dims, sizeof(dims));
+    int16_t dtype = 16;  // float32
+    std::memcpy(hdr.data() + 70, &dtype, 2);
+    float pixdim[8] = {1, 2, 2, 2, 1, 1, 1, 1};
+    std::memcpy(hdr.data() + 76, pixdim, sizeof(pixdim));
+    float vox_off = 352.0f;
+    std::memcpy(hdr.data() + 108, &vox_off, 4);
+    std::vector<float> vox(64, 1.5f);
+    FILE* f = std::fopen(nii.c_str(), "wb");
+    std::fwrite(hdr.data(), 1, hdr.size(), f);
+    std::fwrite(vox.data(), sizeof(float), vox.size(), f);
+    std::fclose(f);
+    auto r = tvb_gui::io::import_file_auto(dao, proj.id, nii.string());
+    CHECK(r.ok);
+    auto v = dao.load_volume(r.imported_gids[0]);
+    CHECK(v.has_value() && v->dim_x == 4 && v->voxels.size() == 64u);
+    CHECK_NEAR(v->voxels[0], 1.5f, 1e-5);
+  }
+
+  // 5. Catalog + live download check (skips gracefully if offline)
+  const auto& catalog = tvb_gui::io::builtin_tvb_data_catalog();
+  CHECK(catalog.size() >= 10u);
+  const fs::path dl_dest = tmp / "eeg_brainstorm_65.txt";
+  auto dl = tvb_gui::io::download_url_to_file(catalog[3].url, dl_dest.string());
+  if (dl.ok) {
+    CHECK(dl.bytes > 500);
+    auto sr = tvb_gui::io::import_sensors_txt(dao, proj.id, dl_dest.string(), "EEG");
+    CHECK(sr.ok);
+    auto sens = dao.load_sensors(sr.imported_gids[0]);
+    CHECK(sens.has_value() && sens->number_of_sensors == 65);
+  } else {
+    std::cout << "  (offline/skipping live HTTP check: " << dl.error << ")\n";
+  }
+}
+
+TVB_TEST(native_analyzers_and_end_to_end_sbi) {
+  auto conn = tvb_gui::ConnectivityData::make_synthetic_test(6, 0.25);
+  auto gmetrics = tvb_gui::analyzers::compute_graph_metrics(conn);
+  CHECK(gmetrics.shape == std::vector<int64_t>({5, 6}));
+  CHECK(gmetrics.frequencies.size() == 3u && gmetrics.frequencies[2] > 0.0);
+
+  // Synthetic 6-channel oscillatory TimeSeries [300, 1, 6, 1], dt=2ms (fs=500Hz)
+  tvb_gui::TimeSeriesData ts;
+  ts.shape = {300, 1, 6, 1};
+  ts.sample_period = 2.0;
+  ts.data.resize(300 * 6);
+  for (int t = 0; t < 300; ++t) {
+    const double sec = t * 0.002;
+    for (int c = 0; c < 6; ++c) {
+      ts.data[t * 6 + c] = static_cast<float>(
+          std::sin(2.0 * 3.1415926535 * (10.0 + 0.5 * c) * sec) +
+          0.2 * std::cos(2.0 * 3.1415926535 * 22.0 * sec + 0.3 * c));
+    }
+  }
+  ts.configure();
+
+  auto fc = tvb_gui::analyzers::compute_pearson_fc(ts);
+  CHECK(fc.shape == std::vector<int64_t>({6, 6}));
+  CHECK_NEAR(fc.array_data[0], 1.0, 1e-6);
+
+  auto fcd = tvb_gui::analyzers::compute_fcd(ts, 40, 10);
+  CHECK(fcd.shape.size() == 2u && fcd.shape[0] > 4);
+
+  auto xcorr = tvb_gui::analyzers::compute_cross_correlation(ts, 8);
+  CHECK(xcorr.shape == std::vector<int64_t>({17, 6, 6}));
+
+  auto psd = tvb_gui::analyzers::compute_fourier_spectrum(ts);
+  CHECK(psd.shape[0] == 6 && !psd.frequencies.empty());
+
+  auto coh = tvb_gui::analyzers::compute_coherence_spectrum(ts, 64);
+  CHECK(coh.shape == std::vector<int64_t>({33, 6, 6}));
+
+  auto wav = tvb_gui::analyzers::compute_wavelet_scalogram(ts, 4.0, 40.0, 12, 6.0, 64);
+  CHECK(wav.shape == std::vector<int64_t>({12, 64, 6}));
+
+  auto pca = tvb_gui::analyzers::compute_pca(ts);
+  CHECK(pca.frequencies.size() == 6u && pca.time_axis.size() == 6u);
+  CHECK_NEAR(pca.time_axis[0] + pca.time_axis[1] + pca.time_axis[2] +
+             pca.time_axis[3] + pca.time_axis[4] + pca.time_axis[5], 1.0, 1e-5);
+}
+
+TVB_TEST(job_manager_sweep_and_full_sbi_pipeline) {
+  const fs::path tmp = fresh_temp_dir("jobs");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+
+  auto conn = tvb_gui::ConnectivityData::make_synthetic_test(6, 0.2);
+  CHECK(dao.store_connectivity(proj.id, conn));
+  auto mosaic = tvb_gui::MosaicConfigData::make_default_for_connectivity(conn);
+  mosaic.simulation_length_ms = 40.0;
+  CHECK(dao.store_mosaic(proj.id, mosaic, &conn));
+
+  tvb_gui::app::JobManager jm;
+  const auto avail = mosaic.available_sweep_params();
+
+  // 1. SIMD Sweep
+  tvb_gui::app::SweepJobSpec sw;
+  sw.mosaic = mosaic;
+  sw.conn = conn;
+  sw.axis_targets = {avail[0], avail[2]};
+  sw.axes = {{avail[0].key, {0.1, 0.2}}, {avail[2].key, {0.0, 0.005}}};
+  CHECK(jm.launch_parameter_sweep(dao, proj.id, std::move(sw)));
+  jm.wait();
+  auto ev1 = jm.poll_completed();
+  CHECK(ev1.size() == 1u && ev1[0].success);
+  if (ev1.size() != 1u || !ev1[0].success) {
+    if (!ev1.empty()) std::cerr << "  ev1 err: " << ev1[0].message << "\n";
+    return;
+  }
+
+  // 2. SBI MC Bank -> Train NSF -> Calibrate -> Infer
+  tvb_gui::app::MonteCarloJobSpec mc;
+  mc.mosaic = mosaic;
+  mc.conn = conn;
+  mc.prior.dims = {
+      tvb::infer::PriorSpec1D::box_uniform(0.05, 0.25, avail[0].key),
+      tvb::infer::PriorSpec1D::box_uniform(0.0005, 0.01, avail[2].key),
+  };
+  mc.targets = {
+      {avail[0].target, avail[0].target_idx, avail[0].param_idx, avail[0].node_idx, avail[0].stim_idx},
+      {avail[2].target, avail[2].target_idx, avail[2].param_idx, avail[2].node_idx, avail[2].stim_idx},
+  };
+  mc.param_names = {avail[0].key, avail[2].key};
+  mc.feature_names = {"mean", "std", "rms"};
+  mc.n_sims = 36;
+  CHECK(jm.launch_monte_carlo_bank(dao, proj.id, std::move(mc)));
+  jm.wait();
+  auto ev2 = jm.poll_completed();
+  CHECK(ev2.size() == 1u && ev2[0].success);
+  if (ev2.size() != 1u || !ev2[0].success || ev2[0].created_gids.empty()) {
+    if (!ev2.empty()) std::cerr << "  ev2 err: " << ev2[0].message << "\n";
+    return;
+  }
+  auto bank = dao.load_simulation_bank(ev2[0].created_gids[0]);
+  CHECK(bank.has_value() && bank->n_valid == 36);
+
+  tvb_gui::app::TrainPosteriorJobSpec tp;
+  tp.bank = *bank;
+  tp.est_params.hidden_dims = {16, 16};
+  tp.est_params.n_blocks = 2;
+  tp.train_cfg.hidden_dims = {16, 16};
+  tp.train_cfg.n_epochs = 10;
+  tp.train_cfg.batch_size = 16;
+  CHECK(jm.launch_cde_training(dao, proj.id, std::move(tp)));
+  jm.wait();
+  auto ev3 = jm.poll_completed();
+  CHECK(ev3.size() == 1u && ev3[0].success);
+  if (ev3.size() != 1u || !ev3[0].success) return;
+  auto post = dao.load_posterior(ev3[0].created_gids[0]);
+  CHECK(post.has_value() && post->runtime_posterior.has_value());
+
+  tvb_gui::app::CalibrationJobSpec cal;
+  cal.posterior = *post;
+  cal.heldout_or_bank = *bank;
+  cal.n_cal = 10;
+  cal.n_post_samples = 80;
+  CHECK(jm.launch_calibration(dao, proj.id, std::move(cal)));
+  jm.wait();
+  auto ev4 = jm.poll_completed();
+  CHECK(ev4.size() == 1u && ev4[0].success);
+  if (ev4.size() != 1u || !ev4[0].success) return;
+  auto rep = dao.load_calibration(ev4[0].created_gids[0]);
+  CHECK(rep.has_value() && rep->n_calibration == 10);
+
+  tvb_gui::app::InferenceJobSpec inf;
+  inf.posterior = *post;
+  inf.x_obs.assign(bank->features.begin(), bank->features.begin() + bank->feature_dim);
+  inf.n_samples = 150;
+  CHECK(jm.launch_inference(dao, proj.id, std::move(inf)));
+  jm.wait();
+  auto ev5 = jm.poll_completed();
+  CHECK(ev5.size() == 1u && ev5[0].success);
+  if (ev5.size() != 1u || !ev5[0].success) return;
+  auto pr = dao.load_posterior_result(ev5[0].created_gids[0]);
+  CHECK(pr.has_value() && pr->n_samples == 150 && pr->active_eigenvalues.size() == 2u);
+}
+
+}  // namespace
+
+int main() {
+  for (const auto& t : test_registry()) {
+    std::cout << "[RUN ] " << t.name << "\n";
+    t.fn();
+  }
+  if (g_failures > 0) {
+    std::cerr << g_failures << " check(s) failed.\n";
+    return 1;
+  }
+  std::cout << "All " << test_registry().size() << " test(s) passed.\n";
+  return 0;
+}
