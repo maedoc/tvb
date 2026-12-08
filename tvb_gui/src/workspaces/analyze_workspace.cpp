@@ -81,6 +81,24 @@ void render_analyze_workspace(app::AppContext& ctx) {
     ImGui::SetNextItemWidth(90.0f); ImGui::InputInt("Max Lag", &max_lag);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(90.0f); ImGui::InputInt("Slice/MetricIdx", &slice_idx);
+
+    ImGui::Spacing();
+    ui::draw_section_banner("COHORT BATCH", "Run Selected Analyzer Across Marked/Subject/Project TimeSeries + Group Mean");
+    static int batch_an_idx = 0;
+    const char* an_names[7] = {
+        "Pearson FC", "FCD", "Cross-Correlation", "Welch PSD", "Coherence", "Morlet Wavelet", "PCA"};
+    const auto cohort_ts = ctx.resolve_cohort_timeseries_gids();
+    ImGui::SetNextItemWidth(175.0f);
+    ImGui::Combo("Batch Analyzer", &batch_an_idx, an_names, 7);
+    ImGui::SameLine();
+    char bbtn[96];
+    std::snprintf(bbtn, sizeof(bbtn), "BATCH RUN ON COHORT (%zu TS) + GROUP MEAN", cohort_ts.size());
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.28f));
+    if (ImGui::Button(bbtn) && !cohort_ts.empty()) {
+      ctx.jobs.launch_cohort_analyzer(
+          *ctx.dao, ctx.active_project.id, cohort_ts, batch_an_idx, fcd_win, fcd_step, max_lag);
+    }
+    ImGui::PopStyleColor();
     ImGui::Separator();
 
     if (ctx.active_analysis) {

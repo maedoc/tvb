@@ -13,6 +13,7 @@
 #include "../src/analyzers/native_analyzers.hpp"
 #include "../src/app/job_manager.hpp"
 #include "../src/core/datatypes.hpp"
+#include "../src/core/resource_monitor.hpp"
 #include "../src/dao/h5_io.hpp"
 #include "../src/dao/project_dao.hpp"
 #include "../src/io/data_downloader.hpp"
@@ -533,6 +534,173 @@ TVB_TEST(job_manager_sweep_and_full_sbi_pipeline) {
   if (ev5.size() != 1u || !ev5[0].success) return;
   auto pr = dao.load_posterior_result(ev5[0].created_gids[0]);
   CHECK(pr.has_value() && pr->n_samples == 150 && pr->active_eigenvalues.size() == 2u);
+}
+
+TVB_TEST(resource_monitor_sampling_and_estimates) {
+  const fs::path tmp = fresh_temp_dir("resmon");
+  tvb_gui::core::ResourceMonitor mon;
+  mon.force_sample(4096ULL * 1024ULL, 1024ULL * 1024ULL, 2048ULL * 1024ULL, tmp.string());
+  mon.force_sample(4096ULL * 1024ULL, 1024ULL * 1024ULL, 2048ULL * 1024ULL, tmp.string());
+
+  const auto& s = mon.snapshot();
+  CHECK(s.logical_cores >= 1);
+  CHECK(s.proc_rss_bytes > 0ULL);
+  CHECK(s.sys_ram_total_bytes > 0ULL);
+  CHECK(s.volume_total_bytes > 0ULL);
+  CHECK(s.volume_free_bytes > 0ULL);
+  CHECK(mon.sys_cpu_history().size() == 2u);
+  CHECK(mon.proc_rss_mb_history().size() == 2u);
+  CHECK(tvb_gui::core::format_bytes(1536ULL * 1024ULL).find("MB") != std::string::npos);
+
+  const auto est = tvb_gui::core::estimate_workload(76, 1000.0, 10.0, 256, s);
+  CHECK(est.n_runs == 256);
+  CHECK(est.emitted_frames_per_run == 100);
+  CHECK(est.est_working_ram_bytes > 0ULL);
+  CHECK(est.est_output_disk_bytes > 8192ULL);
+}
+
+TVB_TEST(project_dao_cohort_metadata_links_and_summaries) {
+  const fs::path tmp = fresh_temp_dir("dao_cohort");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+
+  auto p1 = dao.ensure_default_project();
+  auto p2 = dao.create_project("Cohort_B", "Secondary Project");
+  CHECK(p2.has_value());
+
+  auto surf = tvb_gui::SurfaceData::make_synthetic_sphere(5, 8, 50.0);
+  surf.title = "SharedTemplate";
+  CHECK(dao.store_surface(p1.id, surf));
+
+  std::array<std::string, 5> tags{"CASE", "W01", "", "", ""};
+  CHECK(dao.update_datatype_metadata(surf.gid.str(), "SharedRenamed", "sub-07", "INTERMEDIATE", tags));
+  auto rec1 = dao.find_record(surf.gid.str());
+  CHECK(rec1.has_value() && rec1->subject == "sub-07" && rec1->user_tags[0] == "CASE" &&
+        rec1->title == "SharedRenamed");
+
+  CHECK(dao.link_datatype_to_project(surf.gid.str(), p2->id));
+  auto p2_items = dao.list_datatypes(p2->id);
+  CHECK(p2_items.size() == 1u && p2_items[0].gid == surf.gid.str() && p2_items[0].is_linked);
+
+  const auto sums = dao.list_project_summaries();
+  CHECK(sums.size() == 2u);
+  CHECK(sums[1].datatype_count == 1 && sums[1].subject_count == 1 && sums[1].disk_bytes == 0);
+
+  // Deleting linked item in p2 only removes the link; owner p1 keeps its .h5 file cleanly.
+  CHECK(dao.delete_datatype(p2->id, surf.gid.str()));
+  CHECK(dao.list_datatypes(p2->id).empty());
+  CHECK(dao.list_datatypes(p1.id).size() == 1u);
+  CHECK(dao.load_surface(surf.gid.str()).has_value());
+  CHECK(dao.total_tracked_disk_bytes() > 0ULL);
+}
+
+TVB_TEST(cohort_batch_generation_import_analyze_and_sbi) {
+  const fs::path tmp = fresh_temp_dir("cohort_batch");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+
+  tvb_gui::app::JobManager jm;
+
+  // 1. Scan & import a BIDS-like directory with sub-01/ and sub-02_ts.csv
+  const fs::path bids = tmp / "bids_in";
+  fs::create_directories(bids / "sub-01");
+  {
+    FILE* f = std::fopen((bids / "sub-01" / "weights.csv").c_str(), "w");
+    std::fprintf(f, "0.0,0.4,0.2\n0.4,0.0,0.3\n0.2,0.3,0.0\n");
+    std::fclose(f);
+    FILE* f2 = std::fopen((bids / "sub-02_ts.csv").c_str(), "w");
+    std::fprintf(f2, "0.1,0.2,0.3\n0.2,0.3,0.4\n0.3,0.4,0.5\n0.4,0.5,0.6\n");
+    std::fclose(f2);
+  }
+  const auto scanned = tvb_gui::io::scan_cohort_directory(bids.string());
+  CHECK(scanned.size() == 2u);
+  CHECK(scanned[0].inferred_subject == "sub-01" && scanned[1].inferred_subject == "sub-02");
+
+  CHECK(jm.launch_cohort_directory_import(dao, proj.id, bids.string(), "BIDS"));
+  jm.wait();
+  auto ev_imp = jm.poll_completed();
+  CHECK(ev_imp.size() == 1u && ev_imp[0].success && ev_imp[0].created_gids.size() == 2u);
+
+  // 2. Generate 4-subject synthetic cohort in a fresh project
+  auto p_coh = dao.create_project("Cohort_SBI", "Cohort Batch Pipeline");
+  CHECK(p_coh.has_value());
+  CHECK(jm.launch_synthetic_cohort_generation(dao, p_coh->id, 4, "STUDY", 80.0));
+  jm.wait();
+  auto ev_gen = jm.poll_completed();
+  CHECK(ev_gen.size() == 1u && ev_gen[0].success);
+
+  std::vector<std::string> ts_gids;
+  std::string first_conn_gid, first_mosaic_gid;
+  for (const auto& r : dao.list_datatypes(p_coh->id)) {
+    if (r.type.find("TimeSeries") != std::string::npos) ts_gids.push_back(r.gid);
+    if (r.type.find("Connectivity") != std::string::npos && first_conn_gid.empty()) first_conn_gid = r.gid;
+    if (r.type.find("MosaicNetwork") != std::string::npos && first_mosaic_gid.empty()) first_mosaic_gid = r.gid;
+  }
+  CHECK(ts_gids.size() == 4u);
+
+  // 3. Batch Cohort Analyzer -> 4 individual FC + 1 COHORT_MEAN
+  CHECK(jm.launch_cohort_analyzer(dao, p_coh->id, ts_gids, 0));
+  jm.wait();
+  auto ev_an = jm.poll_completed();
+  CHECK(ev_an.size() == 1u && ev_an[0].success && ev_an[0].created_gids.size() == 5u);
+  auto mean_rec = dao.find_record(ev_an[0].created_gids.back());
+  CHECK(mean_rec.has_value() && mean_rec->subject == "COHORT_MEAN");
+
+  // 4. Train an AmortizedPosterior matching cohort 8-node TimeSeries features and batch-infer all 4 subjects
+  auto c0 = dao.load_connectivity(first_conn_gid);
+  auto m0 = dao.load_mosaic(first_mosaic_gid);
+  CHECK(c0.has_value() && m0.has_value());
+  const auto avail = m0->available_sweep_params();
+
+  tvb_gui::app::MonteCarloJobSpec mc;
+  mc.mosaic = *m0;
+  mc.conn = *c0;
+  mc.prior.dims = {
+      tvb::infer::PriorSpec1D::box_uniform(0.04, 0.25, avail[0].key),
+      tvb::infer::PriorSpec1D::box_uniform(0.0005, 0.01, avail[2].key),
+  };
+  mc.targets = {
+      {avail[0].target, avail[0].target_idx, avail[0].param_idx, avail[0].node_idx, avail[0].stim_idx},
+      {avail[2].target, avail[2].target_idx, avail[2].param_idx, avail[2].node_idx, avail[2].stim_idx},
+  };
+  mc.param_names = {avail[0].key, avail[2].key};
+  mc.feature_names = {"mean", "std", "rms"};
+  mc.burn_in_ms = 10.0;
+  mc.n_sims = 32;
+  CHECK(jm.launch_monte_carlo_bank(dao, p_coh->id, std::move(mc)));
+  jm.wait();
+  auto ev_mc = jm.poll_completed();
+  CHECK(ev_mc.size() == 1u && ev_mc[0].success);
+  auto bank = dao.load_simulation_bank(ev_mc[0].created_gids[0]);
+  CHECK(bank.has_value());
+
+  tvb_gui::app::TrainPosteriorJobSpec tp;
+  tp.bank = *bank;
+  tp.est_params.hidden_dims = {16, 16};
+  tp.est_params.n_blocks = 2;
+  tp.train_cfg.hidden_dims = {16, 16};
+  tp.train_cfg.n_epochs = 8;
+  tp.train_cfg.batch_size = 16;
+  CHECK(jm.launch_cde_training(dao, p_coh->id, std::move(tp)));
+  jm.wait();
+  auto ev_tp = jm.poll_completed();
+  CHECK(ev_tp.size() == 1u && ev_tp[0].success);
+  auto post = dao.load_posterior(ev_tp[0].created_gids[0]);
+  CHECK(post.has_value());
+
+  CHECK(jm.launch_cohort_inference(dao, p_coh->id, *post, ts_gids, 100, 10.0, &(*c0)));
+  jm.wait();
+  auto ev_inf = jm.poll_completed();
+  CHECK(ev_inf.size() == 1u && ev_inf[0].success && ev_inf[0].created_gids.size() == 4u);
+  if (ev_inf.size() != 1u || !ev_inf[0].success || ev_inf[0].created_gids.size() < 4u) {
+    if (!ev_inf.empty()) std::cerr << "  ev_inf err: " << ev_inf[0].message << "\n";
+    return;
+  }
+  auto r0 = dao.find_record(ev_inf[0].created_gids[0]);
+  auto r3 = dao.find_record(ev_inf[0].created_gids[3]);
+  CHECK(r0.has_value() && r0->subject == "sub-01");
+  CHECK(r3.has_value() && r3->subject == "sub-04");
 }
 
 }  // namespace

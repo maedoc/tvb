@@ -260,6 +260,7 @@ set(TVB_GUI_CORE_SOURCES
   "${_tvb_gen_cpp}"
   "${_tvb_gen_meta_cpp}"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/core/datatypes.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/core/resource_monitor.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/dao/h5_io.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/dao/project_dao.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/io/importers.cpp"
@@ -334,17 +335,19 @@ endif()
 if(UNIX AND NOT APPLE)
   target_link_libraries(tvb_gui_core PUBLIC ${CMAKE_DL_LIBS})
 elseif(WIN32)
-  target_link_libraries(tvb_gui_core PUBLIC winhttp)
+  target_link_libraries(tvb_gui_core PUBLIC winhttp psapi)
 endif()
 
 # -----------------------------------------------------------------------------
 # 4. Native GUI / Visualization Static Library & Main Executable: tvb-studio
 # -----------------------------------------------------------------------------
 add_library(tvb_gui_ui STATIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/theme.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/keymap.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/command_palette.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/telemetry_hud.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/theme.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/trait_inspector.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/tutorial.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/viz/gl_viewport.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/viz/plots_2d.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/app/studio_app.cpp"

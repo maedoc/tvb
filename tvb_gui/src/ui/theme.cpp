@@ -45,6 +45,20 @@ RetroPalette make_palette(ThemePreset p) {
       pal.border = ImVec4(0.280f, 0.190f, 0.420f, 1.0f);
       pal.border_hi = ImVec4(0.000f, 0.941f, 1.000f, 1.0f);
       break;
+    case ThemePreset::BorlandTui:
+      pal.name = "BORLAND-TUI";
+      pal.bg_dark = ImVec4(0.024f, 0.055f, 0.141f, 1.0f);
+      pal.bg_panel = ImVec4(0.043f, 0.094f, 0.220f, 1.0f);
+      pal.bg_child = ImVec4(0.018f, 0.040f, 0.105f, 1.0f);
+      pal.accent = ImVec4(0.160f, 0.940f, 1.000f, 1.0f);
+      pal.secondary = ImVec4(1.000f, 0.880f, 0.200f, 1.0f);
+      pal.warn = ImVec4(1.000f, 0.720f, 0.150f, 1.0f);
+      pal.danger = ImVec4(1.000f, 0.300f, 0.300f, 1.0f);
+      pal.text = ImVec4(0.920f, 0.960f, 1.000f, 1.0f);
+      pal.text_dim = ImVec4(0.500f, 0.630f, 0.820f, 1.0f);
+      pal.border = ImVec4(0.180f, 0.340f, 0.620f, 1.0f);
+      pal.border_hi = ImVec4(1.000f, 0.880f, 0.200f, 1.0f);
+      break;
     case ThemePreset::PhosphorCrt:
     default:
       pal.name = "PHOSPHOR-CRT";
@@ -67,6 +81,7 @@ RetroPalette make_palette(ThemePreset p) {
 ThemePreset g_preset = ThemePreset::PhosphorCrt;
 RetroPalette g_palette = make_palette(ThemePreset::PhosphorCrt);
 bool g_cmaps_registered = false;
+bool g_crt_overlay = true;
 
 }  // namespace
 
@@ -189,8 +204,48 @@ void apply_theme(ThemePreset preset) {
 }
 
 void cycle_theme() {
-  const int next = (static_cast<int>(g_preset) + 1) % 3;
+  const int next = (static_cast<int>(g_preset) + 1) % 4;
   apply_theme(static_cast<ThemePreset>(next));
+}
+
+bool crt_overlay_enabled() { return g_crt_overlay; }
+void set_crt_overlay_enabled(bool enabled) { g_crt_overlay = enabled; }
+void toggle_crt_overlay() { g_crt_overlay = !g_crt_overlay; }
+
+void draw_crt_bezel_overlay() {
+  if (!g_crt_overlay || !ImGui::GetCurrentContext()) return;
+  ImGuiViewport* vp = ImGui::GetMainViewport();
+  if (!vp || vp->Size.x <= 4.0f || vp->Size.y <= 4.0f) return;
+
+  ImDrawList* dl = ImGui::GetForegroundDrawList(vp);
+  const auto& pal = active_palette();
+  const float x0 = vp->Pos.x;
+  const float y0 = vp->Pos.y;
+  const float x1 = x0 + vp->Size.x;
+  const float y1 = y0 + vp->Size.y;
+
+  // Subtle retro scanlines (spaced every 3px, zero input capture)
+  const ImU32 scan_col = ImGui::ColorConvertFloat4ToU32(ImVec4(0.0f, 0.0f, 0.0f, 0.055f));
+  for (float y = y0; y < y1; y += 3.0f) {
+    dl->AddLine(ImVec2(x0, y), ImVec2(x1, y), scan_col, 1.0f);
+  }
+
+  // Four L-shaped retro oscilloscope reticle corner brackets
+  const ImU32 br_col = ImGui::ColorConvertFloat4ToU32(
+      ImVec4(pal.border_hi.x, pal.border_hi.y, pal.border_hi.z, 0.55f));
+  const float arm = 14.0f;
+  const float pad = 2.0f;
+  dl->AddLine(ImVec2(x0 + pad, y0 + pad), ImVec2(x0 + pad + arm, y0 + pad), br_col, 2.0f);
+  dl->AddLine(ImVec2(x0 + pad, y0 + pad), ImVec2(x0 + pad, y0 + pad + arm), br_col, 2.0f);
+
+  dl->AddLine(ImVec2(x1 - pad - arm, y0 + pad), ImVec2(x1 - pad, y0 + pad), br_col, 2.0f);
+  dl->AddLine(ImVec2(x1 - pad, y0 + pad), ImVec2(x1 - pad, y0 + pad + arm), br_col, 2.0f);
+
+  dl->AddLine(ImVec2(x0 + pad, y1 - pad), ImVec2(x0 + pad + arm, y1 - pad), br_col, 2.0f);
+  dl->AddLine(ImVec2(x0 + pad, y1 - pad - arm), ImVec2(x0 + pad, y1 - pad), br_col, 2.0f);
+
+  dl->AddLine(ImVec2(x1 - pad - arm, y1 - pad), ImVec2(x1 - pad, y1 - pad), br_col, 2.0f);
+  dl->AddLine(ImVec2(x1 - pad, y1 - pad - arm), ImVec2(x1 - pad, y1 - pad), br_col, 2.0f);
 }
 
 void draw_led_badge(const char* label, const ImVec4& col, bool active) {
