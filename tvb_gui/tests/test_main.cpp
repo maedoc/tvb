@@ -1234,6 +1234,126 @@ TVB_TEST(sweep_parallel_progress_and_determinism) {
   }
 }
 
+TVB_TEST(job_manager_fifo_queue_reorder_cancel_eta_and_notices) {
+  CHECK(tvb_gui::app::format_duration_short(-1.0) == "estimating...");
+  CHECK(tvb_gui::app::format_duration_short(0.4) == "<1s");
+  CHECK(tvb_gui::app::format_duration_short(12.0) == "12s");
+  CHECK(tvb_gui::app::format_duration_short(125.0) == "2m 05s");
+  CHECK(tvb_gui::app::format_duration_short(3720.0) == "1h 02m");
+
+  tvb_gui::app::JobManager jm;
+  std::mutex order_mtx;
+  std::vector<int> executed;
+  std::atomic<bool> gate{false};
+
+  // Job 1 blocks on `gate` so we can queue Jobs 2, 3, 4 deterministically behind it.
+  CHECK(jm.launch_generic_task(
+      tvb_gui::app::JobKind::ParameterSweep, "Running job 1",
+      [&](const std::atomic<bool>& cancel) {
+        while (!gate.load() && !cancel.load()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        std::lock_guard<std::mutex> lk(order_mtx);
+        executed.push_back(1);
+        tvb_gui::app::JobCompletionEvent ev;
+        ev.success = true;
+        ev.kind = tvb_gui::app::JobKind::ParameterSweep;
+        ev.title = "Job 1";
+        ev.message = "Done 1";
+        return ev;
+      },
+      100.0, "Job 1"));
+
+  // Wait briefly until Job 1 is popped as active.
+  for (int t = 0; t < 100 && !jm.is_running(); ++t) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  CHECK(jm.is_running());
+
+  // Enqueue Jobs 2, 3, 4 while Job 1 is active
+  for (int id : {2, 3, 4}) {
+    CHECK(jm.launch_generic_task(
+        tvb_gui::app::JobKind::ParameterSweep, "Running job " + std::to_string(id),
+        [&, id](const std::atomic<bool>&) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+          std::lock_guard<std::mutex> lk(order_mtx);
+          executed.push_back(id);
+          tvb_gui::app::JobCompletionEvent ev;
+          ev.success = true;
+          ev.kind = tvb_gui::app::JobKind::ParameterSweep;
+          ev.title = "Job " + std::to_string(id);
+          ev.message = "Done " + std::to_string(id);
+          return ev;
+        },
+        static_cast<double>(id * 100), "Job " + std::to_string(id)));
+  }
+
+  auto snap = jm.queue_snapshot();
+  CHECK(snap.has_active && snap.queued.size() == 3u);
+  CHECK(jm.total_pending_count() == 4u);
+
+  // Move Job 4 up ahead of Job 3, and cancel Job 2 from queue -> expected run order: 1, 4, 3
+  const uint64_t j2_id = snap.queued[0].id;
+  const uint64_t j4_id = snap.queued[2].id;
+  CHECK(jm.move_queued_job(j4_id, -1));
+  CHECK(jm.cancel_queued_job(j2_id));
+  auto snap2 = jm.queue_snapshot();
+  CHECK(snap2.queued.size() == 2u);
+  CHECK(snap2.queued[0].title == "Job 4");
+  CHECK(snap2.queued[1].title == "Job 3");
+
+  // Release gate and wait for entire queue to drain
+  gate.store(true);
+  jm.wait();
+
+  CHECK(!jm.is_busy());
+  CHECK(executed == std::vector<int>({1, 4, 3}));
+  auto done = jm.poll_completed();
+  CHECK(done.size() == 3u);
+  auto notices = jm.poll_notices();
+  CHECK(!notices.empty());
+
+  // Now EMA rate for ParameterSweep is calibrated -> queuing a new sweep yields positive ETA
+  gate.store(false);
+  CHECK(jm.launch_generic_task(
+      tvb_gui::app::JobKind::ParameterSweep, "Running calibrated job",
+      [&](const std::atomic<bool>& cancel) {
+        while (!gate.load() && !cancel.load()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        tvb_gui::app::JobCompletionEvent ev;
+        ev.success = !cancel.load();
+        ev.cancelled = cancel.load();
+        ev.kind = tvb_gui::app::JobKind::ParameterSweep;
+        ev.title = "Calibrated";
+        return ev;
+      },
+      200.0, "Calibrated"));
+  CHECK(jm.launch_generic_task(
+      tvb_gui::app::JobKind::ParameterSweep, "Queued ETA job",
+      [](const std::atomic<bool>&) {
+        tvb_gui::app::JobCompletionEvent ev;
+        ev.success = true;
+        ev.kind = tvb_gui::app::JobKind::ParameterSweep;
+        return ev;
+      },
+      400.0, "Queued ETA"));
+  for (int t = 0; t < 100 && !jm.is_running(); ++t) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  auto snap3 = jm.queue_snapshot();
+  CHECK(snap3.queued.size() == 1u);
+  CHECK(snap3.queued[0].est_duration_s > 0.0);
+  CHECK(snap3.total_eta_s > 0.0);
+
+  // cancel_all clears queued job and cancels active job cleanly
+  jm.cancel_all();
+  jm.wait();
+  CHECK(!jm.is_busy());
+  CHECK(jm.queued_count() == 0u);
+}
+
 }  // namespace
 
 int main() {
