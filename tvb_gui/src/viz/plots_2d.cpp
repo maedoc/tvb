@@ -467,46 +467,75 @@ void render_phase_plane_explorer(const char* id, PhasePlaneState& state,
     if ((p % 3) != 2 && p + 1 < n_show_p) ImGui::SameLine();
   }
 
-  // Batched SIMD grid dfun evaluation
+  // Batched SIMD grid dfun evaluation.
+  // P1#4: these per-frame scalars are always needed by the drawing code below,
+  // but the expensive G×G dispatch + scratch allocation is skipped whenever the
+  // model/vars/params/view-window are unchanged since the previous frame.
   const int G = std::clamp(state.grid_res, 12, 48);
   const int n_grid = G * G;
   const int M = std::max(1, info->n_modes);
-  std::vector<float> x_buf(static_cast<size_t>(info->n_svar * n_grid * M), 0.0f);
-  std::vector<float> c_buf(static_cast<size_t>(std::max(1, info->n_cvar) * n_grid * M), state.tonic_coupling);
-  std::vector<float> p_buf(static_cast<size_t>(n_grid * info->n_parm), 0.0f);
-  std::vector<float> dx_buf(static_cast<size_t>(info->n_svar * n_grid * M), 0.0f);
-
-  for (int n = 0; n < n_grid; ++n) {
-    for (int p = 0; p < info->n_parm; ++p) {
-      p_buf[static_cast<size_t>(n * info->n_parm + p)] = state.param_values[static_cast<size_t>(p)];
-    }
-  }
   const double dx_grid = (state.x_max - state.x_min) / static_cast<double>(G - 1);
   const double dy_grid = (state.y_max - state.y_min) / static_cast<double>(G - 1);
-  for (int sv = 0; sv < info->n_svar; ++sv) {
-    for (int j = 0; j < G; ++j) {
-      for (int i = 0; i < G; ++i) {
-        const int node = j * G + i;
-        float val = state.extra_svars[static_cast<size_t>(sv)];
-        if (sv == state.svar_x) val = static_cast<float>(state.x_min + i * dx_grid);
-        if (sv == state.svar_y) val = static_cast<float>(state.y_min + j * dy_grid);
-        for (int m = 0; m < M; ++m) {
-          x_buf[static_cast<size_t>((sv * n_grid + node) * M + m)] = val;
+  const float* derived_ptr =
+      cat->default_derived.empty() ? nullptr : cat->default_derived.data();
+  const tvb::IsaKind isa = tvb::resolve_executor_isa();
+  // P1#4: bind directly onto the persistent cached vectors — on a cache
+  // hit we skip ALL per-frame allocation + copy (zero heap traffic), and on a
+  // miss we write straight into cached_fx/cached_fy (no copy-back).
+  std::vector<double>& fx = state.cached_fx;
+  std::vector<double>& fy = state.cached_fy;
+
+  if (!state.dfun_cache_valid(n_grid)) {
+    fx.assign(static_cast<size_t>(n_grid), 0.0);
+    fy.assign(static_cast<size_t>(n_grid), 0.0);
+    std::vector<float> x_buf(static_cast<size_t>(info->n_svar * n_grid * M), 0.0f);
+    std::vector<float> c_buf(static_cast<size_t>(std::max(1, info->n_cvar) * n_grid * M), state.tonic_coupling);
+    std::vector<float> p_buf(static_cast<size_t>(n_grid * info->n_parm), 0.0f);
+    std::vector<float> dx_buf(static_cast<size_t>(info->n_svar * n_grid * M), 0.0f);
+
+    for (int n = 0; n < n_grid; ++n) {
+      for (int p = 0; p < info->n_parm; ++p) {
+        p_buf[static_cast<size_t>(n * info->n_parm + p)] = state.param_values[static_cast<size_t>(p)];
+      }
+    }
+    for (int sv = 0; sv < info->n_svar; ++sv) {
+      for (int j = 0; j < G; ++j) {
+        for (int i = 0; i < G; ++i) {
+          const int node = j * G + i;
+          float val = state.extra_svars[static_cast<size_t>(sv)];
+          if (sv == state.svar_x) val = static_cast<float>(state.x_min + i * dx_grid);
+          if (sv == state.svar_y) val = static_cast<float>(state.y_min + j * dy_grid);
+          for (int m = 0; m < M; ++m) {
+            x_buf[static_cast<size_t>((sv * n_grid + node) * M + m)] = val;
+          }
         }
       }
     }
-  }
 
-  const float* derived_ptr = cat->default_derived.empty() ? nullptr : cat->default_derived.data();
-  const tvb::IsaKind isa = tvb::resolve_executor_isa();
-  tvb::dispatch_dfun_isa_with_isa<1>(
-      isa, info->id, n_grid, M, info->n_parm, info->n_svar, info->n_cvar,
-      x_buf.data(), c_buf.data(), p_buf.data(), derived_ptr, nullptr, 0, dx_buf.data());
+    tvb::dispatch_dfun_isa_with_isa<1>(
+        isa, info->id, n_grid, M, info->n_parm, info->n_svar, info->n_cvar,
+        x_buf.data(), c_buf.data(), p_buf.data(), derived_ptr, nullptr, 0, dx_buf.data());
 
-  std::vector<double> fx(static_cast<size_t>(n_grid)), fy(static_cast<size_t>(n_grid));
-  for (int n = 0; n < n_grid; ++n) {
-    fx[static_cast<size_t>(n)] = static_cast<double>(dx_buf[static_cast<size_t>((state.svar_x * n_grid + n) * M)]);
-    fy[static_cast<size_t>(n)] = static_cast<double>(dx_buf[static_cast<size_t>((state.svar_y * n_grid + n) * M)]);
+    for (int n = 0; n < n_grid; ++n) {
+      fx[static_cast<size_t>(n)] = static_cast<double>(dx_buf[static_cast<size_t>((state.svar_x * n_grid + n) * M)]);
+      fy[static_cast<size_t>(n)] = static_cast<double>(dx_buf[static_cast<size_t>((state.svar_y * n_grid + n) * M)]);
+    }
+
+    // Persist the new cache key + result for the next frame.
+    state.cache_model_name = state.model_name;
+    state.cache_svar_x = state.svar_x;
+    state.cache_svar_y = state.svar_y;
+    state.cache_grid_res = state.grid_res;
+    state.cache_tonic = state.tonic_coupling;
+    state.cache_x_min = state.x_min;
+    state.cache_x_max = state.x_max;
+    state.cache_y_min = state.y_min;
+    state.cache_y_max = state.y_max;
+    state.cache_params = state.param_values;
+    state.cache_extra = state.extra_svars;
+    // P1#4: fx/fy already reference cached_fx/cached_fy, so the per-node
+    // writes above populate the persisted cache directly — no copy-back.
+    state.cache_valid = true;
   }
 
   const float plot_h = std::max(220.0f, ImGui::GetContentRegionAvail().y - 10.0f);

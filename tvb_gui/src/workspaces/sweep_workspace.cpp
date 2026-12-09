@@ -91,6 +91,35 @@ void render_sweep_workspace(app::AppContext& ctx) {
       if (ImGui::Button("LAUNCH SIMD SWEEP [F5]")) run_sweep_workspace_primary(ctx);
       ImGui::PopStyleColor();
 
+      // Execution controls: SIMD lane width & worker threads
+      {
+        static constexpr int kWidthVals[5] = {0, 1, 4, 8, 16};
+        static constexpr const char* kWidthLabels[5] = {"Auto", "1", "4", "8", "16"};
+        int w_idx = 0;
+        for (int i = 0; i < 5; ++i) {
+          if (sui.simd_width == kWidthVals[i]) { w_idx = i; break; }
+        }
+        ImGui::SetNextItemWidth(78.0f);
+        if (ImGui::BeginCombo("SIMD W", kWidthLabels[w_idx])) {
+          for (int i = 0; i < 5; ++i) {
+            if (ImGui::Selectable(kWidthLabels[i], i == w_idx)) sui.simd_width = kWidthVals[i];
+          }
+          ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("SIMD lane width per worker (Auto picks 4 on NEON/SSE4.2, 8 on AVX2)");
+        }
+        ImGui::SameLine();
+        const int max_thr = std::max(1, ctx.resource_monitor.snapshot().logical_cores);
+        ImGui::SetNextItemWidth(85.0f);
+        if (ImGui::InputInt("Threads (0=Auto)", &sui.n_threads)) {
+          sui.n_threads = std::clamp(sui.n_threads, 0, max_thr);
+        }
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("0 = Auto (uses P-cores for small batches, all %d cores for larger grids)", max_thr);
+        }
+      }
+
       int64_t est_pts = sui.pinned_targets.empty() ? 0 : 1;
       for (size_t a = 0; a < sui.axis_ranges.size(); ++a) {
         est_pts *= std::clamp<int64_t>(static_cast<int64_t>(sui.axis_ranges[a][2]), 2, 64);

@@ -45,8 +45,8 @@ struct SweepJobSpec {
   std::vector<PseSweepAxis> axes;
   std::vector<SweepTargetInfo> axis_targets;
   std::vector<std::string> inputs;
-  int simd_width = 8;
-  int n_threads = 0;
+  int simd_width = 0;  // 0 = auto (ISA/grid-aware)
+  int n_threads = 0;   // 0 = auto (hardware_concurrency / P-core aware)
 };
 
 struct MonteCarloJobSpec {
@@ -69,6 +69,8 @@ struct MonteCarloJobSpec {
   std::string prior_spec_json = "{}";
   std::string feature_config_json = "{}";
   std::vector<std::string> inputs;
+  int simd_width = 0;  // 0 = auto
+  int n_threads = 0;   // 0 = auto
 };
 
 struct TrainPosteriorJobSpec {
@@ -208,6 +210,20 @@ class JobManager {
   void set_status(const std::string& s, double prog);
   void push_completed(JobCompletionEvent ev);
 };
+
+// P0#2: SBI prior round-trip + analytical prior-std helpers.
+//
+// serialize/deserialize a ProductPrior via a versioned JSON representation so the
+// true Stage-1 prior (Normal / TruncatedNormal / LogNormal / Gamma / BoxUniform)
+// survives bank persistence instead of being silently replaced by a fabricated
+// BoxUniform built from observed theta support.
+std::string serialize_product_prior_json(const tvb::infer::ProductPrior& prior);
+std::optional<tvb::infer::ProductPrior> deserialize_product_prior_json(
+    const std::string& json_str, int expected_dim);
+// Exact standard deviation of a 1-D prior per PriorKind (BoxUniform:
+// (high-low)/sqrt(12); Normal: sigma; Gamma: sqrt(alpha)/beta; LogNormal:
+// sqrt((exp(s^2)-1)exp(2mu+s^2)); TruncatedNormal: truncated-normal variance).
+double analytical_prior_std(const tvb::infer::PriorSpec1D& sp);
 
 }  // namespace app
 }  // namespace tvb_gui

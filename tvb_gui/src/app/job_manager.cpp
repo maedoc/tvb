@@ -25,6 +25,145 @@
 namespace tvb_gui {
 namespace app {
 
+// P0#2 helper: versioned JSON (de)serialization of a ProductPrior so the true
+// Stage-1 prior (Normal / TruncatedNormal / LogNormal / Gamma / BoxUniform) survives
+// bank persistence instead of being replaced by a fabricated BoxUniform.
+std::string serialize_product_prior_json(const tvb::infer::ProductPrior& prior) {
+  nlohmann::json j;
+  j["version"] = 1;
+  j["dim"] = prior.dim();
+  j["dims"] = nlohmann::json::array();
+  for (const auto& sp : prior.dims) {
+    nlohmann::json d;
+    d["kind"] = static_cast<int>(sp.kind);
+    d["param_a"] = sp.param_a;
+    d["param_b"] = sp.param_b;
+    d["low"] = sp.low;
+    d["high"] = sp.high;
+    d["transform_kind"] = static_cast<int>(sp.transform_kind);
+    d["name"] = sp.name;
+    j["dims"].push_back(std::move(d));
+  }
+  return j.dump();
+}
+
+std::optional<tvb::infer::ProductPrior> deserialize_product_prior_json(
+    const std::string& json_str, int expected_dim) {
+  if (json_str.empty() || json_str == "{}") return std::nullopt;
+  nlohmann::json j;
+  try {
+    j = nlohmann::json::parse(json_str);
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+  if (!j.contains("dims") || !j["dims"].is_array()) return std::nullopt;
+  const auto& arr = j["dims"];
+  if (expected_dim >= 0 && static_cast<int>(arr.size()) != expected_dim) {
+    return std::nullopt;
+  }
+  using K = tvb::infer::PriorKind;
+  using TK = tvb::infer::ParamTransformKind;
+  using SPD = tvb::infer::PriorSpec1D;
+  tvb::infer::ProductPrior prior;
+  prior.dims.clear();
+  try {
+    for (const auto& d : arr) {
+      const K kind = static_cast<K>(d.at("kind").get<int>());
+      const double pa = d.contains("param_a") ? d["param_a"].get<double>() : 0.0;
+      const double pb = d.contains("param_b") ? d["param_b"].get<double>() : 1.0;
+      const double lo = d.contains("low") ? d["low"].get<double>() : 0.0;
+      const double hi = d.contains("high") ? d["high"].get<double>() : 1.0;
+      const TK tk = static_cast<TK>(d.at("transform_kind").get<int>());
+      const std::string nm =
+          d.contains("name") ? d["name"].get<std::string>() : "";
+      switch (kind) {
+        case K::BoxUniform:
+          prior.dims.push_back(SPD::box_uniform(lo, hi, nm, tk));
+          break;
+        case K::Normal:
+          prior.dims.push_back(SPD::normal(pa, pb, nm, tk));
+          break;
+        case K::TruncatedNormal:
+          prior.dims.push_back(SPD::truncated_normal(pa, pb, lo, hi, nm, tk));
+          break;
+        case K::LogNormal:
+          prior.dims.push_back(SPD::log_normal(pa, pb, nm, tk));
+          break;
+        case K::Gamma:
+          prior.dims.push_back(SPD::gamma(pa, pb, nm, tk));
+          break;
+        default:
+          return std::nullopt;
+      }
+    }
+    prior.validate();
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+  if (expected_dim >= 0 && prior.dim() != expected_dim) return std::nullopt;
+  return prior;
+}
+
+// Exact standard deviation of a 1-D prior per PriorKind, used by calibration to
+// replace the (incorrect) BoxUniform-only (high-low)/sqrt(12) approximation for
+// every dimension. TruncatedNormal uses the truncated-normal variance formula.
+double analytical_prior_std(const tvb::infer::PriorSpec1D& sp) {
+  using K = tvb::infer::PriorKind;
+  double raw = 1.0;
+  switch (sp.kind) {
+    case K::Normal:
+      raw = sp.param_b;  // sigma
+      break;
+    case K::Gamma:
+      raw = std::sqrt(std::max(0.0, sp.param_a)) / std::max(1e-12, sp.param_b);
+      break;
+    case K::LogNormal: {
+      const double s = sp.param_b;  // log-sigma
+      const double m = sp.param_a;  // log-mean
+      const double var =
+          (std::exp(s * s) - 1.0) * std::exp(2.0 * m + s * s);
+      raw = std::sqrt(std::max(0.0, var));
+      break;
+    }
+    case K::BoxUniform:
+      raw = (sp.high - sp.low) / std::sqrt(12.0);
+      break;
+    case K::TruncatedNormal: {
+      const double s = std::max(1e-12, sp.param_b);  // sigma
+      const double m = sp.param_a;                   // mu
+      const double alpha = (sp.low - m) / s;
+      const double beta = (sp.high - m) / s;
+      const double PI = std::acos(-1.0);
+      const double sq2 = std::sqrt(2.0);
+      const double inv_sq2pi = 1.0 / std::sqrt(2.0 * PI);
+      const double phi_a = std::exp(-0.5 * alpha * alpha) * inv_sq2pi;
+      const double phi_b = std::exp(-0.5 * beta * beta) * inv_sq2pi;
+      // Phi(x) = 0.5 * erfc(-x / sqrt(2))
+      const double cdf_a = 0.5 * std::erfc(-alpha / sq2);
+      const double cdf_b = 0.5 * std::erfc(-beta / sq2);
+      const double Z = cdf_b - cdf_a;
+      if (Z < 1e-8) {
+        // P0#2: degenerate far-tail truncation — the full (un-truncated) Normal
+        // sigma grossly over-estimates variance for a narrow far interval, so
+        // fall back to the interval std (high-low)/sqrt(12) instead.
+        raw = (sp.high - sp.low) / std::sqrt(12.0);
+        break;
+      }
+      {
+        const double mean_off = (phi_a - phi_b) / Z;
+        const double var = s * s * (1.0 + (alpha * phi_a - beta * phi_b) / Z -
+                           mean_off * mean_off);
+        raw = std::sqrt(std::max(0.0, var));
+      }
+      break;
+    }
+    default:
+      raw = 1.0;
+      break;
+  }
+  return std::max(1e-4, raw);
+}
+
 namespace {
 
 struct JobCancelled : public std::runtime_error {
@@ -196,15 +335,37 @@ bool JobManager::launch_single_simulation(
             &err);
         if (!lowered) throw std::runtime_error(err);
 
-        auto net = tvb::ir::compile_network(lowered->net);
-        auto plan = tvb::ir::plan_monitors(net, lowered->mons);
+        auto net = lowered->compiled_net;
+        auto plan = lowered->monitor_plan;
         tvb::ir::IrRunner runner(net, plan);
 
         const int total_steps = lowered->total_steps;
-        const int chunk = std::max(1, std::min(50, total_steps / 20 + 1));
+        // P2#7: proportional chunk size (not a hard 50-step cap) so a long
+        // simulation does ~20-40 progress/oscilloscope updates instead of
+        // hundreds of advance()/drain() round-trips.
+        const int chunk = std::clamp(total_steps / 40, 100, 1000);
 
         std::vector<std::vector<float>> buffers(lowered->mons.size());
         std::vector<int64_t> emitted_steps(lowered->mons.size(), 0);
+        // P2#7: reserve each monitor accumulator for its maximum possible
+        // emission count to avoid repeated reallocation across the drain loop.
+        for (size_t mi = 0; mi < lowered->mons.size(); ++mi) {
+          const auto& cm = plan->monitors[mi];
+          // P2#7: cast operands to int64_t before multiplying so the element
+          // count can't overflow 32-bit int on large grids (e.g. a 76-region
+          // Raw monitor) before widening to the reserve() size_t. int64_t is
+          // used (not long) because long is still 32-bit on Windows MSVC LLP64
+          // (build_windows.bat) — int64_t is guaranteed 64-bit everywhere.
+          const int64_t istep_l = std::max(int64_t{1}, static_cast<int64_t>(cm.istep));
+          const int64_t n_voi_l = std::max(int64_t{1}, static_cast<int64_t>(cm.n_voi));
+          const int64_t n_space_l = std::max(int64_t{1}, static_cast<int64_t>(cm.n_space));
+          const int64_t n_modes_l = std::max(int64_t{1}, static_cast<int64_t>(cm.n_out_modes));
+          const int64_t est = (static_cast<int64_t>(total_steps) / istep_l + 2) *
+                              n_voi_l * n_space_l * n_modes_l;
+          buffers[mi].reserve(static_cast<size_t>(std::max(int64_t{1}, est)));
+        }
+        // P2#7: throttle live oscilloscope snapshot writes to ~33ms.
+        auto last_snap_ts = std::chrono::steady_clock::now();
 
         for (int step = 0; step < total_steps; step += chunk) {
           if (cancel.load()) throw JobCancelled();
@@ -215,8 +376,14 @@ bool JobManager::launch_single_simulation(
             buffers[mi].insert(buffers[mi].end(), drained[mi].data.begin(), drained[mi].data.end());
             emitted_steps[mi] += drained[mi].n_emit;
           }
-          // Update live oscilloscope snapshot from monitor 0
-          if (!drained.empty() && !buffers[0].empty()) {
+          // P2#7: update live oscilloscope snapshot only when something drained,
+          // throttled to ~33ms (and always on the final chunk so we never
+          // miss the last frame).
+          const auto now_ts = std::chrono::steady_clock::now();
+          const bool is_final = (step + cur >= total_steps);
+          if (!drained.empty() && drained[0].n_emit > 0 &&
+              (is_final ||
+               std::chrono::duration<double>(now_ts - last_snap_ts).count() >= 0.033)) {
             const auto& cm = plan->monitors[0];
             const int n_chan = std::min(16, cm.n_space);
             const int stride = cm.n_voi * cm.n_space * cm.n_out_modes;
@@ -235,6 +402,7 @@ bool JobManager::launch_single_simulation(
                     (idx < buffers[0].size()) ? buffers[0][idx] : 0.0f;
               }
             }
+            last_snap_ts = now_ts;
           }
           set_status("Simulating " + std::to_string(step + cur) + "/" + std::to_string(total_steps),
                      static_cast<double>(step + cur) / static_cast<double>(total_steps));
@@ -338,12 +506,19 @@ bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id
         }
         if (n_points > 4096) throw std::runtime_error("Sweep grid exceeds 4096-point safety cap.");
 
-        auto net = tvb::ir::compile_network(lowered->net);
-        auto plan = tvb::ir::plan_monitors(net, lowered->mons);
+        auto net = lowered->compiled_net;
+        auto plan = lowered->monitor_plan;
+
+        const int eff_width =
+            (spec.simd_width == 1 || spec.simd_width == 4 ||
+             spec.simd_width == 8 || spec.simd_width == 16)
+                ? spec.simd_width
+                : tvb::ir::recommend_sweep_width(static_cast<int>(n_points),
+                                                 spec.n_threads);
 
         tvb::ir::SweepConfig cfg;
         cfg.n_sweep = static_cast<int>(n_points);
-        cfg.width = spec.simd_width;
+        cfg.width = eff_width;
         cfg.n_threads = spec.n_threads;
         cfg.n_steps = lowered->total_steps;
         cfg.retain_traces = false;
@@ -351,6 +526,15 @@ bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id
         cfg.feature_monitor_idx = 0;
         cfg.feature_names = {"mean", "std", "min", "max", "rms", "average_power"};
         cfg.feature_params.fs = 1000.0 / std::max(1e-6, plan->monitors[0].period);
+        // P1#6: leave spatial_reduction == None here. The reduction in
+        // reduce_obs_row_spatial collapses the RAW spatial observations to a
+        // spatial-mean series (and NaNs if any region is non-finite), which
+        // would change EVERY metric except "mean" — e.g. "std" would become
+        // the temporal-std of the spatial-mean series, not the mean-of-region
+        // stds the host-side averaging loop below currently produces. Since no
+        // test numerically validates PSE metric values, a naive switch would be
+        // a silent behavioral change; keep the safe per-region stats + host
+        // averaging path for PSE.
 
         const size_t n_axes = spec.axes.size();
         cfg.overrides.resize(n_axes);
@@ -376,18 +560,19 @@ bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id
         }
 
         tvb::ir::SweepRunner runner(net, plan, std::move(cfg));
-        const int total_groups = std::max(1, static_cast<int>((n_points + spec.simd_width - 1) / spec.simd_width));
-        int done_groups = 0;
+        const int total_groups = std::max(1, runner.total_groups());
         auto check_cb = [&]() {
           if (cancel.load()) throw JobCancelled();
         };
-        while (!runner.is_done()) {
-          if (cancel.load()) throw JobCancelled();
-          done_groups += runner.run_groups(1, check_cb);
-          set_status("Sweeping group " + std::to_string(done_groups) + "/" + std::to_string(total_groups),
-                     static_cast<double>(done_groups) / static_cast<double>(total_groups));
-        }
-        const auto res = runner.result();
+        auto progress_cb = [&](int done_groups, int tot_groups) {
+          const int denom = std::max(1, tot_groups);
+          set_status("Sweeping group " + std::to_string(done_groups) + "/" + std::to_string(denom),
+                     static_cast<double>(done_groups) / static_cast<double>(denom));
+        };
+        set_status("Sweeping 0/" + std::to_string(total_groups) + " groups (W=" +
+                       std::to_string(eff_width) + ")...",
+                   0.0);
+        const auto res = runner.run(check_cb, progress_cb);
 
         PseSweepGroupData pse;
         pse.title = "PSE (" + spec.mosaic.title + ")";
@@ -475,8 +660,8 @@ bool JobManager::launch_monte_carlo_bank(dao::ProjectDao& dao, int64_t project_i
             &err);
         if (!lowered) throw std::runtime_error(err);
 
-        auto net = tvb::ir::compile_network(lowered->net);
-        auto plan = tvb::ir::plan_monitors(net, lowered->mons);
+        auto net = lowered->compiled_net;
+        auto plan = lowered->monitor_plan;
 
         tvb::infer::McFeatureSpec fspec;
         fspec.monitor_idx = std::clamp(spec.monitor_idx, 0, static_cast<int>(plan->monitors.size()) - 1);
@@ -488,13 +673,27 @@ bool JobManager::launch_monte_carlo_bank(dao::ProjectDao& dao, int64_t project_i
         fspec.feature_params.spatial_reduction = tvb::SpatialReduction::MeanStd;
         if (!spec.conn.weights.empty()) fspec.feature_params.sc_tril = spec.conn.tril_weights();
 
+        const int eff_width =
+            (spec.simd_width == 1 || spec.simd_width == 4 ||
+             spec.simd_width == 8 || spec.simd_width == 16)
+                ? spec.simd_width
+                : tvb::ir::recommend_sweep_width(
+                      static_cast<int>(std::min<int64_t>(spec.n_sims, 1000000)),
+                      spec.n_threads);
+
         tvb::infer::MonteCarloConfig mccfg;
         mccfg.n_sims = spec.n_sims;
-        mccfg.chunk_size = std::min<int64_t>(64, std::max<int64_t>(16, spec.n_sims / 4));
+        mccfg.chunk_size = 0;  // auto: max(4 * eff_threads * width, 128) for work-stealing
+        mccfg.width = eff_width;
+        mccfg.n_threads = spec.n_threads;
         mccfg.n_steps = lowered->total_steps;
         mccfg.master_seed = spec.master_seed;
         mccfg.noise_seed = spec.noise_seed;
         mccfg.discard_invalid = true;
+
+        auto check_cb = [&]() {
+          if (cancel.load()) throw JobCancelled();
+        };
 
         std::atomic<int64_t> done_sims{0};
         std::atomic<int64_t> valid_sims{0};
@@ -517,7 +716,7 @@ bool JobManager::launch_monte_carlo_bank(dao::ProjectDao& dao, int64_t project_i
         };
 
         auto res = tvb::infer::MonteCarloSweepRunner::run_with_dim(
-            net, plan, spec.prior, spec.targets, {fspec}, mccfg, chunk_cb);
+            net, plan, spec.prior, spec.targets, {fspec}, mccfg, chunk_cb, check_cb);
 
         SimulationBankData bank;
         bank.title = spec.bank_title;
@@ -534,7 +733,11 @@ bool JobManager::launch_monte_carlo_bank(dao::ProjectDao& dao, int64_t project_i
         bank.seed = spec.master_seed;
         bank.param_names = spec.param_names;
         bank.feature_names = res.feature_names;
-        bank.prior_spec_json = spec.prior_spec_json;
+        // P0#2: persist the true Stage-1 prior (spec.prior) into the bank so a
+        // later load retains real prior support instead of a bare "{}".
+        bank.prior_spec_json = (spec.prior_spec_json.empty() || spec.prior_spec_json == "{}")
+            ? serialize_product_prior_json(spec.prior)
+            : spec.prior_spec_json;
         if (spec.feature_config_json.empty() || spec.feature_config_json == "{}") {
           bank.feature_config_json = nlohmann::json({
               {"feature_names", fspec.feature_names},
@@ -573,9 +776,20 @@ bool JobManager::launch_cde_training(dao::ProjectDao& dao, int64_t project_id,
           throw std::runtime_error("SimulationBank needs at least 5 valid simulations.");
         }
 
-        // Reconstruct ProductPrior bounded safely around observed bank support + 1% margin
+        // P0#2: load the true Stage-1 prior from the bank's serialized spec; only
+        // fall back to a BoxUniform from observed theta for legacy banks missing prior_spec_json.
         tvb::infer::ProductPrior prior;
         const int D = static_cast<int>(spec.bank.param_dim);
+        bool prior_loaded = false;
+        if (!spec.bank.prior_spec_json.empty() && spec.bank.prior_spec_json != "{}") {
+          if (auto restored = deserialize_product_prior_json(spec.bank.prior_spec_json, D);
+              restored.has_value() && restored->dim() == D) {
+            prior = std::move(*restored);
+            prior.validate();
+            prior_loaded = true;
+          }
+        }
+        if (!prior_loaded)
         for (int d = 0; d < D; ++d) {
           double lo = 1e30, hi = -1e30;
           for (int64_t i = 0; i < spec.bank.n_valid; ++i) {
@@ -683,17 +897,25 @@ bool JobManager::launch_calibration(dao::ProjectDao& dao, int64_t project_id,
             post, th_true.data(), x_cal.data(), n_cal, levels.data(),
             static_cast<int>(levels.size()), spec.n_post_samples, spec.seed + 17u);
 
-        // Draw posterior samples per trial for shrinkage & z-score
+        // Draw posterior samples per trial for shrinkage & z-score.
+        // P1#5: sample all trials in parallel (mirroring sbc_ranks_parallel /
+        // hpd_coverage_parallel, same per-trial seed) so we don't pay for a
+        // redundant 3rd serial sampling pass. On cancel, workers skip remaining
+        // trials; job thread re-checks right after.
         set_status("Computing shrinkage & z-score...", 0.80);
         std::vector<double> samples_all(static_cast<size_t>(n_cal * spec.n_post_samples * D));
-        for (int64_t i = 0; i < n_cal; ++i) {
-          post.sample(x_cal.data() + i * F, 1, spec.n_post_samples, spec.seed + 1000u + i,
+        tvb::infer::infer_detail::parallel_for_index(n_cal, 0, [&](int64_t i) {
+          if (cancel.load()) return;
+          post.sample(x_cal.data() + i * F, 1, spec.n_post_samples,
+                      spec.seed + 1000u + i,
                       samples_all.data() + i * spec.n_post_samples * D);
-        }
+        });
+        if (cancel.load()) throw JobCancelled();
         std::vector<double> prior_std(static_cast<size_t>(D), 1.0);
         for (int d = 0; d < D; ++d) {
           const auto& sp = post.prior().dims[static_cast<size_t>(d)];
-          prior_std[static_cast<size_t>(d)] = std::max(1e-4, (sp.high - sp.low) / std::sqrt(12.0));
+          // P0#2: exact std per PriorKind (not just BoxUniform (high-low)/sqrt(12)).
+          prior_std[static_cast<size_t>(d)] = std::max(1e-4, analytical_prior_std(sp));
         }
         std::vector<double> shrink, zscore;
         tvb::infer::shrinkage_zscore(samples_all.data(), th_true.data(), prior_std.data(),
@@ -937,8 +1159,8 @@ bool JobManager::launch_synthetic_cohort_generation(dao::ProjectDao& dao, int64_
           std::string err;
           auto lowered = mosaic.lower_to_ir(conn, nullptr, nullptr, nullptr, nullptr, &err);
           if (!lowered) throw std::runtime_error(err);
-          auto net = tvb::ir::compile_network(lowered->net);
-          auto plan = tvb::ir::plan_monitors(net, lowered->mons);
+          auto net = lowered->compiled_net;
+          auto plan = lowered->monitor_plan;
           tvb::ir::IrRunner runner(net, plan);
           auto outs = runner.run(lowered->total_steps);
           runner.finalize_partial_tails();
