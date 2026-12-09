@@ -31,8 +31,8 @@ struct SweepUiState {
   std::string mosaic_gid;
   std::vector<SweepTargetInfo> pinned_targets;
   std::vector<std::array<double, 3>> axis_ranges;  // [lo, hi, n_steps]
-  int simd_width = 8;
-  int n_threads = 0;
+  int simd_width = 0;  // 0 = auto (ISA-aware)
+  int n_threads = 0;   // 0 = auto
   int metric_x = 0;
   int metric_y = 1;
   int metric_color = 4;  // rms
