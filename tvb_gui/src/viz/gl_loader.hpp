@@ -116,8 +116,19 @@ inline bool init_gl_functions() {
   fn.Uniform1f = reinterpret_cast<PFNGLUNIFORM1FPROC>(load("glUniform1f"));
   fn.Uniform1i = reinterpret_cast<PFNGLUNIFORM1IPROC>(load("glUniform1i"));
 
-  fn.loaded = fn.GenFramebuffers && fn.BindFramebuffer && fn.GenVertexArrays &&
-              fn.GenBuffers && fn.CreateShader && fn.CreateProgram;
+  fn.loaded = fn.GenFramebuffers && fn.BindFramebuffer && fn.DeleteFramebuffers &&
+              fn.FramebufferTexture2D && fn.FramebufferRenderbuffer &&
+              fn.CheckFramebufferStatus && fn.GenRenderbuffers &&
+              fn.BindRenderbuffer && fn.DeleteRenderbuffers &&
+              fn.RenderbufferStorage && fn.GenVertexArrays &&
+              fn.BindVertexArray && fn.DeleteVertexArrays && fn.GenBuffers &&
+              fn.BindBuffer && fn.DeleteBuffers && fn.BufferData &&
+              fn.VertexAttribPointer && fn.EnableVertexAttribArray &&
+              fn.CreateShader && fn.ShaderSource && fn.CompileShader &&
+              fn.GetShaderiv && fn.DeleteShader && fn.CreateProgram &&
+              fn.AttachShader && fn.LinkProgram && fn.GetProgramiv &&
+              fn.UseProgram && fn.DeleteProgram && fn.GetUniformLocation &&
+              fn.UniformMatrix4fv && fn.Uniform3f && fn.Uniform1i;
   return fn.loaded;
 }
 

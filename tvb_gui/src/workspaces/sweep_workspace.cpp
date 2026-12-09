@@ -21,8 +21,20 @@ void run_sweep_workspace_primary(app::AppContext& ctx) {
   if (!ctx.editing_mosaic && !sui.mosaic_gid.empty()) {
     ctx.editing_mosaic = ctx.dao->load_mosaic(sui.mosaic_gid);
   }
+  if (ctx.editing_mosaic && !ctx.editing_mosaic->connectivity_gid.is_null() &&
+      (!ctx.active_conn || ctx.editing_mosaic->connectivity_gid != ctx.active_conn->gid)) {
+    if (auto c = ctx.dao->load_connectivity(ctx.editing_mosaic->connectivity_gid.str())) {
+      ctx.active_conn = *c;
+    }
+  }
   if (!ctx.editing_mosaic || !ctx.active_conn) {
     ctx.toast("PSE Sweep requires Mosaic + Connectivity.");
+    return;
+  }
+  std::string err;
+  if (!ctx.editing_mosaic->validate(&err) ||
+      !ctx.editing_mosaic->validate_partition(ctx.active_conn->number_of_regions, &err)) {
+    ctx.toast("Mosaic validation failed: " + err);
     return;
   }
   if (sui.pinned_targets.empty()) {
@@ -172,6 +184,11 @@ void render_sweep_workspace(app::AppContext& ctx) {
 
     const auto& pse = *ctx.active_pse;
     const size_t M = pse.metric_names.size();
+    if (M == 0) {
+      ImGui::TextDisabled("Active PSE group contains no metrics.");
+      ImGui::End();
+      return;
+    }
     sui.metric_color = std::clamp(sui.metric_color, 0, static_cast<int>(M - 1));
     sui.metric_size = std::clamp(sui.metric_size, 0, static_cast<int>(M - 1));
 
@@ -197,64 +214,110 @@ void render_sweep_workspace(app::AppContext& ctx) {
     const float half_w = std::max(220.0f, (ImGui::GetContentRegionAvail().x - 16.0f) * 0.5f);
 
     if (pse.axes.size() >= 2) {
+      if (pse.axes[0].values.empty() || pse.axes[1].values.empty()) {
+        ImGui::TextDisabled("PSE axes have no sample points.");
+        ImGui::End();
+        return;
+      }
+      if (pse.axes.size() > 2) {
+        ImGui::TextColored(pal.warn,
+                           "Note: %zuD sweep — showing 2D slice of axes [0, 1] at index 0 of higher axes.",
+                           pse.axes.size());
+      }
       const int nx = static_cast<int>(pse.axes[0].values.size());
       const int ny = static_cast<int>(pse.axes[1].values.size());
-      const int pts = std::min<int>(nx * ny, static_cast<int>(pse.n_points));
+      int64_t stride_tail = 1;
+      for (size_t a = 2; a < pse.axes.size(); ++a) {
+        stride_tail *= std::max<int64_t>(1, static_cast<int64_t>(pse.axes[a].values.size()));
+      }
+      const int64_t max_valid_pts =
+          std::min<int64_t>(pse.n_points, static_cast<int64_t>(pse.metric_values.size() / M));
 
-      std::vector<double> grid(static_cast<size_t>(nx * ny), 0.0);
-      std::vector<double> bx, by, bz_size;
+      std::vector<double> grid(static_cast<size_t>(nx) * static_cast<size_t>(ny), 0.0);
+      std::vector<double> bx, by, bz_color, bz_size;
       double cmin = 1e30, cmax = -1e30, smax = 1e-9;
 
-      for (int p = 0; p < pts; ++p) {
-        const int ix = p / ny;
-        const int iy = p % ny;
-        const double cv = pse.metric_values[static_cast<size_t>(p * M + sui.metric_color)];
-        const double sv = std::fabs(pse.metric_values[static_cast<size_t>(p * M + sui.metric_size)]);
-        grid[static_cast<size_t>((ny - 1 - iy) * nx + ix)] = cv;
-        cmin = std::min(cmin, cv);
-        cmax = std::max(cmax, cv);
-        smax = std::max(smax, sv);
-        bx.push_back(pse.axes[0].values[static_cast<size_t>(ix)]);
-        by.push_back(pse.axes[1].values[static_cast<size_t>(iy)]);
-        bz_size.push_back(sv);
+      for (int ix = 0; ix < nx; ++ix) {
+        for (int iy = 0; iy < ny; ++iy) {
+          const int64_t p = (static_cast<int64_t>(ix) * ny + iy) * stride_tail;
+          if (p >= max_valid_pts) continue;
+          const double cv = pse.metric_values[static_cast<size_t>(p) * M + static_cast<size_t>(sui.metric_color)];
+          const double sv = std::fabs(pse.metric_values[static_cast<size_t>(p) * M + static_cast<size_t>(sui.metric_size)]);
+          grid[static_cast<size_t>((ny - 1 - iy) * nx + ix)] = cv;
+          cmin = std::min(cmin, cv);
+          cmax = std::max(cmax, cv);
+          smax = std::max(smax, sv);
+          bx.push_back(pse.axes[0].values[static_cast<size_t>(ix)]);
+          by.push_back(pse.axes[1].values[static_cast<size_t>(iy)]);
+          bz_color.push_back(cv);
+          bz_size.push_back(sv);
+        }
+      }
+      if (bx.empty()) {
+        ImGui::TextDisabled("No valid PSE points to display.");
+        ImGui::End();
+        return;
       }
       cmax = std::max(cmin + 1e-6, cmax);
+
+      const auto [x_min_it, x_max_it] =
+          std::minmax_element(pse.axes[0].values.begin(), pse.axes[0].values.end());
+      const auto [y_min_it, y_max_it] =
+          std::minmax_element(pse.axes[1].values.begin(), pse.axes[1].values.end());
+      const double x_lo = *x_min_it, x_hi = *x_max_it;
+      const double y_lo = *y_min_it, y_hi = *y_max_it;
+      const double x_pad = std::max(1e-4, 0.08 * std::max(1e-6, x_hi - x_lo));
+      const double y_pad = std::max(1e-4, 0.08 * std::max(1e-6, y_hi - y_lo));
 
       // Left: Isocline Heatmap
       ImPlot::PushColormap(pal.cmap_plasma);
       if (ImPlot::BeginPlot("PSE ISOCLINE FIELD", ImVec2(half_w, avail_h), ImPlotFlags_NoLegend)) {
         ImPlot::SetupAxes(pse.axes[0].name.c_str(), pse.axes[1].name.c_str());
         ImPlot::PlotHeatmap("##pse_iso", grid.data(), ny, nx, cmin, cmax, nullptr,
-                            ImPlotPoint(pse.axes[0].values.front(), pse.axes[1].values.front()),
-                            ImPlotPoint(pse.axes[0].values.back(), pse.axes[1].values.back()));
+                            ImPlotPoint(x_lo, y_lo),
+                            ImPlotPoint(std::max(x_lo + 1e-6, x_hi), std::max(y_lo + 1e-6, y_hi)));
         ImPlot::EndPlot();
       }
       ImPlot::PopColormap();
 
       ImGui::SameLine();
       // Right: Discrete PSE Scatter-Bubble
+      static std::string last_bubble_pse_gid;
+      const ImPlotCond bubble_lim_cond =
+          (last_bubble_pse_gid != pse.gid.str()) ? ImPlotCond_Always : ImPlotCond_Once;
       if (ImPlot::BeginPlot("PSE DISCRETE BUBBLE GRID", ImVec2(half_w, avail_h), ImPlotFlags_NoLegend)) {
         ImPlot::SetupAxes(pse.axes[0].name.c_str(), pse.axes[1].name.c_str());
+        ImPlot::SetupAxesLimits(x_lo - x_pad, x_hi + x_pad, y_lo - y_pad, y_hi + y_pad,
+                                bubble_lim_cond);
         ImPlot::SetupFinish();
+        ImPlot::PushPlotClipRect();
         ImDrawList* dl = ImPlot::GetPlotDrawList();
-        for (int p = 0; p < pts; ++p) {
-          const ImVec2 pix = ImPlot::PlotToPixels(bx[static_cast<size_t>(p)], by[static_cast<size_t>(p)]);
-          const float cn = static_cast<float>((pse.metric_values[static_cast<size_t>(p * M + sui.metric_color)] - cmin) / (cmax - cmin));
-          const float sn = static_cast<float>(bz_size[static_cast<size_t>(p)] / smax);
+        for (size_t p = 0; p < bx.size(); ++p) {
+          const ImVec2 pix = ImPlot::PlotToPixels(bx[p], by[p]);
+          const float cn = static_cast<float>((bz_color[p] - cmin) / (cmax - cmin));
+          const float sn = static_cast<float>(bz_size[p] / smax);
           const ImVec4 col(0.15f + 0.85f * cn, 0.90f * (1.0f - 0.5f * cn), 0.30f + 0.65f * (1.0f - cn), 0.88f);
           dl->AddCircleFilled(pix, 4.0f + 12.0f * sn, ImGui::ColorConvertFloat4ToU32(col));
           dl->AddCircle(pix, 4.0f + 12.0f * sn, ImGui::ColorConvertFloat4ToU32(pal.border));
         }
+        ImPlot::PopPlotClipRect();
         ImPlot::EndPlot();
       }
+      last_bubble_pse_gid = pse.gid.str();
     } else {
       // 1D sweep curve
-      const int nx = static_cast<int>(pse.axes[0].values.size());
+      if (pse.axes[0].values.empty()) {
+        ImGui::TextDisabled("PSE axis has no sample points.");
+        ImGui::End();
+        return;
+      }
+      const int nx = static_cast<int>(std::min<size_t>(
+          pse.axes[0].values.size(), pse.metric_values.size() / M));
       std::vector<double> ys(static_cast<size_t>(nx));
       for (int i = 0; i < nx; ++i) {
-        ys[static_cast<size_t>(i)] = pse.metric_values[static_cast<size_t>(i * M + sui.metric_color)];
+        ys[static_cast<size_t>(i)] = pse.metric_values[static_cast<size_t>(i) * M + static_cast<size_t>(sui.metric_color)];
       }
-      if (ImPlot::BeginPlot("1D Parameter Sweep Response", ImVec2(-1.0f, avail_h))) {
+      if (nx > 0 && ImPlot::BeginPlot("1D Parameter Sweep Response", ImVec2(-1.0f, avail_h))) {
         ImPlot::SetupAxes(pse.axes[0].name.c_str(), pse.metric_names[static_cast<size_t>(sui.metric_color)].c_str());
         ImPlot::PlotLine("metric", pse.axes[0].values.data(), ys.data(), nx,
                          ImPlotSpec(ImPlotProp_LineColor, pal.accent, ImPlotProp_LineWeight, 2.0f,

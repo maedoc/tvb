@@ -28,7 +28,10 @@ namespace {
 
 std::string default_storage_dir() {
   if (const char* home = std::getenv("HOME")) {
-    return (fs::path(home) / ".tvb-studio").string();
+    if (*home != '\0') return (fs::path(home) / ".tvb-studio").string();
+  }
+  if (const char* userprofile = std::getenv("USERPROFILE")) {
+    if (*userprofile != '\0') return (fs::path(userprofile) / ".tvb-studio").string();
   }
   return (fs::current_path() / "tvb_studio_data").string();
 }
@@ -360,6 +363,13 @@ int main(int argc, char** argv) {
   std::string init_err;
   if (!app.init(storage_dir, &init_err)) {
     std::cerr << "StudioApp init error: " << init_err << "\n";
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplSDL2_Shutdown();
+    ImPlot::DestroyContext();
+    ImGui::DestroyContext();
+    SDL_GL_DeleteContext(gl_context);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
     return 1;
   }
 

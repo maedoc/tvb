@@ -6,8 +6,10 @@
 #include "native_analyzers.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <complex>
+#include <limits>
 #include <numeric>
 
 #include "src/tvb_linalg.hpp"
@@ -20,11 +22,25 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
+double sample_rate_hz(const TimeSeriesData& ts) {
+  const double sp = (std::isfinite(ts.sample_period) && ts.sample_period > 0.0)
+                        ? ts.sample_period
+                        : 1.0;
+  std::string unit = ts.sample_period_unit;
+  for (char& c : unit) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  if (unit == "s" || unit == "sec" || unit == "second" || unit == "seconds") {
+    return 1.0 / std::max(1e-9, sp);
+  }
+  return 1000.0 / std::max(1e-6, sp);
+}
+
 // Extract [C x T] series slice for selected (voi, mode)
 void extract_channels_by_time(const TimeSeriesData& ts, int voi, int mode,
                               std::vector<double>& out_ct,
                               int64_t& out_c, int64_t& out_t) {
-  const int64_t T = ts.shape[0];
+  const int64_t T = std::max<int64_t>(0, ts.shape[0]);
   const int64_t V = std::max<int64_t>(1, ts.shape[1]);
   const int64_t C = std::max<int64_t>(1, ts.shape[2]);
   const int64_t M = std::max<int64_t>(1, ts.shape[3]);
@@ -37,7 +53,8 @@ void extract_channels_by_time(const TimeSeriesData& ts, int voi, int mode,
     for (int64_t c = 0; c < C; ++c) {
       const size_t idx = static_cast<size_t>((((t * V + v) * C + c) * M) + m);
       if (idx < ts.data.size()) {
-        out_ct[static_cast<size_t>(c * T + t)] = static_cast<double>(ts.data[idx]);
+        const double val = static_cast<double>(ts.data[idx]);
+        out_ct[static_cast<size_t>(c * T + t)] = std::isfinite(val) ? val : 0.0;
       }
     }
   }
@@ -79,7 +96,8 @@ void compute_corr_window(const double* ct, int64_t C, int64_t T_total,
         for (int64_t t = 0; t < tlen; ++t) {
           cov += (ri[t] - mi) * (rj[t] - mj);
         }
-        corr = std::clamp(cov / (si * sj), -1.0, 1.0);
+        const double raw = cov / (si * sj);
+        corr = std::isfinite(raw) ? std::clamp(raw, -1.0, 1.0) : 0.0;
       }
       out_cc[static_cast<size_t>(i * C + j)] = corr;
       out_cc[static_cast<size_t>(j * C + i)] = corr;
@@ -182,7 +200,8 @@ MatrixAnalysisData compute_fcd(const TimeSeriesData& ts, int window_samples,
       if (sa > 1e-12 && sb > 1e-12) {
         double cov = 0.0;
         for (size_t k = 0; k < va.size(); ++k) cov += (va[k] - ma) * (vb[k] - mb);
-        r = std::clamp(cov / (sa * sb), -1.0, 1.0);
+        const double raw = cov / (sa * sb);
+        r = std::isfinite(raw) ? std::clamp(raw, -1.0, 1.0) : 0.0;
       }
       out.array_data[static_cast<size_t>(a * W + b)] = r;
       out.array_data[static_cast<size_t>(b * W + a)] = r;
@@ -240,7 +259,8 @@ MatrixAnalysisData compute_cross_correlation(const TimeSeriesData& ts,
           cov += (ri[t] - mean[static_cast<size_t>(i)]) *
                  (rj[t + lag] - mean[static_cast<size_t>(j)]);
         }
-        out.array_data[static_cast<size_t>((li * C + i) * C + j)] = cov / d;
+        const double val = cov / d;
+        out.array_data[static_cast<size_t>((li * C + i) * C + j)] = std::isfinite(val) ? val : 0.0;
       }
     }
   }
@@ -252,7 +272,7 @@ MatrixAnalysisData compute_fourier_spectrum(const TimeSeriesData& ts, int voi, i
   int64_t C = 0, T = 0;
   extract_channels_by_time(ts, voi, mode, ct, C, T);
 
-  const double fs_hz = 1000.0 / std::max(1e-6, ts.sample_period);
+  const double fs_hz = sample_rate_hz(ts);
   auto welch = tvb::compute_welch_psd(ct.data(), static_cast<int>(C), static_cast<int>(T), fs_hz);
 
   MatrixAnalysisData out;
@@ -283,10 +303,26 @@ MatrixAnalysisData compute_coherence_spectrum(const TimeSeriesData& ts,
   int64_t C = 0, T = 0;
   extract_channels_by_time(ts, voi, mode, ct, C, T);
 
-  const int seg = std::clamp(nperseg, 8, static_cast<int>(std::max<int64_t>(8, T)));
+  const double fs_hz = sample_rate_hz(ts);
+  MatrixAnalysisData out;
+  out.analysis_kind = "CoherenceSpectrum";
+  out.title = "Coherence (" + (ts.title.empty() ? "TimeSeries" : ts.title) + ")";
+  out.source_gid = ts.gid;
+  out.sample_period = ts.sample_period;
+  out.labels = ts.space_labels;
+  if (T < 2) {
+    out.shape = {1, C, C};
+    out.frequencies = {0.0};
+    out.freq_step = 0.0;
+    out.max_freq = 0.0;
+    out.array_data.assign(static_cast<size_t>(C * C), 0.0);
+    return out;
+  }
+
+  const int min_seg = (T >= 8) ? 8 : 2;
+  const int seg = std::clamp(nperseg, min_seg, static_cast<int>(T));
   const int hop = std::max(1, seg / 2);
   const int n_freq = seg / 2 + 1;
-  const double fs_hz = 1000.0 / std::max(1e-6, ts.sample_period);
 
   std::vector<double> hann(static_cast<size_t>(seg));
   for (int i = 0; i < seg; ++i) {
@@ -323,12 +359,6 @@ MatrixAnalysisData compute_coherence_spectrum(const TimeSeriesData& ts,
     ++n_segs;
   }
 
-  MatrixAnalysisData out;
-  out.analysis_kind = "CoherenceSpectrum";
-  out.title = "Coherence (" + (ts.title.empty() ? "TimeSeries" : ts.title) + ")";
-  out.source_gid = ts.gid;
-  out.sample_period = ts.sample_period;
-  out.labels = ts.space_labels;
   out.shape = {n_freq, C, C};
   out.frequencies.resize(static_cast<size_t>(n_freq));
   out.freq_step = fs_hz / static_cast<double>(seg);
@@ -344,8 +374,9 @@ MatrixAnalysisData compute_coherence_spectrum(const TimeSeriesData& ts,
           const double pj = pxx[static_cast<size_t>(j * n_freq + k)];
           const double den = pi * pj;
           double coh = 0.0;
-          if (den > 1e-24) {
-            coh = std::clamp(std::norm(pxy[static_cast<size_t>((k * C + i) * C + j)]) / den, 0.0, 1.0);
+          if (std::isfinite(den) && den > 1e-24) {
+            const double raw = std::norm(pxy[static_cast<size_t>((k * C + i) * C + j)]) / den;
+            coh = std::isfinite(raw) ? std::clamp(raw, 0.0, 1.0) : 0.0;
           }
           out.array_data[static_cast<size_t>((k * C + i) * C + j)] = coh;
         }
@@ -363,9 +394,14 @@ MatrixAnalysisData compute_wavelet_scalogram(const TimeSeriesData& ts,
   int64_t C = 0, T = 0;
   extract_channels_by_time(ts, voi, mode, ct, C, T);
 
-  const double fs_hz = 1000.0 / std::max(1e-6, ts.sample_period);
-  const double f_hi = std::min(std::max(f_min_hz + 0.5, f_max_hz), 0.48 * fs_hz);
-  const double f_lo = std::max(0.25, std::min(f_min_hz, f_hi - 0.1));
+  const double fs_hz = sample_rate_hz(ts);
+  const double nyq_hi = 0.48 * fs_hz;
+  const double safe_fmax = std::isfinite(f_max_hz) ? f_max_hz : nyq_hi;
+  const double safe_fmin = std::isfinite(f_min_hz) ? f_min_hz : 0.01;
+  const double f_hi = std::max(1e-4, std::min(std::max(safe_fmin, safe_fmax), nyq_hi));
+  double f_lo = std::max(1e-4, std::min(safe_fmin, f_hi));
+  f_lo = std::min(f_lo, 0.5 * f_hi);
+  const double safe_w0 = std::isfinite(w0) ? std::max(0.5, w0) : 6.0;
   const int F = std::max(4, n_freqs);
   const int64_t T_out = std::min<int64_t>(T, std::max(16, max_time_bins));
 
@@ -388,12 +424,16 @@ MatrixAnalysisData compute_wavelet_scalogram(const TimeSeriesData& ts,
     const int64_t t_src = (tb * T) / std::max<int64_t>(1, T_out);
     out.time_axis[static_cast<size_t>(tb)] = ts.start_time + static_cast<double>(t_src) * ts.sample_period;
   }
+  if (T_out <= 0) return out;
 
   for (int fi = 0; fi < F; ++fi) {
     const double f = out.frequencies[static_cast<size_t>(fi)];
-    const double sigma_t = w0 / (2.0 * kPi * f);
-    const int half_w = std::clamp(static_cast<int>(std::ceil(3.0 * sigma_t * fs_hz)), 2,
-                                  static_cast<int>(std::max<int64_t>(2, T / 2)));
+    const double sigma_t = safe_w0 / (2.0 * kPi * f);
+    const double hw_d = std::ceil(3.0 * sigma_t * fs_hz);
+    const int max_hw = static_cast<int>(std::max<int64_t>(2, T / 2));
+    const int half_w = (!std::isfinite(hw_d) || hw_d >= static_cast<double>(max_hw))
+                           ? max_hw
+                           : std::clamp(static_cast<int>(hw_d), 2, max_hw);
     std::vector<std::complex<double>> psi(static_cast<size_t>(2 * half_w + 1));
     double norm_s = 0.0;
     for (int k = -half_w; k <= half_w; ++k) {
@@ -419,8 +459,9 @@ MatrixAnalysisData compute_wavelet_scalogram(const TimeSeriesData& ts,
             im += row[idx] * p.imag();
           }
         }
+        const double mag = std::sqrt(re * re + im * im) * inv_norm;
         out.array_data[static_cast<size_t>((fi * T_out + tb) * C + c)] =
-            std::sqrt(re * re + im * im) * inv_norm;
+            std::isfinite(mag) ? mag : 0.0;
       }
     }
   }
@@ -453,26 +494,36 @@ MatrixAnalysisData compute_pca(const TimeSeriesData& ts, int voi, int mode) {
     }
   }
 
+  bool cov_finite = true;
+  for (double& v : cov) {
+    if (!std::isfinite(v)) {
+      v = 0.0;
+      cov_finite = false;
+    }
+  }
+
   MatrixAnalysisData out;
   out.analysis_kind = "PrincipalComponents";
   out.title = "PCA (" + (ts.title.empty() ? "TimeSeries" : ts.title) + ")";
   out.source_gid = ts.gid;
   out.labels = ts.space_labels;
   out.shape = {C, C};
-  out.frequencies.resize(static_cast<size_t>(C));
-  out.time_axis.resize(static_cast<size_t>(C));
-  out.array_data.resize(static_cast<size_t>(C * C));
+  out.frequencies.assign(static_cast<size_t>(C), 0.0);
+  out.time_axis.assign(static_cast<size_t>(C), 0.0);
+  out.array_data.assign(static_cast<size_t>(C * C), 0.0);
 
-  tvb::cde::linalg::symmetric_jacobi_eigen_desc(
-      static_cast<int>(C), cov.data(), out.frequencies.data(), out.array_data.data());
+  if (cov_finite && C > 0) {
+    tvb::cde::linalg::symmetric_jacobi_eigen_desc(
+        static_cast<int>(C), cov.data(), out.frequencies.data(), out.array_data.data());
+  }
   double sum_ev = 0.0;
   for (double& ev : out.frequencies) {
-    ev = std::max(0.0, ev);
+    ev = std::isfinite(ev) ? std::max(0.0, ev) : 0.0;
     sum_ev += ev;
   }
   for (int64_t c = 0; c < C; ++c) {
     out.time_axis[static_cast<size_t>(c)] =
-        (sum_ev > 1e-18) ? out.frequencies[static_cast<size_t>(c)] / sum_ev : 0.0;
+        (std::isfinite(sum_ev) && sum_ev > 1e-18) ? out.frequencies[static_cast<size_t>(c)] / sum_ev : 0.0;
   }
   return out;
 }
@@ -489,33 +540,42 @@ MatrixAnalysisData compute_graph_metrics(const ConnectivityData& conn) {
   out.frequencies.assign(3, 0.0);  // [global_efficiency, mean_clustering, density]
   if (N == 0 || conn.weights.size() != N * N) return out;
 
-  const auto in_s = conn.node_in_strengths();
-  const auto out_s = conn.node_out_strengths();
+  auto safe_w = [&](size_t i, size_t j) -> double {
+    const double raw = conn.weights[i * N + j];
+    return std::isfinite(raw) ? raw : 0.0;
+  };
+
   double w_max = 0.0;
   int64_t edges = 0;
   for (size_t i = 0; i < N; ++i) {
     for (size_t j = 0; j < N; ++j) {
       if (i == j) continue;
-      const double w = std::fabs(conn.weights[i * N + j]);
+      const double w = std::fabs(safe_w(i, j));
       if (w > 0.0) {
         w_max = std::max(w_max, w);
         ++edges;
       }
     }
   }
-  if (w_max <= 0.0) w_max = 1.0;
+  if (!std::isfinite(w_max) || w_max <= 0.0) w_max = 1.0;
 
-  // Row 0: in_strength, Row 1: out_strength, Row 2: degree
+  // Row 0: in_strength, Row 1: out_strength, Row 2: degree (all excluding self-loops)
   for (size_t i = 0; i < N; ++i) {
-    out.array_data[0 * N + i] = in_s[i];
-    out.array_data[1 * N + i] = out_s[i];
+    double in_s = 0.0;
+    double out_s = 0.0;
     int deg = 0;
     for (size_t j = 0; j < N; ++j) {
-      if (i != j && (std::fabs(conn.weights[i * N + j]) > 0.0 ||
-                     std::fabs(conn.weights[j * N + i]) > 0.0)) {
+      if (i == j) continue;
+      const double wij = safe_w(i, j);
+      const double wji = safe_w(j, i);
+      in_s += wij;
+      out_s += wji;
+      if (std::fabs(wij) > 0.0 || std::fabs(wji) > 0.0) {
         ++deg;
       }
     }
+    out.array_data[0 * N + i] = in_s;
+    out.array_data[1 * N + i] = out_s;
     out.array_data[2 * N + i] = static_cast<double>(deg);
   }
 
@@ -525,9 +585,8 @@ MatrixAnalysisData compute_graph_metrics(const ConnectivityData& conn) {
   for (size_t i = 0; i < N; ++i) {
     for (size_t j = 0; j < N; ++j) {
       if (i == j) continue;
-      const double w = 0.5 * (std::fabs(conn.weights[i * N + j]) +
-                              std::fabs(conn.weights[j * N + i])) / w_max;
-      if (w > 0.0) {
+      const double w = 0.5 * (std::fabs(safe_w(i, j)) + std::fabs(safe_w(j, i))) / w_max;
+      if (std::isfinite(w) && w > 0.0) {
         w_sym[i * N + j] = std::cbrt(w);
         ++k_bin[i];
       }
@@ -550,27 +609,32 @@ MatrixAnalysisData compute_graph_metrics(const ConnectivityData& conn) {
       }
     }
     const double ci = tri / static_cast<double>(k * (k - 1));
-    out.array_data[3 * N + i] = ci;
-    sum_c += ci;
+    out.array_data[3 * N + i] = std::isfinite(ci) ? ci : 0.0;
+    sum_c += out.array_data[3 * N + i];
   }
 
   // Row 4: Nodal shortest-path efficiency via Floyd-Warshall on inverse weights (w_max / w)
-  constexpr double kInf = 1e18;
+  const double kInf = std::numeric_limits<double>::infinity();
   std::vector<double> dist(N * N, kInf);
   for (size_t i = 0; i < N; ++i) {
     dist[i * N + i] = 0.0;
     for (size_t j = 0; j < N; ++j) {
-      if (i != j && std::fabs(conn.weights[i * N + j]) > 0.0) {
-        dist[i * N + j] = w_max / std::fabs(conn.weights[i * N + j]);
+      if (i == j) continue;
+      const double aw = std::fabs(safe_w(i, j));
+      if (aw > 0.0) {
+        const double inv_w = w_max / aw;
+        if (std::isfinite(inv_w)) dist[i * N + j] = inv_w;
       }
     }
   }
   for (size_t k = 0; k < N; ++k) {
     for (size_t i = 0; i < N; ++i) {
       const double dik = dist[i * N + k];
-      if (dik >= kInf) continue;
+      if (!std::isfinite(dik)) continue;
       for (size_t j = 0; j < N; ++j) {
-        const double d = dik + dist[k * N + j];
+        const double dkj = dist[k * N + j];
+        if (!std::isfinite(dkj)) continue;
+        const double d = dik + dkj;
         if (d < dist[i * N + j]) dist[i * N + j] = d;
       }
     }
@@ -580,13 +644,13 @@ MatrixAnalysisData compute_graph_metrics(const ConnectivityData& conn) {
   for (size_t i = 0; i < N; ++i) {
     double nodal = 0.0;
     for (size_t j = 0; j < N; ++j) {
-      if (i != j && dist[i * N + j] < kInf * 0.5 && dist[i * N + j] > 0.0) {
+      if (i != j && std::isfinite(dist[i * N + j]) && dist[i * N + j] > 0.0) {
         nodal += 1.0 / dist[i * N + j];
       }
     }
     const double e_i = (N > 1) ? nodal / static_cast<double>(N - 1) : 0.0;
-    out.array_data[4 * N + i] = e_i;
-    sum_eff += e_i;
+    out.array_data[4 * N + i] = std::isfinite(e_i) ? e_i : 0.0;
+    sum_eff += out.array_data[4 * N + i];
   }
 
   out.frequencies[0] = (N > 0) ? sum_eff / static_cast<double>(N) : 0.0;

@@ -211,7 +211,78 @@ double quantile_sorted(const std::vector<double>& s, double q) {
   return s[lo] * (1.0 - frac) + s[hi] * frac;
 }
 
+int make_eta_bucket(JobKind kind, int subkind = 0) {
+  return static_cast<int>(kind) * 16 + std::clamp(subkind, 0, 15);
+}
+
+void upgrade_stochastic_integrator_if_noisy(SubnetworkConfig& sn) {
+  if (sn.noise_nsig <= 0.0) return;
+  if (sn.integrator == tvb::ir::IntegratorKind::Euler)
+    sn.integrator = tvb::ir::IntegratorKind::EulerStochastic;
+  else if (sn.integrator == tvb::ir::IntegratorKind::Heun)
+    sn.integrator = tvb::ir::IntegratorKind::HeunStochastic;
+  else if (sn.integrator == tvb::ir::IntegratorKind::Identity)
+    sn.integrator = tvb::ir::IntegratorKind::IdentityStochastic;
+}
+
 }  // namespace
+
+std::vector<double> extract_ts_summary_features(
+    const TimeSeriesData& ts,
+    const std::vector<std::string>& feature_names,
+    double burn_in_ms,
+    const ConnectivityData* conn,
+    std::string* err) {
+  if (ts.shape[0] < 2 || ts.data.empty()) {
+    if (err) *err = "TimeSeries has fewer than 2 time samples.";
+    return {};
+  }
+  const int T = static_cast<int>(ts.shape[0]);
+  const int V = std::max(1, static_cast<int>(ts.shape[1]));
+  const int S = std::max(1, static_cast<int>(ts.shape[2]));
+  const int M = std::max(1, static_cast<int>(ts.shape[3]));
+  const std::vector<std::string> eff_names = feature_names.empty()
+      ? std::vector<std::string>{"mean", "std", "rms", "average_power"}
+      : feature_names;
+
+  std::vector<double> transposed(static_cast<size_t>(V) * static_cast<size_t>(S) *
+                                     static_cast<size_t>(M) * static_cast<size_t>(T),
+                                 0.0);
+  for (int t = 0; t < T; ++t) {
+    for (int v = 0; v < V; ++v) {
+      for (int s = 0; s < S; ++s) {
+        for (int m = 0; m < M; ++m) {
+          const size_t src_i = static_cast<size_t>(((t * V + v) * S + s) * M + m);
+          const size_t dst_i = static_cast<size_t>(((v * S + s) * M + m) * T + t);
+          if (src_i < ts.data.size()) {
+            transposed[dst_i] = static_cast<double>(ts.data[src_i]);
+          }
+        }
+      }
+    }
+  }
+
+  tvb::FeatureParams fp;
+  const double dt_ms = std::max(1e-6, ts.sample_period);
+  fp.fs = 1000.0 / dt_ms;
+  fp.burn_in_ms = std::min(std::max(0.0, burn_in_ms), 0.5 * static_cast<double>(T) * dt_ms);
+  fp.spatial_reduction = tvb::SpatialReduction::MeanStd;
+  if (conn && !conn->weights.empty()) {
+    fp.sc_tril = conn->tril_weights();
+  }
+
+  try {
+    auto batch = tvb::compute_batch_features_nd(transposed.data(), V, S, M, T, eff_names, fp);
+    std::vector<double> x_obs;
+    for (const auto& b : batch) {
+      x_obs.insert(x_obs.end(), b.data.begin(), b.data.end());
+    }
+    return x_obs;
+  } catch (const std::exception& e) {
+    if (err) *err = e.what();
+    return {};
+  }
+}
 
 const char* job_kind_badge(JobKind k) {
   switch (k) {
@@ -266,7 +337,30 @@ void JobManager::wait() {
 }
 
 void JobManager::request_cancel() {
-  cancel_requested_.store(true);
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  if (active_running_) {
+    cancel_requested_.store(true);
+    return;
+  }
+  if (!queue_.empty()) {
+    const auto q = std::move(queue_.front());
+    queue_.pop_front();
+    queued_count_.store(queue_.size());
+    CompletedJobRecord rec;
+    rec.id = q.id;
+    rec.kind = q.kind;
+    rec.title = q.title;
+    rec.message = "Removed from queue before start.";
+    rec.success = false;
+    rec.cancelled = true;
+    rec.duration_seconds = 0.0;
+    history_.push_back(std::move(rec));
+    if (history_.size() > 32) history_.erase(history_.begin());
+    push_notice_locked(NoticeSeverity::Warning, "Removed from queue",
+                       "Cancelled queued job #" + std::to_string(q.id) + ": " + q.title,
+                       false);
+    if (queue_.empty()) idle_cv_.notify_all();
+  }
 }
 
 bool JobManager::cancel_queued_job(uint64_t job_id) {
@@ -338,16 +432,81 @@ void JobManager::cancel_all() {
   {
     std::lock_guard<std::mutex> lk(state_mutex_);
     const size_t n = queue_.size();
+    for (const auto& q : queue_) {
+      CompletedJobRecord rec;
+      rec.id = q.id;
+      rec.kind = q.kind;
+      rec.title = q.title;
+      rec.message = "Cleared from queue.";
+      rec.success = false;
+      rec.cancelled = true;
+      rec.duration_seconds = 0.0;
+      history_.push_back(std::move(rec));
+    }
+    while (history_.size() > 32) history_.erase(history_.begin());
     queue_.clear();
     queued_count_.store(0);
-    cancel_requested_.store(true);
+    if (active_running_) {
+      cancel_requested_.store(true);
+    }
     if (n > 0 || active_running_) {
       push_notice_locked(NoticeSeverity::Warning, "Stopping all jobs",
                          "Cancelled active job and cleared " + std::to_string(n) + " queued job(s).",
                          false);
     }
+    if (!active_running_) idle_cv_.notify_all();
   }
   queue_cv_.notify_all();
+}
+
+bool JobManager::has_jobs_for_project(int64_t project_id) const {
+  if (project_id <= 0) return false;
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  if (active_running_ && active_project_id_ == project_id) return true;
+  for (const auto& q : queue_) {
+    if (q.project_id == project_id) return true;
+  }
+  return false;
+}
+
+size_t JobManager::cancel_jobs_for_project(int64_t project_id) {
+  if (project_id <= 0) return 0;
+  size_t cancelled = 0;
+  {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    for (auto it = queue_.begin(); it != queue_.end();) {
+      if (it->project_id == project_id) {
+        CompletedJobRecord rec;
+        rec.id = it->id;
+        rec.kind = it->kind;
+        rec.title = it->title;
+        rec.message = "Cancelled for project operation.";
+        rec.success = false;
+        rec.cancelled = true;
+        rec.duration_seconds = 0.0;
+        history_.push_back(std::move(rec));
+        it = queue_.erase(it);
+        ++cancelled;
+      } else {
+        ++it;
+      }
+    }
+    while (history_.size() > 32) history_.erase(history_.begin());
+    queued_count_.store(queue_.size());
+    if (active_running_ && active_project_id_ == project_id) {
+      cancel_requested_.store(true);
+      ++cancelled;
+    }
+    if (cancelled > 0) {
+      push_notice_locked(NoticeSeverity::Warning, "Project Jobs Cancelled",
+                         "Cancelled " + std::to_string(cancelled) + " job(s) for project #" +
+                             std::to_string(project_id) + ".",
+                         false);
+    }
+    if (!active_running_ && queue_.empty()) idle_cv_.notify_all();
+  }
+  if (cancelled > 0) queue_cv_.notify_all();
+  return cancelled;
 }
 
 void JobManager::clear_history() {
@@ -370,31 +529,35 @@ double JobManager::elapsed_seconds() const {
 double JobManager::compute_active_eta_locked(double elapsed_s) const {
   if (!active_running_) return -1.0;
   const double prog = progress_01_.load();
-  if (prog >= 0.015 && prog < 1.0 && elapsed_s >= 0.15) {
+  const bool prog_advancing =
+      active_progress_updates_ >= 2 && prog > active_initial_progress_ + 0.02;
+  if (prog_advancing && prog >= 0.015 && prog < 1.0 && elapsed_s >= 0.15) {
     return std::max(0.0, elapsed_s * (1.0 - prog) / prog);
   }
-  auto it = ema_sec_per_unit_.find(static_cast<int>(active_kind_val_));
+  auto it = ema_sec_per_unit_.find(active_eta_bucket_);
   if (it != ema_sec_per_unit_.end() && it->second > 0.0 && active_work_units_ > 0.0) {
     return std::max(0.0, active_work_units_ * it->second - elapsed_s);
   }
   return -1.0;
 }
 
-double JobManager::estimate_job_duration_locked(JobKind kind, double work_units,
+double JobManager::estimate_job_duration_locked(int eta_bucket, double work_units,
                                                 double active_elapsed_s) const {
   const double wu = std::max(1.0, work_units);
-  if (active_running_ && active_kind_val_ == kind && active_work_units_ > 0.0) {
+  if (active_running_ && active_eta_bucket_ == eta_bucket && active_work_units_ > 0.0) {
     const double prog = progress_01_.load();
-    if (prog >= 0.02 && active_elapsed_s >= 0.15) {
+    const bool prog_advancing =
+        active_progress_updates_ >= 2 && prog > active_initial_progress_ + 0.02;
+    if (prog_advancing && prog >= 0.02 && active_elapsed_s >= 0.15) {
       const double live_rate = active_elapsed_s / (prog * active_work_units_);
-      auto it = ema_sec_per_unit_.find(static_cast<int>(kind));
+      auto it = ema_sec_per_unit_.find(eta_bucket);
       const double rate = (it != ema_sec_per_unit_.end() && it->second > 0.0)
           ? (0.65 * live_rate + 0.35 * it->second)
           : live_rate;
       return std::max(0.05, wu * rate);
     }
   }
-  auto it = ema_sec_per_unit_.find(static_cast<int>(kind));
+  auto it = ema_sec_per_unit_.find(eta_bucket);
   if (it != ema_sec_per_unit_.end() && it->second > 0.0) {
     return std::max(0.05, wu * it->second);
   }
@@ -418,6 +581,7 @@ QueueSnapshot JobManager::queue_snapshot() const {
   QueueSnapshot snap;
   snap.has_active = active_running_;
   snap.active_id = active_id_;
+  snap.active_project_id = active_project_id_;
   snap.active_kind = active_kind_val_;
   snap.active_title = active_title_;
   snap.active_status = status_text_;
@@ -447,9 +611,10 @@ QueueSnapshot JobManager::queue_snapshot() const {
   for (const auto& q : queue_) {
     QueuedJobInfo qi;
     qi.id = q.id;
+    qi.project_id = q.project_id;
     qi.kind = q.kind;
     qi.title = q.title;
-    qi.est_duration_s = estimate_job_duration_locked(q.kind, q.work_units, elapsed_s);
+    qi.est_duration_s = estimate_job_duration_locked(q.eta_bucket, q.work_units, elapsed_s);
     if (qi.est_duration_s >= 0.0) {
       sum_eta += qi.est_duration_s;
       any_known = true;
@@ -468,9 +633,16 @@ QueueSnapshot JobManager::queue_snapshot() const {
 }
 
 void JobManager::set_status(const std::string& s, double prog) {
-  progress_01_.store(std::clamp(prog, 0.0, 1.0));
+  const double clamped = std::clamp(prog, 0.0, 1.0);
+  progress_01_.store(clamped);
   std::lock_guard<std::mutex> lk(state_mutex_);
   status_text_ = s;
+  if (active_running_) {
+    if (active_progress_updates_ == 0) {
+      active_initial_progress_ = clamped;
+    }
+    ++active_progress_updates_;
+  }
 }
 
 void JobManager::push_completed_locked(JobCompletionEvent ev) {
@@ -526,13 +698,16 @@ void JobManager::dispatcher_loop() {
       cur = std::move(queue_.front());
       queue_.pop_front();
       remaining_after_pop = queue_.size();
-      queued_count_.store(remaining_after_pop);
 
       active_running_ = true;
       active_id_ = cur.id;
+      active_project_id_ = cur.project_id;
       active_kind_val_ = cur.kind;
+      active_eta_bucket_ = cur.eta_bucket;
       active_title_ = cur.title;
       active_work_units_ = std::max(1.0, cur.work_units);
+      active_progress_updates_ = 0;
+      active_initial_progress_ = 0.0;
       started_at_ = std::chrono::steady_clock::now();
       status_text_ = cur.initial_status;
       snapshot_ = LivePreviewSnapshot{};
@@ -540,7 +715,9 @@ void JobManager::dispatcher_loop() {
       cancel_requested_.store(false);
       progress_01_.store(0.0);
       active_kind_.store(cur.kind);
+      // Set running_ BEFORE decrementing queued_count_ so is_busy() never flickers false.
       running_.store(true);
+      queued_count_.store(remaining_after_pop);
 
       if (cur.was_queued) {
         std::string body = "Starting #" + std::to_string(cur.id) + ": " + cur.title;
@@ -566,6 +743,10 @@ void JobManager::dispatcher_loop() {
       ev.success = false;
       ev.title = cur.title;
       ev.message = e.what();
+    } catch (...) {
+      ev.success = false;
+      ev.title = cur.title;
+      ev.message = "Unknown internal error during job execution.";
     }
 
     const double elapsed_s = std::chrono::duration<double>(
@@ -575,14 +756,15 @@ void JobManager::dispatcher_loop() {
     {
       std::lock_guard<std::mutex> lk(state_mutex_);
       ev.job_id = cur.id;
+      ev.project_id = cur.project_id;
       ev.duration_seconds = elapsed_s;
       ev.remaining_in_queue = queue_.size();
 
       if (ev.success && elapsed_s >= 0.02 && cur.work_units > 0.0) {
         const double rate = elapsed_s / cur.work_units;
-        auto it = ema_sec_per_unit_.find(static_cast<int>(cur.kind));
+        auto it = ema_sec_per_unit_.find(cur.eta_bucket);
         if (it == ema_sec_per_unit_.end()) {
-          ema_sec_per_unit_[static_cast<int>(cur.kind)] = rate;
+          ema_sec_per_unit_[cur.eta_bucket] = rate;
         } else {
           it->second = 0.45 * rate + 0.55 * it->second;
         }
@@ -604,7 +786,11 @@ void JobManager::dispatcher_loop() {
 
       active_running_ = false;
       active_id_ = 0;
+      active_project_id_ = 0;
       active_kind_val_ = JobKind::Idle;
+      active_eta_bucket_ = 0;
+      active_progress_updates_ = 0;
+      active_initial_progress_ = 0.0;
       active_title_.clear();
       running_.store(false);
       active_kind_.store(JobKind::Idle);
@@ -616,7 +802,7 @@ void JobManager::dispatcher_loop() {
       double rem_eta = 0.0;
       bool has_rem_eta = false;
       for (const auto& q : queue_) {
-        const double est = estimate_job_duration_locked(q.kind, q.work_units, 0.0);
+        const double est = estimate_job_duration_locked(q.eta_bucket, q.work_units, 0.0);
         if (est >= 0.0) {
           rem_eta += est;
           has_rem_eta = true;
@@ -657,16 +843,20 @@ void JobManager::dispatcher_loop() {
 bool JobManager::enqueue_task(
     JobKind kind, const std::string& title, const std::string& initial_status,
     double work_units,
-    std::function<JobCompletionEvent(const std::atomic<bool>&)> task) {
+    std::function<JobCompletionEvent(const std::atomic<bool>&)> task,
+    int64_t project_id, int eta_subkind) {
   {
     std::lock_guard<std::mutex> lk(state_mutex_);
     if (shutting_down_) return false;
     ensure_dispatcher_locked();
 
     const bool will_queue = active_running_ || !queue_.empty();
+    const int eta_bucket = make_eta_bucket(kind, eta_subkind);
     QueuedTask qt;
     qt.id = next_job_id_++;
+    qt.project_id = project_id;
     qt.kind = kind;
+    qt.eta_bucket = eta_bucket;
     qt.title = title.empty() ? initial_status : title;
     qt.initial_status = initial_status;
     qt.work_units = std::max(1.0, work_units);
@@ -681,7 +871,7 @@ bool JobManager::enqueue_task(
       const double elapsed_s = active_running_
           ? std::chrono::duration<double>(std::chrono::steady_clock::now() - started_at_).count()
           : 0.0;
-      const double est = estimate_job_duration_locked(kind, work_units, elapsed_s);
+      const double est = estimate_job_duration_locked(eta_bucket, work_units, elapsed_s);
       std::string body = "Queued #" + std::to_string(pos) + ": " +
                          (title.empty() ? initial_status : title);
       if (est >= 0.0) body += " (est. " + format_duration_short(est) + ")";
@@ -695,9 +885,10 @@ bool JobManager::enqueue_task(
 bool JobManager::launch_generic_task(
     JobKind kind, const std::string& label,
     std::function<JobCompletionEvent(const std::atomic<bool>&)> task,
-    double work_units, const std::string& display_title) {
+    double work_units, const std::string& display_title,
+    int64_t project_id) {
   return enqueue_task(kind, display_title.empty() ? label : display_title,
-                      label, work_units, std::move(task));
+                      label, work_units, std::move(task), project_id);
 }
 
 bool JobManager::launch_single_simulation(
@@ -730,10 +921,14 @@ bool JobManager::launch_single_simulation(
   return enqueue_task(
       JobKind::SingleSimulation, sim_title, "Compiling Mosaic IR...", sim_units,
       [this, &dao, project_id, m_copy, c_copy, s_copy, rm_copy, p_copy, sens_copy, inputs](
-          const std::atomic<bool>& cancel) -> JobCompletionEvent {
+          const std::atomic<bool>& cancel) mutable -> JobCompletionEvent {
         JobCompletionEvent ev;
         ev.kind = JobKind::SingleSimulation;
         ev.title = "Single Simulation";
+
+        for (auto& sn : m_copy.subnets) {
+          upgrade_stochastic_integrator_if_noisy(sn);
+        }
 
         std::string err;
         auto lowered = m_copy.lower_to_ir(
@@ -833,6 +1028,7 @@ bool JobManager::launch_single_simulation(
             ? m_copy.subject : c_copy.subject;
         const auto& src_tags = !m_copy.user_tags[0].empty() ? m_copy.user_tags : c_copy.user_tags;
 
+        std::string last_store_err;
         for (size_t mi = 0; mi < plan->monitors.size(); ++mi) {
           const auto& cm = plan->monitors[mi];
           TimeSeriesData ts;
@@ -861,13 +1057,25 @@ bool JobManager::launch_single_simulation(
           if (dao.store_timeseries(project_id, ts, op_id, all_inputs, &herr)) {
             ev.created_gids.push_back(ts.gid.str());
             ev.created_types.push_back(ts.type_name());
+          } else if (!herr.empty()) {
+            last_store_err = herr;
           }
         }
         ev.success = !ev.created_gids.empty();
-        ev.message = "Completed " + std::to_string(total_steps) + " steps (" +
-                     std::to_string(ev.created_gids.size()) + " TimeSeries saved).";
+        if (ev.success) {
+          ev.message = "Completed " + std::to_string(total_steps) + " steps (" +
+                       std::to_string(ev.created_gids.size()) + " TimeSeries saved).";
+          if (!last_store_err.empty()) {
+            ev.message += " Warning: " + last_store_err;
+          }
+        } else {
+          ev.message = last_store_err.empty()
+                           ? "Simulation produced no storable TimeSeries."
+                           : ("Failed saving TimeSeries: " + last_store_err);
+        }
         return ev;
-      });
+      },
+      project_id);
 }
 
 bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id,
@@ -903,6 +1111,9 @@ bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id
           throw std::runtime_error("Sweep requires >=1 matched axis and target.");
         }
 
+        for (auto& sn : spec.mosaic.subnets) {
+          upgrade_stochastic_integrator_if_noisy(sn);
+        }
         for (const auto& tgt : spec.axis_targets) {
           if (tgt.target == tvb::ir::OverrideTarget::SubnetNsig ||
               tgt.target == tvb::ir::OverrideTarget::SubnetNoiseScale) {
@@ -1051,11 +1262,13 @@ bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id
         ev.created_types.push_back("DataTypeGroup");
         ev.message = "Completed " + std::to_string(n_points) + "-point SIMD sweep.";
         return ev;
-      });
+      },
+      project_id);
 }
 
 bool JobManager::launch_monte_carlo_bank(dao::ProjectDao& dao, int64_t project_id,
                                          MonteCarloJobSpec spec) {
+  spec.n_sims = std::max<int64_t>(8, spec.n_sims);
   double min_dt = 1.0;
   if (!spec.mosaic.subnets.empty()) {
     min_dt = spec.mosaic.subnets[0].dt;
@@ -1076,6 +1289,9 @@ bool JobManager::launch_monte_carlo_bank(dao::ProjectDao& dao, int64_t project_i
         ev.kind = JobKind::MonteCarloBank;
         ev.title = "SBI Monte Carlo Bank";
 
+        for (auto& sn : spec.mosaic.subnets) {
+          upgrade_stochastic_integrator_if_noisy(sn);
+        }
         for (const auto& tgt : spec.targets) {
           if (tgt.target == tvb::ir::OverrideTarget::SubnetNsig ||
               tgt.target == tvb::ir::OverrideTarget::SubnetNoiseScale) {
@@ -1201,11 +1417,13 @@ bool JobManager::launch_monte_carlo_bank(dao::ProjectDao& dao, int64_t project_i
         ev.message = "Generated SimulationBank (" + std::to_string(bank.n_valid) + "/" +
                      std::to_string(bank.n_sims) + " valid, F=" + std::to_string(bank.feature_dim) + ").";
         return ev;
-      });
+      },
+      project_id);
 }
 
 bool JobManager::launch_cde_training(dao::ProjectDao& dao, int64_t project_id,
                                      TrainPosteriorJobSpec spec) {
+  const int cde_subkind = std::clamp(static_cast<int>(spec.cde_kind), 0, 15);
   const double cde_units = std::max(
       1.0, static_cast<double>(std::max(1, spec.train_cfg.n_epochs)) *
                static_cast<double>(std::max<int64_t>(1, spec.bank.n_valid)) *
@@ -1293,11 +1511,14 @@ bool JobManager::launch_cde_training(dao::ProjectDao& dao, int64_t project_id,
         ev.message = "Trained " + ap.estimator_kind + " posterior (" +
                      std::to_string(ap.tvbn_blob.size() / 1024) + " KB TVBN).";
         return ev;
-      });
+      },
+      project_id, cde_subkind);
 }
 
 bool JobManager::launch_calibration(dao::ProjectDao& dao, int64_t project_id,
                                     CalibrationJobSpec spec) {
+  spec.n_cal = std::max<int64_t>(1, spec.n_cal);
+  spec.n_post_samples = std::max<int64_t>(10, spec.n_post_samples);
   const double cal_units = std::max(
       1.0, static_cast<double>(std::max<int64_t>(1, spec.n_cal)) *
                static_cast<double>(std::max<int64_t>(1, spec.n_post_samples)));
@@ -1414,12 +1635,14 @@ bool JobManager::launch_calibration(dao::ProjectDao& dao, int64_t project_id,
         ev.message = "Calibration done (" + std::to_string(n_cal) + " trials, min KS p=" +
                      std::to_string(rep.min_ks_pvalue) + ").";
         return ev;
-      });
+      },
+      project_id);
 }
 
 bool JobManager::launch_inference(dao::ProjectDao& dao, int64_t project_id,
                                   InferenceJobSpec spec) {
-  const double inf_units = std::max(1.0, static_cast<double>(std::max<int64_t>(1, spec.n_samples)));
+  spec.n_samples = std::max<int64_t>(10, spec.n_samples);
+  const double inf_units = std::max(1.0, static_cast<double>(spec.n_samples));
   const std::string title =
       "Infer (" + std::to_string(spec.n_samples) + " samples) — " + spec.posterior.title;
   return enqueue_task(
@@ -1523,7 +1746,8 @@ bool JobManager::launch_inference(dao::ProjectDao& dao, int64_t project_id,
         ev.created_types.push_back("PosteriorResult");
         ev.message = "Inferred " + std::to_string(N) + " posterior samples & active subspace.";
         return ev;
-      });
+      },
+      project_id);
 }
 
 bool JobManager::launch_download_starter_pack(dao::ProjectDao& dao, int64_t project_id) {
@@ -1548,7 +1772,8 @@ bool JobManager::launch_download_starter_pack(dao::ProjectDao& dao, int64_t proj
         ev.created_types = {"Connectivity", "Surface", "RegionMapping", "SensorsEEG", "ProjectionSurfaceEEG"};
         ev.message = "Starter Pack downloaded & linked cleanly.";
         return ev;
-      });
+      },
+      project_id);
 }
 
 bool JobManager::launch_download_item(dao::ProjectDao& dao, int64_t project_id,
@@ -1570,7 +1795,8 @@ bool JobManager::launch_download_item(dao::ProjectDao& dao, int64_t project_id,
         ev.created_gids = std::move(gids);
         ev.message = "Downloaded & imported " + item.name;
         return ev;
-      });
+      },
+      project_id);
 }
 
 bool JobManager::launch_synthetic_cohort_generation(dao::ProjectDao& dao, int64_t project_id,
@@ -1670,7 +1896,8 @@ bool JobManager::launch_synthetic_cohort_generation(dao::ProjectDao& dao, int64_
         ev.message = "Generated " + std::to_string(count) + "-subject cohort (" +
                      std::to_string(ev.created_gids.size()) + " datatypes).";
         return ev;
-      });
+      },
+      project_id, 1);
 }
 
 bool JobManager::launch_cohort_directory_import(dao::ProjectDao& dao, int64_t project_id,
@@ -1721,7 +1948,8 @@ bool JobManager::launch_cohort_directory_import(dao::ProjectDao& dao, int64_t pr
         ev.message = "Imported " + std::to_string(n_files_ok) + "/" +
                      std::to_string(cands.size()) + " cohort files.";
         return ev;
-      });
+      },
+      project_id, 2);
 }
 
 bool JobManager::launch_cohort_analyzer(dao::ProjectDao& dao, int64_t project_id,
@@ -1749,6 +1977,7 @@ bool JobManager::launch_cohort_analyzer(dao::ProjectDao& dao, int64_t project_id
         MatrixAnalysisData mean_tmpl;
         std::vector<std::string> mean_inputs;
         int mean_count = 0;
+        std::string last_store_err;
 
         for (size_t i = 0; i < unique_gids.size(); ++i) {
           if (cancel.load()) throw JobCancelled();
@@ -1759,8 +1988,8 @@ bool JobManager::launch_cohort_analyzer(dao::ProjectDao& dao, int64_t project_id
 
           MatrixAnalysisData res;
           switch (analyzer_idx) {
-            case 1: res = analyzers::compute_fcd(*ts, fcd_win, fcd_step); break;
-            case 2: res = analyzers::compute_cross_correlation(*ts, max_lag); break;
+            case 1: res = analyzers::compute_fcd(*ts, std::max(2, fcd_win), std::max(1, fcd_step)); break;
+            case 2: res = analyzers::compute_cross_correlation(*ts, std::max(1, max_lag)); break;
             case 3: res = analyzers::compute_fourier_spectrum(*ts); break;
             case 4: res = analyzers::compute_coherence_spectrum(*ts); break;
             case 5: res = analyzers::compute_wavelet_scalogram(*ts); break;
@@ -1790,6 +2019,8 @@ bool JobManager::launch_cohort_analyzer(dao::ProjectDao& dao, int64_t project_id
               mean_inputs.push_back(res.gid.str());
               ++mean_count;
             }
+          } else if (!err.empty()) {
+            last_store_err = err;
           }
           set_status("Analyzed " + std::to_string(i + 1) + "/" + std::to_string(unique_gids.size()),
                      static_cast<double>(i + 1) / static_cast<double>(unique_gids.size()));
@@ -1813,17 +2044,25 @@ bool JobManager::launch_cohort_analyzer(dao::ProjectDao& dao, int64_t project_id
           if (dao.store_matrix_analysis(project_id, grp, mop, mean_inputs, &err)) {
             ev.created_gids.push_back(grp.gid.str());
             ev.created_types.push_back(grp.type_name());
+          } else if (!err.empty()) {
+            last_store_err = err;
           }
         }
 
         if (ev.created_gids.empty()) {
-          throw std::runtime_error("Cohort analyzer produced no valid results.");
+          throw std::runtime_error(last_store_err.empty()
+                                       ? "Cohort analyzer produced no valid results."
+                                       : ("Cohort analyzer failed: " + last_store_err));
         }
         ev.success = true;
         ev.message = "Analyzed " + std::to_string(mean_count) + " cohort TimeSeries" +
                      (mean_count >= 2 ? " + stored COHORT_MEAN." : ".");
+        if (!last_store_err.empty()) {
+          ev.message += " Warning: " + last_store_err;
+        }
         return ev;
-      });
+      },
+      project_id, 3);
 }
 
 bool JobManager::launch_cohort_inference(dao::ProjectDao& dao, int64_t project_id,
@@ -1873,6 +2112,7 @@ bool JobManager::launch_cohort_inference(dao::ProjectDao& dao, int64_t project_i
         }
 
         const int64_t N = std::max<int64_t>(50, n_samples);
+        std::string last_store_err;
         for (size_t si = 0; si < unique_gids.size(); ++si) {
           if (cancel.load()) throw JobCancelled();
           const std::string& ts_gid = unique_gids[si];
@@ -1880,38 +2120,19 @@ bool JobManager::launch_cohort_inference(dao::ProjectDao& dao, int64_t project_i
           auto ts = dao.load_timeseries(ts_gid);
           if (!rec || !ts || ts->shape[0] < 2) continue;
 
-          const int T = static_cast<int>(ts->shape[0]);
-          const int V = std::max(1, static_cast<int>(ts->shape[1]));
-          const int S = std::max(1, static_cast<int>(ts->shape[2]));
-          const int M = std::max(1, static_cast<int>(ts->shape[3]));
-          std::vector<double> transposed(static_cast<size_t>(V * S * M * T), 0.0);
-          for (int t = 0; t < T; ++t) {
-            for (int v = 0; v < V; ++v) {
-              for (int s = 0; s < S; ++s) {
-                for (int m = 0; m < M; ++m) {
-                  const size_t src_i = static_cast<size_t>(((t * V + v) * S + s) * M + m);
-                  const size_t dst_i = static_cast<size_t>(((v * S + s) * M + m) * T + t);
-                  if (src_i < ts->data.size()) transposed[dst_i] = static_cast<double>(ts->data[src_i]);
-                }
-              }
-            }
-          }
-
-          tvb::FeatureParams fp;
-          fp.fs = 1000.0 / std::max(1e-6, ts->sample_period);
-          fp.burn_in_ms = std::min(burn, 0.5 * static_cast<double>(T) * ts->sample_period);
-          fp.spatial_reduction = tvb::SpatialReduction::MeanStd;
+          std::optional<ConnectivityData> subj_c;
+          const ConnectivityData* conn_ptr = nullptr;
           if (!ts->connectivity_gid.is_null()) {
-            if (auto subj_c = dao.load_connectivity(ts->connectivity_gid.str())) {
-              fp.sc_tril = subj_c->tril_weights();
-            }
+            subj_c = dao.load_connectivity(ts->connectivity_gid.str());
+            if (subj_c) conn_ptr = &(*subj_c);
           } else if (fconn_copy && !fconn_copy->weights.empty()) {
-            fp.sc_tril = fconn_copy->tril_weights();
+            conn_ptr = &(*fconn_copy);
           }
 
-          auto batch = tvb::compute_batch_features_nd(transposed.data(), V, S, M, T, fnames, fp);
-          std::vector<double> x_obs;
-          for (const auto& b : batch) x_obs.insert(x_obs.end(), b.data.begin(), b.data.end());
+          std::string ferr;
+          std::vector<double> x_obs =
+              extract_ts_summary_features(*ts, fnames, burn, conn_ptr, &ferr);
+          if (!ferr.empty()) last_store_err = ferr;
           if (static_cast<int>(x_obs.size()) != F) continue;
           for (double& xv : x_obs) {
             if (!std::isfinite(xv)) xv = 0.0;
@@ -1976,21 +2197,31 @@ bool JobManager::launch_cohort_inference(dao::ProjectDao& dao, int64_t project_i
 
           const std::vector<std::string> ins = {p_copy.gid.str(), ts_gid};
           const int64_t op_id = dao.register_operation(project_id, "CohortAmortizedInfer", "4-FINISHED", ins);
-          if (dao.store_posterior_result(project_id, res, op_id, ins, &err)) {
+          std::string serr;
+          if (dao.store_posterior_result(project_id, res, op_id, ins, &serr)) {
             ev.created_gids.push_back(res.gid.str());
             ev.created_types.push_back("PosteriorResult");
+          } else if (!serr.empty()) {
+            last_store_err = serr;
           }
           set_status("Cohort SBI " + std::to_string(si + 1) + "/" + std::to_string(unique_gids.size()),
                      static_cast<double>(si + 1) / static_cast<double>(unique_gids.size()));
         }
 
         if (ev.created_gids.empty()) {
-          throw std::runtime_error("Cohort SBI produced no matching PosteriorResults (check feature dims).");
+          throw std::runtime_error(
+              last_store_err.empty()
+                  ? "Cohort SBI produced no matching PosteriorResults (check feature dims)."
+                  : ("Cohort SBI failed: " + last_store_err));
         }
         ev.success = true;
         ev.message = "Completed amortized SBI for " + std::to_string(ev.created_gids.size()) + " cohort subjects.";
+        if (!last_store_err.empty()) {
+          ev.message += " Warning: " + last_store_err;
+        }
         return ev;
-      });
+      },
+      project_id, 4);
 }
 
 }  // namespace app

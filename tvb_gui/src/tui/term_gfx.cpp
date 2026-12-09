@@ -12,7 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 #include <ftxui/dom/node.hpp>
@@ -62,6 +64,7 @@ inline Rgb sample_rgb(const RgbCanvas& c, int x, int y) {
   x = std::clamp(x, 0, c.width - 1);
   y = std::clamp(y, 0, c.height - 1);
   const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(c.width) + static_cast<size_t>(x)) * 3u;
+  if (idx + 2u >= c.rgb.size()) return {0, 0, 0};
   return {c.rgb[idx + 0], c.rgb[idx + 1], c.rgb[idx + 2]};
 }
 
@@ -124,6 +127,14 @@ class CanvasNode final : public ftxui::Node {
           px.underlined = false;
         }
       }
+      for (int r = eff_rows; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+          auto& px = screen.PixelAt(x0 + c, y0 + r);
+          px.character = " ";
+          px.foreground_color = ftxui::Color::Default;
+          px.background_color = ftxui::Color::Default;
+        }
+      }
       return;
     }
 
@@ -135,14 +146,8 @@ class CanvasNode final : public ftxui::Node {
           px.background_color = ftxui::Color::Default;
         }
       }
-      if (emit_to_stdout_) {
-        const uint32_t img_id = upload_fn_(slot_, canvas_, cols, rows, false, false);
-        char pos_seq[48];
-        std::snprintf(pos_seq, sizeof(pos_seq), "\033[s\033[%d;%dH", y0 + 1, x0 + 1);
-        std::cout << pos_seq
-                  << build_kitty_upload_sequence(img_id, canvas_, cols, rows, false,
-                                                 presenter_ && presenter_->in_tmux())
-                  << "\033[u" << std::flush;
+      if (emit_to_stdout_ && presenter_) {
+        presenter_->queue_direct_draw(slot_, x0, y0, cols, rows, canvas_);
       }
       return;
     }
@@ -229,7 +234,9 @@ GfxMode detect_best_gfx_mode() {
       prog.find("ghostty") != std::string::npos || prog.find("kitty") != std::string::npos) {
     return GfxMode::KittyUnicode;
   }
-  if (std::getenv("KONSOLE_VERSION") != nullptr) {
+  if (std::getenv("KONSOLE_VERSION") != nullptr ||
+      std::getenv("WEZTERM_EXECUTABLE") != nullptr ||
+      prog.find("wezterm") != std::string::npos) {
     return GfxMode::KittyDirect;
   }
   return GfxMode::HalfBlock;
@@ -311,14 +318,22 @@ uint32_t kitty_rowcol_diacritic(int index) {
 std::string build_kitty_upload_sequence(uint32_t img_id, const RgbCanvas& canvas,
                                         int cell_cols, int cell_rows,
                                         bool unicode_placeholder, bool wrap_tmux) {
-  if (canvas.width <= 0 || canvas.height <= 0 || canvas.rgb.empty()) return "";
+  if (canvas.width <= 0 || canvas.height <= 0) return "";
+  const uint64_t expected_u64 =
+      static_cast<uint64_t>(canvas.width) * static_cast<uint64_t>(canvas.height) * 3ULL;
+  if (expected_u64 == 0ULL ||
+      expected_u64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
+      canvas.rgb.size() < static_cast<size_t>(expected_u64)) {
+    return "";
+  }
 
+  const size_t expected_bytes = static_cast<size_t>(expected_u64);
   const uint8_t* payload_ptr = canvas.rgb.data();
-  size_t payload_len = canvas.rgb.size();
+  size_t payload_len = expected_bytes;
   bool compressed = false;
 
   std::vector<uint8_t> zbuf;
-  const mz_ulong src_len = static_cast<mz_ulong>(canvas.rgb.size());
+  const mz_ulong src_len = static_cast<mz_ulong>(expected_bytes);
   mz_ulong dst_len = mz_compressBound(src_len);
   zbuf.resize(static_cast<size_t>(dst_len));
   if (mz_compress2(zbuf.data(), &dst_len, canvas.rgb.data(), src_len, MZ_BEST_SPEED) == MZ_OK &&
@@ -355,45 +370,140 @@ std::string build_kitty_upload_sequence(uint32_t img_id, const RgbCanvas& canvas
 
 std::string build_kitty_delete_sequence(uint32_t img_id, bool wrap_tmux) {
   char hdr[64];
-  std::snprintf(hdr, sizeof(hdr), "a=d,d=i,i=%u,q=2", img_id);
+  std::snprintf(hdr, sizeof(hdr), "a=d,d=I,i=%u,q=2", img_id);
   return wrap_apc(hdr, wrap_tmux);
 }
 
 std::string build_kitty_clear_all_sequence(bool wrap_tmux) {
-  return wrap_apc("a=d,d=a,q=2", wrap_tmux);
+  return wrap_apc("a=d,d=A,q=2", wrap_tmux);
 }
 
 TermGfxPresenter::TermGfxPresenter() {
   in_tmux_ = (std::getenv("TMUX") != nullptr);
 }
 
+void TermGfxPresenter::begin_frame() {
+  frame_rendered_ = true;
+  pending_direct_draws_.clear();
+}
+
+void TermGfxPresenter::queue_direct_draw(int slot, int x0, int y0, int cols, int rows,
+                                         const RgbCanvas& canvas) {
+  for (auto& d : pending_direct_draws_) {
+    if (d.slot == slot) {
+      d.x0 = x0;
+      d.y0 = y0;
+      d.cols = cols;
+      d.rows = rows;
+      d.canvas = canvas;
+      return;
+    }
+  }
+  pending_direct_draws_.push_back({slot, x0, y0, cols, rows, canvas});
+}
+
 uint32_t TermGfxPresenter::ensure_uploaded(int slot, const RgbCanvas& canvas,
                                            int cols, int rows,
                                            bool unicode_placeholder,
                                            bool emit_to_stdout) {
+  if (!emit_to_stdout) {
+    // Never mutate slot cache when stdout emission is suppressed (headless tests / modal open),
+    // leaving the cache dirty until the frame is actually emitted.
+    const auto it = slots_.find(slot);
+    if (it != slots_.end() && it->second.active_id != 0) {
+      return it->second.active_id;
+    }
+    return 256u + static_cast<uint32_t>(std::max(0, slot) * 2 + 1);
+  }
+
   auto& st = slots_[slot];
   const uint64_t h = canvas.content_hash();
   if (st.active_id != 0 && st.last_hash == h && st.last_cols == cols && st.last_rows == rows) {
     return st.active_id;
   }
 
-  st.prev_id = st.active_id;
   st.flip = 1 - st.flip;
   st.active_id = 256u + static_cast<uint32_t>(std::max(0, slot) * 2 + st.flip);
   st.last_hash = h;
   st.last_cols = cols;
   st.last_rows = rows;
 
-  if (emit_to_stdout) {
-    // Double-buffered IDs (256 + slot*2 + flip): upload into the inactive ID
-    // while the previous ID remains live on screen until FTXUI flushes the new
-    // U+10EEEE placeholders, avoiding any black-frame flash.
-    const std::string cmd = build_kitty_upload_sequence(
-        st.active_id, canvas, cols, rows, unicode_placeholder, in_tmux_);
-    std::cout << cmd << std::flush;
+  // Double-buffered IDs (256 + slot*2 + flip): upload into the inactive ID
+  // while the previous ID remains live on screen until FTXUI flushes the new
+  // U+10EEEE placeholders, avoiding any black-frame flash. Omit std::flush so
+  // FTXUI flushes the APC upload and screen diff together cleanly.
+  const std::string cmd = build_kitty_upload_sequence(
+      st.active_id, canvas, cols, rows, unicode_placeholder, in_tmux_);
+  if (!cmd.empty()) {
+    std::cout << cmd;
     has_emitted_kitty_ = true;
   }
   return st.active_id;
+}
+
+void TermGfxPresenter::flush_direct_draws() {
+  if (!frame_rendered_ && pending_direct_draws_.empty()) return;
+  frame_rendered_ = false;
+
+  std::unordered_set<int> active_slots;
+  active_slots.reserve(pending_direct_draws_.size());
+  for (const auto& d : pending_direct_draws_) active_slots.insert(d.slot);
+
+  std::string out;
+
+  // Delete orphaned direct slots that disappeared (workspace/layout change or modal opened).
+  for (auto it = direct_slots_.begin(); it != direct_slots_.end();) {
+    if (active_slots.find(it->first) == active_slots.end()) {
+      if (it->second.active_id != 0) {
+        out += build_kitty_delete_sequence(it->second.active_id, in_tmux_);
+      }
+      it = direct_slots_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  for (const auto& d : pending_direct_draws_) {
+    if (d.cols <= 0 || d.rows <= 0 || d.canvas.width <= 0 || d.canvas.height <= 0) continue;
+    const uint64_t h = d.canvas.content_hash();
+    auto& st = direct_slots_[d.slot];
+    if (st.active_id != 0 &&
+        st.last_hash == h &&
+        st.last_cols == d.cols &&
+        st.last_rows == d.rows &&
+        st.last_x0 == d.x0 &&
+        st.last_y0 == d.y0) {
+      continue;
+    }
+
+    const uint32_t old_id = st.active_id;
+    st.flip = 1 - st.flip;
+    st.active_id = 256u + static_cast<uint32_t>(std::max(0, d.slot) * 2 + st.flip);
+    st.last_hash = h;
+    st.last_cols = d.cols;
+    st.last_rows = d.rows;
+    st.last_x0 = d.x0;
+    st.last_y0 = d.y0;
+
+    const std::string upload = build_kitty_upload_sequence(
+        st.active_id, d.canvas, d.cols, d.rows, false, in_tmux_);
+    if (!upload.empty()) {
+      char pos_seq[48];
+      std::snprintf(pos_seq, sizeof(pos_seq), "\033[s\033[%d;%dH", d.y0 + 1, d.x0 + 1);
+      out += pos_seq;
+      out += upload;
+      if (old_id != 0 && old_id != st.active_id) {
+        out += build_kitty_delete_sequence(old_id, in_tmux_);
+      }
+      out += "\033[u";
+      has_emitted_kitty_ = true;
+    }
+  }
+
+  pending_direct_draws_.clear();
+  if (!out.empty()) {
+    std::cout << out << std::flush;
+  }
 }
 
 ftxui::Element TermGfxPresenter::make_canvas_element(int slot, const RgbCanvas& canvas,
@@ -412,7 +522,10 @@ void TermGfxPresenter::clear_all_kitty_images(bool emit_to_stdout) {
     std::cout << build_kitty_clear_all_sequence(in_tmux_) << std::flush;
   }
   has_emitted_kitty_ = false;
+  frame_rendered_ = false;
   slots_.clear();
+  direct_slots_.clear();
+  pending_direct_draws_.clear();
 }
 
 }  // namespace tui

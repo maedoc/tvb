@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -31,6 +32,12 @@ inline bool is_finite_vec(const std::vector<double>& v) {
 
 inline bool is_finite_vec(const std::vector<float>& v) {
   return std::all_of(v.begin(), v.end(), [](float x) { return std::isfinite(x); });
+}
+
+inline bool checked_mul_size(size_t a, size_t b, size_t& out) {
+  if (a != 0 && b > std::numeric_limits<size_t>::max() / a) return false;
+  out = a * b;
+  return true;
 }
 
 bool parse_bool_strict(const std::string& s) {
@@ -233,8 +240,9 @@ std::vector<float> default_coupling_params(tvb::ir::CouplingKind kind,
 }
 
 bool is_multiple_of(double num, double denom, double tol = 1e-6) {
-  if (denom <= 0.0 || num <= 0.0) return false;
+  if (!std::isfinite(num) || !std::isfinite(denom) || denom <= 0.0 || num <= 0.0) return false;
   const double ratio = num / denom;
+  if (!std::isfinite(ratio)) return false;
   const double rounded = std::round(ratio);
   return rounded >= 1.0 && std::fabs(ratio - rounded) <= tol;
 }
@@ -254,12 +262,13 @@ void ConnectivityData::configure() {
     number_of_regions = static_cast<int64_t>(region_labels.size());
   }
   const size_t n = static_cast<size_t>(std::max<int64_t>(0, number_of_regions));
-  const size_t n2 = n * n;
+  size_t n2 = 0, n3 = 0;
+  if (!checked_mul_size(n, n, n2) || !checked_mul_size(n, 3, n3)) return;
 
   if (weights.size() != n2) weights.resize(n2, 0.0);
   if (tract_lengths.size() != n2) tract_lengths.resize(n2, 10.0);
-  if (centres.size() != n * 3) centres.resize(n * 3, 0.0);
-  if (orientations.size() != n * 3) orientations.resize(n * 3, 0.0);
+  if (centres.size() != n3) centres.resize(n3, 0.0);
+  if (orientations.size() != n3) orientations.resize(n3, 0.0);
   if (areas.size() != n) areas.resize(n, 1.0);
   if (cortical.size() != n) cortical.resize(n, 1);
   if (hemispheres.size() != n) {
@@ -287,7 +296,7 @@ void ConnectivityData::configure() {
   }
   number_of_connections = nnz;
   undirected = sym;
-  if (speed <= 0.0) speed = 3.0;
+  if (!std::isfinite(speed) || speed <= 0.0) speed = 3.0;
   if (title.empty()) {
     title = "Connectivity (" + std::to_string(n) + " regions)";
   }
@@ -299,11 +308,13 @@ bool ConnectivityData::validate(std::string* err) const {
     return false;
   }
   const size_t n = static_cast<size_t>(number_of_regions);
-  if (weights.size() != n * n || tract_lengths.size() != n * n) {
+  size_t n2 = 0;
+  if (!checked_mul_size(n, n, n2) || weights.size() != n2 || tract_lengths.size() != n2) {
     if (err) *err = "Connectivity weights/tract_lengths must match N*N.";
     return false;
   }
-  if (!is_finite_vec(weights) || !is_finite_vec(tract_lengths)) {
+  if (!is_finite_vec(weights) || !is_finite_vec(tract_lengths) ||
+      !is_finite_vec(centres) || !is_finite_vec(orientations) || !is_finite_vec(areas)) {
     if (err) *err = "Connectivity matrices contain non-finite values.";
     return false;
   }
@@ -313,8 +324,8 @@ bool ConnectivityData::validate(std::string* err) const {
       return false;
     }
   }
-  if (speed <= 0.0) {
-    if (err) *err = "Conduction speed must be > 0.";
+  if (!std::isfinite(speed) || speed <= 0.0) {
+    if (err) *err = "Conduction speed must be finite and > 0.";
     return false;
   }
   return true;
@@ -578,6 +589,10 @@ bool SurfaceData::validate(std::string* err) const {
     if (err) *err = "Surface vertices must be non-empty Nx3.";
     return false;
   }
+  if (!is_finite_vec(vertices) || !is_finite_vec(vertex_normals) || !is_finite_vec(triangle_normals)) {
+    if (err) *err = "Surface vertices/normals contain non-finite values.";
+    return false;
+  }
   if (triangles.empty() || triangles.size() % 3 != 0) {
     if (err) *err = "Surface triangles must be non-empty Tx3.";
     return false;
@@ -753,12 +768,15 @@ void SensorsData::configure() {
 }
 
 bool SensorsData::validate(std::string* err) const {
-  if (number_of_sensors <= 0 || locations.size() != static_cast<size_t>(number_of_sensors) * 3) {
+  size_t expected = 0;
+  if (number_of_sensors <= 0 ||
+      !checked_mul_size(static_cast<size_t>(number_of_sensors), 3, expected) ||
+      locations.size() != expected) {
     if (err) *err = "Sensors locations must be non-empty Sx3.";
     return false;
   }
-  if (!is_finite_vec(locations)) {
-    if (err) *err = "Sensors locations contain non-finite coordinates.";
+  if (!is_finite_vec(locations) || !is_finite_vec(orientations)) {
+    if (err) *err = "Sensors locations/orientations contain non-finite coordinates.";
     return false;
   }
   return true;
@@ -789,8 +807,10 @@ std::vector<TraitAttr> SensorsData::traits_schema() {
 }
 
 bool ProjectionMatrixData::validate(std::string* err) const {
+  size_t expected = 0;
   if (n_sensors <= 0 || n_sources <= 0 ||
-      projection_data.size() != static_cast<size_t>(n_sensors * n_sources)) {
+      !checked_mul_size(static_cast<size_t>(n_sensors), static_cast<size_t>(n_sources), expected) ||
+      projection_data.size() != expected) {
     if (err) *err = "ProjectionMatrix shape mismatch.";
     return false;
   }
@@ -829,9 +849,25 @@ bool VolumeMriData::validate(std::string* err) const {
     if (err) *err = "Volume dimensions must be positive.";
     return false;
   }
-  const size_t total = static_cast<size_t>(dim_x) * dim_y * dim_z * dim_t;
-  if (voxels.size() != total) {
+  for (int i = 0; i < 3; ++i) {
+    if (!std::isfinite(origin[static_cast<size_t>(i)]) ||
+        !std::isfinite(voxel_size[static_cast<size_t>(i)]) ||
+        voxel_size[static_cast<size_t>(i)] <= 0.0) {
+      if (err) *err = "Volume origin/voxel_size must be finite and positive.";
+      return false;
+    }
+  }
+  size_t total = 1;
+  if (!checked_mul_size(total, static_cast<size_t>(dim_x), total) ||
+      !checked_mul_size(total, static_cast<size_t>(dim_y), total) ||
+      !checked_mul_size(total, static_cast<size_t>(dim_z), total) ||
+      !checked_mul_size(total, static_cast<size_t>(dim_t), total) ||
+      voxels.size() != total) {
     if (err) *err = "Volume voxel count does not match dimensions.";
+    return false;
+  }
+  if (!is_finite_vec(voxels)) {
+    if (err) *err = "Volume voxels contain non-finite values.";
     return false;
   }
   return true;
@@ -854,6 +890,10 @@ std::vector<TraitAttr> VolumeMriData::traits_schema() {
 bool TractsData::validate(std::string* err) const {
   if (vertices.empty() || vertices.size() % 3 != 0 || tract_start_idx.empty()) {
     if (err) *err = "Tracts must have Nx3 vertices and non-empty tract_start_idx.";
+    return false;
+  }
+  if (!is_finite_vec(vertices)) {
+    if (err) *err = "Tracts vertices contain non-finite coordinates.";
     return false;
   }
   return true;
@@ -907,10 +947,16 @@ void TimeSeriesData::configure() {
     if (shape[i] <= 0) shape[i] = 1;
   }
   if (shape[0] <= 0 && !data.empty()) {
-    const int64_t denom = shape[1] * shape[2] * shape[3];
-    if (denom > 0) shape[0] = static_cast<int64_t>(data.size()) / denom;
+    size_t denom = 1;
+    if (checked_mul_size(denom, static_cast<size_t>(shape[1]), denom) &&
+        checked_mul_size(denom, static_cast<size_t>(shape[2]), denom) &&
+        checked_mul_size(denom, static_cast<size_t>(shape[3]), denom) &&
+        denom > 0) {
+      shape[0] = static_cast<int64_t>(data.size() / denom);
+    }
   }
-  if (sample_period <= 0.0) sample_period = 1.0;
+  if (!std::isfinite(sample_period) || sample_period <= 0.0) sample_period = 1.0;
+  if (!std::isfinite(start_time)) start_time = 0.0;
   if (time.size() != static_cast<size_t>(std::max<int64_t>(0, shape[0]))) {
     time.resize(static_cast<size_t>(std::max<int64_t>(0, shape[0])));
     for (int64_t t = 0; t < shape[0]; ++t) {
@@ -938,13 +984,17 @@ bool TimeSeriesData::validate(std::string* err) const {
     if (err) *err = "TimeSeries shape dimensions must be positive.";
     return false;
   }
-  const size_t expected = static_cast<size_t>(shape[0]) * shape[1] * shape[2] * shape[3];
-  if (data.size() != expected) {
+  size_t expected = 1;
+  if (!checked_mul_size(expected, static_cast<size_t>(shape[0]), expected) ||
+      !checked_mul_size(expected, static_cast<size_t>(shape[1]), expected) ||
+      !checked_mul_size(expected, static_cast<size_t>(shape[2]), expected) ||
+      !checked_mul_size(expected, static_cast<size_t>(shape[3]), expected) ||
+      data.size() != expected) {
     if (err) *err = "TimeSeries data size does not match 4D shape.";
     return false;
   }
-  if (sample_period <= 0.0) {
-    if (err) *err = "TimeSeries sample_period must be positive.";
+  if (!std::isfinite(sample_period) || sample_period <= 0.0 || !std::isfinite(start_time)) {
+    if (err) *err = "TimeSeries sample_period/start_time must be finite and positive.";
     return false;
   }
   return true;
@@ -1003,7 +1053,7 @@ MosaicConfigData MosaicConfigData::make_default_for_connectivity(
     const ConnectivityData& conn, const std::string& model_name) {
   MosaicConfigData m;
   m.connectivity_gid = conn.gid;
-  m.conduction_speed = std::max(0.1, conn.speed);
+  m.conduction_speed = std::isfinite(conn.speed) ? std::max(0.1, conn.speed) : 4.0;
   m.simulation_length_ms = 1000.0;
   m.title = "Mosaic (" + model_name + ")";
 
@@ -1070,19 +1120,31 @@ bool MosaicConfigData::validate(std::string* err) const {
     if (err) *err = "Mosaic has no subnetworks.";
     return false;
   }
-  if (conduction_speed <= 0.0) {
-    if (err) *err = "Conduction speed must be > 0.";
+  if (!std::isfinite(conduction_speed) || conduction_speed <= 0.0) {
+    if (err) *err = "Conduction speed must be finite and > 0.";
     return false;
   }
-  if (simulation_length_ms <= 0.0) {
-    if (err) *err = "Simulation length must be > 0 ms.";
+  if (!std::isfinite(simulation_length_ms) || simulation_length_ms <= 0.0) {
+    if (err) *err = "Simulation length must be finite and > 0 ms.";
     return false;
   }
   double master_dt = 1e9;
   for (const auto& sn : subnets) {
-    if (sn.dt <= 0.0) {
-      if (err) *err = "Subnetwork dt must be > 0.";
+    if (!std::isfinite(sn.dt) || sn.dt <= 0.0) {
+      if (err) *err = "Subnetwork dt must be finite and > 0.";
       return false;
+    }
+    if (!std::isfinite(sn.noise_nsig) || sn.noise_nsig < 0.0 ||
+        !std::isfinite(sn.ntau) || sn.ntau < 0.0 ||
+        !std::isfinite(sn.intra_a) || !std::isfinite(sn.intra_b) || !std::isfinite(sn.intra_scale)) {
+      if (err) *err = "Subnetwork noise/coupling parameters must be finite.";
+      return false;
+    }
+    for (const auto& [k, v] : sn.model_params) {
+      if (!std::isfinite(v)) {
+        if (err) *err = "Subnetwork model parameter '" + k + "' is non-finite.";
+        return false;
+      }
     }
     if (!find_model_catalog_entry(sn.model_name)) {
       if (err) *err = "Unknown neural mass model: " + sn.model_name;
@@ -1104,14 +1166,23 @@ bool MosaicConfigData::validate(std::string* err) const {
       if (err) *err = "Inter-projection references invalid subnetwork index.";
       return false;
     }
+    if (!std::isfinite(proj.coupling_a) || !std::isfinite(proj.coupling_b) || !std::isfinite(proj.scale)) {
+      if (err) *err = "Inter-projection coupling parameters must be finite.";
+      return false;
+    }
   }
   for (const auto& m : monitors) {
-    if (m.period <= 0.0) {
-      if (err) *err = "Monitor period must be > 0.";
+    if (!std::isfinite(m.period) || m.period <= 0.0 ||
+        !std::isfinite(m.bw_drive_baseline) || !std::isfinite(m.bw_drive_scale)) {
+      if (err) *err = "Monitor parameters must be finite and period > 0.";
+      return false;
+    }
+    if (m.is_local && (m.subnet_idx < 0 || m.subnet_idx >= static_cast<int>(subnets.size()))) {
+      if (err) *err = "Local monitor references invalid subnetwork index.";
       return false;
     }
     const double base_dt = m.is_local
-        ? subnets[static_cast<size_t>(std::clamp(m.subnet_idx, 0, static_cast<int>(subnets.size()) - 1))].dt
+        ? subnets[static_cast<size_t>(m.subnet_idx)].dt
         : master_dt;
     if (m.kind != tvb::ir::MonitorKind::Raw && !is_multiple_of(m.period, base_dt)) {
       if (err) *err = "Monitor period (" + std::to_string(m.period) +
@@ -1283,6 +1354,8 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
     const ProjectionMatrixData* proj,
     const SensorsData* sensors,
     std::string* err) const {
+  if (!conn.validate(err)) return std::nullopt;
+  if (proj && !proj->validate(err)) return std::nullopt;
   if (!validate(err)) return std::nullopt;
   if (!validate_partition(conn.number_of_regions, err)) return std::nullopt;
 
@@ -1513,15 +1586,45 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
             for (size_t k = 0; k < proj->projection_data.size(); ++k) {
               ms.gain[k] = static_cast<float>(proj->projection_data[k]);
             }
+          } else if (mc.is_local && static_cast<size_t>(proj->n_sources) == n_regions) {
+            // Slice global regional leadfield columns belonging to this local subnetwork
+            const auto& local_nodes = subnets[static_cast<size_t>(ms.subnet_idx)].node_indices;
+            for (size_t s_row = 0; s_row < static_cast<size_t>(proj->n_sensors); ++s_row) {
+              for (size_t col = 0; col < local_nodes.size(); ++col) {
+                const int32_t g = local_nodes[col];
+                if (g >= 0 && static_cast<size_t>(g) < n_regions) {
+                  ms.gain[s_row * expected_cols + col] = static_cast<float>(
+                      proj->projection_data[s_row * n_regions + static_cast<size_t>(g)]);
+                }
+              }
+            }
           } else if (rm && static_cast<size_t>(proj->n_sources) == rm->array_data.size()) {
+            // Map global region index r -> monitor column index (local subnet index when mc.is_local)
+            std::vector<int64_t> global_to_col(n_regions, -1);
+            if (mc.is_local) {
+              const auto& local_nodes = subnets[static_cast<size_t>(ms.subnet_idx)].node_indices;
+              for (size_t local_idx = 0; local_idx < local_nodes.size(); ++local_idx) {
+                const int32_t g = local_nodes[local_idx];
+                if (g >= 0 && static_cast<size_t>(g) < n_regions) {
+                  global_to_col[static_cast<size_t>(g)] = static_cast<int64_t>(local_idx);
+                }
+              }
+            } else {
+              for (size_t g = 0; g < n_regions; ++g) {
+                global_to_col[g] = static_cast<int64_t>(g);
+              }
+            }
             // Pool surface vertices to cortical regions via RegionMapping
             for (size_t s_row = 0; s_row < static_cast<size_t>(proj->n_sensors); ++s_row) {
               for (size_t v = 0; v < rm->array_data.size(); ++v) {
                 const int64_t r = rm->array_data[v];
-                if (r >= 0 && static_cast<size_t>(r) < expected_cols) {
-                  ms.gain[s_row * expected_cols + static_cast<size_t>(r)] +=
-                      static_cast<float>(
-                          proj->projection_data[s_row * static_cast<size_t>(proj->n_sources) + v]);
+                if (r >= 0 && static_cast<size_t>(r) < n_regions) {
+                  const int64_t col = global_to_col[static_cast<size_t>(r)];
+                  if (col >= 0 && static_cast<size_t>(col) < expected_cols) {
+                    ms.gain[s_row * expected_cols + static_cast<size_t>(col)] +=
+                        static_cast<float>(
+                            proj->projection_data[s_row * static_cast<size_t>(proj->n_sources) + v]);
+                  }
                 }
               }
             }
@@ -1630,91 +1733,100 @@ MosaicConfigData MosaicConfigData::from_json_spec(const std::string& json_str) {
   json j = json::parse(json_str, nullptr, false);
   if (j.is_discarded() || !j.is_object()) return m;
 
-  if (j.contains("title") && j["title"].is_string()) m.title = j["title"].get<std::string>();
-  if (j.contains("gid") && j["gid"].is_string())
-    m.gid = Uuid::from_string(j["gid"].get<std::string>());
-  if (j.contains("connectivity_gid") && j["connectivity_gid"].is_string())
-    m.connectivity_gid = Uuid::from_string(j["connectivity_gid"].get<std::string>());
-  if (j.contains("surface_gid") && j["surface_gid"].is_string())
-    m.surface_gid = Uuid::from_string(j["surface_gid"].get<std::string>());
-  if (j.contains("region_mapping_gid") && j["region_mapping_gid"].is_string())
-    m.region_mapping_gid = Uuid::from_string(j["region_mapping_gid"].get<std::string>());
-  if (j.contains("conduction_speed")) m.conduction_speed = j.value("conduction_speed", 4.0);
-  if (j.contains("simulation_length_ms"))
-    m.simulation_length_ms = j.value("simulation_length_ms", 1000.0);
-  if (j.contains("seed")) m.seed = j.value("seed", uint64_t{42});
-  if (j.value("rng_kind", "Philox4x32") == "MT19937")
-    m.rng_kind = tvb::ir::RngKind::NumPyMT19937;
-  if (j.value("coupling_schedule", "OncePerStep") == "PerStage")
-    m.coupling_schedule = tvb::ir::CouplingStageMode::PerStage;
+  try {
+    if (j.contains("title") && j["title"].is_string()) m.title = j["title"].get<std::string>();
+    if (j.contains("gid") && j["gid"].is_string())
+      m.gid = Uuid::from_string(j["gid"].get<std::string>());
+    if (j.contains("connectivity_gid") && j["connectivity_gid"].is_string())
+      m.connectivity_gid = Uuid::from_string(j["connectivity_gid"].get<std::string>());
+    if (j.contains("surface_gid") && j["surface_gid"].is_string())
+      m.surface_gid = Uuid::from_string(j["surface_gid"].get<std::string>());
+    if (j.contains("region_mapping_gid") && j["region_mapping_gid"].is_string())
+      m.region_mapping_gid = Uuid::from_string(j["region_mapping_gid"].get<std::string>());
+    if (j.contains("conduction_speed") && j["conduction_speed"].is_number())
+      m.conduction_speed = j["conduction_speed"].get<double>();
+    if (j.contains("simulation_length_ms") && j["simulation_length_ms"].is_number())
+      m.simulation_length_ms = j["simulation_length_ms"].get<double>();
+    if (j.contains("seed") && j["seed"].is_number_unsigned())
+      m.seed = j["seed"].get<uint64_t>();
+    if (j.contains("rng_kind") && j["rng_kind"].is_string() && j["rng_kind"].get<std::string>() == "MT19937")
+      m.rng_kind = tvb::ir::RngKind::NumPyMT19937;
+    if (j.contains("coupling_schedule") && j["coupling_schedule"].is_string() &&
+        j["coupling_schedule"].get<std::string>() == "PerStage")
+      m.coupling_schedule = tvb::ir::CouplingStageMode::PerStage;
 
-  if (j.contains("subnets") && j["subnets"].is_array()) {
-    for (const auto& js : j["subnets"]) {
-      SubnetworkConfig sn;
-      sn.name = js.value("name", "Subnetwork");
-      if (js.contains("node_indices") && js["node_indices"].is_array())
-        sn.node_indices = js["node_indices"].get<std::vector<int32_t>>();
-      sn.is_surface = js.value("is_surface", false);
-      sn.model_name = js.value("model_name", "Generic2dOscillator");
-      if (js.contains("model_params") && js["model_params"].is_object()) {
-        for (auto it = js["model_params"].begin(); it != js["model_params"].end(); ++it) {
-          if (it.value().is_number()) sn.model_params[it.key()] = it.value().get<double>();
+    if (j.contains("subnets") && j["subnets"].is_array()) {
+      for (const auto& js : j["subnets"]) {
+        if (!js.is_object()) continue;
+        SubnetworkConfig sn;
+        sn.name = js.value("name", "Subnetwork");
+        if (js.contains("node_indices") && js["node_indices"].is_array())
+          sn.node_indices = js["node_indices"].get<std::vector<int32_t>>();
+        sn.is_surface = js.value("is_surface", false);
+        sn.model_name = js.value("model_name", "Generic2dOscillator");
+        if (js.contains("model_params") && js["model_params"].is_object()) {
+          for (auto it = js["model_params"].begin(); it != js["model_params"].end(); ++it) {
+            if (it.value().is_number()) sn.model_params[it.key()] = it.value().get<double>();
+          }
         }
+        sn.integrator = string_to_integrator(js.value("integrator", "Heun"));
+        sn.dt = js.value("dt", 0.5);
+        sn.noise_nsig = js.value("noise_nsig", 0.0);
+        sn.ntau = js.value("ntau", 0.0);
+        sn.intra_coupling_kind = string_to_coupling(js.value("intra_coupling_kind", "Linear"));
+        sn.intra_a = js.value("intra_a", 0.15);
+        sn.intra_b = js.value("intra_b", 0.0);
+        sn.intra_scale = js.value("intra_scale", 1.0);
+        sn.stim_enabled = js.value("stim_enabled", false);
+        sn.stim_eq_kind = string_to_eq(js.value("stim_eq_kind", "PulseTrain"));
+        sn.stim_amp = js.value("stim_amp", 0.0);
+        sn.stim_onset = js.value("stim_onset", 100.0);
+        sn.stim_duration = js.value("stim_duration", 20.0);
+        sn.stim_period = js.value("stim_period", 200.0);
+        sn.stim_freq = js.value("stim_freq", 0.01);
+        if (js.contains("stim_local_nodes") && js["stim_local_nodes"].is_array())
+          sn.stim_local_nodes = js["stim_local_nodes"].get<std::vector<int32_t>>();
+        m.subnets.push_back(std::move(sn));
       }
-      sn.integrator = string_to_integrator(js.value("integrator", "Heun"));
-      sn.dt = js.value("dt", 0.5);
-      sn.noise_nsig = js.value("noise_nsig", 0.0);
-      sn.ntau = js.value("ntau", 0.0);
-      sn.intra_coupling_kind = string_to_coupling(js.value("intra_coupling_kind", "Linear"));
-      sn.intra_a = js.value("intra_a", 0.15);
-      sn.intra_b = js.value("intra_b", 0.0);
-      sn.intra_scale = js.value("intra_scale", 1.0);
-      sn.stim_enabled = js.value("stim_enabled", false);
-      sn.stim_eq_kind = string_to_eq(js.value("stim_eq_kind", "PulseTrain"));
-      sn.stim_amp = js.value("stim_amp", 0.0);
-      sn.stim_onset = js.value("stim_onset", 100.0);
-      sn.stim_duration = js.value("stim_duration", 20.0);
-      sn.stim_period = js.value("stim_period", 200.0);
-      sn.stim_freq = js.value("stim_freq", 0.01);
-      if (js.contains("stim_local_nodes") && js["stim_local_nodes"].is_array())
-        sn.stim_local_nodes = js["stim_local_nodes"].get<std::vector<int32_t>>();
-      m.subnets.push_back(std::move(sn));
     }
-  }
 
-  if (j.contains("inter_projections") && j["inter_projections"].is_array()) {
-    for (const auto& jp : j["inter_projections"]) {
-      InterProjectionConfig ip;
-      ip.name = jp.value("name", "inter");
-      ip.src_subnet = jp.value("src_subnet", 0);
-      ip.tgt_subnet = jp.value("tgt_subnet", 0);
-      ip.src_cvar = jp.value("src_cvar", 0);
-      ip.tgt_cvar = jp.value("tgt_cvar", 0);
-      ip.coupling_kind = string_to_coupling(jp.value("coupling_kind", "Linear"));
-      ip.coupling_a = jp.value("coupling_a", 0.15);
-      ip.coupling_b = jp.value("coupling_b", 0.0);
-      ip.scale = jp.value("scale", 1.0);
-      m.inter_projections.push_back(std::move(ip));
+    if (j.contains("inter_projections") && j["inter_projections"].is_array()) {
+      for (const auto& jp : j["inter_projections"]) {
+        if (!jp.is_object()) continue;
+        InterProjectionConfig ip;
+        ip.name = jp.value("name", "inter");
+        ip.src_subnet = jp.value("src_subnet", 0);
+        ip.tgt_subnet = jp.value("tgt_subnet", 0);
+        ip.src_cvar = jp.value("src_cvar", 0);
+        ip.tgt_cvar = jp.value("tgt_cvar", 0);
+        ip.coupling_kind = string_to_coupling(jp.value("coupling_kind", "Linear"));
+        ip.coupling_a = jp.value("coupling_a", 0.15);
+        ip.coupling_b = jp.value("coupling_b", 0.0);
+        ip.scale = jp.value("scale", 1.0);
+        m.inter_projections.push_back(std::move(ip));
+      }
     }
-  }
 
-  if (j.contains("monitors") && j["monitors"].is_array()) {
-    for (const auto& jm : j["monitors"]) {
-      MonitorConfig mc;
-      mc.kind = string_to_monitor(jm.value("kind", "TemporalAverage"));
-      mc.period = jm.value("period", 10.0);
-      if (jm.contains("voi_indices") && jm["voi_indices"].is_array())
-        mc.voi_indices = jm["voi_indices"].get<std::vector<int>>();
-      if (jm.contains("projection_gid") && jm["projection_gid"].is_string())
-        mc.projection_gid = Uuid::from_string(jm["projection_gid"].get<std::string>());
-      if (jm.contains("sensors_gid") && jm["sensors_gid"].is_string())
-        mc.sensors_gid = Uuid::from_string(jm["sensors_gid"].get<std::string>());
-      mc.is_local = jm.value("is_local", false);
-      mc.subnet_idx = jm.value("subnet_idx", 0);
-      mc.bw_drive_baseline = jm.value("bw_drive_baseline", 0.0);
-      mc.bw_drive_scale = jm.value("bw_drive_scale", 0.5);
-      m.monitors.push_back(std::move(mc));
+    if (j.contains("monitors") && j["monitors"].is_array()) {
+      for (const auto& jm : j["monitors"]) {
+        if (!jm.is_object()) continue;
+        MonitorConfig mc;
+        mc.kind = string_to_monitor(jm.value("kind", "TemporalAverage"));
+        mc.period = jm.value("period", 10.0);
+        if (jm.contains("voi_indices") && jm["voi_indices"].is_array())
+          mc.voi_indices = jm["voi_indices"].get<std::vector<int>>();
+        if (jm.contains("projection_gid") && jm["projection_gid"].is_string())
+          mc.projection_gid = Uuid::from_string(jm["projection_gid"].get<std::string>());
+        if (jm.contains("sensors_gid") && jm["sensors_gid"].is_string())
+          mc.sensors_gid = Uuid::from_string(jm["sensors_gid"].get<std::string>());
+        mc.is_local = jm.value("is_local", false);
+        mc.subnet_idx = jm.value("subnet_idx", 0);
+        mc.bw_drive_baseline = jm.value("bw_drive_baseline", 0.0);
+        mc.bw_drive_scale = jm.value("bw_drive_scale", 0.5);
+        m.monitors.push_back(std::move(mc));
+      }
     }
+  } catch (const json::exception&) {
   }
   return m;
 }
@@ -1728,8 +1840,10 @@ bool SimulationBankData::validate(std::string* err) const {
     if (err) *err = "SimulationBank dimensions must be positive.";
     return false;
   }
-  if (theta.size() != static_cast<size_t>(n_valid * param_dim) ||
-      features.size() != static_cast<size_t>(n_valid * feature_dim)) {
+  size_t expected_theta = 0, expected_feat = 0;
+  if (!checked_mul_size(static_cast<size_t>(n_valid), static_cast<size_t>(param_dim), expected_theta) ||
+      !checked_mul_size(static_cast<size_t>(n_valid), static_cast<size_t>(feature_dim), expected_feat) ||
+      theta.size() != expected_theta || features.size() != expected_feat) {
     if (err) *err = "SimulationBank theta/features size mismatch.";
     return false;
   }
@@ -1836,7 +1950,9 @@ bool PosteriorCalibrationData::validate(std::string* err) const {
     if (err) *err = "PosteriorCalibrationReport dimensions must be positive.";
     return false;
   }
-  if (sbc_ranks.size() != static_cast<size_t>(n_calibration * param_dim)) {
+  size_t expected = 0;
+  if (!checked_mul_size(static_cast<size_t>(n_calibration), static_cast<size_t>(param_dim), expected) ||
+      sbc_ranks.size() != expected) {
     if (err) *err = "SBC ranks size mismatch.";
     return false;
   }
@@ -1871,7 +1987,9 @@ bool PosteriorResultData::validate(std::string* err) const {
     if (err) *err = "PosteriorResult dimensions must be positive.";
     return false;
   }
-  if (samples.size() != static_cast<size_t>(n_samples * param_dim)) {
+  size_t expected = 0;
+  if (!checked_mul_size(static_cast<size_t>(n_samples), static_cast<size_t>(param_dim), expected) ||
+      samples.size() != expected) {
     if (err) *err = "PosteriorResult samples size mismatch.";
     return false;
   }
@@ -1939,15 +2057,18 @@ bool MatrixAnalysisData::validate(std::string* err) const {
     if (err) *err = "MatrixAnalysis data or shape is empty.";
     return false;
   }
-  int64_t expected = 1;
+  size_t expected = 1;
   for (int64_t d : shape) {
     if (d <= 0) {
       if (err) *err = "MatrixAnalysis shape dimensions must be positive.";
       return false;
     }
-    expected *= d;
+    if (!checked_mul_size(expected, static_cast<size_t>(d), expected)) {
+      if (err) *err = "MatrixAnalysis shape product overflow.";
+      return false;
+    }
   }
-  if (static_cast<int64_t>(array_data.size()) != expected) {
+  if (array_data.size() != expected) {
     if (err) *err = "MatrixAnalysis data length does not match shape product.";
     return false;
   }
@@ -1973,7 +2094,9 @@ bool PseSweepGroupData::validate(std::string* err) const {
     if (err) *err = "PSE SweepGroup requires non-empty axes, points, and metrics.";
     return false;
   }
-  if (metric_values.size() != static_cast<size_t>(n_points) * metric_names.size()) {
+  size_t expected = 0;
+  if (!checked_mul_size(static_cast<size_t>(n_points), metric_names.size(), expected) ||
+      metric_values.size() != expected) {
     if (err) *err = "PSE metric_values size mismatch.";
     return false;
   }

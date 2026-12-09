@@ -10,9 +10,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #if defined(__APPLE__)
+#include <cerrno>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -37,33 +40,86 @@ ImVec4 severity_color(app::NoticeSeverity sev, const RetroPalette& pal) {
   }
 }
 
-std::string sanitize_applescript_str(const std::string& in) {
+#if defined(__APPLE__)
+std::mutex& notif_pid_mutex() {
+  static std::mutex m;
+  return m;
+}
+
+std::vector<pid_t>& notif_pids() {
+  static std::vector<pid_t> pids;
+  return pids;
+}
+
+std::string sanitize_notification_str(const std::string& in) {
   std::string out;
-  out.reserve(in.size());
-  for (char c : in) {
-    if (c == '"' || c == '\\') out.push_back(' ');
-    else if (c == '\n' || c == '\r' || c == '\t') out.push_back(' ');
-    else if (static_cast<unsigned char>(c) >= 32) out.push_back(c);
+  out.reserve(std::min<size_t>(in.size(), 180));
+  size_t i = 0;
+  while (i < in.size()) {
+    const unsigned char c = static_cast<unsigned char>(in[i]);
+    if (c < 0x80) {
+      if (out.size() + 1 > 180) break;
+      if (c == '\n' || c == '\r' || c == '\t') out.push_back(' ');
+      else if (c >= 32 && c != 0x7F) out.push_back(static_cast<char>(c));
+      ++i;
+    } else {
+      size_t seq_len = 1;
+      if ((c & 0xE0) == 0xC0) seq_len = 2;
+      else if ((c & 0xF0) == 0xE0) seq_len = 3;
+      else if ((c & 0xF8) == 0xF0) seq_len = 4;
+      else { ++i; continue; }
+      if (i + seq_len > in.size()) break;
+      bool valid = true;
+      for (size_t k = 1; k < seq_len; ++k) {
+        if ((static_cast<unsigned char>(in[i + k]) & 0xC0) != 0x80) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid) { ++i; continue; }
+      if (out.size() + seq_len > 180) break;
+      out.append(in, i, seq_len);
+      i += seq_len;
+    }
   }
-  if (out.size() > 180) out.resize(180);
   return out;
 }
+#endif
 
 }  // namespace
 
+void reap_desktop_notifications() {
+#if defined(__APPLE__)
+  std::lock_guard<std::mutex> lk(notif_pid_mutex());
+  auto& pids = notif_pids();
+  for (auto it = pids.begin(); it != pids.end();) {
+    const pid_t r = waitpid(*it, nullptr, WNOHANG);
+    if (r > 0 || (r < 0 && errno == ECHILD)) {
+      it = pids.erase(it);
+    } else {
+      ++it;
+    }
+  }
+#endif
+}
+
 void send_desktop_notification(const std::string& title, const std::string& body) {
 #if defined(__APPLE__)
-  const std::string safe_title = sanitize_applescript_str(title);
-  const std::string safe_body = sanitize_applescript_str(body);
-  const std::string script =
-      "display notification \"" + safe_body + "\" with title \"TVB Studio\" subtitle \"" +
-      safe_title + "\"";
-  const char* argv[] = {"/usr/bin/osascript", "-e", script.c_str(), nullptr};
-  // Reap any previously finished notification subprocesses without blocking.
-  while (waitpid(-1, nullptr, WNOHANG) > 0) {}
+  reap_desktop_notifications();
+  static constexpr const char* kScript =
+      "on run argv\n"
+      "  display notification (item 1 of argv) with title \"TVB Studio\" subtitle (item 2 of argv)\n"
+      "end run";
+  const std::string safe_title = sanitize_notification_str(title);
+  const std::string safe_body = sanitize_notification_str(body);
+  const char* argv[] = {"/usr/bin/osascript", "-e", kScript, "--",
+                        safe_body.c_str(), safe_title.c_str(), nullptr};
   pid_t pid = 0;
-  (void)posix_spawn(&pid, "/usr/bin/osascript", nullptr, nullptr,
-                    const_cast<char* const*>(argv), environ);
+  if (posix_spawn(&pid, "/usr/bin/osascript", nullptr, nullptr,
+                  const_cast<char* const*>(argv), environ) == 0 && pid > 0) {
+    std::lock_guard<std::mutex> lk(notif_pid_mutex());
+    notif_pids().push_back(pid);
+  }
 #else
   (void)title;
   (void)body;
@@ -109,10 +165,20 @@ void render_queue_window(app::AppContext& ctx, bool* p_open) {
   }
 
   // Controls row
-  ImGui::Checkbox("Desktop Alerts", &ctx.desktop_notifications_enabled);
+#if defined(__APPLE__)
+  ImGui::Checkbox("Desktop Alerts (macOS)", &ctx.desktop_notifications_enabled);
   if (ImGui::IsItemHovered()) {
-    ImGui::SetTooltip("Send OS desktop notifications on queue milestones & completion");
+    ImGui::SetTooltip("Send macOS Notification Center alerts on queue milestones & completion");
   }
+#else
+  ImGui::BeginDisabled(true);
+  bool desktop_unsupported = false;
+  ImGui::Checkbox("Desktop Alerts (macOS only)", &desktop_unsupported);
+  ImGui::EndDisabled();
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+    ImGui::SetTooltip("OS desktop alerts are currently supported on macOS");
+  }
+#endif
   ImGui::SameLine();
   if (!snap.queued.empty()) {
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.warn.x, pal.warn.y, pal.warn.z, 0.28f));
@@ -238,6 +304,7 @@ void render_queue_window(app::AppContext& ctx, bool* p_open) {
 }
 
 void render_toast_notifications(app::AppContext& ctx) {
+  reap_desktop_notifications();
   const auto now = std::chrono::steady_clock::now();
   // Prune expired toast banners
   ctx.toast_banners.erase(
@@ -254,6 +321,7 @@ void render_toast_notifications(app::AppContext& ctx) {
   ImGuiViewport* vp = ImGui::GetMainViewport();
   const float pad = 12.0f;
   const float toast_w = 360.0f;
+  const float wrap_w = toast_w - 20.0f;
   float cur_y = vp->WorkPos.y + vp->WorkSize.y - 34.0f;
 
   // Show up to 4 most recent banners stacked upward from bottom-right
@@ -265,7 +333,9 @@ void render_toast_notifications(app::AppContext& ctx) {
     const float alpha = (rem < 0.75) ? static_cast<float>(rem / 0.75) : 0.94f;
     const ImVec4 col = severity_color(b.severity, pal);
 
-    const float est_h = 54.0f;
+    const ImVec2 title_sz = ImGui::CalcTextSize(b.title.c_str(), nullptr, false, wrap_w);
+    const ImVec2 body_sz = ImGui::CalcTextSize(b.body.c_str(), nullptr, false, wrap_w);
+    const float est_h = std::max(54.0f, title_sz.y + body_sz.y + ImGui::GetStyle().ItemSpacing.y + 18.0f);
     cur_y -= est_h + 6.0f;
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - toast_w - pad, cur_y),
                             ImGuiCond_Always);
@@ -283,8 +353,8 @@ void render_toast_notifications(app::AppContext& ctx) {
                          ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
                          ImGuiWindowFlags_AlwaysAutoResize)) {
+      ImGui::PushTextWrapPos(wrap_w);
       ImGui::TextColored(ImVec4(col.x, col.y, col.z, alpha), "%s", b.title.c_str());
-      ImGui::PushTextWrapPos(toast_w - 20.0f);
       ImGui::TextColored(ImVec4(pal.text.x, pal.text.y, pal.text.z, alpha), "%s", b.body.c_str());
       ImGui::PopTextWrapPos();
     }

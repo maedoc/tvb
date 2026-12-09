@@ -70,11 +70,18 @@ struct TestRegistrar {
     }                                                                          \
   } while (0)
 
+std::vector<fs::path>& temp_dirs_to_cleanup() {
+  static std::vector<fs::path> dirs;
+  return dirs;
+}
+
 fs::path fresh_temp_dir(const std::string& tag) {
-  fs::path p = fs::temp_directory_path() / ("tvb_gui_test_" + tag);
+  const std::string uniq = tvb_gui::Uuid::generate().str().substr(0, 8);
+  fs::path p = fs::temp_directory_path() / ("tvb_gui_test_" + tag + "_" + uniq);
   std::error_code ec;
   fs::remove_all(p, ec);
   fs::create_directories(p, ec);
+  temp_dirs_to_cleanup().push_back(p);
   return p;
 }
 
@@ -803,6 +810,8 @@ TVB_TEST(importers_zip_csv_obj_npy_nifti_and_downloader) {
   {
     const fs::path nii = tmp / "vol.nii";
     std::vector<uint8_t> hdr(352, 0);
+    int32_t sizeof_hdr = 348;
+    std::memcpy(hdr.data(), &sizeof_hdr, 4);
     int16_t dims[8] = {3, 4, 4, 4, 1, 1, 1, 1};
     std::memcpy(hdr.data() + 40, dims, sizeof(dims));
     int16_t dtype = 16;  // float32
@@ -813,9 +822,12 @@ TVB_TEST(importers_zip_csv_obj_npy_nifti_and_downloader) {
     std::memcpy(hdr.data() + 108, &vox_off, 4);
     std::vector<float> vox(64, 1.5f);
     FILE* f = std::fopen(nii.c_str(), "wb");
-    std::fwrite(hdr.data(), 1, hdr.size(), f);
-    std::fwrite(vox.data(), sizeof(float), vox.size(), f);
-    std::fclose(f);
+    CHECK(f != nullptr);
+    if (f) {
+      std::fwrite(hdr.data(), 1, hdr.size(), f);
+      std::fwrite(vox.data(), sizeof(float), vox.size(), f);
+      std::fclose(f);
+    }
     auto r = tvb_gui::io::import_file_auto(dao, proj.id, nii.string());
     CHECK(r.ok);
     auto v = dao.load_volume(r.imported_gids[0]);
@@ -1354,12 +1366,192 @@ TVB_TEST(job_manager_fifo_queue_reorder_cancel_eta_and_notices) {
   CHECK(jm.queued_count() == 0u);
 }
 
+TVB_TEST(hardening_security_bounds_analyzers_and_project_jobs) {
+  const fs::path tmp = fresh_temp_dir("hardening");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+
+  // 1. B1 & B2: Downloader rejects non-HTTPS & shell-injection URLs cleanly without crashing
+  {
+    const fs::path out = tmp / "bad.bin";
+    auto r1 = tvb_gui::io::download_url_to_file("http://example.com/a", out.string());
+    CHECK(!r1.ok);
+    auto r2 = tvb_gui::io::download_url_to_file("https://example.com/a$(id)\";echo hi", out.string());
+    CHECK(!r2.ok);
+    tvb_gui::io::CatalogDataset bad_item;
+    bad_item.id = "bad";
+    bad_item.filename = "../escape.zip";
+    bad_item.url = "https://example.com/escape.zip";
+    std::string derr;
+    bool r3 = tvb_gui::io::download_and_import_dataset(dao, proj.id, bad_item, nullptr, nullptr, &derr);
+    CHECK(!r3);
+  }
+
+  // 2. B4: H5 writer rejects under-sized vectors and does not leave a corrupt .h5 behind
+  {
+    tvb_gui::ConnectivityData bad_conn;
+    bad_conn.number_of_regions = 4;
+    bad_conn.weights = {1.0, 2.0};  // under-sized (expected 16)
+    bad_conn.tract_lengths.assign(16, 10.0);
+    bad_conn.region_labels = {"a", "b", "c", "d"};
+    bad_conn.centres.assign(12, 0.0);
+    const fs::path bad_h5 = tmp / "bad_conn.h5";
+    std::string herr;
+    CHECK(!tvb_gui::dao::write_connectivity_h5(bad_h5.string(), bad_conn, &herr));
+    CHECK(!fs::exists(bad_h5));
+  }
+
+  // 3. B5 & I3: Importers reject invalid NIfTI sizeof_hdr, jagged CSV, bad sensor header without throwing; accept negative OBJ indices
+  {
+    const fs::path bad_nii = tmp / "bad_hdr.nii";
+    std::vector<uint8_t> zeros(352 + 64 * 4, 0);
+    if (FILE* f = std::fopen(bad_nii.c_str(), "wb")) {
+      std::fwrite(zeros.data(), 1, zeros.size(), f);
+      std::fclose(f);
+    }
+    CHECK(!tvb_gui::io::import_file_auto(dao, proj.id, bad_nii.string()).ok);
+
+    const fs::path jag_csv = tmp / "jagged.csv";
+    if (FILE* f = std::fopen(jag_csv.c_str(), "wb")) {
+      std::fputs("1,2,3\n4,5\n", f);
+      std::fclose(f);
+    }
+    CHECK(!tvb_gui::io::import_file_auto(dao, proj.id, jag_csv.string()).ok);
+
+    const fs::path sens_hdr = tmp / "sens_hdr.txt";
+    if (FILE* f = std::fopen(sens_hdr.c_str(), "wb")) {
+      std::fputs("label x y z\nE1 1.0 2.0 3.0\nE2 4.0 5.0 6.0\n", f);
+      std::fclose(f);
+    }
+    auto sr = tvb_gui::io::import_sensors_txt(dao, proj.id, sens_hdr.string(), "EEG");
+    CHECK(sr.ok);
+
+    const fs::path neg_obj = tmp / "neg_idx.obj";
+    if (FILE* f = std::fopen(neg_obj.c_str(), "wb")) {
+      std::fputs("v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\n", f);
+      std::fclose(f);
+    }
+    auto or_res = tvb_gui::io::import_obj_surface(dao, proj.id, neg_obj.string());
+    CHECK(or_res.ok);
+    auto surf = dao.load_surface(or_res.imported_gids[0]);
+    CHECK(surf.has_value() && surf->number_of_triangles == 1);
+    CHECK(surf->triangles[0] == 0 && surf->triangles[1] == 1 && surf->triangles[2] == 2);
+  }
+
+  // 4. I5: BOLD slow-TR wavelet frequency ordering, sample_period_unit=="s", T<8 coherence, NaN safety
+  {
+    tvb_gui::TimeSeriesData bold;
+    bold.title = "BOLD_TR2s";
+    bold.shape = {32, 1, 4, 1};
+    bold.sample_period = 2.0;
+    bold.sample_period_unit = "s";
+    bold.data.resize(32 * 4, 0.0);
+    for (int t = 0; t < 32; ++t) {
+      for (int c = 0; c < 4; ++c) {
+        bold.data[t * 4 + c] = std::sin(0.3 * t + c);
+      }
+    }
+    bold.data[0] = std::numeric_limits<double>::quiet_NaN();
+    auto wav = tvb_gui::analyzers::compute_wavelet_scalogram(bold, 0.25, 40.0, 8, 0.0);
+    CHECK(wav.frequencies.size() == 8u);
+    CHECK(wav.frequencies.front() < wav.frequencies.back());
+    CHECK(wav.frequencies.back() <= 0.25);
+
+    auto fft = tvb_gui::analyzers::compute_fourier_spectrum(bold);
+    CHECK(!fft.frequencies.empty());
+    CHECK(fft.frequencies.back() <= 0.26);  // Nyquist for TR=2s is 0.25 Hz, NOT 250 Hz!
+
+    tvb_gui::TimeSeriesData tiny;
+    tiny.shape = {4, 1, 2, 1};
+    tiny.sample_period = 1.0;
+    tiny.data = {1, 2, 3, 4, 2, 3, 4, 5};
+    auto coh = tvb_gui::analyzers::compute_coherence_spectrum(tiny);
+    CHECK(!coh.array_data.empty());
+  }
+
+  // 5. B6: Local monitor RegionMapping remapping in lower_to_ir
+  {
+    auto conn = tvb_gui::ConnectivityData::make_synthetic_test(6, 0.2);
+    auto surf = tvb_gui::SurfaceData::make_synthetic_sphere(4, 6, 50.0);
+    tvb_gui::RegionMappingData rm;
+    rm.array_data.assign(static_cast<size_t>(surf.number_of_vertices), 0);
+    for (size_t v = 0; v < rm.array_data.size(); ++v) {
+      rm.array_data[v] = static_cast<int32_t>(v % 6u);
+    }
+    tvb_gui::ProjectionMatrixData proj_m;
+    proj_m.n_sensors = 2;
+    proj_m.n_sources = surf.number_of_vertices;
+    proj_m.projection_data.assign(static_cast<size_t>(proj_m.n_sensors * proj_m.n_sources), 1.0);
+
+    tvb_gui::MosaicConfigData mos = tvb_gui::MosaicConfigData::make_default_for_connectivity(conn);
+    mos.subnets.resize(2);
+    mos.subnets[1] = mos.subnets[0];
+    mos.subnets[0].name = "S0";
+    mos.subnets[0].node_indices = {0, 1, 2};
+    mos.subnets[1].name = "S1";
+    mos.subnets[1].node_indices = {3, 4, 5};
+    mos.monitors.clear();
+    tvb_gui::MonitorConfig mcfg;
+    mcfg.kind = tvb::ir::MonitorKind::EEG;
+    mcfg.is_local = true;
+    mcfg.subnet_idx = 1;  // global regions 3,4,5 -> local cols 0,1,2
+    mcfg.period = 2.0;
+    mos.monitors.push_back(mcfg);
+    std::string lerr;
+    auto lowered = mos.lower_to_ir(conn, &surf, &rm, &proj_m, nullptr, &lerr);
+    CHECK(lowered.has_value());
+    if (lowered) {
+      CHECK(lowered->mons.size() == 1u);
+      CHECK(lowered->mons[0].gain.size() == 2u * 3u);
+      double sum = 0.0;
+      for (double g : lowered->mons[0].gain) sum += g;
+      CHECK(sum > 0.0);
+    }
+  }
+
+  // 6. Blocking #4 & I1: Project-tagged job tracking + XML escaping + folder collision guard
+  {
+    auto p2 = dao.create_project("Study <A> & B", "desc <tag>");
+    CHECK(p2.has_value());
+    auto p3 = dao.create_project("Study_<A>_&_B", "colliding sanitized name");
+    CHECK(!p3.has_value());
+
+    tvb_gui::app::JobManager jm;
+    std::atomic<bool> gate{false};
+    jm.launch_generic_task(
+        tvb_gui::app::JobKind::SingleSimulation, "ProjJob",
+        [&](const std::atomic<bool>& c) {
+          while (!gate.load() && !c.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          tvb_gui::app::JobCompletionEvent ev;
+          ev.kind = tvb_gui::app::JobKind::SingleSimulation;
+          ev.success = !c.load();
+          ev.cancelled = c.load();
+          return ev;
+        },
+        1.0, "ProjJob", p2->id);
+    for (int i = 0; i < 60 && !jm.has_jobs_for_project(p2->id); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(jm.has_jobs_for_project(p2->id));
+    CHECK(!jm.has_jobs_for_project(proj.id));
+    jm.cancel_jobs_for_project(p2->id);
+    gate.store(true);
+    jm.wait();
+    CHECK(!jm.has_jobs_for_project(p2->id));
+  }
+}
+
 }  // namespace
 
 int main() {
   for (const auto& t : test_registry()) {
     std::cout << "[RUN ] " << t.name << "\n";
     t.fn();
+  }
+  for (const auto& d : temp_dirs_to_cleanup()) {
+    std::error_code ec;
+    fs::remove_all(d, ec);
   }
   if (g_failures > 0) {
     std::cerr << g_failures << " check(s) failed.\n";

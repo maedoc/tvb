@@ -123,6 +123,7 @@ find_package(ZLIB QUIET)
 FetchContent_Declare(
   sqlite3_amalgamation
   URL https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip
+  URL_HASH SHA256=77823cb110929c2bcb0f5d48e4833b5c59a8a6e40cdea3936b99e199dbbe5784
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(sqlite3_amalgamation)
@@ -144,6 +145,7 @@ endif()
 FetchContent_Declare(
   miniz_src
   URL https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip
+  URL_HASH SHA256=ada38db0b703a56d3dd6d57bf84a9c5d664921d870d8fea4db153979fb5332c5
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(miniz_src)
@@ -161,6 +163,7 @@ set(JSON_Install OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
   nlohmann_json
   URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+  URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(nlohmann_json)
@@ -191,6 +194,7 @@ endif()
 FetchContent_Declare(
   hdf5_src
   URL https://github.com/HDFGroup/hdf5/archive/refs/tags/hdf5_1.14.4.3.tar.gz
+  URL_HASH SHA256=690c1db7ba0fed4ffac61709236675ffd99d95d191e8920ee79c58d7e7ea3361
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(hdf5_src)
@@ -217,6 +221,7 @@ if(TVB_BUILD_GUI)
   FetchContent_Declare(
     sdl2_src
     URL https://github.com/libsdl-org/SDL/releases/download/release-2.32.2/SDL2-2.32.2.tar.gz
+    URL_HASH SHA256=c5f30c427fd8107ee4a400c84d4447dd211352512eaf0b6e89cc6a50a2821922
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
   )
   FetchContent_MakeAvailable(sdl2_src)
@@ -224,6 +229,7 @@ if(TVB_BUILD_GUI)
   FetchContent_Declare(
     imgui_src
     URL https://github.com/ocornut/imgui/archive/refs/tags/v1.91.8-docking.tar.gz
+    URL_HASH SHA256=55f5e65abea635f2a8bfa9a92cd966448a363a262cf6dead7cc662fb0ab37612
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
   )
   FetchContent_MakeAvailable(imgui_src)
@@ -246,6 +252,7 @@ if(TVB_BUILD_GUI)
   FetchContent_Declare(
     implot_src
     URL https://github.com/epezent/implot/archive/refs/tags/v1.0.tar.gz
+    URL_HASH SHA256=e4a9db64eef7bcc604e2a5ea380af124eb97aa3e8a6a96330079c88add0f7e93
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
   )
   FetchContent_MakeAvailable(implot_src)
@@ -266,6 +273,7 @@ if(TVB_BUILD_TUI)
   FetchContent_Declare(
     ftxui_src
     URL https://github.com/ArthurSonzogni/FTXUI/archive/refs/tags/v6.0.0.tar.gz
+    URL_HASH SHA256=05c3810c7a671b733adda0411038f481540f331a1dda9094e896c845ee653b18
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
   )
   FetchContent_MakeAvailable(ftxui_src)
@@ -331,12 +339,12 @@ else()
       set(_tvb_simd_flag "-fopenmp-simd")
     endif()
   endif()
-  target_compile_options(tvb_gui_core PRIVATE -O3 -ffp-contract=off -Wno-unknown-pragmas ${_tvb_simd_flag})
+  target_compile_options(tvb_gui_core PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O3> -ffp-contract=off -Wno-unknown-pragmas ${_tvb_simd_flag})
   if(_tvb_use_multi_isa_x86)
     set_source_files_properties("${TVB_CPP_DIR}/tvb_isa_sse42.cpp"
-      PROPERTIES COMPILE_OPTIONS "-O3;-msse4.2;-mno-avx;-mno-fma;-ffp-contract=off;-fno-lto" OBJECT_DEPENDS "${_tvb_gen_kernels}")
+      PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O3>;-msse4.2;-mno-avx;-mno-fma;-ffp-contract=off;-fno-lto" OBJECT_DEPENDS "${_tvb_gen_kernels}")
     set_source_files_properties("${TVB_CPP_DIR}/tvb_isa_avx2.cpp"
-      PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mno-avx512f;-mno-fma;-ffp-contract=off;-fno-lto" OBJECT_DEPENDS "${_tvb_gen_kernels}")
+      PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O3>;-mavx2;-mno-avx512f;-mno-fma;-ffp-contract=off;-fno-lto" OBJECT_DEPENDS "${_tvb_gen_kernels}")
   endif()
 endif()
 
@@ -415,6 +423,9 @@ if(TVB_BUILD_TUI)
     "${CMAKE_CURRENT_SOURCE_DIR}/src/tui/tui_app.cpp"
   )
   target_include_directories(tvb_tui_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  if(NOT MSVC)
+    target_compile_options(tvb_tui_lib PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O3>)
+  endif()
   target_link_libraries(tvb_tui_lib PUBLIC
     tvb_gui_core
     ftxui::screen
@@ -448,5 +459,7 @@ if(TVB_GUI_BUILD_TESTS)
     set_target_properties(tvb_tui_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(tvb_tui_tests PRIVATE tvb_tui_lib)
     add_test(NAME tvb_tui_tests COMMAND tvb_tui_tests)
+    # Runs in an isolated temp directory created & removed automatically by tvb-tui --self-test.
+    add_test(NAME tvb_tui_selftest COMMAND tvb-tui --self-test)
   endif()
 endif()

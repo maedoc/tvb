@@ -167,17 +167,20 @@ GlViewport::~GlViewport() { shutdown(); }
 void GlViewport::shutdown() {
   if (!gl_initialized_) return;
   auto& gl = gl_procs();
-  if (gl.loaded) {
+  if (gl.loaded && SDL_GL_GetCurrentContext() != nullptr) {
     if (color_tex_) glDeleteTextures(1, &color_tex_);
     if (depth_rb_) gl.DeleteRenderbuffers(1, &depth_rb_);
     if (fbo_) gl.DeleteFramebuffers(1, &fbo_);
     if (ebo_) gl.DeleteBuffers(1, &ebo_);
     if (vbo_) gl.DeleteBuffers(1, &vbo_);
+    if (line_vbo_) gl.DeleteBuffers(1, &line_vbo_);
     if (vao_) gl.DeleteVertexArrays(1, &vao_);
     if (prog_) gl.DeleteProgram(prog_);
   }
-  fbo_ = color_tex_ = depth_rb_ = prog_ = vao_ = vbo_ = ebo_ = 0;
+  fbo_ = color_tex_ = depth_rb_ = prog_ = vao_ = vbo_ = ebo_ = line_vbo_ = 0;
+  fbo_w_ = fbo_h_ = 0;
   gl_initialized_ = false;
+  gpu_buffers_dirty_ = true;
 }
 
 bool GlViewport::ensure_gl() {
@@ -211,10 +214,28 @@ bool GlViewport::ensure_gl() {
   gl.DeleteShader(vs);
   gl.DeleteShader(fs);
 
+  GLint linked = 0;
+  gl.GetProgramiv(prog_, GL_LINK_STATUS, &linked);
+  if (!linked) {
+    gl.DeleteProgram(prog_);
+    prog_ = 0;
+    return false;
+  }
+
   gl.GenVertexArrays(1, &vao_);
   gl.GenBuffers(1, &vbo_);
   gl.GenBuffers(1, &ebo_);
-  gl_initialized_ = (prog_ != 0 && vao_ != 0);
+  gl.GenBuffers(1, &line_vbo_);
+  gl_initialized_ = (prog_ != 0 && vao_ != 0 && vbo_ != 0 && ebo_ != 0 && line_vbo_ != 0);
+  if (!gl_initialized_) {
+    if (ebo_) gl.DeleteBuffers(1, &ebo_);
+    if (vbo_) gl.DeleteBuffers(1, &vbo_);
+    if (line_vbo_) gl.DeleteBuffers(1, &line_vbo_);
+    if (vao_) gl.DeleteVertexArrays(1, &vao_);
+    if (prog_) gl.DeleteProgram(prog_);
+    prog_ = vao_ = vbo_ = ebo_ = line_vbo_ = 0;
+  }
+  gpu_buffers_dirty_ = true;
   return gl_initialized_;
 }
 
@@ -228,6 +249,8 @@ bool GlViewport::ensure_fbo(int w, int h) {
   if (color_tex_) glDeleteTextures(1, &color_tex_);
   if (depth_rb_) gl.DeleteRenderbuffers(1, &depth_rb_);
   if (fbo_) gl.DeleteFramebuffers(1, &fbo_);
+  fbo_ = color_tex_ = depth_rb_ = 0;
+  fbo_w_ = fbo_h_ = 0;
 
   gl.GenFramebuffers(1, &fbo_);
   gl.BindFramebuffer(GL_FRAMEBUFFER, fbo_);
@@ -246,22 +269,92 @@ bool GlViewport::ensure_fbo(int w, int h) {
 
   const bool complete = (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
   gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (!complete) {
+    if (color_tex_) glDeleteTextures(1, &color_tex_);
+    if (depth_rb_) gl.DeleteRenderbuffers(1, &depth_rb_);
+    if (fbo_) gl.DeleteFramebuffers(1, &fbo_);
+    fbo_ = color_tex_ = depth_rb_ = 0;
+    fbo_w_ = fbo_h_ = 0;
+    return false;
+  }
   fbo_w_ = w;
   fbo_h_ = h;
-  return complete;
+  return true;
 }
 
 void GlViewport::build_geometry(const BrainSceneInput& scene) {
+  GeomCacheKey key;
+  key.mode = mode;
+  key.split_hemispheres = split_hemispheres;
+  key.show_region_borders = show_region_borders;
+  key.show_edges = show_edges;
+  key.edge_threshold_norm = edge_threshold_norm;
+  key.scrub_time_idx = scene.timeseries ? scrub_time_idx : 0;
+  key.selected_region = selected_region;
+  if (scene.surface) {
+    key.surf_gid = scene.surface->gid.str();
+    key.surf_nv = scene.surface->vertices.size();
+    key.surf_nt = scene.surface->triangles.size();
+  }
+  if (scene.region_mapping) {
+    key.rm_gid = scene.region_mapping->gid.str();
+    key.rm_n = scene.region_mapping->array_data.size();
+  }
+  if (scene.connectivity) {
+    key.conn_gid = scene.connectivity->gid.str();
+    key.conn_nw = scene.connectivity->weights.size();
+    key.conn_nc = scene.connectivity->centres.size();
+  }
+  if (scene.sensors) {
+    key.sens_gid = scene.sensors->gid.str();
+    key.sens_n = scene.sensors->locations.size();
+  }
+  if (scene.tracts) {
+    key.tracts_gid = scene.tracts->gid.str();
+    key.tracts_n = scene.tracts->vertices.size();
+  }
+  if (scene.timeseries) {
+    key.ts_gid = scene.timeseries->gid.str();
+    key.ts_n = scene.timeseries->data.size();
+  }
+  if (scene.mosaic) {
+    key.mosaic_gid = scene.mosaic->gid.str();
+    size_t mh = scene.mosaic->subnets.size();
+    for (const auto& sn : scene.mosaic->subnets) {
+      mh = mh * 131 + sn.node_indices.size();
+    }
+    key.mosaic_hash = mh;
+  }
+
+  if (geom_cache_valid_ && geom_cache_key_ == key) {
+    return;
+  }
+
   tri_vertices_.clear();
   tri_indices_.clear();
   line_vertices_.clear();
 
   float ts_min = -1.0f, ts_max = 1.0f;
   if (scene.timeseries && !scene.timeseries->data.empty()) {
-    const auto [it_min, it_max] =
-        std::minmax_element(scene.timeseries->data.begin(), scene.timeseries->data.end());
-    ts_min = *it_min;
-    ts_max = std::max(*it_min + 1e-4f, *it_max);
+    const std::string tgid = scene.timeseries->gid.str();
+    const size_t tsz = scene.timeseries->data.size();
+    const float tfirst = scene.timeseries->data.front();
+    const float tlast = scene.timeseries->data.back();
+    if (!ts_range_valid_ || ts_range_gid_ != tgid || ts_range_size_ != tsz ||
+        ts_range_first_ != tfirst || ts_range_last_ != tlast) {
+      const auto [it_min, it_max] =
+          std::minmax_element(scene.timeseries->data.begin(), scene.timeseries->data.end());
+      cached_ts_min_ = std::isfinite(*it_min) ? *it_min : -1.0f;
+      cached_ts_max_ = std::isfinite(*it_max) ? std::max(cached_ts_min_ + 1e-4f, *it_max)
+                                              : (cached_ts_min_ + 1.0f);
+      ts_range_gid_ = tgid;
+      ts_range_size_ = tsz;
+      ts_range_first_ = tfirst;
+      ts_range_last_ = tlast;
+      ts_range_valid_ = true;
+    }
+    ts_min = cached_ts_min_;
+    ts_max = cached_ts_max_;
   }
   auto norm_val = [&](float v) -> float { return (v - ts_min) / (ts_max - ts_min); };
 
@@ -285,7 +378,9 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
   // Surface mesh for SurfaceActivity (or semi-dimmed anatomical reference for Sensors3D)
   if (scene.surface && (mode == BrainVizMode::SurfaceActivity || mode == BrainVizMode::Sensors3D)) {
     const auto& s = *scene.surface;
-    const size_t nv = static_cast<size_t>(s.number_of_vertices);
+    const size_t nv = std::min<size_t>(
+        static_cast<size_t>(std::max<int64_t>(0, s.number_of_vertices)),
+        s.vertices.size() / 3);
     tri_vertices_.reserve(nv * 9);
 
     for (size_t i = 0; i < nv; ++i) {
@@ -327,23 +422,41 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
     }
 
     tri_indices_.reserve(s.triangles.size());
-    for (int64_t idx : s.triangles) {
-      tri_indices_.push_back(static_cast<unsigned int>(idx));
+    std::vector<uint8_t> is_border;
+    const bool check_borders = show_region_borders && scene.region_mapping &&
+                               scene.region_mapping->array_data.size() >= nv && nv > 0;
+    if (check_borders) is_border.assign(nv, 0u);
+
+    for (size_t t = 0; t + 2 < s.triangles.size(); t += 3) {
+      const int64_t i0 = s.triangles[t];
+      const int64_t i1 = s.triangles[t + 1];
+      const int64_t i2 = s.triangles[t + 2];
+      if (i0 < 0 || i1 < 0 || i2 < 0) continue;
+      const size_t u0 = static_cast<size_t>(i0);
+      const size_t u1 = static_cast<size_t>(i1);
+      const size_t u2 = static_cast<size_t>(i2);
+      if (u0 >= nv || u1 >= nv || u2 >= nv) continue;
+      tri_indices_.push_back(static_cast<unsigned int>(u0));
+      tri_indices_.push_back(static_cast<unsigned int>(u1));
+      tri_indices_.push_back(static_cast<unsigned int>(u2));
+      if (check_borders) {
+        const int64_t r0 = scene.region_mapping->array_data[u0];
+        const int64_t r1 = scene.region_mapping->array_data[u1];
+        const int64_t r2 = scene.region_mapping->array_data[u2];
+        if (r0 != r1 || r1 != r2) {
+          is_border[u0] = 1u;
+          is_border[u1] = 1u;
+          is_border[u2] = 1u;
+        }
+      }
     }
 
-    if (show_region_borders && scene.region_mapping &&
-        scene.region_mapping->array_data.size() >= nv) {
-      for (size_t t = 0; t + 2 < s.triangles.size(); t += 3) {
-        const int64_t r0 = scene.region_mapping->array_data[static_cast<size_t>(s.triangles[t])];
-        const int64_t r1 = scene.region_mapping->array_data[static_cast<size_t>(s.triangles[t + 1])];
-        const int64_t r2 = scene.region_mapping->array_data[static_cast<size_t>(s.triangles[t + 2])];
-        if (r0 != r1 || r1 != r2) {
-          for (int k = 0; k < 3; ++k) {
-            const size_t vi = static_cast<size_t>(s.triangles[t + static_cast<size_t>(k)]);
-            tri_vertices_[vi * 9 + 6] *= 0.78f;
-            tri_vertices_[vi * 9 + 7] *= 0.78f;
-            tri_vertices_[vi * 9 + 8] *= 0.78f;
-          }
+    if (check_borders) {
+      for (size_t vi = 0; vi < nv; ++vi) {
+        if (is_border[vi]) {
+          tri_vertices_[vi * 9 + 6] *= 0.65f;
+          tri_vertices_[vi * 9 + 7] *= 0.65f;
+          tri_vertices_[vi * 9 + 8] *= 0.65f;
         }
       }
     }
@@ -354,7 +467,9 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
       (mode == BrainVizMode::Connectome3D ||
        (mode == BrainVizMode::SurfaceActivity && !scene.surface))) {
     const auto& c = *scene.connectivity;
-    const size_t N = static_cast<size_t>(c.number_of_regions);
+    const size_t N = std::min<size_t>(
+        static_cast<size_t>(std::max<int64_t>(0, c.number_of_regions)),
+        c.centres.size() / 3);
     double w_max = 1e-9;
     for (double w : c.weights) w_max = std::max(w_max, std::fabs(w));
 
@@ -378,7 +493,8 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
       push_octa_sphere(tri_vertices_, tri_indices_, x, y, z, rad, col.x, col.y, col.z);
     }
 
-    if (show_edges) {
+    const size_t w_stride = static_cast<size_t>(std::max<int64_t>(0, c.number_of_regions));
+    if (show_edges && N > 0 && w_stride >= N && c.weights.size() >= N * w_stride) {
       const double thresh = edge_threshold_norm * w_max;
       for (size_t i = 0; i < N; ++i) {
         float x0 = static_cast<float>(c.centres[i * 3 + 0]);
@@ -387,7 +503,7 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
         const float z0 = static_cast<float>(c.centres[i * 3 + 2]);
         for (size_t j = 0; j < N; ++j) {
           if (i == j) continue;
-          const double w = std::fabs(c.weights[i * N + j]);
+          const double w = std::fabs(c.weights[i * w_stride + j]);
           if (w < thresh) continue;
           float x1 = static_cast<float>(c.centres[j * 3 + 0]);
           if (split_hemispheres && j < c.hemispheres.size()) x1 += (c.hemispheres[j] != 0) ? 18.0f : -18.0f;
@@ -406,7 +522,10 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
   // Sensors markers
   if (scene.sensors && mode == BrainVizMode::Sensors3D) {
     const auto& sn = *scene.sensors;
-    for (int64_t i = 0; i < sn.number_of_sensors; ++i) {
+    const int64_t n_sens = std::min<int64_t>(
+        std::max<int64_t>(0, sn.number_of_sensors),
+        static_cast<int64_t>(sn.locations.size() / 3));
+    for (int64_t i = 0; i < n_sens; ++i) {
       const float x = static_cast<float>(sn.locations[static_cast<size_t>(i * 3 + 0)]);
       const float y = static_cast<float>(sn.locations[static_cast<size_t>(i * 3 + 1)]);
       const float z = static_cast<float>(sn.locations[static_cast<size_t>(i * 3 + 2)]);
@@ -421,12 +540,14 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
   // White-matter tracts
   if (scene.tracts && mode == BrainVizMode::Tracts3D) {
     const auto& tr = *scene.tracts;
+    const uint64_t max_pts = static_cast<uint64_t>(tr.vertices.size() / 3);
     for (size_t k = 0; k + 1 < tr.tract_start_idx.size(); ++k) {
       const uint64_t a = tr.tract_start_idx[k];
-      const uint64_t b = tr.tract_start_idx[k + 1];
-      for (uint64_t p = a; p + 1 < b && (p + 1) * 3 + 2 < tr.vertices.size(); ++p) {
-        const float* p0 = &tr.vertices[p * 3];
-        const float* p1 = &tr.vertices[(p + 1) * 3];
+      const uint64_t b = std::min(tr.tract_start_idx[k + 1], max_pts);
+      if (a >= b) continue;
+      for (uint64_t p = a; p + 1 < b; ++p) {
+        const float* p0 = &tr.vertices[static_cast<size_t>(p * 3)];
+        const float* p1 = &tr.vertices[static_cast<size_t>((p + 1) * 3)];
         const float dx = std::fabs(p1[0] - p0[0]);
         const float dy = std::fabs(p1[1] - p0[1]);
         const float dz = std::fabs(p1[2] - p0[2]);
@@ -438,11 +559,15 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
       }
     }
   }
+
+  geom_cache_key_ = std::move(key);
+  geom_cache_valid_ = true;
+  gpu_buffers_dirty_ = true;
 }
 
-void GlViewport::render_gl_scene(const BrainSceneInput& /*scene*/, int w, int h) {
+bool GlViewport::render_gl_scene(const BrainSceneInput& /*scene*/, int w, int h) {
   auto& gl = gl_procs();
-  if (!gl.loaded || !ensure_fbo(w, h)) return;
+  if (!gl.loaded || !ensure_fbo(w, h)) return false;
 
   gl.BindFramebuffer(GL_FRAMEBUFFER, fbo_);
   glViewport(0, 0, w, h);
@@ -470,16 +595,18 @@ void GlViewport::render_gl_scene(const BrainSceneInput& /*scene*/, int w, int h)
   gl.Uniform3f(u_ldir, ex - pan_x, ey - pan_y, ez);
 
   gl.BindVertexArray(vao_);
+  const GLsizei stride = static_cast<GLsizei>(9 * sizeof(float));
   if (!tri_vertices_.empty() && !tri_indices_.empty()) {
     gl.Uniform1i(u_lit, 1);
     gl.BindBuffer(GL_ARRAY_BUFFER, vbo_);
-    gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(tri_vertices_.size() * sizeof(float)),
-                  tri_vertices_.data(), GL_DYNAMIC_DRAW);
     gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
-    gl.BufferData(GL_ELEMENT_ARRAY_BUFFER,
-                  static_cast<GLsizeiptr>(tri_indices_.size() * sizeof(unsigned int)),
-                  tri_indices_.data(), GL_DYNAMIC_DRAW);
-    const GLsizei stride = static_cast<GLsizei>(9 * sizeof(float));
+    if (gpu_buffers_dirty_) {
+      gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(tri_vertices_.size() * sizeof(float)),
+                    tri_vertices_.data(), GL_DYNAMIC_DRAW);
+      gl.BufferData(GL_ELEMENT_ARRAY_BUFFER,
+                    static_cast<GLsizeiptr>(tri_indices_.size() * sizeof(unsigned int)),
+                    tri_indices_.data(), GL_DYNAMIC_DRAW);
+    }
     gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
     gl.EnableVertexAttribArray(0);
     gl.VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
@@ -494,10 +621,11 @@ void GlViewport::render_gl_scene(const BrainSceneInput& /*scene*/, int w, int h)
 
   if (!line_vertices_.empty()) {
     gl.Uniform1i(u_lit, 0);
-    gl.BindBuffer(GL_ARRAY_BUFFER, vbo_);
-    gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(line_vertices_.size() * sizeof(float)),
-                  line_vertices_.data(), GL_DYNAMIC_DRAW);
-    const GLsizei stride = static_cast<GLsizei>(9 * sizeof(float));
+    gl.BindBuffer(GL_ARRAY_BUFFER, line_vbo_);
+    if (gpu_buffers_dirty_) {
+      gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(line_vertices_.size() * sizeof(float)),
+                    line_vertices_.data(), GL_DYNAMIC_DRAW);
+    }
     gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
     gl.EnableVertexAttribArray(0);
     gl.VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
@@ -506,11 +634,13 @@ void GlViewport::render_gl_scene(const BrainSceneInput& /*scene*/, int w, int h)
     gl.EnableVertexAttribArray(2);
     glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(line_vertices_.size() / 9));
   }
+  gpu_buffers_dirty_ = false;
 
   gl.BindVertexArray(0);
   gl.UseProgram(0);
   glDisable(GL_DEPTH_TEST);
   gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+  return true;
 }
 
 void GlViewport::render_software_fallback(const BrainSceneInput& scene,
@@ -535,19 +665,25 @@ void GlViewport::render_software_fallback(const BrainSceneInput& scene,
 
   if (scene.connectivity) {
     const auto& c = *scene.connectivity;
-    const size_t N = static_cast<size_t>(c.number_of_regions);
+    const size_t N = std::min<size_t>(
+        static_cast<size_t>(std::max<int64_t>(0, c.number_of_regions)),
+        c.centres.size() / 3);
+    const size_t w_stride = static_cast<size_t>(std::max<int64_t>(0, c.number_of_regions));
+    const bool has_weights = (N > 0 && w_stride >= N && c.weights.size() >= N * w_stride);
     const ImU32 ecol = ImGui::ColorConvertFloat4ToU32(ImVec4(pal.border.x, pal.border.y, pal.border.z, 0.6f));
     const ImU32 ncol = ImGui::ColorConvertFloat4ToU32(pal.accent);
     for (size_t i = 0; i < N; ++i) {
       const ImVec2 a = project(static_cast<float>(c.centres[i * 3]),
                                static_cast<float>(c.centres[i * 3 + 1]),
                                static_cast<float>(c.centres[i * 3 + 2]));
-      for (size_t j = i + 1; j < N; ++j) {
-        if (std::fabs(c.weights[i * N + j]) > 0.0) {
-          const ImVec2 b = project(static_cast<float>(c.centres[j * 3]),
-                                   static_cast<float>(c.centres[j * 3 + 1]),
-                                   static_cast<float>(c.centres[j * 3 + 2]));
-          dl->AddLine(a, b, ecol, 1.0f);
+      if (has_weights) {
+        for (size_t j = i + 1; j < N; ++j) {
+          if (std::fabs(c.weights[i * w_stride + j]) > 0.0) {
+            const ImVec2 b = project(static_cast<float>(c.centres[j * 3]),
+                                     static_cast<float>(c.centres[j * 3 + 1]),
+                                     static_cast<float>(c.centres[j * 3 + 2]));
+            dl->AddLine(a, b, ecol, 1.0f);
+          }
         }
       }
       dl->AddCircleFilled(a, 4.0f, ncol);
@@ -574,7 +710,8 @@ void GlViewport::handle_input(const ImVec2& canvas_p0, const ImVec2& canvas_sz,
       distance = std::clamp(distance * std::pow(0.9f, io.MouseWheel), 35.0f, 800.0f);
     }
   }
-  if ((ImGui::IsWindowFocused() || ImGui::IsItemHovered()) && !io.WantTextInput) {
+  if ((ImGui::IsWindowFocused() || ImGui::IsItemHovered()) &&
+      !io.WantTextInput && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt) {
     if (ImGui::IsKeyDown(ImGuiKey_A)) yaw_deg -= 1.8f;
     if (ImGui::IsKeyDown(ImGuiKey_D)) yaw_deg += 1.8f;
     if (ImGui::IsKeyDown(ImGuiKey_W)) pitch_deg = std::clamp(pitch_deg + 1.5f, -85.0f, 85.0f);
@@ -633,11 +770,14 @@ void GlViewport::render(const char* id, const BrainSceneInput& scene, const ImVe
   const ImVec2 p0 = ImGui::GetCursorScreenPos();
   build_geometry(scene);
 
+  bool gl_ok = false;
   if (ensure_gl()) {
     const ImVec2 fb_scale = ImGui::GetIO().DisplayFramebufferScale;
     const int fb_w = std::max(64, static_cast<int>(w * std::max(1.0f, fb_scale.x)));
     const int fb_h = std::max(64, static_cast<int>(h * std::max(1.0f, fb_scale.y)));
-    render_gl_scene(scene, fb_w, fb_h);
+    gl_ok = render_gl_scene(scene, fb_w, fb_h);
+  }
+  if (gl_ok && color_tex_ != 0) {
     ImGui::Image(static_cast<ImTextureID>(color_tex_),
                  ImVec2(w, h), ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f));
     handle_input(p0, ImVec2(w, h), scene);

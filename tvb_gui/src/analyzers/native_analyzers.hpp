@@ -16,7 +16,7 @@ namespace analyzers {
 // 1. Pearson Functional Connectivity: [S x S] correlation matrix (averaged/collapsed across modes/VOIs).
 MatrixAnalysisData compute_pearson_fc(const TimeSeriesData& ts, int voi = 0, int mode = 0);
 
-// 2. Functional Connectivity Dynamics: sliding window upper-tri FC cosine similarity [W x W].
+// 2. Functional Connectivity Dynamics: sliding window upper-tri FC Pearson correlation [W x W].
 MatrixAnalysisData compute_fcd(const TimeSeriesData& ts,
                                int window_samples = 20,
                                int step_samples = 4,

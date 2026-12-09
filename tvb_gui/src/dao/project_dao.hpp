@@ -185,9 +185,17 @@ class ProjectDao {
   int64_t default_algo_id_ = 1;
 
   bool exec_sql(const char* sql, std::string* err = nullptr);
+  void close_locked();
   void write_project_xml(const ProjectRecord& proj);
   std::string make_datatype_h5_path(int64_t project_id, int64_t op_id,
                                     const HasTraits& dt);
+  bool insert_datatype_common_locked(int64_t project_id, const HasTraits& dt,
+                                     const std::string& h5_path,
+                                     const std::string& shape_summary,
+                                     int64_t op_id,
+                                     const std::vector<std::string>& inputs,
+                                     int64_t* out_dt_id,
+                                     std::string* err);
   bool insert_datatype_common(int64_t project_id, const HasTraits& dt,
                               const std::string& h5_path,
                               const std::string& shape_summary,

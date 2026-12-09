@@ -7,6 +7,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <string>
 #include <thread>
@@ -35,11 +36,18 @@ int g_failures = 0;
     }                                                                        \
   } while (0)
 
+std::vector<fs::path>& tui_temp_dirs_to_cleanup() {
+  static std::vector<fs::path> dirs;
+  return dirs;
+}
+
 fs::path fresh_temp_dir(const std::string& tag) {
-  fs::path p = fs::temp_directory_path() / ("tvb_tui_test_" + tag);
+  const std::string uniq = tvb_gui::Uuid::generate().str().substr(0, 8);
+  fs::path p = fs::temp_directory_path() / ("tvb_tui_test_" + tag + "_" + uniq);
   std::error_code ec;
   fs::remove_all(p, ec);
   fs::create_directories(p, ec);
+  tui_temp_dirs_to_cleanup().push_back(p);
   return p;
 }
 
@@ -241,16 +249,106 @@ void test_tui_app_headless_workspaces() {
   app.shutdown();
 }
 
+void test_tui_hardening_regressions() {
+  std::cout << "[RUN ] tui_hardening_regressions\n";
+  const auto pal = tvb_gui::tui::get_tui_palette(tvb_gui::tui::TuiTheme::PhosphorCrt);
+
+  // 1. NaN/Inf and short-buffer safety in soft_renderer (must never crash or hang)
+  {
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+
+    tvb_gui::tui::RgbCanvas c;
+    c.resize(16, 16);
+    c.draw_line(-1000000, -1000000, 1000000, 1000000, {255, 255, 255});
+
+    tvb_gui::ConnectivityData bad_conn;
+    bad_conn.number_of_regions = 4;
+    bad_conn.centres = {qnan, 0.0, 0.0};  // deliberately short + NaN
+    bad_conn.weights = {1.0, qnan};       // deliberately short
+    tvb_gui::SurfaceData bad_surf;
+    bad_surf.number_of_vertices = 3;
+    bad_surf.number_of_triangles = 1;
+    bad_surf.vertices = {qnan, pinf, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+    bad_surf.triangles = {0, 1, 99};  // OOB index
+    tvb_gui::TimeSeriesData nan_ts;
+    nan_ts.shape = {8, 1, 2, 1};
+    nan_ts.sample_period = 1.0;
+    nan_ts.data.assign(16, qnan);
+
+    tvb_gui::tui::SoftBrainScene sc;
+    sc.conn = &bad_conn;
+    sc.surf = &bad_surf;
+    sc.ts = &nan_ts;
+    tvb_gui::tui::SoftBrainCamera cam;
+    for (int mode = 0; mode < 4; ++mode) {
+      cam.mode = mode;
+      tvb_gui::tui::render_brain_3d(c, sc, cam, pal);
+    }
+    tvb_gui::tui::render_timeseries_plot(c, nan_ts, 0, 4, 0, pal);
+    const double hm[4] = {qnan, pinf, -pinf, 1.0};
+    tvb_gui::tui::render_heatmap_plot(c, hm, 2, 2, "NAN", tvb_gui::tui::ColorMap::Diverging, pal);
+    CHECK(c.content_hash() != 0ULL);
+  }
+
+  // 2. Kitty uppercase delete sequences (d=A / d=I) & !emit_to_stdout does not poison cache
+  {
+    CHECK(tvb_gui::tui::build_kitty_delete_sequence(257, false).find("d=I") != std::string::npos);
+    CHECK(tvb_gui::tui::build_kitty_clear_all_sequence(false).find("d=A") != std::string::npos);
+
+    tvb_gui::tui::RgbCanvas canvas;
+    canvas.resize(40, 24);
+    canvas.clear({5, 15, 8});
+    tvb_gui::tui::TermGfxPresenter pres;
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(20), ftxui::Dimension::Fixed(10));
+    auto el = pres.make_canvas_element(0, canvas, 12, 6, tvb_gui::tui::GfxMode::KittyUnicode, false);
+    ftxui::Render(screen, el);
+    // Rendering with emit_to_stdout=false must not mark any Kitty emission
+    CHECK(!pres.has_emitted_kitty());
+  }
+
+  // 3. Modal key isolation: pressing 'x' while Help [?] is open must NOT delete any datatype!
+  {
+    const fs::path tmp = fresh_temp_dir("modal_iso");
+    tvb_gui::tui::TuiApp app;
+    CHECK(app.init(tmp.string(), tvb_gui::tui::GfxMode::HalfBlock));
+    app.generate_synthetic_test_kit();
+    app.poll_jobs_and_telemetry();
+    const size_t n_before = app.records().size();
+    CHECK(n_before >= 6u);  // includes ProjectionMatrixData!
+
+    app.handle_event(ftxui::Event::Character('?'));
+    CHECK(app.show_help);
+    app.handle_event(ftxui::Event::Character('x'));
+    app.handle_event(ftxui::Event::Character('x'));
+    CHECK(app.records().size() == n_before);
+    app.handle_event(ftxui::Event::Escape);
+    CHECK(!app.show_help);
+
+    // First 'x' outside modal arms confirmation, does NOT immediately delete; 'n' cancels
+    app.handle_event(ftxui::Event::Character('x'));
+    CHECK(app.records().size() == n_before);
+    app.handle_event(ftxui::Event::Character('n'));
+    CHECK(app.records().size() == n_before);
+    app.shutdown();
+  }
+}
+
 }  // namespace
 
 int main() {
   test_soft_renderer_3d_and_2d();
   test_term_gfx_kitty_and_unicode();
   test_tui_app_headless_workspaces();
+  test_tui_hardening_regressions();
+  for (const auto& d : tui_temp_dirs_to_cleanup()) {
+    std::error_code ec;
+    fs::remove_all(d, ec);
+  }
   if (g_failures > 0) {
     std::cerr << g_failures << " check(s) failed.\n";
     return 1;
   }
-  std::cout << "All 3 TUI test suite(s) passed.\n";
+  std::cout << "All 4 TUI test suite(s) passed.\n";
   return 0;
 }

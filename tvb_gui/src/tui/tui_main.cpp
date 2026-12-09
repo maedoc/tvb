@@ -3,9 +3,11 @@
 // Copyright (C) 2012-2025 Baycrest Centre for Geriatric Care and others.
 // Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <random>
 #include <string>
 
 #include <ftxui/screen/terminal.hpp>
@@ -102,6 +104,7 @@ int run_self_test(const std::string& storage_dir) {
 
 int main(int argc, char** argv) {
   std::string storage_dir = default_storage_dir();
+  bool storage_explicit = false;
   tvb_gui::tui::GfxMode gfx_mode = tvb_gui::tui::GfxMode::Auto;
   bool self_test = false;
 
@@ -114,6 +117,7 @@ int main(int argc, char** argv) {
       self_test = true;
     } else if (arg == "--storage" && i + 1 < argc) {
       storage_dir = argv[++i];
+      storage_explicit = true;
     } else if (arg == "--gfx" && i + 1 < argc) {
       gfx_mode = tvb_gui::tui::parse_gfx_mode(argv[++i]);
     }
@@ -124,6 +128,18 @@ int main(int argc, char** argv) {
   ftxui::Terminal::SetColorSupport(ftxui::Terminal::Color::TrueColor);
 
   if (self_test) {
+    if (!storage_explicit) {
+      const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+      std::random_device rd;
+      const uint32_t rnd = rd();
+      const fs::path tmp_dir = fs::temp_directory_path() /
+          ("tvb_tui_selftest_" + std::to_string(ticks) + "_" + std::to_string(rnd));
+      std::error_code ec;
+      fs::create_directories(tmp_dir, ec);
+      const int rc = run_self_test(tmp_dir.string());
+      fs::remove_all(tmp_dir, ec);
+      return rc;
+    }
     return run_self_test(storage_dir);
   }
 

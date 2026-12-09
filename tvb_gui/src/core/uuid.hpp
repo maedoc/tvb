@@ -33,12 +33,22 @@ struct Uuid {
   static Uuid generate() {
     static std::atomic<uint64_t> counter{1u};
     const uint64_t seq = counter.fetch_add(1u, std::memory_order_relaxed);
-    const uint64_t now = static_cast<uint64_t>(
-        std::chrono::high_resolution_clock::now().time_since_epoch().count());
-    std::random_device rd;
-    const uint64_t ent = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
-    const uint64_t hi = tvb::splitmix64_mix(now ^ seq ^ ent);
-    const uint64_t lo = tvb::splitmix64_mix(hi ^ (seq * 0x9E3779B97F4A7C15ULL));
+    thread_local std::mt19937_64 rng = []() {
+      uint64_t seed_val = static_cast<uint64_t>(
+          std::chrono::high_resolution_clock::now().time_since_epoch().count());
+      try {
+        std::random_device rd;
+        const uint64_t r0 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        const uint64_t r1 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        seed_val ^= tvb::splitmix64_mix(r0) ^ (tvb::splitmix64_mix(r1) << 1);
+      } catch (...) {
+      }
+      const uint64_t tid_mix = static_cast<uint64_t>(
+          reinterpret_cast<std::uintptr_t>(&seed_val));
+      return std::mt19937_64(tvb::splitmix64_mix(seed_val ^ tid_mix));
+    }();
+    const uint64_t hi = tvb::splitmix64_mix(rng() ^ seq);
+    const uint64_t lo = tvb::splitmix64_mix(rng() ^ (seq * 0x9E3779B97F4A7C15ULL));
 
     Uuid u;
     for (int i = 0; i < 8; ++i) {

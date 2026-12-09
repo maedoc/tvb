@@ -14,12 +14,11 @@ namespace ui {
 
 const std::vector<KeyHelpEntry>& shortcut_help_entries() {
   static const std::vector<KeyHelpEntry> kEntries = {
-      {"F1..F6 / Ctrl+1..6", "Switch workspace (DATA / MOSAIC / SWEEP / SBI / ANALYZE / VIZ; Cmd=Ctrl on macOS)", "Global"},
+      {"F1..F4, Shift+F5, F6 / Ctrl+1..6", "Switch workspace (DATA / MOSAIC / SWEEP / SBI / ANALYZE / VIZ; Cmd=Ctrl on macOS)", "Global"},
       {"F7  /  Ctrl+I", "Toggle System Telemetry HUD (CPU / RAM / Disk)", "Global"},
       {"F8  /  Ctrl+U", "Toggle Interactive Tutorial Missions ([ / ] Prev/Next step)", "Global"},
       {"F9  /  Ctrl+J", "Toggle Background Work Queue & ETA Panel", "Global"},
       {"Ctrl+K  or  :", "Open Command Palette (Cmd+K on macOS)", "Global"},
-      {"Ctrl+Tab", "Cycle focus across docked panes (Cmd+Tab on macOS)", "Global"},
       {"y / p / m", "Yank GID / Paste-Drop / Mark or Unmark for Cohort Batch", "Global"},
       {"Ctrl+G", "Cycle Tree Grouping (FLAT / SUBJ / TYPE / TAG)", "Tree"},
       {"Ctrl+R  or  F5", "Run active workspace primary job (Cmd+R on macOS)", "Global"},
@@ -28,8 +27,8 @@ const std::vector<KeyHelpEntry>& shortcut_help_entries() {
       {"Enter", "Inspect / Open active datatype in VIZ", "Tree"},
       {"WASD / Q / E", "Orbit / Zoom 3D Brain Viewport camera", "3D Viz"},
       {"1 / 2 / 3 / 4", "Coronal / Sagittal / Axial / Isometric camera preset", "3D Viz"},
-      {"H / W / B / Space", "Split hemispheres / Wireframe / ROI borders / Animate", "3D Viz"},
-      {"Ctrl+T / Shift+T", "Cycle retro theme (CRT / AMBER / SYNTHWAVE / BORLAND) / Toggle CRT bezel", "Global"},
+      {"H / B / R / Space", "Split hemispheres / ROI borders / Reset camera / Animate", "3D Viz"},
+      {"Ctrl+T / Ctrl+Shift+T", "Cycle retro theme (CRT / AMBER / SYNTHWAVE / BORLAND) / Toggle CRT bezel", "Global"},
       {"?", "Toggle this keyboard cheat-sheet", "Global"},
   };
   return kEntries;
@@ -91,6 +90,12 @@ KeyActionEvent poll_global_shortcuts(bool modal_open) {
       return ev;
     }
   }
+  // Check Shift/Alt+F5 BEFORE bare F5 so Analyze workspace shortcut is reachable.
+  if ((io.KeyShift || io.KeyAlt) && ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
+    ev.switch_workspace = true;
+    ev.target_workspace = WorkspaceId::Analyze;
+    return ev;
+  }
   if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
     ev.run_active_job = true;
     return ev;
@@ -99,17 +104,12 @@ KeyActionEvent poll_global_shortcuts(bool modal_open) {
   const ImGuiKey fkeys[6] = {ImGuiKey_F1, ImGuiKey_F2, ImGuiKey_F3,
                              ImGuiKey_F4, ImGuiKey_F5, ImGuiKey_F6};
   for (int i = 0; i < 6; ++i) {
-    if (i == 4) continue;  // F5 triggers run, Shift+F5 or F1-F4/F6 or Ctrl+5 switches Analyze
+    if (i == 4) continue;  // F5 triggers run, Shift/Alt+F5 or Ctrl+5 switches Analyze
     if (ImGui::IsKeyPressed(fkeys[i], false)) {
       ev.switch_workspace = true;
       ev.target_workspace = static_cast<WorkspaceId>(i);
       return ev;
     }
-  }
-  if ((io.KeyShift || io.KeyAlt) && ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
-    ev.switch_workspace = true;
-    ev.target_workspace = WorkspaceId::Analyze;
-    return ev;
   }
 
   if (modal_open || io.WantTextInput) return ev;

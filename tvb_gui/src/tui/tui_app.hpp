@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -61,6 +62,7 @@ class TuiApp {
   uint64_t estimate_loaded_cache_bytes() const;
   uint64_t purge_inactive_ram_cache();
   std::vector<std::string> resolve_cohort_timeseries_gids() const;
+  std::vector<int> visible_tree_order() const;
   void toast(const std::string& msg);
 
   // State controls
@@ -142,17 +144,18 @@ class TuiApp {
   int sbi_epochs_ = 20;
   int sbi_forest_dim_ = 0;
   int analyzer_idx_ = 0;
-  int dag_scope_ = 0;
+  int analysis_slice_idx_ = 0;
   int ts_ch_offset_ = 0;
-  int catalog_sel_ = 0;
 
   SoftBrainCamera brain_cam_;
+  std::chrono::steady_clock::time_point last_anim_tick_{};
   RgbCanvas primary_canvas_;
   RgbCanvas secondary_canvas_;
   std::unordered_map<std::string, PosteriorResultData> forest_cache_;
 
   TuiTutorialState tutorial_;
   std::string last_toast_ = "READY — PRESS [F8] FOR MISSIONS, [:] FOR COMMANDS, [?] FOR KEYS";
+  std::string confirm_delete_gid_;
 
   // Text prompt modes (filter / import / palette)
   enum class PromptMode { None = 0, TreeFilter, ImportPath, CommandPalette };
@@ -163,6 +166,10 @@ class TuiApp {
   int queue_sel_ = 0;
 
   // Helpers
+  void close_all_modals(bool clear_prompt = true);
+  const dao::DataTypeRecord* find_cached_record(const std::string& gid) const;
+  std::string tree_group_key(const dao::DataTypeRecord& r) const;
+  void sync_selected_tree_idx();
   void tick_tutorial();
   int tutorial_target_ws() const;
   void run_tutorial_auto_step();
