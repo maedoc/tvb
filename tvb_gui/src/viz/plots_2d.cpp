@@ -99,15 +99,21 @@ void render_timeseries_viewer(const char* id, const TimeSeriesData& ts,
     return;
   }
 
+  state.voi = std::clamp(state.voi, 0, static_cast<int>(V - 1));
+  state.first_channel = std::clamp(state.first_channel, 0, static_cast<int>(std::max<int64_t>(0, S - 1)));
+  state.max_channels = std::clamp(state.max_channels, 1, static_cast<int>(std::min<int64_t>(24, S)));
+
   ImGui::SetNextItemWidth(70.0f);
   ImGui::InputInt("VOI", &state.voi);
   state.voi = std::clamp(state.voi, 0, static_cast<int>(V - 1));
   ImGui::SameLine();
   ImGui::SetNextItemWidth(90.0f);
   ImGui::SliderInt("StartCh", &state.first_channel, 0, static_cast<int>(std::max<int64_t>(0, S - 1)));
+  state.first_channel = std::clamp(state.first_channel, 0, static_cast<int>(std::max<int64_t>(0, S - 1)));
   ImGui::SameLine();
   ImGui::SetNextItemWidth(70.0f);
   ImGui::SliderInt("NCh", &state.max_channels, 1, static_cast<int>(std::min<int64_t>(24, S)));
+  state.max_channels = std::clamp(state.max_channels, 1, static_cast<int>(std::min<int64_t>(24, S)));
   ImGui::SameLine();
   ImGui::SetNextItemWidth(80.0f);
   ImGui::SliderFloat("Spacing", &state.channel_spacing, 0.2f, 10.0f, "%.1f");
@@ -137,8 +143,7 @@ void render_timeseries_viewer(const char* id, const TimeSeriesData& ts,
   if (ImPlot::BeginPlot("##ts_main", ImVec2(-1.0f, avail_h))) {
     ImPlot::SetupAxes("Time (ms)", "Channels");
     ImPlot::SetupAxisLimits(ImAxis_X1, state.brush_t0, state.brush_t1, ImPlotCond_Always);
-    const int n_show = std::min(state.max_channels, static_cast<int>(S) - state.first_channel);
-    std::vector<double> ys(static_cast<size_t>(T));
+    const int n_show = std::max(0, std::min(state.max_channels, static_cast<int>(S) - state.first_channel));
 
     auto plot_dataset = [&](const TimeSeriesData* dts, const char* suffix, float weight, float alpha) {
       if (!dts || dts->data.empty() || dts->shape[0] <= 0) return;
@@ -243,7 +248,15 @@ void render_connectivity_2d_editor(
   if (state.editable) {
     ImGui::SameLine();
     ImGui::SetNextItemWidth(85.0f);
-    ImGui::InputFloat("Scale", &state.scale_factor, 0.1f, 0.5f, "%.2f");
+    if (ImGui::InputFloat("Scale", &state.scale_factor, 0.1f, 0.5f, "%.2f")) {
+      state.scale_factor = std::max(0.0f, state.scale_factor);
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("SCALE ALL")) {
+      const double sf = std::max(0.0, static_cast<double>(state.scale_factor));
+      for (double& w : conn.weights) w *= sf;
+      conn.configure();
+    }
     if (state.selected_tgt >= 0 && state.selected_src >= 0 &&
         state.selected_tgt < N && state.selected_src < N) {
       ImGui::SameLine();
@@ -277,6 +290,12 @@ void render_connectivity_2d_editor(
   const float h = std::max(220.0f, ImGui::GetContentRegionAvail().y - 10.0f);
   if (state.view_tab == 0 || state.view_tab == 1) {
     const auto& mat = (state.view_tab == 0) ? conn.weights : conn.tract_lengths;
+    if (mat.size() != static_cast<size_t>(N) * static_cast<size_t>(N)) {
+      ImGui::TextDisabled("%s matrix unavailable or dimension mismatch.",
+                          state.view_tab == 0 ? "Weights" : "Tract lengths");
+      ImGui::PopID();
+      return;
+    }
     const auto [it_min, it_max] = std::minmax_element(mat.begin(), mat.end());
     const double vmin = *it_min;
     const double vmax = std::max(vmin + 1e-6, *it_max);
@@ -467,76 +486,14 @@ void render_phase_plane_explorer(const char* id, PhasePlaneState& state,
     if ((p % 3) != 2 && p + 1 < n_show_p) ImGui::SameLine();
   }
 
-  // Batched SIMD grid dfun evaluation.
-  // P1#4: these per-frame scalars are always needed by the drawing code below,
-  // but the expensive G×G dispatch + scratch allocation is skipped whenever the
-  // model/vars/params/view-window are unchanged since the previous frame.
   const int G = std::clamp(state.grid_res, 12, 48);
   const int n_grid = G * G;
   const int M = std::max(1, info->n_modes);
-  const double dx_grid = (state.x_max - state.x_min) / static_cast<double>(G - 1);
-  const double dy_grid = (state.y_max - state.y_min) / static_cast<double>(G - 1);
   const float* derived_ptr =
       cat->default_derived.empty() ? nullptr : cat->default_derived.data();
   const tvb::IsaKind isa = tvb::resolve_executor_isa();
-  // P1#4: bind directly onto the persistent cached vectors — on a cache
-  // hit we skip ALL per-frame allocation + copy (zero heap traffic), and on a
-  // miss we write straight into cached_fx/cached_fy (no copy-back).
   std::vector<double>& fx = state.cached_fx;
   std::vector<double>& fy = state.cached_fy;
-
-  if (!state.dfun_cache_valid(n_grid)) {
-    fx.assign(static_cast<size_t>(n_grid), 0.0);
-    fy.assign(static_cast<size_t>(n_grid), 0.0);
-    std::vector<float> x_buf(static_cast<size_t>(info->n_svar * n_grid * M), 0.0f);
-    std::vector<float> c_buf(static_cast<size_t>(std::max(1, info->n_cvar) * n_grid * M), state.tonic_coupling);
-    std::vector<float> p_buf(static_cast<size_t>(n_grid * info->n_parm), 0.0f);
-    std::vector<float> dx_buf(static_cast<size_t>(info->n_svar * n_grid * M), 0.0f);
-
-    for (int n = 0; n < n_grid; ++n) {
-      for (int p = 0; p < info->n_parm; ++p) {
-        p_buf[static_cast<size_t>(n * info->n_parm + p)] = state.param_values[static_cast<size_t>(p)];
-      }
-    }
-    for (int sv = 0; sv < info->n_svar; ++sv) {
-      for (int j = 0; j < G; ++j) {
-        for (int i = 0; i < G; ++i) {
-          const int node = j * G + i;
-          float val = state.extra_svars[static_cast<size_t>(sv)];
-          if (sv == state.svar_x) val = static_cast<float>(state.x_min + i * dx_grid);
-          if (sv == state.svar_y) val = static_cast<float>(state.y_min + j * dy_grid);
-          for (int m = 0; m < M; ++m) {
-            x_buf[static_cast<size_t>((sv * n_grid + node) * M + m)] = val;
-          }
-        }
-      }
-    }
-
-    tvb::dispatch_dfun_isa_with_isa<1>(
-        isa, info->id, n_grid, M, info->n_parm, info->n_svar, info->n_cvar,
-        x_buf.data(), c_buf.data(), p_buf.data(), derived_ptr, nullptr, 0, dx_buf.data());
-
-    for (int n = 0; n < n_grid; ++n) {
-      fx[static_cast<size_t>(n)] = static_cast<double>(dx_buf[static_cast<size_t>((state.svar_x * n_grid + n) * M)]);
-      fy[static_cast<size_t>(n)] = static_cast<double>(dx_buf[static_cast<size_t>((state.svar_y * n_grid + n) * M)]);
-    }
-
-    // Persist the new cache key + result for the next frame.
-    state.cache_model_name = state.model_name;
-    state.cache_svar_x = state.svar_x;
-    state.cache_svar_y = state.svar_y;
-    state.cache_grid_res = state.grid_res;
-    state.cache_tonic = state.tonic_coupling;
-    state.cache_x_min = state.x_min;
-    state.cache_x_max = state.x_max;
-    state.cache_y_min = state.y_min;
-    state.cache_y_max = state.y_max;
-    state.cache_params = state.param_values;
-    state.cache_extra = state.extra_svars;
-    // P1#4: fx/fy already reference cached_fx/cached_fy, so the per-node
-    // writes above populate the persisted cache directly — no copy-back.
-    state.cache_valid = true;
-  }
 
   const float plot_h = std::max(220.0f, ImGui::GetContentRegionAvail().y - 10.0f);
   const char* xlabel = cat->svar_names[static_cast<size_t>(state.svar_x)].c_str();
@@ -546,10 +503,68 @@ void render_phase_plane_explorer(const char* id, PhasePlaneState& state,
     ImPlot::SetupAxesLimits(state.x_min, state.x_max, state.y_min, state.y_max, ImPlotCond_Once);
     ImPlot::SetupFinish();
 
+    // Sync view bounds BEFORE evaluating the cached dfun grid so pan/zoom has zero frame lag.
     const ImPlotRect lim = ImPlot::GetPlotLimits();
-    state.x_min = lim.X.Min; state.x_max = lim.X.Max;
-    state.y_min = lim.Y.Min; state.y_max = lim.Y.Max;
+    if (std::isfinite(lim.X.Min) && std::isfinite(lim.X.Max) && lim.X.Max > lim.X.Min &&
+        std::isfinite(lim.Y.Min) && std::isfinite(lim.Y.Max) && lim.Y.Max > lim.Y.Min) {
+      state.x_min = lim.X.Min; state.x_max = lim.X.Max;
+      state.y_min = lim.Y.Min; state.y_max = lim.Y.Max;
+    }
 
+    if (!state.dfun_cache_valid(n_grid)) {
+      const double dx_grid = (state.x_max - state.x_min) / static_cast<double>(G - 1);
+      const double dy_grid = (state.y_max - state.y_min) / static_cast<double>(G - 1);
+      fx.assign(static_cast<size_t>(n_grid), 0.0);
+      fy.assign(static_cast<size_t>(n_grid), 0.0);
+      std::vector<float> x_buf(static_cast<size_t>(info->n_svar * n_grid * M), 0.0f);
+      std::vector<float> c_buf(static_cast<size_t>(std::max(1, info->n_cvar) * n_grid * M), state.tonic_coupling);
+      std::vector<float> p_buf(static_cast<size_t>(n_grid * info->n_parm), 0.0f);
+      std::vector<float> dx_buf(static_cast<size_t>(info->n_svar * n_grid * M), 0.0f);
+
+      for (int n = 0; n < n_grid; ++n) {
+        for (int p = 0; p < info->n_parm; ++p) {
+          p_buf[static_cast<size_t>(n * info->n_parm + p)] = state.param_values[static_cast<size_t>(p)];
+        }
+      }
+      for (int sv = 0; sv < info->n_svar; ++sv) {
+        for (int j = 0; j < G; ++j) {
+          for (int i = 0; i < G; ++i) {
+            const int node = j * G + i;
+            float val = state.extra_svars[static_cast<size_t>(sv)];
+            if (sv == state.svar_x) val = static_cast<float>(state.x_min + i * dx_grid);
+            if (sv == state.svar_y) val = static_cast<float>(state.y_min + j * dy_grid);
+            for (int m = 0; m < M; ++m) {
+              x_buf[static_cast<size_t>((sv * n_grid + node) * M + m)] = val;
+            }
+          }
+        }
+      }
+
+      tvb::dispatch_dfun_isa_with_isa<1>(
+          isa, info->id, n_grid, M, info->n_parm, info->n_svar, info->n_cvar,
+          x_buf.data(), c_buf.data(), p_buf.data(), derived_ptr, nullptr, 0, dx_buf.data());
+
+      for (int n = 0; n < n_grid; ++n) {
+        fx[static_cast<size_t>(n)] = static_cast<double>(dx_buf[static_cast<size_t>((state.svar_x * n_grid + n) * M)]);
+        fy[static_cast<size_t>(n)] = static_cast<double>(dx_buf[static_cast<size_t>((state.svar_y * n_grid + n) * M)]);
+      }
+
+      state.cache_model_name = state.model_name;
+      state.cache_svar_x = state.svar_x;
+      state.cache_svar_y = state.svar_y;
+      state.cache_grid_res = state.grid_res;
+      state.cache_tonic = state.tonic_coupling;
+      state.cache_x_min = state.x_min;
+      state.cache_x_max = state.x_max;
+      state.cache_y_min = state.y_min;
+      state.cache_y_max = state.y_max;
+      state.cache_params = state.param_values;
+      state.cache_extra = state.extra_svars;
+      state.cache_valid = true;
+    }
+
+    const double draw_dx = (state.cache_x_max - state.cache_x_min) / static_cast<double>(G - 1);
+    const double draw_dy = (state.cache_y_max - state.cache_y_min) / static_cast<double>(G - 1);
     ImDrawList* dl = ImPlot::GetPlotDrawList();
     const auto& pal = ui::active_palette();
     const ImU32 qcol = ImGui::ColorConvertFloat4ToU32(ImVec4(pal.text_dim.x, pal.text_dim.y, pal.text_dim.z, 0.55f));
@@ -561,10 +576,10 @@ void render_phase_plane_explorer(const char* id, PhasePlaneState& state,
         const double uy = fy[static_cast<size_t>(n)];
         const double spd = std::sqrt(ux * ux + uy * uy);
         if (!std::isfinite(spd) || spd < 1e-9) continue;
-        const double x0 = state.x_min + i * dx_grid;
-        const double y0 = state.y_min + j * dy_grid;
-        const double len_x = (dx_grid * 1.4) * (ux / spd);
-        const double len_y = (dy_grid * 1.4) * (uy / spd);
+        const double x0 = state.cache_x_min + i * draw_dx;
+        const double y0 = state.cache_y_min + j * draw_dy;
+        const double len_x = (draw_dx * 1.4) * (ux / spd);
+        const double len_y = (draw_dy * 1.4) * (uy / spd);
         const ImVec2 p0 = ImPlot::PlotToPixels(x0, y0);
         const ImVec2 p1 = ImPlot::PlotToPixels(x0 + len_x, y0 + len_y);
         dl->AddLine(p0, p1, qcol, 1.0f);
@@ -572,10 +587,10 @@ void render_phase_plane_explorer(const char* id, PhasePlaneState& state,
       }
     }
 
-    draw_marching_zero_contour(fx, G, G, state.x_min, state.x_max, state.y_min, state.y_max,
-                               "dx/dt = 0", pal.accent);
-    draw_marching_zero_contour(fy, G, G, state.x_min, state.x_max, state.y_min, state.y_max,
-                               "dy/dt = 0", pal.secondary);
+    draw_marching_zero_contour(fx, G, G, state.cache_x_min, state.cache_x_max,
+                               state.cache_y_min, state.cache_y_max, "dx/dt = 0", pal.accent);
+    draw_marching_zero_contour(fy, G, G, state.cache_x_min, state.cache_x_max,
+                               state.cache_y_min, state.cache_y_max, "dy/dt = 0", pal.secondary);
 
     // Click to integrate 2D projected orbit with 1-node dfun
     if (ImPlot::IsPlotHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
@@ -634,17 +649,24 @@ void render_matrix_analysis_viewer(const char* id, const MatrixAnalysisData& mat
 
   if (mat.analysis_kind == "CorrelationCoefficients" || mat.analysis_kind == "FcdMatrix" ||
       mat.analysis_kind == "CoherenceSpectrum" || mat.analysis_kind == "CrossCorrelation") {
-    int rows = 1, cols = 1;
-    const double* ptr = mat.array_data.data();
-    if (mat.shape.size() == 2) {
+    int rows = 0, cols = 0;
+    size_t offset = 0;
+    if (mat.shape.size() == 2 && mat.shape[0] > 0 && mat.shape[1] > 0) {
       rows = static_cast<int>(mat.shape[0]);
       cols = static_cast<int>(mat.shape[1]);
-    } else if (mat.shape.size() == 3) {
+    } else if (mat.shape.size() == 3 && mat.shape[0] > 0 && mat.shape[1] > 0 && mat.shape[2] > 0) {
       const int S = std::clamp(slice_idx, 0, static_cast<int>(mat.shape[0] - 1));
       rows = static_cast<int>(mat.shape[1]);
       cols = static_cast<int>(mat.shape[2]);
-      ptr += static_cast<size_t>(S * rows * cols);
+      offset = static_cast<size_t>(S) * static_cast<size_t>(rows) * static_cast<size_t>(cols);
     }
+    const size_t needed = offset + static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    if (rows <= 0 || cols <= 0 || needed == 0 || needed > mat.array_data.size()) {
+      ImGui::TextDisabled("Incomplete or empty matrix analysis data.");
+      ImGui::PopID();
+      return;
+    }
+    const double* ptr = mat.array_data.data() + offset;
     const double vmin = (mat.analysis_kind == "CoherenceSpectrum") ? 0.0 : -1.0;
     const double vmax = 1.0;
     const ImPlotColormap cmap = (mat.analysis_kind == "CoherenceSpectrum")
@@ -661,14 +683,20 @@ void render_matrix_analysis_viewer(const char* id, const MatrixAnalysisData& mat
     ImPlot::ColormapScale("##scale", vmin, vmax, ImVec2(68.0f, h), "%.2f", 0, cmap);
     ImPlot::PopColormap();
   } else if (mat.analysis_kind == "FourierSpectrum") {
-    const int C = mat.shape.empty() ? 1 : static_cast<int>(mat.shape[0]);
     const int F = static_cast<int>(mat.frequencies.size());
+    const int C_decl = (mat.shape.empty() || mat.shape[0] <= 0) ? 1 : static_cast<int>(mat.shape[0]);
+    const int C = (F > 0) ? std::min(C_decl, static_cast<int>(mat.array_data.size() / static_cast<size_t>(F))) : 0;
+    if (C <= 0 || F <= 0) {
+      ImGui::TextDisabled("Empty Fourier spectrum.");
+      ImGui::PopID();
+      return;
+    }
     if (ImPlot::BeginPlot(mat.title.c_str(), ImVec2(-1.0f, h))) {
       ImPlot::SetupAxes("Frequency (Hz)", "Power (log10)");
       std::vector<double> logp(static_cast<size_t>(F));
       for (int c = 0; c < std::min(C, 12); ++c) {
         for (int f = 0; f < F; ++f) {
-          const double v = mat.array_data[static_cast<size_t>(c * F + f)];
+          const double v = mat.array_data[static_cast<size_t>(c) * static_cast<size_t>(F) + static_cast<size_t>(f)];
           logp[static_cast<size_t>(f)] = std::log10(std::max(1e-12, v));
         }
         const std::string lbl = (static_cast<size_t>(c) < mat.labels.size())
@@ -682,8 +710,14 @@ void render_matrix_analysis_viewer(const char* id, const MatrixAnalysisData& mat
     const int F = static_cast<int>(mat.shape[0]);
     const int T = static_cast<int>(mat.shape[1]);
     const int C = static_cast<int>(mat.shape[2]);
-    const int ch = std::clamp(slice_idx, 0, std::max(0, C - 1));
-    std::vector<double> grid(static_cast<size_t>(F * T));
+    if (F <= 0 || T <= 0 || C <= 0 ||
+        static_cast<size_t>(F) * static_cast<size_t>(T) * static_cast<size_t>(C) > mat.array_data.size()) {
+      ImGui::TextDisabled("Incomplete wavelet scalogram data.");
+      ImGui::PopID();
+      return;
+    }
+    const int ch = std::clamp(slice_idx, 0, C - 1);
+    std::vector<double> grid(static_cast<size_t>(F) * static_cast<size_t>(T));
     double mx = 1e-9;
     for (int f = 0; f < F; ++f) {
       for (int t = 0; t < T; ++t) {
@@ -704,6 +738,11 @@ void render_matrix_analysis_viewer(const char* id, const MatrixAnalysisData& mat
     ImPlot::PopColormap();
   } else if (mat.analysis_kind == "PrincipalComponents") {
     const int D = static_cast<int>(mat.time_axis.size());
+    if (D <= 0) {
+      ImGui::TextDisabled("Empty PCA results.");
+      ImGui::PopID();
+      return;
+    }
     if (ImPlot::BeginPlot("PCA Explained Variance Ratio", ImVec2(-1.0f, h))) {
       ImPlot::SetupAxes("Component", "Explained Variance Ratio");
       ImPlot::PlotBars("Variance", mat.time_axis.data(), D, 0.65, 1.0,
@@ -711,8 +750,20 @@ void render_matrix_analysis_viewer(const char* id, const MatrixAnalysisData& mat
       ImPlot::EndPlot();
     }
   } else if (mat.analysis_kind == "ConnectivityMeasure" && mat.shape.size() == 2) {
+    if (mat.shape[0] <= 0 || mat.shape[1] <= 0) {
+      ImGui::TextDisabled("Empty ConnectivityMeasure results.");
+      ImGui::PopID();
+      return;
+    }
+    const int R = static_cast<int>(std::min<int64_t>(5, mat.shape[0]));
     const int N = static_cast<int>(mat.shape[1]);
-    const int row = std::clamp(slice_idx, 0, 4);
+    const int row = std::clamp(slice_idx, 0, R - 1);
+    const size_t offset = static_cast<size_t>(row) * static_cast<size_t>(N);
+    if (offset + static_cast<size_t>(N) > mat.array_data.size()) {
+      ImGui::TextDisabled("Incomplete ConnectivityMeasure data.");
+      ImGui::PopID();
+      return;
+    }
     const char* metric_names[5] = {"In Strength", "Out Strength", "Degree", "Clustering Coeff", "Nodal Efficiency"};
     if (mat.frequencies.size() >= 3) {
       ImGui::TextColored(pal.accent, "Global Efficiency: %.4f  |  Mean Clustering: %.4f  |  Density: %.4f",
@@ -720,7 +771,7 @@ void render_matrix_analysis_viewer(const char* id, const MatrixAnalysisData& mat
     }
     if (ImPlot::BeginPlot(metric_names[row], ImVec2(-1.0f, h - 24.0f))) {
       ImPlot::SetupAxes("Region", metric_names[row]);
-      ImPlot::PlotBars(metric_names[row], mat.array_data.data() + static_cast<size_t>(row * N), N,
+      ImPlot::PlotBars(metric_names[row], mat.array_data.data() + offset, N,
                        0.7, 0.0, ImPlotSpec(ImPlotProp_FillColor, pal.secondary));
       ImPlot::EndPlot();
     }

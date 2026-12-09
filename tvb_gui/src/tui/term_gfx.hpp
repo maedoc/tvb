@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <ftxui/dom/elements.hpp>
 
@@ -45,6 +46,10 @@ class TermGfxPresenter {
   TermGfxPresenter();
 
   bool in_tmux() const { return in_tmux_; }
+  bool has_emitted_kitty() const { return has_emitted_kitty_; }
+
+  // Marks the start of a UI render pass so KittyDirect can detect disappeared slots.
+  void begin_frame();
 
   // Creates an FTXUI Element displaying `canvas` inside a resizable box using `mode`.
   // When `emit_to_stdout` is false (e.g., headless tests or when covered by modal),
@@ -53,22 +58,42 @@ class TermGfxPresenter {
                                      int min_cols, int min_rows,
                                      GfxMode mode, bool emit_to_stdout = true);
 
+  // Flushes deferred KittyDirect placements after FTXUI writes the screen buffer,
+  // honoring (hash, cols, rows, x0, y0) caching and deleting orphaned direct slots.
+  void flush_direct_draws();
+
   // Invalidates cached image IDs & emits Kitty delete-all (used on shutdown/mode switch/modal).
   void clear_all_kitty_images(bool emit_to_stdout = true);
+
+  // Records a deferred KittyDirect draw from CanvasNode::Render (do not write stdout in Render).
+  void queue_direct_draw(int slot, int x0, int y0, int cols, int rows, const RgbCanvas& canvas);
 
  private:
   struct SlotState {
     uint32_t active_id = 0;
-    uint32_t prev_id = 0;
     int flip = 0;
     uint64_t last_hash = 0;
     int last_cols = 0;
     int last_rows = 0;
+    int last_x0 = -1;
+    int last_y0 = -1;
+  };
+
+  struct PendingDirectDraw {
+    int slot = 0;
+    int x0 = 0;
+    int y0 = 0;
+    int cols = 0;
+    int rows = 0;
+    RgbCanvas canvas;
   };
 
   bool in_tmux_ = false;
   bool has_emitted_kitty_ = false;
+  bool frame_rendered_ = false;
   std::unordered_map<int, SlotState> slots_;
+  std::unordered_map<int, SlotState> direct_slots_;
+  std::vector<PendingDirectDraw> pending_direct_draws_;
 
   uint32_t ensure_uploaded(int slot, const RgbCanvas& canvas,
                            int cols, int rows, bool unicode_placeholder,

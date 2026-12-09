@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -135,6 +136,7 @@ struct AppContext {
   std::optional<PosteriorResultData> active_posterior_result;
   std::optional<MatrixAnalysisData> active_analysis;
   std::optional<PseSweepGroupData> active_pse;
+  std::unordered_map<std::string, PosteriorResultData> forest_cache;
 
   int active_subnet_idx = 0;
   SweepUiState sweep_ui;
@@ -169,6 +171,7 @@ struct AppContext {
   void push_toast_banner(NoticeSeverity sev, const std::string& title,
                          const std::string& body, double lifetime_s = 5.5);
   void refresh_project_state();
+  void switch_project(const dao::ProjectRecord& proj);
   void select_and_load_gid(const std::string& gid);
   void generate_synthetic_test_kit();
   void pin_to_sweep(const SweepTargetInfo& st);
@@ -207,7 +210,6 @@ class StudioApp {
   bool show_help_modal_ = false;
   bool show_quit_modal_ = false;
   bool should_quit_ = false;
-  char new_project_buf_[64]{};
   char tree_filter_buf_[64]{};
   unsigned int dock_id_ = 0;
   bool dock_built_[6]{};

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <thread>
 
@@ -185,6 +186,28 @@ void push_ring(std::vector<T>& vec, T v, size_t max_len) {
   }
 }
 
+uint64_t safe_file_size(const fs::path& p) {
+  std::error_code ec;
+  if (!fs::exists(p, ec) || ec) return 0;
+  const auto sz = fs::file_size(p, ec);
+  return ec ? 0 : static_cast<uint64_t>(sz);
+}
+
+uint64_t sat_mul_u64(uint64_t a, uint64_t b) {
+  if (a == 0 || b == 0) return 0;
+  if (a > std::numeric_limits<uint64_t>::max() / b) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+  return a * b;
+}
+
+uint64_t sat_add_u64(uint64_t a, uint64_t b) {
+  if (a > std::numeric_limits<uint64_t>::max() - b) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+  return a + b;
+}
+
 }  // namespace
 
 ResourceMonitor::ResourceMonitor() {
@@ -241,11 +264,12 @@ void ResourceMonitor::sample_disk(const std::string& storage_root) {
 
   uint64_t dl_bytes = 0;
   const fs::path dl_dir = root / "cache" / "downloads";
-  if (fs::exists(dl_dir, ec) && fs::is_directory(dl_dir, ec)) {
+  if (fs::exists(dl_dir, ec) && !ec && fs::is_directory(dl_dir, ec) && !ec) {
     for (auto it = fs::directory_iterator(dl_dir, fs::directory_options::skip_permission_denied, ec);
-         it != fs::directory_iterator(); it.increment(ec)) {
-      if (it->is_regular_file(ec)) {
-        dl_bytes += static_cast<uint64_t>(it->file_size(ec));
+         !ec && it != fs::directory_iterator(); it.increment(ec)) {
+      std::error_code entry_ec;
+      if (it->is_regular_file(entry_ec) && !entry_ec) {
+        dl_bytes = sat_add_u64(dl_bytes, safe_file_size(it->path()));
       }
     }
   }
@@ -314,22 +338,32 @@ WorkloadEstimate estimate_workload(int64_t n_regions, double sim_ms,
                                    const ResourceSnapshot& snap) {
   WorkloadEstimate est;
   est.n_runs = std::max<int64_t>(1, n_runs);
-  const double safe_period = std::max(0.05, monitor_period_ms);
-  est.emitted_frames_per_run =
-      std::max<int64_t>(1, static_cast<int64_t>(std::ceil(std::max(1.0, sim_ms) / safe_period)));
+  const double safe_period =
+      (std::isfinite(monitor_period_ms) && monitor_period_ms > 0.05) ? monitor_period_ms : 0.05;
+  const double safe_sim = (std::isfinite(sim_ms) && sim_ms > 1.0) ? sim_ms : 1.0;
+  const double frames_d = std::ceil(safe_sim / safe_period);
+  constexpr double kMaxFramesD = 1e15;
+  if (!std::isfinite(frames_d) || frames_d >= kMaxFramesD) {
+    est.emitted_frames_per_run = static_cast<int64_t>(kMaxFramesD);
+  } else {
+    est.emitted_frames_per_run = std::max<int64_t>(1, static_cast<int64_t>(frames_d));
+  }
   const uint64_t reg = static_cast<uint64_t>(std::max<int64_t>(1, n_regions));
-  const uint64_t per_run_trace =
-      static_cast<uint64_t>(est.emitted_frames_per_run) * reg * sizeof(float);
+  const uint64_t per_run_trace = sat_mul_u64(
+      sat_mul_u64(static_cast<uint64_t>(est.emitted_frames_per_run), reg),
+      static_cast<uint64_t>(sizeof(float)));
   // Sweeps / MC retain reduced metrics in memory (~128 bytes/run) + active worker trace buffers.
   const uint64_t workers = static_cast<uint64_t>(std::max(1, snap.logical_cores));
-  est.est_working_ram_bytes =
-      workers * per_run_trace + static_cast<uint64_t>(est.n_runs) * 256ULL;
+  est.est_working_ram_bytes = sat_add_u64(
+      sat_mul_u64(workers, per_run_trace),
+      sat_mul_u64(static_cast<uint64_t>(est.n_runs), 256ULL));
   // Saved H5 output (~summary bank or group metadata + compressed overhead)
   est.est_output_disk_bytes =
-      (est.n_runs == 1) ? std::max<uint64_t>(8192ULL, per_run_trace / 2ULL + 4096ULL)
-                        : (8192ULL + static_cast<uint64_t>(est.n_runs) * 192ULL);
+      (est.n_runs == 1)
+          ? std::max<uint64_t>(8192ULL, sat_add_u64(per_run_trace / 2ULL, 4096ULL))
+          : sat_add_u64(8192ULL, sat_mul_u64(static_cast<uint64_t>(est.n_runs), 192ULL));
 
-  if (snap.volume_free_bytes > 0 && est.est_output_disk_bytes * 2ULL > snap.volume_free_bytes) {
+  if (snap.volume_free_bytes > 0 && est.est_output_disk_bytes > snap.volume_free_bytes / 2ULL) {
     est.disk_warning = true;
   }
   if (snap.sys_ram_total_bytes > 0) {

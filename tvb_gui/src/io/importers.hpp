@@ -22,7 +22,7 @@ struct ImportResult {
 };
 
 // Auto-detect format (.h5, .zip [Connectivity/Surface/TVB-Project], .csv/.tsv/.txt,
-// .npy, .npz, .obj, .nii, .nii.gz) and persist imported datatypes into `dao`.
+// .npy, .obj, .nii, .nii.gz) and persist imported datatypes into `dao`.
 ImportResult import_file_auto(dao::ProjectDao& dao, int64_t project_id,
                               const std::string& path);
 

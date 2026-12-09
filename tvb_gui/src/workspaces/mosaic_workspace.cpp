@@ -17,6 +17,31 @@
 namespace tvb_gui {
 namespace workspaces {
 
+namespace {
+
+const char* monitor_kind_label(tvb::ir::MonitorKind k) {
+  using MK = tvb::ir::MonitorKind;
+  switch (k) {
+    case MK::Raw: return "Raw";
+    case MK::SubSample: return "SubSample";
+    case MK::TemporalAverage: return "TemporalAvg";
+    case MK::GlobalAverage: return "GlobalAvg";
+    case MK::SpatialAverage: return "SpatialAvg";
+    case MK::AfferentCoupling: return "AfferentCpl";
+    case MK::AfferentCouplingTemporalAverage: return "AfferentTAvg";
+    case MK::Projection: return "Projection";
+    case MK::EEG: return "EEG";
+    case MK::MEG: return "MEG";
+    case MK::iEEG: return "iEEG";
+    case MK::Bold: return "BOLD";
+    case MK::BoldRegionROI: return "BOLD_ROI";
+    case MK::BalloonWindkessel: return "BOLD(BW)";
+  }
+  return "Monitor";
+}
+
+}  // namespace
+
 void run_mosaic_workspace_primary(app::AppContext& ctx) {
   if (!ctx.editing_mosaic || !ctx.active_conn) {
     ctx.toast("Assign Connectivity + Mosaic before running simulation.");
@@ -77,10 +102,13 @@ void render_mosaic_workspace(app::AppContext& ctx) {
       std::string err;
       if (mos.validate(&err) && mos.validate_partition(N, &err)) {
         mos.gid = Uuid::generate();
-        ctx.dao->store_mosaic(ctx.active_project.id, mos, &(*ctx.active_conn), 0,
-                              {ctx.active_conn->gid.str()});
-        ctx.refresh_project_state();
-        ctx.toast("Saved MosaicNetwork: " + mos.title);
+        if (ctx.dao->store_mosaic(ctx.active_project.id, mos, &(*ctx.active_conn), 0,
+                                  {ctx.active_conn->gid.str()}, &err)) {
+          ctx.refresh_project_state();
+          ctx.toast("Saved MosaicNetwork: " + mos.title);
+        } else {
+          ctx.toast("Failed saving MosaicNetwork: " + err);
+        }
       } else {
         ctx.toast("Invalid Mosaic: " + err);
       }
@@ -117,9 +145,11 @@ void render_mosaic_workspace(app::AppContext& ctx) {
     ImGui::SameLine();
     ImGui::SetNextItemWidth(110.0f);
     ImGui::InputDouble("Length (ms)", &mos.simulation_length_ms, 100.0, 500.0, "%.0f");
+    mos.simulation_length_ms = std::max(1.0, mos.simulation_length_ms);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(90.0f);
     ImGui::InputDouble("Speed", &mos.conduction_speed, 0.5, 2.0, "%.2f");
+    mos.conduction_speed = std::max(0.05, mos.conduction_speed);
 
     double master_dt = 1e9;
     for (const auto& sn : mos.subnets) master_dt = std::min(master_dt, sn.dt);
@@ -166,8 +196,11 @@ void render_mosaic_workspace(app::AppContext& ctx) {
     }
     for (size_t m = 0; m < mos.monitors.size(); ++m) {
       ImGui::PushID(static_cast<int>(2000 + m));
+      ImGui::TextColored(pal.accent, "%s", monitor_kind_label(mos.monitors[m].kind));
+      ImGui::SameLine();
       ImGui::SetNextItemWidth(75.0f);
       ImGui::InputDouble("Period", &mos.monitors[m].period, 1.0, 10.0, "%.1f");
+      mos.monitors[m].period = std::max(1e-3, mos.monitors[m].period);
       ImGui::SameLine();
       if (mos.monitors.size() > 1 && ImGui::SmallButton("X")) {
         mos.monitors.erase(mos.monitors.begin() + static_cast<long>(m));
@@ -201,11 +234,18 @@ void render_mosaic_workspace(app::AppContext& ctx) {
       ImGui::SameLine();
       ImGui::SetNextItemWidth(90.0f);
       ImGui::InputDouble("dt (ms)", &sn.dt, 0.05, 0.25, "%.3f");
+      sn.dt = std::max(1e-3, sn.dt);
 
       ImGui::SetNextItemWidth(110.0f);
       ImGui::InputDouble("Noise nsig", &sn.noise_nsig, 0.001, 0.01, "%.4f");
-      if (sn.noise_nsig > 0.0 && sn.integrator == tvb::ir::IntegratorKind::Heun) {
-        sn.integrator = tvb::ir::IntegratorKind::HeunStochastic;
+      sn.noise_nsig = std::max(0.0, sn.noise_nsig);
+      if (sn.noise_nsig > 0.0) {
+        if (sn.integrator == tvb::ir::IntegratorKind::Euler)
+          sn.integrator = tvb::ir::IntegratorKind::EulerStochastic;
+        else if (sn.integrator == tvb::ir::IntegratorKind::Heun)
+          sn.integrator = tvb::ir::IntegratorKind::HeunStochastic;
+        else if (sn.integrator == tvb::ir::IntegratorKind::Identity)
+          sn.integrator = tvb::ir::IntegratorKind::IdentityStochastic;
       }
       ImGui::SameLine();
       ImGui::SetNextItemWidth(100.0f);

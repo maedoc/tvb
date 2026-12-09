@@ -117,6 +117,7 @@ struct LivePreviewSnapshot {
 
 struct JobCompletionEvent {
   uint64_t job_id = 0;
+  int64_t project_id = 0;
   bool success = false;
   bool cancelled = false;
   JobKind kind = JobKind::Idle;
@@ -130,6 +131,7 @@ struct JobCompletionEvent {
 
 struct QueuedJobInfo {
   uint64_t id = 0;
+  int64_t project_id = 0;
   JobKind kind = JobKind::Idle;
   std::string title;
   double est_duration_s = -1.0;  // <0 when unknown
@@ -148,6 +150,7 @@ struct CompletedJobRecord {
 struct QueueSnapshot {
   bool has_active = false;
   uint64_t active_id = 0;
+  int64_t active_project_id = 0;
   JobKind active_kind = JobKind::Idle;
   std::string active_title;
   std::string active_status = "IDLE";
@@ -197,11 +200,13 @@ class JobManager {
   double active_eta_seconds() const;
   double total_queue_eta_seconds() const;
 
-  void request_cancel();  // cancels the active job; queued jobs continue
+  void request_cancel();  // cancels active job, or head queued job if idle
   bool cancel_queued_job(uint64_t job_id);
   bool move_queued_job(uint64_t job_id, int delta);  // -1 = up, +1 = down
   size_t clear_queued();
   void cancel_all();  // clears queue AND cancels active job
+  bool has_jobs_for_project(int64_t project_id) const;
+  size_t cancel_jobs_for_project(int64_t project_id);
   void clear_history();
   void wait();  // waits until active job AND all queued jobs finish
 
@@ -261,12 +266,15 @@ class JobManager {
   bool launch_generic_task(JobKind kind, const std::string& label,
                            std::function<JobCompletionEvent(const std::atomic<bool>&)> task,
                            double work_units = 1.0,
-                           const std::string& display_title = "");
+                           const std::string& display_title = "",
+                           int64_t project_id = 0);
 
  private:
   struct QueuedTask {
     uint64_t id = 0;
+    int64_t project_id = 0;
     JobKind kind = JobKind::Idle;
+    int eta_bucket = 0;
     std::string title;
     std::string initial_status;
     double work_units = 1.0;
@@ -289,9 +297,13 @@ class JobManager {
 
   bool active_running_ = false;
   uint64_t active_id_ = 0;
+  int64_t active_project_id_ = 0;
   JobKind active_kind_val_ = JobKind::Idle;
+  int active_eta_bucket_ = 0;
   std::string active_title_;
   double active_work_units_ = 1.0;
+  int active_progress_updates_ = 0;
+  double active_initial_progress_ = 0.0;
   std::chrono::steady_clock::time_point started_at_;
   std::string status_text_ = "IDLE";
   LivePreviewSnapshot snapshot_;
@@ -309,15 +321,24 @@ class JobManager {
   void dispatcher_loop();
   bool enqueue_task(JobKind kind, const std::string& title,
                     const std::string& initial_status, double work_units,
-                    std::function<JobCompletionEvent(const std::atomic<bool>&)> task);
+                    std::function<JobCompletionEvent(const std::atomic<bool>&)> task,
+                    int64_t project_id = 0, int eta_subkind = 0);
   void set_status(const std::string& s, double prog);
   void push_completed_locked(JobCompletionEvent ev);
   void push_notice_locked(NoticeSeverity sev, const std::string& title,
                           const std::string& body, bool desktop_worthy = false);
   double compute_active_eta_locked(double elapsed_s) const;
-  double estimate_job_duration_locked(JobKind kind, double work_units,
+  double estimate_job_duration_locked(int eta_bucket, double work_units,
                                       double active_elapsed_s) const;
 };
+
+// Shared summary-feature extraction helper used by both cohort SBI and Stage-4 UI.
+std::vector<double> extract_ts_summary_features(
+    const TimeSeriesData& ts,
+    const std::vector<std::string>& feature_names,
+    double burn_in_ms,
+    const ConnectivityData* conn,
+    std::string* err = nullptr);
 
 // P0#2: SBI prior round-trip + analytical prior-std helpers.
 //

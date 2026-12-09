@@ -32,5 +32,8 @@ void render_quit_confirm_modal(app::AppContext& ctx, bool* p_show_modal,
 // posix_spawn/osascript; safe no-op on other platforms or headless tests).
 void send_desktop_notification(const std::string& title, const std::string& body);
 
+// Reaps finished desktop-notification subprocesses spawned by this module.
+void reap_desktop_notifications();
+
 }  // namespace ui
 }  // namespace tvb_gui
