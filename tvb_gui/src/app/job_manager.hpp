@@ -7,12 +7,14 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <queue>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "../core/datatypes.hpp"
@@ -114,14 +116,65 @@ struct LivePreviewSnapshot {
 };
 
 struct JobCompletionEvent {
+  uint64_t job_id = 0;
   bool success = false;
   bool cancelled = false;
   JobKind kind = JobKind::Idle;
   std::string title;
   std::string message;
+  double duration_seconds = 0.0;
+  size_t remaining_in_queue = 0;
   std::vector<std::string> created_gids;
   std::vector<std::string> created_types;
 };
+
+struct QueuedJobInfo {
+  uint64_t id = 0;
+  JobKind kind = JobKind::Idle;
+  std::string title;
+  double est_duration_s = -1.0;  // <0 when unknown
+};
+
+struct CompletedJobRecord {
+  uint64_t id = 0;
+  JobKind kind = JobKind::Idle;
+  std::string title;
+  std::string message;
+  bool success = false;
+  bool cancelled = false;
+  double duration_seconds = 0.0;
+};
+
+struct QueueSnapshot {
+  bool has_active = false;
+  uint64_t active_id = 0;
+  JobKind active_kind = JobKind::Idle;
+  std::string active_title;
+  std::string active_status = "IDLE";
+  double active_progress_01 = 0.0;
+  double active_elapsed_s = 0.0;
+  double active_eta_s = -1.0;  // <0 when unknown
+
+  std::vector<QueuedJobInfo> queued;
+  double total_eta_s = -1.0;   // active remaining + estimated queued (<0 when unknown)
+  bool total_eta_partial = false;  // true if some queued jobs lack an estimate
+
+  std::vector<CompletedJobRecord> recent_history;
+  int session_completed_count = 0;
+  int session_failed_count = 0;
+};
+
+enum class NoticeSeverity { Info, Success, Warning, Error };
+
+struct QueueNotice {
+  NoticeSeverity severity = NoticeSeverity::Info;
+  std::string title;
+  std::string body;
+  bool desktop_worthy = false;  // true for job/queue completion milestones
+};
+
+const char* job_kind_badge(JobKind k);
+std::string format_duration_short(double seconds);
 
 class JobManager {
  public:
@@ -131,16 +184,31 @@ class JobManager {
   JobManager(const JobManager&) = delete;
   JobManager& operator=(const JobManager&) = delete;
 
-  bool is_busy() const { return running_.load(); }
+  bool is_busy() const { return running_.load() || queued_count_.load() > 0; }
+  bool is_running() const { return running_.load(); }
+  size_t queued_count() const { return queued_count_.load(); }
+  size_t total_pending_count() const {
+    return (running_.load() ? 1u : 0u) + queued_count_.load();
+  }
   JobKind active_kind() const { return active_kind_.load(); }
   double progress_01() const { return progress_01_.load(); }
   std::string status_text() const;
   double elapsed_seconds() const;
-  void request_cancel();
-  void wait();
+  double active_eta_seconds() const;
+  double total_queue_eta_seconds() const;
 
+  void request_cancel();  // cancels the active job; queued jobs continue
+  bool cancel_queued_job(uint64_t job_id);
+  bool move_queued_job(uint64_t job_id, int delta);  // -1 = up, +1 = down
+  size_t clear_queued();
+  void cancel_all();  // clears queue AND cancels active job
+  void clear_history();
+  void wait();  // waits until active job AND all queued jobs finish
+
+  QueueSnapshot queue_snapshot() const;
   LivePreviewSnapshot live_snapshot() const;
   std::vector<JobCompletionEvent> poll_completed();
+  std::vector<QueueNotice> poll_notices();
 
   bool launch_single_simulation(dao::ProjectDao& dao, int64_t project_id,
                                 const MosaicConfigData& mosaic,
@@ -191,24 +259,64 @@ class JobManager {
                                const ConnectivityData* fallback_conn = nullptr);
 
   bool launch_generic_task(JobKind kind, const std::string& label,
-                           std::function<JobCompletionEvent(const std::atomic<bool>&)> task);
+                           std::function<JobCompletionEvent(const std::atomic<bool>&)> task,
+                           double work_units = 1.0,
+                           const std::string& display_title = "");
 
  private:
+  struct QueuedTask {
+    uint64_t id = 0;
+    JobKind kind = JobKind::Idle;
+    std::string title;
+    std::string initial_status;
+    double work_units = 1.0;
+    bool was_queued = false;
+    std::function<JobCompletionEvent(const std::atomic<bool>&)> task;
+  };
+
   std::atomic<bool> running_{false};
+  std::atomic<size_t> queued_count_{0};
   std::atomic<bool> cancel_requested_{false};
   std::atomic<double> progress_01_{0.0};
   std::atomic<JobKind> active_kind_{JobKind::Idle};
-  std::chrono::steady_clock::time_point started_at_;
 
   mutable std::mutex state_mutex_;
+  std::condition_variable queue_cv_;
+  std::condition_variable idle_cv_;
+  bool shutting_down_ = false;
+  bool dispatcher_started_ = false;
+  uint64_t next_job_id_ = 1;
+
+  bool active_running_ = false;
+  uint64_t active_id_ = 0;
+  JobKind active_kind_val_ = JobKind::Idle;
+  std::string active_title_;
+  double active_work_units_ = 1.0;
+  std::chrono::steady_clock::time_point started_at_;
   std::string status_text_ = "IDLE";
   LivePreviewSnapshot snapshot_;
-  std::vector<JobCompletionEvent> completed_;
-  std::thread worker_;
 
-  void join_previous();
+  std::deque<QueuedTask> queue_;
+  std::unordered_map<int, double> ema_sec_per_unit_;
+  std::vector<CompletedJobRecord> history_;
+  int session_completed_count_ = 0;
+  int session_failed_count_ = 0;
+  std::vector<JobCompletionEvent> completed_;
+  std::vector<QueueNotice> notices_;
+  std::thread dispatcher_;
+
+  void ensure_dispatcher_locked();
+  void dispatcher_loop();
+  bool enqueue_task(JobKind kind, const std::string& title,
+                    const std::string& initial_status, double work_units,
+                    std::function<JobCompletionEvent(const std::atomic<bool>&)> task);
   void set_status(const std::string& s, double prog);
-  void push_completed(JobCompletionEvent ev);
+  void push_completed_locked(JobCompletionEvent ev);
+  void push_notice_locked(NoticeSeverity sev, const std::string& title,
+                          const std::string& body, bool desktop_worthy = false);
+  double compute_active_eta_locked(double elapsed_s) const;
+  double estimate_job_duration_locked(JobKind kind, double work_units,
+                                      double active_elapsed_s) const;
 };
 
 // P0#2: SBI prior round-trip + analytical prior-std helpers.

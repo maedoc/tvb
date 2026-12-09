@@ -87,7 +87,8 @@ void render_mosaic_workspace(app::AppContext& ctx) {
     }
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.30f));
-    if (ImGui::Button("RUN SIMULATION [F5]")) run_mosaic_workspace_primary(ctx);
+    const char* sim_btn = ctx.jobs.is_busy() ? "+ QUEUE SIMULATION [F5]" : "RUN SIMULATION [F5]";
+    if (ImGui::Button(sim_btn)) run_mosaic_workspace_primary(ctx);
     ImGui::PopStyleColor();
     ImGui::SameLine();
     if (ImGui::Button("SPLIT LH / RH SUBNETWORKS")) {

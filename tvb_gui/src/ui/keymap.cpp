@@ -17,6 +17,7 @@ const std::vector<KeyHelpEntry>& shortcut_help_entries() {
       {"F1..F6 / Ctrl+1..6", "Switch workspace (DATA / MOSAIC / SWEEP / SBI / ANALYZE / VIZ; Cmd=Ctrl on macOS)", "Global"},
       {"F7  /  Ctrl+I", "Toggle System Telemetry HUD (CPU / RAM / Disk)", "Global"},
       {"F8  /  Ctrl+U", "Toggle Interactive Tutorial Missions ([ / ] Prev/Next step)", "Global"},
+      {"F9  /  Ctrl+J", "Toggle Background Work Queue & ETA Panel", "Global"},
       {"Ctrl+K  or  :", "Open Command Palette (Cmd+K on macOS)", "Global"},
       {"Ctrl+Tab", "Cycle focus across docked panes (Cmd+Tab on macOS)", "Global"},
       {"y / p / m", "Yank GID / Paste-Drop / Mark or Unmark for Cohort Batch", "Global"},
@@ -71,6 +72,10 @@ KeyActionEvent poll_global_shortcuts(bool modal_open) {
   }
   if ((mod && ImGui::IsKeyPressed(ImGuiKey_U, false)) || ImGui::IsKeyPressed(ImGuiKey_F8, false)) {
     ev.toggle_tutorial = true;
+    return ev;
+  }
+  if ((mod && ImGui::IsKeyPressed(ImGuiKey_J, false)) || ImGui::IsKeyPressed(ImGuiKey_F9, false)) {
+    ev.toggle_queue = true;
     return ev;
   }
   if (mod && ImGui::IsKeyPressed(ImGuiKey_Tab, false)) {

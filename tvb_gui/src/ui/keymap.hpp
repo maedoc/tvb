@@ -36,6 +36,7 @@ struct KeyActionEvent {
   bool toggle_crt_overlay = false;
   bool toggle_telemetry = false;
   bool toggle_tutorial = false;
+  bool toggle_queue = false;
   bool cycle_tree_grouping = false;
   bool toggle_mark_selected = false;
   int tutorial_step_delta = 0;

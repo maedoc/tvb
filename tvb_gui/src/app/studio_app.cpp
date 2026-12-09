@@ -17,6 +17,7 @@
 
 #include "../analyzers/native_analyzers.hpp"
 #include "../io/importers.hpp"
+#include "../ui/queue_panel.hpp"
 #include "../ui/telemetry_hud.hpp"
 #include "../ui/theme.hpp"
 #include "../ui/trait_inspector.hpp"
@@ -59,6 +60,20 @@ void AppContext::toast(const std::string& msg) {
   last_toast = msg;
   log_lines.push_back(msg);
   if (log_lines.size() > 64) log_lines.erase(log_lines.begin());
+}
+
+void AppContext::push_toast_banner(NoticeSeverity sev, const std::string& title,
+                                   const std::string& body, double lifetime_s) {
+  ToastBanner b;
+  b.id = next_toast_id++;
+  b.severity = sev;
+  b.title = title;
+  b.body = body;
+  b.created_at = std::chrono::steady_clock::now();
+  b.lifetime_s = lifetime_s;
+  toast_banners.push_back(std::move(b));
+  if (toast_banners.size() > 16) toast_banners.erase(toast_banners.begin());
+  toast(title + ": " + body);
 }
 
 void AppContext::refresh_project_state() {
@@ -424,7 +439,7 @@ bool StudioApp::init(const std::string& storage_root, std::string* err) {
 }
 
 void StudioApp::shutdown() {
-  ctx_.jobs.request_cancel();
+  ctx_.jobs.cancel_all();
   ctx_.jobs.wait();
   ctx_.gl_viewport.shutdown();
   if (ctx_.dao) ctx_.dao->close();
@@ -493,7 +508,9 @@ std::vector<ui::PaletteCommand> StudioApp::build_palette_commands() {
          ctx_.toast("Synced " + std::to_string(n) + " H5 file(s).");
        }},
       {"Exec", "Run Active Workspace Simulation / Job", "F5", [this]() { trigger_active_workspace_run(); }},
+      {"Exec", "Open Work Queue & ETA Panel", "F9", [this]() { ctx_.show_queue_panel = !ctx_.show_queue_panel; }},
       {"Exec", "Cancel Active Background Job", "Esc", [this]() { ctx_.jobs.request_cancel(); }},
+      {"Exec", "Stop All Active & Queued Jobs", "", [this]() { ctx_.jobs.cancel_all(); }},
       {"UI", "Cycle Retro Theme (CRT / Amber / Synthwave / Borland)", "Ctrl+T", []() { ui::cycle_theme(); }},
       {"UI", "Reset Current Workspace Dock Layout", "", [this]() { ctx_.request_layout_rebuild = true; }},
       {"Help", "Show Keyboard Shortcuts Matrix", "?", [this]() { show_help_modal_ = !show_help_modal_; }},
@@ -591,6 +608,27 @@ void StudioApp::render_top_hud() {
   if (ctx_.show_telemetry_panel) ImGui::PopStyleColor();
 
   ImGui::SameLine();
+  {
+    const auto qsnap = ctx_.jobs.queue_snapshot();
+    const size_t n_pend = (qsnap.has_active ? 1u : 0u) + qsnap.queued.size();
+    std::string qbtn = "Q:" + std::to_string(n_pend);
+    if (n_pend > 0 && qsnap.total_eta_s >= 0.0) {
+      qbtn += " ~" + format_duration_short(qsnap.total_eta_s);
+      if (qsnap.total_eta_partial) qbtn += "+";
+    }
+    const bool hl = ctx_.show_queue_panel || n_pend > 0;
+    if (hl) {
+      const ImVec4 c = (n_pend > 0) ? pal.secondary : pal.accent;
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(c.x, c.y, c.z, 0.32f));
+    }
+    if (ImGui::SmallButton(qbtn.c_str())) ctx_.show_queue_panel = !ctx_.show_queue_panel;
+    if (hl) ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("Toggle Work Queue & ETA panel [F9 / Ctrl+J]");
+    }
+  }
+
+  ImGui::SameLine();
   if (ui::crt_overlay_enabled()) ImGui::PushStyleColor(ImGuiCol_Border, pal.accent);
   if (ImGui::SmallButton("CRT")) ui::toggle_crt_overlay();
   if (ui::crt_overlay_enabled()) ImGui::PopStyleColor();
@@ -602,12 +640,11 @@ void StudioApp::render_top_hud() {
   ImGui::SameLine();
 
   if (ctx_.jobs.is_busy()) {
-    ImGui::SetNextItemWidth(160.0f);
     const std::string ov = ctx_.jobs.status_text();
-    ui::draw_stepped_progress_bar(ctx_.jobs.progress_01(), ImVec2(170.0f, 20.0f), ov.c_str());
+    ui::draw_stepped_progress_bar(ctx_.jobs.progress_01(), ImVec2(150.0f, 20.0f), ov.c_str());
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.danger.x, pal.danger.y, pal.danger.z, 0.35f));
-    if (ImGui::SmallButton("ESC:STOP")) ctx_.jobs.request_cancel();
+    if (ImGui::SmallButton("STOP")) ctx_.jobs.request_cancel();
     ImGui::PopStyleColor();
   } else {
     ui::draw_led_badge("IDLE", pal.accent, true);
@@ -914,13 +951,29 @@ void StudioApp::render_bottom_status_bar() {
   ImGui::SameLine(std::max(440.0f, vp->WorkSize.x - 535.0f));
   ui::render_status_bar_telemetry_strip(ctx_.resource_monitor, &ctx_.show_telemetry_panel);
   ImGui::SameLine();
-  ImGui::TextColored(pal.text_dim, " | %.0f FPS | F7 Sys | F8 Miss | ?",
+  ImGui::TextColored(pal.text_dim, " | %.0f FPS | F7 Sys | F8 Miss | F9 Q | ?",
                      ImGui::GetIO().Framerate);
   ImGui::End();
   ImGui::PopStyleVar();
 }
 
+void StudioApp::request_quit() {
+  if (ctx_.jobs.is_busy()) {
+    show_quit_modal_ = true;
+  } else {
+    should_quit_ = true;
+  }
+}
+
 void StudioApp::render_frame() {
+  // Poll queue progress notices -> floating toast stack + optional OS desktop alerts
+  for (const auto& n : ctx_.jobs.poll_notices()) {
+    ctx_.push_toast_banner(n.severity, n.title, n.body);
+    if (n.desktop_worthy && ctx_.interactive_gui && ctx_.desktop_notifications_enabled) {
+      ui::send_desktop_notification(n.title, n.body);
+    }
+  }
+
   // Poll completed background jobs
   auto done = ctx_.jobs.poll_completed();
   for (const auto& ev : done) {
@@ -942,25 +995,27 @@ void StudioApp::render_frame() {
   ui::tick_tutorial(ctx_);
 
   // Global keyboard shortcuts
-  const bool modal_open = cmd_palette_.is_open() || show_help_modal_;
+  const bool modal_open = cmd_palette_.is_open() || show_help_modal_ || show_quit_modal_;
   const auto kev = ui::poll_global_shortcuts(modal_open);
   ctx_.paste_yanked_this_frame = kev.paste_yanked;
 
   if (kev.cancel_or_close) {
-    if (cmd_palette_.is_open()) cmd_palette_.close();
+    if (show_quit_modal_) show_quit_modal_ = false;
+    else if (cmd_palette_.is_open()) cmd_palette_.close();
     else if (show_help_modal_) show_help_modal_ = false;
     else if (ctx_.jobs.is_busy()) ctx_.jobs.request_cancel();
   }
-  if (kev.toggle_command_palette) {
+  if (kev.toggle_command_palette && !show_quit_modal_) {
     if (cmd_palette_.is_open()) cmd_palette_.close();
     else cmd_palette_.open();
   }
-  if (kev.toggle_help_overlay) show_help_modal_ = !show_help_modal_;
-  if (kev.switch_workspace) set_workspace(kev.target_workspace);
+  if (kev.toggle_help_overlay && !show_quit_modal_) show_help_modal_ = !show_help_modal_;
+  if (kev.switch_workspace && !show_quit_modal_) set_workspace(kev.target_workspace);
   if (kev.cycle_theme) ui::cycle_theme();
   if (kev.toggle_crt_overlay) ui::toggle_crt_overlay();
   if (kev.toggle_telemetry) ctx_.show_telemetry_panel = !ctx_.show_telemetry_panel;
   if (kev.toggle_tutorial) ctx_.tutorial.open = !ctx_.tutorial.open;
+  if (kev.toggle_queue) ctx_.show_queue_panel = !ctx_.show_queue_panel;
   if (kev.cycle_tree_grouping) {
     ctx_.tree_group_mode = static_cast<AppContext::TreeGroupMode>(
         (static_cast<int>(ctx_.tree_group_mode) + 1) % 4);
@@ -1029,9 +1084,12 @@ void StudioApp::render_frame() {
   render_bottom_status_bar();
 
   ui::render_telemetry_window(ctx_, &ctx_.show_telemetry_panel);
+  ui::render_queue_window(ctx_, &ctx_.show_queue_panel);
   ui::render_tutorial_window(ctx_);
+  ui::render_toast_notifications(ctx_);
   cmd_palette_.render(build_palette_commands());
   ui::render_shortcut_help_modal(&show_help_modal_);
+  ui::render_quit_confirm_modal(ctx_, &show_quit_modal_, &should_quit_);
   ui::draw_crt_bezel_overlay();
 }
 

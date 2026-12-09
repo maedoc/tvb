@@ -344,6 +344,7 @@ endif()
 add_library(tvb_gui_ui STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/keymap.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/command_palette.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/queue_panel.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/telemetry_hud.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/theme.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/trait_inspector.cpp"
