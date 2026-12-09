@@ -23,3 +23,7 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
 </dict></plist>
 EOF
 otool -L "$APP/Contents/MacOS/tvb-studio"
+if [ -x "$ROOT/build-macos/tvb-tui" ]; then
+  echo "Built standalone TUI binary: $ROOT/build-macos/tvb-tui"
+  otool -L "$ROOT/build-macos/tvb-tui"
+fi

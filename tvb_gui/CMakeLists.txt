@@ -19,6 +19,8 @@ if(APPLE)
   add_compile_definitions(GL_SILENCE_DEPRECATION=1)
 endif()
 
+option(TVB_BUILD_GUI "Build native OpenGL/SDL2 tvb-studio GUI executable" ON)
+option(TVB_BUILD_TUI "Build standalone terminal tvb-tui executable (Ghostty/Kitty + Unicode)" ON)
 option(TVB_GUI_BUILD_TESTS "Build tvb_gui unit and integration tests" ON)
 option(TVB_CPP_MULTI_ISA "Enable multi-ISA x86_64 dispatch (SSE4.2 + AVX2)" ON)
 option(TVB_CPP_NATIVE_ARCH "Build with -march=native (not portable)" OFF)
@@ -31,7 +33,9 @@ if(NOT EXISTS "${TVB_CPP_DIR}/src/tvb_ir_specs.hpp")
 endif()
 
 find_package(Threads REQUIRED)
-find_package(OpenGL REQUIRED)
+if(TVB_BUILD_GUI)
+  find_package(OpenGL REQUIRED)
+endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 # Detect x86_64 multi-ISA cleanly (matches tvb_library/CMakeLists.txt).
@@ -197,61 +201,75 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
-# 2e. Static SDL2 2.32.2
-set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-set(SDL_STATIC ON CACHE BOOL "" FORCE)
-set(SDL_TEST OFF CACHE BOOL "" FORCE)
-set(SDL_WAYLAND OFF CACHE BOOL "" FORCE)
-set(SDL_AUDIO OFF CACHE BOOL "" FORCE)
-set(SDL_JOYSTICK OFF CACHE BOOL "" FORCE)
-set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
-set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
-set(SDL_POWER OFF CACHE BOOL "" FORCE)
-set(SDL_VULKAN OFF CACHE BOOL "" FORCE)
-set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(
-  sdl2_src
-  URL https://github.com/libsdl-org/SDL/releases/download/release-2.32.2/SDL2-2.32.2.tar.gz
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
-FetchContent_MakeAvailable(sdl2_src)
+# 2e-2g. Native GUI Dependencies (SDL2 + Dear ImGui + ImPlot)
+if(TVB_BUILD_GUI)
+  set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+  set(SDL_STATIC ON CACHE BOOL "" FORCE)
+  set(SDL_TEST OFF CACHE BOOL "" FORCE)
+  set(SDL_WAYLAND OFF CACHE BOOL "" FORCE)
+  set(SDL_AUDIO OFF CACHE BOOL "" FORCE)
+  set(SDL_JOYSTICK OFF CACHE BOOL "" FORCE)
+  set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
+  set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
+  set(SDL_POWER OFF CACHE BOOL "" FORCE)
+  set(SDL_VULKAN OFF CACHE BOOL "" FORCE)
+  set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    sdl2_src
+    URL https://github.com/libsdl-org/SDL/releases/download/release-2.32.2/SDL2-2.32.2.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  )
+  FetchContent_MakeAvailable(sdl2_src)
 
-# 2f. Dear ImGui v1.91.8-docking
-FetchContent_Declare(
-  imgui_src
-  URL https://github.com/ocornut/imgui/archive/refs/tags/v1.91.8-docking.tar.gz
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
-FetchContent_MakeAvailable(imgui_src)
-add_library(tvb_imgui STATIC
-  "${imgui_src_SOURCE_DIR}/imgui.cpp"
-  "${imgui_src_SOURCE_DIR}/imgui_draw.cpp"
-  "${imgui_src_SOURCE_DIR}/imgui_tables.cpp"
-  "${imgui_src_SOURCE_DIR}/imgui_widgets.cpp"
-  "${imgui_src_SOURCE_DIR}/backends/imgui_impl_sdl2.cpp"
-  "${imgui_src_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp"
-)
-target_include_directories(tvb_imgui PUBLIC
-  "${imgui_src_SOURCE_DIR}"
-  "${imgui_src_SOURCE_DIR}/backends"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui"
-)
-target_compile_definitions(tvb_imgui PUBLIC IMGUI_USER_CONFIG="tvb_imconfig.h")
-target_link_libraries(tvb_imgui PUBLIC SDL2::SDL2-static OpenGL::GL)
+  FetchContent_Declare(
+    imgui_src
+    URL https://github.com/ocornut/imgui/archive/refs/tags/v1.91.8-docking.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  )
+  FetchContent_MakeAvailable(imgui_src)
+  add_library(tvb_imgui STATIC
+    "${imgui_src_SOURCE_DIR}/imgui.cpp"
+    "${imgui_src_SOURCE_DIR}/imgui_draw.cpp"
+    "${imgui_src_SOURCE_DIR}/imgui_tables.cpp"
+    "${imgui_src_SOURCE_DIR}/imgui_widgets.cpp"
+    "${imgui_src_SOURCE_DIR}/backends/imgui_impl_sdl2.cpp"
+    "${imgui_src_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp"
+  )
+  target_include_directories(tvb_imgui PUBLIC
+    "${imgui_src_SOURCE_DIR}"
+    "${imgui_src_SOURCE_DIR}/backends"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui"
+  )
+  target_compile_definitions(tvb_imgui PUBLIC IMGUI_USER_CONFIG="tvb_imconfig.h")
+  target_link_libraries(tvb_imgui PUBLIC SDL2::SDL2-static OpenGL::GL)
 
-# 2g. ImPlot v1.0
-FetchContent_Declare(
-  implot_src
-  URL https://github.com/epezent/implot/archive/refs/tags/v1.0.tar.gz
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
-FetchContent_MakeAvailable(implot_src)
-add_library(tvb_implot STATIC
-  "${implot_src_SOURCE_DIR}/implot.cpp"
-  "${implot_src_SOURCE_DIR}/implot_items.cpp"
-)
-target_include_directories(tvb_implot PUBLIC "${implot_src_SOURCE_DIR}")
-target_link_libraries(tvb_implot PUBLIC tvb_imgui)
+  FetchContent_Declare(
+    implot_src
+    URL https://github.com/epezent/implot/archive/refs/tags/v1.0.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  )
+  FetchContent_MakeAvailable(implot_src)
+  add_library(tvb_implot STATIC
+    "${implot_src_SOURCE_DIR}/implot.cpp"
+    "${implot_src_SOURCE_DIR}/implot_items.cpp"
+  )
+  target_include_directories(tvb_implot PUBLIC "${implot_src_SOURCE_DIR}")
+  target_link_libraries(tvb_implot PUBLIC tvb_imgui)
+endif()
+
+# 2h. Standalone Terminal UI Dependency (FTXUI v6.0.0 — C++17, zero system deps)
+if(TVB_BUILD_TUI)
+  set(FTXUI_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+  set(FTXUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(FTXUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(FTXUI_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    ftxui_src
+    URL https://github.com/ArthurSonzogni/FTXUI/archive/refs/tags/v6.0.0.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  )
+  FetchContent_MakeAvailable(ftxui_src)
+endif()
 
 # -----------------------------------------------------------------------------
 # 3. TVB Pure C++17 Scientific Core + GUI Core Static Library
@@ -341,52 +359,78 @@ endif()
 # -----------------------------------------------------------------------------
 # 4. Native GUI / Visualization Static Library & Main Executable: tvb-studio
 # -----------------------------------------------------------------------------
-add_library(tvb_gui_ui STATIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/keymap.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/command_palette.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/queue_panel.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/telemetry_hud.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/theme.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/trait_inspector.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/tutorial.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/viz/gl_viewport.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/viz/plots_2d.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/app/studio_app.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/data_workspace.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/mosaic_workspace.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/sweep_workspace.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/sbi_workspace.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/analyze_workspace.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/viz_workspace.cpp"
-)
-target_include_directories(tvb_gui_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(tvb_gui_ui PUBLIC
-  tvb_gui_core
-  tvb_implot
-  tvb_imgui
-  SDL2::SDL2-static
-  OpenGL::GL
-)
-
-add_executable(tvb-studio
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp"
-)
-set_target_properties(tvb-studio PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(tvb-studio PRIVATE
-  tvb_gui_ui
-  SDL2::SDL2main
-)
-if(APPLE)
-  find_library(COCOA_FRAMEWORK Cocoa REQUIRED)
-  find_library(IOKIT_FRAMEWORK IOKit REQUIRED)
-  find_library(COREVIDEO_FRAMEWORK CoreVideo REQUIRED)
-  target_link_libraries(tvb-studio PRIVATE
-    ${COCOA_FRAMEWORK} ${IOKIT_FRAMEWORK} ${COREVIDEO_FRAMEWORK}
+if(TVB_BUILD_GUI)
+  add_library(tvb_gui_ui STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/keymap.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/command_palette.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/queue_panel.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/telemetry_hud.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/theme.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/trait_inspector.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/tutorial.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/viz/gl_viewport.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/viz/plots_2d.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/app/studio_app.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/data_workspace.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/mosaic_workspace.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/sweep_workspace.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/sbi_workspace.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/analyze_workspace.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/viz_workspace.cpp"
   )
+  target_include_directories(tvb_gui_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(tvb_gui_ui PUBLIC
+    tvb_gui_core
+    tvb_implot
+    tvb_imgui
+    SDL2::SDL2-static
+    OpenGL::GL
+  )
+
+  add_executable(tvb-studio
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp"
+  )
+  set_target_properties(tvb-studio PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(tvb-studio PRIVATE
+    tvb_gui_ui
+    SDL2::SDL2main
+  )
+  if(APPLE)
+    find_library(COCOA_FRAMEWORK Cocoa REQUIRED)
+    find_library(IOKIT_FRAMEWORK IOKit REQUIRED)
+    find_library(COREVIDEO_FRAMEWORK CoreVideo REQUIRED)
+    target_link_libraries(tvb-studio PRIVATE
+      ${COCOA_FRAMEWORK} ${IOKIT_FRAMEWORK} ${COREVIDEO_FRAMEWORK}
+    )
+  endif()
 endif()
 
 # -----------------------------------------------------------------------------
-# 5. Headless Core Unit & Integration Tests
+# 4b. Standalone Terminal UI Library & Executable: tvb-tui (Ghostty/Kitty + FTXUI)
+# -----------------------------------------------------------------------------
+if(TVB_BUILD_TUI)
+  add_library(tvb_tui_lib STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/tui/soft_renderer.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/tui/term_gfx.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/tui/tui_app.cpp"
+  )
+  target_include_directories(tvb_tui_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(tvb_tui_lib PUBLIC
+    tvb_gui_core
+    ftxui::screen
+    ftxui::dom
+    ftxui::component
+  )
+
+  add_executable(tvb-tui
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/tui/tui_main.cpp"
+  )
+  set_target_properties(tvb-tui PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(tvb-tui PRIVATE tvb_tui_lib)
+endif()
+
+# -----------------------------------------------------------------------------
+# 5. Headless Core & TUI Unit & Integration Tests
 # -----------------------------------------------------------------------------
 if(TVB_GUI_BUILD_TESTS)
   enable_testing()
@@ -396,4 +440,13 @@ if(TVB_GUI_BUILD_TESTS)
   set_target_properties(tvb_gui_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   target_link_libraries(tvb_gui_tests PRIVATE tvb_gui_core)
   add_test(NAME tvb_gui_tests COMMAND tvb_gui_tests)
+
+  if(TVB_BUILD_TUI)
+    add_executable(tvb_tui_tests
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tui.cpp"
+    )
+    set_target_properties(tvb_tui_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(tvb_tui_tests PRIVATE tvb_tui_lib)
+    add_test(NAME tvb_tui_tests COMMAND tvb_tui_tests)
+  endif()
 endif()
