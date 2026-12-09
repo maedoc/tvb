@@ -19,6 +19,7 @@
 #include <thread>
 
 #include <ftxui/component/component.hpp>
+#include <ftxui/component/loop.hpp>
 #include <ftxui/component/screen_interactive.hpp>
 #include <ftxui/dom/canvas.hpp>
 #include <ftxui/dom/elements.hpp>
@@ -187,6 +188,78 @@ void TuiApp::cycle_gfx_mode() {
   toast(std::string("Graphics backend: ") + gfx_mode_name(gfx_mode_));
 }
 
+void TuiApp::close_all_modals(bool clear_prompt) {
+  show_quit_confirm = false;
+  show_palette = false;
+  show_queue = false;
+  show_telemetry = false;
+  tutorial_.open = false;
+  show_help = false;
+  confirm_delete_gid_.clear();
+  if (clear_prompt) {
+    prompt_mode_ = PromptMode::None;
+    prompt_buf_.clear();
+  }
+}
+
+const dao::DataTypeRecord* TuiApp::find_cached_record(const std::string& gid) const {
+  if (gid.empty()) return nullptr;
+  for (const auto& r : project_records_) {
+    if (r.gid == gid) return &r;
+  }
+  return nullptr;
+}
+
+std::string TuiApp::tree_group_key(const dao::DataTypeRecord& r) const {
+  if (tree_group_mode_ == TreeGroupMode::BySubject) {
+    return r.subject.empty() ? "John Doe" : r.subject;
+  }
+  if (tree_group_mode_ == TreeGroupMode::ByType) {
+    return short_badge(r.type);
+  }
+  return r.user_tags[0].empty() ? "(UNTAGGED)" : r.user_tags[0];
+}
+
+std::vector<int> TuiApp::visible_tree_order() const {
+  std::vector<int> filtered;
+  filtered.reserve(project_records_.size());
+  for (int i = 0; i < static_cast<int>(project_records_.size()); ++i) {
+    const auto& r = project_records_[static_cast<size_t>(i)];
+    const std::string hay =
+        short_badge(r.type) + " " + r.title + " " + r.subject + " " + r.user_tags[0] + " " + r.gid;
+    if (contains_icase(hay, tree_filter_)) filtered.push_back(i);
+  }
+  if (tree_group_mode_ == TreeGroupMode::Flat) {
+    return filtered;
+  }
+  std::map<std::string, std::vector<int>> groups;
+  for (int idx : filtered) {
+    groups[tree_group_key(project_records_[static_cast<size_t>(idx)])].push_back(idx);
+  }
+  std::vector<int> order;
+  order.reserve(filtered.size());
+  for (const auto& [k, idxs] : groups) {
+    (void)k;
+    for (int idx : idxs) order.push_back(idx);
+  }
+  return order;
+}
+
+void TuiApp::sync_selected_tree_idx() {
+  const auto order = visible_tree_order();
+  if (order.empty()) {
+    selected_tree_idx_ = 0;
+    return;
+  }
+  for (int pos = 0; pos < static_cast<int>(order.size()); ++pos) {
+    if (project_records_[static_cast<size_t>(order[static_cast<size_t>(pos)])].gid == selected_gid_) {
+      selected_tree_idx_ = pos;
+      return;
+    }
+  }
+  selected_tree_idx_ = std::clamp(selected_tree_idx_, 0, static_cast<int>(order.size()) - 1);
+}
+
 void TuiApp::refresh_project_state() {
   if (!dao_) return;
   projects_ = dao_->list_projects();
@@ -202,13 +275,24 @@ void TuiApp::refresh_project_state() {
     if (valid.find(*it) == valid.end()) it = marked_gids_.erase(it);
     else ++it;
   }
+  if (!confirm_delete_gid_.empty() && valid.find(confirm_delete_gid_) == valid.end()) {
+    confirm_delete_gid_.clear();
+  }
   if (project_records_.empty()) {
     selected_tree_idx_ = 0;
     selected_gid_.clear();
   } else {
-    selected_tree_idx_ = std::clamp(selected_tree_idx_, 0, static_cast<int>(project_records_.size()) - 1);
+    const auto order = visible_tree_order();
     if (selected_gid_.empty() || valid.find(selected_gid_) == valid.end()) {
-      select_and_load_gid(project_records_[static_cast<size_t>(selected_tree_idx_)].gid);
+      if (!order.empty()) {
+        selected_tree_idx_ = std::clamp(selected_tree_idx_, 0, static_cast<int>(order.size()) - 1);
+        select_and_load_gid(project_records_[static_cast<size_t>(order[static_cast<size_t>(selected_tree_idx_)])].gid);
+      } else {
+        selected_tree_idx_ = 0;
+        select_and_load_gid(project_records_[0].gid);
+      }
+    } else {
+      sync_selected_tree_idx();
     }
   }
 }
@@ -216,6 +300,7 @@ void TuiApp::refresh_project_state() {
 void TuiApp::select_and_load_gid(const std::string& gid) {
   if (!dao_ || gid.empty()) return;
   selected_gid_ = gid;
+  sync_selected_tree_idx();
   auto rec = dao_->find_record(gid);
   if (!rec) return;
 
@@ -235,7 +320,10 @@ void TuiApp::select_and_load_gid(const std::string& gid) {
   } else if (t.find("Tracts") != std::string::npos) {
     if (auto dt = dao_->load_tracts(gid)) active_tracts_ = *dt;
   } else if (t.find("TimeSeries") != std::string::npos) {
-    if (auto dt = dao_->load_timeseries(gid)) active_ts_ = *dt;
+    if (auto dt = dao_->load_timeseries(gid)) {
+      active_ts_ = *dt;
+      ts_ch_offset_ = 0;
+    }
   } else if (t.find("MosaicNetwork") != std::string::npos) {
     if (auto dt = dao_->load_mosaic(gid)) editing_mosaic_ = *dt;
   } else if (t.find("SimulationBank") != std::string::npos) {
@@ -249,7 +337,10 @@ void TuiApp::select_and_load_gid(const std::string& gid) {
   } else if (t.find("DataTypeGroup") != std::string::npos) {
     if (auto dt = dao_->load_pse_group(gid)) active_pse_ = *dt;
   } else {
-    if (auto dt = dao_->load_matrix_analysis(gid)) active_analysis_ = *dt;
+    if (auto dt = dao_->load_matrix_analysis(gid)) {
+      active_analysis_ = *dt;
+      analysis_slice_idx_ = 0;
+    }
   }
 }
 
@@ -291,6 +382,24 @@ void TuiApp::generate_synthetic_test_kit() {
   }
   sens.configure();
 
+  ProjectionMatrixData pm;
+  pm.title = "SyntheticProjEEG_16xV";
+  pm.projection_type = "projEEG";
+  pm.n_sensors = sens.number_of_sensors;
+  pm.n_sources = surf.number_of_vertices;
+  pm.sources_gid = surf.gid;
+  pm.sensors_gid = sens.gid;
+  pm.projection_data.resize(static_cast<size_t>(pm.n_sensors * pm.n_sources));
+  for (int64_t s = 0; s < pm.n_sensors; ++s) {
+    for (int64_t v = 0; v < pm.n_sources; ++v) {
+      const double dx = sens.locations[static_cast<size_t>(s * 3 + 0)] - surf.vertices[static_cast<size_t>(v * 3 + 0)];
+      const double dy = sens.locations[static_cast<size_t>(s * 3 + 1)] - surf.vertices[static_cast<size_t>(v * 3 + 1)];
+      const double dz = sens.locations[static_cast<size_t>(s * 3 + 2)] - surf.vertices[static_cast<size_t>(v * 3 + 2)];
+      pm.projection_data[static_cast<size_t>(s * pm.n_sources + v)] =
+          1.0 / (100.0 + dx * dx + dy * dy + dz * dz);
+    }
+  }
+
   auto mosaic = MosaicConfigData::make_default_for_connectivity(conn, "Generic2dOscillator");
   mosaic.simulation_length_ms = 80.0;
 
@@ -299,15 +408,17 @@ void TuiApp::generate_synthetic_test_kit() {
   dao_->store_surface(active_project_.id, surf, op_id);
   dao_->store_region_mapping(active_project_.id, rm, op_id, {conn.gid.str(), surf.gid.str()});
   dao_->store_sensors(active_project_.id, sens, op_id);
+  dao_->store_projection(active_project_.id, pm, op_id, {surf.gid.str(), sens.gid.str()});
   dao_->store_mosaic(active_project_.id, mosaic, &conn, op_id, {conn.gid.str()});
 
   active_conn_ = conn;
   active_surf_ = surf;
   active_rm_ = rm;
   active_sensors_ = sens;
+  active_proj_ = pm;
   editing_mosaic_ = mosaic;
   refresh_project_state();
-  toast("Generated Synthetic 8-Region Brain Kit + Default Mosaic.");
+  toast("Generated Synthetic 8-Region Brain Kit + Projection + Default Mosaic.");
 }
 
 void TuiApp::focus_subject(const std::string& subj) {
@@ -335,6 +446,11 @@ uint64_t TuiApp::estimate_loaded_cache_bytes() const {
   if (active_rm_) b += active_rm_->array_data.size() * sizeof(int64_t);
   if (active_proj_) b += active_proj_->projection_data.size() * sizeof(double);
   if (active_vol_) b += active_vol_->voxels.size() * sizeof(float);
+  if (active_tracts_) {
+    b += active_tracts_->vertices.size() * sizeof(float) +
+         active_tracts_->tract_start_idx.size() * sizeof(uint64_t) +
+         active_tracts_->tract_region.size() * sizeof(int16_t);
+  }
   if (active_ts_) b += active_ts_->data.size() * sizeof(float);
   if (active_bank_) b += (active_bank_->theta.size() + active_bank_->features.size()) * sizeof(float);
   if (active_posterior_) b += active_posterior_->tvbn_blob.size();
@@ -349,8 +465,8 @@ uint64_t TuiApp::purge_inactive_ram_cache() {
   auto clr = [&](auto& opt) { if (opt && opt->gid.str() != selected_gid_) opt.reset(); };
   clr(active_conn_); clr(active_surf_); clr(active_rm_); clr(active_sensors_);
   clr(active_proj_); clr(active_vol_); clr(active_tracts_); clr(active_ts_);
-  clr(active_bank_); clr(active_calibration_); clr(active_posterior_result_);
-  clr(active_analysis_); clr(active_pse_);
+  clr(active_bank_); clr(active_posterior_); clr(active_calibration_);
+  clr(active_posterior_result_); clr(active_analysis_); clr(active_pse_);
   forest_cache_.clear();
   const uint64_t after = estimate_loaded_cache_bytes();
   const uint64_t freed = (before > after) ? (before - after) : 0ULL;
@@ -383,11 +499,18 @@ std::vector<std::string> TuiApp::resolve_cohort_timeseries_gids() const {
 
 void TuiApp::poll_jobs_and_telemetry() {
   auto done = jobs_.poll_completed();
-  for (const auto& ev : done) {
-    toast(ev.message);
+  if (!done.empty()) {
+    std::string last_gid_to_select;
+    for (const auto& ev : done) {
+      toast(ev.message);
+      if (ev.success && !ev.created_gids.empty() &&
+          (ev.project_id == 0 || ev.project_id == active_project_.id)) {
+        last_gid_to_select = ev.created_gids.back();
+      }
+    }
     refresh_project_state();
-    if (ev.success && !ev.created_gids.empty()) {
-      select_and_load_gid(ev.created_gids.back());
+    if (!last_gid_to_select.empty()) {
+      select_and_load_gid(last_gid_to_select);
     }
   }
   auto notices = jobs_.poll_notices();
@@ -408,7 +531,22 @@ void TuiApp::poll_jobs_and_telemetry() {
   resource_monitor_.tick(estimate_loaded_cache_bytes(), proj_disk,
                          cached_total_tvb_bytes_, dao_ ? dao_->storage_root() : "");
   if (brain_cam_.playing && active_ts_ && active_ts_->shape[0] > 1) {
-    brain_cam_.scrub_time_idx = (brain_cam_.scrub_time_idx + 1) % static_cast<int>(active_ts_->shape[0]);
+    const auto now = std::chrono::steady_clock::now();
+    if (last_anim_tick_ == std::chrono::steady_clock::time_point{}) {
+      last_anim_tick_ = now;
+    } else {
+      const auto elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(now - last_anim_tick_).count();
+      if (elapsed_ms >= 100) {
+        const int64_t steps = elapsed_ms / 100;
+        const int64_t T = active_ts_->shape[0];
+        brain_cam_.scrub_time_idx =
+            static_cast<int>((static_cast<int64_t>(brain_cam_.scrub_time_idx) + steps) % T);
+        last_anim_tick_ += std::chrono::milliseconds(steps * 100);
+      }
+    }
+  } else {
+    last_anim_tick_ = std::chrono::steady_clock::time_point{};
   }
   tick_tutorial();
 }
@@ -630,13 +768,20 @@ void TuiApp::run_sbi_stage() {
     app::InferenceJobSpec inf;
     inf.posterior = *active_posterior_;
     const int F = active_posterior_->runtime_posterior->feature_dim();
-    if (active_bank_ && active_bank_->n_valid > 0 && active_bank_->feature_dim == F) {
-      const int row = static_cast<int>(active_bank_->n_valid - 1);
-      const int D = static_cast<int>(active_bank_->param_dim);
-      inf.x_obs.resize(static_cast<size_t>(F));
-      inf.ground_truth_theta.resize(static_cast<size_t>(D));
-      for (int f = 0; f < F; ++f) inf.x_obs[static_cast<size_t>(f)] = active_bank_->features[static_cast<size_t>(row * F + f)];
-      for (int d = 0; d < D; ++d) inf.ground_truth_theta[static_cast<size_t>(d)] = active_bank_->theta[static_cast<size_t>(row * D + d)];
+    if (active_bank_ && active_bank_->n_valid > 0 && F > 0 && active_bank_->feature_dim == F &&
+        active_bank_->param_dim > 0) {
+      const size_t row = static_cast<size_t>(active_bank_->n_valid - 1);
+      const size_t Fu = static_cast<size_t>(F);
+      const size_t Du = static_cast<size_t>(active_bank_->param_dim);
+      if ((row + 1u) * Fu > active_bank_->features.size() ||
+          (row + 1u) * Du > active_bank_->theta.size()) {
+        toast("SimulationBank feature/theta buffers are truncated.");
+        return;
+      }
+      inf.x_obs.resize(Fu);
+      inf.ground_truth_theta.resize(Du);
+      for (size_t f = 0; f < Fu; ++f) inf.x_obs[f] = active_bank_->features[row * Fu + f];
+      for (size_t d = 0; d < Du; ++d) inf.ground_truth_theta[d] = active_bank_->theta[row * Du + d];
     } else {
       toast("Need compatible SimulationBank or Cohort TimeSeries [b].");
       return;
@@ -648,35 +793,102 @@ void TuiApp::run_sbi_stage() {
 }
 
 void TuiApp::run_single_analyzer() {
-  if (analyzer_idx_ == 7) {
+  if (!dao_) return;
+  static constexpr const char* kAnNames[8] = {
+      "Pearson FC", "FCD", "Cross-Corr", "Welch PSD",
+      "Coherence", "Morlet Wavelet", "PCA", "BCT Graph"};
+  const int an_idx = ((analyzer_idx_ % 8) + 8) % 8;
+  dao::ProjectDao* dao_ptr = dao_.get();
+  const int64_t proj_id = active_project_.id;
+
+  if (an_idx == 7) {
     if (!active_conn_) { toast("Select a Connectivity first."); return; }
-    auto res = analyzers::compute_graph_metrics(*active_conn_);
-    res.subject = active_conn_->subject;
-    res.user_tags = active_conn_->user_tags;
-    dao_->store_matrix_analysis(active_project_.id, res, 0, {active_conn_->gid.str()});
-    active_analysis_ = std::move(res);
-    refresh_project_state();
-    toast("Computed BCT Graph Metrics.");
+    ConnectivityData conn_copy = *active_conn_;
+    const std::string title = std::string(kAnNames[an_idx]) + " (" + conn_copy.title + ")";
+    jobs_.launch_generic_task(
+        app::JobKind::Analyzer, "Computing " + title + "...",
+        [dao_ptr, proj_id, conn_copy = std::move(conn_copy), title](const std::atomic<bool>& cancel) {
+          app::JobCompletionEvent ev;
+          ev.kind = app::JobKind::Analyzer;
+          ev.title = title;
+          if (cancel.load()) {
+            ev.cancelled = true;
+            ev.message = "Analyzer cancelled.";
+            return ev;
+          }
+          auto res = analyzers::compute_graph_metrics(conn_copy);
+          if (cancel.load()) {
+            ev.cancelled = true;
+            ev.message = "Analyzer cancelled.";
+            return ev;
+          }
+          res.subject = conn_copy.subject;
+          res.user_tags = conn_copy.user_tags;
+          const std::vector<std::string> inputs = {conn_copy.gid.str()};
+          const int64_t op_id = dao_ptr->register_operation(proj_id, res.analysis_kind, "4-FINISHED", inputs);
+          std::string err;
+          if (dao_ptr->store_matrix_analysis(proj_id, res, op_id, inputs, &err)) {
+            ev.success = true;
+            ev.created_gids.push_back(res.gid.str());
+            ev.created_types.push_back(res.type_name());
+            ev.message = "Saved analysis: " + res.title;
+          } else {
+            ev.success = false;
+            ev.message = "Analyzer store failed: " + err;
+          }
+          return ev;
+        },
+        1.0, title, proj_id);
     return;
   }
+
   if (!active_ts_) { toast("Select or simulate a TimeSeries first."); return; }
-  MatrixAnalysisData res;
-  switch (analyzer_idx_) {
-    case 1: res = analyzers::compute_fcd(*active_ts_, 20, 4); break;
-    case 2: res = analyzers::compute_cross_correlation(*active_ts_, 15); break;
-    case 3: res = analyzers::compute_fourier_spectrum(*active_ts_); break;
-    case 4: res = analyzers::compute_coherence_spectrum(*active_ts_); break;
-    case 5: res = analyzers::compute_wavelet_scalogram(*active_ts_); break;
-    case 6: res = analyzers::compute_pca(*active_ts_); break;
-    case 0:
-    default: res = analyzers::compute_pearson_fc(*active_ts_); break;
-  }
-  res.subject = active_ts_->subject;
-  res.user_tags = active_ts_->user_tags;
-  dao_->store_matrix_analysis(active_project_.id, res, 0, {active_ts_->gid.str()});
-  active_analysis_ = std::move(res);
-  refresh_project_state();
-  toast("Saved analysis: " + active_analysis_->title);
+  TimeSeriesData ts_copy = *active_ts_;
+  const std::string title = std::string(kAnNames[an_idx]) + " (" + ts_copy.title + ")";
+  jobs_.launch_generic_task(
+      app::JobKind::Analyzer, "Computing " + title + "...",
+      [dao_ptr, proj_id, an_idx, ts_copy = std::move(ts_copy), title](const std::atomic<bool>& cancel) {
+        app::JobCompletionEvent ev;
+        ev.kind = app::JobKind::Analyzer;
+        ev.title = title;
+        if (cancel.load()) {
+          ev.cancelled = true;
+          ev.message = "Analyzer cancelled.";
+          return ev;
+        }
+        MatrixAnalysisData res;
+        switch (an_idx) {
+          case 1: res = analyzers::compute_fcd(ts_copy, 20, 4); break;
+          case 2: res = analyzers::compute_cross_correlation(ts_copy, 15); break;
+          case 3: res = analyzers::compute_fourier_spectrum(ts_copy); break;
+          case 4: res = analyzers::compute_coherence_spectrum(ts_copy); break;
+          case 5: res = analyzers::compute_wavelet_scalogram(ts_copy); break;
+          case 6: res = analyzers::compute_pca(ts_copy); break;
+          case 0:
+          default: res = analyzers::compute_pearson_fc(ts_copy); break;
+        }
+        if (cancel.load()) {
+          ev.cancelled = true;
+          ev.message = "Analyzer cancelled.";
+          return ev;
+        }
+        res.subject = ts_copy.subject;
+        res.user_tags = ts_copy.user_tags;
+        const std::vector<std::string> inputs = {ts_copy.gid.str()};
+        const int64_t op_id = dao_ptr->register_operation(proj_id, res.analysis_kind, "4-FINISHED", inputs);
+        std::string err;
+        if (dao_ptr->store_matrix_analysis(proj_id, res, op_id, inputs, &err)) {
+          ev.success = true;
+          ev.created_gids.push_back(res.gid.str());
+          ev.created_types.push_back(res.type_name());
+          ev.message = "Saved analysis: " + res.title;
+        } else {
+          ev.success = false;
+          ev.message = "Analyzer store failed: " + err;
+        }
+        return ev;
+      },
+      1.0, title, proj_id);
 }
 
 void TuiApp::trigger_primary_run() {
@@ -716,20 +928,23 @@ std::vector<TuiApp::PaletteEntry> TuiApp::filtered_palette_entries() {
       {"Nav", "Go to SBI / CDE Cockpit", "F4", [this]() { set_workspace(3); }},
       {"Nav", "Go to Native Analyzers", "F5", [this]() { set_workspace(4); }},
       {"Nav", "Go to 3D & 2D Viz Studio", "F6", [this]() { set_workspace(5); }},
-      {"HUD", "Toggle System Telemetry (CPU/RAM/Disk)", "F7", [this]() { show_telemetry = !show_telemetry; }},
-      {"HUD", "Toggle Interactive Training Missions", "F8", [this]() { tutorial_.open = !tutorial_.open; }},
-      {"HUD", "Toggle Background Work Queue & Live ETA", "F9", [this]() { show_queue = !show_queue; }},
+      {"HUD", "Toggle System Telemetry (CPU/RAM/Disk)", "F7", [this]() { const bool was = show_telemetry; close_all_modals(); show_telemetry = !was; }},
+      {"HUD", "Toggle Interactive Training Missions", "F8", [this]() { const bool was = tutorial_.open; close_all_modals(); tutorial_.open = !was; }},
+      {"HUD", "Toggle Background Work Queue & Live ETA", "F9", [this]() { const bool was = show_queue; close_all_modals(); show_queue = !was; }},
       {"GFX", "Cycle Graphics Mode (Kitty/HalfBlock/Braille)", "G", [this]() { cycle_gfx_mode(); }},
       {"UI", "Cycle Retro Theme (CRT/Amber/Synthwave/Borland)", "T", [this]() { cycle_theme(); }},
       {"Data", "Generate Synthetic 8-Node Brain Kit", "K", [this]() { generate_synthetic_test_kit(); }},
       {"Cohort", "Generate 4-Subject Synthetic Cohort", "C", [this]() { jobs_.launch_synthetic_cohort_generation(*dao_, active_project_.id, 4, ""); }},
       {"Data", "Download & Link TVB Starter Pack", "D", [this]() { jobs_.launch_download_starter_pack(*dao_, active_project_.id); }},
-      {"Cohort", "Cycle Tree Grouping (Flat/Subj/Type/Tag)", "g", [this]() { tree_group_mode_ = static_cast<TreeGroupMode>((static_cast<int>(tree_group_mode_) + 1) % 4); }},
+      {"Cohort", "Cycle Tree Grouping (Flat/Subj/Type/Tag)", "g", [this]() {
+        tree_group_mode_ = static_cast<TreeGroupMode>((static_cast<int>(tree_group_mode_) + 1) % 4);
+        sync_selected_tree_idx();
+      }},
       {"Sys", "Purge Inactive In-RAM Datatype Cache", "P", [this]() { purge_inactive_ram_cache(); }},
       {"Exec", "Run Active Workspace Job", "r", [this]() { trigger_primary_run(); }},
       {"Exec", "Cancel Active Background Job (Queue Continues)", "Esc", [this]() { jobs_.request_cancel(); }},
       {"Exec", "Cancel All Active & Queued Jobs", "F9->X", [this]() { jobs_.cancel_all(); }},
-      {"Help", "Show Keyboard Shortcuts Matrix", "?", [this]() { show_help = !show_help; }},
+      {"Help", "Show Keyboard Shortcuts Matrix", "?", [this]() { const bool was = show_help; close_all_modals(); show_help = !was; }},
   };
   std::vector<PaletteEntry> out;
   for (auto& e : all) {
@@ -764,11 +979,17 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
     }
     if (ev == Event::Backspace) {
       if (!prompt_buf_.empty()) prompt_buf_.pop_back();
-      if (prompt_mode_ == PromptMode::TreeFilter) tree_filter_ = prompt_buf_;
+      if (prompt_mode_ == PromptMode::TreeFilter) {
+        tree_filter_ = prompt_buf_;
+        sync_selected_tree_idx();
+      } else if (prompt_mode_ == PromptMode::CommandPalette) {
+        palette_sel_ = 0;
+      }
       return true;
     }
     if (ev == Event::ArrowDown && prompt_mode_ == PromptMode::CommandPalette) {
-      ++palette_sel_;
+      const int n = static_cast<int>(filtered_palette_entries().size());
+      if (n > 0) palette_sel_ = std::clamp(palette_sel_ + 1, 0, n - 1);
       return true;
     }
     if (ev == Event::ArrowUp && prompt_mode_ == PromptMode::CommandPalette) {
@@ -781,6 +1002,7 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
       } else if (prompt_mode_ == PromptMode::TreeFilter) {
         tree_filter_ = prompt_buf_;
         prompt_mode_ = PromptMode::None;
+        sync_selected_tree_idx();
       } else if (prompt_mode_ == PromptMode::ImportPath) {
         const std::string p = prompt_buf_;
         prompt_mode_ = PromptMode::None;
@@ -788,25 +1010,48 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
         std::error_code ec;
         if (!p.empty() && fs::is_directory(p, ec)) {
           jobs_.launch_cohort_directory_import(*dao_, active_project_.id, p, "IMPORT");
-        } else if (!p.empty()) {
-          auto res = io::import_file_auto(*dao_, active_project_.id, p);
-          toast(res.message);
-          refresh_project_state();
-          if (res.ok && !res.imported_gids.empty()) select_and_load_gid(res.imported_gids.front());
+        } else if (!p.empty() && dao_) {
+          dao::ProjectDao* dao_ptr = dao_.get();
+          const int64_t proj_id = active_project_.id;
+          const std::string fname = fs::path(p).filename().string();
+          const std::string label = "Import " + (fname.empty() ? p : fname);
+          jobs_.launch_generic_task(
+              app::JobKind::Analyzer, "Importing " + fname + "...",
+              [dao_ptr, proj_id, p, label](const std::atomic<bool>& cancel) {
+                app::JobCompletionEvent ev;
+                ev.kind = app::JobKind::Analyzer;
+                ev.title = label;
+                if (cancel.load()) {
+                  ev.cancelled = true;
+                  ev.message = "Import cancelled.";
+                  return ev;
+                }
+                auto res = io::import_file_auto(*dao_ptr, proj_id, p);
+                ev.success = res.ok;
+                ev.message = res.message;
+                ev.created_gids = std::move(res.imported_gids);
+                return ev;
+              },
+              1.0, label, proj_id);
         }
       }
       return true;
     }
     if (ev.is_character()) {
       prompt_buf_ += ev.character();
-      if (prompt_mode_ == PromptMode::TreeFilter) tree_filter_ = prompt_buf_;
+      if (prompt_mode_ == PromptMode::TreeFilter) {
+        tree_filter_ = prompt_buf_;
+        sync_selected_tree_idx();
+      }
       if (prompt_mode_ == PromptMode::CommandPalette) palette_sel_ = 0;
       return true;
     }
     return true;
   }
 
-  // Quit confirmation modal intercepts all keys when open
+  // Exclusive modal intercept chain matching build_ui() display priority:
+  // QuitConfirm > Palette > Queue > Telemetry > Tutorial > Help.
+  // Unhandled keys NEVER leak through any open modal.
   if (show_quit_confirm) {
     if (ev == Event::Character('y') || ev == Event::Character('Y') || ev == Event::Return) {
       show_quit_confirm = false;
@@ -822,35 +1067,34 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
     return true;
   }
 
-  // Global keys
-  if (ev == Event::Escape) {
-    if (show_help) { show_help = false; return true; }
-    if (show_queue) { show_queue = false; return true; }
-    if (show_telemetry) { show_telemetry = false; return true; }
-    if (tutorial_.open) { tutorial_.open = false; return true; }
-    if (jobs_.is_running()) { jobs_.request_cancel(); toast("Cancelling active job (queued jobs continue)..."); return true; }
-    return true;
-  }
-  if (ev == Event::Character('q') || (ev == Event::Character('Q') && active_ws_ != 5)) {
-    if (jobs_.is_busy()) {
-      show_quit_confirm = true;
+  if (show_palette) {
+    if (ev == Event::Escape) {
+      show_palette = false;
+      prompt_mode_ = PromptMode::None;
+      prompt_buf_.clear();
       return true;
     }
-    if (on_quit) on_quit();
+    if (ev == Event::ArrowDown || ev == Event::Character('j')) {
+      const int n = static_cast<int>(filtered_palette_entries().size());
+      if (n > 0) palette_sel_ = std::clamp(palette_sel_ + 1, 0, n - 1);
+      return true;
+    }
+    if (ev == Event::ArrowUp || ev == Event::Character('k')) {
+      palette_sel_ = std::max(0, palette_sel_ - 1);
+      return true;
+    }
+    if (ev == Event::Return) {
+      execute_palette_command(palette_sel_);
+      return true;
+    }
     return true;
   }
-  if (ev == Event::F1 || ev == Event::Character('!')) { set_workspace(0); return true; }
-  if (ev == Event::F2 || ev == Event::Character('@')) { set_workspace(1); return true; }
-  if (ev == Event::F3 || ev == Event::Character('#')) { set_workspace(2); return true; }
-  if (ev == Event::F4 || ev == Event::Character('$')) { set_workspace(3); return true; }
-  if (ev == Event::F5 || ev == Event::Character('%')) { set_workspace(4); return true; }
-  if (ev == Event::F6 || ev == Event::Character('^')) { set_workspace(5); return true; }
-  if (ev == Event::F7) { show_telemetry = !show_telemetry; return true; }
-  if (ev == Event::F8) { tutorial_.open = !tutorial_.open; return true; }
-  if (ev == Event::F9) { show_queue = !show_queue; return true; }
 
-  // Work Queue modal navigation [F9] (intercepts before global single-letter keys like C/j/k)
   if (show_queue) {
+    if (ev == Event::Escape || ev == Event::F9) {
+      show_queue = false;
+      return true;
+    }
     const auto qsnap = jobs_.queue_snapshot();
     const int qn = static_cast<int>(qsnap.queued.size());
     if (qn > 0) queue_sel_ = std::clamp(queue_sel_, 0, qn - 1);
@@ -894,48 +1138,26 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
       toast("Cleared completed job history.");
       return true;
     }
-  }
-
-  if (ev == Event::Character(':')) {
-    show_palette = true;
-    prompt_mode_ = PromptMode::CommandPalette;
-    prompt_buf_.clear();
-    palette_sel_ = 0;
-    return true;
-  }
-  if (ev == Event::Character('/')) {
-    prompt_mode_ = PromptMode::TreeFilter;
-    prompt_buf_ = tree_filter_;
-    return true;
-  }
-  if (ev == Event::Character('?')) { show_help = !show_help; return true; }
-  if (ev == Event::Character('T')) { cycle_theme(); return true; }
-  if (ev == Event::Character('G')) { cycle_gfx_mode(); return true; }
-  if (ev == Event::Character('g')) {
-    tree_group_mode_ = static_cast<TreeGroupMode>((static_cast<int>(tree_group_mode_) + 1) % 4);
-    return true;
-  }
-  if (ev == Event::Character('K')) { generate_synthetic_test_kit(); return true; }
-  if (ev == Event::Character('C')) {
-    jobs_.launch_synthetic_cohort_generation(*dao_, active_project_.id, 4, "");
-    return true;
-  }
-  if (ev == Event::Character('D')) {
-    jobs_.launch_download_starter_pack(*dao_, active_project_.id);
-    return true;
-  }
-  if (ev == Event::Character('i')) {
-    prompt_mode_ = PromptMode::ImportPath;
-    prompt_buf_.clear();
-    return true;
-  }
-  if (ev == Event::Character('P') && show_telemetry) {
-    purge_inactive_ram_cache();
     return true;
   }
 
-  // Tutorial modal navigation
+  if (show_telemetry) {
+    if (ev == Event::Escape || ev == Event::F7) {
+      show_telemetry = false;
+      return true;
+    }
+    if (ev == Event::Character('P')) {
+      purge_inactive_ram_cache();
+      return true;
+    }
+    return true;
+  }
+
   if (tutorial_.open) {
+    if (ev == Event::Escape || ev == Event::F8) {
+      tutorial_.open = false;
+      return true;
+    }
     if (ev == Event::Character('[')) {
       tutorial_.step_idx = std::max(0, tutorial_.step_idx - 1);
       return true;
@@ -950,27 +1172,144 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
       run_tutorial_auto_step();
       return true;
     }
+    return true;
   }
 
-  // Project Data Tree navigation
+  if (show_help) {
+    if (ev == Event::Escape || ev == Event::Character('?')) {
+      show_help = false;
+      return true;
+    }
+    return true;
+  }
+
+  // Pending datatype deletion confirmation
+  if (!confirm_delete_gid_.empty()) {
+    if (ev == Event::Character('x') || ev == Event::Character('y') || ev == Event::Character('Y')) {
+      const std::string target_gid = confirm_delete_gid_;
+      confirm_delete_gid_.clear();
+      if (dao_ && !target_gid.empty()) {
+        dao_->delete_datatype(active_project_.id, target_gid);
+        refresh_project_state();
+        toast("Removed/unlinked datatype.");
+      }
+      return true;
+    }
+    if (ev == Event::Escape || ev == Event::Character('n') || ev == Event::Character('N')) {
+      confirm_delete_gid_.clear();
+      toast("Delete cancelled.");
+      return true;
+    }
+    // Any other key cancels the pending confirmation and proceeds normally.
+    confirm_delete_gid_.clear();
+  }
+
+  // Global keys (no modal active)
+  if (ev == Event::Escape) {
+    if (jobs_.is_busy()) {
+      jobs_.request_cancel();
+      toast("Cancelling active job (queued jobs continue)...");
+      return true;
+    }
+    return true;
+  }
+  if (ev == Event::Character('q') || (ev == Event::Character('Q') && active_ws_ != 5)) {
+    if (jobs_.is_busy()) {
+      close_all_modals();
+      show_quit_confirm = true;
+      return true;
+    }
+    if (on_quit) on_quit();
+    return true;
+  }
+  if (ev == Event::F1 || ev == Event::Character('!')) { set_workspace(0); return true; }
+  if (ev == Event::F2 || ev == Event::Character('@')) { set_workspace(1); return true; }
+  if (ev == Event::F3 || ev == Event::Character('#')) { set_workspace(2); return true; }
+  if (ev == Event::F4 || ev == Event::Character('$')) { set_workspace(3); return true; }
+  if (ev == Event::F5 || ev == Event::Character('%')) { set_workspace(4); return true; }
+  if (ev == Event::F6 || ev == Event::Character('^')) { set_workspace(5); return true; }
+  if (ev == Event::F7) { close_all_modals(); show_telemetry = true; return true; }
+  if (ev == Event::F8) { close_all_modals(); tutorial_.open = true; return true; }
+  if (ev == Event::F9) { close_all_modals(); show_queue = true; return true; }
+
+  if (ev == Event::Character(':')) {
+    close_all_modals();
+    show_palette = true;
+    prompt_mode_ = PromptMode::CommandPalette;
+    prompt_buf_.clear();
+    palette_sel_ = 0;
+    return true;
+  }
+  if (ev == Event::Character('/')) {
+    close_all_modals();
+    prompt_mode_ = PromptMode::TreeFilter;
+    prompt_buf_ = tree_filter_;
+    return true;
+  }
+  if (ev == Event::Character('?')) { close_all_modals(); show_help = true; return true; }
+  if (ev == Event::Character('T')) { cycle_theme(); return true; }
+  if (ev == Event::Character('G')) { cycle_gfx_mode(); return true; }
+  if (ev == Event::Character('g')) {
+    tree_group_mode_ = static_cast<TreeGroupMode>((static_cast<int>(tree_group_mode_) + 1) % 4);
+    sync_selected_tree_idx();
+    return true;
+  }
+  if (ev == Event::Character('K')) { generate_synthetic_test_kit(); return true; }
+  if (ev == Event::Character('C')) {
+    jobs_.launch_synthetic_cohort_generation(*dao_, active_project_.id, 4, "");
+    return true;
+  }
+  if (ev == Event::Character('D')) {
+    jobs_.launch_download_starter_pack(*dao_, active_project_.id);
+    return true;
+  }
+  if (ev == Event::Character('i')) {
+    close_all_modals();
+    prompt_mode_ = PromptMode::ImportPath;
+    prompt_buf_.clear();
+    return true;
+  }
+
+  // Project Data Tree navigation (strictly follows visible_tree_order() across filters & grouping)
   if (ev == Event::Character('j') || ev == Event::ArrowDown) {
-    if (!project_records_.empty()) {
-      selected_tree_idx_ = std::clamp(selected_tree_idx_ + 1, 0, static_cast<int>(project_records_.size()) - 1);
-      select_and_load_gid(project_records_[static_cast<size_t>(selected_tree_idx_)].gid);
+    const auto order = visible_tree_order();
+    if (!order.empty()) {
+      int pos = -1;
+      for (int i = 0; i < static_cast<int>(order.size()); ++i) {
+        if (project_records_[static_cast<size_t>(order[static_cast<size_t>(i)])].gid == selected_gid_) {
+          pos = i;
+          break;
+        }
+      }
+      pos = (pos < 0) ? 0 : std::clamp(pos + 1, 0, static_cast<int>(order.size()) - 1);
+      selected_tree_idx_ = pos;
+      select_and_load_gid(project_records_[static_cast<size_t>(order[static_cast<size_t>(pos)])].gid);
     }
     return true;
   }
   if (ev == Event::Character('k') || ev == Event::ArrowUp) {
-    if (!project_records_.empty()) {
-      selected_tree_idx_ = std::clamp(selected_tree_idx_ - 1, 0, static_cast<int>(project_records_.size()) - 1);
-      select_and_load_gid(project_records_[static_cast<size_t>(selected_tree_idx_)].gid);
+    const auto order = visible_tree_order();
+    if (!order.empty()) {
+      int pos = -1;
+      for (int i = 0; i < static_cast<int>(order.size()); ++i) {
+        if (project_records_[static_cast<size_t>(order[static_cast<size_t>(i)])].gid == selected_gid_) {
+          pos = i;
+          break;
+        }
+      }
+      pos = (pos < 0) ? 0 : std::clamp(pos - 1, 0, static_cast<int>(order.size()) - 1);
+      selected_tree_idx_ = pos;
+      select_and_load_gid(project_records_[static_cast<size_t>(order[static_cast<size_t>(pos)])].gid);
     }
     return true;
   }
   if (ev == Event::Character('y') && !selected_gid_.empty()) {
-    if (auto rec = dao_->find_record(selected_gid_)) {
+    if (const auto* rec = find_cached_record(selected_gid_)) {
       yanked_gid_ = rec->gid; yanked_type_ = rec->type; yanked_title_ = rec->title;
       toast("Yanked [" + rec->title + "] for [p] paste-drop.");
+    } else if (auto rec_db = dao_->find_record(selected_gid_)) {
+      yanked_gid_ = rec_db->gid; yanked_type_ = rec_db->type; yanked_title_ = rec_db->title;
+      toast("Yanked [" + rec_db->title + "] for [p] paste-drop.");
     }
     return true;
   }
@@ -985,9 +1324,10 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
     return true;
   }
   if (ev == Event::Character('x') && !selected_gid_.empty()) {
-    dao_->delete_datatype(active_project_.id, selected_gid_);
-    refresh_project_state();
-    toast("Removed/unlinked datatype.");
+    confirm_delete_gid_ = selected_gid_;
+    const auto* rec = find_cached_record(selected_gid_);
+    const std::string nm = rec ? rec->title : selected_gid_.substr(0, 12);
+    toast("CONFIRM DELETE [" + nm + "]: press [x] or [y] to delete, [n/Esc] to cancel.");
     return true;
   }
   if (ev == Event::Character('r')) { trigger_primary_run(); return true; }
@@ -1004,6 +1344,16 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
       if (auto pr = dao_->create_project(nm, "TVB TUI Cohort Study")) {
         active_project_ = *pr;
         active_subject_.clear();
+        selected_gid_.clear();
+        yanked_gid_.clear(); yanked_type_.clear(); yanked_title_.clear();
+        marked_gids_.clear();
+        confirm_delete_gid_.clear();
+        active_conn_.reset(); active_surf_.reset(); active_rm_.reset();
+        active_sensors_.reset(); active_proj_.reset(); active_vol_.reset();
+        active_tracts_.reset(); active_ts_.reset(); editing_mosaic_.reset();
+        active_bank_.reset(); active_posterior_.reset(); active_calibration_.reset();
+        active_posterior_result_.reset(); active_analysis_.reset(); active_pse_.reset();
+        forest_cache_.clear();
         refresh_project_state();
         toast("Created project: " + pr->name);
       }
@@ -1014,6 +1364,16 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
       for (size_t i = 0; i < projects_.size(); ++i) if (projects_[i].id == active_project_.id) cur = i;
       active_project_ = projects_[(cur + 1) % projects_.size()];
       active_subject_.clear();
+      selected_gid_.clear();
+      yanked_gid_.clear(); yanked_type_.clear(); yanked_title_.clear();
+      marked_gids_.clear();
+      confirm_delete_gid_.clear();
+      active_conn_.reset(); active_surf_.reset(); active_rm_.reset();
+      active_sensors_.reset(); active_proj_.reset(); active_vol_.reset();
+      active_tracts_.reset(); active_ts_.reset(); editing_mosaic_.reset();
+      active_bank_.reset(); active_posterior_.reset(); active_calibration_.reset();
+      active_posterior_result_.reset(); active_analysis_.reset(); active_pse_.reset();
+      forest_cache_.clear();
       dao_->scan_and_sync_project_folder(active_project_.id);
       refresh_project_state();
       toast("Switched project: " + active_project_.name);
@@ -1068,6 +1428,8 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
     if (ev == Event::Character('d')) { ++sbi_forest_dim_; return true; }
   } else if (active_ws_ == 4) {
     if (ev == Event::Character('a') || ev == Event::Tab) { analyzer_idx_ = (analyzer_idx_ + 1) % 8; return true; }
+    if (ev == Event::Character('[')) { analysis_slice_idx_ = std::max(0, analysis_slice_idx_ - 1); return true; }
+    if (ev == Event::Character(']')) { ++analysis_slice_idx_; return true; }
   } else if (active_ws_ == 5) {
     if (ev == Event::Character('v')) { brain_cam_.mode = (brain_cam_.mode + 1) % 4; return true; }
     if (ev == Event::Character('a')) { brain_cam_.yaw_deg -= 10.0f; return true; }
@@ -1083,6 +1445,14 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
     if (ev == Event::Character('h')) { brain_cam_.split_hemispheres = !brain_cam_.split_hemispheres; return true; }
     if (ev == Event::Character('W')) { brain_cam_.wireframe = !brain_cam_.wireframe; return true; }
     if (ev == Event::Character(' ')) { brain_cam_.playing = !brain_cam_.playing; return true; }
+    if (ev == Event::Character('[')) { ts_ch_offset_ = std::max(0, ts_ch_offset_ - 4); return true; }
+    if (ev == Event::Character(']')) {
+      if (active_ts_ && active_ts_->shape[2] > 0) {
+        const int max_off = std::max(0, static_cast<int>(active_ts_->shape[2]) - 1);
+        ts_ch_offset_ = std::min(max_off, ts_ch_offset_ + 4);
+      }
+      return true;
+    }
     if (ev == Event::Tab) { viz_layout = (viz_layout + 1) % 3; return true; }
   }
 
@@ -1150,12 +1520,7 @@ Element TuiApp::render_left_dock(const TuiPalette& pal) {
                         color(fg_c(pal.warn)));
   }
 
-  std::vector<int> vis;
-  for (int i = 0; i < static_cast<int>(project_records_.size()); ++i) {
-    const auto& r = project_records_[static_cast<size_t>(i)];
-    const std::string hay = short_badge(r.type) + " " + r.title + " " + r.subject + " " + r.user_tags[0] + " " + r.gid;
-    if (contains_icase(hay, tree_filter_)) vis.push_back(i);
-  }
+  const std::vector<int> vis = visible_tree_order();
 
   auto fmt_item = [&](int idx) -> Element {
     const auto& r = project_records_[static_cast<size_t>(idx)];
@@ -1179,35 +1544,55 @@ Element TuiApp::render_left_dock(const TuiPalette& pal) {
   if (vis.empty()) {
     tree_rows.push_back(text("  (Empty — press [K] Brain Kit or [C] Cohort)") | color(fg_c(pal.text_dim)));
   } else if (tree_group_mode_ == TreeGroupMode::Flat) {
+    int sel_pos = 0;
+    for (int k = 0; k < static_cast<int>(vis.size()); ++k) {
+      if (project_records_[static_cast<size_t>(vis[static_cast<size_t>(k)])].gid == selected_gid_) {
+        sel_pos = k;
+        break;
+      }
+    }
     const int win = 18;
-    const int start = std::clamp(selected_tree_idx_ - win / 2, 0, std::max(0, static_cast<int>(vis.size()) - win));
+    const int start = std::clamp(sel_pos - win / 2, 0, std::max(0, static_cast<int>(vis.size()) - win));
     const int end = std::min(static_cast<int>(vis.size()), start + win);
     for (int k = start; k < end; ++k) tree_rows.push_back(fmt_item(vis[static_cast<size_t>(k)]));
   } else {
+    struct TreeDisplayRow {
+      bool is_header = false;
+      std::string header;
+      int rec_idx = -1;
+    };
+    std::vector<TreeDisplayRow> display_rows;
     std::map<std::string, std::vector<int>> groups;
     for (int idx : vis) {
-      const auto& r = project_records_[static_cast<size_t>(idx)];
-      std::string key;
-      if (tree_group_mode_ == TreeGroupMode::BySubject) key = r.subject.empty() ? "John Doe" : r.subject;
-      else if (tree_group_mode_ == TreeGroupMode::ByType) key = short_badge(r.type);
-      else key = r.user_tags[0].empty() ? "(UNTAGGED)" : r.user_tags[0];
-      groups[key].push_back(idx);
+      groups[tree_group_key(project_records_[static_cast<size_t>(idx)])].push_back(idx);
     }
-    int shown = 0;
+    int sel_row = 0;
     for (const auto& [k, idxs] : groups) {
-      if (shown++ > 20) break;
-      tree_rows.push_back(text("\xE2\x96\xBE " + k + " (" + std::to_string(idxs.size()) + ")") |
-                          bold | color(fg_c(pal.secondary)));
+      display_rows.push_back({true, "\xE2\x96\xBE " + k + " (" + std::to_string(idxs.size()) + ")", -1});
       for (int idx : idxs) {
-        if (shown++ > 22) break;
-        tree_rows.push_back(fmt_item(idx));
+        if (project_records_[static_cast<size_t>(idx)].gid == selected_gid_) {
+          sel_row = static_cast<int>(display_rows.size());
+        }
+        display_rows.push_back({false, "", idx});
+      }
+    }
+    const int win = 20;
+    const int total_rows = static_cast<int>(display_rows.size());
+    const int start = std::clamp(sel_row - win / 2, 0, std::max(0, total_rows - win));
+    const int end = std::min(total_rows, start + win);
+    for (int r = start; r < end; ++r) {
+      const auto& dr = display_rows[static_cast<size_t>(r)];
+      if (dr.is_header) {
+        tree_rows.push_back(text(dr.header) | bold | color(fg_c(pal.secondary)));
+      } else {
+        tree_rows.push_back(fmt_item(dr.rec_idx));
       }
     }
   }
 
-  // Bottom Neotraits / Metadata pane
+  // Bottom Neotraits / Metadata pane (cached lookup in project_records_, zero SQLite queries per frame)
   Elements meta_rows;
-  if (auto rec = dao_->find_record(selected_gid_)) {
+  if (const auto* rec = find_cached_record(selected_gid_)) {
     meta_rows.push_back(text("Type:  " + rec->type) | color(fg_c(pal.accent)));
     meta_rows.push_back(text("Title: " + rec->title) | color(fg_c(pal.text)));
     meta_rows.push_back(text("Subj:  " + rec->subject + "  Tag:" + rec->user_tags[0]) | color(fg_c(pal.secondary)));
@@ -1324,8 +1709,8 @@ Element TuiApp::render_workspace_data(const TuiPalette& pal) {
 
 Element TuiApp::render_workspace_mosaic(const TuiPalette& pal, bool emit_kitty) {
   Elements body;
-  if (!editing_mosaic_) {
-    body.push_back(text("No MosaicNetwork loaded. Press [K] for Synthetic Brain Kit or select a Mosaic.") |
+  if (!editing_mosaic_ || editing_mosaic_->subnets.empty()) {
+    body.push_back(text("No MosaicNetwork loaded (or empty subnets). Press [K] for Synthetic Brain Kit or select a Mosaic.") |
                    color(fg_c(pal.text_dim)));
   } else {
     const auto& m = *editing_mosaic_;
@@ -1375,21 +1760,29 @@ Element TuiApp::render_workspace_sweep(const TuiPalette& pal, bool emit_kitty) {
   body.push_back(separator());
 
   primary_canvas_.resize(480, 280);
+  bool rendered_pse = false;
   if (active_pse_ && active_pse_->axes.size() >= 2 && !active_pse_->metric_names.empty()) {
     const auto& pse = *active_pse_;
     const size_t M = pse.metric_names.size();
     const int mi = std::clamp(sweep_metric_idx_, 0, static_cast<int>(M - 1));
     const int nx = static_cast<int>(pse.axes[0].values.size());
     const int ny = static_cast<int>(pse.axes[1].values.size());
-    std::vector<double> grid(static_cast<size_t>(nx * ny), 0.0);
-    for (int p = 0; p < std::min<int>(nx * ny, static_cast<int>(pse.n_points)); ++p) {
-      grid[static_cast<size_t>((ny - 1 - (p % ny)) * nx + (p / ny))] =
-          pse.metric_values[static_cast<size_t>(p * M + mi)];
+    if (nx > 0 && ny > 0 && pse.n_points > 0) {
+      std::vector<double> grid(static_cast<size_t>(nx) * static_cast<size_t>(ny), 0.0);
+      const int max_p = std::min<int>(nx * ny, static_cast<int>(pse.n_points));
+      for (int p = 0; p < max_p; ++p) {
+        const size_t src_idx = static_cast<size_t>(p) * M + static_cast<size_t>(mi);
+        if (src_idx >= pse.metric_values.size()) break;
+        grid[static_cast<size_t>((ny - 1 - (p % ny)) * nx + (p / ny))] =
+            pse.metric_values[src_idx];
+      }
+      render_heatmap_plot(primary_canvas_, grid.data(), ny, nx,
+                          "PSE ISOCLINE // " + pse.metric_names[static_cast<size_t>(mi)],
+                          ColorMap::Plasma, pal);
+      rendered_pse = true;
     }
-    render_heatmap_plot(primary_canvas_, grid.data(), ny, nx,
-                        "PSE ISOCLINE // " + pse.metric_names[static_cast<size_t>(mi)],
-                        ColorMap::Plasma, pal);
-  } else {
+  }
+  if (!rendered_pse) {
     primary_canvas_.clear(pal.bg_child);
     primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
     primary_canvas_.draw_text_5x7(16, 130, "PRESS [R] TO LAUNCH 2D SIMD PARAMETER SWEEP", pal.accent);
@@ -1488,16 +1881,23 @@ Element TuiApp::render_workspace_sbi(const TuiPalette& pal, bool emit_kitty) {
           }
         }
         if (it != forest_cache_.end() && it->second.param_dim > 0) {
-          const int d = sbi_forest_dim_ % static_cast<int>(it->second.param_dim);
-          if (d < static_cast<int>(it->second.param_names.size())) pname = it->second.param_names[static_cast<size_t>(d)];
-          items.push_back({
-              (!rec.subject.empty() && rec.subject != "John Doe") ? rec.subject : rec.title,
-              rec.user_tags[0],
-              it->second.posterior_mean[static_cast<size_t>(d)],
-              it->second.posterior_q05[static_cast<size_t>(d)],
-              it->second.posterior_q95[static_cast<size_t>(d)],
-              it->second.map_estimate[static_cast<size_t>(d)],
-          });
+          const int dim = static_cast<int>(it->second.param_dim);
+          const int d = ((sbi_forest_dim_ % dim) + dim) % dim;
+          const size_t du = static_cast<size_t>(d);
+          if (du < it->second.posterior_mean.size() &&
+              du < it->second.posterior_q05.size() &&
+              du < it->second.posterior_q95.size() &&
+              du < it->second.map_estimate.size()) {
+            if (du < it->second.param_names.size()) pname = it->second.param_names[du];
+            items.push_back({
+                (!rec.subject.empty() && rec.subject != "John Doe") ? rec.subject : rec.title,
+                rec.user_tags[0],
+                it->second.posterior_mean[du],
+                it->second.posterior_q05[du],
+                it->second.posterior_q95[du],
+                it->second.map_estimate[du],
+            });
+          }
         }
       }
       render_cohort_forest_plot(primary_canvas_, pname, items, pal);
@@ -1520,30 +1920,59 @@ Element TuiApp::render_workspace_analyze(const TuiPalette& pal, bool emit_kitty)
                            "Coherence", "Morlet Wavelet", "PCA", "BCT Graph"};
   const auto cts = resolve_cohort_timeseries_gids();
   Elements body;
-  body.push_back(text(std::string("ANALYZER[a]: ") + anames[analyzer_idx_ % 8] +
+  body.push_back(text(std::string("ANALYZER[a]: ") + anames[((analyzer_idx_ % 8) + 8) % 8] +
                       " | [r] Run Single | [b] Batch Cohort (" + std::to_string(cts.size()) +
-                      " TS) + COHORT_MEAN") | bold | color(fg_c(pal.secondary)));
+                      " TS) + COHORT_MEAN | [[/]] Slice") | bold | color(fg_c(pal.secondary)));
   body.push_back(separator());
 
   primary_canvas_.resize(480, 280);
+  bool rendered = false;
   if (active_analysis_ && !active_analysis_->array_data.empty()) {
     const auto& an = *active_analysis_;
     if (an.analysis_kind == "FourierSpectrum" && !an.frequencies.empty() && an.shape.size() >= 2) {
+      const int ch = static_cast<int>(an.shape[0]);
       const int nf = static_cast<int>(an.shape[1]);
-      std::vector<double> mean_psd(static_cast<size_t>(nf), 0.0);
-      const int ch = std::max(1, static_cast<int>(an.shape[0]));
-      for (int c = 0; c < ch; ++c) {
-        for (int f = 0; f < nf; ++f) mean_psd[static_cast<size_t>(f)] += an.array_data[static_cast<size_t>(c * nf + f)] / ch;
+      if (ch > 0 && nf > 0 &&
+          static_cast<size_t>(ch) * static_cast<size_t>(nf) <= an.array_data.size()) {
+        std::vector<double> mean_psd(static_cast<size_t>(nf), 0.0);
+        for (int c = 0; c < ch; ++c) {
+          for (int f = 0; f < nf; ++f) {
+            mean_psd[static_cast<size_t>(f)] +=
+                an.array_data[static_cast<size_t>(c) * static_cast<size_t>(nf) + static_cast<size_t>(f)] / ch;
+          }
+        }
+        render_line_curves_plot(primary_canvas_, "WELCH PSD // " + an.title,
+                                {"MEAN PSD"}, {an.frequencies}, {mean_psd}, pal, false);
+        rendered = true;
       }
-      render_line_curves_plot(primary_canvas_, "WELCH PSD // " + an.title,
-                              {"MEAN PSD"}, {an.frequencies}, {mean_psd}, pal, false);
     } else if (an.shape.size() >= 2) {
       const int r = static_cast<int>(an.shape[an.shape.size() - 2]);
       const int c = static_cast<int>(an.shape[an.shape.size() - 1]);
-      render_heatmap_plot(primary_canvas_, an.array_data.data(), r, c,
-                          an.analysis_kind + " // " + an.title, ColorMap::Diverging, pal);
+      int64_t n_slices = 1;
+      for (size_t k = 0; k + 2 < an.shape.size(); ++k) {
+        if (an.shape[k] <= 0) { n_slices = 0; break; }
+        n_slices *= an.shape[k];
+      }
+      if (r > 0 && c > 0 && n_slices > 0) {
+        const size_t plane = static_cast<size_t>(r) * static_cast<size_t>(c);
+        const int max_slices = static_cast<int>(std::min<uint64_t>(
+            static_cast<uint64_t>(n_slices),
+            plane > 0 ? static_cast<uint64_t>(an.array_data.size() / plane) : 0ULL));
+        if (max_slices > 0) {
+          analysis_slice_idx_ = std::clamp(analysis_slice_idx_, 0, max_slices - 1);
+          const size_t offset = static_cast<size_t>(analysis_slice_idx_) * plane;
+          std::string title = an.analysis_kind + " // " + an.title;
+          if (max_slices > 1) {
+            title += " [SLICE " + std::to_string(analysis_slice_idx_ + 1) + "/" + std::to_string(max_slices) + "]";
+          }
+          render_heatmap_plot(primary_canvas_, an.array_data.data() + offset, r, c,
+                              title, ColorMap::Diverging, pal);
+          rendered = true;
+        }
+      }
     }
-  } else {
+  }
+  if (!rendered) {
     primary_canvas_.clear(pal.bg_child);
     primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
     primary_canvas_.draw_text_5x7(16, 130, "PRESS [R] FOR SINGLE ANALYZER OR [B] FOR COHORT BATCH", pal.accent);
@@ -1556,8 +1985,8 @@ Element TuiApp::render_workspace_analyze(const TuiPalette& pal, bool emit_kitty)
 Element TuiApp::render_workspace_viz(const TuiPalette& pal, bool emit_kitty) {
   const char* modes[4] = {"SURFACE", "CONNECTOME", "SENSORS", "TRACTS"};
   Elements body;
-  body.push_back(text(std::string("3D[v]: ") + modes[brain_cam_.mode % 4] +
-                      " | Orbit:[WASD] Zoom:[Q/E] Presets:[1-4] Hemi:[h] Wire:[W] Play:[Space] Split:[Tab]") |
+  body.push_back(text(std::string("3D[v]: ") + modes[((brain_cam_.mode % 4) + 4) % 4] +
+                      " | Orbit:[WASD] Zoom:[Q/E] Presets:[1-4] Hemi:[h] Wire:[W] Play:[Space] Ch:[[/]] Split:[Tab]") |
                  color(fg_c(pal.secondary)));
   body.push_back(separator());
 
@@ -1578,7 +2007,10 @@ Element TuiApp::render_workspace_viz(const TuiPalette& pal, bool emit_kitty) {
     secondary_canvas_.resize(480, 260);
     if (active_ts_) {
       render_timeseries_plot(secondary_canvas_, *active_ts_, ts_ch_offset_, 8, brain_cam_.scrub_time_idx, pal);
-    } else if (active_conn_) {
+    } else if (active_conn_ && active_conn_->number_of_regions > 0 &&
+               active_conn_->weights.size() >=
+                   static_cast<size_t>(active_conn_->number_of_regions) *
+                       static_cast<size_t>(active_conn_->number_of_regions)) {
       render_heatmap_plot(secondary_canvas_, active_conn_->weights.data(),
                           static_cast<int>(active_conn_->number_of_regions),
                           static_cast<int>(active_conn_->number_of_regions),
@@ -1626,7 +2058,7 @@ Element TuiApp::render_telemetry_modal(const TuiPalette& pal) {
     }
   });
 
-  char l_cpu[96], l_pcpu[96], l_rss[96], l_ram[96], l_disk[96];
+  char l_cpu[160], l_pcpu[160], l_rss[160], l_ram[160], l_disk[160];
   std::snprintf(l_cpu, sizeof(l_cpu), "HOST CPU   %s %5.1f%% (%d cores)",
                 stepped_bar_str(s.sys_cpu_pct / 100.0).c_str(), s.sys_cpu_pct, s.logical_cores);
   std::snprintf(l_pcpu, sizeof(l_pcpu), "STUDIO CPU %s %5.1f%% (%.2f cores)",
@@ -1788,13 +2220,18 @@ Element TuiApp::render_palette_modal(const TuiPalette& pal) {
   Elements rows;
   rows.push_back(text(": " + prompt_buf_ + "_") | bold | color(fg_c(pal.accent)));
   rows.push_back(separator());
-  for (size_t i = 0; i < std::min<size_t>(12, items.size()); ++i) {
-    const bool sel = (static_cast<int>(i) == palette_sel_);
+  constexpr int kWin = 12;
+  const int total = static_cast<int>(items.size());
+  const int start = std::clamp(palette_sel_ - kWin / 2, 0, std::max(0, total - kWin));
+  const int end = std::min(total, start + kWin);
+  for (int i = start; i < end; ++i) {
+    const size_t iu = static_cast<size_t>(i);
+    const bool sel = (i == palette_sel_);
     Element r = hbox({
-        text("[" + items[i].group + "] ") | color(fg_c(pal.secondary)),
-        text(items[i].title),
+        text("[" + items[iu].group + "] ") | color(fg_c(pal.secondary)),
+        text(items[iu].title),
         filler(),
-        text(items[i].hint) | color(fg_c(pal.text_dim)),
+        text(items[iu].hint) | color(fg_c(pal.text_dim)),
     });
     if (sel) r = r | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
     rows.push_back(r);
@@ -1821,7 +2258,7 @@ Element TuiApp::render_help_modal(const TuiPalette& pal) {
 
 Element TuiApp::render_bottom_bar(const TuiPalette& pal) {
   const auto& s = resource_monitor_.snapshot();
-  char tel[96];
+  char tel[160];
   std::snprintf(tel, sizeof(tel), "CPU %3.0f%% | RAM %s | DISK %s (%s FREE)",
                 s.sys_cpu_pct, core::format_bytes(s.proc_rss_bytes).c_str(),
                 core::format_bytes(s.total_tvb_disk_bytes).c_str(),
@@ -1841,6 +2278,9 @@ Element TuiApp::render_bottom_bar(const TuiPalette& pal) {
 }
 
 Element TuiApp::build_ui(bool emit_kitty_stdout) {
+  if (emit_kitty_stdout) {
+    gfx_.begin_frame();
+  }
   const auto pal = get_tui_palette(theme_);
   const bool modal_open =
       show_quit_confirm || show_palette || show_queue || show_telemetry || tutorial_.open || show_help;
@@ -1882,28 +2322,30 @@ std::string TuiApp::render_offscreen_ansi(int cols, int rows, bool emit_kitty) {
 
 int TuiApp::run_interactive() {
   auto screen = ScreenInteractive::Fullscreen();
-  std::atomic<bool> alive{true};
-  std::thread ticker([&]() {
-    while (alive.load()) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(200));
-      if (!alive.load()) break;
-      screen.PostEvent(Event::Custom);
-    }
-  });
+  bool quit_requested = false;
 
   auto root = Renderer([&]() {
-    poll_jobs_and_telemetry();
     return build_ui(true);
   });
 
   auto app = CatchEvent(root, [&](Event ev) {
-    return handle_event(ev, [&]() { screen.ExitLoopClosure()(); });
+    return handle_event(ev, [&]() {
+      quit_requested = true;
+      screen.ExitLoopClosure()();
+    });
   });
 
-  screen.Loop(app);
-  alive.store(false);
-  if (ticker.joinable()) ticker.join();
-  gfx_.clear_all_kitty_images(true);
+  {
+    ftxui::Loop loop(&screen, app);
+    while (!quit_requested && !loop.HasQuitted()) {
+      poll_jobs_and_telemetry();
+      loop.RunOnce();
+      gfx_.flush_direct_draws();
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    // Clear all Kitty graphics BEFORE Loop::~Loop() exits the alternate screen buffer.
+    gfx_.clear_all_kitty_images(true);
+  }
   return 0;
 }
 

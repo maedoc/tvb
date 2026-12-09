@@ -71,16 +71,71 @@ class GlViewport {
   unsigned int vao_ = 0;
   unsigned int vbo_ = 0;
   unsigned int ebo_ = 0;
+  unsigned int line_vbo_ = 0;
 
   bool gl_initialized_ = false;
+  bool gpu_buffers_dirty_ = true;
   std::vector<float> tri_vertices_;  // interleaved [px,py,pz, nx,ny,nz, r,g,b]
   std::vector<unsigned int> tri_indices_;
   std::vector<float> line_vertices_;
 
+  struct GeomCacheKey {
+    BrainVizMode mode = BrainVizMode::SurfaceActivity;
+    bool split_hemispheres = false;
+    bool show_region_borders = true;
+    bool show_edges = true;
+    float edge_threshold_norm = 0.0f;
+    int scrub_time_idx = 0;
+    int selected_region = -1;
+    std::string surf_gid;
+    size_t surf_nv = 0;
+    size_t surf_nt = 0;
+    std::string rm_gid;
+    size_t rm_n = 0;
+    std::string conn_gid;
+    size_t conn_nw = 0;
+    size_t conn_nc = 0;
+    std::string sens_gid;
+    size_t sens_n = 0;
+    std::string tracts_gid;
+    size_t tracts_n = 0;
+    std::string ts_gid;
+    size_t ts_n = 0;
+    std::string mosaic_gid;
+    size_t mosaic_hash = 0;
+
+    bool operator==(const GeomCacheKey& o) const {
+      return mode == o.mode && split_hemispheres == o.split_hemispheres &&
+             show_region_borders == o.show_region_borders &&
+             show_edges == o.show_edges &&
+             edge_threshold_norm == o.edge_threshold_norm &&
+             scrub_time_idx == o.scrub_time_idx &&
+             selected_region == o.selected_region &&
+             surf_gid == o.surf_gid && surf_nv == o.surf_nv && surf_nt == o.surf_nt &&
+             rm_gid == o.rm_gid && rm_n == o.rm_n &&
+             conn_gid == o.conn_gid && conn_nw == o.conn_nw && conn_nc == o.conn_nc &&
+             sens_gid == o.sens_gid && sens_n == o.sens_n &&
+             tracts_gid == o.tracts_gid && tracts_n == o.tracts_n &&
+             ts_gid == o.ts_gid && ts_n == o.ts_n &&
+             mosaic_gid == o.mosaic_gid && mosaic_hash == o.mosaic_hash;
+    }
+  };
+
+  bool geom_cache_valid_ = false;
+  GeomCacheKey geom_cache_key_;
+
+  bool ts_range_valid_ = false;
+  std::string ts_range_gid_;
+  size_t ts_range_size_ = 0;
+  float ts_range_first_ = 0.0f;
+  float ts_range_last_ = 0.0f;
+  float cached_ts_min_ = -1.0f;
+  float cached_ts_max_ = 1.0f;
+
   bool ensure_gl();
   bool ensure_fbo(int w, int h);
   void build_geometry(const BrainSceneInput& scene);
-  void render_gl_scene(const BrainSceneInput& scene, int w, int h);
+  bool render_gl_scene(const BrainSceneInput& scene, int w, int h);
   void render_software_fallback(const BrainSceneInput& scene,
                                 const ImVec2& p0, const ImVec2& p1);
   void handle_input(const ImVec2& canvas_p0, const ImVec2& canvas_sz,

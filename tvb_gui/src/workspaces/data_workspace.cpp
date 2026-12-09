@@ -10,9 +10,11 @@
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <queue>
 #include <set>
 #include <unordered_set>
+#include <utility>
 
 #include "../core/resource_monitor.hpp"
 #include "../io/importers.hpp"
@@ -79,8 +81,7 @@ void render_data_workspace(app::AppContext& ctx) {
       if (ImGui::Button("+ CREATE PROJECT")) {
         std::string err;
         if (auto pr = ctx.dao->create_project(new_proj_name, "TVB Studio Project", &err)) {
-          ctx.active_project = *pr;
-          ctx.refresh_project_state();
+          ctx.switch_project(*pr);
           ctx.toast("Created project: " + pr->name);
         } else {
           ctx.toast("Project create error: " + err);
@@ -99,10 +100,28 @@ void render_data_workspace(app::AppContext& ctx) {
       ImGui::SameLine();
       if (ImGui::Button("IMPORT FILE", ImVec2(-1.0f, 0.0f))) {
         if (import_path_buf[0] != '\0') {
-          auto r = io::import_file_auto(*ctx.dao, ctx.active_project.id, import_path_buf);
-          ctx.toast(r.message);
-          ctx.refresh_project_state();
-          if (r.ok && !r.imported_gids.empty()) ctx.select_and_load_gid(r.imported_gids.front());
+          const std::string path_str(import_path_buf);
+          dao::ProjectDao* dao_ptr = ctx.dao.get();
+          const int64_t pid = ctx.active_project.id;
+          ctx.jobs.launch_generic_task(
+              app::JobKind::Download, "Importing file...",
+              [dao_ptr, pid, path_str](const std::atomic<bool>& cancel) -> app::JobCompletionEvent {
+                app::JobCompletionEvent ev;
+                ev.kind = app::JobKind::Download;
+                ev.title = "Import File";
+                if (cancel.load()) {
+                  ev.cancelled = true;
+                  ev.message = "Import cancelled.";
+                  return ev;
+                }
+                auto r = io::import_file_auto(*dao_ptr, pid, path_str);
+                ev.success = r.ok;
+                ev.message = r.message;
+                ev.created_gids = std::move(r.imported_gids);
+                ev.created_types = std::move(r.imported_types);
+                return ev;
+              },
+              1.0, "Import: " + path_str, pid);
         }
       }
 
@@ -165,6 +184,13 @@ void render_data_workspace(app::AppContext& ctx) {
     // TAB 1: PROJECTS & COHORT MATRIX
     // =========================================================================
     else if (ctx.data_subtab == 1) {
+      static int64_t confirm_del_proj_id = -1;
+      static std::string confirm_del_proj_name;
+      bool open_del_proj_modal = false;
+      bool open_del_marked_modal = false;
+      std::optional<dao::ProjectRecord> pending_switch_proj;
+      std::optional<std::pair<int64_t, std::string>> pending_link_proj;
+
       ui::draw_section_banner("PROJECTS", "Multi-Project Workspaces & Cross-Project Linked Sharing");
       if (ImGui::BeginTable("proj_summary_tbl", 5,
                             ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
@@ -192,35 +218,73 @@ void render_data_workspace(app::AppContext& ctx) {
           ImGui::TextUnformatted(core::format_bytes(static_cast<uint64_t>(std::max<int64_t>(0, ps.disk_bytes))).c_str());
           ImGui::TableSetColumnIndex(4);
           if (!is_cur && ImGui::SmallButton("SWITCH")) {
-            ctx.active_project = ps.project;
-            ctx.active_subject.clear();
-            ctx.dao->scan_and_sync_project_folder(ps.project.id);
-            ctx.refresh_project_state();
-            ctx.toast("Switched project: " + ps.project.name);
+            pending_switch_proj = ps.project;
           }
           if (!is_cur && !ctx.marked_gids.empty()) {
             ImGui::SameLine();
             if (ImGui::SmallButton("LINK MARKED")) {
-              int cnt = 0;
-              for (const auto& gid : ctx.marked_gids) {
-                if (ctx.dao->link_datatype_to_project(gid, ps.project.id)) ++cnt;
-              }
-              ctx.refresh_project_state();
-              ctx.toast("Linked " + std::to_string(cnt) + " marked item(s) -> " + ps.project.name);
+              pending_link_proj = std::make_pair(ps.project.id, ps.project.name);
             }
           }
           if (!is_cur && ctx.project_summaries.size() > 1) {
             ImGui::SameLine();
             if (ImGui::SmallButton("DEL")) {
-              ctx.dao->delete_project(ps.project.id);
-              ctx.refresh_project_state();
-              ImGui::PopID();
-              break;
+              confirm_del_proj_id = ps.project.id;
+              confirm_del_proj_name = ps.project.name;
+              open_del_proj_modal = true;
             }
           }
           ImGui::PopID();
         }
         ImGui::EndTable();
+      }
+
+      if (pending_switch_proj) {
+        ctx.switch_project(*pending_switch_proj);
+      } else if (pending_link_proj) {
+        int cnt = 0;
+        for (const auto& gid : ctx.marked_gids) {
+          if (ctx.dao->link_datatype_to_project(gid, pending_link_proj->first)) ++cnt;
+        }
+        ctx.refresh_project_state();
+        ctx.toast("Linked " + std::to_string(cnt) + " marked item(s) -> " + pending_link_proj->second);
+      }
+
+      if (open_del_proj_modal) {
+        ImGui::OpenPopup("Confirm Delete Project##del_proj_modal");
+      }
+      if (ImGui::BeginPopupModal("Confirm Delete Project##del_proj_modal", nullptr,
+                                 ImGuiWindowFlags_AlwaysAutoResize)) {
+        const bool has_jobs = ctx.jobs.has_jobs_for_project(confirm_del_proj_id);
+        ImGui::Text("Delete project \"%s\" and all its owned datatypes?", confirm_del_proj_name.c_str());
+        if (has_jobs) {
+          ImGui::Spacing();
+          ImGui::TextColored(pal.danger,
+                             "Active or queued jobs are still targeting this project!");
+          if (ImGui::Button("STOP PROJECT JOBS")) {
+            ctx.jobs.cancel_jobs_for_project(confirm_del_proj_id);
+          }
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("Cancel", ImVec2(110.0f, 0.0f))) {
+          confirm_del_proj_id = -1;
+          ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(has_jobs);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.danger.x, pal.danger.y, pal.danger.z, 0.45f));
+        if (ImGui::Button("DELETE PROJECT", ImVec2(140.0f, 0.0f))) {
+          if (confirm_del_proj_id >= 0 && confirm_del_proj_id != ctx.active_project.id) {
+            ctx.dao->delete_project(confirm_del_proj_id);
+            ctx.refresh_project_state();
+            ctx.toast("Deleted project: " + confirm_del_proj_name);
+          }
+          confirm_del_proj_id = -1;
+          ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor();
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
       }
 
       ImGui::Spacing();
@@ -262,11 +326,33 @@ void render_data_workspace(app::AppContext& ctx) {
         }
         ImGui::SameLine();
         if (ImGui::SmallButton("DELETE MARKED")) {
+          open_del_marked_modal = true;
+        }
+      }
+
+      if (open_del_marked_modal) {
+        ImGui::OpenPopup("Confirm Delete Marked##del_marked_modal");
+      }
+      if (ImGui::BeginPopupModal("Confirm Delete Marked##del_marked_modal", nullptr,
+                                 ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Delete %zu marked datatype(s) from project \"%s\"?",
+                    ctx.marked_gids.size(), ctx.active_project.name.c_str());
+        ImGui::Spacing();
+        if (ImGui::Button("Cancel", ImVec2(110.0f, 0.0f))) {
+          ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.danger.x, pal.danger.y, pal.danger.z, 0.45f));
+        if (ImGui::Button("DELETE MARKED", ImVec2(140.0f, 0.0f))) {
           const auto copy = ctx.marked_gids;
           for (const auto& gid : copy) ctx.dao->delete_datatype(ctx.active_project.id, gid);
           ctx.marked_gids.clear();
           ctx.refresh_project_state();
+          ctx.toast("Deleted " + std::to_string(copy.size()) + " marked datatype(s).");
+          ImGui::CloseCurrentPopup();
         }
+        ImGui::PopStyleColor();
+        ImGui::EndPopup();
       }
 
       ImGui::Spacing();

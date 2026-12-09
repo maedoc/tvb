@@ -7,6 +7,7 @@
 
 #include <sqlite3.h>
 
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -261,10 +262,38 @@ std::string sanitize_folder_name(const std::string& raw) {
   return out.empty() ? "Default_Project" : out;
 }
 
+std::string to_lower_ascii(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+std::string xml_escape(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      case '\'': out += "&apos;"; break;
+      default: out.push_back(c); break;
+    }
+  }
+  return out;
+}
+
+uint64_t safe_file_size(const fs::path& p) {
+  std::error_code ec;
+  if (!fs::exists(p, ec) || ec) return 0;
+  const auto sz = fs::file_size(p, ec);
+  return ec ? 0 : static_cast<uint64_t>(sz);
+}
+
 class Stmt {
  public:
   Stmt(sqlite3* db, const char* sql) : db_(db) {
-    sqlite3_prepare_v2(db_, sql, -1, &stmt_, nullptr);
+    if (db_) sqlite3_prepare_v2(db_, sql, -1, &stmt_, nullptr);
   }
   ~Stmt() {
     if (stmt_) sqlite3_finalize(stmt_);
@@ -274,6 +303,44 @@ class Stmt {
  private:
   sqlite3* db_ = nullptr;
   sqlite3_stmt* stmt_ = nullptr;
+};
+
+class ScopedTxn {
+ public:
+  explicit ScopedTxn(sqlite3* db) : db_(db) {}
+  ~ScopedTxn() {
+    if (active_ && db_) {
+      sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    }
+  }
+  bool begin(std::string* err) {
+    if (!db_) {
+      if (err) *err = "Database not open.";
+      return false;
+    }
+    char* msg = nullptr;
+    if (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, &msg) != SQLITE_OK) {
+      if (err) *err = msg ? std::string(msg) : sqlite3_errmsg(db_);
+      sqlite3_free(msg);
+      return false;
+    }
+    active_ = true;
+    return true;
+  }
+  bool commit(std::string* err) {
+    if (!active_ || !db_) return false;
+    char* msg = nullptr;
+    if (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, &msg) != SQLITE_OK) {
+      if (err) *err = msg ? std::string(msg) : sqlite3_errmsg(db_);
+      sqlite3_free(msg);
+      return false;
+    }
+    active_ = false;
+    return true;
+  }
+ private:
+  sqlite3* db_ = nullptr;
+  bool active_ = false;
 };
 
 void bind_text(sqlite3_stmt* s, int idx, const std::string& v) {
@@ -301,6 +368,10 @@ std::string ProjectDao::project_folder(const std::string& project_name) const {
 }
 
 bool ProjectDao::exec_sql(const char* sql, std::string* err) {
+  if (!db_) {
+    if (err) *err = "Database not open.";
+    return false;
+  }
   char* errmsg = nullptr;
   const int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &errmsg);
   if (rc != SQLITE_OK) {
@@ -309,6 +380,13 @@ bool ProjectDao::exec_sql(const char* sql, std::string* err) {
     return false;
   }
   return true;
+}
+
+void ProjectDao::close_locked() {
+  if (db_) {
+    sqlite3_close(db_);
+    db_ = nullptr;
+  }
 }
 
 bool ProjectDao::open(std::string* err) {
@@ -321,31 +399,35 @@ bool ProjectDao::open(std::string* err) {
 
   if (sqlite3_open(db_path().c_str(), &db_) != SQLITE_OK) {
     if (err) *err = db_ ? sqlite3_errmsg(db_) : "Cannot open SQLite database";
-    close();
+    close_locked();
     return false;
   }
   if (!exec_sql(kSchemaSql, err)) {
-    close();
+    close_locked();
     return false;
   }
 
   // Seed default user and algorithm record
-  exec_sql(
-      "INSERT OR IGNORE INTO USERS (id, username, password, role, validated, display_name) "
-      "VALUES (1, 'admin', '', 'ADMINISTRATOR', 1, 'TVB Studio User');");
-  exec_sql(
-      "INSERT OR IGNORE INTO ALGORITHM_CATEGORIES (id, displayname) VALUES (1, 'TVB Studio');");
-  exec_sql(
-      "INSERT OR IGNORE INTO ALGORITHMS (id, module, classname, fk_category, displayname) "
-      "VALUES (1, 'tvb_studio', 'NativeAdapter', 1, 'TVB Studio Native Adapter');");
+  if (!exec_sql(
+          "INSERT OR IGNORE INTO USERS (id, username, password, role, validated, display_name) "
+          "VALUES (1, 'admin', '', 'ADMINISTRATOR', 1, 'TVB Studio User');",
+          err) ||
+      !exec_sql(
+          "INSERT OR IGNORE INTO ALGORITHM_CATEGORIES (id, displayname) VALUES (1, 'TVB Studio');",
+          err) ||
+      !exec_sql(
+          "INSERT OR IGNORE INTO ALGORITHMS (id, module, classname, fk_category, displayname) "
+          "VALUES (1, 'tvb_studio', 'NativeAdapter', 1, 'TVB Studio Native Adapter');",
+          err)) {
+    close_locked();
+    return false;
+  }
   return true;
 }
 
 void ProjectDao::close() {
-  if (db_) {
-    sqlite3_close(db_);
-    db_ = nullptr;
-  }
+  std::lock_guard<std::mutex> lock(db_mutex_);
+  close_locked();
 }
 
 void ProjectDao::write_project_xml(const ProjectRecord& proj) {
@@ -355,11 +437,11 @@ void ProjectDao::write_project_xml(const ProjectRecord& proj) {
   std::ofstream ofs(pdir / "Project.xml", std::ios::trunc);
   if (!ofs) return;
   ofs << "<tvb_data>\n"
-      << "  <name>" << proj.name << "</name>\n"
-      << "  <description>" << proj.description << "</description>\n"
-      << "  <gid>" << proj.gid << "</gid>\n"
+      << "  <name>" << xml_escape(proj.name) << "</name>\n"
+      << "  <description>" << xml_escape(proj.description) << "</description>\n"
+      << "  <gid>" << xml_escape(proj.gid) << "</gid>\n"
       << "  <version>5</version>\n"
-      << "  <last_updated>" << proj.last_updated << "</last_updated>\n"
+      << "  <last_updated>" << xml_escape(proj.last_updated) << "</last_updated>\n"
       << "</tvb_data>\n";
 }
 
@@ -373,28 +455,60 @@ ProjectRecord ProjectDao::ensure_default_project() {
 std::optional<ProjectRecord> ProjectDao::create_project(const std::string& name,
                                                         const std::string& description,
                                                         std::string* err) {
-  std::lock_guard<std::mutex> lock(db_mutex_);
-  if (!db_) return std::nullopt;
   ProjectRecord pr;
   pr.name = name.empty() ? "Default_Project" : name;
   pr.description = description;
   pr.gid = Uuid::generate().str();
   pr.last_updated = now_tvb_datetime();
+  const std::string candidate_dir = to_lower_ascii(sanitize_folder_name(pr.name));
 
-  Stmt st(db_,
-          "INSERT INTO PROJECTS (name, description, last_updated, fk_admin, gid, version, disable_sync) "
-          "VALUES (?1, ?2, ?3, ?4, ?5, 5, 0);");
-  if (!st) return std::nullopt;
-  bind_text(st.get(), 1, pr.name);
-  bind_text(st.get(), 2, pr.description);
-  bind_text(st.get(), 3, pr.last_updated);
-  sqlite3_bind_int64(st.get(), 4, default_user_id_);
-  bind_text(st.get(), 5, pr.gid);
-  if (sqlite3_step(st.get()) != SQLITE_DONE) {
-    if (err) *err = sqlite3_errmsg(db_);
-    return std::nullopt;
+  {
+    std::lock_guard<std::mutex> lock(db_mutex_);
+    if (!db_) {
+      if (err) *err = "Database not open.";
+      return std::nullopt;
+    }
+    ScopedTxn txn(db_);
+    if (!txn.begin(err)) return std::nullopt;
+
+    {
+      Stmt chk(db_, "SELECT name FROM PROJECTS;");
+      if (!chk) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return std::nullopt;
+      }
+      while (sqlite3_step(chk.get()) == SQLITE_ROW) {
+        const std::string existing_name = col_text(chk.get(), 0);
+        if (to_lower_ascii(sanitize_folder_name(existing_name)) == candidate_dir) {
+          if (err) {
+            *err = "Project name collides with existing project folder '" +
+                   sanitize_folder_name(pr.name) + "' (owned by '" + existing_name + "').";
+          }
+          return std::nullopt;
+        }
+      }
+    }
+
+    Stmt st(db_,
+            "INSERT INTO PROJECTS (name, description, last_updated, fk_admin, gid, version, disable_sync) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, 5, 0);");
+    if (!st) {
+      if (err) *err = sqlite3_errmsg(db_);
+      return std::nullopt;
+    }
+    bind_text(st.get(), 1, pr.name);
+    bind_text(st.get(), 2, pr.description);
+    bind_text(st.get(), 3, pr.last_updated);
+    sqlite3_bind_int64(st.get(), 4, default_user_id_);
+    bind_text(st.get(), 5, pr.gid);
+    if (sqlite3_step(st.get()) != SQLITE_DONE) {
+      if (err) *err = sqlite3_errmsg(db_);
+      return std::nullopt;
+    }
+    pr.id = sqlite3_last_insert_rowid(db_);
+    if (!txn.commit(err)) return std::nullopt;
   }
-  pr.id = sqlite3_last_insert_rowid(db_);
+
   write_project_xml(pr);
   return pr;
 }
@@ -437,23 +551,29 @@ std::vector<ProjectSummary> ProjectDao::list_project_summaries() {
       Stmt q1(db_,
               "SELECT COUNT(*) FROM DATA_TYPES d JOIN TVB_STUDIO_FILES f ON d.gid = f.gid "
               "WHERE (f.fk_project = ?1 OR d.id IN (SELECT fk_from_datatype FROM LINKS WHERE fk_to_project = ?1));");
-      sqlite3_bind_int64(q1.get(), 1, ps.project.id);
-      if (sqlite3_step(q1.get()) == SQLITE_ROW) ps.datatype_count = sqlite3_column_int64(q1.get(), 0);
+      if (q1) {
+        sqlite3_bind_int64(q1.get(), 1, ps.project.id);
+        if (sqlite3_step(q1.get()) == SQLITE_ROW) ps.datatype_count = sqlite3_column_int64(q1.get(), 0);
+      }
     }
     {
       Stmt q2(db_,
               "SELECT COUNT(DISTINCT COALESCE(NULLIF(TRIM(d.subject), ''), 'John Doe')) "
               "FROM DATA_TYPES d JOIN TVB_STUDIO_FILES f ON d.gid = f.gid "
               "WHERE (f.fk_project = ?1 OR d.id IN (SELECT fk_from_datatype FROM LINKS WHERE fk_to_project = ?1));");
-      sqlite3_bind_int64(q2.get(), 1, ps.project.id);
-      if (sqlite3_step(q2.get()) == SQLITE_ROW) ps.subject_count = sqlite3_column_int64(q2.get(), 0);
+      if (q2) {
+        sqlite3_bind_int64(q2.get(), 1, ps.project.id);
+        if (sqlite3_step(q2.get()) == SQLITE_ROW) ps.subject_count = sqlite3_column_int64(q2.get(), 0);
+      }
     }
     {
       Stmt q3(db_,
               "SELECT COALESCE(SUM(d.disk_size), 0) FROM DATA_TYPES d "
               "JOIN TVB_STUDIO_FILES f ON d.gid = f.gid WHERE f.fk_project = ?1;");
-      sqlite3_bind_int64(q3.get(), 1, ps.project.id);
-      if (sqlite3_step(q3.get()) == SQLITE_ROW) ps.disk_bytes = sqlite3_column_int64(q3.get(), 0);
+      if (q3) {
+        sqlite3_bind_int64(q3.get(), 1, ps.project.id);
+        if (sqlite3_step(q3.get()) == SQLITE_ROW) ps.disk_bytes = sqlite3_column_int64(q3.get(), 0);
+      }
     }
   }
   return out;
@@ -478,41 +598,58 @@ std::optional<ProjectRecord> ProjectDao::get_project(int64_t project_id) {
 }
 
 bool ProjectDao::delete_project(int64_t project_id, std::string* err) {
-  auto pr = get_project(project_id);
-  if (!pr) {
-    if (err) *err = "Project not found.";
-    return false;
-  }
+  std::string pname;
   {
     std::lock_guard<std::mutex> lock(db_mutex_);
-    Stmt st0(db_,
-             "DELETE FROM LINKS WHERE fk_to_project=?1 OR fk_from_datatype IN "
-             "(SELECT d.id FROM DATA_TYPES d JOIN TVB_STUDIO_FILES f ON d.gid=f.gid WHERE f.fk_project=?1);");
-    sqlite3_bind_int64(st0.get(), 1, project_id);
-    sqlite3_step(st0.get());
+    if (!db_) {
+      if (err) *err = "Database not open.";
+      return false;
+    }
+    ScopedTxn txn(db_);
+    if (!txn.begin(err)) return false;
 
-    Stmt st1(db_, "DELETE FROM TVB_STUDIO_FILES WHERE fk_project=?1;");
-    sqlite3_bind_int64(st1.get(), 1, project_id);
-    sqlite3_step(st1.get());
+    {
+      Stmt qp(db_, "SELECT name FROM PROJECTS WHERE id=?1;");
+      if (!qp) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+      sqlite3_bind_int64(qp.get(), 1, project_id);
+      if (sqlite3_step(qp.get()) != SQLITE_ROW) {
+        if (err) *err = "Project not found.";
+        return false;
+      }
+      pname = col_text(qp.get(), 0);
+    }
 
-    Stmt st2(db_, "DELETE FROM TVB_STUDIO_PROVENANCE WHERE fk_project=?1;");
-    sqlite3_bind_int64(st2.get(), 1, project_id);
-    sqlite3_step(st2.get());
+    auto run_del = [&](const char* sql) -> bool {
+      Stmt st(db_, sql);
+      if (!st) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+      sqlite3_bind_int64(st.get(), 1, project_id);
+      if (sqlite3_step(st.get()) != SQLITE_DONE) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+      return true;
+    };
 
-    Stmt st3(db_, "DELETE FROM DATA_TYPES WHERE fk_from_operation IN (SELECT id FROM OPERATIONS WHERE fk_from_project=?1);");
-    sqlite3_bind_int64(st3.get(), 1, project_id);
-    sqlite3_step(st3.get());
+    if (!run_del("DELETE FROM LINKS WHERE fk_to_project=?1 OR fk_from_datatype IN "
+                 "(SELECT d.id FROM DATA_TYPES d JOIN TVB_STUDIO_FILES f ON d.gid=f.gid WHERE f.fk_project=?1);") ||
+        !run_del("DELETE FROM TVB_STUDIO_FILES WHERE fk_project=?1;") ||
+        !run_del("DELETE FROM TVB_STUDIO_PROVENANCE WHERE fk_project=?1;") ||
+        !run_del("DELETE FROM DATA_TYPES WHERE fk_from_operation IN (SELECT id FROM OPERATIONS WHERE fk_from_project=?1);") ||
+        !run_del("DELETE FROM OPERATIONS WHERE fk_from_project=?1;") ||
+        !run_del("DELETE FROM PROJECTS WHERE id=?1;")) {
+      return false;
+    }
 
-    Stmt st4(db_, "DELETE FROM OPERATIONS WHERE fk_from_project=?1;");
-    sqlite3_bind_int64(st4.get(), 1, project_id);
-    sqlite3_step(st4.get());
-
-    Stmt st5(db_, "DELETE FROM PROJECTS WHERE id=?1;");
-    sqlite3_bind_int64(st5.get(), 1, project_id);
-    sqlite3_step(st5.get());
+    if (!txn.commit(err)) return false;
   }
   std::error_code ec;
-  fs::remove_all(project_folder(pr->name), ec);
+  fs::remove_all(project_folder(pname), ec);
   return true;
 }
 
@@ -554,29 +691,36 @@ std::string ProjectDao::make_datatype_h5_path(int64_t project_id, int64_t op_id,
   return (op_dir / (dt.type_name() + "_" + short_hex + ".h5")).string();
 }
 
-bool ProjectDao::insert_datatype_common(int64_t project_id, const HasTraits& dt,
-                                        const std::string& h5_path,
-                                        const std::string& shape_summary,
-                                        int64_t op_id,
-                                        const std::vector<std::string>& inputs,
-                                        int64_t* out_dt_id,
-                                        std::string* err) {
-  std::error_code ec;
-  const int64_t disk_bytes = fs::exists(h5_path, ec)
-                                 ? static_cast<int64_t>(fs::file_size(h5_path, ec))
-                                 : 0;
+bool ProjectDao::insert_datatype_common_locked(int64_t project_id, const HasTraits& dt,
+                                               const std::string& h5_path,
+                                               const std::string& shape_summary,
+                                               int64_t op_id,
+                                               const std::vector<std::string>& inputs,
+                                               int64_t* out_dt_id,
+                                               std::string* err) {
+  if (!db_) {
+    if (err) *err = "Database not open.";
+    return false;
+  }
+  const int64_t disk_bytes = static_cast<int64_t>(safe_file_size(h5_path));
   const std::string gid_str = dt.gid.str();
   const std::string fixed_attrs = json({{"title", dt.title}}).dump();
 
-  std::lock_guard<std::mutex> lock(db_mutex_);
   Stmt st(db_,
-          "INSERT OR REPLACE INTO DATA_TYPES "
+          "INSERT INTO DATA_TYPES "
           "(gid, type, module, subject, state, visible, invalid, is_nan, create_date, "
           "user_tag_1, user_tag_2, user_tag_3, user_tag_4, user_tag_5, "
           "fk_from_operation, disk_size, fixed_generic_attributes) "
-          "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17);");
+          "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) "
+          "ON CONFLICT(gid) DO UPDATE SET "
+          "type=excluded.type, module=excluded.module, subject=excluded.subject, state=excluded.state, "
+          "visible=excluded.visible, invalid=excluded.invalid, is_nan=excluded.is_nan, "
+          "create_date=excluded.create_date, user_tag_1=excluded.user_tag_1, user_tag_2=excluded.user_tag_2, "
+          "user_tag_3=excluded.user_tag_3, user_tag_4=excluded.user_tag_4, user_tag_5=excluded.user_tag_5, "
+          "fk_from_operation=excluded.fk_from_operation, disk_size=excluded.disk_size, "
+          "fixed_generic_attributes=excluded.fixed_generic_attributes;");
   if (!st) {
-    if (err) *err = "Failed to prepare DATA_TYPES insert.";
+    if (err) *err = sqlite3_errmsg(db_);
     return false;
   }
   bind_text(st.get(), 1, gid_str);
@@ -598,41 +742,90 @@ bool ProjectDao::insert_datatype_common(int64_t project_id, const HasTraits& dt,
     if (err) *err = sqlite3_errmsg(db_);
     return false;
   }
-  const int64_t dt_id = sqlite3_last_insert_rowid(db_);
+
+  int64_t dt_id = 0;
+  {
+    Stmt qid(db_, "SELECT id FROM DATA_TYPES WHERE gid=?1;");
+    if (!qid) {
+      if (err) *err = sqlite3_errmsg(db_);
+      return false;
+    }
+    bind_text(qid.get(), 1, gid_str);
+    if (sqlite3_step(qid.get()) != SQLITE_ROW) {
+      if (err) *err = "Failed to fetch inserted DATA_TYPES id.";
+      return false;
+    }
+    dt_id = sqlite3_column_int64(qid.get(), 0);
+  }
   if (out_dt_id) *out_dt_id = dt_id;
 
   Stmt sf(db_,
-          "INSERT OR REPLACE INTO TVB_STUDIO_FILES (gid, fk_project, h5_path, title, shape_summary) "
-          "VALUES (?1, ?2, ?3, ?4, ?5);");
+          "INSERT INTO TVB_STUDIO_FILES (gid, fk_project, h5_path, title, shape_summary) "
+          "VALUES (?1, ?2, ?3, ?4, ?5) "
+          "ON CONFLICT(gid) DO UPDATE SET "
+          "fk_project=excluded.fk_project, h5_path=excluded.h5_path, "
+          "title=excluded.title, shape_summary=excluded.shape_summary;");
+  if (!sf) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
   bind_text(sf.get(), 1, gid_str);
   sqlite3_bind_int64(sf.get(), 2, project_id);
   bind_text(sf.get(), 3, h5_path);
   bind_text(sf.get(), 4, dt.title.empty() ? dt.type_name() : dt.title);
   bind_text(sf.get(), 5, shape_summary);
-  sqlite3_step(sf.get());
+  if (sqlite3_step(sf.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
 
   if (!inputs.empty()) {
     std::string op_name = dt.type_name();
     Stmt qop(db_, "SELECT additional_info FROM OPERATIONS WHERE id=?1;");
-    sqlite3_bind_int64(qop.get(), 1, op_id);
-    if (sqlite3_step(qop.get()) == SQLITE_ROW) {
-      std::string s = col_text(qop.get(), 0);
-      if (!s.empty()) op_name = s;
+    if (qop) {
+      sqlite3_bind_int64(qop.get(), 1, op_id);
+      if (sqlite3_step(qop.get()) == SQLITE_ROW) {
+        std::string s = col_text(qop.get(), 0);
+        if (!s.empty()) op_name = s;
+      }
     }
     for (const auto& ig : inputs) {
       if (ig.empty()) continue;
       Stmt sp(db_,
               "INSERT INTO TVB_STUDIO_PROVENANCE (fk_project, op_id, op_name, input_gid, output_gid, role) "
               "VALUES (?1, ?2, ?3, ?4, ?5, 'derived');");
+      if (!sp) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
       sqlite3_bind_int64(sp.get(), 1, project_id);
       sqlite3_bind_int64(sp.get(), 2, op_id);
       bind_text(sp.get(), 3, op_name);
       bind_text(sp.get(), 4, ig);
       bind_text(sp.get(), 5, gid_str);
-      sqlite3_step(sp.get());
+      if (sqlite3_step(sp.get()) != SQLITE_DONE) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
     }
   }
   return true;
+}
+
+bool ProjectDao::insert_datatype_common(int64_t project_id, const HasTraits& dt,
+                                        const std::string& h5_path,
+                                        const std::string& shape_summary,
+                                        int64_t op_id,
+                                        const std::vector<std::string>& inputs,
+                                        int64_t* out_dt_id,
+                                        std::string* err) {
+  std::lock_guard<std::mutex> lock(db_mutex_);
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+  if (!insert_datatype_common_locked(project_id, dt, h5_path, shape_summary, op_id, inputs, out_dt_id, err)) {
+    return false;
+  }
+  return txn.commit(err);
 }
 
 bool ProjectDao::store_connectivity(int64_t project_id, const ConnectivityData& dt,
@@ -641,20 +834,30 @@ bool ProjectDao::store_connectivity(int64_t project_id, const ConnectivityData& 
   if (op_id <= 0) op_id = register_operation(project_id, "StoreConnectivity", "4-FINISHED", inputs);
   const std::string h5 = make_datatype_h5_path(project_id, op_id, dt);
   if (!write_connectivity_h5(h5, dt, err)) return false;
-  int64_t id = 0;
   const std::string shape = "[" + std::to_string(dt.number_of_regions) + "x" +
                             std::to_string(dt.number_of_regions) + "]";
-  if (!insert_datatype_common(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
 
   std::lock_guard<std::mutex> lock(db_mutex_);
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+  int64_t id = 0;
+  if (!insert_datatype_common_locked(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
+
   Stmt st(db_, "INSERT OR REPLACE INTO ConnectivityIndex (id, number_of_regions, number_of_connections, undirected, speed) VALUES (?1, ?2, ?3, ?4, ?5);");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
   sqlite3_bind_int64(st.get(), 1, id);
   sqlite3_bind_int64(st.get(), 2, dt.number_of_regions);
   sqlite3_bind_int64(st.get(), 3, dt.number_of_connections);
   sqlite3_bind_int(st.get(), 4, dt.undirected ? 1 : 0);
   sqlite3_bind_double(st.get(), 5, dt.speed);
-  sqlite3_step(st.get());
-  return true;
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return txn.commit(err);
 }
 
 bool ProjectDao::store_surface(int64_t project_id, const SurfaceData& dt,
@@ -663,20 +866,30 @@ bool ProjectDao::store_surface(int64_t project_id, const SurfaceData& dt,
   if (op_id <= 0) op_id = register_operation(project_id, "StoreSurface", "4-FINISHED", inputs);
   const std::string h5 = make_datatype_h5_path(project_id, op_id, dt);
   if (!write_surface_h5(h5, dt, err)) return false;
-  int64_t id = 0;
   const std::string shape = "[" + std::to_string(dt.number_of_vertices) + "V, " +
                             std::to_string(dt.number_of_triangles) + "T]";
-  if (!insert_datatype_common(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
 
   std::lock_guard<std::mutex> lock(db_mutex_);
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+  int64_t id = 0;
+  if (!insert_datatype_common_locked(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
+
   Stmt st(db_, "INSERT OR REPLACE INTO SurfaceIndex (id, surface_type, number_of_vertices, number_of_triangles, bi_hemispheric) VALUES (?1, ?2, ?3, ?4, ?5);");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
   sqlite3_bind_int64(st.get(), 1, id);
   bind_text(st.get(), 2, dt.surface_type);
   sqlite3_bind_int64(st.get(), 3, dt.number_of_vertices);
   sqlite3_bind_int64(st.get(), 4, dt.number_of_triangles);
   sqlite3_bind_int(st.get(), 5, dt.bi_hemispheric ? 1 : 0);
-  sqlite3_step(st.get());
-  return true;
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return txn.commit(err);
 }
 
 bool ProjectDao::store_region_mapping(int64_t project_id, const RegionMappingData& dt,
@@ -685,18 +898,28 @@ bool ProjectDao::store_region_mapping(int64_t project_id, const RegionMappingDat
   if (op_id <= 0) op_id = register_operation(project_id, "StoreRegionMapping", "4-FINISHED", inputs);
   const std::string h5 = make_datatype_h5_path(project_id, op_id, dt);
   if (!write_region_mapping_h5(h5, dt, err)) return false;
-  int64_t id = 0;
   const std::string shape = "[" + std::to_string(dt.array_data.size()) + "]";
-  if (!insert_datatype_common(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
 
   std::lock_guard<std::mutex> lock(db_mutex_);
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+  int64_t id = 0;
+  if (!insert_datatype_common_locked(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
+
   Stmt st(db_, "INSERT OR REPLACE INTO RegionMappingIndex (id, fk_connectivity_gid, fk_surface_gid, length) VALUES (?1, ?2, ?3, ?4);");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
   sqlite3_bind_int64(st.get(), 1, id);
   bind_text(st.get(), 2, dt.connectivity_gid.str());
   bind_text(st.get(), 3, dt.surface_gid.str());
   sqlite3_bind_int64(st.get(), 4, static_cast<int64_t>(dt.array_data.size()));
-  sqlite3_step(st.get());
-  return true;
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return txn.commit(err);
 }
 
 bool ProjectDao::store_sensors(int64_t project_id, const SensorsData& dt,
@@ -705,17 +928,27 @@ bool ProjectDao::store_sensors(int64_t project_id, const SensorsData& dt,
   if (op_id <= 0) op_id = register_operation(project_id, "StoreSensors", "4-FINISHED", inputs);
   const std::string h5 = make_datatype_h5_path(project_id, op_id, dt);
   if (!write_sensors_h5(h5, dt, err)) return false;
-  int64_t id = 0;
   const std::string shape = "[" + std::to_string(dt.number_of_sensors) + "]";
-  if (!insert_datatype_common(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
 
   std::lock_guard<std::mutex> lock(db_mutex_);
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+  int64_t id = 0;
+  if (!insert_datatype_common_locked(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
+
   Stmt st(db_, "INSERT OR REPLACE INTO SensorsIndex (id, sensors_type, number_of_sensors) VALUES (?1, ?2, ?3);");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
   sqlite3_bind_int64(st.get(), 1, id);
   bind_text(st.get(), 2, dt.sensors_type);
   sqlite3_bind_int64(st.get(), 3, dt.number_of_sensors);
-  sqlite3_step(st.get());
-  return true;
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return txn.commit(err);
 }
 
 bool ProjectDao::store_projection(int64_t project_id, const ProjectionMatrixData& dt,
@@ -724,19 +957,29 @@ bool ProjectDao::store_projection(int64_t project_id, const ProjectionMatrixData
   if (op_id <= 0) op_id = register_operation(project_id, "StoreProjection", "4-FINISHED", inputs);
   const std::string h5 = make_datatype_h5_path(project_id, op_id, dt);
   if (!write_projection_matrix_h5(h5, dt, err)) return false;
-  int64_t id = 0;
   const std::string shape = "[" + std::to_string(dt.n_sensors) + "x" +
                             std::to_string(dt.n_sources) + "]";
-  if (!insert_datatype_common(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
 
   std::lock_guard<std::mutex> lock(db_mutex_);
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+  int64_t id = 0;
+  if (!insert_datatype_common_locked(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
+
   Stmt st(db_, "INSERT OR REPLACE INTO ProjectionMatrixIndex (id, projection_type, n_sensors, n_sources) VALUES (?1, ?2, ?3, ?4);");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
   sqlite3_bind_int64(st.get(), 1, id);
   bind_text(st.get(), 2, dt.projection_type);
   sqlite3_bind_int64(st.get(), 3, dt.n_sensors);
   sqlite3_bind_int64(st.get(), 4, dt.n_sources);
-  sqlite3_step(st.get());
-  return true;
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return txn.commit(err);
 }
 
 bool ProjectDao::store_volume(int64_t project_id, const VolumeMriData& dt,
@@ -766,14 +1009,21 @@ bool ProjectDao::store_timeseries(int64_t project_id, const TimeSeriesData& dt,
   if (op_id <= 0) op_id = register_operation(project_id, "Simulation", "4-FINISHED", inputs);
   const std::string h5 = make_datatype_h5_path(project_id, op_id, dt);
   if (!write_time_series_h5(h5, dt, err)) return false;
-  int64_t id = 0;
   const std::string shape = "[" + std::to_string(dt.shape[0]) + "x" +
                             std::to_string(dt.shape[1]) + "x" +
                             std::to_string(dt.shape[2]) + "]";
-  if (!insert_datatype_common(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
 
   std::lock_guard<std::mutex> lock(db_mutex_);
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+  int64_t id = 0;
+  if (!insert_datatype_common_locked(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
+
   Stmt st(db_, "INSERT OR REPLACE INTO TimeSeriesIndex (id, time_series_type, sample_period, data_length_1d, data_length_2d, data_length_3d, data_length_4d) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
   sqlite3_bind_int64(st.get(), 1, id);
   bind_text(st.get(), 2, dt.time_series_type);
   sqlite3_bind_double(st.get(), 3, dt.sample_period);
@@ -781,8 +1031,11 @@ bool ProjectDao::store_timeseries(int64_t project_id, const TimeSeriesData& dt,
   sqlite3_bind_int64(st.get(), 5, dt.shape[1]);
   sqlite3_bind_int64(st.get(), 6, dt.shape[2]);
   sqlite3_bind_int64(st.get(), 7, dt.shape[3]);
-  sqlite3_step(st.get());
-  return true;
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return txn.commit(err);
 }
 
 bool ProjectDao::store_mosaic(int64_t project_id, const MosaicConfigData& dt,
@@ -798,21 +1051,31 @@ bool ProjectDao::store_mosaic(int64_t project_id, const MosaicConfigData& dt,
     total_nodes += static_cast<int64_t>(sn.node_indices.size());
     if (sn.noise_nsig > 0.0) stoch = true;
   }
-  int64_t id = 0;
   const std::string shape = "[" + std::to_string(dt.subnets.size()) + " subnets, " +
                             std::to_string(total_nodes) + " nodes]";
-  if (!insert_datatype_common(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
 
   std::lock_guard<std::mutex> lock(db_mutex_);
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+  int64_t id = 0;
+  if (!insert_datatype_common_locked(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
+
   Stmt st(db_, "INSERT OR REPLACE INTO MosaicNetworkIndex (id, number_of_subnets, number_of_nodes, number_of_inter_projections, has_stochastic, fk_connectivity_gid) VALUES (?1, ?2, ?3, ?4, ?5, ?6);");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
   sqlite3_bind_int64(st.get(), 1, id);
   sqlite3_bind_int64(st.get(), 2, static_cast<int64_t>(dt.subnets.size()));
   sqlite3_bind_int64(st.get(), 3, total_nodes);
   sqlite3_bind_int64(st.get(), 4, static_cast<int64_t>(dt.inter_projections.size()));
   sqlite3_bind_int(st.get(), 5, stoch ? 1 : 0);
   bind_text(st.get(), 6, dt.connectivity_gid.str());
-  sqlite3_step(st.get());
-  return true;
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return txn.commit(err);
 }
 
 bool ProjectDao::store_simulation_bank(int64_t project_id, const SimulationBankData& dt,
@@ -821,20 +1084,30 @@ bool ProjectDao::store_simulation_bank(int64_t project_id, const SimulationBankD
   if (op_id <= 0) op_id = register_operation(project_id, "MonteCarloSampler", "4-FINISHED", inputs);
   const std::string h5 = make_datatype_h5_path(project_id, op_id, dt);
   if (!write_simulation_bank_h5(h5, dt, err)) return false;
-  int64_t id = 0;
   const std::string shape = "[" + std::to_string(dt.n_valid) + " sims, D=" +
                             std::to_string(dt.param_dim) + ", F=" + std::to_string(dt.feature_dim) + "]";
-  if (!insert_datatype_common(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
 
   std::lock_guard<std::mutex> lock(db_mutex_);
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+  int64_t id = 0;
+  if (!insert_datatype_common_locked(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
+
   Stmt st(db_, "INSERT OR REPLACE INTO SimulationBankIndex (id, n_sims, n_valid, param_dim, feature_dim) VALUES (?1, ?2, ?3, ?4, ?5);");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
   sqlite3_bind_int64(st.get(), 1, id);
   sqlite3_bind_int64(st.get(), 2, dt.n_sims);
   sqlite3_bind_int64(st.get(), 3, dt.n_valid);
   sqlite3_bind_int64(st.get(), 4, dt.param_dim);
   sqlite3_bind_int64(st.get(), 5, dt.feature_dim);
-  sqlite3_step(st.get());
-  return true;
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return txn.commit(err);
 }
 
 bool ProjectDao::store_posterior(int64_t project_id, const AmortizedPosteriorData& dt,
@@ -843,19 +1116,29 @@ bool ProjectDao::store_posterior(int64_t project_id, const AmortizedPosteriorDat
   if (op_id <= 0) op_id = register_operation(project_id, "TrainAmortizedPosterior", "4-FINISHED", inputs);
   const std::string h5 = make_datatype_h5_path(project_id, op_id, dt);
   if (!write_amortized_posterior_h5(h5, dt, err)) return false;
-  int64_t id = 0;
   const std::string shape = "[" + dt.estimator_kind + " x" + std::to_string(dt.ensemble_size) + "]";
-  if (!insert_datatype_common(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
 
   std::lock_guard<std::mutex> lock(db_mutex_);
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+  int64_t id = 0;
+  if (!insert_datatype_common_locked(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
+
   Stmt st(db_, "INSERT OR REPLACE INTO AmortizedPosteriorIndex (id, estimator_kind, ensemble_size, param_dim, feature_dim) VALUES (?1, ?2, ?3, ?4, ?5);");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
   sqlite3_bind_int64(st.get(), 1, id);
   bind_text(st.get(), 2, dt.estimator_kind);
   sqlite3_bind_int64(st.get(), 3, dt.ensemble_size);
   sqlite3_bind_int64(st.get(), 4, dt.param_dim);
   sqlite3_bind_int64(st.get(), 5, dt.feature_dim);
-  sqlite3_step(st.get());
-  return true;
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return txn.commit(err);
 }
 
 bool ProjectDao::store_calibration(int64_t project_id, const PosteriorCalibrationData& dt,
@@ -864,18 +1147,28 @@ bool ProjectDao::store_calibration(int64_t project_id, const PosteriorCalibratio
   if (op_id <= 0) op_id = register_operation(project_id, "CalibratePosterior", "4-FINISHED", inputs);
   const std::string h5 = make_datatype_h5_path(project_id, op_id, dt);
   if (!write_posterior_calibration_h5(h5, dt, err)) return false;
-  int64_t id = 0;
   const std::string shape = "[n_cal=" + std::to_string(dt.n_calibration) + "]";
-  if (!insert_datatype_common(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
 
   std::lock_guard<std::mutex> lock(db_mutex_);
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+  int64_t id = 0;
+  if (!insert_datatype_common_locked(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
+
   Stmt st(db_, "INSERT OR REPLACE INTO PosteriorCalibrationReportIndex (id, n_calibration, param_dim, min_ks_pvalue) VALUES (?1, ?2, ?3, ?4);");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
   sqlite3_bind_int64(st.get(), 1, id);
   sqlite3_bind_int64(st.get(), 2, dt.n_calibration);
   sqlite3_bind_int64(st.get(), 3, dt.param_dim);
   sqlite3_bind_double(st.get(), 4, dt.min_ks_pvalue);
-  sqlite3_step(st.get());
-  return true;
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return txn.commit(err);
 }
 
 bool ProjectDao::store_posterior_result(int64_t project_id, const PosteriorResultData& dt,
@@ -884,18 +1177,28 @@ bool ProjectDao::store_posterior_result(int64_t project_id, const PosteriorResul
   if (op_id <= 0) op_id = register_operation(project_id, "AmortizedInfer", "4-FINISHED", inputs);
   const std::string h5 = make_datatype_h5_path(project_id, op_id, dt);
   if (!write_posterior_result_h5(h5, dt, err)) return false;
-  int64_t id = 0;
   const std::string shape = "[" + std::to_string(dt.n_samples) + " samples, D=" +
                             std::to_string(dt.param_dim) + "]";
-  if (!insert_datatype_common(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
 
   std::lock_guard<std::mutex> lock(db_mutex_);
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+  int64_t id = 0;
+  if (!insert_datatype_common_locked(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
+
   Stmt st(db_, "INSERT OR REPLACE INTO PosteriorResultIndex (id, n_samples, param_dim) VALUES (?1, ?2, ?3);");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
   sqlite3_bind_int64(st.get(), 1, id);
   sqlite3_bind_int64(st.get(), 2, dt.n_samples);
   sqlite3_bind_int64(st.get(), 3, dt.param_dim);
-  sqlite3_step(st.get());
-  return true;
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return txn.commit(err);
 }
 
 bool ProjectDao::store_matrix_analysis(int64_t project_id, const MatrixAnalysisData& dt,
@@ -920,16 +1223,26 @@ bool ProjectDao::store_pse_group(int64_t project_id, const PseSweepGroupData& dt
   if (op_id <= 0) op_id = register_operation(project_id, "ParameterSweep", "4-FINISHED", inputs);
   const std::string h5 = make_datatype_h5_path(project_id, op_id, dt);
   if (!write_pse_group_h5(h5, dt, err)) return false;
-  int64_t id = 0;
   const std::string shape = "[" + std::to_string(dt.n_points) + " pts]";
-  if (!insert_datatype_common(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
 
   std::lock_guard<std::mutex> lock(db_mutex_);
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+  int64_t id = 0;
+  if (!insert_datatype_common_locked(project_id, dt, h5, shape, op_id, inputs, &id, err)) return false;
+
   Stmt st(db_, "INSERT OR REPLACE INTO DataTypeGroup (id, n_points) VALUES (?1, ?2);");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
   sqlite3_bind_int64(st.get(), 1, id);
   sqlite3_bind_int64(st.get(), 2, dt.n_points);
-  sqlite3_step(st.get());
-  return true;
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return txn.commit(err);
 }
 
 std::optional<DataTypeRecord> ProjectDao::find_record(const std::string& gid) {
@@ -1075,13 +1388,16 @@ bool ProjectDao::update_datatype_metadata(const std::string& gid,
     if (err) *err = "Database not open.";
     return false;
   }
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+
   Stmt st(db_,
           "UPDATE DATA_TYPES SET subject=?1, state=?2, "
           "user_tag_1=?3, user_tag_2=?4, user_tag_3=?5, user_tag_4=?6, user_tag_5=?7, "
           "fixed_generic_attributes=COALESCE(NULLIF(?8, ''), fixed_generic_attributes) "
           "WHERE gid=?9;");
   if (!st) {
-    if (err) *err = "Failed to prepare metadata update.";
+    if (err) *err = sqlite3_errmsg(db_);
     return false;
   }
   bind_text(st.get(), 1, subject);
@@ -1096,77 +1412,178 @@ bool ProjectDao::update_datatype_metadata(const std::string& gid,
   }
   if (!title.empty()) {
     Stmt sf(db_, "UPDATE TVB_STUDIO_FILES SET title=?1 WHERE gid=?2;");
+    if (!sf) {
+      if (err) *err = sqlite3_errmsg(db_);
+      return false;
+    }
     bind_text(sf.get(), 1, title);
     bind_text(sf.get(), 2, gid);
-    sqlite3_step(sf.get());
+    if (sqlite3_step(sf.get()) != SQLITE_DONE) {
+      if (err) *err = sqlite3_errmsg(db_);
+      return false;
+    }
   }
-  return true;
+  return txn.commit(err);
 }
 
 bool ProjectDao::link_datatype_to_project(const std::string& gid, int64_t target_project_id,
                                           std::string* err) {
-  auto rec = find_record(gid);
-  if (!rec) {
-    if (err) *err = "Datatype not found for GID " + gid;
+  std::lock_guard<std::mutex> lock(db_mutex_);
+  if (!db_) {
+    if (err) *err = "Database not open.";
     return false;
   }
-  if (rec->owner_project_id == target_project_id) return true;
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
 
-  std::lock_guard<std::mutex> lock(db_mutex_);
-  if (!db_) return false;
+  int64_t dt_id = 0;
+  int64_t owner_project_id = 0;
+  {
+    Stmt q(db_,
+           "SELECT d.id, COALESCE(f.fk_project, 0) FROM DATA_TYPES d "
+           "LEFT JOIN TVB_STUDIO_FILES f ON d.gid = f.gid WHERE d.gid=?1;");
+    if (!q) {
+      if (err) *err = sqlite3_errmsg(db_);
+      return false;
+    }
+    bind_text(q.get(), 1, gid);
+    if (sqlite3_step(q.get()) != SQLITE_ROW) {
+      if (err) *err = "Datatype not found for GID " + gid;
+      return false;
+    }
+    dt_id = sqlite3_column_int64(q.get(), 0);
+    owner_project_id = sqlite3_column_int64(q.get(), 1);
+  }
+  if (owner_project_id == target_project_id) {
+    return txn.commit(err);
+  }
   {
     Stmt chk(db_, "SELECT 1 FROM LINKS WHERE fk_from_datatype=?1 AND fk_to_project=?2;");
-    sqlite3_bind_int64(chk.get(), 1, rec->id);
+    if (!chk) {
+      if (err) *err = sqlite3_errmsg(db_);
+      return false;
+    }
+    sqlite3_bind_int64(chk.get(), 1, dt_id);
     sqlite3_bind_int64(chk.get(), 2, target_project_id);
-    if (sqlite3_step(chk.get()) == SQLITE_ROW) return true;
+    if (sqlite3_step(chk.get()) == SQLITE_ROW) return txn.commit(err);
   }
   Stmt ins(db_, "INSERT INTO LINKS (fk_from_datatype, fk_to_project) VALUES (?1, ?2);");
-  sqlite3_bind_int64(ins.get(), 1, rec->id);
+  if (!ins) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  sqlite3_bind_int64(ins.get(), 1, dt_id);
   sqlite3_bind_int64(ins.get(), 2, target_project_id);
   if (sqlite3_step(ins.get()) != SQLITE_DONE) {
     if (err) *err = sqlite3_errmsg(db_);
     return false;
   }
-  return true;
+  return txn.commit(err);
 }
 
 bool ProjectDao::delete_datatype(int64_t project_id, const std::string& gid, std::string* err) {
-  auto rec = find_record(gid);
-  if (!rec) {
-    if (err) *err = "Datatype not found.";
-    return false;
-  }
-  if (rec->owner_project_id != 0 && rec->owner_project_id != project_id) {
-    std::lock_guard<std::mutex> lock(db_mutex_);
-    Stmt sl(db_, "DELETE FROM LINKS WHERE fk_from_datatype=?1 AND fk_to_project=?2;");
-    sqlite3_bind_int64(sl.get(), 1, rec->id);
-    sqlite3_bind_int64(sl.get(), 2, project_id);
-    sqlite3_step(sl.get());
-    return true;
-  }
+  std::string h5_to_remove;
   {
     std::lock_guard<std::mutex> lock(db_mutex_);
-    Stmt sl(db_, "DELETE FROM LINKS WHERE fk_from_datatype=?1;");
-    sqlite3_bind_int64(sl.get(), 1, rec->id);
-    sqlite3_step(sl.get());
+    if (!db_) {
+      if (err) *err = "Database not open.";
+      return false;
+    }
+    ScopedTxn txn(db_);
+    if (!txn.begin(err)) return false;
 
-    Stmt st1(db_, "DELETE FROM TVB_STUDIO_FILES WHERE gid=?1 AND fk_project=?2;");
-    bind_text(st1.get(), 1, gid);
-    sqlite3_bind_int64(st1.get(), 2, project_id);
-    sqlite3_step(st1.get());
+    int64_t dt_id = 0;
+    int64_t owner_project_id = 0;
+    std::string h5_path;
+    {
+      Stmt q(db_,
+             "SELECT d.id, COALESCE(f.fk_project, 0), COALESCE(f.h5_path, '') "
+             "FROM DATA_TYPES d LEFT JOIN TVB_STUDIO_FILES f ON d.gid = f.gid WHERE d.gid=?1;");
+      if (!q) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+      bind_text(q.get(), 1, gid);
+      if (sqlite3_step(q.get()) != SQLITE_ROW) {
+        if (err) *err = "Datatype not found.";
+        return false;
+      }
+      dt_id = sqlite3_column_int64(q.get(), 0);
+      owner_project_id = sqlite3_column_int64(q.get(), 1);
+      h5_path = col_text(q.get(), 2);
+    }
 
-    Stmt st2(db_, "DELETE FROM TVB_STUDIO_PROVENANCE WHERE (input_gid=?1 OR output_gid=?1) AND fk_project=?2;");
-    bind_text(st2.get(), 1, gid);
-    sqlite3_bind_int64(st2.get(), 2, project_id);
-    sqlite3_step(st2.get());
+    if (owner_project_id != 0 && owner_project_id != project_id) {
+      Stmt sl(db_, "DELETE FROM LINKS WHERE fk_from_datatype=?1 AND fk_to_project=?2;");
+      if (!sl) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+      sqlite3_bind_int64(sl.get(), 1, dt_id);
+      sqlite3_bind_int64(sl.get(), 2, project_id);
+      if (sqlite3_step(sl.get()) != SQLITE_DONE) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+      return txn.commit(err);
+    }
 
-    Stmt st3(db_, "DELETE FROM DATA_TYPES WHERE gid=?1;");
-    bind_text(st3.get(), 1, gid);
-    sqlite3_step(st3.get());
+    {
+      Stmt sl(db_, "DELETE FROM LINKS WHERE fk_from_datatype=?1;");
+      if (!sl) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+      sqlite3_bind_int64(sl.get(), 1, dt_id);
+      if (sqlite3_step(sl.get()) != SQLITE_DONE) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+    }
+    {
+      Stmt st1(db_, "DELETE FROM TVB_STUDIO_FILES WHERE gid=?1 AND fk_project=?2;");
+      if (!st1) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+      bind_text(st1.get(), 1, gid);
+      sqlite3_bind_int64(st1.get(), 2, project_id);
+      if (sqlite3_step(st1.get()) != SQLITE_DONE) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+    }
+    {
+      Stmt st2(db_, "DELETE FROM TVB_STUDIO_PROVENANCE WHERE (input_gid=?1 OR output_gid=?1) AND fk_project=?2;");
+      if (!st2) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+      bind_text(st2.get(), 1, gid);
+      sqlite3_bind_int64(st2.get(), 2, project_id);
+      if (sqlite3_step(st2.get()) != SQLITE_DONE) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+    }
+    {
+      Stmt st3(db_, "DELETE FROM DATA_TYPES WHERE gid=?1;");
+      if (!st3) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+      bind_text(st3.get(), 1, gid);
+      if (sqlite3_step(st3.get()) != SQLITE_DONE) {
+        if (err) *err = sqlite3_errmsg(db_);
+        return false;
+      }
+    }
+    if (!txn.commit(err)) return false;
+    h5_to_remove = std::move(h5_path);
   }
-  if (!rec->h5_path.empty()) {
+  if (!h5_to_remove.empty()) {
     std::error_code ec;
-    fs::remove(rec->h5_path, ec);
+    fs::remove(h5_to_remove, ec);
   }
   return true;
 }
@@ -1182,11 +1599,8 @@ uint64_t ProjectDao::total_tracked_disk_bytes() {
       }
     }
   }
-  std::error_code ec;
-  const fs::path dbp(db_path());
-  if (fs::exists(dbp, ec)) total += static_cast<uint64_t>(fs::file_size(dbp, ec));
-  const fs::path walp(db_path() + "-wal");
-  if (fs::exists(walp, ec)) total += static_cast<uint64_t>(fs::file_size(walp, ec));
+  total += safe_file_size(fs::path(db_path()));
+  total += safe_file_size(fs::path(db_path() + "-wal"));
   return total;
 }
 
@@ -1197,13 +1611,14 @@ int ProjectDao::scan_and_sync_project_folder(int64_t project_id, std::string* er
     return 0;
   }
   const fs::path pdir(project_folder(pr->name));
-  if (!fs::exists(pdir)) return 0;
+  std::error_code ec;
+  if (!fs::exists(pdir, ec) || ec) return 0;
 
   int synced = 0;
-  std::error_code ec;
-  for (auto it = fs::recursive_directory_iterator(pdir, ec);
-       it != fs::recursive_directory_iterator(); ++it) {
-    if (!it->is_regular_file() || it->path().extension() != ".h5") continue;
+  for (auto it = fs::recursive_directory_iterator(pdir, fs::directory_options::skip_permission_denied, ec);
+       !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+    std::error_code entry_ec;
+    if (!it->is_regular_file(entry_ec) || entry_ec || it->path().extension() != ".h5") continue;
     const std::string h5_path = it->path().string();
     H5HeaderInfo hdr = inspect_h5_header(h5_path);
     if (!hdr.valid) continue;

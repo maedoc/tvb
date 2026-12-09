@@ -8,10 +8,11 @@ fi
 cmake -S "$ROOT" -B "$ROOT/build-macos" "${GEN_ARGS[@]}" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$ROOT/build-macos" -j"$(sysctl -n hw.ncpu)"
 ctest --test-dir "$ROOT/build-macos" --output-on-failure
-APP="$ROOT/build-macos/TVB Studio.app"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$ROOT/build-macos/tvb-studio" "$APP/Contents/MacOS/tvb-studio"
-cat > "$APP/Contents/Info.plist" << 'EOF'
+if [ -x "$ROOT/build-macos/tvb-studio" ]; then
+  APP="$ROOT/build-macos/TVB Studio.app"
+  mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+  cp "$ROOT/build-macos/tvb-studio" "$APP/Contents/MacOS/tvb-studio"
+  cat > "$APP/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -19,10 +20,13 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
   <key>CFBundleIdentifier</key><string>org.thevirtualbrain.studio</string>
   <key>CFBundleName</key><string>TVB Studio</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleVersion</key><string>1.0.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 EOF
-otool -L "$APP/Contents/MacOS/tvb-studio"
+  otool -L "$APP/Contents/MacOS/tvb-studio"
+fi
 if [ -x "$ROOT/build-macos/tvb-tui" ]; then
   echo "Built standalone TUI binary: $ROOT/build-macos/tvb-tui"
   otool -L "$ROOT/build-macos/tvb-tui"
