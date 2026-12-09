@@ -88,7 +88,8 @@ void render_sweep_workspace(app::AppContext& ctx) {
       }
       ImGui::SameLine();
       ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.30f));
-      if (ImGui::Button("LAUNCH SIMD SWEEP [F5]")) run_sweep_workspace_primary(ctx);
+      const char* sweep_btn = ctx.jobs.is_busy() ? "+ QUEUE SIMD SWEEP [F5]" : "LAUNCH SIMD SWEEP [F5]";
+      if (ImGui::Button(sweep_btn)) run_sweep_workspace_primary(ctx);
       ImGui::PopStyleColor();
 
       // Execution controls: SIMD lane width & worker threads

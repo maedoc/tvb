@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -89,6 +90,15 @@ struct SbiUiState {
   int subtab = 0;  // 0=Prior&MC, 1=TrainCDE, 2=Calibrate, 3=Infer&Subspace
 };
 
+struct ToastBanner {
+  uint64_t id = 0;
+  NoticeSeverity severity = NoticeSeverity::Info;
+  std::string title;
+  std::string body;
+  std::chrono::steady_clock::time_point created_at;
+  double lifetime_s = 5.5;
+};
+
 struct AppContext {
   std::unique_ptr<dao::ProjectDao> dao;
   std::vector<dao::ProjectRecord> projects;
@@ -139,6 +149,11 @@ struct AppContext {
   core::ResourceMonitor resource_monitor;
   uint64_t cached_total_tvb_bytes = 0;
   bool show_telemetry_panel = false;
+  bool show_queue_panel = false;
+  bool desktop_notifications_enabled = true;
+  bool interactive_gui = false;
+  uint64_t next_toast_id = 1;
+  std::vector<ToastBanner> toast_banners;
   ui::TutorialState tutorial;
 
   viz::GlViewport gl_viewport;
@@ -151,6 +166,8 @@ struct AppContext {
   std::vector<std::string> log_lines;
 
   void toast(const std::string& msg);
+  void push_toast_banner(NoticeSeverity sev, const std::string& title,
+                         const std::string& body, double lifetime_s = 5.5);
   void refresh_project_state();
   void select_and_load_gid(const std::string& gid);
   void generate_synthetic_test_kit();
@@ -176,6 +193,11 @@ class StudioApp {
   void handle_dropped_file(const std::string& path);
   void render_frame();
 
+  void set_interactive_gui(bool enabled) { ctx_.interactive_gui = enabled; }
+  void request_quit();
+  bool should_quit() const { return should_quit_; }
+  bool is_quit_modal_open() const { return show_quit_modal_; }
+
   // Triggered by main loop / headless self-test to switch programmatically.
   void set_workspace(ui::WorkspaceId ws);
 
@@ -183,6 +205,8 @@ class StudioApp {
   AppContext ctx_;
   ui::CommandPalette cmd_palette_;
   bool show_help_modal_ = false;
+  bool show_quit_modal_ = false;
+  bool should_quit_ = false;
   char new_project_buf_[64]{};
   char tree_filter_buf_[64]{};
   unsigned int dock_id_ = 0;

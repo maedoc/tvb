@@ -234,6 +234,7 @@ int run_self_test(const std::string& storage_dir) {
 
   ctx.tutorial.open = true;
   ctx.show_telemetry_panel = true;
+  ctx.show_queue_panel = true;
   const tvb_gui::ui::ThemePreset themes[4] = {
       tvb_gui::ui::ThemePreset::PhosphorCrt,
       tvb_gui::ui::ThemePreset::AmberTerminal,
@@ -355,6 +356,7 @@ int main(int argc, char** argv) {
   ImGui_ImplOpenGL3_Init("#version 330 core");
 
   tvb_gui::app::StudioApp app;
+  app.set_interactive_gui(true);
   std::string init_err;
   if (!app.init(storage_dir, &init_err)) {
     std::cerr << "StudioApp init error: " << init_err << "\n";
@@ -362,17 +364,16 @@ int main(int argc, char** argv) {
   }
 
   SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
-  bool running = true;
-  while (running) {
+  while (!app.should_quit()) {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
       ImGui_ImplSDL2_ProcessEvent(&event);
       if (event.type == SDL_QUIT) {
-        running = false;
+        app.request_quit();
       } else if (event.type == SDL_WINDOWEVENT &&
                  event.window.event == SDL_WINDOWEVENT_CLOSE &&
                  event.window.windowID == SDL_GetWindowID(window)) {
-        running = false;
+        app.request_quit();
       } else if (event.type == SDL_DROPFILE) {
         if (event.drop.file) {
           app.handle_dropped_file(event.drop.file);

@@ -213,21 +213,146 @@ double quantile_sorted(const std::vector<double>& s, double q) {
 
 }  // namespace
 
-JobManager::~JobManager() {
-  request_cancel();
-  wait();
+const char* job_kind_badge(JobKind k) {
+  switch (k) {
+    case JobKind::SingleSimulation: return "SIM";
+    case JobKind::ParameterSweep: return "PSE";
+    case JobKind::MonteCarloBank: return "MC ";
+    case JobKind::CdeTraining: return "CDE";
+    case JobKind::Calibration: return "CAL";
+    case JobKind::Inference: return "INF";
+    case JobKind::Analyzer: return "ANL";
+    case JobKind::Download: return "DLD";
+    case JobKind::CohortBatch: return "COH";
+    default: return "JOB";
+  }
 }
 
-void JobManager::join_previous() {
-  if (worker_.joinable()) worker_.join();
+std::string format_duration_short(double seconds) {
+  if (!std::isfinite(seconds) || seconds < 0.0) return "estimating...";
+  if (seconds < 1.0) return "<1s";
+  const int64_t total = static_cast<int64_t>(std::llround(seconds));
+  const int64_t h = total / 3600;
+  const int64_t m = (total % 3600) / 60;
+  const int64_t s = total % 60;
+  char buf[48];
+  if (h > 0) {
+    std::snprintf(buf, sizeof(buf), "%lldh %02lldm", static_cast<long long>(h),
+                  static_cast<long long>(m));
+  } else if (m > 0) {
+    std::snprintf(buf, sizeof(buf), "%lldm %02llds", static_cast<long long>(m),
+                  static_cast<long long>(s));
+  } else {
+    std::snprintf(buf, sizeof(buf), "%llds", static_cast<long long>(s));
+  }
+  return std::string(buf);
+}
+
+JobManager::~JobManager() {
+  {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    shutting_down_ = true;
+    queue_.clear();
+    queued_count_.store(0);
+    cancel_requested_.store(true);
+  }
+  queue_cv_.notify_all();
+  if (dispatcher_.joinable()) dispatcher_.join();
 }
 
 void JobManager::wait() {
-  join_previous();
+  std::unique_lock<std::mutex> lk(state_mutex_);
+  idle_cv_.wait(lk, [this]() { return !active_running_ && queue_.empty(); });
 }
 
 void JobManager::request_cancel() {
   cancel_requested_.store(true);
+}
+
+bool JobManager::cancel_queued_job(uint64_t job_id) {
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+    if (it->id == job_id) {
+      const std::string title = it->title;
+      const JobKind kind = it->kind;
+      queue_.erase(it);
+      queued_count_.store(queue_.size());
+      CompletedJobRecord rec;
+      rec.id = job_id;
+      rec.kind = kind;
+      rec.title = title;
+      rec.message = "Removed from queue before start.";
+      rec.success = false;
+      rec.cancelled = true;
+      rec.duration_seconds = 0.0;
+      history_.push_back(std::move(rec));
+      if (history_.size() > 32) history_.erase(history_.begin());
+      push_notice_locked(NoticeSeverity::Warning, "Removed from queue",
+                         "Cancelled queued job #" + std::to_string(job_id) + ": " + title,
+                         false);
+      if (!active_running_ && queue_.empty()) idle_cv_.notify_all();
+      return true;
+    }
+  }
+  return false;
+}
+
+bool JobManager::move_queued_job(uint64_t job_id, int delta) {
+  if (delta == 0) return false;
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  for (size_t i = 0; i < queue_.size(); ++i) {
+    if (queue_[i].id == job_id) {
+      const int64_t target = static_cast<int64_t>(i) + static_cast<int64_t>(delta);
+      if (target < 0 || target >= static_cast<int64_t>(queue_.size())) return false;
+      std::swap(queue_[i], queue_[static_cast<size_t>(target)]);
+      return true;
+    }
+  }
+  return false;
+}
+
+size_t JobManager::clear_queued() {
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  const size_t n = queue_.size();
+  if (n == 0) return 0;
+  for (const auto& q : queue_) {
+    CompletedJobRecord rec;
+    rec.id = q.id;
+    rec.kind = q.kind;
+    rec.title = q.title;
+    rec.message = "Cleared from queue.";
+    rec.success = false;
+    rec.cancelled = true;
+    history_.push_back(std::move(rec));
+  }
+  while (history_.size() > 32) history_.erase(history_.begin());
+  queue_.clear();
+  queued_count_.store(0);
+  push_notice_locked(NoticeSeverity::Warning, "Queue cleared",
+                     "Removed " + std::to_string(n) + " queued job(s).", false);
+  if (!active_running_) idle_cv_.notify_all();
+  return n;
+}
+
+void JobManager::cancel_all() {
+  {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    const size_t n = queue_.size();
+    queue_.clear();
+    queued_count_.store(0);
+    cancel_requested_.store(true);
+    if (n > 0 || active_running_) {
+      push_notice_locked(NoticeSeverity::Warning, "Stopping all jobs",
+                         "Cancelled active job and cleared " + std::to_string(n) + " queued job(s).",
+                         false);
+    }
+  }
+  queue_cv_.notify_all();
+}
+
+void JobManager::clear_history() {
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  history_.clear();
 }
 
 std::string JobManager::status_text() const {
@@ -236,9 +361,110 @@ std::string JobManager::status_text() const {
 }
 
 double JobManager::elapsed_seconds() const {
-  if (!running_.load()) return 0.0;
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  if (!active_running_) return 0.0;
   const auto dt = std::chrono::steady_clock::now() - started_at_;
   return std::chrono::duration<double>(dt).count();
+}
+
+double JobManager::compute_active_eta_locked(double elapsed_s) const {
+  if (!active_running_) return -1.0;
+  const double prog = progress_01_.load();
+  if (prog >= 0.015 && prog < 1.0 && elapsed_s >= 0.15) {
+    return std::max(0.0, elapsed_s * (1.0 - prog) / prog);
+  }
+  auto it = ema_sec_per_unit_.find(static_cast<int>(active_kind_val_));
+  if (it != ema_sec_per_unit_.end() && it->second > 0.0 && active_work_units_ > 0.0) {
+    return std::max(0.0, active_work_units_ * it->second - elapsed_s);
+  }
+  return -1.0;
+}
+
+double JobManager::estimate_job_duration_locked(JobKind kind, double work_units,
+                                                double active_elapsed_s) const {
+  const double wu = std::max(1.0, work_units);
+  if (active_running_ && active_kind_val_ == kind && active_work_units_ > 0.0) {
+    const double prog = progress_01_.load();
+    if (prog >= 0.02 && active_elapsed_s >= 0.15) {
+      const double live_rate = active_elapsed_s / (prog * active_work_units_);
+      auto it = ema_sec_per_unit_.find(static_cast<int>(kind));
+      const double rate = (it != ema_sec_per_unit_.end() && it->second > 0.0)
+          ? (0.65 * live_rate + 0.35 * it->second)
+          : live_rate;
+      return std::max(0.05, wu * rate);
+    }
+  }
+  auto it = ema_sec_per_unit_.find(static_cast<int>(kind));
+  if (it != ema_sec_per_unit_.end() && it->second > 0.0) {
+    return std::max(0.05, wu * it->second);
+  }
+  return -1.0;
+}
+
+double JobManager::active_eta_seconds() const {
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  if (!active_running_) return -1.0;
+  const double elapsed_s =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - started_at_).count();
+  return compute_active_eta_locked(elapsed_s);
+}
+
+double JobManager::total_queue_eta_seconds() const {
+  return queue_snapshot().total_eta_s;
+}
+
+QueueSnapshot JobManager::queue_snapshot() const {
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  QueueSnapshot snap;
+  snap.has_active = active_running_;
+  snap.active_id = active_id_;
+  snap.active_kind = active_kind_val_;
+  snap.active_title = active_title_;
+  snap.active_status = status_text_;
+  snap.active_progress_01 = progress_01_.load();
+  double elapsed_s = 0.0;
+  if (active_running_) {
+    elapsed_s = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - started_at_)
+                    .count();
+  }
+  snap.active_elapsed_s = elapsed_s;
+  snap.active_eta_s = compute_active_eta_locked(elapsed_s);
+
+  double sum_eta = 0.0;
+  bool any_known = false;
+  bool any_unknown = false;
+  if (active_running_) {
+    if (snap.active_eta_s >= 0.0) {
+      sum_eta += snap.active_eta_s;
+      any_known = true;
+    } else {
+      any_unknown = true;
+    }
+  }
+
+  snap.queued.reserve(queue_.size());
+  for (const auto& q : queue_) {
+    QueuedJobInfo qi;
+    qi.id = q.id;
+    qi.kind = q.kind;
+    qi.title = q.title;
+    qi.est_duration_s = estimate_job_duration_locked(q.kind, q.work_units, elapsed_s);
+    if (qi.est_duration_s >= 0.0) {
+      sum_eta += qi.est_duration_s;
+      any_known = true;
+    } else {
+      any_unknown = true;
+    }
+    snap.queued.push_back(std::move(qi));
+  }
+
+  snap.total_eta_s = any_known ? sum_eta : -1.0;
+  snap.total_eta_partial = any_known && any_unknown;
+  snap.recent_history = history_;
+  snap.session_completed_count = session_completed_count_;
+  snap.session_failed_count = session_failed_count_;
+  return snap;
 }
 
 void JobManager::set_status(const std::string& s, double prog) {
@@ -247,9 +473,19 @@ void JobManager::set_status(const std::string& s, double prog) {
   status_text_ = s;
 }
 
-void JobManager::push_completed(JobCompletionEvent ev) {
-  std::lock_guard<std::mutex> lk(state_mutex_);
+void JobManager::push_completed_locked(JobCompletionEvent ev) {
   completed_.push_back(std::move(ev));
+}
+
+void JobManager::push_notice_locked(NoticeSeverity sev, const std::string& title,
+                                    const std::string& body, bool desktop_worthy) {
+  QueueNotice n;
+  n.severity = sev;
+  n.title = title;
+  n.body = body;
+  n.desktop_worthy = desktop_worthy;
+  notices_.push_back(std::move(n));
+  if (notices_.size() > 32) notices_.erase(notices_.begin());
 }
 
 LivePreviewSnapshot JobManager::live_snapshot() const {
@@ -264,41 +500,204 @@ std::vector<JobCompletionEvent> JobManager::poll_completed() {
   return out;
 }
 
-bool JobManager::launch_generic_task(
-    JobKind kind, const std::string& label,
-    std::function<JobCompletionEvent(const std::atomic<bool>&)> task) {
-  if (running_.load()) return false;
-  join_previous();
-  cancel_requested_.store(false);
-  active_kind_.store(kind);
-  running_.store(true);
-  started_at_ = std::chrono::steady_clock::now();
-  set_status(label, 0.0);
-  {
-    std::lock_guard<std::mutex> lk(state_mutex_);
-    snapshot_ = LivePreviewSnapshot{};
-  }
+std::vector<QueueNotice> JobManager::poll_notices() {
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  auto out = std::move(notices_);
+  notices_.clear();
+  return out;
+}
 
-  worker_ = std::thread([this, kind, task = std::move(task)]() {
+void JobManager::ensure_dispatcher_locked() {
+  if (!dispatcher_started_) {
+    dispatcher_started_ = true;
+    dispatcher_ = std::thread([this]() { dispatcher_loop(); });
+  }
+}
+
+void JobManager::dispatcher_loop() {
+  while (true) {
+    QueuedTask cur;
+    size_t remaining_after_pop = 0;
+    {
+      std::unique_lock<std::mutex> lk(state_mutex_);
+      queue_cv_.wait(lk, [this]() { return shutting_down_ || !queue_.empty(); });
+      if (shutting_down_) break;
+
+      cur = std::move(queue_.front());
+      queue_.pop_front();
+      remaining_after_pop = queue_.size();
+      queued_count_.store(remaining_after_pop);
+
+      active_running_ = true;
+      active_id_ = cur.id;
+      active_kind_val_ = cur.kind;
+      active_title_ = cur.title;
+      active_work_units_ = std::max(1.0, cur.work_units);
+      started_at_ = std::chrono::steady_clock::now();
+      status_text_ = cur.initial_status;
+      snapshot_ = LivePreviewSnapshot{};
+
+      cancel_requested_.store(false);
+      progress_01_.store(0.0);
+      active_kind_.store(cur.kind);
+      running_.store(true);
+
+      if (cur.was_queued) {
+        std::string body = "Starting #" + std::to_string(cur.id) + ": " + cur.title;
+        if (remaining_after_pop > 0) {
+          body += " (" + std::to_string(remaining_after_pop) + " left in queue)";
+        }
+        push_notice_locked(NoticeSeverity::Info, "Next queued job started", body, false);
+      }
+    }
+
     JobCompletionEvent ev;
-    ev.kind = kind;
+    ev.kind = cur.kind;
+    ev.title = cur.title;
     try {
-      ev = task(cancel_requested_);
+      ev = cur.task(cancel_requested_);
+      if (ev.title.empty()) ev.title = cur.title;
     } catch (const JobCancelled&) {
       ev.success = false;
       ev.cancelled = true;
+      ev.title = cur.title;
       ev.message = "Job cancelled by user.";
     } catch (const std::exception& e) {
       ev.success = false;
+      ev.title = cur.title;
       ev.message = e.what();
     }
-    running_.store(false);
-    active_kind_.store(JobKind::Idle);
-    set_status(ev.success ? "READY" : (ev.cancelled ? "CANCELLED" : "ERROR"),
-               ev.success ? 1.0 : 0.0);
-    push_completed(std::move(ev));
-  });
+
+    const double elapsed_s = std::chrono::duration<double>(
+                                 std::chrono::steady_clock::now() - started_at_)
+                                 .count();
+
+    {
+      std::lock_guard<std::mutex> lk(state_mutex_);
+      ev.job_id = cur.id;
+      ev.duration_seconds = elapsed_s;
+      ev.remaining_in_queue = queue_.size();
+
+      if (ev.success && elapsed_s >= 0.02 && cur.work_units > 0.0) {
+        const double rate = elapsed_s / cur.work_units;
+        auto it = ema_sec_per_unit_.find(static_cast<int>(cur.kind));
+        if (it == ema_sec_per_unit_.end()) {
+          ema_sec_per_unit_[static_cast<int>(cur.kind)] = rate;
+        } else {
+          it->second = 0.45 * rate + 0.55 * it->second;
+        }
+      }
+
+      if (ev.success) ++session_completed_count_;
+      else if (!ev.cancelled) ++session_failed_count_;
+
+      CompletedJobRecord rec;
+      rec.id = cur.id;
+      rec.kind = cur.kind;
+      rec.title = cur.title;
+      rec.message = ev.message;
+      rec.success = ev.success;
+      rec.cancelled = ev.cancelled;
+      rec.duration_seconds = elapsed_s;
+      history_.push_back(std::move(rec));
+      if (history_.size() > 32) history_.erase(history_.begin());
+
+      active_running_ = false;
+      active_id_ = 0;
+      active_kind_val_ = JobKind::Idle;
+      active_title_.clear();
+      running_.store(false);
+      active_kind_.store(JobKind::Idle);
+      progress_01_.store(ev.success ? 1.0 : 0.0);
+      status_text_ = queue_.empty()
+          ? (ev.success ? "READY" : (ev.cancelled ? "CANCELLED" : "ERROR"))
+          : "STARTING NEXT JOB...";
+
+      double rem_eta = 0.0;
+      bool has_rem_eta = false;
+      for (const auto& q : queue_) {
+        const double est = estimate_job_duration_locked(q.kind, q.work_units, 0.0);
+        if (est >= 0.0) {
+          rem_eta += est;
+          has_rem_eta = true;
+        }
+      }
+
+      if (ev.success) {
+        if (queue_.empty()) {
+          const std::string body =
+              cur.title + " finished in " + format_duration_short(elapsed_s) +
+              (cur.was_queued ? " — all queued work complete!" : ".");
+          push_notice_locked(NoticeSeverity::Success,
+                             cur.was_queued ? "Work Queue Complete" : "Job Complete",
+                             body, true);
+        } else {
+          std::string body = cur.title + " done (" + format_duration_short(elapsed_s) + ") — " +
+                             std::to_string(queue_.size()) + " remaining";
+          if (has_rem_eta) body += ", ETA ~" + format_duration_short(rem_eta);
+          push_notice_locked(NoticeSeverity::Success, "Queue Progress", body, true);
+        }
+      } else if (ev.cancelled) {
+        push_notice_locked(NoticeSeverity::Warning, "Job Cancelled",
+                           cur.title + " stopped (" + std::to_string(queue_.size()) + " queued).",
+                           false);
+      } else {
+        push_notice_locked(NoticeSeverity::Error, "Job Failed",
+                           cur.title + ": " + ev.message, true);
+      }
+
+      push_completed_locked(std::move(ev));
+      if (queue_.empty()) {
+        idle_cv_.notify_all();
+      }
+    }
+  }
+}
+
+bool JobManager::enqueue_task(
+    JobKind kind, const std::string& title, const std::string& initial_status,
+    double work_units,
+    std::function<JobCompletionEvent(const std::atomic<bool>&)> task) {
+  {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    if (shutting_down_) return false;
+    ensure_dispatcher_locked();
+
+    const bool will_queue = active_running_ || !queue_.empty();
+    QueuedTask qt;
+    qt.id = next_job_id_++;
+    qt.kind = kind;
+    qt.title = title.empty() ? initial_status : title;
+    qt.initial_status = initial_status;
+    qt.work_units = std::max(1.0, work_units);
+    qt.was_queued = will_queue;
+    qt.task = std::move(task);
+
+    queue_.push_back(std::move(qt));
+    queued_count_.store(queue_.size());
+
+    if (will_queue) {
+      const size_t pos = queue_.size();
+      const double elapsed_s = active_running_
+          ? std::chrono::duration<double>(std::chrono::steady_clock::now() - started_at_).count()
+          : 0.0;
+      const double est = estimate_job_duration_locked(kind, work_units, elapsed_s);
+      std::string body = "Queued #" + std::to_string(pos) + ": " +
+                         (title.empty() ? initial_status : title);
+      if (est >= 0.0) body += " (est. " + format_duration_short(est) + ")";
+      push_notice_locked(NoticeSeverity::Info, "Added to Work Queue", body, false);
+    }
+  }
+  queue_cv_.notify_one();
   return true;
+}
+
+bool JobManager::launch_generic_task(
+    JobKind kind, const std::string& label,
+    std::function<JobCompletionEvent(const std::atomic<bool>&)> task,
+    double work_units, const std::string& display_title) {
+  return enqueue_task(kind, display_title.empty() ? label : display_title,
+                      label, work_units, std::move(task));
 }
 
 bool JobManager::launch_single_simulation(
@@ -317,8 +716,19 @@ bool JobManager::launch_single_simulation(
   std::optional<ProjectionMatrixData> p_copy = proj ? std::optional<ProjectionMatrixData>(*proj) : std::nullopt;
   std::optional<SensorsData> sens_copy = sensors ? std::optional<SensorsData>(*sensors) : std::nullopt;
 
-  return launch_generic_task(
-      JobKind::SingleSimulation, "Compiling Mosaic IR...",
+  double min_dt = 1.0;
+  if (!m_copy.subnets.empty()) {
+    min_dt = m_copy.subnets[0].dt;
+    for (const auto& sn : m_copy.subnets) min_dt = std::min(min_dt, sn.dt);
+  }
+  const double sim_units =
+      std::max(1.0, (m_copy.simulation_length_ms / std::max(1e-3, min_dt)) *
+                        static_cast<double>(std::max<int64_t>(1, c_copy.number_of_regions)));
+  const std::string sim_title =
+      "Sim: " + m_copy.title + " (" + std::to_string(static_cast<int>(std::llround(m_copy.simulation_length_ms))) + "ms)";
+
+  return enqueue_task(
+      JobKind::SingleSimulation, sim_title, "Compiling Mosaic IR...", sim_units,
       [this, &dao, project_id, m_copy, c_copy, s_copy, rm_copy, p_copy, sens_copy, inputs](
           const std::atomic<bool>& cancel) -> JobCompletionEvent {
         JobCompletionEvent ev;
@@ -462,8 +872,28 @@ bool JobManager::launch_single_simulation(
 
 bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id,
                                         SweepJobSpec spec) {
-  return launch_generic_task(
-      JobKind::ParameterSweep, "Compiling Sweep IR...",
+  int64_t est_pts = 1;
+  std::string dims_str;
+  for (size_t i = 0; i < spec.axes.size(); ++i) {
+    est_pts *= std::max<int64_t>(1, static_cast<int64_t>(spec.axes[i].values.size()));
+    if (i > 0) dims_str += "x";
+    dims_str += std::to_string(spec.axes[i].values.size());
+  }
+  double min_dt = 1.0;
+  if (!spec.mosaic.subnets.empty()) {
+    min_dt = spec.mosaic.subnets[0].dt;
+    for (const auto& sn : spec.mosaic.subnets) min_dt = std::min(min_dt, sn.dt);
+  }
+  const double sweep_units =
+      std::max(1.0, static_cast<double>(est_pts) *
+                        (spec.mosaic.simulation_length_ms / std::max(1e-3, min_dt)) *
+                        static_cast<double>(std::max<int64_t>(1, spec.conn.number_of_regions)));
+  const std::string title =
+      "Sweep " + (dims_str.empty() ? std::to_string(est_pts) : dims_str) + " (" +
+      std::to_string(est_pts) + " pts) — " + spec.mosaic.title;
+
+  return enqueue_task(
+      JobKind::ParameterSweep, title, "Compiling Sweep IR...", sweep_units,
       [this, &dao, project_id, spec = std::move(spec)](
           const std::atomic<bool>& cancel) mutable -> JobCompletionEvent {
         JobCompletionEvent ev;
@@ -626,8 +1056,20 @@ bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id
 
 bool JobManager::launch_monte_carlo_bank(dao::ProjectDao& dao, int64_t project_id,
                                          MonteCarloJobSpec spec) {
-  return launch_generic_task(
-      JobKind::MonteCarloBank, "Building Monte Carlo Bank...",
+  double min_dt = 1.0;
+  if (!spec.mosaic.subnets.empty()) {
+    min_dt = spec.mosaic.subnets[0].dt;
+    for (const auto& sn : spec.mosaic.subnets) min_dt = std::min(min_dt, sn.dt);
+  }
+  const double mc_units =
+      std::max(1.0, static_cast<double>(std::max<int64_t>(1, spec.n_sims)) *
+                        (spec.mosaic.simulation_length_ms / std::max(1e-3, min_dt)) *
+                        static_cast<double>(std::max<int64_t>(1, spec.conn.number_of_regions)));
+  const std::string title =
+      "MC Bank (" + std::to_string(spec.n_sims) + " sims) — " + spec.mosaic.title;
+
+  return enqueue_task(
+      JobKind::MonteCarloBank, title, "Building Monte Carlo Bank...", mc_units,
       [this, &dao, project_id, spec = std::move(spec)](
           const std::atomic<bool>& cancel) mutable -> JobCompletionEvent {
         JobCompletionEvent ev;
@@ -764,8 +1206,14 @@ bool JobManager::launch_monte_carlo_bank(dao::ProjectDao& dao, int64_t project_i
 
 bool JobManager::launch_cde_training(dao::ProjectDao& dao, int64_t project_id,
                                      TrainPosteriorJobSpec spec) {
-  return launch_generic_task(
-      JobKind::CdeTraining, "Training " + spec.estimator_name + " Posterior...",
+  const double cde_units = std::max(
+      1.0, static_cast<double>(std::max(1, spec.train_cfg.n_epochs)) *
+               static_cast<double>(std::max<int64_t>(1, spec.bank.n_valid)) *
+               static_cast<double>(std::max(1, spec.est_params.ensemble_size)));
+  const std::string title =
+      "Train " + spec.estimator_name + " (" + std::to_string(spec.train_cfg.n_epochs) + " ep)";
+  return enqueue_task(
+      JobKind::CdeTraining, title, "Training " + spec.estimator_name + " Posterior...", cde_units,
       [this, &dao, project_id, spec = std::move(spec)](
           const std::atomic<bool>& cancel) mutable -> JobCompletionEvent {
         JobCompletionEvent ev;
@@ -850,8 +1298,13 @@ bool JobManager::launch_cde_training(dao::ProjectDao& dao, int64_t project_id,
 
 bool JobManager::launch_calibration(dao::ProjectDao& dao, int64_t project_id,
                                     CalibrationJobSpec spec) {
-  return launch_generic_task(
-      JobKind::Calibration, "Running SBC & HPD Calibration...",
+  const double cal_units = std::max(
+      1.0, static_cast<double>(std::max<int64_t>(1, spec.n_cal)) *
+               static_cast<double>(std::max<int64_t>(1, spec.n_post_samples)));
+  const std::string title =
+      "Calibrate (" + std::to_string(spec.n_cal) + " trials) — " + spec.posterior.title;
+  return enqueue_task(
+      JobKind::Calibration, title, "Running SBC & HPD Calibration...", cal_units,
       [this, &dao, project_id, spec = std::move(spec)](
           const std::atomic<bool>& cancel) mutable -> JobCompletionEvent {
         JobCompletionEvent ev;
@@ -966,8 +1419,11 @@ bool JobManager::launch_calibration(dao::ProjectDao& dao, int64_t project_id,
 
 bool JobManager::launch_inference(dao::ProjectDao& dao, int64_t project_id,
                                   InferenceJobSpec spec) {
-  return launch_generic_task(
-      JobKind::Inference, "Sampling Amortized Posterior...",
+  const double inf_units = std::max(1.0, static_cast<double>(std::max<int64_t>(1, spec.n_samples)));
+  const std::string title =
+      "Infer (" + std::to_string(spec.n_samples) + " samples) — " + spec.posterior.title;
+  return enqueue_task(
+      JobKind::Inference, title, "Sampling Amortized Posterior...", inf_units,
       [this, &dao, project_id, spec = std::move(spec)](
           const std::atomic<bool>& cancel) mutable -> JobCompletionEvent {
         JobCompletionEvent ev;
@@ -1071,8 +1527,8 @@ bool JobManager::launch_inference(dao::ProjectDao& dao, int64_t project_id,
 }
 
 bool JobManager::launch_download_starter_pack(dao::ProjectDao& dao, int64_t project_id) {
-  return launch_generic_task(
-      JobKind::Download, "Downloading TVB Starter Pack...",
+  return enqueue_task(
+      JobKind::Download, "Download TVB Starter Pack", "Downloading TVB Starter Pack...", 5.0,
       [this, &dao, project_id](const std::atomic<bool>& cancel) -> JobCompletionEvent {
         JobCompletionEvent ev;
         ev.kind = JobKind::Download;
@@ -1097,8 +1553,8 @@ bool JobManager::launch_download_starter_pack(dao::ProjectDao& dao, int64_t proj
 
 bool JobManager::launch_download_item(dao::ProjectDao& dao, int64_t project_id,
                                       const io::CatalogDataset& item) {
-  return launch_generic_task(
-      JobKind::Download, "Downloading " + item.name + "...",
+  return enqueue_task(
+      JobKind::Download, "Download " + item.name, "Downloading " + item.name + "...", 1.0,
       [&dao, project_id, item](const std::atomic<bool>& cancel) -> JobCompletionEvent {
         JobCompletionEvent ev;
         ev.kind = JobKind::Download;
@@ -1122,8 +1578,10 @@ bool JobManager::launch_synthetic_cohort_generation(dao::ProjectDao& dao, int64_
                                                     double sim_length_ms) {
   const int count = std::clamp(n_subjects, 1, 64);
   const double len_ms = std::max(40.0, sim_length_ms);
-  return launch_generic_task(
-      JobKind::CohortBatch, "Generating Synthetic Cohort...",
+  const std::string title = "Cohort Gen (" + std::to_string(count) + " subj)";
+  return enqueue_task(
+      JobKind::CohortBatch, title, "Generating Synthetic Cohort...",
+      static_cast<double>(count) * len_ms,
       [this, &dao, project_id, count, cohort_tag, len_ms](
           const std::atomic<bool>& cancel) -> JobCompletionEvent {
         JobCompletionEvent ev;
@@ -1218,8 +1676,8 @@ bool JobManager::launch_synthetic_cohort_generation(dao::ProjectDao& dao, int64_
 bool JobManager::launch_cohort_directory_import(dao::ProjectDao& dao, int64_t project_id,
                                                 const std::string& dir_path,
                                                 const std::string& cohort_tag) {
-  return launch_generic_task(
-      JobKind::CohortBatch, "Scanning Cohort Directory...",
+  return enqueue_task(
+      JobKind::CohortBatch, "Cohort Dir Import", "Scanning Cohort Directory...", 10.0,
       [this, &dao, project_id, dir_path, cohort_tag](
           const std::atomic<bool>& cancel) -> JobCompletionEvent {
         JobCompletionEvent ev;
@@ -1274,8 +1732,11 @@ bool JobManager::launch_cohort_analyzer(dao::ProjectDao& dao, int64_t project_id
   for (const auto& g : ts_gids) {
     if (!g.empty() && seen.insert(g).second) unique_gids.push_back(g);
   }
-  return launch_generic_task(
-      JobKind::CohortBatch, "Running Cohort Batch Analyzer...",
+  const std::string title =
+      "Cohort Analyzer (" + std::to_string(unique_gids.size()) + " TS)";
+  return enqueue_task(
+      JobKind::CohortBatch, title, "Running Cohort Batch Analyzer...",
+      std::max(1.0, static_cast<double>(unique_gids.size())),
       [this, &dao, project_id, unique_gids, analyzer_idx, fcd_win, fcd_step, max_lag](
           const std::atomic<bool>& cancel) -> JobCompletionEvent {
         JobCompletionEvent ev;
@@ -1378,8 +1839,12 @@ bool JobManager::launch_cohort_inference(dao::ProjectDao& dao, int64_t project_i
   for (const auto& g : ts_gids) {
     if (!g.empty() && seen.insert(g).second) unique_gids.push_back(g);
   }
-  return launch_generic_task(
-      JobKind::CohortBatch, "Running Cohort Amortized SBI...",
+  const std::string title =
+      "Cohort SBI (" + std::to_string(unique_gids.size()) + " subj)";
+  return enqueue_task(
+      JobKind::CohortBatch, title, "Running Cohort Amortized SBI...",
+      std::max(1.0, static_cast<double>(unique_gids.size()) *
+                        static_cast<double>(std::max<int64_t>(50, n_samples))),
       [this, &dao, project_id, p_copy = std::move(p_copy), fconn_copy, unique_gids, n_samples, burn_in_ms](
           const std::atomic<bool>& cancel) mutable -> JobCompletionEvent {
         JobCompletionEvent ev;
