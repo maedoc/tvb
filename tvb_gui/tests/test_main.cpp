@@ -18,6 +18,7 @@
 #include "../src/dao/project_dao.hpp"
 #include "../src/io/data_downloader.hpp"
 #include "../src/io/importers.hpp"
+#include "../src/viz/plots_2d.hpp"
 #include "src/tvb_infer.hpp"
 #include "src/tvb_mc_sampler.hpp"
 #include "src/tvb_model_registry.hpp"
@@ -175,6 +176,451 @@ TVB_TEST(mosaic_multirate_ir_and_sim) {
   CHECK(restored.inter_projections.size() == 1u);
   CHECK(restored.monitors.size() == 2u);
   CHECK(!mosaic.available_sweep_params().empty());
+}
+
+// P0#1 regression: lower_to_ir() must populate SubnetSpec::node_indices so that
+// global monitors gather outputs in connectivity order 0..N-1 (plan_monitors'
+// strict permutation), NOT in subnet-concatenation order. Without the fix, a
+// 2-subnet Mosaic with interleaved regions ({0,2,4}/{1,3,5}) scrambles every
+// Global TimeSeries channel, ProjectionMatrix / EEG gain column, and the
+// BalloonWindkessel drive relative to ConnectivityData::region_labels.
+TVB_TEST(mosaic_global_monitor_node_indices_connectivity_order) {
+  auto conn = tvb_gui::ConnectivityData::make_synthetic_test(6, 0.2);
+  CHECK(conn.validate());
+
+  tvb_gui::MosaicConfigData mosaic;
+  mosaic.connectivity_gid = conn.gid;
+  mosaic.conduction_speed = 4.0;
+  mosaic.simulation_length_ms = 80.0;
+  mosaic.seed = 7u;
+
+  // Two interleaved subnetworks on the shared 6-region connectivity.
+  tvb_gui::SubnetworkConfig sn0;
+  sn0.name = "EvenRegions";
+  sn0.node_indices = {0, 2, 4};  // local j -> global {0,2,4}
+  sn0.dt = 0.5;
+  sn0.integrator = tvb::ir::IntegratorKind::Heun;  // deterministic
+  sn0.noise_nsig = 0.0;
+  sn0.apply_model_defaults("Generic2dOscillator");
+  // Drive local node 1 of subnet 0 -> global region 2 only.
+  sn0.stim_enabled = true;
+  sn0.stim_local_nodes = {1};
+  sn0.stim_amp = 3.0;
+  sn0.stim_onset = 2.0;
+  sn0.stim_duration = 60.0;
+  sn0.stim_period = 10.0;
+
+  tvb_gui::SubnetworkConfig sn1;
+  sn1.name = "OddRegions";
+  sn1.node_indices = {1, 3, 5};  // local j -> global {1,3,5}
+  sn1.dt = 0.5;
+  sn1.integrator = tvb::ir::IntegratorKind::Heun;  // deterministic
+  sn1.noise_nsig = 0.0;
+  sn1.apply_model_defaults("Generic2dOscillator");
+
+  mosaic.subnets = {sn0, sn1};
+
+  // Single-VOI Global Raw monitor that observes all 6 global nodes.
+  tvb_gui::MonitorConfig m_raw;
+  m_raw.kind = tvb::ir::MonitorKind::Raw;
+  m_raw.voi_indices = {0};
+  mosaic.monitors = {m_raw};
+
+  std::string err;
+  auto lowered =
+      mosaic.lower_to_ir(conn, nullptr, nullptr, nullptr, nullptr, &err);
+  CHECK(lowered.has_value());
+  if (!lowered) {
+    std::cerr << "lower_to_ir failed: " << err << "\n";
+    return;
+  }
+
+  // (1) The lowering must carry node_indices through to the IR NetworkSpec.
+  CHECK(lowered->net.subnets.size() == 2u);
+  {
+    std::vector<int32_t> want0{0, 2, 4};
+    std::vector<int32_t> want1{1, 3, 5};
+    CHECK(lowered->net.subnets[0].node_indices == want0);
+    CHECK(lowered->net.subnets[1].node_indices == want1);
+  }
+
+  // (2) The Global monitor gather map must be the connectivity-order permutation:
+  //     local j of subnet s -> global node_indices[s][j]. In particular the
+    //     subnet-0 local-1 entry -> global 2 (not 1) and subnet-1 local-0 ->
+    //     global 1 (not 3). Pre-fix concatenation would swap these.
+  auto net = tvb::ir::compile_network(lowered->net);
+  auto plan = tvb::ir::plan_monitors(net, lowered->mons);
+  bool found_global_raw = false;
+  for (const auto& cm : plan->monitors) {
+    if (cm.scope == tvb::ir::MonitorScope::Global &&
+        cm.kind == tvb::ir::MonitorKind::Raw) {
+      found_global_raw = true;
+      CHECK(cm.use_gather_map);
+      CHECK(cm.gather_map.size() == 6u);
+      std::vector<uint8_t> seen(6, 0);
+      for (const auto& ge : cm.gather_map) {
+        if (ge.global_node >= 0 && ge.global_node < 6) {
+          seen[static_cast<size_t>(ge.global_node)] = 1;
+        }
+      }
+      bool bijection = true;
+      for (uint8_t f : seen)
+        if (f == 0) bijection = false;
+      CHECK(bijection);
+      // Subnet-major ordering: index = s*3 + j.
+      CHECK(cm.gather_map[0].global_node == 0);
+      CHECK(cm.gather_map[1].global_node == 2);  // not 1
+      CHECK(cm.gather_map[2].global_node == 4);
+      CHECK(cm.gather_map[3].global_node == 1);  // not 3
+      CHECK(cm.gather_map[4].global_node == 3);
+      CHECK(cm.gather_map[5].global_node == 5);
+    }
+  }
+  CHECK(found_global_raw);
+
+  // (3) Simulation-level: a pulse-train stimulus onto global region 2 (subnet-0
+  //     local node 1) must appear on TimeSeries channel 2, not channel 1.
+  tvb::ir::IrRunner runner(net, plan);
+  auto outs = runner.run(lowered->total_steps);
+  CHECK(outs.size() == 1u);
+  if (outs.size() == 1u) {
+    std::vector<double> ch(6, 0.0);
+    bool all_finite = true;
+    for (float v : outs[0].data) {
+      if (!std::isfinite(v)) all_finite = false;
+    }
+    for (const auto& dr : outs) {
+      for (size_t k = 0; k < dr.data.size(); ++k) {
+        const int g = static_cast<int>(k % 6u);
+        const double a = std::fabs(static_cast<double>(dr.data[k]));
+        if (a > ch[static_cast<size_t>(g)]) ch[static_cast<size_t>(g)] = a;
+      }
+    }
+    CHECK(all_finite);
+    // Driven global region 2 must dominate its neighbour. Pre-fix (subnet
+    // concatenation) the stimulus would land on channel 1 instead of 2, so
+    // ch[2] > ch[1] is the exact simulation-level guard for node_indices.
+    CHECK(ch[2] > ch[1]);
+  }
+}
+
+// P0#2 regression: launch_cde_training must reconstruct the true Stage-1
+// ProductPrior from the bank's serialized prior_spec_json (never a fabricated
+// BoxUniform from observed theta), and launch_calibration must use per-kind
+// analytical std. Covers serialize/deserialize/analytical_std across all 5
+// kinds plus the full MonteCarloBank -> CdeTraining path for the Normal and
+// Gamma kinds the pre-fix code silently replaced with a uniform box.
+TVB_TEST(sbi_prior_round_trip_analytical_std_and_kind_preservation) {
+  using K = tvb::infer::PriorKind;
+  using SPD = tvb::infer::PriorSpec1D;
+  const double PI = std::acos(-1.0);
+
+  // (1) Standalone round-trip across all 5 kinds + analytical std.
+  {
+    tvb::infer::ProductPrior p5;
+    p5.dims = {
+        SPD::box_uniform(0.05, 0.25, "box_g"),
+        SPD::normal(0.15, 0.02, "norm_g"),
+        SPD::truncated_normal(0.0, 1.0, -2.0, 2.0, "tnc_g"),
+        SPD::log_normal(0.3, 0.5, "log_g"),
+        SPD::gamma(5.0, 1000.0, "gam_g"),
+    };
+    const std::string j5 = tvb_gui::app::serialize_product_prior_json(p5);
+    auto rt5 = tvb_gui::app::deserialize_product_prior_json(j5, 5);
+    CHECK(rt5.has_value() && rt5->dim() == 5);
+    if (rt5.has_value() && rt5->dim() == 5) {
+      const auto& rp = *rt5;
+      CHECK(rp.dims[0].kind == K::BoxUniform);
+      CHECK_NEAR(rp.dims[0].low, 0.05, 1e-12);
+      CHECK_NEAR(rp.dims[0].high, 0.25, 1e-12);
+      CHECK(rp.dims[1].kind == K::Normal);
+      CHECK_NEAR(rp.dims[1].param_a, 0.15, 1e-12);
+      CHECK_NEAR(rp.dims[1].param_b, 0.02, 1e-12);
+      CHECK(rp.dims[2].kind == K::TruncatedNormal);
+      CHECK_NEAR(rp.dims[2].low, -2.0, 1e-12);
+      CHECK_NEAR(rp.dims[2].high, 2.0, 1e-12);
+      CHECK(rp.dims[3].kind == K::LogNormal);
+      CHECK_NEAR(rp.dims[3].param_a, 0.3, 1e-12);
+      CHECK_NEAR(rp.dims[3].param_b, 0.5, 1e-12);
+      CHECK(rp.dims[4].kind == K::Gamma);
+      CHECK_NEAR(rp.dims[4].param_a, 5.0, 1e-12);
+      CHECK_NEAR(rp.dims[4].param_b, 1000.0, 1e-9);
+
+      // Analytical prior std per kind (matches the closed-form formula).
+      CHECK_NEAR(tvb_gui::app::analytical_prior_std(rp.dims[0]),
+                 (0.25 - 0.05) / std::sqrt(12.0), 1e-12);  // BoxUniform
+      CHECK_NEAR(tvb_gui::app::analytical_prior_std(rp.dims[1]),
+                 0.02, 1e-12);                            // Normal sigma
+      CHECK_NEAR(tvb_gui::app::analytical_prior_std(rp.dims[4]),
+                 std::sqrt(5.0) / 1000.0, 1e-12);         // Gamma sqrt(a)/b
+      {
+        const double s = 0.5, m = 0.3;
+        const double var =
+            (std::exp(s * s) - 1.0) * std::exp(2.0 * m + s * s);
+        CHECK_NEAR(tvb_gui::app::analytical_prior_std(rp.dims[3]),
+                   std::sqrt(var), 1e-12);                 // LogNormal
+      }
+      {
+        const double mu = 0.0, sigma = 1.0;
+        const double alpha = (-2.0 - mu) / sigma;          // -2
+        const double beta = (2.0 - mu) / sigma;            // +2
+        const double sq2 = std::sqrt(2.0);
+        const double sqpi = std::sqrt(2.0 * PI);
+        const double phi_a = std::exp(-0.5 * alpha * alpha) / sqpi;
+        const double phi_b = std::exp(-0.5 * beta * beta) / sqpi;
+        const double cA = 0.5 * std::erfc(-alpha / sq2);   // Phi(alpha)
+        const double cB = 0.5 * std::erfc(-beta / sq2);    // Phi(beta)
+        const double Z = cB - cA;
+        const double mo = (phi_a - phi_b) / Z;
+        const double var =
+            sigma * sigma * (1.0 + (alpha * phi_a - beta * phi_b) / Z - mo * mo);
+        CHECK_NEAR(tvb_gui::app::analytical_prior_std(rp.dims[2]),
+                   std::sqrt(var), 1e-9);                  // TruncatedNormal
+      }
+    }
+    // Wrong dim / empty / malformed -> nullopt (legacy-bank safe fallback).
+    CHECK(!tvb_gui::app::deserialize_product_prior_json(j5, 3).has_value());
+    CHECK(!tvb_gui::app::deserialize_product_prior_json("{}", 5).has_value());
+    CHECK(!tvb_gui::app::deserialize_product_prior_json("", 5).has_value());
+    CHECK(!tvb_gui::app::deserialize_product_prior_json("{bad", 5).has_value());
+  }
+
+  // (2) Full pipeline: launch_monte_carlo_bank -> load -> launch_cde_training
+  //     must preserve the true Normal/Gamma prior (not a fabricated Box).
+  const fs::path tmp = fresh_temp_dir("sbi_prior_rt");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+  auto conn = tvb_gui::ConnectivityData::make_synthetic_test(6, 0.2);
+  CHECK(dao.store_connectivity(proj.id, conn));
+  auto mosaic = tvb_gui::MosaicConfigData::make_default_for_connectivity(conn);
+  mosaic.simulation_length_ms = 40.0;
+  CHECK(dao.store_mosaic(proj.id, mosaic, &conn));
+
+  tvb_gui::app::JobManager jm;
+  const auto avail = mosaic.available_sweep_params();
+  CHECK(avail.size() >= 4u);
+
+  tvb_gui::app::MonteCarloJobSpec mc;
+  mc.mosaic = mosaic;
+  mc.conn = conn;
+  mc.prior.dims = {
+      tvb::infer::PriorSpec1D::normal(0.15, 0.02, avail[0].key),
+      tvb::infer::PriorSpec1D::gamma(5.0, 1000.0, avail[2].key),
+  };
+  mc.targets = {
+      {avail[0].target, avail[0].target_idx, avail[0].param_idx,
+       avail[0].node_idx, avail[0].stim_idx},
+      {avail[2].target, avail[2].target_idx, avail[2].param_idx,
+       avail[2].node_idx, avail[2].stim_idx},
+  };
+  mc.param_names = {avail[0].key, avail[2].key};
+  mc.feature_names = {"mean", "std", "rms"};
+  mc.burn_in_ms = 10.0;
+  mc.n_sims = 32;
+  mc.master_seed = 42u;
+  mc.noise_seed = 1377u;
+  CHECK(jm.launch_monte_carlo_bank(dao, proj.id, std::move(mc)));
+  jm.wait();
+  auto ev_mc = jm.poll_completed();
+  CHECK(ev_mc.size() == 1u && ev_mc[0].success);
+  if (ev_mc.size() != 1u || !ev_mc[0].success || ev_mc[0].created_gids.empty()) {
+    if (!ev_mc.empty())
+      std::cerr << "  ev_mc err: " << ev_mc[0].message << "\n";
+    return;
+  }
+  auto bank = dao.load_simulation_bank(ev_mc[0].created_gids[0]);
+  CHECK(bank.has_value() && bank->n_valid >= 5);
+  if (!bank.has_value() || bank->n_valid < 5)
+    return;
+
+  // Bank's persisted prior_spec_json must round-trip to Normal + Gamma.
+  auto rt_bank =
+      tvb_gui::app::deserialize_product_prior_json(bank->prior_spec_json, 2);
+  CHECK(rt_bank.has_value() && rt_bank->dim() == 2);
+  if (rt_bank.has_value() && rt_bank->dim() == 2) {
+    CHECK((*rt_bank).dims[0].kind == K::Normal);
+    CHECK_NEAR((*rt_bank).dims[0].param_b, 0.02, 1e-9);
+    CHECK((*rt_bank).dims[1].kind == K::Gamma);
+    CHECK_NEAR((*rt_bank).dims[1].param_b, 1000.0, 1e-6);
+  }
+
+  // Training must reconstruct the true prior (Normal/Gamma), not a Box.
+  tvb_gui::app::TrainPosteriorJobSpec tp;
+  tp.bank = *bank;
+  tp.est_params.hidden_dims = {8, 8};
+  tp.est_params.n_blocks = 2;
+  tp.train_cfg.hidden_dims = {8, 8};
+  tp.train_cfg.n_epochs = 6;
+  tp.train_cfg.batch_size = 8;
+  CHECK(jm.launch_cde_training(dao, proj.id, std::move(tp)));
+  jm.wait();
+  auto ev_tp = jm.poll_completed();
+  CHECK(ev_tp.size() == 1u && ev_tp[0].success);
+  if (ev_tp.size() != 1u || !ev_tp[0].success || ev_tp[0].created_gids.empty()) {
+    if (!ev_tp.empty())
+      std::cerr << "  ev_tp err: " << ev_tp[0].message << "\n";
+    return;
+  }
+  auto post = dao.load_posterior(ev_tp[0].created_gids[0]);
+  CHECK(post.has_value() && post->runtime_posterior.has_value());
+  if (post.has_value() && post->runtime_posterior.has_value()) {
+    auto& apd = *post;
+    auto& npe = *apd.runtime_posterior;
+    CHECK(npe.param_dim() == 2);
+    // The Normal/Gamma prior must survive the bank -> training -> persistence
+    // path (pre-fix it was silently replaced by a BoxUniform).
+    CHECK(npe.prior().dims[0].kind == K::Normal);
+    CHECK_NEAR(npe.prior().dims[0].param_b, 0.02, 1e-9);
+    CHECK(npe.prior().dims[1].kind == K::Gamma);
+    CHECK_NEAR(npe.prior().dims[1].param_a, 5.0, 1e-9);
+    CHECK_NEAR(npe.prior().dims[1].param_b, 1000.0, 1e-6);
+    // Calibration path uses the analytical std per kind (not (high-low)/sqrt12).
+    CHECK_NEAR(tvb_gui::app::analytical_prior_std(npe.prior().dims[0]),
+               0.02, 1e-9);
+    CHECK_NEAR(tvb_gui::app::analytical_prior_std(npe.prior().dims[1]),
+               std::sqrt(5.0) / 1000.0, 1e-9);
+  }
+}
+
+// P1#3 regression: lower_to_ir must retain a valid compiled_network + monitor_plan
+// so callers skip a redundant compile_network()/plan_monitors() round-trip. The
+// retained artifacts must behave bit-for-bit identically to a fresh recompile.
+TVB_TEST(lowered_ir_reuses_compiled_network_and_plan) {
+  auto conn = tvb_gui::ConnectivityData::make_synthetic_test(6, 0.2);
+  CHECK(conn.validate());
+
+  tvb_gui::MosaicConfigData mosaic;
+  mosaic.connectivity_gid = conn.gid;
+  mosaic.conduction_speed = 4.0;
+  mosaic.simulation_length_ms = 30.0;
+  mosaic.seed = 11u;
+
+  tvb_gui::SubnetworkConfig sn0;
+  sn0.name = "SN_A";
+  sn0.node_indices = {0, 1, 2};
+  sn0.dt = 0.5;
+  sn0.integrator = tvb::ir::IntegratorKind::Heun;  // deterministic
+  sn0.noise_nsig = 0.0;
+  sn0.apply_model_defaults("Generic2dOscillator");
+
+  tvb_gui::SubnetworkConfig sn1;
+  sn1.name = "SN_B";
+  sn1.node_indices = {3, 4, 5};
+  sn1.dt = 0.5;
+  sn1.integrator = tvb::ir::IntegratorKind::Heun;
+  sn1.noise_nsig = 0.0;
+  sn1.apply_model_defaults("JansenRit");
+
+  mosaic.subnets = {sn0, sn1};
+
+  tvb_gui::MonitorConfig m_tavg;
+  m_tavg.kind = tvb::ir::MonitorKind::TemporalAverage;
+  m_tavg.period = 2.0;
+  m_tavg.voi_indices = {0};
+  mosaic.monitors = {m_tavg};
+
+  std::string err;
+  auto lowered =
+      mosaic.lower_to_ir(conn, nullptr, nullptr, nullptr, nullptr, &err);
+  CHECK(lowered.has_value());
+  if (!lowered) {
+    std::cerr << "lower_to_ir failed: " << err << "\n";
+    return;
+  }
+
+  // The retained artifacts are non-null and structurally valid.
+  CHECK(lowered->compiled_net != nullptr);
+  CHECK(lowered->monitor_plan != nullptr);
+  if (!lowered->compiled_net || !lowered->monitor_plan)
+    return;
+  CHECK(lowered->compiled_net->subnets.size() == 2u);
+  CHECK(lowered->monitor_plan->monitors.size() == 1u);
+
+  // Reusing the retained artifacts must equal a fresh recompile (bit-identical,
+  // deterministic Heun, same master seed) -> no functional regression.
+  auto net_fresh = tvb::ir::compile_network(lowered->net);
+  auto plan_fresh = tvb::ir::plan_monitors(net_fresh, lowered->mons);
+
+  tvb::ir::IrRunner r_reuse(lowered->compiled_net, lowered->monitor_plan);
+  auto outs_reuse = r_reuse.run(lowered->total_steps);
+  tvb::ir::IrRunner r_fresh(net_fresh, plan_fresh);
+  auto outs_fresh = r_fresh.run(lowered->total_steps);
+
+  CHECK(outs_reuse.size() == outs_fresh.size());
+  bool all_finite = true;
+  for (const auto& o : outs_reuse)
+    for (float v : o.data)
+      if (!std::isfinite(v)) all_finite = false;
+  CHECK(all_finite);
+
+  bool identical = outs_reuse.size() == outs_fresh.size();
+  if (identical) {
+    for (size_t i = 0; i < outs_reuse.size() && identical; ++i) {
+      if (outs_reuse[i].n_emit != outs_fresh[i].n_emit ||
+          outs_reuse[i].data != outs_fresh[i].data) {
+        identical = false;
+      }
+    }
+  }
+  CHECK(identical);
+}
+
+// P1#4 regression: the PhasePlaneState dfun-cache validity must react to every
+// key-field change (model/svar/grid/tonic/params/extra-vars/view-window) so the
+// G×G dfun dispatch is skipped on a static frame and invalidated on any edit.
+TVB_TEST(phase_plane_dfun_cache_lifecycle) {
+  tvb_gui::viz::PhasePlaneState st;
+
+  // Fresh: cache_valid == false -> invalid (no allocation ever ran).
+  CHECK(!st.dfun_cache_valid(784));  // 28*28
+
+  // Populate a valid cached state mirroring a completed render frame.
+  st.cache_model_name = st.model_name;
+  st.cache_svar_x = st.svar_x;
+  st.cache_svar_y = st.svar_y;
+  st.cache_grid_res = st.grid_res;
+  st.cache_tonic = st.tonic_coupling;
+  st.cache_x_min = st.x_min;
+  st.cache_x_max = st.x_max;
+  st.cache_y_min = st.y_min;
+  st.cache_y_max = st.y_max;
+  st.cache_params = st.param_values;
+  st.cache_extra = st.extra_svars;
+  st.cached_fx.assign(784, 0.0);
+  st.cached_fy.assign(784, 0.0);
+  st.cache_valid = true;
+  CHECK(st.dfun_cache_valid(784));
+  CHECK(!st.dfun_cache_valid(100));  // n_grid mismatch -> invalid
+
+  // Any key-field mutation must invalidate; restoring re-validates.
+  st.cache_svar_x = 5;
+  CHECK(!st.dfun_cache_valid(784));
+  st.cache_svar_x = st.svar_x;
+  st.cache_svar_y = 5;
+  CHECK(!st.dfun_cache_valid(784));
+  st.cache_svar_y = st.svar_y;
+  st.cache_grid_res = 40;
+  CHECK(!st.dfun_cache_valid(784));
+  st.cache_grid_res = st.grid_res;
+  st.cache_x_min = st.x_min + 1.0;
+  CHECK(!st.dfun_cache_valid(784));
+  st.cache_x_min = st.x_min;
+  st.cache_tonic = st.tonic_coupling + 0.3f;
+  CHECK(!st.dfun_cache_valid(784));
+  st.cache_tonic = st.tonic_coupling;
+
+  // Param invalidation (make param_values non-empty so mutation is observable).
+  st.param_values.assign(4, 0.25f);
+  st.cache_params = st.param_values;
+  st.param_values[0] += 1.0f;
+  CHECK(!st.dfun_cache_valid(784));
+  st.param_values[0] -= 1.0f;
+  CHECK(st.dfun_cache_valid(784));
+
+  // Explicit invalidation.
+  st.invalidate_dfun_cache();
+  CHECK(!st.dfun_cache_valid(784));
 }
 
 TVB_TEST(h5_roundtrips_and_overflow_json) {
@@ -701,6 +1147,91 @@ TVB_TEST(cohort_batch_generation_import_analyze_and_sbi) {
   auto r3 = dao.find_record(ev_inf[0].created_gids[3]);
   CHECK(r0.has_value() && r0->subject == "sub-01");
   CHECK(r3.has_value() && r3->subject == "sub-04");
+}
+
+TVB_TEST(sweep_parallel_progress_and_determinism) {
+  auto conn = tvb_gui::ConnectivityData::make_synthetic_test(8, 0.2);
+  auto mosaic = tvb_gui::MosaicConfigData::make_default_for_connectivity(conn);
+  mosaic.simulation_length_ms = 60.0;
+  std::string err;
+  auto lowered = mosaic.lower_to_ir(conn, nullptr, nullptr, nullptr, nullptr, &err);
+  CHECK(lowered.has_value());
+  if (!lowered) return;
+
+  auto net = tvb::ir::compile_network(lowered->net);
+  auto plan = tvb::ir::plan_monitors(net, lowered->mons);
+  const auto avail = mosaic.available_sweep_params();
+  CHECK(!avail.empty());
+
+  const int n_pts = 48;
+  const int rec_w = tvb::ir::recommend_sweep_width(n_pts, 0);
+  CHECK(rec_w == 4 || rec_w == 8);
+#if defined(__APPLE__) && defined(__aarch64__)
+  CHECK(rec_w == 4);
+  CHECK(tvb::ir::detect_perf_core_count() > 0);
+#endif
+
+  auto make_cfg = [&](int w, int thr) {
+    tvb::ir::SweepConfig cfg;
+    cfg.n_sweep = n_pts;
+    cfg.width = w;
+    cfg.n_threads = thr;
+    cfg.n_steps = lowered->total_steps;
+    cfg.retain_traces = false;
+    cfg.feature_monitor_indices = {0};
+    cfg.feature_monitor_idx = 0;
+    cfg.feature_names = {"mean", "rms"};
+    cfg.feature_params.fs = 1000.0 / std::max(1e-6, plan->monitors[0].period);
+    cfg.overrides.resize(1);
+    cfg.overrides[0].target = avail[0].target;
+    cfg.overrides[0].index = avail[0].target_idx;
+    cfg.overrides[0].param_idx = avail[0].param_idx;
+    cfg.overrides[0].node_idx = avail[0].node_idx;
+    cfg.overrides[0].stim_idx = avail[0].stim_idx;
+    cfg.overrides[0].values.resize(n_pts);
+    for (int i = 0; i < n_pts; ++i) {
+      cfg.overrides[0].values[i] = 0.05f + 0.005f * static_cast<float>(i);
+    }
+    return cfg;
+  };
+
+  // Single-threaded reference (W=4, n_threads=1)
+  tvb::ir::SweepRunner r_seq(net, plan, make_cfg(4, 1));
+  const auto res_seq = r_seq.run();
+
+  // Multi-threaded with progress callback (W=4, n_threads=0 auto)
+  tvb::ir::SweepRunner r_par(net, plan, make_cfg(4, 0));
+  int last_done = -1;
+  int cb_calls = 0;
+  int seen_total = 0;
+  const auto res_par = r_par.run(
+      nullptr, [&](int done_g, int tot_g) {
+        CHECK(done_g >= last_done);
+        CHECK(done_g <= tot_g);
+        last_done = done_g;
+        seen_total = tot_g;
+        ++cb_calls;
+      });
+  CHECK(cb_calls >= 1);
+  CHECK(seen_total == r_par.total_groups());
+  CHECK(last_done == r_par.total_groups());
+  CHECK(res_par.n_completed == n_pts);
+
+  // Bit-for-bit match between 1-thread and auto-multi-thread
+  CHECK(res_seq.monitor_features[0][0].data.size() == res_par.monitor_features[0][0].data.size());
+  for (size_t i = 0; i < res_seq.monitor_features[0][0].data.size(); ++i) {
+    CHECK_NEAR(res_seq.monitor_features[0][0].data[i],
+               res_par.monitor_features[0][0].data[i], 1e-12);
+  }
+
+  // Cross-width match (W=8 vs W=4)
+  tvb::ir::SweepRunner r_w8(net, plan, make_cfg(8, 0));
+  const auto res_w8 = r_w8.run();
+  CHECK(res_w8.n_completed == n_pts);
+  for (size_t i = 0; i < res_seq.monitor_features[0][0].data.size(); ++i) {
+    CHECK_NEAR(res_seq.monitor_features[0][0].data[i],
+               res_w8.monitor_features[0][0].data[i], 1e-6);
+  }
 }
 
 }  // namespace

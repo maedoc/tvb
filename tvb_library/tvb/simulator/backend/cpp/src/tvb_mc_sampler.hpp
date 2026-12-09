@@ -272,7 +272,8 @@ class MonteCarloSweepRunner {
       const std::vector<McOverrideTarget> &targets,
       const std::vector<McFeatureSpec> &feature_specs,
       const MonteCarloConfig &cfg,
-      const ChunkCallbackWithDim &chunk_cb) {
+      const ChunkCallbackWithDim &chunk_cb,
+      const std::function<void()> &check_interrupt_cb = nullptr) {
     if (!net) {
       throw std::invalid_argument(
           "MonteCarloSweepRunner::run: network must not be null");
@@ -496,7 +497,7 @@ class MonteCarloSweepRunner {
         sc_b.feature_names = b.feat_names;
         sc_b.feature_params = b.feature_params;
         tvb::ir::SweepRunner runner(net, plan, std::move(sc_b));
-        tvb::ir::SweepResult sr = runner.run();
+        tvb::ir::SweepResult sr = runner.run(check_interrupt_cb);
         if (sr.had_non_finite.size() == static_cast<size_t>(cur_n)) {
           for (int64_t l = 0; l < cur_n; ++l) {
             sim_nonfinite[static_cast<size_t>(l)] |=

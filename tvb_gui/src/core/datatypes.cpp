@@ -1287,16 +1287,6 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
   if (!validate_partition(conn.number_of_regions, err)) return std::nullopt;
 
   const size_t n_regions = static_cast<size_t>(conn.number_of_regions);
-  std::vector<int> reg_to_sub(n_regions, -1);
-  std::vector<int> reg_to_local(n_regions, -1);
-  for (size_t s = 0; s < subnets.size(); ++s) {
-    for (size_t k = 0; k < subnets[s].node_indices.size(); ++k) {
-      const size_t r = static_cast<size_t>(subnets[s].node_indices[k]);
-      reg_to_sub[r] = static_cast<int>(s);
-      reg_to_local[r] = static_cast<int>(k);
-    }
-  }
-
   const auto& reg = tvb::ir::ModelRegistry::instance();
   LoweredMosaicIR lowered;
   lowered.net.coupling_schedule = coupling_schedule;
@@ -1324,6 +1314,9 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
     sn.n_modes = info->n_modes;
     sn.dt = cfg.dt;
     sn.integrator = cfg.integrator;
+    // Carry the local->global region mapping so global monitors gather
+    // outputs in connectivity order (plan_monitors strict permutation check).
+    sn.node_indices = cfg.node_indices;
 
     if (cfg.noise_nsig > 0.0 ||
         cfg.integrator == tvb::ir::IntegratorKind::EulerStochastic ||
@@ -1488,7 +1481,8 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
   }
 
   try {
-    auto compiled = tvb::ir::compile_network(lowered.net);
+    // P1#3: retain the validated compiled artifacts so callers reuse them.
+    lowered.compiled_net = tvb::ir::compile_network(lowered.net);
     lowered.mons.reserve(monitors.size());
     for (size_t i = 0; i < monitors.size(); ++i) {
       const auto& mc = monitors[i];
@@ -1549,7 +1543,8 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
       lowered.monitor_labels.push_back(monitor_to_string(mc.kind));
       lowered.mons.push_back(std::move(ms));
     }
-    (void)tvb::ir::plan_monitors(compiled, lowered.mons);
+    lowered.monitor_plan =
+        tvb::ir::plan_monitors(lowered.compiled_net, lowered.mons);
   } catch (const std::exception& e) {
     if (err) *err = e.what();
     return std::nullopt;

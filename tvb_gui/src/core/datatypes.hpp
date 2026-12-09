@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -15,10 +16,12 @@
 
 #include "model_catalog_data.hpp"
 #include "neotraits.hpp"
+#include "src/tvb_compiled_network.hpp"
 #include "src/tvb_enums.hpp"
 #include "src/tvb_infer.hpp"
 #include "src/tvb_ir_specs.hpp"
 #include "src/tvb_mc_sampler.hpp"
+#include "src/tvb_monitor_plan.hpp"
 
 namespace tvb_gui {
 
@@ -288,6 +291,10 @@ struct LoweredMosaicIR {
   std::vector<std::string> monitor_labels;
   double master_dt = 0.5;
   int total_steps = 2000;
+  // P1#3: retain the validated compiled artifacts so callers reuse them instead
+  // of re-running compile_network()/plan_monitors() on every simulation/sweep/SBI.
+  std::shared_ptr<const tvb::ir::CompiledNetwork> compiled_net;
+  std::shared_ptr<const tvb::ir::MonitorPlan> monitor_plan;
 };
 
 struct SweepTargetInfo {

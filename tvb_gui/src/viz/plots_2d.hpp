@@ -64,6 +64,63 @@ struct PhasePlaneState {
   double dt_traj = 0.1;
   int traj_steps = 400;
   std::vector<std::vector<std::pair<double, double>>> trajectories;
+
+  // P1#4: cached G×G dfun grid evaluation + its invalidation key, so the
+  // expensive dispatch + scratch allocations are skipped when the model/vars/
+  // params/view-window are unchanged between consecutive ImGui frames.
+  std::vector<double> cached_fx;
+  std::vector<double> cached_fy;
+  std::string cache_model_name;
+  int cache_svar_x = -1;
+  int cache_svar_y = -1;
+  int cache_grid_res = -1;
+  float cache_tonic = 0.0f;
+  double cache_x_min = 0.0;
+  double cache_x_max = 0.0;
+  double cache_y_min = 0.0;
+  double cache_y_max = 0.0;
+  std::vector<float> cache_params;
+  std::vector<float> cache_extra;
+  bool cache_valid = false;
+
+  void invalidate_dfun_cache() {
+    cache_valid = false;
+    cache_model_name.clear();
+    cache_svar_x = -1;
+    cache_svar_y = -1;
+    cache_grid_res = -1;
+    cache_tonic = 0.0f;
+    cache_x_min = cache_x_max = cache_y_min = cache_y_max = 0.0;
+    cache_params.clear();
+    cache_extra.clear();
+    cached_fx.clear();
+    cached_fy.clear();
+  }
+
+  bool dfun_cache_valid(int n_grid) const {
+    if (!cache_valid)
+      return false;
+    if (cache_model_name != model_name)
+      return false;
+    if (cache_svar_x != svar_x || cache_svar_y != svar_y)
+      return false;
+    if (cache_grid_res != grid_res)
+      return false;
+    if (cache_tonic != tonic_coupling)
+      return false;
+    if (cache_x_min != x_min || cache_x_max != x_max)
+      return false;
+    if (cache_y_min != y_min || cache_y_max != y_max)
+      return false;
+    if (cache_params.size() != param_values.size() ||
+        !(cache_params == param_values))
+      return false;
+    if (cache_extra.size() != extra_svars.size() ||
+        !(cache_extra == extra_svars))
+      return false;
+    return cached_fx.size() == static_cast<size_t>(n_grid) &&
+           cached_fy.size() == static_cast<size_t>(n_grid);
+  }
 };
 
 void render_phase_plane_explorer(const char* id,

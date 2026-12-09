@@ -47,6 +47,10 @@
 #include <exception>
 #include <mutex>
 #include <thread>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
+#endif
 #endif
 
 #include "../tvb_abi.hpp"
@@ -65,6 +69,12 @@
 namespace tvb::ir {
 
 namespace sweep_detail {
+
+inline void set_sweep_worker_qos() noexcept {
+#if defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+  (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+}
 
 inline size_t checked_add(size_t a, size_t b, const char *ctx) {
   if (b > std::numeric_limits<size_t>::max() - a) {
@@ -3672,8 +3682,48 @@ class SweepWorkerState {
 // SweepRunner
 // ---------------------------------------------------------------------------
 
+inline int detect_perf_core_count() noexcept {
+#if defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+  static const int perf = []() noexcept -> int {
+    int n = 0;
+    size_t sz = sizeof(n);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &n, &sz, nullptr, 0) == 0 &&
+        n > 0) {
+      return n;
+    }
+    return 0;
+  }();
+  return perf;
+#else
+  return 0;
+#endif
+}
+
+inline int recommend_sweep_width(int n_sweep, int n_threads = 0) noexcept {
+  const tvb::IsaKind isa = tvb::hardware_isa();
+  if (isa == tvb::IsaKind::Avx2) {
+    int eff = n_threads;
+#ifndef __EMSCRIPTEN__
+    if (eff <= 0) {
+      const unsigned hc = std::thread::hardware_concurrency();
+      eff = (hc > 0u) ? static_cast<int>(hc) : 1;
+    }
+#else
+    eff = 1;
+#endif
+    return (n_sweep >= 8 * eff) ? 8 : 4;
+  }
+  // ARM64 NEON, SSE4.2, WASM128 are natively 4-wide float32; W=4 saturates
+  // 128-bit vector lanes while doubling group granularity for work-stealing.
+  (void)n_sweep;
+  (void)n_threads;
+  return 4;
+}
+
 class SweepRunner {
  public:
+  using ProgressCallback = std::function<void(int done_groups, int total_groups)>;
+
   SweepRunner(std::shared_ptr<const CompiledNetwork> net,
               std::shared_ptr<const MonitorPlan> plan, SweepConfig cfg)
       : net_(std::move(net)), cfg_(std::move(cfg)) {
@@ -3697,6 +3747,7 @@ class SweepRunner {
   std::shared_ptr<const CompiledNetwork> network() const { return net_; }
   std::shared_ptr<const MonitorPlan> monitor_plan() const { return plan_; }
   const SweepConfig &config() const { return cfg_; }
+  int total_groups() const { return static_cast<int>(completed_groups_.size()); }
   uint64_t config_hash() const { return config_hash_; }
   uint64_t sweep_experiment_hash() const { return sweep_experiment_hash_; }
 
@@ -3711,16 +3762,18 @@ class SweepRunner {
   }
 
   SweepResult run(
-      const std::function<void()> &check_interrupt_cb = nullptr) {
+      const std::function<void()> &check_interrupt_cb = nullptr,
+      const ProgressCallback &progress_cb = nullptr) {
     BusyGuard guard(busy_);
-    run_groups_unlocked(-1, check_interrupt_cb);
+    run_groups_unlocked(-1, check_interrupt_cb, progress_cb);
     return result_;
   }
 
   int run_groups(int max_groups = 1,
-                 const std::function<void()> &check_interrupt_cb = nullptr) {
+                 const std::function<void()> &check_interrupt_cb = nullptr,
+                 const ProgressCallback &progress_cb = nullptr) {
     BusyGuard guard(busy_);
-    return run_groups_unlocked(max_groups, check_interrupt_cb);
+    return run_groups_unlocked(max_groups, check_interrupt_cb, progress_cb);
   }
 
   void reset() {
@@ -4027,7 +4080,8 @@ class SweepRunner {
   };
 
   int run_groups_unlocked(int max_groups,
-                          const std::function<void()> &check_interrupt_cb) {
+                          const std::function<void()> &check_interrupt_cb,
+                          const ProgressCallback &progress_cb = nullptr) {
     std::vector<size_t> groups_to_run;
     for (size_t g = 0; g < completed_groups_.size(); ++g) {
       if (completed_groups_[g] == 0u) {
@@ -4044,16 +4098,16 @@ class SweepRunner {
 
     switch (cfg_.width) {
       case 1:
-        execute_groups<1>(groups_to_run, check_interrupt_cb);
+        execute_groups<1>(groups_to_run, check_interrupt_cb, progress_cb);
         break;
       case 4:
-        execute_groups<4>(groups_to_run, check_interrupt_cb);
+        execute_groups<4>(groups_to_run, check_interrupt_cb, progress_cb);
         break;
       case 8:
-        execute_groups<8>(groups_to_run, check_interrupt_cb);
+        execute_groups<8>(groups_to_run, check_interrupt_cb, progress_cb);
         break;
       case 16:
-        execute_groups<16>(groups_to_run, check_interrupt_cb);
+        execute_groups<16>(groups_to_run, check_interrupt_cb, progress_cb);
         break;
       default:
         throw std::invalid_argument("SweepRunner: unsupported SIMD width");
@@ -5531,9 +5585,16 @@ class SweepRunner {
 
   template <int W>
   void execute_groups(const std::vector<size_t> &groups_to_run,
-                      const std::function<void()> &check_interrupt_cb) {
+                      const std::function<void()> &check_interrupt_cb,
+                      const ProgressCallback &progress_cb = nullptr) {
+    const int total_grp = static_cast<int>(completed_groups_.size());
+    int already_done_grp = 0;
+    for (uint8_t b : completed_groups_) {
+      if (b != 0u) ++already_done_grp;
+    }
 #ifdef __EMSCRIPTEN__
     sweep_detail::SweepWorkerState<W> ws(*net_, *plan_, cfg_, pre_, exec_isa_);
+    int done_grp = already_done_grp;
     for (size_t g : groups_to_run) {
       if (check_interrupt_cb) check_interrupt_cb();
       const size_t base = g * static_cast<size_t>(W);
@@ -5551,6 +5612,8 @@ class SweepRunner {
         result_.n_completed += active;
         done_.store(result_.n_completed == cfg_.n_sweep,
                     std::memory_order_release);
+        ++done_grp;
+        if (progress_cb) progress_cb(done_grp, total_grp);
       } else {
         zero_group_outputs(g);
       }
@@ -5560,6 +5623,13 @@ class SweepRunner {
     if (effective_threads == 0) {
       const unsigned hc = std::thread::hardware_concurrency();
       effective_threads = (hc > 0u) ? static_cast<int>(hc) : 1;
+      const int perf = detect_perf_core_count();
+      if (perf > 0 && perf < effective_threads &&
+          groups_to_run.size() <= static_cast<size_t>(2 * perf)) {
+        // On heterogeneous Apple Silicon (e.g., 4P+4E), small batches finish
+        // faster on P-cores alone than waiting on slower E-core stragglers.
+        effective_threads = perf;
+      }
     }
     const size_t n_workers = std::min<size_t>(
         static_cast<size_t>(effective_threads), groups_to_run.size());
@@ -5567,6 +5637,7 @@ class SweepRunner {
     if (n_workers <= 1u) {
       sweep_detail::SweepWorkerState<W> ws(*net_, *plan_, cfg_, pre_,
                                            exec_isa_);
+      int done_grp = already_done_grp;
       for (size_t g : groups_to_run) {
         if (check_interrupt_cb) check_interrupt_cb();
         const size_t base = g * static_cast<size_t>(W);
@@ -5584,6 +5655,8 @@ class SweepRunner {
           result_.n_completed += active;
           done_.store(result_.n_completed == cfg_.n_sweep,
                       std::memory_order_release);
+          ++done_grp;
+          if (progress_cb) progress_cb(done_grp, total_grp);
         } else {
           zero_group_outputs(g);
         }
@@ -5618,6 +5691,7 @@ class SweepRunner {
     };
 
     std::atomic<size_t> cursor{0u};
+    std::atomic<int> batch_done{0};
     std::atomic<bool> failed{false};
     std::mutex err_mtx;
     std::exception_ptr first_err = nullptr;
@@ -5625,11 +5699,13 @@ class SweepRunner {
     std::condition_variable done_cv;
     size_t done_workers = 0u;
     std::vector<uint8_t> ran_ok(groups_to_run.size(), 0u);
+    int last_reported_grp = -1;
 
     {
       ThreadJoinGuard guard(failed, n_workers);
       for (size_t wi = 0; wi < n_workers; ++wi) {
         guard.threads.emplace_back([&]() {
+          sweep_detail::set_sweep_worker_qos();
           try {
             sweep_detail::SweepWorkerState<W> ws(*net_, *plan_, cfg_, pre_,
                                                  exec_isa_);
@@ -5642,6 +5718,7 @@ class SweepRunner {
               const int active = group_active_lanes(g);
               if (ws.run_group(base, active, result_, &failed, nullptr)) {
                 ran_ok[slot] = 1u;
+                batch_done.fetch_add(1, std::memory_order_relaxed);
               }
             }
           } catch (...) {
@@ -5661,15 +5738,23 @@ class SweepRunner {
         });
       }
 
-      if (check_interrupt_cb) {
+      if (check_interrupt_cb || progress_cb) {
         std::unique_lock<std::mutex> lk(done_mtx);
         while (done_workers < n_workers) {
           done_cv.wait_for(lk, std::chrono::milliseconds(10),
                            [&]() { return done_workers >= n_workers; });
-          if (done_workers >= n_workers) break;
+          const int cur_done =
+              already_done_grp + batch_done.load(std::memory_order_relaxed);
+          const bool workers_finished = (done_workers >= n_workers);
           lk.unlock();
           try {
-            check_interrupt_cb();
+            if (progress_cb && cur_done != last_reported_grp) {
+              last_reported_grp = cur_done;
+              progress_cb(cur_done, total_grp);
+            }
+            if (!workers_finished && check_interrupt_cb) {
+              check_interrupt_cb();
+            }
           } catch (...) {
             failed.store(true, std::memory_order_release);
             {
@@ -5678,17 +5763,20 @@ class SweepRunner {
             }
             break;
           }
+          if (workers_finished) break;
           lk.lock();
         }
       }
       guard.join_all();
     }
 
+    int final_done_grp = already_done_grp;
     for (size_t slot = 0; slot < groups_to_run.size(); ++slot) {
       const size_t g = groups_to_run[slot];
       if (ran_ok[slot] != 0u) {
         completed_groups_[g] = 1u;
         result_.n_completed += group_active_lanes(g);
+        ++final_done_grp;
       } else {
         zero_group_outputs(g);
       }
@@ -5696,6 +5784,9 @@ class SweepRunner {
     done_.store(result_.n_completed == cfg_.n_sweep, std::memory_order_release);
     if (first_err) {
       std::rethrow_exception(first_err);
+    }
+    if (progress_cb && final_done_grp != last_reported_grp) {
+      progress_cb(final_done_grp, total_grp);
     }
 #endif
   }
