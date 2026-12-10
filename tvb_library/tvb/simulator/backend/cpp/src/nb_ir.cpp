@@ -45,6 +45,7 @@
 #include "tvb_adjoint.hpp"
 #include "tvb_features_ad.hpp"
 #include "tvb_optim.hpp"
+#include "nb_bifurcation.hpp"
 
 namespace nb = nanobind;
 
@@ -724,6 +725,7 @@ void bind_ir_module(nb::module_ &parent) {
       .def_ro("derived_size", &ModelInfo::derived_size)
       .def_ro("n_lc_channels", &ModelInfo::n_lc_channels)
       .def_ro("is_handwritten", &ModelInfo::is_handwritten)
+      .def_ro("svar_names", &ModelInfo::svar_names)
       .def_ro("parm_names", &ModelInfo::parm_names)
       .def_ro("signature", &ModelInfo::signature)
       .def_ro("kernel_def_fingerprint", &ModelInfo::kernel_def_fingerprint);
@@ -4894,4 +4896,5 @@ NB_MODULE(_cpp, m) {
            nb::arg("names"), nb::arg("order") = 4);
 
   tvb::ir::bind_ir_module(m);
+  tvb::ir::bind_bifurcation_module(m);
 }

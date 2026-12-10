@@ -20,6 +20,7 @@
 #include "../src/tvb_runner.hpp"
 #include "../src/tvb_sweep.hpp"
 #include "../src/tvb_adjoint.hpp"
+#include "../src/tvb_bifurcation.hpp"
 #include "../src/tvb_features_ad.hpp"
 #include "../src/tvb_optim.hpp"
 
@@ -5380,6 +5381,365 @@ TEST(m7_review_regression_guards) {
     for (double v : res.grad_codim3_arcs[0]) max_g = std::max(max_g, std::fabs(v));
     CHECK(max_g > 1e-6);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Bifurcation Engine, Eigensolver, AUTO2000 Hardening & Leak-Free Recovery
+// ---------------------------------------------------------------------------
+
+TEST(bifurcation_compute_real_eigenvalues_edge_cases) {
+  using tvb::ir::bifurcation::compute_real_eigenvalues;
+  std::vector<double> wr, wi;
+
+  // 0x0 matrix
+  CHECK(compute_real_eigenvalues(0, nullptr, wr, wi));
+  CHECK(wr.empty() && wi.empty());
+
+  // 1x1 matrix
+  const double a1[1] = {-3.25};
+  CHECK(compute_real_eigenvalues(1, a1, wr, wi));
+  CHECK(wr.size() == 1u && wi.size() == 1u);
+  CHECK_NEAR(wr[0], -3.25, 1e-14);
+  CHECK_NEAR(wi[0], 0.0, 1e-14);
+
+  // 2x2 complex conjugate pair
+  const double a2c[4] = {-0.5, -2.0, 2.0, -0.5};
+  CHECK(compute_real_eigenvalues(2, a2c, wr, wi));
+  CHECK(wr.size() == 2u);
+  CHECK_NEAR(wr[0], -0.5, 1e-13);
+  CHECK_NEAR(wr[1], -0.5, 1e-13);
+  CHECK_NEAR(wi[0], 2.0, 1e-13);
+  CHECK_NEAR(wi[1], -2.0, 1e-13);
+
+  // 2x2 extreme scale (1e200) must not overflow discriminant
+  const double a2big[4] = {1e200, -2e200, 2e200, 1e200};
+  CHECK(compute_real_eigenvalues(2, a2big, wr, wi));
+  CHECK_NEAR(wr[0] / 1e200, 1.0, 1e-12);
+  CHECK_NEAR(std::fabs(wi[0]) / 1e200, 2.0, 1e-12);
+
+  // 3x3 defective / repeated eigenvalue Jordan block (lambda = 4, 4, 4)
+  const double a3rep[9] = {
+      4.0, 1.0, 0.0,
+      0.0, 4.0, 1.0,
+      0.0, 0.0, 4.0,
+  };
+  CHECK(compute_real_eigenvalues(3, a3rep, wr, wi));
+  CHECK(wr.size() == 3u);
+  for (size_t i = 0; i < 3u; ++i) {
+    CHECK_NEAR(wr[i], 4.0, 1e-5);
+    CHECK_NEAR(wi[i], 0.0, 1e-5);
+  }
+
+  // 3x3 extreme scale & severe off-diagonal imbalance (Osborne overflow guard)
+  const double a3ext[9] = {
+      1.0e200, 1.0e250, 0.0,
+      1.0e150, 2.0e200, 1.0e250,
+      0.0,     0.0,     3.0e200,
+  };
+  CHECK(compute_real_eigenvalues(3, a3ext, wr, wi));
+  CHECK(wr.size() == 3u);
+  for (size_t i = 0; i < 3u; ++i) {
+    CHECK(std::isfinite(wr[i]) && std::isfinite(wi[i]));
+  }
+
+  // 3x3 extreme off-diagonal ratio (1e-300 vs 1e300) must not infinite-loop or Inf
+  const double a3bal[9] = {
+      2.0,    1.0e290, 0.0,
+      1.0e-290, 3.0,   0.0,
+      0.0,    0.0,    -5.0,
+  };
+  CHECK(compute_real_eigenvalues(3, a3bal, wr, wi));
+  for (size_t i = 0; i < 3u; ++i) {
+    CHECK(std::isfinite(wr[i]) && std::isfinite(wi[i]));
+  }
+
+  // Non-finite input must return false
+  const double a_nan[4] = {1.0, std::numeric_limits<double>::quiet_NaN(), 0.0, 2.0};
+  CHECK(!compute_real_eigenvalues(2, a_nan, wr, wi));
+}
+
+TEST(bifurcation_eval_jac_and_find_equilibria) {
+  const ModelInfo *mi_sh = ModelRegistry::instance().find_by_name("SupHopf");
+  CHECK(mi_sh != nullptr);
+  if (mi_sh) {
+    ad::NodeEvalContext ctx = ad::NodeEvalContext::from_model_info(*mi_sh);
+    ctx.base_params = {-0.5, 1.2};  // a, omega
+    const double u[2] = {0.3, -0.4};
+    const int act[2] = {0, 1};
+    double f[2] = {}, dfdu[4] = {}, dfdp[4] = {};
+    ad::eval_single_node_jac(ctx, u, nullptr, act, 2, f, dfdu, dfdp);
+    const double r2 = u[0] * u[0] + u[1] * u[1];
+    CHECK_NEAR(f[0], (-0.5 - r2) * u[0] - 1.2 * u[1], 1e-13);
+    CHECK_NEAR(f[1], (-0.5 - r2) * u[1] + 1.2 * u[0], 1e-13);
+    CHECK_NEAR(dfdu[0], -0.5 - 3.0 * u[0] * u[0] - u[1] * u[1], 1e-13);
+    CHECK_NEAR(dfdu[1], -2.0 * u[0] * u[1] - 1.2, 1e-13);
+    CHECK_NEAR(dfdp[0], u[0], 1e-13);   // df0 / da
+    CHECK_NEAR(dfdp[1], -u[1], 1e-13);  // df0 / domega
+  }
+
+  // ReducedSetFitzHughNagumo cached quantile grid consistency (repeated evals)
+  const ModelInfo *mi_rs =
+      ModelRegistry::instance().find_by_name("ReducedSetFitzHughNagumo");
+  CHECK(mi_rs != nullptr);
+  if (mi_rs) {
+    ad::NodeEvalContext ctx = ad::NodeEvalContext::from_model_info(*mi_rs);
+    ctx.base_params = {3.0, 0.45, 0.9, 0.5, 0.1, 0.15, 0.35, 0.0};
+    ctx.nu = 60;
+    ctx.nv = 60;
+    std::vector<double> u(static_cast<size_t>(ctx.ndim()), 0.1);
+    std::vector<double> f1(static_cast<size_t>(ctx.ndim()), 0.0);
+    std::vector<double> f2(static_cast<size_t>(ctx.ndim()), 0.0);
+    std::vector<double> J(static_cast<size_t>(ctx.ndim() * ctx.ndim()), 0.0);
+    std::vector<double> dfdp(static_cast<size_t>(ctx.ndim()), 0.0);
+    const int act_sigma[1] = {6};
+    ad::eval_single_node_jac(ctx, u.data(), nullptr, act_sigma, 1, f1.data(),
+                             J.data(), dfdp.data());
+    ad::eval_single_node_jac(ctx, u.data(), nullptr, act_sigma, 1, f2.data(),
+                             J.data(), dfdp.data());
+    for (size_t i = 0; i < f1.size(); ++i) {
+      CHECK(std::isfinite(f1[i]));
+      CHECK_NEAR(f1[i], f2[i], 1e-15);
+    }
+  }
+
+  // MPR 3 equilibria at eta=-5, J=15
+  const ModelInfo *mi_mpr =
+      ModelRegistry::instance().find_by_name("MontbrioPazoRoxin");
+  CHECK(mi_mpr != nullptr);
+  if (mi_mpr) {
+    ad::NodeEvalContext ctx = ad::NodeEvalContext::from_model_info(*mi_mpr);
+    ctx.base_params = {1.0, 1.0, -5.0, 15.0, 0.0, 1.0, 0.0};
+    bifurcation::FindEquilibriaOptions opts;
+    opts.bounds = {{0.0, 5.0}, {-5.0, 2.0}};
+    opts.n_starts = 64;
+    const auto eqs = bifurcation::find_equilibria_node(ctx, opts);
+    CHECK(eqs.size() == 3u);
+    int n_saddle = 0, n_stable = 0;
+    for (const auto &ep : eqs) {
+      CHECK(ep.residual_norm < 1e-9);
+      if (ep.stability == "saddle") ++n_saddle;
+      if (ep.stable) ++n_stable;
+    }
+    CHECK(n_saddle == 1);
+    CHECK(n_stable == 2);
+  }
+}
+
+TEST(bifurcation_auto2000_node_and_validation_and_reentrancy_and_traps) {
+  using namespace tvb::ir::bifurcation;
+
+  const ModelInfo *mi_sh = ModelRegistry::instance().find_by_name("SupHopf");
+  CHECK(mi_sh != nullptr);
+  if (!mi_sh) return;
+
+  ad::NodeEvalContext ctx = ad::NodeEvalContext::from_model_info(*mi_sh);
+  ctx.base_params = {-0.5, 1.0};
+
+  // 1. Valid SupHopf 1D EP -> HB -> LC
+  ContinuationConfig cfg;
+  cfg.ips = 1;
+  cfg.irs = 0;
+  cfg.ilp = 1;
+  cfg.isw = 1;
+  cfg.isp = 2;
+  cfg.nmx = 100;
+  cfg.npr = 100;
+  cfg.ds = 0.05;
+  cfg.dsmin = 1e-4;
+  cfg.dsmax = 0.1;
+  cfg.rl0 = -1.0;
+  cfg.rl1 = 1.0;
+  cfg.use_analytic_jac = true;
+  cfg.active_param_indices = {0};
+  cfg.u0 = {0.0, 0.0};
+
+  const ContinuationResult ep = run_auto2000_node(ctx, cfg);
+  CHECK(ep.error.empty());
+  const SpecialPointData *hb = nullptr;
+  for (const auto &sp : ep.special_points) {
+    if (sp.ty == "HB") {
+      hb = &sp;
+      break;
+    }
+  }
+  CHECK(hb != nullptr);
+  if (hb) {
+    CHECK_NEAR(hb->par1, 0.0, 1e-5);
+    ContinuationConfig lc_cfg = cfg;
+    lc_cfg.ips = 2;
+    lc_cfg.irs = hb->lab;
+    lc_cfg.isw = -1;
+    lc_cfg.ntst = 20;
+    lc_cfg.ncol = 4;
+    lc_cfg.nmx = 60;
+    lc_cfg.npr = 60;
+    lc_cfg.rl0 = -0.5;
+    lc_cfg.rl1 = 1.2;
+    lc_cfg.has_restart_sp = true;
+    lc_cfg.restart_sp = *hb;
+    const ContinuationResult lc = run_auto2000_node(ctx, lc_cfg);
+    CHECK(lc.error.empty());
+    CHECK(lc.points.size() >= 10u);
+    if (!lc.points.empty()) {
+      CHECK_NEAR(lc.points.back().period, 2.0 * 3.14159265358979323846, 1e-4);
+    }
+  }
+
+  // 2. Upfront ContinuationConfig & restart_sp validation rejections
+  {
+    auto bad = cfg;
+    bad.nmx = 0;
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+  }
+  {
+    auto bad = cfg;
+    bad.npr = -1;
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+  }
+  {
+    auto bad = cfg;
+    bad.ntst = 0;
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+  }
+  {
+    auto bad = cfg;
+    bad.ncol = 1;
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+    bad.ncol = 8;
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+  }
+  {
+    auto bad = cfg;
+    bad.itmx = 0;
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+  }
+  {
+    auto bad = cfg;
+    bad.itnw = 0;
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+  }
+  {
+    auto bad = cfg;
+    bad.icp = {-1};
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+    bad.icp = {NPARX};
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+    bad.icp = {5};  // exceeds active_param_indices.size() == 1
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+  }
+  {
+    auto bad = cfg;
+    bad.iuz = {0, 1};
+    bad.vuz = {0.5};
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+    bad.iuz = {NPARX};
+    bad.vuz = {0.5};
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+    bad.iuz = {-NPARX};
+    bad.vuz = {0.5};
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+  }
+  {
+    auto bad = cfg;
+    bad.has_restart_sp = true;
+    bad.restart_sp.has_mesh = true;
+    bad.restart_sp.ntst = 5;
+    bad.restart_sp.ncol = 1;  // invalid ncol < 2
+    bad.restart_sp.nar = 3;
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+
+    bad.restart_sp.ncol = 4;
+    bad.restart_sp.ntpl = 10;  // mismatch with 5*4+1 = 21
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+
+    bad.restart_sp.ntpl = 21;
+    bad.restart_sp.ups.assign(5u, 0.0);  // wrong buffer length
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+
+    bad.restart_sp.ups.assign(21u * 2u, 0.0);
+    bad.restart_sp.icp = {NPARX + 3};  // out of range
+    CHECK_THROWS(run_auto2000_node(ctx, bad), std::invalid_argument);
+  }
+
+  // 3. Re-entrancy rejection (must not deadlock on native std::mutex)
+  {
+    ContinuationConfig rcfg;
+    rcfg.ips = 1;
+    rcfg.irs = 0;
+    rcfg.nmx = 20;
+    rcfg.npr = 20;
+    rcfg.ds = 0.05;
+    rcfg.u0 = {0.0, 0.0};
+    rcfg.par0 = {-0.5};
+
+    bool saw_reentry_throw = false;
+    auto reentrant_fn = [&](int /*n*/, const double * /*u*/,
+                            const double * /*par*/, double * /*f*/) {
+      try {
+        (void)run_auto2000_node(ctx, cfg);
+      } catch (const std::runtime_error &e) {
+        if (std::string(e.what()).find("not re-entrant") != std::string::npos) {
+          saw_reentry_throw = true;
+        }
+        throw;
+      }
+    };
+    const ContinuationResult rres = run_auto2000_custom(2, reentrant_fn, rcfg);
+    CHECK(saw_reentry_throw);
+    CHECK(!rres.error.empty());
+    CHECK(rres.error.find("not re-entrant") != std::string::npos);
+  }
+
+  // 4. Repeated trapped aborts (irs=999 & callback exceptions): verify
+  //    exact exception type preservation, clean recovery, and 0 LSan leaks!
+  for (int iter = 0; iter < 5; ++iter) {
+    // (a) Missing restart label trap
+    ContinuationConfig bad_irs = cfg;
+    bad_irs.irs = 999;
+    bad_irs.has_restart_sp = false;
+    const ContinuationResult r_irs = run_auto2000_node(ctx, bad_irs);
+    CHECK(!r_irs.error.empty());
+
+    // (b) Callback throwing std::domain_error deep inside AUTO2000
+    int calls = 0;
+    auto throwing_fn = [&](int /*n*/, const double *u, const double *par,
+                           double *f) {
+      ++calls;
+      if (calls >= 3) {
+        throw std::domain_error("deliberate callback domain_error");
+      }
+      const double a = par[0];
+      const double r2 = u[0] * u[0] + u[1] * u[1];
+      f[0] = (a - r2) * u[0] - u[1];
+      f[1] = (a - r2) * u[1] + u[0];
+    };
+    ContinuationConfig ccfg;
+    ccfg.ips = 1;
+    ccfg.irs = 0;
+    ccfg.nmx = 50;
+    ccfg.npr = 50;
+    ccfg.ds = 0.05;
+    ccfg.u0 = {0.0, 0.0};
+    ccfg.par0 = {-0.5};
+    const ContinuationResult r_exc = run_auto2000_custom(2, throwing_fn, ccfg);
+    CHECK(!r_exc.error.empty());
+    CHECK(static_cast<bool>(r_exc.captured_exc));
+    bool caught_domain = false;
+    if (r_exc.captured_exc) {
+      try {
+        std::rethrow_exception(r_exc.captured_exc);
+      } catch (const std::domain_error &) {
+        caught_domain = true;
+      } catch (...) {
+      }
+    }
+    CHECK(caught_domain);
+  }
+
+  // Final post-abort valid continuation must succeed cleanly
+  const ContinuationResult ep_after = run_auto2000_node(ctx, cfg);
+  CHECK(ep_after.error.empty());
+  CHECK(ep_after.points.size() >= 10u);
 }
 
 }  // namespace

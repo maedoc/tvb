@@ -157,6 +157,8 @@ examples.
 .. _Forward-Mode Model Jacobians and Optional JAX Bridge: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_model_jacobians_and_jax_bridge.ipynb
 .. _Multi-Start Global Basin Search from SIMD Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_sweep_warmstart_multistart.ipynb
 .. _Classic Simulator Evoked Stimulus and Excitability Gradient Fit: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_classic_evoked_and_heterogeneity.ipynb
+.. _Phase-Plane Analysis of Classic Neural Mass Models: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/phase_plane_classic_models.ipynb
+.. _Phase-Plane and Bifurcation Analysis of the Montbrio-Pazo-Roxin Model: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/bifurcation_montbrio_pazo_roxin.ipynb
 
 
 .. figure:: figures/analyze_region_corrcoef.png
@@ -544,6 +546,25 @@ Parameter Fitting and Autodiff
       :target: `Classic Simulator Evoked Stimulus and Excitability Gradient Fit`_
 
       `Classic Simulator Evoked Stimulus and Excitability Gradient Fit`_
+
+
+Phase-Plane and Bifurcation Analysis
+------------------------------------
+
+.. figure:: figures/phase_plane_classic_models.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Phase-Plane Analysis of Classic Neural Mass Models`_
+
+      `Phase-Plane Analysis of Classic Neural Mass Models`_
+
+
+.. figure:: figures/bifurcation_montbrio_pazo_roxin.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Phase-Plane and Bifurcation Analysis of the Montbrio-Pazo-Roxin Model`_
+
+      `Phase-Plane and Bifurcation Analysis of the Montbrio-Pazo-Roxin Model`_
 
 
 
