@@ -137,3 +137,25 @@ class RefSurface(RefBase):
 
 class ReferenceBackend(BaseBackend, RefSurface):
     "Base reference backend, implemented in readable NumPy."
+
+    def emit(self, sim, initial_conditions=None, **kwargs):
+        """Emit a standalone, readable pure-NumPy float64 script for ``sim``."""
+        from .numpy_ref import emit
+        return emit(sim, initial_conditions=initial_conditions, **kwargs)
+
+    def write(self, sim, path="", initial_conditions=None, **kwargs):
+        """Emit and save a standalone pure-NumPy script (defaulting to cwd)."""
+        from .numpy_ref import write
+        return write(sim, path=path, initial_conditions=initial_conditions, **kwargs)
+
+    save_script = write
+
+    def run(self, sim, initial_conditions=None, **kwargs):
+        """Emit and execute the standalone pure-NumPy reference for ``sim``."""
+        from .numpy_ref import run
+        return run(sim, initial_conditions=initial_conditions, **kwargs)
+
+    def compare_cpp(self, sim, initial_conditions=None, **kwargs):
+        """Compare C++ backend outputs against the standalone pure-NumPy reference."""
+        from .numpy_ref import compare_cpp
+        return compare_cpp(sim, initial_conditions=initial_conditions, **kwargs)

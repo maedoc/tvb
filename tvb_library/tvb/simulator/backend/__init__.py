@@ -26,3 +26,13 @@
 
 from .base import BaseBackend
 from .ref import ReferenceBackend
+from .numpy_ref import (
+    GeneratedScript,
+    MonitorComparison,
+    NumpyRefBackend,
+    ParityReport,
+    compare_cpp,
+    emit,
+    run,
+    write,
+)
