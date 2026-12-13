@@ -1207,5 +1207,90 @@ void render_cohort_forest_plot(RgbCanvas& out, const std::string& param_name,
   out.draw_text_5x7(8, out.height - 10, bbuf, pal.text_dim);
 }
 
+void render_plot2d_scene(RgbCanvas& out, const tvb::workbench::Plot2DScene& scene,
+                         const TuiPalette& pal) {
+  if (out.width < 32 || out.height < 32) out.resize(480, 300);
+  out.clear(pal.bg_child);
+  out.draw_rect(0, 0, out.width, out.height, pal.border);
+  out.draw_text_5x7(8, 6, scene.title.empty() ? "WORKBENCH 2D SCENE" : scene.title, pal.accent);
+
+  const double xmin = std::isfinite(scene.x_min) ? scene.x_min : -1.0;
+  const double xmax = (std::isfinite(scene.x_max) && scene.x_max > xmin) ? scene.x_max : (xmin + 1.0);
+  const double ymin = std::isfinite(scene.y_min) ? scene.y_min : -1.0;
+  const double ymax = (std::isfinite(scene.y_max) && scene.y_max > ymin) ? scene.y_max : (ymin + 1.0);
+
+  int pad_l = 0, pad_r = 0, pad_t = 0, pad_b = 0, pw = 4, ph = 4;
+  compute_adaptive_plot_box(out.width, out.height, 44, 14, 24, 22,
+                            pad_l, pad_r, pad_t, pad_b, pw, ph);
+  out.draw_rect(pad_l, pad_t, pw, ph, pal.border);
+
+  auto mx = [&](double x) {
+    const double u = std::clamp((x - xmin) / (xmax - xmin), -4.0, 5.0);
+    return pad_l + static_cast<int>(u * (pw - 1));
+  };
+  auto my = [&](double y) {
+    const double u = std::clamp((y - ymin) / (ymax - ymin), -4.0, 5.0);
+    return pad_t + ph - 1 - static_cast<int>(u * (ph - 1));
+  };
+  auto u32_rgb = [](uint32_t c) -> Rgb {
+    return {static_cast<uint8_t>((c >> 24) & 0xFFu),
+            static_cast<uint8_t>((c >> 16) & 0xFFu),
+            static_cast<uint8_t>((c >> 8) & 0xFFu)};
+  };
+
+  // Subtle zero axes
+  if (xmin < 0.0 && xmax > 0.0) out.draw_line(mx(0.0), pad_t, mx(0.0), pad_t + ph - 1, pal.border);
+  if (ymin < 0.0 && ymax > 0.0) out.draw_line(pad_l, my(0.0), pad_l + pw - 1, my(0.0), pal.border);
+
+  // 1. Vector arrows
+  const double sx = 0.03 * (xmax - xmin);
+  const double sy = 0.03 * (ymax - ymin);
+  for (const auto& a : scene.arrows) {
+    if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(a.dx) || !std::isfinite(a.dy)) continue;
+    const int x0 = mx(a.x), y0 = my(a.y);
+    const int x1 = mx(a.x + a.dx * sx), y1 = my(a.y + a.dy * sy);
+    out.draw_line(x0, y0, x1, y1, pal.text_dim);
+    out.set_pixel(x1, y1, pal.text);
+  }
+
+  // 2. Polylines
+  for (const auto& pl : scene.polylines) {
+    if (pl.xs.size() < 2u || pl.xs.size() != pl.ys.size()) continue;
+    const Rgb col = u32_rgb(pl.color_rgba);
+    for (size_t i = 0; i + 1 < pl.xs.size(); ++i) {
+      if (pl.dashed && (i % 2 == 1)) continue;
+      if (!std::isfinite(pl.xs[i]) || !std::isfinite(pl.ys[i]) ||
+          !std::isfinite(pl.xs[i + 1]) || !std::isfinite(pl.ys[i + 1])) {
+        continue;
+      }
+      out.draw_line(mx(pl.xs[i]), my(pl.ys[i]), mx(pl.xs[i + 1]), my(pl.ys[i + 1]), col);
+    }
+  }
+
+  // 3. Markers (equilibria / special bifurcation points)
+  for (const auto& m : scene.markers) {
+    if (!std::isfinite(m.x) || !std::isfinite(m.y)) continue;
+    const int cx = mx(m.x), cy = my(m.y);
+    const Rgb col = u32_rgb(m.color_rgba);
+    if (m.shape == "cross") {
+      out.draw_line(cx - 4, cy - 4, cx + 4, cy + 4, col);
+      out.draw_line(cx - 4, cy + 4, cx + 4, cy - 4, col);
+    } else if (m.shape == "circle_open") {
+      out.draw_rect(cx - 3, cy - 3, 7, 7, col);
+    } else {
+      out.draw_circle_filled(cx, cy, 3, col);
+    }
+    if (!m.label.empty()) {
+      out.draw_text_5x7(cx + 5, cy - 4, m.label.substr(0, 6), col);
+    }
+  }
+
+  char bbuf[96];
+  std::snprintf(bbuf, sizeof(bbuf), "%s:[%.2G..%.2G] %s:[%.2G..%.2G] MK:%zu",
+                scene.x_label.c_str(), xmin, xmax,
+                scene.y_label.c_str(), ymin, ymax, scene.markers.size());
+  out.draw_text_5x7(pad_l, out.height - 11, bbuf, pal.text_dim);
+}
+
 }  // namespace tui
 }  // namespace tvb_gui

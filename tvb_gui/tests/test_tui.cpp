@@ -289,6 +289,15 @@ void test_tui_hardening_regressions() {
     const double hm[4] = {qnan, pinf, -pinf, 1.0};
     tvb_gui::tui::render_heatmap_plot(c, hm, 2, 2, "NAN", tvb_gui::tui::ColorMap::Diverging, pal);
     CHECK(c.content_hash() != 0ULL);
+
+    // Generic Plot2DScene TUI rasterizer smoke test (via tvb::workbench)
+    auto pp_res = tvb::workbench::default_workbench().invoke_tool(
+        "dyn.phase_plane_2d", {{"model", "SupHopf"}, {"params", {{"a", 0.25}}}});
+    CHECK(pp_res.ok && !pp_res.scenes.empty());
+    tvb_gui::tui::RgbCanvas wb_c;
+    wb_c.resize(240, 160);
+    tvb_gui::tui::render_plot2d_scene(wb_c, pp_res.scenes[0], pal);
+    CHECK(wb_c.content_hash() != 0ULL);
   }
 
   // 2. Kitty uppercase delete sequences (d=A / d=I) & !emit_to_stdout does not poison cache

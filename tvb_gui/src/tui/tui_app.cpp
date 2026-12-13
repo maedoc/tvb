@@ -1431,6 +1431,38 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
     if (ev == Event::Character('[')) { analysis_slice_idx_ = std::max(0, analysis_slice_idx_ - 1); return true; }
     if (ev == Event::Character(']')) { ++analysis_slice_idx_; return true; }
   } else if (active_ws_ == 5) {
+    if (ev == Event::Character('b')) {
+      wb_view_active_ = !wb_view_active_;
+      if (wb_view_active_ && wb_last_result_.scenes.empty()) {
+        const auto wfs = tvb::workbench::default_workbench().list_workflows();
+        if (!wfs.empty()) {
+          wb_workflow_idx_ = std::clamp(wb_workflow_idx_, 0, static_cast<int>(wfs.size() - 1));
+          wb_last_result_ = tvb::workbench::default_workbench().run_workflow(wfs[wb_workflow_idx_].id);
+          wb_scene_idx_ = 0;
+          last_toast_ = wb_last_result_.ok ? wb_last_result_.summary : wb_last_result_.error;
+        }
+      }
+      return true;
+    }
+    if (wb_view_active_) {
+      const auto wfs = tvb::workbench::default_workbench().list_workflows();
+      if (ev == Event::Character('n') && !wfs.empty()) {
+        wb_workflow_idx_ = (wb_workflow_idx_ + 1) % static_cast<int>(wfs.size());
+        wb_last_result_ = tvb::workbench::default_workbench().run_workflow(wfs[wb_workflow_idx_].id);
+        wb_scene_idx_ = 0;
+        last_toast_ = wb_last_result_.ok ? wb_last_result_.summary : wb_last_result_.error;
+        return true;
+      }
+      if (ev == Event::Character('[') && !wb_last_result_.scenes.empty()) {
+        wb_scene_idx_ = (wb_scene_idx_ + static_cast<int>(wb_last_result_.scenes.size()) - 1) %
+                        static_cast<int>(wb_last_result_.scenes.size());
+        return true;
+      }
+      if (ev == Event::Character(']') && !wb_last_result_.scenes.empty()) {
+        wb_scene_idx_ = (wb_scene_idx_ + 1) % static_cast<int>(wb_last_result_.scenes.size());
+        return true;
+      }
+    }
     if (ev == Event::Character('v')) { brain_cam_.mode = (brain_cam_.mode + 1) % 4; return true; }
     if (ev == Event::Character('a')) { brain_cam_.yaw_deg -= 10.0f; return true; }
     if (ev == Event::Character('d')) { brain_cam_.yaw_deg += 10.0f; return true; }
@@ -1983,10 +2015,47 @@ Element TuiApp::render_workspace_analyze(const TuiPalette& pal, bool emit_kitty)
 }
 
 Element TuiApp::render_workspace_viz(const TuiPalette& pal, bool emit_kitty) {
+  if (wb_view_active_) {
+    Elements body;
+    const auto wfs = tvb::workbench::default_workbench().list_workflows();
+    const std::string wf_title =
+        (!wfs.empty() && wb_workflow_idx_ >= 0 && wb_workflow_idx_ < static_cast<int>(wfs.size()))
+            ? wfs[wb_workflow_idx_].title
+            : "None";
+    body.push_back(text("WORKBENCH[b:3D | n:Next Workflow | [/]:Scene] :: " + wf_title) |
+                   bold | color(fg_c(pal.accent)));
+    body.push_back(text(wb_last_result_.ok ? wb_last_result_.summary : wb_last_result_.error) |
+                   color(fg_c(pal.secondary)));
+    body.push_back(separator());
+
+    primary_canvas_.resize(480, 300);
+    if (!wb_last_result_.scenes.empty()) {
+      wb_scene_idx_ = std::clamp(wb_scene_idx_, 0, static_cast<int>(wb_last_result_.scenes.size() - 1));
+      const auto& sc = wb_last_result_.scenes[wb_scene_idx_];
+      render_plot2d_scene(primary_canvas_, sc, pal);
+      body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
+      if (!sc.markers.empty()) {
+        Elements mrows;
+        for (size_t i = 0; i < std::min<size_t>(sc.markers.size(), 5u); ++i) {
+          mrows.push_back(text("  * " + sc.markers[i].label + ": " + sc.markers[i].detail) |
+                          color(fg_c(pal.text)));
+        }
+        body.push_back(separator());
+        body.push_back(vbox(std::move(mrows)));
+      }
+    } else {
+      primary_canvas_.clear(pal.bg_child);
+      primary_canvas_.draw_text_5x7(16, 130, "PRESS [N] TO RUN A COMPOSABLE WORKBENCH WORKFLOW", pal.accent);
+      body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
+    }
+    return window(text(" F6: WORKBENCH DYNAMICS & FITTING (tvb::workbench) ") | color(fg_c(pal.accent)),
+                  vbox(std::move(body))) | flex;
+  }
+
   const char* modes[4] = {"SURFACE", "CONNECTOME", "SENSORS", "TRACTS"};
   Elements body;
   body.push_back(text(std::string("3D[v]: ") + modes[((brain_cam_.mode % 4) + 4) % 4] +
-                      " | Orbit:[WASD] Zoom:[Q/E] Presets:[1-4] Hemi:[h] Wire:[W] Play:[Space] Ch:[[/]] Split:[Tab]") |
+                      " | [b]:Bifurcation/Fit | Orbit:[WASD] Zoom:[Q/E] Presets:[1-4] Split:[Tab]") |
                  color(fg_c(pal.secondary)));
   body.push_back(separator());
 

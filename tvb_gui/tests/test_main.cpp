@@ -19,6 +19,7 @@
 #include "../src/io/data_downloader.hpp"
 #include "../src/io/importers.hpp"
 #include "../src/viz/plots_2d.hpp"
+#include "../src/workbench/workbench_session.hpp"
 #include "src/tvb_infer.hpp"
 #include "src/tvb_mc_sampler.hpp"
 #include "src/tvb_model_registry.hpp"
@@ -1564,6 +1565,107 @@ TVB_TEST(hardening_security_bounds_analyzers_and_project_jobs) {
     jm.wait();
     CHECK(!jm.has_jobs_for_project(p2->id));
   }
+}
+
+TVB_TEST(workbench_dynamics_mpr_and_suphopf) {
+  auto& wb = tvb::workbench::default_workbench();
+  CHECK(wb.list_tools().size() >= 5u);
+  CHECK(wb.list_workflows().size() >= 3u);
+
+  // 1. Montbrio-Pazo-Roxin PRX 2015 full workflow: phase portrait -> 1D S-curve -> 2D Fold/Cusp
+  auto mpr = wb.run_workflow("workflow.mpr_bifurcation_map");
+  if (!mpr.ok) std::cerr << "  mpr workflow err: " << mpr.error << "\n";
+  CHECK(mpr.ok);
+  CHECK(mpr.step_results.size() == 3u);
+  CHECK(mpr.scenes.size() == 3u);
+
+  // Step 0: Phase portrait at (eta=-5, J=15) must recover all 3 equilibria + nullclines + separatrices
+  const auto& pp = mpr.step_results[0];
+  CHECK(pp.payload["n_equilibria"].get<int>() == 3);
+  CHECK(!pp.scenes[0].arrows.empty());
+  CHECK(pp.scenes[0].polylines.size() >= 4u);  // nullclines + saddle separatrices
+  bool saw_saddle = false, saw_stable = false;
+  for (const auto& eq : pp.payload["equilibria"]) {
+    if (eq["stability"] == "saddle") saw_saddle = true;
+    if (eq["stable"].get<bool>()) saw_stable = true;
+  }
+  CHECK(saw_saddle && saw_stable);
+
+  // Step 1: 1D continuation in eta must find 2 LP folds
+  const auto& c1 = mpr.step_results[1];
+  CHECK(c1.payload["n_lp"].get<int>() >= 2);
+  CHECK(!c1.scenes[0].polylines.empty());
+
+  // Step 2: 2D codim-2 fold curve in (eta, J) must find Cusp (CP)
+  const auto& c2 = mpr.step_results[2];
+  CHECK(c2.payload["n_points"].get<int>() > 20);
+  bool saw_cp = false;
+  for (const auto& sp : c2.payload["codim2_points"]) {
+    if (sp["type"] == "CP") saw_cp = true;
+  }
+  CHECK(saw_cp);
+
+  // 2. SupHopf portrait + supercritical Hopf limit-cycle continuation
+  auto hopf = wb.run_workflow("workflow.hopf_portrait_and_lc");
+  if (!hopf.ok) std::cerr << "  hopf workflow err: " << hopf.error << "\n";
+  CHECK(hopf.ok);
+  CHECK(hopf.step_results.size() == 2u);
+  const auto& h1d = hopf.step_results[1];
+  CHECK(h1d.payload["n_hb"].get<int>() >= 1);
+  CHECK(h1d.payload["n_lc_branches"].get<int>() >= 1);
+  bool saw_super_hb = false;
+  for (const auto& sp : h1d.payload["special_points"]) {
+    if (sp["type"] == "HB" && sp.contains("l1") && sp["l1"].get<double>() < 0.0) {
+      saw_super_hb = true;
+      CHECK_NEAR(sp["par1"].get<double>(), 0.0, 1e-2);
+    }
+  }
+  CHECK(saw_super_hb);
+
+  // 3. JSON string bridge (used by iOS Swift/ObjC++ surface)
+  const std::string tools_json = wb.list_tools_json("dynamics");
+  CHECK(tools_json.find("dyn.continue_1d") != std::string::npos);
+  const std::string res_json = wb.invoke_tool_json("dyn.phase_plane_2d", R"({"model":"SupHopf","params":{"a":0.2}})");
+  auto parsed = nlohmann::json::parse(res_json);
+  CHECK(parsed["ok"].get<bool>());
+  CHECK(!parsed["scenes"].empty());
+}
+
+TVB_TEST(workbench_fit_adjoint_and_sweep_bridge) {
+  auto& wb = tvb::workbench::default_workbench();
+
+  // 1. Composed workflow: coarse SIMD sweep -> score_targets_on_sweep -> reverse-mode adjoint polish
+  auto wf = wb.run_workflow("workflow.sweep_to_adjoint_fit");
+  if (!wf.ok) {
+    std::cerr << "  fit workflow err: " << wf.error << "\n";
+    CHECK(wf.ok);
+    return;
+  }
+  CHECK(wf.ok);
+  CHECK(wf.step_results.size() == 2u);
+  const auto& sw = wf.step_results[0];
+  const auto& fit = wf.step_results[1];
+  CHECK(sw.ok && fit.ok);
+  const double init_loss = fit.payload["initial_loss"].get<double>();
+  const double final_loss = fit.payload["final_loss"].get<double>();
+  CHECK(final_loss < init_loss);
+  const double fitted_I = fit.payload["fitted_params"]["model.I"].get<double>();
+  CHECK_NEAR(fitted_I, 0.35, 0.12);
+
+  // 2. Differentiable feature target (var) + coupling_scale recovery
+  auto feat_fit = wb.invoke_tool("fit.run_adjoint", {
+      {"model", "Generic2dOscillator"},
+      {"target_kind", "var"},
+      {"n_nodes", 4},
+      {"n_steps", 80},
+      {"n_iters", 20},
+      {"lr", 0.15},
+      {"fit_params", nlohmann::json::array({{{"path", "coupling_scale"}, {"init", 0.6}, {"lo", 0.1}, {"hi", 2.0}}})},
+      {"true_params", {{"coupling_scale", 1.2}}},
+  });
+  if (!feat_fit.ok) std::cerr << "  feat_fit err: " << feat_fit.error << "\n";
+  CHECK(feat_fit.ok);
+  CHECK(feat_fit.payload["final_loss"].get<double>() < feat_fit.payload["initial_loss"].get<double>());
 }
 
 }  // namespace

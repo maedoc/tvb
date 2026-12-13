@@ -4,6 +4,7 @@
 // Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
 
 #include "plots_2d.hpp"
+#include "../workbench/workbench_session.hpp"
 
 #include <imgui.h>
 #include <implot.h>
@@ -943,6 +944,263 @@ void render_nifti_orthogonal_viewer(const char* id, const VolumeMriData& vol,
     ImPlot::EndPlot();
   }
   ImPlot::PopColormap();
+  ImGui::PopID();
+}
+
+// ---------------------------------------------------------------------------
+// Generic Plot2DScene Renderer & Thin Workbench Panel (tvb::workbench)
+// ---------------------------------------------------------------------------
+
+static ImVec4 rgba_u32_to_imvec4(uint32_t rgba) {
+  return ImVec4(((rgba >> 24) & 0xFFu) / 255.0f,
+                ((rgba >> 16) & 0xFFu) / 255.0f,
+                ((rgba >> 8) & 0xFFu) / 255.0f,
+                (rgba & 0xFFu) / 255.0f);
+}
+
+void render_plot2d_scene(const char* id,
+                         const tvb::workbench::Plot2DScene& scene,
+                         float height,
+                         const std::function<void(double, double)>& on_click) {
+  ImGui::PushID(id);
+  const std::string title = scene.title.empty() ? std::string("##scene") : scene.title;
+  if (ImPlot::BeginPlot(title.c_str(), ImVec2(-1, height))) {
+    ImPlot::SetupAxes(scene.x_label.c_str(), scene.y_label.c_str());
+    ImPlot::SetupAxesLimits(scene.x_min, scene.x_max, scene.y_min, scene.y_max, ImPlotCond_Once);
+
+    ImDrawList* dl = ImPlot::GetPlotDrawList();
+
+    // 1. Vector field arrows
+    if (!scene.arrows.empty()) {
+      const auto& pal = ui::active_palette();
+      const ImU32 acol = ImGui::ColorConvertFloat4ToU32(
+          ImVec4(pal.text_dim.x, pal.text_dim.y, pal.text_dim.z, 0.55f));
+      const double scale_x = 0.032 * (scene.x_max - scene.x_min);
+      const double scale_y = 0.032 * (scene.y_max - scene.y_min);
+      for (const auto& a : scene.arrows) {
+        const ImVec2 p0 = ImPlot::PlotToPixels(a.x, a.y);
+        const ImVec2 p1 = ImPlot::PlotToPixels(a.x + a.dx * scale_x, a.y + a.dy * scale_y);
+        dl->AddLine(p0, p1, acol, 1.0f);
+        dl->AddCircleFilled(p1, 1.6f, acol);
+      }
+    }
+
+    // 2. Polylines (solid & dashed)
+    for (size_t i = 0; i < scene.polylines.size(); ++i) {
+      const auto& pl = scene.polylines[i];
+      if (pl.xs.size() < 2u || pl.xs.size() != pl.ys.size()) continue;
+      const ImVec4 col = rgba_u32_to_imvec4(pl.color_rgba);
+      const std::string lbl = pl.label.empty() ? ("##pl_" + std::to_string(i)) : pl.label;
+      if (!pl.dashed) {
+        ImPlot::PlotLine(lbl.c_str(), pl.xs.data(), pl.ys.data(), static_cast<int>(pl.xs.size()),
+                         ImPlotSpec(ImPlotProp_LineColor, col, ImPlotProp_LineWeight, pl.width));
+      } else {
+        // Draw crisp dashed polyline via draw list + dummy legend item when labeled
+        const ImU32 ucol = ImGui::ColorConvertFloat4ToU32(col);
+        for (size_t k = 0; k + 1 < pl.xs.size(); k += 2) {
+          const ImVec2 p0 = ImPlot::PlotToPixels(pl.xs[k], pl.ys[k]);
+          const ImVec2 p1 = ImPlot::PlotToPixels(pl.xs[k + 1], pl.ys[k + 1]);
+          dl->AddLine(p0, p1, ucol, pl.width);
+        }
+        if (!pl.label.empty()) {
+          ImPlot::PlotDummy(pl.label.c_str(),
+                            ImPlotSpec(ImPlotProp_LineColor, col, ImPlotProp_LineWeight, pl.width));
+        }
+      }
+    }
+
+    // 3. Markers (equilibria & bifurcation special points)
+    for (size_t i = 0; i < scene.markers.size(); ++i) {
+      const auto& m = scene.markers[i];
+      const ImVec4 col = rgba_u32_to_imvec4(m.color_rgba);
+      const ImU32 ucol = ImGui::ColorConvertFloat4ToU32(col);
+      const ImVec2 p = ImPlot::PlotToPixels(m.x, m.y);
+      if (m.shape == "circle_open") {
+        dl->AddCircle(p, m.size, ucol, 16, 2.0f);
+      } else if (m.shape == "cross") {
+        const float r = m.size * 0.85f;
+        dl->AddLine(ImVec2(p.x - r, p.y - r), ImVec2(p.x + r, p.y + r), ucol, 2.2f);
+        dl->AddLine(ImVec2(p.x - r, p.y + r), ImVec2(p.x + r, p.y - r), ucol, 2.2f);
+      } else if (m.shape == "diamond") {
+        const float r = m.size;
+        ImVec2 pts[4] = {{p.x, p.y - r}, {p.x + r, p.y}, {p.x, p.y + r}, {p.x - r, p.y}};
+        dl->AddConvexPolyFilled(pts, 4, ucol);
+      } else if (m.shape == "triangle") {
+        const float r = m.size;
+        dl->AddTriangleFilled(ImVec2(p.x, p.y - r), ImVec2(p.x + r, p.y + r), ImVec2(p.x - r, p.y + r), ucol);
+      } else {
+        dl->AddCircleFilled(p, m.size, ucol, 16);
+      }
+      if (!m.label.empty()) {
+        dl->AddText(ImVec2(p.x + m.size + 3.0f, p.y - 7.0f), ucol, m.label.c_str());
+      }
+      if (ImPlot::IsPlotHovered()) {
+        const ImVec2 mp = ImGui::GetMousePos();
+        if (std::hypot(mp.x - p.x, mp.y - p.y) <= m.size + 6.0f && !m.detail.empty()) {
+          ImGui::SetTooltip("%s: %s", m.label.c_str(), m.detail.c_str());
+        }
+      }
+    }
+
+    if (on_click && ImPlot::IsPlotHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+      const ImPlotPoint pt = ImPlot::GetPlotMousePos();
+      on_click(pt.x, pt.y);
+    }
+
+    ImPlot::EndPlot();
+  }
+  ImGui::PopID();
+}
+
+void render_workbench_panel(const char* id, WorkbenchPanelState& st,
+                            const SubnetworkConfig* sync_from_subnet) {
+  ImGui::PushID(id);
+  auto& wb = tvb::workbench::default_workbench();
+
+  if (sync_from_subnet && ImGui::SmallButton("Sync Active Subnet Model")) {
+    st.model_name = sync_from_subnet->model_name;
+    st.initialized = false;
+  }
+  ImGui::SameLine();
+  const char* sub_tabs[4] = {"Phase Plane (AD+Sep)", "1D Bifurcation", "2D Codim-2 Map", "Composed Workflows"};
+  for (int i = 0; i < 4; ++i) {
+    if (i > 0) ImGui::SameLine();
+    if (ImGui::RadioButton(sub_tabs[i], st.sub_tab == i)) {
+      st.sub_tab = i;
+      st.initialized = false;
+    }
+  }
+  ImGui::Separator();
+
+  auto build_active_params = [&]() -> nlohmann::json {
+    nlohmann::json p = nlohmann::json::object();
+    if (sync_from_subnet && sync_from_subnet->model_name == st.model_name) {
+      for (const auto& [k, v] : sync_from_subnet->model_params) p[k] = v;
+    }
+    return p;
+  };
+
+  if (st.sub_tab == 3) {
+    const auto wfs = wb.list_workflows();
+    if (!wfs.empty()) {
+      st.selected_workflow_idx = std::clamp(st.selected_workflow_idx, 0, static_cast<int>(wfs.size() - 1));
+      if (ImGui::BeginCombo("Workflow", wfs[st.selected_workflow_idx].title.c_str())) {
+        for (int i = 0; i < static_cast<int>(wfs.size()); ++i) {
+          if (ImGui::Selectable(wfs[i].title.c_str(), st.selected_workflow_idx == i)) {
+            st.selected_workflow_idx = i;
+          }
+        }
+        ImGui::EndCombo();
+      }
+      ImGui::TextWrapped("%s", wfs[st.selected_workflow_idx].description.c_str());
+      if (ImGui::Button("Run Composed Workflow")) {
+        st.last_workflow = wb.run_workflow(wfs[st.selected_workflow_idx].id);
+        st.selected_scene_idx = 0;
+      }
+      if (!st.last_workflow.workflow_id.empty()) {
+        ImGui::SameLine();
+        ImGui::TextColored(st.last_workflow.ok ? ImVec4(0.2f, 0.9f, 0.4f, 1.0f) : ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
+                           "%s (%.1f ms)",
+                           st.last_workflow.ok ? st.last_workflow.summary.c_str() : st.last_workflow.error.c_str(),
+                           st.last_workflow.elapsed_ms);
+        if (!st.last_workflow.scenes.empty()) {
+          for (int si = 0; si < static_cast<int>(st.last_workflow.scenes.size()); ++si) {
+            if (si > 0) ImGui::SameLine();
+            if (ImGui::SmallButton(st.last_workflow.scenes[si].title.c_str())) st.selected_scene_idx = si;
+          }
+          st.selected_scene_idx = std::clamp(st.selected_scene_idx, 0, static_cast<int>(st.last_workflow.scenes.size() - 1));
+          render_plot2d_scene("wf_scene", st.last_workflow.scenes[st.selected_scene_idx], 380.0f);
+        }
+      }
+    }
+    ImGui::PopID();
+    return;
+  }
+
+  // Model selector shared by sub-tabs 0..2
+  const auto& catalog = builtin_model_catalog();
+  if (ImGui::BeginCombo("Model", st.model_name.c_str())) {
+    for (const auto& m : catalog) {
+      if (ImGui::Selectable(m.name.c_str(), st.model_name == m.name)) {
+        st.model_name = m.name;
+        st.orbit_seeds.clear();
+        if (!m.params.empty()) st.param1 = m.params[0].name;
+        if (m.params.size() > 1) st.param2 = m.params[1].name;
+        st.initialized = false;
+      }
+    }
+    ImGui::EndCombo();
+  }
+
+  bool trigger = !st.initialized;
+  if (st.sub_tab == 0) {
+    ImGui::Checkbox("Separatrices", &st.show_separatrices);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Clear Orbits")) {
+      st.orbit_seeds.clear();
+      trigger = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Recompute")) trigger = true;
+    if (trigger) {
+      nlohmann::json seeds = nlohmann::json::array();
+      for (const auto& s : st.orbit_seeds) seeds.push_back({s.first, s.second});
+      st.last_tool = wb.invoke_tool("dyn.phase_plane_2d", {
+          {"model", st.model_name}, {"params", build_active_params()},
+          {"show_separatrices", st.show_separatrices}, {"orbit_seeds", seeds}});
+      st.initialized = true;
+    }
+  } else if (st.sub_tab == 1) {
+    char pbuf[64];
+    std::snprintf(pbuf, sizeof(pbuf), "%s", st.param1.c_str());
+    if (ImGui::InputText("Param", pbuf, sizeof(pbuf))) st.param1 = pbuf;
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(160);
+    ImGui::DragFloatRange2("Range", &st.p1_min, &st.p1_max, 0.1f, -50.0f, 50.0f);
+    ImGui::SameLine();
+    ImGui::Checkbox("Limit Cycles", &st.continue_lc);
+    ImGui::SameLine();
+    if (ImGui::Button("Continue 1D") || trigger) {
+      st.last_tool = wb.invoke_tool("dyn.continue_1d", {
+          {"model", st.model_name}, {"params", build_active_params()},
+          {"param_name", st.param1}, {"p_min", st.p1_min}, {"p_max", st.p1_max},
+          {"state_var", st.state_var}, {"continue_lc", st.continue_lc}});
+      st.initialized = true;
+    }
+  } else if (st.sub_tab == 2) {
+    char p1b[64], p2b[64];
+    std::snprintf(p1b, sizeof(p1b), "%s", st.param1.c_str());
+    std::snprintf(p2b, sizeof(p2b), "%s", st.param2.c_str());
+    ImGui::SetNextItemWidth(110);
+    if (ImGui::InputText("Param1", p1b, sizeof(p1b))) st.param1 = p1b;
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(110);
+    if (ImGui::InputText("Param2", p2b, sizeof(p2b))) st.param2 = p2b;
+    ImGui::SameLine();
+    if (ImGui::Button("Continue 2D") || trigger) {
+      st.last_tool = wb.invoke_tool("dyn.continue_codim2", {
+          {"model", st.model_name}, {"params", build_active_params()},
+          {"param1", st.param1}, {"param2", st.param2},
+          {"p1_min", st.p1_min}, {"p1_max", st.p1_max},
+          {"p2_min", st.p2_min}, {"p2_max", st.p2_max}});
+      st.initialized = true;
+    }
+  }
+
+  if (st.last_tool.ok && !st.last_tool.scenes.empty()) {
+    ImGui::TextColored(ImVec4(0.35f, 0.9f, 0.65f, 1.0f), "%s (%.1f ms)",
+                       st.last_tool.summary.c_str(), st.last_tool.elapsed_ms);
+    render_plot2d_scene("wb_scene", st.last_tool.scenes[0], 380.0f,
+                        st.sub_tab == 0
+                            ? std::function<void(double, double)>([&](double x, double y) {
+                                st.orbit_seeds.push_back({x, y});
+                                st.initialized = false;
+                              })
+                            : nullptr);
+  } else if (!st.last_tool.error.empty()) {
+    ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Error: %s", st.last_tool.error.c_str());
+  }
+
   ImGui::PopID();
 }
 

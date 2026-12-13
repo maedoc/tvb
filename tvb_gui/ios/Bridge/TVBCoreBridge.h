@@ -422,6 +422,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable TVBPosteriorResultPayload *)loadPosteriorResultForGid:(NSString *)gid;
 - (nullable TVBCalibrationPayload *)loadCalibrationReportForGid:(NSString *)gid;
 
+// Composable Workbench Core (tvb::workbench — shared across GUI / TUI / iOS)
+- (NSString *)listWorkbenchToolsJSON:(nullable NSString *)category;
+- (NSString *)listWorkbenchWorkflowsJSON:(nullable NSString *)category;
+- (NSString *)invokeWorkbenchTool:(NSString *)toolId paramsJSON:(NSString *)paramsJSON;
+- (NSString *)runWorkbenchWorkflow:(NSString *)workflowId overridesJSON:(NSString *)overridesJSON;
+
 @end
 
 NS_ASSUME_NONNULL_END

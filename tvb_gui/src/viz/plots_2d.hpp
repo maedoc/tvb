@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../core/datatypes.hpp"
+#include "../workbench/workbench_types.hpp"
 
 namespace tvb_gui {
 namespace viz {
@@ -145,6 +146,35 @@ struct NiftiSliceState {
 
 void render_nifti_orthogonal_viewer(const char* id, const VolumeMriData& vol,
                                     NiftiSliceState& state);
+
+// Generic frontend-agnostic Plot2DScene ImPlot renderer + thin Workbench panel
+void render_plot2d_scene(const char* id,
+                         const tvb::workbench::Plot2DScene& scene,
+                         float height = 340.0f,
+                         const std::function<void(double, double)>& on_click = nullptr);
+
+struct WorkbenchPanelState {
+  int sub_tab = 0;  // 0=Phase Plane (AD+Sep), 1=1D Bifurcation, 2=2D Codim-2, 3=Workflows
+  std::string model_name = "MontbrioPazoRoxin";
+  std::string param1 = "eta";
+  std::string param2 = "J";
+  float p1_min = -10.0f;
+  float p1_max = 2.0f;
+  float p2_min = 0.0f;
+  float p2_max = 22.0f;
+  int state_var = 0;
+  bool continue_lc = true;
+  bool show_separatrices = true;
+  int selected_workflow_idx = 0;
+  int selected_scene_idx = 0;
+  std::vector<std::pair<double, double>> orbit_seeds;
+  tvb::workbench::ToolResult last_tool;
+  tvb::workbench::WorkflowResult last_workflow;
+  bool initialized = false;
+};
+
+void render_workbench_panel(const char* id, WorkbenchPanelState& state,
+                            const SubnetworkConfig* sync_from_subnet = nullptr);
 
 }  // namespace viz
 }  // namespace tvb_gui
