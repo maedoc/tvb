@@ -297,6 +297,15 @@ set(TVB_GUI_CORE_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/viz/brain_mesh_builder.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/app/job_manager.cpp"
 )
+if(NOT IOS AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+  if(EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp")
+    list(APPEND TVB_GUI_CORE_SOURCES
+      "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp"
+    )
+    set_source_files_properties("${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp"
+      PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+  endif()
+endif()
 if(_tvb_use_multi_isa_x86)
   list(APPEND TVB_GUI_CORE_SOURCES
     "${TVB_CPP_DIR}/tvb_isa_sse42.cpp"
@@ -325,6 +334,10 @@ endif()
 
 if(MSVC)
   target_compile_options(tvb_gui_core PRIVATE /O2 /fp:precise /wd4068)
+  if(EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp" AND NOT IOS AND NOT EMSCRIPTEN)
+    set_source_files_properties("${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp"
+      PROPERTIES COMPILE_OPTIONS "/O2;/GL-")
+  endif()
   if(_tvb_use_multi_isa_x86)
     set_source_files_properties("${TVB_CPP_DIR}/tvb_isa_sse42.cpp"
       PROPERTIES COMPILE_OPTIONS "/O2;/fp:precise;/wd4068;/GL-" OBJECT_DEPENDS "${_tvb_gen_kernels}")
@@ -343,6 +356,10 @@ else()
     endif()
   endif()
   target_compile_options(tvb_gui_core PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O3> -ffp-contract=off -Wno-unknown-pragmas ${_tvb_simd_flag})
+  if(EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp" AND NOT IOS AND NOT EMSCRIPTEN)
+    set_source_files_properties("${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp"
+      PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto")
+  endif()
   if(_tvb_use_multi_isa_x86)
     set_source_files_properties("${TVB_CPP_DIR}/tvb_isa_sse42.cpp"
       PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O3>;-msse4.2;-mno-avx;-mno-fma;-ffp-contract=off;-fno-lto" OBJECT_DEPENDS "${_tvb_gen_kernels}")
