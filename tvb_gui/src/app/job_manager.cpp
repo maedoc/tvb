@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -1201,6 +1203,27 @@ bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id
         }
 
         tvb::ir::SweepRunner runner(net, plan, std::move(cfg));
+        if (!spec.checkpoint_path.empty()) {
+          std::error_code ec;
+          if (std::filesystem::exists(spec.checkpoint_path, ec)) {
+            std::ifstream ifs(spec.checkpoint_path, std::ios::binary | std::ios::ate);
+            if (ifs) {
+              const auto sz = ifs.tellg();
+              if (sz > 0) {
+                std::vector<uint8_t> buf(static_cast<size_t>(sz));
+                ifs.seekg(0, std::ios::beg);
+                if (ifs.read(reinterpret_cast<char*>(buf.data()), sz)) {
+                  try {
+                    const auto ckpt = tvb::ir::SweepCheckpoint::from_bytes(buf.data(), buf.size());
+                    runner.restore(ckpt);
+                  } catch (...) {
+                    // Incompatible or stale checkpoint — start fresh cleanly.
+                  }
+                }
+              }
+            }
+          }
+        }
         const int total_groups = std::max(1, runner.total_groups());
         auto check_cb = [&]() {
           if (cancel.load()) throw JobCancelled();
@@ -1213,7 +1236,32 @@ bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id
         set_status("Sweeping 0/" + std::to_string(total_groups) + " groups (W=" +
                        std::to_string(eff_width) + ")...",
                    0.0);
-        const auto res = runner.run(check_cb, progress_cb);
+        tvb::ir::SweepResult res;
+        try {
+          res = runner.run(check_cb, progress_cb);
+        } catch (const JobCancelled&) {
+          if (!spec.checkpoint_path.empty()) {
+            try {
+              const auto bytes = runner.snapshot().to_bytes();
+              const std::string tmp_path = spec.checkpoint_path + ".tmp";
+              std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+              if (ofs) {
+                ofs.write(reinterpret_cast<const char*>(bytes.data()),
+                          static_cast<std::streamsize>(bytes.size()));
+                ofs.close();
+                std::error_code ec;
+                std::filesystem::rename(tmp_path, spec.checkpoint_path, ec);
+              }
+            } catch (...) {
+              // Best-effort checkpoint save on cancel/backgrounding.
+            }
+          }
+          throw;
+        }
+        if (!spec.checkpoint_path.empty()) {
+          std::error_code ec;
+          std::filesystem::remove(spec.checkpoint_path, ec);
+        }
 
         PseSweepGroupData pse;
         pse.title = "PSE (" + spec.mosaic.title + ")";

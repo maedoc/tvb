@@ -2049,6 +2049,7 @@ std::string MatrixAnalysisData::db_index_class() const {
   if (analysis_kind == "PrincipalComponents") return "PrincipalComponentsIndex";
   if (analysis_kind == "FcdMatrix") return "FcdIndex";
   if (analysis_kind == "ConnectivityMeasure") return "ConnectivityMeasureIndex";
+  if (analysis_kind == "MultiscaleEntropy") return "MultiscaleEntropyIndex";
   return "CorrelationCoefficientsIndex";
 }
 

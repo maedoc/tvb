@@ -1245,6 +1245,26 @@ bool ProjectDao::store_pse_group(int64_t project_id, const PseSweepGroupData& dt
   return txn.commit(err);
 }
 
+static std::string resolve_stored_h5_path(const std::string& storage_root,
+                                          const std::string& stored) {
+  if (stored.empty()) return stored;
+  std::error_code ec;
+  fs::path p(stored);
+  if (p.is_relative()) {
+    return (fs::path(storage_root) / p).string();
+  }
+  if (fs::exists(p, ec)) return stored;
+  // iOS app updates rotate the sandbox container UUID; also supports relocated storage folders.
+  for (const char* marker : {"/PROJECTS/", "\\PROJECTS\\"}) {
+    const size_t pos = stored.find(marker);
+    if (pos != std::string::npos) {
+      fs::path rerooted = fs::path(storage_root) / stored.substr(pos + 1);
+      if (fs::exists(rerooted, ec)) return rerooted.string();
+    }
+  }
+  return stored;
+}
+
 std::optional<DataTypeRecord> ProjectDao::find_record(const std::string& gid) {
   std::lock_guard<std::mutex> lock(db_mutex_);
   if (!db_) return std::nullopt;
@@ -1267,7 +1287,7 @@ std::optional<DataTypeRecord> ProjectDao::find_record(const std::string& gid) {
     r.state = col_text(st.get(), 5);
     r.create_date = col_text(st.get(), 6);
     r.title = col_text(st.get(), 7);
-    r.h5_path = col_text(st.get(), 8);
+    r.h5_path = resolve_stored_h5_path(storage_root_, col_text(st.get(), 8));
     r.shape_summary = col_text(st.get(), 9);
     r.fk_from_operation = sqlite3_column_int64(st.get(), 10);
     r.disk_size = sqlite3_column_int64(st.get(), 11);
@@ -1341,7 +1361,7 @@ std::vector<DataTypeRecord> ProjectDao::list_datatypes(int64_t project_id,
     r.state = col_text(st.get(), 5);
     r.create_date = col_text(st.get(), 6);
     r.title = col_text(st.get(), 7);
-    r.h5_path = col_text(st.get(), 8);
+    r.h5_path = resolve_stored_h5_path(storage_root_, col_text(st.get(), 8));
     r.shape_summary = col_text(st.get(), 9);
     r.fk_from_operation = sqlite3_column_int64(st.get(), 10);
     r.disk_size = sqlite3_column_int64(st.get(), 11);

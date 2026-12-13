@@ -145,9 +145,25 @@ MatrixAnalysisData compute_fcd(const TimeSeriesData& ts, int window_samples,
   int64_t C = 0, T = 0;
   extract_channels_by_time(ts, voi, mode, ct, C, T);
 
-  const int64_t win = std::clamp<int64_t>(window_samples, 2, std::max<int64_t>(2, T));
-  const int64_t step = std::max<int64_t>(1, step_samples);
+  // Cap sliding window count so long simulations (e.g. 60s @ 5ms -> T=12,000 or Raw T=120,000)
+  // never explode O(W^2) memory or runtime (300x300 = 720 KB, 200ms resolution over 60s).
+  constexpr int64_t kMaxFcdWindows = 300;
+  int64_t win = std::clamp<int64_t>(window_samples, 2, std::max<int64_t>(2, T));
+  int64_t step = std::max<int64_t>(1, step_samples);
+  if (T > win) {
+    const int64_t est_w = (T - win) / step + 1;
+    if (est_w > kMaxFcdWindows) {
+      step = std::max<int64_t>(1, (T - win + (kMaxFcdWindows - 2)) / (kMaxFcdWindows - 1));
+      // Ensure overlapping windows on very long traces when the user passed a tiny default window.
+      win = std::min<int64_t>(T, std::max<int64_t>(win, step * 2));
+      if (T > win) {
+        step = std::max<int64_t>(1, (T - win + (kMaxFcdWindows - 2)) / (kMaxFcdWindows - 1));
+      }
+    }
+  }
+
   std::vector<std::vector<double>> upper_vecs;
+  std::vector<uint8_t> vec_valid;
   std::vector<double> t_centers;
   const size_t n_pairs = static_cast<size_t>((C * (C - 1)) / 2);
 
@@ -156,16 +172,37 @@ MatrixAnalysisData compute_fcd(const TimeSeriesData& ts, int window_samples,
     compute_corr_window(ct.data(), C, T, t0, win, fc_tmp);
     std::vector<double> u(n_pairs);
     size_t idx = 0;
+    double mean = 0.0;
     for (int64_t i = 0; i < C; ++i) {
       for (int64_t j = i + 1; j < C; ++j) {
-        u[idx++] = fc_tmp[static_cast<size_t>(i * C + j)];
+        const double v = fc_tmp[static_cast<size_t>(i * C + j)];
+        u[idx++] = v;
+        mean += v;
+      }
+    }
+    // Pre-normalize to zero-mean unit-L2 vector so the W x W correlation loop is a pure dot product.
+    uint8_t ok = 0;
+    if (n_pairs > 0) {
+      mean /= static_cast<double>(n_pairs);
+      double ss = 0.0;
+      for (double& x : u) {
+        x -= mean;
+        ss += x * x;
+      }
+      const double norm = std::sqrt(ss);
+      if (norm > 1e-12 && std::isfinite(norm)) {
+        const double inv = 1.0 / norm;
+        for (double& x : u) x *= inv;
+        ok = 1;
       }
     }
     upper_vecs.push_back(std::move(u));
-    t_centers.push_back(ts.start_time + (static_cast<double>(t0) + 0.5 * win) * ts.sample_period);
+    vec_valid.push_back(ok);
+    t_centers.push_back(ts.start_time + (static_cast<double>(t0) + 0.5 * static_cast<double>(win)) * ts.sample_period);
   }
   if (upper_vecs.empty()) {
     upper_vecs.push_back(std::vector<double>(n_pairs, 0.0));
+    vec_valid.push_back(0);
     t_centers.push_back(ts.start_time);
   }
 
@@ -182,26 +219,14 @@ MatrixAnalysisData compute_fcd(const TimeSeriesData& ts, int window_samples,
 
   for (int64_t a = 0; a < W; ++a) {
     const auto& va = upper_vecs[static_cast<size_t>(a)];
-    double ma = 0.0, sa = 0.0;
-    if (!va.empty()) {
-      ma = std::accumulate(va.begin(), va.end(), 0.0) / static_cast<double>(va.size());
-      for (double x : va) sa += (x - ma) * (x - ma);
-      sa = std::sqrt(sa);
-    }
+    const bool va_ok = (vec_valid[static_cast<size_t>(a)] != 0);
     for (int64_t b = a + 1; b < W; ++b) {
-      const auto& vb = upper_vecs[static_cast<size_t>(b)];
-      double mb = 0.0, sb = 0.0;
-      if (!vb.empty()) {
-        mb = std::accumulate(vb.begin(), vb.end(), 0.0) / static_cast<double>(vb.size());
-        for (double x : vb) sb += (x - mb) * (x - mb);
-        sb = std::sqrt(sb);
-      }
       double r = 0.0;
-      if (sa > 1e-12 && sb > 1e-12) {
-        double cov = 0.0;
-        for (size_t k = 0; k < va.size(); ++k) cov += (va[k] - ma) * (vb[k] - mb);
-        const double raw = cov / (sa * sb);
-        r = std::isfinite(raw) ? std::clamp(raw, -1.0, 1.0) : 0.0;
+      if (va_ok && vec_valid[static_cast<size_t>(b)] != 0) {
+        const auto& vb = upper_vecs[static_cast<size_t>(b)];
+        double dot = 0.0;
+        for (size_t k = 0; k < n_pairs; ++k) dot += va[k] * vb[k];
+        r = std::isfinite(dot) ? std::clamp(dot, -1.0, 1.0) : 0.0;
       }
       out.array_data[static_cast<size_t>(a * W + b)] = r;
       out.array_data[static_cast<size_t>(b * W + a)] = r;
@@ -658,6 +683,83 @@ MatrixAnalysisData compute_graph_metrics(const ConnectivityData& conn) {
   out.frequencies[2] = (N > 1)
       ? static_cast<double>(edges) / static_cast<double>(N * (N - 1))
       : 0.0;
+  return out;
+}
+
+MatrixAnalysisData compute_mse(const TimeSeriesData& ts,
+                               int max_scale,
+                               int m,
+                               double r_factor,
+                               int voi,
+                               int mode) {
+  std::vector<double> ct;
+  int64_t C = 0, T = 0;
+  extract_channels_by_time(ts, voi, mode, ct, C, T);
+
+  const int emb = std::clamp(m, 1, 4);
+  const int n_scales = std::clamp(max_scale, 1, std::max(1, static_cast<int>(T / std::max(4, emb + 2))));
+  const double rf = std::clamp(r_factor, 0.05, 1.0);
+
+  MatrixAnalysisData out;
+  out.analysis_kind = "MultiscaleEntropy";
+  out.title = "MSE (" + (ts.title.empty() ? "TimeSeries" : ts.title) + ")";
+  out.source_gid = ts.gid;
+  out.labels = ts.space_labels;
+  out.shape = {C, static_cast<int64_t>(n_scales)};
+  out.frequencies.resize(static_cast<size_t>(n_scales));
+  for (int s = 0; s < n_scales; ++s) out.frequencies[static_cast<size_t>(s)] = static_cast<double>(s + 1);
+  out.array_data.assign(static_cast<size_t>(C * n_scales), 0.0);
+
+  const int64_t max_cg_len = 256;  // keep O(N^2) sample-entropy fast on mobile
+  std::vector<double> cg;
+  cg.reserve(static_cast<size_t>(max_cg_len));
+
+  for (int64_t c = 0; c < C; ++c) {
+    const double* x = ct.data() + static_cast<size_t>(c * T);
+    double sum = 0.0, sq = 0.0;
+    for (int64_t t = 0; t < T; ++t) { sum += x[t]; sq += x[t] * x[t]; }
+    const double mean = (T > 0) ? sum / static_cast<double>(T) : 0.0;
+    const double sd = std::sqrt(std::max(0.0, ((T > 0) ? sq / static_cast<double>(T) : 0.0) - mean * mean));
+    const double tol = rf * sd;
+    if (tol <= 1e-12) continue;
+
+    for (int s = 1; s <= n_scales; ++s) {
+      const int64_t N_raw = T / s;
+      const int64_t N = std::min(N_raw, max_cg_len);
+      if (N <= emb + 2) continue;
+      cg.resize(static_cast<size_t>(N));
+      for (int64_t i = 0; i < N; ++i) {
+        double acc = 0.0;
+        for (int k = 0; k < s; ++k) acc += x[i * s + k];
+        cg[static_cast<size_t>(i)] = acc / static_cast<double>(s);
+      }
+
+      uint64_t match_m = 0, match_m1 = 0;
+      const int64_t lim = N - emb;
+      for (int64_t i = 0; i < lim; ++i) {
+        for (int64_t j = i + 1; j < lim; ++j) {
+          bool ok = true;
+          for (int k = 0; k < emb; ++k) {
+            if (std::fabs(cg[static_cast<size_t>(i + k)] - cg[static_cast<size_t>(j + k)]) > tol) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            ++match_m;
+            if (std::fabs(cg[static_cast<size_t>(i + emb)] - cg[static_cast<size_t>(j + emb)]) <= tol) {
+              ++match_m1;
+            }
+          }
+        }
+      }
+      double sampen = 0.0;
+      if (match_m > 0 && match_m1 > 0) {
+        sampen = -std::log(static_cast<double>(match_m1) / static_cast<double>(match_m));
+      }
+      out.array_data[static_cast<size_t>(c * n_scales + (s - 1))] = std::isfinite(sampen) ? sampen : 0.0;
+    }
+  }
   return out;
 }
 

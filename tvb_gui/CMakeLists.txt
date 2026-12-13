@@ -7,9 +7,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Default macOS deployment target matching tvb_library C++17 requirements.
+# Default macOS / iOS deployment target matching tvb_library C++17 requirements.
 if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
-  if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "arm64")
+  if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "17.0" CACHE STRING "Minimum iOS deployment target")
+  elseif(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "arm64")
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS deployment target")
   else()
     set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum macOS deployment target")
@@ -292,6 +294,7 @@ set(TVB_GUI_CORE_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/io/importers.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/io/data_downloader.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/analyzers/native_analyzers.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/viz/brain_mesh_builder.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/app/job_manager.cpp"
 )
 if(_tvb_use_multi_isa_x86)

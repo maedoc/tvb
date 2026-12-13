@@ -879,6 +879,30 @@ TVB_TEST(native_analyzers_and_end_to_end_sbi) {
   auto fcd = tvb_gui::analyzers::compute_fcd(ts, 40, 10);
   CHECK(fcd.shape.size() == 2u && fcd.shape[0] > 4);
 
+  // Regression test: 60s simulation (T=12,000 @ 5ms, C=16) with small default window/step
+  // must stay bounded (<=300x300), fast, and numerically valid instead of O(W^2) OOM.
+  {
+    tvb_gui::TimeSeriesData ts60;
+    ts60.shape = {12000, 1, 16, 1};
+    ts60.sample_period = 5.0;
+    ts60.data.resize(12000u * 16u);
+    for (int t = 0; t < 12000; ++t) {
+      for (int c = 0; c < 16; ++c) {
+        ts60.data[static_cast<size_t>(t * 16 + c)] =
+            static_cast<float>(std::sin(0.01 * t + 0.3 * c) + 0.25 * std::cos(0.03 * t - 0.1 * c));
+      }
+    }
+    auto fcd60 = tvb_gui::analyzers::compute_fcd(ts60, 20, 4);
+    CHECK(fcd60.shape.size() == 2u);
+    CHECK(fcd60.shape[0] >= 100 && fcd60.shape[0] <= 300);
+    CHECK(fcd60.shape[0] == fcd60.shape[1]);
+    CHECK(fcd60.array_data.size() == static_cast<size_t>(fcd60.shape[0] * fcd60.shape[1]));
+    CHECK_NEAR(fcd60.array_data[0], 1.0, 1e-6);
+    for (double v : fcd60.array_data) {
+      CHECK(std::isfinite(v) && v >= -1.0001 && v <= 1.0001);
+    }
+  }
+
   auto xcorr = tvb_gui::analyzers::compute_cross_correlation(ts, 8);
   CHECK(xcorr.shape == std::vector<int64_t>({17, 6, 6}));
 

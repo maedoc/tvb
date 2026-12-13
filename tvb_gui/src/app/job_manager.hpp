@@ -49,6 +49,7 @@ struct SweepJobSpec {
   std::vector<std::string> inputs;
   int simd_width = 0;  // 0 = auto (ISA/grid-aware)
   int n_threads = 0;   // 0 = auto (hardware_concurrency / P-core aware)
+  std::string checkpoint_path;  // optional path to save/resume SweepCheckpoint on cancel/restart
 };
 
 struct MonteCarloJobSpec {

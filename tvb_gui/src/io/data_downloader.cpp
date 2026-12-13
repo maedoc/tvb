@@ -16,10 +16,20 @@
 
 #include "importers.hpp"
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define TVB_IOS_SANDBOX 1
+#else
+#define TVB_IOS_SANDBOX 0
+#endif
+
 #if defined(_WIN32)
 #include <windows.h>
 #include <winhttp.h>
-#else
+#elif !TVB_IOS_SANDBOX
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -116,7 +126,28 @@ bool is_safe_filename(const std::string& fn) {
   return true;
 }
 
-#if !defined(_WIN32)
+std::mutex g_custom_http_mtx;
+CustomHttpDownloader g_custom_http_fn;
+
+bool invoke_custom_http_downloader(
+    const std::string& url, const std::string& part_path, int64_t& out_bytes,
+    const std::atomic<bool>* cancel_flag,
+    const std::function<void(int64_t, int64_t)>& progress_cb,
+    std::string& out_err, bool& out_handled) {
+  CustomHttpDownloader fn;
+  {
+    std::lock_guard<std::mutex> lk(g_custom_http_mtx);
+    fn = g_custom_http_fn;
+  }
+  if (!fn) {
+    out_handled = false;
+    return false;
+  }
+  out_handled = true;
+  return fn(url, part_path, out_bytes, cancel_flag, progress_cb, out_err);
+}
+
+#if !defined(_WIN32) && !TVB_IOS_SANDBOX
 
 struct CurlWriteCtx {
   std::ofstream* ofs = nullptr;
@@ -424,6 +455,11 @@ bool run_curl_cli_fork(const std::string& url,
 
 }  // namespace
 
+void set_custom_http_downloader(CustomHttpDownloader fn) {
+  std::lock_guard<std::mutex> lk(g_custom_http_mtx);
+  g_custom_http_fn = std::move(fn);
+}
+
 std::vector<CatalogDataset> list_catalog_with_cache_status(const std::string& storage_root) {
   auto items = builtin_tvb_data_catalog();
   const fs::path cache_dir = fs::path(storage_root) / "cache" / "downloads";
@@ -458,6 +494,19 @@ DownloadResult download_url_to_file(const std::string& url,
     return res;
   }
 
+  bool handled_by_custom = false;
+  std::string custom_err;
+  const bool custom_ok = invoke_custom_http_downloader(
+      url, part_path, res.bytes, cancel_flag, progress_cb, custom_err, handled_by_custom);
+  if (handled_by_custom) {
+    if (!custom_ok) {
+      fs::remove(part_path, ec);
+      res.error = custom_err.empty()
+          ? ((cancel_flag && cancel_flag->load()) ? "Download cancelled." : "HTTPS download failed.")
+          : custom_err;
+      return res;
+    }
+  } else {
 #if defined(_WIN32)
   // Minimal WinHTTP HTTPS download implementation for Windows single binary
   URL_COMPONENTS uc{};
@@ -524,6 +573,10 @@ DownloadResult download_url_to_file(const std::string& url,
     res.error = (cancel_flag && cancel_flag->load()) ? "Download cancelled." : "WinHTTP request failed.";
     return res;
   }
+#elif TVB_IOS_SANDBOX
+  fs::remove(part_path, ec);
+  res.error = "No native iOS URLSession downloader registered.";
+  return res;
 #else
   std::string curl_err;
   const bool tried_dlopen = try_dlopen_curl(url, part_path, res.bytes, cancel_flag, progress_cb, curl_err);
@@ -541,6 +594,7 @@ DownloadResult download_url_to_file(const std::string& url,
     return res;
   }
 #endif
+  }
 
   if (res.bytes <= 0 || safe_file_size(part_path) == 0) {
     fs::remove(part_path, ec);
