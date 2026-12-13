@@ -21,10 +21,11 @@ void render_viz_workspace(app::AppContext& ctx) {
   const auto& pal = ui::active_palette();
 
   if (ImGui::Begin("3D & 2D VISUALIZATION STUDIO [F6]")) {
-    const char* tabs[7] = {
+    const char* tabs[8] = {
         "3D BRAIN VIEWPORT", "TIME SERIES / EEG", "CONNECTIVITY 2D / LESION",
-        "PHASE PLANE (30 MODELS)", "SCALP TOPOMAP", "ANALYSIS MATRIX/PSD", "MRI SLICES"};
-    for (int i = 0; i < 7; ++i) {
+        "PHASE PLANE (30 MODELS)", "SCALP TOPOMAP", "ANALYSIS MATRIX/PSD",
+        "MRI SLICES", "BIFURCATION & WORKFLOWS"};
+    for (int i = 0; i < 8; ++i) {
       if (i > 0) ImGui::SameLine();
       const bool active = (viz_tab == i);
       if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.35f));
@@ -91,12 +92,21 @@ void render_viz_workspace(app::AppContext& ctx) {
       } else {
         ImGui::TextDisabled("Run an analyzer in ANALYZE workspace first.");
       }
-    } else {
+    } else if (viz_tab == 6) {
       if (ctx.active_vol) {
         viz::render_nifti_orthogonal_viewer("viz_mri", *ctx.active_vol, ctx.nifti_plot);
       } else {
         ImGui::TextDisabled("Import a .nii / .nii.gz VolumeMRI file first.");
       }
+    } else {
+      static viz::WorkbenchPanelState wb_state;
+      const SubnetworkConfig* sn = nullptr;
+      if (ctx.editing_mosaic && !ctx.editing_mosaic->subnets.empty()) {
+        const size_t idx = static_cast<size_t>(
+            std::clamp(ctx.active_subnet_idx, 0, static_cast<int>(ctx.editing_mosaic->subnets.size() - 1)));
+        sn = &ctx.editing_mosaic->subnets[idx];
+      }
+      viz::render_workbench_panel("viz_workbench", wb_state, sn);
     }
   }
   ImGui::End();

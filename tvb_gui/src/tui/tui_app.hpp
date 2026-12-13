@@ -23,6 +23,7 @@
 #include "../core/datatypes.hpp"
 #include "../core/resource_monitor.hpp"
 #include "../dao/project_dao.hpp"
+#include "../workbench/workbench_session.hpp"
 #include "../io/data_downloader.hpp"
 #include "soft_renderer.hpp"
 #include "term_gfx.hpp"
@@ -146,6 +147,12 @@ class TuiApp {
   int analyzer_idx_ = 0;
   int analysis_slice_idx_ = 0;
   int ts_ch_offset_ = 0;
+
+  // Thin Workbench view state (delegates all computation to tvb::workbench)
+  bool wb_view_active_ = false;
+  int wb_workflow_idx_ = 0;
+  int wb_scene_idx_ = 0;
+  tvb::workbench::WorkflowResult wb_last_result_;
 
   SoftBrainCamera brain_cam_;
   std::chrono::steady_clock::time_point last_anim_tick_{};

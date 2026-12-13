@@ -11,6 +11,7 @@
 
 #include "../app/job_manager.hpp"
 #include "../core/datatypes.hpp"
+#include "../workbench/workbench_types.hpp"
 
 namespace tvb_gui {
 namespace tui {
@@ -124,6 +125,10 @@ void render_sbi_corner_plot(RgbCanvas& out, const PosteriorResultData& pr,
 void render_cohort_forest_plot(RgbCanvas& out, const std::string& param_name,
                                const std::vector<CohortForestItem>& items,
                                const TuiPalette& pal);
+
+// Generic frontend-agnostic Plot2DScene rasterizer (works in Kitty PNG + Braille)
+void render_plot2d_scene(RgbCanvas& out, const tvb::workbench::Plot2DScene& scene,
+                         const TuiPalette& pal);
 
 }  // namespace tui
 }  // namespace tvb_gui

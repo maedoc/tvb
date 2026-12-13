@@ -31,6 +31,7 @@
 #include "tvb_gui/io/data_downloader.hpp"
 #include "tvb_gui/io/importers.hpp"
 #include "tvb_gui/viz/brain_mesh_builder.hpp"
+#include "tvb_gui/workbench/workbench_session.hpp"
 
 #include "src/tvb_infer.hpp"
 #include "src/tvb_isa_dispatch.hpp"
@@ -1743,6 +1744,28 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   for (int64_t rk : c->sbc_ranks) [ranks addObject:@(rk)];
   out.sbcRanks = ranks;
   return out;
+}
+
+// MARK: - Composable Workbench Core Passthrough (tvb::workbench)
+
+- (NSString *)listWorkbenchToolsJSON:(nullable NSString *)category {
+  const std::string cat = category ? TVBFromNS(category) : std::string();
+  return TVBToNS(tvb::workbench::default_workbench().list_tools_json(cat));
+}
+
+- (NSString *)listWorkbenchWorkflowsJSON:(nullable NSString *)category {
+  const std::string cat = category ? TVBFromNS(category) : std::string();
+  return TVBToNS(tvb::workbench::default_workbench().list_workflows_json(cat));
+}
+
+- (NSString *)invokeWorkbenchTool:(NSString *)toolId paramsJSON:(NSString *)paramsJSON {
+  return TVBToNS(tvb::workbench::default_workbench().invoke_tool_json(
+      TVBFromNS(toolId), TVBFromNS(paramsJSON)));
+}
+
+- (NSString *)runWorkbenchWorkflow:(NSString *)workflowId overridesJSON:(NSString *)overridesJSON {
+  return TVBToNS(tvb::workbench::default_workbench().run_workflow_json(
+      TVBFromNS(workflowId), TVBFromNS(overridesJSON)));
 }
 
 @end

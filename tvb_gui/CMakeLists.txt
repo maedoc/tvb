@@ -282,6 +282,50 @@ if(TVB_BUILD_TUI)
 endif()
 
 # -----------------------------------------------------------------------------
+# 2i. Vendored C11 AUTO-2000 Continuation Core (BSD-3-Clause, zero deps, iOS-safe)
+# -----------------------------------------------------------------------------
+set(_tvb_auto2000_dir "${TVB_CPP_DIR}/third_party/auto2000")
+set(_tvb_auto2000_sources
+  "${_tvb_auto2000_dir}/auto.c"
+  "${_tvb_auto2000_dir}/auto2000_runtime.c"
+  "${_tvb_auto2000_dir}/autlib1.c"
+  "${_tvb_auto2000_dir}/autlib2.c"
+  "${_tvb_auto2000_dir}/autlib3.c"
+  "${_tvb_auto2000_dir}/autlib4.c"
+  "${_tvb_auto2000_dir}/autlib5.c"
+  "${_tvb_auto2000_dir}/conpar.c"
+  "${_tvb_auto2000_dir}/dmatrix.c"
+  "${_tvb_auto2000_dir}/eispack.c"
+  "${_tvb_auto2000_dir}/reduce.c"
+  "${_tvb_auto2000_dir}/setubv.c"
+  "${_tvb_auto2000_dir}/libf2c/cabs.c"
+  "${_tvb_auto2000_dir}/libf2c/d_imag.c"
+  "${_tvb_auto2000_dir}/libf2c/d_lg10.c"
+  "${_tvb_auto2000_dir}/libf2c/d_sign.c"
+  "${_tvb_auto2000_dir}/libf2c/i_dnnt.c"
+  "${_tvb_auto2000_dir}/libf2c/i_nint.c"
+  "${_tvb_auto2000_dir}/libf2c/pow_dd.c"
+  "${_tvb_auto2000_dir}/libf2c/pow_di.c"
+  "${_tvb_auto2000_dir}/libf2c/pow_ii.c"
+  "${_tvb_auto2000_dir}/libf2c/r_lg10.c"
+  "${_tvb_auto2000_dir}/libf2c/z_abs.c"
+  "${_tvb_auto2000_dir}/libf2c/z_exp.c"
+  "${_tvb_auto2000_dir}/libf2c/z_log.c"
+)
+add_library(tvb_auto2000 STATIC ${_tvb_auto2000_sources})
+set_target_properties(tvb_auto2000 PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  POSITION_INDEPENDENT_CODE ON
+)
+target_include_directories(tvb_auto2000 PUBLIC "${_tvb_auto2000_dir}/include")
+if(MSVC)
+  target_compile_options(tvb_auto2000 PRIVATE /O2 /fp:precise /W0)
+else()
+  target_compile_options(tvb_auto2000 PRIVATE -O2 -ffp-contract=off -w)
+endif()
+
+# -----------------------------------------------------------------------------
 # 3. TVB Pure C++17 Scientific Core + GUI Core Static Library
 # -----------------------------------------------------------------------------
 set(TVB_GUI_CORE_SOURCES
@@ -296,6 +340,9 @@ set(TVB_GUI_CORE_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/analyzers/native_analyzers.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/viz/brain_mesh_builder.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/app/job_manager.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/dyn_tools.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/fit_tools.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/workbench_session.cpp"
 )
 if(NOT IOS AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
   if(EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp")
@@ -372,6 +419,7 @@ target_link_libraries(tvb_gui_core PUBLIC
   hdf5-static
   tvb_sqlite3
   tvb_miniz
+  tvb_auto2000
   nlohmann_json::nlohmann_json
   Threads::Threads
 )
