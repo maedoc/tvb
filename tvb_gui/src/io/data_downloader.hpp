@@ -44,6 +44,18 @@ struct DownloadResult {
   std::string error;
 };
 
+// Optional platform HTTP backend hook (used on iOS via NSURLSession where
+// libcurl and fork/exec are unavailable in the App Sandbox).
+using CustomHttpDownloader = std::function<bool(
+    const std::string& url,
+    const std::string& dest_part_path,
+    int64_t& out_bytes,
+    const std::atomic<bool>* cancel_flag,
+    const std::function<void(int64_t, int64_t)>& progress_cb,
+    std::string& out_err)>;
+
+void set_custom_http_downloader(CustomHttpDownloader fn);
+
 const std::vector<CatalogDataset>& builtin_tvb_data_catalog();
 
 std::vector<CatalogDataset> list_catalog_with_cache_status(const std::string& storage_root);

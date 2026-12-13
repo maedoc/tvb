@@ -64,5 +64,15 @@ MatrixAnalysisData compute_pca(const TimeSeriesData& ts, int voi = 0, int mode =
 //    plus scalar `frequencies[0] = global_efficiency`, `frequencies[1] = mean_clustering`, `frequencies[2] = density`.
 MatrixAnalysisData compute_graph_metrics(const ConnectivityData& conn);
 
+// 9. Multiscale Sample Entropy (Costa MSE):
+//    Returns [C x n_scales] matrix of Sample Entropy across coarse-graining scales 1..max_scale
+//    (scale factors stored in `frequencies`).
+MatrixAnalysisData compute_mse(const TimeSeriesData& ts,
+                               int max_scale = 10,
+                               int m = 2,
+                               double r_factor = 0.2,
+                               int voi = 0,
+                               int mode = 0);
+
 }  // namespace analyzers
 }  // namespace tvb_gui

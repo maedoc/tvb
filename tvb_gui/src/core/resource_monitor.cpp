@@ -15,6 +15,7 @@
 #include <thread>
 
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
 #include <mach/processor_info.h>
@@ -22,6 +23,9 @@
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 #elif defined(__linux__)
 #include <sys/resource.h>
 #include <unistd.h>
@@ -41,7 +45,7 @@ namespace fs = std::filesystem;
 namespace {
 
 bool read_sys_cpu_ticks(uint64_t& out_busy, uint64_t& out_total) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
   host_cpu_load_info_data_t cpuinfo{};
   mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
   if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO,
@@ -112,6 +116,40 @@ void read_ram_usage(uint64_t& out_proc_rss, uint64_t& out_sys_used, uint64_t& ou
   out_sys_used = 0;
   out_sys_total = 0;
 #if defined(__APPLE__)
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+  task_vm_info_data_t vminfo{};
+  mach_msg_type_number_t vcount_task = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO,
+                reinterpret_cast<task_info_t>(&vminfo), &vcount_task) == KERN_SUCCESS) {
+    out_proc_rss = static_cast<uint64_t>(vminfo.phys_footprint);
+  }
+  const uint64_t avail_mem = static_cast<uint64_t>(os_proc_available_memory());
+  uint64_t memsize = 0;
+  size_t len = sizeof(memsize);
+  if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0 && memsize > 0) {
+    out_sys_total = memsize;
+  } else {
+    out_sys_total = out_proc_rss + avail_mem;
+  }
+  if (avail_mem > 0) {
+    out_sys_used = (out_sys_total > avail_mem) ? (out_sys_total - avail_mem) : out_proc_rss;
+  } else {
+    // On iOS Simulator, os_proc_available_memory() returns 0; estimate from VM stats.
+    vm_size_t page_sz = 4096;
+    host_page_size(mach_host_self(), &page_sz);
+    vm_statistics64_data_t vmstat{};
+    mach_msg_type_number_t vcount = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                          reinterpret_cast<host_info64_t>(&vmstat), &vcount) == KERN_SUCCESS) {
+      const uint64_t used_pages = static_cast<uint64_t>(vmstat.active_count) +
+                                  static_cast<uint64_t>(vmstat.wire_count) +
+                                  static_cast<uint64_t>(vmstat.compressor_page_count);
+      out_sys_used = used_pages * static_cast<uint64_t>(page_sz);
+    } else {
+      out_sys_used = out_proc_rss;
+    }
+  }
+#else
   mach_task_basic_info_data_t tinfo{};
   mach_msg_type_number_t tcount = MACH_TASK_BASIC_INFO_COUNT;
   if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
@@ -134,6 +172,7 @@ void read_ram_usage(uint64_t& out_proc_rss, uint64_t& out_sys_used, uint64_t& ou
                                 static_cast<uint64_t>(vmstat.compressor_page_count);
     out_sys_used = used_pages * static_cast<uint64_t>(page_sz);
   }
+#endif
 #elif defined(__linux__)
   {
     std::ifstream ifs("/proc/self/statm");
