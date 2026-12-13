@@ -155,8 +155,8 @@ struct VulkanProbeResult {
 
 inline VulkanProbeResult probe_vulkan_devices_uncached() {
   VulkanProbeResult res;
-#if defined(__EMSCRIPTEN__)
-  res.diagnostic = "Vulkan is unavailable under Emscripten WASM32";
+#if defined(TVB_SWEEP_NO_VULKAN_RUNTIME)
+  res.diagnostic = "Vulkan runtime is unavailable on this platform";
 #else
   sweep_vk::VkLibrary &lib = sweep_vk::global_vk_lib();
   if (!lib.load()) {

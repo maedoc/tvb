@@ -28,9 +28,10 @@ namespace tvb::ir {
 
 inline bool vulkan_supports_network(const CompiledNetwork &net,
                                     std::string *reason_out = nullptr) {
-#if defined(__EMSCRIPTEN__)
+#if defined(TVB_SWEEP_NO_VULKAN_RUNTIME)
+  (void)net;
   if (reason_out != nullptr) {
-    *reason_out = "Vulkan is unavailable on Emscripten WASM32";
+    *reason_out = "Vulkan is unavailable on this platform";
   }
   return false;
 #else
@@ -82,7 +83,7 @@ inline bool vulkan_supports_sweep(const CompiledNetwork &net,
 
 }  // namespace tvb::ir
 
-#if defined(__EMSCRIPTEN__)
+#if defined(TVB_SWEEP_NO_VULKAN_RUNTIME)
 namespace tvb::ir {
 
 inline void execute_vulkan_groups(
@@ -90,7 +91,7 @@ inline void execute_vulkan_groups(
     const sweep_detail::SweepPrecomputed &, const ResolvedSweepDevice &,
     const std::vector<size_t> &, std::vector<uint8_t> &, SweepResult &,
     const std::function<void()> &) {
-  throw std::runtime_error("Vulkan GPU sweeps are unavailable on WASM32");
+  throw std::runtime_error("Vulkan GPU sweeps are unavailable on this platform");
 }
 
 }  // namespace tvb::ir

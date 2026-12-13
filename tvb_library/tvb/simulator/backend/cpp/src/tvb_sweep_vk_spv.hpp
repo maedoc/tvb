@@ -5,6 +5,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 namespace tvb::sweep_vk {
 
@@ -34,7 +37,8 @@ struct SpvSpan {
   size_t word_count = 0u;
 };
 
-#if defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__) || \
+    (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 inline SpvSpan lookup_sweep_shader_spv(SweepShaderId, bool) { return {}; }
 inline SpvSpan lookup_model_shader_spv(int, bool) { return {}; }
 inline bool has_model_shader_spv(int) { return false; }
