@@ -19,6 +19,7 @@
 #include "../src/io/data_downloader.hpp"
 #include "../src/io/importers.hpp"
 #include "../src/viz/plots_2d.hpp"
+#include "../src/workbench/session_dag.hpp"
 #include "../src/workbench/workbench_session.hpp"
 #include "src/tvb_infer.hpp"
 #include "src/tvb_mc_sampler.hpp"
@@ -1677,8 +1678,8 @@ TVB_TEST(workbench_full_project_tools_and_workflows) {
 
   tvb::workbench::WorkbenchSession wb;
   wb.bind_project(&dao, proj.id, &jm);
-  CHECK(wb.list_tools().size() == 16u);
-  CHECK(wb.list_workflows().size() == 6u);
+  CHECK(wb.list_tools().size() >= 23u);
+  CHECK(wb.list_workflows().size() >= 6u);
 
   // 1. Data tools: synthetic kit -> list -> lesion
   auto kit = wb.invoke_tool("data.create_synthetic_kit", {{"n_regions", 6}, {"sim_length_ms", 60.0}});
@@ -1735,6 +1736,246 @@ TVB_TEST(workbench_full_project_tools_and_workflows) {
   jm.wait();
   auto done_tools = wb.poll_completed_tools();
   CHECK(done_tools.size() == 1u && done_tools[0].ok && !done_tools[0].scenes.empty());
+}
+
+TVB_TEST(session_dag_and_parity_tools) {
+  const fs::path tmp = fresh_temp_dir("session_dag");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+  tvb_gui::app::JobManager jm;
+
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, &jm);
+
+  // 1. All 23 tools registered with valid param ranges & enum choices
+  const auto all_tools = wb.list_tools();
+  CHECK(all_tools.size() >= 23u);
+  for (const auto& t : all_tools) {
+    for (const auto& p : t.params) {
+      if (p.kind == tvb::workbench::ParamKind::Float ||
+          p.kind == tvb::workbench::ParamKind::Int) {
+        CHECK(p.has_range);
+        CHECK(p.max_val >= p.min_val);
+      } else if (p.kind == tvb::workbench::ParamKind::Enum) {
+        CHECK(!p.enum_choices.empty());
+      }
+    }
+  }
+
+  // 2. Plot2DScene JSON deserialization safety & round-trip
+  {
+    auto bad_sc = tvb::workbench::plot_scene_from_json(nlohmann::json{
+        {"id", nullptr},
+        {"x_min", "bad"},
+        {"has_heatmap", true},
+        {"heatmap", {{"rows", -2}, {"cols", 3}, {"values", nlohmann::json::array({1.0, nullptr, "x"})}}},
+        {"polylines", nlohmann::json::array({{{"xs", {1.0, 2.0}}, {"ys", {3.0}}}})},
+    });
+    CHECK(!bad_sc.has_heatmap);
+    CHECK(std::isfinite(bad_sc.x_min) && bad_sc.x_max > bad_sc.x_min);
+    CHECK(bad_sc.polylines.size() == 1u && bad_sc.polylines[0].xs.size() == 1u);
+  }
+
+  // 3. SessionDAG auto-wiring: kit -> mosaic.configure -> sim.run_mosaic -> analyze.run
+  tvb::workbench::SessionDAG dag;
+  dag.bind(&wb, &dao, proj.id, nullptr);  // sync mode first for deterministic reactivity checks
+  dag.new_session("Reactive Study");
+  CHECK(dag.session_id().size() == 8u);
+  CHECK(dag.active_branch_id() == "main");
+
+  const std::string c_kit = dag.add_cell("data.create_synthetic_kit",
+                                         {{"n_regions", 6}, {"sim_length_ms", 60.0}});
+  const std::string c_mos = dag.add_cell("mosaic.configure",
+                                         {{"model", "Generic2dOscillator"},
+                                          {"coupling", 0.18},
+                                          {"noise", 0.001},
+                                          {"length_ms", 60.0}});
+  const std::string c_sim = dag.add_cell("sim.run_mosaic", {{"length_ms", 60.0}});
+  const std::string c_fc = dag.add_cell("analyze.run", {{"kind", "fc"}});
+
+  {
+    const auto* mos_cell = dag.find_cell(c_mos);
+    const auto* sim_cell = dag.find_cell(c_sim);
+    const auto* fc_cell = dag.find_cell(c_fc);
+    CHECK(mos_cell && mos_cell->state == tvb::workbench::CellState::Clean);
+    CHECK(mos_cell->input_bindings.count("mosaic_gid") &&
+          mos_cell->input_bindings.at("mosaic_gid") == "cell:" + c_kit);
+    CHECK(sim_cell && sim_cell->input_bindings.count("mosaic_gid") &&
+          sim_cell->input_bindings.at("mosaic_gid") == "cell:" + c_mos);
+    CHECK(sim_cell && sim_cell->input_bindings.count("conn_gid") &&
+          sim_cell->input_bindings.at("conn_gid") == "cell:" + c_kit);
+    CHECK(fc_cell && fc_cell->input_bindings.count("ts_gid") &&
+          fc_cell->input_bindings.at("ts_gid") == "cell:" + c_sim);
+  }
+
+  CHECK(dag.run_all_blocking());
+  CHECK(dag.find_cell(c_sim)->state == tvb::workbench::CellState::Clean);
+  CHECK(dag.find_cell(c_fc)->state == tvb::workbench::CellState::Clean);
+  CHECK(!dag.find_cell(c_fc)->scenes.empty() && dag.find_cell(c_fc)->scenes[0].has_heatmap);
+  const std::string fc1_gid = dag.find_cell(c_fc)->output_gids.front();
+
+  // 4. Reactivity: fast cell (<1000ms) auto-reruns; simulated slow cell (>1000ms) goes Stale;
+  //    always_rerun_all=true forces slow cell to auto-rerun.
+  {
+    const std::string prev_mos_gid = dag.find_cell(c_mos)->output_gids.front();
+    dag.set_cell_param(c_mos, "coupling", 0.28);
+    CHECK(dag.find_cell(c_mos)->state == tvb::workbench::CellState::Clean);
+    CHECK(dag.find_cell(c_mos)->output_gids.front() != prev_mos_gid);
+    CHECK(dag.find_cell(c_sim)->state == tvb::workbench::CellState::Clean);
+    CHECK(dag.find_cell(c_fc)->state == tvb::workbench::CellState::Clean);
+
+    // Simulate slow execution on c_sim
+    dag.find_cell_mut(c_sim)->last_elapsed_ms = 2500.0;
+    dag.set_cell_param(c_sim, "length_ms", 70.0);
+    CHECK(dag.find_cell(c_sim)->state == tvb::workbench::CellState::Stale);
+    CHECK(dag.find_cell(c_fc)->state == tvb::workbench::CellState::Stale);
+    CHECK(dag.stale_count() >= 2u);
+
+    // Setting always_rerun_all=true causes slow cell to auto-rerun
+    dag.policy_mut().always_rerun_all = true;
+    dag.set_cell_param(c_sim, "length_ms", 65.0);
+    CHECK(dag.find_cell(c_sim)->state == tvb::workbench::CellState::Clean);
+    CHECK(dag.find_cell(c_fc)->state == tvb::workbench::CellState::Clean);
+    dag.policy_mut().always_rerun_all = false;
+  }
+
+  // 5. Branching: fork after kit, lesion connectivity -> sim -> FC -> compare.diff vs branch 1 FC
+  const std::string b2 = dag.fork_branch(c_kit, "Lesioned");
+  CHECK(dag.active_branch_id() == b2);
+  CHECK(dag.branches().size() == 2u);
+  CHECK(dag.active_branch_cells().size() == 1u && dag.active_branch_cells()[0]->id == c_kit);
+
+  const std::string c_les = dag.add_cell("data.lesion_connectivity",
+                                         {{"lesion_node", 0}, {"scale", 0.5}});
+  const std::string c_sim2 = dag.add_cell("sim.run_mosaic", {{"length_ms", 60.0}});
+  const std::string c_fc2 = dag.add_cell("analyze.run", {{"kind", "fc"}});
+  CHECK(dag.find_cell(c_sim2)->input_bindings.at("conn_gid") == "cell:" + c_les);
+  CHECK(dag.find_cell(c_sim2)->input_bindings.at("mosaic_gid") == "cell:" + c_kit);
+  CHECK(dag.run_all_blocking());
+  CHECK(dag.find_cell(c_fc2)->state == tvb::workbench::CellState::Clean);
+
+  const std::string c_diff = dag.add_cell(
+      "compare.diff",
+      {{"analysis_a_gid", "cell:" + c_fc},
+       {"analysis_b_gid", "cell:" + c_fc2},
+       {"label", "Lesion vs Baseline FC"}});
+  const auto* diff_cell = dag.find_cell(c_diff);
+  CHECK(diff_cell && diff_cell->state == tvb::workbench::CellState::Clean);
+  CHECK(!diff_cell->scenes.empty() && diff_cell->scenes[0].has_heatmap &&
+        diff_cell->scenes[0].heatmap.diverging);
+  CHECK(diff_cell->payload.contains("pearson_r") && diff_cell->payload.contains("l2_norm"));
+  CHECK(diff_cell->payload["analysis_a_gid"].get<std::string>() !=
+        diff_cell->payload["analysis_b_gid"].get<std::string>());
+  const size_t diff_heatmap_vals = diff_cell->scenes[0].heatmap.values.size();
+  CHECK(!fc1_gid.empty());
+
+  // Also test viz.brain cell resolves project assets cleanly
+  const std::string c_viz = dag.add_cell("viz.brain", {{"mode", "surface"}, {"yaw_deg", -30.0}});
+  const auto* viz_cell = dag.find_cell(c_viz);
+  CHECK(viz_cell && viz_cell->state == tvb::workbench::CellState::Clean);
+  CHECK(!viz_cell->payload["conn_gid"].get<std::string>().empty());
+  CHECK(!viz_cell->payload["surf_gid"].get<std::string>().empty());
+  CHECK(!viz_cell->payload["ts_gid"].get<std::string>().empty());
+
+  // 6. Fuzzy suggest_next ranks analyze.run / fit.run_adjoint / viz.brain as type_compatible after sim.run_mosaic
+  {
+    const auto suggs = dag.suggest_next(c_sim2, "");
+    bool compat_analyze = false, compat_fit = false, compat_viz = false;
+    for (const auto& it : suggs) {
+      if (it.id == "analyze.run" && it.type_compatible) compat_analyze = true;
+      if (it.id == "fit.run_adjoint" && it.type_compatible) compat_fit = true;
+      if (it.id == "viz.brain" && it.type_compatible) compat_viz = true;
+    }
+    CHECK(compat_analyze && compat_fit && compat_viz);
+    CHECK(!suggs.empty() && suggs.front().type_compatible);
+
+    const auto fuzzy = dag.suggest_next(c_sim2, "anlz");
+    bool saw_analyze = false;
+    for (const auto& it : fuzzy) {
+      if (it.id == "analyze.run") saw_analyze = true;
+    }
+    CHECK(saw_analyze);
+  }
+
+  // 7. Persistence: save_to_dao -> prefix load_from_dao + load_latest_from_dao + file round-trip
+  {
+    std::string serr;
+    CHECK(dag.save_to_dao(&serr));
+    const std::string prefix4 = dag.session_id().substr(0, 4);
+
+    tvb::workbench::SessionDAG dag_prefix;
+    dag_prefix.bind(&wb, &dao, proj.id);
+    CHECK(dag_prefix.load_from_dao(prefix4, &serr));
+    CHECK(dag_prefix.session_id() == dag.session_id());
+    CHECK(dag_prefix.title() == "Reactive Study");
+    CHECK(dag_prefix.branches().size() == 2u);
+    CHECK(dag_prefix.active_branch_id() == b2);
+    CHECK(dag_prefix.active_branch_cells().size() == dag.active_branch_cells().size());
+    const auto* restored_diff = dag_prefix.find_cell(c_diff);
+    CHECK(restored_diff && !restored_diff->scenes.empty() &&
+          restored_diff->scenes[0].has_heatmap && restored_diff->scenes[0].heatmap.diverging);
+    CHECK(restored_diff->scenes[0].heatmap.values.size() == diff_heatmap_vals);
+
+    tvb::workbench::SessionDAG dag_latest;
+    dag_latest.bind(&wb, &dao, proj.id);
+    CHECK(dag_latest.load_latest_from_dao(&serr));
+    CHECK(dag_latest.session_id() == dag.session_id());
+    CHECK(dag_latest.switch_branch("main"));
+    CHECK(dag_latest.active_branch_cells().size() == 4u);
+
+    const fs::path spath = tmp / "session_roundtrip.json";
+    CHECK(dag.save_to_file(spath.string(), &serr));
+    tvb::workbench::SessionDAG dag_file;
+    dag_file.bind(&wb, &dao, proj.id);
+    CHECK(dag_file.load_from_file(spath.string(), &serr));
+    CHECK(dag_file.session_id() == dag.session_id());
+    CHECK(dag_file.active_branch_cells().size() == dag.active_branch_cells().size());
+
+    CHECK(!dao.list_sessions(proj.id).empty());
+    CHECK(dao.delete_session(dag.session_id(), &serr));
+    CHECK(dao.list_sessions(proj.id).empty());
+  }
+
+  // 8. Async JobManager execution + poll_async_completions
+  {
+    dag.bind(&wb, &dao, proj.id, &jm);
+    CHECK(dag.run_cell(c_sim2, /*cascade_downstream=*/true, /*force_sync=*/false));
+    CHECK(dag.running_or_queued_count() >= 1u);
+    jm.wait();
+    CHECK(dag.poll_async_completions());
+    CHECK(dag.find_cell(c_sim2)->state == tvb::workbench::CellState::Clean);
+    CHECK(dag.find_cell(c_fc2)->state == tvb::workbench::CellState::Clean);
+  }
+
+  // 9. Cohort parity tools: data.generate_cohort -> analyze.batch_cohort -> sbi.batch_cohort_infer
+  {
+    auto p2 = dao.create_project("Cohort_Parity_Test");
+    CHECK(p2.has_value());
+    wb.bind_project(&dao, p2->id, &jm);
+
+    auto coh = wb.invoke_tool("data.generate_cohort",
+                              {{"n_subjects", 2}, {"tag", "STUDY"}, {"length_ms", 40.0}});
+    if (!coh.ok) std::cerr << "  generate_cohort err: " << coh.error << "\n";
+    CHECK(coh.ok && coh.created_gids.size() == 6u);
+
+    auto bfc = wb.invoke_tool("analyze.batch_cohort", {{"kind", "fc"}});
+    if (!bfc.ok) std::cerr << "  batch_cohort err: " << bfc.error << "\n";
+    CHECK(bfc.ok && !bfc.scenes.empty() && bfc.scenes[0].has_heatmap);
+    CHECK(bfc.payload.contains("cohort_mean_gid") &&
+          !bfc.payload["cohort_mean_gid"].get<std::string>().empty());
+
+    // Train a quick posterior on the cohort mosaic and run sbi.batch_cohort_infer
+    auto bank = wb.invoke_tool("sbi.sample_bank", {{"n_sims", 24}, {"length_ms", 40.0}, {"burn_in_ms", 5.0}});
+    CHECK(bank.ok);
+    auto post = wb.invoke_tool("sbi.train_posterior", {{"estimator", "MDN"}, {"n_epochs", 8}});
+    CHECK(post.ok);
+    auto cinf = wb.invoke_tool("sbi.batch_cohort_infer", {{"n_samples", 60}, {"param_dim", 0}});
+    if (!cinf.ok) std::cerr << "  sbi.batch_cohort_infer err: " << cinf.error << "\n";
+    CHECK(cinf.ok && cinf.created_gids.size() == 2u);
+    CHECK(!cinf.scenes.empty() && !cinf.scenes[0].polylines.empty() &&
+          !cinf.scenes[0].markers.empty());
+  }
 }
 
 }  // namespace

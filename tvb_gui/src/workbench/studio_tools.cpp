@@ -3,7 +3,9 @@
 #include "../analyzers/native_analyzers.hpp"
 #include "../app/job_manager.hpp"
 #include "../core/datatypes.hpp"
+#include "../core/model_catalog_data.hpp"
 #include "../dao/project_dao.hpp"
+#include "../io/data_downloader.hpp"
 #include "../io/importers.hpp"
 
 #include <algorithm>
@@ -29,19 +31,24 @@ void require_dao(const WorkbenchContext& ctx, const char* tool_id) {
   }
 }
 
+std::string resolve_gid_optional(tvb_gui::dao::ProjectDao& dao, int64_t project_id,
+                                 const std::string& explicit_gid,
+                                 const std::string& type_filter) {
+  if (!explicit_gid.empty()) return explicit_gid;
+  const auto recs = dao.list_datatypes(project_id);
+  for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
+    if (datatype_matches_filter(it->type, type_filter)) {
+      return it->gid;
+    }
+  }
+  return {};
+}
+
 std::string resolve_gid_or_latest(tvb_gui::dao::ProjectDao& dao, int64_t project_id,
                                   const std::string& explicit_gid,
                                   const std::string& type_filter) {
-  if (!explicit_gid.empty()) return explicit_gid;
-  const auto recs = dao.list_datatypes(project_id);
-  for (const auto& r : recs) {
-    if (type_filter.empty() || r.type == type_filter ||
-        r.type.find(type_filter) != std::string::npos ||
-        (type_filter == "MosaicConfig" && r.type.find("Mosaic") != std::string::npos) ||
-        (type_filter == "TimeSeries" && r.type.find("TimeSeries") != std::string::npos)) {
-      return r.gid;
-    }
-  }
+  std::string gid = resolve_gid_optional(dao, project_id, explicit_gid, type_filter);
+  if (!gid.empty()) return gid;
   throw std::runtime_error("No datatype matching '" + type_filter +
                            "' found in active project (create a Synthetic Brain Kit first)");
 }
@@ -163,6 +170,121 @@ Plot2DScene make_heatmap_scene(const std::string& id, const std::string& title,
   sc.heatmap.vmin = vmin;
   sc.heatmap.vmax = vmax;
   return sc;
+}
+
+std::vector<std::string> builtin_model_names() {
+  std::vector<std::string> names;
+  const auto& cat = tvb_gui::builtin_model_catalog();
+  names.reserve(cat.size());
+  // Put widely used models first for convenient chip cycling, followed by remaining catalog entries
+  const std::vector<std::string> preferred = {
+      "Generic2dOscillator", "MontbrioPazoRoxin", "ReducedWongWang",
+      "Kuramoto", "SupHopf", "WilsonCowan", "Epileptor"};
+  for (const auto& p : preferred) {
+    for (const auto& e : cat) {
+      if (e.name == p) {
+        names.push_back(e.name);
+        break;
+      }
+    }
+  }
+  for (const auto& e : cat) {
+    if (std::find(names.begin(), names.end(), e.name) == names.end()) {
+      names.push_back(e.name);
+    }
+  }
+  return names;
+}
+
+bool make_matrix_analysis_scene(const std::string& kind,
+                                const tvb_gui::MatrixAnalysisData& mat,
+                                Plot2DScene& out_scene,
+                                const std::string& id_prefix = "analyzer_") {
+  if (kind == "fourier" && mat.shape.size() == 2u && !mat.frequencies.empty()) {
+    const int n_ch = static_cast<int>(mat.shape[0]);
+    const int n_f = static_cast<int>(mat.shape[1]);
+    std::vector<double> mean_psd(static_cast<size_t>(n_f), 0.0);
+    for (int c = 0; c < n_ch; ++c) {
+      for (int f = 0; f < n_f; ++f) {
+        const size_t idx = static_cast<size_t>(c) * n_f + f;
+        if (idx < mat.array_data.size() && std::isfinite(mat.array_data[idx])) {
+          mean_psd[f] += mat.array_data[idx] / std::max(1, n_ch);
+        }
+      }
+    }
+    Plot2DScene sc;
+    sc.id = id_prefix + "fourier";
+    sc.title = mat.title.empty() ? "Mean Welch Power Spectral Density" : mat.title;
+    sc.x_label = "Frequency (Hz)";
+    sc.y_label = "Power";
+    sc.x_min = mat.frequencies.front();
+    sc.x_max = mat.frequencies.back();
+    double ymax = 1e-6;
+    for (double v : mean_psd) ymax = std::max(ymax, v);
+    sc.y_min = 0.0;
+    sc.y_max = ymax * 1.1;
+    sc.polylines.push_back({"Mean PSD", mat.frequencies, mean_psd, 0x38BDF8FFu, false, 2.0f});
+    out_scene = std::move(sc);
+    return true;
+  }
+  if (kind == "pca" && !mat.time_axis.empty()) {
+    Plot2DScene sc;
+    sc.id = id_prefix + "pca";
+    sc.title = mat.title.empty() ? "PCA Explained Variance Scree" : mat.title;
+    sc.x_label = "Component";
+    sc.y_label = "Variance Ratio";
+    std::vector<double> xs(mat.time_axis.size());
+    for (size_t i = 0; i < xs.size(); ++i) xs[i] = static_cast<double>(i + 1);
+    sc.x_min = 1.0;
+    sc.x_max = std::max(2.0, static_cast<double>(xs.size()));
+    sc.y_min = 0.0;
+    sc.y_max = 1.05;
+    sc.polylines.push_back({"Explained Var", xs, mat.time_axis, 0x22C55EFFu, false, 2.2f});
+    out_scene = std::move(sc);
+    return true;
+  }
+  if (kind == "mse" && mat.shape.size() == 2u && !mat.frequencies.empty()) {
+    const int n_ch = static_cast<int>(mat.shape[0]);
+    const int n_sc = static_cast<int>(mat.shape[1]);
+    std::vector<double> mean_ent(static_cast<size_t>(n_sc), 0.0);
+    for (int c = 0; c < n_ch; ++c) {
+      for (int s = 0; s < n_sc; ++s) {
+        const size_t idx = static_cast<size_t>(c) * n_sc + s;
+        if (idx < mat.array_data.size() && std::isfinite(mat.array_data[idx])) {
+          mean_ent[s] += mat.array_data[idx] / std::max(1, n_ch);
+        }
+      }
+    }
+    Plot2DScene sc;
+    sc.id = id_prefix + "mse";
+    sc.title = mat.title.empty() ? "Multiscale Sample Entropy (Mean)" : mat.title;
+    sc.x_label = "Scale Factor";
+    sc.y_label = "Sample Entropy";
+    sc.x_min = mat.frequencies.front();
+    sc.x_max = mat.frequencies.back();
+    double ymax = 0.5;
+    for (double v : mean_ent) ymax = std::max(ymax, v);
+    sc.y_min = 0.0;
+    sc.y_max = ymax * 1.15;
+    sc.polylines.push_back({"Mean MSE", mat.frequencies, mean_ent, 0xF59E0BFFu, false, 2.2f});
+    out_scene = std::move(sc);
+    return true;
+  }
+  if (mat.shape.size() >= 2u) {
+    const int r = static_cast<int>(mat.shape[mat.shape.size() - 2]);
+    const int c = static_cast<int>(mat.shape[mat.shape.size() - 1]);
+    if (r <= 0 || c <= 0) return false;
+    std::vector<double> slice(static_cast<size_t>(r * c), 0.0);
+    if (mat.array_data.size() >= slice.size()) {
+      std::copy(mat.array_data.begin(), mat.array_data.begin() + slice.size(), slice.begin());
+    }
+    const bool div = (kind == "fc" || kind == "fcd" || kind == "xcorr");
+    out_scene = make_heatmap_scene(
+        id_prefix + kind, mat.title.empty() ? ("Analyzer: " + kind) : mat.title,
+        "Col", "Row", r, c, slice, div);
+    return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -396,9 +518,251 @@ ToolResult run_data_lesion_connectivity(const WorkbenchContext& ctx, const nlohm
   return res;
 }
 
+ToolSpec spec_data_generate_cohort() {
+  ToolSpec s;
+  s.id = "data.generate_cohort";
+  s.title = "Generate Synthetic Cohort";
+  s.category = "data";
+  s.description =
+      "Generate N synthetic subjects (Connectivity + Mosaic + simulated TimeSeries) "
+      "with staggered coupling inside the active project.";
+  s.exec_mode = ToolExecMode::Queued;
+  s.params = {
+      {"n_subjects", "Subjects", ParamKind::Int, "Number of synthetic subjects", 4, 2, 12, true, {}, ""},
+      {"tag", "Cohort Tag", ParamKind::String, "User tag assigned to cohort records", "STUDY", 0, 0, false, {}, ""},
+      {"length_ms", "Sim Length (ms)", ParamKind::Float, "Per-subject simulation duration", 80.0, 20.0, 500.0, true, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_data_generate_cohort(const WorkbenchContext& ctx, const nlohmann::json& req,
+                                    const std::atomic<bool>* cancel_flag) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "data.generate_cohort";
+  try {
+    require_dao(ctx, "data.generate_cohort");
+    const int n_subj = std::clamp(req.value("n_subjects", 4), 2, 12);
+    const std::string tag = req.value("tag", std::string("STUDY"));
+    const double len_ms = std::clamp(req.value("length_ms", 80.0), 20.0, 500.0);
+
+    tvb_gui::app::JobManager local_jm;
+    if (!local_jm.launch_synthetic_cohort_generation(*ctx.dao, ctx.project_id, n_subj, tag, len_ms)) {
+      throw std::runtime_error("Failed to launch synthetic cohort generation");
+    }
+    auto ev = wait_local_job(local_jm, cancel_flag);
+    if (!ev.success) {
+      throw std::runtime_error(ev.message.empty() ? "Cohort generation failed" : ev.message);
+    }
+
+    std::vector<std::string> conn_gids, mosaic_gids, ts_gids;
+    for (size_t i = 0; i < ev.created_gids.size(); ++i) {
+      const std::string ty = (i < ev.created_types.size()) ? ev.created_types[i] : "";
+      if (datatype_matches_filter(ty, "Connectivity")) conn_gids.push_back(ev.created_gids[i]);
+      else if (datatype_matches_filter(ty, "MosaicNetwork")) mosaic_gids.push_back(ev.created_gids[i]);
+      else if (datatype_matches_filter(ty, "TimeSeries")) ts_gids.push_back(ev.created_gids[i]);
+    }
+
+    res.ok = true;
+    res.created_gids = ev.created_gids;
+    res.created_types = ev.created_types;
+    res.summary = ev.message.empty()
+                      ? ("Generated " + std::to_string(n_subj) + "-subject cohort [" + tag + "]")
+                      : ev.message;
+    res.payload = {
+        {"n_subjects", n_subj},
+        {"tag", tag},
+        {"length_ms", len_ms},
+        {"conn_gids", conn_gids},
+        {"mosaic_gids", mosaic_gids},
+        {"ts_gids", ts_gids},
+        {"gids", ev.created_gids},
+        {"types", ev.created_types},
+    };
+    if (!ts_gids.empty()) {
+      if (auto ts = ctx.dao->load_timeseries(ts_gids.front())) {
+        res.scenes.push_back(make_timeseries_scene(*ts));
+      }
+    }
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+ToolSpec spec_data_download_starter_pack() {
+  ToolSpec s;
+  s.id = "data.download_starter_pack";
+  s.title = "Download TVB Starter Pack";
+  s.category = "data";
+  s.description =
+      "Download and import TVB's standard starter datasets (connectivity_76, cortex_16384, "
+      "regionMapping_16k_76, eeg_brainstorm_65, and EEG projection matrix) into the active project.";
+  s.exec_mode = ToolExecMode::Queued;
+  s.params = {};
+  return s;
+}
+
+ToolResult run_data_download_starter_pack(const WorkbenchContext& ctx, const nlohmann::json& /*req*/,
+                                          const std::atomic<bool>* cancel_flag) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "data.download_starter_pack";
+  try {
+    require_dao(ctx, "data.download_starter_pack");
+    std::vector<std::string> gids;
+    std::string err;
+    if (!tvb_gui::io::download_and_import_starter_pack(
+            *ctx.dao, ctx.project_id, &gids, cancel_flag, nullptr, &err)) {
+      throw std::runtime_error(err.empty() ? "Starter pack download failed" : err);
+    }
+    std::vector<std::string> types;
+    types.reserve(gids.size());
+    for (const auto& g : gids) {
+      if (auto rec = ctx.dao->find_record(g)) types.push_back(rec->type);
+      else types.push_back("Unknown");
+    }
+    res.ok = true;
+    res.created_gids = gids;
+    res.created_types = types;
+    res.summary = "Downloaded & imported TVB Starter Pack (" + std::to_string(gids.size()) + " datatypes)";
+    res.payload = {{"gids", gids}, {"types", types}};
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
 // ===========================================================================
 // 2. SIMULATION & PARAMETER SWEEP TOOLS
 // ===========================================================================
+
+ToolSpec spec_mosaic_configure() {
+  ToolSpec s;
+  s.id = "mosaic.configure";
+  s.title = "Configure Mosaic Network";
+  s.category = "simulate";
+  s.description =
+      "Clone an existing MosaicNetwork (or create one from the active Connectivity), apply "
+      "neural mass model, coupling, noise, and length overrides, and store in ProjectDAO.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"mosaic_gid", "Base Mosaic", ParamKind::DatatypeRef, "Base MosaicNetwork GID (empty = latest or build from Connectivity)", "", 0, 0, false, {}, "MosaicNetwork"},
+      {"model", "Neural Mass Model", ParamKind::Enum, "TVB neural mass model", "Generic2dOscillator", 0, 0, false, builtin_model_names(), ""},
+      {"coupling", "Coupling (a)", ParamKind::Float, "Intra-network linear coupling strength", 0.15, 0.0, 2.0, true, {}, ""},
+      {"noise", "Noise (nsig)", ParamKind::Float, "Additive Gaussian noise amplitude", 0.001, 0.0, 0.2, true, {}, ""},
+      {"length_ms", "Sim Length (ms)", ParamKind::Float, "Simulation duration in milliseconds", 120.0, 20.0, 2000.0, true, {}, ""},
+      {"title", "Title (optional)", ParamKind::String, "Custom Mosaic title", "", 0, 0, false, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_mosaic_configure(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "mosaic.configure";
+  try {
+    require_dao(ctx, "mosaic.configure");
+    const std::string model = req.value("model", std::string("Generic2dOscillator"));
+    const double coupling = std::clamp(req.value("coupling", 0.15), 0.0, 2.0);
+    const double noise = std::clamp(req.value("noise", 0.001), 0.0, 0.2);
+    const double length_ms = std::clamp(req.value("length_ms", 120.0), 20.0, 2000.0);
+    const std::string custom_title = req.value("title", std::string());
+
+    std::string base_mos_gid = resolve_gid_optional(
+        *ctx.dao, ctx.project_id, req.value("mosaic_gid", std::string()), "MosaicNetwork");
+    std::optional<tvb_gui::MosaicConfigData> base_mos;
+    if (!base_mos_gid.empty()) {
+      base_mos = ctx.dao->load_mosaic(base_mos_gid);
+    }
+
+    std::string conn_gid = req.value("conn_gid", std::string());
+    if (conn_gid.empty() && base_mos && !base_mos->connectivity_gid.is_null()) {
+      conn_gid = base_mos->connectivity_gid.str();
+    }
+    conn_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, conn_gid, "Connectivity");
+    std::optional<tvb_gui::ConnectivityData> conn_opt;
+    if (!conn_gid.empty()) {
+      conn_opt = ctx.dao->load_connectivity(conn_gid);
+    }
+
+    tvb_gui::MosaicConfigData mos;
+    std::vector<std::string> inputs;
+    if (base_mos) {
+      mos = *base_mos;
+      inputs.push_back(base_mos_gid);
+      if (conn_opt && mos.connectivity_gid.is_null()) mos.connectivity_gid = conn_opt->gid;
+    } else if (conn_opt) {
+      mos = tvb_gui::MosaicConfigData::make_default_for_connectivity(*conn_opt, model);
+      inputs.push_back(conn_gid);
+    } else {
+      throw std::runtime_error(
+          "mosaic.configure: requires an existing MosaicNetwork or Connectivity in the active project");
+    }
+
+    mos.gid = tvb_gui::Uuid::generate();
+    mos.simulation_length_ms = length_ms;
+    if (mos.subnets.empty() && conn_opt) {
+      auto def = tvb_gui::MosaicConfigData::make_default_for_connectivity(*conn_opt, model);
+      mos.subnets = std::move(def.subnets);
+      if (mos.monitors.empty()) mos.monitors = std::move(def.monitors);
+    }
+    for (auto& sn : mos.subnets) {
+      if (!model.empty() && sn.model_name != model) {
+        sn.apply_model_defaults(model);
+      }
+      sn.intra_a = coupling;
+      sn.noise_nsig = noise;
+      if (noise > 0.0) {
+        if (sn.integrator == tvb::ir::IntegratorKind::Heun)
+          sn.integrator = tvb::ir::IntegratorKind::HeunStochastic;
+        else if (sn.integrator == tvb::ir::IntegratorKind::Euler)
+          sn.integrator = tvb::ir::IntegratorKind::EulerStochastic;
+        else if (sn.integrator == tvb::ir::IntegratorKind::Identity)
+          sn.integrator = tvb::ir::IntegratorKind::IdentityStochastic;
+      }
+    }
+
+    if (!custom_title.empty()) {
+      mos.title = custom_title;
+    } else {
+      char tbuf[128];
+      std::snprintf(tbuf, sizeof(tbuf), "%s (G=%.3g, sig=%.3g, %.0fms)",
+                    model.c_str(), coupling, noise, length_ms);
+      mos.title = tbuf;
+    }
+
+    const int64_t op = ctx.dao->register_operation(ctx.project_id, "MosaicConfigure", "4-FINISHED", inputs);
+    std::string err;
+    if (!ctx.dao->store_mosaic(ctx.project_id, mos, conn_opt ? &(*conn_opt) : nullptr, op, inputs, &err)) {
+      throw std::runtime_error("Failed storing MosaicConfig: " + err);
+    }
+
+    res.ok = true;
+    res.created_gids = {mos.gid.str()};
+    res.created_types = {"MosaicNetwork"};
+    res.summary = "Configured Mosaic '" + mos.title + "'";
+    res.payload = {
+        {"mosaic_gid", mos.gid.str()},
+        {"conn_gid", conn_gid},
+        {"base_mosaic_gid", base_mos_gid},
+        {"model", model},
+        {"coupling", coupling},
+        {"noise", noise},
+        {"length_ms", length_ms},
+        {"title", mos.title},
+    };
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
 
 ToolSpec spec_sim_run_mosaic() {
   ToolSpec s;
@@ -997,76 +1361,9 @@ ToolResult run_analyze_run(const WorkbenchContext& ctx, const nlohmann::json& re
     }
 
     // Build frontend-agnostic Plot2DScene tailored to analyzer output shape
-    if (kind == "fourier" && mat.shape.size() == 2u && !mat.frequencies.empty()) {
-      const int n_ch = static_cast<int>(mat.shape[0]);
-      const int n_f = static_cast<int>(mat.shape[1]);
-      std::vector<double> mean_psd(static_cast<size_t>(n_f), 0.0);
-      for (int c = 0; c < n_ch; ++c) {
-        for (int f = 0; f < n_f; ++f) {
-          mean_psd[f] += mat.array_data[static_cast<size_t>(c) * n_f + f] / std::max(1, n_ch);
-        }
-      }
-      Plot2DScene sc;
-      sc.id = "analyzer_fourier";
-      sc.title = "Mean Welch Power Spectral Density";
-      sc.x_label = "Frequency (Hz)";
-      sc.y_label = "Power";
-      sc.x_min = mat.frequencies.front();
-      sc.x_max = mat.frequencies.back();
-      double ymax = 1e-6;
-      for (double v : mean_psd) ymax = std::max(ymax, v);
-      sc.y_min = 0.0;
-      sc.y_max = ymax * 1.1;
-      sc.polylines.push_back({"Mean PSD", mat.frequencies, mean_psd, 0x38BDF8FFu, false, 2.0f});
+    Plot2DScene sc;
+    if (make_matrix_analysis_scene(kind, mat, sc, "analyzer_")) {
       res.scenes.push_back(std::move(sc));
-    } else if (kind == "pca" && !mat.time_axis.empty()) {
-      Plot2DScene sc;
-      sc.id = "analyzer_pca";
-      sc.title = "PCA Explained Variance Scree";
-      sc.x_label = "Component";
-      sc.y_label = "Variance Ratio";
-      std::vector<double> xs(mat.time_axis.size());
-      for (size_t i = 0; i < xs.size(); ++i) xs[i] = static_cast<double>(i + 1);
-      sc.x_min = 1.0;
-      sc.x_max = std::max(2.0, static_cast<double>(xs.size()));
-      sc.y_min = 0.0;
-      sc.y_max = 1.05;
-      sc.polylines.push_back({"Explained Var", xs, mat.time_axis, 0x22C55EFFu, false, 2.2f});
-      res.scenes.push_back(std::move(sc));
-    } else if (kind == "mse" && mat.shape.size() == 2u && !mat.frequencies.empty()) {
-      const int n_ch = static_cast<int>(mat.shape[0]);
-      const int n_sc = static_cast<int>(mat.shape[1]);
-      std::vector<double> mean_ent(static_cast<size_t>(n_sc), 0.0);
-      for (int c = 0; c < n_ch; ++c) {
-        for (int s = 0; s < n_sc; ++s) {
-          const double v = mat.array_data[static_cast<size_t>(c) * n_sc + s];
-          if (std::isfinite(v)) mean_ent[s] += v / std::max(1, n_ch);
-        }
-      }
-      Plot2DScene sc;
-      sc.id = "analyzer_mse";
-      sc.title = "Multiscale Sample Entropy (Mean)";
-      sc.x_label = "Scale Factor";
-      sc.y_label = "Sample Entropy";
-      sc.x_min = mat.frequencies.front();
-      sc.x_max = mat.frequencies.back();
-      double ymax = 0.5;
-      for (double v : mean_ent) ymax = std::max(ymax, v);
-      sc.y_min = 0.0;
-      sc.y_max = ymax * 1.15;
-      sc.polylines.push_back({"Mean MSE", mat.frequencies, mean_ent, 0xF59E0BFFu, false, 2.2f});
-      res.scenes.push_back(std::move(sc));
-    } else if (mat.shape.size() >= 2u) {
-      int r = static_cast<int>(mat.shape[mat.shape.size() - 2]);
-      int c = static_cast<int>(mat.shape[mat.shape.size() - 1]);
-      std::vector<double> slice(static_cast<size_t>(r * c), 0.0);
-      if (mat.array_data.size() >= slice.size()) {
-        std::copy(mat.array_data.begin(), mat.array_data.begin() + slice.size(), slice.begin());
-      }
-      const bool div = (kind == "fc" || kind == "fcd" || kind == "xcorr");
-      res.scenes.push_back(make_heatmap_scene(
-          "analyzer_" + kind, mat.title.empty() ? ("Analyzer: " + kind) : mat.title,
-          "Col", "Row", r, c, slice, div));
     }
 
     res.ok = true;
@@ -1074,6 +1371,559 @@ ToolResult run_analyze_run(const WorkbenchContext& ctx, const nlohmann::json& re
     res.created_types = {"MatrixAnalysis"};
     res.summary = "Computed " + kind + " analysis (" + mat.title + ")";
     res.payload = {{"analysis_gid", mat.gid.str()}, {"kind", kind}, {"shape", mat.shape}};
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+// ===========================================================================
+// 5. COHORT BATCH ANALYZER, COHORT SBI, 3D BRAIN VIZ & BRANCH DIFF TOOLS
+// ===========================================================================
+
+ToolSpec spec_analyze_batch_cohort() {
+  ToolSpec s;
+  s.id = "analyze.batch_cohort";
+  s.title = "Batch Cohort Analyzer";
+  s.category = "analyze";
+  s.description =
+      "Run an analyzer across all TimeSeries in the active project, compute and store a "
+      "COHORT_MEAN MatrixAnalysis, and emit its heatmap/curve Plot2DScene.";
+  s.exec_mode = ToolExecMode::Queued;
+  s.params = {
+      {"kind", "Analyzer", ParamKind::Enum, "Signal analyzer to run across cohort", "fc", 0, 0, false,
+       {"fc", "fcd", "xcorr", "fourier", "coherence", "wavelet", "pca", "mse"}, ""},
+  };
+  return s;
+}
+
+ToolResult run_analyze_batch_cohort(const WorkbenchContext& ctx, const nlohmann::json& req,
+                                    const std::atomic<bool>* cancel_flag) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "analyze.batch_cohort";
+  try {
+    require_dao(ctx, "analyze.batch_cohort");
+    const std::string kind = req.value("kind", std::string("fc"));
+    const auto recs = ctx.dao->list_datatypes(ctx.project_id);
+    std::vector<tvb_gui::dao::DataTypeRecord> ts_recs;
+    for (const auto& r : recs) {
+      if (datatype_matches_filter(r.type, "TimeSeries")) ts_recs.push_back(r);
+    }
+    if (ts_recs.empty()) {
+      throw std::runtime_error("analyze.batch_cohort: no TimeSeries found in active project");
+    }
+
+    std::vector<double> mean_acc;
+    std::vector<int64_t> mean_shape;
+    tvb_gui::MatrixAnalysisData mean_tmpl;
+    std::vector<std::string> mean_inputs;
+    std::vector<std::string> subject_gids;
+    int mean_count = 0;
+
+    for (const auto& rec : ts_recs) {
+      if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+        throw std::runtime_error("Batch cohort analysis cancelled");
+      }
+      auto ts = ctx.dao->load_timeseries(rec.gid);
+      if (!ts) continue;
+
+      tvb_gui::MatrixAnalysisData mat;
+      if (kind == "fc") mat = tvb_gui::analyzers::compute_pearson_fc(*ts);
+      else if (kind == "fcd") mat = tvb_gui::analyzers::compute_fcd(*ts, 20, 4);
+      else if (kind == "xcorr") mat = tvb_gui::analyzers::compute_cross_correlation(*ts, 16);
+      else if (kind == "fourier") mat = tvb_gui::analyzers::compute_fourier_spectrum(*ts);
+      else if (kind == "coherence") mat = tvb_gui::analyzers::compute_coherence_spectrum(*ts, 64);
+      else if (kind == "wavelet") mat = tvb_gui::analyzers::compute_wavelet_scalogram(*ts, 2.0, 45.0, 16, 6.0, 96);
+      else if (kind == "pca") mat = tvb_gui::analyzers::compute_pca(*ts);
+      else if (kind == "mse") mat = tvb_gui::analyzers::compute_mse(*ts, 8);
+      else throw std::invalid_argument("Unknown cohort analyzer kind '" + kind + "'");
+
+      mat.subject = rec.subject;
+      mat.user_tags = rec.user_tags;
+      if (!rec.subject.empty() && rec.subject != "John Doe") {
+        mat.title = rec.subject + " - " + mat.analysis_kind;
+      }
+
+      const int64_t op = ctx.dao->register_operation(ctx.project_id, "CohortAnalyzer_" + kind, "4-FINISHED", {rec.gid});
+      std::string err;
+      if (!ctx.dao->store_matrix_analysis(ctx.project_id, mat, op, {rec.gid}, &err)) {
+        throw std::runtime_error("Failed storing subject analysis: " + err);
+      }
+      res.created_gids.push_back(mat.gid.str());
+      res.created_types.push_back("MatrixAnalysis");
+      subject_gids.push_back(mat.gid.str());
+
+      if (mean_count == 0) {
+        mean_shape = mat.shape;
+        mean_acc = mat.array_data;
+        mean_tmpl = mat;
+        mean_inputs.push_back(mat.gid.str());
+        mean_count = 1;
+      } else if (mat.shape == mean_shape && mat.array_data.size() == mean_acc.size()) {
+        for (size_t k = 0; k < mean_acc.size(); ++k) {
+          if (std::isfinite(mat.array_data[k])) mean_acc[k] += mat.array_data[k];
+        }
+        mean_inputs.push_back(mat.gid.str());
+        ++mean_count;
+      }
+    }
+
+    if (mean_count <= 0 || mean_acc.empty()) {
+      throw std::runtime_error("analyze.batch_cohort: produced no valid subject analyses");
+    }
+
+    for (double& v : mean_acc) v /= static_cast<double>(mean_count);
+    tvb_gui::MatrixAnalysisData grp;
+    grp.analysis_kind = mean_tmpl.analysis_kind;
+    grp.title = "CohortMean_" + mean_tmpl.analysis_kind + "_N" + std::to_string(mean_count);
+    grp.subject = "COHORT_MEAN";
+    grp.user_tags[0] = "COHORT_MEAN";
+    grp.shape = std::move(mean_shape);
+    grp.array_data = std::move(mean_acc);
+    grp.labels = mean_tmpl.labels;
+    grp.frequencies = mean_tmpl.frequencies;
+    grp.time_axis = mean_tmpl.time_axis;
+    grp.connectivity_gid = mean_tmpl.connectivity_gid;
+
+    const int64_t mop = ctx.dao->register_operation(ctx.project_id, "CohortMean_" + kind, "4-FINISHED", mean_inputs);
+    std::string merr;
+    if (!ctx.dao->store_matrix_analysis(ctx.project_id, grp, mop, mean_inputs, &merr)) {
+      throw std::runtime_error("Failed storing COHORT_MEAN: " + merr);
+    }
+    res.created_gids.push_back(grp.gid.str());
+    res.created_types.push_back("MatrixAnalysis");
+
+    Plot2DScene sc;
+    if (make_matrix_analysis_scene(kind, grp, sc, "cohort_mean_")) {
+      res.scenes.push_back(std::move(sc));
+    }
+
+    res.ok = true;
+    res.summary = "Computed cohort " + kind + " across " + std::to_string(mean_count) +
+                  " TimeSeries + stored COHORT_MEAN";
+    res.payload = {
+        {"cohort_mean_gid", grp.gid.str()},
+        {"kind", kind},
+        {"n_subjects", mean_count},
+        {"subject_gids", subject_gids},
+    };
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+ToolSpec spec_sbi_batch_cohort_infer() {
+  ToolSpec s;
+  s.id = "sbi.batch_cohort_infer";
+  s.title = "SBI Batch Cohort Inference";
+  s.category = "sbi";
+  s.description =
+      "Run amortized posterior inference across all TimeSeries in the active project, "
+      "store a PosteriorResult per subject, and plot credible intervals + mean/MAP markers.";
+  s.exec_mode = ToolExecMode::Queued;
+  s.params = {
+      {"posterior_gid", "Posterior", ParamKind::DatatypeRef, "AmortizedPosterior GID (empty = latest)", "", 0, 0, false, {}, "AmortizedPosterior"},
+      {"n_samples", "Posterior Draws", ParamKind::Int, "Posterior samples per subject", 200, 50, 1000, true, {}, ""},
+      {"param_dim", "Plot Param Dim", ParamKind::Int, "Parameter index to plot in summary scene", 0, 0, 4, true, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_sbi_batch_cohort_infer(const WorkbenchContext& ctx, const nlohmann::json& req,
+                                      const std::atomic<bool>* cancel_flag) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "sbi.batch_cohort_infer";
+  try {
+    require_dao(ctx, "sbi.batch_cohort_infer");
+    const std::string post_gid = resolve_gid_or_latest(
+        *ctx.dao, ctx.project_id, req.value("posterior_gid", std::string()), "AmortizedPosterior");
+    auto post_opt = ctx.dao->load_posterior(post_gid);
+    if (!post_opt) throw std::runtime_error("Could not load AmortizedPosterior " + post_gid);
+
+    const auto recs = ctx.dao->list_datatypes(ctx.project_id);
+    std::vector<std::string> ts_gids;
+    std::string fallback_conn_gid;
+    for (const auto& r : recs) {
+      if (datatype_matches_filter(r.type, "TimeSeries")) ts_gids.push_back(r.gid);
+      if (datatype_matches_filter(r.type, "Connectivity")) fallback_conn_gid = r.gid;
+    }
+    if (ts_gids.empty()) {
+      throw std::runtime_error("sbi.batch_cohort_infer: no TimeSeries found in active project");
+    }
+
+    std::optional<tvb_gui::ConnectivityData> fallback_conn;
+    if (!fallback_conn_gid.empty()) {
+      fallback_conn = ctx.dao->load_connectivity(fallback_conn_gid);
+    }
+
+    const int n_samples = std::clamp(req.value("n_samples", 200), 50, 1000);
+    const int req_dim = std::clamp(req.value("param_dim", 0), 0, 4);
+
+    tvb_gui::app::JobManager local_jm;
+    if (!local_jm.launch_cohort_inference(
+            *ctx.dao, ctx.project_id, *post_opt, ts_gids, n_samples, 20.0,
+            fallback_conn ? &(*fallback_conn) : nullptr)) {
+      throw std::runtime_error("Failed to launch cohort SBI inference");
+    }
+    auto ev = wait_local_job(local_jm, cancel_flag);
+    if (!ev.success || ev.created_gids.empty()) {
+      throw std::runtime_error(ev.message.empty() ? "Cohort SBI inference failed" : ev.message);
+    }
+
+    // Build cohort credible-interval summary Plot2DScene
+    Plot2DScene sc;
+    sc.id = "sbi_cohort_ci";
+    std::string pname = "theta_" + std::to_string(req_dim);
+    double ymin = std::numeric_limits<double>::infinity();
+    double ymax = -std::numeric_limits<double>::infinity();
+
+    PlotPolyline q05_env, q95_env, mean_line;
+    q05_env.label = "5% Quantile";
+    q05_env.color_rgba = 0x64748BFFu;
+    q05_env.dashed = true;
+    q05_env.width = 1.4f;
+    q95_env.label = "95% Quantile";
+    q95_env.color_rgba = 0x64748BFFu;
+    q95_env.dashed = true;
+    q95_env.width = 1.4f;
+    mean_line.label = "Posterior Mean";
+    mean_line.color_rgba = 0x38BDF8FFu;
+    mean_line.width = 2.0f;
+
+    nlohmann::json subj_summaries = nlohmann::json::array();
+    int plotted = 0;
+    for (size_t i = 0; i < ev.created_gids.size(); ++i) {
+      auto pr = ctx.dao->load_posterior_result(ev.created_gids[i]);
+      if (!pr || pr->param_dim <= 0) continue;
+      const int d = std::clamp(req_dim, 0, static_cast<int>(pr->param_dim) - 1);
+      if (plotted == 0 && static_cast<size_t>(d) < pr->param_names.size() && !pr->param_names[d].empty()) {
+        pname = pr->param_names[d];
+      }
+      const double x = static_cast<double>(plotted + 1);
+      const double q05 = (static_cast<size_t>(d) < pr->posterior_q05.size()) ? pr->posterior_q05[d] : 0.0;
+      const double q95 = (static_cast<size_t>(d) < pr->posterior_q95.size()) ? pr->posterior_q95[d] : 0.0;
+      const double mu = (static_cast<size_t>(d) < pr->posterior_mean.size()) ? pr->posterior_mean[d] : 0.0;
+      const double mp = (static_cast<size_t>(d) < pr->map_estimate.size()) ? pr->map_estimate[d] : mu;
+
+      // Vertical 90% credible interval bar per subject
+      PlotPolyline ci;
+      ci.label = (plotted == 0) ? "90% CI" : "";
+      ci.xs = {x, x};
+      ci.ys = {q05, q95};
+      ci.color_rgba = 0x94A3B8FFu;
+      ci.width = 2.4f;
+      sc.polylines.push_back(std::move(ci));
+
+      q05_env.xs.push_back(x);
+      q05_env.ys.push_back(q05);
+      q95_env.xs.push_back(x);
+      q95_env.ys.push_back(q95);
+      mean_line.xs.push_back(x);
+      mean_line.ys.push_back(mu);
+
+      const std::string slbl = (!pr->subject.empty() && pr->subject != "John Doe")
+                                   ? pr->subject
+                                   : ("S" + std::to_string(plotted + 1));
+      sc.markers.push_back({slbl, slbl + " mean=" + std::to_string(mu), x, mu,
+                            "circle_filled", 0x38BDF8FFu, 6.5f, "mean"});
+      sc.markers.push_back({"MAP", slbl + " MAP=" + std::to_string(mp), x, mp,
+                            "diamond", 0x22C55EFFu, 7.0f, "map"});
+
+      ymin = std::min({ymin, q05, q95, mu, mp});
+      ymax = std::max({ymax, q05, q95, mu, mp});
+
+      subj_summaries.push_back({
+          {"result_gid", ev.created_gids[i]},
+          {"subject", slbl},
+          {"mean", mu},
+          {"map", mp},
+          {"q05", q05},
+          {"q95", q95},
+      });
+      ++plotted;
+    }
+
+    if (plotted > 0) {
+      if (q05_env.xs.size() >= 2u) {
+        sc.polylines.push_back(std::move(q05_env));
+        sc.polylines.push_back(std::move(q95_env));
+        sc.polylines.push_back(std::move(mean_line));
+      }
+      sc.title = "Cohort SBI Posterior (" + pname + ", N=" + std::to_string(plotted) + ")";
+      sc.x_label = "Subject Index";
+      sc.y_label = pname;
+      sc.x_min = 0.5;
+      sc.x_max = static_cast<double>(plotted) + 0.5;
+      if (!std::isfinite(ymin) || ymax <= ymin) {
+        sc.y_min = -1.0;
+        sc.y_max = 1.0;
+      } else {
+        const double pad = 0.12 * (ymax - ymin);
+        sc.y_min = ymin - pad;
+        sc.y_max = ymax + pad;
+      }
+      res.scenes.push_back(std::move(sc));
+    }
+
+    res.ok = true;
+    res.created_gids = ev.created_gids;
+    res.created_types = ev.created_types;
+    res.summary = ev.message.empty()
+                      ? ("Inferred posteriors for " + std::to_string(ev.created_gids.size()) + " subject(s)")
+                      : ev.message;
+    res.payload = {
+        {"posterior_gid", post_gid},
+        {"param_dim", req_dim},
+        {"param_name", pname},
+        {"n_inferred", ev.created_gids.size()},
+        {"result_gids", ev.created_gids},
+        {"subjects", std::move(subj_summaries)},
+    };
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+ToolSpec spec_viz_brain() {
+  ToolSpec s;
+  s.id = "viz.brain";
+  s.title = "3D Brain Visualizer";
+  s.category = "viz";
+  s.description =
+      "Resolve cortical Surface, Connectivity, RegionMapping, Sensors, Tracts, and TimeSeries "
+      "from bindings or active project records to drive the 3D Brain Viewport.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"connectivity_gid", "Connectivity", ParamKind::DatatypeRef, "Connectivity GID (empty = latest)", "", 0, 0, false, {}, "Connectivity"},
+      {"surface_gid", "Surface", ParamKind::DatatypeRef, "Surface GID (empty = latest)", "", 0, 0, false, {}, "Surface"},
+      {"timeseries_gid", "TimeSeries", ParamKind::DatatypeRef, "TimeSeries GID for animated activity overlay", "", 0, 0, false, {}, "TimeSeries"},
+      {"mode", "Render Mode", ParamKind::Enum, "3D brain rendering mode", "surface", 0, 0, false,
+       {"surface", "connectome", "sensors", "tracts"}, ""},
+      {"yaw_deg", "Camera Yaw (deg)", ParamKind::Float, "Horizontal orbit angle in degrees", -40.0, -180.0, 180.0, true, {}, ""},
+      {"pitch_deg", "Camera Pitch (deg)", ParamKind::Float, "Vertical orbit angle in degrees", 22.0, -85.0, 85.0, true, {}, ""},
+      {"split_hemispheres", "Split Hemispheres", ParamKind::Bool, "Separate left/right hemispheres", false, 0, 1, false, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_viz_brain(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "viz.brain";
+  try {
+    require_dao(ctx, "viz.brain");
+    const std::string mode = req.value("mode", std::string("surface"));
+    const double yaw_deg = std::clamp(req.value("yaw_deg", -40.0), -180.0, 180.0);
+    const double pitch_deg = std::clamp(req.value("pitch_deg", 22.0), -85.0, 85.0);
+    const bool split_hemi = req.value("split_hemispheres", false);
+
+    std::string conn_req = req.value("connectivity_gid", std::string());
+    if (conn_req.empty()) conn_req = req.value("conn_gid", std::string());
+    std::string surf_req = req.value("surface_gid", std::string());
+    if (surf_req.empty()) surf_req = req.value("surf_gid", std::string());
+    std::string ts_req = req.value("timeseries_gid", std::string());
+    if (ts_req.empty()) ts_req = req.value("ts_gid", std::string());
+
+    const std::string conn_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, conn_req, "Connectivity");
+    const std::string surf_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, surf_req, "Surface");
+    const std::string rm_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, "", "RegionMapping");
+    const std::string sensors_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, "", "Sensors");
+    const std::string tracts_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, "", "Tracts");
+    const std::string ts_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, ts_req, "TimeSeries");
+
+    int bound_count = 0;
+    if (!conn_gid.empty()) ++bound_count;
+    if (!surf_gid.empty()) ++bound_count;
+    if (!rm_gid.empty()) ++bound_count;
+    if (!sensors_gid.empty()) ++bound_count;
+    if (!tracts_gid.empty()) ++bound_count;
+    if (!ts_gid.empty()) ++bound_count;
+
+    res.ok = true;
+    res.summary = "3D Brain (" + mode + ", yaw=" + std::to_string(static_cast<int>(std::lround(yaw_deg))) +
+                  ", pitch=" + std::to_string(static_cast<int>(std::lround(pitch_deg))) +
+                  "): " + std::to_string(bound_count) + " asset(s) bound";
+    res.payload = {
+        {"conn_gid", conn_gid},
+        {"surf_gid", surf_gid},
+        {"rm_gid", rm_gid},
+        {"sensors_gid", sensors_gid},
+        {"tracts_gid", tracts_gid},
+        {"ts_gid", ts_gid},
+        {"mode", mode},
+        {"yaw_deg", yaw_deg},
+        {"pitch_deg", pitch_deg},
+        {"split_hemispheres", split_hemi},
+    };
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+ToolSpec spec_compare_diff() {
+  ToolSpec s;
+  s.id = "compare.diff";
+  s.title = "Compare Matrix Diff (B - A)";
+  s.category = "analyze";
+  s.description =
+      "Compare two MatrixAnalysis records (or automatically pick the two most recent "
+      "shape-compatible matrices), compute B - A, Pearson r, L2 norm, and emit a diverging heatmap.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"analysis_a_gid", "Baseline Analysis (A)", ParamKind::DatatypeRef, "Baseline MatrixAnalysis GID (empty = second latest matching)", "", 0, 0, false, {}, "MatrixAnalysis"},
+      {"analysis_b_gid", "Target Analysis (B)", ParamKind::DatatypeRef, "Comparison MatrixAnalysis GID (empty = latest)", "", 0, 0, false, {}, "MatrixAnalysis"},
+      {"label", "Diff Title", ParamKind::String, "Display title for diff heatmap", "Branch Diff (B - A)", 0, 0, false, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_compare_diff(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "compare.diff";
+  try {
+    require_dao(ctx, "compare.diff");
+    std::string gid_a = req.value("analysis_a_gid", std::string());
+    std::string gid_b = req.value("analysis_b_gid", std::string());
+    const std::string label = req.value("label", std::string("Branch Diff (B - A)"));
+
+    std::optional<tvb_gui::MatrixAnalysisData> mat_a;
+    std::optional<tvb_gui::MatrixAnalysisData> mat_b;
+
+    if (!gid_a.empty()) mat_a = ctx.dao->load_matrix_analysis(gid_a);
+    if (!gid_b.empty()) mat_b = ctx.dao->load_matrix_analysis(gid_b);
+
+    if (!mat_a || !mat_b) {
+      // Scan MatrixAnalysis records newest-first to find matching-shape pair
+      const auto recs = ctx.dao->list_datatypes(ctx.project_id);
+      std::vector<std::pair<std::string, tvb_gui::MatrixAnalysisData>> mats;
+      for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
+        if (!datatype_matches_filter(it->type, "MatrixAnalysis")) continue;
+        if (auto m = ctx.dao->load_matrix_analysis(it->gid)) {
+          if (!m->array_data.empty()) mats.emplace_back(it->gid, std::move(*m));
+        }
+      }
+      if (!mat_a && !mat_b) {
+        // Find two newest with matching shape
+        for (size_t i = 0; i < mats.size() && !mat_b; ++i) {
+          for (size_t j = i + 1; j < mats.size(); ++j) {
+            if (mats[i].second.shape == mats[j].second.shape &&
+                mats[i].second.array_data.size() == mats[j].second.array_data.size()) {
+              gid_b = mats[i].first;
+              mat_b = mats[i].second;
+              gid_a = mats[j].first;
+              mat_a = mats[j].second;
+              break;
+            }
+          }
+        }
+      } else if (mat_b && !mat_a) {
+        for (const auto& kv : mats) {
+          if (kv.first == gid_b) continue;
+          if (kv.second.shape == mat_b->shape &&
+              kv.second.array_data.size() == mat_b->array_data.size()) {
+            gid_a = kv.first;
+            mat_a = kv.second;
+            break;
+          }
+        }
+      } else if (mat_a && !mat_b) {
+        for (const auto& kv : mats) {
+          if (kv.first == gid_a) continue;
+          if (kv.second.shape == mat_a->shape &&
+              kv.second.array_data.size() == mat_a->array_data.size()) {
+            gid_b = kv.first;
+            mat_b = kv.second;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!mat_a || !mat_b) {
+      throw std::runtime_error(
+          "compare.diff: requires two shape-compatible MatrixAnalysis records in active project");
+    }
+    if (mat_a->array_data.size() != mat_b->array_data.size() || mat_a->array_data.empty()) {
+      throw std::runtime_error(
+          "compare.diff: MatrixAnalysis shapes do not match (" +
+          std::to_string(mat_a->array_data.size()) + " vs " +
+          std::to_string(mat_b->array_data.size()) + ")");
+    }
+
+    const size_t n = mat_a->array_data.size();
+    std::vector<double> diff(n, 0.0);
+    double sum_a = 0.0, sum_b = 0.0, l2_sq = 0.0, max_abs = 0.0;
+    size_t valid_n = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const double va = std::isfinite(mat_a->array_data[i]) ? mat_a->array_data[i] : 0.0;
+      const double vb = std::isfinite(mat_b->array_data[i]) ? mat_b->array_data[i] : 0.0;
+      const double d = vb - va;
+      diff[i] = d;
+      l2_sq += d * d;
+      max_abs = std::max(max_abs, std::fabs(d));
+      sum_a += va;
+      sum_b += vb;
+      ++valid_n;
+    }
+    const double l2_norm = std::sqrt(l2_sq);
+    const double mean_a = sum_a / static_cast<double>(std::max<size_t>(1, valid_n));
+    const double mean_b = sum_b / static_cast<double>(std::max<size_t>(1, valid_n));
+    double cov = 0.0, var_a = 0.0, var_b = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      const double va = (std::isfinite(mat_a->array_data[i]) ? mat_a->array_data[i] : 0.0) - mean_a;
+      const double vb = (std::isfinite(mat_b->array_data[i]) ? mat_b->array_data[i] : 0.0) - mean_b;
+      cov += va * vb;
+      var_a += va * va;
+      var_b += vb * vb;
+    }
+    double pearson_r = 0.0;
+    if (var_a > 1e-18 && var_b > 1e-18) {
+      pearson_r = std::clamp(cov / std::sqrt(var_a * var_b), -1.0, 1.0);
+    } else if (l2_norm < 1e-12) {
+      pearson_r = 1.0;
+    }
+
+    int rows = 1, cols = static_cast<int>(n);
+    if (mat_b->shape.size() >= 2u) {
+      rows = static_cast<int>(mat_b->shape[mat_b->shape.size() - 2]);
+      cols = static_cast<int>(mat_b->shape[mat_b->shape.size() - 1]);
+    }
+    const size_t slice_n = static_cast<size_t>(std::max(1, rows) * std::max(1, cols));
+    std::vector<double> slice(slice_n, 0.0);
+    std::copy(diff.begin(), diff.begin() + std::min(diff.size(), slice_n), slice.begin());
+
+    res.scenes.push_back(make_heatmap_scene(
+        "compare_diff", label, "Col", "Row", rows, cols, slice, /*diverging=*/true));
+
+    char sbuf[160];
+    std::snprintf(sbuf, sizeof(sbuf), "%s: r=%.4f, L2=%.4g, max|d|=%.4g (%dx%d)",
+                  label.c_str(), pearson_r, l2_norm, max_abs, rows, cols);
+    res.ok = true;
+    res.summary = sbuf;
+    res.payload = {
+        {"analysis_a_gid", gid_a},
+        {"analysis_b_gid", gid_b},
+        {"label", label},
+        {"pearson_r", pearson_r},
+        {"l2_norm", l2_norm},
+        {"max_abs_diff", max_abs},
+        {"rows", rows},
+        {"cols", cols},
+    };
   } catch (const std::exception& e) {
     res.ok = false;
     res.error = e.what();

@@ -5,6 +5,8 @@
 // identically by Desktop GUI (ImPlot), Terminal UI (FTXUI/Kitty/Braille),
 // and iOS (SwiftUI Canvas).
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -315,6 +317,248 @@ inline nlohmann::json to_json(const WorkflowResult& wr) {
       {"created_gids", wr.created_gids},
       {"created_types", wr.created_types},
   };
+}
+
+// ---------------------------------------------------------------------------
+// JSON Deserialization Helpers (Plot2DScene IR & safe numeric extraction)
+// ---------------------------------------------------------------------------
+
+namespace detail {
+
+inline double json_finite_double(const nlohmann::json& j, const char* key, double def) {
+  if (!j.is_object() || !j.contains(key)) return def;
+  const auto& v = j[key];
+  if (!v.is_number()) return def;
+  const double d = v.get<double>();
+  return std::isfinite(d) ? d : def;
+}
+
+inline float json_finite_float(const nlohmann::json& j, const char* key, float def) {
+  if (!j.is_object() || !j.contains(key)) return def;
+  const auto& v = j[key];
+  if (!v.is_number()) return def;
+  const double d = v.get<double>();
+  return std::isfinite(d) ? static_cast<float>(d) : def;
+}
+
+inline int json_safe_int(const nlohmann::json& j, const char* key, int def) {
+  if (!j.is_object() || !j.contains(key)) return def;
+  const auto& v = j[key];
+  if (v.is_number_integer()) return static_cast<int>(v.get<int64_t>());
+  if (v.is_number()) {
+    const double d = v.get<double>();
+    return std::isfinite(d) ? static_cast<int>(d) : def;
+  }
+  return def;
+}
+
+inline uint32_t json_safe_u32(const nlohmann::json& j, const char* key, uint32_t def) {
+  if (!j.is_object() || !j.contains(key)) return def;
+  const auto& v = j[key];
+  if (v.is_number_unsigned()) return static_cast<uint32_t>(v.get<uint64_t>());
+  if (v.is_number_integer()) return static_cast<uint32_t>(v.get<int64_t>());
+  return def;
+}
+
+inline bool json_safe_bool(const nlohmann::json& j, const char* key, bool def) {
+  if (!j.is_object() || !j.contains(key)) return def;
+  const auto& v = j[key];
+  return v.is_boolean() ? v.get<bool>() : def;
+}
+
+inline std::string json_safe_string(const nlohmann::json& j, const char* key,
+                                    const std::string& def = "") {
+  if (!j.is_object() || !j.contains(key)) return def;
+  const auto& v = j[key];
+  return v.is_string() ? v.get<std::string>() : def;
+}
+
+}  // namespace detail
+
+inline PlotPolyline plot_polyline_from_json(const nlohmann::json& j) {
+  PlotPolyline pl;
+  if (!j.is_object()) return pl;
+  pl.label = detail::json_safe_string(j, "label");
+  pl.color_rgba = detail::json_safe_u32(j, "color_rgba", 0xFFFFFFFFu);
+  pl.dashed = detail::json_safe_bool(j, "dashed", false);
+  pl.width = std::max(0.1f, detail::json_finite_float(j, "width", 1.8f));
+  if (j.contains("xs") && j["xs"].is_array() && j.contains("ys") && j["ys"].is_array()) {
+    const auto& jx = j["xs"];
+    const auto& jy = j["ys"];
+    const size_t n = std::min(jx.size(), jy.size());
+    pl.xs.reserve(n);
+    pl.ys.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      if (!jx[i].is_number() || !jy[i].is_number()) continue;
+      const double xv = jx[i].get<double>();
+      const double yv = jy[i].get<double>();
+      if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
+      pl.xs.push_back(xv);
+      pl.ys.push_back(yv);
+    }
+  }
+  return pl;
+}
+
+inline PlotMarker plot_marker_from_json(const nlohmann::json& j) {
+  PlotMarker m;
+  if (!j.is_object()) return m;
+  m.label = detail::json_safe_string(j, "label");
+  m.detail = detail::json_safe_string(j, "detail");
+  m.x = detail::json_finite_double(j, "x", 0.0);
+  m.y = detail::json_finite_double(j, "y", 0.0);
+  m.shape = detail::json_safe_string(j, "shape", "circle_filled");
+  if (m.shape.empty()) m.shape = "circle_filled";
+  m.color_rgba = detail::json_safe_u32(j, "color_rgba", 0xFFFFFFFFu);
+  m.size = std::max(0.5f, detail::json_finite_float(j, "size", 6.0f));
+  m.tag = detail::json_safe_string(j, "tag");
+  return m;
+}
+
+inline PlotArrow plot_arrow_from_json(const nlohmann::json& j) {
+  PlotArrow a;
+  if (!j.is_object()) return a;
+  a.x = detail::json_finite_double(j, "x", 0.0);
+  a.y = detail::json_finite_double(j, "y", 0.0);
+  a.dx = detail::json_finite_double(j, "dx", 0.0);
+  a.dy = detail::json_finite_double(j, "dy", 0.0);
+  if (j.contains("mag")) {
+    a.magnitude = detail::json_finite_double(j, "mag", 0.0);
+  } else {
+    a.magnitude = detail::json_finite_double(j, "magnitude", 0.0);
+  }
+  return a;
+}
+
+inline PlotHeatmap plot_heatmap_from_json(const nlohmann::json& j) {
+  PlotHeatmap hm;
+  if (!j.is_object()) return hm;
+  hm.rows = std::max(0, detail::json_safe_int(j, "rows", 0));
+  hm.cols = std::max(0, detail::json_safe_int(j, "cols", 0));
+  hm.diverging = detail::json_safe_bool(j, "diverging", false);
+  hm.vmin = detail::json_finite_double(j, "vmin", hm.diverging ? -1.0 : 0.0);
+  hm.vmax = detail::json_finite_double(j, "vmax", 1.0);
+  if (hm.vmax <= hm.vmin) {
+    hm.vmin = hm.diverging ? -1.0 : 0.0;
+    hm.vmax = 1.0;
+  }
+  if (j.contains("values") && j["values"].is_array()) {
+    hm.values.reserve(j["values"].size());
+    for (const auto& el : j["values"]) {
+      if (el.is_number()) {
+        const double d = el.get<double>();
+        hm.values.push_back(std::isfinite(d) ? d : 0.0);
+      } else {
+        hm.values.push_back(0.0);
+      }
+    }
+  }
+  return hm;
+}
+
+inline Plot2DScene plot_scene_from_json(const nlohmann::json& j) {
+  Plot2DScene sc;
+  if (!j.is_object()) return sc;
+  sc.id = detail::json_safe_string(j, "id");
+  sc.title = detail::json_safe_string(j, "title");
+  sc.x_label = detail::json_safe_string(j, "x_label", "x");
+  sc.y_label = detail::json_safe_string(j, "y_label", "y");
+  sc.x_min = detail::json_finite_double(j, "x_min", -1.0);
+  sc.x_max = detail::json_finite_double(j, "x_max", 1.0);
+  if (sc.x_max <= sc.x_min) sc.x_max = sc.x_min + 1.0;
+  sc.y_min = detail::json_finite_double(j, "y_min", -1.0);
+  sc.y_max = detail::json_finite_double(j, "y_max", 1.0);
+  if (sc.y_max <= sc.y_min) sc.y_max = sc.y_min + 1.0;
+  sc.has_heatmap = detail::json_safe_bool(j, "has_heatmap", false);
+  if (j.contains("heatmap") && j["heatmap"].is_object()) {
+    sc.heatmap = plot_heatmap_from_json(j["heatmap"]);
+    if (sc.heatmap.rows <= 0 || sc.heatmap.cols <= 0 || sc.heatmap.values.empty()) {
+      sc.has_heatmap = false;
+    }
+  } else {
+    sc.has_heatmap = false;
+  }
+  if (j.contains("polylines") && j["polylines"].is_array()) {
+    sc.polylines.reserve(j["polylines"].size());
+    for (const auto& el : j["polylines"]) {
+      if (el.is_object()) sc.polylines.push_back(plot_polyline_from_json(el));
+    }
+  }
+  if (j.contains("markers") && j["markers"].is_array()) {
+    sc.markers.reserve(j["markers"].size());
+    for (const auto& el : j["markers"]) {
+      if (el.is_object()) sc.markers.push_back(plot_marker_from_json(el));
+    }
+  }
+  if (j.contains("arrows") && j["arrows"].is_array()) {
+    sc.arrows.reserve(j["arrows"].size());
+    for (const auto& el : j["arrows"]) {
+      if (el.is_object()) sc.arrows.push_back(plot_arrow_from_json(el));
+    }
+  }
+  return sc;
+}
+
+// ---------------------------------------------------------------------------
+// Datatype Filter Matching (handles DAO index types vs Workbench logical aliases)
+// ---------------------------------------------------------------------------
+
+inline std::string strip_index_suffix(const std::string& t) {
+  static constexpr const char* kSuffix = "Index";
+  static constexpr size_t kSuffixLen = 5;
+  if (t.size() > kSuffixLen && t.compare(t.size() - kSuffixLen, kSuffixLen, kSuffix) == 0) {
+    return t.substr(0, t.size() - kSuffixLen);
+  }
+  return t;
+}
+
+inline bool is_matrix_analysis_type(const std::string& raw) {
+  const std::string t = strip_index_suffix(raw);
+  return t == "MatrixAnalysis" ||
+         t == "CorrelationCoefficients" ||
+         t == "FcdMatrix" ||
+         t == "Fcd" ||
+         t == "CrossCorrelation" ||
+         t == "FourierSpectrum" ||
+         t == "CoherenceSpectrum" ||
+         t == "WaveletCoefficients" ||
+         t == "PrincipalComponents" ||
+         t == "ConnectivityMeasure" ||
+         t == "MultiscaleEntropy";
+}
+
+inline bool datatype_matches_filter(const std::string& actual_type,
+                                    const std::string& filter) {
+  if (filter.empty()) return true;
+  if (actual_type.empty()) return false;
+  const std::string a = strip_index_suffix(actual_type);
+  const std::string f = strip_index_suffix(filter);
+  if (a == f || actual_type == filter) return true;
+  if (f == "MosaicConfig" || f == "MosaicNetwork") {
+    return a == "MosaicConfig" || a == "MosaicNetwork" ||
+           a.find("Mosaic") != std::string::npos;
+  }
+  if (f == "TimeSeries") {
+    return a.find("TimeSeries") != std::string::npos;
+  }
+  if (f == "MatrixAnalysis") {
+    return is_matrix_analysis_type(a);
+  }
+  if (f == "PseSweepGroup" || f == "DataTypeGroup") {
+    return a == "PseSweepGroup" || a == "DataTypeGroup";
+  }
+  if (f == "Sensors") {
+    return a.find("Sensors") != std::string::npos;
+  }
+  if (f == "Surface") {
+    return a.find("Surface") != std::string::npos &&
+           a.find("Projection") == std::string::npos &&
+           a.find("TimeSeries") == std::string::npos;
+  }
+  if (f == "Connectivity") {
+    return a == "Connectivity";
+  }
+  return a.find(f) != std::string::npos;
 }
 
 }  // namespace tvb::workbench

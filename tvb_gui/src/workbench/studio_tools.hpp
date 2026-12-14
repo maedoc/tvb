@@ -14,16 +14,24 @@ ToolSpec spec_data_list();
 ToolSpec spec_data_create_kit();
 ToolSpec spec_data_import_file();
 ToolSpec spec_data_lesion_connectivity();
+ToolSpec spec_data_generate_cohort();
+ToolSpec spec_data_download_starter_pack();
 
 ToolResult run_data_list(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_data_create_kit(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_data_import_file(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_data_lesion_connectivity(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_data_generate_cohort(const WorkbenchContext& ctx, const nlohmann::json& params,
+                                    const std::atomic<bool>* cancel_flag = nullptr);
+ToolResult run_data_download_starter_pack(const WorkbenchContext& ctx, const nlohmann::json& params,
+                                          const std::atomic<bool>* cancel_flag = nullptr);
 
 // Simulation & Exploration tools
+ToolSpec spec_mosaic_configure();
 ToolSpec spec_sim_run_mosaic();
 ToolSpec spec_explore_run_sweep();
 
+ToolResult run_mosaic_configure(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_sim_run_mosaic(const WorkbenchContext& ctx, const nlohmann::json& params,
                               const std::atomic<bool>* cancel_flag = nullptr);
 ToolResult run_explore_run_sweep(const WorkbenchContext& ctx, const nlohmann::json& params,
@@ -34,6 +42,7 @@ ToolSpec spec_sbi_sample_bank();
 ToolSpec spec_sbi_train_posterior();
 ToolSpec spec_sbi_calibrate_posterior();
 ToolSpec spec_sbi_infer_observation();
+ToolSpec spec_sbi_batch_cohort_infer();
 
 ToolResult run_sbi_sample_bank(const WorkbenchContext& ctx, const nlohmann::json& params,
                                const std::atomic<bool>* cancel_flag = nullptr);
@@ -43,9 +52,19 @@ ToolResult run_sbi_calibrate_posterior(const WorkbenchContext& ctx, const nlohma
                                        const std::atomic<bool>* cancel_flag = nullptr);
 ToolResult run_sbi_infer_observation(const WorkbenchContext& ctx, const nlohmann::json& params,
                                      const std::atomic<bool>* cancel_flag = nullptr);
+ToolResult run_sbi_batch_cohort_infer(const WorkbenchContext& ctx, const nlohmann::json& params,
+                                      const std::atomic<bool>* cancel_flag = nullptr);
 
-// Unified Native Analyzer tool (FC, FCD, XCorr, Fourier PSD, Coherence, Wavelet, PCA, MSE, Graph)
+// Unified Native Analyzer & Comparison & Visualization tools
 ToolSpec spec_analyze_run();
+ToolSpec spec_analyze_batch_cohort();
+ToolSpec spec_viz_brain();
+ToolSpec spec_compare_diff();
+
 ToolResult run_analyze_run(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_analyze_batch_cohort(const WorkbenchContext& ctx, const nlohmann::json& params,
+                                    const std::atomic<bool>* cancel_flag = nullptr);
+ToolResult run_viz_brain(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_compare_diff(const WorkbenchContext& ctx, const nlohmann::json& params);
 
 }  // namespace tvb::workbench
