@@ -1668,6 +1668,75 @@ TVB_TEST(workbench_fit_adjoint_and_sweep_bridge) {
   CHECK(feat_fit.payload["final_loss"].get<double>() < feat_fit.payload["initial_loss"].get<double>());
 }
 
+TVB_TEST(workbench_full_project_tools_and_workflows) {
+  const fs::path tmp = fresh_temp_dir("wb_proj");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+  tvb_gui::app::JobManager jm;
+
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, &jm);
+  CHECK(wb.list_tools().size() == 16u);
+  CHECK(wb.list_workflows().size() == 6u);
+
+  // 1. Data tools: synthetic kit -> list -> lesion
+  auto kit = wb.invoke_tool("data.create_synthetic_kit", {{"n_regions", 6}, {"sim_length_ms", 60.0}});
+  if (!kit.ok) std::cerr << "  kit err: " << kit.error << "\n";
+  CHECK(kit.ok && kit.created_gids.size() == 4u && !kit.scenes.empty() && kit.scenes[0].has_heatmap);
+
+  auto lst = wb.invoke_tool("data.list_datatypes");
+  CHECK(lst.ok && lst.payload["count"].get<int>() == 4);
+
+  auto les = wb.invoke_tool("data.lesion_connectivity", {{"lesion_node", 0}, {"normalize", "tract"}});
+  CHECK(les.ok && les.created_gids.size() == 1u);
+
+  // 2. Composed Simulate + Analyze workflow (Sim -> FC + Fourier PSD + MSE)
+  auto sa = wb.run_workflow("workflow.simulate_and_analyze",
+                            {{"0", {{"length_ms", 80.0}}}});
+  if (!sa.ok) std::cerr << "  sim_and_analyze err: " << sa.error << "\n";
+  CHECK(sa.ok && sa.step_results.size() == 4u && sa.scenes.size() == 4u);
+  CHECK(sa.scenes[1].has_heatmap);  // FC heatmap
+  CHECK(!sa.scenes[2].polylines.empty());  // Fourier PSD curve
+  CHECK(!sa.scenes[3].polylines.empty());  // MSE curve
+
+  // 3. Remaining analyzers (FCD, PCA, Graph) via unified analyze.run
+  for (const char* k : {"fcd", "pca", "graph"}) {
+    auto ar = wb.invoke_tool("analyze.run", {{"kind", k}});
+    if (!ar.ok) std::cerr << "  analyze " << k << " err: " << ar.error << "\n";
+    CHECK(ar.ok && !ar.scenes.empty());
+  }
+
+  // 4. SIMD Parameter Sweep via explore.run_sweep
+  auto sw = wb.invoke_tool("explore.run_sweep", {{"n_steps", 2}, {"length_ms", 40.0}});
+  if (!sw.ok) std::cerr << "  sweep err: " << sw.error << "\n";
+  CHECK(sw.ok && !sw.scenes.empty() && sw.scenes[0].has_heatmap);
+
+  // 5. Full 4-stage SBI pipeline workflow (Sample -> Train -> Calibrate -> Infer)
+  auto sbi = wb.run_workflow("workflow.full_sbi_pipeline",
+                             {{"0", {{"n_sims", 36}, {"length_ms", 40.0}}},
+                              {"1", {{"n_epochs", 10}}},
+                              {"2", {{"n_cal", 8}}},
+                              {"3", {{"n_samples", 100}}}});
+  if (!sbi.ok) std::cerr << "  sbi workflow err: " << sbi.error << "\n";
+  CHECK(sbi.ok && sbi.step_results.size() == 4u && sbi.created_gids.size() == 4u);
+
+  // 6. ProjectDAO-backed Simulate -> Adjoint Fit workflow (saves _fitted MosaicConfig!)
+  auto pfit = wb.run_workflow("workflow.project_sim_and_fit",
+                              {{"0", {{"length_ms", 50.0}}},
+                               {"1", {{"n_iters", 10}, {"max_steps", 60}}}});
+  if (!pfit.ok) std::cerr << "  project_sim_and_fit err: " << pfit.error << "\n";
+  CHECK(pfit.ok && pfit.step_results.size() == 2u);
+  CHECK(pfit.step_results[1].created_types.size() == 1u &&
+        pfit.step_results[1].created_types[0] == "MosaicConfig");
+
+  // 7. Asynchronous FIFO JobManager queue dispatch + poll_completed_tools
+  CHECK(wb.enqueue_tool("analyze.run", {{"kind", "fc"}}));
+  jm.wait();
+  auto done_tools = wb.poll_completed_tools();
+  CHECK(done_tools.size() == 1u && done_tools[0].ok && !done_tools[0].scenes.empty());
+}
+
 }  // namespace
 
 int main() {

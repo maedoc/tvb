@@ -39,6 +39,15 @@ struct WBPlotArrow: Decodable {
     let dy: Double
 }
 
+struct WBPlotHeatmap: Decodable {
+    let rows: Int
+    let cols: Int
+    let values: [Double]
+    let vmin: Double
+    let vmax: Double
+    let diverging: Bool
+}
+
 struct WBPlot2DScene: Decodable {
     let id: String
     let title: String
@@ -48,6 +57,8 @@ struct WBPlot2DScene: Decodable {
     let x_max: Double
     let y_min: Double
     let y_max: Double
+    let has_heatmap: Bool?
+    let heatmap: WBPlotHeatmap?
     let polylines: [WBPlotPolyline]
     let markers: [WBPlotMarker]
     let arrows: [WBPlotArrow]
@@ -86,6 +97,29 @@ struct Plot2DSceneView: View {
             let ySpan = max(1e-9, scene.y_max - scene.y_min)
 
             Canvas { ctx, _ in
+                // 0. Optional Heatmap backdrop (FC, FCD, PSE, Coherence, Wavelet, Weights)
+                if scene.has_heatmap == true, let hm = scene.heatmap,
+                   hm.rows > 0, hm.cols > 0, hm.values.count >= hm.rows * hm.cols {
+                    let span = max(1e-12, hm.vmax - hm.vmin)
+                    let cw = rect.width / CGFloat(hm.cols)
+                    let ch = rect.height / CGFloat(hm.rows)
+                    for r in 0..<hm.rows {
+                        for c in 0..<hm.cols {
+                            let v = hm.values[r * hm.cols + c]
+                            let t = v.isFinite ? max(0.0, min(1.0, (v - hm.vmin) / span)) : 0.0
+                            let col: Color = hm.diverging
+                                ? Color(red: t > 0.5 ? (t - 0.5) * 2.0 : 0.15,
+                                        green: 0.25 + 0.5 * (1.0 - abs(t - 0.5) * 2.0),
+                                        blue: t < 0.5 ? (0.5 - t) * 2.0 : 0.15)
+                                : Color(red: 0.12 + 0.85 * t, green: 0.08 + 0.72 * sqrt(t), blue: 0.35 + 0.45 * (1.0 - t))
+                            let cell = CGRect(x: rect.minX + CGFloat(c) * cw,
+                                              y: rect.minY + CGFloat(r) * ch,
+                                              width: cw + 0.5, height: ch + 0.5)
+                            ctx.fill(Path(cell), with: .color(col))
+                        }
+                    }
+                }
+
                 func toPt(_ x: Double, _ y: Double) -> CGPoint {
                     let nx = (x - scene.x_min) / xSpan
                     let ny = (y - scene.y_min) / ySpan

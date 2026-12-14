@@ -1,7 +1,9 @@
 #include "workbench_session.hpp"
 
+#include "../app/job_manager.hpp"
 #include "dyn_tools.hpp"
 #include "fit_tools.hpp"
+#include "studio_tools.hpp"
 
 #include <chrono>
 
@@ -14,32 +16,100 @@ WorkbenchSession::WorkbenchSession() {
   register_builtin_workflows();
 }
 
+void WorkbenchSession::bind_project(tvb_gui::dao::ProjectDao* dao,
+                                    int64_t project_id,
+                                    tvb_gui::app::JobManager* jobs) {
+  std::lock_guard<std::mutex> lk(ctx_mtx_);
+  ctx_.dao = dao;
+  ctx_.project_id = project_id;
+  ctx_.jobs = jobs;
+}
+
+WorkbenchContext WorkbenchSession::context() const {
+  std::lock_guard<std::mutex> lk(ctx_mtx_);
+  return ctx_;
+}
+
 void WorkbenchSession::register_builtin_tools() {
+  // Data & Project tools
+  register_tool(spec_data_list(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_data_list(c, p);
+                });
+  register_tool(spec_data_create_kit(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_data_create_kit(c, p);
+                });
+  register_tool(spec_data_import_file(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_data_import_file(c, p);
+                });
+  register_tool(spec_data_lesion_connectivity(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_data_lesion_connectivity(c, p);
+                });
+
+  // Dynamical Systems & AUTO-2000 Bifurcation tools
   register_tool(spec_phase_plane_2d(),
-                [](const nlohmann::json& p, const std::atomic<bool>*) {
+                [](const WorkbenchContext&, const nlohmann::json& p, const std::atomic<bool>*) {
                   return run_phase_plane_2d(p);
                 });
   register_tool(spec_continue_1d(),
-                [](const nlohmann::json& p, const std::atomic<bool>*) {
+                [](const WorkbenchContext&, const nlohmann::json& p, const std::atomic<bool>*) {
                   return run_continue_1d(p);
                 });
   register_tool(spec_continue_codim2(),
-                [](const nlohmann::json& p, const std::atomic<bool>*) {
+                [](const WorkbenchContext&, const nlohmann::json& p, const std::atomic<bool>*) {
                   return run_continue_codim2(p);
                 });
+
+  // Simulation & Parameter Sweep tools
+  register_tool(spec_sim_run_mosaic(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
+                  return run_sim_run_mosaic(c, p, cancel);
+                });
+  register_tool(spec_explore_run_sweep(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
+                  return run_explore_run_sweep(c, p, cancel);
+                });
+
+  // Reverse-Mode Adjoint Fitting tools
   register_tool(spec_fit_adjoint(),
-                [](const nlohmann::json& p, const std::atomic<bool>* cancel) {
-                  return run_fit_adjoint(p, cancel);
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
+                  return run_fit_adjoint(c, p, cancel);
                 });
   register_tool(spec_fit_score_sweep(),
-                [](const nlohmann::json& p, const std::atomic<bool>*) {
-                  return run_fit_score_sweep(p);
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_fit_score_sweep(c, p);
+                });
+
+  // Simulation-Based Inference (SBI / CDE) tools
+  register_tool(spec_sbi_sample_bank(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
+                  return run_sbi_sample_bank(c, p, cancel);
+                });
+  register_tool(spec_sbi_train_posterior(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
+                  return run_sbi_train_posterior(c, p, cancel);
+                });
+  register_tool(spec_sbi_calibrate_posterior(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
+                  return run_sbi_calibrate_posterior(c, p, cancel);
+                });
+  register_tool(spec_sbi_infer_observation(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
+                  return run_sbi_infer_observation(c, p, cancel);
+                });
+
+  // Unified Native Signal & Graph Analyzer tool (9 analyzers)
+  register_tool(spec_analyze_run(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_analyze_run(c, p);
                 });
 }
 
 void WorkbenchSession::register_builtin_workflows() {
-  // 1. Montbrio-Pazo-Roxin (PRX 2015) full bifurcation map:
-  //    Phase portrait -> 1D S-curve in eta -> 2D Fold/Cusp map in (eta, J)
+  // 1. Montbrio-Pazo-Roxin (PRX 2015) full bifurcation map
   {
     WorkflowSpec wf;
     wf.id = "workflow.mpr_bifurcation_map";
@@ -110,6 +180,60 @@ void WorkbenchSession::register_builtin_workflows() {
     };
     register_workflow(std::move(wf));
   }
+
+  // 4. End-to-end Project Workflow: Simulate Mosaic -> FC -> Fourier PSD -> MSE
+  {
+    WorkflowSpec wf;
+    wf.id = "workflow.simulate_and_analyze";
+    wf.title = "Simulate Mosaic -> FC + PSD + MSE";
+    wf.category = "simulate";
+    wf.description =
+        "Runs the active project's Mosaic network and computes Pearson FC, "
+        "Welch Fourier PSD, and Costa Multiscale Entropy in one pipeline.";
+    wf.steps = {
+        {"sim.run_mosaic", "Run Mosaic Simulation", {{"length_ms", 200.0}}},
+        {"analyze.run", "Compute Pearson FC", {{"kind", "fc"}}},
+        {"analyze.run", "Compute Fourier PSD", {{"kind", "fourier"}}},
+        {"analyze.run", "Compute Multiscale Entropy", {{"kind", "mse"}, {"mse_scales", 6}}},
+    };
+    register_workflow(std::move(wf));
+  }
+
+  // 5. Full 4-stage Amortized SBI Pipeline on active project
+  {
+    WorkflowSpec wf;
+    wf.id = "workflow.full_sbi_pipeline";
+    wf.title = "Full 4-Stage SBI Pipeline (Sample -> Train -> Calibrate -> Infer)";
+    wf.category = "sbi";
+    wf.description =
+        "Generates a Monte Carlo simulation bank, trains an NSF conditional density "
+        "estimator, verifies SBC/HPD calibration, and samples a posterior.";
+    wf.steps = {
+        {"sbi.sample_bank", "Sample Prior-Predictive Bank", {{"n_sims", 48}, {"length_ms", 60.0}, {"burn_in_ms", 10.0}}},
+        {"sbi.train_posterior", "Train NSF Posterior", {{"estimator", "NSF"}, {"n_epochs", 15}}},
+        {"sbi.calibrate_posterior", "Calibrate Posterior (SBC/HPD)", {{"n_cal", 10}}},
+        {"sbi.infer_observation", "Infer Observation Posterior", {{"n_samples", 300}}},
+    };
+    register_workflow(std::move(wf));
+  }
+
+  // 6. Kit -> Simulate -> Adjoint Fit Recovery inside ProjectDAO
+  {
+    WorkflowSpec wf;
+    wf.id = "workflow.project_sim_and_fit";
+    wf.title = "Project Simulate -> Adjoint Parameter Fit";
+    wf.category = "fit";
+    wf.description =
+        "Simulates the active project's MosaicConfig to produce a reference TimeSeries, "
+        "then runs DAO-backed reverse-mode adjoint fitting and stores the fitted MosaicConfig.";
+    wf.steps = {
+        {"sim.run_mosaic", "Simulate Reference TimeSeries", {{"length_ms", 80.0}}},
+        {"fit.run_adjoint", "DAO-Backed Adjoint Fit",
+         {{"target_kind", "trajectory"}, {"param_path", "coupling_scale"},
+          {"n_iters", 20}, {"lr", 0.12}, {"save_fitted_mosaic", true}}},
+    };
+    register_workflow(std::move(wf));
+  }
 }
 
 void WorkbenchSession::register_tool(ToolSpec spec, ToolFn fn) {
@@ -137,7 +261,7 @@ void WorkbenchSession::register_workflow(WorkflowSpec spec) {
 }
 
 std::vector<ToolSpec> WorkbenchSession::list_tools(const std::string& category_filter) const {
-  if (category_filter.empty()) return tool_specs_;
+  if (category_filter.empty() || category_filter == "all") return tool_specs_;
   std::vector<ToolSpec> out;
   for (const auto& s : tool_specs_) {
     if (s.category == category_filter) out.push_back(s);
@@ -146,7 +270,7 @@ std::vector<ToolSpec> WorkbenchSession::list_tools(const std::string& category_f
 }
 
 std::vector<WorkflowSpec> WorkbenchSession::list_workflows(const std::string& category_filter) const {
-  if (category_filter.empty()) return workflow_specs_;
+  if (category_filter.empty() || category_filter == "all") return workflow_specs_;
   std::vector<WorkflowSpec> out;
   for (const auto& w : workflow_specs_) {
     if (w.category == category_filter) out.push_back(w);
@@ -175,7 +299,8 @@ ToolResult WorkbenchSession::invoke_tool(const std::string& tool_id,
     err.error = "Unknown workbench tool '" + tool_id + "'";
     return err;
   }
-  return tool_fns_[it->second](params.is_object() ? params : nlohmann::json::object(), cancel_flag);
+  const WorkbenchContext c = context();
+  return tool_fns_[it->second](c, params.is_object() ? params : nlohmann::json::object(), cancel_flag);
 }
 
 WorkflowResult WorkbenchSession::run_workflow(const std::string& workflow_id,
@@ -191,7 +316,9 @@ WorkflowResult WorkbenchSession::run_workflow(const std::string& workflow_id,
     return wr;
   }
 
-  nlohmann::json last_payload = nlohmann::json::object();
+  // Carry forward newly created GIDs / best sweep values cleanly across steps
+  nlohmann::json carry = nlohmann::json::object();
+
   for (size_t i = 0; i < wf->steps.size(); ++i) {
     if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
       wr.ok = false;
@@ -200,7 +327,6 @@ WorkflowResult WorkbenchSession::run_workflow(const std::string& workflow_id,
     }
     const auto& step = wf->steps[i];
     nlohmann::json p = step.default_params;
-    // Allow top-level overrides keyed by step index or tool_id
     if (overrides.is_object()) {
       const std::string idx_key = std::to_string(i);
       if (overrides.contains(idx_key) && overrides[idx_key].is_object()) {
@@ -209,23 +335,46 @@ WorkflowResult WorkbenchSession::run_workflow(const std::string& workflow_id,
         p.update(overrides[step.tool_id]);
       }
     }
-    // Composable handoff: if previous step was fit.score_sweep and current is
-    // fit.run_adjoint, automatically warm-start init from best_value!
-    if (step.tool_id == "fit.run_adjoint" &&
-        last_payload.contains("best_value") && last_payload.contains("param_path") &&
-        p.contains("fit_params") && p["fit_params"].is_array()) {
-      const std::string bpath = last_payload["param_path"].get<std::string>();
-      const double bval = last_payload["best_value"].get<double>();
-      for (auto& fp : p["fit_params"]) {
-        if (fp.value("path", std::string()) == bpath) {
-          fp["init"] = bval;
+
+    // Automatic inter-step GID & warm-start handoff
+    auto pass_if_empty = [&](const char* dst_key, const char* carry_key) {
+      if (carry.contains(carry_key) && carry[carry_key].is_string() &&
+          (!p.contains(dst_key) || p[dst_key].get<std::string>().empty())) {
+        p[dst_key] = carry[carry_key];
+      }
+    };
+    if (step.tool_id == "analyze.run") {
+      pass_if_empty("ts_gid", "ts_gid");
+      pass_if_empty("conn_gid", "conn_gid");
+    } else if (step.tool_id == "sbi.train_posterior") {
+      pass_if_empty("bank_gid", "bank_gid");
+    } else if (step.tool_id == "sbi.calibrate_posterior" || step.tool_id == "sbi.infer_observation") {
+      pass_if_empty("posterior_gid", "posterior_gid");
+      pass_if_empty("bank_gid", "bank_gid");
+    } else if (step.tool_id == "fit.run_adjoint") {
+      pass_if_empty("mosaic_gid", "mosaic_gid");
+      pass_if_empty("target_ts_gid", "ts_gid");
+      if (carry.contains("best_value") && carry.contains("param_path") &&
+          p.contains("fit_params") && p["fit_params"].is_array()) {
+        const std::string bpath = carry["param_path"].get<std::string>();
+        const double bval = carry["best_value"].get<double>();
+        for (auto& fp : p["fit_params"]) {
+          if (fp.value("path", std::string()) == bpath) fp["init"] = bval;
         }
       }
     }
 
     ToolResult sr = invoke_tool(step.tool_id, p, cancel_flag);
     for (const auto& sc : sr.scenes) wr.scenes.push_back(sc);
-    last_payload = sr.payload;
+    for (const auto& g : sr.created_gids) wr.created_gids.push_back(g);
+    for (const auto& t : sr.created_types) wr.created_types.push_back(t);
+
+    if (sr.payload.is_object()) {
+      for (auto it = sr.payload.begin(); it != sr.payload.end(); ++it) {
+        carry[it.key()] = it.value();
+      }
+    }
+
     const bool step_ok = sr.ok;
     const std::string step_err = sr.error;
     wr.step_results.push_back(std::move(sr));
@@ -239,9 +388,91 @@ WorkflowResult WorkbenchSession::run_workflow(const std::string& workflow_id,
 
   wr.ok = true;
   wr.summary = wf->title + ": completed " + std::to_string(wr.step_results.size()) + " step(s)";
-  wr.payload = {{"last_step", std::move(last_payload)}};
+  wr.payload = std::move(carry);
   wr.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
   return wr;
+}
+
+bool WorkbenchSession::enqueue_tool(const std::string& tool_id, const nlohmann::json& params) {
+  const ToolSpec* spec = find_tool(tool_id);
+  if (!spec) return false;
+  const WorkbenchContext c = context();
+  if (!c.jobs) {
+    ToolResult r = invoke_tool(tool_id, params);
+    std::lock_guard<std::mutex> lk(completed_mtx_);
+    completed_tools_.push_back(std::move(r));
+    return true;
+  }
+
+  const std::string title = spec->title;
+  return c.jobs->launch_generic_task(
+      tvb_gui::app::JobKind::Analyzer, title,
+      [this, tool_id, params, title, proj_id = c.project_id](const std::atomic<bool>& cancel) {
+        ToolResult r = this->invoke_tool(tool_id, params, &cancel);
+        tvb_gui::app::JobCompletionEvent ev;
+        ev.kind = tvb_gui::app::JobKind::Analyzer;
+        ev.project_id = proj_id;
+        ev.title = title;
+        ev.success = r.ok;
+        ev.cancelled = cancel.load(std::memory_order_relaxed);
+        ev.message = r.ok ? r.summary : r.error;
+        ev.created_gids = r.created_gids;
+        ev.created_types = r.created_types;
+        {
+          std::lock_guard<std::mutex> lk(completed_mtx_);
+          completed_tools_.push_back(std::move(r));
+        }
+        return ev;
+      },
+      1.0, title, c.project_id);
+}
+
+bool WorkbenchSession::enqueue_workflow(const std::string& workflow_id, const nlohmann::json& overrides) {
+  const WorkflowSpec* wf = find_workflow(workflow_id);
+  if (!wf) return false;
+  const WorkbenchContext c = context();
+  if (!c.jobs) {
+    WorkflowResult wr = run_workflow(workflow_id, overrides);
+    std::lock_guard<std::mutex> lk(completed_mtx_);
+    completed_workflows_.push_back(std::move(wr));
+    return true;
+  }
+
+  const std::string title = wf->title;
+  return c.jobs->launch_generic_task(
+      tvb_gui::app::JobKind::Analyzer, title,
+      [this, workflow_id, overrides, title, proj_id = c.project_id](const std::atomic<bool>& cancel) {
+        WorkflowResult wr = this->run_workflow(workflow_id, overrides, &cancel);
+        tvb_gui::app::JobCompletionEvent ev;
+        ev.kind = tvb_gui::app::JobKind::Analyzer;
+        ev.project_id = proj_id;
+        ev.title = title;
+        ev.success = wr.ok;
+        ev.cancelled = cancel.load(std::memory_order_relaxed);
+        ev.message = wr.ok ? wr.summary : wr.error;
+        ev.created_gids = wr.created_gids;
+        ev.created_types = wr.created_types;
+        {
+          std::lock_guard<std::mutex> lk(completed_mtx_);
+          completed_workflows_.push_back(std::move(wr));
+        }
+        return ev;
+      },
+      static_cast<double>(std::max<size_t>(1u, wf->steps.size())), title, c.project_id);
+}
+
+std::vector<ToolResult> WorkbenchSession::poll_completed_tools() {
+  std::lock_guard<std::mutex> lk(completed_mtx_);
+  std::vector<ToolResult> out;
+  out.swap(completed_tools_);
+  return out;
+}
+
+std::vector<WorkflowResult> WorkbenchSession::poll_completed_workflows() {
+  std::lock_guard<std::mutex> lk(completed_mtx_);
+  std::vector<WorkflowResult> out;
+  out.swap(completed_workflows_);
+  return out;
 }
 
 std::string WorkbenchSession::list_tools_json(const std::string& category_filter) const {

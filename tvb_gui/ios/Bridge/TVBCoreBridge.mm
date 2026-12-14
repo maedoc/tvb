@@ -194,6 +194,7 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
   std::unique_ptr<tvb_gui::dao::ProjectDao> _dao;
   std::unique_ptr<tvb_gui::app::JobManager> _jobs;
   std::unique_ptr<tvb_gui::core::ResourceMonitor> _resMon;
+  std::unique_ptr<tvb::workbench::WorkbenchSession> _workbench;
 
   std::mutex _meshMutex;
   std::optional<tvb_gui::SurfaceData> _cachedSurface;
@@ -230,6 +231,8 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
   _defaultProjectId = defProj.id;
   _jobs = std::make_unique<tvb_gui::app::JobManager>();
   _resMon = std::make_unique<tvb_gui::core::ResourceMonitor>();
+  _workbench = std::make_unique<tvb::workbench::WorkbenchSession>();
+  _workbench->bind_project(_dao.get(), _defaultProjectId, _jobs.get());
   return self;
 }
 
@@ -1748,24 +1751,48 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
 
 // MARK: - Composable Workbench Core Passthrough (tvb::workbench)
 
+- (void)bindWorkbenchProjectId:(int64_t)projectId {
+  if (_workbench) {
+    _workbench->bind_project(_dao.get(), projectId, _jobs.get());
+  }
+}
+
 - (NSString *)listWorkbenchToolsJSON:(nullable NSString *)category {
   const std::string cat = category ? TVBFromNS(category) : std::string();
-  return TVBToNS(tvb::workbench::default_workbench().list_tools_json(cat));
+  return TVBToNS(_workbench->list_tools_json(cat));
 }
 
 - (NSString *)listWorkbenchWorkflowsJSON:(nullable NSString *)category {
   const std::string cat = category ? TVBFromNS(category) : std::string();
-  return TVBToNS(tvb::workbench::default_workbench().list_workflows_json(cat));
+  return TVBToNS(_workbench->list_workflows_json(cat));
 }
 
 - (NSString *)invokeWorkbenchTool:(NSString *)toolId paramsJSON:(NSString *)paramsJSON {
-  return TVBToNS(tvb::workbench::default_workbench().invoke_tool_json(
-      TVBFromNS(toolId), TVBFromNS(paramsJSON)));
+  return TVBToNS(_workbench->invoke_tool_json(TVBFromNS(toolId), TVBFromNS(paramsJSON)));
 }
 
 - (NSString *)runWorkbenchWorkflow:(NSString *)workflowId overridesJSON:(NSString *)overridesJSON {
-  return TVBToNS(tvb::workbench::default_workbench().run_workflow_json(
-      TVBFromNS(workflowId), TVBFromNS(overridesJSON)));
+  return TVBToNS(_workbench->run_workflow_json(TVBFromNS(workflowId), TVBFromNS(overridesJSON)));
+}
+
+- (BOOL)enqueueWorkbenchTool:(NSString *)toolId paramsJSON:(NSString *)paramsJSON {
+  try {
+    const std::string s = TVBFromNS(paramsJSON);
+    nlohmann::json p = s.empty() ? nlohmann::json::object() : nlohmann::json::parse(s);
+    return _workbench->enqueue_tool(TVBFromNS(toolId), p) ? YES : NO;
+  } catch (...) {
+    return NO;
+  }
+}
+
+- (BOOL)enqueueWorkbenchWorkflow:(NSString *)workflowId overridesJSON:(NSString *)overridesJSON {
+  try {
+    const std::string s = TVBFromNS(overridesJSON);
+    nlohmann::json p = s.empty() ? nlohmann::json::object() : nlohmann::json::parse(s);
+    return _workbench->enqueue_workflow(TVBFromNS(workflowId), p) ? YES : NO;
+  } catch (...) {
+    return NO;
+  }
 }
 
 @end

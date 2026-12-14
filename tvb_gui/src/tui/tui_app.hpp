@@ -148,7 +148,8 @@ class TuiApp {
   int analysis_slice_idx_ = 0;
   int ts_ch_offset_ = 0;
 
-  // Thin Workbench view state (delegates all computation to tvb::workbench)
+  // Thin Workbench view state (bound to dao_ + active_project_ + jobs_)
+  tvb::workbench::WorkbenchSession workbench_;
   bool wb_view_active_ = false;
   int wb_workflow_idx_ = 0;
   int wb_scene_idx_ = 0;

@@ -24,6 +24,7 @@
 #include "../ui/tutorial.hpp"
 #include "../viz/gl_viewport.hpp"
 #include "../viz/plots_2d.hpp"
+#include "../workbench/workbench_session.hpp"
 #include "job_manager.hpp"
 
 namespace tvb_gui {
@@ -109,6 +110,7 @@ struct AppContext {
   std::vector<io::CatalogDataset> catalog_items;
 
   JobManager jobs;
+  tvb::workbench::WorkbenchSession workbench;
   ui::WorkspaceId active_workspace = ui::WorkspaceId::Data;
   bool request_layout_rebuild = true;
   bool paste_yanked_this_frame = false;

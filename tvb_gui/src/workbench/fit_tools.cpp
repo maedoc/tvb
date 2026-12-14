@@ -1,6 +1,8 @@
 #include "fit_tools.hpp"
 
+#include "../core/datatypes.hpp"
 #include "../core/model_catalog_data.hpp"
+#include "../dao/project_dao.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -277,10 +279,14 @@ ToolSpec spec_fit_adjoint() {
       "velocity against waveform or FC/PSD targets using C++17 reverse-mode adjoints + CppAdamW.";
   s.exec_mode = ToolExecMode::Queued;
   s.params = {
-      {"model", "Model", ParamKind::String, "TVB neural mass model name", "Generic2dOscillator", 0, 0, false, {}},
-      {"target_kind", "Target Kind", ParamKind::Enum, "Differentiable objective type", "trajectory", 0, 0, false, {"trajectory", "fc", "psd_log", "var"}},
-      {"n_iters", "Iterations", ParamKind::Int, "CppAdamW optimization steps", 40, 5, 500, true, {}},
-      {"lr", "Learning Rate", ParamKind::Float, "AdamW step size", 0.12, 1e-4, 2.0, true, {}},
+      {"mosaic_gid", "Mosaic Config (optional)", ParamKind::DatatypeRef, "Project MosaicConfig GID (empty = synthetic benchmark)", "", 0, 0, false, {}, "MosaicConfig"},
+      {"target_ts_gid", "Target TimeSeries (optional)", ParamKind::DatatypeRef, "Empirical/target TimeSeries GID to fit", "", 0, 0, false, {}, "TimeSeries"},
+      {"model", "Model (standalone)", ParamKind::String, "TVB neural mass model name when no Mosaic GID is set", "Generic2dOscillator", 0, 0, false, {}, ""},
+      {"target_kind", "Target Kind", ParamKind::Enum, "Differentiable objective type", "trajectory", 0, 0, false, {"trajectory", "fc", "psd_log", "var"}, ""},
+      {"param_path", "Quick Fit Param", ParamKind::String, "Parameter path (e.g. model.I, coupling_scale, cv)", "model.I", 0, 0, false, {}, ""},
+      {"n_iters", "Iterations", ParamKind::Int, "CppAdamW optimization steps", 30, 5, 500, true, {}, ""},
+      {"lr", "Learning Rate", ParamKind::Float, "AdamW step size", 0.12, 1e-4, 2.0, true, {}, ""},
+      {"save_fitted_mosaic", "Save Fitted Mosaic", ParamKind::Bool, "Store updated MosaicConfig in ProjectDAO", true, 0, 1, false, {}, ""},
   };
   return s;
 }
@@ -295,16 +301,17 @@ ToolSpec spec_fit_score_sweep() {
       "differentiable FitTarget objective via score_targets_on_sweep.";
   s.exec_mode = ToolExecMode::Queued;
   s.params = {
-      {"model", "Model", ParamKind::String, "TVB neural mass model name", "Generic2dOscillator", 0, 0, false, {}},
-      {"param_path", "Sweep Parameter", ParamKind::String, "Parameter path (e.g. model.I or coupling_scale)", "model.I", 0, 0, false, {}},
-      {"p_min", "Min", ParamKind::Float, "Grid start", -1.5, -10.0, 10.0, true, {}},
-      {"p_max", "Max", ParamKind::Float, "Grid end", 1.5, -10.0, 10.0, true, {}},
-      {"n_grid", "Grid Points", ParamKind::Int, "Number of sweep points", 16, 4, 256, true, {}},
+      {"model", "Model", ParamKind::String, "TVB neural mass model name", "Generic2dOscillator", 0, 0, false, {}, ""},
+      {"param_path", "Sweep Parameter", ParamKind::String, "Parameter path (e.g. model.I or coupling_scale)", "model.I", 0, 0, false, {}, ""},
+      {"p_min", "Min", ParamKind::Float, "Grid start", -1.5, -10.0, 10.0, true, {}, ""},
+      {"p_max", "Max", ParamKind::Float, "Grid end", 1.5, -10.0, 10.0, true, {}, ""},
+      {"n_grid", "Grid Points", ParamKind::Int, "Number of sweep points", 16, 4, 256, true, {}, ""},
   };
   return s;
 }
 
-ToolResult run_fit_adjoint(const nlohmann::json& req,
+ToolResult run_fit_adjoint(const WorkbenchContext& ctx,
+                           const nlohmann::json& req,
                            const std::atomic<bool>* cancel_flag) {
   const auto t0 = Clock::now();
   ToolResult res;
@@ -315,22 +322,118 @@ ToolResult run_fit_adjoint(const nlohmann::json& req,
       for (const auto& pj : req["fit_params"]) {
         if (pj.value("path", std::string()) == "cv") needs_cubic = true;
       }
+    } else if (req.value("param_path", std::string()) == "cv") {
+      needs_cubic = true;
     }
-    FitProblemBundle b = build_fit_network(req, needs_cubic);
-    auto pdefs = parse_fit_params(req, *b.model_info);
 
-    const std::string target_kind = req.value("target_kind", std::string("trajectory"));
-    const int n_iters = std::clamp(req.value("n_iters", 40), 1, 1000);
-    const double lr = req.value("lr", 0.12);
-
-    // Build target (either caller-supplied target_data or synthetic ground truth from true_params)
-    std::vector<tvb::fit::optim::FitTargetVariant> targets;
+    // Check if caller requested a ProjectDAO-backed Mosaic + optional TimeSeries target
+    FitProblemBundle b;
+    std::optional<tvb_gui::MosaicConfigData> dao_mosaic;
+    std::string dao_mos_gid = req.value("mosaic_gid", std::string());
+    std::string dao_ts_gid = req.value("target_ts_gid", std::string());
+    std::optional<tvb_gui::ConnectivityData> dao_conn;
     std::vector<double> target_raw;
     std::vector<size_t> target_shape;
     std::vector<double> target_times;
 
-    if (req.contains("target_data") && req["target_data"].is_array() &&
-        req.contains("target_shape") && req["target_shape"].is_array()) {
+    if (ctx.dao && ctx.project_id > 0 && !dao_mos_gid.empty()) {
+      dao_mosaic = ctx.dao->load_mosaic(dao_mos_gid);
+      if (!dao_mosaic || dao_mosaic->subnets.empty()) {
+        throw std::runtime_error("fit.run_adjoint: could not load MosaicConfig " + dao_mos_gid);
+      }
+      std::string cgid = req.value("conn_gid", std::string());
+      if (cgid.empty() && !dao_mosaic->connectivity_gid.is_null()) cgid = dao_mosaic->connectivity_gid.str();
+      if (cgid.empty()) {
+        auto crecs = ctx.dao->list_datatypes(ctx.project_id, "Connectivity");
+        if (!crecs.empty()) cgid = crecs.front().gid;
+      }
+      dao_conn = ctx.dao->load_connectivity(cgid);
+      if (!dao_conn) throw std::runtime_error("fit.run_adjoint: could not load Connectivity " + cgid);
+
+      std::string lerr;
+      auto lowered = dao_mosaic->lower_to_ir(*dao_conn, nullptr, nullptr, nullptr, nullptr, &lerr);
+      if (!lowered) throw std::runtime_error("fit.run_adjoint: lower_to_ir failed: " + lerr);
+      if (needs_cubic) {
+        for (auto& pr : lowered->net.projections) {
+          pr.delay_interp = tvb::ir::DelayInterp::CubicHermite;
+          if (pr.cv_min <= 0.0f) pr.cv_min = std::max(0.5f, pr.cv * 0.25f);
+        }
+        lowered->compiled_net = tvb::ir::compile_network(lowered->net);
+        lowered->monitor_plan = tvb::ir::plan_monitors(lowered->compiled_net, lowered->mons);
+      }
+      b.net = lowered->compiled_net;
+      b.plan = lowered->monitor_plan;
+      b.model_info = tvb::ir::ModelRegistry::instance().find_by_name(dao_mosaic->subnets[0].model_name);
+      b.n_nodes = static_cast<int>(dao_mosaic->subnets[0].node_indices.empty()
+                                       ? dao_conn->number_of_regions
+                                       : dao_mosaic->subnets[0].node_indices.size());
+      b.dt = lowered->master_dt;
+      b.n_steps = std::min(lowered->total_steps, std::clamp(req.value("max_steps", 400), 10, 20000));
+      const size_t st_sz = static_cast<size_t>(b.model_info->n_svar) * b.n_nodes * b.model_info->n_modes;
+      b.initial_state.assign(st_sz, 0.0f);
+      for (int n = 0; n < b.n_nodes; ++n) b.initial_state[static_cast<size_t>(n)] = 0.1f;
+
+      if (!dao_ts_gid.empty()) {
+        if (auto ts = ctx.dao->load_timeseries(dao_ts_gid)) {
+          const int64_t T = ts->shape.size() >= 1 ? ts->shape[0] : 0;
+          const int64_t V = ts->shape.size() >= 2 ? ts->shape[1] : 1;
+          const int64_t S = ts->shape.size() >= 3 ? ts->shape[2] : b.n_nodes;
+          const int64_t M = ts->shape.size() >= 4 ? ts->shape[3] : 1;
+          // Match rollout emit count cleanly
+          auto probe = tvb::ir::run_adjoint(b.net, b.plan, make_adjoint_cfg(b, {}, {}));
+          if (!probe.outputs.empty()) {
+            const int n_emit = probe.outputs[0].n_emit;
+            const int n_voi = probe.outputs[0].n_voi;
+            const int n_sp = probe.outputs[0].n_space;
+            const int n_md = probe.outputs[0].n_modes;
+            const int copy_t = static_cast<int>(std::min<int64_t>(T, n_emit));
+            if (copy_t == n_emit && V >= n_voi && S >= n_sp && M >= n_md) {
+              target_raw.resize(static_cast<size_t>(n_emit) * n_voi * n_sp * n_md, 0.0);
+              for (int t = 0; t < n_emit; ++t) {
+                for (int v = 0; v < n_voi; ++v) {
+                  for (int s = 0; s < n_sp; ++s) {
+                    for (int m = 0; m < n_md; ++m) {
+                      const size_t src_i = static_cast<size_t>(((t * V + v) * S + s) * M + m);
+                      const size_t dst_i = static_cast<size_t>(((t * n_voi + v) * n_sp + s) * n_md + m);
+                      if (src_i < ts->data.size()) target_raw[dst_i] = static_cast<double>(ts->data[src_i]);
+                    }
+                  }
+                }
+              }
+              target_shape = {static_cast<size_t>(n_emit), static_cast<size_t>(n_voi),
+                              static_cast<size_t>(n_sp), static_cast<size_t>(n_md)};
+              target_times = probe.outputs[0].times;
+            }
+          }
+        }
+      }
+    } else {
+      b = build_fit_network(req, needs_cubic);
+    }
+
+    // Allow shorthand param_path when fit_params array isn't explicitly provided
+    nlohmann::json eff_req = req;
+    if ((!eff_req.contains("fit_params") || !eff_req["fit_params"].is_array() || eff_req["fit_params"].empty()) &&
+        eff_req.contains("param_path") && eff_req["param_path"].is_string()) {
+      const std::string pp = eff_req["param_path"].get<std::string>();
+      double init_v = 0.0, lo = -2.0, hi = 2.0;
+      if (pp == "coupling_scale") { init_v = 1.0; lo = 0.05; hi = 3.0; }
+      else if (pp == "cv") { init_v = 4.0; lo = 1.0; hi = 20.0; }
+      eff_req["fit_params"] = nlohmann::json::array({{{"path", pp}, {"init", init_v}, {"lo", lo}, {"hi", hi}}});
+    }
+    auto pdefs = parse_fit_params(eff_req, *b.model_info);
+
+    const std::string target_kind = req.value("target_kind", std::string("trajectory"));
+    const int n_iters = std::clamp(req.value("n_iters", 30), 1, 1000);
+    const double lr = req.value("lr", 0.12);
+
+    // Build target (DAO TimeSeries, caller-supplied target_data, or synthetic ground truth)
+    std::vector<tvb::fit::optim::FitTargetVariant> targets;
+
+    if (!target_raw.empty() && !target_shape.empty()) {
+      // Already populated from DAO TimeSeries
+    } else if (req.contains("target_data") && req["target_data"].is_array() &&
+               req.contains("target_shape") && req["target_shape"].is_array()) {
       for (const auto& v : req["target_data"]) target_raw.push_back(v.get<double>());
       for (const auto& s : req["target_shape"]) target_shape.push_back(s.get<size_t>());
     } else {
@@ -460,6 +563,29 @@ ToolResult run_fit_adjoint(const nlohmann::json& req,
       fitted_obj[pdefs[i].path] = best_thetas[i];
     }
 
+    // If DAO-backed and save_fitted_mosaic is enabled, store updated MosaicConfig with provenance
+    if (dao_mosaic && ctx.dao && ctx.project_id > 0 && req.value("save_fitted_mosaic", true)) {
+      auto fitted_mos = *dao_mosaic;
+      fitted_mos.gid = tvb_gui::Uuid::generate();
+      fitted_mos.title = dao_mosaic->title + "_fitted";
+      for (size_t i = 0; i < pdefs.size(); ++i) {
+        if (pdefs[i].path.rfind("model.", 0) == 0 && !fitted_mos.subnets.empty()) {
+          fitted_mos.subnets[0].model_params[pdefs[i].path.substr(6)] = best_thetas[i];
+        } else if (pdefs[i].path == "coupling_scale" && !fitted_mos.subnets.empty()) {
+          fitted_mos.subnets[0].intra_scale = best_thetas[i];
+        }
+      }
+      std::vector<std::string> inputs = {dao_mos_gid};
+      if (!dao_ts_gid.empty()) inputs.push_back(dao_ts_gid);
+      const int64_t op = ctx.dao->register_operation(ctx.project_id, "AdjointFit", "4-FINISHED", inputs);
+      std::string serr;
+      if (ctx.dao->store_mosaic(ctx.project_id, fitted_mos, dao_conn ? &(*dao_conn) : nullptr, op, inputs, &serr)) {
+        res.created_gids.push_back(fitted_mos.gid.str());
+        res.created_types.push_back("MosaicConfig");
+        fitted_obj["saved_mosaic_gid"] = fitted_mos.gid.str();
+      }
+    }
+
     Plot2DScene scene;
     scene.id = "fit_loss";
     scene.title = "Adjoint Fit Convergence (" + target_kind + ")";
@@ -507,7 +633,8 @@ ToolResult run_fit_adjoint(const nlohmann::json& req,
   return res;
 }
 
-ToolResult run_fit_score_sweep(const nlohmann::json& req) {
+ToolResult run_fit_score_sweep(const WorkbenchContext& /*ctx*/,
+                               const nlohmann::json& req) {
   const auto t0 = Clock::now();
   ToolResult res;
   res.tool_id = "fit.score_sweep";
