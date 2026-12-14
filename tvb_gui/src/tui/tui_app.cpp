@@ -262,6 +262,7 @@ void TuiApp::sync_selected_tree_idx() {
 
 void TuiApp::refresh_project_state() {
   if (!dao_) return;
+  workbench_.bind_project(dao_.get(), active_project_.id, &jobs_);
   projects_ = dao_->list_projects();
   project_summaries_ = dao_->list_project_summaries();
   project_records_ = dao_->list_datatypes(active_project_.id);
@@ -1434,22 +1435,24 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
     if (ev == Event::Character('b')) {
       wb_view_active_ = !wb_view_active_;
       if (wb_view_active_ && wb_last_result_.scenes.empty()) {
-        const auto wfs = tvb::workbench::default_workbench().list_workflows();
+        const auto wfs = workbench_.list_workflows();
         if (!wfs.empty()) {
           wb_workflow_idx_ = std::clamp(wb_workflow_idx_, 0, static_cast<int>(wfs.size() - 1));
-          wb_last_result_ = tvb::workbench::default_workbench().run_workflow(wfs[wb_workflow_idx_].id);
+          wb_last_result_ = workbench_.run_workflow(wfs[wb_workflow_idx_].id);
           wb_scene_idx_ = 0;
+          if (!wb_last_result_.created_gids.empty()) refresh_project_state();
           last_toast_ = wb_last_result_.ok ? wb_last_result_.summary : wb_last_result_.error;
         }
       }
       return true;
     }
     if (wb_view_active_) {
-      const auto wfs = tvb::workbench::default_workbench().list_workflows();
+      const auto wfs = workbench_.list_workflows();
       if (ev == Event::Character('n') && !wfs.empty()) {
         wb_workflow_idx_ = (wb_workflow_idx_ + 1) % static_cast<int>(wfs.size());
-        wb_last_result_ = tvb::workbench::default_workbench().run_workflow(wfs[wb_workflow_idx_].id);
+        wb_last_result_ = workbench_.run_workflow(wfs[wb_workflow_idx_].id);
         wb_scene_idx_ = 0;
+        if (!wb_last_result_.created_gids.empty()) refresh_project_state();
         last_toast_ = wb_last_result_.ok ? wb_last_result_.summary : wb_last_result_.error;
         return true;
       }
@@ -2017,7 +2020,7 @@ Element TuiApp::render_workspace_analyze(const TuiPalette& pal, bool emit_kitty)
 Element TuiApp::render_workspace_viz(const TuiPalette& pal, bool emit_kitty) {
   if (wb_view_active_) {
     Elements body;
-    const auto wfs = tvb::workbench::default_workbench().list_workflows();
+    const auto wfs = workbench_.list_workflows();
     const std::string wf_title =
         (!wfs.empty() && wb_workflow_idx_ >= 0 && wb_workflow_idx_ < static_cast<int>(wfs.size()))
             ? wfs[wb_workflow_idx_].title

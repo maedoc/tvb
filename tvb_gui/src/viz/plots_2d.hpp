@@ -7,10 +7,12 @@
 
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../core/datatypes.hpp"
-#include "../workbench/workbench_types.hpp"
+#include "../dao/project_dao.hpp"
+#include "../workbench/workbench_session.hpp"
 
 namespace tvb_gui {
 namespace viz {
@@ -154,7 +156,11 @@ void render_plot2d_scene(const char* id,
                          const std::function<void(double, double)>& on_click = nullptr);
 
 struct WorkbenchPanelState {
-  int sub_tab = 0;  // 0=Phase Plane (AD+Sep), 1=1D Bifurcation, 2=2D Codim-2, 3=Workflows
+  int sub_tab = 0;  // 0=Universal Tool Studio, 1=Composed Workflows, 2=Interactive Dynamics (AD+AUTO2000)
+  int dyn_mode = 0; // 0=Phase Plane, 1=1D Bifurcation, 2=2D Codim-2
+  int cat_filter_idx = 0;
+  std::string selected_tool_id = "dyn.phase_plane_2d";
+  std::unordered_map<std::string, nlohmann::json> tool_param_values;
   std::string model_name = "MontbrioPazoRoxin";
   std::string param1 = "eta";
   std::string param2 = "J";
@@ -173,8 +179,12 @@ struct WorkbenchPanelState {
   bool initialized = false;
 };
 
-void render_workbench_panel(const char* id, WorkbenchPanelState& state,
-                            const SubnetworkConfig* sync_from_subnet = nullptr);
+void render_workbench_panel(
+    const char* id, WorkbenchPanelState& state,
+    tvb::workbench::WorkbenchSession& wb,
+    const std::vector<dao::DataTypeRecord>& project_records,
+    const SubnetworkConfig* sync_from_subnet = nullptr,
+    const std::function<void()>& on_datatypes_created = nullptr);
 
 }  // namespace viz
 }  // namespace tvb_gui

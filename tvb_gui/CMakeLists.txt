@@ -342,6 +342,7 @@ set(TVB_GUI_CORE_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/app/job_manager.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/dyn_tools.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/fit_tools.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/studio_tools.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/workbench_session.cpp"
 )
 if(NOT IOS AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")

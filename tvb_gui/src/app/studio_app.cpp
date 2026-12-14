@@ -78,6 +78,7 @@ void AppContext::push_toast_banner(NoticeSeverity sev, const std::string& title,
 
 void AppContext::refresh_project_state() {
   if (!dao) return;
+  workbench.bind_project(dao.get(), active_project.id, &jobs);
   projects = dao->list_projects();
   project_summaries = dao->list_project_summaries();
   project_records = dao->list_datatypes(active_project.id);

@@ -1,7 +1,9 @@
 #pragma once
 // Composable Workbench Core Types: self-describing ToolSpecs, WorkflowSpecs,
-// and frontend-agnostic Plot2DScene render IR shared identically by Desktop
-// GUI (ImPlot), Terminal UI (FTXUI/Kitty/Braille), and iOS (SwiftUI Canvas).
+// WorkbenchContext (ProjectDAO + JobManager binding), and frontend-agnostic
+// Plot2DScene render IR (curves, arrows, markers, and heatmaps) shared
+// identically by Desktop GUI (ImPlot), Terminal UI (FTXUI/Kitty/Braille),
+// and iOS (SwiftUI Canvas).
 
 #include <cstdint>
 #include <functional>
@@ -10,7 +12,18 @@
 
 #include <nlohmann/json.hpp>
 
+namespace tvb_gui {
+namespace dao { class ProjectDao; }
+namespace app { class JobManager; }
+}  // namespace tvb_gui
+
 namespace tvb::workbench {
+
+struct WorkbenchContext {
+  tvb_gui::dao::ProjectDao* dao = nullptr;
+  int64_t project_id = 0;
+  tvb_gui::app::JobManager* jobs = nullptr;
+};
 
 enum class ParamKind {
   Float = 0,
@@ -45,6 +58,7 @@ struct ToolParamSpec {
   double max_val = 1.0;
   bool has_range = false;
   std::vector<std::string> enum_choices;
+  std::string datatype_filter;  // for ParamKind::DatatypeRef (e.g. "TimeSeries", "Connectivity")
 };
 
 enum class ToolExecMode {
@@ -55,14 +69,14 @@ enum class ToolExecMode {
 struct ToolSpec {
   std::string id;
   std::string title;
-  std::string category;  // "dynamics", "fit", "explore", "simulate", "analyze"
+  std::string category;  // "data", "dynamics", "simulate", "explore", "fit", "sbi", "analyze"
   std::string description;
   ToolExecMode exec_mode = ToolExecMode::Interactive;
   std::vector<ToolParamSpec> params;
 };
 
 // ---------------------------------------------------------------------------
-// Frontend-Agnostic 2D Plot Scene IR
+// Frontend-Agnostic 2D Plot Scene IR (curves, arrows, markers, AND heatmaps)
 // ---------------------------------------------------------------------------
 
 struct PlotPolyline {
@@ -75,14 +89,14 @@ struct PlotPolyline {
 };
 
 struct PlotMarker {
-  std::string label;   // short badge (e.g. "LP1", "HB1", "CP", "Eq1")
+  std::string label;   // short badge (e.g. "LP1", "HB1", "CP", "E1")
   std::string detail;  // hover/popover text (e.g. eigenvalues, l1, stability)
   double x = 0.0;
   double y = 0.0;
   std::string shape = "circle_filled";  // circle_filled, circle_open, cross, diamond, triangle
   uint32_t color_rgba = 0xFFFFFFFFu;    // 0xRRGGBBAA
   float size = 6.0f;
-  std::string tag;  // "stable_node", "stable_focus", "saddle", "LP", "HB", "CP", ...
+  std::string tag;
 };
 
 struct PlotArrow {
@@ -91,6 +105,15 @@ struct PlotArrow {
   double dx = 0.0;
   double dy = 0.0;
   double magnitude = 0.0;
+};
+
+struct PlotHeatmap {
+  int rows = 0;
+  int cols = 0;
+  std::vector<double> values;  // row-major rows * cols
+  double vmin = 0.0;
+  double vmax = 1.0;
+  bool diverging = false;
 };
 
 struct Plot2DScene {
@@ -102,6 +125,8 @@ struct Plot2DScene {
   double x_max = 1.0;
   double y_min = -1.0;
   double y_max = 1.0;
+  bool has_heatmap = false;
+  PlotHeatmap heatmap;
   std::vector<PlotPolyline> polylines;
   std::vector<PlotMarker> markers;
   std::vector<PlotArrow> arrows;
@@ -115,6 +140,8 @@ struct ToolResult {
   double elapsed_ms = 0.0;
   nlohmann::json payload = nlohmann::json::object();
   std::vector<Plot2DScene> scenes;
+  std::vector<std::string> created_gids;
+  std::vector<std::string> created_types;
 };
 
 struct WorkflowStepSpec {
@@ -140,6 +167,8 @@ struct WorkflowResult {
   std::vector<ToolResult> step_results;
   std::vector<Plot2DScene> scenes;
   nlohmann::json payload = nlohmann::json::object();
+  std::vector<std::string> created_gids;
+  std::vector<std::string> created_types;
 };
 
 // ---------------------------------------------------------------------------
@@ -158,6 +187,7 @@ inline nlohmann::json to_json(const ToolParamSpec& p) {
       {"max", p.max_val},
   };
   if (!p.enum_choices.empty()) j["choices"] = p.enum_choices;
+  if (!p.datatype_filter.empty()) j["datatype_filter"] = p.datatype_filter;
   return j;
 }
 
@@ -202,6 +232,17 @@ inline nlohmann::json to_json(const PlotArrow& a) {
   return {{"x", a.x}, {"y", a.y}, {"dx", a.dx}, {"dy", a.dy}, {"mag", a.magnitude}};
 }
 
+inline nlohmann::json to_json(const PlotHeatmap& hm) {
+  return {
+      {"rows", hm.rows},
+      {"cols", hm.cols},
+      {"values", hm.values},
+      {"vmin", hm.vmin},
+      {"vmax", hm.vmax},
+      {"diverging", hm.diverging},
+  };
+}
+
 inline nlohmann::json to_json(const Plot2DScene& sc) {
   nlohmann::json pls = nlohmann::json::array();
   for (const auto& p : sc.polylines) pls.push_back(to_json(p));
@@ -209,7 +250,7 @@ inline nlohmann::json to_json(const Plot2DScene& sc) {
   for (const auto& m : sc.markers) mks.push_back(to_json(m));
   nlohmann::json ars = nlohmann::json::array();
   for (const auto& a : sc.arrows) ars.push_back(to_json(a));
-  return {
+  nlohmann::json j = {
       {"id", sc.id},
       {"title", sc.title},
       {"x_label", sc.x_label},
@@ -218,10 +259,13 @@ inline nlohmann::json to_json(const Plot2DScene& sc) {
       {"x_max", sc.x_max},
       {"y_min", sc.y_min},
       {"y_max", sc.y_max},
+      {"has_heatmap", sc.has_heatmap},
       {"polylines", std::move(pls)},
       {"markers", std::move(mks)},
       {"arrows", std::move(ars)},
   };
+  if (sc.has_heatmap) j["heatmap"] = to_json(sc.heatmap);
+  return j;
 }
 
 inline nlohmann::json to_json(const ToolResult& r) {
@@ -235,6 +279,8 @@ inline nlohmann::json to_json(const ToolResult& r) {
       {"elapsed_ms", r.elapsed_ms},
       {"payload", r.payload},
       {"scenes", std::move(scs)},
+      {"created_gids", r.created_gids},
+      {"created_types", r.created_types},
   };
 }
 
@@ -266,6 +312,8 @@ inline nlohmann::json to_json(const WorkflowResult& wr) {
       {"step_results", std::move(steps)},
       {"scenes", std::move(scs)},
       {"payload", wr.payload},
+      {"created_gids", wr.created_gids},
+      {"created_types", wr.created_types},
   };
 }
 

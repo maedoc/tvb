@@ -106,7 +106,9 @@ void render_viz_workspace(app::AppContext& ctx) {
             std::clamp(ctx.active_subnet_idx, 0, static_cast<int>(ctx.editing_mosaic->subnets.size() - 1)));
         sn = &ctx.editing_mosaic->subnets[idx];
       }
-      viz::render_workbench_panel("viz_workbench", wb_state, sn);
+      viz::render_workbench_panel(
+          "viz_workbench", wb_state, ctx.workbench, ctx.project_records, sn,
+          [&]() { ctx.refresh_project_state(); });
     }
   }
   ImGui::End();

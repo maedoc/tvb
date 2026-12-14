@@ -194,6 +194,7 @@ final class TVBStore {
 
     func refreshAll() {
         projects = bridge.listProjects()
+        bridge.bindWorkbenchProjectId(activeProjectId)
         if !projects.contains(where: { $0.projectId == activeProjectId }), let first = projects.first {
             activeProjectId = first.projectId
         }

@@ -964,9 +964,23 @@ void render_plot2d_scene(const char* id,
                          const std::function<void(double, double)>& on_click) {
   ImGui::PushID(id);
   const std::string title = scene.title.empty() ? std::string("##scene") : scene.title;
+  if (scene.has_heatmap && scene.heatmap.rows > 0 && scene.heatmap.cols > 0) {
+    ImPlot::PushColormap(scene.heatmap.diverging ? ImPlotColormap_RdBu : ImPlotColormap_Viridis);
+  }
   if (ImPlot::BeginPlot(title.c_str(), ImVec2(-1, height))) {
     ImPlot::SetupAxes(scene.x_label.c_str(), scene.y_label.c_str());
     ImPlot::SetupAxesLimits(scene.x_min, scene.x_max, scene.y_min, scene.y_max, ImPlotCond_Once);
+
+    // 0. Optional Heatmap backdrop (FC, FCD, PSE, Coherence, Wavelet, Weights)
+    if (scene.has_heatmap && scene.heatmap.rows > 0 && scene.heatmap.cols > 0 &&
+        scene.heatmap.values.size() >=
+            static_cast<size_t>(scene.heatmap.rows) * static_cast<size_t>(scene.heatmap.cols)) {
+      ImPlot::PlotHeatmap("##hm", scene.heatmap.values.data(),
+                          scene.heatmap.rows, scene.heatmap.cols,
+                          scene.heatmap.vmin, scene.heatmap.vmax, nullptr,
+                          ImPlotPoint(scene.x_min, scene.y_min),
+                          ImPlotPoint(scene.x_max, scene.y_max));
+    }
 
     ImDrawList* dl = ImPlot::GetPlotDrawList();
 
@@ -995,7 +1009,6 @@ void render_plot2d_scene(const char* id,
         ImPlot::PlotLine(lbl.c_str(), pl.xs.data(), pl.ys.data(), static_cast<int>(pl.xs.size()),
                          ImPlotSpec(ImPlotProp_LineColor, col, ImPlotProp_LineWeight, pl.width));
       } else {
-        // Draw crisp dashed polyline via draw list + dummy legend item when labeled
         const ImU32 ucol = ImGui::ColorConvertFloat4ToU32(col);
         for (size_t k = 0; k + 1 < pl.xs.size(); k += 2) {
           const ImVec2 p0 = ImPlot::PlotToPixels(pl.xs[k], pl.ys[k]);
@@ -1049,38 +1062,167 @@ void render_plot2d_scene(const char* id,
 
     ImPlot::EndPlot();
   }
+  if (scene.has_heatmap && scene.heatmap.rows > 0 && scene.heatmap.cols > 0) {
+    ImPlot::PopColormap();
+  }
   ImGui::PopID();
 }
 
-void render_workbench_panel(const char* id, WorkbenchPanelState& st,
-                            const SubnetworkConfig* sync_from_subnet) {
+void render_workbench_panel(
+    const char* id, WorkbenchPanelState& st,
+    tvb::workbench::WorkbenchSession& wb,
+    const std::vector<dao::DataTypeRecord>& project_records,
+    const SubnetworkConfig* sync_from_subnet,
+    const std::function<void()>& on_datatypes_created) {
   ImGui::PushID(id);
-  auto& wb = tvb::workbench::default_workbench();
 
-  if (sync_from_subnet && ImGui::SmallButton("Sync Active Subnet Model")) {
-    st.model_name = sync_from_subnet->model_name;
-    st.initialized = false;
+  // Poll any queued async tool/workflow results from FIFO JobManager
+  for (auto& tr : wb.poll_completed_tools()) {
+    const bool created = !tr.created_gids.empty();
+    st.last_tool = std::move(tr);
+    st.selected_scene_idx = 0;
+    if (created && on_datatypes_created) on_datatypes_created();
   }
-  ImGui::SameLine();
-  const char* sub_tabs[4] = {"Phase Plane (AD+Sep)", "1D Bifurcation", "2D Codim-2 Map", "Composed Workflows"};
-  for (int i = 0; i < 4; ++i) {
+  for (auto& wr : wb.poll_completed_workflows()) {
+    const bool created = !wr.created_gids.empty();
+    st.last_workflow = std::move(wr);
+    st.selected_scene_idx = 0;
+    if (created && on_datatypes_created) on_datatypes_created();
+  }
+
+  const char* top_tabs[3] = {"Universal Tool Studio (16 Tools)", "Composed Workflows (6 Pipelines)", "Interactive Dynamics (AUTO-2000)"};
+  for (int i = 0; i < 3; ++i) {
     if (i > 0) ImGui::SameLine();
-    if (ImGui::RadioButton(sub_tabs[i], st.sub_tab == i)) {
+    if (ImGui::RadioButton(top_tabs[i], st.sub_tab == i)) {
       st.sub_tab = i;
-      st.initialized = false;
+      if (i == 2) st.initialized = false;
     }
   }
   ImGui::Separator();
 
-  auto build_active_params = [&]() -> nlohmann::json {
-    nlohmann::json p = nlohmann::json::object();
-    if (sync_from_subnet && sync_from_subnet->model_name == st.model_name) {
-      for (const auto& [k, v] : sync_from_subnet->model_params) p[k] = v;
+  // ---- Mode 0: Universal Self-Describing Tool Studio ----
+  if (st.sub_tab == 0) {
+    const char* cats[8] = {"all", "data", "dynamics", "simulate", "explore", "fit", "sbi", "analyze"};
+    for (int i = 0; i < 8; ++i) {
+      if (i > 0) ImGui::SameLine();
+      if (ImGui::SmallButton(cats[i])) st.cat_filter_idx = i;
     }
-    return p;
-  };
+    const auto tools = wb.list_tools(cats[std::clamp(st.cat_filter_idx, 0, 7)]);
 
-  if (st.sub_tab == 3) {
+    ImGui::BeginChild("wb_tool_list", ImVec2(240, 260), true);
+    for (const auto& t : tools) {
+      const bool sel = (st.selected_tool_id == t.id);
+      if (ImGui::Selectable((t.title + "##" + t.id).c_str(), sel)) {
+        st.selected_tool_id = t.id;
+      }
+      if (ImGui::IsItemHovered()) ImGui::SetTooltip("[%s] %s", t.category.c_str(), t.description.c_str());
+    }
+    ImGui::EndChild();
+
+    ImGui::SameLine();
+    ImGui::BeginChild("wb_tool_form", ImVec2(0, 260), true);
+    const auto* spec = wb.find_tool(st.selected_tool_id);
+    if (!spec && !tools.empty()) {
+      st.selected_tool_id = tools[0].id;
+      spec = &tools[0];
+    }
+    if (spec) {
+      ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "%s (%s)", spec->title.c_str(), spec->id.c_str());
+      ImGui::TextWrapped("%s", spec->description.c_str());
+      ImGui::Separator();
+
+      auto& pvals = st.tool_param_values[spec->id];
+      if (!pvals.is_object()) pvals = nlohmann::json::object();
+
+      for (const auto& p : spec->params) {
+        if (!pvals.contains(p.name)) pvals[p.name] = p.default_value;
+        ImGui::PushID(p.name.c_str());
+        if (p.kind == tvb::workbench::ParamKind::Float) {
+          float v = pvals[p.name].is_number() ? pvals[p.name].get<float>() : 0.0f;
+          if (p.has_range) {
+            if (ImGui::SliderFloat(p.label.c_str(), &v, static_cast<float>(p.min_val), static_cast<float>(p.max_val))) {
+              pvals[p.name] = static_cast<double>(v);
+            }
+          } else if (ImGui::InputFloat(p.label.c_str(), &v)) {
+            pvals[p.name] = static_cast<double>(v);
+          }
+        } else if (p.kind == tvb::workbench::ParamKind::Int) {
+          int v = pvals[p.name].is_number() ? pvals[p.name].get<int>() : 0;
+          if (p.has_range) {
+            if (ImGui::SliderInt(p.label.c_str(), &v, static_cast<int>(p.min_val), static_cast<int>(p.max_val))) {
+              pvals[p.name] = v;
+            }
+          } else if (ImGui::InputInt(p.label.c_str(), &v)) {
+            pvals[p.name] = v;
+          }
+        } else if (p.kind == tvb::workbench::ParamKind::Bool) {
+          bool v = pvals[p.name].is_boolean() ? pvals[p.name].get<bool>() : false;
+          if (ImGui::Checkbox(p.label.c_str(), &v)) pvals[p.name] = v;
+        } else if (p.kind == tvb::workbench::ParamKind::Enum && !p.enum_choices.empty()) {
+          std::string cur = pvals[p.name].is_string() ? pvals[p.name].get<std::string>() : p.enum_choices[0];
+          if (ImGui::BeginCombo(p.label.c_str(), cur.empty() ? "(Any)" : cur.c_str())) {
+            for (const auto& ch : p.enum_choices) {
+              if (ImGui::Selectable(ch.empty() ? "(Any)" : ch.c_str(), ch == cur)) pvals[p.name] = ch;
+            }
+            ImGui::EndCombo();
+          }
+        } else if (p.kind == tvb::workbench::ParamKind::DatatypeRef) {
+          std::string cur = pvals[p.name].is_string() ? pvals[p.name].get<std::string>() : std::string();
+          std::string preview = cur.empty() ? "(Auto: latest)" : cur.substr(0, 12);
+          for (const auto& r : project_records) {
+            if (r.gid == cur) { preview = r.title + " [" + r.type + "]"; break; }
+          }
+          if (ImGui::BeginCombo(p.label.c_str(), preview.c_str())) {
+            if (ImGui::Selectable("(Auto: latest)", cur.empty())) pvals[p.name] = "";
+            for (const auto& r : project_records) {
+              const bool match = p.datatype_filter.empty() ||
+                                 r.type.find(p.datatype_filter) != std::string::npos ||
+                                 (p.datatype_filter == "MosaicConfig" && r.type.find("Mosaic") != std::string::npos);
+              if (!match) continue;
+              if (ImGui::Selectable((r.title + " [" + r.type + "]##" + r.gid).c_str(), r.gid == cur)) {
+                pvals[p.name] = r.gid;
+              }
+            }
+            ImGui::EndCombo();
+          }
+        } else {
+          std::string cur = pvals[p.name].is_string() ? pvals[p.name].get<std::string>() : std::string();
+          char buf[256];
+          std::snprintf(buf, sizeof(buf), "%s", cur.c_str());
+          if (ImGui::InputText(p.label.c_str(), buf, sizeof(buf))) pvals[p.name] = std::string(buf);
+        }
+        ImGui::PopID();
+      }
+
+      ImGui::Separator();
+      if (ImGui::Button("Run Now")) {
+        st.last_tool = wb.invoke_tool(spec->id, pvals);
+        st.selected_scene_idx = 0;
+        if (!st.last_tool.created_gids.empty() && on_datatypes_created) on_datatypes_created();
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Enqueue in FIFO Queue")) {
+        wb.enqueue_tool(spec->id, pvals);
+      }
+    }
+    ImGui::EndChild();
+
+    if (!st.last_tool.tool_id.empty()) {
+      ImGui::TextColored(st.last_tool.ok ? ImVec4(0.3f, 0.9f, 0.55f, 1.0f) : ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
+                         "[%s] %s (%.1f ms)", st.last_tool.tool_id.c_str(),
+                         st.last_tool.ok ? st.last_tool.summary.c_str() : st.last_tool.error.c_str(),
+                         st.last_tool.elapsed_ms);
+      if (st.last_tool.ok && !st.last_tool.scenes.empty()) {
+        st.selected_scene_idx = std::clamp(st.selected_scene_idx, 0, static_cast<int>(st.last_tool.scenes.size() - 1));
+        render_plot2d_scene("studio_tool_scene", st.last_tool.scenes[st.selected_scene_idx], 330.0f);
+      }
+    }
+    ImGui::PopID();
+    return;
+  }
+
+  // ---- Mode 1: Composed Multi-Step Workflows ----
+  if (st.sub_tab == 1) {
     const auto wfs = wb.list_workflows();
     if (!wfs.empty()) {
       st.selected_workflow_idx = std::clamp(st.selected_workflow_idx, 0, static_cast<int>(wfs.size() - 1));
@@ -1093,12 +1235,16 @@ void render_workbench_panel(const char* id, WorkbenchPanelState& st,
         ImGui::EndCombo();
       }
       ImGui::TextWrapped("%s", wfs[st.selected_workflow_idx].description.c_str());
-      if (ImGui::Button("Run Composed Workflow")) {
+      if (ImGui::Button("Run Workflow Now")) {
         st.last_workflow = wb.run_workflow(wfs[st.selected_workflow_idx].id);
         st.selected_scene_idx = 0;
+        if (!st.last_workflow.created_gids.empty() && on_datatypes_created) on_datatypes_created();
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Enqueue Workflow in FIFO Queue")) {
+        wb.enqueue_workflow(wfs[st.selected_workflow_idx].id);
       }
       if (!st.last_workflow.workflow_id.empty()) {
-        ImGui::SameLine();
         ImGui::TextColored(st.last_workflow.ok ? ImVec4(0.2f, 0.9f, 0.4f, 1.0f) : ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
                            "%s (%.1f ms)",
                            st.last_workflow.ok ? st.last_workflow.summary.c_str() : st.last_workflow.error.c_str(),
@@ -1106,7 +1252,9 @@ void render_workbench_panel(const char* id, WorkbenchPanelState& st,
         if (!st.last_workflow.scenes.empty()) {
           for (int si = 0; si < static_cast<int>(st.last_workflow.scenes.size()); ++si) {
             if (si > 0) ImGui::SameLine();
-            if (ImGui::SmallButton(st.last_workflow.scenes[si].title.c_str())) st.selected_scene_idx = si;
+            if (ImGui::SmallButton((st.last_workflow.scenes[si].title + "##sc" + std::to_string(si)).c_str())) {
+              st.selected_scene_idx = si;
+            }
           }
           st.selected_scene_idx = std::clamp(st.selected_scene_idx, 0, static_cast<int>(st.last_workflow.scenes.size() - 1));
           render_plot2d_scene("wf_scene", st.last_workflow.scenes[st.selected_scene_idx], 380.0f);
@@ -1117,7 +1265,29 @@ void render_workbench_panel(const char* id, WorkbenchPanelState& st,
     return;
   }
 
-  // Model selector shared by sub-tabs 0..2
+  // ---- Mode 2: Interactive Single-Node Dynamics & AUTO-2000 Explorer ----
+  if (sync_from_subnet && ImGui::SmallButton("Sync Active Subnet Model")) {
+    st.model_name = sync_from_subnet->model_name;
+    st.initialized = false;
+  }
+  ImGui::SameLine();
+  const char* dyn_tabs[3] = {"Phase Plane (AD+Sep)", "1D Bifurcation", "2D Codim-2 Map"};
+  for (int i = 0; i < 3; ++i) {
+    if (i > 0) ImGui::SameLine();
+    if (ImGui::RadioButton(dyn_tabs[i], st.dyn_mode == i)) {
+      st.dyn_mode = i;
+      st.initialized = false;
+    }
+  }
+
+  auto build_active_params = [&]() -> nlohmann::json {
+    nlohmann::json p = nlohmann::json::object();
+    if (sync_from_subnet && sync_from_subnet->model_name == st.model_name) {
+      for (const auto& [k, v] : sync_from_subnet->model_params) p[k] = v;
+    }
+    return p;
+  };
+
   const auto& catalog = builtin_model_catalog();
   if (ImGui::BeginCombo("Model", st.model_name.c_str())) {
     for (const auto& m : catalog) {
@@ -1133,7 +1303,7 @@ void render_workbench_panel(const char* id, WorkbenchPanelState& st,
   }
 
   bool trigger = !st.initialized;
-  if (st.sub_tab == 0) {
+  if (st.dyn_mode == 0) {
     ImGui::Checkbox("Separatrices", &st.show_separatrices);
     ImGui::SameLine();
     if (ImGui::SmallButton("Clear Orbits")) {
@@ -1150,9 +1320,10 @@ void render_workbench_panel(const char* id, WorkbenchPanelState& st,
           {"show_separatrices", st.show_separatrices}, {"orbit_seeds", seeds}});
       st.initialized = true;
     }
-  } else if (st.sub_tab == 1) {
+  } else if (st.dyn_mode == 1) {
     char pbuf[64];
     std::snprintf(pbuf, sizeof(pbuf), "%s", st.param1.c_str());
+    ImGui::SetNextItemWidth(110);
     if (ImGui::InputText("Param", pbuf, sizeof(pbuf))) st.param1 = pbuf;
     ImGui::SameLine();
     ImGui::SetNextItemWidth(160);
@@ -1167,7 +1338,7 @@ void render_workbench_panel(const char* id, WorkbenchPanelState& st,
           {"state_var", st.state_var}, {"continue_lc", st.continue_lc}});
       st.initialized = true;
     }
-  } else if (st.sub_tab == 2) {
+  } else {
     char p1b[64], p2b[64];
     std::snprintf(p1b, sizeof(p1b), "%s", st.param1.c_str());
     std::snprintf(p2b, sizeof(p2b), "%s", st.param2.c_str());
@@ -1191,7 +1362,7 @@ void render_workbench_panel(const char* id, WorkbenchPanelState& st,
     ImGui::TextColored(ImVec4(0.35f, 0.9f, 0.65f, 1.0f), "%s (%.1f ms)",
                        st.last_tool.summary.c_str(), st.last_tool.elapsed_ms);
     render_plot2d_scene("wb_scene", st.last_tool.scenes[0], 380.0f,
-                        st.sub_tab == 0
+                        st.dyn_mode == 0
                             ? std::function<void(double, double)>([&](double x, double y) {
                                 st.orbit_seeds.push_back({x, y});
                                 st.initialized = false;

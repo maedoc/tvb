@@ -1224,6 +1224,27 @@ void render_plot2d_scene(RgbCanvas& out, const tvb::workbench::Plot2DScene& scen
                             pad_l, pad_r, pad_t, pad_b, pw, ph);
   out.draw_rect(pad_l, pad_t, pw, ph, pal.border);
 
+  // 0. Optional Heatmap backdrop (FC, FCD, PSE, Coherence, Wavelet, Weights)
+  if (scene.has_heatmap && scene.heatmap.rows > 0 && scene.heatmap.cols > 0 &&
+      scene.heatmap.values.size() >=
+          static_cast<size_t>(scene.heatmap.rows) * static_cast<size_t>(scene.heatmap.cols)) {
+    const int hr = scene.heatmap.rows;
+    const int hc = scene.heatmap.cols;
+    const double span = std::max(1e-12, scene.heatmap.vmax - scene.heatmap.vmin);
+    const ColorMap cmap = scene.heatmap.diverging ? ColorMap::Diverging : ColorMap::Plasma;
+    for (int py = 1; py < ph - 1; ++py) {
+      const int r = std::clamp((py * hr) / std::max(1, ph - 2), 0, hr - 1);
+      for (int px = 1; px < pw - 1; ++px) {
+        const int c = std::clamp((px * hc) / std::max(1, pw - 2), 0, hc - 1);
+        const double v = scene.heatmap.values[static_cast<size_t>(r) * hc + c];
+        const float t = std::isfinite(v)
+                            ? static_cast<float>(std::clamp((v - scene.heatmap.vmin) / span, 0.0, 1.0))
+                            : 0.0f;
+        out.set_pixel(pad_l + px, pad_t + py, sample_colormap(cmap, t));
+      }
+    }
+  }
+
   auto mx = [&](double x) {
     const double u = std::clamp((x - xmin) / (xmax - xmin), -4.0, 5.0);
     return pad_l + static_cast<int>(u * (pw - 1));
