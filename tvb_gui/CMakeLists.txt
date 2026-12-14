@@ -455,6 +455,7 @@ if(TVB_BUILD_GUI)
     "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/sbi_workspace.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/analyze_workspace.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/viz_workspace.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/workspaces/session_workspace.cpp"
   )
   target_include_directories(tvb_gui_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_link_libraries(tvb_gui_ui PUBLIC

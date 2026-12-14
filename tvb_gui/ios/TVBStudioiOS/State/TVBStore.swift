@@ -15,13 +15,26 @@ final class TVBStore {
     let bridge: TVBCoreBridge
 
     // Navigation & Global Banner
-    var selectedTab: AppTab = .data
+    var selectedTab: AppTab = .session
     var visualizeSubview: Int = 0 // 0=3D Brain, 1=Traces, 2=Matrices, 3=MRI
     var visualizeBrainMode: BrainVizMode = .surface
     var exploreMode: Int = 0 // 0=PSE, 1=SBI
     var presentPhasePlaneOnLaunch: Bool = false
     var toastMessage: String?
     var toastIsError: Bool = false
+
+    // Reactive SessionDAG State
+    var sessionSnapshot: SessionSnapshot = SessionSnapshot()
+    var focusedCellId: String? = nil
+    var toolSpecs: [ToolSpecModel] = []
+    var toolSpecsById: [String: ToolSpecModel] = [:]
+    var savedSessions: [SavedSessionSummary] = []
+    var nextSuggestions: [SuggestedToolItem] = []
+
+    // Launch-arg sheet presentation triggers (for Simulator walkthroughs)
+    var inspectorCellIdOnLaunch: String? = nil
+    var openComposerOnLaunch: Bool = false
+    var initialComposerQuery: String = ""
 
     // Active Project & Catalog
     var projects: [TVBProjectItem] = []
@@ -81,7 +94,11 @@ final class TVBStore {
         }
 
         loadResumableCheckpointMetadata()
+        loadToolSpecs()
         refreshAll()
+        let latestJSON = bridge.sessionLoadLatest()
+        reloadSessionSnapshot(from: latestJSON)
+        refreshSavedSessions()
         startPolling()
         observeThermalState()
         checkNotificationStatus()
@@ -90,10 +107,60 @@ final class TVBStore {
 
     private func applyLaunchArgumentsIfPresent() {
         let args = ProcessInfo.processInfo.arguments
+        if args.contains("--reset-session") {
+            newSession(title: "Untitled Session")
+        }
         if args.contains("--demo-seed") {
             if datatypes.isEmpty {
                 createOfflineTestKit()
             }
+        }
+        if let idx = args.firstIndex(of: "--demo-workflow"), idx + 1 < args.count {
+            let wfId = args[idx + 1]
+            if !wfId.hasPrefix("--") {
+                _ = bridge.sessionAddWorkflow(wfId, afterCellId: "", autoRun: false)
+                _ = bridge.sessionRunAllBlocking()
+                refreshAll()
+                reloadSessionSnapshot()
+                refreshSavedSessions()
+            }
+        }
+        if args.contains("--demo-kit-sbi") {
+            _ = bridge.sessionAddCell("data.create_synthetic_kit", paramsJSON: "{}", afterCellId: "", autoRun: false)
+            _ = bridge.sessionAddWorkflow("workflow.full_sbi_pipeline", afterCellId: "", autoRun: false)
+            _ = bridge.sessionRunAllBlocking()
+            refreshAll()
+            reloadSessionSnapshot()
+            refreshSavedSessions()
+        }
+        if args.contains("--demo-brain-pipeline") {
+            let kitId = bridge.sessionAddCell("data.create_synthetic_kit", paramsJSON: "{}", afterCellId: "", autoRun: false)
+            let brainId = bridge.sessionAddCell("viz.brain", paramsJSON: "{\"mode\":\"surface\"}", afterCellId: kitId, autoRun: false)
+            let simId = bridge.sessionAddCell("sim.run_mosaic", paramsJSON: "{\"length_ms\":200.0}", afterCellId: brainId, autoRun: false)
+            _ = bridge.sessionAddCell("analyze.run", paramsJSON: "{\"kind\":\"fc\"}", afterCellId: simId, autoRun: false)
+            _ = bridge.sessionRunAllBlocking()
+            refreshAll()
+            reloadSessionSnapshot()
+            refreshSavedSessions()
+        }
+        if args.contains("--demo-branch-diff") {
+            // Branch 1 (main): kit -> sim -> baseline FC
+            let kitId = bridge.sessionAddCell("data.create_synthetic_kit", paramsJSON: "{}", afterCellId: "", autoRun: false)
+            let sim1Id = bridge.sessionAddCell("sim.run_mosaic", paramsJSON: "{\"length_ms\":160.0}", afterCellId: kitId, autoRun: false)
+            let fc1Id = bridge.sessionAddCell("analyze.run", paramsJSON: "{\"kind\":\"fc\"}", afterCellId: sim1Id, autoRun: false)
+            _ = bridge.sessionRunAllBlocking()
+            // Fork Branch 2 after kit cell -> lesion -> sim -> lesioned FC -> diff(B - A)
+            _ = bridge.sessionForkBranch(afterCell: kitId, name: "Branch 2 (Lesion)")
+            let lesionId = bridge.sessionAddCell("data.lesion_connectivity", paramsJSON: "{\"lesion_node\":0,\"scale\":0.8}", afterCellId: kitId, autoRun: false)
+            let sim2Id = bridge.sessionAddCell("sim.run_mosaic", paramsJSON: "{\"length_ms\":160.0}", afterCellId: lesionId, autoRun: false)
+            let fc2Id = bridge.sessionAddCell("analyze.run", paramsJSON: "{\"kind\":\"fc\"}", afterCellId: sim2Id, autoRun: false)
+            let diffId = bridge.sessionAddCell("compare.diff", paramsJSON: "{\"label\":\"Lesion vs Baseline FC (B - A)\"}", afterCellId: fc2Id, autoRun: false)
+            bridge.sessionSetCellBinding(diffId, portName: "analysis_a_gid", target: "cell:\(fc1Id)")
+            bridge.sessionSetCellBinding(diffId, portName: "analysis_b_gid", target: "cell:\(fc2Id)")
+            _ = bridge.sessionRunAllBlocking()
+            refreshAll()
+            reloadSessionSnapshot()
+            refreshSavedSessions()
         }
         if args.contains("--demo-fc"), !selectedTimeSeriesGid.isEmpty {
             launchAnalyzer(.pearsonFC)
@@ -113,9 +180,17 @@ final class TVBStore {
             }
             launchParameterSweep(axes: ax)
         }
-        if let idx = args.firstIndex(of: "--tab"), idx + 1 < args.count,
-           let raw = Int(args[idx + 1]), let tab = AppTab(rawValue: raw) {
-            selectedTab = tab
+        if let idx = args.firstIndex(of: "--tab"), idx + 1 < args.count {
+            let val = args[idx + 1].lowercased()
+            if let raw = Int(val), let tab = AppTab(rawValue: raw) {
+                selectedTab = tab
+            } else if val == "session" {
+                selectedTab = .session
+            } else if val == "data" {
+                selectedTab = .data
+            } else if val == "queue" {
+                selectedTab = .queue
+            }
         }
         if let idx = args.firstIndex(of: "--viz"), idx + 1 < args.count,
            let raw = Int(args[idx + 1]) {
@@ -131,6 +206,28 @@ final class TVBStore {
         }
         if args.contains("--phase-plane") {
             presentPhasePlaneOnLaunch = true
+        }
+        if let idx = args.firstIndex(of: "--focus-cell"), idx + 1 < args.count,
+           let cellIdx = Int(args[idx + 1]) {
+            let active = sessionSnapshot.activeBranchCells
+            if cellIdx >= 0 && cellIdx < active.count {
+                focusedCellId = active[cellIdx].id
+            }
+        }
+        if let idx = args.firstIndex(of: "--open-inspector"), idx + 1 < args.count,
+           let cellIdx = Int(args[idx + 1]) {
+            let active = sessionSnapshot.activeBranchCells
+            if cellIdx >= 0 && cellIdx < active.count {
+                let cid = active[cellIdx].id
+                focusedCellId = cid
+                inspectorCellIdOnLaunch = cid
+            }
+        }
+        if let idx = args.firstIndex(of: "--open-composer") {
+            openComposerOnLaunch = true
+            if idx + 1 < args.count && !args[idx + 1].hasPrefix("--") {
+                initialComposerQuery = args[idx + 1]
+            }
         }
     }
 
@@ -265,6 +362,9 @@ final class TVBStore {
         activeProjectId = projectId
         mosaic = MosaicSpec()
         refreshAll()
+        let latestJSON = bridge.sessionLoadLatest()
+        reloadSessionSnapshot(from: latestJSON)
+        refreshSavedSessions()
     }
 
     func createProject(name: String, description: String) {
@@ -275,6 +375,9 @@ final class TVBStore {
             activeProjectId = created.projectId
             mosaic = MosaicSpec()
             refreshAll()
+            let latestJSON = bridge.sessionLoadLatest()
+            reloadSessionSnapshot(from: latestJSON)
+            refreshSavedSessions()
             Haptics.success()
             showToast("Created project \"\(created.name)\"")
         } catch {
@@ -340,7 +443,7 @@ final class TVBStore {
                 selectedConnectivityGid = parsed.connectivity_gid
             }
             refreshSweepTargets()
-            selectedTab = .model
+            selectedTab = .session
             Haptics.selection()
         }
     }
@@ -781,6 +884,193 @@ final class TVBStore {
         resumableCheckpoint = meta
     }
 
+    // MARK: - Reactive SessionDAG Actions
+
+    private func loadToolSpecs() {
+        let raw = bridge.workbenchToolsJSON()
+        if let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([ToolSpecModel].self, from: data) {
+            toolSpecs = decoded
+            toolSpecsById = Dictionary(uniqueKeysWithValues: decoded.map { ($0.id, $0) })
+        }
+    }
+
+    func reloadSessionSnapshot(from explicitJSON: String? = nil) {
+        let raw = explicitJSON ?? bridge.sessionSnapshotJSON()
+        if let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(SessionSnapshot.self, from: data) {
+            sessionSnapshot = decoded
+            if let fid = focusedCellId, !decoded.active_branch_cell_ids.contains(fid) {
+                focusedCellId = decoded.active_branch_cell_ids.last
+            } else if focusedCellId == nil {
+                focusedCellId = decoded.active_branch_cell_ids.last
+            }
+            refreshNextSuggestions()
+        }
+    }
+
+    func refreshSavedSessions() {
+        let raw = bridge.sessionListJSON()
+        if let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([SavedSessionSummary].self, from: data) {
+            savedSessions = decoded
+        }
+    }
+
+    func refreshNextSuggestions(anchorCellId: String? = nil) {
+        let anchor = anchorCellId ?? focusedCellId ?? ""
+        nextSuggestions = suggestNext(anchorCellId: anchor, query: "")
+    }
+
+    func suggestNext(anchorCellId: String = "", query: String = "") -> [SuggestedToolItem] {
+        let raw = bridge.sessionSuggestNextJSON(anchorCellId, query: query)
+        if let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([SuggestedToolItem].self, from: data) {
+            return decoded
+        }
+        return []
+    }
+
+    func sessionPoll() {
+        if bridge.sessionPollAsyncCompletions() {
+            reloadSessionSnapshot()
+            refreshAll()
+            refreshSavedSessions()
+        }
+    }
+
+    func newSession(title: String = "Untitled Session") {
+        let json = bridge.sessionNew(withTitle: title)
+        focusedCellId = nil
+        reloadSessionSnapshot(from: json)
+        refreshSavedSessions()
+        Haptics.medium()
+    }
+
+    func loadSession(id: String) {
+        let json = bridge.sessionLoad(byId: id)
+        focusedCellId = nil
+        reloadSessionSnapshot(from: json)
+        refreshSavedSessions()
+        Haptics.selection()
+    }
+
+    @discardableResult
+    func addCell(toolId: String,
+                 params: [String: Any] = [:],
+                 afterCellId: String = "",
+                 autoRun: Bool = true) -> String {
+        var paramsStr = "{}"
+        if !params.isEmpty,
+           let data = try? JSONSerialization.data(withJSONObject: params),
+           let s = String(data: data, encoding: .utf8) {
+            paramsStr = s
+        }
+        let cid = bridge.sessionAddCell(toolId, paramsJSON: paramsStr, afterCellId: afterCellId, autoRun: autoRun)
+        if !cid.isEmpty {
+            focusedCellId = cid
+        }
+        reloadSessionSnapshot()
+        refreshAll()
+        refreshSavedSessions()
+        Haptics.light()
+        return cid
+    }
+
+    @discardableResult
+    func addWorkflow(workflowId: String,
+                     afterCellId: String = "",
+                     autoRun: Bool = true) -> [String] {
+        let ids = bridge.sessionAddWorkflow(workflowId, afterCellId: afterCellId, autoRun: autoRun)
+        if let last = ids.last {
+            focusedCellId = last
+        }
+        reloadSessionSnapshot()
+        refreshAll()
+        refreshSavedSessions()
+        Haptics.medium()
+        return ids
+    }
+
+    func removeCell(cellId: String) {
+        if bridge.sessionRemoveCell(cellId) {
+            if focusedCellId == cellId {
+                focusedCellId = nil
+            }
+            reloadSessionSnapshot()
+            refreshSavedSessions()
+            Haptics.light()
+        }
+    }
+
+    func setCellParam(cellId: String, paramName: String, value: JSONValue) {
+        bridge.sessionSetCellParam(cellId, paramName: paramName, valueJSON: value.toJSONString())
+        reloadSessionSnapshot()
+        refreshAll()
+    }
+
+    func setCellModelSubparam(cellId: String, key: String, value: Double) {
+        guard let cell = sessionSnapshot.cell(id: cellId) else { return }
+        var obj = cell.params["params"]?.objectValue ?? [:]
+        obj[key] = .double(value)
+        setCellParam(cellId: cellId, paramName: "params", value: .object(obj))
+    }
+
+    func setCellBinding(cellId: String, portName: String, target: String) {
+        bridge.sessionSetCellBinding(cellId, portName: portName, target: target)
+        reloadSessionSnapshot()
+        refreshAll()
+        Haptics.selection()
+    }
+
+    func compatibleSources(forCell cellId: String, portName: String) -> [String] {
+        bridge.sessionCompatibleSources(forCell: cellId, portName: portName)
+    }
+
+    func runCell(cellId: String, cascade: Bool = true) {
+        _ = bridge.sessionRunCell(cellId, cascade: cascade)
+        reloadSessionSnapshot()
+        refreshAll()
+        refreshSavedSessions()
+        Haptics.light()
+    }
+
+    func runStaleCells() {
+        let count = bridge.sessionRunStaleCells()
+        reloadSessionSnapshot()
+        refreshAll()
+        refreshSavedSessions()
+        Haptics.medium()
+        if count > 0 {
+            showToast("Running \(count) stale cell(s)")
+        }
+    }
+
+    func forkBranch(afterCellId: String, name: String = "") {
+        let newBranchId = bridge.sessionForkBranch(afterCell: afterCellId, name: name)
+        reloadSessionSnapshot()
+        refreshSavedSessions()
+        Haptics.success()
+        if let br = sessionSnapshot.branches.first(where: { $0.id == newBranchId }) {
+            showToast("Forked \(br.name)")
+        }
+    }
+
+    func switchBranch(branchId: String) {
+        if bridge.sessionSwitchBranch(branchId) {
+            focusedCellId = nil
+            reloadSessionSnapshot()
+            refreshSavedSessions()
+            Haptics.selection()
+        }
+    }
+
+    func setAutoRerunPolicy(thresholdMs: Double, enabled: Bool, alwaysRerunAll: Bool) {
+        bridge.sessionSetAutoRerunThresholdMs(thresholdMs, enabled: enabled, alwaysRerunAll: alwaysRerunAll)
+        reloadSessionSnapshot()
+        Haptics.selection()
+    }
+
     // MARK: - Polling, Notifications & Thermal State
 
     private func startPolling() {
@@ -793,6 +1083,7 @@ final class TVBStore {
     }
 
     func pollOnce() {
+        sessionPoll()
         queue = bridge.queueSnapshot()
         let completed = bridge.pollCompletedEvents()
         if !completed.isEmpty {

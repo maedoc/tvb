@@ -24,6 +24,7 @@
 #include "../ui/tutorial.hpp"
 #include "../viz/gl_viewport.hpp"
 #include "../viz/plots_2d.hpp"
+#include "../workbench/session_dag.hpp"
 #include "../workbench/workbench_session.hpp"
 #include "job_manager.hpp"
 
@@ -111,6 +112,15 @@ struct AppContext {
 
   JobManager jobs;
   tvb::workbench::WorkbenchSession workbench;
+  tvb::workbench::SessionDAG session;
+  std::string focused_cell_id;
+  std::string scroll_to_cell_id;
+  std::vector<dao::SessionRecord> saved_sessions;
+  bool show_left_sidebar = true;
+  bool show_right_sidebar = true;
+  bool show_sessions_popup = false;
+  bool focus_composer_requested = false;
+
   ui::WorkspaceId active_workspace = ui::WorkspaceId::Data;
   bool request_layout_rebuild = true;
   bool paste_yanked_this_frame = false;
@@ -189,12 +199,25 @@ struct AppContext {
                        std::string& inout_gid);
 };
 
+struct StudioInitOptions {
+  std::string storage_root;
+  bool continue_latest = false;
+  std::string continue_hash;
+  std::string initial_file;
+  std::string initial_workflow;
+  std::string session_title = "TVB Desktop Session";
+};
+
 class StudioApp {
  public:
+  bool init(const StudioInitOptions& opts, std::string* err = nullptr);
   bool init(const std::string& storage_root, std::string* err = nullptr);
   void shutdown();
 
   AppContext& context() { return ctx_; }
+  const AppContext& context() const { return ctx_; }
+  bool save_session(std::string* err = nullptr) const;
+  bool has_active_work() const;
   void handle_dropped_file(const std::string& path);
   void render_frame();
 

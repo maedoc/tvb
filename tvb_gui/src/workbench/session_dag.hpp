@@ -172,6 +172,7 @@ class SessionDAG {
   int next_seq_ = 1;
   int next_branch_seq_ = 2;
   uint64_t next_job_token_ = 1;
+  bool draining_stale_pipeline_ = false;
 
   AutoRerunPolicy policy_{};
   std::vector<SessionBranch> branches_;

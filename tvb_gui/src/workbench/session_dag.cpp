@@ -946,6 +946,7 @@ bool SessionDAG::run_cell(const std::string& cell_id,
 
 size_t SessionDAG::run_stale_cells(bool force_sync) {
   const auto ids = branch_cell_ids(active_branch_id_);
+  if (!force_sync) draining_stale_pipeline_ = true;
   size_t launched = 0;
   for (const auto& id : ids) {
     SessionCell* c = find_cell_mut(id);
@@ -956,6 +957,7 @@ size_t SessionDAG::run_stale_cells(bool force_sync) {
       ++launched;
     }
   }
+  if (stale_count() == 0u) draining_stale_pipeline_ = false;
   return launched;
 }
 
@@ -1006,6 +1008,26 @@ bool SessionDAG::poll_async_completions() {
       } else {
         mark_downstream_stale(comp.cell_id);
       }
+    } else {
+      draining_stale_pipeline_ = false;
+    }
+  }
+
+  // If the user explicitly pressed Run Stale, continue launching newly-unblocked stale cells!
+  if (draining_stale_pipeline_ && any_changed) {
+    const auto ids = branch_cell_ids(active_branch_id_);
+    size_t launched = 0;
+    for (const auto& id : ids) {
+      SessionCell* c = find_cell_mut(id);
+      if (!c) continue;
+      if (c->state != CellState::Pending && c->state != CellState::Stale) continue;
+      if (!upstream_bindings_ready(*c)) continue;
+      if (run_cell(id, /*cascade_downstream=*/true, /*force_sync=*/false)) {
+        ++launched;
+      }
+    }
+    if (stale_count() == 0u || (launched == 0u && running_or_queued_count() == 0u)) {
+      draining_stale_pipeline_ = false;
     }
   }
 

@@ -77,9 +77,11 @@ struct WBToolResponse: Decodable {
 
 struct Plot2DSceneView: View {
     let scene: WBPlot2DScene
+    var showLegend: Bool = true
+    var showTitle: Bool = false
     var onTapCoordinate: ((Double, Double) -> Void)? = nil
 
-    private static func colorFromRGBA(_ rgba: UInt32) -> Color {
+    static func colorFromRGBA(_ rgba: UInt32) -> Color {
         let r = Double((rgba >> 24) & 0xFF) / 255.0
         let g = Double((rgba >> 16) & 0xFF) / 255.0
         let b = Double((rgba >> 8) & 0xFF) / 255.0
@@ -87,136 +89,296 @@ struct Plot2DSceneView: View {
         return Color(red: r, green: g, blue: b, opacity: a)
     }
 
-    var body: some View {
-        GeometryReader { geo in
-            let pad: CGFloat = 22
-            let rect = CGRect(x: pad, y: pad,
-                              width: max(1, geo.size.width - 2 * pad),
-                              height: max(1, geo.size.height - 2 * pad))
-            let xSpan = max(1e-9, scene.x_max - scene.x_min)
-            let ySpan = max(1e-9, scene.y_max - scene.y_min)
+    private static func fmtTick(_ v: Double) -> String {
+        if !v.isFinite { return "0" }
+        if abs(v) < 1e-10 { return "0" }
+        if abs(v) >= 1000 || abs(v) < 0.01 { return String(format: "%.1e", v) }
+        return String(format: "%.3g", v)
+    }
 
-            Canvas { ctx, _ in
-                // 0. Optional Heatmap backdrop (FC, FCD, PSE, Coherence, Wavelet, Weights)
-                if scene.has_heatmap == true, let hm = scene.heatmap,
-                   hm.rows > 0, hm.cols > 0, hm.values.count >= hm.rows * hm.cols {
-                    let span = max(1e-12, hm.vmax - hm.vmin)
-                    let cw = rect.width / CGFloat(hm.cols)
-                    let ch = rect.height / CGFloat(hm.rows)
-                    for r in 0..<hm.rows {
-                        for c in 0..<hm.cols {
-                            let v = hm.values[r * hm.cols + c]
-                            let t = v.isFinite ? max(0.0, min(1.0, (v - hm.vmin) / span)) : 0.0
-                            let col: Color = hm.diverging
-                                ? Color(red: t > 0.5 ? (t - 0.5) * 2.0 : 0.15,
-                                        green: 0.25 + 0.5 * (1.0 - abs(t - 0.5) * 2.0),
-                                        blue: t < 0.5 ? (0.5 - t) * 2.0 : 0.15)
-                                : Color(red: 0.12 + 0.85 * t, green: 0.08 + 0.72 * sqrt(t), blue: 0.35 + 0.45 * (1.0 - t))
-                            let cell = CGRect(x: rect.minX + CGFloat(c) * cw,
-                                              y: rect.minY + CGFloat(r) * ch,
-                                              width: cw + 0.5, height: ch + 0.5)
-                            ctx.fill(Path(cell), with: .color(col))
+    private var namedPolylines: [(label: String, color: Color, dashed: Bool)] {
+        var seen = Set<String>()
+        var out: [(String, Color, Bool)] = []
+        for pl in scene.polylines {
+            let lbl = pl.label.trimmingCharacters(in: .whitespaces)
+            guard !lbl.isEmpty, seen.insert(lbl).inserted else { continue }
+            out.append((lbl, Self.colorFromRGBA(pl.color_rgba), pl.dashed))
+            if out.count >= 6 { break }
+        }
+        return out
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            if showTitle && !scene.title.isEmpty {
+                HStack {
+                    Text(scene.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 6)
+            }
+
+            GeometryReader { geo in
+                let leftPad: CGFloat = 44
+                let rightPad: CGFloat = 12
+                let topPad: CGFloat = 12
+                let bottomPad: CGFloat = 28
+                let rect = CGRect(
+                    x: leftPad,
+                    y: topPad,
+                    width: max(1, geo.size.width - leftPad - rightPad),
+                    height: max(1, geo.size.height - topPad - bottomPad)
+                )
+                let xSpan = max(1e-9, scene.x_max - scene.x_min)
+                let ySpan = max(1e-9, scene.y_max - scene.y_min)
+
+                Canvas { ctx, _ in
+                    // Plot frame background & subtle grid
+                    ctx.fill(Path(rect), with: .color(.primary.opacity(0.03)))
+                    var grid = Path()
+                    for frac in [0.25, 0.5, 0.75] {
+                        let gx = rect.minX + CGFloat(frac) * rect.width
+                        grid.move(to: CGPoint(x: gx, y: rect.minY))
+                        grid.addLine(to: CGPoint(x: gx, y: rect.maxY))
+                        let gy = rect.minY + CGFloat(frac) * rect.height
+                        grid.move(to: CGPoint(x: rect.minX, y: gy))
+                        grid.addLine(to: CGPoint(x: rect.maxX, y: gy))
+                    }
+                    ctx.stroke(grid, with: .color(.secondary.opacity(0.12)), lineWidth: 0.75)
+
+                    // 0. Optional Heatmap backdrop (FC, FCD, PSE, Coherence, Wavelet, Weights, Diff)
+                    if scene.has_heatmap == true, let hm = scene.heatmap,
+                       hm.rows > 0, hm.cols > 0, hm.values.count >= hm.rows * hm.cols {
+                        let span = max(1e-12, hm.vmax - hm.vmin)
+                        let cw = rect.width / CGFloat(hm.cols)
+                        let ch = rect.height / CGFloat(hm.rows)
+                        for r in 0..<hm.rows {
+                            for c in 0..<hm.cols {
+                                let v = hm.values[r * hm.cols + c]
+                                let t = v.isFinite ? max(0.0, min(1.0, (v - hm.vmin) / span)) : 0.0
+                                let col: Color
+                                if hm.diverging {
+                                    // Crisp blue -> white/slate -> crimson diverging scale
+                                    if t < 0.5 {
+                                        let k = t * 2.0
+                                        col = Color(red: 0.14 + 0.80 * k,
+                                                    green: 0.34 + 0.60 * k,
+                                                    blue: 0.86 + 0.08 * k)
+                                    } else {
+                                        let k = (t - 0.5) * 2.0
+                                        col = Color(red: 0.94 - 0.08 * k,
+                                                    green: 0.94 - 0.76 * k,
+                                                    blue: 0.94 - 0.74 * k)
+                                    }
+                                } else {
+                                    col = Formatters.colormapRGB(t)
+                                }
+                                let cell = CGRect(x: rect.minX + CGFloat(c) * cw,
+                                                  y: rect.minY + CGFloat(r) * ch,
+                                                  width: cw + 0.6, height: ch + 0.6)
+                                ctx.fill(Path(cell), with: .color(col))
+                            }
                         }
                     }
-                }
 
-                func toPt(_ x: Double, _ y: Double) -> CGPoint {
-                    let nx = (x - scene.x_min) / xSpan
-                    let ny = (y - scene.y_min) / ySpan
-                    return CGPoint(x: rect.minX + nx * rect.width,
-                                   y: rect.maxY - ny * rect.height)
-                }
-
-                // Subtle zero axes
-                if scene.x_min < 0 && scene.x_max > 0 {
-                    var p = Path()
-                    p.move(to: toPt(0, scene.y_min))
-                    p.addLine(to: toPt(0, scene.y_max))
-                    ctx.stroke(p, with: .color(.secondary.opacity(0.22)), lineWidth: 1)
-                }
-                if scene.y_min < 0 && scene.y_max > 0 {
-                    var p = Path()
-                    p.move(to: toPt(scene.x_min, 0))
-                    p.addLine(to: toPt(scene.x_max, 0))
-                    ctx.stroke(p, with: .color(.secondary.opacity(0.22)), lineWidth: 1)
-                }
-
-                // 1. Vector field arrows
-                if !scene.arrows.isEmpty {
-                    let sx = 0.032 * xSpan
-                    let sy = 0.032 * ySpan
-                    var q = Path()
-                    for a in scene.arrows {
-                        let p0 = toPt(a.x, a.y)
-                        let p1 = toPt(a.x + a.dx * sx, a.y + a.dy * sy)
-                        q.move(to: p0)
-                        q.addLine(to: p1)
+                    func toPt(_ x: Double, _ y: Double) -> CGPoint {
+                        let nx = (x - scene.x_min) / xSpan
+                        let ny = (y - scene.y_min) / ySpan
+                        return CGPoint(x: rect.minX + nx * rect.width,
+                                       y: rect.maxY - ny * rect.height)
                     }
-                    ctx.stroke(q, with: .color(.secondary.opacity(0.45)), lineWidth: 1)
-                }
 
-                // 2. Polylines (solid & dashed)
-                for pl in scene.polylines where pl.xs.count >= 2 && pl.xs.count == pl.ys.count {
-                    var path = Path()
-                    path.move(to: toPt(pl.xs[0], pl.ys[0]))
-                    for i in 1..<pl.xs.count {
-                        path.addLine(to: toPt(pl.xs[i], pl.ys[i]))
+                    // Subtle zero axes
+                    if scene.x_min < 0 && scene.x_max > 0 {
+                        var p = Path()
+                        p.move(to: toPt(0, scene.y_min))
+                        p.addLine(to: toPt(0, scene.y_max))
+                        ctx.stroke(p, with: .color(.secondary.opacity(0.28)), lineWidth: 1)
                     }
-                    let style = pl.dashed
-                        ? StrokeStyle(lineWidth: CGFloat(pl.width), dash: [5, 4])
-                        : StrokeStyle(lineWidth: CGFloat(pl.width))
-                    ctx.stroke(path, with: .color(Self.colorFromRGBA(pl.color_rgba)), style: style)
-                }
+                    if scene.y_min < 0 && scene.y_max > 0 {
+                        var p = Path()
+                        p.move(to: toPt(scene.x_min, 0))
+                        p.addLine(to: toPt(scene.x_max, 0))
+                        ctx.stroke(p, with: .color(.secondary.opacity(0.28)), lineWidth: 1)
+                    }
 
-                // 3. Markers (equilibria & special bifurcation points)
-                for m in scene.markers {
-                    let pt = toPt(m.x, m.y)
-                    let r = CGFloat(max(4.0, m.size * 0.75))
-                    let col = Self.colorFromRGBA(m.color_rgba)
-                    if m.shape == "circle_open" {
-                        ctx.stroke(Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: 2 * r, height: 2 * r)),
-                                   with: .color(col), lineWidth: 2)
-                    } else if m.shape == "cross" {
-                        var xp = Path()
-                        xp.move(to: CGPoint(x: pt.x - r, y: pt.y - r))
-                        xp.addLine(to: CGPoint(x: pt.x + r, y: pt.y + r))
-                        xp.move(to: CGPoint(x: pt.x - r, y: pt.y + r))
-                        xp.addLine(to: CGPoint(x: pt.x + r, y: pt.y - r))
-                        ctx.stroke(xp, with: .color(col), lineWidth: 2.2)
-                    } else if m.shape == "diamond" {
-                        var dp = Path()
-                        dp.move(to: CGPoint(x: pt.x, y: pt.y - r))
-                        dp.addLine(to: CGPoint(x: pt.x + r, y: pt.y))
-                        dp.addLine(to: CGPoint(x: pt.x, y: pt.y + r))
-                        dp.addLine(to: CGPoint(x: pt.x - r, y: pt.y))
-                        dp.closeSubpath()
-                        ctx.fill(dp, with: .color(col))
-                    } else {
-                        ctx.fill(Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: 2 * r, height: 2 * r)),
-                                 with: .color(col))
+                    // Clip curves/arrows to plot rect
+                    ctx.drawLayer { layer in
+                        layer.clip(to: Path(rect))
+
+                        // 1. Vector field arrows
+                        if !scene.arrows.isEmpty {
+                            let sx = 0.032 * xSpan
+                            let sy = 0.032 * ySpan
+                            var q = Path()
+                            for a in scene.arrows {
+                                let p0 = toPt(a.x, a.y)
+                                let p1 = toPt(a.x + a.dx * sx, a.y + a.dy * sy)
+                                q.move(to: p0)
+                                q.addLine(to: p1)
+                            }
+                            layer.stroke(q, with: .color(.secondary.opacity(0.42)), lineWidth: 1)
+                        }
+
+                        // 2. Polylines (solid & dashed)
+                        for pl in scene.polylines where pl.xs.count >= 2 && pl.xs.count == pl.ys.count {
+                            var path = Path()
+                            path.move(to: toPt(pl.xs[0], pl.ys[0]))
+                            for i in 1..<pl.xs.count {
+                                path.addLine(to: toPt(pl.xs[i], pl.ys[i]))
+                            }
+                            let style = pl.dashed
+                                ? StrokeStyle(lineWidth: CGFloat(max(1.2, pl.width)), dash: [5, 4])
+                                : StrokeStyle(lineWidth: CGFloat(max(1.2, pl.width)))
+                            layer.stroke(path, with: .color(Self.colorFromRGBA(pl.color_rgba)), style: style)
+                        }
+
+                        // 3. Markers (equilibria & special bifurcation points)
+                        for m in scene.markers {
+                            let pt = toPt(m.x, m.y)
+                            let r = CGFloat(max(4.0, m.size * 0.75))
+                            let col = Self.colorFromRGBA(m.color_rgba)
+                            if m.shape == "circle_open" {
+                                layer.stroke(Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: 2 * r, height: 2 * r)),
+                                             with: .color(col), lineWidth: 2)
+                            } else if m.shape == "cross" {
+                                var xp = Path()
+                                xp.move(to: CGPoint(x: pt.x - r, y: pt.y - r))
+                                xp.addLine(to: CGPoint(x: pt.x + r, y: pt.y + r))
+                                xp.move(to: CGPoint(x: pt.x - r, y: pt.y + r))
+                                xp.addLine(to: CGPoint(x: pt.x + r, y: pt.y - r))
+                                layer.stroke(xp, with: .color(col), lineWidth: 2.2)
+                            } else if m.shape == "diamond" {
+                                var dp = Path()
+                                dp.move(to: CGPoint(x: pt.x, y: pt.y - r))
+                                dp.addLine(to: CGPoint(x: pt.x + r, y: pt.y))
+                                dp.addLine(to: CGPoint(x: pt.x, y: pt.y + r))
+                                dp.addLine(to: CGPoint(x: pt.x - r, y: pt.y))
+                                dp.closeSubpath()
+                                layer.fill(dp, with: .color(col))
+                            } else {
+                                layer.fill(Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: 2 * r, height: 2 * r)),
+                                           with: .color(col))
+                            }
+                            if !m.label.isEmpty {
+                                let labelX = min(rect.maxX - 18, max(rect.minX + 14, pt.x + r + 10))
+                                let labelY = min(rect.maxY - 8, max(rect.minY + 8, pt.y - 7))
+                                layer.draw(Text(m.label).font(.caption2.bold()).foregroundStyle(col),
+                                           at: CGPoint(x: labelX, y: labelY))
+                            }
+                        }
                     }
-                    if !m.label.isEmpty {
-                        ctx.draw(Text(m.label).font(.caption2.bold()).foregroundStyle(col),
-                                 at: CGPoint(x: pt.x + r + 10, y: pt.y - 6))
+
+                    // Plot border
+                    ctx.stroke(Path(rect), with: .color(.secondary.opacity(0.35)), lineWidth: 1)
+
+                    // Y-axis ticks (min, mid, max)
+                    let yMid = 0.5 * (scene.y_min + scene.y_max)
+                    let yTicks: [(Double, CGFloat)] = [
+                        (scene.y_max, rect.minY + 4),
+                        (yMid, rect.midY),
+                        (scene.y_min, rect.maxY - 4)
+                    ]
+                    for (val, py) in yTicks {
+                        ctx.draw(
+                            Text(Self.fmtTick(val))
+                                .font(.system(size: 9, weight: .regular, design: .monospaced))
+                                .foregroundStyle(.secondary),
+                            at: CGPoint(x: leftPad - 4, y: py),
+                            anchor: .trailing
+                        )
                     }
+
+                    // X-axis ticks (min, mid, max)
+                    let xMid = 0.5 * (scene.x_min + scene.x_max)
+                    let xTicks: [(Double, CGFloat, UnitPoint)] = [
+                        (scene.x_min, rect.minX, .topLeading),
+                        (xMid, rect.midX, .top),
+                        (scene.x_max, rect.maxX, .topTrailing)
+                    ]
+                    for (val, px, anch) in xTicks {
+                        ctx.draw(
+                            Text(Self.fmtTick(val))
+                                .font(.system(size: 9, weight: .regular, design: .monospaced))
+                                .foregroundStyle(.secondary),
+                            at: CGPoint(x: px, y: rect.maxY + 3),
+                            anchor: anch
+                        )
+                    }
+
+                    // X-axis & Y-axis labels
+                    if !scene.x_label.isEmpty {
+                        ctx.draw(
+                            Text(scene.x_label)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary),
+                            at: CGPoint(x: rect.midX, y: geo.size.height - 2),
+                            anchor: .bottom
+                        )
+                    }
+                    if !scene.y_label.isEmpty {
+                        ctx.draw(
+                            Text(scene.y_label)
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(.secondary),
+                            at: CGPoint(x: rect.minX + 4, y: rect.minY + 2),
+                            anchor: .topLeading
+                        )
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { loc in
+                    guard let cb = onTapCoordinate else { return }
+                    let x = scene.x_min + Double((loc.x - rect.minX) / rect.width) * xSpan
+                    let y = scene.y_min + Double((rect.maxY - loc.y) / rect.height) * ySpan
+                    cb(x, y)
                 }
             }
-            .contentShape(Rectangle())
-            .onTapGesture { loc in
-                guard let cb = onTapCoordinate else { return }
-                let x = scene.x_min + Double((loc.x - rect.minX) / rect.width) * xSpan
-                let y = scene.y_min + Double((rect.maxY - loc.y) / rect.height) * ySpan
-                cb(x, y)
-            }
-            .overlay(alignment: .bottomLeading) {
-                Text("\(scene.x_label): [\(String(format: "%.2g", scene.x_min)), \(String(format: "%.2g", scene.x_max))]")
-                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                    .padding(.leading, 8).padding(.bottom, 4)
-            }
-            .overlay(alignment: .topLeading) {
-                Text("\(scene.y_label): [\(String(format: "%.2g", scene.y_min)), \(String(format: "%.2g", scene.y_max))]")
-                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                    .padding(.leading, 8).padding(.top, 4)
+
+            if showLegend {
+                if scene.has_heatmap == true, let hm = scene.heatmap {
+                    HStack(spacing: 6) {
+                        Text(Self.fmtTick(hm.vmin))
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        LinearGradient(
+                            colors: hm.diverging
+                                ? [Color(red: 0.14, green: 0.34, blue: 0.86), Color(white: 0.94), Color(red: 0.86, green: 0.18, blue: 0.20)]
+                                : (0...6).map { Formatters.colormapRGB(Double($0) / 6.0) },
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(height: 6)
+                        .clipShape(Capsule())
+                        Text(Self.fmtTick(hm.vmax))
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+                } else if !namedPolylines.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(Array(namedPolylines.enumerated()), id: \.offset) { _, item in
+                                HStack(spacing: 4) {
+                                    RoundedRectangle(cornerRadius: 1.5)
+                                        .fill(item.color)
+                                        .frame(width: 12, height: item.dashed ? 2 : 3)
+                                    Text(item.label)
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                    }
+                    .padding(.bottom, 6)
+                }
             }
         }
     }

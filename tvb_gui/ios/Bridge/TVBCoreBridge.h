@@ -424,12 +424,48 @@ NS_ASSUME_NONNULL_BEGIN
 
 // Composable Workbench Core (tvb::workbench — bound to active ProjectDao + JobManager)
 - (void)bindWorkbenchProjectId:(int64_t)projectId;
+- (NSString *)workbenchToolsJSON;
+- (NSString *)workbenchWorkflowsJSON;
 - (NSString *)listWorkbenchToolsJSON:(nullable NSString *)category;
 - (NSString *)listWorkbenchWorkflowsJSON:(nullable NSString *)category;
 - (NSString *)invokeWorkbenchTool:(NSString *)toolId paramsJSON:(NSString *)paramsJSON;
 - (NSString *)runWorkbenchWorkflow:(NSString *)workflowId overridesJSON:(NSString *)overridesJSON;
 - (BOOL)enqueueWorkbenchTool:(NSString *)toolId paramsJSON:(NSString *)paramsJSON;
 - (BOOL)enqueueWorkbenchWorkflow:(NSString *)workflowId overridesJSON:(NSString *)overridesJSON;
+
+// Reactive SessionDAG Engine (tvb::workbench::SessionDAG)
+- (NSString *)sessionNewWithTitle:(NSString *)title;
+- (NSString *)sessionLoadLatest;
+- (NSString *)sessionLoadById:(NSString *)idOrPrefix;
+- (NSString *)sessionListJSON;
+- (NSString *)sessionSnapshotJSON;
+- (NSString *)sessionAddCell:(NSString *)toolId
+                  paramsJSON:(NSString *)paramsJSON
+                 afterCellId:(NSString *)afterCellId
+                     autoRun:(BOOL)autoRun;
+- (NSArray<NSString *> *)sessionAddWorkflow:(NSString *)workflowId
+                                afterCellId:(NSString *)afterCellId
+                                    autoRun:(BOOL)autoRun;
+- (BOOL)sessionRemoveCell:(NSString *)cellId;
+- (void)sessionSetCellParam:(NSString *)cellId
+                  paramName:(NSString *)paramName
+                  valueJSON:(NSString *)valueJSON;
+- (void)sessionSetCellBinding:(NSString *)cellId
+                     portName:(NSString *)portName
+                       target:(NSString *)target;
+- (NSArray<NSString *> *)sessionCompatibleSourcesForCell:(NSString *)cellId
+                                                portName:(NSString *)portName;
+- (BOOL)sessionRunCell:(NSString *)cellId cascade:(BOOL)cascade;
+- (NSInteger)sessionRunStaleCells;
+- (BOOL)sessionRunAllBlocking;
+- (BOOL)sessionPollAsyncCompletions;
+- (NSString *)sessionForkBranchAfterCell:(NSString *)afterCellId name:(NSString *)name;
+- (BOOL)sessionSwitchBranch:(NSString *)branchId;
+- (void)sessionSetAutoRerunThresholdMs:(double)thresholdMs
+                               enabled:(BOOL)enabled
+                        alwaysRerunAll:(BOOL)alwaysRerunAll;
+- (NSString *)sessionSuggestNextJSON:(NSString *)anchorCellId query:(NSString *)query;
+- (BOOL)sessionSave;
 
 @end
 
