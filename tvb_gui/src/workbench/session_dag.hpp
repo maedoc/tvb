@@ -58,6 +58,7 @@ struct SessionCell {
   std::vector<std::string> output_types;
   nlohmann::json payload = nlohmann::json::object();
   std::vector<Plot2DScene> scenes;
+  std::vector<std::string> logs;
   int active_scene_idx = 0;
   bool collapsed = false;
   uint64_t active_job_id = 0;

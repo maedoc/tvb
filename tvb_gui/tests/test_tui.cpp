@@ -434,7 +434,13 @@ void test_queue_quit_confirm_resume_and_responsive() {
     const std::string wide = app.render_offscreen_ansi(148, 40, false);
     const std::string narrow = app.render_offscreen_ansi(80, 24, false);
     CHECK(wide.find("SESSION OUTLINE") != std::string::npos);
+    CHECK(wide.find("RESOURCE MONITOR") != std::string::npos);
+    CHECK(wide.find("WORK QUEUE") != std::string::npos);
     CHECK(wide.find("CELL INSPECTOR") != std::string::npos);
+    CHECK(wide.find("DOCS") != std::string::npos);
+    CHECK(wide.find("PARAMETERS") != std::string::npos);
+    CHECK(wide.find("EXECUTION LOGS") != std::string::npos);
+    CHECK(!app.session().active_branch_cells()[0]->logs.empty());
     CHECK(narrow.find("SESSION OUTLINE") == std::string::npos);
     CHECK(narrow.find("CELL INSPECTOR") == std::string::npos);
     for (int t = 0; t < 4; ++t) {

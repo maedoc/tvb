@@ -7,6 +7,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <mutex>
 #include <random>
@@ -17,6 +18,29 @@
 namespace tvb::workbench {
 
 namespace {
+
+std::string format_hms_now() {
+  const std::time_t t = std::time(nullptr);
+  std::tm tm_buf{};
+#if defined(_WIN32)
+  localtime_s(&tm_buf, &t);
+#else
+  localtime_r(&t, &tm_buf);
+#endif
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+  return std::string(buf);
+}
+
+void append_cell_log(SessionCell& cell, const std::string& msg) {
+  if (msg.empty()) return;
+  cell.logs.push_back("[" + format_hms_now() + "] " + msg);
+  constexpr size_t kMaxLogs = 24u;
+  if (cell.logs.size() > kMaxLogs) {
+    cell.logs.erase(cell.logs.begin(),
+                    cell.logs.begin() + static_cast<std::ptrdiff_t>(cell.logs.size() - kMaxLogs));
+  }
+}
 
 std::string generate_hex8_id() {
   static std::mutex rng_mtx;
@@ -588,8 +612,9 @@ void SessionDAG::mark_downstream_stale(const std::string& root_cell_id) {
   const auto deps = downstream_dependents(root_cell_id);
   for (const auto& id : deps) {
     if (SessionCell* c = find_cell_mut(id)) {
-      if (c->state != CellState::Pending) {
+      if (c->state != CellState::Pending && c->state != CellState::Stale) {
         c->state = CellState::Stale;
+        append_cell_log(*c, "Marked STALE (upstream " + root_cell_id + " changed)");
       }
     }
   }
@@ -747,9 +772,17 @@ nlohmann::json SessionDAG::resolve_effective_params(const SessionCell& cell) con
 
 void SessionDAG::apply_tool_result(SessionCell& cell, const ToolResult& res, bool cancelled) {
   cell.last_elapsed_ms = res.elapsed_ms;
+  char tbuf[32];
+  if (res.elapsed_ms >= 1000.0) {
+    std::snprintf(tbuf, sizeof(tbuf), "%.2fs", res.elapsed_ms / 1000.0);
+  } else {
+    std::snprintf(tbuf, sizeof(tbuf), "%.1fms", res.elapsed_ms);
+  }
+
   if (cancelled) {
     cell.state = CellState::Stale;
     cell.error = "Cancelled";
+    append_cell_log(cell, std::string("CANCELLED after ") + tbuf);
     return;
   }
   if (res.ok) {
@@ -765,9 +798,16 @@ void SessionDAG::apply_tool_result(SessionCell& cell, const ToolResult& res, boo
         cell.active_scene_idx >= static_cast<int>(cell.scenes.size())) {
       cell.active_scene_idx = 0;
     }
+    append_cell_log(cell, std::string("OK (") + tbuf + "): " +
+                              (res.summary.empty() ? cell.tool_id : res.summary));
+    if (!res.created_gids.empty() || !res.scenes.empty()) {
+      append_cell_log(cell, "Outputs: " + std::to_string(res.created_gids.size()) +
+                                " datatype(s), " + std::to_string(res.scenes.size()) + " plot(s)");
+    }
   } else {
     cell.state = CellState::Error;
     cell.error = res.error.empty() ? "Tool execution failed" : res.error;
+    append_cell_log(cell, std::string("ERROR (") + tbuf + "): " + cell.error);
   }
 }
 
@@ -830,6 +870,7 @@ bool SessionDAG::run_cell(const std::string& cell_id,
   if (run_sync) {
     cell->state = CellState::Running;
     cell->active_job_id = 0;
+    append_cell_log(*cell, "Run " + cell->tool_id + " (sync)");
     ToolResult res = wb_->invoke_tool(cell->tool_id, eff_params, nullptr);
     apply_tool_result(*cell, res, false);
     if (res.ok) {
@@ -848,6 +889,7 @@ bool SessionDAG::run_cell(const std::string& cell_id,
   cell->state = CellState::Queued;
   cell->active_job_id = token;
   cell->error.clear();
+  append_cell_log(*cell, "Queued " + cell->tool_id + " via JobManager");
 
   const std::string tool_id = cell->tool_id;
   const std::string job_title = cell->id + ": " + cell->title;
@@ -1151,6 +1193,7 @@ nlohmann::json SessionDAG::to_json() const {
         {"output_types", c.output_types},
         {"payload", c.payload},
         {"scenes", std::move(j_scenes)},
+        {"logs", c.logs},
         {"active_scene_idx", c.active_scene_idx},
         {"collapsed", c.collapsed},
     });
@@ -1258,6 +1301,11 @@ bool SessionDAG::from_json(const nlohmann::json& j, std::string* err) {
       if (jc.contains("scenes") && jc["scenes"].is_array()) {
         for (const auto& js : jc["scenes"]) {
           if (js.is_object()) c.scenes.push_back(plot_scene_from_json(js));
+        }
+      }
+      if (jc.contains("logs") && jc["logs"].is_array()) {
+        for (const auto& jl : jc["logs"]) {
+          if (jl.is_string()) c.logs.push_back(jl.get<std::string>());
         }
       }
       c.active_scene_idx = detail::json_safe_int(jc, "active_scene_idx", 0);
