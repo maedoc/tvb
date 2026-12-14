@@ -30,6 +30,7 @@
 #include "../analyzers/native_analyzers.hpp"
 #include "../io/importers.hpp"
 #include "tvb_features.hpp"
+#include "unicode_plots.hpp"
 
 namespace tvb_gui {
 namespace tui {
@@ -155,7 +156,9 @@ bool TuiApp::init(const std::string& storage_root, GfxMode gfx_mode, std::string
 void TuiApp::shutdown() {
   jobs_.cancel_all();
   jobs_.wait();
-  gfx_.clear_all_kitty_images(true);
+  if (gfx_.has_emitted_kitty()) {
+    gfx_.clear_all_kitty_images(true);
+  }
   if (dao_) dao_->close();
 }
 
@@ -177,14 +180,17 @@ void TuiApp::set_gfx_mode(GfxMode m) {
 }
 
 void TuiApp::cycle_gfx_mode() {
-  static constexpr GfxMode kCycle[4] = {
-      GfxMode::KittyUnicode, GfxMode::HalfBlock, GfxMode::Braille, GfxMode::KittyDirect};
+  static constexpr GfxMode kCycle[5] = {
+      GfxMode::UnicodePlots, GfxMode::HalfBlock, GfxMode::Braille,
+      GfxMode::KittyUnicode, GfxMode::KittyDirect};
   int cur = 0;
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < 5; ++i) {
     if (kCycle[i] == gfx_mode_) { cur = i; break; }
   }
-  gfx_.clear_all_kitty_images(true);
-  gfx_mode_ = kCycle[(cur + 1) % 4];
+  if (gfx_.has_emitted_kitty()) {
+    gfx_.clear_all_kitty_images(true);
+  }
+  gfx_mode_ = kCycle[(cur + 1) % 5];
   toast(std::string("Graphics backend: ") + gfx_mode_name(gfx_mode_));
 }
 
@@ -498,9 +504,11 @@ std::vector<std::string> TuiApp::resolve_cohort_timeseries_gids() const {
   return out;
 }
 
-void TuiApp::poll_jobs_and_telemetry() {
+bool TuiApp::poll_jobs_and_telemetry() {
+  bool changed = false;
   auto done = jobs_.poll_completed();
   if (!done.empty()) {
+    changed = true;
     std::string last_gid_to_select;
     for (const auto& ev : done) {
       toast(ev.message);
@@ -515,15 +523,25 @@ void TuiApp::poll_jobs_and_telemetry() {
     }
   }
   auto notices = jobs_.poll_notices();
-  for (const auto& n : notices) {
-    if (!n.body.empty()) {
-      toast(n.title + ": " + n.body);
-    } else if (!n.title.empty()) {
-      toast(n.title);
+  if (!notices.empty()) {
+    changed = true;
+    for (const auto& n : notices) {
+      if (!n.body.empty()) {
+        toast(n.title + ": " + n.body);
+      } else if (!n.title.empty()) {
+        toast(n.title);
+      }
     }
   }
-  if (show_quit_confirm && !jobs_.is_busy()) {
+  const bool now_busy = jobs_.is_busy();
+  if (now_busy || now_busy != last_polled_busy_) {
+    changed = true;
+  }
+  last_polled_busy_ = now_busy;
+
+  if (show_quit_confirm && !now_busy) {
     show_quit_confirm = false;
+    changed = true;
   }
   uint64_t proj_disk = 0;
   for (const auto& r : project_records_) {
@@ -531,8 +549,14 @@ void TuiApp::poll_jobs_and_telemetry() {
   }
   resource_monitor_.tick(estimate_loaded_cache_bytes(), proj_disk,
                          cached_total_tvb_bytes_, dao_ ? dao_->storage_root() : "");
+  const auto now = std::chrono::steady_clock::now();
+  if (last_telemetry_redraw_ == std::chrono::steady_clock::time_point{} ||
+      std::chrono::duration_cast<std::chrono::milliseconds>(now - last_telemetry_redraw_).count() >= 1000) {
+    last_telemetry_redraw_ = now;
+    changed = true;
+  }
+
   if (brain_cam_.playing && active_ts_ && active_ts_->shape[0] > 1) {
-    const auto now = std::chrono::steady_clock::now();
     if (last_anim_tick_ == std::chrono::steady_clock::time_point{}) {
       last_anim_tick_ = now;
     } else {
@@ -544,12 +568,16 @@ void TuiApp::poll_jobs_and_telemetry() {
         brain_cam_.scrub_time_idx =
             static_cast<int>((static_cast<int64_t>(brain_cam_.scrub_time_idx) + steps) % T);
         last_anim_tick_ += std::chrono::milliseconds(steps * 100);
+        changed = true;
       }
     }
   } else {
     last_anim_tick_ = std::chrono::steady_clock::time_point{};
   }
+  const int prev_xp = tutorial_.xp;
   tick_tutorial();
+  if (tutorial_.xp != prev_xp) changed = true;
+  return changed;
 }
 
 void TuiApp::tick_tutorial() {
@@ -892,6 +920,27 @@ void TuiApp::run_single_analyzer() {
       1.0, title, proj_id);
 }
 
+void TuiApp::run_selected_workbench_workflow(int wf_idx) {
+  const auto wfs = workbench_.list_workflows();
+  if (wfs.empty()) return;
+  wb_workflow_idx_ = ((wf_idx % static_cast<int>(wfs.size())) + static_cast<int>(wfs.size())) %
+                     static_cast<int>(wfs.size());
+  wb_last_result_ = workbench_.run_workflow(wfs[static_cast<size_t>(wb_workflow_idx_)].id);
+  wb_scene_idx_ = 0;
+  if (!wb_last_result_.created_gids.empty()) {
+    refresh_project_state();
+  }
+  toast(wb_last_result_.ok ? wb_last_result_.summary : wb_last_result_.error);
+}
+
+void TuiApp::open_workbench_bifurcation() {
+  set_workspace(5);
+  wb_view_active_ = true;
+  if (wb_last_result_.scenes.empty()) {
+    run_selected_workbench_workflow(wb_workflow_idx_);
+  }
+}
+
 void TuiApp::trigger_primary_run() {
   switch (active_ws_) {
     case 0: generate_synthetic_test_kit(); break;
@@ -899,7 +948,13 @@ void TuiApp::trigger_primary_run() {
     case 2: run_sweep(); break;
     case 3: run_sbi_stage(); break;
     case 4: run_single_analyzer(); break;
-    case 5: brain_cam_.playing = !brain_cam_.playing; break;
+    case 5:
+      if (wb_view_active_) {
+        run_selected_workbench_workflow(wb_workflow_idx_);
+      } else {
+        brain_cam_.playing = !brain_cam_.playing;
+      }
+      break;
   }
 }
 
@@ -929,10 +984,11 @@ std::vector<TuiApp::PaletteEntry> TuiApp::filtered_palette_entries() {
       {"Nav", "Go to SBI / CDE Cockpit", "F4", [this]() { set_workspace(3); }},
       {"Nav", "Go to Native Analyzers", "F5", [this]() { set_workspace(4); }},
       {"Nav", "Go to 3D & 2D Viz Studio", "F6", [this]() { set_workspace(5); }},
+      {"Dynamics", "Open Workbench Bifurcation & Fitting Studio", "B", [this]() { open_workbench_bifurcation(); }},
       {"HUD", "Toggle System Telemetry (CPU/RAM/Disk)", "F7", [this]() { const bool was = show_telemetry; close_all_modals(); show_telemetry = !was; }},
       {"HUD", "Toggle Interactive Training Missions", "F8", [this]() { const bool was = tutorial_.open; close_all_modals(); tutorial_.open = !was; }},
-      {"HUD", "Toggle Background Work Queue & Live ETA", "F9", [this]() { const bool was = show_queue; close_all_modals(); show_queue = !was; }},
-      {"GFX", "Cycle Graphics Mode (Kitty/HalfBlock/Braille)", "G", [this]() { cycle_gfx_mode(); }},
+      {"HUD", "Toggle Background Work Queue & Live ETA", "Q / F9", [this]() { const bool was = show_queue; close_all_modals(); show_queue = !was; }},
+      {"GFX", "Cycle Graphics Mode (UnicodePlots/Half/Braille/Kitty)", "G", [this]() { cycle_gfx_mode(); }},
       {"UI", "Cycle Retro Theme (CRT/Amber/Synthwave/Borland)", "T", [this]() { cycle_theme(); }},
       {"Data", "Generate Synthetic 8-Node Brain Kit", "K", [this]() { generate_synthetic_test_kit(); }},
       {"Cohort", "Generate 4-Subject Synthetic Cohort", "C", [this]() { jobs_.launch_synthetic_cohort_generation(*dao_, active_project_.id, 4, ""); }},
@@ -1092,7 +1148,7 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
   }
 
   if (show_queue) {
-    if (ev == Event::Escape || ev == Event::F9) {
+    if (ev == Event::Escape || ev == Event::F9 || ev == Event::Character('Q')) {
       show_queue = false;
       return true;
     }
@@ -1214,7 +1270,7 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
     }
     return true;
   }
-  if (ev == Event::Character('q') || (ev == Event::Character('Q') && active_ws_ != 5)) {
+  if (ev == Event::Character('q')) {
     if (jobs_.is_busy()) {
       close_all_modals();
       show_quit_confirm = true;
@@ -1231,7 +1287,8 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
   if (ev == Event::F6 || ev == Event::Character('^')) { set_workspace(5); return true; }
   if (ev == Event::F7) { close_all_modals(); show_telemetry = true; return true; }
   if (ev == Event::F8) { close_all_modals(); tutorial_.open = true; return true; }
-  if (ev == Event::F9) { close_all_modals(); show_queue = true; return true; }
+  if (ev == Event::F9 || ev == Event::Character('Q')) { close_all_modals(); show_queue = true; return true; }
+  if (ev == Event::Character('B')) { open_workbench_bifurcation(); return true; }
 
   if (ev == Event::Character(':')) {
     close_all_modals();
@@ -1332,7 +1389,10 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
     return true;
   }
   if (ev == Event::Character('r')) { trigger_primary_run(); return true; }
-  if (ev == Event::Character('b')) { trigger_batch_action(); return true; }
+  if (ev == Event::Character('b') && (active_ws_ == 3 || active_ws_ == 4)) {
+    trigger_batch_action();
+    return true;
+  }
 
   // Workspace-specific controls
   if (active_ws_ == 0) {
@@ -1435,26 +1495,26 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
     if (ev == Event::Character('b')) {
       wb_view_active_ = !wb_view_active_;
       if (wb_view_active_ && wb_last_result_.scenes.empty()) {
-        const auto wfs = workbench_.list_workflows();
-        if (!wfs.empty()) {
-          wb_workflow_idx_ = std::clamp(wb_workflow_idx_, 0, static_cast<int>(wfs.size() - 1));
-          wb_last_result_ = workbench_.run_workflow(wfs[wb_workflow_idx_].id);
-          wb_scene_idx_ = 0;
-          if (!wb_last_result_.created_gids.empty()) refresh_project_state();
-          last_toast_ = wb_last_result_.ok ? wb_last_result_.summary : wb_last_result_.error;
-        }
+        run_selected_workbench_workflow(wb_workflow_idx_);
       }
       return true;
     }
     if (wb_view_active_) {
       const auto wfs = workbench_.list_workflows();
       if (ev == Event::Character('n') && !wfs.empty()) {
-        wb_workflow_idx_ = (wb_workflow_idx_ + 1) % static_cast<int>(wfs.size());
-        wb_last_result_ = workbench_.run_workflow(wfs[wb_workflow_idx_].id);
-        wb_scene_idx_ = 0;
-        if (!wb_last_result_.created_gids.empty()) refresh_project_state();
-        last_toast_ = wb_last_result_.ok ? wb_last_result_.summary : wb_last_result_.error;
+        run_selected_workbench_workflow(wb_workflow_idx_ + 1);
         return true;
+      }
+      if (ev == Event::Character('N') && !wfs.empty()) {
+        run_selected_workbench_workflow(wb_workflow_idx_ - 1);
+        return true;
+      }
+      for (int k = 1; k <= 6; ++k) {
+        if (ev == Event::Character(static_cast<char>('0' + k)) &&
+            k <= static_cast<int>(wfs.size())) {
+          run_selected_workbench_workflow(k - 1);
+          return true;
+        }
       }
       if (ev == Event::Character('[') && !wb_last_result_.scenes.empty()) {
         wb_scene_idx_ = (wb_scene_idx_ + static_cast<int>(wb_last_result_.scenes.size()) - 1) %
@@ -1471,8 +1531,14 @@ bool TuiApp::handle_event(const Event& ev, std::function<void()> on_quit) {
     if (ev == Event::Character('d')) { brain_cam_.yaw_deg += 10.0f; return true; }
     if (ev == Event::Character('w')) { brain_cam_.pitch_deg = std::clamp(brain_cam_.pitch_deg + 8.0f, -85.0f, 85.0f); return true; }
     if (ev == Event::Character('s')) { brain_cam_.pitch_deg = std::clamp(brain_cam_.pitch_deg - 8.0f, -85.0f, 85.0f); return true; }
-    if (ev == Event::Character('Q')) { brain_cam_.distance = std::clamp(brain_cam_.distance - 18.0f, 45.0f, 600.0f); return true; }
-    if (ev == Event::Character('E')) { brain_cam_.distance = std::clamp(brain_cam_.distance + 18.0f, 45.0f, 600.0f); return true; }
+    if (ev == Event::Character('+') || ev == Event::Character('=') || ev == Event::Character('z')) {
+      brain_cam_.distance = std::clamp(brain_cam_.distance - 18.0f, 45.0f, 600.0f);
+      return true;
+    }
+    if (ev == Event::Character('-') || ev == Event::Character('Z') || ev == Event::Character('E')) {
+      brain_cam_.distance = std::clamp(brain_cam_.distance + 18.0f, 45.0f, 600.0f);
+      return true;
+    }
     if (ev == Event::Character('1')) { brain_cam_.yaw_deg = 0.0f; brain_cam_.pitch_deg = 0.0f; return true; }
     if (ev == Event::Character('2')) { brain_cam_.yaw_deg = 90.0f; brain_cam_.pitch_deg = 0.0f; return true; }
     if (ev == Event::Character('3')) { brain_cam_.yaw_deg = 0.0f; brain_cam_.pitch_deg = 84.0f; return true; }
@@ -1761,18 +1827,31 @@ Element TuiApp::render_workspace_mosaic(const TuiPalette& pal, bool emit_kitty) 
     body.push_back(text(line2) | color(fg_c(pal.secondary)));
     body.push_back(separator());
 
-    primary_canvas_.resize(520, 260);
     const auto live = jobs_.live_snapshot();
-    if (jobs_.is_busy() && live.n_time > 1) {
-      render_live_oscilloscope(primary_canvas_, live, pal);
-    } else if (active_ts_) {
-      render_timeseries_plot(primary_canvas_, *active_ts_, ts_ch_offset_, 8, -1, pal);
+    if (gfx_mode_ == GfxMode::UnicodePlots) {
+      if (jobs_.is_busy() && live.n_time > 1) {
+        body.push_back(make_live_oscilloscope_element(live, pal) | flex);
+      } else if (active_ts_) {
+        body.push_back(make_timeseries_element(*active_ts_, ts_ch_offset_, 6, -1, pal) | flex);
+      } else {
+        body.push_back(make_plot_placeholder_element(
+                           "MOSAIC OSCILLOSCOPE",
+                           "PRESS [r] TO LAUNCH C++17 BRAIN-IR SIMULATION", pal) |
+                       flex);
+      }
     } else {
-      primary_canvas_.clear(pal.bg_child);
-      primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
-      primary_canvas_.draw_text_5x7(16, 120, "PRESS [R] TO LAUNCH C++17 BRAIN-IR SIMULATION", pal.accent);
+      primary_canvas_.resize(520, 260);
+      if (jobs_.is_busy() && live.n_time > 1) {
+        render_live_oscilloscope(primary_canvas_, live, pal);
+      } else if (active_ts_) {
+        render_timeseries_plot(primary_canvas_, *active_ts_, ts_ch_offset_, 8, -1, pal);
+      } else {
+        primary_canvas_.clear(pal.bg_child);
+        primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
+        primary_canvas_.draw_text_5x7(16, 120, "PRESS [R] TO LAUNCH C++17 BRAIN-IR SIMULATION", pal.accent);
+      }
+      body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
     }
-    body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
   }
   return window(text(" F2: MOSAIC BUILDER & SIMULATOR ") | color(fg_c(pal.accent)),
                 vbox(std::move(body))) | flex;
@@ -1794,7 +1873,6 @@ Element TuiApp::render_workspace_sweep(const TuiPalette& pal, bool emit_kitty) {
   body.push_back(text(hdr) | bold | color(fg_c(pal.secondary)));
   body.push_back(separator());
 
-  primary_canvas_.resize(480, 280);
   bool rendered_pse = false;
   if (active_pse_ && active_pse_->axes.size() >= 2 && !active_pse_->metric_names.empty()) {
     const auto& pse = *active_pse_;
@@ -1811,18 +1889,37 @@ Element TuiApp::render_workspace_sweep(const TuiPalette& pal, bool emit_kitty) {
         grid[static_cast<size_t>((ny - 1 - (p % ny)) * nx + (p / ny))] =
             pse.metric_values[src_idx];
       }
-      render_heatmap_plot(primary_canvas_, grid.data(), ny, nx,
-                          "PSE ISOCLINE // " + pse.metric_names[static_cast<size_t>(mi)],
-                          ColorMap::Plasma, pal);
+      if (gfx_mode_ == GfxMode::UnicodePlots) {
+        body.push_back(make_heatmap_element(
+                           std::move(grid), ny, nx,
+                           "PSE ISOCLINE // " + pse.metric_names[static_cast<size_t>(mi)],
+                           pse.axes[0].name, pse.axes[1].name,
+                           ColorMap::Plasma, pal) |
+                       flex);
+      } else {
+        primary_canvas_.resize(480, 280);
+        render_heatmap_plot(primary_canvas_, grid.data(), ny, nx,
+                            "PSE ISOCLINE // " + pse.metric_names[static_cast<size_t>(mi)],
+                            ColorMap::Plasma, pal);
+        body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
+      }
       rendered_pse = true;
     }
   }
   if (!rendered_pse) {
-    primary_canvas_.clear(pal.bg_child);
-    primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
-    primary_canvas_.draw_text_5x7(16, 130, "PRESS [R] TO LAUNCH 2D SIMD PARAMETER SWEEP", pal.accent);
+    if (gfx_mode_ == GfxMode::UnicodePlots) {
+      body.push_back(make_plot_placeholder_element(
+                         "PSE PARAMETER SWEEP",
+                         "PRESS [r] TO LAUNCH 2D SIMD PARAMETER SWEEP", pal) |
+                     flex);
+    } else {
+      primary_canvas_.resize(480, 280);
+      primary_canvas_.clear(pal.bg_child);
+      primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
+      primary_canvas_.draw_text_5x7(16, 130, "PRESS [R] TO LAUNCH 2D SIMD PARAMETER SWEEP", pal.accent);
+      body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
+    }
   }
-  body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
   return window(text(" F3: PARAMETER SPACE EXPLORATION ") | color(fg_c(pal.accent)),
                 vbox(std::move(body))) | flex;
 }
@@ -1841,7 +1938,6 @@ Element TuiApp::render_workspace_sbi(const TuiPalette& pal, bool emit_kitty) {
   body.push_back(hbox(std::move(tabs)));
   body.push_back(separator());
 
-  primary_canvas_.resize(500, 280);
   if (sbi_stage == 0) {
     const auto est = core::estimate_workload(active_conn_ ? active_conn_->number_of_regions : 8,
                                              80.0, 10.0, sbi_n_sims_, resource_monitor_.snapshot());
@@ -1856,11 +1952,21 @@ Element TuiApp::render_workspace_sbi(const TuiPalette& pal, bool emit_kitty) {
                           " valid, D=" + std::to_string(active_bank_->param_dim) +
                           ", F=" + std::to_string(active_bank_->feature_dim) + ")") | color(fg_c(pal.accent)));
     }
-    primary_canvas_.clear(pal.bg_child);
-    primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
-    primary_canvas_.draw_text_5x7(16, 130, active_bank_ ? "SIMULATION BANK READY -> PRESS [2] TO TRAIN CDE"
-                                                        : "PRESS [R] TO GENERATE MONTE CARLO BANK", pal.accent);
-    body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 12, gfx_mode_, emit_kitty) | flex);
+    if (gfx_mode_ == GfxMode::UnicodePlots) {
+      body.push_back(make_plot_placeholder_element(
+                         "STAGE 1 // MONTE CARLO PRIOR BANK",
+                         active_bank_ ? "SIMULATION BANK READY -> PRESS [2] TO TRAIN CDE"
+                                      : "PRESS [r] TO GENERATE MONTE CARLO BANK",
+                         pal) |
+                     flex);
+    } else {
+      primary_canvas_.resize(500, 280);
+      primary_canvas_.clear(pal.bg_child);
+      primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
+      primary_canvas_.draw_text_5x7(16, 130, active_bank_ ? "SIMULATION BANK READY -> PRESS [2] TO TRAIN CDE"
+                                                          : "PRESS [R] TO GENERATE MONTE CARLO BANK", pal.accent);
+      body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 12, gfx_mode_, emit_kitty) | flex);
+    }
   } else if (sbi_stage == 1) {
     const char* ests[4] = {"MDN", "MAF", "NSF", "AttnMAF"};
     body.push_back(text(std::string("ESTIMATOR[e]: ") + ests[sbi_est_idx_ % 4] +
@@ -1873,14 +1979,29 @@ Element TuiApp::render_workspace_sbi(const TuiPalette& pal, bool emit_kitty) {
         ys.push_back(active_posterior_->val_loss_history);
         lbls.push_back("VAL NLL");
       }
-      render_line_curves_plot(primary_canvas_, "CDE TRAINING LOSS // " + active_posterior_->estimator_kind,
-                              lbls, {}, ys, pal, false);
+      if (gfx_mode_ == GfxMode::UnicodePlots) {
+        body.push_back(make_line_curves_element("CDE TRAINING LOSS // " + active_posterior_->estimator_kind,
+                                                "epoch", "NLL", std::move(lbls), {}, std::move(ys), pal, false) |
+                       flex);
+      } else {
+        primary_canvas_.resize(500, 280);
+        render_line_curves_plot(primary_canvas_, "CDE TRAINING LOSS // " + active_posterior_->estimator_kind,
+                                lbls, {}, ys, pal, false);
+        body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 12, gfx_mode_, emit_kitty) | flex);
+      }
     } else {
-      primary_canvas_.clear(pal.bg_child);
-      primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
-      primary_canvas_.draw_text_5x7(16, 130, "PRESS [R] TO TRAIN AMORTIZED POSTERIOR", pal.accent);
+      if (gfx_mode_ == GfxMode::UnicodePlots) {
+        body.push_back(make_plot_placeholder_element("STAGE 2 // TRAIN CDE",
+                                                     "PRESS [r] TO TRAIN AMORTIZED POSTERIOR", pal) |
+                       flex);
+      } else {
+        primary_canvas_.resize(500, 280);
+        primary_canvas_.clear(pal.bg_child);
+        primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
+        primary_canvas_.draw_text_5x7(16, 130, "PRESS [R] TO TRAIN AMORTIZED POSTERIOR", pal.accent);
+        body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 12, gfx_mode_, emit_kitty) | flex);
+      }
     }
-    body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 12, gfx_mode_, emit_kitty) | flex);
   } else if (sbi_stage == 2) {
     body.push_back(text("SBC & HPD COVERAGE CALIBRATION | Press [r] to RUN CALIBRATION") | color(fg_c(pal.secondary)));
     if (active_calibration_ && !active_calibration_->coverage_levels.empty()) {
@@ -1888,15 +2009,30 @@ Element TuiApp::render_workspace_sbi(const TuiPalette& pal, bool emit_kitty) {
       std::vector<std::vector<double>> xs = {cal.coverage_levels};
       std::vector<std::vector<double>> ys = {cal.hpd_coverage};
       std::vector<std::string> lbls = {"HPD COV"};
-      render_line_curves_plot(primary_canvas_, "EMPIRICAL COVERAGE (MIN KS P=" +
-                              std::to_string(cal.min_ks_pvalue).substr(0, 5) + ")",
-                              lbls, xs, ys, pal, true);
+      const std::string title = "EMPIRICAL COVERAGE (MIN KS P=" +
+                                std::to_string(cal.min_ks_pvalue).substr(0, 5) + ")";
+      if (gfx_mode_ == GfxMode::UnicodePlots) {
+        body.push_back(make_line_curves_element(title, "nominal", "empirical",
+                                                std::move(lbls), std::move(xs), std::move(ys), pal, true) |
+                       flex);
+      } else {
+        primary_canvas_.resize(500, 280);
+        render_line_curves_plot(primary_canvas_, title, lbls, xs, ys, pal, true);
+        body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 12, gfx_mode_, emit_kitty) | flex);
+      }
     } else {
-      primary_canvas_.clear(pal.bg_child);
-      primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
-      primary_canvas_.draw_text_5x7(16, 130, "PRESS [R] TO RUN SBC & HPD CALIBRATION", pal.accent);
+      if (gfx_mode_ == GfxMode::UnicodePlots) {
+        body.push_back(make_plot_placeholder_element("STAGE 3 // SBC CALIBRATION",
+                                                     "PRESS [r] TO RUN SBC & HPD CALIBRATION", pal) |
+                       flex);
+      } else {
+        primary_canvas_.resize(500, 280);
+        primary_canvas_.clear(pal.bg_child);
+        primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
+        primary_canvas_.draw_text_5x7(16, 130, "PRESS [R] TO RUN SBC & HPD CALIBRATION", pal.accent);
+        body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 12, gfx_mode_, emit_kitty) | flex);
+      }
     }
-    body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 12, gfx_mode_, emit_kitty) | flex);
   } else {
     const auto cts = resolve_cohort_timeseries_gids();
     body.push_back(text("[r] Single Infer | [b] Batch Infer Cohort (" + std::to_string(cts.size()) +
@@ -1935,15 +2071,34 @@ Element TuiApp::render_workspace_sbi(const TuiPalette& pal, bool emit_kitty) {
           }
         }
       }
-      render_cohort_forest_plot(primary_canvas_, pname, items, pal);
+      if (gfx_mode_ == GfxMode::UnicodePlots) {
+        body.push_back(make_cohort_forest_element(std::move(pname), std::move(items), pal) | flex);
+      } else {
+        primary_canvas_.resize(500, 280);
+        render_cohort_forest_plot(primary_canvas_, pname, items, pal);
+        body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 12, gfx_mode_, emit_kitty) | flex);
+      }
     } else if (active_posterior_result_) {
-      render_sbi_corner_plot(primary_canvas_, *active_posterior_result_, pal);
+      if (gfx_mode_ == GfxMode::UnicodePlots) {
+        body.push_back(make_sbi_corner_element(*active_posterior_result_, pal) | flex);
+      } else {
+        primary_canvas_.resize(500, 280);
+        render_sbi_corner_plot(primary_canvas_, *active_posterior_result_, pal);
+        body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 12, gfx_mode_, emit_kitty) | flex);
+      }
     } else {
-      primary_canvas_.clear(pal.bg_child);
-      primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
-      primary_canvas_.draw_text_5x7(16, 130, "PRESS [R] FOR SINGLE INFER OR [B] FOR COHORT SBI", pal.accent);
+      if (gfx_mode_ == GfxMode::UnicodePlots) {
+        body.push_back(make_plot_placeholder_element("STAGE 4 // SBI INFERENCE",
+                                                     "PRESS [r] FOR SINGLE INFER OR [b] FOR COHORT SBI", pal) |
+                       flex);
+      } else {
+        primary_canvas_.resize(500, 280);
+        primary_canvas_.clear(pal.bg_child);
+        primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
+        primary_canvas_.draw_text_5x7(16, 130, "PRESS [R] FOR SINGLE INFER OR [B] FOR COHORT SBI", pal.accent);
+        body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 12, gfx_mode_, emit_kitty) | flex);
+      }
     }
-    body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 12, gfx_mode_, emit_kitty) | flex);
   }
 
   return window(text(" F4: SBI / CDE AMORTIZED INFERENCE ") | color(fg_c(pal.accent)),
@@ -1960,7 +2115,6 @@ Element TuiApp::render_workspace_analyze(const TuiPalette& pal, bool emit_kitty)
                       " TS) + COHORT_MEAN | [[/]] Slice") | bold | color(fg_c(pal.secondary)));
   body.push_back(separator());
 
-  primary_canvas_.resize(480, 280);
   bool rendered = false;
   if (active_analysis_ && !active_analysis_->array_data.empty()) {
     const auto& an = *active_analysis_;
@@ -1976,8 +2130,16 @@ Element TuiApp::render_workspace_analyze(const TuiPalette& pal, bool emit_kitty)
                 an.array_data[static_cast<size_t>(c) * static_cast<size_t>(nf) + static_cast<size_t>(f)] / ch;
           }
         }
-        render_line_curves_plot(primary_canvas_, "WELCH PSD // " + an.title,
-                                {"MEAN PSD"}, {an.frequencies}, {mean_psd}, pal, false);
+        if (gfx_mode_ == GfxMode::UnicodePlots) {
+          body.push_back(make_line_curves_element("WELCH PSD // " + an.title, "freq (Hz)", "power",
+                                                  {"MEAN PSD"}, {an.frequencies}, {mean_psd}, pal, false) |
+                         flex);
+        } else {
+          primary_canvas_.resize(480, 280);
+          render_line_curves_plot(primary_canvas_, "WELCH PSD // " + an.title,
+                                  {"MEAN PSD"}, {an.frequencies}, {mean_psd}, pal, false);
+          body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
+        }
         rendered = true;
       }
     } else if (an.shape.size() >= 2) {
@@ -2000,19 +2162,37 @@ Element TuiApp::render_workspace_analyze(const TuiPalette& pal, bool emit_kitty)
           if (max_slices > 1) {
             title += " [SLICE " + std::to_string(analysis_slice_idx_ + 1) + "/" + std::to_string(max_slices) + "]";
           }
-          render_heatmap_plot(primary_canvas_, an.array_data.data() + offset, r, c,
-                              title, ColorMap::Diverging, pal);
+          if (gfx_mode_ == GfxMode::UnicodePlots) {
+            std::vector<double> slice(an.array_data.begin() + static_cast<std::ptrdiff_t>(offset),
+                                      an.array_data.begin() + static_cast<std::ptrdiff_t>(offset + plane));
+            body.push_back(make_heatmap_element(std::move(slice), r, c, title,
+                                                "region/col", "region/row",
+                                                ColorMap::Diverging, pal) |
+                           flex);
+          } else {
+            primary_canvas_.resize(480, 280);
+            render_heatmap_plot(primary_canvas_, an.array_data.data() + offset, r, c,
+                                title, ColorMap::Diverging, pal);
+            body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
+          }
           rendered = true;
         }
       }
     }
   }
   if (!rendered) {
-    primary_canvas_.clear(pal.bg_child);
-    primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
-    primary_canvas_.draw_text_5x7(16, 130, "PRESS [R] FOR SINGLE ANALYZER OR [B] FOR COHORT BATCH", pal.accent);
+    if (gfx_mode_ == GfxMode::UnicodePlots) {
+      body.push_back(make_plot_placeholder_element("NATIVE ANALYZERS",
+                                                   "PRESS [r] FOR SINGLE ANALYZER OR [b] FOR COHORT BATCH", pal) |
+                     flex);
+    } else {
+      primary_canvas_.resize(480, 280);
+      primary_canvas_.clear(pal.bg_child);
+      primary_canvas_.draw_rect(0, 0, primary_canvas_.width, primary_canvas_.height, pal.border);
+      primary_canvas_.draw_text_5x7(16, 130, "PRESS [R] FOR SINGLE ANALYZER OR [B] FOR COHORT BATCH", pal.accent);
+      body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
+    }
   }
-  body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
   return window(text(" F5: NATIVE C++17 ANALYZERS ") | color(fg_c(pal.accent)),
                 vbox(std::move(body))) | flex;
 }
@@ -2023,23 +2203,32 @@ Element TuiApp::render_workspace_viz(const TuiPalette& pal, bool emit_kitty) {
     const auto wfs = workbench_.list_workflows();
     const std::string wf_title =
         (!wfs.empty() && wb_workflow_idx_ >= 0 && wb_workflow_idx_ < static_cast<int>(wfs.size()))
-            ? wfs[wb_workflow_idx_].title
+            ? wfs[static_cast<size_t>(wb_workflow_idx_)].title
             : "None";
-    body.push_back(text("WORKBENCH[b:3D | n:Next Workflow | [/]:Scene] :: " + wf_title) |
+    const std::string sc_badge =
+        wb_last_result_.scenes.empty()
+            ? ""
+            : (" [" + std::to_string(wb_scene_idx_ + 1) + "/" +
+               std::to_string(wb_last_result_.scenes.size()) + "]");
+    body.push_back(text("WORKBENCH[b:Brain | n/N/1-6:Workflow | [/]:Scene" + sc_badge + "] :: " + wf_title) |
                    bold | color(fg_c(pal.accent)));
     body.push_back(text(wb_last_result_.ok ? wb_last_result_.summary : wb_last_result_.error) |
                    color(fg_c(pal.secondary)));
     body.push_back(separator());
 
-    primary_canvas_.resize(480, 300);
     if (!wb_last_result_.scenes.empty()) {
       wb_scene_idx_ = std::clamp(wb_scene_idx_, 0, static_cast<int>(wb_last_result_.scenes.size() - 1));
-      const auto& sc = wb_last_result_.scenes[wb_scene_idx_];
-      render_plot2d_scene(primary_canvas_, sc, pal);
-      body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
+      const auto& sc = wb_last_result_.scenes[static_cast<size_t>(wb_scene_idx_)];
+      if (gfx_mode_ == GfxMode::UnicodePlots) {
+        body.push_back(make_plot2d_scene_element(sc, pal) | flex);
+      } else {
+        primary_canvas_.resize(480, 300);
+        render_plot2d_scene(primary_canvas_, sc, pal);
+        body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
+      }
       if (!sc.markers.empty()) {
         Elements mrows;
-        for (size_t i = 0; i < std::min<size_t>(sc.markers.size(), 5u); ++i) {
+        for (size_t i = 0; i < std::min<size_t>(sc.markers.size(), 4u); ++i) {
           mrows.push_back(text("  * " + sc.markers[i].label + ": " + sc.markers[i].detail) |
                           color(fg_c(pal.text)));
         }
@@ -2047,9 +2236,16 @@ Element TuiApp::render_workspace_viz(const TuiPalette& pal, bool emit_kitty) {
         body.push_back(vbox(std::move(mrows)));
       }
     } else {
-      primary_canvas_.clear(pal.bg_child);
-      primary_canvas_.draw_text_5x7(16, 130, "PRESS [N] TO RUN A COMPOSABLE WORKBENCH WORKFLOW", pal.accent);
-      body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
+      if (gfx_mode_ == GfxMode::UnicodePlots) {
+        body.push_back(make_plot_placeholder_element("WORKBENCH DYNAMICS & FITTING",
+                                                     "PRESS [n] OR [1-6] TO RUN A WORKBENCH WORKFLOW", pal) |
+                       flex);
+      } else {
+        primary_canvas_.resize(480, 300);
+        primary_canvas_.clear(pal.bg_child);
+        primary_canvas_.draw_text_5x7(16, 130, "PRESS [N] TO RUN A COMPOSABLE WORKBENCH WORKFLOW", pal.accent);
+        body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
+      }
     }
     return window(text(" F6: WORKBENCH DYNAMICS & FITTING (tvb::workbench) ") | color(fg_c(pal.accent)),
                   vbox(std::move(body))) | flex;
@@ -2057,8 +2253,8 @@ Element TuiApp::render_workspace_viz(const TuiPalette& pal, bool emit_kitty) {
 
   const char* modes[4] = {"SURFACE", "CONNECTOME", "SENSORS", "TRACTS"};
   Elements body;
-  body.push_back(text(std::string("3D[v]: ") + modes[((brain_cam_.mode % 4) + 4) % 4] +
-                      " | [b]:Bifurcation/Fit | Orbit:[WASD] Zoom:[Q/E] Presets:[1-4] Split:[Tab]") |
+  body.push_back(text(std::string("PROJ[v]: ") + modes[((brain_cam_.mode % 4) + 4) % 4] +
+                      " | [b]:Bifurcation/Fit | Orbit:[WASD] Zoom:[+/-] Presets:[1-4] Split:[Tab]") |
                  color(fg_c(pal.secondary)));
   body.push_back(separator());
 
@@ -2070,41 +2266,76 @@ Element TuiApp::render_workspace_viz(const TuiPalette& pal, bool emit_kitty) {
   if (active_tracts_) sc.tracts = &(*active_tracts_);
   if (active_ts_) sc.ts = &(*active_ts_);
 
-  primary_canvas_.resize(480, 300);
-  render_brain_3d(primary_canvas_, sc, brain_cam_, pal);
-
-  if (viz_layout == 1) {
-    body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
-  } else {
-    secondary_canvas_.resize(480, 260);
-    if (active_ts_) {
-      render_timeseries_plot(secondary_canvas_, *active_ts_, ts_ch_offset_, 8, brain_cam_.scrub_time_idx, pal);
-    } else if (active_conn_ && active_conn_->number_of_regions > 0 &&
-               active_conn_->weights.size() >=
-                   static_cast<size_t>(active_conn_->number_of_regions) *
-                       static_cast<size_t>(active_conn_->number_of_regions)) {
-      render_heatmap_plot(secondary_canvas_, active_conn_->weights.data(),
-                          static_cast<int>(active_conn_->number_of_regions),
-                          static_cast<int>(active_conn_->number_of_regions),
-                          "CONNECTIVITY WEIGHTS", ColorMap::Phosphor, pal);
+  if (gfx_mode_ == GfxMode::UnicodePlots) {
+    Element left_el = make_brain_2d_projection_element(sc, brain_cam_, pal);
+    if (viz_layout == 1) {
+      body.push_back(std::move(left_el) | flex);
     } else {
-      secondary_canvas_.clear(pal.bg_child);
-      secondary_canvas_.draw_rect(0, 0, secondary_canvas_.width, secondary_canvas_.height, pal.border);
-      secondary_canvas_.draw_text_5x7(16, 120, "NO 2D TIMESERIES OR CONNECTIVITY", pal.text_dim);
+      Element right_el;
+      if (active_ts_) {
+        right_el = make_timeseries_element(*active_ts_, ts_ch_offset_, 6, brain_cam_.scrub_time_idx, pal);
+      } else if (active_conn_ && active_conn_->number_of_regions > 0 &&
+                 active_conn_->weights.size() >=
+                     static_cast<size_t>(active_conn_->number_of_regions) *
+                         static_cast<size_t>(active_conn_->number_of_regions)) {
+        right_el = make_heatmap_element(
+            active_conn_->weights,
+            static_cast<int>(active_conn_->number_of_regions),
+            static_cast<int>(active_conn_->number_of_regions),
+            "CONNECTIVITY WEIGHTS", "region", "region",
+            ColorMap::Phosphor, pal);
+      } else {
+        right_el = make_plot_placeholder_element("2D OSCILLOSCOPE / WEIGHTS",
+                                                 "NO TIMESERIES OR CONNECTIVITY LOADED", pal);
+      }
+
+      if (viz_layout == 2) {
+        body.push_back(std::move(right_el) | flex);
+      } else {
+        body.push_back(hbox({
+            std::move(left_el) | flex,
+            separator(),
+            std::move(right_el) | flex,
+        }) | flex);
+      }
     }
+  } else {
+    primary_canvas_.resize(480, 300);
+    render_brain_3d(primary_canvas_, sc, brain_cam_, pal);
 
-    if (viz_layout == 2) {
-      body.push_back(gfx_.make_canvas_element(1, secondary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
+    if (viz_layout == 1) {
+      body.push_back(gfx_.make_canvas_element(0, primary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
     } else {
-      body.push_back(hbox({
-          gfx_.make_canvas_element(0, primary_canvas_, 24, 12, gfx_mode_, emit_kitty) | flex,
-          separator(),
-          gfx_.make_canvas_element(1, secondary_canvas_, 24, 12, gfx_mode_, emit_kitty) | flex,
-      }) | flex);
+      secondary_canvas_.resize(480, 260);
+      if (active_ts_) {
+        render_timeseries_plot(secondary_canvas_, *active_ts_, ts_ch_offset_, 8, brain_cam_.scrub_time_idx, pal);
+      } else if (active_conn_ && active_conn_->number_of_regions > 0 &&
+                 active_conn_->weights.size() >=
+                     static_cast<size_t>(active_conn_->number_of_regions) *
+                         static_cast<size_t>(active_conn_->number_of_regions)) {
+        render_heatmap_plot(secondary_canvas_, active_conn_->weights.data(),
+                            static_cast<int>(active_conn_->number_of_regions),
+                            static_cast<int>(active_conn_->number_of_regions),
+                            "CONNECTIVITY WEIGHTS", ColorMap::Phosphor, pal);
+      } else {
+        secondary_canvas_.clear(pal.bg_child);
+        secondary_canvas_.draw_rect(0, 0, secondary_canvas_.width, secondary_canvas_.height, pal.border);
+        secondary_canvas_.draw_text_5x7(16, 120, "NO 2D TIMESERIES OR CONNECTIVITY", pal.text_dim);
+      }
+
+      if (viz_layout == 2) {
+        body.push_back(gfx_.make_canvas_element(1, secondary_canvas_, 40, 14, gfx_mode_, emit_kitty) | flex);
+      } else {
+        body.push_back(hbox({
+            gfx_.make_canvas_element(0, primary_canvas_, 24, 12, gfx_mode_, emit_kitty) | flex,
+            separator(),
+            gfx_.make_canvas_element(1, secondary_canvas_, 24, 12, gfx_mode_, emit_kitty) | flex,
+        }) | flex);
+      }
     }
   }
 
-  return window(text(" F6: 3D BRAIN & 2D OSCILLOSCOPE STUDIO ") | color(fg_c(pal.accent)),
+  return window(text(" F6: 2D BRAIN PROJECTION & OSCILLOSCOPE STUDIO ") | color(fg_c(pal.accent)),
                 vbox(std::move(body))) | flex;
 }
 
@@ -2224,10 +2455,10 @@ Element TuiApp::render_queue_modal(const TuiPalette& pal) {
   }
 
   rows.push_back(separator());
-  rows.push_back(text("[j/k] Select  [[/]] Move  [x] Cancel Selected  [C] Clear Q  [X] Cancel All  [H] Clear Hist  [F9/Esc] Close") |
+  rows.push_back(text("[j/k]Sel  [[/]]Move  [x]Cancel  [C]ClrQ  [X]CancelAll  [H]ClrHist  [Q/F9/Esc]Close") |
                  color(fg_c(pal.secondary)));
-  return window(text(" WORK QUEUE & LIVE ETA [F9] ") | bold | color(fg_c(pal.accent)),
-                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 92);
+  return window(text(" WORK QUEUE & LIVE ETA [Q / F9] ") | bold | color(fg_c(pal.accent)),
+                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 90);
 }
 
 Element TuiApp::render_quit_confirm_modal(const TuiPalette& pal) {
@@ -2316,36 +2547,36 @@ Element TuiApp::render_help_modal(const TuiPalette& pal) {
   return window(text(" TVB-TUI KEYBOARD MATRIX [?] ") | bold | color(fg_c(pal.accent)),
                 vbox({
                     text("F1..F6 / Shift+1..6 : Switch Workspace (DATA/MOSAIC/SWEEP/SBI/ANALYZE/VIZ)"),
-                    text("F7 / F8 / F9        : System Telemetry / Training Missions / Work Queue & Live ETA"),
+                    text("F7 / F8 / Q (or F9) : System Telemetry / Training Missions / Work Queue & Live ETA"),
+                    text("B  /  q             : Bifurcation & Fitting Workbench / Quit (confirms if busy)"),
                     text(":  /  /  /  i       : Command Palette / Filter Tree / Import File or BIDS Folder"),
                     text("j / k / y / p / m   : Navigate Tree / Yank GID / Paste-Drop / Mark Cohort"),
-                    text("g / G / T           : Cycle Tree Group / Cycle Gfx (Kitty/Half/Braille) / Cycle Theme"),
+                    text("g / G / T           : Cycle Tree Group / Cycle Gfx (UnicodePlots/Half/Braille/Kitty) / Theme"),
                     text("K / C / D           : Brain Kit (offline) / 4-Subj Cohort / Download Starter Pack"),
-                    text("r / b / Esc         : Run Primary Job / Batch Cohort Action / Cancel or Close"),
-                    text("F6 Viz Controls     : [WASD] Orbit  [Q/E] Zoom  [1-4] Presets  [v] Mode  [h] Hemi  [W] Wire"),
+                    text("r / b / Esc         : Run Primary Job / Batch Cohort or Bifurc Toggle / Cancel or Close"),
+                    text("F6 Viz Controls     : [WASD] Orbit  [+/-] Zoom  [1-4] Presets  [v] Mode  [h] Hemi  [b] Bifurc"),
                     separator(),
                     text("Press [?] or [Esc] to close.") | color(fg_c(pal.secondary)),
-                })) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 86);
+                })) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 90);
 }
 
 Element TuiApp::render_bottom_bar(const TuiPalette& pal) {
   const auto& s = resource_monitor_.snapshot();
-  char tel[160];
-  std::snprintf(tel, sizeof(tel), "CPU %3.0f%% | RAM %s | DISK %s (%s FREE)",
+  char tel[128];
+  std::snprintf(tel, sizeof(tel), "CPU %3.0f%% | RAM %s | DISK %s",
                 s.sys_cpu_pct, core::format_bytes(s.proc_rss_bytes).c_str(),
-                core::format_bytes(s.total_tvb_disk_bytes).c_str(),
-                core::format_bytes(s.volume_free_bytes).c_str());
+                core::format_bytes(s.total_tvb_disk_bytes).c_str());
 
   const std::string yk = yanked_gid_.empty() ? "NONE" : yanked_title_;
   const size_t qpending = jobs_.total_pending_count();
   const std::string qbadge = qpending > 0 ? (" [Q:" + std::to_string(qpending) + "]") : "";
   return hbox({
-      text(" YANK:" + yk.substr(0, 16) + " ") | color(fg_c(pal.secondary)),
-      text("| " + last_toast_ + " ") | color(fg_c(pal.accent)),
+      text(" Y:" + yk.substr(0, 10) + " ") | color(fg_c(pal.secondary)),
+      text("| " + last_toast_ + " ") | color(fg_c(pal.accent)) | flex_shrink,
       filler(),
-      text(tel) | color(fg_c(pal.text)),
+      text(" " + std::string(tel)) | color(fg_c(pal.text)),
       text(qbadge) | bold | color(fg_c(pal.secondary)),
-      text(" | :Cmd F7:Sys F8:Miss F9:Q ?Keys q:Quit ") | color(fg_c(pal.text_dim)),
+      text(" | :Cmd B:Bifurc Q:Queue ?Keys q:Quit ") | color(fg_c(pal.text_dim)),
   }) | bgcolor(fg_c(pal.bg_panel));
 }
 
@@ -2409,14 +2640,26 @@ int TuiApp::run_interactive() {
 
   {
     ftxui::Loop loop(&screen, app);
+    bool was_busy = false;
     while (!quit_requested && !loop.HasQuitted()) {
-      poll_jobs_and_telemetry();
+      const bool dirty = poll_jobs_and_telemetry();
+      const bool now_busy = jobs_.is_busy();
+      if (dirty || now_busy || was_busy || brain_cam_.playing) {
+        // Wake FTXUI's Loop so progress bars, live oscilloscope, and completed
+        // job results redraw immediately without requiring a user keypress.
+        screen.PostEvent(Event::Custom);
+      }
+      was_busy = now_busy;
       loop.RunOnce();
-      gfx_.flush_direct_draws();
+      if (gfx_mode_ == GfxMode::KittyDirect) {
+        gfx_.flush_direct_draws();
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    // Clear all Kitty graphics BEFORE Loop::~Loop() exits the alternate screen buffer.
-    gfx_.clear_all_kitty_images(true);
+    // Only clear Kitty graphics if Kitty sequences were actually emitted.
+    if (gfx_.has_emitted_kitty()) {
+      gfx_.clear_all_kitty_images(true);
+    }
   }
   return 0;
 }

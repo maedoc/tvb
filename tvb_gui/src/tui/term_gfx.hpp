@@ -21,8 +21,9 @@ enum class GfxMode {
   Auto = 0,
   KittyUnicode = 1,  // Kitty Graphics Protocol with U+10EEEE virtual placements (Ghostty / Kitty)
   KittyDirect = 2,   // Kitty Graphics Protocol direct cursor placement (WezTerm / Konsole)
-  HalfBlock = 3,     // 24-bit TrueColor Unicode half-blocks (universal fallback)
-  Braille = 4,       // 2x4 Unicode Braille phosphor dot matrix
+  HalfBlock = 3,     // 24-bit TrueColor Unicode half-blocks (legacy rasterizer)
+  Braille = 4,       // 2x4 Unicode Braille phosphor dot matrix (legacy rasterizer)
+  UnicodePlots = 5,  // Pure-Unicode UnicodePlots.jl engine (Braille + HalfBlock + 2D Brain proj)
 };
 
 GfxMode detect_best_gfx_mode();

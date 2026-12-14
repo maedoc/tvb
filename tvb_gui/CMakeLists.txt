@@ -489,6 +489,7 @@ if(TVB_BUILD_TUI)
   add_library(tvb_tui_lib STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/tui/soft_renderer.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/tui/term_gfx.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/tui/unicode_plots.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/tui/tui_app.cpp"
   )
   target_include_directories(tvb_tui_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
