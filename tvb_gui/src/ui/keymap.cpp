@@ -14,21 +14,19 @@ namespace ui {
 
 const std::vector<KeyHelpEntry>& shortcut_help_entries() {
   static const std::vector<KeyHelpEntry> kEntries = {
-      {"F1..F4, Shift+F5, F6 / Ctrl+1..6", "Switch workspace (DATA / MOSAIC / SWEEP / SBI / ANALYZE / VIZ; Cmd=Ctrl on macOS)", "Global"},
-      {"F7  /  Ctrl+I", "Toggle System Telemetry HUD (CPU / RAM / Disk)", "Global"},
-      {"F8  /  Ctrl+U", "Toggle Interactive Tutorial Missions ([ / ] Prev/Next step)", "Global"},
-      {"F9  /  Ctrl+J", "Toggle Background Work Queue & ETA Panel", "Global"},
-      {"Ctrl+K  or  :", "Open Command Palette (Cmd+K on macOS)", "Global"},
-      {"y / p / m", "Yank GID / Paste-Drop / Mark or Unmark for Cohort Batch", "Global"},
-      {"Ctrl+G", "Cycle Tree Grouping (FLAT / SUBJ / TYPE / TAG)", "Tree"},
-      {"Ctrl+R  or  F5", "Run active workspace primary job (Cmd+R on macOS)", "Global"},
-      {"Esc", "Cancel running background job or close modal", "Global"},
-      {"j / k / Up / Dn", "Navigate Project Data Tree items", "Tree"},
-      {"Enter", "Inspect / Open active datatype in VIZ", "Tree"},
+      {"Cmd/Ctrl+K", "Focus bottom fuzzy Tool & Workflow composer", "Session"},
+      {"Cmd/Ctrl+Enter", "Run focused cell (+ reactive downstream cascade)", "Session"},
+      {"Cmd/Ctrl+Shift+Enter", "Run all stale cells in dependency order", "Session"},
+      {"Cmd/Ctrl+B", "Toggle Left Sidebar (Branches / Outline / Project Data / Queue / CPU)", "View"},
+      {"Cmd/Ctrl+Shift+B", "Toggle Right Cell Inspector & Execution Logs", "View"},
+      {"F9  /  Cmd/Ctrl+J", "Toggle Background Work Queue & ETA Panel", "Global"},
+      {"F7  /  Cmd/Ctrl+I", "Toggle System Telemetry HUD (CPU / RAM / Disk)", "Global"},
+      {"Cmd/Ctrl+T / Shift+T", "Cycle retro theme / Toggle CRT bezel overlay", "View"},
+      {"Esc", "Cancel running background job or close active modal", "Global"},
+      {"Cmd/Ctrl+Q", "Quit (with active-work confirmation if jobs are running)", "Global"},
       {"WASD / Q / E", "Orbit / Zoom 3D Brain Viewport camera", "3D Viz"},
       {"1 / 2 / 3 / 4", "Coronal / Sagittal / Axial / Isometric camera preset", "3D Viz"},
       {"H / B / R / Space", "Split hemispheres / ROI borders / Reset camera / Animate", "3D Viz"},
-      {"Ctrl+T / Ctrl+Shift+T", "Cycle retro theme (CRT / AMBER / SYNTHWAVE / BORLAND) / Toggle CRT bezel", "Global"},
       {"?", "Toggle this keyboard cheat-sheet", "Global"},
   };
   return kEntries;

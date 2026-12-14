@@ -450,7 +450,7 @@ ToolSpec spec_data_lesion_connectivity() {
   s.params = {
       {"conn_gid", "Connectivity", ParamKind::DatatypeRef, "Source Connectivity (empty = latest)", "", 0, 0, false, {}, "Connectivity"},
       {"scale", "Weight Scale", ParamKind::Float, "Multiplicative weight scale", 1.0, 0.0, 5.0, true, {}, ""},
-      {"lesion_node", "Lesion Region (-1=none)", ParamKind::Int, "Zero all edges incident to region index", -1, -1, 512, true, {}, ""},
+      {"lesion_node", "Lesion Region (-1=none)", ParamKind::Int, "Zero all edges incident to region index", 0, -1, 512, true, {}, ""},
       {"normalize", "Normalize Mode", ParamKind::Enum, "Weight normalization", "none", 0, 0, false, {"none", "tract", "region"}, ""},
   };
   return s;

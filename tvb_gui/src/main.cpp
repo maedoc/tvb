@@ -11,10 +11,13 @@
 #include <implot.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
+#include <random>
 #include <string>
 
 #include "analyzers/native_analyzers.hpp"
@@ -37,8 +40,149 @@ std::string default_storage_dir() {
 }
 
 void print_help() {
-  std::cout << "tvb-studio — Native Standalone The Virtual Brain Workbench\n"
-            << "Usage: tvb-studio [--storage <dir>] [--self-test] [--help]\n";
+  std::cout
+      << "tvb-studio — Native Standalone The Virtual Brain Reactive Workbench\n"
+      << "Usage:\n"
+      << "  tvb-studio [--storage <dir>] [-c | --continue [<hash>]]\n"
+      << "  tvb-studio [--storage <dir>] --run <session.json | workflow_id | tool_id> [--export <out.json>]\n"
+      << "  tvb-studio [--storage <dir>] --list-sessions\n"
+      << "  tvb-studio [--storage <dir>] --self-test\n"
+      << "\nOptions:\n"
+      << "  --storage <dir>            Project storage directory (default: ~/.tvb-studio)\n"
+      << "  -c, --continue [<hash>]    Resume latest session or session matching hash prefix\n"
+      << "  --list-sessions            List saved sessions in ProjectDao\n"
+      << "  --run <file|workflow|tool> Run headlessly, save to DAO, and print resume hash\n"
+      << "  --export <path.json>       Export session JSON to file\n"
+      << "  --self-test                Run headless end-to-end verification suite\n"
+      << "  -h, --help                 Show this help message\n";
+}
+
+void print_session_resume_banner(const tvb::workbench::SessionDAG& dag) {
+  const size_t n_cells = dag.active_branch_cells().size();
+  std::string branch_name = dag.active_branch_id();
+  for (const auto& b : dag.branches()) {
+    if (b.id == dag.active_branch_id()) {
+      branch_name = b.name;
+      break;
+    }
+  }
+  std::cout << "Session saved (" << dag.session_id() << ", " << n_cells
+            << (n_cells == 1u ? " cell" : " cells") << ", branch: " << branch_name << ").\n"
+            << "Continue later with:\n"
+            << "  tvb-studio -c\n"
+            << "  tvb-studio --continue " << dag.session_id() << "\n";
+}
+
+int run_list_sessions(const std::string& storage_dir) {
+  tvb_gui::dao::ProjectDao dao(storage_dir);
+  std::string err;
+  if (!dao.open(&err)) {
+    std::cerr << "tvb-studio error opening storage: " << err << "\n";
+    return 1;
+  }
+  const auto proj = dao.ensure_default_project();
+  auto sessions = dao.list_sessions(proj.id);
+  if (sessions.empty()) sessions = dao.list_sessions(0);
+  dao.close();
+
+  if (sessions.empty()) {
+    std::cout << "No saved sessions in " << storage_dir << ".\n";
+    return 0;
+  }
+
+  std::cout << std::left << std::setw(12) << "HASH" << std::setw(14) << "BRANCH"
+            << std::setw(22) << "UPDATED" << "TITLE\n";
+  std::cout << std::string(72, '-') << "\n";
+  for (const auto& s : sessions) {
+    const std::string ts = s.updated_at.size() > 19u ? s.updated_at.substr(0, 19) : s.updated_at;
+    std::cout << std::left << std::setw(12) << s.id << std::setw(14) << s.active_branch
+              << std::setw(22) << ts << s.title << "\n";
+  }
+  return 0;
+}
+
+int run_headless_target(const std::string& storage_dir, const std::string& target,
+                        const std::string& export_path) {
+  tvb_gui::app::StudioApp app;
+  tvb_gui::app::StudioInitOptions opts;
+  opts.storage_root = storage_dir;
+  opts.session_title = "Run: " + target;
+
+  std::string err;
+  if (!app.init(opts, &err)) {
+    std::cerr << "tvb-studio init error: " << err << "\n";
+    return 1;
+  }
+
+  auto& ctx = app.context();
+  const bool looks_like_json =
+      (target.size() >= 5u && target.compare(target.size() - 5u, 5u, ".json") == 0) ||
+      fs::is_regular_file(target);
+
+  if (looks_like_json) {
+    if (!ctx.session.load_from_file(target, &err)) {
+      std::cerr << "tvb-studio --run failed to load file '" << target << "': " << err << "\n";
+      app.shutdown();
+      return 1;
+    }
+  } else if (const auto* wf = ctx.workbench.find_workflow(target)) {
+    if (!wf->steps.empty()) {
+      if (const auto* first_tool = ctx.workbench.find_tool(wf->steps[0].tool_id)) {
+        bool needs_ref = false;
+        std::string filter;
+        for (const auto& p : first_tool->params) {
+          if (p.kind == tvb::workbench::ParamKind::DatatypeRef && !p.datatype_filter.empty()) {
+            needs_ref = true;
+            filter = p.datatype_filter;
+            break;
+          }
+        }
+        if (needs_ref) {
+          bool has_match = false;
+          for (const auto& r : ctx.project_records) {
+            if (tvb::workbench::datatype_matches_filter(r.type, filter)) {
+              has_match = true;
+              break;
+            }
+          }
+          if (!has_match) {
+            ctx.session.add_cell("data.create_synthetic_kit", nlohmann::json::object(), "", false);
+          }
+        }
+      }
+    }
+    ctx.session.add_workflow(target, "", /*auto_run=*/false);
+  } else if (ctx.workbench.find_tool(target)) {
+    ctx.session.add_cell(target, nlohmann::json::object(), "", /*auto_run=*/false);
+  } else {
+    std::cerr << "tvb-studio --run unknown file, workflow, or tool: '" << target << "'\n";
+    app.shutdown();
+    return 1;
+  }
+
+  const bool all_ok = ctx.session.run_all_blocking();
+  ctx.refresh_project_state();
+  app.save_session(nullptr);
+
+  for (const auto* c : ctx.session.active_branch_cells()) {
+    std::cout << "  #" << c->seq_num << " " << c->tool_id << " ["
+              << tvb::workbench::cell_state_name(c->state) << ", "
+              << static_cast<int>(c->last_elapsed_ms) << "ms] "
+              << (c->state == tvb::workbench::CellState::Error ? c->error : c->summary) << "\n";
+  }
+
+  if (!export_path.empty()) {
+    if (!ctx.session.save_to_file(export_path, &err)) {
+      std::cerr << "tvb-studio --export failed: " << err << "\n";
+      app.shutdown();
+      return 1;
+    }
+    std::cout << "Exported session JSON to: " << export_path << "\n";
+  }
+
+  print_session_resume_banner(ctx.session);
+  app.shutdown();
+  return all_ok ? 0 : 1;
 }
 
 int run_self_test(const std::string& storage_dir) {
@@ -213,12 +357,46 @@ int run_self_test(const std::string& storage_dir) {
     ctx.active_analysis = std::move(fc);
   }
 
+  // 9. Reactive SessionDAG End-to-End Check:
+  //    workflow.mpr_bifurcation_map + data.create_synthetic_kit + sim.run_mosaic + analyze.run(fc) + viz.brain
+  {
+    const auto mpr_ids = ctx.session.add_workflow("workflow.mpr_bifurcation_map", "", /*auto_run=*/false);
+    if (mpr_ids.size() < 3u) {
+      std::cerr << "[SELF-TEST] SessionDAG workflow.mpr_bifurcation_map expected >=3 cells.\n";
+      return 1;
+    }
+    const std::string c_kit = ctx.session.add_cell("data.create_synthetic_kit", {}, mpr_ids.back(), false);
+    const std::string c_sim = ctx.session.add_cell("sim.run_mosaic", {{"length_ms", 60.0}}, c_kit, false);
+    const std::string c_fc = ctx.session.add_cell("analyze.run", {{"metric", "fc"}}, c_sim, false);
+    const std::string c_viz = ctx.session.add_cell("viz.brain", {}, c_fc, false);
+    if (c_kit.empty() || c_sim.empty() || c_fc.empty() || c_viz.empty()) {
+      std::cerr << "[SELF-TEST] SessionDAG failed adding pipeline cells.\n";
+      return 1;
+    }
+    if (!ctx.session.run_all_blocking()) {
+      std::cerr << "[SELF-TEST] SessionDAG run_all_blocking reported cell failure.\n";
+      for (const auto* c : ctx.session.active_branch_cells()) {
+        if (c->state == tvb::workbench::CellState::Error) {
+          std::cerr << "  Cell #" << c->seq_num << " (" << c->tool_id << "): " << c->error << "\n";
+        }
+      }
+      return 1;
+    }
+    const auto* fc_cell = ctx.session.find_cell(c_fc);
+    if (!fc_cell || fc_cell->state != tvb::workbench::CellState::Clean || fc_cell->scenes.empty()) {
+      std::cerr << "[SELF-TEST] SessionDAG analyze.run(fc) missing clean heatmap scene.\n";
+      return 1;
+    }
+    ctx.focused_cell_id = c_viz;
+  }
+
   ctx.refresh_project_state();
   ctx.resource_monitor.force_sample(
       ctx.estimate_loaded_cache_bytes(), 0ULL, ctx.cached_total_tvb_bytes, storage_dir);
-  std::cout << "[SELF-TEST] Persisted " << ctx.project_records.size() << " datatypes.\n";
+  std::cout << "[SELF-TEST] Persisted " << ctx.project_records.size() << " datatypes, "
+            << ctx.session.active_branch_cells().size() << " SessionDAG cells.\n";
 
-  // 9. Headless SDL2 + Dear ImGui + ImPlot 6-Workspace + Telemetry/Tutorial UI Render Pass
+  // 10. Headless SDL2 + Dear ImGui + ImPlot Reactive Session Workspace Render Pass
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
     std::cerr << "[SELF-TEST] SDL_Init failed: " << SDL_GetError() << "\n";
     return 1;
@@ -227,7 +405,8 @@ int run_self_test(const std::string& storage_dir) {
   ImPlot::CreateContext();
   ImGuiIO& io = ImGui::GetIO();
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
-  io.DisplaySize = ImVec2(1280.0f, 720.0f);
+  io.IniFilename = nullptr;
+  io.DisplaySize = ImVec2(1440.0f, 900.0f);
   io.DeltaTime = 1.0f / 60.0f;
 
   unsigned char* pixels = nullptr;
@@ -235,7 +414,6 @@ int run_self_test(const std::string& storage_dir) {
   io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
   io.Fonts->SetTexID(static_cast<ImTextureID>(1ULL));
 
-  ctx.tutorial.open = true;
   ctx.show_telemetry_panel = true;
   ctx.show_queue_panel = true;
   const tvb_gui::ui::ThemePreset themes[4] = {
@@ -245,30 +423,62 @@ int run_self_test(const std::string& storage_dir) {
       tvb_gui::ui::ThemePreset::BorlandTui,
   };
 
-  for (int ws = 0; ws < 6; ++ws) {
-    tvb_gui::ui::apply_theme(themes[ws % 4]);
-    if (ws == 0) ctx.data_subtab = 1;  // Exercise Projects & Cohort Matrix tab
-    app.set_workspace(static_cast<tvb_gui::ui::WorkspaceId>(ws));
+  // Render across all 4 themes and multiple viewport widths (wide / medium / narrow)
+  const ImVec2 sizes[4] = {
+      ImVec2(1440.0f, 900.0f),
+      ImVec2(1280.0f, 760.0f),
+      ImVec2(1050.0f, 720.0f),
+      ImVec2(820.0f, 640.0f),
+  };
+  for (int i = 0; i < 4; ++i) {
+    tvb_gui::ui::apply_theme(themes[i]);
+    io.DisplaySize = sizes[i];
     ImGui::NewFrame();
     app.render_frame();
     ImGui::Render();
     ImDrawData* dd = ImGui::GetDrawData();
     if (!dd || dd->CmdListsCount == 0) {
-      std::cerr << "[SELF-TEST] Empty ImGui draw list on workspace " << ws << "\n";
+      std::cerr << "[SELF-TEST] Empty ImGui draw list on render pass " << i << "\n";
       return 1;
     }
   }
-  ctx.data_subtab = 2;  // Exercise Provenance DAG tab
-  app.set_workspace(tvb_gui::ui::WorkspaceId::Data);
-  ImGui::NewFrame();
-  app.render_frame();
-  ImGui::Render();
+  if (ctx.show_left_sidebar || ctx.show_right_sidebar) {
+    std::cerr << "[SELF-TEST] Expected sidebars to auto-collapse at 820px width.\n";
+    return 1;
+  }
 
+  // 11. Save SessionDAG to DAO & reload by 4-char hash prefix in a fresh StudioApp
+  const std::string saved_id = ctx.session.session_id();
+  const size_t saved_cells = ctx.session.active_branch_cells().size();
+  if (!app.save_session(&err)) {
+    std::cerr << "[SELF-TEST] save_session failed: " << err << "\n";
+    return 1;
+  }
   app.shutdown();
+
+  tvb_gui::app::StudioApp resumed;
+  tvb_gui::app::StudioInitOptions ropts;
+  ropts.storage_root = storage_dir;
+  ropts.continue_hash = saved_id.substr(0, std::min<size_t>(4u, saved_id.size()));
+  if (!resumed.init(ropts, &err)) {
+    std::cerr << "[SELF-TEST] SessionDAG reload by hash prefix failed: " << err << "\n";
+    return 1;
+  }
+  if (resumed.context().session.session_id() != saved_id ||
+      resumed.context().session.active_branch_cells().size() != saved_cells) {
+    std::cerr << "[SELF-TEST] Reloaded session mismatch (expected id=" << saved_id
+              << " cells=" << saved_cells << ", got id="
+              << resumed.context().session.session_id() << " cells="
+              << resumed.context().session.active_branch_cells().size() << ").\n";
+    resumed.shutdown();
+    return 1;
+  }
+  resumed.shutdown();
+
   ImPlot::DestroyContext();
   ImGui::DestroyContext();
   SDL_Quit();
-  std::cout << "[SELF-TEST] ALL 6 WORKSPACES + FULL PIPELINE PASSED.\n";
+  std::cout << "[SELF-TEST] REACTIVE SESSIONDAG + DESKTOP UI + FULL PIPELINE + RESUME PASSED.\n";
   return 0;
 }
 
@@ -276,7 +486,13 @@ int run_self_test(const std::string& storage_dir) {
 
 int main(int argc, char** argv) {
   std::string storage_dir = default_storage_dir();
+  bool storage_explicit = false;
   bool self_test = false;
+  bool list_sessions = false;
+  bool continue_latest = false;
+  std::string continue_hash;
+  std::string run_target;
+  std::string export_path;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -285,13 +501,46 @@ int main(int argc, char** argv) {
       return 0;
     } else if (arg == "--self-test") {
       self_test = true;
+    } else if (arg == "--list-sessions") {
+      list_sessions = true;
     } else if (arg == "--storage" && i + 1 < argc) {
       storage_dir = argv[++i];
+      storage_explicit = true;
+    } else if (arg == "-c" || arg == "--continue") {
+      if (i + 1 < argc && argv[i + 1][0] != '-') {
+        continue_hash = argv[++i];
+      } else {
+        continue_latest = true;
+      }
+    } else if (arg == "--run" && i + 1 < argc) {
+      run_target = argv[++i];
+    } else if (arg == "--export" && i + 1 < argc) {
+      export_path = argv[++i];
     }
   }
 
   if (self_test) {
+    if (!storage_explicit) {
+      const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+      std::random_device rd;
+      const uint32_t rnd = rd();
+      const fs::path tmp_dir = fs::temp_directory_path() /
+          ("tvb_studio_selftest_" + std::to_string(ticks) + "_" + std::to_string(rnd));
+      std::error_code ec;
+      fs::create_directories(tmp_dir, ec);
+      const int rc = run_self_test(tmp_dir.string());
+      fs::remove_all(tmp_dir, ec);
+      return rc;
+    }
     return run_self_test(storage_dir);
+  }
+
+  if (list_sessions) {
+    return run_list_sessions(storage_dir);
+  }
+
+  if (!run_target.empty()) {
+    return run_headless_target(storage_dir, run_target, export_path);
   }
 
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
@@ -338,7 +587,7 @@ int main(int argc, char** argv) {
   ImPlot::CreateContext();
   ImGuiIO& io = ImGui::GetIO();
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
-  io.IniFilename = nullptr;  // programmatic F1..F6 workspace dock layouts stay clean
+  io.IniFilename = nullptr;
   int ww = 1, wh = 1, dw_init = 1, dh_init = 1;
   SDL_GetWindowSize(window, &ww, &wh);
   SDL_GL_GetDrawableSize(window, &dw_init, &dh_init);
@@ -358,10 +607,15 @@ int main(int argc, char** argv) {
   ImGui_ImplSDL2_InitForOpenGL(window, gl_context);
   ImGui_ImplOpenGL3_Init("#version 330 core");
 
+  tvb_gui::app::StudioInitOptions init_opts;
+  init_opts.storage_root = storage_dir;
+  init_opts.continue_latest = continue_latest;
+  init_opts.continue_hash = continue_hash;
+
   tvb_gui::app::StudioApp app;
   app.set_interactive_gui(true);
   std::string init_err;
-  if (!app.init(storage_dir, &init_err)) {
+  if (!app.init(init_opts, &init_err)) {
     std::cerr << "StudioApp init error: " << init_err << "\n";
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplSDL2_Shutdown();
@@ -408,6 +662,13 @@ int main(int argc, char** argv) {
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     SDL_GL_SwapWindow(window);
   }
+
+  app.save_session(nullptr);
+  if (!export_path.empty()) {
+    std::string eerr;
+    app.context().session.save_to_file(export_path, &eerr);
+  }
+  print_session_resume_banner(app.context().session);
 
   app.shutdown();
   ImGui_ImplOpenGL3_Shutdown();

@@ -28,21 +28,13 @@ private struct MainTabView: View {
         @Bindable var bindableStore = store
         ZStack(alignment: .bottom) {
             TabView(selection: $bindableStore.selectedTab) {
+                SessionFeedView()
+                    .tabItem { Label(AppTab.session.title, systemImage: AppTab.session.systemImage) }
+                    .tag(AppTab.session)
+
                 DataTabView()
                     .tabItem { Label(AppTab.data.title, systemImage: AppTab.data.systemImage) }
                     .tag(AppTab.data)
-
-                ModelTabView()
-                    .tabItem { Label(AppTab.model.title, systemImage: AppTab.model.systemImage) }
-                    .tag(AppTab.model)
-
-                ExploreTabView()
-                    .tabItem { Label(AppTab.explore.title, systemImage: AppTab.explore.systemImage) }
-                    .tag(AppTab.explore)
-
-                VisualizeTabView()
-                    .tabItem { Label(AppTab.visualize.title, systemImage: AppTab.visualize.systemImage) }
-                    .tag(AppTab.visualize)
 
                 QueueTabView()
                     .tabItem { Label(AppTab.queue.title, systemImage: AppTab.queue.systemImage) }

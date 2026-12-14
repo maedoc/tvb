@@ -21,6 +21,7 @@
 #include "../ui/telemetry_hud.hpp"
 #include "../ui/theme.hpp"
 #include "../ui/trait_inspector.hpp"
+#include "../workspaces/session_workspace.hpp"
 #include "../workspaces/workspaces.hpp"
 
 namespace tvb_gui {
@@ -79,9 +80,11 @@ void AppContext::push_toast_banner(NoticeSeverity sev, const std::string& title,
 void AppContext::refresh_project_state() {
   if (!dao) return;
   workbench.bind_project(dao.get(), active_project.id, &jobs);
+  session.bind(&workbench, dao.get(), active_project.id, &jobs);
   projects = dao->list_projects();
   project_summaries = dao->list_project_summaries();
   project_records = dao->list_datatypes(active_project.id);
+  saved_sessions = dao->list_sessions(active_project.id);
   provenance_edges = dao->get_provenance_edges(active_project.id);
   cached_total_tvb_bytes = dao->total_tracked_disk_bytes();
   catalog_items = io::list_catalog_with_cache_status(dao->storage_root());
@@ -100,9 +103,14 @@ void AppContext::refresh_project_state() {
 }
 
 void AppContext::switch_project(const dao::ProjectRecord& proj) {
+  if (dao && !session.session_id().empty()) {
+    session.save_to_dao();
+  }
   active_project = proj;
   selected_gid.clear();
   selected_tree_idx = -1;
+  focused_cell_id.clear();
+  scroll_to_cell_id.clear();
   yanked_gid.clear();
   yanked_type.clear();
   yanked_title.clear();
@@ -150,6 +158,14 @@ void AppContext::switch_project(const dao::ProjectRecord& proj) {
     dao->scan_and_sync_project_folder(active_project.id);
   }
   refresh_project_state();
+  session.bind(&workbench, dao.get(), active_project.id, &jobs);
+  std::string lerr;
+  if (!session.load_latest_from_dao(&lerr)) {
+    session.new_session("TVB Desktop Session");
+  }
+  const auto cells = session.active_branch_cells();
+  if (!cells.empty()) focused_cell_id = cells.back()->id;
+  if (dao) saved_sessions = dao->list_sessions(active_project.id);
   toast("Switched project: " + active_project.name);
 }
 
@@ -499,19 +515,77 @@ bool AppContext::accept_gid_slot(const char* slot_label,
 // StudioApp
 // ---------------------------------------------------------------------------
 
-bool StudioApp::init(const std::string& storage_root, std::string* err) {
-  ctx_.dao = std::make_unique<dao::ProjectDao>(storage_root);
+bool StudioApp::init(const StudioInitOptions& opts, std::string* err) {
+  ctx_.dao = std::make_unique<dao::ProjectDao>(opts.storage_root);
   if (!ctx_.dao->open(err)) return false;
   ctx_.active_project = ctx_.dao->ensure_default_project();
   ctx_.dao->scan_and_sync_project_folder(ctx_.active_project.id);
+  ctx_.workbench.bind_project(ctx_.dao.get(), ctx_.active_project.id, &ctx_.jobs);
+  ctx_.session.bind(&ctx_.workbench, ctx_.dao.get(), ctx_.active_project.id, &ctx_.jobs);
+  ctx_.focused_cell_id.clear();
+  ctx_.scroll_to_cell_id.clear();
+  ctx_.show_sessions_popup = false;
+  ctx_.focus_composer_requested = false;
+
+  if (!opts.initial_file.empty()) {
+    if (!ctx_.session.load_from_file(opts.initial_file, err)) return false;
+    ctx_.toast("Loaded session file: " + opts.initial_file);
+  } else if (!opts.continue_hash.empty()) {
+    if (!ctx_.session.load_from_dao(opts.continue_hash, err)) return false;
+    ctx_.toast("Resumed session #" + ctx_.session.session_id());
+  } else if (opts.continue_latest) {
+    std::string lerr;
+    if (ctx_.session.load_latest_from_dao(&lerr)) {
+      ctx_.toast("Resumed latest session #" + ctx_.session.session_id());
+    } else {
+      ctx_.session.new_session(opts.session_title);
+      ctx_.toast("Started fresh session #" + ctx_.session.session_id());
+    }
+  } else {
+    ctx_.session.new_session(opts.session_title);
+  }
+
+  if (!opts.initial_workflow.empty()) {
+    if (ctx_.workbench.find_workflow(opts.initial_workflow)) {
+      const auto ids = ctx_.session.add_workflow(opts.initial_workflow, "", /*auto_run=*/true);
+      if (!ids.empty()) ctx_.focused_cell_id = ids.back();
+      ctx_.toast("Expanded workflow: " + opts.initial_workflow);
+    } else if (ctx_.workbench.find_tool(opts.initial_workflow)) {
+      const auto id = ctx_.session.add_cell(opts.initial_workflow, nlohmann::json::object(), "", /*auto_run=*/true);
+      if (!id.empty()) ctx_.focused_cell_id = id;
+      ctx_.toast("Added tool: " + opts.initial_workflow);
+    }
+  }
+
   ctx_.refresh_project_state();
+  if (ctx_.focused_cell_id.empty()) {
+    const auto cells = ctx_.session.active_branch_cells();
+    if (!cells.empty()) ctx_.focused_cell_id = cells.back()->id;
+  }
   std::fill(std::begin(dock_built_), std::end(dock_built_), false);
   return true;
+}
+
+bool StudioApp::init(const std::string& storage_root, std::string* err) {
+  StudioInitOptions opts;
+  opts.storage_root = storage_root;
+  return init(opts, err);
+}
+
+bool StudioApp::save_session(std::string* err) const {
+  if (!ctx_.dao) return false;
+  return ctx_.session.save_to_dao(err);
+}
+
+bool StudioApp::has_active_work() const {
+  return ctx_.jobs.is_busy() || ctx_.session.running_or_queued_count() > 0u;
 }
 
 void StudioApp::shutdown() {
   ctx_.jobs.cancel_all();
   ctx_.jobs.wait();
+  ctx_.session.poll_async_completions();
+  ctx_.session.save_to_dao();
   ctx_.gl_viewport.shutdown();
   if (ctx_.dao) ctx_.dao->close();
 }
@@ -1067,7 +1141,7 @@ void StudioApp::render_bottom_status_bar() {
 }
 
 void StudioApp::request_quit() {
-  if (ctx_.jobs.is_busy()) {
+  if (has_active_work()) {
     show_quit_modal_ = true;
   } else {
     should_quit_ = true;
@@ -1084,10 +1158,15 @@ void StudioApp::render_frame() {
     }
   }
 
-  // Poll completed background jobs (single refresh, project-scoped auto-select)
+  // Poll SessionDAG async completions + JobManager completed jobs -> refresh when dirty
+  bool project_dirty = false;
+  if (ctx_.session.poll_async_completions()) {
+    project_dirty = true;
+  }
+
   auto done = ctx_.jobs.poll_completed();
+  std::string auto_select_gid;
   if (!done.empty()) {
-    std::string auto_select_gid;
     for (const auto& ev : done) {
       if (notices.empty() && !ev.message.empty()) {
         ctx_.toast(ev.message);
@@ -1097,6 +1176,9 @@ void StudioApp::render_frame() {
         auto_select_gid = ev.created_gids.back();
       }
     }
+    project_dirty = true;
+  }
+  if (project_dirty) {
     ctx_.refresh_project_state();
     if (!auto_select_gid.empty()) {
       ctx_.select_and_load_gid(auto_select_gid);
@@ -1111,104 +1193,67 @@ void StudioApp::render_frame() {
                              active_proj_disk,
                              ctx_.cached_total_tvb_bytes,
                              ctx_.dao ? ctx_.dao->storage_root() : "");
-  ui::tick_tutorial(ctx_);
 
-  // Global keyboard shortcuts
-  const bool modal_open = cmd_palette_.is_open() || show_help_modal_ || show_quit_modal_;
-  const auto kev = ui::poll_global_shortcuts(modal_open);
-  ctx_.paste_yanked_this_frame = kev.paste_yanked;
+  // Global Desktop Keyboard Shortcuts (Cmd/Ctrl aware)
+  ImGuiIO& io = ImGui::GetIO();
+  const bool mod = io.KeyCtrl || io.KeySuper;
+  const bool modal_open = show_help_modal_ || show_quit_modal_ || ctx_.show_sessions_popup;
 
-  if (kev.cancel_or_close) {
+  if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
     if (show_quit_modal_) show_quit_modal_ = false;
-    else if (cmd_palette_.is_open()) cmd_palette_.close();
+    else if (ctx_.show_sessions_popup) ctx_.show_sessions_popup = false;
     else if (show_help_modal_) show_help_modal_ = false;
-    else if (ctx_.jobs.is_busy()) ctx_.jobs.request_cancel();
+    else if (has_active_work()) ctx_.jobs.request_cancel();
   }
+
   if (!show_quit_modal_) {
-    if (kev.toggle_command_palette) {
-      if (cmd_palette_.is_open()) cmd_palette_.close();
-      else cmd_palette_.open();
-    }
-    if (kev.toggle_help_overlay) show_help_modal_ = !show_help_modal_;
-    if (kev.switch_workspace) set_workspace(kev.target_workspace);
-    if (kev.cycle_theme) ui::cycle_theme();
-    if (kev.toggle_crt_overlay) ui::toggle_crt_overlay();
-    if (kev.toggle_telemetry) ctx_.show_telemetry_panel = !ctx_.show_telemetry_panel;
-    if (kev.toggle_tutorial) ctx_.tutorial.open = !ctx_.tutorial.open;
-    if (kev.toggle_queue) ctx_.show_queue_panel = !ctx_.show_queue_panel;
-    if (kev.cycle_tree_grouping) {
-      ctx_.tree_group_mode = static_cast<AppContext::TreeGroupMode>(
-          (static_cast<int>(ctx_.tree_group_mode) + 1) % 4);
-    }
-    if (kev.tutorial_step_delta != 0 && ctx_.tutorial.open) {
-      ctx_.tutorial.step_idx = std::max(0, ctx_.tutorial.step_idx + kev.tutorial_step_delta);
-    }
-    if (kev.toggle_mark_selected && !ctx_.selected_gid.empty()) {
-      if (ctx_.marked_gids.find(ctx_.selected_gid) != ctx_.marked_gids.end()) {
-        ctx_.marked_gids.erase(ctx_.selected_gid);
-      } else {
-        ctx_.marked_gids.insert(ctx_.selected_gid);
+    if (mod && ImGui::IsKeyPressed(ImGuiKey_Q, false)) {
+      request_quit();
+    } else if (mod && ImGui::IsKeyPressed(ImGuiKey_K, false)) {
+      ctx_.focus_composer_requested = true;
+    } else if (mod && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_B, false)) {
+      ctx_.show_right_sidebar = !ctx_.show_right_sidebar;
+    } else if (mod && ImGui::IsKeyPressed(ImGuiKey_B, false)) {
+      ctx_.show_left_sidebar = !ctx_.show_left_sidebar;
+    } else if (mod && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
+      const size_t n = ctx_.session.run_stale_cells(false);
+      ctx_.refresh_project_state();
+      if (n > 0) ctx_.toast("Running " + std::to_string(n) + " stale cell(s)");
+    } else if (mod && ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
+      if (!ctx_.focused_cell_id.empty()) {
+        ctx_.session.run_cell(ctx_.focused_cell_id, /*cascade_downstream=*/true, /*force_sync=*/false);
+        ctx_.refresh_project_state();
+      }
+    } else if (mod && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_T, false)) {
+      ui::toggle_crt_overlay();
+    } else if (mod && ImGui::IsKeyPressed(ImGuiKey_T, false)) {
+      ui::cycle_theme();
+    } else if ((mod && ImGui::IsKeyPressed(ImGuiKey_I, false)) ||
+               ImGui::IsKeyPressed(ImGuiKey_F7, false)) {
+      ctx_.show_telemetry_panel = !ctx_.show_telemetry_panel;
+    } else if ((mod && ImGui::IsKeyPressed(ImGuiKey_J, false)) ||
+               ImGui::IsKeyPressed(ImGuiKey_F9, false)) {
+      ctx_.show_queue_panel = !ctx_.show_queue_panel;
+    } else if (!modal_open && !io.WantTextInput) {
+      for (int i = 0; i < io.InputQueueCharacters.Size; ++i) {
+        if (io.InputQueueCharacters[i] == '?') {
+          show_help_modal_ = !show_help_modal_;
+          break;
+        }
       }
     }
-    if (kev.run_active_job && !modal_open) trigger_active_workspace_run();
-
-    if (kev.tree_move_delta != 0 && !ctx_.project_records.empty()) {
-      const int n = static_cast<int>(ctx_.project_records.size());
-      ctx_.selected_tree_idx = std::clamp(ctx_.selected_tree_idx + kev.tree_move_delta, 0, n - 1);
-      ctx_.select_and_load_gid(ctx_.project_records[static_cast<size_t>(ctx_.selected_tree_idx)].gid);
-    }
-    if (kev.yank_selected && !ctx_.selected_gid.empty()) {
-      if (auto rec = ctx_.dao->find_record(ctx_.selected_gid)) {
-        ctx_.yanked_gid = rec->gid;
-        ctx_.yanked_type = rec->type;
-        ctx_.yanked_title = rec->title;
-        ctx_.toast("Yanked [" + rec->title + "] for [p] paste-drop.");
-      }
-    }
-    if (kev.inspect_selected && !ctx_.selected_gid.empty()) {
-      ctx_.select_and_load_gid(ctx_.selected_gid);
-      set_workspace(ui::WorkspaceId::Viz);
-    }
   }
 
-  render_top_hud();
+  // Render full-viewport Reactive Session-Stream Desktop Workspace
+  workspaces::SessionWorkspaceCallbacks cbs;
+  cbs.on_request_quit = [this]() { request_quit(); };
+  cbs.on_toggle_help = [this]() { show_help_modal_ = !show_help_modal_; };
+  workspaces::render_session_workspace(ctx_, cbs);
 
-  // Central DockSpace bounded between top HUD (38px) and bottom tracker bar (26px)
-  ImGuiViewport* vp = ImGui::GetMainViewport();
-  ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y + 38.0f));
-  ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, std::max(100.0f, vp->WorkSize.y - 64.0f)));
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-  ImGui::Begin("##main_dockhost", nullptr,
-               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                   ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoDocking);
-  ImGui::PopStyleVar();
-
-  dock_id_ = ImGui::GetID("TvbStudioDockSpace");
-  ImGui::DockSpace(dock_id_, ImVec2(0, 0), ImGuiDockNodeFlags_None);
-  if (ctx_.request_layout_rebuild || !dock_built_[static_cast<int>(ctx_.active_workspace)]) {
-    build_workspace_dock_layout(ctx_.active_workspace, dock_id_);
-    ctx_.request_layout_rebuild = false;
-  }
-  ImGui::End();
-
-  render_left_project_tree();
-
-  switch (ctx_.active_workspace) {
-    case ui::WorkspaceId::Data: workspaces::render_data_workspace(ctx_); break;
-    case ui::WorkspaceId::Mosaic: workspaces::render_mosaic_workspace(ctx_); break;
-    case ui::WorkspaceId::Sweep: workspaces::render_sweep_workspace(ctx_); break;
-    case ui::WorkspaceId::Sbi: workspaces::render_sbi_workspace(ctx_); break;
-    case ui::WorkspaceId::Analyze: workspaces::render_analyze_workspace(ctx_); break;
-    case ui::WorkspaceId::Viz: workspaces::render_viz_workspace(ctx_); break;
-  }
-
-  render_bottom_status_bar();
-
+  // Floating desktop utility windows, toasts & modals
   ui::render_telemetry_window(ctx_, &ctx_.show_telemetry_panel);
   ui::render_queue_window(ctx_, &ctx_.show_queue_panel);
-  ui::render_tutorial_window(ctx_);
   ui::render_toast_notifications(ctx_);
-  cmd_palette_.render(build_palette_commands());
   ui::render_shortcut_help_modal(&show_help_modal_);
   ui::render_quit_confirm_modal(ctx_, &show_quit_modal_, &should_quit_);
   ui::draw_crt_bezel_overlay();

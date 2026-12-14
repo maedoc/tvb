@@ -339,46 +339,57 @@ struct DataTabView: View {
         switch item.typeName {
         case "Connectivity":
             store.selectedConnectivityGid = item.gid
-            store.selectedTab = .visualize
+            store.addCell(toolId: "viz.brain", params: ["connectivity_gid": item.gid, "mode": "connectome"], autoRun: true)
+            store.selectedTab = .session
         case "Surface":
             store.selectedSurfaceGid = item.gid
-            store.selectedTab = .visualize
+            store.addCell(toolId: "viz.brain", params: ["surface_gid": item.gid, "mode": "surface"], autoRun: true)
+            store.selectedTab = .session
         case "RegionMapping":
             store.selectedRegionMappingGid = item.gid
-            store.selectedTab = .visualize
+            store.addCell(toolId: "viz.brain", params: ["mode": "surface"], autoRun: true)
+            store.selectedTab = .session
         case "StructuralMRI":
             store.selectedVolumeGid = item.gid
-            store.selectedTab = .visualize
+            store.selectedTab = .session
+            store.showToast("Selected MRI: \(item.title)")
         case "Tracts":
             store.selectedTractsGid = item.gid
-            store.selectedTab = .visualize
+            store.addCell(toolId: "viz.brain", params: ["mode": "tracts"], autoRun: true)
+            store.selectedTab = .session
         case "MosaicNetwork":
             store.loadMosaic(gid: item.gid)
         case "DataTypeGroup":
             store.selectedPseGid = item.gid
-            store.selectedTab = .explore
+            store.selectedTab = .session
+            store.showToast("Selected Sweep: \(item.title)")
         case "SimulationBank":
             store.selectedBankGid = item.gid
-            store.selectedTab = .explore
+            store.selectedTab = .session
+            store.showToast("Selected Bank: \(item.title)")
         case "AmortizedPosterior":
             store.selectedPosteriorGid = item.gid
-            store.selectedTab = .explore
+            store.selectedTab = .session
+            store.showToast("Selected Posterior: \(item.title)")
         case "PosteriorCalibrationReport":
             store.selectedCalibrationGid = item.gid
-            store.selectedTab = .explore
+            store.selectedTab = .session
         case "PosteriorResult":
             store.selectedPosteriorResultGid = item.gid
-            store.selectedTab = .explore
+            store.selectedTab = .session
         default:
             if item.typeName.hasPrefix("TimeSeries") {
                 store.selectedTimeSeriesGid = item.gid
-                store.selectedTab = .visualize
+                store.addCell(toolId: "analyze.run", params: ["ts_gid": item.gid, "kind": "fc"], autoRun: true)
+                store.selectedTab = .session
             } else if item.typeName.hasPrefix("Sensors") {
                 store.selectedSensorsGid = item.gid
-                store.selectedTab = .visualize
+                store.addCell(toolId: "viz.brain", params: ["mode": "sensors"], autoRun: true)
+                store.selectedTab = .session
             } else {
                 store.selectedMatrixGid = item.gid
-                store.selectedTab = .visualize
+                store.selectedTab = .session
+                store.showToast("Selected Analysis: \(item.title)")
             }
         }
     }

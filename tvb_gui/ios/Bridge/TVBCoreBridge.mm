@@ -31,6 +31,7 @@
 #include "tvb_gui/io/data_downloader.hpp"
 #include "tvb_gui/io/importers.hpp"
 #include "tvb_gui/viz/brain_mesh_builder.hpp"
+#include "tvb_gui/workbench/session_dag.hpp"
 #include "tvb_gui/workbench/workbench_session.hpp"
 
 #include "src/tvb_infer.hpp"
@@ -195,6 +196,8 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
   std::unique_ptr<tvb_gui::app::JobManager> _jobs;
   std::unique_ptr<tvb_gui::core::ResourceMonitor> _resMon;
   std::unique_ptr<tvb::workbench::WorkbenchSession> _workbench;
+  std::unique_ptr<tvb::workbench::SessionDAG> _session;
+  int64_t _activeProjectId;
 
   std::mutex _meshMutex;
   std::optional<tvb_gui::SurfaceData> _cachedSurface;
@@ -229,10 +232,13 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
   }
   auto defProj = _dao->ensure_default_project();
   _defaultProjectId = defProj.id;
+  _activeProjectId = _defaultProjectId;
   _jobs = std::make_unique<tvb_gui::app::JobManager>();
   _resMon = std::make_unique<tvb_gui::core::ResourceMonitor>();
   _workbench = std::make_unique<tvb::workbench::WorkbenchSession>();
   _workbench->bind_project(_dao.get(), _defaultProjectId, _jobs.get());
+  _session = std::make_unique<tvb::workbench::SessionDAG>();
+  _session->bind(_workbench.get(), _dao.get(), _defaultProjectId, _jobs.get());
   return self;
 }
 
@@ -1752,30 +1758,43 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
 // MARK: - Composable Workbench Core Passthrough (tvb::workbench)
 
 - (void)bindWorkbenchProjectId:(int64_t)projectId {
+  _activeProjectId = projectId;
   if (_workbench) {
     _workbench->bind_project(_dao.get(), projectId, _jobs.get());
   }
+  if (_session) {
+    _session->bind(_workbench.get(), _dao.get(), projectId, _jobs.get());
+  }
+}
+
+- (NSString *)workbenchToolsJSON {
+  return _workbench ? TVBToNS(_workbench->list_tools_json("")) : @"[]";
+}
+
+- (NSString *)workbenchWorkflowsJSON {
+  return _workbench ? TVBToNS(_workbench->list_workflows_json("")) : @"[]";
 }
 
 - (NSString *)listWorkbenchToolsJSON:(nullable NSString *)category {
   const std::string cat = category ? TVBFromNS(category) : std::string();
-  return TVBToNS(_workbench->list_tools_json(cat));
+  return _workbench ? TVBToNS(_workbench->list_tools_json(cat)) : @"[]";
 }
 
 - (NSString *)listWorkbenchWorkflowsJSON:(nullable NSString *)category {
   const std::string cat = category ? TVBFromNS(category) : std::string();
-  return TVBToNS(_workbench->list_workflows_json(cat));
+  return _workbench ? TVBToNS(_workbench->list_workflows_json(cat)) : @"[]";
 }
 
 - (NSString *)invokeWorkbenchTool:(NSString *)toolId paramsJSON:(NSString *)paramsJSON {
-  return TVBToNS(_workbench->invoke_tool_json(TVBFromNS(toolId), TVBFromNS(paramsJSON)));
+  return _workbench ? TVBToNS(_workbench->invoke_tool_json(TVBFromNS(toolId), TVBFromNS(paramsJSON))) : @"{}";
 }
 
 - (NSString *)runWorkbenchWorkflow:(NSString *)workflowId overridesJSON:(NSString *)overridesJSON {
-  return TVBToNS(_workbench->run_workflow_json(TVBFromNS(workflowId), TVBFromNS(overridesJSON)));
+  return _workbench ? TVBToNS(_workbench->run_workflow_json(TVBFromNS(workflowId), TVBFromNS(overridesJSON))) : @"{}";
 }
 
 - (BOOL)enqueueWorkbenchTool:(NSString *)toolId paramsJSON:(NSString *)paramsJSON {
+  if (!_workbench) return NO;
   try {
     const std::string s = TVBFromNS(paramsJSON);
     nlohmann::json p = s.empty() ? nlohmann::json::object() : nlohmann::json::parse(s);
@@ -1786,6 +1805,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
 }
 
 - (BOOL)enqueueWorkbenchWorkflow:(NSString *)workflowId overridesJSON:(NSString *)overridesJSON {
+  if (!_workbench) return NO;
   try {
     const std::string s = TVBFromNS(overridesJSON);
     nlohmann::json p = s.empty() ? nlohmann::json::object() : nlohmann::json::parse(s);
@@ -1793,6 +1813,213 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   } catch (...) {
     return NO;
   }
+}
+
+// MARK: - Reactive SessionDAG Engine (tvb::workbench::SessionDAG)
+
+- (NSString *)sessionSnapshotJSON {
+  if (!_session) return @"{}";
+  nlohmann::json j = _session->to_json();
+  nlohmann::json activeIds = nlohmann::json::array();
+  for (const auto *c : _session->active_branch_cells()) {
+    activeIds.push_back(c->id);
+  }
+  j["active_branch_cell_ids"] = std::move(activeIds);
+  j["stale_count"] = _session->stale_count();
+  j["running_or_queued_count"] = _session->running_or_queued_count();
+  return TVBToNS(j.dump());
+}
+
+- (NSString *)sessionNewWithTitle:(NSString *)title {
+  if (!_session) return @"{}";
+  const std::string t = TVBFromNS(title);
+  _session->new_session(t.empty() ? "Untitled Session" : t);
+  _session->save_to_dao(nullptr);
+  return [self sessionSnapshotJSON];
+}
+
+- (NSString *)sessionLoadLatest {
+  if (!_session) return @"{}";
+  std::string err;
+  if (!_session->load_latest_from_dao(&err)) {
+    _session->new_session("Untitled Session");
+    _session->save_to_dao(nullptr);
+  }
+  return [self sessionSnapshotJSON];
+}
+
+- (NSString *)sessionLoadById:(NSString *)idOrPrefix {
+  if (!_session) return @"{}";
+  std::string err;
+  _session->load_from_dao(TVBFromNS(idOrPrefix), &err);
+  return [self sessionSnapshotJSON];
+}
+
+- (NSString *)sessionListJSON {
+  if (!_dao) return @"[]";
+  const auto recs = _dao->list_sessions(_activeProjectId);
+  nlohmann::json arr = nlohmann::json::array();
+  for (const auto &r : recs) {
+    arr.push_back({
+        {"id", r.id},
+        {"project_id", r.project_id},
+        {"title", r.title},
+        {"active_branch", r.active_branch},
+        {"updated_at", r.updated_at},
+    });
+  }
+  return TVBToNS(arr.dump());
+}
+
+- (NSString *)sessionAddCell:(NSString *)toolId
+                  paramsJSON:(NSString *)paramsJSON
+                 afterCellId:(NSString *)afterCellId
+                     autoRun:(BOOL)autoRun {
+  if (!_session) return @"";
+  nlohmann::json overrides = nlohmann::json::object();
+  const std::string pstr = TVBFromNS(paramsJSON);
+  if (!pstr.empty()) {
+    try {
+      auto parsed = nlohmann::json::parse(pstr);
+      if (parsed.is_object()) overrides = std::move(parsed);
+    } catch (...) {
+    }
+  }
+  const std::string cid = _session->add_cell(
+      TVBFromNS(toolId), overrides, TVBFromNS(afterCellId), autoRun ? true : false);
+  if (autoRun && !cid.empty()) {
+    if (const auto *cell = _session->find_cell(cid)) {
+      if (cell->state == tvb::workbench::CellState::Pending) {
+        _session->run_cell(cid, /*cascade_downstream=*/false, /*force_sync=*/false);
+      }
+    }
+  }
+  return TVBToNS(cid);
+}
+
+- (NSArray<NSString *> *)sessionAddWorkflow:(NSString *)workflowId
+                                afterCellId:(NSString *)afterCellId
+                                    autoRun:(BOOL)autoRun {
+  if (!_session) return @[];
+  const auto ids = _session->add_workflow(
+      TVBFromNS(workflowId), TVBFromNS(afterCellId), autoRun ? true : false);
+  if (autoRun && !ids.empty()) {
+    bool anyPending = false;
+    for (const auto &cid : ids) {
+      if (const auto *c = _session->find_cell(cid)) {
+        if (c->state == tvb::workbench::CellState::Pending) {
+          anyPending = true;
+          break;
+        }
+      }
+    }
+    if (anyPending) {
+      _session->run_stale_cells(/*force_sync=*/false);
+    }
+  }
+  NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:ids.size()];
+  for (const auto &cid : ids) [out addObject:TVBToNS(cid)];
+  return out;
+}
+
+- (BOOL)sessionRemoveCell:(NSString *)cellId {
+  if (!_session) return NO;
+  return _session->remove_cell(TVBFromNS(cellId)) ? YES : NO;
+}
+
+- (void)sessionSetCellParam:(NSString *)cellId
+                  paramName:(NSString *)paramName
+                  valueJSON:(NSString *)valueJSON {
+  if (!_session) return;
+  const std::string vstr = TVBFromNS(valueJSON);
+  nlohmann::json val;
+  try {
+    val = nlohmann::json::parse(vstr);
+  } catch (...) {
+    val = vstr;
+  }
+  _session->set_cell_param(TVBFromNS(cellId), TVBFromNS(paramName), val);
+}
+
+- (void)sessionSetCellBinding:(NSString *)cellId
+                     portName:(NSString *)portName
+                       target:(NSString *)target {
+  if (!_session) return;
+  _session->set_cell_binding(TVBFromNS(cellId), TVBFromNS(portName), TVBFromNS(target));
+}
+
+- (NSArray<NSString *> *)sessionCompatibleSourcesForCell:(NSString *)cellId
+                                                portName:(NSString *)portName {
+  if (!_session) return @[];
+  const auto srcs = _session->compatible_sources_for_port(TVBFromNS(cellId), TVBFromNS(portName));
+  NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:srcs.size()];
+  for (const auto &s : srcs) [out addObject:TVBToNS(s)];
+  return out;
+}
+
+- (BOOL)sessionRunCell:(NSString *)cellId cascade:(BOOL)cascade {
+  if (!_session) return NO;
+  return _session->run_cell(TVBFromNS(cellId), cascade ? true : false, /*force_sync=*/false) ? YES : NO;
+}
+
+- (NSInteger)sessionRunStaleCells {
+  if (!_session) return 0;
+  return static_cast<NSInteger>(_session->run_stale_cells(/*force_sync=*/false));
+}
+
+- (BOOL)sessionRunAllBlocking {
+  if (!_session) return NO;
+  return _session->run_all_blocking() ? YES : NO;
+}
+
+- (BOOL)sessionPollAsyncCompletions {
+  if (!_session) return NO;
+  return _session->poll_async_completions() ? YES : NO;
+}
+
+- (NSString *)sessionForkBranchAfterCell:(NSString *)afterCellId name:(NSString *)name {
+  if (!_session) return @"";
+  return TVBToNS(_session->fork_branch(TVBFromNS(afterCellId), TVBFromNS(name)));
+}
+
+- (BOOL)sessionSwitchBranch:(NSString *)branchId {
+  if (!_session) return NO;
+  return _session->switch_branch(TVBFromNS(branchId)) ? YES : NO;
+}
+
+- (void)sessionSetAutoRerunThresholdMs:(double)thresholdMs
+                               enabled:(BOOL)enabled
+                        alwaysRerunAll:(BOOL)alwaysRerunAll {
+  if (!_session) return;
+  auto &pol = _session->policy_mut();
+  pol.threshold_ms = thresholdMs;
+  pol.enabled = enabled ? true : false;
+  pol.always_rerun_all = alwaysRerunAll ? true : false;
+  _session->save_to_dao(nullptr);
+}
+
+- (NSString *)sessionSuggestNextJSON:(NSString *)anchorCellId query:(NSString *)query {
+  if (!_session) return @"[]";
+  const auto items = _session->suggest_next(TVBFromNS(anchorCellId), TVBFromNS(query));
+  nlohmann::json arr = nlohmann::json::array();
+  for (const auto &it : items) {
+    arr.push_back({
+        {"is_workflow", it.is_workflow},
+        {"id", it.id},
+        {"title", it.title},
+        {"category", it.category},
+        {"description", it.description},
+        {"match_score", it.match_score},
+        {"type_compatible", it.type_compatible},
+        {"matched_input_hint", it.matched_input_hint},
+    });
+  }
+  return TVBToNS(arr.dump());
+}
+
+- (BOOL)sessionSave {
+  if (!_session) return NO;
+  return _session->save_to_dao(nullptr) ? YES : NO;
 }
 
 @end

@@ -386,7 +386,8 @@ void render_quit_confirm_modal(app::AppContext& ctx, bool* p_show_modal,
   if (ImGui::BeginPopupModal(popup_id, nullptr,
                              ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
     const auto snap = ctx.jobs.queue_snapshot();
-    const size_t total_pending = (snap.has_active ? 1u : 0u) + snap.queued.size();
+    const size_t q_pending = (snap.has_active ? 1u : 0u) + snap.queued.size();
+    const size_t total_pending = std::max(q_pending, ctx.session.running_or_queued_count());
 
     // If all work finished while the modal was open, inform user cleanly.
     if (total_pending == 0) {

@@ -121,31 +121,361 @@ struct SavedSweepCheckpointMeta: Codable, Equatable {
 // MARK: - Enums & Helpers
 
 enum AppTab: Int, CaseIterable, Hashable {
-    case data = 0
-    case model = 1
-    case explore = 2
-    case visualize = 3
-    case queue = 4
+    case session = 0
+    case data = 1
+    case queue = 2
 
     var title: String {
         switch self {
+        case .session: return "Session"
         case .data: return "Data"
-        case .model: return "Model"
-        case .explore: return "Explore"
-        case .visualize: return "Visualize"
         case .queue: return "Queue"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .data: return "folder"
-        case .model: return "cpu"
-        case .explore: return "slider.horizontal.3"
-        case .visualize: return "brain.head.profile"
-        case .queue: return "list.bullet.rectangle"
+        case .session: return "sparkles.rectangle.stack"
+        case .data: return "cylinder.split.1x2"
+        case .queue: return "list.bullet.clipboard"
         }
     }
+}
+
+// MARK: - Generic JSON Value for SessionDAG Params & Payloads
+
+enum JSONValue: Codable, Equatable, Hashable {
+    case null
+    case bool(Bool)
+    case int(Int)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            self = .null
+        } else if let b = try? c.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? c.decode(Int.self) {
+            self = .int(i)
+        } else if let d = try? c.decode(Double.self) {
+            self = .double(d)
+        } else if let s = try? c.decode(String.self) {
+            self = .string(s)
+        } else if let a = try? c.decode([JSONValue].self) {
+            self = .array(a)
+        } else if let o = try? c.decode([String: JSONValue].self) {
+            self = .object(o)
+        } else {
+            self = .null
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case .bool(let b): try c.encode(b)
+        case .int(let i): try c.encode(i)
+        case .double(let d): try c.encode(d)
+        case .string(let s): try c.encode(s)
+        case .array(let a): try c.encode(a)
+        case .object(let o): try c.encode(o)
+        }
+    }
+
+    var doubleValue: Double? {
+        switch self {
+        case .double(let d): return d
+        case .int(let i): return Double(i)
+        case .string(let s): return Double(s)
+        default: return nil
+        }
+    }
+
+    var intValue: Int? {
+        switch self {
+        case .int(let i): return i
+        case .double(let d): return Int(d.rounded())
+        case .string(let s): return Int(s)
+        default: return nil
+        }
+    }
+
+    var boolValue: Bool? {
+        switch self {
+        case .bool(let b): return b
+        case .int(let i): return i != 0
+        default: return nil
+        }
+    }
+
+    var stringValue: String? {
+        switch self {
+        case .string(let s): return s
+        case .int(let i): return String(i)
+        case .double(let d): return String(format: "%.4g", d)
+        case .bool(let b): return b ? "true" : "false"
+        default: return nil
+        }
+    }
+
+    var objectValue: [String: JSONValue]? {
+        if case .object(let o) = self { return o }
+        return nil
+    }
+
+    var arrayValue: [JSONValue]? {
+        if case .array(let a) = self { return a }
+        return nil
+    }
+
+    var compactDisplay: String {
+        switch self {
+        case .null: return "null"
+        case .bool(let b): return b ? "ON" : "OFF"
+        case .int(let i): return "\(i)"
+        case .double(let d):
+            if abs(d) >= 1000 || (abs(d) > 0 && abs(d) < 0.001) {
+                return String(format: "%.2g", d)
+            }
+            return String(format: "%.3g", d)
+        case .string(let s): return s.count > 18 ? String(s.prefix(16)) + "…" : s
+        case .array(let a): return "[\(a.count)]"
+        case .object(let o): return "{\(o.count)}"
+        }
+    }
+
+    func toJSONString() -> String {
+        switch self {
+        case .null: return "null"
+        case .bool(let b): return b ? "true" : "false"
+        case .int(let i): return "\(i)"
+        case .double(let d): return d.isFinite ? String(d) : "0.0"
+        default:
+            if let data = try? JSONEncoder().encode(self),
+               let str = String(data: data, encoding: .utf8) {
+                return str
+            }
+            return "null"
+        }
+    }
+}
+
+// MARK: - Reactive SessionDAG Models
+
+struct SessionPolicyModel: Codable, Equatable {
+    var threshold_ms: Double = 1000.0
+    var always_rerun_all: Bool = false
+    var enabled: Bool = true
+}
+
+struct SessionBranchModel: Codable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let forked_from_branch: String
+    let forked_after_cell_id: String
+}
+
+struct SessionCellModel: Decodable, Identifiable {
+    let id: String
+    let seq_num: Int
+    let branch_id: String
+    let tool_id: String
+    let title: String
+    let params: [String: JSONValue]
+    let input_bindings: [String: String]
+    let state: String
+    let last_elapsed_ms: Double
+    let has_run_once: Bool
+    let summary: String
+    let error: String
+    let output_gids: [String]
+    let output_types: [String]
+    let payload: [String: JSONValue]
+    let scenes: [WBPlot2DScene]
+    let logs: [String]
+    let active_scene_idx: Int
+    let collapsed: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, seq_num, branch_id, tool_id, title, params, input_bindings
+        case state, last_elapsed_ms, has_run_once, summary, error
+        case output_gids, output_types, payload, scenes, logs, active_scene_idx, collapsed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        seq_num = try c.decodeIfPresent(Int.self, forKey: .seq_num) ?? 0
+        branch_id = try c.decodeIfPresent(String.self, forKey: .branch_id) ?? "main"
+        tool_id = try c.decodeIfPresent(String.self, forKey: .tool_id) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? tool_id
+        params = try c.decodeIfPresent([String: JSONValue].self, forKey: .params) ?? [:]
+        input_bindings = try c.decodeIfPresent([String: String].self, forKey: .input_bindings) ?? [:]
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "pending"
+        last_elapsed_ms = try c.decodeIfPresent(Double.self, forKey: .last_elapsed_ms) ?? 0.0
+        has_run_once = try c.decodeIfPresent(Bool.self, forKey: .has_run_once) ?? false
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        output_gids = try c.decodeIfPresent([String].self, forKey: .output_gids) ?? []
+        output_types = try c.decodeIfPresent([String].self, forKey: .output_types) ?? []
+        payload = try c.decodeIfPresent([String: JSONValue].self, forKey: .payload) ?? [:]
+        scenes = try c.decodeIfPresent([WBPlot2DScene].self, forKey: .scenes) ?? []
+        logs = try c.decodeIfPresent([String].self, forKey: .logs) ?? []
+        active_scene_idx = try c.decodeIfPresent(Int.self, forKey: .active_scene_idx) ?? 0
+        collapsed = try c.decodeIfPresent(Bool.self, forKey: .collapsed) ?? false
+    }
+
+    var isRunningOrQueued: Bool { state == "running" || state == "queued" }
+    var isStaleOrPending: Bool { state == "stale" || state == "pending" }
+    var isError: Bool { state == "error" }
+    var isClean: Bool { state == "clean" }
+
+    var formattedElapsed: String {
+        if last_elapsed_ms <= 0 { return "" }
+        if last_elapsed_ms < 1000.0 {
+            return String(format: "%.0fms", last_elapsed_ms)
+        }
+        return String(format: "%.1fs", last_elapsed_ms / 1000.0)
+    }
+}
+
+struct SessionSnapshot: Decodable {
+    let version: Int
+    let session_id: String
+    let title: String
+    let active_branch_id: String
+    let policy: SessionPolicyModel
+    let branches: [SessionBranchModel]
+    let cells: [SessionCellModel]
+    let active_branch_cell_ids: [String]
+    let stale_count: Int
+    let running_or_queued_count: Int
+
+    enum CodingKeys: String, CodingKey {
+        case version, session_id, title, active_branch_id, policy, branches, cells
+        case active_branch_cell_ids, stale_count, running_or_queued_count
+    }
+
+    init(
+        version: Int = 1,
+        session_id: String = "",
+        title: String = "Untitled Session",
+        active_branch_id: String = "main",
+        policy: SessionPolicyModel = SessionPolicyModel(),
+        branches: [SessionBranchModel] = [],
+        cells: [SessionCellModel] = [],
+        active_branch_cell_ids: [String] = [],
+        stale_count: Int = 0,
+        running_or_queued_count: Int = 0
+    ) {
+        self.version = version
+        self.session_id = session_id
+        self.title = title
+        self.active_branch_id = active_branch_id
+        self.policy = policy
+        self.branches = branches
+        self.cells = cells
+        self.active_branch_cell_ids = active_branch_cell_ids
+        self.stale_count = stale_count
+        self.running_or_queued_count = running_or_queued_count
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        session_id = try c.decodeIfPresent(String.self, forKey: .session_id) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Untitled Session"
+        active_branch_id = try c.decodeIfPresent(String.self, forKey: .active_branch_id) ?? "main"
+        policy = try c.decodeIfPresent(SessionPolicyModel.self, forKey: .policy) ?? SessionPolicyModel()
+        branches = try c.decodeIfPresent([SessionBranchModel].self, forKey: .branches) ?? []
+        cells = try c.decodeIfPresent([SessionCellModel].self, forKey: .cells) ?? []
+        active_branch_cell_ids = try c.decodeIfPresent([String].self, forKey: .active_branch_cell_ids) ?? []
+        stale_count = try c.decodeIfPresent(Int.self, forKey: .stale_count) ?? 0
+        running_or_queued_count = try c.decodeIfPresent(Int.self, forKey: .running_or_queued_count) ?? 0
+    }
+
+    var activeBranchCells: [SessionCellModel] {
+        let byId = Dictionary(uniqueKeysWithValues: cells.map { ($0.id, $0) })
+        if !active_branch_cell_ids.isEmpty {
+            return active_branch_cell_ids.compactMap { byId[$0] }
+        }
+        return cells.filter { $0.branch_id == active_branch_id }
+    }
+
+    var activeBranch: SessionBranchModel? {
+        branches.first(where: { $0.id == active_branch_id })
+    }
+
+    func cell(id: String) -> SessionCellModel? {
+        cells.first(where: { $0.id == id })
+    }
+}
+
+struct SuggestedToolItem: Decodable, Identifiable, Equatable {
+    let is_workflow: Bool
+    let id: String
+    let title: String
+    let category: String
+    let description: String
+    let match_score: Int
+    let type_compatible: Bool
+    let matched_input_hint: String
+}
+
+struct ToolParamSpecModel: Decodable, Identifiable {
+    var id: String { name }
+    let name: String
+    let label: String
+    let kind: String
+    let description: String
+    let defaultValue: JSONValue?
+    let has_range: Bool
+    let min: Double
+    let max: Double
+    let choices: [String]?
+    let datatype_filter: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, label, kind, description
+        case defaultValue = "default"
+        case has_range, min, max, choices, datatype_filter
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? name
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "string"
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        defaultValue = try c.decodeIfPresent(JSONValue.self, forKey: .defaultValue)
+        has_range = try c.decodeIfPresent(Bool.self, forKey: .has_range) ?? false
+        min = try c.decodeIfPresent(Double.self, forKey: .min) ?? 0.0
+        max = try c.decodeIfPresent(Double.self, forKey: .max) ?? 1.0
+        choices = try c.decodeIfPresent([String].self, forKey: .choices)
+        datatype_filter = try c.decodeIfPresent(String.self, forKey: .datatype_filter)
+    }
+}
+
+struct ToolSpecModel: Decodable, Identifiable {
+    let id: String
+    let title: String
+    let category: String
+    let description: String
+    let exec_mode: String
+    let params: [ToolParamSpecModel]
+}
+
+struct SavedSessionSummary: Decodable, Identifiable, Equatable {
+    let id: String
+    let project_id: Int64
+    let title: String
+    let active_branch: String
+    let updated_at: String
 }
 
 enum BrainVizMode: Int32, CaseIterable, Identifiable {
