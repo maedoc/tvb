@@ -1817,10 +1817,12 @@ float read_ring_interp(
     uint src_xi_roi_off_1,
     uint delay_interp,
     uint has_cv_ov,
+    uint has_lengths_ov,
     float cv_const,
     uint idelays_off,
     uint idelays_w_off,
     uint lengths_off,
+    uint lengths_w_off,
     uint cv_w_off,
     uint nz_2,
     uint row_4,
@@ -1833,115 +1835,137 @@ float read_ring_interp(
     float cv_val = {};
     bool local_6 = {};
     bool local_7 = {};
-    uint idelay_1 = {};
-    fp64_ d_exact = {};
     bool local_8 = {};
+    bool local_9 = {};
+    uint idelay_1 = {};
+    float len_f = {};
+    fp64_ d_exact = {};
+    bool local_10 = {};
     cv_val = cv_const;
     if (has_cv_ov != 0u) {
-        float _e29 = sim_f32_(cv_w_off + row_4, sim_words, _buffer_sizes);
-        cv_val = _e29;
+        float _e31 = sim_f32_(cv_w_off + row_4, sim_words, _buffer_sizes);
+        cv_val = _e31;
     }
+    if (!((has_cv_ov != 0u))) {
+        local_6 = has_lengths_ov != 0u;
+    } else {
+        local_6 = true;
+    }
+    bool has_delay_ov = local_6;
+    if (!((lengths_off != 4294967295u))) {
+        local_7 = has_lengths_ov != 0u;
+    } else {
+        local_7 = true;
+    }
+    bool has_any_len = local_7;
     if (delay_interp != 0u) {
-        local_6 = lengths_off != 4294967295u;
+        local_8 = has_any_len;
     } else {
-        local_6 = false;
+        local_8 = false;
     }
-    bool _e37 = local_6;
-    if (_e37) {
-        float _e40 = cv_val;
-        local_7 = _e40 > 0.0;
+    bool _e55 = local_8;
+    if (_e55) {
+        float _e58 = cv_val;
+        local_9 = _e58 > 0.0;
     } else {
-        local_7 = false;
+        local_9 = false;
     }
-    bool can_frac = local_7;
+    bool can_frac = local_9;
     if (!(can_frac)) {
-        if (has_cv_ov != 0u) {
-            uint _e54 = sim_words[(idelays_w_off + (nz_2 * B_stride_4)) + row_4];
-            idelay_1 = _e54;
+        if (has_delay_ov) {
+            uint _e70 = sim_words[(idelays_w_off + (nz_2 * B_stride_4)) + row_4];
+            idelay_1 = _e70;
         } else {
-            uint _e58 = static_words[idelays_off + nz_2];
-            idelay_1 = _e58;
+            uint _e74 = static_words[idelays_off + nz_2];
+            idelay_1 = _e74;
         }
-        uint _e59 = idelay_1;
-        float _e60 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, _e59, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
-        return _e60;
+        uint _e75 = idelay_1;
+        float _e76 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, _e75, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
+        return _e76;
     }
-    float _e62 = st_f32_(lengths_off + nz_2, static_words, _buffer_sizes);
-    fp64_ _e63 = fp64_from_float(_e62);
-    float _e64 = cv_val;
-    fp64_ _e65 = fp64_from_float(_e64);
-    uint _e67 = sn_desc(src_s_2, 22u, ubo, static_words, _buffer_sizes);
-    fp64_ _e69 = fp64_from_float(as_type<float>(_e67));
-    fp64_ _e70 = fp64_mul(_e65, _e69, ubo);
-    fp64_ _e71 = fp64_div(_e63, _e70, ubo);
-    d_exact = _e71;
-    fp64_ _e73 = d_exact;
-    bool _e75 = fp64_lt(_e73, FP64_ZERO);
-    if (!(_e75)) {
-        fp64_ _e79 = d_exact;
-        bool _e80 = fp64_isfinite(_e79);
-        local_8 = !(_e80);
+    if (has_lengths_ov != 0u) {
+        float _e83 = sim_f32_((lengths_w_off + (nz_2 * B_stride_4)) + row_4, sim_words, _buffer_sizes);
+        len_f = _e83;
     } else {
-        local_8 = true;
+        float _e85 = st_f32_(lengths_off + nz_2, static_words, _buffer_sizes);
+        len_f = _e85;
     }
-    bool _e83 = local_8;
-    if (_e83) {
+    float _e86 = len_f;
+    fp64_ _e87 = fp64_from_float(_e86);
+    float _e88 = cv_val;
+    fp64_ _e89 = fp64_from_float(_e88);
+    uint _e91 = sn_desc(src_s_2, 22u, ubo, static_words, _buffer_sizes);
+    fp64_ _e93 = fp64_from_float(as_type<float>(_e91));
+    fp64_ _e94 = fp64_mul(_e89, _e93, ubo);
+    fp64_ _e95 = fp64_div(_e87, _e94, ubo);
+    d_exact = _e95;
+    fp64_ _e97 = d_exact;
+    bool _e99 = fp64_lt(_e97, FP64_ZERO);
+    if (!(_e99)) {
+        fp64_ _e103 = d_exact;
+        bool _e104 = fp64_isfinite(_e103);
+        local_10 = !(_e104);
+    } else {
+        local_10 = true;
+    }
+    bool _e107 = local_10;
+    if (_e107) {
         d_exact = FP64_ZERO;
     }
-    fp64_ _e85 = d_exact;
-    fp64_ _e86 = fp64_floor(_e85, ubo);
-    float _e87 = fp64_to_float(_e86);
-    uint d0_ = static_cast<uint>(naga_f2i32(_e87));
-    fp64_ _e90 = d_exact;
-    fp64_ _e91 = fp64_sub(_e90, _e86, ubo);
+    fp64_ _e109 = d_exact;
+    fp64_ _e110 = fp64_floor(_e109, ubo);
+    float _e111 = fp64_to_float(_e110);
+    uint d0_ = static_cast<uint>(naga_f2i32(_e111));
+    fp64_ _e114 = d_exact;
+    fp64_ _e115 = fp64_sub(_e114, _e110, ubo);
     if (delay_interp == 1u) {
-        float _e94 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, d0_, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
-        float _e97 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, d0_ + 1u, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
-        fp64_ _e99 = fp64_sub(FP64_ONE, _e91, ubo);
-        fp64_ _e100 = fp64_from_float(_e94);
-        fp64_ _e101 = fp64_mul(_e99, _e100, ubo);
-        fp64_ _e102 = fp64_from_float(_e97);
-        fp64_ _e103 = fp64_mul(_e91, _e102, ubo);
-        fp64_ _e104 = fp64_add(_e101, _e103, ubo);
-        float _e105 = fp64_to_float(_e104);
-        return _e105;
+        float _e118 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, d0_, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
+        float _e121 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, d0_ + 1u, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
+        fp64_ _e123 = fp64_sub(FP64_ONE, _e115, ubo);
+        fp64_ _e124 = fp64_from_float(_e118);
+        fp64_ _e125 = fp64_mul(_e123, _e124, ubo);
+        fp64_ _e126 = fp64_from_float(_e121);
+        fp64_ _e127 = fp64_mul(_e115, _e126, ubo);
+        fp64_ _e128 = fp64_add(_e125, _e127, ubo);
+        float _e129 = fp64_to_float(_e128);
+        return _e129;
     }
     uint dm1_ = (d0_ > 0u) ? (d0_ - 1u) : 0u;
-    float _e112 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, dm1_, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
-    float _e113 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, d0_, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
-    float _e116 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, d0_ + 1u, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
-    float _e119 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, d0_ + 2u, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
-    fp64_ _e120 = fp64_sq(_e91, ubo);
-    fp64_ _e121 = fp64_mul(_e120, _e91, ubo);
-    fp64_ _e123 = fp64_mul(FP64_HALF, _e91, ubo);
-    fp64_ _e124 = fp64_sub(_e120, _e123, ubo);
-    fp64_ _e125 = fp64_mul(FP64_HALF, _e121, ubo);
-    fp64_ _e126 = fp64_sub(_e124, _e125, ubo);
-    fp64_ _e131 = fp64_mul(metal::float2(2.5, 0.0), _e120, ubo);
-    fp64_ _e132 = fp64_sub(FP64_ONE, _e131, ubo);
-    fp64_ _e136 = fp64_mul(metal::float2(1.5, 0.0), _e121, ubo);
-    fp64_ _e137 = fp64_add(_e132, _e136, ubo);
-    fp64_ _e138 = fp64_mul(FP64_HALF, _e91, ubo);
-    fp64_ _e140 = fp64_mul(FP64_TWO, _e120, ubo);
-    fp64_ _e141 = fp64_add(_e138, _e140, ubo);
-    fp64_ _e145 = fp64_mul(metal::float2(1.5, 0.0), _e121, ubo);
-    fp64_ _e146 = fp64_sub(_e141, _e145, ubo);
-    fp64_ _e147 = fp64_mul(FP64_HALF, _e121, ubo);
-    fp64_ _e148 = fp64_mul(FP64_HALF, _e120, ubo);
-    fp64_ _e149 = fp64_sub(_e147, _e148, ubo);
-    fp64_ _e150 = fp64_from_float(_e112);
-    fp64_ _e151 = fp64_mul(_e126, _e150, ubo);
-    fp64_ _e152 = fp64_from_float(_e113);
-    fp64_ _e153 = fp64_mul(_e137, _e152, ubo);
-    fp64_ _e154 = fp64_add(_e151, _e153, ubo);
-    fp64_ _e155 = fp64_from_float(_e116);
-    fp64_ _e156 = fp64_mul(_e146, _e155, ubo);
-    fp64_ _e157 = fp64_from_float(_e119);
-    fp64_ _e158 = fp64_mul(_e149, _e157, ubo);
-    fp64_ _e159 = fp64_add(_e156, _e158, ubo);
-    fp64_ _e160 = fp64_add(_e154, _e159, ubo);
-    float _e161 = fp64_to_float(_e160);
-    return _e161;
+    float _e136 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, dm1_, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
+    float _e137 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, d0_, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
+    float _e140 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, d0_ + 1u, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
+    float _e143 = read_src_tap(src_s_2, slot_2, raw_sv_1, node_2, mode_2, hist_n_nodes_2, src_n_nodes_1, src_n_modes_2, H_cap_2, src_is_roi_1, base_slot_1, stage2_1, mr_interp_1, mr_alpha_1, src_xi_roi_off_1, d0_ + 2u, row_4, B_stride_4, ubo, static_words, sim_words, _buffer_sizes);
+    fp64_ _e144 = fp64_sq(_e115, ubo);
+    fp64_ _e145 = fp64_mul(_e144, _e115, ubo);
+    fp64_ _e147 = fp64_mul(FP64_HALF, _e115, ubo);
+    fp64_ _e148 = fp64_sub(_e144, _e147, ubo);
+    fp64_ _e149 = fp64_mul(FP64_HALF, _e145, ubo);
+    fp64_ _e150 = fp64_sub(_e148, _e149, ubo);
+    fp64_ _e155 = fp64_mul(metal::float2(2.5, 0.0), _e144, ubo);
+    fp64_ _e156 = fp64_sub(FP64_ONE, _e155, ubo);
+    fp64_ _e160 = fp64_mul(metal::float2(1.5, 0.0), _e145, ubo);
+    fp64_ _e161 = fp64_add(_e156, _e160, ubo);
+    fp64_ _e162 = fp64_mul(FP64_HALF, _e115, ubo);
+    fp64_ _e164 = fp64_mul(FP64_TWO, _e144, ubo);
+    fp64_ _e165 = fp64_add(_e162, _e164, ubo);
+    fp64_ _e169 = fp64_mul(metal::float2(1.5, 0.0), _e145, ubo);
+    fp64_ _e170 = fp64_sub(_e165, _e169, ubo);
+    fp64_ _e171 = fp64_mul(FP64_HALF, _e145, ubo);
+    fp64_ _e172 = fp64_mul(FP64_HALF, _e144, ubo);
+    fp64_ _e173 = fp64_sub(_e171, _e172, ubo);
+    fp64_ _e174 = fp64_from_float(_e136);
+    fp64_ _e175 = fp64_mul(_e150, _e174, ubo);
+    fp64_ _e176 = fp64_from_float(_e137);
+    fp64_ _e177 = fp64_mul(_e161, _e176, ubo);
+    fp64_ _e178 = fp64_add(_e175, _e177, ubo);
+    fp64_ _e179 = fp64_from_float(_e140);
+    fp64_ _e180 = fp64_mul(_e170, _e179, ubo);
+    fp64_ _e181 = fp64_from_float(_e143);
+    fp64_ _e182 = fp64_mul(_e173, _e181, ubo);
+    fp64_ _e183 = fp64_add(_e180, _e182, ubo);
+    fp64_ _e184 = fp64_add(_e178, _e183, ubo);
+    float _e185 = fp64_to_float(_e184);
+    return _e185;
 }
 uint naga_mod(uint lhs, uint rhs) {
     return lhs % metal::select(rhs, 1u, rhs == 0u);
@@ -1977,6 +2001,7 @@ struct main_Input {
     float gx0_ = {};
     float gx1_ = {};
     uint nz = {};
+    float w = {};
     float v0_0_ = {};
     float v0_1_ = {};
     uint tid_4 = {};
@@ -1985,6 +2010,7 @@ struct main_Input {
     float xi = {};
     float gx = {};
     uint nz_1 = {};
+    float w_1 = {};
     float v1_ = {};
     float pre_v = {};
     bool local = {};
@@ -2103,22 +2129,27 @@ struct main_Input {
     uint _e148 = pr_desc(pi_1, 24u, ubo, static_words, _buffer_sizes);
     uint _e150 = pr_desc(pi_1, 25u, ubo, static_words, _buffer_sizes);
     uint _e152 = pr_desc(pi_1, 26u, ubo, static_words, _buffer_sizes);
-    uint _e155 = pc.u1_;
-    bool write_post_c = (_e155 & 2u) != 0u;
-    uint _e161 = sn_desc(_e108, 3u, ubo, static_words, _buffer_sizes);
-    uint _e163 = sn_desc(_e108, 4u, ubo, static_words, _buffer_sizes);
+    uint _e154 = pr_desc(pi_1, 29u, ubo, static_words, _buffer_sizes);
+    uint _e156 = pr_desc(pi_1, 30u, ubo, static_words, _buffer_sizes);
+    uint _e158 = pr_desc(pi_1, 31u, ubo, static_words, _buffer_sizes);
+    uint has_weights_ov = _e158 & 1u;
+    uint has_lengths_ov_1 = (_e158 >> 1u) & 1u;
+    uint _e167 = pc.u1_;
+    bool write_post_c = (_e167 & 2u) != 0u;
+    uint _e173 = sn_desc(_e108, 3u, ubo, static_words, _buffer_sizes);
+    uint _e175 = sn_desc(_e108, 4u, ubo, static_words, _buffer_sizes);
     if (write_post_c) {
-        uint _e166 = sn_desc(_e108, 54u, ubo, static_words, _buffer_sizes);
-        tgt_c_base = _e166;
+        uint _e178 = sn_desc(_e108, 54u, ubo, static_words, _buffer_sizes);
+        tgt_c_base = _e178;
     } else {
-        uint _e168 = sn_desc(_e108, 52u, ubo, static_words, _buffer_sizes);
-        tgt_c_base = _e168;
+        uint _e180 = sn_desc(_e108, 52u, ubo, static_words, _buffer_sizes);
+        tgt_c_base = _e180;
     }
-    uint nm_tgt = _e161 * _e163;
+    uint nm_tgt = _e173 * _e175;
     uint ch = pc.f1_;
-    uint _e175 = pc.u0_;
-    if (_e175 == 3u) {
-        uint _e179 = sn_desc(_e108, 38u, ubo, static_words, _buffer_sizes);
+    uint _e187 = pc.u0_;
+    if (_e187 == 3u) {
+        uint _e191 = sn_desc(_e108, 38u, ubo, static_words, _buffer_sizes);
         uint total_2 = nm_tgt * B_batch;
         tid_2 = gid.x;
         uint2 loop_bound_2 = uint2(4294967295u);
@@ -2127,66 +2158,66 @@ struct main_Input {
             if (metal::all(loop_bound_2 == uint2(0u))) { break; }
             loop_bound_2 -= uint2(loop_bound_2.y == 0u, 1u);
             if (!loop_init_2) {
-                uint _e223 = tid_2;
-                tid_2 = _e223 + step_g;
+                uint _e235 = tid_2;
+                tid_2 = _e235 + step_g;
             }
             loop_init_2 = false;
-            uint _e183 = tid_2;
-            if (_e183 < total_2) {
+            uint _e195 = tid_2;
+            if (_e195 < total_2) {
             } else {
                 break;
             }
             {
-                uint _e185 = tid_2;
-                uint row_7 = naga_mod(_e185, B_batch);
-                uint _e187 = tid_2;
-                uint nm_1 = naga_div(_e187, B_batch);
-                uint v_1 = naga_div(nm_1, _e163);
-                uint mt = nm_1 - (v_1 * _e163);
-                uint r_1 = static_words[_e179 + v_1];
+                uint _e197 = tid_2;
+                uint row_7 = naga_mod(_e197, B_batch);
+                uint _e199 = tid_2;
+                uint nm_1 = naga_div(_e199, B_batch);
+                uint v_1 = naga_div(nm_1, _e175);
+                uint mt = nm_1 - (v_1 * _e175);
+                uint r_1 = static_words[_e191 + v_1];
                 uint tgt_cvar = static_words[(_e144 + (ch * 8u)) + 2u];
-                uint _e206 = pc.idx2_;
-                float _e214 = sim_f32_((_e206 + (((((ch * _e110) + r_1) * _e163) + mt) * B_stride_5)) + row_7, sim_words, _buffer_sizes);
-                uint _e215 = tgt_c_base;
-                uint dst_off = (_e215 + (((tgt_cvar * nm_tgt) + nm_1) * B_stride_5)) + row_7;
-                float _e221 = sim_f32_(dst_off, sim_words, _buffer_sizes);
-                sim_store_f32_(dst_off, _e221 + _e214, sim_words, _buffer_sizes);
+                uint _e218 = pc.idx2_;
+                float _e226 = sim_f32_((_e218 + (((((ch * _e110) + r_1) * _e175) + mt) * B_stride_5)) + row_7, sim_words, _buffer_sizes);
+                uint _e227 = tgt_c_base;
+                uint dst_off = (_e227 + (((tgt_cvar * nm_tgt) + nm_1) * B_stride_5)) + row_7;
+                float _e233 = sim_f32_(dst_off, sim_words, _buffer_sizes);
+                sim_store_f32_(dst_off, _e233 + _e226, sim_words, _buffer_sizes);
             }
         }
         return;
     }
-    uint _e226 = sn_desc(_e106, 3u, ubo, static_words, _buffer_sizes);
-    uint _e228 = sn_desc(_e106, 5u, ubo, static_words, _buffer_sizes);
-    uint _e230 = sn_desc(_e106, 4u, ubo, static_words, _buffer_sizes);
-    uint _e232 = sn_desc(_e106, 7u, ubo, static_words, _buffer_sizes);
+    uint _e238 = sn_desc(_e106, 3u, ubo, static_words, _buffer_sizes);
+    uint _e240 = sn_desc(_e106, 5u, ubo, static_words, _buffer_sizes);
+    uint _e242 = sn_desc(_e106, 4u, ubo, static_words, _buffer_sizes);
+    uint _e244 = sn_desc(_e106, 7u, ubo, static_words, _buffer_sizes);
     uint base_slot_2 = pc.idx1_;
-    uint _e238 = pc.u1_;
-    uint stage2_2 = _e238 & 1u;
+    uint _e250 = pc.u1_;
+    uint stage2_2 = _e250 & 1u;
     uint mr_interp_2 = pc.u2_;
-    uint _e246 = pc.f0_;
-    float mr_alpha_2 = as_type<float>(_e246);
+    uint _e258 = pc.f0_;
+    float mr_alpha_2 = as_type<float>(_e258);
     uint src_xi_roi_off_2 = pc.u3_;
     if (stage2_2 == 0u) {
-        uint _e255 = sn_desc(_e108, 45u, ubo, static_words, _buffer_sizes);
-        tgt_state_base = _e255;
+        uint _e267 = sn_desc(_e108, 45u, ubo, static_words, _buffer_sizes);
+        tgt_state_base = _e267;
     } else {
-        uint _e257 = sn_desc(_e108, 46u, ubo, static_words, _buffer_sizes);
-        tgt_state_base = _e257;
+        uint _e269 = sn_desc(_e108, 46u, ubo, static_words, _buffer_sizes);
+        tgt_state_base = _e269;
     }
     bool write_to_roi_buf = _e119 != 0u;
-    uint _e262 = pc.u1_;
-    bool overwrite_dst = (_e262 & 4u) != 0u;
-    uint total_3 = (_e110 * _e163) * B_batch;
-    uint _e271 = pc.u0_;
-    if (_e271 == 4u) {
-        uint _e275 = sn_desc(_e106, 59u, ubo, static_words, _buffer_sizes);
-        uint src_nm = _e228 * _e230;
-        uint hm1_ = _e232 - 1u;
+    uint _e274 = pc.u1_;
+    bool overwrite_dst = (_e274 & 4u) != 0u;
+    uint total_3 = (_e110 * _e175) * B_batch;
+    uint _e283 = pc.u0_;
+    if (_e283 == 4u) {
+        uint _e287 = sn_desc(_e106, 59u, ubo, static_words, _buffer_sizes);
+        uint src_nm = _e240 * _e242;
+        uint hm1_ = _e244 - 1u;
         uint tgt_c2_base = pc.idx2_;
         uint slot0_ = static_words[(_e144 + (ch * 8u)) + 0u];
         uint slot1_ = static_words[(_e144 + (ch * 8u)) + 1u];
         uint tgt_cvar_1 = static_words[(_e144 + (ch * 8u)) + 2u];
-        float _e311 = st_f32_((_e144 + (ch * 8u)) + 4u, static_words, _buffer_sizes);
+        float _e323 = st_f32_((_e144 + (ch * 8u)) + 4u, static_words, _buffer_sizes);
         tid_3 = gid.x;
         uint2 loop_bound_3 = uint2(4294967295u);
         bool loop_init_3 = true;
@@ -2194,24 +2225,24 @@ struct main_Input {
             if (metal::all(loop_bound_3 == uint2(0u))) { break; }
             loop_bound_3 -= uint2(loop_bound_3.y == 0u, 1u);
             if (!loop_init_3) {
-                uint _e458 = tid_3;
-                tid_3 = _e458 + step_g;
+                uint _e481 = tid_3;
+                tid_3 = _e481 + step_g;
             }
             loop_init_3 = false;
-            uint _e314 = tid_3;
-            if (_e314 < total_3) {
+            uint _e326 = tid_3;
+            if (_e326 < total_3) {
             } else {
                 break;
             }
             {
-                uint _e316 = tid_3;
-                uint row_8 = naga_mod(_e316, B_batch);
-                uint _e318 = tid_3;
-                uint rem_2 = naga_div(_e318, B_batch);
-                uint mt_1 = naga_mod(rem_2, _e163);
-                uint csr_row = naga_div(rem_2, _e163);
-                float _e323 = sim_f32_(_e148 + row_8, sim_words, _buffer_sizes);
-                float proj_scale = _e323 * _e311;
+                uint _e328 = tid_3;
+                uint row_8 = naga_mod(_e328, B_batch);
+                uint _e330 = tid_3;
+                uint rem_2 = naga_div(_e330, B_batch);
+                uint mt_1 = naga_mod(rem_2, _e175);
+                uint csr_row = naga_div(rem_2, _e175);
+                float _e335 = sim_f32_(_e148 + row_8, sim_words, _buffer_sizes);
+                float proj_scale = _e335 * _e323;
                 uint e_beg = static_words[_e132 + csr_row];
                 uint e_end = static_words[(_e132 + csr_row) + 1u];
                 acc_out0_ = 0.0;
@@ -2223,19 +2254,19 @@ struct main_Input {
                     if (metal::all(loop_bound_4 == uint2(0u))) { break; }
                     loop_bound_4 -= uint2(loop_bound_4.y == 0u, 1u);
                     if (!loop_init_4) {
-                        uint _e438 = ms;
-                        ms = _e438 + 1u;
+                        uint _e461 = ms;
+                        ms = _e461 + 1u;
                     }
                     loop_init_4 = false;
-                    uint _e341 = ms;
-                    if (_e341 < _e230) {
+                    uint _e353 = ms;
+                    if (_e353 < _e242) {
                     } else {
                         break;
                     }
                     {
-                        uint _e343 = ms;
-                        float _e347 = st_f32_((_e142 + (_e343 * _e163)) + mt_1, static_words, _buffer_sizes);
-                        if (_e347 == 0.0) {
+                        uint _e355 = ms;
+                        float _e359 = st_f32_((_e142 + (_e355 * _e175)) + mt_1, static_words, _buffer_sizes);
+                        if (_e359 == 0.0) {
                             continue;
                         }
                         gx0_ = 0.0;
@@ -2247,75 +2278,85 @@ struct main_Input {
                             if (metal::all(loop_bound_5 == uint2(0u))) { break; }
                             loop_bound_5 -= uint2(loop_bound_5.y == 0u, 1u);
                             if (!loop_init_5) {
-                                uint _e424 = nz;
-                                nz = _e424 + 1u;
+                                uint _e447 = nz;
+                                nz = _e447 + 1u;
                             }
                             loop_init_5 = false;
-                            uint _e355 = nz;
-                            if (_e355 < e_end) {
+                            uint _e367 = nz;
+                            if (_e367 < e_end) {
                             } else {
                                 break;
                             }
                             {
-                                uint _e358 = nz;
-                                uint col = static_words[_e134 + _e358];
-                                uint _e362 = nz;
-                                float _e364 = st_f32_(_e136 + _e362, static_words, _buffer_sizes);
-                                uint _e366 = nz;
-                                uint idelay_2 = static_words[_e138 + _e366];
+                                uint _e370 = nz;
+                                uint col = static_words[_e134 + _e370];
+                                w = float {};
+                                if (has_weights_ov != 0u) {
+                                    uint _e378 = nz;
+                                    float _e382 = sim_f32_((_e154 + (_e378 * B_stride_5)) + row_8, sim_words, _buffer_sizes);
+                                    w = _e382;
+                                } else {
+                                    uint _e383 = nz;
+                                    float _e385 = st_f32_(_e136 + _e383, static_words, _buffer_sizes);
+                                    w = _e385;
+                                }
+                                uint _e387 = nz;
+                                uint idelay_2 = static_words[_e138 + _e387];
                                 uint rs0_ = (base_slot_2 - idelay_2) & hm1_;
                                 uint rs1_ = (rs0_ + 1u) & hm1_;
-                                uint _e376 = ms;
-                                uint col_off = (((col * _e230) + _e376) * B_stride_5) + row_8;
-                                uint b0_ = _e275 + (((slot0_ * _e232) * src_nm) * B_stride_5);
-                                float _e388 = sim_f32_((b0_ + ((rs0_ * src_nm) * B_stride_5)) + col_off, sim_words, _buffer_sizes);
-                                v0_0_ = _e388;
-                                float _e394 = sim_f32_((b0_ + ((rs1_ * src_nm) * B_stride_5)) + col_off, sim_words, _buffer_sizes);
-                                v0_1_ = _e394;
+                                uint _e397 = ms;
+                                uint col_off = (((col * _e242) + _e397) * B_stride_5) + row_8;
+                                uint b0_ = _e287 + (((slot0_ * _e244) * src_nm) * B_stride_5);
+                                float _e409 = sim_f32_((b0_ + ((rs0_ * src_nm) * B_stride_5)) + col_off, sim_words, _buffer_sizes);
+                                v0_0_ = _e409;
+                                float _e415 = sim_f32_((b0_ + ((rs1_ * src_nm) * B_stride_5)) + col_off, sim_words, _buffer_sizes);
+                                v0_1_ = _e415;
                                 if (slot1_ != 4294967295u) {
-                                    uint b1_ = _e275 + (((slot1_ * _e232) * src_nm) * B_stride_5);
-                                    float _e402 = v0_0_;
-                                    float _e407 = sim_f32_((b1_ + ((rs0_ * src_nm) * B_stride_5)) + col_off, sim_words, _buffer_sizes);
-                                    v0_0_ = _e402 + _e407;
-                                    float _e409 = v0_1_;
-                                    float _e414 = sim_f32_((b1_ + ((rs1_ * src_nm) * B_stride_5)) + col_off, sim_words, _buffer_sizes);
-                                    v0_1_ = _e409 + _e414;
+                                    uint b1_ = _e287 + (((slot1_ * _e244) * src_nm) * B_stride_5);
+                                    float _e423 = v0_0_;
+                                    float _e428 = sim_f32_((b1_ + ((rs0_ * src_nm) * B_stride_5)) + col_off, sim_words, _buffer_sizes);
+                                    v0_0_ = _e423 + _e428;
+                                    float _e430 = v0_1_;
+                                    float _e435 = sim_f32_((b1_ + ((rs1_ * src_nm) * B_stride_5)) + col_off, sim_words, _buffer_sizes);
+                                    v0_1_ = _e430 + _e435;
                                 }
-                                float _e416 = gx0_;
-                                float _e417 = v0_0_;
-                                gx0_ = _e416 + (_e364 * _e417);
-                                float _e420 = gx1_;
-                                float _e421 = v0_1_;
-                                gx1_ = _e420 + (_e364 * _e421);
+                                float _e437 = gx0_;
+                                float _e438 = w;
+                                float _e439 = v0_0_;
+                                gx0_ = _e437 + (_e438 * _e439);
+                                float _e442 = gx1_;
+                                float _e443 = w;
+                                float _e444 = v0_1_;
+                                gx1_ = _e442 + (_e443 * _e444);
                             }
                         }
-                        float _e427 = gx0_;
-                        float _e428 = eval_cfun_post(cfun_id_2, _e427, _e146, row_8, B_stride_5, ubo, sim_words, _buffer_sizes);
-                        float _e429 = gx1_;
-                        float _e430 = eval_cfun_post(cfun_id_2, _e429, _e146, row_8, B_stride_5, ubo, sim_words, _buffer_sizes);
-                        float ms_sc = _e347 * proj_scale;
-                        float _e432 = acc_out0_;
-                        acc_out0_ = _e432 + (ms_sc * _e428);
-                        float _e435 = acc_out1_;
-                        acc_out1_ = _e435 + (ms_sc * _e430);
+                        float _e450 = gx0_;
+                        float _e451 = eval_cfun_post(cfun_id_2, _e450, _e146, row_8, B_stride_5, ubo, sim_words, _buffer_sizes);
+                        float _e452 = gx1_;
+                        float _e453 = eval_cfun_post(cfun_id_2, _e452, _e146, row_8, B_stride_5, ubo, sim_words, _buffer_sizes);
+                        float ms_sc = _e359 * proj_scale;
+                        float _e455 = acc_out0_;
+                        acc_out0_ = _e455 + (ms_sc * _e451);
+                        float _e458 = acc_out1_;
+                        acc_out1_ = _e458 + (ms_sc * _e453);
                     }
                 }
-                uint el_off = ((((tgt_cvar_1 * nm_tgt) + (csr_row * _e163)) + mt_1) * B_stride_5) + row_8;
-                uint _e447 = tgt_c_base;
-                uint dst0_ = _e447 + el_off;
+                uint el_off = ((((tgt_cvar_1 * nm_tgt) + (csr_row * _e175)) + mt_1) * B_stride_5) + row_8;
+                uint _e470 = tgt_c_base;
+                uint dst0_ = _e470 + el_off;
                 uint dst1_ = tgt_c2_base + el_off;
                 if (overwrite_dst) {
-                    float _e450 = acc_out0_;
-                    sim_store_f32_(dst0_, _e450, sim_words, _buffer_sizes);
-                    float _e451 = acc_out1_;
-                    sim_store_f32_(dst1_, _e451, sim_words, _buffer_sizes);
+                    float _e473 = acc_out0_;
+                    sim_store_f32_(dst0_, _e473, sim_words, _buffer_sizes);
+                    float _e474 = acc_out1_;
+                    sim_store_f32_(dst1_, _e474, sim_words, _buffer_sizes);
                 } else {
-                    float _e452 = sim_f32_(dst0_, sim_words, _buffer_sizes);
-                    float _e453 = acc_out0_;
-                    sim_store_f32_(dst0_, _e452 + _e453, sim_words, _buffer_sizes);
-                    float _e455 = sim_f32_(dst1_, sim_words, _buffer_sizes);
-                    float _e456 = acc_out1_;
-                    sim_store_f32_(dst1_, _e455 + _e456, sim_words, _buffer_sizes);
+                    float _e475 = sim_f32_(dst0_, sim_words, _buffer_sizes);
+                    float _e476 = acc_out0_;
+                    sim_store_f32_(dst0_, _e475 + _e476, sim_words, _buffer_sizes);
+                    float _e478 = sim_f32_(dst1_, sim_words, _buffer_sizes);
+                    float _e479 = acc_out1_;
+                    sim_store_f32_(dst1_, _e478 + _e479, sim_words, _buffer_sizes);
                 }
             }
         }
@@ -2328,31 +2369,31 @@ struct main_Input {
         if (metal::all(loop_bound_6 == uint2(0u))) { break; }
         loop_bound_6 -= uint2(loop_bound_6.y == 0u, 1u);
         if (!loop_init_6) {
-            uint _e655 = tid_4;
-            tid_4 = _e655 + step_g;
+            uint _e688 = tid_4;
+            tid_4 = _e688 + step_g;
         }
         loop_init_6 = false;
-        uint _e462 = tid_4;
-        if (_e462 < total_3) {
+        uint _e485 = tid_4;
+        if (_e485 < total_3) {
         } else {
             break;
         }
         {
-            uint _e464 = tid_4;
-            uint row_9 = naga_mod(_e464, B_batch);
-            uint _e466 = tid_4;
-            uint rem_3 = naga_div(_e466, B_batch);
-            uint mt_2 = naga_mod(rem_3, _e163);
-            uint csr_row_1 = naga_div(rem_3, _e163);
+            uint _e487 = tid_4;
+            uint row_9 = naga_mod(_e487, B_batch);
+            uint _e489 = tid_4;
+            uint rem_3 = naga_div(_e489, B_batch);
+            uint mt_2 = naga_mod(rem_3, _e175);
+            uint csr_row_1 = naga_div(rem_3, _e175);
             uint slot0_1 = static_words[(_e144 + (ch * 8u)) + 0u];
             uint slot1_1 = static_words[(_e144 + (ch * 8u)) + 1u];
             uint tgt_cvar_2 = static_words[(_e144 + (ch * 8u)) + 2u];
             uint tgt_scvar = static_words[(_e144 + (ch * 8u)) + 3u];
-            float _e507 = st_f32_((_e144 + (ch * 8u)) + 4u, static_words, _buffer_sizes);
+            float _e530 = st_f32_((_e144 + (ch * 8u)) + 4u, static_words, _buffer_sizes);
             uint raw_sv0_ = static_words[(_e144 + (ch * 8u)) + 5u];
             uint raw_sv1_ = static_words[(_e144 + (ch * 8u)) + 6u];
-            float _e525 = sim_f32_(_e148 + row_9, sim_words, _buffer_sizes);
-            float proj_scale_1 = _e525 * _e507;
+            float _e548 = sim_f32_(_e148 + row_9, sim_words, _buffer_sizes);
+            float proj_scale_1 = _e548 * _e530;
             uint e_beg_1 = static_words[_e132 + csr_row_1];
             uint e_end_1 = static_words[(_e132 + csr_row_1) + 1u];
             acc_out = 0.0;
@@ -2363,34 +2404,34 @@ struct main_Input {
                 if (metal::all(loop_bound_7 == uint2(0u))) { break; }
                 loop_bound_7 -= uint2(loop_bound_7.y == 0u, 1u);
                 if (!loop_init_7) {
-                    uint _e631 = ms_1;
-                    ms_1 = _e631 + 1u;
+                    uint _e664 = ms_1;
+                    ms_1 = _e664 + 1u;
                 }
                 loop_init_7 = false;
-                uint _e541 = ms_1;
-                if (_e541 < _e230) {
+                uint _e564 = ms_1;
+                if (_e564 < _e242) {
                 } else {
                     break;
                 }
                 {
-                    uint _e543 = ms_1;
-                    float _e547 = st_f32_((_e142 + (_e543 * _e163)) + mt_2, static_words, _buffer_sizes);
-                    if (_e547 == 0.0) {
+                    uint _e566 = ms_1;
+                    float _e570 = st_f32_((_e142 + (_e566 * _e175)) + mt_2, static_words, _buffer_sizes);
+                    if (_e570 == 0.0) {
                         continue;
                     }
                     xi = 0.0;
                     if (_e117 != 0u) {
-                        uint _e555 = ms_1;
-                        uint _e556 = ms_1;
-                        uint xi_m = (_e556 < _e163) ? _e555 : 0u;
+                        uint _e578 = ms_1;
+                        uint _e579 = ms_1;
+                        uint xi_m = (_e579 < _e175) ? _e578 : 0u;
                         if (_e123 != 0u) {
-                            uint _e563 = pc.idx3_;
-                            float _e569 = sim_f32_((_e563 + (((csr_row_1 * _e163) + xi_m) * B_stride_5)) + row_9, sim_words, _buffer_sizes);
-                            xi = _e569;
+                            uint _e586 = pc.idx3_;
+                            float _e592 = sim_f32_((_e586 + (((csr_row_1 * _e175) + xi_m) * B_stride_5)) + row_9, sim_words, _buffer_sizes);
+                            xi = _e592;
                         } else {
-                            uint _e570 = tgt_state_base;
-                            float _e578 = sim_f32_((_e570 + ((((tgt_scvar * nm_tgt) + (csr_row_1 * _e163)) + xi_m) * B_stride_5)) + row_9, sim_words, _buffer_sizes);
-                            xi = _e578;
+                            uint _e593 = tgt_state_base;
+                            float _e601 = sim_f32_((_e593 + ((((tgt_scvar * nm_tgt) + (csr_row_1 * _e175)) + xi_m) * B_stride_5)) + row_9, sim_words, _buffer_sizes);
+                            xi = _e601;
                         }
                     }
                     gx = 0.0;
@@ -2401,29 +2442,37 @@ struct main_Input {
                         if (metal::all(loop_bound_8 == uint2(0u))) { break; }
                         loop_bound_8 -= uint2(loop_bound_8.y == 0u, 1u);
                         if (!loop_init_8) {
-                            uint _e622 = nz_1;
-                            nz_1 = _e622 + 1u;
+                            uint _e655 = nz_1;
+                            nz_1 = _e655 + 1u;
                         }
                         loop_init_8 = false;
-                        uint _e582 = nz_1;
-                        if (_e582 < e_end_1) {
+                        uint _e605 = nz_1;
+                        if (_e605 < e_end_1) {
                         } else {
                             break;
                         }
                         {
-                            uint _e585 = nz_1;
-                            uint col_1 = static_words[_e134 + _e585];
-                            uint _e589 = nz_1;
-                            float _e591 = st_f32_(_e136 + _e589, static_words, _buffer_sizes);
-                            uint _e592 = ms_1;
-                            uint _e593 = nz_1;
-                            float _e594 = read_ring_interp(_e106, slot0_1, raw_sv0_, col_1, _e592, _e228, _e226, _e230, _e232, _e121, base_slot_2, stage2_2, mr_interp_2, mr_alpha_2, src_xi_roi_off_2, _e115, _e127, cv_const_1, _e138, _e152, _e140, _e150, _e593, row_9, B_stride_5, ubo, static_words, sim_words, _buffer_sizes);
+                            uint _e608 = nz_1;
+                            uint col_1 = static_words[_e134 + _e608];
+                            w_1 = float {};
+                            if (has_weights_ov != 0u) {
+                                uint _e616 = nz_1;
+                                float _e620 = sim_f32_((_e154 + (_e616 * B_stride_5)) + row_9, sim_words, _buffer_sizes);
+                                w_1 = _e620;
+                            } else {
+                                uint _e621 = nz_1;
+                                float _e623 = st_f32_(_e136 + _e621, static_words, _buffer_sizes);
+                                w_1 = _e623;
+                            }
+                            uint _e624 = ms_1;
+                            uint _e625 = nz_1;
+                            float _e626 = read_ring_interp(_e106, slot0_1, raw_sv0_, col_1, _e624, _e240, _e238, _e242, _e244, _e121, base_slot_2, stage2_2, mr_interp_2, mr_alpha_2, src_xi_roi_off_2, _e115, _e127, has_lengths_ov_1, cv_const_1, _e138, _e152, _e140, _e156, _e150, _e625, row_9, B_stride_5, ubo, static_words, sim_words, _buffer_sizes);
                             v1_ = 0.0;
                             if (slot1_1 != 4294967295u) {
-                                uint _e599 = ms_1;
-                                uint _e600 = nz_1;
-                                float _e601 = read_ring_interp(_e106, slot1_1, raw_sv1_, col_1, _e599, _e228, _e226, _e230, _e232, _e121, base_slot_2, stage2_2, mr_interp_2, mr_alpha_2, src_xi_roi_off_2, _e115, _e127, cv_const_1, _e138, _e152, _e140, _e150, _e600, row_9, B_stride_5, ubo, static_words, sim_words, _buffer_sizes);
-                                v1_ = _e601;
+                                uint _e631 = ms_1;
+                                uint _e632 = nz_1;
+                                float _e633 = read_ring_interp(_e106, slot1_1, raw_sv1_, col_1, _e631, _e240, _e238, _e242, _e244, _e121, base_slot_2, stage2_2, mr_interp_2, mr_alpha_2, src_xi_roi_off_2, _e115, _e127, has_lengths_ov_1, cv_const_1, _e138, _e152, _e140, _e156, _e150, _e632, row_9, B_stride_5, ubo, static_words, sim_words, _buffer_sizes);
+                                v1_ = _e633;
                             }
                             pre_v = float {};
                             if (!((_e117 != 0u))) {
@@ -2431,40 +2480,41 @@ struct main_Input {
                             } else {
                                 local = true;
                             }
-                            bool _e612 = local;
-                            if (_e612) {
-                                float _e613 = v1_;
-                                float _e614 = xi;
-                                float _e615 = eval_cfun_pre(cfun_id_2, _e594, _e613, _e614, _e146, row_9, B_stride_5, ubo, sim_words, _buffer_sizes);
-                                pre_v = _e615;
+                            bool _e644 = local;
+                            if (_e644) {
+                                float _e645 = v1_;
+                                float _e646 = xi;
+                                float _e647 = eval_cfun_pre(cfun_id_2, _e626, _e645, _e646, _e146, row_9, B_stride_5, ubo, sim_words, _buffer_sizes);
+                                pre_v = _e647;
                             } else {
-                                float _e616 = v1_;
-                                pre_v = _e594 + _e616;
+                                float _e648 = v1_;
+                                pre_v = _e626 + _e648;
                             }
-                            float _e618 = gx;
-                            float _e619 = pre_v;
-                            gx = _e618 + (_e591 * _e619);
+                            float _e650 = gx;
+                            float _e651 = w_1;
+                            float _e652 = pre_v;
+                            gx = _e650 + (_e651 * _e652);
                         }
                     }
-                    float _e625 = gx;
-                    float _e626 = eval_cfun_post(cfun_id_2, _e625, _e146, row_9, B_stride_5, ubo, sim_words, _buffer_sizes);
-                    float _e627 = acc_out;
-                    acc_out = _e627 + ((_e547 * proj_scale_1) * _e626);
+                    float _e658 = gx;
+                    float _e659 = eval_cfun_post(cfun_id_2, _e658, _e146, row_9, B_stride_5, ubo, sim_words, _buffer_sizes);
+                    float _e660 = acc_out;
+                    acc_out = _e660 + ((_e570 * proj_scale_1) * _e659);
                 }
             }
             float contrib = acc_out;
             if (write_to_roi_buf) {
-                uint _e637 = pc.idx2_;
-                uint roff = (_e637 + (((((ch * _e110) + csr_row_1) * _e163) + mt_2) * B_stride_5)) + row_9;
+                uint _e670 = pc.idx2_;
+                uint roff = (_e670 + (((((ch * _e110) + csr_row_1) * _e175) + mt_2) * B_stride_5)) + row_9;
                 sim_store_f32_(roff, contrib, sim_words, _buffer_sizes);
             } else {
-                uint _e645 = tgt_c_base;
-                uint dst_off_1 = (_e645 + ((((tgt_cvar_2 * nm_tgt) + (csr_row_1 * _e163)) + mt_2) * B_stride_5)) + row_9;
+                uint _e678 = tgt_c_base;
+                uint dst_off_1 = (_e678 + ((((tgt_cvar_2 * nm_tgt) + (csr_row_1 * _e175)) + mt_2) * B_stride_5)) + row_9;
                 if (overwrite_dst) {
                     sim_store_f32_(dst_off_1, contrib, sim_words, _buffer_sizes);
                 } else {
-                    float _e653 = sim_f32_(dst_off_1, sim_words, _buffer_sizes);
-                    sim_store_f32_(dst_off_1, _e653 + contrib, sim_words, _buffer_sizes);
+                    float _e686 = sim_f32_(dst_off_1, sim_words, _buffer_sizes);
+                    sim_store_f32_(dst_off_1, _e686 + contrib, sim_words, _buffer_sizes);
                 }
             }
         }

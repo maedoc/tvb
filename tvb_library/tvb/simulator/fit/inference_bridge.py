@@ -20,15 +20,29 @@ from .priors import BasePrior, GaussianPrior
 
 def _extract_1d_marginals(prior: Any) -> List[Any]:
     """Flatten a ``tvb.inference`` prior (scalar or ``ProductPrior``) into 1D marginals."""
-    from tvb.inference.priors import _PriorBase, _prior_1d_from_spec_dict
+    from tvb.inference.priors import MultivariateNormal, _PriorBase, _prior_1d_from_spec_dict
 
     if not isinstance(prior, _PriorBase):
         raise TypeError(
             f"Expected a tvb.inference prior instance, got {type(prior).__name__}."
         )
+    if isinstance(prior, MultivariateNormal):
+        raise ValueError(
+            "Correlated MultivariateNormal priors cannot be split into independent 1D marginals; "
+            "use MultivariateGaussianPrior or latent_connectome_loss_and_grad() instead."
+        )
     if prior.dim == 1 and not hasattr(prior, "marginals"):
         return [prior]
-    return [_prior_1d_from_spec_dict(sd) for sd in prior._to_spec_dicts()]
+    out = []
+    for sd in prior._to_spec_dicts():
+        if sd.get("kind") == "MultivariateNormal":
+            raise ValueError(
+                "ProductPrior contains a correlated MultivariateNormal block that cannot be "
+                "split into independent 1D marginals; use MultivariateGaussianPrior or "
+                "latent_connectome_loss_and_grad() for the MVN block."
+            )
+        out.append(_prior_1d_from_spec_dict(sd))
+    return out
 
 
 def _invert_prior_transform_1d(tkind: str, phys: np.ndarray) -> np.ndarray:
@@ -90,6 +104,8 @@ class InferencePrior(BasePrior):
         self._cpp_spec_key = None
 
     def _get_active_cpp_spec(self):
+        if not getattr(self.marginal, "_supports_cpp_prior", True):
+            return None
         from tvb.inference.priors import _get_cpp_infer
 
         cpp_inf = _get_cpp_infer()
@@ -202,8 +218,11 @@ def coerce_fit_priors(priors: Sequence[Any]) -> List[BasePrior]:
         if isinstance(pr, BasePrior):
             out.append(pr)
             continue
-        from tvb.inference.priors import Normal, _PriorBase
+        from tvb.inference.priors import MultivariateNormal, Normal, _PriorBase
 
+        if isinstance(pr, MultivariateNormal):
+            out.append(MultivariateGaussianPrior(param=str(pr.names[0]), prior=pr))
+            continue
         if isinstance(pr, _PriorBase):
             for m in _extract_1d_marginals(pr):
                 pname = str(m.names[0])
@@ -358,3 +377,93 @@ def fit_params_from_prior(
             fit_priors.append(InferencePrior(param=pname, marginal=m, weight=w))
 
     return fit_params, fit_priors
+
+
+@dataclass
+class MultivariateGaussianPrior(BasePrior):
+    """Exact negative log-density and gradient for a ``MultivariateNormal`` prior
+    (e.g. a CrossCoder cohort latent connectome prior ``p(z) = N(mu_z, Sigma_z)``).
+    """
+
+    param: str
+    prior: Any
+    weight: float = 1.0
+
+    def __post_init__(self):
+        from tvb.inference.priors import MultivariateNormal
+
+        if not isinstance(self.prior, MultivariateNormal):
+            raise TypeError(
+                f"Expected MultivariateNormal prior, got {type(self.prior).__name__}."
+            )
+        if not np.isfinite(self.weight) or float(self.weight) < 0.0:
+            raise ValueError(f"weight must be finite >= 0, got {self.weight!r}")
+
+    def nll_and_grad(
+        self, theta_slice: np.ndarray, extra_aux: Optional[np.ndarray] = None
+    ) -> Tuple[float, np.ndarray, Optional[np.ndarray]]:
+        th = np.asarray(theta_slice, dtype=np.float64)
+        flat = th.ravel()
+        if flat.size != self.prior.dim:
+            raise ValueError(
+                f"Expected theta_slice length {self.prior.dim}, got {flat.size}."
+            )
+        w = float(self.weight)
+        lp = float(self.prior.log_prob(flat)[0])
+        glp = np.asarray(self.prior.grad_log_prob(flat), dtype=np.float64).reshape(th.shape)
+        if not (math.isfinite(lp) and np.all(np.isfinite(glp))):
+            return float("inf"), np.zeros_like(th, dtype=np.float64), None
+        return float(-w * lp), (-w * glp), None
+
+
+def latent_connectome_loss_and_grad(
+    latent_connectome: Any,
+    parc: Union[str, int],
+    z: np.ndarray,
+    weights_loss_and_grad: Any,
+    *,
+    prior_weight: float = 1.0,
+    clip_positive: Optional[bool] = None,
+) -> Tuple[float, np.ndarray]:
+    """Evaluate ``L(decode_weights(z)) - prior_weight * log p(z)`` and exact ``dL/dz``.
+
+    Bridges :class:`~tvb.inference.crosscoder.LatentConnectome` with
+    differentiable ``tvb.simulator.fit`` objectives via exact linear VJP pullback.
+    """
+    z_arr = np.asarray(z, dtype=np.float64).reshape(latent_connectome.nlat)
+    w_mat = latent_connectome.decode_weights(z_arr, parc, clip_positive=clip_positive)
+    data_loss, grad_w = weights_loss_and_grad(w_mat)
+    grad_z = np.asarray(
+        latent_connectome.vjp_weights(z_arr, grad_w, parc, clip_positive=clip_positive),
+        dtype=np.float64,
+    )
+    total = float(data_loss)
+    if prior_weight > 0.0:
+        pr = latent_connectome.prior()
+        total -= float(prior_weight) * float(pr.log_prob(z_arr)[0])
+        grad_z = grad_z - float(prior_weight) * np.asarray(
+            pr.grad_log_prob(z_arr), dtype=np.float64
+        )
+    return total, grad_z
+
+
+def basis_param_loss_and_grad(
+    basis: Any,
+    coeffs: np.ndarray,
+    regional_loss_and_grad: Any,
+    *,
+    prior: Optional[Any] = None,
+    prior_weight: float = 1.0,
+) -> Tuple[float, np.ndarray]:
+    """Evaluate ``L(basis.expand(coeffs))`` + optional prior and exact ``dL/d(coeffs)``."""
+    c_arr = np.asarray(coeffs, dtype=np.float64).reshape(-1)
+    regional = basis.expand(c_arr)
+    data_loss, grad_reg = regional_loss_and_grad(regional)
+    grad_c = np.asarray(basis.vjp(c_arr, grad_reg), dtype=np.float64)
+    total = float(data_loss)
+    if prior is not None and prior_weight > 0.0:
+        total -= float(prior_weight) * float(prior.log_prob(c_arr)[0])
+        grad_c = grad_c - float(prior_weight) * np.asarray(
+            prior.grad_log_prob(c_arr), dtype=np.float64
+        )
+    return total, grad_c

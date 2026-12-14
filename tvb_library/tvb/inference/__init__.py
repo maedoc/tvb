@@ -37,6 +37,10 @@ from tvb.datatypes.inference import (
     PosteriorResult,
     SimulationBank,
 )
+from tvb.inference.basis import (
+    LinearParameterBasis,
+    leave_one_out_alignment,
+)
 from tvb.inference.calibration import (
     active_subspace,
     calibration_plot,
@@ -49,6 +53,16 @@ from tvb.inference.calibration import (
     sbc_ranks,
     shrinkage_zscore,
 )
+from tvb.inference.cap import (
+    CohortAmortizedEC,
+    GainInverseProjection,
+    PersonalizedECResult,
+    build_cohort_connectivity_overrides,
+    homotopic_fc_features,
+    make_union_connectivity,
+    ptp_features,
+    simulate_cohort_bank,
+)
 from tvb.inference.cde import (
     AttnMAFEstimator,
     ConditionalDensityEstimator,
@@ -56,6 +70,14 @@ from tvb.inference.cde import (
     MDNEstimator,
     NSFEstimator,
     estimator_from_bytes,
+)
+from tvb.inference.crosscoder import (
+    CrossCoder,
+    LatentConnectome,
+    TrainedArch,
+    mat_to_triu,
+    sweep_crosscoder,
+    triu_to_mat,
 )
 from tvb.inference.features_pipeline import (
     FeaturePipeline,
@@ -85,11 +107,17 @@ from tvb.inference.npe import (
 from tvb.inference.priors import (
     BoxUniform,
     Gamma,
+    GaussianMixture,
+    HalfNormal,
     LogNormal,
+    MultivariateNormal,
     Normal,
     ProductPrior,
     TruncatedNormal,
     prior_from_dict,
+)
+from tvb.inference.surrogate import (
+    LatentSurrogate,
 )
 
 __all__ = [
@@ -101,11 +129,32 @@ __all__ = [
     # Priors
     "BoxUniform",
     "Gamma",
+    "GaussianMixture",
+    "HalfNormal",
     "LogNormal",
+    "MultivariateNormal",
     "Normal",
     "TruncatedNormal",
     "ProductPrior",
     "prior_from_dict",
+    # CrossCoder, spatial basis, CAP / CAPEC & compiled surrogate
+    "CrossCoder",
+    "LatentConnectome",
+    "TrainedArch",
+    "mat_to_triu",
+    "triu_to_mat",
+    "sweep_crosscoder",
+    "LinearParameterBasis",
+    "leave_one_out_alignment",
+    "LatentSurrogate",
+    "GainInverseProjection",
+    "ptp_features",
+    "homotopic_fc_features",
+    "make_union_connectivity",
+    "build_cohort_connectivity_overrides",
+    "simulate_cohort_bank",
+    "PersonalizedECResult",
+    "CohortAmortizedEC",
     # Feature pipeline & Monte Carlo compilation
     "FeaturePipeline",
     "available_inference_params",

@@ -416,7 +416,9 @@ class NPE:
 
         return cpp.infer.EstimatorParams(**ep_kwargs)
 
-    def _build_numpy_cde(self, pdim: int, fdim: int, sl: int, td: int) -> Any:
+    def _build_cde(
+        self, pdim: int, fdim: int, sl: int, td: int, *, cde_backend: str = "numpy"
+    ) -> Any:
         kw = dict(self.estimator_kwargs)
         kw.pop("backend", None)
         kw.pop("seq_len", None)
@@ -429,11 +431,14 @@ class NPE:
                 sl,
                 td,
                 attn_bias=self._attn_bias,
-                backend="numpy",
+                backend=cde_backend,
                 **kw,
             )
         cls = _ESTIMATOR_CLASSES[self.estimator_kind.upper()]
-        return cls(pdim, fdim, backend="numpy", **kw)
+        return cls(pdim, fdim, backend=cde_backend, **kw)
+
+    def _build_numpy_cde(self, pdim: int, fdim: int, sl: int, td: int) -> Any:
+        return self._build_cde(pdim, fdim, sl, td, cde_backend="numpy")
 
     def _check_attn_bias_supported(self, attn_bias: Optional[np.ndarray]) -> None:
         if attn_bias is not None and self.estimator_kind != "AttnMAF":
@@ -490,13 +495,21 @@ class NPE:
 
         cfg = _parse_train_kwargs(config=config, verbose=self.verbose, **train_kwargs)
 
+        use_cpp_post = False
         if self.backend == "cpp":
             cpp = _get_cpp()
             if cpp is None:
                 raise RuntimeError("C++ backend requested, but _cpp extension is unavailable.")
-            cpp_prior = prior.to_cpp() if hasattr(prior, "to_cpp") else prior
-            if hasattr(prior, "to_cpp") is False and not isinstance(prior, cpp.infer.ProductPrior):
+            if isinstance(prior, cpp.infer.ProductPrior):
+                use_cpp_post = True
+            elif hasattr(prior, "to_cpp") and getattr(prior, "_supports_cpp_prior", True):
+                use_cpp_post = True
+            elif not hasattr(prior, "to_unconstrained"):
                 raise TypeError("Prior must implement .to_cpp() or be an _cpp.infer.ProductPrior.")
+
+        if use_cpp_post:
+            cpp = _get_cpp()
+            cpp_prior = prior.to_cpp() if hasattr(prior, "to_cpp") else prior
             kind_enum = {
                 "MDN": cpp.cde.CdeKind.MDN,
                 "MAF": cpp.cde.CdeKind.MAF,
@@ -532,7 +545,9 @@ class NPE:
             self._is_trained = True
             return self
 
-        # Pure-NumPy path
+        # Python-prior path: uses fast C++ CDE estimators when self.backend == "cpp",
+        # or pure-NumPy CDE estimators when self.backend == "numpy".
+        est_backend = "cpp" if self.backend == "cpp" else "numpy"
         u = np.asarray(prior.to_unconstrained(th), dtype=np.float64)
         self._u_std = Standardizer(u, axis=0)
         u_norm = self._u_std.standardize(u)
@@ -547,7 +562,9 @@ class NPE:
         self._loss_histories = []
         self._val_loss_histories = []
         for m in range(self.ensemble_size):
-            est = self._build_numpy_cde(self._param_dim, self._feature_dim, sl, td)
+            est = self._build_cde(
+                self._param_dim, self._feature_dim, sl, td, cde_backend=est_backend
+            )
             m_cfg = dict(cfg)
             m_cfg["seed"] = base_seed + m * 1009
             est.fit(u_norm, x_norm, attn_bias=self._attn_bias, **m_cfg)
@@ -864,8 +881,14 @@ class NPE:
         if self.backend == "cpp" and self._cpp_post is not None:
             return bytes(self._cpp_post.to_bytes())
 
+        est_backend = (
+            getattr(self._estimators[0], "backend", self.backend)
+            if self._estimators
+            else self.backend
+        )
         meta = {
             "estimator_kind": self.estimator_kind,
+            "est_backend": str(est_backend),
             "ensemble_size": int(self.ensemble_size),
             "param_dim": int(self._param_dim),
             "feature_dim": int(self._feature_dim),
@@ -900,16 +923,24 @@ class NPE:
             raise ValueError(f"Unsupported backend {backend!r}.")
 
         if raw.startswith(_NP_NPE_MAGIC):
-            if b_req == "cpp":
-                raise ValueError("TVBN_NP1 blob was saved with backend='numpy' and cannot load as backend='cpp'.")
             buf = io.BytesIO(raw[len(_NP_NPE_MAGIC) :])
             with np.load(buf, allow_pickle=False) as zf:
                 meta = json.loads(bytes(zf["meta_json"].tobytes()).decode("utf-8"))
+                saved_est_backend = str(meta.get("est_backend", "numpy")).strip().lower()
+                if b_req == "cpp" and saved_est_backend != "cpp":
+                    raise ValueError(
+                        "TVBN_NP1 blob was saved with backend='numpy' and cannot load as backend='cpp'."
+                    )
+                if b_req == "numpy" and saved_est_backend == "cpp":
+                    raise ValueError(
+                        "TVBN_NP1 blob was saved with C++ CDE estimators and cannot load as backend='numpy'."
+                    )
+                load_backend = saved_est_backend if b_req == "auto" else b_req
                 npe = cls(
                     estimator=meta["estimator_kind"],
                     ensemble_size=int(meta["ensemble_size"]),
                     estimator_kwargs=meta.get("estimator_kwargs") or {},
-                    backend="numpy",
+                    backend=load_backend,
                 )
                 npe._param_dim = int(meta["param_dim"])
                 npe._feature_dim = int(meta["feature_dim"])
@@ -921,7 +952,7 @@ class NPE:
                 npe._u_std = Standardizer.from_dict(meta["u_std"])
                 npe._x_std = Standardizer.from_dict(meta["x_std"])
                 npe._estimators = [
-                    estimator_from_bytes(bytes(zf[f"est_{idx}"].tobytes()), backend="numpy")
+                    estimator_from_bytes(bytes(zf[f"est_{idx}"].tobytes()), backend=load_backend)
                     for idx in range(npe.ensemble_size)
                 ]
                 npe._loss_histories = [

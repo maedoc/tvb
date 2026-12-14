@@ -2679,13 +2679,16 @@ void bind_ir_module(nb::module_ &parent) {
       .value("SubnetNsig", OverrideTarget::SubnetNsig)
       .value("SubnetNoiseScale", OverrideTarget::SubnetNoiseScale)
       .value("MonitorObsNoiseScale", OverrideTarget::MonitorObsNoiseScale)
-      .value("ProjectionCv", OverrideTarget::ProjectionCv);
+      .value("ProjectionCv", OverrideTarget::ProjectionCv)
+      .value("ProjectionWeights", OverrideTarget::ProjectionWeights)
+      .value("ProjectionLengths", OverrideTarget::ProjectionLengths);
 
   nb::class_<SweepOverrideSpec>(m, "SweepOverrideSpec")
       .def(
           "__init__",
           [](SweepOverrideSpec *self, OverrideTarget target, int index,
-             int param_idx, int node_idx, int stim_idx, nb::object values) {
+             int param_idx, int node_idx, int stim_idx, nb::object values,
+             nb::object pool_indices) {
             SweepOverrideSpec tmp;
             tmp.target = target;
             tmp.index = index;
@@ -2693,11 +2696,15 @@ void bind_ir_module(nb::module_ &parent) {
             tmp.node_idx = node_idx;
             tmp.stim_idx = stim_idx;
             tmp.values = to_float_vec(values);
+            if (!pool_indices.is_none()) {
+              tmp.pool_indices = to_i32_vec(pool_indices);
+            }
             new (self) SweepOverrideSpec(std::move(tmp));
           },
           nb::arg("target") = OverrideTarget::SubnetParam, nb::arg("index") = 0,
           nb::arg("param_idx") = 0, nb::arg("node_idx") = -1,
-          nb::arg("stim_idx") = 0, nb::arg("values") = nb::none())
+          nb::arg("stim_idx") = 0, nb::arg("values") = nb::none(),
+          nb::arg("pool_indices") = nb::none())
       .def_rw("target", &SweepOverrideSpec::target)
       .def_rw("index", &SweepOverrideSpec::index)
       .def_rw("param_idx", &SweepOverrideSpec::param_idx)
@@ -2707,6 +2714,13 @@ void bind_ir_module(nb::module_ &parent) {
           "values", [](const SweepOverrideSpec &ov) { return ov.values; },
           [](SweepOverrideSpec &ov, nb::handle v) {
             ov.values = to_float_vec(v);
+          })
+      .def_prop_rw(
+          "pool_indices",
+          [](const SweepOverrideSpec &ov) { return ov.pool_indices; },
+          [](SweepOverrideSpec &ov, nb::handle v) {
+            ov.pool_indices = v.is_none() ? std::vector<int32_t>{}
+                                          : to_i32_vec(v);
           });
 
   nb::enum_<FeatureTier>(m, "FeatureTier")

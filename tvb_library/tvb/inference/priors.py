@@ -50,7 +50,10 @@ from scipy import special, stats
 __all__ = [
     "BoxUniform",
     "Gamma",
+    "GaussianMixture",
+    "HalfNormal",
     "LogNormal",
+    "MultivariateNormal",
     "Normal",
     "TruncatedNormal",
     "ProductPrior",
@@ -320,6 +323,7 @@ class _PriorBase:
     dim: int
     names: List[str]
     transforms: List[str]
+    _supports_cpp_prior: bool = True
 
     def _check_shape(self, arr, name: str = "theta") -> Tuple[np.ndarray, bool]:
         a = np.asarray(arr, dtype=np.float64)
@@ -350,6 +354,8 @@ class _PriorBase:
         return state
 
     def _get_cached_cpp_prior(self, *, require_f32_interior: bool = False):
+        if not getattr(self, "_supports_cpp_prior", True):
+            return None
         cpp_inf = _get_cpp_infer()
         if cpp_inf is None:
             return None
@@ -1252,30 +1258,372 @@ class TruncatedNormal(_PriorBase):
         ]
 
 
-def _flatten_marginals(marginals: Sequence[_PriorBase]) -> List[_PriorBase]:
-    """Expand and clone any 1D, multi-D, or nested ProductPrior marginals into 1D priors."""
-    flat: List[_PriorBase] = []
+class HalfNormal(_PriorBase):
+    """Shifted half-normal prior on ``(loc, +inf)`` with log unconstrained bijection.
+
+    Density for ``theta >= loc``:
+        ``p(theta) = sqrt(2 / pi) / sigma * exp(-0.5 * ((theta - loc) / sigma)^2)``.
+    """
+
+    _supports_cpp_prior = False
+
+    def __init__(
+        self,
+        scale,
+        loc=0.0,
+        name: Optional[str] = None,
+        transform: str = "identity",
+        names: Optional[Sequence[str]] = None,
+        transforms: Optional[Sequence[str]] = None,
+    ):
+        self.scale = np.array(scale, dtype=np.float64, copy=True).reshape(-1)
+        self.loc = np.broadcast_to(
+            np.asarray(loc, dtype=np.float64).reshape(-1), self.scale.shape
+        ).copy()
+        if self.scale.size == 0 or np.any(~np.isfinite(self.scale)) or np.any(self.scale <= 0.0):
+            raise ValueError("HalfNormal requires finite scale > 0.")
+        if np.any(~np.isfinite(self.loc)):
+            raise ValueError("HalfNormal requires finite loc.")
+        self.scale.setflags(write=False)
+        self.loc.setflags(write=False)
+        self.dim = int(self.scale.size)
+        self.names = _normalize_names(self.dim, name=name, names=names)
+        self.transforms = _normalize_transforms(
+            self.dim, transform=transform, transforms=transforms
+        )
+
+    @property
+    def low(self) -> np.ndarray:
+        return self.loc.copy()
+
+    @property
+    def high(self) -> np.ndarray:
+        return np.full(self.dim, np.inf, dtype=np.float64)
+
+    @property
+    def mean(self) -> np.ndarray:
+        return self.loc + self.scale * math.sqrt(2.0 / math.pi)
+
+    @property
+    def std(self) -> np.ndarray:
+        return self.scale * math.sqrt(1.0 - 2.0 / math.pi)
+
+    def _in_support_2d_numpy(self, th2: np.ndarray, strict: bool = False) -> np.ndarray:
+        if strict:
+            return np.all((th2 > self.loc) & np.isfinite(th2), axis=-1)
+        return np.all((th2 >= self.loc) & np.isfinite(th2), axis=-1)
+
+    def _sample_numpy(self, n: int, rng) -> np.ndarray:
+        z = np.abs(rng.normal(0.0, 1.0, size=(n, self.dim)))
+        return self.loc + self.scale * np.maximum(z, 1e-15)
+
+    def _log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = self._in_support_2d_numpy(th2, strict=False)
+        z = (th2 - self.loc) / self.scale
+        c = math.log(2.0) - _HALF_LOG_2PI
+        lp = np.sum(c - np.log(self.scale) - 0.5 * z * z, axis=-1)
+        return np.where(ok, lp, -np.inf)
+
+    def _grad_log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > self.loc) & np.isfinite(th2)
+        val = -(th2 - self.loc) / (self.scale * self.scale)
+        return np.where(ok, val, np.nan)
+
+    def _prepare_to_unconstrained(self, th2: np.ndarray) -> np.ndarray:
+        if np.any((th2 <= self.loc) | ~np.isfinite(th2)):
+            raise ValueError("HalfNormal.to_unconstrained: theta must be strictly > loc.")
+        return th2
+
+    def _to_unconstrained_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.log(th2 - self.loc)
+
+    def _from_unconstrained_2d_numpy(self, u2: np.ndarray) -> np.ndarray:
+        return self.loc + np.exp(np.clip(u2, -500.0, 500.0))
+
+    def _du_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > self.loc) & np.isfinite(th2)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = 1.0 / (th2 - self.loc)
+        return np.where(ok, val, np.nan)
+
+    def _log_abs_det_jacobian_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = self._in_support_2d_numpy(th2, strict=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = -np.sum(np.log(np.maximum(th2 - self.loc, 1e-300)), axis=-1)
+        return np.where(ok, val, np.nan)
+
+    def _d_log_abs_det_jacobian_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = (th2 > self.loc) & np.isfinite(th2)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val = -1.0 / (th2 - self.loc)
+        return np.where(ok, val, np.nan)
+
+    def _to_spec_dicts(self) -> List[dict]:
+        return [
+            {
+                "kind": "HalfNormal",
+                "scale": float(self.scale[j]),
+                "loc": float(self.loc[j]),
+                "name": self.names[j],
+                "transform": self.transforms[j],
+            }
+            for j in range(self.dim)
+        ]
+
+
+class GaussianMixture(_PriorBase):
+    """1D Gaussian mixture prior ``sum_k w_k N(mu_k, sigma_k^2)`` on ``(-inf, +inf)``."""
+
+    _supports_cpp_prior = False
+
+    def __init__(
+        self,
+        weights: Sequence[float],
+        means: Sequence[float],
+        stds: Sequence[float],
+        name: Optional[str] = None,
+        transform: str = "identity",
+    ):
+        w = np.asarray(weights, dtype=np.float64).reshape(-1)
+        m = np.asarray(means, dtype=np.float64).reshape(-1)
+        s = np.asarray(stds, dtype=np.float64).reshape(-1)
+        if not (w.shape == m.shape == s.shape) or w.size == 0:
+            raise ValueError("weights, means, and stds must be non-empty 1D arrays of equal length.")
+        if np.any(~np.isfinite(w)) or np.any(w <= 0.0):
+            raise ValueError("GaussianMixture weights must be finite and strictly positive.")
+        if np.any(~np.isfinite(m)) or np.any(~np.isfinite(s)) or np.any(s <= 0.0):
+            raise ValueError("GaussianMixture requires finite means and stds > 0.")
+        w = w / np.sum(w)
+        self.weights = w.copy()
+        self.means = m.copy()
+        self.stds = s.copy()
+        self._log_weights = np.log(self.weights)
+        self.weights.setflags(write=False)
+        self.means.setflags(write=False)
+        self.stds.setflags(write=False)
+        self._log_weights.setflags(write=False)
+        self.dim = 1
+        self.names = _normalize_names(1, name=name)
+        self.transforms = _normalize_transforms(1, transform=transform)
+
+    @property
+    def mean(self) -> np.ndarray:
+        return np.array([float(np.sum(self.weights * self.means))], dtype=np.float64)
+
+    @property
+    def std(self) -> np.ndarray:
+        mu = float(self.mean[0])
+        var = float(np.sum(self.weights * (self.stds ** 2 + (self.means - mu) ** 2)))
+        return np.array([math.sqrt(max(var, 0.0))], dtype=np.float64)
+
+    def _in_support_2d_numpy(self, th2: np.ndarray, strict: bool = False) -> np.ndarray:
+        return np.all(np.isfinite(th2), axis=-1)
+
+    def _sample_numpy(self, n: int, rng) -> np.ndarray:
+        if n == 0:
+            return np.empty((0, 1), dtype=np.float64)
+        comps = rng.choice(self.weights.size, size=n, p=self.weights)
+        vals = rng.normal(self.means[comps], self.stds[comps])
+        return vals.reshape(n, 1).astype(np.float64)
+
+    def _component_log_terms(self, th2: np.ndarray) -> np.ndarray:
+        # Returns (N, K) log(w_k * N(theta; mu_k, sigma_k^2))
+        z = (th2 - self.means[None, :]) / self.stds[None, :]
+        return self._log_weights[None, :] - _HALF_LOG_2PI - np.log(self.stds)[None, :] - 0.5 * z * z
+
+    def _log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = self._in_support_2d_numpy(th2, strict=False)
+        lt = self._component_log_terms(th2)
+        mx = np.max(lt, axis=1, keepdims=True)
+        lp = mx[:, 0] + np.log(np.sum(np.exp(lt - mx), axis=1))
+        return np.where(ok, lp, -np.inf)
+
+    def _grad_log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = np.isfinite(th2)
+        lt = self._component_log_terms(th2)
+        mx = np.max(lt, axis=1, keepdims=True)
+        resp = np.exp(lt - mx)
+        resp /= np.sum(resp, axis=1, keepdims=True)
+        comp_score = -(th2 - self.means[None, :]) / (self.stds[None, :] ** 2)
+        grad = np.sum(resp * comp_score, axis=1, keepdims=True)
+        return np.where(ok, grad, np.nan)
+
+    def _to_unconstrained_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return th2.copy()
+
+    def _from_unconstrained_2d_numpy(self, u2: np.ndarray) -> np.ndarray:
+        return u2.copy()
+
+    def _du_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.where(np.isfinite(th2), 1.0, np.nan)
+
+    def _log_abs_det_jacobian_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.where(self._in_support_2d_numpy(th2, strict=True), 0.0, np.nan)
+
+    def _d_log_abs_det_jacobian_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.where(np.isfinite(th2), 0.0, np.nan)
+
+    def _to_spec_dicts(self) -> List[dict]:
+        return [
+            {
+                "kind": "GaussianMixture",
+                "weights": self.weights.tolist(),
+                "means": self.means.tolist(),
+                "stds": self.stds.tolist(),
+                "name": self.names[0],
+                "transform": self.transforms[0],
+            }
+        ]
+
+
+class MultivariateNormal(_PriorBase):
+    """Correlated multivariate normal prior ``N(mean, cov)`` on ``R^K``.
+
+    Used for CrossCoder cohort latent connectome priors ``p(z) = N(mu_z, Sigma_z)``
+    with exact Cholesky sampling, log-density, analytical score, and JSON
+    serialization. Operates on unconstrained ``R^K`` with identity bijection.
+    """
+
+    _supports_cpp_prior = False
+
+    def __init__(
+        self,
+        mean: Sequence[float],
+        cov: np.ndarray,
+        names: Optional[Sequence[str]] = None,
+        transforms: Optional[Sequence[str]] = None,
+        jitter: float = 1e-6,
+    ):
+        mu = np.asarray(mean, dtype=np.float64).reshape(-1)
+        if mu.size == 0 or np.any(~np.isfinite(mu)):
+            raise ValueError("MultivariateNormal requires finite non-empty mean.")
+        d = int(mu.size)
+        c = np.asarray(cov, dtype=np.float64)
+        if c.shape != (d, d) or np.any(~np.isfinite(c)):
+            raise ValueError(f"MultivariateNormal cov must be finite ({d}, {d}), got {c.shape}.")
+        c_sym = 0.5 * (c + c.T)
+        chol = None
+        eps = 0.0
+        for scale in (0.0, float(jitter), float(jitter) * 10.0, float(jitter) * 100.0):
+            try:
+                chol = np.linalg.cholesky(c_sym + scale * np.eye(d, dtype=np.float64))
+                eps = scale
+                break
+            except np.linalg.LinAlgError:
+                continue
+        if chol is None:
+            raise ValueError("MultivariateNormal covariance matrix is not positive definite.")
+        self._mean = mu.copy()
+        self._cov = (c_sym + eps * np.eye(d, dtype=np.float64)).copy()
+        self._chol = chol.copy()
+        self._chol_inv = np.linalg.inv(self._chol)
+        self._precision = self._chol_inv.T @ self._chol_inv
+        self._log_det = float(2.0 * np.sum(np.log(np.diag(self._chol))))
+        self._log_norm = -0.5 * (d * math.log(2.0 * math.pi) + self._log_det)
+        for arr in (self._mean, self._cov, self._chol, self._chol_inv, self._precision):
+            arr.setflags(write=False)
+        self.dim = d
+        self.names = _normalize_names(d, names=names, prefix="z")
+        self.transforms = _normalize_transforms(d, transforms=transforms)
+
+    @property
+    def mean(self) -> np.ndarray:
+        return self._mean.copy()
+
+    @property
+    def cov(self) -> np.ndarray:
+        return self._cov.copy()
+
+    @property
+    def std(self) -> np.ndarray:
+        return np.sqrt(np.maximum(np.diag(self._cov), 0.0))
+
+    def _in_support_2d_numpy(self, th2: np.ndarray, strict: bool = False) -> np.ndarray:
+        return np.all(np.isfinite(th2), axis=-1)
+
+    def _sample_numpy(self, n: int, rng) -> np.ndarray:
+        if n == 0:
+            return np.empty((0, self.dim), dtype=np.float64)
+        z = rng.standard_normal((n, self.dim))
+        return (self._mean[None, :] + z @ self._chol.T).astype(np.float64)
+
+    def _log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = self._in_support_2d_numpy(th2, strict=False)
+        diff = th2 - self._mean[None, :]
+        whitened = diff @ self._chol_inv.T
+        maha = np.sum(whitened * whitened, axis=-1)
+        return np.where(ok, self._log_norm - 0.5 * maha, -np.inf)
+
+    def _grad_log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        ok = np.all(np.isfinite(th2), axis=-1, keepdims=True)
+        diff = th2 - self._mean[None, :]
+        grad = -(diff @ self._precision)
+        return np.where(ok, grad, np.nan)
+
+    def _to_unconstrained_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return th2.copy()
+
+    def _from_unconstrained_2d_numpy(self, u2: np.ndarray) -> np.ndarray:
+        return u2.copy()
+
+    def _du_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.where(np.isfinite(th2), 1.0, np.nan)
+
+    def _log_abs_det_jacobian_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.where(self._in_support_2d_numpy(th2, strict=True), 0.0, np.nan)
+
+    def _d_log_abs_det_jacobian_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
+        return np.where(np.isfinite(th2), 0.0, np.nan)
+
+    def _to_spec_dicts(self) -> List[dict]:
+        return [
+            {
+                "kind": "MultivariateNormal",
+                "mean": self._mean.tolist(),
+                "cov": self._cov.tolist(),
+                "names": list(self.names),
+                "transforms": list(self.transforms),
+            }
+        ]
+
+    def to_dict(self) -> dict:
+        return {
+            "kind": "MultivariateNormal",
+            "dim": int(self.dim),
+            "mean": self._mean.tolist(),
+            "cov": self._cov.tolist(),
+            "names": list(self.names),
+            "transforms": list(self.transforms),
+        }
+
+
+def _flatten_components(marginals: Sequence[_PriorBase]) -> List[_PriorBase]:
+    """Expand nested ProductPriors and 1D-factorizable multi-D priors into atomic blocks."""
+    blocks: List[_PriorBase] = []
     for m in marginals:
-        if isinstance(m, _PriorBase):
+        if isinstance(m, ProductPrior):
+            blocks.extend(_flatten_components(m.components))
+        elif isinstance(m, _PriorBase):
             for sd in m._to_spec_dicts():
-                flat.append(_prior_1d_from_spec_dict(sd))
+                blocks.append(_prior_block_from_spec_dict(sd))
         else:
             raise TypeError(
                 f"Expected a TVB inference prior instance, got {type(m).__name__}."
             )
-    if not flat:
-        raise ValueError("ProductPrior requires at least one marginal prior.")
-    return flat
+    if not blocks:
+        raise ValueError("ProductPrior requires at least one component prior.")
+    return blocks
 
 
 class ProductPrior(_PriorBase):
     """
-    Independent product of heterogeneous 1D priors with mixed bijections and transforms.
+    Independent product of heterogeneous 1D and/or multi-D block priors
+    (e.g. ``[MultivariateNormal(...), BoxUniform(...), HalfNormal(...)]``).
 
     Samples, densities, ``SimulationBank.theta``, and ``PosteriorResult.samples``
     live in **prior-support space** ``theta``; use :meth:`apply_transform` or
     :meth:`apply_transform_batch` to map ``theta`` into physical simulator
-    override values when a marginal configures ``transform`` as ``"exp"`` or
+    override values when a component configures ``transform`` as ``"exp"`` or
     ``"softplus"``.
     """
 
@@ -1285,113 +1633,130 @@ class ProductPrior(_PriorBase):
         names: Optional[Sequence[str]] = None,
         transforms: Optional[Sequence[str]] = None,
     ):
-        self.marginals = _flatten_marginals(marginals)
-        self.dim = len(self.marginals)
+        self.components: List[_PriorBase] = _flatten_components(marginals)
+        self._slices: List[slice] = []
+        offset = 0
+        for comp in self.components:
+            self._slices.append(slice(offset, offset + comp.dim))
+            offset += comp.dim
+        self.dim = int(offset)
+        self._supports_cpp_prior = all(
+            getattr(c, "_supports_cpp_prior", True) and c.dim == 1 for c in self.components
+        )
+        # Backward-compatible `marginals` attribute (always present; equals components)
+        self.marginals = self.components
+
         if names is not None:
             self.names = _normalize_names(self.dim, names=names)
-            for m, nm in zip(self.marginals, self.names):
-                m.names = [nm]
+            for comp, sl in zip(self.components, self._slices):
+                comp.names = list(self.names[sl])
         else:
-            self.names = [m.names[0] for m in self.marginals]
+            self.names = [nm for comp in self.components for nm in comp.names]
+
         if transforms is not None:
             self.transforms = _normalize_transforms(self.dim, transforms=transforms)
-            for m, tk in zip(self.marginals, self.transforms):
-                m.transforms = [tk]
+            for comp, sl in zip(self.components, self._slices):
+                comp.transforms = list(self.transforms[sl])
         else:
-            self.transforms = [m.transforms[0] for m in self.marginals]
+            self.transforms = [tk for comp in self.components for tk in comp.transforms]
 
     @property
     def mean(self) -> np.ndarray:
-        return np.array([float(m.mean[0]) for m in self.marginals], dtype=np.float64)
+        return np.concatenate([np.asarray(c.mean, dtype=np.float64).reshape(-1) for c in self.components])
 
     @property
     def std(self) -> np.ndarray:
-        return np.array([float(m.std[0]) for m in self.marginals], dtype=np.float64)
+        return np.concatenate([np.asarray(c.std, dtype=np.float64).reshape(-1) for c in self.components])
 
     @property
     def low(self) -> np.ndarray:
-        vals = []
-        for m in self.marginals:
-            if hasattr(m, "low"):
-                vals.append(float(m.low[0]))
-            elif isinstance(m, (Gamma, LogNormal)):
-                vals.append(0.0)
+        vals: List[np.ndarray] = []
+        for c in self.components:
+            if hasattr(c, "low"):
+                vals.append(np.asarray(c.low, dtype=np.float64).reshape(c.dim))
+            elif isinstance(c, (Gamma, LogNormal)):
+                vals.append(np.zeros(c.dim, dtype=np.float64))
             else:
-                vals.append(-np.inf)
-        return np.array(vals, dtype=np.float64)
+                vals.append(np.full(c.dim, -np.inf, dtype=np.float64))
+        return np.concatenate(vals)
 
     @property
     def high(self) -> np.ndarray:
-        vals = []
-        for m in self.marginals:
-            if hasattr(m, "high"):
-                vals.append(float(m.high[0]))
+        vals: List[np.ndarray] = []
+        for c in self.components:
+            if hasattr(c, "high"):
+                vals.append(np.asarray(c.high, dtype=np.float64).reshape(c.dim))
             else:
-                vals.append(np.inf)
-        return np.array(vals, dtype=np.float64)
+                vals.append(np.full(c.dim, np.inf, dtype=np.float64))
+        return np.concatenate(vals)
 
     def _in_support_2d_numpy(self, th2: np.ndarray, strict: bool = False) -> np.ndarray:
         ok = np.ones(th2.shape[0], dtype=bool)
-        for j, m in enumerate(self.marginals):
-            ok &= m._in_support_2d_numpy(th2[:, j : j + 1], strict=strict)
+        for c, sl in zip(self.components, self._slices):
+            ok &= c._in_support_2d_numpy(th2[:, sl], strict=strict)
         return ok
 
     def _sample_numpy(self, n: int, rng) -> np.ndarray:
-        cols = [m._sample_numpy(n, rng) for m in self.marginals]
+        cols = [c._sample_numpy(n, rng) for c in self.components]
         return np.hstack(cols).astype(np.float64)
 
     def _log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         lp = np.zeros(th2.shape[0], dtype=np.float64)
-        for j, m in enumerate(self.marginals):
-            lp += m._log_prob_2d_numpy(th2[:, j : j + 1])
+        for c, sl in zip(self.components, self._slices):
+            lp += c._log_prob_2d_numpy(th2[:, sl])
         return lp
 
     def _grad_log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         return np.hstack(
-            [m._grad_log_prob_2d_numpy(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)]
+            [c._grad_log_prob_2d_numpy(th2[:, sl]) for c, sl in zip(self.components, self._slices)]
         )
 
     def _prepare_to_unconstrained(self, th2: np.ndarray) -> np.ndarray:
         return np.hstack(
-            [m._prepare_to_unconstrained(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)]
+            [c._prepare_to_unconstrained(th2[:, sl]) for c, sl in zip(self.components, self._slices)]
         )
 
     def _to_unconstrained_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         return np.hstack(
-            [m._to_unconstrained_2d_numpy(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)]
+            [c._to_unconstrained_2d_numpy(th2[:, sl]) for c, sl in zip(self.components, self._slices)]
         )
 
     def _validate_from_unconstrained(self, u2: np.ndarray) -> None:
         if np.all(np.isfinite(u2)):
             return
-        for j, m in enumerate(self.marginals):
-            m._validate_from_unconstrained(u2[:, j : j + 1])
+        for c, sl in zip(self.components, self._slices):
+            c._validate_from_unconstrained(u2[:, sl])
 
     def _from_unconstrained_2d_numpy(self, u2: np.ndarray) -> np.ndarray:
         return np.hstack(
-            [m._from_unconstrained_2d_numpy(u2[:, j : j + 1]) for j, m in enumerate(self.marginals)]
+            [c._from_unconstrained_2d_numpy(u2[:, sl]) for c, sl in zip(self.components, self._slices)]
         )
 
     def _du_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         return np.hstack(
-            [m._du_dtheta_2d_numpy(th2[:, j : j + 1]) for j, m in enumerate(self.marginals)]
+            [c._du_dtheta_2d_numpy(th2[:, sl]) for c, sl in zip(self.components, self._slices)]
         )
 
     def _log_abs_det_jacobian_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         acc = np.zeros(th2.shape[0], dtype=np.float64)
-        for j, m in enumerate(self.marginals):
-            acc += m._log_abs_det_jacobian_2d_numpy(th2[:, j : j + 1])
+        for c, sl in zip(self.components, self._slices):
+            acc += c._log_abs_det_jacobian_2d_numpy(th2[:, sl])
         return acc
 
     def _d_log_abs_det_jacobian_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         return np.hstack(
             [
-                m._d_log_abs_det_jacobian_dtheta_2d_numpy(th2[:, j : j + 1])
-                for j, m in enumerate(self.marginals)
+                c._d_log_abs_det_jacobian_dtheta_2d_numpy(th2[:, sl])
+                for c, sl in zip(self.components, self._slices)
             ]
         )
 
     def _to_cpp_specs(self, require_f32_interior: bool = False) -> list:
+        if not self._supports_cpp_prior:
+            raise TypeError(
+                "ProductPrior contains a component (e.g. MultivariateNormal, HalfNormal, or "
+                "GaussianMixture) without a 1D C++ PriorSpec1D lowering."
+            )
         cpp_inf = _get_cpp_infer()
         if cpp_inf is None:
             raise ImportError(
@@ -1399,7 +1764,7 @@ class ProductPrior(_PriorBase):
             )
         tk_map = _cpp_transform_map(cpp_inf)
         specs = []
-        for j, m in enumerate(self.marginals):
+        for j, m in enumerate(self.components):
             for sp in m._to_cpp_specs(require_f32_interior=bool(require_f32_interior)):
                 sp.name = str(self.names[j])
                 sp.transform_kind = tk_map[self.transforms[j]]
@@ -1408,16 +1773,20 @@ class ProductPrior(_PriorBase):
 
     def _to_spec_dicts(self) -> List[dict]:
         out: List[dict] = []
-        for j, m in enumerate(self.marginals):
-            for sd in m._to_spec_dicts():
+        for c, sl in zip(self.components, self._slices):
+            for sd in c._to_spec_dicts():
                 d = dict(sd)
-                d["name"] = str(self.names[j])
-                d["transform"] = str(self.transforms[j])
+                if c.dim == 1:
+                    d["name"] = str(self.names[sl.start])
+                    d["transform"] = str(self.transforms[sl.start])
+                else:
+                    d["names"] = list(self.names[sl])
+                    d["transforms"] = list(self.transforms[sl])
                 out.append(d)
         return out
 
 
-def _prior_1d_from_spec_dict(d: dict) -> _PriorBase:
+def _prior_block_from_spec_dict(d: dict) -> _PriorBase:
     kind = d["kind"]
     name = d.get("name")
     transform = d.get("transform", "identity")
@@ -1438,7 +1807,25 @@ def _prior_1d_from_spec_dict(d: dict) -> _PriorBase:
         return TruncatedNormal(
             d["mu"], d["sigma"], d["low"], d["high"], name=name, transform=transform
         )
-    raise ValueError(f"Unknown 1D prior kind {kind!r} in prior specification.")
+    if kind == "HalfNormal":
+        return HalfNormal(
+            d["scale"], loc=d.get("loc", 0.0), name=name, transform=transform
+        )
+    if kind == "GaussianMixture":
+        return GaussianMixture(
+            d["weights"], d["means"], d["stds"], name=name, transform=transform
+        )
+    if kind == "MultivariateNormal":
+        return MultivariateNormal(
+            d["mean"],
+            d["cov"],
+            names=d.get("names"),
+            transforms=d.get("transforms"),
+        )
+    raise ValueError(f"Unknown prior kind {kind!r} in prior specification.")
+
+
+_prior_1d_from_spec_dict = _prior_block_from_spec_dict
 
 
 def prior_from_dict(data: dict) -> _PriorBase:
@@ -1450,10 +1837,10 @@ def prior_from_dict(data: dict) -> _PriorBase:
         dims = data.get("dims")
         if not dims:
             raise ValueError("ProductPrior dict must contain non-empty 'dims'.")
-        marginals = [_prior_1d_from_spec_dict(spec) for spec in dims]
+        components = [_prior_block_from_spec_dict(spec) for spec in dims]
         return ProductPrior(
-            marginals,
+            components,
             names=data.get("names"),
             transforms=data.get("transforms"),
         )
-    return _prior_1d_from_spec_dict(data)
+    return _prior_block_from_spec_dict(data)

@@ -370,9 +370,13 @@ struct ProjLayout {
   uint32_t scale_off = 0u;
   uint32_t cv_w_off = 0xFFFFFFFFu;
   uint32_t idelays_w_off = 0xFFFFFFFFu;
+  uint32_t weights_w_off = 0xFFFFFFFFu;
+  uint32_t lengths_w_off = 0xFFFFFFFFu;
   uint32_t tmp_ps_c0_off = 0xFFFFFFFFu;
   uint32_t roi_c_off = 0xFFFFFFFFu;
   bool has_cv_ov = false;
+  bool has_weights_ov = false;
+  bool has_lengths_ov = false;
   bool csr_row_is_roi = false;
   uint32_t cfp_stride_floats = 8u;
 };
@@ -714,6 +718,10 @@ struct ArenaPlan {
       ProjLayout &pl = projs[pi];
       pl.has_cv_ov =
           (pi < pre.proj_cv_ovs.size() && !pre.proj_cv_ovs[pi].empty());
+      pl.has_weights_ov =
+          (pi < pre.proj_weights_ovs.size() && !pre.proj_weights_ovs[pi].empty());
+      pl.has_lengths_ov =
+          (pi < pre.proj_lengths_ovs.size() && !pre.proj_lengths_ovs[pi].empty());
       pl.csr_row_is_roi = (p.csr_row_space == SpaceKind::RoiPooled);
       pl.cfp_stride_floats = static_cast<uint32_t>(
           std::max<size_t>(8u, p.coupling_params.size()));
@@ -860,8 +868,8 @@ struct ArenaPlan {
         }
         const bool p2_ok =
             (pi < pre.proj_can_2step.size() && pre.proj_can_2step[pi] != 0u) &&
-            !pl.has_cv_ov && (p.delay_interp == DelayInterp::Nearest) &&
-            !pl.csr_row_is_roi;
+            !pl.has_cv_ov && !pl.has_lengths_ov &&
+            (p.delay_interp == DelayInterp::Nearest) && !pl.csr_row_is_roi;
         if (!p2_ok) all_proj_2step_ok = false;
       }
 
@@ -1501,9 +1509,16 @@ struct ArenaPlan {
       const CompiledSubnet &tgt = net.subnets[static_cast<size_t>(p.tgt_subnet)];
       const ProjLayout &pl = projs[pi];
       sim_words_per_lane += pl.cfp_stride_floats + 1u;
-      if (pl.has_cv_ov) {
-        sim_words_per_lane +=
-            1u + (p.indptr.empty() ? 0u : static_cast<size_t>(p.indptr.back()));
+      const size_t nnz_est =
+          p.indptr.empty() ? 0u : static_cast<size_t>(p.indptr.back());
+      if (pl.has_cv_ov || pl.has_lengths_ov) {
+        sim_words_per_lane += 1u + nnz_est;
+      }
+      if (pl.has_weights_ov) {
+        sim_words_per_lane += nnz_est;
+      }
+      if (pl.has_lengths_ov) {
+        sim_words_per_lane += nnz_est;
       }
       if (p.coupling_kind == CouplingKind::PreSigmoidalMosaicDynamic) {
         sim_words_per_lane += static_cast<size_t>(src.n_modes);
@@ -1761,15 +1776,17 @@ struct ArenaPlan {
       ProjLayout &pl = projs[pi];
       pl.cfp_off = alloc_sim_lane(pl.cfp_stride_floats);
       pl.scale_off = alloc_sim_lane(1u);
-      if (pl.has_cv_ov) {
+      const size_t nnz =
+          p.indptr.empty() ? 0u : static_cast<size_t>(p.indptr.back());
+      if (pl.has_cv_ov || pl.has_lengths_ov) {
         pl.cv_w_off = alloc_sim_lane(1u);
-        const size_t nnz =
-            p.indptr.empty() ? 0u : static_cast<size_t>(p.indptr.back());
         pl.idelays_w_off = alloc_sim_lane(nnz);
       } else {
         pl.cv_w_off = 0xFFFFFFFFu;
         pl.idelays_w_off = 0xFFFFFFFFu;
       }
+      pl.weights_w_off = pl.has_weights_ov ? alloc_sim_lane(nnz) : 0xFFFFFFFFu;
+      pl.lengths_w_off = pl.has_lengths_ov ? alloc_sim_lane(nnz) : 0xFFFFFFFFu;
       if (p.coupling_kind == CouplingKind::PreSigmoidalMosaicDynamic) {
         pl.tmp_ps_c0_off = alloc_sim_lane(static_cast<size_t>(src.n_modes));
       } else if (p.coupling_kind == CouplingKind::PreSigmoidalClassicDynamic) {
@@ -1792,6 +1809,10 @@ struct ArenaPlan {
       static_words[po + 25u] = pl.cv_w_off;
       static_words[po + 26u] = pl.idelays_w_off;
       static_words[po + 27u] = pl.tmp_ps_c0_off;
+      static_words[po + 29u] = pl.weights_w_off;
+      static_words[po + 30u] = pl.lengths_w_off;
+      static_words[po + 31u] = (pl.has_weights_ov ? 1u : 0u) |
+                               (pl.has_lengths_ov ? 2u : 0u);
     }
     (void)checked_u32(sim_cur, "SimArena end");
     sim_total_words = std::max<size_t>(sim_cur, 16u);
@@ -2323,7 +2344,55 @@ inline void populate_sim_arena(
         write_f(pl.scale_off + b, ov.values[batch_rows[b]]);
       }
     }
-    if (pl.has_cv_ov) {
+    const size_t nnz =
+        p.indptr.empty() ? 0u : static_cast<size_t>(p.indptr.back());
+    if (pl.has_weights_ov) {
+      for (size_t nz = 0; nz < nnz; ++nz) {
+        const float base_w = p.weights[nz];
+        for (uint32_t b = 0u; b < B_batch; ++b) {
+          write_f(pl.weights_w_off + static_cast<uint32_t>(nz) * B_stride + b,
+                  base_w);
+        }
+      }
+      for (size_t ov_i : pre.proj_weights_ovs[pi]) {
+        const SweepOverrideSpec &ov = cfg.overrides[ov_i];
+        const bool pooled = !ov.pool_indices.empty();
+        for (uint32_t b = 0u; b < B_batch; ++b) {
+          const size_t row = batch_rows[b];
+          const size_t src_row =
+              pooled ? static_cast<size_t>(ov.pool_indices[row]) : row;
+          const float *src_p = ov.values.data() + src_row * nnz;
+          for (size_t nz = 0; nz < nnz; ++nz) {
+            write_f(pl.weights_w_off + static_cast<uint32_t>(nz) * B_stride + b,
+                    src_p[nz]);
+          }
+        }
+      }
+    }
+    if (pl.has_lengths_ov) {
+      for (size_t nz = 0; nz < nnz; ++nz) {
+        const float base_l = (nz < p.lengths.size()) ? p.lengths[nz] : 0.0f;
+        for (uint32_t b = 0u; b < B_batch; ++b) {
+          write_f(pl.lengths_w_off + static_cast<uint32_t>(nz) * B_stride + b,
+                  base_l);
+        }
+      }
+      for (size_t ov_i : pre.proj_lengths_ovs[pi]) {
+        const SweepOverrideSpec &ov = cfg.overrides[ov_i];
+        const bool pooled = !ov.pool_indices.empty();
+        for (uint32_t b = 0u; b < B_batch; ++b) {
+          const size_t row = batch_rows[b];
+          const size_t src_row =
+              pooled ? static_cast<size_t>(ov.pool_indices[row]) : row;
+          const float *src_p = ov.values.data() + src_row * nnz;
+          for (size_t nz = 0; nz < nnz; ++nz) {
+            write_f(pl.lengths_w_off + static_cast<uint32_t>(nz) * B_stride + b,
+                    src_p[nz]);
+          }
+        }
+      }
+    }
+    if (pl.has_cv_ov || pl.has_lengths_ov) {
       for (uint32_t b = 0u; b < B_batch; ++b) {
         write_f(pl.cv_w_off + b, p.cv);
       }
@@ -2333,8 +2402,6 @@ inline void populate_sim_arena(
           write_f(pl.cv_w_off + b, ov.values[batch_rows[b]]);
         }
       }
-      const size_t nnz =
-          p.indptr.empty() ? 0u : static_cast<size_t>(p.indptr.back());
       const uint32_t h_cap =
           pre.eff_H_cap.empty()
               ? src.H_cap
@@ -2345,8 +2412,16 @@ inline void populate_sim_arena(
         std::memcpy(&cv_val, &sim_dst[pl.cv_w_off + b], sizeof(float));
         for (size_t nz = 0; nz < nnz; ++nz) {
           uint32_t d = static_cast<uint32_t>(p.idelays[nz]);
-          if (!p.lengths.empty() && cv_val > 0.0f && src.dt > 0.0) {
-            const double dm = static_cast<double>(p.lengths[nz]) /
+          float len_val = (nz < p.lengths.size()) ? p.lengths[nz] : 0.0f;
+          if (pl.has_lengths_ov) {
+            std::memcpy(
+                &len_val,
+                &sim_dst[pl.lengths_w_off + static_cast<uint32_t>(nz) * B_stride + b],
+                sizeof(float));
+          }
+          if ((pl.has_lengths_ov || !p.lengths.empty()) && cv_val > 0.0f &&
+              src.dt > 0.0) {
+            const double dm = static_cast<double>(len_val) /
                               (static_cast<double>(cv_val) * src.dt);
             d = static_cast<uint32_t>(std::max<double>(0.0, std::rint(dm)));
             if (max_delay > 0u && d > max_delay) d = max_delay;

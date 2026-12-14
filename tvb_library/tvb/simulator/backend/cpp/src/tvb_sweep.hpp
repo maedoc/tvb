@@ -155,6 +155,8 @@ enum class OverrideTarget : int32_t {
   SubnetNoiseScale = 6,
   MonitorObsNoiseScale = 7,
   ProjectionCv = 8,
+  ProjectionWeights = 9,
+  ProjectionLengths = 10,
 };
 
 struct SweepOverrideSpec {
@@ -163,7 +165,8 @@ struct SweepOverrideSpec {
   int param_idx = 0;  // model param index or coupling param index
   int node_idx = -1;  // -1 = all nodes, else [0, n_nodes) (SubnetParam only)
   int stim_idx = 0;   // stimulus index within subnet (StimScale only)
-  std::vector<float> values;  // length n_sweep (or n_sweep * derived_size)
+  std::vector<float> values;  // length n_sweep (or n_sweep * stride, or M * nnz when pooled)
+  std::vector<int32_t> pool_indices;  // optional length n_sweep into [0, M) for pooled ProjectionWeights/Lengths
 };
 
 struct SweepConfig {
@@ -663,6 +666,8 @@ inline bool valid_override_target(OverrideTarget t) {
     case OverrideTarget::SubnetNoiseScale:
     case OverrideTarget::MonitorObsNoiseScale:
     case OverrideTarget::ProjectionCv:
+    case OverrideTarget::ProjectionWeights:
+    case OverrideTarget::ProjectionLengths:
       return true;
   }
   return false;
@@ -919,6 +924,8 @@ struct SweepPrecomputed {
   std::vector<std::vector<size_t>> proj_param_ovs;
   std::vector<std::vector<size_t>> proj_scale_ovs;
   std::vector<std::vector<size_t>> proj_cv_ovs;
+  std::vector<std::vector<size_t>> proj_weights_ovs;
+  std::vector<std::vector<size_t>> proj_lengths_ovs;
   std::vector<std::vector<size_t>> mon_obsnoise_scale_ovs;
 };
 
@@ -1100,11 +1107,25 @@ class SweepWorkerState {
       pw.cv_w.fill(p.cv);
       pw.has_cv_override =
           (pi < pre_.proj_cv_ovs.size() && !pre_.proj_cv_ovs[pi].empty());
-      if (pw.has_cv_override) {
-        const size_t n_edges = p.weights.size();
+      pw.has_weights_override =
+          (pi < pre_.proj_weights_ovs.size() && !pre_.proj_weights_ovs[pi].empty());
+      pw.has_lengths_override =
+          (pi < pre_.proj_lengths_ovs.size() && !pre_.proj_lengths_ovs[pi].empty());
+      const size_t n_edges = p.weights.size();
+      if (pw.has_cv_override || pw.has_lengths_override) {
         pw.idelays_w.assign(detail::checked_mul(n_edges, static_cast<size_t>(W),
                                                 "SweepWorkerState: idelays_w"),
                             0u);
+      }
+      if (pw.has_weights_override) {
+        pw.weights_w.assign(detail::checked_mul(n_edges, static_cast<size_t>(W),
+                                                "SweepWorkerState: weights_w"),
+                            0.0f);
+      }
+      if (pw.has_lengths_override) {
+        pw.lengths_w.assign(detail::checked_mul(n_edges, static_cast<size_t>(W),
+                                                "SweepWorkerState: lengths_w"),
+                            0.0f);
       }
     }
 
@@ -1401,7 +1422,11 @@ class SweepWorkerState {
     std::array<float, W> scale{};
     std::array<float, W> cv_w{};
     bool has_cv_override = false;
+    bool has_weights_override = false;
+    bool has_lengths_override = false;
     std::vector<uint32_t> idelays_w;
+    std::vector<float> weights_w;
+    std::vector<float> lengths_w;
   };
 
   void setup_group(size_t base_row, int active_lanes) {
@@ -1683,10 +1708,70 @@ class SweepWorkerState {
           pw.scale[static_cast<size_t>(l)] = pw.scale[0];
         }
       }
-      if (pw.has_cv_override) {
+      if (pw.has_weights_override) {
+        const CompiledProjection &p = net_.projections[pi];
+        const size_t n_edges = p.weights.size();
+        for (size_t e = 0; e < n_edges; ++e) {
+          const float base_w = p.weights[e];
+          float *dst_w = pw.weights_w.data() + e * static_cast<size_t>(W);
+          for (int l = 0; l < W; ++l) dst_w[l] = base_w;
+        }
+        for (size_t ov_i : pre_.proj_weights_ovs[pi]) {
+          const SweepOverrideSpec &ov = cfg_.overrides[ov_i];
+          const bool pooled = !ov.pool_indices.empty();
+          for (int l = 0; l < active_lanes; ++l) {
+            const size_t row = base_row + static_cast<size_t>(l);
+            const size_t src_row =
+                pooled ? static_cast<size_t>(ov.pool_indices[row]) : row;
+            const float *src_p = ov.values.data() + src_row * n_edges;
+            for (size_t e = 0; e < n_edges; ++e) {
+              pw.weights_w[e * static_cast<size_t>(W) + static_cast<size_t>(l)] =
+                  src_p[e];
+            }
+          }
+          for (int l = active_lanes; l < W; ++l) {
+            for (size_t e = 0; e < n_edges; ++e) {
+              pw.weights_w[e * static_cast<size_t>(W) + static_cast<size_t>(l)] =
+                  pw.weights_w[e * static_cast<size_t>(W)];
+            }
+          }
+        }
+      }
+      if (pw.has_lengths_override) {
+        const CompiledProjection &p = net_.projections[pi];
+        const size_t n_edges = p.weights.size();
+        for (size_t e = 0; e < n_edges; ++e) {
+          const float base_l =
+              (e < p.lengths.size()) ? p.lengths[e] : 0.0f;
+          float *dst_l = pw.lengths_w.data() + e * static_cast<size_t>(W);
+          for (int l = 0; l < W; ++l) dst_l[l] = base_l;
+        }
+        for (size_t ov_i : pre_.proj_lengths_ovs[pi]) {
+          const SweepOverrideSpec &ov = cfg_.overrides[ov_i];
+          const bool pooled = !ov.pool_indices.empty();
+          for (int l = 0; l < active_lanes; ++l) {
+            const size_t row = base_row + static_cast<size_t>(l);
+            const size_t src_row =
+                pooled ? static_cast<size_t>(ov.pool_indices[row]) : row;
+            const float *src_p = ov.values.data() + src_row * n_edges;
+            for (size_t e = 0; e < n_edges; ++e) {
+              pw.lengths_w[e * static_cast<size_t>(W) + static_cast<size_t>(l)] =
+                  src_p[e];
+            }
+          }
+          for (int l = active_lanes; l < W; ++l) {
+            for (size_t e = 0; e < n_edges; ++e) {
+              pw.lengths_w[e * static_cast<size_t>(W) + static_cast<size_t>(l)] =
+                  pw.lengths_w[e * static_cast<size_t>(W)];
+            }
+          }
+        }
+      }
+      if (pw.has_cv_override || pw.has_lengths_override) {
         const CompiledProjection &p = net_.projections[pi];
         const CompiledSubnet &src =
             net_.subnets[static_cast<size_t>(p.src_subnet)];
+        pw.cv_w.fill(p.cv);
         for (size_t ov_i : pre_.proj_cv_ovs[pi]) {
           const SweepOverrideSpec &ov = cfg_.overrides[ov_i];
           for (int l = 0; l < active_lanes; ++l) {
@@ -1697,16 +1782,27 @@ class SweepWorkerState {
             pw.cv_w[static_cast<size_t>(l)] = pw.cv_w[0];
           }
         }
-        const size_t n_edges = p.lengths.size();
-        const double inv_dt = 1.0 / src.dt;
+        const size_t n_edges = p.weights.size();
+        const double inv_dt = (src.dt > 0.0) ? (1.0 / src.dt) : 0.0;
         for (size_t e = 0; e < n_edges; ++e) {
-          const double len = static_cast<double>(p.lengths[e]);
           uint32_t *dst_d = pw.idelays_w.data() + e * static_cast<size_t>(W);
+          const uint32_t base_d =
+              (e < p.idelays.size()) ? static_cast<uint32_t>(p.idelays[e]) : 0u;
           for (int l = 0; l < W; ++l) {
-            const long long d_ll = std::llround(
-                len / static_cast<double>(pw.cv_w[static_cast<size_t>(l)]) *
-                inv_dt);
-            dst_d[l] = (d_ll > 0) ? static_cast<uint32_t>(d_ll) : 0u;
+            const double len = pw.has_lengths_override
+                                   ? static_cast<double>(
+                                         pw.lengths_w[e * static_cast<size_t>(W) +
+                                                      static_cast<size_t>(l)])
+                                   : ((e < p.lengths.size())
+                                          ? static_cast<double>(p.lengths[e])
+                                          : 0.0);
+            const double cv_l = static_cast<double>(pw.cv_w[static_cast<size_t>(l)]);
+            if (cv_l > 0.0 && inv_dt > 0.0) {
+              const long long d_ll = std::llround(len / cv_l * inv_dt);
+              dst_d[l] = (d_ll > 0) ? static_cast<uint32_t>(d_ll) : 0u;
+            } else {
+              dst_d[l] = base_d;
+            }
           }
         }
       }
@@ -2504,7 +2600,6 @@ class SweepWorkerState {
             const uint32_t slot0 = static_cast<uint32_t>((t0_base - d) & Hm1);
             const uint32_t slot1 = (slot0 + 1u) & Hm1_u32;
             const int src_node = p.indices[static_cast<size_t>(nz)];
-            const float wgt = p.weights[static_cast<size_t>(nz)];
             const float *src_base = sbuf + static_cast<size_t>(src_node) *
                                                static_cast<size_t>(src_H_cap) *
                                                static_cast<size_t>(W);
@@ -2512,10 +2607,22 @@ class SweepWorkerState {
                 src_base + static_cast<size_t>(slot0) * static_cast<size_t>(W);
             const float *b1 =
                 src_base + static_cast<size_t>(slot1) * static_cast<size_t>(W);
+            if (pw.has_weights_override) {
+              const float *w_ptr =
+                  pw.weights_w.data() +
+                  static_cast<size_t>(nz) * static_cast<size_t>(W);
 #pragma omp simd
-            for (int l = 0; l < W; ++l) {
-              cx0[l] += wgt * b0[l];
-              cx1[l] += wgt * b1[l];
+              for (int l = 0; l < W; ++l) {
+                cx0[l] += w_ptr[l] * b0[l];
+                cx1[l] += w_ptr[l] * b1[l];
+              }
+            } else {
+              const float wgt = p.weights[static_cast<size_t>(nz)];
+#pragma omp simd
+              for (int l = 0; l < W; ++l) {
+                cx0[l] += wgt * b0[l];
+                cx1[l] += wgt * b1[l];
+              }
             }
           }
           tvb::cfun_post<W>(cfun_id, cx0, cfp);
@@ -2587,6 +2694,11 @@ class SweepWorkerState {
           const uint32_t slot0 = static_cast<uint32_t>((t0_base - d) & Hm1);
           const uint32_t slot1 = (slot0 + 1u) & Hm1_u32;
           const int src_node = p.indices[static_cast<size_t>(nz)];
+          const float *w_ptr =
+              pw.has_weights_override
+                  ? (pw.weights_w.data() +
+                     static_cast<size_t>(nz) * static_cast<size_t>(W))
+                  : nullptr;
           const float wgt = p.weights[static_cast<size_t>(nz)];
           for (int m = 0; m < nms; ++m) {
             float *cx0_m =
@@ -2608,10 +2720,18 @@ class SweepWorkerState {
               const float *b1 =
                   src_ring +
                   (base + static_cast<size_t>(slot1)) * static_cast<size_t>(W);
+              if (w_ptr != nullptr) {
 #pragma omp simd
-              for (int l = 0; l < W; ++l) {
-                cx0_m[l] += wgt * b0[l];
-                cx1_m[l] += wgt * b1[l];
+                for (int l = 0; l < W; ++l) {
+                  cx0_m[l] += w_ptr[l] * b0[l];
+                  cx1_m[l] += w_ptr[l] * b1[l];
+                }
+              } else {
+#pragma omp simd
+                for (int l = 0; l < W; ++l) {
+                  cx0_m[l] += wgt * b0[l];
+                  cx1_m[l] += wgt * b1[l];
+                }
               }
             }
           }
@@ -2812,12 +2932,13 @@ class SweepWorkerState {
 
     auto read_src_edge_w = [&](int src_node, int m, int raw_sv, int hslot,
                                int nz, float *dst_w) {
-      if (!has_delay_interp && !pw.has_cv_override) {
+      const bool has_delay_ov = pw.has_cv_override || pw.has_lengths_override;
+      if (!has_delay_interp && !has_delay_ov) {
         const uint32_t d = static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]);
         read_src_w(src_node, m, raw_sv, hslot, d, dst_w);
         return;
       }
-      if (!has_delay_interp && pw.has_cv_override) {
+      if (!has_delay_interp && has_delay_ov) {
         float tmp[W];
         const uint32_t *d_ptr = pw.idelays_w.data() +
                                 static_cast<size_t>(nz) * static_cast<size_t>(W);
@@ -2833,13 +2954,22 @@ class SweepWorkerState {
         return;
       }
       // Linear / CubicHermite fractional delay interpolation per lane
-      const double len = static_cast<double>(p.lengths[static_cast<size_t>(nz)]);
+      const double base_len =
+          (static_cast<size_t>(nz) < p.lengths.size())
+              ? static_cast<double>(p.lengths[static_cast<size_t>(nz)])
+              : 0.0;
       const uint32_t d_fallback =
           (static_cast<size_t>(nz) < p.idelays.size())
               ? static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)])
               : 0u;
       for (int l = 0; l < W; ++l) {
         const double cv_l = static_cast<double>(pw.cv_w[static_cast<size_t>(l)]);
+        const double len = pw.has_lengths_override
+                               ? static_cast<double>(
+                                     pw.lengths_w[static_cast<size_t>(nz) *
+                                                      static_cast<size_t>(W) +
+                                                  static_cast<size_t>(l)])
+                               : base_len;
         if (cv_l <= 0.0) {
           float tap_w[W];
           read_src_w(src_node, m, raw_sv, hslot, d_fallback, tap_w);
@@ -2935,7 +3065,12 @@ class SweepWorkerState {
             const int i1 = p.indptr[static_cast<size_t>(i + 1)];
             for (int nz = i0; nz < i1; ++nz) {
               const int j = p.indices[static_cast<size_t>(nz)];
-              const float w = p.weights[static_cast<size_t>(nz)];
+              const float w =
+                  pw.has_weights_override
+                      ? pw.weights_w[static_cast<size_t>(nz) *
+                                         static_cast<size_t>(W) +
+                                     static_cast<size_t>(l)]
+                      : p.weights[static_cast<size_t>(nz)];
               for (int m = 0; m < nms; ++m) {
                 read_src_edge_w(j, m, ch.src_cvars[0], ch.hist_cvar_slots[0],
                                 nz, tmp0);
@@ -3089,9 +3224,10 @@ class SweepWorkerState {
         }
       }
 
-      // Fast SIMD path: single mode, no pre, 1 cvar, Ksrc == 1, !stage2, no cv/interp.
-      if (!stage2 && !pw.has_cv_override && !has_delay_interp && nms == 1 &&
-          nmt == 1 && !p.has_pre && n_scv == 1u && Ksrc == 1u) {
+      // Fast SIMD path: single mode, no pre, 1 cvar, Ksrc == 1, !stage2, no cv/len/interp.
+      if (!stage2 && !pw.has_cv_override && !pw.has_lengths_override &&
+          !has_delay_interp && nms == 1 && nmt == 1 && !p.has_pre &&
+          n_scv == 1u && Ksrc == 1u) {
         const float *sbuf =
             src_ring + static_cast<size_t>(ch.hist_cvar_slots[0]) *
                            static_cast<size_t>(n_src_ring) *
@@ -3117,14 +3253,22 @@ class SweepWorkerState {
                  static_cast<uint64_t>(p.idelays[static_cast<size_t>(nz)])) &
                 Hm1);
             const int src_node = p.indices[static_cast<size_t>(nz)];
-            const float wgt = p.weights[static_cast<size_t>(nz)];
             const float *b =
                 sbuf + (static_cast<size_t>(src_node) *
                             static_cast<size_t>(src_H_cap) +
                         static_cast<size_t>(slot)) *
                            static_cast<size_t>(W);
+            if (pw.has_weights_override) {
+              const float *w_ptr =
+                  pw.weights_w.data() +
+                  static_cast<size_t>(nz) * static_cast<size_t>(W);
 #pragma omp simd
-            for (int l = 0; l < W; ++l) cx[l] += wgt * b[l];
+              for (int l = 0; l < W; ++l) cx[l] += w_ptr[l] * b[l];
+            } else {
+              const float wgt = p.weights[static_cast<size_t>(nz)];
+#pragma omp simd
+              for (int l = 0; l < W; ++l) cx[l] += wgt * b[l];
+            }
           }
           tvb::cfun_post<W>(cfun_id, cx, cfp);
           if (roi_rows) {
@@ -3204,6 +3348,11 @@ class SweepWorkerState {
         const int i1 = p.indptr[static_cast<size_t>(j + 1)];
         for (int nz = i0; nz < i1; ++nz) {
           const int src_node = p.indices[static_cast<size_t>(nz)];
+          const float *w_ptr =
+              pw.has_weights_override
+                  ? (pw.weights_w.data() +
+                     static_cast<size_t>(nz) * static_cast<size_t>(W))
+                  : nullptr;
           const float wgt = p.weights[static_cast<size_t>(nz)];
           for (int m = 0; m < nms; ++m) {
             std::fill_n(v_buf_.data(), n_v * static_cast<size_t>(W), 0.0f);
@@ -3230,8 +3379,15 @@ class SweepWorkerState {
                   cfun_id, v_buf_.data(), cfp,
                   xi_tgt_buf_.data() +
                       static_cast<size_t>(xi_m) * static_cast<size_t>(W));
+              if (w_ptr != nullptr) {
 #pragma omp simd
-              for (int l = 0; l < W; ++l) cx_m[l] += wgt * v_buf_[static_cast<size_t>(l)];
+                for (int l = 0; l < W; ++l)
+                  cx_m[l] += w_ptr[l] * v_buf_[static_cast<size_t>(l)];
+              } else {
+#pragma omp simd
+                for (int l = 0; l < W; ++l)
+                  cx_m[l] += wgt * v_buf_[static_cast<size_t>(l)];
+              }
             } else {
               for (int l = 0; l < W; ++l) {
                 float acc = 0.0f;
@@ -3239,7 +3395,8 @@ class SweepWorkerState {
                   acc += v_buf_[cv * static_cast<size_t>(W) +
                                 static_cast<size_t>(l)];
                 }
-                cx_m[l] += wgt * acc;
+                const float wl = (w_ptr != nullptr) ? w_ptr[l] : wgt;
+                cx_m[l] += wl * acc;
               }
             }
           }
@@ -4934,6 +5091,8 @@ class SweepRunner {
       h.update_i32(static_cast<int32_t>(ov.stim_idx));
       h.update_u64(static_cast<uint64_t>(ov.values.size()));
       for (float v : ov.values) h.update_f32(v);
+      h.update_u64(static_cast<uint64_t>(ov.pool_indices.size()));
+      for (int32_t pi_idx : ov.pool_indices) h.update_i32(pi_idx);
     }
     return h.digest();
   }
@@ -5084,11 +5243,27 @@ class SweepRunner {
       add_bytes(detail::checked_mul(
           detail::checked_mul(n_cfp, W, "SweepRunner: budget proj cfp"),
           sizeof(float), "SweepRunner: budget proj cfp bytes"));
-      if (pi < pre_.proj_cv_ovs.size() && !pre_.proj_cv_ovs[pi].empty()) {
-        const size_t n_edges = p.weights.size();
+      const bool has_cv =
+          (pi < pre_.proj_cv_ovs.size() && !pre_.proj_cv_ovs[pi].empty());
+      const bool has_len =
+          (pi < pre_.proj_lengths_ovs.size() && !pre_.proj_lengths_ovs[pi].empty());
+      const bool has_w =
+          (pi < pre_.proj_weights_ovs.size() && !pre_.proj_weights_ovs[pi].empty());
+      const size_t n_edges = p.weights.size();
+      if (has_cv || has_len) {
         add_bytes(detail::checked_mul(
             detail::checked_mul(n_edges, W, "SweepRunner: budget idelays_w"),
             sizeof(uint32_t), "SweepRunner: budget idelays_w bytes"));
+      }
+      if (has_w) {
+        add_bytes(detail::checked_mul(
+            detail::checked_mul(n_edges, W, "SweepRunner: budget weights_w"),
+            sizeof(float), "SweepRunner: budget weights_w bytes"));
+      }
+      if (has_len) {
+        add_bytes(detail::checked_mul(
+            detail::checked_mul(n_edges, W, "SweepRunner: budget lengths_w"),
+            sizeof(float), "SweepRunner: budget lengths_w bytes"));
       }
       if (p.coupling_kind == CouplingKind::PreSigmoidalClassicDynamic) {
         const CompiledSubnet &src =
@@ -5707,21 +5882,52 @@ class SweepRunner {
           }
         };
 
+        auto ensure_presig_proj_ov_guard = [&](bool &ok, std::string &reason,
+                                               const char *backend_name) {
+          if (!ok) return;
+          for (const auto &ov : cfg_.overrides) {
+            if (ov.target != OverrideTarget::ProjectionWeights &&
+                ov.target != OverrideTarget::ProjectionLengths) {
+              continue;
+            }
+            if (ov.index >= 0 &&
+                static_cast<size_t>(ov.index) < net_->projections.size()) {
+              const auto ck =
+                  net_->projections[static_cast<size_t>(ov.index)].coupling_kind;
+              if (ck == CouplingKind::PreSigmoidalClassicDynamic ||
+                  ck == CouplingKind::PreSigmoidalMosaicDynamic) {
+                ok = false;
+                reason =
+                    "PreSigmoidal dynamic coupling with ProjectionWeights/"
+                    "ProjectionLengths is not supported on " +
+                    std::string(backend_name) + " GPU sweep";
+                return;
+              }
+            }
+          }
+        };
+
         SweepBackendSupport sup;
         sup.vulkan_supported =
             vulkan_supports_sweep(*net_, cfg_, &sup.vulkan_reason);
         ensure_neural_ode_label(sup.vulkan_supported, sup.vulkan_reason,
                                 "Vulkan");
+        ensure_presig_proj_ov_guard(sup.vulkan_supported, sup.vulkan_reason,
+                                    "Vulkan");
         sup.vulkan_probe_diag = gpu_detail::cached_vulkan_probe().diagnostic;
 
         sup.metal_supported =
             metal::metal_supports_sweep(*net_, cfg_, &sup.metal_reason);
         ensure_neural_ode_label(sup.metal_supported, sup.metal_reason, "Metal");
+        ensure_presig_proj_ov_guard(sup.metal_supported, sup.metal_reason,
+                                    "Metal");
 
         sup.webgpu_supported =
             webgpu::webgpu_supports_sweep(*net_, cfg_, &sup.webgpu_reason);
         ensure_neural_ode_label(sup.webgpu_supported, sup.webgpu_reason,
                                 "WebGPU");
+        ensure_presig_proj_ov_guard(sup.webgpu_supported, sup.webgpu_reason,
+                                    "WebGPU");
         const auto wg_devs = webgpu::enumerate_webgpu_devices();
         for (const auto &wd : wg_devs) {
           if (!wd.diagnostic.empty()) {
@@ -5756,6 +5962,8 @@ class SweepRunner {
     pre_.proj_param_ovs.resize(n_proj);
     pre_.proj_scale_ovs.resize(n_proj);
     pre_.proj_cv_ovs.assign(n_proj, {});
+    pre_.proj_weights_ovs.assign(n_proj, {});
+    pre_.proj_lengths_ovs.assign(n_proj, {});
     pre_.mon_obsnoise_scale_ovs.resize(n_mon);
     pre_.eff_H_cap.resize(n_sn);
     for (size_t s = 0; s < n_sn; ++s) {
@@ -5795,6 +6003,13 @@ class SweepRunner {
           throw std::invalid_argument(
               "SweepRunner: override values must be finite");
         }
+      }
+      if (!ov.pool_indices.empty() &&
+          ov.target != OverrideTarget::ProjectionWeights &&
+          ov.target != OverrideTarget::ProjectionLengths) {
+        throw std::invalid_argument(
+            "SweepRunner: pool_indices is only supported for "
+            "ProjectionWeights and ProjectionLengths overrides");
       }
 
       switch (ov.target) {
@@ -5940,6 +6155,123 @@ class SweepRunner {
           pre_.proj_cv_ovs[static_cast<size_t>(ov.index)].push_back(oi);
           break;
         }
+        case OverrideTarget::ProjectionWeights: {
+          if (ov.index < 0 || static_cast<size_t>(ov.index) >= n_proj) {
+            throw std::out_of_range(
+                "SweepRunner: ProjectionWeights projection index out of range");
+          }
+          const CompiledProjection &p =
+              net_->projections[static_cast<size_t>(ov.index)];
+          const size_t nnz = p.weights.size();
+          if (nnz == 0u) {
+            throw std::invalid_argument(
+                "SweepRunner: ProjectionWeights requires non-empty projection CSR");
+          }
+          if (!ov.pool_indices.empty()) {
+            if (ov.pool_indices.size() != static_cast<size_t>(cfg_.n_sweep)) {
+              throw std::invalid_argument(
+                  "SweepRunner: ProjectionWeights pool_indices length must equal n_sweep");
+            }
+            if (ov.values.empty() || (ov.values.size() % nnz) != 0u) {
+              throw std::invalid_argument(
+                  "SweepRunner: ProjectionWeights pooled values length must be a positive multiple of nnz");
+            }
+            const int32_t pool_size =
+                static_cast<int32_t>(ov.values.size() / nnz);
+            for (int32_t idx_p : ov.pool_indices) {
+              if (idx_p < 0 || idx_p >= pool_size) {
+                throw std::out_of_range(
+                    "SweepRunner: ProjectionWeights pool_indices entry out of range");
+              }
+            }
+          } else {
+            const size_t expected = detail::checked_mul(
+                static_cast<size_t>(cfg_.n_sweep), nnz,
+                "SweepRunner: ProjectionWeights values size");
+            if (ov.values.size() != expected) {
+              throw std::invalid_argument(
+                  "SweepRunner: ProjectionWeights values length must equal n_sweep * nnz");
+            }
+          }
+          pre_.proj_weights_ovs[static_cast<size_t>(ov.index)].push_back(oi);
+          break;
+        }
+        case OverrideTarget::ProjectionLengths: {
+          if (ov.index < 0 || static_cast<size_t>(ov.index) >= n_proj) {
+            throw std::out_of_range(
+                "SweepRunner: ProjectionLengths projection index out of range");
+          }
+          const CompiledProjection &p =
+              net_->projections[static_cast<size_t>(ov.index)];
+          const size_t nnz = p.weights.size();
+          if (nnz == 0u) {
+            throw std::invalid_argument(
+                "SweepRunner: ProjectionLengths requires non-empty projection CSR");
+          }
+          if (!ov.pool_indices.empty()) {
+            if (ov.pool_indices.size() != static_cast<size_t>(cfg_.n_sweep)) {
+              throw std::invalid_argument(
+                  "SweepRunner: ProjectionLengths pool_indices length must equal n_sweep");
+            }
+            if (ov.values.empty() || (ov.values.size() % nnz) != 0u) {
+              throw std::invalid_argument(
+                  "SweepRunner: ProjectionLengths pooled values length must be a positive multiple of nnz");
+            }
+            const int32_t pool_size =
+                static_cast<int32_t>(ov.values.size() / nnz);
+            for (int32_t idx_p : ov.pool_indices) {
+              if (idx_p < 0 || idx_p >= pool_size) {
+                throw std::out_of_range(
+                    "SweepRunner: ProjectionLengths pool_indices entry out of range");
+              }
+            }
+          } else {
+            const size_t expected = detail::checked_mul(
+                static_cast<size_t>(cfg_.n_sweep), nnz,
+                "SweepRunner: ProjectionLengths values size");
+            if (ov.values.size() != expected) {
+              throw std::invalid_argument(
+                  "SweepRunner: ProjectionLengths values length must equal n_sweep * nnz");
+            }
+          }
+          float max_len = 0.0f;
+          for (float lv : ov.values) {
+            if (!std::isfinite(lv) || lv < 0.0f) {
+              throw std::invalid_argument(
+                  "SweepRunner: ProjectionLengths values must be finite and >= 0");
+            }
+            if (lv > max_len) max_len = lv;
+          }
+          const size_t src_i = static_cast<size_t>(p.src_subnet);
+          const CompiledSubnet &src = net_->subnets[src_i];
+          float min_cv = p.cv;
+          for (size_t cv_oi : pre_.proj_cv_ovs[static_cast<size_t>(ov.index)]) {
+            for (float cv_v : cfg_.overrides[cv_oi].values) {
+              if (cv_v > 0.0f && (min_cv <= 0.0f || cv_v < min_cv)) {
+                min_cv = cv_v;
+              }
+            }
+          }
+          if (max_len > 0.0f && min_cv > 0.0f && src.dt > 0.0) {
+            const double tau_max = static_cast<double>(max_len) /
+                                   (static_cast<double>(min_cv) * src.dt);
+            const int margin = (p.delay_interp == DelayInterp::CubicHermite)
+                                   ? 2
+                                   : (p.delay_interp == DelayInterp::Linear ? 1 : 0);
+            const uint64_t req_horizon = static_cast<uint64_t>(std::max<int64_t>(
+                1, static_cast<int64_t>(std::ceil(tau_max)) + margin + 1));
+            if (req_horizon >= (uint64_t{1} << 29)) {
+              throw std::invalid_argument(
+                  "SweepRunner: ProjectionLengths delay exceeds maximum allowed");
+            }
+            const uint32_t req_h_cap = detail::next_pow2_u32(req_horizon + 2u);
+            if (req_h_cap > pre_.eff_H_cap[src_i]) {
+              pre_.eff_H_cap[src_i] = req_h_cap;
+            }
+          }
+          pre_.proj_lengths_ovs[static_cast<size_t>(ov.index)].push_back(oi);
+          break;
+        }
         case OverrideTarget::SubnetNsig: {
           if (ov.index < 0 || static_cast<size_t>(ov.index) >= n_sn) {
             throw std::out_of_range(
@@ -6038,6 +6370,52 @@ class SweepRunner {
       }
     }
 
+    // Order-independent delay-ring horizon sizing when both ProjectionCv and
+    // ProjectionLengths overrides are present on the same projection.
+    for (size_t pi = 0; pi < n_proj; ++pi) {
+      if (pre_.proj_cv_ovs[pi].empty() || pre_.proj_lengths_ovs[pi].empty()) {
+        continue;
+      }
+      const CompiledProjection &p = net_->projections[pi];
+      const size_t src_i = static_cast<size_t>(p.src_subnet);
+      const CompiledSubnet &src = net_->subnets[src_i];
+      float min_cv = p.cv;
+      for (size_t cv_oi : pre_.proj_cv_ovs[pi]) {
+        for (float cv_v : cfg_.overrides[cv_oi].values) {
+          if (cv_v > 0.0f && (min_cv <= 0.0f || cv_v < min_cv)) {
+            min_cv = cv_v;
+          }
+        }
+      }
+      float max_len = 0.0f;
+      for (float lv : p.lengths) {
+        if (lv > max_len) max_len = lv;
+      }
+      for (size_t len_oi : pre_.proj_lengths_ovs[pi]) {
+        for (float lv : cfg_.overrides[len_oi].values) {
+          if (lv > max_len) max_len = lv;
+        }
+      }
+      if (max_len > 0.0f && min_cv > 0.0f && src.dt > 0.0) {
+        const double tau_max = static_cast<double>(max_len) /
+                               (static_cast<double>(min_cv) * src.dt);
+        const int margin = (p.delay_interp == DelayInterp::CubicHermite)
+                               ? 2
+                               : (p.delay_interp == DelayInterp::Linear ? 1 : 0);
+        const uint64_t req_horizon = static_cast<uint64_t>(std::max<int64_t>(
+            1, static_cast<int64_t>(std::ceil(tau_max)) + margin + 1));
+        if (req_horizon >= (uint64_t{1} << 29)) {
+          throw std::invalid_argument(
+              "SweepRunner: combined ProjectionCv + ProjectionLengths delay "
+              "exceeds maximum allowed");
+        }
+        const uint32_t req_h_cap = detail::next_pow2_u32(req_horizon + 2u);
+        if (req_h_cap > pre_.eff_H_cap[src_i]) {
+          pre_.eff_H_cap[src_i] = req_h_cap;
+        }
+      }
+    }
+
     // Validate optional initial_states.
     if (!cfg_.initial_states.empty()) {
       if (cfg_.initial_states.size() != n_sn) {
@@ -6115,7 +6493,8 @@ class SweepRunner {
                         p.coupling_kind != CouplingKind::PreSigmoidalMosaicDynamic &&
                         p.coupling_kind != CouplingKind::PreSigmoidalClassicDynamic &&
                         p.delay_interp == DelayInterp::Nearest &&
-                        pre_.proj_cv_ovs[pi].empty() && min_d_ge1;
+                        pre_.proj_cv_ovs[pi].empty() &&
+                        pre_.proj_lengths_ovs[pi].empty() && min_d_ge1;
         pre_.proj_can_2step[pi] = ok ? 1u : 0u;
         if (!ok) all_proj_2step = false;
       }

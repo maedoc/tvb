@@ -63,17 +63,20 @@ fn read_ring_interp(src_s: u32, slot: u32, raw_sv: u32, node: u32, mode: u32,
                     hist_n_nodes: u32, src_n_nodes: u32, src_n_modes: u32, H_cap: u32,
                     src_is_roi: u32, base_slot: u32, stage2: u32, mr_interp: u32,
                     mr_alpha: f32, src_xi_roi_off: u32, delay_interp: u32,
-                    has_cv_ov: u32, cv_const: f32, idelays_off: u32, idelays_w_off: u32,
-                    lengths_off: u32, cv_w_off: u32, nz: u32,
+                    has_cv_ov: u32, has_lengths_ov: u32, cv_const: f32, idelays_off: u32,
+                    idelays_w_off: u32, lengths_off: u32, lengths_w_off: u32,
+                    cv_w_off: u32, nz: u32,
                     row: u32, B_stride: u32) -> f32 {
   var cv_val: f32 = cv_const;
   if (has_cv_ov != 0u) {
     cv_val = sim_f32(cv_w_off + row);
   }
-  let can_frac: bool = (delay_interp != 0u) && (lengths_off != 0xFFFFFFFFu) && (cv_val > 0.0);
+  let has_delay_ov: bool = (has_cv_ov != 0u) || (has_lengths_ov != 0u);
+  let has_any_len: bool = (lengths_off != 0xFFFFFFFFu) || (has_lengths_ov != 0u);
+  let can_frac: bool = (delay_interp != 0u) && has_any_len && (cv_val > 0.0);
   if (!can_frac) {
     var idelay: u32;
-    if (has_cv_ov != 0u) {
+    if (has_delay_ov) {
       idelay = sim_words[idelays_w_off + nz * B_stride + row];
     } else {
       idelay = static_words[idelays_off + nz];
@@ -82,7 +85,13 @@ fn read_ring_interp(src_s: u32, slot: u32, raw_sv: u32, node: u32, mode: u32,
                         src_n_modes, H_cap, src_is_roi, base_slot, stage2, mr_interp,
                         mr_alpha, src_xi_roi_off, idelay, row, B_stride);
   }
-  let length: fp64 = fp64_from_float(st_f32(lengths_off + nz));
+  var len_f: f32;
+  if (has_lengths_ov != 0u) {
+    len_f = sim_f32(lengths_w_off + nz * B_stride + row);
+  } else {
+    len_f = st_f32(lengths_off + nz);
+  }
+  let length: fp64 = fp64_from_float(len_f);
   let cv: fp64 = fp64_from_float(cv_val);
   let dt_src: fp64 = fp64_from_float(bitcast<f32>(sn_desc(src_s, 22u)));
   var d_exact: fp64 = fp64_div(length, fp64_mul(cv, dt_src));
@@ -198,6 +207,11 @@ fn main(
   let scale_off: u32 = pr_desc(pi, 24u);
   let cv_w_off: u32 = pr_desc(pi, 25u);
   let idelays_w_off: u32 = pr_desc(pi, 26u);
+  let weights_w_off: u32 = pr_desc(pi, 29u);
+  let lengths_w_off: u32 = pr_desc(pi, 30u);
+  let ov_flags: u32 = pr_desc(pi, 31u);
+  let has_weights_ov: u32 = ov_flags & 1u;
+  let has_lengths_ov: u32 = (ov_flags >> 1u) & 1u;
 
   let write_post_c: bool = (pc.u1 & 2u) != 0u;
   let tgt_nodes: u32 = sn_desc(tgt_s, 3u);
@@ -278,7 +292,12 @@ fn main(
         var gx1: f32 = 0.0;
         for (var nz: u32 = e_beg; nz < e_end; nz += 1u) {
           let col: u32 = static_words[indices_off + nz];
-          let w: f32 = st_f32(weights_off + nz);
+          var w: f32;
+          if (has_weights_ov != 0u) {
+            w = sim_f32(weights_w_off + nz * B_stride + row);
+          } else {
+            w = st_f32(weights_off + nz);
+          }
           let idelay: u32 = static_words[idelays_off + nz];
           let rs0: u32 = (base_slot - idelay) & hm1;
           let rs1: u32 = (rs0 + 1u) & hm1;
@@ -353,17 +372,24 @@ fn main(
       var gx: f32 = 0.0;
       for (var nz: u32 = e_beg; nz < e_end; nz += 1u) {
         let col: u32 = static_words[indices_off + nz];
-        let w: f32 = st_f32(weights_off + nz);
+        var w: f32;
+        if (has_weights_ov != 0u) {
+          w = sim_f32(weights_w_off + nz * B_stride + row);
+        } else {
+          w = st_f32(weights_off + nz);
+        }
         let v0: f32 = read_ring_interp(src_s, slot0, raw_sv0, col, ms, src_hist_nodes, src_nodes, src_modes,
                                        H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
-                                       src_xi_roi_off, delay_interp, has_cv_ov, cv_const, idelays_off,
-                                       idelays_w_off, lengths_off, cv_w_off, nz, row, B_stride);
+                                       src_xi_roi_off, delay_interp, has_cv_ov, has_lengths_ov,
+                                       cv_const, idelays_off, idelays_w_off, lengths_off,
+                                       lengths_w_off, cv_w_off, nz, row, B_stride);
         var v1: f32 = 0.0;
         if (slot1 != 0xFFFFFFFFu) {
           v1 = read_ring_interp(src_s, slot1, raw_sv1, col, ms, src_hist_nodes, src_nodes, src_modes,
                                 H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
-                                src_xi_roi_off, delay_interp, has_cv_ov, cv_const, idelays_off,
-                                idelays_w_off, lengths_off, cv_w_off, nz, row, B_stride);
+                                src_xi_roi_off, delay_interp, has_cv_ov, has_lengths_ov,
+                                cv_const, idelays_off, idelays_w_off, lengths_off,
+                                lengths_w_off, cv_w_off, nz, row, B_stride);
         }
         var pre_v: f32;
         if (has_pre != 0u || cfun_id >= 3) {
