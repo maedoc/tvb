@@ -1539,28 +1539,28 @@ Element TuiApp::render_top_bar(const TuiPalette& pal, int cols) {
 }
 
 Element TuiApp::render_left_sidebar(const TuiPalette& pal) {
-  Elements rows;
+  Elements top_rows;
 
   // 1. BRANCHES
-  rows.push_back(text("BRANCHES") | bold | color(fg_c(pal.secondary)));
+  top_rows.push_back(text("BRANCHES") | bold | color(fg_c(pal.secondary)));
   for (const auto& b : session_.branches()) {
     const bool act = (b.id == session_.active_branch_id());
     std::string line = (act ? "\xE2\x96\xB8 \xE2\x91\x82 " : "  \xE2\x91\x82 ") +
-                       trunc_str(b.name, 16);
+                       trunc_str(b.name, 17);
     Element el = text(line);
     if (act) el = el | bold | color(fg_c(pal.accent));
     else el = el | color(fg_c(pal.text_dim));
-    rows.push_back(make_hit(std::move(el), HitTarget{HitKind::SelectBranch, b.id, {}, 0, 10, false}));
+    top_rows.push_back(make_hit(std::move(el), HitTarget{HitKind::SelectBranch, b.id, {}, 0, 10, false}));
   }
 
-  rows.push_back(separator() | color(fg_c(pal.border)));
+  top_rows.push_back(separator() | color(fg_c(pal.border)));
 
   // 2. SESSION OUTLINE
   const auto cells = session_.active_branch_cells();
-  rows.push_back(text("SESSION OUTLINE (" + std::to_string(cells.size()) + ")") |
-                 bold | color(fg_c(pal.secondary)));
+  top_rows.push_back(text("SESSION OUTLINE (" + std::to_string(cells.size()) + ")") |
+                     bold | color(fg_c(pal.secondary)));
   if (cells.empty()) {
-    rows.push_back(text("  (empty stream)") | color(fg_c(pal.text_dim)));
+    top_rows.push_back(text("  (empty stream)") | color(fg_c(pal.text_dim)));
   } else {
     for (const auto* c : cells) {
       const bool foc = (c->id == focused_cell_id_);
@@ -1588,7 +1588,7 @@ Element TuiApp::render_left_sidebar(const TuiPalette& pal) {
         default:
           break;
       }
-      std::string lbl = "#" + std::to_string(c->seq_num) + " " + trunc_str(c->tool_id, 15);
+      std::string lbl = "#" + std::to_string(c->seq_num) + " " + trunc_str(c->tool_id, 16);
       Element row = hbox({
           text(lbl) | flex_shrink,
           filler(),
@@ -1596,32 +1596,86 @@ Element TuiApp::render_left_sidebar(const TuiPalette& pal) {
       });
       if (foc) row = row | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
       else row = row | color(fg_c(pal.text));
-      rows.push_back(make_hit(std::move(row), HitTarget{HitKind::SelectCell, c->id, {}, 0, 10, false}));
+      top_rows.push_back(make_hit(std::move(row), HitTarget{HitKind::SelectCell, c->id, {}, 0, 10, false}));
     }
   }
 
-  rows.push_back(separator() | color(fg_c(pal.border)));
+  top_rows.push_back(separator() | color(fg_c(pal.border)));
 
   // 3. PROJECT DATA (N)
-  rows.push_back(text("PROJECT DATA (" + std::to_string(project_records_.size()) + ")") |
-                 bold | color(fg_c(pal.secondary)));
+  top_rows.push_back(text("PROJECT DATA (" + std::to_string(project_records_.size()) + ")") |
+                     bold | color(fg_c(pal.secondary)));
   if (project_records_.empty()) {
-    rows.push_back(text("  (no datatypes)") | color(fg_c(pal.text_dim)));
+    top_rows.push_back(text("  (no datatypes)") | color(fg_c(pal.text_dim)));
   } else {
-    const size_t max_show = std::min<size_t>(project_records_.size(), 12u);
+    const size_t max_show = std::min<size_t>(project_records_.size(), 10u);
     for (size_t i = 0; i < max_show; ++i) {
       const auto& r = project_records_[project_records_.size() - 1u - i];
       const std::string bdg = "[" + short_badge(r.type) + "] ";
-      rows.push_back(hbox({
+      top_rows.push_back(hbox({
           text(bdg) | color(fg_c(pal.secondary)),
           text(trunc_str(r.title, 15)) | color(fg_c(pal.text)),
       }));
     }
   }
 
-  return vbox(std::move(rows)) | vscroll_indicator | yframe |
+  // STICKY BOTTOM: WORK QUEUE + RESOURCE MONITOR (TELEMETRY)
+  Elements bottom_sticky;
+  const auto q = jobs_.queue_snapshot();
+  bottom_sticky.push_back(hbox({
+      text("WORK QUEUE") | bold | color(fg_c(pal.secondary)),
+      filler(),
+      make_hit(text("[Q]") | bold | color(fg_c(pal.accent)),
+               HitTarget{HitKind::OpenQueue, {}, {}, 0, 10, false}),
+  }));
+  if (q.has_active) {
+    bottom_sticky.push_back(text(trunc_str(q.active_title, 23)) | bold | color(fg_c(pal.accent)));
+    bottom_sticky.push_back(
+        text(stepped_bar_str(q.active_progress_01, 12) + " " +
+             std::to_string(static_cast<int>(std::round(q.active_progress_01 * 100.0))) + "%") |
+        color(fg_c(pal.text)));
+  } else {
+    bottom_sticky.push_back(text("Status: IDLE") | color(fg_c(pal.text_dim)));
+  }
+  bottom_sticky.push_back(text("Q:" + std::to_string(q.queued.size()) +
+                               "  Done:" + std::to_string(q.session_completed_count) +
+                               (q.total_eta_s >= 0.0
+                                    ? (" ETA " + app::format_duration_short(q.total_eta_s))
+                                    : "")) |
+                          color(fg_c(pal.text_dim)));
+
+  bottom_sticky.push_back(separator() | color(fg_c(pal.border)));
+
+  const auto& s = resource_monitor_.snapshot();
+  bottom_sticky.push_back(text("RESOURCE MONITOR") | bold | color(fg_c(pal.secondary)));
+  char tbuf[64];
+  std::snprintf(tbuf, sizeof(tbuf), "CPU %4.1f%% (%dc)", s.sys_cpu_pct, s.logical_cores);
+  bottom_sticky.push_back(text(tbuf) | color(fg_c(pal.accent)));
+  bottom_sticky.push_back(text("RAM " + core::format_bytes(s.proc_rss_bytes) +
+                               " | " + core::format_bytes(s.total_tvb_disk_bytes)) |
+                          color(fg_c(pal.text_dim)));
+
+  const auto& cpu_h = resource_monitor_.sys_cpu_history();
+  auto spark = canvas(44, 10, [cpu_h, pal](Canvas& c) {
+    if (cpu_h.size() < 2u) return;
+    const size_t n = cpu_h.size();
+    for (size_t i = 1; i < n; ++i) {
+      const int x0 = static_cast<int>(((i - 1) * 43) / (n - 1));
+      const int x1 = static_cast<int>((i * 43) / (n - 1));
+      const int y0 = 9 - static_cast<int>(std::clamp(cpu_h[i - 1] / 100.0f, 0.0f, 1.0f) * 8.0f);
+      const int y1 = 9 - static_cast<int>(std::clamp(cpu_h[i] / 100.0f, 0.0f, 1.0f) * 8.0f);
+      c.DrawPointLine(x0, y0, x1, y1, fg_c(pal.accent));
+    }
+  });
+  bottom_sticky.push_back(std::move(spark));
+
+  return vbox({
+             vbox(std::move(top_rows)) | vscroll_indicator | yframe | flex,
+             separator() | color(fg_c(pal.border)),
+             vbox(std::move(bottom_sticky)),
+         }) |
          borderStyled(LIGHT, fg_c(pal.border)) | bgcolor(fg_c(pal.bg_panel)) |
-         size(WIDTH, EQUAL, 25);
+         size(WIDTH, EQUAL, 26);
 }
 
 Element TuiApp::render_viz_brain_cell(const tvb::workbench::SessionCell& cell,
@@ -1890,14 +1944,55 @@ Element TuiApp::render_cell_card(const tvb::workbench::SessionCell& cell,
 }
 
 Element TuiApp::render_empty_welcome(const TuiPalette& pal) {
+  const int right_w = effective_show_right(last_render_cols_)
+                          ? std::clamp((last_render_cols_ * 31) / 100, 38, 54)
+                          : 0;
+  const int left_w = effective_show_left(last_render_cols_) ? 26 : 0;
+  const int center_w = last_render_cols_ - left_w - right_w;
+  const bool horizontal_cards = (center_w >= 86);
+
   auto make_starter = [&](int idx, const std::string& num, const std::string& title,
                           const std::string& desc) {
-    Element box_el = vbox({
-        text(num + " " + title) | bold | color(fg_c(pal.accent)),
-        text(desc) | color(fg_c(pal.text_dim)),
-    }) | borderStyled(ROUNDED, fg_c(pal.border)) | bgcolor(fg_c(pal.bg_panel)) | flex;
+    Element box_el;
+    if (horizontal_cards) {
+      box_el = vbox({
+                   text(num + " " + title) | bold | color(fg_c(pal.accent)),
+                   paragraph(desc) | color(fg_c(pal.text_dim)),
+               }) |
+               borderStyled(ROUNDED, fg_c(pal.border)) | bgcolor(fg_c(pal.bg_panel)) | flex;
+    } else {
+      box_el = hbox({
+                   text(" " + num + " " + title) | bold | color(fg_c(pal.accent)),
+                   text("  \xE2\x80\x94  " + desc) | color(fg_c(pal.text_dim)) | flex_shrink,
+                   filler(),
+               }) |
+               borderStyled(ROUNDED, fg_c(pal.border)) | bgcolor(fg_c(pal.bg_panel));
+    }
     return make_hit(std::move(box_el), HitTarget{HitKind::StarterCard, {}, {}, idx, 10, false});
   };
+
+  Element cards_el;
+  if (horizontal_cards) {
+    cards_el = hbox({
+        make_starter(0, "[1]", "MPR Bifurcation Map",
+                     "Phase portrait + 1D S-curve + 2D Fold/Cusp"),
+        text(" "),
+        make_starter(1, "[2]", "Synthetic Brain Kit",
+                     "16-region brain kit + live Braille 2D projection"),
+        text(" "),
+        make_starter(2, "[3]", "Simulate & Analyze",
+                     "Mosaic simulation -> FC + Fourier PSD + MSE"),
+    });
+  } else {
+    cards_el = vbox({
+        make_starter(0, "[1]", "MPR Bifurcation Map",
+                     "Phase portrait + 1D S-curve + 2D Fold/Cusp"),
+        make_starter(1, "[2]", "Synthetic Brain Kit",
+                     "16-region brain kit + live Braille 2D projection"),
+        make_starter(2, "[3]", "Simulate & Analyze",
+                     "Mosaic simulation -> FC + Fourier PSD + MSE"),
+    });
+  }
 
   return vbox({
       filler(),
@@ -1913,16 +2008,7 @@ Element TuiApp::render_empty_welcome(const TuiPalette& pal) {
           text(""),
           text("QUICK-START TEMPLATES (click or press 1 / 2 / 3):") | bold |
               color(fg_c(pal.secondary)) | hcenter,
-          hbox({
-              make_starter(0, "[1]", "MPR Bifurcation Map",
-                           "Phase portrait + 1D S-curve + 2D Fold/Cusp"),
-              text(" "),
-              make_starter(1, "[2]", "Synthetic Brain Kit",
-                           "16-region brain kit + live Braille 3D view"),
-              text(" "),
-              make_starter(2, "[3]", "Simulate & Analyze",
-                           "Mosaic simulation -> FC + Fourier PSD + MSE"),
-          }),
+          std::move(cards_el),
       }) | borderStyled(ROUNDED, fg_c(pal.border)) | bgcolor(fg_c(pal.bg_dark)),
       filler(),
   }) | flex;
@@ -2032,20 +2118,30 @@ Element TuiApp::render_center_stage(const TuiPalette& pal, int rows) {
 }
 
 Element TuiApp::render_right_sidebar(const TuiPalette& pal) {
-  Elements rows;
+  const int right_w = std::clamp((last_render_cols_ * 31) / 100, 38, 54);
+  Elements top_rows;
 
-  // 1. FOCUSED CELL INSPECTOR
-  rows.push_back(text("CELL INSPECTOR") | bold | color(fg_c(pal.secondary)));
+  // 1. HEADER & TOOL DOCS
   if (const auto* cell = session_.find_cell(focused_cell_id_)) {
     const auto* spec = workbench_.find_tool(cell->tool_id);
-    rows.push_back(text("#" + std::to_string(cell->seq_num) + " " + cell->title) |
-                   bold | color(fg_c(pal.accent)));
-    rows.push_back(text(cell->tool_id) | color(fg_c(pal.text_dim)));
-    if (spec && !spec->description.empty()) {
-      rows.push_back(paragraph(spec->description) | color(fg_c(pal.text_dim)));
-    }
+    const std::string mode_tag =
+        spec ? (spec->category + " \xC2\xB7 " +
+                (spec->exec_mode == tvb::workbench::ToolExecMode::Interactive ? "Interactive" : "Queued"))
+             : "tool";
+    top_rows.push_back(hbox({
+        text("CELL INSPECTOR") | bold | color(fg_c(pal.secondary)),
+        filler(),
+        text("[" + mode_tag + "]") | color(fg_c(pal.text_dim)),
+    }));
+    top_rows.push_back(text("#" + std::to_string(cell->seq_num) + " " + cell->title) |
+                       bold | color(fg_c(pal.accent)));
+    top_rows.push_back(hbox({
+        text(cell->tool_id) | color(fg_c(pal.text)),
+        filler(),
+        text("\xE2\x91\x82 " + cell->branch_id) | color(fg_c(pal.text_dim)),
+    }));
 
-    // Runtime vs auto-rerun policy
+    // Execution state & auto-rerun policy
     const auto& pol = session_.policy();
     std::string policy_line;
     if (!pol.enabled) {
@@ -2059,94 +2155,191 @@ Element TuiApp::render_right_sidebar(const TuiPalette& pal) {
                     format_compact_num(pol.threshold_ms / 1000.0, false) + "s" +
                     (fast ? " (auto)" : " (manual)");
     }
-    rows.push_back(text("Exec: " + policy_line) | color(fg_c(pal.secondary)));
-
-    if (!cell->input_bindings.empty()) {
-      rows.push_back(text("Bindings:") | bold | color(fg_c(pal.text)));
-      for (const auto& [port, tgt] : cell->input_bindings) {
-        rows.push_back(text(" " + trunc_str(port, 12) + " \xE2\x86\x90 " +
-                            format_binding_label(tgt)) | color(fg_c(pal.secondary)));
-      }
+    top_rows.push_back(text("State: " + std::string(tvb::workbench::cell_state_name(cell->state)) +
+                            "  |  " + policy_line) |
+                       color(fg_c(pal.secondary)));
+    if (!cell->error.empty()) {
+      top_rows.push_back(paragraph("ERROR: " + cell->error) | bold | color(fg_c(pal.danger)));
     }
 
-    if (cell->params.is_object() && !cell->params.empty()) {
-      rows.push_back(text("Parameters:") | bold | color(fg_c(pal.text)));
-      for (auto it = cell->params.begin(); it != cell->params.end(); ++it) {
-        if (it.key() == "params" && it.value().is_object()) {
-          for (auto pit = it.value().begin(); pit != it.value().end(); ++pit) {
-            rows.push_back(text(" " + pit.key() + " = " + trunc_str(pit.value().dump(), 18)) |
-                           color(fg_c(pal.text_dim)));
+    // Documentation block
+    if (spec && !spec->description.empty()) {
+      top_rows.push_back(separator() | color(fg_c(pal.border)));
+      top_rows.push_back(text("DOCS") | bold | color(fg_c(pal.secondary)));
+      top_rows.push_back(paragraph(spec->description) | color(fg_c(pal.text_dim)));
+    }
+
+    // 2. INPUT BINDINGS (with datatype filter & click-to-cycle)
+    if (!cell->input_bindings.empty()) {
+      top_rows.push_back(separator() | color(fg_c(pal.border)));
+      top_rows.push_back(text("INPUT BINDINGS") | bold | color(fg_c(pal.secondary)));
+      for (const auto& [port, tgt] : cell->input_bindings) {
+        std::string filter;
+        std::string pdesc;
+        if (spec) {
+          for (const auto& p : spec->params) {
+            if (p.name == port) {
+              filter = p.datatype_filter;
+              pdesc = p.description;
+              break;
+            }
           }
-        } else {
-          rows.push_back(text(" " + trunc_str(it.key(), 12) + " = " +
-                              trunc_str(it.value().dump(), 14)) | color(fg_c(pal.text_dim)));
+        }
+        Element bind_row = make_hit(
+            hbox({
+                text(" " + port + " ") | bold | color(fg_c(pal.text)),
+                text("\xE2\x86\x90 " + format_binding_label(tgt, filter)) | color(fg_c(pal.secondary)),
+                filler(),
+                text(filter.empty() ? "" : ("(" + filter + ")")) | color(fg_c(pal.text_dim)),
+            }),
+            HitTarget{HitKind::ParamBinding, cell->id, port, 0, 10, false});
+        top_rows.push_back(std::move(bind_row));
+        if (!pdesc.empty()) {
+          top_rows.push_back(paragraph("   " + pdesc) | color(fg_c(pal.text_dim)));
         }
       }
     }
 
-    if (!cell->output_gids.empty()) {
-      rows.push_back(text("Outputs (" + std::to_string(cell->output_gids.size()) + "):") |
-                     bold | color(fg_c(pal.text)));
-      const size_t no = std::min<size_t>(cell->output_gids.size(), 5u);
-      for (size_t i = 0; i < no; ++i) {
-        const std::string ty = (i < cell->output_types.size()) ? short_badge(cell->output_types[i]) : "DT";
-        rows.push_back(text(" [" + ty + "] " + cell->output_gids[i].substr(0, 8)) |
-                       color(fg_c(pal.accent)));
+    // 3. PARAMETERS & PER-PARAM DOCS
+    top_rows.push_back(separator() | color(fg_c(pal.border)));
+    top_rows.push_back(text("PARAMETERS") | bold | color(fg_c(pal.secondary)));
+    bool any_param = false;
+    if (spec) {
+      for (const auto& p : spec->params) {
+        if (p.kind == tvb::workbench::ParamKind::DatatypeRef) continue;
+        any_param = true;
+        std::string val_str = "(default)";
+        if (cell->params.is_object() && cell->params.contains(p.name)) {
+          const auto& v = cell->params[p.name];
+          if (v.is_object()) {
+            val_str = "{...}";
+          } else if (v.is_string()) {
+            val_str = v.get<std::string>();
+          } else {
+            val_str = v.dump();
+          }
+        } else if (!p.default_value.is_null()) {
+          val_str = p.default_value.is_string() ? p.default_value.get<std::string>()
+                                                : p.default_value.dump();
+        }
+        std::string range_str;
+        if (p.has_range) {
+          const bool is_i = (p.kind == tvb::workbench::ParamKind::Int);
+          range_str = " [" + format_compact_num(p.min_val, is_i) + ".." +
+                      format_compact_num(p.max_val, is_i) + "]";
+        } else if (!p.enum_choices.empty()) {
+          range_str = " (enum:" + std::to_string(p.enum_choices.size()) + ")";
+        }
+        top_rows.push_back(hbox({
+            text(" " + p.name + " = ") | bold | color(fg_c(pal.text)),
+            text(trunc_str(val_str, 18)) | color(fg_c(pal.accent)),
+            text(range_str) | color(fg_c(pal.text_dim)),
+        }));
+        if (!p.description.empty()) {
+          top_rows.push_back(paragraph("   " + p.description) | color(fg_c(pal.text_dim)));
+        }
       }
     }
-  } else {
-    rows.push_back(text("No cell selected.") | color(fg_c(pal.text_dim)));
-  }
-
-  rows.push_back(separator() | color(fg_c(pal.border)));
-
-  // 2. WORK QUEUE
-  const auto q = jobs_.queue_snapshot();
-  rows.push_back(text("WORK QUEUE") | bold | color(fg_c(pal.secondary)));
-  if (q.has_active) {
-    rows.push_back(text(trunc_str(q.active_title, 28)) | bold | color(fg_c(pal.accent)));
-    rows.push_back(text(stepped_bar_str(q.active_progress_01, 14) + " " +
-                        std::to_string(static_cast<int>(std::round(q.active_progress_01 * 100.0))) + "%") |
-                   color(fg_c(pal.text)));
-  } else {
-    rows.push_back(text("Status: IDLE") | color(fg_c(pal.text_dim)));
-  }
-  rows.push_back(text("Queued: " + std::to_string(q.queued.size()) +
-                      "  Done: " + std::to_string(q.session_completed_count)) |
-                 color(fg_c(pal.text_dim)));
-  rows.push_back(make_hit(
-      text("[Open Queue (Q)]") | bold | color(fg_c(pal.secondary)),
-      HitTarget{HitKind::OpenQueue, {}, {}, 0, 10, false}));
-
-  rows.push_back(separator() | color(fg_c(pal.border)));
-
-  // 3. TELEMETRY + Braille CPU Sparkline
-  const auto& s = resource_monitor_.snapshot();
-  rows.push_back(text("TELEMETRY") | bold | color(fg_c(pal.secondary)));
-  char tbuf[96];
-  std::snprintf(tbuf, sizeof(tbuf), "CPU %4.1f%%  (%d cores)", s.sys_cpu_pct, s.logical_cores);
-  rows.push_back(text(tbuf) | color(fg_c(pal.accent)));
-  rows.push_back(text("RAM " + core::format_bytes(s.proc_rss_bytes) +
-                      "  Disk " + core::format_bytes(s.total_tvb_disk_bytes)) |
-                 color(fg_c(pal.text_dim)));
-
-  const auto& cpu_h = resource_monitor_.sys_cpu_history();
-  auto spark = canvas(48, 12, [cpu_h, pal](Canvas& c) {
-    if (cpu_h.size() < 2u) return;
-    const size_t n = cpu_h.size();
-    for (size_t i = 1; i < n; ++i) {
-      const int x0 = static_cast<int>(((i - 1) * 47) / (n - 1));
-      const int x1 = static_cast<int>((i * 47) / (n - 1));
-      const int y0 = 11 - static_cast<int>(std::clamp(cpu_h[i - 1] / 100.0f, 0.0f, 1.0f) * 10.0f);
-      const int y1 = 11 - static_cast<int>(std::clamp(cpu_h[i] / 100.0f, 0.0f, 1.0f) * 10.0f);
-      c.DrawPointLine(x0, y0, x1, y1, fg_c(pal.accent));
+    // Nested model params (e.g., dyn.phase_plane_2d / continue_1d / continue_codim2)
+    if (cell->params.is_object() && cell->params.contains("params") &&
+        cell->params["params"].is_object() && !cell->params["params"].empty()) {
+      any_param = true;
+      const std::string model_name = cell->params.value("model", std::string(""));
+      top_rows.push_back(text(" Model params (" + (model_name.empty() ? "node" : model_name) + "):") |
+                         bold | color(fg_c(pal.text)));
+      for (auto pit = cell->params["params"].begin(); pit != cell->params["params"].end(); ++pit) {
+        std::string rtxt;
+        std::string doc_txt;
+        if (const auto* mp = find_model_param_meta(model_name, pit.key())) {
+          if (mp->hi > mp->lo) {
+            rtxt = " [" + format_compact_num(mp->lo, false) + ".." +
+                   format_compact_num(mp->hi, false) + "]";
+          }
+          doc_txt = mp->doc;
+        }
+        top_rows.push_back(hbox({
+            text("   " + pit.key() + " = ") | color(fg_c(pal.text)),
+            text(trunc_str(pit.value().dump(), 14)) | color(fg_c(pal.accent)),
+            text(rtxt) | color(fg_c(pal.text_dim)),
+        }));
+        if (!doc_txt.empty()) {
+          top_rows.push_back(paragraph("     " + doc_txt) | color(fg_c(pal.text_dim)));
+        }
+      }
     }
-  });
-  rows.push_back(std::move(spark));
+    if (!any_param) {
+      top_rows.push_back(text("  (no editable parameters)") | color(fg_c(pal.text_dim)));
+    }
 
-  return vbox(std::move(rows)) | vscroll_indicator | yframe |
+    // 4. OUTPUTS & SCENES
+    if (!cell->output_gids.empty() || !cell->scenes.empty()) {
+      top_rows.push_back(separator() | color(fg_c(pal.border)));
+      top_rows.push_back(text("OUTPUTS (" + std::to_string(cell->output_gids.size()) +
+                              " data, " + std::to_string(cell->scenes.size()) + " plot)") |
+                         bold | color(fg_c(pal.secondary)));
+      const size_t no = std::min<size_t>(cell->output_gids.size(), 6u);
+      for (size_t i = 0; i < no; ++i) {
+        const std::string ty = (i < cell->output_types.size()) ? short_badge(cell->output_types[i]) : "DT";
+        std::string title_hint = cell->output_gids[i].substr(0, std::min<size_t>(8, cell->output_gids[i].size()));
+        for (const auto& rec : project_records_) {
+          if (rec.gid == cell->output_gids[i] && !rec.title.empty()) {
+            title_hint = trunc_str(rec.title, 24) + " (" + title_hint + ")";
+            break;
+          }
+        }
+        top_rows.push_back(hbox({
+            text(" [" + ty + "] ") | color(fg_c(pal.accent)),
+            text(title_hint) | color(fg_c(pal.text)),
+        }));
+      }
+      if (!cell->scenes.empty()) {
+        const int si = std::clamp(cell->active_scene_idx, 0, static_cast<int>(cell->scenes.size()) - 1);
+        const auto& sc = cell->scenes[static_cast<size_t>(si)];
+        top_rows.push_back(text(" Plot: " + trunc_str(sc.title, right_w - 10)) | color(fg_c(pal.text)));
+        for (size_t m = 0; m < std::min<size_t>(sc.markers.size(), 4u); ++m) {
+          top_rows.push_back(paragraph("  * " + sc.markers[m].label + ": " + sc.markers[m].detail) |
+                             color(fg_c(pal.text_dim)));
+        }
+      }
+    }
+
+    // 5. CELL EXECUTION LOGS (sticky/dedicated bottom panel of right inspector)
+    Elements log_rows;
+    log_rows.push_back(text("EXECUTION LOGS (" + std::to_string(cell->logs.size()) + ")") |
+                       bold | color(fg_c(pal.secondary)));
+    if (cell->logs.empty()) {
+      log_rows.push_back(text("  (no runs recorded yet — press [r])") | color(fg_c(pal.text_dim)));
+    } else {
+      const size_t n_logs = cell->logs.size();
+      const size_t start = (n_logs > 8u) ? (n_logs - 8u) : 0u;
+      for (size_t i = start; i < n_logs; ++i) {
+        const auto& ln = cell->logs[i];
+        Rgb lc = pal.text_dim;
+        if (ln.find("ERROR") != std::string::npos) lc = pal.danger;
+        else if (ln.find("STALE") != std::string::npos || ln.find("CANCEL") != std::string::npos) lc = pal.warn;
+        else if (ln.find("OK (") != std::string::npos) lc = pal.accent;
+        else if (ln.find("Queued") != std::string::npos || ln.find("Run ") != std::string::npos) lc = pal.secondary;
+        log_rows.push_back(paragraph(ln) | color(fg_c(lc)));
+      }
+    }
+
+    return vbox({
+               vbox(std::move(top_rows)) | vscroll_indicator | yframe | flex,
+               separator() | color(fg_c(pal.border)),
+               vbox(std::move(log_rows)) | size(HEIGHT, LESS_THAN, 12),
+           }) |
+           borderStyled(LIGHT, fg_c(pal.border)) | bgcolor(fg_c(pal.bg_panel)) |
+           size(WIDTH, EQUAL, right_w);
+  }
+
+  // Empty state when no cell is selected yet
+  top_rows.push_back(text("CELL INSPECTOR") | bold | color(fg_c(pal.secondary)));
+  top_rows.push_back(separator() | color(fg_c(pal.border)));
+  top_rows.push_back(paragraph("Select a cell in the session stream (or add one with [a] / [/]) to inspect its full documentation, parameter ranges, input bindings, outputs, and execution logs.") |
+                     color(fg_c(pal.text_dim)));
+  return vbox(std::move(top_rows)) |
          borderStyled(LIGHT, fg_c(pal.border)) | bgcolor(fg_c(pal.bg_panel)) |
-         size(WIDTH, EQUAL, 32);
+         size(WIDTH, EQUAL, right_w);
 }
 
 Element TuiApp::render_bottom_bar(const TuiPalette& pal) {
