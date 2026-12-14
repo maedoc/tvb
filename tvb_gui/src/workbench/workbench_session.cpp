@@ -48,6 +48,14 @@ void WorkbenchSession::register_builtin_tools() {
                 [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
                   return run_data_lesion_connectivity(c, p);
                 });
+  register_tool(spec_data_generate_cohort(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
+                  return run_data_generate_cohort(c, p, cancel);
+                });
+  register_tool(spec_data_download_starter_pack(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
+                  return run_data_download_starter_pack(c, p, cancel);
+                });
 
   // Dynamical Systems & AUTO-2000 Bifurcation tools
   register_tool(spec_phase_plane_2d(),
@@ -64,6 +72,10 @@ void WorkbenchSession::register_builtin_tools() {
                 });
 
   // Simulation & Parameter Sweep tools
+  register_tool(spec_mosaic_configure(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_mosaic_configure(c, p);
+                });
   register_tool(spec_sim_run_mosaic(),
                 [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
                   return run_sim_run_mosaic(c, p, cancel);
@@ -100,11 +112,27 @@ void WorkbenchSession::register_builtin_tools() {
                 [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
                   return run_sbi_infer_observation(c, p, cancel);
                 });
+  register_tool(spec_sbi_batch_cohort_infer(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
+                  return run_sbi_batch_cohort_infer(c, p, cancel);
+                });
 
-  // Unified Native Signal & Graph Analyzer tool (9 analyzers)
+  // Unified Native Signal & Graph Analyzer, Cohort, 3D Brain & Diff tools
   register_tool(spec_analyze_run(),
                 [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
                   return run_analyze_run(c, p);
+                });
+  register_tool(spec_analyze_batch_cohort(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
+                  return run_analyze_batch_cohort(c, p, cancel);
+                });
+  register_tool(spec_viz_brain(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_viz_brain(c, p);
+                });
+  register_tool(spec_compare_diff(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_compare_diff(c, p);
                 });
 }
 

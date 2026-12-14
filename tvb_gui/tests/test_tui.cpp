@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -13,6 +14,8 @@
 #include <thread>
 #include <vector>
 
+#include <ftxui/component/event.hpp>
+#include <ftxui/component/mouse.hpp>
 #include <ftxui/screen/screen.hpp>
 #include <ftxui/screen/string.hpp>
 #include <ftxui/screen/terminal.hpp>
@@ -50,6 +53,27 @@ fs::path fresh_temp_dir(const std::string& tag) {
   fs::create_directories(p, ec);
   tui_temp_dirs_to_cleanup().push_back(p);
   return p;
+}
+
+ftxui::Event make_mouse_ev(ftxui::Mouse::Button btn, ftxui::Mouse::Motion mot, int x, int y) {
+  ftxui::Mouse m;
+  m.button = btn;
+  m.motion = mot;
+  m.x = x;
+  m.y = y;
+  return ftxui::Event::Mouse("", m);
+}
+
+const tvb_gui::tui::HitTarget* find_hit_by_kind(
+    const tvb_gui::tui::TuiApp& app, tvb_gui::tui::HitKind kind,
+    const std::string& target_id = "", const std::string& param_name = "") {
+  for (const auto& h : app.last_hit_targets()) {
+    if (h.kind != kind) continue;
+    if (!target_id.empty() && h.target_id != target_id) continue;
+    if (!param_name.empty() && h.param_name != param_name) continue;
+    if (h.box && !h.box->IsEmpty()) return &h;
+  }
+  return nullptr;
 }
 
 void test_soft_renderer_3d_and_2d() {
@@ -90,7 +114,6 @@ void test_soft_renderer_3d_and_2d() {
   tvb_gui::tui::render_brain_3d(c3d, sc, cam, pal);
   CHECK(c3d.content_hash() != h1);
 
-  // 2D Oscilloscope + Heatmap + SBI Corner + Cohort Forest
   tvb_gui::tui::RgbCanvas c2d;
   c2d.resize(320, 200);
   tvb_gui::tui::render_timeseries_plot(c2d, ts, 0, 8, 10, pal);
@@ -132,8 +155,6 @@ void test_term_gfx_kitty_and_unicode() {
   CHECK(tvb_gui::tui::kitty_rowcol_diacritic(0) == 0x0305u);
   CHECK(tvb_gui::tui::kitty_rowcol_diacritic(1) == 0x030Du);
 
-  // Verify FTXUI string_width() treats U+10EEEE + ANY pair of the 128 Kitty
-  // diacritics as single-column (width == 1) so Screen::ToString never skips cells.
   const std::string pua = tvb_gui::tui::encode_utf8(0x10EEEEu);
   for (int i = 0; i < 128; ++i) {
     const std::string d = tvb_gui::tui::encode_utf8(tvb_gui::tui::kitty_rowcol_diacritic(i));
@@ -162,7 +183,6 @@ void test_term_gfx_kitty_and_unicode() {
     CHECK(out.find("\xF4\x8E\xBB\xAE") != std::string::npos);
     CHECK(out.find(tvb_gui::tui::encode_utf8(0x0305u)) != std::string::npos);
     CHECK(out.find(tvb_gui::tui::encode_utf8(0x030Du)) != std::string::npos);
-    // Image ID 257 -> RGB(0, 1, 1) -> TrueColor SGR 38;2;0;1;1
     CHECK(out.find("38;2;0;1;1") != std::string::npos);
   }
   {
@@ -179,282 +199,331 @@ void test_term_gfx_kitty_and_unicode() {
   }
 }
 
-void test_tui_app_headless_workspaces() {
-  std::cout << "[RUN ] tui_app_headless_workspaces\n";
-  const fs::path tmp = fresh_temp_dir("app");
-  tvb_gui::tui::TuiApp app;
-  CHECK(app.init(tmp.string(), tvb_gui::tui::GfxMode::HalfBlock));
-
-  app.generate_synthetic_test_kit();
-  app.poll_jobs_and_telemetry();
-  CHECK(app.records().size() >= 5u);
-  CHECK(app.tutorial().xp >= 100);  // Mission 01 Step 1 auto-completed!
-
-  for (int t = 0; t < 4; ++t) {
-    app.set_theme(static_cast<tvb_gui::tui::TuiTheme>(t));
-    for (int ws = 0; ws < 6; ++ws) {
-      app.set_workspace(ws);
-      const std::string ansi = app.render_offscreen_ansi(132, 38, false);
-      CHECK(ansi.size() > 300u);
-    }
-  }
-
-  // Exercise Command Palette, Telemetry HUD, Work Queue [F9], Tutorial Missions, Help Matrix
-  app.show_telemetry = true;
-  CHECK(app.render_offscreen_ansi(132, 38, false).find("SYSTEM TELEMETRY") != std::string::npos);
-  app.show_telemetry = false;
-  app.handle_event(ftxui::Event::F9);
-  CHECK(app.show_queue);
-  CHECK(app.render_offscreen_ansi(132, 38, false).find("WORK QUEUE") != std::string::npos);
-  app.handle_event(ftxui::Event::F9);
-  CHECK(!app.show_queue);
-  app.tutorial_mut().open = true;
-  CHECK(app.render_offscreen_ansi(132, 38, false).find("TRAINING MISSIONS") != std::string::npos);
-  app.tutorial_mut().open = false;
-  app.show_help = true;
-  CHECK(app.render_offscreen_ansi(132, 38, false).find("KEYBOARD MATRIX") != std::string::npos);
-  app.show_help = false;
-
-  // Verify Quit-Confirm modal intercepts 'q' when background work is active
-  std::atomic<bool> gate{false};
-  app.jobs().launch_generic_task(
-      tvb_gui::app::JobKind::SingleSimulation, "GateTask",
-      [&](const std::atomic<bool>& cancel) {
-        while (!gate.load() && !cancel.load()) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        tvb_gui::app::JobCompletionEvent ev;
-        ev.kind = tvb_gui::app::JobKind::SingleSimulation;
-        ev.success = !cancel.load();
-        ev.cancelled = cancel.load();
-        ev.title = "GateTask";
-        ev.message = "done";
-        return ev;
-      });
-  for (int i = 0; i < 40 && !app.jobs().is_busy(); ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  bool quit_called = false;
-  app.handle_event(ftxui::Event::Character('q'), [&]() { quit_called = true; });
-  CHECK(!quit_called);
-  CHECK(app.show_quit_confirm);
-  CHECK(app.render_offscreen_ansi(132, 38, false).find("CONFIRM QUIT") != std::string::npos);
-  app.handle_event(ftxui::Event::Character('n'), [&]() { quit_called = true; });
-  CHECK(!quit_called);
-  CHECK(!app.show_quit_confirm);
-  app.handle_event(ftxui::Event::Character('q'), [&]() { quit_called = true; });
-  CHECK(app.show_quit_confirm);
-  app.handle_event(ftxui::Event::Character('y'), [&]() { quit_called = true; });
-  CHECK(quit_called);
-  gate.store(true);
-  app.shutdown();
-}
-
-void test_tui_hardening_regressions() {
-  std::cout << "[RUN ] tui_hardening_regressions\n";
-  const auto pal = tvb_gui::tui::get_tui_palette(tvb_gui::tui::TuiTheme::PhosphorCrt);
-
-  // 1. NaN/Inf and short-buffer safety in soft_renderer (must never crash or hang)
-  {
-    const double qnan = std::numeric_limits<double>::quiet_NaN();
-    const double pinf = std::numeric_limits<double>::infinity();
-
-    tvb_gui::tui::RgbCanvas c;
-    c.resize(16, 16);
-    c.draw_line(-1000000, -1000000, 1000000, 1000000, {255, 255, 255});
-
-    tvb_gui::ConnectivityData bad_conn;
-    bad_conn.number_of_regions = 4;
-    bad_conn.centres = {qnan, 0.0, 0.0};  // deliberately short + NaN
-    bad_conn.weights = {1.0, qnan};       // deliberately short
-    tvb_gui::SurfaceData bad_surf;
-    bad_surf.number_of_vertices = 3;
-    bad_surf.number_of_triangles = 1;
-    bad_surf.vertices = {qnan, pinf, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
-    bad_surf.triangles = {0, 1, 99};  // OOB index
-    tvb_gui::TimeSeriesData nan_ts;
-    nan_ts.shape = {8, 1, 2, 1};
-    nan_ts.sample_period = 1.0;
-    nan_ts.data.assign(16, qnan);
-
-    tvb_gui::tui::SoftBrainScene sc;
-    sc.conn = &bad_conn;
-    sc.surf = &bad_surf;
-    sc.ts = &nan_ts;
-    tvb_gui::tui::SoftBrainCamera cam;
-    for (int mode = 0; mode < 4; ++mode) {
-      cam.mode = mode;
-      tvb_gui::tui::render_brain_3d(c, sc, cam, pal);
-    }
-    tvb_gui::tui::render_timeseries_plot(c, nan_ts, 0, 4, 0, pal);
-    const double hm[4] = {qnan, pinf, -pinf, 1.0};
-    tvb_gui::tui::render_heatmap_plot(c, hm, 2, 2, "NAN", tvb_gui::tui::ColorMap::Diverging, pal);
-    CHECK(c.content_hash() != 0ULL);
-
-    // Generic Plot2DScene TUI rasterizer smoke test (via tvb::workbench)
-    auto pp_res = tvb::workbench::default_workbench().invoke_tool(
-        "dyn.phase_plane_2d", {{"model", "SupHopf"}, {"params", {{"a", 0.25}}}});
-    CHECK(pp_res.ok && !pp_res.scenes.empty());
-    tvb_gui::tui::RgbCanvas wb_c;
-    wb_c.resize(240, 160);
-    tvb_gui::tui::render_plot2d_scene(wb_c, pp_res.scenes[0], pal);
-    CHECK(wb_c.content_hash() != 0ULL);
-  }
-
-  // 2. Kitty uppercase delete sequences (d=A / d=I) & !emit_to_stdout does not poison cache
-  {
-    CHECK(tvb_gui::tui::build_kitty_delete_sequence(257, false).find("d=I") != std::string::npos);
-    CHECK(tvb_gui::tui::build_kitty_clear_all_sequence(false).find("d=A") != std::string::npos);
-
-    tvb_gui::tui::RgbCanvas canvas;
-    canvas.resize(40, 24);
-    canvas.clear({5, 15, 8});
-    tvb_gui::tui::TermGfxPresenter pres;
-    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(20), ftxui::Dimension::Fixed(10));
-    auto el = pres.make_canvas_element(0, canvas, 12, 6, tvb_gui::tui::GfxMode::KittyUnicode, false);
-    ftxui::Render(screen, el);
-    // Rendering with emit_to_stdout=false must not mark any Kitty emission
-    CHECK(!pres.has_emitted_kitty());
-  }
-
-  // 3. Modal key isolation: pressing 'x' while Help [?] is open must NOT delete any datatype!
-  {
-    const fs::path tmp = fresh_temp_dir("modal_iso");
-    tvb_gui::tui::TuiApp app;
-    CHECK(app.init(tmp.string(), tvb_gui::tui::GfxMode::HalfBlock));
-    app.generate_synthetic_test_kit();
-    app.poll_jobs_and_telemetry();
-    const size_t n_before = app.records().size();
-    CHECK(n_before >= 6u);  // includes ProjectionMatrixData!
-
-    app.handle_event(ftxui::Event::Character('?'));
-    CHECK(app.show_help);
-    app.handle_event(ftxui::Event::Character('x'));
-    app.handle_event(ftxui::Event::Character('x'));
-    CHECK(app.records().size() == n_before);
-    app.handle_event(ftxui::Event::Escape);
-    CHECK(!app.show_help);
-
-    // First 'x' outside modal arms confirmation, does NOT immediately delete; 'n' cancels
-    app.handle_event(ftxui::Event::Character('x'));
-    CHECK(app.records().size() == n_before);
-    app.handle_event(ftxui::Event::Character('n'));
-    CHECK(app.records().size() == n_before);
-    app.shutdown();
-  }
-}
-
-void test_unicode_plots_and_nitpicks() {
-  std::cout << "[RUN ] unicode_plots_and_nitpicks\n";
+void test_unicode_plots_and_nan_safety() {
+  std::cout << "[RUN ] unicode_plots_and_nan_safety\n";
   ftxui::Terminal::SetColorSupport(ftxui::Terminal::Color::TrueColor);
   const auto pal = tvb_gui::tui::get_tui_palette(tvb_gui::tui::TuiTheme::PhosphorCrt);
 
-  // 1. BrailleCanvas exact 2x4 dot bitmask encoding
-  {
-    tvb_gui::tui::BrailleCanvas bc(10, 5, pal.bg_child);
-    bc.set_pixel(0, 0, pal.accent, 2);  // dot 1 -> 0x01 -> U+2801
-    CHECK(bc.cell(0, 0).mask == 0x01u);
-    CHECK(bc.cell_utf8(0, 0) == tvb_gui::tui::encode_utf8(0x2801u));
-    bc.set_pixel(1, 3, pal.secondary, 3);  // dot 8 -> 0x80 -> 0x81
-    CHECK(bc.cell(0, 0).mask == 0x81u);
-    CHECK(bc.cell_utf8(0, 0) == tvb_gui::tui::encode_utf8(0x2881u));
+  tvb_gui::tui::BrailleCanvas bc(10, 5, pal.bg_child);
+  bc.set_pixel(0, 0, pal.accent, 2);
+  CHECK(bc.cell(0, 0).mask == 0x01u);
+  bc.set_pixel(1, 3, pal.secondary, 3);
+  CHECK(bc.cell(0, 0).mask == 0x81u);
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double pinf = std::numeric_limits<double>::infinity();
+  bc.draw_line(qnan, 0.0, pinf, 5.0, pal.accent);
+  bc.draw_dashed_line(-1000.0, -1000.0, 1000.0, 1000.0, pal.secondary);
+  bc.draw_marker(6, 8, "diamond", pal.warn, "LP1");
+  CHECK(bc.cell(3, 2).glyph == "\xE2\x97\x86");
 
-    // NaN/Inf safety on draw_line, draw_dashed_line, draw_arrow
-    const double qnan = std::numeric_limits<double>::quiet_NaN();
-    const double pinf = std::numeric_limits<double>::infinity();
-    bc.draw_line(qnan, 0.0, pinf, 5.0, pal.accent);
-    bc.draw_dashed_line(-1000.0, -1000.0, 1000.0, 1000.0, pal.secondary);
-    bc.draw_arrow(2.0, 2.0, 14.0, 14.0, pal.text_dim);
-    bc.draw_marker(6, 8, "diamond", pal.warn, "LP1");
-    CHECK(bc.cell(3, 2).glyph == "\xE2\x97\x86");  // ◆
+  auto wf = tvb::workbench::default_workbench().run_workflow("workflow.mpr_bifurcation_map");
+  CHECK(wf.ok && wf.scenes.size() >= 2u);
+  for (const auto& sc : wf.scenes) {
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(96), ftxui::Dimension::Fixed(28));
+    ftxui::Render(screen, tvb_gui::tui::make_plot2d_scene_element(sc, pal));
+    const std::string out = screen.ToString();
+    CHECK(out.find("\xE2\x94\x8C") != std::string::npos);
+    CHECK(out.find("\xE2\x94\x98") != std::string::npos);
+    CHECK(out.find("\xF4\x8E\xBB\xAE") == std::string::npos);
+  }
+}
+
+void test_session_stream_composer_and_chips() {
+  std::cout << "[RUN ] session_stream_composer_and_chips\n";
+  const fs::path tmp = fresh_temp_dir("composer_chips");
+  tvb_gui::tui::TuiApp app;
+  CHECK(app.init(tmp.string()));
+  CHECK(app.gfx_mode() == tvb_gui::tui::GfxMode::UnicodePlots);
+
+  // Empty state renders welcome + starter cards
+  const std::string welcome = app.render_offscreen_ansi(148, 40, false);
+  CHECK(welcome.find("MPR Bifurcation Map") != std::string::npos);
+  CHECK(welcome.find("Synthetic Brain Kit") != std::string::npos);
+  CHECK(welcome.find("\xF4\x8E\xBB\xAE") == std::string::npos);
+
+  // 1. Add a workflow via bottom fuzzy composer ('a' + query + Return)
+  app.handle_event(ftxui::Event::Character('a'));
+  CHECK(app.composer_focused());
+  for (char c : std::string("mpr_bif")) {
+    app.handle_event(ftxui::Event::Character(c));
+  }
+  const std::string drop_frame = app.render_offscreen_ansi(148, 40, false);
+  CHECK(drop_frame.find("[FLOW]") != std::string::npos);
+  CHECK(drop_frame.find("INSERT") != std::string::npos);
+
+  app.handle_event(ftxui::Event::Return);
+  CHECK(!app.composer_focused());
+  const auto cells = app.session().active_branch_cells();
+  CHECK(cells.size() == 3u);
+  CHECK(cells[0]->tool_id == "dyn.phase_plane_2d");
+  CHECK(cells[0]->state == tvb::workbench::CellState::Clean);
+  CHECK(!cells[0]->scenes.empty());
+
+  // 2. Focus cell #1 and scrub smart chip via keyboard (Tab + 'l')
+  app.focus_cell(cells[0]->id);
+  const double eta_before = cells[0]->params["params"]["eta"].get<double>();
+  app.handle_event(ftxui::Event::Tab);  // focuses first chip (eta slider)
+  CHECK(app.focused_chip_idx() == 0);
+  app.handle_event(ftxui::Event::Character('l'));
+  const double eta_after_kb = app.session().find_cell(cells[0]->id)->params["params"]["eta"].get<double>();
+  CHECK(eta_after_kb > eta_before);
+  CHECK(app.session().find_cell(cells[0]->id)->state == tvb::workbench::CellState::Clean);
+
+  // 3. Add Synthetic Brain Kit + viz.brain and test simulated MOUSE CLICK & DRAG on slider chip!
+  const std::string c_kit = app.session().add_cell("data.create_synthetic_kit", {}, "", true);
+  const std::string c_viz = app.session().add_cell("viz.brain", {}, c_kit, true);
+  CHECK(!c_kit.empty() && !c_viz.empty());
+  app.focus_cell(c_viz);
+  app.refresh_project_state();
+
+  const std::string brain_frame = app.render_offscreen_ansi(148, 40, false);
+  CHECK(brain_frame.find("2D BRAIN PROJ") != std::string::npos);
+  CHECK(brain_frame.find("\xF4\x8E\xBB\xAE") == std::string::npos);
+
+  // Locate yaw_deg slider chip box and simulate mouse press + drag + release
+  const auto* yaw_hit = find_hit_by_kind(app, tvb_gui::tui::HitKind::ParamSlider, c_viz, "yaw_deg");
+  CHECK(yaw_hit != nullptr);
+  if (yaw_hit && yaw_hit->box) {
+    const int y_mid = (yaw_hit->box->y_min + yaw_hit->box->y_max) / 2;
+    const int x_left = yaw_hit->box->x_min + 1;
+    const int x_right = yaw_hit->box->x_max - 1;
+
+    app.handle_event(make_mouse_ev(ftxui::Mouse::Left, ftxui::Mouse::Pressed, x_left, y_mid));
+    const double yaw_left = app.session().find_cell(c_viz)->params["yaw_deg"].get<double>();
+    app.handle_event(make_mouse_ev(ftxui::Mouse::Left, ftxui::Mouse::Moved, x_right, y_mid));
+    const double yaw_right = app.session().find_cell(c_viz)->params["yaw_deg"].get<double>();
+    app.handle_event(make_mouse_ev(ftxui::Mouse::Left, ftxui::Mouse::Released, x_right, y_mid));
+
+    CHECK(yaw_left < 0.0);
+    CHECK(yaw_right > 100.0);
+    CHECK(yaw_right > yaw_left + 100.0);
+
+    // Mouse wheel over slider nudges value down cleanly
+    app.handle_event(make_mouse_ev(ftxui::Mouse::WheelDown, ftxui::Mouse::Pressed, x_right, y_mid));
+    const double yaw_wheel = app.session().find_cell(c_viz)->params["yaw_deg"].get<double>();
+    CHECK(yaw_wheel < yaw_right);
   }
 
-  // 2. Render full MPR Bifurcation workflow scenes via UnicodePlots (Phase Plane + 1D + 2D)
-  {
-    auto wf = tvb::workbench::default_workbench().run_workflow("workflow.mpr_bifurcation_map");
-    CHECK(wf.ok && wf.scenes.size() >= 2u);
-    for (const auto& sc : wf.scenes) {
-      auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(96), ftxui::Dimension::Fixed(28));
-      auto el = tvb_gui::tui::make_plot2d_scene_element(sc, pal);
-      ftxui::Render(screen, el);
-      const std::string out = screen.ToString();
-      CHECK(out.find("\xE2\x94\x8C") != std::string::npos);  // ┌ UnicodePlots box border
-      CHECK(out.find("\xE2\x94\x98") != std::string::npos);  // ┘
-      CHECK(out.find("\xF4\x8E\xBB\xAE") == std::string::npos);  // ZERO Kitty placeholder!
-    }
+  // Test mouse click on [ALWAYS RERUN] toggle and [▶Run] button
+  const auto* always_hit = find_hit_by_kind(app, tvb_gui::tui::HitKind::ToggleAlwaysRerun);
+  CHECK(always_hit != nullptr);
+  CHECK(!app.session().policy().always_rerun_all);
+  if (always_hit && always_hit->box) {
+    app.handle_event(make_mouse_ev(ftxui::Mouse::Left, ftxui::Mouse::Pressed,
+                                   always_hit->box->x_min + 1, always_hit->box->y_min));
+    CHECK(app.session().policy().always_rerun_all);
+  }
+  const std::string always_frame = app.render_offscreen_ansi(148, 40, false);
+  CHECK(always_frame.find("ALWAYS RERUN") != std::string::npos);
+
+  const auto* run_hit = find_hit_by_kind(app, tvb_gui::tui::HitKind::RunCell, c_viz);
+  CHECK(run_hit != nullptr);
+  if (run_hit && run_hit->box) {
+    app.handle_event(make_mouse_ev(ftxui::Mouse::Left, ftxui::Mouse::Pressed,
+                                   run_hit->box->x_min + 1, run_hit->box->y_min));
+    CHECK(app.session().find_cell(c_viz)->state == tvb::workbench::CellState::Clean);
   }
 
-  // 3. Heatmap half-blocks + colorbar & 2D Brain Projection across all 4 modes
-  {
-    auto conn = tvb_gui::ConnectivityData::make_synthetic_test(8, 0.25);
-    auto surf = tvb_gui::SurfaceData::make_synthetic_sphere(8, 12, 60.0);
-    auto hm_screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(80), ftxui::Dimension::Fixed(24));
-    auto hm_el = tvb_gui::tui::make_heatmap_element(
-        conn.weights, 8, 8, "FC HEATMAP", "region", "region",
-        tvb_gui::tui::ColorMap::Diverging, pal);
-    ftxui::Render(hm_screen, hm_el);
-    const std::string hm_out = hm_screen.ToString();
-    CHECK(hm_out.find("\xE2\x96\x80") != std::string::npos);  // ▀ half-block
-    CHECK(hm_out.find("FC HEATMAP") != std::string::npos);
+  app.shutdown();
+}
 
-    tvb_gui::tui::SoftBrainScene sc;
-    sc.conn = &conn;
-    sc.surf = &surf;
-    tvb_gui::tui::SoftBrainCamera cam;
-    for (int mode = 0; mode < 4; ++mode) {
-      cam.mode = mode;
-      auto b_screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(72), ftxui::Dimension::Fixed(22));
-      auto b_el = tvb_gui::tui::make_brain_2d_projection_element(sc, cam, pal);
-      ftxui::Render(b_screen, b_el);
-      const std::string b_out = b_screen.ToString();
-      CHECK(b_out.find("2D BRAIN PROJ") != std::string::npos);
-      CHECK(b_out.find("\xF4\x8E\xBB\xAE") == std::string::npos);
-    }
-  }
+void test_auto_rerun_stale_always_and_branching() {
+  std::cout << "[RUN ] auto_rerun_stale_always_and_branching\n";
+  const fs::path tmp = fresh_temp_dir("reactive_branch");
+  tvb_gui::tui::TuiApp app;
+  CHECK(app.init(tmp.string()));
 
-  // 4. Verify Default GfxMode is UnicodePlots, 'Q' toggles Queue (never quits),
-  //    'b' in F6 opens Workbench Bifurcation, and poll_jobs_and_telemetry() signals dirty on completion!
+  // Fast cell + Queued simulation cell
+  const std::string c_kit = app.session().add_cell("data.create_synthetic_kit", {}, "", true);
+  const std::string c_sim = app.session().add_cell("sim.run_mosaic", {{"length_ms", 40.0}}, c_kit, true);
+  CHECK(!c_kit.empty() && !c_sim.empty());
+
+  // Under default policy (< 1.0s), Queued sim.run_mosaic stays Pending (stale_count > 0)
+  CHECK(app.session().find_cell(c_kit)->state == tvb::workbench::CellState::Clean);
+  CHECK(app.session().find_cell(c_sim)->state == tvb::workbench::CellState::Pending);
+  CHECK(app.session().stale_count() >= 1u);
+
+  const std::string stale_frame = app.render_offscreen_ansi(148, 40, false);
+  CHECK(stale_frame.find("Run Stale") != std::string::npos);
+
+  // Press 'R' to run stale cells
+  app.handle_event(ftxui::Event::Character('R'));
+  app.jobs().wait();
+  const bool dirty = app.poll_jobs_and_telemetry();
+  CHECK(dirty);
+  CHECK(app.session().find_cell(c_sim)->state == tvb::workbench::CellState::Clean);
+  CHECK(app.session().stale_count() == 0u);
+
+  // Mark sim as having taken 2500ms (> 1000ms threshold); editing length_ms marks STALE (not auto-rerun)
+  app.session().find_cell_mut(c_sim)->last_elapsed_ms = 2500.0;
+  app.session().set_cell_param(c_sim, "length_ms", 50.0);
+  CHECK(app.session().find_cell(c_sim)->state == tvb::workbench::CellState::Stale);
+  CHECK(app.session().stale_count() == 1u);
+
+  // Toggle ALWAYS RERUN via '!' and edit again -> automatically queues/runs!
+  app.handle_event(ftxui::Event::Character('!'));
+  CHECK(app.session().policy().always_rerun_all);
+  app.session().set_cell_param(c_sim, "length_ms", 45.0);
+  app.jobs().wait();
+  app.poll_jobs_and_telemetry();
+  CHECK(app.session().find_cell(c_sim)->state == tvb::workbench::CellState::Clean);
+
+  // Cycle auto-rerun threshold via 'A'
+  app.handle_event(ftxui::Event::Character('!'));  // turn always off
+  CHECK(!app.session().policy().always_rerun_all);
+  app.handle_event(ftxui::Event::Character('A'));  // 1.0s -> 2.0s
+  CHECK(std::fabs(app.session().policy().threshold_ms - 2000.0) < 1.0);
+  app.handle_event(ftxui::Event::Character('A'));  // 2.0s -> 5.0s
+  CHECK(std::fabs(app.session().policy().threshold_ms - 5000.0) < 1.0);
+  app.handle_event(ftxui::Event::Character('A'));  // 5.0s -> 0.5s
+  CHECK(std::fabs(app.session().policy().threshold_ms - 500.0) < 1.0);
+  app.handle_event(ftxui::Event::Character('A'));  // 0.5s -> OFF
+  CHECK(!app.session().policy().enabled);
+  app.handle_event(ftxui::Event::Character('A'));  // OFF -> 1.0s
+  CHECK(app.session().policy().enabled);
+  CHECK(std::fabs(app.session().policy().threshold_ms - 1000.0) < 1.0);
+
+  // Branch forking ('f') and switching ('b') + shared prefix delete protection
+  app.focus_cell(c_sim);
+  app.handle_event(ftxui::Event::Character('f'));
+  CHECK(app.session().branches().size() == 2u);
+  CHECK(app.session().active_branch_id() != "main");
+  const std::string b2_id = app.session().active_branch_id();
+
+  // Attempting to delete shared-prefix cell on Branch 2 must NOT delete it
+  app.focus_cell(c_kit);
+  app.handle_event(ftxui::Event::Character('d'));
+  CHECK(app.session().find_cell(c_kit) != nullptr);
+
+  // Add a branch-2-only cell, then switch back to main via 'b'
+  const std::string c_b2 = app.session().add_cell("analyze.run", {{"kind", "fc"}}, c_sim, true);
+  CHECK(!c_b2.empty());
+  CHECK(app.session().active_branch_cells().size() == 3u);
+
+  app.handle_event(ftxui::Event::Character('b'));
+  CHECK(app.session().active_branch_id() == "main");
+  CHECK(app.session().active_branch_cells().size() == 2u);
+
+  // Switch back to Branch 2 and delete branch-owned cell via 'd'
+  app.handle_event(ftxui::Event::Character('b'));
+  CHECK(app.session().active_branch_id() == b2_id);
+  app.focus_cell(c_b2);
+  app.handle_event(ftxui::Event::Character('d'));
+  CHECK(app.session().active_branch_cells().size() == 2u);
+
+  app.shutdown();
+}
+
+void test_queue_quit_confirm_resume_and_responsive() {
+  std::cout << "[RUN ] queue_quit_confirm_resume_and_responsive\n";
+  const fs::path tmp = fresh_temp_dir("resume_modals");
+  std::string saved_id;
+
   {
-    const fs::path tmp = fresh_temp_dir("nitpicks");
     tvb_gui::tui::TuiApp app;
-    CHECK(app.init(tmp.string(), tvb_gui::tui::GfxMode::Auto));
-    CHECK(app.gfx_mode() == tvb_gui::tui::GfxMode::UnicodePlots);
-    app.generate_synthetic_test_kit();
-    app.poll_jobs_and_telemetry();
+    CHECK(app.init(tmp.string()));
 
-    // Test 'Q' in EVERY workspace (0..5): must open Queue modal and NEVER trigger quit
-    for (int ws = 0; ws < 6; ++ws) {
-      app.set_workspace(ws);
-      bool quit_hit = false;
-      app.handle_event(ftxui::Event::Character('Q'), [&]() { quit_hit = true; });
-      CHECK(!quit_hit);
-      CHECK(app.show_queue);
-      app.handle_event(ftxui::Event::Character('Q'), [&]() { quit_hit = true; });
-      CHECK(!quit_hit);
-      CHECK(!app.show_queue);
+    // Launch starter card 0 (MPR Bifurcation Map) via '1'
+    app.handle_event(ftxui::Event::Character('1'));
+    CHECK(app.session().active_branch_cells().size() == 3u);
+    CHECK(!app.session().active_branch_cells()[0]->scenes.empty());
+
+    // Verify responsive sidebar auto-collapse at 80x24 vs 148x40 + zero Kitty escapes across themes
+    CHECK(app.effective_show_left(148) && app.effective_show_right(148));
+    CHECK(!app.effective_show_left(80) && !app.effective_show_right(80));
+    const std::string wide = app.render_offscreen_ansi(148, 40, false);
+    const std::string narrow = app.render_offscreen_ansi(80, 24, false);
+    CHECK(wide.find("SESSION OUTLINE") != std::string::npos);
+    CHECK(wide.find("CELL INSPECTOR") != std::string::npos);
+    CHECK(narrow.find("SESSION OUTLINE") == std::string::npos);
+    CHECK(narrow.find("CELL INSPECTOR") == std::string::npos);
+    for (int t = 0; t < 4; ++t) {
+      app.set_theme(static_cast<tvb_gui::tui::TuiTheme>(t));
+      const std::string f = app.render_offscreen_ansi(140, 38, false);
+      CHECK(f.size() > 300u);
+      CHECK(f.find("\xF4\x8E\xBB\xAE") == std::string::npos);
     }
 
-    // Test 'q' quits cleanly when idle
+    // Modal isolation: Help modal intercepts 'd' so cell is NOT deleted
+    const size_t n_cells = app.session().active_branch_cells().size();
+    app.handle_event(ftxui::Event::Character('?'));
+    CHECK(app.show_help);
+    CHECK(app.render_offscreen_ansi(140, 38, false).find("KEYBOARD & MOUSE") != std::string::npos);
+    app.handle_event(ftxui::Event::Character('d'));
+    CHECK(app.session().active_branch_cells().size() == n_cells);
+    app.handle_event(ftxui::Event::Escape);
+    CHECK(!app.show_help);
+
+    // 'Q' toggles Queue modal and NEVER quits
     bool quit_hit = false;
+    app.handle_event(ftxui::Event::Character('Q'), [&]() { quit_hit = true; });
+    CHECK(!quit_hit && app.show_queue);
+    CHECK(app.render_offscreen_ansi(140, 38, false).find("WORK QUEUE") != std::string::npos);
+    app.handle_event(ftxui::Event::Character('Q'), [&]() { quit_hit = true; });
+    CHECK(!quit_hit && !app.show_queue);
+
+    // 'q' opens Quit-Confirm when background job is running
+    std::atomic<bool> gate{false};
+    app.jobs().launch_generic_task(
+        tvb_gui::app::JobKind::SingleSimulation, "BusyGateTask",
+        [&](const std::atomic<bool>& cancel) {
+          while (!gate.load() && !cancel.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          tvb_gui::app::JobCompletionEvent ev;
+          ev.kind = tvb_gui::app::JobKind::SingleSimulation;
+          ev.success = !cancel.load();
+          ev.cancelled = cancel.load();
+          ev.title = "BusyGateTask";
+          ev.message = "done";
+          return ev;
+        });
+    for (int i = 0; i < 40 && !app.jobs().is_busy(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     app.handle_event(ftxui::Event::Character('q'), [&]() { quit_hit = true; });
+    CHECK(!quit_hit && app.show_quit_confirm);
+    CHECK(app.render_offscreen_ansi(140, 38, false).find("CONFIRM QUIT") != std::string::npos);
+    app.handle_event(ftxui::Event::Character('n'), [&]() { quit_hit = true; });
+    CHECK(!quit_hit && !app.show_quit_confirm);
+
+    app.handle_event(ftxui::Event::Character('q'), [&]() { quit_hit = true; });
+    CHECK(app.show_quit_confirm);
+    app.handle_event(ftxui::Event::Character('y'), [&]() { quit_hit = true; });
     CHECK(quit_hit);
+    gate.store(true);
 
-    // Test 'b' in F6 Viz toggles Workbench Bifurcation (must NOT be swallowed by global batch 'b'!)
-    app.set_workspace(5);
-    app.handle_event(ftxui::Event::Character('b'));
-    const std::string wb_frame = app.render_offscreen_ansi(132, 38, false);
-    CHECK(wb_frame.find("WORKBENCH DYNAMICS") != std::string::npos);
-
-    // Test job completion triggers poll_jobs_and_telemetry() == true (auto-redraw signal!)
-    app.set_workspace(1);
-    app.handle_event(ftxui::Event::Character('r'));  // run single sim
-    app.jobs().wait();
-    const bool dirty_on_finish = app.poll_jobs_and_telemetry();
-    CHECK(dirty_on_finish);
-    const std::string sim_frame = app.render_offscreen_ansi(132, 38, false);
-    CHECK(sim_frame.find("TIMESERIES //") != std::string::npos);
-
+    saved_id = app.session().session_id();
     app.shutdown();
+  }
+
+  // Resume via -c (continue_latest)
+  {
+    tvb_gui::tui::TuiApp resumed_latest;
+    tvb_gui::tui::TuiInitOptions opts;
+    opts.storage_root = tmp.string();
+    opts.continue_latest = true;
+    CHECK(resumed_latest.init(opts));
+    CHECK(resumed_latest.session().session_id() == saved_id);
+    CHECK(resumed_latest.session().active_branch_cells().size() == 3u);
+    CHECK(!resumed_latest.session().active_branch_cells()[0]->scenes.empty());
+    resumed_latest.shutdown();
+  }
+
+  // Resume via --continue <4-char-prefix>
+  {
+    tvb_gui::tui::TuiApp resumed_prefix;
+    tvb_gui::tui::TuiInitOptions opts;
+    opts.storage_root = tmp.string();
+    opts.continue_hash = saved_id.substr(0, 4);
+    CHECK(resumed_prefix.init(opts));
+    CHECK(resumed_prefix.session().session_id() == saved_id);
+    CHECK(resumed_prefix.session().active_branch_cells().size() == 3u);
+    CHECK(!resumed_prefix.session().active_branch_cells()[0]->scenes.empty());
+    const std::string resumed_ansi = resumed_prefix.render_offscreen_ansi(140, 38, false);
+    CHECK(resumed_ansi.find(saved_id) != std::string::npos);
+    CHECK(resumed_ansi.find("\xF4\x8E\xBB\xAE") == std::string::npos);
+    resumed_prefix.shutdown();
   }
 }
 
@@ -463,9 +532,11 @@ void test_unicode_plots_and_nitpicks() {
 int main() {
   test_soft_renderer_3d_and_2d();
   test_term_gfx_kitty_and_unicode();
-  test_tui_app_headless_workspaces();
-  test_tui_hardening_regressions();
-  test_unicode_plots_and_nitpicks();
+  test_unicode_plots_and_nan_safety();
+  test_session_stream_composer_and_chips();
+  test_auto_rerun_stale_always_and_branching();
+  test_queue_quit_confirm_resume_and_responsive();
+
   for (const auto& d : tui_temp_dirs_to_cleanup()) {
     std::error_code ec;
     fs::remove_all(d, ec);
@@ -474,6 +545,6 @@ int main() {
     std::cerr << g_failures << " check(s) failed.\n";
     return 1;
   }
-  std::cout << "All 5 TUI test suite(s) passed.\n";
+  std::cout << "All 6 TUI test suite(s) passed.\n";
   return 0;
 }

@@ -344,6 +344,7 @@ set(TVB_GUI_CORE_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/fit_tools.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/studio_tools.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/workbench_session.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/session_dag.cpp"
 )
 if(NOT IOS AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
   if(EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp")

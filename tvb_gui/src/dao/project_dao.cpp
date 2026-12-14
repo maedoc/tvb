@@ -241,11 +241,21 @@ CREATE TABLE IF NOT EXISTS TVB_STUDIO_PROVENANCE (
   role TEXT
 );
 
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  project_id INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  active_branch TEXT NOT NULL,
+  json_blob TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_dt_subject ON DATA_TYPES(subject);
 CREATE INDEX IF NOT EXISTS idx_dt_type ON DATA_TYPES(type);
 CREATE INDEX IF NOT EXISTS idx_dt_tag1 ON DATA_TYPES(user_tag_1);
 CREATE INDEX IF NOT EXISTS idx_files_proj ON TVB_STUDIO_FILES(fk_project);
 CREATE INDEX IF NOT EXISTS idx_links_proj ON LINKS(fk_to_project);
+CREATE INDEX IF NOT EXISTS idx_sessions_proj_upd ON sessions(project_id, updated_at DESC);
 )SQL";
 
 std::string sanitize_folder_name(const std::string& raw) {
@@ -350,6 +360,48 @@ void bind_text(sqlite3_stmt* s, int idx, const std::string& v) {
 std::string col_text(sqlite3_stmt* s, int idx) {
   const unsigned char* p = sqlite3_column_text(s, idx);
   return p ? reinterpret_cast<const char*>(p) : std::string();
+}
+
+std::string now_iso_utc() {
+  const auto now = std::chrono::system_clock::now();
+  const auto us =
+      std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()) %
+      1000000;
+  const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+  std::tm tm_val{};
+#if defined(_WIN32)
+  gmtime_s(&tm_val, &tt);
+#else
+  gmtime_r(&tt, &tm_val);
+#endif
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%06lldZ",
+                tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
+                tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec,
+                static_cast<long long>(us.count()));
+  return std::string(buf);
+}
+
+std::string escape_like_prefix(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size() + 4);
+  for (char c : raw) {
+    if (c == '\\' || c == '%' || c == '_') out.push_back('\\');
+    out.push_back(c);
+  }
+  out.push_back('%');
+  return out;
+}
+
+SessionRecord read_session_row(sqlite3_stmt* s) {
+  SessionRecord r;
+  r.id = col_text(s, 0);
+  r.project_id = sqlite3_column_int64(s, 1);
+  r.title = col_text(s, 2);
+  r.active_branch = col_text(s, 3);
+  r.json_blob = col_text(s, 4);
+  r.updated_at = col_text(s, 5);
+  return r;
 }
 
 }  // namespace
@@ -1675,6 +1727,146 @@ int ProjectDao::scan_and_sync_project_folder(int64_t project_id, std::string* er
     }
   }
   return synced;
+}
+
+bool ProjectDao::save_session_json(const std::string& session_id,
+                                   int64_t project_id,
+                                   const std::string& title,
+                                   const std::string& active_branch,
+                                   const std::string& json_blob,
+                                   std::string* err) {
+  std::lock_guard<std::mutex> lock(db_mutex_);
+  if (!db_) {
+    if (err) *err = "Database not open.";
+    return false;
+  }
+  if (session_id.empty()) {
+    if (err) *err = "Session ID cannot be empty.";
+    return false;
+  }
+  const std::string ts = now_iso_utc();
+  const std::string eff_branch = active_branch.empty() ? "main" : active_branch;
+  Stmt st(db_,
+          "INSERT INTO sessions (id, project_id, title, active_branch, json_blob, updated_at) "
+          "VALUES (?1, ?2, ?3, ?4, ?5, ?6) "
+          "ON CONFLICT(id) DO UPDATE SET "
+          "project_id=excluded.project_id, "
+          "title=excluded.title, "
+          "active_branch=excluded.active_branch, "
+          "json_blob=excluded.json_blob, "
+          "updated_at=excluded.updated_at;");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  bind_text(st.get(), 1, session_id);
+  sqlite3_bind_int64(st.get(), 2, project_id);
+  bind_text(st.get(), 3, title);
+  bind_text(st.get(), 4, eff_branch);
+  bind_text(st.get(), 5, json_blob);
+  bind_text(st.get(), 6, ts);
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return true;
+}
+
+std::optional<SessionRecord> ProjectDao::load_session_json(
+    const std::string& session_id_or_prefix) {
+  std::lock_guard<std::mutex> lock(db_mutex_);
+  if (!db_ || session_id_or_prefix.empty()) return std::nullopt;
+
+  // 1. Exact ID match first
+  {
+    Stmt st(db_,
+            "SELECT id, project_id, title, active_branch, json_blob, updated_at "
+            "FROM sessions WHERE id=?1 LIMIT 1;");
+    if (st) {
+      bind_text(st.get(), 1, session_id_or_prefix);
+      if (sqlite3_step(st.get()) == SQLITE_ROW) {
+        return read_session_row(st.get());
+      }
+    }
+  }
+
+  // 2. Prefix match ordered by updated_at DESC
+  {
+    Stmt st(db_,
+            "SELECT id, project_id, title, active_branch, json_blob, updated_at "
+            "FROM sessions WHERE id LIKE ?1 ESCAPE '\\' ORDER BY updated_at DESC LIMIT 1;");
+    if (st) {
+      bind_text(st.get(), 1, escape_like_prefix(session_id_or_prefix));
+      if (sqlite3_step(st.get()) == SQLITE_ROW) {
+        return read_session_row(st.get());
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<SessionRecord> ProjectDao::load_latest_session(int64_t project_id) {
+  std::lock_guard<std::mutex> lock(db_mutex_);
+  if (!db_) return std::nullopt;
+  if (project_id > 0) {
+    Stmt st(db_,
+            "SELECT id, project_id, title, active_branch, json_blob, updated_at "
+            "FROM sessions WHERE project_id=?1 ORDER BY updated_at DESC LIMIT 1;");
+    if (!st) return std::nullopt;
+    sqlite3_bind_int64(st.get(), 1, project_id);
+    if (sqlite3_step(st.get()) == SQLITE_ROW) return read_session_row(st.get());
+  } else {
+    Stmt st(db_,
+            "SELECT id, project_id, title, active_branch, json_blob, updated_at "
+            "FROM sessions ORDER BY updated_at DESC LIMIT 1;");
+    if (!st) return std::nullopt;
+    if (sqlite3_step(st.get()) == SQLITE_ROW) return read_session_row(st.get());
+  }
+  return std::nullopt;
+}
+
+std::vector<SessionRecord> ProjectDao::list_sessions(int64_t project_id) {
+  std::lock_guard<std::mutex> lock(db_mutex_);
+  std::vector<SessionRecord> out;
+  if (!db_) return out;
+  if (project_id > 0) {
+    Stmt st(db_,
+            "SELECT id, project_id, title, active_branch, json_blob, updated_at "
+            "FROM sessions WHERE project_id=?1 ORDER BY updated_at DESC;");
+    if (!st) return out;
+    sqlite3_bind_int64(st.get(), 1, project_id);
+    while (sqlite3_step(st.get()) == SQLITE_ROW) {
+      out.push_back(read_session_row(st.get()));
+    }
+  } else {
+    Stmt st(db_,
+            "SELECT id, project_id, title, active_branch, json_blob, updated_at "
+            "FROM sessions ORDER BY updated_at DESC;");
+    if (!st) return out;
+    while (sqlite3_step(st.get()) == SQLITE_ROW) {
+      out.push_back(read_session_row(st.get()));
+    }
+  }
+  return out;
+}
+
+bool ProjectDao::delete_session(const std::string& session_id, std::string* err) {
+  std::lock_guard<std::mutex> lock(db_mutex_);
+  if (!db_) {
+    if (err) *err = "Database not open.";
+    return false;
+  }
+  Stmt st(db_, "DELETE FROM sessions WHERE id=?1;");
+  if (!st) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  bind_text(st.get(), 1, session_id);
+  if (sqlite3_step(st.get()) != SQLITE_DONE) {
+    if (err) *err = sqlite3_errmsg(db_);
+    return false;
+  }
+  return true;
 }
 
 }  // namespace dao

@@ -63,6 +63,15 @@ struct ProvenanceEdge {
   std::string role;
 };
 
+struct SessionRecord {
+  std::string id;
+  int64_t project_id = 0;
+  std::string title;
+  std::string active_branch = "main";
+  std::string json_blob;
+  std::string updated_at;
+};
+
 class ProjectDao {
  public:
   explicit ProjectDao(std::string storage_root);
@@ -176,6 +185,18 @@ class ProjectDao {
   bool delete_datatype(int64_t project_id, const std::string& gid, std::string* err = nullptr);
   int scan_and_sync_project_folder(int64_t project_id, std::string* err = nullptr);
   uint64_t total_tracked_disk_bytes();
+
+  // Reactive SessionDAG persistence
+  bool save_session_json(const std::string& session_id,
+                         int64_t project_id,
+                         const std::string& title,
+                         const std::string& active_branch,
+                         const std::string& json_blob,
+                         std::string* err = nullptr);
+  std::optional<SessionRecord> load_session_json(const std::string& session_id_or_prefix);
+  std::optional<SessionRecord> load_latest_session(int64_t project_id = 0);
+  std::vector<SessionRecord> list_sessions(int64_t project_id = 0);
+  bool delete_session(const std::string& session_id, std::string* err = nullptr);
 
  private:
   std::string storage_root_;
