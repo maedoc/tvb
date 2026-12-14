@@ -20,6 +20,7 @@
 #include "../src/tui/soft_renderer.hpp"
 #include "../src/tui/term_gfx.hpp"
 #include "../src/tui/tui_app.hpp"
+#include "../src/tui/unicode_plots.hpp"
 
 namespace fs = std::filesystem;
 
@@ -343,6 +344,120 @@ void test_tui_hardening_regressions() {
   }
 }
 
+void test_unicode_plots_and_nitpicks() {
+  std::cout << "[RUN ] unicode_plots_and_nitpicks\n";
+  ftxui::Terminal::SetColorSupport(ftxui::Terminal::Color::TrueColor);
+  const auto pal = tvb_gui::tui::get_tui_palette(tvb_gui::tui::TuiTheme::PhosphorCrt);
+
+  // 1. BrailleCanvas exact 2x4 dot bitmask encoding
+  {
+    tvb_gui::tui::BrailleCanvas bc(10, 5, pal.bg_child);
+    bc.set_pixel(0, 0, pal.accent, 2);  // dot 1 -> 0x01 -> U+2801
+    CHECK(bc.cell(0, 0).mask == 0x01u);
+    CHECK(bc.cell_utf8(0, 0) == tvb_gui::tui::encode_utf8(0x2801u));
+    bc.set_pixel(1, 3, pal.secondary, 3);  // dot 8 -> 0x80 -> 0x81
+    CHECK(bc.cell(0, 0).mask == 0x81u);
+    CHECK(bc.cell_utf8(0, 0) == tvb_gui::tui::encode_utf8(0x2881u));
+
+    // NaN/Inf safety on draw_line, draw_dashed_line, draw_arrow
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+    bc.draw_line(qnan, 0.0, pinf, 5.0, pal.accent);
+    bc.draw_dashed_line(-1000.0, -1000.0, 1000.0, 1000.0, pal.secondary);
+    bc.draw_arrow(2.0, 2.0, 14.0, 14.0, pal.text_dim);
+    bc.draw_marker(6, 8, "diamond", pal.warn, "LP1");
+    CHECK(bc.cell(3, 2).glyph == "\xE2\x97\x86");  // ◆
+  }
+
+  // 2. Render full MPR Bifurcation workflow scenes via UnicodePlots (Phase Plane + 1D + 2D)
+  {
+    auto wf = tvb::workbench::default_workbench().run_workflow("workflow.mpr_bifurcation_map");
+    CHECK(wf.ok && wf.scenes.size() >= 2u);
+    for (const auto& sc : wf.scenes) {
+      auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(96), ftxui::Dimension::Fixed(28));
+      auto el = tvb_gui::tui::make_plot2d_scene_element(sc, pal);
+      ftxui::Render(screen, el);
+      const std::string out = screen.ToString();
+      CHECK(out.find("\xE2\x94\x8C") != std::string::npos);  // ┌ UnicodePlots box border
+      CHECK(out.find("\xE2\x94\x98") != std::string::npos);  // ┘
+      CHECK(out.find("\xF4\x8E\xBB\xAE") == std::string::npos);  // ZERO Kitty placeholder!
+    }
+  }
+
+  // 3. Heatmap half-blocks + colorbar & 2D Brain Projection across all 4 modes
+  {
+    auto conn = tvb_gui::ConnectivityData::make_synthetic_test(8, 0.25);
+    auto surf = tvb_gui::SurfaceData::make_synthetic_sphere(8, 12, 60.0);
+    auto hm_screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(80), ftxui::Dimension::Fixed(24));
+    auto hm_el = tvb_gui::tui::make_heatmap_element(
+        conn.weights, 8, 8, "FC HEATMAP", "region", "region",
+        tvb_gui::tui::ColorMap::Diverging, pal);
+    ftxui::Render(hm_screen, hm_el);
+    const std::string hm_out = hm_screen.ToString();
+    CHECK(hm_out.find("\xE2\x96\x80") != std::string::npos);  // ▀ half-block
+    CHECK(hm_out.find("FC HEATMAP") != std::string::npos);
+
+    tvb_gui::tui::SoftBrainScene sc;
+    sc.conn = &conn;
+    sc.surf = &surf;
+    tvb_gui::tui::SoftBrainCamera cam;
+    for (int mode = 0; mode < 4; ++mode) {
+      cam.mode = mode;
+      auto b_screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(72), ftxui::Dimension::Fixed(22));
+      auto b_el = tvb_gui::tui::make_brain_2d_projection_element(sc, cam, pal);
+      ftxui::Render(b_screen, b_el);
+      const std::string b_out = b_screen.ToString();
+      CHECK(b_out.find("2D BRAIN PROJ") != std::string::npos);
+      CHECK(b_out.find("\xF4\x8E\xBB\xAE") == std::string::npos);
+    }
+  }
+
+  // 4. Verify Default GfxMode is UnicodePlots, 'Q' toggles Queue (never quits),
+  //    'b' in F6 opens Workbench Bifurcation, and poll_jobs_and_telemetry() signals dirty on completion!
+  {
+    const fs::path tmp = fresh_temp_dir("nitpicks");
+    tvb_gui::tui::TuiApp app;
+    CHECK(app.init(tmp.string(), tvb_gui::tui::GfxMode::Auto));
+    CHECK(app.gfx_mode() == tvb_gui::tui::GfxMode::UnicodePlots);
+    app.generate_synthetic_test_kit();
+    app.poll_jobs_and_telemetry();
+
+    // Test 'Q' in EVERY workspace (0..5): must open Queue modal and NEVER trigger quit
+    for (int ws = 0; ws < 6; ++ws) {
+      app.set_workspace(ws);
+      bool quit_hit = false;
+      app.handle_event(ftxui::Event::Character('Q'), [&]() { quit_hit = true; });
+      CHECK(!quit_hit);
+      CHECK(app.show_queue);
+      app.handle_event(ftxui::Event::Character('Q'), [&]() { quit_hit = true; });
+      CHECK(!quit_hit);
+      CHECK(!app.show_queue);
+    }
+
+    // Test 'q' quits cleanly when idle
+    bool quit_hit = false;
+    app.handle_event(ftxui::Event::Character('q'), [&]() { quit_hit = true; });
+    CHECK(quit_hit);
+
+    // Test 'b' in F6 Viz toggles Workbench Bifurcation (must NOT be swallowed by global batch 'b'!)
+    app.set_workspace(5);
+    app.handle_event(ftxui::Event::Character('b'));
+    const std::string wb_frame = app.render_offscreen_ansi(132, 38, false);
+    CHECK(wb_frame.find("WORKBENCH DYNAMICS") != std::string::npos);
+
+    // Test job completion triggers poll_jobs_and_telemetry() == true (auto-redraw signal!)
+    app.set_workspace(1);
+    app.handle_event(ftxui::Event::Character('r'));  // run single sim
+    app.jobs().wait();
+    const bool dirty_on_finish = app.poll_jobs_and_telemetry();
+    CHECK(dirty_on_finish);
+    const std::string sim_frame = app.render_offscreen_ansi(132, 38, false);
+    CHECK(sim_frame.find("TIMESERIES //") != std::string::npos);
+
+    app.shutdown();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +465,7 @@ int main() {
   test_term_gfx_kitty_and_unicode();
   test_tui_app_headless_workspaces();
   test_tui_hardening_regressions();
+  test_unicode_plots_and_nitpicks();
   for (const auto& d : tui_temp_dirs_to_cleanup()) {
     std::error_code ec;
     fs::remove_all(d, ec);
@@ -358,6 +474,6 @@ int main() {
     std::cerr << g_failures << " check(s) failed.\n";
     return 1;
   }
-  std::cout << "All 4 TUI test suite(s) passed.\n";
+  std::cout << "All 5 TUI test suite(s) passed.\n";
   return 0;
 }

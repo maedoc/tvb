@@ -224,36 +224,25 @@ class CanvasNode final : public ftxui::Node {
 }  // namespace
 
 GfxMode detect_best_gfx_mode() {
-  if (std::getenv("GHOSTTY_RESOURCES_DIR") != nullptr ||
-      std::getenv("KITTY_WINDOW_ID") != nullptr) {
-    return GfxMode::KittyUnicode;
-  }
-  const std::string term = env_lower("TERM");
-  const std::string prog = env_lower("TERM_PROGRAM");
-  if (term.find("ghostty") != std::string::npos || term.find("kitty") != std::string::npos ||
-      prog.find("ghostty") != std::string::npos || prog.find("kitty") != std::string::npos) {
-    return GfxMode::KittyUnicode;
-  }
-  if (std::getenv("KONSOLE_VERSION") != nullptr ||
-      std::getenv("WEZTERM_EXECUTABLE") != nullptr ||
-      prog.find("wezterm") != std::string::npos) {
-    return GfxMode::KittyDirect;
-  }
-  return GfxMode::HalfBlock;
+  // Default to pure-Unicode UnicodePlots.jl plotting everywhere (zero terminal image protocol
+  // quirks, works natively in Ghostty/Kitty/iTerm2/Terminal.app/SSH/headless tmux).
+  return GfxMode::UnicodePlots;
 }
 
 GfxMode parse_gfx_mode(const std::string& arg) {
   std::string s = arg;
   for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (s == "unicode" || s == "unicodeplots" || s == "text" || s == "auto") return GfxMode::UnicodePlots;
   if (s == "kitty" || s == "kitty-unicode" || s == "ghostty") return GfxMode::KittyUnicode;
   if (s == "kitty-direct" || s == "direct") return GfxMode::KittyDirect;
-  if (s == "halfblock" || s == "half" || s == "unicode") return GfxMode::HalfBlock;
+  if (s == "halfblock" || s == "half") return GfxMode::HalfBlock;
   if (s == "braille") return GfxMode::Braille;
   return detect_best_gfx_mode();
 }
 
 const char* gfx_mode_name(GfxMode mode) {
   switch (mode) {
+    case GfxMode::UnicodePlots: return "UNICODE";
     case GfxMode::KittyUnicode: return "KITTY-GFX";
     case GfxMode::KittyDirect: return "KITTY-DIR";
     case GfxMode::HalfBlock: return "HALFBLOCK";

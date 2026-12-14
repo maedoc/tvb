@@ -55,7 +55,9 @@ class TuiApp {
   bool handle_event(const ftxui::Event& ev, std::function<void()> on_quit = nullptr);
 
   // Core operations
-  void poll_jobs_and_telemetry();
+  // Returns true if any UI-visible state changed (job completion/progress, notices,
+  // telemetry refresh, or playback tick) and the interactive loop should redraw.
+  bool poll_jobs_and_telemetry();
   void refresh_project_state();
   void select_and_load_gid(const std::string& gid);
   void generate_synthetic_test_kit();
@@ -100,7 +102,7 @@ class TuiApp {
   TermGfxPresenter gfx_;
 
   TuiTheme theme_ = TuiTheme::PhosphorCrt;
-  GfxMode gfx_mode_ = GfxMode::HalfBlock;
+  GfxMode gfx_mode_ = GfxMode::UnicodePlots;
   int active_ws_ = 0;  // 0=Data, 1=Mosaic, 2=Sweep, 3=Sbi, 4=Analyze, 5=Viz
   TreeGroupMode tree_group_mode_ = TreeGroupMode::Flat;
 
@@ -157,6 +159,8 @@ class TuiApp {
 
   SoftBrainCamera brain_cam_;
   std::chrono::steady_clock::time_point last_anim_tick_{};
+  std::chrono::steady_clock::time_point last_telemetry_redraw_{};
+  bool last_polled_busy_ = false;
   RgbCanvas primary_canvas_;
   RgbCanvas secondary_canvas_;
   std::unordered_map<std::string, PosteriorResultData> forest_cache_;
@@ -187,6 +191,8 @@ class TuiApp {
   void run_sweep();
   void run_sbi_stage();
   void run_single_analyzer();
+  void open_workbench_bifurcation();
+  void run_selected_workbench_workflow(int wf_idx);
   void execute_palette_command(int idx);
 
   struct PaletteEntry {

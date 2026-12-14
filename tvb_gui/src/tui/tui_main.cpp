@@ -26,8 +26,8 @@ std::string default_storage_dir() {
 }
 
 void print_help() {
-  std::cout << "tvb-tui — Standalone Terminal Virtual Brain Workbench (Ghostty/Kitty + Unicode)\n"
-            << "Usage: tvb-tui [--storage <dir>] [--gfx auto|kitty|kitty-direct|halfblock|braille]\n"
+  std::cout << "tvb-tui — Standalone Terminal Virtual Brain Workbench (UnicodePlots.jl + FTXUI)\n"
+            << "Usage: tvb-tui [--storage <dir>] [--gfx unicode|auto|halfblock|braille|kitty|kitty-direct]\n"
             << "               [--self-test] [--help]\n";
 }
 
@@ -35,7 +35,7 @@ int run_self_test(const std::string& storage_dir) {
   std::cout << "[TUI SELF-TEST] Storage: " << storage_dir << "\n";
   tvb_gui::tui::TuiApp app;
   std::string err;
-  if (!app.init(storage_dir, tvb_gui::tui::GfxMode::HalfBlock, &err)) {
+  if (!app.init(storage_dir, tvb_gui::tui::GfxMode::UnicodePlots, &err)) {
     std::cerr << "[TUI SELF-TEST] init failed: " << err << "\n";
     return 1;
   }
@@ -60,8 +60,9 @@ int run_self_test(const std::string& storage_dir) {
   app.jobs().wait();
   app.poll_jobs_and_telemetry();
 
-  // 2. Render all 6 workspaces + Telemetry + Missions + Help in HalfBlock, Braille, and KittyUnicode
-  const tvb_gui::tui::GfxMode modes[3] = {
+  // 2. Render all 6 workspaces + Workbench Bifurcation + Modals in UnicodePlots, HalfBlock, Braille, Kitty
+  const tvb_gui::tui::GfxMode modes[4] = {
+      tvb_gui::tui::GfxMode::UnicodePlots,
       tvb_gui::tui::GfxMode::HalfBlock,
       tvb_gui::tui::GfxMode::Braille,
       tvb_gui::tui::GfxMode::KittyUnicode,
@@ -75,12 +76,39 @@ int run_self_test(const std::string& storage_dir) {
         std::cerr << "[TUI SELF-TEST] Short ANSI frame on ws " << ws << "\n";
         return 1;
       }
+      if (m == tvb_gui::tui::GfxMode::UnicodePlots &&
+          ansi.find("\xF4\x8E\xBB\xAE") != std::string::npos) {
+        std::cerr << "[TUI SELF-TEST] Unexpected Kitty placeholder in UnicodePlots mode.\n";
+        return 1;
+      }
       if (m == tvb_gui::tui::GfxMode::KittyUnicode && ws == 5 &&
           ansi.find("\xF4\x8E\xBB\xAE") == std::string::npos) {
         std::cerr << "[TUI SELF-TEST] Missing U+10EEEE placeholder in KittyUnicode Viz frame.\n";
         return 1;
       }
     }
+  }
+
+  // 3. Verify Workbench Bifurcation view via 'B' shortcut in UnicodePlots mode
+  app.set_gfx_mode(tvb_gui::tui::GfxMode::UnicodePlots);
+  app.handle_event(ftxui::Event::Character('B'));
+  const std::string wb_ansi = app.render_offscreen_ansi(132, 38, false);
+  if (wb_ansi.find("WORKBENCH") == std::string::npos) {
+    std::cerr << "[TUI SELF-TEST] Workbench Bifurcation view failed to render.\n";
+    return 1;
+  }
+
+  // 4. Verify 'Q' opens Queue modal (does NOT quit)
+  bool quit_hit = false;
+  app.handle_event(ftxui::Event::Character('Q'), [&]() { quit_hit = true; });
+  if (quit_hit || !app.show_queue) {
+    std::cerr << "[TUI SELF-TEST] Pressing 'Q' must open Queue modal, not quit.\n";
+    return 1;
+  }
+  app.handle_event(ftxui::Event::Character('Q'), [&]() { quit_hit = true; });
+  if (app.show_queue) {
+    std::cerr << "[TUI SELF-TEST] Second 'Q' failed to close Queue modal.\n";
+    return 1;
   }
 
   app.show_telemetry = true;
@@ -96,7 +124,7 @@ int run_self_test(const std::string& storage_dir) {
   }
 
   app.shutdown();
-  std::cout << "[TUI SELF-TEST] ALL 6 WORKSPACES + KITTY/HALFBLOCK/BRAILLE + COHORTS PASSED.\n";
+  std::cout << "[TUI SELF-TEST] ALL 6 WORKSPACES + UNICODEPLOTS + WORKBENCH BIFURCATION + COHORTS PASSED.\n";
   return 0;
 }
 
