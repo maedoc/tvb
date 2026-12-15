@@ -51,39 +51,43 @@ def _validate_loss_scale(loss_scale: Any) -> float:
         raise ValueError(f"loss_scale must be finite >= 0, got {loss_scale!r}")
     return val
 
-_METRIC_NAME_TO_ENUM = {
-    "unit": _fit.MetricKind.UnitE,
-    "diag": _fit.MetricKind.DiagE,
-    "dense": _fit.MetricKind.DenseE,
-}
+def _metric_name_to_enum() -> Dict[str, Any]:
+    return {
+        "unit": _fit.MetricKind.UnitE,
+        "diag": _fit.MetricKind.DiagE,
+        "dense": _fit.MetricKind.DenseE,
+    }
 
-_SLOT_KIND_MAP = {
-    "subnet_param": _fit.CppFitSlotKind.SubnetParam,
-    "codim3_arc": _fit.CppFitSlotKind.Codim3Arc,
-    "coupling_param": _fit.CppFitSlotKind.CouplingParam,
-    "proj_scale": _fit.CppFitSlotKind.ProjScale,
-    "proj_cv": _fit.CppFitSlotKind.ProjCv,
-    "proj_lengths": _fit.CppFitSlotKind.ProjLengths,
-    "neural_ode_weights": _fit.CppFitSlotKind.NeuralOdeWeights,
-    "stim_scale": _fit.CppFitSlotKind.StimScale,
-    "x0": _fit.CppFitSlotKind.InitialState,
-    "mon_gain": _fit.CppFitSlotKind.MonGain,
-    "mon_hrf": _fit.CppFitSlotKind.MonHrf,
-    "mon_bw_vec": _fit.CppFitSlotKind.MonBwVec,
-    "mon_bw_field": _fit.CppFitSlotKind.MonBwField,
-    "horseshoe_aux": _fit.CppFitSlotKind.HorseshoeAux,
-}
+
+def _slot_kind_map() -> Dict[str, Any]:
+    return {
+        "subnet_param": _fit.CppFitSlotKind.SubnetParam,
+        "codim3_arc": _fit.CppFitSlotKind.Codim3Arc,
+        "coupling_param": _fit.CppFitSlotKind.CouplingParam,
+        "proj_scale": _fit.CppFitSlotKind.ProjScale,
+        "proj_cv": _fit.CppFitSlotKind.ProjCv,
+        "proj_lengths": _fit.CppFitSlotKind.ProjLengths,
+        "neural_ode_weights": _fit.CppFitSlotKind.NeuralOdeWeights,
+        "stim_scale": _fit.CppFitSlotKind.StimScale,
+        "x0": _fit.CppFitSlotKind.InitialState,
+        "mon_gain": _fit.CppFitSlotKind.MonGain,
+        "mon_hrf": _fit.CppFitSlotKind.MonHrf,
+        "mon_bw_vec": _fit.CppFitSlotKind.MonBwVec,
+        "mon_bw_field": _fit.CppFitSlotKind.MonBwField,
+        "horseshoe_aux": _fit.CppFitSlotKind.HorseshoeAux,
+    }
 
 
 def _resolve_metric_kind(metric: Union[str, Any]) -> Tuple[str, Any]:
+    metric_map = _metric_name_to_enum()
     if isinstance(metric, str):
         key = metric.strip().lower()
-        if key not in _METRIC_NAME_TO_ENUM:
+        if key not in metric_map:
             raise ValueError(
                 f"Unknown metric {metric!r}; expected one of 'unit', 'diag', 'dense'."
             )
-        return key, _METRIC_NAME_TO_ENUM[key]
-    for k, enum_val in _METRIC_NAME_TO_ENUM.items():
+        return key, metric_map[key]
+    for k, enum_val in metric_map.items():
         if metric == enum_val:
             return k, enum_val
     raise ValueError(f"Unsupported metric specification: {metric!r}")
@@ -108,10 +112,12 @@ def _build_cpp_slot_spec(
             skind = _fit.CppFitSlotKind.ProjWeightsMultiplicative
         else:
             skind = _fit.CppFitSlotKind.ProjWeightsDirect
-    elif sl.kind in _SLOT_KIND_MAP:
-        skind = _SLOT_KIND_MAP[sl.kind]
     else:
-        return None
+        slot_map = _slot_kind_map()
+        if sl.kind in slot_map:
+            skind = slot_map[sl.kind]
+        else:
+            return None
 
     sp = _fit.CppFitSlotSpec()
     sp.kind = skind
