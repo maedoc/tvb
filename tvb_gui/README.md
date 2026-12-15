@@ -1,67 +1,95 @@
-# `tvb-studio` & `tvb-tui` — Native Standalone The Virtual Brain Workbench
+# TVB Native Workbench — `tvb-studio`, `tvb-tui` & `TVBStudioiOS`
 
-Pure C++17 single-binary native GUI (`tvb-studio` / `tvb-studio.exe` / `TVB Studio.app`) built on **Dear ImGui + ImPlot + static SDL2 + OpenGL 3.3**, plus a sibling standalone terminal workbench **`tvb-tui`** built on **FTXUI + Kitty Graphics Protocol (`U+10EEEE` for Ghostty / Kitty) + 24-bit TrueColor Unicode**, sharing 100% of `tvb_gui_core` (multi-ISA Brain-IR simulator & SBI/CDE engine, SQLite 3, HDF5 1.14 ZLIB DEFLATE, `miniz`, `nlohmann/json`). Zero Python runtime required; datasets are downloaded on demand.
+Standalone, zero-Python-runtime native applications for **The Virtual Brain**, all built on one shared C++17 reactive core (`tvb_gui_core`: multi-ISA Brain-IR simulator, vendored C11 AUTO-2000 bifurcation continuation, reverse-mode adjoint fitting, SBI/CDE posterior inference, 9 native analyzers, SQLite + HDF5 `ProjectDAO`, FIFO `JobManager`, and `SessionDAG`).
+
+- **Desktop GUI (`tvb-studio` / `TVB Studio.app`):** Dear ImGui + ImPlot + static SDL2 + OpenGL 3.3
+- **Terminal TUI (`tvb-tui`):** FTXUI + pure-Unicode `UnicodePlots.jl`-style plotting (`BrailleCanvas` + `HeatmapCanvas` + 2D Braille Brain projections), mouseable & headlessly testable over SSH/`tmux`
+- **iOS (`TVBStudioiOS`):** Native SwiftUI + Metal 3D + SwiftUI `Canvas` via `TVBGuiCore.xcframework`
+
+For the full architectural and multi-surface UX design (typed linearized DAG, latency-aware `< 1s` auto-rerun, counterfactual branching, `Plot2DScene` IR, and per-surface ergonomics), see **[docs/DESIGN_REACTIVE_WORKBENCH.md](docs/DESIGN_REACTIVE_WORKBENCH.md)**.
+
+---
 
 ## Build & Run
 
-```bash
-cmake -S tvb_gui -B tvb_gui/build -GNinja -DCMAKE_BUILD_TYPE=Release
-cmake --build tvb_gui/build -j$(nproc)
-ctest --test-dir tvb_gui/build --output-on-failure
-./tvb_gui/build/tvb-studio   # OpenGL desktop GUI
-./tvb_gui/build/tvb-tui      # Terminal TUI (auto-detects Ghostty / Kitty / HalfBlock)
-```
+### macOS (Apple Silicon & Intel)
 
-Headless end-to-end verification:
-```bash
-SDL_VIDEODRIVER=dummy ./tvb_gui/build/tvb-studio --self-test
-./tvb_gui/build/tvb-tui --self-test
-```
-
-### Terminal TUI (`tvb-tui`) — Ghostty, Kitty & SSH / HPC
-
-`tvb-tui` has **zero** SDL2, OpenGL, X11, or `ncurses` dependencies and renders 3D brains (CPU Z-buffer rasterizer) and 2D scientific plots (oscilloscope, FC heatmaps, SBI corner plots, cohort forest plots) directly inside your terminal:
-
-```bash
-# Headless Linux / HPC build (no OpenGL or X11 headers needed):
-cmake -S tvb_gui -B tvb_gui/build-tui -GNinja -DCMAKE_BUILD_TYPE=Release -DTVB_BUILD_GUI=OFF -DTVB_BUILD_TUI=ON
-cmake --build tvb_gui/build-tui -j$(nproc)
-
-# Graphics backend selection (or press 'G' inside tvb-tui to cycle live):
-./tvb_gui/build/tvb-tui --gfx auto          # Kitty U+10EEEE in Ghostty/Kitty, HalfBlock elsewhere
-./tvb_gui/build/tvb-tui --gfx kitty         # Kitty Graphics Protocol (U+10EEEE + miniz o=z + q=2)
-./tvb_gui/build/tvb-tui --gfx kitty-direct  # Direct cursor Kitty APC placement (WezTerm / Konsole)
-./tvb_gui/build/tvb-tui --gfx halfblock     # 24-bit TrueColor Unicode half-blocks (universal)
-./tvb_gui/build/tvb-tui --gfx braille       # 2x4 Unicode Braille phosphor dot matrix
-```
-
-### macOS Build & Launch (Apple Silicon & Intel)
-
-Requires only Xcode Command Line Tools (`clang++`, `make`), `cmake` (>= 3.24), and stock `python3` (no virtualenv or Python packages needed; Ninja is used automatically if installed):
+Requires only Xcode Command Line Tools (`clang++`, `make`), `cmake` (>= 3.24), and stock `python3` (Ninja is used automatically if installed):
 
 ```bash
 ./tvb_gui/packaging/build_macos.sh
-./tvb_gui/build-macos/tvb-studio
-./tvb_gui/build-macos/tvb-tui               # Run inside Ghostty or Kitty
-# or launch the app bundle:
-open "tvb_gui/build-macos/TVB Studio.app"
+./tvb_gui/build-macos/tvb-studio                # Desktop GUI
+open "tvb_gui/build-macos/TVB Studio.app"       # macOS app bundle
+./tvb_gui/build-macos/tvb-tui                   # Mouseable pure-Unicode TUI
 ```
 
-## Keyboard-First Tracker Shortcuts
+### Generic CMake / Headless Linux & HPC
+
+```bash
+# Desktop GUI + TUI:
+cmake -S tvb_gui -B tvb_gui/build -GNinja -DCMAKE_BUILD_TYPE=Release
+cmake --build tvb_gui/build -j
+ctest --test-dir tvb_gui/build --output-on-failure
+
+# Headless TUI-only build (zero SDL2 / OpenGL / X11 dependencies):
+cmake -S tvb_gui -B tvb_gui/build-tui -GNinja -DCMAKE_BUILD_TYPE=Release \
+  -DTVB_BUILD_GUI=OFF -DTVB_BUILD_TUI=ON
+cmake --build tvb_gui/build-tui -j
+```
+
+### iOS (`TVBGuiCore.xcframework` + `TVBStudioiOS.app`)
+
+```bash
+./tvb_gui/packaging/build_ios_app.sh            # builds XCFramework + iphoneos + iphonesimulator
+open tvb_gui/ios/TVBStudioiOS.xcodeproj         # open in Xcode to sign & deploy
+```
+
+---
+
+## CLI Session Resume & Headless Workflows
+
+Both `tvb-tui` and `tvb-studio` persist reactive sessions (branches, parameter chips, execution logs, and cached `Plot2DScene`s) in SQLite and print a resume hint on exit:
+
+```bash
+tvb-tui                                         # start a fresh reactive session
+tvb-tui -c                                      # resume latest saved session
+tvb-tui --continue <hash>                       # resume session by ID or prefix
+tvb-tui --list-sessions                         # list saved sessions & short hashes
+tvb-tui --run workflow.mpr_bifurcation_map      # run a workflow headlessly & save to SQLite
+tvb-tui --run session.json --export out.json    # replay & export a session JSON
+
+# Headless self-tests:
+SDL_VIDEODRIVER=dummy ./tvb_gui/build-macos/tvb-studio --self-test
+./tvb_gui/build-macos/tvb-tui --self-test
+```
+
+---
+
+## Surface-Native Controls (Zero `Fn` Keys Required)
+
+### Terminal TUI (`tvb-tui` — Vim-like Keyboard + Mouse)
+
+| Input | Action |
+|---|---|
+| `j` / `k` or `↑` / `↓` | Focus next / previous cell in the session stream |
+| `Tab` / `Shift+Tab` | Cycle smart parameter & input binding chips inside the focused cell |
+| `h` / `l` or `-` / `+` | Scrub slider chip, cycle enum/binding, or switch multi-scene plots (`<` / `>`) |
+| `a` / `i` / `/` / `:` | Open bottom fuzzy Tool & Workflow Composer (all 23 tools & 6 workflows) |
+| `r` / `Enter` | Run focused cell |
+| `R` | Run all `STALE` / `PENDING` cells in topological order |
+| `f` / `b` | Fork branch after focused cell / Cycle active branch |
+| `A` / `!` (or `W`) | Cycle auto-rerun latency threshold (`<1.0s` default) / Toggle `ALWAYS RERUN` |
+| `[` / `]` | Toggle Left sidebar (Branches, Outline, Data, sticky Queue + Resource Monitor) / Right Cell Inspector |
+| `Q` / `S` / `T` / `?` | Work Queue modal / Saved Sessions modal / Retro Theme / Help |
+| `q` | Save session, print `--continue <hash>` banner & quit (confirms if jobs active) |
+| **Mouse** | Click pills/buttons/chips, drag slider tracks (`◄━━●━━►`), wheel-scroll stream or hovered sliders |
+
+### Desktop GUI (`tvb-studio`)
 
 | Binding | Action |
 |---|---|
-| `F1`..`F6` / `Ctrl+1..6` | Switch workspace (`DATA`, `MOSAIC`, `SWEEP`, `SBI/CDE`, `Shift+F5`/`Ctrl+5 ANALYZE`, `VIZ`; `Cmd` works alongside `Ctrl` on macOS) |
-| `F7` / `Ctrl+I` | Toggle System Telemetry HUD (CPU / RAM / H5 Disk meters, sparklines & cache guards) |
-| `F8` / `Ctrl+U` | Toggle Interactive Training Missions (`[` / `]` step nav, `[AUTO-DO STEP]`, XP ranks) |
-| `F9` / `Ctrl+J` | Toggle Background Work Queue & Live ETA Panel (FIFO reorder, cancel, history) |
-| `Ctrl+K` or `:` | Open fuzzy Command Palette |
-| `y` / `p` / `m` | Yank selected GID / Paste-Drop / Mark or Unmark dataset for Cohort batch runs |
-| `Ctrl+G` | Cycle Project Data Tree grouping (`FLAT` / `SUBJ` / `TYPE` / `TAG`) |
-| `F5` / `Ctrl+R` | Launch active workspace simulation / sweep / Monte Carlo / training / inference |
-| `Esc` | Cancel running job (10 ms interrupt) or close modal |
-| `j` / `k` / `Enter` | Navigate Project Data Tree & inspect / visualize |
-| `WASD` / `Q` / `E` / `1..4` | Orbit, zoom & camera presets in 3D Brain Viewport |
-| `H` / `W` / `B` / `Space` | Split hemispheres, wireframe, region borders, scrub animation |
-| `Ctrl+T` / `Shift+T` | Cycle retro theme (`PHOSPHOR-CRT` / `AMBER` / `SYNTHWAVE` / `BORLAND-TUI`) / Toggle CRT bezel |
-| `?` | Toggle Keyboard Command Matrix |
+| `Cmd/Ctrl+K` | Focus bottom Fuzzy Tool & Workflow Composer |
+| `Cmd/Ctrl+Enter` / `Cmd/Ctrl+Shift+Enter` | Run focused cell / Run all stale cells |
+| `Cmd/Ctrl+B` / `Cmd/Ctrl+Shift+B` | Toggle Left sidebar / Right Cell Inspector |
+| Drag & Drop | Drag any datatype from Project Data onto a cell's Input Binding chip |
+| `Cmd/Ctrl+Q` | Quit (confirms if background jobs or queued cells are active) |
