@@ -802,6 +802,10 @@ foreach(_tvb_hdr
   tvb/simulator/backend/cpp/src/tvb_fit_targets.hpp
   tvb/simulator/backend/cpp/src/tvb_optim.hpp
   tvb/simulator/backend/cpp/src/tvb_priors.hpp
+  tvb/simulator/backend/cpp/src/tvb_stan_model.hpp
+  tvb/simulator/backend/cpp/src/tvb_stan_pathfinder.hpp
+  tvb/simulator/backend/cpp/src/tvb_stan_nuts.hpp
+  tvb/simulator/backend/cpp/src/tvb_fit_posterior.hpp
   tvb/simulator/backend/cpp/src/tvb_mc_sampler.hpp
   tvb/simulator/backend/cpp/src/tvb_linalg.hpp
   tvb/simulator/backend/cpp/src/tvb_cde.hpp

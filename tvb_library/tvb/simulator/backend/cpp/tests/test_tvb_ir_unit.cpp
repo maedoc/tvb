@@ -12,6 +12,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifndef __EMSCRIPTEN__
+#include <thread>
+#endif
 
 #include "../src/tvb_compiled_network.hpp"
 #include "../src/tvb_dual.hpp"
@@ -29,6 +32,10 @@
 #include "../src/tvb_features_ad.hpp"
 #include "../src/tvb_fit_targets.hpp"
 #include "../src/tvb_optim.hpp"
+#include "../src/tvb_stan_model.hpp"
+#include "../src/tvb_stan_pathfinder.hpp"
+#include "../src/tvb_stan_nuts.hpp"
+#include "../src/tvb_fit_posterior.hpp"
 
 // ---------------------------------------------------------------------------
 // Minimal self-contained test runner (same style as test_tvb_unit.cpp)
@@ -9709,6 +9716,681 @@ TEST(metal_sweep_parity_and_fc_fcd) {
   }
 }
 #endif
+
+TEST(linalg_cholesky_trsv_and_householder_qr) {
+  // 1. SPD Cholesky + trsv_lower + trsv_upper roundtrip.
+  const std::vector<double> A = {
+      4.0, 1.0, -1.0,
+      1.0, 3.0, 0.5,
+      -1.0, 0.5, 2.5,
+  };
+  std::vector<double> L(9, 0.0);
+  CHECK(tvb::cde::linalg::llt_cholesky(3, A.data(), L.data()));
+  std::vector<double> recon(9, 0.0);
+  tvb::cde::linalg::gemm_nt(3, 3, 3, L.data(), 3, L.data(), 3, recon.data(), 3);
+  for (size_t i = 0; i < 9; ++i) CHECK_NEAR(recon[i], A[i], 1e-12);
+
+  const std::vector<double> rhs = {2.0, -1.5, 3.25};
+  std::vector<double> y(3, 0.0);
+  tvb::cde::linalg::trsv_lower(3, L.data(), rhs.data(), y.data());
+  for (int i = 0; i < 3; ++i) {
+    double acc = 0.0;
+    for (int j = 0; j <= i; ++j) acc += L[static_cast<size_t>(i) * 3 + j] * y[j];
+    CHECK_NEAR(acc, rhs[i], 1e-12);
+  }
+
+  // 2. Rank-deficient regularized Cholesky fallback.
+  const std::vector<double> sing = {1.0, 1.0, 1.0, 1.0};
+  std::vector<double> Ls(4, 0.0);
+  double jitter = 0.0;
+  CHECK(!tvb::cde::linalg::llt_cholesky(2, sing.data(), Ls.data()));
+  CHECK(tvb::cde::linalg::llt_cholesky_regularized(2, sing.data(), Ls.data(),
+                                                   &jitter));
+  CHECK(jitter > 0.0);
+  std::vector<double> recon_s(4, 0.0);
+  tvb::cde::linalg::gemm_nt(2, 2, 2, Ls.data(), 2, Ls.data(), 2,
+                            recon_s.data(), 2);
+  CHECK_NEAR(recon_s[0], 1.0 + jitter, 1e-12);
+  CHECK_NEAR(recon_s[1], 1.0, 1e-12);
+  CHECK_NEAR(recon_s[3], 1.0 + jitter, 1e-12);
+
+  // 3. Householder QR on tall (7 x 4) and wide (4 x 7) matrices.
+  auto check_qr = [](int M, int N) {
+    std::vector<double> mat(static_cast<size_t>(M) * N);
+    for (int i = 0; i < M; ++i) {
+      for (int j = 0; j < N; ++j) {
+        mat[static_cast<size_t>(i) * N + j] =
+            std::sin(0.7 * (i + 1) + 1.3 * (j + 1)) +
+            ((i == j) ? 2.5 : 0.1 * (i - j));
+      }
+    }
+    const int K = std::min(M, N);
+    std::vector<double> Q(static_cast<size_t>(M) * K, 0.0);
+    std::vector<double> R(static_cast<size_t>(K) * N, 0.0);
+    tvb::cde::linalg::householder_qr_thin(M, N, mat.data(), Q.data(), R.data());
+    CHECK(Q.size() == static_cast<size_t>(M) * K);
+    CHECK(R.size() == static_cast<size_t>(K) * N);
+
+    std::vector<double> QtQ(static_cast<size_t>(K) * K, 0.0);
+    tvb::cde::linalg::gemm_tn(K, K, M, Q.data(), K, Q.data(), K, QtQ.data(), K);
+    for (int i = 0; i < K; ++i) {
+      for (int j = 0; j < K; ++j) {
+        CHECK_NEAR(QtQ[static_cast<size_t>(i) * K + j], (i == j) ? 1.0 : 0.0,
+                   1e-11);
+      }
+    }
+    std::vector<double> QR(static_cast<size_t>(M) * N, 0.0);
+    tvb::cde::linalg::gemm_nn(M, N, K, Q.data(), K, R.data(), N, QR.data(), N);
+    for (size_t i = 0; i < mat.size(); ++i) {
+      CHECK_NEAR(QR[i], mat[i], 1e-11);
+    }
+  };
+  check_qr(7, 4);
+  check_qr(4, 7);
+}
+
+TEST(bijector_and_stick_breaking_log_jac_and_vjp) {
+  using namespace tvb::fit::optim;
+  // Scalar bijectors roundtrip + log|det J| & grad vs central finite diff.
+  std::vector<BijectorSpec> specs = {
+      BijectorSpec{BijectorKind::Identity, 0.0, 1.0, 1.0},
+      BijectorSpec{BijectorKind::Log, 0.0, 1.0, 1.0},
+      BijectorSpec{BijectorKind::Softplus, -0.5, 1.0, 1.0},
+      BijectorSpec{BijectorKind::SigmoidBox, -2.0, 3.5, 1.0},
+      BijectorSpec{BijectorKind::SoftplusSigma, 0.25, 1.0, 1.5},
+  };
+  const std::vector<double> z = {0.4, -0.7, 0.8, -0.35, 1.1};
+  const size_t n = specs.size();
+  std::vector<double> th(n), dth(n), z_rec(n), glj(n);
+  bijector_forward_vec(z.data(), specs.data(), n, th.data(), dth.data());
+  bijector_inverse_vec(th.data(), specs.data(), n, z_rec.data());
+  for (size_t i = 0; i < n; ++i) CHECK_NEAR(z_rec[i], z[i], 1e-11);
+
+  const double lj = bijector_log_abs_det_jac_and_grad(z.data(), specs.data(),
+                                                      n, glj.data());
+  double lj_expected = 0.0;
+  for (size_t i = 0; i < n; ++i) lj_expected += std::log(std::fabs(dth[i]));
+  CHECK_NEAR(lj, lj_expected, 1e-11);
+
+  constexpr double h = 1e-6;
+  for (size_t i = 0; i < n; ++i) {
+    std::vector<double> zp = z, zm = z;
+    zp[i] += h;
+    zm[i] -= h;
+    const double ljp = bijector_log_abs_det_jac_and_grad(zp.data(), specs.data(),
+                                                         n, nullptr);
+    const double ljm = bijector_log_abs_det_jac_and_grad(zm.data(), specs.data(),
+                                                         n, nullptr);
+    CHECK_NEAR(glj[i], (ljp - ljm) / (2.0 * h), 1e-7);
+  }
+
+  // Stick-breaking simplex (K = 5 -> u in R^4).
+  constexpr size_t K = 5u;
+  const std::vector<double> u = {0.35, -0.8, 0.2, -0.45};
+  std::vector<double> sp_th(K), sp_z(K), u_rec(K - 1u);
+  stick_breaking_simplex_forward(u.data(), K, sp_th.data(), sp_z.data());
+  double th_sum = 0.0;
+  for (double p : sp_th) {
+    CHECK(p > 0.0);
+    th_sum += p;
+  }
+  CHECK_NEAR(th_sum, 1.0, 1e-12);
+  stick_breaking_simplex_inverse(sp_th.data(), K, u_rec.data());
+  for (size_t i = 0; i < K - 1u; ++i) CHECK_NEAR(u_rec[i], u[i], 1e-11);
+
+  // VJP check against finite difference of w^T theta(u).
+  const std::vector<double> weights = {1.2, -0.7, 2.3, -1.5, 0.4};
+  std::vector<double> vjp_u(K - 1u, 0.0);
+  stick_breaking_simplex_vjp(sp_th.data(), sp_z.data(), weights.data(), K,
+                             vjp_u.data());
+  for (size_t i = 0; i < K - 1u; ++i) {
+    std::vector<double> up = u, um = u, tp(K), tm(K);
+    up[i] += h;
+    um[i] -= h;
+    stick_breaking_simplex_forward(up.data(), K, tp.data());
+    stick_breaking_simplex_forward(um.data(), K, tm.data());
+    double dp = 0.0, dm = 0.0;
+    for (size_t k = 0; k < K; ++k) {
+      dp += weights[k] * tp[k];
+      dm += weights[k] * tm[k];
+    }
+    CHECK_NEAR(vjp_u[i], (dp - dm) / (2.0 * h), 1e-7);
+  }
+
+  // Log|det J| and grad vs numerical determinant of lower-triangular d(theta_0..K-2)/d(u).
+  std::vector<double> sp_glj(K - 1u, 0.0);
+  const double sp_lj = stick_breaking_simplex_log_abs_det_jac_and_grad(
+      u.data(), K, sp_glj.data());
+  double fd_logdet = 0.0;
+  for (size_t i = 0; i < K - 1u; ++i) {
+    std::vector<double> up = u, um = u, tp(K), tm(K);
+    up[i] += h;
+    um[i] -= h;
+    stick_breaking_simplex_forward(up.data(), K, tp.data());
+    stick_breaking_simplex_forward(um.data(), K, tm.data());
+    const double diag = (tp[i] - tm[i]) / (2.0 * h);
+    CHECK(diag > 0.0);
+    fd_logdet += std::log(diag);
+    const double ljp = stick_breaking_simplex_log_abs_det_jac_and_grad(
+        up.data(), K, nullptr);
+    const double ljm = stick_breaking_simplex_log_abs_det_jac_and_grad(
+        um.data(), K, nullptr);
+    CHECK_NEAR(sp_glj[i], (ljp - ljm) / (2.0 * h), 1e-7);
+  }
+  CHECK_NEAR(sp_lj, fd_logdet, 1e-7);
+}
+
+TEST(stan_psis_pareto_k_and_weights) {
+  using namespace tvb::fit::bayes;
+  PhiloxStream rng(42u, 1u);
+  const size_t N = 1000u;
+  std::vector<double> lr_good(N), lr_bad(N);
+  for (size_t i = 0; i < N; ++i) {
+    const double z = rng.standard_normal();
+    lr_good[i] = 0.1 * z;
+    // Heavy Pareto-like log-ratio ~ alpha * Exp(1) with tail index k > 1.
+    lr_bad[i] = 1.5 * (-std::log(rng.uniform01()));
+  }
+  const PsisResult good = psis_smooth_weights(lr_good.data(), N);
+  const PsisResult bad = psis_smooth_weights(lr_bad.data(), N);
+  CHECK(std::isfinite(good.pareto_k));
+  CHECK(good.pareto_k < 0.5);
+  CHECK(std::isfinite(bad.pareto_k));
+  CHECK(bad.pareto_k > 0.7);
+  double sg = 0.0, sb = 0.0;
+  for (double w : good.weights) {
+    CHECK(w >= 0.0 && std::isfinite(w));
+    sg += w;
+  }
+  for (double w : bad.weights) {
+    CHECK(w >= 0.0 && std::isfinite(w));
+    sb += w;
+  }
+  CHECK_NEAR(sg, 1.0, 1e-11);
+  CHECK_NEAR(sb, 1.0, 1e-11);
+}
+
+TEST(stan_pathfinder_dense_and_sparse_gaussian) {
+  using namespace tvb::fit::bayes;
+  // Dense regime (D = 4, 2*history_size = 10 >= 4): correlated Gaussian.
+  const std::vector<double> mu4 = {1.0, -0.5, 0.25, 2.0};
+  const auto model4 = make_dual_posterior(
+      [&mu4](const auto *u, int D) {
+        using S = std::decay_t<decltype(u[0])>;
+        // Precision Q: tridiagonal SPD (diag 4, off-diag -1.5).
+        S quad(0.0);
+        for (int i = 0; i < D; ++i) {
+          const S di = u[i] - mu4[static_cast<size_t>(i)];
+          quad = quad + 4.0 * di * di;
+          if (i + 1 < D) {
+            const S dnext = u[i + 1] - mu4[static_cast<size_t>(i + 1)];
+            quad = quad - 3.0 * di * dnext;
+          }
+        }
+        return -0.5 * quad;
+      },
+      4);
+  PathfinderConfig cfg4_single;
+  cfg4_single.num_paths = 1;
+  cfg4_single.num_draws = 400;
+  cfg4_single.num_psis_draws = 400;
+  cfg4_single.num_elbo_draws = 50;
+  cfg4_single.history_size = 5;
+  cfg4_single.seed = 123u;
+  const PathfinderResult res4_single = run_pathfinder(model4, cfg4_single);
+  CHECK(res4_single.num_paths_succeeded == 1);
+  CHECK(std::isfinite(res4_single.pareto_k));
+  CHECK(res4_single.pareto_k < 0.5);
+
+  PathfinderConfig cfg4;
+  cfg4.num_paths = 4;
+  cfg4.num_draws = 400;
+  cfg4.num_psis_draws = 800;
+  cfg4.num_elbo_draws = 100;
+  cfg4.history_size = 5;
+  cfg4.seed = 123u;
+  const PathfinderResult res4 = run_pathfinder(model4, cfg4);
+  CHECK(res4.num_paths_succeeded == 4);
+  CHECK(std::isfinite(res4.pareto_k));
+  CHECK(res4.pareto_k < 0.85);
+  CHECK(res4.inv_metric_dense.size() == 16u);
+  CHECK_NEAR(res4.inv_metric_dense[0], 0.30053, 0.06);
+  CHECK_NEAR(res4.inv_metric_dense[5], 0.35933, 0.06);
+  CHECK_NEAR(res4.inv_metric_dense[1], 0.13475, 0.06);
+  for (int d = 0; d < 4; ++d) {
+    double mean = 0.0;
+    for (int i = 0; i < res4.n_out_draws; ++i) {
+      mean += res4.draws[static_cast<size_t>(i) * 4 + d];
+    }
+    mean /= static_cast<double>(res4.n_out_draws);
+    CHECK_NEAR(mean, mu4[static_cast<size_t>(d)], 0.15);
+  }
+
+  // Sparse low-rank regime (D = 20, history_size = 3 -> 2*J = 6 < 20).
+  const auto model20 = make_dual_posterior(
+      [](const auto *u, int D) {
+        using S = std::decay_t<decltype(u[0])>;
+        S quad(0.0);
+        for (int i = 0; i < D; ++i) {
+          const double inv_var = 0.5 + 0.25 * (i % 4);
+          const double target = 0.15 * ((i % 2 == 0) ? 1.0 : -1.0);
+          const S di = u[i] - target;
+          quad = quad + inv_var * di * di;
+          if (i + 1 < D) {
+            const double target_n = 0.15 * (((i + 1) % 2 == 0) ? 1.0 : -1.0);
+            quad = quad + 0.2 * di * (u[i + 1] - target_n);
+          }
+        }
+        return -0.5 * quad;
+      },
+      20);
+  PathfinderConfig cfg20;
+  cfg20.num_paths = 4;
+  cfg20.num_draws = 300;
+  cfg20.num_psis_draws = 600;
+  cfg20.history_size = 3;
+  cfg20.seed = 456u;
+  const PathfinderResult res20 = run_pathfinder(model20, cfg20);
+  CHECK(res20.num_paths_succeeded == 4);
+  CHECK(res20.pareto_k < 0.7);
+  for (int d = 0; d < 20; ++d) {
+    double mean = 0.0;
+    for (int i = 0; i < res20.n_out_draws; ++i) {
+      mean += res20.draws[static_cast<size_t>(i) * 20 + d];
+    }
+    mean /= static_cast<double>(res20.n_out_draws);
+    const double expected = 0.15 * ((d % 2 == 0) ? 1.0 : -1.0);
+    CHECK_NEAR(mean, expected, 0.25);
+  }
+}
+
+TEST(stan_nuts_metrics_and_12d_curved_banana) {
+  using namespace tvb::fit::bayes;
+  // Part A: Test all 3 metric types on correlated 4D Gaussian.
+  const std::vector<double> mu = {0.5, -1.0, 1.5, -0.25};
+  const std::vector<double> diag_scale = {1.0, 2.0, 0.5, 1.5};
+  const auto gauss = make_dual_posterior(
+      [&mu, &diag_scale](const auto *u, int D) {
+        using S = std::decay_t<decltype(u[0])>;
+        std::vector<S> z(static_cast<size_t>(D));
+        for (int i = 0; i < D; ++i) {
+          z[static_cast<size_t>(i)] =
+              (u[i] - mu[static_cast<size_t>(i)]) /
+              diag_scale[static_cast<size_t>(i)];
+        }
+        S quad(0.0);
+        for (int i = 0; i < D; ++i) {
+          quad = quad + 1.5 * z[static_cast<size_t>(i)] * z[static_cast<size_t>(i)];
+          if (i + 1 < D) {
+            quad = quad - z[static_cast<size_t>(i)] * z[static_cast<size_t>(i + 1)];
+          }
+        }
+        return -0.5 * quad;
+      },
+      4);
+
+  for (MetricKind mk : {MetricKind::UnitE, MetricKind::DiagE, MetricKind::DenseE}) {
+    NutsConfig nc;
+    nc.num_chains = 4;
+    nc.num_warmup = 300;
+    nc.num_samples = 400;
+    nc.metric = mk;
+    nc.seed = 77u + static_cast<uint64_t>(mk);
+    const NutsResult nr = run_nuts(gauss, nc);
+    for (int c = 0; c < 4; ++c) {
+      CHECK(nr.n_divergent[static_cast<size_t>(c)] == 0);
+      CHECK(nr.ebfmi[static_cast<size_t>(c)] > 0.4);
+    }
+    for (int d = 0; d < 4; ++d) {
+      CHECK(nr.rhat[static_cast<size_t>(d)] < 1.05);
+      double mean = 0.0;
+      for (int c = 0; c < 4; ++c) {
+        for (int s = 0; s < 400; ++s) {
+          mean += nr.draws[(static_cast<size_t>(c) * 400 + s) * 4 + d];
+        }
+      }
+      mean /= 1600.0;
+      CHECK_NEAR(mean, mu[static_cast<size_t>(d)], 0.15);
+    }
+  }
+
+  // Part B: 12D curved Haario banana (6 coupled 2D twisted pairs):
+  //   x_k ~ N(0, sig1^2), y_k | x_k ~ N(b * (x_k^2 - sig1^2), sig2^2)
+  // Exact moments: E[x_k]=0, Var(x_k)=2.25; E[y_k]=0, Var(y_k)=1.6825.
+  constexpr int D_b = 12;
+  static constexpr double kSig1 = 1.5;
+  static constexpr double kSig2 = 0.25;
+  static constexpr double kB = 0.4;
+  const auto banana = make_dual_posterior(
+      [](const auto *u, int D) {
+        using S = std::decay_t<decltype(u[0])>;
+        const double inv_s1_sq = 1.0 / (kSig1 * kSig1);
+        const double inv_s2_sq = 1.0 / (kSig2 * kSig2);
+        S lp(0.0);
+        for (int k = 0; k < D; k += 2) {
+          const S x = u[k];
+          const S y = u[k + 1];
+          const S dy = y - kB * (x * x - kSig1 * kSig1);
+          lp = lp - 0.5 * (x * x * inv_s1_sq + dy * dy * inv_s2_sq);
+        }
+        return lp;
+      },
+      D_b);
+
+  PathfinderConfig pfc;
+  pfc.num_paths = 4;
+  pfc.num_draws = 400;
+  pfc.num_psis_draws = 400;
+  pfc.seed = 2025u;
+  const PathfinderResult pf = run_pathfinder(banana, pfc);
+
+  std::vector<double> u_init(static_cast<size_t>(4) * D_b);
+  for (int c = 0; c < 4; ++c) {
+    const int row = (c * (pf.n_out_draws - 1)) / 3;
+    std::copy(pf.draws.begin() + static_cast<size_t>(row) * D_b,
+              pf.draws.begin() + static_cast<size_t>(row + 1) * D_b,
+              u_init.begin() + static_cast<size_t>(c) * D_b);
+  }
+
+  NutsConfig ncb;
+  ncb.num_chains = 4;
+  ncb.num_warmup = 700;
+  ncb.num_samples = 700;
+  ncb.metric = MetricKind::DenseE;
+  ncb.adapt_delta = 0.90;
+  ncb.init_radius = 0.0;
+  ncb.seed = 2026u;
+  const NutsResult nrb =
+      run_nuts(banana, ncb, u_init.data(), 4, pf.inv_metric_dense.data(),
+               pf.inv_metric_dense.size());
+
+  for (int c = 0; c < 4; ++c) {
+    CHECK(nrb.n_divergent[static_cast<size_t>(c)] == 0);
+    CHECK(nrb.ebfmi[static_cast<size_t>(c)] > 0.3);
+  }
+  const int N_tot = 4 * 700;
+  for (int d = 0; d < D_b; ++d) {
+    CHECK(nrb.rhat[static_cast<size_t>(d)] < 1.05);
+    CHECK(nrb.ess_bulk[static_cast<size_t>(d)] > 100.0);
+    double mean = 0.0;
+    for (int i = 0; i < N_tot; ++i) {
+      mean += nrb.draws[static_cast<size_t>(i) * D_b + d];
+    }
+    mean /= static_cast<double>(N_tot);
+    double var = 0.0;
+    for (int i = 0; i < N_tot; ++i) {
+      const double diff = nrb.draws[static_cast<size_t>(i) * D_b + d] - mean;
+      var += diff * diff;
+    }
+    var /= static_cast<double>(N_tot - 1);
+    const double expected_var = (d % 2 == 0) ? 2.25 : 1.6825;
+    CHECK_NEAR(mean, 0.0, 0.28);
+    CHECK_NEAR(var, expected_var, 0.40 * expected_var);
+  }
+}
+
+TEST(stan_review_edge_cases_and_cpp_fit_posterior) {
+  using namespace tvb::fit::bayes;
+  using namespace tvb::fit::optim;
+  using namespace tvb::fit::feat;
+
+  // 1. trsv_upper / trsv_lower input validation
+  {
+    const double L[4] = {1.0, 0.0, 0.0, 1.0};
+    const double b[2] = {1.0, 2.0};
+    double x[2] = {0.0, 0.0};
+    CHECK_THROWS(tvb::cde::linalg::trsv_upper(2, L, 1, b, x),
+                 std::invalid_argument);
+    CHECK_THROWS(tvb::cde::linalg::trsv_lower(2, L, 1, b, x),
+                 std::invalid_argument);
+    const double *null_d = nullptr;
+    CHECK_THROWS(tvb::cde::linalg::trsv_upper(2, null_d, 2, b, x),
+                 std::invalid_argument);
+    CHECK_THROWS(tvb::cde::linalg::trsv_lower(2, L, 2, null_d, x),
+                 std::invalid_argument);
+  }
+
+  // 2. BijectorKind::Log: forward stays clamped, log_abs_det_jac rejects |z|>80
+  {
+    const BijectorSpec specs[2] = {
+        BijectorSpec{BijectorKind::Log, 0.0, 0.0, 1.0},
+        BijectorSpec{BijectorKind::Identity, 0.0, 0.0, 1.0},
+    };
+    const double z_oob[2] = {85.0, 1.0};
+    double th[2] = {0.0, 0.0};
+    double dth[2] = {0.0, 0.0};
+    bijector_forward_vec(z_oob, specs, 2u, th, dth);
+    CHECK_NEAR(th[0], std::exp(80.0), 1e28);
+    CHECK(std::isfinite(th[0]));
+
+    double glj[2] = {99.0, 99.0};
+    const double lj = bijector_log_abs_det_jac_and_grad(z_oob, specs, 2u, glj);
+    CHECK(std::isinf(lj) && lj < 0.0);
+    CHECK_NEAR(glj[0], 0.0, 1e-12);
+    CHECK_NEAR(glj[1], 0.0, 1e-12);
+
+    const double z_ok[2] = {5.0, 1.0};
+    CHECK_NEAR(bijector_log_abs_det_jac_and_grad(z_ok, specs, 2u, glj), 5.0,
+               1e-12);
+    CHECK_NEAR(glj[0], 1.0, 1e-12);
+  }
+
+  // 3. PhiloxStream::uniform01 strictly inside (0, 1), including max-52bit bound
+  {
+    PhiloxStream rng(12345u, 0xABCDu);
+    for (int i = 0; i < 10000; ++i) {
+      const double u = rng.uniform01();
+      CHECK(u > 0.0 && u < 1.0);
+    }
+    constexpr double kInvTwo52 = 1.0 / 4503599627370496.0;
+    const double max_u =
+        (static_cast<double>(std::numeric_limits<uint64_t>::max() >> 12) + 0.5) *
+        kInvTwo52;
+    CHECK(max_u < 1.0 && max_u > 0.999999999999);
+  }
+
+  // 4. psis_smooth_weights +Inf rejection and n_finite tail computation
+  {
+    const double bad_inf[4] = {0.0, std::numeric_limits<double>::infinity(),
+                               -1.0, -2.0};
+    CHECK_THROWS(psis_smooth_weights(bad_inf, 4u), std::invalid_argument);
+
+    std::vector<double> mixed(100u, -std::numeric_limits<double>::infinity());
+    for (size_t i = 0u; i < 40u; ++i) {
+      mixed[i] = -0.05 * static_cast<double>(i);
+    }
+    const PsisResult pr = psis_smooth_weights(mixed.data(), mixed.size());
+    double wsum = 0.0;
+    for (size_t i = 0u; i < mixed.size(); ++i) {
+      wsum += pr.weights[i];
+      if (i >= 40u) CHECK_NEAR(pr.weights[i], 0.0, 1e-15);
+    }
+    CHECK_NEAR(wsum, 1.0, 1e-12);
+  }
+
+  // 5. CppFitPosterior validation, CSR Laplacian, domain rejection, ExecutionView concurrency
+  {
+    NetworkSpec ns;
+    ns.profile = ScientificProfile::UnifiedV2;
+    SubnetSpec sn;
+    sn.name = "lin";
+    sn.model_name = "Linear";
+    sn.n_nodes = 3;
+    sn.n_modes = 1;
+    sn.dt = 0.5;
+    sn.integrator = IntegratorKind::Heun;
+    sn.params = {-0.2f};
+    sn.voi_specs = {VoiTerm{VoiOp::Select, 0, 0}};
+    ns.subnets.push_back(sn);
+
+    ProjectionSpec proj;
+    proj.name = "intra";
+    proj.src_subnet = 0;
+    proj.tgt_subnet = 0;
+    proj.weights = {0.1f, 0.1f};
+    proj.indices = {1, 0};
+    proj.indptr = {0, 1, 2, 2};
+    proj.idelays = {1, 1};
+    proj.lengths = {2.0f, 2.0f};
+    proj.cv = 2.0f;
+    proj.channels = {ChannelSpec{{0}, 0, 1.0f, 0}};
+    proj.coupling_kind = CouplingKind::Linear;
+    proj.coupling_params = {0.2f, 0.0f};
+    ns.projections.push_back(proj);
+
+    MonitorSpec ms;
+    ms.kind = MonitorKind::Raw;
+    ms.scope = MonitorScope::Global;
+    ms.period = 0.5;
+    ms.voi_indices = {0};
+
+    auto net = compile_network(ns);
+    auto plan = plan_monitors(net, {ms});
+
+    // Overlapping slots rejected
+    {
+      CppFitPosteriorConfig bad;
+      bad.seed_nets = {net};
+      bad.seed_plans = {plan};
+      bad.theta_dim = 3;
+      CppFitSlotSpec s1;
+      s1.kind = CppFitSlotKind::SubnetParam;
+      s1.sub_idx = 0;
+      s1.node_idx = -2;
+      s1.z_start = 0;
+      s1.z_stop = 3;
+      s1.bijectors.assign(3u, BijectorSpec{BijectorKind::Identity, 0.0, 0.0, 1.0});
+      CppFitSlotSpec s2;
+      s2.kind = CppFitSlotKind::ProjCv;
+      s2.z_start = 2;
+      s2.z_stop = 3;
+      s2.bijectors = {BijectorSpec{BijectorKind::Identity, 0.0, 0.0, 1.0}};
+      bad.slots = {s1, s2};
+      CHECK_THROWS(CppFitPosterior{bad}, std::invalid_argument);
+    }
+
+    // Bad CSR indptr monotonicity rejected
+    {
+      CppFitPosteriorConfig bad;
+      bad.seed_nets = {net};
+      bad.seed_plans = {plan};
+      bad.theta_dim = 3;
+      CppFitSlotSpec s1;
+      s1.kind = CppFitSlotKind::SubnetParam;
+      s1.sub_idx = 0;
+      s1.node_idx = -2;
+      s1.z_start = 0;
+      s1.z_stop = 3;
+      s1.bijectors.assign(3u, BijectorSpec{BijectorKind::Identity, 0.0, 0.0, 1.0});
+      bad.slots = {s1};
+      CppFitPriorSpec lp;
+      lp.kind = CppFitPriorKind::GraphLaplacianCsr;
+      lp.theta_start = 0;
+      lp.theta_len = 3;
+      lp.scalar_a = 1.0;
+      lp.csr_indptr = {0, 2, 1, 2};
+      lp.csr_indices = {0, 1};
+      lp.vec_b = {1.0, -1.0};
+      bad.priors = {lp};
+      CHECK_THROWS(CppFitPosterior{bad}, std::invalid_argument);
+    }
+
+    // Valid CppFitPosterior with TrajectoryTarget + GraphLaplacianCsr + ProjCv
+    AdjointConfig acfg;
+    acfg.n_steps = 8;
+    acfg.collect_outputs = true;
+    acfg.initial_states = {{0.5f, 0.3f, 0.1f}};
+    AdjointRunner runner(net, plan, acfg);
+    const auto fwd = runner.forward();
+
+    TrajectoryTargetSpec ts;
+    ts.monitor_idx = 0;
+    ts.loss = LossKind::Mse;
+    ts.weight = 10.0;
+    ts.target_data.assign(fwd.outputs[0].data.begin(), fwd.outputs[0].data.end());
+    ts.target_shape = {
+        static_cast<size_t>(fwd.outputs[0].n_emit),
+        static_cast<size_t>(fwd.outputs[0].n_voi),
+        static_cast<size_t>(fwd.outputs[0].n_space),
+        static_cast<size_t>(fwd.outputs[0].n_modes)};
+
+    CppFitPosteriorConfig cfg;
+    cfg.base_config = acfg;
+    cfg.seed_nets = {net};
+    cfg.seed_plans = {plan};
+    cfg.targets = {ts};
+    cfg.theta_dim = 4;
+    CppFitSlotSpec s_gamma;
+    s_gamma.kind = CppFitSlotKind::SubnetParam;
+    s_gamma.sub_idx = 0;
+    s_gamma.node_idx = -2;
+    s_gamma.z_start = 0;
+    s_gamma.z_stop = 3;
+    s_gamma.bijectors.assign(3u, BijectorSpec{BijectorKind::Identity, 0.0, 0.0, 1.0});
+    CppFitSlotSpec s_cv;
+    s_cv.kind = CppFitSlotKind::ProjCv;
+    s_cv.index = 0;
+    s_cv.z_start = 3;
+    s_cv.z_stop = 4;
+    s_cv.bijectors = {BijectorSpec{BijectorKind::Identity, 0.0, 0.0, 1.0}};
+    cfg.slots = {s_gamma, s_cv};
+
+    CppFitPriorSpec csr_p;
+    csr_p.kind = CppFitPriorKind::GraphLaplacianCsr;
+    csr_p.theta_start = 0;
+    csr_p.theta_len = 3;
+    csr_p.scalar_a = 1.0;
+    csr_p.csr_indptr = {0, 2, 4, 6};
+    csr_p.csr_indices = {0, 1, 0, 1, 1, 2};
+    csr_p.vec_b = {1.0, -1.0, -1.0, 2.0, -1.0, 1.0};
+    cfg.priors = {csr_p};
+
+    CppFitPosterior post(cfg);
+    CHECK(post.dim() == 4);
+
+    // ProjCv <= 0 rejects domain without throwing
+    const double u_bad_cv[4] = {-0.2, -0.2, -0.2, -0.5};
+    double lp_bad = 0.0;
+    double g_bad[4] = {0.0, 0.0, 0.0, 0.0};
+    CHECK(!post.eval_log_prob_and_grad(u_bad_cv, lp_bad, g_bad));
+    CHECK(std::isinf(lp_bad) && lp_bad < 0.0);
+
+    // Float32 overflow rejects domain without throwing
+    const double u_huge[4] = {-0.2, -0.2, -0.2, 1e40};
+    CHECK(!post.eval_log_prob(u_huge, lp_bad));
+    CHECK(std::isinf(lp_bad) && lp_bad < 0.0);
+
+    // Concurrent ExecutionViews with independent cancellation flags
+    const double u_good[4] = {-0.2, -0.25, -0.15, 2.0};
+    double lp_ref = 0.0;
+    double g_ref[4] = {};
+    CHECK(post.eval_log_prob_and_grad(u_good, lp_ref, g_ref));
+#ifndef __EMSCRIPTEN__
+    std::atomic<bool> c1{false}, c2{false};
+    double lp1 = 0.0, lp2 = 0.0;
+    double g1[4] = {}, g2[4] = {};
+    bool ok1 = false, ok2 = false;
+    auto run_view = [&](std::atomic<bool> *cf, double *lp_out, double *g_out,
+                        bool *ok_out) {
+      auto view = post.make_execution_view(1, cf);
+      for (int it = 0; it < 5; ++it) {
+        *ok_out = view.eval_log_prob_and_grad(u_good, *lp_out, g_out);
+      }
+    };
+    std::thread t1(run_view, &c1, &lp1, g1, &ok1);
+    std::thread t2(run_view, &c2, &lp2, g2, &ok2);
+    t1.join();
+    t2.join();
+    CHECK(ok1 && ok2);
+    CHECK_NEAR(lp1, lp_ref, 1e-12);
+    CHECK_NEAR(lp2, lp_ref, 1e-12);
+    for (int d = 0; d < 4; ++d) {
+      CHECK_NEAR(g1[d], g_ref[d], 1e-12);
+      CHECK_NEAR(g2[d], g_ref[d], 1e-12);
+    }
+#endif
+  }
+}
 
 }  // namespace
 
