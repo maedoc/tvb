@@ -8001,8 +8001,10 @@ void bind_ir_module(nb::module_ &parent) {
         [parse_u_inits, run_interruptible_cpp](const CppFitPosterior &post,
                                                const PathfinderConfig &cfg,
                                                nb::handle u_inits_h) {
-          auto [u0, u0_rows] = parse_u_inits(
+          const auto u0_pair = parse_u_inits(
               u_inits_h, post.dim(), cfg.num_paths, "run_pathfinder_cpp u_inits");
+          const std::vector<double> &u0 = u0_pair.first;
+          const int u0_rows = u0_pair.second;
 #ifndef __EMSCRIPTEN__
           const int hw = std::max<int>(
               1, static_cast<int>(std::thread::hardware_concurrency()));
@@ -8027,8 +8029,10 @@ void bind_ir_module(nb::module_ &parent) {
         [parse_u_inits, parse_inv_metric_init, run_interruptible_cpp](
             const CppFitPosterior &post, const NutsConfig &cfg,
             nb::handle u_inits_h, nb::handle inv_metric_h) {
-          auto [u0, u0_rows] = parse_u_inits(
+          const auto u0_pair = parse_u_inits(
               u_inits_h, post.dim(), cfg.num_chains, "run_nuts_cpp u_inits");
+          const std::vector<double> &u0 = u0_pair.first;
+          const int u0_rows = u0_pair.second;
           auto inv_m = parse_inv_metric_init(
               inv_metric_h, post.dim(), cfg.num_chains, cfg.metric,
               "run_nuts_cpp");
@@ -8082,8 +8086,10 @@ void bind_ir_module(nb::module_ &parent) {
         [parse_u_inits](int dim, nb::callable lpg_fn, nb::object lp_fn,
                         const PathfinderConfig &cfg, nb::handle u_inits_h) {
           PyCallbackPosterior post(dim, std::move(lp_fn), std::move(lpg_fn));
-          auto [u0, u0_rows] = parse_u_inits(
+          const auto u0_pair = parse_u_inits(
               u_inits_h, dim, cfg.num_paths, "run_pathfinder_py u_inits");
+          const std::vector<double> &u0 = u0_pair.first;
+          const int u0_rows = u0_pair.second;
           PathfinderConfig sync_cfg = cfg;
           sync_cfg.n_threads = 1;
           try {
@@ -8107,8 +8113,10 @@ void bind_ir_module(nb::module_ &parent) {
             const NutsConfig &cfg, nb::handle u_inits_h,
             nb::handle inv_metric_h) {
           PyCallbackPosterior post(dim, std::move(lp_fn), std::move(lpg_fn));
-          auto [u0, u0_rows] = parse_u_inits(
+          const auto u0_pair = parse_u_inits(
               u_inits_h, dim, cfg.num_chains, "run_nuts_py u_inits");
+          const std::vector<double> &u0 = u0_pair.first;
+          const int u0_rows = u0_pair.second;
           auto inv_m = parse_inv_metric_init(
               inv_metric_h, dim, cfg.num_chains, cfg.metric, "run_nuts_py");
           NutsConfig sync_cfg = cfg;
