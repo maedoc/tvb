@@ -22,9 +22,9 @@ from tvb.simulator.fit import (
     InferencePrior,
     Log,
     NutsResult,
-    NutsSampler,
+    StanNutsSampler,
     PathfinderResult,
-    PathfinderSampler,
+    StanPathfinderSampler,
     ShootingProblem,
     SigmoidBox,
     Simplex,
@@ -287,7 +287,7 @@ def test_fit_simplex_stick_breaking_bayesian_recovery():
         priors=[GaussianPrior("ctx.I_o", mean=w_true, std=0.06)],
     )
 
-    pf = PathfinderSampler(
+    pf = StanPathfinderSampler(
         num_paths=4, num_draws=400, num_psis_draws=400, seed=11
     ).sample(prob)
     assert pf.extra["backend"] == "cpp"
@@ -295,7 +295,7 @@ def test_fit_simplex_stick_breaking_bayesian_recovery():
     assert pf.theta.shape[1] == 4
     np.testing.assert_allclose(np.sum(pf.theta, axis=1), 1.0, atol=1e-12)
 
-    nuts = NutsSampler(
+    nuts = StanNutsSampler(
         num_chains=4,
         num_warmup=350,
         num_samples=350,
@@ -359,7 +359,7 @@ def test_fit_high_dim_tvb_network_banana_ridge():
     )
     assert prob.dim == 10
 
-    pf = PathfinderSampler(
+    pf = StanPathfinderSampler(
         num_paths=4, num_draws=400, num_psis_draws=400, seed=101
     ).sample(prob)
     assert pf.extra["backend"] == "cpp"
@@ -367,7 +367,7 @@ def test_fit_high_dim_tvb_network_banana_ridge():
     assert np.isfinite(pf.elbo)
     assert pf.u.shape == (400, 10)
 
-    nuts = NutsSampler(
+    nuts = StanNutsSampler(
         num_chains=4,
         num_warmup=400,
         num_samples=400,
@@ -449,13 +449,13 @@ def test_fit_10d_analytical_banana_fit_problem():
     )
     assert prob.dim == 10
 
-    pf = PathfinderSampler(
+    pf = StanPathfinderSampler(
         num_paths=4, num_draws=400, num_psis_draws=400, init_radius=2.0, seed=301
     ).sample(prob)
     assert pf.num_paths_succeeded >= 1
     assert pf.u.shape == (400, 10)
 
-    nuts_warm = NutsSampler(
+    nuts_warm = StanNutsSampler(
         num_chains=4,
         num_warmup=300,
         num_samples=300,
@@ -466,7 +466,7 @@ def test_fit_10d_analytical_banana_fit_problem():
     ).sample(prob, pathfinder_result=pf)
 
     # Compare warm-started Pathfinder->NUTS vs cold random UnitE under equal budget.
-    nuts_cold = NutsSampler(
+    nuts_cold = StanNutsSampler(
         num_chains=4,
         num_warmup=300,
         num_samples=300,
@@ -524,7 +524,7 @@ def test_result_typing_hints_and_zero_draw_summary():
     assert "warmup_u" in nuts_hints
 
     cb = (2, lambda u: (-0.5 * float(np.dot(u, u)), -np.asarray(u, dtype=np.float64)))
-    res = NutsSampler(
+    res = StanNutsSampler(
         num_chains=2, num_warmup=5, num_samples=0, init="z0", metric="unit", seed=41
     ).sample(cb)
     s = res.summary()
@@ -545,7 +545,7 @@ def test_psis_unresampled_weighted_summary_and_warmstart():
         ),
     )
 
-    pf = PathfinderSampler(
+    pf = StanPathfinderSampler(
         num_paths=3, num_draws=200, psis_resample=False, seed=42
     ).sample(cb)
     assert not pf.psis_resampled
@@ -562,7 +562,7 @@ def test_psis_unresampled_weighted_summary_and_warmstart():
     np.testing.assert_allclose(s["param_means"]["u"], m_ref, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(s["param_stds"]["u"], std_ref, rtol=1e-12, atol=1e-12)
 
-    nuts = NutsSampler(
+    nuts = StanNutsSampler(
         num_chains=2, num_warmup=150, num_samples=150, init=pf, seed=43
     ).sample(cb)
     sn = nuts.summary()
@@ -621,7 +621,7 @@ def test_shooting_problem_pathfinder_and_nuts():
         continuity_weight=2.0,
         freeze_x0=True,
     )
-    pf_frz = PathfinderSampler(
+    pf_frz = StanPathfinderSampler(
         num_paths=2, num_draws=40, num_psis_draws=40, max_lbfgs_iters=25, seed=7
     ).sample(shoot_frozen)
     z0_frz = shoot_frozen.initial_z()
@@ -630,7 +630,7 @@ def test_shooting_problem_pathfinder_and_nuts():
     assert pf_frz.z.shape == (40, shoot_frozen.dim)
     np.testing.assert_allclose(pf_frz.z[:, 1:3], np.broadcast_to(z0_frz[1:3], (40, 2)))
 
-    nuts_frz = NutsSampler(
+    nuts_frz = StanNutsSampler(
         num_chains=2, num_warmup=20, num_samples=20, init="z0", metric="diag", seed=8
     ).sample(shoot_frozen)
     assert nuts_frz.u.shape == (2, 20, 3)
@@ -648,11 +648,11 @@ def test_shooting_problem_pathfinder_and_nuts():
         continuity_weight=2.0,
         freeze_x0=False,
     )
-    pf_free = PathfinderSampler(
+    pf_free = StanPathfinderSampler(
         num_paths=2, num_draws=30, num_psis_draws=30, max_lbfgs_iters=15, seed=9
     ).sample(shoot_free)
     assert pf_free.u.shape == (30, shoot_free.dim)
-    nuts_free = NutsSampler(
+    nuts_free = StanNutsSampler(
         num_chains=2, num_warmup=10, num_samples=10, init=pf_free, metric="diag", seed=10
     ).sample(shoot_free)
     assert nuts_free.u.shape == (2, 10, shoot_free.dim)
@@ -663,7 +663,7 @@ def test_init_modes_metrics_callback_errors_and_invalid_seed():
     cb = (2, lambda u: (-0.5 * float(np.dot(u, u)), -np.asarray(u, dtype=np.float64)))
     for init_arg in ("map", "z0", "random", np.array([0.2, -0.1]), np.array([[0.1, 0.2], [-0.1, -0.2]])):
         for metric in ("unit", "diag", "dense"):
-            res = NutsSampler(
+            res = StanNutsSampler(
                 num_chains=2, num_warmup=15, num_samples=15, init=init_arg, metric=metric, seed=11
             ).sample(cb)
             assert res.u.shape == (2, 15, 2)
@@ -674,15 +674,15 @@ def test_init_modes_metrics_callback_errors_and_invalid_seed():
 
     cb_err = (2, _raising_lpg)
     with pytest.raises(ValueError, match="callback boom"):
-        PathfinderSampler(num_paths=2, num_draws=10, seed=1).sample(cb_err)
+        StanPathfinderSampler(num_paths=2, num_draws=10, seed=1).sample(cb_err)
     with pytest.raises(ValueError, match="callback boom"):
-        NutsSampler(num_chains=2, num_warmup=5, num_samples=5, init="z0", seed=1).sample(cb_err)
+        StanNutsSampler(num_chains=2, num_warmup=5, num_samples=5, init="z0", seed=1).sample(cb_err)
 
     with pytest.raises(ValueError):
-        PathfinderSampler(seed=-1)
+        StanPathfinderSampler(seed=-1)
     with pytest.raises(ValueError):
-        NutsSampler(seed=-5)
+        StanNutsSampler(seed=-5)
     with pytest.raises(ValueError):
-        PathfinderSampler(seed=0).sample(cb, seed=-2)
+        StanPathfinderSampler(seed=0).sample(cb, seed=-2)
     with pytest.raises(ValueError):
-        NutsSampler(seed=0).sample(cb, seed=-3)
+        StanNutsSampler(seed=0).sample(cb, seed=-3)

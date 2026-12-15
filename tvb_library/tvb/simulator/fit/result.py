@@ -51,7 +51,7 @@ class FitResult:
 
 @dataclass
 class PathfinderResult:
-    """Variational posterior approximation returned by :class:`PathfinderSampler`.
+    """Variational posterior approximation returned by :class:`StanPathfinderSampler`.
 
     Attributes
     ----------
@@ -169,7 +169,7 @@ class PathfinderResult:
 
 @dataclass
 class NutsResult:
-    """MCMC posterior sample and diagnostics returned by :class:`NutsSampler`.
+    """MCMC posterior sample and diagnostics returned by :class:`StanNutsSampler`.
 
     Attributes
     ----------

@@ -45,7 +45,7 @@ from .priors import (
 )
 from .problem import FitProblem, make_eeg_monitor, simulate
 from .result import FitEvalResult, FitResult, NutsResult, PathfinderResult
-from .samplers import NutsSampler, PathfinderSampler
+from .samplers import StanNutsSampler, StanPathfinderSampler
 from .shooting import ShootingProblem
 from .targets import BaseTarget, CustomTarget, FeatureTarget, TrajectoryTarget
 
@@ -69,10 +69,8 @@ __all__ = [
     "LinearizedMoments",
     "Log",
     "NutsResult",
-    "NutsSampler",
     "ParamLayout",
     "PathfinderResult",
-    "PathfinderSampler",
     "RegularizedHorseshoePrior",
     "ScipyOptimizer",
     "ShootingProblem",
@@ -80,6 +78,8 @@ __all__ = [
     "Simplex",
     "Softplus",
     "SoftplusSigma",
+    "StanNutsSampler",
+    "StanPathfinderSampler",
     "TrajectoryTarget",
     "analytical_psd",
     "available_fit_params",

@@ -943,7 +943,7 @@ def _select_dispersed_inits(pf_res: PathfinderResult, num_chains: int) -> np.nda
     return np.ascontiguousarray(u_valid[sel], dtype=np.float64)
 
 
-class PathfinderSampler:
+class StanPathfinderSampler:
     """Stan Multi-Path Pathfinder variational posterior approximator.
 
     Combines L-BFGS optimization trajectories, factored dense/sparse QR-Cholesky
@@ -985,11 +985,11 @@ class PathfinderSampler:
             or self.max_lbfgs_iters <= 0
             or self.history_size <= 0
         ):
-            raise ValueError("PathfinderSampler counts and iteration caps must be > 0")
+            raise ValueError("StanPathfinderSampler counts and iteration caps must be > 0")
         if not np.isfinite(self.init_radius) or self.init_radius < 0.0:
-            raise ValueError("PathfinderSampler init_radius must be finite >= 0")
+            raise ValueError("StanPathfinderSampler init_radius must be finite >= 0")
         if self.n_threads < 0:
-            raise ValueError("PathfinderSampler n_threads must be >= 0")
+            raise ValueError("StanPathfinderSampler n_threads must be >= 0")
 
     def sample(
         self,
@@ -1067,7 +1067,7 @@ class PathfinderSampler:
         )
 
 
-class NutsSampler:
+class StanNutsSampler:
     """Stan Adaptive Multinomial NUTS Hamiltonian Monte Carlo sampler.
 
     Supports ``UnitE``, ``DiagE``, and ``DenseE`` Euclidean metrics with three-stage
@@ -1113,15 +1113,15 @@ class NutsSampler:
         self.n_threads = int(n_threads)
         self.seed = _validate_seed(seed)
         if self.num_chains <= 0 or self.num_warmup < 0 or self.num_samples < 0 or self.thin <= 0 or self.max_treedepth <= 0:
-            raise ValueError("NutsSampler chain, iteration, thin, and max_treedepth bounds invalid")
+            raise ValueError("StanNutsSampler chain, iteration, thin, and max_treedepth bounds invalid")
         if not np.isfinite(self.adapt_delta) or not (0.0 < self.adapt_delta < 1.0):
-            raise ValueError("NutsSampler adapt_delta must be in (0, 1)")
+            raise ValueError("StanNutsSampler adapt_delta must be in (0, 1)")
         if not np.isfinite(self.stepsize) or self.stepsize < 0.0:
-            raise ValueError("NutsSampler stepsize must be finite >= 0")
+            raise ValueError("StanNutsSampler stepsize must be finite >= 0")
         if not np.isfinite(self.init_radius) or self.init_radius < 0.0:
-            raise ValueError("NutsSampler init_radius must be finite >= 0")
+            raise ValueError("StanNutsSampler init_radius must be finite >= 0")
         if self.n_threads < 0:
-            raise ValueError("NutsSampler n_threads must be >= 0")
+            raise ValueError("StanNutsSampler n_threads must be >= 0")
 
     def sample(
         self,
@@ -1168,7 +1168,7 @@ class NutsSampler:
                 pf_ls = _validate_loss_scale(pf_kw.pop("loss_scale", eff_loss_scale))
                 pf_sd = _validate_seed(pf_kw.pop("seed", (eff_seed ^ 0x5046494E) & 0xFFFFFFFFFFFFFFFF))
                 pf_kw.setdefault("n_threads", self.n_threads)
-                pf_sampler = PathfinderSampler(loss_scale=pf_ls, seed=pf_sd, **pf_kw)
+                pf_sampler = StanPathfinderSampler(loss_scale=pf_ls, seed=pf_sd, **pf_kw)
                 pf_handle = (
                     handle
                     if pf_ls == eff_loss_scale

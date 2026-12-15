@@ -18,14 +18,14 @@
 #
 # While connectome demos model long-range inter-areal tracts across the entire brain, **mesoscopic cortical field recordings** (such as voltage-sensitive dye imaging, optical physiology, or laminar micro-electrode arrays) probe a **localized cortical sheet** (**not whole-brain**). Over a few millimeters of cortex, horizontal excitation and surrounding lateral inhibition shape radial traveling waves whose arrival timing obeys $\tau(\mathbf{x}, \mathbf{x}') = \|\mathbf{x} - \mathbf{x}'\| / v$.
 #
-# This notebook models a **$6 \times 6 = 36$-site, $10 \times 10\text{ mm}^2$ 2D cortical patch** of Wilson–Cowan E–I populations coupled through a Mexican-hat (Difference-of-Gaussians) lateral kernel and finite axonal conduction velocity `patch.intra.cv`. Differentiating through `cv` activates TVB's **4-tap Catmull-Rom cubic Hermite continuous delay interpolator** inside the C++ reverse-mode adjoint solver, enabling gradient-based Bayesian wave recovery via `PathfinderSampler` and `NutsSampler`.
+# This notebook models a **$6 \times 6 = 36$-site, $10 \times 10\text{ mm}^2$ 2D cortical patch** of Wilson–Cowan E–I populations coupled through a Mexican-hat (Difference-of-Gaussians) lateral kernel and finite axonal conduction velocity `patch.intra.cv`. Differentiating through `cv` activates TVB's **4-tap Catmull-Rom cubic Hermite continuous delay interpolator** inside the C++ reverse-mode adjoint solver, enabling gradient-based Bayesian wave recovery via `StanPathfinderSampler` and `StanNutsSampler`.
 #
 # **What you'll learn**
 #
 # - How to wire a localized 2D spatial neural-field patch in TVB Mosaic (`intra` projection on Euclidean patch coordinates—explicitly *not* whole-brain)
 # - How declaring `FitParameter("patch.intra.cv", bounds=(cv_min, cv_max))` enables $C^1$-smooth Cubic Hermite delay gradients in the C++ posterior engine
 # - How **Pathfinder -> Dense-Metric NUTS** jointly infers axonal wave speed (`patch.intra.cv`), lateral field gain (`patch.intra.a`), local E–E recurrence (`patch.c_ee`), and microstimulation amplitude (`stimulus.scale`)
-# - How to propagate joint wave-parameter uncertainty into radial space–time kymographs and wavefront arrival latencies
+# - How to propagate joint wave-parameter uncertainty into radial space–time heatmaps and wavefront arrival latencies
 
 # %%
 import pathlib
@@ -37,8 +37,8 @@ from tvb.simulator.fit import (
     FitParameter,
     FitProblem,
     GaussianPrior,
-    NutsSampler,
-    PathfinderSampler,
+    StanNutsSampler,
+    StanPathfinderSampler,
     TrajectoryTarget,
     available_fit_params,
     simulate,
@@ -283,7 +283,7 @@ print(
 # We first approximate the 4D posterior via 4-path Pathfinder (`num_psis_draws=800`) and then launch 4-chain dense-metric NUTS initialized from Pathfinder's PSIS draws and quasi-Newton inverse Hessian estimate.
 
 # %%
-pf = PathfinderSampler(
+pf = StanPathfinderSampler(
     num_paths=4,
     num_draws=400,
     num_psis_draws=800,
@@ -300,7 +300,7 @@ print(
     f"ELBO={pf.elbo:.2f} | Pareto k={pf.pareto_k:.3f} | grad_evals={pf.n_grad_evals}"
 )
 
-nuts = NutsSampler(
+nuts = StanNutsSampler(
     num_chains=4,
     num_warmup=200,
     num_samples=150,
@@ -400,7 +400,7 @@ fig.savefig(_FIG_DIR / "fit_pathfinder_nuts_neural_field_patch.png", dpi=130, bb
 plt.show()
 
 # %% [markdown]
-# ## 5. Space–Time Kymograph & Posterior Predictive Wavefront
+# ## 5. Space–Time Heatmap & Posterior Predictive Wavefront
 #
 # Grouping the 36 cortical sites by radial distance $r = \|\mathbf{x} - (5, 5)\text{ mm}\|$ reveals the outward cortical traveling wave. Below we compare observed noisy dynamics with 32 posterior predictive NUTS rollouts across inner, mid-ring, and corner sites, together with the inferred corner conduction latency $\tau(r_{\text{corner}}) = r_{\text{corner}} / v$.
 
@@ -421,10 +421,10 @@ site_corner = int(order[-1])
 
 fig, axes = plt.subplots(1, 3, figsize=(14.5, 4.1), layout="constrained")
 
-# Panel A: Posterior predictive mean space-time kymograph ordered by radial distance
-kymo = pp_mean[:, 0, order, 0].T  # (36, T)
+# Panel A: Posterior predictive mean space-time heatmap ordered by radial distance
+hmap = pp_mean[:, 0, order, 0].T  # (36, T)
 im = axes[0].imshow(
-    kymo,
+    hmap,
     aspect="auto",
     origin="lower",
     extent=[t_obs[0], t_obs[-1], -0.5, N_SITES - 0.5],
@@ -433,7 +433,7 @@ im = axes[0].imshow(
 tick_pos = np.linspace(0, N_SITES - 1, 5, dtype=int)
 axes[0].set_yticks(tick_pos)
 axes[0].set_yticklabels([f"{r_sorted[idx]:.1f}" for idx in tick_pos])
-axes[0].set_title("Posterior Mean Radial Kymograph $E(r, t)$")
+axes[0].set_title("Posterior Mean Radial Heatmap $E(r, t)$")
 axes[0].set_xlabel("Time (ms)")
 axes[0].set_ylabel("Radial distance $r$ from center (mm)")
 fig.colorbar(im, ax=axes[0], shrink=0.86, label="$E(r, t)$")
@@ -474,4 +474,4 @@ plt.show()
 #
 # - **Localized cortical patch vs. whole-brain**: Neural-field models on millimeter-scale patches (`6x6` columns on `10x10 mm^2`) compose naturally in TVB Mosaic using Euclidean patch distances and Mexican-hat Difference-of-Gaussians intra-projections—with full C++ reverse-mode autodiff parity.
 # - **Bounds size the Cubic Hermite delay buffer**: Always set `FitParameter("patch.intra.cv", bounds=(cv_min, cv_max))` so `FitProblem` allocates enough history steps (`L_max / (cv_min * dt)`) and unlocks $C^1$-smooth delay adjoints.
-# - **Fast joint wave uncertainty**: `PathfinderSampler` locates curved speed-vs-gain trade-offs in ~6 seconds, and `NutsSampler(..., init=pf, metric="dense")` explores the exact posterior with zero divergences and $\hat{R} < 1.03$.
+# - **Fast joint wave uncertainty**: `StanPathfinderSampler` locates curved speed-vs-gain trade-offs in ~6 seconds, and `StanNutsSampler(..., init=pf, metric="dense")` explores the exact posterior with zero divergences and $\hat{R} < 1.03$.

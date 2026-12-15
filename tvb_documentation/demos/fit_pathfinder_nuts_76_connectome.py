@@ -20,15 +20,15 @@
 #
 # TVB's C++17 `tvb.simulator.fit` backend combines exact reverse-mode trajectory adjoints with Stan-derived **Multi-Path Pathfinder** variational inference and **Adaptive Multinomial NUTS** (diagonal or dense Euclidean metric with windowed covariance adaptation):
 #
-# 1. **Stage 1 (`PathfinderSampler`)**: Launches multiple quasi-Newton L-BFGS optimization paths, constructs regularized low-rank-plus-diagonal inverse-Hessian Gaussian approximations along each trajectory, selects peak-ELBO iterates, and merges paths with Pareto-smoothed importance sampling (PSIS).
-# 2. **Stage 2 (`NutsSampler(..., init=pf, metric="dense")`)**: Warm-starts multi-chain dynamic HMC directly from PSIS-resampled Pathfinder draws and Pathfinder's dense inverse mass matrix, avoiding slow initial burn-in while yielding asymptotically exact posterior draws, $\hat{R}$, ESS, and E-BFMI diagnostics.
+# 1. **Stage 1 (`StanPathfinderSampler`)**: Launches multiple quasi-Newton L-BFGS optimization paths, constructs regularized low-rank-plus-diagonal inverse-Hessian Gaussian approximations along each trajectory, selects peak-ELBO iterates, and merges paths with Pareto-smoothed importance sampling (PSIS).
+# 2. **Stage 2 (`StanNutsSampler(..., init=pf, metric="dense")`)**: Warm-starts multi-chain dynamic HMC directly from PSIS-resampled Pathfinder draws and Pathfinder's dense inverse mass matrix, avoiding slow initial burn-in while yielding asymptotically exact posterior draws, $\hat{R}$, ESS, and E-BFMI diagnostics.
 #
 # **What you'll learn**
 #
 # - How to formulate a Bayesian evoked-response connectome inverse problem on TVB's default 76-region structural connectome (`Connectivity.from_file()`)
 # - How Gaussian likelihood scaling (`loss_scale = 0.5 * M_obs / sigma_obs**2`) connects `TrajectoryTarget(..., loss="mse")` to exact unnormalized log-posterior densities
-# - How `PathfinderSampler` maps curved global-coupling vs. local-recurrence trade-offs in ~3 seconds
-# - How `NutsSampler(..., init=pf, metric="dense")` refines those draws across 4 parallel C++ chains with zero divergences and $\hat{R} < 1.05$
+# - How `StanPathfinderSampler` maps curved global-coupling vs. local-recurrence trade-offs in ~3 seconds
+# - How `StanNutsSampler(..., init=pf, metric="dense")` refines those draws across 4 parallel C++ chains with zero divergences and $\hat{R} < 1.05$
 #
 # **Setup**: 76-region `ReducedWongWang` Mosaic connectome (`dt = 0.5 ms`, `20 ms` evoked response following a 4-hub prefrontal pulse), jointly inferring global coupling `brain.intra.a`, local recurrence `brain.w`, background input `brain.I_o`, and stimulus gain `stimulus.scale`.
 
@@ -44,8 +44,8 @@ from tvb.simulator.fit import (
     FitParameter,
     FitProblem,
     GaussianPrior,
-    NutsSampler,
-    PathfinderSampler,
+    StanNutsSampler,
+    StanPathfinderSampler,
     TrajectoryTarget,
     available_fit_params,
     simulate,
@@ -257,10 +257,10 @@ print(f"Initial loss={ev0.loss:.5f} | ||grad_z||={np.linalg.norm(ev0.grad_z):.4f
 # %% [markdown]
 # ## 3. Stage 1 — Multi-Path Pathfinder Variational Posterior
 #
-# `PathfinderSampler` runs 4 independent L-BFGS optimization trajectories in C++, fits low-rank inverse-Hessian Gaussians at each iterate along the path, selects each path's peak-ELBO iterate, and draws 800 PSIS-resampled importance draws alongside regularized diagonal and dense inverse-mass estimates.
+# `StanPathfinderSampler` runs 4 independent L-BFGS optimization trajectories in C++, fits low-rank inverse-Hessian Gaussians at each iterate along the path, selects each path's peak-ELBO iterate, and draws 800 PSIS-resampled importance draws alongside regularized diagonal and dense inverse-mass estimates.
 
 # %%
-pf = PathfinderSampler(
+pf = StanPathfinderSampler(
     num_paths=4,
     num_draws=400,
     num_psis_draws=800,
@@ -286,10 +286,10 @@ for k in PARAM_NAMES:
 # %% [markdown]
 # ## 4. Stage 2 — Pathfinder-Initialized Dense-Metric NUTS HMC
 #
-# Passing `init=pf` directly to `NutsSampler(..., metric="dense")` uses PSIS-resampled Pathfinder draws as overdispersed starting positions for all 4 chains and initializes the dense Euclidean mass matrix $M^{-1}$ from Pathfinder's quasi-Newton Hessian estimate—dramatically shortening warmup and improving efficiency along correlated posterior ridges.
+# Passing `init=pf` directly to `StanNutsSampler(..., metric="dense")` uses PSIS-resampled Pathfinder draws as overdispersed starting positions for all 4 chains and initializes the dense Euclidean mass matrix $M^{-1}$ from Pathfinder's quasi-Newton Hessian estimate—dramatically shortening warmup and improving efficiency along correlated posterior ridges.
 
 # %%
-nuts = NutsSampler(
+nuts = StanNutsSampler(
     num_chains=4,
     num_warmup=240,
     num_samples=150,
@@ -455,6 +455,6 @@ plt.show()
 # %% [markdown]
 # ## Summary & Practical Takeaways
 #
-# - **Two-stage default workflow (`PathfinderSampler` -> `NutsSampler(..., init=pf, metric="dense")`)**: Running Pathfinder first takes only a few seconds and hands both overdispersed starting points and a pre-conditioned dense inverse mass matrix directly to multi-chain C++ NUTS, achieving $\hat{R} \approx 1.01$, high E-BFMI ($\approx 1.0$), and zero divergences across 76 coupled regions.
+# - **Two-stage default workflow (`StanPathfinderSampler` -> `StanNutsSampler(..., init=pf, metric="dense")`)**: Running Pathfinder first takes only a few seconds and hands both overdispersed starting points and a pre-conditioned dense inverse mass matrix directly to multi-chain C++ NUTS, achieving $\hat{R} \approx 1.01$, high E-BFMI ($\approx 1.0$), and zero divergences across 76 coupled regions.
 # - **Exact likelihood scaling with `TrajectoryTarget(..., loss="mse")`**: Multiplying MSE by `0.5 * M_obs / sigma_obs**2` aligns the C++ adjoint objective directly with exact Gaussian log-likelihood curvature.
 # - **Simplex & constrained transforms**: Beyond scalar bounds (`SigmoidBox`), `FitParameter(..., bijector=Simplex())` supports full stick-breaking simplex parameterization natively in C++ for compositional parameters such as region/input weights.
