@@ -32,7 +32,7 @@ from tvb.datatypes.projections import ProjectionMatrix as TVBProjectionMatrix
 from tvb.datatypes.projections import ProjectionSurfaceEEG as TVBProjectionSurfaceEEG
 from tvb.datatypes.projections import ProjectionSurfaceSEEG as TVBProjectionSurfaceSEEG
 from tvb.datatypes.projections import ProjectionSurfaceMEG as TVBProjectionSurfaceMEG
-from tvb.datatypes.sensors import SensorTypes
+from tvb.datatypes.sensors import SensorTypesEnum as SensorTypes
 
 
 class TvbProjectionType(Enum):

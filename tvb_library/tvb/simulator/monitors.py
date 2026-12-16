@@ -599,12 +599,14 @@ class Projection(Monitor):
         if self._gain_configuration_done:
             return
 
-        # Classic configuration can change the source axis and does not always
-        # map file data. It is not an explicit assignment of local-region gain.
-        self._gain_is_explicit = False
+        explicit_gain = bool(getattr(self, "_gain_is_explicit", False)) and self._gain is not None
+        if not explicit_gain:
+            # Classic configuration can change the source axis and does not always
+            # map file data. It is not an explicit assignment of local-region gain.
+            self._gain_is_explicit = False
         super(Projection, self).config_for_sim(simulator)
         self._sim = simulator
-        if hasattr(self, 'sensors'):
+        if hasattr(self, 'sensors') and self.sensors is not None:
             self.sensors.configure()
 
         # handle observation noise and configure white/coloured noise
@@ -612,10 +614,35 @@ class Projection(Monitor):
         if self.obsnoise is not None:
             # configure the noise level
             if self.obsnoise.ntau > 0.0:
-                noiseshape = self.sensors.labels[:, numpy.newaxis].shape
+                if hasattr(self, 'sensors') and self.sensors is not None:
+                    noiseshape = self.sensors.labels[:, numpy.newaxis].shape
+                else:
+                    noiseshape = (self.gain.shape[0], 1)
                 self.obsnoise.configure_coloured(dt=self.dt, shape=noiseshape)
             else:
                 self.obsnoise.configure_white(dt=self.dt)
+
+        # Explicit gain already matching total simulation nodes (e.g. pre-computed
+        # regional or surface forward operator including any subcortical sources)
+        # bypasses region-mapping reduction and analytic subcortical overwrite.
+        if explicit_gain and self._gain.ndim == 2 and self._gain.shape[1] == simulator.number_of_nodes:
+            if (hasattr(self, 'sensors') and self.sensors is not None
+                    and self.sensors.usable is not None and self.sensors.usable.size > 0
+                    and not self.sensors.usable.all()):
+                mask_unusable = ~self.sensors.usable
+                self.gain[mask_unusable] = 0.0
+                self.log.debug('Zeroed gain coefficients for %d unusable sensors', mask_unusable.sum())
+
+            nan_mask = numpy.isfinite(self.gain)
+            self.gain[~nan_mask] = 0.0
+            self.log.debug('Zeroed %d NaN gain coefficients', (~nan_mask).sum())
+
+            self._state = numpy.zeros((self.gain.shape[0], len(self.voi)))
+            self._period_in_steps = int(self.period / self.dt)
+            self._gain_configuration_done = True
+            self.log.debug('State shape %s, period in steps %s', self._state.shape, self._period_in_steps)
+            self.log.info('Projection configured explicit gain shape %s', self.gain.shape)
+            return
 
         # handle region vs simulation, analytic vs numerical proj, cortical vs subcortical.
         # setup convenient locals
@@ -658,10 +685,11 @@ class Projection(Monitor):
         # this fails when rmap doesn't have non_cortical, need to ensure "full" first
         # OR fix non_cortical_rmap_idx to be empty in that case:
         cortical_rmap = self.rmap.copy()
+        non_cortical_rmap_idx = numpy.array([], dtype=numpy.intp)
         if (self.rmap.max() + 1) == conn.cortical.sum():
             # there are no non_cortical indices in rmap, so cortical_rmap is already fine
             pass
-        else:
+        elif have_subcortical:
             non_cortical_rmap_idx = numpy.hstack([numpy.argwhere(self.rmap == i)[:, 0] for i in non_cortical_indices])
             cortical_rmap = numpy.delete(cortical_rmap, non_cortical_rmap_idx)
         if not using_cortical_surface and self.gain.shape[1] == cortical_rmap.size:
@@ -671,7 +699,9 @@ class Projection(Monitor):
             self._gain = gain
 
         # append analytic sub-cortical to lead field
-        if have_subcortical:
+        if have_subcortical and not (
+            explicit_gain and self.gain.shape[1] == (cortical_indices.size + non_cortical_indices.size)
+        ):
             # need matrix of shape (proj.shape[0], len(sc_ind))
             src = conn.centres[non_cortical_indices], conn.orientations[non_cortical_indices]
             sub_gain = self.analytic(*src)
@@ -679,8 +709,17 @@ class Projection(Monitor):
                 self.gain[:, non_cortical_indices] = sub_gain
             else:
                 full_gain = numpy.zeros((self.gain.shape[0], self.gain.shape[1] + sub_gain.shape[1]))
-                full_gain[:, self.rmap if using_cortical_surface else cortical_indices] = self.gain
-                full_gain[:, non_cortical_indices] = self.analytic(*src)
+                if using_cortical_surface:
+                    if self.rmap.size == full_gain.shape[1] and non_cortical_rmap_idx.size == sub_gain.shape[1]:
+                        cortical_col_idx = numpy.delete(numpy.arange(self.rmap.size), non_cortical_rmap_idx)
+                        full_gain[:, cortical_col_idx] = self.gain
+                        full_gain[:, non_cortical_rmap_idx] = sub_gain
+                    else:
+                        full_gain[:, :self.gain.shape[1]] = self.gain
+                        full_gain[:, self.gain.shape[1]:] = sub_gain
+                else:
+                    full_gain[:, cortical_indices] = self.gain
+                    full_gain[:, non_cortical_indices] = sub_gain
                 self._gain = full_gain
                 self.log.debug('Added subcortical analytic gain, for final shape %s', self.gain.shape)
 
@@ -703,7 +742,8 @@ class Projection(Monitor):
         self.log.info('Projection configured gain shape %s', self.gain.shape)
 
     def configure(self, *args, **kwargs):
-        self.sensors.configure()
+        if hasattr(self, 'sensors') and self.sensors is not None:
+            self.sensors.configure()
 
     def sample(self, step, state):
         "Record state, returning sample at sampling frequency / period."
@@ -747,8 +787,7 @@ class Projection(Monitor):
 
     @rmap.setter
     def rmap(self, reg_map):
-        if self._rmap is not None:
-            self._rmap = self._reg_map_data(self.region_mapping)
+        self._rmap = self._reg_map_data(reg_map)
 
 
 class EEG(Projection):

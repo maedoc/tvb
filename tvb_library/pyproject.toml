@@ -118,6 +118,12 @@ jax = [
     "jax>=0.4.28",
     "jaxlib>=0.4.28",
 ]
+mne = [
+    "mne>=1.6",
+    "mne-bids>=0.14",
+    "mne-connectivity>=0.6",
+    "nibabel>=5.0",
+]
 test = [
     "h5py",
     "pytest",

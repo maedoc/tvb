@@ -32,7 +32,7 @@ from tvb.contrib.scripts.utils.data_structures_utils import labels_to_inds, mono
     split_string_text_numbers
 from tvb.basic.logger.builder import get_logger
 from tvb.basic.neotraits.api import Attr, NArray
-from tvb.datatypes.sensors import Sensors as TVBSensors, SensorTypes
+from tvb.datatypes.sensors import Sensors as TVBSensors, SensorTypesEnum as SensorTypes
 from tvb.datatypes.sensors import SensorsEEG as TVBSensorsEEG
 from tvb.datatypes.sensors import SensorsInternal as TVBSensorsInternal
 from tvb.datatypes.sensors import SensorsMEG as TVBSensorsMEG
