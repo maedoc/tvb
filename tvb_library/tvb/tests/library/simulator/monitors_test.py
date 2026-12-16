@@ -356,3 +356,100 @@ def test_monitors_bold_hrf_length_matches_stock_steps():
     assert out is not None
     assert out[1].shape == (1, 2, 1)
 
+
+def test_projection_surface_sim_without_monitor_region_mapping():
+    """Projection.rmap setter must accept surf.region_mapping when monitor.region_mapping is omitted."""
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(2)
+    conn.cortical = numpy.array([True, True])
+    conn.speed = numpy.array([4.0])
+
+    # 4 vertices, 2 cortical regions (2 vertices each so bincount > 1 marks all cortical)
+    surf = CorticalSurface(
+        vertices=numpy.array([
+            [0.0, 0.0, 1.0],
+            [0.2, 0.0, 0.98],
+            [0.0, 0.0, -1.0],
+            [0.2, 0.0, -0.98],
+        ]),
+        triangles=numpy.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]]),
+    )
+    surf.vertex_normals = surf.vertices.copy()
+    surf_rm_arr = numpy.array([0, 0, 1, 1])
+    rm = RegionMapping(array_data=surf_rm_arr, surface=surf, connectivity=conn)
+    ctx = Cortex(region_mapping_data=rm, coupling_strength=numpy.array([0.0]))
+    sens = sensors.SensorsEEG(
+        locations=numpy.array([[0.0, 0.0, 2.0], [2.0, 0.0, 0.0]]),
+        labels=numpy.array(['E0', 'E1']),
+    )
+    eeg = monitors.EEG(sensors=sens, obsnoise=None, period=1.0)
+    sim = simulator.Simulator(
+        connectivity=conn,
+        surface=ctx,
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(eeg,),
+        simulation_length=2.0,
+    )
+    sim.configure()
+    numpy.testing.assert_array_equal(eeg.rmap, surf_rm_arr)
+    (_, data), = sim.run()
+    assert data.shape[2] == 2
+
+
+def test_projection_surface_subcortical_gain_columns():
+    """Surface + subcortical Projection must place cortical vertex and subcortical gains at node indices."""
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(4)
+    conn.centres = numpy.array([
+        [0.0, 0.0, 1.0],
+        [0.5, 0.0, 0.5],   # subcortical node 1
+        [-0.5, 0.0, 0.5],  # subcortical node 2
+        [0.0, 0.0, -1.0],
+    ])
+    conn.orientations = numpy.array([
+        [0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0],
+    ])
+    conn.cortical = numpy.array([True, False, False, True])
+    conn.speed = numpy.array([4.0])
+
+    surf = CorticalSurface(
+        vertices=numpy.array([
+            [0.0, 0.0, 1.0],
+            [0.2, 0.0, 0.98],
+            [0.0, 0.0, -1.0],
+            [0.2, 0.0, -0.98],
+        ]),
+        triangles=numpy.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]]),
+    )
+    surf.vertex_normals = surf.vertices.copy()
+    # 4 cortical vertices mapped to regions 0 and 3, plus 2 subcortical regions (1, 2)
+    rm_arr = numpy.array([0, 0, 3, 3, 1, 2])
+    rm = RegionMapping(array_data=rm_arr, surface=surf, connectivity=conn)
+    ctx = Cortex(region_mapping_data=rm, coupling_strength=numpy.array([0.0]))
+    sens = sensors.SensorsEEG(
+        locations=numpy.array([[0.0, 0.0, 2.0], [2.0, 0.0, 0.0]]),
+        labels=numpy.array(['E0', 'E1']),
+    )
+    eeg = monitors.EEG(sensors=sens, obsnoise=None, period=1.0)
+    sim = simulator.Simulator(
+        connectivity=conn,
+        surface=ctx,
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(eeg,),
+        simulation_length=1.0,
+    )
+    sim.configure()
+
+    expected_cortical = eeg.analytic(surf.vertices, surf.vertex_normals)
+    expected_sub = eeg.analytic(conn.centres[[1, 2]], conn.orientations[[1, 2]])
+    assert eeg.gain.shape == (2, 6)
+    assert numpy.all(numpy.isfinite(eeg.gain))
+    assert numpy.any(eeg.gain != 0.0)
+    numpy.testing.assert_allclose(eeg.gain[:, :4], expected_cortical)
+    numpy.testing.assert_allclose(eeg.gain[:, 4:6], expected_sub)
+
+
+

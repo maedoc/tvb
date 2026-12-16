@@ -4627,3 +4627,50 @@ def test_sweep_multi_dt_windowed_spectrum_stats_and_moments_parity():
             atol=1e-5,
         )
 
+
+def test_sweep_unseeded_philox_uses_subnet_noise_seed():
+    """Unseeded SweepRunner with Philox4x32 must seed from sn.noise.seed and match IrRunner."""
+    be = CppBackend()
+
+    def _make_ns(noise_seed):
+        m = MontbrioPazoRoxin()
+        m.configure()
+        sn = Subnetwork(
+            name="st",
+            model=m,
+            scheme=HeunStochastic(
+                dt=0.1,
+                noise=Additive(nsig=np.array([1e-2]), noise_seed=noise_seed),
+            ),
+            nnodes=2,
+        ).configure()
+        return NetworkSet(subnets=[sn], projections=[]).configure()
+
+    ir_123 = np.asarray(
+        be.run_ir(_make_ns(123), 10, monitors=[monitors.Raw()], rng_mode="philox")[0][1]
+    )
+    sw_123 = np.asarray(
+        be.sweep_ir(
+            _make_ns(123),
+            10,
+            {"st.tau": np.array([1.0], dtype=np.float32)},
+            monitors=[monitors.Raw()],
+            rng_mode="philox",
+            device="cpu",
+        ).monitor_outputs[0][1]
+    )[0]
+    sw_999 = np.asarray(
+        be.sweep_ir(
+            _make_ns(999),
+            10,
+            {"st.tau": np.array([1.0], dtype=np.float32)},
+            monitors=[monitors.Raw()],
+            rng_mode="philox",
+            device="cpu",
+        ).monitor_outputs[0][1]
+    )[0]
+
+    np.testing.assert_allclose(sw_123, ir_123, rtol=1e-6, atol=1e-6)
+    assert not np.allclose(sw_123, sw_999)
+
+
