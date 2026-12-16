@@ -341,11 +341,16 @@ class HeunStochastic(IntegratorStochastic):
         """
         noise = self.noise.generate(X.shape)
         noise_gfun = self.noise.gfun(X)
-        if (noise_gfun.shape != (1,) and noise.shape[0] != noise_gfun.shape[0]):
-            msg = str("Got shape %s for noise but require %s."
-                      " You need to reconfigure noise after you have changed your model."%(
-                       noise_gfun.shape, (noise.shape[0], noise.shape[1])))
-            raise Exception(msg)
+        if noise_gfun.ndim > 0 and noise_gfun.shape != (1,):
+            try:
+                bshape = numpy.broadcast_shapes(noise.shape, noise_gfun.shape)
+            except ValueError:
+                bshape = None
+            if bshape != noise.shape:
+                msg = str("Got shape %s for noise but require %s."
+                          " You need to reconfigure noise after you have changed your model." % (
+                           noise_gfun.shape, (noise.shape[0], noise.shape[1])))
+                raise Exception(msg)
 
         m_dx_tn = dfun(X, coupling, local_coupling)
 

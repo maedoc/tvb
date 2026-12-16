@@ -283,3 +283,53 @@ def test_integrators_vode_respects_interstep_state_updates():
         Xc = vode_clamp.scheme(Xc, coupled_dfun, 0.0, 0.0, 0.0)
     numpy.testing.assert_allclose(Xc.ravel(), [42.0, 63.5], rtol=1e-5, atol=1e-6)
 
+
+def test_heun_stochastic_accepts_node_specific_nsig():
+    """HeunStochastic.scheme must accept broadcastable node-specific nsig=(1, n_nodes, 1) configured by Simulator."""
+    from tvb.datatypes.connectivity import Connectivity
+    from tvb.simulator import coupling, models, monitors, simulator
+
+    n_nodes = 4
+    conn = Connectivity(
+        weights=numpy.zeros((n_nodes, n_nodes)),
+        tract_lengths=numpy.zeros((n_nodes, n_nodes)),
+        region_labels=numpy.array([f"R{i}" for i in range(n_nodes)]),
+        centres=numpy.zeros((n_nodes, 3)),
+        speed=numpy.array([4.0]),
+    )
+    conn.configure()
+
+    nsig = numpy.zeros(n_nodes)
+    nsig[0] = 0.05
+
+    sim_py = simulator.Simulator(
+        model=models.Generic2dOscillator(),
+        connectivity=conn,
+        coupling=coupling.Linear(a=numpy.array([0.0])),
+        integrator=integrators.HeunStochastic(
+            dt=0.5, noise=noise.Additive(nsig=nsig.copy(), noise_seed=42)
+        ),
+        monitors=(monitors.Raw(),),
+        simulation_length=2.0,
+        backend="python",
+    ).configure()
+    assert sim_py.integrator.noise.nsig.shape == (1, n_nodes, 1)
+    (_, data_py), = sim_py.run()
+    assert data_py.shape == (4, 1, n_nodes, 1)
+    assert numpy.all(numpy.isfinite(data_py))
+
+    # Mismatched non-broadcastable nsig (e.g. stale model svar count) must still raise.
+    bad_nz = noise.Additive(nsig=numpy.ones((3, n_nodes, 1)), noise_seed=42)
+    bad_nz.configure_white(dt=0.5)
+    integ = integrators.HeunStochastic(dt=0.5, noise=bad_nz)
+    integ.configure()
+    with pytest.raises(Exception, match="Got shape"):
+        integ.scheme(
+            numpy.zeros((2, n_nodes, 1)),
+            lambda X, c, lc=0.0: numpy.zeros_like(X),
+            0.0,
+            0.0,
+            0.0,
+        )
+
+
