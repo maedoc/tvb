@@ -63,7 +63,11 @@ tvb::ir::ad::NodeEvalContext build_node_ctx(const std::string& model_name,
     for (size_t i = 0; i < mi->parm_names.size(); ++i) {
       auto it = params_obj.find(mi->parm_names[i]);
       if (it != params_obj.end() && it->is_number()) {
-        ctx.base_params[i] = it->get<double>();
+        const double v = it->get<double>();
+        if (!std::isfinite(v)) {
+          throw std::invalid_argument("Non-finite parameter value for '" + mi->parm_names[i] + "'");
+        }
+        ctx.base_params[i] = v;
       }
     }
   }
@@ -73,7 +77,11 @@ tvb::ir::ad::NodeEvalContext build_node_ctx(const std::string& model_name,
     const size_t n_copy = std::min(coupling_arr.size(), ctx.coupling.size());
     for (size_t i = 0; i < n_copy; ++i) {
       if (coupling_arr[i].is_number()) {
-        ctx.coupling[i] = coupling_arr[i].get<double>();
+        const double v = coupling_arr[i].get<double>();
+        if (!std::isfinite(v)) {
+          throw std::invalid_argument("Non-finite coupling value at index " + std::to_string(i));
+        }
+        ctx.coupling[i] = v;
       }
     }
   }
@@ -365,6 +373,7 @@ struct ResolvedDynModel {
   std::string model_name;
   nlohmann::json params_obj = nlohmann::json::object();
   bool inherited_from_mosaic = false;
+  bool inherited_model = false;
   std::string mosaic_gid;
   int subnet_idx = 0;
 };
@@ -379,8 +388,33 @@ ResolvedDynModel resolve_mosaic_model_and_params(const WorkbenchContext& wb_ctx,
       (req.contains("params") && req["params"].is_object()) ? req["params"] : nlohmann::json::object();
   out.params_obj = explicit_params;
 
-  const std::string mgid = req.value("mosaic_gid", std::string());
+  // 1. Optional upstream DynamicalRegime / DynamicsRange seed (from model.configure or another session!)
   const bool inherit = req.value("inherit_mosaic", true);
+  if (inherit && req.contains("dyn_range") && req["dyn_range"].is_object()) {
+    const auto& dr = req["dyn_range"];
+    const std::string dm = dr.value("model", std::string());
+    if (!dm.empty() && (out.model_name == default_model || out.model_name == dm)) {
+      out.model_name = dm;
+      out.inherited_model = true;
+      nlohmann::json merged = nlohmann::json::object();
+      if (dr.contains("params") && dr["params"].is_object()) {
+        for (auto it = dr["params"].begin(); it != dr["params"].end(); ++it) {
+          if (it.value().is_number()) {
+            const double v = it.value().get<double>();
+            if (std::isfinite(v)) merged[it.key()] = v;
+          }
+        }
+      }
+      for (auto it = explicit_params.begin(); it != explicit_params.end(); ++it) {
+        merged[it.key()] = it.value();
+      }
+      out.params_obj = std::move(merged);
+      return out;
+    }
+  }
+
+  // 2. Optional MosaicNetwork subnetwork inheritance
+  const std::string mgid = req.value("mosaic_gid", std::string());
   if (!mgid.empty() && wb_ctx.dao != nullptr && inherit) {
     if (auto mos = wb_ctx.dao->load_mosaic(mgid)) {
       if (!mos->subnets.empty()) {
@@ -392,6 +426,7 @@ ResolvedDynModel resolve_mosaic_model_and_params(const WorkbenchContext& wb_ctx,
         if (out.model_name == default_model || out.model_name == sn.model_name) {
           out.model_name = sn.model_name;
           out.inherited_from_mosaic = true;
+          out.inherited_model = true;
           out.mosaic_gid = mgid;
           out.subnet_idx = sidx;
           nlohmann::json merged = nlohmann::json::object();
@@ -420,6 +455,8 @@ nlohmann::json extract_resolved_params_json(const tvb::ir::ModelInfo& mi,
   return out;
 }
 
+}  // namespace
+
 std::vector<std::string> all_catalog_model_names() {
   std::vector<std::string> names;
   for (const auto& entry : tvb_gui::builtin_model_catalog()) {
@@ -427,8 +464,6 @@ std::vector<std::string> all_catalog_model_names() {
   }
   return names;
 }
-
-}  // namespace
 
 // ---------------------------------------------------------------------------
 // Tool Specifications
@@ -444,9 +479,10 @@ ToolSpec spec_phase_plane_2d() {
       "equilibria & Jacobian eigenvalues, saddle separatrices, and RK4 orbits.";
   s.exec_mode = ToolExecMode::Interactive;
   s.params = {
+      {"dyn_range", "Dynamical Regime (optional)", ParamKind::DatatypeRef, "Optional saved DynamicalRegime or upstream DynamicsRange to seed model & params", "", 0, 0, false, {}, "DynamicsRange"},
       {"mosaic_gid", "Mosaic Network (optional)", ParamKind::DatatypeRef, "Optional MosaicNetwork to inherit subnetwork model & params", "", 0, 0, false, {}, "MosaicNetwork"},
       {"subnet_idx", "Subnetwork Index", ParamKind::Int, "Subnetwork index in bound MosaicNetwork", 0, 0, 8, true, {}, ""},
-      {"inherit_mosaic", "Inherit Mosaic Model", ParamKind::Bool, "Inherit model and parameters from bound Mosaic subnetwork", true, 0, 1, false, {}, ""},
+      {"inherit_mosaic", "Inherit Regime/Mosaic", ParamKind::Bool, "Inherit model and parameters from bound Regime or Mosaic subnetwork", true, 0, 1, false, {}, ""},
       {"label", "Regime Label (optional)", ParamKind::String, "Name this dynamical regime to save & reuse it across sessions", "", 0, 0, false, {}, ""},
       {"model", "Model", ParamKind::Enum, "TVB neural mass model name", "MontbrioPazoRoxin", 0, 0, false, all_catalog_model_names(), ""},
       {"x_var", "X Variable", ParamKind::Int, "State variable index on X axis", 0, 0, 10, true, {}, ""},
@@ -467,9 +503,10 @@ ToolSpec spec_continue_1d() {
       "first Lyapunov coefficient l1, and optional Hopf limit-cycle continuation.";
   s.exec_mode = ToolExecMode::Interactive;
   s.params = {
+      {"dyn_range", "Dynamical Regime (optional)", ParamKind::DatatypeRef, "Optional saved DynamicalRegime or upstream DynamicsRange to seed model & params", "", 0, 0, false, {}, "DynamicsRange"},
       {"mosaic_gid", "Mosaic Network (optional)", ParamKind::DatatypeRef, "Optional MosaicNetwork to inherit subnetwork model & params", "", 0, 0, false, {}, "MosaicNetwork"},
       {"subnet_idx", "Subnetwork Index", ParamKind::Int, "Subnetwork index in bound MosaicNetwork", 0, 0, 8, true, {}, ""},
-      {"inherit_mosaic", "Inherit Mosaic Model", ParamKind::Bool, "Inherit model and parameters from bound Mosaic subnetwork", true, 0, 1, false, {}, ""},
+      {"inherit_mosaic", "Inherit Regime/Mosaic", ParamKind::Bool, "Inherit model and parameters from bound Regime or Mosaic subnetwork", true, 0, 1, false, {}, ""},
       {"model", "Model", ParamKind::Enum, "TVB neural mass model name", "MontbrioPazoRoxin", 0, 0, false, all_catalog_model_names(), ""},
       {"param_name", "Parameter", ParamKind::ModelParam, "Continuation parameter name", "eta", 0, 0, false, {}, ""},
       {"p_min", "Param Min", ParamKind::Float, "Lower continuation bound", -10.0, -100.0, 100.0, true, {}, ""},
@@ -490,9 +527,10 @@ ToolSpec spec_continue_codim2() {
       "automatic Cusp (CP), Bogdanov-Takens (BT), and Generalized Hopf (GH) detection.";
   s.exec_mode = ToolExecMode::Interactive;
   s.params = {
+      {"dyn_range", "Dynamical Regime (optional)", ParamKind::DatatypeRef, "Optional saved DynamicalRegime or upstream DynamicsRange to seed model & params", "", 0, 0, false, {}, "DynamicsRange"},
       {"mosaic_gid", "Mosaic Network (optional)", ParamKind::DatatypeRef, "Optional MosaicNetwork to inherit subnetwork model & params", "", 0, 0, false, {}, "MosaicNetwork"},
       {"subnet_idx", "Subnetwork Index", ParamKind::Int, "Subnetwork index in bound MosaicNetwork", 0, 0, 8, true, {}, ""},
-      {"inherit_mosaic", "Inherit Mosaic Model", ParamKind::Bool, "Inherit model and parameters from bound Mosaic subnetwork", true, 0, 1, false, {}, ""},
+      {"inherit_mosaic", "Inherit Regime/Mosaic", ParamKind::Bool, "Inherit model and parameters from bound Regime or Mosaic subnetwork", true, 0, 1, false, {}, ""},
       {"model", "Model", ParamKind::Enum, "TVB neural mass model name", "MontbrioPazoRoxin", 0, 0, false, all_catalog_model_names(), ""},
       {"param1", "X Parameter", ParamKind::ModelParam, "First continuation parameter", "eta", 0, 0, false, {}, ""},
       {"param2", "Y Parameter", ParamKind::ModelParam, "Second continuation parameter", "J", 0, 0, false, {}, ""},
@@ -555,7 +593,8 @@ ToolResult run_phase_plane_2d(const WorkbenchContext& wb_ctx, const nlohmann::js
     }
 
     const int x_var = std::clamp(req.value("x_var", 0), 0, ndim - 1);
-    const int y_var = std::clamp(req.value("y_var", (x_var == 0 ? 1 : 0)), 0, ndim - 1);
+    int y_var = std::clamp(req.value("y_var", (x_var == 0 ? 1 : 0)), 0, ndim - 1);
+    if (y_var == x_var) y_var = (x_var + 1) % ndim;
 
     double x_min = 0.0, x_max = 0.0, y_min = 0.0, y_max = 0.0;
     default_var_bounds(model_name, x_var, x_min, x_max);
@@ -564,6 +603,12 @@ ToolResult run_phase_plane_2d(const WorkbenchContext& wb_ctx, const nlohmann::js
     if (req.contains("x_max") && req["x_max"].is_number()) x_max = req["x_max"].get<double>();
     if (req.contains("y_min") && req["y_min"].is_number()) y_min = req["y_min"].get<double>();
     if (req.contains("y_max") && req["y_max"].is_number()) y_max = req["y_max"].get<double>();
+    if (!std::isfinite(x_min) || !std::isfinite(x_max) ||
+        !std::isfinite(y_min) || !std::isfinite(y_max)) {
+      throw std::invalid_argument("Phase plane bounds must be finite numbers");
+    }
+    if (x_min > x_max) std::swap(x_min, x_max);
+    if (y_min > y_max) std::swap(y_min, y_max);
     if (x_max <= x_min) x_max = x_min + 2.0;
     if (y_max <= y_min) y_max = y_min + 2.0;
 
@@ -636,7 +681,7 @@ ToolResult run_phase_plane_2d(const WorkbenchContext& wb_ctx, const nlohmann::js
 
     // 3. Exact Dual<double> equilibria & stability classification
     tvb::ir::bifurcation::FindEquilibriaOptions eq_opts;
-    eq_opts.n_starts = req.value("n_starts", 64);
+    eq_opts.n_starts = std::clamp(req.value("n_starts", 64), 4, 256);
     eq_opts.bounds.resize(static_cast<size_t>(ndim));
     for (int d = 0; d < ndim; ++d) {
       if (d == x_var) {
@@ -652,8 +697,9 @@ ToolResult run_phase_plane_2d(const WorkbenchContext& wb_ctx, const nlohmann::js
     auto eqs = tvb::ir::bifurcation::find_equilibria_node(ctx, eq_opts);
 
     nlohmann::json eq_json = nlohmann::json::array();
-    const double sep_dt = req.value("sep_dt", 0.02);
-    const int sep_steps = req.value("sep_steps", 400);
+    const double raw_sep_dt = req.value("sep_dt", 0.02);
+    const double sep_dt = std::isfinite(raw_sep_dt) ? std::clamp(raw_sep_dt, 1e-4, 5.0) : 0.02;
+    const int sep_steps = std::clamp(req.value("sep_steps", 400), 10, 5000);
     const double sep_eps = 1e-3 * std::hypot(x_max - x_min, y_max - y_min);
 
     for (size_t idx = 0; idx < eqs.size(); ++idx) {
@@ -754,8 +800,9 @@ ToolResult run_phase_plane_2d(const WorkbenchContext& wb_ctx, const nlohmann::js
 
     // 5. Optional user-seeded RK4 trajectories
     if (req.contains("orbit_seeds") && req["orbit_seeds"].is_array()) {
-      const double orb_dt = req.value("orbit_dt", 0.05);
-      const int orb_steps = req.value("orbit_steps", 800);
+      const double raw_orb_dt = req.value("orbit_dt", 0.05);
+      const double orb_dt = std::isfinite(raw_orb_dt) ? std::clamp(raw_orb_dt, 1e-4, 5.0) : 0.05;
+      const int orb_steps = std::clamp(req.value("orbit_steps", 800), 10, 5000);
       bool orb_lbl = false;
       for (const auto& sd : req["orbit_seeds"]) {
         if (!sd.is_array() || sd.size() < 2) continue;
@@ -786,12 +833,16 @@ ToolResult run_phase_plane_2d(const WorkbenchContext& wb_ctx, const nlohmann::js
     res.created_types = {"DynamicsRange"};
     if (!regime_label.empty() && wb_ctx.dao != nullptr && wb_ctx.project_id > 0) {
       std::string regime_gid;
+      std::string store_err;
       if (wb_ctx.dao->store_json_artifact(wb_ctx.project_id, "DynamicalRegime", regime_label,
                                           "[" + model_name + "]", dr.dump(2), &regime_gid,
-                                          /*upsert_by_title=*/true)) {
+                                          /*upsert_by_title=*/true, 0, {}, &store_err)) {
         dr["regime_gid"] = regime_gid;
         res.created_gids = {regime_gid};
-        res.created_types = {"DynamicalRegime", "DynamicsRange"};
+        res.created_types = {"DynamicalRegime"};
+      } else {
+        std::fprintf(stderr, "dyn.phase_plane_2d: failed storing DynamicalRegime '%s': %s\n",
+                     regime_label.c_str(), store_err.c_str());
       }
     }
     res.summary = (regime_label.empty() ? model_name : (regime_label + " (" + model_name + ")")) +
@@ -838,7 +889,7 @@ ToolResult run_continue_1d(const WorkbenchContext& wb_ctx, const nlohmann::json&
     auto ctx = build_node_ctx(model_name, p_obj, c_arr, &mi);
     int pidx = find_param_index(*mi, param_name);
     bool auto_switched_param = false;
-    if (pidx < 0 && resolved.inherited_from_mosaic && param_name == "eta" && !mi->parm_names.empty()) {
+    if (pidx < 0 && resolved.inherited_model && param_name == "eta" && !mi->parm_names.empty()) {
       // Fallback to a sensible parameter on the inherited model (prefer "I", else first param)
       pidx = find_param_index(*mi, "I");
       if (pidx < 0) pidx = 0;
@@ -864,9 +915,16 @@ ToolResult run_continue_1d(const WorkbenchContext& wb_ctx, const nlohmann::json&
         }
       }
     }
+    if (!std::isfinite(p_min) || !std::isfinite(p_max)) {
+      throw std::invalid_argument("Continuation bounds p_min/p_max must be finite");
+    }
+    if (p_min > p_max) std::swap(p_min, p_max);
+    if (p_max <= p_min) {
+      throw std::invalid_argument("Continuation requires p_max > p_min");
+    }
     const bool continue_lc = req.value("continue_lc", true);
     const int nmx = std::clamp(req.value("nmx", 400), 20, 4000);
-    const double ds = req.value("ds", 0.05);
+    const double ds = req.value("ds", 0.005);
     const double dsmax = req.value("dsmax", 0.2);
 
     // Seed equilibrium u0
@@ -1192,27 +1250,58 @@ ToolResult run_continue_codim2(const WorkbenchContext& wb_ctx, const nlohmann::j
     auto ctx = build_node_ctx(model_name, p_obj, c_arr, &mi);
     int pidx1 = find_param_index(*mi, param1);
     int pidx2 = find_param_index(*mi, param2);
-    if ((pidx1 < 0 || pidx2 < 0) && resolved.inherited_from_mosaic && mi->parm_names.size() >= 2u) {
+    bool switched_p1 = false;
+    bool switched_p2 = false;
+    if ((pidx1 < 0 || pidx2 < 0) && resolved.inherited_model && mi->parm_names.size() >= 2u) {
       if (pidx1 < 0 && param1 == "eta") {
         pidx1 = 0;
         param1 = mi->parm_names[0];
+        switched_p1 = true;
       }
       if (pidx2 < 0 && param2 == "J") {
         pidx2 = (pidx1 == 0) ? 1 : 0;
         param2 = mi->parm_names[static_cast<size_t>(pidx2)];
+        switched_p2 = true;
       }
     }
     if (pidx1 < 0 || pidx2 < 0) {
       throw std::invalid_argument("Parameters '" + param1 + "' / '" + param2 +
                                   "' not found on model '" + model_name + "'");
     }
+    if (pidx1 == pidx2) {
+      throw std::invalid_argument("Codim-2 continuation requires two distinct parameters (both '" +
+                                  param1 + "')");
+    }
 
     const double p1_cur = ctx.base_params[static_cast<size_t>(pidx1)];
     const double p2_cur = ctx.base_params[static_cast<size_t>(pidx2)];
-    const double p1_min = req.value("p1_min", p1_cur - 6.0);
-    const double p1_max = req.value("p1_max", p1_cur + 6.0);
-    const double p2_min = req.value("p2_min", p2_cur - 10.0);
-    const double p2_max = req.value("p2_max", p2_cur + 15.0);
+    double p1_min = req.value("p1_min", p1_cur - 6.0);
+    double p1_max = req.value("p1_max", p1_cur + 6.0);
+    double p2_min = req.value("p2_min", p2_cur - 10.0);
+    double p2_max = req.value("p2_max", p2_cur + 15.0);
+    if (switched_p1 || switched_p2) {
+      if (const auto* cat = find_catalog_entry(model_name)) {
+        for (const auto& pm : cat->params) {
+          if (switched_p1 && pm.name == param1 && pm.hi > pm.lo) {
+            p1_min = pm.lo;
+            p1_max = pm.hi;
+          }
+          if (switched_p2 && pm.name == param2 && pm.hi > pm.lo) {
+            p2_min = pm.lo;
+            p2_max = pm.hi;
+          }
+        }
+      }
+    }
+    if (!std::isfinite(p1_min) || !std::isfinite(p1_max) ||
+        !std::isfinite(p2_min) || !std::isfinite(p2_max)) {
+      throw std::invalid_argument("Codim-2 continuation bounds must be finite");
+    }
+    if (p1_min > p1_max) std::swap(p1_min, p1_max);
+    if (p2_min > p2_max) std::swap(p2_min, p2_max);
+    if (p1_max <= p1_min || p2_max <= p2_min) {
+      throw std::invalid_argument("Codim-2 continuation requires p1_max > p1_min and p2_max > p2_min");
+    }
     const int nmx = std::clamp(req.value("nmx", 400), 20, 4000);
 
     // Step 1: Run 1D continuation along param1 to automatically locate LP / HB seeds
@@ -1247,8 +1336,8 @@ ToolResult run_continue_codim2(const WorkbenchContext& wb_ctx, const nlohmann::j
       return tvb::ir::bifurcation::run_auto2000_node(ctx, c1);
     };
 
-    auto s_neg = find_1d_seed(-0.05);
-    auto s_pos = find_1d_seed(+0.05);
+    auto s_neg = find_1d_seed(-0.005);
+    auto s_pos = find_1d_seed(+0.005);
 
     std::vector<tvb::ir::bifurcation::SpecialPointData> seeds;
     auto take_seeds = [&](const tvb::ir::bifurcation::ContinuationResult& r) {
@@ -1436,14 +1525,6 @@ ToolResult run_continue_codim2(const WorkbenchContext& wb_ctx, const nlohmann::j
 
 ToolResult run_continue_codim2(const nlohmann::json& req) {
   return run_continue_codim2(WorkbenchContext{}, req);
-}
-
-std::vector<std::string> all_catalog_model_names() {
-  std::vector<std::string> names;
-  for (const auto& entry : tvb_gui::builtin_model_catalog()) {
-    names.push_back(entry.name);
-  }
-  return names;
 }
 
 }  // namespace tvb::workbench

@@ -107,10 +107,100 @@ int fuzzy_score_str(const std::string& query, const std::string& haystack) {
   return std::max(1, 140 - gap * 2);
 }
 
+std::string trim_ws(const std::string& s) {
+  size_t b = 0;
+  while (b < s.size() &&
+         (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) {
+    ++b;
+  }
+  size_t e = s.size();
+  while (e > b &&
+         (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) {
+    --e;
+  }
+  return s.substr(b, e - b);
+}
+
+void utf8_pop_back(std::string& s) {
+  if (s.empty()) return;
+  while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0u) == 0x80u) {
+    s.pop_back();
+  }
+  if (!s.empty()) s.pop_back();
+}
+
+size_t utf8_codepoint_count(const std::string& s) {
+  size_t n = 0;
+  for (unsigned char c : s) {
+    if ((c & 0xC0u) != 0x80u) ++n;
+  }
+  return n;
+}
+
+bool append_printable_utf8(std::string& dst, const std::string& ch, size_t max_codepoints = 0) {
+  if (ch.empty()) return false;
+  if (ch.size() == 1u) {
+    const unsigned char b = static_cast<unsigned char>(ch[0]);
+    if (b < 0x20u || b == 0x7Fu) return false;
+  } else {
+    const unsigned char lead = static_cast<unsigned char>(ch[0]);
+    if (lead < 0xC2u || lead > 0xF4u) return false;
+    for (size_t i = 1; i < ch.size(); ++i) {
+      if ((static_cast<unsigned char>(ch[i]) & 0xC0u) != 0x80u) return false;
+    }
+  }
+  if (max_codepoints > 0 && utf8_codepoint_count(dst) >= max_codepoints) return false;
+  dst += ch;
+  return true;
+}
+
+std::string utf8_trunc(const std::string& s, size_t max_chars) {
+  if (max_chars == 0) return {};
+  size_t count = 0;
+  size_t cut_byte = 0;
+  size_t i = 0;
+  while (i < s.size()) {
+    const unsigned char b = static_cast<unsigned char>(s[i]);
+    size_t clen = 1;
+    if ((b & 0x80u) == 0x00u) clen = 1;
+    else if ((b & 0xE0u) == 0xC0u) clen = 2;
+    else if ((b & 0xF0u) == 0xE0u) clen = 3;
+    else if ((b & 0xF8u) == 0xF0u) clen = 4;
+    if (i + clen > s.size()) clen = s.size() - i;
+    ++count;
+    if (count == max_chars - 1) cut_byte = i + clen;
+    if (count > max_chars) {
+      if (max_chars == 1) return s.substr(0, clen);
+      return s.substr(0, cut_byte) + "\xE2\x80\xA6";  // …
+    }
+    i += clen;
+  }
+  return s;
+}
+
 std::string trunc_str(const std::string& s, size_t max_len) {
-  if (s.size() <= max_len) return s;
-  if (max_len <= 1) return s.substr(0, max_len);
-  return s.substr(0, max_len - 1) + "\xE2\x80\xA6";  // …
+  return utf8_trunc(s, max_len);
+}
+
+std::string expand_tilde(const std::string& raw) {
+  if (raw == "~" ||
+      (raw.size() >= 2 && raw[0] == '~' && (raw[1] == '/' || raw[1] == '\\'))) {
+    if (const char* home = std::getenv("HOME")) {
+      return std::string(home) + raw.substr(1);
+    }
+  }
+  return raw;
+}
+
+fs::path normalize_dir_path(const fs::path& p) {
+  std::error_code ec;
+  fs::path abs = fs::absolute(p, ec);
+  if (ec) abs = p;
+  abs = abs.lexically_normal();
+  if (abs.has_relative_path() && abs.filename().empty()) {
+    abs = abs.parent_path();
+  }
+  return abs;
 }
 
 std::string format_compact_num(double v, bool is_int) {
@@ -247,6 +337,7 @@ bool TuiApp::init(const TuiInitOptions& opts, std::string* err) {
   session_.bind(&workbench_, dao_.get(), active_project_.id, &jobs_);
 
   brain_cache_.clear();
+  sweep_params_cache_.clear();
   focused_cell_id_.clear();
   focused_chip_idx_ = -1;
   composer_focused_ = false;
@@ -323,6 +414,7 @@ void TuiApp::shutdown() {
   session_.poll_async_completions();
   save_session(nullptr);
   brain_cache_.clear();
+  sweep_params_cache_.clear();
   if (dao_) dao_->close();
 }
 
@@ -341,6 +433,34 @@ bool TuiApp::effective_show_right(int cols) const {
   return right_sidebar_override.value_or(cols >= 126);
 }
 
+void TuiApp::clear_hit_state() {
+  hit_targets_.clear();
+  hit_boxes_.clear();
+  dragging_slider_ = false;
+}
+
+TuiApp::ActiveModal TuiApp::active_modal() const {
+  if (show_quit_confirm) return ActiveModal::QuitConfirm;
+  if (show_text_input_) return ActiveModal::TextInput;
+  if (show_model_params_) return ActiveModal::ModelParams;
+  if (show_file_picker_) return ActiveModal::FilePicker;
+  if (show_node_picker_) return ActiveModal::NodePicker;
+  if (show_param_picker_) return ActiveModal::ParamPicker;
+  if (show_library_) return ActiveModal::Library;
+  if (show_queue) return ActiveModal::Queue;
+  if (show_help) return ActiveModal::Help;
+  if (show_sessions) return ActiveModal::Sessions;
+  return ActiveModal::None;
+}
+
+int TuiApp::modal_width(int desired) const {
+  return std::min(desired, std::max(36, last_render_cols_ - 2));
+}
+
+int TuiApp::modal_max_vis(int cap) const {
+  return std::min(cap, std::clamp(last_render_rows_ - 11, 4, 12));
+}
+
 void TuiApp::close_all_modals() {
   show_quit_confirm = false;
   show_queue = false;
@@ -351,10 +471,14 @@ void TuiApp::close_all_modals() {
   show_node_picker_ = false;
   show_text_input_ = false;
   show_model_params_ = false;
+  show_library_ = false;
+  library_confirm_delete_gid_.clear();
+  clear_hit_state();
 }
 
 void TuiApp::refresh_project_state() {
   if (!dao_) return;
+  sweep_params_cache_.clear();
   workbench_.bind_project(dao_.get(), active_project_.id, &jobs_);
   session_.bind(&workbench_, dao_.get(), active_project_.id, &jobs_);
   project_records_ = dao_->list_datatypes(active_project_.id);
@@ -470,7 +594,7 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
           cell, axis_idx == 0 ? "axis0_key" : "axis1_key");
       double dlo = -10.0, dhi = 10.0;
       bool found = false;
-      for (const auto& ep : discover_available_params_for_cell(cell, false)) {
+      for (const auto& ep : discover_available_params_for_cell(cell, false, /*allow_dao=*/false)) {
         if (ep.key == resolved_key && ep.hi > ep.lo) {
           dlo = ep.lo;
           dhi = ep.hi;
@@ -523,7 +647,15 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
   }
 
   // Dedicated ergonomic chip layout for model.configure (Named Reusable Neural Mass Regime)
+  // Row 1: [preset: ... ▾] [label: ... ✎] [model: ... ▾]
+  // Row 2: [params: Np ⌕] [from←auto] [dt: ...]
   if (cell.tool_id == "model.configure") {
+    for (const auto& p : spec->params) {
+      if (p.name == "preset" && !p.enum_choices.empty()) {
+        chips.push_back(CellChip{ChipKind::Enum, "preset", "preset", false, {}, false, 0.0, 1.0, p.enum_choices});
+        break;
+      }
+    }
     chips.push_back(CellChip{ChipKind::TextInput, "label", "label"});
     for (const auto& p : spec->params) {
       if (p.name == "model" && !p.enum_choices.empty()) {
@@ -534,7 +666,6 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
     chips.push_back(CellChip{ChipKind::ModelParams, "params", "params"});
     chips.push_back(CellChip{ChipKind::Binding, "dyn_range", "from", false, {}, false, 0.0, 1.0, {}, "DynamicsRange"});
     chips.push_back(CellChip{ChipKind::Slider, "dt", "dt", false, {}, false, 0.01, 5.0});
-    chips.push_back(CellChip{ChipKind::Slider, "preview_ms", "ms", false, {}, false, 10.0, 2000.0});
     return chips;
   }
 
@@ -634,7 +765,14 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
     }
   }
   if (is_dyn_tool) {
-    // Expose full [params ⌕] editor + optional [label ✎] save-as-regime chip on dyn.phase_plane_2d
+    // Keep nested sliders (eta, J) as chips 0 and 1, then expose [model ▾], [params ⌕],
+    // [label ✎] (on phase_plane_2d), and [regime←...] / [mosaic←...] bindings!
+    for (const auto& p : spec->params) {
+      if (p.name == "model" && !p.enum_choices.empty()) {
+        chips.push_back(CellChip{ChipKind::Enum, "model", "model", false, {}, false, 0.0, 1.0, p.enum_choices});
+        break;
+      }
+    }
     chips.push_back(CellChip{ChipKind::ModelParams, "params", "params"});
     if (cell.tool_id == "dyn.phase_plane_2d") {
       chips.push_back(CellChip{ChipKind::TextInput, "label", "label"});
@@ -644,6 +782,7 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
 
   // 3. ToolSpec interactive controls (Sliders, Enums, Bools)
   for (const auto& p : spec->params) {
+    if (is_dyn_tool && p.name == "model") continue;
     if ((p.kind == tvb::workbench::ParamKind::Float ||
          p.kind == tvb::workbench::ParamKind::Int) &&
         p.has_range && p.max_val > p.min_val) {
@@ -726,6 +865,8 @@ void TuiApp::write_slider_value(const std::string& cell_id, const CellChip& chip
   double clamped = std::clamp(raw_val, chip.min_val, chip.max_val);
   if (chip.is_int) {
     const int64_t iv = static_cast<int64_t>(std::llround(clamped));
+    const double cur = read_slider_value(*cell, chip);
+    if (std::fabs(static_cast<double>(iv) - cur) <= 1e-12) return;
     session_.set_cell_param(cell_id, chip.param_name, iv);
     refresh_project_state();
     return;
@@ -748,21 +889,33 @@ void TuiApp::write_slider_value(const std::string& cell_id, const CellChip& chip
     lo_chip.param_name = k_lo;
     CellChip hi_chip = chip;
     hi_chip.param_name = k_hi;
-    double cur_lo = read_slider_value(*cell, lo_chip);
-    double cur_hi = read_slider_value(*cell, hi_chip);
+    const double orig_lo = read_slider_value(*cell, lo_chip);
+    const double orig_hi = read_slider_value(*cell, hi_chip);
+    double cur_lo = orig_lo;
+    double cur_hi = orig_hi;
     const double eps = std::max(1e-3, span * 0.02);
     if (is_hi) {
       cur_hi = std::max(clamped, cur_lo + eps);
-      session_.set_cell_param(cell_id, k_lo, cur_lo);
-      session_.set_cell_param(cell_id, k_hi, cur_hi);
     } else {
       cur_lo = std::min(clamped, cur_hi - eps);
-      session_.set_cell_param(cell_id, k_hi, cur_hi);
-      session_.set_cell_param(cell_id, k_lo, cur_lo);
     }
+    const double raw_lo = cell->params.is_object() ? cell->params.value(k_lo, 0.0) : 0.0;
+    const double raw_hi = cell->params.is_object() ? cell->params.value(k_hi, 0.0) : 0.0;
+    const bool already_materialized = (raw_hi > raw_lo);
+    if (already_materialized && std::fabs(cur_lo - orig_lo) <= 1e-12 &&
+        std::fabs(cur_hi - orig_hi) <= 1e-12) {
+      return;
+    }
+    json patch = json::object();
+    patch[k_lo] = cur_lo;
+    patch[k_hi] = cur_hi;
+    session_.set_cell_params(cell_id, patch);
     refresh_project_state();
     return;
   }
+
+  const double cur = read_slider_value(*cell, chip);
+  if (std::fabs(clamped - cur) <= 1e-12) return;
 
   if (chip.is_nested_model_param) {
     json pobj = (cell->params.is_object() && cell->params.contains("params") &&
@@ -820,11 +973,16 @@ void TuiApp::cycle_binding_chip(const std::string& cell_id, const CellChip& chip
 void TuiApp::cycle_enum_chip(const std::string& cell_id, const CellChip& chip, int dir) {
   const auto* cell = session_.find_cell(cell_id);
   if (!cell || chip.enum_choices.empty()) return;
-  const std::string cur =
+  std::string cur =
       (cell->params.is_object() && cell->params.contains(chip.param_name) &&
        cell->params[chip.param_name].is_string())
           ? cell->params[chip.param_name].get<std::string>()
           : chip.enum_choices.front();
+  if (chip.param_name == "model" &&
+      (cell->tool_id == "model.configure" || cell->tool_id.rfind("dyn.", 0) == 0)) {
+    const std::string active_m = resolve_active_model_name(*cell);
+    if (!active_m.empty()) cur = active_m;
+  }
   int idx = 0;
   for (int i = 0; i < static_cast<int>(chip.enum_choices.size()); ++i) {
     if (chip.enum_choices[static_cast<size_t>(i)] == cur) {
@@ -835,15 +993,39 @@ void TuiApp::cycle_enum_chip(const std::string& cell_id, const CellChip& chip, i
   const int n = static_cast<int>(chip.enum_choices.size());
   const int next = (idx + dir + n) % n;
   const std::string chosen = chip.enum_choices[static_cast<size_t>(next)];
-  // When switching neural mass model, clear stale parameter overrides from the previous model
-  if (chip.param_name == "model") {
-    if (cell->tool_id == "model.configure" || cell->tool_id.rfind("dyn.", 0) == 0) {
-      session_.set_cell_param(cell_id, "params", json::object());
+
+  json patch = json::object();
+  patch[chip.param_name] = chosen;
+
+  if (chip.param_name == "preset" && cell->tool_id == "model.configure") {
+    if (chosen != "custom") {
+      // Clear label and params atomically so the preset cleanly adopts its curated label/model/params
+      patch["label"] = "";
+      patch["params"] = json::object();
+    }
+  } else if (chip.param_name == "model") {
+    // When switching neural mass model, clear stale parameter overrides and detaching inherited regimes
+    if (cell->tool_id == "model.configure") {
+      patch["preset"] = "custom";
+      patch["params"] = json::object();
+      patch["dyn_range"] = "";
+    } else if (cell->tool_id.rfind("dyn.", 0) == 0) {
+      patch["params"] = json::object();
+      patch["dyn_range"] = "";
+      const bool has_mosaic =
+          (cell->input_bindings.count("mosaic_gid") > 0 &&
+           !cell->input_bindings.at("mosaic_gid").empty()) ||
+          (cell->params.is_object() && cell->params.contains("mosaic_gid") &&
+           cell->params["mosaic_gid"].is_string() &&
+           !cell->params["mosaic_gid"].get<std::string>().empty());
+      if (has_mosaic) {
+        patch["inherit_mosaic"] = false;
+      }
     } else if (cell->tool_id == "mosaic.add_subnetwork") {
-      session_.set_cell_param(cell_id, "model_params", json::object());
+      patch["model_params"] = json::object();
     }
   }
-  session_.set_cell_param(cell_id, chip.param_name, chosen);
+  session_.set_cell_params(cell_id, patch);
   refresh_project_state();
 }
 
@@ -859,7 +1041,7 @@ void TuiApp::toggle_bool_chip(const std::string& cell_id, const CellChip& chip) 
 }
 
 std::vector<TuiApp::ParamPickerEntry> TuiApp::discover_available_params_for_cell(
-    const tvb::workbench::SessionCell& cell, bool include_none) const {
+    const tvb::workbench::SessionCell& cell, bool include_none, bool allow_dao) const {
   std::vector<ParamPickerEntry> out;
   if (include_none) {
     ParamPickerEntry none_e;
@@ -892,7 +1074,7 @@ std::vector<TuiApp::ParamPickerEntry> TuiApp::discover_available_params_for_cell
     return out;
   }
 
-  // 2. Bound upstream mosaic cell's payload["available_params"] or DAO load
+  // 2. Bound upstream mosaic cell's payload["available_params"] or cached/DAO load
   std::string mos_gid;
   auto bit = cell.input_bindings.find("mosaic_gid");
   if (bit != cell.input_bindings.end()) {
@@ -911,7 +1093,7 @@ std::vector<TuiApp::ParamPickerEntry> TuiApp::discover_available_params_for_cell
     }
   }
 
-  // 3. Fallback: latest MosaicNetwork in DAO
+  // 3. Fallback: latest MosaicNetwork in project_records_
   if (mos_gid.empty()) {
     for (auto it = project_records_.rbegin(); it != project_records_.rend(); ++it) {
       if (tvb::workbench::datatype_matches_filter(it->type, "MosaicNetwork")) {
@@ -920,17 +1102,28 @@ std::vector<TuiApp::ParamPickerEntry> TuiApp::discover_available_params_for_cell
       }
     }
   }
-  if (!mos_gid.empty() && dao_) {
-    if (auto mos = dao_->load_mosaic(mos_gid)) {
-      for (const auto& st : mos->available_sweep_params()) {
-        ParamPickerEntry e;
-        e.key = st.key;
-        e.description = st.description;
-        e.default_val = st.default_val;
-        e.lo = st.domain.lo;
-        e.hi = st.domain.hi;
-        out.push_back(std::move(e));
+  if (!mos_gid.empty()) {
+    auto cit = sweep_params_cache_.find(mos_gid);
+    if (cit != sweep_params_cache_.end()) {
+      for (const auto& e : cit->second) out.push_back(e);
+      return out;
+    }
+    if (allow_dao && dao_) {
+      std::vector<ParamPickerEntry> discovered;
+      if (auto mos = dao_->load_mosaic(mos_gid)) {
+        for (const auto& st : mos->available_sweep_params()) {
+          ParamPickerEntry e;
+          e.key = st.key;
+          e.description = st.description;
+          e.default_val = st.default_val;
+          e.lo = st.domain.lo;
+          e.hi = st.domain.hi;
+          discovered.push_back(std::move(e));
+        }
       }
+      if (sweep_params_cache_.size() > 16u) sweep_params_cache_.clear();
+      sweep_params_cache_[mos_gid] = discovered;
+      for (const auto& e : discovered) out.push_back(e);
     }
   }
   return out;
@@ -1021,23 +1214,27 @@ std::vector<TuiApp::ParamPickerEntry> TuiApp::filtered_param_picker_entries() co
 void TuiApp::apply_param_picker_selection(const ParamPickerEntry& entry) {
   if (param_picker_cell_id_.empty() || param_picker_param_name_.empty()) {
     show_param_picker_ = false;
+    clear_hit_state();
     return;
   }
   const std::string cid = param_picker_cell_id_;
   const std::string pname = param_picker_param_name_;
   show_param_picker_ = false;
   param_picker_query_.clear();
+  clear_hit_state();
 
-  // Reset lo/hi to 0.0 so param.space auto-adopts the new parameter's physiological
-  // domain or DynamicsRange bifurcation bounds cleanly!
+  // Reset lo/hi to 0.0 and apply axis key atomically so param.space auto-adopts the new
+  // parameter's physiological domain or DynamicsRange bifurcation bounds in a single rerun!
+  json patch = json::object();
   if (pname == "axis0_key") {
-    session_.set_cell_param(cid, "axis0_lo", 0.0);
-    session_.set_cell_param(cid, "axis0_hi", 0.0);
+    patch["axis0_lo"] = 0.0;
+    patch["axis0_hi"] = 0.0;
   } else if (pname == "axis1_key") {
-    session_.set_cell_param(cid, "axis1_lo", 0.0);
-    session_.set_cell_param(cid, "axis1_hi", 0.0);
+    patch["axis1_lo"] = 0.0;
+    patch["axis1_hi"] = 0.0;
   }
-  session_.set_cell_param(cid, pname, entry.key);
+  patch[pname] = entry.key;
+  session_.set_cell_params(cid, patch);
   refresh_project_state();
   toast(short_param_label(pname) + " = " + entry.key +
         (entry.is_none ? " (1D space)" : (" [" + format_compact_num(entry.lo, false) + ".." +
@@ -1071,7 +1268,7 @@ void TuiApp::open_file_picker(const std::string& cell_id, const std::string& sta
       dir = fs::current_path(ec);
     }
   }
-  file_picker_dir_ = dir.string();
+  file_picker_dir_ = normalize_dir_path(dir).string();
   refresh_file_picker_entries();
   toast("File Browser — browse dirs or type/paste path (.npz/.zip/.h5/.csv), Enter to import");
 }
@@ -1079,13 +1276,17 @@ void TuiApp::open_file_picker(const std::string& cell_id, const std::string& sta
 void TuiApp::refresh_file_picker_entries() {
   file_picker_entries_.clear();
   std::error_code ec;
-  fs::path dir(file_picker_dir_);
-  if (!fs::is_directory(dir, ec)) return;
+  fs::path dir = normalize_dir_path(fs::path(file_picker_dir_));
+  file_picker_dir_ = dir.string();
+  if (!fs::is_directory(dir, ec) || ec) {
+    toast("Directory unavailable: " + file_picker_dir_);
+    return;
+  }
 
   if (dir.has_parent_path() && dir.parent_path() != dir) {
     FilePickerEntry up;
     up.name = "..";
-    up.full_path = dir.parent_path().string();
+    up.full_path = normalize_dir_path(dir.parent_path()).string();
     up.ext_badge = "UP";
     up.is_dir = true;
     up.is_parent = true;
@@ -1111,27 +1312,43 @@ void TuiApp::refresh_file_picker_entries() {
 
   std::vector<FilePickerEntry> dirs;
   std::vector<FilePickerEntry> files;
-  for (const auto& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
-    const std::string name = entry.path().filename().string();
-    if (name.empty() || name[0] == '.') continue;
-    std::error_code e2;
-    if (entry.is_directory(e2)) {
-      FilePickerEntry fe;
-      fe.name = name + "/";
-      fe.full_path = entry.path().string();
-      fe.ext_badge = "DIR";
-      fe.is_dir = true;
-      dirs.push_back(std::move(fe));
-    } else if (entry.is_regular_file(e2)) {
-      const std::string bdg = ext_badge_for(entry.path());
-      if (bdg.empty()) continue;
-      FilePickerEntry fe;
-      fe.name = name;
-      fe.full_path = entry.path().string();
-      fe.ext_badge = bdg;
-      fe.size_bytes = entry.file_size(e2);
-      fe.is_dir = false;
-      files.push_back(std::move(fe));
+  std::error_code it_ec;
+  const auto opts = fs::directory_options::skip_permission_denied;
+  auto it = fs::directory_iterator(dir, opts, it_ec);
+  if (it_ec) {
+    toast("Cannot read directory: " + it_ec.message());
+  } else {
+    for (const fs::directory_iterator end_it; !it_ec && it != end_it; it.increment(it_ec)) {
+      const auto& entry = *it;
+      const std::string name = entry.path().filename().string();
+      if (name.empty() || name[0] == '.') continue;
+      std::error_code e2;
+      if (entry.is_directory(e2) && !e2) {
+        FilePickerEntry fe;
+        fe.name = name + "/";
+        fe.full_path = normalize_dir_path(entry.path()).string();
+        fe.ext_badge = "DIR";
+        fe.is_dir = true;
+        dirs.push_back(std::move(fe));
+      } else {
+        e2.clear();
+        if (entry.is_regular_file(e2) && !e2) {
+          const std::string bdg = ext_badge_for(entry.path());
+          if (bdg.empty()) continue;
+          FilePickerEntry fe;
+          fe.name = name;
+          fe.full_path = entry.path().string();
+          fe.ext_badge = bdg;
+          std::error_code e3;
+          const auto sz = entry.file_size(e3);
+          fe.size_bytes = e3 ? 0u : static_cast<uint64_t>(sz);
+          fe.is_dir = false;
+          files.push_back(std::move(fe));
+        }
+      }
+    }
+    if (it_ec) {
+      toast("Directory read error: " + it_ec.message());
     }
   }
   auto by_name = [](const FilePickerEntry& a, const FilePickerEntry& b) { return a.name < b.name; };
@@ -1159,7 +1376,7 @@ std::vector<TuiApp::FilePickerEntry> TuiApp::filtered_file_picker_entries() cons
 
 void TuiApp::activate_file_picker_entry(const FilePickerEntry& entry) {
   if (entry.is_dir) {
-    file_picker_dir_ = entry.full_path;
+    file_picker_dir_ = normalize_dir_path(fs::path(entry.full_path)).string();
     file_picker_query_.clear();
     refresh_file_picker_entries();
     return;
@@ -1168,34 +1385,32 @@ void TuiApp::activate_file_picker_entry(const FilePickerEntry& entry) {
 }
 
 void TuiApp::submit_file_picker_path(const std::string& raw_path) {
-  std::string path = raw_path;
-  if (path.size() >= 2 && path[0] == '~' && (path[1] == '/' || path[1] == '\\')) {
-    if (const char* home = std::getenv("HOME")) {
-      path = std::string(home) + path.substr(1);
-    }
+  const std::string expanded = expand_tilde(trim_ws(raw_path));
+  if (expanded.empty()) {
+    toast("Path cannot be empty");
+    return;
+  }
+  fs::path candidate(expanded);
+  if (!candidate.is_absolute()) {
+    candidate = fs::path(file_picker_dir_) / candidate;
   }
   std::error_code ec;
-  if (fs::is_directory(path, ec)) {
-    file_picker_dir_ = fs::canonical(path, ec).string();
-    if (file_picker_dir_.empty()) file_picker_dir_ = path;
+  if (fs::is_directory(candidate, ec) && !ec) {
+    file_picker_dir_ = normalize_dir_path(candidate).string();
     file_picker_query_.clear();
     refresh_file_picker_entries();
     return;
   }
-  if (!fs::exists(path, ec)) {
-    // Also try relative to current file_picker_dir_
-    fs::path rel = fs::path(file_picker_dir_) / path;
-    if (fs::is_directory(rel, ec)) {
-      file_picker_dir_ = rel.string();
-      file_picker_query_.clear();
-      refresh_file_picker_entries();
-      return;
-    }
-    if (fs::exists(rel, ec)) path = rel.string();
+  ec.clear();
+  if (!fs::exists(candidate, ec) || ec) {
+    toast("Path not found: " + raw_path);
+    return;
   }
+  const std::string path = candidate.lexically_normal().string();
   const std::string cid = file_picker_cell_id_;
   show_file_picker_ = false;
   file_picker_query_.clear();
+  clear_hit_state();
   if (!cid.empty()) {
     session_.set_cell_param(cid, "path", path);
     if (const auto* c = session_.find_cell(cid)) {
@@ -1307,6 +1522,42 @@ void TuiApp::open_node_picker(const std::string& cell_id) {
     for (int32_t ni : found->node_indices) cur_selected.insert(ni);
   }
 
+  const int N = static_cast<int>(conn_opt->number_of_regions);
+
+  // Pending fallback: if cell hasn't produced an output mosaic yet, pre-select from params["nodes"]
+  if (cur_selected.empty() && cell->params.is_object() && cell->params.contains("nodes") &&
+      cell->params["nodes"].is_string()) {
+    const std::string nspec = cell->params["nodes"].get<std::string>();
+    std::stringstream ss(nspec);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+      tok = trim_ws(tok);
+      if (tok.empty()) continue;
+      const size_t sep = tok.find(':');
+      try {
+        if (sep != std::string::npos) {
+          const std::string sa = trim_ws(tok.substr(0, sep));
+          const std::string sb = trim_ws(tok.substr(sep + 1));
+          size_t pa = 0, pb = 0;
+          int a = sa.empty() ? 0 : std::stoi(sa, &pa);
+          int b = sb.empty() ? N : std::stoi(sb, &pb);
+          if ((sa.empty() || pa == sa.size()) && (sb.empty() || pb == sb.size())) {
+            a = std::clamp(a, 0, N);
+            b = std::clamp(b, 0, N);
+            for (int k = a; k < b; ++k) cur_selected.insert(k);
+          }
+        } else {
+          size_t pk = 0;
+          const int k = std::stoi(tok, &pk);
+          if (pk == tok.size() && k >= 0 && k < N) {
+            cur_selected.insert(k);
+          }
+        }
+      } catch (...) {
+      }
+    }
+  }
+
   // Map region -> owner subnetwork from upstream base_mos (excluding self_name)
   std::unordered_map<int32_t, std::string> owners;
   if (base_mos) {
@@ -1318,7 +1569,6 @@ void TuiApp::open_node_picker(const std::string& cell_id) {
     }
   }
 
-  const int N = static_cast<int>(conn_opt->number_of_regions);
   node_picker_regions_.clear();
   node_picker_regions_.reserve(static_cast<size_t>(N));
   for (int i = 0; i < N; ++i) {
@@ -1431,6 +1681,7 @@ void TuiApp::apply_node_picker_selection() {
   const std::string cid = node_picker_cell_id_;
   show_node_picker_ = false;
   node_picker_query_.clear();
+  clear_hit_state();
   if (!cid.empty()) {
     session_.set_cell_param(cid, "nodes", spec);
     refresh_project_state();
@@ -1445,32 +1696,387 @@ void TuiApp::open_text_input(const std::string& cell_id, const std::string& para
   close_all_modals();
   composer_focused_ = false;
   show_text_input_ = true;
+  text_input_mode_ = TextInputMode::CellParam;
   text_input_cell_id_ = cell_id;
   text_input_param_name_ = param_name;
+  text_input_asset_gid_.clear();
   text_input_title_ = title;
   text_input_buf_.clear();
   if (cell->params.is_object() && cell->params.contains(param_name) &&
       cell->params[param_name].is_string()) {
     text_input_buf_ = cell->params[param_name].get<std::string>();
   }
+  if (text_input_buf_.empty() && cell->payload.is_object() &&
+      cell->payload.contains(param_name) && cell->payload[param_name].is_string()) {
+    text_input_buf_ = cell->payload[param_name].get<std::string>();
+  }
+  text_input_replace_on_type_ = !text_input_buf_.empty();
   toast("Editing " + param_name + " — type name, Enter to save, Esc to cancel");
 }
 
+void TuiApp::open_session_rename() {
+  close_all_modals();
+  composer_focused_ = false;
+  show_text_input_ = true;
+  text_input_mode_ = TextInputMode::SessionTitle;
+  text_input_cell_id_.clear();
+  text_input_param_name_.clear();
+  text_input_asset_gid_.clear();
+  text_input_title_ = "SESSION TITLE";
+  text_input_buf_ = session_.title();
+  text_input_replace_on_type_ = !text_input_buf_.empty();
+  toast("Renaming session #" + session_.session_id() + " — type title, Enter to save, Esc to cancel");
+}
+
+void TuiApp::open_branch_rename() {
+  close_all_modals();
+  composer_focused_ = false;
+  show_text_input_ = true;
+  text_input_mode_ = TextInputMode::BranchName;
+  text_input_cell_id_.clear();
+  text_input_param_name_.clear();
+  text_input_asset_gid_.clear();
+  text_input_title_ = "BRANCH NAME";
+  text_input_buf_ = session_.active_branch_id();
+  for (const auto& b : session_.branches()) {
+    if (b.id == session_.active_branch_id()) {
+      text_input_buf_ = b.name;
+      break;
+    }
+  }
+  text_input_replace_on_type_ = !text_input_buf_.empty();
+  toast("Renaming active branch — type name, Enter to save, Esc to cancel");
+}
+
+void TuiApp::open_asset_rename(const dao::DataTypeRecord& rec) {
+  // Keep show_library_ open underneath so saving/cancelling returns seamlessly to Project Library
+  clear_hit_state();
+  library_confirm_delete_gid_.clear();
+  composer_focused_ = false;
+  show_text_input_ = true;
+  text_input_mode_ = TextInputMode::AssetTitle;
+  text_input_cell_id_.clear();
+  text_input_param_name_.clear();
+  text_input_asset_gid_ = rec.gid;
+  text_input_title_ = "ASSET TITLE";
+  text_input_buf_ = rec.title;
+  text_input_replace_on_type_ = !text_input_buf_.empty();
+  toast("Renaming asset [" + short_badge(rec.type) + "] — type new title, Enter to save, Esc to cancel");
+}
+
 void TuiApp::commit_text_input() {
+  const auto mode = text_input_mode_;
   const std::string cid = text_input_cell_id_;
   const std::string pname = text_input_param_name_;
-  const std::string val = text_input_buf_;
+  const std::string agid = text_input_asset_gid_;
+  const std::string val = trim_ws(text_input_buf_);
   show_text_input_ = false;
   text_input_buf_.clear();
-  if (!cid.empty() && !pname.empty()) {
-    session_.set_cell_param(cid, pname, val);
+  text_input_replace_on_type_ = false;
+  clear_hit_state();
+
+  switch (mode) {
+    case TextInputMode::CellParam:
+      if (!cid.empty() && !pname.empty()) {
+        session_.set_cell_param(cid, pname, val);
+        refresh_project_state();
+        toast(pname + " = '" + (val.empty() ? "(auto)" : val) + "'");
+      }
+      break;
+    case TextInputMode::SessionTitle:
+      if (val.empty()) {
+        toast("Name cannot be empty");
+        break;
+      }
+      session_.set_title(val);
+      refresh_project_state();
+      toast("Session renamed to '" + session_.title() + "'");
+      break;
+    case TextInputMode::BranchName:
+      if (val.empty()) {
+        toast("Name cannot be empty");
+        break;
+      }
+      if (session_.rename_branch(session_.active_branch_id(), val)) {
+        refresh_project_state();
+        toast("Branch renamed to '" + val + "'");
+      }
+      break;
+    case TextInputMode::AssetTitle:
+      if (val.empty()) {
+        toast("Name cannot be empty");
+        break;
+      }
+      if (dao_ && !agid.empty()) {
+        if (auto rec = dao_->find_record(agid)) {
+          std::string err;
+          if (dao_->update_datatype_metadata(rec->gid, val, rec->subject, rec->state,
+                                             rec->user_tags, &err)) {
+            refresh_project_state();
+            toast("Renamed asset to '" + val + "'");
+          } else {
+            toast("Rename failed: " + err);
+          }
+        }
+      }
+      break;
+  }
+}
+
+void TuiApp::open_library(const std::string& preselect_gid) {
+  refresh_project_state();
+  close_all_modals();
+  composer_focused_ = false;
+  show_library_ = true;
+  library_tab_ = 0;
+  library_query_.clear();
+  library_sel_ = 0;
+
+  if (!preselect_gid.empty()) {
+    const auto recs = filtered_library_records();
+    for (int i = 0; i < static_cast<int>(recs.size()); ++i) {
+      if (recs[static_cast<size_t>(i)].gid == preselect_gid) {
+        library_sel_ = i;
+        break;
+      }
+    }
+  }
+  toast("Project Library (" + std::to_string(project_records_.size()) +
+        " assets) — Enter/^B:Bind, ^N:New Cell, ^R:Rename, ^G:Jump, ^X:Delete");
+}
+
+std::vector<dao::DataTypeRecord> TuiApp::filtered_library_records() const {
+  auto matches_tab = [&](const dao::DataTypeRecord& r) -> bool {
+    const std::string b = short_badge(r.type);
+    switch (library_tab_) {
+      case 0: return true;  // ALL
+      case 1: return b == "REGM" || tvb::workbench::datatype_matches_filter(r.type, "DynamicalRegime");
+      case 2: return b == "CONN" || tvb::workbench::datatype_matches_filter(r.type, "Connectivity");
+      case 3: return b == "MOSA" || tvb::workbench::datatype_matches_filter(r.type, "MosaicNetwork");
+      case 4: return b == "TS" || tvb::workbench::datatype_matches_filter(r.type, "TimeSeries");
+      case 5: return b == "PSE" || tvb::workbench::datatype_matches_filter(r.type, "PseSweepGroup");
+      case 6: return b == "POST" || b == "RES" || b == "CALB" ||
+                     r.type.find("Posterior") != std::string::npos;
+      default: return true;
+    }
+  };
+
+  std::vector<dao::DataTypeRecord> tab_recs;
+  tab_recs.reserve(project_records_.size());
+  for (auto it = project_records_.rbegin(); it != project_records_.rend(); ++it) {
+    if (matches_tab(*it)) tab_recs.push_back(*it);
+  }
+  if (library_query_.empty()) return tab_recs;
+
+  std::vector<std::pair<int, dao::DataTypeRecord>> scored;
+  scored.reserve(tab_recs.size());
+  for (auto& r : tab_recs) {
+    const std::string orig = dao::ProjectDao::extract_origin_session_id(r);
+    const int s_title = fuzzy_score_str(library_query_, r.title);
+    const std::string hay = short_badge(r.type) + " " + r.type + " " + r.title + " " +
+                            r.shape_summary + " #" + orig + " " + r.gid;
+    const int s_all = fuzzy_score_str(library_query_, hay);
+    const int best = std::max(s_title >= 0 ? s_title + 60 : -1, s_all);
+    if (best >= 0) scored.emplace_back(best, std::move(r));
+  }
+  std::stable_sort(scored.begin(), scored.end(),
+                   [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::vector<dao::DataTypeRecord> out;
+  out.reserve(scored.size());
+  for (auto& kv : scored) out.push_back(std::move(kv.second));
+  return out;
+}
+
+void TuiApp::library_bind_selected() {
+  library_confirm_delete_gid_.clear();
+  const auto recs = filtered_library_records();
+  if (recs.empty()) {
+    toast("No matching asset selected");
+    return;
+  }
+  const int idx = std::clamp(library_sel_, 0, static_cast<int>(recs.size()) - 1);
+  const auto& rec = recs[static_cast<size_t>(idx)];
+
+  ensure_valid_focus();
+  const auto* cell = session_.find_cell(focused_cell_id_);
+  const auto* spec = cell ? workbench_.find_tool(cell->tool_id) : nullptr;
+  if (!cell || !spec) {
+    toast("No focused cell to bind to — use [+New ^N] to start a cell with '" + rec.title + "'");
+    return;
+  }
+
+  std::string chosen_port;
+  // 1. Prefer the currently focused matching Binding chip if one is active
+  const auto chips = chips_for_cell(*cell);
+  if (focused_chip_idx_ >= 0 && focused_chip_idx_ < static_cast<int>(chips.size())) {
+    const auto& ch = chips[static_cast<size_t>(focused_chip_idx_)];
+    if (ch.kind == ChipKind::Binding &&
+        tvb::workbench::datatype_matches_filter(rec.type, ch.datatype_filter)) {
+      chosen_port = ch.param_name;
+    }
+  }
+  // 2. Otherwise prefer the first UNBOUND matching DatatypeRef port, falling back to first matching port
+  if (chosen_port.empty()) {
+    std::string first_match;
+    for (const auto& p : spec->params) {
+      if (p.kind == tvb::workbench::ParamKind::DatatypeRef &&
+          tvb::workbench::datatype_matches_filter(rec.type, p.datatype_filter)) {
+        if (first_match.empty()) first_match = p.name;
+        auto bit = cell->input_bindings.find(p.name);
+        if (bit == cell->input_bindings.end() || bit->second.empty()) {
+          chosen_port = p.name;
+          break;
+        }
+      }
+    }
+    if (chosen_port.empty()) chosen_port = first_match;
+  }
+
+  if (!chosen_port.empty()) {
+    session_.set_cell_binding(cell->id, chosen_port, "gid:" + rec.gid);
+    show_library_ = false;
+    library_query_.clear();
+    clear_hit_state();
     refresh_project_state();
-    toast(pname + " = '" + (val.empty() ? "(auto)" : val) + "'");
+    toast("Bound " + cell->id + "." + chosen_port + " <- " + rec.title);
+    return;
+  }
+  toast(cell->tool_id + " has no port accepting [" + short_badge(rec.type) + "] — try [+New ^N]");
+}
+
+void TuiApp::library_new_cell_from_selected() {
+  library_confirm_delete_gid_.clear();
+  const auto recs = filtered_library_records();
+  if (recs.empty()) {
+    toast("No matching asset selected");
+    return;
+  }
+  const int idx = std::clamp(library_sel_, 0, static_cast<int>(recs.size()) - 1);
+  const auto& rec = recs[static_cast<size_t>(idx)];
+
+  std::string tool_id;
+  std::string port_name;
+  if (tvb::workbench::datatype_matches_filter(rec.type, "DynamicalRegime")) {
+    tool_id = "dyn.phase_plane_2d";
+    port_name = "dyn_range";
+  } else if (tvb::workbench::datatype_matches_filter(rec.type, "Connectivity")) {
+    tool_id = "mosaic.add_subnetwork";
+    port_name = "conn_gid";
+  } else if (tvb::workbench::datatype_matches_filter(rec.type, "MosaicNetwork")) {
+    tool_id = "sim.run_mosaic";
+    port_name = "mosaic_gid";
+  } else if (tvb::workbench::datatype_matches_filter(rec.type, "TimeSeries")) {
+    tool_id = "analyze.run";
+    port_name = "ts_gid";
+  } else if (rec.type.find("AmortizedPosterior") != std::string::npos) {
+    tool_id = "sbi.infer_observation";
+    port_name = "posterior_gid";
+  } else if (tvb::workbench::datatype_matches_filter(rec.type, "Surface")) {
+    tool_id = "viz.brain";
+    port_name = "surface_gid";
+  } else {
+    toast("No default new-cell workflow for [" + short_badge(rec.type) + "] — use [Bind ^B]");
+    return;
+  }
+
+  if (!workbench_.find_tool(tool_id)) {
+    toast("Tool not available: " + tool_id);
+    return;
+  }
+
+  const std::string cid = session_.add_cell(tool_id, json::object(), "", /*auto_run=*/false);
+  if (!cid.empty()) {
+    session_.set_cell_binding(cid, port_name, "gid:" + rec.gid);
+    focused_cell_id_ = cid;
+    focused_chip_idx_ = -1;
+    manual_scroll_active_ = false;
+    show_library_ = false;
+    library_query_.clear();
+    clear_hit_state();
+    refresh_project_state();
+    toast("Added " + cid + ": " + tool_id + " <- " + rec.title);
+  }
+}
+
+void TuiApp::library_rename_selected() {
+  library_confirm_delete_gid_.clear();
+  const auto recs = filtered_library_records();
+  if (recs.empty()) {
+    toast("No asset selected to rename");
+    return;
+  }
+  const int idx = std::clamp(library_sel_, 0, static_cast<int>(recs.size()) - 1);
+  open_asset_rename(recs[static_cast<size_t>(idx)]);
+}
+
+void TuiApp::library_jump_selected() {
+  library_confirm_delete_gid_.clear();
+  const auto recs = filtered_library_records();
+  if (recs.empty()) {
+    toast("No asset selected");
+    return;
+  }
+  const int idx = std::clamp(library_sel_, 0, static_cast<int>(recs.size()) - 1);
+  const auto& rec = recs[static_cast<size_t>(idx)];
+  std::string origin = dao::ProjectDao::extract_origin_session_id(rec);
+  if (origin.empty() && dao_) {
+    origin = dao_->origin_session_for_datatype(rec.gid);
+  }
+  if (origin.empty()) {
+    toast("No origin session recorded for '" + rec.title + "'");
+    return;
+  }
+  if (origin == session_.session_id()) {
+    show_library_ = false;
+    library_query_.clear();
+    clear_hit_state();
+    toast("Already in origin session #" + origin);
+    return;
+  }
+  switch_to_session(origin);
+}
+
+void TuiApp::library_delete_selected() {
+  const auto recs = filtered_library_records();
+  if (recs.empty() || !dao_) {
+    library_confirm_delete_gid_.clear();
+    toast("No asset selected to delete");
+    return;
+  }
+  const int idx = std::clamp(library_sel_, 0, static_cast<int>(recs.size()) - 1);
+  const auto rec = recs[static_cast<size_t>(idx)];
+  if (library_confirm_delete_gid_ != rec.gid) {
+    library_confirm_delete_gid_ = rec.gid;
+    toast("Press Ctrl+X or click [Confirm Del?] again to delete '" + rec.title + "'");
+    return;
+  }
+  library_confirm_delete_gid_.clear();
+  std::string err;
+  if (dao_->delete_datatype(active_project_.id, rec.gid, &err)) {
+    brain_cache_.clear();
+    refresh_project_state();
+    const int n_after = static_cast<int>(filtered_library_records().size());
+    library_sel_ = (n_after > 0) ? std::clamp(library_sel_, 0, n_after - 1) : 0;
+    toast("Deleted asset: " + rec.title);
+  } else {
+    toast("Delete failed: " + err);
   }
 }
 
 std::string TuiApp::resolve_active_model_name(const tvb::workbench::SessionCell& cell) const {
-  if (cell.payload.is_object()) {
+  const std::string param_model =
+      (cell.params.is_object() && cell.params.contains("model") && cell.params["model"].is_string())
+          ? cell.params["model"].get<std::string>()
+          : std::string();
+  const bool preset_active =
+      (cell.tool_id == "model.configure" && cell.params.is_object() &&
+       cell.params.contains("preset") && cell.params["preset"].is_string() &&
+       !cell.params["preset"].get<std::string>().empty() &&
+       cell.params["preset"].get<std::string>() != "custom");
+  const bool prefer_payload =
+      (cell.state == tvb::workbench::CellState::Clean) || param_model.empty() || preset_active;
+
+  if (prefer_payload && cell.payload.is_object()) {
     if (cell.payload.contains("model") && cell.payload["model"].is_string() &&
         !cell.payload["model"].get<std::string>().empty()) {
       return cell.payload["model"].get<std::string>();
@@ -1496,9 +2102,8 @@ std::string TuiApp::resolve_active_model_name(const tvb::workbench::SessionCell&
       }
     }
   }
-  if (cell.params.is_object() && cell.params.contains("model") && cell.params["model"].is_string() &&
-      !cell.params["model"].get<std::string>().empty()) {
-    return cell.params["model"].get<std::string>();
+  if (!param_model.empty()) {
+    return param_model;
   }
   return "MontbrioPazoRoxin";
 }
@@ -1576,16 +2181,17 @@ void TuiApp::open_model_params_editor(const std::string& cell_id) {
   toast("Model Parameters (" + mname + ") — h/l:scrub, type exact number+Enter, r:reset, Esc:done");
 }
 
-void TuiApp::commit_model_param_row(int row_idx, double new_val) {
-  if (row_idx < 0 || row_idx >= static_cast<int>(model_params_rows_.size())) return;
-  if (!std::isfinite(new_val)) return;
+bool TuiApp::commit_model_param_row(int row_idx, double new_val) {
+  if (row_idx < 0 || row_idx >= static_cast<int>(model_params_rows_.size())) return false;
+  if (!std::isfinite(new_val)) return false;
+  const auto* cell = session_.find_cell(model_params_cell_id_);
+  if (!cell) return false;
+
   auto& r = model_params_rows_[static_cast<size_t>(row_idx)];
   r.value = new_val;
   if (new_val < r.lo) r.lo = new_val;
   if (new_val > r.hi) r.hi = new_val;
 
-  const auto* cell = session_.find_cell(model_params_cell_id_);
-  if (!cell) return;
   json pobj = (cell->params.is_object() && cell->params.contains(model_params_dict_key_) &&
                cell->params[model_params_dict_key_].is_object())
                   ? cell->params[model_params_dict_key_]
@@ -1593,6 +2199,7 @@ void TuiApp::commit_model_param_row(int row_idx, double new_val) {
   pobj[r.name] = new_val;
   session_.set_cell_param(model_params_cell_id_, model_params_dict_key_, pobj);
   refresh_project_state();
+  return true;
 }
 
 void TuiApp::activate_chip(const std::string& cell_id, const CellChip& chip, int dir) {
@@ -1698,6 +2305,7 @@ void TuiApp::cycle_active_branch() {
     }
   }
   const auto& next = brs[(idx + 1u) % brs.size()];
+  dragging_slider_ = false;
   session_.switch_branch(next.id);
   ensure_valid_focus();
   toast("Switched to branch: " + next.name);
@@ -1719,6 +2327,7 @@ void TuiApp::fork_after_cell(const std::string& after_id) {
 
 void TuiApp::delete_focused_or_cell(const std::string& cell_id) {
   if (cell_id.empty()) return;
+  dragging_slider_ = false;
   if (session_.remove_cell(cell_id)) {
     ensure_valid_focus();
     toast("Deleted cell " + cell_id);
@@ -1815,10 +2424,12 @@ void TuiApp::switch_to_session(const std::string& session_id) {
   std::string err;
   if (session_.load_from_dao(session_id, &err)) {
     brain_cache_.clear();
+    sweep_params_cache_.clear();
     focused_cell_id_.clear();
     focused_chip_idx_ = -1;
     manual_scroll_active_ = false;
-    show_sessions = false;
+    library_query_.clear();
+    close_all_modals();
     refresh_project_state();
     ensure_valid_focus();
     toast("Loaded session #" + session_.session_id());
@@ -1845,6 +2456,7 @@ const HitTarget* TuiApp::find_hit_at(int x, int y, bool modal_only) const {
   for (const auto& h : hit_targets_) {
     if (!h.box || h.box->IsEmpty()) continue;
     if (modal_only && h.priority < 30) continue;
+    if (!modal_only && h.priority >= 30) continue;
     if (!modal_only && h.in_stream && !stream_viewport_box_.IsEmpty() &&
         !stream_viewport_box_.Contain(x, y)) {
       continue;
@@ -1889,39 +2501,61 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
       toast("Running " + std::to_string(n) + " stale cell(s)");
       break;
     }
-    case HitKind::OpenQueue:
-      show_queue = !show_queue;
+    case HitKind::OpenQueue: {
+      const bool was_open = show_queue;
+      close_all_modals();
+      show_queue = !was_open;
       break;
-    case HitKind::OpenSessions:
+    }
+    case HitKind::OpenSessions: {
       refresh_project_state();
-      show_sessions = !show_sessions;
+      const bool was_open = show_sessions;
+      close_all_modals();
+      show_sessions = !was_open;
       session_sel_ = 0;
       break;
-    case HitKind::OpenHelp:
-      show_help = !show_help;
+    }
+    case HitKind::OpenLibrary:
+      open_library(hit.target_id);
       break;
+    case HitKind::RenameSession:
+      open_session_rename();
+      break;
+    case HitKind::OpenHelp: {
+      const bool was_open = show_help;
+      close_all_modals();
+      show_help = !was_open;
+      break;
+    }
     case HitKind::CycleTheme:
       cycle_theme();
       break;
     case HitKind::SelectBranch:
+      dragging_slider_ = false;
       if (session_.switch_branch(hit.target_id)) {
         ensure_valid_focus();
         toast("Switched branch: " + hit.target_id);
       }
       break;
     case HitKind::SelectCell:
-      focus_cell(hit.target_id);
-      composer_focused_ = false;
+      if (session_.find_cell(hit.target_id)) {
+        focus_cell(hit.target_id);
+        composer_focused_ = false;
+      }
       break;
     case HitKind::RunCell:
-      focus_cell(hit.target_id);
-      session_.run_cell(hit.target_id, /*cascade_downstream=*/true, /*force_sync=*/false);
-      refresh_project_state();
-      toast("Running " + hit.target_id);
+      if (session_.find_cell(hit.target_id)) {
+        focus_cell(hit.target_id);
+        session_.run_cell(hit.target_id, /*cascade_downstream=*/true, /*force_sync=*/false);
+        refresh_project_state();
+        toast("Running " + hit.target_id);
+      }
       break;
     case HitKind::ForkAfterCell:
-      focus_cell(hit.target_id);
-      fork_after_cell(hit.target_id);
+      if (session_.find_cell(hit.target_id)) {
+        focus_cell(hit.target_id);
+        fork_after_cell(hit.target_id);
+      }
       break;
     case HitKind::ToggleCollapseCell:
       if (auto* c = session_.find_cell_mut(hit.target_id)) {
@@ -1949,22 +2583,40 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
       }
       break;
     case HitKind::ParamBinding: {
-      focus_cell(hit.target_id);
       if (const auto* c = session_.find_cell(hit.target_id)) {
+        focus_cell(hit.target_id);
         const auto chips = chips_for_cell(*c);
+        bool found = false;
         for (int i = 0; i < static_cast<int>(chips.size()); ++i) {
           if (chips[static_cast<size_t>(i)].param_name == hit.param_name) {
             focused_chip_idx_ = i;
             cycle_binding_chip(hit.target_id, chips[static_cast<size_t>(i)], +1);
+            found = true;
             break;
+          }
+        }
+        if (!found) {
+          if (const auto* spec = workbench_.find_tool(c->tool_id)) {
+            for (const auto& p : spec->params) {
+              if (p.name == hit.param_name &&
+                  p.kind == tvb::workbench::ParamKind::DatatypeRef) {
+                CellChip fallback;
+                fallback.kind = ChipKind::Binding;
+                fallback.param_name = p.name;
+                fallback.display_name = short_param_label(p.name);
+                fallback.datatype_filter = p.datatype_filter;
+                cycle_binding_chip(hit.target_id, fallback, +1);
+                break;
+              }
+            }
           }
         }
       }
       break;
     }
     case HitKind::ParamSlider:
-      focus_cell(hit.target_id);
       if (const auto* c = session_.find_cell(hit.target_id)) {
+        focus_cell(hit.target_id);
         const auto chips = chips_for_cell(*c);
         for (int i = 0; i < static_cast<int>(chips.size()); ++i) {
           if (chips[static_cast<size_t>(i)].param_name == hit.param_name) {
@@ -1975,8 +2627,8 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
       }
       break;
     case HitKind::ParamEnum: {
-      focus_cell(hit.target_id);
       if (const auto* c = session_.find_cell(hit.target_id)) {
+        focus_cell(hit.target_id);
         const auto chips = chips_for_cell(*c);
         for (int i = 0; i < static_cast<int>(chips.size()); ++i) {
           if (chips[static_cast<size_t>(i)].param_name == hit.param_name) {
@@ -1989,8 +2641,8 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
       break;
     }
     case HitKind::ParamBool: {
-      focus_cell(hit.target_id);
       if (const auto* c = session_.find_cell(hit.target_id)) {
+        focus_cell(hit.target_id);
         const auto chips = chips_for_cell(*c);
         for (int i = 0; i < static_cast<int>(chips.size()); ++i) {
           if (chips[static_cast<size_t>(i)].param_name == hit.param_name) {
@@ -2003,8 +2655,8 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
       break;
     }
     case HitKind::ParamPicker: {
-      focus_cell(hit.target_id);
       if (const auto* c = session_.find_cell(hit.target_id)) {
+        focus_cell(hit.target_id);
         const auto chips = chips_for_cell(*c);
         for (int i = 0; i < static_cast<int>(chips.size()); ++i) {
           if (chips[static_cast<size_t>(i)].param_name == hit.param_name) {
@@ -2012,8 +2664,8 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
             break;
           }
         }
+        open_param_picker(hit.target_id, hit.param_name);
       }
-      open_param_picker(hit.target_id, hit.param_name);
       break;
     }
     case HitKind::ParamPickerPick: {
@@ -2024,9 +2676,11 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
       break;
     }
     case HitKind::FilePicker:
-      focus_cell(hit.target_id);
-      focused_chip_idx_ = hit.index;
-      open_file_picker(hit.target_id);
+      if (session_.find_cell(hit.target_id)) {
+        focus_cell(hit.target_id);
+        focused_chip_idx_ = hit.index;
+        open_file_picker(hit.target_id);
+      }
       break;
     case HitKind::FilePickerPick: {
       const auto filtered = filtered_file_picker_entries();
@@ -2036,9 +2690,11 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
       break;
     }
     case HitKind::NodePicker:
-      focus_cell(hit.target_id);
-      focused_chip_idx_ = hit.index;
-      open_node_picker(hit.target_id);
+      if (session_.find_cell(hit.target_id)) {
+        focus_cell(hit.target_id);
+        focused_chip_idx_ = hit.index;
+        open_node_picker(hit.target_id);
+      }
       break;
     case HitKind::NodePickerToggle:
       if (hit.index >= 0 && hit.index < static_cast<int>(node_picker_regions_.size())) {
@@ -2050,14 +2706,18 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
       apply_node_picker_preset(hit.index);
       break;
     case HitKind::TextInput:
-      focus_cell(hit.target_id);
-      focused_chip_idx_ = hit.index;
-      open_text_input(hit.target_id, hit.param_name, short_param_label(hit.param_name));
+      if (session_.find_cell(hit.target_id)) {
+        focus_cell(hit.target_id);
+        focused_chip_idx_ = hit.index;
+        open_text_input(hit.target_id, hit.param_name, short_param_label(hit.param_name));
+      }
       break;
     case HitKind::ModelParams:
-      focus_cell(hit.target_id);
-      focused_chip_idx_ = hit.index;
-      open_model_params_editor(hit.target_id);
+      if (session_.find_cell(hit.target_id)) {
+        focus_cell(hit.target_id);
+        focused_chip_idx_ = hit.index;
+        open_model_params_editor(hit.target_id);
+      }
       break;
     case HitKind::ModelParamRow:
       if (hit.index >= 0 && hit.index < static_cast<int>(model_params_rows_.size())) {
@@ -2092,15 +2752,33 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
     case HitKind::SessionPick:
       switch_to_session(hit.target_id);
       break;
+    case HitKind::LibraryTab:
+      library_tab_ = std::clamp(hit.index, 0, 6);
+      library_sel_ = 0;
+      library_confirm_delete_gid_.clear();
+      break;
+    case HitKind::LibraryRow:
+      library_sel_ = std::max(0, hit.index);
+      library_confirm_delete_gid_.clear();
+      break;
+    case HitKind::LibraryAction:
+      switch (hit.index) {
+        case 0: library_bind_selected(); break;
+        case 1: library_new_cell_from_selected(); break;
+        case 2: library_rename_selected(); break;
+        case 3: library_jump_selected(); break;
+        case 4: library_delete_selected(); break;
+        default: break;
+      }
+      break;
   }
 }
 
 bool TuiApp::handle_mouse_event(const ftxui::Event& ev, std::function<void()> on_quit) {
   ftxui::Event ev_copy = ev;
   auto m = ev_copy.mouse();
-  const bool modal_open = show_quit_confirm || show_queue || show_help || show_sessions ||
-                          show_param_picker_ || show_file_picker_ || show_node_picker_ ||
-                          show_text_input_ || show_model_params_;
+  const ActiveModal am = active_modal();
+  const bool modal_open = (am != ActiveModal::None);
 
   if (m.motion == Mouse::Released) {
     if (dragging_slider_) {
@@ -2119,7 +2797,47 @@ bool TuiApp::handle_mouse_event(const ftxui::Event& ev, std::function<void()> on
   }
 
   if (m.button == Mouse::WheelUp || m.button == Mouse::WheelDown) {
-    if (modal_open) return true;
+    if (modal_open) {
+      const int step = (m.button == Mouse::WheelUp) ? -1 : +1;
+      auto step_sel = [&](int& sel, int n) {
+        if (n <= 0) {
+          sel = 0;
+          return;
+        }
+        sel = std::clamp(std::clamp(sel, 0, n - 1) + step, 0, n - 1);
+      };
+      switch (am) {
+        case ActiveModal::Queue:
+          step_sel(queue_sel_, static_cast<int>(jobs_.queue_snapshot().queued.size()));
+          break;
+        case ActiveModal::Sessions:
+          step_sel(session_sel_, static_cast<int>(saved_sessions_.size()));
+          break;
+        case ActiveModal::ParamPicker:
+          step_sel(param_picker_sel_, static_cast<int>(filtered_param_picker_entries().size()));
+          break;
+        case ActiveModal::FilePicker:
+          step_sel(file_picker_sel_, static_cast<int>(filtered_file_picker_entries().size()));
+          break;
+        case ActiveModal::NodePicker:
+          step_sel(node_picker_sel_, static_cast<int>(filtered_node_picker_indices().size()));
+          break;
+        case ActiveModal::Library:
+          step_sel(library_sel_, static_cast<int>(filtered_library_records().size()));
+          library_confirm_delete_gid_.clear();
+          break;
+        case ActiveModal::ModelParams:
+          step_sel(model_params_sel_, static_cast<int>(model_params_rows_.size()));
+          model_params_num_buf_.clear();
+          break;
+        case ActiveModal::QuitConfirm:
+        case ActiveModal::TextInput:
+        case ActiveModal::Help:
+        case ActiveModal::None:
+          break;
+      }
+      return true;
+    }
     const int dir = (m.button == Mouse::WheelUp) ? +1 : -1;
     if (const HitTarget* hit = find_hit_at(m.x, m.y, false)) {
       if (hit->kind == HitKind::ParamSlider) {
@@ -2171,361 +2889,497 @@ bool TuiApp::handle_event(const ftxui::Event& ev, std::function<void()> on_quit)
     return handle_mouse_event(ev, std::move(on_quit));
   }
 
-  // 1. Modal isolation (Priority: QuitConfirm > Queue > Help > Sessions)
-  if (show_quit_confirm) {
-    if (ev == Event::Character('y') || ev == Event::Character('Y') || ev == Event::Return) {
-      jobs_.cancel_all();
-      save_session(nullptr);
-      show_quit_confirm = false;
-      if (on_quit) on_quit();
-      return true;
-    }
-    if (ev == Event::Character('n') || ev == Event::Character('N') || ev == Event::Escape) {
-      show_quit_confirm = false;
-      toast("Quit cancelled — jobs still running");
-      return true;
-    }
-    return true;
-  }
-
-  if (show_queue) {
-    const auto q = jobs_.queue_snapshot();
-    const int qn = static_cast<int>(q.queued.size());
-    if (ev == Event::Character('Q') || ev == Event::F9 || ev == Event::Escape) {
-      show_queue = false;
-      return true;
-    }
-    if ((ev == Event::Character('j') || ev == Event::ArrowDown) && qn > 0) {
-      queue_sel_ = std::min(qn - 1, queue_sel_ + 1);
-      return true;
-    }
-    if ((ev == Event::Character('k') || ev == Event::ArrowUp) && qn > 0) {
-      queue_sel_ = std::max(0, queue_sel_ - 1);
-      return true;
-    }
-    if (ev == Event::Character('[') && qn > 1) {
-      const int idx = std::clamp(queue_sel_, 0, qn - 1);
-      if (jobs_.move_queued_job(q.queued[static_cast<size_t>(idx)].id, -1)) {
-        queue_sel_ = std::max(0, idx - 1);
-      }
-      return true;
-    }
-    if (ev == Event::Character(']') && qn > 1) {
-      const int idx = std::clamp(queue_sel_, 0, qn - 1);
-      if (jobs_.move_queued_job(q.queued[static_cast<size_t>(idx)].id, +1)) {
-        queue_sel_ = std::min(qn - 1, idx + 1);
-      }
-      return true;
-    }
-    if (ev == Event::Character('x')) {
-      if (qn > 0) {
-        const int idx = std::clamp(queue_sel_, 0, qn - 1);
-        jobs_.cancel_queued_job(q.queued[static_cast<size_t>(idx)].id);
-      } else if (q.has_active) {
-        jobs_.request_cancel();
-      }
-      return true;
-    }
-    if (ev == Event::Character('C')) {
-      jobs_.clear_queued();
-      return true;
-    }
-    if (ev == Event::Character('X')) {
-      jobs_.cancel_all();
-      return true;
-    }
-    if (ev == Event::Character('H')) {
-      jobs_.clear_history();
-      return true;
-    }
-    return true;
-  }
-
-  if (show_help) {
-    if (ev == Event::Character('?') || ev == Event::Escape || ev == Event::Character('q')) {
-      show_help = false;
-    }
-    return true;
-  }
-
-  if (show_sessions) {
-    const int sn = static_cast<int>(saved_sessions_.size());
-    if (ev == Event::Escape || ev == Event::Character('S')) {
-      show_sessions = false;
-      return true;
-    }
-    if ((ev == Event::Character('j') || ev == Event::ArrowDown) && sn > 0) {
-      session_sel_ = std::min(sn - 1, session_sel_ + 1);
-      return true;
-    }
-    if ((ev == Event::Character('k') || ev == Event::ArrowUp) && sn > 0) {
-      session_sel_ = std::max(0, session_sel_ - 1);
-      return true;
-    }
-    if (ev == Event::Return && sn > 0) {
-      const int idx = std::clamp(session_sel_, 0, sn - 1);
-      switch_to_session(saved_sessions_[static_cast<size_t>(idx)].id);
-      return true;
-    }
-    return true;
-  }
-
-  if (show_param_picker_) {
-    const auto filtered = filtered_param_picker_entries();
-    const int n_vis = std::min<int>(12, static_cast<int>(filtered.size()));
-    if (ev == Event::Escape) {
-      show_param_picker_ = false;
-      param_picker_query_.clear();
-      return true;
-    }
-    if (ev == Event::ArrowUp && n_vis > 0) {
-      param_picker_sel_ = (param_picker_sel_ - 1 + n_vis) % n_vis;
-      return true;
-    }
-    if ((ev == Event::ArrowDown || ev == Event::Tab) && n_vis > 0) {
-      param_picker_sel_ = (param_picker_sel_ + 1) % n_vis;
-      return true;
-    }
-    if (ev == Event::Backspace) {
-      if (!param_picker_query_.empty()) param_picker_query_.pop_back();
-      param_picker_sel_ = 0;
-      return true;
-    }
-    if (ev == Event::Return) {
-      if (n_vis > 0) {
-        const int pick = std::clamp(param_picker_sel_, 0, n_vis - 1);
-        apply_param_picker_selection(filtered[static_cast<size_t>(pick)]);
-      } else {
-        show_param_picker_ = false;
-      }
-      return true;
-    }
-    if (ev.is_character()) {
-      const std::string& ch = ev.character();
-      if (ch.size() == 1u && static_cast<unsigned char>(ch[0]) >= 32u) {
-        param_picker_query_ += ch;
-        param_picker_sel_ = 0;
+  // 1. Unified modal isolation matching build_ui() / render_bottom_bar() precedence
+  switch (active_modal()) {
+    case ActiveModal::QuitConfirm: {
+      if (ev == Event::Character('y') || ev == Event::Character('Y') || ev == Event::Return) {
+        jobs_.cancel_all();
+        save_session(nullptr);
+        show_quit_confirm = false;
+        clear_hit_state();
+        if (on_quit) on_quit();
         return true;
       }
+      if (ev == Event::Character('n') || ev == Event::Character('N') || ev == Event::Escape) {
+        show_quit_confirm = false;
+        clear_hit_state();
+        toast("Quit cancelled — jobs still running");
+        return true;
+      }
+      return true;
     }
-    return true;
-  }
 
-  if (show_file_picker_) {
-    const auto filtered = filtered_file_picker_entries();
-    const int n_all = static_cast<int>(filtered.size());
-    if (ev == Event::Escape) {
-      show_file_picker_ = false;
-      file_picker_query_.clear();
-      return true;
-    }
-    if (ev == Event::ArrowUp && n_all > 0) {
-      file_picker_sel_ = (file_picker_sel_ - 1 + n_all) % n_all;
-      return true;
-    }
-    if ((ev == Event::ArrowDown || ev == Event::Tab) && n_all > 0) {
-      file_picker_sel_ = (file_picker_sel_ + 1) % n_all;
-      return true;
-    }
-    if (ev == Event::Backspace) {
-      if (!file_picker_query_.empty()) {
-        file_picker_query_.pop_back();
-        file_picker_sel_ = 0;
-      } else {
-        fs::path cur(file_picker_dir_);
-        if (cur.has_parent_path() && cur.parent_path() != cur) {
-          file_picker_dir_ = cur.parent_path().string();
-          refresh_file_picker_entries();
-        }
-      }
-      return true;
-    }
-    if (ev == Event::Return) {
-      // If user typed an explicit path (starts with /, ~, ./, ../) or an exact file in cwd, submit it directly
-      if (!file_picker_query_.empty()) {
-        std::string expanded = file_picker_query_;
-        if (expanded.size() >= 2 && expanded[0] == '~' && (expanded[1] == '/' || expanded[1] == '\\')) {
-          if (const char* home = std::getenv("HOME")) expanded = std::string(home) + expanded.substr(1);
-        }
-        std::error_code ec;
-        if (expanded[0] == '/' || expanded.rfind("./", 0) == 0 || expanded.rfind("../", 0) == 0 ||
-            fs::exists(expanded, ec) || fs::exists(fs::path(file_picker_dir_) / expanded, ec)) {
-          submit_file_picker_path(file_picker_query_);
-          return true;
-        }
-      }
-      if (n_all > 0) {
-        const int pick = std::clamp(file_picker_sel_, 0, n_all - 1);
-        activate_file_picker_entry(filtered[static_cast<size_t>(pick)]);
-      } else if (!file_picker_query_.empty()) {
-        submit_file_picker_path(file_picker_query_);
-      }
-      return true;
-    }
-    if (ev.is_character()) {
-      const std::string& ch = ev.character();
-      if (ch.size() == 1u && static_cast<unsigned char>(ch[0]) >= 32u) {
-        file_picker_query_ += ch;
-        file_picker_sel_ = 0;
-        return true;
-      }
-    }
-    return true;
-  }
-
-  if (show_node_picker_) {
-    const auto vis = filtered_node_picker_indices();
-    const int n_vis = static_cast<int>(vis.size());
-    if (ev == Event::Escape) {
-      show_node_picker_ = false;
-      node_picker_query_.clear();
-      return true;
-    }
-    if (ev == Event::ArrowUp && n_vis > 0) {
-      node_picker_sel_ = (node_picker_sel_ - 1 + n_vis) % n_vis;
-      return true;
-    }
-    if ((ev == Event::ArrowDown || ev == Event::Tab) && n_vis > 0) {
-      node_picker_sel_ = (node_picker_sel_ + 1) % n_vis;
-      return true;
-    }
-    if (ev == Event::Character(' ')) {
-      if (n_vis > 0) {
-        const int idx = vis[static_cast<size_t>(std::clamp(node_picker_sel_, 0, n_vis - 1))];
-        node_picker_regions_[static_cast<size_t>(idx)].selected =
-            !node_picker_regions_[static_cast<size_t>(idx)].selected;
-      }
-      return true;
-    }
-    if (ev == Event::Return) {
-      apply_node_picker_selection();
-      return true;
-    }
-    if (ev == Event::Backspace) {
-      if (!node_picker_query_.empty()) node_picker_query_.pop_back();
-      node_picker_sel_ = 0;
-      return true;
-    }
-    // Ctrl shortcuts for fast keyboard presets without colliding with region label search
-    if (ev == Event::Character('\x01')) { apply_node_picker_preset(7); return true; }  // Ctrl+A: +Shown
-    if (ev == Event::Character('\x0E')) { apply_node_picker_preset(1); return true; }  // Ctrl+N: None
-    if (ev == Event::Character('\x15')) { apply_node_picker_preset(2); return true; }  // Ctrl+U: Free/Unassigned
-    if (ev == Event::Character('\x0C')) { apply_node_picker_preset(3); return true; }  // Ctrl+L: Left hemi
-    if (ev == Event::Character('\x12')) { apply_node_picker_preset(4); return true; }  // Ctrl+R: Right hemi
-    if (ev == Event::Character('\x0B')) { apply_node_picker_preset(5); return true; }  // Ctrl+K: Cortical
-    if (ev == Event::Character('\x13')) { apply_node_picker_preset(6); return true; }  // Ctrl+S: Subcortical
-    if (ev.is_character()) {
-      const std::string& ch = ev.character();
-      if (ch.size() == 1u && static_cast<unsigned char>(ch[0]) >= 32u) {
-        node_picker_query_ += ch;
-        node_picker_sel_ = 0;
-        return true;
-      }
-    }
-    return true;
-  }
-
-  if (show_text_input_) {
-    if (ev == Event::Escape) {
-      show_text_input_ = false;
-      text_input_buf_.clear();
-      return true;
-    }
-    if (ev == Event::Return) {
-      commit_text_input();
-      return true;
-    }
-    if (ev == Event::Backspace) {
-      if (!text_input_buf_.empty()) text_input_buf_.pop_back();
-      return true;
-    }
-    if (ev == Event::Character('\x15')) {  // Ctrl+U clear
-      text_input_buf_.clear();
-      return true;
-    }
-    if (ev.is_character()) {
-      const std::string& ch = ev.character();
-      if (ch.size() == 1u && static_cast<unsigned char>(ch[0]) >= 32u && text_input_buf_.size() < 48u) {
-        text_input_buf_ += ch;
-        return true;
-      }
-    }
-    return true;
-  }
-
-  if (show_model_params_) {
-    const int n_rows = static_cast<int>(model_params_rows_.size());
-    if (ev == Event::Escape) {
-      show_model_params_ = false;
-      model_params_num_buf_.clear();
-      return true;
-    }
-    if ((ev == Event::ArrowUp || ev == Event::Character('k')) && n_rows > 0) {
-      model_params_sel_ = (model_params_sel_ - 1 + n_rows) % n_rows;
-      model_params_num_buf_.clear();
-      return true;
-    }
-    if ((ev == Event::ArrowDown || ev == Event::Character('j') || ev == Event::Tab) && n_rows > 0) {
-      model_params_sel_ = (model_params_sel_ + 1) % n_rows;
-      model_params_num_buf_.clear();
-      return true;
-    }
-    if (n_rows > 0) {
-      const int idx = std::clamp(model_params_sel_, 0, n_rows - 1);
-      auto& r = model_params_rows_[static_cast<size_t>(idx)];
-      const double span = std::max(1e-6, r.hi - r.lo);
-      const double step = span * 0.05;
-      const double prec = (span <= 2.0) ? 1000.0 : (span <= 50.0 ? 100.0 : 10.0);
-      if (ev == Event::ArrowLeft || ev == Event::Character('h')) {
-        model_params_num_buf_.clear();
-        const double nv = std::round((r.value - step) * prec) / prec;
-        commit_model_param_row(idx, nv);
-        return true;
-      }
-      if (ev == Event::ArrowRight || ev == Event::Character('l') ||
-          ev == Event::Character('+') || ev == Event::Character('=')) {
-        model_params_num_buf_.clear();
-        const double nv = std::round((r.value + step) * prec) / prec;
-        commit_model_param_row(idx, nv);
-        return true;
-      }
-      if (ev == Event::Character('r')) {
-        model_params_num_buf_.clear();
-        commit_model_param_row(idx, r.default_val);
-        toast("Reset " + r.name + " = " + format_compact_num(r.default_val, false));
-        return true;
-      }
-      if (ev == Event::Backspace) {
-        if (!model_params_num_buf_.empty()) model_params_num_buf_.pop_back();
+    case ActiveModal::TextInput: {
+      if (ev == Event::Escape) {
+        show_text_input_ = false;
+        text_input_buf_.clear();
+        text_input_replace_on_type_ = false;
+        clear_hit_state();
         return true;
       }
       if (ev == Event::Return) {
-        if (!model_params_num_buf_.empty()) {
-          try {
-            const double parsed = std::stod(model_params_num_buf_);
-            commit_model_param_row(idx, parsed);
-            toast(r.name + " = " + format_compact_num(parsed, false));
-          } catch (...) {
-            toast("Invalid number: " + model_params_num_buf_);
-          }
-          model_params_num_buf_.clear();
-        } else {
-          show_model_params_ = false;
-        }
+        commit_text_input();
+        return true;
+      }
+      if (ev == Event::ArrowLeft || ev == Event::ArrowRight ||
+          ev == Event::End || ev == Event::Home) {
+        text_input_replace_on_type_ = false;
+        return true;
+      }
+      if (ev == Event::Backspace) {
+        text_input_replace_on_type_ = false;
+        utf8_pop_back(text_input_buf_);
+        return true;
+      }
+      if (ev == Event::CtrlU) {
+        text_input_buf_.clear();
+        text_input_replace_on_type_ = false;
         return true;
       }
       if (ev.is_character()) {
         const std::string& ch = ev.character();
-        if (ch.size() == 1u) {
-          const char c = ch[0];
-          if ((c >= '0' && c <= '9') || c == '.' || c == '-' || c == 'e' || c == 'E') {
-            model_params_num_buf_ += c;
-            return true;
+        std::string probe;
+        if (append_printable_utf8(probe, ch, 1)) {
+          if (text_input_replace_on_type_) {
+            text_input_buf_.clear();
+            text_input_replace_on_type_ = false;
+          }
+          append_printable_utf8(text_input_buf_, ch, 48);
+          return true;
+        }
+      }
+      return true;
+    }
+
+    case ActiveModal::ModelParams: {
+      const int n_rows = static_cast<int>(model_params_rows_.size());
+      if (ev == Event::Escape) {
+        show_model_params_ = false;
+        model_params_num_buf_.clear();
+        clear_hit_state();
+        return true;
+      }
+      if ((ev == Event::ArrowUp || ev == Event::Character('k')) && n_rows > 0) {
+        const int cur_sel = std::clamp(model_params_sel_, 0, n_rows - 1);
+        model_params_sel_ = (cur_sel - 1 + n_rows) % n_rows;
+        model_params_num_buf_.clear();
+        return true;
+      }
+      if ((ev == Event::ArrowDown || ev == Event::Character('j') || ev == Event::Tab) && n_rows > 0) {
+        const int cur_sel = std::clamp(model_params_sel_, 0, n_rows - 1);
+        model_params_sel_ = (cur_sel + 1) % n_rows;
+        model_params_num_buf_.clear();
+        return true;
+      }
+      if (n_rows > 0) {
+        const int idx = std::clamp(model_params_sel_, 0, n_rows - 1);
+        auto& r = model_params_rows_[static_cast<size_t>(idx)];
+        const double raw_span = r.hi - r.lo;
+        const double span = (std::isfinite(raw_span) && raw_span > 0.0) ? std::max(1e-6, raw_span) : 1.0;
+        const double step = span * 0.05;
+        const double prec = (span <= 2.0) ? 1000.0 : (span <= 50.0 ? 100.0 : 10.0);
+        const bool expect_exp_sign = !model_params_num_buf_.empty() &&
+                                     (model_params_num_buf_.back() == 'e' ||
+                                      model_params_num_buf_.back() == 'E');
+
+        if (ev == Event::Character('+') && expect_exp_sign) {
+          if (model_params_num_buf_.size() < 24u) {
+            model_params_num_buf_ += '+';
+          }
+          return true;
+        }
+        if (ev == Event::ArrowLeft || ev == Event::Character('h')) {
+          model_params_num_buf_.clear();
+          const double nv = std::round((r.value - step) * prec) / prec;
+          if (std::isfinite(nv)) commit_model_param_row(idx, nv);
+          return true;
+        }
+        if (ev == Event::ArrowRight || ev == Event::Character('l') ||
+            ev == Event::Character('+') || ev == Event::Character('=')) {
+          model_params_num_buf_.clear();
+          const double nv = std::round((r.value + step) * prec) / prec;
+          if (std::isfinite(nv)) commit_model_param_row(idx, nv);
+          return true;
+        }
+        if (ev == Event::Character('r')) {
+          model_params_num_buf_.clear();
+          if (commit_model_param_row(idx, r.default_val)) {
+            toast("Reset " + r.name + " = " + format_compact_num(r.default_val, false));
+          }
+          return true;
+        }
+        if (ev == Event::Backspace) {
+          if (!model_params_num_buf_.empty()) model_params_num_buf_.pop_back();
+          return true;
+        }
+        if (ev == Event::Return) {
+          if (!model_params_num_buf_.empty()) {
+            bool ok = false;
+            double parsed = 0.0;
+            try {
+              size_t pos = 0;
+              parsed = std::stod(model_params_num_buf_, &pos);
+              ok = (pos == model_params_num_buf_.size() && std::isfinite(parsed));
+            } catch (...) {
+              ok = false;
+            }
+            if (ok && commit_model_param_row(idx, parsed)) {
+              toast(r.name + " = " + format_compact_num(parsed, false));
+            } else {
+              toast("Invalid number: " + model_params_num_buf_);
+            }
+            model_params_num_buf_.clear();
+          } else {
+            show_model_params_ = false;
+            clear_hit_state();
+          }
+          return true;
+        }
+        if (ev.is_character()) {
+          const std::string& ch = ev.character();
+          if (ch.size() == 1u && model_params_num_buf_.size() < 24u) {
+            const char c = ch[0];
+            if ((c >= '0' && c <= '9') || c == '.' || c == '-' || c == 'e' || c == 'E' ||
+                (c == '+' && expect_exp_sign)) {
+              model_params_num_buf_ += c;
+              return true;
+            }
           }
         }
       }
+      return true;
     }
-    return true;
+
+    case ActiveModal::FilePicker: {
+      const auto filtered = filtered_file_picker_entries();
+      const int n_all = static_cast<int>(filtered.size());
+      if (ev == Event::Escape) {
+        show_file_picker_ = false;
+        file_picker_query_.clear();
+        clear_hit_state();
+        return true;
+      }
+      if (ev == Event::ArrowUp && n_all > 0) {
+        const int cur_sel = std::clamp(file_picker_sel_, 0, n_all - 1);
+        file_picker_sel_ = (cur_sel - 1 + n_all) % n_all;
+        return true;
+      }
+      if ((ev == Event::ArrowDown || ev == Event::Tab) && n_all > 0) {
+        const int cur_sel = std::clamp(file_picker_sel_, 0, n_all - 1);
+        file_picker_sel_ = (cur_sel + 1) % n_all;
+        return true;
+      }
+      if (ev == Event::Backspace) {
+        if (!file_picker_query_.empty()) {
+          utf8_pop_back(file_picker_query_);
+          file_picker_sel_ = 0;
+        } else {
+          fs::path cur = normalize_dir_path(fs::path(file_picker_dir_));
+          if (cur.has_parent_path() && cur.parent_path() != cur) {
+            file_picker_dir_ = normalize_dir_path(cur.parent_path()).string();
+            refresh_file_picker_entries();
+          }
+        }
+        return true;
+      }
+      if (ev == Event::Return) {
+        if (!file_picker_query_.empty()) {
+          const std::string q = trim_ws(file_picker_query_);
+          const std::string expanded = expand_tilde(q);
+          const bool is_explicit_path =
+              q == "~" || q.rfind("~/", 0) == 0 || q.rfind("~\\", 0) == 0 ||
+              (!q.empty() && q[0] == '/') || q.rfind("./", 0) == 0 ||
+              q.rfind("../", 0) == 0 || q.find('/') != std::string::npos;
+          std::error_code ec;
+          const bool exists_in_picker_dir =
+              !is_explicit_path && !expanded.empty() &&
+              fs::exists(fs::path(file_picker_dir_) / expanded, ec) && !ec;
+          if (is_explicit_path || exists_in_picker_dir) {
+            submit_file_picker_path(q);
+            return true;
+          }
+        }
+        if (n_all > 0) {
+          const int pick = std::clamp(file_picker_sel_, 0, n_all - 1);
+          activate_file_picker_entry(filtered[static_cast<size_t>(pick)]);
+        } else if (!file_picker_query_.empty()) {
+          toast("Path not found: " + file_picker_query_);
+        }
+        return true;
+      }
+      if (ev.is_character()) {
+        if (append_printable_utf8(file_picker_query_, ev.character(), 256)) {
+          file_picker_sel_ = 0;
+          return true;
+        }
+      }
+      return true;
+    }
+
+    case ActiveModal::NodePicker: {
+      const auto vis = filtered_node_picker_indices();
+      const int n_vis = static_cast<int>(vis.size());
+      if (ev == Event::Escape) {
+        show_node_picker_ = false;
+        node_picker_query_.clear();
+        clear_hit_state();
+        return true;
+      }
+      if (ev == Event::ArrowUp && n_vis > 0) {
+        const int cur_sel = std::clamp(node_picker_sel_, 0, n_vis - 1);
+        node_picker_sel_ = (cur_sel - 1 + n_vis) % n_vis;
+        return true;
+      }
+      if ((ev == Event::ArrowDown || ev == Event::Tab) && n_vis > 0) {
+        const int cur_sel = std::clamp(node_picker_sel_, 0, n_vis - 1);
+        node_picker_sel_ = (cur_sel + 1) % n_vis;
+        return true;
+      }
+      if (ev == Event::Character(' ')) {
+        if (n_vis > 0) {
+          const int idx = vis[static_cast<size_t>(std::clamp(node_picker_sel_, 0, n_vis - 1))];
+          node_picker_regions_[static_cast<size_t>(idx)].selected =
+              !node_picker_regions_[static_cast<size_t>(idx)].selected;
+        }
+        return true;
+      }
+      if (ev == Event::Return) {
+        apply_node_picker_selection();
+        return true;
+      }
+      if (ev == Event::Backspace) {
+        utf8_pop_back(node_picker_query_);
+        node_picker_sel_ = 0;
+        return true;
+      }
+      // Ctrl shortcuts for fast keyboard presets without colliding with region label search
+      if (ev == Event::CtrlA) { apply_node_picker_preset(7); return true; }  // Ctrl+A: +Shown
+      if (ev == Event::CtrlN) { apply_node_picker_preset(1); return true; }  // Ctrl+N: None
+      if (ev == Event::CtrlU) { apply_node_picker_preset(2); return true; }  // Ctrl+U: Free/Unassigned
+      if (ev == Event::CtrlL) { apply_node_picker_preset(3); return true; }  // Ctrl+L: Left hemi
+      if (ev == Event::CtrlR) { apply_node_picker_preset(4); return true; }  // Ctrl+R: Right hemi
+      if (ev == Event::CtrlK) { apply_node_picker_preset(5); return true; }  // Ctrl+K: Cortical
+      if (ev == Event::CtrlS) { apply_node_picker_preset(6); return true; }  // Ctrl+S: Subcortical
+      if (ev.is_character()) {
+        if (append_printable_utf8(node_picker_query_, ev.character(), 64)) {
+          node_picker_sel_ = 0;
+          return true;
+        }
+      }
+      return true;
+    }
+
+    case ActiveModal::ParamPicker: {
+      const auto filtered = filtered_param_picker_entries();
+      const int n_all = static_cast<int>(filtered.size());
+      if (ev == Event::Escape) {
+        show_param_picker_ = false;
+        param_picker_query_.clear();
+        clear_hit_state();
+        return true;
+      }
+      if (ev == Event::ArrowUp && n_all > 0) {
+        const int cur_sel = std::clamp(param_picker_sel_, 0, n_all - 1);
+        param_picker_sel_ = (cur_sel - 1 + n_all) % n_all;
+        return true;
+      }
+      if ((ev == Event::ArrowDown || ev == Event::Tab) && n_all > 0) {
+        const int cur_sel = std::clamp(param_picker_sel_, 0, n_all - 1);
+        param_picker_sel_ = (cur_sel + 1) % n_all;
+        return true;
+      }
+      if (ev == Event::Backspace) {
+        utf8_pop_back(param_picker_query_);
+        param_picker_sel_ = 0;
+        return true;
+      }
+      if (ev == Event::Return) {
+        if (n_all > 0) {
+          const int pick = std::clamp(param_picker_sel_, 0, n_all - 1);
+          apply_param_picker_selection(filtered[static_cast<size_t>(pick)]);
+        } else {
+          show_param_picker_ = false;
+          param_picker_query_.clear();
+          clear_hit_state();
+        }
+        return true;
+      }
+      if (ev.is_character()) {
+        if (append_printable_utf8(param_picker_query_, ev.character(), 64)) {
+          param_picker_sel_ = 0;
+          return true;
+        }
+      }
+      return true;
+    }
+
+    case ActiveModal::Library: {
+      const auto recs = filtered_library_records();
+      const int n_all = static_cast<int>(recs.size());
+      if (ev == Event::Escape) {
+        show_library_ = false;
+        library_query_.clear();
+        library_confirm_delete_gid_.clear();
+        clear_hit_state();
+        return true;
+      }
+      if (ev == Event::ArrowUp && n_all > 0) {
+        const int cur_sel = std::clamp(library_sel_, 0, n_all - 1);
+        library_sel_ = (cur_sel - 1 + n_all) % n_all;
+        library_confirm_delete_gid_.clear();
+        return true;
+      }
+      if (ev == Event::ArrowDown && n_all > 0) {
+        const int cur_sel = std::clamp(library_sel_, 0, n_all - 1);
+        library_sel_ = (cur_sel + 1) % n_all;
+        library_confirm_delete_gid_.clear();
+        return true;
+      }
+      if (ev == Event::Tab || ev == Event::ArrowRight) {
+        library_tab_ = (library_tab_ + 1) % 7;
+        library_sel_ = 0;
+        library_confirm_delete_gid_.clear();
+        return true;
+      }
+      if (ev == Event::TabReverse || ev == Event::ArrowLeft) {
+        library_tab_ = (library_tab_ + 6) % 7;
+        library_sel_ = 0;
+        library_confirm_delete_gid_.clear();
+        return true;
+      }
+      if (ev == Event::Backspace) {
+        utf8_pop_back(library_query_);
+        library_sel_ = 0;
+        library_confirm_delete_gid_.clear();
+        return true;
+      }
+      if (ev == Event::CtrlU) {
+        library_query_.clear();
+        library_sel_ = 0;
+        library_confirm_delete_gid_.clear();
+        return true;
+      }
+      if (ev == Event::CtrlB || ev == Event::Return) {
+        library_bind_selected();
+        return true;
+      }
+      if (ev == Event::CtrlN) {
+        library_new_cell_from_selected();
+        return true;
+      }
+      if (ev == Event::CtrlR) {
+        library_rename_selected();
+        return true;
+      }
+      if (ev == Event::CtrlG || ev == Event::AltJ) {
+        library_jump_selected();
+        return true;
+      }
+      if (ev == Event::CtrlX) {
+        library_delete_selected();
+        return true;
+      }
+      if (ev.is_character()) {
+        if (append_printable_utf8(library_query_, ev.character(), 64)) {
+          library_sel_ = 0;
+          library_confirm_delete_gid_.clear();
+          return true;
+        }
+      }
+      return true;
+    }
+
+    case ActiveModal::Queue: {
+      const auto q = jobs_.queue_snapshot();
+      const int qn = static_cast<int>(q.queued.size());
+      if (ev == Event::Character('Q') || ev == Event::F9 || ev == Event::Escape) {
+        show_queue = false;
+        clear_hit_state();
+        return true;
+      }
+      if ((ev == Event::Character('j') || ev == Event::ArrowDown) && qn > 0) {
+        const int cur_sel = std::clamp(queue_sel_, 0, qn - 1);
+        queue_sel_ = std::min(qn - 1, cur_sel + 1);
+        return true;
+      }
+      if ((ev == Event::Character('k') || ev == Event::ArrowUp) && qn > 0) {
+        const int cur_sel = std::clamp(queue_sel_, 0, qn - 1);
+        queue_sel_ = std::max(0, cur_sel - 1);
+        return true;
+      }
+      if (ev == Event::Character('[') && qn > 1) {
+        const int idx = std::clamp(queue_sel_, 0, qn - 1);
+        if (jobs_.move_queued_job(q.queued[static_cast<size_t>(idx)].id, -1)) {
+          queue_sel_ = std::max(0, idx - 1);
+        }
+        return true;
+      }
+      if (ev == Event::Character(']') && qn > 1) {
+        const int idx = std::clamp(queue_sel_, 0, qn - 1);
+        if (jobs_.move_queued_job(q.queued[static_cast<size_t>(idx)].id, +1)) {
+          queue_sel_ = std::min(qn - 1, idx + 1);
+        }
+        return true;
+      }
+      if (ev == Event::Character('x')) {
+        if (qn > 0) {
+          const int idx = std::clamp(queue_sel_, 0, qn - 1);
+          jobs_.cancel_queued_job(q.queued[static_cast<size_t>(idx)].id);
+        } else if (q.has_active) {
+          jobs_.request_cancel();
+        }
+        return true;
+      }
+      if (ev == Event::Character('C')) {
+        jobs_.clear_queued();
+        return true;
+      }
+      if (ev == Event::Character('X')) {
+        jobs_.cancel_all();
+        return true;
+      }
+      if (ev == Event::Character('H')) {
+        jobs_.clear_history();
+        return true;
+      }
+      return true;
+    }
+
+    case ActiveModal::Help: {
+      if (ev == Event::Character('?') || ev == Event::Escape || ev == Event::Character('q')) {
+        show_help = false;
+        clear_hit_state();
+      }
+      return true;
+    }
+
+    case ActiveModal::Sessions: {
+      const int sn = static_cast<int>(saved_sessions_.size());
+      if (ev == Event::Escape || ev == Event::Character('S')) {
+        show_sessions = false;
+        clear_hit_state();
+        return true;
+      }
+      if ((ev == Event::Character('j') || ev == Event::ArrowDown) && sn > 0) {
+        const int cur_sel = std::clamp(session_sel_, 0, sn - 1);
+        session_sel_ = std::min(sn - 1, cur_sel + 1);
+        return true;
+      }
+      if ((ev == Event::Character('k') || ev == Event::ArrowUp) && sn > 0) {
+        const int cur_sel = std::clamp(session_sel_, 0, sn - 1);
+        session_sel_ = std::max(0, cur_sel - 1);
+        return true;
+      }
+      if (ev == Event::Return && sn > 0) {
+        const int idx = std::clamp(session_sel_, 0, sn - 1);
+        switch_to_session(saved_sessions_[static_cast<size_t>(idx)].id);
+        return true;
+      }
+      return true;
+    }
+
+    case ActiveModal::None:
+      break;
   }
 
   // 2. Composer Insert Mode
@@ -2539,15 +3393,17 @@ bool TuiApp::handle_event(const ftxui::Event& ev, std::function<void()> on_quit)
       return true;
     }
     if (ev == Event::ArrowUp && n_vis > 0) {
-      composer_sel_ = (composer_sel_ - 1 + n_vis) % n_vis;
+      const int cur_sel = std::clamp(composer_sel_, 0, n_vis - 1);
+      composer_sel_ = (cur_sel - 1 + n_vis) % n_vis;
       return true;
     }
     if ((ev == Event::ArrowDown || ev == Event::Tab) && n_vis > 0) {
-      composer_sel_ = (composer_sel_ + 1) % n_vis;
+      const int cur_sel = std::clamp(composer_sel_, 0, n_vis - 1);
+      composer_sel_ = (cur_sel + 1) % n_vis;
       return true;
     }
     if (ev == Event::Backspace) {
-      if (!composer_query_.empty()) composer_query_.pop_back();
+      utf8_pop_back(composer_query_);
       composer_sel_ = 0;
       return true;
     }
@@ -2562,9 +3418,7 @@ bool TuiApp::handle_event(const ftxui::Event& ev, std::function<void()> on_quit)
       return true;
     }
     if (ev.is_character()) {
-      const std::string& ch = ev.character();
-      if (ch.size() == 1u && static_cast<unsigned char>(ch[0]) >= 32u) {
-        composer_query_ += ch;
+      if (append_printable_utf8(composer_query_, ev.character(), 64)) {
         composer_sel_ = 0;
         return true;
       }
@@ -2575,6 +3429,7 @@ bool TuiApp::handle_event(const ftxui::Event& ev, std::function<void()> on_quit)
   // 3. Normal Mode (Vim-like, ZERO Fn keys required)
   if (ev == Event::Character('q')) {
     if (jobs_.is_busy() || session_.running_or_queued_count() > 0u) {
+      close_all_modals();
       show_quit_confirm = true;
       return true;
     }
@@ -2583,17 +3438,32 @@ bool TuiApp::handle_event(const ftxui::Event& ev, std::function<void()> on_quit)
     return true;
   }
   if (ev == Event::Character('Q') || ev == Event::F9) {
-    show_queue = !show_queue;
+    close_all_modals();
+    show_queue = true;
     return true;
   }
   if (ev == Event::Character('?')) {
-    show_help = !show_help;
+    close_all_modals();
+    show_help = true;
     return true;
   }
   if (ev == Event::Character('S')) {
     refresh_project_state();
-    show_sessions = !show_sessions;
+    close_all_modals();
+    show_sessions = true;
     session_sel_ = 0;
+    return true;
+  }
+  if (ev == Event::Character('P')) {
+    open_library();
+    return true;
+  }
+  if (ev == Event::Character('N')) {
+    open_session_rename();
+    return true;
+  }
+  if (ev == Event::Character('B')) {
+    open_branch_rename();
     return true;
   }
   if (ev == Event::Character('T')) {
@@ -2841,11 +3711,14 @@ Element TuiApp::render_top_bar(const TuiPalette& pal, int cols) {
     }
   }
 
-  // Brand + clickable session hash
+  // Brand + clickable session hash + optional title (cols >= 120) + [✎] rename button
   Element brand = text(" TVB ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
   Element sess_pill = make_hit(
       text(" #" + session_.session_id() + " ") | color(fg_c(pal.secondary)),
       HitTarget{HitKind::OpenSessions, {}, {}, 0, 10, false});
+  Element btn_rename_sess = make_hit(
+      text("[\xE2\x9C\x8E]") | color(fg_c(pal.text_dim)),
+      HitTarget{HitKind::RenameSession, {}, {}, 0, 10, false});
 
   // Left sidebar toggle [L]
   Element btn_l = make_hit(
@@ -2877,10 +3750,21 @@ Element TuiApp::render_top_bar(const TuiPalette& pal, int cols) {
           : (text("[Always:OFF]") | color(fg_c(pal.text_dim))),
       HitTarget{HitKind::ToggleAlwaysRerun, {}, {}, 0, 10, false});
 
-  Elements left_items = {
-      brand, sess_pill, btn_l, text(" "), btn_branch, text(" "), btn_fork,
-      text(" "), btn_auto, text(" "), btn_always,
-  };
+  Elements left_items = {brand, sess_pill};
+  if (cols >= 120 && !session_.title().empty()) {
+    left_items.push_back(text(trunc_str(session_.title(), 16) + " ") | color(fg_c(pal.text)));
+  }
+  left_items.push_back(btn_rename_sess);
+  left_items.push_back(text(" "));
+  left_items.push_back(btn_l);
+  left_items.push_back(text(" "));
+  left_items.push_back(btn_branch);
+  left_items.push_back(text(" "));
+  left_items.push_back(btn_fork);
+  left_items.push_back(text(" "));
+  left_items.push_back(btn_auto);
+  left_items.push_back(text(" "));
+  left_items.push_back(btn_always);
 
   if (n_stale > 0u) {
     Element btn_stale = make_hit(
@@ -2980,9 +3864,15 @@ Element TuiApp::render_left_sidebar(const TuiPalette& pal) {
 
   top_rows.push_back(separator() | color(fg_c(pal.border)));
 
-  // 3. PROJECT DATA (N)
-  top_rows.push_back(text("PROJECT DATA (" + std::to_string(project_records_.size()) + ")") |
-                     bold | color(fg_c(pal.secondary)));
+  // 3. PROJECT DATA (N) — clickable header & items open Project Library modal [P]
+  top_rows.push_back(make_hit(
+      hbox({
+          text("PROJECT DATA (" + std::to_string(project_records_.size()) + ")") |
+              bold | color(fg_c(pal.secondary)),
+          filler(),
+          text("[P]") | bold | color(fg_c(pal.accent)),
+      }),
+      HitTarget{HitKind::OpenLibrary, {}, {}, 0, 10, false}));
   if (project_records_.empty()) {
     top_rows.push_back(text("  (no datatypes)") | color(fg_c(pal.text_dim)));
   } else {
@@ -2990,10 +3880,12 @@ Element TuiApp::render_left_sidebar(const TuiPalette& pal) {
     for (size_t i = 0; i < max_show; ++i) {
       const auto& r = project_records_[project_records_.size() - 1u - i];
       const std::string bdg = "[" + short_badge(r.type) + "] ";
-      top_rows.push_back(hbox({
-          text(bdg) | color(fg_c(pal.secondary)),
-          text(trunc_str(r.title, 15)) | color(fg_c(pal.text)),
-      }));
+      top_rows.push_back(make_hit(
+          hbox({
+              text(bdg) | color(fg_c(pal.secondary)),
+              text(trunc_str(r.title, 15)) | color(fg_c(pal.text)),
+          }),
+          HitTarget{HitKind::OpenLibrary, r.gid, {}, static_cast<int>(i), 10, false}));
     }
   }
 
@@ -3268,11 +4160,16 @@ Element TuiApp::render_cell_card(const tvb::workbench::SessionCell& cell,
         ht.max_val = ch.max_val;
         chip_el = make_hit(std::move(chip_el), std::move(ht));
       } else if (ch.kind == ChipKind::Enum) {
-        const std::string cur =
+        std::string cur =
             (cell.params.is_object() && cell.params.contains(ch.param_name) &&
              cell.params[ch.param_name].is_string())
                 ? cell.params[ch.param_name].get<std::string>()
                 : (ch.enum_choices.empty() ? "" : ch.enum_choices.front());
+        if (ch.param_name == "model" &&
+            (cell.tool_id == "model.configure" || cell.tool_id.rfind("dyn.", 0) == 0)) {
+          const std::string active_m = resolve_active_model_name(cell);
+          if (!active_m.empty()) cur = active_m;
+        }
         const std::string lbl = "[" + ch.display_name + ": " +
                                 (cur.empty() ? "all" : cur) + " \xE2\x96\xBE]";
         chip_el = text(lbl);
@@ -3991,25 +4888,50 @@ Element TuiApp::render_right_sidebar(const TuiPalette& pal) {
 }
 
 Element TuiApp::render_bottom_bar(const TuiPalette& pal) {
-  Element mode_pill = show_model_params_
-      ? (text(" PARAMS ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
-      : (show_text_input_
-             ? (text(" RENAME ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)))
-             : (show_file_picker_
-                    ? (text(" FILE ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)))
-                    : (show_node_picker_
-                           ? (text(" NODES ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
-                           : (show_param_picker_
-                                  ? (text(" PICKER ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)))
-                                  : (composer_focused_
-                                         ? (text(" INSERT ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
-                                         : (text(" NORMAL ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent))))))));
+  Element mode_pill;
+  switch (active_modal()) {
+    case ActiveModal::QuitConfirm:
+      mode_pill = text(" QUIT ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.danger));
+      break;
+    case ActiveModal::TextInput:
+      mode_pill = text(" RENAME ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary));
+      break;
+    case ActiveModal::ModelParams:
+      mode_pill = text(" PARAMS ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn));
+      break;
+    case ActiveModal::FilePicker:
+      mode_pill = text(" FILE ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary));
+      break;
+    case ActiveModal::NodePicker:
+      mode_pill = text(" NODES ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn));
+      break;
+    case ActiveModal::ParamPicker:
+      mode_pill = text(" PICKER ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary));
+      break;
+    case ActiveModal::Library:
+      mode_pill = text(" LIB ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary));
+      break;
+    case ActiveModal::Queue:
+      mode_pill = text(" QUEUE ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary));
+      break;
+    case ActiveModal::Help:
+      mode_pill = text(" HELP ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary));
+      break;
+    case ActiveModal::Sessions:
+      mode_pill = text(" SESSIONS ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary));
+      break;
+    case ActiveModal::None:
+      mode_pill = composer_focused_
+                      ? (text(" INSERT ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
+                      : (text(" NORMAL ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent)));
+      break;
+  }
 
   return hbox({
       std::move(mode_pill),
       text(" " + last_toast_ + " ") | color(fg_c(pal.text)) | flex_shrink,
       filler(),
-      text(" j/k:Cell Tab/hl:Chip a:Add f:Fork R:RunStale A:Auto Q:Queue ?Help q:Quit ") |
+      text(" j/k:Cell Tab/hl:Chip a:Add P:Lib f:Fork R:RunStale Q:Queue ?Help q:Quit ") |
           color(fg_c(pal.text_dim)),
   }) | bgcolor(fg_c(pal.bg_panel));
 }
@@ -4051,7 +4973,11 @@ Element TuiApp::render_queue_modal(const TuiPalette& pal) {
   if (q.queued.empty()) {
     rows.push_back(text("  (queue empty)") | color(fg_c(pal.text_dim)));
   } else {
-    for (int i = 0; i < std::min(qn, 8); ++i) {
+    const int max_vis = modal_max_vis(8);
+    int start = 0;
+    if (queue_sel_ >= max_vis) start = queue_sel_ - max_vis + 1;
+    const int end = std::min(qn, start + max_vis);
+    for (int i = start; i < end; ++i) {
       const auto& item = q.queued[static_cast<size_t>(i)];
       std::string line = "  #" + std::to_string(item.id) + " [" +
                          app::job_kind_badge(item.kind) + "] " + item.title;
@@ -4067,7 +4993,8 @@ Element TuiApp::render_queue_modal(const TuiPalette& pal) {
                  color(fg_c(pal.secondary)));
 
   return window(text(" WORK QUEUE & LIVE ETA [Q] ") | bold | color(fg_c(pal.accent)),
-                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 82);
+                vbox(std::move(rows))) |
+         bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, modal_width(82));
 }
 
 Element TuiApp::render_quit_confirm_modal(const TuiPalette& pal) {
@@ -4088,7 +5015,8 @@ Element TuiApp::render_quit_confirm_modal(const TuiPalette& pal) {
                  bold | color(fg_c(pal.warn)));
 
   return window(text(" CONFIRM QUIT — WORK IN PROGRESS ") | bold | color(fg_c(pal.danger)),
-                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 72);
+                vbox(std::move(rows))) |
+         bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, modal_width(72));
 }
 
 Element TuiApp::render_help_modal(const TuiPalette& pal) {
@@ -4102,9 +5030,10 @@ Element TuiApp::render_help_modal(const TuiPalette& pal) {
                  text("  < / >              : Switch multi-scene plots inside focused cell"),
                  text("  r / Enter / R      : Run focused cell / Run ALL stale cells"),
                  text("  a / i / / / :      : Open bottom Fuzzy Tool & Workflow Composer"),
-                 text("  f / b / z / d      : Fork branch / Cycle branch / Fold cell / Delete cell"),
+                 text("  f / b / B / z / d  : Fork / Cycle branch / B:Rename Branch / Fold / Delete"),
                  text("  [ / ] / A / !      : Toggle Left/Right sidebars / Auto threshold / ALWAYS RERUN"),
-                 text("  Q / S / T / ? / q  : Work Queue / Sessions / Theme / Help / Quit"),
+                 text("  P / N / S / Q      : P:Project Library / N:Rename Session / Sessions / Queue"),
+                 text("  T / ? / q          : Cycle Theme / Help / Quit"),
                  separator(),
                  text("MOUSE CONTROLS") | bold | color(fg_c(pal.secondary)),
                  text("  Click pills/buttons: Toggle sidebars, branch, auto-rerun, Run Stale, cell actions"),
@@ -4113,7 +5042,7 @@ Element TuiApp::render_help_modal(const TuiPalette& pal) {
                  separator(),
                  text("Press [?] or [Esc] to close.") | color(fg_c(pal.accent)),
              })) |
-         bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 86);
+         bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, modal_width(86));
 }
 
 Element TuiApp::render_sessions_modal(const TuiPalette& pal) {
@@ -4124,8 +5053,11 @@ Element TuiApp::render_sessions_modal(const TuiPalette& pal) {
   if (saved_sessions_.empty()) {
     rows.push_back(text("  (no saved sessions yet)") | color(fg_c(pal.text_dim)));
   } else {
-    const int n_vis = std::min(sn, 12);
-    for (int i = 0; i < n_vis; ++i) {
+    const int max_vis = modal_max_vis(12);
+    int start = 0;
+    if (session_sel_ >= max_vis) start = session_sel_ - max_vis + 1;
+    const int end = std::min(sn, start + max_vis);
+    for (int i = start; i < end; ++i) {
       const auto& s = saved_sessions_[static_cast<size_t>(i)];
       const bool sel = (i == session_sel_);
       const bool cur = (s.id == session_.session_id());
@@ -4143,13 +5075,19 @@ Element TuiApp::render_sessions_modal(const TuiPalette& pal) {
                  color(fg_c(pal.secondary)));
 
   return window(text(" SAVED SESSIONS [S] ") | bold | color(fg_c(pal.accent)),
-                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 80);
+                vbox(std::move(rows))) |
+         bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, modal_width(80));
 }
 
 Element TuiApp::render_param_picker_modal(const TuiPalette& pal) {
   const auto filtered = filtered_param_picker_entries();
-  const int n_vis = std::min<int>(12, static_cast<int>(filtered.size()));
-  param_picker_sel_ = (n_vis > 0) ? std::clamp(param_picker_sel_, 0, n_vis - 1) : 0;
+  const int n_all = static_cast<int>(filtered.size());
+  param_picker_sel_ = (n_all > 0) ? std::clamp(param_picker_sel_, 0, n_all - 1) : 0;
+
+  const int max_vis = modal_max_vis(12);
+  int start = 0;
+  if (param_picker_sel_ >= max_vis) start = param_picker_sel_ - max_vis + 1;
+  const int end = std::min(n_all, start + max_vis);
 
   Elements rows;
   rows.push_back(hbox({
@@ -4160,11 +5098,11 @@ Element TuiApp::render_param_picker_modal(const TuiPalette& pal) {
           color(fg_c(pal.text_dim)),
   }) | borderStyled(LIGHT, fg_c(pal.accent)) | bgcolor(fg_c(pal.bg_dark)));
 
-  if (n_vis == 0) {
+  if (n_all == 0) {
     rows.push_back(text("  (no matching parameters — try 'eta', 'intra', 'proj', 'nsig')") |
                    color(fg_c(pal.text_dim)));
   } else {
-    for (int i = 0; i < n_vis; ++i) {
+    for (int i = start; i < end; ++i) {
       const auto& e = filtered[static_cast<size_t>(i)];
       const bool sel = (i == param_picker_sel_);
       std::string range_txt = e.is_none
@@ -4191,7 +5129,8 @@ Element TuiApp::render_param_picker_modal(const TuiPalette& pal) {
   const std::string title = " FUZZY PARAMETER PICKER — " +
                             short_param_label(param_picker_param_name_) + " ";
   return window(text(title) | bold | color(fg_c(pal.accent)),
-                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 80);
+                vbox(std::move(rows))) |
+         bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, modal_width(80));
 }
 
 Element TuiApp::render_file_picker_modal(const TuiPalette& pal) {
@@ -4199,13 +5138,15 @@ Element TuiApp::render_file_picker_modal(const TuiPalette& pal) {
   const int n_all = static_cast<int>(filtered.size());
   file_picker_sel_ = (n_all > 0) ? std::clamp(file_picker_sel_, 0, n_all - 1) : 0;
 
-  const int max_vis = 12;
+  const int mw = modal_width(82);
+  const int max_vis = modal_max_vis(12);
   int start = 0;
   if (file_picker_sel_ >= max_vis) start = file_picker_sel_ - max_vis + 1;
   const int end = std::min(n_all, start + max_vis);
 
   Elements rows;
-  rows.push_back(text(" Dir: " + trunc_str(file_picker_dir_, 70)) | color(fg_c(pal.secondary)));
+  rows.push_back(text(" Dir: " + trunc_str(file_picker_dir_, static_cast<size_t>(std::max(16, mw - 10)))) |
+                 color(fg_c(pal.secondary)));
   rows.push_back(hbox({
       text(" > ") | bold | color(fg_c(pal.accent)),
       text(file_picker_query_ + "\xE2\x96\x88") | bold | color(fg_c(pal.text)),
@@ -4231,7 +5172,7 @@ Element TuiApp::render_file_picker_modal(const TuiPalette& pal) {
           text(" " + meta + " ") | color(fg_c(sel ? pal.bg_dark : pal.text_dim)),
       });
       if (sel) row = row | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
-      else row = row | color(fg_c(e.is_dir ? pal.text : pal.text));
+      else row = row | color(fg_c(e.is_dir ? pal.secondary : pal.text));
       rows.push_back(make_hit(std::move(row), HitTarget{HitKind::FilePickerPick, e.full_path, {}, i, 35, false}));
     }
   }
@@ -4241,7 +5182,8 @@ Element TuiApp::render_file_picker_modal(const TuiPalette& pal) {
 
   return window(text(" IMPORT FILE (.npz / .zip / .h5 / .csv / .npy / .obj / .nii) ") |
                     bold | color(fg_c(pal.accent)),
-                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 82);
+                vbox(std::move(rows))) |
+         bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, mw);
 }
 
 Element TuiApp::render_node_picker_modal(const TuiPalette& pal) {
@@ -4286,7 +5228,7 @@ Element TuiApp::render_node_picker_modal(const TuiPalette& pal) {
           color(fg_c(pal.text_dim)),
   }) | borderStyled(LIGHT, fg_c(pal.accent)) | bgcolor(fg_c(pal.bg_dark)));
 
-  const int max_show = 12;
+  const int max_show = modal_max_vis(12);
   int start = 0;
   if (node_picker_sel_ >= max_show) start = node_picker_sel_ - max_show + 1;
   const int end = std::min(n_vis, start + max_show);
@@ -4327,29 +5269,158 @@ Element TuiApp::render_node_picker_modal(const TuiPalette& pal) {
   const std::string title = " ASSIGN SUBNETWORK NODES (" + std::to_string(n_selected) + "/" +
                             std::to_string(node_picker_regions_.size()) + " selected) ";
   return window(text(title) | bold | color(fg_c(pal.warn)),
-                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 86);
+                vbox(std::move(rows))) |
+         bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, modal_width(86));
 }
 
 Element TuiApp::render_text_input_modal(const TuiPalette& pal) {
+  std::string hint;
+  switch (text_input_mode_) {
+    case TextInputMode::SessionTitle:
+      hint = " Enter a descriptive title for session #" + session_.session_id() + ":";
+      break;
+    case TextInputMode::BranchName: {
+      std::string bname = session_.active_branch_id();
+      for (const auto& b : session_.branches()) {
+        if (b.id == session_.active_branch_id()) {
+          bname = b.name;
+          break;
+        }
+      }
+      hint = " Enter a new name for active branch '" + bname + "':";
+      break;
+    }
+    case TextInputMode::AssetTitle:
+      hint = " Enter a new title for this Project Data asset:";
+      break;
+    case TextInputMode::CellParam:
+    default:
+      hint = " Enter a human-readable label (e.g. MPR_Bistable, left_cortex):";
+      break;
+  }
+  Element buf_el;
+  if (text_input_replace_on_type_ && !text_input_buf_.empty()) {
+    buf_el = hbox({
+        text(text_input_buf_) | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)),
+        text("\xE2\x96\x88") | bold | color(fg_c(pal.accent)),
+    });
+  } else {
+    buf_el = text(text_input_buf_ + "\xE2\x96\x88") | bold | color(fg_c(pal.text));
+  }
   Elements rows;
-  rows.push_back(text(" Enter a human-readable label (e.g. MPR_Bistable, left_cortex):") |
-                 color(fg_c(pal.text_dim)));
+  rows.push_back(text(hint) | color(fg_c(pal.text_dim)));
   rows.push_back(hbox({
       text(" > ") | bold | color(fg_c(pal.accent)),
-      text(text_input_buf_ + "\xE2\x96\x88") | bold | color(fg_c(pal.text)),
+      std::move(buf_el),
       filler(),
   }) | borderStyled(LIGHT, fg_c(pal.accent)) | bgcolor(fg_c(pal.bg_dark)));
   rows.push_back(text(" [Enter] Save  |  [Ctrl+U] Clear  |  [Esc] Cancel") |
                  color(fg_c(pal.secondary)));
   return window(text(" EDIT " + text_input_title_ + " ") | bold | color(fg_c(pal.accent)),
-                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 66);
+                vbox(std::move(rows))) |
+         bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, modal_width(66));
+}
+
+Element TuiApp::render_library_modal(const TuiPalette& pal) {
+  static constexpr const char* kTabs[7] = {"ALL", "REGM", "CONN", "MOSA", "TS", "PSE", "POST"};
+  const auto recs = filtered_library_records();
+  const int n_all = static_cast<int>(recs.size());
+  library_sel_ = (n_all > 0) ? std::clamp(library_sel_, 0, n_all - 1) : 0;
+
+  Elements tab_els;
+  tab_els.push_back(text(" "));
+  for (int t = 0; t < 7; ++t) {
+    const bool act = (t == library_tab_);
+    Element tb = text("[" + std::string(kTabs[t]) + "]");
+    if (act) tb = tb | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
+    else tb = tb | color(fg_c(pal.text_dim));
+    tab_els.push_back(make_hit(std::move(tb), HitTarget{HitKind::LibraryTab, {}, {}, t, 35, false}));
+    tab_els.push_back(text(" "));
+  }
+  tab_els.push_back(filler());
+  tab_els.push_back(text(std::to_string(n_all) + "/" + std::to_string(project_records_.size()) + " ") |
+                    color(fg_c(pal.text_dim)));
+
+  Elements rows;
+  rows.push_back(hbox(std::move(tab_els)));
+
+  rows.push_back(hbox({
+      text(" > ") | bold | color(fg_c(pal.accent)),
+      text(library_query_ + "\xE2\x96\x88") | bold | color(fg_c(pal.text)),
+      filler(),
+      text(" fuzzy search ") | color(fg_c(pal.text_dim)),
+  }) | borderStyled(LIGHT, fg_c(pal.accent)) | bgcolor(fg_c(pal.bg_dark)));
+
+  const int max_vis = modal_max_vis(12);
+  int start = 0;
+  if (library_sel_ >= max_vis) start = library_sel_ - max_vis + 1;
+  const int end = std::min(n_all, start + max_vis);
+
+  std::string selected_origin;
+  std::string selected_gid;
+  if (n_all == 0) {
+    rows.push_back(text("  (no matching assets in Project Library)") | color(fg_c(pal.text_dim)));
+  } else {
+    for (int i = start; i < end; ++i) {
+      const auto& r = recs[static_cast<size_t>(i)];
+      const bool sel = (i == library_sel_);
+      const std::string orig = dao::ProjectDao::extract_origin_session_id(r);
+      if (sel) {
+        selected_origin = orig;
+        selected_gid = r.gid;
+      }
+      const std::string bdg = "[" + short_badge(r.type) + "] ";
+      const std::string orig_txt = orig.empty() ? "—" : ("#" + orig);
+      Element row = hbox({
+          text(sel ? " \xE2\x96\xB8 " : "   "),
+          text(bdg) | bold | color(fg_c(sel ? pal.bg_dark : pal.secondary)),
+          text(trunc_str(r.title.empty() ? r.type : r.title, 26)) | bold,
+          text(r.shape_summary.empty() ? "" : ("  " + trunc_str(r.shape_summary, 22))) |
+              color(fg_c(sel ? pal.bg_dark : pal.text_dim)),
+          filler(),
+          text(" " + orig_txt + " ") |
+              color(fg_c(sel ? pal.bg_dark : (orig.empty() ? pal.text_dim : pal.warn))),
+      });
+      if (sel) row = row | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
+      else row = row | color(fg_c(pal.text));
+      rows.push_back(make_hit(std::move(row), HitTarget{HitKind::LibraryRow, r.gid, {}, i, 35, false}));
+    }
+  }
+
+  rows.push_back(separator());
+  auto make_act = [&](int idx, const std::string& label, Rgb col) {
+    return make_hit(text(label) | bold | color(fg_c(col)),
+                    HitTarget{HitKind::LibraryAction, {}, {}, idx, 35, false});
+  };
+  const bool confirm_del = !selected_gid.empty() && (selected_gid == library_confirm_delete_gid_);
+  Element del_btn = confirm_del
+      ? make_hit(text("[Confirm Del?]") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.danger)),
+                 HitTarget{HitKind::LibraryAction, {}, {}, 4, 35, false})
+      : make_act(4, "[Del ^X]", pal.danger);
+  rows.push_back(hbox({
+      text(" "),
+      make_act(0, "[Bind ^B/\xE2\x86\xB5]", pal.accent), text("  "),
+      make_act(1, "[+New ^N]", pal.accent), text("  "),
+      make_act(2, "[Rename ^R]", pal.secondary), text("  "),
+      make_act(3, "[Jump ^G]", selected_origin.empty() ? pal.text_dim : pal.warn), text("  "),
+      std::move(del_btn),
+      filler(),
+  }));
+  rows.push_back(text(" Type to filter | [Tab/\xE2\x86\x90\xE2\x86\x92] Filter | [\xE2\x86\x91\xE2\x86\x93] Select | [Esc] Close") |
+                 color(fg_c(pal.text_dim)));
+
+  const std::string title = " PROJECT LIBRARY [P] (" + std::to_string(project_records_.size()) +
+                            " assets) ";
+  return window(text(title) | bold | color(fg_c(pal.accent)),
+                vbox(std::move(rows))) |
+         bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, modal_width(88));
 }
 
 Element TuiApp::render_model_params_modal(const TuiPalette& pal) {
   const int n_rows = static_cast<int>(model_params_rows_.size());
   model_params_sel_ = (n_rows > 0) ? std::clamp(model_params_sel_, 0, n_rows - 1) : 0;
 
-  const int max_vis = 12;
+  const int max_vis = modal_max_vis(12);
   int start = 0;
   if (model_params_sel_ >= max_vis) start = model_params_sel_ - max_vis + 1;
   const int end = std::min(n_rows, start + max_vis);
@@ -4389,7 +5460,8 @@ Element TuiApp::render_model_params_modal(const TuiPalette& pal) {
   const std::string title = " MODEL PARAMETERS — " + model_params_model_name_ +
                             " (" + std::to_string(n_rows) + " params) ";
   return window(text(title) | bold | color(fg_c(pal.warn)),
-                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 82);
+                vbox(std::move(rows))) |
+         bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, modal_width(82));
 }
 
 // ---------------------------------------------------------------------------
@@ -4419,15 +5491,30 @@ Element TuiApp::build_ui(int cols, int rows) {
       render_bottom_bar(pal),
   }) | bgcolor(fg_c(pal.bg_dark)) | color(fg_c(pal.text));
 
-  if (show_quit_confirm) return dbox({std::move(base), render_quit_confirm_modal(pal) | clear_under | center});
-  if (show_model_params_) return dbox({std::move(base), render_model_params_modal(pal) | clear_under | center});
-  if (show_text_input_) return dbox({std::move(base), render_text_input_modal(pal) | clear_under | center});
-  if (show_file_picker_) return dbox({std::move(base), render_file_picker_modal(pal) | clear_under | center});
-  if (show_node_picker_) return dbox({std::move(base), render_node_picker_modal(pal) | clear_under | center});
-  if (show_param_picker_) return dbox({std::move(base), render_param_picker_modal(pal) | clear_under | center});
-  if (show_queue) return dbox({std::move(base), render_queue_modal(pal) | clear_under | center});
-  if (show_help) return dbox({std::move(base), render_help_modal(pal) | clear_under | center});
-  if (show_sessions) return dbox({std::move(base), render_sessions_modal(pal) | clear_under | center});
+  switch (active_modal()) {
+    case ActiveModal::QuitConfirm:
+      return dbox({std::move(base), render_quit_confirm_modal(pal) | clear_under | center});
+    case ActiveModal::TextInput:
+      return dbox({std::move(base), render_text_input_modal(pal) | clear_under | center});
+    case ActiveModal::ModelParams:
+      return dbox({std::move(base), render_model_params_modal(pal) | clear_under | center});
+    case ActiveModal::FilePicker:
+      return dbox({std::move(base), render_file_picker_modal(pal) | clear_under | center});
+    case ActiveModal::NodePicker:
+      return dbox({std::move(base), render_node_picker_modal(pal) | clear_under | center});
+    case ActiveModal::ParamPicker:
+      return dbox({std::move(base), render_param_picker_modal(pal) | clear_under | center});
+    case ActiveModal::Library:
+      return dbox({std::move(base), render_library_modal(pal) | clear_under | center});
+    case ActiveModal::Queue:
+      return dbox({std::move(base), render_queue_modal(pal) | clear_under | center});
+    case ActiveModal::Help:
+      return dbox({std::move(base), render_help_modal(pal) | clear_under | center});
+    case ActiveModal::Sessions:
+      return dbox({std::move(base), render_sessions_modal(pal) | clear_under | center});
+    case ActiveModal::None:
+      return base;
+  }
   return base;
 }
 

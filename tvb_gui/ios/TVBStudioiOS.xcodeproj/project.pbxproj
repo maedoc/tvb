@@ -13,6 +13,7 @@
 		0639BD399DE349305F156B38 /* BrainMetalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C0A650799EB07DF1B0CAD8C /* BrainMetalView.swift */; };
 		1174FF886DC9579BD5DBD1AD /* DataTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6A48BA735C2C61085777EF9 /* DataTabView.swift */; };
 		C7A4E21980D53B1F6A924E01 /* SessionFeedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A4E21980D53B1F6A924E02 /* SessionFeedView.swift */; };
+		A7B4E21980D53B1F6A924E01 /* GranularWorkbenchSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7B4E21980D53B1F6A924E02 /* GranularWorkbenchSheets.swift */; };
 		2526DD245C9F9F92839E1EE5 /* ModelTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31D2093B330999A4312B9D4C /* ModelTabView.swift */; };
 		A82610798BCD484CF7E38EE8 /* PhasePlaneSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95E80F29D74E50CEE6FC8986 /* PhasePlaneSheet.swift */; };
 		B800C035D31AAD9F8C97DE56 /* ExploreTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E1400066C3071303E2A7C26 /* ExploreTabView.swift */; };
@@ -36,6 +37,7 @@
 		2C0A650799EB07DF1B0CAD8C /* BrainMetalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BrainMetalView.swift"; path = "TVBStudioiOS/Metal/BrainMetalView.swift"; sourceTree = "<group>"; };
 		F6A48BA735C2C61085777EF9 /* DataTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DataTabView.swift"; path = "TVBStudioiOS/Views/DataTabView.swift"; sourceTree = "<group>"; };
 		C7A4E21980D53B1F6A924E02 /* SessionFeedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SessionFeedView.swift"; path = "TVBStudioiOS/Views/SessionFeedView.swift"; sourceTree = "<group>"; };
+		A7B4E21980D53B1F6A924E02 /* GranularWorkbenchSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GranularWorkbenchSheets.swift"; path = "TVBStudioiOS/Views/GranularWorkbenchSheets.swift"; sourceTree = "<group>"; };
 		31D2093B330999A4312B9D4C /* ModelTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ModelTabView.swift"; path = "TVBStudioiOS/Views/ModelTabView.swift"; sourceTree = "<group>"; };
 		95E80F29D74E50CEE6FC8986 /* PhasePlaneSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PhasePlaneSheet.swift"; path = "TVBStudioiOS/Views/PhasePlaneSheet.swift"; sourceTree = "<group>"; };
 		5E1400066C3071303E2A7C26 /* ExploreTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ExploreTabView.swift"; path = "TVBStudioiOS/Views/ExploreTabView.swift"; sourceTree = "<group>"; };
@@ -91,6 +93,7 @@
 				2C0A650799EB07DF1B0CAD8C /* BrainMetalView.swift */,
 				F6A48BA735C2C61085777EF9 /* DataTabView.swift */,
 				C7A4E21980D53B1F6A924E02 /* SessionFeedView.swift */,
+				A7B4E21980D53B1F6A924E02 /* GranularWorkbenchSheets.swift */,
 				31D2093B330999A4312B9D4C /* ModelTabView.swift */,
 				95E80F29D74E50CEE6FC8986 /* PhasePlaneSheet.swift */,
 				5E1400066C3071303E2A7C26 /* ExploreTabView.swift */,
@@ -209,6 +212,7 @@
 				0639BD399DE349305F156B38 /* BrainMetalView.swift */,
 				1174FF886DC9579BD5DBD1AD /* DataTabView.swift */,
 				C7A4E21980D53B1F6A924E01 /* SessionFeedView.swift */,
+				A7B4E21980D53B1F6A924E01 /* GranularWorkbenchSheets.swift */,
 				2526DD245C9F9F92839E1EE5 /* ModelTabView.swift */,
 				A82610798BCD484CF7E38EE8 /* PhasePlaneSheet.swift */,
 				B800C035D31AAD9F8C97DE56 /* ExploreTabView.swift */,

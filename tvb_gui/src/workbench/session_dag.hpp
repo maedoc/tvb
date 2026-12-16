@@ -90,7 +90,7 @@ class SessionDAG {
   // Accessors
   const std::string& session_id() const { return session_id_; }
   const std::string& title() const { return title_; }
-  void set_title(const std::string& title) { title_ = title; }
+  void set_title(const std::string& title);
   const std::string& active_branch_id() const { return active_branch_id_; }
   const std::vector<SessionBranch>& branches() const { return branches_; }
   const AutoRerunPolicy& policy() const { return policy_; }
@@ -118,6 +118,9 @@ class SessionDAG {
                       const std::string& param_name,
                       const nlohmann::json& value);
 
+  void set_cell_params(const std::string& cell_id,
+                       const nlohmann::json& patch);
+
   void set_cell_binding(const std::string& cell_id,
                         const std::string& port_name,
                         const std::string& target);
@@ -144,6 +147,7 @@ class SessionDAG {
   std::string fork_branch(const std::string& after_cell_id,
                           const std::string& name = "");
   bool switch_branch(const std::string& branch_id);
+  bool rename_branch(const std::string& branch_id, const std::string& new_name);
 
   // Fuzzy + type-aware next-step suggestions
   std::vector<SuggestedItem> suggest_next(const std::string& anchor_cell_id = "",
@@ -182,9 +186,11 @@ class SessionDAG {
   // Internal helpers
   std::vector<std::string> branch_cell_ids(const std::string& branch_id) const;
   std::vector<std::string> downstream_dependents(const std::string& root_cell_id) const;
+  std::vector<std::string> all_downstream_dependents(const std::string& root_cell_id) const;
+  bool would_create_cycle(const std::string& cell_id, const std::string& target_cell_id) const;
   void mark_downstream_stale(const std::string& root_cell_id);
   bool upstream_bindings_ready(const SessionCell& cell) const;
-  nlohmann::json resolve_effective_params(const SessionCell& cell) const;
+  nlohmann::json resolve_effective_params(const SessionCell& cell, std::string* err = nullptr) const;
   void apply_tool_result(SessionCell& cell, const ToolResult& res, bool cancelled);
   void cascade_after_success(const std::string& finished_cell_id, bool force_sync);
   void auto_wire_cell(SessionCell& cell,

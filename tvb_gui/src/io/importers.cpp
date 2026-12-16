@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -231,46 +232,104 @@ NpyArray parse_npy_memory(const uint8_t* bytes, size_t len) {
     return hdr.substr(q1 + 1, q2 - q1 - 1);
   };
   res.descr = extract_quoted("descr");
-  res.fortran_order = (hdr.find("'fortran_order': True") != std::string::npos);
-
-  size_t sp = hdr.find("'shape'");
-  if (sp == std::string::npos) sp = hdr.find("\"shape\"");
-  if (sp != std::string::npos) {
-    size_t p1 = hdr.find('(', sp);
-    size_t p2 = hdr.find(')', p1 == std::string::npos ? sp : p1);
-    if (p1 != std::string::npos && p2 != std::string::npos) {
-      std::string inner = hdr.substr(p1 + 1, p2 - p1 - 1);
-      for (char& c : inner) if (c == ',') c = ' ';
-      std::istringstream iss(inner);
-      int64_t d = 0;
-      while (iss >> d) {
-        if (d < 0) return res;
-        res.shape.push_back(d);
+  {
+    size_t fk = hdr.find("'fortran_order'");
+    if (fk == std::string::npos) fk = hdr.find("\"fortran_order\"");
+    if (fk != std::string::npos) {
+      size_t col = hdr.find(':', fk);
+      if (col != std::string::npos) {
+        size_t pos = col + 1;
+        while (pos < hdr.size() && std::isspace(static_cast<unsigned char>(hdr[pos]))) ++pos;
+        if (hdr.compare(pos, 4, "True") == 0) {
+          const size_t after = pos + 4;
+          if (after >= hdr.size() ||
+              (!std::isalnum(static_cast<unsigned char>(hdr[after])) && hdr[after] != '_')) {
+            res.fortran_order = true;
+          }
+        }
       }
     }
   }
-  // Allow 0D scalar arrays (shape == () -> treat as single element)
-  const bool is_scalar = (sp != std::string::npos && res.shape.empty());
-  if (!is_scalar && res.shape.empty()) return res;
 
-  // Detect fixed-width ASCII/UTF-8 byte strings (|S<n>, S<n>) or UCS-4 unicode (<U<n>, =U<n>, U<n>)
+  size_t sp = hdr.find("'shape'");
+  if (sp == std::string::npos) sp = hdr.find("\"shape\"");
+  if (sp == std::string::npos) return res;
+  size_t scol = hdr.find(':', sp);
+  if (scol == std::string::npos) return res;
+  size_t p1 = scol + 1;
+  while (p1 < hdr.size() && std::isspace(static_cast<unsigned char>(hdr[p1]))) ++p1;
+  if (p1 >= hdr.size() || hdr[p1] != '(') return res;
+  size_t p2 = hdr.find(')', p1 + 1);
+  if (p2 == std::string::npos) return res;
+
+  {
+    const std::string inner = trim(hdr.substr(p1 + 1, p2 - p1 - 1));
+    if (!inner.empty()) {
+      size_t start = 0;
+      bool saw_trailing_comma = false;
+      while (start <= inner.size()) {
+        size_t comma = inner.find(',', start);
+        const bool is_last = (comma == std::string::npos);
+        const std::string part = trim(is_last ? inner.substr(start) : inner.substr(start, comma - start));
+        if (part.empty()) {
+          // Allow single trailing comma as in Python 1-tuple "(8,)"
+          if (is_last && !res.shape.empty() && !saw_trailing_comma) {
+            saw_trailing_comma = true;
+            break;
+          }
+          return res;
+        }
+        for (char ch : part) {
+          if (ch < '0' || ch > '9') return res;
+        }
+        int64_t d = 0;
+        const char* first = part.data();
+        const char* last = first + part.size();
+        auto fc = std::from_chars(first, last, d);
+        if (fc.ec != std::errc{} || fc.ptr != last || d < 0) return res;
+        res.shape.push_back(d);
+        if (is_last) break;
+        start = comma + 1;
+      }
+    }
+  }
+
+  // Detect fixed-width ASCII/UTF-8 byte strings (|S<n>, S<n>) or UCS-4 unicode (<U<n>, >U<n>, =U<n>, U<n>)
   size_t str_chars = 0;
   bool is_ucs4 = false;
+  bool is_big_endian_ucs4 = false;
+  bool is_str_dtype = false;
   if (res.descr.size() >= 2) {
-    size_t pos = (res.descr[0] == '<' || res.descr[0] == '|' || res.descr[0] == '=' || res.descr[0] == '>') ? 1 : 0;
+    const char prefix = res.descr[0];
+    const bool has_order = (prefix == '<' || prefix == '|' || prefix == '=' || prefix == '>');
+    const size_t pos = has_order ? 1u : 0u;
     if (pos < res.descr.size() && (res.descr[pos] == 'S' || res.descr[pos] == 'U')) {
+      is_str_dtype = true;
       is_ucs4 = (res.descr[pos] == 'U');
-      try {
-        str_chars = static_cast<size_t>(std::stoul(res.descr.substr(pos + 1)));
-      } catch (...) {
-        str_chars = 0;
+      is_big_endian_ucs4 = (is_ucs4 && prefix == '>');
+      const std::string width_str = res.descr.substr(pos + 1);
+      if (width_str.empty()) return res;
+      for (char ch : width_str) {
+        if (ch < '0' || ch > '9') return res;
       }
+      size_t parsed_chars = 0;
+      const char* first = width_str.data();
+      const char* last = first + width_str.size();
+      auto fc = std::from_chars(first, last, parsed_chars);
+      if (fc.ec != std::errc{} || fc.ptr != last || parsed_chars == 0 || parsed_chars > 65536u) {
+        return res;
+      }
+      str_chars = parsed_chars;
     }
   }
 
   size_t elem_size = 0;
-  if (str_chars > 0) {
-    elem_size = is_ucs4 ? (str_chars * 4u) : str_chars;
+  if (is_str_dtype) {
+    if (is_ucs4) {
+      if (!checked_mul_size(str_chars, 4u, elem_size)) return res;
+    } else {
+      elem_size = str_chars;
+    }
     res.is_string = true;
   } else if (res.descr == "<f8" || res.descr == "f8" || res.descr == "=f8" ||
              res.descr == "<i8" || res.descr == "i8" || res.descr == "=i8" ||
@@ -290,6 +349,10 @@ NpyArray parse_npy_memory(const uint8_t* bytes, size_t len) {
     return res;
   }
 
+  if (res.fortran_order && (res.shape.size() > 2u || (res.is_string && res.shape.size() == 2u))) {
+    return res;
+  }
+
   size_t total = 1;
   for (int64_t d : res.shape) {
     if (d < 0 || static_cast<uint64_t>(d) > std::numeric_limits<size_t>::max()) return res;
@@ -299,7 +362,14 @@ NpyArray parse_npy_memory(const uint8_t* bytes, size_t len) {
   if (!checked_mul_size(total, elem_size, need_bytes) || need_bytes > kMaxUncompressedBytes) {
     return res;
   }
-  if (!res.is_string) {
+  if (res.is_string) {
+    size_t str_overhead = 0;
+    if (!checked_mul_size(total, sizeof(std::string), str_overhead) ||
+        str_overhead > kMaxUncompressedBytes ||
+        need_bytes > kMaxUncompressedBytes - str_overhead) {
+      return res;
+    }
+  } else {
     size_t out_bytes = 0;
     if (!checked_mul_size(total, sizeof(double), out_bytes) || out_bytes > kMaxUncompressedBytes) {
       return res;
@@ -319,11 +389,30 @@ NpyArray parse_npy_memory(const uint8_t* bytes, size_t len) {
         for (size_t c = 0; c < str_chars; ++c) {
           uint32_t cp = 0;
           std::memcpy(&cp, item + c * 4, 4);
+          if (is_big_endian_ucs4) {
+            cp = ((cp & 0x000000FFu) << 24) |
+                 ((cp & 0x0000FF00u) << 8) |
+                 ((cp & 0x00FF0000u) >> 8) |
+                 ((cp & 0xFF000000u) >> 24);
+          }
           if (cp == 0) break;
           if (cp < 0x80u) {
             s.push_back(static_cast<char>(cp));
           } else if (cp < 0x800u) {
             s.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+          } else if (cp < 0x10000u) {
+            if (cp >= 0xD800u && cp <= 0xDFFFu) {
+              s.push_back('?');
+            } else {
+              s.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+              s.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+              s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            }
+          } else if (cp <= 0x10FFFFu) {
+            s.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            s.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            s.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
             s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
           } else {
             s.push_back('?');
@@ -549,6 +638,7 @@ ImportResult import_connectivity_zip(dao::ProjectDao& dao, int64_t project_id,
   }
 
   conn.configure();
+  if (!conn.validate(&res.message)) return res;
 
   std::string err;
   if (!dao.store_connectivity(project_id, conn, 0, {}, &err)) {
@@ -608,12 +698,18 @@ ImportResult import_surface_zip(dao::ProjectDao& dao, int64_t project_id,
   surf.triangles.reserve(t_rows.size() * 3);
   for (const auto& r : t_rows) {
     if (r.size() >= 3) {
-      surf.triangles.push_back(static_cast<int64_t>(std::llround(r[0])));
-      surf.triangles.push_back(static_cast<int64_t>(std::llround(r[1])));
-      surf.triangles.push_back(static_cast<int64_t>(std::llround(r[2])));
+      for (int k = 0; k < 3; ++k) {
+        if (!std::isfinite(r[k]) || r[k] < 0.0 ||
+            r[k] > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+          res.message = "Surface triangles contain non-finite or out-of-range vertex index.";
+          return res;
+        }
+        surf.triangles.push_back(static_cast<int64_t>(std::llround(r[k])));
+      }
     }
   }
   surf.configure();
+  if (!surf.validate(&res.message)) return res;
 
   std::string err;
   if (!dao.store_surface(project_id, surf, 0, {}, &err)) {
@@ -765,8 +861,8 @@ ImportResult import_projection_npy(dao::ProjectDao& dao, int64_t project_id,
   std::vector<uint8_t> bytes;
   if (!read_file_bytes(npy_path, bytes, &res.message)) return res;
   NpyArray arr = parse_npy_memory(bytes.data(), bytes.size());
-  if (!arr.ok || arr.shape.size() != 2) {
-    res.message = "Expected 2D NumPy matrix in " + npy_path;
+  if (!arr.ok || arr.is_string || arr.shape.size() != 2) {
+    res.message = "Expected 2D numeric NumPy matrix in " + npy_path;
     return res;
   }
   ProjectionMatrixData pm;
@@ -777,6 +873,7 @@ ImportResult import_projection_npy(dao::ProjectDao& dao, int64_t project_id,
   pm.projection_data = std::move(arr.as_double);
   pm.sources_gid = sources_gid;
   pm.sensors_gid = sensors_gid;
+  if (!pm.validate(&res.message)) return res;
 
   std::vector<std::string> inputs;
   if (!sources_gid.is_null()) inputs.push_back(sources_gid.str());
@@ -1045,21 +1142,50 @@ ImportResult import_npz(dao::ProjectDao& dao, int64_t project_id,
 
   std::unordered_map<std::string, NpyArray> arrays;
   std::vector<std::string> key_order;
+  size_t cumulative_bytes = 0;
   const mz_uint n = mz_zip_reader_get_num_files(&szip.zip);
   for (mz_uint i = 0; i < n; ++i) {
-    char fname[512];
+    char fname[512]{};
     if (mz_zip_reader_get_filename(&szip.zip, i, fname, sizeof(fname)) == 0) continue;
+    fname[sizeof(fname) - 1] = '\0';
     std::string fn = fname;
     if (fn.empty() || fn.back() == '/') continue;
     mz_zip_archive_file_stat st{};
-    if (!mz_zip_reader_file_stat(&szip.zip, i, &st) || st.m_is_directory ||
-        st.m_uncomp_size > kMaxUncompressedBytes) {
+    if (!mz_zip_reader_file_stat(&szip.zip, i, &st) || st.m_is_directory) {
       continue;
     }
-    size_t sz = 0;
-    ScopedMzBuf buf{mz_zip_reader_extract_to_heap(&szip.zip, i, &sz, 0)};
-    if (!buf.ptr || sz == 0) continue;
-    NpyArray arr = parse_npy_memory(static_cast<const uint8_t*>(buf.ptr), sz);
+    if (st.m_uncomp_size > kMaxUncompressedBytes ||
+        st.m_uncomp_size > kMaxUncompressedBytes - cumulative_bytes) {
+      res.message = "NPZ archive exceeds maximum uncompressed size limit (512 MiB).";
+      return res;
+    }
+
+    struct NpzExtractCtx {
+      std::vector<uint8_t>* out = nullptr;
+      size_t* cumulative = nullptr;
+      bool overflow = false;
+    };
+    std::vector<uint8_t> entry_buf;
+    NpzExtractCtx ectx{&entry_buf, &cumulative_bytes, false};
+    auto write_cb = [](void* opaque, mz_uint64 /*file_ofs*/, const void* pbuf, size_t nbytes) -> size_t {
+      auto* c = static_cast<NpzExtractCtx*>(opaque);
+      if (nbytes > kMaxUncompressedBytes - c->out->size() ||
+          nbytes > kMaxUncompressedBytes - *c->cumulative) {
+        c->overflow = true;
+        return 0;
+      }
+      const auto* b = static_cast<const uint8_t*>(pbuf);
+      c->out->insert(c->out->end(), b, b + nbytes);
+      *c->cumulative += nbytes;
+      return nbytes;
+    };
+    const mz_bool ok = mz_zip_reader_extract_to_callback(&szip.zip, i, write_cb, &ectx, 0);
+    if (ectx.overflow) {
+      res.message = "NPZ archive exceeds maximum uncompressed size limit (512 MiB).";
+      return res;
+    }
+    if (!ok || entry_buf.empty()) continue;
+    NpyArray arr = parse_npy_memory(entry_buf.data(), entry_buf.size());
     if (!arr.ok) continue;
     std::string stem = to_lower(fs::path(fn).stem().string());
     key_order.push_back(stem);
@@ -1098,14 +1224,21 @@ ImportResult import_npz(dao::ProjectDao& dao, int64_t project_id,
       conn.weights = w_arr->as_double;
 
       if (const NpyArray* tl = find_first({"tract_lengths", "lengths", "delays", "distances", "tracts"})) {
-        if (!tl->is_string && tl->as_double.size() == N * N) {
-          conn.tract_lengths = tl->as_double;
+        if (tl->is_string || tl->shape.size() != 2u ||
+            static_cast<size_t>(tl->shape[0]) != N || static_cast<size_t>(tl->shape[1]) != N) {
+          res.message = "NPZ tract_lengths must have shape [" + std::to_string(N) + ", " +
+                        std::to_string(N) + "].";
+          return res;
         }
+        conn.tract_lengths = tl->as_double;
       }
       if (const NpyArray* c = find_first({"centres", "centers", "positions", "xyz"})) {
-        if (!c->is_string && c->as_double.size() == N * 3u) {
-          conn.centres = c->as_double;
+        if (c->is_string || c->shape.size() != 2u ||
+            static_cast<size_t>(c->shape[0]) != N || c->shape[1] != 3) {
+          res.message = "NPZ centres must have shape [" + std::to_string(N) + ", 3].";
+          return res;
         }
+        conn.centres = c->as_double;
       }
       if (const NpyArray* lbl = find_first({"region_labels", "labels", "names", "regions"})) {
         if (lbl->is_string && lbl->as_string.size() == N) {
@@ -1128,7 +1261,8 @@ ImportResult import_npz(dao::ProjectDao& dao, int64_t project_id,
         }
       }
       if (const NpyArray* sp = find_first({"speed", "conduction_speed"})) {
-        if (!sp->is_string && !sp->as_double.empty() && sp->as_double[0] > 0.0) {
+        if (!sp->is_string && !sp->as_double.empty() &&
+            std::isfinite(sp->as_double[0]) && sp->as_double[0] > 0.0) {
           conn.speed = sp->as_double[0];
         }
       }
@@ -1155,10 +1289,22 @@ ImportResult import_npz(dao::ProjectDao& dao, int64_t project_id,
     surf.title = base_title;
     surf.number_of_vertices = v_arr->shape[0];
     surf.number_of_triangles = t_arr->shape[0];
+    for (double v : v_arr->as_double) {
+      if (!std::isfinite(v)) {
+        res.message = "NPZ surface vertices contain non-finite values.";
+        return res;
+      }
+    }
     surf.vertices = v_arr->as_double;
     surf.triangles.resize(t_arr->as_double.size());
     for (size_t i = 0; i < t_arr->as_double.size(); ++i) {
-      surf.triangles[i] = static_cast<int32_t>(std::llround(t_arr->as_double[i]));
+      const double tv = t_arr->as_double[i];
+      if (!std::isfinite(tv) || tv < 0.0 ||
+          tv > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+        res.message = "NPZ surface triangles contain non-finite or out-of-range vertex index.";
+        return res;
+      }
+      surf.triangles[i] = static_cast<int32_t>(std::llround(tv));
     }
     surf.configure();
     if (!surf.validate(&res.message)) return res;
@@ -1180,6 +1326,7 @@ ImportResult import_npz(dao::ProjectDao& dao, int64_t project_id,
       pm.n_sensors = p_arr->shape[0];
       pm.n_sources = p_arr->shape[1];
       pm.projection_data = p_arr->as_double;
+      if (!pm.validate(&res.message)) return res;
       if (!dao.store_projection(project_id, pm, 0, {}, &res.message)) return res;
       res.ok = true;
       res.detected_kind = "NumPy NPZ -> ProjectionMatrix";
@@ -1214,14 +1361,22 @@ ImportResult import_npz(dao::ProjectDao& dao, int64_t project_id,
     }
     ts.data.resize(ts_arr->as_double.size());
     for (size_t i = 0; i < ts_arr->as_double.size(); ++i) {
-      ts.data[i] = static_cast<float>(ts_arr->as_double[i]);
+      const double dv = ts_arr->as_double[i];
+      const float fv = static_cast<float>(dv);
+      if (!std::isfinite(dv) || !std::isfinite(fv)) {
+        res.message = "NPZ TimeSeries contains non-finite values.";
+        return res;
+      }
+      ts.data[i] = fv;
     }
     if (const NpyArray* dt = find_first({"sample_period", "dt", "tr"})) {
-      if (!dt->is_string && !dt->as_double.empty() && dt->as_double[0] > 0.0) {
+      if (!dt->is_string && !dt->as_double.empty() &&
+          std::isfinite(dt->as_double[0]) && dt->as_double[0] > 0.0) {
         ts.sample_period = dt->as_double[0];
       }
     }
     ts.configure();
+    if (!ts.validate(&res.message)) return res;
     if (!dao.store_timeseries(project_id, ts, 0, {}, &res.message)) return res;
     res.ok = true;
     res.detected_kind = "NumPy NPZ -> TimeSeries";
@@ -1460,6 +1615,7 @@ ImportResult import_file_auto(dao::ProjectDao& dao, int64_t project_id,
         for (size_t j = 0; j < N; ++j) conn.weights[i * N + j] = mat[i][j];
       }
       conn.configure();
+      if (!conn.validate(&res.message)) return res;
       if (dao.store_connectivity(project_id, conn, 0, {}, &res.message)) {
         res.ok = true;
         res.detected_kind = "Square Matrix CSV -> Connectivity";
@@ -1487,10 +1643,17 @@ ImportResult import_file_auto(dao::ProjectDao& dao, int64_t project_id,
       ts.data.resize(tc);
       for (size_t t = 0; t < T; ++t) {
         for (size_t c = 0; c < C; ++c) {
-          ts.data[t * C + c] = static_cast<float>(mat[t][c]);
+          const double dv = mat[t][c];
+          const float fv = static_cast<float>(dv);
+          if (!std::isfinite(dv) || !std::isfinite(fv)) {
+            res.message = "CSV TimeSeries contains non-finite values.";
+            return res;
+          }
+          ts.data[t * C + c] = fv;
         }
       }
       ts.configure();
+      if (!ts.validate(&res.message)) return res;
       if (dao.store_timeseries(project_id, ts, 0, {}, &res.message)) {
         res.ok = true;
         res.detected_kind = "CSV -> TimeSeries";

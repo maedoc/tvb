@@ -1129,6 +1129,7 @@ bool MosaicConfigData::validate(std::string* err) const {
     return false;
   }
   double master_dt = 1e9;
+  const auto& reg = tvb::ir::ModelRegistry::instance();
   for (const auto& sn : subnets) {
     if (!std::isfinite(sn.dt) || sn.dt <= 0.0) {
       if (err) *err = "Subnetwork dt must be finite and > 0.";
@@ -1148,6 +1149,11 @@ bool MosaicConfigData::validate(std::string* err) const {
     }
     if (!find_model_catalog_entry(sn.model_name)) {
       if (err) *err = "Unknown neural mass model: " + sn.model_name;
+      return false;
+    }
+    const auto* info = reg.find_by_name(sn.model_name);
+    if (!info || info->n_cvar <= 0) {
+      if (err) *err = "Neural mass model '" + sn.model_name + "' has no coupling variables (n_cvar <= 0).";
       return false;
     }
     master_dt = std::min(master_dt, sn.dt);
@@ -1531,7 +1537,11 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
         const double w = conn.weights[g_tgt * n_regions + g_src];
         if (std::fabs(w) <= 0.0) continue;
         const double dist = conn.tract_lengths[g_tgt * n_regions + g_src];
-        const int idelay = std::max(0, static_cast<int>(std::llround((dist / conduction_speed) / src_dt)));
+        const double raw_delay = (dist / conduction_speed) / src_dt;
+        const double clamped_delay = std::isfinite(raw_delay)
+                                         ? std::clamp(raw_delay, 0.0, 1000000.0)
+                                         : 0.0;
+        const int idelay = static_cast<int>(std::llround(clamped_delay));
         p.indices.push_back(static_cast<int32_t>(lr_src));
         p.weights.push_back(static_cast<float>(w));
         p.idelays.push_back(idelay);
@@ -1797,7 +1807,7 @@ MosaicConfigData MosaicConfigData::from_json_spec(const std::string& json_str) {
         ip.name = jp.value("name", "inter");
         ip.src_subnet = jp.value("src_subnet", 0);
         ip.tgt_subnet = jp.value("tgt_subnet", 0);
-        ip.src_cvar = jp.value("src_cvar", 0);
+        ip.src_cvar = jp.value("src_cvar", -1);
         ip.tgt_cvar = jp.value("tgt_cvar", 0);
         ip.coupling_kind = string_to_coupling(jp.value("coupling_kind", "Linear"));
         ip.coupling_a = jp.value("coupling_a", 0.15);

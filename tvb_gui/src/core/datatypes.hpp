@@ -264,7 +264,7 @@ struct InterProjectionConfig {
   std::string name = "inter_0";
   int src_subnet = 0;
   int tgt_subnet = 0;
-  int src_cvar = 0;
+  int src_cvar = -1;  // -1 = auto from model catalog cvar_indices[0]
   int tgt_cvar = 0;
   tvb::ir::CouplingKind coupling_kind = tvb::ir::CouplingKind::Linear;
   double coupling_a = 0.15;

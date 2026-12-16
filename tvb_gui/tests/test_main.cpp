@@ -2590,6 +2590,553 @@ TVB_TEST(named_dynamical_regimes_and_cross_session_reuse) {
     CHECK(s2.run_cell(c_sim, false, /*force_sync=*/true));
     CHECK(s2.find_cell(c_sim)->state == tvb::workbench::CellState::Clean);
     CHECK(s2.find_cell(c_sim)->summary.find("MPR_Bistable(8n)+G2D_Osc(4n)") != std::string::npos);
+
+    // Verify origin-session provenance & session/branch rename!
+    CHECK(!dao.origin_session_for_datatype(mpr_gid).empty());
+    CHECK(dao.origin_session_for_datatype(mpr_gid) != s2.session_id());
+    s2.set_title("Renamed Whole-Brain Study");
+    CHECK(s2.title() == "Renamed Whole-Brain Study");
+    CHECK(s2.rename_branch("main", "baseline"));
+    CHECK(s2.branches()[0].name == "baseline");
+
+    // Verify curated literature preset (SupHopf_Critical) + bidirectional dyn.phase_plane_2d <- [REGM]!
+    const std::string c_preset = s2.add_cell("model.configure", {{"preset", "SupHopf_Critical"}}, "", true);
+    const auto* pr_c = s2.find_cell(c_preset);
+    CHECK(pr_c && pr_c->state == tvb::workbench::CellState::Clean);
+    CHECK(pr_c->payload["model"] == "SupHopf");
+    CHECK(pr_c->payload["label"] == "SupHopf_Critical");
+    CHECK(!pr_c->output_gids.empty());
+    const std::string c_pp = s2.add_cell("dyn.phase_plane_2d", {}, c_preset, true);
+    CHECK(s2.find_cell(c_pp)->state == tvb::workbench::CellState::Clean);
+    CHECK(s2.find_cell(c_pp)->payload["model"] == "SupHopf");
+  }
+}
+
+TVB_TEST(core_review_importers_hardening) {
+  const fs::path tmp = fresh_temp_dir("importers_hardening");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+
+  auto make_npy_raw = [](const std::string& hdr_body, const void* data, size_t nbytes) -> std::vector<uint8_t> {
+    std::string hdr = hdr_body;
+    while ((10u + hdr.size() + 1u) % 64u != 0u) hdr.push_back(' ');
+    hdr.push_back('\n');
+    std::vector<uint8_t> out;
+    out.insert(out.end(), {uint8_t(0x93), 'N', 'U', 'M', 'P', 'Y', 1, 0});
+    const uint16_t hl = static_cast<uint16_t>(hdr.size());
+    out.push_back(static_cast<uint8_t>(hl & 0xFFu));
+    out.push_back(static_cast<uint8_t>((hl >> 8) & 0xFFu));
+    out.insert(out.end(), hdr.begin(), hdr.end());
+    const auto* p = static_cast<const uint8_t*>(data);
+    if (p && nbytes > 0) out.insert(out.end(), p, p + nbytes);
+    return out;
+  };
+  auto make_npy = [&](const std::string& descr, const std::string& shape_str,
+                      const void* data, size_t nbytes, bool fortran = false) {
+    return make_npy_raw(
+        "{'descr': '" + descr + "', 'fortran_order': " + (fortran ? "True" : "False") +
+            ", 'shape': " + shape_str + ", }",
+        data, nbytes);
+  };
+  auto write_bytes = [](const fs::path& p, const std::vector<uint8_t>& b) {
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+  };
+  auto write_npz = [](const fs::path& p,
+                      const std::vector<std::pair<std::string, std::vector<uint8_t>>>& entries) {
+    mz_zip_archive zip{};
+    CHECK(mz_zip_writer_init_file(&zip, p.string().c_str(), 0) != 0);
+    for (const auto& [name, buf] : entries) {
+      CHECK(mz_zip_writer_add_mem(&zip, name.c_str(), buf.data(), buf.size(), MZ_DEFAULT_COMPRESSION) != 0);
+    }
+    CHECK(mz_zip_writer_finalize_archive(&zip) != 0);
+    mz_zip_writer_end(&zip);
+  };
+
+  // 1. Malicious UCS-4 integer overflow (<U4611686018427387905) and negative width (<U-1)
+  {
+    const uint64_t dummy = 0;
+    const fs::path p_ovf = tmp / "ucs4_overflow.npz";
+    write_npz(p_ovf, {{"region_labels.npy", make_npy("<U4611686018427387905", "(1,)", &dummy, 8)}});
+    CHECK(!tvb_gui::io::import_npz(dao, proj.id, p_ovf.string()).ok);
+
+    const fs::path p_neg = tmp / "ucs4_neg.npz";
+    write_npz(p_neg, {{"region_labels.npy", make_npy("<U-1", "(1,)", &dummy, 8)}});
+    CHECK(!tvb_gui::io::import_npz(dao, proj.id, p_neg.string()).ok);
+  }
+
+  // 2. Malformed shapes: unclosed "(8" and non-numeric "(8, foo)"
+  {
+    std::vector<double> d(64, 1.0);
+    const fs::path p_unclosed = tmp / "bad_shape1.npy";
+    write_bytes(p_unclosed, make_npy_raw("{'descr': '<f8', 'fortran_order': False, 'shape': (8, }",
+                                         d.data(), d.size() * sizeof(double)));
+    CHECK(!tvb_gui::io::import_projection_npy(dao, proj.id, p_unclosed.string()).ok);
+
+    const fs::path p_garbage = tmp / "bad_shape2.npy";
+    write_bytes(p_garbage, make_npy_raw("{'descr': '<f8', 'fortran_order': False, 'shape': (8, foo), }",
+                                        d.data(), d.size() * sizeof(double)));
+    CHECK(!tvb_gui::io::import_projection_npy(dao, proj.id, p_garbage.string()).ok);
+  }
+
+  // 3. Big-endian >U8 with ASCII + 2/3/4-byte UTF-8 codepoints
+  {
+    const int N = 2;
+    std::vector<double> w = {0.0, 0.5, 0.5, 0.0};
+    auto to_be32 = [](uint32_t v) -> uint32_t {
+      return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
+             ((v & 0x00FF0000u) >> 8) | ((v & 0xFF000000u) >> 24);
+    };
+    std::vector<uint32_t> u4_be(N * 8, 0u);
+    // Label 0: "A" + U+03B1 (alpha, 2-byte) + U+2014 (em-dash, 3-byte)
+    u4_be[0] = to_be32('A');
+    u4_be[1] = to_be32(0x03B1u);
+    u4_be[2] = to_be32(0x2014u);
+    // Label 1: "B" + U+1F9E0 (brain emoji, 4-byte)
+    u4_be[8] = to_be32('B');
+    u4_be[9] = to_be32(0x1F9E0u);
+
+    const fs::path p_be = tmp / "be_ucs4.npz";
+    write_npz(p_be, {
+        {"weights.npy", make_npy("<f8", "(2, 2)", w.data(), w.size() * sizeof(double))},
+        {"region_labels.npy", make_npy(">U8", "(2,)", u4_be.data(), u4_be.size() * sizeof(uint32_t))},
+    });
+    auto r = tvb_gui::io::import_npz(dao, proj.id, p_be.string());
+    CHECK(r.ok && r.imported_gids.size() == 1u);
+    if (r.ok) {
+      auto c = dao.load_connectivity(r.imported_gids[0]);
+      CHECK(c.has_value() && c->region_labels.size() == 2u);
+      CHECK(c->region_labels[0] == std::string("A\xCE\xB1\xE2\x80\x94"));
+      CHECK(c->region_labels[1] == std::string("B\xF0\x9F\xA7\xA0"));
+    }
+  }
+
+  // 4. 3D Fortran-order array rejected instead of silently scrambled
+  {
+    std::vector<double> d(8, 1.0);
+    const fs::path p_f3d = tmp / "fortran3d.npz";
+    write_npz(p_f3d, {{"data.npy", make_npy("<f8", "(2, 2, 2)", d.data(), d.size() * sizeof(double), true)}});
+    CHECK(!tvb_gui::io::import_npz(dao, proj.id, p_f3d.string()).ok);
+  }
+
+  // 5. NaN projection .npy and NaN TimeSeries .npz rejected
+  {
+    std::vector<double> bad_proj = {1.0, std::numeric_limits<double>::quiet_NaN(), 2.0, 3.0};
+    const fs::path p_nan_proj = tmp / "nan_proj.npy";
+    write_bytes(p_nan_proj, make_npy("<f8", "(2, 2)", bad_proj.data(), bad_proj.size() * sizeof(double)));
+    CHECK(!tvb_gui::io::import_projection_npy(dao, proj.id, p_nan_proj.string()).ok);
+
+    std::vector<float> bad_ts = {0.1f, std::numeric_limits<float>::quiet_NaN(), 0.3f, 0.4f};
+    const fs::path p_nan_ts = tmp / "nan_ts.npz";
+    write_npz(p_nan_ts, {{"data.npy", make_npy("<f4", "(2, 2)", bad_ts.data(), bad_ts.size() * sizeof(float))}});
+    CHECK(!tvb_gui::io::import_npz(dao, proj.id, p_nan_ts.string()).ok);
+  }
+
+  // 6. Transposed centres (3, N) rejected in Connectivity NPZ
+  {
+    const int N = 4;
+    std::vector<double> w(N * N, 0.25);
+    std::vector<double> centres_transposed(3 * N, 1.0);
+    const fs::path p_tr = tmp / "transposed_centres.npz";
+    write_npz(p_tr, {
+        {"weights.npy", make_npy("<f8", "(4, 4)", w.data(), w.size() * sizeof(double))},
+        {"centres.npy", make_npy("<f8", "(3, 4)", centres_transposed.data(), centres_transposed.size() * sizeof(double))},
+    });
+    auto r = tvb_gui::io::import_npz(dao, proj.id, p_tr.string());
+    CHECK(!r.ok);
+  }
+}
+
+TVB_TEST(core_review_project_dao_fixes) {
+  const fs::path tmp = fresh_temp_dir("dao_fixes");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto p1 = dao.ensure_default_project();
+  auto p2 = dao.create_project("Project_Two");
+  CHECK(p2.has_value());
+
+  // 1. Path-traversal type_name rejected cleanly
+  {
+    std::string err;
+    CHECK(!dao.store_json_artifact(p1.id, "../../evil", "T", "", "{}", nullptr, true, 0, {}, &err));
+    CHECK(!dao.store_json_artifact(p1.id, "bad/type", "T", "", "{}", nullptr, true, 0, {}, &err));
+    CHECK(!dao.store_json_artifact(p1.id, "bad\\type", "T", "", "{}", nullptr, true, 0, {}, &err));
+  }
+
+  // 2. store_json_artifact upsert preserves user_tag_5 (origin session), subject, state
+  std::string reg_gid;
+  {
+    std::string err;
+    CHECK(dao.store_json_artifact(p1.id, "DynamicalRegime", "SharedRegime", "[SupHopf]",
+                                  R"({"label":"SharedRegime","model":"SupHopf"})",
+                                  &reg_gid, true, 0, {}, &err));
+    CHECK(!reg_gid.empty());
+    CHECK(dao.tag_datatype_origin_session(reg_gid, "abcd1234"));
+    CHECK(dao.origin_session_for_datatype(reg_gid) == "abcd1234");
+    auto rec0 = dao.find_record(reg_gid);
+    CHECK(rec0.has_value());
+    std::array<std::string, 5> tags = {"tag1", "", "", "", rec0->user_tags[4]};
+    CHECK(dao.update_datatype_metadata(reg_gid, "SharedRegime", "SubjA", "FINAL", tags, &err));
+
+    // Upsert by title -> same GID, preserves origin session, subject, state, user_tag_1!
+    std::string reg_gid2;
+    CHECK(dao.store_json_artifact(p1.id, "DynamicalRegime", "SharedRegime", "[SupHopf]",
+                                  R"({"label":"SharedRegime","model":"SupHopf","v":2})",
+                                  &reg_gid2, true, 0, {}, &err));
+    CHECK(reg_gid2 == reg_gid);
+    auto rec1 = dao.find_record(reg_gid);
+    CHECK(rec1.has_value());
+    CHECK(rec1->subject == "SubjA");
+    CHECK(rec1->state == "FINAL");
+    CHECK(rec1->user_tags[0] == "tag1");
+    CHECK(dao.origin_session_for_datatype(reg_gid) == "abcd1234");
+  }
+
+  // 3. Cross-project linked isolation: upsert in p2 MUST NOT overwrite p1's linked record
+  {
+    std::string err;
+    CHECK(dao.link_datatype_to_project(reg_gid, p2->id, &err));
+    std::string p2_gid;
+    CHECK(dao.store_json_artifact(p2->id, "DynamicalRegime", "SharedRegime", "[SupHopf]",
+                                  R"({"label":"SharedRegime","model":"MontbrioPazoRoxin"})",
+                                  &p2_gid, true, 0, {}, &err));
+    CHECK(!p2_gid.empty() && p2_gid != reg_gid);
+    auto p1_txt = dao.load_json_artifact(reg_gid);
+    CHECK(p1_txt.has_value() && p1_txt->find("SupHopf") != std::string::npos);
+  }
+
+  // 4. update_datatype_metadata: returns false on unknown GID, and syncs DynamicalRegime JSON label
+  {
+    std::string err;
+    std::array<std::string, 5> empty_tags{};
+    CHECK(!dao.update_datatype_metadata("00000000-0000-0000-0000-000000000000",
+                                        "Nope", "S", "RAW_DATA", empty_tags, &err));
+
+    auto rec = dao.find_record(reg_gid);
+    CHECK(rec.has_value());
+    CHECK(dao.update_datatype_metadata(reg_gid, "RenamedRegime", rec->subject, rec->state, rec->user_tags, &err));
+    auto txt = dao.load_json_artifact(reg_gid);
+    CHECK(txt.has_value());
+    auto j = nlohmann::json::parse(*txt);
+    CHECK(j["label"].get<std::string>() == "RenamedRegime");
+  }
+
+  // 5. list_datatypes LIKE wildcard escaping
+  {
+    const auto pct = dao.list_datatypes(p1.id, "%");
+    CHECK(pct.empty());
+    const auto und = dao.list_datatypes(p1.id, "Dynamical_egime");
+    CHECK(und.empty());
+  }
+
+  // 6. delete_project deletes associated sessions
+  {
+    std::string err;
+    CHECK(dao.save_session_json("sess_p2", p2->id, "P2 Session", "main", "{}", &err));
+    CHECK(dao.list_sessions(p2->id).size() == 1u);
+    CHECK(dao.delete_project(p2->id, &err));
+    CHECK(dao.list_sessions(p2->id).empty());
+    CHECK(!dao.load_session_json("sess_p2").has_value());
+  }
+
+  // 7. Relative storage_root_: load_json_artifact & delete_datatype
+  {
+    struct CwdGuard {
+      fs::path prev;
+      ~CwdGuard() {
+        std::error_code ec;
+        fs::current_path(prev, ec);
+      }
+    } guard{fs::current_path()};
+
+    std::error_code ec;
+    fs::current_path(tmp, ec);
+    CHECK(!ec);
+    tvb_gui::dao::ProjectDao rdao("rel_storage");
+    CHECK(rdao.open());
+    auto rp = rdao.ensure_default_project();
+    std::string gid, err;
+    CHECK(rdao.store_json_artifact(rp.id, "DynamicalRegime", "RelReg", "[SupHopf]",
+                                   R"({"label":"RelReg","model":"SupHopf"})",
+                                   &gid, true, 0, {}, &err));
+    auto loaded = rdao.load_json_artifact(gid, &err);
+    CHECK(loaded.has_value() && loaded->find("RelReg") != std::string::npos);
+    auto rrec = rdao.find_record(gid);
+    CHECK(rrec.has_value() && fs::exists(rrec->h5_path, ec));
+    const std::string saved_file = rrec->h5_path;
+    CHECK(rdao.delete_datatype(rp.id, gid, &err));
+    CHECK(!fs::exists(saved_file, ec));
+  }
+}
+
+TVB_TEST(core_review_session_dag_fixes) {
+  const fs::path tmp = fresh_temp_dir("dag_fixes");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, nullptr);
+
+  tvb::workbench::SessionDAG dag;
+  dag.bind(&wb, &dao, proj.id, nullptr);
+  dag.new_session("DAG Hardening");
+
+  // 1. set_cell_params batch API applies multiple params atomically in one rerun
+  const std::string c_conn = dag.add_cell("conn.synthetic", {{"n_regions", 6}}, "", true);
+  CHECK(dag.find_cell(c_conn)->state == tvb::workbench::CellState::Clean);
+  const std::string prev_gid = dag.find_cell(c_conn)->output_gids[0];
+  dag.set_cell_params(c_conn, {{"n_regions", 10}, {"speed", 7.5}});
+  {
+    const auto* cc = dag.find_cell(c_conn);
+    CHECK(cc && cc->state == tvb::workbench::CellState::Clean);
+    CHECK(cc->output_gids[0] != prev_gid);
+    CHECK(cc->payload["n_regions"].get<int>() == 10);
+    CHECK_NEAR(cc->payload["speed"].get<double>(), 7.5, 1e-6);
+  }
+
+  // 2. Cycle rejection (self-bind and 2-node cycle) + unbind clears params
+  const std::string c_sl = dag.add_cell("conn.slice", {{"start_idx", 0}, {"end_idx", 6}}, c_conn, true);
+  CHECK(dag.find_cell(c_sl)->state == tvb::workbench::CellState::Clean);
+  CHECK(dag.find_cell(c_sl)->input_bindings.at("conn_gid") == "cell:" + c_conn);
+
+  // Self-binding rejected
+  dag.set_cell_binding(c_sl, "conn_gid", "cell:" + c_sl);
+  CHECK(dag.find_cell(c_sl)->input_bindings.at("conn_gid") == "cell:" + c_conn);
+
+  // 2-node cycle rejected (c_conn -> c_sl; binding c_conn to c_sl must be rejected)
+  dag.set_cell_binding(c_conn, "conn_gid", "cell:" + c_sl);
+  CHECK(!dag.find_cell(c_conn)->input_bindings.count("conn_gid"));
+
+  // Unbind clears both input_bindings AND params
+  dag.set_cell_param(c_sl, "conn_gid", "cell:" + c_conn);
+  CHECK(dag.find_cell(c_sl)->params.contains("conn_gid"));
+  dag.set_cell_binding(c_sl, "conn_gid", "");
+  CHECK(!dag.find_cell(c_sl)->input_bindings.count("conn_gid"));
+  CHECK(!dag.find_cell(c_sl)->params.contains("conn_gid"));
+  // Re-bind for branch tests
+  dag.set_cell_binding(c_sl, "conn_gid", "cell:" + c_conn);
+  CHECK(dag.find_cell(c_sl)->state == tvb::workbench::CellState::Clean);
+
+  // 3. Cross-branch staleness & remove_cell re-anchoring forked branch
+  const std::string b2 = dag.fork_branch(c_sl, "SideBranch");
+  const std::string c_sub = dag.add_cell("mosaic.add_subnetwork", {{"nodes", "all"}}, c_sl, true);
+  CHECK(dag.find_cell(c_sub)->state == tvb::workbench::CellState::Clean);
+  CHECK(dag.find_cell(c_sub)->input_bindings.at("conn_gid") == "cell:" + c_sl);
+
+  // Switch back to main and edit c_conn -> c_sub on SideBranch must become Stale!
+  CHECK(dag.switch_branch("main"));
+  dag.set_cell_param(c_conn, "speed", 8.0);
+  CHECK(dag.find_cell(c_sub)->state == tvb::workbench::CellState::Stale);
+
+  // Remove c_sl on main -> SideBranch re-anchored to c_conn, and c_sub's binding to c_sl cleared
+  CHECK(dag.remove_cell(c_sl));
+  CHECK(!dag.find_cell(c_sub)->input_bindings.count("conn_gid"));
+  {
+    const auto b2_cells = dag.branch_cells(b2);
+    CHECK(b2_cells.size() == 2u);
+    CHECK(b2_cells[0]->id == c_conn);
+    CHECK(b2_cells[1]->id == c_sub);
+  }
+
+  // 4. Stale upstream blocks downstream auto-rerun
+  {
+    const std::string c_a = dag.add_cell("conn.synthetic", {{"n_regions", 6}}, "", true);
+    const std::string c_b = dag.add_cell("conn.slice", {{"start_idx", 0}, {"end_idx", 4}}, c_a, true);
+    CHECK(dag.find_cell(c_b)->state == tvb::workbench::CellState::Clean);
+    dag.find_cell_mut(c_a)->state = tvb::workbench::CellState::Stale;
+    dag.set_cell_param(c_b, "end_idx", 3);
+    // c_b MUST remain Stale because its upstream c_a is Stale!
+    CHECK(dag.find_cell(c_b)->state == tvb::workbench::CellState::Stale);
+  }
+
+  // 5. Deleted DynamicalRegime GID errors instead of silent fallback
+  {
+    const std::string c_reg = dag.add_cell("model.configure", {{"preset", "SupHopf_Critical"}}, "", true);
+    CHECK(dag.find_cell(c_reg)->state == tvb::workbench::CellState::Clean);
+    CHECK(dag.find_cell(c_reg)->output_gids.size() == 1u);
+    CHECK(dag.find_cell(c_reg)->output_types.size() == 1u);
+    CHECK(dag.find_cell(c_reg)->output_types[0] == "DynamicalRegime");
+    const std::string reg_gid = dag.find_cell(c_reg)->output_gids[0];
+
+    const std::string c_m = dag.add_cell("mosaic.add_subnetwork", {{"nodes", "all"}}, c_conn, true);
+    dag.set_cell_binding(c_m, "dyn_range", "gid:" + reg_gid);
+    CHECK(dag.find_cell(c_m)->state == tvb::workbench::CellState::Clean);
+
+    // Delete the DynamicalRegime from DAO and re-run c_m -> MUST error!
+    CHECK(dao.delete_datatype(proj.id, reg_gid));
+    CHECK(!dag.run_cell(c_m, false, true));
+    CHECK(dag.find_cell(c_m)->state == tvb::workbench::CellState::Error);
+    CHECK(dag.find_cell(c_m)->error.find("not found") != std::string::npos);
+  }
+}
+
+TVB_TEST(core_review_tools_and_datatypes_fixes) {
+  const fs::path tmp = fresh_temp_dir("tools_fixes");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, nullptr);
+
+  // 1. Every spec_data_load_tvb_dataset choice resolves in builtin_tvb_data_catalog (or starter_pack)
+  {
+    const auto* spec = wb.find_tool("data.load_tvb_dataset");
+    CHECK(spec != nullptr && !spec->params.empty());
+    const auto& cat = tvb_gui::io::builtin_tvb_data_catalog();
+    bool saw_surf16k = false;
+    for (const auto& choice : spec->params[0].enum_choices) {
+      CHECK(choice != "cortex_16384");
+      if (choice == "surf_16k") saw_surf16k = true;
+      if (choice == "starter_pack") continue;
+      bool found = false;
+      for (const auto& item : cat) {
+        if (item.id == choice) {
+          found = true;
+          break;
+        }
+      }
+      CHECK(found);
+    }
+    CHECK(saw_surf16k);
+  }
+
+  // 2. SupHopf_Critical preset preserves dt=0.5, nsig=0.005 -> dyn.continue_1d & dyn.continue_codim2
+  //    succeed via dyn_range -> mosaic.add_subnetwork inherits dt & nsig
+  {
+    tvb::workbench::SessionDAG dag;
+    dag.bind(&wb, &dao, proj.id, nullptr);
+    dag.new_session("SupHopf Inheritance");
+
+    const std::string c_reg = dag.add_cell("model.configure", {{"preset", "SupHopf_Critical"}}, "", true);
+    const auto* rc = dag.find_cell(c_reg);
+    CHECK(rc && rc->state == tvb::workbench::CellState::Clean);
+    CHECK(rc->payload["model"] == "SupHopf");
+    CHECK_NEAR(rc->payload["dynamics_range"]["dt"].get<double>(), 0.5, 1e-9);
+    CHECK_NEAR(rc->payload["dynamics_range"]["noise_nsig"].get<double>(), 0.005, 1e-9);
+    CHECK(rc->output_gids.size() == 1u && rc->output_types.size() == 1u &&
+          rc->output_types[0] == "DynamicalRegime");
+
+    const std::string c_c1 = dag.add_cell("dyn.continue_1d", {{"continue_lc", false}}, c_reg, true);
+    const auto* c1 = dag.find_cell(c_c1);
+    if (c1 && !c1->error.empty()) std::cerr << "  SupHopf c1 err: " << c1->error << "\n";
+    CHECK(c1 && c1->state == tvb::workbench::CellState::Clean);
+    CHECK(c1->payload["model"] == "SupHopf");
+    CHECK(c1->payload["param_name"] == "a");
+    CHECK(c1->payload["n_hb"].get<int>() >= 1);
+
+    const std::string c_c2 = dag.add_cell("dyn.continue_codim2", {}, c_reg, true);
+    const auto* c2 = dag.find_cell(c_c2);
+    if (c2 && !c2->error.empty()) std::cerr << "  SupHopf c2 err: " << c2->error << "\n";
+    CHECK(c2 && c2->state == tvb::workbench::CellState::Clean);
+    CHECK(c2->payload["model"] == "SupHopf");
+    CHECK(c2->payload["param1"] == "a");
+    CHECK(c2->payload["param2"] == "omega");
+
+    const std::string c_conn = dag.add_cell("conn.synthetic", {{"n_regions", 6}}, c_reg, true);
+    const std::string c_sub = dag.add_cell("mosaic.add_subnetwork", {{"nodes", "all"}}, c_conn, true);
+    const auto* sc = dag.find_cell(c_sub);
+    CHECK(sc && sc->state == tvb::workbench::CellState::Clean);
+    auto mos = dao.load_mosaic(sc->output_gids[0]);
+    CHECK(mos.has_value() && mos->subnets.size() == 1u);
+    CHECK(mos->subnets[0].model_name == "SupHopf");
+    CHECK_NEAR(mos->subnets[0].dt, 0.5, 1e-9);
+    CHECK_NEAR(mos->subnets[0].noise_nsig, 0.005, 1e-9);
+  }
+
+  // 3. ReducedSetFitzHughNagumo 1-node model.configure preview succeeds (derived_data + n_modes)
+  {
+    auto r = wb.invoke_tool("model.configure",
+                            {{"model", "ReducedSetFitzHughNagumo"},
+                             {"label", "RSFHN_Preview"},
+                             {"dt", 0.2},
+                             {"preview_ms", 60.0}});
+    CHECK(r.ok);
+    CHECK(!r.scenes.empty() && !r.scenes[0].polylines.empty());
+    CHECK(r.created_gids.size() == 1u && r.created_types.size() == 1u &&
+          r.created_types[0] == "DynamicalRegime");
+  }
+
+  // 4. parse_node_selector_expr malformed inputs rejected cleanly; inclusive "0-3" works
+  {
+    auto c = wb.invoke_tool("conn.synthetic", {{"n_regions", 8}});
+    CHECK(c.ok);
+    const std::string cgid = c.payload["conn_gid"].get<std::string>();
+
+    for (const char* bad : {"-", "foo:bar", "0:10:2", "999999999999"}) {
+      auto r = wb.invoke_tool("mosaic.add_subnetwork",
+                              {{"conn_gid", cgid}, {"nodes", bad}});
+      CHECK(!r.ok && !r.error.empty());
+    }
+    auto r_inc = wb.invoke_tool("mosaic.add_subnetwork",
+                                {{"conn_gid", cgid}, {"nodes", "0-3"}});
+    CHECK(r_inc.ok);
+    auto m_inc = dao.load_mosaic(r_inc.payload["mosaic_gid"].get<std::string>());
+    CHECK(m_inc.has_value() && m_inc->subnets[0].node_indices == (std::vector<int32_t>{0, 1, 2, 3}));
+
+    // Unknown stimulus kind rejected
+    auto r_bad_stim = wb.invoke_tool("mosaic.add_stimulus",
+                                     {{"mosaic_gid", r_inc.payload["mosaic_gid"]},
+                                      {"kind", "DoubleGaussian"}});
+    CHECK(!r_bad_stim.ok);
+  }
+
+  // 5. param.space rejects duplicate axes and swaps inverted explicit bounds
+  {
+    auto c = wb.invoke_tool("conn.synthetic", {{"n_regions", 6}});
+    auto m = wb.invoke_tool("mosaic.add_subnetwork",
+                            {{"conn_gid", c.payload["conn_gid"]}, {"nodes", "all"}});
+    CHECK(m.ok);
+    const std::string mgid = m.payload["mosaic_gid"].get<std::string>();
+
+    auto dup = wb.invoke_tool("param.space",
+                              {{"mosaic_gid", mgid},
+                               {"axis0_key", "s0.intra.a"},
+                               {"axis1_key", "s0.intra.a"}});
+    CHECK(!dup.ok);
+
+    auto inv = wb.invoke_tool("param.space",
+                              {{"mosaic_gid", mgid},
+                               {"axis0_key", "s0.intra.a"},
+                               {"axis0_lo", 0.8},
+                               {"axis0_hi", 0.2},
+                               {"axis1_key", "none"}});
+    CHECK(inv.ok);
+    CHECK_NEAR(inv.payload["parameter_space"]["axes"][0]["lo"].get<double>(), 0.2, 1e-9);
+    CHECK_NEAR(inv.payload["parameter_space"]["axes"][0]["hi"].get<double>(), 0.8, 1e-9);
+  }
+
+  // 6. JansenRit src_cvar = -1 auto-couples from y1 (index 1), not y0 (index 0)
+  {
+    auto c = wb.invoke_tool("conn.synthetic", {{"n_regions", 6}});
+    const std::string cgid = c.payload["conn_gid"].get<std::string>();
+    auto m0 = wb.invoke_tool("mosaic.add_subnetwork",
+                             {{"conn_gid", cgid}, {"name", "jr"}, {"model", "JansenRit"}, {"nodes", "0:3"}});
+    auto m1 = wb.invoke_tool("mosaic.add_subnetwork",
+                             {{"mosaic_gid", m0.payload["mosaic_gid"]},
+                              {"name", "g2d"},
+                              {"model", "Generic2dOscillator"},
+                              {"nodes", "3:6"}});
+    auto mp = wb.invoke_tool("mosaic.add_projection",
+                             {{"mosaic_gid", m1.payload["mosaic_gid"]},
+                              {"src_subnet", 0},
+                              {"tgt_subnet", 1},
+                              {"coupling_a", 0.1}});
+    CHECK(mp.ok);
+    auto mos = dao.load_mosaic(mp.payload["mosaic_gid"].get<std::string>());
+    auto conn = dao.load_connectivity(cgid);
+    CHECK(mos.has_value() && conn.has_value());
+    CHECK(mos->inter_projections.size() == 1u);
+    CHECK(mos->inter_projections[0].src_cvar == -1);
+    std::string lerr;
+    auto lowered = mos->lower_to_ir(*conn, nullptr, nullptr, nullptr, nullptr, &lerr);
+    CHECK(lowered.has_value());
+    if (lowered) {
+      // Projections: 0 = intra(jr), 1 = intra(g2d), 2 = inter(jr -> g2d)
+      CHECK(lowered->net.projections.size() == 3u);
+      CHECK(!lowered->net.projections[2].channels.empty());
+      CHECK(lowered->net.projections[2].channels[0].src_cvars == (std::vector<int>{1}));
+    }
   }
 }
 

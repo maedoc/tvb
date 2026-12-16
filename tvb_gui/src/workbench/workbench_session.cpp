@@ -513,8 +513,10 @@ WorkflowResult WorkbenchSession::run_workflow(const std::string& workflow_id,
 
     ToolResult sr = invoke_tool(step.tool_id, p, cancel_flag);
     for (const auto& sc : sr.scenes) wr.scenes.push_back(sc);
-    for (const auto& g : sr.created_gids) wr.created_gids.push_back(g);
-    for (const auto& t : sr.created_types) wr.created_types.push_back(t);
+    for (size_t gi = 0; gi < sr.created_gids.size(); ++gi) {
+      wr.created_gids.push_back(sr.created_gids[gi]);
+      wr.created_types.push_back(gi < sr.created_types.size() ? sr.created_types[gi] : std::string("Unknown"));
+    }
 
     if (sr.payload.is_object()) {
       for (auto it = sr.payload.begin(); it != sr.payload.end(); ++it) {

@@ -382,6 +382,8 @@ std::string now_iso_utc() {
   return std::string(buf);
 }
 
+constexpr uint64_t kMaxJsonArtifactBytes = 16ULL * 1024ULL * 1024ULL;  // 16 MiB cap
+
 std::string escape_like_prefix(const std::string& raw) {
   std::string out;
   out.reserve(raw.size() + 4);
@@ -391,6 +393,98 @@ std::string escape_like_prefix(const std::string& raw) {
   }
   out.push_back('%');
   return out;
+}
+
+std::string escape_like_contains(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size() + 6);
+  out.push_back('%');
+  for (char c : raw) {
+    if (c == '\\' || c == '%' || c == '_') out.push_back('\\');
+    out.push_back(c);
+  }
+  out.push_back('%');
+  return out;
+}
+
+bool is_valid_artifact_type_name(const std::string& s) {
+  if (s.empty()) return false;
+  for (unsigned char c : s) {
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '_')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool write_file_atomic(const fs::path& dst, const std::string& content, std::string* err) {
+  std::error_code ec;
+  if (dst.has_parent_path()) {
+    fs::create_directories(dst.parent_path(), ec);
+  }
+  fs::path tmp = dst;
+  tmp += ".tmp." + Uuid::generate().to_hex32().substr(0, 12);
+  {
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      if (err) *err = "Failed opening temp artifact file: " + tmp.string();
+      return false;
+    }
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    ofs.flush();
+    if (!ofs) {
+      ofs.close();
+      fs::remove(tmp, ec);
+      if (err) *err = "Failed flushing temp artifact file: " + tmp.string();
+      return false;
+    }
+  }
+  fs::rename(tmp, dst, ec);
+  if (ec) {
+    std::error_code rm_ec;
+    fs::remove(tmp, rm_ec);
+    if (err) *err = "Failed renaming artifact file into place: " + ec.message();
+    return false;
+  }
+  return true;
+}
+
+bool is_path_within_root(const fs::path& candidate, const fs::path& root) {
+  std::error_code ec1, ec2;
+  fs::path c = fs::weakly_canonical(candidate, ec1).lexically_normal();
+  fs::path r = fs::weakly_canonical(root, ec2).lexically_normal();
+  if (ec1 || ec2 || r.empty()) return false;
+  while (r.has_relative_path() && r.filename().empty()) {
+    r = r.parent_path();
+  }
+  auto it_r = r.begin();
+  auto it_c = c.begin();
+  for (; it_r != r.end(); ++it_r, ++it_c) {
+    if (it_c == c.end() || *it_c != *it_r) return false;
+  }
+  return it_c != c.end();
+}
+
+static std::string resolve_stored_h5_path(const std::string& storage_root,
+                                          const std::string& stored) {
+  if (stored.empty()) return stored;
+  std::error_code ec;
+  fs::path p(stored);
+  if (p.is_relative()) {
+    if (fs::exists(p, ec)) return stored;
+    return (fs::path(storage_root) / p).string();
+  }
+  if (fs::exists(p, ec)) return stored;
+  // iOS app updates rotate the sandbox container UUID; also supports relocated storage folders.
+  for (const char* marker : {"/PROJECTS/", "\\PROJECTS\\"}) {
+    const size_t pos = stored.find(marker);
+    if (pos != std::string::npos) {
+      fs::path rerooted = fs::path(storage_root) / stored.substr(pos + 1);
+      if (fs::exists(rerooted, ec)) return rerooted.string();
+    }
+  }
+  return stored;
 }
 
 SessionRecord read_session_row(sqlite3_stmt* s) {
@@ -694,6 +788,7 @@ bool ProjectDao::delete_project(int64_t project_id, std::string* err) {
         !run_del("DELETE FROM TVB_STUDIO_PROVENANCE WHERE fk_project=?1;") ||
         !run_del("DELETE FROM DATA_TYPES WHERE fk_from_operation IN (SELECT id FROM OPERATIONS WHERE fk_from_project=?1);") ||
         !run_del("DELETE FROM OPERATIONS WHERE fk_from_project=?1;") ||
+        !run_del("DELETE FROM sessions WHERE project_id=?1;") ||
         !run_del("DELETE FROM PROJECTS WHERE id=?1;")) {
       return false;
     }
@@ -1318,78 +1413,104 @@ bool ProjectDao::store_json_artifact(int64_t project_id,
                                      int64_t op_id,
                                      const std::vector<std::string>& inputs,
                                      std::string* err) {
-  if (op_id <= 0) op_id = register_operation(project_id, "Save" + type_name, "4-FINISHED", inputs);
+  const std::string clean_type = type_name.empty() ? "DynamicalRegime" : type_name;
+  if (!is_valid_artifact_type_name(clean_type)) {
+    if (err) *err = "Invalid JSON artifact type_name: " + type_name;
+    return false;
+  }
+  if (json_text.size() > kMaxJsonArtifactBytes) {
+    if (err) *err = "JSON artifact exceeds maximum allowed size (16 MiB).";
+    return false;
+  }
+
+  if (op_id <= 0) op_id = register_operation(project_id, "Save" + clean_type, "4-FINISHED", inputs);
+
+  std::lock_guard<std::mutex> lock(db_mutex_);
+  if (!db_) {
+    if (err) *err = "Database not open.";
+    return false;
+  }
+  ScopedTxn txn(db_);
+  if (!txn.begin(err)) return false;
+
+  std::string pname = "Default_Project";
+  {
+    Stmt qp(db_, "SELECT name FROM PROJECTS WHERE id=?1;");
+    if (qp) {
+      sqlite3_bind_int64(qp.get(), 1, project_id);
+      if (sqlite3_step(qp.get()) == SQLITE_ROW) {
+        std::string n = col_text(qp.get(), 0);
+        if (!n.empty()) pname = std::move(n);
+      }
+    }
+  }
+
+  JsonArtifactTraits dt;
+  dt.type_name_str = clean_type;
+  dt.title = title.empty() ? clean_type : title;
 
   Uuid gid = Uuid::generate();
   std::string existing_path;
+  bool found_existing = false;
   if (upsert_by_title && !title.empty()) {
-    const auto existing = list_datatypes(project_id, type_name);
-    for (const auto& rec : existing) {
-      if (rec.title == title && !rec.gid.empty()) {
-        if (auto parsed = Uuid::parse(rec.gid)) {
-          gid = *parsed;
-          existing_path = rec.h5_path;
-          break;
+    Stmt qex(db_,
+             "SELECT d.gid, COALESCE(f.h5_path, ''), COALESCE(d.subject, ''), COALESCE(d.state, ''), "
+             "COALESCE(d.user_tag_1, ''), COALESCE(d.user_tag_2, ''), COALESCE(d.user_tag_3, ''), "
+             "COALESCE(d.user_tag_4, ''), COALESCE(d.user_tag_5, '') "
+             "FROM DATA_TYPES d JOIN TVB_STUDIO_FILES f ON d.gid = f.gid "
+             "WHERE f.fk_project = ?1 AND d.type = ?2 AND f.title = ?3 LIMIT 1;");
+    if (!qex) {
+      if (err) *err = sqlite3_errmsg(db_);
+      return false;
+    }
+    sqlite3_bind_int64(qex.get(), 1, project_id);
+    bind_text(qex.get(), 2, clean_type);
+    bind_text(qex.get(), 3, title);
+    if (sqlite3_step(qex.get()) == SQLITE_ROW) {
+      const std::string gstr = col_text(qex.get(), 0);
+      if (auto parsed = Uuid::parse(gstr)) {
+        gid = *parsed;
+        existing_path = resolve_stored_h5_path(storage_root_, col_text(qex.get(), 1));
+        dt.subject = col_text(qex.get(), 2);
+        const std::string st = col_text(qex.get(), 3);
+        if (!st.empty()) dt.state = st;
+        for (int i = 0; i < 5; ++i) {
+          dt.user_tags[static_cast<size_t>(i)] = col_text(qex.get(), 4 + i);
         }
+        found_existing = true;
       }
     }
   }
   if (gid.is_null()) gid = Uuid::generate();
-
-  JsonArtifactTraits dt;
-  dt.type_name_str = type_name.empty() ? "DynamicalRegime" : type_name;
   dt.gid = gid;
-  dt.title = title.empty() ? dt.type_name_str : title;
 
   std::string json_path = existing_path;
+  bool created_new_file = false;
   if (json_path.empty()) {
-    std::string h5_like = make_datatype_h5_path(project_id, op_id, dt);
-    if (h5_like.size() > 3 && h5_like.substr(h5_like.size() - 3) == ".h5") {
-      json_path = h5_like.substr(0, h5_like.size() - 3) + ".json";
-    } else {
-      json_path = h5_like + ".json";
-    }
-  }
-  {
+    const fs::path op_dir =
+        fs::path(project_folder(pname)) / std::to_string(std::max<int64_t>(1, op_id));
+    const std::string short_hex = dt.gid.to_hex32().substr(0, 12);
+    json_path = (op_dir / (dt.type_name() + "_" + short_hex + ".json")).string();
+    created_new_file = true;
+  } else {
     std::error_code ec;
-    fs::create_directories(fs::path(json_path).parent_path(), ec);
-    std::ofstream ofs(json_path, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
-      if (err) *err = "Failed writing JSON artifact to " + json_path;
-      return false;
-    }
-    ofs.write(json_text.data(), static_cast<std::streamsize>(json_text.size()));
-    if (!ofs) {
-      if (err) *err = "Failed flushing JSON artifact to " + json_path;
-      return false;
-    }
+    created_new_file = !found_existing && !fs::exists(json_path, ec);
   }
 
-  if (!insert_datatype_common(project_id, dt, json_path, shape_summary, op_id, inputs, nullptr, err)) {
+  if (!write_file_atomic(fs::path(json_path), json_text, err)) {
+    return false;
+  }
+
+  if (!insert_datatype_common_locked(project_id, dt, json_path, shape_summary, op_id, inputs, nullptr, err) ||
+      !txn.commit(err)) {
+    if (created_new_file) {
+      std::error_code ec;
+      fs::remove(json_path, ec);
+    }
     return false;
   }
   if (out_gid) *out_gid = gid.str();
   return true;
-}
-
-static std::string resolve_stored_h5_path(const std::string& storage_root,
-                                          const std::string& stored) {
-  if (stored.empty()) return stored;
-  std::error_code ec;
-  fs::path p(stored);
-  if (p.is_relative()) {
-    return (fs::path(storage_root) / p).string();
-  }
-  if (fs::exists(p, ec)) return stored;
-  // iOS app updates rotate the sandbox container UUID; also supports relocated storage folders.
-  for (const char* marker : {"/PROJECTS/", "\\PROJECTS\\"}) {
-    const size_t pos = stored.find(marker);
-    if (pos != std::string::npos) {
-      fs::path rerooted = fs::path(storage_root) / stored.substr(pos + 1);
-      if (fs::exists(rerooted, ec)) return rerooted.string();
-    }
-  }
-  return stored;
 }
 
 std::optional<std::string> ProjectDao::load_json_artifact(const std::string& gid, std::string* err) {
@@ -1398,15 +1519,57 @@ std::optional<std::string> ProjectDao::load_json_artifact(const std::string& gid
     if (err) *err = "JSON artifact not found: " + gid;
     return std::nullopt;
   }
-  const std::string resolved = resolve_stored_h5_path(storage_root_, rec->h5_path);
-  std::ifstream ifs(resolved, std::ios::binary);
+  const std::string& resolved = rec->h5_path;
+  std::ifstream ifs(resolved, std::ios::binary | std::ios::ate);
   if (!ifs) {
     if (err) *err = "Failed opening JSON artifact file: " + resolved;
     return std::nullopt;
   }
-  std::ostringstream ss;
-  ss << ifs.rdbuf();
-  return ss.str();
+  const std::streamoff sz = ifs.tellg();
+  if (sz < 0) {
+    if (err) *err = "Failed determining JSON artifact file size: " + resolved;
+    return std::nullopt;
+  }
+  if (static_cast<uint64_t>(sz) > kMaxJsonArtifactBytes) {
+    if (err) *err = "JSON artifact exceeds maximum allowed size (16 MiB): " + resolved;
+    return std::nullopt;
+  }
+  std::string out(static_cast<size_t>(sz), '\0');
+  ifs.seekg(0, std::ios::beg);
+  if (sz > 0) {
+    ifs.read(out.data(), sz);
+  }
+  if (ifs.bad() || (sz > 0 && !ifs)) {
+    if (err) *err = "Failed reading JSON artifact file: " + resolved;
+    return std::nullopt;
+  }
+  return out;
+}
+
+std::string ProjectDao::extract_origin_session_id(const DataTypeRecord& rec) {
+  const std::string& tag = rec.user_tags[4];
+  if (tag.rfind("sess:", 0) == 0 && tag.size() > 5u) {
+    return tag.substr(5);
+  }
+  return {};
+}
+
+bool ProjectDao::tag_datatype_origin_session(const std::string& gid, const std::string& session_id) {
+  if (gid.empty() || session_id.empty()) return false;
+  std::lock_guard<std::mutex> lock(db_mutex_);
+  if (!db_) return false;
+  Stmt st(db_, "UPDATE DATA_TYPES SET user_tag_5 = ?1 WHERE gid = ?2 AND (user_tag_5 IS NULL OR user_tag_5 = '');");
+  if (!st) return false;
+  bind_text(st.get(), 1, "sess:" + session_id);
+  bind_text(st.get(), 2, gid);
+  return sqlite3_step(st.get()) == SQLITE_DONE;
+}
+
+std::string ProjectDao::origin_session_for_datatype(const std::string& gid) {
+  if (auto rec = find_record(gid)) {
+    return extract_origin_session_id(*rec);
+  }
+  return {};
 }
 
 std::optional<DataTypeRecord> ProjectDao::find_record(const std::string& gid) {
@@ -1485,14 +1648,14 @@ std::vector<DataTypeRecord> ProjectDao::list_datatypes(int64_t project_id,
       "COALESCE(d.user_tag_4, ''), COALESCE(d.user_tag_5, ''), COALESCE(f.fk_project, 0) "
       "FROM DATA_TYPES d JOIN TVB_STUDIO_FILES f ON d.gid = f.gid "
       "WHERE (f.fk_project = ?1 OR d.id IN (SELECT fk_from_datatype FROM LINKS WHERE fk_to_project = ?1))";
-  if (!type_filter.empty()) sql += " AND d.type LIKE ?2";
+  if (!type_filter.empty()) sql += " AND d.type LIKE ?2 ESCAPE '\\'";
   sql += " ORDER BY d.id ASC;";
 
   Stmt st(db_, sql.c_str());
   if (!st) return out;
   sqlite3_bind_int64(st.get(), 1, project_id);
   if (!type_filter.empty()) {
-    const std::string pat = "%" + type_filter + "%";
+    const std::string pat = escape_like_contains(type_filter);
     bind_text(st.get(), 2, pat);
   }
   while (sqlite3_step(st.get()) == SQLITE_ROW) {
@@ -1574,6 +1737,10 @@ bool ProjectDao::update_datatype_metadata(const std::string& gid,
     if (err) *err = sqlite3_errmsg(db_);
     return false;
   }
+  if (sqlite3_changes(db_) <= 0) {
+    if (err) *err = "Datatype not found: " + gid;
+    return false;
+  }
   if (!title.empty()) {
     Stmt sf(db_, "UPDATE TVB_STUDIO_FILES SET title=?1 WHERE gid=?2;");
     if (!sf) {
@@ -1585,6 +1752,50 @@ bool ProjectDao::update_datatype_metadata(const std::string& gid,
     if (sqlite3_step(sf.get()) != SQLITE_DONE) {
       if (err) *err = sqlite3_errmsg(db_);
       return false;
+    }
+
+    // If renaming a DynamicalRegime JSON artifact, keep its internal "label" in sync
+    std::string dtype, stored_path;
+    {
+      Stmt q(db_,
+             "SELECT d.type, COALESCE(f.h5_path, '') FROM DATA_TYPES d "
+             "LEFT JOIN TVB_STUDIO_FILES f ON d.gid = f.gid WHERE d.gid=?1;");
+      if (q) {
+        bind_text(q.get(), 1, gid);
+        if (sqlite3_step(q.get()) == SQLITE_ROW) {
+          dtype = col_text(q.get(), 0);
+          stored_path = col_text(q.get(), 1);
+        }
+      }
+    }
+    if (dtype == "DynamicalRegime" && !stored_path.empty()) {
+      const std::string resolved = resolve_stored_h5_path(storage_root_, stored_path);
+      std::ifstream ifs(resolved, std::ios::binary | std::ios::ate);
+      if (ifs) {
+        const std::streamoff sz = ifs.tellg();
+        if (sz > 0 && static_cast<uint64_t>(sz) <= kMaxJsonArtifactBytes) {
+          std::string raw(static_cast<size_t>(sz), '\0');
+          ifs.seekg(0, std::ios::beg);
+          ifs.read(raw.data(), sz);
+          if (!ifs.bad() && ifs) {
+            ifs.close();
+            json parsed = json::parse(raw, nullptr, false);
+            if (!parsed.is_discarded() && parsed.is_object()) {
+              parsed["label"] = title;
+              std::string werr;
+              if (write_file_atomic(fs::path(resolved), parsed.dump(2), &werr)) {
+                const int64_t new_bytes = static_cast<int64_t>(safe_file_size(resolved));
+                Stmt ssz(db_, "UPDATE DATA_TYPES SET disk_size=?1 WHERE gid=?2;");
+                if (ssz) {
+                  sqlite3_bind_int64(ssz.get(), 1, new_bytes);
+                  bind_text(ssz.get(), 2, gid);
+                  sqlite3_step(ssz.get());
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
   return txn.commit(err);
@@ -1718,13 +1929,12 @@ bool ProjectDao::delete_datatype(int64_t project_id, const std::string& gid, std
       }
     }
     {
-      Stmt st2(db_, "DELETE FROM TVB_STUDIO_PROVENANCE WHERE (input_gid=?1 OR output_gid=?1) AND fk_project=?2;");
+      Stmt st2(db_, "DELETE FROM TVB_STUDIO_PROVENANCE WHERE input_gid=?1 OR output_gid=?1;");
       if (!st2) {
         if (err) *err = sqlite3_errmsg(db_);
         return false;
       }
       bind_text(st2.get(), 1, gid);
-      sqlite3_bind_int64(st2.get(), 2, project_id);
       if (sqlite3_step(st2.get()) != SQLITE_DONE) {
         if (err) *err = sqlite3_errmsg(db_);
         return false;
@@ -1746,8 +1956,11 @@ bool ProjectDao::delete_datatype(int64_t project_id, const std::string& gid, std
     h5_to_remove = std::move(h5_path);
   }
   if (!h5_to_remove.empty()) {
-    std::error_code ec;
-    fs::remove(h5_to_remove, ec);
+    const std::string resolved = resolve_stored_h5_path(storage_root_, h5_to_remove);
+    if (is_path_within_root(fs::path(resolved), fs::path(storage_root_))) {
+      std::error_code ec;
+      fs::remove(resolved, ec);
+    }
   }
   return true;
 }

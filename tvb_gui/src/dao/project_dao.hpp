@@ -193,6 +193,9 @@ class ProjectDao {
                                 const std::string& state,
                                 const std::array<std::string, 5>& user_tags,
                                 std::string* err = nullptr);
+  bool tag_datatype_origin_session(const std::string& gid, const std::string& session_id);
+  std::string origin_session_for_datatype(const std::string& gid);
+  static std::string extract_origin_session_id(const DataTypeRecord& rec);
   bool link_datatype_to_project(const std::string& gid, int64_t target_project_id,
                                 std::string* err = nullptr);
   bool delete_datatype(int64_t project_id, const std::string& gid, std::string* err = nullptr);
