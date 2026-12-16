@@ -2442,6 +2442,62 @@ TVB_TEST(npz_import_tvb_catalog_and_node_selectors) {
   CHECK(dag.find_cell(c_lh)->state == tvb::workbench::CellState::Clean);
   auto mos4 = dao.load_mosaic(dag.find_cell(c_lh)->output_gids[0]);
   CHECK(mos4.has_value() && mos4->subnets.back().node_indices == (std::vector<int32_t>{0, 1, 2, 3}));
+
+  // 4. End-to-end bi-hemispheric Left + auto-Right + 2 un-named projections + sim.run_mosaic!
+  {
+    tvb::workbench::SessionDAG lr_dag;
+    lr_dag.bind(&wb, &dao, proj.id, nullptr);
+    lr_dag.new_session("Left-Right Coupled Mosaic");
+
+    const std::string c1 = lr_dag.add_cell("data.import_file", {{"path", conn_npz.string()}}, "", true);
+    const std::string c2 = lr_dag.add_cell("mosaic.add_subnetwork", {{"nodes", "left"}}, c1, true);
+    CHECK(lr_dag.find_cell(c2)->state == tvb::workbench::CellState::Clean);
+    CHECK(lr_dag.find_cell(c2)->payload["mosaic_summary"]["unassigned_nodes"].get<int64_t>() == 4);
+    // With unassigned nodes remaining, suggest_next puts mosaic.add_subnetwork #1!
+    const auto s_after_c2 = lr_dag.suggest_next(c2, "");
+    CHECK(!s_after_c2.empty() && s_after_c2[0].id == "mosaic.add_subnetwork");
+
+    // Adding a 2nd default mosaic.add_subnetwork automatically claims remaining 4 Right nodes!
+    const std::string c3 = lr_dag.add_cell("mosaic.add_subnetwork", {}, c2, true);
+    CHECK(lr_dag.find_cell(c3)->state == tvb::workbench::CellState::Clean);
+    CHECK(lr_dag.find_cell(c3)->payload["mosaic_summary"]["n_subnets"].get<size_t>() == 2u);
+    CHECK(lr_dag.find_cell(c3)->payload["mosaic_summary"]["unassigned_nodes"].get<int64_t>() == 0);
+    // With 2 uncoupled subnets, suggest_next puts mosaic.add_projection #1!
+    const auto s_after_c3 = lr_dag.suggest_next(c3, "");
+    CHECK(!s_after_c3.empty() && s_after_c3[0].id == "mosaic.add_projection");
+
+    // Adding TWO projections with default empty name keeps BOTH (0->1 and 1->0) instead of overwriting!
+    const std::string c4 = lr_dag.add_cell(
+        "mosaic.add_projection", {{"src_subnet", 0}, {"tgt_subnet", 1}, {"coupling_a", 0.08}}, c3, true);
+    const std::string c5 = lr_dag.add_cell(
+        "mosaic.add_projection", {{"src_subnet", 1}, {"tgt_subnet", 0}, {"coupling_a", 0.04}}, c4, true);
+    CHECK(lr_dag.find_cell(c4)->state == tvb::workbench::CellState::Clean);
+    CHECK(lr_dag.find_cell(c5)->state == tvb::workbench::CellState::Clean);
+    CHECK(lr_dag.find_cell(c5)->payload["mosaic_summary"]["n_projections"].get<size_t>() == 2u);
+
+    // Also test single-cell bidirectional projection
+    const std::string c4b = lr_dag.add_cell(
+        "mosaic.add_projection",
+        {{"src_subnet", 0}, {"tgt_subnet", 1}, {"bidirectional", true}, {"coupling_a", 0.06}},
+        c3, true);
+    CHECK(lr_dag.find_cell(c4b)->state == tvb::workbench::CellState::Clean);
+    CHECK(lr_dag.find_cell(c4b)->payload["mosaic_summary"]["n_projections"].get<size_t>() == 2u);
+
+    // Run sim.run_mosaic -> simulates BOTH subnetworks & plots traces from BOTH s0: and s1:!
+    const std::string c6 = lr_dag.add_cell("sim.run_mosaic", {{"length_ms", 40.0}}, c5, false);
+    CHECK(lr_dag.run_cell(c6, false, /*force_sync=*/true));
+    const auto* sim_c = lr_dag.find_cell(c6);
+    CHECK(sim_c && sim_c->state == tvb::workbench::CellState::Clean);
+    CHECK(sim_c->summary.find("2 subnet(s)") != std::string::npos);
+    CHECK(sim_c->summary.find("2 proj(s)") != std::string::npos);
+    CHECK(!sim_c->scenes.empty());
+    bool saw_s0 = false, saw_s1 = false;
+    for (const auto& pl : sim_c->scenes[0].polylines) {
+      if (pl.label.rfind("s0:", 0) == 0) saw_s0 = true;
+      if (pl.label.rfind("s1:", 0) == 0) saw_s1 = true;
+    }
+    CHECK(saw_s0 && saw_s1);
+  }
 }
 
 }  // namespace

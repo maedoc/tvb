@@ -79,7 +79,9 @@ tvb_gui::app::JobCompletionEvent wait_local_job(tvb_gui::app::JobManager& local_
 }
 
 // Build a clean multi-channel waveform Plot2DScene from TimeSeriesData
-Plot2DScene make_timeseries_scene(const tvb_gui::TimeSeriesData& ts, int max_channels = 6) {
+Plot2DScene make_timeseries_scene(const tvb_gui::TimeSeriesData& ts,
+                                  int max_channels = 6,
+                                  const tvb_gui::MosaicConfigData* mos = nullptr) {
   Plot2DScene sc;
   sc.id = "timeseries";
   sc.title = ts.title.empty() ? "Simulated Time Series" : ts.title;
@@ -93,18 +95,45 @@ Plot2DScene make_timeseries_scene(const tvb_gui::TimeSeriesData& ts, int max_cha
   if (T <= 0 || S <= 0 || ts.data.empty()) return sc;
 
   const int stride = static_cast<int>(std::max<int64_t>(1, T / 400));
-  const int n_ch = static_cast<int>(std::min<int64_t>(S, max_channels));
   static constexpr uint32_t kCols[6] = {
       0x38BDF8FFu, 0x22C55EFFu, 0xF59E0BFFu, 0xC084FCFFu, 0xFB7185FFu, 0x2DD4BFFFu};
 
+  // Pick representative channels across ALL subnetworks when a multi-subnet Mosaic is present
+  struct ChanPick {
+    int ch = 0;
+    std::string prefix;
+  };
+  std::vector<ChanPick> picks;
+  if (mos && mos->subnets.size() > 1u) {
+    const int n_sub = static_cast<int>(mos->subnets.size());
+    const int per_sub = std::max(1, max_channels / n_sub);
+    std::set<int> used;
+    for (int s = 0; s < n_sub && static_cast<int>(picks.size()) < max_channels; ++s) {
+      const auto& sn = mos->subnets[static_cast<size_t>(s)];
+      int taken = 0;
+      for (int32_t ni : sn.node_indices) {
+        if (ni >= 0 && ni < S && used.insert(ni).second) {
+          picks.push_back({ni, "s" + std::to_string(s) + ":"});
+          if (++taken >= per_sub || static_cast<int>(picks.size()) >= max_channels) break;
+        }
+      }
+    }
+  }
+  if (picks.empty()) {
+    const int n_ch = static_cast<int>(std::min<int64_t>(S, max_channels));
+    for (int c = 0; c < n_ch; ++c) picks.push_back({c, ""});
+  }
+
   double ymin = std::numeric_limits<double>::infinity();
   double ymax = -std::numeric_limits<double>::infinity();
-  for (int c = 0; c < n_ch; ++c) {
+  for (size_t pi = 0; pi < picks.size(); ++pi) {
+    const int c = picks[pi].ch;
     PlotPolyline pl;
-    pl.label = (static_cast<size_t>(c) < ts.space_labels.size())
-                   ? ts.space_labels[c]
-                   : ("Ch " + std::to_string(c));
-    pl.color_rgba = kCols[c % 6];
+    const std::string base_lbl = (static_cast<size_t>(c) < ts.space_labels.size())
+                                     ? ts.space_labels[static_cast<size_t>(c)]
+                                     : ("Ch " + std::to_string(c));
+    pl.label = picks[pi].prefix + base_lbl;
+    pl.color_rgba = kCols[pi % 6];
     pl.width = 1.6f;
     for (int64_t t = 0; t < T; t += stride) {
       const size_t idx = static_cast<size_t>(((t * V + 0) * S + c) * M + 0);
@@ -463,10 +492,16 @@ std::vector<int32_t> parse_node_selector_expr(const std::string& expr_raw,
   return std::vector<int32_t>(picked.begin(), picked.end());
 }
 
-nlohmann::json serialize_mosaic_summary(const tvb_gui::MosaicConfigData& mos) {
+nlohmann::json serialize_mosaic_summary(const tvb_gui::MosaicConfigData& mos,
+                                        int64_t total_regions = -1) {
   nlohmann::json subs = nlohmann::json::array();
+  std::set<int32_t> covered;
+  bool has_overlap = false;
   for (size_t i = 0; i < mos.subnets.size(); ++i) {
     const auto& sn = mos.subnets[i];
+    for (int32_t ni : sn.node_indices) {
+      if (!covered.insert(ni).second) has_overlap = true;
+    }
     subs.push_back({
         {"idx", i},
         {"name", sn.name},
@@ -503,11 +538,18 @@ nlohmann::json serialize_mosaic_summary(const tvb_gui::MosaicConfigData& mos) {
         {"subnet_idx", m.subnet_idx},
     });
   }
+  const int64_t n_cov = static_cast<int64_t>(covered.size());
+  const int64_t n_tot = (total_regions > 0) ? total_regions : n_cov;
+  const int64_t n_unassigned = std::max<int64_t>(0, n_tot - n_cov);
   return {
       {"title", mos.title},
       {"connectivity_gid", mos.connectivity_gid.is_null() ? "" : mos.connectivity_gid.str()},
       {"simulation_length_ms", mos.simulation_length_ms},
       {"conduction_speed", mos.conduction_speed},
+      {"n_regions", n_tot},
+      {"covered_nodes", n_cov},
+      {"unassigned_nodes", n_unassigned},
+      {"has_overlap", has_overlap},
       {"n_subnets", mos.subnets.size()},
       {"n_projections", mos.inter_projections.size()},
       {"n_monitors", mos.monitors.size()},
@@ -1513,20 +1555,40 @@ ToolResult run_mosaic_add_subnetwork(const WorkbenchContext& ctx, const nlohmann
       int ns = std::clamp(req.value("node_start", 0), 0, N - 1);
       const int ne_raw = req.value("node_end", -1);
       int ne = (ne_raw < 0) ? N : std::clamp(ne_raw, ns + 1, N);
-      // When appending a second auto-named subnetwork with default full-range (0:-1)
-      // onto a single full-brain subnetwork, cleanly partition Cortex (75%) / Thalamus (25%).
-      if (auto_named && ns == 0 && ne_raw < 0 && mos.subnets.size() == 1u &&
-          static_cast<int>(mos.subnets[0].node_indices.size()) == N && N >= 4) {
-        const int split = std::clamp((N * 3) / 4, 1, N - 1);
-        mos.subnets[0].node_indices.clear();
-        mos.subnets[0].node_indices.reserve(static_cast<size_t>(split));
-        for (int i = 0; i < split; ++i) mos.subnets[0].node_indices.push_back(static_cast<int32_t>(i));
-        ns = split;
-        ne = N;
+      // When appending an auto-named subnetwork with default full-range (0:-1):
+      // 1) If upstream Mosaic already has unassigned nodes (e.g. subnet 0 picked Left),
+      //    automatically claim all remaining unassigned nodes!
+      // 2) Otherwise if subnet 0 covers all N nodes, cleanly partition Cortex (75%) / Thalamus (25%).
+      if (auto_named && ns == 0 && ne_raw < 0 && !mos.subnets.empty()) {
+        std::set<int32_t> used;
+        for (const auto& ex : mos.subnets) {
+          for (int32_t ni : ex.node_indices) used.insert(ni);
+        }
+        std::vector<int32_t> free_nodes;
+        for (int i = 0; i < N; ++i) {
+          if (!used.count(i)) free_nodes.push_back(static_cast<int32_t>(i));
+        }
+        if (!free_nodes.empty()) {
+          sn.node_indices = std::move(free_nodes);
+        } else if (mos.subnets.size() == 1u &&
+                   static_cast<int>(mos.subnets[0].node_indices.size()) == N && N >= 4) {
+          const int split = std::clamp((N * 3) / 4, 1, N - 1);
+          mos.subnets[0].node_indices.clear();
+          mos.subnets[0].node_indices.reserve(static_cast<size_t>(split));
+          for (int i = 0; i < split; ++i) mos.subnets[0].node_indices.push_back(static_cast<int32_t>(i));
+          sn.node_indices.clear();
+          sn.node_indices.reserve(static_cast<size_t>(N - split));
+          for (int i = split; i < N; ++i) sn.node_indices.push_back(static_cast<int32_t>(i));
+        } else {
+          sn.node_indices.clear();
+          sn.node_indices.reserve(static_cast<size_t>(ne - ns));
+          for (int i = ns; i < ne; ++i) sn.node_indices.push_back(static_cast<int32_t>(i));
+        }
+      } else {
+        sn.node_indices.clear();
+        sn.node_indices.reserve(static_cast<size_t>(ne - ns));
+        for (int i = ns; i < ne; ++i) sn.node_indices.push_back(static_cast<int32_t>(i));
       }
-      sn.node_indices.clear();
-      sn.node_indices.reserve(static_cast<size_t>(ne - ns));
-      for (int i = ns; i < ne; ++i) sn.node_indices.push_back(static_cast<int32_t>(i));
     }
 
     bool replaced = false;
@@ -1563,7 +1625,7 @@ ToolResult run_mosaic_add_subnetwork(const WorkbenchContext& ctx, const nlohmann
     res.payload = {
         {"mosaic_gid", mos.gid.str()},
         {"conn_gid", conn_gid},
-        {"mosaic_summary", serialize_mosaic_summary(mos)},
+        {"mosaic_summary", serialize_mosaic_summary(mos, N)},
         {"available_params", serialize_available_params(mos)},
     };
   } catch (const std::exception& e) {
@@ -1585,9 +1647,10 @@ ToolSpec spec_mosaic_add_projection() {
   s.exec_mode = ToolExecMode::Interactive;
   s.params = {
       {"mosaic_gid", "Mosaic Network", ParamKind::DatatypeRef, "Base MosaicNetwork GID (empty = latest)", "", 0, 0, false, {}, "MosaicNetwork"},
-      {"name", "Projection Name", ParamKind::String, "Name of inter-subnetwork projection", "c2t", 0, 0, false, {}, ""},
+      {"name", "Projection Name", ParamKind::String, "Projection name (empty = auto: <src>_to_<tgt>)", "", 0, 0, false, {}, ""},
       {"src_subnet", "Source Subnetwork", ParamKind::Int, "Source subnetwork index", 0, 0, 16, true, {}, ""},
       {"tgt_subnet", "Target Subnetwork", ParamKind::Int, "Target subnetwork index", 1, 0, 16, true, {}, ""},
+      {"bidirectional", "Bidirectional (A <-> B)", ParamKind::Bool, "Also add reverse projection (tgt -> src) with the same coupling", false, 0, 1, false, {}, ""},
       {"src_cvar", "Source Coupling Var", ParamKind::Int, "Source state/coupling variable index", 0, 0, 8, true, {}, ""},
       {"tgt_cvar", "Target Coupling Channel", ParamKind::Int, "Target coupling channel index", 0, 0, 8, true, {}, ""},
       {"coupling_a", "Coupling (a)", ParamKind::Float, "Linear coupling strength a", 0.05, 0.0, 5.0, true, {}, ""},
@@ -1617,31 +1680,47 @@ ToolResult run_mosaic_add_projection(const WorkbenchContext& ctx, const nlohmann
     }
 
     mos.gid = tvb_gui::Uuid::generate();
-    tvb_gui::InterProjectionConfig ip;
-    ip.name = req.value("name", std::string("c2t"));
-    if (ip.name.empty()) ip.name = "inter_" + std::to_string(mos.inter_projections.size());
-    ip.src_subnet = src_sub;
-    ip.tgt_subnet = tgt_sub;
-    ip.src_cvar = std::clamp(req.value("src_cvar", 0), 0, 8);
-    ip.tgt_cvar = std::clamp(req.value("tgt_cvar", 0), 0, 8);
-    ip.coupling_kind = tvb::ir::CouplingKind::Linear;
-    ip.coupling_a = std::clamp(req.value("coupling_a", 0.05), 0.0, 5.0);
-    ip.scale = std::clamp(req.value("scale", 1.0), 0.0, 5.0);
+    const bool bidir = req.value("bidirectional", false) && (src_sub != tgt_sub);
+    const std::string req_name = req.value("name", std::string());
+    const int src_cvar = std::clamp(req.value("src_cvar", 0), 0, 8);
+    const int tgt_cvar = std::clamp(req.value("tgt_cvar", 0), 0, 8);
+    const double ca = std::clamp(req.value("coupling_a", 0.05), 0.0, 5.0);
+    const double sc = std::clamp(req.value("scale", 1.0), 0.0, 5.0);
 
-    bool replaced = false;
-    for (auto& ex : mos.inter_projections) {
-      if (ex.name == ip.name) {
-        ex = ip;
-        replaced = true;
-        break;
+    auto upsert_proj = [&](int s_i, int t_i, const std::string& pname) -> bool {
+      tvb_gui::InterProjectionConfig ip;
+      ip.name = pname;
+      ip.src_subnet = s_i;
+      ip.tgt_subnet = t_i;
+      ip.src_cvar = src_cvar;
+      ip.tgt_cvar = tgt_cvar;
+      ip.coupling_kind = tvb::ir::CouplingKind::Linear;
+      ip.coupling_a = ca;
+      ip.scale = sc;
+      for (auto& ex : mos.inter_projections) {
+        if (ex.name == ip.name) {
+          ex = ip;
+          return true;
+        }
       }
+      mos.inter_projections.push_back(std::move(ip));
+      return false;
+    };
+
+    const std::string sname = mos.subnets[static_cast<size_t>(src_sub)].name;
+    const std::string tname = mos.subnets[static_cast<size_t>(tgt_sub)].name;
+    const std::string fwd_name = req_name.empty() ? (sname + "_to_" + tname) : req_name;
+    const bool replaced = upsert_proj(src_sub, tgt_sub, fwd_name);
+    if (bidir) {
+      const std::string rev_name = req_name.empty() ? (tname + "_to_" + sname) : (req_name + "_rev");
+      upsert_proj(tgt_sub, src_sub, rev_name);
     }
-    if (!replaced) mos.inter_projections.push_back(ip);
 
     std::optional<tvb_gui::ConnectivityData> conn_opt;
     if (!mos.connectivity_gid.is_null()) {
       conn_opt = ctx.dao->load_connectivity(mos.connectivity_gid.str());
     }
+    const int64_t total_n = conn_opt ? conn_opt->number_of_regions : -1;
 
     const int64_t op = ctx.dao->register_operation(ctx.project_id, "MosaicAddProjection", "4-FINISHED", {base_gid});
     std::string err;
@@ -1652,14 +1731,14 @@ ToolResult run_mosaic_add_projection(const WorkbenchContext& ctx, const nlohmann
     res.ok = true;
     res.created_gids = {mos.gid.str()};
     res.created_types = {"MosaicNetwork"};
-    res.summary = std::string(replaced ? "Updated" : "Added") + " projection '" + ip.name + "' (" +
-                  mos.subnets[static_cast<size_t>(src_sub)].name + " -> " +
-                  mos.subnets[static_cast<size_t>(tgt_sub)].name + ", a=" +
-                  std::to_string(ip.coupling_a) + ")";
+    res.summary = std::string(replaced ? "Updated" : "Added") + " projection '" + fwd_name + "' (" +
+                  sname + (bidir ? " <-> " : " -> ") + tname + ", a=" +
+                  std::to_string(ca) + ") -> " + std::to_string(mos.inter_projections.size()) +
+                  " proj(s) on " + std::to_string(mos.subnets.size()) + "-subnet Mosaic";
     res.payload = {
         {"mosaic_gid", mos.gid.str()},
         {"base_mosaic_gid", base_gid},
-        {"mosaic_summary", serialize_mosaic_summary(mos)},
+        {"mosaic_summary", serialize_mosaic_summary(mos, total_n)},
         {"available_params", serialize_available_params(mos)},
     };
   } catch (const std::exception& e) {
@@ -2373,11 +2452,23 @@ ToolResult run_sim_run_mosaic(const WorkbenchContext& ctx, const nlohmann::json&
     res.ok = true;
     res.created_gids = ev.created_gids;
     res.created_types = ev.created_types;
-    res.summary = ev.message.empty() ? "Simulation completed" : ev.message;
+    std::string sub_desc;
+    for (size_t i = 0; i < mos.subnets.size(); ++i) {
+      if (i > 0) sub_desc += "+";
+      sub_desc += mos.subnets[i].name + "(" + std::to_string(mos.subnets[i].node_indices.size()) + "n)";
+    }
+    res.summary = "Simulated " + std::to_string(mos.subnets.size()) + " subnet(s) [" + sub_desc +
+                  "], " + std::to_string(mos.inter_projections.size()) + " proj(s), " +
+                  std::to_string(conn_opt->number_of_regions) + " regions";
     if (!ev.created_gids.empty()) {
-      res.payload = {{"ts_gid", ev.created_gids[0]}, {"mosaic_gid", mos_gid}, {"conn_gid", conn_gid}};
+      res.payload = {
+          {"ts_gid", ev.created_gids[0]},
+          {"mosaic_gid", mos_gid},
+          {"conn_gid", conn_gid},
+          {"mosaic_summary", serialize_mosaic_summary(mos, conn_opt->number_of_regions)},
+      };
       if (auto ts = ctx.dao->load_timeseries(ev.created_gids[0])) {
-        res.scenes.push_back(make_timeseries_scene(*ts));
+        res.scenes.push_back(make_timeseries_scene(*ts, 6, &mos));
       }
     }
   } catch (const std::exception& e) {
