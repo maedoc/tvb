@@ -57,7 +57,51 @@ std::string short_badge(const std::string& t) {
   if (t.find("StructuralMRI") != std::string::npos || t.find("Volume") != std::string::npos) {
     return "MRI";
   }
+  if (t.find("ParameterSpace") != std::string::npos) return "PSPC";
+  if (t.find("FeaturePipeline") != std::string::npos) return "FEAT";
+  if (t.find("DynamicsRange") != std::string::npos) return "DYN";
   return "ANLZ";
+}
+
+std::string category_stage_badge(const std::string& cat, bool is_workflow) {
+  if (is_workflow) return "[FLOW]";
+  if (cat == "data" || cat == "anatomy") return "[ANAT]";
+  if (cat == "dynamics") return "[DYN]";
+  if (cat == "mosaic") return "[MOSA]";
+  if (cat == "space") return "[SPAC]";
+  if (cat == "simulation") return "[SIM]";
+  if (cat == "explore") return "[EXPL]";
+  if (cat == "fit") return "[FIT]";
+  if (cat == "sbi") return "[SBI]";
+  if (cat == "analyze") return "[ANLZ]";
+  if (cat == "viz") return "[VIZ]";
+  return "[TOOL]";
+}
+
+int fuzzy_score_str(const std::string& query, const std::string& haystack) {
+  if (query.empty()) return 100;
+  std::string q, h;
+  q.reserve(query.size());
+  h.reserve(haystack.size());
+  for (unsigned char c : query) q.push_back(static_cast<char>(std::tolower(c)));
+  for (unsigned char c : haystack) h.push_back(static_cast<char>(std::tolower(c)));
+
+  if (h.rfind(q, 0) == 0) return 400 - static_cast<int>(h.size());
+  const size_t pos = h.find(q);
+  if (pos != std::string::npos) return 280 - static_cast<int>(pos) * 2;
+
+  size_t qi = 0;
+  int gap = 0;
+  size_t prev = 0;
+  for (size_t hi = 0; hi < h.size() && qi < q.size(); ++hi) {
+    if (h[hi] == q[qi]) {
+      if (qi > 0) gap += static_cast<int>(hi - prev - 1);
+      prev = hi;
+      ++qi;
+    }
+  }
+  if (qi < q.size()) return -1;
+  return std::max(1, 140 - gap * 2);
 }
 
 std::string trunc_str(const std::string& s, size_t max_len) {
@@ -122,6 +166,37 @@ std::string short_param_label(const std::string& name) {
   if (name == "analysis_b_gid") return "B";
   if (name == "posterior_gid") return "post";
   if (name == "bank_gid") return "bank";
+  if (name == "dyn_range") return "dyn";
+  if (name == "param_space") return "space";
+  if (name == "feature_pipeline") return "feats";
+  if (name == "seed_from_dyn") return "seed_dyn";
+  if (name == "axis0_key") return "axis0";
+  if (name == "axis1_key") return "axis1";
+  if (name == "axis0_dist") return "dist0";
+  if (name == "axis1_dist") return "dist1";
+  if (name == "axis0_lo") return "lo0";
+  if (name == "axis0_hi") return "hi0";
+  if (name == "axis0_steps") return "steps0";
+  if (name == "axis1_lo") return "lo1";
+  if (name == "axis1_hi") return "hi1";
+  if (name == "axis1_steps") return "steps1";
+  if (name == "display_metric") return "metric";
+  if (name == "apply_dyn") return "use_dyn";
+  if (name == "inherit_mosaic") return "inherit";
+  if (name == "subnet_idx") return "subnet";
+  if (name == "src_subnet") return "src";
+  if (name == "tgt_subnet") return "tgt";
+  if (name == "coupling_a") return "a";
+  if (name == "node_start") return "n0";
+  if (name == "node_end") return "n1";
+  if (name == "noise_nsig") return "nsig";
+  if (name == "feat_mean") return "mean";
+  if (name == "feat_std") return "std";
+  if (name == "feat_rms") return "rms";
+  if (name == "feat_avg_power") return "pwr";
+  if (name == "feat_fc_summary") return "fc";
+  if (name == "feat_fcd_summary") return "fcd";
+  if (name == "feat_kuramoto") return "kura";
   if (name.size() > 10) return name.substr(0, 10);
   return name;
 }
@@ -266,6 +341,7 @@ void TuiApp::close_all_modals() {
   show_queue = false;
   show_help = false;
   show_sessions = false;
+  show_param_picker_ = false;
 }
 
 void TuiApp::refresh_project_state() {
@@ -375,17 +451,79 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
   const auto* spec = workbench_.find_tool(cell.tool_id);
   if (!spec) return chips;
 
-  // 1. Input DatatypeRef bindings first
-  for (const auto& p : spec->params) {
-    if (p.kind == tvb::workbench::ParamKind::DatatypeRef) {
-      CellChip ch;
-      ch.kind = ChipKind::Binding;
-      ch.param_name = p.name;
-      ch.display_name = short_param_label(p.name);
-      ch.datatype_filter = p.datatype_filter;
-      chips.push_back(std::move(ch));
-    }
+  // Dedicated ergonomic layout for param.space (up to 9 chips across 3 compact rows):
+  // Row 1: [axis0: <key> 🔍] [dist0: Uniform ▾] [seed_dyn: ON/OFF]
+  // Row 2: [axis1: <key> 🔍] [dist1: Uniform ▾] [steps0: ◄━●━━━► 4]
+  // Row 3: [lo0: ◄━●━━━► ...] [hi0: ◄━●━━━► ...] [steps1: ◄━●━━━► 4]
+  if (cell.tool_id == "param.space") {
+    auto axis_domain = [&](int axis_idx) -> std::pair<double, double> {
+      const std::string resolved_key = resolve_display_param_key(
+          cell, axis_idx == 0 ? "axis0_key" : "axis1_key");
+      double dlo = -10.0, dhi = 10.0;
+      bool found = false;
+      for (const auto& ep : discover_available_params_for_cell(cell, false)) {
+        if (ep.key == resolved_key && ep.hi > ep.lo) {
+          dlo = ep.lo;
+          dhi = ep.hi;
+          found = true;
+          break;
+        }
+      }
+      if (cell.payload.is_object() && cell.payload.contains("parameter_space") &&
+          cell.payload["parameter_space"].is_object() &&
+          cell.payload["parameter_space"].contains("axes") &&
+          cell.payload["parameter_space"]["axes"].is_array() &&
+          cell.payload["parameter_space"]["axes"].size() > static_cast<size_t>(axis_idx)) {
+        const auto& ax = cell.payload["parameter_space"]["axes"][static_cast<size_t>(axis_idx)];
+        const double alo = ax.value("lo", dlo);
+        const double ahi = ax.value("hi", dhi);
+        if (!found) {
+          const double span = std::max(0.5, ahi - alo);
+          dlo = alo - 0.5 * span;
+          dhi = ahi + 0.5 * span;
+        } else {
+          dlo = std::min(dlo, alo);
+          dhi = std::max(dhi, ahi);
+        }
+      }
+      if (dhi <= dlo) dhi = dlo + 1.0;
+      return {dlo, dhi};
+    };
+
+    const auto [dom0_lo, dom0_hi] = axis_domain(0);
+    const std::vector<std::string> dist_choices = {"Uniform", "LogNormal", "Normal"};
+
+    chips.push_back(CellChip{ChipKind::ParamPicker, "axis0_key", "axis0"});
+    chips.push_back(CellChip{ChipKind::Enum, "axis0_dist", "dist0", false, {}, false, 0.0, 1.0, dist_choices});
+    chips.push_back(CellChip{ChipKind::Bool, "seed_from_dyn", "seed_dyn"});
+
+    chips.push_back(CellChip{ChipKind::ParamPicker, "axis1_key", "axis1"});
+    chips.push_back(CellChip{ChipKind::Enum, "axis1_dist", "dist1", false, {}, false, 0.0, 1.0, dist_choices});
+    chips.push_back(CellChip{ChipKind::Slider, "axis0_steps", "steps0", false, {}, true, 2.0, 32.0});
+
+    chips.push_back(CellChip{ChipKind::Slider, "axis0_lo", "lo0", false, {}, false, dom0_lo, dom0_hi});
+    chips.push_back(CellChip{ChipKind::Slider, "axis0_hi", "hi0", false, {}, false, dom0_lo, dom0_hi});
+    chips.push_back(CellChip{ChipKind::Slider, "axis1_steps", "steps1", false, {}, true, 2.0, 32.0});
+    return chips;
   }
+
+  const bool is_dyn_tool = (cell.tool_id.rfind("dyn.", 0) == 0);
+
+  auto append_bindings = [&]() {
+    for (const auto& p : spec->params) {
+      if (p.kind == tvb::workbench::ParamKind::DatatypeRef) {
+        CellChip ch;
+        ch.kind = ChipKind::Binding;
+        ch.param_name = p.name;
+        ch.display_name = short_param_label(p.name);
+        ch.datatype_filter = p.datatype_filter;
+        chips.push_back(std::move(ch));
+      }
+    }
+  };
+
+  // 1. Input DatatypeRef bindings first (except on dyn.* tools where live model sliders come first)
+  if (!is_dyn_tool) append_bindings();
 
   // 2. For dynamics cells carrying nested model "params" (e.g. eta, J, a, omega),
   //    expose up to 2 primary model parameters as live slider chips!
@@ -429,6 +567,7 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
       ++added_nested;
     }
   }
+  if (is_dyn_tool) append_bindings();
 
   // 3. ToolSpec interactive controls (Sliders, Enums, Bools)
   for (const auto& p : spec->params) {
@@ -477,6 +616,30 @@ double TuiApp::read_slider_value(const tvb::workbench::SessionCell& cell,
     }
     return 0.5 * (chip.min_val + chip.max_val);
   }
+  // For param.space auto-bounds (axis0_lo == 0 && axis0_hi == 0), display the resolved axis bound!
+  if (cell.tool_id == "param.space" &&
+      (chip.param_name == "axis0_lo" || chip.param_name == "axis0_hi" ||
+       chip.param_name == "axis1_lo" || chip.param_name == "axis1_hi")) {
+    const bool is_ax1 = (chip.param_name == "axis1_lo" || chip.param_name == "axis1_hi");
+    const bool is_hi = (chip.param_name == "axis0_hi" || chip.param_name == "axis1_hi");
+    const std::string k_lo = is_ax1 ? "axis1_lo" : "axis0_lo";
+    const std::string k_hi = is_ax1 ? "axis1_hi" : "axis0_hi";
+    const double raw_lo = cell.params.is_object() ? cell.params.value(k_lo, 0.0) : 0.0;
+    const double raw_hi = cell.params.is_object() ? cell.params.value(k_hi, 0.0) : 0.0;
+    if (raw_hi > raw_lo) {
+      return is_hi ? raw_hi : raw_lo;
+    }
+    const size_t ax_idx = is_ax1 ? 1u : 0u;
+    if (cell.payload.is_object() && cell.payload.contains("parameter_space") &&
+        cell.payload["parameter_space"].is_object() &&
+        cell.payload["parameter_space"].contains("axes") &&
+        cell.payload["parameter_space"]["axes"].is_array() &&
+        cell.payload["parameter_space"]["axes"].size() > ax_idx) {
+      const auto& ax = cell.payload["parameter_space"]["axes"][ax_idx];
+      return is_hi ? ax.value("hi", chip.max_val) : ax.value("lo", chip.min_val);
+    }
+    return is_hi ? chip.max_val : chip.min_val;
+  }
   if (cell.params.is_object() && cell.params.contains(chip.param_name) &&
       cell.params[chip.param_name].is_number()) {
     return cell.params[chip.param_name].get<double>();
@@ -499,6 +662,34 @@ void TuiApp::write_slider_value(const std::string& cell_id, const CellChip& chip
   const double prec = (span <= 2.0) ? 1000.0 : (span <= 50.0 ? 100.0 : 10.0);
   clamped = std::round(clamped * prec) / prec;
   clamped = std::clamp(clamped, chip.min_val, chip.max_val);
+
+  // Materialize companion auto-bound on param.space so scrubbing lo/hi immediately takes effect
+  if (cell->tool_id == "param.space" &&
+      (chip.param_name == "axis0_lo" || chip.param_name == "axis0_hi" ||
+       chip.param_name == "axis1_lo" || chip.param_name == "axis1_hi")) {
+    const bool is_ax1 = (chip.param_name == "axis1_lo" || chip.param_name == "axis1_hi");
+    const bool is_hi = (chip.param_name == "axis0_hi" || chip.param_name == "axis1_hi");
+    const std::string k_lo = is_ax1 ? "axis1_lo" : "axis0_lo";
+    const std::string k_hi = is_ax1 ? "axis1_hi" : "axis0_hi";
+    CellChip lo_chip = chip;
+    lo_chip.param_name = k_lo;
+    CellChip hi_chip = chip;
+    hi_chip.param_name = k_hi;
+    double cur_lo = read_slider_value(*cell, lo_chip);
+    double cur_hi = read_slider_value(*cell, hi_chip);
+    const double eps = std::max(1e-3, span * 0.02);
+    if (is_hi) {
+      cur_hi = std::max(clamped, cur_lo + eps);
+      session_.set_cell_param(cell_id, k_lo, cur_lo);
+      session_.set_cell_param(cell_id, k_hi, cur_hi);
+    } else {
+      cur_lo = std::min(clamped, cur_hi - eps);
+      session_.set_cell_param(cell_id, k_hi, cur_hi);
+      session_.set_cell_param(cell_id, k_lo, cur_lo);
+    }
+    refresh_project_state();
+    return;
+  }
 
   if (chip.is_nested_model_param) {
     json pobj = (cell->params.is_object() && cell->params.contains("params") &&
@@ -585,6 +776,192 @@ void TuiApp::toggle_bool_chip(const std::string& cell_id, const CellChip& chip) 
   refresh_project_state();
 }
 
+std::vector<TuiApp::ParamPickerEntry> TuiApp::discover_available_params_for_cell(
+    const tvb::workbench::SessionCell& cell, bool include_none) const {
+  std::vector<ParamPickerEntry> out;
+  if (include_none) {
+    ParamPickerEntry none_e;
+    none_e.key = "none";
+    none_e.description = "(none — 1D Parameter Space)";
+    none_e.is_none = true;
+    out.push_back(std::move(none_e));
+  }
+
+  auto parse_arr = [&](const json& arr) {
+    if (!arr.is_array()) return;
+    for (const auto& item : arr) {
+      if (!item.is_object()) continue;
+      const std::string k = item.value("key", std::string());
+      if (k.empty()) continue;
+      ParamPickerEntry e;
+      e.key = k;
+      e.description = item.value("description", std::string());
+      e.default_val = item.value("default_val", 0.0);
+      e.lo = item.value("lo", 0.0);
+      e.hi = item.value("hi", 1.0);
+      out.push_back(std::move(e));
+    }
+  };
+
+  // 1. Direct cell payload["available_params"]
+  if (cell.payload.is_object() && cell.payload.contains("available_params") &&
+      cell.payload["available_params"].is_array() && !cell.payload["available_params"].empty()) {
+    parse_arr(cell.payload["available_params"]);
+    return out;
+  }
+
+  // 2. Bound upstream mosaic cell's payload["available_params"] or DAO load
+  std::string mos_gid;
+  auto bit = cell.input_bindings.find("mosaic_gid");
+  if (bit != cell.input_bindings.end()) {
+    const std::string& tgt = bit->second;
+    if (tgt.rfind("cell:", 0) == 0) {
+      if (const auto* src = session_.find_cell(tgt.substr(5))) {
+        if (src->payload.is_object() && src->payload.contains("available_params") &&
+            src->payload["available_params"].is_array() && !src->payload["available_params"].empty()) {
+          parse_arr(src->payload["available_params"]);
+          return out;
+        }
+        if (!src->output_gids.empty()) mos_gid = src->output_gids.front();
+      }
+    } else if (tgt.rfind("gid:", 0) == 0) {
+      mos_gid = tgt.substr(4);
+    }
+  }
+
+  // 3. Fallback: latest MosaicNetwork in DAO
+  if (mos_gid.empty()) {
+    for (auto it = project_records_.rbegin(); it != project_records_.rend(); ++it) {
+      if (tvb::workbench::datatype_matches_filter(it->type, "MosaicNetwork")) {
+        mos_gid = it->gid;
+        break;
+      }
+    }
+  }
+  if (!mos_gid.empty() && dao_) {
+    if (auto mos = dao_->load_mosaic(mos_gid)) {
+      for (const auto& st : mos->available_sweep_params()) {
+        ParamPickerEntry e;
+        e.key = st.key;
+        e.description = st.description;
+        e.default_val = st.default_val;
+        e.lo = st.domain.lo;
+        e.hi = st.domain.hi;
+        out.push_back(std::move(e));
+      }
+    }
+  }
+  return out;
+}
+
+std::string TuiApp::resolve_display_param_key(const tvb::workbench::SessionCell& cell,
+                                              const std::string& param_name) const {
+  if (cell.params.is_object() && cell.params.contains(param_name) &&
+      cell.params[param_name].is_string()) {
+    const std::string raw = cell.params[param_name].get<std::string>();
+    if (raw == "none" || raw == "NONE" || raw == "-") return "none";
+    if (!raw.empty()) {
+      // If payload resolved a canonical key for this axis, show it
+      const size_t ax_idx = (param_name == "axis1_key") ? 1u : 0u;
+      if (cell.payload.is_object() && cell.payload.contains("parameter_space") &&
+          cell.payload["parameter_space"].is_object() &&
+          cell.payload["parameter_space"].contains("axes") &&
+          cell.payload["parameter_space"]["axes"].is_array() &&
+          cell.payload["parameter_space"]["axes"].size() > ax_idx) {
+        const std::string rk =
+            cell.payload["parameter_space"]["axes"][ax_idx].value("key", raw);
+        if (!rk.empty()) return rk;
+      }
+      return raw;
+    }
+  }
+  const size_t ax_idx = (param_name == "axis1_key") ? 1u : 0u;
+  if (cell.payload.is_object() && cell.payload.contains("parameter_space") &&
+      cell.payload["parameter_space"].is_object() &&
+      cell.payload["parameter_space"].contains("axes") &&
+      cell.payload["parameter_space"]["axes"].is_array()) {
+    const auto& axes = cell.payload["parameter_space"]["axes"];
+    if (axes.size() > ax_idx) {
+      return axes[ax_idx].value("key", std::string("auto"));
+    }
+    if (ax_idx == 1u) return "none";
+  }
+  return "auto";
+}
+
+void TuiApp::open_param_picker(const std::string& cell_id, const std::string& param_name) {
+  const auto* cell = session_.find_cell(cell_id);
+  if (!cell) return;
+  const bool include_none = (param_name == "axis1_key");
+  auto entries = discover_available_params_for_cell(*cell, include_none);
+  if (entries.empty()) {
+    toast("No sweepable Mosaic parameters found yet — add a Mosaic subnetwork first");
+    return;
+  }
+  close_all_modals();
+  composer_focused_ = false;
+  show_param_picker_ = true;
+  param_picker_cell_id_ = cell_id;
+  param_picker_param_name_ = param_name;
+  param_picker_query_.clear();
+  param_picker_entries_ = std::move(entries);
+  param_picker_sel_ = 0;
+
+  // Pre-select the currently active key
+  const std::string cur = resolve_display_param_key(*cell, param_name);
+  for (int i = 0; i < static_cast<int>(param_picker_entries_.size()); ++i) {
+    if (param_picker_entries_[static_cast<size_t>(i)].key == cur) {
+      param_picker_sel_ = i;
+      break;
+    }
+  }
+  toast("Fuzzy Parameter Picker (" + std::to_string(param_picker_entries_.size()) +
+        " params) — type to filter, Enter to pick");
+}
+
+std::vector<TuiApp::ParamPickerEntry> TuiApp::filtered_param_picker_entries() const {
+  if (param_picker_query_.empty()) return param_picker_entries_;
+  std::vector<std::pair<int, ParamPickerEntry>> scored;
+  for (const auto& e : param_picker_entries_) {
+    const int s1 = fuzzy_score_str(param_picker_query_, e.key);
+    const int s2 = fuzzy_score_str(param_picker_query_, e.description);
+    const int best = std::max(s1 >= 0 ? s1 + 60 : -1, s2);
+    if (best >= 0) scored.emplace_back(best, e);
+  }
+  std::stable_sort(scored.begin(), scored.end(),
+                   [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::vector<ParamPickerEntry> out;
+  out.reserve(scored.size());
+  for (auto& kv : scored) out.push_back(std::move(kv.second));
+  return out;
+}
+
+void TuiApp::apply_param_picker_selection(const ParamPickerEntry& entry) {
+  if (param_picker_cell_id_.empty() || param_picker_param_name_.empty()) {
+    show_param_picker_ = false;
+    return;
+  }
+  const std::string cid = param_picker_cell_id_;
+  const std::string pname = param_picker_param_name_;
+  show_param_picker_ = false;
+  param_picker_query_.clear();
+
+  // Reset lo/hi to 0.0 so param.space auto-adopts the new parameter's physiological
+  // domain or DynamicsRange bifurcation bounds cleanly!
+  if (pname == "axis0_key") {
+    session_.set_cell_param(cid, "axis0_lo", 0.0);
+    session_.set_cell_param(cid, "axis0_hi", 0.0);
+  } else if (pname == "axis1_key") {
+    session_.set_cell_param(cid, "axis1_lo", 0.0);
+    session_.set_cell_param(cid, "axis1_hi", 0.0);
+  }
+  session_.set_cell_param(cid, pname, entry.key);
+  refresh_project_state();
+  toast(short_param_label(pname) + " = " + entry.key +
+        (entry.is_none ? " (1D space)" : (" [" + format_compact_num(entry.lo, false) + ".." +
+                                          format_compact_num(entry.hi, false) + "]")));
+}
+
 void TuiApp::activate_chip(const std::string& cell_id, const CellChip& chip, int dir) {
   switch (chip.kind) {
     case ChipKind::Binding:
@@ -598,6 +975,9 @@ void TuiApp::activate_chip(const std::string& cell_id, const CellChip& chip, int
       break;
     case ChipKind::Bool:
       toggle_bool_chip(cell_id, chip);
+      break;
+    case ChipKind::ParamPicker:
+      open_param_picker(cell_id, chip.param_name);
       break;
   }
 }
@@ -732,16 +1112,30 @@ void TuiApp::insert_suggested_item(const tvb::workbench::SuggestedItem& item) {
 }
 
 void TuiApp::launch_starter_card(int idx) {
+  // Zone 1: Atomic From-Scratch Bricks (0..2)
   if (idx == 0) {
-    auto ids = session_.add_workflow("workflow.mpr_bifurcation_map", "", /*auto_run=*/true);
-    if (!ids.empty()) focused_cell_id_ = ids.front();
-    toast("Launched MPR Bifurcation Map (3 reactive cells)");
+    const std::string c1 = session_.add_cell("conn.synthetic", json::object(), "", /*auto_run=*/true);
+    if (!c1.empty()) focused_cell_id_ = c1;
+    toast("Created Synthetic Connectome — click Next: [+mosaic.add_subnetwork] or press [a]");
   } else if (idx == 1) {
+    const std::string c1 = session_.add_cell("dyn.phase_plane_2d", json::object(), "", /*auto_run=*/true);
+    if (!c1.empty()) focused_cell_id_ = c1;
+    toast("Opened 2D Phase Plane — scrub params or add dyn.continue_1d to map bifurcations");
+  } else if (idx == 2) {
     const std::string c1 = session_.add_cell("data.create_synthetic_kit", json::object(), "", true);
     const std::string c2 = session_.add_cell("viz.brain", json::object(), c1, true);
     focused_cell_id_ = c2.empty() ? c1 : c2;
     toast("Created Synthetic Brain Kit + Live 2D Braille Brain");
-  } else if (idx == 2) {
+  // Zone 2: Template Workflows (3..5)
+  } else if (idx == 3) {
+    auto ids = session_.add_workflow("workflow.corticothalamic_sweep", "", /*auto_run=*/true);
+    if (!ids.empty()) focused_cell_id_ = ids.back();
+    toast("Expanded Corticothalamic Sweep (8 granular cells) — press [R] to run queued sweep");
+  } else if (idx == 4) {
+    auto ids = session_.add_workflow("workflow.mpr_bifurcation_map", "", /*auto_run=*/true);
+    if (!ids.empty()) focused_cell_id_ = ids.front();
+    toast("Launched MPR Bifurcation Map (3 reactive cells)");
+  } else if (idx == 5) {
     bool has_mosaic = false;
     for (const auto& r : project_records_) {
       if (tvb::workbench::datatype_matches_filter(r.type, "MosaicConfig")) {
@@ -955,6 +1349,27 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
       }
       break;
     }
+    case HitKind::ParamPicker: {
+      focus_cell(hit.target_id);
+      if (const auto* c = session_.find_cell(hit.target_id)) {
+        const auto chips = chips_for_cell(*c);
+        for (int i = 0; i < static_cast<int>(chips.size()); ++i) {
+          if (chips[static_cast<size_t>(i)].param_name == hit.param_name) {
+            focused_chip_idx_ = i;
+            break;
+          }
+        }
+      }
+      open_param_picker(hit.target_id, hit.param_name);
+      break;
+    }
+    case HitKind::ParamPickerPick: {
+      const auto filtered = filtered_param_picker_entries();
+      if (hit.index >= 0 && hit.index < static_cast<int>(filtered.size())) {
+        apply_param_picker_selection(filtered[static_cast<size_t>(hit.index)]);
+      }
+      break;
+    }
     case HitKind::ComposerFocus:
       composer_focused_ = true;
       composer_sel_ = 0;
@@ -988,7 +1403,8 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
 bool TuiApp::handle_mouse_event(const ftxui::Event& ev, std::function<void()> on_quit) {
   ftxui::Event ev_copy = ev;
   auto m = ev_copy.mouse();
-  const bool modal_open = show_quit_confirm || show_queue || show_help || show_sessions;
+  const bool modal_open =
+      show_quit_confirm || show_queue || show_help || show_sessions || show_param_picker_;
 
   if (m.motion == Mouse::Released) {
     if (dragging_slider_) {
@@ -1158,10 +1574,51 @@ bool TuiApp::handle_event(const ftxui::Event& ev, std::function<void()> on_quit)
     return true;
   }
 
+  if (show_param_picker_) {
+    const auto filtered = filtered_param_picker_entries();
+    const int n_vis = std::min<int>(12, static_cast<int>(filtered.size()));
+    if (ev == Event::Escape) {
+      show_param_picker_ = false;
+      param_picker_query_.clear();
+      return true;
+    }
+    if (ev == Event::ArrowUp && n_vis > 0) {
+      param_picker_sel_ = (param_picker_sel_ - 1 + n_vis) % n_vis;
+      return true;
+    }
+    if ((ev == Event::ArrowDown || ev == Event::Tab) && n_vis > 0) {
+      param_picker_sel_ = (param_picker_sel_ + 1) % n_vis;
+      return true;
+    }
+    if (ev == Event::Backspace) {
+      if (!param_picker_query_.empty()) param_picker_query_.pop_back();
+      param_picker_sel_ = 0;
+      return true;
+    }
+    if (ev == Event::Return) {
+      if (n_vis > 0) {
+        const int pick = std::clamp(param_picker_sel_, 0, n_vis - 1);
+        apply_param_picker_selection(filtered[static_cast<size_t>(pick)]);
+      } else {
+        show_param_picker_ = false;
+      }
+      return true;
+    }
+    if (ev.is_character()) {
+      const std::string& ch = ev.character();
+      if (ch.size() == 1u && static_cast<unsigned char>(ch[0]) >= 32u) {
+        param_picker_query_ += ch;
+        param_picker_sel_ = 0;
+        return true;
+      }
+    }
+    return true;
+  }
+
   // 2. Composer Insert Mode
   if (composer_focused_) {
     const auto suggs = session_.suggest_next(focused_cell_id_, composer_query_);
-    const int n_vis = std::min<int>(6, static_cast<int>(suggs.size()));
+    const int n_vis = std::min<int>(8, static_cast<int>(suggs.size()));
     if (ev == Event::Escape) {
       composer_focused_ = false;
       composer_query_.clear();
@@ -1276,11 +1733,14 @@ bool TuiApp::handle_event(const ftxui::Event& ev, std::function<void()> on_quit)
     return true;
   }
 
-  // Empty-state quick-start cards [1]/[2]/[3]
+  // Empty-state quick-start cards [1]..[6] (1-3 atomic bricks, 4-6 template workflows)
   if (session_.active_branch_cells().empty()) {
     if (ev == Event::Character('1')) { launch_starter_card(0); return true; }
     if (ev == Event::Character('2')) { launch_starter_card(1); return true; }
     if (ev == Event::Character('3')) { launch_starter_card(2); return true; }
+    if (ev == Event::Character('4')) { launch_starter_card(3); return true; }
+    if (ev == Event::Character('5')) { launch_starter_card(4); return true; }
+    if (ev == Event::Character('6')) { launch_starter_card(5); return true; }
   }
 
   // Cell-focused operations
@@ -1792,10 +2252,10 @@ Element TuiApp::render_cell_card(const tvb::workbench::SessionCell& cell,
   Elements card_rows;
   card_rows.push_back(std::move(header));
 
-  // 2. Smart Parameter & Input Binding Chips (up to 6 primary chips wrapped onto 1-2 lines)
+  // 2. Smart Parameter & Input Binding Chips (wrapped 3 per row onto 1-3 lines)
   const auto chips = chips_for_cell(cell);
   if (!chips.empty()) {
-    Elements row1, row2;
+    Elements row1, row2, row3;
     for (int i = 0; i < static_cast<int>(chips.size()); ++i) {
       const auto& ch = chips[static_cast<size_t>(i)];
       const bool chip_foc = is_focused && (i == focused_chip_idx_);
@@ -1811,6 +2271,15 @@ Element TuiApp::render_cell_card(const tvb::workbench::SessionCell& cell,
         if (chip_foc) chip_el = chip_el | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
         else chip_el = chip_el | color(fg_c(bound.empty() ? pal.text_dim : pal.secondary));
         HitTarget ht{HitKind::ParamBinding, cell.id, ch.param_name, i, 10, true};
+        chip_el = make_hit(std::move(chip_el), std::move(ht));
+      } else if (ch.kind == ChipKind::ParamPicker) {
+        const std::string resolved = resolve_display_param_key(cell, ch.param_name);
+        const std::string lbl = "[" + ch.display_name + ": " + trunc_str(resolved, 16) +
+                                " \xE2\x8C\x95]";  // ⌕ search icon
+        chip_el = text(lbl);
+        if (chip_foc) chip_el = chip_el | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
+        else chip_el = chip_el | bold | color(fg_c(resolved == "none" ? pal.text_dim : pal.warn));
+        HitTarget ht{HitKind::ParamPicker, cell.id, ch.param_name, i, 11, true};
         chip_el = make_hit(std::move(chip_el), std::move(ht));
       } else if (ch.kind == ChipKind::Slider) {
         const double val = read_slider_value(cell, ch);
@@ -1862,13 +2331,17 @@ Element TuiApp::render_cell_card(const tvb::workbench::SessionCell& cell,
       if (i < 3) {
         if (!row1.empty()) row1.push_back(text(" "));
         row1.push_back(std::move(chip_el));
-      } else {
+      } else if (i < 6) {
         if (!row2.empty()) row2.push_back(text(" "));
         row2.push_back(std::move(chip_el));
+      } else {
+        if (!row3.empty()) row3.push_back(text(" "));
+        row3.push_back(std::move(chip_el));
       }
     }
     if (!row1.empty()) card_rows.push_back(hbox(std::move(row1)));
     if (!row2.empty()) card_rows.push_back(hbox(std::move(row2)));
+    if (!row3.empty()) card_rows.push_back(hbox(std::move(row3)));
   }
 
   // 3. Output Visualization (hidden when collapsed)
@@ -1905,12 +2378,13 @@ Element TuiApp::render_cell_card(const tvb::workbench::SessionCell& cell,
       }
 
       if (!sc.markers.empty()) {
-        const size_t nm = std::min<size_t>(sc.markers.size(), 3u);
-        for (size_t mi = 0; mi < nm; ++mi) {
-          const auto& mk = sc.markers[mi];
-          std::string mline = " \xE2\x97\x86 " + mk.label;
-          if (!mk.detail.empty()) mline += ": " + mk.detail;
+        size_t shown = 0u;
+        for (const auto& mk : sc.markers) {
+          if (mk.label.empty() && mk.detail.empty()) continue;
+          std::string mline = " \xE2\x97\x86 " + (mk.label.empty() ? mk.detail : mk.label);
+          if (!mk.label.empty() && !mk.detail.empty()) mline += ": " + mk.detail;
           card_rows.push_back(text(mline) | color(fg_c(pal.secondary)));
+          if (++shown >= 3u) break;
         }
       }
     } else {
@@ -1952,17 +2426,17 @@ Element TuiApp::render_empty_welcome(const TuiPalette& pal) {
   const bool horizontal_cards = (center_w >= 86);
 
   auto make_starter = [&](int idx, const std::string& num, const std::string& title,
-                          const std::string& desc) {
+                          const std::string& desc, Rgb title_col) {
     Element box_el;
     if (horizontal_cards) {
       box_el = vbox({
-                   text(num + " " + title) | bold | color(fg_c(pal.accent)),
+                   text(num + " " + title) | bold | color(fg_c(title_col)),
                    paragraph(desc) | color(fg_c(pal.text_dim)),
                }) |
                borderStyled(ROUNDED, fg_c(pal.border)) | bgcolor(fg_c(pal.bg_panel)) | flex;
     } else {
       box_el = hbox({
-                   text(" " + num + " " + title) | bold | color(fg_c(pal.accent)),
+                   text(" " + num + " " + title) | bold | color(fg_c(title_col)),
                    text("  \xE2\x80\x94  " + desc) | color(fg_c(pal.text_dim)) | flex_shrink,
                    filler(),
                }) |
@@ -1971,28 +2445,54 @@ Element TuiApp::render_empty_welcome(const TuiPalette& pal) {
     return make_hit(std::move(box_el), HitTarget{HitKind::StarterCard, {}, {}, idx, 10, false});
   };
 
-  Element cards_el;
+  Element zone1_el;
+  Element zone2_el;
   if (horizontal_cards) {
-    cards_el = hbox({
-        make_starter(0, "[1]", "MPR Bifurcation Map",
-                     "Phase portrait + 1D S-curve + 2D Fold/Cusp"),
+    zone1_el = hbox({
+        make_starter(0, "[1]", "New Connectome",
+                     "conn.synthetic -> add subnetworks, projections & param.space", pal.accent),
         text(" "),
-        make_starter(1, "[2]", "Synthetic Brain Kit",
-                     "16-region brain kit + live Braille 2D projection"),
+        make_starter(1, "[2]", "Node Dynamics",
+                     "dyn.phase_plane_2d -> explore bifurcations & seed sweep bounds", pal.accent),
         text(" "),
-        make_starter(2, "[3]", "Simulate & Analyze",
-                     "Mosaic simulation -> FC + Fourier PSD + MSE"),
+        make_starter(2, "[3]", "Synthetic Brain Kit",
+                     "16-region brain kit + live 2D Braille brain projection", pal.accent),
+    });
+    zone2_el = hbox({
+        make_starter(3, "[4]", "Corticothalamic Sweep",
+                     "8-cell granular Mosaic (MPR+G2D) -> 1D bif -> ParamSpace -> Sweep", pal.warn),
+        text(" "),
+        make_starter(4, "[5]", "MPR Bifurcation Map",
+                     "Phase portrait + 1D S-curve + 2D Fold/Cusp (PRX 2015)", pal.warn),
+        text(" "),
+        make_starter(5, "[6]", "Simulate & Analyze",
+                     "Mosaic simulation -> FC + Fourier PSD + MSE", pal.warn),
     });
   } else {
-    cards_el = vbox({
-        make_starter(0, "[1]", "MPR Bifurcation Map",
-                     "Phase portrait + 1D S-curve + 2D Fold/Cusp"),
-        make_starter(1, "[2]", "Synthetic Brain Kit",
-                     "16-region brain kit + live Braille 2D projection"),
-        make_starter(2, "[3]", "Simulate & Analyze",
-                     "Mosaic simulation -> FC + Fourier PSD + MSE"),
+    zone1_el = vbox({
+        make_starter(0, "[1]", "New Connectome",
+                     "conn.synthetic -> add subnetworks & projections", pal.accent),
+        make_starter(1, "[2]", "Node Dynamics",
+                     "dyn.phase_plane_2d -> explore bifurcations first", pal.accent),
+        make_starter(2, "[3]", "Synthetic Brain Kit",
+                     "16-region brain kit + live 2D Braille projection", pal.accent),
+    });
+    zone2_el = vbox({
+        make_starter(3, "[4]", "Corticothalamic Sweep",
+                     "MPR+G2D Mosaic -> Bifurcation -> Sweep", pal.warn),
+        make_starter(4, "[5]", "MPR Bifurcation Map",
+                     "Phase portrait + 1D S-curve + 2D Fold/Cusp", pal.warn),
+        make_starter(5, "[6]", "Simulate & Analyze",
+                     "Mosaic simulation -> FC + Fourier PSD + MSE", pal.warn),
     });
   }
+
+  const std::string intro =
+      "Build interactive neuroscience pipelines cell-by-cell from atomic bricks "
+      "(connectome -> subnetworks -> projections -> bifurcations -> param.space -> sweep/SBI). "
+      "Fast cells (<1s) re-run live as you scrub chips; press [a] or [/] to search " +
+      std::to_string(workbench_.list_tools().size()) + " tools & " +
+      std::to_string(workbench_.list_workflows().size()) + " workflows.";
 
   return vbox({
       filler(),
@@ -2000,15 +2500,15 @@ Element TuiApp::render_empty_welcome(const TuiPalette& pal) {
           text(" THE VIRTUAL BRAIN — REACTIVE SESSION WORKBENCH ") | bold |
               color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent)) | hcenter,
           text(""),
-          paragraph("Build interactive neuroscience pipelines cell-by-cell. Fast cells (<1s) "
-                    "re-run live as you scrub parameter chips; heavier jobs mark STALE until "
-                    "you press [R] or toggle [ALWAYS RERUN]. Press [f] to fork branches and "
-                    "[a] or [/] to search 23 tools & 6 workflows.") |
-              color(fg_c(pal.text)) | hcenter,
+          paragraph(intro) | color(fg_c(pal.text)) | hcenter,
           text(""),
-          text("QUICK-START TEMPLATES (click or press 1 / 2 / 3):") | bold |
+          text("START FROM SCRATCH — ATOMIC BRICKS (click or press 1 / 2 / 3):") | bold |
+              color(fg_c(pal.accent)) | hcenter,
+          std::move(zone1_el),
+          text(""),
+          text("OR EXPAND A TEMPLATE WORKFLOW (click or press 4 / 5 / 6):") | bold |
               color(fg_c(pal.secondary)) | hcenter,
-          std::move(cards_el),
+          std::move(zone2_el),
       }) | borderStyled(ROUNDED, fg_c(pal.border)) | bgcolor(fg_c(pal.bg_dark)),
       filler(),
   }) | flex;
@@ -2019,7 +2519,7 @@ Element TuiApp::render_composer_dock(const TuiPalette& pal) {
 
   if (composer_focused_) {
     const auto suggs = session_.suggest_next(focused_cell_id_, composer_query_);
-    const int n_vis = std::min<int>(6, static_cast<int>(suggs.size()));
+    const int n_vis = std::min<int>(8, static_cast<int>(suggs.size()));
     composer_sel_ = (n_vis > 0) ? std::clamp(composer_sel_, 0, n_vis - 1) : 0;
 
     Elements drop_rows;
@@ -2029,9 +2529,13 @@ Element TuiApp::render_composer_dock(const TuiPalette& pal) {
       for (int i = 0; i < n_vis; ++i) {
         const auto& s = suggs[static_cast<size_t>(i)];
         const bool sel = (i == composer_sel_);
-        const std::string tag = s.is_workflow ? "[FLOW]" : "[TOOL]";
+        const std::string tag = category_stage_badge(s.category, s.is_workflow);
+        const Rgb tag_col = s.is_workflow
+                                ? pal.warn
+                                : (s.category == "mosaic" || s.category == "space" ? pal.accent
+                                                                                   : pal.secondary);
         Elements parts = {
-            text(tag + " ") | bold | color(fg_c(s.is_workflow ? pal.warn : pal.secondary)),
+            text(tag + " ") | bold | color(fg_c(sel ? pal.bg_dark : tag_col)),
             text(s.id) | bold,
             text(" — " + trunc_str(s.title, 28)) | color(fg_c(sel ? pal.bg_dark : pal.text_dim)),
             filler(),
@@ -2162,6 +2666,90 @@ Element TuiApp::render_right_sidebar(const TuiPalette& pal) {
       top_rows.push_back(paragraph("ERROR: " + cell->error) | bold | color(fg_c(pal.danger)));
     }
 
+    // 1b. HIGH-SIGNAL STRUCTURED SPEC SUMMARY (ParameterSpace / MosaicTopology / DynamicsRange)
+    // Placed right at top of Right Inspector so users see resolved axes/topology immediately!
+    if (cell->payload.is_object()) {
+      if (cell->payload.contains("parameter_space") && cell->payload["parameter_space"].is_object()) {
+        const auto& ps = cell->payload["parameter_space"];
+        top_rows.push_back(separator() | color(fg_c(pal.border)));
+        top_rows.push_back(hbox({
+            text("PARAMETER SPACE") | bold | color(fg_c(pal.secondary)),
+            filler(),
+            text(ps.value("seeded_from_dyn", false) ? "[BIF-SEEDED]" : "[MANUAL]") |
+                bold | color(fg_c(ps.value("seeded_from_dyn", false) ? pal.warn : pal.text_dim)),
+        }));
+        if (ps.contains("axes") && ps["axes"].is_array()) {
+          int ai = 0;
+          for (const auto& ax : ps["axes"]) {
+            const std::string k = ax.value("key", std::string());
+            const std::string d = ax.value("dist", std::string("Uniform"));
+            const double lo = ax.value("lo", 0.0);
+            const double hi = ax.value("hi", 0.0);
+            const int st = ax.value("steps", 4);
+            top_rows.push_back(text(" Axis " + std::to_string(ai++) + ": " + k) |
+                               bold | color(fg_c(pal.accent)));
+            top_rows.push_back(text("   " + d + " [" + format_compact_num(lo, false) + ".." +
+                                    format_compact_num(hi, false) + "] (" + std::to_string(st) + " steps)") |
+                               color(fg_c(pal.text)));
+          }
+        }
+        if (cell->payload.contains("available_params") && cell->payload["available_params"].is_array()) {
+          top_rows.push_back(text(" " + std::to_string(cell->payload["available_params"].size()) +
+                                  " sweepable params (click axis0/axis1 \xE2\x8C\x95 to search)") |
+                             color(fg_c(pal.text_dim)));
+        }
+      }
+      if (cell->payload.contains("mosaic_summary") && cell->payload["mosaic_summary"].is_object()) {
+        const auto& ms = cell->payload["mosaic_summary"];
+        top_rows.push_back(separator() | color(fg_c(pal.border)));
+        top_rows.push_back(text("MOSAIC TOPOLOGY") | bold | color(fg_c(pal.secondary)));
+        if (ms.contains("subnets") && ms["subnets"].is_array()) {
+          for (const auto& sn : ms["subnets"]) {
+            top_rows.push_back(text(" s" + std::to_string(sn.value("idx", 0)) + " " +
+                                    sn.value("name", std::string()) + ": " +
+                                    sn.value("model", std::string()) + " (" +
+                                    std::to_string(sn.value("n_nodes", 0)) + "n)") |
+                               color(fg_c(pal.accent)));
+          }
+        }
+        const size_t n_proj = ms.value("n_projections",
+                                       ms.contains("inter_projections") && ms["inter_projections"].is_array()
+                                           ? ms["inter_projections"].size()
+                                           : 0u);
+        const size_t n_mon = ms.value("n_monitors",
+                                      ms.contains("monitors") && ms["monitors"].is_array()
+                                          ? ms["monitors"].size()
+                                          : 0u);
+        const size_t n_av = cell->payload.contains("available_params") &&
+                                    cell->payload["available_params"].is_array()
+                                ? cell->payload["available_params"].size()
+                                : 0u;
+        top_rows.push_back(text(" Projs:" + std::to_string(n_proj) +
+                                " | Mons:" + std::to_string(n_mon) +
+                                " | Params:" + std::to_string(n_av)) |
+                           color(fg_c(pal.text_dim)));
+      }
+      if (cell->payload.contains("dynamics_range") && cell->payload["dynamics_range"].is_object()) {
+        const auto& dr = cell->payload["dynamics_range"];
+        top_rows.push_back(separator() | color(fg_c(pal.border)));
+        top_rows.push_back(text("DYNAMICS RANGE SEED") | bold | color(fg_c(pal.secondary)));
+        const std::string dk = dr.value("kind", std::string());
+        if (dk == "range_1d") {
+          top_rows.push_back(text(" " + dr.value("param_name", std::string()) + " -> [" +
+                                  format_compact_num(dr.value("suggested_lo", 0.0), false) + ".." +
+                                  format_compact_num(dr.value("suggested_hi", 0.0), false) + "]") |
+                             bold | color(fg_c(pal.warn)));
+        } else if (dk == "range_2d") {
+          top_rows.push_back(text(" " + dr.value("param1", std::string()) + " x " +
+                                  dr.value("param2", std::string())) |
+                             bold | color(fg_c(pal.warn)));
+        } else {
+          top_rows.push_back(text(" Point seed (" + dr.value("model", std::string()) + ")") |
+                             color(fg_c(pal.text)));
+        }
+      }
+    }
+
     // Documentation block
     if (spec && !spec->description.empty()) {
       top_rows.push_back(separator() | color(fg_c(pal.border)));
@@ -2272,25 +2860,34 @@ Element TuiApp::render_right_sidebar(const TuiPalette& pal) {
     }
 
     // 4. OUTPUTS & SCENES
-    if (!cell->output_gids.empty() || !cell->scenes.empty()) {
+    if (!cell->output_gids.empty() || !cell->output_types.empty() || !cell->scenes.empty()) {
       top_rows.push_back(separator() | color(fg_c(pal.border)));
-      top_rows.push_back(text("OUTPUTS (" + std::to_string(cell->output_gids.size()) +
+      top_rows.push_back(text("OUTPUTS (" + std::to_string(std::max(cell->output_gids.size(), cell->output_types.size())) +
                               " data, " + std::to_string(cell->scenes.size()) + " plot)") |
                          bold | color(fg_c(pal.secondary)));
-      const size_t no = std::min<size_t>(cell->output_gids.size(), 6u);
-      for (size_t i = 0; i < no; ++i) {
-        const std::string ty = (i < cell->output_types.size()) ? short_badge(cell->output_types[i]) : "DT";
-        std::string title_hint = cell->output_gids[i].substr(0, std::min<size_t>(8, cell->output_gids[i].size()));
-        for (const auto& rec : project_records_) {
-          if (rec.gid == cell->output_gids[i] && !rec.title.empty()) {
-            title_hint = trunc_str(rec.title, 24) + " (" + title_hint + ")";
-            break;
+      if (!cell->output_gids.empty()) {
+        const size_t no = std::min<size_t>(cell->output_gids.size(), 6u);
+        for (size_t i = 0; i < no; ++i) {
+          const std::string ty = (i < cell->output_types.size()) ? short_badge(cell->output_types[i]) : "DT";
+          std::string title_hint = cell->output_gids[i].substr(0, std::min<size_t>(8, cell->output_gids[i].size()));
+          for (const auto& rec : project_records_) {
+            if (rec.gid == cell->output_gids[i] && !rec.title.empty()) {
+              title_hint = trunc_str(rec.title, 24) + " (" + title_hint + ")";
+              break;
+            }
           }
+          top_rows.push_back(hbox({
+              text(" [" + ty + "] ") | color(fg_c(pal.accent)),
+              text(title_hint) | color(fg_c(pal.text)),
+          }));
         }
-        top_rows.push_back(hbox({
-            text(" [" + ty + "] ") | color(fg_c(pal.accent)),
-            text(title_hint) | color(fg_c(pal.text)),
-        }));
+      } else if (!cell->output_types.empty()) {
+        for (const auto& ot : cell->output_types) {
+          top_rows.push_back(hbox({
+              text(" [" + short_badge(ot) + "] ") | color(fg_c(pal.accent)),
+              text(ot + " (spec)") | color(fg_c(pal.text)),
+          }));
+        }
       }
       if (!cell->scenes.empty()) {
         const int si = std::clamp(cell->active_scene_idx, 0, static_cast<int>(cell->scenes.size()) - 1);
@@ -2343,9 +2940,11 @@ Element TuiApp::render_right_sidebar(const TuiPalette& pal) {
 }
 
 Element TuiApp::render_bottom_bar(const TuiPalette& pal) {
-  Element mode_pill = composer_focused_
-      ? (text(" INSERT ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
-      : (text(" NORMAL ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent)));
+  Element mode_pill = show_param_picker_
+      ? (text(" PICKER ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)))
+      : (composer_focused_
+             ? (text(" INSERT ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
+             : (text(" NORMAL ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent))));
 
   return hbox({
       std::move(mode_pill),
@@ -2488,6 +3087,54 @@ Element TuiApp::render_sessions_modal(const TuiPalette& pal) {
                 vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 80);
 }
 
+Element TuiApp::render_param_picker_modal(const TuiPalette& pal) {
+  const auto filtered = filtered_param_picker_entries();
+  const int n_vis = std::min<int>(12, static_cast<int>(filtered.size()));
+  param_picker_sel_ = (n_vis > 0) ? std::clamp(param_picker_sel_, 0, n_vis - 1) : 0;
+
+  Elements rows;
+  rows.push_back(hbox({
+      text(" > ") | bold | color(fg_c(pal.accent)),
+      text(param_picker_query_ + "\xE2\x96\x88") | bold | color(fg_c(pal.text)),
+      filler(),
+      text(std::to_string(filtered.size()) + "/" + std::to_string(param_picker_entries_.size()) + " params ") |
+          color(fg_c(pal.text_dim)),
+  }) | borderStyled(LIGHT, fg_c(pal.accent)) | bgcolor(fg_c(pal.bg_dark)));
+
+  if (n_vis == 0) {
+    rows.push_back(text("  (no matching parameters — try 'eta', 'intra', 'proj', 'nsig')") |
+                   color(fg_c(pal.text_dim)));
+  } else {
+    for (int i = 0; i < n_vis; ++i) {
+      const auto& e = filtered[static_cast<size_t>(i)];
+      const bool sel = (i == param_picker_sel_);
+      std::string range_txt = e.is_none
+          ? "1D"
+          : ("[" + format_compact_num(e.lo, false) + ".." + format_compact_num(e.hi, false) +
+             "] def=" + format_compact_num(e.default_val, false));
+      Element row = hbox({
+          text(sel ? " \xE2\x96\xB8 " : "   "),
+          text(trunc_str(e.key, 24)) | bold,
+          text("  " + trunc_str(e.description, 26)) |
+              color(fg_c(sel ? pal.bg_dark : pal.text_dim)),
+          filler(),
+          text(" " + range_txt + " ") | color(fg_c(sel ? pal.bg_dark : pal.secondary)),
+      });
+      if (sel) row = row | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
+      else row = row | color(fg_c(e.is_none ? pal.warn : pal.text));
+      rows.push_back(make_hit(std::move(row), HitTarget{HitKind::ParamPickerPick, e.key, {}, i, 35, false}));
+    }
+  }
+  rows.push_back(separator());
+  rows.push_back(text("Type to filter  |  [\xE2\x86\x91/\xE2\x86\x93/Tab] Move  |  [Enter/Click] Pick  |  [Esc] Close") |
+                 color(fg_c(pal.secondary)));
+
+  const std::string title = " FUZZY PARAMETER PICKER — " +
+                            short_param_label(param_picker_param_name_) + " ";
+  return window(text(title) | bold | color(fg_c(pal.accent)),
+                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 80);
+}
+
 // ---------------------------------------------------------------------------
 // Root Build, Offscreen Render, and Interactive Loop
 // ---------------------------------------------------------------------------
@@ -2516,6 +3163,7 @@ Element TuiApp::build_ui(int cols, int rows) {
   }) | bgcolor(fg_c(pal.bg_dark)) | color(fg_c(pal.text));
 
   if (show_quit_confirm) return dbox({std::move(base), render_quit_confirm_modal(pal) | clear_under | center});
+  if (show_param_picker_) return dbox({std::move(base), render_param_picker_modal(pal) | clear_under | center});
   if (show_queue) return dbox({std::move(base), render_queue_modal(pal) | clear_under | center});
   if (show_help) return dbox({std::move(base), render_help_modal(pal) | clear_under | center});
   if (show_sessions) return dbox({std::move(base), render_sessions_modal(pal) | clear_under | center});

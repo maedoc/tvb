@@ -65,10 +65,12 @@ enum class HitKind {
   ParamSlider,         // target_id = cell_id, param_name = key (or "params.<k>")
   ParamEnum,           // target_id = cell_id, param_name = key
   ParamBool,           // target_id = cell_id, param_name = key
+  ParamPicker,         // target_id = cell_id, param_name = key (opens fuzzy param picker)
+  ParamPickerPick,     // index = filtered entry idx inside fuzzy param picker modal
   ComposerFocus,
   ComposerPick,        // index = suggestion idx
   QuickChipAdd,        // target_id = tool/workflow id, is_workflow = bool
-  StarterCard,         // index = 0..2
+  StarterCard,         // index = 0..5 (0..2 atomic bricks, 3..5 template workflows)
   SessionPick,         // target_id = session_id
 };
 
@@ -124,6 +126,8 @@ class TuiApp {
   int focused_chip_idx() const { return focused_chip_idx_; }
   bool composer_focused() const { return composer_focused_; }
   const std::string& composer_query() const { return composer_query_; }
+  bool param_picker_open() const { return show_param_picker_; }
+  const std::string& param_picker_query() const { return param_picker_query_; }
 
   // Mouse hit-test geometry from the latest render pass (for interactive clicks & unit tests)
   const std::vector<HitTarget>& last_hit_targets() const { return hit_targets_; }
@@ -147,7 +151,16 @@ class TuiApp {
   const dao::ProjectRecord& active_project() const { return active_project_; }
 
  private:
-  enum class ChipKind { Binding = 0, Slider = 1, Enum = 2, Bool = 3 };
+  enum class ChipKind { Binding = 0, Slider = 1, Enum = 2, Bool = 3, ParamPicker = 4 };
+
+  struct ParamPickerEntry {
+    std::string key;
+    std::string description;
+    double default_val = 0.0;
+    double lo = 0.0;
+    double hi = 1.0;
+    bool is_none = false;
+  };
 
   struct CellChip {
     ChipKind kind = ChipKind::Slider;
@@ -201,6 +214,14 @@ class TuiApp {
   int queue_sel_ = 0;
   int session_sel_ = 0;
 
+  // Interactive fuzzy parameter picker modal (for param.space axis0_key / axis1_key)
+  bool show_param_picker_ = false;
+  std::string param_picker_cell_id_;
+  std::string param_picker_param_name_;
+  std::string param_picker_query_;
+  int param_picker_sel_ = 0;
+  std::vector<ParamPickerEntry> param_picker_entries_;
+
   // Scroll & responsive layout tracking
   int last_render_cols_ = 140;
   int last_render_rows_ = 42;
@@ -236,6 +257,13 @@ class TuiApp {
   void cycle_binding_chip(const std::string& cell_id, const CellChip& chip, int dir = 1);
   void cycle_enum_chip(const std::string& cell_id, const CellChip& chip, int dir = 1);
   void toggle_bool_chip(const std::string& cell_id, const CellChip& chip);
+  void open_param_picker(const std::string& cell_id, const std::string& param_name);
+  void apply_param_picker_selection(const ParamPickerEntry& entry);
+  std::vector<ParamPickerEntry> discover_available_params_for_cell(
+      const tvb::workbench::SessionCell& cell, bool include_none) const;
+  std::vector<ParamPickerEntry> filtered_param_picker_entries() const;
+  std::string resolve_display_param_key(const tvb::workbench::SessionCell& cell,
+                                        const std::string& param_name) const;
   void activate_chip(const std::string& cell_id, const CellChip& chip, int dir = 1);
   void scrub_slider_at_x(const HitTarget& target, const ftxui::Box& box, int mx);
 
@@ -274,6 +302,7 @@ class TuiApp {
   ftxui::Element render_quit_confirm_modal(const TuiPalette& pal);
   ftxui::Element render_help_modal(const TuiPalette& pal);
   ftxui::Element render_sessions_modal(const TuiPalette& pal);
+  ftxui::Element render_param_picker_modal(const TuiPalette& pal);
 };
 
 }  // namespace tui

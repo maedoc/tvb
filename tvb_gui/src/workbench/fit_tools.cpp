@@ -281,6 +281,7 @@ ToolSpec spec_fit_adjoint() {
   s.params = {
       {"mosaic_gid", "Mosaic Config (optional)", ParamKind::DatatypeRef, "Project MosaicConfig GID (empty = synthetic benchmark)", "", 0, 0, false, {}, "MosaicConfig"},
       {"target_ts_gid", "Target TimeSeries (optional)", ParamKind::DatatypeRef, "Empirical/target TimeSeries GID to fit", "", 0, 0, false, {}, "TimeSeries"},
+      {"param_space", "Parameter Space (optional)", ParamKind::DatatypeRef, "Optional ParameterSpace seeding fit parameter path & bounds", "", 0, 0, false, {}, "ParameterSpace"},
       {"model", "Model (standalone)", ParamKind::String, "TVB neural mass model name when no Mosaic GID is set", "Generic2dOscillator", 0, 0, false, {}, ""},
       {"target_kind", "Target Kind", ParamKind::Enum, "Differentiable objective type", "trajectory", 0, 0, false, {"trajectory", "fc", "psd_log", "var"}, ""},
       {"param_path", "Quick Fit Param", ParamKind::String, "Parameter path (e.g. model.I, coupling_scale, cv)", "model.I", 0, 0, false, {}, ""},
@@ -330,6 +331,9 @@ ToolResult run_fit_adjoint(const WorkbenchContext& ctx,
     FitProblemBundle b;
     std::optional<tvb_gui::MosaicConfigData> dao_mosaic;
     std::string dao_mos_gid = req.value("mosaic_gid", std::string());
+    if (dao_mos_gid.empty() && req.contains("param_space") && req["param_space"].is_object()) {
+      dao_mos_gid = req["param_space"].value("mosaic_gid", std::string());
+    }
     std::string dao_ts_gid = req.value("target_ts_gid", std::string());
     std::optional<tvb_gui::ConnectivityData> dao_conn;
     std::vector<double> target_raw;
@@ -411,15 +415,60 @@ ToolResult run_fit_adjoint(const WorkbenchContext& ctx,
       b = build_fit_network(req, needs_cubic);
     }
 
-    // Allow shorthand param_path when fit_params array isn't explicitly provided
+    // Allow shorthand param_path or ParameterSpace axis[0] when fit_params array isn't explicitly provided
     nlohmann::json eff_req = req;
-    if ((!eff_req.contains("fit_params") || !eff_req["fit_params"].is_array() || eff_req["fit_params"].empty()) &&
-        eff_req.contains("param_path") && eff_req["param_path"].is_string()) {
-      const std::string pp = eff_req["param_path"].get<std::string>();
+    const bool has_explicit_fit_params =
+        eff_req.contains("fit_params") && eff_req["fit_params"].is_array() && !eff_req["fit_params"].empty();
+    if (!has_explicit_fit_params) {
+      std::string pp = eff_req.value("param_path", std::string("model.I"));
       double init_v = 0.0, lo = -2.0, hi = 2.0;
-      if (pp == "coupling_scale") { init_v = 1.0; lo = 0.05; hi = 3.0; }
-      else if (pp == "cv") { init_v = 4.0; lo = 1.0; hi = 20.0; }
-      eff_req["fit_params"] = nlohmann::json::array({{{"path", pp}, {"init", init_v}, {"lo", lo}, {"hi", hi}}});
+      bool seeded_from_ps = false;
+      if ((pp.empty() || pp == "model.I") &&
+          eff_req.contains("param_space") && eff_req["param_space"].is_object() &&
+          eff_req["param_space"].contains("axes") && eff_req["param_space"]["axes"].is_array() &&
+          !eff_req["param_space"]["axes"].empty()) {
+        const auto& ax0 = eff_req["param_space"]["axes"][0];
+        const std::string raw_k = ax0.value("key", std::string());
+        std::string mapped_path;
+        if (raw_k.rfind("s0.param.", 0) == 0) {
+          mapped_path = "model." + raw_k.substr(9);
+        } else if (raw_k.rfind("s0.p.", 0) == 0) {
+          mapped_path = "model." + raw_k.substr(5);
+        } else if (raw_k.rfind("model.", 0) == 0) {
+          mapped_path = raw_k;
+        } else if (raw_k == "s0.intra.scale" || raw_k == "proj0.coupling.scale" ||
+                   raw_k == "coupling_scale") {
+          mapped_path = "coupling_scale";
+        } else if (raw_k == "cv") {
+          mapped_path = "cv";
+        }
+        bool valid_mapped = !mapped_path.empty();
+        if (valid_mapped && mapped_path.rfind("model.", 0) == 0 && b.model_info) {
+          const std::string pname = mapped_path.substr(6);
+          valid_mapped = false;
+          for (int k = 0; k < b.model_info->n_parm; ++k) {
+            if (b.model_info->parm_names[k] == pname) {
+              valid_mapped = true;
+              break;
+            }
+          }
+        }
+        if (valid_mapped) {
+          pp = mapped_path;
+          lo = ax0.value("lo", lo);
+          hi = ax0.value("hi", hi);
+          if (hi <= lo) hi = lo + 1.0;
+          init_v = 0.5 * (lo + hi);
+          seeded_from_ps = true;
+        }
+      }
+      if (!seeded_from_ps) {
+        if (pp == "coupling_scale") { init_v = 1.0; lo = 0.05; hi = 3.0; }
+        else if (pp == "cv") { init_v = 4.0; lo = 1.0; hi = 20.0; }
+      }
+      if (!pp.empty()) {
+        eff_req["fit_params"] = nlohmann::json::array({{{"path", pp}, {"init", init_v}, {"lo", lo}, {"hi", hi}}});
+      }
     }
     auto pdefs = parse_fit_params(eff_req, *b.model_info);
 

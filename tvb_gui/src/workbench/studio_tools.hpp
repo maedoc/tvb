@@ -26,6 +26,33 @@ ToolResult run_data_generate_cohort(const WorkbenchContext& ctx, const nlohmann:
 ToolResult run_data_download_starter_pack(const WorkbenchContext& ctx, const nlohmann::json& params,
                                           const std::atomic<bool>* cancel_flag = nullptr);
 
+// Granular Anatomy tools
+ToolSpec spec_conn_synthetic();
+ToolSpec spec_conn_slice();
+ToolSpec spec_surface_synthetic();
+
+ToolResult run_conn_synthetic(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_conn_slice(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_surface_synthetic(const WorkbenchContext& ctx, const nlohmann::json& params);
+
+// Incremental Immutable Mosaic Assembly tools
+ToolSpec spec_mosaic_add_subnetwork();
+ToolSpec spec_mosaic_add_projection();
+ToolSpec spec_mosaic_add_stimulus();
+ToolSpec spec_mosaic_add_monitor();
+
+ToolResult run_mosaic_add_subnetwork(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_mosaic_add_projection(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_mosaic_add_stimulus(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_mosaic_add_monitor(const WorkbenchContext& ctx, const nlohmann::json& params);
+
+// Parameter Space & Feature Pipeline Spec tools
+ToolSpec spec_param_space();
+ToolSpec spec_feature_pipeline();
+
+ToolResult run_param_space(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_feature_pipeline(const WorkbenchContext& ctx, const nlohmann::json& params);
+
 // Simulation & Exploration tools
 ToolSpec spec_mosaic_configure();
 ToolSpec spec_sim_run_mosaic();

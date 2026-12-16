@@ -57,18 +57,60 @@ void WorkbenchSession::register_builtin_tools() {
                   return run_data_download_starter_pack(c, p, cancel);
                 });
 
+  // Granular Anatomy tools
+  register_tool(spec_conn_synthetic(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_conn_synthetic(c, p);
+                });
+  register_tool(spec_conn_slice(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_conn_slice(c, p);
+                });
+  register_tool(spec_surface_synthetic(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_surface_synthetic(c, p);
+                });
+
   // Dynamical Systems & AUTO-2000 Bifurcation tools
   register_tool(spec_phase_plane_2d(),
-                [](const WorkbenchContext&, const nlohmann::json& p, const std::atomic<bool>*) {
-                  return run_phase_plane_2d(p);
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_phase_plane_2d(c, p);
                 });
   register_tool(spec_continue_1d(),
-                [](const WorkbenchContext&, const nlohmann::json& p, const std::atomic<bool>*) {
-                  return run_continue_1d(p);
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_continue_1d(c, p);
                 });
   register_tool(spec_continue_codim2(),
-                [](const WorkbenchContext&, const nlohmann::json& p, const std::atomic<bool>*) {
-                  return run_continue_codim2(p);
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_continue_codim2(c, p);
+                });
+
+  // Incremental Immutable Mosaic Assembly tools
+  register_tool(spec_mosaic_add_subnetwork(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_mosaic_add_subnetwork(c, p);
+                });
+  register_tool(spec_mosaic_add_projection(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_mosaic_add_projection(c, p);
+                });
+  register_tool(spec_mosaic_add_stimulus(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_mosaic_add_stimulus(c, p);
+                });
+  register_tool(spec_mosaic_add_monitor(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_mosaic_add_monitor(c, p);
+                });
+
+  // Parameter Space & Feature Pipeline Spec tools
+  register_tool(spec_param_space(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_param_space(c, p);
+                });
+  register_tool(spec_feature_pipeline(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_feature_pipeline(c, p);
                 });
 
   // Simulation & Parameter Sweep tools
@@ -149,15 +191,15 @@ void WorkbenchSession::register_builtin_workflows() {
     const nlohmann::json base_p = {{"tau", 1.0}, {"I", 0.0}, {"Delta", 1.0}, {"J", 15.0}, {"eta", -5.0}};
     wf.steps = {
         {"dyn.phase_plane_2d", "Phase Portrait & Separatrix",
-         {{"model", "MontbrioPazoRoxin"}, {"params", base_p},
+         {{"model", "MontbrioPazoRoxin"}, {"inherit_mosaic", false}, {"params", base_p},
           {"x_min", 0.0}, {"x_max", 3.5}, {"y_min", -3.0}, {"y_max", 2.0},
           {"show_separatrices", true}}},
         {"dyn.continue_1d", "1D Continuation in eta",
-         {{"model", "MontbrioPazoRoxin"}, {"params", base_p},
+         {{"model", "MontbrioPazoRoxin"}, {"inherit_mosaic", false}, {"params", base_p},
           {"param_name", "eta"}, {"p_min", -10.0}, {"p_max", 2.0},
           {"state_var", 0}, {"continue_lc", false}}},
         {"dyn.continue_codim2", "2D Fold & Cusp Map (eta, J)",
-         {{"model", "MontbrioPazoRoxin"}, {"params", base_p},
+         {{"model", "MontbrioPazoRoxin"}, {"inherit_mosaic", false}, {"params", base_p},
           {"param1", "eta"}, {"param2", "J"},
           {"p1_min", -10.0}, {"p1_max", 2.0}, {"p2_min", 0.0}, {"p2_max", 22.0},
           {"seed_type", "LP"}}},
@@ -259,6 +301,45 @@ void WorkbenchSession::register_builtin_workflows() {
         {"fit.run_adjoint", "DAO-Backed Adjoint Fit",
          {{"target_kind", "trajectory"}, {"param_path", "coupling_scale"},
           {"n_iters", 20}, {"lr", 0.12}, {"save_fitted_mosaic", true}}},
+    };
+    register_workflow(std::move(wf));
+  }
+
+  // 7. Showcase Granular Workflow: From-Scratch Corticothalamic Sweep
+  {
+    WorkflowSpec wf;
+    wf.id = "workflow.corticothalamic_sweep";
+    wf.title = "From-Scratch Corticothalamic Sweep";
+    wf.category = "mosaic";
+    wf.description =
+        "Assemble a 16-region heterogeneous Cortex (MontbrioPazoRoxin) + Thalamus "
+        "(Generic2dOscillator) Mosaic from scratch, locate MPR bifurcations in eta, "
+        "seed a 2D ParameterSpace (eta x inter0.a), attach a FeaturePipeline, and run a SIMD sweep.";
+    wf.steps = {
+        {"conn.synthetic", "Synthetic Connectivity (16)",
+         {{"n_regions", 16}, {"density", 0.30}, {"speed", 4.0}}},
+        {"mosaic.add_subnetwork", "Cortex Subnetwork (MPR 0:12)",
+         {{"name", "cortex"}, {"model", "MontbrioPazoRoxin"},
+          {"node_start", 0}, {"node_end", 12}, {"dt", 0.5},
+          {"intra_a", 0.15}, {"noise_nsig", 0.001}, {"length_ms", 60.0}}},
+        {"mosaic.add_subnetwork", "Thalamus Subnetwork (G2D 12:16)",
+         {{"name", "thalamus"}, {"model", "Generic2dOscillator"},
+          {"node_start", 12}, {"node_end", 16}, {"dt", 0.5},
+          {"intra_a", 0.10}, {"noise_nsig", 0.001}, {"length_ms", 60.0}}},
+        {"mosaic.add_projection", "Cortex -> Thalamus Projection",
+         {{"name", "c2t"}, {"src_subnet", 0}, {"tgt_subnet", 1},
+          {"coupling_a", 0.05}, {"scale", 1.0}}},
+        {"dyn.continue_1d", "1D Bifurcation Continuation (MPR eta)",
+         {{"subnet_idx", 0}, {"param_name", "eta"}, {"p_min", -10.0}, {"p_max", 2.0},
+          {"continue_lc", false}}},
+        {"param.space", "Parameter Space (eta x inter0.a)",
+         {{"seed_from_dyn", true}, {"axis0_key", ""}, {"axis0_steps", 3},
+          {"axis1_key", "inter0.a"}, {"axis1_lo", 0.0}, {"axis1_hi", 0.5}, {"axis1_steps", 3}}},
+        {"feature.pipeline", "Feature Pipeline",
+         {{"burn_in_ms", 10.0}, {"feat_mean", true}, {"feat_std", true},
+          {"feat_rms", true}, {"feat_avg_power", true}, {"display_metric", "rms"}}},
+        {"explore.run_sweep", "Run 2D Corticothalamic Sweep",
+         {{"length_ms", 60.0}}},
     };
     register_workflow(std::move(wf));
   }
@@ -364,14 +445,43 @@ WorkflowResult WorkbenchSession::run_workflow(const std::string& workflow_id,
       }
     }
 
-    // Automatic inter-step GID & warm-start handoff
+    // Automatic inter-step GID, JSON spec artifact, & warm-start handoff
     auto pass_if_empty = [&](const char* dst_key, const char* carry_key) {
       if (carry.contains(carry_key) && carry[carry_key].is_string() &&
-          (!p.contains(dst_key) || p[dst_key].get<std::string>().empty())) {
+          (!p.contains(dst_key) || !p[dst_key].is_string() || p[dst_key].get<std::string>().empty())) {
         p[dst_key] = carry[carry_key];
       }
     };
-    if (step.tool_id == "analyze.run") {
+    auto pass_obj_if_unset = [&](const char* dst_key, const char* carry_key) {
+      if (carry.contains(carry_key) && carry[carry_key].is_object() &&
+          (!p.contains(dst_key) || !p[dst_key].is_object())) {
+        p[dst_key] = carry[carry_key];
+      }
+    };
+    if (step.tool_id == "conn.slice" || step.tool_id == "surface.synthetic") {
+      pass_if_empty("conn_gid", "conn_gid");
+    } else if (step.tool_id == "mosaic.add_subnetwork") {
+      pass_if_empty("mosaic_gid", "mosaic_gid");
+      pass_if_empty("conn_gid", "conn_gid");
+      pass_obj_if_unset("dyn_range", "dynamics_range");
+    } else if (step.tool_id == "mosaic.add_projection" || step.tool_id == "mosaic.add_stimulus" ||
+               step.tool_id == "mosaic.add_monitor") {
+      pass_if_empty("mosaic_gid", "mosaic_gid");
+    } else if (step.tool_id == "dyn.phase_plane_2d" || step.tool_id == "dyn.continue_1d" ||
+               step.tool_id == "dyn.continue_codim2") {
+      pass_if_empty("mosaic_gid", "mosaic_gid");
+    } else if (step.tool_id == "param.space") {
+      pass_if_empty("mosaic_gid", "mosaic_gid");
+      pass_obj_if_unset("dyn_range", "dynamics_range");
+    } else if (step.tool_id == "sim.run_mosaic") {
+      pass_if_empty("mosaic_gid", "mosaic_gid");
+      pass_if_empty("conn_gid", "conn_gid");
+    } else if (step.tool_id == "explore.run_sweep" || step.tool_id == "sbi.sample_bank") {
+      pass_if_empty("mosaic_gid", "mosaic_gid");
+      pass_if_empty("conn_gid", "conn_gid");
+      pass_obj_if_unset("param_space", "parameter_space");
+      pass_obj_if_unset("feature_pipeline", "feature_pipeline");
+    } else if (step.tool_id == "analyze.run") {
       pass_if_empty("ts_gid", "ts_gid");
       pass_if_empty("conn_gid", "conn_gid");
     } else if (step.tool_id == "sbi.train_posterior") {
@@ -382,6 +492,7 @@ WorkflowResult WorkbenchSession::run_workflow(const std::string& workflow_id,
     } else if (step.tool_id == "fit.run_adjoint") {
       pass_if_empty("mosaic_gid", "mosaic_gid");
       pass_if_empty("target_ts_gid", "ts_gid");
+      pass_obj_if_unset("param_space", "parameter_space");
       if (carry.contains("best_value") && carry.contains("param_path") &&
           p.contains("fit_params") && p["fit_params"].is_array()) {
         const std::string bpath = carry["param_path"].get<std::string>();
