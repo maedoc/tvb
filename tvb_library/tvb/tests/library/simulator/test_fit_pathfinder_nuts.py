@@ -20,8 +20,10 @@ from tvb.simulator.fit import (
     FitProblem,
     GaussianPrior,
     InferencePrior,
+    LaplaceResult,
     Log,
     NutsResult,
+    StanLaplaceSampler,
     StanNutsSampler,
     PathfinderResult,
     StanPathfinderSampler,
@@ -518,10 +520,17 @@ def test_fit_10d_analytical_banana_fit_problem():
 
 def test_result_typing_hints_and_zero_draw_summary():
     pf_hints = typing.get_type_hints(PathfinderResult)
+    lap_hints = typing.get_type_hints(LaplaceResult)
     nuts_hints = typing.get_type_hints(NutsResult)
     assert "psis_resampled" in pf_hints
+    assert "log_evidence_is" in lap_hints
+    assert "hessian_eigenvalues" in lap_hints
     assert "pathfinder_result" in nuts_hints
+    assert "laplace_result" in nuts_hints
     assert "warmup_u" in nuts_hints
+    for cls in (StanPathfinderSampler, StanLaplaceSampler, StanNutsSampler):
+        typing.get_type_hints(cls.__init__)
+        typing.get_type_hints(cls.sample)
 
     cb = (2, lambda u: (-0.5 * float(np.dot(u, u)), -np.asarray(u, dtype=np.float64)))
     res = StanNutsSampler(
@@ -686,3 +695,518 @@ def test_init_modes_metrics_callback_errors_and_invalid_seed():
         StanPathfinderSampler(seed=0).sample(cb, seed=-2)
     with pytest.raises(ValueError):
         StanNutsSampler(seed=0).sample(cb, seed=-3)
+
+
+def test_stan_laplace_cpp_vs_python_parity_and_simplex():
+    # 1. Exact CppFitPosterior vs Python bridge parity on a 4-node MPR FitProblem
+    nets_true = _build_mpr_network(dt=0.05, n_nodes=4, coupling_a=0.55, eta=-2.5)
+    sim_true = MosaicSimulator(
+        nets=nets_true, monitors=[monitors.Raw()], simulation_length=1.0
+    ).configure()
+    (_, obs), = simulate(sim_true)
+
+    nets_fit = _build_mpr_network(dt=0.05, n_nodes=4, coupling_a=0.25, eta=-3.5)
+    sim_fit = MosaicSimulator(
+        nets=nets_fit, monitors=[monitors.Raw()], simulation_length=1.0
+    ).configure()
+
+    prob = FitProblem(
+        sim_fit,
+        targets=[TrajectoryTarget(obs, monitor_idx=0, loss="mse", weight=80.0)],
+        params=[
+            FitParameter("mpr_intra.a", bijector=SigmoidBox(0.05, 1.5), initial=0.25),
+            FitParameter("mpr.eta", initial=-3.5),
+        ],
+        priors=[
+            GaussianPrior("mpr_intra.a", mean=0.45, std=0.5),
+            GaussianPrior("mpr.eta", mean=-2.8, std=1.2),
+        ],
+    )
+    h_cpp = _PosteriorHandle(prob, None, loss_scale=1.0)
+    assert h_cpp.cpp_posterior is not None
+    py_bridge = _PyLayoutPosteriorBridge(prob, prob.initial_z(), loss_scale=1.0)
+    cb_py = (prob.dim, py_bridge.log_prob_and_grad, py_bridge.log_prob)
+
+    sampler = StanLaplaceSampler(
+        num_draws=120,
+        max_lbfgs_iters=200,
+        tol_grad=1e-5,
+        hessian_eps=1e-3,
+        save_trajectory=True,
+        seed=13,
+    )
+    res_cpp = sampler.sample(prob)
+    res_py = sampler.sample(cb_py, u_init=h_cpp.u0)
+
+    assert isinstance(res_cpp, LaplaceResult)
+    assert res_cpp.converged is True
+    assert res_cpp.extra["backend"] == "cpp"
+    assert res_py.extra["backend"] == "python"
+    assert res_cpp.u_mode.shape == (prob.dim,)
+    assert res_cpp.theta_mode.shape == (prob.dim,)
+    assert res_cpp.z_mode.shape == (prob.dim,)
+    assert res_cpp.hessian_u.shape == (prob.dim, prob.dim)
+    assert res_cpp.cov_u.shape == (prob.dim, prob.dim)
+    assert res_cpp.chol_cov_u.shape == (prob.dim, prob.dim)
+    assert res_cpp.inv_metric_dense.shape == (prob.dim, prob.dim)
+    assert res_cpp.hessian_eigenvalues.shape == (prob.dim,)
+    assert np.all(np.diff(res_cpp.hessian_eigenvalues) <= 1e-12)
+    assert res_cpp.u.shape == (120, prob.dim)
+    assert res_cpp.trajectory_u is not None and res_cpp.trajectory_lp is not None
+    assert res_cpp.trajectory_grad is not None
+    assert res_cpp.trajectory_u.shape == (res_cpp.trajectory_lp.size, prob.dim)
+    assert res_cpp.trajectory_grad.shape == (res_cpp.trajectory_lp.size, prob.dim)
+    np.testing.assert_allclose(res_cpp.u_mode, res_py.u_mode, atol=2e-4, rtol=2e-4)
+    np.testing.assert_allclose(res_cpp.hessian_u, res_py.hessian_u, atol=5e-2, rtol=5e-2)
+    np.testing.assert_allclose(res_cpp.log_evidence, res_py.log_evidence, atol=5e-2)
+
+    summ = res_cpp.summary()
+    assert summ["n_draws"] == 120
+    assert np.isfinite(summ["log_evidence"])
+    assert np.isfinite(summ["log_evidence_is"])
+    assert np.isfinite(summ["elbo"])
+    assert set(summ["param_means"]) == set(res_cpp.mode)
+    assert res_cpp.elapsed >= 0.0
+    ev_init = prob.evaluate(prob.initial_z(), compute_grad=False)
+    ev_mode = prob.evaluate(res_cpp.z_mode, compute_grad=False)
+    assert ev_mode.data_loss < 0.05 * ev_init.data_loss
+    assert float(res_cpp.mode["mpr_intra.a"][0]) == pytest.approx(0.55, abs=0.1)
+    assert float(res_cpp.mode["mpr.eta"][0]) == pytest.approx(-2.5, abs=0.25)
+
+    # 2. Simplex stick-breaking parameter handling
+    nets_sx = _build_rww_network(dt=0.5, n_nodes=4, coupling_a=0.3)
+    sim_sx = MosaicSimulator(
+        nets=nets_sx, monitors=[monitors.Raw()], simulation_length=3.0
+    ).configure()
+    w_true = np.array([0.48, 0.27, 0.15, 0.10], dtype=np.float64)
+    prob_sx = FitProblem(
+        sim_sx,
+        targets=[
+            TrajectoryTarget(np.zeros((6, 1, 4, 1), dtype=np.float64), monitor_idx=0, loss="mse", weight=0.5)
+        ],
+        params=[
+            FitParameter(
+                "ctx.I_o",
+                per_node=True,
+                initial=np.array([0.25, 0.25, 0.25, 0.25]),
+                bijector=Simplex(),
+            ),
+        ],
+        priors=[GaussianPrior("ctx.I_o", mean=w_true, std=0.06)],
+    )
+    res_sx = StanLaplaceSampler(num_draws=40, max_lbfgs_iters=40, seed=5).sample(prob_sx)
+    bridge_sx = _PyLayoutPosteriorBridge(prob_sx, prob_sx.initial_z(), loss_scale=1.0)
+    h_sx = _PosteriorHandle(prob_sx, None, loss_scale=1.0)
+    res_sx_py = StanLaplaceSampler(num_draws=40, max_lbfgs_iters=40, seed=5).sample(
+        (bridge_sx.active_dim, bridge_sx.log_prob_and_grad, bridge_sx.log_prob),
+        u_init=h_sx.u0,
+    )
+    assert res_sx.extra["backend"] == "cpp"
+    assert res_sx.u_mode.shape == (3,)
+    assert res_sx.theta_mode.shape == (4,)
+    np.testing.assert_allclose(res_sx.u_mode, res_sx_py.u_mode, atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(res_sx.hessian_u, res_sx_py.hessian_u, atol=5e-2, rtol=5e-2)
+    w_mode = res_sx.mode["ctx.I_o"]
+    assert np.all(w_mode > 0.0)
+    assert float(np.sum(w_mode)) == pytest.approx(1.0, abs=1e-12)
+    assert float(np.sum(res_sx.params["ctx.I_o"])) == pytest.approx(1.0, abs=1e-12)
+    w_draws = res_sx.draws_params["ctx.I_o"]
+    assert w_draws.shape == (40, 4)
+    assert np.all(w_draws > 0.0)
+    np.testing.assert_allclose(np.sum(w_draws, axis=1), 1.0, atol=1e-12)
+
+
+def test_stan_laplace_zero_draws_no_lp_trajectory_and_nuts_warmstart():
+    # Analytical 2D correlated Gaussian with log Z = -1.2
+    cov_true = np.array([[0.8, -0.3], [-0.3, 0.5]], dtype=np.float64)
+    prec_true = np.linalg.inv(cov_true)
+    mu_true = np.array([1.25, -0.75], dtype=np.float64)
+    _, logdet_cov = np.linalg.slogdet(cov_true)
+    log_z_true = -1.2
+    log_c = log_z_true - 0.5 * (2.0 * np.log(2.0 * np.pi) + logdet_cov)
+
+    def _gauss_lpg(u):
+        u = np.asarray(u, dtype=np.float64)
+        d = u - mu_true
+        g = -(prec_true @ d)
+        lp = log_c - 0.5 * float(d @ prec_true @ d)
+        return lp, g
+
+    cb = (2, _gauss_lpg)
+
+    # num_draws=0 mode
+    lap_0 = StanLaplaceSampler(num_draws=0, save_trajectory=True, seed=3).sample(cb, u_init=np.array([-1.0, 1.5]))
+    assert lap_0.u.shape == (0, 2)
+    assert lap_0.theta.shape == (0, 2)
+    assert lap_0.lp.size == 0
+    assert lap_0.n_lp_evals == 0
+    assert np.isfinite(lap_0.log_evidence) and lap_0.log_evidence == pytest.approx(log_z_true, abs=1e-5)
+    assert np.isnan(lap_0.log_evidence_is)
+    assert np.isnan(lap_0.elbo)
+    assert np.isnan(lap_0.pareto_k)
+    np.testing.assert_allclose(lap_0.u_mode, mu_true, atol=1e-5)
+    np.testing.assert_allclose(lap_0.params["u"], lap_0.mode["u"], atol=1e-12)
+    s0 = lap_0.summary()
+    assert s0["n_draws"] == 0
+    assert np.allclose(s0["param_means"]["u"], lap_0.mode["u"])
+    assert np.all(np.isnan(s0["param_stds"]["u"]))
+    # Verify summary returns copied arrays (mutating summary does not mutate result)
+    s0["param_means"]["u"][0] = -999.0
+    assert lap_0.mode["u"][0] != -999.0
+
+    # calculate_lp=True, psis_resample=False -> weighted summary moments
+    lap_w = StanLaplaceSampler(num_draws=120, calculate_lp=True, psis_resample=False, seed=6).sample(cb)
+    sw = lap_w.summary()
+    w = np.asarray(lap_w.psis_weights, dtype=np.float64)
+    w = np.where(np.isfinite(w) & (w > 0.0), w, 0.0)
+    w /= np.sum(w)
+    m_w_ref = np.sum(w[:, None] * lap_w.u, axis=0)
+    n_eff_w = 1.0 / float(np.sum(w * w))
+    sd_w_ref = np.sqrt((n_eff_w / (n_eff_w - 1.0)) * np.sum(w[:, None] * (lap_w.u - m_w_ref) ** 2, axis=0))
+    np.testing.assert_allclose(sw["param_means"]["u"], m_w_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(sw["param_stds"]["u"], sd_w_ref, rtol=1e-12, atol=1e-12)
+
+    # Near-degenerate PSIS weights (n_eff <= 1 + 1e-12) -> NaN stds cleanly without cancellation
+    lap_deg = StanLaplaceSampler(num_draws=4, calculate_lp=True, psis_resample=False, seed=7).sample(cb)
+    lap_deg.psis_weights = np.array([1.0 - 1e-15, 1e-15, 0.0, 0.0], dtype=np.float64)
+    sdeg = lap_deg.summary()
+    assert np.all(np.isnan(sdeg["param_stds"]["u"]))
+
+    # calculate_lp=False mode -> unweighted draw moments
+    lap_nolp = StanLaplaceSampler(num_draws=80, calculate_lp=False, seed=4).sample(cb)
+    assert lap_nolp.u.shape == (80, 2)
+    assert np.all(np.isnan(lap_nolp.lp))
+    assert np.all(np.isfinite(lap_nolp.lp_approx))
+    np.testing.assert_allclose(lap_nolp.psis_weights, 1.0 / 80.0, atol=1e-12)
+    assert lap_nolp.n_lp_evals == 0
+    snolp = lap_nolp.summary()
+    assert snolp["n_draws"] == 80
+    np.testing.assert_allclose(snolp["param_means"]["u"], np.mean(lap_nolp.u, axis=0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(snolp["param_stds"]["u"], np.std(lap_nolp.u, axis=0, ddof=1), rtol=1e-12, atol=1e-12)
+
+    # optimize=False saddle curvature check
+    def _saddle_lpg(u):
+        return -float(u[0] ** 2 - 0.5 * u[1] ** 2), np.array([-2.0 * u[0], 1.0 * u[1]], dtype=np.float64)
+
+    lap_sad = StanLaplaceSampler(optimize=False, eigen_floor=1e-4, num_draws=32, seed=2).sample(
+        (2, _saddle_lpg), u_init=np.array([0.0, 0.0])
+    )
+    assert lap_sad.hessian_regularized is True
+    assert lap_sad.lbfgs_iters == 0
+    assert lap_sad.hessian_eigenvalues[0] == pytest.approx(2.0, abs=1e-6)
+    assert lap_sad.hessian_eigenvalues[1] == pytest.approx(-1.0, abs=1e-6)
+    assert np.all(np.linalg.eigvalsh(lap_sad.cov_u) > 0.0)
+
+    # Warm-starting NUTS from Laplace (init="laplace", init=LaplaceResult, and 0-draw LaplaceResult)
+    nuts_auto = StanNutsSampler(
+        num_chains=2, num_warmup=60, num_samples=60, init="laplace",
+        laplace_kwargs={"num_draws": 100, "seed": 8}, seed=9,
+    ).sample(cb)
+    assert isinstance(nuts_auto.laplace_result, LaplaceResult)
+    assert nuts_auto.u.shape == (2, 60, 2)
+    np.testing.assert_allclose(np.mean(nuts_auto.u, axis=(0, 1)), mu_true, atol=0.35)
+
+    lap_res = StanLaplaceSampler(num_draws=100, psis_resample=True, seed=10).sample(cb)
+    assert lap_res.psis_resampled is True
+    s_rs = lap_res.summary()
+    np.testing.assert_allclose(s_rs["param_means"]["u"], np.mean(lap_res.u, axis=0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(s_rs["param_stds"]["u"], np.std(lap_res.u, axis=0, ddof=1), rtol=1e-12, atol=1e-12)
+
+    nuts_explicit = StanNutsSampler(
+        num_chains=2, num_warmup=30, num_samples=30, init=lap_res, metric="dense", seed=11
+    ).sample(cb)
+    assert nuts_explicit.laplace_result is lap_res
+
+    # Passing laplace_result directly to default StanNutsSampler() uses lap_res cleanly without running Pathfinder
+    nuts_kw_default = StanNutsSampler(
+        num_chains=2, num_warmup=25, num_samples=25, metric="dense", seed=14
+    ).sample(cb, laplace_result=lap_res)
+    assert nuts_kw_default.laplace_result is lap_res
+    assert nuts_kw_default.pathfinder_result is None
+
+    # init="laplace" with explicit laplace_result AND with 0-draw laplace_kwargs
+    nuts_kw_mode = StanNutsSampler(
+        num_chains=2, num_warmup=25, num_samples=25, init="laplace", metric="dense", seed=15
+    ).sample(cb, laplace_result=lap_res)
+    assert nuts_kw_mode.laplace_result is lap_res
+
+    nuts_zero_kw = StanNutsSampler(
+        num_chains=2, num_warmup=20, num_samples=20, init="laplace",
+        laplace_kwargs={"num_draws": 0, "seed": 5}, metric="dense", seed=16,
+    ).sample(cb)
+    assert nuts_zero_kw.laplace_result is not None and nuts_zero_kw.laplace_result.u.shape == (0, 2)
+
+    nuts_zero = StanNutsSampler(
+        num_chains=2, num_warmup=20, num_samples=20, init=lap_0, metric="dense", seed=12
+    ).sample(cb)
+    assert nuts_zero.u.shape == (2, 20, 2)
+    assert nuts_zero.laplace_result is lap_0
+
+    # Multi-start Laplace on 2D non-convex Rosenbrock target
+    def _rosen_lpg(u):
+        u = np.asarray(u, dtype=np.float64)
+        a = 1.0 - u[0]
+        b = u[1] - u[0] * u[0]
+        lp = -a * a - 10.0 * b * b - 0.05 * float(np.dot(u, u))
+        g = np.array([2.0 * a + 40.0 * b * u[0] - 0.1 * u[0], -20.0 * b - 0.1 * u[1]], dtype=np.float64)
+        return lp, g
+
+    lap_ms = StanLaplaceSampler(num_starts=3, num_draws=80, max_lbfgs_iters=300, seed=19).sample(
+        (2, _rosen_lpg)
+    )
+    assert lap_ms.num_starts_succeeded >= 1
+    assert lap_ms.u_mode[0] == pytest.approx(0.95, abs=0.1)
+
+    # Conflict checks on StanNutsSampler warm-start arguments
+    with pytest.raises(ValueError, match="Cannot supply laplace_result"):
+        StanNutsSampler(num_chains=2, num_warmup=5, num_samples=5).sample(
+            cb, init="pathfinder", laplace_result=lap_res
+        )
+    with pytest.raises(ValueError, match="Cannot supply both"):
+        StanNutsSampler(num_chains=2, num_warmup=5, num_samples=5).sample(
+            cb, pathfinder_result=StanPathfinderSampler(num_paths=1, num_draws=10, num_psis_draws=10).sample(cb),
+            laplace_result=lap_res,
+        )
+
+    # Callback exception & bool/NaN/bounds validation errors
+    def _boom_lpg(u):
+        raise ValueError("callback boom")
+
+    with pytest.raises(ValueError, match="callback boom"):
+        StanLaplaceSampler(num_draws=10, seed=1).sample((2, _boom_lpg))
+    for bad_kw in (
+        {"num_draws": -1},
+        {"num_draws": True},
+        {"hessian_eps": 0.0},
+        {"hessian_eps": True},
+        {"eigen_floor": 0.0},
+        {"psis_resample": True, "calculate_lp": False},
+        {"calculate_lp": "false"},
+        {"tol_grad": -1.0},
+        {"tol_obj": -1e-3},
+        {"seed": -1},
+    ):
+        with pytest.raises(ValueError):
+            StanLaplaceSampler(**bad_kw)
+    with pytest.raises(ValueError):
+        StanNutsSampler(num_chains=True)
+    with pytest.raises(ValueError):
+        StanPathfinderSampler(num_paths=False)
+    with pytest.raises(ValueError):
+        StanLaplaceSampler(seed=0).sample(cb, seed=-2)
+    with pytest.raises(ValueError):
+        StanLaplaceSampler(num_draws=10).sample(cb, u_init=np.zeros((2, 2)))
+    with pytest.raises(ValueError):
+        StanLaplaceSampler(num_draws=10).sample(cb, u_init=[True, False])
+    with pytest.raises(ValueError):
+        StanLaplaceSampler(num_draws=10).sample(cb, u_init=np.array([np.nan, 0.0]))
+    with pytest.raises(ValueError):
+        StanLaplaceSampler(num_draws=10).sample(cb, z0=np.array([True, False]))
+    with pytest.raises(ValueError):
+        StanLaplaceSampler(num_draws=10).sample(cb, z0=np.array([np.inf, 0.0]))
+
+
+def test_hopf_fcd_synthetic_likelihood_laplace_vs_sbi():
+    """Verify SupHopf Graph-Laplacian parity and SBI vs StanLaplaceSampler recovery with FC+FCD."""
+    from tvb.datatypes.connectivity import Connectivity
+    from tvb.inference import (
+        BoxUniform,
+        FeaturePipeline,
+        NPE,
+        ProductPrior,
+        sample_prior_predictive,
+    )
+    from tvb.simulator import models, noise
+    from tvb.simulator.fit import FeatureTarget, fit_params_from_prior
+
+    n_nodes = 10
+    rng = np.random.default_rng(42)
+    w_raw = rng.uniform(0.05, 1.0, size=(n_nodes, n_nodes))
+    w_raw = 0.5 * (w_raw + w_raw.T)
+    np.fill_diagonal(w_raw, 0.0)
+    w_norm = w_raw / float(w_raw.sum(axis=1).max())
+    l_diff = w_norm - np.diag(w_norm.sum(axis=1))
+
+    labels = np.array([f"R{i:02d}" for i in range(n_nodes)])
+    centres = np.zeros((n_nodes, 3), dtype=np.float64)
+    conn_diff = Connectivity(
+        number_of_regions=n_nodes,
+        weights=w_norm,
+        tract_lengths=np.zeros_like(w_norm),
+        region_labels=labels,
+        centres=centres,
+    )
+    conn_diff.configure()
+    conn_lap = Connectivity(
+        number_of_regions=n_nodes,
+        weights=l_diff,
+        tract_lengths=np.zeros_like(l_diff),
+        region_labels=labels,
+        centres=centres,
+    )
+    conn_lap.configure()
+
+    dt = 0.24
+    tr = 0.72
+    n_steps = 600
+    burn_steps = 60
+    burn_ms = burn_steps * dt
+    sim_len = n_steps * dt
+    nsig = 8e-4
+    x0 = np.zeros((2, n_nodes, 1), dtype=np.float32)
+    omega = 2.0 * np.pi * rng.uniform(0.04, 0.07, size=n_nodes)
+
+    def _build_hopf(G: float, a: float, *, diffusive: bool = False):
+        m = models.SupHopf(a=np.full(n_nodes, float(a)), omega=omega.copy())
+        m.configure()
+        sn = Subnetwork(
+            name="ctx",
+            model=m,
+            nnodes=n_nodes,
+            node_indices=np.arange(n_nodes),
+            scheme=integrators.HeunStochastic(
+                dt=dt, noise=noise.Additive(nsig=np.array([nsig, nsig]), noise_seed=42)
+            ),
+        )
+        cfun = (
+            mosaic_coupling.Difference(a=np.array([float(G)]))
+            if diffusive
+            else mosaic_coupling.Linear(a=np.array([float(G)]))
+        )
+        return NetworkSet.from_connectivity(
+            conn_diff if diffusive else conn_lap,
+            [sn],
+            intra_coupling=cfun,
+            conduction_speed=1e6,
+        )
+
+    G_true, a_true = 1.60, -0.02
+    _, y_diff = simulate(
+        _build_hopf(G_true, a_true, diffusive=True),
+        monitors=[monitors.TemporalAverage(period=tr)],
+        n_steps=n_steps,
+        burn_in_steps=burn_steps,
+        initial_states=[x0],
+        seed=42,
+    )[0]
+    net_true = _build_hopf(G_true, a_true, diffusive=False)
+    t_crn, y_lin = simulate(
+        net_true,
+        monitors=[monitors.TemporalAverage(period=tr)],
+        n_steps=n_steps,
+        burn_in_steps=burn_steps,
+        initial_states=[x0],
+        seed=42,
+    )[0]
+    assert np.max(np.abs(y_diff - y_lin)) < 1e-5
+
+    # Unseen observation seed distinct from both CRN and SBI noise seeds
+    t_obs, y_obs = simulate(
+        net_true,
+        monitors=[monitors.TemporalAverage(period=tr)],
+        n_steps=n_steps,
+        burn_in_steps=burn_steps,
+        initial_states=[x0],
+        seed=2024,
+    )[0]
+
+    fcd_opts = {"window_len": 16, "window_step": 4, "p_order": 2}
+    fc_s_t = FeatureTarget("fc_summary", np.zeros(5), voi=0)
+    fcd_w_t = FeatureTarget("fcd_wasserstein", np.zeros(1), voi=0, options=fcd_opts)
+    kur_t = FeatureTarget("kuramoto_sync", np.zeros(2), voi=0)
+    var_t = FeatureTarget("var", np.zeros(n_nodes), voi=0)
+
+    rep_fc, rep_fcd, rep_kur, rep_var = [], [], [], []
+    for k in range(12):
+        _, yr = simulate(
+            net_true,
+            monitors=[monitors.TemporalAverage(period=tr)],
+            n_steps=n_steps,
+            burn_in_steps=burn_steps,
+            initial_states=[x0],
+            seed=1000 + k,
+        )[0]
+        rep_fc.append(fc_s_t.extract(yr))
+        rep_fcd.append(fcd_w_t.extract(yr))
+        rep_kur.append(kur_t.extract(yr))
+        rep_var.append(float(np.mean(var_t.extract(yr))))
+
+    sd_fc = np.maximum(np.std(rep_fc, axis=0, ddof=1), 5e-3)
+    var_w2 = float(
+        max(
+            np.mean([np.mean((rep_fcd[i] - rep_fcd[(i + 1) % 12]) ** 2) / 2.0 for i in range(12)]),
+            2e-4,
+        )
+    )
+    sd_kur = np.maximum(np.std(rep_kur, axis=0, ddof=1), 5e-3)
+    sd_var = float(max(np.std(rep_var, ddof=1), 3e-4))
+
+    prior = ProductPrior(
+        [
+            BoxUniform([0.20], [3.20], names=["ctx.intra.a"]),
+            BoxUniform([-0.30], [0.15], names=["ctx.a"]),
+        ]
+    )
+    fit_params, fit_priors = fit_params_from_prior(prior, weight=1.0)
+    sl_targets = [
+        FeatureTarget("fc_summary", fc_s_t.extract(y_obs), voi=0, loss="mse", options={"weights": 5.0 * 0.5 / (sd_fc ** 2)}),
+        FeatureTarget("fcd_wasserstein", fcd_w_t.extract(y_obs), voi=0, loss="mse", weight=0.5 / var_w2, options=fcd_opts),
+        FeatureTarget("kuramoto_sync", kur_t.extract(y_obs), voi=0, loss="mse", options={"weights": 2.0 * 0.5 / (sd_kur ** 2)}),
+        FeatureTarget("var", var_t.extract(y_obs), voi=0, loss="mse", weight=0.5 / (sd_var ** 2)),
+    ]
+    prob = FitProblem(
+        _build_hopf(1.20, -0.05),
+        targets=sl_targets,
+        params=fit_params,
+        priors=fit_priors,
+        monitors=[monitors.TemporalAverage(period=tr)],
+        n_steps=n_steps,
+        burn_in_steps=burn_steps,
+        initial_states=[x0],
+        seed=42,
+    )
+    lap = StanLaplaceSampler(
+        num_draws=200,
+        psis_resample=False,
+        n_threads=4,
+        seed=11,
+        tol_grad=1e-2,
+        tol_rel_grad=1e3,
+        max_lbfgs_iters=20,
+    ).sample(prob)
+    assert lap.converged
+    assert np.isfinite(lap.log_evidence)
+    assert lap.pareto_k < 0.75
+    lap_sum = lap.summary()["param_means"]
+    assert abs(float(lap_sum["ctx.intra.a"][0]) - G_true) < 0.45
+    assert abs(float(lap_sum["ctx.a"][0]) - a_true) < 0.06
+
+    fp = FeaturePipeline(
+        ["fc_summary", "fcd_summary", "kuramoto_sync", "var"],
+        voi_indices=[0],
+        burn_in_ms=burn_ms,
+        fcd_win_samples=16,
+        fcd_step_samples=4,
+    )
+    bank = sample_prior_predictive(
+        _build_hopf(1.20, -0.05),
+        prior,
+        feature_pipeline=fp,
+        n_sims=300,
+        seed=17,
+        noise_seed=700,
+        simulation_length=sim_len,
+        monitors=[monitors.TemporalAverage(period=tr)],
+        backend="cpp",
+    )
+
+    def _compact13(f2d):
+        arr = np.atleast_2d(f2d)
+        return np.column_stack([arr[:, :12], np.mean(arr[:, 12:], axis=1, keepdims=True)])
+
+    x_obs_13 = _compact13(fp.transform((t_obs, y_obs)))[0]
+    npe = NPE("MAF").fit(prior, bank.theta, _compact13(bank.features), n_epochs=70, batch_size=64, lr=2e-3, seed=5)
+    sbi_draws = prior.apply_transform_batch(npe.sample(x_obs_13, n_samples=600, seed=5))
+    assert abs(float(np.mean(sbi_draws[:, 0])) - G_true) < 0.45
+    assert abs(float(np.mean(sbi_draws[:, 1])) - a_true) < 0.06
+

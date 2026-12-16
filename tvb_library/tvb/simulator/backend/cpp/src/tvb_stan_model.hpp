@@ -229,7 +229,8 @@ inline void initialize_unconstrained(const PosteriorModel &model,
                                      double init_radius, int max_tries,
                                      PhiloxStream &rng, double *u_out,
                                      double *lp_out = nullptr,
-                                     double *grad_out = nullptr) {
+                                     double *grad_out = nullptr,
+                                     uint64_t *n_evals_out = nullptr) {
   const int D = model.dim();
   if (D <= 0 || u_out == nullptr) {
     throw std::invalid_argument(
@@ -257,6 +258,7 @@ inline void initialize_unconstrained(const PosteriorModel &model,
   double lp = 0.0;
 
   auto accept_if_valid = [&]() -> bool {
+    if (n_evals_out != nullptr) ++(*n_evals_out);
     if (!model.eval_log_prob_and_grad(u_try.data(), lp, g_try.data()) ||
         !std::isfinite(lp)) {
       return false;

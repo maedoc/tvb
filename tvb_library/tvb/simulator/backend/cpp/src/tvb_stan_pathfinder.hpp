@@ -966,17 +966,22 @@ struct LbfgsConfig {
   double tol_param = 1e-8;
   double init_radius = 0.0;
   uint64_t seed = 0u;
+  bool save_trajectory = false;
 };
 
 struct LbfgsResult {
   std::vector<double> u_opt;
   double lp = 0.0;
   double grad_norm = 0.0;
+  std::vector<double> grad_opt;
   int n_iters = 0;
   int term_code = 0;
   uint64_t n_grad_evals = 0u;
   bool success = false;
   std::string message;
+  std::vector<double> trajectory_u;     // row-major [T, D] when save_trajectory=true
+  std::vector<double> trajectory_lp;    // [T]
+  std::vector<double> trajectory_grad;  // row-major [T, D], grad_u log p(u_t)
 };
 
 inline LbfgsResult run_lbfgs(const PosteriorModel &model, const LbfgsConfig &cfg,
@@ -1014,12 +1019,29 @@ inline LbfgsResult run_lbfgs(const PosteriorModel &model, const LbfgsConfig &cfg
   std::vector<double> xk(static_cast<size_t>(D));
   std::vector<double> gk(static_cast<size_t>(D));
   double lp0 = 0.0;
+  uint64_t n_gevals = 0u;
   initialize_unconstrained(model, u_init, cfg.init_radius, 100, rng, xk.data(),
-                           &lp0, gk.data());
+                           &lp0, gk.data(), &n_gevals);
   double fk = -lp0;
   for (int d = 0; d < D; ++d) gk[static_cast<size_t>(d)] = -gk[static_cast<size_t>(d)];
 
-  uint64_t n_gevals = 1u;
+  std::vector<double> traj_u;
+  std::vector<double> traj_lp;
+  std::vector<double> traj_grad;
+  auto record_traj = [&](const std::vector<double> &x_cur, double f_cur,
+                         const std::vector<double> &g_neg_cur) {
+    if (!cfg.save_trajectory) return;
+    traj_u.insert(traj_u.end(), x_cur.begin(), x_cur.end());
+    traj_lp.push_back(-f_cur);
+    const size_t offset = traj_grad.size();
+    traj_grad.resize(offset + static_cast<size_t>(D));
+    for (int d = 0; d < D; ++d) {
+      traj_grad[offset + static_cast<size_t>(d)] =
+          -g_neg_cur[static_cast<size_t>(d)];
+    }
+  };
+  record_traj(xk, fk, gk);
+
   auto func = [&](const std::vector<double> &u, double &f_out,
                   std::vector<double> &g_out) -> int {
     check_cancel();
@@ -1102,6 +1124,7 @@ inline LbfgsResult run_lbfgs(const PosteriorModel &model, const LbfgsConfig &cfg
     xk.swap(xk_1);
     gk.swap(gk_1);
     pk.swap(pk_1);
+    record_traj(xk, fk, gk);
 
     for (int d = 0; d < D; ++d) {
       sk[static_cast<size_t>(d)] =
@@ -1148,6 +1171,10 @@ inline LbfgsResult run_lbfgs(const PosteriorModel &model, const LbfgsConfig &cfg
   }
 
   LbfgsResult res;
+  res.grad_opt.resize(static_cast<size_t>(D));
+  for (int d = 0; d < D; ++d) {
+    res.grad_opt[static_cast<size_t>(d)] = -gk[static_cast<size_t>(d)];
+  }
   res.u_opt = std::move(xk);
   res.lp = -fk;
   res.grad_norm = pf_detail::norm_vec(gk.data(), D);
@@ -1155,7 +1182,14 @@ inline LbfgsResult run_lbfgs(const PosteriorModel &model, const LbfgsConfig &cfg
   res.term_code = ret;
   res.n_grad_evals = n_gevals;
   res.success = (ret > 0);
-  res.message = (ret > 0) ? "L-BFGS converged" : "L-BFGS line search terminated";
+  res.message = (ret == 40) ? "L-BFGS reached max_iters"
+                : ((ret > 0) ? "L-BFGS converged"
+                             : "L-BFGS line search terminated");
+  if (cfg.save_trajectory) {
+    res.trajectory_u = std::move(traj_u);
+    res.trajectory_lp = std::move(traj_lp);
+    res.trajectory_grad = std::move(traj_grad);
+  }
   return res;
 }
 

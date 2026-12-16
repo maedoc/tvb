@@ -159,6 +159,8 @@ examples.
 .. _Multi-Start Global Basin Search from Parameter Sweeps: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_sweep_warmstart_multistart.ipynb
 .. _Classic Simulator Evoked Stimulus and Excitability Gradient Fit: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_classic_evoked_and_heterogeneity.ipynb
 .. _Hybrid SBI Global Exploration and Gradient MAP Refinement: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_sbi_global_to_local_refinement.ipynb
+.. _Mode-Centered Laplace Posterior Approximation and Comparison: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_laplace_posterior_and_comparison.ipynb
+.. _Whole-Brain Hopf FC and FCD Inference (SBI vs Laplace on HCP-84): https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_hopf_fcd_sbi_vs_laplace.ipynb
 .. _Bayesian Connectome Inference with Pathfinder and NUTS (76 Regions): https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_pathfinder_nuts_76_connectome.ipynb
 .. _Bayesian Neural-Field Patch Inference (Wilson-Cowan Traveling Wave): https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/fit_pathfinder_nuts_neural_field_patch.ipynb
 .. _SBI Evoked Montbrio Ridge Breaking: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/sbi_montbrio_evoked.ipynb
@@ -621,6 +623,22 @@ Parameter Fitting and Autodiff
       :target: `Bayesian Neural-Field Patch Inference (Wilson-Cowan Traveling Wave)`_
 
       `Bayesian Neural-Field Patch Inference (Wilson-Cowan Traveling Wave)`_
+
+
+.. figure:: figures/fit_laplace_posterior_and_comparison.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Mode-Centered Laplace Posterior Approximation and Comparison`_
+
+      `Mode-Centered Laplace Posterior Approximation and Comparison`_
+
+
+.. figure:: figures/fit_hopf_fcd_sbi_vs_laplace.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Whole-Brain Hopf FC and FCD Inference (SBI vs Laplace on HCP-84)`_
+
+      `Whole-Brain Hopf FC and FCD Inference (SBI vs Laplace on HCP-84)`_
 
 
 Simulation-Based Inference

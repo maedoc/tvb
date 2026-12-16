@@ -892,7 +892,16 @@ inline void symmetric_jacobi_eigen_desc(int D, const double *A_sym,
   for (size_t k = 0; k < dd; ++k) {
     scale = std::max(scale, std::fabs(A[k]));
   }
-  const double tol = 1e-13 * std::max(1.0, scale);
+  if (scale == 0.0) {
+    for (int i = 0; i < D; ++i) {
+      evals_desc[i] = 0.0;
+      for (int r = 0; r < D; ++r) {
+        evecs_col_desc[static_cast<size_t>(r) * D + i] = (r == i) ? 1.0 : 0.0;
+      }
+    }
+    return;
+  }
+  const double tol = 1e-13 * scale;
   constexpr int kMaxSweeps = 128;
 
   for (int sweep = 0; sweep < kMaxSweeps; ++sweep) {
@@ -907,10 +916,11 @@ inline void symmetric_jacobi_eigen_desc(int D, const double *A_sym,
         const double app = A[static_cast<size_t>(p) * D + p];
         const double aqq = A[static_cast<size_t>(q) * D + q];
         const double tau = (aqq - app) / (2.0 * apq);
+        const double hypot_tau = std::hypot(1.0, tau);
         const double t =
             (tau >= 0.0)
-                ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
-                : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                ? (1.0 / (tau + hypot_tau))
+                : (-1.0 / (-tau + hypot_tau));
         const double c = 1.0 / std::sqrt(1.0 + t * t);
         const double s = t * c;
         const double s_tau = s / (1.0 + c);

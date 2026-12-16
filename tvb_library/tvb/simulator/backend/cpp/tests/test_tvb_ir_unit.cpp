@@ -34,6 +34,7 @@
 #include "../src/tvb_optim.hpp"
 #include "../src/tvb_stan_model.hpp"
 #include "../src/tvb_stan_pathfinder.hpp"
+#include "../src/tvb_stan_laplace.hpp"
 #include "../src/tvb_stan_nuts.hpp"
 #include "../src/tvb_fit_posterior.hpp"
 
@@ -10389,6 +10390,495 @@ TEST(stan_review_edge_cases_and_cpp_fit_posterior) {
       CHECK_NEAR(g2[d], g_ref[d], 1e-12);
     }
 #endif
+  }
+}
+
+TEST(stan_laplace_gaussian_saddle_and_trajectory) {
+  using namespace tvb::fit::bayes;
+
+  // 1. Exact 4D correlated Gaussian with known analytical normalization constant.
+  struct Gauss4Model final : public PosteriorModel {
+    enum : int { D = 4 };
+    const double mu[4] = {0.7, -1.1, 0.3, 1.4};
+    const double log_z_true = -2.35;
+    // Upper-triangular R with P = R^T R so log det(P) = 2 * sum log R_ii is exact.
+    const double R[16] = {
+        2.0,  0.3,  0.0,   0.2,
+        0.0,  1.5, -0.25,  0.0,
+        0.0,  0.0,  1.2,   0.15,
+        0.0,  0.0,  0.0,   1.8,
+    };
+    double P[16]{};
+    double log_norm_const = 0.0;
+
+    Gauss4Model() {
+      for (int i = 0; i < D; ++i) {
+        for (int j = 0; j < D; ++j) {
+          double s = 0.0;
+          for (int k = 0; k < D; ++k) {
+            s += R[k * D + i] * R[k * D + j];
+          }
+          P[i * D + j] = s;
+        }
+      }
+      double log_det_p = 0.0;
+      for (int i = 0; i < D; ++i) log_det_p += 2.0 * std::log(R[i * D + i]);
+      constexpr double kLog2Pi = 1.83787706640934548356;
+      log_norm_const = log_z_true - 0.5 * D * kLog2Pi + 0.5 * log_det_p;
+    }
+
+    int dim() const override { return D; }
+
+    bool eval_log_prob(const double *u, double &lp_out) const override {
+      double d[D];
+      for (int i = 0; i < D; ++i) d[i] = u[i] - mu[i];
+      double quad = 0.0;
+      for (int i = 0; i < D; ++i) {
+        double pd = 0.0;
+        for (int j = 0; j < D; ++j) pd += P[i * D + j] * d[j];
+        quad += d[i] * pd;
+      }
+      lp_out = log_norm_const - 0.5 * quad;
+      return std::isfinite(lp_out);
+    }
+
+    bool eval_log_prob_and_grad(const double *u, double &lp_out,
+                                double *grad_out) const override {
+      double d[D];
+      for (int i = 0; i < D; ++i) d[i] = u[i] - mu[i];
+      double quad = 0.0;
+      for (int i = 0; i < D; ++i) {
+        double pd = 0.0;
+        for (int j = 0; j < D; ++j) pd += P[i * D + j] * d[j];
+        grad_out[i] = -pd;
+        quad += d[i] * pd;
+      }
+      lp_out = log_norm_const - 0.5 * quad;
+      return std::isfinite(lp_out);
+    }
+  };
+
+  Gauss4Model gauss;
+  {
+    LaplaceConfig cfg;
+    cfg.num_draws = 1200;
+    cfg.hessian_eps = 1e-4;
+    cfg.save_trajectory = true;
+    cfg.seed = 42u;
+    const double u0[4] = {-1.0, 1.0, -1.0, 0.0};
+    const LaplaceResult res = run_laplace(gauss, cfg, u0, 1);
+    CHECK(res.dim == 4);
+    CHECK(res.converged);
+    CHECK(res.num_starts_succeeded == 1);
+    CHECK(!res.hessian_regularized);
+    for (int i = 0; i < 4; ++i) {
+      CHECK_NEAR(res.u_mode[static_cast<size_t>(i)], gauss.mu[i], 1e-6);
+      CHECK_NEAR(res.grad_mode[static_cast<size_t>(i)], 0.0, 1e-5);
+    }
+    CHECK_NEAR(res.lp_mode, gauss.log_norm_const, 1e-10);
+    for (int i = 0; i < 16; ++i) {
+      CHECK_NEAR(res.hessian_u[static_cast<size_t>(i)], -gauss.P[i], 1e-6);
+    }
+    // Verify cov_u * P == I_4
+    for (int i = 0; i < 4; ++i) {
+      for (int j = 0; j < 4; ++j) {
+        double cp = 0.0;
+        for (int k = 0; k < 4; ++k) {
+          cp += res.cov_u[static_cast<size_t>(i) * 4 + k] * gauss.P[k * 4 + j];
+        }
+        CHECK_NEAR(cp, (i == j) ? 1.0 : 0.0, 1e-6);
+      }
+    }
+    CHECK_NEAR(res.log_evidence, gauss.log_z_true, 1e-5);
+    CHECK_NEAR(res.log_evidence_is, gauss.log_z_true, 1e-5);
+    CHECK_NEAR(res.elbo, gauss.log_z_true, 1e-5);
+    CHECK(res.pareto_k <= 0.5);
+    CHECK(res.draws.size() == 1200u * 4u);
+    CHECK(res.n_lp_evals == 1200u);
+    CHECK(res.trajectory_lp.size() >= 2u);
+    CHECK(res.trajectory_u.size() == res.trajectory_lp.size() * 4u);
+    CHECK(res.trajectory_grad.size() == res.trajectory_lp.size() * 4u);
+    for (int i = 0; i < 4; ++i) {
+      CHECK_NEAR(res.trajectory_u[static_cast<size_t>(i)], u0[i], 1e-12);
+      CHECK_NEAR(
+          res.trajectory_u[(res.trajectory_lp.size() - 1u) * 4u + i],
+          res.u_mode[static_cast<size_t>(i)], 1e-12);
+    }
+
+    // num_draws == 0: MAP + analytical evidence only
+    LaplaceConfig cfg0 = cfg;
+    cfg0.num_draws = 0;
+    const LaplaceResult r0 = run_laplace(gauss, cfg0, u0, 1);
+    CHECK(r0.draws.empty());
+    CHECK(r0.lp.empty());
+    CHECK(r0.lp_approx.empty());
+    CHECK(r0.psis_weights.empty());
+    CHECK(std::isnan(r0.elbo));
+    CHECK(std::isnan(r0.log_evidence_is));
+    CHECK(std::isnan(r0.pareto_k));
+    CHECK(r0.n_lp_evals == 0u);
+    CHECK_NEAR(r0.log_evidence, gauss.log_z_true, 1e-5);
+
+    // calculate_lp == false: draws present, zero lp evals, uniform weights
+    LaplaceConfig cfg_nolp = cfg;
+    cfg_nolp.num_draws = 100;
+    cfg_nolp.calculate_lp = false;
+    const LaplaceResult r_nolp = run_laplace(gauss, cfg_nolp, u0, 1);
+    CHECK(r_nolp.draws.size() == 100u * 4u);
+    CHECK(r_nolp.lp.size() == 100u);
+    CHECK(r_nolp.n_lp_evals == 0u);
+    for (size_t s = 0u; s < 100u; ++s) {
+      CHECK(std::isnan(r_nolp.lp[s]));
+      CHECK(std::isfinite(r_nolp.lp_approx[s]));
+      CHECK_NEAR(r_nolp.psis_weights[s], 0.01, 1e-12);
+    }
+    CHECK(std::isnan(r_nolp.elbo));
+    CHECK(std::isnan(r_nolp.log_evidence_is));
+  }
+
+  // 2. Saddle point with optimize=false tests spectral flooring and descending evals.
+  struct SaddleModel final : public PosteriorModel {
+    int dim() const override { return 2; }
+    bool eval_log_prob(const double *u, double &lp_out) const override {
+      lp_out = -u[0] * u[0] + 0.5 * u[1] * u[1];
+      return true;
+    }
+    bool eval_log_prob_and_grad(const double *u, double &lp_out,
+                                double *grad_out) const override {
+      lp_out = -u[0] * u[0] + 0.5 * u[1] * u[1];
+      grad_out[0] = -2.0 * u[0];
+      grad_out[1] = 1.0 * u[1];
+      return true;
+    }
+  } saddle;
+  {
+    LaplaceConfig cfg;
+    cfg.optimize = false;
+    cfg.eigen_floor = 1e-4;
+    cfg.num_draws = 64;
+    cfg.hessian_eps = 1e-3;
+    cfg.seed = 7u;
+    const double u_zero[2] = {0.0, 0.0};
+    const LaplaceResult res = run_laplace(saddle, cfg, u_zero, 1);
+    CHECK(res.lbfgs_iters == 0);
+    CHECK(res.hessian_regularized);
+    CHECK_NEAR(res.hessian_eigenvalues[0], 2.0, 1e-6);
+    CHECK_NEAR(res.hessian_eigenvalues[1], -1.0, 1e-6);
+    CHECK_NEAR(res.cov_u[0], 0.5, 1e-6);
+    CHECK_NEAR(res.cov_u[3], 1e4, 1e-2);
+    CHECK_NEAR(res.log_det_cov, std::log(0.5 * 1e4), 1e-5);
+  }
+
+  // 3. Multi-start Rosenbrock with psis_resample=true.
+  struct RosenModel final : public PosteriorModel {
+    int dim() const override { return 2; }
+    bool eval_log_prob(const double *u, double &lp_out) const override {
+      const double a = 1.0 - u[0];
+      const double b = u[1] - u[0] * u[0];
+      lp_out = -a * a - 10.0 * b * b - 0.05 * (u[0] * u[0] + u[1] * u[1]);
+      return std::isfinite(lp_out);
+    }
+    bool eval_log_prob_and_grad(const double *u, double &lp_out,
+                                double *grad_out) const override {
+      const double a = 1.0 - u[0];
+      const double b = u[1] - u[0] * u[0];
+      lp_out = -a * a - 10.0 * b * b - 0.05 * (u[0] * u[0] + u[1] * u[1]);
+      grad_out[0] = 2.0 * a + 40.0 * b * u[0] - 0.1 * u[0];
+      grad_out[1] = -20.0 * b - 0.1 * u[1];
+      return std::isfinite(lp_out);
+    }
+  } rosen;
+  {
+    LaplaceConfig cfg;
+    cfg.num_starts = 3;
+    cfg.num_draws = 300;
+    cfg.psis_resample = true;
+    cfg.max_lbfgs_iters = 400;
+    cfg.seed = 11u;
+    const LaplaceResult res = run_laplace(rosen, cfg);
+    CHECK(res.num_starts_succeeded >= 1);
+    CHECK(res.psis_resampled);
+    CHECK(res.draws.size() == 300u * 2u);
+    CHECK(res.n_lp_evals == 300u);
+    CHECK(std::isfinite(res.log_evidence_is));
+    CHECK(std::fabs(res.u_mode[0] - 0.95) < 0.1);
+  }
+
+  // 3b. Exact Cholesky factor, inv_metric_diag, and D=1 + wide-scale Jacobi invariants
+  {
+    LaplaceConfig cfg;
+    cfg.num_draws = 200;
+    cfg.hessian_eps = 1e-4;
+    cfg.seed = 5u;
+    const double u_exact[4] = {0.7, -1.1, 0.3, 1.4};
+    cfg.optimize = false;
+    const LaplaceResult r_ex = run_laplace(gauss, cfg, u_exact, 1);
+    CHECK(!r_ex.converged);
+    CHECK(r_ex.n_grad_evals == 1u + 8u);
+    for (int i = 0; i < 4; ++i) {
+      CHECK_NEAR(r_ex.inv_metric_diag[static_cast<size_t>(i)],
+                 r_ex.cov_u[static_cast<size_t>(i) * 4u + i], 1e-12);
+      for (int j = 0; j < 4; ++j) {
+        double ll_t = 0.0;
+        for (int k = 0; k < 4; ++k) {
+          ll_t += r_ex.chol_cov_u[static_cast<size_t>(i) * 4u + k] *
+                  r_ex.chol_cov_u[static_cast<size_t>(j) * 4u + k];
+        }
+        CHECK_NEAR(ll_t, r_ex.cov_u[static_cast<size_t>(i) * 4u + j], 1e-10);
+      }
+    }
+  }
+  {
+    struct Gauss1Model final : public PosteriorModel {
+      int dim() const override { return 1; }
+      bool eval_log_prob(const double *u, double &lp_out) const override {
+        const double d = u[0] - 0.5;
+        lp_out = -0.5 * d * d / 6.25 - 0.5 * std::log(2.0 * 3.14159265358979323846 * 6.25);
+        return true;
+      }
+      bool eval_log_prob_and_grad(const double *u, double &lp_out,
+                                  double *grad_out) const override {
+        eval_log_prob(u, lp_out);
+        grad_out[0] = -(u[0] - 0.5) / 6.25;
+        return true;
+      }
+    } g1;
+    LaplaceConfig cfg;
+    cfg.num_draws = 128;
+    cfg.seed = 9u;
+    const double u0 = -1.5;
+    const LaplaceResult r1 = run_laplace(g1, cfg, &u0, 1);
+    CHECK(r1.dim == 1);
+    CHECK(r1.converged);
+    CHECK_NEAR(r1.u_mode[0], 0.5, 1e-6);
+    CHECK_NEAR(r1.cov_u[0], 6.25, 1e-5);
+    CHECK_NEAR(r1.chol_cov_u[0], 2.5, 1e-5);
+    CHECK_NEAR(r1.log_evidence, 0.0, 1e-5);
+    CHECK_NEAR(r1.log_evidence_is, 0.0, 1e-5);
+  }
+  {
+    // Wide correlated Gaussian (precision scale ~1e-12) tests Jacobi tol scaling.
+    struct Wide2Model final : public PosteriorModel {
+      int dim() const override { return 2; }
+      bool eval_log_prob(const double *u, double &lp_out) const override {
+        lp_out = -0.5e-12 * (u[0] * u[0] + u[1] * u[1] - u[0] * u[1]);
+        return true;
+      }
+      bool eval_log_prob_and_grad(const double *u, double &lp_out,
+                                  double *grad_out) const override {
+        eval_log_prob(u, lp_out);
+        grad_out[0] = -1e-12 * (u[0] - 0.5 * u[1]);
+        grad_out[1] = -1e-12 * (u[1] - 0.5 * u[0]);
+        return true;
+      }
+    } wide2;
+    LaplaceConfig cfg;
+    cfg.optimize = false;
+    cfg.eigen_floor = 1e-16;
+    cfg.num_draws = 0;
+    const double u0[2] = {0.0, 0.0};
+    const LaplaceResult rw = run_laplace(wide2, cfg, u0, 1);
+    CHECK(!rw.hessian_regularized);
+    CHECK_NEAR(rw.hessian_eigenvalues[0], 1.5e-12, 1e-18);
+    CHECK_NEAR(rw.hessian_eigenvalues[1], 0.5e-12, 1e-18);
+  }
+
+  // 3c. FD step halving, one-sided fallbacks, partial/all out-of-support draws, max_iters
+  {
+    struct NarrowBoxModel final : public PosteriorModel {
+      double lo = -2e-4;
+      double hi = 2e-4;
+      int dim() const override { return 1; }
+      bool eval_log_prob(const double *u, double &lp_out) const override {
+        if (u[0] < lo || u[0] > hi) {
+          lp_out = -std::numeric_limits<double>::infinity();
+          return false;
+        }
+        lp_out = -2.0 * u[0] * u[0];
+        return true;
+      }
+      bool eval_log_prob_and_grad(const double *u, double &lp_out,
+                                  double *grad_out) const override {
+        if (!eval_log_prob(u, lp_out)) return false;
+        grad_out[0] = -4.0 * u[0];
+        return true;
+      }
+    };
+    NarrowBoxModel narrow;
+    narrow.lo = -2e-4;
+    narrow.hi = 2e-4;
+    LaplaceConfig cfg;
+    cfg.optimize = false;
+    cfg.hessian_eps = 1e-3;  // Halves: 1e-3, 5e-4, 2.5e-4, 1.25e-4 (succeeds!)
+    cfg.calculate_lp = false;
+    cfg.num_draws = 16;
+    const double u0 = 0.0;
+    const LaplaceResult rn = run_laplace(narrow, cfg, &u0, 1);
+    CHECK_NEAR(rn.hessian_u[0], -4.0, 1e-6);
+
+    // Forward-only fallback (right valid, left out-of-domain everywhere)
+    NarrowBoxModel fwd_only;
+    fwd_only.lo = -1e-6;
+    fwd_only.hi = 2e-3;
+    const LaplaceResult rf = run_laplace(fwd_only, cfg, &u0, 1);
+    CHECK_NEAR(rf.hessian_u[0], -4.0, 1e-6);
+
+    // Backward-only fallback (left valid, right out-of-domain everywhere)
+    NarrowBoxModel bwd_only;
+    bwd_only.lo = -2e-3;
+    bwd_only.hi = 1e-6;
+    const LaplaceResult rb = run_laplace(bwd_only, cfg, &u0, 1);
+    CHECK_NEAR(rb.hessian_u[0], -4.0, 1e-6);
+
+    // Partial out-of-support draws: 0 < n_finite < M -> elbo = -inf, log_evidence_is finite
+    NarrowBoxModel partial_supp;
+    partial_supp.lo = -0.25;
+    partial_supp.hi = 0.25;
+    LaplaceConfig cfg_part;
+    cfg_part.optimize = false;
+    cfg_part.num_draws = 80;
+    cfg_part.calculate_lp = true;
+    cfg_part.hessian_eps = 1e-3;
+    cfg_part.seed = 42u;
+    const LaplaceResult rpart = run_laplace(partial_supp, cfg_part, &u0, 1);
+    CHECK(std::isinf(rpart.elbo) && rpart.elbo < 0.0);
+    CHECK(std::isfinite(rpart.log_evidence_is));
+
+    // All draws out-of-support except at tiny neighborhood: simulate n_finite == 0
+    NarrowBoxModel tiny_supp;
+    tiny_supp.lo = -1e-9;
+    tiny_supp.hi = 1e-9;
+    cfg_part.hessian_eps = 1e-10;  // succeeds FD inside 1e-9, then wide sigma=0.5 puts all 80 draws outside [-1e-9, 1e-9]
+    const LaplaceResult rnone = run_laplace(tiny_supp, cfg_part, &u0, 1);
+    CHECK(std::isinf(rnone.log_evidence_is) && rnone.log_evidence_is < 0.0);
+    CHECK(std::isinf(rnone.elbo) && rnone.elbo < 0.0);
+    CHECK(std::isinf(rnone.pareto_k) && rnone.pareto_k > 0.0);
+  }
+  {
+    // Total FD failure in multi-threaded run must throw std::runtime_error, never CancelledError
+    struct FdBoomModel final : public PosteriorModel {
+      int dim() const override { return 2; }
+      bool eval_log_prob(const double *, double &lp_out) const override {
+        lp_out = 0.0;
+        return true;
+      }
+      bool eval_log_prob_and_grad(const double *u, double &lp_out,
+                                  double *grad_out) const override {
+        if (std::fabs(u[0]) > 1e-12 || std::fabs(u[1]) > 1e-12) return false;
+        lp_out = 0.0;
+        grad_out[0] = 0.0;
+        grad_out[1] = 0.0;
+        return true;
+      }
+    } fd_boom;
+    LaplaceConfig cfg;
+    cfg.optimize = false;
+    cfg.n_threads = 2;
+    cfg.num_draws = 0;
+    const double u0[2] = {0.0, 0.0};
+    bool threw_runtime = false;
+    try {
+      (void)run_laplace(fd_boom, cfg, u0, 1);
+    } catch (const CancelledError &) {
+      threw_runtime = false;
+    } catch (const std::runtime_error &) {
+      threw_runtime = true;
+    }
+    CHECK(threw_runtime);
+  }
+
+  // 3d. term_code == 40 not converged, multi-start recovery vs fatal throw, determinism & cancellation
+  {
+    LaplaceConfig cfg_max;
+    cfg_max.max_lbfgs_iters = 1;
+    cfg_max.num_draws = 0;
+    const LaplaceResult rmax = run_laplace(rosen, cfg_max);
+    CHECK(!rmax.converged);
+    CHECK(rmax.lbfgs_term_code == 40);
+
+    // Multi-start partial InitializationError recovery vs fatal exception propagation
+    struct HalfInitModel final : public PosteriorModel {
+      mutable std::atomic<int> calls{0};
+      int dim() const override { return 2; }
+      bool eval_log_prob(const double *u, double &lp_out) const override {
+        lp_out = -0.5 * (u[0] * u[0] + u[1] * u[1]);
+        return true;
+      }
+      bool eval_log_prob_and_grad(const double *u, double &lp_out,
+                                  double *grad_out) const override {
+        if (u[0] > 5.0) return false;  // Init row at u0=10 fails InitializationError
+        if (u[0] < -5.0) throw std::runtime_error("fatal start error");
+        lp_out = -0.5 * (u[0] * u[0] + u[1] * u[1]);
+        grad_out[0] = -u[0];
+        grad_out[1] = -u[1];
+        return true;
+      }
+    } half_init;
+    LaplaceConfig cfg_rec;
+    cfg_rec.num_starts = 2;
+    cfg_rec.num_draws = 16;
+    cfg_rec.n_threads = 2;
+    const double u_init_rec[4] = {10.0, 0.0, 1.0, 1.0};
+    const LaplaceResult r_rec = run_laplace(half_init, cfg_rec, u_init_rec, 2);
+    CHECK(r_rec.num_starts_succeeded == 1);
+    CHECK_NEAR(r_rec.u_mode[0], 0.0, 1e-6);
+
+    const double u_init_fatal[4] = {1.0, 1.0, -10.0, 0.0};
+    CHECK_THROWS(run_laplace(half_init, cfg_rec, u_init_fatal, 2), std::runtime_error);
+
+    // Parallel n_threads=2 matches n_threads=1 bitwise for draws
+    LaplaceConfig cfg_t1 = cfg_rec;
+    cfg_t1.num_starts = 1;
+    cfg_t1.n_threads = 1;
+    cfg_t1.seed = 123u;
+    LaplaceConfig cfg_t2 = cfg_t1;
+    cfg_t2.n_threads = 2;
+    const LaplaceResult rt1 = run_laplace(gauss, cfg_t1);
+    const LaplaceResult rt2 = run_laplace(gauss, cfg_t2);
+    for (size_t i = 0u; i < rt1.draws.size(); ++i) {
+      CHECK_NEAR(rt1.draws[i], rt2.draws[i], 1e-12);
+    }
+
+    // Explicit cancellation throws CancelledError
+    std::atomic<bool> cancel{true};
+    CHECK_THROWS(run_laplace(gauss, cfg_t1, nullptr, 0, &cancel), CancelledError);
+  }
+
+  // 4. Invalid argument checks.
+  {
+    LaplaceConfig bad;
+    bad.num_draws = -1;
+    CHECK_THROWS(run_laplace(gauss, bad), std::invalid_argument);
+  }
+  {
+    LaplaceConfig bad;
+    bad.calculate_lp = false;
+    bad.psis_resample = true;
+    CHECK_THROWS(run_laplace(gauss, bad), std::invalid_argument);
+  }
+  {
+    LaplaceConfig bad;
+    bad.hessian_eps = 0.0;
+    CHECK_THROWS(run_laplace(gauss, bad), std::invalid_argument);
+  }
+  {
+    LaplaceConfig bad;
+    bad.eigen_floor = -1e-3;
+    CHECK_THROWS(run_laplace(gauss, bad), std::invalid_argument);
+  }
+  {
+    LaplaceConfig bad;
+    bad.n_threads = -1;
+    CHECK_THROWS(run_laplace(gauss, bad), std::invalid_argument);
+  }
+  {
+    LaplaceConfig cfg;
+    cfg.num_starts = 3;
+    const double bad_rows[8] = {};
+    CHECK_THROWS(run_laplace(gauss, cfg, bad_rows, 2), std::invalid_argument);
+    const double bad_nan[4] = {0.0, std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0};
+    CHECK_THROWS(run_laplace(gauss, cfg, bad_nan, 1), std::invalid_argument);
+    CHECK_THROWS(run_laplace(gauss, cfg, bad_rows, 0), std::invalid_argument);
   }
 }
 

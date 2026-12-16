@@ -1,6 +1,6 @@
 # Third-Party Licenses — Stan Core Inference Algorithms
 
-This directory documents the BSD-3-Clause provenance of the pure-C++17 Pathfinder, L-BFGS optimization, PSIS, Multinomial NUTS HMC, adaptation, and simplex constraint utilities adapted into TVB's native inference headers (`tvb_stan_model.hpp`, `tvb_stan_pathfinder.hpp`, `tvb_stan_nuts.hpp`, and stick-breaking/bijector helpers in `tvb_optim.hpp`).
+This directory documents the BSD-3-Clause provenance of the pure-C++17 Pathfinder, L-BFGS optimization, Laplace approximation, PSIS, Multinomial NUTS HMC, adaptation, and simplex constraint utilities adapted into TVB's native inference headers (`tvb_stan_model.hpp`, `tvb_stan_pathfinder.hpp`, `tvb_stan_laplace.hpp`, `tvb_stan_nuts.hpp`, and stick-breaking/bijector helpers in `tvb_optim.hpp`).
 
 TVB (`tvb-library`) as a whole is distributed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)**. The BSD-3-Clause Stan algorithms below are permissively licensed and fully compatible with inclusion in GPL-3.0-or-later software.
 
@@ -14,6 +14,7 @@ TVB (`tvb-library`) as a whole is distributed under the **GNU General Public Lic
 - **Source Paths Referenced:**
   - `src/stan/optimization/lbfgs_update.hpp`, `bfgs_linesearch.hpp`, `bfgs.hpp`
   - `src/stan/services/pathfinder/psis.hpp`, `single.hpp`, `multi.hpp`
+  - `src/stan/services/optimize/laplace_sample.hpp`
   - `src/stan/mcmc/hmc/base_hmc.hpp`, `hamiltonians/base_hamiltonian.hpp`, `hamiltonians/{unit,diag,dense}_e_metric.hpp`, `integrators/expl_leapfrog.hpp`, `nuts/base_nuts.hpp`
   - `src/stan/mcmc/stepsize_adaptation.hpp`, `windowed_adaptation.hpp`, `var_adaptation.hpp`, `covar_adaptation.hpp`
   - `src/stan/services/util/initialize.hpp`
@@ -25,6 +26,7 @@ TVB (`tvb-library`) as a whole is distributed under the **GNU General Public Lic
 - **Source Paths Referenced:**
   - `stan/math/prim/fun/welford_var_estimator.hpp`, `welford_covar_estimator.hpp`
   - `stan/math/prim/constraint/simplex_{constrain,free}.hpp`
+  - `stan/math/rev/functor/finite_diff_hessian_auto.hpp`
 - **License:** BSD-3-Clause
 
 ### 3. CmdStan (`stan-dev/cmdstan`)
@@ -77,7 +79,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## Adaptations Made for TVB Pure-C++17 Embedding
 
 - Zero external C++ library dependencies (`Eigen`, `Boost`, `oneTBB`, `SUNDIALS`, and `stan::math::var` are not vendored or required).
-- Dense matrix factorizations (`llt_cholesky`, `trsv_lower`, `trsv_upper`, `householder_qr_thin`, `gemm_*`) use `tvb::cde::linalg` (`src/tvb_linalg.hpp`).
+- Dense matrix factorizations (`llt_cholesky`, `llt_cholesky_regularized`, `trsv_lower`, `trsv_upper`, `householder_qr_thin`, `symmetric_jacobi_eigen_desc`, `gemm_*`) use `tvb::cde::linalg` (`src/tvb_linalg.hpp`).
 - Random number generation uses TVB's deterministic counter-based `Philox4x32-10` stream (`tvb_rng.hpp`).
+- Parallel Pathfinder path execution, Laplace multi-start/Hessian/draw evaluation, and NUTS chains use TVB's `parallel_for_index` worker pool (`tvb_infer.hpp`) with WASM32 single-thread fallback.
 - Parallel Pathfinder path execution and multi-chain NUTS execution use C++17 `std::thread` pools (single-threaded fallback under Emscripten/WASM32) and cooperative cancellation flags.
 - Target log-posterior and gradient evaluations bind directly to TVB's reverse-mode `AdjointRunner` (`CppFitPosterior`) and forward-mode `tvb::ad::Dual<double, K>` (`DualPosteriorAdapter`), eliminating Python GIL overhead.

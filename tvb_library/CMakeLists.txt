@@ -804,6 +804,7 @@ foreach(_tvb_hdr
   tvb/simulator/backend/cpp/src/tvb_priors.hpp
   tvb/simulator/backend/cpp/src/tvb_stan_model.hpp
   tvb/simulator/backend/cpp/src/tvb_stan_pathfinder.hpp
+  tvb/simulator/backend/cpp/src/tvb_stan_laplace.hpp
   tvb/simulator/backend/cpp/src/tvb_stan_nuts.hpp
   tvb/simulator/backend/cpp/src/tvb_fit_posterior.hpp
   tvb/simulator/backend/cpp/src/tvb_mc_sampler.hpp
@@ -1062,6 +1063,15 @@ if(TVB_CPP_BUILD_TESTS)
     set_property(
       SOURCE tvb/simulator/backend/cpp/tests/test_tvb_ir_unit.cpp
       APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}"
+    )
+    set_property(
+      SOURCE tvb/simulator/backend/cpp/tests/test_tvb_ir_unit.cpp
+      APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/tvb_stan_model.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/tvb_stan_pathfinder.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/tvb_stan_laplace.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/tvb_linalg.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tvb/simulator/backend/cpp/src/tvb_fit_posterior.hpp"
     )
     if(APPLE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
       set_property(

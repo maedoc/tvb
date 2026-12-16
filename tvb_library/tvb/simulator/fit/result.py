@@ -9,6 +9,68 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 
+def _summarize_param_moments(
+    param_items: Dict[str, np.ndarray],
+    draws_params: Dict[str, np.ndarray],
+    n_draws: int,
+    raw_weights: np.ndarray,
+    *,
+    use_weights: bool,
+    zero_draws_means: Optional[Dict[str, np.ndarray]] = None,
+) -> tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+    """Compute (possibly importance-weighted) parameter means and standard deviations."""
+    w_norm: Optional[np.ndarray] = None
+    n_eff = 0.0
+    if (
+        use_weights
+        and n_draws > 0
+        and raw_weights.ndim == 1
+        and raw_weights.shape[0] == n_draws
+    ):
+        w_raw = np.asarray(raw_weights, dtype=np.float64)
+        w_raw = np.where(np.isfinite(w_raw) & (w_raw > 0.0), w_raw, 0.0)
+        w_sum = float(np.sum(w_raw))
+        if w_sum > 0.0 and np.isfinite(w_sum):
+            w_norm = w_raw / w_sum
+            sum_w2 = float(np.sum(w_norm * w_norm))
+            n_eff = (1.0 / sum_w2) if sum_w2 > 0.0 else 0.0
+
+    param_means: Dict[str, np.ndarray] = {}
+    param_stds: Dict[str, np.ndarray] = {}
+    for k, mean_v in param_items.items():
+        mean_arr = np.array(mean_v, dtype=np.float64, copy=True)
+        draws_k = np.asarray(draws_params[k], dtype=np.float64)
+        if n_draws == 0 or draws_k.shape[0] == 0:
+            if zero_draws_means is not None and k in zero_draws_means:
+                param_means[k] = np.array(zero_draws_means[k], dtype=np.float64, copy=True)
+                param_stds[k] = np.full(
+                    param_means[k].shape, np.nan, dtype=np.float64
+                )
+            else:
+                param_means[k] = np.full(mean_arr.shape, np.nan, dtype=np.float64)
+                param_stds[k] = np.full(mean_arr.shape, np.nan, dtype=np.float64)
+        elif w_norm is not None:
+            m_w = np.tensordot(w_norm, draws_k, axes=(0, 0))
+            param_means[k] = np.array(m_w, dtype=np.float64, copy=True)
+            if n_eff > 1.0 + 1e-12:
+                w_col = w_norm.reshape((n_draws,) + (1,) * (draws_k.ndim - 1))
+                diff = draws_k - m_w[np.newaxis, ...]
+                var_w = (n_eff / (n_eff - 1.0)) * np.sum(
+                    w_col * diff * diff, axis=0
+                )
+                param_stds[k] = np.sqrt(np.maximum(var_w, 0.0))
+            else:
+                param_stds[k] = np.full(mean_arr.shape, np.nan, dtype=np.float64)
+        else:
+            param_means[k] = mean_arr
+            param_stds[k] = (
+                np.std(draws_k, axis=0, ddof=1)
+                if draws_k.shape[0] > 1
+                else np.full(mean_arr.shape, np.nan, dtype=np.float64)
+            )
+    return param_means, param_stds
+
+
 @dataclass
 class FitEvalResult:
     """Single objective and gradient evaluation from :class:`FitProblem`."""
@@ -109,49 +171,13 @@ class PathfinderResult:
     def summary(self) -> Dict[str, Any]:
         """Return compact diagnostics and parameter moments."""
         n_draws = int(self.u.shape[0]) if self.u.ndim >= 1 else 0
-        w_norm: Optional[np.ndarray] = None
-        n_eff = 0.0
-        if (
-            not self.psis_resampled
-            and n_draws > 0
-            and self.psis_weights.ndim == 1
-            and self.psis_weights.shape[0] == n_draws
-        ):
-            w_raw = np.asarray(self.psis_weights, dtype=np.float64)
-            w_raw = np.where(np.isfinite(w_raw) & (w_raw > 0.0), w_raw, 0.0)
-            w_sum = float(np.sum(w_raw))
-            if w_sum > 0.0 and np.isfinite(w_sum):
-                w_norm = w_raw / w_sum
-                sum_w2 = float(np.sum(w_norm * w_norm))
-                n_eff = (1.0 / sum_w2) if sum_w2 > 0.0 else 0.0
-
-        param_means: Dict[str, np.ndarray] = {}
-        param_stds: Dict[str, np.ndarray] = {}
-        for k, mean_v in self.params.items():
-            mean_arr = np.asarray(mean_v, dtype=np.float64)
-            draws_k = np.asarray(self.draws_params[k], dtype=np.float64)
-            if n_draws == 0 or draws_k.shape[0] == 0:
-                param_means[k] = np.full(mean_arr.shape, np.nan, dtype=np.float64)
-                param_stds[k] = np.full(mean_arr.shape, np.nan, dtype=np.float64)
-            elif w_norm is not None:
-                m_w = np.tensordot(w_norm, draws_k, axes=(0, 0))
-                param_means[k] = np.asarray(m_w, dtype=np.float64)
-                if n_eff > 1.0:
-                    w_col = w_norm.reshape((n_draws,) + (1,) * (draws_k.ndim - 1))
-                    diff = draws_k - m_w[np.newaxis, ...]
-                    var_w = (n_eff / (n_eff - 1.0)) * np.sum(
-                        w_col * diff * diff, axis=0
-                    )
-                    param_stds[k] = np.sqrt(np.maximum(var_w, 0.0))
-                else:
-                    param_stds[k] = np.full(mean_arr.shape, np.nan, dtype=np.float64)
-            else:
-                param_means[k] = mean_arr
-                param_stds[k] = (
-                    np.std(draws_k, axis=0, ddof=1)
-                    if draws_k.shape[0] > 1
-                    else np.full(mean_arr.shape, np.nan, dtype=np.float64)
-                )
+        param_means, param_stds = _summarize_param_moments(
+            self.params,
+            self.draws_params,
+            n_draws,
+            self.psis_weights,
+            use_weights=(not self.psis_resampled),
+        )
 
         return {
             "elbo": float(self.elbo),
@@ -159,6 +185,141 @@ class PathfinderResult:
             "num_paths_succeeded": int(self.num_paths_succeeded),
             "n_draws": n_draws,
             "psis_resampled": bool(self.psis_resampled),
+            "n_grad_evals": int(self.n_grad_evals),
+            "n_lp_evals": int(self.n_lp_evals),
+            "elapsed_seconds": float(self.elapsed_seconds),
+            "param_means": param_means,
+            "param_stds": param_stds,
+        }
+
+
+@dataclass
+class LaplaceResult:
+    """Mode-centered Gaussian Laplace posterior approximation from :class:`StanLaplaceSampler`.
+
+    Attributes
+    ----------
+    params : Dict[str, np.ndarray]
+        Posterior mean estimates (PSIS-weighted if ``calculate_lp=True`` and not
+        resampled, unweighted draw mean if ``psis_resample=True`` or
+        ``calculate_lp=False``, and equal to ``mode`` when ``num_draws=0``).
+    mode : Dict[str, np.ndarray]
+        Constrained parameter values evaluated at ``u_mode``.
+    draws_params : Dict[str, np.ndarray]
+        Draws in constrained parameter shapes ``(n_draws, *param_shape)``.
+    theta, u, z : np.ndarray
+        Constrained, unconstrained, and solver-space draws of shape ``(n_draws, *)``.
+    u_mode, theta_mode, z_mode, grad_mode : np.ndarray
+        Unconstrained/constrained/solver mode vectors and log-posterior gradient at ``u_mode``.
+    lp_mode : float
+        Unnormalized log-posterior density evaluated at ``u_mode``.
+    hessian_u : np.ndarray
+        Central finite-difference Hessian :math:`\\nabla^2_u \\log p(u_{\\text{mode}})` of shape ``(D, D)``.
+    hessian_eigenvalues : np.ndarray
+        Descending eigenvalues of ``-hessian_u`` before spectral flooring.
+    cov_u, chol_cov_u : np.ndarray
+        Eigen-regularized inverse-negative-Hessian covariance and its lower Cholesky factor ``L``.
+    inv_metric_diag : np.ndarray
+        Diagonal marginal variances ``diag(cov_u)`` for NUTS warm-starting.
+    log_det_cov, log_evidence, log_evidence_is, elbo, pareto_k : float
+        Laplace covariance log-determinant, Gaussian marginal log-evidence, importance-sampled
+        log-evidence, ELBO, and PSIS Pareto :math:`\\hat{k}`.
+    lp, lp_approx, psis_weights : np.ndarray
+        Exact target log-posterior, Gaussian proposal log-density, and normalized PSIS weights.
+    trajectory_u, trajectory_lp, trajectory_grad : Optional[np.ndarray]
+        Optional L-BFGS optimization history of the winning start when ``save_trajectory=True``.
+    hessian_regularized : bool
+        ``True`` if any eigenvalue of ``-hessian_u`` was floored or Cholesky jitter was added.
+    converged : bool
+        ``True`` iff L-BFGS met an objective, gradient, or step tolerance (``False`` when
+        ``optimize=False`` or when hitting ``max_lbfgs_iters``).
+    lbfgs_iters, lbfgs_term_code, num_starts_succeeded : int
+        Iteration count and termination code of the winning start and count of valid starts.
+    n_grad_evals, n_lp_evals : int
+        Total unconstrained log-posterior+gradient and log-posterior evaluation counts.
+    psis_resampled, calculate_lp : bool
+        Flags indicating whether draws were PSIS-resampled and whether exact ``lp`` was evaluated.
+    elapsed_seconds : float
+        Wall-clock sampling time in seconds.
+    extra : Dict[str, Any]
+        Backend and problem dimension metadata.
+    """
+
+    params: Dict[str, np.ndarray]
+    mode: Dict[str, np.ndarray]
+    draws_params: Dict[str, np.ndarray]
+    theta: np.ndarray
+    u: np.ndarray
+    z: np.ndarray
+    u_mode: np.ndarray
+    theta_mode: np.ndarray
+    z_mode: np.ndarray
+    lp_mode: float
+    grad_mode: np.ndarray
+    hessian_u: np.ndarray
+    hessian_eigenvalues: np.ndarray
+    cov_u: np.ndarray
+    chol_cov_u: np.ndarray
+    inv_metric_diag: np.ndarray
+    log_det_cov: float
+    log_evidence: float
+    log_evidence_is: float
+    elbo: float
+    pareto_k: float
+    lp: np.ndarray
+    lp_approx: np.ndarray
+    psis_weights: np.ndarray
+    trajectory_u: Optional[np.ndarray]
+    trajectory_lp: Optional[np.ndarray]
+    trajectory_grad: Optional[np.ndarray]
+    hessian_regularized: bool
+    converged: bool
+    lbfgs_iters: int
+    lbfgs_term_code: int
+    num_starts_succeeded: int
+    n_grad_evals: int
+    n_lp_evals: int
+    psis_resampled: bool = False
+    calculate_lp: bool = True
+    elapsed_seconds: float = 0.0
+    extra: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def inv_metric_dense(self) -> np.ndarray:
+        """Dense inverse mass matrix ``cov_u`` matching :class:`PathfinderResult`."""
+        return self.cov_u
+
+    @property
+    def elapsed(self) -> float:
+        """Alias for ``elapsed_seconds`` matching ``SweepResult.elapsed``."""
+        return float(self.elapsed_seconds)
+
+    def summary(self) -> Dict[str, Any]:
+        """Return compact Laplace evidence, curvature, and parameter moment diagnostics."""
+        n_draws = int(self.u.shape[0]) if self.u.ndim >= 1 else 0
+        param_means, param_stds = _summarize_param_moments(
+            self.params,
+            self.draws_params,
+            n_draws,
+            self.psis_weights,
+            use_weights=(self.calculate_lp and not self.psis_resampled),
+            zero_draws_means=self.mode,
+        )
+
+        return {
+            "lp_mode": float(self.lp_mode),
+            "log_det_cov": float(self.log_det_cov),
+            "log_evidence": float(self.log_evidence),
+            "log_evidence_is": float(self.log_evidence_is),
+            "elbo": float(self.elbo),
+            "pareto_k": float(self.pareto_k),
+            "n_draws": n_draws,
+            "psis_resampled": bool(self.psis_resampled),
+            "calculate_lp": bool(self.calculate_lp),
+            "hessian_regularized": bool(self.hessian_regularized),
+            "converged": bool(self.converged),
+            "lbfgs_iters": int(self.lbfgs_iters),
+            "num_starts_succeeded": int(self.num_starts_succeeded),
             "n_grad_evals": int(self.n_grad_evals),
             "n_lp_evals": int(self.n_lp_evals),
             "elapsed_seconds": float(self.elapsed_seconds),
@@ -187,6 +348,8 @@ class NutsResult:
         Split-Rhat, bulk/tail rank-normalized ESS, and chain health diagnostics.
     pathfinder_result : Optional[PathfinderResult]
         Optional Pathfinder approximation used to warm-start NUTS.
+    laplace_result : Optional[LaplaceResult]
+        Optional Laplace approximation used to warm-start NUTS.
     warmup_u : Optional[np.ndarray]
         Unconstrained warmup draws when ``save_warmup=True``.
     """
@@ -212,6 +375,7 @@ class NutsResult:
     n_divergent: np.ndarray
     n_max_treedepth: np.ndarray
     pathfinder_result: Optional[PathfinderResult] = None
+    laplace_result: Optional[LaplaceResult] = None
     warmup_u: Optional[np.ndarray] = None
     elapsed_seconds: float = 0.0
     extra: Dict[str, Any] = field(default_factory=dict)
@@ -235,7 +399,7 @@ class NutsResult:
         param_means: Dict[str, np.ndarray] = {}
         param_stds: Dict[str, np.ndarray] = {}
         for k, mean_v in self.params.items():
-            mean_arr = np.asarray(mean_v, dtype=np.float64)
+            mean_arr = np.array(mean_v, dtype=np.float64, copy=True)
             draws_k = np.asarray(self.draws_params[k], dtype=np.float64)
             if total_draws == 0 or draws_k.ndim < 2 or draws_k.shape[0] * draws_k.shape[1] == 0:
                 param_means[k] = np.full(mean_arr.shape, np.nan, dtype=np.float64)

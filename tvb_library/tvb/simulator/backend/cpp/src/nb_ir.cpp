@@ -53,6 +53,7 @@
 #include "tvb_optim.hpp"
 #include "tvb_stan_model.hpp"
 #include "tvb_stan_pathfinder.hpp"
+#include "tvb_stan_laplace.hpp"
 #include "tvb_stan_nuts.hpp"
 #include "tvb_fit_posterior.hpp"
 #include "nb_bifurcation.hpp"
@@ -7179,10 +7180,12 @@ void bind_ir_module(nb::module_ &parent) {
     using tvb::fit::bayes::CppFitSlotSpec;
     using tvb::fit::bayes::LbfgsConfig;
     using tvb::fit::bayes::LbfgsResult;
+    using tvb::fit::bayes::LaplaceConfig;
     using tvb::fit::bayes::MetricKind;
     using tvb::fit::bayes::NutsConfig;
     using tvb::fit::bayes::PathfinderConfig;
     using tvb::fit::bayes::PsisResult;
+    using LaplaceCppResult = tvb::fit::bayes::LaplaceResult;
     using NutsCppResult = tvb::fit::bayes::NutsResult;
     using PathfinderCppResult = tvb::fit::bayes::PathfinderResult;
 
@@ -7227,7 +7230,8 @@ void bind_ir_module(nb::module_ &parent) {
         .def_rw("tol_rel_grad", &LbfgsConfig::tol_rel_grad)
         .def_rw("tol_param", &LbfgsConfig::tol_param)
         .def_rw("init_radius", &LbfgsConfig::init_radius)
-        .def_rw("seed", &LbfgsConfig::seed);
+        .def_rw("seed", &LbfgsConfig::seed)
+        .def_rw("save_trajectory", &LbfgsConfig::save_trajectory);
 
     nb::class_<LbfgsResult>(fit, "LbfgsResult")
         .def_prop_ro("u_opt",
@@ -7236,11 +7240,47 @@ void bind_ir_module(nb::module_ &parent) {
                      })
         .def_ro("lp", &LbfgsResult::lp)
         .def_ro("grad_norm", &LbfgsResult::grad_norm)
+        .def_prop_ro("grad_opt",
+                     [vec_to_f64_shaped](const LbfgsResult &r) {
+                       return vec_to_f64_shaped(r.grad_opt,
+                                                {r.grad_opt.size()});
+                     })
         .def_ro("n_iters", &LbfgsResult::n_iters)
         .def_ro("term_code", &LbfgsResult::term_code)
         .def_ro("n_grad_evals", &LbfgsResult::n_grad_evals)
         .def_ro("success", &LbfgsResult::success)
-        .def_ro("message", &LbfgsResult::message);
+        .def_ro("message", &LbfgsResult::message)
+        .def_prop_ro(
+            "trajectory_u",
+            [vec_to_f64_shaped_checked](const LbfgsResult &r) {
+              const size_t t = r.trajectory_lp.size();
+              if (t == 0u || r.trajectory_u.empty()) {
+                return vec_to_f64_shaped_checked(
+                    r.trajectory_u, {size_t{0}, size_t{0}},
+                    "LbfgsResult.trajectory_u");
+              }
+              const size_t d = r.u_opt.size();
+              return vec_to_f64_shaped_checked(r.trajectory_u, {t, d},
+                                               "LbfgsResult.trajectory_u");
+            })
+        .def_prop_ro("trajectory_lp",
+                     [vec_to_f64_shaped](const LbfgsResult &r) {
+                       return vec_to_f64_shaped(r.trajectory_lp,
+                                                {r.trajectory_lp.size()});
+                     })
+        .def_prop_ro(
+            "trajectory_grad",
+            [vec_to_f64_shaped_checked](const LbfgsResult &r) {
+              const size_t t = r.trajectory_lp.size();
+              if (t == 0u || r.trajectory_grad.empty()) {
+                return vec_to_f64_shaped_checked(
+                    r.trajectory_grad, {size_t{0}, size_t{0}},
+                    "LbfgsResult.trajectory_grad");
+              }
+              const size_t d = r.u_opt.size();
+              return vec_to_f64_shaped_checked(r.trajectory_grad, {t, d},
+                                               "LbfgsResult.trajectory_grad");
+            });
 
     nb::class_<PathfinderConfig>(fit, "PathfinderConfig")
         .def(nb::init<>())
@@ -7317,6 +7357,165 @@ void bind_ir_module(nb::module_ &parent) {
               return vec_to_f64_shaped_checked(
                   r.inv_metric_dense, {d, d},
                   "PathfinderCppResult.inv_metric_dense");
+            });
+
+    nb::class_<LaplaceConfig>(fit, "LaplaceConfig")
+        .def(nb::init<>())
+        .def_rw("num_draws", &LaplaceConfig::num_draws)
+        .def_rw("calculate_lp", &LaplaceConfig::calculate_lp)
+        .def_rw("psis_resample", &LaplaceConfig::psis_resample)
+        .def_rw("optimize", &LaplaceConfig::optimize)
+        .def_rw("num_starts", &LaplaceConfig::num_starts)
+        .def_rw("max_lbfgs_iters", &LaplaceConfig::max_lbfgs_iters)
+        .def_rw("history_size", &LaplaceConfig::history_size)
+        .def_rw("init_alpha", &LaplaceConfig::init_alpha)
+        .def_rw("tol_obj", &LaplaceConfig::tol_obj)
+        .def_rw("tol_rel_obj", &LaplaceConfig::tol_rel_obj)
+        .def_rw("tol_grad", &LaplaceConfig::tol_grad)
+        .def_rw("tol_rel_grad", &LaplaceConfig::tol_rel_grad)
+        .def_rw("tol_param", &LaplaceConfig::tol_param)
+        .def_rw("init_radius", &LaplaceConfig::init_radius)
+        .def_rw("hessian_eps", &LaplaceConfig::hessian_eps)
+        .def_rw("eigen_floor", &LaplaceConfig::eigen_floor)
+        .def_rw("save_trajectory", &LaplaceConfig::save_trajectory)
+        .def_rw("n_threads", &LaplaceConfig::n_threads)
+        .def_rw("seed", &LaplaceConfig::seed);
+
+    nb::class_<LaplaceCppResult>(fit, "LaplaceCppResult")
+        .def_ro("dim", &LaplaceCppResult::dim)
+        .def_ro("lp_mode", &LaplaceCppResult::lp_mode)
+        .def_ro("log_det_cov", &LaplaceCppResult::log_det_cov)
+        .def_ro("log_evidence", &LaplaceCppResult::log_evidence)
+        .def_ro("log_evidence_is", &LaplaceCppResult::log_evidence_is)
+        .def_ro("elbo", &LaplaceCppResult::elbo)
+        .def_ro("pareto_k", &LaplaceCppResult::pareto_k)
+        .def_ro("psis_resampled", &LaplaceCppResult::psis_resampled)
+        .def_ro("hessian_regularized", &LaplaceCppResult::hessian_regularized)
+        .def_ro("converged", &LaplaceCppResult::converged)
+        .def_ro("lbfgs_iters", &LaplaceCppResult::lbfgs_iters)
+        .def_ro("lbfgs_term_code", &LaplaceCppResult::lbfgs_term_code)
+        .def_ro("num_starts_succeeded",
+                &LaplaceCppResult::num_starts_succeeded)
+        .def_ro("n_grad_evals", &LaplaceCppResult::n_grad_evals)
+        .def_ro("n_lp_evals", &LaplaceCppResult::n_lp_evals)
+        .def_prop_ro(
+            "u_mode",
+            [vec_to_f64_shaped](const LaplaceCppResult &r) {
+              return vec_to_f64_shaped(r.u_mode, {r.u_mode.size()});
+            })
+        .def_prop_ro(
+            "grad_mode",
+            [vec_to_f64_shaped](const LaplaceCppResult &r) {
+              return vec_to_f64_shaped(r.grad_mode, {r.grad_mode.size()});
+            })
+        .def_prop_ro(
+            "hessian_u",
+            [vec_to_f64_shaped_checked](const LaplaceCppResult &r) {
+              if (r.hessian_u.empty()) {
+                return vec_to_f64_shaped_checked(
+                    r.hessian_u, {size_t{0}, size_t{0}},
+                    "LaplaceCppResult.hessian_u");
+              }
+              const size_t d = static_cast<size_t>(std::max(0, r.dim));
+              return vec_to_f64_shaped_checked(r.hessian_u, {d, d},
+                                               "LaplaceCppResult.hessian_u");
+            })
+        .def_prop_ro(
+            "hessian_eigenvalues",
+            [vec_to_f64_shaped](const LaplaceCppResult &r) {
+              return vec_to_f64_shaped(r.hessian_eigenvalues,
+                                       {r.hessian_eigenvalues.size()});
+            })
+        .def_prop_ro(
+            "cov_u",
+            [vec_to_f64_shaped_checked](const LaplaceCppResult &r) {
+              if (r.cov_u.empty()) {
+                return vec_to_f64_shaped_checked(
+                    r.cov_u, {size_t{0}, size_t{0}},
+                    "LaplaceCppResult.cov_u");
+              }
+              const size_t d = static_cast<size_t>(std::max(0, r.dim));
+              return vec_to_f64_shaped_checked(r.cov_u, {d, d},
+                                               "LaplaceCppResult.cov_u");
+            })
+        .def_prop_ro(
+            "chol_cov_u",
+            [vec_to_f64_shaped_checked](const LaplaceCppResult &r) {
+              if (r.chol_cov_u.empty()) {
+                return vec_to_f64_shaped_checked(
+                    r.chol_cov_u, {size_t{0}, size_t{0}},
+                    "LaplaceCppResult.chol_cov_u");
+              }
+              const size_t d = static_cast<size_t>(std::max(0, r.dim));
+              return vec_to_f64_shaped_checked(
+                  r.chol_cov_u, {d, d}, "LaplaceCppResult.chol_cov_u");
+            })
+        .def_prop_ro(
+            "inv_metric_diag",
+            [vec_to_f64_shaped](const LaplaceCppResult &r) {
+              return vec_to_f64_shaped(r.inv_metric_diag,
+                                       {r.inv_metric_diag.size()});
+            })
+        .def_prop_ro(
+            "draws",
+            [vec_to_f64_shaped_checked](const LaplaceCppResult &r) {
+              const size_t d = static_cast<size_t>(std::max(0, r.dim));
+              if (r.draws.empty() || d == 0u) {
+                return vec_to_f64_shaped_checked(
+                    r.draws, {size_t{0}, d}, "LaplaceCppResult.draws");
+              }
+              const size_t n = r.draws.size() / d;
+              return vec_to_f64_shaped_checked(r.draws, {n, d},
+                                               "LaplaceCppResult.draws");
+            })
+        .def_prop_ro(
+            "lp",
+            [vec_to_f64_shaped](const LaplaceCppResult &r) {
+              return vec_to_f64_shaped(r.lp, {r.lp.size()});
+            })
+        .def_prop_ro(
+            "lp_approx",
+            [vec_to_f64_shaped](const LaplaceCppResult &r) {
+              return vec_to_f64_shaped(r.lp_approx, {r.lp_approx.size()});
+            })
+        .def_prop_ro(
+            "psis_weights",
+            [vec_to_f64_shaped](const LaplaceCppResult &r) {
+              return vec_to_f64_shaped(r.psis_weights,
+                                       {r.psis_weights.size()});
+            })
+        .def_prop_ro(
+            "trajectory_u",
+            [vec_to_f64_shaped_checked](const LaplaceCppResult &r) {
+              const size_t t = r.trajectory_lp.size();
+              if (t == 0u || r.trajectory_u.empty()) {
+                return vec_to_f64_shaped_checked(
+                    r.trajectory_u, {size_t{0}, size_t{0}},
+                    "LaplaceCppResult.trajectory_u");
+              }
+              const size_t d = static_cast<size_t>(std::max(0, r.dim));
+              return vec_to_f64_shaped_checked(
+                  r.trajectory_u, {t, d}, "LaplaceCppResult.trajectory_u");
+            })
+        .def_prop_ro(
+            "trajectory_lp",
+            [vec_to_f64_shaped](const LaplaceCppResult &r) {
+              return vec_to_f64_shaped(r.trajectory_lp,
+                                       {r.trajectory_lp.size()});
+            })
+        .def_prop_ro(
+            "trajectory_grad",
+            [vec_to_f64_shaped_checked](const LaplaceCppResult &r) {
+              const size_t t = r.trajectory_lp.size();
+              if (t == 0u || r.trajectory_grad.empty()) {
+                return vec_to_f64_shaped_checked(
+                    r.trajectory_grad, {size_t{0}, size_t{0}},
+                    "LaplaceCppResult.trajectory_grad");
+              }
+              const size_t d = static_cast<size_t>(std::max(0, r.dim));
+              return vec_to_f64_shaped_checked(
+                  r.trajectory_grad, {t, d},
+                  "LaplaceCppResult.trajectory_grad");
             });
 
     nb::class_<NutsConfig>(fit, "NutsConfig")
@@ -8001,6 +8200,10 @@ void bind_ir_module(nb::module_ &parent) {
         [parse_u_inits, run_interruptible_cpp](const CppFitPosterior &post,
                                                const PathfinderConfig &cfg,
                                                nb::handle u_inits_h) {
+          if (cfg.n_threads < 0) {
+            throw std::invalid_argument(
+                "run_pathfinder: n_threads must be >= 0");
+          }
           const auto u0_pair = parse_u_inits(
               u_inits_h, post.dim(), cfg.num_paths, "run_pathfinder_cpp u_inits");
           const std::vector<double> &u0 = u0_pair.first;
@@ -8013,15 +8216,67 @@ void bind_ir_module(nb::module_ &parent) {
 #endif
           const int req_w = (cfg.n_threads > 0) ? std::min(cfg.n_threads, cfg.num_paths)
                                               : std::min(hw, cfg.num_paths);
+          const int budget_cap = static_cast<int>(std::min<size_t>(
+              static_cast<size_t>(std::numeric_limits<int>::max()),
+              post.max_budget_outer_workers()));
+          const int eff_w = std::max(1, std::min(req_w, budget_cap));
           return run_interruptible_cpp(
-              post, std::max(1, req_w),
+              post, eff_w,
               [&](const CppFitPosterior::ExecutionView &view,
                   const std::atomic<bool> *cf) {
+                PathfinderConfig cfg_eff = cfg;
+                cfg_eff.n_threads = eff_w;
                 return tvb::fit::bayes::run_pathfinder(
-                    view, cfg, u0.empty() ? nullptr : u0.data(), u0_rows, cf);
+                    view, cfg_eff, u0.empty() ? nullptr : u0.data(), u0_rows,
+                    cf);
               });
         },
         nb::arg("posterior"), nb::arg("config") = PathfinderConfig{},
+        nb::arg("u_inits") = nb::none());
+
+    fit.def(
+        "run_laplace_cpp",
+        [parse_u_inits, run_interruptible_cpp](const CppFitPosterior &post,
+                                               const LaplaceConfig &cfg,
+                                               nb::handle u_inits_h) {
+          if (cfg.n_threads < 0) {
+            throw std::invalid_argument("run_laplace: n_threads must be >= 0");
+          }
+          const int max_rows = cfg.optimize ? std::max(1, cfg.num_starts) : 1;
+          const auto u0_pair = parse_u_inits(
+              u_inits_h, post.dim(), max_rows, "run_laplace_cpp u_inits");
+          const std::vector<double> &u0 = u0_pair.first;
+          const int u0_rows = u0_pair.second;
+#ifndef __EMSCRIPTEN__
+          const int hw = std::max<int>(
+              1, static_cast<int>(std::thread::hardware_concurrency()));
+#else
+          const int hw = 1;
+#endif
+          const int draw_tasks =
+              (cfg.num_draws > 0 && cfg.calculate_lp) ? cfg.num_draws : 1;
+          const int start_tasks = cfg.optimize ? std::max(1, cfg.num_starts) : 1;
+          const int max_tasks =
+              std::max({start_tasks, std::max(1, post.dim()), draw_tasks});
+          const int req_w = (cfg.n_threads > 0)
+                                ? std::min(cfg.n_threads, max_tasks)
+                                : std::min(hw, max_tasks);
+          const int budget_cap = static_cast<int>(std::min<size_t>(
+              static_cast<size_t>(std::numeric_limits<int>::max()),
+              post.max_budget_outer_workers()));
+          const int eff_w = std::max(1, std::min(req_w, budget_cap));
+          return run_interruptible_cpp(
+              post, eff_w,
+              [&](const CppFitPosterior::ExecutionView &view,
+                  const std::atomic<bool> *cf) {
+                LaplaceConfig cfg_eff = cfg;
+                cfg_eff.n_threads = eff_w;
+                return tvb::fit::bayes::run_laplace(
+                    view, cfg_eff, u0.empty() ? nullptr : u0.data(), u0_rows,
+                    cf);
+              });
+        },
+        nb::arg("posterior"), nb::arg("config") = LaplaceConfig{},
         nb::arg("u_inits") = nb::none());
 
     fit.def(
@@ -8029,6 +8284,9 @@ void bind_ir_module(nb::module_ &parent) {
         [parse_u_inits, parse_inv_metric_init, run_interruptible_cpp](
             const CppFitPosterior &post, const NutsConfig &cfg,
             nb::handle u_inits_h, nb::handle inv_metric_h) {
+          if (cfg.n_threads < 0) {
+            throw std::invalid_argument("run_nuts: n_threads must be >= 0");
+          }
           const auto u0_pair = parse_u_inits(
               u_inits_h, post.dim(), cfg.num_chains, "run_nuts_cpp u_inits");
           const std::vector<double> &u0 = u0_pair.first;
@@ -8045,12 +8303,18 @@ void bind_ir_module(nb::module_ &parent) {
           const int req_w =
               (cfg.n_threads > 0) ? std::min(cfg.n_threads, cfg.num_chains)
                                   : std::min(hw, cfg.num_chains);
+          const int budget_cap = static_cast<int>(std::min<size_t>(
+              static_cast<size_t>(std::numeric_limits<int>::max()),
+              post.max_budget_outer_workers()));
+          const int eff_w = std::max(1, std::min(req_w, budget_cap));
           return run_interruptible_cpp(
-              post, std::max(1, req_w),
+              post, eff_w,
               [&](const CppFitPosterior::ExecutionView &view,
                   const std::atomic<bool> *cf) {
+                NutsConfig cfg_eff = cfg;
+                cfg_eff.n_threads = eff_w;
                 return tvb::fit::bayes::run_nuts(
-                    view, cfg, u0.empty() ? nullptr : u0.data(), u0_rows,
+                    view, cfg_eff, u0.empty() ? nullptr : u0.data(), u0_rows,
                     inv_m.empty() ? nullptr : inv_m.data(), inv_m.size(), cf);
               });
         },
@@ -8105,6 +8369,35 @@ void bind_ir_module(nb::module_ &parent) {
         nb::arg("dim"), nb::arg("log_prob_and_grad_fn"),
         nb::arg("log_prob_fn") = nb::none(),
         nb::arg("config") = PathfinderConfig{}, nb::arg("u_inits") = nb::none());
+
+    fit.def(
+        "run_laplace_py",
+        [parse_u_inits](int dim, nb::callable lpg_fn, nb::object lp_fn,
+                        const LaplaceConfig &cfg, nb::handle u_inits_h) {
+          if (cfg.n_threads < 0) {
+            throw std::invalid_argument("run_laplace: n_threads must be >= 0");
+          }
+          PyCallbackPosterior post(dim, std::move(lp_fn), std::move(lpg_fn));
+          const int max_rows = cfg.optimize ? std::max(1, cfg.num_starts) : 1;
+          const auto u0_pair = parse_u_inits(
+              u_inits_h, dim, max_rows, "run_laplace_py u_inits");
+          const std::vector<double> &u0 = u0_pair.first;
+          const int u0_rows = u0_pair.second;
+          LaplaceConfig sync_cfg = cfg;
+          sync_cfg.n_threads = 1;
+          try {
+            return tvb::fit::bayes::run_laplace(
+                post, sync_cfg, u0.empty() ? nullptr : u0.data(), u0_rows,
+                nullptr);
+          } catch (const tvb::fit::bayes::CancelledError &) {
+            post.rethrow_if_py_error();
+            if (PyErr_Occurred() != nullptr) throw nb::python_error();
+            throw;
+          }
+        },
+        nb::arg("dim"), nb::arg("log_prob_and_grad_fn"),
+        nb::arg("log_prob_fn") = nb::none(),
+        nb::arg("config") = LaplaceConfig{}, nb::arg("u_inits") = nb::none());
 
     fit.def(
         "run_nuts_py",

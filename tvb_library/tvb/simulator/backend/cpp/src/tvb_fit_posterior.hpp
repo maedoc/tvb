@@ -608,6 +608,7 @@ class CppFitPosterior : public PosteriorModel {
           throw std::invalid_argument(
               "CppFitPosterior: baseline adjoint memory exceeds pool_memory_budget_bytes");
         }
+        max_base_seed_bytes_ = std::max(max_base_seed_bytes_, base_est.total_bytes);
       }
     }
 
@@ -752,6 +753,14 @@ class CppFitPosterior : public PosteriorModel {
   ExecutionView make_execution_view(
       int outer_workers, const std::atomic<bool> *cancel_flag) const {
     return ExecutionView(*this, outer_workers, cancel_flag);
+  }
+
+  size_t max_budget_outer_workers() const noexcept {
+    if (cfg_.targets.empty() || cfg_.seed_nets.empty() || max_base_seed_bytes_ == 0u) {
+      return std::numeric_limits<size_t>::max();
+    }
+    return std::max<size_t>(
+        size_t{1}, cfg_.pool_memory_budget_bytes / max_base_seed_bytes_);
   }
 
   int dim() const override { return active_dim_; }
@@ -1850,6 +1859,7 @@ class CppFitPosterior : public PosteriorModel {
   CppFitPosteriorConfig cfg_;
   int active_dim_ = 0;
   bool has_codim3_slots_ = false;
+  size_t max_base_seed_bytes_ = 0u;
   std::vector<int> scalar_u_idx_;
   std::vector<int> scalar_th_idx_;
   std::vector<tvb::fit::optim::BijectorSpec> scalar_specs_;
