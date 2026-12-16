@@ -4,6 +4,7 @@
 // Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
 
 #import "TVBCoreBridge.h"
+#import <os/log.h>
 
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
@@ -12,12 +13,17 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -41,6 +47,19 @@
 
 using json = nlohmann::json;
 
+static os_log_t TVBBridgeLog(void) {
+  static os_log_t log;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    log = os_log_create("org.thevirtualbrain.studio.ios", "CoreBridge");
+  });
+  return log;
+}
+
+static std::string TVBJsonDump(const nlohmann::json &j) {
+  return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 static NSString *TVBToNS(const std::string &s) {
   return [NSString stringWithUTF8String:s.c_str()] ?: @"";
 }
@@ -56,6 +75,68 @@ static NSError *TVBMakeError(NSInteger code, const std::string &msg) {
                              code:code
                          userInfo:@{NSLocalizedDescriptionKey: TVBToNS(msg)}];
 }
+
+static TVBImportSummary *TVBEmptyImportSummary(const std::string &message) {
+  TVBImportSummary *out = [TVBImportSummary new];
+  out.ok = NO;
+  out.detectedKind = @"";
+  out.importedGids = @[];
+  out.importedTypes = @[];
+  out.message = TVBToNS(message);
+  return out;
+}
+
+static TVBQueueSnapshot *TVBEmptyQueueSnapshot(void) {
+  TVBQueueSnapshot *out = [TVBQueueSnapshot new];
+  out.activeBadge = @"";
+  out.activeTitle = @"";
+  out.activeStatus = @"IDLE";
+  out.queued = @[];
+  out.recentHistory = @[];
+  return out;
+}
+
+static TVBBrainMeshPayload *TVBEmptyBrainMeshPayload(void) {
+  TVBBrainMeshPayload *out = [TVBBrainMeshPayload new];
+  out.triVerticesData = [NSData data];
+  out.triIndicesData = [NSData data];
+  out.lineVerticesData = [NSData data];
+  out.regionLabels = @[];
+  out.nStateVars = 1;
+  out.samplePeriodMs = 1.0;
+  return out;
+}
+
+#define TVB_TRY try {
+#define TVB_CATCH_RETURN(fallback)                                                                 \
+  } catch (const std::exception &ex) {                                                             \
+    os_log_error(TVBBridgeLog(), "%{public}s C++ exception: %{public}s", __PRETTY_FUNCTION__,      \
+                 ex.what());                                                                       \
+    return (fallback);                                                                             \
+  } catch (...) {                                                                                  \
+    os_log_error(TVBBridgeLog(), "%{public}s unknown C++ exception", __PRETTY_FUNCTION__);         \
+    return (fallback);                                                                             \
+  }
+
+#define TVB_CATCH_VOID                                                                             \
+  } catch (const std::exception &ex) {                                                             \
+    os_log_error(TVBBridgeLog(), "%{public}s C++ exception: %{public}s", __PRETTY_FUNCTION__,      \
+                 ex.what());                                                                       \
+  } catch (...) {                                                                                  \
+    os_log_error(TVBBridgeLog(), "%{public}s unknown C++ exception", __PRETTY_FUNCTION__);         \
+  }
+
+#define TVB_CATCH_ERROR_RETURN(errCode, fallback)                                                  \
+  } catch (const std::exception &ex) {                                                             \
+    os_log_error(TVBBridgeLog(), "%{public}s C++ exception: %{public}s", __PRETTY_FUNCTION__,      \
+                 ex.what());                                                                       \
+    if (error) *error = TVBMakeError((errCode), ex.what());                                        \
+    return (fallback);                                                                             \
+  } catch (...) {                                                                                  \
+    os_log_error(TVBBridgeLog(), "%{public}s unknown C++ exception", __PRETTY_FUNCTION__);         \
+    if (error) *error = TVBMakeError((errCode), "Unexpected C++ error.");                          \
+    return (fallback);                                                                             \
+  }
 
 // MARK: - Objective-C Model Class Implementations
 
@@ -197,6 +278,7 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
   std::unique_ptr<tvb_gui::core::ResourceMonitor> _resMon;
   std::unique_ptr<tvb::workbench::WorkbenchSession> _workbench;
   std::unique_ptr<tvb::workbench::SessionDAG> _session;
+  std::recursive_mutex _sessionMutex;
   int64_t _activeProjectId;
 
   std::mutex _meshMutex;
@@ -216,11 +298,23 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
 
 @implementation TVBCoreBridge
 
+- (void)evictCachedDatatypeWithGid:(const std::string &)gid {
+  if (gid.empty()) return;
+  std::lock_guard<std::mutex> mlk(_meshMutex);
+  if (_cachedSurface && _cachedSurface->gid.str() == gid) _cachedSurface.reset();
+  if (_cachedRm && _cachedRm->gid.str() == gid) _cachedRm.reset();
+  if (_cachedConn && _cachedConn->gid.str() == gid) _cachedConn.reset();
+  if (_cachedSensors && _cachedSensors->gid.str() == gid) _cachedSensors.reset();
+  if (_cachedTracts && _cachedTracts->gid.str() == gid) _cachedTracts.reset();
+  if (_cachedTs && _cachedTs->gid.str() == gid) _cachedTs.reset();
+  if (_cachedMosaic && _cachedMosaic->gid.str() == gid) _cachedMosaic.reset();
+}
+
 - (nullable instancetype)initWithStorageRoot:(NSString *)storageRoot
                                        error:(NSError * _Nullable * _Nullable)error {
   self = [super init];
   if (!self) return nil;
-
+  TVB_TRY
   TVBRegisterNativeIOSDownloader();
 
   _storageRoot = [storageRoot copy];
@@ -240,9 +334,11 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
   _session = std::make_unique<tvb::workbench::SessionDAG>();
   _session->bind(_workbench.get(), _dao.get(), _defaultProjectId, _jobs.get());
   return self;
+  TVB_CATCH_ERROR_RETURN(1001, nil)
 }
 
 - (void)dealloc {
+  TVB_TRY
   if (_jobs) {
     _jobs->cancel_all();
     _jobs->wait();
@@ -250,11 +346,13 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
   if (_dao) {
     _dao->close();
   }
+  TVB_CATCH_VOID
 }
 
 // MARK: - Projects & Datatypes
 
 - (NSArray<TVBProjectItem *> *)listProjects {
+  TVB_TRY
   auto summaries = _dao->list_project_summaries();
   NSMutableArray<TVBProjectItem *> *out = [NSMutableArray arrayWithCapacity:summaries.size()];
   for (const auto &s : summaries) {
@@ -269,11 +367,13 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
     [out addObject:item];
   }
   return out;
+  TVB_CATCH_RETURN(@[])
 }
 
 - (nullable TVBProjectItem *)createProjectWithName:(NSString *)name
                                        description:(NSString *)description
                                              error:(NSError * _Nullable * _Nullable)error {
+  TVB_TRY
   std::string err;
   auto created = _dao->create_project(TVBFromNS(name), TVBFromNS(description), &err);
   if (!created) {
@@ -287,16 +387,39 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
   item.gid = TVBToNS(created->gid);
   item.lastUpdated = TVBToNS(created->last_updated);
   return item;
+  TVB_CATCH_ERROR_RETURN(1002, nil)
 }
 
 - (BOOL)deleteProject:(int64_t)projectId error:(NSError * _Nullable * _Nullable)error {
+  TVB_TRY
   _jobs->cancel_jobs_for_project(projectId);
+  auto projectStillBusy = [&]() -> bool {
+    const auto snap = _jobs->queue_snapshot();
+    if (snap.has_active && snap.active_project_id == projectId) return true;
+    for (const auto &q : snap.queued) {
+      if (q.project_id == projectId) return true;
+    }
+    return false;
+  };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (projectStillBusy() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  if (projectStillBusy()) {
+    if (error) {
+      *error = TVBMakeError(
+          1003,
+          "Project still has an active job running. Wait for cancellation to finish before deleting.");
+    }
+    return NO;
+  }
   std::string err;
   if (!_dao->delete_project(projectId, &err)) {
     if (error) *error = TVBMakeError(1003, err.empty() ? "Could not delete project." : err);
     return NO;
   }
   return YES;
+  TVB_CATCH_ERROR_RETURN(1003, NO)
 }
 
 static std::string TVBNormalizeTypeName(const std::string &raw) {
@@ -310,6 +433,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
 
 - (NSArray<TVBDatatypeItem *> *)listDatatypesForProject:(int64_t)projectId
                                              typeFilter:(nullable NSString *)typeFilter {
+  TVB_TRY
   auto recs = _dao->list_datatypes(projectId, TVBFromNS(typeFilter));
   NSMutableArray<TVBDatatypeItem *> *out = [NSMutableArray arrayWithCapacity:recs.size()];
   for (const auto &r : recs) {
@@ -328,9 +452,11 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     [out addObject:item];
   }
   return out;
+  TVB_CATCH_RETURN(@[])
 }
 
 - (NSArray<TVBProvenanceEdgeItem *> *)provenanceEdgesForProject:(int64_t)projectId {
+  TVB_TRY
   auto edges = _dao->get_provenance_edges(projectId);
   NSMutableArray<TVBProvenanceEdgeItem *> *out = [NSMutableArray arrayWithCapacity:edges.size()];
   for (const auto &e : edges) {
@@ -343,9 +469,11 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     [out addObject:item];
   }
   return out;
+  TVB_CATCH_RETURN(@[])
 }
 
 - (TVBImportSummary *)importFileAtPath:(NSString *)path intoProject:(int64_t)projectId {
+  TVB_TRY
   auto res = tvb_gui::io::import_file_auto(*_dao, projectId, TVBFromNS(path));
   TVBImportSummary *out = [TVBImportSummary new];
   out.ok = res.ok;
@@ -358,21 +486,27 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   out.importedTypes = types;
   out.message = TVBToNS(res.message);
   return out;
+  TVB_CATCH_RETURN(TVBEmptyImportSummary("Import failed with an unexpected error."))
 }
 
 - (BOOL)deleteDatatypeWithGid:(NSString *)gid
                   fromProject:(int64_t)projectId
                         error:(NSError * _Nullable * _Nullable)error {
+  TVB_TRY
+  const std::string g = TVBFromNS(gid);
   std::string err;
-  if (!_dao->delete_datatype(projectId, TVBFromNS(gid), &err)) {
+  if (!_dao->delete_datatype(projectId, g, &err)) {
     if (error) *error = TVBMakeError(1004, err.empty() ? "Delete failed." : err);
     return NO;
   }
+  [self evictCachedDatatypeWithGid:g];
   return YES;
+  TVB_CATCH_ERROR_RETURN(1004, NO)
 }
 
 - (BOOL)createOfflineTestKitInProject:(int64_t)projectId
                                 error:(NSError * _Nullable * _Nullable)error {
+  TVB_TRY
   std::string err;
   const int64_t op_id = _dao->register_operation(projectId, "OfflineTestKit", "4-FINISHED");
 
@@ -440,9 +574,11 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   _jobs->launch_single_simulation(*_dao, projectId, mosaic, conn, &surf, &rm, nullptr, nullptr,
                                   {mosaic.gid.str(), conn.gid.str()});
   return YES;
+  TVB_CATCH_ERROR_RETURN(1005, NO)
 }
 
 - (NSArray<NSString *> *)regionLabelsForConnectivityGid:(NSString *)connGid {
+  TVB_TRY
   auto c = _dao->load_connectivity(TVBFromNS(connGid));
   if (!c) return @[];
   const int64_t N = std::max<int64_t>(0, c->number_of_regions);
@@ -455,6 +591,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     }
   }
   return out;
+  TVB_CATCH_RETURN(@[])
 }
 
 - (nullable NSString *)cloneModifiedConnectivityGid:(NSString *)connGid
@@ -465,6 +602,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                                          tractScale:(double)tractScale
                                     lesionedRegions:(NSArray<NSNumber *> *)lesionedRegions
                                               error:(NSError * _Nullable * _Nullable)error {
+  TVB_TRY
   auto loaded = _dao->load_connectivity(TVBFromNS(connGid));
   if (!loaded) {
     if (error) *error = TVBMakeError(1020, "Source Connectivity not found.");
@@ -520,6 +658,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     return nil;
   }
   return TVBToNS(c.gid.str());
+  TVB_CATCH_ERROR_RETURN(1021, nil)
 }
 
 - (nullable NSString *)createSyntheticConnectivityInProject:(int64_t)projectId
@@ -527,6 +666,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                                                    nRegions:(int32_t)nRegions
                                                 weightScale:(double)weightScale
                                                       error:(NSError * _Nullable * _Nullable)error {
+  TVB_TRY
   const int n = std::clamp<int>(nRegions, 4, 128);
   auto c = tvb_gui::ConnectivityData::make_synthetic_test(n, std::clamp(weightScale, 0.01, 2.0));
   c.title = TVBFromNS(title);
@@ -538,11 +678,13 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     return nil;
   }
   return TVBToNS(c.gid.str());
+  TVB_CATCH_ERROR_RETURN(1022, nil)
 }
 
 // MARK: - Catalog & Downloads
 
 - (NSArray<TVBCatalogItem *> *)listCatalogDatasets {
+  TVB_TRY
   auto items = tvb_gui::io::list_catalog_with_cache_status(_dao->storage_root());
   NSMutableArray<TVBCatalogItem *> *out = [NSMutableArray arrayWithCapacity:items.size()];
   for (const auto &it : items) {
@@ -558,13 +700,17 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     [out addObject:obj];
   }
   return out;
+  TVB_CATCH_RETURN(@[])
 }
 
 - (BOOL)launchStarterPackDownloadInProject:(int64_t)projectId {
+  TVB_TRY
   return _jobs->launch_download_starter_pack(*_dao, projectId);
+  TVB_CATCH_RETURN(NO)
 }
 
 - (BOOL)launchCatalogDownloadWithItemId:(NSString *)itemId inProject:(int64_t)projectId {
+  TVB_TRY
   const std::string target = TVBFromNS(itemId);
   for (const auto &it : tvb_gui::io::builtin_tvb_data_catalog()) {
     if (it.id == target) {
@@ -572,11 +718,13 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     }
   }
   return NO;
+  TVB_CATCH_RETURN(NO)
 }
 
 // MARK: - Model Catalog, Mosaic & Phase Plane
 
 - (NSArray<TVBModelMetaInfo *> *)modelCatalog {
+  TVB_TRY
   const auto &cat = tvb_gui::builtin_model_catalog();
   NSMutableArray<TVBModelMetaInfo *> *out = [NSMutableArray arrayWithCapacity:cat.size()];
   for (const auto &entry : cat) {
@@ -610,67 +758,67 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     [out addObject:m];
   }
   return out;
+  TVB_CATCH_RETURN(@[])
 }
 
 - (nullable NSString *)defaultMosaicJSONForConnectivityGid:(NSString *)connGid
                                                  modelName:(NSString *)modelName {
+  TVB_TRY
   auto conn = _dao->load_connectivity(TVBFromNS(connGid));
   if (!conn) return nil;
   auto mosaic = tvb_gui::MosaicConfigData::make_default_for_connectivity(*conn, TVBFromNS(modelName));
   return TVBToNS(mosaic.to_json_spec());
+  TVB_CATCH_RETURN(nil)
 }
 
 - (nullable NSString *)loadMosaicJSONForGid:(NSString *)mosaicGid {
+  TVB_TRY
   auto m = _dao->load_mosaic(TVBFromNS(mosaicGid));
   if (!m) return nil;
   return TVBToNS(m->to_json_spec());
+  TVB_CATCH_RETURN(nil)
 }
 
 - (nullable NSString *)saveMosaicJSON:(NSString *)mosaicJSON
                             inProject:(int64_t)projectId
                       connectivityGid:(nullable NSString *)connGid
                                 error:(NSError * _Nullable * _Nullable)error {
-  try {
-    auto m = tvb_gui::MosaicConfigData::from_json_spec(TVBFromNS(mosaicJSON));
-    std::optional<tvb_gui::ConnectivityData> conn;
-    if (connGid && connGid.length > 0) {
-      conn = _dao->load_connectivity(TVBFromNS(connGid));
-      if (conn) m.connectivity_gid = conn->gid;
-    }
-    std::string err;
-    const int64_t op_id = _dao->register_operation(projectId, "SaveMosaicNetwork", "4-FINISHED");
-    std::vector<std::string> inputs;
-    if (conn) inputs.push_back(conn->gid.str());
-    if (!_dao->store_mosaic(projectId, m, conn ? &(*conn) : nullptr, op_id, inputs, &err)) {
-      if (error) *error = TVBMakeError(1010, err.empty() ? "Failed saving MosaicNetwork." : err);
-      return nil;
-    }
-    return TVBToNS(m.gid.str());
-  } catch (const std::exception &ex) {
-    if (error) *error = TVBMakeError(1011, ex.what());
+  TVB_TRY
+  auto m = tvb_gui::MosaicConfigData::from_json_spec(TVBFromNS(mosaicJSON));
+  std::optional<tvb_gui::ConnectivityData> conn;
+  if (connGid && connGid.length > 0) {
+    conn = _dao->load_connectivity(TVBFromNS(connGid));
+    if (conn) m.connectivity_gid = conn->gid;
+  }
+  std::string err;
+  const int64_t op_id = _dao->register_operation(projectId, "SaveMosaicNetwork", "4-FINISHED");
+  std::vector<std::string> inputs;
+  if (conn) inputs.push_back(conn->gid.str());
+  if (!_dao->store_mosaic(projectId, m, conn ? &(*conn) : nullptr, op_id, inputs, &err)) {
+    if (error) *error = TVBMakeError(1010, err.empty() ? "Failed saving MosaicNetwork." : err);
     return nil;
   }
+  return TVBToNS(m.gid.str());
+  TVB_CATCH_ERROR_RETURN(1011, nil)
 }
 
 - (NSArray<TVBSweepTargetItem *> *)availableSweepTargetsForMosaicJSON:(NSString *)mosaicJSON {
-  try {
-    auto m = tvb_gui::MosaicConfigData::from_json_spec(TVBFromNS(mosaicJSON));
-    auto targets = m.available_sweep_params();
-    NSMutableArray<TVBSweepTargetItem *> *out = [NSMutableArray arrayWithCapacity:targets.size()];
-    for (const auto &t : targets) {
-      TVBSweepTargetItem *it = [TVBSweepTargetItem new];
-      it.key = TVBToNS(t.key);
-      it.targetDescription = TVBToNS(t.description);
-      it.defaultVal = t.default_val;
-      it.lo = t.domain.lo;
-      it.hi = t.domain.hi;
-      it.step = t.domain.step;
-      [out addObject:it];
-    }
-    return out;
-  } catch (...) {
-    return @[];
+  TVB_TRY
+  auto m = tvb_gui::MosaicConfigData::from_json_spec(TVBFromNS(mosaicJSON));
+  auto targets = m.available_sweep_params();
+  NSMutableArray<TVBSweepTargetItem *> *out = [NSMutableArray arrayWithCapacity:targets.size()];
+  for (const auto &t : targets) {
+    TVBSweepTargetItem *it = [TVBSweepTargetItem new];
+    it.key = TVBToNS(t.key);
+    it.targetDescription = TVBToNS(t.description);
+    it.defaultVal = t.default_val;
+    it.lo = t.domain.lo;
+    it.hi = t.domain.hi;
+    it.step = t.domain.step;
+    [out addObject:it];
   }
+  return out;
+  TVB_CATCH_RETURN(@[])
 }
 
 - (nullable TVBPhasePlaneField *)computePhasePlaneForModel:(NSString *)modelName
@@ -683,6 +831,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                                                       yMax:(double)yMax
                                                      gridN:(int32_t)gridN
                                              couplingDrive:(double)couplingDrive {
+  TVB_TRY
   const std::string mname = TVBFromNS(modelName);
   const auto *cat = TVBFindCatalogModel(mname);
   const auto *info = tvb::ir::ModelRegistry::instance().find_by_name(mname);
@@ -763,6 +912,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   field.fx = fxArr;
   field.fy = fyArr;
   return field;
+  TVB_CATCH_RETURN(nil)
 }
 
 - (NSArray<NSNumber *> *)integratePhasePlaneOrbitForModel:(NSString *)modelName
@@ -774,6 +924,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                                                        dt:(double)dt
                                                     steps:(int32_t)steps
                                             couplingDrive:(double)couplingDrive {
+  TVB_TRY
   const std::string mname = TVBFromNS(modelName);
   const auto *cat = TVBFindCatalogModel(mname);
   const auto *info = tvb::ir::ModelRegistry::instance().find_by_name(mname);
@@ -830,6 +981,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     }
   }
   return pts;
+  TVB_CATCH_RETURN(@[])
 }
 
 // MARK: - Compute & Queue Jobs
@@ -839,29 +991,27 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                   connectivityGid:(NSString *)connGid
                        surfaceGid:(nullable NSString *)surfaceGid
                  regionMappingGid:(nullable NSString *)regionMappingGid {
-  try {
-    auto mosaic = tvb_gui::MosaicConfigData::from_json_spec(TVBFromNS(mosaicJSON));
-    auto conn = _dao->load_connectivity(TVBFromNS(connGid));
-    if (!conn) return NO;
-    std::optional<tvb_gui::SurfaceData> surf;
-    std::optional<tvb_gui::RegionMappingData> rm;
-    std::optional<tvb_gui::ProjectionMatrixData> proj;
-    std::optional<tvb_gui::SensorsData> sensors;
-    if (surfaceGid && surfaceGid.length > 0) surf = _dao->load_surface(TVBFromNS(surfaceGid));
-    if (regionMappingGid && regionMappingGid.length > 0) rm = _dao->load_region_mapping(TVBFromNS(regionMappingGid));
-    for (const auto &mon : mosaic.monitors) {
-      if (!proj && !mon.projection_gid.is_null()) proj = _dao->load_projection(mon.projection_gid.str());
-      if (!sensors && !mon.sensors_gid.is_null()) sensors = _dao->load_sensors(mon.sensors_gid.str());
-    }
-
-    return _jobs->launch_single_simulation(
-        *_dao, projectId, mosaic, *conn,
-        surf ? &(*surf) : nullptr, rm ? &(*rm) : nullptr,
-        proj ? &(*proj) : nullptr, sensors ? &(*sensors) : nullptr,
-        {conn->gid.str()});
-  } catch (...) {
-    return NO;
+  TVB_TRY
+  auto mosaic = tvb_gui::MosaicConfigData::from_json_spec(TVBFromNS(mosaicJSON));
+  auto conn = _dao->load_connectivity(TVBFromNS(connGid));
+  if (!conn) return NO;
+  std::optional<tvb_gui::SurfaceData> surf;
+  std::optional<tvb_gui::RegionMappingData> rm;
+  std::optional<tvb_gui::ProjectionMatrixData> proj;
+  std::optional<tvb_gui::SensorsData> sensors;
+  if (surfaceGid && surfaceGid.length > 0) surf = _dao->load_surface(TVBFromNS(surfaceGid));
+  if (regionMappingGid && regionMappingGid.length > 0) rm = _dao->load_region_mapping(TVBFromNS(regionMappingGid));
+  for (const auto &mon : mosaic.monitors) {
+    if (!proj && !mon.projection_gid.is_null()) proj = _dao->load_projection(mon.projection_gid.str());
+    if (!sensors && !mon.sensors_gid.is_null()) sensors = _dao->load_sensors(mon.sensors_gid.str());
   }
+
+  return _jobs->launch_single_simulation(
+      *_dao, projectId, mosaic, *conn,
+      surf ? &(*surf) : nullptr, rm ? &(*rm) : nullptr,
+      proj ? &(*proj) : nullptr, sensors ? &(*sensors) : nullptr,
+      {conn->gid.str()});
+  TVB_CATCH_RETURN(NO)
 }
 
 - (BOOL)launchParameterSweepInProject:(int64_t)projectId
@@ -870,49 +1020,47 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                              axesJSON:(NSString *)axesJSON
                            maxThreads:(int32_t)maxThreads
                        checkpointPath:(nullable NSString *)checkpointPath {
-  try {
-    auto mosaic = tvb_gui::MosaicConfigData::from_json_spec(TVBFromNS(mosaicJSON));
-    auto conn = _dao->load_connectivity(TVBFromNS(connGid));
-    if (!conn) return NO;
+  TVB_TRY
+  auto mosaic = tvb_gui::MosaicConfigData::from_json_spec(TVBFromNS(mosaicJSON));
+  auto conn = _dao->load_connectivity(TVBFromNS(connGid));
+  if (!conn) return NO;
 
-    const auto avail = mosaic.available_sweep_params();
-    const auto j = json::parse(TVBFromNS(axesJSON));
-    if (!j.is_array() || j.empty()) return NO;
+  const auto avail = mosaic.available_sweep_params();
+  const auto j = json::parse(TVBFromNS(axesJSON));
+  if (!j.is_array() || j.empty()) return NO;
 
-    tvb_gui::app::SweepJobSpec spec;
-    spec.mosaic = std::move(mosaic);
-    spec.conn = std::move(*conn);
-    spec.n_threads = std::max(0, static_cast<int>(maxThreads));
-    spec.checkpoint_path = TVBFromNS(checkpointPath);
-    spec.inputs = {spec.conn.gid.str()};
+  tvb_gui::app::SweepJobSpec spec;
+  spec.mosaic = std::move(mosaic);
+  spec.conn = std::move(*conn);
+  spec.n_threads = std::max(0, static_cast<int>(maxThreads));
+  spec.checkpoint_path = TVBFromNS(checkpointPath);
+  spec.inputs = {spec.conn.gid.str()};
 
-    for (const auto &axj : j) {
-      const std::string key = axj.value("key", "");
-      const double lo = axj.value("lo", 0.0);
-      const double hi = axj.value("hi", 1.0);
-      const int n_steps = std::clamp<int>(axj.value("steps", 4), 2, 32);
+  for (const auto &axj : j) {
+    const std::string key = axj.value("key", "");
+    const double lo = axj.value("lo", 0.0);
+    const double hi = axj.value("hi", 1.0);
+    const int n_steps = std::clamp<int>(axj.value("steps", 4), 2, 32);
 
-      const tvb_gui::SweepTargetInfo *found = nullptr;
-      for (const auto &t : avail) {
-        if (t.key == key) { found = &t; break; }
-      }
-      if (!found) continue;
-
-      tvb_gui::PseSweepAxis axis;
-      axis.name = key;
-      axis.values.reserve(static_cast<size_t>(n_steps));
-      for (int i = 0; i < n_steps; ++i) {
-        const double frac = (n_steps == 1) ? 0.0 : static_cast<double>(i) / static_cast<double>(n_steps - 1);
-        axis.values.push_back(lo + frac * (hi - lo));
-      }
-      spec.axes.push_back(std::move(axis));
-      spec.axis_targets.push_back(*found);
+    const tvb_gui::SweepTargetInfo *found = nullptr;
+    for (const auto &t : avail) {
+      if (t.key == key) { found = &t; break; }
     }
-    if (spec.axes.empty()) return NO;
-    return _jobs->launch_parameter_sweep(*_dao, projectId, std::move(spec));
-  } catch (...) {
-    return NO;
+    if (!found) continue;
+
+    tvb_gui::PseSweepAxis axis;
+    axis.name = key;
+    axis.values.reserve(static_cast<size_t>(n_steps));
+    for (int i = 0; i < n_steps; ++i) {
+      const double frac = (n_steps == 1) ? 0.0 : static_cast<double>(i) / static_cast<double>(n_steps - 1);
+      axis.values.push_back(lo + frac * (hi - lo));
+    }
+    spec.axes.push_back(std::move(axis));
+    spec.axis_targets.push_back(*found);
   }
+  if (spec.axes.empty()) return NO;
+  return _jobs->launch_parameter_sweep(*_dao, projectId, std::move(spec));
+  TVB_CATCH_RETURN(NO)
 }
 
 - (BOOL)launchMonteCarloBankInProject:(int64_t)projectId
@@ -920,76 +1068,74 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                       connectivityGid:(NSString *)connGid
                            configJSON:(NSString *)configJSON
                            maxThreads:(int32_t)maxThreads {
-  try {
-    auto mosaic = tvb_gui::MosaicConfigData::from_json_spec(TVBFromNS(mosaicJSON));
-    auto conn = _dao->load_connectivity(TVBFromNS(connGid));
-    if (!conn) return NO;
-    const auto avail = mosaic.available_sweep_params();
-    const auto cfg = json::parse(TVBFromNS(configJSON));
+  TVB_TRY
+  auto mosaic = tvb_gui::MosaicConfigData::from_json_spec(TVBFromNS(mosaicJSON));
+  auto conn = _dao->load_connectivity(TVBFromNS(connGid));
+  if (!conn) return NO;
+  const auto avail = mosaic.available_sweep_params();
+  const auto cfg = json::parse(TVBFromNS(configJSON));
 
-    tvb_gui::app::MonteCarloJobSpec spec;
-    spec.mosaic = std::move(mosaic);
-    spec.conn = std::move(*conn);
-    spec.n_sims = std::clamp<int64_t>(cfg.value("n_sims", 64), 16, 4096);
-    spec.burn_in_ms = std::max(0.0, cfg.value("burn_in_ms", 100.0));
-    spec.master_seed = cfg.value("seed", 42u);
-    spec.n_threads = std::max(0, static_cast<int>(maxThreads));
-    spec.inputs = {spec.conn.gid.str()};
+  tvb_gui::app::MonteCarloJobSpec spec;
+  spec.mosaic = std::move(mosaic);
+  spec.conn = std::move(*conn);
+  spec.n_sims = std::clamp<int64_t>(cfg.value("n_sims", 64), 16, 4096);
+  spec.burn_in_ms = std::max(0.0, cfg.value("burn_in_ms", 100.0));
+  spec.master_seed = cfg.value("seed", 42u);
+  spec.n_threads = std::max(0, static_cast<int>(maxThreads));
+  spec.inputs = {spec.conn.gid.str()};
 
-    if (cfg.contains("features") && cfg["features"].is_array()) {
-      for (const auto &f : cfg["features"]) spec.feature_names.push_back(f.get<std::string>());
-    }
-    if (spec.feature_names.empty()) {
-      spec.feature_names = {"mean", "std", "rms", "dominant_freq"};
-    }
-
-    if (cfg.contains("priors") && cfg["priors"].is_array()) {
-      for (const auto &pj : cfg["priors"]) {
-        const std::string key = pj.value("key", "");
-        const tvb_gui::SweepTargetInfo *found = nullptr;
-        for (const auto &t : avail) {
-          if (t.key == key) { found = &t; break; }
-        }
-        if (!found) continue;
-        const std::string kind = pj.value("kind", "uniform");
-        const double a = pj.value("lo", found->domain.lo);
-        const double b = pj.value("hi", found->domain.hi);
-
-        tvb::infer::PriorSpec1D sp;
-        if (kind == "normal") {
-          const double mu = 0.5 * (a + b);
-          const double sd = std::max(1e-4, 0.25 * std::fabs(b - a));
-          sp = tvb::infer::PriorSpec1D::normal(mu, sd, key);
-        } else if (kind == "truncated_normal") {
-          const double mu = 0.5 * (a + b);
-          const double sd = std::max(1e-4, 0.25 * std::fabs(b - a));
-          sp = tvb::infer::PriorSpec1D::truncated_normal(mu, sd, std::min(a, b), std::max(a, b), key);
-        } else {
-          sp = tvb::infer::PriorSpec1D::box_uniform(std::min(a, b), std::max(a, b), key);
-        }
-        spec.prior.dims.push_back(std::move(sp));
-
-        tvb::infer::McOverrideTarget tgt;
-        tgt.target = found->target;
-        tgt.target_idx = found->target_idx;
-        tgt.param_idx = found->param_idx;
-        tgt.node_idx = found->node_idx;
-        tgt.stim_idx = found->stim_idx;
-        spec.targets.push_back(tgt);
-        spec.param_names.push_back(key);
-      }
-    }
-    if (spec.prior.dims.empty()) return NO;
-
-    spec.feature_config_json = json({
-        {"feature_names", spec.feature_names},
-        {"burn_in_ms", spec.burn_in_ms},
-        {"spatial_reduction", "MeanStd"},
-    }).dump();
-    return _jobs->launch_monte_carlo_bank(*_dao, projectId, std::move(spec));
-  } catch (...) {
-    return NO;
+  if (cfg.contains("features") && cfg["features"].is_array()) {
+    for (const auto &f : cfg["features"]) spec.feature_names.push_back(f.get<std::string>());
   }
+  if (spec.feature_names.empty()) {
+    spec.feature_names = {"mean", "std", "rms", "dominant_freq"};
+  }
+
+  if (cfg.contains("priors") && cfg["priors"].is_array()) {
+    for (const auto &pj : cfg["priors"]) {
+      const std::string key = pj.value("key", "");
+      const tvb_gui::SweepTargetInfo *found = nullptr;
+      for (const auto &t : avail) {
+        if (t.key == key) { found = &t; break; }
+      }
+      if (!found) continue;
+      const std::string kind = pj.value("kind", "uniform");
+      const double a = pj.value("lo", found->domain.lo);
+      const double b = pj.value("hi", found->domain.hi);
+
+      tvb::infer::PriorSpec1D sp;
+      if (kind == "normal") {
+        const double mu = 0.5 * (a + b);
+        const double sd = std::max(1e-4, 0.25 * std::fabs(b - a));
+        sp = tvb::infer::PriorSpec1D::normal(mu, sd, key);
+      } else if (kind == "truncated_normal") {
+        const double mu = 0.5 * (a + b);
+        const double sd = std::max(1e-4, 0.25 * std::fabs(b - a));
+        sp = tvb::infer::PriorSpec1D::truncated_normal(mu, sd, std::min(a, b), std::max(a, b), key);
+      } else {
+        sp = tvb::infer::PriorSpec1D::box_uniform(std::min(a, b), std::max(a, b), key);
+      }
+      spec.prior.dims.push_back(std::move(sp));
+
+      tvb::infer::McOverrideTarget tgt;
+      tgt.target = found->target;
+      tgt.target_idx = found->target_idx;
+      tgt.param_idx = found->param_idx;
+      tgt.node_idx = found->node_idx;
+      tgt.stim_idx = found->stim_idx;
+      spec.targets.push_back(tgt);
+      spec.param_names.push_back(key);
+    }
+  }
+  if (spec.prior.dims.empty()) return NO;
+
+  spec.feature_config_json = TVBJsonDump(json({
+      {"feature_names", spec.feature_names},
+      {"burn_in_ms", spec.burn_in_ms},
+      {"spatial_reduction", "MeanStd"},
+  }));
+  return _jobs->launch_monte_carlo_bank(*_dao, projectId, std::move(spec));
+  TVB_CATCH_RETURN(NO)
 }
 
 - (BOOL)launchCdeTrainingInProject:(int64_t)projectId
@@ -997,6 +1143,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                      estimatorKind:(NSString *)estimatorKind
                             epochs:(int32_t)epochs
                          hiddenDim:(int32_t)hiddenDim {
+  TVB_TRY
   auto bank = _dao->load_simulation_bank(TVBFromNS(bankGid));
   if (!bank) return NO;
 
@@ -1024,6 +1171,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   spec.train_cfg.batch_size = std::min(64, std::max(8, static_cast<int>(spec.bank.n_valid / 2)));
   spec.inputs = {spec.bank.gid.str()};
   return _jobs->launch_cde_training(*_dao, projectId, std::move(spec));
+  TVB_CATCH_RETURN(NO)
 }
 
 - (BOOL)launchCalibrationInProject:(int64_t)projectId
@@ -1031,6 +1179,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                            bankGid:(NSString *)bankGid
                               nCal:(int32_t)nCal
                       nPostSamples:(int32_t)nPostSamples {
+  TVB_TRY
   auto post = _dao->load_posterior(TVBFromNS(posteriorGid));
   auto bank = _dao->load_simulation_bank(TVBFromNS(bankGid));
   if (!post || !bank) return NO;
@@ -1042,6 +1191,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   spec.n_post_samples = std::clamp<int64_t>(nPostSamples, 50, 2000);
   spec.inputs = {spec.posterior.gid.str(), spec.heldout_or_bank.gid.str()};
   return _jobs->launch_calibration(*_dao, projectId, std::move(spec));
+  TVB_CATCH_RETURN(NO)
 }
 
 - (BOOL)launchInferenceInProject:(int64_t)projectId
@@ -1049,6 +1199,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                  obsTimeseriesGid:(nullable NSString *)obsTimeseriesGid
                          bankGid:(nullable NSString *)bankGid
                         nSamples:(int32_t)nSamples {
+  TVB_TRY
   auto post = _dao->load_posterior(TVBFromNS(posteriorGid));
   if (!post || !post->ensure_hydrated()) return NO;
   const int expected_f = post->runtime_posterior->feature_dim();
@@ -1074,38 +1225,41 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
           burn_in_ms = fcfg.value("burn_in_ms", 0.0);
         }
         const int64_t T = ts->shape[0];
-        const int64_t V = std::max<int64_t>(1, ts->shape[1]);
-        const int64_t S = std::max<int64_t>(1, ts->shape[2]);
-        const int64_t M = std::max<int64_t>(1, ts->shape[3]);
-        const int64_t t0 = std::min<int64_t>(T - 1, static_cast<int64_t>(burn_in_ms / std::max(1e-6, ts->sample_period)));
-        const int64_t t_len = std::max<int64_t>(1, T - t0);
-        std::vector<double> series(static_cast<size_t>(S * t_len), 0.0);
-        for (int64_t s = 0; s < S; ++s) {
-          for (int64_t t = 0; t < t_len; ++t) {
-            const size_t idx = static_cast<size_t>(((t0 + t) * V * S + s) * M);
-            series[static_cast<size_t>(s * t_len + t)] = (idx < ts->data.size()) ? static_cast<double>(ts->data[idx]) : 0.0;
+        if (T >= 1) {
+          const int64_t V = std::max<int64_t>(1, ts->shape[1]);
+          const int64_t S = std::max<int64_t>(1, ts->shape[2]);
+          const int64_t M = std::max<int64_t>(1, ts->shape[3]);
+          const int64_t raw_t0 = static_cast<int64_t>(burn_in_ms / std::max(1e-6, ts->sample_period));
+          const int64_t t0 = std::clamp<int64_t>(raw_t0, 0, T - 1);
+          const int64_t t_len = std::max<int64_t>(1, T - t0);
+          std::vector<double> series(static_cast<size_t>(S * t_len), 0.0);
+          for (int64_t s = 0; s < S; ++s) {
+            for (int64_t t = 0; t < t_len; ++t) {
+              const size_t idx = static_cast<size_t>(((t0 + t) * V * S + s) * M);
+              series[static_cast<size_t>(s * t_len + t)] = (idx < ts->data.size()) ? static_cast<double>(ts->data[idx]) : 0.0;
+            }
           }
-        }
-        tvb::FeatureParams fparams;
-        fparams.fs = 1000.0 / std::max(1e-6, ts->sample_period);
-        auto feats = tvb::compute_batch_features(
-            series.data(), static_cast<int>(S), static_cast<int>(t_len), feat_names, fparams);
-        std::vector<double> reduced;
-        for (const auto &fo : feats) {
-          double sum = 0.0, sq = 0.0;
-          int cnt = 0;
-          for (double v : fo.data) {
-            if (std::isfinite(v)) { sum += v; sq += v * v; ++cnt; }
+          tvb::FeatureParams fparams;
+          fparams.fs = 1000.0 / std::max(1e-6, ts->sample_period);
+          auto feats = tvb::compute_batch_features(
+              series.data(), static_cast<int>(S), static_cast<int>(t_len), feat_names, fparams);
+          std::vector<double> reduced;
+          for (const auto &fo : feats) {
+            double sum = 0.0, sq = 0.0;
+            int cnt = 0;
+            for (double v : fo.data) {
+              if (std::isfinite(v)) { sum += v; sq += v * v; ++cnt; }
+            }
+            const double mean = (cnt > 0) ? (sum / cnt) : 0.0;
+            const double var = (cnt > 0) ? std::max(0.0, sq / cnt - mean * mean) : 0.0;
+            reduced.push_back(mean);
+            reduced.push_back(std::sqrt(var));
           }
-          const double mean = (cnt > 0) ? (sum / cnt) : 0.0;
-          const double var = (cnt > 0) ? std::max(0.0, sq / cnt - mean * mean) : 0.0;
-          reduced.push_back(mean);
-          reduced.push_back(std::sqrt(var));
-        }
-        if (static_cast<int>(reduced.size()) == expected_f) {
-          spec.x_obs = std::move(reduced);
-          spec.inputs.push_back(ts->gid.str());
-          have_obs = true;
+          if (static_cast<int>(reduced.size()) == expected_f) {
+            spec.x_obs = std::move(reduced);
+            spec.inputs.push_back(ts->gid.str());
+            have_obs = true;
+          }
         }
       } catch (...) {
       }
@@ -1127,6 +1281,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   }
   if (!have_obs) return NO;
   return _jobs->launch_inference(*_dao, projectId, std::move(spec));
+  TVB_CATCH_RETURN(NO)
 }
 
 - (BOOL)launchAnalyzerInProject:(int64_t)projectId
@@ -1135,6 +1290,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                   windowSamples:(int32_t)windowSamples
                     stepSamples:(int32_t)stepSamples
                          maxLag:(int32_t)maxLag {
+  TVB_TRY
   const std::string gid = TVBFromNS(sourceGid);
   const char *names[9] = {
       "Pearson FC", "FCD Dynamics", "Cross-Correlation", "Fourier PSD",
@@ -1152,45 +1308,55 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
         ev.kind = tvb_gui::app::JobKind::Analyzer;
         ev.project_id = projectId;
         ev.title = "Analyzer";
-        if (cancel.load()) { ev.cancelled = true; return ev; }
+        try {
+          if (cancel.load()) { ev.cancelled = true; return ev; }
 
-        tvb_gui::MatrixAnalysisData mat;
-        if (kind == 7) {
-          auto conn = daoPtr->load_connectivity(gid);
-          if (!conn) { ev.message = "Connectivity not found."; return ev; }
-          mat = tvb_gui::analyzers::compute_graph_metrics(*conn);
-        } else {
-          auto ts = daoPtr->load_timeseries(gid);
-          if (!ts) { ev.message = "TimeSeries not found."; return ev; }
-          switch (kind) {
-            case 0: mat = tvb_gui::analyzers::compute_pearson_fc(*ts); break;
-            case 1: mat = tvb_gui::analyzers::compute_fcd(*ts, std::max(4, windowSamples), std::max(1, stepSamples)); break;
-            case 2: mat = tvb_gui::analyzers::compute_cross_correlation(*ts, std::max(2, maxLag)); break;
-            case 3: mat = tvb_gui::analyzers::compute_fourier_spectrum(*ts); break;
-            case 4: mat = tvb_gui::analyzers::compute_coherence_spectrum(*ts); break;
-            case 5: mat = tvb_gui::analyzers::compute_wavelet_scalogram(*ts); break;
-            case 6: mat = tvb_gui::analyzers::compute_pca(*ts); break;
-            default: mat = tvb_gui::analyzers::compute_mse(*ts); break;
+          tvb_gui::MatrixAnalysisData mat;
+          if (kind == 7) {
+            auto conn = daoPtr->load_connectivity(gid);
+            if (!conn) { ev.message = "Connectivity not found."; return ev; }
+            mat = tvb_gui::analyzers::compute_graph_metrics(*conn);
+          } else {
+            auto ts = daoPtr->load_timeseries(gid);
+            if (!ts) { ev.message = "TimeSeries not found."; return ev; }
+            switch (kind) {
+              case 0: mat = tvb_gui::analyzers::compute_pearson_fc(*ts); break;
+              case 1: mat = tvb_gui::analyzers::compute_fcd(*ts, std::max(4, windowSamples), std::max(1, stepSamples)); break;
+              case 2: mat = tvb_gui::analyzers::compute_cross_correlation(*ts, std::max(2, maxLag)); break;
+              case 3: mat = tvb_gui::analyzers::compute_fourier_spectrum(*ts); break;
+              case 4: mat = tvb_gui::analyzers::compute_coherence_spectrum(*ts); break;
+              case 5: mat = tvb_gui::analyzers::compute_wavelet_scalogram(*ts); break;
+              case 6: mat = tvb_gui::analyzers::compute_pca(*ts); break;
+              default: mat = tvb_gui::analyzers::compute_mse(*ts); break;
+            }
           }
-        }
-        const int64_t op_id = daoPtr->register_operation(projectId, mat.analysis_kind, "4-FINISHED", {gid});
-        std::string err;
-        if (daoPtr->store_matrix_analysis(projectId, mat, op_id, {gid}, &err)) {
-          ev.success = true;
-          ev.created_gids.push_back(mat.gid.str());
-          ev.created_types.push_back(mat.type_name());
-          ev.message = "Saved " + mat.title;
-        } else {
-          ev.message = err.empty() ? "Failed saving analysis." : err;
+          const int64_t op_id = daoPtr->register_operation(projectId, mat.analysis_kind, "4-FINISHED", {gid});
+          std::string err;
+          if (daoPtr->store_matrix_analysis(projectId, mat, op_id, {gid}, &err)) {
+            ev.success = true;
+            ev.created_gids.push_back(mat.gid.str());
+            ev.created_types.push_back(mat.type_name());
+            ev.message = "Saved " + mat.title;
+          } else {
+            ev.message = err.empty() ? "Failed saving analysis." : err;
+          }
+        } catch (const std::exception &ex) {
+          ev.success = false;
+          ev.message = std::string("Analyzer error: ") + ex.what();
+        } catch (...) {
+          ev.success = false;
+          ev.message = "Analyzer failed with an unexpected error.";
         }
         return ev;
       },
       1.0, title, projectId);
+  TVB_CATCH_RETURN(NO)
 }
 
 // MARK: - Queue Control & Telemetry
 
 - (TVBQueueSnapshot *)queueSnapshot {
+  TVB_TRY
   const auto snap = _jobs->queue_snapshot();
   TVBQueueSnapshot *out = [TVBQueueSnapshot new];
   out.hasActive = snap.has_active;
@@ -1232,9 +1398,11 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   }
   out.recentHistory = hArr;
   return out;
+  TVB_CATCH_RETURN(TVBEmptyQueueSnapshot())
 }
 
 - (NSArray<TVBJobCompletionItem *> *)pollCompletedEvents {
+  TVB_TRY
   auto evs = _jobs->poll_completed();
   NSMutableArray<TVBJobCompletionItem *> *out = [NSMutableArray arrayWithCapacity:evs.size()];
   for (const auto &e : evs) {
@@ -1254,9 +1422,11 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     [out addObject:it];
   }
   return out;
+  TVB_CATCH_RETURN(@[])
 }
 
 - (NSArray<TVBQueueNoticeItem *> *)pollNotices {
+  TVB_TRY
   auto ns = _jobs->poll_notices();
   NSMutableArray<TVBQueueNoticeItem *> *out = [NSMutableArray arrayWithCapacity:ns.size()];
   for (const auto &n : ns) {
@@ -1268,16 +1438,19 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     [out addObject:it];
   }
   return out;
+  TVB_CATCH_RETURN(@[])
 }
 
-- (void)cancelActiveJob { _jobs->request_cancel(); }
-- (BOOL)cancelQueuedJob:(uint64_t)jobId { return _jobs->cancel_queued_job(jobId); }
-- (BOOL)moveQueuedJob:(uint64_t)jobId delta:(int32_t)delta { return _jobs->move_queued_job(jobId, delta); }
-- (NSUInteger)clearQueuedJobs { return static_cast<NSUInteger>(_jobs->clear_queued()); }
-- (void)cancelAllJobs { _jobs->cancel_all(); }
-- (void)clearJobHistory { _jobs->clear_history(); }
+- (void)cancelActiveJob { TVB_TRY _jobs->request_cancel(); TVB_CATCH_VOID }
+- (BOOL)cancelQueuedJob:(uint64_t)jobId { TVB_TRY return _jobs->cancel_queued_job(jobId); TVB_CATCH_RETURN(NO) }
+- (BOOL)moveQueuedJob:(uint64_t)jobId delta:(int32_t)delta { TVB_TRY return _jobs->move_queued_job(jobId, delta); TVB_CATCH_RETURN(NO) }
+- (NSUInteger)clearQueuedJobs { TVB_TRY return static_cast<NSUInteger>(_jobs->clear_queued()); TVB_CATCH_RETURN(0) }
+- (void)cancelAllJobs { TVB_TRY _jobs->cancel_all(); TVB_CATCH_VOID }
+- (void)clearJobHistory { TVB_TRY _jobs->clear_history(); TVB_CATCH_VOID }
 
 - (TVBResourceSnapshot *)resourceSnapshotForProject:(int64_t)projectId {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   uint64_t projBytes = 0;
   for (const auto &s : _dao->list_project_summaries()) {
     if (s.project.id == projectId) { projBytes = static_cast<uint64_t>(std::max<int64_t>(0, s.disk_bytes)); break; }
@@ -1305,6 +1478,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   out.totalTvbDiskBytes = s.total_tvb_disk_bytes;
   out.volumeFreeBytes = s.volume_free_bytes;
   return out;
+  TVB_CATCH_RETURN([TVBResourceSnapshot new])
 }
 
 // MARK: - 3D Metal Brain Mesh & Picking
@@ -1324,6 +1498,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                                             timeIndex:(int32_t)timeIndex
                                         stateVarIndex:(int32_t)stateVarIndex
                                        selectedRegion:(int32_t)selectedRegion {
+  TVB_TRY
   std::lock_guard<std::mutex> lk(_meshMutex);
 
   auto loadOrClear = [&](const std::string &gid, auto &slot, auto loader) {
@@ -1394,11 +1569,13 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   }
   payload.regionLabels = labels;
   return payload;
+  TVB_CATCH_RETURN(TVBEmptyBrainMeshPayload())
 }
 
 - (nullable NSData *)updateBrainMeshColorsAtTimeIndex:(int32_t)timeIndex
                                         stateVarIndex:(int32_t)stateVarIndex
                                        selectedRegion:(int32_t)selectedRegion {
+  TVB_TRY
   std::lock_guard<std::mutex> lk(_meshMutex);
   tvb_gui::viz::BrainMeshScene scene;
   scene.surface = _cachedSurface ? &(*_cachedSurface) : nullptr;
@@ -1418,16 +1595,19 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   }
   return [NSData dataWithBytes:_cachedMeshOut.tri_vertices.data()
                         length:_cachedMeshOut.tri_vertices.size() * sizeof(float)];
+  TVB_CATCH_RETURN(nil)
 }
 
 - (NSInteger)pickBrainRegionWithRayOriginX:(float)ox y:(float)oy z:(float)oz
                                       dirX:(float)dx dirY:(float)dy dirZ:(float)dz {
+  TVB_TRY
   std::lock_guard<std::mutex> lk(_meshMutex);
   tvb_gui::viz::BrainMeshScene scene;
   scene.surface = _cachedSurface ? &(*_cachedSurface) : nullptr;
   scene.region_mapping = _cachedRm ? &(*_cachedRm) : nullptr;
   scene.connectivity = _cachedConn ? &(*_cachedConn) : nullptr;
   return tvb_gui::viz::pick_brain_region_from_ray(scene, _cachedMeshOpt, {ox, oy, oz}, {dx, dy, dz});
+  TVB_CATCH_RETURN(-1)
 }
 
 // MARK: - 2D Visualization Loaders
@@ -1436,6 +1616,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                                                  maxTimePoints:(int32_t)maxTimePoints
                                                    maxChannels:(int32_t)maxChannels
                                                  stateVarIndex:(int32_t)stateVarIndex {
+  TVB_TRY
   auto ts = _dao->load_timeseries(TVBFromNS(gid));
   if (!ts || ts->data.empty()) return nil;
 
@@ -1484,9 +1665,11 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   out.channelLabels = labels;
   out.values = vals;
   return out;
+  TVB_CATCH_RETURN(nil)
 }
 
 - (nullable TVBMatrixPayload *)loadConnectivityMatrixForGid:(NSString *)gid tractLengths:(BOOL)tractLengths {
+  TVB_TRY
   auto c = _dao->load_connectivity(TVBFromNS(gid));
   if (!c || c->number_of_regions <= 0) return nil;
   const int N = static_cast<int>(c->number_of_regions);
@@ -1520,9 +1703,11 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   out.minVal = mn;
   out.maxVal = std::max(mn + 1e-6, mx);
   return out;
+  TVB_CATCH_RETURN(nil)
 }
 
 - (nullable TVBMatrixPayload *)loadMatrixAnalysisForGid:(NSString *)gid {
+  TVB_TRY
   auto m = _dao->load_matrix_analysis(TVBFromNS(gid));
   if (!m || m->array_data.empty()) return nil;
 
@@ -1533,11 +1718,14 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     cols = static_cast<int>(m->shape[1]);
   } else if (m->shape.size() >= 3) {
     // Take center slice (e.g. lag 0 or mid frequency/channel) for 2D heatmap display.
-    const int d0 = static_cast<int>(m->shape[0]);
+    const size_t d0 = m->shape[0] > 0 ? static_cast<size_t>(m->shape[0]) : 0;
     rows = static_cast<int>(m->shape[1]);
     cols = static_cast<int>(m->shape[2]);
-    sliceOffset = static_cast<size_t>((d0 / 2) * rows * cols);
+    if (rows > 0 && cols > 0) {
+      sliceOffset = (d0 / 2) * static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    }
   }
+  if (rows <= 0 || cols <= 0) return nil;
   const size_t availCount = (m->array_data.size() > sliceOffset) ? (m->array_data.size() - sliceOffset) : 0;
 
   // Stride-downsample huge 2D display matrices (e.g. legacy large FCDs) so iOS never OOMs boxing millions of NSNumbers.
@@ -1577,6 +1765,10 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
       }
     }
   }
+  if (availCount == 0 || mn > mx) {
+    mn = 0.0;
+    mx = 0.0;
+  }
   rows = outRows;
   cols = outCols;
   NSMutableArray<NSString *> *labels = [NSMutableArray arrayWithCapacity:m->labels.size()];
@@ -1599,9 +1791,11 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   out.minVal = mn;
   out.maxVal = std::max(mn + 1e-6, mx);
   return out;
+  TVB_CATCH_RETURN(nil)
 }
 
 - (nullable TVBPsePayload *)loadPseSweepForGid:(NSString *)gid {
+  TVB_TRY
   auto p = _dao->load_pse_group(TVBFromNS(gid));
   if (!p) return nil;
   TVBPsePayload *out = [TVBPsePayload new];
@@ -1631,11 +1825,13 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   for (uint8_t b : p->valid_mask) [mask addObject:@(b != 0)];
   out.validMask = mask;
   return out;
+  TVB_CATCH_RETURN(nil)
 }
 
 - (nullable TVBVolumeSlicePayload *)loadVolumeSliceForGid:(NSString *)gid
                                                      axis:(int32_t)axis
                                                sliceIndex:(int32_t)sliceIndex {
+  TVB_TRY
   auto vol = _dao->load_volume(TVBFromNS(gid));
   if (!vol || vol->voxels.empty() || vol->dim_x <= 0 || vol->dim_y <= 0 || vol->dim_z <= 0) return nil;
 
@@ -1647,12 +1843,18 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     mn = std::min(mn, v);
     mx = std::max(mx, v);
   }
+  if (mn > mx) {
+    mn = 0.0f;
+    mx = 0.0f;
+  }
   const float inv = 1.0f / std::max(1e-6f, mx - mn);
 
   auto sample = [&](int64_t x, int64_t y, int64_t z) -> uint8_t {
     const size_t idx = static_cast<size_t>((z * Y + y) * X + x);
     if (idx >= vol->voxels.size()) return 0;
-    const float t = std::clamp((vol->voxels[idx] - mn) * inv, 0.0f, 1.0f);
+    const float v = vol->voxels[idx];
+    if (!std::isfinite(v)) return 0;
+    const float t = std::clamp((v - mn) * inv, 0.0f, 1.0f);
     return static_cast<uint8_t>(t * 255.0f);
   };
 
@@ -1694,9 +1896,11 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   out.sliceHeight = h;
   out.grayscaleBytes = [NSData dataWithBytes:bytes.data() length:bytes.size()];
   return out;
+  TVB_CATCH_RETURN(nil)
 }
 
 - (nullable TVBPosteriorResultPayload *)loadPosteriorResultForGid:(NSString *)gid {
+  TVB_TRY
   auto r = _dao->load_posterior_result(TVBFromNS(gid));
   if (!r) return nil;
   auto vecToNS = [](const std::vector<double> &v) {
@@ -1728,9 +1932,11 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   }
   out.samples = samps;
   return out;
+  TVB_CATCH_RETURN(nil)
 }
 
 - (nullable TVBCalibrationPayload *)loadCalibrationReportForGid:(NSString *)gid {
+  TVB_TRY
   auto c = _dao->load_calibration(TVBFromNS(gid));
   if (!c) return nil;
   auto vecToNS = [](const std::vector<double> &v) {
@@ -1753,11 +1959,14 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   for (int64_t rk : c->sbc_ranks) [ranks addObject:@(rk)];
   out.sbcRanks = ranks;
   return out;
+  TVB_CATCH_RETURN(nil)
 }
 
 // MARK: - Composable Workbench Core Passthrough (tvb::workbench)
 
 - (void)bindWorkbenchProjectId:(int64_t)projectId {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   _activeProjectId = projectId;
   if (_workbench) {
     _workbench->bind_project(_dao.get(), projectId, _jobs.get());
@@ -1765,59 +1974,78 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   if (_session) {
     _session->bind(_workbench.get(), _dao.get(), projectId, _jobs.get());
   }
+  TVB_CATCH_VOID
 }
 
 - (NSString *)workbenchToolsJSON {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   return _workbench ? TVBToNS(_workbench->list_tools_json("")) : @"[]";
+  TVB_CATCH_RETURN(@"[]")
 }
 
 - (NSString *)workbenchWorkflowsJSON {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   return _workbench ? TVBToNS(_workbench->list_workflows_json("")) : @"[]";
+  TVB_CATCH_RETURN(@"[]")
 }
 
 - (NSString *)listWorkbenchToolsJSON:(nullable NSString *)category {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   const std::string cat = category ? TVBFromNS(category) : std::string();
   return _workbench ? TVBToNS(_workbench->list_tools_json(cat)) : @"[]";
+  TVB_CATCH_RETURN(@"[]")
 }
 
 - (NSString *)listWorkbenchWorkflowsJSON:(nullable NSString *)category {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   const std::string cat = category ? TVBFromNS(category) : std::string();
   return _workbench ? TVBToNS(_workbench->list_workflows_json(cat)) : @"[]";
+  TVB_CATCH_RETURN(@"[]")
 }
 
 - (NSString *)invokeWorkbenchTool:(NSString *)toolId paramsJSON:(NSString *)paramsJSON {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   return _workbench ? TVBToNS(_workbench->invoke_tool_json(TVBFromNS(toolId), TVBFromNS(paramsJSON))) : @"{}";
+  TVB_CATCH_RETURN(@"{}")
 }
 
 - (NSString *)runWorkbenchWorkflow:(NSString *)workflowId overridesJSON:(NSString *)overridesJSON {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   return _workbench ? TVBToNS(_workbench->run_workflow_json(TVBFromNS(workflowId), TVBFromNS(overridesJSON))) : @"{}";
+  TVB_CATCH_RETURN(@"{}")
 }
 
 - (BOOL)enqueueWorkbenchTool:(NSString *)toolId paramsJSON:(NSString *)paramsJSON {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_workbench) return NO;
-  try {
-    const std::string s = TVBFromNS(paramsJSON);
-    nlohmann::json p = s.empty() ? nlohmann::json::object() : nlohmann::json::parse(s);
-    return _workbench->enqueue_tool(TVBFromNS(toolId), p) ? YES : NO;
-  } catch (...) {
-    return NO;
-  }
+  const std::string s = TVBFromNS(paramsJSON);
+  nlohmann::json p = s.empty() ? nlohmann::json::object() : nlohmann::json::parse(s);
+  return _workbench->enqueue_tool(TVBFromNS(toolId), p) ? YES : NO;
+  TVB_CATCH_RETURN(NO)
 }
 
 - (BOOL)enqueueWorkbenchWorkflow:(NSString *)workflowId overridesJSON:(NSString *)overridesJSON {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_workbench) return NO;
-  try {
-    const std::string s = TVBFromNS(overridesJSON);
-    nlohmann::json p = s.empty() ? nlohmann::json::object() : nlohmann::json::parse(s);
-    return _workbench->enqueue_workflow(TVBFromNS(workflowId), p) ? YES : NO;
-  } catch (...) {
-    return NO;
-  }
+  const std::string s = TVBFromNS(overridesJSON);
+  nlohmann::json p = s.empty() ? nlohmann::json::object() : nlohmann::json::parse(s);
+  return _workbench->enqueue_workflow(TVBFromNS(workflowId), p) ? YES : NO;
+  TVB_CATCH_RETURN(NO)
 }
 
 // MARK: - Reactive SessionDAG Engine (tvb::workbench::SessionDAG)
 
 - (NSString *)sessionSnapshotJSON {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return @"{}";
   nlohmann::json j = _session->to_json();
   nlohmann::json activeIds = nlohmann::json::array();
@@ -1827,18 +2055,24 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   j["active_branch_cell_ids"] = std::move(activeIds);
   j["stale_count"] = _session->stale_count();
   j["running_or_queued_count"] = _session->running_or_queued_count();
-  return TVBToNS(j.dump());
+  return TVBToNS(TVBJsonDump(j));
+  TVB_CATCH_RETURN(@"{}")
 }
 
 - (NSString *)sessionNewWithTitle:(NSString *)title {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return @"{}";
   const std::string t = TVBFromNS(title);
   _session->new_session(t.empty() ? "Untitled Session" : t);
   _session->save_to_dao(nullptr);
   return [self sessionSnapshotJSON];
+  TVB_CATCH_RETURN(@"{}")
 }
 
 - (NSString *)sessionLoadLatest {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return @"{}";
   std::string err;
   if (!_session->load_latest_from_dao(&err)) {
@@ -1846,16 +2080,22 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     _session->save_to_dao(nullptr);
   }
   return [self sessionSnapshotJSON];
+  TVB_CATCH_RETURN(@"{}")
 }
 
 - (NSString *)sessionLoadById:(NSString *)idOrPrefix {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return @"{}";
   std::string err;
   _session->load_from_dao(TVBFromNS(idOrPrefix), &err);
   return [self sessionSnapshotJSON];
+  TVB_CATCH_RETURN(@"{}")
 }
 
 - (NSString *)sessionListJSON {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_dao) return @"[]";
   const auto recs = _dao->list_sessions(_activeProjectId);
   nlohmann::json arr = nlohmann::json::array();
@@ -1868,13 +2108,16 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
         {"updated_at", r.updated_at},
     });
   }
-  return TVBToNS(arr.dump());
+  return TVBToNS(TVBJsonDump(arr));
+  TVB_CATCH_RETURN(@"[]")
 }
 
 - (NSString *)sessionAddCell:(NSString *)toolId
                   paramsJSON:(NSString *)paramsJSON
                  afterCellId:(NSString *)afterCellId
                      autoRun:(BOOL)autoRun {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return @"";
   nlohmann::json overrides = nlohmann::json::object();
   const std::string pstr = TVBFromNS(paramsJSON);
@@ -1887,49 +2130,37 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   }
   const std::string cid = _session->add_cell(
       TVBFromNS(toolId), overrides, TVBFromNS(afterCellId), autoRun ? true : false);
-  if (autoRun && !cid.empty()) {
-    if (const auto *cell = _session->find_cell(cid)) {
-      if (cell->state == tvb::workbench::CellState::Pending) {
-        _session->run_cell(cid, /*cascade_downstream=*/false, /*force_sync=*/false);
-      }
-    }
-  }
   return TVBToNS(cid);
+  TVB_CATCH_RETURN(@"")
 }
 
 - (NSArray<NSString *> *)sessionAddWorkflow:(NSString *)workflowId
                                 afterCellId:(NSString *)afterCellId
                                     autoRun:(BOOL)autoRun {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return @[];
   const auto ids = _session->add_workflow(
       TVBFromNS(workflowId), TVBFromNS(afterCellId), autoRun ? true : false);
-  if (autoRun && !ids.empty()) {
-    bool anyPending = false;
-    for (const auto &cid : ids) {
-      if (const auto *c = _session->find_cell(cid)) {
-        if (c->state == tvb::workbench::CellState::Pending) {
-          anyPending = true;
-          break;
-        }
-      }
-    }
-    if (anyPending) {
-      _session->run_stale_cells(/*force_sync=*/false);
-    }
-  }
   NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:ids.size()];
   for (const auto &cid : ids) [out addObject:TVBToNS(cid)];
   return out;
+  TVB_CATCH_RETURN(@[])
 }
 
 - (BOOL)sessionRemoveCell:(NSString *)cellId {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return NO;
   return _session->remove_cell(TVBFromNS(cellId)) ? YES : NO;
+  TVB_CATCH_RETURN(NO)
 }
 
 - (void)sessionSetCellParam:(NSString *)cellId
                   paramName:(NSString *)paramName
                   valueJSON:(NSString *)valueJSON {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return;
   const std::string vstr = TVBFromNS(valueJSON);
   nlohmann::json val;
@@ -1939,66 +2170,112 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     val = vstr;
   }
   _session->set_cell_param(TVBFromNS(cellId), TVBFromNS(paramName), val);
+  TVB_CATCH_VOID
+}
+
+- (BOOL)sessionSetCellParams:(NSString *)cellId
+                  paramsJSON:(NSString *)paramsJSON {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
+  if (!_session || cellId.length == 0) return NO;
+  const std::string cid = TVBFromNS(cellId);
+  if (!_session->find_cell(cid)) return NO;
+  const std::string pstr = TVBFromNS(paramsJSON);
+  if (pstr.empty()) return NO;
+  nlohmann::json patch = nlohmann::json::parse(pstr);
+  if (!patch.is_object()) return NO;
+  _session->set_cell_params(cid, patch);
+  return YES;
+  TVB_CATCH_RETURN(NO)
 }
 
 - (void)sessionSetCellBinding:(NSString *)cellId
                      portName:(NSString *)portName
                        target:(NSString *)target {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return;
   _session->set_cell_binding(TVBFromNS(cellId), TVBFromNS(portName), TVBFromNS(target));
+  TVB_CATCH_VOID
 }
 
 - (NSArray<NSString *> *)sessionCompatibleSourcesForCell:(NSString *)cellId
                                                 portName:(NSString *)portName {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return @[];
   const auto srcs = _session->compatible_sources_for_port(TVBFromNS(cellId), TVBFromNS(portName));
   NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:srcs.size()];
   for (const auto &s : srcs) [out addObject:TVBToNS(s)];
   return out;
+  TVB_CATCH_RETURN(@[])
 }
 
 - (BOOL)sessionRunCell:(NSString *)cellId cascade:(BOOL)cascade {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return NO;
   return _session->run_cell(TVBFromNS(cellId), cascade ? true : false, /*force_sync=*/false) ? YES : NO;
+  TVB_CATCH_RETURN(NO)
 }
 
 - (NSInteger)sessionRunStaleCells {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return 0;
   return static_cast<NSInteger>(_session->run_stale_cells(/*force_sync=*/false));
+  TVB_CATCH_RETURN(0)
 }
 
 - (BOOL)sessionRunAllBlocking {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return NO;
   return _session->run_all_blocking() ? YES : NO;
+  TVB_CATCH_RETURN(NO)
 }
 
 - (BOOL)sessionPollAsyncCompletions {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return NO;
   return _session->poll_async_completions() ? YES : NO;
+  TVB_CATCH_RETURN(NO)
 }
 
 - (NSString *)sessionForkBranchAfterCell:(NSString *)afterCellId name:(NSString *)name {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return @"";
   return TVBToNS(_session->fork_branch(TVBFromNS(afterCellId), TVBFromNS(name)));
+  TVB_CATCH_RETURN(@"")
 }
 
 - (BOOL)sessionSwitchBranch:(NSString *)branchId {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return NO;
   return _session->switch_branch(TVBFromNS(branchId)) ? YES : NO;
+  TVB_CATCH_RETURN(NO)
 }
 
 - (void)sessionSetAutoRerunThresholdMs:(double)thresholdMs
                                enabled:(BOOL)enabled
                         alwaysRerunAll:(BOOL)alwaysRerunAll {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return;
   auto &pol = _session->policy_mut();
   pol.threshold_ms = thresholdMs;
   pol.enabled = enabled ? true : false;
   pol.always_rerun_all = alwaysRerunAll ? true : false;
   _session->save_to_dao(nullptr);
+  TVB_CATCH_VOID
 }
 
 - (NSString *)sessionSuggestNextJSON:(NSString *)anchorCellId query:(NSString *)query {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return @"[]";
   const auto items = _session->suggest_next(TVBFromNS(anchorCellId), TVBFromNS(query));
   nlohmann::json arr = nlohmann::json::array();
@@ -2014,12 +2291,329 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
         {"matched_input_hint", it.matched_input_hint},
     });
   }
-  return TVBToNS(arr.dump());
+  return TVBToNS(TVBJsonDump(arr));
+  TVB_CATCH_RETURN(@"[]")
 }
 
 - (BOOL)sessionSave {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return NO;
   return _session->save_to_dao(nullptr) ? YES : NO;
+  TVB_CATCH_RETURN(NO)
+}
+
+// MARK: - Granular Workbench Helpers
+
+- (void)setSessionTitle:(NSString *)title {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
+  if (!_session) return;
+  const std::string t = TVBFromNS(title);
+  if (t.empty()) return;
+  _session->set_title(t);
+  _session->save_to_dao(nullptr);
+  TVB_CATCH_VOID
+}
+
+- (BOOL)renameBranch:(NSString *)branchId name:(NSString *)newName {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
+  if (!_session) return NO;
+  const std::string bid = TVBFromNS(branchId);
+  const std::string nm = TVBFromNS(newName);
+  if (bid.empty() || nm.empty()) return NO;
+  const bool ok = _session->rename_branch(bid, nm);
+  if (ok) _session->save_to_dao(nullptr);
+  return ok ? YES : NO;
+  TVB_CATCH_RETURN(NO)
+}
+
+- (NSString *)connectivityRegionsJsonForCell:(NSString *)cellId {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
+  if (!_session || !_dao) return @"[]";
+  const auto *cell = _session->find_cell(TVBFromNS(cellId));
+  if (!cell) return @"[]";
+
+  auto resolveBindingGid = [&](const std::string &port, const std::string &filter) -> std::string {
+    auto it = cell->input_bindings.find(port);
+    if (it == cell->input_bindings.end() || it->second.empty()) return {};
+    const std::string &tgt = it->second;
+    if (tgt.rfind("gid:", 0) == 0) return tgt.substr(4);
+    if (tgt.rfind("cell:", 0) == 0) {
+      if (const auto *src = _session->find_cell(tgt.substr(5))) {
+        for (size_t i = 0; i < src->output_gids.size(); ++i) {
+          const std::string ty = (i < src->output_types.size()) ? src->output_types[i] : "";
+          if (tvb::workbench::datatype_matches_filter(ty, filter)) return src->output_gids[i];
+        }
+        if (!src->output_gids.empty()) return src->output_gids.front();
+      }
+    }
+    return {};
+  };
+
+  std::string conn_gid = resolveBindingGid("conn_gid", "Connectivity");
+  std::string base_mos_gid = resolveBindingGid("mosaic_gid", "MosaicNetwork");
+
+  std::optional<tvb_gui::MosaicConfigData> base_mos;
+  if (!base_mos_gid.empty()) base_mos = _dao->load_mosaic(base_mos_gid);
+  if (conn_gid.empty() && base_mos && !base_mos->connectivity_gid.is_null()) {
+    conn_gid = base_mos->connectivity_gid.str();
+  }
+  if (conn_gid.empty()) {
+    const auto recs = _dao->list_datatypes(_activeProjectId, "");
+    for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
+      if (tvb::workbench::datatype_matches_filter(it->type, "Connectivity")) {
+        conn_gid = it->gid;
+        break;
+      }
+    }
+  }
+  auto conn_opt = conn_gid.empty() ? std::nullopt : _dao->load_connectivity(conn_gid);
+  if (!conn_opt || conn_opt->number_of_regions <= 0) return @"[]";
+
+  // Own output mosaic (if clean) so current selection matches exact assigned nodes
+  std::optional<tvb_gui::MosaicConfigData> own_mos;
+  if (!cell->output_gids.empty()) own_mos = _dao->load_mosaic(cell->output_gids.front());
+
+  std::string req_name;
+  if (cell->params.is_object()) {
+    auto nit = cell->params.find("name");
+    if (nit != cell->params.end() && nit->is_string()) {
+      req_name = nit->get<std::string>();
+    }
+  }
+  std::string own_subnet_name = req_name;
+  std::set<int32_t> cur_selected;
+  if (own_mos && !own_mos->subnets.empty()) {
+    const tvb_gui::SubnetworkConfig *found = nullptr;
+    if (!req_name.empty()) {
+      for (const auto &sn : own_mos->subnets) {
+        if (sn.name == req_name) {
+          found = &sn;
+          break;
+        }
+      }
+    }
+    if (!found) found = &own_mos->subnets.back();
+    own_subnet_name = found->name;
+    for (int32_t ni : found->node_indices) cur_selected.insert(ni);
+  }
+
+  // Map region -> owner subnetwork from upstream base_mos (excluding own subnet)
+  std::unordered_map<int32_t, std::string> owners;
+  if (base_mos) {
+    for (size_t si = 0; si < base_mos->subnets.size(); ++si) {
+      const auto &sn = base_mos->subnets[si];
+      if (!own_subnet_name.empty() && sn.name == own_subnet_name) continue;
+      const std::string tag = "s" + std::to_string(si) + ":" + sn.name;
+      for (int32_t ni : sn.node_indices) owners[ni] = tag;
+    }
+  }
+
+  const int N = static_cast<int>(conn_opt->number_of_regions);
+  nlohmann::json arr = nlohmann::json::array();
+  for (int i = 0; i < N; ++i) {
+    const std::string lbl = (static_cast<size_t>(i) < conn_opt->region_labels.size() &&
+                             !conn_opt->region_labels[static_cast<size_t>(i)].empty())
+                                ? conn_opt->region_labels[static_cast<size_t>(i)]
+                                : ("R" + std::to_string(i));
+    std::string hemi;
+    if (static_cast<size_t>(i) < conn_opt->hemispheres.size()) {
+      hemi = conn_opt->hemispheres[static_cast<size_t>(i)] ? "R" : "L";
+    } else if (!lbl.empty()) {
+      const char c0 = static_cast<char>(std::tolower(static_cast<unsigned char>(lbl[0])));
+      if (c0 == 'l') hemi = "L";
+      else if (c0 == 'r') hemi = "R";
+    }
+    const bool cortical = (static_cast<size_t>(i) < conn_opt->cortical.size())
+                              ? (conn_opt->cortical[static_cast<size_t>(i)] != 0)
+                              : true;
+    std::string owner;
+    auto oit = owners.find(i);
+    if (oit != owners.end()) owner = oit->second;
+    const bool selected = cur_selected.count(i) > 0;
+    arr.push_back({
+        {"idx", i},
+        {"label", lbl},
+        {"hemi", hemi},
+        {"cortical", cortical},
+        {"owner", owner},
+        {"selected", selected},
+    });
+  }
+  return TVBToNS(TVBJsonDump(arr));
+  TVB_CATCH_RETURN(@"[]")
+}
+
+- (NSString *)modelCatalogParamsJsonForModel:(NSString *)modelName {
+  TVB_TRY
+  const auto *cat = TVBFindCatalogModel(TVBFromNS(modelName));
+  if (!cat) return @"[]";
+  nlohmann::json arr = nlohmann::json::array();
+  for (const auto &p : cat->params) {
+    arr.push_back({
+        {"name", p.name},
+        {"label", p.label},
+        {"default_val", p.default_val},
+        {"lo", p.lo},
+        {"hi", p.hi},
+        {"step", p.step},
+        {"doc", p.doc},
+    });
+  }
+  return TVBToNS(TVBJsonDump(arr));
+  TVB_CATCH_RETURN(@"[]")
+}
+
+- (NSString *)projectLibraryJson {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
+  if (!_dao) return @"[]";
+  const auto recs = _dao->list_datatypes(_activeProjectId, "");
+  nlohmann::json arr = nlohmann::json::array();
+  for (const auto &r : recs) {
+    const std::string origin_sid = tvb_gui::dao::ProjectDao::extract_origin_session_id(r);
+    arr.push_back({
+        {"gid", r.gid},
+        {"type", TVBNormalizeTypeName(r.type)},
+        {"raw_type", r.type},
+        {"title", r.title},
+        {"shape_summary", r.shape_summary},
+        {"disk_size", r.disk_size},
+        {"origin_session_id", origin_sid},
+        {"create_date", r.create_date},
+        {"subject", r.subject},
+    });
+  }
+  return TVBToNS(TVBJsonDump(arr));
+  TVB_CATCH_RETURN(@"[]")
+}
+
+- (BOOL)renameDatatypeGid:(NSString *)gid title:(NSString *)newTitle {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
+  if (!_dao) return NO;
+  const std::string g = TVBFromNS(gid);
+  const std::string t = TVBFromNS(newTitle);
+  if (g.empty() || t.empty()) return NO;
+  auto rec = _dao->find_record(g);
+  if (!rec) return NO;
+  std::string err;
+  return _dao->update_datatype_metadata(g, t, rec->subject, rec->state, rec->user_tags, &err) ? YES : NO;
+  TVB_CATCH_RETURN(NO)
+}
+
+- (BOOL)deleteDatatypeGid:(NSString *)gid {
+  TVB_TRY
+  std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
+  if (!_dao) return NO;
+  const std::string g = TVBFromNS(gid);
+  std::string err;
+  if (!_dao->delete_datatype(_activeProjectId, g, &err)) {
+    return NO;
+  }
+  [self evictCachedDatatypeWithGid:g];
+  return YES;
+  TVB_CATCH_RETURN(NO)
+}
+
+- (BOOL)importFileIntoCell:(NSString *)cellId
+                      path:(NSString *)path
+                     error:(NSError * _Nullable * _Nullable)error {
+  TVB_TRY
+  if (cellId.length == 0 || path.length == 0) {
+    if (error) *error = TVBMakeError(1030, "Cell ID and source file path are required.");
+    return NO;
+  }
+  @autoreleasepool {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *stdSource = [path stringByStandardizingPath];
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:stdSource isDirectory:&isDir] || isDir) {
+      if (error) *error = TVBMakeError(1031, "Source path does not exist or is a directory.");
+      return NO;
+    }
+    NSString *resolvedSrc = [stdSource stringByResolvingSymlinksInPath];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:resolvedSrc error:nil];
+    if (!attrs || ![[attrs fileType] isEqualToString:NSFileTypeRegular]) {
+      if (error) *error = TVBMakeError(1031, "Source path is not a regular file.");
+      return NO;
+    }
+
+    NSString *importsDir = [[_storageRoot stringByAppendingPathComponent:@"imports"] stringByStandardizingPath];
+    NSString *importsPrefix = [importsDir hasSuffix:@"/"]
+                                  ? importsDir
+                                  : [importsDir stringByAppendingString:@"/"];
+    NSString *resolvedPath = stdSource;
+
+    // Persist a copy inside <storageRoot>/imports/ so security-scoped or temp files
+    // remain readable if the cell is re-run later in the session.
+    if (![stdSource hasPrefix:importsPrefix]) {
+      NSError *dirErr = nil;
+      if (![fm createDirectoryAtPath:importsDir
+          withIntermediateDirectories:YES
+                           attributes:nil
+                                error:&dirErr]) {
+        if (error) *error = dirErr ?: TVBMakeError(1032, "Failed to create imports directory.");
+        return NO;
+      }
+
+      NSString *rawBase = [[stdSource lastPathComponent]
+          stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+      NSString *sanitized = [[rawBase stringByReplacingOccurrencesOfString:@"/" withString:@""]
+          stringByReplacingOccurrencesOfString:@"\\" withString:@""];
+      if (sanitized.length == 0 || [sanitized isEqualToString:@"."] || [sanitized isEqualToString:@".."]) {
+        if (error) *error = TVBMakeError(1033, "Invalid source filename.");
+        return NO;
+      }
+
+      NSString *uniqueName = [NSString stringWithFormat:@"%@_%@", [[NSUUID UUID] UUIDString], sanitized];
+      NSString *destPath = [importsDir stringByAppendingPathComponent:uniqueName];
+      [fm removeItemAtPath:destPath error:nil];
+      NSError *copyErr = nil;
+      if (![fm copyItemAtPath:stdSource toPath:destPath error:&copyErr]) {
+        if (error) *error = copyErr ?: TVBMakeError(1034, "Failed to copy imported file into app storage.");
+        return NO;
+      }
+      resolvedPath = destPath;
+    }
+
+    std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
+    if (!_session) {
+      if (error) *error = TVBMakeError(1035, "Session engine is unavailable.");
+      return NO;
+    }
+    const std::string cid = TVBFromNS(cellId);
+    if (!_session->find_cell(cid)) {
+      if (error) *error = TVBMakeError(1036, "Target import cell not found.");
+      return NO;
+    }
+    _session->set_cell_param(cid, "path", TVBFromNS(resolvedPath));
+    const auto *cell = _session->find_cell(cid);
+    if (!cell) {
+      if (error) *error = TVBMakeError(1036, "Target import cell was removed.");
+      return NO;
+    }
+    if (cell->state == tvb::workbench::CellState::Error) {
+      if (error) *error = TVBMakeError(1037, cell->error.empty() ? "Import failed." : cell->error);
+      return NO;
+    }
+    if (cell->state != tvb::workbench::CellState::Clean &&
+        cell->state != tvb::workbench::CellState::Running &&
+        cell->state != tvb::workbench::CellState::Queued) {
+      const bool ran = _session->run_cell(cid, /*cascade_downstream=*/true, /*force_sync=*/false);
+      cell = _session->find_cell(cid);
+      if (!ran || (cell && cell->state == tvb::workbench::CellState::Error)) {
+        const std::string msg = (cell && !cell->error.empty()) ? cell->error : "Failed to run import cell.";
+        if (error) *error = TVBMakeError(1037, msg);
+        return NO;
+      }
+    }
+    return YES;
+  }
+  TVB_CATCH_ERROR_RETURN(1038, NO)
 }
 
 @end

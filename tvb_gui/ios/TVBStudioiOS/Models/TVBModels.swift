@@ -199,7 +199,11 @@ enum JSONValue: Codable, Equatable, Hashable {
     var intValue: Int? {
         switch self {
         case .int(let i): return i
-        case .double(let d): return Int(d.rounded())
+        case .double(let d):
+            guard d.isFinite && d >= Double(Int.min) && d < Double(Int.max) else { return nil }
+            let rounded = d.rounded()
+            guard rounded >= Double(Int.min) && rounded < Double(Int.max) else { return nil }
+            return Int(rounded)
         case .string(let s): return Int(s)
         default: return nil
         }
@@ -400,7 +404,7 @@ struct SessionSnapshot: Decodable {
     }
 
     var activeBranchCells: [SessionCellModel] {
-        let byId = Dictionary(uniqueKeysWithValues: cells.map { ($0.id, $0) })
+        let byId = Dictionary(cells.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         if !active_branch_cell_ids.isEmpty {
             return active_branch_cell_ids.compactMap { byId[$0] }
         }
@@ -425,6 +429,22 @@ struct SuggestedToolItem: Decodable, Identifiable, Equatable {
     let match_score: Int
     let type_compatible: Bool
     let matched_input_hint: String
+
+    enum CodingKeys: String, CodingKey {
+        case is_workflow, id, title, category, description, match_score, type_compatible, matched_input_hint
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        is_workflow = try c.decodeIfPresent(Bool.self, forKey: .is_workflow) ?? false
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? id
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        match_score = try c.decodeIfPresent(Int.self, forKey: .match_score) ?? 0
+        type_compatible = try c.decodeIfPresent(Bool.self, forKey: .type_compatible) ?? false
+        matched_input_hint = try c.decodeIfPresent(String.self, forKey: .matched_input_hint) ?? ""
+    }
 }
 
 struct ToolParamSpecModel: Decodable, Identifiable {
@@ -476,6 +496,262 @@ struct SavedSessionSummary: Decodable, Identifiable, Equatable {
     let title: String
     let active_branch: String
     let updated_at: String
+}
+
+// MARK: - Granular Workbench Models
+
+struct ConnectivityRegionItem: Codable, Identifiable, Equatable {
+    var id: Int { idx }
+    let idx: Int
+    let label: String
+    let hemi: String      // "L", "R", or ""
+    let cortical: Bool
+    let owner: String     // e.g. "s0:cortex" or ""
+    var selected: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case idx, label, hemi, cortical, owner, selected
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        idx = try c.decodeIfPresent(Int.self, forKey: .idx) ?? 0
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? "R\(idx)"
+        hemi = try c.decodeIfPresent(String.self, forKey: .hemi) ?? ""
+        cortical = try c.decodeIfPresent(Bool.self, forKey: .cortical) ?? true
+        owner = try c.decodeIfPresent(String.self, forKey: .owner) ?? ""
+        selected = try c.decodeIfPresent(Bool.self, forKey: .selected) ?? false
+    }
+}
+
+struct ModelCatalogParamItem: Codable, Identifiable, Equatable {
+    var id: String { name }
+    let name: String
+    let label: String
+    let default_val: Double
+    let lo: Double
+    let hi: Double
+    let step: Double
+    let doc: String
+
+    enum CodingKeys: String, CodingKey {
+        case name, label, default_val, lo, hi, step, doc
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? name
+        default_val = try c.decodeIfPresent(Double.self, forKey: .default_val) ?? 0.0
+        lo = try c.decodeIfPresent(Double.self, forKey: .lo) ?? 0.0
+        hi = try c.decodeIfPresent(Double.self, forKey: .hi) ?? 1.0
+        step = try c.decodeIfPresent(Double.self, forKey: .step) ?? 0.01
+        doc = try c.decodeIfPresent(String.self, forKey: .doc) ?? ""
+    }
+}
+
+struct ProjectLibraryItem: Codable, Identifiable, Equatable {
+    var id: String { gid }
+    let gid: String
+    let type: String
+    let raw_type: String?
+    let title: String
+    let shape_summary: String
+    let disk_size: Int64
+    let origin_session_id: String
+    let create_date: String
+    let subject: String
+
+    enum CodingKeys: String, CodingKey {
+        case gid, type, raw_type, title, shape_summary, disk_size, origin_session_id, create_date, subject
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        gid = try c.decodeIfPresent(String.self, forKey: .gid) ?? ""
+        type = try c.decodeIfPresent(String.self, forKey: .type) ?? ""
+        raw_type = try c.decodeIfPresent(String.self, forKey: .raw_type)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        shape_summary = try c.decodeIfPresent(String.self, forKey: .shape_summary) ?? ""
+        disk_size = try c.decodeIfPresent(Int64.self, forKey: .disk_size) ?? 0
+        origin_session_id = try c.decodeIfPresent(String.self, forKey: .origin_session_id) ?? ""
+        create_date = try c.decodeIfPresent(String.self, forKey: .create_date) ?? ""
+        subject = try c.decodeIfPresent(String.self, forKey: .subject) ?? ""
+    }
+
+    var displayName: String {
+        title.isEmpty ? type : title
+    }
+
+    var shortOriginHash: String {
+        origin_session_id.isEmpty ? "" : "#\(origin_session_id.prefix(8))"
+    }
+}
+
+struct AvailableParamItem: Identifiable, Equatable {
+    var id: String { key }
+    let key: String
+    let description: String
+    let defaultVal: Double
+    let lo: Double
+    let hi: Double
+
+    static func parse(from cell: SessionCellModel) -> [AvailableParamItem] {
+        guard let arr = cell.payload["available_params"]?.arrayValue else { return [] }
+        return arr.compactMap { val in
+            guard let obj = val.objectValue,
+                  let key = obj["key"]?.stringValue, !key.isEmpty else { return nil }
+            return AvailableParamItem(
+                key: key,
+                description: obj["description"]?.stringValue ?? "",
+                defaultVal: obj["default_val"]?.doubleValue ?? 0.0,
+                lo: obj["lo"]?.doubleValue ?? 0.0,
+                hi: obj["hi"]?.doubleValue ?? 1.0
+            )
+        }
+    }
+}
+
+struct MosaicSummaryInfo {
+    struct SubnetInfo: Identifiable {
+        let id: Int
+        let name: String
+        let model: String
+        let nNodes: Int
+        let nodeSpec: String
+    }
+    struct ProjInfo: Identifiable {
+        let id: Int
+        let name: String
+        let srcSubnet: Int
+        let tgtSubnet: Int
+        let couplingA: Double
+    }
+
+    let nSubnets: Int
+    let nProjections: Int
+    let coveredNodes: Int
+    let totalRegions: Int
+    let unassignedNodes: Int
+    let hasOverlap: Bool
+    let subnets: [SubnetInfo]
+    let projections: [ProjInfo]
+
+    static func parse(from cell: SessionCellModel) -> MosaicSummaryInfo? {
+        guard let ms = cell.payload["mosaic_summary"]?.objectValue else { return nil }
+        let nSub = ms["n_subnets"]?.intValue ?? 0
+        let nProj = ms["n_projections"]?.intValue ?? 0
+        let cov = ms["covered_nodes"]?.intValue ?? 0
+        let tot = ms["n_regions"]?.intValue ?? cov
+        let unass = ms["unassigned_nodes"]?.intValue ?? 0
+        let ovlp = ms["has_overlap"]?.boolValue ?? false
+
+        var subs: [SubnetInfo] = []
+        if let arr = ms["subnets"]?.arrayValue {
+            for (i, item) in arr.enumerated() {
+                guard let o = item.objectValue else { continue }
+                subs.append(SubnetInfo(
+                    id: o["idx"]?.intValue ?? i,
+                    name: o["name"]?.stringValue ?? "s\(i)",
+                    model: o["model"]?.stringValue ?? "",
+                    nNodes: o["n_nodes"]?.intValue ?? 0,
+                    nodeSpec: o["node_spec"]?.stringValue ?? ""
+                ))
+            }
+        }
+        var projs: [ProjInfo] = []
+        if let arr = ms["inter_projections"]?.arrayValue {
+            for (i, item) in arr.enumerated() {
+                guard let o = item.objectValue else { continue }
+                projs.append(ProjInfo(
+                    id: o["idx"]?.intValue ?? i,
+                    name: o["name"]?.stringValue ?? "p\(i)",
+                    srcSubnet: o["src_subnet"]?.intValue ?? 0,
+                    tgtSubnet: o["tgt_subnet"]?.intValue ?? 0,
+                    couplingA: o["coupling_a"]?.doubleValue ?? 0.0
+                ))
+            }
+        }
+        return MosaicSummaryInfo(
+            nSubnets: max(nSub, subs.count),
+            nProjections: max(nProj, projs.count),
+            coveredNodes: cov,
+            totalRegions: tot,
+            unassignedNodes: unass,
+            hasOverlap: ovlp,
+            subnets: subs,
+            projections: projs
+        )
+    }
+}
+
+enum TVBDatatypeMatching {
+    static func stripIndex(_ raw: String) -> String {
+        raw.hasSuffix("Index") ? String(raw.dropLast(5)) : raw
+    }
+
+    static func matches(actualType: String, filter: String) -> Bool {
+        if filter.isEmpty { return true }
+        if actualType.isEmpty { return false }
+        let a = stripIndex(actualType)
+        let f = stripIndex(filter)
+        if a == f || actualType == filter { return true }
+        if f == "DynamicsRange" || f == "DynamicalRegime" {
+            return a == "DynamicsRange" || a == "DynamicalRegime"
+        }
+        if f == "MosaicConfig" || f == "MosaicNetwork" {
+            return a == "MosaicConfig" || a == "MosaicNetwork" || a.contains("Mosaic")
+        }
+        if f == "TimeSeries" {
+            return a.contains("TimeSeries")
+        }
+        if f == "PseSweepGroup" || f == "DataTypeGroup" {
+            return a == "PseSweepGroup" || a == "DataTypeGroup"
+        }
+        if f == "MatrixAnalysis" {
+            let matrixTypes: Set<String> = [
+                "CorrelationCoefficients", "FunctionalConnectivityDynamics", "Fcd", "FcdMatrix",
+                "CrossCorrelation", "FourierSpectrum", "CoherenceSpectrum",
+                "WaveletCoefficients", "PrincipalComponents", "GraphMetrics", "ConnectivityMeasure",
+                "MultiscaleEntropy"
+            ]
+            return matrixTypes.contains(a)
+        }
+        return false
+    }
+
+    static func shortBadge(_ raw: String) -> String {
+        let clean = stripIndex(raw)
+        switch clean {
+        case "Connectivity": return "CONN"
+        case "Surface": return "SURF"
+        case "RegionMapping": return "RMAP"
+        case "MosaicNetwork", "MosaicConfig": return "MOSA"
+        case "DynamicalRegime", "DynamicsRange": return "REGM"
+        case "SimulationBank": return "BANK"
+        case "AmortizedPosterior": return "POST"
+        case "PosteriorCalibrationReport": return "CAL"
+        case "PosteriorResult": return "INF"
+        case "CorrelationCoefficients": return "FC"
+        case "FourierSpectrum": return "PSD"
+        case "MultiscaleEntropy": return "MSE"
+        case "DataTypeGroup", "PseSweepGroup": return "PSE"
+        default:
+            if clean.hasPrefix("TimeSeries") { return "TS" }
+            if clean.hasPrefix("Sensors") { return "SENS" }
+            return String(clean.prefix(6)).uppercased()
+        }
+    }
+
+    static func badgeColor(_ raw: String) -> Color {
+        if raw.contains("DynamicalRegime") || raw.contains("DynamicsRange") { return .pink }
+        if raw.contains("Connectivity") || raw.contains("Surface") || raw.contains("RegionMapping") { return .blue }
+        if raw.contains("TimeSeries") { return .green }
+        if raw.contains("Mosaic") { return .indigo }
+        if raw.contains("Posterior") || raw.contains("Bank") { return .purple }
+        if raw.contains("DataTypeGroup") || raw.contains("Sweep") { return .orange }
+        return .teal
+    }
 }
 
 enum BrainVizMode: Int32, CaseIterable, Identifiable {
@@ -569,6 +845,7 @@ enum Formatters {
     }
 }
 
+@MainActor
 enum Haptics {
     static func light() {
         let g = UIImpactFeedbackGenerator(style: .light)

@@ -5,6 +5,7 @@
 
 import Foundation
 import Observation
+import OSLog
 import SwiftUI
 import UIKit
 import UserNotifications
@@ -28,13 +29,16 @@ final class TVBStore {
     var focusedCellId: String? = nil
     var toolSpecs: [ToolSpecModel] = []
     var toolSpecsById: [String: ToolSpecModel] = [:]
+    var workflowCount: Int = 7
     var savedSessions: [SavedSessionSummary] = []
     var nextSuggestions: [SuggestedToolItem] = []
+    var projectLibrary: [ProjectLibraryItem] = []
 
     // Launch-arg sheet presentation triggers (for Simulator walkthroughs)
     var inspectorCellIdOnLaunch: String? = nil
     var openComposerOnLaunch: Bool = false
     var initialComposerQuery: String = ""
+    var openLibraryOnLaunch: Bool = false
 
     // Active Project & Catalog
     var projects: [TVBProjectItem] = []
@@ -72,9 +76,13 @@ final class TVBStore {
     var activeSweepDraftMeta: SavedSweepCheckpointMeta?
     var resumableCheckpoint: SavedSweepCheckpointMeta?
 
-    private var pollTimer: Timer?
-    private var toastDismissTask: Task<Void, Never>?
-    private var thermalObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var pollTimer: Timer?
+    @ObservationIgnored private nonisolated(unsafe) var toastDismissTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var thermalObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var backgroundEndTask: Task<Void, Never>?
+    @ObservationIgnored private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var pollTickCount: Int = 0
+    @ObservationIgnored private let logger = Logger(subsystem: "org.thevirtualbrain.studio.ios", category: "TVBStore")
 
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -103,6 +111,28 @@ final class TVBStore {
         observeThermalState()
         checkNotificationStatus()
         applyLaunchArgumentsIfPresent()
+    }
+
+    deinit {
+        pollTimer?.invalidate()
+        toastDismissTask?.cancel()
+        backgroundEndTask?.cancel()
+        if let obs = thermalObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func decodeJSON<T: Decodable>(_ type: T.Type, from raw: String, context: String) -> T? {
+        guard let data = raw.data(using: .utf8) else {
+            logger.error("Failed to encode UTF-8 data while decoding \(context, privacy: .public)")
+            return nil
+        }
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            logger.error("JSON decode failed for \(context, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
     }
 
     private func applyLaunchArgumentsIfPresent() {
@@ -142,6 +172,16 @@ final class TVBStore {
             refreshAll()
             reloadSessionSnapshot()
             refreshSavedSessions()
+        }
+        if args.contains("--demo-corticothalamic") {
+            _ = bridge.sessionAddWorkflow("workflow.corticothalamic_sweep", afterCellId: "", autoRun: false)
+            _ = bridge.sessionRunAllBlocking()
+            refreshAll()
+            reloadSessionSnapshot()
+            refreshSavedSessions()
+        }
+        if args.contains("--open-library") {
+            openLibraryOnLaunch = true
         }
         if args.contains("--demo-branch-diff") {
             // Branch 1 (main): kit -> sim -> baseline FC
@@ -291,11 +331,12 @@ final class TVBStore {
 
     func refreshAll() {
         projects = bridge.listProjects()
-        bridge.bindWorkbenchProjectId(activeProjectId)
         if !projects.contains(where: { $0.projectId == activeProjectId }), let first = projects.first {
             activeProjectId = first.projectId
         }
+        bridge.bindWorkbenchProjectId(activeProjectId)
         datatypes = bridge.listDatatypes(forProject: activeProjectId, typeFilter: nil)
+        refreshProjectLibrary()
         catalogItems = bridge.listCatalogDatasets()
         resources = bridge.resourceSnapshot(forProject: activeProjectId)
         syncDefaultSelections()
@@ -398,31 +439,84 @@ final class TVBStore {
         }
     }
 
-    func importFile(url: URL) {
+    private nonisolated static func copySecurityScopedFile(url: URL, toDirectory destDir: URL) throws -> URL {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
-        let tempCopy = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString + "_" + url.lastPathComponent)
-        do {
-            if FileManager.default.fileExists(atPath: tempCopy.path) {
-                try FileManager.default.removeItem(at: tempCopy)
+        var coordError: NSError?
+        var innerResult: Result<URL, Error>?
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordError) { readableURL in
+            do {
+                let fm = FileManager.default
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: readableURL.path, isDirectory: &isDir), !isDir.boolValue else {
+                    throw NSError(
+                        domain: "org.thevirtualbrain.studio.ios",
+                        code: 2001,
+                        userInfo: [NSLocalizedDescriptionKey: "Selected item is not a readable regular file."]
+                    )
+                }
+                let rawBase = readableURL.lastPathComponent
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "/", with: "")
+                    .replacingOccurrences(of: "\\", with: "")
+                guard !rawBase.isEmpty, rawBase != ".", rawBase != ".." else {
+                    throw NSError(
+                        domain: "org.thevirtualbrain.studio.ios",
+                        code: 2002,
+                        userInfo: [NSLocalizedDescriptionKey: "Invalid filename for import."]
+                    )
+                }
+                try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+                let uniqueName = "\(UUID().uuidString)_\(rawBase)"
+                let destURL = destDir.appendingPathComponent(uniqueName)
+                if fm.fileExists(atPath: destURL.path) {
+                    try fm.removeItem(at: destURL)
+                }
+                try fm.copyItem(at: readableURL, to: destURL)
+                innerResult = .success(destURL)
+            } catch {
+                innerResult = .failure(error)
             }
-            try FileManager.default.copyItem(at: url, to: tempCopy)
-            defer { try? FileManager.default.removeItem(at: tempCopy) }
+        }
+        if let coordError { throw coordError }
+        switch innerResult {
+        case .success(let copied): return copied
+        case .failure(let err): throw err
+        case .none:
+            throw NSError(
+                domain: "org.thevirtualbrain.studio.ios",
+                code: 2003,
+                userInfo: [NSLocalizedDescriptionKey: "File coordination did not complete."]
+            )
+        }
+    }
 
-            let summary = bridge.importFile(atPath: tempCopy.path, intoProject: activeProjectId)
-            if summary.ok {
-                refreshAll()
-                Haptics.success()
-                showToast("Imported \(summary.detectedKind): \(summary.importedGids.count) item(s)")
-            } else {
+    func importFile(url: URL) {
+        let importsDir = URL(fileURLWithPath: bridge.storageRoot).appendingPathComponent("imports", isDirectory: true)
+        let targetProjectId = activeProjectId
+        Task { [weak self] in
+            do {
+                let stagedURL = try await Task.detached(priority: .userInitiated) {
+                    try Self.copySecurityScopedFile(url: url, toDirectory: importsDir)
+                }.value
+                defer { try? FileManager.default.removeItem(at: stagedURL) }
+                guard let self else { return }
+                let summary = self.bridge.importFile(atPath: stagedURL.path, intoProject: targetProjectId)
+                if summary.ok {
+                    self.refreshAll()
+                    Haptics.success()
+                    self.showToast("Imported \(summary.detectedKind): \(summary.importedGids.count) item(s)")
+                } else {
+                    Haptics.warning()
+                    self.showToast(summary.message.isEmpty ? "Import failed" : summary.message, isError: true)
+                }
+            } catch {
+                guard let self else { return }
                 Haptics.warning()
-                showToast(summary.message, isError: true)
+                self.showToast("Import error: \(error.localizedDescription)", isError: true)
             }
-        } catch {
-            Haptics.warning()
-            showToast("Import error: \(error.localizedDescription)", isError: true)
         }
     }
 
@@ -825,15 +919,24 @@ final class TVBStore {
 
     // MARK: - iOS Backgrounding & SweepCheckpoint Persistence
 
+    private func endBackgroundTaskIfNeeded() {
+        backgroundEndTask?.cancel()
+        backgroundEndTask = nil
+        if backgroundTaskId != .invalid {
+            let taskId = backgroundTaskId
+            backgroundTaskId = .invalid
+            UIApplication.shared.endBackgroundTask(taskId)
+        }
+    }
+
     func handleScenePhaseChange(_ phase: ScenePhase) {
         switch phase {
         case .background:
             guard queue.hasActive else { return }
-            var bgTask: UIBackgroundTaskIdentifier = .invalid
-            bgTask = UIApplication.shared.beginBackgroundTask(withName: "TVBSweepCheckpoint") {
-                if bgTask != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTask)
-                    bgTask = .invalid
+            endBackgroundTaskIfNeeded()
+            backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "TVBSweepCheckpoint") { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.endBackgroundTaskIfNeeded()
                 }
             }
             if queue.activeBadge == "SWEEP", let meta = activeSweepDraftMeta {
@@ -842,13 +945,13 @@ final class TVBStore {
                 resumableCheckpoint = meta
                 bridge.cancelActiveJob()
             }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
-                if bgTask != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTask)
-                    bgTask = .invalid
-                }
+            backgroundEndTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2.0))
+                guard !Task.isCancelled else { return }
+                self?.endBackgroundTaskIfNeeded()
             }
         case .active:
+            endBackgroundTaskIfNeeded()
             loadResumableCheckpointMetadata()
             pollOnce()
         default:
@@ -888,17 +991,260 @@ final class TVBStore {
 
     private func loadToolSpecs() {
         let raw = bridge.workbenchToolsJSON()
-        if let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([ToolSpecModel].self, from: data) {
+        if let decoded = decodeJSON([ToolSpecModel].self, from: raw, context: "workbenchToolsJSON") {
             toolSpecs = decoded
-            toolSpecsById = Dictionary(uniqueKeysWithValues: decoded.map { ($0.id, $0) })
+            toolSpecsById = Dictionary(decoded.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         }
+        let wfRaw = bridge.workbenchWorkflowsJSON()
+        if let data = wfRaw.data(using: .utf8) {
+            do {
+                if let arr = try JSONSerialization.jsonObject(with: data) as? [Any] {
+                    workflowCount = arr.count
+                }
+            } catch {
+                logger.error("Failed parsing workbenchWorkflowsJSON: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    func refreshProjectLibrary() {
+        let raw = bridge.projectLibraryJson()
+        if let decoded = decodeJSON([ProjectLibraryItem].self, from: raw, context: "projectLibraryJson") {
+            projectLibrary = decoded
+        }
+    }
+
+    func setSessionTitle(_ title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        bridge.setSessionTitle(trimmed)
+        reloadSessionSnapshot()
+        refreshSavedSessions()
+        Haptics.success()
+        showToast("Renamed session to \"\(trimmed)\"")
+    }
+
+    func renameBranch(branchId: String, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if bridge.renameBranch(branchId, name: trimmed) {
+            reloadSessionSnapshot()
+            refreshSavedSessions()
+            Haptics.success()
+            showToast("Renamed branch to \"\(trimmed)\"")
+        }
+    }
+
+    func connectivityRegions(forCell cellId: String) -> [ConnectivityRegionItem] {
+        let raw = bridge.connectivityRegionsJson(forCell: cellId)
+        return decodeJSON([ConnectivityRegionItem].self, from: raw, context: "connectivityRegionsJson") ?? []
+    }
+
+    func modelCatalogParams(forModel modelName: String) -> [ModelCatalogParamItem] {
+        let raw = bridge.modelCatalogParamsJson(forModel: modelName)
+        return decodeJSON([ModelCatalogParamItem].self, from: raw, context: "modelCatalogParamsJson") ?? []
+    }
+
+    func renameDatatype(gid: String, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if bridge.renameDatatypeGid(gid, title: trimmed) {
+            refreshAll()
+            Haptics.success()
+            showToast("Renamed to \"\(trimmed)\"")
+        } else {
+            Haptics.warning()
+            showToast("Could not rename item", isError: true)
+        }
+    }
+
+    func deleteProjectLibraryItem(gid: String) {
+        if bridge.deleteDatatypeGid(gid) {
+            refreshAll()
+            Haptics.light()
+            showToast("Deleted item from Project Library")
+        } else {
+            Haptics.warning()
+            showToast("Delete failed", isError: true)
+        }
+    }
+
+    /// Import a security-scoped URL into a specific `data.import_file` cell (or create one at tail).
+    /// Performs the NSFileCoordinator-wrapped copy off the main thread while holding security-scoped access.
+    func importFileIntoCell(cellId: String?, url: URL) {
+        let importsDir = URL(fileURLWithPath: bridge.storageRoot).appendingPathComponent("imports", isDirectory: true)
+        let displayName = url.lastPathComponent
+        Task { [weak self] in
+            do {
+                let stagedURL = try await Task.detached(priority: .userInitiated) {
+                    try Self.copySecurityScopedFile(url: url, toDirectory: importsDir)
+                }.value
+                guard let self else { return }
+                let targetCellId: String
+                if let cid = cellId, !cid.isEmpty, self.sessionSnapshot.cell(id: cid) != nil {
+                    targetCellId = cid
+                } else {
+                    targetCellId = self.addCell(toolId: "data.import_file", params: [:], afterCellId: "", autoRun: false)
+                }
+                guard !targetCellId.isEmpty else {
+                    Haptics.warning()
+                    self.showToast("Could not create import cell for \(displayName)", isError: true)
+                    return
+                }
+                try self.bridge.importFile(intoCell: targetCellId, path: stagedURL.path)
+                self.reloadSessionSnapshot()
+                self.refreshAll()
+                self.refreshSavedSessions()
+                Haptics.success()
+                self.showToast("Imported \(displayName)")
+            } catch {
+                guard let self else { return }
+                self.reloadSessionSnapshot()
+                self.refreshAll()
+                Haptics.warning()
+                self.showToast("Import failed (\(displayName)): \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func setCellModelParamValue(cellId: String, dictKey: String, key: String, value: Double) {
+        guard let cell = sessionSnapshot.cell(id: cellId) else { return }
+        var obj = cell.params[dictKey]?.objectValue ?? [:]
+        obj[key] = .double(value)
+        setCellParam(cellId: cellId, paramName: dictKey, value: .object(obj))
+    }
+
+    func setCellModelParamDict(cellId: String, dictKey: String, values: [String: Double]) {
+        var obj: [String: JSONValue] = [:]
+        for (k, v) in values {
+            obj[k] = .double(v)
+        }
+        setCellParam(cellId: cellId, paramName: dictKey, value: .object(obj))
+    }
+
+    /// Resolve active neural mass model name for a cell (`model.configure`, `dyn.*`, `mosaic.add_subnetwork`).
+    func activeModelName(for cell: SessionCellModel) -> String {
+        if let m = cell.payload["model"]?.stringValue, !m.isEmpty { return m }
+        if let dm = cell.payload["dynamics_range"]?.objectValue?["model"]?.stringValue, !dm.isEmpty {
+            return dm
+        }
+        if let subs = cell.payload["mosaic_summary"]?.objectValue?["subnets"]?.arrayValue {
+            let reqName = cell.params["name"]?.stringValue ?? ""
+            if !reqName.isEmpty {
+                for sn in subs {
+                    if sn.objectValue?["name"]?.stringValue == reqName,
+                       let m = sn.objectValue?["model"]?.stringValue, !m.isEmpty {
+                        return m
+                    }
+                }
+            }
+            if let lastM = subs.last?.objectValue?["model"]?.stringValue, !lastM.isEmpty {
+                return lastM
+            }
+        }
+        if let m = cell.params["model"]?.stringValue, !m.isEmpty { return m }
+        return "MontbrioPazoRoxin"
+    }
+
+    /// Find the first compatible `datatype_ref` port on `cellId` for `item` and bind it to `gid:<gid>`.
+    @discardableResult
+    func bindLibraryItem(_ item: ProjectLibraryItem, toCellId cellId: String) -> Bool {
+        guard let cell = sessionSnapshot.cell(id: cellId),
+              let spec = toolSpecsById[cell.tool_id] else {
+            return false
+        }
+        for p in spec.params where p.kind == "datatype_ref" {
+            let filter = p.datatype_filter ?? ""
+            if TVBDatatypeMatching.matches(actualType: item.type, filter: filter) {
+                setCellBinding(cellId: cellId, portName: p.name, target: "gid:\(item.gid)")
+                showToast("Bound \"\(item.displayName)\" → #\(cell.seq_num) \(p.name)")
+                return true
+            }
+        }
+        showToast("Cell #\(cell.seq_num) (\(cell.tool_id)) has no port accepting \(item.type)", isError: true)
+        return false
+    }
+
+    /// Resolve (toolId, portName) for spawning a new cell from a ProjectLibraryItem, or nil for terminal report types.
+    private func spawnTarget(for item: ProjectLibraryItem) -> (toolId: String, portName: String)? {
+        let t = TVBDatatypeMatching.stripIndex(item.type)
+        if t == "DynamicalRegime" || t == "DynamicsRange" {
+            return ("mosaic.add_subnetwork", "dyn_range")
+        }
+        if t == "Connectivity" {
+            return ("mosaic.add_subnetwork", "conn_gid")
+        }
+        if t == "MosaicNetwork" || t == "MosaicConfig" || t.contains("Mosaic") {
+            return ("sim.run_mosaic", "mosaic_gid")
+        }
+        if t.contains("TimeSeries") {
+            return ("analyze.run", "ts_gid")
+        }
+        if t == "Surface" {
+            return ("viz.brain", "surface_gid")
+        }
+        if t == "SimulationBank" {
+            return ("sbi.train_cde", "bank_gid")
+        }
+        if t == "AmortizedPosterior" {
+            return ("sbi.infer_observation", "posterior_gid")
+        }
+        if TVBDatatypeMatching.matches(actualType: item.type, filter: "MatrixAnalysis") {
+            return ("compare.diff", "analysis_a_gid")
+        }
+        return nil
+    }
+
+    func canSpawnCell(for item: ProjectLibraryItem) -> Bool {
+        spawnTarget(for: item) != nil
+    }
+
+    /// Spawn a new downstream cell at the tail of the active branch wired directly to `item`.
+    @discardableResult
+    func spawnCellForLibraryItem(_ item: ProjectLibraryItem) -> Bool {
+        guard let target = spawnTarget(for: item) else {
+            return false
+        }
+        let cid = addCell(toolId: target.toolId, params: [:], afterCellId: "", autoRun: false)
+        guard !cid.isEmpty else { return false }
+        setCellBinding(cellId: cid, portName: target.portName, target: "gid:\(item.gid)")
+        runCell(cellId: cid, cascade: false)
+        showToast("Added \(target.toolId) bound to \"\(item.displayName)\"")
+        return true
+    }
+
+    /// Resolve available sweepable params for a `param.space` cell (from payload or upstream Mosaic).
+    func availableParamsForCell(_ cell: SessionCellModel) -> [AvailableParamItem] {
+        let fromPayload = AvailableParamItem.parse(from: cell)
+        if !fromPayload.isEmpty { return fromPayload }
+
+        // Fallback: load bound or latest MosaicNetwork and query availableSweepTargets
+        var mosGid = ""
+        if let tgt = cell.input_bindings["mosaic_gid"] {
+            if tgt.hasPrefix("gid:") {
+                mosGid = String(tgt.dropFirst(4))
+            } else if tgt.hasPrefix("cell:") {
+                let srcId = String(tgt.dropFirst(5))
+                if let src = sessionSnapshot.cell(id: srcId) {
+                    mosGid = src.output_gids.first ?? ""
+                }
+            }
+        }
+        if mosGid.isEmpty {
+            mosGid = mosaicList.first?.gid ?? ""
+        }
+        if !mosGid.isEmpty, let mosJSON = bridge.loadMosaicJSON(forGid: mosGid) {
+            let targets = bridge.availableSweepTargets(forMosaicJSON: mosJSON)
+            return targets.map {
+                AvailableParamItem(key: $0.key, description: $0.targetDescription, defaultVal: $0.defaultVal, lo: $0.lo, hi: $0.hi)
+            }
+        }
+        return []
     }
 
     func reloadSessionSnapshot(from explicitJSON: String? = nil) {
         let raw = explicitJSON ?? bridge.sessionSnapshotJSON()
-        if let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode(SessionSnapshot.self, from: data) {
+        if let decoded = decodeJSON(SessionSnapshot.self, from: raw, context: "sessionSnapshotJSON") {
             sessionSnapshot = decoded
             if let fid = focusedCellId, !decoded.active_branch_cell_ids.contains(fid) {
                 focusedCellId = decoded.active_branch_cell_ids.last
@@ -911,8 +1257,7 @@ final class TVBStore {
 
     func refreshSavedSessions() {
         let raw = bridge.sessionListJSON()
-        if let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([SavedSessionSummary].self, from: data) {
+        if let decoded = decodeJSON([SavedSessionSummary].self, from: raw, context: "sessionListJSON") {
             savedSessions = decoded
         }
     }
@@ -924,11 +1269,7 @@ final class TVBStore {
 
     func suggestNext(anchorCellId: String = "", query: String = "") -> [SuggestedToolItem] {
         let raw = bridge.sessionSuggestNextJSON(anchorCellId, query: query)
-        if let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([SuggestedToolItem].self, from: data) {
-            return decoded
-        }
-        return []
+        return decodeJSON([SuggestedToolItem].self, from: raw, context: "sessionSuggestNextJSON") ?? []
     }
 
     func sessionPoll() {
@@ -1009,6 +1350,71 @@ final class TVBStore {
         refreshAll()
     }
 
+    @discardableResult
+    func setCellParams(cellId: String, patch: [String: JSONValue]) -> Bool {
+        guard !patch.isEmpty else { return false }
+        let patchJSON = JSONValue.object(patch).toJSONString()
+        let ok = bridge.sessionSetCellParams(cellId, paramsJSON: patchJSON)
+        reloadSessionSnapshot()
+        refreshAll()
+        return ok
+    }
+
+    func setCellPreset(cellId: String, preset: String) {
+        var patch: [String: JSONValue] = ["preset": .string(preset)]
+        if preset != "custom" {
+            patch["label"] = .string("")
+            patch["params"] = .object([:])
+        }
+        setCellParams(cellId: cellId, patch: patch)
+    }
+
+    func setCellModel(cellId: String, model: String) {
+        let toolId = sessionSnapshot.cell(id: cellId)?.tool_id ?? ""
+        var patch: [String: JSONValue] = ["model": .string(model)]
+        if toolId == "model.configure" {
+            patch["preset"] = .string("custom")
+            patch["params"] = .object([:])
+            patch["dyn_range"] = .string("")
+        } else if toolId == "mosaic.add_subnetwork" {
+            patch["model_params"] = .object([:])
+            patch["apply_dyn"] = .bool(false)
+        } else if toolId.hasPrefix("dyn.") {
+            patch["params"] = .object([:])
+            patch["dyn_range"] = .string("")
+            patch["inherit_mosaic"] = .bool(false)
+            let catalogParams = modelCatalogParams(forModel: model)
+            if toolId == "dyn.continue_1d" {
+                if let p1 = catalogParams.first {
+                    patch["param_name"] = .string(p1.name)
+                    patch["p_min"] = .double(p1.lo)
+                    patch["p_max"] = .double(p1.hi)
+                } else {
+                    patch["param_name"] = .string("")
+                }
+            } else if toolId == "dyn.continue_codim2" {
+                if let p1 = catalogParams.first {
+                    patch["param1"] = .string(p1.name)
+                    patch["p1_min"] = .double(p1.lo)
+                    patch["p1_max"] = .double(p1.hi)
+                }
+                if catalogParams.count >= 2 {
+                    let p2 = catalogParams[1]
+                    patch["param2"] = .string(p2.name)
+                    patch["p2_min"] = .double(p2.lo)
+                    patch["p2_max"] = .double(p2.hi)
+                } else if let p1 = catalogParams.first {
+                    patch["param2"] = .string(p1.name)
+                    patch["p2_min"] = .double(p1.lo)
+                    patch["p2_max"] = .double(p1.hi)
+                }
+            }
+        } else {
+            patch["params"] = .object([:])
+        }
+        setCellParams(cellId: cellId, patch: patch)
+    }
+
     func setCellModelSubparam(cellId: String, key: String, value: Double) {
         guard let cell = sessionSnapshot.cell(id: cellId) else { return }
         var obj = cell.params["params"]?.objectValue ?? [:]
@@ -1028,6 +1434,9 @@ final class TVBStore {
     }
 
     func runCell(cellId: String, cascade: Bool = true) {
+        if let cell = sessionSnapshot.cell(id: cellId), cell.isRunningOrQueued {
+            return
+        }
         _ = bridge.sessionRunCell(cellId, cascade: cascade)
         reloadSessionSnapshot()
         refreshAll()
@@ -1125,7 +1534,10 @@ final class TVBStore {
             }
         }
 
-        resources = bridge.resourceSnapshot(forProject: activeProjectId)
+        pollTickCount += 1
+        if pollTickCount % 5 == 0 {
+            resources = bridge.resourceSnapshot(forProject: activeProjectId)
+        }
     }
 
     private func observeThermalState() {
@@ -1134,15 +1546,16 @@ final class TVBStore {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 self?.thermalState = ProcessInfo.processInfo.thermalState
             }
         }
     }
 
     func requestNotificationPermission() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
-            Task { @MainActor in
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
                 self.notificationsEnabled = granted
                 self.showToast(granted ? "Queue alerts enabled" : "Notifications denied in Settings", isError: !granted)
             }
@@ -1150,9 +1563,9 @@ final class TVBStore {
     }
 
     private func checkNotificationStatus() {
-        UNUserNotificationCenter.current().getNotificationSettings { settings in
-            Task { @MainActor in
-                self.notificationsEnabled = (settings.authorizationStatus == .authorized)
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            Task { @MainActor [weak self] in
+                self?.notificationsEnabled = (settings.authorizationStatus == .authorized)
             }
         }
     }

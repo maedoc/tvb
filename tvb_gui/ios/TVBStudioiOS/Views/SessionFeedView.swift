@@ -6,19 +6,91 @@
 //
 
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Main Reactive Session Feed Tab
 
 struct SessionFeedView: View {
     @Environment(TVBStore.self) private var store
 
-    @State private var inspectingCellId: String? = nil
-    @State private var showComposerSheet = false
-    @State private var composerQuery = ""
-    @State private var showSavedSessionsSheet = false
-    @State private var expandedScene: ExpandedPlotItem? = nil
+    @State private var activeSheet: ActiveSheet? = nil
+    @State private var activeAlert: ActiveAlert? = nil
+    @State private var pendingPresentation: PendingPresentation? = nil
+    @State private var alertTextBuffer: String = ""
+
     @State private var foldedCells: Set<String> = []
     @State private var activeSceneByCell: [String: Int] = [:]
+
+    @State private var showFileImporter = false
+    @State private var fileImportTargetCellId: String? = nil
+
+    private enum ActiveSheet: Identifiable {
+        case inspector(cellId: String)
+        case composer(query: String)
+        case savedSessions
+        case projectLibrary
+        case nodeAssigner(cellId: String)
+        case modelParams(cellId: String)
+        case paramSpace(cellId: String, axisIndex: Int)
+        case expandedPlot(ExpandedPlotItem)
+
+        var id: String {
+            switch self {
+            case .inspector(let cid): return "inspector:\(cid)"
+            case .composer(let q): return "composer:\(q)"
+            case .savedSessions: return "savedSessions"
+            case .projectLibrary: return "projectLibrary"
+            case .nodeAssigner(let cid): return "nodeAssigner:\(cid)"
+            case .modelParams(let cid): return "modelParams:\(cid)"
+            case .paramSpace(let cid, let ax): return "paramSpace:\(cid):\(ax)"
+            case .expandedPlot(let item): return "plot:\(item.id.uuidString)"
+            }
+        }
+    }
+
+    private enum ActiveAlert: Identifiable {
+        case renameSession(initial: String)
+        case renameBranch(branchId: String, initial: String)
+        case inlineTextEdit(InlineTextEditTarget, initial: String)
+
+        var id: String {
+            switch self {
+            case .renameSession: return "renameSession"
+            case .renameBranch(let bid, _): return "renameBranch:\(bid)"
+            case .inlineTextEdit(let t, _): return "inlineEdit:\(t.id)"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .renameSession: return "Rename Session"
+            case .renameBranch: return "Rename Branch"
+            case .inlineTextEdit(let t, _): return t.title
+            }
+        }
+
+        var initialText: String {
+            switch self {
+            case .renameSession(let s): return s
+            case .renameBranch(_, let s): return s
+            case .inlineTextEdit(_, let s): return s
+            }
+        }
+
+        var placeholder: String {
+            switch self {
+            case .renameSession: return "Session Title"
+            case .renameBranch: return "Branch Name"
+            case .inlineTextEdit: return "Name or label"
+            }
+        }
+    }
+
+    private enum PendingPresentation {
+        case sheet(ActiveSheet)
+        case fileImporter(targetCellId: String?)
+        case alert(ActiveAlert)
+    }
 
     private var activeCells: [SessionCellModel] {
         store.sessionSnapshot.activeBranchCells
@@ -35,210 +107,412 @@ struct SessionFeedView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 14) {
-                        if activeCells.isEmpty {
-                            emptySessionHero
-                        } else {
-                            if store.sessionSnapshot.branches.count > 1,
-                               let br = store.sessionSnapshot.activeBranch,
-                               !br.forked_after_cell_id.isEmpty {
-                                branchLineageBanner(branch: br)
-                            }
+            feedScrollView
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    dockedComposerBar
+                }
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    sessionToolbarContent
+                }
+                .sheet(item: $activeSheet, onDismiss: handlePendingPresentation) { sheet in
+                    sheetContent(for: sheet)
+                }
+                .fileImporter(
+                    isPresented: $showFileImporter,
+                    allowedContentTypes: [.data, .archive, .zip, .commaSeparatedText, .plainText, .gzip],
+                    allowsMultipleSelection: false
+                ) { result in
+                    let targetCell = fileImportTargetCellId
+                    fileImportTargetCellId = nil
+                    switch result {
+                    case .success(let urls):
+                        if let url = urls.first {
+                            store.importFileIntoCell(cellId: targetCell, url: url)
+                        }
+                    case .failure(let err):
+                        Haptics.warning()
+                        store.showToast("Could not open file: \(err.localizedDescription)", isError: true)
+                    }
+                }
+                .alert(
+                    activeAlert?.title ?? "",
+                    isPresented: Binding(
+                        get: { activeAlert != nil },
+                        set: { if !$0 { activeAlert = nil } }
+                    ),
+                    presenting: activeAlert
+                ) { alert in
+                    TextField(alert.placeholder, text: $alertTextBuffer)
+                    Button("Save") {
+                        commitAlert(alert)
+                        activeAlert = nil
+                    }
+                    Button("Cancel", role: .cancel) {
+                        activeAlert = nil
+                    }
+                } message: { alert in
+                    alertMessage(for: alert)
+                }
+                .onChange(of: store.sessionSnapshot.session_id) { _, _ in
+                    foldedCells.removeAll()
+                    activeSceneByCell.removeAll()
+                }
+                .onAppear(perform: handleLaunchTriggers)
+        }
+    }
 
-                            ForEach(activeCells) { cell in
-                                SessionCellCard(
-                                    cell: cell,
-                                    spec: store.toolSpecsById[cell.tool_id],
-                                    isFocused: store.focusedCellId == cell.id,
-                                    isFolded: foldedCells.contains(cell.id),
-                                    activeSceneIndex: Binding(
-                                        get: { activeSceneByCell[cell.id] ?? cell.active_scene_idx },
-                                        set: { activeSceneByCell[cell.id] = $0 }
-                                    ),
-                                    onSelect: {
-                                        store.focusedCellId = cell.id
-                                        store.refreshNextSuggestions(anchorCellId: cell.id)
-                                    },
-                                    onRun: {
-                                        store.runCell(cellId: cell.id, cascade: true)
-                                    },
-                                    onFork: {
-                                        store.forkBranch(afterCellId: cell.id)
-                                    },
-                                    onInspect: {
-                                        store.focusedCellId = cell.id
-                                        inspectingCellId = cell.id
-                                    },
-                                    onToggleFold: {
-                                        if foldedCells.contains(cell.id) {
-                                            foldedCells.remove(cell.id)
-                                        } else {
-                                            foldedCells.insert(cell.id)
-                                        }
-                                        Haptics.light()
-                                    },
-                                    onDelete: {
-                                        store.removeCell(cellId: cell.id)
-                                    },
-                                    onExpandScene: { scene in
-                                        expandedScene = ExpandedPlotItem(
-                                            title: "#\(cell.seq_num) \(cell.title)",
-                                            scene: scene
-                                        )
-                                    }
-                                )
+    private func presentAlert(_ alert: ActiveAlert) {
+        alertTextBuffer = alert.initialText
+        activeAlert = alert
+    }
+
+    private func transitionFromSheet(to next: PendingPresentation) {
+        pendingPresentation = next
+        activeSheet = nil
+    }
+
+    private func handlePendingPresentation() {
+        guard let next = pendingPresentation else { return }
+        pendingPresentation = nil
+        switch next {
+        case .sheet(let sheet):
+            activeSheet = sheet
+        case .fileImporter(let targetCellId):
+            fileImportTargetCellId = targetCellId
+            showFileImporter = true
+        case .alert(let alert):
+            presentAlert(alert)
+        }
+    }
+
+    @ViewBuilder
+    private func sheetContent(for sheet: ActiveSheet) -> some View {
+        switch sheet {
+        case .inspector(let cellId):
+            CellInspectorSheet(
+                cellId: cellId,
+                onOpenNodeAssigner: {
+                    transitionFromSheet(to: .sheet(.nodeAssigner(cellId: cellId)))
+                },
+                onOpenModelParams: {
+                    transitionFromSheet(to: .sheet(.modelParams(cellId: cellId)))
+                },
+                onOpenParamSpace: { axisIdx in
+                    transitionFromSheet(to: .sheet(.paramSpace(cellId: cellId, axisIndex: axisIdx)))
+                },
+                onOpenFileImporter: {
+                    transitionFromSheet(to: .fileImporter(targetCellId: cellId))
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+
+        case .composer(let query):
+            ToolComposerSheet(
+                initialQuery: query,
+                anchorCellId: activeCells.last?.id ?? ""
+            ) { item in
+                insertSuggestedItem(item, fromSheet: true)
+            }
+
+        case .savedSessions:
+            SavedSessionsSheet(onRequestRenameCurrent: {
+                transitionFromSheet(to: .alert(.renameSession(initial: store.sessionSnapshot.title)))
+            })
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+
+        case .projectLibrary:
+            ProjectLibrarySheet()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+
+        case .nodeAssigner(let cellId):
+            NodeAssignerSheet(cellId: cellId)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+
+        case .modelParams(let cellId):
+            ModelParamEditorSheet(cellId: cellId)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+
+        case .paramSpace(let cellId, let axisIndex):
+            ParamSpacePickerSheet(cellId: cellId, axisIndex: axisIndex)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+
+        case .expandedPlot(let item):
+            FullScreenPlotSheet(item: item)
+        }
+    }
+
+    @ViewBuilder
+    private func alertMessage(for alert: ActiveAlert) -> some View {
+        switch alert {
+        case .renameSession:
+            Text("Update the human title for session \(shortSessionHash).")
+        case .renameBranch:
+            Text("Rename branch '\(activeBranchName)'.")
+        case .inlineTextEdit:
+            EmptyView()
+        }
+    }
+
+    private func commitAlert(_ alert: ActiveAlert) {
+        let trimmed = alertTextBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch alert {
+        case .renameSession:
+            store.setSessionTitle(trimmed)
+        case .renameBranch(let branchId, _):
+            store.renameBranch(branchId: branchId, name: trimmed)
+        case .inlineTextEdit(let target, _):
+            store.setCellParam(
+                cellId: target.cellId,
+                paramName: target.paramName,
+                value: .string(trimmed)
+            )
+            Haptics.success()
+        }
+    }
+
+    private var feedScrollView: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 14) {
+                    if activeCells.isEmpty {
+                        emptySessionHero
+                    } else {
+                        if store.sessionSnapshot.branches.count > 1,
+                           let br = store.sessionSnapshot.activeBranch,
+                           !br.forked_after_cell_id.isEmpty {
+                            branchLineageBanner(branch: br)
+                        }
+
+                        ForEach(activeCells) { cell in
+                            cellCardView(for: cell)
                                 .id(cell.id)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 10)
-                    .padding(.bottom, 20)
-                }
-                .background(Color(.systemGroupedBackground))
-                .onChange(of: store.focusedCellId) { _, newId in
-                    if let target = newId {
-                        withAnimation(.easeOut(duration: 0.25)) {
-                            proxy.scrollTo(target, anchor: .center)
                         }
                     }
                 }
-                .onAppear {
-                    if let target = store.focusedCellId {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            proxy.scrollTo(target, anchor: .center)
-                        }
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+                .padding(.bottom, 20)
+            }
+            .background(Color(.systemGroupedBackground))
+            .onChange(of: store.focusedCellId) { _, newId in
+                if let target = newId {
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        proxy.scrollTo(target, anchor: .center)
                     }
                 }
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                dockedComposerBar
-            }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        store.refreshSavedSessions()
-                        showSavedSessionsSheet = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(shortSessionHash)
-                                .font(.caption.weight(.semibold).monospaced())
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Color(.secondarySystemFill), in: Capsule())
-                        .foregroundStyle(.primary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Saved Sessions")
-                }
-
-                ToolbarItem(placement: .principal) {
-                    Menu {
-                        Section("Branches") {
-                            ForEach(store.sessionSnapshot.branches) { br in
-                                Button {
-                                    store.switchBranch(branchId: br.id)
-                                } label: {
-                                    Label(
-                                        br.name,
-                                        systemImage: br.id == store.sessionSnapshot.active_branch_id
-                                            ? "checkmark" : "arrow.triangle.branch"
-                                    )
-                                }
-                            }
-                        }
-                        Divider()
-                        Button {
-                            let anchor = store.focusedCellId ?? activeCells.last?.id ?? ""
-                            store.forkBranch(afterCellId: anchor)
-                        } label: {
-                            Label("Fork Branch Here", systemImage: "arrow.triangle.branch")
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.caption.weight(.semibold))
-                            Text(activeBranchName)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color(.tertiarySystemFill), in: Capsule())
-                    }
-                }
-
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if store.sessionSnapshot.stale_count > 0 {
-                        Button {
-                            store.runStaleCells()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 10, weight: .bold))
-                                Text("Run Stale (\(store.sessionSnapshot.stale_count))")
-                                    .font(.caption.weight(.bold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.orange.gradient, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    autoRerunPolicyMenu
-                }
-            }
-            .sheet(item: Binding(
-                get: { inspectingCellId.map { CellInspectorSelection(id: $0) } },
-                set: { inspectingCellId = $0?.id }
-            )) { sel in
-                CellInspectorSheet(cellId: sel.id)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-            }
-            .sheet(isPresented: $showComposerSheet) {
-                ToolComposerSheet(
-                    initialQuery: composerQuery,
-                    anchorCellId: store.focusedCellId ?? activeCells.last?.id ?? ""
-                ) { item in
-                    insertSuggestedItem(item)
-                }
-            }
-            .sheet(isPresented: $showSavedSessionsSheet) {
-                SavedSessionsSheet()
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-            }
-            .sheet(item: $expandedScene) { item in
-                FullScreenPlotSheet(item: item)
             }
             .onAppear {
-                if let cid = store.inspectorCellIdOnLaunch {
-                    store.inspectorCellIdOnLaunch = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        inspectingCellId = cid
-                    }
-                }
-                if store.openComposerOnLaunch {
-                    store.openComposerOnLaunch = false
-                    composerQuery = store.initialComposerQuery
-                    store.initialComposerQuery = ""
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        showComposerSheet = true
+                if let target = store.focusedCellId {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        proxy.scrollTo(target, anchor: .center)
                     }
                 }
             }
+        }
+    }
+
+    private func cellCardView(for cell: SessionCellModel) -> some View {
+        SessionCellCard(
+            cell: cell,
+            spec: store.toolSpecsById[cell.tool_id],
+            isFocused: store.focusedCellId == cell.id,
+            isFolded: foldedCells.contains(cell.id),
+            activeSceneIndex: Binding(
+                get: { activeSceneByCell[cell.id] ?? cell.active_scene_idx },
+                set: { activeSceneByCell[cell.id] = $0 }
+            ),
+            onSelect: {
+                store.focusedCellId = cell.id
+                store.refreshNextSuggestions(anchorCellId: cell.id)
+            },
+            onRun: {
+                store.runCell(cellId: cell.id, cascade: true)
+            },
+            onFork: {
+                store.forkBranch(afterCellId: cell.id)
+            },
+            onInspect: {
+                store.focusedCellId = cell.id
+                activeSheet = .inspector(cellId: cell.id)
+            },
+            onToggleFold: {
+                if foldedCells.contains(cell.id) {
+                    foldedCells.remove(cell.id)
+                } else {
+                    foldedCells.insert(cell.id)
+                }
+                Haptics.light()
+            },
+            onDelete: {
+                store.removeCell(cellId: cell.id)
+            },
+            onExpandScene: { scene in
+                activeSheet = .expandedPlot(ExpandedPlotItem(
+                    title: "#\(cell.seq_num) \(cell.title)",
+                    scene: scene
+                ))
+            },
+            onOpenNodeAssigner: {
+                store.focusedCellId = cell.id
+                activeSheet = .nodeAssigner(cellId: cell.id)
+            },
+            onOpenModelParams: {
+                store.focusedCellId = cell.id
+                activeSheet = .modelParams(cellId: cell.id)
+            },
+            onOpenParamSpace: { axisIdx in
+                store.focusedCellId = cell.id
+                activeSheet = .paramSpace(cellId: cell.id, axisIndex: axisIdx)
+            },
+            onOpenFileImporter: {
+                store.focusedCellId = cell.id
+                fileImportTargetCellId = cell.id
+                showFileImporter = true
+            },
+            onEditTextParam: { paramName, title, currentVal in
+                store.focusedCellId = cell.id
+                presentAlert(.inlineTextEdit(
+                    InlineTextEditTarget(
+                        cellId: cell.id,
+                        paramName: paramName,
+                        title: title
+                    ),
+                    initial: currentVal
+                ))
+            }
+        )
+    }
+
+    @ToolbarContentBuilder
+    private var sessionToolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button {
+                store.refreshSavedSessions()
+                activeSheet = .savedSessions
+            } label: {
+                HStack(spacing: 4) {
+                    Text(shortSessionHash)
+                        .font(.caption.weight(.semibold).monospaced())
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Color(.secondarySystemFill), in: Capsule())
+                .foregroundStyle(.primary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Saved Sessions")
+        }
+
+        ToolbarItem(placement: .principal) {
+            Menu {
+                Section("Branches") {
+                    ForEach(store.sessionSnapshot.branches) { br in
+                        Button {
+                            store.switchBranch(branchId: br.id)
+                        } label: {
+                            Label(
+                                br.name,
+                                systemImage: br.id == store.sessionSnapshot.active_branch_id
+                                    ? "checkmark" : "arrow.triangle.branch"
+                            )
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    let anchor = store.focusedCellId ?? activeCells.last?.id ?? ""
+                    store.forkBranch(afterCellId: anchor)
+                } label: {
+                    Label("Fork Branch Here", systemImage: "arrow.triangle.branch")
+                }
+                Button {
+                    presentAlert(.renameBranch(
+                        branchId: store.sessionSnapshot.active_branch_id,
+                        initial: activeBranchName
+                    ))
+                } label: {
+                    Label("Rename Branch...", systemImage: "pencil")
+                }
+                Button {
+                    presentAlert(.renameSession(initial: store.sessionSnapshot.title))
+                } label: {
+                    Label("Rename Session...", systemImage: "text.cursor")
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.caption.weight(.semibold))
+                    Text(activeBranchName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color(.tertiarySystemFill), in: Capsule())
+            }
+        }
+
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            if store.sessionSnapshot.stale_count > 0 {
+                Button {
+                    store.runStaleCells()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("Run Stale (\(store.sessionSnapshot.stale_count))")
+                            .font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.orange.gradient, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                store.refreshProjectLibrary()
+                activeSheet = .projectLibrary
+            } label: {
+                Image(systemName: "books.vertical")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .accessibilityLabel("Project Library")
+
+            autoRerunPolicyMenu
+        }
+    }
+
+    private func handleLaunchTriggers() {
+        if let cid = store.inspectorCellIdOnLaunch {
+            store.inspectorCellIdOnLaunch = nil
+            activeSheet = .inspector(cellId: cid)
+            return
+        }
+        if store.openComposerOnLaunch {
+            store.openComposerOnLaunch = false
+            let q = store.initialComposerQuery
+            store.initialComposerQuery = ""
+            activeSheet = .composer(query: q)
+            return
+        }
+        if store.openLibraryOnLaunch {
+            store.openLibraryOnLaunch = false
+            store.refreshProjectLibrary()
+            activeSheet = .projectLibrary
         }
     }
 
@@ -294,19 +568,25 @@ struct SessionFeedView: View {
         }
     }
 
-    // MARK: - Empty State Hero & Quick-Start Templates
+    // MARK: - Two-Zone Empty Welcome (Start from Scratch + Template Workflows)
 
     private var emptySessionHero: some View {
         VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {
                     Image(systemName: "sparkles.rectangle.stack.fill")
                         .font(.title2)
                         .foregroundStyle(.tint)
-                    Text("Reactive TVB Session")
-                        .font(.title3.weight(.bold))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(store.sessionSnapshot.title.isEmpty ? "Reactive TVB Session" : store.sessionSnapshot.title)
+                            .font(.title3.weight(.bold))
+                            .lineLimit(1)
+                        Text("Granular Workbench · \(store.toolSpecs.count) tools · \(store.workflowCount) flows")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                Text("Chain phase-plane dynamics, 3D brain visualization, whole-brain simulations, analyzers, adjoint fitting, and SBI in a live branched timeline.")
+                Text("Assemble custom connectomes, named neural mass regimes, multi-subnetwork Mosaics, bifurcation maps, sweeps & SBI.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -314,11 +594,69 @@ struct SessionFeedView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
 
-            Text("Quick-Start Templates")
+            // Zone 1 — Start from Scratch
+            Text("Start from Scratch")
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
                 .padding(.horizontal, 4)
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                scratchCard(
+                    title: "Load TVB 76",
+                    subtitle: "76-region human connectome",
+                    icon: "icloud.and.arrow.down.fill",
+                    tint: .blue
+                ) {
+                    store.addCell(toolId: "data.load_tvb_dataset", params: ["dataset": "conn_76"], afterCellId: "", autoRun: true)
+                }
+
+                scratchCard(
+                    title: "Import File",
+                    subtitle: ".npz · .zip · .h5",
+                    icon: "doc.badge.plus",
+                    tint: .green
+                ) {
+                    fileImportTargetCellId = nil
+                    showFileImporter = true
+                }
+
+                scratchCard(
+                    title: "Neural Regime",
+                    subtitle: "Configure mass model",
+                    icon: "waveform.path.ecg",
+                    tint: .pink
+                ) {
+                    store.addCell(toolId: "model.configure", params: ["preset": "MPR_Bistable"], afterCellId: "", autoRun: true)
+                }
+
+                scratchCard(
+                    title: "New Connectome",
+                    subtitle: "Synthetic N-region graph",
+                    icon: "circle.grid.cross.fill",
+                    tint: .teal
+                ) {
+                    store.addCell(toolId: "conn.synthetic", params: [:], afterCellId: "", autoRun: true)
+                }
+            }
+
+            // Zone 2 — Template Workflows
+            Text("Template Workflows")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+                .padding(.horizontal, 4)
+                .padding(.top, 2)
+
+            quickStartCard(
+                title: "Corticothalamic Sweep",
+                subtitle: "2-subnetwork Cortex + Thalamus Mosaic, bifurcation seeding, 2D param.space & sweep",
+                icon: "square.grid.2x2.fill",
+                tint: .purple,
+                badge: "Granular · 2D Sweep"
+            ) {
+                store.addWorkflow(workflowId: "workflow.corticothalamic_sweep", afterCellId: "", autoRun: true)
+            }
 
             quickStartCard(
                 title: "MPR Bifurcation Map",
@@ -327,7 +665,7 @@ struct SessionFeedView: View {
                 tint: .indigo,
                 badge: "3 Cells · < 0.2s"
             ) {
-                store.addWorkflow(workflowId: "workflow.mpr_bifurcation_map", autoRun: true)
+                store.addWorkflow(workflowId: "workflow.mpr_bifurcation_map", afterCellId: "", autoRun: true)
             }
 
             quickStartCard(
@@ -337,27 +675,45 @@ struct SessionFeedView: View {
                 tint: .blue,
                 badge: "2 Cells · Metal 3D"
             ) {
-                let kitId = store.addCell(toolId: "data.create_synthetic_kit", autoRun: true)
-                store.addCell(toolId: "viz.brain", params: ["mode": "surface"], afterCellId: kitId, autoRun: true)
-            }
-
-            quickStartCard(
-                title: "Simulate & Analyze Pipeline",
-                subtitle: "Generate connectome kit, run Mosaic simulation, then compute FC, PSD & MSE",
-                icon: "chart.xyaxis.line",
-                tint: .teal,
-                badge: "5 Cells · End-to-End"
-            ) {
-                let anchor: String
-                if store.connectivities.isEmpty {
-                    anchor = store.addCell(toolId: "data.create_synthetic_kit", autoRun: true)
-                } else {
-                    anchor = ""
-                }
-                store.addWorkflow(workflowId: "workflow.simulate_and_analyze", afterCellId: anchor, autoRun: true)
+                _ = store.addCell(toolId: "data.create_synthetic_kit", afterCellId: "", autoRun: true)
+                store.addCell(toolId: "viz.brain", params: ["mode": "surface"], afterCellId: "", autoRun: true)
             }
         }
         .padding(.top, 4)
+    }
+
+    private func scratchCard(
+        title: String,
+        subtitle: String,
+        icon: String,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 8) {
+                Image(systemName: icon)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background(tint.gradient, in: RoundedRectangle(cornerRadius: 10))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
+        }
+        .buttonStyle(.plain)
     }
 
     private func quickStartCard(
@@ -481,8 +837,7 @@ struct SessionFeedView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    composerQuery = ""
-                    showComposerSheet = true
+                    activeSheet = .composer(query: "")
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "plus.circle.fill")
@@ -492,7 +847,7 @@ struct SessionFeedView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("23 tools · 6 flows")
+                        Text("\(store.toolSpecs.count) tools · \(store.workflowCount) flows")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.tertiary)
                     }
@@ -518,18 +873,29 @@ struct SessionFeedView: View {
         return String(item.title.prefix(20)) + "…"
     }
 
-    private func insertSuggestedItem(_ item: SuggestedToolItem) {
-        let anchor = store.focusedCellId ?? activeCells.last?.id ?? ""
+    private func insertSuggestedItem(_ item: SuggestedToolItem, fromSheet: Bool = false) {
+        // Always append to tail (`afterCellId: ""`) so incremental Mosaic pipes never accidentally split.
         if item.is_workflow {
-            store.addWorkflow(workflowId: item.id, afterCellId: anchor, autoRun: true)
+            store.addWorkflow(workflowId: item.id, afterCellId: "", autoRun: true)
+        } else if item.id == "data.import_file" {
+            let cid = store.addCell(toolId: item.id, afterCellId: "", autoRun: false)
+            if fromSheet {
+                pendingPresentation = .fileImporter(targetCellId: cid)
+            } else {
+                fileImportTargetCellId = cid
+                showFileImporter = true
+            }
         } else {
-            store.addCell(toolId: item.id, afterCellId: anchor, autoRun: true)
+            store.addCell(toolId: item.id, afterCellId: "", autoRun: true)
         }
     }
 }
 
-private struct CellInspectorSelection: Identifiable {
-    let id: String
+private struct InlineTextEditTarget: Identifiable {
+    var id: String { "\(cellId)-\(paramName)" }
+    let cellId: String
+    let paramName: String
+    let title: String
 }
 
 private struct ExpandedPlotItem: Identifiable {
@@ -556,6 +922,11 @@ private struct SessionCellCard: View {
     let onToggleFold: () -> Void
     let onDelete: () -> Void
     let onExpandScene: (WBPlot2DScene) -> Void
+    let onOpenNodeAssigner: () -> Void
+    let onOpenModelParams: () -> Void
+    let onOpenParamSpace: (Int) -> Void
+    let onOpenFileImporter: () -> Void
+    let onEditTextParam: (String, String, String) -> Void
 
     private var statusInfo: (text: String, color: Color) {
         switch cell.state {
@@ -583,6 +954,14 @@ private struct SessionCellCard: View {
 
             if !isFolded {
                 parameterChipsStrip
+
+                if let mosaicSummary = MosaicSummaryInfo.parse(from: cell) {
+                    MosaicPipelineBannerView(
+                        cell: cell,
+                        summary: mosaicSummary,
+                        onOpenNodeAssigner: onOpenNodeAssigner
+                    )
+                }
 
                 if !cell.error.isEmpty {
                     HStack(alignment: .top, spacing: 6) {
@@ -626,6 +1005,7 @@ private struct SessionCellCard: View {
             Button(action: onRun) {
                 Label("Run Cell", systemImage: "play.fill")
             }
+            .disabled(cell.isRunningOrQueued)
             Button(action: onInspect) {
                 Label("Inspect Parameters & Logs", systemImage: "slider.horizontal.3")
             }
@@ -683,22 +1063,29 @@ private struct SessionCellCard: View {
             .background(statusInfo.color.opacity(0.14), in: Capsule())
 
             HStack(spacing: 2) {
-                iconButton(systemImage: "play.fill", tint: .accentColor, label: "Run", action: onRun)
+                iconButton(systemImage: "play.fill", tint: .accentColor, label: "Run", disabled: cell.isRunningOrQueued, action: onRun)
                 iconButton(systemImage: "arrow.triangle.branch", tint: .purple, label: "Fork", action: onFork)
                 iconButton(systemImage: "info.circle", tint: .secondary, label: "Inspect", action: onInspect)
             }
         }
     }
 
-    private func iconButton(systemImage: String, tint: Color, label: String, action: @escaping () -> Void) -> some View {
+    private func iconButton(
+        systemImage: String,
+        tint: Color,
+        label: String,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(tint)
+                .foregroundStyle(disabled ? tint.opacity(0.35) : tint)
                 .frame(width: 28, height: 28)
                 .background(Color(.tertiarySystemFill), in: Circle())
         }
         .buttonStyle(.plain)
+        .disabled(disabled)
         .accessibilityLabel(label)
     }
 
@@ -745,30 +1132,224 @@ private struct SessionCellCard: View {
 
         enum ChipAction {
             case openInspector
+            case openNodeAssigner
+            case openModelParams
+            case openParamSpace(axisIndex: Int)
+            case openFileImporter
+            case editText(paramName: String, title: String, current: String)
             case toggleBool(paramName: String, current: Bool)
             case cycleEnum(paramName: String, current: String, choices: [String])
+            case cyclePreset(current: String, choices: [String])
+            case cycleModel(current: String, choices: [String])
         }
+    }
+
+    private func formatBindingTarget(_ target: String) -> String {
+        if target.isEmpty { return "auto" }
+        if target.hasPrefix("cell:") {
+            let cid = String(target.dropFirst(5))
+            if let src = store.sessionSnapshot.cell(id: cid) {
+                return "#\(src.seq_num)"
+            }
+            return cid
+        }
+        if target.hasPrefix("gid:") {
+            let g = String(target.dropFirst(4))
+            if let lib = store.projectLibrary.first(where: { $0.gid == g }) {
+                return String(lib.displayName.prefix(12))
+            }
+            return String(g.prefix(6))
+        }
+        return target
+    }
+
+    private func stripUUIDPrefix(_ filename: String) -> String {
+        // Strip either full 36-char UUID_ prefix or legacy 8-hex-char_ prefix
+        if let underIdx = filename.firstIndex(of: "_") {
+            let prefix = String(filename[..<underIdx])
+            let remainder = String(filename[filename.index(after: underIdx)...])
+            if !remainder.isEmpty {
+                if UUID(uuidString: prefix) != nil {
+                    return remainder
+                }
+                if prefix.count == 8 && prefix.allSatisfy({ $0.isHexDigit }) {
+                    return remainder
+                }
+            }
+        }
+        return filename
     }
 
     private func buildInlineChips() -> [ParamChip] {
         var out: [ParamChip] = []
+        var consumedParams: Set<String> = []
+        var consumedBindings: Set<String> = []
 
-        // 1. Input bindings first (e.g. [mosaic ← #1])
-        for (port, target) in cell.input_bindings.sorted(by: { $0.key < $1.key }) {
-            let shortPort = port.replacingOccurrences(of: "_gid", with: "")
-            let targetDisplay: String
-            if target.hasPrefix("cell:") {
-                let cid = String(target.dropFirst(5))
-                if let src = store.sessionSnapshot.cell(id: cid) {
-                    targetDisplay = "#\(src.seq_num)"
-                } else {
-                    targetDisplay = cid
+        // 0. Specialized Granular Action Chips per Tool
+        if cell.tool_id == "mosaic.add_subnetwork" {
+            let nameVal = cell.params["name"]?.stringValue ?? ""
+            out.append(ParamChip(
+                id: "sn_name",
+                label: "Name: \(nameVal.isEmpty ? "auto" : nameVal)",
+                tint: .purple,
+                isToggleable: false,
+                action: .editText(paramName: "name", title: "Subnetwork Name", current: nameVal)
+            ))
+            consumedParams.insert("name")
+
+            let nodesDisplay: String = {
+                if let explicit = cell.params["nodes"]?.stringValue, !explicit.isEmpty {
+                    return explicit.count > 14 ? String(explicit.prefix(12)) + "…" : explicit
                 }
-            } else if target.hasPrefix("gid:") {
-                targetDisplay = String(target.dropFirst(4).prefix(6))
-            } else {
-                targetDisplay = target
+                if let ms = MosaicSummaryInfo.parse(from: cell), let last = ms.subnets.last {
+                    return "\(last.nNodes)n"
+                }
+                return "auto"
+            }()
+            out.append(ParamChip(
+                id: "sn_nodes",
+                label: "Nodes: \(nodesDisplay)",
+                tint: .orange,
+                isToggleable: false,
+                action: .openNodeAssigner
+            ))
+            consumedParams.insert("nodes")
+            consumedParams.insert("node_start")
+            consumedParams.insert("node_end")
+
+            out.append(ParamChip(
+                id: "sn_mparams",
+                label: "Params (\(store.activeModelName(for: cell).prefix(6)))",
+                tint: .teal,
+                isToggleable: false,
+                action: .openModelParams
+            ))
+        } else if cell.tool_id == "model.configure" {
+            let lblVal = cell.params["label"]?.stringValue ?? ""
+            out.append(ParamChip(
+                id: "mc_label",
+                label: "Label: \(lblVal.isEmpty ? "auto" : lblVal)",
+                tint: .pink,
+                isToggleable: false,
+                action: .editText(paramName: "label", title: "Regime Label", current: lblVal)
+            ))
+            consumedParams.insert("label")
+
+            let regimeTarget = cell.input_bindings["dyn_range"] ?? ""
+            out.append(ParamChip(
+                id: "mc_regime",
+                label: "regime ← \(formatBindingTarget(regimeTarget))",
+                tint: .indigo,
+                isToggleable: false,
+                action: .openInspector
+            ))
+            consumedBindings.insert("dyn_range")
+
+            out.append(ParamChip(
+                id: "mc_mparams",
+                label: "Params",
+                tint: .teal,
+                isToggleable: false,
+                action: .openModelParams
+            ))
+        } else if cell.tool_id.hasPrefix("dyn.") {
+            let regimeTarget = cell.input_bindings["dyn_range"] ?? ""
+            out.append(ParamChip(
+                id: "dyn_regime",
+                label: "regime ← \(formatBindingTarget(regimeTarget))",
+                tint: .indigo,
+                isToggleable: false,
+                action: .openInspector
+            ))
+            consumedBindings.insert("dyn_range")
+
+            out.append(ParamChip(
+                id: "dyn_mparams",
+                label: "Params",
+                tint: .teal,
+                isToggleable: false,
+                action: .openModelParams
+            ))
+            if cell.tool_id == "dyn.phase_plane_2d" {
+                let lblVal = cell.params["label"]?.stringValue ?? ""
+                out.append(ParamChip(
+                    id: "dyn_label",
+                    label: "Label: \(lblVal.isEmpty ? "auto" : lblVal)",
+                    tint: .pink,
+                    isToggleable: false,
+                    action: .editText(paramName: "label", title: "Regime Label", current: lblVal)
+                ))
+                consumedParams.insert("label")
             }
+        } else if cell.tool_id == "mosaic.add_projection" {
+            let bidir = cell.params["bidirectional"]?.boolValue ?? false
+            out.append(ParamChip(
+                id: "proj_bidir",
+                label: bidir ? "Bidirectional: ON" : "Bidirectional: OFF",
+                tint: bidir ? .green : .secondary,
+                isToggleable: true,
+                action: .toggleBool(paramName: "bidirectional", current: bidir)
+            ))
+            consumedParams.insert("bidirectional")
+
+            let nameVal = cell.params["name"]?.stringValue ?? ""
+            out.append(ParamChip(
+                id: "proj_name",
+                label: "Name: \(nameVal.isEmpty ? "auto" : nameVal)",
+                tint: .purple,
+                isToggleable: false,
+                action: .editText(paramName: "name", title: "Projection Name", current: nameVal)
+            ))
+            consumedParams.insert("name")
+        } else if cell.tool_id == "param.space" {
+            let axes = cell.payload["parameter_space"]?.objectValue?["axes"]?.arrayValue ?? []
+            let k0 = cell.params["axis0_key"]?.stringValue
+                ?? (axes.first?.objectValue?["key"]?.stringValue ?? "auto")
+            let k1Raw = cell.params["axis1_key"]?.stringValue
+                ?? (axes.count > 1 ? axes[1].objectValue?["key"]?.stringValue : nil)
+                ?? (axes.count == 1 ? "none" : "auto")
+            out.append(ParamChip(
+                id: "ps_ax0",
+                label: "Axis 0: \(k0.isEmpty ? "auto" : k0)",
+                tint: .blue,
+                isToggleable: false,
+                action: .openParamSpace(axisIndex: 0)
+            ))
+            out.append(ParamChip(
+                id: "ps_ax1",
+                label: "Axis 1: \(k1Raw.isEmpty ? "auto" : k1Raw)",
+                tint: .indigo,
+                isToggleable: false,
+                action: .openParamSpace(axisIndex: 1)
+            ))
+            let seedDyn = cell.params["seed_from_dyn"]?.boolValue ?? true
+            out.append(ParamChip(
+                id: "ps_seed",
+                label: "Seed Dyn: \(seedDyn ? "ON" : "OFF")",
+                tint: seedDyn ? .green : .secondary,
+                isToggleable: true,
+                action: .toggleBool(paramName: "seed_from_dyn", current: seedDyn)
+            ))
+            consumedParams.formUnion(["axis0_key", "axis1_key", "seed_from_dyn"])
+        } else if cell.tool_id == "data.import_file" {
+            let p = cell.params["path"]?.stringValue ?? ""
+            let rawName = p.isEmpty ? "Choose File..." : URL(fileURLWithPath: p).lastPathComponent
+            let fname = p.isEmpty ? rawName : stripUUIDPrefix(rawName)
+            out.append(ParamChip(
+                id: "imp_file",
+                label: "File: \(fname.count > 18 ? String(fname.prefix(16)) + "…" : fname)",
+                tint: .green,
+                isToggleable: false,
+                action: .openFileImporter
+            ))
+            consumedParams.insert("path")
+        }
+
+        // 1. Input bindings (e.g. [mosaic ← #1])
+        for (port, target) in cell.input_bindings.sorted(by: { $0.key < $1.key }) {
+            if consumedBindings.contains(port) { continue }
+            let shortPort = port.replacingOccurrences(of: "_gid", with: "")
+            let targetDisplay = formatBindingTarget(target)
             out.append(ParamChip(
                 id: "bind_\(port)",
                 label: "\(shortPort) ← \(targetDisplay)",
@@ -779,22 +1360,23 @@ private struct SessionCellCard: View {
         }
 
         // 2. Nested model sub-params (e.g. eta: -5.0, J: 15.0)
-        if let sub = cell.params["params"]?.objectValue {
-            for key in sub.keys.sorted() {
+        let subDict = cell.params["params"]?.objectValue ?? cell.params["model_params"]?.objectValue
+        if let sub = subDict {
+            for key in sub.keys.sorted().prefix(4) {
                 guard let val = sub[key] else { continue }
                 out.append(ParamChip(
                     id: "mparam_\(key)",
                     label: "\(key): \(val.compactDisplay)",
                     tint: .teal,
                     isToggleable: false,
-                    action: .openInspector
+                    action: .openModelParams
                 ))
             }
         }
 
         // 3. ToolSpec parameters (non-binding, non-empty)
         if let spec {
-            for p in spec.params where p.kind != "datatype_ref" {
+            for p in spec.params where p.kind != "datatype_ref" && !consumedParams.contains(p.name) {
                 let rawVal = cell.params[p.name] ?? p.defaultValue
                 guard let val = rawVal else { continue }
                 if case .object = val { continue }
@@ -811,13 +1393,35 @@ private struct SessionCellCard: View {
                     ))
                 } else if p.kind == "enum", let choices = p.choices, !choices.isEmpty,
                           let cur = val.stringValue {
-                    out.append(ParamChip(
-                        id: "p_\(p.name)",
-                        label: "\(p.name): \(cur)",
-                        tint: .blue,
-                        isToggleable: true,
-                        action: .cycleEnum(paramName: p.name, current: cur, choices: choices)
-                    ))
+                    if p.name == "preset" && cell.tool_id == "model.configure" {
+                        out.append(ParamChip(
+                            id: "p_\(p.name)",
+                            label: "preset: \(cur)",
+                            tint: .blue,
+                            isToggleable: true,
+                            action: .cyclePreset(current: cur, choices: choices)
+                        ))
+                    } else if p.name == "model" &&
+                                (cell.tool_id == "model.configure" ||
+                                 cell.tool_id == "mosaic.add_subnetwork" ||
+                                 cell.tool_id.hasPrefix("dyn.")) {
+                        let displayedModel = store.activeModelName(for: cell)
+                        out.append(ParamChip(
+                            id: "p_\(p.name)",
+                            label: "model: \(displayedModel)",
+                            tint: .blue,
+                            isToggleable: true,
+                            action: .cycleModel(current: displayedModel, choices: choices)
+                        ))
+                    } else {
+                        out.append(ParamChip(
+                            id: "p_\(p.name)",
+                            label: "\(p.name): \(cur)",
+                            tint: .blue,
+                            isToggleable: true,
+                            action: .cycleEnum(paramName: p.name, current: cur, choices: choices)
+                        ))
+                    }
                 } else {
                     out.append(ParamChip(
                         id: "p_\(p.name)",
@@ -827,7 +1431,7 @@ private struct SessionCellCard: View {
                         action: .openInspector
                     ))
                 }
-                if out.count >= 8 { break }
+                if out.count >= 10 { break }
             }
         }
 
@@ -838,6 +1442,21 @@ private struct SessionCellCard: View {
         switch chip.action {
         case .openInspector:
             onInspect()
+        case .openNodeAssigner:
+            Haptics.selection()
+            onOpenNodeAssigner()
+        case .openModelParams:
+            Haptics.selection()
+            onOpenModelParams()
+        case .openParamSpace(let axisIdx):
+            Haptics.selection()
+            onOpenParamSpace(axisIdx)
+        case .openFileImporter:
+            Haptics.selection()
+            onOpenFileImporter()
+        case .editText(let paramName, let title, let current):
+            Haptics.selection()
+            onEditTextParam(paramName, title, current)
         case .toggleBool(let name, let cur):
             Haptics.selection()
             store.setCellParam(cellId: cell.id, paramName: name, value: .bool(!cur))
@@ -846,6 +1465,16 @@ private struct SessionCellCard: View {
             let idx = choices.firstIndex(of: cur) ?? -1
             let next = choices[(idx + 1) % choices.count]
             store.setCellParam(cellId: cell.id, paramName: name, value: .string(next))
+        case .cyclePreset(let cur, let choices):
+            Haptics.selection()
+            let idx = choices.firstIndex(of: cur) ?? -1
+            let next = choices[(idx + 1) % choices.count]
+            store.setCellPreset(cellId: cell.id, preset: next)
+        case .cycleModel(let cur, let choices):
+            Haptics.selection()
+            let idx = choices.firstIndex(of: cur) ?? -1
+            let next = choices[(idx + 1) % choices.count]
+            store.setCellModel(cellId: cell.id, model: next)
         }
     }
 
@@ -857,7 +1486,12 @@ private struct SessionCellCard: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             if cell.scenes.count > 1 {
-                Picker("Scene", selection: $activeSceneIndex) {
+                Picker("Scene", selection: Binding(
+                    get: { clampedIdx },
+                    set: { newIdx in
+                        activeSceneIndex = min(max(0, newIdx), max(0, cell.scenes.count - 1))
+                    }
+                )) {
                     ForEach(0..<cell.scenes.count, id: \.self) { i in
                         let sc = cell.scenes[i]
                         Text(sc.title.isEmpty ? "Plot \(i + 1)" : shortTabLabel(sc.title)).tag(i)
@@ -947,33 +1581,11 @@ private struct SessionCellCard: View {
     }
 
     private func shortTypeBadge(_ raw: String) -> String {
-        let clean = raw.replacingOccurrences(of: "Index", with: "")
-        switch clean {
-        case "Connectivity": return "CONN"
-        case "Surface": return "SURF"
-        case "RegionMapping": return "RMAP"
-        case "MosaicNetwork", "MosaicConfig": return "MOSA"
-        case "SimulationBank": return "BANK"
-        case "AmortizedPosterior": return "POST"
-        case "PosteriorCalibrationReport": return "CAL"
-        case "PosteriorResult": return "INF"
-        case "CorrelationCoefficients": return "FC"
-        case "FourierSpectrum": return "PSD"
-        case "MultiscaleEntropy": return "MSE"
-        case "DataTypeGroup": return "PSE"
-        default:
-            if clean.hasPrefix("TimeSeries") { return "TS" }
-            if clean.hasPrefix("Sensors") { return "SENS" }
-            return String(clean.prefix(6)).uppercased()
-        }
+        TVBDatatypeMatching.shortBadge(raw)
     }
 
     private func badgeColor(_ raw: String) -> Color {
-        if raw.contains("Connectivity") || raw.contains("Surface") || raw.contains("RegionMapping") { return .blue }
-        if raw.contains("TimeSeries") { return .green }
-        if raw.contains("Mosaic") { return .indigo }
-        if raw.contains("Posterior") || raw.contains("Bank") { return .purple }
-        return .teal
+        TVBDatatypeMatching.badgeColor(raw)
     }
 }
 
@@ -1004,16 +1616,20 @@ private struct EmbeddedBrainCellView: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            Picker("Mode", selection: $brainMode) {
+            Picker("Mode", selection: Binding(
+                get: { brainMode },
+                set: { newMode in
+                    guard newMode != brainMode else { return }
+                    brainMode = newMode
+                    Haptics.selection()
+                    rebuildMesh(overrideMode: newMode)
+                }
+            )) {
                 ForEach(BrainVizMode.allCases) { m in
                     Text(m.label).tag(m)
                 }
             }
             .pickerStyle(.segmented)
-            .onChange(of: brainMode) { _, newMode in
-                Haptics.selection()
-                rebuildMesh(overrideMode: newMode)
-            }
 
             ZStack(alignment: .bottom) {
                 if meshPayload != nil {
@@ -1134,11 +1750,13 @@ private struct EmbeddedBrainCellView: View {
         let splitHemi = cell.payload["split_hemispheres"]?.boolValue ?? cell.params["split_hemispheres"]?.boolValue ?? false
 
         guard connGid != nil || surfGid != nil else {
+            stopPlayback()
+            scrubTimeIdx = 0
             meshPayload = nil
             return
         }
         dynamicVertexData = nil
-        meshPayload = store.bridge.buildBrainMesh(
+        let built = store.bridge.buildBrainMesh(
             withSurfaceGid: surfGid,
             regionMappingGid: rmGid,
             connectivityGid: connGid,
@@ -1155,6 +1773,14 @@ private struct EmbeddedBrainCellView: View {
             stateVarIndex: 0,
             selectedRegion: selectedRegion
         )
+        meshPayload = built
+        if built.nTimeSteps <= 1 {
+            stopPlayback()
+            scrubTimeIdx = 0
+        } else if scrubTimeIdx < 0 || scrubTimeIdx >= built.nTimeSteps {
+            scrubTimeIdx = min(max(0, scrubTimeIdx), built.nTimeSteps - 1)
+            updateColorsFast()
+        }
     }
 
     private func nonEmpty(_ s: String?) -> String? {
@@ -1200,6 +1826,16 @@ private struct CellInspectorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let cellId: String
+    let onOpenNodeAssigner: () -> Void
+    let onOpenModelParams: () -> Void
+    let onOpenParamSpace: (Int) -> Void
+    let onOpenFileImporter: () -> Void
+
+    @State private var modelSliderDrafts: [String: Double] = [:]
+    @State private var floatSliderDrafts: [String: Double] = [:]
+    @State private var intSliderDrafts: [String: Int] = [:]
+    @State private var stringDrafts: [String: String] = [:]
+    @FocusState private var focusedStringParam: String?
 
     private var cell: SessionCellModel? {
         store.sessionSnapshot.cell(id: cellId)
@@ -1211,8 +1847,12 @@ private struct CellInspectorSheet: View {
     }
 
     private var modelMeta: TVBModelMetaInfo? {
-        guard let modelName = cell?.params["model"]?.stringValue else { return nil }
-        return store.modelCatalog.first(where: { $0.name == modelName })
+        guard let cell else { return nil }
+        let mname = store.activeModelName(for: cell)
+        if cell.tool_id == "model.configure" || cell.tool_id == "mosaic.add_subnetwork" || cell.tool_id.hasPrefix("dyn.") {
+            return store.modelCatalog.first(where: { $0.name == mname })
+        }
+        return nil
     }
 
     var body: some View {
@@ -1220,6 +1860,41 @@ private struct CellInspectorSheet: View {
             if let cell {
                 Form {
                     headerSection(cell)
+
+                    if cell.tool_id == "mosaic.add_subnetwork" ||
+                       cell.tool_id == "model.configure" ||
+                       cell.tool_id.hasPrefix("dyn.") ||
+                       cell.tool_id == "param.space" ||
+                       cell.tool_id == "data.import_file" {
+                        Section("Granular Editors") {
+                            if cell.tool_id == "mosaic.add_subnetwork" {
+                                Button(action: onOpenNodeAssigner) {
+                                    Label("Assign Regions / Nodes...", systemImage: "checklist")
+                                }
+                            }
+                            if cell.tool_id == "model.configure" ||
+                               cell.tool_id == "mosaic.add_subnetwork" ||
+                               cell.tool_id.hasPrefix("dyn.") {
+                                Button(action: onOpenModelParams) {
+                                    Label("Edit Model Parameters (\(store.activeModelName(for: cell)))...",
+                                          systemImage: "slider.horizontal.3")
+                                }
+                            }
+                            if cell.tool_id == "param.space" {
+                                Button { onOpenParamSpace(0) } label: {
+                                    Label("Pick Axis 0 Parameter & Prior...", systemImage: "arrow.left.and.right")
+                                }
+                                Button { onOpenParamSpace(1) } label: {
+                                    Label("Pick Axis 1 Parameter / 1D...", systemImage: "arrow.up.and.down")
+                                }
+                            }
+                            if cell.tool_id == "data.import_file" {
+                                Button(action: onOpenFileImporter) {
+                                    Label("Choose File (.npz / .zip / .h5)...", systemImage: "doc.badge.plus")
+                                }
+                            }
+                        }
+                    }
 
                     if let desc = spec?.description, !desc.isEmpty {
                         Section("Tool Documentation") {
@@ -1287,16 +1962,26 @@ private struct CellInspectorSheet: View {
                 }
                 .navigationTitle("#\(cell.seq_num) \(cell.title)")
                 .navigationBarTitleDisplayMode(.inline)
+                .onChange(of: focusedStringParam) { oldParam, _ in
+                    if let prev = oldParam {
+                        commitStringDraft(paramName: prev)
+                    }
+                }
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         Button {
+                            flushAllStringDrafts()
                             store.runCell(cellId: cell.id, cascade: true)
                         } label: {
                             Label("Run", systemImage: "play.fill")
                         }
+                        .disabled(cell.isRunningOrQueued)
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { dismiss() }
+                        Button("Done") {
+                            flushAllStringDrafts()
+                            dismiss()
+                        }
                     }
                 }
             } else {
@@ -1406,8 +2091,10 @@ private struct CellInspectorSheet: View {
     private func modelParamSliderRow(cell: SessionCellModel, param: TVBModelParamInfo) -> some View {
         let lo = min(param.lo, param.hi)
         let hi = max(lo + 1e-4, param.hi)
-        let subDict = cell.params["params"]?.objectValue ?? [:]
-        let cur = subDict[param.name]?.doubleValue ?? param.defaultVal
+        let dictKey = (cell.tool_id == "mosaic.add_subnetwork") ? "model_params" : "params"
+        let subDict = cell.params[dictKey]?.objectValue ?? [:]
+        let storedVal = subDict[param.name]?.doubleValue ?? param.defaultVal
+        let cur = modelSliderDrafts[param.name] ?? storedVal
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
@@ -1420,12 +2107,17 @@ private struct CellInspectorSheet: View {
             }
             Slider(
                 value: Binding(
-                    get: { max(lo, min(hi, cur)) },
+                    get: { max(lo, min(hi, modelSliderDrafts[param.name] ?? storedVal)) },
                     set: { newVal in
-                        store.setCellModelSubparam(cellId: cell.id, key: param.name, value: newVal)
+                        modelSliderDrafts[param.name] = newVal
                     }
                 ),
-                in: lo...hi
+                in: lo...hi,
+                onEditingChanged: { editing in
+                    if !editing, let finalVal = modelSliderDrafts.removeValue(forKey: param.name) {
+                        store.setCellModelParamValue(cellId: cell.id, dictKey: dictKey, key: param.name, value: finalVal)
+                    }
+                }
             )
             HStack {
                 Text(String(format: "%.3g", lo))
@@ -1459,13 +2151,33 @@ private struct CellInspectorSheet: View {
                 }
             }
         } else if param.kind == "enum", let choices = param.choices, !choices.isEmpty {
+            let isPreset = (param.name == "preset" && cell.tool_id == "model.configure")
+            let isModel = (param.name == "model" &&
+                           (cell.tool_id == "model.configure" ||
+                            cell.tool_id == "mosaic.add_subnetwork" ||
+                            cell.tool_id.hasPrefix("dyn.")))
+            let selectedChoice: String = {
+                if isModel { return store.activeModelName(for: cell) }
+                return current.stringValue ?? choices[0]
+            }()
             VStack(alignment: .leading, spacing: 4) {
                 Picker(param.label, selection: Binding(
-                    get: { current.stringValue ?? choices[0] },
-                    set: { store.setCellParam(cellId: cell.id, paramName: param.name, value: .string($0)) }
+                    get: { selectedChoice },
+                    set: { newChoice in
+                        if isPreset {
+                            store.setCellPreset(cellId: cell.id, preset: newChoice)
+                        } else if isModel {
+                            store.setCellModel(cellId: cell.id, model: newChoice)
+                        } else {
+                            store.setCellParam(cellId: cell.id, paramName: param.name, value: .string(newChoice))
+                        }
+                    }
                 )) {
                     ForEach(choices, id: \.self) { ch in
                         Text(ch).tag(ch)
+                    }
+                    if !choices.contains(selectedChoice) {
+                        Text(selectedChoice).tag(selectedChoice)
                     }
                 }
                 if !param.description.isEmpty {
@@ -1473,9 +2185,10 @@ private struct CellInspectorSheet: View {
                 }
             }
         } else if param.kind == "float" {
-            let cur = current.doubleValue ?? param.defaultValue?.doubleValue ?? 0.0
-            let lo = param.has_range ? min(param.min, param.max) : min(cur - 5.0, 0.0)
-            let hi = param.has_range ? max(lo + 1e-4, param.max) : max(cur + 5.0, 1.0)
+            let storedVal = current.doubleValue ?? param.defaultValue?.doubleValue ?? 0.0
+            let cur = floatSliderDrafts[param.name] ?? storedVal
+            let lo = param.has_range ? min(param.min, param.max) : min(storedVal - 5.0, 0.0)
+            let hi = param.has_range ? max(lo + 1e-4, param.max) : max(storedVal + 5.0, 1.0)
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(param.label).font(.subheadline.weight(.medium))
@@ -1486,10 +2199,15 @@ private struct CellInspectorSheet: View {
                 }
                 Slider(
                     value: Binding(
-                        get: { max(lo, min(hi, cur)) },
-                        set: { store.setCellParam(cellId: cell.id, paramName: param.name, value: .double($0)) }
+                        get: { max(lo, min(hi, floatSliderDrafts[param.name] ?? storedVal)) },
+                        set: { floatSliderDrafts[param.name] = $0 }
                     ),
-                    in: lo...hi
+                    in: lo...hi,
+                    onEditingChanged: { editing in
+                        if !editing, let finalVal = floatSliderDrafts.removeValue(forKey: param.name) {
+                            store.setCellParam(cellId: cell.id, paramName: param.name, value: .double(finalVal))
+                        }
+                    }
                 )
                 HStack {
                     Text(String(format: "%.3g", lo))
@@ -1504,9 +2222,10 @@ private struct CellInspectorSheet: View {
             }
             .padding(.vertical, 2)
         } else if param.kind == "int" {
-            let cur = current.intValue ?? param.defaultValue?.intValue ?? 0
-            let lo = param.has_range ? Int(min(param.min, param.max)) : min(cur - 10, 0)
-            let hi = param.has_range ? max(lo + 1, Int(param.max)) : max(cur + 10, 10)
+            let storedVal = current.intValue ?? param.defaultValue?.intValue ?? 0
+            let cur = intSliderDrafts[param.name] ?? storedVal
+            let lo = param.has_range ? Int(min(param.min, param.max)) : min(storedVal - 10, 0)
+            let hi = param.has_range ? max(lo + 1, Int(param.max)) : max(storedVal + 10, 10)
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(param.label).font(.subheadline.weight(.medium))
@@ -1518,15 +2237,20 @@ private struct CellInspectorSheet: View {
                 if hi - lo <= 512 {
                     Slider(
                         value: Binding(
-                            get: { Double(max(lo, min(hi, cur))) },
-                            set: { store.setCellParam(cellId: cell.id, paramName: param.name, value: .int(Int($0.rounded()))) }
+                            get: { Double(max(lo, min(hi, intSliderDrafts[param.name] ?? storedVal))) },
+                            set: { intSliderDrafts[param.name] = Int($0.rounded()) }
                         ),
                         in: Double(lo)...Double(hi),
-                        step: 1
+                        step: 1,
+                        onEditingChanged: { editing in
+                            if !editing, let finalVal = intSliderDrafts.removeValue(forKey: param.name) {
+                                store.setCellParam(cellId: cell.id, paramName: param.name, value: .int(finalVal))
+                            }
+                        }
                     )
                 } else {
                     Stepper("\(cur)", value: Binding(
-                        get: { cur },
+                        get: { storedVal },
                         set: { store.setCellParam(cellId: cell.id, paramName: param.name, value: .int($0)) }
                     ), in: lo...hi)
                 }
@@ -1536,22 +2260,52 @@ private struct CellInspectorSheet: View {
             }
             .padding(.vertical, 2)
         } else if param.kind == "string" {
+            let storedStr = current.stringValue ?? ""
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(param.label).font(.subheadline.weight(.medium))
                     Spacer()
                     TextField(param.name, text: Binding(
-                        get: { current.stringValue ?? "" },
-                        set: { store.setCellParam(cellId: cell.id, paramName: param.name, value: .string($0)) }
+                        get: { stringDrafts[param.name] ?? storedStr },
+                        set: { stringDrafts[param.name] = $0 }
                     ))
+                    .focused($focusedStringParam, equals: param.name)
                     .multilineTextAlignment(.trailing)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .onSubmit {
+                        commitStringDraft(paramName: param.name)
+                    }
                 }
                 if !param.description.isEmpty {
                     Text(param.description).font(.caption2).foregroundStyle(.secondary)
                 }
             }
+        }
+    }
+
+    private func commitStringDraft(paramName: String) {
+        guard let draft = stringDrafts.removeValue(forKey: paramName),
+              let c = cell else { return }
+        let existing = c.params[paramName]?.stringValue ?? ""
+        if draft != existing {
+            store.setCellParam(cellId: c.id, paramName: paramName, value: .string(draft))
+        }
+    }
+
+    private func flushAllStringDrafts() {
+        focusedStringParam = nil
+        guard let c = cell, !stringDrafts.isEmpty else { return }
+        var patch: [String: JSONValue] = [:]
+        for (k, v) in stringDrafts {
+            let existing = c.params[k]?.stringValue ?? ""
+            if v != existing {
+                patch[k] = .string(v)
+            }
+        }
+        stringDrafts.removeAll()
+        if !patch.isEmpty {
+            store.setCellParams(cellId: c.id, patch: patch)
         }
     }
 
@@ -1591,8 +2345,8 @@ private struct ToolComposerSheet: View {
             VStack(spacing: 0) {
                 Picker("Filter", selection: $filterKind) {
                     Text("All").tag(0)
-                    Text("Tools (23)").tag(1)
-                    Text("Workflows (6)").tag(2)
+                    Text("Tools (\(store.toolSpecs.count))").tag(1)
+                    Text("Workflows (\(store.workflowCount))").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
@@ -1668,7 +2422,7 @@ private struct ToolComposerSheet: View {
             .navigationTitle("Add Tool or Workflow")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
-                        prompt: "Search 23 tools & 6 workflows (e.g. phase, sbi, fc)")
+                        prompt: "Search \(store.toolSpecs.count) tools & \(store.workflowCount) workflows (e.g. mosaic, regime, phase)")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
@@ -1689,12 +2443,32 @@ private struct SavedSessionsSheet: View {
     @Environment(TVBStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
+    let onRequestRenameCurrent: () -> Void
     @State private var newTitle = ""
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
+                Section("Current Session") {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(store.sessionSnapshot.title.isEmpty ? "Untitled Session" : store.sessionSnapshot.title)
+                                .font(.subheadline.weight(.semibold))
+                            Text("#\(store.sessionSnapshot.session_id.prefix(8)) · Branch: \(store.sessionSnapshot.activeBranch?.name ?? store.sessionSnapshot.active_branch_id)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Rename") {
+                            onRequestRenameCurrent()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                Section("Create New Session") {
                     HStack(spacing: 8) {
                         TextField("New session title (optional)", text: $newTitle)
                         Button {

@@ -10,6 +10,7 @@
 #include "src/tvb_runner.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -444,13 +445,43 @@ std::vector<int32_t> parse_node_selector_expr(const std::string& expr_raw,
       }
       return;
     }
-    // Slice "a:b" or range "a-b" or single integer "k"
+    // Strict integer parser using std::from_chars (rejects trailing garbage & overflow)
+    auto parse_int_strict = [](const std::string& s, int& out) -> bool {
+      if (s.empty()) return false;
+      size_t start = (s[0] == '-') ? 1u : 0u;
+      if (start >= s.size()) return false;
+      for (size_t k = start; k < s.size(); ++k) {
+        if (s[k] < '0' || s[k] > '9') return false;
+      }
+      int v = 0;
+      const char* first = s.data();
+      const char* last = first + s.size();
+      auto fc = std::from_chars(first, last, v);
+      if (fc.ec != std::errc{} || fc.ptr != last) return false;
+      out = v;
+      return true;
+    };
+
+    if (tok == "-") {
+      throw std::invalid_argument("Invalid node selector token '-'");
+    }
+
+    // Slice "a:b"
     const size_t colon = tok.find(':');
     if (colon != std::string::npos) {
+      if (tok.find(':', colon + 1) != std::string::npos) {
+        throw std::invalid_argument("Invalid slice token '" + tok + "' (expected start:end)");
+      }
       const std::string lhs = trim_s(tok.substr(0, colon));
       const std::string rhs = trim_s(tok.substr(colon + 1));
-      int a = lhs.empty() ? 0 : std::stoi(lhs);
-      int b = rhs.empty() ? N : std::stoi(rhs);
+      int a = 0;
+      int b = N;
+      if (!lhs.empty() && !parse_int_strict(lhs, a)) {
+        throw std::invalid_argument("Invalid slice start in node selector '" + tok + "'");
+      }
+      if (!rhs.empty() && !parse_int_strict(rhs, b)) {
+        throw std::invalid_argument("Invalid slice end in node selector '" + tok + "'");
+      }
       if (a < 0) a = N + a;
       if (b < 0) b = N + b;
       a = std::clamp(a, 0, N);
@@ -458,16 +489,45 @@ std::vector<int32_t> parse_node_selector_expr(const std::string& expr_raw,
       for (int i = a; i < b; ++i) picked.insert(i);
       return;
     }
+
+    // Inclusive non-negative numeric range "a-b" (skip region labels like "lh-V1")
+    const size_t dash = tok.find('-');
+    if (dash != std::string::npos && dash > 0 && tok.find('-', dash + 1) == std::string::npos) {
+      const std::string lhs = trim_s(tok.substr(0, dash));
+      const std::string rhs = trim_s(tok.substr(dash + 1));
+      auto all_ascii_digits = [](const std::string& s) {
+        if (s.empty()) return false;
+        for (char c : s) if (c < '0' || c > '9') return false;
+        return true;
+      };
+      if (all_ascii_digits(lhs) && all_ascii_digits(rhs)) {
+        int a = 0, b = 0;
+        if (!parse_int_strict(lhs, a) || !parse_int_strict(rhs, b)) {
+          throw std::invalid_argument("Node range out of integer bounds in '" + tok + "'");
+        }
+        if (a < 0 || b < 0 || a > b) {
+          throw std::invalid_argument("Invalid node range '" + tok + "'");
+        }
+        const int lo = std::clamp(a, 0, N);
+        const int hi = std::min(b, N - 1);
+        for (int i = lo; i <= hi; ++i) picked.insert(i);
+        return;
+      }
+    }
+
     // Try single integer index, else match region label substring
-    bool all_digits = !tok.empty();
+    bool looks_like_int = !tok.empty();
     for (size_t k = 0; k < tok.size(); ++k) {
-      if (!std::isdigit(static_cast<unsigned char>(tok[k])) && !(k == 0 && tok[k] == '-')) {
-        all_digits = false;
+      if (!(tok[k] >= '0' && tok[k] <= '9') && !(k == 0 && tok[k] == '-')) {
+        looks_like_int = false;
         break;
       }
     }
-    if (all_digits) {
-      int idx = std::stoi(tok);
+    if (looks_like_int) {
+      int idx = 0;
+      if (!parse_int_strict(tok, idx)) {
+        throw std::invalid_argument("Node index out of integer bounds: '" + tok + "'");
+      }
       if (idx < 0) idx = N + idx;
       if (idx >= 0 && idx < N) picked.insert(idx);
     } else {
@@ -769,7 +829,9 @@ ToolResult run_data_import_file(const WorkbenchContext& ctx, const nlohmann::jso
     std::string path = req.value("path", std::string());
     if (path.empty()) throw std::invalid_argument("data.import_file: 'path' is required (click [file: ...] to browse)");
     if (path.size() >= 2 && path[0] == '~' && (path[1] == '/' || path[1] == '\\')) {
-      if (const char* home = std::getenv("HOME")) {
+      const char* home = std::getenv("HOME");
+      if (!home || !*home) home = std::getenv("USERPROFILE");
+      if (home && *home) {
         path = std::string(home) + path.substr(1);
       }
     }
@@ -802,6 +864,8 @@ ToolResult run_data_import_file(const WorkbenchContext& ctx, const nlohmann::jso
         }
       } else if (datatype_matches_filter(ty, "TimeSeries")) {
         if (auto ts = ctx.dao->load_timeseries(ir.imported_gids[i])) {
+          res.payload["ts_gid"] = ts->gid.str();
+          res.payload["shape"] = ts->shape;
           res.scenes.push_back(make_timeseries_scene(*ts));
           break;
         }
@@ -1038,7 +1102,7 @@ ToolSpec spec_data_load_tvb_dataset() {
        "Standard tvb-data catalog ID (cached locally after first download)",
        "conn_76", 0, 0, false,
        {"conn_76", "starter_pack", "conn_66", "conn_96", "conn_192",
-        "cortex_16384", "rm_16k_76", "eeg_65", "proj_eeg_65_16k"}, ""},
+        "surf_16k", "rm_16k_76", "eeg_65", "proj_eeg_65_16k"}, ""},
   };
   return s;
 }
@@ -1050,7 +1114,8 @@ ToolResult run_data_load_tvb_dataset(const WorkbenchContext& ctx, const nlohmann
   res.tool_id = "data.load_tvb_dataset";
   try {
     require_dao(ctx, "data.load_tvb_dataset");
-    const std::string ds_id = req.value("dataset", std::string("conn_76"));
+    std::string ds_id = req.value("dataset", std::string("conn_76"));
+    if (ds_id == "cortex_16384") ds_id = "surf_16k";
     std::vector<std::string> gids;
     std::string err;
     std::string ds_name = ds_id;
@@ -1439,6 +1504,10 @@ ToolSpec spec_model_configure() {
       "so any subnetwork in this or another session can bind it by name.";
   s.exec_mode = ToolExecMode::Interactive;
   s.params = {
+      {"preset", "Literature Preset", ParamKind::Enum, "Optional curated dynamical regime seed (overrides default model/params when != custom)",
+       "custom", 0, 0, false,
+       {"custom", "MPR_Bistable", "MPR_Oscillatory", "SupHopf_Critical",
+        "G2D_Alpha", "Epileptor_Seizure", "JansenRit_Alpha", "WilsonCowan_Gamma"}, ""},
       {"label", "Regime Label", ParamKind::String, "Human name for this dynamical regime (e.g. MPR_Bistable, Thalamus_Alpha)", "", 0, 0, false, {}, ""},
       {"model", "Neural Mass Model", ParamKind::Enum, "TVB neural mass model", "MontbrioPazoRoxin", 0, 0, false, builtin_model_names(), ""},
       {"dyn_range", "Import From Regime/PhasePlane (optional)", ParamKind::DatatypeRef, "Optional upstream DynamicsRange or saved DynamicalRegime to seed from", "", 0, 0, false, {}, "DynamicsRange"},
@@ -1454,9 +1523,38 @@ ToolResult run_model_configure(const WorkbenchContext& ctx, const nlohmann::json
   ToolResult res;
   res.tool_id = "model.configure";
   try {
-    std::string model_name = req.value("model", std::string("MontbrioPazoRoxin"));
+    struct RegimePresetDef {
+      const char* id;
+      const char* model;
+      nlohmann::json params;
+      double dt;
+      double nsig;
+    };
+    static const std::vector<RegimePresetDef> kPresets = {
+        {"MPR_Bistable", "MontbrioPazoRoxin", {{"tau", 1.0}, {"Delta", 1.0}, {"eta", -5.0}, {"J", 15.0}, {"I", 0.0}}, 0.2, 0.001},
+        {"MPR_Oscillatory", "MontbrioPazoRoxin", {{"tau", 1.0}, {"Delta", 1.0}, {"eta", -2.5}, {"J", 15.0}, {"I", 0.0}}, 0.2, 0.001},
+        {"SupHopf_Critical", "SupHopf", {{"a", -0.02}, {"omega", 0.06283}}, 0.5, 0.005},
+        {"G2D_Alpha", "Generic2dOscillator", {{"tau", 1.0}, {"a", 0.0}, {"b", -2.0}, {"c", 0.0}, {"d", 0.02}, {"e", 3.0}, {"f", 1.0}, {"g", 0.0}, {"I", 0.0}}, 0.5, 0.001},
+        {"Epileptor_Seizure", "Epileptor", {{"x0", -1.6}, {"Iext", 3.1}, {"Iext2", 0.45}}, 0.2, 0.001},
+        {"JansenRit_Alpha", "JansenRit", {{"A", 3.25}, {"B", 22.0}, {"v0", 6.0}, {"mu", 0.22}}, 0.5, 0.001},
+        {"WilsonCowan_Gamma", "WilsonCowan", {{"c_ee", 16.0}, {"c_ei", 12.0}, {"c_ie", 15.0}, {"c_ii", 3.0}, {"P", 1.25}, {"Q", 0.0}}, 0.5, 0.001},
+    };
+
+    const std::string preset_id = req.value("preset", std::string("custom"));
+    const RegimePresetDef* preset_def = nullptr;
+    if (!preset_id.empty() && preset_id != "custom") {
+      for (const auto& pr : kPresets) {
+        if (preset_id == pr.id) {
+          preset_def = &pr;
+          break;
+        }
+      }
+    }
+
+    std::string model_name = preset_def ? std::string(preset_def->model)
+                                        : req.value("model", std::string("MontbrioPazoRoxin"));
     const bool has_dyn = req.contains("dyn_range") && req["dyn_range"].is_object();
-    if (has_dyn) {
+    if (!preset_def && has_dyn) {
       const std::string dm = req["dyn_range"].value("model", std::string());
       // Only adopt upstream model if caller didn't override away from default or matches
       if (!dm.empty() && (!req.contains("model") || model_name == "MontbrioPazoRoxin")) {
@@ -1469,10 +1567,15 @@ ToolResult run_model_configure(const WorkbenchContext& ctx, const nlohmann::json
       throw std::invalid_argument("model.configure: unknown neural mass model '" + model_name + "'");
     }
 
-    // Merge catalog defaults <- upstream dyn_range.params <- explicit req.params
+    // Merge catalog defaults <- preset params <- upstream dyn_range.params <- explicit req.params
     nlohmann::json merged = nlohmann::json::object();
     for (const auto& mp : cat->params) merged[mp.name] = mp.default_val;
-    if (has_dyn && req["dyn_range"].contains("params") && req["dyn_range"]["params"].is_object()) {
+    if (preset_def && preset_def->params.is_object()) {
+      for (auto it = preset_def->params.begin(); it != preset_def->params.end(); ++it) {
+        if (it.value().is_number() && merged.contains(it.key())) merged[it.key()] = it.value().get<double>();
+      }
+    }
+    if (!preset_def && has_dyn && req["dyn_range"].contains("params") && req["dyn_range"]["params"].is_object()) {
       for (auto it = req["dyn_range"]["params"].begin(); it != req["dyn_range"]["params"].end(); ++it) {
         if (it.value().is_number() && merged.contains(it.key())) {
           merged[it.key()] = it.value().get<double>();
@@ -1481,15 +1584,35 @@ ToolResult run_model_configure(const WorkbenchContext& ctx, const nlohmann::json
     }
     if (req.contains("params") && req["params"].is_object()) {
       for (auto it = req["params"].begin(); it != req["params"].end(); ++it) {
-        if (it.value().is_number()) merged[it.key()] = it.value().get<double>();
+        if (it.value().is_number() && merged.contains(it.key())) merged[it.key()] = it.value().get<double>();
       }
     }
 
     std::string label = req.value("label", std::string());
-    if (label.empty()) label = model_name + "_regime";
-    const double dt = std::clamp(req.value("dt", 0.2), 0.01, 5.0);
+    if (label.empty()) label = preset_def ? std::string(preset_def->id) : (model_name + "_regime");
+    double req_dt = req.value("dt", 0.2);
+    if (!std::isfinite(req_dt) || req_dt <= 0.0 ||
+        (preset_def && std::fabs(req_dt - 0.2) < 1e-12)) {
+      req_dt = preset_def ? preset_def->dt : 0.2;
+    } else if (!preset_def && has_dyn && std::fabs(req_dt - 0.2) < 1e-12 &&
+               req["dyn_range"].contains("dt") && req["dyn_range"]["dt"].is_number() &&
+               std::isfinite(req["dyn_range"]["dt"].get<double>()) &&
+               req["dyn_range"]["dt"].get<double>() > 0.0) {
+      req_dt = req["dyn_range"]["dt"].get<double>();
+    }
+    const double dt = std::clamp(req_dt, 0.01, 5.0);
     const double preview_ms = std::clamp(req.value("preview_ms", 120.0), 10.0, 2000.0);
-    const double nsig = std::clamp(req.value("noise_nsig", 0.001), 0.0, 0.5);
+    double req_nsig = req.value("noise_nsig", 0.001);
+    if (!std::isfinite(req_nsig) || req_nsig < 0.0 ||
+        (preset_def && std::fabs(req_nsig - 0.001) < 1e-12)) {
+      req_nsig = preset_def ? preset_def->nsig : 0.001;
+    } else if (!preset_def && has_dyn && std::fabs(req_nsig - 0.001) < 1e-12 &&
+               req["dyn_range"].contains("noise_nsig") && req["dyn_range"]["noise_nsig"].is_number() &&
+               std::isfinite(req["dyn_range"]["noise_nsig"].get<double>()) &&
+               req["dyn_range"]["noise_nsig"].get<double>() >= 0.0) {
+      req_nsig = req["dyn_range"]["noise_nsig"].get<double>();
+    }
+    const double nsig = std::clamp(req_nsig, 0.0, 0.5);
 
     // Fast 1-node C++ Brain-IR preview simulation across state variables (up to 4)
     const auto* minfo = tvb::ir::ModelRegistry::instance().find_by_name(model_name);
@@ -1521,6 +1644,10 @@ ToolResult run_model_configure(const WorkbenchContext& ctx, const nlohmann::json
           sn.params[pi] = static_cast<float>(merged[pn].get<double>());
         }
       }
+      if (minfo->derived_size > 0 &&
+          static_cast<int>(cat->default_derived.size()) == minfo->derived_size) {
+        sn.derived_data = cat->default_derived;
+      }
       for (int v = 0; v < n_sv; ++v) {
         sn.voi_specs.push_back(tvb::ir::VoiTerm{tvb::ir::VoiOp::Select, v, 0});
       }
@@ -1531,7 +1658,7 @@ ToolResult run_model_configure(const WorkbenchContext& ctx, const nlohmann::json
       ms.kind = tvb::ir::MonitorKind::TemporalAverage;
       ms.scope = tvb::ir::MonitorScope::Local;
       ms.subnet_idx = 0;
-      ms.period = std::max(dt, preview_ms / 300.0);
+      ms.period = std::max(1, static_cast<int>(std::ceil(preview_ms / (300.0 * dt)))) * dt;
       for (int v = 0; v < n_sv; ++v) ms.voi_indices.push_back(v);
 
       try {
@@ -1546,7 +1673,8 @@ ToolResult run_model_configure(const WorkbenchContext& ctx, const nlohmann::json
           const auto& data = chunks[0].data;
           const int n_emit = chunks[0].n_emit;
           const int n_v = plan->monitors[0].n_voi;
-          const double per = plan->monitors[0].period;
+          const int n_m = std::max(1, minfo->n_modes);
+          const double sample_dt = static_cast<double>(std::max(1, plan->monitors[0].istep)) * dt;
           static constexpr uint32_t kCols[4] = {0x38BDF8FFu, 0x22C55EFFu, 0xF59E0BFFu, 0xC084FCFFu};
           double ymin = std::numeric_limits<double>::infinity();
           double ymax = -std::numeric_limits<double>::infinity();
@@ -1558,11 +1686,11 @@ ToolResult run_model_configure(const WorkbenchContext& ctx, const nlohmann::json
             pl.color_rgba = kCols[v % 4];
             pl.width = 1.8f;
             for (int t = 0; t < n_emit; ++t) {
-              const size_t idx = static_cast<size_t>(t * n_v + v);
+              const size_t idx = static_cast<size_t>((t * n_v + v) * n_m);
               if (idx >= data.size()) break;
               const double yv = static_cast<double>(data[idx]);
               if (!std::isfinite(yv)) continue;
-              pl.xs.push_back(t * per);
+              pl.xs.push_back(t * sample_dt);
               pl.ys.push_back(yv);
               ymin = std::min(ymin, yv);
               ymax = std::max(ymax, yv);
@@ -1570,7 +1698,7 @@ ToolResult run_model_configure(const WorkbenchContext& ctx, const nlohmann::json
             if (pl.xs.size() >= 2u) sc.polylines.push_back(std::move(pl));
           }
           sc.x_min = 0.0;
-          sc.x_max = std::max(1.0, (n_emit - 1) * per);
+          sc.x_max = std::max(1.0, (n_emit - 1) * sample_dt);
           if (!std::isfinite(ymin) || ymax <= ymin) {
             sc.y_min = -1.0;
             sc.y_max = 1.0;
@@ -1595,20 +1723,27 @@ ToolResult run_model_configure(const WorkbenchContext& ctx, const nlohmann::json
     };
 
     res.ok = true;
-    res.created_types = {"DynamicalRegime", "DynamicsRange"};
+    res.created_types = {"DynamicsRange"};
     if (ctx.dao != nullptr && ctx.project_id > 0) {
       std::string regime_gid;
+      std::string store_err;
       if (ctx.dao->store_json_artifact(ctx.project_id, "DynamicalRegime", label,
                                        "[" + model_name + "]", dr.dump(2), &regime_gid,
-                                       /*upsert_by_title=*/true)) {
+                                       /*upsert_by_title=*/true, 0, {}, &store_err)) {
         dr["regime_gid"] = regime_gid;
         res.created_gids = {regime_gid};
+        res.created_types = {"DynamicalRegime"};
+      } else {
+        std::fprintf(stderr, "model.configure: failed storing DynamicalRegime '%s': %s\n",
+                     label.c_str(), store_err.c_str());
       }
     }
 
+    char dt_buf[32];
+    std::snprintf(dt_buf, sizeof(dt_buf), "%.3g", dt);
     res.summary = "Regime '" + label + "' (" + model_name + ", " +
                   std::to_string(merged.size()) + " params, dt=" +
-                  std::to_string(dt).substr(0, 4) + "ms)";
+                  std::string(dt_buf) + "ms)";
     res.payload = {
         {"label", label},
         {"model", model_name},
@@ -1744,21 +1879,60 @@ ToolResult run_mosaic_add_subnetwork(const WorkbenchContext& ctx, const nlohmann
         req["dyn_range"]["params"].is_object()) {
       for (auto it = req["dyn_range"]["params"].begin(); it != req["dyn_range"]["params"].end(); ++it) {
         if (it.value().is_number() && sn.model_params.count(it.key())) {
-          sn.model_params[it.key()] = it.value().get<double>();
+          const double v = it.value().get<double>();
+          if (std::isfinite(v)) sn.model_params[it.key()] = v;
         }
       }
     }
     if (req.contains("model_params") && req["model_params"].is_object()) {
       for (auto it = req["model_params"].begin(); it != req["model_params"].end(); ++it) {
-        if (it.value().is_number()) sn.model_params[it.key()] = it.value().get<double>();
+        if (!sn.model_params.count(it.key())) {
+          throw std::invalid_argument("mosaic.add_subnetwork: unknown model parameter '" +
+                                      it.key() + "' for model '" + sn.model_name + "'");
+        }
+        if (!it.value().is_number() || !std::isfinite(it.value().get<double>())) {
+          throw std::invalid_argument("mosaic.add_subnetwork: model parameter '" +
+                                      it.key() + "' must be a finite number");
+        }
+        sn.model_params[it.key()] = it.value().get<double>();
       }
     }
 
-    const double default_dt = (apply_dyn && has_dyn) ? req["dyn_range"].value("dt", 0.5) : 0.5;
-    const double default_nsig = (apply_dyn && has_dyn) ? req["dyn_range"].value("noise_nsig", 0.001) : 0.001;
-    sn.dt = std::clamp(req.value("dt", default_dt), 0.05, 5.0);
+    const bool dyn_has_dt = apply_dyn && has_dyn && req["dyn_range"].contains("dt") &&
+                            req["dyn_range"]["dt"].is_number() &&
+                            std::isfinite(req["dyn_range"]["dt"].get<double>()) &&
+                            req["dyn_range"]["dt"].get<double>() > 0.0;
+    const bool dyn_has_nsig = apply_dyn && has_dyn && req["dyn_range"].contains("noise_nsig") &&
+                              req["dyn_range"]["noise_nsig"].is_number() &&
+                              std::isfinite(req["dyn_range"]["noise_nsig"].get<double>()) &&
+                              req["dyn_range"]["noise_nsig"].get<double>() >= 0.0;
+    double req_dt = req.value("dt", 0.5);
+    const bool dt_is_default = (!std::isfinite(req_dt) || req_dt <= 0.0 || std::fabs(req_dt - 0.5) < 1e-12);
+    if (dt_is_default && dyn_has_dt) {
+      req_dt = req["dyn_range"]["dt"].get<double>();
+    } else if (dt_is_default && !mos.subnets.empty()) {
+      double existing_min_dt = mos.subnets[0].dt;
+      for (const auto& ex : mos.subnets) existing_min_dt = std::min(existing_min_dt, ex.dt);
+      const double ratio = (existing_min_dt > 0.0) ? (0.5 / existing_min_dt) : 1.0;
+      const bool commensurate = std::isfinite(ratio) && ratio >= 1.0 &&
+                                std::fabs(ratio - std::round(ratio)) <= 1e-6;
+      if (!commensurate && std::isfinite(existing_min_dt) && existing_min_dt > 0.0) {
+        req_dt = existing_min_dt;
+      } else if (!std::isfinite(req_dt) || req_dt <= 0.0) {
+        req_dt = 0.5;
+      }
+    } else if (!std::isfinite(req_dt) || req_dt <= 0.0) {
+      req_dt = 0.5;
+    }
+
+    double req_nsig = req.value("noise_nsig", 0.001);
+    if (!std::isfinite(req_nsig) || req_nsig < 0.0 ||
+        (dyn_has_nsig && std::fabs(req_nsig - 0.001) < 1e-12)) {
+      req_nsig = dyn_has_nsig ? req["dyn_range"]["noise_nsig"].get<double>() : 0.001;
+    }
+    sn.dt = std::clamp(req_dt, 0.05, 5.0);
     sn.intra_a = std::clamp(req.value("intra_a", 0.15), 0.0, 5.0);
-    sn.noise_nsig = std::clamp(req.value("noise_nsig", default_nsig), 0.0, 0.5);
+    sn.noise_nsig = std::clamp(req_nsig, 0.0, 0.5);
     sn.integrator = (sn.noise_nsig > 0.0) ? tvb::ir::IntegratorKind::HeunStochastic
                                           : tvb::ir::IntegratorKind::Heun;
 
@@ -1794,6 +1968,10 @@ ToolResult run_mosaic_add_subnetwork(const WorkbenchContext& ctx, const nlohmann
           mos.subnets[0].node_indices.clear();
           mos.subnets[0].node_indices.reserve(static_cast<size_t>(split));
           for (int i = 0; i < split; ++i) mos.subnets[0].node_indices.push_back(static_cast<int32_t>(i));
+          auto& sln = mos.subnets[0].stim_local_nodes;
+          sln.erase(std::remove_if(sln.begin(), sln.end(),
+                                   [split](int32_t ln) { return ln < 0 || ln >= split; }),
+                    sln.end());
           sn.node_indices.clear();
           sn.node_indices.reserve(static_cast<size_t>(N - split));
           for (int i = split; i < N; ++i) sn.node_indices.push_back(static_cast<int32_t>(i));
@@ -1869,7 +2047,7 @@ ToolSpec spec_mosaic_add_projection() {
       {"src_subnet", "Source Subnetwork", ParamKind::Int, "Source subnetwork index", 0, 0, 16, true, {}, ""},
       {"tgt_subnet", "Target Subnetwork", ParamKind::Int, "Target subnetwork index", 1, 0, 16, true, {}, ""},
       {"bidirectional", "Bidirectional (A <-> B)", ParamKind::Bool, "Also add reverse projection (tgt -> src) with the same coupling", false, 0, 1, false, {}, ""},
-      {"src_cvar", "Source Coupling Var", ParamKind::Int, "Source state/coupling variable index", 0, 0, 8, true, {}, ""},
+      {"src_cvar", "Source Coupling Var (-1=auto)", ParamKind::Int, "Source state/coupling variable index (-1 = model catalog default)", -1, -1, 8, true, {}, ""},
       {"tgt_cvar", "Target Coupling Channel", ParamKind::Int, "Target coupling channel index", 0, 0, 8, true, {}, ""},
       {"coupling_a", "Coupling (a)", ParamKind::Float, "Linear coupling strength a", 0.05, 0.0, 5.0, true, {}, ""},
       {"scale", "Scale", ParamKind::Float, "Multiplicative projection scale", 1.0, 0.0, 5.0, true, {}, ""},
@@ -1900,7 +2078,7 @@ ToolResult run_mosaic_add_projection(const WorkbenchContext& ctx, const nlohmann
     mos.gid = tvb_gui::Uuid::generate();
     const bool bidir = req.value("bidirectional", false) && (src_sub != tgt_sub);
     const std::string req_name = req.value("name", std::string());
-    const int src_cvar = std::clamp(req.value("src_cvar", 0), 0, 8);
+    const int src_cvar = std::clamp(req.value("src_cvar", -1), -1, 8);
     const int tgt_cvar = std::clamp(req.value("tgt_cvar", 0), 0, 8);
     const double ca = std::clamp(req.value("coupling_a", 0.05), 0.0, 5.0);
     const double sc = std::clamp(req.value("scale", 1.0), 0.0, 5.0);
@@ -1974,12 +2152,12 @@ ToolSpec spec_mosaic_add_stimulus() {
   s.category = "mosaic";
   s.description =
       "Immutably clone a MosaicNetwork and configure an analytic temporal stimulus "
-      "(PulseTrain, Sinusoid, Linear, or DoubleGaussian) on a subnetwork.";
+      "(PulseTrain or Sinusoid) on a subnetwork.";
   s.exec_mode = ToolExecMode::Interactive;
   s.params = {
       {"mosaic_gid", "Mosaic Network", ParamKind::DatatypeRef, "Base MosaicNetwork GID (empty = latest)", "", 0, 0, false, {}, "MosaicNetwork"},
       {"subnet_idx", "Subnetwork Index", ParamKind::Int, "Target subnetwork index", 0, 0, 16, true, {}, ""},
-      {"kind", "Waveform Kind", ParamKind::Enum, "Temporal stimulus waveform equation", "PulseTrain", 0, 0, false, {"PulseTrain", "Sinusoid", "Linear", "DoubleGaussian"}, ""},
+      {"kind", "Waveform Kind", ParamKind::Enum, "Temporal stimulus waveform equation", "PulseTrain", 0, 0, false, {"PulseTrain", "Sinusoid"}, ""},
       {"amp", "Amplitude", ParamKind::Float, "Stimulus amplitude", 0.5, 0.0, 10.0, true, {}, ""},
       {"onset", "Onset (ms)", ParamKind::Float, "Stimulus onset time", 20.0, 0.0, 5000.0, true, {}, ""},
       {"duration", "Duration (ms)", ParamKind::Float, "Pulse duration", 20.0, 1.0, 2000.0, true, {}, ""},
@@ -2011,10 +2189,14 @@ ToolResult run_mosaic_add_stimulus(const WorkbenchContext& ctx, const nlohmann::
     auto& sn = mos.subnets[static_cast<size_t>(sidx)];
     const std::string kind = req.value("kind", std::string("PulseTrain"));
     sn.stim_enabled = true;
-    if (kind == "Sinusoid") sn.stim_eq_kind = tvb::ir::EquationKind::Sinusoid;
-    else if (kind == "Linear") sn.stim_eq_kind = tvb::ir::EquationKind::Linear;
-    else if (kind == "DoubleGaussian") sn.stim_eq_kind = tvb::ir::EquationKind::DoubleGaussian;
-    else sn.stim_eq_kind = tvb::ir::EquationKind::PulseTrain;
+    if (kind == "Sinusoid") {
+      sn.stim_eq_kind = tvb::ir::EquationKind::Sinusoid;
+    } else if (kind == "PulseTrain") {
+      sn.stim_eq_kind = tvb::ir::EquationKind::PulseTrain;
+    } else {
+      throw std::invalid_argument("mosaic.add_stimulus: unsupported stimulus kind '" + kind +
+                                  "' (supported: PulseTrain, Sinusoid)");
+    }
     sn.stim_amp = std::clamp(req.value("amp", 0.5), 0.0, 10.0);
     sn.stim_onset = std::clamp(req.value("onset", 20.0), 0.0, 5000.0);
     sn.stim_duration = std::clamp(req.value("duration", 20.0), 1.0, 2000.0);
@@ -2203,7 +2385,21 @@ ToolResult run_param_space(const WorkbenchContext& ctx, const nlohmann::json& re
     const std::string dist0 = req.value("axis0_dist", std::string("Uniform"));
     double lo0 = req.value("axis0_lo", 0.0);
     double hi0 = req.value("axis0_hi", 0.0);
+    if (!std::isfinite(lo0) || !std::isfinite(hi0)) {
+      throw std::invalid_argument("param.space: axis0_lo/axis0_hi must be finite");
+    }
+    if (lo0 > hi0 && lo0 != 0.0 && hi0 != 0.0) {
+      std::swap(lo0, hi0);
+    }
     const int steps0 = std::clamp(req.value("axis0_steps", 4), 2, 32);
+
+    const tvb_gui::SweepTargetInfo* dyn_t0 = nullptr;
+    if (has_dyn) {
+      const std::string dp0 = (dyn_kind == "range_2d")
+                                  ? dyn.value("param1", std::string())
+                                  : dyn.value("param_name", std::string());
+      if (!dp0.empty()) dyn_t0 = find_sweep_target_by_key(avail, dp0);
+    }
 
     const tvb_gui::SweepTargetInfo* t0_info = nullptr;
     if (!k0_req.empty()) {
@@ -2211,21 +2407,12 @@ ToolResult run_param_space(const WorkbenchContext& ctx, const nlohmann::json& re
       if (!t0_info) {
         throw std::invalid_argument("param.space: axis0_key '" + k0_req + "' not found on Mosaic");
       }
-    } else if (seed_from_dyn && has_dyn) {
-      const std::string dp0 = (dyn_kind == "range_2d")
-                                  ? dyn.value("param1", std::string())
-                                  : dyn.value("param_name", std::string());
-      if (!dp0.empty()) {
-        t0_info = find_sweep_target_by_key(avail, dp0);
-      }
+    } else if (seed_from_dyn && dyn_t0) {
+      t0_info = dyn_t0;
     }
     if (!t0_info) t0_info = &avail[0];
 
     if (seed_from_dyn && has_dyn && hi0 <= lo0) {
-      const std::string dp0 = (dyn_kind == "range_2d")
-                                  ? dyn.value("param1", std::string())
-                                  : dyn.value("param_name", std::string());
-      const auto* dyn_t0 = !dp0.empty() ? find_sweep_target_by_key(avail, dp0) : nullptr;
       if (dyn_t0 && dyn_t0->key == t0_info->key) {
         const double slo = (dyn_kind == "range_2d")
                                ? dyn.value("suggested_p1_lo", dyn.value("p1_min", 0.0))
@@ -2251,6 +2438,12 @@ ToolResult run_param_space(const WorkbenchContext& ctx, const nlohmann::json& re
     const std::string dist1 = req.value("axis1_dist", std::string("Uniform"));
     double lo1 = req.value("axis1_lo", 0.0);
     double hi1 = req.value("axis1_hi", 0.0);
+    if (!std::isfinite(lo1) || !std::isfinite(hi1)) {
+      throw std::invalid_argument("param.space: axis1_lo/axis1_hi must be finite");
+    }
+    if (lo1 > hi1 && lo1 != 0.0 && hi1 != 0.0) {
+      std::swap(lo1, hi1);
+    }
     const int steps1 = std::clamp(req.value("axis1_steps", 4), 2, 32);
 
     const tvb_gui::SweepTargetInfo* t1_info = nullptr;
@@ -2260,11 +2453,15 @@ ToolResult run_param_space(const WorkbenchContext& ctx, const nlohmann::json& re
         if (!t1_info) {
           throw std::invalid_argument("param.space: axis1_key '" + k1_req + "' not found on Mosaic");
         }
+        if (t1_info->key == t0_info->key) {
+          throw std::invalid_argument("param.space: axis0 and axis1 must be distinct parameters (both '" +
+                                      t0_info->key + "')");
+        }
       } else if (seed_from_dyn && has_dyn && dyn_kind == "range_2d") {
         const std::string dp1 = dyn.value("param2", std::string());
         if (!dp1.empty()) t1_info = find_sweep_target_by_key(avail, dp1);
       }
-      if (!t1_info) {
+      if (!t1_info || t1_info->key == t0_info->key) {
         const size_t cand_idx = std::min<size_t>(2u, avail.size() - 1u);
         t1_info = &avail[cand_idx];
         if (t1_info->key == t0_info->key) {
@@ -2275,6 +2472,10 @@ ToolResult run_param_space(const WorkbenchContext& ctx, const nlohmann::json& re
             }
           }
         }
+      }
+      if (t1_info && t1_info->key == t0_info->key) {
+        throw std::invalid_argument("param.space: axis0 and axis1 must be distinct parameters (both '" +
+                                    t0_info->key + "')");
       }
       if (seed_from_dyn && has_dyn && dyn_kind == "range_2d" && hi1 <= lo1) {
         const std::string dp1 = dyn.value("param2", std::string());
@@ -2381,8 +2582,9 @@ ToolResult run_param_space(const WorkbenchContext& ctx, const nlohmann::json& re
       }
     }
 
-    // Overlay DynamicsRange bifurcation markers if present
-    if (has_dyn && dyn.contains("bifurcation_points") && dyn["bifurcation_points"].is_array()) {
+    // Overlay DynamicsRange bifurcation markers only when Axis 0 matches the continuation parameter
+    if (has_dyn && dyn_t0 && dyn_t0->key == t0_info->key &&
+        dyn.contains("bifurcation_points") && dyn["bifurcation_points"].is_array()) {
       const double y_mid = 0.5 * (sc.y_min + sc.y_max);
       bool labeled_bif = false;
       for (const auto& bp : dyn["bifurcation_points"]) {

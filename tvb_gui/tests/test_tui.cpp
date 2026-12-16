@@ -67,11 +67,13 @@ ftxui::Event make_mouse_ev(ftxui::Mouse::Button btn, ftxui::Mouse::Motion mot, i
 
 const tvb_gui::tui::HitTarget* find_hit_by_kind(
     const tvb_gui::tui::TuiApp& app, tvb_gui::tui::HitKind kind,
-    const std::string& target_id = "", const std::string& param_name = "") {
+    const std::string& target_id = "", const std::string& param_name = "",
+    int index = -1) {
   for (const auto& h : app.last_hit_targets()) {
     if (h.kind != kind) continue;
     if (!target_id.empty() && h.target_id != target_id) continue;
     if (!param_name.empty() && h.param_name != param_name) continue;
+    if (index >= 0 && h.index != index) continue;
     if (h.box && !h.box->IsEmpty()) return &h;
   }
   return nullptr;
@@ -791,8 +793,9 @@ void test_model_configure_params_editor_and_cross_session_regime() {
     app.focus_cell(c_reg);
     app.refresh_project_state();
 
-    // Open [label ✎] modal (idx 0), type "MPR_Bistable", press Return
-    app.handle_event(ftxui::Event::Tab);
+    // Open [label ✎] modal (idx 1 after [preset ▾] at idx 0), type "MPR_Bistable", press Return
+    app.handle_event(ftxui::Event::Tab);  // idx 0 = preset
+    app.handle_event(ftxui::Event::Tab);  // idx 1 = label
     app.handle_event(ftxui::Event::Return);
     CHECK(app.text_input_open());
     CHECK(app.render_offscreen_ansi(148, 40, false).find("RENAME") != std::string::npos);
@@ -801,9 +804,9 @@ void test_model_configure_params_editor_and_cross_session_regime() {
     CHECK(!app.text_input_open());
     CHECK(app.session().find_cell(c_reg)->params["label"].get<std::string>() == "MPR_Bistable");
 
-    // Open [params ⌕] modal (idx 2), enter exact value "-4.6" on eta (or first param), press Return + Esc
-    app.handle_event(ftxui::Event::Tab);  // idx 1 = model
-    app.handle_event(ftxui::Event::Tab);  // idx 2 = params
+    // Open [params ⌕] modal (idx 3), enter exact value "1.25" on first param, press Return + Esc
+    app.handle_event(ftxui::Event::Tab);  // idx 2 = model
+    app.handle_event(ftxui::Event::Tab);  // idx 3 = params
     app.handle_event(ftxui::Event::Return);
     CHECK(app.model_params_open());
     const std::string mp_frame = app.render_offscreen_ansi(148, 40, false);
@@ -842,6 +845,413 @@ void test_model_configure_params_editor_and_cross_session_regime() {
   }
 }
 
+void test_project_library_provenance_and_rename() {
+  std::cout << "[RUN ] project_library_provenance_and_rename\n";
+  const fs::path tmp = fresh_temp_dir("proj_library");
+  std::string sess1_id;
+
+  // Session 1: name session ("Regime Study"), rename branch ("exp1"), create SupHopf_Critical preset
+  {
+    tvb_gui::tui::TuiApp app;
+    CHECK(app.init(tmp.string()));
+
+    // Rename session via 'N'
+    app.handle_event(ftxui::Event::Character('N'));
+    CHECK(app.text_input_open());
+    for (char ch : std::string("Regime Study")) app.handle_event(ftxui::Event::Character(ch));
+    app.handle_event(ftxui::Event::Return);
+    CHECK(!app.text_input_open());
+    CHECK(app.session().title() == "Regime Study");
+
+    // Rename active branch via 'B'
+    app.handle_event(ftxui::Event::Character('B'));
+    CHECK(app.text_input_open());
+    for (char ch : std::string("exp1")) app.handle_event(ftxui::Event::Character(ch));
+    app.handle_event(ftxui::Event::Return);
+    CHECK(!app.text_input_open());
+    std::string bname;
+    for (const auto& b : app.session().branches()) {
+      if (b.id == app.session().active_branch_id()) bname = b.name;
+    }
+    CHECK(bname == "exp1");
+
+    // Add model.configure and cycle [preset ▾] (idx 0) to SupHopf_Critical
+    const std::string c_reg = app.session().add_cell("model.configure", {}, "", true);
+    CHECK(!c_reg.empty());
+    app.focus_cell(c_reg);
+    app.refresh_project_state();
+    app.handle_event(ftxui::Event::Tab);  // idx 0 = preset
+    CHECK(app.focused_chip_idx() == 0);
+    app.handle_event(ftxui::Event::Character('l'));  // MPR_Bistable
+    app.handle_event(ftxui::Event::Character('l'));  // MPR_Oscillatory
+    app.handle_event(ftxui::Event::Character('l'));  // SupHopf_Critical
+    const auto* reg_cell = app.session().find_cell(c_reg);
+    CHECK(reg_cell != nullptr);
+    CHECK(reg_cell->params["preset"].get<std::string>() == "SupHopf_Critical");
+    CHECK(reg_cell->payload["model"].get<std::string>() == "SupHopf");
+    CHECK(reg_cell->payload["label"].get<std::string>() == "SupHopf_Critical");
+
+    const std::string f1 = app.render_offscreen_ansi(148, 40, false);
+    CHECK(f1.find("Regime Study") != std::string::npos);
+    CHECK(f1.find("exp1") != std::string::npos);
+    CHECK(f1.find("SupHopf_Critical") != std::string::npos);
+
+    sess1_id = app.session().session_id();
+    app.shutdown();
+  }
+
+  // Session 2: open Project Library via 'P', verify provenance, test [Rename] and [Jump] to Session 1
+  {
+    tvb_gui::tui::TuiApp app2;
+    CHECK(app2.init(tmp.string()));
+    CHECK(app2.session().session_id() != sess1_id);
+
+    app2.handle_event(ftxui::Event::Character('P'));
+    CHECK(app2.library_open());
+    const std::string lib_frame = app2.render_offscreen_ansi(148, 40, false);
+    CHECK(lib_frame.find("PROJECT LIBRARY") != std::string::npos);
+    CHECK(lib_frame.find("LIB") != std::string::npos);
+    CHECK(lib_frame.find("SupHopf_Critical") != std::string::npos);
+    CHECK(lib_frame.find("#" + sess1_id) != std::string::npos);
+
+    // Click [Rename] action button (index = 2) and rename to "SupHopf_Renamed"
+    const auto* ren_hit = find_hit_by_kind(app2, tvb_gui::tui::HitKind::LibraryAction, "", "", 2);
+    CHECK(ren_hit != nullptr);
+    if (ren_hit && ren_hit->box) {
+      app2.handle_event(make_mouse_ev(ftxui::Mouse::Left, ftxui::Mouse::Pressed,
+                                      ren_hit->box->x_min + 1, ren_hit->box->y_min));
+      CHECK(app2.text_input_open());
+      for (char ch : std::string("SupHopf_Renamed")) {
+        app2.handle_event(ftxui::Event::Character(ch));
+      }
+      app2.handle_event(ftxui::Event::Return);
+      CHECK(!app2.text_input_open());
+      CHECK(app2.library_open());
+    }
+    const std::string lib_renamed = app2.render_offscreen_ansi(148, 40, false);
+    CHECK(lib_renamed.find("SupHopf_Renamed") != std::string::npos);
+    CHECK(lib_renamed.find("#" + sess1_id) != std::string::npos);
+
+    // Click [Jump] action button (index = 3) -> jumps directly back to Session 1!
+    const auto* jmp_hit = find_hit_by_kind(app2, tvb_gui::tui::HitKind::LibraryAction, "", "", 3);
+    CHECK(jmp_hit != nullptr);
+    if (jmp_hit && jmp_hit->box) {
+      app2.handle_event(make_mouse_ev(ftxui::Mouse::Left, ftxui::Mouse::Pressed,
+                                      jmp_hit->box->x_min + 1, jmp_hit->box->y_min));
+      CHECK(!app2.library_open());
+      CHECK(app2.session().session_id() == sess1_id);
+      CHECK(app2.session().title() == "Regime Study");
+      std::string bname2;
+      for (const auto& b : app2.session().branches()) {
+        if (b.id == app2.session().active_branch_id()) bname2 = b.name;
+      }
+      CHECK(bname2 == "exp1");
+    }
+
+    // Re-open Project Library and press Ctrl+N -> starts dyn.phase_plane_2d bound to renamed SupHopf regime!
+    app2.handle_event(ftxui::Event::Character('P'));
+    CHECK(app2.library_open());
+    app2.handle_event(ftxui::Event::Character('\x0E'));  // Ctrl+N
+    CHECK(!app2.library_open());
+    const auto* pp = app2.session().find_cell(app2.focused_cell_id());
+    CHECK(pp != nullptr && pp->tool_id == "dyn.phase_plane_2d");
+    CHECK(pp->state == tvb::workbench::CellState::Clean);
+    CHECK(pp->payload["model"].get<std::string>() == "SupHopf");
+    const std::string pp_frame = app2.render_offscreen_ansi(148, 40, false);
+    CHECK(pp_frame.find("model: SupHopf") != std::string::npos);
+    CHECK(pp_frame.find("regime") != std::string::npos);
+
+    // Verify Help modal documents P, N, B
+    app2.handle_event(ftxui::Event::Character('?'));
+    const std::string help_frame = app2.render_offscreen_ansi(148, 40, false);
+    CHECK(help_frame.find("P:Project Library") != std::string::npos);
+    CHECK(help_frame.find("N:Rename Session") != std::string::npos);
+    CHECK(help_frame.find("B:Rename Branch") != std::string::npos);
+    app2.handle_event(ftxui::Event::Escape);
+
+    app2.shutdown();
+  }
+}
+
+void test_tui_review_regressions() {
+  std::cout << "[RUN ] tui_review_regressions\n";
+  const fs::path tmp = fresh_temp_dir("review_regressions");
+
+  // 1. Empty Project Library actions + AmortizedPosterior / Surface [+New ^N] +
+  //    two-step delete confirmation (Ctrl+X twice) + Jump via Ctrl+G + stale modal hit protection
+  {
+    tvb_gui::tui::TuiApp app;
+    CHECK(app.init(tmp.string()));
+
+    // Empty Project Library: all actions must be safe no-ops without crashing
+    app.handle_event(ftxui::Event::Character('P'));
+    CHECK(app.library_open());
+    (void)app.render_offscreen_ansi(148, 40, false);
+    app.handle_event(ftxui::Event::Return);      // Bind on empty
+    app.handle_event(ftxui::Event::CtrlN);       // New on empty
+    app.handle_event(ftxui::Event::CtrlR);       // Rename on empty
+    app.handle_event(ftxui::Event::CtrlG);       // Jump on empty
+    app.handle_event(ftxui::Event::CtrlX);       // Delete on empty
+    CHECK(app.library_open());
+    app.handle_event(ftxui::Event::Escape);
+    CHECK(!app.library_open());
+
+    // Store an AmortizedPosterior and a Surface in the project DAO (with origin session tag)
+    const std::string sess1_id = app.session().session_id();
+    tvb_gui::AmortizedPosteriorData post;
+    post.gid = tvb_gui::Uuid::generate();
+    post.title = "TestPosterior";
+    post.tvbn_blob = {1, 2, 3, 4};
+    post.loss_history = {0.4};
+    post.val_loss_history = {0.5};
+    post.param_dim = 1;
+    post.feature_dim = 1;
+    post.param_names = {"a"};
+    post.feature_names = {"rms"};
+    CHECK(app.dao().store_posterior(app.active_project().id, post));
+    CHECK(app.dao().tag_datatype_origin_session(post.gid.str(), sess1_id));
+
+    auto surf = tvb_gui::SurfaceData::make_synthetic_sphere(8, 12, 60.0);
+    surf.title = "TestSurface";
+    CHECK(app.dao().store_surface(app.active_project().id, surf));
+    CHECK(app.dao().tag_datatype_origin_session(surf.gid.str(), sess1_id));
+
+    app.refresh_project_state();
+    app.save_session(nullptr);
+
+    // Open Project Library, filter for TestPosterior -> Ctrl+N creates sbi.infer_observation bound to posterior_gid
+    app.handle_event(ftxui::Event::Character('P'));
+    CHECK(app.library_open());
+    for (char ch : std::string("TestPosterior")) app.handle_event(ftxui::Event::Character(ch));
+    app.handle_event(ftxui::Event::CtrlN);
+    CHECK(!app.library_open());
+    const auto* post_cell = app.session().find_cell(app.focused_cell_id());
+    CHECK(post_cell != nullptr);
+    if (post_cell) {
+      CHECK(post_cell->tool_id == "sbi.infer_observation");
+      auto bit = post_cell->input_bindings.find("posterior_gid");
+      CHECK(bit != post_cell->input_bindings.end() && bit->second == "gid:" + post.gid.str());
+    }
+
+    // Open Project Library, filter for TestSurface -> Ctrl+N creates viz.brain bound to surface_gid
+    app.handle_event(ftxui::Event::Character('P'));
+    CHECK(app.library_open());
+    for (char ch : std::string("TestSurface")) app.handle_event(ftxui::Event::Character(ch));
+    app.handle_event(ftxui::Event::CtrlN);
+    CHECK(!app.library_open());
+    const auto* surf_cell = app.session().find_cell(app.focused_cell_id());
+    CHECK(surf_cell != nullptr);
+    if (surf_cell) {
+      CHECK(surf_cell->tool_id == "viz.brain");
+      auto bit = surf_cell->input_bindings.find("surface_gid");
+      CHECK(bit != surf_cell->input_bindings.end() && bit->second == "gid:" + surf.gid.str());
+    }
+
+    // Stale modal hit-target protection:
+    // Open library, render to record modal button coordinates, close via Esc WITHOUT re-rendering,
+    // then click the recorded [+New ^N] coordinate — must NOT add a new cell!
+    const size_t cells_before_stale = app.session().active_branch_cells().size();
+    app.handle_event(ftxui::Event::Character('P'));
+    CHECK(app.library_open());
+    (void)app.render_offscreen_ansi(148, 40, false);
+    const auto* new_btn = find_hit_by_kind(app, tvb_gui::tui::HitKind::LibraryAction, "", "", 1);
+    CHECK(new_btn != nullptr && new_btn->box != nullptr);
+    int stale_x = 0, stale_y = 0;
+    if (new_btn && new_btn->box) {
+      stale_x = new_btn->box->x_min + 1;
+      stale_y = new_btn->box->y_min;
+    }
+    app.handle_event(ftxui::Event::Escape);
+    CHECK(!app.library_open());
+    // Send click at stale modal button coordinate with NO intermediate render
+    app.handle_event(make_mouse_ev(ftxui::Mouse::Left, ftxui::Mouse::Pressed, stale_x, stale_y));
+    CHECK(app.session().active_branch_cells().size() == cells_before_stale);
+
+    // Two-step delete confirmation in Project Library (Ctrl+X twice)
+    const size_t n_recs_before = app.records().size();
+    app.handle_event(ftxui::Event::Character('P'));
+    CHECK(app.library_open());
+    for (char ch : std::string("TestSurface")) app.handle_event(ftxui::Event::Character(ch));
+    app.handle_event(ftxui::Event::CtrlX);  // First press: arm confirmation
+    CHECK(app.records().size() == n_recs_before);
+    const std::string confirm_frame = app.render_offscreen_ansi(148, 40, false);
+    CHECK(confirm_frame.find("Confirm Del?") != std::string::npos);
+    app.handle_event(ftxui::Event::CtrlX);  // Second press: permanently delete
+    CHECK(app.records().size() == n_recs_before - 1u);
+    app.handle_event(ftxui::Event::Escape);
+
+    app.shutdown();
+
+    // Jump via Ctrl+G from a second session back to sess1_id
+    tvb_gui::tui::TuiApp app2;
+    CHECK(app2.init(tmp.string()));
+    CHECK(app2.session().session_id() != sess1_id);
+    app2.handle_event(ftxui::Event::Character('P'));
+    CHECK(app2.library_open());
+    for (char ch : std::string("TestPosterior")) app2.handle_event(ftxui::Event::Character(ch));
+    app2.handle_event(ftxui::Event::CtrlG);
+    CHECK(!app2.library_open());
+    CHECK(app2.session().session_id() == sess1_id);
+    app2.shutdown();
+  }
+
+  // 2. Param Picker scrolling past index 12 (with >12 params)
+  {
+    const fs::path tmp2 = fresh_temp_dir("review_param_scroll");
+    tvb_gui::tui::TuiApp app;
+    CHECK(app.init(tmp2.string()));
+
+    const std::string c_ps = app.session().add_cell("param.space", {}, "", /*auto_run=*/false);
+    CHECK(!c_ps.empty());
+    auto* ps_mut = app.session().find_cell_mut(c_ps);
+    CHECK(ps_mut != nullptr);
+    nlohmann::json avail = nlohmann::json::array();
+    for (int i = 0; i < 16; ++i) {
+      avail.push_back({
+          {"key", "param_" + std::to_string(i)},
+          {"description", "Synthetic sweep param #" + std::to_string(i)},
+          {"default_val", 0.5},
+          {"lo", 0.0},
+          {"hi", 1.0},
+      });
+    }
+    ps_mut->payload["available_params"] = avail;
+    app.focus_cell(c_ps);
+    (void)app.render_offscreen_ansi(148, 40, false);
+
+    // Open Param Picker for axis0_key via Tab + Return
+    app.handle_event(ftxui::Event::Tab);     // idx 0 = axis0_key
+    app.handle_event(ftxui::Event::Return);  // opens fuzzy param picker
+    CHECK(app.param_picker_open());
+
+    // Step down 14 times past index 12 -> should land on "param_14"!
+    for (int i = 0; i < 14; ++i) {
+      app.handle_event(ftxui::Event::ArrowDown);
+    }
+    const std::string scrolled_frame = app.render_offscreen_ansi(148, 40, false);
+    CHECK(scrolled_frame.find("param_14") != std::string::npos);
+    app.handle_event(ftxui::Event::Return);
+    CHECK(!app.param_picker_open());
+    CHECK(app.session().find_cell(c_ps)->params["axis0_key"].get<std::string>() == "param_14");
+    app.shutdown();
+  }
+
+  // 3. Model Param Editor parser ("1.2.3" rejected, "-2.5" and "1e+2" accepted) +
+  //    dyn.phase_plane_2d [model] cycling cleanly out of dyn_range-bound SupHopf to MontbrioPazoRoxin
+  {
+    const fs::path tmp3 = fresh_temp_dir("review_model_dyn");
+    tvb_gui::tui::TuiApp app;
+    CHECK(app.init(tmp3.string()));
+
+    // Create SupHopf_Critical regime via model.configure
+    const std::string c_reg = app.session().add_cell(
+        "model.configure", {{"preset", "SupHopf_Critical"}}, "", true);
+    CHECK(!c_reg.empty());
+    CHECK(app.session().find_cell(c_reg)->payload["model"].get<std::string>() == "SupHopf");
+
+    // Open Model Param Editor on c_reg (chip idx 3) and test strict number parsing
+    app.focus_cell(c_reg);
+    app.handle_event(ftxui::Event::Tab);  // 0: preset
+    app.handle_event(ftxui::Event::Tab);  // 1: label
+    app.handle_event(ftxui::Event::Tab);  // 2: model
+    app.handle_event(ftxui::Event::Tab);  // 3: params
+    app.handle_event(ftxui::Event::Return);
+    CHECK(app.model_params_open());
+
+    // Enter valid "-2.5" on row 0 ("a")
+    for (char ch : std::string("-2.5")) app.handle_event(ftxui::Event::Character(ch));
+    app.handle_event(ftxui::Event::Return);
+    CHECK(std::fabs(app.session().find_cell(c_reg)->params["params"]["a"].get<double>() - (-2.5)) < 1e-9);
+
+    // Enter malformed "1.2.3" -> must be rejected and NOT overwrite -2.5!
+    for (char ch : std::string("1.2.3")) app.handle_event(ftxui::Event::Character(ch));
+    app.handle_event(ftxui::Event::Return);
+    CHECK(std::fabs(app.session().find_cell(c_reg)->params["params"]["a"].get<double>() - (-2.5)) < 1e-9);
+    CHECK(app.last_toast().find("Invalid number") != std::string::npos);
+
+    // Enter scientific notation with explicit '+' ("1e+2") -> must be accepted as 100.0!
+    for (char ch : std::string("1e+2")) app.handle_event(ftxui::Event::Character(ch));
+    app.handle_event(ftxui::Event::Return);
+    CHECK(std::fabs(app.session().find_cell(c_reg)->params["params"]["a"].get<double>() - 100.0) < 1e-9);
+    app.handle_event(ftxui::Event::Escape);
+    CHECK(!app.model_params_open());
+
+    // Now test dyn.phase_plane_2d bound to SupHopf regime cycling [model] -> MontbrioPazoRoxin
+    const std::string c_pp = app.session().add_cell("dyn.phase_plane_2d", {}, c_reg, true);
+    CHECK(!c_pp.empty());
+    CHECK(app.session().find_cell(c_pp)->payload["model"].get<std::string>() == "SupHopf");
+    CHECK(app.session().find_cell(c_pp)->input_bindings.count("dyn_range") > 0);
+
+    app.focus_cell(c_pp);
+    (void)app.render_offscreen_ansi(148, 40, false);
+    const auto* model_hit = find_hit_by_kind(app, tvb_gui::tui::HitKind::ParamEnum, c_pp, "model");
+    CHECK(model_hit != nullptr && model_hit->box != nullptr);
+    if (model_hit && model_hit->box) {
+      // Cycle model enum across the full 30-model catalog until it hits MontbrioPazoRoxin
+      // and verify dyn_range was detached so it does NOT snap back!
+      bool reached_mpr = false;
+      for (int step = 0; step < 40; ++step) {
+        (void)app.render_offscreen_ansi(148, 40, false);
+        const auto* mh = find_hit_by_kind(app, tvb_gui::tui::HitKind::ParamEnum, c_pp, "model");
+        if (!mh || !mh->box) break;
+        app.handle_event(make_mouse_ev(ftxui::Mouse::Left, ftxui::Mouse::Pressed,
+                                       mh->box->x_min + 1, mh->box->y_min));
+        const auto* pp = app.session().find_cell(c_pp);
+        if (pp && pp->params.value("model", std::string()) == "MontbrioPazoRoxin") {
+          reached_mpr = true;
+          CHECK(pp->input_bindings.count("dyn_range") == 0);
+          CHECK(pp->payload.value("model", std::string()) == "MontbrioPazoRoxin");
+          break;
+        }
+      }
+      CHECK(reached_mpr);
+    }
+
+    // 4. TextInput whitespace-only rejection, Esc cancel, and 80x24 narrow-terminal modal rendering
+    const std::string orig_title = app.session().title();
+    app.handle_event(ftxui::Event::Character('N'));
+    CHECK(app.text_input_open());
+    app.handle_event(ftxui::Event::Character(' '));
+    app.handle_event(ftxui::Event::Character(' '));
+    app.handle_event(ftxui::Event::Character(' '));
+    app.handle_event(ftxui::Event::Return);
+    CHECK(!app.text_input_open());
+    CHECK(app.session().title() == orig_title);
+    CHECK(app.last_toast().find("Name cannot be empty") != std::string::npos);
+
+    // Esc cancel must preserve original title
+    app.handle_event(ftxui::Event::Character('N'));
+    CHECK(app.text_input_open());
+    for (char ch : std::string("CancelledTitle")) app.handle_event(ftxui::Event::Character(ch));
+    app.handle_event(ftxui::Event::Escape);
+    CHECK(!app.text_input_open());
+    CHECK(app.session().title() == orig_title);
+
+    // 80x24 narrow-terminal rendering across modals without crash
+    app.handle_event(ftxui::Event::Character('?'));
+    CHECK(!app.render_offscreen_ansi(80, 24, false).empty());
+    app.handle_event(ftxui::Event::Escape);
+
+    app.handle_event(ftxui::Event::Character('Q'));
+    CHECK(!app.render_offscreen_ansi(80, 24, false).empty());
+    app.handle_event(ftxui::Event::Escape);
+
+    app.handle_event(ftxui::Event::Character('S'));
+    CHECK(!app.render_offscreen_ansi(80, 24, false).empty());
+    app.handle_event(ftxui::Event::Escape);
+
+    app.handle_event(ftxui::Event::Character('P'));
+    CHECK(!app.render_offscreen_ansi(80, 24, false).empty());
+    app.handle_event(ftxui::Event::Escape);
+
+    app.handle_event(ftxui::Event::Character('N'));
+    CHECK(!app.render_offscreen_ansi(80, 24, false).empty());
+    app.handle_event(ftxui::Event::Escape);
+
+    app.shutdown();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -854,6 +1264,8 @@ int main() {
   test_from_scratch_and_fuzzy_param_picker();
   test_file_browser_npz_and_node_picker();
   test_model_configure_params_editor_and_cross_session_regime();
+  test_project_library_provenance_and_rename();
+  test_tui_review_regressions();
 
   for (const auto& d : tui_temp_dirs_to_cleanup()) {
     std::error_code ec;
@@ -863,6 +1275,6 @@ int main() {
     std::cerr << g_failures << " check(s) failed.\n";
     return 1;
   }
-  std::cout << "All 9 TUI test suite(s) passed.\n";
+  std::cout << "All 11 TUI test suite(s) passed.\n";
   return 0;
 }

@@ -18,15 +18,23 @@ struct SessionWorkspaceCallbacks {
 };
 
 // Renders the full-viewport Reactive Session-Stream desktop workbench:
-//   - Top Menu Bar + Session Toolbar (hash pill, branch selector/fork,
-//     auto-rerun threshold, ALWAYS RERUN toggle, Run Stale, live Queue/ETA)
-//   - Left Collapsible Sidebar (Branches, Session Outline, Project Data w/ DragDrop,
-//     sticky Work Queue & Resource Monitor w/ ImPlot CPU sparkline)
-//   - Center Main Stage (Linearized Reactive Cell Stream w/ inline parameter chips,
+//   - Top Menu Bar + Session Toolbar (hash pill, editable session title, branch
+//     selector/rename/fork, Project Library, auto-rerun threshold, ALWAYS RERUN
+//     toggle, Run Stale, live Queue/ETA)
+//   - Left Collapsible Sidebar (Branches, Session Outline, Project Data w/ DragDrop
+//     & Library launcher, sticky Work Queue & Resource Monitor w/ ImPlot sparkline)
+//   - Center Main Stage (Two-Zone Empty Welcome, Linearized Reactive Cell Stream w/
+//     stage badges, interactive granular pickers & popups, Mosaic pipeline banner,
 //     ImPlot 2D scenes, OpenGL 3D Brain viewport + Docked Bottom Fuzzy Composer)
 //   - Right Collapsible Sidebar (Dedicated Cell Inspector + sticky Execution Logs)
 void render_session_workspace(app::AppContext& ctx,
                               const SessionWorkspaceCallbacks& cbs = {});
+
+// Returns true if any modal popup owned by the session workspace is currently open.
+bool any_workspace_modal_open();
+
+// Closes the top-most open modal owned by the session workspace (e.g., on Escape).
+void close_top_workspace_modal();
 
 }  // namespace workspaces
 }  // namespace tvb_gui

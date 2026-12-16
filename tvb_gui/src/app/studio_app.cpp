@@ -1197,10 +1197,13 @@ void StudioApp::render_frame() {
   // Global Desktop Keyboard Shortcuts (Cmd/Ctrl aware)
   ImGuiIO& io = ImGui::GetIO();
   const bool mod = io.KeyCtrl || io.KeySuper;
-  const bool modal_open = show_help_modal_ || show_quit_modal_ || ctx_.show_sessions_popup;
+  const bool ws_modal_open = workspaces::any_workspace_modal_open();
+  const bool modal_open =
+      show_help_modal_ || show_quit_modal_ || ctx_.show_sessions_popup || ws_modal_open;
 
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
     if (show_quit_modal_) show_quit_modal_ = false;
+    else if (ws_modal_open) workspaces::close_top_workspace_modal();
     else if (ctx_.show_sessions_popup) ctx_.show_sessions_popup = false;
     else if (show_help_modal_) show_help_modal_ = false;
     else if (has_active_work()) ctx_.jobs.request_cancel();

@@ -450,6 +450,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)sessionSetCellParam:(NSString *)cellId
                   paramName:(NSString *)paramName
                   valueJSON:(NSString *)valueJSON;
+- (BOOL)sessionSetCellParams:(NSString *)cellId
+                  paramsJSON:(NSString *)paramsJSON;
 - (void)sessionSetCellBinding:(NSString *)cellId
                      portName:(NSString *)portName
                        target:(NSString *)target;
@@ -466,6 +468,18 @@ NS_ASSUME_NONNULL_BEGIN
                         alwaysRerunAll:(BOOL)alwaysRerunAll;
 - (NSString *)sessionSuggestNextJSON:(NSString *)anchorCellId query:(NSString *)query;
 - (BOOL)sessionSave;
+
+// Granular Workbench Helpers (Rename, Node Assigner, Model Params, Project Library, File Import)
+- (void)setSessionTitle:(NSString *)title;
+- (BOOL)renameBranch:(NSString *)branchId name:(NSString *)newName;
+- (NSString *)connectivityRegionsJsonForCell:(NSString *)cellId;
+- (NSString *)modelCatalogParamsJsonForModel:(NSString *)modelName;
+- (NSString *)projectLibraryJson;
+- (BOOL)renameDatatypeGid:(NSString *)gid title:(NSString *)newTitle;
+- (BOOL)deleteDatatypeGid:(NSString *)gid;
+- (BOOL)importFileIntoCell:(NSString *)cellId
+                      path:(NSString *)path
+                     error:(NSError * _Nullable * _Nullable)error;
 
 @end
 

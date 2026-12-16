@@ -51,6 +51,8 @@ enum class HitKind {
   RunStaleAll,
   OpenQueue,
   OpenSessions,
+  OpenLibrary,         // target_id = optional preselected asset gid
+  RenameSession,
   OpenHelp,
   CycleTheme,
   SelectBranch,        // target_id = branch_id
@@ -80,6 +82,9 @@ enum class HitKind {
   QuickChipAdd,        // target_id = tool/workflow id, is_workflow = bool
   StarterCard,         // index = 0..5 (0..2 atomic bricks, 3..5 template workflows)
   SessionPick,         // target_id = session_id
+  LibraryTab,          // index = 0..6 (ALL, REGM, CONN, MOSA, TS, PSE, POST)
+  LibraryRow,          // target_id = asset gid, index = filtered row idx
+  LibraryAction,       // index = 0:Bind, 1:NewCell, 2:Rename, 3:Jump, 4:Delete
 };
 
 struct HitTarget {
@@ -142,6 +147,8 @@ class TuiApp {
   const std::string& node_picker_query() const { return node_picker_query_; }
   bool text_input_open() const { return show_text_input_; }
   bool model_params_open() const { return show_model_params_; }
+  bool library_open() const { return show_library_; }
+  const std::string& last_toast() const { return last_toast_; }
 
   // Mouse hit-test geometry from the latest render pass (for interactive clicks & unit tests)
   const std::vector<HitTarget>& last_hit_targets() const { return hit_targets_; }
@@ -288,12 +295,43 @@ class TuiApp {
   int node_picker_sel_ = 0;
   std::vector<NodePickerRegion> node_picker_regions_;
 
-  // Inline label/name text input modal (for label/name/title chips)
+  enum class TextInputMode {
+    CellParam = 0,
+    SessionTitle = 1,
+    BranchName = 2,
+    AssetTitle = 3,
+  };
+
+  enum class ActiveModal {
+    None = 0,
+    QuitConfirm,
+    TextInput,
+    ModelParams,
+    FilePicker,
+    NodePicker,
+    ParamPicker,
+    Library,
+    Queue,
+    Help,
+    Sessions,
+  };
+
+  // Inline label/name text input modal (cell param, session title, branch name, or asset title)
   bool show_text_input_ = false;
+  TextInputMode text_input_mode_ = TextInputMode::CellParam;
   std::string text_input_cell_id_;
   std::string text_input_param_name_;
+  std::string text_input_asset_gid_;
   std::string text_input_title_;
   std::string text_input_buf_;
+  bool text_input_replace_on_type_ = false;
+
+  // Interactive Project Library / Asset Picker modal ([P] or clicking PROJECT DATA)
+  bool show_library_ = false;
+  int library_tab_ = 0;  // 0=ALL, 1=REGM, 2=CONN, 3=MOSA, 4=TS, 5=PSE, 6=POST
+  std::string library_query_;
+  int library_sel_ = 0;
+  std::string library_confirm_delete_gid_;
 
   // Full neural mass Model Parameter Editor modal (for model.configure, dyn.*, mosaic.add_subnetwork)
   bool show_model_params_ = false;
@@ -318,8 +356,9 @@ class TuiApp {
   HitTarget dragging_target_;
   ftxui::Box dragging_box_;
 
-  // Lightweight GID cache for viz.brain cells (avoids HDF5 reads per frame)
+  // Lightweight GID caches (avoids SQLite/HDF5 reads per frame)
   mutable BrainAssetCache brain_cache_;
+  mutable std::unordered_map<std::string, std::vector<ParamPickerEntry>> sweep_params_cache_;
 
   // Telemetry & polling state
   std::chrono::steady_clock::time_point last_telemetry_redraw_{};
@@ -327,7 +366,11 @@ class TuiApp {
   std::string last_toast_ =
       "READY — Press [a] or [/] to add tools/workflows, click chips to scrub, [?] for help";
 
-  // Hit-test helpers
+  // Hit-test & modal helpers
+  void clear_hit_state();
+  ActiveModal active_modal() const;
+  int modal_width(int desired) const;
+  int modal_max_vis(int cap = 12) const;
   ftxui::Element make_hit(ftxui::Element el, HitTarget target);
   const HitTarget* find_hit_at(int x, int y, bool modal_only) const;
 
@@ -342,7 +385,7 @@ class TuiApp {
   void open_param_picker(const std::string& cell_id, const std::string& param_name);
   void apply_param_picker_selection(const ParamPickerEntry& entry);
   std::vector<ParamPickerEntry> discover_available_params_for_cell(
-      const tvb::workbench::SessionCell& cell, bool include_none) const;
+      const tvb::workbench::SessionCell& cell, bool include_none, bool allow_dao = true) const;
   std::vector<ParamPickerEntry> filtered_param_picker_entries() const;
   std::string resolve_display_param_key(const tvb::workbench::SessionCell& cell,
                                         const std::string& param_name) const;
@@ -358,10 +401,20 @@ class TuiApp {
   std::string resolve_display_node_summary(const tvb::workbench::SessionCell& cell) const;
   void open_text_input(const std::string& cell_id, const std::string& param_name,
                        const std::string& title);
+  void open_session_rename();
+  void open_branch_rename();
+  void open_asset_rename(const dao::DataTypeRecord& rec);
   void commit_text_input();
+  void open_library(const std::string& preselect_gid = "");
+  std::vector<dao::DataTypeRecord> filtered_library_records() const;
+  void library_bind_selected();
+  void library_new_cell_from_selected();
+  void library_rename_selected();
+  void library_jump_selected();
+  void library_delete_selected();
   std::string resolve_active_model_name(const tvb::workbench::SessionCell& cell) const;
   void open_model_params_editor(const std::string& cell_id);
-  void commit_model_param_row(int row_idx, double new_val);
+  bool commit_model_param_row(int row_idx, double new_val);
   void activate_chip(const std::string& cell_id, const CellChip& chip, int dir = 1);
   void scrub_slider_at_x(const HitTarget& target, const ftxui::Box& box, int mx);
 
@@ -405,6 +458,7 @@ class TuiApp {
   ftxui::Element render_node_picker_modal(const TuiPalette& pal);
   ftxui::Element render_text_input_modal(const TuiPalette& pal);
   ftxui::Element render_model_params_modal(const TuiPalette& pal);
+  ftxui::Element render_library_modal(const TuiPalette& pal);
 };
 
 }  // namespace tui

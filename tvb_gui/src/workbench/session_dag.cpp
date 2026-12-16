@@ -337,6 +337,7 @@ void SessionDAG::new_session(const std::string& title) {
   active_branch_id_ = "main";
   next_seq_ = 1;
   next_branch_seq_ = 2;
+  draining_stale_pipeline_ = false;
   branches_.clear();
   cells_.clear();
   branches_.push_back(SessionBranch{"main", "main", "", ""});
@@ -434,17 +435,21 @@ void SessionDAG::auto_wire_cell(SessionCell& cell,
   for (const auto& p : spec->params) {
     if (p.kind != ParamKind::DatatypeRef) continue;
 
-    // Respect explicit override if caller supplied one
-    if (param_overrides.is_object() && param_overrides.contains(p.name) &&
-        param_overrides[p.name].is_string()) {
-      const std::string ov = param_overrides[p.name].get<std::string>();
-      if (!ov.empty()) {
-        if (ov.rfind("cell:", 0) == 0 || ov.rfind("gid:", 0) == 0) {
-          cell.input_bindings[p.name] = ov;
-        } else {
-          cell.input_bindings[p.name] = "gid:" + ov;
-        }
+    // Respect explicit override if caller supplied one (string GID/cell ref OR inline JSON object)
+    if (param_overrides.is_object() && param_overrides.contains(p.name)) {
+      if (param_overrides[p.name].is_object()) {
         continue;
+      }
+      if (param_overrides[p.name].is_string()) {
+        const std::string ov = param_overrides[p.name].get<std::string>();
+        if (!ov.empty()) {
+          if (ov.rfind("cell:", 0) == 0 || ov.rfind("gid:", 0) == 0) {
+            cell.input_bindings[p.name] = ov;
+          } else {
+            cell.input_bindings[p.name] = "gid:" + ov;
+          }
+          continue;
+        }
       }
     }
     ports_by_filter[p.datatype_filter].push_back(&p);
@@ -506,8 +511,9 @@ bool SessionDAG::upstream_bindings_ready(const SessionCell& cell) const {
     if (target.rfind("cell:", 0) == 0) {
       const SessionCell* src = find_cell(target.substr(5));
       if (!src) continue;
-      if (src->state == CellState::Pending || src->state == CellState::Queued ||
-          src->state == CellState::Running || src->state == CellState::Error) {
+      if (src->state == CellState::Pending || src->state == CellState::Stale ||
+          src->state == CellState::Queued || src->state == CellState::Running ||
+          src->state == CellState::Error) {
         return false;
       }
       if (!src->has_run_once && !cell_has_any_output(*src)) {
@@ -611,28 +617,115 @@ std::vector<std::string> SessionDAG::add_workflow(const std::string& workflow_id
   return created;
 }
 
+bool SessionDAG::would_create_cycle(const std::string& cell_id,
+                                    const std::string& target_cell_id) const {
+  if (cell_id.empty() || target_cell_id.empty()) return false;
+  if (cell_id == target_cell_id) return true;
+
+  std::unordered_set<std::string> visited;
+  std::vector<std::string> stack;
+  stack.push_back(target_cell_id);
+  while (!stack.empty()) {
+    const std::string cur_id = stack.back();
+    stack.pop_back();
+    if (!visited.insert(cur_id).second) continue;
+    const SessionCell* cur = find_cell(cur_id);
+    if (!cur) continue;
+    for (const auto& [port, tgt] : cur->input_bindings) {
+      (void)port;
+      if (tgt.rfind("cell:", 0) == 0) {
+        const std::string up = tgt.substr(5);
+        if (up == cell_id) return true;
+        if (!visited.count(up)) stack.push_back(up);
+      }
+    }
+  }
+  return false;
+}
+
 bool SessionDAG::remove_cell(const std::string& cell_id) {
   auto it = std::find_if(cells_.begin(), cells_.end(), [&](const SessionCell& c) {
     return c.id == cell_id && c.branch_id == active_branch_id_;
   });
   if (it == cells_.end()) return false;
 
-  // Mark downstream dependents stale and clear bindings pointing to removed cell
-  const auto deps = downstream_dependents(cell_id);
-  const std::string target_ref = "cell:" + cell_id;
+  // Re-anchor any branch forked immediately after the removed cell to its predecessor
+  for (auto& br : branches_) {
+    if (br.forked_after_cell_id == cell_id) {
+      const auto parent_cells = branch_cells(br.forked_from_branch);
+      std::string new_anchor;
+      for (size_t i = 0; i < parent_cells.size(); ++i) {
+        if (parent_cells[i]->id == cell_id) {
+          if (i > 0) new_anchor = parent_cells[i - 1]->id;
+          break;
+        }
+      }
+      br.forked_after_cell_id = std::move(new_anchor);
+    }
+  }
+
+  // Mark ALL downstream dependents across all branches stale
+  const auto deps = all_downstream_dependents(cell_id);
   for (const auto& dep_id : deps) {
     if (SessionCell* dc = find_cell_mut(dep_id)) {
       dc->state = CellState::Stale;
-      for (auto bit = dc->input_bindings.begin(); bit != dc->input_bindings.end();) {
-        if (bit->second == target_ref) bit = dc->input_bindings.erase(bit);
-        else ++bit;
+      append_cell_log(*dc, "Marked STALE (upstream " + cell_id + " removed)");
+    }
+  }
+
+  // Clear references to removed cell from both input_bindings and params across ALL branches
+  const std::string target_ref = "cell:" + cell_id;
+  for (auto& c : cells_) {
+    if (c.id == cell_id) continue;
+    for (auto bit = c.input_bindings.begin(); bit != c.input_bindings.end();) {
+      if (bit->second == target_ref) bit = c.input_bindings.erase(bit);
+      else ++bit;
+    }
+    if (c.params.is_object()) {
+      std::vector<std::string> to_erase;
+      for (auto pit = c.params.begin(); pit != c.params.end(); ++pit) {
+        if (pit.value().is_string() && pit.value().get<std::string>() == target_ref) {
+          to_erase.push_back(pit.key());
+        }
       }
+      for (const auto& k : to_erase) c.params.erase(k);
     }
   }
 
   cells_.erase(it);
   maybe_auto_save();
   return true;
+}
+
+std::vector<std::string> SessionDAG::all_downstream_dependents(const std::string& root_cell_id) const {
+  std::vector<std::string> deps;
+  std::unordered_set<std::string> affected;
+  affected.insert(root_cell_id);
+
+  std::vector<std::string> frontier;
+  frontier.push_back(root_cell_id);
+  size_t head = 0;
+  while (head < frontier.size()) {
+    const std::string cur = frontier[head++];
+    const std::string ref = "cell:" + cur;
+    for (const auto& c : cells_) {
+      if (affected.count(c.id) > 0u) continue;
+      bool depends = false;
+      for (const auto& [port, target] : c.input_bindings) {
+        (void)port;
+        if (target == ref) {
+          depends = true;
+          break;
+        }
+      }
+      if (depends) {
+        affected.insert(c.id);
+        deps.push_back(c.id);
+        frontier.push_back(c.id);
+      }
+    }
+  }
+  return deps;
 }
 
 std::vector<std::string> SessionDAG::downstream_dependents(const std::string& root_cell_id) const {
@@ -669,7 +762,7 @@ std::vector<std::string> SessionDAG::downstream_dependents(const std::string& ro
 }
 
 void SessionDAG::mark_downstream_stale(const std::string& root_cell_id) {
-  const auto deps = downstream_dependents(root_cell_id);
+  const auto deps = all_downstream_dependents(root_cell_id);
   for (const auto& id : deps) {
     if (SessionCell* c = find_cell_mut(id)) {
       if (c->state != CellState::Pending && c->state != CellState::Stale) {
@@ -680,29 +773,49 @@ void SessionDAG::mark_downstream_stale(const std::string& root_cell_id) {
   }
 }
 
-void SessionDAG::set_cell_param(const std::string& cell_id,
-                                const std::string& param_name,
-                                const nlohmann::json& value) {
+void SessionDAG::set_cell_params(const std::string& cell_id,
+                                 const nlohmann::json& patch) {
+  if (!patch.is_object() || patch.empty()) return;
   SessionCell* cell = find_cell_mut(cell_id);
   if (!cell) return;
-  cell->params[param_name] = value;
+  const ToolSpec* spec = wb_ ? wb_->find_tool(cell->tool_id) : nullptr;
 
-  // If caller edited a DatatypeRef param directly via set_cell_param, mirror into input_bindings
-  if (wb_) {
-    if (const ToolSpec* spec = wb_->find_tool(cell->tool_id)) {
-      for (const auto& p : spec->params) {
-        if (p.name == param_name && p.kind == ParamKind::DatatypeRef && value.is_string()) {
-          const std::string sv = value.get<std::string>();
-          if (sv.empty()) {
-            cell->input_bindings.erase(param_name);
-          } else if (sv.rfind("cell:", 0) == 0 || sv.rfind("gid:", 0) == 0) {
-            cell->input_bindings[param_name] = sv;
-          } else {
-            cell->input_bindings[param_name] = "gid:" + sv;
-          }
-          break;
+  auto is_datatype_ref = [&](const std::string& pname) -> bool {
+    if (!spec) return false;
+    for (const auto& p : spec->params) {
+      if (p.name == pname && p.kind == ParamKind::DatatypeRef) return true;
+    }
+    return false;
+  };
+
+  // Validate no patch entry introduces a self-binding or DAG cycle before mutating
+  for (auto it = patch.begin(); it != patch.end(); ++it) {
+    if (is_datatype_ref(it.key()) && it.value().is_string()) {
+      const std::string sv = it.value().get<std::string>();
+      if (sv.rfind("cell:", 0) == 0 && would_create_cycle(cell_id, sv.substr(5))) {
+        return;
+      }
+    }
+  }
+
+  for (auto it = patch.begin(); it != patch.end(); ++it) {
+    const std::string& param_name = it.key();
+    const nlohmann::json& value = it.value();
+    if (is_datatype_ref(param_name) && value.is_string()) {
+      const std::string sv = value.get<std::string>();
+      if (sv.empty()) {
+        cell->input_bindings.erase(param_name);
+        cell->params.erase(param_name);
+      } else {
+        cell->params[param_name] = value;
+        if (sv.rfind("cell:", 0) == 0 || sv.rfind("gid:", 0) == 0) {
+          cell->input_bindings[param_name] = sv;
+        } else {
+          cell->input_bindings[param_name] = "gid:" + sv;
         }
       }
+    } else {
+      cell->params[param_name] = value;
     }
   }
 
@@ -716,6 +829,14 @@ void SessionDAG::set_cell_param(const std::string& cell_id,
   }
 }
 
+void SessionDAG::set_cell_param(const std::string& cell_id,
+                                const std::string& param_name,
+                                const nlohmann::json& value) {
+  nlohmann::json patch = nlohmann::json::object();
+  patch[param_name] = value;
+  set_cell_params(cell_id, patch);
+}
+
 void SessionDAG::set_cell_binding(const std::string& cell_id,
                                   const std::string& port_name,
                                   const std::string& target) {
@@ -723,7 +844,11 @@ void SessionDAG::set_cell_binding(const std::string& cell_id,
   if (!cell) return;
   if (target.empty()) {
     cell->input_bindings.erase(port_name);
+    if (cell->params.is_object()) cell->params.erase(port_name);
   } else {
+    if (target.rfind("cell:", 0) == 0 && would_create_cycle(cell_id, target.substr(5))) {
+      return;
+    }
     cell->input_bindings[port_name] = target;
   }
   cell->state = CellState::Stale;
@@ -804,7 +929,7 @@ std::vector<std::string> SessionDAG::compatible_sources_for_port(
   return out;
 }
 
-nlohmann::json SessionDAG::resolve_effective_params(const SessionCell& cell) const {
+nlohmann::json SessionDAG::resolve_effective_params(const SessionCell& cell, std::string* err) const {
   nlohmann::json eff = cell.params.is_object() ? cell.params : nlohmann::json::object();
   const ToolSpec* spec = wb_ ? wb_->find_tool(cell.tool_id) : nullptr;
 
@@ -820,34 +945,75 @@ nlohmann::json SessionDAG::resolve_effective_params(const SessionCell& cell) con
     const std::string filt = find_filter(port);
     if (target.rfind("gid:", 0) == 0) {
       const std::string gid = target.substr(4);
-      if (is_json_spec_artifact_type(filt) && dao_) {
-        if (auto txt = dao_->load_json_artifact(gid)) {
-          try {
-            eff[port] = nlohmann::json::parse(*txt);
-          } catch (...) {
-            eff[port] = gid;
+      if (is_json_spec_artifact_type(filt)) {
+        if (!dao_) {
+          if (err && err->empty()) {
+            *err = "Cannot resolve " + filt + " artifact '" + gid + "' (ProjectDao not bound)";
           }
-        } else {
-          eff[port] = gid;
+          eff.erase(port);
+          continue;
         }
+        auto rec = dao_->find_record(gid);
+        std::string load_err;
+        auto txt = dao_->load_json_artifact(gid, &load_err);
+        if (!txt) {
+          if (err && err->empty()) {
+            *err = "Bound " + filt + " artifact '" + gid + "' not found in ProjectDao";
+          }
+          eff.erase(port);
+          continue;
+        }
+        nlohmann::json parsed = nlohmann::json::parse(*txt, nullptr, false);
+        if (parsed.is_discarded() || !parsed.is_object()) {
+          if (err && err->empty()) {
+            *err = "Bound " + filt + " artifact '" + gid + "' contains invalid JSON";
+          }
+          eff.erase(port);
+          continue;
+        }
+        if (rec && !rec->title.empty() &&
+            (rec->type == "DynamicalRegime" || filt == "DynamicalRegime" || filt == "DynamicsRange")) {
+          if (!parsed.contains("label") || !parsed["label"].is_string() ||
+              parsed["label"].get<std::string>() != rec->title) {
+            parsed["label"] = rec->title;
+          }
+        }
+        eff[port] = std::move(parsed);
       } else {
         eff[port] = gid;
       }
     } else if (target.rfind("cell:", 0) == 0) {
+      bool resolved = false;
       const SessionCell* src = find_cell(target.substr(5));
       if (src) {
         if (is_json_spec_artifact_type(filt)) {
           if (auto spec_obj = extract_json_spec_from_cell(*src, filt)) {
             eff[port] = *spec_obj;
+            resolved = true;
           }
         } else {
           const std::string g = extract_matching_gid_from_cell(*src, filt);
           if (!g.empty()) {
             eff[port] = g;
+            resolved = true;
           }
         }
       }
+      if (!resolved) {
+        eff.erase(port);
+      }
     }
+  }
+
+  // Strip any leftover unresolved "cell:..." strings from eff
+  if (eff.is_object()) {
+    std::vector<std::string> stale_keys;
+    for (auto it = eff.begin(); it != eff.end(); ++it) {
+      if (it.value().is_string() && it.value().get<std::string>().rfind("cell:", 0) == 0) {
+        stale_keys.push_back(it.key());
+      }
+    }
+    for (const auto& k : stale_keys) eff.erase(k);
   }
   return eff;
 }
@@ -876,6 +1042,11 @@ void SessionDAG::apply_tool_result(SessionCell& cell, const ToolResult& res, boo
     cell.output_types = res.created_types;
     cell.payload = res.payload;
     cell.scenes = res.scenes;
+    if (dao_ && !session_id_.empty()) {
+      for (const auto& g : res.created_gids) {
+        dao_->tag_datatype_origin_session(g, session_id_);
+      }
+    }
     if (cell.active_scene_idx < 0 ||
         cell.active_scene_idx >= static_cast<int>(cell.scenes.size())) {
       cell.active_scene_idx = 0;
@@ -894,10 +1065,13 @@ void SessionDAG::apply_tool_result(SessionCell& cell, const ToolResult& res, boo
 }
 
 void SessionDAG::cascade_after_success(const std::string& finished_cell_id, bool force_sync) {
+  // Propagate staleness across ALL branches first
+  mark_downstream_stale(finished_cell_id);
+
+  // Restrict auto-rerun cascade to active branch in topological order
   const auto deps = downstream_dependents(finished_cell_id);
   if (deps.empty()) return;
 
-  // First mark all transitive dependents stale
   for (const auto& dep_id : deps) {
     if (SessionCell* dc = find_cell_mut(dep_id)) {
       dc->state = CellState::Stale;
@@ -924,8 +1098,14 @@ void SessionDAG::cascade_after_success(const std::string& finished_cell_id, bool
       continue;
     }
 
-    // Run this downstream cell without nested cascade (this loop handles topological order)
-    run_cell(dep_id, /*cascade_downstream=*/false, force_sync);
+    const ToolSpec* dspec = wb_ ? wb_->find_tool(dc->tool_id) : nullptr;
+    const bool will_run_sync =
+        force_sync || !jobs_ ||
+        (dspec && dspec->exec_mode == ToolExecMode::Interactive &&
+         (!dc->has_run_once || dc->last_elapsed_ms < 250.0));
+
+    // Only suppress nested cascade for sync runs; async runs must cascade upon completion
+    run_cell(dep_id, /*cascade_downstream=*/!will_run_sync, force_sync);
     SessionCell* after = find_cell_mut(dep_id);
     if (!after || after->state != CellState::Clean) {
       // Queued/Running asynchronously or Error: hold everything downstream of it
@@ -942,7 +1122,17 @@ bool SessionDAG::run_cell(const std::string& cell_id,
   if (!cell) return false;
 
   const ToolSpec* spec = wb_->find_tool(cell->tool_id);
-  const nlohmann::json eff_params = resolve_effective_params(*cell);
+  std::string resolve_err;
+  const nlohmann::json eff_params = resolve_effective_params(*cell, &resolve_err);
+  if (!resolve_err.empty()) {
+    ToolResult err_res;
+    err_res.ok = false;
+    err_res.tool_id = cell->tool_id;
+    err_res.error = resolve_err;
+    apply_tool_result(*cell, err_res, false);
+    maybe_auto_save();
+    return false;
+  }
 
   const bool run_sync =
       force_sync || !jobs_ ||
@@ -1047,6 +1237,13 @@ bool SessionDAG::run_all_blocking() {
   const auto ids = branch_cell_ids(active_branch_id_);
   bool all_ok = true;
   for (const auto& id : ids) {
+    const SessionCell* c = find_cell(id);
+    if (!c) continue;
+    // Preserve already-Clean ancestor cells owned by a parent branch so running a
+    // forked branch does not needlessly invalidate sibling/parent branches.
+    if (c->branch_id != active_branch_id_ && c->state == CellState::Clean) {
+      continue;
+    }
     if (!run_cell(id, /*cascade_downstream=*/false, /*force_sync=*/true)) {
       all_ok = false;
     }
@@ -1160,6 +1357,23 @@ bool SessionDAG::switch_branch(const std::string& branch_id) {
   return false;
 }
 
+void SessionDAG::set_title(const std::string& title) {
+  title_ = title.empty() ? "Untitled Session" : title;
+  maybe_auto_save();
+}
+
+bool SessionDAG::rename_branch(const std::string& branch_id, const std::string& new_name) {
+  if (new_name.empty()) return false;
+  for (auto& b : branches_) {
+    if (b.id == branch_id) {
+      b.name = new_name;
+      maybe_auto_save();
+      return true;
+    }
+  }
+  return false;
+}
+
 std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_cell_id,
                                                     const std::string& fuzzy_query) const {
   std::vector<SuggestedItem> out;
@@ -1248,9 +1462,9 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
         else if (tid == "dyn.continue_1d") boost = std::max(boost, 135);
         else if (tid == "param.space") boost = std::max(boost, 120);
       } else {
-        if (tid == "param.space") boost = std::max(boost, 145);
+        if (tid == "param.space") boost = std::max(boost, 165);
+        else if (tid == "dyn.continue_codim2") boost = std::max(boost, 140);
         else if (tid == "mosaic.add_subnetwork") boost = std::max(boost, 125);
-        else if (tid == "dyn.continue_codim2") boost = std::max(boost, 200);
         else if (tid == "model.configure") boost = std::max(boost, 118);
       }
     }
@@ -1512,6 +1726,13 @@ bool SessionDAG::from_json(const nlohmann::json& j, std::string* err) {
   next_branch_seq_ = std::max(
       detail::json_safe_int(j, "next_branch_seq", static_cast<int>(branches_.size()) + 1),
       static_cast<int>(branches_.size()) + 1);
+  draining_stale_pipeline_ = false;
+  if (async_state_) {
+    std::lock_guard<std::mutex> lk(async_state_->mtx);
+    async_state_->running_cell_id.clear();
+    async_state_->running_token = 0;
+    async_state_->completions.clear();
+  }
   return true;
 }
 
