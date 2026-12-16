@@ -74,6 +74,10 @@ void WorkbenchSession::register_builtin_tools() {
                 [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
                   return run_surface_synthetic(c, p);
                 });
+  register_tool(spec_model_configure(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_model_configure(c, p);
+                });
 
   // Dynamical Systems & AUTO-2000 Bifurcation tools
   register_tool(spec_phase_plane_2d(),

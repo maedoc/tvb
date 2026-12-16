@@ -420,6 +420,14 @@ nlohmann::json extract_resolved_params_json(const tvb::ir::ModelInfo& mi,
   return out;
 }
 
+std::vector<std::string> all_catalog_model_names() {
+  std::vector<std::string> names;
+  for (const auto& entry : tvb_gui::builtin_model_catalog()) {
+    names.push_back(entry.name);
+  }
+  return names;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -439,7 +447,8 @@ ToolSpec spec_phase_plane_2d() {
       {"mosaic_gid", "Mosaic Network (optional)", ParamKind::DatatypeRef, "Optional MosaicNetwork to inherit subnetwork model & params", "", 0, 0, false, {}, "MosaicNetwork"},
       {"subnet_idx", "Subnetwork Index", ParamKind::Int, "Subnetwork index in bound MosaicNetwork", 0, 0, 8, true, {}, ""},
       {"inherit_mosaic", "Inherit Mosaic Model", ParamKind::Bool, "Inherit model and parameters from bound Mosaic subnetwork", true, 0, 1, false, {}, ""},
-      {"model", "Model", ParamKind::String, "TVB neural mass model name", "MontbrioPazoRoxin", 0, 0, false, {}, ""},
+      {"label", "Regime Label (optional)", ParamKind::String, "Name this dynamical regime to save & reuse it across sessions", "", 0, 0, false, {}, ""},
+      {"model", "Model", ParamKind::Enum, "TVB neural mass model name", "MontbrioPazoRoxin", 0, 0, false, all_catalog_model_names(), ""},
       {"x_var", "X Variable", ParamKind::Int, "State variable index on X axis", 0, 0, 10, true, {}, ""},
       {"y_var", "Y Variable", ParamKind::Int, "State variable index on Y axis", 1, 0, 10, true, {}, ""},
       {"grid_n", "Grid Resolution", ParamKind::Int, "Vector field samples per axis", 20, 8, 64, true, {}, ""},
@@ -461,7 +470,7 @@ ToolSpec spec_continue_1d() {
       {"mosaic_gid", "Mosaic Network (optional)", ParamKind::DatatypeRef, "Optional MosaicNetwork to inherit subnetwork model & params", "", 0, 0, false, {}, "MosaicNetwork"},
       {"subnet_idx", "Subnetwork Index", ParamKind::Int, "Subnetwork index in bound MosaicNetwork", 0, 0, 8, true, {}, ""},
       {"inherit_mosaic", "Inherit Mosaic Model", ParamKind::Bool, "Inherit model and parameters from bound Mosaic subnetwork", true, 0, 1, false, {}, ""},
-      {"model", "Model", ParamKind::String, "TVB neural mass model name", "MontbrioPazoRoxin", 0, 0, false, {}, ""},
+      {"model", "Model", ParamKind::Enum, "TVB neural mass model name", "MontbrioPazoRoxin", 0, 0, false, all_catalog_model_names(), ""},
       {"param_name", "Parameter", ParamKind::ModelParam, "Continuation parameter name", "eta", 0, 0, false, {}, ""},
       {"p_min", "Param Min", ParamKind::Float, "Lower continuation bound", -10.0, -100.0, 100.0, true, {}, ""},
       {"p_max", "Param Max", ParamKind::Float, "Upper continuation bound", 2.0, -100.0, 100.0, true, {}, ""},
@@ -484,7 +493,7 @@ ToolSpec spec_continue_codim2() {
       {"mosaic_gid", "Mosaic Network (optional)", ParamKind::DatatypeRef, "Optional MosaicNetwork to inherit subnetwork model & params", "", 0, 0, false, {}, "MosaicNetwork"},
       {"subnet_idx", "Subnetwork Index", ParamKind::Int, "Subnetwork index in bound MosaicNetwork", 0, 0, 8, true, {}, ""},
       {"inherit_mosaic", "Inherit Mosaic Model", ParamKind::Bool, "Inherit model and parameters from bound Mosaic subnetwork", true, 0, 1, false, {}, ""},
-      {"model", "Model", ParamKind::String, "TVB neural mass model name", "MontbrioPazoRoxin", 0, 0, false, {}, ""},
+      {"model", "Model", ParamKind::Enum, "TVB neural mass model name", "MontbrioPazoRoxin", 0, 0, false, all_catalog_model_names(), ""},
       {"param1", "X Parameter", ParamKind::ModelParam, "First continuation parameter", "eta", 0, 0, false, {}, ""},
       {"param2", "Y Parameter", ParamKind::ModelParam, "Second continuation parameter", "J", 0, 0, false, {}, ""},
       {"p1_min", "X Min", ParamKind::Float, "Lower bound of X parameter", -10.0, -100.0, 100.0, true, {}, ""},
@@ -764,22 +773,38 @@ ToolResult run_phase_plane_2d(const WorkbenchContext& wb_ctx, const nlohmann::js
     }
 
     const nlohmann::json active_params = extract_resolved_params_json(*mi, ctx);
+    const std::string regime_label = req.value("label", std::string());
+    nlohmann::json dr = {
+        {"kind", "point"},
+        {"label", regime_label},
+        {"model", model_name},
+        {"params", active_params},
+        {"equilibria", eq_json},
+    };
+
     res.ok = true;
     res.created_types = {"DynamicsRange"};
-    res.summary = model_name + ": " + std::to_string(eqs.size()) + " equilibrium(a) found";
+    if (!regime_label.empty() && wb_ctx.dao != nullptr && wb_ctx.project_id > 0) {
+      std::string regime_gid;
+      if (wb_ctx.dao->store_json_artifact(wb_ctx.project_id, "DynamicalRegime", regime_label,
+                                          "[" + model_name + "]", dr.dump(2), &regime_gid,
+                                          /*upsert_by_title=*/true)) {
+        dr["regime_gid"] = regime_gid;
+        res.created_gids = {regime_gid};
+        res.created_types = {"DynamicalRegime", "DynamicsRange"};
+      }
+    }
+    res.summary = (regime_label.empty() ? model_name : (regime_label + " (" + model_name + ")")) +
+                  ": " + std::to_string(eqs.size()) + " equilibrium(a) found";
     res.payload = {
+        {"label", regime_label},
         {"model", model_name},
         {"x_var_name", scene.x_label},
         {"y_var_name", scene.y_label},
         {"n_equilibria", eqs.size()},
         {"equilibria", eq_json},
         {"inherited_from_mosaic", resolved.inherited_from_mosaic},
-        {"dynamics_range", {
-            {"kind", "point"},
-            {"model", model_name},
-            {"params", active_params},
-            {"equilibria", std::move(eq_json)},
-        }},
+        {"dynamics_range", std::move(dr)},
     };
     res.scenes.push_back(std::move(scene));
   } catch (const std::exception& e) {
@@ -1411,6 +1436,14 @@ ToolResult run_continue_codim2(const WorkbenchContext& wb_ctx, const nlohmann::j
 
 ToolResult run_continue_codim2(const nlohmann::json& req) {
   return run_continue_codim2(WorkbenchContext{}, req);
+}
+
+std::vector<std::string> all_catalog_model_names() {
+  std::vector<std::string> names;
+  for (const auto& entry : tvb_gui::builtin_model_catalog()) {
+    names.push_back(entry.name);
+  }
+  return names;
 }
 
 }  // namespace tvb::workbench

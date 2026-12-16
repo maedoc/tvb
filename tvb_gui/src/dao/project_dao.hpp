@@ -151,6 +151,19 @@ class ProjectDao {
   bool store_pse_group(int64_t project_id, const PseSweepGroupData& dt,
                        int64_t op_id = 0, const std::vector<std::string>& inputs = {},
                        std::string* err = nullptr);
+  // Store/load lightweight named JSON artifacts (e.g. reusable DynamicalRegime presets across sessions)
+  bool store_json_artifact(int64_t project_id,
+                           const std::string& type_name,
+                           const std::string& title,
+                           const std::string& shape_summary,
+                           const std::string& json_text,
+                           std::string* out_gid = nullptr,
+                           bool upsert_by_title = true,
+                           int64_t op_id = 0,
+                           const std::vector<std::string>& inputs = {},
+                           std::string* err = nullptr);
+  std::optional<std::string> load_json_artifact(const std::string& gid,
+                                                std::string* err = nullptr);
 
   // Load typed datatypes by GID
   std::optional<DataTypeRecord> find_record(const std::string& gid);

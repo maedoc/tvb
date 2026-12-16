@@ -7,6 +7,7 @@
 #include "../dao/project_dao.hpp"
 #include "../io/data_downloader.hpp"
 #include "../io/importers.hpp"
+#include "src/tvb_runner.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -509,6 +510,7 @@ nlohmann::json serialize_mosaic_summary(const tvb_gui::MosaicConfigData& mos,
         {"n_nodes", sn.node_indices.size()},
         {"node_spec", format_node_indices_compact(sn.node_indices)},
         {"node_indices", sn.node_indices},
+        {"model_params", sn.model_params},
         {"dt", sn.dt},
         {"intra_a", sn.intra_a},
         {"noise_nsig", sn.noise_nsig},
@@ -1423,6 +1425,206 @@ ToolResult run_surface_synthetic(const WorkbenchContext& ctx, const nlohmann::js
 }
 
 // ===========================================================================
+// 1B-2. STANDALONE NEURAL MASS REGIME CONFIGURATION (Reusable Across Sessions)
+// ===========================================================================
+
+ToolSpec spec_model_configure() {
+  ToolSpec s;
+  s.id = "model.configure";
+  s.title = "Configure Neural Mass Regime";
+  s.category = "dynamics";
+  s.description =
+      "Configure a named, reusable neural mass dynamical regime (model + parameters), "
+      "preview its single-node waveform via C++ Brain-IR, and save it to Project Data "
+      "so any subnetwork in this or another session can bind it by name.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"label", "Regime Label", ParamKind::String, "Human name for this dynamical regime (e.g. MPR_Bistable, Thalamus_Alpha)", "", 0, 0, false, {}, ""},
+      {"model", "Neural Mass Model", ParamKind::Enum, "TVB neural mass model", "MontbrioPazoRoxin", 0, 0, false, builtin_model_names(), ""},
+      {"dyn_range", "Import From Regime/PhasePlane (optional)", ParamKind::DatatypeRef, "Optional upstream DynamicsRange or saved DynamicalRegime to seed from", "", 0, 0, false, {}, "DynamicsRange"},
+      {"dt", "Time Step (ms)", ParamKind::Float, "Single-node preview & default subnetwork integration step", 0.2, 0.01, 5.0, true, {}, ""},
+      {"preview_ms", "Preview Duration (ms)", ParamKind::Float, "Duration of single-node waveform preview", 120.0, 10.0, 2000.0, true, {}, ""},
+      {"noise_nsig", "Noise (nsig)", ParamKind::Float, "Additive Gaussian noise amplitude", 0.001, 0.0, 0.5, true, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_model_configure(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "model.configure";
+  try {
+    std::string model_name = req.value("model", std::string("MontbrioPazoRoxin"));
+    const bool has_dyn = req.contains("dyn_range") && req["dyn_range"].is_object();
+    if (has_dyn) {
+      const std::string dm = req["dyn_range"].value("model", std::string());
+      // Only adopt upstream model if caller didn't override away from default or matches
+      if (!dm.empty() && (!req.contains("model") || model_name == "MontbrioPazoRoxin")) {
+        model_name = dm;
+      }
+    }
+
+    const auto* cat = tvb_gui::find_model_catalog_entry(model_name);
+    if (!cat) {
+      throw std::invalid_argument("model.configure: unknown neural mass model '" + model_name + "'");
+    }
+
+    // Merge catalog defaults <- upstream dyn_range.params <- explicit req.params
+    nlohmann::json merged = nlohmann::json::object();
+    for (const auto& mp : cat->params) merged[mp.name] = mp.default_val;
+    if (has_dyn && req["dyn_range"].contains("params") && req["dyn_range"]["params"].is_object()) {
+      for (auto it = req["dyn_range"]["params"].begin(); it != req["dyn_range"]["params"].end(); ++it) {
+        if (it.value().is_number() && merged.contains(it.key())) {
+          merged[it.key()] = it.value().get<double>();
+        }
+      }
+    }
+    if (req.contains("params") && req["params"].is_object()) {
+      for (auto it = req["params"].begin(); it != req["params"].end(); ++it) {
+        if (it.value().is_number()) merged[it.key()] = it.value().get<double>();
+      }
+    }
+
+    std::string label = req.value("label", std::string());
+    if (label.empty()) label = model_name + "_regime";
+    const double dt = std::clamp(req.value("dt", 0.2), 0.01, 5.0);
+    const double preview_ms = std::clamp(req.value("preview_ms", 120.0), 10.0, 2000.0);
+    const double nsig = std::clamp(req.value("noise_nsig", 0.001), 0.0, 0.5);
+
+    // Fast 1-node C++ Brain-IR preview simulation across state variables (up to 4)
+    const auto* minfo = tvb::ir::ModelRegistry::instance().find_by_name(model_name);
+    Plot2DScene sc;
+    sc.id = "regime_preview";
+    sc.title = label + " (" + model_name + ") — 1-Node Preview";
+    sc.x_label = "Time (ms)";
+    sc.y_label = "State";
+    if (minfo && minfo->n_svar > 0) {
+      const int n_sv = std::min(4, minfo->n_svar);
+      tvb::ir::NetworkSpec net;
+      tvb::ir::SubnetSpec sn;
+      sn.name = "node0";
+      sn.model_name = model_name;
+      sn.n_nodes = 1;
+      sn.n_modes = minfo->n_modes;
+      sn.dt = dt;
+      sn.integrator = (nsig > 0.0) ? tvb::ir::IntegratorKind::HeunStochastic
+                                   : tvb::ir::IntegratorKind::Heun;
+      if (nsig > 0.0) {
+        sn.noise.kind = tvb::ir::NoiseKind::Additive;
+        sn.noise.seed = 42ULL;
+        sn.noise.nsig = {static_cast<float>(nsig)};
+      }
+      sn.params.resize(minfo->parm_names.size(), 0.0f);
+      for (size_t pi = 0; pi < minfo->parm_names.size(); ++pi) {
+        const std::string& pn = minfo->parm_names[pi];
+        if (merged.contains(pn) && merged[pn].is_number()) {
+          sn.params[pi] = static_cast<float>(merged[pn].get<double>());
+        }
+      }
+      for (int v = 0; v < n_sv; ++v) {
+        sn.voi_specs.push_back(tvb::ir::VoiTerm{tvb::ir::VoiOp::Select, v, 0});
+      }
+      sn.node_indices = {0};
+      net.subnets.push_back(std::move(sn));
+
+      tvb::ir::MonitorSpec ms;
+      ms.kind = tvb::ir::MonitorKind::TemporalAverage;
+      ms.scope = tvb::ir::MonitorScope::Local;
+      ms.subnet_idx = 0;
+      ms.period = std::max(dt, preview_ms / 300.0);
+      for (int v = 0; v < n_sv; ++v) ms.voi_indices.push_back(v);
+
+      try {
+        auto cnet = tvb::ir::compile_network(net);
+        auto plan = tvb::ir::plan_monitors(cnet, {ms});
+        tvb::ir::IrRunner runner(cnet, plan);
+        const int total_steps = std::max(2, static_cast<int>(std::llround(preview_ms / dt)));
+        runner.advance(total_steps);
+        runner.finalize_partial_tails();
+        auto chunks = runner.drain();
+        if (!chunks.empty() && chunks[0].n_emit >= 2) {
+          const auto& data = chunks[0].data;
+          const int n_emit = chunks[0].n_emit;
+          const int n_v = plan->monitors[0].n_voi;
+          const double per = plan->monitors[0].period;
+          static constexpr uint32_t kCols[4] = {0x38BDF8FFu, 0x22C55EFFu, 0xF59E0BFFu, 0xC084FCFFu};
+          double ymin = std::numeric_limits<double>::infinity();
+          double ymax = -std::numeric_limits<double>::infinity();
+          for (int v = 0; v < std::min(n_v, 4); ++v) {
+            PlotPolyline pl;
+            pl.label = (static_cast<size_t>(v) < minfo->svar_names.size())
+                           ? minfo->svar_names[static_cast<size_t>(v)]
+                           : ("sv" + std::to_string(v));
+            pl.color_rgba = kCols[v % 4];
+            pl.width = 1.8f;
+            for (int t = 0; t < n_emit; ++t) {
+              const size_t idx = static_cast<size_t>(t * n_v + v);
+              if (idx >= data.size()) break;
+              const double yv = static_cast<double>(data[idx]);
+              if (!std::isfinite(yv)) continue;
+              pl.xs.push_back(t * per);
+              pl.ys.push_back(yv);
+              ymin = std::min(ymin, yv);
+              ymax = std::max(ymax, yv);
+            }
+            if (pl.xs.size() >= 2u) sc.polylines.push_back(std::move(pl));
+          }
+          sc.x_min = 0.0;
+          sc.x_max = std::max(1.0, (n_emit - 1) * per);
+          if (!std::isfinite(ymin) || ymax <= ymin) {
+            sc.y_min = -1.0;
+            sc.y_max = 1.0;
+          } else {
+            const double pad = 0.1 * (ymax - ymin);
+            sc.y_min = ymin - pad;
+            sc.y_max = ymax + pad;
+          }
+        }
+      } catch (...) {
+        // Fallback silently if model requires special derived state
+      }
+    }
+
+    nlohmann::json dr = {
+        {"kind", "regime"},
+        {"label", label},
+        {"model", model_name},
+        {"params", merged},
+        {"dt", dt},
+        {"noise_nsig", nsig},
+    };
+
+    res.ok = true;
+    res.created_types = {"DynamicalRegime", "DynamicsRange"};
+    if (ctx.dao != nullptr && ctx.project_id > 0) {
+      std::string regime_gid;
+      if (ctx.dao->store_json_artifact(ctx.project_id, "DynamicalRegime", label,
+                                       "[" + model_name + "]", dr.dump(2), &regime_gid,
+                                       /*upsert_by_title=*/true)) {
+        dr["regime_gid"] = regime_gid;
+        res.created_gids = {regime_gid};
+      }
+    }
+
+    res.summary = "Regime '" + label + "' (" + model_name + ", " +
+                  std::to_string(merged.size()) + " params, dt=" +
+                  std::to_string(dt).substr(0, 4) + "ms)";
+    res.payload = {
+        {"label", label},
+        {"model", model_name},
+        {"params", merged},
+        {"dynamics_range", std::move(dr)},
+    };
+    if (!sc.polylines.empty()) res.scenes.push_back(std::move(sc));
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+// ===========================================================================
 // 1C. INCREMENTAL IMMUTABLE MOSAIC ASSEMBLY TOOLS (Layer 3)
 // ===========================================================================
 
@@ -1448,7 +1650,7 @@ ToolSpec spec_mosaic_add_subnetwork() {
       {"intra_a", "Intra Coupling (a)", ParamKind::Float, "Intra-subnetwork linear coupling strength", 0.15, 0.0, 5.0, true, {}, ""},
       {"noise_nsig", "Noise (nsig)", ParamKind::Float, "Additive Gaussian noise amplitude", 0.001, 0.0, 0.5, true, {}, ""},
       {"length_ms", "Sim Length (ms)", ParamKind::Float, "Simulation duration in milliseconds", 200.0, 20.0, 10000.0, true, {}, ""},
-      {"apply_dyn", "Apply DynamicsRange", ParamKind::Bool, "Inherit model and parameters from bound DynamicsRange", false, 0, 1, false, {}, ""},
+      {"apply_dyn", "Apply Bound Regime", ParamKind::Bool, "Inherit model and parameters from bound DynamicalRegime / DynamicsRange", true, 0, 1, false, {}, ""},
   };
   return s;
 }
@@ -1506,11 +1708,13 @@ ToolResult run_mosaic_add_subnetwork(const WorkbenchContext& ctx, const nlohmann
     }
 
     std::string model_name = req.value("model", std::string("Generic2dOscillator"));
-    const bool apply_dyn = req.value("apply_dyn", false);
+    const bool apply_dyn = req.value("apply_dyn", true);
     const bool has_dyn = req.contains("dyn_range") && req["dyn_range"].is_object();
+    std::string dyn_label;
     if (apply_dyn && has_dyn) {
       const std::string dm = req["dyn_range"].value("model", std::string());
       if (!dm.empty()) model_name = dm;
+      dyn_label = req["dyn_range"].value("label", std::string());
     }
 
     tvb_gui::SubnetworkConfig sn;
@@ -1518,6 +1722,16 @@ ToolResult run_mosaic_add_subnetwork(const WorkbenchContext& ctx, const nlohmann
     const bool auto_named = req_name.empty();
     if (!auto_named) {
       sn.name = req_name;
+    } else if (!dyn_label.empty()) {
+      // Adopt the bound regime's human label when unique on this Mosaic!
+      bool taken = false;
+      for (const auto& ex : mos.subnets) {
+        if (ex.name == dyn_label) {
+          taken = true;
+          break;
+        }
+      }
+      sn.name = taken ? (dyn_label + "_" + std::to_string(mos.subnets.size())) : dyn_label;
     } else if (mos.subnets.empty()) {
       sn.name = "cortex";
     } else if (mos.subnets.size() == 1u) {
@@ -1529,7 +1743,9 @@ ToolResult run_mosaic_add_subnetwork(const WorkbenchContext& ctx, const nlohmann
     if (apply_dyn && has_dyn && req["dyn_range"].contains("params") &&
         req["dyn_range"]["params"].is_object()) {
       for (auto it = req["dyn_range"]["params"].begin(); it != req["dyn_range"]["params"].end(); ++it) {
-        if (it.value().is_number()) sn.model_params[it.key()] = it.value().get<double>();
+        if (it.value().is_number() && sn.model_params.count(it.key())) {
+          sn.model_params[it.key()] = it.value().get<double>();
+        }
       }
     }
     if (req.contains("model_params") && req["model_params"].is_object()) {
@@ -1538,9 +1754,11 @@ ToolResult run_mosaic_add_subnetwork(const WorkbenchContext& ctx, const nlohmann
       }
     }
 
-    sn.dt = std::clamp(req.value("dt", 0.5), 0.05, 5.0);
+    const double default_dt = (apply_dyn && has_dyn) ? req["dyn_range"].value("dt", 0.5) : 0.5;
+    const double default_nsig = (apply_dyn && has_dyn) ? req["dyn_range"].value("noise_nsig", 0.001) : 0.001;
+    sn.dt = std::clamp(req.value("dt", default_dt), 0.05, 5.0);
     sn.intra_a = std::clamp(req.value("intra_a", 0.15), 0.0, 5.0);
-    sn.noise_nsig = std::clamp(req.value("noise_nsig", 0.001), 0.0, 0.5);
+    sn.noise_nsig = std::clamp(req.value("noise_nsig", default_nsig), 0.0, 0.5);
     sn.integrator = (sn.noise_nsig > 0.0) ? tvb::ir::IntegratorKind::HeunStochastic
                                           : tvb::ir::IntegratorKind::Heun;
 

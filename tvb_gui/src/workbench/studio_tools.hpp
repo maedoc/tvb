@@ -29,14 +29,16 @@ ToolResult run_data_download_starter_pack(const WorkbenchContext& ctx, const nlo
 ToolResult run_data_load_tvb_dataset(const WorkbenchContext& ctx, const nlohmann::json& params,
                                      const std::atomic<bool>* cancel_flag = nullptr);
 
-// Granular Anatomy tools
+// Granular Anatomy & Neural Mass Regime tools
 ToolSpec spec_conn_synthetic();
 ToolSpec spec_conn_slice();
 ToolSpec spec_surface_synthetic();
+ToolSpec spec_model_configure();
 
 ToolResult run_conn_synthetic(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_conn_slice(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_surface_synthetic(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_model_configure(const WorkbenchContext& ctx, const nlohmann::json& params);
 
 // Incremental Immutable Mosaic Assembly tools
 ToolSpec spec_mosaic_add_subnetwork();

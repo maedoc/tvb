@@ -72,6 +72,9 @@ enum class HitKind {
   NodePicker,          // target_id = cell_id, param_name = "nodes" (opens region picker modal)
   NodePickerToggle,    // index = global region idx to toggle inside node picker modal
   NodePickerPreset,    // index = preset action (0=All,1=None,2=Free,3=Left,4=Right,5=Cort,6=Subc,7=+Shown,8=Apply)
+  TextInput,           // target_id = cell_id, param_name = "label"/"name"/"title"
+  ModelParams,         // target_id = cell_id (opens full Model Parameter Editor modal)
+  ModelParamRow,       // index = param row index inside Model Parameter Editor modal
   ComposerFocus,
   ComposerPick,        // index = suggestion idx
   QuickChipAdd,        // target_id = tool/workflow id, is_workflow = bool
@@ -137,6 +140,8 @@ class TuiApp {
   const std::string& file_picker_dir() const { return file_picker_dir_; }
   bool node_picker_open() const { return show_node_picker_; }
   const std::string& node_picker_query() const { return node_picker_query_; }
+  bool text_input_open() const { return show_text_input_; }
+  bool model_params_open() const { return show_model_params_; }
 
   // Mouse hit-test geometry from the latest render pass (for interactive clicks & unit tests)
   const std::vector<HitTarget>& last_hit_targets() const { return hit_targets_; }
@@ -168,6 +173,17 @@ class TuiApp {
     ParamPicker = 4,
     FilePicker = 5,
     NodePicker = 6,
+    TextInput = 7,
+    ModelParams = 8,
+  };
+
+  struct ModelParamEditRow {
+    std::string name;
+    std::string doc;
+    double value = 0.0;
+    double default_val = 0.0;
+    double lo = -10.0;
+    double hi = 10.0;
   };
 
   struct ParamPickerEntry {
@@ -272,6 +288,22 @@ class TuiApp {
   int node_picker_sel_ = 0;
   std::vector<NodePickerRegion> node_picker_regions_;
 
+  // Inline label/name text input modal (for label/name/title chips)
+  bool show_text_input_ = false;
+  std::string text_input_cell_id_;
+  std::string text_input_param_name_;
+  std::string text_input_title_;
+  std::string text_input_buf_;
+
+  // Full neural mass Model Parameter Editor modal (for model.configure, dyn.*, mosaic.add_subnetwork)
+  bool show_model_params_ = false;
+  std::string model_params_cell_id_;
+  std::string model_params_model_name_;
+  std::string model_params_dict_key_ = "params";  // "params" or "model_params"
+  int model_params_sel_ = 0;
+  std::string model_params_num_buf_;
+  std::vector<ModelParamEditRow> model_params_rows_;
+
   // Scroll & responsive layout tracking
   int last_render_cols_ = 140;
   int last_render_rows_ = 42;
@@ -324,6 +356,12 @@ class TuiApp {
   void apply_node_picker_preset(int preset_id);
   void apply_node_picker_selection();
   std::string resolve_display_node_summary(const tvb::workbench::SessionCell& cell) const;
+  void open_text_input(const std::string& cell_id, const std::string& param_name,
+                       const std::string& title);
+  void commit_text_input();
+  std::string resolve_active_model_name(const tvb::workbench::SessionCell& cell) const;
+  void open_model_params_editor(const std::string& cell_id);
+  void commit_model_param_row(int row_idx, double new_val);
   void activate_chip(const std::string& cell_id, const CellChip& chip, int dir = 1);
   void scrub_slider_at_x(const HitTarget& target, const ftxui::Box& box, int mx);
 
@@ -365,6 +403,8 @@ class TuiApp {
   ftxui::Element render_param_picker_modal(const TuiPalette& pal);
   ftxui::Element render_file_picker_modal(const TuiPalette& pal);
   ftxui::Element render_node_picker_modal(const TuiPalette& pal);
+  ftxui::Element render_text_input_modal(const TuiPalette& pal);
+  ftxui::Element render_model_params_modal(const TuiPalette& pal);
 };
 
 }  // namespace tui

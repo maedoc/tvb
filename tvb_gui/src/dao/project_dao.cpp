@@ -1297,6 +1297,81 @@ bool ProjectDao::store_pse_group(int64_t project_id, const PseSweepGroupData& dt
   return txn.commit(err);
 }
 
+namespace {
+struct JsonArtifactTraits : public HasTraits {
+  std::string type_name_str = "DynamicalRegime";
+  std::string type_name() const override { return type_name_str; }
+  std::string db_index_class() const override { return type_name_str; }
+  std::string h5_written_by() const override { return "tvb_gui.workbench"; }
+  std::vector<TraitAttr> traits_schema() override { return {}; }
+  bool validate(std::string* /*err*/ = nullptr) const override { return true; }
+};
+}  // namespace
+
+bool ProjectDao::store_json_artifact(int64_t project_id,
+                                     const std::string& type_name,
+                                     const std::string& title,
+                                     const std::string& shape_summary,
+                                     const std::string& json_text,
+                                     std::string* out_gid,
+                                     bool upsert_by_title,
+                                     int64_t op_id,
+                                     const std::vector<std::string>& inputs,
+                                     std::string* err) {
+  if (op_id <= 0) op_id = register_operation(project_id, "Save" + type_name, "4-FINISHED", inputs);
+
+  Uuid gid = Uuid::generate();
+  std::string existing_path;
+  if (upsert_by_title && !title.empty()) {
+    const auto existing = list_datatypes(project_id, type_name);
+    for (const auto& rec : existing) {
+      if (rec.title == title && !rec.gid.empty()) {
+        if (auto parsed = Uuid::parse(rec.gid)) {
+          gid = *parsed;
+          existing_path = rec.h5_path;
+          break;
+        }
+      }
+    }
+  }
+  if (gid.is_null()) gid = Uuid::generate();
+
+  JsonArtifactTraits dt;
+  dt.type_name_str = type_name.empty() ? "DynamicalRegime" : type_name;
+  dt.gid = gid;
+  dt.title = title.empty() ? dt.type_name_str : title;
+
+  std::string json_path = existing_path;
+  if (json_path.empty()) {
+    std::string h5_like = make_datatype_h5_path(project_id, op_id, dt);
+    if (h5_like.size() > 3 && h5_like.substr(h5_like.size() - 3) == ".h5") {
+      json_path = h5_like.substr(0, h5_like.size() - 3) + ".json";
+    } else {
+      json_path = h5_like + ".json";
+    }
+  }
+  {
+    std::error_code ec;
+    fs::create_directories(fs::path(json_path).parent_path(), ec);
+    std::ofstream ofs(json_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      if (err) *err = "Failed writing JSON artifact to " + json_path;
+      return false;
+    }
+    ofs.write(json_text.data(), static_cast<std::streamsize>(json_text.size()));
+    if (!ofs) {
+      if (err) *err = "Failed flushing JSON artifact to " + json_path;
+      return false;
+    }
+  }
+
+  if (!insert_datatype_common(project_id, dt, json_path, shape_summary, op_id, inputs, nullptr, err)) {
+    return false;
+  }
+  if (out_gid) *out_gid = gid.str();
+  return true;
+}
+
 static std::string resolve_stored_h5_path(const std::string& storage_root,
                                           const std::string& stored) {
   if (stored.empty()) return stored;
@@ -1315,6 +1390,23 @@ static std::string resolve_stored_h5_path(const std::string& storage_root,
     }
   }
   return stored;
+}
+
+std::optional<std::string> ProjectDao::load_json_artifact(const std::string& gid, std::string* err) {
+  auto rec = find_record(gid);
+  if (!rec || rec->h5_path.empty()) {
+    if (err) *err = "JSON artifact not found: " + gid;
+    return std::nullopt;
+  }
+  const std::string resolved = resolve_stored_h5_path(storage_root_, rec->h5_path);
+  std::ifstream ifs(resolved, std::ios::binary);
+  if (!ifs) {
+    if (err) *err = "Failed opening JSON artifact file: " + resolved;
+    return std::nullopt;
+  }
+  std::ostringstream ss;
+  ss << ifs.rdbuf();
+  return ss.str();
 }
 
 std::optional<DataTypeRecord> ProjectDao::find_record(const std::string& gid) {

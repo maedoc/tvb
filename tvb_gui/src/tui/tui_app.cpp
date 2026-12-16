@@ -61,6 +61,7 @@ std::string short_badge(const std::string& t) {
   }
   if (t.find("ParameterSpace") != std::string::npos) return "PSPC";
   if (t.find("FeaturePipeline") != std::string::npos) return "FEAT";
+  if (t.find("DynamicalRegime") != std::string::npos) return "REGM";
   if (t.find("DynamicsRange") != std::string::npos) return "DYN";
   return "ANLZ";
 }
@@ -168,7 +169,8 @@ std::string short_param_label(const std::string& name) {
   if (name == "analysis_b_gid") return "B";
   if (name == "posterior_gid") return "post";
   if (name == "bank_gid") return "bank";
-  if (name == "dyn_range") return "dyn";
+  if (name == "dyn_range") return "regime";
+  if (name == "preview_ms") return "ms";
   if (name == "param_space") return "space";
   if (name == "feature_pipeline") return "feats";
   if (name == "seed_from_dyn") return "seed_dyn";
@@ -347,6 +349,8 @@ void TuiApp::close_all_modals() {
   show_param_picker_ = false;
   show_file_picker_ = false;
   show_node_picker_ = false;
+  show_text_input_ = false;
+  show_model_params_ = false;
 }
 
 void TuiApp::refresh_project_state() {
@@ -518,10 +522,28 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
     return chips;
   }
 
-  // Dedicated ergonomic chip layout for mosaic.add_subnetwork:
-  // Row 1: [nodes: 12/76 (0:12) ⌕] [model: Generic2dOscillator ▾] [conn←#1 CONN]
-  // Row 2: [mosaic←#2 MOSA] [intra_a: ...] [nsig: ...]
+  // Dedicated ergonomic chip layout for model.configure (Named Reusable Neural Mass Regime)
+  if (cell.tool_id == "model.configure") {
+    chips.push_back(CellChip{ChipKind::TextInput, "label", "label"});
+    for (const auto& p : spec->params) {
+      if (p.name == "model" && !p.enum_choices.empty()) {
+        chips.push_back(CellChip{ChipKind::Enum, "model", "model", false, {}, false, 0.0, 1.0, p.enum_choices});
+        break;
+      }
+    }
+    chips.push_back(CellChip{ChipKind::ModelParams, "params", "params"});
+    chips.push_back(CellChip{ChipKind::Binding, "dyn_range", "from", false, {}, false, 0.0, 1.0, {}, "DynamicsRange"});
+    chips.push_back(CellChip{ChipKind::Slider, "dt", "dt", false, {}, false, 0.01, 5.0});
+    chips.push_back(CellChip{ChipKind::Slider, "preview_ms", "ms", false, {}, false, 10.0, 2000.0});
+    return chips;
+  }
+
+  // Dedicated ergonomic chip layout for mosaic.add_subnetwork (up to 9 chips across 3 rows):
+  // Row 1: [name: cortex ✎] [nodes: 38n (0:38) ⌕] [model: MontbrioPazoRoxin ▾]
+  // Row 2: [regime←#1 MPR_Bist…] [use_dyn: ON] [params: 5p ⌕]
+  // Row 3: [conn←#2 CONN] [mosaic←auto] [intra_a: ...]
   if (cell.tool_id == "mosaic.add_subnetwork") {
+    chips.push_back(CellChip{ChipKind::TextInput, "name", "name"});
     chips.push_back(CellChip{ChipKind::NodePicker, "nodes", "nodes"});
     for (const auto& p : spec->params) {
       if (p.name == "model" && !p.enum_choices.empty()) {
@@ -529,10 +551,12 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
         break;
       }
     }
+    chips.push_back(CellChip{ChipKind::Binding, "dyn_range", "regime", false, {}, false, 0.0, 1.0, {}, "DynamicsRange"});
+    chips.push_back(CellChip{ChipKind::Bool, "apply_dyn", "use_dyn"});
+    chips.push_back(CellChip{ChipKind::ModelParams, "model_params", "params"});
     chips.push_back(CellChip{ChipKind::Binding, "conn_gid", "conn", false, {}, false, 0.0, 1.0, {}, "Connectivity"});
     chips.push_back(CellChip{ChipKind::Binding, "mosaic_gid", "mosaic", false, {}, false, 0.0, 1.0, {}, "MosaicNetwork"});
     chips.push_back(CellChip{ChipKind::Slider, "intra_a", "intra_a", false, {}, false, 0.0, 5.0});
-    chips.push_back(CellChip{ChipKind::Slider, "noise_nsig", "nsig", false, {}, false, 0.0, 0.5});
     return chips;
   }
 
@@ -609,7 +633,14 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
       ++added_nested;
     }
   }
-  if (is_dyn_tool) append_bindings();
+  if (is_dyn_tool) {
+    // Expose full [params ⌕] editor + optional [label ✎] save-as-regime chip on dyn.phase_plane_2d
+    chips.push_back(CellChip{ChipKind::ModelParams, "params", "params"});
+    if (cell.tool_id == "dyn.phase_plane_2d") {
+      chips.push_back(CellChip{ChipKind::TextInput, "label", "label"});
+    }
+    append_bindings();
+  }
 
   // 3. ToolSpec interactive controls (Sliders, Enums, Bools)
   for (const auto& p : spec->params) {
@@ -803,7 +834,16 @@ void TuiApp::cycle_enum_chip(const std::string& cell_id, const CellChip& chip, i
   }
   const int n = static_cast<int>(chip.enum_choices.size());
   const int next = (idx + dir + n) % n;
-  session_.set_cell_param(cell_id, chip.param_name, chip.enum_choices[static_cast<size_t>(next)]);
+  const std::string chosen = chip.enum_choices[static_cast<size_t>(next)];
+  // When switching neural mass model, clear stale parameter overrides from the previous model
+  if (chip.param_name == "model") {
+    if (cell->tool_id == "model.configure" || cell->tool_id.rfind("dyn.", 0) == 0) {
+      session_.set_cell_param(cell_id, "params", json::object());
+    } else if (cell->tool_id == "mosaic.add_subnetwork") {
+      session_.set_cell_param(cell_id, "model_params", json::object());
+    }
+  }
+  session_.set_cell_param(cell_id, chip.param_name, chosen);
   refresh_project_state();
 }
 
@@ -1398,6 +1438,163 @@ void TuiApp::apply_node_picker_selection() {
   }
 }
 
+void TuiApp::open_text_input(const std::string& cell_id, const std::string& param_name,
+                             const std::string& title) {
+  const auto* cell = session_.find_cell(cell_id);
+  if (!cell) return;
+  close_all_modals();
+  composer_focused_ = false;
+  show_text_input_ = true;
+  text_input_cell_id_ = cell_id;
+  text_input_param_name_ = param_name;
+  text_input_title_ = title;
+  text_input_buf_.clear();
+  if (cell->params.is_object() && cell->params.contains(param_name) &&
+      cell->params[param_name].is_string()) {
+    text_input_buf_ = cell->params[param_name].get<std::string>();
+  }
+  toast("Editing " + param_name + " — type name, Enter to save, Esc to cancel");
+}
+
+void TuiApp::commit_text_input() {
+  const std::string cid = text_input_cell_id_;
+  const std::string pname = text_input_param_name_;
+  const std::string val = text_input_buf_;
+  show_text_input_ = false;
+  text_input_buf_.clear();
+  if (!cid.empty() && !pname.empty()) {
+    session_.set_cell_param(cid, pname, val);
+    refresh_project_state();
+    toast(pname + " = '" + (val.empty() ? "(auto)" : val) + "'");
+  }
+}
+
+std::string TuiApp::resolve_active_model_name(const tvb::workbench::SessionCell& cell) const {
+  if (cell.payload.is_object()) {
+    if (cell.payload.contains("model") && cell.payload["model"].is_string() &&
+        !cell.payload["model"].get<std::string>().empty()) {
+      return cell.payload["model"].get<std::string>();
+    }
+    if (cell.payload.contains("dynamics_range") && cell.payload["dynamics_range"].is_object()) {
+      const std::string dm = cell.payload["dynamics_range"].value("model", std::string());
+      if (!dm.empty()) return dm;
+    }
+    if (cell.payload.contains("mosaic_summary") && cell.payload["mosaic_summary"].is_object() &&
+        cell.payload["mosaic_summary"].contains("subnets") &&
+        cell.payload["mosaic_summary"]["subnets"].is_array()) {
+      const auto& subs = cell.payload["mosaic_summary"]["subnets"];
+      const std::string req_name = cell.params.is_object() ? cell.params.value("name", std::string()) : "";
+      for (const auto& sn : subs) {
+        if (!req_name.empty() && sn.value("name", std::string()) == req_name) {
+          const std::string m = sn.value("model", std::string());
+          if (!m.empty()) return m;
+        }
+      }
+      if (!subs.empty()) {
+        const std::string m = subs.back().value("model", std::string());
+        if (!m.empty()) return m;
+      }
+    }
+  }
+  if (cell.params.is_object() && cell.params.contains("model") && cell.params["model"].is_string() &&
+      !cell.params["model"].get<std::string>().empty()) {
+    return cell.params["model"].get<std::string>();
+  }
+  return "MontbrioPazoRoxin";
+}
+
+void TuiApp::open_model_params_editor(const std::string& cell_id) {
+  const auto* cell = session_.find_cell(cell_id);
+  if (!cell) return;
+  const std::string mname = resolve_active_model_name(*cell);
+  const ModelCatalogEntry* cat = find_model_catalog_entry(mname);
+  if (!cat || cat->params.empty()) {
+    toast("No editable parameters found for model '" + mname + "'");
+    return;
+  }
+
+  // Gather active parameter values (payload resolved values <- explicit cell param dict)
+  std::unordered_map<std::string, double> cur_vals;
+  for (const auto& mp : cat->params) cur_vals[mp.name] = mp.default_val;
+
+  auto merge_json_dict = [&](const json& obj) {
+    if (!obj.is_object()) return;
+    for (auto it = obj.begin(); it != obj.end(); ++it) {
+      if (it.value().is_number()) cur_vals[it.key()] = it.value().get<double>();
+    }
+  };
+  if (cell->payload.is_object()) {
+    if (cell->payload.contains("dynamics_range") && cell->payload["dynamics_range"].is_object() &&
+        cell->payload["dynamics_range"].contains("params")) {
+      merge_json_dict(cell->payload["dynamics_range"]["params"]);
+    }
+    if (cell->payload.contains("params")) merge_json_dict(cell->payload["params"]);
+    if (cell->payload.contains("mosaic_summary") && cell->payload["mosaic_summary"].is_object() &&
+        cell->payload["mosaic_summary"].contains("subnets") &&
+        cell->payload["mosaic_summary"]["subnets"].is_array() &&
+        !cell->payload["mosaic_summary"]["subnets"].empty()) {
+      const auto& subs = cell->payload["mosaic_summary"]["subnets"];
+      const std::string req_name = cell->params.is_object() ? cell->params.value("name", std::string()) : "";
+      const json* target_sn = nullptr;
+      if (!req_name.empty()) {
+        for (const auto& sn : subs) {
+          if (sn.value("name", std::string()) == req_name) {
+            target_sn = &sn;
+            break;
+          }
+        }
+      }
+      if (!target_sn) target_sn = &subs.back();
+      if (target_sn->contains("model_params")) merge_json_dict((*target_sn)["model_params"]);
+    }
+  }
+  const std::string dict_key = (cell->tool_id == "mosaic.add_subnetwork") ? "model_params" : "params";
+  if (cell->params.is_object() && cell->params.contains(dict_key)) {
+    merge_json_dict(cell->params[dict_key]);
+  }
+
+  model_params_rows_.clear();
+  for (const auto& mp : cat->params) {
+    ModelParamEditRow row;
+    row.name = mp.name;
+    row.doc = mp.doc;
+    row.default_val = mp.default_val;
+    row.value = cur_vals.count(mp.name) ? cur_vals[mp.name] : mp.default_val;
+    row.lo = (mp.hi > mp.lo) ? std::min(mp.lo, row.value) : (row.value - 10.0);
+    row.hi = (mp.hi > mp.lo) ? std::max(mp.hi, row.value) : (row.value + 10.0);
+    model_params_rows_.push_back(std::move(row));
+  }
+
+  close_all_modals();
+  composer_focused_ = false;
+  show_model_params_ = true;
+  model_params_cell_id_ = cell_id;
+  model_params_model_name_ = mname;
+  model_params_dict_key_ = dict_key;
+  model_params_sel_ = 0;
+  model_params_num_buf_.clear();
+  toast("Model Parameters (" + mname + ") — h/l:scrub, type exact number+Enter, r:reset, Esc:done");
+}
+
+void TuiApp::commit_model_param_row(int row_idx, double new_val) {
+  if (row_idx < 0 || row_idx >= static_cast<int>(model_params_rows_.size())) return;
+  if (!std::isfinite(new_val)) return;
+  auto& r = model_params_rows_[static_cast<size_t>(row_idx)];
+  r.value = new_val;
+  if (new_val < r.lo) r.lo = new_val;
+  if (new_val > r.hi) r.hi = new_val;
+
+  const auto* cell = session_.find_cell(model_params_cell_id_);
+  if (!cell) return;
+  json pobj = (cell->params.is_object() && cell->params.contains(model_params_dict_key_) &&
+               cell->params[model_params_dict_key_].is_object())
+                  ? cell->params[model_params_dict_key_]
+                  : json::object();
+  pobj[r.name] = new_val;
+  session_.set_cell_param(model_params_cell_id_, model_params_dict_key_, pobj);
+  refresh_project_state();
+}
+
 void TuiApp::activate_chip(const std::string& cell_id, const CellChip& chip, int dir) {
   switch (chip.kind) {
     case ChipKind::Binding:
@@ -1420,6 +1617,12 @@ void TuiApp::activate_chip(const std::string& cell_id, const CellChip& chip, int
       break;
     case ChipKind::NodePicker:
       open_node_picker(cell_id);
+      break;
+    case ChipKind::TextInput:
+      open_text_input(cell_id, chip.param_name, chip.display_name);
+      break;
+    case ChipKind::ModelParams:
+      open_model_params_editor(cell_id);
       break;
   }
 }
@@ -1846,6 +2049,22 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
     case HitKind::NodePickerPreset:
       apply_node_picker_preset(hit.index);
       break;
+    case HitKind::TextInput:
+      focus_cell(hit.target_id);
+      focused_chip_idx_ = hit.index;
+      open_text_input(hit.target_id, hit.param_name, short_param_label(hit.param_name));
+      break;
+    case HitKind::ModelParams:
+      focus_cell(hit.target_id);
+      focused_chip_idx_ = hit.index;
+      open_model_params_editor(hit.target_id);
+      break;
+    case HitKind::ModelParamRow:
+      if (hit.index >= 0 && hit.index < static_cast<int>(model_params_rows_.size())) {
+        model_params_sel_ = hit.index;
+        model_params_num_buf_.clear();
+      }
+      break;
     case HitKind::ComposerFocus:
       composer_focused_ = true;
       composer_sel_ = 0;
@@ -1880,7 +2099,8 @@ bool TuiApp::handle_mouse_event(const ftxui::Event& ev, std::function<void()> on
   ftxui::Event ev_copy = ev;
   auto m = ev_copy.mouse();
   const bool modal_open = show_quit_confirm || show_queue || show_help || show_sessions ||
-                          show_param_picker_ || show_file_picker_ || show_node_picker_;
+                          show_param_picker_ || show_file_picker_ || show_node_picker_ ||
+                          show_text_input_ || show_model_params_;
 
   if (m.motion == Mouse::Released) {
     if (dragging_slider_) {
@@ -2205,6 +2425,109 @@ bool TuiApp::handle_event(const ftxui::Event& ev, std::function<void()> on_quit)
     return true;
   }
 
+  if (show_text_input_) {
+    if (ev == Event::Escape) {
+      show_text_input_ = false;
+      text_input_buf_.clear();
+      return true;
+    }
+    if (ev == Event::Return) {
+      commit_text_input();
+      return true;
+    }
+    if (ev == Event::Backspace) {
+      if (!text_input_buf_.empty()) text_input_buf_.pop_back();
+      return true;
+    }
+    if (ev == Event::Character('\x15')) {  // Ctrl+U clear
+      text_input_buf_.clear();
+      return true;
+    }
+    if (ev.is_character()) {
+      const std::string& ch = ev.character();
+      if (ch.size() == 1u && static_cast<unsigned char>(ch[0]) >= 32u && text_input_buf_.size() < 48u) {
+        text_input_buf_ += ch;
+        return true;
+      }
+    }
+    return true;
+  }
+
+  if (show_model_params_) {
+    const int n_rows = static_cast<int>(model_params_rows_.size());
+    if (ev == Event::Escape) {
+      show_model_params_ = false;
+      model_params_num_buf_.clear();
+      return true;
+    }
+    if ((ev == Event::ArrowUp || ev == Event::Character('k')) && n_rows > 0) {
+      model_params_sel_ = (model_params_sel_ - 1 + n_rows) % n_rows;
+      model_params_num_buf_.clear();
+      return true;
+    }
+    if ((ev == Event::ArrowDown || ev == Event::Character('j') || ev == Event::Tab) && n_rows > 0) {
+      model_params_sel_ = (model_params_sel_ + 1) % n_rows;
+      model_params_num_buf_.clear();
+      return true;
+    }
+    if (n_rows > 0) {
+      const int idx = std::clamp(model_params_sel_, 0, n_rows - 1);
+      auto& r = model_params_rows_[static_cast<size_t>(idx)];
+      const double span = std::max(1e-6, r.hi - r.lo);
+      const double step = span * 0.05;
+      const double prec = (span <= 2.0) ? 1000.0 : (span <= 50.0 ? 100.0 : 10.0);
+      if (ev == Event::ArrowLeft || ev == Event::Character('h')) {
+        model_params_num_buf_.clear();
+        const double nv = std::round((r.value - step) * prec) / prec;
+        commit_model_param_row(idx, nv);
+        return true;
+      }
+      if (ev == Event::ArrowRight || ev == Event::Character('l') ||
+          ev == Event::Character('+') || ev == Event::Character('=')) {
+        model_params_num_buf_.clear();
+        const double nv = std::round((r.value + step) * prec) / prec;
+        commit_model_param_row(idx, nv);
+        return true;
+      }
+      if (ev == Event::Character('r')) {
+        model_params_num_buf_.clear();
+        commit_model_param_row(idx, r.default_val);
+        toast("Reset " + r.name + " = " + format_compact_num(r.default_val, false));
+        return true;
+      }
+      if (ev == Event::Backspace) {
+        if (!model_params_num_buf_.empty()) model_params_num_buf_.pop_back();
+        return true;
+      }
+      if (ev == Event::Return) {
+        if (!model_params_num_buf_.empty()) {
+          try {
+            const double parsed = std::stod(model_params_num_buf_);
+            commit_model_param_row(idx, parsed);
+            toast(r.name + " = " + format_compact_num(parsed, false));
+          } catch (...) {
+            toast("Invalid number: " + model_params_num_buf_);
+          }
+          model_params_num_buf_.clear();
+        } else {
+          show_model_params_ = false;
+        }
+        return true;
+      }
+      if (ev.is_character()) {
+        const std::string& ch = ev.character();
+        if (ch.size() == 1u) {
+          const char c = ch[0];
+          if ((c >= '0' && c <= '9') || c == '.' || c == '-' || c == 'e' || c == 'E') {
+            model_params_num_buf_ += c;
+            return true;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
   // 2. Composer Insert Mode
   if (composer_focused_) {
     const auto suggs = session_.suggest_next(focused_cell_id_, composer_query_);
@@ -2457,6 +2780,11 @@ std::string TuiApp::format_binding_label(const std::string& target,
   if (target.rfind("cell:", 0) == 0) {
     const std::string cid = target.substr(5);
     if (const auto* src = session_.find_cell(cid)) {
+      if (src->payload.is_object() && src->payload.contains("label") &&
+          src->payload["label"].is_string() && !src->payload["label"].get<std::string>().empty()) {
+        return "#" + std::to_string(src->seq_num) + " " +
+               trunc_str(src->payload["label"].get<std::string>(), 12);
+      }
       std::string ty;
       if (!datatype_filter.empty()) {
         for (const auto& ot : src->output_types) {
@@ -2477,7 +2805,7 @@ std::string TuiApp::format_binding_label(const std::string& target,
     const std::string g = target.substr(4);
     for (const auto& r : project_records_) {
       if (r.gid == g) {
-        return trunc_str(r.title.empty() ? short_badge(r.type) : r.title, 10);
+        return trunc_str(r.title.empty() ? short_badge(r.type) : r.title, 14);
       }
     }
     return g.substr(0, std::min<size_t>(8, g.size()));
@@ -2890,6 +3218,33 @@ Element TuiApp::render_cell_card(const tvb::workbench::SessionCell& cell,
         if (chip_foc) chip_el = chip_el | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
         else chip_el = chip_el | bold | color(fg_c(pal.warn));
         HitTarget ht{HitKind::NodePicker, cell.id, ch.param_name, i, 11, true};
+        chip_el = make_hit(std::move(chip_el), std::move(ht));
+      } else if (ch.kind == ChipKind::TextInput) {
+        std::string cur_s;
+        if (cell.params.is_object() && cell.params.contains(ch.param_name) &&
+            cell.params[ch.param_name].is_string()) {
+          cur_s = cell.params[ch.param_name].get<std::string>();
+        }
+        if (cur_s.empty() && cell.payload.is_object() && cell.payload.contains(ch.param_name) &&
+            cell.payload[ch.param_name].is_string()) {
+          cur_s = cell.payload[ch.param_name].get<std::string>();
+        }
+        const std::string shown = cur_s.empty() ? "auto" : trunc_str(cur_s, 14);
+        const std::string lbl = "[" + ch.display_name + ": " + shown + " \xE2\x9C\x8E]";  // ✎
+        chip_el = text(lbl);
+        if (chip_foc) chip_el = chip_el | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
+        else chip_el = chip_el | color(fg_c(cur_s.empty() ? pal.text_dim : pal.accent));
+        HitTarget ht{HitKind::TextInput, cell.id, ch.param_name, i, 11, true};
+        chip_el = make_hit(std::move(chip_el), std::move(ht));
+      } else if (ch.kind == ChipKind::ModelParams) {
+        const std::string mname = resolve_active_model_name(cell);
+        const auto* cat = find_model_catalog_entry(mname);
+        const size_t np = cat ? cat->params.size() : 0u;
+        const std::string lbl = "[params: " + std::to_string(np) + "p \xE2\x8C\x95]";
+        chip_el = text(lbl);
+        if (chip_foc) chip_el = chip_el | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
+        else chip_el = chip_el | bold | color(fg_c(pal.secondary));
+        HitTarget ht{HitKind::ModelParams, cell.id, ch.param_name, i, 11, true};
         chip_el = make_hit(std::move(chip_el), std::move(ht));
       } else if (ch.kind == ChipKind::Slider) {
         const double val = read_slider_value(cell, ch);
@@ -3423,8 +3778,25 @@ Element TuiApp::render_right_sidebar(const TuiPalette& pal) {
                                   dr.value("param2", std::string())) |
                              bold | color(fg_c(pal.warn)));
         } else {
-          top_rows.push_back(text(" Point seed (" + dr.value("model", std::string()) + ")") |
-                             color(fg_c(pal.text)));
+          const std::string rlbl = dr.value("label", std::string());
+          top_rows.push_back(text(" " + (rlbl.empty() ? "Regime" : rlbl) + " (" +
+                                  dr.value("model", std::string()) + ")") |
+                             bold | color(fg_c(pal.accent)));
+          if (dr.contains("regime_gid") && dr["regime_gid"].is_string() &&
+              !dr["regime_gid"].get<std::string>().empty()) {
+            top_rows.push_back(text("   Saved in Project Data (reusable across sessions)") |
+                               color(fg_c(pal.warn)));
+          }
+          if (dr.contains("params") && dr["params"].is_object()) {
+            std::string psum = "   ";
+            int shown = 0;
+            for (auto it = dr["params"].begin(); it != dr["params"].end() && shown < 6; ++it) {
+              if (!it.value().is_number()) continue;
+              if (shown++ > 0) psum += ", ";
+              psum += it.key() + "=" + format_compact_num(it.value().get<double>(), false);
+            }
+            top_rows.push_back(paragraph(psum) | color(fg_c(pal.text_dim)));
+          }
         }
       }
     }
@@ -3619,15 +3991,19 @@ Element TuiApp::render_right_sidebar(const TuiPalette& pal) {
 }
 
 Element TuiApp::render_bottom_bar(const TuiPalette& pal) {
-  Element mode_pill = show_file_picker_
-      ? (text(" FILE ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)))
-      : (show_node_picker_
-             ? (text(" NODES ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
-             : (show_param_picker_
-                    ? (text(" PICKER ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)))
-                    : (composer_focused_
-                           ? (text(" INSERT ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
-                           : (text(" NORMAL ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent))))));
+  Element mode_pill = show_model_params_
+      ? (text(" PARAMS ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
+      : (show_text_input_
+             ? (text(" RENAME ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)))
+             : (show_file_picker_
+                    ? (text(" FILE ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)))
+                    : (show_node_picker_
+                           ? (text(" NODES ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
+                           : (show_param_picker_
+                                  ? (text(" PICKER ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)))
+                                  : (composer_focused_
+                                         ? (text(" INSERT ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
+                                         : (text(" NORMAL ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent))))))));
 
   return hbox({
       std::move(mode_pill),
@@ -3954,6 +4330,68 @@ Element TuiApp::render_node_picker_modal(const TuiPalette& pal) {
                 vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 86);
 }
 
+Element TuiApp::render_text_input_modal(const TuiPalette& pal) {
+  Elements rows;
+  rows.push_back(text(" Enter a human-readable label (e.g. MPR_Bistable, left_cortex):") |
+                 color(fg_c(pal.text_dim)));
+  rows.push_back(hbox({
+      text(" > ") | bold | color(fg_c(pal.accent)),
+      text(text_input_buf_ + "\xE2\x96\x88") | bold | color(fg_c(pal.text)),
+      filler(),
+  }) | borderStyled(LIGHT, fg_c(pal.accent)) | bgcolor(fg_c(pal.bg_dark)));
+  rows.push_back(text(" [Enter] Save  |  [Ctrl+U] Clear  |  [Esc] Cancel") |
+                 color(fg_c(pal.secondary)));
+  return window(text(" EDIT " + text_input_title_ + " ") | bold | color(fg_c(pal.accent)),
+                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 66);
+}
+
+Element TuiApp::render_model_params_modal(const TuiPalette& pal) {
+  const int n_rows = static_cast<int>(model_params_rows_.size());
+  model_params_sel_ = (n_rows > 0) ? std::clamp(model_params_sel_, 0, n_rows - 1) : 0;
+
+  const int max_vis = 12;
+  int start = 0;
+  if (model_params_sel_ >= max_vis) start = model_params_sel_ - max_vis + 1;
+  const int end = std::min(n_rows, start + max_vis);
+
+  Elements rows;
+  for (int i = start; i < end; ++i) {
+    const auto& r = model_params_rows_[static_cast<size_t>(i)];
+    const bool sel = (i == model_params_sel_);
+    const std::string val_str = (sel && !model_params_num_buf_.empty())
+                                    ? (model_params_num_buf_ + "\xE2\x96\x88")
+                                    : format_compact_num(r.value, false);
+    const std::string range_str = "[" + format_compact_num(r.lo, false) + ".." +
+                                  format_compact_num(r.hi, false) + "]";
+    Element row = hbox({
+        text(sel ? " \xE2\x96\xB8 " : "   "),
+        text(trunc_str(r.name, 14)) | bold | size(WIDTH, EQUAL, 15),
+        text(build_slider_track(r.value, r.lo, r.hi) + " "),
+        text(val_str) | bold | size(WIDTH, EQUAL, 10),
+        filler(),
+        text(range_str + " ") | color(fg_c(sel ? pal.bg_dark : pal.text_dim)),
+    });
+    if (sel) row = row | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
+    else row = row | color(fg_c(pal.text));
+    rows.push_back(make_hit(std::move(row), HitTarget{HitKind::ModelParamRow, {}, r.name, i, 35, false}));
+  }
+
+  rows.push_back(separator());
+  if (n_rows > 0) {
+    const auto& cur = model_params_rows_[static_cast<size_t>(model_params_sel_)];
+    rows.push_back(paragraph(" " + cur.name + " (def=" + format_compact_num(cur.default_val, false) +
+                             "): " + (cur.doc.empty() ? "Model parameter" : cur.doc)) |
+                   color(fg_c(pal.text_dim)));
+  }
+  rows.push_back(text(" [j/k/\xE2\x86\x91\xE2\x86\x93] Select | [h/l/\xE2\x86\x90\xE2\x86\x92] Scrub | Type num+Enter | [r] Reset | [Esc] Done") |
+                 color(fg_c(pal.secondary)));
+
+  const std::string title = " MODEL PARAMETERS — " + model_params_model_name_ +
+                            " (" + std::to_string(n_rows) + " params) ";
+  return window(text(title) | bold | color(fg_c(pal.warn)),
+                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 82);
+}
+
 // ---------------------------------------------------------------------------
 // Root Build, Offscreen Render, and Interactive Loop
 // ---------------------------------------------------------------------------
@@ -3982,6 +4420,8 @@ Element TuiApp::build_ui(int cols, int rows) {
   }) | bgcolor(fg_c(pal.bg_dark)) | color(fg_c(pal.text));
 
   if (show_quit_confirm) return dbox({std::move(base), render_quit_confirm_modal(pal) | clear_under | center});
+  if (show_model_params_) return dbox({std::move(base), render_model_params_modal(pal) | clear_under | center});
+  if (show_text_input_) return dbox({std::move(base), render_text_input_modal(pal) | clear_under | center});
   if (show_file_picker_) return dbox({std::move(base), render_file_picker_modal(pal) | clear_under | center});
   if (show_node_picker_) return dbox({std::move(base), render_node_picker_modal(pal) | clear_under | center});
   if (show_param_picker_) return dbox({std::move(base), render_param_picker_modal(pal) | clear_under | center});
