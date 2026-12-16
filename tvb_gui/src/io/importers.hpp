@@ -21,12 +21,14 @@ struct ImportResult {
   std::string message;
 };
 
-// Auto-detect format (.h5, .zip [Connectivity/Surface/TVB-Project], .csv/.tsv/.txt,
-// .npy, .obj, .nii, .nii.gz) and persist imported datatypes into `dao`.
+// Auto-detect format (.h5, .zip [Connectivity/Surface/TVB-Project], .npz,
+// .csv/.tsv/.txt, .npy, .obj, .nii, .nii.gz) and persist imported datatypes into `dao`.
 ImportResult import_file_auto(dao::ProjectDao& dao, int64_t project_id,
                               const std::string& path);
 
 // Explicit format helpers (also usable directly by DataDownloader & tests).
+ImportResult import_npz(dao::ProjectDao& dao, int64_t project_id,
+                        const std::string& npz_path);
 ImportResult import_connectivity_zip(dao::ProjectDao& dao, int64_t project_id,
                                      const std::string& zip_path);
 ImportResult import_surface_zip(dao::ProjectDao& dao, int64_t project_id,

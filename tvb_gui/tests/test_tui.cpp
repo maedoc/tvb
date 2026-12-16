@@ -19,6 +19,7 @@
 #include <ftxui/screen/screen.hpp>
 #include <ftxui/screen/string.hpp>
 #include <ftxui/screen/terminal.hpp>
+#include <miniz.h>
 
 #include "../src/tui/soft_renderer.hpp"
 #include "../src/tui/term_gfx.hpp"
@@ -542,8 +543,8 @@ void test_from_scratch_and_fuzzy_param_picker() {
   tvb_gui::tui::TuiApp app;
   CHECK(app.init(tmp.string()));
 
-  // 1. Start from scratch by pressing '1' -> atomic conn.synthetic brick
-  app.handle_event(ftxui::Event::Character('1'));
+  // 1. Start from scratch by pressing '3' -> atomic conn.synthetic brick
+  app.handle_event(ftxui::Event::Character('3'));
   CHECK(app.session().active_branch_cells().size() == 1u);
   CHECK(app.session().active_branch_cells()[0]->tool_id == "conn.synthetic");
   CHECK(app.session().active_branch_cells()[0]->state == tvb::workbench::CellState::Clean);
@@ -654,6 +655,127 @@ void test_from_scratch_and_fuzzy_param_picker() {
   app.shutdown();
 }
 
+void test_file_browser_npz_and_node_picker() {
+  std::cout << "[RUN ] file_browser_npz_and_node_picker\n";
+  const fs::path tmp = fresh_temp_dir("file_node_picker");
+
+  // Create a real 8-region Connectivity .npz with labels, cortical, and hemispheres
+  const fs::path conn_npz = tmp / "sample_8reg.npz";
+  {
+    auto make_npy = [](const std::string& descr, const std::string& shape_str,
+                       const void* data, size_t nbytes) -> std::vector<uint8_t> {
+      std::string hdr = "{'descr': '" + descr + "', 'fortran_order': False, 'shape': " + shape_str + ", }";
+      while ((10u + hdr.size() + 1u) % 64u != 0u) hdr.push_back(' ');
+      hdr.push_back('\n');
+      std::vector<uint8_t> out;
+      out.insert(out.end(), {uint8_t(0x93), 'N', 'U', 'M', 'P', 'Y', 1, 0});
+      const uint16_t hl = static_cast<uint16_t>(hdr.size());
+      out.push_back(static_cast<uint8_t>(hl & 0xFFu));
+      out.push_back(static_cast<uint8_t>((hl >> 8) & 0xFFu));
+      out.insert(out.end(), hdr.begin(), hdr.end());
+      const uint8_t* p = static_cast<const uint8_t*>(data);
+      out.insert(out.end(), p, p + nbytes);
+      return out;
+    };
+
+    std::vector<double> w(64, 0.15);
+    for (int i = 0; i < 8; ++i) w[i * 8 + i] = 0.0;
+    const std::vector<std::string> labels = {
+        "lPFC1", "lA1", "lV1", "lTHAL", "rPFC1", "rA1", "rV1", "rTHAL"};
+    std::vector<uint32_t> u4(64, 0u);
+    for (int i = 0; i < 8; ++i) {
+      for (size_t c = 0; c < labels[i].size(); ++c) u4[i * 8 + c] = static_cast<uint32_t>(labels[i][c]);
+    }
+    const std::vector<int32_t> cort = {1, 1, 1, 0, 1, 1, 1, 0};
+    const std::vector<int32_t> hemi = {0, 0, 0, 0, 1, 1, 1, 1};
+    auto nw = make_npy("<f8", "(8, 8)", w.data(), w.size() * sizeof(double));
+    auto nl = make_npy("<U8", "(8,)", u4.data(), u4.size() * sizeof(uint32_t));
+    auto nc = make_npy("<i4", "(8,)", cort.data(), cort.size() * sizeof(int32_t));
+    auto nh = make_npy("<i4", "(8,)", hemi.data(), hemi.size() * sizeof(int32_t));
+    mz_zip_archive zip{};
+    CHECK(mz_zip_writer_init_file(&zip, conn_npz.string().c_str(), 0) != 0);
+    CHECK(mz_zip_writer_add_mem(&zip, "weights.npy", nw.data(), nw.size(), MZ_DEFAULT_COMPRESSION) != 0);
+    CHECK(mz_zip_writer_add_mem(&zip, "region_labels.npy", nl.data(), nl.size(), MZ_DEFAULT_COMPRESSION) != 0);
+    CHECK(mz_zip_writer_add_mem(&zip, "cortical.npy", nc.data(), nc.size(), MZ_DEFAULT_COMPRESSION) != 0);
+    CHECK(mz_zip_writer_add_mem(&zip, "hemispheres.npy", nh.data(), nh.size(), MZ_DEFAULT_COMPRESSION) != 0);
+    CHECK(mz_zip_writer_finalize_archive(&zip) != 0);
+    mz_zip_writer_end(&zip);
+  }
+
+  tvb_gui::tui::TuiApp app;
+  CHECK(app.init(tmp.string()));
+
+  // 1. Welcome screen shows Load TVB 76 + Import Local File
+  const std::string wframe = app.render_offscreen_ansi(148, 40, false);
+  CHECK(wframe.find("Load TVB 76") != std::string::npos);
+  CHECK(wframe.find("Import Local File") != std::string::npos);
+
+  // 2. Press '2' -> adds data.import_file and automatically opens File Picker modal!
+  app.handle_event(ftxui::Event::Character('2'));
+  CHECK(app.file_picker_open());
+  const std::string fp_frame = app.render_offscreen_ansi(148, 40, false);
+  CHECK(fp_frame.find("IMPORT FILE") != std::string::npos);
+  CHECK(fp_frame.find("FILE") != std::string::npos);
+
+  // Type full path to sample_8reg.npz and press Return -> imports Connectivity + heatmap!
+  for (char ch : conn_npz.string()) {
+    app.handle_event(ftxui::Event::Character(ch));
+  }
+  app.handle_event(ftxui::Event::Return);
+  CHECK(!app.file_picker_open());
+  CHECK(app.session().active_branch_cells().size() == 1u);
+  const auto* imp_cell = app.session().active_branch_cells()[0];
+  CHECK(imp_cell->tool_id == "data.import_file");
+  CHECK(imp_cell->state == tvb::workbench::CellState::Clean);
+  CHECK(!imp_cell->scenes.empty());
+
+  // 3. Add mosaic.add_subnetwork (thalamus), open Node Picker modal, select Subcortical via preset!
+  const std::string c_s0 = app.session().add_cell(
+      "mosaic.add_subnetwork", {{"name", "thalamus"}}, imp_cell->id, true);
+  CHECK(!c_s0.empty());
+  app.focus_cell(c_s0);
+  app.refresh_project_state();
+  (void)app.render_offscreen_ansi(148, 40, false);
+
+  const auto* np_hit = find_hit_by_kind(app, tvb_gui::tui::HitKind::NodePicker, c_s0, "nodes");
+  CHECK(np_hit != nullptr);
+  if (np_hit && np_hit->box) {
+    app.handle_event(make_mouse_ev(ftxui::Mouse::Left, ftxui::Mouse::Pressed,
+                                   np_hit->box->x_min + 1, np_hit->box->y_min));
+    CHECK(app.node_picker_open());
+    const std::string np_frame = app.render_offscreen_ansi(148, 40, false);
+    CHECK(np_frame.find("ASSIGN SUBNETWORK NODES") != std::string::npos);
+    CHECK(np_frame.find("lTHAL") != std::string::npos);
+    CHECK(np_frame.find("NODES") != std::string::npos);
+
+    // Ctrl+S (Subcortical) + Return (Apply) -> assigns nodes "3,7"!
+    app.handle_event(ftxui::Event::Character('\x13'));
+    app.handle_event(ftxui::Event::Return);
+    CHECK(!app.node_picker_open());
+    CHECK(app.session().find_cell(c_s0)->params["nodes"].get<std::string>() == "3,7");
+    CHECK(app.session().find_cell(c_s0)->state == tvb::workbench::CellState::Clean);
+  }
+
+  // 4. Add 2nd subnetwork (cortex), open Node Picker, press Ctrl+U (Free/Unassigned) + Return -> "0:3,4:7"!
+  const std::string c_s1 = app.session().add_cell(
+      "mosaic.add_subnetwork", {{"name", "cortex"}, {"model", "MontbrioPazoRoxin"}}, c_s0, true);
+  CHECK(!c_s1.empty());
+  app.focus_cell(c_s1);
+  app.refresh_project_state();
+  app.handle_event(ftxui::Event::Tab);     // focus [nodes: ... ⌕] chip (idx 0)
+  app.handle_event(ftxui::Event::Return);  // open Node Picker!
+  CHECK(app.node_picker_open());
+  const std::string np2_frame = app.render_offscreen_ansi(148, 40, false);
+  CHECK(np2_frame.find("s0:thalamus") != std::string::npos);
+  app.handle_event(ftxui::Event::Character('\x15'));  // Ctrl+U: Free/Unassigned
+  app.handle_event(ftxui::Event::Return);             // Apply!
+  CHECK(!app.node_picker_open());
+  CHECK(app.session().find_cell(c_s1)->params["nodes"].get<std::string>() == "0:3,4:7");
+  CHECK(app.session().find_cell(c_s1)->state == tvb::workbench::CellState::Clean);
+
+  app.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -664,6 +786,7 @@ int main() {
   test_auto_rerun_stale_always_and_branching();
   test_queue_quit_confirm_resume_and_responsive();
   test_from_scratch_and_fuzzy_param_picker();
+  test_file_browser_npz_and_node_picker();
 
   for (const auto& d : tui_temp_dirs_to_cleanup()) {
     std::error_code ec;
@@ -673,6 +796,6 @@ int main() {
     std::cerr << g_failures << " check(s) failed.\n";
     return 1;
   }
-  std::cout << "All 7 TUI test suite(s) passed.\n";
+  std::cout << "All 8 TUI test suite(s) passed.\n";
   return 0;
 }

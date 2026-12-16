@@ -16,6 +16,7 @@ ToolSpec spec_data_import_file();
 ToolSpec spec_data_lesion_connectivity();
 ToolSpec spec_data_generate_cohort();
 ToolSpec spec_data_download_starter_pack();
+ToolSpec spec_data_load_tvb_dataset();
 
 ToolResult run_data_list(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_data_create_kit(const WorkbenchContext& ctx, const nlohmann::json& params);
@@ -25,6 +26,8 @@ ToolResult run_data_generate_cohort(const WorkbenchContext& ctx, const nlohmann:
                                     const std::atomic<bool>* cancel_flag = nullptr);
 ToolResult run_data_download_starter_pack(const WorkbenchContext& ctx, const nlohmann::json& params,
                                           const std::atomic<bool>* cancel_flag = nullptr);
+ToolResult run_data_load_tvb_dataset(const WorkbenchContext& ctx, const nlohmann::json& params,
+                                     const std::atomic<bool>* cancel_flag = nullptr);
 
 // Granular Anatomy tools
 ToolSpec spec_conn_synthetic();

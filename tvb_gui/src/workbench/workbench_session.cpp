@@ -56,6 +56,10 @@ void WorkbenchSession::register_builtin_tools() {
                 [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
                   return run_data_download_starter_pack(c, p, cancel);
                 });
+  register_tool(spec_data_load_tvb_dataset(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
+                  return run_data_load_tvb_dataset(c, p, cancel);
+                });
 
   // Granular Anatomy tools
   register_tool(spec_conn_synthetic(),

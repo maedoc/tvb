@@ -189,10 +189,12 @@ std::vector<std::vector<double>> parse_numeric_matrix_text(const std::string& te
 
 struct NpyArray {
   bool ok = false;
+  bool is_string = false;
   std::string descr;
   bool fortran_order = false;
   std::vector<int64_t> shape;
   std::vector<double> as_double;
+  std::vector<std::string> as_string;
 };
 
 NpyArray parse_npy_memory(const uint8_t* bytes, size_t len) {
@@ -247,16 +249,42 @@ NpyArray parse_npy_memory(const uint8_t* bytes, size_t len) {
       }
     }
   }
-  if (res.shape.empty()) return res;
+  // Allow 0D scalar arrays (shape == () -> treat as single element)
+  const bool is_scalar = (sp != std::string::npos && res.shape.empty());
+  if (!is_scalar && res.shape.empty()) return res;
+
+  // Detect fixed-width ASCII/UTF-8 byte strings (|S<n>, S<n>) or UCS-4 unicode (<U<n>, =U<n>, U<n>)
+  size_t str_chars = 0;
+  bool is_ucs4 = false;
+  if (res.descr.size() >= 2) {
+    size_t pos = (res.descr[0] == '<' || res.descr[0] == '|' || res.descr[0] == '=' || res.descr[0] == '>') ? 1 : 0;
+    if (pos < res.descr.size() && (res.descr[pos] == 'S' || res.descr[pos] == 'U')) {
+      is_ucs4 = (res.descr[pos] == 'U');
+      try {
+        str_chars = static_cast<size_t>(std::stoul(res.descr.substr(pos + 1)));
+      } catch (...) {
+        str_chars = 0;
+      }
+    }
+  }
 
   size_t elem_size = 0;
-  if (res.descr == "<f8" || res.descr == "f8" || res.descr == "=f8" ||
-      res.descr == "<i8" || res.descr == "i8" || res.descr == "=i8") {
+  if (str_chars > 0) {
+    elem_size = is_ucs4 ? (str_chars * 4u) : str_chars;
+    res.is_string = true;
+  } else if (res.descr == "<f8" || res.descr == "f8" || res.descr == "=f8" ||
+             res.descr == "<i8" || res.descr == "i8" || res.descr == "=i8" ||
+             res.descr == "<u8" || res.descr == "u8" || res.descr == "=u8") {
     elem_size = 8;
   } else if (res.descr == "<f4" || res.descr == "f4" || res.descr == "=f4" ||
-             res.descr == "<i4" || res.descr == "i4" || res.descr == "=i4") {
+             res.descr == "<i4" || res.descr == "i4" || res.descr == "=i4" ||
+             res.descr == "<u4" || res.descr == "u4" || res.descr == "=u4") {
     elem_size = 4;
-  } else if (res.descr == "|u1" || res.descr == "u1" || res.descr == "|b1") {
+  } else if (res.descr == "<i2" || res.descr == "i2" || res.descr == "=i2" ||
+             res.descr == "<u2" || res.descr == "u2" || res.descr == "=u2") {
+    elem_size = 2;
+  } else if (res.descr == "|u1" || res.descr == "u1" || res.descr == "|i1" ||
+             res.descr == "i1" || res.descr == "|b1" || res.descr == "?") {
     elem_size = 1;
   } else {
     return res;
@@ -268,16 +296,49 @@ NpyArray parse_npy_memory(const uint8_t* bytes, size_t len) {
     if (!checked_mul_size(total, static_cast<size_t>(d), total)) return res;
   }
   size_t need_bytes = 0;
-  size_t out_bytes = 0;
-  if (!checked_mul_size(total, elem_size, need_bytes) ||
-      !checked_mul_size(total, sizeof(double), out_bytes) ||
-      out_bytes > kMaxUncompressedBytes) {
+  if (!checked_mul_size(total, elem_size, need_bytes) || need_bytes > kMaxUncompressedBytes) {
     return res;
+  }
+  if (!res.is_string) {
+    size_t out_bytes = 0;
+    if (!checked_mul_size(total, sizeof(double), out_bytes) || out_bytes > kMaxUncompressedBytes) {
+      return res;
+    }
   }
 
   const uint8_t* payload = bytes + hdr_off + hdr_len;
   const size_t avail = len - (hdr_off + hdr_len);
   if (avail < need_bytes) return res;
+
+  if (res.is_string) {
+    res.as_string.reserve(total);
+    for (size_t i = 0; i < total; ++i) {
+      const uint8_t* item = payload + i * elem_size;
+      std::string s;
+      if (is_ucs4) {
+        for (size_t c = 0; c < str_chars; ++c) {
+          uint32_t cp = 0;
+          std::memcpy(&cp, item + c * 4, 4);
+          if (cp == 0) break;
+          if (cp < 0x80u) {
+            s.push_back(static_cast<char>(cp));
+          } else if (cp < 0x800u) {
+            s.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+          } else {
+            s.push_back('?');
+          }
+        }
+      } else {
+        size_t slen = 0;
+        while (slen < str_chars && item[slen] != 0) ++slen;
+        s.assign(reinterpret_cast<const char*>(item), slen);
+      }
+      res.as_string.push_back(trim(s));
+    }
+    res.ok = true;
+    return res;
+  }
 
   res.as_double.resize(total);
   if (res.descr == "<f8" || res.descr == "f8" || res.descr == "=f8") {
@@ -298,13 +359,41 @@ NpyArray parse_npy_memory(const uint8_t* bytes, size_t len) {
       std::memcpy(&v, payload + i * 8, 8);
       res.as_double[i] = static_cast<double>(v);
     }
+  } else if (res.descr == "<u8" || res.descr == "u8" || res.descr == "=u8") {
+    for (size_t i = 0; i < total; ++i) {
+      uint64_t v = 0;
+      std::memcpy(&v, payload + i * 8, 8);
+      res.as_double[i] = static_cast<double>(v);
+    }
   } else if (res.descr == "<i4" || res.descr == "i4" || res.descr == "=i4") {
     for (size_t i = 0; i < total; ++i) {
       int32_t v = 0;
       std::memcpy(&v, payload + i * 4, 4);
       res.as_double[i] = static_cast<double>(v);
     }
-  } else if (res.descr == "|u1" || res.descr == "u1" || res.descr == "|b1") {
+  } else if (res.descr == "<u4" || res.descr == "u4" || res.descr == "=u4") {
+    for (size_t i = 0; i < total; ++i) {
+      uint32_t v = 0;
+      std::memcpy(&v, payload + i * 4, 4);
+      res.as_double[i] = static_cast<double>(v);
+    }
+  } else if (res.descr == "<i2" || res.descr == "i2" || res.descr == "=i2") {
+    for (size_t i = 0; i < total; ++i) {
+      int16_t v = 0;
+      std::memcpy(&v, payload + i * 2, 2);
+      res.as_double[i] = static_cast<double>(v);
+    }
+  } else if (res.descr == "<u2" || res.descr == "u2" || res.descr == "=u2") {
+    for (size_t i = 0; i < total; ++i) {
+      uint16_t v = 0;
+      std::memcpy(&v, payload + i * 2, 2);
+      res.as_double[i] = static_cast<double>(v);
+    }
+  } else if (res.descr == "|i1" || res.descr == "i1") {
+    for (size_t i = 0; i < total; ++i) {
+      res.as_double[i] = static_cast<double>(static_cast<int8_t>(payload[i]));
+    }
+  } else if (res.descr == "|u1" || res.descr == "u1" || res.descr == "|b1" || res.descr == "?") {
     for (size_t i = 0; i < total; ++i) {
       res.as_double[i] = static_cast<double>(payload[i]);
     }
@@ -943,6 +1032,210 @@ ImportResult import_nifti_volume(dao::ProjectDao& dao, int64_t project_id,
   return res;
 }
 
+ImportResult import_npz(dao::ProjectDao& dao, int64_t project_id,
+                        const std::string& npz_path) {
+  ImportResult res;
+  res.detected_kind = "NumPy Archive NPZ";
+
+  ScopedMzZip szip;
+  if (!szip.init_file(npz_path.c_str())) {
+    res.message = "Failed to open NPZ archive: " + npz_path;
+    return res;
+  }
+
+  std::unordered_map<std::string, NpyArray> arrays;
+  std::vector<std::string> key_order;
+  const mz_uint n = mz_zip_reader_get_num_files(&szip.zip);
+  for (mz_uint i = 0; i < n; ++i) {
+    char fname[512];
+    if (mz_zip_reader_get_filename(&szip.zip, i, fname, sizeof(fname)) == 0) continue;
+    std::string fn = fname;
+    if (fn.empty() || fn.back() == '/') continue;
+    mz_zip_archive_file_stat st{};
+    if (!mz_zip_reader_file_stat(&szip.zip, i, &st) || st.m_is_directory ||
+        st.m_uncomp_size > kMaxUncompressedBytes) {
+      continue;
+    }
+    size_t sz = 0;
+    ScopedMzBuf buf{mz_zip_reader_extract_to_heap(&szip.zip, i, &sz, 0)};
+    if (!buf.ptr || sz == 0) continue;
+    NpyArray arr = parse_npy_memory(static_cast<const uint8_t*>(buf.ptr), sz);
+    if (!arr.ok) continue;
+    std::string stem = to_lower(fs::path(fn).stem().string());
+    key_order.push_back(stem);
+    arrays.emplace(std::move(stem), std::move(arr));
+  }
+
+  if (arrays.empty()) {
+    res.message = "NPZ archive contained no readable .npy arrays: " + npz_path;
+    return res;
+  }
+
+  auto find_first = [&](std::initializer_list<const char*> keys) -> const NpyArray* {
+    for (const char* k : keys) {
+      auto it = arrays.find(k);
+      if (it != arrays.end()) return &it->second;
+    }
+    return nullptr;
+  };
+
+  const std::string base_title = fs::path(npz_path).stem().string();
+
+  // 1. Connectivity NPZ (weights / sc / conn / w, or single square 2D numeric array)
+  const NpyArray* w_arr = find_first({"weights", "sc", "connectivity", "conn", "w", "arr_0"});
+  if (w_arr && !w_arr->is_string && w_arr->shape.size() == 2 &&
+      w_arr->shape[0] == w_arr->shape[1] && w_arr->shape[0] >= 2) {
+    const bool explicit_conn_key =
+        (arrays.count("weights") || arrays.count("sc") || arrays.count("connectivity") ||
+         arrays.count("conn") || arrays.count("tract_lengths") || arrays.count("centres") ||
+         arrays.count("centers") || arrays.count("region_labels") || arrays.count("w") ||
+         (arrays.size() == 1u && arrays.count("arr_0")));
+    if (explicit_conn_key) {
+      const size_t N = static_cast<size_t>(w_arr->shape[0]);
+      ConnectivityData conn;
+      conn.title = base_title;
+      conn.number_of_regions = static_cast<int64_t>(N);
+      conn.weights = w_arr->as_double;
+
+      if (const NpyArray* tl = find_first({"tract_lengths", "lengths", "delays", "distances", "tracts"})) {
+        if (!tl->is_string && tl->as_double.size() == N * N) {
+          conn.tract_lengths = tl->as_double;
+        }
+      }
+      if (const NpyArray* c = find_first({"centres", "centers", "positions", "xyz"})) {
+        if (!c->is_string && c->as_double.size() == N * 3u) {
+          conn.centres = c->as_double;
+        }
+      }
+      if (const NpyArray* lbl = find_first({"region_labels", "labels", "names", "regions"})) {
+        if (lbl->is_string && lbl->as_string.size() == N) {
+          conn.region_labels = lbl->as_string;
+        }
+      }
+      if (const NpyArray* ar = find_first({"areas"})) {
+        if (!ar->is_string && ar->as_double.size() == N) conn.areas = ar->as_double;
+      }
+      if (const NpyArray* co = find_first({"cortical"})) {
+        if (!co->is_string && co->as_double.size() == N) {
+          conn.cortical.resize(N);
+          for (size_t i = 0; i < N; ++i) conn.cortical[i] = (co->as_double[i] != 0.0) ? 1 : 0;
+        }
+      }
+      if (const NpyArray* hm = find_first({"hemispheres", "hemi"})) {
+        if (!hm->is_string && hm->as_double.size() == N) {
+          conn.hemispheres.resize(N);
+          for (size_t i = 0; i < N; ++i) conn.hemispheres[i] = (hm->as_double[i] != 0.0) ? 1 : 0;
+        }
+      }
+      if (const NpyArray* sp = find_first({"speed", "conduction_speed"})) {
+        if (!sp->is_string && !sp->as_double.empty() && sp->as_double[0] > 0.0) {
+          conn.speed = sp->as_double[0];
+        }
+      }
+
+      conn.configure();
+      if (!conn.validate(&res.message)) return res;
+      if (!dao.store_connectivity(project_id, conn, 0, {}, &res.message)) return res;
+      res.ok = true;
+      res.detected_kind = "NumPy NPZ -> Connectivity";
+      res.imported_gids.push_back(conn.gid.str());
+      res.imported_types.push_back("Connectivity");
+      res.message = "Imported Connectivity (" + std::to_string(N) + "x" + std::to_string(N) + ") from NPZ";
+      return res;
+    }
+  }
+
+  // 2. Surface NPZ (vertices + triangles)
+  const NpyArray* v_arr = find_first({"vertices", "verts", "v"});
+  const NpyArray* t_arr = find_first({"triangles", "faces", "tris", "f"});
+  if (v_arr && t_arr && !v_arr->is_string && !t_arr->is_string &&
+      v_arr->shape.size() == 2 && v_arr->shape[1] == 3 &&
+      t_arr->shape.size() == 2 && t_arr->shape[1] == 3) {
+    SurfaceData surf;
+    surf.title = base_title;
+    surf.number_of_vertices = v_arr->shape[0];
+    surf.number_of_triangles = t_arr->shape[0];
+    surf.vertices = v_arr->as_double;
+    surf.triangles.resize(t_arr->as_double.size());
+    for (size_t i = 0; i < t_arr->as_double.size(); ++i) {
+      surf.triangles[i] = static_cast<int32_t>(std::llround(t_arr->as_double[i]));
+    }
+    surf.configure();
+    if (!surf.validate(&res.message)) return res;
+    if (!dao.store_surface(project_id, surf, 0, {}, &res.message)) return res;
+    res.ok = true;
+    res.detected_kind = "NumPy NPZ -> Surface";
+    res.imported_gids.push_back(surf.gid.str());
+    res.imported_types.push_back("Surface");
+    res.message = "Imported Surface (" + std::to_string(surf.number_of_vertices) + " verts) from NPZ";
+    return res;
+  }
+
+  // 3. Projection Matrix NPZ (projection / gain / leadfield)
+  if (const NpyArray* p_arr = find_first({"projection", "projection_data", "gain", "leadfield"})) {
+    if (!p_arr->is_string && p_arr->shape.size() == 2) {
+      ProjectionMatrixData pm;
+      pm.title = base_title;
+      pm.projection_type = "projEEG";
+      pm.n_sensors = p_arr->shape[0];
+      pm.n_sources = p_arr->shape[1];
+      pm.projection_data = p_arr->as_double;
+      if (!dao.store_projection(project_id, pm, 0, {}, &res.message)) return res;
+      res.ok = true;
+      res.detected_kind = "NumPy NPZ -> ProjectionMatrix";
+      res.imported_gids.push_back(pm.gid.str());
+      res.imported_types.push_back("ProjectionMatrix");
+      res.message = "Imported ProjectionMatrix [" + std::to_string(pm.n_sensors) + "x" +
+                    std::to_string(pm.n_sources) + "] from NPZ";
+      return res;
+    }
+  }
+
+  // 4. TimeSeries NPZ (data / ts / bold / signals / y / arr_0 with 2D..4D numeric array)
+  const NpyArray* ts_arr = find_first({"data", "ts", "timeseries", "bold", "signals", "eeg", "y", "arr_0"});
+  if (!ts_arr) {
+    for (const auto& k : key_order) {
+      const auto& a = arrays[k];
+      if (!a.is_string && a.shape.size() >= 2 && a.shape.size() <= 4) {
+        ts_arr = &a;
+        break;
+      }
+    }
+  }
+  if (ts_arr && !ts_arr->is_string && ts_arr->shape.size() >= 2 && ts_arr->shape.size() <= 4) {
+    TimeSeriesData ts;
+    ts.title = base_title;
+    if (ts_arr->shape.size() == 2) {
+      ts.shape = {ts_arr->shape[0], 1, ts_arr->shape[1], 1};
+    } else if (ts_arr->shape.size() == 3) {
+      ts.shape = {ts_arr->shape[0], ts_arr->shape[1], ts_arr->shape[2], 1};
+    } else {
+      ts.shape = {ts_arr->shape[0], ts_arr->shape[1], ts_arr->shape[2], ts_arr->shape[3]};
+    }
+    ts.data.resize(ts_arr->as_double.size());
+    for (size_t i = 0; i < ts_arr->as_double.size(); ++i) {
+      ts.data[i] = static_cast<float>(ts_arr->as_double[i]);
+    }
+    if (const NpyArray* dt = find_first({"sample_period", "dt", "tr"})) {
+      if (!dt->is_string && !dt->as_double.empty() && dt->as_double[0] > 0.0) {
+        ts.sample_period = dt->as_double[0];
+      }
+    }
+    ts.configure();
+    if (!dao.store_timeseries(project_id, ts, 0, {}, &res.message)) return res;
+    res.ok = true;
+    res.detected_kind = "NumPy NPZ -> TimeSeries";
+    res.imported_gids.push_back(ts.gid.str());
+    res.imported_types.push_back(ts.type_name());
+    res.message = "Imported TimeSeries [" + std::to_string(ts.shape[0]) + "x" +
+                  std::to_string(ts.shape[2]) + "] from NPZ";
+    return res;
+  }
+
+  res.message = "NPZ archive did not match Connectivity, Surface, Projection, or TimeSeries layout: " + npz_path;
+  return res;
+}
+
 ImportResult import_file_auto(dao::ProjectDao& dao, int64_t project_id,
                               const std::string& path) {
   ImportResult res;
@@ -1118,6 +1411,9 @@ ImportResult import_file_auto(dao::ProjectDao& dao, int64_t project_id,
     return res;
   }
 
+  if (ext == ".npz") {
+    return import_npz(dao, project_id, path);
+  }
   if (ext == ".npy") {
     return import_projection_npy(dao, project_id, path);
   }
@@ -1224,7 +1520,7 @@ std::vector<CohortCandidateFile> scan_cohort_directory(const std::string& root_d
     const std::string fn = to_lower(p.filename().string());
     if (fn.size() > 7 && fn.substr(fn.size() - 7) == ".nii.gz") return true;
     const std::string ext = to_lower(p.extension().string());
-    return ext == ".h5" || ext == ".zip" || ext == ".csv" || ext == ".tsv" ||
+    return ext == ".h5" || ext == ".zip" || ext == ".npz" || ext == ".csv" || ext == ".tsv" ||
            ext == ".txt" || ext == ".npy" || ext == ".obj" || ext == ".nii";
   };
 

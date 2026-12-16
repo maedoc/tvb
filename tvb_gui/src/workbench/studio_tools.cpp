@@ -12,7 +12,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -301,6 +303,166 @@ nlohmann::json serialize_available_params(const tvb_gui::MosaicConfigData& mos) 
   return arr;
 }
 
+std::string format_node_indices_compact(const std::vector<int32_t>& sorted_idx) {
+  if (sorted_idx.empty()) return "";
+  std::string out;
+  size_t i = 0;
+  while (i < sorted_idx.size()) {
+    size_t j = i;
+    while (j + 1 < sorted_idx.size() && sorted_idx[j + 1] == sorted_idx[j] + 1) ++j;
+    if (!out.empty()) out += ",";
+    if (j > i) {
+      out += std::to_string(sorted_idx[i]) + ":" + std::to_string(sorted_idx[j] + 1);
+    } else {
+      out += std::to_string(sorted_idx[i]);
+    }
+    i = j + 1;
+  }
+  return out;
+}
+
+std::vector<int32_t> parse_node_selector_expr(const std::string& expr_raw,
+                                              const tvb_gui::ConnectivityData& conn,
+                                              const tvb_gui::MosaicConfigData& base_mos,
+                                              const std::string& self_name) {
+  const int N = static_cast<int>(conn.number_of_regions);
+  std::set<int32_t> picked;
+  auto trim_s = [](std::string s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+  };
+  auto lower_s = [](std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+  };
+
+  auto add_hemi = [&](int target_hemi) {
+    for (int i = 0; i < N; ++i) {
+      bool match = false;
+      if (static_cast<size_t>(i) < conn.hemispheres.size()) {
+        match = (conn.hemispheres[static_cast<size_t>(i)] == target_hemi);
+      } else if (static_cast<size_t>(i) < conn.region_labels.size()) {
+        const std::string l = lower_s(conn.region_labels[static_cast<size_t>(i)]);
+        if (target_hemi == 0) match = (!l.empty() && (l[0] == 'l' || l.rfind("lh", 0) == 0));
+        else match = (!l.empty() && (l[0] == 'r' || l.rfind("rh", 0) == 0));
+      } else {
+        match = (target_hemi == 0) ? (i < N / 2) : (i >= N / 2);
+      }
+      if (match) picked.insert(i);
+    }
+  };
+
+  // Split by ',' or ';'
+  std::string cur;
+  auto process_token = [&](const std::string& raw_tok) {
+    const std::string tok = trim_s(raw_tok);
+    if (tok.empty()) return;
+    const std::string low = lower_s(tok);
+    if (low == "all" || low == "*") {
+      for (int i = 0; i < N; ++i) picked.insert(i);
+      return;
+    }
+    if (low == "unassigned" || low == "remaining" || low == "free" || low == "rest") {
+      std::set<int32_t> used;
+      for (const auto& sn : base_mos.subnets) {
+        if (!self_name.empty() && sn.name == self_name) continue;
+        for (int32_t ni : sn.node_indices) used.insert(ni);
+      }
+      for (int i = 0; i < N; ++i) {
+        if (!used.count(i)) picked.insert(i);
+      }
+      return;
+    }
+    if (low == "left" || low == "lh" || low == "hemi:left") {
+      add_hemi(0);
+      return;
+    }
+    if (low == "right" || low == "rh" || low == "hemi:right") {
+      add_hemi(1);
+      return;
+    }
+    if (low == "cortical" || low == "cortex" || low == "cort") {
+      for (int i = 0; i < N; ++i) {
+        const bool is_cort = (static_cast<size_t>(i) < conn.cortical.size())
+                                 ? (conn.cortical[static_cast<size_t>(i)] != 0)
+                                 : true;
+        if (is_cort) picked.insert(i);
+      }
+      return;
+    }
+    if (low == "subcortical" || low == "subcort") {
+      for (int i = 0; i < N; ++i) {
+        const bool is_sub = (static_cast<size_t>(i) < conn.cortical.size()) &&
+                            (conn.cortical[static_cast<size_t>(i)] == 0);
+        if (is_sub) picked.insert(i);
+      }
+      return;
+    }
+    if (low.rfind("label:", 0) == 0 || low.rfind("name:", 0) == 0) {
+      const size_t col = tok.find(':');
+      const std::string q = lower_s(trim_s(tok.substr(col + 1)));
+      if (q.empty()) return;
+      for (int i = 0; i < N; ++i) {
+        if (static_cast<size_t>(i) < conn.region_labels.size()) {
+          if (lower_s(conn.region_labels[static_cast<size_t>(i)]).find(q) != std::string::npos) {
+            picked.insert(i);
+          }
+        }
+      }
+      return;
+    }
+    // Slice "a:b" or range "a-b" or single integer "k"
+    const size_t colon = tok.find(':');
+    if (colon != std::string::npos) {
+      const std::string lhs = trim_s(tok.substr(0, colon));
+      const std::string rhs = trim_s(tok.substr(colon + 1));
+      int a = lhs.empty() ? 0 : std::stoi(lhs);
+      int b = rhs.empty() ? N : std::stoi(rhs);
+      if (a < 0) a = N + a;
+      if (b < 0) b = N + b;
+      a = std::clamp(a, 0, N);
+      b = std::clamp(b, 0, N);
+      for (int i = a; i < b; ++i) picked.insert(i);
+      return;
+    }
+    // Try single integer index, else match region label substring
+    bool all_digits = !tok.empty();
+    for (size_t k = 0; k < tok.size(); ++k) {
+      if (!std::isdigit(static_cast<unsigned char>(tok[k])) && !(k == 0 && tok[k] == '-')) {
+        all_digits = false;
+        break;
+      }
+    }
+    if (all_digits) {
+      int idx = std::stoi(tok);
+      if (idx < 0) idx = N + idx;
+      if (idx >= 0 && idx < N) picked.insert(idx);
+    } else {
+      for (int i = 0; i < N; ++i) {
+        if (static_cast<size_t>(i) < conn.region_labels.size() &&
+            lower_s(conn.region_labels[static_cast<size_t>(i)]).find(low) != std::string::npos) {
+          picked.insert(i);
+        }
+      }
+    }
+  };
+
+  for (char c : expr_raw) {
+    if (c == ',' || c == ';') {
+      process_token(cur);
+      cur.clear();
+    } else {
+      cur.push_back(c);
+    }
+  }
+  process_token(cur);
+
+  return std::vector<int32_t>(picked.begin(), picked.end());
+}
+
 nlohmann::json serialize_mosaic_summary(const tvb_gui::MosaicConfigData& mos) {
   nlohmann::json subs = nlohmann::json::array();
   for (size_t i = 0; i < mos.subnets.size(); ++i) {
@@ -310,6 +472,8 @@ nlohmann::json serialize_mosaic_summary(const tvb_gui::MosaicConfigData& mos) {
         {"name", sn.name},
         {"model", sn.model_name},
         {"n_nodes", sn.node_indices.size()},
+        {"node_spec", format_node_indices_compact(sn.node_indices)},
+        {"node_indices", sn.node_indices},
         {"dt", sn.dt},
         {"intra_a", sn.intra_a},
         {"noise_nsig", sn.noise_nsig},
@@ -542,10 +706,12 @@ ToolSpec spec_data_import_file() {
   s.id = "data.import_file";
   s.title = "Import File into Project";
   s.category = "data";
-  s.description = "Auto-import .zip, .csv, .obj, .npy, .txt, .nii/.nii.gz, or .h5 files into the active project.";
+  s.description =
+      "Auto-import .npz, .zip (TVB Connectivity/Surface/Project), .h5, .csv/.tsv, .npy, .obj, "
+      ".txt, or .nii/.nii.gz files into the active project.";
   s.exec_mode = ToolExecMode::Interactive;
   s.params = {
-      {"path", "File Path", ParamKind::String, "Absolute path to file to import", "", 0, 0, false, {}, ""},
+      {"path", "File Path", ParamKind::String, "Path to local file (.npz, .zip, .h5, .csv, .npy, .obj, .nii)", "", 0, 0, false, {}, ""},
   };
   return s;
 }
@@ -556,15 +722,47 @@ ToolResult run_data_import_file(const WorkbenchContext& ctx, const nlohmann::jso
   res.tool_id = "data.import_file";
   try {
     require_dao(ctx, "data.import_file");
-    const std::string path = req.value("path", std::string());
-    if (path.empty()) throw std::invalid_argument("data.import_file: 'path' is required");
+    std::string path = req.value("path", std::string());
+    if (path.empty()) throw std::invalid_argument("data.import_file: 'path' is required (click [file: ...] to browse)");
+    if (path.size() >= 2 && path[0] == '~' && (path[1] == '/' || path[1] == '\\')) {
+      if (const char* home = std::getenv("HOME")) {
+        path = std::string(home) + path.substr(1);
+      }
+    }
     auto ir = tvb_gui::io::import_file_auto(*ctx.dao, ctx.project_id, path);
     if (!ir.ok) throw std::runtime_error(ir.message);
     res.ok = true;
     res.created_gids = ir.imported_gids;
     res.created_types = ir.imported_types;
-    res.summary = "Imported " + std::to_string(ir.imported_gids.size()) + " datatype(s) from " + path;
-    res.payload = {{"gids", ir.imported_gids}, {"types", ir.imported_types}};
+    res.summary = ir.message.empty()
+                      ? ("Imported " + std::to_string(ir.imported_gids.size()) + " datatype(s) from " + path)
+                      : ir.message;
+    res.payload = {
+        {"path", path},
+        {"detected_kind", ir.detected_kind},
+        {"gids", ir.imported_gids},
+        {"types", ir.imported_types},
+    };
+    // Emit immediate visual preview for imported Connectivity or TimeSeries
+    for (size_t i = 0; i < ir.imported_gids.size(); ++i) {
+      const std::string ty = (i < ir.imported_types.size()) ? ir.imported_types[i] : "";
+      if (datatype_matches_filter(ty, "Connectivity")) {
+        if (auto c = ctx.dao->load_connectivity(ir.imported_gids[i])) {
+          const int n = static_cast<int>(c->number_of_regions);
+          res.payload["conn_gid"] = c->gid.str();
+          res.payload["n_regions"] = n;
+          res.scenes.push_back(make_heatmap_scene(
+              "conn_weights", c->title + " (" + std::to_string(n) + "x" + std::to_string(n) + ")",
+              "Source", "Target", n, n, c->weights, false));
+          break;
+        }
+      } else if (datatype_matches_filter(ty, "TimeSeries")) {
+        if (auto ts = ctx.dao->load_timeseries(ir.imported_gids[i])) {
+          res.scenes.push_back(make_timeseries_scene(*ts));
+          break;
+        }
+      }
+    }
   } catch (const std::exception& e) {
     res.ok = false;
     res.error = e.what();
@@ -762,6 +960,113 @@ ToolResult run_data_download_starter_pack(const WorkbenchContext& ctx, const nlo
     res.created_types = types;
     res.summary = "Downloaded & imported TVB Starter Pack (" + std::to_string(gids.size()) + " datatypes)";
     res.payload = {{"gids", gids}, {"types", types}};
+    for (size_t i = 0; i < gids.size(); ++i) {
+      if (datatype_matches_filter(types[i], "Connectivity")) {
+        if (auto c = ctx.dao->load_connectivity(gids[i])) {
+          const int n = static_cast<int>(c->number_of_regions);
+          res.scenes.push_back(make_heatmap_scene(
+              "conn_weights", c->title + " (" + std::to_string(n) + "x" + std::to_string(n) + ")",
+              "Source", "Target", n, n, c->weights, false));
+          break;
+        }
+      }
+    }
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+ToolSpec spec_data_load_tvb_dataset() {
+  ToolSpec s;
+  s.id = "data.load_tvb_dataset";
+  s.title = "Load TVB Built-in Dataset (76/66/96/192)";
+  s.category = "data";
+  s.description =
+      "Download (cached locally) and import a standard tvb-data dataset such as the default "
+      "76-region human connectome (conn_76), starter_pack (76-region + 16k cortex + EEG), "
+      "or 66/96/192-region connectomes.";
+  s.exec_mode = ToolExecMode::Queued;
+  s.params = {
+      {"dataset", "TVB Dataset", ParamKind::Enum,
+       "Standard tvb-data catalog ID (cached locally after first download)",
+       "conn_76", 0, 0, false,
+       {"conn_76", "starter_pack", "conn_66", "conn_96", "conn_192",
+        "cortex_16384", "rm_16k_76", "eeg_65", "proj_eeg_65_16k"}, ""},
+  };
+  return s;
+}
+
+ToolResult run_data_load_tvb_dataset(const WorkbenchContext& ctx, const nlohmann::json& req,
+                                     const std::atomic<bool>* cancel_flag) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "data.load_tvb_dataset";
+  try {
+    require_dao(ctx, "data.load_tvb_dataset");
+    const std::string ds_id = req.value("dataset", std::string("conn_76"));
+    std::vector<std::string> gids;
+    std::string err;
+    std::string ds_name = ds_id;
+
+    if (ds_id == "starter_pack") {
+      ds_name = "TVB Starter Pack (76 + 16k Cortex + EEG)";
+      if (!tvb_gui::io::download_and_import_starter_pack(
+              *ctx.dao, ctx.project_id, &gids, cancel_flag, nullptr, &err)) {
+        throw std::runtime_error(err.empty() ? "Starter pack load failed" : err);
+      }
+    } else {
+      const auto& cat = tvb_gui::io::builtin_tvb_data_catalog();
+      const tvb_gui::io::CatalogDataset* item = nullptr;
+      for (const auto& c : cat) {
+        if (c.id == ds_id) {
+          item = &c;
+          break;
+        }
+      }
+      if (!item) {
+        throw std::invalid_argument("Unknown TVB catalog dataset: '" + ds_id + "'");
+      }
+      ds_name = item->name;
+      if (!tvb_gui::io::download_and_import_dataset(
+              *ctx.dao, ctx.project_id, *item, &gids, cancel_flag, &err)) {
+        throw std::runtime_error(err.empty() ? ("Failed loading " + ds_id) : err);
+      }
+    }
+
+    std::vector<std::string> types;
+    types.reserve(gids.size());
+    for (const auto& g : gids) {
+      if (auto rec = ctx.dao->find_record(g)) types.push_back(rec->type);
+      else types.push_back("Unknown");
+    }
+
+    res.ok = true;
+    res.created_gids = gids;
+    res.created_types = types;
+    res.summary = "Loaded " + ds_name + " (" + std::to_string(gids.size()) + " datatype(s))";
+    res.payload = {
+        {"dataset", ds_id},
+        {"name", ds_name},
+        {"gids", gids},
+        {"types", types},
+    };
+    for (size_t i = 0; i < gids.size(); ++i) {
+      if (datatype_matches_filter(types[i], "Connectivity")) {
+        if (auto c = ctx.dao->load_connectivity(gids[i])) {
+          const int n = static_cast<int>(c->number_of_regions);
+          res.payload["conn_gid"] = c->gid.str();
+          res.payload["n_regions"] = n;
+          res.summary = "Loaded " + ds_name + " (" + std::to_string(n) + " regions)";
+          res.scenes.push_back(make_heatmap_scene(
+              "conn_weights", c->title + " (" + std::to_string(n) + "x" + std::to_string(n) + ")",
+              "Source", "Target", n, n, c->weights, false));
+          break;
+        }
+      }
+    }
   } catch (const std::exception& e) {
     res.ok = false;
     res.error = e.what();
@@ -1094,8 +1399,9 @@ ToolSpec spec_mosaic_add_subnetwork() {
       {"dyn_range", "Dynamics Range (optional)", ParamKind::DatatypeRef, "Optional DynamicsRange to inherit model & params when apply_dyn=true", "", 0, 0, false, {}, "DynamicsRange"},
       {"name", "Subnetwork Name", ParamKind::String, "Subnetwork name (empty = auto: cortex, thalamus, subnet_N)", "", 0, 0, false, {}, ""},
       {"model", "Neural Mass Model", ParamKind::Enum, "TVB neural mass model", "Generic2dOscillator", 0, 0, false, builtin_model_names(), ""},
-      {"node_start", "Node Start", ParamKind::Int, "Inclusive start region index", 0, 0, 512, true, {}, ""},
-      {"node_end", "Node End (-1=all)", ParamKind::Int, "Exclusive end region index (-1 = all regions)", -1, -1, 512, true, {}, ""},
+      {"nodes", "Node Selection", ParamKind::String, "Node selector: empty=start:end, 'all', 'unassigned', 'left', 'right', 'cortical', 'subcortical', 'label:PFC', or '0:12,38:42'", "", 0, 0, false, {}, ""},
+      {"node_start", "Node Start", ParamKind::Int, "Inclusive start region index (used when 'nodes' is empty)", 0, 0, 512, true, {}, ""},
+      {"node_end", "Node End (-1=all)", ParamKind::Int, "Exclusive end region index (-1 = all regions; used when 'nodes' is empty)", -1, -1, 512, true, {}, ""},
       {"dt", "Time Step (ms)", ParamKind::Float, "Subnetwork integration step", 0.5, 0.05, 5.0, true, {}, ""},
       {"intra_a", "Intra Coupling (a)", ParamKind::Float, "Intra-subnetwork linear coupling strength", 0.15, 0.0, 5.0, true, {}, ""},
       {"noise_nsig", "Noise (nsig)", ParamKind::Float, "Additive Gaussian noise amplitude", 0.001, 0.0, 0.5, true, {}, ""},
@@ -1196,23 +1502,32 @@ ToolResult run_mosaic_add_subnetwork(const WorkbenchContext& ctx, const nlohmann
     sn.integrator = (sn.noise_nsig > 0.0) ? tvb::ir::IntegratorKind::HeunStochastic
                                           : tvb::ir::IntegratorKind::Heun;
 
-    int ns = std::clamp(req.value("node_start", 0), 0, N - 1);
-    const int ne_raw = req.value("node_end", -1);
-    int ne = (ne_raw < 0) ? N : std::clamp(ne_raw, ns + 1, N);
-    // When appending a second auto-named subnetwork with default full-range (0:-1)
-    // onto a single full-brain subnetwork, cleanly partition Cortex (75%) / Thalamus (25%).
-    if (auto_named && ns == 0 && ne_raw < 0 && mos.subnets.size() == 1u &&
-        static_cast<int>(mos.subnets[0].node_indices.size()) == N && N >= 4) {
-      const int split = std::clamp((N * 3) / 4, 1, N - 1);
-      mos.subnets[0].node_indices.clear();
-      mos.subnets[0].node_indices.reserve(static_cast<size_t>(split));
-      for (int i = 0; i < split; ++i) mos.subnets[0].node_indices.push_back(static_cast<int32_t>(i));
-      ns = split;
-      ne = N;
+    const std::string nodes_expr = req.value("nodes", std::string());
+    if (!nodes_expr.empty()) {
+      sn.node_indices = parse_node_selector_expr(nodes_expr, *conn_opt, mos, sn.name);
+      if (sn.node_indices.empty()) {
+        throw std::invalid_argument("mosaic.add_subnetwork: node selector '" + nodes_expr +
+                                    "' matched 0 regions in Connectivity (N=" + std::to_string(N) + ")");
+      }
+    } else {
+      int ns = std::clamp(req.value("node_start", 0), 0, N - 1);
+      const int ne_raw = req.value("node_end", -1);
+      int ne = (ne_raw < 0) ? N : std::clamp(ne_raw, ns + 1, N);
+      // When appending a second auto-named subnetwork with default full-range (0:-1)
+      // onto a single full-brain subnetwork, cleanly partition Cortex (75%) / Thalamus (25%).
+      if (auto_named && ns == 0 && ne_raw < 0 && mos.subnets.size() == 1u &&
+          static_cast<int>(mos.subnets[0].node_indices.size()) == N && N >= 4) {
+        const int split = std::clamp((N * 3) / 4, 1, N - 1);
+        mos.subnets[0].node_indices.clear();
+        mos.subnets[0].node_indices.reserve(static_cast<size_t>(split));
+        for (int i = 0; i < split; ++i) mos.subnets[0].node_indices.push_back(static_cast<int32_t>(i));
+        ns = split;
+        ne = N;
+      }
+      sn.node_indices.clear();
+      sn.node_indices.reserve(static_cast<size_t>(ne - ns));
+      for (int i = ns; i < ne; ++i) sn.node_indices.push_back(static_cast<int32_t>(i));
     }
-    sn.node_indices.clear();
-    sn.node_indices.reserve(static_cast<size_t>(ne - ns));
-    for (int i = ns; i < ne; ++i) sn.node_indices.push_back(static_cast<int32_t>(i));
 
     bool replaced = false;
     for (auto& existing : mos.subnets) {
@@ -1240,9 +1555,11 @@ ToolResult run_mosaic_add_subnetwork(const WorkbenchContext& ctx, const nlohmann
     res.ok = true;
     res.created_gids = {mos.gid.str()};
     res.created_types = {"MosaicNetwork"};
+    const std::string spec_str = format_node_indices_compact(sn.node_indices);
     res.summary = std::string(replaced ? "Updated" : "Added") + " subnetwork '" + sn.name +
-                  "' (" + sn.model_name + ", nodes " + std::to_string(ns) + ":" +
-                  std::to_string(ne) + ") -> " + std::to_string(mos.subnets.size()) + " subnet(s)";
+                  "' (" + sn.model_name + ", " + std::to_string(sn.node_indices.size()) +
+                  "/" + std::to_string(N) + " nodes [" + spec_str + "]) -> " +
+                  std::to_string(mos.subnets.size()) + " subnet(s)";
     res.payload = {
         {"mosaic_gid", mos.gid.str()},
         {"conn_gid", conn_gid},

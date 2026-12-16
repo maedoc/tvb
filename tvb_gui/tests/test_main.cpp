@@ -5,10 +5,13 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
+
+#include <miniz.h>
 
 #include "../src/analyzers/native_analyzers.hpp"
 #include "../src/app/job_manager.hpp"
@@ -1988,10 +1991,10 @@ TVB_TEST(granular_from_scratch_pipeline) {
   tvb::workbench::WorkbenchSession wb;
   wb.bind_project(&dao, proj.id, &jm);
 
-  // 1. Verify exact registered tool count (32) and workflow count (7) + valid param specs
+  // 1. Verify exact registered tool count (33) and workflow count (7) + valid param specs
   const auto all_tools = wb.list_tools();
   const auto all_wfs = wb.list_workflows();
-  CHECK(all_tools.size() == 32u);
+  CHECK(all_tools.size() == 33u);
   CHECK(all_wfs.size() == 7u);
   for (const auto& t : all_tools) {
     for (const auto& p : t.params) {
@@ -2013,14 +2016,16 @@ TVB_TEST(granular_from_scratch_pipeline) {
   {
     const auto entry = dag.suggest_next("", "");
     CHECK(!entry.empty());
-    CHECK(entry[0].id == "conn.synthetic");
-    bool saw_ct_wf = false, saw_mpr_wf = false, saw_pp = false;
-    for (size_t i = 0; i < std::min<size_t>(6u, entry.size()); ++i) {
+    CHECK(entry[0].id == "data.load_tvb_dataset");
+    bool saw_conn = false, saw_imp = false, saw_ct_wf = false, saw_mpr_wf = false, saw_pp = false;
+    for (size_t i = 0; i < std::min<size_t>(8u, entry.size()); ++i) {
+      if (entry[i].id == "conn.synthetic") saw_conn = true;
+      if (entry[i].id == "data.import_file") saw_imp = true;
       if (entry[i].id == "workflow.corticothalamic_sweep") saw_ct_wf = true;
       if (entry[i].id == "workflow.mpr_bifurcation_map") saw_mpr_wf = true;
       if (entry[i].id == "dyn.phase_plane_2d") saw_pp = true;
     }
-    CHECK(saw_ct_wf && saw_mpr_wf && saw_pp);
+    CHECK(saw_conn && saw_imp && saw_ct_wf && saw_mpr_wf && saw_pp);
   }
 
   // 3. Full from-scratch pipeline through SessionDAG:
@@ -2283,6 +2288,160 @@ TVB_TEST(granular_from_scratch_pipeline) {
     CHECK(wf_dag.find_cell(ids[7])->state == tvb::workbench::CellState::Clean);
     CHECK(!wf_dag.find_cell(ids[7])->scenes.empty() && wf_dag.find_cell(ids[7])->scenes[0].has_heatmap);
   }
+}
+
+TVB_TEST(npz_import_tvb_catalog_and_node_selectors) {
+  const fs::path tmp = fresh_temp_dir("npz_nodes");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+
+  auto make_npy = [](const std::string& descr, const std::string& shape_str,
+                     const void* data, size_t nbytes) -> std::vector<uint8_t> {
+    std::string hdr = "{'descr': '" + descr + "', 'fortran_order': False, 'shape': " + shape_str + ", }";
+    while ((10u + hdr.size() + 1u) % 64u != 0u) hdr.push_back(' ');
+    hdr.push_back('\n');
+    std::vector<uint8_t> out;
+    out.insert(out.end(), {uint8_t(0x93), 'N', 'U', 'M', 'P', 'Y', 1, 0});
+    const uint16_t hl = static_cast<uint16_t>(hdr.size());
+    out.push_back(static_cast<uint8_t>(hl & 0xFFu));
+    out.push_back(static_cast<uint8_t>((hl >> 8) & 0xFFu));
+    out.insert(out.end(), hdr.begin(), hdr.end());
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    out.insert(out.end(), p, p + nbytes);
+    return out;
+  };
+
+  // 1. Write a real 8-region Connectivity .npz (weights, tract_lengths, region_labels <U8, cortical, hemispheres)
+  const fs::path conn_npz = tmp / "my_connectome.npz";
+  {
+    const int N = 8;
+    std::vector<double> w(N * N, 0.0), tl(N * N, 12.0);
+    for (int i = 0; i < N; ++i) {
+      for (int j = 0; j < N; ++j) {
+        if (i != j) w[i * N + j] = 0.1 * ((i + j) % 3 + 1);
+      }
+    }
+    const std::vector<std::string> labels = {
+        "lPFC1", "lA1", "lV1", "lTHAL", "rPFC1", "rA1", "rV1", "rTHAL"};
+    std::vector<uint32_t> u4(N * 8, 0u);
+    for (int i = 0; i < N; ++i) {
+      for (size_t c = 0; c < labels[i].size() && c < 8u; ++c) {
+        u4[i * 8 + c] = static_cast<uint32_t>(static_cast<unsigned char>(labels[i][c]));
+      }
+    }
+    const std::vector<int32_t> cort = {1, 1, 1, 0, 1, 1, 1, 0};
+    const std::vector<int32_t> hemi = {0, 0, 0, 0, 1, 1, 1, 1};
+    const double speed_val = 6.5;
+
+    auto npy_w = make_npy("<f8", "(8, 8)", w.data(), w.size() * sizeof(double));
+    auto npy_tl = make_npy("<f8", "(8, 8)", tl.data(), tl.size() * sizeof(double));
+    auto npy_lbl = make_npy("<U8", "(8,)", u4.data(), u4.size() * sizeof(uint32_t));
+    auto npy_cort = make_npy("<i4", "(8,)", cort.data(), cort.size() * sizeof(int32_t));
+    auto npy_hemi = make_npy("<i4", "(8,)", hemi.data(), hemi.size() * sizeof(int32_t));
+    auto npy_sp = make_npy("<f8", "()", &speed_val, sizeof(double));
+
+    mz_zip_archive zip{};
+    CHECK(mz_zip_writer_init_file(&zip, conn_npz.string().c_str(), 0) != 0);
+    CHECK(mz_zip_writer_add_mem(&zip, "weights.npy", npy_w.data(), npy_w.size(), MZ_DEFAULT_COMPRESSION) != 0);
+    CHECK(mz_zip_writer_add_mem(&zip, "tract_lengths.npy", npy_tl.data(), npy_tl.size(), MZ_DEFAULT_COMPRESSION) != 0);
+    CHECK(mz_zip_writer_add_mem(&zip, "region_labels.npy", npy_lbl.data(), npy_lbl.size(), MZ_DEFAULT_COMPRESSION) != 0);
+    CHECK(mz_zip_writer_add_mem(&zip, "cortical.npy", npy_cort.data(), npy_cort.size(), MZ_DEFAULT_COMPRESSION) != 0);
+    CHECK(mz_zip_writer_add_mem(&zip, "hemispheres.npy", npy_hemi.data(), npy_hemi.size(), MZ_DEFAULT_COMPRESSION) != 0);
+    CHECK(mz_zip_writer_add_mem(&zip, "speed.npy", npy_sp.data(), npy_sp.size(), MZ_DEFAULT_COMPRESSION) != 0);
+    CHECK(mz_zip_writer_finalize_archive(&zip) != 0);
+    mz_zip_writer_end(&zip);
+  }
+
+  // 2. Write a TimeSeries .npz (data float32 [24 x 8], sample_period=2.0)
+  const fs::path ts_npz = tmp / "my_bold.npz";
+  {
+    std::vector<float> sig(24 * 8, 0.25f);
+    const double tr = 2.0;
+    auto npy_d = make_npy("<f4", "(24, 8)", sig.data(), sig.size() * sizeof(float));
+    auto npy_tr = make_npy("<f8", "()", &tr, sizeof(double));
+    mz_zip_archive zip{};
+    CHECK(mz_zip_writer_init_file(&zip, ts_npz.string().c_str(), 0) != 0);
+    CHECK(mz_zip_writer_add_mem(&zip, "data.npy", npy_d.data(), npy_d.size(), MZ_DEFAULT_COMPRESSION) != 0);
+    CHECK(mz_zip_writer_add_mem(&zip, "sample_period.npy", npy_tr.data(), npy_tr.size(), MZ_DEFAULT_COMPRESSION) != 0);
+    CHECK(mz_zip_writer_finalize_archive(&zip) != 0);
+    mz_zip_writer_end(&zip);
+  }
+
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, nullptr);
+  CHECK(wb.list_tools().size() >= 33u);
+  CHECK(wb.find_tool("data.load_tvb_dataset") != nullptr);
+
+  // Import Connectivity .npz via data.import_file tool -> emits Connectivity + heatmap scene!
+  auto r_conn = wb.invoke_tool("data.import_file", {{"path", conn_npz.string()}});
+  if (!r_conn.ok) std::cerr << "  npz conn err: " << r_conn.error << "\n";
+  CHECK(r_conn.ok);
+  CHECK(r_conn.created_gids.size() == 1u);
+  CHECK(r_conn.created_types[0] == "Connectivity");
+  CHECK(!r_conn.scenes.empty() && r_conn.scenes[0].has_heatmap);
+
+  auto loaded_conn = dao.load_connectivity(r_conn.created_gids[0]);
+  CHECK(loaded_conn.has_value());
+  CHECK(loaded_conn->number_of_regions == 8);
+  CHECK(loaded_conn->region_labels.size() == 8u && loaded_conn->region_labels[0] == "lPFC1");
+  CHECK(loaded_conn->region_labels[7] == "rTHAL");
+  CHECK(loaded_conn->cortical[3] == 0 && loaded_conn->cortical[7] == 0);
+  CHECK(loaded_conn->hemispheres[0] == 0 && loaded_conn->hemispheres[4] == 1);
+  CHECK(std::fabs(loaded_conn->speed - 6.5) < 1e-6);
+
+  // Import TimeSeries .npz via data.import_file tool -> emits TimeSeries + preview scene!
+  auto r_ts = wb.invoke_tool("data.import_file", {{"path", ts_npz.string()}});
+  CHECK(r_ts.ok);
+  CHECK(r_ts.created_gids.size() == 1u);
+  CHECK(!r_ts.scenes.empty());
+
+  // 3. Test rich `nodes` selectors in mosaic.add_subnetwork (subcortical -> unassigned, label:PFC, left/right, explicit slices)
+  tvb::workbench::SessionDAG dag;
+  dag.bind(&wb, &dao, proj.id, nullptr);
+  dag.new_session("Node Selector Test");
+
+  const std::string c_imp = dag.add_cell("data.import_file", {{"path", conn_npz.string()}}, "", true);
+  CHECK(dag.find_cell(c_imp)->state == tvb::workbench::CellState::Clean);
+
+  // Subnet 0: subcortical nodes -> {3, 7}
+  const std::string c_sub = dag.add_cell(
+      "mosaic.add_subnetwork",
+      {{"name", "thalamus"}, {"model", "Generic2dOscillator"}, {"nodes", "subcortical"}},
+      c_imp, true);
+  CHECK(dag.find_cell(c_sub)->state == tvb::workbench::CellState::Clean);
+  auto mos1 = dao.load_mosaic(dag.find_cell(c_sub)->output_gids[0]);
+  CHECK(mos1.has_value() && mos1->subnets.size() == 1u);
+  CHECK(mos1->subnets[0].node_indices == (std::vector<int32_t>{3, 7}));
+
+  // Subnet 1: unassigned nodes -> {0, 1, 2, 4, 5, 6} (all cortical!)
+  const std::string c_cort = dag.add_cell(
+      "mosaic.add_subnetwork",
+      {{"name", "cortex"}, {"model", "MontbrioPazoRoxin"}, {"nodes", "unassigned"}},
+      c_sub, true);
+  CHECK(dag.find_cell(c_cort)->state == tvb::workbench::CellState::Clean);
+  auto mos2 = dao.load_mosaic(dag.find_cell(c_cort)->output_gids[0]);
+  CHECK(mos2.has_value() && mos2->subnets.size() == 2u);
+  CHECK(mos2->subnets[1].node_indices == (std::vector<int32_t>{0, 1, 2, 4, 5, 6}));
+
+  // Subnet 2: label:PFC + explicit index -> {0, 4, 1} sorted -> {0, 1, 4}
+  const std::string c_pfc = dag.add_cell(
+      "mosaic.add_subnetwork",
+      {{"name", "pfc"}, {"model", "SupHopf"}, {"nodes", "label:PFC,1"}},
+      c_cort, true);
+  CHECK(dag.find_cell(c_pfc)->state == tvb::workbench::CellState::Clean);
+  auto mos3 = dao.load_mosaic(dag.find_cell(c_pfc)->output_gids[0]);
+  CHECK(mos3.has_value() && mos3->subnets.size() == 3u);
+  CHECK(mos3->subnets[2].node_indices == (std::vector<int32_t>{0, 1, 4}));
+
+  // Subnet 3: left hemisphere -> {0, 1, 2, 3}
+  const std::string c_lh = dag.add_cell(
+      "mosaic.add_subnetwork",
+      {{"name", "left_hemi"}, {"model", "Generic2dOscillator"}, {"nodes", "left"}},
+      c_imp, true);
+  CHECK(dag.find_cell(c_lh)->state == tvb::workbench::CellState::Clean);
+  auto mos4 = dao.load_mosaic(dag.find_cell(c_lh)->output_gids[0]);
+  CHECK(mos4.has_value() && mos4->subnets.back().node_indices == (std::vector<int32_t>{0, 1, 2, 3}));
 }
 
 }  // namespace
