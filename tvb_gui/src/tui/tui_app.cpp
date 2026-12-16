@@ -10,7 +10,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -342,6 +344,8 @@ void TuiApp::close_all_modals() {
   show_help = false;
   show_sessions = false;
   show_param_picker_ = false;
+  show_file_picker_ = false;
+  show_node_picker_ = false;
 }
 
 void TuiApp::refresh_project_state() {
@@ -504,6 +508,30 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
     chips.push_back(CellChip{ChipKind::Slider, "axis0_lo", "lo0", false, {}, false, dom0_lo, dom0_hi});
     chips.push_back(CellChip{ChipKind::Slider, "axis0_hi", "hi0", false, {}, false, dom0_lo, dom0_hi});
     chips.push_back(CellChip{ChipKind::Slider, "axis1_steps", "steps1", false, {}, true, 2.0, 32.0});
+    return chips;
+  }
+
+  // Dedicated file browser chip for data.import_file
+  if (cell.tool_id == "data.import_file") {
+    chips.push_back(CellChip{ChipKind::FilePicker, "path", "file"});
+    return chips;
+  }
+
+  // Dedicated ergonomic chip layout for mosaic.add_subnetwork:
+  // Row 1: [nodes: 12/76 (0:12) ⌕] [model: Generic2dOscillator ▾] [conn←#1 CONN]
+  // Row 2: [mosaic←#2 MOSA] [intra_a: ...] [nsig: ...]
+  if (cell.tool_id == "mosaic.add_subnetwork") {
+    chips.push_back(CellChip{ChipKind::NodePicker, "nodes", "nodes"});
+    for (const auto& p : spec->params) {
+      if (p.name == "model" && !p.enum_choices.empty()) {
+        chips.push_back(CellChip{ChipKind::Enum, "model", "model", false, {}, false, 0.0, 1.0, p.enum_choices});
+        break;
+      }
+    }
+    chips.push_back(CellChip{ChipKind::Binding, "conn_gid", "conn", false, {}, false, 0.0, 1.0, {}, "Connectivity"});
+    chips.push_back(CellChip{ChipKind::Binding, "mosaic_gid", "mosaic", false, {}, false, 0.0, 1.0, {}, "MosaicNetwork"});
+    chips.push_back(CellChip{ChipKind::Slider, "intra_a", "intra_a", false, {}, false, 0.0, 5.0});
+    chips.push_back(CellChip{ChipKind::Slider, "noise_nsig", "nsig", false, {}, false, 0.0, 0.5});
     return chips;
   }
 
@@ -962,6 +990,400 @@ void TuiApp::apply_param_picker_selection(const ParamPickerEntry& entry) {
                                           format_compact_num(entry.hi, false) + "]")));
 }
 
+void TuiApp::open_file_picker(const std::string& cell_id, const std::string& start_dir) {
+  const auto* cell = session_.find_cell(cell_id);
+  if (!cell) return;
+  close_all_modals();
+  composer_focused_ = false;
+  show_file_picker_ = true;
+  file_picker_cell_id_ = cell_id;
+  file_picker_query_.clear();
+  file_picker_sel_ = 0;
+
+  std::error_code ec;
+  fs::path dir;
+  if (!start_dir.empty() && fs::is_directory(start_dir, ec)) {
+    dir = fs::path(start_dir);
+  } else if (cell->params.is_object() && cell->params.contains("path") &&
+             cell->params["path"].is_string() && !cell->params["path"].get<std::string>().empty()) {
+    fs::path prev(cell->params["path"].get<std::string>());
+    if (fs::is_directory(prev, ec)) dir = prev;
+    else if (prev.has_parent_path() && fs::is_directory(prev.parent_path(), ec)) dir = prev.parent_path();
+  }
+  if (dir.empty()) {
+    if (!file_picker_dir_.empty() && fs::is_directory(file_picker_dir_, ec)) {
+      dir = fs::path(file_picker_dir_);
+    } else {
+      dir = fs::current_path(ec);
+    }
+  }
+  file_picker_dir_ = dir.string();
+  refresh_file_picker_entries();
+  toast("File Browser — browse dirs or type/paste path (.npz/.zip/.h5/.csv), Enter to import");
+}
+
+void TuiApp::refresh_file_picker_entries() {
+  file_picker_entries_.clear();
+  std::error_code ec;
+  fs::path dir(file_picker_dir_);
+  if (!fs::is_directory(dir, ec)) return;
+
+  if (dir.has_parent_path() && dir.parent_path() != dir) {
+    FilePickerEntry up;
+    up.name = "..";
+    up.full_path = dir.parent_path().string();
+    up.ext_badge = "UP";
+    up.is_dir = true;
+    up.is_parent = true;
+    file_picker_entries_.push_back(std::move(up));
+  }
+
+  auto ext_badge_for = [](const fs::path& p) -> std::string {
+    std::string fn = p.filename().string();
+    for (char& c : fn) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (fn.size() > 7 && fn.substr(fn.size() - 7) == ".nii.gz") return "NII";
+    std::string ext = p.extension().string();
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (ext == ".npz") return "NPZ";
+    if (ext == ".zip") return "ZIP";
+    if (ext == ".h5") return "H5";
+    if (ext == ".csv" || ext == ".tsv") return "CSV";
+    if (ext == ".txt") return "TXT";
+    if (ext == ".npy") return "NPY";
+    if (ext == ".obj") return "OBJ";
+    if (ext == ".nii") return "NII";
+    return "";
+  };
+
+  std::vector<FilePickerEntry> dirs;
+  std::vector<FilePickerEntry> files;
+  for (const auto& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+    const std::string name = entry.path().filename().string();
+    if (name.empty() || name[0] == '.') continue;
+    std::error_code e2;
+    if (entry.is_directory(e2)) {
+      FilePickerEntry fe;
+      fe.name = name + "/";
+      fe.full_path = entry.path().string();
+      fe.ext_badge = "DIR";
+      fe.is_dir = true;
+      dirs.push_back(std::move(fe));
+    } else if (entry.is_regular_file(e2)) {
+      const std::string bdg = ext_badge_for(entry.path());
+      if (bdg.empty()) continue;
+      FilePickerEntry fe;
+      fe.name = name;
+      fe.full_path = entry.path().string();
+      fe.ext_badge = bdg;
+      fe.size_bytes = entry.file_size(e2);
+      fe.is_dir = false;
+      files.push_back(std::move(fe));
+    }
+  }
+  auto by_name = [](const FilePickerEntry& a, const FilePickerEntry& b) { return a.name < b.name; };
+  std::sort(dirs.begin(), dirs.end(), by_name);
+  std::sort(files.begin(), files.end(), by_name);
+  for (auto& f : files) file_picker_entries_.push_back(std::move(f));
+  for (auto& d : dirs) file_picker_entries_.push_back(std::move(d));
+  file_picker_sel_ = 0;
+}
+
+std::vector<TuiApp::FilePickerEntry> TuiApp::filtered_file_picker_entries() const {
+  if (file_picker_query_.empty()) return file_picker_entries_;
+  std::vector<std::pair<int, FilePickerEntry>> scored;
+  for (const auto& e : file_picker_entries_) {
+    const int s = fuzzy_score_str(file_picker_query_, e.name + " " + e.ext_badge);
+    if (s >= 0) scored.emplace_back(s, e);
+  }
+  std::stable_sort(scored.begin(), scored.end(),
+                   [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::vector<FilePickerEntry> out;
+  out.reserve(scored.size());
+  for (auto& kv : scored) out.push_back(std::move(kv.second));
+  return out;
+}
+
+void TuiApp::activate_file_picker_entry(const FilePickerEntry& entry) {
+  if (entry.is_dir) {
+    file_picker_dir_ = entry.full_path;
+    file_picker_query_.clear();
+    refresh_file_picker_entries();
+    return;
+  }
+  submit_file_picker_path(entry.full_path);
+}
+
+void TuiApp::submit_file_picker_path(const std::string& raw_path) {
+  std::string path = raw_path;
+  if (path.size() >= 2 && path[0] == '~' && (path[1] == '/' || path[1] == '\\')) {
+    if (const char* home = std::getenv("HOME")) {
+      path = std::string(home) + path.substr(1);
+    }
+  }
+  std::error_code ec;
+  if (fs::is_directory(path, ec)) {
+    file_picker_dir_ = fs::canonical(path, ec).string();
+    if (file_picker_dir_.empty()) file_picker_dir_ = path;
+    file_picker_query_.clear();
+    refresh_file_picker_entries();
+    return;
+  }
+  if (!fs::exists(path, ec)) {
+    // Also try relative to current file_picker_dir_
+    fs::path rel = fs::path(file_picker_dir_) / path;
+    if (fs::is_directory(rel, ec)) {
+      file_picker_dir_ = rel.string();
+      file_picker_query_.clear();
+      refresh_file_picker_entries();
+      return;
+    }
+    if (fs::exists(rel, ec)) path = rel.string();
+  }
+  const std::string cid = file_picker_cell_id_;
+  show_file_picker_ = false;
+  file_picker_query_.clear();
+  if (!cid.empty()) {
+    session_.set_cell_param(cid, "path", path);
+    if (const auto* c = session_.find_cell(cid)) {
+      if (c->state != tvb::workbench::CellState::Clean) {
+        session_.run_cell(cid, /*cascade_downstream=*/true, /*force_sync=*/false);
+      }
+    }
+    refresh_project_state();
+    toast("Importing: " + fs::path(path).filename().string());
+  }
+}
+
+std::string TuiApp::resolve_display_node_summary(const tvb::workbench::SessionCell& cell) const {
+  if (cell.payload.is_object() && cell.payload.contains("mosaic_summary") &&
+      cell.payload["mosaic_summary"].is_object() &&
+      cell.payload["mosaic_summary"].contains("subnets") &&
+      cell.payload["mosaic_summary"]["subnets"].is_array()) {
+    const auto& subs = cell.payload["mosaic_summary"]["subnets"];
+    const std::string req_name = cell.params.is_object() ? cell.params.value("name", std::string()) : "";
+    const json* target_sn = nullptr;
+    if (!req_name.empty()) {
+      for (const auto& sn : subs) {
+        if (sn.value("name", std::string()) == req_name) {
+          target_sn = &sn;
+          break;
+        }
+      }
+    }
+    if (!target_sn && !subs.empty()) target_sn = &subs.back();
+    if (target_sn) {
+      const size_t n_nodes = target_sn->value("n_nodes", size_t(0));
+      const std::string spec = target_sn->value("node_spec", std::string());
+      if (!spec.empty()) return std::to_string(n_nodes) + "n (" + trunc_str(spec, 11) + ")";
+      return std::to_string(n_nodes) + "n";
+    }
+  }
+  if (cell.params.is_object() && cell.params.contains("nodes") &&
+      cell.params["nodes"].is_string() && !cell.params["nodes"].get<std::string>().empty()) {
+    return trunc_str(cell.params["nodes"].get<std::string>(), 14);
+  }
+  return "pick";
+}
+
+void TuiApp::open_node_picker(const std::string& cell_id) {
+  const auto* cell = session_.find_cell(cell_id);
+  if (!cell || !dao_) return;
+
+  // Locate bound Connectivity and optional upstream Mosaic
+  std::string conn_gid;
+  std::string base_mos_gid;
+  auto resolve_binding_gid = [&](const std::string& port, const std::string& filter) -> std::string {
+    auto it = cell->input_bindings.find(port);
+    if (it == cell->input_bindings.end() || it->second.empty()) return {};
+    const std::string& tgt = it->second;
+    if (tgt.rfind("gid:", 0) == 0) return tgt.substr(4);
+    if (tgt.rfind("cell:", 0) == 0) {
+      if (const auto* src = session_.find_cell(tgt.substr(5))) {
+        for (size_t i = 0; i < src->output_gids.size(); ++i) {
+          const std::string ty = (i < src->output_types.size()) ? src->output_types[i] : "";
+          if (tvb::workbench::datatype_matches_filter(ty, filter)) return src->output_gids[i];
+        }
+        if (!src->output_gids.empty()) return src->output_gids.front();
+      }
+    }
+    return {};
+  };
+
+  conn_gid = resolve_binding_gid("conn_gid", "Connectivity");
+  base_mos_gid = resolve_binding_gid("mosaic_gid", "MosaicNetwork");
+
+  std::optional<MosaicConfigData> base_mos;
+  if (!base_mos_gid.empty()) base_mos = dao_->load_mosaic(base_mos_gid);
+  if (conn_gid.empty() && base_mos && !base_mos->connectivity_gid.is_null()) {
+    conn_gid = base_mos->connectivity_gid.str();
+  }
+  if (conn_gid.empty()) {
+    for (auto it = project_records_.rbegin(); it != project_records_.rend(); ++it) {
+      if (tvb::workbench::datatype_matches_filter(it->type, "Connectivity")) {
+        conn_gid = it->gid;
+        break;
+      }
+    }
+  }
+  auto conn_opt = conn_gid.empty() ? std::nullopt : dao_->load_connectivity(conn_gid);
+  if (!conn_opt || conn_opt->number_of_regions <= 0) {
+    toast("No Connectivity bound yet — load TVB 76, import a file, or add conn.synthetic first");
+    return;
+  }
+
+  // Also load this cell's own output mosaic (if clean) so current selection matches exact assigned nodes!
+  std::optional<MosaicConfigData> own_mos;
+  if (!cell->output_gids.empty()) own_mos = dao_->load_mosaic(cell->output_gids.front());
+
+  const std::string req_name = cell->params.is_object() ? cell->params.value("name", std::string()) : "";
+  std::string own_subnet_name = req_name;
+  std::set<int32_t> cur_selected;
+  if (own_mos && !own_mos->subnets.empty()) {
+    const SubnetworkConfig* found = nullptr;
+    if (!req_name.empty()) {
+      for (const auto& sn : own_mos->subnets) {
+        if (sn.name == req_name) {
+          found = &sn;
+          break;
+        }
+      }
+    }
+    if (!found) found = &own_mos->subnets.back();
+    own_subnet_name = found->name;
+    for (int32_t ni : found->node_indices) cur_selected.insert(ni);
+  }
+
+  // Map region -> owner subnetwork from upstream base_mos (excluding self_name)
+  std::unordered_map<int32_t, std::string> owners;
+  if (base_mos) {
+    for (size_t si = 0; si < base_mos->subnets.size(); ++si) {
+      const auto& sn = base_mos->subnets[si];
+      if (!own_subnet_name.empty() && sn.name == own_subnet_name) continue;
+      const std::string tag = "s" + std::to_string(si) + ":" + sn.name;
+      for (int32_t ni : sn.node_indices) owners[ni] = tag;
+    }
+  }
+
+  const int N = static_cast<int>(conn_opt->number_of_regions);
+  node_picker_regions_.clear();
+  node_picker_regions_.reserve(static_cast<size_t>(N));
+  for (int i = 0; i < N; ++i) {
+    NodePickerRegion r;
+    r.idx = i;
+    r.label = (static_cast<size_t>(i) < conn_opt->region_labels.size() &&
+               !conn_opt->region_labels[static_cast<size_t>(i)].empty())
+                  ? conn_opt->region_labels[static_cast<size_t>(i)]
+                  : ("R" + std::to_string(i));
+    if (static_cast<size_t>(i) < conn_opt->hemispheres.size()) {
+      r.hemi = conn_opt->hemispheres[static_cast<size_t>(i)] ? 1 : 0;
+    } else if (!r.label.empty()) {
+      const char c0 = static_cast<char>(std::tolower(static_cast<unsigned char>(r.label[0])));
+      if (c0 == 'l') r.hemi = 0;
+      else if (c0 == 'r') r.hemi = 1;
+    }
+    r.cortical = (static_cast<size_t>(i) < conn_opt->cortical.size())
+                     ? (conn_opt->cortical[static_cast<size_t>(i)] != 0 ? 1 : 0)
+                     : 1;
+    auto oit = owners.find(i);
+    if (oit != owners.end()) r.owner = oit->second;
+    r.selected = cur_selected.count(i) > 0;
+    node_picker_regions_.push_back(std::move(r));
+  }
+
+  close_all_modals();
+  composer_focused_ = false;
+  show_node_picker_ = true;
+  node_picker_cell_id_ = cell_id;
+  node_picker_query_.clear();
+  node_picker_sel_ = 0;
+  toast("Node Assigner (" + std::to_string(N) + " regions) — Space:toggle, presets/filter, Enter:apply");
+}
+
+std::vector<int> TuiApp::filtered_node_picker_indices() const {
+  std::vector<int> out;
+  for (int i = 0; i < static_cast<int>(node_picker_regions_.size()); ++i) {
+    if (node_picker_query_.empty()) {
+      out.push_back(i);
+      continue;
+    }
+    const auto& r = node_picker_regions_[static_cast<size_t>(i)];
+    std::string hay = std::to_string(r.idx) + " " + r.label + " " +
+                      (r.hemi == 0 ? "left lh" : (r.hemi == 1 ? "right rh" : "")) + " " +
+                      (r.cortical ? "cortical cort" : "subcortical subc") + " " +
+                      (r.owner.empty() ? "free unassigned" : r.owner);
+    if (fuzzy_score_str(node_picker_query_, hay) >= 0) {
+      out.push_back(i);
+    }
+  }
+  return out;
+}
+
+void TuiApp::apply_node_picker_preset(int preset_id) {
+  const auto vis = filtered_node_picker_indices();
+  switch (preset_id) {
+    case 0:  // All
+      for (auto& r : node_picker_regions_) r.selected = true;
+      break;
+    case 1:  // None
+      for (auto& r : node_picker_regions_) r.selected = false;
+      break;
+    case 2:  // Free (unassigned by other subnets)
+      for (auto& r : node_picker_regions_) r.selected = r.owner.empty();
+      break;
+    case 3:  // Left hemi
+      for (auto& r : node_picker_regions_) r.selected = (r.hemi == 0);
+      break;
+    case 4:  // Right hemi
+      for (auto& r : node_picker_regions_) r.selected = (r.hemi == 1);
+      break;
+    case 5:  // Cortical
+      for (auto& r : node_picker_regions_) r.selected = (r.cortical != 0);
+      break;
+    case 6:  // Subcortical
+      for (auto& r : node_picker_regions_) r.selected = (r.cortical == 0);
+      break;
+    case 7:  // +Shown (add all filtered matches)
+      for (int idx : vis) node_picker_regions_[static_cast<size_t>(idx)].selected = true;
+      break;
+    case 8:  // Apply
+      apply_node_picker_selection();
+      return;
+    default:
+      break;
+  }
+}
+
+void TuiApp::apply_node_picker_selection() {
+  std::vector<int32_t> picked;
+  for (const auto& r : node_picker_regions_) {
+    if (r.selected) picked.push_back(r.idx);
+  }
+  if (picked.empty()) {
+    toast("Select at least 1 region before applying (Space to toggle, or click [Free]/[All])");
+    return;
+  }
+  // Format compact range expression e.g. "0:12,38:44"
+  std::string spec;
+  size_t i = 0;
+  while (i < picked.size()) {
+    size_t j = i;
+    while (j + 1 < picked.size() && picked[j + 1] == picked[j] + 1) ++j;
+    if (!spec.empty()) spec += ",";
+    if (j > i) spec += std::to_string(picked[i]) + ":" + std::to_string(picked[j] + 1);
+    else spec += std::to_string(picked[i]);
+    i = j + 1;
+  }
+
+  const std::string cid = node_picker_cell_id_;
+  show_node_picker_ = false;
+  node_picker_query_.clear();
+  if (!cid.empty()) {
+    session_.set_cell_param(cid, "nodes", spec);
+    refresh_project_state();
+    toast("Assigned " + std::to_string(picked.size()) + " node(s) [" + trunc_str(spec, 28) + "]");
+  }
+}
+
 void TuiApp::activate_chip(const std::string& cell_id, const CellChip& chip, int dir) {
   switch (chip.kind) {
     case ChipKind::Binding:
@@ -978,6 +1400,12 @@ void TuiApp::activate_chip(const std::string& cell_id, const CellChip& chip, int
       break;
     case ChipKind::ParamPicker:
       open_param_picker(cell_id, chip.param_name);
+      break;
+    case ChipKind::FilePicker:
+      open_file_picker(cell_id);
+      break;
+    case ChipKind::NodePicker:
+      open_node_picker(cell_id);
       break;
   }
 }
@@ -1093,20 +1521,28 @@ void TuiApp::insert_suggested_item(const tvb::workbench::SuggestedItem& item) {
       toast("Expanded workflow " + item.id + " (" + std::to_string(ids.size()) + " cells)");
     }
   } else {
-    const std::string cid = session_.add_cell(item.id, json::object(), focused_cell_id_, /*auto_run=*/true);
+    const bool is_import = (item.id == "data.import_file");
+    const std::string cid = session_.add_cell(item.id, json::object(), focused_cell_id_,
+                                              /*auto_run=*/!is_import);
     if (!cid.empty()) {
       // Explicitly added cells run immediately (queued in background for heavy tools,
       // while future parameter edits obey the <threshold_ms auto-rerun policy).
-      if (const auto* added = session_.find_cell(cid)) {
-        if (added->state == tvb::workbench::CellState::Pending) {
-          session_.run_cell(cid, /*cascade_downstream=*/false);
+      if (!is_import) {
+        if (const auto* added = session_.find_cell(cid)) {
+          if (added->state == tvb::workbench::CellState::Pending) {
+            session_.run_cell(cid, /*cascade_downstream=*/false);
+          }
         }
       }
       focused_cell_id_ = cid;
       focused_chip_idx_ = -1;
       manual_scroll_active_ = false;
       refresh_project_state();
-      toast("Added " + cid + ": " + item.id);
+      if (is_import) {
+        open_file_picker(cid);
+      } else {
+        toast("Added " + cid + ": " + item.id);
+      }
     }
   }
 }
@@ -1114,18 +1550,27 @@ void TuiApp::insert_suggested_item(const tvb::workbench::SuggestedItem& item) {
 void TuiApp::launch_starter_card(int idx) {
   // Zone 1: Atomic From-Scratch Bricks (0..2)
   if (idx == 0) {
+    const std::string c1 = session_.add_cell(
+        "data.load_tvb_dataset", {{"dataset", "conn_76"}}, "", /*auto_run=*/false);
+    if (!c1.empty()) {
+      focused_cell_id_ = c1;
+      session_.run_cell(c1, /*cascade_downstream=*/false);
+    }
+    toast("Loading TVB Default 76-Region Connectome (cached locally after first download)...");
+  } else if (idx == 1) {
+    const std::string c1 = session_.add_cell("data.import_file", json::object(), "", /*auto_run=*/false);
+    if (!c1.empty()) {
+      focused_cell_id_ = c1;
+      focused_chip_idx_ = -1;
+      manual_scroll_active_ = false;
+      refresh_project_state();
+      open_file_picker(c1);
+      return;
+    }
+  } else if (idx == 2) {
     const std::string c1 = session_.add_cell("conn.synthetic", json::object(), "", /*auto_run=*/true);
     if (!c1.empty()) focused_cell_id_ = c1;
     toast("Created Synthetic Connectome — click Next: [+mosaic.add_subnetwork] or press [a]");
-  } else if (idx == 1) {
-    const std::string c1 = session_.add_cell("dyn.phase_plane_2d", json::object(), "", /*auto_run=*/true);
-    if (!c1.empty()) focused_cell_id_ = c1;
-    toast("Opened 2D Phase Plane — scrub params or add dyn.continue_1d to map bifurcations");
-  } else if (idx == 2) {
-    const std::string c1 = session_.add_cell("data.create_synthetic_kit", json::object(), "", true);
-    const std::string c2 = session_.add_cell("viz.brain", json::object(), c1, true);
-    focused_cell_id_ = c2.empty() ? c1 : c2;
-    toast("Created Synthetic Brain Kit + Live 2D Braille Brain");
   // Zone 2: Template Workflows (3..5)
   } else if (idx == 3) {
     auto ids = session_.add_workflow("workflow.corticothalamic_sweep", "", /*auto_run=*/true);
@@ -1136,21 +1581,10 @@ void TuiApp::launch_starter_card(int idx) {
     if (!ids.empty()) focused_cell_id_ = ids.front();
     toast("Launched MPR Bifurcation Map (3 reactive cells)");
   } else if (idx == 5) {
-    bool has_mosaic = false;
-    for (const auto& r : project_records_) {
-      if (tvb::workbench::datatype_matches_filter(r.type, "MosaicConfig")) {
-        has_mosaic = true;
-        break;
-      }
-    }
-    std::string prev;
-    if (!has_mosaic) {
-      prev = session_.add_cell("data.create_synthetic_kit", json::object(), "", true);
-    }
-    auto ids = session_.add_workflow("workflow.simulate_and_analyze", prev, /*auto_run=*/true);
-    if (!ids.empty()) focused_cell_id_ = ids.front();
-    else if (!prev.empty()) focused_cell_id_ = prev;
-    toast("Expanded Simulate & Analyze pipeline — press [R] or click [▶Run] for queued steps");
+    const std::string c1 = session_.add_cell("data.create_synthetic_kit", json::object(), "", true);
+    const std::string c2 = session_.add_cell("viz.brain", json::object(), c1, true);
+    focused_cell_id_ = c2.empty() ? c1 : c2;
+    toast("Created Synthetic Brain Kit + Live 2D Braille Brain");
   }
   focused_chip_idx_ = -1;
   manual_scroll_active_ = false;
@@ -1370,6 +1804,32 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
       }
       break;
     }
+    case HitKind::FilePicker:
+      focus_cell(hit.target_id);
+      focused_chip_idx_ = hit.index;
+      open_file_picker(hit.target_id);
+      break;
+    case HitKind::FilePickerPick: {
+      const auto filtered = filtered_file_picker_entries();
+      if (hit.index >= 0 && hit.index < static_cast<int>(filtered.size())) {
+        activate_file_picker_entry(filtered[static_cast<size_t>(hit.index)]);
+      }
+      break;
+    }
+    case HitKind::NodePicker:
+      focus_cell(hit.target_id);
+      focused_chip_idx_ = hit.index;
+      open_node_picker(hit.target_id);
+      break;
+    case HitKind::NodePickerToggle:
+      if (hit.index >= 0 && hit.index < static_cast<int>(node_picker_regions_.size())) {
+        node_picker_regions_[static_cast<size_t>(hit.index)].selected =
+            !node_picker_regions_[static_cast<size_t>(hit.index)].selected;
+      }
+      break;
+    case HitKind::NodePickerPreset:
+      apply_node_picker_preset(hit.index);
+      break;
     case HitKind::ComposerFocus:
       composer_focused_ = true;
       composer_sel_ = 0;
@@ -1403,8 +1863,8 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
 bool TuiApp::handle_mouse_event(const ftxui::Event& ev, std::function<void()> on_quit) {
   ftxui::Event ev_copy = ev;
   auto m = ev_copy.mouse();
-  const bool modal_open =
-      show_quit_confirm || show_queue || show_help || show_sessions || show_param_picker_;
+  const bool modal_open = show_quit_confirm || show_queue || show_help || show_sessions ||
+                          show_param_picker_ || show_file_picker_ || show_node_picker_;
 
   if (m.motion == Mouse::Released) {
     if (dragging_slider_) {
@@ -1609,6 +2069,120 @@ bool TuiApp::handle_event(const ftxui::Event& ev, std::function<void()> on_quit)
       if (ch.size() == 1u && static_cast<unsigned char>(ch[0]) >= 32u) {
         param_picker_query_ += ch;
         param_picker_sel_ = 0;
+        return true;
+      }
+    }
+    return true;
+  }
+
+  if (show_file_picker_) {
+    const auto filtered = filtered_file_picker_entries();
+    const int n_all = static_cast<int>(filtered.size());
+    if (ev == Event::Escape) {
+      show_file_picker_ = false;
+      file_picker_query_.clear();
+      return true;
+    }
+    if (ev == Event::ArrowUp && n_all > 0) {
+      file_picker_sel_ = (file_picker_sel_ - 1 + n_all) % n_all;
+      return true;
+    }
+    if ((ev == Event::ArrowDown || ev == Event::Tab) && n_all > 0) {
+      file_picker_sel_ = (file_picker_sel_ + 1) % n_all;
+      return true;
+    }
+    if (ev == Event::Backspace) {
+      if (!file_picker_query_.empty()) {
+        file_picker_query_.pop_back();
+        file_picker_sel_ = 0;
+      } else {
+        fs::path cur(file_picker_dir_);
+        if (cur.has_parent_path() && cur.parent_path() != cur) {
+          file_picker_dir_ = cur.parent_path().string();
+          refresh_file_picker_entries();
+        }
+      }
+      return true;
+    }
+    if (ev == Event::Return) {
+      // If user typed an explicit path (starts with /, ~, ./, ../) or an exact file in cwd, submit it directly
+      if (!file_picker_query_.empty()) {
+        std::string expanded = file_picker_query_;
+        if (expanded.size() >= 2 && expanded[0] == '~' && (expanded[1] == '/' || expanded[1] == '\\')) {
+          if (const char* home = std::getenv("HOME")) expanded = std::string(home) + expanded.substr(1);
+        }
+        std::error_code ec;
+        if (expanded[0] == '/' || expanded.rfind("./", 0) == 0 || expanded.rfind("../", 0) == 0 ||
+            fs::exists(expanded, ec) || fs::exists(fs::path(file_picker_dir_) / expanded, ec)) {
+          submit_file_picker_path(file_picker_query_);
+          return true;
+        }
+      }
+      if (n_all > 0) {
+        const int pick = std::clamp(file_picker_sel_, 0, n_all - 1);
+        activate_file_picker_entry(filtered[static_cast<size_t>(pick)]);
+      } else if (!file_picker_query_.empty()) {
+        submit_file_picker_path(file_picker_query_);
+      }
+      return true;
+    }
+    if (ev.is_character()) {
+      const std::string& ch = ev.character();
+      if (ch.size() == 1u && static_cast<unsigned char>(ch[0]) >= 32u) {
+        file_picker_query_ += ch;
+        file_picker_sel_ = 0;
+        return true;
+      }
+    }
+    return true;
+  }
+
+  if (show_node_picker_) {
+    const auto vis = filtered_node_picker_indices();
+    const int n_vis = static_cast<int>(vis.size());
+    if (ev == Event::Escape) {
+      show_node_picker_ = false;
+      node_picker_query_.clear();
+      return true;
+    }
+    if (ev == Event::ArrowUp && n_vis > 0) {
+      node_picker_sel_ = (node_picker_sel_ - 1 + n_vis) % n_vis;
+      return true;
+    }
+    if ((ev == Event::ArrowDown || ev == Event::Tab) && n_vis > 0) {
+      node_picker_sel_ = (node_picker_sel_ + 1) % n_vis;
+      return true;
+    }
+    if (ev == Event::Character(' ')) {
+      if (n_vis > 0) {
+        const int idx = vis[static_cast<size_t>(std::clamp(node_picker_sel_, 0, n_vis - 1))];
+        node_picker_regions_[static_cast<size_t>(idx)].selected =
+            !node_picker_regions_[static_cast<size_t>(idx)].selected;
+      }
+      return true;
+    }
+    if (ev == Event::Return) {
+      apply_node_picker_selection();
+      return true;
+    }
+    if (ev == Event::Backspace) {
+      if (!node_picker_query_.empty()) node_picker_query_.pop_back();
+      node_picker_sel_ = 0;
+      return true;
+    }
+    // Ctrl shortcuts for fast keyboard presets without colliding with region label search
+    if (ev == Event::Character('\x01')) { apply_node_picker_preset(7); return true; }  // Ctrl+A: +Shown
+    if (ev == Event::Character('\x0E')) { apply_node_picker_preset(1); return true; }  // Ctrl+N: None
+    if (ev == Event::Character('\x15')) { apply_node_picker_preset(2); return true; }  // Ctrl+U: Free/Unassigned
+    if (ev == Event::Character('\x0C')) { apply_node_picker_preset(3); return true; }  // Ctrl+L: Left hemi
+    if (ev == Event::Character('\x12')) { apply_node_picker_preset(4); return true; }  // Ctrl+R: Right hemi
+    if (ev == Event::Character('\x0B')) { apply_node_picker_preset(5); return true; }  // Ctrl+K: Cortical
+    if (ev == Event::Character('\x13')) { apply_node_picker_preset(6); return true; }  // Ctrl+S: Subcortical
+    if (ev.is_character()) {
+      const std::string& ch = ev.character();
+      if (ch.size() == 1u && static_cast<unsigned char>(ch[0]) >= 32u) {
+        node_picker_query_ += ch;
+        node_picker_sel_ = 0;
         return true;
       }
     }
@@ -2281,6 +2855,26 @@ Element TuiApp::render_cell_card(const tvb::workbench::SessionCell& cell,
         else chip_el = chip_el | bold | color(fg_c(resolved == "none" ? pal.text_dim : pal.warn));
         HitTarget ht{HitKind::ParamPicker, cell.id, ch.param_name, i, 11, true};
         chip_el = make_hit(std::move(chip_el), std::move(ht));
+      } else if (ch.kind == ChipKind::FilePicker) {
+        const std::string cur_p =
+            (cell.params.is_object() && cell.params.contains("path") && cell.params["path"].is_string())
+                ? cell.params["path"].get<std::string>()
+                : "";
+        const std::string fname = cur_p.empty() ? "browse .npz/.zip/.h5..." : fs::path(cur_p).filename().string();
+        const std::string lbl = "[file: " + trunc_str(fname, 28) + " \xE2\x8C\x95]";
+        chip_el = text(lbl);
+        if (chip_foc) chip_el = chip_el | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
+        else chip_el = chip_el | bold | color(fg_c(cur_p.empty() ? pal.warn : pal.accent));
+        HitTarget ht{HitKind::FilePicker, cell.id, ch.param_name, i, 11, true};
+        chip_el = make_hit(std::move(chip_el), std::move(ht));
+      } else if (ch.kind == ChipKind::NodePicker) {
+        const std::string nsum = resolve_display_node_summary(cell);
+        const std::string lbl = "[nodes: " + nsum + " \xE2\x8C\x95]";
+        chip_el = text(lbl);
+        if (chip_foc) chip_el = chip_el | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
+        else chip_el = chip_el | bold | color(fg_c(pal.warn));
+        HitTarget ht{HitKind::NodePicker, cell.id, ch.param_name, i, 11, true};
+        chip_el = make_hit(std::move(chip_el), std::move(ht));
       } else if (ch.kind == ChipKind::Slider) {
         const double val = read_slider_value(cell, ch);
         const std::string lbl = "[" + ch.display_name + ": " +
@@ -2449,14 +3043,14 @@ Element TuiApp::render_empty_welcome(const TuiPalette& pal) {
   Element zone2_el;
   if (horizontal_cards) {
     zone1_el = hbox({
-        make_starter(0, "[1]", "New Connectome",
-                     "conn.synthetic -> add subnetworks, projections & param.space", pal.accent),
+        make_starter(0, "[1]", "Load TVB 76",
+                     "Default 76-region human connectome (tvb-data, cached)", pal.accent),
         text(" "),
-        make_starter(1, "[2]", "Node Dynamics",
-                     "dyn.phase_plane_2d -> explore bifurcations & seed sweep bounds", pal.accent),
+        make_starter(1, "[2]", "Import Local File",
+                     "Browse or type path to .npz / .zip / .h5 / .csv / .nii", pal.accent),
         text(" "),
-        make_starter(2, "[3]", "Synthetic Brain Kit",
-                     "16-region brain kit + live 2D Braille brain projection", pal.accent),
+        make_starter(2, "[3]", "New Connectome",
+                     "Offline synthetic 16-region connectome -> add subnetworks", pal.accent),
     });
     zone2_el = hbox({
         make_starter(3, "[4]", "Corticothalamic Sweep",
@@ -2465,25 +3059,25 @@ Element TuiApp::render_empty_welcome(const TuiPalette& pal) {
         make_starter(4, "[5]", "MPR Bifurcation Map",
                      "Phase portrait + 1D S-curve + 2D Fold/Cusp (PRX 2015)", pal.warn),
         text(" "),
-        make_starter(5, "[6]", "Simulate & Analyze",
-                     "Mosaic simulation -> FC + Fourier PSD + MSE", pal.warn),
+        make_starter(5, "[6]", "Synthetic Brain Kit",
+                     "16-region brain kit + live 2D Braille brain projection", pal.warn),
     });
   } else {
     zone1_el = vbox({
-        make_starter(0, "[1]", "New Connectome",
-                     "conn.synthetic -> add subnetworks & projections", pal.accent),
-        make_starter(1, "[2]", "Node Dynamics",
-                     "dyn.phase_plane_2d -> explore bifurcations first", pal.accent),
-        make_starter(2, "[3]", "Synthetic Brain Kit",
-                     "16-region brain kit + live 2D Braille projection", pal.accent),
+        make_starter(0, "[1]", "Load TVB 76",
+                     "Default 76-region human connectome (cached locally)", pal.accent),
+        make_starter(1, "[2]", "Import Local File",
+                     "Browse .npz / .zip / .h5 / .csv / .npy files", pal.accent),
+        make_starter(2, "[3]", "New Connectome",
+                     "Offline synthetic connectome -> add subnetworks", pal.accent),
     });
     zone2_el = vbox({
         make_starter(3, "[4]", "Corticothalamic Sweep",
                      "MPR+G2D Mosaic -> Bifurcation -> Sweep", pal.warn),
         make_starter(4, "[5]", "MPR Bifurcation Map",
                      "Phase portrait + 1D S-curve + 2D Fold/Cusp", pal.warn),
-        make_starter(5, "[6]", "Simulate & Analyze",
-                     "Mosaic simulation -> FC + Fourier PSD + MSE", pal.warn),
+        make_starter(5, "[6]", "Synthetic Brain Kit",
+                     "16-region brain kit + live 2D Braille projection", pal.warn),
     });
   }
 
@@ -2705,11 +3299,16 @@ Element TuiApp::render_right_sidebar(const TuiPalette& pal) {
         top_rows.push_back(text("MOSAIC TOPOLOGY") | bold | color(fg_c(pal.secondary)));
         if (ms.contains("subnets") && ms["subnets"].is_array()) {
           for (const auto& sn : ms["subnets"]) {
+            const std::string nspec = sn.value("node_spec", std::string());
             top_rows.push_back(text(" s" + std::to_string(sn.value("idx", 0)) + " " +
                                     sn.value("name", std::string()) + ": " +
-                                    sn.value("model", std::string()) + " (" +
+                                    trunc_str(sn.value("model", std::string()), 16) + " (" +
                                     std::to_string(sn.value("n_nodes", 0)) + "n)") |
                                color(fg_c(pal.accent)));
+            if (!nspec.empty()) {
+              top_rows.push_back(text("   nodes: [" + trunc_str(nspec, 28) + "]") |
+                                 color(fg_c(pal.text_dim)));
+            }
           }
         }
         const size_t n_proj = ms.value("n_projections",
@@ -2940,11 +3539,15 @@ Element TuiApp::render_right_sidebar(const TuiPalette& pal) {
 }
 
 Element TuiApp::render_bottom_bar(const TuiPalette& pal) {
-  Element mode_pill = show_param_picker_
-      ? (text(" PICKER ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)))
-      : (composer_focused_
-             ? (text(" INSERT ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
-             : (text(" NORMAL ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent))));
+  Element mode_pill = show_file_picker_
+      ? (text(" FILE ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)))
+      : (show_node_picker_
+             ? (text(" NODES ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
+             : (show_param_picker_
+                    ? (text(" PICKER ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)))
+                    : (composer_focused_
+                           ? (text(" INSERT ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.warn)))
+                           : (text(" NORMAL ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent))))));
 
   return hbox({
       std::move(mode_pill),
@@ -3135,6 +3738,142 @@ Element TuiApp::render_param_picker_modal(const TuiPalette& pal) {
                 vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 80);
 }
 
+Element TuiApp::render_file_picker_modal(const TuiPalette& pal) {
+  const auto filtered = filtered_file_picker_entries();
+  const int n_all = static_cast<int>(filtered.size());
+  file_picker_sel_ = (n_all > 0) ? std::clamp(file_picker_sel_, 0, n_all - 1) : 0;
+
+  const int max_vis = 12;
+  int start = 0;
+  if (file_picker_sel_ >= max_vis) start = file_picker_sel_ - max_vis + 1;
+  const int end = std::min(n_all, start + max_vis);
+
+  Elements rows;
+  rows.push_back(text(" Dir: " + trunc_str(file_picker_dir_, 70)) | color(fg_c(pal.secondary)));
+  rows.push_back(hbox({
+      text(" > ") | bold | color(fg_c(pal.accent)),
+      text(file_picker_query_ + "\xE2\x96\x88") | bold | color(fg_c(pal.text)),
+      filler(),
+      text(std::to_string(n_all) + " item(s) ") | color(fg_c(pal.text_dim)),
+  }) | borderStyled(LIGHT, fg_c(pal.accent)) | bgcolor(fg_c(pal.bg_dark)));
+
+  if (n_all == 0) {
+    rows.push_back(text("  (no matching files — type a full path like ~/data/conn.npz + Enter)") |
+                   color(fg_c(pal.text_dim)));
+  } else {
+    for (int i = start; i < end; ++i) {
+      const auto& e = filtered[static_cast<size_t>(i)];
+      const bool sel = (i == file_picker_sel_);
+      std::string meta = e.is_dir ? (e.is_parent ? "parent" : "dir")
+                                  : core::format_bytes(e.size_bytes);
+      Element row = hbox({
+          text(sel ? " \xE2\x96\xB8 " : "   "),
+          text("[" + e.ext_badge + "] ") | bold |
+              color(fg_c(sel ? pal.bg_dark : (e.is_dir ? pal.secondary : pal.accent))),
+          text(trunc_str(e.name, 52)) | bold,
+          filler(),
+          text(" " + meta + " ") | color(fg_c(sel ? pal.bg_dark : pal.text_dim)),
+      });
+      if (sel) row = row | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
+      else row = row | color(fg_c(e.is_dir ? pal.text : pal.text));
+      rows.push_back(make_hit(std::move(row), HitTarget{HitKind::FilePickerPick, e.full_path, {}, i, 35, false}));
+    }
+  }
+  rows.push_back(separator());
+  rows.push_back(text("Type filter or /path  |  [\xE2\x86\x91/\xE2\x86\x93] Move  |  [Enter/Click] Open  |  [Esc] Cancel") |
+                 color(fg_c(pal.secondary)));
+
+  return window(text(" IMPORT FILE (.npz / .zip / .h5 / .csv / .npy / .obj / .nii) ") |
+                    bold | color(fg_c(pal.accent)),
+                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 82);
+}
+
+Element TuiApp::render_node_picker_modal(const TuiPalette& pal) {
+  const auto vis = filtered_node_picker_indices();
+  const int n_vis = static_cast<int>(vis.size());
+  node_picker_sel_ = (n_vis > 0) ? std::clamp(node_picker_sel_, 0, n_vis - 1) : 0;
+
+  int n_selected = 0;
+  for (const auto& r : node_picker_regions_) {
+    if (r.selected) ++n_selected;
+  }
+
+  auto make_preset = [&](int id, const std::string& label, Rgb col) {
+    return make_hit(text(label) | bold | color(fg_c(col)),
+                    HitTarget{HitKind::NodePickerPreset, {}, {}, id, 35, false});
+  };
+
+  Elements rows;
+  // Clickable preset bar
+  rows.push_back(hbox({
+      text(" "),
+      make_preset(0, "[All]", pal.accent), text(" "),
+      make_preset(1, "[None]", pal.text_dim), text(" "),
+      make_preset(2, "[Free]", pal.warn), text(" "),
+      make_preset(3, "[Left]", pal.secondary), text(" "),
+      make_preset(4, "[Right]", pal.secondary), text(" "),
+      make_preset(5, "[Cort]", pal.accent), text(" "),
+      make_preset(6, "[Subc]", pal.warn), text(" "),
+      make_preset(7, "[+Shown]", pal.accent),
+      filler(),
+      make_preset(8, " [Apply " + std::to_string(n_selected) + "] ", pal.accent),
+      text(" "),
+  }));
+
+  rows.push_back(hbox({
+      text(" > ") | bold | color(fg_c(pal.accent)),
+      text(node_picker_query_ + "\xE2\x96\x88") | bold | color(fg_c(pal.text)),
+      filler(),
+      text("Showing " + std::to_string(n_vis) + "/" +
+           std::to_string(node_picker_regions_.size()) + "  Selected: " +
+           std::to_string(n_selected) + " ") |
+          color(fg_c(pal.text_dim)),
+  }) | borderStyled(LIGHT, fg_c(pal.accent)) | bgcolor(fg_c(pal.bg_dark)));
+
+  const int max_show = 12;
+  int start = 0;
+  if (node_picker_sel_ >= max_show) start = node_picker_sel_ - max_show + 1;
+  const int end = std::min(n_vis, start + max_show);
+
+  if (n_vis == 0) {
+    rows.push_back(text("  (no matching regions — try 'left', 'right', 'subc', 'free', or a label)") |
+                   color(fg_c(pal.text_dim)));
+  } else {
+    for (int vi = start; vi < end; ++vi) {
+      const int idx = vis[static_cast<size_t>(vi)];
+      const auto& r = node_picker_regions_[static_cast<size_t>(idx)];
+      const bool cur = (vi == node_picker_sel_);
+      char ibuf[16];
+      std::snprintf(ibuf, sizeof(ibuf), "#%02d", r.idx);
+      const std::string tag = "[" + std::string(r.hemi == 0 ? "L" : (r.hemi == 1 ? "R" : "?")) +
+                              " \xC2\xB7 " + (r.cortical ? "Cort" : "Subc") + "]";
+      const std::string own = r.owner.empty() ? "(free)" : ("(" + r.owner + ")");
+      Element row = hbox({
+          text(cur ? " \xE2\x96\xB8 " : "   "),
+          text(r.selected ? "[x] " : "[ ] ") | bold |
+              color(fg_c(cur ? pal.bg_dark : (r.selected ? pal.accent : pal.text_dim))),
+          text(std::string(ibuf) + " ") | color(fg_c(cur ? pal.bg_dark : pal.text_dim)),
+          text(trunc_str(r.label, 24)) | bold,
+          filler(),
+          text(tag + " ") | color(fg_c(cur ? pal.bg_dark : pal.secondary)),
+          text(trunc_str(own, 16) + " ") |
+              color(fg_c(cur ? pal.bg_dark : (r.owner.empty() ? pal.accent : pal.warn))),
+      });
+      if (cur) row = row | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
+      else row = row | color(fg_c(r.selected ? pal.text : pal.text_dim));
+      rows.push_back(make_hit(std::move(row), HitTarget{HitKind::NodePickerToggle, {}, {}, idx, 35, false}));
+    }
+  }
+  rows.push_back(separator());
+  rows.push_back(text("[Space/Click] Toggle | Ctrl+A:+Shown U:Free L/R:Hemi | [Enter] Apply | [Esc] Cancel") |
+                 color(fg_c(pal.secondary)));
+
+  const std::string title = " ASSIGN SUBNETWORK NODES (" + std::to_string(n_selected) + "/" +
+                            std::to_string(node_picker_regions_.size()) + " selected) ";
+  return window(text(title) | bold | color(fg_c(pal.warn)),
+                vbox(std::move(rows))) | bgcolor(fg_c(pal.bg_panel)) | size(WIDTH, EQUAL, 86);
+}
+
 // ---------------------------------------------------------------------------
 // Root Build, Offscreen Render, and Interactive Loop
 // ---------------------------------------------------------------------------
@@ -3163,6 +3902,8 @@ Element TuiApp::build_ui(int cols, int rows) {
   }) | bgcolor(fg_c(pal.bg_dark)) | color(fg_c(pal.text));
 
   if (show_quit_confirm) return dbox({std::move(base), render_quit_confirm_modal(pal) | clear_under | center});
+  if (show_file_picker_) return dbox({std::move(base), render_file_picker_modal(pal) | clear_under | center});
+  if (show_node_picker_) return dbox({std::move(base), render_node_picker_modal(pal) | clear_under | center});
   if (show_param_picker_) return dbox({std::move(base), render_param_picker_modal(pal) | clear_under | center});
   if (show_queue) return dbox({std::move(base), render_queue_modal(pal) | clear_under | center});
   if (show_help) return dbox({std::move(base), render_help_modal(pal) | clear_under | center});

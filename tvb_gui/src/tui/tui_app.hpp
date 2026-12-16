@@ -67,6 +67,11 @@ enum class HitKind {
   ParamBool,           // target_id = cell_id, param_name = key
   ParamPicker,         // target_id = cell_id, param_name = key (opens fuzzy param picker)
   ParamPickerPick,     // index = filtered entry idx inside fuzzy param picker modal
+  FilePicker,          // target_id = cell_id, param_name = "path" (opens file browser modal)
+  FilePickerPick,      // index = visible entry idx inside file browser modal
+  NodePicker,          // target_id = cell_id, param_name = "nodes" (opens region picker modal)
+  NodePickerToggle,    // index = global region idx to toggle inside node picker modal
+  NodePickerPreset,    // index = preset action (0=All,1=None,2=Free,3=Left,4=Right,5=Cort,6=Subc,7=+Shown,8=Apply)
   ComposerFocus,
   ComposerPick,        // index = suggestion idx
   QuickChipAdd,        // target_id = tool/workflow id, is_workflow = bool
@@ -128,6 +133,10 @@ class TuiApp {
   const std::string& composer_query() const { return composer_query_; }
   bool param_picker_open() const { return show_param_picker_; }
   const std::string& param_picker_query() const { return param_picker_query_; }
+  bool file_picker_open() const { return show_file_picker_; }
+  const std::string& file_picker_dir() const { return file_picker_dir_; }
+  bool node_picker_open() const { return show_node_picker_; }
+  const std::string& node_picker_query() const { return node_picker_query_; }
 
   // Mouse hit-test geometry from the latest render pass (for interactive clicks & unit tests)
   const std::vector<HitTarget>& last_hit_targets() const { return hit_targets_; }
@@ -151,7 +160,15 @@ class TuiApp {
   const dao::ProjectRecord& active_project() const { return active_project_; }
 
  private:
-  enum class ChipKind { Binding = 0, Slider = 1, Enum = 2, Bool = 3, ParamPicker = 4 };
+  enum class ChipKind {
+    Binding = 0,
+    Slider = 1,
+    Enum = 2,
+    Bool = 3,
+    ParamPicker = 4,
+    FilePicker = 5,
+    NodePicker = 6,
+  };
 
   struct ParamPickerEntry {
     std::string key;
@@ -160,6 +177,24 @@ class TuiApp {
     double lo = 0.0;
     double hi = 1.0;
     bool is_none = false;
+  };
+
+  struct FilePickerEntry {
+    std::string name;
+    std::string full_path;
+    std::string ext_badge;
+    uint64_t size_bytes = 0;
+    bool is_dir = false;
+    bool is_parent = false;
+  };
+
+  struct NodePickerRegion {
+    int32_t idx = 0;
+    std::string label;
+    int hemi = -1;       // 0=L, 1=R, -1=unknown
+    int cortical = 1;    // 1=cort, 0=subcort
+    std::string owner;   // other subnetwork name if already assigned
+    bool selected = false;
   };
 
   struct CellChip {
@@ -222,6 +257,21 @@ class TuiApp {
   int param_picker_sel_ = 0;
   std::vector<ParamPickerEntry> param_picker_entries_;
 
+  // Interactive file browser / path picker modal (for data.import_file)
+  bool show_file_picker_ = false;
+  std::string file_picker_cell_id_;
+  std::string file_picker_dir_;
+  std::string file_picker_query_;
+  int file_picker_sel_ = 0;
+  std::vector<FilePickerEntry> file_picker_entries_;
+
+  // Interactive multi-select region/node picker modal (for mosaic.add_subnetwork)
+  bool show_node_picker_ = false;
+  std::string node_picker_cell_id_;
+  std::string node_picker_query_;
+  int node_picker_sel_ = 0;
+  std::vector<NodePickerRegion> node_picker_regions_;
+
   // Scroll & responsive layout tracking
   int last_render_cols_ = 140;
   int last_render_rows_ = 42;
@@ -264,6 +314,16 @@ class TuiApp {
   std::vector<ParamPickerEntry> filtered_param_picker_entries() const;
   std::string resolve_display_param_key(const tvb::workbench::SessionCell& cell,
                                         const std::string& param_name) const;
+  void open_file_picker(const std::string& cell_id, const std::string& start_dir = "");
+  void refresh_file_picker_entries();
+  std::vector<FilePickerEntry> filtered_file_picker_entries() const;
+  void activate_file_picker_entry(const FilePickerEntry& entry);
+  void submit_file_picker_path(const std::string& raw_path);
+  void open_node_picker(const std::string& cell_id);
+  std::vector<int> filtered_node_picker_indices() const;
+  void apply_node_picker_preset(int preset_id);
+  void apply_node_picker_selection();
+  std::string resolve_display_node_summary(const tvb::workbench::SessionCell& cell) const;
   void activate_chip(const std::string& cell_id, const CellChip& chip, int dir = 1);
   void scrub_slider_at_x(const HitTarget& target, const ftxui::Box& box, int mx);
 
@@ -303,6 +363,8 @@ class TuiApp {
   ftxui::Element render_help_modal(const TuiPalette& pal);
   ftxui::Element render_sessions_modal(const TuiPalette& pal);
   ftxui::Element render_param_picker_modal(const TuiPalette& pal);
+  ftxui::Element render_file_picker_modal(const TuiPalette& pal);
+  ftxui::Element render_node_picker_modal(const TuiPalette& pal);
 };
 
 }  // namespace tui

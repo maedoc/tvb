@@ -128,6 +128,12 @@ std::vector<std::string> expected_output_types_for_tool(const std::string& tool_
   if (tool_id == "data.download_starter_pack") {
     return {"Connectivity", "Surface", "RegionMapping", "SensorsEEG", "ProjectionSurfaceEEG"};
   }
+  if (tool_id == "data.load_tvb_dataset") {
+    return {"Connectivity", "Surface", "RegionMapping"};
+  }
+  if (tool_id == "data.import_file") {
+    return {"Connectivity", "Surface", "TimeSeriesRegion"};
+  }
   if (tool_id == "data.lesion_connectivity" || tool_id == "conn.synthetic" ||
       tool_id == "conn.slice") {
     return {"Connectivity"};
@@ -1227,9 +1233,10 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
     item.type_compatible = check_tool_compat(t, item.matched_input_hint);
     int entry_boost = 0;
     if (anchor_outputs.empty() && fuzzy_query.empty()) {
-      if (t.id == "conn.synthetic") entry_boost = 240;
+      if (t.id == "data.load_tvb_dataset") entry_boost = 250;
+      else if (t.id == "data.import_file") entry_boost = 245;
+      else if (t.id == "conn.synthetic") entry_boost = 240;
       else if (t.id == "dyn.phase_plane_2d") entry_boost = 220;
-      else if (t.id == "data.import_file") entry_boost = 200;
       else if (t.id == "data.create_synthetic_kit") entry_boost = 185;
       else if (t.id == "data.generate_cohort") entry_boost = 150;
       else if (t.category == "anatomy" || t.category == "data" || t.category == "dynamics") entry_boost = 100;
