@@ -188,6 +188,7 @@ std::string short_param_label(const std::string& name) {
   if (name == "subnet_idx") return "subnet";
   if (name == "src_subnet") return "src";
   if (name == "tgt_subnet") return "tgt";
+  if (name == "bidirectional") return "bidir";
   if (name == "coupling_a") return "a";
   if (name == "node_start") return "n0";
   if (name == "node_end") return "n1";
@@ -532,6 +533,19 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
     chips.push_back(CellChip{ChipKind::Binding, "mosaic_gid", "mosaic", false, {}, false, 0.0, 1.0, {}, "MosaicNetwork"});
     chips.push_back(CellChip{ChipKind::Slider, "intra_a", "intra_a", false, {}, false, 0.0, 5.0});
     chips.push_back(CellChip{ChipKind::Slider, "noise_nsig", "nsig", false, {}, false, 0.0, 0.5});
+    return chips;
+  }
+
+  // Dedicated ergonomic chip layout for mosaic.add_projection:
+  // Row 1: [mosaic←#3 MOSA] [src: ...] [tgt: ...]
+  // Row 2: [bidir: ON/OFF] [a: ...] [scale: ...]
+  if (cell.tool_id == "mosaic.add_projection") {
+    chips.push_back(CellChip{ChipKind::Binding, "mosaic_gid", "mosaic", false, {}, false, 0.0, 1.0, {}, "MosaicNetwork"});
+    chips.push_back(CellChip{ChipKind::Slider, "src_subnet", "src", false, {}, true, 0.0, 16.0});
+    chips.push_back(CellChip{ChipKind::Slider, "tgt_subnet", "tgt", false, {}, true, 0.0, 16.0});
+    chips.push_back(CellChip{ChipKind::Bool, "bidirectional", "bidir"});
+    chips.push_back(CellChip{ChipKind::Slider, "coupling_a", "a", false, {}, false, 0.0, 5.0});
+    chips.push_back(CellChip{ChipKind::Slider, "scale", "scale", false, {}, false, 0.0, 5.0});
     return chips;
   }
 
@@ -1511,8 +1525,10 @@ void TuiApp::delete_focused_or_cell(const std::string& cell_id) {
 }
 
 void TuiApp::insert_suggested_item(const tvb::workbench::SuggestedItem& item) {
+  // Always append to the tail of the active branch so incremental pipes
+  // (conn -> +subnet -> +subnet -> +projection -> sim) never break if an earlier cell was focused.
   if (item.is_workflow) {
-    const auto ids = session_.add_workflow(item.id, focused_cell_id_, /*auto_run=*/true);
+    const auto ids = session_.add_workflow(item.id, "", /*auto_run=*/true);
     if (!ids.empty()) {
       focused_cell_id_ = ids.back();
       focused_chip_idx_ = -1;
@@ -1522,7 +1538,7 @@ void TuiApp::insert_suggested_item(const tvb::workbench::SuggestedItem& item) {
     }
   } else {
     const bool is_import = (item.id == "data.import_file");
-    const std::string cid = session_.add_cell(item.id, json::object(), focused_cell_id_,
+    const std::string cid = session_.add_cell(item.id, json::object(), "",
                                               /*auto_run=*/!is_import);
     if (!cid.empty()) {
       // Explicitly added cells run immediately (queued in background for heavy tools,
@@ -2998,6 +3014,56 @@ Element TuiApp::render_cell_card(const tvb::workbench::SessionCell& cell,
         card_rows.push_back(hbox(std::move(badges)));
       }
     }
+
+    // Live Accumulated Mosaic Pipeline Banner (shows full chained state + coverage/coupling hints)
+    if (cell.payload.is_object() && cell.payload.contains("mosaic_summary") &&
+        cell.payload["mosaic_summary"].is_object()) {
+      const auto& ms = cell.payload["mosaic_summary"];
+      const size_t n_sub = ms.value("n_subnets", size_t(0));
+      const size_t n_proj = ms.value("n_projections", size_t(0));
+      const int64_t cov = ms.value("covered_nodes", int64_t(0));
+      const int64_t tot = ms.value("n_regions", cov);
+      const int64_t unass = ms.value("unassigned_nodes", int64_t(0));
+      const bool ovlp = ms.value("has_overlap", false);
+
+      std::string pipe = " Mosaic: ";
+      if (ms.contains("subnets") && ms["subnets"].is_array()) {
+        for (size_t si = 0; si < ms["subnets"].size(); ++si) {
+          const auto& sn = ms["subnets"][si];
+          if (si > 0) pipe += " + ";
+          pipe += "s" + std::to_string(si) + ":" + sn.value("name", std::string()) +
+                  "(" + std::to_string(sn.value("n_nodes", 0)) + "n)";
+        }
+      }
+      pipe += " \xC2\xB7 " + std::to_string(n_proj) + " proj";
+      if (n_proj != 1u) pipe += "s";
+      if (ms.contains("inter_projections") && ms["inter_projections"].is_array() && !ms["inter_projections"].empty()) {
+        pipe += " (";
+        for (size_t pi = 0; pi < ms["inter_projections"].size() && pi < 4u; ++pi) {
+          const auto& ip = ms["inter_projections"][pi];
+          if (pi > 0) pipe += ",";
+          pipe += std::to_string(ip.value("src_subnet", 0)) + "\xE2\x86\x92" +
+                  std::to_string(ip.value("tgt_subnet", 0));
+        }
+        if (ms["inter_projections"].size() > 4u) pipe += ",\xE2\x80\xA6";
+        pipe += ")";
+      }
+      pipe += " \xC2\xB7 " + std::to_string(cov) + "/" + std::to_string(tot) + " nodes";
+      card_rows.push_back(text(pipe) | color(fg_c(pal.secondary)));
+
+      if (ovlp) {
+        card_rows.push_back(text(" \xE2\x9A\xA0 Overlapping nodes across subnets — click [nodes \xE2\x8C\x95] -> [Free]") |
+                            bold | color(fg_c(pal.warn)));
+      } else if (unass > 0) {
+        card_rows.push_back(text(" \xE2\x9A\xA0 " + std::to_string(unass) + "/" + std::to_string(tot) +
+                                 " nodes unassigned — add [+mosaic.add_subnetwork] (auto-claims free nodes)") |
+                            bold | color(fg_c(pal.warn)));
+      } else if (n_sub >= 2u && n_proj == 0u && cell.tool_id != "sim.run_mosaic") {
+        card_rows.push_back(text(" \xE2\x84\xB9 " + std::to_string(n_sub) +
+                                 " subnets uncoupled — add [+mosaic.add_projection] to connect them") |
+                            color(fg_c(pal.text_dim)));
+      }
+    }
   }
 
   Element card = vbox(std::move(card_rows)) |
@@ -3323,9 +3389,23 @@ Element TuiApp::render_right_sidebar(const TuiPalette& pal) {
                                     cell->payload["available_params"].is_array()
                                 ? cell->payload["available_params"].size()
                                 : 0u;
-        top_rows.push_back(text(" Projs:" + std::to_string(n_proj) +
+        const int64_t cov = ms.value("covered_nodes", int64_t(0));
+        const int64_t tot = ms.value("n_regions", cov);
+        if (ms.contains("inter_projections") && ms["inter_projections"].is_array() &&
+            !ms["inter_projections"].empty()) {
+          for (const auto& ip : ms["inter_projections"]) {
+            top_rows.push_back(text(" p" + std::to_string(ip.value("idx", 0)) + " " +
+                                    trunc_str(ip.value("name", std::string()), 16) + ": s" +
+                                    std::to_string(ip.value("src_subnet", 0)) + "\xE2\x86\x92s" +
+                                    std::to_string(ip.value("tgt_subnet", 0)) + " (a=" +
+                                    format_compact_num(ip.value("coupling_a", 0.0), false) + ")") |
+                               color(fg_c(pal.secondary)));
+          }
+        }
+        top_rows.push_back(text(" Nodes:" + std::to_string(cov) + "/" + std::to_string(tot) +
+                                " | Projs:" + std::to_string(n_proj) +
                                 " | Mons:" + std::to_string(n_mon) +
-                                " | Params:" + std::to_string(n_av)) |
+                                " | P:" + std::to_string(n_av)) |
                            color(fg_c(pal.text_dim)));
       }
       if (cell->payload.contains("dynamics_range") && cell->payload["dynamics_range"].is_object()) {

@@ -1191,12 +1191,35 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
       else if (tid == "surface.synthetic") boost = std::max(boost, 95);
     }
     if (has_anchor_output("MosaicNetwork")) {
-      if (tid == "mosaic.add_subnetwork") boost = std::max(boost, 115);
-      else if (tid == "mosaic.add_projection") boost = std::max(boost, 110);
-      else if (tid == "mosaic.add_monitor") boost = std::max(boost, 95);
-      else if (tid == "param.space") boost = std::max(boost, 125);
-      else if (tid == "dyn.continue_1d") boost = std::max(boost, 105);
-      else if (tid == "sim.run_mosaic") boost = std::max(boost, 130);
+      int64_t unassigned = 0;
+      size_t n_subs = 0;
+      size_t n_projs = 0;
+      if (anchor && anchor->payload.is_object() &&
+          anchor->payload.contains("mosaic_summary") &&
+          anchor->payload["mosaic_summary"].is_object()) {
+        const auto& ms = anchor->payload["mosaic_summary"];
+        unassigned = ms.value("unassigned_nodes", int64_t(0));
+        n_subs = ms.value("n_subnets", size_t(0));
+        n_projs = ms.value("n_projections", size_t(0));
+      }
+      if (unassigned > 0) {
+        if (tid == "mosaic.add_subnetwork") boost = std::max(boost, 155);
+        else if (tid == "mosaic.add_projection") boost = std::max(boost, 115);
+        else if (tid == "param.space") boost = std::max(boost, 110);
+        else if (tid == "sim.run_mosaic") boost = std::max(boost, 95);
+      } else if (n_subs >= 2u && n_projs == 0u) {
+        if (tid == "mosaic.add_projection") boost = std::max(boost, 150);
+        else if (tid == "sim.run_mosaic") boost = std::max(boost, 135);
+        else if (tid == "param.space") boost = std::max(boost, 125);
+        else if (tid == "mosaic.add_subnetwork") boost = std::max(boost, 115);
+      } else {
+        if (tid == "sim.run_mosaic") boost = std::max(boost, 135);
+        else if (tid == "param.space") boost = std::max(boost, 128);
+        else if (tid == "mosaic.add_projection") boost = std::max(boost, 118);
+        else if (tid == "mosaic.add_subnetwork") boost = std::max(boost, 115);
+        else if (tid == "dyn.continue_1d") boost = std::max(boost, 105);
+        else if (tid == "mosaic.add_monitor") boost = std::max(boost, 95);
+      }
     }
     if (has_anchor_output("DynamicsRange")) {
       if (tid == "param.space") boost = std::max(boost, 145);
