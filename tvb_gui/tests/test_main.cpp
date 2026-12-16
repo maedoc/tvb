@@ -1991,10 +1991,10 @@ TVB_TEST(granular_from_scratch_pipeline) {
   tvb::workbench::WorkbenchSession wb;
   wb.bind_project(&dao, proj.id, &jm);
 
-  // 1. Verify exact registered tool count (33) and workflow count (7) + valid param specs
+  // 1. Verify exact registered tool count (34) and workflow count (7) + valid param specs
   const auto all_tools = wb.list_tools();
   const auto all_wfs = wb.list_workflows();
-  CHECK(all_tools.size() == 33u);
+  CHECK(all_tools.size() == 34u);
   CHECK(all_wfs.size() == 7u);
   for (const auto& t : all_tools) {
     for (const auto& p : t.params) {
@@ -2497,6 +2497,99 @@ TVB_TEST(npz_import_tvb_catalog_and_node_selectors) {
       if (pl.label.rfind("s1:", 0) == 0) saw_s1 = true;
     }
     CHECK(saw_s0 && saw_s1);
+  }
+}
+
+TVB_TEST(named_dynamical_regimes_and_cross_session_reuse) {
+  const fs::path tmp = fresh_temp_dir("named_regimes");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, nullptr);
+
+  // Session 1: dedicated dynamical regime exploration & curation
+  std::string mpr_gid, g2d_gid;
+  {
+    tvb::workbench::SessionDAG s1;
+    s1.bind(&wb, &dao, proj.id, nullptr);
+    s1.new_session("Regime Library");
+
+    const std::string c_mpr = s1.add_cell(
+        "model.configure",
+        {{"label", "MPR_Bistable"}, {"model", "MontbrioPazoRoxin"},
+         {"params", {{"eta", -4.6}, {"J", 15.0}}}, {"preview_ms", 80.0}},
+        "", true);
+    const auto* mpr_cell = s1.find_cell(c_mpr);
+    CHECK(mpr_cell && mpr_cell->state == tvb::workbench::CellState::Clean);
+    CHECK(!mpr_cell->scenes.empty());
+    CHECK(!mpr_cell->output_gids.empty());
+    mpr_gid = mpr_cell->output_gids[0];
+
+    // Updating MPR_Bistable upserts in place (same GID, no duplicate clutter!)
+    s1.set_cell_param(c_mpr, "params", nlohmann::json({{"eta", -4.8}, {"J", 15.0}}));
+    CHECK(s1.find_cell(c_mpr)->output_gids[0] == mpr_gid);
+
+    // Also save a named regime directly from dyn.phase_plane_2d
+    const std::string c_g2d = s1.add_cell(
+        "dyn.phase_plane_2d",
+        {{"label", "G2D_Osc"}, {"model", "Generic2dOscillator"},
+         {"params", {{"a", 0.2}, {"tau", 1.5}}}},
+        "", true);
+    const auto* g2d_cell = s1.find_cell(c_g2d);
+    CHECK(g2d_cell && g2d_cell->state == tvb::workbench::CellState::Clean);
+    CHECK(!g2d_cell->output_gids.empty());
+    g2d_gid = g2d_cell->output_gids[0];
+    CHECK(g2d_gid != mpr_gid);
+    CHECK(s1.save_to_dao());
+  }
+
+  // Session 2: brand new session reuses Session 1's named regimes across two subnetworks!
+  {
+    tvb::workbench::SessionDAG s2;
+    s2.bind(&wb, &dao, proj.id, nullptr);
+    s2.new_session("Whole-Brain Mosaic Study");
+
+    const std::string c_conn = s2.add_cell("conn.synthetic", {{"n_regions", 12}}, "", true);
+    const std::string c_sub0 = s2.add_cell("mosaic.add_subnetwork", {{"nodes", "0:8"}}, c_conn, true);
+
+    // Cross-session DAO regimes MUST appear in compatible_sources_for_port("dyn_range")!
+    const auto srcs = s2.compatible_sources_for_port(c_sub0, "dyn_range");
+    bool found_mpr = false, found_g2d = false;
+    for (const auto& t : srcs) {
+      if (t == "gid:" + mpr_gid) found_mpr = true;
+      if (t == "gid:" + g2d_gid) found_g2d = true;
+    }
+    CHECK(found_mpr && found_g2d);
+
+    // Bind MPR_Bistable from Session 1 -> subnetwork 0 inherits label, model, and eta=-4.8!
+    s2.set_cell_binding(c_sub0, "dyn_range", "gid:" + mpr_gid);
+    CHECK(s2.find_cell(c_sub0)->state == tvb::workbench::CellState::Clean);
+    auto mos0 = dao.load_mosaic(s2.find_cell(c_sub0)->output_gids[0]);
+    CHECK(mos0.has_value() && mos0->subnets.size() == 1u);
+    CHECK(mos0->subnets[0].name == "MPR_Bistable");
+    CHECK(mos0->subnets[0].model_name == "MontbrioPazoRoxin");
+    CHECK(std::fabs(mos0->subnets[0].model_params.at("eta") - (-4.8)) < 1e-6);
+
+    // Add subnetwork 1 (auto-claims free 8:12), bind G2D_Osc from Session 1!
+    const std::string c_sub1 = s2.add_cell("mosaic.add_subnetwork", {}, c_sub0, true);
+    s2.set_cell_binding(c_sub1, "dyn_range", "gid:" + g2d_gid);
+    CHECK(s2.find_cell(c_sub1)->state == tvb::workbench::CellState::Clean);
+    auto mos1 = dao.load_mosaic(s2.find_cell(c_sub1)->output_gids[0]);
+    CHECK(mos1.has_value() && mos1->subnets.size() == 2u);
+    CHECK(mos1->subnets[1].name == "G2D_Osc");
+    CHECK(mos1->subnets[1].model_name == "Generic2dOscillator");
+    CHECK(std::fabs(mos1->subnets[1].model_params.at("a") - 0.2) < 1e-6);
+
+    // Couple bidirectionally and simulate!
+    const std::string c_proj = s2.add_cell(
+        "mosaic.add_projection", {{"src_subnet", 0}, {"tgt_subnet", 1}, {"bidirectional", true}},
+        c_sub1, true);
+    const std::string c_sim = s2.add_cell("sim.run_mosaic", {{"length_ms", 40.0}}, c_proj, false);
+    CHECK(s2.run_cell(c_sim, false, /*force_sync=*/true));
+    CHECK(s2.find_cell(c_sim)->state == tvb::workbench::CellState::Clean);
+    CHECK(s2.find_cell(c_sim)->summary.find("MPR_Bistable(8n)+G2D_Osc(4n)") != std::string::npos);
   }
 }
 

@@ -762,7 +762,8 @@ void test_file_browser_npz_and_node_picker() {
   CHECK(!c_s1.empty());
   app.focus_cell(c_s1);
   app.refresh_project_state();
-  app.handle_event(ftxui::Event::Tab);     // focus [nodes: ... ⌕] chip (idx 0)
+  app.handle_event(ftxui::Event::Tab);     // focus [name ✎] chip (idx 0)
+  app.handle_event(ftxui::Event::Tab);     // focus [nodes: ... ⌕] chip (idx 1)
   app.handle_event(ftxui::Event::Return);  // open Node Picker!
   CHECK(app.node_picker_open());
   const std::string np2_frame = app.render_offscreen_ansi(148, 40, false);
@@ -776,6 +777,71 @@ void test_file_browser_npz_and_node_picker() {
   app.shutdown();
 }
 
+void test_model_configure_params_editor_and_cross_session_regime() {
+  std::cout << "[RUN ] model_configure_params_editor_and_cross_session_regime\n";
+  const fs::path tmp = fresh_temp_dir("regime_editor");
+
+  // Session 1: configure & label "MPR_Bistable" via TextInput + ModelParams modals
+  {
+    tvb_gui::tui::TuiApp app;
+    CHECK(app.init(tmp.string()));
+
+    const std::string c_reg = app.session().add_cell("model.configure", {}, "", true);
+    CHECK(!c_reg.empty());
+    app.focus_cell(c_reg);
+    app.refresh_project_state();
+
+    // Open [label ✎] modal (idx 0), type "MPR_Bistable", press Return
+    app.handle_event(ftxui::Event::Tab);
+    app.handle_event(ftxui::Event::Return);
+    CHECK(app.text_input_open());
+    CHECK(app.render_offscreen_ansi(148, 40, false).find("RENAME") != std::string::npos);
+    for (char ch : std::string("MPR_Bistable")) app.handle_event(ftxui::Event::Character(ch));
+    app.handle_event(ftxui::Event::Return);
+    CHECK(!app.text_input_open());
+    CHECK(app.session().find_cell(c_reg)->params["label"].get<std::string>() == "MPR_Bistable");
+
+    // Open [params ⌕] modal (idx 2), enter exact value "-4.6" on eta (or first param), press Return + Esc
+    app.handle_event(ftxui::Event::Tab);  // idx 1 = model
+    app.handle_event(ftxui::Event::Tab);  // idx 2 = params
+    app.handle_event(ftxui::Event::Return);
+    CHECK(app.model_params_open());
+    const std::string mp_frame = app.render_offscreen_ansi(148, 40, false);
+    CHECK(mp_frame.find("MODEL PARAMETERS") != std::string::npos);
+    CHECK(mp_frame.find("PARAMS") != std::string::npos);
+    for (char ch : std::string("1.25")) app.handle_event(ftxui::Event::Character(ch));
+    app.handle_event(ftxui::Event::Return);
+    app.handle_event(ftxui::Event::Escape);
+    CHECK(!app.model_params_open());
+
+    const std::string frame1 = app.render_offscreen_ansi(148, 40, false);
+    CHECK(frame1.find("[REGM]") != std::string::npos);
+    CHECK(frame1.find("MPR_Bistable") != std::string::npos);
+    app.shutdown();
+  }
+
+  // Session 2: fresh session binds saved "MPR_Bistable" from Session 1 onto mosaic.add_subnetwork!
+  {
+    tvb_gui::tui::TuiApp app2;
+    CHECK(app2.init(tmp.string()));
+    const std::string c_conn = app2.session().add_cell("conn.synthetic", {{"n_regions", 8}}, "", true);
+    const std::string c_sub = app2.session().add_cell("mosaic.add_subnetwork", {}, c_conn, true);
+    app2.focus_cell(c_sub);
+    app2.refresh_project_state();
+
+    // Cycle [regime←...] chip (idx 3) once -> binds "gid:<MPR_Bistable>"!
+    app2.handle_event(ftxui::Event::Tab);  // 0: name
+    app2.handle_event(ftxui::Event::Tab);  // 1: nodes
+    app2.handle_event(ftxui::Event::Tab);  // 2: model
+    app2.handle_event(ftxui::Event::Tab);  // 3: regime binding
+    app2.handle_event(ftxui::Event::Character('l'));
+    const std::string frame2 = app2.render_offscreen_ansi(148, 40, false);
+    CHECK(frame2.find("MPR_Bistable") != std::string::npos);
+    CHECK(app2.session().find_cell(c_sub)->payload["mosaic_summary"]["subnets"][0]["model"] == "MontbrioPazoRoxin");
+    app2.shutdown();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -787,6 +853,7 @@ int main() {
   test_queue_quit_confirm_resume_and_responsive();
   test_from_scratch_and_fuzzy_param_picker();
   test_file_browser_npz_and_node_picker();
+  test_model_configure_params_editor_and_cross_session_regime();
 
   for (const auto& d : tui_temp_dirs_to_cleanup()) {
     std::error_code ec;
@@ -796,6 +863,6 @@ int main() {
     std::cerr << g_failures << " check(s) failed.\n";
     return 1;
   }
-  std::cout << "All 8 TUI test suite(s) passed.\n";
+  std::cout << "All 9 TUI test suite(s) passed.\n";
   return 0;
 }

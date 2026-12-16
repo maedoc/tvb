@@ -145,6 +145,9 @@ std::vector<std::string> expected_output_types_for_tool(const std::string& tool_
       tool_id == "dyn.continue_codim2") {
     return {"DynamicsRange"};
   }
+  if (tool_id == "model.configure") {
+    return {"DynamicalRegime", "DynamicsRange"};
+  }
   if (tool_id == "mosaic.configure" || tool_id == "mosaic.add_subnetwork" ||
       tool_id == "mosaic.add_projection" || tool_id == "mosaic.add_stimulus" ||
       tool_id == "mosaic.add_monitor") {
@@ -784,8 +787,10 @@ std::vector<std::string> SessionDAG::compatible_sources_for_port(
     }
   }
 
-  // 3. Matching DAO items (newest first)
-  if (dao_ && project_id_ > 0 && !is_json_spec_artifact_type(filter)) {
+  // 3. Matching DAO items (newest first — including saved cross-session DynamicalRegime presets!)
+  const bool allow_dao_sources =
+      !is_json_spec_artifact_type(filter) || filter == "DynamicsRange" || filter == "DynamicalRegime";
+  if (dao_ && project_id_ > 0 && allow_dao_sources) {
     const auto recs = dao_->list_datatypes(project_id_);
     for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
       if (!datatype_matches_filter(it->type, filter)) continue;
@@ -812,12 +817,25 @@ nlohmann::json SessionDAG::resolve_effective_params(const SessionCell& cell) con
   };
 
   for (const auto& [port, target] : cell.input_bindings) {
+    const std::string filt = find_filter(port);
     if (target.rfind("gid:", 0) == 0) {
-      eff[port] = target.substr(4);
+      const std::string gid = target.substr(4);
+      if (is_json_spec_artifact_type(filt) && dao_) {
+        if (auto txt = dao_->load_json_artifact(gid)) {
+          try {
+            eff[port] = nlohmann::json::parse(*txt);
+          } catch (...) {
+            eff[port] = gid;
+          }
+        } else {
+          eff[port] = gid;
+        }
+      } else {
+        eff[port] = gid;
+      }
     } else if (target.rfind("cell:", 0) == 0) {
       const SessionCell* src = find_cell(target.substr(5));
       if (src) {
-        const std::string filt = find_filter(port);
         if (is_json_spec_artifact_type(filt)) {
           if (auto spec_obj = extract_json_spec_from_cell(*src, filt)) {
             eff[port] = *spec_obj;
@@ -1222,9 +1240,19 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
       }
     }
     if (has_anchor_output("DynamicsRange")) {
-      if (tid == "param.space") boost = std::max(boost, 145);
-      else if (tid == "mosaic.add_subnetwork") boost = std::max(boost, 115);
-      else if (tid == "dyn.continue_codim2") boost = std::max(boost, 200);
+      const bool is_regime = (anchor && (anchor->tool_id == "model.configure" ||
+                                         anchor->tool_id == "dyn.phase_plane_2d"));
+      if (is_regime) {
+        if (tid == "mosaic.add_subnetwork") boost = std::max(boost, 155);
+        else if (tid == "dyn.phase_plane_2d") boost = std::max(boost, 145);
+        else if (tid == "dyn.continue_1d") boost = std::max(boost, 135);
+        else if (tid == "param.space") boost = std::max(boost, 120);
+      } else {
+        if (tid == "param.space") boost = std::max(boost, 145);
+        else if (tid == "mosaic.add_subnetwork") boost = std::max(boost, 125);
+        else if (tid == "dyn.continue_codim2") boost = std::max(boost, 200);
+        else if (tid == "model.configure") boost = std::max(boost, 118);
+      }
     }
     if (has_anchor_output("ParameterSpace")) {
       if (tid == "explore.run_sweep") boost = std::max(boost, 140);
@@ -1259,6 +1287,7 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
       if (t.id == "data.load_tvb_dataset") entry_boost = 250;
       else if (t.id == "data.import_file") entry_boost = 245;
       else if (t.id == "conn.synthetic") entry_boost = 240;
+      else if (t.id == "model.configure") entry_boost = 235;
       else if (t.id == "dyn.phase_plane_2d") entry_boost = 220;
       else if (t.id == "data.create_synthetic_kit") entry_boost = 185;
       else if (t.id == "data.generate_cohort") entry_boost = 150;
