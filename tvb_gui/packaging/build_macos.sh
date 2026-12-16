@@ -12,11 +12,15 @@ if [ -x "$ROOT/build-macos/tvb-studio" ]; then
   APP="$ROOT/build-macos/TVB Studio.app"
   mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
   cp "$ROOT/build-macos/tvb-studio" "$APP/Contents/MacOS/tvb-studio"
+  if [ -f "$ROOT/packaging/TVBStudio.icns" ]; then
+    cp "$ROOT/packaging/TVBStudio.icns" "$APP/Contents/Resources/TVBStudio.icns"
+  fi
   cat > "$APP/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleExecutable</key><string>tvb-studio</string>
+  <key>CFBundleIconFile</key><string>TVBStudio</string>
   <key>CFBundleIdentifier</key><string>org.thevirtualbrain.studio</string>
   <key>CFBundleName</key><string>TVB Studio</string>
   <key>CFBundlePackageType</key><string>APPL</string>
