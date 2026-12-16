@@ -27,6 +27,7 @@
 		1EDC4635EB1D4DF73C961507 /* UserNotifications.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F7BF3DA681CFF457218AB34F /* UserNotifications.framework */; };
 		794B1ADDFA88E70F2A75EA1B /* libz.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = A1A56A6E1E380894ED98D561 /* libz.tbd */; };
 		2248A274A9985D171E9CA41D /* libc++.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 817AFF016BF531EA1C844D18 /* libc++.tbd */; };
+		0459A49A50DEE0DDA4787E29 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 7E3C4DB60AB8BF1E6B1C8B94 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -260,6 +261,7 @@
 		112DB64EE5DD2663C7F9CA6C /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
@@ -303,6 +305,7 @@
 		1DD7FB0A527F4C0E67C68D57 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
