@@ -1978,6 +1978,313 @@ TVB_TEST(session_dag_and_parity_tools) {
   }
 }
 
+TVB_TEST(granular_from_scratch_pipeline) {
+  const fs::path tmp = fresh_temp_dir("granular_wb");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+  tvb_gui::app::JobManager jm;
+
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, &jm);
+
+  // 1. Verify exact registered tool count (32) and workflow count (7) + valid param specs
+  const auto all_tools = wb.list_tools();
+  const auto all_wfs = wb.list_workflows();
+  CHECK(all_tools.size() == 32u);
+  CHECK(all_wfs.size() == 7u);
+  for (const auto& t : all_tools) {
+    for (const auto& p : t.params) {
+      if (p.kind == tvb::workbench::ParamKind::Float ||
+          p.kind == tvb::workbench::ParamKind::Int) {
+        CHECK(p.has_range);
+        CHECK(p.max_val >= p.min_val);
+      } else if (p.kind == tvb::workbench::ParamKind::Enum) {
+        CHECK(!p.enum_choices.empty());
+      }
+    }
+  }
+
+  tvb::workbench::SessionDAG dag;
+  dag.bind(&wb, &dao, proj.id, nullptr);
+  dag.new_session("Granular Corticothalamic Study");
+
+  // 2. Empty session suggest_next promotes atomic entry bricks + showcase workflows
+  {
+    const auto entry = dag.suggest_next("", "");
+    CHECK(!entry.empty());
+    CHECK(entry[0].id == "conn.synthetic");
+    bool saw_ct_wf = false, saw_mpr_wf = false, saw_pp = false;
+    for (size_t i = 0; i < std::min<size_t>(6u, entry.size()); ++i) {
+      if (entry[i].id == "workflow.corticothalamic_sweep") saw_ct_wf = true;
+      if (entry[i].id == "workflow.mpr_bifurcation_map") saw_mpr_wf = true;
+      if (entry[i].id == "dyn.phase_plane_2d") saw_pp = true;
+    }
+    CHECK(saw_ct_wf && saw_mpr_wf && saw_pp);
+  }
+
+  // 3. Full from-scratch pipeline through SessionDAG:
+  //    conn.synthetic(12) -> conn.slice(0..8) -> surface.synthetic
+  //    -> mosaic.add_subnetwork(cortex 0:6, MPR) -> mosaic.add_subnetwork(thalamus 6:8, G2D)
+  //    -> mosaic.add_projection(0->1) -> mosaic.add_stimulus -> mosaic.add_monitor(TemporalAverage)
+  //    -> dyn.continue_1d (auto-wired to Mosaic, inherits MPR!)
+  //    -> param.space (auto-wired to Mosaic + dyn.continue_1d, LogNormal on axis1)
+  //    -> feature.pipeline
+  //    -> explore.run_sweep (auto-wired to Mosaic + ParameterSpace + FeaturePipeline)
+  //    -> sbi.sample_bank (auto-wired to same ParameterSpace + FeaturePipeline)
+  const std::string c_conn = dag.add_cell("conn.synthetic", {{"n_regions", 12}, {"density", 0.30}, {"speed", 4.0}});
+  CHECK(dag.find_cell(c_conn)->state == tvb::workbench::CellState::Clean);
+  CHECK(!dag.find_cell(c_conn)->scenes.empty() && dag.find_cell(c_conn)->scenes[0].has_heatmap);
+
+  const std::string c_slice = dag.add_cell("conn.slice", {{"start_idx", 0}, {"end_idx", 8}, {"zero_diagonal", true}});
+  CHECK(dag.find_cell(c_slice)->state == tvb::workbench::CellState::Clean);
+  CHECK(dag.find_cell(c_slice)->input_bindings.at("conn_gid") == "cell:" + c_conn);
+  CHECK(dag.find_cell(c_slice)->payload["n_regions"].get<int>() == 8);
+
+  const std::string c_surf = dag.add_cell("surface.synthetic", {{"lat_steps", 8}, {"lon_steps", 12}});
+  CHECK(dag.find_cell(c_surf)->state == tvb::workbench::CellState::Clean);
+  CHECK(dag.find_cell(c_surf)->output_types.size() == 2u);
+  CHECK(dag.find_cell(c_surf)->output_types[0] == "Surface");
+  CHECK(dag.find_cell(c_surf)->output_types[1] == "RegionMapping");
+
+  const std::string c_sub1 = dag.add_cell(
+      "mosaic.add_subnetwork",
+      {{"name", "cortex"}, {"model", "MontbrioPazoRoxin"},
+       {"node_start", 0}, {"node_end", 6}, {"dt", 0.5},
+       {"intra_a", 0.15}, {"noise_nsig", 0.001}, {"length_ms", 50.0}});
+  CHECK(dag.find_cell(c_sub1)->state == tvb::workbench::CellState::Clean);
+  CHECK(dag.find_cell(c_sub1)->input_bindings.at("conn_gid") == "cell:" + c_slice);
+  CHECK(dag.find_cell(c_sub1)->payload["mosaic_summary"]["n_subnets"].get<int>() == 1);
+
+  const std::string c_sub2 = dag.add_cell(
+      "mosaic.add_subnetwork",
+      {{"name", "thalamus"}, {"model", "Generic2dOscillator"},
+       {"node_start", 6}, {"node_end", 8}, {"dt", 0.5},
+       {"intra_a", 0.10}, {"noise_nsig", 0.001}, {"length_ms", 50.0}});
+  CHECK(dag.find_cell(c_sub2)->state == tvb::workbench::CellState::Clean);
+  CHECK(dag.find_cell(c_sub2)->input_bindings.at("mosaic_gid") == "cell:" + c_sub1);
+  CHECK(dag.find_cell(c_sub2)->payload["mosaic_summary"]["n_subnets"].get<int>() == 2);
+
+  const std::string c_proj = dag.add_cell(
+      "mosaic.add_projection",
+      {{"name", "c2t"}, {"src_subnet", 0}, {"tgt_subnet", 1}, {"coupling_a", 0.05}, {"scale", 1.0}});
+  CHECK(dag.find_cell(c_proj)->state == tvb::workbench::CellState::Clean);
+  CHECK(dag.find_cell(c_proj)->input_bindings.at("mosaic_gid") == "cell:" + c_sub2);
+  CHECK(dag.find_cell(c_proj)->payload["mosaic_summary"]["n_projections"].get<int>() == 1);
+
+  const std::string c_stim = dag.add_cell(
+      "mosaic.add_stimulus",
+      {{"subnet_idx", 0}, {"kind", "PulseTrain"}, {"amp", 0.2}, {"onset", 10.0},
+       {"duration", 10.0}, {"period", 50.0}, {"target_node", 0}});
+  CHECK(dag.find_cell(c_stim)->state == tvb::workbench::CellState::Clean);
+  CHECK(dag.find_cell(c_stim)->payload["mosaic_summary"]["subnets"][0]["stim_enabled"].get<bool>());
+
+  const std::string c_mon = dag.add_cell(
+      "mosaic.add_monitor",
+      {{"kind", "TemporalAverage"}, {"period", 5.0}, {"replace_existing", true}});
+  CHECK(dag.find_cell(c_mon)->state == tvb::workbench::CellState::Clean);
+  CHECK(dag.find_cell(c_mon)->payload["mosaic_summary"]["n_monitors"].get<int>() == 1);
+
+  // dyn.continue_1d auto-wired to Mosaic, inherits MontbrioPazoRoxin from subnet 0
+  const std::string c_dyn = dag.add_cell(
+      "dyn.continue_1d",
+      {{"subnet_idx", 0}, {"param_name", "eta"}, {"p_min", -10.0}, {"p_max", 2.0}, {"continue_lc", false}});
+  {
+    const auto* dyn_cell = dag.find_cell(c_dyn);
+    CHECK(dyn_cell && dyn_cell->state == tvb::workbench::CellState::Clean);
+    CHECK(dyn_cell->input_bindings.at("mosaic_gid") == "cell:" + c_mon);
+    CHECK(dyn_cell->payload["model"].get<std::string>() == "MontbrioPazoRoxin");
+    CHECK(dyn_cell->payload["inherited_from_mosaic"].get<bool>());
+    CHECK(dyn_cell->output_types.size() == 1u && dyn_cell->output_types[0] == "DynamicsRange");
+    CHECK(dyn_cell->payload.contains("dynamics_range"));
+    const auto& dr = dyn_cell->payload["dynamics_range"];
+    CHECK(dr["kind"].get<std::string>() == "range_1d");
+    CHECK(dr["param_name"].get<std::string>() == "eta");
+    CHECK(dr["bifurcation_points"].is_array() && dr["bifurcation_points"].size() >= 2u);
+    CHECK(dr["suggested_lo"].get<double>() >= -10.0 && dr["suggested_hi"].get<double>() <= 2.0);
+    CHECK(dr["suggested_hi"].get<double>() > dr["suggested_lo"].get<double>());
+  }
+
+  // param.space auto-wired to Mosaic + dyn.continue_1d, with LogNormal dist on axis1
+  const std::string c_ps = dag.add_cell(
+      "param.space",
+      {{"seed_from_dyn", true}, {"axis0_key", ""}, {"axis0_steps", 2},
+       {"axis1_key", "inter0.a"}, {"axis1_dist", "LogNormal"},
+       {"axis1_lo", 0.02}, {"axis1_hi", 0.30}, {"axis1_steps", 2}});
+  {
+    const auto* ps_cell = dag.find_cell(c_ps);
+    CHECK(ps_cell && ps_cell->state == tvb::workbench::CellState::Clean);
+    CHECK(ps_cell->input_bindings.at("mosaic_gid") == "cell:" + c_mon);
+    CHECK(ps_cell->input_bindings.at("dyn_range") == "cell:" + c_dyn);
+    CHECK(ps_cell->output_types.size() == 1u && ps_cell->output_types[0] == "ParameterSpace");
+    CHECK(ps_cell->payload.contains("available_params") && ps_cell->payload["available_params"].size() >= 10u);
+    const auto& ps = ps_cell->payload["parameter_space"];
+    CHECK(ps["seeded_from_dyn"].get<bool>());
+    CHECK(ps["axes"].size() == 2u);
+    CHECK(ps["axes"][0]["key"].get<std::string>() == "s0.param.eta");
+    CHECK(ps["axes"][1]["key"].get<std::string>() == "proj0.coupling.a");
+    CHECK(ps["axes"][1]["dist"].get<std::string>() == "LogNormal");
+    CHECK(ps["total_grid_points"].get<int>() == 4);
+    CHECK(!ps_cell->scenes.empty() && !ps_cell->scenes[0].markers.empty());
+  }
+
+  // feature.pipeline
+  const std::string c_fp = dag.add_cell(
+      "feature.pipeline",
+      {{"burn_in_ms", 10.0}, {"feat_mean", true}, {"feat_std", true},
+       {"feat_rms", true}, {"feat_avg_power", false}, {"display_metric", "rms"}});
+  {
+    const auto* fp_cell = dag.find_cell(c_fp);
+    CHECK(fp_cell && fp_cell->state == tvb::workbench::CellState::Clean);
+    CHECK(fp_cell->output_types.size() == 1u && fp_cell->output_types[0] == "FeaturePipeline");
+    CHECK(fp_cell->payload["feature_pipeline"]["display_metric"].get<std::string>() == "rms");
+    CHECK(fp_cell->payload["feature_pipeline"]["features"].size() == 3u);
+  }
+
+  // explore.run_sweep auto-wired to Mosaic + Connectivity + ParameterSpace + FeaturePipeline
+  const std::string c_sw = dag.add_cell("explore.run_sweep", {{"length_ms", 40.0}});
+  {
+    const auto* sw_cell = dag.find_cell(c_sw);
+    CHECK(sw_cell);
+    CHECK(sw_cell->input_bindings.at("mosaic_gid") == "cell:" + c_mon);
+    CHECK(sw_cell->input_bindings.at("conn_gid") == "cell:" + c_slice);
+    CHECK(sw_cell->input_bindings.at("param_space") == "cell:" + c_ps);
+    CHECK(sw_cell->input_bindings.at("feature_pipeline") == "cell:" + c_fp);
+    // compatible_sources_for_port includes JSON spec artifact cells!
+    const auto ps_srcs = dag.compatible_sources_for_port(c_sw, "param_space");
+    CHECK(std::find(ps_srcs.begin(), ps_srcs.end(), "cell:" + c_ps) != ps_srcs.end());
+    const auto fp_srcs = dag.compatible_sources_for_port(c_sw, "feature_pipeline");
+    CHECK(std::find(fp_srcs.begin(), fp_srcs.end(), "cell:" + c_fp) != fp_srcs.end());
+  }
+
+  // sbi.sample_bank auto-wired to same Mosaic + ParameterSpace (with LogNormal!) + FeaturePipeline
+  const std::string c_sbi = dag.add_cell("sbi.sample_bank", {{"n_sims", 20}, {"length_ms", 40.0}});
+  {
+    const auto* sbi_cell = dag.find_cell(c_sbi);
+    CHECK(sbi_cell);
+    CHECK(sbi_cell->input_bindings.at("mosaic_gid") == "cell:" + c_mon);
+    CHECK(sbi_cell->input_bindings.at("param_space") == "cell:" + c_ps);
+    CHECK(sbi_cell->input_bindings.at("feature_pipeline") == "cell:" + c_fp);
+  }
+
+  CHECK(dag.run_all_blocking());
+  {
+    const auto* sw_cell = dag.find_cell(c_sw);
+    if (!sw_cell->error.empty()) std::cerr << "  granular sweep err: " << sw_cell->error << "\n";
+    CHECK(sw_cell->state == tvb::workbench::CellState::Clean);
+    CHECK(!sw_cell->scenes.empty() && sw_cell->scenes[0].has_heatmap);
+    CHECK(sw_cell->payload["axis0"].get<std::string>() == "s0.param.eta");
+    CHECK(sw_cell->payload["axis1"].get<std::string>() == "proj0.coupling.a");
+    CHECK(sw_cell->payload["display_metric"].get<std::string>() == "rms");
+
+    const auto* sbi_cell = dag.find_cell(c_sbi);
+    if (!sbi_cell->error.empty()) std::cerr << "  granular sbi err: " << sbi_cell->error << "\n";
+    CHECK(sbi_cell->state == tvb::workbench::CellState::Clean);
+    CHECK(!sbi_cell->output_gids.empty());
+    CHECK(sbi_cell->payload["param_names"].size() == 2u);
+    CHECK(sbi_cell->payload["param_names"][0].get<std::string>() == "s0.param.eta");
+    CHECK(sbi_cell->payload["param_names"][1].get<std::string>() == "proj0.coupling.a");
+    CHECK(sbi_cell->payload["prior_dists"][1].get<std::string>() == "LogNormal");
+    CHECK(sbi_cell->payload["feature_names"].size() == 3u);
+    auto bank = dao.load_simulation_bank(sbi_cell->output_gids[0]);
+    CHECK(bank.has_value() && bank->n_valid > 0 && bank->param_dim == 2);
+    auto restored_prior = tvb_gui::app::deserialize_product_prior_json(bank->prior_spec_json, 2);
+    CHECK(restored_prior.has_value() && restored_prior->dims.size() == 2u);
+    CHECK(restored_prior->dims[0].kind == tvb::infer::PriorKind::BoxUniform);
+    CHECK(restored_prior->dims[1].kind == tvb::infer::PriorKind::LogNormal);
+  }
+
+  // 3B. Verify 1D ParameterSpace -> 1D curve sweep AND suggest_next boosts across artifact types
+  {
+    const auto s_conn = dag.suggest_next(c_slice, "");
+    CHECK(!s_conn.empty() && s_conn[0].id == "mosaic.add_subnetwork");
+    const auto s_dyn = dag.suggest_next(c_dyn, "");
+    CHECK(!s_dyn.empty() && s_dyn[0].id == "param.space");
+    const auto s_ps = dag.suggest_next(c_ps, "");
+    CHECK(!s_ps.empty() && s_ps[0].type_compatible);
+    bool ps_has_fp = false, ps_has_sw = false, ps_has_sbi = false;
+    for (size_t i = 0; i < std::min<size_t>(4u, s_ps.size()); ++i) {
+      if (s_ps[i].id == "feature.pipeline") ps_has_fp = true;
+      if (s_ps[i].id == "explore.run_sweep") ps_has_sw = true;
+      if (s_ps[i].id == "sbi.sample_bank") ps_has_sbi = true;
+    }
+    CHECK(ps_has_fp && ps_has_sw && ps_has_sbi);
+
+    // 1D sweep test via param.space with axis1_key="none"
+    auto ps1d = wb.invoke_tool("param.space",
+                               {{"mosaic_gid", dag.find_cell(c_mon)->output_gids[0]},
+                                {"axis0_key", "s0.intra.a"}, {"axis0_lo", 0.05}, {"axis0_hi", 0.25},
+                                {"axis0_steps", 3}, {"axis1_key", "none"}});
+    CHECK(ps1d.ok && ps1d.payload["parameter_space"]["axes"].size() == 1u);
+    auto sw1d = wb.invoke_tool("explore.run_sweep",
+                               {{"mosaic_gid", dag.find_cell(c_mon)->output_gids[0]},
+                                {"conn_gid", dag.find_cell(c_slice)->output_gids[0]},
+                                {"param_space", ps1d.payload["parameter_space"]},
+                                {"length_ms", 40.0}});
+    if (!sw1d.ok) std::cerr << "  1d sweep err: " << sw1d.error << "\n";
+    CHECK(sw1d.ok && !sw1d.scenes.empty() && !sw1d.scenes[0].has_heatmap &&
+          !sw1d.scenes[0].polylines.empty());
+  }
+
+  // 4. Reactivity through JSON spec artifacts: editing dyn.continue_1d cascades into param.space
+  //    (auto-reruns fast) and marks slow explore.run_sweep / sbi.sample_bank STALE!
+  {
+    dag.find_cell_mut(c_sw)->last_elapsed_ms = 2500.0;
+    dag.find_cell_mut(c_sbi)->last_elapsed_ms = 2500.0;
+    dag.set_cell_param(c_dyn, "p_min", -8.5);
+    CHECK(dag.find_cell(c_dyn)->state == tvb::workbench::CellState::Clean);
+    CHECK(dag.find_cell(c_ps)->state == tvb::workbench::CellState::Clean);
+    CHECK(dag.find_cell(c_sw)->state == tvb::workbench::CellState::Stale);
+    CHECK(dag.find_cell(c_sbi)->state == tvb::workbench::CellState::Stale);
+  }
+
+  // 5. Persistence round-trip preserves ParameterSpace, FeaturePipeline, and DynamicsRange bindings
+  {
+    std::string serr;
+    CHECK(dag.save_to_dao(&serr));
+    tvb::workbench::SessionDAG restored;
+    restored.bind(&wb, &dao, proj.id, nullptr);
+    CHECK(restored.load_from_dao(dag.session_id(), &serr));
+    const auto* r_ps = restored.find_cell(c_ps);
+    const auto* r_sw = restored.find_cell(c_sw);
+    CHECK(r_ps && r_ps->input_bindings.at("dyn_range") == "cell:" + c_dyn);
+    CHECK(r_ps->payload.contains("parameter_space"));
+    CHECK(r_sw && r_sw->input_bindings.at("param_space") == "cell:" + c_ps);
+    CHECK(r_sw && r_sw->input_bindings.at("feature_pipeline") == "cell:" + c_fp);
+    // Re-running stale sweep after reload resolves ParameterSpace & FeaturePipeline cleanly
+    CHECK(restored.run_cell(c_sw, /*cascade_downstream=*/false, /*force_sync=*/true));
+    CHECK(restored.find_cell(c_sw)->state == tvb::workbench::CellState::Clean);
+  }
+
+  // 6. Showcase granular workflow `workflow.corticothalamic_sweep` runs cleanly end-to-end
+  {
+    auto p_wf = dao.create_project("Corticothalamic_WF_Test");
+    CHECK(p_wf.has_value());
+    wb.bind_project(&dao, p_wf->id, &jm);
+
+    auto wr = wb.run_workflow("workflow.corticothalamic_sweep",
+                              {{"5", {{"axis0_steps", 2}, {"axis1_steps", 2}}},
+                               {"7", {{"length_ms", 40.0}}}});
+    if (!wr.ok) std::cerr << "  corticothalamic_sweep err: " << wr.error << "\n";
+    CHECK(wr.ok);
+    CHECK(wr.step_results.size() == 8u);
+    CHECK(!wr.step_results.back().scenes.empty() && wr.step_results.back().scenes[0].has_heatmap);
+
+    // Also test via SessionDAG::add_workflow
+    tvb::workbench::SessionDAG wf_dag;
+    wf_dag.bind(&wb, &dao, p_wf->id, nullptr);
+    wf_dag.new_session("WF DAG");
+    const auto ids = wf_dag.add_workflow("workflow.corticothalamic_sweep", "", /*auto_run=*/false);
+    CHECK(ids.size() == 8u);
+    wf_dag.set_cell_param(ids[5], "axis0_steps", 2);
+    wf_dag.set_cell_param(ids[5], "axis1_steps", 2);
+    wf_dag.set_cell_param(ids[7], "length_ms", 40.0);
+    CHECK(wf_dag.run_all_blocking());
+    CHECK(wf_dag.find_cell(ids[7])->state == tvb::workbench::CellState::Clean);
+    CHECK(!wf_dag.find_cell(ids[7])->scenes.empty() && wf_dag.find_cell(ids[7])->scenes[0].has_heatmap);
+  }
+}
+
 }  // namespace
 
 int main() {

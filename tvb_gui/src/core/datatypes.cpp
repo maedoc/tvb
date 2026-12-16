@@ -1497,7 +1497,7 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
                                   double ca, double cb, double cscale) {
     const auto* src_info = reg.find_by_name(subnets[static_cast<size_t>(src_sub)].model_name);
     const auto* tgt_info = reg.find_by_name(subnets[static_cast<size_t>(tgt_sub)].model_name);
-    if (!src_info || !tgt_info || tgt_info->n_lc_channels <= 0) return;
+    if (!src_info || !tgt_info || tgt_info->n_cvar <= 0) return;
 
     const auto& src_nodes = subnets[static_cast<size_t>(src_sub)].node_indices;
     const auto& tgt_nodes = subnets[static_cast<size_t>(tgt_sub)].node_indices;
@@ -1520,7 +1520,7 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
       const int fallback_cv = (cat && !cat->cvar_indices.empty()) ? cat->cvar_indices[0] : 0;
       src_cvars = {src_cvar >= 0 && src_cvar < src_info->n_svar ? src_cvar : fallback_cv};
     }
-    const int clamped_tgt_cvar = std::clamp(tgt_cvar, 0, tgt_info->n_lc_channels - 1);
+    const int clamped_tgt_cvar = std::clamp(tgt_cvar, 0, tgt_info->n_cvar - 1);
     p.channels = {tvb::ir::ChannelSpec{src_cvars, clamped_tgt_cvar, static_cast<float>(cscale), 0}};
 
     p.indptr.resize(tgt_nodes.size() + 1, 0);

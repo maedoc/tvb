@@ -128,11 +128,27 @@ std::vector<std::string> expected_output_types_for_tool(const std::string& tool_
   if (tool_id == "data.download_starter_pack") {
     return {"Connectivity", "Surface", "RegionMapping", "SensorsEEG", "ProjectionSurfaceEEG"};
   }
-  if (tool_id == "data.lesion_connectivity") {
+  if (tool_id == "data.lesion_connectivity" || tool_id == "conn.synthetic" ||
+      tool_id == "conn.slice") {
     return {"Connectivity"};
   }
-  if (tool_id == "mosaic.configure") {
+  if (tool_id == "surface.synthetic") {
+    return {"Surface", "RegionMapping"};
+  }
+  if (tool_id == "dyn.phase_plane_2d" || tool_id == "dyn.continue_1d" ||
+      tool_id == "dyn.continue_codim2") {
+    return {"DynamicsRange"};
+  }
+  if (tool_id == "mosaic.configure" || tool_id == "mosaic.add_subnetwork" ||
+      tool_id == "mosaic.add_projection" || tool_id == "mosaic.add_stimulus" ||
+      tool_id == "mosaic.add_monitor") {
     return {"MosaicNetwork"};
+  }
+  if (tool_id == "param.space") {
+    return {"ParameterSpace"};
+  }
+  if (tool_id == "feature.pipeline") {
+    return {"FeaturePipeline"};
   }
   if (tool_id == "sim.run_mosaic") {
     return {"TimeSeriesRegion"};
@@ -166,12 +182,40 @@ std::vector<std::string> effective_cell_output_types(const SessionCell& cell) {
   return expected_output_types_for_tool(cell.tool_id);
 }
 
+bool cell_has_json_spec_output(const SessionCell& cell, const std::string& filter = "") {
+  if (!cell.payload.is_object()) return false;
+  if (!filter.empty()) {
+    const std::string key = json_spec_payload_key(filter);
+    return !key.empty() && cell.payload.contains(key) && cell.payload[key].is_object();
+  }
+  return (cell.payload.contains("parameter_space") && cell.payload["parameter_space"].is_object()) ||
+         (cell.payload.contains("feature_pipeline") && cell.payload["feature_pipeline"].is_object()) ||
+         (cell.payload.contains("dynamics_range") && cell.payload["dynamics_range"].is_object());
+}
+
+bool cell_has_any_output(const SessionCell& cell) {
+  return !cell.output_gids.empty() || cell_has_json_spec_output(cell);
+}
+
 bool cell_outputs_match_filter(const SessionCell& cell, const std::string& filter) {
   const auto tys = effective_cell_output_types(cell);
   for (const auto& ty : tys) {
     if (datatype_matches_filter(ty, filter)) return true;
   }
+  if (is_json_spec_artifact_type(filter) && cell_has_json_spec_output(cell, filter)) {
+    return true;
+  }
   return false;
+}
+
+std::optional<nlohmann::json> extract_json_spec_from_cell(const SessionCell& cell,
+                                                          const std::string& filter) {
+  if (!is_json_spec_artifact_type(filter) || !cell.payload.is_object()) return std::nullopt;
+  const std::string key = json_spec_payload_key(filter);
+  if (!key.empty() && cell.payload.contains(key) && cell.payload[key].is_object()) {
+    return cell.payload[key];
+  }
+  return std::nullopt;
 }
 
 std::string extract_matching_gid_from_cell(const SessionCell& cell, const std::string& filter) {
@@ -409,7 +453,14 @@ void SessionDAG::auto_wire_cell(SessionCell& cell,
         if (!g.empty()) seen_gids.insert(g);
       }
     }
-    if (dao_ && project_id_ > 0) {
+    // For optional mosaic_gid on dyn.* tools and mosaic.add_subnetwork, only auto-wire
+    // from preceding cells in the current branch so starting fresh doesn't accidentally
+    // inherit an unrelated historical MosaicNetwork from SQLite DAO.
+    const bool allow_dao_fallback =
+        !is_json_spec_artifact_type(filter) &&
+        !(filter == "MosaicNetwork" &&
+          (cell.tool_id.rfind("dyn.", 0) == 0 || cell.tool_id == "mosaic.add_subnetwork"));
+    if (dao_ && project_id_ > 0 && allow_dao_fallback) {
       const auto recs = dao_->list_datatypes(project_id_);
       for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
         if (!datatype_matches_filter(it->type, filter)) continue;
@@ -450,7 +501,7 @@ bool SessionDAG::upstream_bindings_ready(const SessionCell& cell) const {
           src->state == CellState::Running || src->state == CellState::Error) {
         return false;
       }
-      if (!src->has_run_once && src->output_gids.empty()) {
+      if (!src->has_run_once && !cell_has_any_output(*src)) {
         return false;
       }
     }
@@ -718,7 +769,7 @@ std::vector<std::string> SessionDAG::compatible_sources_for_port(
   // 2. Cells on other branches that have already produced matching outputs
   for (auto it = cells_.rbegin(); it != cells_.rend(); ++it) {
     if (it->id == cell_id) continue;
-    if (it->output_gids.empty()) continue;
+    if (!cell_has_any_output(*it)) continue;
     if (cell_outputs_match_filter(*it, filter)) {
       const std::string tgt = "cell:" + it->id;
       if (seen_targets.insert(tgt).second) out.push_back(tgt);
@@ -728,7 +779,7 @@ std::vector<std::string> SessionDAG::compatible_sources_for_port(
   }
 
   // 3. Matching DAO items (newest first)
-  if (dao_ && project_id_ > 0) {
+  if (dao_ && project_id_ > 0 && !is_json_spec_artifact_type(filter)) {
     const auto recs = dao_->list_datatypes(project_id_);
     for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
       if (!datatype_matches_filter(it->type, filter)) continue;
@@ -760,9 +811,16 @@ nlohmann::json SessionDAG::resolve_effective_params(const SessionCell& cell) con
     } else if (target.rfind("cell:", 0) == 0) {
       const SessionCell* src = find_cell(target.substr(5));
       if (src) {
-        const std::string g = extract_matching_gid_from_cell(*src, find_filter(port));
-        if (!g.empty()) {
-          eff[port] = g;
+        const std::string filt = find_filter(port);
+        if (is_json_spec_artifact_type(filt)) {
+          if (auto spec_obj = extract_json_spec_from_cell(*src, filt)) {
+            eff[port] = *spec_obj;
+          }
+        } else {
+          const std::string g = extract_matching_gid_from_cell(*src, filt);
+          if (!g.empty()) {
+            eff[port] = g;
+          }
         }
       }
     }
@@ -1110,6 +1168,47 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
     return false;
   };
 
+  auto has_anchor_output = [&](const std::string& filter) -> bool {
+    for (const auto& oty : anchor_outputs) {
+      if (datatype_matches_filter(oty, filter)) return true;
+    }
+    return false;
+  };
+
+  auto compute_next_step_boost = [&](const std::string& tid) -> int {
+    if (anchor_outputs.empty()) return 0;
+    int boost = 0;
+    if (has_anchor_output("Connectivity") && !has_anchor_output("MosaicNetwork")) {
+      if (tid == "mosaic.add_subnetwork") boost = std::max(boost, 140);
+      else if (tid == "conn.slice") boost = std::max(boost, 120);
+      else if (tid == "data.lesion_connectivity") boost = std::max(boost, 105);
+      else if (tid == "surface.synthetic") boost = std::max(boost, 95);
+    }
+    if (has_anchor_output("MosaicNetwork")) {
+      if (tid == "mosaic.add_subnetwork") boost = std::max(boost, 115);
+      else if (tid == "mosaic.add_projection") boost = std::max(boost, 110);
+      else if (tid == "mosaic.add_monitor") boost = std::max(boost, 95);
+      else if (tid == "param.space") boost = std::max(boost, 125);
+      else if (tid == "dyn.continue_1d") boost = std::max(boost, 105);
+      else if (tid == "sim.run_mosaic") boost = std::max(boost, 130);
+    }
+    if (has_anchor_output("DynamicsRange")) {
+      if (tid == "param.space") boost = std::max(boost, 145);
+      else if (tid == "mosaic.add_subnetwork") boost = std::max(boost, 115);
+      else if (tid == "dyn.continue_codim2") boost = std::max(boost, 200);
+    }
+    if (has_anchor_output("ParameterSpace")) {
+      if (tid == "explore.run_sweep") boost = std::max(boost, 140);
+      else if (tid == "sbi.sample_bank") boost = std::max(boost, 130);
+      else if (tid == "feature.pipeline") boost = std::max(boost, 340);
+    }
+    if (has_anchor_output("FeaturePipeline")) {
+      if (tid == "explore.run_sweep") boost = std::max(boost, 140);
+      else if (tid == "sbi.sample_bank") boost = std::max(boost, 130);
+    }
+    return boost;
+  };
+
   // 1. Score all tools
   for (const auto& t : wb_->list_tools()) {
     const int s_id = fuzzy_match_score(fuzzy_query, t.id);
@@ -1128,13 +1227,15 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
     item.type_compatible = check_tool_compat(t, item.matched_input_hint);
     int entry_boost = 0;
     if (anchor_outputs.empty() && fuzzy_query.empty()) {
-      if (t.id == "data.create_synthetic_kit") entry_boost = 220;
-      else if (t.id == "dyn.phase_plane_2d") entry_boost = 200;
-      else if (t.id == "data.import_file") entry_boost = 160;
+      if (t.id == "conn.synthetic") entry_boost = 240;
+      else if (t.id == "dyn.phase_plane_2d") entry_boost = 220;
+      else if (t.id == "data.import_file") entry_boost = 200;
+      else if (t.id == "data.create_synthetic_kit") entry_boost = 185;
       else if (t.id == "data.generate_cohort") entry_boost = 150;
-      else if (t.category == "data" || t.category == "dynamics") entry_boost = 100;
+      else if (t.category == "anatomy" || t.category == "data" || t.category == "dynamics") entry_boost = 100;
     }
-    item.match_score = score + (item.type_compatible ? 250 : 0) + entry_boost;
+    const int next_boost = compute_next_step_boost(t.id);
+    item.match_score = score + (item.type_compatible ? 250 : 0) + entry_boost + next_boost;
     out.push_back(std::move(item));
   }
 
@@ -1160,7 +1261,8 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
     }
     int wf_entry_boost = 0;
     if (anchor_outputs.empty() && fuzzy_query.empty()) {
-      if (w.id == "workflow.mpr_bifurcation_map") wf_entry_boost = 210;
+      if (w.id == "workflow.corticothalamic_sweep") wf_entry_boost = 230;
+      else if (w.id == "workflow.mpr_bifurcation_map") wf_entry_boost = 215;
       else if (w.id == "workflow.hopf_portrait_and_lc") wf_entry_boost = 180;
       else wf_entry_boost = 90;
     }

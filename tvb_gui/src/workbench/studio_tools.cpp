@@ -287,6 +287,139 @@ bool make_matrix_analysis_scene(const std::string& kind,
   return false;
 }
 
+nlohmann::json serialize_available_params(const tvb_gui::MosaicConfigData& mos) {
+  nlohmann::json arr = nlohmann::json::array();
+  for (const auto& st : mos.available_sweep_params()) {
+    arr.push_back({
+        {"key", st.key},
+        {"description", st.description},
+        {"default_val", st.default_val},
+        {"lo", st.domain.lo},
+        {"hi", st.domain.hi},
+    });
+  }
+  return arr;
+}
+
+nlohmann::json serialize_mosaic_summary(const tvb_gui::MosaicConfigData& mos) {
+  nlohmann::json subs = nlohmann::json::array();
+  for (size_t i = 0; i < mos.subnets.size(); ++i) {
+    const auto& sn = mos.subnets[i];
+    subs.push_back({
+        {"idx", i},
+        {"name", sn.name},
+        {"model", sn.model_name},
+        {"n_nodes", sn.node_indices.size()},
+        {"dt", sn.dt},
+        {"intra_a", sn.intra_a},
+        {"noise_nsig", sn.noise_nsig},
+        {"stim_enabled", sn.stim_enabled},
+    });
+  }
+  nlohmann::json projs = nlohmann::json::array();
+  for (size_t i = 0; i < mos.inter_projections.size(); ++i) {
+    const auto& ip = mos.inter_projections[i];
+    projs.push_back({
+        {"idx", i},
+        {"name", ip.name},
+        {"src_subnet", ip.src_subnet},
+        {"tgt_subnet", ip.tgt_subnet},
+        {"coupling_a", ip.coupling_a},
+        {"scale", ip.scale},
+    });
+  }
+  nlohmann::json mons = nlohmann::json::array();
+  for (size_t i = 0; i < mos.monitors.size(); ++i) {
+    const auto& m = mos.monitors[i];
+    mons.push_back({
+        {"idx", i},
+        {"kind", static_cast<int>(m.kind)},
+        {"period", m.period},
+        {"is_local", m.is_local},
+        {"subnet_idx", m.subnet_idx},
+    });
+  }
+  return {
+      {"title", mos.title},
+      {"connectivity_gid", mos.connectivity_gid.is_null() ? "" : mos.connectivity_gid.str()},
+      {"simulation_length_ms", mos.simulation_length_ms},
+      {"conduction_speed", mos.conduction_speed},
+      {"n_subnets", mos.subnets.size()},
+      {"n_projections", mos.inter_projections.size()},
+      {"n_monitors", mos.monitors.size()},
+      {"subnets", std::move(subs)},
+      {"inter_projections", std::move(projs)},
+      {"monitors", std::move(mons)},
+  };
+}
+
+std::string normalize_param_key_alias(const std::string& raw) {
+  if (raw.empty()) return raw;
+  // s<k>.p.<name> -> s<k>.param.<name>
+  const size_t ppos = raw.find(".p.");
+  if (raw[0] == 's' && ppos != std::string::npos) {
+    return raw.substr(0, ppos) + ".param." + raw.substr(ppos + 3);
+  }
+  // inter<e>.a -> proj<e>.coupling.a ; inter<e>.scale -> proj<e>.coupling.scale
+  if (raw.rfind("inter", 0) == 0) {
+    const size_t dot = raw.find('.');
+    if (dot != std::string::npos) {
+      const std::string idx = raw.substr(5, dot - 5);
+      const std::string tail = raw.substr(dot + 1);
+      if (tail == "a" || tail == "coupling.a") return "proj" + idx + ".coupling.a";
+      if (tail == "scale" || tail == "coupling.scale") return "proj" + idx + ".coupling.scale";
+    }
+  }
+  // proj<e>.a -> proj<e>.coupling.a ; proj<e>.scale -> proj<e>.coupling.scale
+  if (raw.rfind("proj", 0) == 0) {
+    const size_t dot = raw.find('.');
+    if (dot != std::string::npos) {
+      const std::string idx = raw.substr(4, dot - 4);
+      const std::string tail = raw.substr(dot + 1);
+      if (tail == "a") return "proj" + idx + ".coupling.a";
+      if (tail == "scale") return "proj" + idx + ".coupling.scale";
+    }
+  }
+  // model.<name> -> s0.param.<name>
+  if (raw.rfind("model.", 0) == 0) {
+    return "s0.param." + raw.substr(6);
+  }
+  return raw;
+}
+
+const tvb_gui::SweepTargetInfo* find_sweep_target_by_key(
+    const std::vector<tvb_gui::SweepTargetInfo>& avail,
+    const std::string& raw_key) {
+  if (raw_key.empty()) return nullptr;
+  // 1. Exact key match
+  for (const auto& st : avail) {
+    if (st.key == raw_key) return &st;
+  }
+  // 2. Normalized alias match (s0.p.eta -> s0.param.eta, inter0.a -> proj0.coupling.a)
+  const std::string norm = normalize_param_key_alias(raw_key);
+  if (norm != raw_key) {
+    for (const auto& st : avail) {
+      if (st.key == norm) return &st;
+    }
+  }
+  // 3. Bare parameter name suffix match (e.g. "eta" -> "s0.param.eta")
+  const std::string param_suffix = ".param." + raw_key;
+  for (const auto& st : avail) {
+    if (st.key.size() >= param_suffix.size() &&
+        st.key.compare(st.key.size() - param_suffix.size(), param_suffix.size(), param_suffix) == 0) {
+      return &st;
+    }
+  }
+  const std::string dot_suffix = "." + raw_key;
+  for (const auto& st : avail) {
+    if (st.key.size() >= dot_suffix.size() &&
+        st.key.compare(st.key.size() - dot_suffix.size(), dot_suffix.size(), dot_suffix) == 0) {
+      return &st;
+    }
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 // ===========================================================================
@@ -638,6 +771,1118 @@ ToolResult run_data_download_starter_pack(const WorkbenchContext& ctx, const nlo
 }
 
 // ===========================================================================
+// 1B. GRANULAR ANATOMY TOOLS (Layer 1)
+// ===========================================================================
+
+ToolSpec spec_conn_synthetic() {
+  ToolSpec s;
+  s.id = "conn.synthetic";
+  s.title = "Synthetic Connectivity";
+  s.category = "anatomy";
+  s.description =
+      "Create a synthetic whole-brain Connectivity matrix with configurable region count, "
+      "connection density/scale, and conduction speed.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"n_regions", "Regions", ParamKind::Int, "Number of brain regions", 16, 2, 128, true, {}, ""},
+      {"density", "Density / Weight Scale", ParamKind::Float, "Synthetic connection weight scale", 0.30, 0.05, 1.0, true, {}, ""},
+      {"speed", "Conduction Speed (mm/ms)", ParamKind::Float, "Axonal conduction velocity", 4.0, 1.0, 20.0, true, {}, ""},
+      {"title", "Title (optional)", ParamKind::String, "Custom Connectivity title", "", 0, 0, false, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_conn_synthetic(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "conn.synthetic";
+  try {
+    require_dao(ctx, "conn.synthetic");
+    const int n_reg = std::clamp(req.value("n_regions", 16), 2, 128);
+    const double density = std::clamp(req.value("density", 0.30), 0.05, 1.0);
+    const double speed = std::clamp(req.value("speed", 4.0), 1.0, 20.0);
+    const std::string custom_title = req.value("title", std::string());
+
+    auto conn = tvb_gui::ConnectivityData::make_synthetic_test(n_reg, density);
+    conn.speed = speed;
+    if (!custom_title.empty()) conn.title = custom_title;
+    conn.configure();
+
+    const int64_t op = ctx.dao->register_operation(ctx.project_id, "SyntheticConnectivity", "4-FINISHED");
+    std::string err;
+    if (!ctx.dao->store_connectivity(ctx.project_id, conn, op, {}, &err)) {
+      throw std::runtime_error("Failed storing synthetic connectivity: " + err);
+    }
+
+    res.ok = true;
+    res.created_gids = {conn.gid.str()};
+    res.created_types = {"Connectivity"};
+    res.summary = "Created " + std::to_string(n_reg) + "-region Connectivity '" + conn.title + "'";
+    res.payload = {
+        {"conn_gid", conn.gid.str()},
+        {"n_regions", n_reg},
+        {"density", density},
+        {"speed", speed},
+        {"title", conn.title},
+    };
+    res.scenes.push_back(make_heatmap_scene(
+        "conn_weights", conn.title + " (" + std::to_string(n_reg) + "x" + std::to_string(n_reg) + ")",
+        "Source", "Target", n_reg, n_reg, conn.weights, false));
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+ToolSpec spec_conn_slice() {
+  ToolSpec s;
+  s.id = "conn.slice";
+  s.title = "Slice Connectivity Subnetwork";
+  s.category = "anatomy";
+  s.description =
+      "Extract a contiguous region submatrix [start_idx, end_idx) from a Connectivity, "
+      "optionally zeroing the diagonal and normalizing weights.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"conn_gid", "Connectivity", ParamKind::DatatypeRef, "Source Connectivity (empty = latest)", "", 0, 0, false, {}, "Connectivity"},
+      {"start_idx", "Start Region", ParamKind::Int, "Inclusive start region index", 0, 0, 256, true, {}, ""},
+      {"end_idx", "End Region", ParamKind::Int, "Exclusive end region index", 8, 1, 256, true, {}, ""},
+      {"zero_diagonal", "Zero Diagonal", ParamKind::Bool, "Set self-connection diagonal weights to zero", true, 0, 1, false, {}, ""},
+      {"normalize", "Normalize Mode", ParamKind::Enum, "Weight normalization mode", "none", 0, 0, false, {"none", "tract", "region"}, ""},
+      {"title", "Title (optional)", ParamKind::String, "Custom sliced Connectivity title", "", 0, 0, false, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_conn_slice(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "conn.slice";
+  try {
+    require_dao(ctx, "conn.slice");
+    const std::string src_gid = resolve_gid_or_latest(
+        *ctx.dao, ctx.project_id, req.value("conn_gid", std::string()), "Connectivity");
+    auto src_opt = ctx.dao->load_connectivity(src_gid);
+    if (!src_opt) throw std::runtime_error("Could not load Connectivity " + src_gid);
+    const auto& src = *src_opt;
+    const int N = static_cast<int>(src.number_of_regions);
+    if (N < 2) throw std::runtime_error("Source Connectivity has fewer than 2 regions");
+
+    const int s_idx = std::clamp(req.value("start_idx", 0), 0, N - 1);
+    const int e_idx = std::clamp(req.value("end_idx", 8), s_idx + 1, N);
+    const int M = e_idx - s_idx;
+    const bool zero_diag = req.value("zero_diagonal", true);
+    const std::string norm = req.value("normalize", std::string("none"));
+    const std::string custom_title = req.value("title", std::string());
+
+    tvb_gui::ConnectivityData out;
+    out.number_of_regions = M;
+    out.speed = src.speed;
+    out.undirected = src.undirected;
+    out.parent_connectivity = src_gid;
+    out.weights.assign(static_cast<size_t>(M * M), 0.0);
+    out.tract_lengths.assign(static_cast<size_t>(M * M), 0.0);
+    out.centres.assign(static_cast<size_t>(M * 3), 0.0);
+    out.orientations.assign(static_cast<size_t>(M * 3), 0.0);
+    out.areas.assign(static_cast<size_t>(M), 120.0);
+    out.cortical.assign(static_cast<size_t>(M), 1);
+    out.hemispheres.assign(static_cast<size_t>(M), 0);
+    out.region_labels.resize(static_cast<size_t>(M));
+
+    for (int i = 0; i < M; ++i) {
+      const int gi = s_idx + i;
+      if (static_cast<size_t>(gi * 3 + 2) < src.centres.size()) {
+        out.centres[static_cast<size_t>(i * 3 + 0)] = src.centres[static_cast<size_t>(gi * 3 + 0)];
+        out.centres[static_cast<size_t>(i * 3 + 1)] = src.centres[static_cast<size_t>(gi * 3 + 1)];
+        out.centres[static_cast<size_t>(i * 3 + 2)] = src.centres[static_cast<size_t>(gi * 3 + 2)];
+      }
+      if (static_cast<size_t>(gi * 3 + 2) < src.orientations.size()) {
+        out.orientations[static_cast<size_t>(i * 3 + 0)] = src.orientations[static_cast<size_t>(gi * 3 + 0)];
+        out.orientations[static_cast<size_t>(i * 3 + 1)] = src.orientations[static_cast<size_t>(gi * 3 + 1)];
+        out.orientations[static_cast<size_t>(i * 3 + 2)] = src.orientations[static_cast<size_t>(gi * 3 + 2)];
+      }
+      if (static_cast<size_t>(gi) < src.areas.size()) out.areas[static_cast<size_t>(i)] = src.areas[static_cast<size_t>(gi)];
+      if (static_cast<size_t>(gi) < src.cortical.size()) out.cortical[static_cast<size_t>(i)] = src.cortical[static_cast<size_t>(gi)];
+      if (static_cast<size_t>(gi) < src.hemispheres.size()) out.hemispheres[static_cast<size_t>(i)] = src.hemispheres[static_cast<size_t>(gi)];
+      out.region_labels[static_cast<size_t>(i)] =
+          (static_cast<size_t>(gi) < src.region_labels.size())
+              ? src.region_labels[static_cast<size_t>(gi)]
+              : ("R" + std::to_string(gi));
+
+      for (int j = 0; j < M; ++j) {
+        const int gj = s_idx + j;
+        const size_t src_pos = static_cast<size_t>(gi) * static_cast<size_t>(N) + static_cast<size_t>(gj);
+        const size_t dst_pos = static_cast<size_t>(i) * static_cast<size_t>(M) + static_cast<size_t>(j);
+        if (src_pos < src.weights.size()) out.weights[dst_pos] = src.weights[src_pos];
+        if (src_pos < src.tract_lengths.size()) out.tract_lengths[dst_pos] = src.tract_lengths[src_pos];
+      }
+    }
+
+    if (zero_diag) {
+      for (int i = 0; i < M; ++i) {
+        out.weights[static_cast<size_t>(i) * static_cast<size_t>(M) + static_cast<size_t>(i)] = 0.0;
+      }
+    }
+    if (norm == "tract") {
+      double max_w = 0.0;
+      for (double w : out.weights) max_w = std::max(max_w, std::fabs(w));
+      if (max_w > 1e-12) for (double& w : out.weights) w /= max_w;
+    } else if (norm == "region") {
+      for (int r = 0; r < M; ++r) {
+        double rs = 0.0;
+        for (int c = 0; c < M; ++c) rs += std::fabs(out.weights[static_cast<size_t>(r * M + c)]);
+        if (rs > 1e-12) {
+          for (int c = 0; c < M; ++c) out.weights[static_cast<size_t>(r * M + c)] /= rs;
+        }
+      }
+    }
+
+    out.title = custom_title.empty()
+                    ? (src.title + "_slice_" + std::to_string(s_idx) + "_" + std::to_string(e_idx))
+                    : custom_title;
+    out.configure();
+
+    const int64_t op = ctx.dao->register_operation(ctx.project_id, "SliceConnectivity", "4-FINISHED", {src_gid});
+    std::string err;
+    if (!ctx.dao->store_connectivity(ctx.project_id, out, op, {src_gid}, &err)) {
+      throw std::runtime_error("Failed storing sliced connectivity: " + err);
+    }
+
+    res.ok = true;
+    res.created_gids = {out.gid.str()};
+    res.created_types = {"Connectivity"};
+    res.summary = "Sliced Connectivity [" + std::to_string(s_idx) + ".." + std::to_string(e_idx) +
+                  ") (" + std::to_string(M) + " regions)";
+    res.payload = {
+        {"conn_gid", out.gid.str()},
+        {"parent_gid", src_gid},
+        {"start_idx", s_idx},
+        {"end_idx", e_idx},
+        {"n_regions", M},
+        {"title", out.title},
+    };
+    res.scenes.push_back(make_heatmap_scene(
+        "conn_slice_weights", out.title + " (" + std::to_string(M) + "x" + std::to_string(M) + ")",
+        "Source", "Target", M, M, out.weights, false));
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+ToolSpec spec_surface_synthetic() {
+  ToolSpec s;
+  s.id = "surface.synthetic";
+  s.title = "Synthetic Cortical Surface";
+  s.category = "anatomy";
+  s.description =
+      "Create a synthetic spherical cortical Surface mesh and, if a Connectivity is available, "
+      "a matching RegionMapping.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"conn_gid", "Connectivity (optional)", ParamKind::DatatypeRef, "Optional Connectivity for RegionMapping", "", 0, 0, false, {}, "Connectivity"},
+      {"lat_steps", "Latitude Steps", ParamKind::Int, "Sphere latitude subdivisions", 10, 6, 24, true, {}, ""},
+      {"lon_steps", "Longitude Steps", ParamKind::Int, "Sphere longitude subdivisions", 16, 8, 32, true, {}, ""},
+      {"radius_mm", "Radius (mm)", ParamKind::Float, "Sphere radius in millimeters", 65.0, 30.0, 120.0, true, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_surface_synthetic(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "surface.synthetic";
+  try {
+    require_dao(ctx, "surface.synthetic");
+    const int lat = std::clamp(req.value("lat_steps", 10), 6, 24);
+    const int lon = std::clamp(req.value("lon_steps", 16), 8, 32);
+    const double rad = std::clamp(req.value("radius_mm", 65.0), 30.0, 120.0);
+
+    auto surf = tvb_gui::SurfaceData::make_synthetic_sphere(lat, lon, rad);
+    const int64_t op = ctx.dao->register_operation(ctx.project_id, "SyntheticSurface", "4-FINISHED");
+    std::string err;
+    if (!ctx.dao->store_surface(ctx.project_id, surf, op, {}, &err)) {
+      throw std::runtime_error("Failed storing synthetic surface: " + err);
+    }
+
+    res.created_gids.push_back(surf.gid.str());
+    res.created_types.push_back("Surface");
+
+    std::string cgid = resolve_gid_optional(
+        *ctx.dao, ctx.project_id, req.value("conn_gid", std::string()), "Connectivity");
+    std::string rm_gid;
+    if (!cgid.empty()) {
+      if (auto conn = ctx.dao->load_connectivity(cgid)) {
+        if (conn->number_of_regions > 0) {
+          const int64_t n_reg = conn->number_of_regions;
+          tvb_gui::RegionMappingData rm;
+          rm.title = "RegionMapping_" + std::to_string(n_reg);
+          rm.connectivity_gid = conn->gid;
+          rm.surface_gid = surf.gid;
+          rm.array_data.resize(static_cast<size_t>(surf.number_of_vertices), 0);
+          const bool has_centres = (conn->centres.size() == static_cast<size_t>(n_reg * 3));
+          for (int64_t v = 0; v < surf.number_of_vertices; ++v) {
+            if (has_centres && static_cast<size_t>(v * 3 + 2) < surf.vertices.size()) {
+              const double vx = surf.vertices[static_cast<size_t>(v * 3 + 0)];
+              const double vy = surf.vertices[static_cast<size_t>(v * 3 + 1)];
+              const double vz = surf.vertices[static_cast<size_t>(v * 3 + 2)];
+              int64_t best_r = 0;
+              double best_d2 = std::numeric_limits<double>::infinity();
+              for (int64_t r = 0; r < n_reg; ++r) {
+                const double dx = vx - conn->centres[static_cast<size_t>(r * 3 + 0)];
+                const double dy = vy - conn->centres[static_cast<size_t>(r * 3 + 1)];
+                const double dz = vz - conn->centres[static_cast<size_t>(r * 3 + 2)];
+                const double d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < best_d2) {
+                  best_d2 = d2;
+                  best_r = r;
+                }
+              }
+              rm.array_data[static_cast<size_t>(v)] = best_r;
+            } else {
+              rm.array_data[static_cast<size_t>(v)] = v % n_reg;
+            }
+          }
+          if (ctx.dao->store_region_mapping(ctx.project_id, rm, op, {cgid, surf.gid.str()}, &err)) {
+            rm_gid = rm.gid.str();
+            res.created_gids.push_back(rm_gid);
+            res.created_types.push_back("RegionMapping");
+          }
+        }
+      }
+    }
+
+    res.ok = true;
+    res.summary = "Created Surface (" + std::to_string(surf.number_of_vertices) + " verts, " +
+                  std::to_string(surf.number_of_triangles) + " tris)" +
+                  (rm_gid.empty() ? "" : " + RegionMapping");
+    res.payload = {
+        {"surf_gid", surf.gid.str()},
+        {"rm_gid", rm_gid},
+        {"conn_gid", cgid},
+        {"n_vertices", surf.number_of_vertices},
+        {"n_triangles", surf.number_of_triangles},
+    };
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+// ===========================================================================
+// 1C. INCREMENTAL IMMUTABLE MOSAIC ASSEMBLY TOOLS (Layer 3)
+// ===========================================================================
+
+ToolSpec spec_mosaic_add_subnetwork() {
+  ToolSpec s;
+  s.id = "mosaic.add_subnetwork";
+  s.title = "Add Mosaic Subnetwork";
+  s.category = "mosaic";
+  s.description =
+      "Create or immutably clone a MosaicNetwork and append/update a SubnetworkConfig "
+      "with model, node slice, integrator, coupling, and optional DynamicsRange parameters.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"mosaic_gid", "Base Mosaic (optional)", ParamKind::DatatypeRef, "Base MosaicNetwork to extend (empty = create new)", "", 0, 0, false, {}, "MosaicNetwork"},
+      {"conn_gid", "Connectivity", ParamKind::DatatypeRef, "Connectivity backing this Mosaic", "", 0, 0, false, {}, "Connectivity"},
+      {"dyn_range", "Dynamics Range (optional)", ParamKind::DatatypeRef, "Optional DynamicsRange to inherit model & params when apply_dyn=true", "", 0, 0, false, {}, "DynamicsRange"},
+      {"name", "Subnetwork Name", ParamKind::String, "Subnetwork name (empty = auto: cortex, thalamus, subnet_N)", "", 0, 0, false, {}, ""},
+      {"model", "Neural Mass Model", ParamKind::Enum, "TVB neural mass model", "Generic2dOscillator", 0, 0, false, builtin_model_names(), ""},
+      {"node_start", "Node Start", ParamKind::Int, "Inclusive start region index", 0, 0, 512, true, {}, ""},
+      {"node_end", "Node End (-1=all)", ParamKind::Int, "Exclusive end region index (-1 = all regions)", -1, -1, 512, true, {}, ""},
+      {"dt", "Time Step (ms)", ParamKind::Float, "Subnetwork integration step", 0.5, 0.05, 5.0, true, {}, ""},
+      {"intra_a", "Intra Coupling (a)", ParamKind::Float, "Intra-subnetwork linear coupling strength", 0.15, 0.0, 5.0, true, {}, ""},
+      {"noise_nsig", "Noise (nsig)", ParamKind::Float, "Additive Gaussian noise amplitude", 0.001, 0.0, 0.5, true, {}, ""},
+      {"length_ms", "Sim Length (ms)", ParamKind::Float, "Simulation duration in milliseconds", 200.0, 20.0, 10000.0, true, {}, ""},
+      {"apply_dyn", "Apply DynamicsRange", ParamKind::Bool, "Inherit model and parameters from bound DynamicsRange", false, 0, 1, false, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_mosaic_add_subnetwork(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "mosaic.add_subnetwork";
+  try {
+    require_dao(ctx, "mosaic.add_subnetwork");
+    const std::string explicit_mos_gid = req.value("mosaic_gid", std::string());
+    const std::string explicit_conn_gid = req.value("conn_gid", std::string());
+    std::optional<tvb_gui::MosaicConfigData> base_mos;
+    if (!explicit_mos_gid.empty()) {
+      base_mos = ctx.dao->load_mosaic(explicit_mos_gid);
+    }
+
+    std::string conn_gid = explicit_conn_gid;
+    if (conn_gid.empty() && base_mos && !base_mos->connectivity_gid.is_null()) {
+      conn_gid = base_mos->connectivity_gid.str();
+    }
+    conn_gid = resolve_gid_or_latest(*ctx.dao, ctx.project_id, conn_gid, "Connectivity");
+    auto conn_opt = ctx.dao->load_connectivity(conn_gid);
+    if (!conn_opt) throw std::runtime_error("Could not load Connectivity " + conn_gid);
+    const int N = static_cast<int>(conn_opt->number_of_regions);
+    if (N < 1) throw std::runtime_error("Connectivity has 0 regions");
+
+    const double length_ms = std::clamp(req.value("length_ms", 200.0), 20.0, 10000.0);
+
+    tvb_gui::MosaicConfigData mos;
+    std::vector<std::string> inputs;
+    // Clone base_mos only when it references the same Connectivity (avoid stale cross-connectivity mosaics)
+    const bool reuse_base = base_mos.has_value() &&
+                            (base_mos->connectivity_gid.is_null() ||
+                             base_mos->connectivity_gid == conn_opt->gid);
+    if (reuse_base) {
+      mos = *base_mos;
+      mos.gid = tvb_gui::Uuid::generate();
+      if (mos.connectivity_gid.is_null()) mos.connectivity_gid = conn_opt->gid;
+      if (req.contains("length_ms") && std::fabs(length_ms - 200.0) > 1e-6) {
+        mos.simulation_length_ms = length_ms;
+      }
+      inputs.push_back(explicit_mos_gid);
+    } else {
+      mos.gid = tvb_gui::Uuid::generate();
+      mos.connectivity_gid = conn_opt->gid;
+      mos.conduction_speed = std::isfinite(conn_opt->speed) ? std::max(0.1, conn_opt->speed) : 4.0;
+      mos.simulation_length_ms = length_ms;
+      tvb_gui::MonitorConfig mon;
+      mon.kind = tvb::ir::MonitorKind::TemporalAverage;
+      mon.period = 10.0;
+      mon.voi_indices = {0};
+      mos.monitors.push_back(std::move(mon));
+      inputs.push_back(conn_gid);
+    }
+
+    std::string model_name = req.value("model", std::string("Generic2dOscillator"));
+    const bool apply_dyn = req.value("apply_dyn", false);
+    const bool has_dyn = req.contains("dyn_range") && req["dyn_range"].is_object();
+    if (apply_dyn && has_dyn) {
+      const std::string dm = req["dyn_range"].value("model", std::string());
+      if (!dm.empty()) model_name = dm;
+    }
+
+    tvb_gui::SubnetworkConfig sn;
+    const std::string req_name = req.value("name", std::string());
+    const bool auto_named = req_name.empty();
+    if (!auto_named) {
+      sn.name = req_name;
+    } else if (mos.subnets.empty()) {
+      sn.name = "cortex";
+    } else if (mos.subnets.size() == 1u) {
+      sn.name = "thalamus";
+    } else {
+      sn.name = "subnet_" + std::to_string(mos.subnets.size());
+    }
+    sn.apply_model_defaults(model_name);
+    if (apply_dyn && has_dyn && req["dyn_range"].contains("params") &&
+        req["dyn_range"]["params"].is_object()) {
+      for (auto it = req["dyn_range"]["params"].begin(); it != req["dyn_range"]["params"].end(); ++it) {
+        if (it.value().is_number()) sn.model_params[it.key()] = it.value().get<double>();
+      }
+    }
+    if (req.contains("model_params") && req["model_params"].is_object()) {
+      for (auto it = req["model_params"].begin(); it != req["model_params"].end(); ++it) {
+        if (it.value().is_number()) sn.model_params[it.key()] = it.value().get<double>();
+      }
+    }
+
+    sn.dt = std::clamp(req.value("dt", 0.5), 0.05, 5.0);
+    sn.intra_a = std::clamp(req.value("intra_a", 0.15), 0.0, 5.0);
+    sn.noise_nsig = std::clamp(req.value("noise_nsig", 0.001), 0.0, 0.5);
+    sn.integrator = (sn.noise_nsig > 0.0) ? tvb::ir::IntegratorKind::HeunStochastic
+                                          : tvb::ir::IntegratorKind::Heun;
+
+    int ns = std::clamp(req.value("node_start", 0), 0, N - 1);
+    const int ne_raw = req.value("node_end", -1);
+    int ne = (ne_raw < 0) ? N : std::clamp(ne_raw, ns + 1, N);
+    // When appending a second auto-named subnetwork with default full-range (0:-1)
+    // onto a single full-brain subnetwork, cleanly partition Cortex (75%) / Thalamus (25%).
+    if (auto_named && ns == 0 && ne_raw < 0 && mos.subnets.size() == 1u &&
+        static_cast<int>(mos.subnets[0].node_indices.size()) == N && N >= 4) {
+      const int split = std::clamp((N * 3) / 4, 1, N - 1);
+      mos.subnets[0].node_indices.clear();
+      mos.subnets[0].node_indices.reserve(static_cast<size_t>(split));
+      for (int i = 0; i < split; ++i) mos.subnets[0].node_indices.push_back(static_cast<int32_t>(i));
+      ns = split;
+      ne = N;
+    }
+    sn.node_indices.clear();
+    sn.node_indices.reserve(static_cast<size_t>(ne - ns));
+    for (int i = ns; i < ne; ++i) sn.node_indices.push_back(static_cast<int32_t>(i));
+
+    bool replaced = false;
+    for (auto& existing : mos.subnets) {
+      if (existing.name == sn.name) {
+        existing = sn;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) mos.subnets.push_back(sn);
+
+    std::string title_parts;
+    for (size_t i = 0; i < mos.subnets.size(); ++i) {
+      if (i > 0) title_parts += "+";
+      title_parts += mos.subnets[i].name;
+    }
+    mos.title = "Mosaic (" + title_parts + ")";
+
+    const int64_t op = ctx.dao->register_operation(ctx.project_id, "MosaicAddSubnetwork", "4-FINISHED", inputs);
+    std::string err;
+    if (!ctx.dao->store_mosaic(ctx.project_id, mos, &(*conn_opt), op, inputs, &err)) {
+      throw std::runtime_error("Failed storing MosaicNetwork: " + err);
+    }
+
+    res.ok = true;
+    res.created_gids = {mos.gid.str()};
+    res.created_types = {"MosaicNetwork"};
+    res.summary = std::string(replaced ? "Updated" : "Added") + " subnetwork '" + sn.name +
+                  "' (" + sn.model_name + ", nodes " + std::to_string(ns) + ":" +
+                  std::to_string(ne) + ") -> " + std::to_string(mos.subnets.size()) + " subnet(s)";
+    res.payload = {
+        {"mosaic_gid", mos.gid.str()},
+        {"conn_gid", conn_gid},
+        {"mosaic_summary", serialize_mosaic_summary(mos)},
+        {"available_params", serialize_available_params(mos)},
+    };
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+ToolSpec spec_mosaic_add_projection() {
+  ToolSpec s;
+  s.id = "mosaic.add_projection";
+  s.title = "Add Inter-Subnetwork Projection";
+  s.category = "mosaic";
+  s.description =
+      "Immutably clone a MosaicNetwork and append/update an InterProjectionConfig "
+      "connecting source and target subnetworks.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"mosaic_gid", "Mosaic Network", ParamKind::DatatypeRef, "Base MosaicNetwork GID (empty = latest)", "", 0, 0, false, {}, "MosaicNetwork"},
+      {"name", "Projection Name", ParamKind::String, "Name of inter-subnetwork projection", "c2t", 0, 0, false, {}, ""},
+      {"src_subnet", "Source Subnetwork", ParamKind::Int, "Source subnetwork index", 0, 0, 16, true, {}, ""},
+      {"tgt_subnet", "Target Subnetwork", ParamKind::Int, "Target subnetwork index", 1, 0, 16, true, {}, ""},
+      {"src_cvar", "Source Coupling Var", ParamKind::Int, "Source state/coupling variable index", 0, 0, 8, true, {}, ""},
+      {"tgt_cvar", "Target Coupling Channel", ParamKind::Int, "Target coupling channel index", 0, 0, 8, true, {}, ""},
+      {"coupling_a", "Coupling (a)", ParamKind::Float, "Linear coupling strength a", 0.05, 0.0, 5.0, true, {}, ""},
+      {"scale", "Scale", ParamKind::Float, "Multiplicative projection scale", 1.0, 0.0, 5.0, true, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_mosaic_add_projection(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "mosaic.add_projection";
+  try {
+    require_dao(ctx, "mosaic.add_projection");
+    const std::string base_gid = resolve_gid_or_latest(
+        *ctx.dao, ctx.project_id, req.value("mosaic_gid", std::string()), "MosaicNetwork");
+    auto mos_opt = ctx.dao->load_mosaic(base_gid);
+    if (!mos_opt) throw std::runtime_error("Could not load MosaicNetwork " + base_gid);
+    auto mos = *mos_opt;
+    const int n_sub = static_cast<int>(mos.subnets.size());
+    const int src_sub = req.value("src_subnet", 0);
+    const int tgt_sub = req.value("tgt_subnet", 1);
+    if (src_sub < 0 || src_sub >= n_sub || tgt_sub < 0 || tgt_sub >= n_sub) {
+      throw std::invalid_argument("mosaic.add_projection: subnet indices (" +
+                                  std::to_string(src_sub) + "->" + std::to_string(tgt_sub) +
+                                  ") out of range for Mosaic with " + std::to_string(n_sub) + " subnetwork(s)");
+    }
+
+    mos.gid = tvb_gui::Uuid::generate();
+    tvb_gui::InterProjectionConfig ip;
+    ip.name = req.value("name", std::string("c2t"));
+    if (ip.name.empty()) ip.name = "inter_" + std::to_string(mos.inter_projections.size());
+    ip.src_subnet = src_sub;
+    ip.tgt_subnet = tgt_sub;
+    ip.src_cvar = std::clamp(req.value("src_cvar", 0), 0, 8);
+    ip.tgt_cvar = std::clamp(req.value("tgt_cvar", 0), 0, 8);
+    ip.coupling_kind = tvb::ir::CouplingKind::Linear;
+    ip.coupling_a = std::clamp(req.value("coupling_a", 0.05), 0.0, 5.0);
+    ip.scale = std::clamp(req.value("scale", 1.0), 0.0, 5.0);
+
+    bool replaced = false;
+    for (auto& ex : mos.inter_projections) {
+      if (ex.name == ip.name) {
+        ex = ip;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) mos.inter_projections.push_back(ip);
+
+    std::optional<tvb_gui::ConnectivityData> conn_opt;
+    if (!mos.connectivity_gid.is_null()) {
+      conn_opt = ctx.dao->load_connectivity(mos.connectivity_gid.str());
+    }
+
+    const int64_t op = ctx.dao->register_operation(ctx.project_id, "MosaicAddProjection", "4-FINISHED", {base_gid});
+    std::string err;
+    if (!ctx.dao->store_mosaic(ctx.project_id, mos, conn_opt ? &(*conn_opt) : nullptr, op, {base_gid}, &err)) {
+      throw std::runtime_error("Failed storing MosaicNetwork: " + err);
+    }
+
+    res.ok = true;
+    res.created_gids = {mos.gid.str()};
+    res.created_types = {"MosaicNetwork"};
+    res.summary = std::string(replaced ? "Updated" : "Added") + " projection '" + ip.name + "' (" +
+                  mos.subnets[static_cast<size_t>(src_sub)].name + " -> " +
+                  mos.subnets[static_cast<size_t>(tgt_sub)].name + ", a=" +
+                  std::to_string(ip.coupling_a) + ")";
+    res.payload = {
+        {"mosaic_gid", mos.gid.str()},
+        {"base_mosaic_gid", base_gid},
+        {"mosaic_summary", serialize_mosaic_summary(mos)},
+        {"available_params", serialize_available_params(mos)},
+    };
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+ToolSpec spec_mosaic_add_stimulus() {
+  ToolSpec s;
+  s.id = "mosaic.add_stimulus";
+  s.title = "Add Subnetwork Stimulus";
+  s.category = "mosaic";
+  s.description =
+      "Immutably clone a MosaicNetwork and configure an analytic temporal stimulus "
+      "(PulseTrain, Sinusoid, Linear, or DoubleGaussian) on a subnetwork.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"mosaic_gid", "Mosaic Network", ParamKind::DatatypeRef, "Base MosaicNetwork GID (empty = latest)", "", 0, 0, false, {}, "MosaicNetwork"},
+      {"subnet_idx", "Subnetwork Index", ParamKind::Int, "Target subnetwork index", 0, 0, 16, true, {}, ""},
+      {"kind", "Waveform Kind", ParamKind::Enum, "Temporal stimulus waveform equation", "PulseTrain", 0, 0, false, {"PulseTrain", "Sinusoid", "Linear", "DoubleGaussian"}, ""},
+      {"amp", "Amplitude", ParamKind::Float, "Stimulus amplitude", 0.5, 0.0, 10.0, true, {}, ""},
+      {"onset", "Onset (ms)", ParamKind::Float, "Stimulus onset time", 20.0, 0.0, 5000.0, true, {}, ""},
+      {"duration", "Duration (ms)", ParamKind::Float, "Pulse duration", 20.0, 1.0, 2000.0, true, {}, ""},
+      {"period", "Period (ms)", ParamKind::Float, "Pulse repetition period", 100.0, 5.0, 5000.0, true, {}, ""},
+      {"target_node", "Local Target Node (-1=all)", ParamKind::Int, "Subnetwork-local node index (-1 = all nodes in subnet)", -1, -1, 512, true, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_mosaic_add_stimulus(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "mosaic.add_stimulus";
+  try {
+    require_dao(ctx, "mosaic.add_stimulus");
+    const std::string base_gid = resolve_gid_or_latest(
+        *ctx.dao, ctx.project_id, req.value("mosaic_gid", std::string()), "MosaicNetwork");
+    auto mos_opt = ctx.dao->load_mosaic(base_gid);
+    if (!mos_opt) throw std::runtime_error("Could not load MosaicNetwork " + base_gid);
+    auto mos = *mos_opt;
+    const int n_sub = static_cast<int>(mos.subnets.size());
+    const int sidx = req.value("subnet_idx", 0);
+    if (sidx < 0 || sidx >= n_sub) {
+      throw std::invalid_argument("mosaic.add_stimulus: subnet_idx " + std::to_string(sidx) +
+                                  " out of range for Mosaic with " + std::to_string(n_sub) + " subnetwork(s)");
+    }
+
+    mos.gid = tvb_gui::Uuid::generate();
+    auto& sn = mos.subnets[static_cast<size_t>(sidx)];
+    const std::string kind = req.value("kind", std::string("PulseTrain"));
+    sn.stim_enabled = true;
+    if (kind == "Sinusoid") sn.stim_eq_kind = tvb::ir::EquationKind::Sinusoid;
+    else if (kind == "Linear") sn.stim_eq_kind = tvb::ir::EquationKind::Linear;
+    else if (kind == "DoubleGaussian") sn.stim_eq_kind = tvb::ir::EquationKind::DoubleGaussian;
+    else sn.stim_eq_kind = tvb::ir::EquationKind::PulseTrain;
+    sn.stim_amp = std::clamp(req.value("amp", 0.5), 0.0, 10.0);
+    sn.stim_onset = std::clamp(req.value("onset", 20.0), 0.0, 5000.0);
+    sn.stim_duration = std::clamp(req.value("duration", 20.0), 1.0, 2000.0);
+    sn.stim_period = std::clamp(req.value("period", 100.0), 5.0, 5000.0);
+    const int target_node = req.value("target_node", -1);
+    if (target_node >= 0 && target_node < static_cast<int>(sn.node_indices.size())) {
+      sn.stim_local_nodes = {static_cast<int32_t>(target_node)};
+    } else {
+      sn.stim_local_nodes.clear();
+    }
+
+    std::optional<tvb_gui::ConnectivityData> conn_opt;
+    if (!mos.connectivity_gid.is_null()) {
+      conn_opt = ctx.dao->load_connectivity(mos.connectivity_gid.str());
+    }
+
+    const int64_t op = ctx.dao->register_operation(ctx.project_id, "MosaicAddStimulus", "4-FINISHED", {base_gid});
+    std::string err;
+    if (!ctx.dao->store_mosaic(ctx.project_id, mos, conn_opt ? &(*conn_opt) : nullptr, op, {base_gid}, &err)) {
+      throw std::runtime_error("Failed storing MosaicNetwork: " + err);
+    }
+
+    res.ok = true;
+    res.created_gids = {mos.gid.str()};
+    res.created_types = {"MosaicNetwork"};
+    res.summary = "Attached " + kind + " stimulus (amp=" + std::to_string(sn.stim_amp) +
+                  ") to subnetwork '" + sn.name + "'";
+    res.payload = {
+        {"mosaic_gid", mos.gid.str()},
+        {"base_mosaic_gid", base_gid},
+        {"mosaic_summary", serialize_mosaic_summary(mos)},
+        {"available_params", serialize_available_params(mos)},
+    };
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+ToolSpec spec_mosaic_add_monitor() {
+  ToolSpec s;
+  s.id = "mosaic.add_monitor";
+  s.title = "Add Mosaic Monitor";
+  s.category = "mosaic";
+  s.description =
+      "Immutably clone a MosaicNetwork and append (or replace with) a TemporalAverage, "
+      "Raw, BalloonWindkessel BOLD, or EEG MonitorConfig.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"mosaic_gid", "Mosaic Network", ParamKind::DatatypeRef, "Base MosaicNetwork GID (empty = latest)", "", 0, 0, false, {}, "MosaicNetwork"},
+      {"kind", "Monitor Kind", ParamKind::Enum, "Recording monitor type", "TemporalAverage", 0, 0, false, {"TemporalAverage", "Raw", "BalloonWindkessel", "EEG"}, ""},
+      {"period", "Sampling Period (ms)", ParamKind::Float, "Monitor sampling period in ms", 10.0, 0.5, 2000.0, true, {}, ""},
+      {"bw_drive_scale", "BOLD Drive Scale", ParamKind::Float, "Balloon-Windkessel neural drive scale", 0.5, 0.05, 50.0, true, {}, ""},
+      {"replace_existing", "Replace Existing", ParamKind::Bool, "Replace existing monitors instead of appending", false, 0, 1, false, {}, ""},
+      {"subnet_idx", "Local Subnetwork (-1=global)", ParamKind::Int, "Local subnetwork index (-1 = global monitor)", -1, -1, 16, true, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_mosaic_add_monitor(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "mosaic.add_monitor";
+  try {
+    require_dao(ctx, "mosaic.add_monitor");
+    const std::string base_gid = resolve_gid_or_latest(
+        *ctx.dao, ctx.project_id, req.value("mosaic_gid", std::string()), "MosaicNetwork");
+    auto mos_opt = ctx.dao->load_mosaic(base_gid);
+    if (!mos_opt) throw std::runtime_error("Could not load MosaicNetwork " + base_gid);
+    auto mos = *mos_opt;
+    mos.gid = tvb_gui::Uuid::generate();
+
+    const std::string kind = req.value("kind", std::string("TemporalAverage"));
+    tvb_gui::MonitorConfig mc;
+    if (kind == "Raw") mc.kind = tvb::ir::MonitorKind::Raw;
+    else if (kind == "BalloonWindkessel") mc.kind = tvb::ir::MonitorKind::BalloonWindkessel;
+    else if (kind == "EEG") mc.kind = tvb::ir::MonitorKind::EEG;
+    else mc.kind = tvb::ir::MonitorKind::TemporalAverage;
+
+    mc.period = std::clamp(req.value("period", 10.0), 0.5, 2000.0);
+    mc.bw_drive_scale = std::clamp(req.value("bw_drive_scale", 0.5), 0.05, 50.0);
+    mc.voi_indices = {0};
+
+    const int sidx = req.value("subnet_idx", -1);
+    if (sidx >= 0) {
+      if (sidx >= static_cast<int>(mos.subnets.size())) {
+        throw std::invalid_argument("mosaic.add_monitor: subnet_idx " + std::to_string(sidx) + " out of range");
+      }
+      mc.is_local = true;
+      mc.subnet_idx = sidx;
+    } else {
+      mc.is_local = false;
+      mc.subnet_idx = 0;
+    }
+
+    if (req.value("replace_existing", false)) mos.monitors.clear();
+    mos.monitors.push_back(std::move(mc));
+
+    std::optional<tvb_gui::ConnectivityData> conn_opt;
+    if (!mos.connectivity_gid.is_null()) {
+      conn_opt = ctx.dao->load_connectivity(mos.connectivity_gid.str());
+    }
+
+    const int64_t op = ctx.dao->register_operation(ctx.project_id, "MosaicAddMonitor", "4-FINISHED", {base_gid});
+    std::string err;
+    if (!ctx.dao->store_mosaic(ctx.project_id, mos, conn_opt ? &(*conn_opt) : nullptr, op, {base_gid}, &err)) {
+      throw std::runtime_error("Failed storing MosaicNetwork: " + err);
+    }
+
+    res.ok = true;
+    res.created_gids = {mos.gid.str()};
+    res.created_types = {"MosaicNetwork"};
+    res.summary = "Configured " + kind + " monitor (period=" + std::to_string(mc.period) +
+                  "ms) -> " + std::to_string(mos.monitors.size()) + " monitor(s)";
+    res.payload = {
+        {"mosaic_gid", mos.gid.str()},
+        {"base_mosaic_gid", base_gid},
+        {"mosaic_summary", serialize_mosaic_summary(mos)},
+        {"available_params", serialize_available_params(mos)},
+    };
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+// ===========================================================================
+// 1D. PARAMETER SPACE & FEATURE PIPELINE SPEC TOOLS (Layer 4)
+// ===========================================================================
+
+ToolSpec spec_param_space() {
+  ToolSpec s;
+  s.id = "param.space";
+  s.title = "Define Parameter Space";
+  s.category = "space";
+  s.description =
+      "Define a 1D or 2D parameter grid & prior specification for sweeps, SBI, and adjoint fitting, "
+      "optionally seeding bounds directly from a DynamicsRange bifurcation analysis.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"mosaic_gid", "Mosaic Network", ParamKind::DatatypeRef, "Target MosaicNetwork GID (empty = latest)", "", 0, 0, false, {}, "MosaicNetwork"},
+      {"dyn_range", "Dynamics Range (optional)", ParamKind::DatatypeRef, "Optional DynamicsRange to auto-seed parameter axis & bounds", "", 0, 0, false, {}, "DynamicsRange"},
+      {"seed_from_dyn", "Seed From DynamicsRange", ParamKind::Bool, "Auto-select axis & suggested bounds from bound DynamicsRange", true, 0, 1, false, {}, ""},
+      {"axis0_key", "Axis 0 Param Path", ParamKind::String, "Parameter path from Mosaic (e.g. s0.intra.a, inter0.a, s0.p.eta) — empty = auto", "", 0, 0, false, {}, ""},
+      {"axis0_dist", "Axis 0 Distribution", ParamKind::Enum, "Prior distribution for Axis 0", "Uniform", 0, 0, false, {"Uniform", "LogNormal", "Normal"}, ""},
+      {"axis0_lo", "Axis 0 Min (0=auto)", ParamKind::Float, "Axis 0 lower bound (when hi<=lo, auto-seeded)", 0.0, -100.0, 100.0, true, {}, ""},
+      {"axis0_hi", "Axis 0 Max (0=auto)", ParamKind::Float, "Axis 0 upper bound (when hi<=lo, auto-seeded)", 0.0, -100.0, 100.0, true, {}, ""},
+      {"axis0_steps", "Axis 0 Grid Steps", ParamKind::Int, "Number of grid points along Axis 0", 4, 2, 32, true, {}, ""},
+      {"axis1_key", "Axis 1 Param Path", ParamKind::String, "Second parameter path (set 'none' for 1D space)", "", 0, 0, false, {}, ""},
+      {"axis1_dist", "Axis 1 Distribution", ParamKind::Enum, "Prior distribution for Axis 1", "Uniform", 0, 0, false, {"Uniform", "LogNormal", "Normal"}, ""},
+      {"axis1_lo", "Axis 1 Min (0=auto)", ParamKind::Float, "Axis 1 lower bound (when hi<=lo, auto-seeded)", 0.0, -100.0, 100.0, true, {}, ""},
+      {"axis1_hi", "Axis 1 Max (0=auto)", ParamKind::Float, "Axis 1 upper bound (when hi<=lo, auto-seeded)", 0.0, -100.0, 100.0, true, {}, ""},
+      {"axis1_steps", "Axis 1 Grid Steps", ParamKind::Int, "Number of grid points along Axis 1", 4, 2, 32, true, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_param_space(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "param.space";
+  try {
+    require_dao(ctx, "param.space");
+    const std::string mos_gid = resolve_gid_or_latest(
+        *ctx.dao, ctx.project_id, req.value("mosaic_gid", std::string()), "MosaicNetwork");
+    auto mos_opt = ctx.dao->load_mosaic(mos_gid);
+    if (!mos_opt) throw std::runtime_error("Could not load MosaicNetwork " + mos_gid);
+
+    const auto avail = mos_opt->available_sweep_params();
+    if (avail.empty()) throw std::runtime_error("MosaicNetwork has no sweepable parameters");
+    nlohmann::json avail_json = serialize_available_params(*mos_opt);
+
+    const bool seed_from_dyn = req.value("seed_from_dyn", true);
+    const bool has_dyn = req.contains("dyn_range") && req["dyn_range"].is_object();
+    const nlohmann::json dyn = has_dyn ? req["dyn_range"] : nlohmann::json::object();
+    const std::string dyn_kind = has_dyn ? dyn.value("kind", std::string()) : std::string();
+
+    bool seeded_from_dyn = false;
+
+    // Resolve Axis 0
+    const std::string k0_req = req.value("axis0_key", std::string());
+    const std::string dist0 = req.value("axis0_dist", std::string("Uniform"));
+    double lo0 = req.value("axis0_lo", 0.0);
+    double hi0 = req.value("axis0_hi", 0.0);
+    const int steps0 = std::clamp(req.value("axis0_steps", 4), 2, 32);
+
+    const tvb_gui::SweepTargetInfo* t0_info = nullptr;
+    if (!k0_req.empty()) {
+      t0_info = find_sweep_target_by_key(avail, k0_req);
+      if (!t0_info) {
+        throw std::invalid_argument("param.space: axis0_key '" + k0_req + "' not found on Mosaic");
+      }
+    } else if (seed_from_dyn && has_dyn) {
+      const std::string dp0 = (dyn_kind == "range_2d")
+                                  ? dyn.value("param1", std::string())
+                                  : dyn.value("param_name", std::string());
+      if (!dp0.empty()) {
+        t0_info = find_sweep_target_by_key(avail, dp0);
+      }
+    }
+    if (!t0_info) t0_info = &avail[0];
+
+    if (seed_from_dyn && has_dyn && hi0 <= lo0) {
+      const std::string dp0 = (dyn_kind == "range_2d")
+                                  ? dyn.value("param1", std::string())
+                                  : dyn.value("param_name", std::string());
+      const auto* dyn_t0 = !dp0.empty() ? find_sweep_target_by_key(avail, dp0) : nullptr;
+      if (dyn_t0 && dyn_t0->key == t0_info->key) {
+        const double slo = (dyn_kind == "range_2d")
+                               ? dyn.value("suggested_p1_lo", dyn.value("p1_min", 0.0))
+                               : dyn.value("suggested_lo", dyn.value("p_min", 0.0));
+        const double shi = (dyn_kind == "range_2d")
+                               ? dyn.value("suggested_p1_hi", dyn.value("p1_max", 0.0))
+                               : dyn.value("suggested_hi", dyn.value("p_max", 0.0));
+        if (std::isfinite(slo) && std::isfinite(shi) && shi > slo) {
+          lo0 = slo;
+          hi0 = shi;
+          seeded_from_dyn = true;
+        }
+      }
+    }
+    if (hi0 <= lo0) {
+      lo0 = t0_info->domain.lo;
+      hi0 = (t0_info->domain.hi > t0_info->domain.lo) ? t0_info->domain.hi : (t0_info->domain.lo + 1.0);
+    }
+
+    // Resolve Axis 1 (optional — set "none" for 1D)
+    const std::string k1_req = req.value("axis1_key", std::string());
+    const bool want_axis1 = (k1_req != "none" && k1_req != "NONE" && k1_req != "-" && avail.size() >= 2u);
+    const std::string dist1 = req.value("axis1_dist", std::string("Uniform"));
+    double lo1 = req.value("axis1_lo", 0.0);
+    double hi1 = req.value("axis1_hi", 0.0);
+    const int steps1 = std::clamp(req.value("axis1_steps", 4), 2, 32);
+
+    const tvb_gui::SweepTargetInfo* t1_info = nullptr;
+    if (want_axis1) {
+      if (!k1_req.empty()) {
+        t1_info = find_sweep_target_by_key(avail, k1_req);
+        if (!t1_info) {
+          throw std::invalid_argument("param.space: axis1_key '" + k1_req + "' not found on Mosaic");
+        }
+      } else if (seed_from_dyn && has_dyn && dyn_kind == "range_2d") {
+        const std::string dp1 = dyn.value("param2", std::string());
+        if (!dp1.empty()) t1_info = find_sweep_target_by_key(avail, dp1);
+      }
+      if (!t1_info) {
+        const size_t cand_idx = std::min<size_t>(2u, avail.size() - 1u);
+        t1_info = &avail[cand_idx];
+        if (t1_info->key == t0_info->key) {
+          for (const auto& st : avail) {
+            if (st.key != t0_info->key) {
+              t1_info = &st;
+              break;
+            }
+          }
+        }
+      }
+      if (seed_from_dyn && has_dyn && dyn_kind == "range_2d" && hi1 <= lo1) {
+        const std::string dp1 = dyn.value("param2", std::string());
+        const auto* dyn_t1 = !dp1.empty() ? find_sweep_target_by_key(avail, dp1) : nullptr;
+        if (dyn_t1 && dyn_t1->key == t1_info->key) {
+          const double slo = dyn.value("suggested_p2_lo", dyn.value("p2_min", 0.0));
+          const double shi = dyn.value("suggested_p2_hi", dyn.value("p2_max", 0.0));
+          if (std::isfinite(slo) && std::isfinite(shi) && shi > slo) {
+            lo1 = slo;
+            hi1 = shi;
+            seeded_from_dyn = true;
+          }
+        }
+      }
+      if (hi1 <= lo1) {
+        lo1 = t1_info->domain.lo;
+        hi1 = (t1_info->domain.hi > t1_info->domain.lo) ? t1_info->domain.hi : (t1_info->domain.lo + 1.0);
+      }
+    }
+
+    nlohmann::json axes_json = nlohmann::json::array();
+    axes_json.push_back({
+        {"key", t0_info->key},
+        {"description", t0_info->description},
+        {"dist", dist0},
+        {"lo", lo0},
+        {"hi", hi0},
+        {"steps", steps0},
+    });
+    int total_pts = steps0;
+    if (t1_info) {
+      axes_json.push_back({
+          {"key", t1_info->key},
+          {"description", t1_info->description},
+          {"dist", dist1},
+          {"lo", lo1},
+          {"hi", hi1},
+          {"steps", steps1},
+      });
+      total_pts *= steps1;
+    }
+
+    // Build Parameter Space / Grid Preview Plot2DScene
+    Plot2DScene sc;
+    sc.id = "param_space_grid";
+    sc.x_label = t0_info->key + " (" + dist0 + ")";
+    const double pad_x = 0.08 * std::max(1e-6, hi0 - lo0);
+    sc.x_min = lo0 - pad_x;
+    sc.x_max = hi0 + pad_x;
+
+    if (t1_info) {
+      sc.title = "Parameter Space: " + t0_info->key + " x " + t1_info->key +
+                 " (" + std::to_string(steps0) + "x" + std::to_string(steps1) + "=" +
+                 std::to_string(total_pts) + " pts)";
+      sc.y_label = t1_info->key + " (" + dist1 + ")";
+      const double pad_y = 0.08 * std::max(1e-6, hi1 - lo1);
+      sc.y_min = lo1 - pad_y;
+      sc.y_max = hi1 + pad_y;
+
+      PlotPolyline box;
+      box.label = "Domain";
+      box.xs = {lo0, hi0, hi0, lo0, lo0};
+      box.ys = {lo1, lo1, hi1, hi1, lo1};
+      box.color_rgba = 0x38BDF8FFu;
+      box.dashed = true;
+      box.width = 1.6f;
+      sc.polylines.push_back(std::move(box));
+
+      const int max_mk = 256;
+      int emitted = 0;
+      for (int i = 0; i < steps0 && emitted < max_mk; ++i) {
+        const double xv = lo0 + (hi0 - lo0) * i / std::max(1, steps0 - 1);
+        for (int j = 0; j < steps1 && emitted < max_mk; ++j) {
+          const double yv = lo1 + (hi1 - lo1) * j / std::max(1, steps1 - 1);
+          PlotMarker mk;
+          mk.x = xv;
+          mk.y = yv;
+          mk.shape = "circle_filled";
+          mk.color_rgba = 0x22C55EFFu;
+          mk.size = 5.0f;
+          mk.tag = "grid";
+          sc.markers.push_back(std::move(mk));
+          ++emitted;
+        }
+      }
+    } else {
+      sc.title = "1D Parameter Space: " + t0_info->key + " (" + std::to_string(steps0) + " pts)";
+      sc.y_label = "Grid";
+      sc.y_min = 0.0;
+      sc.y_max = 1.0;
+
+      PlotPolyline span_line;
+      span_line.label = "Domain";
+      span_line.xs = {lo0, hi0};
+      span_line.ys = {0.5, 0.5};
+      span_line.color_rgba = 0x38BDF8FFu;
+      span_line.width = 2.0f;
+      sc.polylines.push_back(std::move(span_line));
+
+      for (int i = 0; i < steps0; ++i) {
+        const double xv = lo0 + (hi0 - lo0) * i / std::max(1, steps0 - 1);
+        sc.markers.push_back({"", t0_info->key + "=" + std::to_string(xv), xv, 0.5,
+                              "circle_filled", 0x22C55EFFu, 6.0f, "grid"});
+      }
+    }
+
+    // Overlay DynamicsRange bifurcation markers if present
+    if (has_dyn && dyn.contains("bifurcation_points") && dyn["bifurcation_points"].is_array()) {
+      const double y_mid = 0.5 * (sc.y_min + sc.y_max);
+      bool labeled_bif = false;
+      for (const auto& bp : dyn["bifurcation_points"]) {
+        if (!bp.is_object() || !bp.contains("value") || !bp["value"].is_number()) continue;
+        const double bv = bp["value"].get<double>();
+        const std::string blbl = bp.value("label", std::string("BP"));
+        PlotPolyline vline;
+        vline.label = labeled_bif ? "" : "Bifurcation";
+        labeled_bif = true;
+        vline.xs = {bv, bv};
+        vline.ys = {sc.y_min, sc.y_max};
+        vline.color_rgba = 0xF97316FFu;
+        vline.dashed = true;
+        vline.width = 1.5f;
+        sc.polylines.push_back(std::move(vline));
+
+        sc.markers.push_back({blbl, blbl + " at " + std::to_string(bv), bv, y_mid,
+                              "diamond", 0xF97316FFu, 8.0f, "bifurcation"});
+      }
+    }
+
+    res.ok = true;
+    res.created_types = {"ParameterSpace"};
+    res.summary = (t1_info ? ("2D Space: " + t0_info->key + " x " + t1_info->key)
+                           : ("1D Space: " + t0_info->key)) +
+                  " (" + std::to_string(total_pts) + " grid pts" +
+                  (seeded_from_dyn ? ", seeded from DynamicsRange)" : ")");
+    res.payload = {
+        {"parameter_space", {
+            {"mosaic_gid", mos_gid},
+            {"axes", std::move(axes_json)},
+            {"total_grid_points", total_pts},
+            {"seeded_from_dyn", seeded_from_dyn},
+        }},
+        {"available_params", std::move(avail_json)},
+    };
+    res.scenes.push_back(std::move(sc));
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+ToolSpec spec_feature_pipeline() {
+  ToolSpec s;
+  s.id = "feature.pipeline";
+  s.title = "Feature Extraction Pipeline";
+  s.category = "space";
+  s.description =
+      "Specify summary features, transient burn-in window, and display metric for "
+      "parameter sweeps (PSE) and Simulation-Based Inference (SBI).";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"burn_in_ms", "Burn-in (ms)", ParamKind::Float, "Initial transient discard window in ms", 20.0, 0.0, 5000.0, true, {}, ""},
+      {"feat_mean", "Mean", ParamKind::Bool, "Extract temporal mean", true, 0, 1, false, {}, ""},
+      {"feat_std", "Std Dev", ParamKind::Bool, "Extract temporal standard deviation", true, 0, 1, false, {}, ""},
+      {"feat_rms", "RMS", ParamKind::Bool, "Extract root-mean-square amplitude", true, 0, 1, false, {}, ""},
+      {"feat_avg_power", "Average Power", ParamKind::Bool, "Extract mean signal power", true, 0, 1, false, {}, ""},
+      {"feat_fc_summary", "FC Summary", ParamKind::Bool, "Extract functional connectivity summary statistics", false, 0, 1, false, {}, ""},
+      {"feat_fcd_summary", "FCD Summary", ParamKind::Bool, "Extract dynamic FC summary statistics", false, 0, 1, false, {}, ""},
+      {"feat_kuramoto", "Kuramoto Sync", ParamKind::Bool, "Extract Kuramoto order-parameter synchrony", false, 0, 1, false, {}, ""},
+      {"display_metric", "Display Metric", ParamKind::Enum, "Primary metric plotted by sweeps", "rms", 0, 0, false,
+       {"rms", "std", "mean", "average_power", "fc_summary", "fcd_summary", "kuramoto_sync"}, ""},
+  };
+  return s;
+}
+
+ToolResult run_feature_pipeline(const WorkbenchContext& /*ctx*/, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "feature.pipeline";
+  try {
+    const double burn_in_ms = std::clamp(req.value("burn_in_ms", 20.0), 0.0, 5000.0);
+    const std::string display_metric = req.value("display_metric", std::string("rms"));
+
+    std::vector<std::string> features;
+    if (req.value("feat_mean", true)) features.push_back("mean");
+    if (req.value("feat_std", true)) features.push_back("std");
+    if (req.value("feat_rms", true)) features.push_back("rms");
+    if (req.value("feat_avg_power", true)) features.push_back("average_power");
+    if (req.value("feat_fc_summary", false)) features.push_back("fc_summary");
+    if (req.value("feat_fcd_summary", false)) features.push_back("fcd_summary");
+    if (req.value("feat_kuramoto", false)) features.push_back("kuramoto_sync");
+    if (features.empty()) features.push_back(display_metric.empty() ? "rms" : display_metric);
+
+    std::string flist;
+    for (size_t i = 0; i < features.size(); ++i) {
+      if (i > 0) flist += ", ";
+      flist += features[i];
+    }
+
+    res.ok = true;
+    res.created_types = {"FeaturePipeline"};
+    res.summary = "Features [" + flist + "] (burn-in " +
+                  std::to_string(static_cast<int>(std::lround(burn_in_ms))) +
+                  "ms, display=" + display_metric + ")";
+    res.payload = {
+        {"feature_pipeline", {
+            {"burn_in_ms", burn_in_ms},
+            {"features", features},
+            {"display_metric", display_metric},
+        }},
+    };
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+// ===========================================================================
 // 2. SIMULATION & PARAMETER SWEEP TOOLS
 // ===========================================================================
 
@@ -831,14 +2076,16 @@ ToolSpec spec_explore_run_sweep() {
   s.id = "explore.run_sweep";
   s.title = "Run SIMD Parameter Sweep (PSE)";
   s.category = "explore";
-  s.description = "Run a 2D multithreaded SIMD parameter sweep on the active Mosaic, store PseSweepGroup, and render metric heatmap.";
+  s.description = "Run a 1D or 2D multithreaded SIMD parameter sweep on the active Mosaic, store PseSweepGroup, and render metric heatmap or curve.";
   s.exec_mode = ToolExecMode::Queued;
   s.params = {
       {"mosaic_gid", "Mosaic Config", ParamKind::DatatypeRef, "MosaicConfig GID (empty = latest)", "", 0, 0, false, {}, "MosaicConfig"},
       {"conn_gid", "Connectivity", ParamKind::DatatypeRef, "Connectivity GID (empty = latest)", "", 0, 0, false, {}, "Connectivity"},
-      {"axis0_idx", "Axis 0 Param Index", ParamKind::Int, "Index into available_sweep_params()", 0, 0, 64, true, {}, ""},
-      {"axis1_idx", "Axis 1 Param Index", ParamKind::Int, "Index into available_sweep_params()", 2, 0, 64, true, {}, ""},
-      {"n_steps", "Grid Steps / Axis", ParamKind::Int, "Points per sweep axis", 4, 2, 32, true, {}, ""},
+      {"param_space", "Parameter Space (optional)", ParamKind::DatatypeRef, "Optional ParameterSpace spec overriding axes, bounds, and steps", "", 0, 0, false, {}, "ParameterSpace"},
+      {"feature_pipeline", "Feature Pipeline (optional)", ParamKind::DatatypeRef, "Optional FeaturePipeline spec selecting display metric", "", 0, 0, false, {}, "FeaturePipeline"},
+      {"axis0_idx", "Axis 0 Param Index", ParamKind::Int, "Index into available_sweep_params() (used if param_space unset)", 0, 0, 64, true, {}, ""},
+      {"axis1_idx", "Axis 1 Param Index", ParamKind::Int, "Index into available_sweep_params() (used if param_space unset)", 2, 0, 64, true, {}, ""},
+      {"n_steps", "Grid Steps / Axis", ParamKind::Int, "Points per sweep axis (used if param_space unset)", 4, 2, 32, true, {}, ""},
       {"metric_idx", "Display Metric Index", ParamKind::Int, "Metric index to render in heatmap", 0, 0, 12, true, {}, ""},
   };
   return s;
@@ -851,8 +2098,15 @@ ToolResult run_explore_run_sweep(const WorkbenchContext& ctx, const nlohmann::js
   res.tool_id = "explore.run_sweep";
   try {
     require_dao(ctx, "explore.run_sweep");
+    const bool has_ps = req.contains("param_space") && req["param_space"].is_object() &&
+                        req["param_space"].contains("axes") && req["param_space"]["axes"].is_array() &&
+                        !req["param_space"]["axes"].empty();
+    std::string req_mos_gid = req.value("mosaic_gid", std::string());
+    if (req_mos_gid.empty() && has_ps) {
+      req_mos_gid = req["param_space"].value("mosaic_gid", std::string());
+    }
     const std::string mos_gid = resolve_gid_or_latest(
-        *ctx.dao, ctx.project_id, req.value("mosaic_gid", std::string()), "MosaicConfig");
+        *ctx.dao, ctx.project_id, req_mos_gid, "MosaicConfig");
     auto mos_opt = ctx.dao->load_mosaic(mos_gid);
     if (!mos_opt) throw std::runtime_error("Could not load MosaicConfig " + mos_gid);
     std::string conn_gid = req.value("conn_gid", std::string());
@@ -862,31 +2116,58 @@ ToolResult run_explore_run_sweep(const WorkbenchContext& ctx, const nlohmann::js
     if (!conn_opt) throw std::runtime_error("Could not load Connectivity " + conn_gid);
 
     const auto avail = mos_opt->available_sweep_params();
-    if (avail.size() < 2u) throw std::runtime_error("Mosaic has fewer than 2 sweepable parameters");
-    const size_t i0 = static_cast<size_t>(std::clamp(req.value("axis0_idx", 0), 0, static_cast<int>(avail.size() - 1)));
-    size_t i1 = static_cast<size_t>(std::clamp(req.value("axis1_idx", 2), 0, static_cast<int>(avail.size() - 1)));
-    if (i1 == i0) i1 = (i0 + 1u) % avail.size();
-    const int n_steps = std::clamp(req.value("n_steps", 4), 2, 32);
+    if (avail.empty()) throw std::runtime_error("Mosaic has no sweepable parameters");
 
-    auto make_vals = [&](const tvb_gui::SweepTargetInfo& ti) {
-      std::vector<double> vs(static_cast<size_t>(n_steps));
-      const double lo = ti.domain.lo;
-      const double hi = (ti.domain.hi > ti.domain.lo) ? ti.domain.hi : (ti.domain.lo + 1.0);
-      for (int k = 0; k < n_steps; ++k) {
-        vs[k] = lo + (hi - lo) * k / std::max(1, n_steps - 1);
+    auto linspace_vals = [](double lo, double hi, int steps) {
+      std::vector<double> vs(static_cast<size_t>(steps));
+      const double eff_hi = (hi > lo) ? hi : (lo + 1.0);
+      for (int k = 0; k < steps; ++k) {
+        vs[static_cast<size_t>(k)] = lo + (eff_hi - lo) * k / std::max(1, steps - 1);
       }
       return vs;
     };
 
     tvb_gui::app::SweepJobSpec sw;
     sw.mosaic = *mos_opt;
-    if (req.contains("length_ms") && req["length_ms"].get<double>() > 0.0) {
+    if (req.contains("length_ms") && req["length_ms"].is_number() &&
+        req["length_ms"].get<double>() > 0.0) {
       sw.mosaic.simulation_length_ms = req["length_ms"].get<double>();
     }
     sw.conn = *conn_opt;
-    sw.axis_targets = {avail[i0], avail[i1]};
-    sw.axes = {{avail[i0].key, make_vals(avail[i0])}, {avail[i1].key, make_vals(avail[i1])}};
     sw.inputs = {mos_gid, conn_gid};
+
+    if (has_ps) {
+      const auto& ps_axes = req["param_space"]["axes"];
+      const size_t n_ax = std::min<size_t>(2u, ps_axes.size());
+      for (size_t a = 0; a < n_ax; ++a) {
+        const auto& ax = ps_axes[a];
+        const std::string key = ax.value("key", std::string());
+        const auto* st = find_sweep_target_by_key(avail, key);
+        if (!st) {
+          throw std::invalid_argument("explore.run_sweep: ParameterSpace axis key '" + key +
+                                      "' not found on Mosaic");
+        }
+        const int steps = std::clamp(ax.value("steps", 4), 2, 32);
+        const double lo = ax.value("lo", st->domain.lo);
+        const double hi = ax.value("hi", st->domain.hi);
+        sw.axis_targets.push_back(*st);
+        sw.axes.push_back({st->key, linspace_vals(lo, hi, steps)});
+      }
+    } else {
+      if (avail.size() < 2u) throw std::runtime_error("Mosaic has fewer than 2 sweepable parameters");
+      const size_t i0 = static_cast<size_t>(std::clamp(req.value("axis0_idx", 0), 0, static_cast<int>(avail.size() - 1)));
+      size_t i1 = static_cast<size_t>(std::clamp(req.value("axis1_idx", 2), 0, static_cast<int>(avail.size() - 1)));
+      if (i1 == i0) i1 = (i0 + 1u) % avail.size();
+      const int n_steps = std::clamp(req.value("n_steps", 4), 2, 32);
+      sw.axis_targets = {avail[i0], avail[i1]};
+      sw.axes = {
+          {avail[i0].key, linspace_vals(avail[i0].domain.lo, avail[i0].domain.hi, n_steps)},
+          {avail[i1].key, linspace_vals(avail[i1].domain.lo, avail[i1].domain.hi, n_steps)},
+      };
+    }
+
+    const std::string ax0_key = sw.axes[0].name;
+    const std::string ax1_key = (sw.axes.size() >= 2u) ? sw.axes[1].name : std::string();
 
     tvb_gui::app::JobManager local_jm;
     if (!local_jm.launch_parameter_sweep(*ctx.dao, ctx.project_id, std::move(sw))) {
@@ -901,24 +2182,76 @@ ToolResult run_explore_run_sweep(const WorkbenchContext& ctx, const nlohmann::js
     res.summary = ev.message.empty() ? "Parameter sweep completed" : ev.message;
 
     if (!ev.created_gids.empty()) {
-      res.payload = {{"pse_gid", ev.created_gids[0]}, {"axis0", avail[i0].key}, {"axis1", avail[i1].key}};
+      std::string chosen_metric;
       if (auto pse = ctx.dao->load_pse_group(ev.created_gids[0])) {
-        if (pse->axes.size() >= 2u && !pse->metric_names.empty()) {
-          const int nx = static_cast<int>(pse->axes[0].values.size());
-          const int ny = static_cast<int>(pse->axes[1].values.size());
+        if (!pse->metric_names.empty()) {
           const size_t M = pse->metric_names.size();
-          const int mi = std::clamp(req.value("metric_idx", 0), 0, static_cast<int>(M - 1));
-          std::vector<double> grid(static_cast<size_t>(nx * ny), 0.0);
-          for (int p = 0; p < nx * ny && static_cast<size_t>(p) * M + mi < pse->metric_values.size(); ++p) {
-            grid[static_cast<size_t>(p)] = pse->metric_values[static_cast<size_t>(p) * M + mi];
+          int mi = std::clamp(req.value("metric_idx", 0), 0, static_cast<int>(M - 1));
+          if (req.contains("feature_pipeline") && req["feature_pipeline"].is_object()) {
+            const std::string dm = req["feature_pipeline"].value("display_metric", std::string());
+            for (size_t k = 0; k < M; ++k) {
+              if (pse->metric_names[k] == dm) {
+                mi = static_cast<int>(k);
+                break;
+              }
+            }
           }
-          res.scenes.push_back(make_heatmap_scene(
-              "pse_heatmap", "PSE " + pse->metric_names[mi] + " (" + pse->axes[0].name + " vs " + pse->axes[1].name + ")",
-              pse->axes[1].name, pse->axes[0].name, nx, ny, grid, false,
-              pse->axes[1].values.front(), pse->axes[1].values.back(),
-              pse->axes[0].values.front(), pse->axes[0].values.back()));
+          chosen_metric = pse->metric_names[static_cast<size_t>(mi)];
+
+          if (pse->axes.size() >= 2u) {
+            const int nx = static_cast<int>(pse->axes[0].values.size());
+            const int ny = static_cast<int>(pse->axes[1].values.size());
+            std::vector<double> grid(static_cast<size_t>(nx * ny), 0.0);
+            for (int p = 0; p < nx * ny && static_cast<size_t>(p) * M + mi < pse->metric_values.size(); ++p) {
+              grid[static_cast<size_t>(p)] = pse->metric_values[static_cast<size_t>(p) * M + mi];
+            }
+            res.scenes.push_back(make_heatmap_scene(
+                "pse_heatmap",
+                "PSE " + chosen_metric + " (" + pse->axes[0].name + " vs " + pse->axes[1].name + ")",
+                pse->axes[1].name, pse->axes[0].name, nx, ny, grid, false,
+                pse->axes[1].values.front(), pse->axes[1].values.back(),
+                pse->axes[0].values.front(), pse->axes[0].values.back()));
+          } else if (pse->axes.size() == 1u && !pse->axes[0].values.empty()) {
+            const int nx = static_cast<int>(pse->axes[0].values.size());
+            std::vector<double> ys(static_cast<size_t>(nx), 0.0);
+            double ymin = std::numeric_limits<double>::infinity();
+            double ymax = -std::numeric_limits<double>::infinity();
+            for (int p = 0; p < nx && static_cast<size_t>(p) * M + mi < pse->metric_values.size(); ++p) {
+              ys[static_cast<size_t>(p)] = pse->metric_values[static_cast<size_t>(p) * M + mi];
+              if (std::isfinite(ys[static_cast<size_t>(p)])) {
+                ymin = std::min(ymin, ys[static_cast<size_t>(p)]);
+                ymax = std::max(ymax, ys[static_cast<size_t>(p)]);
+              }
+            }
+            Plot2DScene sc;
+            sc.id = "pse_curve";
+            sc.title = "1D PSE " + chosen_metric + " (" + pse->axes[0].name + ")";
+            sc.x_label = pse->axes[0].name;
+            sc.y_label = chosen_metric;
+            sc.x_min = pse->axes[0].values.front();
+            sc.x_max = pse->axes[0].values.back();
+            if (sc.x_max <= sc.x_min) sc.x_max = sc.x_min + 1.0;
+            if (!std::isfinite(ymin) || ymax <= ymin) {
+              sc.y_min = -1.0;
+              sc.y_max = 1.0;
+            } else {
+              const double pad = 0.08 * (ymax - ymin);
+              sc.y_min = ymin - pad;
+              sc.y_max = ymax + pad;
+            }
+            sc.polylines.push_back({chosen_metric, pse->axes[0].values, std::move(ys),
+                                    0x38BDF8FFu, false, 2.2f});
+            res.scenes.push_back(std::move(sc));
+          }
         }
       }
+      res.payload = {
+          {"pse_gid", ev.created_gids[0]},
+          {"axis0", ax0_key},
+          {"axis1", ax1_key},
+          {"n_axes", ax1_key.empty() ? 1 : 2},
+          {"display_metric", chosen_metric},
+      };
     }
   } catch (const std::exception& e) {
     res.ok = false;
@@ -942,6 +2275,8 @@ ToolSpec spec_sbi_sample_bank() {
   s.params = {
       {"mosaic_gid", "Mosaic Config", ParamKind::DatatypeRef, "MosaicConfig GID (empty = latest)", "", 0, 0, false, {}, "MosaicConfig"},
       {"conn_gid", "Connectivity", ParamKind::DatatypeRef, "Connectivity GID (empty = latest)", "", 0, 0, false, {}, "Connectivity"},
+      {"param_space", "Parameter Space (optional)", ParamKind::DatatypeRef, "Optional ParameterSpace defining prior dimensions & distributions", "", 0, 0, false, {}, "ParameterSpace"},
+      {"feature_pipeline", "Feature Pipeline (optional)", ParamKind::DatatypeRef, "Optional FeaturePipeline defining summary features & burn-in", "", 0, 0, false, {}, "FeaturePipeline"},
       {"n_sims", "Simulations", ParamKind::Int, "Number of prior draws", 64, 16, 4096, true, {}, ""},
       {"burn_in_ms", "Burn-in (ms)", ParamKind::Float, "Transient discard window", 20.0, 0.0, 2000.0, true, {}, ""},
   };
@@ -955,8 +2290,15 @@ ToolResult run_sbi_sample_bank(const WorkbenchContext& ctx, const nlohmann::json
   res.tool_id = "sbi.sample_bank";
   try {
     require_dao(ctx, "sbi.sample_bank");
+    const bool has_ps = req.contains("param_space") && req["param_space"].is_object() &&
+                        req["param_space"].contains("axes") && req["param_space"]["axes"].is_array() &&
+                        !req["param_space"]["axes"].empty();
+    std::string req_mos_gid = req.value("mosaic_gid", std::string());
+    if (req_mos_gid.empty() && has_ps) {
+      req_mos_gid = req["param_space"].value("mosaic_gid", std::string());
+    }
     const std::string mos_gid = resolve_gid_or_latest(
-        *ctx.dao, ctx.project_id, req.value("mosaic_gid", std::string()), "MosaicConfig");
+        *ctx.dao, ctx.project_id, req_mos_gid, "MosaicConfig");
     auto mos_opt = ctx.dao->load_mosaic(mos_gid);
     if (!mos_opt) throw std::runtime_error("Could not load MosaicConfig " + mos_gid);
     std::string conn_gid = req.value("conn_gid", std::string());
@@ -966,30 +2308,89 @@ ToolResult run_sbi_sample_bank(const WorkbenchContext& ctx, const nlohmann::json
     if (!conn_opt) throw std::runtime_error("Could not load Connectivity " + conn_gid);
 
     const auto avail = mos_opt->available_sweep_params();
-    if (avail.size() < 2u) throw std::runtime_error("Mosaic has fewer than 2 sweepable parameters");
-    const size_t i0 = static_cast<size_t>(std::clamp(req.value("param0_idx", 0), 0, static_cast<int>(avail.size() - 1)));
-    size_t i1 = static_cast<size_t>(std::clamp(req.value("param1_idx", 2), 0, static_cast<int>(avail.size() - 1)));
-    if (i1 == i0) i1 = (i0 + 1u) % avail.size();
+    if (avail.empty()) throw std::runtime_error("Mosaic has no sweepable parameters");
 
     tvb_gui::app::MonteCarloJobSpec mc;
     mc.mosaic = *mos_opt;
-    if (req.contains("length_ms") && req["length_ms"].get<double>() > 0.0) {
+    if (req.contains("length_ms") && req["length_ms"].is_number() &&
+        req["length_ms"].get<double>() > 0.0) {
       mc.mosaic.simulation_length_ms = req["length_ms"].get<double>();
     }
     mc.conn = *conn_opt;
     mc.n_sims = std::clamp(req.value("n_sims", 64), 16, 8192);
     mc.burn_in_ms = req.value("burn_in_ms", 20.0);
-    mc.prior.dims = {
-        tvb::infer::PriorSpec1D::box_uniform(avail[i0].domain.lo, avail[i0].domain.hi, avail[i0].key),
-        tvb::infer::PriorSpec1D::box_uniform(avail[i1].domain.lo, avail[i1].domain.hi, avail[i1].key),
-    };
-    mc.targets = {
-        {avail[i0].target, avail[i0].target_idx, avail[i0].param_idx, avail[i0].node_idx, avail[i0].stim_idx},
-        {avail[i1].target, avail[i1].target_idx, avail[i1].param_idx, avail[i1].node_idx, avail[i1].stim_idx},
-    };
-    mc.param_names = {avail[i0].key, avail[i1].key};
-    mc.feature_names = {"mean", "std", "rms"};
     mc.inputs = {mos_gid, conn_gid};
+
+    std::vector<std::string> prior_dists;
+    if (has_ps) {
+      for (const auto& ax : req["param_space"]["axes"]) {
+        const std::string key = ax.value("key", std::string());
+        const auto* st = find_sweep_target_by_key(avail, key);
+        if (!st) {
+          throw std::invalid_argument("sbi.sample_bank: ParameterSpace axis key '" + key +
+                                      "' not found on Mosaic");
+        }
+        double lo = ax.value("lo", st->domain.lo);
+        double hi = ax.value("hi", st->domain.hi);
+        if (hi <= lo) hi = lo + 1.0;
+        const std::string dist = ax.value("dist", std::string("Uniform"));
+
+        if (dist == "LogNormal") {
+          const double p_lo = std::max(1e-3, (lo > 0.0) ? lo : ((hi > 0.0) ? hi * 0.05 : 1e-2));
+          const double p_hi = std::max(p_lo * 1.5, hi);
+          const double llo = std::log(p_lo);
+          const double lhi = std::log(p_hi);
+          const double mu = 0.5 * (llo + lhi);
+          const double sigma = std::clamp((lhi - llo) / 4.0, 0.05, 1.5);
+          mc.prior.dims.push_back(tvb::infer::PriorSpec1D::log_normal(mu, sigma, st->key));
+        } else if (dist == "Normal") {
+          const double mu = 0.5 * (lo + hi);
+          const double sigma = std::max(1e-3, (hi - lo) / 4.0);
+          mc.prior.dims.push_back(tvb::infer::PriorSpec1D::normal(mu, sigma, st->key));
+        } else {
+          mc.prior.dims.push_back(tvb::infer::PriorSpec1D::box_uniform(lo, hi, st->key));
+        }
+        mc.targets.push_back({st->target, st->target_idx, st->param_idx, st->node_idx, st->stim_idx});
+        mc.param_names.push_back(st->key);
+        prior_dists.push_back(dist);
+      }
+    } else {
+      if (avail.size() < 2u) throw std::runtime_error("Mosaic has fewer than 2 sweepable parameters");
+      const size_t i0 = static_cast<size_t>(std::clamp(req.value("param0_idx", 0), 0, static_cast<int>(avail.size() - 1)));
+      size_t i1 = static_cast<size_t>(std::clamp(req.value("param1_idx", 2), 0, static_cast<int>(avail.size() - 1)));
+      if (i1 == i0) i1 = (i0 + 1u) % avail.size();
+      mc.prior.dims = {
+          tvb::infer::PriorSpec1D::box_uniform(avail[i0].domain.lo, avail[i0].domain.hi, avail[i0].key),
+          tvb::infer::PriorSpec1D::box_uniform(avail[i1].domain.lo, avail[i1].domain.hi, avail[i1].key),
+      };
+      mc.targets = {
+          {avail[i0].target, avail[i0].target_idx, avail[i0].param_idx, avail[i0].node_idx, avail[i0].stim_idx},
+          {avail[i1].target, avail[i1].target_idx, avail[i1].param_idx, avail[i1].node_idx, avail[i1].stim_idx},
+      };
+      mc.param_names = {avail[i0].key, avail[i1].key};
+      prior_dists = {"Uniform", "Uniform"};
+    }
+
+    if (req.contains("feature_pipeline") && req["feature_pipeline"].is_object()) {
+      const auto& fp = req["feature_pipeline"];
+      if (fp.contains("burn_in_ms") && fp["burn_in_ms"].is_number()) {
+        mc.burn_in_ms = std::clamp(fp["burn_in_ms"].get<double>(), 0.0, 5000.0);
+      }
+      if (fp.contains("features") && fp["features"].is_array()) {
+        for (const auto& f : fp["features"]) {
+          if (f.is_string() && !f.get<std::string>().empty()) {
+            mc.feature_names.push_back(f.get<std::string>());
+          }
+        }
+      }
+    }
+    if (mc.feature_names.empty()) {
+      mc.feature_names = {"mean", "std", "rms"};
+    }
+
+    const auto pnames_copy = mc.param_names;
+    const auto fnames_copy = mc.feature_names;
+    const double burn_copy = mc.burn_in_ms;
 
     tvb_gui::app::JobManager local_jm;
     if (!local_jm.launch_monte_carlo_bank(*ctx.dao, ctx.project_id, std::move(mc))) {
@@ -1004,7 +2405,14 @@ ToolResult run_sbi_sample_bank(const WorkbenchContext& ctx, const nlohmann::json
     res.created_gids = ev.created_gids;
     res.created_types = ev.created_types;
     res.summary = ev.message.empty() ? "Generated SimulationBank" : ev.message;
-    res.payload = {{"bank_gid", ev.created_gids[0]}, {"n_sims", mc.n_sims}};
+    res.payload = {
+        {"bank_gid", ev.created_gids[0]},
+        {"n_sims", req.value("n_sims", 64)},
+        {"param_names", pnames_copy},
+        {"prior_dists", prior_dists},
+        {"feature_names", fnames_copy},
+        {"burn_in_ms", burn_copy},
+    };
   } catch (const std::exception& e) {
     res.ok = false;
     res.error = e.what();

@@ -235,8 +235,11 @@ void test_session_stream_composer_and_chips() {
   CHECK(app.init(tmp.string()));
   CHECK(app.gfx_mode() == tvb_gui::tui::GfxMode::UnicodePlots);
 
-  // Empty state renders welcome + starter cards
+  // Empty state renders Two-Zone welcome (Atomic Bricks + Template Workflows)
   const std::string welcome = app.render_offscreen_ansi(148, 40, false);
+  CHECK(welcome.find("START FROM SCRATCH") != std::string::npos);
+  CHECK(welcome.find("New Connectome") != std::string::npos);
+  CHECK(welcome.find("Corticothalamic Sweep") != std::string::npos);
   CHECK(welcome.find("MPR Bifurcation Map") != std::string::npos);
   CHECK(welcome.find("Synthetic Brain Kit") != std::string::npos);
   CHECK(welcome.find("\xF4\x8E\xBB\xAE") == std::string::npos);
@@ -423,8 +426,8 @@ void test_queue_quit_confirm_resume_and_responsive() {
     tvb_gui::tui::TuiApp app;
     CHECK(app.init(tmp.string()));
 
-    // Launch starter card 0 (MPR Bifurcation Map) via '1'
-    app.handle_event(ftxui::Event::Character('1'));
+    // Launch starter card [5] (MPR Bifurcation Map in Zone 2) via '5'
+    app.handle_event(ftxui::Event::Character('5'));
     CHECK(app.session().active_branch_cells().size() == 3u);
     CHECK(!app.session().active_branch_cells()[0]->scenes.empty());
 
@@ -533,6 +536,124 @@ void test_queue_quit_confirm_resume_and_responsive() {
   }
 }
 
+void test_from_scratch_and_fuzzy_param_picker() {
+  std::cout << "[RUN ] from_scratch_and_fuzzy_param_picker\n";
+  const fs::path tmp = fresh_temp_dir("from_scratch_picker");
+  tvb_gui::tui::TuiApp app;
+  CHECK(app.init(tmp.string()));
+
+  // 1. Start from scratch by pressing '1' -> atomic conn.synthetic brick
+  app.handle_event(ftxui::Event::Character('1'));
+  CHECK(app.session().active_branch_cells().size() == 1u);
+  CHECK(app.session().active_branch_cells()[0]->tool_id == "conn.synthetic");
+  CHECK(app.session().active_branch_cells()[0]->state == tvb::workbench::CellState::Clean);
+
+  const std::string after_conn = app.render_offscreen_ansi(148, 40, false);
+  CHECK(after_conn.find("mosaic.add_subnetwork") != std::string::npos);
+
+  // 2. Build 2-subnetwork corticothalamic Mosaic + 1D bifurcation + param.space + feature.pipeline + sweep
+  const std::string c_conn = app.session().active_branch_cells()[0]->id;
+  const std::string c_s0 = app.session().add_cell(
+      "mosaic.add_subnetwork",
+      {{"name", "cortex"}, {"model", "MontbrioPazoRoxin"},
+       {"node_start", 0}, {"node_end", 12}, {"dt", 0.5},
+       {"intra_a", 0.15}, {"noise_nsig", 0.001}, {"length_ms", 50.0}},
+      c_conn, true);
+  const std::string c_s1 = app.session().add_cell(
+      "mosaic.add_subnetwork",
+      {{"name", "thalamus"}, {"model", "Generic2dOscillator"},
+       {"node_start", 12}, {"node_end", 16}, {"dt", 0.5},
+       {"intra_a", 0.10}, {"noise_nsig", 0.001}, {"length_ms", 50.0}},
+      c_s0, true);
+  const std::string c_proj = app.session().add_cell(
+      "mosaic.add_projection",
+      {{"name", "c2t"}, {"src_subnet", 0}, {"tgt_subnet", 1}, {"coupling_a", 0.05}},
+      c_s1, true);
+  const std::string c_bif = app.session().add_cell(
+      "dyn.continue_1d",
+      {{"subnet_idx", 0}, {"param_name", "eta"}, {"p_min", -10.0}, {"p_max", 2.0}, {"continue_lc", false}},
+      c_proj, true);
+  const std::string c_ps = app.session().add_cell(
+      "param.space",
+      {{"seed_from_dyn", true}, {"axis0_steps", 2}, {"axis1_steps", 2}},
+      c_bif, true);
+  const std::string c_fp = app.session().add_cell(
+      "feature.pipeline",
+      {{"burn_in_ms", 10.0}, {"display_metric", "rms"}},
+      c_ps, true);
+  const std::string c_sw = app.session().add_cell(
+      "explore.run_sweep",
+      {{"length_ms", 50.0}},
+      c_fp, true);
+
+  CHECK(!c_s0.empty() && !c_s1.empty() && !c_proj.empty() && !c_bif.empty() &&
+        !c_ps.empty() && !c_fp.empty() && !c_sw.empty());
+  CHECK(app.session().find_cell(c_ps)->state == tvb::workbench::CellState::Clean);
+  CHECK(app.session().find_cell(c_ps)->payload["parameter_space"]["seeded_from_dyn"].get<bool>());
+
+  // 3. Focus param.space and inspect its chips + Right Inspector
+  app.focus_cell(c_ps);
+  app.refresh_project_state();
+  const std::string ps_frame = app.render_offscreen_ansi(148, 40, false);
+  CHECK(ps_frame.find("PARAMETER SPACE") != std::string::npos);
+  CHECK(ps_frame.find("[BIF-SEEDED]") != std::string::npos);
+  CHECK(ps_frame.find("axis0:") != std::string::npos);
+  CHECK(ps_frame.find("axis1:") != std::string::npos);
+
+  // 4. Open Fuzzy Parameter Picker via mouse click on axis1_key chip, filter for "proj0", pick it!
+  const auto* ax1_hit = find_hit_by_kind(app, tvb_gui::tui::HitKind::ParamPicker, c_ps, "axis1_key");
+  CHECK(ax1_hit != nullptr);
+  if (ax1_hit && ax1_hit->box) {
+    app.handle_event(make_mouse_ev(ftxui::Mouse::Left, ftxui::Mouse::Pressed,
+                                   ax1_hit->box->x_min + 1, ax1_hit->box->y_min));
+    CHECK(app.param_picker_open());
+    const std::string picker_frame = app.render_offscreen_ansi(148, 40, false);
+    CHECK(picker_frame.find("FUZZY PARAMETER PICKER") != std::string::npos);
+    CHECK(picker_frame.find("PICKER") != std::string::npos);
+    CHECK(picker_frame.find("none") != std::string::npos);
+
+    for (char ch : std::string("proj0")) {
+      app.handle_event(ftxui::Event::Character(ch));
+    }
+    CHECK(app.param_picker_query() == "proj0");
+    app.handle_event(ftxui::Event::Return);
+    CHECK(!app.param_picker_open());
+    const auto* ps_cell = app.session().find_cell(c_ps);
+    CHECK(ps_cell->params["axis1_key"].get<std::string>() == "proj0.coupling.a");
+    CHECK(ps_cell->state == tvb::workbench::CellState::Clean);
+  }
+
+  // 5. Switch axis0_dist to LogNormal via keyboard (Tab to dist0 chip + 'l')
+  app.focus_cell(c_ps);
+  app.handle_event(ftxui::Event::Tab);  // idx 0 = axis0_key
+  app.handle_event(ftxui::Event::Tab);  // idx 1 = axis0_dist
+  app.handle_event(ftxui::Event::Character('l'));
+  CHECK(app.session().find_cell(c_ps)->params["axis0_dist"].get<std::string>() == "LogNormal");
+
+  // 6. Run queued sweep via 'R' and verify clean 2D heatmap scene
+  app.handle_event(ftxui::Event::Character('R'));
+  app.jobs().wait();
+  app.poll_jobs_and_telemetry();
+  CHECK(app.session().find_cell(c_sw)->state == tvb::workbench::CellState::Clean);
+  CHECK(!app.session().find_cell(c_sw)->scenes.empty());
+
+  app.focus_cell(c_sw);
+  const std::string sw_frame = app.render_offscreen_ansi(148, 40, false);
+  CHECK(sw_frame.find("explore.run_sweep") != std::string::npos);
+  CHECK(sw_frame.find("\xF4\x8E\xBB\xAE") == std::string::npos);
+
+  // 7. Also verify stage badges in composer dropdown ([ANAT], [MOSA], [SPAC])
+  app.handle_event(ftxui::Event::Character('a'));
+  for (char ch : std::string("param.space")) {
+    app.handle_event(ftxui::Event::Character(ch));
+  }
+  const std::string comp_frame = app.render_offscreen_ansi(148, 40, false);
+  CHECK(comp_frame.find("[SPAC]") != std::string::npos);
+  app.handle_event(ftxui::Event::Escape);
+
+  app.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -542,6 +663,7 @@ int main() {
   test_session_stream_composer_and_chips();
   test_auto_rerun_stale_always_and_branching();
   test_queue_quit_confirm_resume_and_responsive();
+  test_from_scratch_and_fuzzy_param_picker();
 
   for (const auto& d : tui_temp_dirs_to_cleanup()) {
     std::error_code ec;
@@ -551,6 +673,6 @@ int main() {
     std::cerr << g_failures << " check(s) failed.\n";
     return 1;
   }
-  std::cout << "All 6 TUI test suite(s) passed.\n";
+  std::cout << "All 7 TUI test suite(s) passed.\n";
   return 0;
 }
