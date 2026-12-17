@@ -37,7 +37,7 @@ struct SpvSpan {
   size_t word_count = 0u;
 };
 
-#if defined(__EMSCRIPTEN__) || \
+#if defined(__EMSCRIPTEN__) || defined(TVB_DISABLE_VULKAN_SWEEP) || \
     (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 inline SpvSpan lookup_sweep_shader_spv(SweepShaderId, bool) { return {}; }
 inline SpvSpan lookup_model_shader_spv(int, bool) { return {}; }

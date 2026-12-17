@@ -20,16 +20,16 @@
 #include <TargetConditionals.h>
 #endif
 
-#if defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-#define TVB_IOS_SANDBOX 1
+#if (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(__ANDROID__)
+#define TVB_MOBILE_SANDBOX 1
 #else
-#define TVB_IOS_SANDBOX 0
+#define TVB_MOBILE_SANDBOX 0
 #endif
 
 #if defined(_WIN32)
 #include <windows.h>
 #include <winhttp.h>
-#elif !TVB_IOS_SANDBOX
+#elif !TVB_MOBILE_SANDBOX
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -147,7 +147,7 @@ bool invoke_custom_http_downloader(
   return fn(url, part_path, out_bytes, cancel_flag, progress_cb, out_err);
 }
 
-#if !defined(_WIN32) && !TVB_IOS_SANDBOX
+#if !defined(_WIN32) && !TVB_MOBILE_SANDBOX
 
 struct CurlWriteCtx {
   std::ofstream* ofs = nullptr;
@@ -573,9 +573,13 @@ DownloadResult download_url_to_file(const std::string& url,
     res.error = (cancel_flag && cancel_flag->load()) ? "Download cancelled." : "WinHTTP request failed.";
     return res;
   }
-#elif TVB_IOS_SANDBOX
+#elif TVB_MOBILE_SANDBOX
   fs::remove(part_path, ec);
+#if defined(__ANDROID__)
+  res.error = "No native Android HTTP downloader registered.";
+#else
   res.error = "No native iOS URLSession downloader registered.";
+#endif
   return res;
 #else
   std::string curl_err;

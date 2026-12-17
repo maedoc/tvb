@@ -26,7 +26,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#elif !defined(__EMSCRIPTEN__) && !(defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#elif !defined(__EMSCRIPTEN__) && !defined(__ANDROID__) && !(defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 #include <dlfcn.h>
 #endif
 
@@ -111,11 +111,11 @@ struct CustomDfunHandle {
           "CustomDfunHandle::load: n_parm must be >= 0");
     }
 
-#if defined(__EMSCRIPTEN__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
     (void)model_name;
     (void)signature;
     throw std::runtime_error(
-        "Runtime dynamic dfun loading is unsupported on WASM/iOS");
+        "Runtime dynamic dfun loading is unsupported on WASM/iOS/Android");
 #else
     tvb::tvb_generic_fn_t fn = nullptr;
     std::shared_ptr<void> lease;

@@ -26,6 +26,7 @@ option(TVB_BUILD_TUI "Build standalone terminal tvb-tui executable (Ghostty/Kitt
 option(TVB_GUI_BUILD_TESTS "Build tvb_gui unit and integration tests" ON)
 option(TVB_CPP_MULTI_ISA "Enable multi-ISA x86_64 dispatch (SSE4.2 + AVX2)" ON)
 option(TVB_CPP_NATIVE_ARCH "Build with -march=native (not portable)" OFF)
+option(TVB_ENABLE_VULKAN_SWEEP "Embed Vulkan SPIR-V GPU parameter sweep kernels" ON)
 
 set(TVB_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tvb_library" CACHE PATH "Path to tvb_library")
 set(TVB_CPP_DIR "${TVB_LIB_DIR}/tvb/simulator/backend/cpp")
@@ -346,7 +347,7 @@ set(TVB_GUI_CORE_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/workbench_session.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/session_dag.cpp"
 )
-if(NOT IOS AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+if(TVB_ENABLE_VULKAN_SWEEP AND NOT IOS AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
   if(EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp")
     list(APPEND TVB_GUI_CORE_SOURCES
       "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp"
@@ -363,6 +364,7 @@ if(_tvb_use_multi_isa_x86)
 endif()
 
 add_library(tvb_gui_core STATIC ${TVB_GUI_CORE_SOURCES})
+set_target_properties(tvb_gui_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_dependencies(tvb_gui_core tvb_gui_generated_models)
 
 target_include_directories(tvb_gui_core PUBLIC
@@ -377,13 +379,16 @@ target_compile_definitions(tvb_gui_core PUBLIC
   TVB_HAVE_BUILTIN_GEN=1
   TVB_HAVE_GEN_KERNELS_HPP=1
 )
+if(NOT TVB_ENABLE_VULKAN_SWEEP)
+  target_compile_definitions(tvb_gui_core PUBLIC TVB_DISABLE_VULKAN_SWEEP=1)
+endif()
 if(_tvb_use_multi_isa_x86)
   target_compile_definitions(tvb_gui_core PUBLIC TVB_MULTI_ISA_X86=1)
 endif()
 
 if(MSVC)
   target_compile_options(tvb_gui_core PRIVATE /O2 /fp:precise /wd4068)
-  if(EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp" AND NOT IOS AND NOT EMSCRIPTEN)
+  if(TVB_ENABLE_VULKAN_SWEEP AND EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp" AND NOT IOS AND NOT EMSCRIPTEN)
     set_source_files_properties("${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp"
       PROPERTIES COMPILE_OPTIONS "/O2;/GL-")
   endif()
@@ -405,7 +410,7 @@ else()
     endif()
   endif()
   target_compile_options(tvb_gui_core PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O3> -ffp-contract=off -Wno-unknown-pragmas ${_tvb_simd_flag})
-  if(EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp" AND NOT IOS AND NOT EMSCRIPTEN)
+  if(TVB_ENABLE_VULKAN_SWEEP AND EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp" AND NOT IOS AND NOT EMSCRIPTEN)
     set_source_files_properties("${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp"
       PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto")
   endif()
