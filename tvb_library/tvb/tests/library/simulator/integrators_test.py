@@ -333,3 +333,52 @@ def test_heun_stochastic_accepts_node_specific_nsig():
         )
 
 
+def test_integrators_clamp_only_non_integrated_state_variable():
+    """Clamping only a non-integrated state variable must not crash integration_bound_and_clamp."""
+    from tvb.basic.neotraits.api import Final
+    from tvb.datatypes.connectivity import Connectivity
+    from tvb.simulator import coupling, models, monitors, simulator
+
+    class NonIntModel(models.Model):
+        state_variables = ["v", "aux"]
+        non_integrated_variables = ["aux"]
+        _nvar = 2
+        cvar = numpy.array([0], dtype=numpy.int32)
+        stvar = numpy.array([0], dtype=numpy.int32)
+        state_variable_range = Final(default={"v": numpy.array([-1.0, 1.0]), "aux": numpy.array([0.0, 1.0])})
+        variables_of_interest = Final(default=("v", "aux"))
+
+        def dfun(self, state_variables, coupling, local_coupling=0.0):
+            return numpy.zeros_like(state_variables)
+
+        def update_state_variables_before_integration(self, state, coupling, local_coupling=0.0, stimulus=0.0):
+            return numpy.copy(state)
+
+    conn = Connectivity(
+        weights=numpy.zeros((2, 2)),
+        tract_lengths=numpy.zeros((2, 2)),
+        region_labels=numpy.array(["R0", "R1"]),
+        centres=numpy.zeros((2, 3)),
+        speed=numpy.array([4.0]),
+    )
+    conn.configure()
+
+    sim = simulator.Simulator(
+        model=NonIntModel(),
+        connectivity=conn,
+        coupling=coupling.Linear(a=numpy.array([0.0])),
+        integrator=integrators.HeunDeterministic(
+            dt=0.5,
+            clamped_state_variable_indices=numpy.array([1], dtype=int),
+            clamped_state_variable_values=numpy.array([[[0.5]]]),
+        ),
+        monitors=(monitors.Raw(),),
+        simulation_length=1.0,
+        backend="python",
+    ).configure()
+    (_, data), = sim.run()
+    assert data.shape == (2, 2, 2, 1)
+    numpy.testing.assert_allclose(data[:, 1, :, :], 0.5)
+
+
+

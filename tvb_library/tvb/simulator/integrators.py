@@ -155,10 +155,14 @@ class Integrator(HasTraits):
                         integration_state_variable_indices.index(bound_sv_ind))
                     # ...and the corresponding boundaries
                     integration_state_variable_boundaries.append(bounds)
-            self._bounded_integration_state_variable_indices = \
-                numpy.array(bounded_integration_state_variable_indices)
-            self._integration_state_variable_boundaries = \
-                numpy.array(integration_state_variable_boundaries)
+            if bounded_integration_state_variable_indices:
+                self._bounded_integration_state_variable_indices = \
+                    numpy.array(bounded_integration_state_variable_indices, dtype=int)
+                self._integration_state_variable_boundaries = \
+                    numpy.array(integration_state_variable_boundaries)
+            else:
+                self._bounded_integration_state_variable_indices = None
+                self._integration_state_variable_boundaries = None
         if self.clamped_state_variable_values is not None:
             # If there are any clamped values...
             clamped_integration_state_variable_indices = []
@@ -173,10 +177,14 @@ class Integrator(HasTraits):
                         integration_state_variable_indices.index(clamp_sv_ind))
                     # ...and the corresponding clamped value
                     clamped_integration_state_variable_values.append(clampval)
-            self._clamped_integration_state_variable_indices = \
-                numpy.array(clamped_integration_state_variable_indices)
-            self._clamped_integration_state_variable_values = \
-                numpy.array(clamped_integration_state_variable_values)
+            if clamped_integration_state_variable_indices:
+                self._clamped_integration_state_variable_indices = \
+                    numpy.array(clamped_integration_state_variable_indices, dtype=int)
+                self._clamped_integration_state_variable_values = \
+                    numpy.array(clamped_integration_state_variable_values)
+            else:
+                self._clamped_integration_state_variable_indices = None
+                self._clamped_integration_state_variable_values = None
 
     def _bound_state(self, X, indices, boundaries):
         for sv_ind, sv_bounds in zip(indices, boundaries):
