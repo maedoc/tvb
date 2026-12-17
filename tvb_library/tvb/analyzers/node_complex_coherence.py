@@ -133,8 +133,12 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
     tpts = time_series.data.shape[0]
     time_series_length = tpts * time_series.sample_period
 
-    if len(time_series.data.shape) > 2:
-        time_series_data = numpy.squeeze((time_series.data.mean(axis=-1)).mean(axis=1))
+    if time_series.data.ndim == 4:
+        time_series_data = (time_series.data.mean(axis=-1)).mean(axis=1)
+    elif time_series.data.ndim == 3:
+        time_series_data = time_series.data.mean(axis=1)
+    else:
+        time_series_data = time_series.data
 
     # Divide time-series into epochs, no overlapping
     if epoch_length > 0.0:
@@ -145,6 +149,7 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
     else:
         epoch_length = time_series_length
         nepochs = int(numpy.ceil(time_series_length / epoch_length))
+        epoch_tpts = tpts
 
     # Segment time-series, overlapping if necessary
     nseg = int(numpy.floor(time_series_length / segment_length))
@@ -154,7 +159,8 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
         nseg = int(numpy.floor((tpts - seg_tpts) / seg_shift_tpts) + 1)
     else:
         segment_length = time_series_length
-        seg_tpts = time_series_data.shape[0]
+        seg_tpts = tpts
+        seg_shift_tpts = seg_tpts
 
     # Frequency
     nfreq = int(numpy.min([max_freq, numpy.floor((seg_tpts + zeropad) / 2.0) + 1]))
@@ -176,6 +182,8 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
         window_func = eval("".join(("numpy.", window_function)))
         win = window_func(seg_tpts)
         window_mask = (numpy.kron(numpy.ones((time_series_data.shape[1], 1)), win)).T
+    else:
+        window_mask = 1.0
 
     nave = 0
 
@@ -189,23 +197,24 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
                 ts = sp_signal.detrend(ts, axis=0)
 
             datalocfft = numpy.fft.fft(ts * window_mask, axis=0)
-            datalocfft = numpy.matrix(datalocfft)
 
             for f in numpy.arange(nfreq):  # for all frequencies
+                x = datalocfft[f, :]
+                x_outer = numpy.outer(x, x.conj())
                 if npat == 1:
                     if not average_segments:
-                        cs[:, :, f, i] += numpy.conjugate(datalocfft[f, :].conj().T * datalocfft[f, :])
-                        av[:, f, i] += numpy.conjugate(datalocfft[f, :].conj().T)
+                        cs[:, :, f, i] += x_outer
+                        av[:, f, i] += x
                     else:
-                        cs[:, :, f] += numpy.conjugate(datalocfft[f, :].conj().T * datalocfft[f, :])
-                        av[:, f] += numpy.conjugate(datalocfft[f, :].conj().T)
+                        cs[:, :, f] += x_outer
+                        av[:, f] += x
                 else:
                     if not average_segments:
-                        cs[:, :, f, j, i] = numpy.conjugate(datalocfft[f, :].conj().T * datalocfft[f, :])
-                        av[:, f, j, i] = numpy.conjugate(datalocfft[f, :].conj().T)
+                        cs[:, :, f, j, i] = x_outer
+                        av[:, f, j, i] = x
                     else:
-                        cs[:, :, f, j] += numpy.conjugate(datalocfft[f, :].conj().T * datalocfft[f, :])
-                        av[:, f, j] += numpy.conjugate(datalocfft[f, :].conj().T)
+                        cs[:, :, f, j] += x_outer
+                        av[:, f, j] += x
             del datalocfft
 
         nave += 1.0
@@ -225,31 +234,31 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
             if npat == 1:
                 if not average_segments:
                     for i in numpy.arange(nseg):
-                        cs[:, :, f, i] = cs[:, :, f, i] - av[:, f, i] * av[:, f, i].conj().T
+                        cs[:, :, f, i] = cs[:, :, f, i] - numpy.outer(av[:, f, i], av[:, f, i].conj())
                 else:
-                    cs[:, :, f] = cs[:, :, f] - av[:, f] * av[:, f].conj().T
+                    cs[:, :, f] = cs[:, :, f] - numpy.outer(av[:, f], av[:, f].conj())
             else:
                 if not average_segments:
                     for i in numpy.arange(nseg):
                         for j in numpy.arange(nepochs):
-                            cs[:, :, f, j, i] = cs[:, :, f, j, i] - av[:, f, j, i] * av[:, f, j, i].conj().T
+                            cs[:, :, f, j, i] = cs[:, :, f, j, i] - numpy.outer(av[:, f, j, i], av[:, f, j, i].conj())
 
                 else:
                     for j in numpy.arange(nepochs):
-                        cs[:, :, f, j] = cs[:, :, f, j] - av[:, f, j] * av[:, f, j].conj().T
+                        cs[:, :, f, j] = cs[:, :, f, j] - numpy.outer(av[:, f, j], av[:, f, j].conj())
 
     # Compute Complex Coherence
     ndim = len(cs.shape)
     if ndim == 3:
         for i in numpy.arange(cs.shape[2]):
-            temp = numpy.array(cs[:, :, i])
-            coh[:, :, i] = cs[:, :, i] / numpy.sqrt(temp.diagonal().conj().T * temp.diagonal())
+            diag = cs[:, :, i].diagonal().real
+            coh[:, :, i] = cs[:, :, i] / numpy.sqrt(numpy.outer(diag, diag))
 
     elif ndim == 4:
         for i in numpy.arange(cs.shape[2]):
             for j in numpy.arange(cs.shape[3]):
-                temp = numpy.array(numpy.squeeze(cs[:, :, i, j]))
-                coh[:, :, i, j] = temp / numpy.sqrt(temp.diagonal().conj().T * temp.diagonal().T)
+                diag = cs[:, :, i, j].diagonal().real
+                coh[:, :, i, j] = cs[:, :, i, j] / numpy.sqrt(numpy.outer(diag, diag))
 
     log.debug("result")
     log.debug(narray_describe(cs))
