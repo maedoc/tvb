@@ -766,3 +766,38 @@ def test_compile_mosaic_simulator_for_mc_empty_monitors_falls_back_to_raw():
     assert np.all(np.isfinite(res_np.features))
     np.testing.assert_allclose(res_cpp_sim.features, res_cpp_net.features, rtol=1e-6, atol=1e-6)
 
+
+@pytest.mark.skipif(not _has_cpp_infer(), reason="_cpp.infer is unavailable")
+def test_features_pipeline_high_order_moments_mc_not_implemented_and_auto_fallback():
+    """moments(order > 4) must raise NotImplementedError in MC lowering and fall back cleanly under backend='auto'."""
+    from tvb.inference.npe import sample_prior_predictive
+
+    sn = mosaic.Subnetwork(
+        name="ctx",
+        model=models.Generic2dOscillator(),
+        nnodes=2,
+        scheme=integrators.HeunDeterministic(dt=0.5),
+    )
+    net = mosaic.NetworkSet(subnets=[sn]).configure()
+    sim = mosaic.Simulator(
+        nets=net,
+        monitors=[monitors.Raw()],
+        simulation_length=20.0,
+    ).configure()
+    fp_m5 = FeaturePipeline(["moments"], feature_params={"order": 5})
+
+    with pytest.raises(NotImplementedError):
+        fp_m5.compile_mc_specs()
+    with pytest.raises(NotImplementedError):
+        compile_simulator_for_mc(sim, ["ctx.a"], fp_m5, simulation_length=20.0)
+
+    prior = BoxUniform([-0.5], [0.5], names=["ctx.a"])
+    res_np = sample_prior_predictive(
+        sim, prior, feature_pipeline=fp_m5, n_sims=2, seed=11, simulation_length=20.0, backend="numpy"
+    )
+    res_auto = sample_prior_predictive(
+        sim, prior, feature_pipeline=fp_m5, n_sims=2, seed=11, simulation_length=20.0, backend="auto"
+    )
+    assert res_auto.features.shape == res_np.features.shape == (2, 12)
+    np.testing.assert_allclose(res_auto.features, res_np.features, rtol=1e-6, atol=1e-6)
+

@@ -4831,3 +4831,67 @@ def test_sweep_result_features_online_windowed_parity():
     assert f_1win["temporal_moments"].shape == (1, 5, 2, 2)
     assert f_1win["psd_raw"].shape[:3] == (1, 2, 2)
 
+
+def test_sweep_result_features_offline_psd_raw_strips_freq_header():
+    """Unwindowed SweepResult.features(['psd_raw']) offline fallback must strip the leading freq header row."""
+    from tvb.simulator.backend.cpp import CppBackend
+
+    dt = 0.1
+    m = models.Generic2dOscillator(variables_of_interest=["V", "W"])
+    m.configure()
+    sn = Subnetwork(
+        name="ctx",
+        model=m,
+        scheme=integrators.HeunDeterministic(dt=dt),
+        nnodes=2,
+    ).configure()
+    ns = NetworkSet(subnets=[sn], projections=[]).configure()
+
+    be = CppBackend()
+    fs = 1000.0 / dt
+    res_onl = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=100,
+        width=1,
+        n_workers=1,
+        monitor="features",
+        features=["psd_raw"],
+        feature_params={"fs": fs},
+        retain_traces=False,
+        device="cpu",
+    )
+    res_off = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=100,
+        width=1,
+        n_workers=1,
+        monitor="tavg",
+        retain_traces=True,
+        device="cpu",
+    )
+
+    for svar in (0, 1):
+        onl = res_onl.features(["psd_raw"], svar=svar)["psd_raw"]
+        off = res_off.features(["psd_raw"], svar=svar, fs=fs)["psd_raw"]
+        off_py = res_off.features(["psd_raw"], svar=svar, fs=fs, use_cpp=False)["psd_raw"]
+        off_empty_w = res_off.features(["psd_raw"], svar=svar, fs=fs, windows_ms=[])["psd_raw"]
+        assert onl.shape == (2, 2, 51)
+        assert off.shape == onl.shape
+        assert off_py.shape == onl.shape
+        assert off_empty_w.shape == onl.shape
+        np.testing.assert_allclose(off, onl, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(off_py, onl, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(off_empty_w, onl, rtol=1e-6, atol=1e-6)
+
+    # Windowed offline psd_raw has no leading freq header and must keep all windows
+    off_win = res_off.features(
+        ["psd_raw"],
+        svar=0,
+        fs=fs,
+        windows_ms=[(0.0, 5.0), (5.0, 10.0)],
+        times_ms=res_off.times,
+    )["psd_raw"]
+    assert off_win.shape == (2, 2, 2, 26)
+

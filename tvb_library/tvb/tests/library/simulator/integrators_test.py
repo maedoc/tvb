@@ -445,3 +445,81 @@ def test_integrators_reconfigure_boundaries_uses_model_indices_idempotently():
     (_, data), = sim.run()
     numpy.testing.assert_allclose(data[0, :, 0, 0], [4.5, 1.0])
 
+
+def test_integrators_stimulus_masked_for_non_integrated_variables():
+    """Integrator.integrate must mask (nvar, ...) stimulus to state_variable_mask while keeping full stimulus in pre-update."""
+    from tvb.basic.neotraits.api import Final
+    from tvb.datatypes import connectivity, equations, patterns
+    from tvb.simulator import coupling, models, monitors, simulator
+
+    class NonIntStimModel(models.Model):
+        state_variables = ["v", "w", "aux"]
+        non_integrated_variables = ["aux"]
+        _nvar = 3
+        cvar = numpy.array([0], dtype=numpy.int32)
+        stvar = numpy.array([0], dtype=numpy.int32)
+        state_variable_range = Final(
+            default={
+                "v": numpy.array([-1.0, 1.0]),
+                "w": numpy.array([-1.0, 1.0]),
+                "aux": numpy.array([0.0, 1.0]),
+            }
+        )
+        variables_of_interest = Final(default=("v", "w", "aux"))
+
+        def dfun(self, state_variables, coupling, local_coupling=0.0):
+            return numpy.zeros_like(state_variables)
+
+        def update_state_variables_before_integration(self, state, coupling, local_coupling=0.0, stimulus=0.0):
+            if numpy.ndim(stimulus) > 0:
+                assert stimulus.shape[0] == self.nvar
+            return numpy.copy(state)
+
+    class SingleIntNonIntModel(models.Model):
+        state_variables = ["v", "aux"]
+        non_integrated_variables = ["aux"]
+        _nvar = 2
+        cvar = numpy.array([0], dtype=numpy.int32)
+        stvar = numpy.array([0], dtype=numpy.int32)
+        state_variable_range = Final(
+            default={"v": numpy.array([-1.0, 1.0]), "aux": numpy.array([0.0, 1.0])}
+        )
+        variables_of_interest = Final(default=("v", "aux"))
+
+        def dfun(self, state_variables, coupling, local_coupling=0.0):
+            assert state_variables.shape[0] == 1
+            return numpy.zeros_like(state_variables)
+
+    conn = connectivity.Connectivity(
+        weights=numpy.zeros((2, 2)),
+        tract_lengths=numpy.zeros((2, 2)),
+        region_labels=numpy.array(["R0", "R1"]),
+        centres=numpy.zeros((2, 3)),
+        speed=numpy.array([4.0]),
+    )
+    conn.configure()
+
+    stim = patterns.StimuliRegion(
+        temporal=equations.PulseTrain(parameters={"onset": 0.0, "T": 10.0, "tau": 5.0, "amp": 1.0}),
+        connectivity=conn,
+        weight=numpy.array([1.0, 0.0]),
+    )
+
+    for model_cls, exp_shape in ((NonIntStimModel, (2, 3, 2, 1)), (SingleIntNonIntModel, (2, 2, 2, 1))):
+        sim = simulator.Simulator(
+            model=model_cls(),
+            connectivity=conn,
+            coupling=coupling.Linear(a=numpy.array([0.0])),
+            integrator=integrators.HeunDeterministic(dt=0.5),
+            stimulus=stim,
+            monitors=(monitors.Raw(),),
+            simulation_length=1.0,
+            initial_conditions=numpy.zeros((1, model_cls._nvar, 2, 1)),
+            backend="python",
+        ).configure()
+        (_, data), = sim.run()
+        assert data.shape == exp_shape
+        numpy.testing.assert_allclose(data[:, 0, 0, 0], [0.0, 0.5], rtol=1e-12, atol=1e-12)
+        numpy.testing.assert_allclose(data[:, 1:, :, :], 0.0, atol=1e-12)
+        numpy.testing.assert_allclose(data[:, 0, 1, 0], 0.0, atol=1e-12)
+

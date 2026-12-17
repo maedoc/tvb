@@ -259,3 +259,39 @@ def test_priors_truncnorm_far_tail_log_prob_no_cancellation():
             lp_prod_np = prod._log_prob_2d_numpy(xs_prod)
             np.testing.assert_allclose(lp_prod_cpp, lp_prod_np, rtol=1e-12, atol=1e-12)
 
+
+def test_priors_truncnorm_moments_no_tail_cancellation():
+    import warnings
+
+    cases = [
+        # (mu, sigma, lo, hi, approx_std)
+        (0.0, 1.0, 500.0, 501.0, 1.0 / 500.0),
+        (0.0, 1.0, 1000.0, 1001.0, 1.0 / 1000.0),
+        (0.0, 1.0, 1e5, 1e5 + 1e-3, 1e-5),
+        (0.0, 1.0, 1e8, 1e8 + 1e-3, 1e-8),
+        (0.0, 1.0, 1e10, 1e10 + 1e-4, 1e-10),
+        (0.0, 1.0, -1e10 - 1e-4, -1e10, 1e-10),
+        (0.0, 1.0, -1e-12, 1e-12, 2e-12 / np.sqrt(12.0)),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for mu, sigma, lo, hi, exp_std in cases:
+            tn = TruncatedNormal(mu, sigma, lo, hi)
+            m = float(tn.mean[0])
+            sd = float(tn.std[0])
+            assert np.isfinite(m) and np.isfinite(sd)
+            assert lo <= m <= hi
+            assert 0.0 < sd <= 0.5 * (hi - lo)
+            assert np.isclose(sd, exp_std, rtol=1e-4, atol=0.0)
+
+        tn_sample = TruncatedNormal(0.0, 1.0, 500.0, 501.0)
+        draws = tn_sample.sample(20000, seed=42)[:, 0]
+        assert abs(float(tn_sample.mean[0]) - float(draws.mean())) < 5e-5
+        assert np.isclose(float(tn_sample.std[0]), float(draws.std()), rtol=0.03)
+
+        prod = ProductPrior([TruncatedNormal(0.0, 1.0, 1e5, 1e5 + 1e-3, name="t"), Normal(0.0, 1.0, name="n")])
+        assert np.all(np.isfinite(prod.mean))
+        assert np.all(np.isfinite(prod.std))
+        assert 1e5 <= float(prod.mean[0]) <= 1e5 + 1e-3
+        assert np.isclose(float(prod.std[0]), 1e-5, rtol=1e-4)
+

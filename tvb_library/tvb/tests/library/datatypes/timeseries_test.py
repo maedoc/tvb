@@ -161,3 +161,39 @@ class TestTimeseries(BaseTestCase):
         assert bold_diff.time.shape == (ts.data.shape[0] - 1,)
         numpy.testing.assert_allclose(bold_diff.time, bold_none.time[1:], rtol=1e-12, atol=1e-12)
         assert numpy.all(numpy.diff(bold_diff.time) > 0)
+
+    def test_analyzers_info_sampen_template_alignment(self):
+        from tvb.analyzers.info import sampen
+
+        # Constant and strictly periodic signals must satisfy c2 == c1 -> p == 1.0, SampEn == 0.0
+        e_c, p_c, c2_c, c1_c = sampen(numpy.zeros(5), m=2, r=0.1, qse=False, info=True)
+        assert (int(c2_c), int(c1_c)) == (3, 3)
+        assert numpy.isclose(p_c, 1.0)
+        assert numpy.isclose(e_c, 0.0, atol=1e-12)
+
+        y_alt = numpy.array([0.0, 1.0, 0.0, 1.0, 0.0, 1.0])
+        e_a, p_a, c2_a, c1_a = sampen(y_alt, m=2, r=0.1, qse=False, info=True)
+        assert (int(c2_a), int(c1_a)) == (2, 2)
+        assert numpy.isclose(p_a, 1.0)
+        assert numpy.isclose(e_a, 0.0, atol=1e-12)
+
+        # General non-periodic oracle: verify exact N - m template counts against Richman & Moorman (2000)
+        y = numpy.array([0.0, 0.05, 0.5, 0.0, 0.05, 0.9, 0.0, 0.05, 0.5])
+        m, r = 2, 0.1
+        n_tpl = len(y) - m
+        ref_c1 = sum(
+            1
+            for i in range(n_tpl)
+            for j in range(i + 1, n_tpl)
+            if numpy.max(numpy.abs(y[i : i + m] - y[j : j + m])) < r
+        )
+        ref_c2 = sum(
+            1
+            for i in range(n_tpl)
+            for j in range(i + 1, n_tpl)
+            if numpy.max(numpy.abs(y[i : i + m + 1] - y[j : j + m + 1])) < r
+        )
+        e_g, p_g, c2_g, c1_g = sampen(y, m=m, r=r, qse=False, info=True)
+        assert (int(c2_g), int(c1_g)) == (ref_c2, ref_c1)
+        assert numpy.isclose(p_g, ref_c2 / ref_c1)
+        assert numpy.isclose(e_g, -numpy.log(ref_c2 / ref_c1))

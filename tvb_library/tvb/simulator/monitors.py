@@ -636,7 +636,7 @@ class Projection(Monitor):
             self.rmap = surf.region_mapping
         else:
             # assume all cortical if no info
-            if conn.cortical.size == 0:
+            if conn.cortical is None or conn.cortical.size == 0:
                 conn.cortical = numpy.array([True] * conn.weights.shape[0])
             non_cortical_indices, = numpy.where(~conn.cortical)
             cortical_indices, = numpy.where(conn.cortical)
@@ -650,15 +650,13 @@ class Projection(Monitor):
 
         have_subcortical = len(non_cortical_indices) > 0
 
-        # determine source space for cortical sources
-        if using_cortical_surface:
-            sources = {'loc': surf.vertices, 'ori': surf.vertex_normals}
-        else:
-            sources = {'loc': conn.centres[conn.cortical], 'ori': conn.orientations[conn.cortical]}
-
         # compute analytic if not provided
         if not hasattr(self, 'projection'):
             self.log.debug('Precomputed projection not unavailable, using analytic approximation.')
+            if using_cortical_surface:
+                sources = {'loc': surf.vertices, 'ori': surf.vertex_normals}
+            else:
+                sources = {'loc': conn.centres[conn.cortical], 'ori': conn.orientations[conn.cortical]}
             self._gain = self.analytic(**sources)
 
         # reduce to region lead field if region sim

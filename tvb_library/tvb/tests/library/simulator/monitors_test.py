@@ -589,6 +589,62 @@ def test_monitors_progress_logger_rounds_istep(caplog):
     sim_def.run()
 
 
+def test_monitors_projection_handles_missing_cortical_flag():
+    """Projection.config_for_sim must assume all cortical when connectivity.cortical is None."""
+    from tvb.datatypes import projections
+    from tvb.simulator import integrators, simulator
+
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(4)
+    conn.configure()
+    assert conn.cortical is None
+
+    sens = sensors.SensorsEEG(
+        locations=numpy.array([[0.0, 0.0, 2.0], [0.0, 2.0, 0.0]]),
+        labels=numpy.array(["E0", "E1"]),
+    )
+    rm = RegionMapping(array_data=numpy.arange(4), connectivity=conn)
+
+    # 1. Precomputed projection (with orientations also omitted)
+    conn_no_ori = connectivity.Connectivity(
+        weights=conn.weights.copy(),
+        tract_lengths=conn.tract_lengths.copy(),
+        centres=conn.centres.copy(),
+        region_labels=conn.region_labels.copy(),
+    )
+    conn_no_ori.configure()
+    assert conn_no_ori.cortical is None and conn_no_ori.orientations is None
+    proj = projections.ProjectionSurfaceEEG(projection_data=numpy.ones((2, 4)))
+    eeg_proj = monitors.EEG(
+        sensors=sens,
+        region_mapping=RegionMapping(array_data=numpy.arange(4), connectivity=conn_no_ori),
+        projection=proj,
+        obsnoise=None,
+        period=1.0,
+    )
+    sim_proj = simulator.Simulator(
+        connectivity=conn_no_ori,
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(eeg_proj,),
+        simulation_length=1.0,
+    ).configure()
+    assert eeg_proj.gain.shape == (2, 4)
+    numpy.testing.assert_array_equal(conn_no_ori.cortical, numpy.ones(4, dtype=bool))
+    (_, d_proj), = sim_proj.run()
+    assert d_proj.shape == (1, 1, 2, 1)
+
+    # 2. Analytic projection with surrogate connectivity (cortical=None, orientations present)
+    eeg_ana = monitors.EEG(sensors=sens, region_mapping=rm, obsnoise=None, period=1.0)
+    simulator.Simulator(
+        connectivity=conn,
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(eeg_ana,),
+        simulation_length=1.0,
+    ).configure()
+    assert eeg_ana.gain.shape == (2, 4)
+    assert numpy.all(numpy.isfinite(eeg_ana.gain))
+
+
 
 
 

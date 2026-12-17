@@ -225,6 +225,8 @@ class Integrator(HasTraits):
         return X
 
     def integrate(self, X, model, coupling, local_coupling, stimulus):
+        if model.has_nonint_vars and numpy.ndim(stimulus) > 0 and numpy.shape(stimulus)[0] == model.nvar:
+            stimulus = stimulus[model.state_variable_mask]
         X[model.state_variable_mask] = self.scheme(X[model.state_variable_mask],
                                                    model.dfun, coupling, local_coupling, stimulus)
         return X

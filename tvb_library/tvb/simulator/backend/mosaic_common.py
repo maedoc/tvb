@@ -219,9 +219,13 @@ class SweepResult:
         if str_feats:
             # Batch C++ path over (time, sweep, node)
             ts_t = np.moveaxis(ts, -1, 0)        # (time, sweep, node)
+            has_req_win = bool(params.get("windows_ms"))
             for k, val in _feat.compute_features(
                     ts_t, str_feats, fs=fs, **params):
-                out[k] = np.asarray(val, dtype=np.float64)
+                arr = np.asarray(val, dtype=np.float64)
+                if k == "psd_raw" and not has_req_win and arr.ndim >= 2 and arr.shape[0] >= 1:
+                    arr = arr[1:]
+                out[k] = arr
         for k in call_feats:
             res = np.empty(ts.shape[:2], dtype=np.float64)
             for si in range(ts.shape[0]):
@@ -705,6 +709,17 @@ def _validate_host_monitor_snapshot_compat(
                 )
 
 
+def _project_gain(gain: np.ndarray, data_sel: np.ndarray, is_wide: bool) -> np.ndarray:
+    """Apply 2D sensor gain to ``(T, V, S, ...)`` while preserving wide sweep lanes."""
+    gain_arr = np.asarray(gain, dtype=data_sel.dtype)
+    if not is_wide:
+        data_2d = data_sel.sum(axis=-1)
+        return np.einsum("ij,tkj->tki", gain_arr, data_2d)[..., np.newaxis]
+    if data_sel.ndim == 5:
+        data_sel = data_sel.sum(axis=-2)
+    return np.einsum("ij,tkjw->tkiw", gain_arr, data_sel)
+
+
 def _apply_monitors(
     raw_outputs: list,
     monitors: list,
@@ -718,6 +733,7 @@ def _apply_monitors(
     kernel_streams: Optional[dict] = None,
     step1_raw_outputs: Optional[list] = None,
     step_offset: int = 0,
+    is_wide: bool = False,
 ) -> list:
     """Transform per-subnet (times, data, ctavg) tuples into monitor-dispatched output.
 
@@ -837,10 +853,7 @@ def _apply_monitors(
                             if (voi_raw is not None and np.asarray(voi_raw).size > 0)
                             else src_d
                         )
-                        gain = np.asarray(m.gain, dtype=data_sel.dtype)
-                        data_2d = data_sel.sum(axis=-1)
-                        projected = np.einsum('ij,tkj->tki', gain, data_2d)
-                        proj_times, proj_data = src_t, projected[..., np.newaxis]
+                        proj_times, proj_data = src_t, _project_gain(m.gain, data_sel, is_wide)
                     # Aggregate to exact complete monitor periods (M-04)
                     if eff_cs > 0 and getattr(m, 'period', None):
                         istep = max(1, int(round(float(m.period) / dt)))
@@ -854,7 +867,7 @@ def _apply_monitors(
                 if should_merge:
                     per_subnet.append((times, data))
                 else:
-                    per_subnet.append((times, data.mean(axis=-2, keepdims=True)))
+                    per_subnet.append((times, data.mean(axis=2, keepdims=True)))
             elif isinstance(m, Bold):
                 # Kernel engine stream (C++ side convolution) when available
                 if kernel_streams and monitor_index in kernel_streams:
@@ -972,7 +985,7 @@ def _apply_monitors(
                     if si < len(spatial_per_sn) and spatial_per_sn[si].ndim == 4 and spatial_per_sn[si].shape[2] > 0:
                         sa_data = spatial_per_sn[si]
                     elif hasattr(m, 'spatial_mean'):
-                        sa_data = np.einsum('ij,tkjm->tkim', m.spatial_mean, data)
+                        sa_data = np.einsum('ij,tkj...->tki...', m.spatial_mean, data)
                     else:
                         sa_data = data
                     # Aggregate chunks to match monitor period
@@ -1169,10 +1182,7 @@ def _apply_monitors(
                 voi_raw = getattr(m, "variables_of_interest", None)
                 if voi_raw is not None and np.asarray(voi_raw).size > 0:
                     data_m = data_m[:, np.asarray(voi_raw, dtype=np.intp), :, :]
-                gain = np.asarray(m.gain, dtype=data_m.dtype)
-                data_2d = data_m.sum(axis=-1)  # (T, n_voi, total_nodes)
-                projected = np.einsum('ij,tkj->tki', gain, data_2d)
-                proj_data = projected[..., np.newaxis]
+                proj_data = _project_gain(m.gain, data_m, is_wide)
                 if eff_cs_m > 0 and getattr(m, 'period', None):
                     istep = max(1, int(round(float(m.period) / dt)))
                     if eff_cs_m < istep or (use_step1_m and istep >= 1):
@@ -1307,7 +1317,8 @@ def _merge_subnet_outputs(
     n_chunks = len(merged_times)
     n_voi = per_subnet[0][1].shape[1]
 
-    merged_data = np.zeros((n_chunks, n_voi, total_nodes, 1), dtype=np.float32)
+    trailing_shape = per_subnet[0][1].shape[3:]
+    merged_data = np.zeros((n_chunks, n_voi, total_nodes, *trailing_shape), dtype=np.float32)
     for si, (t, d) in zip(subnet_infos, per_subnet):
         # d shape: (T, n_voi, n_subnet_nodes, 1)
         merged_data[:, :, si.node_indices, :] = d
@@ -1346,7 +1357,7 @@ def _merge_and_spatial_average(
     # spatial_mean: (n_areas, total_nodes)
     sm = np.asarray(spatial_mean, dtype=data.dtype)
     # einsum: (n_areas, total_nodes) @ (T, n_voi, total_nodes, 1) -> (T, n_voi, n_areas, 1)
-    spatial = np.einsum('ij,tkjm->tkim', sm, data)
+    spatial = np.einsum('ij,tkj...->tki...', sm, data)
     return [(times, spatial)]
 
 

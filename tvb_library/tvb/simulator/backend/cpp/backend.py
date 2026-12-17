@@ -2213,6 +2213,7 @@ class CompiledCppSim:
                     bold_states=self._bold_states,
                     kernel_streams=kernel_streams or None,
                     step_offset=int(step_offset),
+                    is_wide=is_wide,
                 )
                 return outputs, subnet_results
             return [kernel_streams[mi] for mi in range(len(monitors))], subnet_results
@@ -2278,6 +2279,7 @@ class CompiledCppSim:
             kernel_streams=host_shortcuts or None,
             step1_raw_outputs=raw_outputs,
             step_offset=int(step_offset),
+            is_wide=is_wide,
         )
         for mi, stream in kernel_streams.items():
             outputs[mi] = stream

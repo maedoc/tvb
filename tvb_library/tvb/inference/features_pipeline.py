@@ -1197,7 +1197,12 @@ class FeaturePipeline(ReprHTMLMixin):
                 if not isinstance(fn, str):
                     return -1
                 sp = ir.get_feature_spec(fn)
-                if sp is None or not sp.supports_pipeline or sp.canonical_name != fn:
+                if (
+                    sp is None
+                    or not sp.supports_pipeline
+                    or sp.canonical_name != fn
+                    or (fn == "moments" and int(self.order) > 4)
+                ):
                     return -1
                 fl = ir.resolve_feature_layout(
                     fn,
@@ -1237,6 +1242,17 @@ class FeaturePipeline(ReprHTMLMixin):
             total += d_f
         return int(total)
 
+    def _ensure_mc_cpp_supported(self) -> None:
+        """Raise NotImplementedError when the pipeline requires Python-only execution."""
+        if self.has_only_callables():
+            raise NotImplementedError(
+                "Custom Python callable features cannot run online in C++ MonteCarloSweepRunner."
+            )
+        if self._has_high_order_moments():
+            raise NotImplementedError(
+                "Feature 'moments' with order > 4 is Python-only and cannot run online in C++ MonteCarloSweepRunner."
+            )
+
     def compile_mc_specs(
         self,
         *,
@@ -1247,10 +1263,7 @@ class FeaturePipeline(ReprHTMLMixin):
         cpp = _get_cpp()
         if cpp is None:
             raise ImportError("C++ extension '_cpp.infer' is unavailable.")
-        if self.has_only_callables():
-            raise NotImplementedError(
-                "Custom Python callable features cannot run online in C++ MonteCarloSweepRunner."
-            )
+        self._ensure_mc_cpp_supported()
 
         specs = []
         offset = 0
@@ -1963,10 +1976,7 @@ def compile_simulator_for_mc(
 
     if feature_pipeline is None:
         feature_pipeline = FeaturePipeline(["mean", "std"])
-    if feature_pipeline.has_only_callables():
-        raise NotImplementedError(
-            "FeaturePipeline contains Python callables unsupported by C++ MonteCarloSweepRunner."
-        )
+    feature_pipeline._ensure_mc_cpp_supported()
 
     pnames = [str(p) for p in param_names]
     if not pnames:

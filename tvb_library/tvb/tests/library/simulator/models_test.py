@@ -746,3 +746,57 @@ def test_models_reduced_set_per_node_derived_parameters():
         assert y.shape == (4, len(model_inst.variables_of_interest), 4, 3)
         assert numpy.all(numpy.isfinite(y))
 
+
+def test_wilson_cowan_per_node_shift_sigmoid_parity():
+    from tvb.datatypes import connectivity
+    from tvb.simulator import coupling, integrators, monitors, simulator
+    from tvb.simulator.models.wilson_cowan import WilsonCowan
+
+    shift_nodes = numpy.array([True, False])
+    m_vec = WilsonCowan(shift_sigmoid=shift_nodes.reshape(-1, 1))
+    m_vec.configure()
+
+    sv = numpy.array([[[0.5], [0.5]], [[0.2], [0.2]]])
+    c_in = numpy.zeros((2, 2, 1))
+    deriv_vec = m_vec.dfun(sv, c_in)
+    for idx, flag in enumerate(shift_nodes):
+        m_scalar = WilsonCowan(shift_sigmoid=numpy.array([bool(flag)]))
+        m_scalar.configure()
+        deriv_i = m_scalar.dfun(sv[:, idx : idx + 1, :], c_in[:, idx : idx + 1, :])
+        numpy.testing.assert_allclose(
+            deriv_vec[:, idx : idx + 1, :],
+            deriv_i,
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+    w = numpy.array([[0.0, 0.2], [0.2, 0.0]])
+    d = numpy.array([[0.0, 4.0], [4.0, 0.0]])
+    ic = numpy.broadcast_to(
+        numpy.array([0.4, 0.2])[None, :, None, None], (4, 2, 2, 1)
+    ).copy()
+
+    def _make_sim(backend):
+        conn = connectivity.Connectivity(
+            weights=w.copy(),
+            tract_lengths=d.copy(),
+            speed=numpy.array([4.0]),
+            region_labels=numpy.array(["r0", "r1"]),
+            centres=numpy.zeros((2, 3)),
+        )
+        return simulator.Simulator(
+            model=WilsonCowan(shift_sigmoid=shift_nodes.copy()),
+            connectivity=conn,
+            coupling=coupling.Linear(a=numpy.array([0.05])),
+            integrator=integrators.HeunDeterministic(dt=0.05),
+            monitors=(monitors.Raw(),),
+            initial_conditions=ic.copy(),
+            simulation_length=0.25,
+            backend=backend,
+        ).configure()
+
+    [(t_py, y_py)] = _make_sim("python").run()
+    [(t_cpp, y_cpp)] = _make_sim("cpp").run()
+    numpy.testing.assert_allclose(t_py, t_cpp, rtol=1e-12, atol=1e-12)
+    numpy.testing.assert_allclose(y_py, y_cpp, rtol=1e-5, atol=1e-5)
+
