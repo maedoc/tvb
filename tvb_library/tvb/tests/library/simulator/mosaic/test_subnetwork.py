@@ -340,3 +340,43 @@ def test_mosaic_intra_projection_deepcopy_preserves_target_model_and_cvar():
     nx_copy = nets_copy.step(1, nets_copy.States(x)).ep
     np.testing.assert_allclose(nx_copy, nx_orig, rtol=1e-12, atol=1e-12)
 
+
+def test_mosaic_local_connectivity_projection_deepcopy_preserves_effective_matrix():
+    import copy
+    from tvb.simulator.models import Generic2dOscillator
+    from tvb.simulator.mosaic.local_projection import LocalConnectivityProjection
+
+    mat = sp.csr_matrix([[0.0, 0.25, 0.0, 0.0],
+                         [0.25, 0.0, 0.25, 0.0],
+                         [0.0, 0.25, 0.0, 0.25],
+                         [0.0, 0.0, 0.25, 0.0]])
+    lcp = LocalConnectivityProjection(
+        matrix=mat,
+        coupling_strength=np.array([0.5, 1.0, 1.5, 2.0]),
+        n_vertices=4,
+    )
+    sn = Subnetwork(
+        name="surf",
+        model=Generic2dOscillator(),
+        scheme=HeunDeterministic(dt=0.1),
+        nnodes=6,
+        local_connectivity=lcp,
+    ).configure()
+
+    sn_copy = copy.deepcopy(sn)
+    assert sn_copy.local_connectivity._effective_matrix is not None
+    assert sn_copy.local_connectivity.effective_matrix.shape == (6, 6)
+    assert sn_copy.local_connectivity.effective_matrix is not sn.local_connectivity.effective_matrix
+    assert sn_copy.local_connectivity.matrix is not sn.local_connectivity.matrix
+    np.testing.assert_allclose(
+        sn_copy.local_connectivity.effective_matrix.toarray(),
+        sn.local_connectivity.effective_matrix.toarray(),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    x0 = np.linspace(-0.5, 0.5, 2 * 6).reshape((2, 6, 1))
+    nx_orig = sn.step(0, x0.copy())
+    nx_copy = sn_copy.step(0, x0.copy())
+    np.testing.assert_allclose(nx_copy, nx_orig, rtol=1e-12, atol=1e-12)
+

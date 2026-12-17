@@ -888,27 +888,29 @@ class MEG(Projection):
         # Q => source unit vectors
         r_0, Q = loc, ori
         centre = numpy.mean(r_0, axis=0)[numpy.newaxis, :]
-        radius = 1.01 * max(numpy.sqrt(numpy.sum((r_0 - centre) ** 2, axis=1)))
+        r_0_c = r_0 - centre
+        radius = 1.01 * max(numpy.sqrt(numpy.sum(r_0_c ** 2, axis=1)))
         sensor_locations = self.sensors.locations.copy()
-        sen_dis = numpy.sqrt(numpy.sum((sensor_locations) ** 2, axis=1))
-        sensor_locations = sensor_locations / sen_dis[:, numpy.newaxis]
-        sensor_locations = sensor_locations * radius
-        sensor_locations = sensor_locations + centre
+        sen_dis = numpy.sqrt(numpy.sum(sensor_locations ** 2, axis=1))
+        sensor_locations = sensor_locations / sen_dis[:, numpy.newaxis] * radius
         B_r = numpy.zeros((sensor_locations.shape[0], r_0.shape[0], 3))
         for sensor_k in numpy.arange(sensor_locations.shape[0]):
-            a = sensor_locations[sensor_k, :] - r_0
-            na = numpy.sqrt(numpy.sum(a ** 2, axis=1))[:, numpy.newaxis]
             rsk = sensor_locations[sensor_k, :][numpy.newaxis, :]
+            a = rsk - r_0_c
+            na = numpy.sqrt(numpy.sum(a ** 2, axis=1))[:, numpy.newaxis]
             nr = numpy.sqrt(numpy.sum(rsk ** 2, axis=1))[:, numpy.newaxis]
 
-            F = a * (nr * a + nr ** 2 - numpy.sum(r_0 * rsk, axis=1)[:, numpy.newaxis])
+            F = na * (nr * na + nr ** 2 - numpy.sum(r_0_c * rsk, axis=1)[:, numpy.newaxis])
             adotr = numpy.sum((a / na) * rsk, axis=1)[:, numpy.newaxis]
-            delF = ((na ** 2 / nr + adotr + 2.0 * na + 2.0 * nr) * rsk -
-                    (a + 2.0 * nr + adotr * r_0))
-
-            B_r[sensor_k, :] = ((mu_0 / (4.0 * numpy.pi * F ** 2)) *
-                                (numpy.cross(F * Q, r_0) - numpy.sum(numpy.cross(Q, r_0) *
-                                                                     (rsk * delF), axis=1)[:, numpy.newaxis]))
+            delF = (
+                (na ** 2 / nr + adotr + 2.0 * na + 2.0 * nr) * rsk
+                - (na + 2.0 * nr + adotr) * r_0_c
+            )
+            q_cross_r0 = numpy.cross(Q, r_0_c)
+            q_cross_r0_dot_r = numpy.sum(q_cross_r0 * rsk, axis=1)[:, numpy.newaxis]
+            B_r[sensor_k, :] = (mu_0 / (4.0 * numpy.pi * F ** 2)) * (
+                F * q_cross_r0 - q_cross_r0_dot_r * delF
+            )
         return numpy.sqrt(numpy.sum(B_r ** 2, axis=2))
 
     def create_time_series(self, connectivity=None, surface=None,

@@ -488,5 +488,64 @@ def test_monitors_afferent_coupling_tavg_default_period():
     numpy.testing.assert_allclose(outs["python"][1], outs["cpp"][1], rtol=1e-5, atol=1e-5)
 
 
+def test_monitors_meg_analytic_sarvas_and_shift_invariance():
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(4)
+    conn.centres = numpy.array([
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+    ])
+    conn.orientations = numpy.array([
+        [0.0, 1.0, 0.0],   # tangential
+        [0.0, 1.0, 0.0],   # tangential
+        [1.0, 0.0, 0.0],   # tangential
+        [0.0, 0.0, 1.0],   # radial (Q || r_0 - centre) -> zero external B
+    ])
+    conn.cortical = numpy.array([True, True, True, True])
+    conn.configure()
+
+    sens = sensors.SensorsMEG(
+        locations=numpy.array([[0.0, 2.0, 0.0], [1.0, 1.0, 1.0]]),
+        orientations=numpy.array([[0.0, 1.0, 0.0], [1.0, 1.0, 1.0]]) / numpy.array([[1.0], [numpy.sqrt(3.0)]]),
+        labels=numpy.array(["M0", "M1"]),
+    )
+    rm = RegionMapping(array_data=numpy.arange(4), connectivity=conn)
+    meg = monitors.MEG(sensors=sens, region_mapping=rm, obsnoise=None)
+    simulator.Simulator(connectivity=conn, monitors=(meg,)).configure()
+
+    # Exact Sarvas (1987) Eq. 25 reference in sphere-centered coordinates
+    mu_0 = 1.25663706e-6
+    r_0, Q = conn.centres, conn.orientations
+    radius = 1.01 * numpy.max(numpy.linalg.norm(r_0, axis=1))
+    sloc = sens.locations / numpy.linalg.norm(sens.locations, axis=1, keepdims=True) * radius
+    B_ref = numpy.zeros((sloc.shape[0], r_0.shape[0], 3))
+    for k in range(sloc.shape[0]):
+        r = sloc[k][None, :]
+        a_vec = r - r_0
+        na = numpy.linalg.norm(a_vec, axis=1, keepdims=True)
+        nr = numpy.linalg.norm(r, axis=1, keepdims=True)
+        F = na * (nr * na + nr ** 2 - numpy.sum(r_0 * r, axis=1, keepdims=True))
+        adotr = numpy.sum((a_vec / na) * r, axis=1, keepdims=True)
+        delF = (na ** 2 / nr + adotr + 2.0 * na + 2.0 * nr) * r - (na + 2.0 * nr + adotr) * r_0
+        q_cross_r0 = numpy.cross(Q, r_0)
+        B_ref[k] = (mu_0 / (4.0 * numpy.pi * F ** 2)) * (
+            F * q_cross_r0 - numpy.sum(q_cross_r0 * r, axis=1, keepdims=True) * delF
+        )
+    expected_gain = numpy.linalg.norm(B_ref, axis=2)
+
+    direct = meg.analytic(r_0, Q)
+    assert numpy.all(numpy.isfinite(direct))
+    numpy.testing.assert_allclose(direct, expected_gain, rtol=1e-12, atol=1e-16)
+    numpy.testing.assert_allclose(meg.gain, expected_gain, rtol=1e-12, atol=1e-16)
+    assert numpy.all(meg.gain[:, :3] > 0.0)
+    numpy.testing.assert_allclose(meg.gain[:, 3], 0.0, atol=1e-16)
+
+    shifted = meg.analytic(r_0 + numpy.array([[10.0, -5.0, 3.0]]), Q)
+    numpy.testing.assert_allclose(shifted, expected_gain, rtol=1e-12, atol=1e-15)
+
+
+
 
 
