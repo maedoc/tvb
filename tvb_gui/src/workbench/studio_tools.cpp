@@ -370,17 +370,44 @@ std::vector<int32_t> parse_node_selector_expr(const std::string& expr_raw,
     return s;
   };
 
+  auto infer_hemi_opt = [&](const std::string& raw, int& out_h) -> bool {
+    if (raw.empty()) return false;
+    const std::string low = lower_s(raw);
+    if (low.rfind("lh", 0) == 0 || low.rfind("l_", 0) == 0 || low.rfind("l-", 0) == 0 ||
+        low.rfind("left", 0) == 0 || low.find("ctx-lh") != std::string::npos ||
+        low.find("_lh") != std::string::npos || low.find("-lh") != std::string::npos ||
+        low.find(".lh") != std::string::npos) {
+      out_h = 0;
+      return true;
+    }
+    if (low.rfind("rh", 0) == 0 || low.rfind("r_", 0) == 0 || low.rfind("r-", 0) == 0 ||
+        low.rfind("right", 0) == 0 || low.find("ctx-rh") != std::string::npos ||
+        low.find("_rh") != std::string::npos || low.find("-rh") != std::string::npos ||
+        low.find(".rh") != std::string::npos) {
+      out_h = 1;
+      return true;
+    }
+    if (raw.size() >= 2 && std::isupper(static_cast<unsigned char>(raw[1])) &&
+        low.rfind("region", 0) != 0) {
+      if (raw[0] == 'l') { out_h = 0; return true; }
+      if (raw[0] == 'r') { out_h = 1; return true; }
+    }
+    return false;
+  };
+
   auto add_hemi = [&](int target_hemi) {
     for (int i = 0; i < N; ++i) {
       bool match = false;
       if (static_cast<size_t>(i) < conn.hemispheres.size()) {
         match = (conn.hemispheres[static_cast<size_t>(i)] == target_hemi);
-      } else if (static_cast<size_t>(i) < conn.region_labels.size()) {
-        const std::string l = lower_s(conn.region_labels[static_cast<size_t>(i)]);
-        if (target_hemi == 0) match = (!l.empty() && (l[0] == 'l' || l.rfind("lh", 0) == 0));
-        else match = (!l.empty() && (l[0] == 'r' || l.rfind("rh", 0) == 0));
       } else {
-        match = (target_hemi == 0) ? (i < N / 2) : (i >= N / 2);
+        int h = 0;
+        if (static_cast<size_t>(i) < conn.region_labels.size() &&
+            infer_hemi_opt(conn.region_labels[static_cast<size_t>(i)], h)) {
+          match = (h == target_hemi);
+        } else {
+          match = (target_hemi == 0) ? (i < N / 2) : (i >= N / 2);
+        }
       }
       if (match) picked.insert(i);
     }
@@ -2278,7 +2305,14 @@ ToolResult run_mosaic_add_monitor(const WorkbenchContext& ctx, const nlohmann::j
     else if (kind == "EEG") mc.kind = tvb::ir::MonitorKind::EEG;
     else mc.kind = tvb::ir::MonitorKind::TemporalAverage;
 
-    mc.period = std::clamp(req.value("period", 10.0), 0.5, 2000.0);
+    double raw_period = req.value("period", 10.0);
+    if (!std::isfinite(raw_period)) raw_period = 10.0;
+    const double req_period = std::clamp(raw_period, 0.5, 2000.0);
+    mc.period = req_period;
+    if (mc.kind == tvb::ir::MonitorKind::BalloonWindkessel) {
+      mc.period = std::clamp(std::round(mc.period / 10.0) * 10.0, 10.0, 2000.0);
+    }
+    const bool period_snapped = (std::abs(mc.period - req_period) > 1e-9);
     mc.bw_drive_scale = std::clamp(req.value("bw_drive_scale", 0.5), 0.05, 50.0);
     mc.voi_indices = {0};
 
@@ -2308,14 +2342,19 @@ ToolResult run_mosaic_add_monitor(const WorkbenchContext& ctx, const nlohmann::j
       throw std::runtime_error("Failed storing MosaicNetwork: " + err);
     }
 
+    const double eff_period = mos.monitors.back().period;
     res.ok = true;
     res.created_gids = {mos.gid.str()};
     res.created_types = {"MosaicNetwork"};
-    res.summary = "Configured " + kind + " monitor (period=" + std::to_string(mc.period) +
-                  "ms) -> " + std::to_string(mos.monitors.size()) + " monitor(s)";
+    res.summary = "Configured " + kind + " monitor (period=" + std::to_string(eff_period) +
+                  "ms" +
+                  (period_snapped ? (", snapped from " + std::to_string(req_period) + "ms") : "") +
+                  ") -> " + std::to_string(mos.monitors.size()) + " monitor(s)";
     res.payload = {
         {"mosaic_gid", mos.gid.str()},
         {"base_mosaic_gid", base_gid},
+        {"effective_period", eff_period},
+        {"period_snapped", period_snapped},
         {"mosaic_summary", serialize_mosaic_summary(mos)},
         {"available_params", serialize_available_params(mos)},
     };
@@ -2861,9 +2900,87 @@ ToolResult run_sim_run_mosaic(const WorkbenchContext& ctx, const nlohmann::json&
     auto conn_opt = ctx.dao->load_connectivity(conn_gid);
     if (!conn_opt) throw std::runtime_error("Could not load Connectivity " + conn_gid);
 
+    std::optional<tvb_gui::SurfaceData> surf_opt;
+    std::optional<tvb_gui::RegionMappingData> rm_opt;
+    std::optional<tvb_gui::ProjectionMatrixData> proj_opt;
+    std::optional<tvb_gui::SensorsData> sens_opt;
+    bool needs_proj = false;
+    std::string req_proj_gid;
+    std::string req_sens_gid;
+    for (const auto& mc : mos.monitors) {
+      if (mc.kind == tvb::ir::MonitorKind::EEG ||
+          mc.kind == tvb::ir::MonitorKind::MEG ||
+          mc.kind == tvb::ir::MonitorKind::iEEG ||
+          mc.kind == tvb::ir::MonitorKind::Projection) {
+        needs_proj = true;
+        if (req_proj_gid.empty() && !mc.projection_gid.is_null()) {
+          req_proj_gid = mc.projection_gid.str();
+        }
+        if (req_sens_gid.empty() && !mc.sensors_gid.is_null()) {
+          req_sens_gid = mc.sensors_gid.str();
+        }
+      }
+    }
+    if (needs_proj) {
+      const std::string proj_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, req_proj_gid, "ProjectionMatrix");
+      if (!proj_gid.empty()) proj_opt = ctx.dao->load_projection(proj_gid);
+      const std::string sens_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, req_sens_gid, "Sensors");
+      if (!sens_gid.empty()) sens_opt = ctx.dao->load_sensors(sens_gid);
+      const std::string req_rm_gid =
+          !mos.region_mapping_gid.is_null() ? mos.region_mapping_gid.str() : std::string();
+      const std::string rm_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, req_rm_gid, "RegionMapping");
+      if (!rm_gid.empty()) rm_opt = ctx.dao->load_region_mapping(rm_gid);
+      const std::string req_surf_gid =
+          !mos.surface_gid.is_null() ? mos.surface_gid.str() : std::string();
+      const std::string surf_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, req_surf_gid, "Surface");
+      if (!surf_gid.empty()) surf_opt = ctx.dao->load_surface(surf_gid);
+
+      if (rm_opt && !rm_opt->connectivity_gid.is_null() &&
+          rm_opt->connectivity_gid.str() != conn_gid) {
+        rm_opt.reset();
+        surf_opt.reset();
+      }
+      if (proj_opt) {
+        const size_t n_src = static_cast<size_t>(std::max<int64_t>(0, proj_opt->n_sources));
+        const size_t n_reg = static_cast<size_t>(conn_opt->number_of_regions);
+        bool proj_compat = (proj_opt->n_sensors > 0 && proj_opt->n_sources > 0);
+        if (proj_compat) {
+          for (const auto& mc : mos.monitors) {
+            if (mc.kind != tvb::ir::MonitorKind::EEG &&
+                mc.kind != tvb::ir::MonitorKind::MEG &&
+                mc.kind != tvb::ir::MonitorKind::iEEG &&
+                mc.kind != tvb::ir::MonitorKind::Projection) {
+              continue;
+            }
+            const size_t expected_cols = (mc.is_local && mc.subnet_idx >= 0 &&
+                                          static_cast<size_t>(mc.subnet_idx) < mos.subnets.size())
+                                             ? mos.subnets[static_cast<size_t>(mc.subnet_idx)].node_indices.size()
+                                             : n_reg;
+            const bool ok_for_mc =
+                (n_src == expected_cols) ||
+                (mc.is_local && n_src == n_reg) ||
+                (rm_opt && n_src == rm_opt->array_data.size());
+            if (!ok_for_mc) {
+              proj_compat = false;
+              break;
+            }
+          }
+        }
+        if (!proj_compat) {
+          proj_opt.reset();
+          sens_opt.reset();
+        }
+      }
+    }
+
     tvb_gui::app::JobManager local_jm;
-    if (!local_jm.launch_single_simulation(*ctx.dao, ctx.project_id, mos, *conn_opt,
-                                           nullptr, nullptr, nullptr, nullptr, {mos_gid, conn_gid})) {
+    if (!local_jm.launch_single_simulation(
+            *ctx.dao, ctx.project_id, mos, *conn_opt,
+            surf_opt ? &(*surf_opt) : nullptr,
+            rm_opt ? &(*rm_opt) : nullptr,
+            proj_opt ? &(*proj_opt) : nullptr,
+            sens_opt ? &(*sens_opt) : nullptr,
+            {mos_gid, conn_gid})) {
       throw std::runtime_error("Failed to launch single simulation");
     }
     auto ev = wait_local_job(local_jm, cancel_flag);
@@ -2879,16 +2996,25 @@ ToolResult run_sim_run_mosaic(const WorkbenchContext& ctx, const nlohmann::json&
     }
     res.summary = "Simulated " + std::to_string(mos.subnets.size()) + " subnet(s) [" + sub_desc +
                   "], " + std::to_string(mos.inter_projections.size()) + " proj(s), " +
+                  std::to_string(ev.created_gids.size()) + " monitor(s), " +
                   std::to_string(conn_opt->number_of_regions) + " regions";
     if (!ev.created_gids.empty()) {
       res.payload = {
           {"ts_gid", ev.created_gids[0]},
+          {"ts_gids", ev.created_gids},
           {"mosaic_gid", mos_gid},
           {"conn_gid", conn_gid},
           {"mosaic_summary", serialize_mosaic_summary(mos, conn_opt->number_of_regions)},
       };
-      if (auto ts = ctx.dao->load_timeseries(ev.created_gids[0])) {
-        res.scenes.push_back(make_timeseries_scene(*ts, 6, &mos));
+      for (size_t gi = 0; gi < ev.created_gids.size(); ++gi) {
+        if (auto ts = ctx.dao->load_timeseries(ev.created_gids[gi])) {
+          const bool use_mos_channels =
+              (ts->time_series_type == "TimeSeriesRegion" && ts->sensors_gid.is_null() &&
+               ts->shape[2] == conn_opt->number_of_regions);
+          Plot2DScene sc = make_timeseries_scene(*ts, 6, use_mos_channels ? &mos : nullptr);
+          sc.id = (gi == 0) ? std::string("timeseries") : ("timeseries_" + std::to_string(gi));
+          res.scenes.push_back(std::move(sc));
+        }
       }
     }
   } catch (const std::exception& e) {
@@ -3427,11 +3553,13 @@ ToolSpec spec_sbi_infer_observation() {
   s.id = "sbi.infer_observation";
   s.title = "SBI Stage 4: Infer Posterior";
   s.category = "sbi";
-  s.description = "Sample amortized posterior conditioned on a SimulationBank observation row and plot marginal distribution.";
+  s.description = "Sample amortized posterior conditioned on an empirical/simulated TimeSeries or SimulationBank row and plot marginal distribution.";
   s.exec_mode = ToolExecMode::Queued;
   s.params = {
       {"posterior_gid", "Posterior", ParamKind::DatatypeRef, "AmortizedPosterior GID (empty = latest)", "", 0, 0, false, {}, "AmortizedPosterior"},
-      {"bank_gid", "Observation Source Bank", ParamKind::DatatypeRef, "SimulationBank GID (empty = latest)", "", 0, 0, false, {}, "SimulationBank"},
+      {"bank_gid", "Observation Source Bank", ParamKind::DatatypeRef, "SimulationBank GID (used when Observed TimeSeries is unset)", "", 0, 0, false, {}, "SimulationBank"},
+      {"obs_ts_gid", "Observed TimeSeries (optional)", ParamKind::DatatypeRef, "Optional empirical/simulated TimeSeries to invert directly", "", 0, 0, false, {}, "TimeSeries"},
+      {"obs_row", "Bank Row Index", ParamKind::Int, "Held-out SimulationBank row index when inferring from a bank", 0, 0, 4095, true, {}, ""},
       {"n_samples", "Posterior Draws", ParamKind::Int, "Number of posterior samples", 500, 50, 5000, true, {}, ""},
   };
   return s;
@@ -3446,24 +3574,136 @@ ToolResult run_sbi_infer_observation(const WorkbenchContext& ctx, const nlohmann
     require_dao(ctx, "sbi.infer_observation");
     const std::string post_gid = resolve_gid_or_latest(
         *ctx.dao, ctx.project_id, req.value("posterior_gid", std::string()), "AmortizedPosterior");
-    const std::string bank_gid = resolve_gid_or_latest(
-        *ctx.dao, ctx.project_id, req.value("bank_gid", std::string()), "SimulationBank");
     auto post_opt = ctx.dao->load_posterior(post_gid);
-    auto bank_opt = ctx.dao->load_simulation_bank(bank_gid);
-    if (!post_opt || !bank_opt) throw std::runtime_error("Could not load Posterior or SimulationBank");
-    if (bank_opt->n_valid <= 0 || bank_opt->feature_dim <= 0) {
-      throw std::runtime_error("SimulationBank has no valid rows");
-    }
+    if (!post_opt) throw std::runtime_error("Could not load AmortizedPosterior " + post_gid);
 
     tvb_gui::app::InferenceJobSpec inf;
     inf.posterior = *post_opt;
-    inf.x_obs.assign(bank_opt->features.begin(),
-                     bank_opt->features.begin() + static_cast<size_t>(bank_opt->feature_dim));
-    inf.ground_truth_theta.assign(
-        bank_opt->theta.begin(),
-        bank_opt->theta.begin() + static_cast<size_t>(bank_opt->param_dim));
     inf.n_samples = std::clamp(req.value("n_samples", 500), 50, 5000);
-    inf.inputs = {post_gid, bank_gid};
+
+    const std::string obs_ts_gid = req.value("obs_ts_gid", std::string());
+    std::string obs_source_desc;
+    if (!obs_ts_gid.empty()) {
+      auto ts_opt = ctx.dao->load_timeseries(obs_ts_gid);
+      if (!ts_opt) throw std::runtime_error("Could not load Observed TimeSeries " + obs_ts_gid);
+      if (ts_opt->data.empty()) {
+        throw std::runtime_error("Observed TimeSeries " + obs_ts_gid + " has empty data");
+      }
+
+      std::vector<std::string> fnames;
+      double burn_ms = 20.0;
+      tvb::SpatialReduction spatial_red = tvb::SpatialReduction::MeanStd;
+      int n_bins = 20;
+      int psd_order = 4;
+      bool has_cfg_fnames = false;
+      if (!post_opt->feature_config_json.empty()) {
+        const auto fj = nlohmann::json::parse(post_opt->feature_config_json, nullptr, false);
+        if (fj.is_object()) {
+          if (fj.contains("feature_names") && fj["feature_names"].is_array() && !fj["feature_names"].empty()) {
+            fnames = fj["feature_names"].get<std::vector<std::string>>();
+            has_cfg_fnames = true;
+          }
+          burn_ms = fj.value("burn_in_ms", burn_ms);
+          if (fj.contains("spatial_reduction") && fj["spatial_reduction"].is_string()) {
+            const std::string sr = fj["spatial_reduction"].get<std::string>();
+            if (sr == "None" || sr == "none") spatial_red = tvb::SpatialReduction::None;
+            else if (sr == "Mean" || sr == "mean") spatial_red = tvb::SpatialReduction::Mean;
+            else if (sr == "MeanStd" || sr == "mean_std") spatial_red = tvb::SpatialReduction::MeanStd;
+            else if (sr == "RoiSubset" || sr == "roi_subset") spatial_red = tvb::SpatialReduction::RoiSubset;
+          } else if (fj.contains("spatial_reduction") && fj["spatial_reduction"].is_number_integer()) {
+            const int sri = fj["spatial_reduction"].get<int>();
+            if (sri == 0) spatial_red = tvb::SpatialReduction::None;
+            else if (sri == 1) spatial_red = tvb::SpatialReduction::Mean;
+            else if (sri == 2) spatial_red = tvb::SpatialReduction::MeanStd;
+            else if (sri == 3) spatial_red = tvb::SpatialReduction::RoiSubset;
+          }
+          if (fj.contains("order") && fj["order"].is_number_integer()) {
+            psd_order = fj["order"].get<int>();
+          }
+          if (fj.contains("bins") && fj["bins"].is_number_integer()) {
+            n_bins = fj["bins"].get<int>();
+          }
+        }
+      }
+      if (!has_cfg_fnames) {
+        if (post_opt->feature_names.empty()) {
+          fnames = {"mean", "std", "rms", "average_power"};
+        } else {
+          auto strip_trailing_idx = [](const std::string& name) {
+            const size_t pos = name.rfind('_');
+            if (pos != std::string::npos && pos + 1 < name.size()) {
+              bool all_digits = true;
+              for (size_t k = pos + 1; k < name.size(); ++k) {
+                if (!std::isdigit(static_cast<unsigned char>(name[k]))) {
+                  all_digits = false;
+                  break;
+                }
+              }
+              if (all_digits) return name.substr(0, pos);
+            }
+            return name;
+          };
+          std::set<std::string> seen;
+          for (const auto& fn : post_opt->feature_names) {
+            const std::string base = strip_trailing_idx(fn);
+            if (!base.empty() && seen.insert(base).second) {
+              fnames.push_back(base);
+            }
+          }
+          if (fnames.empty()) fnames = {"mean", "std", "rms", "average_power"};
+        }
+      }
+      std::optional<tvb_gui::ConnectivityData> conn_opt;
+      std::string conn_gid = !ts_opt->connectivity_gid.is_null() ? ts_opt->connectivity_gid.str() : std::string();
+      if (conn_gid.empty()) conn_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, "", "Connectivity");
+      if (!conn_gid.empty()) conn_opt = ctx.dao->load_connectivity(conn_gid);
+
+      std::string ferr;
+      inf.x_obs = tvb_gui::app::extract_ts_summary_features(
+          *ts_opt, fnames, burn_ms, conn_opt ? &(*conn_opt) : nullptr, &ferr,
+          spatial_red, n_bins, psd_order);
+      if (inf.x_obs.empty()) {
+        throw std::runtime_error(ferr.empty() ? "Failed extracting summary features from TimeSeries" : ferr);
+      }
+      if (post_opt->feature_dim > 0 &&
+          inf.x_obs.size() != static_cast<size_t>(post_opt->feature_dim)) {
+        throw std::runtime_error(
+            "Extracted observation feature dimension (" + std::to_string(inf.x_obs.size()) +
+            ") does not match AmortizedPosterior feature_dim (" +
+            std::to_string(post_opt->feature_dim) + ")");
+      }
+      for (size_t xi = 0; xi < inf.x_obs.size(); ++xi) {
+        if (!std::isfinite(inf.x_obs[xi])) {
+          throw std::runtime_error(
+              "Extracted summary feature at index " + std::to_string(xi) + " is non-finite");
+        }
+      }
+      inf.simulator_gid = obs_ts_gid;
+      inf.inputs = {post_gid, obs_ts_gid};
+      inf.title = (ts_opt->title.empty() ? "TimeSeries" : ts_opt->title) + " - SBI Posterior";
+      obs_source_desc = "ts:" + obs_ts_gid;
+    } else {
+      const std::string bank_gid = resolve_gid_or_latest(
+          *ctx.dao, ctx.project_id, req.value("bank_gid", std::string()), "SimulationBank");
+      auto bank_opt = ctx.dao->load_simulation_bank(bank_gid);
+      if (!bank_opt) throw std::runtime_error("Could not load SimulationBank " + bank_gid);
+      if (bank_opt->n_valid <= 0 || bank_opt->feature_dim <= 0) {
+        throw std::runtime_error("SimulationBank has no valid rows");
+      }
+      const int row = std::clamp(req.value("obs_row", 0), 0, static_cast<int>(bank_opt->n_valid - 1));
+      const size_t f_off = static_cast<size_t>(row) * static_cast<size_t>(bank_opt->feature_dim);
+      const size_t p_off = static_cast<size_t>(row) * static_cast<size_t>(bank_opt->param_dim);
+      inf.x_obs.assign(
+          bank_opt->features.begin() + static_cast<std::ptrdiff_t>(f_off),
+          bank_opt->features.begin() + static_cast<std::ptrdiff_t>(f_off + static_cast<size_t>(bank_opt->feature_dim)));
+      if (p_off + static_cast<size_t>(bank_opt->param_dim) <= bank_opt->theta.size()) {
+        inf.ground_truth_theta.assign(
+            bank_opt->theta.begin() + static_cast<std::ptrdiff_t>(p_off),
+            bank_opt->theta.begin() + static_cast<std::ptrdiff_t>(p_off + static_cast<size_t>(bank_opt->param_dim)));
+      }
+      inf.inputs = {post_gid, bank_gid};
+      obs_source_desc = "bank:" + bank_gid + "#" + std::to_string(row);
+    }
 
     tvb_gui::app::JobManager local_jm;
     if (!local_jm.launch_inference(*ctx.dao, ctx.project_id, std::move(inf))) {
@@ -3478,7 +3718,10 @@ ToolResult run_sbi_infer_observation(const WorkbenchContext& ctx, const nlohmann
     res.created_gids = ev.created_gids;
     res.created_types = ev.created_types;
     res.summary = ev.message.empty() ? "Posterior inference completed" : ev.message;
-    res.payload = {{"result_gid", ev.created_gids[0]}};
+    res.payload = {
+        {"result_gid", ev.created_gids[0]},
+        {"obs_source", obs_source_desc},
+    };
 
     if (auto pr = ctx.dao->load_posterior_result(ev.created_gids[0])) {
       if (pr->param_dim > 0 && pr->n_samples > 0) {
@@ -3511,6 +3754,10 @@ ToolResult run_sbi_infer_observation(const WorkbenchContext& ctx, const nlohmann
         if (!pr->posterior_mean.empty()) {
           sc.markers.push_back({"Mean", "Posterior mean", pr->posterior_mean[0], ymax * 0.5,
                                 "diamond", 0x22C55EFFu, 8.0f, "mean"});
+        }
+        if (!pr->ground_truth_theta.empty() && std::isfinite(pr->ground_truth_theta[0])) {
+          sc.markers.push_back({"True", "Ground truth", pr->ground_truth_theta[0], ymax * 0.65,
+                                "triangle", 0xF59E0BFFu, 8.0f, "ground_truth"});
         }
         res.scenes.push_back(std::move(sc));
       }

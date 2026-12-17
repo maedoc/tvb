@@ -486,7 +486,8 @@ DownloadResult download_url_to_file(const std::string& url,
 
   std::error_code ec;
   fs::create_directories(fs::path(dest_path).parent_path(), ec);
-  const std::string part_path = dest_path + ".part";
+  const std::string part_path =
+      dest_path + "." + tvb_gui::Uuid::generate().str().substr(0, 8) + ".part";
   fs::remove(part_path, ec);
 
   if (cancel_flag && cancel_flag->load()) {

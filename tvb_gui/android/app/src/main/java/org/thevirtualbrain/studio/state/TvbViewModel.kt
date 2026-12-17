@@ -10,7 +10,10 @@ import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -23,10 +26,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.thevirtualbrain.studio.bridge.BrainMeshNativePayload
 import org.thevirtualbrain.studio.bridge.TvbNativeBridge
 import org.thevirtualbrain.studio.model.AppTab
@@ -93,54 +99,88 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
     private val coreMutex = Mutex()
     private val isAppForeground = AtomicBoolean(true)
     private val fgsRunning = AtomicBoolean(false)
+    private val fgsLock = Any()
     @Volatile private var lastFgsStatus: String = ""
 
     private var storageRoot: File = File(application.filesDir, "TVBStorage")
     private var pollJob: Job? = null
     private var toastJob: Job? = null
 
-    init {
-        viewModelScope.launch(Dispatchers.IO) {
-            storageRoot.mkdirs()
-            val handle = TvbNativeBridge.nativeInit(storageRoot.absolutePath)
-            if (handle == 0L) {
-                _uiState.update { it.copy(initError = "Failed to initialize TVB C++ core.") }
-                initReady.complete(0L)
-                return@launch
-            }
-            nativeHandle.set(handle)
-            coreMutex.withLock {
-                val defaultProjectId = TvbNativeBridge.nativeDefaultProjectId(handle)
-                val tools = decodeOrDefault(
-                    TvbNativeBridge.nativeWorkbenchToolsJson(handle),
-                    emptyList<ToolSpecModel>()
-                )
-                val workflows = decodeOrDefault(
-                    TvbNativeBridge.nativeWorkbenchWorkflowsJson(handle),
-                    emptyList<WorkflowSpecModel>()
-                )
-                val latestSessionJson = TvbNativeBridge.nativeSessionLoadLatest(handle)
-                val session = decodeOrDefault(latestSessionJson, SessionSnapshot())
+    private val ioExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("TvbViewModel", "Uncaught coroutine exception", throwable)
+        showToast(
+            throwable.message?.takeIf { it.isNotBlank() } ?: "Unexpected background error",
+            isError = true
+        )
+    }
 
-                _uiState.update {
-                    it.copy(
-                        initialized = true,
-                        activeProjectId = defaultProjectId,
-                        toolSpecs = tools,
-                        toolSpecsById = tools.associateBy { spec -> spec.id },
-                        workflows = workflows,
-                        session = session
-                    )
+    private val fgsTimeoutListener: () -> Unit = {
+        synchronized(fgsLock) {
+            fgsRunning.set(false)
+            lastFgsStatus = ""
+        }
+        queueAction(TvbNativeBridge.QUEUE_CANCEL_ALL)
+        showToast("Background compute timed out by Android; active jobs cancelled", isError = true)
+    }
+
+    init {
+        ComputeForegroundService.onTimeoutListener = fgsTimeoutListener
+        safeLaunchIO {
+            try {
+                storageRoot.mkdirs()
+                val handle = TvbNativeBridge.nativeInit(storageRoot.absolutePath)
+                if (handle == 0L) {
+                    _uiState.update { it.copy(initError = "Failed to initialize TVB C++ core.") }
+                    initReady.complete(0L)
+                    return@safeLaunchIO
                 }
-                refreshAllLocked(handle)
+                nativeHandle.set(handle)
+                coreMutex.withLock {
+                    val defaultProjectId = TvbNativeBridge.nativeDefaultProjectId(handle)
+                    val tools = decodeOrDefault(
+                        TvbNativeBridge.nativeWorkbenchToolsJson(handle),
+                        emptyList<ToolSpecModel>()
+                    )
+                    val workflows = decodeOrDefault(
+                        TvbNativeBridge.nativeWorkbenchWorkflowsJson(handle),
+                        emptyList<WorkflowSpecModel>()
+                    )
+                    val latestSessionJson = TvbNativeBridge.nativeSessionLoadLatest(handle)
+                    val session = decodeOrDefault(latestSessionJson, SessionSnapshot())
+
+                    _uiState.update {
+                        it.copy(
+                            initialized = true,
+                            activeProjectId = defaultProjectId,
+                            toolSpecs = tools,
+                            toolSpecsById = tools.associateBy { spec -> spec.id },
+                            workflows = workflows,
+                            session = session
+                        )
+                    }
+                    refreshAllLocked(handle)
+                }
+                initReady.complete(handle)
+                startPolling()
+            } catch (ce: CancellationException) {
+                initReady.complete(0L)
+                throw ce
+            } catch (t: Throwable) {
+                Log.e("TvbViewModel", "Core initialization failed", t)
+                _uiState.update {
+                    it.copy(initError = t.message?.takeIf { m -> m.isNotBlank() } ?: "Failed to initialize TVB C++ core.")
+                }
+                initReady.complete(0L)
+                showToast("Failed to initialize TVB core", isError = true)
             }
-            initReady.complete(handle)
-            startPolling()
         }
     }
 
     override fun onCleared() {
         super.onCleared()
+        if (ComputeForegroundService.onTimeoutListener === fgsTimeoutListener) {
+            ComputeForegroundService.onTimeoutListener = null
+        }
         pollJob?.cancel()
         toastJob?.cancel()
         updateForegroundService(false, "")
@@ -176,9 +216,9 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
         intent.removeExtra("reset_session")
         intent.removeExtra("tab")
 
-        viewModelScope.launch(Dispatchers.IO) {
+        safeLaunchIO {
             val h = initReady.await()
-            if (h == 0L || nativeHandle.get() == 0L) return@launch
+            if (h == 0L || nativeHandle.get() == 0L) return@safeLaunchIO
 
             coreMutex.withLock {
                 if (resetSession || demoWorkflow != null || demoBrain || demoBranchDiff) {
@@ -226,70 +266,78 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startPolling() {
         pollJob?.cancel()
-        pollJob = viewModelScope.launch(Dispatchers.IO) {
+        pollJob = viewModelScope.launch(Dispatchers.IO + ioExceptionHandler) {
             var tick = 0
             while (isActive) {
-                val fg = isAppForeground.get()
-                val activeJobs = _uiState.value.queue.totalPendingJobs > 0 || fgsRunning.get()
-                delay(
-                    when {
-                        fg -> 250L
-                        activeJobs -> 1000L
-                        else -> 2500L
-                    }
-                )
-                val h = nativeHandle.get()
-                if (h == 0L) continue
-                if (!fg && !activeJobs) continue
-                tick++
-
-                val queueSnap = decodeOrDefault(
-                    TvbNativeBridge.nativeQueueSnapshotJson(h),
-                    QueueSnapshot()
-                )
-                val evAndNot = decodeOrDefault(
-                    TvbNativeBridge.nativePollEventsAndNoticesJson(h),
-                    EventsAndNoticesPayload()
-                )
-                val dagChanged = TvbNativeBridge.nativeSessionPollAsync(h)
-
-                var didMutateData = dagChanged
-                for (ev in evAndNot.events) {
-                    didMutateData = true
-                    if (!ev.cancelled) {
-                        val msg = if (ev.success) "${ev.title} finished" else "${ev.title}: ${ev.message}"
-                        showToast(msg, isError = !ev.success)
-                    }
-                }
-                for (notice in evAndNot.notices) {
-                    if (notice.severity >= 2) {
-                        showToast("${notice.title}: ${notice.body}", isError = notice.severity >= 3)
-                    }
-                }
-
-                updateForegroundService(
-                    queueSnap.hasActive,
-                    if (queueSnap.hasActive) "${queueSnap.activeBadge} ${queueSnap.activeTitle}" else ""
-                )
-
-                if (didMutateData) {
-                    coreMutex.withLock { refreshAllLocked(h, queueOverride = queueSnap) }
-                } else if (fg && tick % 8 == 0) {
-                    val res = decodeOrDefault(
-                        TvbNativeBridge.nativeResourceSnapshotJson(h, _uiState.value.activeProjectId),
-                        ResourceSnapshot()
+                try {
+                    val fg = isAppForeground.get()
+                    val activeJobs = _uiState.value.queue.totalPendingJobs > 0 || fgsRunning.get()
+                    delay(
+                        when {
+                            fg -> 250L
+                            activeJobs -> 1000L
+                            else -> 2500L
+                        }
                     )
-                    val (tLabel, tSevere) = readThermalStatus()
-                    _uiState.update {
-                        it.copy(
-                            queue = queueSnap,
-                            resources = res,
-                            thermalLabel = tLabel,
-                            thermalSevere = tSevere
-                        )
+                    val h = nativeHandle.get()
+                    if (h == 0L) continue
+                    if (!fg && !activeJobs) continue
+                    tick++
+
+                    val queueSnap = decodeOrDefault(
+                        TvbNativeBridge.nativeQueueSnapshotJson(h),
+                        QueueSnapshot()
+                    )
+                    val evAndNot = decodeOrDefault(
+                        TvbNativeBridge.nativePollEventsAndNoticesJson(h),
+                        EventsAndNoticesPayload()
+                    )
+                    val dagChanged = TvbNativeBridge.nativeSessionPollAsync(h)
+
+                    var didMutateData = dagChanged
+                    for (ev in evAndNot.events) {
+                        didMutateData = true
+                        if (!ev.cancelled) {
+                            val msg = if (ev.success) "${ev.title} finished" else "${ev.title}: ${ev.message}"
+                            showToast(msg, isError = !ev.success)
+                        }
                     }
-                } else {
-                    _uiState.update { it.copy(queue = queueSnap) }
+                    for (notice in evAndNot.notices) {
+                        if (notice.severity >= 2) {
+                            showToast("${notice.title}: ${notice.body}", isError = notice.severity >= 3)
+                        }
+                    }
+
+                    updateForegroundService(
+                        queueSnap.hasActive,
+                        if (queueSnap.hasActive) "${queueSnap.activeBadge} ${queueSnap.activeTitle}" else ""
+                    )
+
+                    if (didMutateData) {
+                        coreMutex.withLock { refreshAllLocked(h, queueOverride = queueSnap) }
+                    } else if (fg && tick % 8 == 0) {
+                        val res = decodeOrDefault(
+                            TvbNativeBridge.nativeResourceSnapshotJson(h, _uiState.value.activeProjectId),
+                            ResourceSnapshot()
+                        )
+                        val (tLabel, tSevere) = readThermalStatus()
+                        _uiState.update {
+                            it.copy(
+                                queue = queueSnap,
+                                resources = res,
+                                thermalLabel = tLabel,
+                                thermalSevere = tSevere
+                            )
+                        }
+                    } else {
+                        _uiState.update { it.copy(queue = queueSnap) }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Log.e("TvbViewModel", "Polling tick failed", t)
+                    showToast(t.message?.takeIf { it.isNotBlank() } ?: "Polling error", isError = true)
+                    delay(1000L)
                 }
             }
         }
@@ -311,12 +359,11 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun updateForegroundService(active: Boolean, statusText: String) {
+    private fun ensureForegroundServiceStarted(statusText: String = "Running TVB computation…") {
+        if (!isAppForeground.get()) return
         val ctx = getApplication<Application>()
-        if (active) {
+        synchronized(fgsLock) {
             if (!fgsRunning.get()) {
-                // Android 12+ forbids startForegroundService from background.
-                if (!isAppForeground.get()) return
                 val started = runCatching {
                     val i = Intent(ctx, ComputeForegroundService::class.java).apply {
                         putExtra(ComputeForegroundService.EXTRA_STATUS, statusText)
@@ -327,21 +374,32 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
                     fgsRunning.set(true)
                     lastFgsStatus = statusText
                 }
-            } else if (statusText != lastFgsStatus) {
+            } else if (statusText.isNotBlank() && statusText != lastFgsStatus) {
                 lastFgsStatus = statusText
                 runCatching { ComputeForegroundService.updateNotification(ctx, statusText) }
             }
-        } else if (fgsRunning.compareAndSet(true, false)) {
-            lastFgsStatus = ""
-            // Stop via ACTION_STOP so if onStartCommand hasn't run yet it still calls startForeground() first.
-            runCatching {
-                val i = Intent(ctx, ComputeForegroundService::class.java).apply {
-                    action = ComputeForegroundService.ACTION_STOP
-                }
-                if (isAppForeground.get()) {
-                    ctx.startService(i)
-                } else {
-                    ctx.stopService(Intent(ctx, ComputeForegroundService::class.java))
+        }
+    }
+
+    private fun updateForegroundService(active: Boolean, statusText: String) {
+        if (active) {
+            ensureForegroundServiceStarted(statusText)
+            return
+        }
+        val ctx = getApplication<Application>()
+        synchronized(fgsLock) {
+            if (fgsRunning.compareAndSet(true, false)) {
+                lastFgsStatus = ""
+                // Stop via ACTION_STOP so if onStartCommand hasn't run yet it still calls startForeground() first.
+                runCatching {
+                    val i = Intent(ctx, ComputeForegroundService::class.java).apply {
+                        action = ComputeForegroundService.ACTION_STOP
+                    }
+                    if (isAppForeground.get()) {
+                        ctx.startService(i)
+                    } else {
+                        ctx.stopService(Intent(ctx, ComputeForegroundService::class.java))
+                    }
                 }
             }
         }
@@ -354,15 +412,6 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
     fun focusCell(cellId: String) {
         if (_uiState.value.focusedCellId == cellId) return
         _uiState.update { it.copy(focusedCellId = cellId) }
-        viewModelScope.launch(Dispatchers.IO) {
-            val h = nativeHandle.get()
-            if (h == 0L) return@launch
-            val suggestions = decodeOrDefault(
-                TvbNativeBridge.nativeSessionSuggestNextJson(h, cellId, ""),
-                emptyList<SuggestedToolItem>()
-            )
-            _uiState.update { it.copy(nextSuggestions = suggestions) }
-        }
     }
 
     fun showToast(message: String, isError: Boolean = false) {
@@ -377,9 +426,9 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshAll() {
-        viewModelScope.launch(Dispatchers.IO) {
+        safeLaunchIO {
             val h = nativeHandle.get()
-            if (h == 0L) return@launch
+            if (h == 0L) return@safeLaunchIO
             coreMutex.withLock { refreshAllLocked(h) }
         }
     }
@@ -387,11 +436,12 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
     private fun refreshAllLocked(h: Long, queueOverride: QueueSnapshot? = null) {
         val pid = _uiState.value.activeProjectId
         val session = decodeOrDefault(TvbNativeBridge.nativeSessionSnapshotJson(h), SessionSnapshot())
-        val anchorId = _uiState.value.focusedCellId
-            ?.takeIf { session.cell(it) != null }
-            ?: session.activeBranchCells.lastOrNull()?.id.orEmpty()
+        val tailId = session.activeBranchCells.lastOrNull()?.id.orEmpty()
+        val focusedId = _uiState.value.focusedCellId
+            ?.takeIf { id -> session.activeBranchCells.any { it.id == id } }
+            ?: tailId
         val suggestions = decodeOrDefault(
-            TvbNativeBridge.nativeSessionSuggestNextJson(h, anchorId, ""),
+            TvbNativeBridge.nativeSessionSuggestNextJson(h, tailId, ""),
             emptyList<SuggestedToolItem>()
         )
         val saved = decodeOrDefault(TvbNativeBridge.nativeSessionListJson(h), emptyList<SavedSessionSummary>())
@@ -406,7 +456,7 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 session = session,
-                focusedCellId = anchorId.ifEmpty { null },
+                focusedCellId = focusedId.ifEmpty { null },
                 nextSuggestions = suggestions,
                 savedSessions = saved,
                 projectLibrary = library,
@@ -424,12 +474,32 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
     // MARK: - SessionDAG Actions
 
     fun newSession(title: String = "Untitled Session") = runCore { h ->
+        _uiState.update { it.copy(focusedCellId = null) }
         TvbNativeBridge.nativeSessionNew(h, title)
         showToast("Created new session")
     }
 
     fun loadSession(id: String) = runCore { h ->
+        _uiState.update { it.copy(focusedCellId = null) }
         TvbNativeBridge.nativeSessionLoadById(h, id)
+    }
+
+    fun jumpToSession(originSessionId: String) = runCore { h ->
+        val targetId = originSessionId.trim()
+        if (targetId.isEmpty()) {
+            showToast("Origin session unavailable", isError = true)
+            return@runCore
+        }
+        _uiState.update { it.copy(focusedCellId = null) }
+        val raw = TvbNativeBridge.nativeSessionLoadById(h, targetId)
+        val loaded = decodeOrDefault(raw, SessionSnapshot())
+        if (loaded.sessionId.isNotEmpty() &&
+            (loaded.sessionId == targetId || loaded.sessionId.startsWith(targetId))
+        ) {
+            showToast("Jumped to session #${loaded.sessionId.take(8)}")
+        } else {
+            showToast("Origin session #${targetId.take(8)} not found", isError = true)
+        }
     }
 
     fun renameSession(newTitle: String) = runCore { h ->
@@ -439,22 +509,72 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addCell(toolId: String, paramsJson: String = "{}", afterCellId: String = "", autoRun: Boolean = true) =
-        runCore { h ->
+    fun addCell(toolId: String, paramsJson: String = "{}", afterCellId: String = "", autoRun: Boolean = true): Job {
+        if (autoRun) ensureForegroundServiceStarted("Running $toolId…")
+        return runCore { h ->
             val cid = TvbNativeBridge.nativeSessionAddCell(h, toolId, paramsJson, afterCellId, autoRun)
             if (cid.isNotEmpty()) {
                 _uiState.update { it.copy(focusedCellId = cid) }
+            } else {
+                showToast("Could not add $toolId", isError = true)
             }
         }
+    }
 
-    fun addWorkflow(workflowId: String, afterCellId: String = "", autoRun: Boolean = true) =
-        runCore { h ->
-            TvbNativeBridge.nativeSessionAddWorkflow(h, workflowId, afterCellId, autoRun)
-            showToast("Added workflow")
+    fun addCellAndThen(
+        toolId: String,
+        paramsJson: String = "{}",
+        afterCellId: String = "",
+        autoRun: Boolean = true,
+        onAdded: (String) -> Unit
+    ): Job {
+        if (autoRun) ensureForegroundServiceStarted("Running $toolId…")
+        return safeLaunchIO {
+            val h = nativeHandle.get()
+            if (h == 0L) return@safeLaunchIO
+            var cid = ""
+            coreMutex.withLock {
+                cid = TvbNativeBridge.nativeSessionAddCell(h, toolId, paramsJson, afterCellId, autoRun)
+                if (cid.isNotEmpty()) {
+                    _uiState.update { it.copy(focusedCellId = cid) }
+                } else {
+                    showToast("Could not add $toolId", isError = true)
+                }
+                refreshAllLocked(h)
+            }
+            if (cid.isNotEmpty()) {
+                withContext(Dispatchers.Main) {
+                    onAdded(cid)
+                }
+            }
         }
+    }
+
+    fun addWorkflow(workflowId: String, afterCellId: String = "", autoRun: Boolean = true): Job {
+        if (autoRun) ensureForegroundServiceStarted("Running workflow…")
+        return runCore { h ->
+            val rawIds = TvbNativeBridge.nativeSessionAddWorkflow(h, workflowId, afterCellId, autoRun)
+            val ids = decodeOrDefault(rawIds, emptyList<String>())
+            if (ids.isEmpty()) {
+                showToast("Could not add workflow", isError = true)
+            } else {
+                ids.lastOrNull()?.takeIf { it.isNotEmpty() }?.let { lastId ->
+                    _uiState.update { it.copy(focusedCellId = lastId) }
+                }
+                showToast("Added workflow (${ids.size} cells)")
+            }
+        }
+    }
 
     fun removeCell(cellId: String) = runCore { h ->
-        TvbNativeBridge.nativeSessionRemoveCell(h, cellId)
+        val ok = TvbNativeBridge.nativeSessionRemoveCell(h, cellId)
+        if (ok) {
+            if (_uiState.value.focusedCellId == cellId) {
+                _uiState.update { it.copy(focusedCellId = null) }
+            }
+        } else {
+            showToast("Could not remove cell", isError = true)
+        }
     }
 
     fun setCellParam(cellId: String, paramName: String, valueJson: String) = runCore { h ->
@@ -462,11 +582,118 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setCellParams(cellId: String, paramsJson: String) = runCore { h ->
-        TvbNativeBridge.nativeSessionSetCellParams(h, cellId, paramsJson)
+        if (!TvbNativeBridge.nativeSessionSetCellParams(h, cellId, paramsJson)) {
+            showToast("Failed updating cell parameters", isError = true)
+        }
+    }
+
+    fun setCellPreset(cellId: String, preset: String) = runCore { h ->
+        val patch = buildJsonObject {
+            put("preset", preset)
+            if (preset != "custom") {
+                put("label", "")
+                put("params", buildJsonObject {})
+            }
+        }
+        if (!TvbNativeBridge.nativeSessionSetCellParams(h, cellId, Json.encodeToString(patch))) {
+            showToast("Failed setting preset \"$preset\"", isError = true)
+        }
+    }
+
+    fun setCellModel(cellId: String, model: String) = runCore { h ->
+        val toolId = _uiState.value.session.cell(cellId)?.toolId.orEmpty()
+        val patch = buildJsonObject {
+            put("model", model)
+            when {
+                toolId == "model.configure" -> {
+                    put("preset", "custom")
+                    put("params", buildJsonObject {})
+                    put("dyn_range", "")
+                }
+                toolId == "mosaic.add_subnetwork" -> {
+                    put("model_params", buildJsonObject {})
+                    put("apply_dyn", false)
+                }
+                toolId.startsWith("dyn.") -> {
+                    put("params", buildJsonObject {})
+                    put("dyn_range", "")
+                    put("inherit_mosaic", false)
+                    val catalogParams = decodeOrDefault(
+                        TvbNativeBridge.nativeModelCatalogParamsJson(model),
+                        emptyList<ModelCatalogParamItem>()
+                    )
+                    if (toolId == "dyn.continue_1d") {
+                        val p1 = catalogParams.firstOrNull()
+                        if (p1 != null) {
+                            put("param_name", p1.name)
+                            put("p_min", if (p1.hi > p1.lo) p1.lo else p1.defaultVal - 2.0)
+                            put("p_max", if (p1.hi > p1.lo) p1.hi else p1.defaultVal + 2.0)
+                        } else {
+                            put("param_name", "")
+                        }
+                    } else if (toolId == "dyn.continue_codim2") {
+                        val p1 = catalogParams.firstOrNull()
+                        if (p1 != null) {
+                            put("param1", p1.name)
+                            put("p1_min", if (p1.hi > p1.lo) p1.lo else p1.defaultVal - 2.0)
+                            put("p1_max", if (p1.hi > p1.lo) p1.hi else p1.defaultVal + 2.0)
+                        }
+                        val p2 = catalogParams.getOrNull(1) ?: p1
+                        if (p2 != null) {
+                            put("param2", p2.name)
+                            put("p2_min", if (p2.hi > p2.lo) p2.lo else p2.defaultVal - 2.0)
+                            put("p2_max", if (p2.hi > p2.lo) p2.hi else p2.defaultVal + 2.0)
+                        }
+                    }
+                }
+                else -> {
+                    put("params", buildJsonObject {})
+                }
+            }
+        }
+        if (!TvbNativeBridge.nativeSessionSetCellParams(h, cellId, Json.encodeToString(patch))) {
+            showToast("Failed setting model \"$model\"", isError = true)
+        }
     }
 
     fun setCellBinding(cellId: String, portName: String, target: String) = runCore { h ->
         TvbNativeBridge.nativeSessionSetCellBinding(h, cellId, portName, target)
+    }
+
+    private fun defaultToolForDatatype(typeName: String): Pair<String, String>? {
+        val raw = TvbNativeBridge.nativeDefaultToolForDatatypeJson(typeName)
+        if (raw.isBlank()) return null
+        val obj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return null
+        val toolId = obj["tool_id"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: return null
+        val portName = obj["port_name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: return null
+        return toolId to portName
+    }
+
+    fun canSpawnCellFromLibrary(typeName: String): Boolean =
+        defaultToolForDatatype(typeName) != null
+
+    fun spawnCellFromLibrary(gid: String, typeName: String, title: String): Job {
+        ensureForegroundServiceStarted("Running cell from library…")
+        return runCore { h ->
+            val target = defaultToolForDatatype(typeName)
+            if (target == null) {
+                showToast("No default tool for $typeName", isError = true)
+                return@runCore
+            }
+            val (toolId, portName) = target
+            val cid = TvbNativeBridge.nativeSessionAddCell(h, toolId, "{}", "", false)
+            if (cid.isBlank()) {
+                showToast("Could not add $toolId", isError = true)
+                return@runCore
+            }
+            _uiState.update { it.copy(focusedCellId = cid) }
+            TvbNativeBridge.nativeSessionSetCellBinding(h, cid, portName, "gid:$gid")
+            if (!TvbNativeBridge.nativeSessionRunCell(h, cid, false)) {
+                showToast("Added $toolId, but execution failed", isError = true)
+            } else {
+                showToast("Added $toolId bound to \"${title.ifBlank { typeName }}\"")
+            }
+        }
     }
 
     fun bindLibraryItemToFocusedCell(gid: String, typeName: String) = runCore { h ->
@@ -492,28 +719,43 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
         showToast("Bound ${matchingPort.name} on #${targetCell.seqNum}")
     }
 
-    fun runCell(cellId: String, cascade: Boolean = true) = runCore { h ->
-        TvbNativeBridge.nativeSessionRunCell(h, cellId, cascade)
+    fun runCell(cellId: String, cascade: Boolean = true): Job {
+        ensureForegroundServiceStarted("Running cell…")
+        return runCore { h ->
+            if (!TvbNativeBridge.nativeSessionRunCell(h, cellId, cascade)) {
+                showToast("Could not run cell", isError = true)
+            }
+        }
     }
 
-    fun runStaleCells() = runCore { h ->
-        val n = TvbNativeBridge.nativeSessionRunStale(h)
-        if (n > 0) showToast("Running $n stale cell(s)…")
+    fun runStaleCells(): Job {
+        ensureForegroundServiceStarted("Running stale cells…")
+        return runCore { h ->
+            val n = TvbNativeBridge.nativeSessionRunStale(h)
+            if (n > 0) showToast("Running $n stale cell(s)…")
+        }
     }
 
     fun forkBranch(afterCellId: String, name: String = "") = runCore { h ->
         val bid = TvbNativeBridge.nativeSessionForkBranch(h, afterCellId, name)
         if (bid.isNotEmpty()) showToast("Forked new branch")
+        else showToast("Could not fork branch", isError = true)
     }
 
     fun switchBranch(branchId: String) = runCore { h ->
-        TvbNativeBridge.nativeSessionSwitchBranch(h, branchId)
+        if (TvbNativeBridge.nativeSessionSwitchBranch(h, branchId)) {
+            _uiState.update { it.copy(focusedCellId = null) }
+        } else {
+            showToast("Could not switch branch", isError = true)
+        }
     }
 
     fun renameBranch(branchId: String, newName: String) = runCore { h ->
         val trimmed = newName.trim()
-        if (trimmed.isNotEmpty()) {
-            TvbNativeBridge.nativeRenameBranch(h, branchId, trimmed)
+        if (trimmed.isEmpty()) {
+            showToast("Branch name cannot be empty", isError = true)
+        } else if (!TvbNativeBridge.nativeRenameBranch(h, branchId, trimmed)) {
+            showToast("Could not rename branch", isError = true)
         }
     }
 
@@ -559,13 +801,18 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
         }
 
     fun renameDatatype(gid: String, newTitle: String) = runCore { h ->
-        val ok = TvbNativeBridge.nativeRenameDatatypeGid(h, gid, newTitle.trim())
-        if (ok) showToast("Renamed datatype")
+        val trimmed = newTitle.trim()
+        if (trimmed.isEmpty()) {
+            showToast("Datatype name cannot be empty", isError = true)
+        } else {
+            val ok = TvbNativeBridge.nativeRenameDatatypeGid(h, gid, trimmed)
+            showToast(if (ok) "Renamed datatype" else "Could not rename datatype", isError = !ok)
+        }
     }
 
     fun deleteDatatype(gid: String) = runCore { h ->
         val ok = TvbNativeBridge.nativeDeleteDatatypeGid(h, gid)
-        if (ok) showToast("Deleted datatype")
+        showToast(if (ok) "Deleted datatype" else "Could not delete datatype", isError = !ok)
     }
 
     // MARK: - Projects, Data, SAF Import & Catalog
@@ -612,19 +859,28 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun createOfflineTestKit() = runCore { h ->
-        val ok = TvbNativeBridge.nativeCreateOfflineTestKit(h, _uiState.value.activeProjectId)
-        showToast(if (ok) "Created offline kit & started demo sim" else "Failed creating offline kit", !ok)
+    fun createOfflineTestKit(): Job {
+        ensureForegroundServiceStarted("Creating offline test kit…")
+        return runCore { h ->
+            val ok = TvbNativeBridge.nativeCreateOfflineTestKit(h, _uiState.value.activeProjectId)
+            showToast(if (ok) "Created offline kit & started demo sim" else "Failed creating offline kit", !ok)
+        }
     }
 
-    fun launchStarterPackDownload() = runCore { h ->
-        val ok = TvbNativeBridge.nativeLaunchStarterPackDownload(h, _uiState.value.activeProjectId)
-        showToast(if (ok) "Queued TVB Starter Pack download" else "Download failed to queue", !ok)
+    fun launchStarterPackDownload(): Job {
+        ensureForegroundServiceStarted("Downloading TVB Starter Pack…")
+        return runCore { h ->
+            val ok = TvbNativeBridge.nativeLaunchStarterPackDownload(h, _uiState.value.activeProjectId)
+            showToast(if (ok) "Queued TVB Starter Pack download" else "Download failed to queue", !ok)
+        }
     }
 
-    fun launchCatalogDownload(itemId: String) = runCore { h ->
-        val ok = TvbNativeBridge.nativeLaunchCatalogDownload(h, itemId, _uiState.value.activeProjectId)
-        showToast(if (ok) "Queued dataset download" else "Download failed to queue", !ok)
+    fun launchCatalogDownload(itemId: String): Job {
+        ensureForegroundServiceStarted("Downloading dataset…")
+        return runCore { h ->
+            val ok = TvbNativeBridge.nativeLaunchCatalogDownload(h, itemId, _uiState.value.activeProjectId)
+            showToast(if (ok) "Queued dataset download" else "Download failed to queue", !ok)
+        }
     }
 
     suspend fun provenanceEdges(): List<ProvenanceEdgeItem> = withContext(Dispatchers.IO) {
@@ -671,13 +927,13 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importUri(uri: Uri, targetCellId: String? = null) {
-        viewModelScope.launch(Dispatchers.IO) {
+        safeLaunchIO {
             val h = nativeHandle.get()
-            if (h == 0L) return@launch
+            if (h == 0L) return@safeLaunchIO
             val staged = stageUriToImports(uri)
             if (staged == null) {
                 showToast("Could not read selected file", isError = true)
-                return@launch
+                return@safeLaunchIO
             }
             if (!targetCellId.isNullOrBlank()) {
                 val raw = coreMutex.withLock {
@@ -711,24 +967,29 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun stageUriToImports(uri: Uri): File? {
         val resolver = getApplication<Application>().contentResolver
-        var displayName = "imported_file.dat"
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) {
-                c.getString(0)?.takeIf { it.isNotBlank() }?.let { displayName = it }
-            }
-        }
-        val cleanName = displayName.replace("/", "_").replace("\\", "_").replace("..", "_").trim()
-            .ifBlank { "imported_file.dat" }
-        val importsDir = File(storageRoot, "imports").apply { mkdirs() }
-        val dest = File(importsDir, "${UUID.randomUUID()}_$cleanName")
+        var dest: File? = null
         return try {
+            var displayName = "imported_file.dat"
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    c.getString(0)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                }
+            }
+            val cleanName = displayName.replace("/", "_").replace("\\", "_").replace("..", "_").trim()
+                .ifBlank { "imported_file.dat" }
+            val importsDir = File(storageRoot, "imports").apply { mkdirs() }
+            val outFile = File(importsDir, "${UUID.randomUUID()}_$cleanName")
+            dest = outFile
             resolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(dest).use { output -> input.copyTo(output) }
-            } ?: return null
-            dest
+                FileOutputStream(outFile).use { output -> input.copyTo(output) }
+            } ?: run {
+                outFile.delete()
+                return null
+            }
+            outFile
         } catch (ex: Exception) {
             Log.e("TvbViewModel", "Failed staging SAF URI", ex)
-            dest.delete()
+            dest?.delete()
             null
         }
     }
@@ -736,7 +997,9 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
     // MARK: - Queue Actions
 
     fun queueAction(cmd: Int, jobId: Long = 0L, delta: Int = 0) = runCore { h ->
-        TvbNativeBridge.nativeQueueAction(h, cmd, jobId, delta)
+        if (!TvbNativeBridge.nativeQueueAction(h, cmd, jobId, delta)) {
+            showToast("Queue action failed", isError = true)
+        }
     }
 
     // MARK: - 3D Brain Mesh Fast-Path (Per-Cell Native Cache)
@@ -798,16 +1061,34 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
 
     // MARK: - Helpers
 
-    private fun runCore(block: (Long) -> Unit) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val h = nativeHandle.get()
-            if (h == 0L) return@launch
-            coreMutex.withLock {
-                block(h)
-                refreshAllLocked(h)
+    private fun safeLaunchIO(block: suspend CoroutineScope.() -> Unit): Job =
+        viewModelScope.launch(Dispatchers.IO + ioExceptionHandler) {
+            try {
+                block()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.e("TvbViewModel", "Background task failed", t)
+                showToast(t.message?.takeIf { it.isNotBlank() } ?: "Operation failed", isError = true)
             }
         }
-    }
+
+    private fun runCore(block: (Long) -> Unit): Job =
+        safeLaunchIO {
+            val h = nativeHandle.get()
+            if (h == 0L) return@safeLaunchIO
+            try {
+                coreMutex.withLock {
+                    block(h)
+                    refreshAllLocked(h)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.e("TvbViewModel", "runCore failed", t)
+                showToast(t.message?.takeIf { it.isNotBlank() } ?: "Action failed", isError = true)
+            }
+        }
 
     private inline fun <reified T> decodeOrDefault(raw: String, fallback: T): T =
         try {

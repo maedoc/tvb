@@ -234,7 +234,10 @@ std::vector<double> extract_ts_summary_features(
     const std::vector<std::string>& feature_names,
     double burn_in_ms,
     const ConnectivityData* conn,
-    std::string* err) {
+    std::string* err,
+    tvb::SpatialReduction spatial_reduction,
+    int n_bins,
+    int psd_order) {
   if (ts.shape[0] < 2 || ts.data.empty()) {
     if (err) *err = "TimeSeries has fewer than 2 time samples.";
     return {};
@@ -268,7 +271,9 @@ std::vector<double> extract_ts_summary_features(
   const double dt_ms = std::max(1e-6, ts.sample_period);
   fp.fs = 1000.0 / dt_ms;
   fp.burn_in_ms = std::min(std::max(0.0, burn_in_ms), 0.5 * static_cast<double>(T) * dt_ms);
-  fp.spatial_reduction = tvb::SpatialReduction::MeanStd;
+  fp.spatial_reduction = spatial_reduction;
+  fp.bins = (n_bins > 0) ? n_bins : 20;
+  fp.order = (psd_order >= 0) ? psd_order : 4;
   if (conn && !conn->weights.empty()) {
     fp.sc_tril = conn->tril_weights();
   }

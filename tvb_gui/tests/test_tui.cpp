@@ -1252,6 +1252,88 @@ void test_tui_review_regressions() {
   }
 }
 
+void test_tui_composer_scroll_and_sbi_workflow() {
+  std::cout << "[RUN ] tui_composer_scroll_and_sbi_workflow\n";
+  const fs::path tmp = fresh_temp_dir("tui_composer_scroll_sbi");
+  tvb_gui::tui::TuiApp app;
+  CHECK(app.init(tmp.string()));
+
+  // Seed Connectivity -> Mosaic -> ParamSpace -> SimulationBank (queued sync via session)
+  const std::string c_conn = app.session().add_cell("conn.synthetic", {{"n_regions", 4}}, "", true);
+  const std::string c_mos = app.session().add_cell(
+      "mosaic.add_subnetwork", {{"nodes", "all"}, {"length_ms", 40.0}}, c_conn, true);
+  const std::string c_ps = app.session().add_cell(
+      "param.space", {{"axis0_key", "s0.intra.a"}, {"axis1_key", "none"}}, c_mos, true);
+  const std::string c_bank = app.session().add_cell(
+      "sbi.sample_bank", {{"n_sims", 16}, {"burn_in_ms", 5.0}}, c_ps, false);
+  CHECK(app.session().run_cell(c_bank, false, false));
+  app.jobs().wait();
+  app.poll_jobs_and_telemetry();
+  const auto* bank_cell = app.session().find_cell(c_bank);
+  CHECK(bank_cell != nullptr && bank_cell->state == tvb::workbench::CellState::Clean);
+
+  // Focusing an earlier cell (c_conn) must NOT prevent composer & Next: chips from tail-anchoring on c_bank!
+  app.focus_cell(c_conn);
+  const std::string frame_tail_check = app.render_offscreen_ansi(148, 40, false);
+  CHECK(frame_tail_check.find("+sbi.train_posterior") != std::string::npos);
+
+  // Open bottom composer ('/') and step ArrowDown past row 8 (no 8-row clamp!)
+  app.handle_event(ftxui::Event::Character('/'));
+  CHECK(app.composer_focused());
+  const std::string frame_top = app.render_offscreen_ansi(148, 40, false);
+  CHECK(frame_top.find("(1-8 of ") != std::string::npos);
+
+  for (int i = 0; i < 10; ++i) {
+    app.handle_event(ftxui::Event::ArrowDown);
+  }
+  const std::string frame_scrolled = app.render_offscreen_ansi(148, 40, false);
+  CHECK(frame_scrolled.find("(4-11 of ") != std::string::npos);
+
+  // Mouse wheel down while composer focused continues advancing without closing composer
+  app.handle_event(make_mouse_ev(ftxui::Mouse::WheelDown, ftxui::Mouse::Pressed, 20, 35));
+  CHECK(app.composer_focused());
+  const std::string frame_wheel = app.render_offscreen_ansi(148, 40, false);
+  CHECK(frame_wheel.find("(5-12 of ") != std::string::npos);
+
+  // Test Ctrl+U clears composer query without closing composer
+  app.handle_event(ftxui::Event::Character('x'));
+  CHECK(app.composer_query() == "x");
+  app.handle_event(ftxui::Event::CtrlU);
+  CHECK(app.composer_focused() && app.composer_query().empty());
+
+  // Re-scroll past row 8 and click a visible scrolled ComposerPick hit target (index >= 8)
+  for (int i = 0; i < 9; ++i) {
+    app.handle_event(ftxui::Event::ArrowDown);
+  }
+  (void)app.render_offscreen_ansi(148, 40, false);
+  const auto* pick_scrolled = find_hit_by_kind(app, tvb_gui::tui::HitKind::ComposerPick, "", "", 9);
+  CHECK(pick_scrolled != nullptr && pick_scrolled->box != nullptr);
+  if (pick_scrolled && pick_scrolled->box) {
+    const std::string picked_id = pick_scrolled->target_id;
+    app.handle_event(make_mouse_ev(ftxui::Mouse::Left, ftxui::Mouse::Pressed,
+                                   pick_scrolled->box->x_min + 1, pick_scrolled->box->y_min));
+    CHECK(!app.composer_focused());
+    const auto cells_mid = app.session().active_branch_cells();
+    CHECK(!cells_mid.empty() && cells_mid.back()->tool_id == picked_id);
+  }
+
+  // Re-open composer, type multi-token query with trailing space ("sbi 2 ") and insert Stage 2
+  app.handle_event(ftxui::Event::Character('/'));
+  for (char c : std::string("sbi 2 ")) {
+    app.handle_event(ftxui::Event::Character(c));
+  }
+  CHECK(app.composer_query() == "sbi 2 ");
+  const std::string frame_sbi2 = app.render_offscreen_ansi(148, 40, false);
+  CHECK(frame_sbi2.find("sbi.train_posterior") != std::string::npos);
+
+  app.handle_event(ftxui::Event::Return);
+  CHECK(!app.composer_focused());
+  const auto cells = app.session().active_branch_cells();
+  CHECK(!cells.empty() && cells.back()->tool_id == "sbi.train_posterior");
+
+  app.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1266,6 +1348,7 @@ int main() {
   test_model_configure_params_editor_and_cross_session_regime();
   test_project_library_provenance_and_rename();
   test_tui_review_regressions();
+  test_tui_composer_scroll_and_sbi_workflow();
 
   for (const auto& d : tui_temp_dirs_to_cleanup()) {
     std::error_code ec;
@@ -1275,6 +1358,6 @@ int main() {
     std::cerr << g_failures << " check(s) failed.\n";
     return 1;
   }
-  std::cout << "All 11 TUI test suite(s) passed.\n";
+  std::cout << "All 12 TUI test suite(s) passed.\n";
   return 0;
 }

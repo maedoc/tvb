@@ -269,6 +269,11 @@ final class TVBStore {
                 initialComposerQuery = args[idx + 1]
             }
         }
+        if args.contains("--verify-manual-workflows") {
+            Task { @MainActor [weak self] in
+                await self?.runManualWorkflowVerification()
+            }
+        }
     }
 
     // MARK: - Derived Conveniences
@@ -1124,6 +1129,16 @@ final class TVBStore {
 
     /// Resolve active neural mass model name for a cell (`model.configure`, `dyn.*`, `mosaic.add_subnetwork`).
     func activeModelName(for cell: SessionCellModel) -> String {
+        let paramModel = [
+            cell.params["model"]?.stringValue,
+            cell.params["model_name"]?.stringValue
+        ]
+        .compactMap { $0 }
+        .first(where: { !$0.isEmpty })
+
+        if cell.state != "clean", let paramModel {
+            return paramModel
+        }
         if let m = cell.payload["model"]?.stringValue, !m.isEmpty { return m }
         if let dm = cell.payload["dynamics_range"]?.objectValue?["model"]?.stringValue, !dm.isEmpty {
             return dm
@@ -1142,7 +1157,7 @@ final class TVBStore {
                 return lastM
             }
         }
-        if let m = cell.params["model"]?.stringValue, !m.isEmpty { return m }
+        if let paramModel { return paramModel }
         return "MontbrioPazoRoxin"
     }
 
@@ -1167,30 +1182,10 @@ final class TVBStore {
 
     /// Resolve (toolId, portName) for spawning a new cell from a ProjectLibraryItem, or nil for terminal report types.
     private func spawnTarget(for item: ProjectLibraryItem) -> (toolId: String, portName: String)? {
-        let t = TVBDatatypeMatching.stripIndex(item.type)
-        if t == "DynamicalRegime" || t == "DynamicsRange" {
-            return ("mosaic.add_subnetwork", "dyn_range")
-        }
-        if t == "Connectivity" {
-            return ("mosaic.add_subnetwork", "conn_gid")
-        }
-        if t == "MosaicNetwork" || t == "MosaicConfig" || t.contains("Mosaic") {
-            return ("sim.run_mosaic", "mosaic_gid")
-        }
-        if t.contains("TimeSeries") {
-            return ("analyze.run", "ts_gid")
-        }
-        if t == "Surface" {
-            return ("viz.brain", "surface_gid")
-        }
-        if t == "SimulationBank" {
-            return ("sbi.train_cde", "bank_gid")
-        }
-        if t == "AmortizedPosterior" {
-            return ("sbi.infer_observation", "posterior_gid")
-        }
-        if TVBDatatypeMatching.matches(actualType: item.type, filter: "MatrixAnalysis") {
-            return ("compare.diff", "analysis_a_gid")
+        if let d = bridge.defaultTool(forDatatype: item.type),
+           let tid = d["tool_id"], !tid.isEmpty,
+           let port = d["port_name"], !port.isEmpty {
+            return (tid, port)
         }
         return nil
     }
@@ -1263,7 +1258,10 @@ final class TVBStore {
     }
 
     func refreshNextSuggestions(anchorCellId: String? = nil) {
-        let anchor = anchorCellId ?? focusedCellId ?? ""
+        let tailId = sessionSnapshot.active_branch_cell_ids.last
+            ?? sessionSnapshot.activeBranchCells.last?.id
+            ?? ""
+        let anchor = anchorCellId ?? tailId
         nextSuggestions = suggestNext(anchorCellId: anchor, query: "")
     }
 
@@ -1577,5 +1575,242 @@ final class TVBStore {
         content.sound = .default
         let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req)
+    }
+
+    // MARK: - Headless Manual Workflow Verification (--verify-manual-workflows)
+
+    private func waitForCellCompletion(_ cellId: String, timeoutSeconds: Double = 60.0) async -> SessionCellModel? {
+        let deadline = ContinuousClock.now + .seconds(timeoutSeconds)
+        while ContinuousClock.now < deadline {
+            if bridge.sessionPollAsyncCompletions() {
+                reloadSessionSnapshot()
+                refreshAll()
+            }
+            if let c = sessionSnapshot.cell(id: cellId) {
+                if c.state == "clean" || c.state == "error" {
+                    return c
+                }
+                if c.state == "pending" || c.state == "stale" || c.state == "queued" {
+                    for binding in c.input_bindings.values where binding.hasPrefix("cell:") {
+                        let upId = String(binding.dropFirst(5))
+                        if sessionSnapshot.cell(id: upId)?.state == "error" {
+                            logger.error("verify_fail_fast cell=\(cellId, privacy: .public) upstream_error=\(upId, privacy: .public)")
+                            return c
+                        }
+                    }
+                }
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        _ = bridge.sessionPollAsyncCompletions()
+        reloadSessionSnapshot()
+        refreshAll()
+        return sessionSnapshot.cell(id: cellId)
+    }
+
+    func runManualWorkflowVerification() async {
+        struct VerifyCheck {
+            let name: String
+            let passed: Bool
+            let detail: String
+        }
+        var checks: [VerifyCheck] = []
+        func record(_ name: String, _ passed: Bool, _ detail: String) {
+            checks.append(VerifyCheck(name: name, passed: passed, detail: detail))
+            logger.info("verify[\(name, privacy: .public)] passed=\(passed) \(detail, privacy: .public)")
+        }
+
+        // 1) Multi-token & SBI fuzzy search + post-bank ranking
+        newSession(title: "Verify Manual Workflows")
+        let connCid = addCell(toolId: "conn.synthetic", params: ["n_regions": 8], afterCellId: "", autoRun: true)
+        let mosCid = addCell(toolId: "mosaic.add_subnetwork", params: [:], afterCellId: connCid, autoRun: true)
+        let psCid = addCell(toolId: "param.space", params: [:], afterCellId: mosCid, autoRun: true)
+        let bankCid = addCell(
+            toolId: "sbi.sample_bank",
+            params: ["n_sims": 24, "length_ms": 60.0, "burn_in_ms": 10.0],
+            afterCellId: psCid,
+            autoRun: false
+        )
+
+        let queryExpectations: [(String, [String])] = [
+            ("stage 2 ", ["sbi.train_posterior"]),
+            ("sbi nsf", ["sbi.train_posterior"]),
+            ("posterior ", ["sbi.train_posterior", "sbi.calibrate_posterior", "sbi.infer_observation"]),
+            ("sbi2", ["sbi.train_posterior"]),
+            ("bold monitor", ["mosaic.add_monitor"]),
+            ("warmstart fit", ["fit.score_sweep"]),
+            ("fcd analyze", ["analyze.run"]),
+        ]
+        var fuzzyOk = true
+        var fuzzyDetails: [String] = []
+        for (q, expectedIds) in queryExpectations {
+            let ids = suggestNext(anchorCellId: bankCid, query: q).map(\.id)
+            let missing = expectedIds.filter { !ids.contains($0) }
+            if !missing.isEmpty {
+                fuzzyOk = false
+                fuzzyDetails.append("'\(q)' missing \(missing.joined(separator: ","))")
+            }
+        }
+        record("fuzzy_multi_token_search", fuzzyOk, fuzzyOk ? "All 7 fuzzy queries matched expected tool IDs" : fuzzyDetails.joined(separator: "; "))
+
+        // After sbi.sample_bank (even before it runs, expected_output_types has SimulationBank),
+        // suggestNext(anchorCellId: bankCid, query: "") must rank sbi.train_posterior ahead of calibrate/infer.
+        let nextAfterBank = suggestNext(anchorCellId: bankCid, query: "").map(\.id)
+        let idxTrain = nextAfterBank.firstIndex(of: "sbi.train_posterior")
+        let idxCal = nextAfterBank.firstIndex(of: "sbi.calibrate_posterior")
+        let idxInfer = nextAfterBank.firstIndex(of: "sbi.infer_observation")
+        let rankOk = (idxTrain != nil)
+            && (idxCal == nil || idxTrain! < idxCal!)
+            && (idxInfer == nil || idxTrain! < idxInfer!)
+        record(
+            "sbi_post_bank_ranking",
+            rankOk,
+            "train=\(idxTrain.map(String.init) ?? "nil"), cal=\(idxCal.map(String.init) ?? "nil"), infer=\(idxInfer.map(String.init) ?? "nil")"
+        )
+
+        // 2) Queued async SBI Stage 1 -> 2 -> 3 -> 4 + TimeSeries inference
+        runCell(cellId: bankCid, cascade: true)
+        let stage1During = sessionSnapshot.cell(id: bankCid)?.state ?? "missing"
+        let trainCid = addCell(toolId: "sbi.train_posterior", params: [:], afterCellId: bankCid, autoRun: false)
+        setCellParam(cellId: trainCid, paramName: "n_epochs", value: .int(10))
+        runCell(cellId: trainCid, cascade: true)
+
+        let trainDone = await waitForCellCompletion(trainCid, timeoutSeconds: 60.0)
+        let bankDone = sessionSnapshot.cell(id: bankCid)
+        let queuedStage12Ok = (bankDone?.state == "clean")
+            && (trainDone?.state == "clean")
+            && !(trainDone?.output_gids.isEmpty ?? true)
+        record(
+            "queued_async_sbi_stage1_to_stage2",
+            queuedStage12Ok,
+            "stage1_initial=\(stage1During), bank=\(bankDone?.state ?? "nil"), train=\(trainDone?.state ?? "nil") (\(trainDone?.error ?? ""))"
+        )
+
+        let calCid = addCell(
+            toolId: "sbi.calibrate_posterior",
+            params: ["n_cal": 6],
+            afterCellId: trainCid,
+            autoRun: false
+        )
+        runCell(cellId: calCid, cascade: true)
+        let calDone = await waitForCellCompletion(calCid, timeoutSeconds: 60.0)
+        let stage3Ok = (calDone?.state == "clean") && !(calDone?.output_gids.isEmpty ?? true)
+        record("sbi_stage3_calibrate", stage3Ok, "state=\(calDone?.state ?? "nil") \(calDone?.error ?? "")")
+
+        let infBankCid = addCell(
+            toolId: "sbi.infer_observation",
+            params: ["obs_row": 0, "n_samples": 100],
+            afterCellId: calCid,
+            autoRun: false
+        )
+        runCell(cellId: infBankCid, cascade: true)
+        let infBankDone = await waitForCellCompletion(infBankCid, timeoutSeconds: 60.0)
+        let stage4BankOk = (infBankDone?.state == "clean") && !(infBankDone?.output_gids.isEmpty ?? true)
+        record("sbi_stage4_infer_bank", stage4BankOk, "state=\(infBankDone?.state ?? "nil") \(infBankDone?.error ?? "")")
+
+        // Stage 4 from a simulated TimeSeries (sim.run_mosaic -> sbi.infer_observation with obs_ts_gid)
+        let simForInfCid = addCell(
+            toolId: "sim.run_mosaic",
+            params: ["length_ms": 60.0],
+            afterCellId: "",
+            autoRun: false
+        )
+        setCellBinding(cellId: simForInfCid, portName: "mosaic_gid", target: "cell:\(mosCid)")
+        runCell(cellId: simForInfCid, cascade: false)
+        let simForInfDone = await waitForCellCompletion(simForInfCid, timeoutSeconds: 60.0)
+
+        let infTsCid = addCell(
+            toolId: "sbi.infer_observation",
+            params: ["n_samples": 100],
+            afterCellId: simForInfCid,
+            autoRun: false
+        )
+        setCellBinding(cellId: infTsCid, portName: "posterior_gid", target: "cell:\(trainCid)")
+        setCellBinding(cellId: infTsCid, portName: "obs_ts_gid", target: "cell:\(simForInfCid)")
+        runCell(cellId: infTsCid, cascade: false)
+        let infTsDone = await waitForCellCompletion(infTsCid, timeoutSeconds: 60.0)
+        let stage4TsOk = (simForInfDone?.state == "clean")
+            && (infTsDone?.state == "clean")
+            && !(infTsDone?.output_gids.isEmpty ?? true)
+        record("sbi_stage4_infer_timeseries", stage4TsOk, "sim=\(simForInfDone?.state ?? "nil"), infer=\(infTsDone?.state ?? "nil") \(infTsDone?.error ?? "")")
+
+        // 3) Fit Warm-Start & Multimodal Monitor
+        let sweepCid = addCell(
+            toolId: "fit.score_sweep",
+            params: ["n_grid": 8],
+            afterCellId: "",
+            autoRun: false
+        )
+        setCellBinding(cellId: sweepCid, portName: "mosaic_gid", target: "cell:\(mosCid)")
+        runCell(cellId: sweepCid, cascade: false)
+        let sweepDone = await waitForCellCompletion(sweepCid, timeoutSeconds: 60.0)
+
+        let adjointCid = addCell(
+            toolId: "fit.run_adjoint",
+            params: ["n_iters": 10],
+            afterCellId: sweepCid,
+            autoRun: false
+        )
+        setCellBinding(cellId: adjointCid, portName: "mosaic_gid", target: "cell:\(mosCid)")
+        setCellBinding(cellId: adjointCid, portName: "warm_start", target: "cell:\(sweepCid)")
+        runCell(cellId: adjointCid, cascade: false)
+        let adjointDone = await waitForCellCompletion(adjointCid, timeoutSeconds: 60.0)
+        let fitOk = (sweepDone?.state == "clean")
+            && (sweepDone?.output_types.contains("FitWarmStart") ?? false)
+            && (adjointDone?.state == "clean")
+        record("fit_warm_start_adjoint", fitOk, "sweep=\(sweepDone?.state ?? "nil"), types=\(sweepDone?.output_types ?? []), adjoint=\(adjointDone?.state ?? "nil") \(adjointDone?.error ?? "")")
+
+        let boldCid = addCell(
+            toolId: "mosaic.add_monitor",
+            params: ["kind": "BalloonWindkessel", "period": 20.0, "replace_existing": false],
+            afterCellId: "",
+            autoRun: false
+        )
+        setCellBinding(cellId: boldCid, portName: "mosaic_gid", target: "cell:\(mosCid)")
+        runCell(cellId: boldCid, cascade: false)
+        let boldDone = await waitForCellCompletion(boldCid, timeoutSeconds: 60.0)
+
+        let multiSimCid = addCell(
+            toolId: "sim.run_mosaic",
+            params: ["length_ms": 200.0],
+            afterCellId: boldCid,
+            autoRun: false
+        )
+        setCellBinding(cellId: multiSimCid, portName: "mosaic_gid", target: "cell:\(boldCid)")
+        runCell(cellId: multiSimCid, cascade: false)
+        let multiSimDone = await waitForCellCompletion(multiSimCid, timeoutSeconds: 60.0)
+        let monitorOk = (boldDone?.state == "clean")
+            && (multiSimDone?.state == "clean")
+            && ((multiSimDone?.scenes.count ?? 0) >= 2)
+        record(
+            "multimodal_bold_monitor_sim",
+            monitorOk,
+            "bold=\(boldDone?.state ?? "nil"), sim=\(multiSimDone?.state ?? "nil"), scenes=\(multiSimDone?.scenes.count ?? 0), outputs=\(multiSimDone?.output_gids.count ?? 0)"
+        )
+
+        // 4) Project Library spawnTarget alignment via defaultTool(forDatatype:)
+        let dtSpawn = bridge.defaultTool(forDatatype: "SimulationBank")
+        let spawnOk = (dtSpawn?["tool_id"] == "sbi.train_posterior") && (dtSpawn?["port_name"] == "bank_gid")
+        record(
+            "project_library_spawn_target",
+            spawnOk,
+            "tool_id=\(dtSpawn?["tool_id"] ?? "nil"), port_name=\(dtSpawn?["port_name"] ?? "nil")"
+        )
+
+        // 5) Write <storageRoot>/manual_workflow_verify.json
+        let allPassed = checks.allSatisfy(\.passed)
+        let report: [String: Any] = [
+            "ok": allPassed,
+            "checks": checks.map { ["name": $0.name, "passed": $0.passed, "detail": $0.detail] }
+        ]
+        let outURL = URL(fileURLWithPath: bridge.storageRoot).appendingPathComponent("manual_workflow_verify.json")
+        do {
+            let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: outURL, options: .atomic)
+        } catch {
+            print("[VERIFY] write failed: \(error)")
+            logger.error("verify_write_failed path=\(outURL.path, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+        }
+        logger.info("verify_complete ok=\(allPassed) path=\(outURL.path, privacy: .public)")
     }
 }

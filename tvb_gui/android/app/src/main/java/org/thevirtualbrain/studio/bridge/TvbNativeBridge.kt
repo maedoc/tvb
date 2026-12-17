@@ -125,6 +125,7 @@ object TvbNativeBridge {
         cellId: String
     ): String
     @JvmStatic external fun nativeModelCatalogParamsJson(modelName: String): String
+    @JvmStatic external fun nativeDefaultToolForDatatypeJson(typeName: String): String
     @JvmStatic external fun nativeProjectLibraryJson(handle: Long): String
     @JvmStatic external fun nativeRenameDatatypeGid(
         handle: Long,

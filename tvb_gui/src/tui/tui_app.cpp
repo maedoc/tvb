@@ -121,6 +121,11 @@ std::string trim_ws(const std::string& s) {
   return s.substr(b, e - b);
 }
 
+std::string active_branch_tail_id(const tvb::workbench::SessionDAG& session) {
+  const auto active_cells = session.active_branch_cells();
+  return active_cells.empty() ? std::string() : active_cells.back()->id;
+}
+
 void utf8_pop_back(std::string& s) {
   if (s.empty()) return;
   while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0u) == 0x80u) {
@@ -1455,152 +1460,39 @@ std::string TuiApp::resolve_display_node_summary(const tvb::workbench::SessionCe
 }
 
 void TuiApp::open_node_picker(const std::string& cell_id) {
-  const auto* cell = session_.find_cell(cell_id);
-  if (!cell || !dao_) return;
+  if (!session_.find_cell(cell_id) || !dao_) return;
 
-  // Locate bound Connectivity and optional upstream Mosaic
-  std::string conn_gid;
-  std::string base_mos_gid;
-  auto resolve_binding_gid = [&](const std::string& port, const std::string& filter) -> std::string {
-    auto it = cell->input_bindings.find(port);
-    if (it == cell->input_bindings.end() || it->second.empty()) return {};
-    const std::string& tgt = it->second;
-    if (tgt.rfind("gid:", 0) == 0) return tgt.substr(4);
-    if (tgt.rfind("cell:", 0) == 0) {
-      if (const auto* src = session_.find_cell(tgt.substr(5))) {
-        for (size_t i = 0; i < src->output_gids.size(); ++i) {
-          const std::string ty = (i < src->output_types.size()) ? src->output_types[i] : "";
-          if (tvb::workbench::datatype_matches_filter(ty, filter)) return src->output_gids[i];
-        }
-        if (!src->output_gids.empty()) return src->output_gids.front();
-      }
-    }
-    return {};
-  };
-
-  conn_gid = resolve_binding_gid("conn_gid", "Connectivity");
-  base_mos_gid = resolve_binding_gid("mosaic_gid", "MosaicNetwork");
-
-  std::optional<MosaicConfigData> base_mos;
-  if (!base_mos_gid.empty()) base_mos = dao_->load_mosaic(base_mos_gid);
-  if (conn_gid.empty() && base_mos && !base_mos->connectivity_gid.is_null()) {
-    conn_gid = base_mos->connectivity_gid.str();
-  }
-  if (conn_gid.empty()) {
-    for (auto it = project_records_.rbegin(); it != project_records_.rend(); ++it) {
-      if (tvb::workbench::datatype_matches_filter(it->type, "Connectivity")) {
-        conn_gid = it->gid;
-        break;
-      }
-    }
-  }
-  auto conn_opt = conn_gid.empty() ? std::nullopt : dao_->load_connectivity(conn_gid);
-  if (!conn_opt || conn_opt->number_of_regions <= 0) {
-    toast("No Connectivity bound yet — load TVB 76, import a file, or add conn.synthetic first");
+  const nlohmann::json regions_json = session_.connectivity_regions_for_cell(cell_id);
+  if (!regions_json.is_array() || regions_json.empty()) {
+    toast("Bind a Connectivity first (or run conn.synthetic) before picking nodes");
     return;
   }
 
-  // Also load this cell's own output mosaic (if clean) so current selection matches exact assigned nodes!
-  std::optional<MosaicConfigData> own_mos;
-  if (!cell->output_gids.empty()) own_mos = dao_->load_mosaic(cell->output_gids.front());
-
-  const std::string req_name = cell->params.is_object() ? cell->params.value("name", std::string()) : "";
-  std::string own_subnet_name = req_name;
-  std::set<int32_t> cur_selected;
-  if (own_mos && !own_mos->subnets.empty()) {
-    const SubnetworkConfig* found = nullptr;
-    if (!req_name.empty()) {
-      for (const auto& sn : own_mos->subnets) {
-        if (sn.name == req_name) {
-          found = &sn;
-          break;
-        }
-      }
-    }
-    if (!found) found = &own_mos->subnets.back();
-    own_subnet_name = found->name;
-    for (int32_t ni : found->node_indices) cur_selected.insert(ni);
-  }
-
-  const int N = static_cast<int>(conn_opt->number_of_regions);
-
-  // Pending fallback: if cell hasn't produced an output mosaic yet, pre-select from params["nodes"]
-  if (cur_selected.empty() && cell->params.is_object() && cell->params.contains("nodes") &&
-      cell->params["nodes"].is_string()) {
-    const std::string nspec = cell->params["nodes"].get<std::string>();
-    std::stringstream ss(nspec);
-    std::string tok;
-    while (std::getline(ss, tok, ',')) {
-      tok = trim_ws(tok);
-      if (tok.empty()) continue;
-      const size_t sep = tok.find(':');
-      try {
-        if (sep != std::string::npos) {
-          const std::string sa = trim_ws(tok.substr(0, sep));
-          const std::string sb = trim_ws(tok.substr(sep + 1));
-          size_t pa = 0, pb = 0;
-          int a = sa.empty() ? 0 : std::stoi(sa, &pa);
-          int b = sb.empty() ? N : std::stoi(sb, &pb);
-          if ((sa.empty() || pa == sa.size()) && (sb.empty() || pb == sb.size())) {
-            a = std::clamp(a, 0, N);
-            b = std::clamp(b, 0, N);
-            for (int k = a; k < b; ++k) cur_selected.insert(k);
-          }
-        } else {
-          size_t pk = 0;
-          const int k = std::stoi(tok, &pk);
-          if (pk == tok.size() && k >= 0 && k < N) {
-            cur_selected.insert(k);
-          }
-        }
-      } catch (...) {
-      }
-    }
-  }
-
-  // Map region -> owner subnetwork from upstream base_mos (excluding self_name)
-  std::unordered_map<int32_t, std::string> owners;
-  if (base_mos) {
-    for (size_t si = 0; si < base_mos->subnets.size(); ++si) {
-      const auto& sn = base_mos->subnets[si];
-      if (!own_subnet_name.empty() && sn.name == own_subnet_name) continue;
-      const std::string tag = "s" + std::to_string(si) + ":" + sn.name;
-      for (int32_t ni : sn.node_indices) owners[ni] = tag;
-    }
-  }
-
   node_picker_regions_.clear();
-  node_picker_regions_.reserve(static_cast<size_t>(N));
-  for (int i = 0; i < N; ++i) {
+  node_picker_regions_.reserve(regions_json.size());
+  for (const auto& rj : regions_json) {
+    if (!rj.is_object()) continue;
     NodePickerRegion r;
-    r.idx = i;
-    r.label = (static_cast<size_t>(i) < conn_opt->region_labels.size() &&
-               !conn_opt->region_labels[static_cast<size_t>(i)].empty())
-                  ? conn_opt->region_labels[static_cast<size_t>(i)]
-                  : ("R" + std::to_string(i));
-    if (static_cast<size_t>(i) < conn_opt->hemispheres.size()) {
-      r.hemi = conn_opt->hemispheres[static_cast<size_t>(i)] ? 1 : 0;
-    } else if (!r.label.empty()) {
-      const char c0 = static_cast<char>(std::tolower(static_cast<unsigned char>(r.label[0])));
-      if (c0 == 'l') r.hemi = 0;
-      else if (c0 == 'r') r.hemi = 1;
-    }
-    r.cortical = (static_cast<size_t>(i) < conn_opt->cortical.size())
-                     ? (conn_opt->cortical[static_cast<size_t>(i)] != 0 ? 1 : 0)
-                     : 1;
-    auto oit = owners.find(i);
-    if (oit != owners.end()) r.owner = oit->second;
-    r.selected = cur_selected.count(i) > 0;
+    r.idx = rj.value("idx", 0);
+    r.label = rj.value("label", std::string("R" + std::to_string(r.idx)));
+    const std::string h = rj.value("hemi", std::string());
+    if (h == "L" || h == "l") r.hemi = 0;
+    else if (h == "R" || h == "r") r.hemi = 1;
+    else r.hemi = -1;
+    r.cortical = rj.value("cortical", true) ? 1 : 0;
+    r.owner = rj.value("owner", std::string());
+    r.selected = rj.value("selected", false);
     node_picker_regions_.push_back(std::move(r));
   }
 
+  const int n_regions = static_cast<int>(node_picker_regions_.size());
   close_all_modals();
   composer_focused_ = false;
   show_node_picker_ = true;
   node_picker_cell_id_ = cell_id;
   node_picker_query_.clear();
   node_picker_sel_ = 0;
-  toast("Node Assigner (" + std::to_string(N) + " regions) — Space:toggle, presets/filter, Enter:apply");
+  toast("Node Assigner (" + std::to_string(n_regions) + " regions) — Space:toggle, presets/filter, Enter:apply");
 }
 
 std::vector<int> TuiApp::filtered_node_picker_indices() const {
@@ -1954,47 +1846,27 @@ void TuiApp::library_new_cell_from_selected() {
   const int idx = std::clamp(library_sel_, 0, static_cast<int>(recs.size()) - 1);
   const auto& rec = recs[static_cast<size_t>(idx)];
 
-  std::string tool_id;
-  std::string port_name;
-  if (tvb::workbench::datatype_matches_filter(rec.type, "DynamicalRegime")) {
-    tool_id = "dyn.phase_plane_2d";
-    port_name = "dyn_range";
-  } else if (tvb::workbench::datatype_matches_filter(rec.type, "Connectivity")) {
-    tool_id = "mosaic.add_subnetwork";
-    port_name = "conn_gid";
-  } else if (tvb::workbench::datatype_matches_filter(rec.type, "MosaicNetwork")) {
-    tool_id = "sim.run_mosaic";
-    port_name = "mosaic_gid";
-  } else if (tvb::workbench::datatype_matches_filter(rec.type, "TimeSeries")) {
-    tool_id = "analyze.run";
-    port_name = "ts_gid";
-  } else if (rec.type.find("AmortizedPosterior") != std::string::npos) {
-    tool_id = "sbi.infer_observation";
-    port_name = "posterior_gid";
-  } else if (tvb::workbench::datatype_matches_filter(rec.type, "Surface")) {
-    tool_id = "viz.brain";
-    port_name = "surface_gid";
-  } else {
+  const auto spawn = tvb::workbench::SessionDAG::default_tool_for_datatype(rec.type);
+  if (!spawn) {
     toast("No default new-cell workflow for [" + short_badge(rec.type) + "] — use [Bind ^B]");
     return;
   }
 
-  if (!workbench_.find_tool(tool_id)) {
-    toast("Tool not available: " + tool_id);
+  if (!workbench_.find_tool(spawn->tool_id)) {
+    toast("Tool not available: " + spawn->tool_id);
     return;
   }
 
-  const std::string cid = session_.add_cell(tool_id, json::object(), "", /*auto_run=*/false);
+  const std::string cid = session_.add_cell(spawn->tool_id, json::object(), "", /*auto_run=*/false);
   if (!cid.empty()) {
-    session_.set_cell_binding(cid, port_name, "gid:" + rec.gid);
-    focused_cell_id_ = cid;
-    focused_chip_idx_ = -1;
-    manual_scroll_active_ = false;
+    session_.set_cell_binding(cid, spawn->port_name, "gid:" + rec.gid);
+    session_.run_cell(cid, /*cascade_downstream=*/false, /*force_sync=*/false);
+    focus_cell(cid);
     show_library_ = false;
     library_query_.clear();
     clear_hit_state();
     refresh_project_state();
-    toast("Added " + cid + ": " + tool_id + " <- " + rec.title);
+    toast("Added " + cid + ": " + spawn->tool_id + " <- " + rec.title);
   }
 }
 
@@ -2726,11 +2598,14 @@ void TuiApp::dispatch_hit(const HitTarget& hit, std::function<void()> on_quit) {
       }
       break;
     case HitKind::ComposerFocus:
-      composer_focused_ = true;
-      composer_sel_ = 0;
+      if (!composer_focused_) {
+        composer_focused_ = true;
+        composer_sel_ = 0;
+      }
       break;
     case HitKind::ComposerPick: {
-      const auto suggs = session_.suggest_next(focused_cell_id_, composer_query_);
+      const std::string tail_anchor = active_branch_tail_id(session_);
+      const auto suggs = session_.suggest_next(tail_anchor, composer_query_);
       if (hit.index >= 0 && hit.index < static_cast<int>(suggs.size())) {
         insert_suggested_item(suggs[static_cast<size_t>(hit.index)]);
       }
@@ -2835,6 +2710,18 @@ bool TuiApp::handle_mouse_event(const ftxui::Event& ev, std::function<void()> on
         case ActiveModal::Help:
         case ActiveModal::None:
           break;
+      }
+      return true;
+    }
+    if (composer_focused_) {
+      const std::string tail_anchor = active_branch_tail_id(session_);
+      const auto suggs = session_.suggest_next(tail_anchor, composer_query_);
+      const int n_all = static_cast<int>(suggs.size());
+      if (n_all > 0) {
+        const int step = (m.button == Mouse::WheelUp) ? -1 : +1;
+        composer_sel_ = std::clamp(std::clamp(composer_sel_, 0, n_all - 1) + step, 0, n_all - 1);
+      } else {
+        composer_sel_ = 0;
       }
       return true;
     }
@@ -3384,22 +3271,28 @@ bool TuiApp::handle_event(const ftxui::Event& ev, std::function<void()> on_quit)
 
   // 2. Composer Insert Mode
   if (composer_focused_) {
-    const auto suggs = session_.suggest_next(focused_cell_id_, composer_query_);
-    const int n_vis = std::min<int>(8, static_cast<int>(suggs.size()));
+    const std::string tail_anchor = active_branch_tail_id(session_);
+    const auto suggs = session_.suggest_next(tail_anchor, composer_query_);
+    const int n_all = static_cast<int>(suggs.size());
     if (ev == Event::Escape) {
       composer_focused_ = false;
       composer_query_.clear();
       composer_sel_ = 0;
       return true;
     }
-    if (ev == Event::ArrowUp && n_vis > 0) {
-      const int cur_sel = std::clamp(composer_sel_, 0, n_vis - 1);
-      composer_sel_ = (cur_sel - 1 + n_vis) % n_vis;
+    if (ev == Event::CtrlU) {
+      composer_query_.clear();
+      composer_sel_ = 0;
       return true;
     }
-    if ((ev == Event::ArrowDown || ev == Event::Tab) && n_vis > 0) {
-      const int cur_sel = std::clamp(composer_sel_, 0, n_vis - 1);
-      composer_sel_ = (cur_sel + 1) % n_vis;
+    if ((ev == Event::ArrowUp || ev == Event::TabReverse) && n_all > 0) {
+      const int cur_sel = std::clamp(composer_sel_, 0, n_all - 1);
+      composer_sel_ = (cur_sel - 1 + n_all) % n_all;
+      return true;
+    }
+    if ((ev == Event::ArrowDown || ev == Event::Tab) && n_all > 0) {
+      const int cur_sel = std::clamp(composer_sel_, 0, n_all - 1);
+      composer_sel_ = (cur_sel + 1) % n_all;
       return true;
     }
     if (ev == Event::Backspace) {
@@ -3408,8 +3301,8 @@ bool TuiApp::handle_event(const ftxui::Event& ev, std::function<void()> on_quit)
       return true;
     }
     if (ev == Event::Return) {
-      if (n_vis > 0) {
-        const int pick = std::clamp(composer_sel_, 0, n_vis - 1);
+      if (n_all > 0) {
+        const int pick = std::clamp(composer_sel_, 0, n_all - 1);
         insert_suggested_item(suggs[static_cast<size_t>(pick)]);
       }
       composer_focused_ = false;
@@ -4428,17 +4321,23 @@ Element TuiApp::render_empty_welcome(const TuiPalette& pal) {
 
 Element TuiApp::render_composer_dock(const TuiPalette& pal) {
   Elements dock;
+  const std::string tail_anchor = active_branch_tail_id(session_);
 
   if (composer_focused_) {
-    const auto suggs = session_.suggest_next(focused_cell_id_, composer_query_);
-    const int n_vis = std::min<int>(8, static_cast<int>(suggs.size()));
-    composer_sel_ = (n_vis > 0) ? std::clamp(composer_sel_, 0, n_vis - 1) : 0;
+    const auto suggs = session_.suggest_next(tail_anchor, composer_query_);
+    const int n_all = static_cast<int>(suggs.size());
+    composer_sel_ = (n_all > 0) ? std::clamp(composer_sel_, 0, n_all - 1) : 0;
+
+    constexpr int kMaxVis = 8;
+    int start = 0;
+    if (composer_sel_ >= kMaxVis) start = composer_sel_ - kMaxVis + 1;
+    const int end = std::min(n_all, start + kMaxVis);
 
     Elements drop_rows;
-    if (n_vis == 0) {
+    if (n_all == 0) {
       drop_rows.push_back(text("  (no matching tools or workflows)") | color(fg_c(pal.text_dim)));
     } else {
-      for (int i = 0; i < n_vis; ++i) {
+      for (int i = start; i < end; ++i) {
         const auto& s = suggs[static_cast<size_t>(i)];
         const bool sel = (i == composer_sel_);
         const std::string tag = category_stage_badge(s.category, s.is_workflow);
@@ -4449,12 +4348,12 @@ Element TuiApp::render_composer_dock(const TuiPalette& pal) {
         Elements parts = {
             text(tag + " ") | bold | color(fg_c(sel ? pal.bg_dark : tag_col)),
             text(s.id) | bold,
-            text(" — " + trunc_str(s.title, 28)) | color(fg_c(sel ? pal.bg_dark : pal.text_dim)),
+            text(" — " + trunc_str(s.title, 24)) | color(fg_c(sel ? pal.bg_dark : pal.text_dim)) | flex_shrink,
             filler(),
         };
         if (s.type_compatible && !s.matched_input_hint.empty()) {
-          parts.push_back(text(" \xE2\x9C\x93 " + s.matched_input_hint) |
-                          color(fg_c(sel ? pal.bg_dark : pal.accent)));
+          parts.push_back(text(" \xE2\x9C\x93 " + trunc_str(s.matched_input_hint, 22)) |
+                          color(fg_c(sel ? pal.bg_dark : pal.accent)) | flex_shrink);
         }
         Element row = hbox(std::move(parts));
         if (sel) row = row | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.accent));
@@ -4466,17 +4365,24 @@ Element TuiApp::render_composer_dock(const TuiPalette& pal) {
     dock.push_back(vbox(std::move(drop_rows)) | borderStyled(ROUNDED, fg_c(pal.accent)) |
                    bgcolor(fg_c(pal.bg_panel)));
 
-    Element input_line = hbox({
-        text(" > ") | bold | color(fg_c(pal.accent)),
-        text(composer_query_ + "\xE2\x96\x88") | bold | color(fg_c(pal.text)),
-        filler(),
-        text(" [Enter:Insert \xE2\x86\x91\xE2\x86\x93:Select Esc:Cancel] ") |
-            color(fg_c(pal.text_dim)),
-    }) | borderStyled(ROUNDED, fg_c(pal.accent)) | bgcolor(fg_c(pal.bg_panel));
+    const std::string range_hint =
+        (n_all > kMaxVis)
+            ? (" (" + std::to_string(start + 1) + "-" + std::to_string(end) + " of " +
+               std::to_string(n_all) + ") ")
+            : std::string(" ");
+    Element input_line = make_hit(
+        hbox({
+            text(" > ") | bold | color(fg_c(pal.accent)),
+            text(composer_query_ + "\xE2\x96\x88") | bold | color(fg_c(pal.text)),
+            filler(),
+            text(range_hint + "[Enter:Insert \xE2\x86\x91\xE2\x86\x93:Select Esc:Cancel] ") |
+                color(fg_c(pal.text_dim)),
+        }) | borderStyled(ROUNDED, fg_c(pal.accent)) | bgcolor(fg_c(pal.bg_panel)),
+        HitTarget{HitKind::ComposerFocus, {}, {}, 0, 25, false});
     dock.push_back(std::move(input_line));
   } else {
     // 1-line typed next-step quick-chips
-    const auto suggs = session_.suggest_next(focused_cell_id_, "");
+    const auto suggs = session_.suggest_next(tail_anchor, "");
     Elements qchips;
     qchips.push_back(text(" Next: ") | color(fg_c(pal.text_dim)));
     const size_t nq = std::min<size_t>(3u, suggs.size());

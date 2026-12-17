@@ -530,7 +530,7 @@ inline bool is_matrix_analysis_type(const std::string& raw) {
 inline bool is_json_spec_artifact_type(const std::string& raw) {
   const std::string t = strip_index_suffix(raw);
   return t == "ParameterSpace" || t == "FeaturePipeline" || t == "DynamicsRange" ||
-         t == "DynamicalRegime";
+         t == "DynamicalRegime" || t == "FitWarmStart";
 }
 
 inline std::string json_spec_payload_key(const std::string& raw) {
@@ -538,6 +538,7 @@ inline std::string json_spec_payload_key(const std::string& raw) {
   if (t == "ParameterSpace") return "parameter_space";
   if (t == "FeaturePipeline") return "feature_pipeline";
   if (t == "DynamicsRange" || t == "DynamicalRegime") return "dynamics_range";
+  if (t == "FitWarmStart") return "fit_warm_start";
   return {};
 }
 
@@ -551,7 +552,7 @@ inline bool datatype_matches_filter(const std::string& actual_type,
   if (f == "DynamicsRange" || f == "DynamicalRegime") {
     return a == "DynamicsRange" || a == "DynamicalRegime";
   }
-  if (f == "ParameterSpace" || f == "FeaturePipeline") {
+  if (f == "ParameterSpace" || f == "FeaturePipeline" || f == "FitWarmStart") {
     return a == f;
   }
   if (f == "MosaicConfig" || f == "MosaicNetwork") {

@@ -339,7 +339,10 @@ std::vector<double> extract_ts_summary_features(
     const std::vector<std::string>& feature_names,
     double burn_in_ms,
     const ConnectivityData* conn,
-    std::string* err = nullptr);
+    std::string* err = nullptr,
+    tvb::SpatialReduction spatial_reduction = tvb::SpatialReduction::MeanStd,
+    int n_bins = 20,
+    int psd_order = 4);
 
 // P0#2: SBI prior round-trip + analytical prior-std helpers.
 //

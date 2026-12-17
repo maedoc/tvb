@@ -94,6 +94,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import org.thevirtualbrain.studio.bridge.BrainMeshNativePayload
 import org.thevirtualbrain.studio.gl.BrainGLView
 import org.thevirtualbrain.studio.model.BrainVizMode
@@ -147,6 +149,19 @@ fun SessionFeedScreen(
 
     val activeCells = remember(state.session) { state.session.activeBranchCells }
     val activeBranch = state.session.activeBranch
+
+    fun addSuggestedItem(item: SuggestedToolItem) {
+        if (item.isWorkflow) {
+            viewModel.addWorkflow(item.id, "", autoRun = true)
+        } else if (item.id == "data.import_file") {
+            viewModel.addCellAndThen("data.import_file", "{}", "", autoRun = false) { cid ->
+                importTargetCellId = cid
+                cellFilePicker.launch(arrayOf("*/*"))
+            }
+        } else {
+            viewModel.addCell(item.id, "{}", "", autoRun = true)
+        }
+    }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -269,16 +284,7 @@ fun SessionFeedScreen(
         bottomBar = {
             BottomComposerBar(
                 suggestions = state.nextSuggestions,
-                onTapSuggestion = { item ->
-                    val afterId = state.focusedCellId
-                        ?.takeIf { state.session.cell(it) != null }
-                        ?: activeCells.lastOrNull()?.id.orEmpty()
-                    if (item.isWorkflow) {
-                        viewModel.addWorkflow(item.id, afterId, autoRun = true)
-                    } else {
-                        viewModel.addCell(item.id, "{}", afterId, autoRun = true)
-                    }
-                },
+                onTapSuggestion = ::addSuggestedItem,
                 onOpenComposer = { showComposerSheet = true }
             )
         }
@@ -324,6 +330,7 @@ fun SessionFeedScreen(
                     val isFocused = state.focusedCellId == cell.id
                     SessionCellCard(
                         cell = cell,
+                        activeCells = activeCells,
                         spec = state.toolSpecsById[cell.toolId],
                         isFocused = isFocused,
                         isCollapsed = isCollapsed,
@@ -389,9 +396,7 @@ fun SessionFeedScreen(
     }
 
     if (showComposerSheet) {
-        val anchorId = state.focusedCellId
-            ?.takeIf { state.session.cell(it) != null }
-            ?: activeCells.lastOrNull()?.id.orEmpty()
+        val anchorId = activeCells.lastOrNull()?.id.orEmpty()
         ToolComposerSheet(
             anchorCellId = anchorId,
             toolCount = state.toolSpecs.size,
@@ -399,11 +404,7 @@ fun SessionFeedScreen(
             viewModel = viewModel,
             onSelect = { item ->
                 showComposerSheet = false
-                if (item.isWorkflow) {
-                    viewModel.addWorkflow(item.id, anchorId, autoRun = true)
-                } else {
-                    viewModel.addCell(item.id, "{}", anchorId, autoRun = true)
-                }
+                addSuggestedItem(item)
             },
             onDismiss = { showComposerSheet = false }
         )
@@ -622,6 +623,7 @@ private fun EmptyWelcomeView(
 @Composable
 private fun SessionCellCard(
     cell: SessionCellModel,
+    activeCells: List<SessionCellModel>,
     spec: ToolSpecModel?,
     isFocused: Boolean,
     isCollapsed: Boolean,
@@ -829,12 +831,25 @@ private fun SessionCellCard(
                                 )
                             }
                             !ps.choices.isNullOrEmpty() -> {
-                                val curStr = curVal.stringVal() ?: ps.choices.first()
+                                val isPreset = ps.name == "preset" && cell.toolId == "model.configure"
+                                val isModel = ps.name == "model" &&
+                                    (cell.toolId == "model.configure" ||
+                                        cell.toolId == "mosaic.add_subnetwork" ||
+                                        cell.toolId.startsWith("dyn."))
+                                val curStr = if (isModel) {
+                                    activeModelName(cell)
+                                } else {
+                                    curVal.stringVal() ?: ps.choices.first()
+                                }
                                 AssistChip(
                                     onClick = {
                                         val idx = ps.choices.indexOf(curStr)
                                         val next = ps.choices[(idx + 1) % ps.choices.size]
-                                        viewModel.setCellParam(cell.id, ps.name, Json.encodeToString(next))
+                                        when {
+                                            isPreset -> viewModel.setCellPreset(cell.id, next)
+                                            isModel -> viewModel.setCellModel(cell.id, next)
+                                            else -> viewModel.setCellParam(cell.id, ps.name, Json.encodeToString(next))
+                                        }
                                     },
                                     label = { Text("${ps.name}: $curStr", style = MaterialTheme.typography.labelSmall) }
                                 )
@@ -854,7 +869,7 @@ private fun SessionCellCard(
                 }
 
                 if (cell.toolId == "viz.brain") {
-                    EmbeddedBrainCellCard(cell = cell, viewModel = viewModel)
+                    EmbeddedBrainCellCard(cell = cell, activeCells = activeCells, viewModel = viewModel)
                 }
 
                 if (cell.scenes.isNotEmpty()) {
@@ -972,9 +987,52 @@ private fun StatusPill(cell: SessionCellModel) {
 
 // MARK: - Embedded OpenGL ES 3.0 3D Brain Card (`viz.brain`)
 
+private fun resolveMosaicJsonForBrainCell(
+    cell: SessionCellModel,
+    activeCells: List<SessionCellModel>,
+    connGid: String
+): String {
+    (cell.payload["mosaic_summary"] as? JsonObject)?.let { return Json.encodeToString(it) }
+
+    val bindingTarget = cell.inputBindings["mosaic_gid"]?.takeIf { it.isNotBlank() }
+        ?: cell.payload["mosaic_gid"].stringVal()?.takeIf { it.isNotBlank() }
+
+    if (bindingTarget != null) {
+        val boundCell = if (bindingTarget.startsWith("cell:")) {
+            val targetId = bindingTarget.removePrefix("cell:")
+            activeCells.firstOrNull { it.id == targetId }
+        } else {
+            val targetGid = bindingTarget.removePrefix("gid:")
+            activeCells.lastOrNull {
+                it.payload["mosaic_gid"].stringVal() == targetGid || targetGid in it.outputGids
+            }
+        }
+        (boundCell?.payload?.get("mosaic_summary") as? JsonObject)?.let { return Json.encodeToString(it) }
+        if (!bindingTarget.startsWith("cell:")) {
+            return bindingTarget.removePrefix("gid:")
+        }
+    }
+
+    val idx = activeCells.indexOfFirst { it.id == cell.id }
+    val preceding = if (idx >= 0) activeCells.subList(0, idx) else activeCells
+    val mosaicCell = preceding.lastOrNull { candidate ->
+        val ms = candidate.payload["mosaic_summary"] as? JsonObject ?: return@lastOrNull false
+        val msConn = ms["connectivity_gid"].stringVal().orEmpty()
+        connGid.isEmpty() || msConn.isEmpty() || msConn == connGid
+    }
+    (mosaicCell?.payload?.get("mosaic_summary") as? JsonObject)?.let { return Json.encodeToString(it) }
+
+    return preceding.lastOrNull { candidate ->
+        val mgid = candidate.payload["mosaic_gid"].stringVal().orEmpty()
+        val mConn = candidate.payload["conn_gid"].stringVal().orEmpty()
+        mgid.isNotEmpty() && (connGid.isEmpty() || mConn.isEmpty() || mConn == connGid)
+    }?.payload?.get("mosaic_gid")?.stringVal().orEmpty()
+}
+
 @Composable
 private fun EmbeddedBrainCellCard(
     cell: SessionCellModel,
+    activeCells: List<SessionCellModel>,
     viewModel: TvbViewModel
 ) {
     val scope = rememberCoroutineScope()
@@ -1001,8 +1059,11 @@ private fun EmbeddedBrainCellCard(
     val tractsGid = cell.payload["tracts_gid"].stringVal().orEmpty()
     val tsGid = cell.payload["ts_gid"].stringVal().orEmpty()
     val splitHemi = cell.payload["split_hemispheres"].boolVal() ?: false
+    val mosaicJson = remember(cell, activeCells, connGid) {
+        resolveMosaicJsonForBrainCell(cell, activeCells, connGid)
+    }
 
-    val payloadKey = "$connGid|$surfGid|$rmGid|$sensGid|$tractsGid|$tsGid|${mode.rawValue}|$splitHemi|${cell.lastElapsedMs}"
+    val payloadKey = "$connGid|$surfGid|$rmGid|$sensGid|$tractsGid|$tsGid|${mosaicJson.hashCode()}|${mode.rawValue}|$splitHemi|${cell.lastElapsedMs}"
 
     LaunchedEffect(payloadKey) {
         if (connGid.isNotEmpty() || surfGid.isNotEmpty() || sensGid.isNotEmpty() || tractsGid.isNotEmpty()) {
@@ -1014,7 +1075,7 @@ private fun EmbeddedBrainCellCard(
                 sensorsGid = sensGid,
                 tractsGid = tractsGid,
                 timeseriesGid = tsGid,
-                mosaicJson = "",
+                mosaicJson = mosaicJson,
                 mode = mode.rawValue,
                 splitHemispheres = splitHemi,
                 showEdges = true,
@@ -1466,6 +1527,29 @@ private fun BindingPickerRow(
     }
 }
 
+private fun activeModelName(cell: SessionCellModel): String {
+    if (!cell.isClean) {
+        cell.params["model"].stringVal()?.takeIf { it.isNotBlank() }?.let { return it }
+        cell.params["model_name"].stringVal()?.takeIf { it.isNotBlank() }?.let { return it }
+    }
+    cell.payload["model"].stringVal()?.takeIf { it.isNotBlank() }?.let { return it }
+    (cell.payload["dynamics_range"] as? JsonObject)?.get("model").stringVal()
+        ?.takeIf { it.isNotBlank() }?.let { return it }
+    val subnets = (cell.payload["mosaic_summary"] as? JsonObject)?.get("subnets") as? JsonArray
+    val reqName = cell.params["name"].stringVal().orEmpty()
+    if (subnets != null) {
+        val objs = subnets.mapNotNull { it as? JsonObject }
+        if (reqName.isNotEmpty()) {
+            objs.firstOrNull { it["name"].stringVal() == reqName }
+                ?.get("model").stringVal()?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        objs.lastOrNull()?.get("model").stringVal()?.takeIf { it.isNotBlank() }?.let { return it }
+    }
+    return cell.params["model"].stringVal()?.takeIf { it.isNotBlank() }
+        ?: cell.params["model_name"].stringVal()?.takeIf { it.isNotBlank() }
+        ?: "MontbrioPazoRoxin"
+}
+
 @Composable
 private fun ParamEditorControl(
     cell: SessionCellModel,
@@ -1473,6 +1557,11 @@ private fun ParamEditorControl(
     viewModel: TvbViewModel
 ) {
     val rawVal = cell.params[param.name] ?: param.defaultValue
+    val isPreset = param.name == "preset" && cell.toolId == "model.configure"
+    val isModel = param.name == "model" &&
+        (cell.toolId == "model.configure" ||
+            cell.toolId == "mosaic.add_subnetwork" ||
+            cell.toolId.startsWith("dyn."))
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         when {
@@ -1496,7 +1585,11 @@ private fun ParamEditorControl(
                 }
             }
             !param.choices.isNullOrEmpty() -> {
-                val cur = rawVal.stringVal() ?: param.choices.first()
+                val cur = if (isModel) {
+                    activeModelName(cell)
+                } else {
+                    rawVal.stringVal() ?: param.choices.first()
+                }
                 Text(param.label.ifBlank { param.name }, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                 Row(
                     modifier = Modifier
@@ -1507,7 +1600,13 @@ private fun ParamEditorControl(
                     for (ch in param.choices) {
                         FilterChip(
                             selected = ch == cur,
-                            onClick = { viewModel.setCellParam(cell.id, param.name, Json.encodeToString(ch)) },
+                            onClick = {
+                                when {
+                                    isPreset -> viewModel.setCellPreset(cell.id, ch)
+                                    isModel -> viewModel.setCellModel(cell.id, ch)
+                                    else -> viewModel.setCellParam(cell.id, param.name, Json.encodeToString(ch))
+                                }
+                            },
                             label = { Text(ch) }
                         )
                     }
@@ -1563,12 +1662,18 @@ private fun ParamEditorControl(
                         modifier = Modifier.weight(1f)
                     )
                     TextButton(onClick = {
-                        val payload = when (param.kind) {
-                            "int" -> txt.toIntOrNull()?.toString() ?: Json.encodeToString(txt)
-                            "float" -> txt.toDoubleOrNull()?.toString() ?: Json.encodeToString(txt)
-                            else -> Json.encodeToString(txt)
+                        when {
+                            isPreset -> viewModel.setCellPreset(cell.id, txt)
+                            isModel -> viewModel.setCellModel(cell.id, txt)
+                            else -> {
+                                val payload = when (param.kind) {
+                                    "int" -> txt.toIntOrNull()?.toString() ?: Json.encodeToString(txt)
+                                    "float" -> txt.toDoubleOrNull()?.toString() ?: Json.encodeToString(txt)
+                                    else -> Json.encodeToString(txt)
+                                }
+                                viewModel.setCellParam(cell.id, param.name, payload)
+                            }
                         }
-                        viewModel.setCellParam(cell.id, param.name, payload)
                     }) { Text("Set") }
                 }
             }

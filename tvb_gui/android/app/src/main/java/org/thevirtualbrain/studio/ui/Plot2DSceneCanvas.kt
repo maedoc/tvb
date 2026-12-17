@@ -99,9 +99,11 @@ private fun heatmapColor(t01: Double, diverging: Boolean): Color {
 }
 
 private fun rasterizeHeatmap(hm: PlotHeatmap): ImageBitmap? {
-    if (hm.rows <= 0 || hm.cols <= 0 || hm.values.size < hm.rows * hm.cols) return null
+    if (hm.rows <= 0 || hm.cols <= 0) return null
+    val totalLong = hm.rows.toLong() * hm.cols.toLong()
+    if (totalLong > Int.MAX_VALUE || hm.values.size.toLong() < totalLong) return null
     val span = safeSpan(hm.vmin, hm.vmax)
-    val pixels = IntArray(hm.rows * hm.cols)
+    val pixels = IntArray(totalLong.toInt())
     for (r in 0 until hm.rows) {
         val rowOff = r * hm.cols
         for (c in 0 until hm.cols) {

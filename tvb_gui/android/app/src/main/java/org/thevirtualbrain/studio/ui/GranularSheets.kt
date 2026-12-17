@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -18,8 +19,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
@@ -307,6 +310,10 @@ internal fun compressIndexRanges(indices: List<Int>): String {
 // MARK: - 3. Model Parameter Editor Sheet (`model.configure`, `dyn.*`, `mosaic.add_subnetwork`)
 
 private fun resolveModelName(cell: SessionCellModel): String {
+    if (!cell.isClean) {
+        cell.params["model"].stringVal()?.takeIf { it.isNotBlank() }?.let { return it }
+        cell.params["model_name"].stringVal()?.takeIf { it.isNotBlank() }?.let { return it }
+    }
     val dynRange = cell.payload["dynamics_range"] as? JsonObject
     return dynRange?.get("model").stringVal()?.takeIf { it.isNotBlank() }
         ?: cell.payload["model"].stringVal()?.takeIf { it.isNotBlank() }
@@ -395,25 +402,31 @@ fun ModelParamEditorSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                IconButton(onClick = {
-                    for (p in catalogParams) {
-                        editedValues[p.name] = p.defaultVal
-                        editedTexts[p.name] = String.format(Locale.US, "%.4g", p.defaultVal)
-                        sliderBounds[p.name] = p.lo.toFloat() to maxOf(p.hi, p.lo + 1e-4).toFloat()
-                    }
-                }) {
-                    Icon(Icons.Default.RestartAlt, contentDescription = "Reset All to Defaults")
-                }
-                Button(onClick = {
-                    val overrides = buildJsonObject {
+                IconButton(
+                    enabled = catalogParams.isNotEmpty(),
+                    onClick = {
                         for (p in catalogParams) {
-                            val v = editedValues[p.name] ?: p.defaultVal
-                            put(p.name, v)
+                            editedValues[p.name] = p.defaultVal
+                            editedTexts[p.name] = String.format(Locale.US, "%.4g", p.defaultVal)
+                            sliderBounds[p.name] = p.lo.toFloat() to maxOf(p.hi, p.lo + 1e-4).toFloat()
                         }
                     }
-                    viewModel.setCellParam(cell.id, dictKey, Json.encodeToString(overrides))
-                    onDismiss()
-                }) {
+                ) {
+                    Icon(Icons.Default.RestartAlt, contentDescription = "Reset All to Defaults")
+                }
+                Button(
+                    enabled = catalogParams.isNotEmpty(),
+                    onClick = {
+                        val overrides = buildJsonObject {
+                            for (p in catalogParams) {
+                                val v = editedValues[p.name] ?: p.defaultVal
+                                put(p.name, v)
+                            }
+                        }
+                        viewModel.setCellParam(cell.id, dictKey, Json.encodeToString(overrides))
+                        onDismiss()
+                    }
+                ) {
                     Text("Apply")
                 }
             }
@@ -726,63 +739,105 @@ fun ProjectLibrarySheet(
             } else {
                 LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
                     items(filtered, key = { it.gid }) { item ->
-                        Row(
+                        val canSpawn = remember(item.type) { viewModel.canSpawnCellFromLibrary(item.type) }
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .background(
-                                        TVBDatatypeMatching.badgeColor(item.type).copy(alpha = 0.18f),
-                                        RoundedCornerShape(6.dp)
-                                    )
-                                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = TVBDatatypeMatching.shortBadge(item.type),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = TVBDatatypeMatching.badgeColor(item.type)
+                                Box(
+                                    modifier = Modifier
+                                        .background(
+                                            TVBDatatypeMatching.badgeColor(item.type).copy(alpha = 0.18f),
+                                            RoundedCornerShape(6.dp)
+                                        )
+                                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = TVBDatatypeMatching.shortBadge(item.type),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TVBDatatypeMatching.badgeColor(item.type)
+                                    )
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = listOfNotNull(
+                                            item.shapeSummary.takeIf { it.isNotBlank() },
+                                            Formatters.bytes(item.diskSize),
+                                            item.shortOriginHash.takeIf { it.isNotBlank() }
+                                        ).joinToString(" · "),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                AssistChip(
+                                    onClick = {
+                                        viewModel.bindLibraryItemToFocusedCell(item.gid, item.type)
+                                        onDismiss()
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                    label = { Text("Bind") }
                                 )
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = item.displayName,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                if (canSpawn) {
+                                    AssistChip(
+                                        onClick = {
+                                            viewModel.spawnCellFromLibrary(item.gid, item.type, item.displayName)
+                                            onDismiss()
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                        label = { Text("+Cell") }
+                                    )
+                                }
+                                if (item.originSessionId.isNotBlank()) {
+                                    AssistChip(
+                                        onClick = {
+                                            viewModel.jumpToSession(item.originSessionId)
+                                            onDismiss()
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                        label = { Text(item.shortOriginHash.ifBlank { "#sess" }) }
+                                    )
+                                }
+                                AssistChip(
+                                    onClick = {
+                                        renameTarget = item
+                                        renameText = item.displayName
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                    label = { Text("Rename") }
                                 )
-                                Text(
-                                    text = listOfNotNull(
-                                        item.shapeSummary.takeIf { it.isNotBlank() },
-                                        Formatters.bytes(item.diskSize),
-                                        item.shortOriginHash.takeIf { it.isNotBlank() }
-                                    ).joinToString(" · "),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            IconButton(onClick = {
-                                viewModel.bindLibraryItemToFocusedCell(item.gid, item.type)
-                                onDismiss()
-                            }) {
-                                Icon(Icons.Default.Link, contentDescription = "Bind to Focused Cell")
-                            }
-                            IconButton(onClick = {
-                                renameTarget = item
-                                renameText = item.displayName
-                            }) {
-                                Icon(Icons.Default.Edit, contentDescription = "Rename")
-                            }
-                            IconButton(onClick = { deleteTarget = item }) {
-                                Icon(
-                                    Icons.Default.Delete,
-                                    contentDescription = "Delete",
-                                    tint = MaterialTheme.colorScheme.error
+                                AssistChip(
+                                    onClick = { deleteTarget = item },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    label = { Text("Delete", color = MaterialTheme.colorScheme.error) }
                                 )
                             }
                         }

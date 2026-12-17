@@ -1,10 +1,12 @@
 #include "session_dag.hpp"
 
 #include "../app/job_manager.hpp"
+#include "../core/datatypes.hpp"
 #include "../dao/project_dao.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -13,6 +15,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace tvb::workbench {
@@ -75,11 +78,59 @@ bool is_word_boundary(const std::string& s, size_t idx) {
   return prev == '.' || prev == '_' || prev == '-' || prev == ' ' || prev == '/';
 }
 
+// Split fuzzy search query into lowercase tokens on whitespace, punctuation separators,
+// and letter<->digit boundaries (so "stage2", "stage 2 ", "sbi nsf", "fcd analyze" all work).
+std::vector<std::string> tokenize_fuzzy_query(const std::string& raw) {
+  std::vector<std::string> tokens;
+  std::string cur;
+  auto flush = [&]() {
+    if (!cur.empty()) {
+      tokens.push_back(std::move(cur));
+      cur.clear();
+    }
+  };
+  for (size_t i = 0; i < raw.size(); ++i) {
+    const unsigned char uc = static_cast<unsigned char>(raw[i]);
+    if (std::isspace(uc) || raw[i] == ',' || raw[i] == ';' || raw[i] == '/' ||
+        raw[i] == ':' || raw[i] == '-' || raw[i] == '_') {
+      flush();
+      continue;
+    }
+    const char lc = static_cast<char>(std::tolower(uc));
+    if (!cur.empty()) {
+      const bool prev_digit = std::isdigit(static_cast<unsigned char>(cur.back())) != 0;
+      const bool prev_alpha = std::isalpha(static_cast<unsigned char>(cur.back())) != 0;
+      const bool cur_digit = std::isdigit(uc) != 0;
+      const bool cur_alpha = std::isalpha(uc) != 0;
+      if ((prev_alpha && cur_digit) || (prev_digit && cur_alpha)) {
+        flush();
+      }
+    }
+    cur.push_back(lc);
+  }
+  flush();
+  return tokens;
+}
+
 // Case-insensitive fuzzy subsequence matcher returning >0 on match, 0 on mismatch.
 int fuzzy_match_score(const std::string& query_raw, const std::string& text_raw) {
-  if (query_raw.empty()) return 1;
+  const std::string q_trim = [&]() {
+    size_t a = 0, b = query_raw.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(query_raw[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(query_raw[b - 1]))) --b;
+    return to_lower_ascii(query_raw.substr(a, b - a));
+  }();
+  if (q_trim.empty()) return 1;
+  bool has_alnum = false;
+  for (unsigned char uc : q_trim) {
+    if (std::isalnum(uc) || uc >= 0x80u) {
+      has_alnum = true;
+      break;
+    }
+  }
+  if (!has_alnum) return 0;
   if (text_raw.empty()) return 0;
-  const std::string q = to_lower_ascii(query_raw);
+  const std::string q = q_trim;
   const std::string t = to_lower_ascii(text_raw);
 
   // Exact match / prefix / contiguous substring bonuses
@@ -115,6 +166,167 @@ int fuzzy_match_score(const std::string& query_raw, const std::string& text_raw)
     score -= static_cast<int>(std::min<size_t>(first_pos, 20));
   }
   return std::max(1, score);
+}
+
+std::string build_tool_search_keywords(const ToolSpec& t,
+                                       const std::vector<std::string>& out_types) {
+  std::string kw = t.id + " " + t.title + " " + t.category + " " + t.description;
+  for (const auto& ty : out_types) {
+    kw += " " + ty;
+  }
+  for (const auto& p : t.params) {
+    kw += " " + p.name + " " + p.label + " " + p.datatype_filter;
+    for (const auto& ec : p.enum_choices) {
+      kw += " " + ec;
+    }
+  }
+  // Domain synonyms frequently typed by TVB notebook users
+  if (t.id == "sbi.sample_bank") kw += " sbi1 stage1 monte carlo bank prior simulation";
+  else if (t.id == "sbi.train_posterior") kw += " sbi2 stage2 train cde neural density posterior nsf maf mdn";
+  else if (t.id == "sbi.calibrate_posterior") kw += " sbi3 stage3 sbc hpd coverage calibration rank";
+  else if (t.id == "sbi.infer_observation") kw += " sbi4 stage4 infer observation posterior sample";
+  else if (t.id == "sbi.batch_cohort_infer") kw += " cohort sbi batch inference subjects";
+  else if (t.id == "mosaic.add_monitor") kw += " bold fmri hemodynamic eeg raw monitor";
+  else if (t.id == "fit.score_sweep") kw += " warmstart warm start coarse sweep fit";
+  else if (t.id == "fit.run_adjoint") kw += " adjoint gradient optimize fit conduction velocity";
+  else if (t.id == "explore.run_sweep") kw += " pse parameter sweep simd heatmap";
+  else if (t.id == "analyze.run") kw += " fc fcd psd fourier coherence wavelet pca mse graph";
+  else if (t.id == "analyze.batch_cohort") kw += " cohort mean fc fcd psd mse";
+  else if (t.id == "compare.diff") kw += " diff counterfactual branch lesion compare b-a";
+  else if (t.id == "model.configure") kw += " regime preset dynamical neural mass bifurcation";
+  return kw;
+}
+
+int score_multi_token_item(const std::vector<std::string>& tokens,
+                           const std::string& raw_trimmed,
+                           const std::string& id,
+                           const std::string& title,
+                           const std::string& category,
+                           const std::string& description,
+                           const std::string& extra_keywords) {
+  if (tokens.empty()) return 1;
+  int total = 0;
+  for (const auto& tok : tokens) {
+    const int s_id = fuzzy_match_score(tok, id);
+    const int s_title = fuzzy_match_score(tok, title);
+    const int s_cat = fuzzy_match_score(tok, category);
+    const int s_desc = fuzzy_match_score(tok, description);
+    int s_kw = 0;
+    if (!extra_keywords.empty()) {
+      size_t kpos = 0;
+      while (kpos < extra_keywords.size()) {
+        while (kpos < extra_keywords.size() &&
+               std::isspace(static_cast<unsigned char>(extra_keywords[kpos]))) {
+          ++kpos;
+        }
+        if (kpos >= extra_keywords.size()) break;
+        size_t kend = kpos;
+        while (kend < extra_keywords.size() &&
+               !std::isspace(static_cast<unsigned char>(extra_keywords[kend]))) {
+          ++kend;
+        }
+        s_kw = std::max(s_kw, fuzzy_match_score(tok, extra_keywords.substr(kpos, kend - kpos)));
+        kpos = kend;
+      }
+    }
+    const int best = std::max({s_id * 2, s_title * 2, s_cat, s_desc, s_kw});
+    if (best <= 0) return 0;  // AND semantics across query tokens
+    total += best;
+  }
+  // Contiguous phrase bonus for direct ID / title matches
+  if (!raw_trimmed.empty()) {
+    const int phrase_id = fuzzy_match_score(raw_trimmed, id);
+    const int phrase_title = fuzzy_match_score(raw_trimmed, title);
+    total += std::max(phrase_id, phrase_title);
+  }
+  return total;
+}
+
+bool infer_region_hemisphere_optional(const std::vector<std::string>& labels,
+                                      size_t idx,
+                                      int& out_hemi) {
+  if (idx >= labels.size()) return false;
+  const std::string& raw = labels[idx];
+  if (raw.empty()) return false;
+  const std::string low = to_lower_ascii(raw);
+  if (low.rfind("lh", 0) == 0 || low.rfind("l_", 0) == 0 || low.rfind("l-", 0) == 0 ||
+      low.rfind("left", 0) == 0 || low.find("ctx-lh") != std::string::npos ||
+      low.find("_lh") != std::string::npos || low.find("-lh") != std::string::npos ||
+      low.find(".lh") != std::string::npos) {
+    out_hemi = 0;
+    return true;
+  }
+  if (low.rfind("rh", 0) == 0 || low.rfind("r_", 0) == 0 || low.rfind("r-", 0) == 0 ||
+      low.rfind("right", 0) == 0 || low.find("ctx-rh") != std::string::npos ||
+      low.find("_rh") != std::string::npos || low.find("-rh") != std::string::npos ||
+      low.find(".rh") != std::string::npos) {
+    out_hemi = 1;
+    return true;
+  }
+  // Distinguish real TVB-style "lPFC" / "rV1" (lowercase l/r followed by uppercase)
+  // from fallback synthetic labels "R0", "R1", "Region_0".
+  if (raw.size() >= 2 && std::isupper(static_cast<unsigned char>(raw[1])) &&
+      low.rfind("region", 0) != 0) {
+    if (raw[0] == 'l') { out_hemi = 0; return true; }
+    if (raw[0] == 'r') { out_hemi = 1; return true; }
+  }
+  return false;
+}
+
+void add_parsed_node_expr_indices(const std::string& expr_raw,
+                                  int total_n,
+                                  std::set<int>& out) {
+  if (expr_raw.empty() || total_n <= 0) return;
+  auto trim_s = [](const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+  };
+  auto parse_int_strict = [](const std::string& s, int& val) -> bool {
+    if (s.empty()) return false;
+    int v = 0;
+    auto fc = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (fc.ec != std::errc{} || fc.ptr != s.data() + s.size()) return false;
+    val = v;
+    return true;
+  };
+  size_t pos = 0;
+  while (pos <= expr_raw.size()) {
+    const size_t sep = expr_raw.find_first_of(",;", pos);
+    const std::string tok = trim_s(
+        sep == std::string::npos ? expr_raw.substr(pos) : expr_raw.substr(pos, sep - pos));
+    if (!tok.empty()) {
+      const size_t colon = tok.find(':');
+      const size_t dash = tok.find('-');
+      if (colon != std::string::npos && tok.find(':', colon + 1) == std::string::npos) {
+        int a = 0, b = total_n;
+        const std::string lhs = trim_s(tok.substr(0, colon));
+        const std::string rhs = trim_s(tok.substr(colon + 1));
+        if ((lhs.empty() || parse_int_strict(lhs, a)) &&
+            (rhs.empty() || parse_int_strict(rhs, b))) {
+          if (a < 0) a += total_n;
+          if (b < 0) b += total_n;
+          a = std::clamp(a, 0, total_n);
+          b = std::clamp(b, 0, total_n);
+          for (int k = a; k < b; ++k) out.insert(k);
+        }
+      } else if (dash != std::string::npos && dash > 0 && tok.find('-', dash + 1) == std::string::npos) {
+        int a = 0, b = 0;
+        if (parse_int_strict(trim_s(tok.substr(0, dash)), a) &&
+            parse_int_strict(trim_s(tok.substr(dash + 1)), b) && a >= 0 && b >= a) {
+          for (int k = std::clamp(a, 0, total_n); k <= std::min(b, total_n - 1); ++k) out.insert(k);
+        }
+      } else {
+        int idx = 0;
+        if (parse_int_strict(tok, idx) && idx >= 0 && idx < total_n) {
+          out.insert(idx);
+        }
+      }
+    }
+    if (sep == std::string::npos) break;
+    pos = sep + 1;
+  }
 }
 
 // Static output-type expectations used when an upstream cell has not run yet.
@@ -168,6 +380,9 @@ std::vector<std::string> expected_output_types_for_tool(const std::string& tool_
   if (tool_id == "fit.run_adjoint") {
     return {"MosaicNetwork"};
   }
+  if (tool_id == "fit.score_sweep") {
+    return {"FitWarmStart"};
+  }
   if (tool_id == "sbi.sample_bank") {
     return {"SimulationBank"};
   }
@@ -199,7 +414,8 @@ bool cell_has_json_spec_output(const SessionCell& cell, const std::string& filte
   }
   return (cell.payload.contains("parameter_space") && cell.payload["parameter_space"].is_object()) ||
          (cell.payload.contains("feature_pipeline") && cell.payload["feature_pipeline"].is_object()) ||
-         (cell.payload.contains("dynamics_range") && cell.payload["dynamics_range"].is_object());
+         (cell.payload.contains("dynamics_range") && cell.payload["dynamics_range"].is_object()) ||
+         (cell.payload.contains("fit_warm_start") && cell.payload["fit_warm_start"].is_object());
 }
 
 bool cell_has_any_output(const SessionCell& cell) {
@@ -452,6 +668,14 @@ void SessionDAG::auto_wire_cell(SessionCell& cell,
         }
       }
     }
+    if (cell.tool_id == "sbi.infer_observation" && p.name == "obs_ts_gid" &&
+        param_overrides.is_object() &&
+        (param_overrides.contains("obs_row") ||
+         (param_overrides.contains("obs_ts_gid") &&
+          param_overrides["obs_ts_gid"].is_string() &&
+          param_overrides["obs_ts_gid"].get<std::string>().empty()))) {
+      continue;
+    }
     ports_by_filter[p.datatype_filter].push_back(&p);
   }
 
@@ -473,7 +697,8 @@ void SessionDAG::auto_wire_cell(SessionCell& cell,
     const bool allow_dao_fallback =
         !is_json_spec_artifact_type(filter) &&
         !(filter == "MosaicNetwork" &&
-          (cell.tool_id.rfind("dyn.", 0) == 0 || cell.tool_id == "mosaic.add_subnetwork"));
+          (cell.tool_id.rfind("dyn.", 0) == 0 || cell.tool_id == "mosaic.add_subnetwork")) &&
+        !(cell.tool_id == "sbi.infer_observation" && filter == "TimeSeries");
     if (dao_ && project_id_ > 0 && allow_dao_fallback) {
       const auto recs = dao_->list_datatypes(project_id_);
       for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
@@ -584,10 +809,33 @@ std::string SessionDAG::add_cell(const std::string& tool_id,
   }
 
   if (auto_run) {
-    if (const SessionCell* added = find_cell(new_id)) {
-      if (should_auto_rerun(*added) && upstream_bindings_ready(*added)) {
-        run_cell(new_id, /*cascade_downstream=*/false, /*force_sync=*/false);
-        return new_id;
+    if (SessionCell* added = find_cell_mut(new_id)) {
+      if (should_auto_rerun(*added)) {
+        if (upstream_bindings_ready(*added)) {
+          run_cell(new_id, /*cascade_downstream=*/false, /*force_sync=*/false);
+          return new_id;
+        }
+        bool has_inflight_upstream = false;
+        bool has_unready_upstream = false;
+        for (const auto& [port, target] : added->input_bindings) {
+          (void)port;
+          if (target.rfind("cell:", 0) == 0) {
+            if (const SessionCell* src = find_cell(target.substr(5))) {
+              if (src->state == CellState::Queued || src->state == CellState::Running ||
+                  src->auto_run_when_ready) {
+                has_inflight_upstream = true;
+              } else if ((src->state == CellState::Pending || src->state == CellState::Stale ||
+                          src->state == CellState::Error) &&
+                         !cell_has_any_output(*src)) {
+                has_unready_upstream = true;
+              }
+            }
+          }
+        }
+        if (has_inflight_upstream && !has_unready_upstream) {
+          added->auto_run_when_ready = true;
+          append_cell_log(*added, "Waiting for upstream cell(s) to finish before running");
+        }
       }
     }
   }
@@ -669,6 +917,7 @@ bool SessionDAG::remove_cell(const std::string& cell_id) {
   for (const auto& dep_id : deps) {
     if (SessionCell* dc = find_cell_mut(dep_id)) {
       dc->state = CellState::Stale;
+      dc->auto_run_when_ready = false;
       append_cell_log(*dc, "Marked STALE (upstream " + cell_id + " removed)");
     }
   }
@@ -1027,6 +1276,7 @@ void SessionDAG::apply_tool_result(SessionCell& cell, const ToolResult& res, boo
     std::snprintf(tbuf, sizeof(tbuf), "%.1fms", res.elapsed_ms);
   }
 
+  cell.auto_run_when_ready = false;
   if (cancelled) {
     cell.state = CellState::Stale;
     cell.error = "Cancelled";
@@ -1121,6 +1371,52 @@ bool SessionDAG::run_cell(const std::string& cell_id,
   SessionCell* cell = find_cell_mut(cell_id);
   if (!cell) return false;
 
+  if (!force_sync && (cell->state == CellState::Queued || cell->state == CellState::Running)) {
+    return true;
+  }
+
+  if (!force_sync) {
+    // Scan ALL upstream cell bindings before deciding to defer vs fail immediately.
+    bool has_inflight_upstream = false;
+    std::string first_inflight_id;
+    const SessionCell* unready_src = nullptr;
+    for (const auto& [port, target] : cell->input_bindings) {
+      (void)port;
+      if (target.rfind("cell:", 0) == 0) {
+        const SessionCell* src = find_cell(target.substr(5));
+        if (!src) continue;
+        if (src->state == CellState::Queued || src->state == CellState::Running ||
+            src->auto_run_when_ready) {
+          has_inflight_upstream = true;
+          if (first_inflight_id.empty()) first_inflight_id = src->id;
+        } else if ((src->state == CellState::Pending || src->state == CellState::Stale ||
+                    src->state == CellState::Error) &&
+                   !cell_has_any_output(*src)) {
+          if (!unready_src) unready_src = src;
+        }
+      }
+    }
+    if (unready_src) {
+      cell->auto_run_when_ready = false;
+      ToolResult err_res;
+      err_res.ok = false;
+      err_res.tool_id = cell->tool_id;
+      err_res.error = "Upstream cell " + unready_src->id + " (" + unready_src->tool_id +
+                      ") has not run yet — run " + unready_src->id + " first or use Run Stale";
+      apply_tool_result(*cell, err_res, false);
+      maybe_auto_save();
+      return false;
+    }
+    if (has_inflight_upstream) {
+      cell->auto_run_when_ready = true;
+      cell->error.clear();
+      append_cell_log(*cell, "Queued to run automatically after upstream " + first_inflight_id + " completes");
+      maybe_auto_save();
+      return true;
+    }
+  }
+
+  cell->auto_run_when_ready = false;
   const ToolSpec* spec = wb_->find_tool(cell->tool_id);
   std::string resolve_err;
   const nlohmann::json eff_params = resolve_effective_params(*cell, &resolve_err);
@@ -1274,6 +1570,7 @@ bool SessionDAG::poll_async_completions() {
     }
   }
 
+  bool any_succeeded = false;
   for (auto& comp : done) {
     SessionCell* cell = find_cell_mut(comp.cell_id);
     if (!cell || cell->active_job_id != comp.token) continue;
@@ -1282,6 +1579,7 @@ bool SessionDAG::poll_async_completions() {
     any_changed = true;
 
     if (comp.result.ok && !comp.cancelled) {
+      any_succeeded = true;
       if (comp.cascade_downstream) {
         cascade_after_success(comp.cell_id, /*force_sync=*/false);
       } else {
@@ -1289,6 +1587,32 @@ bool SessionDAG::poll_async_completions() {
       }
     } else {
       draining_stale_pipeline_ = false;
+      for (const auto& dep_id : all_downstream_dependents(comp.cell_id)) {
+        if (SessionCell* dc = find_cell_mut(dep_id)) {
+          dc->auto_run_when_ready = false;
+        }
+      }
+    }
+  }
+
+  // Launch any downstream cells (across all branches) that were waiting on now-finished in-flight upstreams
+  if (any_succeeded) {
+    std::vector<std::string> all_ids;
+    all_ids.reserve(cells_.size());
+    for (const auto& c : cells_) all_ids.push_back(c.id);
+    for (const auto& id : all_ids) {
+      SessionCell* c = find_cell_mut(id);
+      if (!c || !c->auto_run_when_ready) continue;
+      if (c->state != CellState::Pending && c->state != CellState::Stale) continue;
+      if (!upstream_bindings_ready(*c)) continue;
+      c->auto_run_when_ready = false;
+      if (!run_cell(id, /*cascade_downstream=*/true, /*force_sync=*/false)) {
+        for (const auto& dep_id : all_downstream_dependents(id)) {
+          if (SessionCell* dc = find_cell_mut(dep_id)) {
+            dc->auto_run_when_ready = false;
+          }
+        }
+      }
     }
   }
 
@@ -1379,12 +1703,13 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
   std::vector<SuggestedItem> out;
   if (!wb_) return out;
 
+  const auto active = active_branch_cells();
   const SessionCell* anchor = nullptr;
   if (!anchor_cell_id.empty()) {
     anchor = find_cell(anchor_cell_id);
-  } else {
-    const auto active = active_branch_cells();
-    if (!active.empty()) anchor = active.back();
+  }
+  if (!anchor && !active.empty()) {
+    anchor = active.back();
   }
 
   std::vector<std::string> anchor_outputs;
@@ -1392,13 +1717,53 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
     anchor_outputs = effective_cell_output_types(*anchor);
   }
 
+  // Track branch + DAO context so multi-stage pipelines (e.g. SBI Stage 1 -> 2 -> 3 -> 4
+  // and Fit Warm-Start / Counterfactual Diff) know what artifacts already exist.
+  bool branch_has_posterior = false;
+  bool branch_has_bank = false;
+  bool branch_has_ts = false;
+  int branch_matrix_count = 0;
+  for (const auto* c : active) {
+    for (const auto& ty : effective_cell_output_types(*c)) {
+      if (datatype_matches_filter(ty, "AmortizedPosterior")) branch_has_posterior = true;
+      if (datatype_matches_filter(ty, "SimulationBank")) branch_has_bank = true;
+      if (datatype_matches_filter(ty, "TimeSeries")) branch_has_ts = true;
+      if (datatype_matches_filter(ty, "MatrixAnalysis")) ++branch_matrix_count;
+    }
+  }
+  bool project_has_posterior = branch_has_posterior;
+  bool project_has_bank = branch_has_bank;
+  bool project_has_ts = branch_has_ts;
+  int project_matrix_count = branch_matrix_count;
+  if (dao_ && project_id_ > 0) {
+    int dao_mat = 0;
+    for (const auto& r : dao_->list_datatypes(project_id_)) {
+      if (datatype_matches_filter(r.type, "AmortizedPosterior")) project_has_posterior = true;
+      if (datatype_matches_filter(r.type, "SimulationBank")) project_has_bank = true;
+      if (datatype_matches_filter(r.type, "TimeSeries")) project_has_ts = true;
+      if (datatype_matches_filter(r.type, "MatrixAnalysis")) ++dao_mat;
+    }
+    project_matrix_count = std::max(project_matrix_count, dao_mat);
+  }
+
   auto check_tool_compat = [&](const ToolSpec& spec, std::string& hint) -> bool {
-    if (anchor_outputs.empty()) return false;
-    for (const auto& p : spec.params) {
-      if (p.kind != ParamKind::DatatypeRef) continue;
+    if (!anchor_outputs.empty()) {
+      for (const auto& p : spec.params) {
+        if (p.kind != ParamKind::DatatypeRef) continue;
+        for (const auto& oty : anchor_outputs) {
+          if (datatype_matches_filter(oty, p.datatype_filter)) {
+            hint = p.name + " <- " + oty;
+            return true;
+          }
+        }
+      }
+    }
+    // After SBI Stage 3 (PosteriorCalibrationReport), Stage 4/Cohort inference consume the
+    // branch/project AmortizedPosterior + SimulationBank directly.
+    if (spec.id == "sbi.infer_observation" || spec.id == "sbi.batch_cohort_infer") {
       for (const auto& oty : anchor_outputs) {
-        if (datatype_matches_filter(oty, p.datatype_filter)) {
-          hint = p.name + " <- " + oty;
+        if (datatype_matches_filter(oty, "PosteriorCalibrationReport") && project_has_posterior) {
+          hint = branch_has_posterior ? "posterior_gid <- branch" : "posterior_gid <- project";
           return true;
         }
       }
@@ -1421,6 +1786,7 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
       else if (tid == "conn.slice") boost = std::max(boost, 120);
       else if (tid == "data.lesion_connectivity") boost = std::max(boost, 105);
       else if (tid == "surface.synthetic") boost = std::max(boost, 95);
+      else if (tid == "analyze.run") boost = std::max(boost, 85);
     }
     if (has_anchor_output("MosaicNetwork")) {
       int64_t unassigned = 0;
@@ -1449,8 +1815,8 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
         else if (tid == "param.space") boost = std::max(boost, 128);
         else if (tid == "mosaic.add_projection") boost = std::max(boost, 118);
         else if (tid == "mosaic.add_subnetwork") boost = std::max(boost, 115);
+        else if (tid == "mosaic.add_monitor") boost = std::max(boost, 110);
         else if (tid == "dyn.continue_1d") boost = std::max(boost, 105);
-        else if (tid == "mosaic.add_monitor") boost = std::max(boost, 95);
       }
     }
     if (has_anchor_output("DynamicsRange")) {
@@ -1471,23 +1837,83 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
     if (has_anchor_output("ParameterSpace")) {
       if (tid == "explore.run_sweep") boost = std::max(boost, 140);
       else if (tid == "sbi.sample_bank") boost = std::max(boost, 130);
+      else if (tid == "fit.score_sweep") boost = std::max(boost, 115);
       else if (tid == "feature.pipeline") boost = std::max(boost, 340);
     }
     if (has_anchor_output("FeaturePipeline")) {
       if (tid == "explore.run_sweep") boost = std::max(boost, 140);
       else if (tid == "sbi.sample_bank") boost = std::max(boost, 130);
     }
+    if (has_anchor_output("DataTypeGroup")) {
+      if (tid == "sbi.sample_bank") boost = std::max(boost, 155);
+      else if (tid == "fit.run_adjoint") boost = std::max(boost, 150);
+    }
+    if (has_anchor_output("SimulationBank")) {
+      if (tid == "sbi.train_posterior") {
+        boost = std::max(boost, 200);
+      } else if (!project_has_posterior &&
+                 (tid == "sbi.calibrate_posterior" || tid == "sbi.infer_observation" ||
+                  tid == "sbi.batch_cohort_infer")) {
+        // Stage 3 & Stage 4 cannot run meaningfully before Stage 2 trains a posterior
+        boost -= 180;
+      }
+    }
+    if (has_anchor_output("AmortizedPosterior")) {
+      if (tid == "sbi.calibrate_posterior") boost = std::max(boost, 190);
+      else if (tid == "sbi.infer_observation") boost = std::max(boost, 180);
+      else if (tid == "sbi.batch_cohort_infer" && project_has_ts) boost = std::max(boost, 145);
+    }
+    if (has_anchor_output("PosteriorCalibrationReport")) {
+      if (tid == "sbi.infer_observation") boost = std::max(boost, 290);
+      else if (tid == "sbi.batch_cohort_infer" && project_has_ts) boost = std::max(boost, 220);
+      else if (tid == "sbi.calibrate_posterior") boost = std::max(boost, 90);
+    }
+    if (anchor && anchor->tool_id == "data.generate_cohort") {
+      if (tid == "analyze.batch_cohort") boost = std::max(boost, 195);
+      else if (tid == "sbi.batch_cohort_infer" && project_has_posterior) boost = std::max(boost, 175);
+      else if (tid == "analyze.run") boost = std::max(boost, 130);
+    }
+    if (has_anchor_output("TimeSeries")) {
+      if (tid == "analyze.run") boost = std::max(boost, 175);
+      else if (tid == "fit.run_adjoint") boost = std::max(boost, 155);
+      else if (tid == "fit.score_sweep") boost = std::max(boost, 142);
+      else if (tid == "viz.brain") boost = std::max(boost, 140);
+      else if (tid == "sbi.infer_observation" && project_has_posterior) boost = std::max(boost, 150);
+      else if (tid == "mosaic.add_monitor") boost = std::max(boost, 110);
+    }
+    if (has_anchor_output("MatrixAnalysis")) {
+      if (tid == "compare.diff") {
+        if (project_matrix_count >= 2) boost = std::max(boost, 185);
+        else boost -= 180;
+      } else if (tid == "analyze.run") {
+        boost = std::max(boost, 150);
+      }
+    }
+    if (has_anchor_output("FitWarmStart")) {
+      if (tid == "fit.run_adjoint") boost = std::max(boost, 210);
+    }
+    (void)branch_has_bank;
     return boost;
   };
 
+  std::vector<std::string> tokens = tokenize_fuzzy_query(fuzzy_query);
+  const std::string q_trimmed = [&]() {
+    size_t a = 0, b = fuzzy_query.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(fuzzy_query[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(fuzzy_query[b - 1]))) --b;
+    return fuzzy_query.substr(a, b - a);
+  }();
+  if (!q_trimmed.empty() && tokens.empty()) {
+    tokens = {to_lower_ascii(q_trimmed)};
+  }
+
   // 1. Score all tools
   for (const auto& t : wb_->list_tools()) {
-    const int s_id = fuzzy_match_score(fuzzy_query, t.id);
-    const int s_title = fuzzy_match_score(fuzzy_query, t.title);
-    const int s_cat = fuzzy_match_score(fuzzy_query, t.category);
-    const int s_desc = fuzzy_match_score(fuzzy_query, t.description);
-    int score = std::max({s_id * 2, s_title * 2, s_cat, s_desc});
-    if (!fuzzy_query.empty() && score <= 0) continue;
+    const std::string extra_kw =
+        tokens.empty() ? std::string() : build_tool_search_keywords(t, expected_output_types_for_tool(t.id));
+    const int score = score_multi_token_item(
+        tokens, q_trimmed, t.id, t.title, t.category, t.description, extra_kw);
+    if (!tokens.empty() && score <= 0) continue;
 
     SuggestedItem item;
     item.is_workflow = false;
@@ -1497,7 +1923,7 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
     item.description = t.description;
     item.type_compatible = check_tool_compat(t, item.matched_input_hint);
     int entry_boost = 0;
-    if (anchor_outputs.empty() && fuzzy_query.empty()) {
+    if (anchor_outputs.empty() && tokens.empty()) {
       if (t.id == "data.load_tvb_dataset") entry_boost = 250;
       else if (t.id == "data.import_file") entry_boost = 245;
       else if (t.id == "conn.synthetic") entry_boost = 240;
@@ -1509,17 +1935,20 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
     }
     const int next_boost = compute_next_step_boost(t.id);
     item.match_score = score + (item.type_compatible ? 250 : 0) + entry_boost + next_boost;
+    if (tokens.empty()) item.match_score = std::max(0, item.match_score);
     out.push_back(std::move(item));
   }
 
   // 2. Score all workflows
   for (const auto& w : wb_->list_workflows()) {
-    const int s_id = fuzzy_match_score(fuzzy_query, w.id);
-    const int s_title = fuzzy_match_score(fuzzy_query, w.title);
-    const int s_cat = fuzzy_match_score(fuzzy_query, w.category);
-    const int s_desc = fuzzy_match_score(fuzzy_query, w.description);
-    int score = std::max({s_id * 2, s_title * 2, s_cat, s_desc});
-    if (!fuzzy_query.empty() && score <= 0) continue;
+    std::string wf_kw;
+    if (!tokens.empty()) {
+      wf_kw = w.id + " " + w.title + " " + w.category + " " + w.description;
+      for (const auto& st : w.steps) wf_kw += " " + st.tool_id + " " + st.label;
+    }
+    const int score = score_multi_token_item(
+        tokens, q_trimmed, w.id, w.title, w.category, w.description, wf_kw);
+    if (!tokens.empty() && score <= 0) continue;
 
     SuggestedItem item;
     item.is_workflow = true;
@@ -1533,13 +1962,14 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
       }
     }
     int wf_entry_boost = 0;
-    if (anchor_outputs.empty() && fuzzy_query.empty()) {
+    if (anchor_outputs.empty() && tokens.empty()) {
       if (w.id == "workflow.corticothalamic_sweep") wf_entry_boost = 230;
       else if (w.id == "workflow.mpr_bifurcation_map") wf_entry_boost = 215;
       else if (w.id == "workflow.hopf_portrait_and_lc") wf_entry_boost = 180;
       else wf_entry_boost = 90;
     }
     item.match_score = score + (item.type_compatible ? 180 : 0) + wf_entry_boost;
+    if (tokens.empty()) item.match_score = std::max(0, item.match_score);
     out.push_back(std::move(item));
   }
 
@@ -1551,6 +1981,234 @@ std::vector<SuggestedItem> SessionDAG::suggest_next(const std::string& anchor_ce
   });
 
   return out;
+}
+
+std::optional<DefaultToolSpawn> SessionDAG::default_tool_for_datatype(
+    const std::string& datatype_type) {
+  if (datatype_matches_filter(datatype_type, "DynamicalRegime")) {
+    return DefaultToolSpawn{"dyn.phase_plane_2d", "dyn_range"};
+  }
+  if (datatype_matches_filter(datatype_type, "Connectivity")) {
+    return DefaultToolSpawn{"mosaic.add_subnetwork", "conn_gid"};
+  }
+  if (datatype_matches_filter(datatype_type, "MosaicNetwork")) {
+    return DefaultToolSpawn{"sim.run_mosaic", "mosaic_gid"};
+  }
+  if (datatype_matches_filter(datatype_type, "TimeSeries")) {
+    return DefaultToolSpawn{"analyze.run", "ts_gid"};
+  }
+  if (datatype_matches_filter(datatype_type, "Surface")) {
+    return DefaultToolSpawn{"viz.brain", "surface_gid"};
+  }
+  if (datatype_matches_filter(datatype_type, "SimulationBank")) {
+    return DefaultToolSpawn{"sbi.train_posterior", "bank_gid"};
+  }
+  if (datatype_matches_filter(datatype_type, "AmortizedPosterior")) {
+    return DefaultToolSpawn{"sbi.infer_observation", "posterior_gid"};
+  }
+  if (datatype_matches_filter(datatype_type, "MatrixAnalysis")) {
+    return DefaultToolSpawn{"compare.diff", "analysis_a_gid"};
+  }
+  return std::nullopt;
+}
+
+nlohmann::json SessionDAG::connectivity_regions_for_cell(const std::string& cell_id) const {
+  nlohmann::json arr = nlohmann::json::array();
+  if (!dao_) return arr;
+  const SessionCell* cell = find_cell(cell_id);
+  if (!cell) return arr;
+
+  auto resolve_binding_gid = [&](const std::string& port, const std::string& filter) -> std::string {
+    auto it = cell->input_bindings.find(port);
+    if (it == cell->input_bindings.end() || it->second.empty()) return {};
+    const std::string& tgt = it->second;
+    if (tgt.rfind("gid:", 0) == 0) return tgt.substr(4);
+    if (tgt.rfind("cell:", 0) == 0) {
+      if (const SessionCell* src = find_cell(tgt.substr(5))) {
+        const std::string g = extract_matching_gid_from_cell(*src, filter);
+        if (!g.empty()) return g;
+        if (!src->output_gids.empty()) return src->output_gids.front();
+      }
+    }
+    return {};
+  };
+
+  std::string base_mos_gid = resolve_binding_gid("mosaic_gid", "MosaicNetwork");
+  std::optional<tvb_gui::MosaicConfigData> base_mos;
+  if (!base_mos_gid.empty()) base_mos = dao_->load_mosaic(base_mos_gid);
+
+  std::optional<tvb_gui::MosaicConfigData> own_mos;
+  if (!cell->output_gids.empty()) own_mos = dao_->load_mosaic(cell->output_gids.front());
+
+  std::string conn_gid = resolve_binding_gid("conn_gid", "Connectivity");
+  if (conn_gid.empty() && base_mos && !base_mos->connectivity_gid.is_null()) {
+    conn_gid = base_mos->connectivity_gid.str();
+  }
+  if (conn_gid.empty() && own_mos && !own_mos->connectivity_gid.is_null()) {
+    conn_gid = own_mos->connectivity_gid.str();
+  }
+  if (conn_gid.empty() && project_id_ > 0) {
+    const auto recs = dao_->list_datatypes(project_id_, "");
+    for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
+      if (datatype_matches_filter(it->type, "Connectivity")) {
+        conn_gid = it->gid;
+        break;
+      }
+    }
+  }
+  if (conn_gid.empty()) return arr;
+
+  auto conn_opt = dao_->load_connectivity(conn_gid);
+  if (!conn_opt) return arr;
+
+  std::string own_subnet_name;
+  std::set<int32_t> cur_selected;
+  const std::string req_name =
+      (cell->params.is_object() && cell->params.contains("name") &&
+       cell->params["name"].is_string())
+          ? cell->params["name"].get<std::string>()
+          : std::string();
+  if ((cell->state == CellState::Clean || cell->state == CellState::Stale) &&
+      own_mos && !own_mos->subnets.empty()) {
+    const tvb_gui::SubnetworkConfig* found = nullptr;
+    if (!req_name.empty()) {
+      for (const auto& sn : own_mos->subnets) {
+        if (sn.name == req_name) {
+          found = &sn;
+          break;
+        }
+      }
+    }
+    if (!found) found = &own_mos->subnets.back();
+    own_subnet_name = found->name;
+    for (int32_t ni : found->node_indices) cur_selected.insert(ni);
+  }
+  const int N = static_cast<int>(conn_opt->number_of_regions);
+
+  std::unordered_map<int32_t, std::string> owners;
+  const tvb_gui::MosaicConfigData* owner_source =
+      base_mos ? &(*base_mos) : (own_mos ? &(*own_mos) : nullptr);
+  if (owner_source) {
+    const std::string skip_name = own_subnet_name.empty() ? req_name : own_subnet_name;
+    for (size_t si = 0; si < owner_source->subnets.size(); ++si) {
+      const auto& sn = owner_source->subnets[si];
+      if (!skip_name.empty() && sn.name == skip_name) continue;
+      if (!base_mos && own_mos && own_mos->subnets.size() == 1u) continue;
+      const std::string tag = "s" + std::to_string(si) + ":" + sn.name;
+      for (int32_t ni : sn.node_indices) owners[ni] = tag;
+    }
+  }
+
+  std::vector<std::string> labels(static_cast<size_t>(std::max(0, N)));
+  std::vector<std::string> hemis(static_cast<size_t>(std::max(0, N)));
+  std::vector<bool> corticals(static_cast<size_t>(std::max(0, N)), true);
+  for (int i = 0; i < N; ++i) {
+    const bool has_real_label =
+        (static_cast<size_t>(i) < conn_opt->region_labels.size() &&
+         !conn_opt->region_labels[static_cast<size_t>(i)].empty());
+    labels[static_cast<size_t>(i)] =
+        has_real_label ? conn_opt->region_labels[static_cast<size_t>(i)] : ("R" + std::to_string(i));
+    if (static_cast<size_t>(i) < conn_opt->hemispheres.size()) {
+      hemis[static_cast<size_t>(i)] = conn_opt->hemispheres[static_cast<size_t>(i)] ? "R" : "L";
+    } else {
+      int h = 0;
+      if (has_real_label &&
+          infer_region_hemisphere_optional(conn_opt->region_labels, static_cast<size_t>(i), h)) {
+        hemis[static_cast<size_t>(i)] = (h != 0) ? "R" : "L";
+      } else {
+        hemis[static_cast<size_t>(i)] = (i < N / 2) ? "L" : "R";
+      }
+    }
+    corticals[static_cast<size_t>(i)] = (static_cast<size_t>(i) < conn_opt->cortical.size())
+                                            ? (conn_opt->cortical[static_cast<size_t>(i)] != 0)
+                                            : true;
+  }
+
+  if (cur_selected.empty() && cell->params.is_object()) {
+    const std::string nodes_expr =
+        (cell->params.contains("nodes") && cell->params["nodes"].is_string())
+            ? cell->params["nodes"].get<std::string>()
+            : std::string();
+    if (!nodes_expr.empty()) {
+      auto trim_s = [](const std::string& s) {
+        size_t a = 0, b = s.size();
+        while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+        while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+        return s.substr(a, b - a);
+      };
+      size_t pos = 0;
+      while (pos <= nodes_expr.size()) {
+        const size_t sep = nodes_expr.find_first_of(",;", pos);
+        const std::string tok = trim_s(
+            sep == std::string::npos ? nodes_expr.substr(pos) : nodes_expr.substr(pos, sep - pos));
+        if (!tok.empty()) {
+          const std::string low = to_lower_ascii(tok);
+          if (low == "all" || low == "*") {
+            for (int i = 0; i < N; ++i) cur_selected.insert(static_cast<int32_t>(i));
+          } else if (low == "left" || low == "lh" || low == "hemi:left") {
+            for (int i = 0; i < N; ++i) {
+              if (hemis[static_cast<size_t>(i)] == "L") cur_selected.insert(static_cast<int32_t>(i));
+            }
+          } else if (low == "right" || low == "rh" || low == "hemi:right") {
+            for (int i = 0; i < N; ++i) {
+              if (hemis[static_cast<size_t>(i)] == "R") cur_selected.insert(static_cast<int32_t>(i));
+            }
+          } else if (low == "cortical" || low == "cortex" || low == "cort") {
+            for (int i = 0; i < N; ++i) {
+              if (corticals[static_cast<size_t>(i)]) cur_selected.insert(static_cast<int32_t>(i));
+            }
+          } else if (low == "subcortical" || low == "subcort") {
+            for (int i = 0; i < N; ++i) {
+              if (!corticals[static_cast<size_t>(i)]) cur_selected.insert(static_cast<int32_t>(i));
+            }
+          } else if (low == "unassigned" || low == "remaining" || low == "free" || low == "rest") {
+            for (int i = 0; i < N; ++i) {
+              if (owners.find(i) == owners.end()) cur_selected.insert(static_cast<int32_t>(i));
+            }
+          } else if (low.rfind("label:", 0) == 0 || low.rfind("name:", 0) == 0) {
+            const size_t col = tok.find(':');
+            const std::string q = to_lower_ascii(trim_s(tok.substr(col + 1)));
+            if (!q.empty()) {
+              for (int i = 0; i < N; ++i) {
+                if (to_lower_ascii(labels[static_cast<size_t>(i)]).find(q) != std::string::npos) {
+                  cur_selected.insert(static_cast<int32_t>(i));
+                }
+              }
+            }
+          } else {
+            std::set<int> parsed_set;
+            add_parsed_node_expr_indices(tok, N, parsed_set);
+            for (int idx : parsed_set) cur_selected.insert(static_cast<int32_t>(idx));
+          }
+        }
+        if (sep == std::string::npos) break;
+        pos = sep + 1;
+      }
+    } else if (cell->params.contains("node_start") || cell->params.contains("node_end")) {
+      const int ns_raw = (cell->params.contains("node_start") && cell->params["node_start"].is_number())
+                             ? cell->params["node_start"].get<int>()
+                             : 0;
+      const int ne_raw = (cell->params.contains("node_end") && cell->params["node_end"].is_number())
+                             ? cell->params["node_end"].get<int>()
+                             : -1;
+      const int ns = std::clamp(ns_raw, 0, N);
+      const int ne = (ne_raw < 0) ? N : std::clamp(ne_raw, 0, N);
+      for (int i = ns; i < ne; ++i) cur_selected.insert(static_cast<int32_t>(i));
+    }
+  }
+
+  for (int i = 0; i < N; ++i) {
+    auto oit = owners.find(i);
+    arr.push_back({
+        {"idx", i},
+        {"label", labels[static_cast<size_t>(i)]},
+        {"hemi", hemis[static_cast<size_t>(i)]},
+        {"cortical", corticals[static_cast<size_t>(i)]},
+        {"owner", oit != owners.end() ? oit->second : ""},
+        {"selected", cur_selected.count(i) > 0},
+    });
+  }
+  return arr;
 }
 
 nlohmann::json SessionDAG::to_json() const {
@@ -1712,6 +2370,7 @@ bool SessionDAG::from_json(const nlohmann::json& j, std::string* err) {
       }
       c.collapsed = detail::json_safe_bool(jc, "collapsed", false);
       c.active_job_id = 0;
+      c.auto_run_when_ready = false;
       new_cells.push_back(std::move(c));
     }
   }

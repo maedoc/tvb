@@ -2332,117 +2332,8 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
 - (NSString *)connectivityRegionsJsonForCell:(NSString *)cellId {
   TVB_TRY
   std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
-  if (!_session || !_dao) return @"[]";
-  const auto *cell = _session->find_cell(TVBFromNS(cellId));
-  if (!cell) return @"[]";
-
-  auto resolveBindingGid = [&](const std::string &port, const std::string &filter) -> std::string {
-    auto it = cell->input_bindings.find(port);
-    if (it == cell->input_bindings.end() || it->second.empty()) return {};
-    const std::string &tgt = it->second;
-    if (tgt.rfind("gid:", 0) == 0) return tgt.substr(4);
-    if (tgt.rfind("cell:", 0) == 0) {
-      if (const auto *src = _session->find_cell(tgt.substr(5))) {
-        for (size_t i = 0; i < src->output_gids.size(); ++i) {
-          const std::string ty = (i < src->output_types.size()) ? src->output_types[i] : "";
-          if (tvb::workbench::datatype_matches_filter(ty, filter)) return src->output_gids[i];
-        }
-        if (!src->output_gids.empty()) return src->output_gids.front();
-      }
-    }
-    return {};
-  };
-
-  std::string conn_gid = resolveBindingGid("conn_gid", "Connectivity");
-  std::string base_mos_gid = resolveBindingGid("mosaic_gid", "MosaicNetwork");
-
-  std::optional<tvb_gui::MosaicConfigData> base_mos;
-  if (!base_mos_gid.empty()) base_mos = _dao->load_mosaic(base_mos_gid);
-  if (conn_gid.empty() && base_mos && !base_mos->connectivity_gid.is_null()) {
-    conn_gid = base_mos->connectivity_gid.str();
-  }
-  if (conn_gid.empty()) {
-    const auto recs = _dao->list_datatypes(_activeProjectId, "");
-    for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
-      if (tvb::workbench::datatype_matches_filter(it->type, "Connectivity")) {
-        conn_gid = it->gid;
-        break;
-      }
-    }
-  }
-  auto conn_opt = conn_gid.empty() ? std::nullopt : _dao->load_connectivity(conn_gid);
-  if (!conn_opt || conn_opt->number_of_regions <= 0) return @"[]";
-
-  // Own output mosaic (if clean) so current selection matches exact assigned nodes
-  std::optional<tvb_gui::MosaicConfigData> own_mos;
-  if (!cell->output_gids.empty()) own_mos = _dao->load_mosaic(cell->output_gids.front());
-
-  std::string req_name;
-  if (cell->params.is_object()) {
-    auto nit = cell->params.find("name");
-    if (nit != cell->params.end() && nit->is_string()) {
-      req_name = nit->get<std::string>();
-    }
-  }
-  std::string own_subnet_name = req_name;
-  std::set<int32_t> cur_selected;
-  if (own_mos && !own_mos->subnets.empty()) {
-    const tvb_gui::SubnetworkConfig *found = nullptr;
-    if (!req_name.empty()) {
-      for (const auto &sn : own_mos->subnets) {
-        if (sn.name == req_name) {
-          found = &sn;
-          break;
-        }
-      }
-    }
-    if (!found) found = &own_mos->subnets.back();
-    own_subnet_name = found->name;
-    for (int32_t ni : found->node_indices) cur_selected.insert(ni);
-  }
-
-  // Map region -> owner subnetwork from upstream base_mos (excluding own subnet)
-  std::unordered_map<int32_t, std::string> owners;
-  if (base_mos) {
-    for (size_t si = 0; si < base_mos->subnets.size(); ++si) {
-      const auto &sn = base_mos->subnets[si];
-      if (!own_subnet_name.empty() && sn.name == own_subnet_name) continue;
-      const std::string tag = "s" + std::to_string(si) + ":" + sn.name;
-      for (int32_t ni : sn.node_indices) owners[ni] = tag;
-    }
-  }
-
-  const int N = static_cast<int>(conn_opt->number_of_regions);
-  nlohmann::json arr = nlohmann::json::array();
-  for (int i = 0; i < N; ++i) {
-    const std::string lbl = (static_cast<size_t>(i) < conn_opt->region_labels.size() &&
-                             !conn_opt->region_labels[static_cast<size_t>(i)].empty())
-                                ? conn_opt->region_labels[static_cast<size_t>(i)]
-                                : ("R" + std::to_string(i));
-    std::string hemi;
-    if (static_cast<size_t>(i) < conn_opt->hemispheres.size()) {
-      hemi = conn_opt->hemispheres[static_cast<size_t>(i)] ? "R" : "L";
-    } else if (!lbl.empty()) {
-      const char c0 = static_cast<char>(std::tolower(static_cast<unsigned char>(lbl[0])));
-      if (c0 == 'l') hemi = "L";
-      else if (c0 == 'r') hemi = "R";
-    }
-    const bool cortical = (static_cast<size_t>(i) < conn_opt->cortical.size())
-                              ? (conn_opt->cortical[static_cast<size_t>(i)] != 0)
-                              : true;
-    std::string owner;
-    auto oit = owners.find(i);
-    if (oit != owners.end()) owner = oit->second;
-    const bool selected = cur_selected.count(i) > 0;
-    arr.push_back({
-        {"idx", i},
-        {"label", lbl},
-        {"hemi", hemi},
-        {"cortical", cortical},
-        {"owner", owner},
-        {"selected", selected},
-    });
-  }
+  if (!_session) return @"[]";
+  const auto arr = _session->connectivity_regions_for_cell(TVBFromNS(cellId));
   return TVBToNS(TVBJsonDump(arr));
   TVB_CATCH_RETURN(@"[]")
 }
@@ -2489,6 +2380,17 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   }
   return TVBToNS(TVBJsonDump(arr));
   TVB_CATCH_RETURN(@"[]")
+}
+
+- (nullable NSDictionary<NSString *, NSString *> *)defaultToolForDatatype:(NSString *)typeName {
+  TVB_TRY
+  const auto sp = tvb::workbench::SessionDAG::default_tool_for_datatype(TVBFromNS(typeName));
+  if (!sp) return nil;
+  return @{
+    @"tool_id": TVBToNS(sp->tool_id),
+    @"port_name": TVBToNS(sp->port_name),
+  };
+  TVB_CATCH_RETURN(nil)
 }
 
 - (BOOL)renameDatatypeGid:(NSString *)gid title:(NSString *)newTitle {
