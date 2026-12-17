@@ -722,3 +722,47 @@ def test_feature_pipeline_integer_monitor_keys_roundtrip_compile_mc_and_record_f
     assert fp_rec.monitor_fs[0] == pytest.approx(2000.0)
     assert fp_rec.monitor_fs[1] == pytest.approx(500.0)
 
+
+@pytest.mark.skipif(not _has_cpp_infer(), reason="_cpp.infer is unavailable")
+def test_compile_mosaic_simulator_for_mc_empty_monitors_falls_back_to_raw():
+    """monitors=[] on mosaic.Simulator without subnet monitors must match NetworkSet Raw fallback."""
+    from tvb.inference.npe import sample_prior_predictive
+
+    sn = mosaic.Subnetwork(
+        name="r",
+        model=models.Generic2dOscillator(),
+        nnodes=4,
+        scheme=integrators.HeunDeterministic(dt=0.5),
+    )
+    net = mosaic.NetworkSet(subnets=[sn]).configure()
+    sim = mosaic.Simulator(
+        nets=net,
+        simulation_length=10.0,
+        monitors=[monitors.TemporalAverage(period=2.0)],
+    ).configure()
+    fp = FeaturePipeline(["mean"])
+
+    _, _, specs_net, scfg_net = compile_simulator_for_mc(
+        net, ["r.a"], fp, simulation_length=10.0, monitors=[]
+    )
+    _, _, specs_sim, scfg_sim = compile_simulator_for_mc(
+        sim, ["r.a"], fp, simulation_length=10.0, monitors=[]
+    )
+    assert scfg_sim["monitor_names"] == scfg_net["monitor_names"]
+    assert scfg_sim["monitor_periods"] == scfg_net["monitor_periods"]
+    assert len(specs_sim) == len(specs_net) == 1
+
+    prior = BoxUniform([-0.1], [0.1], names=["r.a"])
+    res_cpp_net = sample_prior_predictive(
+        net, prior, feature_pipeline=fp, n_sims=2, seed=7, simulation_length=10.0, monitors=[], backend="cpp"
+    )
+    res_cpp_sim = sample_prior_predictive(
+        sim, prior, feature_pipeline=fp, n_sims=2, seed=7, simulation_length=10.0, monitors=[], backend="cpp"
+    )
+    res_np = sample_prior_predictive(
+        sim, prior, feature_pipeline=fp, n_sims=2, seed=7, simulation_length=10.0, monitors=[], backend="numpy"
+    )
+    assert res_cpp_sim.features.shape == res_cpp_net.features.shape == res_np.features.shape == (2, 4)
+    assert np.all(np.isfinite(res_np.features))
+    np.testing.assert_allclose(res_cpp_sim.features, res_cpp_net.features, rtol=1e-6, atol=1e-6)
+

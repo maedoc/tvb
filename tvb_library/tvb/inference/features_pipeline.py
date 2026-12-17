@@ -1884,6 +1884,50 @@ def available_inference_params(
     )
 
 
+def _prepare_mosaic_mc_lowering(
+    net,
+    *,
+    monitors,
+    fallback_monitors,
+    n_steps: Optional[int],
+    eff_len: float,
+    profile,
+    ir,
+    ir_adapters,
+    validate_multi_dt,
+):
+    """Configure a Mosaic ``NetworkSet``, normalize monitor overrides, and lower to C++ IR."""
+    net.configure()
+    dt0 = validate_multi_dt(net)
+    eff_steps = (
+        int(n_steps)
+        if n_steps is not None
+        else (int(math.ceil(eff_len / dt0)) if eff_len > 0.0 else 0)
+    )
+    eff_monitors = (
+        list(monitors)
+        if monitors is not None
+        else (list(fallback_monitors) if fallback_monitors else None)
+    )
+    subnet_monitors = {
+        sn.name: [rec.monitor for rec in sn.monitors]
+        for sn in net.subnets
+        if getattr(sn, "monitors", None)
+    } or None
+    if eff_monitors is not None and len(eff_monitors) == 0 and subnet_monitors is None:
+        eff_monitors = None
+    prof = ir_adapters._resolve_mosaic_profile(profile or ir.ScientificProfile.UnifiedV2)
+    net_spec, mon_specs = ir_adapters.lower_mosaic_network(
+        net,
+        monitors=eff_monitors,
+        subnet_monitors=subnet_monitors,
+        profile=prof,
+        nstep=eff_steps,
+        rng_mode="philox",
+    )
+    return dt0, eff_steps, eff_monitors, subnet_monitors, net_spec, mon_specs
+
+
 def compile_simulator_for_mc(
     simulator_or_net,
     param_names: Sequence[str],
@@ -1933,52 +1977,42 @@ def compile_simulator_for_mc(
         if sim.nets is None:
             raise ValueError("mosaic.Simulator.nets must be set.")
         net = sim.nets
-        net.configure()
-        dt0 = _validate_multi_dt(net)
-        eff_len = float(simulation_length) if simulation_length is not None else float(sim.simulation_length)
-        eff_steps = int(n_steps) if n_steps is not None else (int(math.ceil(eff_len / dt0)) if eff_len > 0.0 else 0)
-        eff_monitors = list(monitors) if monitors is not None else (list(sim.monitors) if sim.monitors else None)
-        subnet_monitors = {
-            sn.name: [rec.monitor for rec in sn.monitors]
-            for sn in net.subnets
-            if getattr(sn, "monitors", None)
-        } or None
-        if eff_monitors is None and subnet_monitors is None:
-            eff_monitors = None
-        prof = ir_adapters._resolve_mosaic_profile(profile or ir.ScientificProfile.UnifiedV2)
-        net_spec, mon_specs = ir_adapters.lower_mosaic_network(
-            net,
-            monitors=eff_monitors,
-            subnet_monitors=subnet_monitors,
-            profile=prof,
-            nstep=eff_steps,
-            rng_mode="philox",
+        eff_len = (
+            float(simulation_length)
+            if simulation_length is not None
+            else float(sim.simulation_length)
+        )
+        dt0, eff_steps, eff_monitors, subnet_monitors, net_spec, mon_specs = (
+            _prepare_mosaic_mc_lowering(
+                net,
+                monitors=monitors,
+                fallback_monitors=sim.monitors,
+                n_steps=n_steps,
+                eff_len=eff_len,
+                profile=profile,
+                ir=ir,
+                ir_adapters=ir_adapters,
+                validate_multi_dt=_validate_multi_dt,
+            )
         )
         kind = "mosaic"
         init_states = None
         sim_gid = str(getattr(sim, "gid", "") or getattr(net, "gid", ""))
     elif _is_network_set(simulator_or_net):
         net = simulator_or_net
-        net.configure()
-        dt0 = _validate_multi_dt(net)
         eff_len = float(simulation_length) if simulation_length is not None else 0.0
-        eff_steps = int(n_steps) if n_steps is not None else (int(math.ceil(eff_len / dt0)) if eff_len > 0.0 else 0)
-        eff_monitors = list(monitors) if monitors is not None else None
-        subnet_monitors = {
-            sn.name: [rec.monitor for rec in sn.monitors]
-            for sn in net.subnets
-            if getattr(sn, "monitors", None)
-        } or None
-        if eff_monitors is not None and len(eff_monitors) == 0 and subnet_monitors is None:
-            eff_monitors = None
-        prof = ir_adapters._resolve_mosaic_profile(profile or ir.ScientificProfile.UnifiedV2)
-        net_spec, mon_specs = ir_adapters.lower_mosaic_network(
-            net,
-            monitors=eff_monitors,
-            subnet_monitors=subnet_monitors,
-            profile=prof,
-            nstep=eff_steps,
-            rng_mode="philox",
+        dt0, eff_steps, eff_monitors, subnet_monitors, net_spec, mon_specs = (
+            _prepare_mosaic_mc_lowering(
+                net,
+                monitors=monitors,
+                fallback_monitors=None,
+                n_steps=n_steps,
+                eff_len=eff_len,
+                profile=profile,
+                ir=ir,
+                ir_adapters=ir_adapters,
+                validate_multi_dt=_validate_multi_dt,
+            )
         )
         kind = "mosaic"
         init_states = None

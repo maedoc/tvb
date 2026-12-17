@@ -49,8 +49,17 @@ import numpy as np
 from typing import List
 
 import tvb.basic.neotraits.api as t
-from tvb.simulator.monitors import EEG, MEG, iEEG, BalloonWindkessel, Monitor, Projection
+from tvb.simulator.monitors import (
+    EEG,
+    MEG,
+    iEEG,
+    BalloonWindkessel,
+    Monitor,
+    Projection,
+    SpatialAverage,
+)
 from .network import NetworkSet
+from .subnetwork import _configure_spatial_average_monitor
 
 
 class Simulator(t.HasTraits):
@@ -227,6 +236,16 @@ class Simulator(t.HasTraits):
             return "python"
         return "cpp"
 
+    def _single_subnet_region_mapping(self):
+        """Return region mapping when ``nets`` has a single subnetwork."""
+        if len(self.nets.subnets) != 1:
+            return None
+        sn0 = self.nets.subnets[0]
+        rm = getattr(sn0, "surface_region_mapping", None)
+        if rm is None and getattr(sn0, "local_connectivity", None) is not None:
+            rm = getattr(sn0.local_connectivity, "region_mapping", None)
+        return rm
+
     def validate_vois(self):
         """Configure monitor stock buffers based on total variables of interest.
 
@@ -256,6 +275,12 @@ class Simulator(t.HasTraits):
                 vois = getattr(monitor, "variables_of_interest", None)
                 n_mon_vois = len(vois) if vois is not None else total_vois
                 monitor._config_stock(n_mon_vois, num_nodes, 1)
+            elif isinstance(monitor, SpatialAverage):
+                _configure_spatial_average_monitor(
+                    monitor,
+                    num_nodes,
+                    surface_region_mapping=self._single_subnet_region_mapping(),
+                )
             elif isinstance(monitor, Projection) and (
                 getattr(monitor, "_gain_is_explicit", False)
                 or getattr(monitor, "_gain", None) is not None

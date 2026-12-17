@@ -4735,4 +4735,99 @@ def test_sweep_result_features_online_multi_component_parity():
             np.testing.assert_allclose(onl[k], off[k], rtol=1e-6, atol=1e-6)
 
 
+def test_sweep_result_features_online_windowed_parity():
+    from tvb.simulator.backend.cpp import CppBackend
+
+    w = np.array([[0.0, 0.2], [0.2, 0.0]])
+    l = np.array([[0.0, 5.0], [5.0, 0.0]])
+    dt = 0.1
+    m = models.Generic2dOscillator(variables_of_interest=["V", "W"])
+    m.configure()
+    intra = IntraProjection(
+        weights=sp.csr_matrix(w),
+        lengths=sp.csr_matrix(l),
+        cv=1.0,
+        dt=dt,
+        scale=1.0,
+        source_cvar=np.array([0], dtype=int),
+        target_cvar=np.array([0], dtype=int),
+        cfun=mosaic_coupling.Linear(a=np.array([0.05]), b=np.array([0.0])),
+    )
+    sn = Subnetwork(
+        name="ctx",
+        model=m,
+        scheme=integrators.HeunDeterministic(dt=dt),
+        nnodes=2,
+        projections=[intra],
+    ).configure()
+    ns = NetworkSet(subnets=[sn], projections=[]).configure()
+
+    be = CppBackend()
+    fs = 1000.0 / dt
+    wins = [(0.0, 10.0), (10.0, 20.0), (20.0, 30.0)]
+    feats = ["mean", "moments", "temporal_moments", "welch_psd", "psd_raw", "stft_tokens"]
+    fparams = {
+        "fs": fs,
+        "windows_ms": wins,
+        "welch_nperseg": 64,
+        "stft_win_samples": 32,
+        "stft_hop_samples": 16,
+        "stft_f_max_hz": 1000.0,
+    }
+    res_onl = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=300,
+        width=1,
+        n_workers=1,
+        monitor="features",
+        features=feats,
+        feature_params=fparams,
+        device="cpu",
+    )
+    res_off = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=300,
+        width=1,
+        n_workers=1,
+        monitor="tavg",
+        retain_traces=True,
+        device="cpu",
+    )
+
+    for svar in (0, 1):
+        onl = res_onl.features(feats, svar=svar)
+        off = res_off.features(
+            feats,
+            svar=svar,
+            fs=fs,
+            windows_ms=wins,
+            times_ms=res_off.times,
+            welch_nperseg=64,
+            stft_win_samples=32,
+            stft_hop_samples=16,
+            stft_f_max_hz=1000.0,
+        )
+        for k in ("mean", "moments", "temporal_moments", "welch_psd", "psd_raw"):
+            assert onl[k].shape == off[k].shape, f"{k} shape mismatch for svar={svar}"
+            np.testing.assert_allclose(onl[k], off[k], rtol=1e-6, atol=1e-6)
+        assert onl["stft_tokens"].shape[:3] == off["stft_tokens"].shape[:3]
+
+    # Single-window sweep with svar=1 must not crash with IndexError
+    res_1win = be.sweep(
+        ns,
+        {"ctx.a": [-2.0, -1.5]},
+        nstep=300,
+        width=1,
+        n_workers=1,
+        monitor="features",
+        features=["mean", "temporal_moments", "psd_raw"],
+        feature_params={"fs": fs, "windows_ms": [(0.0, 15.0)], "welch_nperseg": 64},
+        device="cpu",
+    )
+    f_1win = res_1win.features(["mean", "temporal_moments", "psd_raw"], svar=1)
+    assert f_1win["mean"].shape == (1, 2, 2)
+    assert f_1win["temporal_moments"].shape == (1, 5, 2, 2)
+    assert f_1win["psd_raw"].shape[:3] == (1, 2, 2)
 

@@ -1145,7 +1145,7 @@ class ProgressLogger(Monitor):
 
     def config_for_sim(self, simulator):
         self._dt = simulator.integrator.dt
-        self._istep = int(self.period / self._dt)
+        self._istep = max(1, ReferenceBackend.iround(self.period / self._dt))
 
     def record(self, step, state):
         try:

@@ -546,6 +546,50 @@ def test_monitors_meg_analytic_sarvas_and_shift_invariance():
     numpy.testing.assert_allclose(shifted, expected_gain, rtol=1e-12, atol=1e-15)
 
 
+def test_monitors_progress_logger_rounds_istep(caplog):
+    """ProgressLogger.config_for_sim must round period / dt via ReferenceBackend.iround (matching Monitor._config_dt)."""
+    import logging
+    from tvb.simulator import integrators, simulator
+
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(2)
+    conn.configure()
+
+    # 1. Binary64 division 0.3 / 0.1 == 2.9999999999999996 must round to _istep == 3, not truncate to 2
+    pl = monitors.ProgressLogger(period=0.3)
+    sa = monitors.SubSample(period=0.3)
+    sim = simulator.Simulator(
+        connectivity=conn,
+        integrator=integrators.HeunDeterministic(dt=0.1),
+        monitors=(pl, sa),
+        simulation_length=0.7,
+        backend="python",
+    ).configure()
+    assert pl._istep == sa.istep == 3
+    with caplog.at_level(logging.INFO, logger=pl.log.name):
+        caplog.clear()
+        sim.run()
+    logged_steps = [
+        int(rec.getMessage().split()[1])
+        for rec in caplog.records
+        if rec.getMessage().startswith("step ")
+    ]
+    assert logged_steps == [1, 4, 7]
+
+    # 2. Default ProgressLogger (period=0.9765625) with dt=1.0 must give _istep == 1 (no ZeroDivisionError)
+    pl_def = monitors.ProgressLogger()
+    sim_def = simulator.Simulator(
+        connectivity=conn,
+        integrator=integrators.HeunDeterministic(dt=1.0),
+        monitors=(pl_def,),
+        simulation_length=2.0,
+        backend="python",
+    ).configure()
+    assert pl_def._istep == 1
+    sim_def.run()
+
+
+
 
 
 

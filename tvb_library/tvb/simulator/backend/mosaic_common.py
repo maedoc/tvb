@@ -80,6 +80,7 @@ class SweepResult:
     stft_token_shape: Optional[tuple] = None
     device_used: Optional[str] = None
     gpu_hybrid_feature_readback: bool = False
+    online_feature_windows: Optional[list] = None
 
     @property
     def elapsed_seconds(self) -> float:
@@ -161,7 +162,15 @@ class SweepResult:
             "fcd_step_samples", "stft_win_samples", "stft_hop_samples",
             "stft_f_max_hz", "spatial_reduction", "roi_indices",
         })
-        has_custom_ext = any(k in _custom_ext_keys for k in params)
+        custom_ext = _custom_ext_keys.intersection(params)
+        if (
+            "windows_ms" in custom_ext
+            and self.online_feature_windows is not None
+            and [tuple(map(float, w)) for w in params["windows_ms"]]
+            == [tuple(map(float, w)) for w in self.online_feature_windows]
+        ):
+            custom_ext = custom_ext - {"windows_ms"}
+        has_custom_ext = bool(custom_ext)
         onl_src = None
         if (
             self.online_features is not None
@@ -173,83 +182,23 @@ class SweepResult:
             elif subnet is None and len(self.online_features) == 1:
                 onl_src = next(iter(self.online_features.values()))
         order_req = int(params.get("order", 4))
+        has_win = bool(self.online_feature_windows)
         has_traces = bool(self.tavg) or (self.merged_tavg is not None)
         for k in feature_names:
             if onl_src is not None and isinstance(k, str) and k in onl_src:
                 arr = np.asarray(onl_src[k], dtype=np.float64)
-                if k in ("moments", "spectrum_moments"):
-                    if arr.ndim not in (4, 5) or arr.shape[1] != order_req + 1:
-                        remaining.append(k)
-                        continue
                 if k == "spectrum_auc" and has_traces and (
                     params.get("lo") is not None or params.get("hi") is not None
                 ):
                     remaining.append(k)
                     continue
-                if k == "stft_tokens":
-                    out[k] = arr
-                elif k in _multi_comp_features:
-                    if arr.ndim == 6:
-                        # (n_sweep, n_win, n_comp, n_voi, n_space, n_modes)
-                        sub = arr[:, :, :, svar, :, :]
-                        if sub.shape[-1] == 1:
-                            sub = sub[..., 0]
-                        out[k] = np.moveaxis(sub, 2, 0)
-                    elif arr.ndim == 5:
-                        # (n_sweep, n_comp, n_voi, n_space, n_modes)
-                        sub = arr[:, :, svar, :, :]
-                        if sub.shape[-1] == 1:
-                            sub = sub[..., 0]
-                        out[k] = np.moveaxis(sub, 1, 0)
-                    elif arr.ndim == 4:
-                        # (n_sweep, n_comp, n_voi, n_space)
-                        out[k] = np.moveaxis(arr[:, :, svar, :], 1, 0)
-                    else:
-                        raise ValueError(
-                            f"Unexpected rank {arr.ndim} for multi-component "
-                            f"online feature {k!r} with shape {arr.shape}"
-                        )
-                elif k == "psd_raw":
-                    if arr.ndim == 6:
-                        sub = arr[:, :, svar, :, :, :]
-                        if sub.shape[-2] == 1:
-                            sub = sub[:, :, :, 0, :]
-                        out[k] = sub
-                    elif arr.ndim == 5:
-                        # (n_sweep, n_voi, n_space, n_modes, n_freq)
-                        sub = arr[:, svar, :, :, :]
-                        if sub.shape[-2] == 1:
-                            sub = sub[:, :, 0, :]
-                        out[k] = sub
-                    elif arr.ndim == 4:
-                        # (n_sweep, n_voi, n_space, n_freq)
-                        out[k] = arr[:, svar, :, :]
-                    else:
-                        raise ValueError(
-                            f"Unexpected rank {arr.ndim} for online feature "
-                            f"'psd_raw' with shape {arr.shape}"
-                        )
-                else:
-                    if arr.ndim == 5:
-                        # (n_sweep, n_win, n_voi, n_space, n_modes)
-                        sub = arr[:, :, svar, :, :]
-                        if sub.shape[-1] == 1:
-                            sub = sub[..., 0]
-                        out[k] = sub
-                    elif arr.ndim == 4:
-                        # (n_sweep, n_voi, n_space, n_modes)
-                        sub = arr[:, svar, :, :]
-                        if sub.shape[-1] == 1:
-                            sub = sub[..., 0]
-                        out[k] = sub
-                    elif arr.ndim == 3:
-                        # (n_sweep, n_voi, n_space)
-                        out[k] = arr[:, svar, :]
-                    else:
-                        raise ValueError(
-                            f"Unexpected rank {arr.ndim} for scalar online "
-                            f"feature {k!r} with shape {arr.shape}"
-                        )
+                val = self._extract_online_feature(
+                    k, arr, svar, has_win, order_req, _multi_comp_features
+                )
+                if val is None:
+                    remaining.append(k)
+                    continue
+                out[k] = val
             elif (
                 onl_src is not None
                 and not isinstance(k, str)
@@ -280,6 +229,49 @@ class SweepResult:
                 res[si] = _feat.compute_feature(cur, k, fs=fs, **params)
             out[k] = res
         return out
+
+    @staticmethod
+    def _slice_online_layout(k, category, arr, svar, is_win):
+        svar_axis, mode_ndim, plain_ndim, mode_axis, move_axes = (
+            _ONLINE_FEATURE_LAYOUTS[(category, is_win)]
+        )
+        if arr.ndim not in (mode_ndim, plain_ndim):
+            raise ValueError(
+                f"Unexpected rank {arr.ndim} for {category} online "
+                f"feature {k!r} with shape {arr.shape}"
+            )
+        sub = arr[(slice(None),) * svar_axis + (svar,)]
+        if arr.ndim == mode_ndim and sub.shape[mode_axis] == 1:
+            sub = np.squeeze(sub, axis=mode_axis)
+        return np.moveaxis(sub, *move_axes) if move_axes else sub
+
+    @classmethod
+    def _extract_online_feature(
+        cls, k, arr, svar, has_win, order_req, multi_comp_features
+    ):
+        category = "scalar"
+        if k in multi_comp_features:
+            category = "multi"
+        elif k == "psd_raw":
+            category = "psd"
+        is_win = bool(has_win) or arr.ndim == (6 if category != "scalar" else 5)
+        if k in ("moments", "spectrum_moments"):
+            comp_axis, valid_ranks = (2, (5, 6)) if is_win else (1, (4, 5))
+            if arr.ndim not in valid_ranks or arr.shape[comp_axis] != order_req + 1:
+                return None
+        if k == "stft_tokens":
+            return np.moveaxis(arr, 1, 0) if (has_win and arr.ndim >= 4) else arr
+        return cls._slice_online_layout(k, category, arr, svar, is_win)
+
+
+_ONLINE_FEATURE_LAYOUTS: dict = {
+    ("multi", True): (3, 6, 5, -1, ((1, 2), (0, 1))),
+    ("multi", False): (2, 5, 4, -1, (1, 0)),
+    ("psd", True): (2, 6, 5, -2, (1, 0)),
+    ("psd", False): (1, 5, 4, -2, None),
+    ("scalar", True): (2, 5, 4, -1, (1, 0)),
+    ("scalar", False): (1, 4, 3, -1, None),
+}
 
 
 _CFUN_PARAM_ATTRS: dict = {

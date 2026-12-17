@@ -8892,6 +8892,11 @@ def run_ir_sweep_result(
         gpu_hybrid_feature_readback=bool(
             getattr(ir_res, "gpu_hybrid_feature_readback", False)
         ),
+        online_feature_windows=(
+            [tuple(map(float, w)) for w in eff_fp.windows_ms]
+            if eff_fp.windows_ms
+            else None
+        ),
     )
 
 

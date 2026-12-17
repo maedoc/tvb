@@ -1142,3 +1142,79 @@ class TestSimulator(BaseMosaicTest):
                 np.testing.assert_allclose(t_py, t_cpp, atol=1e-6)
                 assert y_py.shape == y_cpp.shape
                 np.testing.assert_allclose(y_py, y_cpp, rtol=1e-5, atol=1e-5)
+
+
+def test_mosaic_simulator_spatial_average_from_mask_and_local_monitor():
+    """mosaic.Simulator and Subnetwork.add_monitor must populate SpatialAverage.spatial_mean from mask/mapping."""
+    from tvb.simulator import integrators, models as sim_models, monitors
+
+    ic = np.array([[[1.0], [3.0], [10.0], [20.0]]], dtype=np.float64)
+    mask = np.array([0, 0, 1, 1])
+    expected_weights = np.array([[0.5, 0.5, 0.0, 0.0], [0.0, 0.0, 0.5, 0.5]])
+
+    # 1. Global SpatialAverage with spatial_mask across auto / python / cpp / numpy_ref
+    for backend in ("auto", "python", "cpp", "numpy_ref"):
+        sn = Subnetwork(
+            name="ctx",
+            model=sim_models.Linear(gamma=np.array([0.0])),
+            scheme=integrators.HeunDeterministic(dt=0.5),
+            nnodes=4,
+        )
+        nets = NetworkSet(subnets=[sn], projections=[])
+        sa = monitors.SpatialAverage(period=1.0, spatial_mask=mask.copy())
+        sim = Simulator(nets=nets, monitors=[sa], simulation_length=2.0, backend=backend)
+        [(t_out, y_out)] = sim.run(initial_conditions=[ic.copy()])
+        assert y_out.shape == (2, 1, 2, 1), f"{backend} bad shape {y_out.shape}"
+        np.testing.assert_allclose(sa.spatial_mean, expected_weights, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(y_out[:, 0, :, 0], [[2.0, 15.0], [2.0, 15.0]], rtol=1e-5, atol=1e-5)
+
+    # 2. Single-subnet surface_region_mapping fallback when spatial_mask is omitted
+    sn_rm = Subnetwork(
+        name="ctx",
+        model=sim_models.Linear(gamma=np.array([0.0])),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=4,
+        surface_region_mapping=mask.copy(),
+        n_rois=2,
+    )
+    sa_rm = monitors.SpatialAverage(period=1.0)
+    sim_rm = Simulator(nets=NetworkSet(subnets=[sn_rm], projections=[]), monitors=[sa_rm], simulation_length=2.0, backend="python")
+    [(_, y_rm)] = sim_rm.run(initial_conditions=[ic.copy()])
+    assert y_rm.shape == (2, 1, 2, 1)
+    np.testing.assert_allclose(y_rm[:, 0, :, 0], [[2.0, 15.0], [2.0, 15.0]], rtol=1e-12, atol=1e-12)
+
+    # 3. Local Subnetwork.add_monitor(SpatialAverage(spatial_mask=...)) on python & cpp
+    for backend in ("python", "cpp"):
+        sn_loc = Subnetwork(
+            name="ctx",
+            model=sim_models.Linear(gamma=np.array([0.0])),
+            scheme=integrators.HeunDeterministic(dt=0.5),
+            nnodes=4,
+        )
+        sa_loc = monitors.SpatialAverage(period=1.0, spatial_mask=mask.copy())
+        sn_loc.add_monitor(sa_loc)
+        sim_loc = Simulator(
+            nets=NetworkSet(subnets=[sn_loc], projections=[]),
+            monitors=[],
+            simulation_length=2.0,
+            backend=backend,
+        )
+        sim_loc.run(initial_conditions=[ic.copy()])
+        _, y_loc = sn_loc.recorded[0]
+        assert y_loc.shape == (2, 1, 2, 1)
+        np.testing.assert_allclose(sa_loc.spatial_mean, expected_weights, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(y_loc[:, 0, :, 0], [[2.0, 15.0], [2.0, 15.0]], rtol=1e-5, atol=1e-5)
+
+    # 4. Local Subnetwork.add_monitor(SpatialAverage()) falls back to surface_region_mapping
+    sn_loc_rm = Subnetwork(
+        name="ctx",
+        model=sim_models.Linear(gamma=np.array([0.0])),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=4,
+        surface_region_mapping=mask.copy(),
+        n_rois=2,
+    )
+    sa_loc_rm = monitors.SpatialAverage(period=1.0)
+    sn_loc_rm.add_monitor(sa_loc_rm)
+    np.testing.assert_allclose(sa_loc_rm.spatial_mean, expected_weights, rtol=1e-12, atol=1e-12)
+

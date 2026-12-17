@@ -381,4 +381,67 @@ def test_integrators_clamp_only_non_integrated_state_variable():
     numpy.testing.assert_allclose(data[:, 1, :, :], 0.5)
 
 
+def test_integrators_reconfigure_boundaries_uses_model_indices_idempotently():
+    """Remapping boundaries for integrated variables must read bounded_state_variable_indices idempotently."""
+    from tvb.basic.neotraits.api import Final
+    from tvb.datatypes.connectivity import Connectivity
+    from tvb.simulator import coupling, models, monitors, simulator
+
+    class NonIntLeadingModel(models.Model):
+        state_variables = ["aux", "a", "b"]
+        non_integrated_variables = ["aux"]
+        _nvar = 3
+        cvar = numpy.array([1], dtype=numpy.int32)
+        stvar = numpy.array([1], dtype=numpy.int32)
+        state_variable_range = Final(
+            default={
+                "aux": numpy.array([0.0, 1.0]),
+                "a": numpy.array([-10.0, 10.0]),
+                "b": numpy.array([0.0, 1.0]),
+            }
+        )
+        variables_of_interest = Final(default=("a", "b"))
+
+        def dfun(self, state_variables, coupling, local_coupling=0.0):
+            assert numpy.all(state_variables[1] <= 1.0), (
+                f"b exceeded upper bound during integration stage: {state_variables[1]}"
+            )
+            return numpy.full_like(state_variables, 5.0)
+
+    model = NonIntLeadingModel()
+    model.configure()
+
+    # 1. Calling reconfigure before configure() must not fail on _bounded_integration_state_variable_indices=None
+    integ = integrators.HeunDeterministic(
+        dt=0.5,
+        bounded_state_variable_indices=numpy.array([2], dtype=int),
+        state_variable_boundaries=numpy.array([[0.0, 1.0]]),
+    )
+    integ.reconfigure_boundaries_and_clamping_for_integration_state_variables(model)
+    numpy.testing.assert_array_equal(integ._bounded_integration_state_variable_indices, numpy.array([1]))
+
+    # 2. Repeated configure_integration_for_model() must remain idempotent and keep b bounded in dfun
+    conn = Connectivity(
+        weights=numpy.zeros((1, 1)),
+        tract_lengths=numpy.zeros((1, 1)),
+        region_labels=numpy.array(["R0"]),
+        centres=numpy.zeros((1, 3)),
+        speed=numpy.array([4.0]),
+    )
+    conn.configure()
+
+    sim = simulator.Simulator(
+        model=NonIntLeadingModel(),
+        connectivity=conn,
+        coupling=coupling.Linear(a=numpy.array([0.0])),
+        integrator=integ,
+        monitors=(monitors.Raw(),),
+        simulation_length=0.5,
+        backend="python",
+        initial_conditions=numpy.array([[[[0.0]], [[2.0]], [[0.5]]]]),
+    ).configure()
+    sim.configure_integration_for_model()
+    numpy.testing.assert_array_equal(integ._bounded_integration_state_variable_indices, numpy.array([1]))
+    (_, data), = sim.run()
+    numpy.testing.assert_allclose(data[0, :, 0, 0], [4.5, 1.0])
 
