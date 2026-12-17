@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -62,6 +63,12 @@ struct SessionCell {
   int active_scene_idx = 0;
   bool collapsed = false;
   uint64_t active_job_id = 0;
+  bool auto_run_when_ready = false;  // transient: auto-launch when in-flight upstreams complete
+};
+
+struct DefaultToolSpawn {
+  std::string tool_id;
+  std::string port_name;
 };
 
 struct SuggestedItem {
@@ -152,6 +159,11 @@ class SessionDAG {
   // Fuzzy + type-aware next-step suggestions
   std::vector<SuggestedItem> suggest_next(const std::string& anchor_cell_id = "",
                                           const std::string& fuzzy_query = "") const;
+
+  // Shared cross-UI helpers
+  static std::optional<DefaultToolSpawn> default_tool_for_datatype(
+      const std::string& datatype_type);
+  nlohmann::json connectivity_regions_for_cell(const std::string& cell_id) const;
 
   // Persistence
   nlohmann::json to_json() const;

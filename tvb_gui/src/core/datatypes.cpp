@@ -1512,6 +1512,7 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
     tvb::ir::ProjectionSpec p;
     p.src_subnet = src_sub;
     p.tgt_subnet = tgt_sub;
+    p.cv = static_cast<float>(std::max(1e-3, conduction_speed));
     p.coupling_kind = ckind;
     p.coupling_params = default_coupling_params(ckind, ca, cb);
 
@@ -1544,6 +1545,7 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
         const int idelay = static_cast<int>(std::llround(clamped_delay));
         p.indices.push_back(static_cast<int32_t>(lr_src));
         p.weights.push_back(static_cast<float>(w));
+        p.lengths.push_back(static_cast<float>(std::max(0.0, dist)));
         p.idelays.push_back(idelay);
       }
       p.indptr[lr_tgt + 1] = static_cast<int32_t>(p.indices.size());

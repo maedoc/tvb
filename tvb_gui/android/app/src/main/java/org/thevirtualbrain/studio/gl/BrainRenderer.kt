@@ -319,6 +319,16 @@ class BrainRenderer(
             triIndexCount = p.triIndices.size
             uploadedTriFloatCount = p.triVertices.size
         } else {
+            if (triVbo != 0) {
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, triVbo)
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, 0, null, GLES30.GL_DYNAMIC_DRAW)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+            }
+            if (triIbo != 0) {
+                GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, triIbo)
+                GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0, null, GLES30.GL_STATIC_DRAW)
+                GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
+            }
             triIndexCount = 0
             uploadedTriFloatCount = 0
         }
@@ -330,6 +340,11 @@ class BrainRenderer(
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
             lineVertexCount = p.lineVertices.size / 9
         } else {
+            if (lineVbo != 0) {
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, lineVbo)
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, 0, null, GLES30.GL_STATIC_DRAW)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+            }
             lineVertexCount = 0
         }
     }
@@ -393,7 +408,11 @@ class BrainRenderer(
     private fun buildProgram(vsSrc: String, fsSrc: String): Int {
         val vs = compileShader(GLES30.GL_VERTEX_SHADER, vsSrc)
         val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fsSrc)
-        if (vs == 0 || fs == 0) return 0
+        if (vs == 0 || fs == 0) {
+            if (vs != 0) GLES30.glDeleteShader(vs)
+            if (fs != 0) GLES30.glDeleteShader(fs)
+            return 0
+        }
         val prog = GLES30.glCreateProgram()
         GLES30.glAttachShader(prog, vs)
         GLES30.glAttachShader(prog, fs)

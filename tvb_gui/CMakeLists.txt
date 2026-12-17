@@ -133,6 +133,7 @@ FetchContent_MakeAvailable(sqlite3_amalgamation)
 add_library(tvb_sqlite3 STATIC
   "${sqlite3_amalgamation_SOURCE_DIR}/sqlite3.c"
 )
+set_target_properties(tvb_sqlite3 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(tvb_sqlite3 PUBLIC "${sqlite3_amalgamation_SOURCE_DIR}")
 target_compile_definitions(tvb_sqlite3 PRIVATE
   SQLITE_THREADSAFE=1
@@ -155,6 +156,7 @@ FetchContent_MakeAvailable(miniz_src)
 add_library(tvb_miniz STATIC
   "${miniz_src_SOURCE_DIR}/miniz.c"
 )
+set_target_properties(tvb_miniz PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(tvb_miniz PUBLIC "${miniz_src_SOURCE_DIR}")
 if(MSVC)
   target_compile_definitions(tvb_miniz PRIVATE _CRT_SECURE_NO_WARNINGS)

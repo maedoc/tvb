@@ -213,8 +213,15 @@ struct SessionFeedView: View {
                 initialQuery: query,
                 anchorCellId: activeCells.last?.id ?? ""
             ) { item in
-                insertSuggestedItem(item, fromSheet: true)
+                if item.id == "data.import_file" {
+                    insertSuggestedItem(item, fromSheet: true)
+                } else {
+                    activeSheet = nil
+                    insertSuggestedItem(item, fromSheet: false)
+                }
             }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
 
         case .savedSessions:
             SavedSessionsSheet(onRequestRenameCurrent: {
@@ -330,7 +337,6 @@ struct SessionFeedView: View {
             ),
             onSelect: {
                 store.focusedCellId = cell.id
-                store.refreshNextSuggestions(anchorCellId: cell.id)
             },
             onRun: {
                 store.runCell(cellId: cell.id, cascade: true)
@@ -880,7 +886,7 @@ struct SessionFeedView: View {
         } else if item.id == "data.import_file" {
             let cid = store.addCell(toolId: item.id, afterCellId: "", autoRun: false)
             if fromSheet {
-                pendingPresentation = .fileImporter(targetCellId: cid)
+                transitionFromSheet(to: .fileImporter(targetCellId: cid))
             } else {
                 fileImportTargetCellId = cid
                 showFileImporter = true
@@ -2330,14 +2336,24 @@ private struct ToolComposerSheet: View {
 
     @State private var query: String = ""
     @State private var filterKind: Int = 0 // 0=All, 1=Tools, 2=Workflows
+    @State private var allSuggestions: [SuggestedToolItem] = []
+
+    private var cellStateSignature: String {
+        store.sessionSnapshot.cells
+            .map { "\($0.id):\($0.state):\($0.output_types.joined(separator: ","))" }
+            .joined(separator: "|")
+    }
 
     private var results: [SuggestedToolItem] {
-        let all = store.suggestNext(anchorCellId: anchorCellId, query: query)
         switch filterKind {
-        case 1: return all.filter { !$0.is_workflow }
-        case 2: return all.filter { $0.is_workflow }
-        default: return all
+        case 1: return allSuggestions.filter { !$0.is_workflow }
+        case 2: return allSuggestions.filter { $0.is_workflow }
+        default: return allSuggestions
         }
+    }
+
+    private func refreshSuggestions(queryOverride: String? = nil) {
+        allSuggestions = store.suggestNext(anchorCellId: anchorCellId, query: queryOverride ?? query)
     }
 
     var body: some View {
@@ -2359,7 +2375,6 @@ private struct ToolComposerSheet: View {
                         ForEach(results) { item in
                             Button {
                                 onSelect(item)
-                                dismiss()
                             } label: {
                                 VStack(alignment: .leading, spacing: 5) {
                                     HStack(spacing: 6) {
@@ -2429,9 +2444,23 @@ private struct ToolComposerSheet: View {
                 }
             }
             .onAppear {
+                let targetQuery = !initialQuery.isEmpty ? initialQuery : query
                 if !initialQuery.isEmpty {
                     query = initialQuery
                 }
+                refreshSuggestions(queryOverride: targetQuery)
+            }
+            .onChange(of: query) { _, newQuery in
+                refreshSuggestions(queryOverride: newQuery)
+            }
+            .onChange(of: anchorCellId) { _, _ in
+                refreshSuggestions()
+            }
+            .onChange(of: store.sessionSnapshot.cells.count) { _, _ in
+                refreshSuggestions()
+            }
+            .onChange(of: cellStateSignature) { _, _ in
+                refreshSuggestions()
             }
         }
     }

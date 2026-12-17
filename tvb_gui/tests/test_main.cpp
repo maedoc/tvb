@@ -3140,6 +3140,427 @@ TVB_TEST(core_review_tools_and_datatypes_fixes) {
   }
 }
 
+TVB_TEST(manual_workflows_and_fuzzy_composer) {
+  const fs::path tmp = fresh_temp_dir("manual_wf_fuzzy");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+  tvb_gui::app::JobManager jm;
+
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, &jm);
+
+  tvb::workbench::SessionDAG dag;
+  dag.bind(&wb, &dao, proj.id, &jm);
+  dag.new_session("Manual Workflow Verification");
+
+  auto contains_in_top = [](const std::vector<tvb::workbench::SuggestedItem>& items,
+                            const std::string& id, size_t max_k) -> bool {
+    for (size_t i = 0; i < items.size() && i < max_k; ++i) {
+      if (items[i].id == id && items[i].match_score > 0) return true;
+    }
+    return false;
+  };
+
+  // 1. Multi-token, order-independent, trailing-space, and domain-synonym fuzzy search
+  CHECK(contains_in_top(dag.suggest_next("", "sbi 2"), "sbi.train_posterior", 3));
+  CHECK(contains_in_top(dag.suggest_next("", "stage2"), "sbi.train_posterior", 3));
+  CHECK(contains_in_top(dag.suggest_next("", "stage 2 "), "sbi.train_posterior", 3));
+  CHECK(contains_in_top(dag.suggest_next("", "posterior "), "sbi.train_posterior", 5));
+  CHECK(contains_in_top(dag.suggest_next("", "sbi nsf"), "sbi.train_posterior", 3));
+  CHECK(contains_in_top(dag.suggest_next("", "cde train"), "sbi.train_posterior", 3));
+  CHECK(contains_in_top(dag.suggest_next("", "sbi 3"), "sbi.calibrate_posterior", 3));
+  CHECK(contains_in_top(dag.suggest_next("", "stage 3"), "sbi.calibrate_posterior", 3));
+  CHECK(contains_in_top(dag.suggest_next("", "sbi 4"), "sbi.infer_observation", 3));
+  CHECK(contains_in_top(dag.suggest_next("", "stage 4"), "sbi.infer_observation", 3));
+  CHECK(contains_in_top(dag.suggest_next("", "bold monitor"), "mosaic.add_monitor", 3));
+  CHECK(contains_in_top(dag.suggest_next("", "warmstart fit"), "fit.score_sweep", 3));
+  CHECK(contains_in_top(dag.suggest_next("", "fcd analyze"), "analyze.run", 3));
+
+  // 2. Core UI consolidation helpers: default_tool_for_datatype + connectivity_regions_for_cell
+  {
+    auto d_reg = tvb::workbench::SessionDAG::default_tool_for_datatype("DynamicalRegime");
+    CHECK(d_reg.has_value() && d_reg->tool_id == "dyn.phase_plane_2d" &&
+          d_reg->port_name == "dyn_range");
+    auto d_bank = tvb::workbench::SessionDAG::default_tool_for_datatype("SimulationBank");
+    CHECK(d_bank.has_value() && d_bank->tool_id == "sbi.train_posterior" &&
+          d_bank->port_name == "bank_gid");
+    auto d_post = tvb::workbench::SessionDAG::default_tool_for_datatype("AmortizedPosterior");
+    CHECK(d_post.has_value() && d_post->tool_id == "sbi.infer_observation" &&
+          d_post->port_name == "posterior_gid");
+    auto d_conn = tvb::workbench::SessionDAG::default_tool_for_datatype("Connectivity");
+    CHECK(d_conn.has_value() && d_conn->tool_id == "mosaic.add_subnetwork" &&
+          d_conn->port_name == "conn_gid");
+    CHECK(!tvb::workbench::SessionDAG::default_tool_for_datatype("PosteriorCalibrationReport").has_value());
+  }
+
+  auto pump_dag = [&]() {
+    for (int iter = 0; iter < 12; ++iter) {
+      jm.wait();
+      const bool had_more = (dag.running_or_queued_count() > 0u);
+      dag.poll_async_completions();
+      if (!had_more && dag.running_or_queued_count() == 0u) break;
+    }
+    jm.wait();
+    dag.poll_async_completions();
+  };
+
+  // Build 6-region Connectivity ("R0".."R5") and verify L/R hemisphere split & sibling ownership
+  {
+    auto custom_conn = tvb_gui::ConnectivityData::make_synthetic_test(6, 0.25);
+    custom_conn.region_labels = {"R0", "R1", "R2", "R3", "R4", "R5"};
+    const int64_t op = dao.register_operation(proj.id, "SyntheticR0", "4-FINISHED");
+    std::string cerr;
+    CHECK(dao.store_connectivity(proj.id, custom_conn, op, {}, &cerr));
+
+    const std::string c_sub_a = dag.add_cell(
+        "mosaic.add_subnetwork",
+        {{"conn_gid", "gid:" + custom_conn.gid.str()},
+         {"nodes", "0:3"},
+         {"name", "left_half"},
+         {"length_ms", 40.0}},
+        "", true);
+    const std::string c_sub_b = dag.add_cell(
+        "mosaic.add_subnetwork",
+        {{"conn_gid", "gid:" + custom_conn.gid.str()},
+         {"nodes", "3:6"},
+         {"name", "right_half"},
+         {"length_ms", 40.0}},
+        c_sub_a, false);
+    CHECK(!c_sub_a.empty() && !c_sub_b.empty());
+    const auto reg_json = dag.connectivity_regions_for_cell(c_sub_b);
+    CHECK(reg_json.is_array() && reg_json.size() == 6u);
+    if (reg_json.size() == 6u) {
+      CHECK(reg_json[0]["label"] == "R0");
+      CHECK(reg_json[0]["hemi"] == "L");
+      CHECK(reg_json[2]["hemi"] == "L");
+      CHECK(reg_json[3]["hemi"] == "R");
+      CHECK(reg_json[5]["hemi"] == "R");
+      CHECK(reg_json[0]["owner"] == "s0:left_half");
+      CHECK(reg_json[0]["selected"] == false);
+      CHECK(reg_json[3]["selected"] == true);
+    }
+  }
+
+  // Fresh session so the intentionally Pending c_sub_b above is not auto-wired downstream
+  dag.new_session("Manual SBI & Fit Workflows");
+
+  // 3. Manual 4-stage SBI pipeline including queued in-flight Stage 1 -> Stage 2 chaining + simulated obs_ts_gid
+  const std::string c_conn = dag.add_cell("conn.synthetic", {{"n_regions", 4}}, "", true);
+  const std::string c_mos = dag.add_cell(
+      "mosaic.add_subnetwork", {{"nodes", "all"}, {"length_ms", 40.0}}, c_conn, true);
+  const std::string c_ps = dag.add_cell(
+      "param.space", {{"axis0_key", "s0.intra.a"}, {"axis1_key", "none"}}, c_mos, true);
+  CHECK(dag.find_cell(c_ps) && dag.find_cell(c_ps)->state == tvb::workbench::CellState::Clean);
+
+  const std::string c_bank = dag.add_cell(
+      "sbi.sample_bank", {{"n_sims", 16}, {"burn_in_ms", 5.0}}, c_ps, false);
+  CHECK(!c_bank.empty());
+  // Start Stage 1 async, add Stage 2 while Stage 1 is in flight and press Run on Stage 2 -> auto_run_when_ready
+  CHECK(dag.run_cell(c_bank, false, false));
+  const std::string c_train = dag.add_cell(
+      "sbi.train_posterior", {{"estimator", "MDN"}, {"n_epochs", 5}}, c_bank, false);
+  CHECK(!c_train.empty());
+  CHECK(dag.find_cell(c_train)->input_bindings.count("bank_gid") > 0u &&
+        dag.find_cell(c_train)->input_bindings.at("bank_gid") == "cell:" + c_bank);
+  CHECK(dag.run_cell(c_train, false, false));
+  CHECK(dag.find_cell(c_train)->auto_run_when_ready ||
+        dag.find_cell(c_train)->state == tvb::workbench::CellState::Queued ||
+        dag.find_cell(c_train)->state == tvb::workbench::CellState::Running ||
+        dag.find_cell(c_train)->state == tvb::workbench::CellState::Clean);
+  pump_dag();
+  CHECK(dag.find_cell(c_bank)->state == tvb::workbench::CellState::Clean);
+  CHECK(dag.find_cell(c_train)->state == tvb::workbench::CellState::Clean);
+
+  // Post-bank suggestions must prioritize Stage 2 over Stage 3/4
+  const auto post_bank_sugg = dag.suggest_next(c_bank, "");
+  CHECK(!post_bank_sugg.empty() && post_bank_sugg[0].id == "sbi.train_posterior");
+
+  // Stage 3: calibrate
+  const std::string c_cal = dag.add_cell(
+      "sbi.calibrate_posterior", {{"n_cal", 8}}, c_train, false);
+  CHECK(dag.run_cell(c_cal, false, false));
+  pump_dag();
+  CHECK(dag.find_cell(c_cal)->state == tvb::workbench::CellState::Clean);
+  const auto post_cal_sugg = dag.suggest_next(c_cal, "");
+  CHECK(!post_cal_sugg.empty() && post_cal_sugg[0].id == "sbi.infer_observation");
+
+  // Stage 4a: infer on held-out SimulationBank row
+  const std::string c_inf_row = dag.add_cell(
+      "sbi.infer_observation", {{"obs_row", 1}, {"n_samples", 64}}, c_cal, false);
+  CHECK(dag.run_cell(c_inf_row, false, false));
+  pump_dag();
+  CHECK(dag.find_cell(c_inf_row)->state == tvb::workbench::CellState::Clean);
+  CHECK(!dag.find_cell(c_inf_row)->scenes.empty());
+
+  // Stage 4b: run sim.run_mosaic and infer directly from simulated TimeSeries via auto-wired obs_ts_gid
+  const std::string c_sim = dag.add_cell("sim.run_mosaic", {{"length_ms", 40.0}}, c_mos, false);
+  CHECK(dag.run_cell(c_sim, false, false));
+  pump_dag();
+  CHECK(dag.find_cell(c_sim)->state == tvb::workbench::CellState::Clean);
+  const std::string c_inf_ts = dag.add_cell(
+      "sbi.infer_observation", {{"n_samples", 64}}, c_sim, false);
+  CHECK(dag.find_cell(c_inf_ts)->input_bindings.count("obs_ts_gid") > 0u &&
+        dag.find_cell(c_inf_ts)->input_bindings.at("obs_ts_gid") == "cell:" + c_sim);
+  CHECK(dag.run_cell(c_inf_ts, false, false));
+  pump_dag();
+  CHECK(dag.find_cell(c_inf_ts)->state == tvb::workbench::CellState::Clean);
+
+  // 4. Manual fit.score_sweep -> fit.run_adjoint warm-start + non-'I' model auto-param
+  {
+    const std::string c_sw = dag.add_cell(
+        "fit.score_sweep", {{"n_grid", 4}, {"param_path", "coupling_scale"}}, c_sim, false);
+    CHECK(dag.run_cell(c_sw, false, false));
+    pump_dag();
+    const auto* sw_cell = dag.find_cell(c_sw);
+    CHECK(sw_cell != nullptr && sw_cell->state == tvb::workbench::CellState::Clean);
+    if (sw_cell) {
+      CHECK(std::find(sw_cell->output_types.begin(), sw_cell->output_types.end(), "FitWarmStart") !=
+            sw_cell->output_types.end());
+      CHECK(sw_cell->payload.contains("fit_warm_start"));
+    }
+    const std::string c_fit = dag.add_cell(
+        "fit.run_adjoint", {{"n_iters", 5}, {"save_fitted_mosaic", false}}, c_sw, false);
+    CHECK(dag.find_cell(c_fit)->input_bindings.count("warm_start") > 0u &&
+          dag.find_cell(c_fit)->input_bindings.at("warm_start") == "cell:" + c_sw);
+    CHECK(dag.run_cell(c_fit, false, false));
+    pump_dag();
+    CHECK(dag.find_cell(c_fit)->state == tvb::workbench::CellState::Clean);
+
+    auto r_hopf = wb.invoke_tool("fit.score_sweep",
+                                 {{"model", "SupHopf"}, {"n_grid", 4}});
+    CHECK(r_hopf.ok);
+  }
+
+  // 5. Multimodal BalloonWindkessel BOLD + EEG monitors produce a 2D scene per output monitor
+  {
+    const std::string c_eeg = dag.add_cell(
+        "mosaic.add_monitor", {{"kind", "EEG"}, {"period", 5.0}}, c_mos, true);
+    const std::string c_bold = dag.add_cell(
+        "mosaic.add_monitor", {{"kind", "BalloonWindkessel"}, {"period", 5.0}}, c_eeg, true);
+    const std::string c_multi_sim = dag.add_cell(
+        "sim.run_mosaic", {{"length_ms", 40.0}}, c_bold, false);
+    CHECK(dag.run_cell(c_multi_sim, false, false));
+    pump_dag();
+    const auto* ms = dag.find_cell(c_multi_sim);
+    CHECK(ms != nullptr && ms->state == tvb::workbench::CellState::Clean);
+    if (ms) {
+      CHECK(ms->output_gids.size() >= 2u);
+      CHECK(ms->scenes.size() >= 2u);
+    }
+  }
+
+  // 6. Counterfactual lesion branch -> compare.diff & Cohort pipeline -> sbi.batch_cohort_infer
+  {
+    const std::string c_fc_base = dag.add_cell("analyze.run", {{"kind", "fc"}}, c_sim, true);
+    const auto* fc_base_cell = dag.find_cell(c_fc_base);
+    CHECK(fc_base_cell != nullptr && fc_base_cell->state == tvb::workbench::CellState::Clean);
+    const std::string fc_base_gid =
+        (fc_base_cell && !fc_base_cell->output_gids.empty()) ? fc_base_cell->output_gids[0] : std::string();
+
+    const std::string br_lesion = dag.fork_branch(c_conn, "LesionBranch");
+    CHECK(!br_lesion.empty());
+    const std::string c_les = dag.add_cell(
+        "data.lesion_connectivity", {{"lesion_node", 0}}, c_conn, true);
+    const std::string c_lmos = dag.add_cell(
+        "mosaic.add_subnetwork", {{"nodes", "all"}, {"length_ms", 40.0}}, c_les, true);
+    const std::string c_lsim = dag.add_cell("sim.run_mosaic", {{"length_ms", 40.0}}, c_lmos, false);
+    CHECK(dag.run_cell(c_lsim, false, false));
+    pump_dag();
+    const std::string c_fc_les = dag.add_cell("analyze.run", {{"kind", "fc"}}, c_lsim, true);
+    const auto* fc_les_cell = dag.find_cell(c_fc_les);
+    CHECK(fc_les_cell != nullptr && fc_les_cell->state == tvb::workbench::CellState::Clean);
+    const std::string fc_les_gid =
+        (fc_les_cell && !fc_les_cell->output_gids.empty()) ? fc_les_cell->output_gids[0] : std::string();
+    if (!fc_base_gid.empty() && !fc_les_gid.empty()) {
+      const std::string c_diff = dag.add_cell(
+          "compare.diff",
+          {{"analysis_a_gid", "gid:" + fc_base_gid},
+           {"analysis_b_gid", "gid:" + fc_les_gid}},
+          c_fc_les, true);
+      CHECK(dag.find_cell(c_diff)->state == tvb::workbench::CellState::Clean);
+    }
+
+    const std::string c_coh = dag.add_cell(
+        "data.generate_cohort", {{"n_subjects", 2}, {"length_ms", 30.0}}, "", false);
+    CHECK(dag.run_cell(c_coh, false, false));
+    pump_dag();
+    const std::string c_bcoh = dag.add_cell("analyze.batch_cohort", {{"kind", "fc"}}, c_coh, false);
+    CHECK(dag.run_cell(c_bcoh, false, false));
+    pump_dag();
+    const auto* train_cell = dag.find_cell(c_train);
+    const std::string train_post_gid =
+        (train_cell && !train_cell->output_gids.empty()) ? train_cell->output_gids[0] : std::string();
+    CHECK(!train_post_gid.empty());
+    if (!train_post_gid.empty()) {
+      const std::string c_scoh = dag.add_cell(
+          "sbi.batch_cohort_infer",
+          {{"posterior_gid", "gid:" + train_post_gid}, {"n_samples", 50}},
+          c_bcoh, false);
+      CHECK(dag.run_cell(c_scoh, false, false));
+      pump_dag();
+      CHECK(dag.find_cell(c_bcoh)->state == tvb::workbench::CellState::Clean);
+      CHECK(dag.find_cell(c_scoh)->state == tvb::workbench::CellState::Clean);
+    }
+  }
+}
+
+TVB_TEST(code_review_workflow_regressions) {
+  const fs::path tmp = fresh_temp_dir("review_wf_reg");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+  tvb_gui::app::JobManager jm;
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, &jm);
+
+  tvb::workbench::SessionDAG dag;
+  dag.bind(&wb, &dao, proj.id, &jm);
+  dag.new_session("Review Regression Suite");
+
+  auto pump_dag = [&]() {
+    for (int iter = 0; iter < 12; ++iter) {
+      jm.wait();
+      const bool had_more = (dag.running_or_queued_count() > 0u);
+      dag.poll_async_completions();
+      if (!had_more && dag.running_or_queued_count() == 0u) break;
+    }
+    jm.wait();
+    dag.poll_async_completions();
+  };
+
+  // 1. FitWarmStart model inheritance (MontbrioPazoRoxin) + Stale FitWarmStart output recognition
+  {
+    const std::string c_sw = dag.add_cell(
+        "fit.score_sweep", {{"model", "MontbrioPazoRoxin"}, {"n_grid", 4}}, "", false);
+    CHECK(dag.run_cell(c_sw, false, false));
+    pump_dag();
+    const auto* sw_cell = dag.find_cell(c_sw);
+    CHECK(sw_cell != nullptr && sw_cell->state == tvb::workbench::CellState::Clean);
+    CHECK(sw_cell && sw_cell->payload.contains("fit_warm_start"));
+    CHECK(sw_cell && sw_cell->payload["fit_warm_start"].value("model", std::string()) == "MontbrioPazoRoxin");
+
+    const std::string c_fit = dag.add_cell(
+        "fit.run_adjoint", {{"n_iters", 5}, {"save_fitted_mosaic", false}}, c_sw, false);
+    CHECK(dag.find_cell(c_fit)->input_bindings.count("warm_start") > 0u);
+    CHECK(dag.run_cell(c_fit, false, false));
+    pump_dag();
+    const auto* fit_cell = dag.find_cell(c_fit);
+    if (fit_cell && !fit_cell->error.empty()) {
+      std::cerr << "  MPR FitWarmStart err: " << fit_cell->error << "\n";
+    }
+    CHECK(fit_cell != nullptr && fit_cell->state == tvb::workbench::CellState::Clean);
+
+    // Marking c_sw Stale must still keep FitWarmStart recognized as available output for compatibility/run
+    dag.find_cell_mut(c_sw)->state = tvb::workbench::CellState::Stale;
+    const auto compat = dag.compatible_sources_for_port(c_fit, "warm_start");
+    CHECK(std::find(compat.begin(), compat.end(), "cell:" + c_sw) != compat.end());
+  }
+
+  // 2. fit.run_adjoint(param_path="cv", save_fitted_mosaic=true) persists conduction_speed
+  {
+    const std::string c_c = dag.add_cell("conn.synthetic", {{"n_regions", 4}, {"speed", 4.0}}, "", true);
+    const std::string c_m = dag.add_cell(
+        "mosaic.add_subnetwork", {{"nodes", "all"}, {"length_ms", 20.0}}, c_c, true);
+    const std::string c_m2 = dag.add_cell(
+        "mosaic.add_monitor", {{"kind", "TemporalAverage"}, {"period", 2.0}}, c_m, true);
+    const std::string c_fit_cv = dag.add_cell(
+        "fit.run_adjoint",
+        {{"param_path", "cv"}, {"n_iters", 5}, {"save_fitted_mosaic", true}},
+        c_m2, false);
+    CHECK(dag.run_cell(c_fit_cv, false, false));
+    pump_dag();
+    const auto* fc = dag.find_cell(c_fit_cv);
+    if (fc && !fc->error.empty()) std::cerr << "  fit cv err: " << fc->error << "\n";
+    CHECK(fc != nullptr && fc->state == tvb::workbench::CellState::Clean);
+    if (fc && !fc->output_gids.empty()) {
+      auto saved = dao.load_mosaic(fc->output_gids[0]);
+      CHECK(saved.has_value());
+      if (saved && fc->payload.contains("best_thetas") && !fc->payload["best_thetas"].empty()) {
+        const double best_cv = fc->payload["best_thetas"][0].get<double>();
+        CHECK_NEAR(saved->conduction_speed, best_cv, 1e-4);
+      }
+    }
+  }
+
+  // 3. connectivity_regions_for_cell ignores ConnectivityMeasure + supports Pending keyword selectors
+  {
+    dag.new_session("Conn Fallback & Pending Keywords");
+    const std::string c_c6 = dag.add_cell("conn.synthetic", {{"n_regions", 6}}, "", true);
+    const std::string c_m6 = dag.add_cell(
+        "mosaic.add_subnetwork", {{"nodes", "all"}, {"length_ms", 30.0}}, c_c6, true);
+    const std::string c_s6 = dag.add_cell("sim.run_mosaic", {{"length_ms", 30.0}}, c_m6, false);
+    CHECK(dag.run_cell(c_s6, false, false));
+    pump_dag();
+    const std::string c_a6 = dag.add_cell("analyze.run", {{"kind", "fc"}}, c_s6, true);
+    CHECK(dag.find_cell(c_a6)->state == tvb::workbench::CellState::Clean);
+
+    // After 1 MatrixAnalysis, analyze.run ranks ahead of compare.diff
+    const auto after_one_mat = dag.suggest_next(c_a6, "");
+    int idx_analyze = -1, idx_diff = -1;
+    for (int i = 0; i < static_cast<int>(after_one_mat.size()); ++i) {
+      if (after_one_mat[static_cast<size_t>(i)].id == "analyze.run" && idx_analyze < 0) idx_analyze = i;
+      if (after_one_mat[static_cast<size_t>(i)].id == "compare.diff" && idx_diff < 0) idx_diff = i;
+    }
+    CHECK(idx_analyze >= 0 && (idx_diff < 0 || idx_analyze < idx_diff));
+
+    // Pending mosaic.add_subnetwork with no direct conn_gid binding + "left" keyword still resolves Connectivity!
+    const std::string c_pending_left = dag.add_cell(
+        "mosaic.add_subnetwork", {{"nodes", "left"}}, c_a6, false);
+    const auto regs = dag.connectivity_regions_for_cell(c_pending_left);
+    CHECK(regs.is_array() && regs.size() == 6u);
+    if (regs.size() == 6u) {
+      CHECK(regs[0]["selected"] == true);
+      CHECK(regs[2]["selected"] == true);
+      CHECK(regs[3]["selected"] == false);
+    }
+  }
+
+  // 4. Incompatible ProjectionMatrix in DAO does not break EEG sim.run_mosaic (uses identity fallback)
+  {
+    dag.new_session("EEG MismatchedProj Test");
+    const std::string c_ec = dag.add_cell("conn.synthetic", {{"n_regions", 6}}, "", true);
+    const std::string c_em = dag.add_cell(
+        "mosaic.add_subnetwork", {{"nodes", "all"}, {"length_ms", 30.0}}, c_ec, true);
+
+    tvb_gui::ProjectionMatrixData bad_proj;
+    bad_proj.title = "MismatchedProj";
+    bad_proj.n_sensors = 10;
+    bad_proj.n_sources = 100;
+    bad_proj.projection_data.assign(1000, 0.1);
+    const int64_t op = dao.register_operation(proj.id, "BadProj", "4-FINISHED");
+    std::string perr;
+    CHECK(dao.store_projection(proj.id, bad_proj, op, {}, &perr));
+
+    const std::string c_eeg_mos = dag.add_cell(
+        "mosaic.add_monitor",
+        {{"mosaic_gid", "cell:" + c_em}, {"kind", "EEG"}, {"period", 5.0}},
+        c_em, true);
+    const std::string c_eeg_sim = dag.add_cell("sim.run_mosaic", {{"length_ms", 30.0}}, c_eeg_mos, false);
+    CHECK(dag.run_cell(c_eeg_sim, false, false));
+    pump_dag();
+    CHECK(dag.find_cell(c_eeg_sim)->state == tvb::workbench::CellState::Clean);
+  }
+
+  // 5. Punctuation-only suggest_next query + Multi-upstream partial-Pending fail-fast
+  {
+    const auto punct = dag.suggest_next("", "---");
+    CHECK(punct.empty());
+
+    const std::string c_up1 = dag.add_cell("analyze.batch_cohort", {{"kind", "fc"}}, "", false);
+    const std::string c_up2 = dag.add_cell("analyze.batch_cohort", {{"kind", "psd"}}, "", false);
+    CHECK(dag.run_cell(c_up1, false, false));  // in-flight Queued/Running
+    // c_up2 remains Pending with NO outputs!
+    const std::string c_diff_mix = dag.add_cell(
+        "compare.diff",
+        {{"analysis_a_gid", "cell:" + c_up1}, {"analysis_b_gid", "cell:" + c_up2}},
+        c_up2, false);
+    CHECK(!dag.run_cell(c_diff_mix, false, false));
+    CHECK(!dag.find_cell(c_diff_mix)->auto_run_when_ready);
+    pump_dag();
+  }
+}
+
 }  // namespace
 
 int main() {

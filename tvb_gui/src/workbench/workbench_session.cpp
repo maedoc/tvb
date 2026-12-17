@@ -501,6 +501,7 @@ WorkflowResult WorkbenchSession::run_workflow(const std::string& workflow_id,
       pass_if_empty("mosaic_gid", "mosaic_gid");
       pass_if_empty("target_ts_gid", "ts_gid");
       pass_obj_if_unset("param_space", "parameter_space");
+      pass_obj_if_unset("warm_start", "fit_warm_start");
       if (carry.contains("best_value") && carry.contains("param_path") &&
           p.contains("fit_params") && p["fit_params"].is_array()) {
         const std::string bpath = carry["param_path"].get<std::string>();

@@ -83,7 +83,7 @@ struct AvailParamsCacheEntry {
 struct SuggestCache {
   std::string session_id;
   std::string branch_id;
-  std::string focused_cell_id;
+  std::string anchor_cell_id;
   size_t cells_count = 0;
   size_t records_count = 0;
   std::string state_sig;
@@ -96,6 +96,7 @@ struct SessionUiLocalState {
   char composer_buf[256]{};
   int composer_sel = 0;
   bool composer_popup_open = false;
+  bool composer_scroll_to_sel = false;
 
   bool show_export_modal = false;
   char export_path_buf[4096]{};
@@ -191,6 +192,7 @@ void reset_session_ui_state(SessionUiLocalState& st) {
   st.composer_buf[0] = '\0';
   st.composer_sel = 0;
   st.composer_popup_open = false;
+  st.composer_scroll_to_sel = false;
 
   st.inline_text_bufs.clear();
   st.slider_drag_preview.clear();
@@ -263,23 +265,38 @@ bool is_disk_writing_tool(const std::string& tool_id) {
 }
 
 const std::vector<wb::SuggestedItem>& get_cached_suggestions(
-    const app::AppContext& ctx, SuggestCache& cache, const std::string& query) {
+    const app::AppContext& ctx,
+    SuggestCache& cache,
+    const std::string& anchor_cell_id,
+    const std::string& query) {
   const auto cells = ctx.session.active_branch_cells();
   const size_t n_cells = cells.size();
   std::string state_sig;
-  if (const auto* fc = ctx.session.find_cell(ctx.focused_cell_id)) {
-    state_sig = std::to_string(static_cast<int>(fc->state)) + ":" +
-                std::to_string(fc->output_gids.size());
+  if (!anchor_cell_id.empty()) {
+    if (const auto* ac = ctx.session.find_cell(anchor_cell_id)) {
+      state_sig = std::to_string(static_cast<int>(ac->state)) + ":" +
+                  std::to_string(ac->output_gids.size());
+    }
   }
-  if (!cells.empty()) {
-    state_sig += "|" + cells.back()->id + ":" +
-                 std::to_string(static_cast<int>(cells.back()->state)) + ":" +
-                 std::to_string(cells.back()->output_gids.size());
+  for (const auto* c : cells) {
+    if (!c) continue;
+    state_sig += "|" + c->id + ":" +
+                 std::to_string(static_cast<int>(c->state)) + ":" +
+                 std::to_string(c->has_run_once ? 1 : 0) + ":" +
+                 std::to_string(c->output_gids.size()) + ":" +
+                 std::to_string(c->output_types.size());
+    if (c->payload.is_object() && c->payload.contains("mosaic_summary") &&
+        c->payload["mosaic_summary"].is_object()) {
+      const auto& ms = c->payload["mosaic_summary"];
+      state_sig += ":" + std::to_string(ms.value("unassigned_nodes", int64_t(0))) + ":" +
+                   std::to_string(ms.value("n_subnets", size_t(0))) + ":" +
+                   std::to_string(ms.value("n_projections", size_t(0)));
+    }
   }
   if (cache.valid &&
       cache.session_id == ctx.session.session_id() &&
       cache.branch_id == ctx.session.active_branch_id() &&
-      cache.focused_cell_id == ctx.focused_cell_id &&
+      cache.anchor_cell_id == anchor_cell_id &&
       cache.cells_count == n_cells &&
       cache.records_count == ctx.project_records.size() &&
       cache.state_sig == state_sig &&
@@ -288,12 +305,12 @@ const std::vector<wb::SuggestedItem>& get_cached_suggestions(
   }
   cache.session_id = ctx.session.session_id();
   cache.branch_id = ctx.session.active_branch_id();
-  cache.focused_cell_id = ctx.focused_cell_id;
+  cache.anchor_cell_id = anchor_cell_id;
   cache.cells_count = n_cells;
   cache.records_count = ctx.project_records.size();
   cache.state_sig = state_sig;
   cache.query = query;
-  cache.items = ctx.session.suggest_next(ctx.focused_cell_id, query);
+  cache.items = ctx.session.suggest_next(anchor_cell_id, query);
   cache.valid = true;
   return cache.items;
 }
@@ -803,276 +820,32 @@ std::string resolve_display_node_summary(const wb::SessionCell& cell) {
   return "pick...";
 }
 
-int infer_hemisphere_from_label(const std::string& raw_label) {
-  if (raw_label.empty()) return -1;
-  std::string low;
-  low.reserve(raw_label.size());
-  for (unsigned char c : raw_label) low.push_back(static_cast<char>(std::tolower(c)));
-
-  // Explicit hemisphere markers (FreeSurfer, Schaefer, Glasser, AAL, HCP)
-  auto starts_with = [&](const char* pfx) { return low.rfind(pfx, 0) == 0; };
-  auto ends_with = [&](const char* sfx) {
-    const size_t n = std::strlen(sfx);
-    return low.size() >= n && low.compare(low.size() - n, n, sfx) == 0;
-  };
-
-  if (low.find("ctx-lh") != std::string::npos || low.find("_lh_") != std::string::npos ||
-      low.find("-lh-") != std::string::npos || low.find("left") != std::string::npos ||
-      starts_with("lh_") || starts_with("lh-") || starts_with("lh.") || low == "lh" ||
-      starts_with("l_") || starts_with("l-") || starts_with("l.") ||
-      ends_with("_l") || ends_with("-l") || ends_with(".l") ||
-      ends_with("_lh") || ends_with("-lh")) {
-    return 0;
-  }
-  if (low.find("ctx-rh") != std::string::npos || low.find("_rh_") != std::string::npos ||
-      low.find("-rh-") != std::string::npos || low.find("right") != std::string::npos ||
-      starts_with("rh_") || starts_with("rh-") || starts_with("rh.") || low == "rh" ||
-      starts_with("r_") || starts_with("r-") || starts_with("r.") ||
-      ends_with("_r") || ends_with("-r") || ends_with(".r") ||
-      ends_with("_rh") || ends_with("-rh")) {
-    return 1;
-  }
-  // TVB 76-region style ("lPFC", "rPFC", "lA1", "rV1"): lowercase 'l'/'r' + uppercase letter
-  if (raw_label.size() >= 2 &&
-      std::isupper(static_cast<unsigned char>(raw_label[1]))) {
-    if (raw_label[0] == 'l') return 0;
-    if (raw_label[0] == 'r') return 1;
-  }
-  return -1;
-}
-
-std::set<int32_t> parse_node_expr_preview(
-    const std::string& expr_raw,
-    const std::vector<NodePickerRegion>& regions) {
-  std::set<int32_t> picked;
-  const int N = static_cast<int>(regions.size());
-  if (expr_raw.empty() || N <= 0) return picked;
-
-  auto trim_s = [](std::string s) {
-    size_t a = 0;
-    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
-    size_t b = s.size();
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
-    return s.substr(a, b - a);
-  };
-  auto lower_s = [](std::string s) {
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-  };
-  auto parse_int = [](const std::string& s, int& out_v) -> bool {
-    if (s.empty()) return false;
-    char* endp = nullptr;
-    long v = std::strtol(s.c_str(), &endp, 10);
-    if (endp == s.c_str() || *endp != '\0') return false;
-    out_v = static_cast<int>(v);
-    return true;
-  };
-
-  auto process_tok = [&](const std::string& raw_tok) {
-    const std::string tok = trim_s(raw_tok);
-    if (tok.empty()) return;
-    const std::string low = lower_s(tok);
-    if (low == "all" || low == "*") {
-      for (int i = 0; i < N; ++i) picked.insert(i);
-      return;
-    }
-    if (low == "unassigned" || low == "remaining" || low == "free" || low == "rest") {
-      for (const auto& r : regions) {
-        if (r.owner.empty()) picked.insert(r.idx);
-      }
-      return;
-    }
-    if (low == "left" || low == "lh" || low == "hemi:left") {
-      for (const auto& r : regions) {
-        if (r.hemi == 0) picked.insert(r.idx);
-      }
-      return;
-    }
-    if (low == "right" || low == "rh" || low == "hemi:right") {
-      for (const auto& r : regions) {
-        if (r.hemi == 1) picked.insert(r.idx);
-      }
-      return;
-    }
-    if (low == "cortical" || low == "cortex" || low == "cort") {
-      for (const auto& r : regions) {
-        if (r.cortical != 0) picked.insert(r.idx);
-      }
-      return;
-    }
-    if (low == "subcortical" || low == "subcort") {
-      for (const auto& r : regions) {
-        if (r.cortical == 0) picked.insert(r.idx);
-      }
-      return;
-    }
-    if (low.rfind("label:", 0) == 0 || low.rfind("name:", 0) == 0) {
-      const size_t col = tok.find(':');
-      const std::string q = lower_s(trim_s(tok.substr(col + 1)));
-      if (q.empty()) return;
-      for (const auto& r : regions) {
-        if (lower_s(r.label).find(q) != std::string::npos) picked.insert(r.idx);
-      }
-      return;
-    }
-    const size_t colon = tok.find(':');
-    if (colon != std::string::npos) {
-      const std::string a_s = trim_s(tok.substr(0, colon));
-      const std::string b_s = trim_s(tok.substr(colon + 1));
-      int a = 0;
-      int b = N;
-      if (!a_s.empty() && !parse_int(a_s, a)) return;
-      if (!b_s.empty() && !parse_int(b_s, b)) return;
-      if (a < 0) a += N;
-      if (b < 0) b += N;
-      a = std::clamp(a, 0, N);
-      b = std::clamp(b, 0, N);
-      for (int i = a; i < b; ++i) picked.insert(i);
-      return;
-    }
-    const size_t dash = tok.find('-');
-    if (dash != std::string::npos && dash > 0) {
-      int a = 0, b = 0;
-      if (parse_int(trim_s(tok.substr(0, dash)), a) &&
-          parse_int(trim_s(tok.substr(dash + 1)), b)) {
-        a = std::clamp(a, 0, N - 1);
-        b = std::clamp(b, 0, N - 1);
-        for (int i = a; i <= b; ++i) picked.insert(i);
-        return;
-      }
-    }
-    int idx = -1;
-    if (parse_int(tok, idx) && idx >= 0 && idx < N) {
-      picked.insert(idx);
-    }
-  };
-
-  size_t start = 0;
-  for (size_t i = 0; i <= expr_raw.size(); ++i) {
-    if (i == expr_raw.size() || expr_raw[i] == ',' || expr_raw[i] == ';') {
-      process_tok(expr_raw.substr(start, i - start));
-      start = i + 1;
-    }
-  }
-  return picked;
-}
-
 void open_node_picker(app::AppContext& ctx, const std::string& cell_id) {
   const auto* cell = ctx.session.find_cell(cell_id);
   if (!cell || !ctx.dao) return;
 
-  auto resolve_binding_gid = [&](const std::string& port, const std::string& filter) -> std::string {
-    auto it = cell->input_bindings.find(port);
-    if (it == cell->input_bindings.end() || it->second.empty()) return {};
-    const std::string& tgt = it->second;
-    if (tgt.rfind("gid:", 0) == 0) return tgt.substr(4);
-    if (tgt.rfind("cell:", 0) == 0) {
-      if (const auto* src = ctx.session.find_cell(tgt.substr(5))) {
-        for (size_t i = 0; i < src->output_gids.size(); ++i) {
-          const std::string ty = (i < src->output_types.size()) ? src->output_types[i] : "";
-          if (wb::datatype_matches_filter(ty, filter)) return src->output_gids[i];
-        }
-        if (!src->output_gids.empty()) return src->output_gids.front();
-      }
-    }
-    return {};
-  };
-
-  std::string conn_gid = resolve_binding_gid("conn_gid", "Connectivity");
-  const std::string base_mos_gid = resolve_binding_gid("mosaic_gid", "MosaicNetwork");
-
-  std::optional<MosaicConfigData> base_mos;
-  if (!base_mos_gid.empty()) base_mos = ctx.dao->load_mosaic(base_mos_gid);
-  if (conn_gid.empty() && base_mos && !base_mos->connectivity_gid.is_null()) {
-    conn_gid = base_mos->connectivity_gid.str();
-  }
-  if (conn_gid.empty()) {
-    for (auto it = ctx.project_records.rbegin(); it != ctx.project_records.rend(); ++it) {
-      if (wb::datatype_matches_filter(it->type, "Connectivity")) {
-        conn_gid = it->gid;
-        break;
-      }
-    }
-  }
-  auto conn_opt = conn_gid.empty() ? std::nullopt : ctx.dao->load_connectivity(conn_gid);
-  if (!conn_opt || conn_opt->number_of_regions <= 0) {
+  const nlohmann::json regions_json = ctx.session.connectivity_regions_for_cell(cell_id);
+  if (!regions_json.is_array() || regions_json.empty()) {
     ctx.toast("No Connectivity bound yet — load TVB 76, import a file, or add conn.synthetic first");
     return;
   }
 
-  std::optional<MosaicConfigData> own_mos;
-  if (!cell->output_gids.empty()) own_mos = ctx.dao->load_mosaic(cell->output_gids.front());
-
-  const std::string req_name =
-      cell->params.is_object() ? cell->params.value("name", std::string()) : "";
-  std::string own_subnet_name = req_name;
-  std::set<int32_t> cur_selected;
-  if (own_mos && !own_mos->subnets.empty()) {
-    const SubnetworkConfig* found = nullptr;
-    if (!req_name.empty()) {
-      for (const auto& sn : own_mos->subnets) {
-        if (sn.name == req_name) {
-          found = &sn;
-          break;
-        }
-      }
-    }
-    if (!found) found = &own_mos->subnets.back();
-    own_subnet_name = found->name;
-    for (int32_t ni : found->node_indices) cur_selected.insert(ni);
-  }
-
-  std::unordered_map<int32_t, std::string> owners;
-  const MosaicConfigData* owner_mos =
-      base_mos ? &(*base_mos) : (own_mos ? &(*own_mos) : nullptr);
-  if (owner_mos) {
-    for (size_t si = 0; si < owner_mos->subnets.size(); ++si) {
-      const auto& sn = owner_mos->subnets[si];
-      if (!own_subnet_name.empty() && sn.name == own_subnet_name) continue;
-      const std::string tag = "s" + std::to_string(si) + ":" + sn.name;
-      for (int32_t ni : sn.node_indices) owners[ni] = tag;
-    }
-  }
-
   auto& st = ui_state();
-  const int N = static_cast<int>(conn_opt->number_of_regions);
   st.node_picker_regions.clear();
-  st.node_picker_regions.reserve(static_cast<size_t>(N));
-  for (int i = 0; i < N; ++i) {
+  st.node_picker_regions.reserve(regions_json.size());
+  for (const auto& item : regions_json) {
+    if (!item.is_object()) continue;
     NodePickerRegion r;
-    r.idx = i;
-    const std::string real_label =
-        (static_cast<size_t>(i) < conn_opt->region_labels.size())
-            ? conn_opt->region_labels[static_cast<size_t>(i)]
-            : std::string();
-    r.label = !real_label.empty() ? real_label : ("R" + std::to_string(i));
-    if (static_cast<size_t>(i) < conn_opt->hemispheres.size()) {
-      r.hemi = conn_opt->hemispheres[static_cast<size_t>(i)] ? 1 : 0;
-    } else {
-      const int inferred = infer_hemisphere_from_label(real_label);
-      r.hemi = (inferred >= 0) ? inferred : ((i < N / 2) ? 0 : 1);
-    }
-    r.cortical = (static_cast<size_t>(i) < conn_opt->cortical.size())
-                     ? (conn_opt->cortical[static_cast<size_t>(i)] != 0 ? 1 : 0)
-                     : 1;
-    if (auto oit = owners.find(i); oit != owners.end()) r.owner = oit->second;
-    r.selected = false;
+    r.idx = item.value("idx", int32_t(0));
+    r.label = item.value("label", std::string());
+    const std::string hemi_s = item.value("hemi", std::string());
+    if (hemi_s == "L") r.hemi = 0;
+    else if (hemi_s == "R") r.hemi = 1;
+    else r.hemi = -1;
+    r.cortical = item.value("cortical", true) ? 1 : 0;
+    r.owner = item.value("owner", std::string());
+    r.selected = item.value("selected", false);
     st.node_picker_regions.push_back(std::move(r));
-  }
-
-  // If cell hasn't produced own_mos yet (Pending) or was edited while Stale,
-  // pre-populate selection from cell->params["nodes"] when non-empty.
-  const std::string nodes_param =
-      (cell->params.is_object() && cell->params.contains("nodes") &&
-       cell->params["nodes"].is_string())
-          ? cell->params["nodes"].get<std::string>()
-          : std::string();
-  if ((!own_mos || cell->state != wb::CellState::Clean) && !nodes_param.empty()) {
-    auto parsed = parse_node_expr_preview(nodes_param, st.node_picker_regions);
-    if (!parsed.empty()) cur_selected = std::move(parsed);
-  }
-  for (auto& r : st.node_picker_regions) {
-    r.selected = (cur_selected.count(r.idx) > 0);
   }
 
   st.show_node_picker = true;
@@ -3561,23 +3334,25 @@ void render_center_stage(app::AppContext& ctx, float width, float height) {
   ImGui::BeginChild("##center_stage", ImVec2(width, height), ImGuiChildFlags_None,
                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
+  const auto cells = ctx.session.active_branch_cells();
+  const std::string tail_anchor = cells.empty() ? std::string() : cells.back()->id;
+
   const std::string query(st.composer_buf);
   const bool show_suggestions = st.composer_popup_open;
   static const std::vector<wb::SuggestedItem> kEmptySuggs;
   const auto& suggs =
       (show_suggestions || !query.empty())
-          ? get_cached_suggestions(ctx, st.suggest_query_cache, query)
+          ? get_cached_suggestions(ctx, st.suggest_query_cache, tail_anchor, query)
           : kEmptySuggs;
-  const int n_sugg_rows = show_suggestions ? std::min<int>(static_cast<int>(suggs.size()), 7) : 0;
+  const int n_vis_rows = show_suggestions ? std::min<int>(static_cast<int>(suggs.size()), 7) : 0;
   const float sugg_box_h = show_suggestions
-                               ? (n_sugg_rows > 0 ? (24.0f * static_cast<float>(n_sugg_rows) + 12.0f) : 34.0f)
+                               ? (n_vis_rows > 0 ? (24.0f * static_cast<float>(n_vis_rows) + 12.0f) : 34.0f)
                                : 0.0f;
   const float composer_base_h = 74.0f;
   const float stream_h = std::max(120.0f, ImGui::GetContentRegionAvail().y - composer_base_h - sugg_box_h - 4.0f);
 
   // Scrollable Cell Stream
   ImGui::BeginChild("##cell_stream", ImVec2(-1.0f, stream_h), ImGuiChildFlags_None);
-  const auto cells = ctx.session.active_branch_cells();
 
   if (cells.empty()) {
     render_two_zone_welcome(ctx);
@@ -3613,10 +3388,12 @@ void render_center_stage(app::AppContext& ctx, float width, float height) {
       sugg_hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows |
                                             ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
       if (suggs.empty()) {
+        st.composer_scroll_to_sel = false;
         ImGui::TextDisabled("No matching tools or workflows.");
       } else {
-        st.composer_sel = std::clamp(st.composer_sel, 0, static_cast<int>(suggs.size()) - 1);
-        for (int i = 0; i < n_sugg_rows; ++i) {
+        const int n_total = static_cast<int>(suggs.size());
+        st.composer_sel = std::clamp(st.composer_sel, 0, n_total - 1);
+        for (int i = 0; i < n_total; ++i) {
           const auto& item = suggs[static_cast<size_t>(i)];
           const bool sel = (i == st.composer_sel);
           const std::string tag = category_stage_badge(item.category, item.is_workflow);
@@ -3626,6 +3403,11 @@ void render_center_stage(app::AppContext& ctx, float width, float height) {
             st.composer_buf[0] = '\0';
             st.composer_popup_open = false;
             st.composer_sel = 0;
+            st.composer_scroll_to_sel = false;
+          }
+          if (sel && st.composer_scroll_to_sel) {
+            ImGui::SetScrollHereY(0.5f);
+            st.composer_scroll_to_sel = false;
           }
           ImGui::SameLine(4.0f);
           ImGui::TextColored(stage_badge_color(item.category, item.is_workflow, pal), "%s", tag.c_str());
@@ -3657,7 +3439,7 @@ void render_center_stage(app::AppContext& ctx, float width, float height) {
   // Row 1: "Next:" clickable typed suggestion chips with stage badges
   {
     ImGui::TextColored(pal.text_dim, "Next:");
-    const auto& quick = get_cached_suggestions(ctx, st.suggest_quick_cache, "");
+    const auto& quick = get_cached_suggestions(ctx, st.suggest_quick_cache, tail_anchor, "");
     const size_t max_chips = std::min<size_t>(quick.size(), 5u);
     const float max_x = ImGui::GetWindowContentRegionMax().x;
     for (size_t i = 0; i < max_chips; ++i) {
@@ -3695,20 +3477,29 @@ void render_center_stage(app::AppContext& ctx, float width, float height) {
         ImGuiInputTextFlags_EnterReturnsTrue);
 
     const bool input_active = ImGui::IsItemActive();
+    const bool input_edited = ImGui::IsItemEdited();
     const bool input_hovered = ImGui::IsItemHovered();
-    if (input_active || ImGui::IsItemEdited()) {
+    if (input_edited) {
+      st.composer_sel = 0;
+      st.composer_scroll_to_sel = true;
+    }
+    if (input_active || input_edited) {
       st.composer_popup_open = true;
     }
-    if (input_active) {
-      if (ImGui::IsKeyPressed(ImGuiKey_DownArrow) && !suggs.empty()) {
-        st.composer_sel = (st.composer_sel + 1) % std::min<int>(static_cast<int>(suggs.size()), 7);
-      } else if (ImGui::IsKeyPressed(ImGuiKey_UpArrow) && !suggs.empty()) {
-        const int cap = std::min<int>(static_cast<int>(suggs.size()), 7);
-        st.composer_sel = (st.composer_sel - 1 + cap) % cap;
-      } else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-        st.composer_buf[0] = '\0';
-        st.composer_popup_open = false;
-        st.composer_sel = 0;
+    if ((input_active || ImGui::IsItemDeactivated() || st.composer_popup_open) &&
+        ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+      st.composer_buf[0] = '\0';
+      st.composer_popup_open = false;
+      st.composer_sel = 0;
+      st.composer_scroll_to_sel = false;
+    } else if (input_active) {
+      const int n = static_cast<int>(suggs.size());
+      if (ImGui::IsKeyPressed(ImGuiKey_DownArrow) && n > 0) {
+        st.composer_sel = (st.composer_sel + 1) % n;
+        st.composer_scroll_to_sel = true;
+      } else if (ImGui::IsKeyPressed(ImGuiKey_UpArrow) && n > 0) {
+        st.composer_sel = (st.composer_sel - 1 + n) % n;
+        st.composer_scroll_to_sel = true;
       }
     }
 
@@ -3721,6 +3512,7 @@ void render_center_stage(app::AppContext& ctx, float width, float height) {
       st.composer_buf[0] = '\0';
       st.composer_popup_open = false;
       st.composer_sel = 0;
+      st.composer_scroll_to_sel = false;
     }
 
     if (st.composer_popup_open && !focus_just_requested && !input_active &&
@@ -4777,30 +4569,9 @@ bool spawn_new_cell_for_record(app::AppContext& ctx, const dao::DataTypeRecord& 
   std::string tool_id;
   std::string port_name;
 
-  if (wb::datatype_matches_filter(rec.type, "DynamicalRegime")) {
-    tool_id = "dyn.phase_plane_2d";
-    port_name = "dyn_range";
-  } else if (wb::datatype_matches_filter(rec.type, "Connectivity")) {
-    tool_id = "mosaic.add_subnetwork";
-    port_name = "conn_gid";
-  } else if (wb::datatype_matches_filter(rec.type, "MosaicNetwork")) {
-    tool_id = "sim.run_mosaic";
-    port_name = "mosaic_gid";
-  } else if (wb::datatype_matches_filter(rec.type, "TimeSeries")) {
-    tool_id = "analyze.run";
-    port_name = "ts_gid";
-  } else if (wb::datatype_matches_filter(rec.type, "Surface")) {
-    tool_id = "viz.brain";
-    port_name = "surface_gid";
-  } else if (wb::datatype_matches_filter(rec.type, "SimulationBank")) {
-    tool_id = "sbi.train_posterior";
-    port_name = "bank_gid";
-  } else if (wb::datatype_matches_filter(rec.type, "AmortizedPosterior")) {
-    tool_id = "sbi.infer_observation";
-    port_name = "posterior_gid";
-  } else if (wb::datatype_matches_filter(rec.type, "MatrixAnalysis")) {
-    tool_id = "compare.diff";
-    port_name = "analysis_a_gid";
+  if (auto spawn = wb::SessionDAG::default_tool_for_datatype(rec.type)) {
+    tool_id = spawn->tool_id;
+    port_name = spawn->port_name;
   } else {
     for (const auto& t : ctx.workbench.list_tools()) {
       for (const auto& p : t.params) {

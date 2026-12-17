@@ -75,7 +75,11 @@ class MainActivity : ComponentActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
-            requestNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            val prefs = getSharedPreferences("tvb_prefs", MODE_PRIVATE)
+            if (!prefs.getBoolean("notif_prompted_once", false)) {
+                prefs.edit().putBoolean("notif_prompted_once", true).apply()
+                requestNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
         setContent {
             TvbStudioTheme {

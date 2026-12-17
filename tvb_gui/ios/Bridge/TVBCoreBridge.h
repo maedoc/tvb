@@ -475,6 +475,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSString *)connectivityRegionsJsonForCell:(NSString *)cellId;
 - (NSString *)modelCatalogParamsJsonForModel:(NSString *)modelName;
 - (NSString *)projectLibraryJson;
+- (nullable NSDictionary<NSString *, NSString *> *)defaultToolForDatatype:(NSString *)typeName;
 - (BOOL)renameDatatypeGid:(NSString *)gid title:(NSString *)newTitle;
 - (BOOL)deleteDatatypeGid:(NSString *)gid;
 - (BOOL)importFileIntoCell:(NSString *)cellId

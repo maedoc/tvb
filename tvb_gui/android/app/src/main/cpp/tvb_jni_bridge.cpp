@@ -11,6 +11,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -22,6 +23,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -44,15 +46,27 @@ namespace {
 
 using json = nlohmann::json;
 
+struct JCharReleaseGuard {
+  JNIEnv* env;
+  jstring jstr;
+  const jchar* chars;
+  ~JCharReleaseGuard() {
+    if (env && jstr && chars) {
+      env->ReleaseStringChars(jstr, chars);
+    }
+  }
+};
+
 // Standard UTF-8 <-> UTF-16 JNI string conversions (avoids ART aborting on 4-byte
 // supplementary Unicode characters when passed to Modified-UTF-8 NewStringUTF, and
 // replaces unpaired UTF-16 surrogates with U+FFFD instead of emitting invalid CESU-8).
 std::string jstring_to_utf8(JNIEnv* env, jstring jstr) {
-  if (!jstr) return {};
+  if (!env || !jstr || env->ExceptionCheck()) return {};
   const jsize len = env->GetStringLength(jstr);
   if (len <= 0) return {};
   const jchar* chars = env->GetStringChars(jstr, nullptr);
   if (!chars) return {};
+  JCharReleaseGuard chars_guard{env, jstr, chars};
 
   std::string out;
   out.reserve(static_cast<size_t>(len));
@@ -85,11 +99,16 @@ std::string jstring_to_utf8(JNIEnv* env, jstring jstr) {
       out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
     }
   }
-  env->ReleaseStringChars(jstr, chars);
   return out;
 }
 
+jstring safe_ascii_jstring(JNIEnv* env, const char* lit) noexcept {
+  if (!env || env->ExceptionCheck()) return nullptr;
+  return env->NewStringUTF(lit);
+}
+
 jstring utf8_to_jstring(JNIEnv* env, const std::string& s) {
+  if (!env || env->ExceptionCheck()) return nullptr;
   if (s.empty()) {
     const jchar empty = 0;
     return env->NewString(&empty, 0);
@@ -362,6 +381,21 @@ std::mutex g_ctx_mtx;
 std::unordered_map<jlong, std::shared_ptr<CoreContext>> g_ctx_table;
 std::atomic<jlong> g_next_handle{1};
 
+// Process-wide teardown tracker keyed by normalized storage_root so a new CoreContext
+// cannot open SQLite/HDF5 on the same storage_root while an old detached teardown runs.
+std::mutex g_teardown_mtx;
+std::condition_variable g_teardown_cv;
+std::unordered_set<std::string> g_tearing_down_roots;
+
+std::string normalize_storage_root(const std::string& raw) {
+  if (raw.empty()) return {};
+  std::string norm = std::filesystem::path(raw).lexically_normal().string();
+  while (norm.size() > 1 && (norm.back() == '/' || norm.back() == '\\')) {
+    norm.pop_back();
+  }
+  return norm;
+}
+
 jlong register_ctx(std::shared_ptr<CoreContext> ctx) {
   const jlong id = g_next_handle.fetch_add(1, std::memory_order_relaxed);
   std::lock_guard<std::mutex> lk(g_ctx_mtx);
@@ -478,8 +512,13 @@ Java_org_thevirtualbrain_studio_bridge_NativeHttpDownloader_nativeReportProgress
 JNI_FN(jlong, nativeInit)(JNIEnv* env, jclass, jstring jstorage_root) {
   TVB_JNI_TRY
   register_android_http_downloader_once();
+  const std::string storage_root = normalize_storage_root(jstring_to_utf8(env, jstorage_root));
+  if (!storage_root.empty()) {
+    std::unique_lock<std::mutex> lk(g_teardown_mtx);
+    g_teardown_cv.wait(lk, [&]() { return g_tearing_down_roots.count(storage_root) == 0; });
+  }
   auto ctx = std::make_shared<CoreContext>();
-  ctx->storage_root = jstring_to_utf8(env, jstorage_root);
+  ctx->storage_root = storage_root;
   ctx->dao = std::make_unique<tvb_gui::dao::ProjectDao>(ctx->storage_root);
   std::string err;
   if (!ctx->dao->open(&err)) {
@@ -505,12 +544,39 @@ JNI_FN(void, nativeDestroy)(JNIEnv*, jclass, jlong handle) {
   TVB_JNI_TRY
   auto ctx = detach_ctx(handle);
   if (!ctx) return;
+  const std::string storage_root = normalize_storage_root(ctx->storage_root);
   if (ctx->jobs) {
     ctx->jobs->cancel_all();
   }
+  if (!storage_root.empty()) {
+    std::lock_guard<std::mutex> lk(g_teardown_mtx);
+    g_tearing_down_roots.insert(storage_root);
+  }
   // Drop final shared_ptr off the calling thread so Main-thread onCleared() never ANRs
   // while waiting for an in-flight worker/HTTP job to cancel and exit.
-  std::thread([c = std::move(ctx)]() mutable { c.reset(); }).detach();
+  try {
+    std::thread([c = std::move(ctx), storage_root]() mutable {
+      struct TeardownExitGuard {
+        std::string root;
+        ~TeardownExitGuard() {
+          if (!root.empty()) {
+            std::lock_guard<std::mutex> lk(g_teardown_mtx);
+            g_tearing_down_roots.erase(root);
+            g_teardown_cv.notify_all();
+          }
+        }
+      } guard{storage_root};
+      c.reset();
+    }).detach();
+  } catch (...) {
+    ctx.reset();
+    if (!storage_root.empty()) {
+      std::lock_guard<std::mutex> lk(g_teardown_mtx);
+      g_tearing_down_roots.erase(storage_root);
+      g_teardown_cv.notify_all();
+    }
+    throw;
+  }
   TVB_JNI_CATCH_VOID
 }
 
@@ -544,7 +610,7 @@ JNI_FN(jstring, nativeWorkbenchToolsJson)(JNIEnv* env, jclass, jlong handle) {
   if (!ctx) return utf8_to_jstring(env, "[]");
   std::lock_guard<std::recursive_mutex> lk(ctx->session_mtx);
   return utf8_to_jstring(env, ctx->workbench ? ctx->workbench->list_tools_json("") : "[]");
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
 JNI_FN(jstring, nativeWorkbenchWorkflowsJson)(JNIEnv* env, jclass, jlong handle) {
@@ -553,7 +619,7 @@ JNI_FN(jstring, nativeWorkbenchWorkflowsJson)(JNIEnv* env, jclass, jlong handle)
   if (!ctx) return utf8_to_jstring(env, "[]");
   std::lock_guard<std::recursive_mutex> lk(ctx->session_mtx);
   return utf8_to_jstring(env, ctx->workbench ? ctx->workbench->list_workflows_json("") : "[]");
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
 JNI_FN(jstring, nativeSessionNew)(JNIEnv* env, jclass, jlong handle, jstring jtitle) {
@@ -566,7 +632,7 @@ JNI_FN(jstring, nativeSessionNew)(JNIEnv* env, jclass, jlong handle, jstring jti
   ctx->clear_all_meshes();
   ctx->session->save_to_dao(nullptr);
   return utf8_to_jstring(env, ctx->snapshot_json_locked());
-  TVB_JNI_CATCH(utf8_to_jstring(env, "{}"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "{}"))
 }
 
 JNI_FN(jstring, nativeSessionLoadLatest)(JNIEnv* env, jclass, jlong handle) {
@@ -580,7 +646,7 @@ JNI_FN(jstring, nativeSessionLoadLatest)(JNIEnv* env, jclass, jlong handle) {
     ctx->session->save_to_dao(nullptr);
   }
   return utf8_to_jstring(env, ctx->snapshot_json_locked());
-  TVB_JNI_CATCH(utf8_to_jstring(env, "{}"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "{}"))
 }
 
 JNI_FN(jstring, nativeSessionLoadById)(JNIEnv* env, jclass, jlong handle, jstring jid) {
@@ -595,7 +661,7 @@ JNI_FN(jstring, nativeSessionLoadById)(JNIEnv* env, jclass, jlong handle, jstrin
     ctx->clear_all_meshes();
   }
   return utf8_to_jstring(env, ctx->snapshot_json_locked());
-  TVB_JNI_CATCH(utf8_to_jstring(env, "{}"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "{}"))
 }
 
 JNI_FN(jstring, nativeSessionListJson)(JNIEnv* env, jclass, jlong handle) {
@@ -614,7 +680,7 @@ JNI_FN(jstring, nativeSessionListJson)(JNIEnv* env, jclass, jlong handle) {
     });
   }
   return utf8_to_jstring(env, json_dump_safe(arr));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
 JNI_FN(jstring, nativeSessionSnapshotJson)(JNIEnv* env, jclass, jlong handle) {
@@ -623,7 +689,7 @@ JNI_FN(jstring, nativeSessionSnapshotJson)(JNIEnv* env, jclass, jlong handle) {
   if (!ctx) return utf8_to_jstring(env, "{}");
   std::lock_guard<std::recursive_mutex> lk(ctx->session_mtx);
   return utf8_to_jstring(env, ctx->snapshot_json_locked());
-  TVB_JNI_CATCH(utf8_to_jstring(env, "{}"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "{}"))
 }
 
 JNI_FN(jstring, nativeSessionAddCell)(
@@ -646,7 +712,7 @@ JNI_FN(jstring, nativeSessionAddCell)(
       jstring_to_utf8(env, jtool_id), overrides, jstring_to_utf8(env, jafter_id),
       jauto_run == JNI_TRUE);
   return utf8_to_jstring(env, cid);
-  TVB_JNI_CATCH(utf8_to_jstring(env, ""))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, ""))
 }
 
 JNI_FN(jstring, nativeSessionAddWorkflow)(
@@ -658,7 +724,7 @@ JNI_FN(jstring, nativeSessionAddWorkflow)(
   const auto ids = ctx->session->add_workflow(
       jstring_to_utf8(env, jwf_id), jstring_to_utf8(env, jafter_id), jauto_run == JNI_TRUE);
   return utf8_to_jstring(env, json_dump_safe(json(ids)));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
 JNI_FN(jboolean, nativeSessionRemoveCell)(JNIEnv* env, jclass, jlong handle, jstring jcell_id) {
@@ -728,7 +794,7 @@ JNI_FN(jstring, nativeSessionCompatibleSourcesJson)(
   const auto srcs = ctx->session->compatible_sources_for_port(
       jstring_to_utf8(env, jcell_id), jstring_to_utf8(env, jport));
   return utf8_to_jstring(env, json_dump_safe(json(srcs)));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
 JNI_FN(jboolean, nativeSessionRunCell)(
@@ -778,7 +844,7 @@ JNI_FN(jstring, nativeSessionForkBranch)(
   std::lock_guard<std::recursive_mutex> lk(ctx->session_mtx);
   return utf8_to_jstring(env, ctx->session->fork_branch(
       jstring_to_utf8(env, jafter_id), jstring_to_utf8(env, jname)));
-  TVB_JNI_CATCH(utf8_to_jstring(env, ""))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, ""))
 }
 
 JNI_FN(jboolean, nativeSessionSwitchBranch)(JNIEnv* env, jclass, jlong handle, jstring jbranch_id) {
@@ -826,7 +892,7 @@ JNI_FN(jstring, nativeSessionSuggestNextJson)(
     });
   }
   return utf8_to_jstring(env, json_dump_safe(arr));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
 JNI_FN(jboolean, nativeSessionSave)(JNIEnv*, jclass, jlong handle) {
@@ -871,113 +937,24 @@ JNI_FN(jstring, nativeConnectivityRegionsJsonForCell)(
     JNIEnv* env, jclass, jlong handle, jstring jcell_id) {
   TVB_JNI_TRY
   auto ctx = acquire_ctx(handle);
-  if (!ctx || !ctx->session || !ctx->dao) return utf8_to_jstring(env, "[]");
+  if (!ctx || !ctx->session) return utf8_to_jstring(env, "[]");
   std::lock_guard<std::recursive_mutex> lk(ctx->session_mtx);
-  const auto* cell = ctx->session->find_cell(jstring_to_utf8(env, jcell_id));
-  if (!cell) return utf8_to_jstring(env, "[]");
-
-  auto resolve_binding_gid = [&](const std::string& port, const std::string& filter) -> std::string {
-    auto it = cell->input_bindings.find(port);
-    if (it == cell->input_bindings.end() || it->second.empty()) return {};
-    const std::string& tgt = it->second;
-    if (tgt.rfind("gid:", 0) == 0) return tgt.substr(4);
-    if (tgt.rfind("cell:", 0) == 0) {
-      if (const auto* src = ctx->session->find_cell(tgt.substr(5))) {
-        for (size_t i = 0; i < src->output_gids.size(); ++i) {
-          const std::string ty = (i < src->output_types.size()) ? src->output_types[i] : "";
-          if (tvb::workbench::datatype_matches_filter(ty, filter)) return src->output_gids[i];
-        }
-        if (!src->output_gids.empty()) return src->output_gids.front();
-      }
-    }
-    return {};
-  };
-
-  std::string conn_gid = resolve_binding_gid("conn_gid", "Connectivity");
-  std::string base_mos_gid = resolve_binding_gid("mosaic_gid", "MosaicNetwork");
-
-  std::optional<tvb_gui::MosaicConfigData> base_mos;
-  if (!base_mos_gid.empty()) base_mos = ctx->dao->load_mosaic(base_mos_gid);
-  if (conn_gid.empty() && base_mos && !base_mos->connectivity_gid.is_null()) {
-    conn_gid = base_mos->connectivity_gid.str();
-  }
-  if (conn_gid.empty()) {
-    const auto recs = ctx->dao->list_datatypes(ctx->active_project_id.load(std::memory_order_relaxed), "");
-    for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
-      if (tvb::workbench::datatype_matches_filter(it->type, "Connectivity")) {
-        conn_gid = it->gid;
-        break;
-      }
-    }
-  }
-  auto conn_opt = conn_gid.empty() ? std::nullopt : ctx->dao->load_connectivity(conn_gid);
-  if (!conn_opt || conn_opt->number_of_regions <= 0) return utf8_to_jstring(env, "[]");
-
-  std::optional<tvb_gui::MosaicConfigData> own_mos;
-  if (!cell->output_gids.empty()) own_mos = ctx->dao->load_mosaic(cell->output_gids.front());
-
-  std::string req_name;
-  if (cell->params.is_object()) {
-    auto nit = cell->params.find("name");
-    if (nit != cell->params.end() && nit->is_string()) req_name = nit->get<std::string>();
-  }
-  std::string own_subnet_name = req_name;
-  std::set<int32_t> cur_selected;
-  if (own_mos && !own_mos->subnets.empty()) {
-    const tvb_gui::SubnetworkConfig* found = nullptr;
-    if (!req_name.empty()) {
-      for (const auto& sn : own_mos->subnets) {
-        if (sn.name == req_name) {
-          found = &sn;
-          break;
-        }
-      }
-    }
-    if (!found) found = &own_mos->subnets.back();
-    own_subnet_name = found->name;
-    for (int32_t ni : found->node_indices) cur_selected.insert(ni);
-  }
-
-  std::unordered_map<int32_t, std::string> owners;
-  if (base_mos) {
-    for (size_t si = 0; si < base_mos->subnets.size(); ++si) {
-      const auto& sn = base_mos->subnets[si];
-      if (!own_subnet_name.empty() && sn.name == own_subnet_name) continue;
-      const std::string tag = "s" + std::to_string(si) + ":" + sn.name;
-      for (int32_t ni : sn.node_indices) owners[ni] = tag;
-    }
-  }
-
-  const int N = static_cast<int>(conn_opt->number_of_regions);
-  json arr = json::array();
-  for (int i = 0; i < N; ++i) {
-    const std::string lbl = (static_cast<size_t>(i) < conn_opt->region_labels.size() &&
-                             !conn_opt->region_labels[static_cast<size_t>(i)].empty())
-                                ? conn_opt->region_labels[static_cast<size_t>(i)]
-                                : ("R" + std::to_string(i));
-    std::string hemi;
-    if (static_cast<size_t>(i) < conn_opt->hemispheres.size()) {
-      hemi = conn_opt->hemispheres[static_cast<size_t>(i)] ? "R" : "L";
-    } else if (!lbl.empty()) {
-      const char c0 = static_cast<char>(std::tolower(static_cast<unsigned char>(lbl[0])));
-      if (c0 == 'l') hemi = "L";
-      else if (c0 == 'r') hemi = "R";
-    }
-    const bool cortical = (static_cast<size_t>(i) < conn_opt->cortical.size())
-                              ? (conn_opt->cortical[static_cast<size_t>(i)] != 0)
-                              : true;
-    auto oit = owners.find(i);
-    arr.push_back({
-        {"idx", i},
-        {"label", lbl},
-        {"hemi", hemi},
-        {"cortical", cortical},
-        {"owner", oit != owners.end() ? oit->second : ""},
-        {"selected", cur_selected.count(i) > 0},
-    });
-  }
+  const auto arr = ctx->session->connectivity_regions_for_cell(jstring_to_utf8(env, jcell_id));
   return utf8_to_jstring(env, json_dump_safe(arr));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
+}
+
+JNI_FN(jstring, nativeDefaultToolForDatatypeJson)(
+    JNIEnv* env, jclass, jstring jtype_name) {
+  TVB_JNI_TRY
+  const auto spawn = tvb::workbench::SessionDAG::default_tool_for_datatype(
+      jstring_to_utf8(env, jtype_name));
+  if (!spawn) return utf8_to_jstring(env, "");
+  return utf8_to_jstring(env, json_dump_safe({
+      {"tool_id", spawn->tool_id},
+      {"port_name", spawn->port_name},
+  }));
+  TVB_JNI_CATCH(safe_ascii_jstring(env, ""))
 }
 
 JNI_FN(jstring, nativeModelCatalogParamsJson)(JNIEnv* env, jclass, jstring jmodel_name) {
@@ -997,7 +974,7 @@ JNI_FN(jstring, nativeModelCatalogParamsJson)(JNIEnv* env, jclass, jstring jmode
     });
   }
   return utf8_to_jstring(env, json_dump_safe(arr));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
 JNI_FN(jstring, nativeProjectLibraryJson)(JNIEnv* env, jclass, jlong handle) {
@@ -1020,7 +997,7 @@ JNI_FN(jstring, nativeProjectLibraryJson)(JNIEnv* env, jclass, jlong handle) {
     });
   }
   return utf8_to_jstring(env, json_dump_safe(arr));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
 JNI_FN(jboolean, nativeRenameDatatypeGid)(
@@ -1097,7 +1074,7 @@ JNI_FN(jstring, nativeImportFileIntoCell)(
     }
   }
   return utf8_to_jstring(env, json_dump_safe({{"ok", true}}));
-  TVB_JNI_CATCH(utf8_to_jstring(env, R"({"ok":false,"error":"Unexpected C++ error."})"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, R"({"ok":false,"error":"Unexpected C++ error."})"))
 }
 
 // MARK: - Projects, Datatypes, Catalog & Connectivity Tools
@@ -1119,7 +1096,7 @@ JNI_FN(jstring, nativeListProjectsJson)(JNIEnv* env, jclass, jlong handle) {
     });
   }
   return utf8_to_jstring(env, json_dump_safe(arr));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
 JNI_FN(jstring, nativeCreateProjectJson)(
@@ -1145,7 +1122,7 @@ JNI_FN(jstring, nativeCreateProjectJson)(
       {"description", created->description},
       {"gid", created->gid},
   }));
-  TVB_JNI_CATCH(utf8_to_jstring(env, R"({"ok":false,"error":"Unexpected C++ error."})"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, R"({"ok":false,"error":"Unexpected C++ error."})"))
 }
 
 JNI_FN(jstring, nativeDeleteProjectJson)(JNIEnv* env, jclass, jlong handle, jlong project_id) {
@@ -1183,7 +1160,7 @@ JNI_FN(jstring, nativeDeleteProjectJson)(JNIEnv* env, jclass, jlong handle, jlon
   }
   ctx->clear_all_meshes();
   return utf8_to_jstring(env, R"({"ok":true})");
-  TVB_JNI_CATCH(utf8_to_jstring(env, R"({"ok":false,"error":"Unexpected C++ error."})"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, R"({"ok":false,"error":"Unexpected C++ error."})"))
 }
 
 JNI_FN(jstring, nativeListDatatypesJson)(
@@ -1209,7 +1186,7 @@ JNI_FN(jstring, nativeListDatatypesJson)(
     });
   }
   return utf8_to_jstring(env, json_dump_safe(arr));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
 JNI_FN(jstring, nativeProvenanceEdgesJson)(JNIEnv* env, jclass, jlong handle, jlong project_id) {
@@ -1227,7 +1204,7 @@ JNI_FN(jstring, nativeProvenanceEdgesJson)(JNIEnv* env, jclass, jlong handle, jl
     });
   }
   return utf8_to_jstring(env, json_dump_safe(arr));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
 JNI_FN(jstring, nativeImportFileJson)(
@@ -1247,7 +1224,7 @@ JNI_FN(jstring, nativeImportFileJson)(
       {"imported_types", res.imported_types},
       {"message", res.message},
   }));
-  TVB_JNI_CATCH(utf8_to_jstring(env, R"({"ok":false,"message":"Import failed."})"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, R"({"ok":false,"message":"Import failed."})"))
 }
 
 JNI_FN(jboolean, nativeCreateOfflineTestKit)(JNIEnv*, jclass, jlong handle, jlong project_id) {
@@ -1332,7 +1309,7 @@ JNI_FN(jstring, nativeRegionLabelsJson)(JNIEnv* env, jclass, jlong handle, jstri
     }
   }
   return utf8_to_jstring(env, json_dump_safe(arr));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
 JNI_FN(jstring, nativeCloneModifiedConnectivity)(
@@ -1400,7 +1377,7 @@ JNI_FN(jstring, nativeCloneModifiedConnectivity)(
     return utf8_to_jstring(env, "");
   }
   return utf8_to_jstring(env, c.gid.str());
-  TVB_JNI_CATCH(utf8_to_jstring(env, ""))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, ""))
 }
 
 JNI_FN(jstring, nativeCreateSyntheticConnectivity)(
@@ -1420,7 +1397,7 @@ JNI_FN(jstring, nativeCreateSyntheticConnectivity)(
     return utf8_to_jstring(env, "");
   }
   return utf8_to_jstring(env, c.gid.str());
-  TVB_JNI_CATCH(utf8_to_jstring(env, ""))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, ""))
 }
 
 JNI_FN(jstring, nativeListCatalogJson)(JNIEnv* env, jclass, jlong handle) {
@@ -1441,7 +1418,7 @@ JNI_FN(jstring, nativeListCatalogJson)(JNIEnv* env, jclass, jlong handle) {
     });
   }
   return utf8_to_jstring(env, json_dump_safe(arr));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "[]"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
 JNI_FN(jboolean, nativeLaunchStarterPackDownload)(JNIEnv*, jclass, jlong handle, jlong project_id) {
@@ -1517,7 +1494,7 @@ JNI_FN(jstring, nativeQueueSnapshotJson)(JNIEnv* env, jclass, jlong handle) {
       {"recent_history", std::move(hist)},
   };
   return utf8_to_jstring(env, json_dump_safe(j));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "{}"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "{}"))
 }
 
 JNI_FN(jstring, nativePollEventsAndNoticesJson)(JNIEnv* env, jclass, jlong handle) {
@@ -1547,7 +1524,7 @@ JNI_FN(jstring, nativePollEventsAndNoticesJson)(JNIEnv* env, jclass, jlong handl
     });
   }
   return utf8_to_jstring(env, json_dump_safe({{"events", std::move(evs)}, {"notices", std::move(nts)}}));
-  TVB_JNI_CATCH(utf8_to_jstring(env, R"({"events":[],"notices":[]})"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, R"({"events":[],"notices":[]})"))
 }
 
 JNI_FN(jstring, nativeResourceSnapshotJson)(JNIEnv* env, jclass, jlong handle, jlong project_id) {
@@ -1581,7 +1558,7 @@ JNI_FN(jstring, nativeResourceSnapshotJson)(JNIEnv* env, jclass, jlong handle, j
       {"volume_free_bytes", s.volume_free_bytes},
   };
   return utf8_to_jstring(env, json_dump_safe(j));
-  TVB_JNI_CATCH(utf8_to_jstring(env, "{}"))
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "{}"))
 }
 
 // cmd: 0=cancelActive, 1=cancelQueued, 2=moveQueued, 3=clearQueued, 4=cancelAll, 5=clearHistory
@@ -1642,10 +1619,14 @@ JNI_FN(jobject, nativeBuildBrainMesh)(
   load_or_clear(ts_gid, slot.ts, [&](const std::string& g) { return ctx->dao->load_timeseries(g); });
 
   if (!mjson.empty()) {
-    try {
-      slot.mosaic = tvb_gui::MosaicConfigData::from_json_spec(mjson);
-    } catch (...) {
-      slot.mosaic.reset();
+    if (mjson.front() == '{') {
+      try {
+        slot.mosaic = tvb_gui::MosaicConfigData::from_json_spec(mjson);
+      } catch (...) {
+        slot.mosaic.reset();
+      }
+    } else {
+      slot.mosaic = ctx->dao->load_mosaic(mjson);
     }
   } else {
     slot.mosaic.reset();
