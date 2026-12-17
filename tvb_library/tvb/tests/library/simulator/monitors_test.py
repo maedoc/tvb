@@ -452,4 +452,41 @@ def test_projection_surface_subcortical_gain_columns():
     numpy.testing.assert_allclose(eeg.gain[:, 4:6], expected_sub)
 
 
+def test_monitors_afferent_coupling_tavg_default_period():
+    from tvb.simulator import coupling, integrators, models, simulator
+
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(4)
+    conn.configure()
+
+    default_mon = monitors.AfferentCouplingTemporalAverage()
+    assert default_mon.period == monitors.Monitor.period.default
+
+    dt = 2.0 ** -4
+    sim_len = default_mon.period * 2.0
+    outs = {}
+    for backend in ("python", "cpp"):
+        mon = monitors.AfferentCouplingTemporalAverage()
+        sim = simulator.Simulator(
+            model=models.Generic2dOscillator(),
+            connectivity=conn,
+            coupling=coupling.Linear(a=numpy.array([0.05])),
+            integrator=integrators.HeunDeterministic(dt=dt),
+            monitors=(mon,),
+            simulation_length=sim_len,
+            backend=backend,
+        ).configure()
+        ic = numpy.full(sim.history.buffer.shape, 0.1, dtype=numpy.float64)
+        sim.history.buffer[:] = ic
+        sim.current_state[:] = 0.1
+        (t, d), = sim.run()
+        assert len(t) == 2
+        assert numpy.all(numpy.isfinite(d))
+        outs[backend] = (t, d)
+
+    numpy.testing.assert_allclose(outs["python"][0], outs["cpp"][0], rtol=1e-9, atol=1e-9)
+    numpy.testing.assert_allclose(outs["python"][1], outs["cpp"][1], rtol=1e-5, atol=1e-5)
+
+
+
 

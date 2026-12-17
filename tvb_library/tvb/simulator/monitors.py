@@ -524,6 +524,12 @@ class AfferentCouplingTemporalAverage(AfferentCoupling, TemporalAverage):
 
     """
 
+    period = Float(
+        label=Monitor.period.label,
+        default=Monitor.period.default,
+        doc=Monitor.period.doc,
+    )
+
     def _config_vois(self, simulator):
         AfferentCoupling._config_vois(self, simulator)
 

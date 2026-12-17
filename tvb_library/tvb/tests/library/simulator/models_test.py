@@ -474,3 +474,42 @@ class TestModels(BaseTestCase):
             n2, d2, rtol=1e-10, atol=1e-12,
             err_msg="numpy and numba dfun disagree once Jr(E-V) is present"
         )
+
+
+def test_kionex_python_matches_cpp_on_nonpositive_concentrations():
+    from tvb.simulator.models.k_ion_exchange import KIonEx
+
+    model = KIonEx()
+    model.configure()
+
+    # Valid state inside KIonEx.state_variable_range where K_o <= 0 (node 0)
+    # plus negative K_i / Na_o (nodes 1, 2) and genuine NaN propagation (node 3).
+    x = numpy.array(
+        [
+            [0.5, 0.3, 0.3, 0.3],
+            [-40.0, -58.0, -58.0, numpy.nan],
+            [0.5, 0.3, 0.3, 0.3],
+            [-2.0, -150.0, 25.0, -3.5],
+            [-12.5, 0.0, -30.0, -11.0],
+        ],
+        dtype=numpy.float64,
+    )[:, :, numpy.newaxis]
+    c = numpy.zeros((1, 4, 1), dtype=numpy.float64)
+
+    dx_np = model._numpy_dfun(x[:, :, 0], c[:, :, 0])
+    dx_dfun = model.dfun(x, c)[:, :, 0]
+    assert numpy.all(numpy.isfinite(dx_np[:, :3]))
+    assert numpy.isnan(dx_np[1, 3])
+    numpy.testing.assert_allclose(dx_dfun, dx_np, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    try:
+        from tvb.simulator.backend.cpp import eval_model_dfun
+    except ImportError:
+        eval_model_dfun = None
+    if eval_model_dfun is not None:
+        dx_cpp = eval_model_dfun(model, x, c)[:, :, 0]
+        numpy.testing.assert_allclose(
+            dx_np[:, :3], dx_cpp[:, :3], rtol=1e-4, atol=1e-4
+        )
+        assert numpy.isnan(dx_cpp[1, 3])
+
