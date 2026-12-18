@@ -715,7 +715,7 @@ class Projection(Monitor):
 
         # attrs used for recording
         self._state = numpy.zeros((self.gain.shape[0], len(self.voi)))
-        self._period_in_steps = int(self.period / self.dt)
+        self._period_in_steps = max(1, int(self.period / self.dt))
         self._gain_configuration_done = True
         self.log.debug('State shape %s, period in steps %s', self._state.shape, self._period_in_steps)
 

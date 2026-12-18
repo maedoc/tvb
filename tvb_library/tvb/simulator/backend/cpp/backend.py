@@ -2449,14 +2449,11 @@ class CompiledCppSim:
             seed_override=seed,
         )
         proj_spec_monitors_w1 = plan_info.get("proj_spec_monitors") or {}
-        if (
-            self._width == 1
-            and seed is not None
-            and any(
-                getattr(pm, "obsnoise", None) is not None
-                for pm in proj_spec_monitors_w1.values()
-            )
-        ):
+        has_proj_obs_w1 = any(
+            getattr(pm, "obsnoise", None) is not None
+            for pm in proj_spec_monitors_w1.values()
+        )
+        if self._width == 1 and seed is not None and has_proj_obs_w1:
             eff_ir_specs = self._make_wide_lane_ir_specs(
                 plan_info=plan_info,
                 nstep=nstep_i,
@@ -2496,17 +2493,20 @@ class CompiledCppSim:
             )
 
         # ---- Width == 1 path (single IrRunner with plan caching) ----
+        has_live_proj_obs_w1 = bool(seed is None and has_proj_obs_w1)
         cache_key = (
             int(compiled_net.network_hash),
             int(mon_plan.plan_hash),
             str(rng_mode),
             id(compiled_net) if self._has_discrete_stim else 0,
+            bool(seed is not None and has_proj_obs_w1),
         )
         saved_bold_states = {}
         reused_runner = False
         bold_spec_monitors = plan_info.get("bold_spec_monitors") or {}
         if (
             not _resuming
+            and not has_live_proj_obs_w1
             and self._cached_runner is not None
             and self._cached_key == cache_key
         ):

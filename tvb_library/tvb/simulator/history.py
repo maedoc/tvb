@@ -116,12 +116,12 @@ class BaseHistory(StaticAttr):
                 shift = sim.current_step % sim.connectivity.horizon
                 history = numpy.roll(history, -shift, axis=0)
                 if sim.surface is not None:
-                    n_reg = sim.connectivity.number_of_regions
-                    (nt, ns, _, nm), ax = history.shape, (2, 0, 1, 3)
-                    region_initial_conditions = numpy.zeros((nt, ns, n_reg, nm))
-                    backend.add_at(region_initial_conditions.transpose(ax), sim.surface.region_mapping, initial_conditions.transpose(ax))
-                    region_initial_conditions /= numpy.bincount(sim.surface.region_mapping).reshape((-1, 1))
-                    history[:region_initial_conditions.shape[0], :, :, :] = region_initial_conditions
+                    history[:ic_shape[0], :, :, :] = cls._pool_surface_to_regions(
+                        backend,
+                        sim.surface.region_mapping,
+                        sim.connectivity.number_of_regions,
+                        initial_conditions,
+                    )
                 else:
                     history[:ic_shape[0], :, :, :] = initial_conditions
                 history = numpy.roll(history, shift, axis=0)
@@ -149,18 +149,28 @@ class BaseHistory(StaticAttr):
 
         # create history buffer
         if sim.surface is not None and history.shape[2] > sim.connectivity.number_of_regions:
-            n_reg = sim.connectivity.number_of_regions
-            (nt, ns, _, nm), ax = history.shape, (2, 0, 1, 3)
-            region_history = numpy.zeros((nt, ns, n_reg, nm))
-            backend.add_at(region_history.transpose(ax), sim.surface.region_mapping, history.transpose(ax))
-            region_history /= numpy.bincount(sim.surface.region_mapping).reshape((-1, 1))
-            history = region_history
+            history = cls._pool_surface_to_regions(
+                backend,
+                sim.surface.region_mapping,
+                sim.connectivity.number_of_regions,
+                history,
+            )
 
         # init history instance
         inst = cls(sim.connectivity.weights, sim.connectivity.idelays,
                    sim.model.cvar, sim.model.number_of_modes)
         inst.initialize(history)
         return inst
+
+    @staticmethod
+    def _pool_surface_to_regions(backend, region_mapping, n_reg, arr):
+        """Pool node-level ``(nt, ns, n_node, nm)`` array to ``(nt, ns, n_reg, nm)`` by region mean."""
+        nt, ns, _, nm = arr.shape
+        ax = (2, 0, 1, 3)
+        pooled = numpy.zeros((nt, ns, n_reg, nm))
+        backend.add_at(pooled.transpose(ax), region_mapping, arr.transpose(ax))
+        pooled /= numpy.bincount(region_mapping).reshape((-1, 1))
+        return pooled
 
 
 class DenseHistory(BaseHistory):

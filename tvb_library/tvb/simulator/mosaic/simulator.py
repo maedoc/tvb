@@ -645,8 +645,24 @@ class Simulator(t.HasTraits):
             rng = random_state
         return self.nets.random_states(rng)
 
+    @staticmethod
+    def _reset_monitor_accumulators(monitor) -> None:
+        """Zero per-run accumulation buffers on a monitor instance."""
+        inst_vars = vars(monitor)
+        for attr in ("_stock", "_interim_stock", "_state"):
+            buf = inst_vars.get(attr)
+            if isinstance(buf, np.ndarray) and buf.ndim > 0:
+                buf.fill(0.0)
+
     def _run_python(self, initial_conditions=None, random_state=None):
         """Run simulation using the Python NetworkSet.step loop."""
+        for mon in self.monitors:
+            self._reset_monitor_accumulators(mon)
+        for sn in self.nets.subnets:
+            for rec in sn.monitors:
+                rec.configure(self.simulation_length)
+                self._reset_monitor_accumulators(rec.monitor)
+
         mts = [[] for _ in self.monitors]
         mxs = [[] for _ in self.monitors]
 

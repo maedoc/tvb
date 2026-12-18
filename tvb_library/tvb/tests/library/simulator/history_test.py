@@ -234,3 +234,73 @@ def test_surface_simulator_region_level_initial_conditions_and_direct_from_simul
     assert isinstance(reg_sim.history, SparseHistory)
     numpy.testing.assert_allclose(reg_sim.current_state, 2.5)
 
+
+def test_history_surface_short_initial_conditions_padding():
+    """Short initial_conditions (1 <= T < horizon) on surface sims must pool only T steps and keep padding."""
+    from tvb.datatypes.cortex import Cortex
+    from tvb.datatypes.local_connectivity import LocalConnectivity
+    from tvb.datatypes.region_mapping import RegionMapping
+    from tvb.datatypes.surfaces import CorticalSurface
+    from tvb.simulator.integrators import HeunDeterministic
+    from tvb.simulator.models.linear import Linear as LinearModel
+
+    conn = Connectivity(
+        weights=numpy.array([[0.0, 1.0, 0.5], [1.0, 0.0, 0.3], [0.5, 0.3, 0.0]]),
+        tract_lengths=numpy.array([[0.0, 10.0, 15.0], [10.0, 0.0, 12.0], [15.0, 12.0, 0.0]]),
+        centres=numpy.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 5.0, 0.0]]),
+        region_labels=numpy.array(["r0", "r1", "sub2"]),
+        speed=numpy.array([3.0]),
+    )
+    conn.configure()
+    surf = CorticalSurface(
+        vertices=numpy.array([
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+            [10.0, 0.0, 0.0], [11.0, 0.0, 0.0], [10.0, 1.0, 0.0],
+        ]),
+        triangles=numpy.array([[0, 1, 2], [3, 4, 5]]),
+    )
+    surf.configure()
+    rm = RegionMapping(array_data=numpy.array([0, 0, 0, 1, 1, 1]), connectivity=conn, surface=surf)
+    ctx = Cortex(
+        region_mapping_data=rm,
+        local_connectivity=LocalConnectivity(surface=surf, cutoff=1.0),
+        coupling_strength=numpy.array([0.0]),
+    )
+
+    # 1. T = 2 < horizon (= 11): previously crashed with ValueError in np.add.at
+    ic2 = numpy.zeros((2, 1, 7, 1), dtype=numpy.float64)
+    ic2[0, 0, :, 0] = 2.0
+    ic2[1, 0, :, 0] = 4.0
+    sim2 = Simulator(
+        connectivity=conn,
+        surface=ctx,
+        model=LinearModel(gamma=numpy.array([0.0])),
+        integrator=HeunDeterministic(dt=0.5),
+        initial_conditions=ic2.copy(),
+        monitors=(Raw(),),
+        simulation_length=1.0,
+        backend="python",
+    ).configure()
+    assert sim2.history.buffer.shape == (11, 1, 3, 1)
+    numpy.testing.assert_allclose(sim2.history.buffer[0], 2.0)
+    numpy.testing.assert_allclose(sim2.history.buffer[1], 4.0)
+    assert not numpy.allclose(sim2.history.buffer[2:], 0.0)
+    numpy.testing.assert_allclose(sim2.current_state, 4.0)
+    sim2.run()
+
+    # 2. T = 1 < horizon: must not overwrite random padding at buffer[1:] with ic[0]
+    ic1 = numpy.full((1, 1, 3, 1), 1.5, dtype=numpy.float64)
+    numpy.random.seed(123)
+    sim1 = Simulator(
+        connectivity=conn,
+        surface=ctx,
+        model=LinearModel(gamma=numpy.array([0.0])),
+        integrator=HeunDeterministic(dt=0.5),
+        initial_conditions=ic1.copy(),
+        monitors=(Raw(),),
+        simulation_length=1.0,
+        backend="python",
+    ).configure()
+    numpy.testing.assert_allclose(sim1.history.buffer[0], 1.5)
+    assert not numpy.allclose(sim1.history.buffer[1:], 1.5)
+

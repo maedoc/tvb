@@ -801,3 +801,115 @@ def test_features_pipeline_high_order_moments_mc_not_implemented_and_auto_fallba
     assert res_auto.features.shape == res_np.features.shape == (2, 12)
     np.testing.assert_allclose(res_auto.features, res_np.features, rtol=1e-6, atol=1e-6)
 
+
+@pytest.mark.skipif(not _has_cpp_infer(), reason="_cpp.infer is unavailable")
+def test_classic_simulator_monitors_override_in_compile_mc_and_prior_predictive():
+    """compile_simulator_for_mc and sample_prior_predictive must honor monitors override on classic Simulator."""
+    from tvb.datatypes.connectivity import Connectivity
+    from tvb.inference.npe import sample_prior_predictive
+    from tvb.simulator.simulator import Simulator as ClassicSimulator
+
+    w = np.ones((4, 4), dtype=np.float64) - np.eye(4, dtype=np.float64)
+    conn = Connectivity(
+        number_of_regions=4,
+        weights=w,
+        tract_lengths=np.zeros((4, 4), dtype=np.float64),
+        region_labels=np.array(["R0", "R1", "R2", "R3"]),
+        centres=np.zeros((4, 3), dtype=np.float64),
+    )
+    conn.configure()
+    ic = np.full((1, 2, 4, 1), 0.25, dtype=np.float64)
+    orig_mon = monitors.TemporalAverage(period=1.0)
+    sim = ClassicSimulator(
+        connectivity=conn,
+        model=models.Generic2dOscillator(),
+        coupling=coupling.Linear(a=np.array([0.1])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(orig_mon,),
+        initial_conditions=ic,
+        simulation_length=10.0,
+    ).configure()
+
+    override_mons = [monitors.SubSample(period=2.0), monitors.Raw()]
+    fp_named = FeaturePipeline({"SubSample": ["mean"], "Raw": ["std"]})
+
+    _, _, mc_specs, scfg = compile_simulator_for_mc(
+        sim, ["a"], fp_named, simulation_length=10.0, monitors=override_mons
+    )
+    assert scfg["monitor_names"] == ["SubSample", "Raw"]
+    np.testing.assert_allclose(scfg["monitor_periods"], [2.0, 0.5], rtol=1e-6, atol=1e-6)
+    assert len(mc_specs) == 2
+    assert len(sim.monitors) == 1 and type(sim.monitors[0]) is monitors.TemporalAverage
+
+    prior = BoxUniform([-0.5], [0.5], names=["model.a"])
+    res_cpp = sample_prior_predictive(
+        sim,
+        prior,
+        feature_pipeline=fp_named,
+        n_sims=2,
+        seed=5,
+        simulation_length=10.0,
+        monitors=override_mons,
+        backend="cpp",
+    )
+    res_np = sample_prior_predictive(
+        sim,
+        prior,
+        feature_pipeline=fp_named,
+        n_sims=2,
+        seed=5,
+        simulation_length=10.0,
+        monitors=override_mons,
+        backend="numpy",
+    )
+    sim_direct = ClassicSimulator(
+        connectivity=conn,
+        model=models.Generic2dOscillator(),
+        coupling=coupling.Linear(a=np.array([0.1])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=[monitors.SubSample(period=2.0), monitors.Raw()],
+        initial_conditions=ic.copy(),
+        simulation_length=10.0,
+    ).configure()
+    res_cpp_direct = sample_prior_predictive(
+        sim_direct,
+        prior,
+        feature_pipeline=fp_named,
+        n_sims=2,
+        seed=5,
+        simulation_length=10.0,
+        backend="cpp",
+    )
+    res_np_direct = sample_prior_predictive(
+        sim_direct,
+        prior,
+        feature_pipeline=fp_named,
+        n_sims=2,
+        seed=5,
+        simulation_length=10.0,
+        backend="numpy",
+    )
+    assert res_np.feature_config["monitor_names_resolved"] == ["SubSample", "Raw"]
+    assert res_cpp.features.shape == res_np.features.shape == (2, 8)
+    np.testing.assert_allclose(res_cpp.features, res_cpp_direct.features, rtol=0.0, atol=1e-7)
+    np.testing.assert_allclose(res_np.features, res_np_direct.features, rtol=0.0, atol=1e-7)
+    assert not np.allclose(res_cpp.features[0], res_cpp.features[1])
+
+    # Verify C++ row 0 features match classic Python execution at the exact C++ parameter draw.
+    sim_ref = ClassicSimulator(
+        connectivity=conn,
+        model=models.Generic2dOscillator(a=np.array([float(res_cpp.theta[0, 0])])),
+        coupling=coupling.Linear(a=np.array([0.1])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=[monitors.SubSample(period=2.0), monitors.Raw()],
+        initial_conditions=ic.copy(),
+        simulation_length=10.0,
+    ).configure()
+    (t_sub, d_sub), (t_raw, d_raw) = sim_ref.run()
+    ref_feat = fp_named.transform(
+        {"SubSample": d_sub[None, ...], "Raw": d_raw[None, ...]},
+        fs={"SubSample": 1000.0 / 2.0, "Raw": 1000.0 / 0.5},
+        times_ms={"SubSample": t_sub, "Raw": t_raw},
+    )[0]
+    np.testing.assert_allclose(res_cpp.features[0], ref_feat, rtol=1e-4, atol=1e-5)
+

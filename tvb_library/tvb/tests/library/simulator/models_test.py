@@ -800,3 +800,33 @@ def test_wilson_cowan_per_node_shift_sigmoid_parity():
     numpy.testing.assert_allclose(t_py, t_cpp, rtol=1e-12, atol=1e-12)
     numpy.testing.assert_allclose(y_py, y_cpp, rtol=1e-5, atol=1e-5)
 
+
+def test_models_stationary_trajectory_3d_coupling():
+    m = models.Generic2dOscillator()
+    m.configure()
+    ic = numpy.array([[0.1], [-0.2]], dtype=numpy.float64)
+    ic_orig = ic.copy()
+    c_3d = numpy.array([[[0.0]], [[0.5]]], dtype=numpy.float64)
+
+    ts, ys = m.stationary_trajectory(
+        coupling=c_3d,
+        initial_conditions=ic,
+        n_step=10,
+        n_skip=2,
+        dt=0.05,
+    )
+    numpy.testing.assert_array_equal(ic, ic_orig)
+    assert ts.shape == (6,)
+    assert ys.shape == (2, 6, 2, 1, 1)
+    for idx in range(2):
+        ts_i, ys_i = m.stationary_trajectory(
+            coupling=c_3d[idx],
+            initial_conditions=ic_orig.copy(),
+            n_step=10,
+            n_skip=2,
+            dt=0.05,
+        )
+        numpy.testing.assert_allclose(ts, ts_i, rtol=0.0, atol=1e-12)
+        numpy.testing.assert_allclose(ys[idx], ys_i, rtol=0.0, atol=1e-12)
+    assert not numpy.allclose(ys[0], ys[1])
+

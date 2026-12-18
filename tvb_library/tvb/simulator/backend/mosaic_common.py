@@ -720,6 +720,18 @@ def _project_gain(gain: np.ndarray, data_sel: np.ndarray, is_wide: bool) -> np.n
     return np.einsum("ij,tkjw->tkiw", gain_arr, data_sel)
 
 
+def _maybe_aggregate_to_period(times, data, monitor, dt: float, chunk_size: int):
+    """Downsample ``(times, data)`` into monitor-period windows when ``chunk_size < istep``."""
+    period = getattr(monitor, "period", None)
+    if chunk_size > 0 and period:
+        istep = max(1, int(round(float(period) / dt)))
+        if chunk_size < istep:
+            return _aggregate_chunks_to_period(
+                times, data, float(period), dt, chunk_size
+            )
+    return times, data
+
+
 def _apply_monitors(
     raw_outputs: list,
     monitors: list,
@@ -867,7 +879,10 @@ def _apply_monitors(
                 if should_merge:
                     per_subnet.append((times, data))
                 else:
-                    per_subnet.append((times, data.mean(axis=2, keepdims=True)))
+                    ga_data = data.mean(axis=2, keepdims=True)
+                    per_subnet.append(
+                        _maybe_aggregate_to_period(times, ga_data, m, dt, chunk_size)
+                    )
             elif isinstance(m, Bold):
                 # Kernel engine stream (C++ side convolution) when available
                 if kernel_streams and monitor_index in kernel_streams:
@@ -989,13 +1004,9 @@ def _apply_monitors(
                     else:
                         sa_data = data
                     # Aggregate chunks to match monitor period
-                    if chunk_size > 0 and hasattr(m, 'period'):
-                        istep = max(1, int(round(float(m.period) / dt)))
-                        if chunk_size < istep:
-                            t, d = _aggregate_chunks_to_period(times, sa_data, float(m.period), dt, chunk_size)
-                            per_subnet.append((t, d))
-                            continue
-                    per_subnet.append((times, sa_data))
+                    per_subnet.append(
+                        _maybe_aggregate_to_period(times, sa_data, m, dt, chunk_size)
+                    )
             elif isinstance(m, SubSample):
                 if kernel_streams and monitor_index in kernel_streams:
                     per_subnet.append(kernel_streams[monitor_index][si])
@@ -1154,13 +1165,19 @@ def _apply_monitors(
                 continue
             if isinstance(m, GlobalAverage):
                 # Merge raw data first, then average over all nodes
-                merged = _merge_and_global_average(results[mi], subnet_infos)
-                merged_results.append(merged)
+                times_m, avg_data = _merge_and_global_average(results[mi], subnet_infos)[0]
+                merged_results.append(
+                    [_maybe_aggregate_to_period(times_m, avg_data, m, dt, chunk_size)]
+                )
                 continue
             if isinstance(m, SpatialAverage) and hasattr(m, 'spatial_mean'):
                 # Merge raw data, then apply spatial_mean on the merged output
-                merged = _merge_and_spatial_average(results[mi], subnet_infos, m.spatial_mean)
-                merged_results.append(merged)
+                times_m, spatial_data = _merge_and_spatial_average(
+                    results[mi], subnet_infos, m.spatial_mean
+                )[0]
+                merged_results.append(
+                    [_maybe_aggregate_to_period(times_m, spatial_data, m, dt, chunk_size)]
+                )
                 continue
             if isinstance(m, Projection):
                 # Merge raw data into connectome order, then apply gain matrix.

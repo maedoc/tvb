@@ -645,6 +645,49 @@ def test_monitors_projection_handles_missing_cortical_flag():
     assert numpy.all(numpy.isfinite(eeg_ana.gain))
 
 
+def test_monitors_projection_clamps_substep_period_to_one():
+    """Projection.config_for_sim must clamp _period_in_steps >= 1 when period < dt (e.g. default EEG at dt=1.0)."""
+    from tvb.datatypes import projections
+    from tvb.simulator import integrators, simulator
+
+    conn = connectivity.Connectivity()
+    conn.generate_surrogate_connectivity(4)
+    conn.cortical = numpy.ones(4, dtype=bool)
+    conn.configure()
+
+    sens = sensors.SensorsEEG(
+        locations=numpy.array([[0.0, 0.0, 2.0], [0.0, 2.0, 0.0]]),
+        labels=numpy.array(["E0", "E1"]),
+    )
+    rm = RegionMapping(array_data=numpy.arange(4), connectivity=conn)
+    proj = projections.ProjectionSurfaceEEG(projection_data=numpy.ones((2, 4)))
+
+    def _run(backend_name):
+        numpy.random.seed(0)
+        eeg = monitors.EEG(
+            sensors=sens,
+            region_mapping=rm,
+            projection=proj,
+            obsnoise=None,
+        )
+        sim = simulator.Simulator(
+            connectivity=conn,
+            integrator=integrators.HeunDeterministic(dt=1.0),
+            monitors=(eeg,),
+            simulation_length=3.0,
+            backend=backend_name,
+        ).configure()
+        assert eeg._period_in_steps == 1
+        (t, d), = sim.run()
+        return t, d
+
+    t_py, d_py = _run("python")
+    t_cpp, d_cpp = _run("cpp")
+    numpy.testing.assert_allclose(t_py, numpy.array([0.5, 1.5, 2.5]), atol=1e-12)
+    numpy.testing.assert_allclose(t_cpp, t_py, rtol=1e-6, atol=1e-6)
+    numpy.testing.assert_allclose(d_cpp, d_py, rtol=1e-4, atol=1e-4)
+
+
 
 
 

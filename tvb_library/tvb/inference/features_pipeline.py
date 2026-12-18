@@ -31,6 +31,7 @@ TVB Simulation-Based Inference.
 
 from __future__ import annotations
 
+import copy
 import math
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -1941,6 +1942,18 @@ def _prepare_mosaic_mc_lowering(
     return dt0, eff_steps, eff_monitors, subnet_monitors, net_spec, mon_specs
 
 
+def _clone_monitors_preserving_gain(monitors: Sequence[Any]) -> List[Any]:
+    """Deep-copy monitors while preserving any explicit ``_gain`` matrix."""
+    cloned: List[Any] = []
+    for m_obj in monitors:
+        m_copy = copy.deepcopy(m_obj)
+        if getattr(m_obj, "_gain", None) is not None:
+            m_copy.gain = np.asarray(m_obj._gain).copy()
+            m_copy._gain_is_explicit = bool(getattr(m_obj, "_gain_is_explicit", True))
+        cloned.append(m_copy)
+    return cloned
+
+
 def compile_simulator_for_mc(
     simulator_or_net,
     param_names: Sequence[str],
@@ -2031,8 +2044,13 @@ def compile_simulator_for_mc(
         sim = simulator_or_net
         if getattr(sim, "history", None) is None or getattr(sim, "current_state", None) is None:
             sim.configure()
-        dt0 = float(sim.integrator.dt)
-        eff_len = float(simulation_length) if simulation_length is not None else float(sim.simulation_length)
+        sim_eff = sim
+        if monitors is not None:
+            sim_eff = copy.copy(sim)
+            sim_eff.monitors = _clone_monitors_preserving_gain(monitors)
+            sim_eff._configure_monitors()
+        dt0 = float(sim_eff.integrator.dt)
+        eff_len = float(simulation_length) if simulation_length is not None else float(sim_eff.simulation_length)
         eff_steps = int(n_steps) if n_steps is not None else (int(math.ceil(eff_len / dt0)) if eff_len > 0.0 else 0)
         prof = (
             ir_adapters.resolve_classic_profile(profile)[0]
@@ -2040,14 +2058,14 @@ def compile_simulator_for_mc(
             else ir.ScientificProfile.UnifiedV2
         )
         ok, reasons = ir_adapters.check_classic_cpp_support(
-            sim, profile=prof, rng_mode="philox"
+            sim_eff, profile=prof, rng_mode="philox"
         )
         if not ok:
             raise NotImplementedError(
                 f"Classic Simulator is not supported by C++ IR: {'; '.join(reasons)}"
             )
         net_spec, mon_specs, eff_steps = ir_adapters.lower_classic_simulator(
-            sim,
+            sim_eff,
             simulation_length=eff_len if eff_len > 0.0 else None,
             n_steps=n_steps,
             profile=prof,
@@ -2064,9 +2082,9 @@ def compile_simulator_for_mc(
                 ms.obsnoise.init_eta = np.empty(0, dtype=np.float64)
         compiled_net = ir.compile_network(net_spec)
         mon_plan = ir.plan_monitors(compiled_net, mon_specs)
-        eff_cl_mons = list(sim.monitors or ())
+        eff_cl_mons = list(sim_eff.monitors or ())
         override_targets = _resolve_mc_override_targets(
-            sim,
+            sim_eff,
             net_spec,
             compiled_net,
             mon_specs,
@@ -2080,8 +2098,8 @@ def compile_simulator_for_mc(
             monitor_registry=mon_reg,
         )
         init_states = None
-        if getattr(sim, "current_state", None) is not None and np.all(np.isfinite(sim.current_state)):
-            init_states = [np.ascontiguousarray(sim.current_state, dtype=np.float32)]
+        if getattr(sim_eff, "current_state", None) is not None and np.all(np.isfinite(sim_eff.current_state)):
+            init_states = [np.ascontiguousarray(sim_eff.current_state, dtype=np.float32)]
         sim_cfg = {
             "kind": "classic",
             "dt": dt0,

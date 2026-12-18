@@ -295,3 +295,35 @@ def test_priors_truncnorm_moments_no_tail_cancellation():
         assert 1e5 <= float(prod.mean[0]) <= 1e5 + 1e-3
         assert np.isclose(float(prod.std[0]), 1e-5, rtol=1e-4)
 
+
+def test_priors_gamma_numpy_sampler_stays_in_open_support_and_handles_extreme_rate():
+    g_small = Gamma(shape=0.001, rate=1.0)
+    for rng in (np.random.default_rng(0), np.random.RandomState(0)):
+        s = g_small.sample(50, rng=rng)
+        assert s.shape == (50, 1)
+        assert np.all(np.isfinite(s)) and np.all(s > 0.0)
+        assert np.all(g_small.in_support(s, strict=True))
+        assert np.all(np.isfinite(g_small.log_prob(s)))
+        u = g_small.to_unconstrained(s)
+        assert np.all(np.isfinite(u))
+        rt = g_small.from_unconstrained(u)
+        assert np.all(g_small.in_support(rt, strict=True))
+        in_bij = s >= np.exp(-700.0)
+        if np.any(in_bij):
+            np.testing.assert_allclose(rt[in_bij], s[in_bij], rtol=1e-12, atol=0.0)
+
+    g_mixed = Gamma(shape=[0.001, 2.5], rate=[1.0, 1e-310])
+    s_mix = g_mixed.sample(30, rng=np.random.default_rng(1))
+    assert np.all(np.isfinite(s_mix)) and np.all(s_mix > 0.0)
+    assert np.all(g_mixed.in_support(s_mix, strict=True))
+
+    prod = ProductPrior([Gamma(0.001, 1.0, name="g"), Normal(0.0, 1.0, name="n")])
+    s_prod = prod.sample(40, rng=np.random.default_rng(0))
+    assert np.all(prod.in_support(s_prod, strict=True))
+    assert np.all(np.isfinite(prod.to_unconstrained(s_prod)))
+
+    g_stat = Gamma(shape=0.3, rate=2.0)
+    draws = g_stat.sample(20000, rng=np.random.default_rng(7))[:, 0]
+    assert abs(float(draws.mean()) - float(g_stat.mean[0])) < 0.01
+    assert np.isclose(float(draws.std()), float(g_stat.std[0]), rtol=0.05)
+

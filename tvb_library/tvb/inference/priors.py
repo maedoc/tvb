@@ -858,7 +858,17 @@ class Gamma(_PriorBase):
         return np.all((th2 > 0.0) & np.isfinite(th2), axis=-1)
 
     def _sample_numpy(self, n: int, rng) -> np.ndarray:
-        return rng.gamma(self.shape, 1.0 / self.rate, size=(n, self.dim)).astype(np.float64)
+        finfo = np.finfo(np.float64)
+        small = self.shape < 1.0
+        shape_eff = np.where(small, self.shape + 1.0, self.shape)
+        g = rng.standard_gamma(shape_eff, size=(n, self.dim))
+        with np.errstate(over="ignore", under="ignore", divide="ignore"):
+            log_x = np.log(np.maximum(g, finfo.tiny)) - np.log(self.rate)
+            if np.any(small):
+                u = 1.0 - rng.random((n, self.dim))
+                log_x = np.where(small, log_x + np.log(u) / self.shape, log_x)
+            x = np.exp(np.clip(log_x, -708.3964185322641, 709.7827128933839))
+        return np.clip(x, finfo.tiny, finfo.max).astype(np.float64)
 
     def _log_prob_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         ok = self._in_support_2d_numpy(th2, strict=True)

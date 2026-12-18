@@ -4895,3 +4895,136 @@ def test_sweep_result_features_offline_psd_raw_strips_freq_header():
     )["psd_raw"]
     assert off_win.shape == (2, 2, 2, 26)
 
+
+def test_compiled_cpp_sim_reused_projection_obsnoise_advances_state():
+    """Repeated CompiledCppSim.run() with live Projection(obsnoise) must consume updated MT/OU state."""
+    from tvb.simulator.backend.cpp import CppBackend
+
+    dt = 0.05
+    gain = np.array([[1.0, -0.5, 0.25], [0.0, 0.5, 1.0]], dtype=np.float32)
+
+    def _build_ns():
+        m = models.Generic2dOscillator(variables_of_interest=("V",))
+        m.configure()
+        sn = Subnetwork(
+            name="p",
+            model=m,
+            scheme=integrators.HeunDeterministic(dt=dt),
+            nnodes=3,
+        ).configure()
+        return NetworkSet(subnets=[sn], projections=[]).configure()
+
+    be = CppBackend()
+
+    # 1. rng_mode="numpy", coloured OU obsnoise (ntau > 0), seed=None
+    obs_ou_1 = noise.Additive(nsig=np.array([0.2]), ntau=0.5, noise_seed=55)
+    proj_ou_1 = monitors.Projection(period=0.5, obsnoise=obs_ou_1)
+    proj_ou_1.gain = gain.copy()
+    cc_ou = be.compile(_build_ns())
+
+    obs_ou_ref = noise.Additive(nsig=np.array([0.2]), ntau=0.5, noise_seed=55)
+    proj_ou_ref = monitors.Projection(period=0.5, obsnoise=obs_ou_ref)
+    proj_ou_ref.gain = gain.copy()
+
+    [[(_, y1_reused)]] = cc_ou.run(10, monitors=[proj_ou_1], rng_mode="numpy")
+    [[(_, y1_fresh)]] = be.compile(_build_ns()).run(
+        10, monitors=[proj_ou_ref], rng_mode="numpy"
+    )
+    np.testing.assert_allclose(y1_reused, y1_fresh, rtol=1e-7, atol=1e-7)
+
+    [[(_, y2_reused)]] = cc_ou.run(10, monitors=[proj_ou_1], rng_mode="numpy")
+    [[(_, y2_fresh)]] = be.compile(_build_ns()).run(
+        10, monitors=[proj_ou_ref], rng_mode="numpy"
+    )
+    np.testing.assert_allclose(y2_reused, y2_fresh, rtol=1e-7, atol=1e-7)
+    assert not np.allclose(y2_reused, y1_reused)
+    np.testing.assert_allclose(obs_ou_1._eta, obs_ou_ref._eta, rtol=1e-12, atol=1e-12)
+    assert np.array_equal(
+        obs_ou_1.random_stream.get_state()[1], obs_ou_ref.random_stream.get_state()[1]
+    )
+
+    # 2. rng_mode="numpy", white obsnoise (ntau == 0), seed=None
+    obs_w = noise.Additive(nsig=np.array([0.2]), ntau=0.0, noise_seed=66)
+    proj_w = monitors.Projection(period=0.5, obsnoise=obs_w)
+    proj_w.gain = gain.copy()
+    cc_w = be.compile(_build_ns())
+
+    obs_w_ref = noise.Additive(nsig=np.array([0.2]), ntau=0.0, noise_seed=66)
+    proj_w_ref = monitors.Projection(period=0.5, obsnoise=obs_w_ref)
+    proj_w_ref.gain = gain.copy()
+
+    [[(_, yw1)]] = cc_w.run(10, monitors=[proj_w], rng_mode="numpy")
+    [[(_, yw2)]] = cc_w.run(10, monitors=[proj_w], rng_mode="numpy")
+    [[(_, yw1_ref)]] = be.compile(_build_ns()).run(10, monitors=[proj_w_ref], rng_mode="numpy")
+    [[(_, yw2_ref)]] = be.compile(_build_ns()).run(10, monitors=[proj_w_ref], rng_mode="numpy")
+    np.testing.assert_allclose(yw1, yw1_ref, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(yw2, yw2_ref, rtol=1e-7, atol=1e-7)
+    assert not np.allclose(yw2, yw1)
+
+    # 3. rng_mode="philox", coloured OU obsnoise (ntau > 0), seed=None
+    obs_ph = noise.Additive(nsig=np.array([0.2]), ntau=0.5, noise_seed=77)
+    proj_ph = monitors.Projection(period=0.5, obsnoise=obs_ph)
+    proj_ph.gain = gain.copy()
+    cc_ph = be.compile(_build_ns())
+
+    obs_ph_ref = noise.Additive(nsig=np.array([0.2]), ntau=0.5, noise_seed=77)
+    proj_ph_ref = monitors.Projection(period=0.5, obsnoise=obs_ph_ref)
+    proj_ph_ref.gain = gain.copy()
+
+    [[(_, yp1)]] = cc_ph.run(10, monitors=[proj_ph], rng_mode="philox")
+    [[(_, yp2)]] = cc_ph.run(10, monitors=[proj_ph], rng_mode="philox")
+    [[(_, yp1_ref)]] = be.compile(_build_ns()).run(10, monitors=[proj_ph_ref], rng_mode="philox")
+    [[(_, yp2_ref)]] = be.compile(_build_ns()).run(10, monitors=[proj_ph_ref], rng_mode="philox")
+    np.testing.assert_allclose(yp1, yp1_ref, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(yp2, yp2_ref, rtol=1e-7, atol=1e-7)
+    assert not np.allclose(yp2, yp1)
+
+    # 4. Seeded calls must remain deterministic and not mutate obsnoise live state
+    rs_snap = copy.deepcopy(obs_ou_1.random_stream.get_state())
+    eta_snap = obs_ou_1._eta.copy()
+    [[(_, ys1)]] = cc_ou.run(10, monitors=[proj_ou_1], rng_mode="numpy", seed=123)
+    [[(_, ys2)]] = cc_ou.run(10, monitors=[proj_ou_1], rng_mode="numpy", seed=123)
+    np.testing.assert_allclose(ys1, ys2, rtol=1e-7, atol=1e-7)
+    assert np.array_equal(obs_ou_1.random_stream.get_state()[1], rs_snap[1])
+    np.testing.assert_allclose(obs_ou_1._eta, eta_snap)
+
+    # 5. Bold + Projection(obsnoise) combined preserves Bold HRF stock (M-09)
+    def _build_ns_bold():
+        m_b = models.Generic2dOscillator(variables_of_interest=("V",))
+        m_b.configure()
+        sn_b = Subnetwork(
+            name="p",
+            model=m_b,
+            scheme=integrators.HeunDeterministic(dt=0.5),
+            nnodes=3,
+        ).configure()
+        return NetworkSet(subnets=[sn_b], projections=[]).configure()
+
+    bold_m = monitors.Bold(
+        period=10.0,
+        hrf_length=40.0,
+        hrf_kernel=equations.Gamma(parameters={"tau": 5.0, "n": 2, "a": 1.0}),
+    )
+    bold_ref = monitors.Bold(
+        period=10.0,
+        hrf_length=40.0,
+        hrf_kernel=equations.Gamma(parameters={"tau": 5.0, "n": 2, "a": 1.0}),
+    )
+    proj_cb = monitors.Projection(
+        period=5.0,
+        obsnoise=noise.Additive(nsig=np.array([0.2]), ntau=0.0, noise_seed=88),
+    )
+    proj_cb.gain = gain.copy()
+    cc_cb = be.compile(_build_ns_bold())
+    cc_b_ref = be.compile(_build_ns_bold())
+    [[(_, yb1)], [(_, yc1)]] = cc_cb.run(20, monitors=[bold_m, proj_cb], rng_mode="numpy")
+    [[(_, yb2)], [(_, yc2)]] = cc_cb.run(20, monitors=[bold_m, proj_cb], rng_mode="numpy")
+    [[(_, ybr1)]] = cc_b_ref.run(20, monitors=[bold_ref], rng_mode="numpy")
+    [[(_, ybr2)]] = cc_b_ref.run(20, monitors=[bold_ref], rng_mode="numpy")
+    assert yb1.shape[0] == 1 and yb2.shape[0] == 1
+    assert not np.allclose(yc2, yc1)
+    assert not np.allclose(yb2, yb1)
+    np.testing.assert_allclose(yb1, ybr1, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(yb2, ybr2, rtol=1e-7, atol=1e-7)
+
+

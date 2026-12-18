@@ -1218,3 +1218,78 @@ def test_mosaic_simulator_spatial_average_from_mask_and_local_monitor():
     sn_loc_rm.add_monitor(sa_loc_rm)
     np.testing.assert_allclose(sa_loc_rm.spatial_mean, expected_weights, rtol=1e-12, atol=1e-12)
 
+
+def test_mosaic_simulator_python_rerun_resets_recorders_and_monitors():
+    """Repeated Simulator.run() on backend='python' must reset local Recorders and monitor accumulators."""
+    from tvb.simulator import integrators, models as sim_models, monitors
+
+    # 1. Local Recorder re-run parity across python and cpp
+    for backend in ("python", "cpp"):
+        if backend == "cpp" and not _has_cpp_backend():
+            continue
+        sn = Subnetwork(
+            name="s0",
+            model=sim_models.Linear(gamma=np.array([-1.0])),
+            scheme=integrators.HeunDeterministic(dt=0.5),
+            nnodes=2,
+        )
+        sn.add_monitor(monitors.TemporalAverage(period=1.0))
+        sim = Simulator(
+            nets=NetworkSet(subnets=[sn], projections=[]),
+            simulation_length=2.0,
+            backend=backend,
+        )
+        ic1 = [np.array([[[1.0], [2.0]]], dtype=np.float64)]
+        ic2 = [np.array([[[3.0], [4.0]]], dtype=np.float64)]
+        sim.run(initial_conditions=ic1)
+        t1, y1 = sn.recorded[0]
+        t1, y1 = t1.copy(), y1.copy()
+        sim.run(initial_conditions=ic2)
+        t2, y2 = sn.recorded[0]
+        assert y1.shape == (2, 1, 2, 1) and y2.shape == (2, 1, 2, 1)
+        np.testing.assert_allclose(t2, t1, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(y2[:, 0, 0, 0], 3.0 * y1[:, 0, 0, 0], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(y2[:, 0, 1, 0], 2.0 * y1[:, 0, 1, 0], rtol=1e-5, atol=1e-5)
+
+    # 2. Global Bold re-run must not leak run-1 _stock/_interim_stock into run-2
+    sn_bold = Subnetwork(
+        name="s0",
+        model=sim_models.Linear(gamma=np.array([0.0])),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=2,
+    )
+    sim_bold = Simulator(
+        nets=NetworkSet(subnets=[sn_bold], projections=[]),
+        monitors=[monitors.Bold(period=1000.0, hrf_length=5000.0)],
+        simulation_length=3000.0,
+        backend="python",
+    )
+    sim_bold.run(initial_conditions=[np.array([[[100.0], [100.0]]], dtype=np.float64)])
+    [(t_b2, y_b2)] = sim_bold.run(
+        initial_conditions=[np.array([[[0.0], [0.0]]], dtype=np.float64)]
+    )
+    assert t_b2.shape == (3,)
+    np.testing.assert_allclose(y_b2, -0.112, rtol=1e-12, atol=1e-12)
+
+    # 3. Mid-period TemporalAverage and Projection accumulators must reset across re-runs
+    sn_ta = Subnetwork(
+        name="s0",
+        model=sim_models.Linear(gamma=np.array([0.0])),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=2,
+    )
+    proj_mon = monitors.Projection(period=1.0, obsnoise=None)
+    proj_mon.gain = np.array([[1.0, 1.0]], dtype=np.float64)
+    sim_mid = Simulator(
+        nets=NetworkSet(subnets=[sn_ta], projections=[]),
+        monitors=[monitors.TemporalAverage(period=1.0), proj_mon],
+        simulation_length=1.5,  # 3 steps: ends mid-period after step 2 emits
+        backend="python",
+    )
+    sim_mid.run(initial_conditions=[np.array([[[50.0], [50.0]]], dtype=np.float64)])
+    [(_, y_ta2), (_, y_pr2)] = sim_mid.run(
+        initial_conditions=[np.array([[[0.0], [0.0]]], dtype=np.float64)]
+    )
+    np.testing.assert_allclose(y_ta2, 0.0, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(y_pr2, 0.0, rtol=0.0, atol=1e-12)
+
