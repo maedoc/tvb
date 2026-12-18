@@ -181,6 +181,8 @@ examples.
 .. _Reproduce Gast et al. 2024 PNAS Figures: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_figure_Gast_2024_PNAS.ipynb
 .. _Wilson-Cowan Neural Mass Phase-Plane Analysis: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/remake_figure_WilsonCowan.ipynb
 .. _Custom Robinson Corticothalamic DDE Model and EEG Spectra: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/custom_model_robinson_eeg_spectra.ipynb
+.. _Reproduce Just et al. 2026 Infra-Slow IMD Figures: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_figure_Just_2026_infraslow_IMD.ipynb
+.. _Reproduce Forrester et al. 2024 Gap-Junction FC Figures: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_figure_Forrester_2024_gapjunction_FC.ipynb
 
 
 .. figure:: figures/analyze_region_corrcoef.png
@@ -576,6 +578,22 @@ Next-Generation & Mean-Field Models
       :target: `Custom Robinson Corticothalamic DDE Model and EEG Spectra`_
 
       `Custom Robinson Corticothalamic DDE Model and EEG Spectra`_
+
+
+.. figure:: figures/reproduce_figure_Just_2026_infraslow_IMD.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Just et al. 2026 Infra-Slow IMD Figures`_
+
+      `Reproduce Just et al. 2026 Infra-Slow IMD Figures`_
+
+
+.. figure:: figures/reproduce_figure_Forrester_2024_gapjunction_FC.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Forrester et al. 2024 Gap-Junction FC Figures`_
+
+      `Reproduce Forrester et al. 2024 Gap-Junction FC Figures`_
 
 
 Parameter Fitting and Autodiff
