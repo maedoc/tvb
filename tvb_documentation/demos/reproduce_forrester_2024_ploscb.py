@@ -90,11 +90,13 @@ from scipy.signal import butter, hilbert, sosfiltfilt
 from tvb.basic.neotraits.api import Final, List, NArray, Range
 from tvb.simulator import integrators, models, monitors
 from tvb.simulator.backend import has_cpp, sweep
+from tvb.simulator.backend.cpp import ir_adapters
 from tvb.simulator.mosaic import (
     Linear,
     NetworkSet,
     SigmoidalJansenRit,
     Subnetwork,
+    inter,
     intra,
 )
 
@@ -428,18 +430,25 @@ assert np.max(np.abs(_res)) < 1e-10, f"Steady-state residual too large: {np.max(
 print(f"dfun steady-state residual: {np.max(np.abs(_res)):.2e} (exact)")
 
 # %% [markdown]
-# ## 2. Biophysical Readouts & Functional Connectivity Metrics
+# ## 2. Custom `BalloonWindkesselEq17` Subnet & FC Metrics
 #
-# We implement the exact equations from the paper's *Methods* section:
+# Rather than post-processing BOLD in Python, we implement Eq. (17) of
+# Forrester et al. (2024) as a **second custom `Model` subclass** compiled to
+# TVB's C++17 `ExprVm` backend and coupled to the cortical `NextGenNMM` subnet
+# as a **multi-rate second mosaic `Subnetwork`** (`ctx`: `Heun dt=0.25 ms`,
+# `bold`: `RK4 dt=2.0 ms`) via an identity `inter(ctx, bold, "R_E", "x", ...)`
+# projection! Both neural and hemodynamic dynamics integrate simultaneously in
+# one C++17 kernel with per-subnet `TemporalAverage` monitors (`4 ms` neural,
+# `20 ms` hemodynamic).
 #
 # 1. **Balloon–Windkessel BOLD (Eq. 17)**:
 #    $$\dot{x} = S(t) - k x - \gamma(f - 1), \quad \dot{f} = x,$$
 #    $$\tau_{\mathrm{BOLD}}\dot{v} = f - v^{1/\alpha}, \qquad \tau_{\mathrm{BOLD}}\dot{q} = \frac{f}{\rho}\bigl[1 - (1-\rho)^{1/f}\bigr] - q\,v^{1/\alpha - 1},$$
 #    with $\rho=0.34$, $\tau_{\mathrm{BOLD}}=2\;\mathrm{s}$, $k=0.65\;\mathrm{s^{-1}}$,
 #    $\gamma=0.41\;\mathrm{s^{-2}}$, $\alpha=0.32$. The paper omits the algebraic
-#    readout line; we use the standard 3T Obata et al. (2004) / Heinzle et al. (2016)
+#    readout line; we apply the standard 3T Obata et al. (2004) / Heinzle et al. (2016)
 #    expression $y = V_0[k_1(1-q) + k_2(1-q/v) + k_3(1-v)]$ with $V_0 = 0.04$,
-#    $k_1 = 7\rho$, $k_2 = 2$, $k_3 = 2\rho - 0.2$ (and z-score before Pearson FC).
+#    $k_1 = 7\rho$, $k_2 = 2$, $k_3 = 2\rho - 0.2$ directly to the recorded `(v, q)`.
 # 2. **Global Interaction Measure / GIM (Eq. 15)** for single-component simulated
 #    time series (1.0 s Hanning windows, 50% overlap, band-pass filtered first).
 # 3. **Phase-Locking Value / PLV (Eq. 16)** from both $\mathrm{Hilbert}(R_E)$ and
@@ -453,77 +462,69 @@ print(f"dfun steady-state residual: {np.max(np.abs(_res)):.2e} (exact)")
 #    and leading eigenvectors.
 
 # %%
-def balloon_windkessel_eq17(
-    S,
-    dt_s,
-    *,
-    rho=0.34,
-    tau_bold=2.0,
-    k=0.65,
-    gamma=0.41,
-    alpha=0.32,
-    V0=0.04,
-    epsilon=1.0,
-    substeps=1,
-):
-    """Integrate Eq. (17) Balloon–Windkessel ODEs via vectorized RK4.
+class BalloonWindkesselEq17(models.Model):
+    """Eq. (17) Balloon–Windkessel ODEs (Forrester et al. 2024) in TVB ms units.
 
-    Parameters
-    ----------
-    S : ndarray, shape (T, N)
-        Neural drive (excitatory firing rate R_E(t)).
-    dt_s : float
-        Sampling step of S in seconds.
+    Designed to run as a second mosaic ``Subnetwork`` driven by ``ctx.R_E`` via
+    ``inter(ctx, bold, "R_E", "x", weights=np.eye(N), ...)``.
     """
-    S = np.asarray(S, dtype=np.float64)
-    n_t, n_n = S.shape
-    h = dt_s / substeps
-    inv_tau = 1.0 / tau_bold
-    inv_alpha = 1.0 / alpha
-    log_one_minus_rho = np.log(1.0 - rho)
 
-    # 3T Obata (2004) readout coefficients (Eq. 17 cites [62, 63])
+    rho = NArray(default=np.array([0.34]), domain=Range(lo=0.05, hi=0.95, step=0.01))
+    tau_bold = NArray(default=np.array([2.0]), domain=Range(lo=0.2, hi=5.0, step=0.1))
+    k_bw = NArray(default=np.array([0.65]), domain=Range(lo=0.1, hi=2.0, step=0.05))
+    gamma_bw = NArray(default=np.array([0.41]), domain=Range(lo=0.05, hi=2.0, step=0.05))
+    alpha_bw = NArray(default=np.array([0.32]), domain=Range(lo=0.1, hi=1.0, step=0.02))
+    epsilon_bw = NArray(default=np.array([1.0]), domain=Range(lo=0.1, hi=5.0, step=0.1))
+
+    state_variables = ("x", "f", "v", "q")
+    _nvar = 4
+    cvar = np.array([0], dtype=np.int32)
+    coupling_terms = Final(default=["S_drive"])
+    parameter_names = List(
+        of=str, default="rho tau_bold k_bw gamma_bw alpha_bw epsilon_bw".split()
+    )
+    state_variable_dfuns = Final(
+        default={
+            "x": "1e-3 * (epsilon_bw * S_drive - k_bw * x - gamma_bw * (f - 1.0))",
+            "f": "1e-3 * x",
+            "v": "1e-3 / tau_bold * (f - pow(max(v, 1e-4), 1.0 / alpha_bw))",
+            "q": "1e-3 / tau_bold * (max(f, 1e-4) / rho * (1.0 - exp(log(1.0 - rho) / max(f, 1.0))) - q * pow(max(v, 1e-4), 1.0 / alpha_bw - 1.0))",
+        }
+    )
+    variables_of_interest = List(of=str, choices=state_variables, default=("v", "q"))
+    state_variable_range = Final(
+        default={
+            "x": np.array([-1.0, 1.0]),
+            "f": np.array([0.5, 2.0]),
+            "v": np.array([0.5, 2.0]),
+            "q": np.array([0.5, 2.0]),
+        }
+    )
+
+    def dfun(self, state_variables, coupling, local_coupling=0.0):
+        """NumPy reference RHS matching `state_variable_dfuns` (time in ms)."""
+        x, f, v, q = state_variables
+        S = coupling[0, :]
+        fs = np.maximum(f, 1e-4)
+        vs = np.maximum(v, 1e-4)
+        v_out = vs ** (1.0 / self.alpha_bw)
+        d = np.empty_like(state_variables)
+        d[0] = 1e-3 * (self.epsilon_bw * S - self.k_bw * x - self.gamma_bw * (f - 1.0))
+        d[1] = 1e-3 * x
+        d[2] = 1e-3 / self.tau_bold * (f - v_out)
+        d[3] = 1e-3 / self.tau_bold * (
+            fs / self.rho * (1.0 - (1.0 - self.rho) ** (1.0 / fs)) - q * v_out / vs
+        )
+        return d
+
+
+def bold_readout_obata(v, q, *, rho=0.34, V0=0.04):
+    """Algebraic 3T Obata (2004) fractional BOLD readout from Eq. (17) (v, q)."""
     k1 = 7.0 * rho
     k2 = 2.0
     k3 = 2.0 * rho - 0.2
-
-    x = np.zeros(n_n, dtype=np.float64)
-    f = np.ones(n_n, dtype=np.float64)
-    v = np.ones(n_n, dtype=np.float64)
-    q = np.ones(n_n, dtype=np.float64)
-
-    def rhs(xx, ff, vv, qq, ss):
-        ff_s = np.maximum(ff, 1e-4)
-        vv_s = np.maximum(vv, 1e-4)
-        v_out = vv_s ** inv_alpha
-        extr = -np.expm1(log_one_minus_rho / ff_s)
-        dx = epsilon * ss - k * xx - gamma * (ff - 1.0)
-        df = xx
-        dv = inv_tau * (ff - v_out)
-        dq = inv_tau * (ff_s / rho * extr - qq * v_out / vv_s)
-        return dx, df, dv, dq
-
-    bold = np.empty((n_t, n_n), dtype=np.float64)
-    for t in range(n_t):
-        ss = S[t]
-        for _ in range(substeps):
-            dx1, df1, dv1, dq1 = rhs(x, f, v, q, ss)
-            dx2, df2, dv2, dq2 = rhs(
-                x + 0.5 * h * dx1, f + 0.5 * h * df1, v + 0.5 * h * dv1, q + 0.5 * h * dq1, ss
-            )
-            dx3, df3, dv3, dq3 = rhs(
-                x + 0.5 * h * dx2, f + 0.5 * h * df2, v + 0.5 * h * dv2, q + 0.5 * h * dq2, ss
-            )
-            dx4, df4, dv4, dq4 = rhs(
-                x + h * dx3, f + h * df3, v + h * dv3, q + h * dq3, ss
-            )
-            x += (h / 6.0) * (dx1 + 2.0 * dx2 + 2.0 * dx3 + dx4)
-            f += (h / 6.0) * (df1 + 2.0 * df2 + 2.0 * df3 + df4)
-            v += (h / 6.0) * (dv1 + 2.0 * dv2 + 2.0 * dv3 + dv4)
-            q += (h / 6.0) * (dq1 + 2.0 * dq2 + 2.0 * dq3 + dq4)
-        vv_s = np.maximum(v, 1e-4)
-        bold[t] = V0 * (k1 * (1.0 - q) + k2 * (1.0 - q / vv_s) + k3 * (1.0 - vv_s))
-    return bold
+    vv = np.maximum(v, 1e-4)
+    return V0 * (k1 * (1.0 - q) + k2 * (1.0 - q / vv) + k3 * (1.0 - vv))
 
 
 def bandpass_filter(sig, fs, band, order=4):
@@ -763,26 +764,49 @@ RUN_SPECS = [
     ("gap_high", 0.05, 0.125, 0.2),
 ]
 
-def build_nextgen_net(dt_ms=DT_MS):
-    m = NextGenNMM()
-    sn = Subnetwork(
+BOLD_PERIOD_MS = 20.0  # 50 Hz hemodynamic monitor on second mosaic subnet
+DT_BOLD_S = BOLD_PERIOD_MS * 1e-3
+
+
+def build_nextgen_net(dt_ms=DT_MS, with_bold=True):
+    """Build multi-rate mosaic: `ctx` (NextGenNMM) -> `bold` (BalloonWindkesselEq17)."""
+    sn_ctx = Subnetwork(
         name="ctx",
-        model=m,
+        model=NextGenNMM(),
         nnodes=N_NODES,
         scheme=integrators.HeunDeterministic(dt=dt_ms),
     )
-    sn.projections = [
-        intra(sn, "R_E", "R_E", weights=W_NORM, lengths=D_mm, cv=SPEED_MM_MS, coupling=Linear(a=np.array([1.0])))
+    sn_ctx.projections = [
+        intra(sn_ctx, "R_E", "R_E", weights=W_NORM, lengths=D_mm, cv=SPEED_MM_MS, coupling=Linear(a=np.array([1.0])))
     ]
-    return NetworkSet(subnets=[sn]).configure()
+    if not with_bold:
+        return NetworkSet(subnets=[sn_ctx]).configure()
+    sn_bold = Subnetwork(
+        name="bold",
+        model=BalloonWindkesselEq17(variables_of_interest=("v", "q")),
+        nnodes=N_NODES,
+        scheme=integrators.RungeKutta4thOrderDeterministic(dt=2.0),
+    )
+    p_bold = inter(
+        sn_ctx,
+        sn_bold,
+        "R_E",
+        "x",
+        weights=np.eye(N_NODES),
+        lengths=np.zeros((N_NODES, N_NODES)),
+        cv=10.0,
+        coupling=Linear(a=np.array([1.0])),
+    )
+    return NetworkSet(subnets=[sn_ctx, sn_bold], projections=[p_bold]).configure()
 
 
 # Brief dt-convergence check (5 s on default parameters)
-print("Running dt-sensitivity check (0.5 ms vs 0.25 ms)...")
+print("Running dt-sensitivity check (0.5 ms vs 0.25 ms)...", flush=True)
 _ic_def = initial_state_from_emode(W_NORM, ss_default).astype(np.float32)
+_ic_bold = np.array([[0.0], [1.0], [1.0], [1.0]], dtype=np.float32).repeat(N_NODES, axis=1)
 _traces_dt = {}
 for _dt in [0.5, 0.25]:
-    _net_chk = build_nextgen_net(dt_ms=_dt)
+    _net_chk = build_nextgen_net(dt_ms=_dt, with_bold=False)
     _sw_chk = sweep(
         _net_chk,
         nstep=int(round(5000.0 / _dt)),
@@ -796,21 +820,20 @@ for _dt in [0.5, 0.25]:
     print(f"  dt={_dt:.2f} ms: finite={np.isfinite(_re).all()}, R_E in [{_re.min():.3f}, {_re.max():.3f}]")
 
 _corr_dt = np.corrcoef(_traces_dt[0.5].ravel(), _traces_dt[0.25].ravel())[0, 1]
-print(f"  Correlation(dt=0.5 ms, dt=0.25 ms) over 5 s = {_corr_dt:.6f}")
+print(f"  Correlation(dt=0.5 ms, dt=0.25 ms) over 5 s = {_corr_dt:.6f}", flush=True)
 
-# Run all 4 near-Hopf NextGenNMM configs (no_gap, default, gap_mid, gap_high)
-# in ONE vectorized 4-lane C++17 SIMD sweep!
 NEAR_HOPF_SPECS = [
     ("no_gap", 0.00, 0.000),
     ("default", 0.01, 0.025),
     ("gap_mid", 0.03, 0.075),
     ("gap_high", 0.05, 0.125),
 ]
+
 # Optional scratch cache (FORRESTER_CACHE_DIR) to avoid re-running 1000 s sweeps when iterating on plots
 _CACHE_DIR_ENV = os.environ.get("FORRESTER_CACHE_DIR", "").strip()
-_CACHE_PATH = (pathlib.Path(_CACHE_DIR_ENV) / f"sim_cache_T{int(T_SIM_S)}.npz") if _CACHE_DIR_ENV else None
+_CACHE_PATH = (pathlib.Path(_CACHE_DIR_ENV) / f"sim_cache_mosaic_T{int(T_SIM_S)}.npz") if _CACHE_DIR_ENV else None
 if _CACHE_PATH and _CACHE_PATH.exists():
-    print(f"Loading cached simulations from {_CACHE_PATH}...", flush=True)
+    print(f"Loading cached mosaic simulations from {_CACHE_PATH}...", flush=True)
     _cz = np.load(_CACHE_PATH)
     sim_data = {}
     for key, kvEE, kvII in NEAR_HOPF_SPECS:
@@ -824,28 +847,33 @@ if _CACHE_PATH and _CACHE_PATH.exists():
         "kv_EE": 0.01, "kv_II": 0.025, "k_ext": 0.5,
         "ss": homogeneous_steady_state(kv_EE=0.01, kv_II=0.025, k_ext=0.5),
     }
+    bold_default = _cz["bold_default"].astype(np.float64)
+    bold_nogap = _cz["bold_nogap"].astype(np.float64)
     jr_psp = _cz["jr_psp"]
     t_s = np.arange(sim_data["default"]["RE"].shape[0]) / FS_HZ
     burn_idx = int(round(BURN_IN_S * FS_HZ))
 else:
-    net_ng = build_nextgen_net(dt_ms=DT_MS)
+    net_ng = build_nextgen_net(dt_ms=DT_MS, with_bold=True)
     n_steps = int(round((T_SIM_S * 1000.0) / DT_MS))
     ic_shared = initial_state_from_emode(W_NORM, ss_default).astype(np.float32)
 
     t_wall_total = time.perf_counter()
-    print(f"Launching 4-lane SIMD sweep (T={T_SIM_S:.0f} s, Heun dt={DT_MS} ms)...", flush=True)
-    sw_4 = sweep(
+    print(f"Launching 2-subnet multi-rate 4-lane SIMD sweep (ctx Heun dt={DT_MS} ms + bold RK4 dt=2.0 ms, T={T_SIM_S:.0f} s)...", flush=True)
+    sw_4 = ir_adapters.run_ir_sweep_result(
         net_ng,
-        nstep=n_steps,
-        monitors=[monitors.TemporalAverage(period=MON_PERIOD_MS)],
-        params={
+        n_steps,
+        {
             "ctx.kv_EE": np.array([s[1] for s in NEAR_HOPF_SPECS], dtype=np.float32),
             "ctx.kv_II": np.array([s[2] for s in NEAR_HOPF_SPECS], dtype=np.float32),
         },
-        initial_states=[ic_shared],
+        subnet_monitors={
+            "ctx": [monitors.TemporalAverage(period=MON_PERIOD_MS)],
+            "bold": [monitors.TemporalAverage(period=BOLD_PERIOD_MS)],
+        },
+        initial_states=[ic_shared, _ic_bold],
         device="cpu",
     )
-    print(f"4-lane SIMD sweep finished in {time.perf_counter() - t_wall_total:.2f} s", flush=True)
+    print(f"4-lane multi-rate mosaic sweep finished in {time.perf_counter() - t_wall_total:.2f} s", flush=True)
 
     sim_data = {}
     for idx_s, (key, kvEE, kvII) in enumerate(NEAR_HOPF_SPECS):
@@ -866,6 +894,17 @@ else:
             f"V_E=[{VE.min():.3f}, {VE.max():.3f}]",
             flush=True,
         )
+
+    # Read synthetic BOLD directly from the second C++ mosaic subnet (v, q)!
+    bold_nogap = bold_readout_obata(
+        sw_4.tavg["bold"][0, :, 0, :, 0].astype(np.float64),
+        sw_4.tavg["bold"][0, :, 1, :, 0].astype(np.float64),
+    )
+    bold_default = bold_readout_obata(
+        sw_4.tavg["bold"][1, :, 0, :, 0].astype(np.float64),
+        sw_4.tavg["bold"][1, :, 1, :, 0].astype(np.float64),
+    )
+    print(f"  [bold subnet] shape={bold_default.shape}, finite={np.isfinite(bold_default).all()}, range=[{bold_default.min():.4f}, {bold_default.max():.4f}]", flush=True)
 
     # Dedicated RK4 dt=0.10 ms run for the stiff nonlinear regime (k_ext=0.5, Fig. 8B).
     # In this regime the excitatory firing rate emits sharp bursts up to R_E ~ 242;
@@ -909,7 +948,7 @@ else:
         flush=True,
     )
 
-    print(f"Total NextGenNMM simulation wall time: {time.perf_counter() - t_wall_total:.2f} s", flush=True)
+    print(f"Total NextGenNMM (+ bold subnet) wall time: {time.perf_counter() - t_wall_total:.2f} s", flush=True)
     t_s = np.arange(sim_data["default"]["RE"].shape[0]) / FS_HZ
     burn_idx = int(round(BURN_IN_S * FS_HZ))
 
@@ -982,9 +1021,11 @@ else:
             _CACHE_PATH,
             **{f"{k}_RE": sim_data[k]["RE"].astype(np.float32) for k in sim_data},
             **{f"{k}_VE": sim_data[k]["VE"].astype(np.float32) for k in sim_data},
+            bold_default=bold_default.astype(np.float32),
+            bold_nogap=bold_nogap.astype(np.float32),
             jr_psp=jr_psp.astype(np.float32),
         )
-        print(f"Saved simulation cache to {_CACHE_PATH}", flush=True)
+        print(f"Saved mosaic simulation cache to {_CACHE_PATH}", flush=True)
 
 # %% [markdown]
 # ## 4. Precompute Shared FC Matrices & Synthetic BOLD Signals
@@ -1017,11 +1058,7 @@ else:
 
 TARGET_ALPHA = EMP_MEG_FC[ALPHA_IDX] if HAS_EMPIRICAL else fc_8bands["gap_mid"][ALPHA_IDX]
 
-# Balloon–Windkessel BOLD for default & no_gap (downsample R_E to 50 Hz -> dt_s=0.02 s)
-BOLD_DS = 5
-DT_BOLD_S = MON_PERIOD_MS * 1e-3 * BOLD_DS
-bold_default = balloon_windkessel_eq17(sim_data["default"]["RE"][::BOLD_DS], DT_BOLD_S)
-bold_nogap = balloon_windkessel_eq17(sim_data["no_gap"]["RE"][::BOLD_DS], DT_BOLD_S)
+# BOLD time series already integrated inside the C++ `bold` mosaic subnet!
 t_bold_s = np.arange(bold_default.shape[0]) * DT_BOLD_S
 bold_burn = int(round(20.0 / DT_BOLD_S))
 fc_bold_sim = pearson_fc(bold_default[bold_burn:])

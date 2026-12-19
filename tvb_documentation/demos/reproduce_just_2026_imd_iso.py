@@ -69,11 +69,13 @@ from scipy.signal import butter, hilbert, sosfiltfilt, welch
 from tvb.basic.neotraits.api import Final, List, NArray, Range
 from tvb.simulator import integrators, models, monitors
 from tvb.simulator.backend import has_cpp, sweep
+from tvb.simulator.backend.cpp import ir_adapters
 from tvb.simulator.mosaic import (
     Linear,
     NetworkSet,
     SigmoidalJansenRit,
     Subnetwork,
+    inter,
     intra,
 )
 
@@ -125,83 +127,118 @@ def jr_sigmoid_s(v):
     return 5.0 / (1.0 + np.exp(JR_R * (JR_V0 - v)))
 
 
-def balloon_windkessel_appendix_d(x_drive_s, dt_s, *, transient_s=5.0):
-    """Exact Appendix D (Eqs. D.1–D.6, Table D.1) Balloon–Windkessel forward model.
+class BalloonWindkesselAppD(models.Model):
+    """Exact Appendix D (Eqs. D.1–D.4, Table D.1) as a second mosaic ``Subnetwork``.
 
-    Parameters
-    ----------
-    x_drive_s : ndarray, shape (T, N)
-        Total excitatory synaptic drive X(t) in s^-1 (Eq. 10 numerator).
-    dt_s : float
-        Sampling period of x_drive_s in seconds.
+    Coupled from the neural subnet via two zero-delay ``inter`` projections:
+      - ``y0_in``   <- ``neural.y0`` (identity; local excitatory feedback C2 * σ(C1 * y0))
+      - ``c_net_s`` <- ``G * W @ σ(y1 - y2)`` in s^-1 (SigmoidalJansenRit, cmax=5.0)
     """
-    X = np.asarray(x_drive_s, dtype=np.float64)
-    n_t, n_n = X.shape
-    tr_idx = min(n_t - 1, int(round(transient_s / dt_s)))
-    X0 = np.maximum(X[tr_idx:].mean(axis=0, keepdims=True), 1e-12)
-    xn = X / X0  # normalized drive x'_n(t)
 
-    # Table D.1 parameters
-    gamma = 0.41
-    kappa = 0.65
-    tau = 0.98
-    alpha = 0.32
-    E0 = 0.4
-    V0 = 0.04
-    nu0 = 40.3
-    TE = 0.04
-    eps = 1.43
-    r0 = 25.0
-    # Eq. (D.6) verbatim
+    p_bar = NArray(default=np.array([250.0]), domain=Range(lo=50.0, hi=500.0, step=1.0))
+    dP = NArray(default=np.array([0.0]), domain=Range(lo=0.0, hi=100.0, step=1.0))
+    u_het = NArray(default=np.array([0.0]), domain=Range(lo=-1.0, hi=1.0, step=0.01))
+    X0_est = NArray(default=np.array([750.0]), domain=Range(lo=100.0, hi=2000.0, step=10.0))
+    gamma_bw = NArray(default=np.array([0.41]))
+    kappa_bw = NArray(default=np.array([0.65]))
+    tau_bw = NArray(default=np.array([0.98]))
+    alpha_bw = NArray(default=np.array([0.32]))
+    E0_bw = NArray(default=np.array([0.4]))
+
+    state_variables = ("s_bw", "f_bw", "v_bw", "q_bw")
+    _nvar = 4
+    cvar = np.array([0, 1], dtype=np.int32)
+    coupling_terms = Final(default=["y0_in", "c_net_s"])
+    parameter_names = List(
+        of=str,
+        default="p_bar dP u_het X0_est gamma_bw kappa_bw tau_bw alpha_bw E0_bw".split(),
+    )
+    state_variable_dfuns = Final(
+        default={
+            "s_bw": "1e-3 * ((((p_bar + dP * u_het) + c_net_s + 108.0 * (5.0 / (1.0 + exp(0.56 * (6.0 - 135.0 * y0_in))))) / max(X0_est, 1e-6) - 1.0) - kappa_bw * (s_bw - 1.0) - gamma_bw * (f_bw - 1.0))",
+            "f_bw": "1e-3 * (s_bw - 1.0)",
+            "v_bw": "1e-3 / tau_bw * (f_bw - pow(max(v_bw, 1e-4), 1.0 / alpha_bw))",
+            "q_bw": "1e-3 / tau_bw * (max(f_bw, 1e-4) * (1.0 - exp(log(1.0 - E0_bw) / max(f_bw, 1e-4))) / E0_bw - pow(max(v_bw, 1e-4), 1.0 / alpha_bw - 1.0) * q_bw)",
+        }
+    )
+    variables_of_interest = List(of=str, choices=state_variables, default=("v_bw", "q_bw"))
+    state_variable_range = Final(default={k: np.array([0.5, 2.0]) for k in state_variables})
+
+    def dfun(self, state_variables, coupling, local_coupling=0.0):
+        s, f, v, q = state_variables
+        y0_in, c_net_s = coupling[0, :], coupling[1, :]
+        X_exc = (self.p_bar + self.dP * self.u_het) + c_net_s + 108.0 * jr_sigmoid_s(135.0 * y0_in)
+        xn = X_exc / np.maximum(self.X0_est, 1e-6)
+        fs = np.maximum(f, 1e-4)
+        vs = np.maximum(v, 1e-4)
+        v_out = vs ** (1.0 / self.alpha_bw)
+        d = np.empty_like(state_variables)
+        d[0] = 1e-3 * ((xn - 1.0) - self.kappa_bw * (s - 1.0) - self.gamma_bw * (f - 1.0))
+        d[1] = 1e-3 * (s - 1.0)
+        d[2] = 1e-3 / self.tau_bw * (f - v_out)
+        d[3] = 1e-3 / self.tau_bw * (fs * (1.0 - (1.0 - self.E0_bw) ** (1.0 / fs)) / self.E0_bw - v_out * q / vs)
+        return d
+
+
+class ForcedBalloonWindkesselAppD(models.Model):
+    """Appendix D Balloon–Windkessel subnet for the forced single JR column (Figs. 2, 3B).
+
+    Coupled via two ``inter`` projections from ``col``:
+      - ``y0_in``    <- ``col.y0`` (identity)
+      - ``c_osc_in`` <- ``col.c_osc`` (identity, unit-amplitude cosine carrier)
+    """
+
+    p_bar = NArray(default=np.array([200.0]), domain=Range(lo=50.0, hi=500.0, step=1.0))
+    A_ext = NArray(default=np.array([0.0]), domain=Range(lo=0.0, hi=300.0, step=1.0))
+    X0_est = NArray(default=np.array([620.0]), domain=Range(lo=100.0, hi=2000.0, step=10.0))
+    gamma_bw = NArray(default=np.array([0.41]))
+    kappa_bw = NArray(default=np.array([0.65]))
+    tau_bw = NArray(default=np.array([0.98]))
+    alpha_bw = NArray(default=np.array([0.32]))
+    E0_bw = NArray(default=np.array([0.4]))
+
+    state_variables = ("s_bw", "f_bw", "v_bw", "q_bw")
+    _nvar = 4
+    cvar = np.array([0, 1], dtype=np.int32)
+    coupling_terms = Final(default=["y0_in", "c_osc_in"])
+    parameter_names = List(
+        of=str,
+        default="p_bar A_ext X0_est gamma_bw kappa_bw tau_bw alpha_bw E0_bw".split(),
+    )
+    state_variable_dfuns = Final(
+        default={
+            "s_bw": "1e-3 * (((p_bar + A_ext * c_osc_in + 108.0 * (5.0 / (1.0 + exp(0.56 * (6.0 - 135.0 * y0_in))))) / max(X0_est, 1e-6) - 1.0) - kappa_bw * (s_bw - 1.0) - gamma_bw * (f_bw - 1.0))",
+            "f_bw": "1e-3 * (s_bw - 1.0)",
+            "v_bw": "1e-3 / tau_bw * (f_bw - pow(max(v_bw, 1e-4), 1.0 / alpha_bw))",
+            "q_bw": "1e-3 / tau_bw * (max(f_bw, 1e-4) * (1.0 - exp(log(1.0 - E0_bw) / max(f_bw, 1e-4))) / E0_bw - pow(max(v_bw, 1e-4), 1.0 / alpha_bw - 1.0) * q_bw)",
+        }
+    )
+    variables_of_interest = List(of=str, choices=state_variables, default=("v_bw", "q_bw"))
+    state_variable_range = Final(default={k: np.array([0.5, 2.0]) for k in state_variables})
+
+    def dfun(self, state_variables, coupling, local_coupling=0.0):
+        s, f, v, q = state_variables
+        y0_in, c_osc_in = coupling[0, :], coupling[1, :]
+        X_exc = self.p_bar + self.A_ext * c_osc_in + 108.0 * jr_sigmoid_s(135.0 * y0_in)
+        xn = X_exc / np.maximum(self.X0_est, 1e-6)
+        fs = np.maximum(f, 1e-4)
+        vs = np.maximum(v, 1e-4)
+        v_out = vs ** (1.0 / self.alpha_bw)
+        d = np.empty_like(state_variables)
+        d[0] = 1e-3 * ((xn - 1.0) - self.kappa_bw * (s - 1.0) - self.gamma_bw * (f - 1.0))
+        d[1] = 1e-3 * (s - 1.0)
+        d[2] = 1e-3 / self.tau_bw * (f - v_out)
+        d[3] = 1e-3 / self.tau_bw * (fs * (1.0 - (1.0 - self.E0_bw) ** (1.0 / fs)) / self.E0_bw - v_out * q / vs)
+        return d
+
+
+def bold_readout_app_d(v, q, *, E0=0.4, V0=0.04, nu0=40.3, TE=0.04, eps=1.43, r0=25.0):
+    """Exact algebraic BOLD readout (Eqs. D.5–D.6, Table D.1) from (v, q)."""
     k1 = 4.3 * nu0 * E0 * TE
     k2 = eps * r0 * E0 * TE
     k3 = eps - 1.0
-
-    inv_tau = 1.0 / tau
-    inv_alpha = 1.0 / alpha
-    log_1mE0 = np.log(1.0 - E0)
-
-    s = np.ones(n_n, dtype=np.float64)
-    f = np.ones(n_n, dtype=np.float64)
-    v = np.ones(n_n, dtype=np.float64)
-    q = np.ones(n_n, dtype=np.float64)
-
-    def rhs(ss, ff, vv, qq, uu):
-        ff_s = np.maximum(ff, 1e-4)
-        vv_s = np.maximum(vv, 1e-4)
-        v_out = vv_s ** inv_alpha
-        extr = -np.expm1(log_1mE0 / ff_s)
-        ds = (uu - 1.0) - kappa * (ss - 1.0) - gamma * (ff - 1.0)
-        df = ss - 1.0
-        dv = inv_tau * (ff - v_out)
-        dq = inv_tau * (ff_s * extr / E0 - v_out * qq / vv_s)
-        return ds, df, dv, dq
-
-    bold = np.empty((n_t, n_n), dtype=np.float64)
-    h = dt_s
-    for t in range(n_t):
-        uu = xn[t]
-        ds1, df1, dv1, dq1 = rhs(s, f, v, q, uu)
-        ds2, df2, dv2, dq2 = rhs(s + 0.5 * h * ds1, f + 0.5 * h * df1, v + 0.5 * h * dv1, q + 0.5 * h * dq1, uu)
-        ds3, df3, dv3, dq3 = rhs(s + 0.5 * h * ds2, f + 0.5 * h * df2, v + 0.5 * h * dv2, q + 0.5 * h * dq2, uu)
-        ds4, df4, dv4, dq4 = rhs(s + h * ds3, f + h * df3, v + h * dv3, q + h * dq3, uu)
-        s += (h / 6.0) * (ds1 + 2.0 * ds2 + 2.0 * ds3 + ds4)
-        f += (h / 6.0) * (df1 + 2.0 * df2 + 2.0 * df3 + df4)
-        v += (h / 6.0) * (dv1 + 2.0 * dv2 + 2.0 * dv3 + dv4)
-        q += (h / 6.0) * (dq1 + 2.0 * dq2 + 2.0 * dq3 + dq4)
-        vv_s = np.maximum(v, 1e-4)
-        bold[t] = V0 * (k1 * (1.0 - q) + k2 * (1.0 - q / vv_s) + k3 * (1.0 - vv_s))
-    return bold
-
-
-# Use ds=16 (16 Hz) for BOLD integration where BW cutoff is ~0.1 Hz (160x Nyquist!).
-def bold_power_from_drive(X_s, dt_s, *, bold_transient_s=20.0, ds=16):
-    """Downsample excitatory drive, integrate BOLD, and return per-node variance."""
-    X_ds = X_s[::ds]
-    dt_ds = dt_s * ds
-    y_bold = balloon_windkessel_appendix_d(X_ds, dt_ds, transient_s=5.0)
-    b0 = min(y_bold.shape[0] - 2, int(round(bold_transient_s / dt_ds)))
-    return np.var(y_bold[b0:], axis=0), y_bold, dt_ds
+    vv = np.maximum(v, 1e-4)
+    return V0 * (k1 * (1.0 - q) + k2 * (1.0 - q / vv) + k3 * (1.0 - vv))
 
 
 def plv_pair(sig_a, sig_b):
@@ -461,7 +498,7 @@ class ForcedJansenRit(models.Model):
 
     state_variables = ("y0", "y1", "y2", "y3", "y4", "y5", "c_osc", "s_osc")
     _nvar = 8
-    cvar = np.array([0], dtype=np.int32)
+    cvar = np.array([0, 6], dtype=np.int32)
     parameter_names = List(of=str, default=["p_bar", "A_ext", "f_ext"])
     state_variable_dfuns = Final(
         default={
@@ -493,25 +530,37 @@ class ForcedJansenRit(models.Model):
         return d
 
 
-def build_forced_net(dt_ms=DT_MS):
-    sn = Subnetwork(
+def build_forced_net(dt_ms=DT_MS, with_bold=True):
+    sn_col = Subnetwork(
         name="col",
         model=ForcedJansenRit(),
         nnodes=1,
         scheme=integrators.RungeKutta4thOrderDeterministic(dt=dt_ms),
     )
-    return NetworkSet(subnets=[sn]).configure()
+    if not with_bold:
+        return NetworkSet(subnets=[sn_col]).configure()
+    sn_b = Subnetwork(
+        name="bold",
+        model=ForcedBalloonWindkesselAppD(X0_est=np.array([620.0])),
+        nnodes=1,
+        scheme=integrators.RungeKutta4thOrderDeterministic(dt=dt_ms),
+    )
+    p_y0 = inter(sn_col, sn_b, "y0", "s_bw", weights=np.ones((1, 1)), lengths=np.zeros((1, 1)), cv=10.0, coupling=Linear(a=np.array([1.0])))
+    p_co = inter(sn_col, sn_b, "c_osc", "f_bw", weights=np.ones((1, 1)), lengths=np.zeros((1, 1)), cv=10.0, coupling=Linear(a=np.array([1.0])))
+    return NetworkSet(subnets=[sn_col, sn_b], projections=[p_y0, p_co]).configure()
 
 
 # Fig. B.1: autonomous limit-cycle frequency f_JR(p) for p in [200, 300] s^-1
 p_vals_s = np.linspace(200.0, 300.0, 51)
 ic_forced = np.zeros((8, 1), dtype=np.float32)
 ic_forced[6, 0] = 1.0  # c_osc(0) = 1
+ic_bw1 = np.ones((4, 1), dtype=np.float32)
 
-net_f = build_forced_net()
+net_f_only = build_forced_net(with_bold=False)
+net_f = build_forced_net(with_bold=True)
 t0 = time.perf_counter()
 sw_b1 = sweep(
-    net_f,
+    net_f_only,
     nstep=int(round(100000.0 / DT_MS)),  # 100 s
     monitors=[monitors.TemporalAverage(period=DT_MS)],
     params={
@@ -554,20 +603,27 @@ print(
 # %%
 T_FIG2_S = 200.0 if QUICK_RUN else 800.0
 TR_FIG2_S = 50.0
+BOLD_DS_F = 16
+DT_BOLD_S = (DT_MS * BOLD_DS_F) * 1e-3
 t0 = time.perf_counter()
-sw_f2 = sweep(
+sw_f2 = ir_adapters.run_ir_sweep_result(
     net_f,
-    nstep=int(round((T_FIG2_S * 1000.0) / DT_MS)),
-    monitors=[monitors.TemporalAverage(period=DT_MS)],
-    params={
+    int(round((T_FIG2_S * 1000.0) / DT_MS)),
+    {
         "col.p_bar": np.full(3, 0.200, dtype=np.float32),
         "col.A_ext": np.array([0.0, 0.001, 0.001], dtype=np.float32),
         "col.f_ext": np.array([10.0, 10.0, 10.65], dtype=np.float32),
+        "bold.p_bar": np.full(3, 200.0, dtype=np.float32),
+        "bold.A_ext": np.array([0.0, 1.0, 1.0], dtype=np.float32),
     },
-    initial_states=[ic_forced],
+    subnet_monitors={
+        "col": [monitors.TemporalAverage(period=DT_MS)],
+        "bold": [monitors.TemporalAverage(period=DT_MS * BOLD_DS_F)],
+    },
+    initial_states=[ic_forced, ic_bw1],
     device="cpu",
 )
-print(f"Fig. 2 (3 runs x {T_FIG2_S:.0f} s) in {time.perf_counter() - t0:.2f} s")
+print(f"Fig. 2 (2-subnet mosaic, 3 runs x {T_FIG2_S:.0f} s) in {time.perf_counter() - t0:.2f} s")
 
 fig2, axes2 = plt.subplots(3, 3, figsize=(13.2, 8.6), sharex="row")
 tr_2 = int(round(TR_FIG2_S * FS_HZ))
@@ -580,17 +636,14 @@ colors2 = ["#2ca02c", "#1f77b4", "#d62728"]
 
 for ci in range(3):
     arr = sw_f2.tavg["col"][ci]
-    y0 = arr[:, 0, 0, 0].astype(np.float64)
     v = (arr[:, 1, 0, 0] - arr[:, 2, 0, 0]).astype(np.float64)
     fr = jr_sigmoid_s(v)
     t_all = np.arange(len(fr)) / FS_HZ
-    A_ev = [0.0, 1.0, 1.0][ci]
-    f_ev = [10.0, 10.0, 10.65][ci]
-    # Exact excitatory synaptic drive (Eq. 10)
-    p_t = 200.0 + A_ev * np.cos(2.0 * np.pi * f_ev * t_all)
-    X_t = p_t + JR_C2 * jr_sigmoid_s(JR_C1 * y0)
-    bold_t = balloon_windkessel_appendix_d(X_t[::4, None], 4.0 / FS_HZ, transient_s=5.0)[:, 0]
-    t_b = np.arange(len(bold_t)) * (4.0 / FS_HZ)
+    # Read BOLD directly from the second C++ mosaic subnet (v_bw, q_bw)!
+    vb = sw_f2.tavg["bold"][ci, :, 0, 0, 0].astype(np.float64)
+    qb = sw_f2.tavg["bold"][ci, :, 1, 0, 0].astype(np.float64)
+    bold_t = bold_readout_app_d(vb, qb)
+    t_b = np.arange(len(bold_t)) * DT_BOLD_S
 
     # Row 0: steady-state firing rate (10 s window)
     w0, w1 = tr_2, min(len(fr), tr_2 + int(10.0 * FS_HZ))
@@ -610,9 +663,9 @@ for ci in range(3):
     if ci == 0:
         axes2[1, ci].set_ylabel("PSD (P/Hz)")
 
-    # Row 2: BOLD signal (50–100 s or end)
-    b0 = int(round(TR_FIG2_S / (4.0 / FS_HZ)))
-    b1 = min(len(bold_t), b0 + int(round(40.0 / (4.0 / FS_HZ))))
+    # Row 2: BOLD signal (50–90 s)
+    b0 = int(round(TR_FIG2_S / DT_BOLD_S))
+    b1 = min(len(bold_t), b0 + int(round(40.0 / DT_BOLD_S)))
     axes2[2, ci].plot(t_b[b0:b1], bold_t[b0:b1] - bold_t[b0:].mean(), color=colors2[ci], lw=1.2)
     axes2[2, ci].set_xlabel("Time (s)")
     if ci == 0:
@@ -633,31 +686,47 @@ plt.show()
 
 # %%
 def run_forced_spectrogram(f_grid, A_ext_s, *, T_s=180.0, tr_s=30.0, max_f_psd=40.0, nperseg_s=40.0, compute_bold=False):
-    sw = sweep(
-        net_f,
-        nstep=int(round((T_s * 1000.0) / DT_MS)),
-        monitors=[monitors.TemporalAverage(period=DT_MS)],
-        params={
-            "col.p_bar": np.full(len(f_grid), 0.200, dtype=np.float32),
-            "col.A_ext": np.full(len(f_grid), A_ext_s * 1e-3, dtype=np.float32),
-            "col.f_ext": f_grid.astype(np.float32),
-        },
-        initial_states=[ic_forced],
-        device="cpu",
-    )
+    if compute_bold:
+        sw = ir_adapters.run_ir_sweep_result(
+            net_f,
+            int(round((T_s * 1000.0) / DT_MS)),
+            {
+                "col.p_bar": np.full(len(f_grid), 0.200, dtype=np.float32),
+                "col.A_ext": np.full(len(f_grid), A_ext_s * 1e-3, dtype=np.float32),
+                "col.f_ext": f_grid.astype(np.float32),
+                "bold.p_bar": np.full(len(f_grid), 200.0, dtype=np.float32),
+                "bold.A_ext": np.full(len(f_grid), A_ext_s, dtype=np.float32),
+            },
+            subnet_monitors={
+                "col": [monitors.TemporalAverage(period=DT_MS)],
+                "bold": [monitors.TemporalAverage(period=DT_MS * BOLD_DS_F)],
+            },
+            initial_states=[ic_forced, ic_bw1],
+            device="cpu",
+        )
+    else:
+        sw = sweep(
+            net_f_only,
+            nstep=int(round((T_s * 1000.0) / DT_MS)),
+            monitors=[monitors.TemporalAverage(period=DT_MS)],
+            params={
+                "col.p_bar": np.full(len(f_grid), 0.200, dtype=np.float32),
+                "col.A_ext": np.full(len(f_grid), A_ext_s * 1e-3, dtype=np.float32),
+                "col.f_ext": f_grid.astype(np.float32),
+            },
+            initial_states=[ic_forced],
+            device="cpu",
+        )
     i0 = int(round(tr_s * FS_HZ))
+    b0 = int(round(tr_s / DT_BOLD_S))
     nperseg = min(int(round(nperseg_s * FS_HZ)), int(round((T_s - tr_s) * FS_HZ)))
     cols = []
     bold_pow = np.zeros(len(f_grid))
     freqs_out = None
-    t_all = None
-    for idx_f, fe in enumerate(f_grid):
+    for idx_f in range(len(f_grid)):
         arr = sw.tavg["col"][idx_f]
-        y0 = arr[:, 0, 0, 0].astype(np.float64)
         v = (arr[:, 1, 0, 0] - arr[:, 2, 0, 0]).astype(np.float64)
         fr = jr_sigmoid_s(v)
-        if t_all is None:
-            t_all = np.arange(len(fr)) / FS_HZ
         f_w, P_w = welch(fr[i0:] - fr[i0:].mean(), fs=FS_HZ, nperseg=nperseg)
         fmask = f_w <= max_f_psd
         if freqs_out is None:
@@ -665,10 +734,9 @@ def run_forced_spectrogram(f_grid, A_ext_s, *, T_s=180.0, tr_s=30.0, max_f_psd=4
         lp = np.log10(np.maximum(P_w[fmask], 1e-16))
         cols.append(lp)
         if compute_bold:
-            p_t = 200.0 + A_ext_s * np.cos(2.0 * np.pi * fe * t_all)
-            X_t = p_t + JR_C2 * jr_sigmoid_s(JR_C1 * y0)
-            bp, _, _ = bold_power_from_drive(X_t[:, None], 1.0 / FS_HZ, bold_transient_s=tr_s, ds=8)
-            bold_pow[idx_f] = bp[0]
+            vb = sw.tavg["bold"][idx_f, b0:, 0, 0, 0].astype(np.float64)
+            qb = sw.tavg["bold"][idx_f, b0:, 1, 0, 0].astype(np.float64)
+            bold_pow[idx_f] = float(np.var(bold_readout_app_d(vb, qb)))
     spec = np.column_stack(cols)
     spec = (spec - spec.min()) / max(spec.max() - spec.min(), 1e-12)
     return freqs_out, spec, bold_pow
@@ -770,7 +838,7 @@ class HeteroJansenRit(models.Model):
 
     state_variables = ("y0", "y1", "y2", "y3", "y4", "y5")
     _nvar = 6
-    cvar = np.array([1, 2], dtype=np.int32)
+    cvar = np.array([1, 2, 0], dtype=np.int32)
     coupling_terms = Final(default=["c_net"])
     parameter_names = List(of=str, default=["p_bar", "dP", "u_het"])
     state_variable_dfuns = Final(
@@ -799,16 +867,16 @@ class HeteroJansenRit(models.Model):
 
 def build_two_col_net(bidirectional=False, dt_ms=DT_MS):
     m = HeteroJansenRit(u_het=np.array([-1.0, 1.0]))
-    sn = Subnetwork(
+    sn_p = Subnetwork(
         name="pair",
         model=m,
         nnodes=2,
         scheme=integrators.RungeKutta4thOrderDeterministic(dt=dt_ms),
     )
     W2 = np.array([[0.0, 1.0], [1.0, 0.0]]) if bidirectional else np.array([[0.0, 0.0], [1.0, 0.0]])
-    sn.projections = [
+    sn_p.projections = [
         intra(
-            sn,
+            sn_p,
             ("y1", "y2"),
             ("y1", "y2"),
             weights=W2,
@@ -820,46 +888,61 @@ def build_two_col_net(bidirectional=False, dt_ms=DT_MS):
             ),
         )
     ]
-    return NetworkSet(subnets=[sn]).configure()
+    sn_b = Subnetwork(
+        name="bold",
+        model=BalloonWindkesselAppD(u_het=np.array([-1.0, 1.0]), X0_est=np.array([750.0])),
+        nnodes=2,
+        scheme=integrators.RungeKutta4thOrderDeterministic(dt=dt_ms),
+    )
+    p_y0 = inter(sn_p, sn_b, "y0", "s_bw", weights=np.eye(2), lengths=np.zeros((2, 2)), cv=10.0, coupling=Linear(a=np.array([1.0])))
+    p_cn = inter(
+        sn_p, sn_b, ("y1", "y2"), "f_bw", weights=W2, lengths=np.zeros((2, 2)), cv=10.0,
+        coupling=SigmoidalJansenRit(
+            cmin=np.array([0.0]), cmax=np.array([5.0]),
+            midpoint=np.array([6.0]), r=np.array([0.56]), a=np.array([1.0]), use_classic=1,
+        ),
+    )
+    return NetworkSet(subnets=[sn_p, sn_b], projections=[p_y0, p_cn]).configure()
 
 
 def run_two_col_sweep(net, G_arr, dP_arr, *, T_s=260.0, tr_s=20.0, p_bar=250.0, receiver_only=True):
-    """Run batch of (G, ΔP) pairs for a 2-column network."""
+    """Run batch of (G, ΔP) pairs for a 2-subnet mosaic (HeteroJR -> BalloonWindkesselAppD)."""
     n = len(G_arr)
-    sw = sweep(
+    ic_p = np.zeros((6, 2), dtype=np.float32)
+    ic_b = np.ones((4, 2), dtype=np.float32)
+    sw = ir_adapters.run_ir_sweep_result(
         net,
-        nstep=int(round((T_s * 1000.0) / DT_MS)),
-        monitors=[monitors.TemporalAverage(period=DT_MS)],
-        params={
+        int(round((T_s * 1000.0) / DT_MS)),
+        {
             "pair.dP": (dP_arr * 1e-3).astype(np.float32),
+            "bold.dP": dP_arr.astype(np.float32),
             "pair.intra.a": G_arr.astype(np.float32),
+            "pair_to_bold#1.a": G_arr.astype(np.float32),
         },
+        subnet_monitors={
+            "pair": [monitors.TemporalAverage(period=DT_MS)],
+            "bold": [monitors.TemporalAverage(period=DT_MS * BOLD_DS_F)],
+        },
+        initial_states=[ic_p, ic_b],
         device="cpu",
     )
     i0 = int(round(tr_s * FS_HZ))
-    W_eff = np.array([[0.0, 0.0], [1.0, 0.0]]) if receiver_only else np.array([[0.0, 1.0], [1.0, 0.0]])
-    ds = 8
-    # Stack all n runs x 2 nodes into ONE vectorized Balloon–Windkessel call (~100x faster!)
-    t_len = sw.tavg["pair"][0].shape[0]
-    X_all_ds = np.empty(((t_len + ds - 1) // ds, 2 * n), dtype=np.float64)
+    b0 = int(round(tr_s / DT_BOLD_S))
+    bold_p = np.empty(n)
     plvs = np.empty(n)
     fr_list = []
+    bold_list = []
     for i in range(n):
         arr = sw.tavg["pair"][i]
-        y0 = arr[:, 0, :, 0].astype(np.float64)
         v = (arr[:, 1, :, 0] - arr[:, 2, :, 0]).astype(np.float64)
         fr = jr_sigmoid_s(v)
-        p_vec = np.array([p_bar - dP_arr[i], p_bar + dP_arr[i]])
-        X_ds = p_vec[None, :] + G_arr[i] * (fr[::ds] @ W_eff.T) + JR_C2 * jr_sigmoid_s(JR_C1 * y0[::ds])
-        X_all_ds[:, 2 * i : 2 * i + 2] = X_ds
+        vb = sw.tavg["bold"][i, :, 0, :, 0].astype(np.float64)
+        qb = sw.tavg["bold"][i, :, 1, :, 0].astype(np.float64)
+        yb = bold_readout_app_d(vb, qb)
+        bold_p[i] = float(np.var(yb[b0:, 1])) if receiver_only else float(np.var(yb[b0:], axis=0).mean())
         plvs[i] = plv_pair(fr[i0:, 0], fr[i0:, 1])
         fr_list.append(fr)
-    dt_b = ds / FS_HZ
-    y_bold_all = balloon_windkessel_appendix_d(X_all_ds, dt_b, transient_s=5.0)
-    b0 = min(y_bold_all.shape[0] - 2, int(round(tr_s / dt_b)))
-    var_all = np.var(y_bold_all[b0:], axis=0).reshape(n, 2)
-    bold_p = var_all[:, 1] if receiver_only else var_all.mean(axis=1)
-    bold_list = [(y_bold_all[:, 2 * i : 2 * i + 2], dt_b) for i in range(n)]
+        bold_list.append((yb, DT_BOLD_S))
     return bold_p, plvs, fr_list, bold_list
 
 
@@ -1042,15 +1125,15 @@ u_hetero = rng_wb.uniform(-1.0, 1.0, size=N_WB)
 
 def build_wb_net(dt_ms=DT_MS):
     m = HeteroJansenRit(u_het=u_hetero.copy())
-    sn = Subnetwork(
+    sn_w = Subnetwork(
         name="wb",
         model=m,
         nnodes=N_WB,
         scheme=integrators.RungeKutta4thOrderDeterministic(dt=dt_ms),
     )
-    sn.projections = [
+    sn_w.projections = [
         intra(
-            sn,
+            sn_w,
             ("y1", "y2"),
             ("y1", "y2"),
             weights=W_WB,
@@ -1062,19 +1145,36 @@ def build_wb_net(dt_ms=DT_MS):
             ),
         )
     ]
-    return NetworkSet(subnets=[sn]).configure()
+    sn_b = Subnetwork(
+        name="bold",
+        model=BalloonWindkesselAppD(u_het=u_hetero.copy(), X0_est=np.array([750.0])),
+        nnodes=N_WB,
+        scheme=integrators.RungeKutta4thOrderDeterministic(dt=dt_ms),
+    )
+    p_y0 = inter(sn_w, sn_b, "y0", "s_bw", weights=np.eye(N_WB), lengths=np.zeros((N_WB, N_WB)), cv=10.0, coupling=Linear(a=np.array([1.0])))
+    p_cn = inter(
+        sn_w, sn_b, ("y1", "y2"), "f_bw", weights=W_WB, lengths=np.zeros((N_WB, N_WB)), cv=10.0,
+        coupling=SigmoidalJansenRit(
+            cmin=np.array([0.0]), cmax=np.array([5.0]),
+            midpoint=np.array([6.0]), r=np.array([0.56]), a=np.array([1.0]), use_classic=1,
+        ),
+    )
+    return NetworkSet(subnets=[sn_w, sn_b], projections=[p_y0, p_cn]).configure()
 
 
 net_wb = build_wb_net()
-n_wb_g = 12 if QUICK_RUN else 24
+n_wb_g = 12 if QUICK_RUN else 18
 G_wb = np.linspace(0.05, 40.0, n_wb_g)
 dP_wb = np.linspace(0.5, 60.0, n_wb_g)
 GGw, DPw = np.meshgrid(G_wb, dP_wb)
 G_flat, dP_flat = GGw.ravel(), DPw.ravel()
 
-T_wb = 140.0 if QUICK_RUN else 320.0
+T_wb = 140.0 if QUICK_RUN else 260.0
 tr_wb = 40.0
 i0_wb = int(round(tr_wb * FS_HZ))
+b0_wb = int(round(tr_wb / DT_BOLD_S))
+ic_wb0 = np.zeros((6, N_WB), dtype=np.float32)
+ic_bw0 = np.ones((4, N_WB), dtype=np.float32)
 
 t0 = time.perf_counter()
 bold_wb = np.empty(len(G_flat))
@@ -1082,49 +1182,49 @@ se_wb = np.empty(len(G_flat))
 meta_wb = np.empty(len(G_flat))
 R_wb = np.empty(len(G_flat))
 
-# Run in chunks of 24 to keep RAM bounded
+# Run 2-subnet mosaic (wb + bold) in chunks of 24 to keep RAM bounded
 BATCH = 24
 for b0 in range(0, len(G_flat), BATCH):
     b1 = min(len(G_flat), b0 + BATCH)
     gb = G_flat[b0:b1]
     dpb = dP_flat[b0:b1]
-    sw_b = sweep(
+    sw_b = ir_adapters.run_ir_sweep_result(
         net_wb,
-        nstep=int(round((T_wb * 1000.0) / DT_MS)),
-        monitors=[monitors.TemporalAverage(period=DT_MS)],
-        params={
+        int(round((T_wb * 1000.0) / DT_MS)),
+        {
             "wb.dP": (dpb * 1e-3).astype(np.float32),
+            "bold.dP": dpb.astype(np.float32),
             "wb.intra.a": gb.astype(np.float32),
+            "wb_to_bold#1.a": gb.astype(np.float32),
+            "bold.X0_est": (620.0 + 3.5 * gb).astype(np.float32),
         },
+        subnet_monitors={
+            "wb": [monitors.TemporalAverage(period=DT_MS)],
+            "bold": [monitors.TemporalAverage(period=DT_MS * BOLD_DS_F)],
+        },
+        initial_states=[ic_wb0, ic_bw0],
         device="cpu",
     )
-    # Vectorized Balloon–Windkessel across the entire batch at once (~24x faster!)
-    ds = 8
-    dt_b = ds / FS_HZ
     m_b = b1 - b0
-    t_len = sw_b.tavg["wb"][0].shape[0]
-    X_batch = np.empty(((t_len + ds - 1) // ds, m_b * N_WB), dtype=np.float64)
     for k in range(m_b):
         arr = sw_b.tavg["wb"][k]
-        y0 = arr[:, 0, :, 0].astype(np.float64)
         v = (arr[:, 1, :, 0] - arr[:, 2, :, 0]).astype(np.float64)
         fr = jr_sigmoid_s(v)
-        p_vec = 250.0 + dpb[k] * u_hetero
-        X_batch[:, k * N_WB : (k + 1) * N_WB] = p_vec[None, :] + gb[k] * (fr[::ds] @ W_WB.T) + JR_C2 * jr_sigmoid_s(JR_C1 * y0[::ds])
+        vb = sw_b.tavg["bold"][k, b0_wb:, 0, :, 0].astype(np.float64)
+        qb = sw_b.tavg["bold"][k, b0_wb:, 1, :, 0].astype(np.float64)
+        yb = bold_readout_app_d(vb, qb)
         idx_out = b0 + k
+        bold_wb[idx_out] = float(np.var(yb, axis=0).mean())
         se_wb[idx_out] = alpha_spectral_entropy(fr[i0_wb:], FS_HZ, seg_s=32.0)
         r_m, r_s = kuramoto_stats(fr[i0_wb:])
         R_wb[idx_out] = r_m
         meta_wb[idx_out] = r_s
-    y_bold_b = balloon_windkessel_appendix_d(X_batch, dt_b, transient_s=5.0)
-    b_tr = min(y_bold_b.shape[0] - 2, int(round(tr_wb / dt_b)))
-    bold_wb[b0:b1] = np.var(y_bold_b[b_tr:], axis=0).reshape(m_b, N_WB).mean(axis=1)
 
 BOLD_MAP = bold_wb.reshape(n_wb_g, n_wb_g)
 SE_MAP = se_wb.reshape(n_wb_g, n_wb_g)
 META_MAP = meta_wb.reshape(n_wb_g, n_wb_g)
 R_MAP = R_wb.reshape(n_wb_g, n_wb_g)
-print(f"Fig. 6 A–D ({n_wb_g}x{n_wb_g} whole-brain grid x {T_wb:.0f} s) in {time.perf_counter() - t0:.2f} s")
+print(f"Fig. 6 A–D (2-subnet mosaic, {n_wb_g}x{n_wb_g} grid x {T_wb:.0f} s) in {time.perf_counter() - t0:.2f} s")
 
 # 4 representative operating points I–IV (Fig. 6E)
 EX_PTS = [
@@ -1133,16 +1233,23 @@ EX_PTS = [
     ("III", 40.0, 50.0),
     ("IV", 5.0, 30.0),
 ]
-mu_ex = np.array([(250.0 + dp * u_hetero) * 1e-3 for _, _, dp in EX_PTS], dtype=np.float32)
 g_ex = np.array([g for _, g, _ in EX_PTS], dtype=np.float32)
-sw_ex = sweep(
+dp_ex = np.array([dp for _, _, dp in EX_PTS], dtype=np.float32)
+sw_ex = ir_adapters.run_ir_sweep_result(
     net_wb,
-    nstep=int(round((T_wb * 1000.0) / DT_MS)),
-    monitors=[monitors.TemporalAverage(period=DT_MS)],
-    params={
-        "wb.dP": np.array([dp * 1e-3 for _, _, dp in EX_PTS], dtype=np.float32),
+    int(round((T_wb * 1000.0) / DT_MS)),
+    {
+        "wb.dP": (dp_ex * 1e-3).astype(np.float32),
+        "bold.dP": dp_ex.astype(np.float32),
         "wb.intra.a": g_ex,
+        "wb_to_bold#1.a": g_ex,
+        "bold.X0_est": (620.0 + 3.5 * g_ex).astype(np.float32),
     },
+    subnet_monitors={
+        "wb": [monitors.TemporalAverage(period=DT_MS)],
+        "bold": [monitors.TemporalAverage(period=DT_MS * BOLD_DS_F)],
+    },
+    initial_states=[ic_wb0, ic_bw0],
     device="cpu",
 )
 
@@ -1170,12 +1277,12 @@ for ci, (mat, ttl, cmap_m) in enumerate(maps6):
 rep_nodes = np.linspace(0, N_WB - 1, 5, dtype=int)
 for ci, (lbl, g_p, dp_p) in enumerate(EX_PTS):
     arr = sw_ex.tavg["wb"][ci]
-    y0 = arr[:, 0, :, 0].astype(np.float64)
     v = (arr[:, 1, :, 0] - arr[:, 2, :, 0]).astype(np.float64)
     fr = jr_sigmoid_s(v)
-    p_vec = 250.0 + dp_p * u_hetero
-    X_t = p_vec[None, :] + g_p * (fr @ W_WB.T) + JR_C2 * jr_sigmoid_s(JR_C1 * y0)
-    bp_n, _, _ = bold_power_from_drive(X_t, 1.0 / FS_HZ, bold_transient_s=tr_wb, ds=8)
+    vb = sw_ex.tavg["bold"][ci, b0_wb:, 0, :, 0].astype(np.float64)
+    qb = sw_ex.tavg["bold"][ci, b0_wb:, 1, :, 0].astype(np.float64)
+    yb = bold_readout_app_d(vb, qb)
+    bp_mean = float(np.var(yb, axis=0).mean())
     se_v = alpha_spectral_entropy(fr[i0_wb:], FS_HZ, seg_s=32.0)
     r_m, r_s = kuramoto_stats(fr[i0_wb:])
     fw_e, P_e = welch(fr[i0_wb:] - fr[i0_wb:].mean(axis=0, keepdims=True), fs=FS_HZ, nperseg=min(len(fr) - i0_wb, int(32.0 * FS_HZ)), axis=0)
@@ -1201,7 +1308,7 @@ for ci, (lbl, g_p, dp_p) in enumerate(EX_PTS):
     ax_bot.text(
         0.97,
         0.92,
-        f"SE={se_v:.3f}\n⟨R⟩={r_m:.2f}\nσR={r_s:.2f}\nBOLD={bp_n.mean():.1e}",
+        f"SE={se_v:.3f}\n⟨R⟩={r_m:.2f}\nσR={r_s:.2f}\nBOLD={bp_mean:.1e}",
         transform=ax_bot.transAxes,
         ha="right",
         va="top",
