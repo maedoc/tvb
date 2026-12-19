@@ -1139,3 +1139,35 @@ def test_voi_subsetting_bold_region_roi_and_multi_bw():
     assert "def bw_step_10ms_2(" in script_bw
     res_bw = sim_bw.run(initial_conditions=[np.full((2, 2, 1), 0.3)])
     assert not np.allclose(res_bw[0][1], res_bw[1][1])
+
+
+def test_numpy_ref_compare_cpp_classic_respects_initial_conditions():
+    """compare_cpp on a classic Simulator must apply explicit initial_conditions to C++ and Python too."""
+    from tvb.datatypes.connectivity import Connectivity
+    from tvb.simulator import coupling, simulator as classic_sim
+
+    conn = Connectivity(
+        region_labels=np.array(["a", "b"]),
+        weights=np.array([[0.0, 1.0], [1.0, 0.0]]),
+        tract_lengths=np.array([[0.0, 10.0], [10.0, 0.0]]),
+        centres=np.zeros((2, 3)),
+        speed=np.array([4.0]),
+    )
+    sim = classic_sim.Simulator(
+        model=models.Generic2dOscillator(),
+        connectivity=conn,
+        coupling=coupling.Linear(a=np.array([0.05])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(monitors.Raw(),),
+        simulation_length=5.0,
+        backend="python",
+    ).configure()
+    orig_state = sim.current_state.copy()
+    orig_hist = sim.history.buffer.copy()
+    custom_ic = np.full_like(sim.current_state, 0.75)
+
+    rep = sim.compare_cpp(initial_conditions=[custom_ic], isolated=False, also_python=True)
+    assert rep.passed, rep.summary()
+    np.testing.assert_array_equal(sim.current_state, orig_state)
+    np.testing.assert_array_equal(sim.history.buffer, orig_hist)
+

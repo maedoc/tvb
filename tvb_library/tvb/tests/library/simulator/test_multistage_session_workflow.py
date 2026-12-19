@@ -491,3 +491,45 @@ def test_exprvm_custom_model_metal_parity_and_diagnostic_events():
     runner = ir.IrRunner(sess.compiled_network, sess.monitor_plan)
     with pytest.raises(ValueError, match="n_time must be >= 0"):
         runner.export_classic_history(0, -1)
+
+
+def test_session_cache_sigmoidal_jansen_rit_legacy_live_patch_squares_a():
+    """Live-patching SigmoidalJansenRit.a with use_classic=1 and len(source_cvar)!=2 must square a."""
+    from tvb.simulator.backend.cpp import session_cache
+    from tvb.simulator.models import Generic2dOscillator
+    from tvb.simulator.mosaic import InterProjection, NetworkSet, Subnetwork
+    from tvb.simulator.mosaic.coupling import SigmoidalJansenRit
+
+    session_cache.clear_session_cache()
+    sn0 = Subnetwork(name="a", model=Generic2dOscillator(), nnodes=2, scheme=HeunDeterministic(dt=0.1))
+    sn1 = Subnetwork(name="b", model=Generic2dOscillator(), nnodes=2, scheme=HeunDeterministic(dt=0.1))
+    cf = SigmoidalJansenRit(a=np.array([1.0]), use_classic=np.array([1]))
+    proj = InterProjection(
+        source=sn0,
+        target=sn1,
+        source_cvar=[0],
+        target_cvar=[0],
+        weights=np.ones((2, 2)),
+        cfun=cf,
+        scale=1.0,
+    )
+    net = NetworkSet(subnets=[sn0, sn1], projections=[proj])
+    _ = session_cache.get_or_create_session(net, monitors=(Raw(period=0.1),))
+
+    cf.a = np.array([2.0])
+    sess_patched = session_cache.get_or_create_session(net, monitors=(Raw(period=0.1),))
+    x0 = np.full((2, 2, 1), 0.25, dtype=np.float32)
+    sess_patched.reset()
+    sess_patched.set_initial_state(0, x0)
+    sess_patched.set_initial_state(1, x0)
+    out_patched = np.asarray(sess_patched.run(5)[0][1])
+
+    session_cache.clear_session_cache()
+    sess_fresh = session_cache.get_or_create_session(net, monitors=(Raw(period=0.1),))
+    sess_fresh.reset()
+    sess_fresh.set_initial_state(0, x0)
+    sess_fresh.set_initial_state(1, x0)
+    out_fresh = np.asarray(sess_fresh.run(5)[0][1])
+
+    np.testing.assert_allclose(out_patched, out_fresh, rtol=1e-7, atol=1e-7)
+

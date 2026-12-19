@@ -523,3 +523,84 @@ def test_integrators_stimulus_masked_for_non_integrated_variables():
         numpy.testing.assert_allclose(data[:, 1:, :, :], 0.0, atol=1e-12)
         numpy.testing.assert_allclose(data[:, 0, 1, 0], 0.0, atol=1e-12)
 
+
+def test_integrators_scipy_ode_rebind_on_reuse_and_shape_change():
+    """Reusing a SciPyODEBase integrator across models/shapes must rebind the backing scipy.integrate.ode."""
+    from tvb.datatypes import connectivity
+    from tvb.simulator import coupling, models, monitors, simulator
+
+    def make_conn(n_nodes=4):
+        c = connectivity.Connectivity(
+            weights=numpy.full((n_nodes, n_nodes), 0.1) * (1.0 - numpy.eye(n_nodes)),
+            tract_lengths=numpy.full((n_nodes, n_nodes), 10.0) * (1.0 - numpy.eye(n_nodes)),
+            region_labels=numpy.array([f"R{i}" for i in range(n_nodes)]),
+            centres=numpy.zeros((n_nodes, 3)),
+            speed=numpy.array([3.0]),
+        )
+        c.configure()
+        c.set_idelays(0.1)
+        return c
+
+    c4 = make_conn(4)
+    ic4 = numpy.repeat(numpy.linspace(-0.2, 0.2, 8).reshape(1, 2, 4, 1), c4.horizon, axis=0)
+    reused = integrators.Dopri5(dt=0.1)
+
+    s1 = simulator.Simulator(
+        model=models.Generic2dOscillator(),
+        connectivity=c4,
+        coupling=coupling.Linear(a=numpy.array([0.05])),
+        integrator=reused,
+        monitors=(monitors.Raw(),),
+        initial_conditions=ic4.copy(),
+        backend="python",
+    ).configure()
+    s1.run(n_steps=5)
+
+    s2 = simulator.Simulator(
+        model=models.Generic2dOscillator(a=numpy.array([5.0])),
+        connectivity=c4,
+        coupling=coupling.Linear(a=numpy.array([0.05])),
+        integrator=reused,
+        monitors=(monitors.Raw(),),
+        initial_conditions=ic4.copy(),
+        backend="python",
+    ).configure()
+    (_, y_reused), = s2.run(n_steps=5)
+
+    s_ref = simulator.Simulator(
+        model=models.Generic2dOscillator(a=numpy.array([5.0])),
+        connectivity=c4,
+        coupling=coupling.Linear(a=numpy.array([0.05])),
+        integrator=integrators.Dopri5(dt=0.1),
+        monitors=(monitors.Raw(),),
+        initial_conditions=ic4.copy(),
+        backend="python",
+    ).configure()
+    (_, y_ref), = s_ref.run(n_steps=5)
+    numpy.testing.assert_allclose(y_reused, y_ref, rtol=0.0, atol=0.0)
+
+    c2 = make_conn(2)
+    ic2 = numpy.repeat(numpy.linspace(-0.1, 0.1, 4).reshape(1, 2, 2, 1), c2.horizon, axis=0)
+    s_small = simulator.Simulator(
+        model=models.Generic2dOscillator(a=numpy.array([5.0])),
+        connectivity=c2,
+        coupling=coupling.Linear(a=numpy.array([0.05])),
+        integrator=reused,
+        monitors=(monitors.Raw(),),
+        initial_conditions=ic2.copy(),
+        backend="python",
+    ).configure()
+    (_, y_small), = s_small.run(n_steps=3)
+    s_small_ref = simulator.Simulator(
+        model=models.Generic2dOscillator(a=numpy.array([5.0])),
+        connectivity=c2,
+        coupling=coupling.Linear(a=numpy.array([0.05])),
+        integrator=integrators.Dopri5(dt=0.1),
+        monitors=(monitors.Raw(),),
+        initial_conditions=ic2.copy(),
+        backend="python",
+    ).configure()
+    (_, y_small_ref), = s_small_ref.run(n_steps=3)
+    numpy.testing.assert_allclose(y_small, y_small_ref, rtol=0.0, atol=0.0)
+
+

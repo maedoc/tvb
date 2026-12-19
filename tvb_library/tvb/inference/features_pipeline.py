@@ -1235,6 +1235,8 @@ class FeaturePipeline(ReprHTMLMixin):
             elif fn == "temporal_moments":
                 d_f = n_win * 5 * n_voi * n_sp * n_modes
             elif fn in ("moments", "spectrum_moments"):
+                if int(self.order) < 0:
+                    raise ValueError(f"Feature {fn!r}: order must be >= 0, got {self.order}.")
                 d_f = n_win * (self.order + 1) * n_voi * n_sp * n_modes
             elif fn == "spectrum_stats":
                 d_f = n_win * 3 * n_voi * n_sp * n_modes

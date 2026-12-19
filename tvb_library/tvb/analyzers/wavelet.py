@@ -117,7 +117,14 @@ def compute_continuous_wavelet_transform(time_series, frequencies, sample_period
     temporal_step = max((1, ReferenceBackend.iround(sample_period / time_series.sample_period_ms)))
     nt = int(numpy.ceil(ts_shape[0] / temporal_step))
 
-    if not isinstance(q_ratio, numpy.ndarray):
+    if isinstance(q_ratio, numpy.ndarray):
+        q_arr = numpy.asarray(q_ratio, dtype=numpy.float64)
+        if q_arr.size == 1:
+            q_ratio = float(q_arr.item())
+            new_q_ratio = q_ratio * numpy.ones((1, nf))
+        else:
+            raise ValueError(f"q_ratio must be a scalar float >= 5, got array with shape {q_arr.shape}.")
+    else:
         new_q_ratio = q_ratio * numpy.ones((1, nf))
 
     if numpy.nanmin(new_q_ratio) < 5:

@@ -1197,3 +1197,30 @@ def test_monitors_projection_clamps_substep_period_to_one():
         numpy.testing.assert_allclose(t_cpp, t_py, rtol=1e-6, atol=1e-6)
         numpy.testing.assert_allclose(d_cpp, d_py, rtol=1e-4, atol=1e-4)
 
+
+def test_monitors_bold_rejects_dt_giving_zero_interim_istep():
+    """Bold.compute_hrf must raise ValueError instead of setting _interim_istep=0 when dt >= 8 ms."""
+    from tvb.datatypes import connectivity
+    from tvb.simulator import coupling, integrators, models, simulator
+
+    conn = connectivity.Connectivity(
+        weights=numpy.zeros((2, 2)),
+        tract_lengths=numpy.ones((2, 2)),
+        region_labels=numpy.array(["a", "b"]),
+        centres=numpy.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+    )
+    conn.configure()
+    for dt_bad in (8.0, 10.0):
+        sim = simulator.Simulator(
+            model=models.Generic2dOscillator(),
+            connectivity=conn,
+            coupling=coupling.Linear(),
+            integrator=integrators.EulerDeterministic(dt=dt_bad),
+            monitors=(monitors.Bold(period=2000.0),),
+            simulation_length=2000.0,
+            backend="python",
+        )
+        with pytest.raises(ValueError, match="_interim_istep|dt"):
+            sim.configure()
+
+

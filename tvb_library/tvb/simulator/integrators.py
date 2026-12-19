@@ -553,10 +553,20 @@ class SciPyODEBase(object):
         return ode
 
     _ode = None
+    _ode_dfun = None
+    _ode_shape = None
+
+    def configure(self):
+        self._ode = None
+        self._ode_dfun = None
+        self._ode_shape = None
+        super(SciPyODEBase, self).configure()
 
     def _apply_ode(self, X, dfun, coupling, local_coupling, stimulus):
-        if self._ode is None:
+        if self._ode is None or self._ode_dfun != dfun or self._ode_shape != X.shape:
             self._ode = self._prepare_ode(X, dfun)
+            self._ode_dfun = dfun
+            self._ode_shape = X.shape
         x_flat = numpy.asarray(X, dtype=float).ravel()
         if not numpy.array_equal(self._ode.y, x_flat):
             self._ode.set_initial_value(x_flat, self._ode.t)

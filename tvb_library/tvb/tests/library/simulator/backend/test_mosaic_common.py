@@ -468,3 +468,33 @@ def test_sweep_result_features_windows_ms_none_and_stft_svar_fallback():
     np.testing.assert_array_equal(f_nt_s1["stft_tokens"], fake_tok)
 
 
+def test_apply_monitors_global_and_spatial_average_drop_incomplete_period_when_chunk_equals_istep():
+    """When chunk_size == istep and n_steps % istep != 0, GlobalAverage/SpatialAverage must drop the partial tail."""
+    from tvb.simulator.monitors import Projection, SpatialAverage
+
+    dt, nstep, cs = 1.0, 7, 5
+    times = np.arange(1, nstep + 1, dtype=np.float64) * dt
+    data = np.arange(nstep, dtype=np.float32)[:, None, None, None] * np.ones((nstep, 2, 3, 1), dtype=np.float32)
+    raw_outputs = [(times, data, np.zeros_like(data))]
+    agg_raw = common._aggregate_raw_outputs(raw_outputs, cs)
+
+    m_ga = GlobalAverage(period=5.0)
+    m_sa = SpatialAverage(period=5.0)
+    m_pr = Projection(period=5.0, obsnoise=None)
+    m_pr._gain = np.eye(3, dtype=np.float32)
+
+    outs = common._apply_monitors(
+        agg_raw,
+        [m_ga, m_sa, m_pr],
+        dt,
+        chunk_size=cs,
+        step1_raw_outputs=raw_outputs,
+        temporal_raw_outputs=raw_outputs,
+    )
+    for (t_out, d_out) in [o[0] for o in outs]:
+        assert len(t_out) == 1
+        np.testing.assert_allclose(t_out, [3.0], atol=1e-12)
+        np.testing.assert_allclose(d_out[:, 0, 0, 0], [2.0], atol=1e-6)
+
+
+

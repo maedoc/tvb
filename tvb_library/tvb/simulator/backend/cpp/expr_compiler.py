@@ -185,6 +185,7 @@ class _ExprNormalizer(ast.NodeVisitor):
         active_helpers: Optional[set] = None,
         ast_depth: int = 0,
         helper_calls_box: Optional[list] = None,
+        base_scope: Optional[tuple] = None,
     ):
         self.known_names = set(known_names)
         self.helpers = helpers
@@ -193,6 +194,15 @@ class _ExprNormalizer(ast.NodeVisitor):
         self.name_subst = dict(name_subst) if name_subst else {}
         self.const_inline = dict(const_inline) if const_inline else {}
         self.shadowed_consts = set(shadowed_consts) if shadowed_consts else set()
+        if base_scope is None:
+            self.base_scope = (
+                frozenset(self.known_names),
+                dict(self.name_subst),
+                dict(self.const_inline),
+                frozenset(self.shadowed_consts),
+            )
+        else:
+            self.base_scope = base_scope
         self.active_helpers = set(active_helpers) if active_helpers else set()
         self.ast_depth = ast_depth
         self.helper_calls_box = (
@@ -370,13 +380,14 @@ class _ExprNormalizer(ast.NodeVisitor):
                 f"helper {fname}() expects {len(arg_names)} argument(s), "
                 f"got {len(arg_nodes)}"
             )
-        sub_map = dict(self.name_subst)
+        base_known, base_name_subst, base_const_inline, base_shadowed = self.base_scope
+        sub_map = dict(base_name_subst)
         for aname, anode in zip(arg_names, arg_nodes):
             val_s = self.visit(anode)
             sub_map[aname] = val_s if _is_atomic_node(anode) else self.emit_temp(val_s)
-        sub_const = {k: v for k, v in self.const_inline.items() if k not in arg_names}
-        sub_shadow = self.shadowed_consts | set(arg_names)
-        sub_known = self.known_names | set(arg_names)
+        sub_const = {k: v for k, v in base_const_inline.items() if k not in arg_names}
+        sub_shadow = set(base_shadowed) | set(arg_names)
+        sub_known = set(base_known) | set(arg_names)
         sub_norm = _ExprNormalizer(
             sub_known,
             self.helpers,
@@ -388,6 +399,7 @@ class _ExprNormalizer(ast.NodeVisitor):
             active_helpers=self.active_helpers | {fname},
             ast_depth=self.ast_depth,
             helper_calls_box=self.helper_calls_box,
+            base_scope=self.base_scope,
         )
         res = sub_norm.normalize(body_expr)
         self.used_cvar_slots |= sub_norm.used_cvar_slots

@@ -3844,7 +3844,7 @@ def _set_mosaic_proj_spaces(pspec: ir.ProjectionSpec, is_inter: bool, src_sn, tg
     src_rm, src_n_rois = getattr(src_sn, "surface_region_mapping", None), int(getattr(src_sn, "n_rois", 0) or 0)
     tgt_rm, tgt_n_rois = getattr(tgt_sn, "surface_region_mapping", None), int(getattr(tgt_sn, "n_rois", 0) or 0)
     if not is_inter:
-        if src_rm is not None and src_n_rois > 0 and weights_shape == (src_n_rois, src_n_rois):
+        if src_rm is not None and src_n_rois > 0 and src_n_rois != int(src_sn.nnodes) and weights_shape == (src_n_rois, src_n_rois):
             pspec.src_history_space = ir.SpaceKind.RoiPooled
             pspec.tgt_state_space = ir.SpaceKind.RoiPooled
             pspec.csr_row_space = ir.SpaceKind.RoiPooled
@@ -3874,8 +3874,14 @@ def _lower_mosaic_projection(entry, subnet_index, subnets_in, src_models, tgt_mo
     weights_csr.eliminate_zeros()
     idelays = _mosaic_proj_idelays(p, weights_csr, nz_mask)
 
-    raw_src_cvar = resolve_source_cvar(src_models[src_name], p.source_cvar) if _needs_cvar_resolve(p.source_cvar) else p.source_cvar
-    raw_tgt_cvar = resolve_target_cvar(tgt_models[tgt_name], p.target_cvar) if _needs_cvar_resolve(p.target_cvar) else p.target_cvar
+    src_cvar_in = getattr(p, "_pending_source_cvar", None)
+    if src_cvar_in is None:
+        src_cvar_in = p.source_cvar
+    tgt_cvar_in = getattr(p, "_pending_target_cvar", None)
+    if tgt_cvar_in is None:
+        tgt_cvar_in = p.target_cvar
+    raw_src_cvar = resolve_source_cvar(src_models[src_name], src_cvar_in) if _needs_cvar_resolve(src_cvar_in) else src_cvar_in
+    raw_tgt_cvar = resolve_target_cvar(tgt_models[tgt_name], tgt_cvar_in) if _needs_cvar_resolve(tgt_cvar_in) else tgt_cvar_in
     src_cvars_list = [int(v) for v in np.atleast_1d(raw_src_cvar)]
     tgt_cvars_list = [int(v) for v in np.atleast_1d(raw_tgt_cvar)]
     coupling_kind, coupling_params = _pack_mosaic_coupling(p.cfun, n_src_cvars=len(src_cvars_list))

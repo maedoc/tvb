@@ -868,8 +868,7 @@ struct PriorSpec1D {
     switch (kind) {
       case PriorKind::BoxUniform:
       case PriorKind::TruncatedNormal: {
-        const double span = high - low;
-        return span / ((theta - low) * (high - theta));
+        return 1.0 / (theta - low) + 1.0 / (high - theta);
       }
       case PriorKind::Gamma:
       case PriorKind::LogNormal:

@@ -1168,6 +1168,11 @@ class Bold(Monitor):
         # Interim stock configuration
         self._interim_period = 1.0 / self._stock_sample_rate  # period in ms
         self._interim_istep = int(round(self._interim_period / self.dt))  # interim period in integration time steps
+        if self._interim_istep < 1:
+            raise ValueError(
+                f"Bold monitor dt={self.dt} ms yields _interim_istep={self._interim_istep} "
+                f"for interim period {self._interim_period} ms; reduce dt below {2.0 * self._interim_period} ms."
+            )
         self.log.debug('Bold HRF shape %s, interim period & istep %d & %d',
                        self.hemodynamic_response_function.shape, self._interim_period, self._interim_istep)
 

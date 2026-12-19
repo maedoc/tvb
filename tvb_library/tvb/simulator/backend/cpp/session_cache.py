@@ -213,10 +213,20 @@ def _model_struct_and_params(
     )
 
 
+def _cfun_live_param_value(cfun: Any, name: str, arr: np.ndarray, n_src_cvars: int) -> np.ndarray:
+    """Apply lowering-time scaling to live-patched coupling parameters."""
+    if type(cfun).__name__ == "SigmoidalJansenRit" and name == "a" and int(n_src_cvars) != 2:
+        use_classic = bool(np.asarray(getattr(cfun, "use_classic", 1)).ravel()[0])
+        if use_classic:
+            return np.ascontiguousarray(arr * arr, dtype=np.float32)
+    return arr
+
+
 def _cfun_struct_and_params(
     canonical: str,
     cfun: Any,
     snapshot: Dict[str, np.ndarray],
+    n_src_cvars: int = 1,
 ) -> Tuple[Any, ...]:
     """Partition coupling-function traits into structural signature and live scalars."""
     if cfun is None:
@@ -229,7 +239,7 @@ def _cfun_struct_and_params(
         val = getattr(cfun, k, None)
         arr = _as_patchable_f32(val, None)
         if arr is not None:
-            snapshot[f"{canonical}.{k}"] = arr
+            snapshot[f"{canonical}.{k}"] = _cfun_live_param_value(cfun, str(k), arr, n_src_cvars)
             attrs_sig.append((str(k), "patched"))
         else:
             attrs_sig.append((str(k), _hash_value(val)))
@@ -250,6 +260,8 @@ def _projection_struct_and_params(
     else:
         scale_sig = _hash_value(scale_val)
     cfun = getattr(proj, "cfun", None) or getattr(proj, "coupling", None)
+    raw_src_cvar = getattr(proj, "source_cvar", None)
+    n_src_cvars = 1 if raw_src_cvar is None else int(np.atleast_1d(np.asarray(raw_src_cvar, dtype=object)).size)
     cv_raw = getattr(proj, "cv", 0.0)
     cv_arr = np.asarray(0.0 if cv_raw is None else cv_raw, dtype=np.float64)
     cv_sig: Any = float(cv_arr.item()) if cv_arr.size == 1 else _hash_value(cv_arr)
@@ -264,7 +276,7 @@ def _projection_struct_and_params(
         # ``lengths`` are present; keep it structural so delay reallocation runs.
         cv_sig,
         scale_sig,
-        _cfun_struct_and_params(canonical, cfun, snapshot),
+        _cfun_struct_and_params(canonical, cfun, snapshot, n_src_cvars=n_src_cvars),
         _obj_attrs_digest(proj, ("source_cvar", "target_cvar", "mode_map", "target_scales")),
     )
 

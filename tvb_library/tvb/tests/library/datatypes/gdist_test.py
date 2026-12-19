@@ -770,3 +770,23 @@ def test_cython_fallback_rejects_out_of_range_indices(monkeypatch):
         verts, tri_ok + 1, source_indices=src, is_one_indexed=True
     )
     np.testing.assert_allclose(dist, [0.0, 1.0, 1.0, np.sqrt(2.0)])
+
+
+def test_gdist_cython_fallback_deduplicates_selected_points(monkeypatch):
+    """Cython fallback distance_matrix_of_selected_points must deduplicate points to match C++."""
+    cython_gdist = _import_legacy_cython_gdist()
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
+        dtype=np.float64,
+    )
+    tri_ok = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int32)
+    pts = [0, 1, 0, 2, 1]
+
+    m_cpp = tvb_gdist.distance_matrix_of_selected_points(verts, tri_ok, pts)
+    monkeypatch.setattr(tvb_gdist, "_ensure_backend", lambda: "cython")
+    monkeypatch.setattr(tvb_gdist, "_cython_gdist", cython_gdist)
+    m_cy = tvb_gdist.distance_matrix_of_selected_points(verts, tri_ok, pts)
+
+    assert m_cy.nnz == m_cpp.nnz
+    np.testing.assert_allclose(m_cy.toarray(), m_cpp.toarray(), rtol=1e-12, atol=1e-12)
+

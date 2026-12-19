@@ -380,3 +380,48 @@ def test_mosaic_local_connectivity_projection_deepcopy_preserves_effective_matri
     nx_copy = sn_copy.step(0, x0.copy())
     np.testing.assert_allclose(nx_copy, nx_orig, rtol=1e-12, atol=1e-12)
 
+
+def test_mosaic_subnetwork_intra_projection_node_space_when_n_rois_equals_nnodes():
+    """IntraProjection on a subnetwork with n_rois == nnodes must stay in node space across Python, numpy_ref, and C++."""
+    from tvb.simulator.models import Generic2dOscillator
+    from tvb.simulator.mosaic import Linear, NetworkSet
+
+    w2 = sp.csr_matrix(np.array([[0.0, 1.0], [0.0, 0.0]]))
+    l2 = sp.csr_matrix(np.zeros((2, 2)))
+    ip = IntraProjection(
+        weights=w2,
+        lengths=l2,
+        source_cvar=np.array([0]),
+        target_cvar=np.array([0]),
+        cfun=Linear(a=np.array([1.0]), b=np.array([0.0])),
+        cv=1.0,
+        dt=0.1,
+    )
+    sn = Subnetwork(
+        name="p",
+        model=Generic2dOscillator(),
+        scheme=EulerDeterministic(dt=0.1),
+        nnodes=2,
+        surface_region_mapping=np.array([1, 0]),
+        n_rois=2,
+        projections=[ip],
+    )
+    sn.configure()
+    x = np.array([[[1.0], [2.0]], [[0.0], [0.0]]])
+    sn.init_projection_buffers(x)
+    assert not sn._is_roi_intra_projection(ip)
+    c_got = sn.cfun(1, x)
+    np.testing.assert_allclose(c_got[0, :, 0], [2.0, 0.0], rtol=1e-12, atol=1e-12)
+
+    from tvb.simulator.backend.cpp._ir_lowering_network import _set_mosaic_proj_spaces
+    from tvb.simulator.backend.cpp import _cpp
+
+    pspec = _cpp.ir.ProjectionSpec()
+    _set_mosaic_proj_spaces(pspec, False, sn, sn, w2.shape)
+    assert pspec.src_history_space == _cpp.ir.SpaceKind.Node
+    assert pspec.tgt_state_space == _cpp.ir.SpaceKind.Node
+    assert pspec.csr_row_space == _cpp.ir.SpaceKind.Node
+    assert pspec.csr_col_space == _cpp.ir.SpaceKind.Node
+    assert NetworkSet._is_roi_source(type("_P", (), {"source": sn, "weights": w2})()) is False
+
+

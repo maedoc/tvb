@@ -649,9 +649,12 @@ def _op_rl_lik(a, static, arena: np.ndarray, mf, out, dt: type) -> None:
     ent_coef, scale = dt(O.bits_f(ent_b)), dt(O.bits_f(sc_b))
     logits = arena[ologits : ologits + B * A].reshape(B, A)
     act_adv = arena[oact_adv : oact_adv + B * 2].reshape(B, 2)
-    act = np.round(act_adv[:, 0]).astype(np.int64)
+    act_raw = act_adv[:, 0]
+    finite_act = np.isfinite(act_raw)
+    act_rounded = np.where(finite_act, np.round(np.where(finite_act, act_raw, 0.0)), -1.0)
+    act = act_rounded.astype(np.int64)
     adv = act_adv[:, 1]
-    valid = (act >= 0) & (act < A)
+    valid = finite_act & (act >= 0) & (act < A)
     safe_act = np.clip(act, 0, max(0, A - 1))
     zm = logits - logits.max(axis=1, keepdims=True)
     e = np.exp(zm)
@@ -667,7 +670,8 @@ def _op_rl_lik(a, static, arena: np.ndarray, mf, out, dt: type) -> None:
     one_hot = np.zeros((B, A), dtype=dt)
     if np.any(valid):
         one_hot[np.arange(B)[valid], safe_act[valid]] = 1.0
-    dz = scale * dout * (adv[:, None] * (pi - one_hot) + ent_coef * pi * (log_pi + H_ent[:, None]))
+    adv_eff = np.where(valid, adv, dt(0.0))[:, None]
+    dz = scale * dout * (adv_eff * (pi - one_hot) + ent_coef * pi * (log_pi + H_ent[:, None]))
     _write_or_acc(arena[odlogits : odlogits + B * A], dz.reshape(-1), acc)
 
 
