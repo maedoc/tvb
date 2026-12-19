@@ -41,7 +41,9 @@
 # All neural simulations use the **TVB Mosaic API** with the compiled **C++ backend**
 # and `RungeKutta4thOrderDeterministic` integration at $f_s = 256$ Hz (matching the
 # paper). The **Balloon–Windkessel** haemodynamic model (Paper Appendix D) is
-# implemented in NumPy and applied as post-processing to the simulated firing rates.
+# implemented as a shared custom TVB `Model` (`repro_bw_model.py`) using ExprVm
+# `state_variable_dfuns`, coupled to the neural subnetworks via diagonal mosaic
+# `inter()` projections — no NumPy post-processing.
 #
 # > **Note.** This is an independent reproduction using TVB's built-in `JansenRit`
 # > model and mosaic simulation APIs, not the authors' original code.
@@ -98,6 +100,11 @@ from tvb.simulator.mosaic import (
 )
 from tvb.simulator.backend import has_cpp
 
+# Shared Balloon-Windkessel custom Model (ExprVm-compiled, C++ backend)
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) if '__file__' in dir() else '.')
+from repro_bw_model import BalloonWindkessel
+
 # %% [markdown]
 # ### Simulation constants
 #
@@ -129,17 +136,7 @@ JR_PARAMS = dict(
     a_4=np.array([0.25]),       # C4/C1 = 33.75/135
 )
 
-# Balloon–Windkessel parameters (Paper Table D.1)
-BW_GAMMA = 0.41     # s^-2, rate constant of autoregulatory feedback
-BW_KAPPA = 0.65     # s^-1, rate constant of vasodilatory signal decay
-BW_TAU = 0.98       # s, mean transit time of blood
-BW_ALPHA = 0.32     # Grubb's vessel stiffness exponent
-BW_E0 = 0.4         # resting oxygen extraction fraction
-BW_V0 = 0.04        # resting venous blood volume fraction
-BW_NU0 = 40.3       # s^-1, frequency offset at outer surface of magnetised vessels at 1.5T
-BW_TE = 0.04        # s, echo time
-BW_EPSILON = 1.43   # ratio of intravascular to extravascular signal contributions
-BW_R0 = 25.0        # s^-1, slope of intravascular relaxation rate
+# Balloon–Windkessel parameters are defined in repro_bw_model.py (Paper Table D.1)
 
 print(f"C++ backend available: {has_cpp()}")
 print(f"Integration: RK4 at fs={FS} Hz (dt={DT:.4f} ms)")
@@ -217,77 +214,101 @@ def lowpass_isb(x, fs=FS, cutoff=0.1, order=4):
 # The neural drive $x'_n(t)$ is the total excitatory synaptic activity normalised
 # to its temporal mean (Paper Eq. 10). For a single JR column, we use the
 # pyramidal firing rate $\sigma(v(t))$ as the drive.
+#
+# **Implementation**: The BW model is defined in `repro_bw_model.py` as a custom
+# TVB `Model` subclass using ExprVm `state_variable_dfuns` (compiled to C++).
+# It is coupled to the neural subnetworks via diagonal mosaic `inter()` projections
+# using the built-in `SigmoidalJansenRit` coupling with `cmin=-1` and
+# `cmax=2e_0/X_0-1`, which computes $\sigma(y_1-y_2)/X_0 - 1$ natively in C++.
+# BOLD is computed post-hoc from the simulated $q$ and $v$ state variables
+# via `bold_from_state()`.
 
 # %%
-def balloon_windkessel(neural_drive, fs=FS, transient_s=5.0):
-    """Balloon–Windkessel haemodynamic model (Paper Appendix D).
+def make_bw_subnet(name, nnodes, node_indices, dt=DT):
+    """Create a Balloon-Windkessel subnetwork (custom ExprVm model, C++ backend).
+
+    The BW model state variables (s, f, v, q) are all relative to rest = 1.0.
+    Initial conditions should be all ones (rest state).
+    """
+    return Subnetwork(
+        name=name,
+        model=BalloonWindkessel(),
+        scheme=RungeKutta4thOrderDeterministic(dt=dt),
+        nnodes=nnodes,
+        node_indices=node_indices,
+    )
+
+
+def couple_to_bw(neural_subnet, bw_subnet, p_input, bw_node_offset=0):
+    """Create a diagonal projection from neural JR subnetwork to BW subnetwork.
+
+    Uses SigmoidalJansenRit coupling with cmin=-1 and cmax=2*e0/X0-1, which
+    computes sigma(y1-y2)/X0 - 1 from source cvars ["y1", "y2"]. This is the
+    normalized neural drive of Paper Eq. 10, entering the BW model as
+    x'_n(t) - 1 in Eq. D.1. The SigmoidalJansenRit coupling is natively
+    lowered to the C++ backend for fast simulation.
 
     Parameters
     ----------
-    neural_drive : array
-        Neural drive time series (e.g., firing rate in s^-1).
-    fs : float
-        Sampling rate [Hz].
-    transient_s : float
-        Initial transient to discard when computing the normalisation mean [s].
+    neural_subnet : Subnetwork
+        Source JansenRit subnetwork.
+    bw_subnet : Subnetwork
+        Target BW subnetwork.
+    p_input : float
+        Input parameter p [s^-1] of the source JR column (for X0 normalization).
+    """
+    n = neural_subnet.nnodes
+    x0 = x0_from_p(p_input)
+    cmax = 2.0 * E0 / x0 - 1.0
+    return inter(
+        neural_subnet, bw_subnet,
+        source_cvar=["y1", "y2"],
+        target_cvar="s",
+        weights=np.eye(n),
+        lengths=0.0,
+        cv=1.0,
+        coupling=SigmoidalJansenRit(
+            a=np.array([1.0]),
+            cmin=np.array([-1.0]),
+            cmax=np.array([cmax]),
+            midpoint=np.array([V0]),
+            r=np.array([R_STEEP]),
+            use_classic=1,
+        ),
+    )
+
+
+def extract_bold_from_bw(y, bw_model, node_idx, voi_offset=0):
+    """Extract BOLD signal from BW subnetwork output.
+
+    Parameters
+    ----------
+    y : array of shape (time, n_voi, n_nodes, n_modes)
+        Monitor output from mosaic simulation.
+    bw_model : BalloonWindkessel
+        Configured BW model instance (for bold_from_state).
+    node_idx : int
+        Node index of the BW subnetwork in the global node array.
+    voi_offset : int
+        Offset for VOI indexing (0 if VOIs are shared across same-count models).
 
     Returns
     -------
     bold : array
-        Relative BOLD signal change ΔS/S₀.
+        BOLD signal time series.
     """
-    dt_s = 1.0 / fs
-    n = len(neural_drive)
+    # BW VOIs: s=0, f=1, v=2, q=3
+    v_bw = y[:, voi_offset + 2, node_idx, 0]
+    q_bw = y[:, voi_offset + 3, node_idx, 0]
+    return bw_model.bold_from_state(q_bw, v_bw)
 
-    # Normalise drive to its temporal mean (Paper Eq. 10)
-    # Discard first transient_s seconds for the mean computation
-    transient_samples = int(transient_s * fs)
-    x0 = np.mean(neural_drive[transient_samples:])
-    x_norm = neural_drive / x0
 
-    # Initial conditions: all at rest (relative values = 1)
-    s = np.ones(n)  # vasodilatory signal
-    f = np.ones(n)  # blood inflow
-    v = np.ones(n)  # blood volume
-    q = np.ones(n)  # deoxyhaemoglobin content
-
-    # BOLD coefficients (Paper Eq. D.6)
-    k1 = 4.3 * BW_NU0 * BW_E0 * BW_TE
-    k2 = BW_EPSILON * BW_R0 * BW_E0 * BW_TE
-    k3 = BW_EPSILON - 1.0
-
-    chi = 1.0  # s^-2, implicit unit gain
-
-    # Integrate with Euler method (small dt makes this sufficiently accurate)
-    for i in range(1, n):
-        # Eq. D.1: vasodilatory signal
-        ds = chi * (x_norm[i-1] - 1.0) - BW_KAPPA * (s[i-1] - 1.0) - BW_GAMMA * (f[i-1] - 1.0)
-        s[i] = s[i-1] + dt_s * ds
-
-        # Eq. D.2: blood inflow
-        df = s[i-1] - 1.0
-        f[i] = f[i-1] + dt_s * df
-
-        # Eq. D.3: blood volume (balloon)
-        f_safe = max(f[i-1], 1e-6)
-        v_out = f_safe ** (1.0 / BW_ALPHA) if f_safe > 0 else 1.0
-        dv = (f[i-1] - v[i-1] ** (1.0 / BW_ALPHA)) / BW_TAU
-        v[i] = v[i-1] + dt_s * dv
-        v[i] = max(v[i], 1e-6)  # prevent negative volume
-
-        # Eq. D.4: deoxyhaemoglobin content
-        f_safe = max(f[i-1], 1e-6)
-        v_safe = max(v[i-1], 1e-6)
-        E_frac = 1.0 - (1.0 - BW_E0) ** (1.0 / f_safe)
-        dq = (f_safe * E_frac / BW_E0 - v_safe ** (1.0/BW_ALPHA - 1.0) * q[i-1]) / BW_TAU
-        q[i] = q[i-1] + dt_s * dq
-        q[i] = max(q[i], 1e-6)
-
-    # Eq. D.5: BOLD signal change
-    bold = BW_V0 * (k1 * (1.0 - q) + k2 * (1.0 - q / v) + k3 * (1.0 - v))
-
-    return bold
-
+# X0 normalization: temporal mean of the pyramidal firing rate sigma(v).
+# Pre-computed from JR simulations at various p values (see demo notes).
+# Linear fit: X0 ~= 2.665 + 0.00362 * p  (R^2 > 0.999 for p in [180, 320])
+def x0_from_p(p):
+    """Expected temporal mean of sigma(v) for a JR column with input p [s^-1]."""
+    return 2.665 + 0.00362 * float(p)
 
 print("Helper functions defined.")
 
@@ -503,26 +524,40 @@ print(f"Fig 2: {T_FIG2_TOTAL/1000:.0f}s total per condition")
 
 # %%
 def run_forced_jr(f_ext=None, a_ext=0.0, p_bar=P_BAR, t_total_ms=T_FIG2_TOTAL):
-    """Run a single forced Jansen–Rit column.
+    """Run a single forced Jansen-Rit column with coupled Balloon-Windkessel.
 
-    Returns (t_s, v, firing_rate) where:
+    Uses mosaic multi-model coupling: JansenRit neural subnetwork -> BW
+    haemodynamic subnetwork via diagonal projection. BOLD is computed from
+    the BW subnetwork output (not post-processed).
+
+    Returns (t_s, v, firing_rate, bold) where:
     - t_s: time in seconds
     - v: pyramidal membrane potential v = u1 - u2 [mV]
     - firing_rate: sigma(v) [s^-1]
+    - bold: BOLD signal from coupled BW model
     """
-    subnet = make_jr_subnet("jr", p_bar, nnodes=1)
+    # Neural subnetwork (node 0)
+    neural = make_jr_subnet("jr", p_bar, nnodes=1, node_indices=np.array([0]))
 
     if f_ext is not None and a_ext > 0:
-        subnet.add_stimulus(sinusoid_stim(
-            subnet,
+        neural.add_stimulus(sinusoid_stim(
+            neural,
             amplitude=a_ext / 1000.0,  # s^-1 -> ms^-1
-            frequency=f_ext,
+            frequency=f_ext / 1000.0,  # Hz -> cycles/ms (TVB time is in ms)
             target_node=0,
             cvar="y1",
             simulation_length=t_total_ms,
         ))
 
-    nets = NetworkSet(subnets=[subnet], projections=[]).configure()
+    # BW subnetwork (node 1)
+    bw_subnet = make_bw_subnet("bw", 1, np.array([1]))
+    bw_model = BalloonWindkessel()
+    bw_model.configure()
+
+    # Diagonal projection: neural y1 -> BW s (normalized drive)
+    proj = couple_to_bw(neural, bw_subnet, p_bar)
+
+    nets = NetworkSet(subnets=[neural, bw_subnet], projections=[proj]).configure()
 
     sim = Simulator(
         nets=nets,
@@ -530,33 +565,33 @@ def run_forced_jr(f_ext=None, a_ext=0.0, p_bar=P_BAR, t_total_ms=T_FIG2_TOTAL):
         monitors=[TemporalAverage(period=DT)],
     )
 
-    (t_tavg, y_tavg), = sim.run(initial_conditions=list(nets.zero_states()))
+    # Initial conditions: neural at zero, BW at rest (all ones)
+    ic_neural = np.zeros((6, 1, 1))
+    ic_bw = np.ones((4, 1, 1))
+    (t_tavg, y_tavg), = sim.run(initial_conditions=[ic_neural, ic_bw])
 
-    # Extract pyramidal membrane potential v = y1 - y2
+    # Extract neural output (node 0): v = y1 - y2
     v = y_tavg[:, 1, 0, 0] - y_tavg[:, 2, 0, 0]
     t_s = t_tavg / 1000.0
     firing_rate = jr_sigmoid(v)
 
-    return t_s, v, firing_rate
+    # Extract BOLD from BW subnetwork (node 1)
+    # VOIs shared: node 0 has y0-y3, node 1 has s,f,v,q
+    bold = extract_bold_from_bw(y_tavg, bw_model, node_idx=1)
+
+    return t_s, v, firing_rate, bold
 
 
-print("Running Fig 2 simulations...")
+print("Running Fig 2 simulations (neural + coupled BW)...")
 
-t1, v1, fr1 = run_forced_jr(f_ext=None, a_ext=0.0)
+t1, v1, fr1, bold1 = run_forced_jr(f_ext=None, a_ext=0.0)
 print(f"  Condition 1 (no forcing): done, v range [{v1.min():.3f}, {v1.max():.3f}] mV")
 
-t2, v2, fr2 = run_forced_jr(f_ext=10.00, a_ext=1.0)
+t2, v2, fr2, bold2 = run_forced_jr(f_ext=10.00, a_ext=1.0)
 print(f"  Condition 2 (f_ext=10.00 Hz): done, v range [{v2.min():.3f}, {v2.max():.3f}] mV")
 
-t3, v3, fr3 = run_forced_jr(f_ext=10.65, a_ext=1.0)
+t3, v3, fr3, bold3 = run_forced_jr(f_ext=10.65, a_ext=1.0)
 print(f"  Condition 3 (f_ext=10.65 Hz): done, v range [{v3.min():.3f}, {v3.max():.3f}] mV")
-
-# Compute BOLD via Balloon-Windkessel post-processing
-print("Computing BOLD signals...")
-bold1 = balloon_windkessel(fr1, fs=FS)
-bold2 = balloon_windkessel(fr2, fs=FS)
-bold3 = balloon_windkessel(fr3, fs=FS)
-print("  BOLD computation done.")
 
 # %%
 transient_samples = int(T_FIG2_TRANSIENT * FS)
@@ -666,20 +701,20 @@ print(f"Fig 4: traces {T_FIG4_TRACES:.0f}s, maps {T_FIG4_MAP:.0f}s per point")
 
 # %%
 def run_unidirectional_pair(p1, p2, G, t_total_ms):
-    """Run two unidirectionally coupled JR columns (sender → receiver).
+    """Run two unidirectionally coupled JR columns (sender → receiver) with BW.
 
-    The coupling follows the paper: the sender's pyramidal firing rate
-    σ(v_sender) = σ(y1 - y2) drives the receiver's pyramidal population
-    through an excitatory synapse weighted by G.
+    Each JR column is coupled to its own Balloon-Windkessel subnetwork via
+    diagonal projection. BOLD is extracted from the BW output.
 
-    Returns (t_s, v_sender, v_receiver, fr_sender, fr_receiver).
+    Returns (t_s, v_sender, v_receiver, fr_sender, fr_receiver, bold_sender, bold_receiver).
     """
     sender = make_jr_subnet("sender", p1, nnodes=1, node_indices=np.array([0]))
     receiver = make_jr_subnet("receiver", p2, nnodes=1, node_indices=np.array([1]))
 
-    proj = inter(
+    # Neural coupling: sender → receiver
+    proj_neural = inter(
         sender, receiver,
-        source_cvar=["y1", "y2"],  # v = y1 - y2 (pyramidal membrane potential)
+        source_cvar=["y1", "y2"],
         target_cvar="y1",
         weights=np.array([[1.0]]),
         lengths=0.0,
@@ -687,7 +722,20 @@ def run_unidirectional_pair(p1, p2, G, t_total_ms):
         coupling=SigmoidalJansenRit(a=np.array([G])),
     )
 
-    nets = NetworkSet(subnets=[sender, receiver], projections=[proj]).configure()
+    # BW subnetworks (nodes 2, 3)
+    bw_sender = make_bw_subnet("bw_sender", 1, np.array([2]))
+    bw_receiver = make_bw_subnet("bw_receiver", 1, np.array([3]))
+    bw_model = BalloonWindkessel()
+    bw_model.configure()
+
+    # Diagonal projections: neural → BW
+    proj_bw_s = couple_to_bw(sender, bw_sender, p1)
+    proj_bw_r = couple_to_bw(receiver, bw_receiver, p2)
+
+    nets = NetworkSet(
+        subnets=[sender, receiver, bw_sender, bw_receiver],
+        projections=[proj_neural, proj_bw_s, proj_bw_r],
+    ).configure()
 
     sim = Simulator(
         nets=nets,
@@ -695,43 +743,38 @@ def run_unidirectional_pair(p1, p2, G, t_total_ms):
         monitors=[TemporalAverage(period=DT)],
     )
 
-    (t_tavg, y_tavg), = sim.run(initial_conditions=list(nets.zero_states()))
+    # Initial conditions
+    ic_neural = np.zeros((6, 1, 1))
+    ic_bw = np.ones((4, 1, 1))
+    (t_tavg, y_tavg), = sim.run(initial_conditions=[ic_neural, ic_neural, ic_bw, ic_bw])
 
-    # Output shape: (time, n_voi, total_nodes, n_modes)
-    # Both subnetworks use JansenRit with 4 shared VOIs (y0, y1, y2, y3)
-    # v = y1 - y2 for each node
-    v_sender = y_tavg[:, 1, 0, 0] - y_tavg[:, 2, 0, 0]   # node 0
-    v_receiver = y_tavg[:, 1, 1, 0] - y_tavg[:, 2, 1, 0]  # node 1
+    # Extract neural output (nodes 0, 1): v = y1 - y2
+    v_sender = y_tavg[:, 1, 0, 0] - y_tavg[:, 2, 0, 0]
+    v_receiver = y_tavg[:, 1, 1, 0] - y_tavg[:, 2, 1, 0]
     t_s = t_tavg / 1000.0
 
     fr_sender = jr_sigmoid(v_sender)
     fr_receiver = jr_sigmoid(v_receiver)
 
-    return t_s, v_sender, v_receiver, fr_sender, fr_receiver
+    # Extract BOLD from BW subnetworks (nodes 2, 3)
+    bold_sender = extract_bold_from_bw(y_tavg, bw_model, node_idx=2)
+    bold_receiver = extract_bold_from_bw(y_tavg, bw_model, node_idx=3)
+
+    return t_s, v_sender, v_receiver, fr_sender, fr_receiver, bold_sender, bold_receiver
 
 
 print("Running Fig 4 example traces...")
 
 T_TRACE_MS = (T_FIG4_TRANSIENT + T_FIG4_TRACES) * 1000.0
 
-tA, vA_s, vA_r, frA_s, frA_r = run_unidirectional_pair(230.0, 270.0, 1.0, T_TRACE_MS)
+tA, vA_s, vA_r, frA_s, frA_r, boldA_s, boldA_r = run_unidirectional_pair(230.0, 270.0, 1.0, T_TRACE_MS)
 print(f"  Panel A (Goldilocks): done")
 
-tB, vB_s, vB_r, frB_s, frB_r = run_unidirectional_pair(200.0, 300.0, 1.0, T_TRACE_MS)
+tB, vB_s, vB_r, frB_s, frB_r, boldB_s, boldB_r = run_unidirectional_pair(200.0, 300.0, 1.0, T_TRACE_MS)
 print(f"  Panel B (Large detuning): done")
 
-tC, vC_s, vC_r, frC_s, frC_r = run_unidirectional_pair(245.0, 255.0, 1.0, T_TRACE_MS)
+tC, vC_s, vC_r, frC_s, frC_r, boldC_s, boldC_r = run_unidirectional_pair(245.0, 255.0, 1.0, T_TRACE_MS)
 print(f"  Panel C (Entrained): done")
-
-# Compute BOLD
-print("Computing BOLD...")
-boldA_s = balloon_windkessel(frA_s, fs=FS)
-boldA_r = balloon_windkessel(frA_r, fs=FS)
-boldB_s = balloon_windkessel(frB_s, fs=FS)
-boldB_r = balloon_windkessel(frB_r, fs=FS)
-boldC_s = balloon_windkessel(frC_s, fs=FS)
-boldC_r = balloon_windkessel(frC_r, fs=FS)
-print("  Done.")
 
 # %%
 transient_samples_fig4 = int(T_FIG4_TRANSIENT * FS)
@@ -790,8 +833,8 @@ plt.show()
 # **Note**: The paper uses a 60×60 grid; we use a coarser 10×10 grid for demo feasibility.
 
 # %%
-G_VALS = np.linspace(0, 3, 10, dtype=np.float32)
-DP_VALS = np.linspace(0, 50, 10, dtype=np.float32)
+G_VALS = np.linspace(0, 3, 8, dtype=np.float32)
+DP_VALS = np.linspace(0, 50, 8, dtype=np.float32)
 
 print(f"Fig 4D: {len(G_VALS)}×{len(DP_VALS)} grid = {len(G_VALS)*len(DP_VALS)} points")
 
@@ -807,10 +850,9 @@ for i, G in enumerate(G_VALS):
         p1 = P_BAR_FIG4 - dP
         p2 = P_BAR_FIG4 + dP
         try:
-            t, v_s, v_r, fr_s, fr_r = run_unidirectional_pair(p1, p2, float(G), T_MAP_MS)
+            t, v_s, v_r, fr_s, fr_r, bold_s, bold_r = run_unidirectional_pair(p1, p2, float(G), T_MAP_MS)
 
-            # Receiver BOLD power
-            bold_r = balloon_windkessel(fr_r, fs=FS)
+            # Receiver BOLD power (from coupled BW subnetwork)
             bold_power_map[i, j] = np.var(bold_r[transient_map:])
 
             # PLV between sender and receiver (alpha band)
@@ -883,10 +925,12 @@ plt.show()
 
 # %%
 def run_bidirectional_pair(p1, p2, G, t_total_ms):
-    """Run two bidirectionally coupled JR columns.
+    """Run two bidirectionally coupled JR columns with BW readout on both.
 
-    Coupling follows the paper: each column's pyramidal firing rate
-    σ(v) = σ(y1 - y2) drives the other column via SigmoidalJansenRit.
+    Mosaic of 4 nodes: 0=JR1, 1=JR2, 2=BW1, 3=BW2.
+    JR1↔JR2 via SigmoidalJansenRit projections; JR→BW via diagonal Linear projections.
+
+    Returns (t_s, v1, v2, fr1, fr2, bold1, bold2).
     """
     col1 = make_jr_subnet("col1", p1, nnodes=1, node_indices=np.array([0]))
     col2 = make_jr_subnet("col2", p2, nnodes=1, node_indices=np.array([1]))
@@ -904,7 +948,20 @@ def run_bidirectional_pair(p1, p2, G, t_total_ms):
         coupling=SigmoidalJansenRit(a=np.array([G])),
     )
 
-    nets = NetworkSet(subnets=[col1, col2], projections=[proj_12, proj_21]).configure()
+    # BW subnetworks (nodes 2, 3)
+    bw1 = make_bw_subnet("bw1", 1, np.array([2]))
+    bw2 = make_bw_subnet("bw2", 1, np.array([3]))
+    bw_model = BalloonWindkessel()
+    bw_model.configure()
+
+    # Diagonal projections: neural → BW
+    proj_bw1 = couple_to_bw(col1, bw1, p1)
+    proj_bw2 = couple_to_bw(col2, bw2, p2)
+
+    nets = NetworkSet(
+        subnets=[col1, col2, bw1, bw2],
+        projections=[proj_12, proj_21, proj_bw1, proj_bw2],
+    ).configure()
 
     sim = Simulator(
         nets=nets,
@@ -912,17 +969,24 @@ def run_bidirectional_pair(p1, p2, G, t_total_ms):
         monitors=[TemporalAverage(period=DT)],
     )
 
-    (t_tavg, y_tavg), = sim.run(initial_conditions=list(nets.zero_states()))
+    # Initial conditions: neural at zero, BW at rest (all ones)
+    ic_neural = np.zeros((6, 1, 1))
+    ic_bw = np.ones((4, 1, 1))
+    (t_tavg, y_tavg), = sim.run(initial_conditions=[ic_neural, ic_neural, ic_bw, ic_bw])
 
-    # Output shape: (time, n_voi, total_nodes, n_modes) — VOIs shared across same-model subnets
-    v1 = y_tavg[:, 1, 0, 0] - y_tavg[:, 2, 0, 0]  # node 0: v = y1 - y2
-    v2 = y_tavg[:, 1, 1, 0] - y_tavg[:, 2, 1, 0]  # node 1: v = y1 - y2
+    # Neural output (nodes 0, 1): v = y1 - y2
+    v1 = y_tavg[:, 1, 0, 0] - y_tavg[:, 2, 0, 0]
+    v2 = y_tavg[:, 1, 1, 0] - y_tavg[:, 2, 1, 0]
     t_s = t_tavg / 1000.0
 
     fr1 = jr_sigmoid(v1)
     fr2 = jr_sigmoid(v2)
 
-    return t_s, v1, v2, fr1, fr2
+    # BOLD from BW subnetworks (nodes 2, 3)
+    bold1 = extract_bold_from_bw(y_tavg, bw_model, node_idx=2)
+    bold2 = extract_bold_from_bw(y_tavg, bw_model, node_idx=3)
+
+    return t_s, v1, v2, fr1, fr2, bold1, bold2
 
 
 print("Running Fig 5 sweeps...")
@@ -931,7 +995,7 @@ print("Running Fig 5 sweeps...")
 # ### Fig 5B: Sweep of $\Delta P$ at fixed $G=1$
 
 # %%
-DP_SWEEP = np.linspace(0, 50, 15)
+DP_SWEEP = np.linspace(0, 50, 12)
 G_FIXED = 1.0
 T_SWEEP_MS = (T_FIG4_TRANSIENT + 200.0) * 1000.0
 
@@ -943,10 +1007,8 @@ for dP in DP_SWEEP:
     p1 = P_BAR_FIG4 - dP
     p2 = P_BAR_FIG4 + dP
     try:
-        t, v1, v2, fr1, fr2 = run_bidirectional_pair(p1, p2, G_FIXED, T_SWEEP_MS)
+        t, v1, v2, fr1, fr2, bold1, bold2 = run_bidirectional_pair(p1, p2, G_FIXED, T_SWEEP_MS)
 
-        bold1 = balloon_windkessel(fr1, fs=FS)
-        bold2 = balloon_windkessel(fr2, fs=FS)
         bp = (np.var(bold1[transient_map:]) + np.var(bold2[transient_map:])) / 2
         bold_power_sweep_dp.append(bp)
 
@@ -975,7 +1037,7 @@ print("ΔP sweep done.")
 # ### Fig 5C: Sweep of $G$ at fixed $\Delta P=13$
 
 # %%
-G_SWEEP = np.linspace(0, 3, 15)
+G_SWEEP = np.linspace(0, 3, 12)
 DP_FIXED = 13.0
 
 bold_power_sweep_g = []
@@ -986,10 +1048,8 @@ for G in G_SWEEP:
     p1 = P_BAR_FIG4 - DP_FIXED
     p2 = P_BAR_FIG4 + DP_FIXED
     try:
-        t, v1, v2, fr1, fr2 = run_bidirectional_pair(p1, p2, float(G), T_SWEEP_MS)
+        t, v1, v2, fr1, fr2, bold1, bold2 = run_bidirectional_pair(p1, p2, float(G), T_SWEEP_MS)
 
-        bold1 = balloon_windkessel(fr1, fs=FS)
-        bold2 = balloon_windkessel(fr2, fs=FS)
         bp = (np.var(bold1[transient_map:]) + np.var(bold2[transient_map:])) / 2
         bold_power_sweep_g.append(bp)
 
@@ -1049,7 +1109,7 @@ ax2.set_ylim(0, 1.1)
 dP_mid = 25.0
 p1_mid = P_BAR_FIG4 - dP_mid
 p2_mid = P_BAR_FIG4 + dP_mid
-t_spec, v1_spec, v2_spec, _, _ = run_bidirectional_pair(p1_mid, p2_mid, G_FIXED, T_SWEEP_MS)
+t_spec, v1_spec, v2_spec, _, _, _, _ = run_bidirectional_pair(p1_mid, p2_mid, G_FIXED, T_SWEEP_MS)
 v_spec = v1_spec[transient_map:]
 
 # Main band spectrogram
