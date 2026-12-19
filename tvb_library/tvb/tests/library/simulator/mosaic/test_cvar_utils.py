@@ -337,3 +337,24 @@ class TestSourceTargetCvarResolution:
         validate_target_cvar_indices(m, np.array([0, 1]))
         with pytest.raises(ValueError, match="Invalid target cvar indices"):
             validate_target_cvar_indices(m, np.array([2]))
+
+
+def test_mosaic_intra_projection_apply_rejects_unresolved_pending_cvar():
+    """IntraProjection.apply must raise ValueError when string cvars remain unresolved in _pending_*_cvar."""
+    from scipy import sparse as sp
+    from tvb.simulator.mosaic.intra_projection import IntraProjection
+
+    W = sp.csr_matrix([[0.0, 1.0], [1.0, 0.0]])
+    proj = IntraProjection(weights=W, source_cvar="y1", target_cvar="y1")
+    proj.configure_buffer(n_vars_src=2, n_nodes_src=2, n_modes_src=1)
+    proj.initialize_history_buffer(np.array([[[10.0], [20.0]], [[100.0], [200.0]]]))
+    tgt = np.zeros((2, 2, 1))
+    with pytest.raises(ValueError, match="unresolved"):
+        proj.apply(tgt, t=1, n_modes=1)
+
+    proj_tgt = IntraProjection(weights=W, source_cvar=np.array([0]), target_cvar=np.array(["y1"]))
+    proj_tgt.configure_buffer(n_vars_src=2, n_nodes_src=2, n_modes_src=1)
+    proj_tgt.initialize_history_buffer(np.array([[[10.0], [20.0]], [[100.0], [200.0]]]))
+    with pytest.raises(ValueError, match="unresolved"):
+        proj_tgt.apply(tgt, t=1, n_modes=1)
+

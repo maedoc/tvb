@@ -355,3 +355,21 @@ def test_wavelet_coefficients_frequency_property():
     )
     numpy.testing.assert_allclose(direct.frequency, numpy.array([0.01, 0.02, 0.04]))
 
+
+def test_analyzers_wavelet_q_ratio_ndarray_does_not_crash():
+    """compute_continuous_wavelet_transform must handle a single-element ndarray q_ratio cleanly instead of UnboundLocalError."""
+    from tvb.analyzers.wavelet import compute_continuous_wavelet_transform
+    from tvb.basic.neotraits.api import Range
+
+    t = numpy.arange(128, dtype=numpy.float64)
+    ts = time_series.TimeSeries(
+        data=numpy.cos(2.0 * numpy.pi * 0.04 * t)[:, None, None, None],
+        sample_period=1.0,
+    )
+    freq_range = Range(lo=0.04, hi=0.05, step=0.01)
+    wc_scalar = compute_continuous_wavelet_transform(ts, freq_range, 1.0, 5.0, "energy", "morlet")
+    wc_arr = compute_continuous_wavelet_transform(ts, freq_range, 1.0, numpy.array([5.0]), "energy", "morlet")
+    numpy.testing.assert_allclose(wc_arr.array_data, wc_scalar.array_data, rtol=1e-12, atol=1e-12)
+    assert wc_arr.q_ratio == 5.0
+
+

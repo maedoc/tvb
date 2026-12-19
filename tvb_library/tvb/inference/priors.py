@@ -763,7 +763,7 @@ class BoxUniform(_PriorBase):
     def _du_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         ok = (th2 > self.low) & (th2 < self.high) & np.isfinite(th2)
         with np.errstate(divide="ignore", invalid="ignore"):
-            val = (self.high - self.low) / ((th2 - self.low) * (self.high - th2))
+            val = 1.0 / (th2 - self.low) + 1.0 / (self.high - th2)
         return np.where(ok, val, np.nan)
 
     def _log_abs_det_jacobian_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
@@ -1335,7 +1335,7 @@ class TruncatedNormal(_PriorBase):
     def _du_dtheta_2d_numpy(self, th2: np.ndarray) -> np.ndarray:
         ok = (th2 > self.low) & (th2 < self.high) & np.isfinite(th2)
         with np.errstate(divide="ignore", invalid="ignore"):
-            val = (self.high - self.low) / ((th2 - self.low) * (self.high - th2))
+            val = 1.0 / (th2 - self.low) + 1.0 / (self.high - th2)
         return np.where(ok, val, np.nan)
 
     def _log_abs_det_jacobian_2d_numpy(self, th2: np.ndarray) -> np.ndarray:

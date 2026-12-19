@@ -1846,7 +1846,7 @@ void exec_pid_rl_lik(const uint32_t *a, std::vector<float> &arena) {
           continue;
         }
         const float oh = (valid && k == act) ? 1.0f : 0.0f;
-        const float d_pg = adv * (pi[k] - oh);
+        const float d_pg = valid ? (adv * (pi[k] - oh)) : 0.0f;
         const float d_ent =
             (pi[k] > 0.0f && std::isfinite(log_pi[k]))
                 ? (ent_coef * pi[k] * (log_pi[k] + H_ent))

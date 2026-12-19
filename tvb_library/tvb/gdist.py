@@ -374,10 +374,11 @@ def distance_matrix_of_selected_points(
         return _csc_from_tuple(data, indices, indptr, n)
 
     _check_fallback_inputs(verts, tris, is_one_indexed, points=pts)
+    pts_unique = np.ascontiguousarray(np.unique(pts), dtype=np.int32)
     return _cython_gdist.distance_matrix_of_selected_points(
         verts,
         tris,
-        pts,
+        pts_unique,
         max_distance=float(max_distance),
         is_one_indexed=bool(is_one_indexed),
     )

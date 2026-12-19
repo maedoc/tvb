@@ -913,3 +913,37 @@ def test_classic_simulator_monitors_override_in_compile_mc_and_prior_predictive(
     )[0]
     np.testing.assert_allclose(res_cpp.features[0], ref_feat, rtol=1e-4, atol=1e-5)
 
+
+def test_features_pipeline_compile_mc_specs_rejects_negative_order():
+    """compile_mc_specs must reject negative moment order instead of emitting zero/negative expected_dim."""
+    from tvb.inference.features_pipeline import compile_simulator_for_mc
+    from tvb.simulator import coupling, integrators, models, monitors
+    from tvb.simulator.simulator import Simulator as ClassicSimulator
+
+    conn = Connectivity(
+        weights=np.array([[0.0, 0.5, 0.2], [0.5, 0.0, 0.3], [0.2, 0.3, 0.0]]),
+        tract_lengths=np.array([[0.0, 10.0, 15.0], [10.0, 0.0, 12.0], [15.0, 12.0, 0.0]]),
+        centres=np.zeros((3, 3)),
+        region_labels=np.array(["A", "B", "C"]),
+    )
+    conn.configure()
+    sim = ClassicSimulator(
+        model=models.JansenRit(),
+        connectivity=conn,
+        coupling=coupling.Linear(a=np.array([0.01])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(monitors.Raw(variables_of_interest=np.array([0, 1])), monitors.TemporalAverage(period=2.0)),
+        simulation_length=60.0,
+    ).configure()
+    _, _, _, cfg = compile_simulator_for_mc(sim, ["coupling_a"], FeaturePipeline(["mean"]))
+    reg = [
+        {"index": 0, "canonical": "Raw", "raw_name": "Raw"},
+        {"index": 1, "canonical": "TemporalAverage", "raw_name": "TemporalAverage"},
+    ]
+    for fn in ("moments", "spectrum_moments"):
+        for bad_order in (-1, -2):
+            fp = FeaturePipeline([fn], feature_params={"order": bad_order})
+            with pytest.raises(ValueError, match="order must be >= 0"):
+                fp.compile_mc_specs(mon_plan=cfg["monitor_plan"], monitor_registry=reg)
+
+

@@ -660,3 +660,42 @@ def test_dl_graph_build_and_mc_config_validation():
         for bad_init in ("bad_str", b"bad_bytes", 123):
             with pytest.raises((TypeError, ValueError)):
                 _CPP.infer.MonteCarloConfig(initial_states=bad_init)
+
+
+def test_dl_rl_lik_invalid_action_backward_matches_fd():
+    """Invalid/non-finite actions in rl_lik must contribute zero policy gradient in Python and C++."""
+    from tvb.simulator.backend.cpp.dl import cpu as dl_cpu
+
+    def eval_tape(tape, override=None, dtype=np.float64):
+        arena = np.zeros(max(1, int(tape.sim_total)), dtype=dtype)
+        arena[: tape.sim_init.size] = tape.sim_init
+        if override:
+            for k, v in override.items():
+                arena[k] = v
+        mf = np.zeros(max(1, int(tape.mf_total)), dtype=dtype)
+        out = np.zeros(max(1, int(tape.out_total)), dtype=dtype)
+        dl_cpu.run_cmds(tape.expand(), np.asarray(tape.static, dtype=dtype), arena, mf, out)
+        return float(out[0]), arena
+
+    base = np.array([[0.2, -0.5, 0.8, 0.1]], dtype=np.float32)
+    for bad_act in (-1.0, 4.0, np.nan):
+        g = dl.Graph()
+        z = g.param("z", (1, 4), base)
+        g.seal()
+        aa = g.data("aa", (1, 2))
+        loss = g.reduce_sum(g.rl_lik(z, aa, ent_coef=0.1, scale=0.5), axis=None)
+        g.backward(loss)
+        g.log_loss(loss)
+        tp = g.build([{"aa": np.array([[bad_act, 2.0]], dtype=np.float32)}], 1, final_out=z.grad, store_params=False)
+        _, arena = eval_tape(tp, dtype=np.float64)
+        vjp = arena[z.grad.off : z.grad.off + 4]
+        eps = 1e-6
+        fd = np.array([
+            (eval_tape(tp, {z.off + j: float(tp.sim_init[z.off + j]) + eps})[0]
+             - eval_tape(tp, {z.off + j: float(tp.sim_init[z.off + j]) - eps})[0]) / (2 * eps)
+            for j in range(4)
+        ])
+        cpp_vjp = np.asarray(dl.run_tape(tp, device="cpu")["out"][1:5], dtype=np.float64)
+        np.testing.assert_allclose(vjp, fd, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(cpp_vjp, fd, rtol=1e-5, atol=1e-5)
+

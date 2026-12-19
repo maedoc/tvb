@@ -298,6 +298,7 @@ def _run_fresh_classic(
     sim_template: Any,
     backend: str,
     *,
+    ics: Optional[List[np.ndarray]] = None,
     simulation_length: Optional[float] = None,
     n_steps: Optional[int] = None,
     coupling_schedule: Optional[str] = None,
@@ -316,9 +317,16 @@ def _run_fresh_classic(
             sim_template.coupling_schedule = coupling_schedule
         # Re-configure monitors cleanly without touching history/RNG
         sim_template._configure_monitors()
-        sim_template.current_state = np.array(orig_state, copy=True)
-        sim_template.current_step = orig_step
-        sim_template.history.buffer[:] = orig_hist
+        if ics:
+            ic0 = np.asarray(ics[0], dtype=sim_template.current_state.dtype).reshape(sim_template.current_state.shape)
+            sim_template.current_state = np.array(ic0, copy=True)
+            sim_template.current_step = 0
+            cvar = np.asarray(sim_template.model.cvar, dtype=int).ravel()
+            sim_template.history.buffer[:] = ic0[cvar][None, ...]
+        else:
+            sim_template.current_state = np.array(orig_state, copy=True)
+            sim_template.current_step = orig_step
+            sim_template.history.buffer[:] = orig_hist
         _restore_rng_classic(sim_template.integrator, rng_snap)
         t0 = time.perf_counter()
         raw = sim_template.run(simulation_length=simulation_length, n_steps=n_steps)
@@ -376,6 +384,7 @@ def _run_backend_outputs(
         outs, elapsed = _run_fresh_classic(
             sim,
             backend,
+            ics=ics,
             simulation_length=simulation_length,
             n_steps=n_steps,
             coupling_schedule=coupling_schedule,
@@ -657,6 +666,7 @@ def compare_cpp(
     _ensure_configured(sim)
     ics = _resolve_ics_for_sim(sim, initial_conditions, random_state)
     ics_dict = {"classic": ics[0]} if is_classic else {sn.name: ic for sn, ic in zip(sim.nets.subnets, ics)}
+    explicit_ics = ics if (is_classic and initial_conditions is not None) else None
     net = lower_simulator(
         sim,
         simulation_length=simulation_length,
@@ -672,18 +682,32 @@ def compare_cpp(
         script_path = os.path.join(save_dir, "generated_ref.py")
         sidecar_path = os.path.join(save_dir, "generated_ref_data.npz")
 
-    src = emit(
-        sim,
-        initial_conditions=ics,
-        simulation_length=simulation_length,
-        n_steps=n_steps,
-        coupling_schedule=coupling_schedule,
-        delay_interp=delay_interp,
-        inline_limit=opts.inline_limit,
-        sidecar_path=sidecar_path,
-        include_main=True,
-        legacy_python_quirks=opts.legacy_python_quirks,
-    )
+    orig_hist_emit = None
+    orig_step_emit = None
+    if explicit_ics is not None:
+        orig_hist_emit = np.array(sim.history.buffer, copy=True)
+        orig_step_emit = int(sim.current_step)
+        ic0 = np.asarray(explicit_ics[0], dtype=sim.current_state.dtype).reshape(sim.current_state.shape)
+        cvar = np.asarray(sim.model.cvar, dtype=int).ravel()
+        sim.history.buffer[:] = ic0[cvar][None, ...]
+        sim.current_step = 0
+    try:
+        src = emit(
+            sim,
+            initial_conditions=ics,
+            simulation_length=simulation_length,
+            n_steps=n_steps,
+            coupling_schedule=coupling_schedule,
+            delay_interp=delay_interp,
+            inline_limit=opts.inline_limit,
+            sidecar_path=sidecar_path,
+            include_main=True,
+            legacy_python_quirks=opts.legacy_python_quirks,
+        )
+    finally:
+        if orig_hist_emit is not None:
+            sim.history.buffer[:] = orig_hist_emit
+            sim.current_step = orig_step_emit
     _, gen_outs, gen_local, t_gen = _run_generated_source(
         src, ics_dict, isolated=opts.isolated, script_path=script_path
     )
@@ -691,7 +715,7 @@ def compare_cpp(
         sim,
         "cpp",
         is_classic=is_classic,
-        ics=ics,
+        ics=explicit_ics if is_classic else ics,
         simulation_length=simulation_length,
         n_steps=n_steps,
         coupling_schedule=coupling_schedule,
@@ -704,7 +728,7 @@ def compare_cpp(
             sim,
             "python",
             is_classic=is_classic,
-            ics=ics,
+            ics=explicit_ics if is_classic else ics,
             simulation_length=simulation_length,
             n_steps=n_steps,
         )

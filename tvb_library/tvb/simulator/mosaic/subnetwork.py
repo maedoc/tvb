@@ -232,6 +232,7 @@ class Subnetwork(t.HasTraits):
         return (
             self.surface_region_mapping is not None
             and self.n_rois > 0
+            and self.n_rois != self.nnodes
             and proj.weights.shape == (self.n_rois, self.n_rois)
         )
 
@@ -300,6 +301,20 @@ class Subnetwork(t.HasTraits):
                 )
 
         self.model.configure()
+        if hasattr(self.model, "_reshape_model_param_for_modes"):
+            spatial_reshape = self.model.spatial_param_reshape
+            excluded = {
+                "state_variable_range", "state_variable_boundaries", "variables_of_interest",
+                "noise", "psi_table", "nerf_table", "gid", "state_variable_dfuns",
+                "parameter_names", "coupling_terms",
+                "dfun_constants", "dfun_helpers", "dfun_intermediates",
+            }
+            for pname in getattr(type(self.model), "declarative_attrs", ()):
+                if pname in excluded:
+                    continue
+                val = getattr(self.model, pname, None)
+                if isinstance(val, np.ndarray) and val.ndim == 1 and val.size == self.nnodes and val.size > 1:
+                    setattr(self.model, pname, val.reshape(spatial_reshape))
         self.scheme._clamped_integration_state_variable_indices = (
             self.scheme.clamped_state_variable_indices
         )

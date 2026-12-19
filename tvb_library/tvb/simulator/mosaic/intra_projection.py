@@ -281,17 +281,26 @@ class IntraProjection(BaseProjection):
             both source and target activity.
         """
         # Guard: ensure cvar indices have been resolved (not still strings)
-        for attr_name, cvar_val in [('source_cvar', self.source_cvar),
-                                      ('target_cvar', self.target_cvar)]:
+        for attr_name, pending_val, cvar_val in [
+            ('source_cvar', getattr(self, '_pending_source_cvar', None), self.source_cvar),
+            ('target_cvar', getattr(self, '_pending_target_cvar', None), self.target_cvar),
+        ]:
+            if pending_val is not None:
+                raise ValueError(
+                    f"IntraProjection.{attr_name} contains unresolved string "
+                    f"values {pending_val!r}. Call "
+                    f"set_model_for_cvar_resolution() during subnetwork "
+                    f"configure() to resolve cvar names to integer indices."
+                )
             if isinstance(cvar_val, (list, tuple, np.ndarray)) and len(cvar_val) > 0:
-                if any(isinstance(v, str) for v in cvar_val):
+                if any(isinstance(v, (str, np.str_)) for v in cvar_val):
                     raise ValueError(
                         f"IntraProjection.{attr_name} contains unresolved string "
                         f"values {cvar_val!r}. Call "
                         f"set_model_for_cvar_resolution() during subnetwork "
                         f"configure() to resolve cvar names to integer indices."
                     )
-            elif isinstance(cvar_val, str):
+            elif isinstance(cvar_val, (str, np.str_)):
                 raise ValueError(
                     f"IntraProjection.{attr_name} is an unresolved string "
                     f"'{cvar_val}'. Call set_model_for_cvar_resolution() during "

@@ -2938,4 +2938,50 @@ def test_expr_compiler_subclasses_mpr_and_kionex_match_builtin():
         expr_compiler.clear_custom_expr_cache()
 
 
+def test_expr_compiler_nested_dfun_helpers_lexical_scoping():
+    """Nested dfun_helpers must be lexically scoped without leaking caller parameter bindings."""
+    from tvb.basic.neotraits.api import NArray
+    from tvb.simulator.backend.cpp import _cpp, expr_compiler
+    from tvb.simulator.models.base import Model
+
+    class LexicalScopeModel(Model):
+        state_variables = ("V",)
+        _nvar = 1
+        cvar = np.array([0], dtype=np.int32)
+        parameter_names = ("a",)
+        a = NArray(label="a", default=np.array([10.0]))
+        state_variable_range = {"V": np.array([-1.0, 1.0])}
+        state_variable_dfuns = {"V": "h(1.0)"}
+        dfun_helpers = [
+            ("f", "x", "x + a"),
+            ("h", "a", "f(2.0)"),
+        ]
+
+        def dfun(self, state_variables, coupling, local_coupling=0.0):
+            a = self.a
+
+            def f(x):
+                return x + a
+
+            def h(a):
+                return f(2.0)
+
+            return np.array([h(1.0)])
+
+    expr_compiler.clear_custom_expr_cache()
+    try:
+        m = LexicalScopeModel()
+        m.configure()
+        x = np.array([[[0.5]]], dtype=np.float32)
+        c = np.array([[[0.0]]], dtype=np.float32)
+        p = np.array([[10.0]], dtype=np.float32)
+        mi = expr_compiler.ensure_custom_expr_model(m)
+        py_val = m.dfun(x[:, :, 0], c[:, :, 0]).ravel()
+        cpp_val = np.asarray(_cpp.ir.eval_model_dfun(mi.id, x, c, p)).ravel()
+        np.testing.assert_allclose(cpp_val, py_val, rtol=1e-6, atol=1e-6)
+    finally:
+        expr_compiler.clear_custom_expr_cache()
+
+
+
 

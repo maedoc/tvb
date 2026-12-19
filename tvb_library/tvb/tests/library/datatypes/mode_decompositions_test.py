@@ -103,3 +103,29 @@ def test_analyzers_ica_does_not_mutate_input_timeseries():
     numpy.testing.assert_array_equal(int_x, int_orig)
     assert S.shape == (80, 2)
 
+
+def test_independent_components_compute_mixing_matrix_inverts_unmixing():
+    """compute_mixing_matrix must return the right pseudoinverse A of W @ K so (W @ K) @ A == I."""
+    from tvb.analyzers.ica import compute_ica_decomposition
+
+    rng = numpy.random.default_rng(0)
+    n_time = 200
+    S_true = numpy.column_stack([
+        numpy.sin(numpy.linspace(0, 20, n_time)),
+        numpy.sign(numpy.sin(numpy.linspace(0, 31, n_time))),
+        rng.laplace(size=n_time),
+    ])
+    A_true = numpy.array([[2.0, 0.5, -1.0], [0.3, 3.0, 0.7], [-0.8, 0.2, 4.0]])
+    X = S_true @ A_true.T
+    ts = time_series.TimeSeries(data=X[:, None, :, None], sample_period=1.0)
+    ic = compute_ica_decomposition(ts, n_components=3)
+    ic.compute_mixing_matrix()
+
+    WK = ic.unmixing_matrix[:, :, 0, 0] @ ic.prewhitening_matrix[:, :, 0, 0]
+    A_got = ic.mixing_matrix[:, :, 0, 0]
+    S_got = ic.component_time_series[:, :, 0, 0]
+    X_centered = X - X.mean(axis=0)
+    numpy.testing.assert_allclose(WK @ A_got, numpy.eye(3), rtol=1e-10, atol=1e-10)
+    numpy.testing.assert_allclose(A_got @ S_got.T, X_centered.T, rtol=1e-10, atol=1e-10)
+
+

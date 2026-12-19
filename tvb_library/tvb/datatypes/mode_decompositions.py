@@ -185,8 +185,7 @@ class IndependentComponents(HasTraits):
             for mode in range(ts_shape[3]):
                 w = self.unmixing_matrix[:, :, var, mode]
                 k = self.prewhitening_matrix[:, :, var, mode]
-                temp = numpy.matrix(numpy.dot(w, k))
-                mixing_matrix[:, :, var, mode] = numpy.array(numpy.dot(temp.T, (numpy.dot(temp, temp.T)).T))
+                mixing_matrix[:, :, var, mode] = numpy.linalg.pinv(numpy.dot(w, k))
         self.mixing_matrix = mixing_matrix
 
     def summary_info(self):

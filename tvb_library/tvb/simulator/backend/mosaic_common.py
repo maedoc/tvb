@@ -765,6 +765,13 @@ def _project_gain(gain: np.ndarray, data_sel: np.ndarray, is_wide: bool, monitor
     return _apply_eeg_reference(out, monitor)
 
 
+def _prefer_step1_avg_source(step1_raw_outputs, si: int, times, data, chunk_size: int):
+    """Return step-1 ``(times, data, eff_cs)`` when available so partial trailing periods are dropped."""
+    if step1_raw_outputs is not None and si < len(step1_raw_outputs):
+        return step1_raw_outputs[si][0], step1_raw_outputs[si][1], 1
+    return times, data, chunk_size
+
+
 def _maybe_aggregate_to_period(times, data, monitor, dt: float, chunk_size: int):
     """Downsample ``(times, data)`` into monitor-period windows when ``chunk_size < istep``."""
     period = getattr(monitor, "period", None)
@@ -911,12 +918,15 @@ def _apply_monitors(
                     per_subnet.append((proj_times, proj_data))
             elif isinstance(m, GlobalAverage):
                 # In merged mode, defer averaging until after merge
+                src_t, src_d, eff_cs = _prefer_step1_avg_source(
+                    step1_raw_outputs, si, times, data, chunk_size
+                )
                 if should_merge:
-                    per_subnet.append((times, _select_voi(data, m)))
+                    per_subnet.append((src_t, _select_voi(src_d, m)))
                 else:
-                    ga_data = _select_voi(data, m).mean(axis=2, keepdims=True)
+                    ga_data = _select_voi(src_d, m).mean(axis=2, keepdims=True)
                     per_subnet.append(
-                        _maybe_aggregate_to_period(times, ga_data, m, dt, chunk_size)
+                        _maybe_aggregate_to_period(src_t, ga_data, m, dt, eff_cs)
                     )
             elif isinstance(m, Bold):
                 # Kernel engine stream (C++ side convolution) when available
@@ -1049,18 +1059,26 @@ def _apply_monitors(
                 spatial_mean = getattr(m, "spatial_mean", None)
                 if should_merge and spatial_mean is not None:
                     # Defer: store VOI-selected raw data, compute spatial after merge
-                    per_subnet.append((times, data_sel))
+                    src_t, src_d, _ = _prefer_step1_avg_source(
+                        step1_raw_outputs, si, times, data, chunk_size
+                    )
+                    per_subnet.append((src_t, _select_voi(src_d, m)))
                 else:
                     # Use kernel-precomputed if available
                     if si < len(spatial_per_sn) and spatial_per_sn[si].ndim == 4 and spatial_per_sn[si].shape[2] > 0:
-                        sa_data = spatial_per_sn[si]
-                    elif spatial_mean is not None:
-                        sa_data = np.einsum('ij,tkj...->tki...', spatial_mean, data_sel)
+                        sa_t, sa_data, eff_cs = times, spatial_per_sn[si], chunk_size
                     else:
-                        sa_data = data_sel
+                        sa_t, src_d, eff_cs = _prefer_step1_avg_source(
+                            step1_raw_outputs, si, times, data, chunk_size
+                        )
+                        src_sel = _select_voi(src_d, m)
+                        if spatial_mean is not None:
+                            sa_data = np.einsum('ij,tkj...->tki...', spatial_mean, src_sel)
+                        else:
+                            sa_data = src_sel
                     # Aggregate chunks to match monitor period
                     per_subnet.append(
-                        _maybe_aggregate_to_period(times, sa_data, m, dt, chunk_size)
+                        _maybe_aggregate_to_period(sa_t, sa_data, m, dt, eff_cs)
                     )
             elif isinstance(m, SubSample):
                 if kernel_streams and monitor_index in kernel_streams:
@@ -1225,18 +1243,20 @@ def _apply_monitors(
                 continue
             if isinstance(m, GlobalAverage):
                 # Merge raw data first, then average over all nodes
+                eff_cs_m = 1 if (step1_raw_outputs is not None and len(step1_raw_outputs) == len(subnet_infos)) else chunk_size
                 times_m, avg_data = _merge_and_global_average(results[mi], subnet_infos)[0]
                 merged_results.append(
-                    [_maybe_aggregate_to_period(times_m, avg_data, m, dt, chunk_size)]
+                    [_maybe_aggregate_to_period(times_m, avg_data, m, dt, eff_cs_m)]
                 )
                 continue
             if isinstance(m, SpatialAverage) and getattr(m, "spatial_mean", None) is not None:
                 # Merge raw data, then apply spatial_mean on the merged output
+                eff_cs_m = 1 if (step1_raw_outputs is not None and len(step1_raw_outputs) == len(subnet_infos)) else chunk_size
                 times_m, spatial_data = _merge_and_spatial_average(
                     results[mi], subnet_infos, m.spatial_mean
                 )[0]
                 merged_results.append(
-                    [_maybe_aggregate_to_period(times_m, spatial_data, m, dt, chunk_size)]
+                    [_maybe_aggregate_to_period(times_m, spatial_data, m, dt, eff_cs_m)]
                 )
                 continue
             if isinstance(m, Projection):

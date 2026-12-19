@@ -348,3 +348,30 @@ def test_truncnorm_log_prob_2d_numpy_nonfinite_log_pdf_matches_cpp():
         assert lp_cpp[1] == -np.inf
         assert lp_cpp[2] == -np.inf
 
+
+def test_priors_wide_span_du_dtheta_avoids_intermediate_overflow():
+    """du_dtheta on wide-span BoxUniform and TruncatedNormal must not overflow intermediate denominator product."""
+    import warnings
+
+    th = np.array([[0.0]], dtype=np.float64)
+    priors = [
+        BoxUniform([-1e160], [1e160]),
+        TruncatedNormal([0.0], [1e100], [-1e160], [1e160]),
+    ]
+    for prior in priors:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            du_np = prior._du_dtheta_2d_numpy(th)
+        expected = np.array([[2e-160]], dtype=np.float64)
+        np.testing.assert_allclose(du_np, expected, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(
+            np.sum(np.log(np.abs(du_np)), axis=1),
+            prior.log_abs_det_jacobian(th),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        if _has_cpp_infer():
+            du_cpp = prior.to_cpp(require_f32_interior=False).du_dtheta(th)
+            np.testing.assert_allclose(du_cpp, expected, rtol=1e-12, atol=0.0)
+
+
