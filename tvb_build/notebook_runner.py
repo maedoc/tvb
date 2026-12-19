@@ -69,7 +69,9 @@ if __name__ == '__main__':
         'simulate_surface_seeg_eeg_meg.ipynb',
         'Zerlaut_parametersweep_HPC.ipynb',
         'simulate_for_mouse.ipynb', # run separately because of allensdk dependency
-        'interacting_with_Allen.ipynb'
+        'interacting_with_Allen.ipynb',
+        'reproduce_forrester_2024_ploscb.ipynb',  # excluded due to ~24 min full 1000 s runtime (supports QUICK_RUN=1)
+        'reproduce_just_2026_imd_iso.ipynb',  # excluded due to ~28 min whole-brain sweep runtime (supports QUICK_RUN=1)
     ]
 
     notebooks = [os.path.join(in_path, file) for file in os.listdir(in_path) if
