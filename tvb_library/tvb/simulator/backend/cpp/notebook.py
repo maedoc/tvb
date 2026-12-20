@@ -70,7 +70,7 @@ from tvb.simulator.backend.mosaic_common import (
 )
 from .backend import CppBackend
 
-__all__ = ["sweep", "available_sweep_params", "default_width", "SweepResult"]
+__all__ = ["sweep", "available_sweep_params", "list_sweep_params", "default_width", "SweepResult"]
 
 _VALID_WIDTHS = (1, 4, 8, 16)
 
@@ -154,25 +154,185 @@ def _raise_sweep_param_hint(exc: ValueError, target: Any, monitors=None) -> None
     raise ValueError(msg) from exc
 
 
-def _resolve_sweep_param_grid(sweeps: Mapping[str, Any], *, grid: bool) -> dict[str, np.ndarray]:
-    """Validate sweep parameter arrays and optionally expand a Cartesian grid."""
-    param_map = {name: np.asarray(vals, dtype=np.float32) for name, vals in sweeps.items()}
-    if not param_map:
+def list_sweep_params(ns: "NetworkSet", monitors=None, subnet_monitors=None) -> list[str]:
+    """Return a flat deduplicated list of valid sweep parameter names for *ns*."""
+    opts = available_sweep_params(ns, monitors=monitors, subnet_monitors=subnet_monitors)
+    names: list[str] = []
+    if hasattr(opts, "names"):
+        names.extend(str(n) for n in opts.names())
+    elif isinstance(opts, Mapping):
+        for vals in opts.values():
+            if isinstance(vals, (list, tuple)):
+                names.extend(str(v) for v in vals)
+    elif isinstance(opts, (list, tuple)):
+        names.extend(str(v) for v in opts)
+    else:
+        for line in str(opts).splitlines():
+            tok = line.strip().split()[0] if line.strip() else ""
+            if tok and not tok.endswith(":") and not tok.startswith("-"):
+                names.append(tok)
+    seen = set()
+    return [n for n in names if not (n in seen or seen.add(n))]
+
+
+def _normalize_coupled_axis(key, raw_vals):
+    """Parse a single or coupled sweep axis entry into ``(names, cols_list, axis_label)``."""
+    if isinstance(key, (tuple, list)):
+        names = [str(k).strip() for k in key]
+    elif isinstance(key, str) and "+" in key:
+        names = [p.strip() for p in key.split("+") if p.strip()]
+    else:
+        names = [str(key)]
+    if not names:
+        raise ValueError(f"Empty sweep parameter key: {key!r}")
+    if len(names) == 1:
+        arr = np.asarray(raw_vals, dtype=np.float32)
+        if arr.ndim != 1 or arr.size == 0:
+            raise ValueError(f"sweep parameter {names[0]!r} must be a nonempty 1-D array")
+        return names, [arr], names[0]
+    label = "+".join(names)
+    arr = np.asarray(raw_vals, dtype=np.float32)
+    if arr.ndim == 1 and arr.size > 0:
+        return names, [arr.copy() for _ in names], label
+    if arr.ndim == 2 and arr.shape[1] == len(names) and arr.shape[0] > 0:
+        return names, [arr[:, j].copy() for j in range(len(names))], label
+    if arr.ndim == 2 and arr.shape[0] == len(names) and arr.shape[1] > 0:
+        return names, [arr[j].copy() for j in range(len(names))], label
+    raise ValueError(
+        f"Coupled sweep axis {key!r} must be a 1-D array (shared values) or 2-D "
+        f"array matching {len(names)} parameters, got shape {arr.shape}."
+    )
+
+
+def _resolve_sweep_param_grid(sweeps: Mapping[str, Any], *, grid: bool):
+    """Validate sweep parameter arrays (including coupled axes) and expand Cartesian grids.
+
+    Coupled/tied axes may be passed either as tuple keys ``("p1", "p2")`` in ``params=``
+    or as ``"p1+p2"`` strings. Returns ``(param_map, grid_shape, grid_axes)``.
+    """
+    if not sweeps:
         raise ValueError("sweep() needs at least one swept parameter, e.g. "
                          "sweep(ns, nstep, coupling_scale=[...])")
-    for name, values in param_map.items():
-        if values.ndim != 1 or values.size == 0:
-            raise ValueError(f"sweep parameter {name!r} must be a nonempty 1-D array")
+    axes = [_normalize_coupled_axis(k, v) for k, v in sweeps.items()]
     if grid:
-        param_map = dict(zip(param_map, (a.ravel() for a in np.meshgrid(
-            *param_map.values(), indexing="ij"))))
-    else:
-        lengths = {name: values.size for name, values in param_map.items()}
-        if len(set(lengths.values())) > 1:
-            raise ValueError(
-                f"sweep parameters must have the same length when grid=False, got {lengths}"
-            )
-    return param_map
+        grid_shape = tuple(int(cols[0].size) for _, cols, _ in axes)
+        grid_axes = {label: cols[0].copy() for _, cols, label in axes}
+        idx_grids = np.meshgrid(*[np.arange(n) for n in grid_shape], indexing="ij")
+        param_map: dict[str, np.ndarray] = {}
+        for ax_idx, (names, cols, _) in enumerate(axes):
+            flat_idx = idx_grids[ax_idx].ravel()
+            for pname, col in zip(names, cols):
+                if pname in param_map:
+                    raise ValueError(f"Duplicate parameter {pname!r} across sweep axes.")
+                param_map[pname] = col[flat_idx]
+        return param_map, grid_shape, grid_axes
+    lengths = {label: int(cols[0].size) for _, cols, label in axes}
+    if len(set(lengths.values())) > 1:
+        raise ValueError(
+            f"sweep parameters must have the same length when grid=False, got {lengths}"
+        )
+    param_map = {}
+    for names, cols, _ in axes:
+        for pname, col in zip(names, cols):
+            if pname in param_map:
+                raise ValueError(f"Duplicate parameter {pname!r} across sweep axes.")
+            param_map[pname] = col
+    return param_map, None, None
+
+
+def _auto_select_sweep_device(device: Optional[str]) -> Optional[str]:
+    if device is None:
+        return None
+    d = str(device).strip().lower()
+    if d != "auto":
+        return device
+    try:
+        from . import available_sweep_devices, has_hardware_gpu_device
+
+        if has_hardware_gpu_device():
+            for dev in available_sweep_devices():
+                if getattr(dev, "is_hardware_gpu", False):
+                    return str(dev.id)
+    except Exception:
+        pass
+    return "cpu"
+
+
+def _is_gpu_unsupported_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in ("vulkan", "spir-v", "exprvm", "custom", "unsupported", "device", "gpu")
+    )
+
+
+def _split_projection_monitors(monitors):
+    if monitors is None:
+        return [], []
+    from tvb.simulator.monitors import Projection as _ProjMon
+
+    mon_list = list(monitors) if hasattr(monitors, "__iter__") and not isinstance(monitors, (str, bytes)) else [monitors]
+    base_mons, proj_mons = [], []
+    for m in mon_list:
+        if isinstance(m, _ProjMon):
+            proj_mons.append(m)
+        else:
+            base_mons.append(m)
+    return base_mons, proj_mons
+
+
+def _project_sweep_traces(res: SweepResult, proj_mons: list, dt_ms: float) -> None:
+    if not proj_mons or res.merged_tavg is None:
+        return
+    from tvb.simulator.monitors import EEG, MEG, iEEG
+
+    traces = np.asarray(res.merged_tavg, dtype=np.float32)  # (S, T, V, N, M)
+    if traces.ndim < 4:
+        return
+    res.projection_traces = {}
+    for mon in proj_mons:
+        gain = getattr(mon, "_gain", None)
+        if gain is None and getattr(mon, "projection", None) is not None:
+            gain = getattr(mon.projection, "gain", None)
+        if gain is None:
+            continue
+        gain_arr = np.asarray(gain, dtype=np.float32)
+        if gain_arr.ndim != 2 or gain_arr.shape[1] != traces.shape[3]:
+            continue
+        # (S, T, V, N, M) -> (S, T, V, sensors, M)
+        proj = np.einsum("cn,stvnm->stvcm", gain_arr, traces, optimize=True)
+        key = type(mon).__name__.lower()
+        res.projection_traces[key] = proj
+        if isinstance(mon, EEG):
+            res.eeg = proj
+        elif isinstance(mon, MEG):
+            res.meg = proj
+        elif isinstance(mon, iEEG):
+            res.seeg = proj
+
+
+def _trim_sweep_burn_in(res: SweepResult, *, burn_in_steps: int, burn_in_ms: Optional[float], dt_ms: float) -> None:
+    eff_ms = float(burn_in_ms) if burn_in_ms is not None else float(burn_in_steps) * float(dt_ms)
+    if eff_ms <= 0.0 or res.times is None or res.times.size == 0:
+        return
+    keep = np.asarray(res.times, dtype=np.float64) >= (float(res.times[0]) + eff_ms - 1e-9)
+    if not np.any(keep) or np.all(keep):
+        return
+    res.times = res.times[keep]
+    if res.merged_tavg is not None and res.merged_tavg.shape[1] == keep.size:
+        res.merged_tavg = res.merged_tavg[:, keep, ...]
+    if isinstance(res.tavg, dict):
+        for k, v in list(res.tavg.items()):
+            if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
+                res.tavg[k] = v[:, keep, ...]
+    if getattr(res, "projection_traces", None):
+        for k, v in list(res.projection_traces.items()):
+            if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
+                res.projection_traces[k] = v[:, keep, ...]
+        for attr in ("eeg", "meg", "seeg"):
+            v = getattr(res, attr, None)
+            if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
+                setattr(res, attr, v[:, keep, ...])
 
 
 def _sweep_classic_simulator(
@@ -197,6 +357,11 @@ def _sweep_classic_simulator(
     retain_traces: bool,
     progress,
     device: Optional[str] = None,
+    grid_shape: Optional[tuple] = None,
+    grid_axes: Optional[dict] = None,
+    burn_in_steps: int = 0,
+    burn_in_ms: Optional[float] = None,
+    warmup: bool = False,
 ) -> SweepResult:
     """Run a SIMD IR sweep over a classic Simulator and package as SweepResult."""
     from . import ir_adapters as _ir_adapters
@@ -216,11 +381,11 @@ def _sweep_classic_simulator(
     if rng_mode is not None and rng_mode not in ("numpy", "philox"):
         raise ValueError(f"rng_mode must be 'numpy' or 'philox', got {rng_mode!r}")
 
-    eff_monitors = monitors
-    if eff_monitors is None and monitor is not None:
+    eff_monitors, proj_mons = _split_projection_monitors(monitors)
+    dt_cl = float(sim.integrator.dt)
+    if not eff_monitors and monitor is not None:
         from tvb.simulator import monitors as tvb_mon
 
-        dt_cl = float(sim.integrator.dt)
         mon_k = str(monitor).lower()
         if mon_k == "raw":
             eff_monitors = [tvb_mon.Raw()]
@@ -230,6 +395,12 @@ def _sweep_classic_simulator(
             eff_monitors = [tvb_mon.Bold()]
         else:
             raise ValueError(f"Unsupported monitor shorthand {monitor!r} for classic sweep; pass monitors=[...].")
+    elif not eff_monitors and proj_mons:
+        from tvb.simulator import monitors as tvb_mon
+
+        eff_monitors = [tvb_mon.TemporalAverage(period=max(dt_cl, monitor_period * dt_cl))]
+    if not eff_monitors:
+        eff_monitors = None
 
     if nstep is None and n_steps is None and simulation_length is None:
         simulation_length = float(sim.simulation_length)
@@ -254,9 +425,31 @@ def _sweep_classic_simulator(
         )
         if feature_params is not None:
             ir_kw["feature_params"] = feature_params
-        if device is not None:
-            ir_kw["device"] = device
-        ir_res = _ir_adapters.run_ir_sweep(sim, **ir_kw)
+        is_auto_dev = device is not None and str(device).strip().lower() == "auto"
+        eff_device = _auto_select_sweep_device(device)
+        if eff_device is not None:
+            ir_kw["device"] = eff_device
+        if warmup:
+            wk = dict(ir_kw)
+            wk["nstep"] = min(2, int(nstep)) if nstep is not None else 2
+            wk["n_steps"] = 2 if nstep is None else None
+            wk["simulation_length"] = None
+            wk["param_grid"] = {k: v[:1] for k, v in param_map.items()}
+            try:
+                _ir_adapters.run_ir_sweep(sim, **wk)
+            except Exception:
+                if is_auto_dev and eff_device != "cpu":
+                    eff_device = "cpu"
+                    ir_kw["device"] = "cpu"
+        try:
+            ir_res = _ir_adapters.run_ir_sweep(sim, **ir_kw)
+        except Exception as gpu_exc:
+            if is_auto_dev and eff_device != "cpu" and _is_gpu_unsupported_error(gpu_exc):
+                eff_device = "cpu"
+                ir_kw["device"] = "cpu"
+                ir_res = _ir_adapters.run_ir_sweep(sim, **ir_kw)
+            else:
+                raise
     except ValueError as e:
         _raise_sweep_param_hint(e, sim, monitors=eff_monitors)
     elapsed = time.perf_counter() - t0
@@ -301,9 +494,15 @@ def _sweep_classic_simulator(
         param_keys=param_keys,
         online_features=online_features,
         online_feature_windows=fp_wins,
+        device_used=str(getattr(ir_res, "device_used", None) or eff_device or "cpu"),
+        grid_shape=grid_shape,
+        grid_axes=grid_axes,
     )
     res.monitor_outputs = mon_outputs
     res.n_sweep = int(getattr(ir_res, "n_sweep", sweep_values.shape[0]))
+    if proj_mons and bool(retain_traces):
+        _project_sweep_traces(res, proj_mons, dt_cl)
+    _trim_sweep_burn_in(res, burn_in_steps=burn_in_steps, burn_in_ms=burn_in_ms, dt_ms=dt_cl)
     if progress is True:
         try:
             import tqdm.auto
@@ -326,6 +525,10 @@ def sweep(
     monitor: Optional[str] = None,
     monitors: Optional[Any] = None,
     monitor_period: int = 1,
+    monitor_period_ms: Optional[float] = None,
+    burn_in_steps: int = 0,
+    burn_in_ms: Optional[float] = None,
+    warmup: bool = False,
     bold_period: float = None,
     chunk_size: int = None,
     initial_states: list = None,
@@ -410,6 +613,10 @@ def sweep(
         default. With ``grid=True`` lengths may differ; each must be nonempty
         and one-dimensional.
     """
+    if "initial_conditions" in sweeps:
+        raise TypeError("Unknown sweep kwarg 'initial_conditions'. Did you mean 'initial_states='?")
+    if "burn_in" in sweeps:
+        raise TypeError("Unknown sweep kwarg 'burn_in'. Did you mean 'burn_in_ms=' or 'burn_in_steps='?")
     if isinstance(nstep, Mapping) and params is None:
         params = nstep
         nstep = None
@@ -426,7 +633,16 @@ def sweep(
     if workers is None and n_workers is not None:
         workers = n_workers
 
-    param_map = _resolve_sweep_param_grid(merged_sweeps, grid=grid)
+    param_map, grid_shape, grid_axes = _resolve_sweep_param_grid(merged_sweeps, grid=grid)
+
+    if monitor_period_ms is not None:
+        if _is_classic_simulator(network_set):
+            _dt_ref = float(network_set.integrator.dt)
+        elif _is_mosaic_simulator(network_set):
+            _dt_ref = float(min(sn.scheme.dt for sn in network_set.nets.subnets))
+        else:
+            _dt_ref = float(min(sn.scheme.dt for sn in network_set.subnets))
+        monitor_period = max(1, int(round(float(monitor_period_ms) / _dt_ref)))
 
     if _is_classic_simulator(network_set):
         return _sweep_classic_simulator(
@@ -450,6 +666,11 @@ def sweep(
             retain_traces=retain_traces,
             progress=progress,
             device=device,
+            grid_shape=grid_shape,
+            grid_axes=grid_axes,
+            burn_in_steps=burn_in_steps,
+            burn_in_ms=burn_in_ms,
+            warmup=warmup,
         )
 
     msim_src = None
@@ -526,29 +747,52 @@ def sweep(
                     if sn.monitors
                 }
         ir_target = msim_src if msim_src is not None else network_set
+        is_auto_dev = device is not None and str(device).strip().lower() == "auto"
+        eff_device = _auto_select_sweep_device(device)
+        ir_call_kw = dict(
+            monitors=eff_monitors,
+            subnet_monitors=sn_mons,
+            initial_states=initial_states,
+            width=width,
+            n_workers=workers,
+            retain_traces=bool(retain_traces),
+            features=features,
+            feature_params=feature_params,
+            shared_noise=bool(shared_noise),
+            seed=seed,
+            row_seeds=noise_seeds,
+            rng_mode=eff_rng_mode,
+            node_indices=node_indices,
+            progress=progress,
+            device=eff_device,
+        )
         try:
-            return _ir_adapters.run_ir_sweep_result(
-                ir_target,
-                eff_nstep,
-                param_map,
-                monitors=eff_monitors,
-                subnet_monitors=sn_mons,
-                initial_states=initial_states,
-                width=width,
-                n_workers=workers,
-                retain_traces=bool(retain_traces),
-                features=features,
-                feature_params=feature_params,
-                shared_noise=bool(shared_noise),
-                seed=seed,
-                row_seeds=noise_seeds,
-                rng_mode=eff_rng_mode,
-                node_indices=node_indices,
-                progress=progress,
-                device=device,
+            res_ir = _ir_adapters.run_ir_sweep_result(
+                ir_target, eff_nstep, param_map, **ir_call_kw,
             )
         except ValueError as e:
-            _raise_sweep_param_hint(e, network_set)
+            if is_auto_dev and eff_device != "cpu" and _is_gpu_unsupported_error(e):
+                ir_call_kw["device"] = "cpu"
+                res_ir = _ir_adapters.run_ir_sweep_result(
+                    ir_target, eff_nstep, param_map, **ir_call_kw,
+                )
+            else:
+                _raise_sweep_param_hint(e, network_set)
+        except RuntimeError as e:
+            if is_auto_dev and eff_device != "cpu" and _is_gpu_unsupported_error(e):
+                ir_call_kw["device"] = "cpu"
+                res_ir = _ir_adapters.run_ir_sweep_result(
+                    ir_target, eff_nstep, param_map, **ir_call_kw,
+                )
+            else:
+                raise
+        if grid_shape is not None and hasattr(res_ir, "grid_shape"):
+            res_ir.grid_shape = grid_shape
+            res_ir.grid_axes = grid_axes
+        if isinstance(res_ir, SweepResult):
+            _dt_ms = float(min(sn.scheme.dt for sn in network_set.subnets))
+            _trim_sweep_burn_in(res_ir, burn_in_steps=burn_in_steps, burn_in_ms=burn_in_ms, dt_ms=_dt_ms)
+        return res_ir
 
     eff_monitor = "tavg" if monitor is None else monitor
     sweep_kwargs = dict(
@@ -578,12 +822,31 @@ def sweep(
         sweep_kwargs["seed"] = int(seed)
     if noise_seeds is not None:
         sweep_kwargs["noise_seeds"] = noise_seeds
-    if device is not None:
-        sweep_kwargs["device"] = device
+    is_auto_dev = device is not None and str(device).strip().lower() == "auto"
+    eff_device = _auto_select_sweep_device(device)
+    if eff_device is not None:
+        sweep_kwargs["device"] = eff_device
 
     try:
-        return CppBackend().sweep(
+        res_ms = CppBackend().sweep(
             network_set, param_map, **sweep_kwargs,
         )
     except ValueError as e:
-        _raise_sweep_param_hint(e, network_set)
+        if is_auto_dev and eff_device != "cpu" and _is_gpu_unsupported_error(e):
+            sweep_kwargs["device"] = "cpu"
+            res_ms = CppBackend().sweep(network_set, param_map, **sweep_kwargs)
+        else:
+            _raise_sweep_param_hint(e, network_set)
+    except RuntimeError as e:
+        if is_auto_dev and eff_device != "cpu" and _is_gpu_unsupported_error(e):
+            sweep_kwargs["device"] = "cpu"
+            res_ms = CppBackend().sweep(network_set, param_map, **sweep_kwargs)
+        else:
+            raise
+    if grid_shape is not None and hasattr(res_ms, "grid_shape"):
+        res_ms.grid_shape = grid_shape
+        res_ms.grid_axes = grid_axes
+    if isinstance(res_ms, SweepResult):
+        _dt_ms = float(min(sn.scheme.dt for sn in network_set.subnets))
+        _trim_sweep_burn_in(res_ms, burn_in_steps=burn_in_steps, burn_in_ms=burn_in_ms, dt_ms=_dt_ms)
+    return res_ms

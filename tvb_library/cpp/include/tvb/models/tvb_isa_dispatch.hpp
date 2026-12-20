@@ -196,7 +196,8 @@ inline int dispatch_dfun_isa_with_isa(IsaKind isa, int model_id, int n_node,
                                       int n_cvar, const float *x,
                                       const float *c, const float *p,
                                       const float *derived, const float *lc,
-                                      int n_lc, float *dx) {
+                                      int n_lc, float *dx,
+                                      double t_ms = 0.0) {
   (void)isa;
   (void)n_svar;
   (void)n_lc;
@@ -207,9 +208,10 @@ inline int dispatch_dfun_isa_with_isa(IsaKind isa, int model_id, int n_node,
       return 0;
     }
     expr_prog->eval_simd<W>(dx, x, n_node, n_modes, c, p, n_parm, lc, n_lc,
-                            W, n_cvar);
+                            W, n_cvar, t_ms);
     return 1;
   }
+  (void)t_ms;
 #ifdef TVB_MULTI_ISA_X86
   if (isa == IsaKind::Avx2) {
     if constexpr (W == 1) {

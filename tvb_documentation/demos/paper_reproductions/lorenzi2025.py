@@ -161,53 +161,6 @@ class DecoWongWangDualChannelExpr(models.Model):
         return np.array([dS_e, dS_i])
 
 
-class ReducedWongWangSafeExpr(models.Model):
-    """Single-population ReducedWongWang with removable ``0/0`` singularity guard.
-
-    Matches TVB's built-in ``models.ReducedWongWang`` equations exactly while
-    applying a Taylor guard ``|x| < 1e-6 -> 1/d`` so float32 C++ stochastic runs
-    never produce ``NaN`` when ``a * x - b`` hits exact zero.
-    """
-
-    a = NArray(default=np.array([0.27]), domain=Range(lo=0.0, hi=1.0))
-    b = NArray(default=np.array([0.108]), domain=Range(lo=0.0, hi=1.0))
-    d = NArray(default=np.array([154.0]), domain=Range(lo=1.0, hi=500.0))
-    gamma = NArray(default=np.array([0.641]), domain=Range(lo=0.0, hi=2.0))
-    tau_s = NArray(default=np.array([100.0]), domain=Range(lo=1.0, hi=500.0))
-    w = NArray(default=np.array([0.9]), domain=Range(lo=0.0, hi=2.0))
-    J_N = NArray(default=np.array([0.2609]), domain=Range(lo=0.0, hi=2.0))
-    I_o = NArray(default=np.array([0.33]), domain=Range(lo=0.0, hi=2.0))
-
-    state_variable_range = Final(default={"S": np.array([0.0, 1.0])})
-    state_variable_boundaries = Final(default={"S": np.array([0.0, 1.0])})
-    variables_of_interest = TraitList(of=str, default=("S",), choices=("S",))
-    state_variables = ("S",)
-    _nvar = 1
-    cvar = np.array([0], dtype=np.int32)
-    coupling_terms = ("c_s",)
-    parameter_names = ("a", "b", "d", "gamma", "tau_s", "w", "J_N", "I_o")
-    default_compensated_f32 = True
-
-    dfun_intermediates = Final(
-        default=(
-            ("x", "w * J_N * S + I_o + J_N * c_s"),
-            ("u", "a * x - b"),
-            ("H", "where(abs(u) < 1e-6, 1.0 / d, u / (1.0 - exp(-d * u)))"),
-        )
-    )
-    state_variable_dfuns = Final(
-        default={"S": "-S / tau_s + (1.0 - S) * H * gamma"}
-    )
-
-    def dfun(self, state_variables, coupling, local_coupling=0.0):
-        """NumPy reference RHS matching ``state_variable_dfuns``."""
-        s = state_variables[0]
-        x = self.w * self.J_N * s + self.I_o + self.J_N * coupling[0]
-        u = self.a * x - self.b
-        h = np.where(np.abs(u) < 1e-6, 1.0 / self.d, u / (1.0 - np.exp(-self.d * u)))
-        return np.array([-s / self.tau_s + (1.0 - s) * h * self.gamma])
-
-
 def _normalize_weights(w: np.ndarray) -> np.ndarray:
     w_out = np.array(w, dtype=np.float64, copy=True)
     max_val = np.max(np.abs(w_out))
@@ -303,7 +256,7 @@ def build_open_loop_mosaic(
         return NetworkSet(subnets=[sn]).configure(), [_crbl_initial_state(27)]
 
     model_map = {
-        "ww": (ReducedWongWangSafeExpr(w=np.array([0.9]), I_o=np.array([0.33])), "S", "S", 0.25),
+        "ww": (models.ReducedWongWang(w=np.array([0.9]), I_o=np.array([0.33])), "S", "S", 0.25),
         "wc": (models.WilsonCowan(), "E", "E", 0.15),
         "go": (models.Generic2dOscillator(a=np.array([-0.5])), "V", "V", 0.05),
     }
@@ -594,7 +547,7 @@ def _draw_cerebellar_lobule_map(ax: plt.Axes, values: np.ndarray, labels: Sequen
         row_lookup = {"I_IV": 0, "V": 1, "VI": 2, "CrusI": 3, "CrusII": 4, "VIIb": 5, "VIIIa": 6, "VIIIb": 7, "IX": 8, "X": 9}
         if key in row_lookup:
             grid[row_lookup[key], col] = values[idx]
-    im = ax.imshow(grid, cmap="jet", vmin=0.10, vmax=1.00, aspect="auto")
+    im = ax.imshow(grid, cmap="jet", vmin=0.0, vmax=1.00, aspect="auto")
     ax.set_xticks([0, 1, 2])
     ax.set_xticklabels(["Left", "Vermis", "Right"], fontsize=8)
     ax.set_yticks(range(10))
@@ -677,11 +630,12 @@ def _plot_rate_grid(fig: plt.Figure, gs_slot, t_s: np.ndarray, rates_hz: np.ndar
         ax.set_xlabel("t [s]", fontsize=8)
         ax.set_title(pop, fontsize=9, fontweight="bold")
         ax.tick_params(labelsize=7)
-        ins = ax.inset_axes([0.63, 0.62, 0.34, 0.32])
+        ins = ax.inset_axes([0.63, 0.60, 0.34, 0.32])
         ins.plot(t_s[:z_end] * 1000.0, rates_hz[:z_end, k], color="#374151", lw=0.9)
         ins.set_xticks([]); ins.set_yticks([])
-        ins.set_title("50 ms zoom", fontsize=6.5, pad=2)
+        ins.set_title("50 ms zoom", fontsize=6.5, pad=3)
     fig.text(0.02, 0.96, title, fontsize=11, fontweight="bold")
+    fig.text(0.04, 0.905, "A.", fontsize=11, fontweight="bold")
 
 
 def _plot_subject_mae_and_box(
@@ -753,7 +707,7 @@ def plot_fig5_closed_loop_crbl(closed_res: Dict[str, object]) -> plt.Figure:
     ax_m1 = fig.add_subplot(gs[1, :2])
     im1 = _draw_cerebellar_lobule_map(ax_m1, closed_res["mae"]["crbl_cmf"].mean(axis=0), closed_res["labels_27"], "B  cMF-TVB")
     ax_m2 = fig.add_subplot(gs[1, 2:])
-    _draw_cerebellar_lobule_map(ax_m2, closed_res["mae"]["crbl_tvb"].mean(axis=0), closed_res["labels_27"], "TVB (Homogeneous WW)")
+    _draw_cerebellar_lobule_map(ax_m2, closed_res["mae"]["crbl_tvb"].mean(axis=0), closed_res["labels_27"], "TVB (WW)")
     cax = fig.add_axes([0.92, 0.37, 0.015, 0.22])
     fig.colorbar(im1, cax=cax, label="MAE")
 
@@ -763,7 +717,7 @@ def plot_fig5_closed_loop_crbl(closed_res: Dict[str, object]) -> plt.Figure:
         ax_l, ax_b,
         {"cmf": closed_res["mae"]["crbl_cmf"], "tvb": closed_res["mae"]["crbl_tvb"]},
         {"cmf": C_CMF, "tvb": C_TVB},
-        {"cmf": "cMF-TVB", "tvb": "TVB"},
+        {"cmf": "cMF-TVB", "tvb": "TVB (WW)"},
         "C  Cerebellar Cortex MAE",
     )
     return fig
@@ -775,13 +729,13 @@ def plot_fig6_dcn_and_wholebrain(closed_res: Dict[str, object]) -> plt.Figure:
     _plot_subject_mae_and_box(
         axes[0, 0], axes[0, 1],
         {"cmf": closed_res["mae"]["dcn_cmf"], "tvb": closed_res["mae"]["dcn_tvb"]},
-        {"cmf": C_CMF, "tvb": C_TVB}, {"cmf": "cMF-TVB", "tvb": "TVB"},
+        {"cmf": C_CMF, "tvb": C_TVB}, {"cmf": "cMF-TVB", "tvb": "TVB (WW)"},
         "A  Deep Cerebellar Nuclei (6 regions)",
     )
     _plot_subject_mae_and_box(
         axes[1, 0], axes[1, 1],
         {"cmf": closed_res["mae"]["wb_cmf"], "tvb": closed_res["mae"]["wb_tvb"]},
-        {"cmf": C_CMF, "tvb": C_TVB}, {"cmf": "cMF-TVB", "tvb": "TVB"},
+        {"cmf": C_CMF, "tvb": C_TVB}, {"cmf": "cMF-TVB", "tvb": "TVB (WW)"},
         "B  Whole Brain (126 regions)",
     )
     fig.suptitle("Lorenzi et al. (2025) Fig. 6 — DCN and Whole-Brain MAE", fontsize=12, fontweight="bold")

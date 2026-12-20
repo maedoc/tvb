@@ -72,7 +72,7 @@ plt.show()
 # %% [markdown]
 # ## 3. Open-Loop Multi-Node Cerebellar Simulations (Fig. 4 & Supp. Fig. 3)
 #
-# Isolated 27-node cerebellar networks are driven by constant **`0.315 Hz` (`0.315e-3 kHz`)** mossy-fiber background input across all 8 HCP subjects (note: the paper's nominal protocol uses `4 Hz`). We compare the region-specific `CerebellarMF` against homogeneous `ReducedWongWang` (`WW`, via bit-exact `ReducedWongWangSafeExpr` adding a `|u| < 1e-6` Taylor guard for float32 C++ stability), `WilsonCowan` (`WC`), and `Generic2dOscillator` (`GO`) baselines using **time-point-wise min-max-normalized BOLD MAE** (Lorenzi et al. 2025, Methods p. 15) against empirical HCP resting-state BOLD (`TR = 720 ms`, `27 TRs` post-burn-in). Inset zooms in Panel A show `50 ms` windows matching paper Figs. 4A/5A.
+# Isolated 27-node cerebellar networks are driven by constant **`0.315 Hz` (`0.315e-3 kHz`)** mossy-fiber background input across all 8 HCP subjects (note: the paper's nominal protocol uses `4 Hz`). We compare the region-specific `CerebellarMF` against homogeneous TVB built-in `models.ReducedWongWang` (`WW`, now protected by an upstream L'Hôpital `0/0` singularity guard in both Python and C++ so all 8/8 HCP subjects run NaN-free without a custom `ExprVm` workaround), `WilsonCowan` (`WC`), and `Generic2dOscillator` (`GO`) baselines using **time-point-wise min-max-normalized BOLD MAE** (Lorenzi et al. 2025, Methods p. 15) against empirical HCP resting-state BOLD (`TR = 720 ms`, `27 TRs` post-burn-in). Inset zooms in Panel A show `50 ms` windows matching paper Figs. 4A/5A.
 
 # %%
 open_res = lz.run_open_loop_study(dataset, sim_len_ms=28800.0)

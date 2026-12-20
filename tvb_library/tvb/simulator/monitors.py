@@ -314,9 +314,33 @@ class SubSample(Monitor):
     """
     Sub-samples or decimates the solution in time.
 
+    When ``anti_alias=True``, applies a lightweight single-pole exponential
+    low-pass filter with time constant ``period / (2 * pi)`` before decimating.
     """
 
+    anti_alias = Attr(
+        field_type=bool,
+        label="Anti-alias low-pass filter",
+        default=False,
+        required=False,
+        doc="""Apply a causal single-pole low-pass filter before subsampling to suppress aliasing.""",
+    )
+
+    def config_for_sim(self, simulator):
+        super(SubSample, self).config_for_sim(simulator)
+        self._aa_state = None
+
     def sample(self, step, state):
+        if self.anti_alias and self.istep > 1:
+            obs = state[self.voi, :]
+            alpha = 1.0 / float(self.istep)
+            if getattr(self, "_aa_state", None) is None:
+                self._aa_state = numpy.array(obs, copy=True)
+            else:
+                self._aa_state = (1.0 - alpha) * self._aa_state + alpha * obs
+            if step % self.istep == 0:
+                return [step * self.dt, self._aa_state.copy()]
+            return None
         if step % self.istep == 0:
             time = step * self.dt
             return [time, state[self.voi, :]]
@@ -927,6 +951,49 @@ class EEG(Projection):
     def from_file(cls, sensors_fname='eeg_brainstorm_65.txt', projection_fname='projection_eeg_65_surface_16k.npy',
                   **kwargs):
         return Projection.from_file.__func__(cls, sensors_fname, projection_fname, **kwargs)
+
+    @classmethod
+    def from_region_gain(
+        cls,
+        gain,
+        *,
+        sensors=None,
+        period=1.0,
+        reference=None,
+        obsnoise=None,
+        variables_of_interest=None,
+        **kwargs,
+    ):
+        """Construct an :class:`EEG` monitor from an explicit region leadfield ``(n_sensors, n_regions)``.
+
+        Creates placeholder :class:`SensorsEEG` with matching channel count when
+        ``sensors`` is omitted, defaults ``obsnoise=None`` (override explicitly to
+        add sensor noise) and identity ``region_mapping``, and marks the gain matrix
+        as explicit so both Python and C++ backends preserve it without requiring a
+        surface mesh.
+        """
+        gain_arr = numpy.asarray(gain, dtype=numpy.float64)
+        if gain_arr.ndim != 2:
+            raise ValueError(f"gain must be a 2-D array (n_sensors, n_regions), got shape {gain_arr.shape}.")
+        n_sensors = int(gain_arr.shape[0])
+        if sensors is None:
+            labels = numpy.array([f"CH{i:03d}" for i in range(n_sensors)], dtype=str)
+            locations = numpy.zeros((n_sensors, 3), dtype=numpy.float64)
+            sensors = sensors_module.SensorsEEG(labels=labels, locations=locations)
+        init_kw = dict(sensors=sensors, period=float(period), obsnoise=obsnoise, **kwargs)
+        init_kw.setdefault(
+            "region_mapping",
+            RegionMapping(array_data=numpy.arange(int(gain_arr.shape[1]), dtype=numpy.int32)),
+        )
+        if reference is not None:
+            init_kw["reference"] = reference
+        if variables_of_interest is not None:
+            init_kw["variables_of_interest"] = numpy.asarray(variables_of_interest, dtype=int)
+        mon = cls(**init_kw)
+        mon.gain = gain_arr
+        mon._gain_is_explicit = True
+        mon._preserve_explicit_gain = True
+        return mon
 
     def config_for_sim(self, simulator):
         super(EEG, self).config_for_sim(simulator)

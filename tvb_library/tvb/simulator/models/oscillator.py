@@ -620,7 +620,9 @@ class SupHopf(Model):
         label=r":math:`\omega`",
         default=numpy.array([1.0]),
         domain=Range(lo=0.05, hi=630.0, step=0.01),
-        doc="""Angular frequency.""",
+        doc="""Angular frequency in rad/ms (TVB integrates in ms; resting-state
+        fMRI Hopf models at ~0.05 Hz use omega = 2*pi*0.05e-3 ~= 3.14e-4 rad/ms,
+        below the GUI slider range).""",
     )
 
     coupling_terms = Final(

@@ -1312,6 +1312,7 @@ void AdjointRunner::apply_runtime_overrides() {
           &pr.lengths, pr.cv, src.dt, pr.idelays, pr.delay_interp,
           (has_cv_override[p_idx] != 0u || has_length_override[p_idx] != 0u),
           src.H_cap, &pr.idelays);
+      pr.refresh_uniform_delay();
       if (req_cap > src.H_cap) {
         src.H_cap = detail::next_pow2_u32(req_cap);
         if (req_cap > 0u && src.H_cap >= 2u) {

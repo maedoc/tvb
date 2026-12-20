@@ -695,6 +695,120 @@ inline void apply_general_channel_scalar(
   }
 }
 
+inline void apply_fast_nearest_pre_1d_scalar(const CompiledProjection &p,
+                                             const CompiledChannel &ch,
+                                             const CompiledSubnet &src,
+                                             const CompiledSubnet &tgt,
+                                             const float *src_ring,
+                                             uint64_t t_abs_cur, float *out,
+                                             std::vector<float> &pre_buf,
+                                             std::vector<float> &roi_c_buf,
+                                             bool allow_kahan_csr = false) {
+  const int n_rows = p.n_csr_rows;
+  const int n_src_ring = src.hist_n_nodes;
+  const int nn_tgt = tgt.n_nodes;
+  const bool roi_rows = (p.csr_row_space == SpaceKind::RoiPooled);
+  const int cfun_id = static_cast<int>(p.coupling_kind);
+  const float *cfp = p.coupling_params.data();
+  const uint64_t hm1 = static_cast<uint64_t>(src.H_cap - 1u);
+  const size_t n_scv = ch.src_cvars.size();
+  const float *sbuf0 =
+      src_ring + static_cast<size_t>(ch.hist_cvar_slots[0]) *
+                     static_cast<size_t>(n_src_ring) *
+                     static_cast<size_t>(src.H_cap);
+  const float *sbuf1 =
+      (n_scv >= 2u) ? (src_ring + static_cast<size_t>(ch.hist_cvar_slots[1]) *
+                                      static_cast<size_t>(n_src_ring) *
+                                      static_cast<size_t>(src.H_cap))
+                    : nullptr;
+  const float ts_scale = p.scale * ch.target_scale * p.mode_map[0];
+  if (roi_rows) {
+    roi_c_buf.resize(static_cast<size_t>(n_rows));
+  }
+
+  // O(N) pre-transform fast path when all edges share the same integer delay.
+  if (p.uniform_delay) {
+    pre_buf.resize(static_cast<size_t>(n_src_ring));
+    const uint32_t slot = static_cast<uint32_t>(
+        (t_abs_cur - 1u - static_cast<uint64_t>(p.uniform_idelay)) & hm1);
+    const size_t h_cap = static_cast<size_t>(src.H_cap);
+    float xi_dummy = 0.0f;
+    for (int s_node = 0; s_node < n_src_ring; ++s_node) {
+      float v_local[2] = {
+          sbuf0[static_cast<size_t>(s_node) * h_cap + slot],
+          (sbuf1 != nullptr) ? sbuf1[static_cast<size_t>(s_node) * h_cap + slot]
+                             : 0.0f};
+      tvb::cfun_pre<1>(cfun_id, v_local, cfp, &xi_dummy);
+      pre_buf[static_cast<size_t>(s_node)] = v_local[0];
+    }
+    for (int j = 0; j < n_rows; ++j) {
+      float cx = 0.0f;
+      const int i0 = p.indptr[static_cast<size_t>(j)];
+      const int i1 = p.indptr[static_cast<size_t>(j + 1)];
+      if (allow_kahan_csr && tgt.effective_compensated_f32 && (i1 - i0) > 32) {
+        tvb::math::KahanAccumulatorF32 kx;
+        for (int nz = i0; nz < i1; ++nz) {
+          kx.add(p.weights[static_cast<size_t>(nz)] *
+                 pre_buf[static_cast<size_t>(p.indices[static_cast<size_t>(nz)])]);
+        }
+        cx = kx.value();
+      } else {
+        for (int nz = i0; nz < i1; ++nz) {
+          cx += p.weights[static_cast<size_t>(nz)] *
+                pre_buf[static_cast<size_t>(p.indices[static_cast<size_t>(nz)])];
+        }
+      }
+      tvb::cfun_post<1>(cfun_id, &cx, cfp);
+      if (roi_rows) {
+        roi_c_buf[static_cast<size_t>(j)] = ts_scale * cx;
+      } else {
+        out[static_cast<size_t>(j)] += ts_scale * cx;
+      }
+    }
+  } else {
+    const size_t h_cap = static_cast<size_t>(src.H_cap);
+    float xi_dummy = 0.0f;
+    for (int j = 0; j < n_rows; ++j) {
+      float cx = 0.0f;
+      const int i0 = p.indptr[static_cast<size_t>(j)];
+      const int i1 = p.indptr[static_cast<size_t>(j + 1)];
+      const bool use_kahan =
+          allow_kahan_csr && tgt.effective_compensated_f32 && (i1 - i0) > 32;
+      tvb::math::KahanAccumulatorF32 kx;
+      for (int nz = i0; nz < i1; ++nz) {
+        const uint32_t slot = static_cast<uint32_t>(
+            (t_abs_cur - 1u -
+             static_cast<uint64_t>(p.idelays[static_cast<size_t>(nz)])) &
+            hm1);
+        const size_t off =
+            static_cast<size_t>(p.indices[static_cast<size_t>(nz)]) * h_cap +
+            slot;
+        float v_local[2] = {sbuf0[off], (sbuf1 != nullptr) ? sbuf1[off] : 0.0f};
+        tvb::cfun_pre<1>(cfun_id, v_local, cfp, &xi_dummy);
+        const float term = p.weights[static_cast<size_t>(nz)] * v_local[0];
+        if (use_kahan) {
+          kx.add(term);
+        } else {
+          cx += term;
+        }
+      }
+      if (use_kahan) cx = kx.value();
+      tvb::cfun_post<1>(cfun_id, &cx, cfp);
+      if (roi_rows) {
+        roi_c_buf[static_cast<size_t>(j)] = ts_scale * cx;
+      } else {
+        out[static_cast<size_t>(j)] += ts_scale * cx;
+      }
+    }
+  }
+  if (roi_rows) {
+    for (int v = 0; v < nn_tgt; ++v) {
+      const int r = tgt.region_mapping[static_cast<size_t>(v)];
+      out[static_cast<size_t>(v)] += roi_c_buf[static_cast<size_t>(r)];
+    }
+  }
+}
+
 inline void apply_scalar_projection(
     const CompiledNetwork &net, const CompiledProjection &p, uint64_t t_abs_cur,
     bool stage2, const std::vector<std::vector<float>> &hist_rings,
@@ -773,11 +887,21 @@ inline void apply_scalar_projection(
       compute_mosaic_global_threshold_scalar(p, ch, reader, *scratch.gthr_buf);
     }
 
-    if (!stage2 && !has_delay_interp && nms == 1 && nmt == 1 && !p.has_pre &&
-        n_scv == 1u && k_src == 1u) {
-      apply_fast_nearest_1d_scalar(p, ch, src, tgt, src_ring, t_abs_cur, out,
-                                   *scratch.roi_c_buf, allow_kahan_csr);
-      continue;
+    if (!stage2 && !has_delay_interp && nms == 1 && nmt == 1 && k_src == 1u) {
+      if (!p.has_pre && n_scv == 1u) {
+        apply_fast_nearest_1d_scalar(p, ch, src, tgt, src_ring, t_abs_cur, out,
+                                     *scratch.roi_c_buf, allow_kahan_csr);
+        continue;
+      }
+      const int cid = static_cast<int>(p.coupling_kind);
+      if (p.has_pre &&
+          ((cid == 6 && n_scv == 2u) || (cid == 8 && n_scv == 1u) ||
+           (cid == 5 && n_scv == 1u) || (cid == 7 && n_scv == 1u))) {
+        apply_fast_nearest_pre_1d_scalar(p, ch, src, tgt, src_ring, t_abs_cur,
+                                         out, *scratch.xi_tgt_buf,
+                                         *scratch.roi_c_buf, allow_kahan_csr);
+        continue;
+      }
     }
 
     apply_general_channel_scalar(p, ch, src, tgt, net.profile, stage2, any_gT,

@@ -478,7 +478,8 @@ void bind_models(nanobind::module_ &m_ir) {
          std::optional<nb::ndarray<const float, nb::c_contig, nb::device::cpu>>
              derived,
          std::optional<nb::ndarray<const float, nb::c_contig, nb::device::cpu>>
-             lc) {
+             lc,
+         double t_ms) {
         const ModelInfo *mi = ModelRegistry::instance().find_by_id(model_id);
         if (mi == nullptr) {
           throw std::invalid_argument(
@@ -581,7 +582,7 @@ void bind_models(nanobind::module_ &m_ir) {
             ok = tvb::dispatch_dfun_isa_with_isa<1>(
                 isa, model_id, n_node, n_modes, mi->n_parm, mi->n_svar,
                 mi->n_cvar, x.data(), c.data(), params.data(), derived_ptr,
-                lc_ptr, n_lc, dx);
+                lc_ptr, n_lc, dx, t_ms);
           }
           if (ok == 0) {
             throw std::runtime_error(
@@ -596,7 +597,8 @@ void bind_models(nanobind::module_ &m_ir) {
             dx, {n_svar_s, n_node_s, n_modes_s}, owner);
       },
       nb::arg("model_id"), nb::arg("x"), nb::arg("c"), nb::arg("params"),
-      nb::arg("derived") = nb::none(), nb::arg("lc") = nb::none());
+      nb::arg("derived") = nb::none(), nb::arg("lc") = nb::none(),
+      nb::arg("t_ms") = 0.0);
 
   // -------------------------------------------------------------------------
   // Layer 1: Declarative IR Specs

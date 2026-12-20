@@ -81,11 +81,40 @@ class SweepResult:
     device_used: Optional[str] = None
     gpu_hybrid_feature_readback: bool = False
     online_feature_windows: Optional[list] = None
+    grid_shape: Optional[tuple] = None
+    grid_axes: Optional[dict] = None
+    eeg: Optional[dict] = None
+    meg: Optional[dict] = None
+    seeg: Optional[dict] = None
+    projection_traces: Optional[dict] = None
+
+    def grid_view(self, data, *, svar: Optional[int] = None, subnet: Optional[str] = None):
+        """Reshape a flat sweep array or feature name to ``(*grid_shape, ...)``."""
+        if self.grid_shape is None:
+            raise ValueError("grid_view() requires a result produced with grid=True.")
+        if isinstance(data, str):
+            feat_map = self.features([data], svar=0 if svar is None else svar, subnet=subnet)
+            arr = np.asarray(feat_map[data])
+        else:
+            arr = np.asarray(data)
+        expected = int(np.prod(self.grid_shape))
+        if arr.shape[0] != expected:
+            raise ValueError(
+                f"Cannot reshape leading axis {arr.shape[0]} to grid_shape={self.grid_shape} (product {expected})."
+            )
+        return arr.reshape((*self.grid_shape, *arr.shape[1:]))
 
     @property
     def elapsed_seconds(self) -> float:
         """Alias for ``elapsed`` matching ``FitResult.elapsed_seconds``."""
         return float(self.elapsed)
+
+    @property
+    def any_non_finite(self) -> bool:
+        """Scalar summary of ``had_non_finite`` (safe for boolean checks)."""
+        if self.had_non_finite is None:
+            return False
+        return bool(np.any(self.had_non_finite))
 
     # --- notebook sugar --------------------------------------------------
     def squeezed(self, subnet=None):
@@ -139,6 +168,8 @@ class SweepResult:
         trailing singleton mode axis (``n_modes == 1``) while preserving it
         when ``n_modes > 1``.
         """
+        if isinstance(feature_names, str):
+            feature_names = [feature_names]
         _multi_comp_features = frozenset({
             "moments",
             "temporal_moments",
@@ -216,6 +247,12 @@ class SweepResult:
                 remaining.append(k)
         if not remaining:
             return out
+        if not has_traces:
+            raise ValueError(
+                f"Feature(s) {remaining!r} require full time-series traces, "
+                "but retain_traces=False. Pass retain_traces=True or request "
+                "supported online GPU/CPU streaming features."
+            )
 
         from tvb.simulator.backend.cpp import features as _feat
         ts = self.ts(svar=svar, subnet=subnet)   # (sweep, node, time)

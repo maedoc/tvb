@@ -1216,6 +1216,7 @@ CompiledProjection compile_projection(
   pout.indices = pin.indices;
   pout.indptr = pin.indptr;
   pout.idelays = pin.idelays;
+  pout.refresh_uniform_delay();
   pout.lengths = pin.lengths;
   pout.cv = pin.cv;
   pout.cv_min = pin.cv_min;

@@ -227,6 +227,18 @@ class Simulator(HasTraits):
         Philox4x32).""",
     )
 
+    accum_mode = Attr(
+        field_type=str,
+        label="Floating-point accumulation mode",
+        default="auto",
+        required=False,
+        doc="""State accumulation precision mode for C++ IR execution:
+        ``"auto"`` (default; activates Neumaier/Kahan compensated float32 when
+        ``model.default_compensated_f32`` is True or ``dt < 0.05`` ms),
+        ``"compensated_f32"`` (always enable Kahan-compensated float32), or
+        ``"standard_f32"`` (uncompensated float32 updates).""",
+    )
+
     _ref_backend = ReferenceBackend()
     last_run_diagnostics = None
 
@@ -1219,6 +1231,23 @@ class Simulator(HasTraits):
             ts[i] = numpy.array(ts[i])
             xs[i] = numpy.array(xs[i])
         return list(zip(ts, xs))
+
+    def continue_from(self, simulation_length=None, *, n_steps=None, random_state=None):
+        """Continue integration from the simulator's current state and delay history.
+
+        Carries forward ``current_state``, ``history``, and ``current_step``
+        without reinitializing the delay ring buffer.
+        """
+        if getattr(self, "current_state", None) is None or getattr(self, "history", None) is None:
+            raise RuntimeError(
+                "Simulator.continue_from() requires an already-configured simulator "
+                "(call configure() or run() first)."
+            )
+        return self.run(
+            simulation_length=simulation_length,
+            n_steps=n_steps,
+            random_state=random_state,
+        )
 
     def to_numpy(self, initial_conditions=None, **kwargs):
         """Emit a standalone pure-NumPy reference script for this simulator."""

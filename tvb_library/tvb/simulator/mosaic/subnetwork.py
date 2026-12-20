@@ -150,6 +150,15 @@ class Subnetwork(t.HasTraits):
     projections: List[IntraProjection] = t.List(of=IntraProjection)
     stimuli: List[Stim] = t.List(of=Stim)
     nnodes: int = t.Int()
+    accum_mode: str = t.Attr(
+        field_type=str,
+        default="auto",
+        required=False,
+        doc="""Floating-point accumulation mode for C++ IR execution:
+        ``"auto"`` (activates Kahan-compensated float32 when
+        ``model.default_compensated_f32`` is True or ``dt < 0.05`` ms),
+        ``"compensated_f32"``, or ``"standard_f32"``.""",
+    )
     node_indices = t.NArray(
         dtype=int,
         required=False,

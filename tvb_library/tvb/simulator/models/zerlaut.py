@@ -664,6 +664,11 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
         \end{split}
 
         \textrm{given OU is the Ornstein-Uhlenbeck process}.
+
+        Notes
+        -----
+        Regional stimuli (``StimuliRegion``) are added directly to ``dE/dt`` in ``kHz/ms``
+        rather than to the external synaptic input rate ``external_input_ex_ex``.
     """
 
     #  Used for phase-plane axis ranges and to bound random initial() conditions.

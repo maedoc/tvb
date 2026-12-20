@@ -266,6 +266,10 @@ class ExprProgram {
     Where,
     /// Clamp `min(max(a, b), c)` propagating `NaN`.
     Clip,
+    /// Current exact simulation time in ms (`t_ms`), cast to scalar/float32.
+    Time,
+    /// Positive periodic phase `fmod(t_ms - b, a)` evaluated in float64 then cast to float32.
+    TimeMod,
   };
 
   /// @brief Single three-address SSA instruction in `ExprProgram`.
@@ -354,7 +358,8 @@ class ExprProgram {
   template <int W>
   void eval_simd(float *dx, const float *x, int n_node, int n_modes,
                  const float *c, const float *p, int n_parm, const float *lc,
-                 int n_lc, int Wn = W, int n_cvar = -1) const {
+                 int n_lc, int Wn = W, int n_cvar = -1,
+                 double t_ms = 0.0) const {
     if constexpr (W == 0) {
       if (Wn <= 0) {
         throw std::invalid_argument(
@@ -365,31 +370,31 @@ class ExprProgram {
     const int eff_cvar = (n_cvar >= 0) ? n_cvar : n_cvar_;
     if constexpr (W == 1) {
       eval_nodes_simd_w1(dx, x, n_node, n_modes, c, p, n_parm, lc, n_lc,
-                         eff_cvar);
+                         eff_cvar, t_ms);
     } else if constexpr (W > 0) {
       eval_simd_impl<W>(dx, x, n_node, n_modes, c, p, n_parm, lc, n_lc, W,
-                        eff_cvar);
+                        eff_cvar, t_ms);
     } else {
       switch (Wn) {
         case 1:
           eval_nodes_simd_w1(dx, x, n_node, n_modes, c, p, n_parm, lc, n_lc,
-                             eff_cvar);
+                             eff_cvar, t_ms);
           break;
         case 4:
           eval_simd_impl<4>(dx, x, n_node, n_modes, c, p, n_parm, lc, n_lc, 4,
-                            eff_cvar);
+                            eff_cvar, t_ms);
           break;
         case 8:
           eval_simd_impl<8>(dx, x, n_node, n_modes, c, p, n_parm, lc, n_lc, 8,
-                            eff_cvar);
+                            eff_cvar, t_ms);
           break;
         case 16:
           eval_simd_impl<16>(dx, x, n_node, n_modes, c, p, n_parm, lc, n_lc,
-                             16, eff_cvar);
+                             16, eff_cvar, t_ms);
           break;
         default:
           eval_simd_impl<0>(dx, x, n_node, n_modes, c, p, n_parm, lc, n_lc,
-                            Wn, eff_cvar);
+                            Wn, eff_cvar, t_ms);
           break;
       }
     }
@@ -417,7 +422,7 @@ class ExprProgram {
   void eval_scalar(Scalar *dx, const Scalar *x, int node, int mode,
                    int n_node, int n_modes, const Scalar *c, const Scalar *p,
                    int n_parm, const Scalar *lc, int n_cvar = -1,
-                   int n_lc = -1) const {
+                   int n_lc = -1, double t_ms = 0.0) const {
     const int eff_cvar = (n_cvar >= 0) ? n_cvar : n_cvar_;
     const int eff_lc = (n_lc >= 0) ? n_lc : n_lc_;
     using tvb::ad::tvb_ad_acos;
@@ -655,6 +660,33 @@ class ExprProgram {
         case Op::Clip:
           dst = tvb_ad_fmin(tvb_ad_fmax(reg[ins.a], reg[ins.b]), reg[ins.c]);
           break;
+        case Op::Time:
+          dst = static_cast<Scalar>(t_ms);
+          break;
+        case Op::TimeMod: {
+          const double per = static_cast<double>(tvb_primal(reg[ins.a]));
+          const double onset = static_cast<double>(tvb_primal(reg[ins.b]));
+          if (per > 0.0 && std::isfinite(per) && std::isfinite(onset)) {
+            const double dt_rel = t_ms - onset;
+            const double q = std::floor(dt_rel / per);
+            const double rem = dt_rel - q * per;
+            if constexpr (tvb::ad::DualTraits<Scalar>::is_dual) {
+              using T = typename Scalar::value_type;
+              Scalar r;
+              r.val = static_cast<T>(rem);
+              const T q_t = static_cast<T>(q);
+              for (int k = 0; k < Scalar::width; ++k) {
+                r.dot[k] = -reg[ins.b].dot[k] - q_t * reg[ins.a].dot[k];
+              }
+              dst = r;
+            } else {
+              dst = static_cast<Scalar>(rem);
+            }
+          } else {
+            dst = static_cast<Scalar>(0.0);
+          }
+          break;
+        }
       }
     }
 
@@ -676,7 +708,7 @@ class ExprProgram {
  private:
   template <int TileW>
   void eval_reg_tile(float *__restrict reg, int start_idx, int end_idx,
-                     int lw) const {
+                     int lw, double t_ms = 0.0) const {
     const int active_w = (TileW > 0) ? TileW : lw;
     const size_t lw_s = static_cast<size_t>(lw);
     for (int idx = start_idx; idx < end_idx; ++idx) {
@@ -1043,6 +1075,28 @@ class ExprProgram {
           }
           break;
         }
+        case Op::Time: {
+          const float tv = static_cast<float>(t_ms);
+          #pragma omp simd
+          for (int l = 0; l < active_w; ++l) dst[l] = tv;
+          break;
+        }
+        case Op::TimeMod: {
+          const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
+          const float *__restrict b = reg + static_cast<size_t>(ins.b) * lw_s;
+          for (int l = 0; l < active_w; ++l) {
+            const double per = static_cast<double>(a[l]);
+            const double onset = static_cast<double>(b[l]);
+            if (per > 0.0 && std::isfinite(per) && std::isfinite(onset)) {
+              double rem = std::fmod(t_ms - onset, per);
+              if (rem < 0.0) rem += per;
+              dst[l] = static_cast<float>(rem);
+            } else {
+              dst[l] = 0.0f;
+            }
+          }
+          break;
+        }
         default:
           break;
       }
@@ -1055,7 +1109,8 @@ class ExprProgram {
                     int n_modes, const float *__restrict c,
                     const float *__restrict p, int n_parm,
                     const float *__restrict lc, int n_lc, int n_cvar,
-                    size_t &node_cur, int &mode_cur) const {
+                    size_t &node_cur, int &mode_cur,
+                    double t_ms = 0.0) const {
     constexpr int kRegStride = 16;
     constexpr size_t kRegStrideS = 16u;
     const int parm_end = n_const_instrs_ + n_parm_instrs_;
@@ -1136,7 +1191,7 @@ class ExprProgram {
         if (op == Op::State || op == Op::Cvar || op == Op::Lc) break;
         ++run_end;
       }
-      eval_reg_tile<TileW>(reg, idx, run_end, kRegStride);
+      eval_reg_tile<TileW>(reg, idx, run_end, kRegStride, t_ms);
       idx = run_end;
     }
 
@@ -1153,7 +1208,8 @@ class ExprProgram {
 
   void eval_nodes_simd_w1(float *dx, const float *x, int n_node, int n_modes,
                           const float *c, const float *p, int n_parm,
-                          const float *lc, int n_lc, int n_cvar) const {
+                          const float *lc, int n_lc, int n_cvar,
+                          double t_ms = 0.0) const {
     if (n_node <= 0 || n_modes <= 0) return;
     constexpr size_t kRegStrideS = 16u;
     constexpr size_t kStackFloats = 4096u;
@@ -1185,15 +1241,15 @@ class ExprProgram {
     int mode_cur = 0;
     for (; nm0 + 16u <= nm_total; nm0 += 16u) {
       eval_w1_tile<16>(reg, dx, x, nm0, nm_total, n_modes, c, p, n_parm, lc,
-                       n_lc, n_cvar, node_cur, mode_cur);
+                       n_lc, n_cvar, node_cur, mode_cur, t_ms);
     }
     for (; nm0 + 4u <= nm_total; nm0 += 4u) {
       eval_w1_tile<4>(reg, dx, x, nm0, nm_total, n_modes, c, p, n_parm, lc,
-                      n_lc, n_cvar, node_cur, mode_cur);
+                      n_lc, n_cvar, node_cur, mode_cur, t_ms);
     }
     for (; nm0 < nm_total; ++nm0) {
       eval_w1_tile<1>(reg, dx, x, nm0, nm_total, n_modes, c, p, n_parm, lc,
-                      n_lc, n_cvar, node_cur, mode_cur);
+                      n_lc, n_cvar, node_cur, mode_cur, t_ms);
     }
   }
 
@@ -1201,7 +1257,7 @@ class ExprProgram {
   void eval_simd_impl(float *dx, const float *x, int n_node, int n_modes,
                       const float *c, const float *p, int n_parm,
                       const float *lc, int n_lc, int runtime_w,
-                      int n_cvar) const {
+                      int n_cvar, double t_ms = 0.0) const {
     const int lw = (FixedW > 0) ? FixedW : runtime_w;
     constexpr size_t kStackFloats = 4096u;
     alignas(64) float stack_buf[kStackFloats];
@@ -1299,7 +1355,7 @@ class ExprProgram {
             if (op == Op::State || op == Op::Cvar || op == Op::Lc) break;
             ++run_end;
           }
-          eval_reg_tile<FixedW>(reg, idx, run_end, lw);
+          eval_reg_tile<FixedW>(reg, idx, run_end, lw, t_ms);
           idx = run_end;
         }
 

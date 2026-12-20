@@ -461,7 +461,28 @@ struct CompiledProjection {
   std::vector<int32_t> indices;              ///< CSR column indices.
   std::vector<int32_t> indptr;               ///< CSR row pointers.
   std::vector<int32_t> idelays;              ///< Per-edge integer delays in source ticks.
+  bool uniform_delay = false;                ///< True when all edges share the same integer delay.
+  int32_t uniform_idelay = 0;                ///< Shared delay tick count when @ref uniform_delay is true.
   std::vector<float> lengths;                ///< Optional tract lengths in mm.
+
+  /// Recompute @ref uniform_delay and @ref uniform_idelay after mutating @ref idelays.
+  void refresh_uniform_delay() {
+    if (idelays.empty()) {
+      uniform_delay = false;
+      uniform_idelay = 0;
+      return;
+    }
+    const int32_t d0 = idelays[0];
+    bool all_eq = true;
+    for (size_t e = 1u; e < idelays.size(); ++e) {
+      if (idelays[e] != d0) {
+        all_eq = false;
+        break;
+      }
+    }
+    uniform_delay = all_eq;
+    uniform_idelay = all_eq ? d0 : 0;
+  }
   float cv = 0.0f;                           ///< Conduction velocity in mm/ms.
   float cv_min = 0.0f;                       ///< Optional minimum expected conduction velocity in mm/ms.
   DelayInterp delay_interp = DelayInterp::Nearest; ///< Fractional delay interpolation mode.

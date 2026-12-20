@@ -675,6 +675,7 @@ void NetworkSession::patch_live_runner_params() {
     }
     if (pin.idelays.size() == pout.idelays.size()) {
       pout.idelays = pin.idelays;
+      pout.refresh_uniform_delay();
     }
   }
   // Recompute per-subnet max_idelay / horizon after any live ProjectionCv updates.

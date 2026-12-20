@@ -28,8 +28,21 @@ from tvb.analyzers.metric_variance_global import compute_variance_global_metric
 from tvb.analyzers.metric_kuramoto_index import compute_kuramoto_index_metric
 from tvb.analyzers.metric_proxy_metastability import compute_proxy_metastability_metric
 from tvb.analyzers.metric_variance_of_node_variance import compute_variance_of_node_variance_metric
+from tvb.analyzers.phase_synchrony import compute_gim, compute_plv
+from tvb.analyzers.fmri_balloon import apply_balloon_windkessel
 
 METRICS = {'GlobalVariance': compute_variance_global_metric,
            'KuramotoIndex': compute_kuramoto_index_metric,
            'ProxyMetastabilitySynchrony': compute_proxy_metastability_metric,
            'VarianceNodeVariance': compute_variance_of_node_variance_metric}
+
+__all__ = [
+    'METRICS',
+    'apply_balloon_windkessel',
+    'compute_gim',
+    'compute_plv',
+    'compute_kuramoto_index_metric',
+    'compute_proxy_metastability_metric',
+    'compute_variance_global_metric',
+    'compute_variance_of_node_variance_metric',
+]

@@ -236,20 +236,24 @@ def resolve_target_cvar(model, cvar_spec):
             return np.atleast_1d(np.array(flat, dtype=np.int_))
 
     names = _cvar_names(model)
+    coupling_terms = [str(t) for t in (getattr(model, "coupling_terms", None) or ())]
     flat = _normalize_to_list(cvar_spec)
     indices = []
     for item in flat:
         if isinstance(item, (int, np.integer)):
             indices.append(int(item))
         elif isinstance(item, str):
-            if item not in names:
+            if item in names:
+                indices.append(names.index(item))
+            elif coupling_terms and item in coupling_terms:
+                indices.append(coupling_terms.index(item))
+            else:
                 raise ValueError(
                     f"'{item}' is not a coupling variable of "
                     f"{model.__class__.__name__}. "
                     f"Coupling variables are: {names}. "
                     f"(All state variables: {list(model.state_variables)})"
                 )
-            indices.append(names.index(item))
         else:
             raise TypeError(
                 f"cvar element must be str or int, got {type(item)}"

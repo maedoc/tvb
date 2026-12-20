@@ -1701,7 +1701,8 @@ class SweepWorkerState {
     }
   }
 
-  void eval_dfun(size_t s, float *dx_out, const float *x_in) {
+  void eval_dfun(size_t s, float *dx_out, const float *x_in,
+                 double t_ms = 0.0) {
     const CompiledSubnet &sn = net_.subnets[s];
     SubnetWork &sw = subnets_[s];
     if (sn.has_local_coupling) {
@@ -1735,7 +1736,8 @@ class SweepWorkerState {
     }
     if (sn.expr_program != nullptr) {
       sn.expr_program->eval_simd<W>(dx_out, x_in, sn.n_nodes, sn.n_modes, c_ptr,
-                                    p_ptr, sn.n_parm, lc, n_lc, W, sn.n_cvar);
+                                    p_ptr, sn.n_parm, lc, n_lc, W, sn.n_cvar,
+                                    t_ms);
       return;
     }
     const int handled = tvb::eval_dfun_with_isa<W>(
@@ -2964,22 +2966,23 @@ class SweepWorkerState {
 
     const bool comp_f32 = sn.effective_compensated_f32;
     float *comp = comp_f32 ? sw.x_comp.data() : nullptr;
+    const double t0_ms = static_cast<double>(subnet_local_step) * sn.dt;
 
     switch (sn.integrator) {
       case IntegratorKind::Euler:
       case IntegratorKind::EulerStochastic: {
-        eval_dfun(s, dx, x);
+        eval_dfun(s, dx, x, t0_ms);
         sweep_run_euler_commit(sn, n, nmw, comp_f32, dt, x, comp, dx, sd, nz);
         apply_constraints(s, x);
         break;
       }
       case IntegratorKind::Heun:
       case IntegratorKind::HeunStochastic: {
-        eval_dfun(s, dx, x);
+        eval_dfun(s, dx, x, t0_ms);
         sweep_run_stage1_predictor(sn, n, nmw, comp_f32, dt, x, comp, xi, dx,
                                    sd, nz);
         apply_constraints(s, xi);
-        eval_dfun(s, dxi, xi);
+        eval_dfun(s, dxi, xi, t0_ms + sn.dt);
         sweep_run_heun_corrector(sn, n, nmw, comp_f32, dt, x, comp, dx, dxi, sd,
                                  nz);
         apply_constraints(s, x);
@@ -2991,19 +2994,19 @@ class SweepWorkerState {
         float *k3 = sw.rk_k3.data();
         float *k4 = sw.rk_k4.data();
 
-        eval_dfun(s, dx, x);
+        eval_dfun(s, dx, x, t0_ms);
         sweep_rk4_predict_stage(sn, n, nmw, comp_f32, dt2, x, comp, dx, xi);
         apply_constraints(s, xi);
 
-        eval_dfun(s, k2, xi);
+        eval_dfun(s, k2, xi, t0_ms + 0.5 * sn.dt);
         sweep_rk4_predict_stage(sn, n, nmw, comp_f32, dt2, x, comp, k2, xi);
         apply_constraints(s, xi);
 
-        eval_dfun(s, k3, xi);
+        eval_dfun(s, k3, xi, t0_ms + 0.5 * sn.dt);
         sweep_rk4_predict_stage(sn, n, nmw, comp_f32, dt, x, comp, k3, xi);
         apply_constraints(s, xi);
 
-        eval_dfun(s, k4, xi);
+        eval_dfun(s, k4, xi, t0_ms + sn.dt);
         sweep_rk4_commit_stage(sn, n, nmw, comp_f32, dt, dx, k2, k3, k4, sd, x,
                                comp);
         apply_constraints(s, x);
@@ -3011,7 +3014,7 @@ class SweepWorkerState {
       }
       case IntegratorKind::Identity:
       case IntegratorKind::IdentityStochastic: {
-        eval_dfun(s, dx, x);
+        eval_dfun(s, dx, x, t0_ms);
         sweep_for_int_ranges(
             sn, n, nmw,
             [&](size_t beg, size_t end) {
@@ -3134,7 +3137,7 @@ class SweepWorkerState {
         nz = sw.noise_buf.data();
       }
 
-      eval_dfun(s, dx, x);
+      eval_dfun(s, dx, x, static_cast<double>(t1) * sn.dt);
       const bool comp_f32 = sn.effective_compensated_f32;
       const float *comp = comp_f32 ? sw.x_comp.data() : nullptr;
       sweep_run_stage1_predictor(sn, n, nmw, comp_f32, sn.dt_f32, x, comp, xi,
@@ -3169,7 +3172,7 @@ class SweepWorkerState {
 
       if (sn.integrator == IntegratorKind::Heun ||
           sn.integrator == IntegratorKind::HeunStochastic) {
-        eval_dfun(s, dxi, xi);
+        eval_dfun(s, dxi, xi, (static_cast<double>(t1) + 1.0) * sn.dt);
         sweep_run_heun_corrector(sn, n, nmw, comp_f32, sn.dt_f32, x, comp, dx,
                                  dxi, sd, nz);
         apply_constraints(s, x);

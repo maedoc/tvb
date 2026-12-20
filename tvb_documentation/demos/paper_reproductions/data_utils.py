@@ -1536,3 +1536,148 @@ def load_hofsaehs2026_dataset(
         "n_regions": int(sc_raw.shape[0]),
         "source": "GriffithsLab/PyTepFit (Biabani & Rogasch 2019 + HCP-400 Schaefer-200)",
     }
+
+
+def _render_figure_to_rgb(fig_or_path) -> np.ndarray:
+    """Load an image path or render a Matplotlib ``Figure`` without its inner suptitle."""
+    from matplotlib.figure import Figure
+    from PIL import Image
+
+    if isinstance(fig_or_path, Figure):
+        sup = getattr(fig_or_path, "_suptitle", None)
+        prev_vis = sup.get_visible() if sup is not None else False
+        if sup is not None:
+            sup.set_visible(False)
+        try:
+            fig_or_path.canvas.draw()
+            rgba = np.asarray(fig_or_path.canvas.buffer_rgba(), dtype=np.uint8)
+            rgb = rgba[..., :3].copy()
+        finally:
+            if sup is not None:
+                sup.set_visible(prev_vis)
+        return rgb
+    with Image.open(pathlib.Path(fig_or_path)) as img:
+        return np.asarray(img.convert("RGB"), dtype=np.uint8)
+
+
+def compose_paired_figure(
+    ref_img_path,
+    repro_fig_or_path,
+    out_path=None,
+    *,
+    ref_title: str = "Manuscript Reference",
+    repro_title: str = "TVB Reproduction",
+    layout: str = "horizontal",
+    figsize: Tuple[float, float] | None = None,
+    dpi: int = 130,
+):
+    """Compose a manuscript reference image and TVB reproduction without double suptitles."""
+    import matplotlib.pyplot as plt
+
+    ref_rgb = _render_figure_to_rgb(ref_img_path)
+    repro_rgb = _render_figure_to_rgb(repro_fig_or_path)
+    is_vert = str(layout).strip().lower() in ("vertical", "v", "stacked")
+    if figsize is None:
+        figsize = (11.5, 9.6) if is_vert else (14.5, 6.2)
+    nrows, ncols = (2, 1) if is_vert else (1, 2)
+    fig, axes = plt.subplots(nrows, ncols, figsize=figsize, constrained_layout=True)
+    for ax, rgb, title in zip(axes, (ref_rgb, repro_rgb), (ref_title, repro_title)):
+        ax.imshow(rgb)
+        ax.set_title(title, fontsize=10.5, fontweight="bold", pad=6)
+        ax.axis("off")
+    if out_path is not None:
+        out_p = pathlib.Path(out_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_p, dpi=dpi, bbox_inches="tight", facecolor="white")
+    return fig
+
+
+def _pcist_select_components(
+    sig_tc: np.ndarray,
+    t_base: np.ndarray,
+    t_resp: np.ndarray,
+    max_var: float,
+    min_snr: float,
+) -> np.ndarray:
+    """Return SNR-filtered SVD temporal components ``(n_comp, T)`` for PCIst."""
+    centered = sig_tc - sig_tc[:, t_base].mean(axis=1, keepdims=True)
+    u_mat, s_vals, vt_mat = np.linalg.svd(centered[:, t_resp], full_matrices=False)
+    var = s_vals ** 2
+    total_var = float(np.sum(var))
+    if total_var <= 1e-18:
+        return np.zeros((0, sig_tc.shape[1]), dtype=np.float64)
+    cum = np.cumsum(var) / total_var
+    n_keep = int(np.searchsorted(cum, float(max_var))) + 1
+    n_keep = min(n_keep, u_mat.shape[1])
+    proj = u_mat[:, :n_keep].T @ centered
+    rms_base = np.sqrt(np.mean(proj[:, t_base] ** 2, axis=1) + 1e-18)
+    rms_resp = np.sqrt(np.mean(proj[:, t_resp] ** 2, axis=1) + 1e-18)
+    snr = rms_resp / rms_base
+    return proj[snr > float(min_snr)]
+
+
+def _pcist_component_delta(
+    comp: np.ndarray,
+    t_base: np.ndarray,
+    t_resp: np.ndarray,
+    k: float,
+    n_steps: int,
+) -> float:
+    """Compute max state-transition difference ``max_eps(N_resp - k * N_base)`` for 1 component."""
+    def _dist(seg: np.ndarray) -> np.ndarray:
+        return np.abs(seg[:, None] - seg[None, :])
+
+    d_base = _dist(comp[t_base])
+    d_resp = _dist(comp[t_resp])
+    max_d = float(max(np.max(d_resp), np.max(d_base), 1e-12))
+    eps_grid = np.linspace(0.0, max_d, max(8, int(n_steps)))
+    n_b = max(1, int(t_base.size))
+    n_r = max(1, int(t_resp.size))
+    best = 0.0
+    for eps in eps_grid:
+        mb = (d_base <= eps).astype(np.int8)
+        mr = (d_resp <= eps).astype(np.int8)
+        tb = float(np.sum(np.abs(np.diff(mb, axis=1)))) / (n_b * n_b)
+        tr = float(np.sum(np.abs(np.diff(mr, axis=1)))) / (n_r * n_r)
+        val = (tr - float(k) * tb) * n_r
+        if val > best:
+            best = val
+    return best
+
+
+def compute_pcist_comolatti(
+    evoked_ts: np.ndarray,
+    baseline_mask: np.ndarray,
+    response_mask: np.ndarray,
+    *,
+    max_var: float = 0.99,
+    min_snr: float = 1.1,
+    k: float = 1.2,
+    n_steps: int = 40,
+) -> float:
+    """Compute Comolatti et al. (2019) SVD + SNR-filtered state-transition ``PCIst``.
+
+    Parameters
+    ----------
+    evoked_ts : ndarray, shape ``(T, C)`` or ``(C, T)``
+        Trial-averaged evoked signal. If ``baseline_mask.shape[0] == evoked_ts.shape[0]``,
+        axis 0 is treated as time; otherwise axis 1 is treated as time.
+    baseline_mask, response_mask : bool ndarray of length ``T``
+        Masks selecting baseline and post-stimulus response samples.
+    """
+    arr = np.asarray(evoked_ts, dtype=np.float64)
+    b_mask = np.asarray(baseline_mask, dtype=bool)
+    r_mask = np.asarray(response_mask, dtype=bool)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    sig_tc = arr.T if arr.shape[0] == b_mask.size else arr
+    t_base = np.flatnonzero(b_mask)
+    t_resp = np.flatnonzero(r_mask)
+    if t_base.size < 4 or t_resp.size < 4:
+        return 0.0
+    comps = _pcist_select_components(sig_tc, t_base, t_resp, max_var, min_snr)
+    if comps.shape[0] == 0:
+        return 0.0
+    return float(
+        sum(_pcist_component_delta(comps[i], t_base, t_resp, k, n_steps) for i in range(comps.shape[0]))
+    )

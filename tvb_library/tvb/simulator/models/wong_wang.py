@@ -44,7 +44,11 @@ def get_numba_dfun_wong_wang():
     def _numba_dfun(S, c, a, b, d, g, ts, w, j, io, dx):
         "Gufunc for reduced Wong-Wang model equations."
         x = w[0]*j[0]*S[0] + io[0] + j[0]*c[0]
-        h = (a[0]*x - b[0]) / (1 - numpy.exp(-d[0]*(a[0]*x - b[0])))
+        u = a[0]*x - b[0]
+        if abs(d[0]*u) < 1e-5:
+            h = 1.0 / d[0] + 0.5 * u
+        else:
+            h = u / (1 - numpy.exp(-d[0]*u))
         dx[0] = - (S[0] / ts[0]) + (1.0 - S[0]) * h * g[0]
 
     return _numba_dfun
@@ -160,7 +164,8 @@ class ReducedWongWang(Model):
         label="Intermediate computations for numba codegen",
         default=[
             ('x_ww',  'w * J_N * S + I_o + J_N * Coupling_Term_S'),
-            ('H_ww',  '(a * x_ww - b) / (nb.float32(1.0) - exp(-d * (a * x_ww - b)))'),
+            ('u_ww',  'a * x_ww - b'),
+            ('H_ww',  '(nb.float32(1.0) / d + nb.float32(0.5) * u_ww) if abs(d * u_ww) < nb.float32(1e-5) else (u_ww / (nb.float32(1.0) - exp(-d * u_ww)))'),
         ]
     )
 
@@ -190,7 +195,14 @@ class ReducedWongWang(Model):
         lc_0 = local_coupling * S
 
         x  = self.w * self.J_N * S + self.I_o + self.J_N * c_0 + self.J_N * lc_0
-        H = (self.a * x - self.b) / (1 - numpy.exp(-self.d * (self.a * x - self.b)))
+        u = self.a * x - self.b
+        du = self.d * u
+        safe_du = numpy.where(numpy.abs(du) < 1e-5, 1.0, du)
+        H = numpy.where(
+            numpy.abs(du) < 1e-5,
+            1.0 / self.d + 0.5 * u,
+            u / (1.0 - numpy.exp(-safe_du)),
+        )
         dS = - (S / self.tau_s) + (1 - S) * H * self.gamma
 
         derivative = numpy.array([dS])

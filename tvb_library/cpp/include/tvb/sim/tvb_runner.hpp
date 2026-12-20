@@ -462,7 +462,8 @@ class IrRunner {
 
   void apply_constraints(size_t s, float *target);
 
-  void eval_dfun(size_t s, float *dx_out, const float *x_in) const;
+  void eval_dfun(size_t s, float *dx_out, const float *x_in,
+                 double t_ms = 0.0) const;
 
   static bool eval_stim_amp(const CompiledStim &st, uint64_t idx,
                             float &amp_out);

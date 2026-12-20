@@ -1080,6 +1080,7 @@ class Parser {
     if (fn == "logical_or") { require_arity(2); return builder_.emit_binary(ExprProgram::Op::Or, args[0], args[1]); }
     if (fn == "where") { require_arity(3); return builder_.emit_ternary(ExprProgram::Op::Where, args[0], args[1], args[2]); }
     if (fn == "clip") { require_arity(3); return builder_.emit_ternary(ExprProgram::Op::Clip, args[0], args[1], args[2]); }
+    if (fn == "time_mod") { require_arity(2); return builder_.emit_binary(ExprProgram::Op::TimeMod, args[0], args[1]); }
 
     throw std::invalid_argument("ExprProgram::compile (" + ctx_ +
                                 "): unknown function '" + fn + "' at pos " +
@@ -1133,6 +1134,9 @@ class Parser {
       }
       return builder_.make_input(ExprProgram::Op::Lc,
                                  static_cast<uint32_t>(idx));
+    }
+    if (tok.text == "t") {
+      return builder_.make_input(ExprProgram::Op::Time, 0u);
     }
     throw std::invalid_argument("ExprProgram::compile (" + ctx_ +
                                 "): unknown identifier '" + tok.text +
@@ -1530,6 +1534,7 @@ std::shared_ptr<const ExprProgram> ExprProgram::compile(
       case Op::Cvar:
       case Op::Parm:
       case Op::Lc:
+      case Op::Time:
         break;
       case Op::Neg:
       case Op::Not:
@@ -1580,6 +1585,7 @@ std::shared_ptr<const ExprProgram> ExprProgram::compile(
       case Op::Ne:
       case Op::And:
       case Op::Or:
+      case Op::TimeMod:
         stack.push_back(nd.a);
         stack.push_back(nd.b);
         break;
@@ -1696,6 +1702,7 @@ std::shared_ptr<const ExprProgram> ExprProgram::compile(
       case Op::Ne:
       case Op::And:
       case Op::Or:
+      case Op::TimeMod:
         ins.a = old_to_reg[nd.a];
         ins.b = old_to_reg[nd.b];
         break;
@@ -3290,6 +3297,9 @@ std::string emit_expr_instr_rhs(const ExprProgram::Instr &ins, bool is_msl,
           wrap_in("sim_f32(lc_base + " + std::to_string(ins.a) + "u * stride_sv + nb" + sim_tail);
       return sel(cond, ld, zero_s);
     }
+    case Op::Time:
+    case Op::TimeMod:
+      return zero_s;
     case Op::Neg: {
       const std::string a = reg(ins.a);
       return use_ds64 ? ("fp64_neg(" + a + ")") : ("(-(" + a + "))");

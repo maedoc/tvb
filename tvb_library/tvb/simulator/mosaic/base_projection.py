@@ -326,6 +326,17 @@ class BaseProjection(t.HasTraits):
             contains non-zero entries but ``cv`` or ``dt`` is not
             provided.
         """
+        weight_convention = kwargs.pop("weight_convention", "target_by_source")
+        if weight_convention not in ("target_by_source", "source_by_target"):
+            raise ValueError(
+                f"Invalid weight_convention={weight_convention!r}; expected "
+                "'target_by_source' or 'source_by_target'."
+            )
+        if weight_convention == "source_by_target":
+            if "weights" in kwargs and kwargs["weights"] is not None:
+                kwargs["weights"] = kwargs["weights"].T
+            if "lengths" in kwargs and kwargs["lengths"] is not None:
+                kwargs["lengths"] = kwargs["lengths"].T
         if "coupling" in kwargs and "cfun" not in kwargs:
             kwargs["cfun"] = kwargs.pop("coupling")
         for key in ("source_cvar", "target_cvar"):

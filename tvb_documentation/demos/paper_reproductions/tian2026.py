@@ -155,18 +155,23 @@ def _build_state_vars_and_dfuns():
         ("Q_soma", "Q_max / (1.0 + exp(-clip((V_soma - theta) / sigma_v, -50.0, 50.0)))"),
         ("B_glu", "1.0 / (1.0 + exp(-clip(B_0 * (glu - glu_0), -50.0, 50.0)))"),
         ("H_soma", "(V_r - V_soma) / (1.0 + exp(-clip(H0 * (V_soma - Mg0), -50.0, 50.0)))"),
-        ("tau_s", "t_sec - onset_s"),
-        ("active_s", "where((t_sec >= onset_s) and (t_sec < onset_s + dur_s), 1.0, 0.0)"),
-        ("t_prf", "1.0 / max(prf_hz, 1e-6)"),
-        ("tau_mod_u", "tau_s - floor(tau_s / t_prf) * t_prf"),
-        ("phi_tus", "where(tau_mod_u < pulse_w_s, amp_u * (1.0 + q_mod * sin(2.0 * pi * sin_freq_hz * tau_s)), 0.0)"),
-        ("cyc_len", "itbs_on_s + itbs_off_s"),
-        ("cyc_t", "where(itbs_off_s > 0.0, tau_s - floor(tau_s / cyc_len) * cyc_len, tau_s)"),
-        ("in_itbs", "where((itbs_off_s <= 0.0) or (cyc_t < itbs_on_s), 1.0, 0.0)"),
-        ("b_t", "cyc_t - floor(cyc_t / t_prf) * t_prf"),
-        ("p_idx", "floor(b_t / max(ipi_s, 1e-6))"),
-        ("p_t", "b_t - p_idx * ipi_s"),
-        ("phi_tms", "where((in_itbs > 0.5) and (p_idx < n_burst) and (p_t < pulse_w_s), amp_m, 0.0)"),
+        ("onset_ms", "1000.0 * onset_s"),
+        ("dur_ms", "1000.0 * dur_s"),
+        ("pulse_w_ms", "1000.0 * pulse_w_s"),
+        ("ipi_ms", "1000.0 * ipi_s"),
+        ("t_prf_ms", "1000.0 / max(prf_hz, 1e-6)"),
+        ("t_sin_ms", "1000.0 / max(sin_freq_hz, 1e-6)"),
+        ("active_s", "where((t >= onset_ms) and (t < onset_ms + dur_ms), 1.0, 0.0)"),
+        ("tau_mod_u_ms", "time_mod(t_prf_ms, onset_ms)"),
+        ("sin_phase_ms", "time_mod(t_sin_ms, onset_ms)"),
+        ("phi_tus", "where(tau_mod_u_ms < pulse_w_ms, amp_u * (1.0 + q_mod * sin(2.0 * pi * sin_freq_hz * 0.001 * sin_phase_ms)), 0.0)"),
+        ("cyc_len_ms", "1000.0 * (itbs_on_s + itbs_off_s)"),
+        ("cyc_t_ms", "where(itbs_off_s > 0.0, time_mod(cyc_len_ms, onset_ms), t - onset_ms)"),
+        ("in_itbs", "where((itbs_off_s <= 0.0) or (cyc_t_ms < 1000.0 * itbs_on_s), 1.0, 0.0)"),
+        ("b_t_ms", "where(itbs_off_s > 0.0, cyc_t_ms - floor(cyc_t_ms / t_prf_ms) * t_prf_ms, time_mod(t_prf_ms, onset_ms))"),
+        ("p_idx", "floor(b_t_ms / max(ipi_ms, 1e-3))"),
+        ("p_t_ms", "b_t_ms - p_idx * ipi_ms"),
+        ("phi_tms", "where((in_itbs > 0.5) and (p_idx < n_burst) and (p_t_ms < pulse_w_ms), amp_m, 0.0)"),
         ("phi_x", "has_stim * active_s * where(stim_mode < 0.5, phi_tus, phi_tms)"),
     ]
     for k, c_name in ((1, "V_1"), (2, "V_2"), (3, "V_3")):
@@ -297,7 +302,7 @@ class CaDPCorticothalamicPopExpr(models.Model):
     state_variable_dfuns = Final(default=_DFUNS)
     default_compensated_f32 = True
 
-    def dfun(self, state_variables, coupling, local_coupling=0.0):
+    def dfun(self, state_variables, coupling, local_coupling=0.0, t_ms=None):
         """NumPy reference RHS matching ``state_variable_dfuns``."""
         sv = {name: state_variables[i] for i, name in enumerate(_SVS)}
         c1, c2, c3 = coupling[0], coupling[1], coupling[2]
@@ -307,7 +312,8 @@ class CaDPCorticothalamicPopExpr(models.Model):
         q_soma = self.Q_max / (1.0 + np.exp(-np.clip((v_soma - self.theta) / self.sigma_v, -50.0, 50.0)))
         b_glu = 1.0 / (1.0 + np.exp(-np.clip(self.B_0 * (sv["glu"] - self.glu_0), -50.0, 50.0)))
         h_soma = (self.V_r - v_soma) / (1.0 + np.exp(-np.clip(self.H0 * (v_soma - self.Mg0), -50.0, 50.0)))
-        phi_x = self._eval_stim_np(sv["t_sec"])
+        t_ms_val = sv["t_sec"] * 1000.0 if t_ms is None else t_ms
+        phi_x = self._eval_stim_np(t_ms_val)
         out = {}
         for k, ck in ((1, c1), (2, c2), (3, c3)):
             nu0_k = getattr(self, f"nu0_{k}")
@@ -339,19 +345,33 @@ class CaDPCorticothalamicPopExpr(models.Model):
         out["t_sec"] = np.full_like(sv["t_sec"], 0.001)
         return np.array([out[name] for name in _SVS])
 
-    def _eval_stim_np(self, t_sec):
-        tau = t_sec - self.onset_s
-        active = (t_sec >= self.onset_s) & (t_sec < self.onset_s + self.dur_s)
-        t_prf = 1.0 / np.maximum(self.prf_hz, 1e-6)
-        tau_u = tau - np.floor(tau / t_prf) * t_prf
-        phi_u = np.where(tau_u < self.pulse_w_s, self.amp_u * (1.0 + self.q_mod * np.sin(2.0 * np.pi * self.sin_freq_hz * tau)), 0.0)
-        cyc_len = self.itbs_on_s + self.itbs_off_s
-        cyc_t = np.where(self.itbs_off_s > 0.0, tau - np.floor(tau / cyc_len) * cyc_len, tau)
-        in_itbs = (self.itbs_off_s <= 0.0) | (cyc_t < self.itbs_on_s)
-        b_t = cyc_t - np.floor(cyc_t / t_prf) * t_prf
-        p_idx = np.floor(b_t / np.maximum(self.ipi_s, 1e-6))
-        p_t = b_t - p_idx * self.ipi_s
-        phi_m = np.where(in_itbs & (p_idx < self.n_burst) & (p_t < self.pulse_w_s), self.amp_m, 0.0)
+    def _eval_stim_np(self, t_ms):
+        onset_ms = 1000.0 * self.onset_s
+        dur_ms = 1000.0 * self.dur_s
+        pulse_w_ms = 1000.0 * self.pulse_w_s
+        ipi_ms = 1000.0 * self.ipi_s
+        t_prf_ms = 1000.0 / np.maximum(self.prf_hz, 1e-6)
+        t_sin_ms = 1000.0 / np.maximum(self.sin_freq_hz, 1e-6)
+        tau_ms = t_ms - onset_ms
+        active = (t_ms >= onset_ms) & (t_ms < onset_ms + dur_ms)
+        tau_u_ms = np.mod(tau_ms, t_prf_ms)
+        sin_phase_ms = np.mod(tau_ms, t_sin_ms)
+        phi_u = np.where(
+            tau_u_ms < pulse_w_ms,
+            self.amp_u * (1.0 + self.q_mod * np.sin(2.0 * np.pi * self.sin_freq_hz * 0.001 * sin_phase_ms)),
+            0.0,
+        )
+        cyc_len_ms = 1000.0 * (self.itbs_on_s + self.itbs_off_s)
+        cyc_t_ms = np.where(self.itbs_off_s > 0.0, np.mod(tau_ms, np.maximum(cyc_len_ms, 1e-6)), tau_ms)
+        in_itbs = (self.itbs_off_s <= 0.0) | (cyc_t_ms < 1000.0 * self.itbs_on_s)
+        b_t_ms = np.where(
+            self.itbs_off_s > 0.0,
+            cyc_t_ms - np.floor(cyc_t_ms / t_prf_ms) * t_prf_ms,
+            np.mod(tau_ms, t_prf_ms),
+        )
+        p_idx = np.floor(b_t_ms / np.maximum(ipi_ms, 1e-3))
+        p_t_ms = b_t_ms - p_idx * ipi_ms
+        phi_m = np.where(in_itbs & (p_idx < self.n_burst) & (p_t_ms < pulse_w_ms), self.amp_m, 0.0)
         return self.has_stim * active * np.where(self.stim_mode < 0.5, phi_u, phi_m)
 
 
@@ -413,6 +433,7 @@ def build_corticothalamic_mosaic(
             scheme=integrators.RungeKutta4thOrderDeterministic(dt=dt),
             nnodes=1,
             monitors=mons,
+            accum_mode="auto",
         )
     w1 = np.array([[1.0]])
     phi_idx = 26
@@ -691,8 +712,8 @@ def plot_fig3e_mechanistic(protos: Dict[str, Dict[str, np.ndarray]]) -> plt.Figu
         ax2 = ax.twinx()
         ax2.plot(t, ca, color="#2ca02c", alpha=0.30, lw=0.7, label=r"$[\mathrm{Ca}^{2+}]$ raw")
         ax2.plot(t, ca_ma, color="#117711", lw=1.3, label=r"$[\mathrm{Ca}^{2+}]$ 1s avg")
-        ax2.axhline(0.200, ls=":", color="#1f77b4", lw=0.9, label=r"$\theta_d = 0.20$")
-        ax2.axhline(0.336, ls="-.", color="#d62728", lw=0.9, label=r"$\theta_p = 0.34$")
+        ax2.axhline(0.200, ls=":", color="#1f77b4", lw=0.9, label=r"$\theta_d = 0.20\ \mu$M")
+        ax2.axhline(0.336, ls="-.", color="#d62728", lw=0.9, label=r"$\theta_p = 0.336\ \mu$M")
         ax2.text(0.98, 0.94, f"stim mean $[Ca^{{2+}}]$ = {ca_mean:.2f} μM",
                  transform=ax2.transAxes, ha="right", va="top", fontsize=7.5,
                  bbox=dict(boxstyle="round,pad=0.22", facecolor="white", edgecolor="#ccc", alpha=0.88))
@@ -702,7 +723,7 @@ def plot_fig3e_mechanistic(protos: Dict[str, Dict[str, np.ndarray]]) -> plt.Figu
         if idx == 0:
             h1, l1 = ax.get_legend_handles_labels()
             h2, l2 = ax2.get_legend_handles_labels()
-            ax2.legend(h1 + h2, l1 + l2, frameon=True, facecolor="white", framealpha=0.88, fontsize=6.8, loc="center right")
+            ax2.legend(h1 + h2, l1 + l2, frameon=True, facecolor="white", framealpha=0.92, fontsize=6.6, loc="lower right", ncol=2)
     fig.suptitle("Tian et al. (2026) Fig. 3e — Calcium & Plasticity Trajectories", fontsize=12, fontweight="bold")
     fig.tight_layout()
     return fig

@@ -497,15 +497,63 @@ class Simulator(t.HasTraits):
         if not getattr(self, "_configured", False):
             self.configure()
 
-        # Accept initial_conditions and random_state as parameters to run()
+        # Accept initial_conditions, random_state, and noise_seed as parameters to run()
         initial_conditions = kwargs.pop("initial_conditions", None)
         random_state = kwargs.pop("random_state", None)
+        noise_seed = kwargs.pop("noise_seed", None)
 
-        if self.backend == "cpp":
-            return self._run_cpp(initial_conditions, random_state)
-        if self.backend == "numpy_ref":
-            return self._run_numpy_ref(initial_conditions, random_state)
-        return self._run_python(initial_conditions, random_state)
+        saved_seeds = []
+        if noise_seed is not None:
+            base_seed = int(noise_seed)
+            for idx, sn in enumerate(self.nets.subnets):
+                noise_obj = getattr(getattr(sn, "scheme", None), "noise", None)
+                if noise_obj is not None:
+                    prev_seed = getattr(noise_obj, "noise_seed", None)
+                    prev_rs = getattr(noise_obj, "random_stream", None)
+                    saved_seeds.append((noise_obj, prev_seed, prev_rs))
+                    sn_seed = base_seed + idx
+                    if hasattr(noise_obj, "noise_seed"):
+                        noise_obj.noise_seed = sn_seed
+                    if hasattr(noise_obj, "random_stream") and prev_rs is not None:
+                        noise_obj.random_stream = np.random.RandomState(sn_seed)
+
+        try:
+            if self.backend == "cpp":
+                return self._run_cpp(initial_conditions, random_state)
+            if self.backend == "numpy_ref":
+                return self._run_numpy_ref(initial_conditions, random_state)
+            return self._run_python(initial_conditions, random_state)
+        finally:
+            for noise_obj, prev_seed, prev_rs in saved_seeds:
+                if hasattr(noise_obj, "noise_seed"):
+                    noise_obj.noise_seed = prev_seed
+                if hasattr(noise_obj, "random_stream") and prev_rs is not None:
+                    noise_obj.random_stream = prev_rs
+
+    def run_dict(self, **kwargs):
+        """Run the simulation and return ``{label: (times, data)}`` dict.
+
+        Global monitors are keyed by lowercase class name (disambiguated with
+        ``_{i}`` when repeated); local subnet monitors are keyed by
+        ``"{subnet.name}:{monitor_class}"``.
+        """
+        results = self.run(**kwargs)
+        labels = []
+        counts = {}
+        for m in self.monitors:
+            base = type(m).__name__.lower()
+            idx = counts.get(base, 0)
+            counts[base] = idx + 1
+            labels.append(base if idx == 0 else f"{base}_{idx}")
+        for sn in self.nets.subnets:
+            for rec in sn.monitors:
+                base = f"{sn.name}:{type(rec.monitor).__name__.lower()}"
+                idx = counts.get(base, 0)
+                counts[base] = idx + 1
+                labels.append(base if idx == 0 else f"{base}_{idx}")
+        if len(labels) != len(results):
+            return {f"monitor_{i}": pair for i, pair in enumerate(results)}
+        return dict(zip(labels, results))
 
     def _empty_afferent_shape(self, subs, *, is_local: bool, sn):
         any_mm = any(int(getattr(s.model, "number_of_modes", 1)) > 1 for s in subs)

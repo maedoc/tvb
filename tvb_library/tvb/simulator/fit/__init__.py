@@ -56,7 +56,16 @@ from .problem import FitProblem, make_eeg_monitor, simulate
 from .result import FitEvalResult, FitResult, LaplaceResult, NutsResult, PathfinderResult
 from .samplers import StanLaplaceSampler, StanNutsSampler, StanPathfinderSampler
 from .shooting import ShootingProblem
-from .targets import BaseTarget, CustomTarget, FeatureTarget, TrajectoryTarget
+from .targets import (
+    BaseTarget,
+    CustomTarget,
+    ECTarget,
+    FCMSETarget,
+    FCPearsonTarget,
+    FeatureTarget,
+    TrajectoryTarget,
+    fcd_quantile_length,
+)
 
 __all__ = [
     "AdaBeliefOptimizer",
@@ -66,6 +75,9 @@ __all__ = [
     "BaseTarget",
     "Bijector",
     "CustomTarget",
+    "ECTarget",
+    "FCMSETarget",
+    "FCPearsonTarget",
     "FeatureTarget",
     "FitEvalResult",
     "FitParameter",
@@ -101,6 +113,7 @@ __all__ = [
     "analytical_psd",
     "analyze_identifiability",
     "available_fit_params",
+    "fcd_quantile_length",
     "coerce_fit_priors",
     "estimate_time_derivatives",
     "find_fixed_point",

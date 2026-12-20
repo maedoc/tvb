@@ -133,6 +133,16 @@ class NetworkSet(t.HasTraits):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        for p in self.projections:
+            if isinstance(p, IntraProjection):
+                import warnings
+
+                warnings.warn(
+                    f"IntraProjection {p!r} passed to NetworkSet(projections=...) is ignored by NetworkSet.configure(); "
+                    "attach it to its Subnetwork via Subnetwork(..., projections=[...]) instead.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         self._rebuild_states()
 
     def _rebuild_states(self):
@@ -194,6 +204,32 @@ class NetworkSet(t.HasTraits):
         else:
             p.configure()
 
+    def _warn_uncoupled_epileptor_targets(self):
+        """Warn when projections target an Epileptor/Epileptor2D with zero coupling gains."""
+        import warnings
+
+        warned = set()
+        for p in self.projections:
+            if isinstance(p, IntraProjection):
+                continue
+            tgt = getattr(p, "target", None)
+            m = getattr(tgt, "model", None)
+            if tgt is None or m is None or tgt.name in warned:
+                continue
+            mname = type(m).__name__
+            if mname not in ("Epileptor", "Epileptor2D"):
+                continue
+            gains = [getattr(m, attr, None) for attr in ("Ks", "Kvf", "Kf")]
+            present = [np.asarray(g, dtype=np.float64) for g in gains if g is not None]
+            if present and all(np.all(g == 0.0) for g in present):
+                warned.add(tgt.name)
+                warnings.warn(
+                    f"Subnetwork {tgt.name!r} uses {mname} with all coupling gains "
+                    "(Ks, Kvf, Kf) equal to 0.0; incoming InterProjections will have no effect.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+
     def configure(self):
         """Configure all inter-subnetwork projections within the network set."""
         self._rebuild_states()
@@ -201,6 +237,7 @@ class NetworkSet(t.HasTraits):
             if isinstance(p, IntraProjection):
                 continue
             self._configure_inter_projection(p)
+        self._warn_uncoupled_epileptor_targets()
         return self
 
     def _is_merged_mode(self) -> bool:

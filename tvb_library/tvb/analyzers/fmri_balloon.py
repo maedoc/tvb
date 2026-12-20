@@ -384,3 +384,85 @@ class BalloonModel(HasTraits):
         """
         extend_size = self.result_size(input_shape)  # Currently no derived attributes.
         return extend_size
+
+
+def apply_balloon_windkessel(
+    neural_ts,
+    dt_ms: float,
+    *,
+    tr_ms: float = None,
+    drive_scale: float = 1.0,
+    tau_s: float = 0.65,
+    tau_f: float = 0.41,
+    tau_o: float = 0.98,
+    alpha: float = 0.32,
+    E0: float = 0.4,
+    V0: float = 0.04,
+    epsilon: float = 1.0,
+    TE: float = 0.04,
+    nu0: float = 40.3,
+    r0: float = 25.0,
+    substeps: int = 1,
+):
+    """Apply the Friston/Stephan Balloon-Windkessel model to a ``(T, N)`` neural trace.
+
+    Returns ``(times_ms, bold)`` where ``bold`` is fractional signal change
+    ``Delta S / S_0`` sampled at ``dt_ms`` (or downsampled to ``tr_ms`` when given).
+
+    Notes
+    -----
+    * Default ``tau_s=0.65 s, tau_f=0.41 s`` follow Friston (2003) / Deco et al.
+      (2013), whereas :class:`BalloonModel` defaults to Stephan (2007)
+      (``tau_s=1.54 s, tau_f=1.44 s``).
+    * Input ``neural_ts`` is interpreted as a zero-baseline fluctuation (center or
+      z-score positive gating variables before scaling with ``drive_scale`` so
+      signals from different neural models are comparable).
+    * Internal Euler sub-stepping is automatically refined when ``dt_ms / substeps > 10 ms``,
+      and ``f, v`` are safely clamped to ``[1e-3, 50.0]`` to avoid overflow/NaN.
+    """
+    x = numpy.asarray(neural_ts, dtype=numpy.float64)
+    if x.ndim == 1:
+        x = x[:, None]
+    if x.ndim != 2:
+        raise ValueError(f"Expected 2-D array (time, nodes), got shape {x.shape}.")
+    n_t, n_nodes = x.shape
+    dt_s = float(dt_ms) * 1e-3
+    req_sub = max(1, int(substeps))
+    n_sub = max(req_sub, int(numpy.ceil(dt_s / 0.005))) if dt_s / req_sub > 0.01 else req_sub
+    h = dt_s / n_sub
+    k1 = 4.3 * nu0 * E0 * TE
+    k2 = epsilon * r0 * E0 * TE
+    k3 = 1.0 - epsilon
+    inv_tau_s = 1.0 / float(tau_s)
+    inv_tau_f = 1.0 / float(tau_f)
+    inv_tau_o = 1.0 / float(tau_o)
+    inv_alpha = 1.0 / float(alpha)
+
+    s = numpy.zeros(n_nodes, dtype=numpy.float64)
+    f = numpy.ones(n_nodes, dtype=numpy.float64)
+    v = numpy.ones(n_nodes, dtype=numpy.float64)
+    q = numpy.ones(n_nodes, dtype=numpy.float64)
+    bold = numpy.empty((n_t, n_nodes), dtype=numpy.float64)
+
+    for t_idx in range(n_t):
+        u = float(drive_scale) * x[t_idx]
+        for _ in range(n_sub):
+            f_pos = numpy.clip(f, 1e-3, 50.0)
+            v_pos = numpy.clip(v, 1e-3, 50.0)
+            v_pow = v_pos ** inv_alpha
+            ds = u - inv_tau_s * s - inv_tau_f * (f_pos - 1.0)
+            df = s
+            dv = inv_tau_o * (f_pos - v_pow)
+            out_o2 = f_pos * (1.0 - (1.0 - E0) ** (1.0 / f_pos)) / E0
+            dq = inv_tau_o * (out_o2 - v_pow * (q / v_pos))
+            s = s + h * ds
+            f = numpy.clip(f + h * df, 1e-3, 50.0)
+            v = numpy.clip(v + h * dv, 1e-3, 50.0)
+            q = numpy.clip(q + h * dq, 0.0, 50.0)
+        bold[t_idx] = V0 * (k1 * (1.0 - q) + k2 * (1.0 - q / v) + k3 * (1.0 - v))
+
+    times_ms = numpy.arange(n_t, dtype=numpy.float64) * float(dt_ms)
+    if tr_ms is not None and float(tr_ms) > float(dt_ms):
+        step = max(1, int(round(float(tr_ms) / float(dt_ms))))
+        return times_ms[::step], bold[::step]
+    return times_ms, bold

@@ -616,6 +616,72 @@ static void backprop_row_edges(const ProjVjpContext &ctx,
       if (ctx.p.has_pre) {
         if (any_gT) ctx.v_d_buf[1] = static_cast<double>(ctx.gthr_buf[m]);
         const int xi_m = (m < ctx.nmt) ? m : 0;
+        if (ctx.cfun_id == 6 || ctx.cfun_id == 8) {
+          // Closed-form scalar sigmoid forward + VJP fast path (avoids Dual<double, 8> exp()).
+          const double g_pre = adj_c * wgt;
+          const double v0 = ctx.v_d_buf[0];
+          const double v1 = (ctx.cfun_id == 6) ? ctx.v_d_buf[1] : 0.0;
+          const double r = static_cast<double>(ctx.cfp[2]);
+          const double x0 = static_cast<double>(
+              ctx.cfun_id == 6 ? ctx.cfp[6] : ctx.cfp[3]);
+          const double arg = r * (x0 - (ctx.cfun_id == 6 ? (v0 - v1) : v0));
+          const double e = (arg > 500.0) ? 0.0 : std::exp(arg);
+          const double inv1 = (arg > 500.0) ? 0.0 : (1.0 / (1.0 + e));
+          const double sig_d = (arg > 500.0) ? 0.0 : (e * inv1 * inv1);
+          if (ctx.cfun_id == 6) {
+            const double cmin = static_cast<double>(ctx.cfp[4]);
+            const double cmax = static_cast<double>(ctx.cfp[5]);
+            const double span = cmax - cmin;
+            const double val = cmin + span * inv1;
+            const double dval_dv0 = span * r * sig_d;
+            if (ctx.want_w) {
+              ctx.grad_proj_weights[ctx.p_idx][static_cast<size_t>(nz)] +=
+                  adj_c * val;
+            }
+            if (n_scv >= 1u) {
+              ctx.push_src_edge_adj(src_node, m, ch.src_cvars[0],
+                                    ch.hist_cvar_slots[0], nz, g_pre * dval_dv0);
+            }
+            if (n_scv >= 2u) {
+              ctx.push_src_edge_adj(src_node, m, ch.src_cvars[1],
+                                    ch.hist_cvar_slots[1], nz,
+                                    -g_pre * dval_dv0);
+            }
+            if (ctx.want_cp) {
+              auto &gcp = ctx.grad_coupling_params[ctx.p_idx];
+              if (ctx.np_spec > 2u) {
+                gcp[2] += g_pre * (-span * (x0 - (v0 - v1)) * sig_d);
+              }
+              if (ctx.np_spec > 4u) gcp[4] += g_pre * (1.0 - inv1);
+              if (ctx.np_spec > 5u) gcp[5] += g_pre * inv1;
+              if (ctx.np_spec > 6u) gcp[6] += g_pre * (-span * r * sig_d);
+            }
+          } else {
+            const double a = static_cast<double>(ctx.cfp[0]);
+            const double cmax = static_cast<double>(ctx.cfp[1]);
+            const double amp = 2.0 * a * cmax;
+            const double val = amp * inv1;
+            const double dval_dv0 = amp * r * sig_d;
+            if (ctx.want_w) {
+              ctx.grad_proj_weights[ctx.p_idx][static_cast<size_t>(nz)] +=
+                  adj_c * val;
+            }
+            if (n_scv >= 1u) {
+              ctx.push_src_edge_adj(src_node, m, ch.src_cvars[0],
+                                    ch.hist_cvar_slots[0], nz, g_pre * dval_dv0);
+            }
+            if (ctx.want_cp) {
+              auto &gcp = ctx.grad_coupling_params[ctx.p_idx];
+              if (ctx.np_spec > 0u) gcp[0] += g_pre * (2.0 * cmax * inv1);
+              if (ctx.np_spec > 1u) gcp[1] += g_pre * (2.0 * a * inv1);
+              if (ctx.np_spec > 2u) {
+                gcp[2] += g_pre * (-amp * (x0 - v0) * sig_d);
+              }
+              if (ctx.np_spec > 3u) gcp[3] += g_pre * (-amp * r * sig_d);
+            }
+          }
+          continue;
+        }
         {
           std::array<D8, 2> v_ad{D8(ctx.v_d_buf[0]), D8(ctx.v_d_buf[1])};
           v_ad[0].dot[0] = 1.0;

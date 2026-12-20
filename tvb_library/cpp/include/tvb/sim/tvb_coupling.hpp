@@ -31,8 +31,8 @@ namespace tvb {
 /// @param id Coupling kind (`0` Linear, `1` Scaling, `2` Sigmoidal, `3`/`6` Difference/SJR, `4` Kuramoto, else identity).
 /// @param cx Accumulated coupling vector of length `W` (modified in place).
 /// @param p Coupling parameter slice `(n_parm, W)`.
-template <int W> TVB_NOINLINE inline void cfun_post(int id,
-                                              float *cx, const float *p) {
+template <int W> inline void cfun_post(int id,
+                                     float *cx, const float *p) {
   switch (id) {
   case 0:  // Linear: a*gx + b
 #pragma omp simd
@@ -71,9 +71,9 @@ template <int W> TVB_NOINLINE inline void cfun_post(int id,
 /// @param p Coupling parameter slice `(n_parm, W)`.
 /// @param xi Target-node instantaneous state `(W,)` for state-dependent pre-coupling.
 template <int W>
-TVB_NOINLINE inline void cfun_pre(int id, float *v,
-                                               const float *p,
-                                               const float *xi) {
+inline void cfun_pre(int id, float *v,
+                     const float *p,
+                     const float *xi) {
   switch (id) {
   case 3:  // Difference: v0 - xi
 #pragma omp simd

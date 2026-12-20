@@ -427,6 +427,7 @@ class TrajectoryTarget(BaseTarget):
     eps: float = 1e-6
     voi: Optional[int] = None
     mode: Optional[int] = None
+    baseline_window: Optional[Tuple[int, int]] = None
 
     def __post_init__(self):
         if self.target_data is None:
@@ -493,6 +494,27 @@ class TrajectoryTarget(BaseTarget):
     def loss_and_cotangent(
         self, times: np.ndarray, data: np.ndarray, *, compute_grad: bool = True
     ) -> Tuple[float, Optional[np.ndarray]]:
+        if self.baseline_window is not None:
+            b0, b1 = int(self.baseline_window[0]), int(self.baseline_window[1])
+            arr = np.asarray(data, dtype=np.float64)
+            base = np.mean(arr[b0:b1], axis=0, keepdims=True)
+            y_bc = arr - base
+            tgt = np.asarray(self.target_data, dtype=np.float64)
+            diff = y_bc - tgt
+            n = float(diff.size)
+            mse_val = float(np.mean(diff * diff))
+            w = float(self.weight)
+            if not compute_grad:
+                return (w * float(np.sqrt(mse_val)) if _is_rmse_loss(self.loss) else w * mse_val), None
+            g_bc = (2.0 / n) * diff
+            # Exact Jacobian transpose of baseline subtraction: g - mean_over_baseline(g)
+            g_raw = g_bc.copy()
+            g_mean = np.sum(g_bc, axis=0) / float(max(1, b1 - b0))
+            g_raw[b0:b1] -= g_mean
+            if _is_rmse_loss(self.loss):
+                denom = max(float(np.sqrt(mse_val)), 1e-12)
+                return w * float(np.sqrt(mse_val)), np.ascontiguousarray(w * g_raw / (2.0 * denom), dtype=np.float32)
+            return w * mse_val, np.ascontiguousarray(w * g_raw, dtype=np.float32)
         spec = self.to_cpp_spec()
         arr = np.ascontiguousarray(data)
         if arr.dtype not in (np.float32, np.float64):
@@ -1219,3 +1241,198 @@ class CustomTarget(BaseTarget):
             details=details,
             status="neutral",
         )
+
+
+def fcd_quantile_length(
+    n_steps: int,
+    dt: float,
+    period: float,
+    win_samples: int,
+    step_samples: int,
+    *,
+    burn_in_steps: int = 0,
+    n_quantiles: int = 20,
+) -> int:
+    """Return expected flattened FCD quantile vector length for given window settings."""
+    total_ms = max(0, int(n_steps) - int(burn_in_steps)) * float(dt)
+    n_emit = int(round(total_ms / float(period)))
+    n_win = max(0, (n_emit - int(win_samples)) // max(1, int(step_samples)) + 1)
+    n_pairs = n_win * (n_win - 1) // 2
+    return min(int(n_quantiles), n_pairs) if n_pairs > 0 else int(n_quantiles)
+
+
+def _extract_fc_matrix(data: np.ndarray, voi: Optional[int] = 0, mode: int = 0) -> np.ndarray:
+    arr = np.asarray(data, dtype=np.float64)
+    if arr.ndim == 4:
+        arr = arr[:, 0 if voi is None else int(voi), :, int(mode)]
+    elif arr.ndim == 3:
+        arr = arr[:, 0 if voi is None else int(voi), :]
+    centered = arr - arr.mean(axis=0, keepdims=True)
+    norms = np.maximum(np.sqrt(np.sum(centered * centered, axis=0, keepdims=True)), 1e-12)
+    z = centered / norms
+    return z.T @ z
+
+
+def _fc_pearson_loss(
+    emp_fc: np.ndarray,
+    data: np.ndarray,
+    *,
+    voi: Optional[int] = 0,
+    mode: int = 0,
+    compute_grad: bool = True,
+):
+    arr = np.asarray(data, dtype=np.float64)
+    shape_orig = arr.shape
+    if arr.ndim == 4:
+        ts = arr[:, 0 if voi is None else int(voi), :, int(mode)]
+    elif arr.ndim == 3:
+        ts = arr[:, 0 if voi is None else int(voi), :]
+    else:
+        ts = arr
+    n_t, n_n = ts.shape
+    iu = np.triu_indices(n_n, k=1)
+    centered = ts - ts.mean(axis=0, keepdims=True)
+    norms = np.maximum(np.sqrt(np.sum(centered * centered, axis=0)), 1e-12)
+    z = centered / norms[None, :]
+    sim_fc = z.T @ z
+    x = sim_fc[iu]
+    y = np.asarray(emp_fc, dtype=np.float64)[iu]
+    xc = x - x.mean()
+    yc = y - y.mean()
+    sx = max(float(np.sqrt(np.sum(xc * xc))), 1e-12)
+    sy = max(float(np.sqrt(np.sum(yc * yc))), 1e-12)
+    r = float(np.sum(xc * yc) / (sx * sy))
+    loss = 1.0 - r
+    if not compute_grad:
+        return loss, None
+    dr_dx = (yc / (sx * sy)) - (r / (sx * sx)) * xc
+    dL_dC = np.zeros((n_n, n_n), dtype=np.float64)
+    dL_dC[iu] = -dr_dx
+    dL_dC = dL_dC + dL_dC.T
+    # dC/dz * dz/dcentered
+    dL_dz = 2.0 * (z @ dL_dC)
+    dot_zz = np.sum(dL_dz * z, axis=0, keepdims=True)
+    dL_dc = (dL_dz - z * dot_zz) / norms[None, :]
+    dL_dts = dL_dc - dL_dc.mean(axis=0, keepdims=True)
+    grad = np.zeros(shape_orig, dtype=np.float64)
+    if arr.ndim == 4:
+        grad[:, 0 if voi is None else int(voi), :, int(mode)] = dL_dts
+    elif arr.ndim == 3:
+        grad[:, 0 if voi is None else int(voi), :] = dL_dts
+    else:
+        grad = dL_dts
+    return loss, grad
+
+
+def FCPearsonTarget(
+    emp_fc: Optional[np.ndarray] = None,
+    *,
+    target_fc: Optional[np.ndarray] = None,
+    monitor_idx: int = 0,
+    weight: float = 1.0,
+    voi: Optional[int] = 0,
+    mode: int = 0,
+    burn_in: int = 0,
+) -> CustomTarget:
+    """Convenience target minimizing ``1 - Pearson(sim_FC, emp_FC)``.
+
+    Accepts either ``emp_fc`` (positional or keyword) or alias ``target_fc``.
+    ``burn_in`` is in monitor output samples.
+    """
+    raw = emp_fc if emp_fc is not None else target_fc
+    if raw is None:
+        raise ValueError("FCPearsonTarget requires emp_fc (or alias target_fc).")
+    emp = np.asarray(raw, dtype=np.float64)
+    b = max(0, int(burn_in))
+
+    def _fn(y: np.ndarray):
+        if b == 0:
+            return _fc_pearson_loss(emp, y, voi=voi, mode=mode, compute_grad=True)
+        loss, g_sub = _fc_pearson_loss(emp, y[b:], voi=voi, mode=mode, compute_grad=True)
+        g_full = np.zeros_like(y, dtype=np.float64)
+        g_full[b:] = g_sub
+        return loss, g_full
+
+    _fn.__name__ = "fc_pearson"
+    return CustomTarget(fn=_fn, monitor_idx=monitor_idx, weight=weight)
+
+
+def FCMSETarget(
+    emp_fc: Optional[np.ndarray] = None,
+    *,
+    target_fc: Optional[np.ndarray] = None,
+    monitor_idx: int = 0,
+    weight: float = 1.0,
+    voi: Optional[int] = 0,
+    mode: int = 0,
+    burn_in: int = 0,
+) -> FeatureTarget:
+    """Convenience target minimizing MSE between simulated and empirical FC.
+
+    Accepts either ``emp_fc`` (positional or keyword) or alias ``target_fc``.
+    """
+    raw = emp_fc if emp_fc is not None else target_fc
+    if raw is None:
+        raise ValueError("FCMSETarget requires emp_fc (or alias target_fc).")
+    opts = {"burn_in_ms": float(burn_in)} if burn_in else {}
+    return FeatureTarget(
+        feature="fc",
+        target_value=np.asarray(raw, dtype=np.float64),
+        monitor_idx=monitor_idx,
+        loss="mse",
+        weight=weight,
+        options=opts,
+        voi=voi,
+        mode=mode,
+    )
+
+
+def ECTarget(
+    emp_ec: np.ndarray,
+    *,
+    lag: int = 1,
+    monitor_idx: int = 0,
+    weight: float = 1.0,
+    voi: Optional[int] = 0,
+    mode: int = 0,
+    burn_in: int = 0,
+) -> CustomTarget:
+    """Convenience target minimizing MSE on lag-``k`` cross-covariance (EC proxy)."""
+    emp = np.asarray(emp_ec, dtype=np.float64)
+    k = int(max(1, lag))
+    b = max(0, int(burn_in))
+
+    def _fn(y: np.ndarray):
+        arr = np.asarray(y, dtype=np.float64)
+        sub = arr[b:] if b > 0 else arr
+        if sub.ndim == 4:
+            ts = sub[:, 0 if voi is None else int(voi), :, int(mode)]
+        elif sub.ndim == 3:
+            ts = sub[:, 0 if voi is None else int(voi), :]
+        else:
+            ts = sub
+        c = ts - ts.mean(axis=0, keepdims=True)
+        n_lag = max(1, c.shape[0] - k)
+        ec = (c[:-k].T @ c[k:]) / float(n_lag)
+        diff = ec - emp
+        loss = float(np.mean(diff * diff))
+        dL_dec = (2.0 / float(diff.size)) * diff / float(n_lag)
+        dL_dc = np.zeros_like(c)
+        dL_dc[:-k] += c[k:] @ dL_dec.T
+        dL_dc[k:] += c[:-k] @ dL_dec
+        dL_dts = dL_dc - dL_dc.mean(axis=0, keepdims=True)
+        grad_sub = np.zeros_like(sub)
+        if sub.ndim == 4:
+            grad_sub[:, 0 if voi is None else int(voi), :, int(mode)] = dL_dts
+        elif sub.ndim == 3:
+            grad_sub[:, 0 if voi is None else int(voi), :] = dL_dts
+        else:
+            grad_sub = dL_dts
+        if b > 0:
+            grad = np.zeros_like(arr)
+            grad[b:] = grad_sub
+            return loss, grad
+        return loss, grad_sub
+
+    _fn.__name__ = f"ec_lag{k}"
+    return CustomTarget(fn=_fn, monitor_idx=monitor_idx, weight=weight)

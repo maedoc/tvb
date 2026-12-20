@@ -1352,6 +1352,20 @@ class FitProblem(ReprHTMLMixin):
                 out[r_i, d_i] = float(_invert_prior_transform_1d(tk, phys_val)[0])
         return out[0] if was_1d else out
 
+    def estimate_memory_bytes(
+        self, z: Optional[np.ndarray] = None, *, with_grad_checkpoints: bool = True
+    ) -> Any:
+        """Estimate Revolve adjoint memory footprint without executing a run."""
+        z_arr = self.initial_z() if z is None else np.ascontiguousarray(z, dtype=np.float64).ravel()
+        unpacked = self.layout.unpack(z_arr)
+        cfg = self._build_config(unpacked, compute_grad=bool(with_grad_checkpoints))
+        return _ir.AdjointRunner.estimate_memory_bytes(self.compiled_net, self.monitor_plan, cfg)
+
+    def apply_z(self, z: np.ndarray) -> Dict[str, Any]:
+        """Map unconstrained vector ``z`` to constrained parameter values by path."""
+        z_arr = np.ascontiguousarray(z, dtype=np.float64).ravel()
+        return self.layout.params_dict(self.layout.unpack(z_arr)["theta"])
+
     def _tvb_visual_block_(self):
         """Return a declarative VisualBlock diagram for rich Jupyter display."""
         burn_in_ms = float(self.burn_in_steps) * float(self.dt0)

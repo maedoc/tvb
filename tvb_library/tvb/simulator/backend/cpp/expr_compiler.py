@@ -99,6 +99,7 @@ _BINARY_FN_MAP = {
     "hypot": "hypot",
     "logical_and": "logical_and",
     "logical_or": "logical_or",
+    "time_mod": "time_mod",
 }
 
 _TERNARY_FN_MAP = {
@@ -259,7 +260,7 @@ class _ExprNormalizer(ast.NodeVisitor):
             self.used_local_coupling = True
             self.used_lc_slots.add(0)
             return "lc_0"
-        if n in self.known_names or n in ("pi", "e"):
+        if n in self.known_names or n in ("pi", "e", "t"):
             return n
         slot = _parse_indexed_slot(n)
         if slot is not None:
@@ -749,8 +750,53 @@ def has_custom_expr_model(name: str) -> bool:
         return mi is not None and mi.id >= _cpp.ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID
 
 
+def compute_model_observables(
+    model,
+    state: np.ndarray,
+    coupling: Optional[np.ndarray] = None,
+    *,
+    t_ms: float = 0.0,
+) -> Dict[str, np.ndarray]:
+    """Evaluate declarative ``model.observables`` reusing ``dfun_intermediates``."""
+    obs_spec = getattr(model, "observables", None)
+    if not obs_spec:
+        return {}
+    t_val = float(t_ms)
+    ns: dict = {
+        "np": np, "numpy": np, "math": math, "pi": math.pi, "e": math.e,
+        "exp": np.exp, "log": np.log, "log1p": np.log1p, "expm1": np.expm1,
+        "sqrt": np.sqrt, "sin": np.sin, "cos": np.cos, "tanh": np.tanh,
+        "abs": np.abs, "where": np.where, "clip": np.clip,
+        "t": t_val,
+        "time_mod": lambda per, onset=0.0: float((t_val - float(onset)) % float(per)) if float(per) > 0 else 0.0,
+    }
+    for name, val in (getattr(model, "dfun_constants", None) or {}).items():
+        ns[str(name)] = float(val)
+    for pname in getattr(model, "parameter_names", ()):
+        if hasattr(model, pname):
+            arr = np.asarray(getattr(model, pname))
+            ns[pname] = arr.item() if arr.size == 1 else arr
+    state_arr = np.asarray(state)
+    for idx, sv in enumerate(getattr(model, "state_variables", ())):
+        ns[sv] = state_arr[idx]
+    if coupling is not None:
+        c_arr = np.asarray(coupling)
+        cterms = list(getattr(model, "coupling_terms", None) or ())
+        for idx in range(c_arr.shape[0]):
+            ns[f"c_{idx}"] = c_arr[idx]
+            if idx < len(cterms):
+                ns[cterms[idx]] = c_arr[idx]
+    for k, expr in (getattr(model, "dfun_intermediates", None) or ()):
+        ns[str(k)] = eval(str(expr), {"__builtins__": {}}, ns)  # noqa: S307
+    return {
+        str(k): np.asarray(eval(str(expr), {"__builtins__": {}}, ns))  # noqa: S307
+        for k, expr in dict(obs_spec).items()
+    }
+
+
 __all__ = [
     "ensure_custom_expr_model",
     "clear_custom_expr_cache",
     "has_custom_expr_model",
+    "compute_model_observables",
 ]

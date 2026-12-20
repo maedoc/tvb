@@ -97,6 +97,10 @@ FeatureLayout resolve_feature_layout(
     fl.per_win = checked_mul(static_cast<size_t>(max_welch_nsel), ns_eff,
                              "resolve_feature_layout: welch_psd per_win");
   } else if (canon == "spectral_coherence") {
+    if (n_pairs_eff > static_cast<size_t>(std::numeric_limits<int>::max())) {
+      throw std::overflow_error(
+          "resolve_feature_layout: n_pairs_eff exceeds INT_MAX");
+    }
     fl.n_components = max_welch_nsel;
     fl.n_freq = max_welch_nsel;
     fl.n_space_out = static_cast<int>(n_pairs_eff);
@@ -108,6 +112,10 @@ FeatureLayout resolve_feature_layout(
         "resolve_feature_layout: spectral_coherence per_win");
   } else if (canon == "fc_tril" || canon == "fc_fisher_z" ||
              canon == "band_coherence") {
+    if (n_pairs_eff > static_cast<size_t>(std::numeric_limits<int>::max())) {
+      throw std::overflow_error(
+          "resolve_feature_layout: n_pairs_eff exceeds INT_MAX");
+    }
     fl.n_components = 1;
     fl.n_space_out = static_cast<int>(n_pairs_eff);
     fl.is_pair_feature = true;
@@ -2251,12 +2259,13 @@ BatchFeaturePlan prepare_batch_feature_plan(
   plan.n_modes = n_modes;
   plan.n_sp_eff = effective_spatial_count(params, n_space);
   plan.n_pairs_eff = pair_count_tril(plan.n_sp_eff);
-  if (plan.n_pairs_eff > static_cast<size_t>(std::numeric_limits<int>::max())) {
+
+  validate_and_classify_features(params, plan.n_pairs_eff, plan);
+  if ((plan.need_fc || plan.need_coh || plan.need_fcd) &&
+      plan.n_pairs_eff > static_cast<size_t>(std::numeric_limits<int>::max())) {
     throw std::overflow_error(
         "compute_batch_features_nd: n_pairs_eff exceeds INT_MAX");
   }
-
-  validate_and_classify_features(params, plan.n_pairs_eff, plan);
 
   plan.has_windows = !params.windows_ms.empty();
   plan.n_win =
@@ -2436,13 +2445,14 @@ PipelineEntryMeta validate_pipeline_entry(const PipelineBatchEntry &e,
     validate_feature_params(e.params, e.n_space);
     const int n_sp_eff = effective_spatial_count(e.params, e.n_space);
     const size_t n_pairs_eff = pair_count_tril(n_sp_eff);
-    if (n_pairs_eff > static_cast<size_t>(std::numeric_limits<int>::max())) {
-      throw std::overflow_error(
-          "extract_pipeline_batch: n_pairs_eff exceeds INT_MAX");
-    }
+    bool need_pairs = false;
     for (const auto &raw_name : e.feature_names) {
       const std::string name =
           tvb::ir::FeatureRegistry::instance().canonicalize(raw_name);
+      if (is_fc_feature(name) || is_coherence_feature(name) ||
+          name == "fcd_summary") {
+        need_pairs = true;
+      }
       if (!is_known_feature(name)) {
         throw std::invalid_argument(
             "extract_pipeline_batch: unknown feature '" + raw_name + "'");
@@ -2471,6 +2481,11 @@ PipelineEntryMeta validate_pipeline_entry(const PipelineBatchEntry &e,
             "extract_pipeline_batch: sc_tril size does not match "
             "n_space * (n_space - 1) / 2");
       }
+    }
+    if (need_pairs &&
+        n_pairs_eff > static_cast<size_t>(std::numeric_limits<int>::max())) {
+      throw std::overflow_error(
+          "extract_pipeline_batch: n_pairs_eff exceeds INT_MAX");
     }
   }
   return meta;

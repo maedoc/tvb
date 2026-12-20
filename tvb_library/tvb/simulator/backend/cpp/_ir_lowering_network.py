@@ -1362,6 +1362,7 @@ def lower_classic_simulator(
     if getattr(sim, "history", None) is not None and getattr(sim.history, "buffer", None) is not None:
         sn.min_horizon = int(sim.history.buffer.shape[0])
     sn.integrator = _lower_integrator(sim.integrator)
+    sn.accum_mode = _lower_accum_mode(getattr(sim, "accum_mode", "auto"))
     sn.params = _pack_model_params(model, n_nodes, model_info).ravel()
     _lower_classic_derived_and_masks(sn, model, model_info, n_nodes, n_modes, sim, rng_mode)
     sn.voi_specs = _extract_voi_specs(model)
@@ -3755,6 +3756,24 @@ def _lower_mosaic_single_stim(st, sn, model_info, n_nodes: int, dt0: float, nste
     return ir.StimSpec(ir.StimTarget.CouplingSlot, target_indices, spatial, temporal, False)
 
 
+def _lower_accum_mode(accum_mode: Optional[str]):
+    key = "auto" if accum_mode is None else str(accum_mode).strip().lower()
+    mapping = {
+        "auto": ir.AccumMode.Auto,
+        "compensated_f32": ir.AccumMode.CompensatedF32,
+        "compensated": ir.AccumMode.CompensatedF32,
+        "kahan": ir.AccumMode.CompensatedF32,
+        "standard_f32": ir.AccumMode.StandardF32,
+        "standard": ir.AccumMode.StandardF32,
+    }
+    if key not in mapping:
+        raise ValueError(
+            f"Unsupported accum_mode={accum_mode!r}; expected one of "
+            "('auto', 'compensated_f32', 'standard_f32')."
+        )
+    return mapping[key]
+
+
 def _lower_mosaic_subnet(sn, dt0: float, nstep: Optional[int], rng_mode: str) -> ir.SubnetSpec:
     model = sn.model
     model_info = _lookup_model_info(model, allow_custom=True)
@@ -3767,6 +3786,7 @@ def _lower_mosaic_subnet(sn, dt0: float, nstep: Optional[int], rng_mode: str) ->
         sn_spec.neural_ode = model_info.neural_ode_spec
     sn_spec.n_nodes, sn_spec.n_modes, sn_spec.dt = n_nodes, n_modes, float(sn.scheme.dt)
     sn_spec.integrator = _lower_integrator(sn.scheme)
+    sn_spec.accum_mode = _lower_accum_mode(getattr(sn, "accum_mode", "auto"))
     sn_spec.params = _pack_model_params(model, n_nodes, model_info).ravel()
     _lower_mosaic_subnet_derived_and_masks(sn_spec, sn, model, model_info, n_nodes, n_modes, rng_mode)
     sn_spec.voi_specs = _extract_voi_specs(model)
@@ -4150,14 +4170,23 @@ def _build_local_coupling_f32(model, model_info, sv_f64: np.ndarray, local_coupl
     return np.ascontiguousarray(np.stack(chans, axis=0), dtype=np.float32)
 
 
-def eval_model_dfun(model, state_variables, coupling, local_coupling=0.0):
-    """Evaluate a compiled C++ built-in ``dfun`` kernel on a single state array.
+def eval_model_dfun(
+    model,
+    state_variables,
+    coupling,
+    local_coupling=0.0,
+    *,
+    allow_custom: bool = True,
+    t_ms: float = 0.0,
+):
+    """Evaluate a compiled C++ built-in or custom ``ExprVm`` ``dfun`` kernel on a single state array.
 
     Translates the classic ``model.dfun(state_variables, coupling, local_coupling)``
-    signature onto :func:`_cpp.ir.eval_model_dfun` for registered stock models.
+    signature onto :func:`_cpp.ir.eval_model_dfun` for registered stock models and
+    custom ``ExprVm`` models (when ``allow_custom=True``).
     Returns derivatives in ``float64`` with shape ``(n_svar, n_node, n_modes)``.
     """
-    model_info = _lookup_model_info(model, allow_custom=False)
+    model_info = _lookup_model_info(model, allow_custom=allow_custom)
     sv_f64 = np.asarray(state_variables, dtype=np.float64)
     if sv_f64.ndim != 3:
         raise ValueError(f"state_variables must be 3D (n_svar, n_node, n_modes), got {sv_f64.shape}")
@@ -4192,5 +4221,13 @@ def eval_model_dfun(model, state_variables, coupling, local_coupling=0.0):
         )
         return np.asarray(out_f32, dtype=np.float64)
 
-    out_f32 = ir.eval_model_dfun(int(model_info.id), x_f32, c_f32, params_f32, derived=derived_f32, lc=lc_f32)
+    out_f32 = ir.eval_model_dfun(
+        int(model_info.id),
+        x_f32,
+        c_f32,
+        params_f32,
+        derived=derived_f32,
+        lc=lc_f32,
+        t_ms=float(t_ms),
+    )
     return np.asarray(out_f32, dtype=np.float64)

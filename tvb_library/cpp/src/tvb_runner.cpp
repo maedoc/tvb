@@ -1798,7 +1798,8 @@ void IrRunner::apply_constraints(size_t s, float *target) {
     }
   }
 
-void IrRunner::eval_dfun(size_t s, float *dx_out, const float *x_in) const {
+void IrRunner::eval_dfun(size_t s, float *dx_out, const float *x_in,
+                         double t_ms) const {
     const CompiledSubnet &sn = net_->subnets[s];
     if (sn.has_local_coupling) {
       eval_local_coupling_channels(sn, x_in, lc_src_buf_, lc_val_buf_);
@@ -1831,7 +1832,8 @@ void IrRunner::eval_dfun(size_t s, float *dx_out, const float *x_in) const {
     }
     if (sn.expr_program != nullptr) {
       sn.expr_program->eval_simd<1>(dx_out, x_in, sn.n_nodes, sn.n_modes, c_ptr,
-                                    p_ptr, sn.n_parm, lc, n_lc, 1, sn.n_cvar);
+                                    p_ptr, sn.n_parm, lc, n_lc, 1, sn.n_cvar,
+                                    t_ms);
       return;
     }
     const int handled = tvb::eval_dfun_with_isa<1>(
@@ -1958,11 +1960,12 @@ void IrRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_local_st
 
     const bool comp_f32 = sn.effective_compensated_f32;
     float *comp = comp_f32 ? state_comps_[s].data() : nullptr;
+    const double t0_ms = static_cast<double>(subnet_local_step) * sn.dt;
 
     switch (sn.integrator) {
       case IntegratorKind::Euler:
       case IntegratorKind::EulerStochastic: {
-        eval_dfun(s, dx, x);
+        eval_dfun(s, dx, x, t0_ms);
         runner_detail::run_euler_commit(sn, n, node_modes, comp_f32, dt, x,
                                         comp, dx, sd, nz);
         apply_constraints(s, x);
@@ -1970,11 +1973,11 @@ void IrRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_local_st
       }
       case IntegratorKind::Heun:
       case IntegratorKind::HeunStochastic: {
-        eval_dfun(s, dx, x);
+        eval_dfun(s, dx, x, t0_ms);
         runner_detail::run_stage1_predictor(sn, n, node_modes, comp_f32, dt, x,
                                             comp, xi, dx, sd, nz);
         apply_constraints(s, xi);
-        eval_dfun(s, dxi, xi);
+        eval_dfun(s, dxi, xi, t0_ms + sn.dt);
         runner_detail::run_heun_corrector(sn, n, node_modes, comp_f32, dt, x,
                                           comp, dx, dxi, sd, nz);
         apply_constraints(s, x);
@@ -1986,22 +1989,22 @@ void IrRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_local_st
         float *k3 = rk_k3_[s].data();
         float *k4 = rk_k4_[s].data();
 
-        eval_dfun(s, dx, x);
+        eval_dfun(s, dx, x, t0_ms);
         runner_detail::rk4_predict_stage(sn, n, node_modes, comp_f32, dt2, x,
                                          comp, dx, xi);
         apply_constraints(s, xi);
 
-        eval_dfun(s, k2, xi);
+        eval_dfun(s, k2, xi, t0_ms + 0.5 * sn.dt);
         runner_detail::rk4_predict_stage(sn, n, node_modes, comp_f32, dt2, x,
                                          comp, k2, xi);
         apply_constraints(s, xi);
 
-        eval_dfun(s, k3, xi);
+        eval_dfun(s, k3, xi, t0_ms + 0.5 * sn.dt);
         runner_detail::rk4_predict_stage(sn, n, node_modes, comp_f32, dt, x,
                                          comp, k3, xi);
         apply_constraints(s, xi);
 
-        eval_dfun(s, k4, xi);
+        eval_dfun(s, k4, xi, t0_ms + sn.dt);
         runner_detail::rk4_commit_stage(sn, n, node_modes, comp_f32, dt, dx, k2,
                                         k3, k4, sd, x, comp);
         apply_constraints(s, x);
@@ -2009,7 +2012,7 @@ void IrRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_local_st
       }
       case IntegratorKind::Identity:
       case IntegratorKind::IdentityStochastic: {
-        eval_dfun(s, dx, x);
+        eval_dfun(s, dx, x, t0_ms);
         runner_detail::for_int_ranges(
             sn, n, node_modes,
             [&](size_t beg, size_t end) {
@@ -2104,7 +2107,7 @@ void IrRunner::step_per_stage() {
         nz = noise_buf_[s].data();
       }
 
-      eval_dfun(s, dx, x);
+      eval_dfun(s, dx, x, static_cast<double>(t1) * sn.dt);
       const bool comp_f32 = sn.effective_compensated_f32;
       const float *comp = comp_f32 ? state_comps_[s].data() : nullptr;
       runner_detail::run_stage1_predictor(sn, n, node_modes, comp_f32,
@@ -2137,7 +2140,7 @@ void IrRunner::step_per_stage() {
 
       if (sn.integrator == IntegratorKind::Heun ||
           sn.integrator == IntegratorKind::HeunStochastic) {
-        eval_dfun(s, dxi, xi);
+        eval_dfun(s, dxi, xi, (static_cast<double>(t1) + 1.0) * sn.dt);
         runner_detail::run_heun_corrector(sn, n, node_modes, comp_f32,
                                           sn.dt_f32, x, comp, dx, dxi, sd, nz);
         apply_constraints(s, x);

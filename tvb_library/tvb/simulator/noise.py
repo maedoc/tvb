@@ -203,10 +203,16 @@ class Noise(HasTraits):
 
 
 class Additive(Noise):
-    """
-    Additive noise which, assuming the source noise is Gaussian with unit
-    variance, will result in noise with a standard deviation of nsig.
+    r"""
+    Additive Gaussian noise integrated with diffusion coefficient ``nsig``
+    (:math:`D`).
 
+    In :meth:`gfun`, the diffusion coefficient enters as
+    :math:`g(x) = \sqrt{2 D} = \sqrt{2 \cdot \mathrm{nsig}}`.
+    Accordingly, the Wiener increment added per step of size :math:`dt` has
+    standard deviation :math:`\sqrt{2 \cdot \mathrm{nsig} \cdot dt}` (i.e. to
+    obtain increment standard deviation :math:`\sigma \sqrt{dt}`, pass
+    ``nsig = 0.5 * sigma**2``).
     """
 
     nsig = NArray(
@@ -214,10 +220,11 @@ class Additive(Noise):
         required=True,
         default=numpy.array([1.0]),
         domain=Range(lo=0.0, hi=10.0, step=0.1),
-        doc="""The noise dispersion, it is the standard deviation of the
-            distribution from which the Gaussian random variates are drawn. NOTE:
-            Sensible values are typically ~<< 1% of the dynamic range of a Model's
-            state variables."""
+        doc="""Diffusion variance coefficient :math:`D` used by
+            :math:`g(x) = \\sqrt{2 D}`. Note that ``nsig`` is proportional to
+            variance (``0.5 * sigma**2``), NOT standard deviation
+            ``sigma``. NOTE: Sensible values are typically ``<< 1%`` of the
+            squared dynamic range of a Model's state variables."""
     )
 
     def gfun(self, state_variables):

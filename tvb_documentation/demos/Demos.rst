@@ -670,6 +670,102 @@ Next-Generation & Mean-Field Models
       `Reproduce Hofsähs et al. 2026 TMS-Evoked Potentials and GABAergic Deficits in MDD`_
 
 
+.. figure:: figures/reproduce_Dollomaja_2025_virtual_epilepsy_cohort.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Dollomaja et al. 2025 Virtual Epilepsy Patient Cohort`_
+
+      `Reproduce Dollomaja et al. 2025 Virtual Epilepsy Patient Cohort`_
+
+
+.. figure:: figures/reproduce_Patow_2023_alzheimers_abeta_tau.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Patow et al. 2023 Amyloid-beta and Tau in Alzheimer's Disease`_
+
+      `Reproduce Patow et al. 2023 Amyloid-beta and Tau in Alzheimer's Disease`_
+
+
+.. figure:: figures/reproduce_Alexandersen_2023_alzheimers_oscillatory_slowing.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Alexandersen et al. 2023 Oscillatory Slowing and Hyperactivity in Alzheimer's Disease`_
+
+      `Reproduce Alexandersen et al. 2023 Oscillatory Slowing and Hyperactivity in Alzheimer's Disease`_
+
+
+.. figure:: figures/reproduce_Gaglioti_2024_spontaneous_evoked_complexity.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Gaglioti et al. 2024 Spontaneous LZc vs. Evoked PCIst Complexity`_
+
+      `Reproduce Gaglioti et al. 2024 Spontaneous LZc vs. Evoked PCIst Complexity`_
+
+
+.. figure:: figures/reproduce_Martin_2025_serotonergic_adex_psychedelic_complexity.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Martin, Cofré and Destexhe 2025 5-HT2A Receptors and Psychedelic Brain Complexity`_
+
+      `Reproduce Martin, Cofré and Destexhe 2025 5-HT2A Receptors and Psychedelic Brain Complexity`_
+
+
+.. figure:: figures/reproduce_Herzog_2023_psychedelic_dmf_entropy.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Herzog et al. 2023 Whole-Brain Entropy Increase under 5-HT2A Agonism`_
+
+      `Reproduce Herzog et al. 2023 Whole-Brain Entropy Increase under 5-HT2A Agonism`_
+
+
+.. figure:: figures/reproduce_Lehue_2025_nrem_noradrenaline_acetylcholine.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Lehue et al. 2025 Noradrenaline and Acetylcholine in NREM Functional Connectivity`_
+
+      `Reproduce Lehue et al. 2025 Noradrenaline and Acetylcholine in NREM Functional Connectivity`_
+
+
+.. figure:: figures/reproduce_Schirner_2023_connectome_decision_making.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Schirner, Deco and Ritter 2023 Network Structure and Decision-Making`_
+
+      `Reproduce Schirner, Deco and Ritter 2023 Network Structure and Decision-Making`_
+
+
+.. figure:: figures/reproduce_Pang_2023_geometric_brain_eigenmodes.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Pang et al. 2023 Geometric Constraints on Human Brain Function`_
+
+      `Reproduce Pang et al. 2023 Geometric Constraints on Human Brain Function`_
+
+
+.. figure:: figures/reproduce_Vohryzek_2025_long_range_connections_beyond_geometry.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Vohryzek et al. 2025 Rare Long-Range Connections Beyond Cortical Geometry`_
+
+      `Reproduce Vohryzek et al. 2025 Rare Long-Range Connections Beyond Cortical Geometry`_
+
+
+.. figure:: figures/reproduce_Goldman_2023_adex_sleep_wake_responsiveness.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Goldman et al. 2023 AdEx Sleep/Wake Dynamics and Perturbational Complexity`_
+
+      `Reproduce Goldman et al. 2023 AdEx Sleep/Wake Dynamics and Perturbational Complexity`_
+
+
+.. figure:: figures/reproduce_Aquilue_2024_high_density_adex_regime_maps.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Aquilué-Llorens, Goldman and Destexhe 2024 High-Density AdEx State Maps`_
+
+      `Reproduce Aquilué-Llorens, Goldman and Destexhe 2024 High-Density AdEx State Maps`_
+
+
 Parameter Fitting and Autodiff
 ------------------------------
 
@@ -785,6 +881,14 @@ Parameter Fitting and Autodiff
       `Reproduce Kashyap et al. 2025 fMRI System Identification and Rest-Task Separation`_
 
 
+.. figure:: figures/reproduce_Delabays_2025_hypergraph_reconstruction_dynamics.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Delabays et al. 2025 Hypergraph Reconstruction from Dynamics (THIS)`_
+
+      `Reproduce Delabays et al. 2025 Hypergraph Reconstruction from Dynamics (THIS)`_
+
+
 Simulation-Based Inference
 --------------------------
 
@@ -810,6 +914,22 @@ Simulation-Based Inference
       :target: `SBI Mosaic Whole-Brain BOLD`_
 
       `SBI Mosaic Whole-Brain BOLD`_
+
+
+.. figure:: figures/reproduce_Ziaeemehr_2025_virtual_brain_inference_vbi.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Ziaeemehr et al. 2025 Virtual Brain Inference (VBI)`_
+
+      `Reproduce Ziaeemehr et al. 2025 Virtual Brain Inference (VBI)`_
+
+
+.. figure:: figures/reproduce_Hashemi_2024_sbi_virtual_brain_disorders.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Hashemi et al. 2024 Simulation-Based Inference on Virtual Brain Models of Disorders`_
+
+      `Reproduce Hashemi et al. 2024 Simulation-Based Inference on Virtual Brain Models of Disorders`_
 
 
 Phase-Plane and Bifurcation Analysis

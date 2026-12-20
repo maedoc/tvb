@@ -126,12 +126,10 @@ class ShootingProblem(ReprHTMLMixin):
                     f"ShootingProblem cannot split stateful hemodynamic monitor {mi_chk} ({ms_chk.kind}) "
                     "across independent shooting windows without full hemodynamic state shooting."
                 )
+        self._has_stimuli = False
         for sn_chk in probe.net_spec.subnets:
             if len(sn_chk.stimuli) > 0:
-                raise ValueError(
-                    f"ShootingProblem does not support time-dependent stimuli on subnet {sn_chk.name!r} "
-                    "because window runs reset stimulus time to t=0."
-                )
+                self._has_stimuli = True
             if (
                 W > 1
                 and sn_chk.noise.kind != _ir.NoiseKind.Disabled
@@ -353,7 +351,23 @@ class ShootingProblem(ReprHTMLMixin):
         collect_final_states: bool = True,
     ) -> AdjointConfig:
         derived_spec = unpacked.get("derived_recompute", self.layout.derived_recompute)
-        init_hists = self.base_problem._initial_histories if win_idx == 0 else []
+        init_hists = list(self.base_problem._initial_histories) if win_idx == 0 else []
+        if self._has_stimuli and win_idx > 0:
+            stim_step_off = int(win_idx) * int(self.steps_per_window)
+            for s_idx, _ in enumerate(self.compiled_net.subnets):
+                x_s = np.ascontiguousarray(x0_w[s_idx], dtype=np.float32)
+                init_hists.append(
+                    _ir.InitialHistoryOverride(
+                        subnet_idx=s_idx,
+                        history=x_s[None, ...].ravel(),
+                        t_hist=1,
+                        hist_is_cvars_only=False,
+                        classic_circular=False,
+                        hist_n_nodes=-1,
+                        abs_step=stim_step_off,
+                        stim_step_init=stim_step_off,
+                    )
+                )
         return _ir.AdjointConfig(
             n_steps=self.steps_per_window,
             segment_length=self.base_problem.segment_length,

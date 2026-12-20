@@ -2768,6 +2768,38 @@ class CppBackend:
         # reference path (used by the parity tests).
         self.enable_kernel_monitors = True
 
+    @staticmethod
+    def info() -> dict:
+        """Return runtime CPU ISA and GPU (Vulkan/Metal/WebGPU) sweep device metadata."""
+        from . import (
+            active_isa,
+            available_sweep_devices,
+            has_hardware_gpu_device,
+            has_metal_device,
+            has_vulkan_device,
+            has_webgpu_device,
+        )
+
+        devices = []
+        for dev in available_sweep_devices():
+            devices.append({
+                "id": str(getattr(dev, "id", "")),
+                "name": str(getattr(dev, "name", "")),
+                "kind": str(getattr(dev, "kind", "")),
+                "is_hardware_gpu": bool(getattr(dev, "is_hardware_gpu", False)),
+                "is_software_rasterizer": bool(getattr(dev, "is_software_rasterizer", False)),
+                "device_local_bytes": int(getattr(dev, "device_local_bytes", 0)),
+                "supports_fp64": bool(getattr(dev, "supports_fp64", False)),
+            })
+        return {
+            "active_isa": str(active_isa()),
+            "has_vulkan": bool(has_vulkan_device()),
+            "has_metal": bool(has_metal_device()),
+            "has_webgpu": bool(has_webgpu_device()),
+            "has_hardware_gpu": bool(has_hardware_gpu_device()),
+            "devices": devices,
+        }
+
     # ---- cache / misc helpers ----
 
     @classmethod
@@ -3081,8 +3113,10 @@ class CppBackend:
     def _build_v2_base_subnet_monitors(
         cls, subnets: list, monitor: str, monitor_period: int, eff_bold_period: float,
         dt0: float, cs: int, want_traces: bool, str_feats: list,
+        *, chunk_size_explicit: bool = False,
     ) -> dict:
-        ta_period = float(dt0) * cs
+        eff_ta_steps = int(cs) if chunk_size_explicit else max(1, int(monitor_period))
+        ta_period = float(dt0) * eff_ta_steps
         ir_subnet_monitors = {}
         for sn in subnets:
             mons = cls._make_v2_subnet_monitor_list(
@@ -3106,12 +3140,14 @@ class CppBackend:
     def _build_v2_sweep_monitors(
         cls, subnets: list, monitor: str, monitor_period: int, eff_bold_period: float,
         dt0: float, cs: int, want_traces: bool, str_feats: list, bold_period: Optional[float], bw: Optional[dict],
+        *, chunk_size_explicit: bool = False,
     ):
         from tvb.simulator.monitors import Bold
 
         ir_monitors = []
         ir_subnet_monitors = cls._build_v2_base_subnet_monitors(
-            subnets, monitor, monitor_period, eff_bold_period, dt0, cs, want_traces, str_feats
+            subnets, monitor, monitor_period, eff_bold_period, dt0, cs, want_traces, str_feats,
+            chunk_size_explicit=chunk_size_explicit,
         )
         if bold_period is not None and monitor not in ("bold", "none", "features"):
             for sn in subnets:
@@ -3207,7 +3243,8 @@ class CppBackend:
 
     @staticmethod
     def _resolve_sweep_v2_sampling_dt(
-        monitor: str, dt0: float, cs: int, monitor_period: int, eff_bold_period: float
+        monitor: str, dt0: float, cs: int, monitor_period: int, eff_bold_period: float,
+        *, chunk_size_explicit: bool = False,
     ) -> float:
         if monitor == "bold":
             return eff_bold_period
@@ -3215,7 +3252,8 @@ class CppBackend:
             return dt0 * int(monitor_period)
         if monitor == "raw":
             return dt0
-        return dt0 * cs
+        eff_steps = int(cs) if chunk_size_explicit else max(1, int(monitor_period))
+        return dt0 * eff_steps
 
     @staticmethod
     def _resolve_sweep_v2_threads(n_workers: Optional[int]) -> int:
@@ -3263,16 +3301,20 @@ class CppBackend:
 
         dt0 = _validate_multi_dt(network_set)
         subnets = list(network_set.subnets)
-        cs = int(chunk_size) if chunk_size is not None else 1
+        cs_explicit = chunk_size is not None
+        cs = int(chunk_size) if cs_explicit else 1
         eff_bold_period = float(bold_period) if bold_period is not None else 2000.0
         want_traces = bool(retain_traces) and monitor not in ("none", "features")
         str_feats, call_feats = self._split_sweep_features(features, want_traces)
         pass_monitors, pass_subnet_monitors, primary_mon_indices = self._build_v2_sweep_monitors(
-            subnets, monitor, monitor_period, eff_bold_period, dt0, cs, want_traces, str_feats, bold_period, bw
+            subnets, monitor, monitor_period, eff_bold_period, dt0, cs, want_traces, str_feats, bold_period, bw,
+            chunk_size_explicit=cs_explicit,
         )
         eff_seed, eff_row_seeds, eff_rng_mode = self._resolve_v2_sweep_seeds(subnets, seed, noise_seeds, rng_mode)
         eff_threads = self._resolve_sweep_v2_threads(n_workers)
-        dt_samp = self._resolve_sweep_v2_sampling_dt(monitor, dt0, cs, monitor_period, eff_bold_period)
+        dt_samp = self._resolve_sweep_v2_sampling_dt(
+            monitor, dt0, cs, monitor_period, eff_bold_period, chunk_size_explicit=cs_explicit
+        )
         want_ctavg = bool(want_traces) and monitor in ("tavg", "raw", "subsample")
         if want_ctavg or not (str_feats and primary_mon_indices):
             fmis = None

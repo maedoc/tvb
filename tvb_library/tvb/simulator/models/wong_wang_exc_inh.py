@@ -61,12 +61,18 @@ def get_numba_dfun_wong_wang_exc_inh():
 
         x = wp[0] * jnSe - ji[0] * S[1] + we[0] * io[0] + cc + ie[0]
         x = ae[0] * x - be[0]
-        h = x / (1 - numpy.exp(-de[0] * x))
+        if abs(de[0] * x) < 1e-5:
+            h = 1.0 / de[0] + 0.5 * x
+        else:
+            h = x / (1 - numpy.exp(-de[0] * x))
         dx[0] = -(S[0] / te[0]) + (1.0 - S[0]) * h * ge[0]
 
         x = jnSe - S[1] + wi[0] * io[0] + l[0] * cc
         x = ai[0] * x - bi[0]
-        h = x / (1 - numpy.exp(-di[0] * x))
+        if abs(di[0] * x) < 1e-5:
+            h = 1.0 / di[0] + 0.5 * x
+        else:
+            h = x / (1 - numpy.exp(-di[0] * x))
         dx[1] = -(S[1] / ti[0]) + h * gi[0]
 
     return _numba_dfun
@@ -322,9 +328,9 @@ class ReducedWongWangExcInh(Model):
             ("cc", "G * J_N * Coupling_Term"),
             ("jnSe", "J_N * S_e"),
             ("x_e", "a_e * (w_p * jnSe - J_i * S_i + W_e * I_o + cc + I_ext) - b_e"),
-            ("H_e", "x_e / (1.0 - math.exp(-d_e * x_e))"),
+            ("H_e", "(1.0 / d_e + 0.5 * x_e) if abs(d_e * x_e) < 1e-5 else (x_e / (1.0 - math.exp(-d_e * x_e)))"),
             ("x_i", "a_i * (jnSe - S_i + W_i * I_o + lamda * cc) - b_i"),
-            ("H_i", "x_i / (1.0 - math.exp(-d_i * x_i))"),
+            ("H_i", "(1.0 / d_i + 0.5 * x_i) if abs(d_i * x_i) < 1e-5 else (x_i / (1.0 - math.exp(-d_i * x_i)))"),
         ],
     )
 
@@ -388,14 +394,24 @@ class ReducedWongWangExcInh(Model):
         )
 
         x_e = self.a_e * x_e - self.b_e
-        H_e = x_e / (1 - numpy.exp(-self.d_e * x_e))
+        du_e = self.d_e * x_e
+        H_e = numpy.where(
+            numpy.abs(du_e) < 1e-5,
+            1.0 / self.d_e + 0.5 * x_e,
+            x_e / (1.0 - numpy.exp(-numpy.where(numpy.abs(du_e) < 1e-5, 1.0, du_e))),
+        )
 
         dS_e = -(S[0] / self.tau_e) + (1 - S[0]) * H_e * self.gamma_e
 
         x_i = J_N_S_e - S[1] + self.W_i * self.I_o + self.lamda * coupling
 
         x_i = self.a_i * x_i - self.b_i
-        H_i = x_i / (1 - numpy.exp(-self.d_i * x_i))
+        du_i = self.d_i * x_i
+        H_i = numpy.where(
+            numpy.abs(du_i) < 1e-5,
+            1.0 / self.d_i + 0.5 * x_i,
+            x_i / (1.0 - numpy.exp(-numpy.where(numpy.abs(du_i) < 1e-5, 1.0, du_i))),
+        )
 
         dS_i = -(S[1] / self.tau_i) + H_i * self.gamma_i
 
@@ -488,12 +504,18 @@ def get_numba_dfun_deco_bei():
 
         x = wp[0] * jnSe - ji[0] * S[1] + we[0] * io[0] + cc + ie[0]
         x = (ae[0] * x - be[0]) * mi[0]
-        h = x / (1 - numpy.exp(-de[0] * x))
+        if abs(de[0] * x) < 1e-5:
+            h = 1.0 / de[0] + 0.5 * x
+        else:
+            h = x / (1 - numpy.exp(-de[0] * x))
         dx[0] = -(S[0] / te[0]) + (1.0 - S[0]) * h * ge[0]
 
         x = jnSe - S[1] + wi[0] * io[0] + l[0] * cc
         x = (ai[0] * x - bi[0]) * mi[0]
-        h = x / (1 - numpy.exp(-di[0] * x))
+        if abs(di[0] * x) < 1e-5:
+            h = 1.0 / di[0] + 0.5 * x
+        else:
+            h = x / (1 - numpy.exp(-di[0] * x))
         dx[1] = -(S[1] / ti[0]) + h * gi[0]
 
     return _numba_dfun_bei
@@ -549,9 +571,9 @@ class DecoBalancedExcInh(ReducedWongWangExcInh):
             ("cc", "G * J_N * Coupling_Term"),
             ("jnSe", "J_N * S_e"),
             ("x_e", "M_i * (a_e * (w_p * jnSe - J_i * S_i + W_e * I_o + cc + I_ext) - b_e)"),
-            ("H_e", "x_e / (1.0 - math.exp(-d_e * x_e))"),
+            ("H_e", "(1.0 / d_e + 0.5 * x_e) if abs(d_e * x_e) < 1e-5 else (x_e / (1.0 - math.exp(-d_e * x_e)))"),
             ("x_i", "M_i * (a_i * (jnSe - S_i + W_i * I_o + lamda * cc) - b_i)"),
-            ("H_i", "x_i / (1.0 - math.exp(-d_i * x_i))"),
+            ("H_i", "(1.0 / d_i + 0.5 * x_i) if abs(d_i * x_i) < 1e-5 else (x_i / (1.0 - math.exp(-d_i * x_i)))"),
         ],
     )
 
@@ -590,14 +612,24 @@ class DecoBalancedExcInh(ReducedWongWangExcInh):
         I_e = self.W_e * self.I_o + self.w_p * J_N_S_e + coupling - inh + self.I_ext
 
         x_e = (self.a_e * I_e - self.b_e) * self.M_i
-        H_e = x_e / (1 - numpy.exp(-self.d_e * x_e))
+        du_e = self.d_e * x_e
+        H_e = numpy.where(
+            numpy.abs(du_e) < 1e-5,
+            1.0 / self.d_e + 0.5 * x_e,
+            x_e / (1.0 - numpy.exp(-numpy.where(numpy.abs(du_e) < 1e-5, 1.0, du_e))),
+        )
 
         dS_e = -(S_e / self.tau_e) + (1.0 - S_e) * H_e * self.gamma_e
 
         I_i = self.W_i * self.I_o + J_N_S_e - S_i + self.lamda * coupling
 
         x_i = (self.a_i * I_i - self.b_i) * self.M_i
-        H_i = x_i / (1 - numpy.exp(-self.d_i * x_i))
+        du_i = self.d_i * x_i
+        H_i = numpy.where(
+            numpy.abs(du_i) < 1e-5,
+            1.0 / self.d_i + 0.5 * x_i,
+            x_i / (1.0 - numpy.exp(-numpy.where(numpy.abs(du_i) < 1e-5, 1.0, du_i))),
+        )
 
         dS_i = -(S_i / self.tau_i) + H_i * self.gamma_i
 

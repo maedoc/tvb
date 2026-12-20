@@ -905,6 +905,15 @@ static void allocate_sweep_result_buffers(
     const int fmi = pre.feature_monitor_indices[slot];
     const CompiledMonitor &fm = plan.monitors[static_cast<size_t>(fmi)];
     const int n_sp_eff = pre.feat_mon_n_space_eff[slot];
+    bool need_pairs = false;
+    for (const std::string &fn : pre.unique_feature_names) {
+      if (fn == "fc_tril" || fn == "fc_fisher_z" || fn == "fc_eigenspectrum" ||
+          fn == "fc_summary" || fn == "fc_sc_corr" || fn == "fcd_summary" ||
+          fn == "spectral_coherence" || fn == "band_coherence") {
+        need_pairs = true;
+        break;
+      }
+    }
     const size_t n_pairs_sz =
         (n_sp_eff >= 2)
             ? (detail::checked_mul(static_cast<size_t>(n_sp_eff),
@@ -912,7 +921,8 @@ static void allocate_sweep_result_buffers(
                                    "SweepRunner: n_pairs_eff") /
                2u)
             : 0u;
-    if (n_pairs_sz > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    if (need_pairs &&
+        n_pairs_sz > static_cast<size_t>(std::numeric_limits<int>::max())) {
       throw std::overflow_error("SweepRunner: n_pairs_eff exceeds INT_MAX");
     }
     const size_t n_series_eff = detail::checked_mul(

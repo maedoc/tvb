@@ -200,8 +200,8 @@ class LarterBreakspear(Model):
             \dot{W}_k & = \phi \, \dfrac{m_K - W}{\tau_{K}} \\
                            & \nonumber\\
             \dot{Z}_k &= b (a_{ni}\, I + a_{ei}\,V\,Q_V) \\
-            Q_{V}   &= Q_{V_{max}} \, (1 + \tanh\left(\dfrac{V_{k} - VT}{\delta_{V}}\right)) \\
-            Q_{Z}   &= Q_{Z_{max}} \, (1 + \tanh\left(\dfrac{Z_{k} - ZT}{\delta_{Z}}\right))
+            Q_{V}   &= \frac{1}{2} Q_{V_{max}} \, (1 + \tanh\left(\dfrac{V_{k} - VT}{\delta_{V}}\right)) \\
+            Q_{Z}   &= \frac{1}{2} Q_{Z_{max}} \, (1 + \tanh\left(\dfrac{Z_{k} - ZT}{\delta_{Z}}\right))
 
     See Equations (7), (3), (6) and (2) respectively in [Breaksetal_2003_a]_.
     Pag: 705-706
@@ -525,8 +525,8 @@ class LarterBreakspear(Model):
             \dot{W}_k & = \phi \, \dfrac{m_K - W}{\tau_{K}} \\
                            & \nonumber\\
             \dot{Z}_k &= b (a_{ni}\, I + a_{ei}\,V\,Q_V) \\
-            Q_{V}   &= Q_{V_{max}} \, (1 + \tanh\left(\dfrac{V_{k} - VT}{\delta_{V}}\right)) \\
-            Q_{Z}   &= Q_{Z_{max}} \, (1 + \tanh\left(\dfrac{Z_{k} - ZT}{\delta_{Z}}\right))
+            Q_{V}   &= \frac{1}{2} Q_{V_{max}} \, (1 + \tanh\left(\dfrac{V_{k} - VT}{\delta_{V}}\right)) \\
+            Q_{Z}   &= \frac{1}{2} Q_{Z_{max}} \, (1 + \tanh\left(\dfrac{Z_{k} - ZT}{\delta_{Z}}\right))
 
         """
         V, W, Z = state_variables

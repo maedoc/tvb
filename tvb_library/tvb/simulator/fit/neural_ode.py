@@ -125,7 +125,13 @@ def _extract_options(
 
 
 def estimate_time_derivatives(
-    states: np.ndarray, dt: float, *, order: int = 4
+    states: np.ndarray,
+    dt: float,
+    *,
+    order: int = 4,
+    method: str = "fd",
+    detrend: bool = False,
+    cutoff_freq: Optional[float] = None,
 ) -> np.ndarray:
     """Estimate ``dx/dt`` along ``axis=0`` from uniformly sampled time series.
 
@@ -134,9 +140,18 @@ def estimate_time_derivatives(
     states : ndarray, shape ``(T, ...)``
         State time series sampled at uniform step ``dt``.
     dt : float
-        Sampling interval (in ms).
+        Sampling interval (in ms, or any consistent time unit).
     order : {2, 4}, optional
         Interior central finite-difference accuracy order (default ``4``).
+    method : {"fd", "spectral"}, optional
+        ``"fd"`` (default finite differences) or ``"spectral"`` (FFT derivative).
+    detrend : bool, default=False
+        When ``method="spectral"``, subtract the linear endpoint ramp with slope
+        ``(states[-1] - states[0]) / (T - 1)`` before FFT and add ``slope / dt`` back.
+    cutoff_freq : float, optional
+        When ``method="spectral"`` and ``cutoff_freq > 0``, zero FFT frequency bins
+        above ``cutoff_freq`` (in ``1 / unit(dt)``, e.g., cycles/ms or Hz when ``dt`` is
+        in seconds) to suppress high-frequency noise amplification.
     """
     x = np.asarray(states, dtype=np.float64)
     if x.ndim < 1 or x.shape[0] < 2:
@@ -145,6 +160,21 @@ def estimate_time_derivatives(
     if not (np.isfinite(h) and h > 0.0):
         raise ValueError(f"dt must be finite and > 0, got {dt!r}")
     n_time = x.shape[0]
+    m_key = str(method).strip().lower()
+    if m_key == "spectral":
+        freqs = np.fft.rfftfreq(n_time, d=h)
+        omega = (2.0j * np.pi * freqs).copy()
+        if cutoff_freq is not None and float(cutoff_freq) > 0.0:
+            omega[freqs > float(cutoff_freq)] = 0.0
+        omega = omega.reshape((freqs.size,) + (1,) * (x.ndim - 1))
+        if detrend:
+            t_axis = np.arange(n_time, dtype=np.float64).reshape((n_time,) + (1,) * (x.ndim - 1))
+            slope = (x[-1:] - x[:1]) / float(n_time - 1)
+            x_in = x - (x[:1] + t_axis * slope)
+            return np.fft.irfft(omega * np.fft.rfft(x_in, axis=0), n=n_time, axis=0) + slope / h
+        return np.fft.irfft(omega * np.fft.rfft(x, axis=0), n=n_time, axis=0)
+    if m_key != "fd":
+        raise ValueError(f"method must be 'fd' or 'spectral', got {method!r}")
     if order not in (2, 4):
         raise ValueError(f"order must be 2 or 4, got {order!r}")
     if order == 2 or n_time < 5:
