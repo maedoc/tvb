@@ -207,11 +207,10 @@ def _fc_pearson(fc_sim: np.ndarray, fc_emp: np.ndarray) -> float:
 
 
 def run_vulkan_2d_grid_sweep(data: dict, targets: dict) -> dict:
-    """Stochastic 2D grid sweep over ``(G, a_0)`` vs HC target FC & phFCD KS.
+    """Stochastic 2D grid sweep over ``(G, a_0)`` vs HC target FC & phFCD KS on Vulkan.
 
-    Uses ``HeunStochastic(dt=1.0)`` on ``cpu-openmp`` (5–6 s) because ``HeunStochastic``
-    on ``vulkan:0`` stalled on ``SupHopf`` in this driver/backend build; ``HeunDeterministic``
-    on ``vulkan:0`` succeeds cleanly.
+    Uses ``HeunStochastic(dt=1.0)`` on ``vulkan:0`` (auto-promoting ``rng_mode`` to
+    counter-based ``philox`` for massively parallel GPU execution).
     """
     n_reg = data["n_regions"]
     sc = connectivity.Connectivity(
@@ -242,8 +241,9 @@ def run_vulkan_2d_grid_sweep(data: dict, targets: dict) -> dict:
     res = backend.sweep(
         sim,
         simulation_length=sim_len_ms,
-        device="cpu-openmp",
+        device="vulkan:0",
         grid=True,
+        warmup=True,
         initial_states=[ic],
         params={"coupling.a": g_grid, "model.a": a0_grid},
     )
@@ -371,7 +371,7 @@ def _plot_ks_landscape(ax, sweep_res: dict) -> None:
         sweep_res["a0_grid"][best_idx[1]], sweep_res["g_grid"][best_idx[0]],
         s=120, marker="*", color="#facc15", edgecolor="black", lw=0.7, label="Best (G, $a_0$)",
     )
-    badge = f"{sweep_res['device_used']} (stoch.): {sweep_res['cpu_s']:.2f}s ({sweep_res['n_runs']}×120s)"
+    badge = f"{sweep_res['device_used']} (stoch. Philox): {sweep_res['gpu_s']:.2f}s ({sweep_res['n_runs']}×120s)"
     # Place badge outside the heatmap above the right edge so it never overlaps the optimum star
     ax.text(
         1.0, 1.02, badge, transform=ax.transAxes, ha="right", va="bottom", fontsize=7.0,

@@ -585,7 +585,7 @@ GpuPreparedBatchPlan prepare_gpu_batch_plan(
     const CompiledNetwork &net, const MonitorPlan &plan, const SweepConfig &cfg,
     const sweep_detail::SweepPrecomputed &pre, ArenaPlan &ap,
     const std::vector<size_t> &batch_rows, uint32_t b_stride,
-    uint32_t max_wg_x);
+    uint32_t max_wg_x, bool force_ds64 = false);
 
 // ---------------------------------------------------------------------------
 // Output Scatter (GPU Arenas -> SweepResult)
@@ -639,7 +639,8 @@ inline void execute_gpu_groups_with_runner(
     const std::vector<size_t> &groups_to_run,
     std::vector<uint8_t> &completed_groups, SweepResult &result,
     const std::function<void()> &check_interrupt_cb, FnRunBatch &&run_batch,
-    uint32_t override_b_cap = 0u, const ArenaPlan *prebuilt_ap = nullptr) {
+    uint32_t override_b_cap = 0u, const ArenaPlan *prebuilt_ap = nullptr,
+    bool force_ds64 = false) {
   if (groups_to_run.empty()) return;
 
   struct GroupSlice {
@@ -739,7 +740,8 @@ inline void execute_gpu_groups_with_runner(
 
     ArenaPlan batch_ap = *base_ap_ptr;
     GpuPreparedBatchPlan batch_plan = prepare_gpu_batch_plan(
-        net, plan, cfg, pre, batch_ap, batch_rows, /*b_stride=*/0u, max_wg_x);
+        net, plan, cfg, pre, batch_ap, batch_rows, /*b_stride=*/0u, max_wg_x,
+        force_ds64);
     check_plan_storage_fits(batch_plan);
 
     out_buf.assign(batch_plan.out_total_words, 0u);

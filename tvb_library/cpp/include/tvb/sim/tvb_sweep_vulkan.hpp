@@ -7,16 +7,26 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "tvb_compiled_network.hpp"
 #include "../gpu/gpu_context.hpp"
@@ -28,6 +38,180 @@
 #include "../gpu/tvb_vk_api.hpp"
 
 namespace tvb::ir {
+
+inline std::string find_naga_executable() {
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+  return {};
+#else
+  auto is_exec_file = [](const std::string &p) -> bool {
+    struct stat st{};
+    return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+           (::access(p.c_str(), X_OK) == 0);
+  };
+  if (const char *env_dir = std::getenv("TVB_WGSL_TOOLS_BIN")) {
+    std::string cand = std::string(env_dir) + "/naga";
+    if (is_exec_file(cand)) return cand;
+  }
+  if (const char *path_env = std::getenv("PATH")) {
+    std::stringstream ss(path_env);
+    std::string dir;
+    while (std::getline(ss, dir, ':')) {
+      std::string cand = dir + "/naga";
+      if (is_exec_file(cand)) return cand;
+    }
+  }
+  if (const char *home = std::getenv("HOME")) {
+    std::string cand =
+        std::string(home) + "/.local/share/mamba/envs/toolchain/bin/naga";
+    if (is_exec_file(cand)) return cand;
+  }
+  return {};
+#endif
+}
+
+inline std::vector<uint32_t> strip_workgroup_array_stride_spv(
+    std::vector<uint32_t> words) {
+  constexpr uint32_t kSpvMagic = 0x07230203u;
+  constexpr uint32_t kOpTypeArray = 28u;
+  constexpr uint32_t kOpTypeStruct = 30u;
+  constexpr uint32_t kOpTypePointer = 32u;
+  constexpr uint32_t kOpDecorate = 71u;
+  constexpr uint32_t kDecArrayStride = 6u;
+  constexpr uint32_t kScUniform = 2u;
+  constexpr uint32_t kScWorkgroup = 4u;
+  constexpr uint32_t kScPushConstant = 9u;
+  constexpr uint32_t kScStorageBuffer = 12u;
+  constexpr uint32_t kScPhysStorageBuffer = 5349u;
+  if (words.size() < 5u || words[0] != kSpvMagic) return words;
+  std::unordered_set<uint32_t> wg_roots;
+  std::unordered_set<uint32_t> exp_roots;
+  std::unordered_map<uint32_t, std::vector<uint32_t>> children;
+  for (size_t idx = 5u; idx < words.size();) {
+    const uint32_t wc = words[idx] >> 16u;
+    const uint32_t op = words[idx] & 0xFFFFu;
+    if (wc == 0u || idx + wc > words.size()) return words;
+    if (op == kOpTypePointer && wc >= 4u) {
+      const uint32_t sc = words[idx + 2u];
+      const uint32_t pt = words[idx + 3u];
+      if (sc == kScWorkgroup) {
+        wg_roots.insert(pt);
+      } else if (sc == kScUniform || sc == kScPushConstant ||
+                 sc == kScStorageBuffer || sc == kScPhysStorageBuffer) {
+        exp_roots.insert(pt);
+      }
+    } else if (op == kOpTypeArray && wc >= 3u) {
+      children[words[idx + 1u]] = {words[idx + 2u]};
+    } else if (op == kOpTypeStruct && wc >= 2u) {
+      children[words[idx + 1u]].assign(words.begin() + static_cast<long>(idx + 2u),
+                                       words.begin() + static_cast<long>(idx + wc));
+    }
+    idx += wc;
+  }
+  if (wg_roots.empty()) return words;
+  auto collect = [&](const std::unordered_set<uint32_t> &roots) {
+    std::unordered_set<uint32_t> seen = roots;
+    std::vector<uint32_t> stack(roots.begin(), roots.end());
+    while (!stack.empty()) {
+      const uint32_t tid = stack.back();
+      stack.pop_back();
+      auto it = children.find(tid);
+      if (it == children.end()) continue;
+      for (uint32_t ch : it->second) {
+        if (seen.insert(ch).second) stack.push_back(ch);
+      }
+    }
+    return seen;
+  };
+  const auto wg_all = collect(wg_roots);
+  const auto exp_all = collect(exp_roots);
+  std::vector<uint32_t> out;
+  out.reserve(words.size());
+  for (size_t i = 0u; i < 5u; ++i) out.push_back(words[i]);
+  for (size_t idx = 5u; idx < words.size();) {
+    const uint32_t wc = words[idx] >> 16u;
+    const uint32_t op = words[idx] & 0xFFFFu;
+    bool skip = false;
+    if (op == kOpDecorate && wc >= 3u && words[idx + 2u] == kDecArrayStride) {
+      const uint32_t target = words[idx + 1u];
+      if (wg_all.count(target) > 0u && exp_all.count(target) == 0u) {
+        skip = true;
+      }
+    }
+    if (!skip) {
+      out.insert(out.end(), words.begin() + static_cast<long>(idx),
+                 words.begin() + static_cast<long>(idx + wc));
+    }
+    idx += wc;
+  }
+  return out;
+}
+
+inline std::vector<uint32_t> compile_wgsl_to_spv_via_naga(
+    const std::string &wgsl_src, uint64_t tag_hash) {
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+  (void)wgsl_src;
+  (void)tag_hash;
+  throw std::runtime_error("runtime naga WGSL compilation unavailable on this platform");
+#else
+  const std::string naga = find_naga_executable();
+  if (naga.empty()) {
+    throw std::runtime_error(
+        "Vulkan runtime ExprVm requires 'naga' CLI in PATH or TVB_WGSL_TOOLS_BIN");
+  }
+  static std::atomic<uint64_t> seq{0u};
+  const uint64_t uniq = seq.fetch_add(1u, std::memory_order_relaxed);
+  const std::string base = "/tmp/tvb_vk_expr_" + std::to_string(::getpid()) +
+                           "_" + std::to_string(tag_hash) + "_" +
+                           std::to_string(uniq);
+  const std::string wgsl_path = base + ".wgsl";
+  const std::string spv_path = base + ".spv";
+  auto cleanup = [&]() {
+    ::unlink(wgsl_path.c_str());
+    ::unlink(spv_path.c_str());
+  };
+  {
+    std::ofstream ofs(wgsl_path, std::ios::binary);
+    if (!ofs) throw std::runtime_error("failed to write temp WGSL file");
+    ofs.write(wgsl_src.data(), static_cast<std::streamsize>(wgsl_src.size()));
+    if (!ofs) {
+      cleanup();
+      throw std::runtime_error("failed to flush temp WGSL file");
+    }
+  }
+  const pid_t pid = ::fork();
+  if (pid == 0) {
+    ::execl(naga.c_str(), naga.c_str(), "--validate", "63", "--compact",
+            "--spirv-version", "1.1", wgsl_path.c_str(), spv_path.c_str(),
+            static_cast<char *>(nullptr));
+    ::_exit(127);
+  }
+  if (pid < 0) {
+    cleanup();
+    throw std::runtime_error("fork() failed while launching naga");
+  }
+  int status = 0;
+  ::waitpid(pid, &status, 0);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    cleanup();
+    throw std::runtime_error("naga failed to compile runtime ExprVm WGSL kernel");
+  }
+  std::ifstream ifs(spv_path, std::ios::binary | std::ios::ate);
+  if (!ifs) {
+    cleanup();
+    throw std::runtime_error("failed to read compiled SPIR-V output from naga");
+  }
+  const std::streamsize fsize = ifs.tellg();
+  ifs.seekg(0, std::ios::beg);
+  if (fsize <= 0 || (fsize % 4) != 0) {
+    cleanup();
+    throw std::runtime_error("invalid SPIR-V byte size from naga");
+  }
+  std::vector<uint32_t> words(static_cast<size_t>(fsize) / 4u);
+  ifs.read(reinterpret_cast<char *>(words.data()), fsize);
+  cleanup();
+  return strip_workgroup_array_stride_spv(std::move(words));
+#endif
+}
 
 /// @brief Check whether @p net is supported on the Vulkan 1.1 SPIR-V sweep backend.
 /// @ingroup tvb_sim
@@ -43,6 +227,7 @@ inline bool vulkan_supports_network(const CompiledNetwork &net,
   (void)gpu_ctx;
   return fail("core sweep SPIR-V shaders unavailable");
 #else
+  const bool have_naga = !find_naga_executable().empty();
   for (size_t s = 0; s < net.subnets.size(); ++s) {
     const auto &sn = net.subnets[s];
     if (sn.has_neural_ode) {
@@ -56,9 +241,12 @@ inline bool vulkan_supports_network(const CompiledNetwork &net,
     if (sn.model_id >= kFirstDynamicCustomModelId) {
       if (sn.expr_program != nullptr ||
           ModelRegistry::instance().find_expr_program(sn.model_id) != nullptr) {
-        return fail(
-            "Vulkan sweep requires precompiled SPIR-V; runtime ExprVm models "
-            "are supported on CPU and Metal/WebGPU");
+        if (!have_naga) {
+          return fail(
+              "Vulkan sweep requires 'naga' CLI in PATH (or TVB_WGSL_TOOLS_BIN) "
+              "to compile runtime ExprVm models");
+        }
+        continue;
       }
     }
   }
@@ -68,6 +256,11 @@ inline bool vulkan_supports_network(const CompiledNetwork &net,
   }
   for (size_t s = 0; s < net.subnets.size(); ++s) {
     const auto &sn = net.subnets[s];
+    if (sn.model_id >= kFirstDynamicCustomModelId &&
+        (sn.expr_program != nullptr ||
+         ModelRegistry::instance().find_expr_program(sn.model_id) != nullptr)) {
+      continue;
+    }
     if (!arch->has_model_shader_spv(sn.model_id) ||
         tvb::sweep_vk::sweep_model_id_to_pid(sn.model_id) < 0) {
       return fail("no SPIR-V shader for model_id " +
@@ -249,6 +442,9 @@ struct VkDeviceContext {
   sweep_vk::VkPipelineLayout pipe_layout{};
   std::array<sweep_vk::VkPipeline, gpu_sweep::kNumSweepPipelines> pipelines{};
   std::array<sweep_vk::VkPipeline, tvb::dl_vk::kNumDlPipelines> dl_pipelines{};
+  static constexpr size_t kMaxDynVkPipelines = 64u;
+  std::unordered_map<std::string, sweep_vk::VkPipeline> dyn_pipelines;
+  std::vector<std::string> dyn_fifo;
   std::mutex pipeline_mu;
   std::mutex exec_mu;
 
@@ -598,6 +794,67 @@ struct VkDeviceContext {
     }
   }
 
+  void ensure_dynamic_pipelines(
+      const std::vector<gpu_sweep::DynamicExprModelInfo> &dyn_models,
+      std::vector<sweep_vk::VkPipeline> &dyn_pipes_out) {
+    dyn_pipes_out.clear();
+    if (dyn_models.empty()) return;
+    std::lock_guard<std::mutex> lk(pipeline_mu);
+    for (const auto &dm : dyn_models) {
+      if (dm.pid < gpu_sweep::kNumSweepPipelines) {
+        throw std::runtime_error("invalid dynamic ExprVm Vulkan pipeline pid " +
+                                 std::to_string(dm.pid));
+      }
+      const size_t dyn_idx =
+          static_cast<size_t>(dm.pid - gpu_sweep::kNumSweepPipelines);
+      if (dyn_idx >= dyn_pipes_out.size()) {
+        dyn_pipes_out.resize(dyn_idx + 1u, sweep_vk::VkPipeline{});
+      }
+      const std::string key =
+          std::to_string(dm.model_id) + ":" + std::to_string(dm.n_svar) + ":" +
+          std::to_string(dm.n_cvar) + ":" + std::to_string(dm.n_parm) + ":" +
+          std::to_string(dm.n_lc_channels) + ":" +
+          std::to_string(dm.program_hash);
+      auto it = dyn_pipelines.find(key);
+      if (it == dyn_pipelines.end() || it->second == sweep_vk::VkPipeline{}) {
+        const auto expr_prog =
+            dm.expr_program
+                ? dm.expr_program
+                : ModelRegistry::instance().find_expr_program(dm.model_id);
+        if (expr_prog == nullptr) {
+          throw std::runtime_error("dynamic ExprVm model_id " +
+                                   std::to_string(dm.model_id) +
+                                   " missing ExprProgram for Vulkan compilation");
+        }
+        const std::string wgsl_src = expr_prog->emit_wgsl_sweep_kernel(
+            dm.n_svar, dm.n_cvar, dm.n_parm, dm.n_lc_channels);
+        const std::vector<uint32_t> spv_words =
+            compile_wgsl_to_spv_via_naga(wgsl_src, dm.program_hash);
+        tvb::gpu::ArchiveSpvSpan span{spv_words.data(), spv_words.size()};
+        sweep_vk::VkPipeline pipe =
+            compile_compute_pipeline(span, "dynamic_expr_sweep", dm.pid);
+        if (it != dyn_pipelines.end()) {
+          it->second = pipe;
+        } else {
+          if (dyn_pipelines.size() >= kMaxDynVkPipelines && !dyn_fifo.empty()) {
+            const std::string old_k = dyn_fifo.front();
+            dyn_fifo.erase(dyn_fifo.begin());
+            auto old_it = dyn_pipelines.find(old_k);
+            if (old_it != dyn_pipelines.end()) {
+              if (old_it->second != sweep_vk::VkPipeline{} && vk.DestroyPipeline) {
+                vk.DestroyPipeline(device, old_it->second, nullptr);
+              }
+              dyn_pipelines.erase(old_it);
+            }
+          }
+          it = dyn_pipelines.emplace(key, pipe).first;
+          dyn_fifo.push_back(key);
+        }
+      }
+      dyn_pipes_out[dyn_idx] = it->second;
+    }
+  }
+
   void ensure_dl_pipelines(uint32_t used_dl_mask) {
     std::lock_guard<std::mutex> lk(pipeline_mu);
     std::shared_ptr<tvb::gpu::ShaderArchive> arch = shader_archive;
@@ -796,10 +1053,12 @@ class VulkanSweepSession {
           "Vulkan plan mf_init_words exceeds mf_total_words");
     }
 
+    std::vector<sweep_vk::VkPipeline> dyn_pipes;
     if (is_dl) {
       ctx_.ensure_dl_pipelines(used_dl_mask);
     } else {
       ctx_.ensure_pipelines(bp.used_pids_mask);
+      ctx_.ensure_dynamic_pipelines(bp.dynamic_expr_models, dyn_pipes);
     }
 
     const sweep_vk::VkDeviceSize max_ssbo = ctx_.max_ssbo_range();
@@ -1036,13 +1295,21 @@ class VulkanSweepSession {
                                        " not initialized");
             }
             target_pipe = ctx_.dl_pipelines[pid];
-          } else {
-            if (pid >= gpu_sweep::kNumSweepPipelines ||
-                ctx_.pipelines[pid] == sweep_vk::VkPipeline{}) {
+          } else if (pid < gpu_sweep::kNumSweepPipelines) {
+            if (ctx_.pipelines[pid] == sweep_vk::VkPipeline{}) {
               throw std::runtime_error("Sweep pipeline pid " +
                                        std::to_string(pid) + " not initialized");
             }
             target_pipe = ctx_.pipelines[pid];
+          } else {
+            const size_t dyn_idx =
+                static_cast<size_t>(pid - gpu_sweep::kNumSweepPipelines);
+            if (dyn_idx >= dyn_pipes.size() ||
+                dyn_pipes[dyn_idx] == sweep_vk::VkPipeline{}) {
+              throw std::runtime_error("Dynamic ExprVm pipeline pid " +
+                                       std::to_string(pid) + " not initialized");
+            }
+            target_pipe = dyn_pipes[dyn_idx];
           }
           ctx_.vk.CmdBindPipeline(
               cmd_buf_, sweep_vk::VK_PIPELINE_BIND_POINT_COMPUTE, target_pipe);
@@ -1274,6 +1541,14 @@ inline VkDeviceContext::~VkDeviceContext() {
         p = sweep_vk::VkPipeline{};
       }
     }
+    for (auto &kv : dyn_pipelines) {
+      if (kv.second != sweep_vk::VkPipeline{} && vk.DestroyPipeline) {
+        vk.DestroyPipeline(device, kv.second, nullptr);
+        kv.second = sweep_vk::VkPipeline{};
+      }
+    }
+    dyn_pipelines.clear();
+    dyn_fifo.clear();
     for (auto &p : dl_pipelines) {
       if (p != sweep_vk::VkPipeline{} && vk.DestroyPipeline) {
         vk.DestroyPipeline(device, p, nullptr);
@@ -1391,7 +1666,8 @@ inline void execute_vulkan_groups(
                           check_interrupt_cb);
       },
       /*override_b_cap=*/0u,
-      /*prebuilt_ap=*/nullptr);
+      /*prebuilt_ap=*/nullptr,
+      /*force_ds64=*/resolved_dev.force_ds64);
 }
 
 /// @brief Execute a batch of sweep groups on Vulkan using the default GPU context.

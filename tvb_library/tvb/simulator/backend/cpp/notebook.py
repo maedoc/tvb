@@ -187,8 +187,10 @@ def _normalize_coupled_axis(key, raw_vals):
         raise ValueError(f"Empty sweep parameter key: {key!r}")
     if len(names) == 1:
         arr = np.asarray(raw_vals, dtype=np.float32)
-        if arr.ndim != 1 or arr.size == 0:
-            raise ValueError(f"sweep parameter {names[0]!r} must be a nonempty 1-D array")
+        if arr.ndim not in (1, 2) or arr.shape[0] == 0 or arr.size == 0:
+            raise ValueError(
+                f"sweep parameter {names[0]!r} must be a nonempty 1-D (or 2-D per-node) array"
+            )
         return names, [arr], names[0]
     label = "+".join(names)
     arr = np.asarray(raw_vals, dtype=np.float32)
@@ -215,7 +217,12 @@ def _resolve_sweep_param_grid(sweeps: Mapping[str, Any], *, grid: bool):
                          "sweep(ns, nstep, coupling_scale=[...])")
     axes = [_normalize_coupled_axis(k, v) for k, v in sweeps.items()]
     if grid:
-        grid_shape = tuple(int(cols[0].size) for _, cols, _ in axes)
+        for _, cols, label in axes:
+            if cols[0].ndim != 1:
+                raise ValueError(
+                    f"Per-node 2-D sweep parameter {label!r} requires grid=False (got shape {cols[0].shape})."
+                )
+        grid_shape = tuple(int(cols[0].shape[0]) for _, cols, _ in axes)
         grid_axes = {label: cols[0].copy() for _, cols, label in axes}
         idx_grids = np.meshgrid(*[np.arange(n) for n in grid_shape], indexing="ij")
         param_map: dict[str, np.ndarray] = {}
@@ -226,7 +233,7 @@ def _resolve_sweep_param_grid(sweeps: Mapping[str, Any], *, grid: bool):
                     raise ValueError(f"Duplicate parameter {pname!r} across sweep axes.")
                 param_map[pname] = col[flat_idx]
         return param_map, grid_shape, grid_axes
-    lengths = {label: int(cols[0].size) for _, cols, label in axes}
+    lengths = {label: int(cols[0].shape[0]) for _, cols, label in axes}
     if len(set(lengths.values())) > 1:
         raise ValueError(
             f"sweep parameters must have the same length when grid=False, got {lengths}"
@@ -238,6 +245,13 @@ def _resolve_sweep_param_grid(sweeps: Mapping[str, Any], *, grid: bool):
                 raise ValueError(f"Duplicate parameter {pname!r} across sweep axes.")
             param_map[pname] = col
     return param_map, None, None
+
+
+def _is_gpu_device_id(device: Optional[str]) -> bool:
+    if device is None:
+        return False
+    d = str(device).strip().lower()
+    return bool(d) and not d.startswith("cpu")
 
 
 def _auto_select_sweep_device(device: Optional[str]) -> Optional[str]:
@@ -429,6 +443,16 @@ def _sweep_classic_simulator(
         eff_device = _auto_select_sweep_device(device)
         if eff_device is not None:
             ir_kw["device"] = eff_device
+        # Classic Simulator defaults to sequential MT19937, which is orders of
+        # magnitude slower than Philox4x32 on GPU. Auto-promote to Philox on GPU
+        # when rng_mode is unset; explicit rng_mode="numpy" is always honored.
+        from tvb.simulator import integrators as _tvb_int
+
+        is_stoch_classic = isinstance(
+            getattr(sim, "integrator", None), _tvb_int.IntegratorStochastic
+        )
+        if rng_mode is None and _is_gpu_device_id(eff_device) and is_stoch_classic:
+            ir_kw["rng_mode"] = "philox"
         if warmup:
             wk = dict(ir_kw)
             wk["nstep"] = min(2, int(nstep)) if nstep is not None else 2
@@ -441,12 +465,14 @@ def _sweep_classic_simulator(
                 if is_auto_dev and eff_device != "cpu":
                     eff_device = "cpu"
                     ir_kw["device"] = "cpu"
+                    ir_kw["rng_mode"] = rng_mode
         try:
             ir_res = _ir_adapters.run_ir_sweep(sim, **ir_kw)
         except Exception as gpu_exc:
             if is_auto_dev and eff_device != "cpu" and _is_gpu_unsupported_error(gpu_exc):
                 eff_device = "cpu"
                 ir_kw["device"] = "cpu"
+                ir_kw["rng_mode"] = rng_mode
                 ir_res = _ir_adapters.run_ir_sweep(sim, **ir_kw)
             else:
                 raise
@@ -455,7 +481,10 @@ def _sweep_classic_simulator(
     elapsed = time.perf_counter() - t0
 
     param_keys = [str(k) for k in param_map.keys()]
-    cols = [np.asarray(v, dtype=np.float32).ravel() for v in param_map.values()]
+    cols = [
+        (np.asarray(v, dtype=np.float32).mean(axis=1) if np.asarray(v).ndim == 2 else np.asarray(v, dtype=np.float32).ravel())
+        for v in param_map.values()
+    ]
     sweep_values = (
         np.column_stack(cols).astype(np.float32)
         if len(cols) > 1
@@ -826,6 +855,12 @@ def sweep(
     eff_device = _auto_select_sweep_device(device)
     if eff_device is not None:
         sweep_kwargs["device"] = eff_device
+    any_stoch_sn = any(
+        getattr(getattr(sn, "scheme", None), "noise", None) is not None
+        for sn in getattr(network_set, "subnets", ())
+    )
+    if eff_rng_mode is None and _is_gpu_device_id(eff_device) and any_stoch_sn:
+        sweep_kwargs["rng_mode"] = "philox"
 
     try:
         res_ms = CppBackend().sweep(
@@ -834,12 +869,16 @@ def sweep(
     except ValueError as e:
         if is_auto_dev and eff_device != "cpu" and _is_gpu_unsupported_error(e):
             sweep_kwargs["device"] = "cpu"
+            if eff_rng_mode is None:
+                sweep_kwargs.pop("rng_mode", None)
             res_ms = CppBackend().sweep(network_set, param_map, **sweep_kwargs)
         else:
             _raise_sweep_param_hint(e, network_set)
     except RuntimeError as e:
         if is_auto_dev and eff_device != "cpu" and _is_gpu_unsupported_error(e):
             sweep_kwargs["device"] = "cpu"
+            if eff_rng_mode is None:
+                sweep_kwargs.pop("rng_mode", None)
             res_ms = CppBackend().sweep(network_set, param_map, **sweep_kwargs)
         else:
             raise

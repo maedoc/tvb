@@ -270,9 +270,9 @@ def _parse_sweep_param_grid(
     n_sweep: Optional[int] = None
     for key, raw_vals in param_grid.items():
         arr = np.ascontiguousarray(raw_vals, dtype=np.float32)
-        if arr.ndim != 1:
+        if arr.ndim not in (1, 2):
             raise ValueError(
-                f"Sweep parameter {key!r} values must be 1D, got shape {arr.shape}."
+                f"Sweep parameter {key!r} values must be 1D or 2D (n_sweep, n_nodes), got shape {arr.shape}."
             )
         if n_sweep is None:
             n_sweep = int(arr.shape[0])
@@ -796,11 +796,23 @@ def _try_collect_subnet_param_override(
             f"on subnet {sname!r}; structural parameters require recompiling the network."
         )
     if pclass == ir.SweepParamClass.DerivedRecompute:
-        if node_idx != -1:
+        if node_idx != -1 or vals_f32.ndim != 1:
             raise ValueError(
                 f"Per-node sweep override is not supported for DerivedRecompute parameter {model_name}.{param!r}."
             )
         subnet_derived_overrides.setdefault(si, []).append((param, vals_f32))
+    elif vals_f32.ndim == 2:
+        if node_idx != -1:
+            raise ValueError(
+                f"2-D per-node sweep array cannot be combined with explicit node index in {key!r}."
+            )
+        if int(vals_f32.shape[1]) != n_nodes:
+            raise ValueError(
+                f"2-D sweep parameter {key!r} has {vals_f32.shape[1]} columns, expected n_nodes={n_nodes}."
+            )
+        target_list = subnet_lane_overrides.setdefault(si, [])
+        for j in range(n_nodes):
+            target_list.append((param, np.ascontiguousarray(vals_f32[:, j], dtype=np.float32), j))
     else:
         subnet_lane_overrides.setdefault(si, []).append((param, vals_f32, node_idx))
     return True
@@ -974,6 +986,13 @@ def _lower_single_sweep_key(
     subnet_derived_overrides: Dict[int, List[Tuple[str, np.ndarray]]],
 ) -> None:
     parts = key.split(".")
+    if vals_f32.ndim == 2:
+        eff_key = _expand_sweep_shorthand_key(ctx, key, key)
+        if _try_collect_subnet_param_override(ctx, key, eff_key, vals_f32, subnet_lane_overrides, subnet_derived_overrides):
+            return
+        raise ValueError(
+            f"Sweep parameter {key!r} values must be 1D, got shape {vals_f32.shape}."
+        )
     if key == "noise_scale":
         overrides.append(_lower_global_noise_scale(ctx, key, vals_f32))
         return
@@ -1126,8 +1145,10 @@ def _resolve_eff_n_sweep(
 ) -> int:
     if param_grid:
         first_vals = np.asarray(next(iter(param_grid.values())))
-        if first_vals.ndim != 1:
-            raise ValueError(f"Sweep parameter arrays must be 1D, got shape {first_vals.shape}.")
+        if first_vals.ndim not in (1, 2):
+            raise ValueError(
+                f"Sweep parameter arrays must be 1D or 2D (n_sweep, n_nodes), got shape {first_vals.shape}."
+            )
         eff_n_sweep = int(first_vals.shape[0])
         if n_sweep is not None and int(n_sweep) != eff_n_sweep:
             raise ValueError(
@@ -1961,7 +1982,10 @@ def _extract_sweep_param_grid_arrays(param_grid, n_sweep_int: int):
     if not param_grid:
         return None, np.zeros((n_sweep_int, 0), dtype=np.float32)
     param_keys = [str(k) for k in param_grid.keys()]
-    cols = [np.asarray(v, dtype=np.float32).ravel() for v in param_grid.values()]
+    cols = [
+        (np.asarray(v, dtype=np.float32).mean(axis=1) if np.asarray(v).ndim == 2 else np.asarray(v, dtype=np.float32).ravel())
+        for v in param_grid.values()
+    ]
     sweep_values = np.column_stack(cols).astype(np.float32) if len(cols) > 1 else cols[0].reshape(-1, 1)
     return param_keys, sweep_values
 

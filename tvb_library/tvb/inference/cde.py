@@ -164,6 +164,7 @@ def _parse_train_kwargs(config: Any = None, **kwargs: Any) -> Dict[str, Any]:
     # Compatibility aliases (tvbl/cde.py -> Step 4)
     alias_map = {
         "n_iter": "n_epochs",
+        "epochs": "n_epochs",
         "lr": "learning_rate",
         "val_frac": "validation_fraction",
         "grad_clip": "clip_norm",

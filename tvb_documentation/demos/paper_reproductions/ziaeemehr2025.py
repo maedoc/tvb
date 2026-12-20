@@ -283,7 +283,11 @@ def _train_and_eval_model(
     n_cal: int,
     device: str,
     estimator: str = "MAF",
-    epochs: int = 90,
+    epochs: int = 45,
+    ensemble_size: int = 3,
+    weight_decay: float = 1e-3,
+    patience: int = 6,
+    validation_fraction: float = 0.15,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Generate Vulkan prior-predictive bank, fit NPE, infer & calibrate."""
@@ -309,8 +313,17 @@ def _train_and_eval_model(
     th_cal, x_cal = bank.theta[n_tr:], bank.features[n_tr:]
 
     t1 = time.perf_counter()
-    npe = NPE(estimator=estimator, ensemble_size=1, prior=cfg["prior"])
-    npe.fit(th_tr, x_tr, epochs=epochs, batch_size=128, seed=seed)
+    npe = NPE(estimator=estimator, ensemble_size=ensemble_size, prior=cfg["prior"])
+    npe.fit(
+        th_tr,
+        x_tr,
+        n_epochs=epochs,
+        batch_size=128,
+        weight_decay=weight_decay,
+        patience=patience,
+        validation_fraction=validation_fraction,
+        seed=seed,
+    )
     t_train = time.perf_counter() - t1
 
     dists = np.linalg.norm(
@@ -379,7 +392,11 @@ def _simulate_pair(
 
 
 def run_vbi_suite(
-    data: dict[str, Any], n_train: int = 3000, n_cal: int = 600, epochs: int = 90
+    data: dict[str, Any],
+    n_train: int = 3000,
+    n_cal: int = 600,
+    epochs: int = 45,
+    ensemble_size: int = 3,
 ) -> dict[str, Any]:
     """Run amortized NPE inference across MPR, RWW, and Epileptor2D on Vulkan."""
     dev_id, dev_name = detect_vulkan_device()
@@ -399,6 +416,7 @@ def run_vbi_suite(
             device=dev_id,
             estimator="MAF",
             epochs=epochs,
+            ensemble_size=ensemble_size,
         )
         ts_obs, ts_pred = _simulate_pair(res)
         res["ts_obs"] = ts_obs
@@ -419,6 +437,7 @@ def run_vbi_suite(
         device=dev_id,
         estimator="NSF",
         epochs=epochs,
+        ensemble_size=ensemble_size,
         seed=43,
     )
     results["MPR_NSF"] = mpr_nsf

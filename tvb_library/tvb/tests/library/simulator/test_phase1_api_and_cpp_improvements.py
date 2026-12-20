@@ -470,3 +470,196 @@ def test_round2_cpp_and_api_fixes():
     res_vk = nb.sweep(sim, 20, coupling_scale=np.linspace(0.01, 0.1, 8), initial_states=x0_vk, device="vulkan:0")
     res_cpu = nb.sweep(sim, 20, coupling_scale=np.linspace(0.01, 0.1, 8), initial_states=x0_vk, device="cpu")
     assert np.allclose(res_vk.merged_tavg, res_cpu.merged_tavg, atol=1e-4, rtol=1e-4)
+
+
+def test_followup_suphopf_vulkan_autophilox():
+    import time
+    from tvb.simulator.backend.cpp import notebook as nb
+    from tvb.simulator import noise as tvb_noise
+
+    conn = _tiny_conn(8)
+    sim = simulator.Simulator(
+        model=models.SupHopf(a=np.array([-0.05]), omega=np.array([2.0 * np.pi * 0.05e-3])),
+        connectivity=conn,
+        coupling=coupling.Scaling(a=np.array([0.2])),
+        integrator=integrators.HeunStochastic(
+            dt=1.0, noise=tvb_noise.Additive(nsig=np.array([1e-4, 1e-4]))
+        ),
+        monitors=(monitors.TemporalAverage(period=20.0),),
+        initial_conditions=np.full((1, 2, 8, 1), 0.01),
+        backend="cpp",
+    )
+    sim.configure()
+    t0 = time.perf_counter()
+    res = nb.sweep(
+        sim,
+        2000,
+        coupling_scale=np.linspace(0.05, 0.5, 64),
+        initial_states=[np.full((2, 8, 1), 0.01, dtype=np.float32)],
+        device="vulkan:0",
+    )
+    elapsed = time.perf_counter() - t0
+    assert res.device_used == "vulkan:0"
+    assert not res.any_non_finite
+    assert np.std(res.merged_tavg) > 1e-4
+    assert elapsed < 5.0
+
+
+def test_followup_zerlaut2_separate_gl_and_fast_f32_vulkan():
+    from tvb.simulator.backend.cpp import notebook as nb
+    from tvb.simulator.backend.cpp.ir_adapters import eval_model_dfun
+
+    # Backward compatibility: default g_L_e=0, g_L_i=0 inherit g_L
+    m_bc = models.ZerlautAdaptationSecondOrder(g_L=np.array([11.5]))
+    m_bc.configure()
+    x = np.array([[0.02], [0.03], [1e-4], [2e-5], [1e-4], [20.0], [0.0], [0.01]])[:, :, None]
+    c = np.zeros((1, 1, 1))
+    d_py_bc = m_bc.dfun(x, c)
+    d_cpp_bc = eval_model_dfun(m_bc, x, c)
+    assert np.allclose(d_py_bc, d_cpp_bc, rtol=1e-3, atol=1e-5)
+
+    # Separate g_L_e / g_L_i
+    m = models.ZerlautAdaptationSecondOrder(
+        g_L=np.array([10.0]), g_L_e=np.array([8.0]), g_L_i=np.array([12.0])
+    )
+    m.configure()
+    d_py = m.dfun(x, c)
+    d_cpp = eval_model_dfun(m, x, c)
+    assert np.allclose(d_py, d_cpp, rtol=1e-3, atol=1e-5)
+    assert not np.allclose(d_py, d_py_bc, rtol=1e-3, atol=1e-5)
+
+    # Adjoint gradient check wrt g_L_e and g_L_i vs finite differences
+    conn = _tiny_conn(2)
+    x0 = np.repeat(x, 2, axis=1)
+    sim = simulator.Simulator(
+        model=models.ZerlautAdaptationSecondOrder(
+            g_L=np.array([10.0]), g_L_e=np.array([8.0]), g_L_i=np.array([12.0])
+        ),
+        connectivity=conn,
+        coupling=coupling.Scaling(a=np.array([0.005])),
+        integrator=integrators.HeunDeterministic(dt=0.25),
+        monitors=(monitors.TemporalAverage(period=0.5),),
+        initial_conditions=x0[None, ...],
+        backend="cpp",
+    )
+    sim.configure()
+    [(_, tgt)] = sim.run(simulation_length=5.0)
+    prob = FitProblem(
+        sim,
+        targets=[TrajectoryTarget(target_data=tgt, monitor_idx=0, loss="mse")],
+        params=[
+            FitParameter("model.g_L_e", initial=9.0, bounds=(5.0, 15.0)),
+            FitParameter("model.g_L_i", initial=11.0, bounds=(5.0, 15.0)),
+        ],
+        n_steps=20,
+        initial_states=[x0],
+    )
+    z0 = prob.initial_z()
+    ev = prob.evaluate(z0, compute_grad=True)
+    eps = 1e-3
+    for j in range(2):
+        dz = np.zeros_like(z0)
+        dz[j] = eps
+        fd = (
+            prob.evaluate(z0 + dz, compute_grad=False).loss
+            - prob.evaluate(z0 - dz, compute_grad=False).loss
+        ) / (2.0 * eps)
+        assert np.isclose(ev.grad_z[j], fd, rtol=5e-2, atol=1e-6)
+
+    # Vulkan fast f32 ZJet2F vs Vulkan ds64 vs CPU
+    x0_f32 = [x0.astype(np.float32)]
+    kw = dict(initial_states=x0_f32, params={"model.g_L_e": [7.5, 8.5, 9.5, 10.5], "model.g_L_i": [12.5, 11.5, 10.5, 9.5]})
+    r_cpu = nb.sweep(sim, 20, device="cpu", **kw)
+    r_vk = nb.sweep(sim, 20, device="vulkan:0", **kw)
+    r_ds = nb.sweep(sim, 20, device="vulkan:0:ds64", **kw)
+    assert r_vk.device_used == "vulkan:0"
+    assert not r_vk.any_non_finite and not r_ds.any_non_finite
+    assert np.allclose(r_vk.merged_tavg, r_cpu.merged_tavg, rtol=2e-3, atol=2e-4)
+    assert np.allclose(r_vk.merged_tavg, r_ds.merged_tavg, rtol=2e-3, atol=2e-4)
+
+
+def test_followup_exprvm_time_mod_on_vulkan():
+    from tvb.simulator.backend.cpp import notebook as nb
+    from tvb.simulator.models.base import Model
+    from tvb.basic.neotraits.api import Final, List, NArray, Range
+
+    class TimePulseVk(Model):
+        _nvar = 1
+        state_variables = ("y",)
+        cvar = np.array([0], dtype=np.int32)
+        tau = NArray(default=np.array([10.0]), domain=Range(lo=1.0, hi=100.0))
+        period = NArray(default=np.array([20.0]), domain=Range(lo=1.0, hi=100.0))
+        width = NArray(default=np.array([5.0]), domain=Range(lo=0.5, hi=50.0))
+        state_variable_range = Final(default={"y": np.array([0.0, 2.0])})
+        variables_of_interest = List(of=str, default=("y",))
+        parameter_names = List(of=str, default=["tau", "period", "width"])
+        dfun_intermediates = Final(
+            default=[
+                ("phase", "time_mod(period, 0.0)"),
+                ("p_on", "1.0 if phase < width else 0.0"),
+                ("drift", "0.001 * t"),
+            ]
+        )
+        state_variable_dfuns = Final(default={"y": "p_on + drift - y / tau"})
+
+        def dfun(self, state_variables, coupling, local_coupling=0.0):
+            return np.zeros_like(state_variables)
+
+    m = TimePulseVk()
+    m.configure()
+    sn = Subnetwork(
+        name="tp",
+        model=m,
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=3,
+    )
+    ns = NetworkSet(subnets=[sn]).configure()
+    x0 = [np.zeros((1, 3, 1), dtype=np.float32)]
+    taus = np.array([8.0, 12.0, 16.0, 20.0], dtype=np.float32)
+    r_cpu = nb.sweep(ns, 100, initial_states=x0, device="cpu", params={"tp.tau": taus})
+    r_vk = nb.sweep(ns, 100, initial_states=x0, device="vulkan:0", params={"tp.tau": taus})
+    assert r_vk.device_used == "vulkan:0"
+    assert not r_vk.any_non_finite
+    assert float(r_vk.merged_tavg[:, -1].mean()) > 0.1
+    assert np.allclose(r_vk.merged_tavg, r_cpu.merged_tavg, atol=1e-4, rtol=1e-4)
+
+
+def test_followup_per_node_2d_sweep_classic_and_mosaic():
+    from tvb.simulator.backend.cpp import notebook as nb
+
+    conn = _tiny_conn(4)
+    rng = np.random.default_rng(7)
+    a_2d = rng.uniform(-0.3, 0.3, size=(5, 4)).astype(np.float32)
+    x0 = [np.full((2, 4, 1), 0.1, dtype=np.float32)]
+
+    # Classic Simulator 2-D sweep
+    sim = simulator.Simulator(
+        model=models.SupHopf(a=np.array([0.0]), omega=np.array([0.1])),
+        connectivity=conn,
+        coupling=coupling.Scaling(a=np.array([0.05])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(monitors.TemporalAverage(period=1.0),),
+        initial_conditions=x0[0][None, ...],
+        backend="cpp",
+    )
+    sim.configure()
+    r_cl_cpu = nb.sweep(sim, 30, initial_states=x0, device="cpu", params={"model.a": a_2d})
+    r_cl_vk = nb.sweep(sim, 30, initial_states=x0, device="vulkan:0", params={"model.a": a_2d})
+    assert r_cl_vk.device_used == "vulkan:0"
+    assert r_cl_vk.sweep_values.shape == (5, 1)
+    assert np.allclose(r_cl_vk.merged_tavg, r_cl_cpu.merged_tavg, atol=1e-4, rtol=1e-4)
+    # Confirm nodes evolved heterogeneously according to a_2d columns
+    assert not np.allclose(r_cl_vk.merged_tavg[0, -1, 0, 0, 0], r_cl_vk.merged_tavg[0, -1, 0, 1, 0])
+
+    # Mosaic NetworkSet 2-D sweep
+    sn = Subnetwork(
+        name="s",
+        model=models.SupHopf(a=np.array([0.0]), omega=np.array([0.1])),
+        scheme=integrators.HeunDeterministic(dt=0.5),
+        nnodes=4,
+    )
+    ns = NetworkSet(subnets=[sn]).configure()
+    r_ms_cpu = nb.sweep(ns, 30, initial_states=x0, device="cpu", params={"s.a": a_2d})
+    r_ms_vk = nb.sweep(ns, 30, initial_states=x0, device="vulkan:0", params={"s.a": a_2d})
+    assert r_ms_vk.device_used == "vulkan:0"
+    assert np.allclose(r_ms_vk.merged_tavg, r_ms_cpu.merged_tavg, atol=1e-4, rtol=1e-4)

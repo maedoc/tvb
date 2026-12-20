@@ -13,10 +13,10 @@ empirical PET 5-HT2A receptor density map (Beliveau et al. 2017, shipped in
 the authors' repo), with ``monitors.EEG.from_region_gain`` forward projection
 and Vulkan sweeps (``backend.sweep(..., device="vulkan:0")``).
 
-Model note: stock ``ZerlautAdaptationSecondOrder`` shares a single ``g_L``
-parameter between excitatory and inhibitory populations (unlike separate
-``g_L_e`` / ``g_L_i`` in custom scripts), so 5-HT2A K+ leak blockade is applied
-to the shared ``g_L`` together with excitatory leak reversal ``E_L_e``.
+Uses native separate ``g_L_e`` / ``g_L_i`` leak conductance parameters on
+``ZerlautAdaptationSecondOrder`` to reproduce the authors' dual E/I 5-HT2A K+
+leak blockade (3:1 ``ΔE_L,e : ΔE_L,i`` ratio from
+``5HT2A_heterogeneity_study.ipynb``).
 """
 
 from __future__ import annotations
@@ -64,8 +64,10 @@ P_I = np.array([
 ])
 SEROTONIN_NAMES = ("5HT2a", "5HT1a", "5HT1b", "5HT4", "5HT6", "5HTT")
 
-# Calibrated to match the authors' ~+0.9 Hz mean firing-rate increase
-DELTA_EL_CALIBRATED_MV = 1.0
+# Authors' 3:1 E/I depolarization ratio (5HT2A_heterogeneity_study.ipynb: -63->-61.2, -65->-64.4)
+DELTA_EL_E_MV = 1.8
+DELTA_EL_I_MV = 0.6
+DELTA_EL_CALIBRATED_MV = DELTA_EL_E_MV
 PULSE_ONSET_MS = 2400.0
 PULSE_AMP_KHZ = 0.002
 PULSE_WIDTH_MS = 20.0
@@ -182,7 +184,7 @@ def apply_5ht2a_modulation(
     e_l_base: float = E_L_E_BASE,
     g_l_base: float = G_L_BASE,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Map regional 5-HT2A density to reduced K+ leak conductance ``(g_L, E_L_e)``."""
+    """Map regional 5-HT2A density to reduced K+ leak conductance ``(g_L, E_L)``."""
     g_k0, g_na0 = leak_conversion(e_l_base, g_l_base)
     e_l_max = e_l_base + delta_el_mv
     g_k_min = g_na0 * (E_NA - e_l_max) / max(e_l_max - E_K, 1e-6)
@@ -192,20 +194,42 @@ def apply_5ht2a_modulation(
     return g_l, e_l
 
 
+def apply_5ht2a_dual_modulation(
+    receptor_map: np.ndarray,
+    delta_el_e_mv: float,
+    delta_el_i_mv: float | None = None,
+    e_l_e_base: float = E_L_E_BASE,
+    e_l_i_base: float = E_L_I_BASE,
+    g_l_base: float = G_L_BASE,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Map regional 5-HT2A density to separate E/I ``(g_L_e, E_L_e, g_L_i, E_L_i)``."""
+    if delta_el_i_mv is None:
+        delta_el_i_mv = delta_el_e_mv / 3.0
+    g_l_e, e_l_e = apply_5ht2a_modulation(receptor_map, delta_el_e_mv, e_l_e_base, g_l_base)
+    g_l_i, e_l_i = apply_5ht2a_modulation(receptor_map, delta_el_i_mv, e_l_i_base, g_l_base)
+    return g_l_e, e_l_e, g_l_i, e_l_i
+
+
 def make_zerlaut_model(
     n_nodes: int,
     b_e: float = 5.0,
     e_l_e: np.ndarray | float = E_L_E_BASE,
-    g_l: np.ndarray | float = G_L_BASE,
+    g_l_e: np.ndarray | float = G_L_BASE,
+    e_l_i: np.ndarray | float = E_L_I_BASE,
+    g_l_i: np.ndarray | float = G_L_BASE,
     weight_noise: float = 1e-4,
 ) -> models.ZerlautAdaptationSecondOrder:
-    """Build stock ``ZerlautAdaptationSecondOrder`` with Berlin AdEx parameters."""
-    el_arr = np.broadcast_to(np.asarray(e_l_e, dtype=np.float64), (n_nodes,)).copy()
-    gl_arr = np.broadcast_to(np.asarray(g_l, dtype=np.float64), (n_nodes,)).copy()
+    """Build stock ``ZerlautAdaptationSecondOrder`` with separate ``g_L_e`` / ``g_L_i``."""
+    el_e_arr = np.broadcast_to(np.asarray(e_l_e, dtype=np.float64), (n_nodes,)).copy()
+    gl_e_arr = np.broadcast_to(np.asarray(g_l_e, dtype=np.float64), (n_nodes,)).copy()
+    el_i_arr = np.broadcast_to(np.asarray(e_l_i, dtype=np.float64), (n_nodes,)).copy()
+    gl_i_arr = np.broadcast_to(np.asarray(g_l_i, dtype=np.float64), (n_nodes,)).copy()
     return models.ZerlautAdaptationSecondOrder(
-        g_L=gl_arr,
-        E_L_e=el_arr,
-        E_L_i=np.full(n_nodes, E_L_I_BASE),
+        g_L=np.full(n_nodes, G_L_BASE),
+        g_L_e=gl_e_arr,
+        g_L_i=gl_i_arr,
+        E_L_e=el_e_arr,
+        E_L_i=el_i_arr,
         C_m=np.array([200.0]),
         b_e=np.array([float(b_e)]),
         a_e=np.array([0.0]),
@@ -253,7 +277,9 @@ def _build_network(
     dataset: Dict[str, object],
     b_e: float = 5.0,
     e_l_e: np.ndarray | float = E_L_E_BASE,
-    g_l: np.ndarray | float = G_L_BASE,
+    g_l_e: np.ndarray | float = G_L_BASE,
+    e_l_i: np.ndarray | float = E_L_I_BASE,
+    g_l_i: np.ndarray | float = G_L_BASE,
     dt: float = 0.5,
     coupling_a: float = 0.05,
     pulse_node: int | None = None,
@@ -263,7 +289,9 @@ def _build_network(
     w = dataset["weights"]
     lengths = dataset["lengths"]
     n_nodes = w.shape[0]
-    model = make_zerlaut_model(n_nodes, b_e=b_e, e_l_e=e_l_e, g_l=g_l)
+    model = make_zerlaut_model(
+        n_nodes, b_e=b_e, e_l_e=e_l_e, g_l_e=g_l_e, e_l_i=e_l_i, g_l_i=g_l_i
+    )
     scheme = integrators.HeunStochastic(
         dt=dt,
         noise=noise.Additive(nsig=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])),
@@ -344,19 +372,21 @@ def _edges_from_centers(vals: np.ndarray) -> np.ndarray:
 
 
 def run_vulkan_state_sweep(dataset: Dict[str, object]) -> Dict[str, object]:
-    """Run coupled 2D sweep over ``b_e`` and 5-HT2A K+ leak ``(E_L_e, g_L)``."""
+    """Run coupled 2D sweep over ``b_e`` and dual E/I 5-HT2A K+ leak ``(E_L_e, g_L_e, E_L_i, g_L_i)``."""
     b_vals = np.array([5.0, 20.0, 40.0, 60.0], dtype=np.float64)
     r_grid = np.linspace(0.0, 1.0, 12, dtype=np.float64)
-    gl_vals, el_vals = apply_5ht2a_modulation(r_grid, delta_el_mv=3.0)
-    paired_2d = np.column_stack([el_vals, gl_vals])  # shape (12, 2)
+    gl_e_vals, el_e_vals, gl_i_vals, el_i_vals = apply_5ht2a_dual_modulation(
+        r_grid, delta_el_e_mv=3.0, delta_el_i_mv=1.0
+    )
+    paired_4d = np.column_stack([el_e_vals, gl_e_vals, el_i_vals, gl_i_vals])
 
-    net = _build_network(dataset, b_e=5.0, e_l_e=E_L_E_BASE, g_l=G_L_BASE, dt=0.5)
+    net = _build_network(dataset, b_e=5.0, dt=0.5)
     tavg = monitors.TemporalAverage(period=5.0)
     # Warm up shader cache
     sweep(net, 200, params={"ctx.b_e": b_vals[:2]}, grid=False, monitors=[tavg], device="vulkan:0")
 
     n_steps = 4000  # 2000 ms at dt=0.5 ms
-    pgrid = {"ctx.b_e": b_vals, ("ctx.E_L_e", "ctx.g_L"): paired_2d}
+    pgrid = {"ctx.b_e": b_vals, ("ctx.E_L_e", "ctx.g_L_e", "ctx.E_L_i", "ctx.g_L_i"): paired_4d}
     t0 = time.perf_counter()
     res_v = sweep(
         net,
@@ -380,7 +410,7 @@ def run_vulkan_state_sweep(dataset: Dict[str, object]) -> Dict[str, object]:
     t_cpu = time.perf_counter() - t0
 
     sq = np.asarray(res_v.squeezed())
-    n_b, n_el = len(b_vals), len(el_vals)
+    n_b, n_el = len(b_vals), len(el_e_vals)
     grid_ts = (
         np.asarray(res_v.grid_view(sq[:, :, 0, :]))
         if res_v.grid_shape is not None
@@ -401,8 +431,10 @@ def run_vulkan_state_sweep(dataset: Dict[str, object]) -> Dict[str, object]:
 
     return {
         "b_vals": b_vals,
-        "el_vals": el_vals,
-        "gl_vals": gl_vals,
+        "el_vals": el_e_vals,
+        "gl_vals": gl_e_vals,
+        "el_i_vals": el_i_vals,
+        "gl_i_vals": gl_i_vals,
         "lzc_grid": lzc_grid,
         "fr_grid": fr_grid,
         "t_vulkan": t_vul,
@@ -419,8 +451,10 @@ def run_vulkan_state_sweep(dataset: Dict[str, object]) -> Dict[str, object]:
 def _simulate_condition(
     dataset: Dict[str, object],
     b_e: float,
-    g_l: np.ndarray | float,
+    g_l_e: np.ndarray | float,
     e_l_e: np.ndarray | float,
+    g_l_i: np.ndarray | float = G_L_BASE,
+    e_l_i: np.ndarray | float = E_L_I_BASE,
     duration_ms: float = SIM_DURATION_MS,
     seed: int = 42,
     pulse_node: int | None = 14,
@@ -431,7 +465,9 @@ def _simulate_condition(
         dataset,
         b_e=b_e,
         e_l_e=e_l_e,
-        g_l=g_l,
+        g_l_e=g_l_e,
+        e_l_i=e_l_i,
+        g_l_i=g_l_i,
         dt=SIM_DT_MS,
         pulse_node=pulse_node,
     )
@@ -453,15 +489,19 @@ def _simulate_condition(
 def _run_condition_seeds(
     dataset: Dict[str, object],
     b_e: float,
-    g_l: np.ndarray | float,
+    g_l_e: np.ndarray | float,
     e_l_e: np.ndarray | float,
+    g_l_i: np.ndarray | float,
+    e_l_i: np.ndarray | float,
     seeds: Tuple[int, ...],
 ) -> Dict[str, object]:
     """Run multiple ``noise_seed`` replicates and aggregate spontaneous + evoked metrics."""
     lzc_list, ent_list, pci_list, fr_list = [], [], [], []
     sample_t, sample_r, sample_eeg = None, None, None
     for sd in seeds:
-        t_arr, r_hz, eeg = _simulate_condition(dataset, b_e, g_l, e_l_e, SIM_DURATION_MS, sd, pulse_node=14)
+        t_arr, r_hz, eeg = _simulate_condition(
+            dataset, b_e, g_l_e, e_l_e, g_l_i, e_l_i, SIM_DURATION_MS, sd, pulse_node=14
+        )
         spont = (t_arr >= 1000.0) & (t_arr < PULSE_ONSET_MS)
         base_mask = (t_arr >= 1400.0) & (t_arr < PULSE_ONSET_MS)
         resp_mask = (t_arr >= PULSE_ONSET_MS) & (t_arr <= 3200.0)
@@ -498,27 +538,38 @@ def _run_condition_seeds(
 
 
 def run_state_and_receptor_comparison(dataset: Dict[str, object]) -> Dict[str, object]:
-    """Compare Slow-wave, Wake, 5-HT2A, Shuffled, and Homogeneous EEG complexity."""
+    """Compare Slow-wave, Wake, 5-HT2A, Shuffled, and Homogeneous EEG complexity (dual E/I g_L)."""
     rng = np.random.default_rng(7)
     r_2a = dataset["receptors"]["5HT2a"]
     r_shuf = rng.permutation(r_2a)
     r_homo = np.full_like(r_2a, float(r_2a.mean()))
-    delta_el = DELTA_EL_CALIBRATED_MV
+    delta_el_e = DELTA_EL_E_MV
+    delta_el_i = DELTA_EL_I_MV
 
-    g_2a, el_2a = apply_5ht2a_modulation(r_2a, delta_el)
-    g_sh, el_sh = apply_5ht2a_modulation(r_shuf, delta_el)
-    g_ho, el_ho = apply_5ht2a_modulation(r_homo, delta_el)
+    m_2a = apply_5ht2a_dual_modulation(r_2a, delta_el_e, delta_el_i)
+    m_sh = apply_5ht2a_dual_modulation(r_shuf, delta_el_e, delta_el_i)
+    m_ho = apply_5ht2a_dual_modulation(r_homo, delta_el_e, delta_el_i)
+    base_ei = (G_L_BASE, E_L_E_BASE, G_L_BASE, E_L_I_BASE)
 
     specs = [
-        ("Slow-wave", 60.0, G_L_BASE, E_L_E_BASE),
-        ("Wake", 5.0, G_L_BASE, E_L_E_BASE),
-        ("5-HT2A", 5.0, g_2a, el_2a),
-        ("Shuffled", 5.0, g_sh, el_sh),
-        ("Homogeneous", 5.0, g_ho, el_ho),
+        ("Slow-wave", 60.0, *base_ei),
+        ("Wake", 5.0, *base_ei),
+        ("5-HT2A", 5.0, *m_2a),
+        ("Shuffled", 5.0, *m_sh),
+        ("Homogeneous", 5.0, *m_ho),
     ]
     seeds = (11, 22, 33, 44, 55)
-    out = {name: _run_condition_seeds(dataset, b_e, g_l, e_l, seeds) for name, b_e, g_l, e_l in specs}
-    return {"conditions": out, "r_2a": r_2a, "delta_el": delta_el, "n_seeds": len(seeds)}
+    out = {
+        name: _run_condition_seeds(dataset, b_e, gle, ele, gli, eli, seeds)
+        for name, b_e, gle, ele, gli, eli in specs
+    }
+    return {
+        "conditions": out,
+        "r_2a": r_2a,
+        "delta_el": delta_el_e,
+        "delta_el_i": delta_el_i,
+        "n_seeds": len(seeds),
+    }
 
 
 def _timing_label(t_vul: float, t_cpu: float) -> str:
@@ -567,7 +618,7 @@ def plot_martin2025_main(sweep_res: Dict[str, object], comp_res: Dict[str, objec
     mesh = ax.pcolormesh(el_edges, b_edges, sweep_res["lzc_grid"], cmap="viridis", shading="flat")
     ax.set_yticks(sweep_res["b_vals"])
     ax.set_yticklabels([f"{b:.0f}" for b in sweep_res["b_vals"]])
-    ax.set_xlabel("Coupled leak reversal $E_{L,e}$ (mV)  [$g_L$ co-varied]")
+    ax.set_xlabel("Coupled leak reversal $E_{L,e}$ (mV)  [$g_{L,e}, E_{L,i}, g_{L,i}$ co-varied]")
     ax.set_ylabel("Adaptation $b_e$ (pA)")
     ax.set_title(
         f"B. Spontaneous LZc — {sweep_res['device_used']} "
@@ -638,7 +689,7 @@ def plot_martin2025_paired_comparison(comp_res: Dict[str, object], ref_path: pat
         ),
         repro_title=(
             f"TVB Reproduction — DK68 Zerlaut2 "
-            f"(Wake vs. 5-HT2A K+ leak reduction, ΔE_L={comp_res['delta_el']:.1f} mV)"
+            f"(Wake vs. 5-HT2A dual E/I K+ leak blockade, ΔE_L,e={comp_res['delta_el']:.1f} / ΔE_L,i={comp_res['delta_el_i']:.1f} mV)"
         ),
         layout="vertical",
         figsize=(11.2, 8.8),

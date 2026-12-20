@@ -77,7 +77,7 @@ plt.show()
 # - **Simulation-Based Calibration (SBC)** rank uniformity and **90% HPD coverage**.
 
 # %%
-suite = z25.run_vbi_suite(data, n_train=3000, n_cal=600, epochs=90)
+suite = z25.run_vbi_suite(data, n_train=3000, n_cal=600, epochs=45, ensemble_size=3)
 metrics = z25.summarize_metrics(bench, suite)
 for name in ("MPR", "MPR_NSF", "RWW", "Epileptor2D"):
     m = metrics[name]

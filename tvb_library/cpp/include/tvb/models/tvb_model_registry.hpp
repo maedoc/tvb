@@ -575,9 +575,13 @@ class ModelRegistry {
       std::vector<std::string> p2 = zerlaut_base;
       p2.push_back("S_i");
       p2.insert(p2.end(), zerlaut_poly.begin(), zerlaut_poly.end());
+      p2.push_back("g_L_e");
+      p2.push_back("g_L_i");
       std::vector<float> d2 = zerlaut_base_defaults;
       d2.push_back(1.0f);
       d2.insert(d2.end(), zerlaut_poly_defaults.begin(), zerlaut_poly_defaults.end());
+      d2.push_back(0.0f);
+      d2.push_back(0.0f);
       add_handwritten(
           11, "ZerlautAdaptationSecondOrder", 8, 1, 2,
           {"E", "I", "C_ee", "C_ei", "C_ii", "W_e", "W_i", "ou_drift"},

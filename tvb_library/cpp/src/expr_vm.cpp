@@ -2515,6 +2515,49 @@ fn fp64_cody_erf_core(x: fp64, do_erfc: bool, rz: u32) -> fp64 {
 fn fp64_erf(x: fp64, rz: u32) -> fp64 { return fp64_cody_erf_core(x, false, rz); }
 fn fp64_erfc(x: fp64, rz: u32) -> fp64 { return fp64_cody_erf_core(x, true, rz); }
 
+fn tvb_f64_bits_to_fp64(b: vec2<u32>, rz: u32) -> fp64 {
+  let lo_w: u32 = b.x;
+  let hi_w: u32 = b.y;
+  let sbit: u32 = hi_w >> 31u;
+  let exp64: i32 = i32((hi_w >> 20u) & 0x7FFu);
+  let fhi: u32 = hi_w & 0xFFFFFu;
+  if (exp64 == 0x7FF) {
+    if ((fhi | lo_w) != 0u) { return fp64_nan(rz); }
+    return select(fp64_pos_inf(rz), fp64_neg(fp64_pos_inf(rz)), sbit != 0u);
+  }
+  if (exp64 == 0 && fhi == 0u && lo_w == 0u) {
+    return vec2<f32>(bitcast<f32>(sbit << 31u), 0.0);
+  }
+  let e_unb: i32 = select(exp64 - 1023, -1022, exp64 == 0);
+  if (e_unb > 127) {
+    return select(fp64_pos_inf(rz), fp64_neg(fp64_pos_inf(rz)), sbit != 0u);
+  }
+  if (e_unb < -149) {
+    return vec2<f32>(bitcast<f32>(sbit << 31u), 0.0);
+  }
+  let top21: u32 = select(1u << 20u, 0u, exp64 == 0) | fhi;
+  let c2: u32 = top21 >> 3u;
+  let c1: u32 = ((top21 & 7u) << 15u) | (lo_w >> 17u);
+  let c0: u32 = lo_w & 0x1FFFFu;
+  let acc: fp64 = fp64_add(
+    fp64_ldexp(fp64_from_float(f32(c2)), e_unb - 17),
+    fp64_add(
+      fp64_ldexp(fp64_from_float(f32(c1)), e_unb - 35),
+      fp64_ldexp(fp64_from_float(f32(c0)), e_unb - 52),
+      rz
+    ),
+    rz
+  );
+  return select(acc, fp64_neg(acc), sbit != 0u);
+}
+fn tvb_time_mod_64(t_ms_64: fp64, per: fp64, onset: fp64, rz: u32) -> fp64 {
+  if (fp64_gt(per, FP64_ZERO) && fp64_isfinite(per) && fp64_isfinite(onset)) {
+    let dt_rel: fp64 = fp64_sub(t_ms_64, onset, rz);
+    let q: fp64 = fp64_floor(fp64_div(dt_rel, per, rz), rz);
+    return fp64_sub(dt_rel, fp64_mul(q, per, rz), rz);
+  }
+  return FP64_ZERO;
+}
 fn tvb_log10_f(x: f32, rz: u32) -> f32 { return fp64_to_float(fp64_log10(fp64_from_float(x), rz)); }
 fn tvb_erf_f(x: f32, rz: u32) -> f32 { return fp64_to_float(fp64_erf(fp64_from_float(x), rz)); }
 fn tvb_erfc_f(x: f32, rz: u32) -> f32 { return fp64_to_float(fp64_erfc(fp64_from_float(x), rz)); }
@@ -3218,6 +3261,45 @@ inline fp64 fp64_cody_erf_core(fp64 x, bool do_erfc, uint rz) {
 inline fp64 fp64_erf(fp64 x, uint rz) { return fp64_cody_erf_core(x, false, rz); }
 inline fp64 fp64_erfc(fp64 x, uint rz) { return fp64_cody_erf_core(x, true, rz); }
 
+inline fp64 tvb_f64_bits_to_fp64(uint lo_w, uint hi_w, uint rz) {
+  const uint sbit = hi_w >> 31u;
+  const int exp64 = int((hi_w >> 20u) & 0x7FFu);
+  const uint fhi = hi_w & 0xFFFFFu;
+  if (exp64 == 0x7FF) {
+    if ((fhi | lo_w) != 0u) return fp64_nan(rz);
+    return (sbit != 0u) ? fp64_neg(fp64_pos_inf(rz)) : fp64_pos_inf(rz);
+  }
+  if (exp64 == 0 && fhi == 0u && lo_w == 0u) {
+    return metal::float2(as_type<float>(sbit << 31u), 0.0f);
+  }
+  const int e_unb = (exp64 == 0) ? -1022 : (exp64 - 1023);
+  if (e_unb > 127) {
+    return (sbit != 0u) ? fp64_neg(fp64_pos_inf(rz)) : fp64_pos_inf(rz);
+  }
+  if (e_unb < -149) {
+    return metal::float2(as_type<float>(sbit << 31u), 0.0f);
+  }
+  const uint top21 = ((exp64 == 0) ? 0u : (1u << 20u)) | fhi;
+  const uint c2 = top21 >> 3u;
+  const uint c1 = ((top21 & 7u) << 15u) | (lo_w >> 17u);
+  const uint c0 = lo_w & 0x1FFFFu;
+  const fp64 acc = fp64_add(
+      fp64_ldexp(fp64_from_float(float(c2)), e_unb - 17),
+      fp64_add(
+          fp64_ldexp(fp64_from_float(float(c1)), e_unb - 35),
+          fp64_ldexp(fp64_from_float(float(c0)), e_unb - 52),
+          rz),
+      rz);
+  return (sbit != 0u) ? fp64_neg(acc) : acc;
+}
+inline fp64 tvb_time_mod_64(fp64 t_ms_64, fp64 per, fp64 onset, uint rz) {
+  if (fp64_gt(per, FP64_ZERO) && fp64_isfinite(per) && fp64_isfinite(onset)) {
+    const fp64 dt_rel = fp64_sub(t_ms_64, onset, rz);
+    const fp64 q = fp64_floor(fp64_div(dt_rel, per, rz), rz);
+    return fp64_sub(dt_rel, fp64_mul(q, per, rz), rz);
+  }
+  return FP64_ZERO;
+}
 inline float tvb_log10_f(float x, uint rz) { return fp64_to_float(fp64_log10(fp64_from_float(x), rz)); }
 inline float tvb_erf_f(float x, uint rz) { return fp64_to_float(fp64_erf(fp64_from_float(x), rz)); }
 inline float tvb_erfc_f(float x, uint rz) { return fp64_to_float(fp64_erfc(fp64_from_float(x), rz)); }
@@ -3298,8 +3380,16 @@ std::string emit_expr_instr_rhs(const ExprProgram::Instr &ins, bool is_msl,
       return sel(cond, ld, zero_s);
     }
     case Op::Time:
-    case Op::TimeMod:
-      return zero_s;
+      return use_ds64 ? "t_ms_64" : "t_ms_f32";
+    case Op::TimeMod: {
+      const std::string a = reg(ins.a);
+      const std::string b = reg(ins.b);
+      if (use_ds64) {
+        return "tvb_time_mod_64(t_ms_64, " + a + ", " + b + ", rz)";
+      }
+      return "fp64_to_float(tvb_time_mod_64(t_ms_64, fp64_from_float(" + a +
+             "), fp64_from_float(" + b + "), rz))";
+    }
     case Op::Neg: {
       const std::string a = reg(ins.a);
       return use_ds64 ? ("fp64_neg(" + a + ")") : ("(-(" + a + "))");
@@ -3562,7 +3652,9 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
           "  const uint nm_total = n_nodes * n_modes;\n"
           "  const uint total = nm_total * B_batch;\n"
           "  const uint step_g = nwg.x * 64u;\n"
-          "  const bool use_ds64 = (ubo.flags.w & 1u) != 0u;\n";
+          "  const bool use_ds64 = (ubo.flags.w & 1u) != 0u;\n"
+          "  const fp64 t_ms_64 = tvb_f64_bits_to_fp64(pc.f0, pc.f1, rz);\n"
+          "  const float t_ms_f32 = fp64_to_float(t_ms_64);\n";
   } else {
     emit_wgsl_preamble(os);
     os << "\n@compute @workgroup_size(64, 1, 1)\n"
@@ -3588,7 +3680,9 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
           "  let nm_total: u32 = n_nodes * n_modes;\n"
           "  let total: u32 = nm_total * B_batch;\n"
           "  let step_g: u32 = nwg.x * 64u;\n"
-          "  let use_ds64: bool = (ubo.flags.w & 1u) != 0u;\n";
+          "  let use_ds64: bool = (ubo.flags.w & 1u) != 0u;\n"
+          "  let t_ms_64: fp64 = tvb_f64_bits_to_fp64(vec2<u32>(pc.f0, pc.f1), rz);\n"
+          "  let t_ms_f32: f32 = fp64_to_float(t_ms_64);\n";
   }
 
   auto emit_branch = [&](bool use_ds64) {

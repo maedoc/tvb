@@ -98,7 +98,7 @@ _MODEL_PARM_NAMES = {
         list(_MODEL_ZERLAUT_BASE) + list(_MODEL_ZERLAUT_POLY)
     ),
     "ZerlautAdaptationSecondOrder": (
-        list(_MODEL_ZERLAUT_BASE) + ["S_i"] + list(_MODEL_ZERLAUT_POLY)
+        list(_MODEL_ZERLAUT_BASE) + ["S_i"] + list(_MODEL_ZERLAUT_POLY) + ["g_L_e", "g_L_i"]
     ),
     "CerebellarMF": (
         list(_MODEL_CRBL_RUNTIME)

@@ -519,7 +519,7 @@ class ZerlautAdaptationFirstOrder(Model):
         """
         return self.TF(fe, fi, fe_ext, fi_ext, W, self.P_i, self.E_L_i)
 
-    def TF(self, fe, fi, fe_ext, fi_ext, W, P, E_L):
+    def TF(self, fe, fi, fe_ext, fi_ext, W, P, E_L, g_L=None):
         """
         transfer function for inhibitory population
         Inspired from the next repository :
@@ -531,13 +531,15 @@ class ZerlautAdaptationFirstOrder(Model):
         :param W: level of adaptation
         :param P: Polynome of neurons phenomenological threshold (order 9)
         :param E_L: leak reversal potential
+        :param g_L: optional leak conductance override (defaults to ``self.g_L``)
         :return: result of transfer function
         """
+        eff_gL = self.g_L if g_L is None else g_L
         mu_V, sigma_V, T_V = self.get_fluct_regime_vars(fe, fi, fe_ext, fi_ext, W, self.Q_e, self.tau_e, self.E_e,
                                                         self.Q_i, self.tau_i, self.E_i,
-                                                        self.g_L, self.C_m, E_L, self.N_tot,
+                                                        eff_gL, self.C_m, E_L, self.N_tot,
                                                         self.p_connect_e, self.p_connect_i, self.g, self.K_ext_e, self.K_ext_i)
-        V_thre = self.threshold_func(mu_V, sigma_V, T_V * self.g_L / self.C_m,
+        V_thre = self.threshold_func(mu_V, sigma_V, T_V * eff_gL / self.C_m,
                                      P[0], P[1], P[2], P[3], P[4], P[5], P[6], P[7], P[8], P[9])
         V_thre *= 1e3  # the threshold need to be in mv and not in Volt
         f_out = self.estimate_firing_rate(mu_V, sigma_V, T_V, V_thre)
@@ -670,6 +672,30 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
         Regional stimuli (``StimuliRegion``) are added directly to ``dE/dt`` in ``kHz/ms``
         rather than to the external synaptic input rate ``external_input_ex_ex``.
     """
+
+    g_L_e = NArray(
+        label=":math:`g_{Le}`",
+        default=numpy.array([0.0]),
+        domain=Range(lo=0.0, hi=100.0, step=0.1),
+        doc="""Optional excitatory leak conductance [nS]; values <= 0.05 inherit ``g_L``.""")
+
+    g_L_i = NArray(
+        label=":math:`g_{Li}`",
+        default=numpy.array([0.0]),
+        domain=Range(lo=0.0, hi=100.0, step=0.1),
+        doc="""Optional inhibitory leak conductance [nS]; values <= 0.05 inherit ``g_L``.""")
+
+    def _effective_g_L_e(self):
+        return numpy.where(self.g_L_e > 0.05, self.g_L_e, self.g_L)
+
+    def _effective_g_L_i(self):
+        return numpy.where(self.g_L_i > 0.05, self.g_L_i, self.g_L)
+
+    def TF_excitatory(self, fe, fi, fe_ext, fi_ext, W):
+        return self.TF(fe, fi, fe_ext, fi_ext, W, self.P_e, self.E_L_e, g_L=self._effective_g_L_e())
+
+    def TF_inhibitory(self, fe, fi, fe_ext, fi_ext, W):
+        return self.TF(fe, fi, fe_ext, fi_ext, W, self.P_i, self.E_L_i, g_L=self._effective_g_L_i())
 
     #  Used for phase-plane axis ranges and to bound random initial() conditions.
     state_variable_range = Final(
@@ -875,7 +901,7 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
             I_input_excitatory,
             W_e, self.Q_e, self.tau_e, self.E_e,
             self.Q_i, self.tau_i, self.E_i,
-            self.g_L, self.C_m, self.E_L_e, self.N_tot,
+            self._effective_g_L_e(), self.C_m, self.E_L_e, self.N_tot,
             self.p_connect_e, self.p_connect_i, self.g, self.K_ext_e, self.K_ext_i)
         derivative[5] = -W_e / self.tau_w_e + self.b_e * E + self.a_e * (mu_V - self.E_L_e) / self.tau_w_e
 
@@ -886,7 +912,7 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
             I_input_inhibitory,
             W_i, self.Q_e, self.tau_e, self.E_e,
             self.Q_i, self.tau_i, self.E_i,
-            self.g_L, self.C_m, self.E_L_i, self.N_tot,
+            self._effective_g_L_i(), self.C_m, self.E_L_i, self.N_tot,
             self.p_connect_e, self.p_connect_i, self.g, self.K_ext_e, self.K_ext_i)
         derivative[6] = -W_i / self.tau_w_i + self.b_i * I + self.a_i * (mu_V - self.E_L_i) / self.tau_w_i
 

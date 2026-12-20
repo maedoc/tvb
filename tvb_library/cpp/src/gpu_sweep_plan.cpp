@@ -2908,7 +2908,7 @@ struct SweepTapeRecorder {
   /// @brief Dispatch a standard `dfun` model evaluation kernel for subnet `s` and integration stage `stage`.
   /// @param s Subnet index.
   /// @param stage Integration stage index (passed in `pc.idx1`).
-  void dispatch_model(size_t s, uint32_t stage) {
+  void dispatch_model(size_t s, uint32_t stage, double t_ms = 0.0) {
     const CompiledSubnet &sn = net.subnets[s];
     const uint32_t nm =
         checked_mul_u32(static_cast<size_t>(sn.n_nodes),
@@ -2918,6 +2918,7 @@ struct SweepTapeRecorder {
     PushConstants pc{};
     pc.idx0 = static_cast<uint32_t>(s);
     pc.idx1 = stage;
+    write_f64_words(&pc.f0, t_ms);
     const uint32_t wg_x =
         (total / 64u) + (((total & 63u) != 0u) ? 1u : 0u);
     emit_pid(subnet_pid(s), pc, wg_x);
@@ -3506,11 +3507,12 @@ struct SweepTapeRecorder {
         if (sl.noise_active) {
           record_noise(s, sub_local, 0u);
         }
+        const double base_t = static_cast<double>(sub_local) * sn.dt;
         switch (sn.integrator) {
           case IntegratorKind::Euler:
           case IntegratorKind::EulerStochastic: {
             record_local_coupling(s, false);
-            dispatch_model(s, 0u);
+            dispatch_model(s, 0u, base_t);
             compute_barrier();
             record_integrate_op(s, 0u, sl.noise_active, has_sd);
             break;
@@ -3518,7 +3520,7 @@ struct SweepTapeRecorder {
           case IntegratorKind::Identity:
           case IntegratorKind::IdentityStochastic: {
             record_local_coupling(s, false);
-            dispatch_model(s, 0u);
+            dispatch_model(s, 0u, base_t);
             compute_barrier();
             record_integrate_op(s, 1u, sl.noise_active, has_sd);
             break;
@@ -3526,33 +3528,33 @@ struct SweepTapeRecorder {
           case IntegratorKind::Heun:
           case IntegratorKind::HeunStochastic: {
             record_local_coupling(s, false);
-            dispatch_model(s, 0u);
+            dispatch_model(s, 0u, base_t);
             compute_barrier();
             record_integrate_op(s, 2u, sl.noise_active, has_sd);
             record_local_coupling(s, true);
-            dispatch_model(s, 1u);
+            dispatch_model(s, 1u, base_t + sn.dt);
             compute_barrier();
             record_integrate_op(s, 3u, sl.noise_active, has_sd);
             break;
           }
           case IntegratorKind::RK4: {
             record_local_coupling(s, false);
-            dispatch_model(s, 0u);
+            dispatch_model(s, 0u, base_t);
             compute_barrier();
             record_integrate_op(s, 4u, false, false);
 
             record_local_coupling(s, true);
-            dispatch_model(s, 2u);
+            dispatch_model(s, 2u, base_t + 0.5 * sn.dt);
             compute_barrier();
             record_integrate_op(s, 5u, false, false);
 
             record_local_coupling(s, true);
-            dispatch_model(s, 3u);
+            dispatch_model(s, 3u, base_t + 0.5 * sn.dt);
             compute_barrier();
             record_integrate_op(s, 6u, false, false);
 
             record_local_coupling(s, true);
-            dispatch_model(s, 4u);
+            dispatch_model(s, 4u, base_t + sn.dt);
             compute_barrier();
             record_integrate_op(s, 7u, false, has_sd);
             break;
@@ -3619,7 +3621,7 @@ struct SweepTapeRecorder {
                 ? 1u
                 : 0u;
       }
-      dispatch_model(s, 0u);
+      dispatch_model(s, 0u, static_cast<double>(t1) * net.subnets[s].dt);
     }
     if (n_sn > 0u) compute_barrier();
 
@@ -3662,7 +3664,7 @@ struct SweepTapeRecorder {
       const CompiledSubnet &sn = net.subnets[s];
       if (sn.integrator == IntegratorKind::Heun ||
           sn.integrator == IntegratorKind::HeunStochastic) {
-        dispatch_model(s, 1u);
+        dispatch_model(s, 1u, (static_cast<double>(t1) + 1.0) * sn.dt);
         any_heun_model = true;
       }
     }
@@ -4447,7 +4449,7 @@ GpuPreparedBatchPlan prepare_gpu_batch_plan(
     const CompiledNetwork &net, const MonitorPlan &plan, const SweepConfig &cfg,
     const sweep_detail::SweepPrecomputed &pre, ArenaPlan &ap,
     const std::vector<size_t> &batch_rows, uint32_t b_stride,
-    uint32_t max_wg_x) {
+    uint32_t max_wg_x, bool force_ds64) {
   const uint32_t B_batch = static_cast<uint32_t>(batch_rows.size());
   // Enforce 16-row alignment on eff_stride when caller omits b_stride or provides an unaligned/too-small value.
   const uint32_t eff_stride =
@@ -4492,7 +4494,7 @@ GpuPreparedBatchPlan prepare_gpu_batch_plan(
       break;
     }
   }
-  ubo.flags[3] = dyn_ds64_flag;
+  ubo.flags[3] = dyn_ds64_flag | (force_ds64 ? 2u : 0u);
   ubo.tables_off[0] = ap.subnet_desc_off;
   ubo.tables_off[1] = ap.proj_desc_off;
   ubo.tables_off[2] = ap.stim_desc_off;

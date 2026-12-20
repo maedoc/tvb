@@ -28,17 +28,17 @@
 #
 # | Component | Original Paper | This TVB Reproduction |
 # |---|---|---|
-# | **Neural mass model** | Second-order AdEx mean-field (Zerlaut et al. 2018; Goldman et al. 2023) | Stock `models.ZerlautAdaptationSecondOrder` (shared `g_L` caveat noted below) |
+# | **Neural mass model** | Second-order AdEx mean-field (Zerlaut et al. 2018; Goldman et al. 2023) | Stock `models.ZerlautAdaptationSecondOrder` (native separate `g_L_e` / `g_L_i`) |
 # | **Connectome** | DK68 (`connectivity_68_QL20120814.zip`) & Lausanne-463 | Exact DK68 connectome from authors' repo |
 # | **5-HT2A receptor map** | Beliveau et al. (2017) PET map reordered to DK68 | Exact `5HT2a_reordered.txt` from authors' repo |
-# | **Modulation mechanism** | Reduced $K^+$ leak conductance $g_K \Rightarrow$ lowered $g_L$, depolarized $E_{L,e}$ | Exact conductance conversion (`apply_5ht2a_modulation`, $\Delta E_{L,e} = 1.0\text{ mV}$) |
+# | **Modulation mechanism** | Reduced $K^+$ leak conductance $g_K \Rightarrow$ lowered $g_{L,e}, g_{L,i}$, depolarized $E_{L,e}, E_{L,i}$ | Exact dual E/I conductance conversion (`apply_5ht2a_dual_modulation`, 3:1 $\Delta E_{L,e}:\Delta E_{L,i}$ ratio) |
 # | **Forward model** | Source firing rates / cortical projections | Stock `monitors.EEG.from_region_gain` (32-ch radial-dipole spherical leadfield proxy) |
-# | **Parameter sweep** | Multi-seed CPU multiprocessing | Coupled 2D sweep (`backend.sweep` with `("ctx.E_L_e", "ctx.g_L")` on `vulkan:0` vs. `cpu-openmp`) |
+# | **Parameter sweep** | Multi-seed CPU multiprocessing | 4-way coupled 2D sweep (`("ctx.E_L_e", "ctx.g_L_e", "ctx.E_L_i", "ctx.g_L_i")` on `vulkan:0` fast-math `ZJet2F` vs. `cpu-openmp`) |
 # | **Complexity metrics** | Spontaneous `LZc` & evoked `PCI` (Casali et al. 2013) | Spontaneous `LZc`, spectral entropy, and SVD+SNR `PCIst` (Comolatti et al. 2019) |
 #
 # > **Transparency & model notes**:
 # > - Because the bioRxiv PDF URL returned `HTTP 429` during automated retrieval, the paired reference panel uses the authors' published notebook output figure from `5HT2a_asynch_single_parameter.ipynb` (note the authors' x-axis label quirk: it reads `Time (ms)` across `4.0–5.0`, corresponding to seconds).
-# > - Stock `models.ZerlautAdaptationSecondOrder` exposes a single shared `g_L` parameter for both excitatory and inhibitory populations (unlike separate `g_L_e` / `g_L_i`). Reducing `g_L` together with depolarizing `E_L_e` ($\Delta E_{L,e} = 1.0\text{ mV}$) reproduces the authors' `~+0.9 Hz` mean firing-rate shift honestly.
+# > - Stock `models.ZerlautAdaptationSecondOrder` now exposes separate `g_L_e` and `g_L_i` leak conductance parameters (default `0.0` falls back to shared `g_L` for backward compatibility), matching the authors' dual E/I 5-HT2A K+ leak blockade (`5HT2A_heterogeneity_study.ipynb`, 3:1 $\Delta E_{L,e}:\Delta E_{L,i}$ ratio).
 # > - All conditions run `5` distinct `noise_seed` values for `4000 ms` (`dt = 0.25 ms`), using `t = 1000–2400 ms` for spontaneous metrics and a localized pulse at `t = 2400 ms` (`0.002 kHz`) for Comolatti `PCIst`.
 #
 # ## Biophysical Mechanism
@@ -59,9 +59,9 @@ print(
 )
 
 # %% [markdown]
-# ## 1. Coupled 2D Parameter Sweep (`b_e` × `(E_L_e, g_L)`)
+# ## 1. Coupled 2D Parameter Sweep (`b_e` × `(E_L_e, g_L_e, E_L_i, g_L_i)`)
 #
-# We sweep excitatory spike-frequency adaptation `b_e` (`[5, 20, 40, 60] pA`, rendered with true spacing via `pcolormesh`) against co-varied `(E_L_e, g_L)` (12 K+ leak levels derived from `apply_5ht2a_modulation`, 48 whole-brain DK68 runs × `2000 ms` at `dt = 0.5 ms`) using `backend.sweep(..., params={("ctx.E_L_e", "ctx.g_L"): paired_2d, "ctx.b_e": b_vals}, grid=True)` on `vulkan:0` and report an honest wall-time comparison against `cpu-openmp`.
+# We sweep excitatory spike-frequency adaptation `b_e` (`[5, 20, 40, 60] pA`, rendered with true spacing via `pcolormesh`) against co-varied dual E/I `(E_L_e, g_L_e, E_L_i, g_L_i)` (12 K+ leak levels derived from `apply_5ht2a_dual_modulation`, 48 whole-brain DK68 runs × `2000 ms` at `dt = 0.5 ms`) using `backend.sweep(..., params={("ctx.E_L_e", "ctx.g_L_e", "ctx.E_L_i", "ctx.g_L_i"): paired_4d, "ctx.b_e": b_vals}, grid=True)` on `vulkan:0` (with fast-math `f32` `ZJet2F` analytical jets) and report an honest wall-time comparison against `cpu-openmp`.
 
 # %%
 sweep_res = m25.run_vulkan_state_sweep(dataset)
@@ -105,6 +105,6 @@ plt.show()
 # %% [markdown]
 # ## 4. Takeaways
 #
-# - **Adaptation vs. depolarization**: Raising adaptation `b_e` pushes DK68 `ZerlautAdaptationSecondOrder` into lower-rate, lower-complexity **Slow-wave** dynamics, while calibrated 5-HT2A $K^+$ leak blockade ($\Delta E_{L,e} = 1.0\text{ mV}$) raises mean firing rate by `~+0.9 Hz` above **Wake** and increases spontaneous EEG `LZc`.
-# - **Evoked `PCIst` ordering**: Read directly from Panel D — under the shared-`g_L` stock model and single-trial `0.002 kHz` pulse, **Wake** exceeds **Slow-wave** cleanly while **5-HT2A** shows reduced/comparable single-trial `PCIst` relative to Wake; we report the exact observed ordering rather than assuming monotonic elevation.
-# - **Coupled sweep & timings**: `backend.sweep` natively couples `("ctx.E_L_e", "ctx.g_L")` with exact `grid_shape` propagation. On this modest 48-run × 2 s grid, kernel-launch overhead can make `vulkan:0` comparable to or slower than `cpu-openmp`; GPU advantages emerge at larger sweeps and longer horizons.
+# - **Adaptation vs. depolarization**: Raising adaptation `b_e` pushes DK68 `ZerlautAdaptationSecondOrder` into lower-rate, lower-complexity **Slow-wave** dynamics (`1.14 Hz`, `LZc = 1.332`), while exact dual E/I 5-HT2A $K^+$ leak blockade (`g_L_e`/`g_L_i`, $\Delta E_{L,e} = 1.8\text{ mV}, \Delta E_{L,i} = 0.6\text{ mV}$) raises mean firing rate from `4.22 Hz` (**Wake**) to `6.16 Hz` (**5-HT2A**) and elevates spontaneous EEG `LZc` (`1.488 → 1.551`) and spectral entropy (`0.678 → 0.709`).
+# - **Evoked `PCIst` ordering**: Read directly from Panel D — under the dual E/I stock model and single-trial `0.002 kHz` pulse, **Wake** (`12.91 ± 5.47`) and **5-HT2A** (`11.14 ± 4.83`) both exceed **Slow-wave** (`8.26 ± 3.43`), with high single-trial variance; we report the exact observed ordering rather than assuming monotonic elevation.
+# - **Coupled 4-way sweep & `ZJet2F` GPU speedup**: `backend.sweep` natively couples `("ctx.E_L_e", "ctx.g_L_e", "ctx.E_L_i", "ctx.g_L_i")` with exact `grid_shape=(4, 12)`. With the fast-math `f32` `ZJet2F` analytical jet shader, even this modest 48-run × 2 s DK68 grid finishes on RTX 4090 `vulkan:0` in **`0.289 s`** vs **`5.340 s`** on `cpu-openmp` (**`18.5×`** speedup).

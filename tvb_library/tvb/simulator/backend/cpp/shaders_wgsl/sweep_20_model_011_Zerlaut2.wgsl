@@ -1,8 +1,172 @@
 // @include "common/tvb_dfun_common.wgsl"
 
-// Handwritten WGSL model_id 11: ZerlautAdaptationSecondOrder (fp64)
+// Handwritten WGSL model_id 11: ZerlautAdaptationSecondOrder
 // Evaluates exact analytical 2nd-order Taylor jet of z_TF (eliminating the
-// 1e-8 finite-difference cancellation denominator across native fp64 & ds64).
+// 1e-8 finite-difference cancellation denominator).
+//   ubo.flags.w bit 1 (0x2): when set (:ds64), run emulated double-single ZJet2;
+//   otherwise run native f32 ZJet2F (~6-7 digits accuracy, >2x lower register pressure).
+// Optional per-population leak conductances: slots 50 (g_L_e), 51 (g_L_i) (> 0.05 overrides g_L).
+
+struct ZJet2F {
+  v: f32,
+  de: f32,
+  di: f32,
+  hee: f32,
+  hei: f32,
+  hii: f32,
+};
+
+fn zjf_const(c: f32) -> ZJet2F {
+  return ZJet2F(c, 0.0, 0.0, 0.0, 0.0, 0.0);
+}
+
+fn zjf_add(a: ZJet2F, b: ZJet2F) -> ZJet2F {
+  return ZJet2F(a.v + b.v, a.de + b.de, a.di + b.di, a.hee + b.hee, a.hei + b.hei, a.hii + b.hii);
+}
+
+fn zjf_sub(a: ZJet2F, b: ZJet2F) -> ZJet2F {
+  return ZJet2F(a.v - b.v, a.de - b.de, a.di - b.di, a.hee - b.hee, a.hei - b.hei, a.hii - b.hii);
+}
+
+fn zjf_mul(a: ZJet2F, b: ZJet2F) -> ZJet2F {
+  return ZJet2F(
+    a.v * b.v,
+    a.v * b.de + a.de * b.v,
+    a.v * b.di + a.di * b.v,
+    a.v * b.hee + a.hee * b.v + 2.0 * a.de * b.de,
+    a.v * b.hei + a.hei * b.v + a.de * b.di + a.di * b.de,
+    a.v * b.hii + a.hii * b.v + 2.0 * a.di * b.di
+  );
+}
+
+fn zjf_scale(a: ZJet2F, s: f32) -> ZJet2F {
+  return ZJet2F(a.v * s, a.de * s, a.di * s, a.hee * s, a.hei * s, a.hii * s);
+}
+
+fn zjf_div(a: ZJet2F, b: ZJet2F) -> ZJet2F {
+  let inv: f32 = 1.0 / b.v;
+  let inv2: f32 = inv * inv;
+  let rv: f32 = a.v * inv;
+  let rde: f32 = (a.de * b.v - a.v * b.de) * inv2;
+  let rdi: f32 = (a.di * b.v - a.v * b.di) * inv2;
+  return ZJet2F(
+    rv,
+    rde,
+    rdi,
+    (a.hee - (2.0 * rde * b.de + rv * b.hee)) * inv,
+    (a.hei - (rde * b.di + rdi * b.de + rv * b.hei)) * inv,
+    (a.hii - (2.0 * rdi * b.di + rv * b.hii)) * inv
+  );
+}
+
+fn zjf_sqrt(a: ZJet2F) -> ZJet2F {
+  let sv: f32 = sqrt(a.v);
+  let d1: f32 = 0.5 / sv;
+  let d2: f32 = -d1 / (2.0 * a.v);
+  return ZJet2F(
+    sv,
+    d1 * a.de,
+    d1 * a.di,
+    d1 * a.hee + d2 * a.de * a.de,
+    d1 * a.hei + d2 * a.de * a.di,
+    d1 * a.hii + d2 * a.di * a.di
+  );
+}
+
+// Numerical Recipes erfcc in pure f32: max fractional error < 1.2e-7 on (-inf, +inf).
+fn erfc_fast_f32(x: f32) -> f32 {
+  let z: f32 = abs(x);
+  if (z > 10.0) {
+    return select(0.0, 2.0, x < 0.0);
+  }
+  let t: f32 = 1.0 / (1.0 + 0.5 * z);
+  let poly: f32 = -1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 +
+      t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 +
+      t * (-0.82215223 + t * 0.17087277))))))));
+  let r: f32 = t * exp(-z * z + poly);
+  return select(r, 2.0 - r, x < 0.0);
+}
+
+fn zjf_erfc(u: ZJet2F) -> ZJet2F {
+  let val: f32 = erfc_fast_f32(u.v);
+  let u2: f32 = u.v * u.v;
+  let d1: f32 = select(-1.1283791670955126 * exp(-u2), 0.0, u2 > 80.0);
+  let d2: f32 = -2.0 * u.v * d1;
+  return ZJet2F(
+    val,
+    d1 * u.de,
+    d1 * u.di,
+    d1 * u.hee + d2 * u.de * u.de,
+    d1 * u.hei + d2 * u.de * u.di,
+    d1 * u.hii + d2 * u.di * u.di
+  );
+}
+
+fn z2_TF_jet_f32(
+    gL: f32, Cm: f32, Qe: f32, te: f32, Ee: f32, Qi: f32, ti: f32, Ei: f32,
+    Nt: f32, pce: f32, pci: f32, g: f32, Ke: f32, Ki: f32,
+    Fe0: f32, Fi0: f32, Fe_ext: f32, Fi_ext: f32, wad: f32, E_L: f32,
+    P: array<f32, 10>, muV0_out: ptr<function, f32>) -> ZJet2F {
+  let inv_q: f32 = 1.0e-3;
+  let Fe: ZJet2F = ZJet2F(Fe0, inv_q, 0.0, 0.0, 0.0, 0.0);
+  let Fi: ZJet2F = ZJet2F(Fi0, 0.0, inv_q, 0.0, 0.0, 0.0);
+
+  let eps: f32 = 1.0e-6;
+  let ke_fac: f32 = (1.0 - g) * pce * Nt;
+  let ki_fac: f32 = g * pci * Nt;
+  let fe: ZJet2F = zjf_add(zjf_scale(zjf_add(Fe, zjf_const(eps)), ke_fac), zjf_const(Fe_ext * Ke));
+  let fi: ZJet2F = zjf_add(zjf_scale(zjf_add(Fi, zjf_const(eps)), ki_fac), zjf_const(Fi_ext * Ki));
+
+  let muGe: ZJet2F = zjf_scale(fe, Qe * te);
+  let muGi: ZJet2F = zjf_scale(fi, Qi * ti);
+  let muG: ZJet2F = zjf_add(zjf_const(gL), zjf_add(muGe, muGi));
+  let Tm: ZJet2F = zjf_div(zjf_const(Cm), muG);
+  let numV: ZJet2F = zjf_sub(
+    zjf_add(zjf_scale(muGe, Ee), zjf_add(zjf_scale(muGi, Ei), zjf_const(gL * E_L))),
+    zjf_const(wad)
+  );
+  let muV: ZJet2F = zjf_div(numV, muG);
+  *muV0_out = muV.v;
+
+  let Ue: ZJet2F = zjf_mul(zjf_div(zjf_const(Qe), muG), zjf_sub(zjf_const(Ee), muV));
+  let Ui: ZJet2F = zjf_mul(zjf_div(zjf_const(Qi), muG), zjf_sub(zjf_const(Ei), muV));
+  let uete: ZJet2F = zjf_scale(Ue, te);
+  let uiti: ZJet2F = zjf_scale(Ui, ti);
+  let fe_ue2: ZJet2F = zjf_mul(fe, zjf_mul(uete, uete));
+  let fi_ui2: ZJet2F = zjf_mul(fi, zjf_mul(uiti, uiti));
+  let den_e: ZJet2F = zjf_add(zjf_const(te), Tm);
+  let den_i: ZJet2F = zjf_add(zjf_const(ti), Tm);
+  let q_e: ZJet2F = zjf_div(fe_ue2, den_e);
+  let q_i: ZJet2F = zjf_div(fi_ui2, den_i);
+
+  let sigV: ZJet2F = zjf_sqrt(zjf_scale(zjf_add(q_e, q_i), 0.5));
+  let tvn: ZJet2F = zjf_add(fe_ue2, fi_ui2);
+  let tvd: ZJet2F = zjf_add(q_e, q_i);
+  var tV: ZJet2F = zjf_const(1.0);
+  if (tvd.v != 0.0) {
+    tV = zjf_div(tvn, tvd);
+  }
+
+  let TvN: ZJet2F = zjf_scale(tV, gL / Cm);
+  let V: ZJet2F = zjf_scale(zjf_add(muV, zjf_const(60.0)), 0.1);
+  let S: ZJet2F = zjf_scale(zjf_sub(sigV, zjf_const(4.0)), 1.0 / 6.0);
+  let T: ZJet2F = zjf_sub(TvN, zjf_const(0.5));
+
+  var Vth: ZJet2F = zjf_const(P[0]);
+  Vth = zjf_add(Vth, zjf_scale(V, P[1]));
+  Vth = zjf_add(Vth, zjf_scale(S, P[2]));
+  Vth = zjf_add(Vth, zjf_scale(T, P[3]));
+  Vth = zjf_add(Vth, zjf_scale(zjf_mul(V, V), P[4]));
+  Vth = zjf_add(Vth, zjf_scale(zjf_mul(S, S), P[5]));
+  Vth = zjf_add(Vth, zjf_scale(zjf_mul(T, T), P[6]));
+  Vth = zjf_add(Vth, zjf_scale(zjf_mul(V, S), P[7]));
+  Vth = zjf_add(Vth, zjf_scale(zjf_mul(V, T), P[8]));
+  Vth = zjf_add(Vth, zjf_scale(zjf_mul(S, T), P[9]));
+  Vth = zjf_scale(Vth, 1000.0);
+
+  let arg: ZJet2F = zjf_div(zjf_sub(Vth, muV), zjf_scale(sigV, 1.4142135623730951));
+  return zjf_div(zjf_erfc(arg), zjf_scale(tV, 2.0));
+}
 
 struct ZJet2 {
   v: fp64,
@@ -202,6 +366,7 @@ fn main(
   let nm_total: u32 = n_nodes * n_modes;
   let total: u32 = nm_total * B_batch;
   let step_g: u32 = nwg.x * 64u;
+  let force_ds64: bool = (ubo.flags.w & 2u) != 0u;
 
   for (var tid: u32 = gid.x; tid < total; tid += step_g) {
     let nm: u32 = tid / B_batch;
@@ -211,36 +376,132 @@ fn main(
     let nb: u32 = nm * B_stride + row;
     let stride_sv: u32 = nm_total * B_stride;
 
-    let gL: fp64   = fp64_from_float(sim_f32(pk + 0u * B_stride));
-    let ELe: fp64  = fp64_from_float(sim_f32(pk + 1u * B_stride));
-    let ELi: fp64  = fp64_from_float(sim_f32(pk + 2u * B_stride));
-    let Cm: fp64   = fp64_from_float(sim_f32(pk + 3u * B_stride));
-    let be: fp64   = fp64_from_float(sim_f32(pk + 4u * B_stride));
-    let ae: fp64   = fp64_from_float(sim_f32(pk + 5u * B_stride));
-    let bi: fp64   = fp64_from_float(sim_f32(pk + 6u * B_stride));
-    let ai: fp64   = fp64_from_float(sim_f32(pk + 7u * B_stride));
-    let tw_e: fp64 = fp64_from_float(sim_f32(pk + 8u * B_stride));
-    let tw_i: fp64 = fp64_from_float(sim_f32(pk + 9u * B_stride));
-    let eE: fp64   = fp64_from_float(sim_f32(pk + 10u * B_stride));
-    let eI: fp64   = fp64_from_float(sim_f32(pk + 11u * B_stride));
-    let Qe: fp64   = fp64_from_float(sim_f32(pk + 12u * B_stride));
-    let Qi: fp64   = fp64_from_float(sim_f32(pk + 13u * B_stride));
-    let te: fp64   = fp64_from_float(sim_f32(pk + 14u * B_stride));
-    let ti: fp64   = fp64_from_float(sim_f32(pk + 15u * B_stride));
-    let Nt: fp64   = fp64_from_float(sim_f32(pk + 16u * B_stride));
-    let pce: fp64  = fp64_from_float(sim_f32(pk + 17u * B_stride));
-    let pci: fp64  = fp64_from_float(sim_f32(pk + 18u * B_stride));
-    let g: fp64    = fp64_from_float(sim_f32(pk + 19u * B_stride));
-    let Ke: fp64   = fp64_from_float(sim_f32(pk + 20u * B_stride));
-    let Ki: fp64   = fp64_from_float(sim_f32(pk + 21u * B_stride));
-    let T: fp64    = fp64_from_float(sim_f32(pk + 22u * B_stride));
-    let exex: fp64 = fp64_from_float(sim_f32(pk + 23u * B_stride));
-    let exin: fp64 = fp64_from_float(sim_f32(pk + 24u * B_stride));
-    let inex: fp64 = fp64_from_float(sim_f32(pk + 25u * B_stride));
-    let inin: fp64 = fp64_from_float(sim_f32(pk + 26u * B_stride));
-    let tou: fp64  = fp64_from_float(sim_f32(pk + 27u * B_stride));
-    let wn: fp64   = fp64_from_float(sim_f32(pk + 28u * B_stride));
-    let Si: fp64   = fp64_from_float(sim_f32(pk + 29u * B_stride));
+    let gL_f: f32   = sim_f32(pk + 0u * B_stride);
+    let ELe_f: f32  = sim_f32(pk + 1u * B_stride);
+    let ELi_f: f32  = sim_f32(pk + 2u * B_stride);
+    let Cm_f: f32   = sim_f32(pk + 3u * B_stride);
+    let be_f: f32   = sim_f32(pk + 4u * B_stride);
+    let ae_f: f32   = sim_f32(pk + 5u * B_stride);
+    let bi_f: f32   = sim_f32(pk + 6u * B_stride);
+    let ai_f: f32   = sim_f32(pk + 7u * B_stride);
+    let tw_e_f: f32 = sim_f32(pk + 8u * B_stride);
+    let tw_i_f: f32 = sim_f32(pk + 9u * B_stride);
+    let eE_f: f32   = sim_f32(pk + 10u * B_stride);
+    let eI_f: f32   = sim_f32(pk + 11u * B_stride);
+    let Qe_f: f32   = sim_f32(pk + 12u * B_stride);
+    let Qi_f: f32   = sim_f32(pk + 13u * B_stride);
+    let te_f: f32   = sim_f32(pk + 14u * B_stride);
+    let ti_f: f32   = sim_f32(pk + 15u * B_stride);
+    let Nt_f: f32   = sim_f32(pk + 16u * B_stride);
+    let pce_f: f32  = sim_f32(pk + 17u * B_stride);
+    let pci_f: f32  = sim_f32(pk + 18u * B_stride);
+    let g_f: f32    = sim_f32(pk + 19u * B_stride);
+    let Ke_f: f32   = sim_f32(pk + 20u * B_stride);
+    let Ki_f: f32   = sim_f32(pk + 21u * B_stride);
+    let T_f: f32    = sim_f32(pk + 22u * B_stride);
+    let exex_f: f32 = sim_f32(pk + 23u * B_stride);
+    let exin_f: f32 = sim_f32(pk + 24u * B_stride);
+    let inex_f: f32 = sim_f32(pk + 25u * B_stride);
+    let inin_f: f32 = sim_f32(pk + 26u * B_stride);
+    let tou_f: f32  = sim_f32(pk + 27u * B_stride);
+    let wn_f: f32   = sim_f32(pk + 28u * B_stride);
+    let Si_f: f32   = sim_f32(pk + 29u * B_stride);
+    var gLe_raw_f: f32 = 0.0;
+    var gLi_raw_f: f32 = 0.0;
+    if (n_parm > 50u) { gLe_raw_f = sim_f32(pk + 50u * B_stride); }
+    if (n_parm > 51u) { gLi_raw_f = sim_f32(pk + 51u * B_stride); }
+    let gLe_f: f32 = select(gL_f, gLe_raw_f, gLe_raw_f > 0.05);
+    let gLi_f: f32 = select(gL_f, gLi_raw_f, gLi_raw_f > 0.05);
+
+    let E_f: f32   = sim_f32(x_base + 0u * stride_sv + nb);
+    let I_f: f32   = sim_f32(x_base + 1u * stride_sv + nb);
+    let Cee_f: f32 = sim_f32(x_base + 2u * stride_sv + nb);
+    let Cei_f: f32 = sim_f32(x_base + 3u * stride_sv + nb);
+    let Cii_f: f32 = sim_f32(x_base + 4u * stride_sv + nb);
+    let We_f: f32  = sim_f32(x_base + 5u * stride_sv + nb);
+    let Wi_f: f32  = sim_f32(x_base + 6u * stride_sv + nb);
+    let ou_f: f32  = sim_f32(x_base + 7u * stride_sv + nb);
+
+    let c0_f: f32 = sim_f32(c_base + 0u * stride_sv + nb);
+    var lc_E_f: f32 = 0.0;
+    if (has_lc != 0u && n_lc >= 1u) { lc_E_f = sim_f32(lc_base + 0u * stride_sv + nb); }
+    var lc_I_f: f32 = 0.0;
+    if (has_lc != 0u && n_lc >= 2u) { lc_I_f = sim_f32(lc_base + 1u * stride_sv + nb); }
+
+    if (!force_ds64) {
+      let Ne_f: f32 = Nt_f * (1.0 - g_f);
+      let Ni_f: f32 = Nt_f * g_f;
+      var Pe_f: array<f32, 10>;
+      var Pi_f: array<f32, 10>;
+      for (var k: u32 = 0u; k < 10u; k += 1u) {
+        Pe_f[k] = sim_f32(pk + (30u + k) * B_stride);
+        Pi_f[k] = sim_f32(pk + (40u + k) * B_stride);
+      }
+      let E_in_ex_f: f32 = max(c0_f + lc_E_f + exex_f + wn_f * ou_f, 0.0);
+      let I_in_ex_f: f32 = max(Si_f * c0_f + lc_E_f + inex_f + wn_f * ou_f, 0.0);
+      let E_in_in_f: f32 = lc_I_f + exin_f;
+      let I_in_in_f: f32 = lc_I_f + inin_f;
+      var muV_e_f: f32 = 0.0;
+      var muV_i_f: f32 = 0.0;
+      let te_jf: ZJet2F = z2_TF_jet_f32(
+          gLe_f, Cm_f, Qe_f, te_f, eE_f, Qi_f, ti_f, eI_f, Nt_f, pce_f, pci_f, g_f, Ke_f, Ki_f,
+          E_f, I_f, E_in_ex_f, E_in_in_f, We_f, ELe_f, Pe_f, &muV_e_f);
+      let ti_jf: ZJet2F = z2_TF_jet_f32(
+          gLi_f, Cm_f, Qe_f, te_f, eE_f, Qi_f, ti_f, eI_f, Nt_f, pce_f, pci_f, g_f, Ke_f, Ki_f,
+          E_f, I_f, I_in_ex_f, I_in_in_f, Wi_f, ELi_f, Pi_f, &muV_i_f);
+      let invT_f: f32 = 1.0 / T_f;
+      let dE_f: f32 = ((te_jf.v - E_f) + 0.5 * Cee_f * te_jf.hee + Cei_f * te_jf.hei + 0.5 * Cii_f * te_jf.hii) * invT_f;
+      let dI_f: f32 = ((ti_jf.v - I_f) + 0.5 * Cee_f * ti_jf.hee + Cei_f * ti_jf.hei + 0.5 * Cii_f * ti_jf.hii) * invT_f;
+      let dCee_f: f32 = (te_jf.v * (invT_f - te_jf.v) / Ne_f + (te_jf.v - E_f) * (te_jf.v - E_f) +
+                         2.0 * Cee_f * te_jf.de + 2.0 * Cei_f * te_jf.di - 2.0 * Cee_f) * invT_f;
+      let dCei_f: f32 = ((te_jf.v - E_f) * (ti_jf.v - I_f) + Cee_f * ti_jf.de + Cei_f * te_jf.de +
+                         Cei_f * ti_jf.di + Cii_f * te_jf.di - 2.0 * Cei_f) * invT_f;
+      let dCii_f: f32 = (ti_jf.v * (invT_f - ti_jf.v) / Ni_f + (ti_jf.v - I_f) * (ti_jf.v - I_f) +
+                         2.0 * Cii_f * ti_jf.di + 2.0 * Cei_f * ti_jf.de - 2.0 * Cii_f) * invT_f;
+      let dWe_f: f32 = -We_f / tw_e_f + be_f * E_f + ae_f * (muV_e_f - ELe_f) / tw_e_f;
+      let dWi_f: f32 = -Wi_f / tw_i_f + bi_f * I_f + ai_f * (muV_i_f - ELi_f) / tw_i_f;
+      sim_store_f32(dx_base + 0u * stride_sv + nb, dE_f);
+      sim_store_f32(dx_base + 1u * stride_sv + nb, dI_f);
+      sim_store_f32(dx_base + 2u * stride_sv + nb, dCee_f);
+      sim_store_f32(dx_base + 3u * stride_sv + nb, dCei_f);
+      sim_store_f32(dx_base + 4u * stride_sv + nb, dCii_f);
+      sim_store_f32(dx_base + 5u * stride_sv + nb, dWe_f);
+      sim_store_f32(dx_base + 6u * stride_sv + nb, dWi_f);
+      sim_store_f32(dx_base + 7u * stride_sv + nb, -ou_f / tou_f);
+      continue;
+    }
+
+    let gLe: fp64  = fp64_from_float(gLe_f);
+    let gLi: fp64  = fp64_from_float(gLi_f);
+    let ELe: fp64  = fp64_from_float(ELe_f);
+    let ELi: fp64  = fp64_from_float(ELi_f);
+    let Cm: fp64   = fp64_from_float(Cm_f);
+    let be: fp64   = fp64_from_float(be_f);
+    let ae: fp64   = fp64_from_float(ae_f);
+    let bi: fp64   = fp64_from_float(bi_f);
+    let ai: fp64   = fp64_from_float(ai_f);
+    let tw_e: fp64 = fp64_from_float(tw_e_f);
+    let tw_i: fp64 = fp64_from_float(tw_i_f);
+    let eE: fp64   = fp64_from_float(eE_f);
+    let eI: fp64   = fp64_from_float(eI_f);
+    let Qe: fp64   = fp64_from_float(Qe_f);
+    let Qi: fp64   = fp64_from_float(Qi_f);
+    let te: fp64   = fp64_from_float(te_f);
+    let ti: fp64   = fp64_from_float(ti_f);
+    let Nt: fp64   = fp64_from_float(Nt_f);
+    let pce: fp64  = fp64_from_float(pce_f);
+    let pci: fp64  = fp64_from_float(pci_f);
+    let g: fp64    = fp64_from_float(g_f);
+    let Ke: fp64   = fp64_from_float(Ke_f);
+    let Ki: fp64   = fp64_from_float(Ki_f);
+    let T: fp64    = fp64_from_float(T_f);
+    let exex: fp64 = fp64_from_float(exex_f);
+    let exin: fp64 = fp64_from_float(exin_f);
+    let inex: fp64 = fp64_from_float(inex_f);
+    let inin: fp64 = fp64_from_float(inin_f);
+    let tou: fp64  = fp64_from_float(tou_f);
+    let wn: fp64   = fp64_from_float(wn_f);
+    let Si: fp64   = fp64_from_float(Si_f);
     let Ne: fp64   = fp64_mul(Nt, fp64_sub(FP64_ONE, g));
     let Ni: fp64   = fp64_mul(Nt, g);
 
@@ -251,24 +512,18 @@ fn main(
       Pi[k] = fp64_from_float(sim_f32(pk + (40u + k) * B_stride));
     }
 
-    let E: fp64   = fp64_from_float(sim_f32(x_base + 0u * stride_sv + nb));
-    let I: fp64   = fp64_from_float(sim_f32(x_base + 1u * stride_sv + nb));
-    let Cee: fp64 = fp64_from_float(sim_f32(x_base + 2u * stride_sv + nb));
-    let Cei: fp64 = fp64_from_float(sim_f32(x_base + 3u * stride_sv + nb));
-    let Cii: fp64 = fp64_from_float(sim_f32(x_base + 4u * stride_sv + nb));
-    let We: fp64  = fp64_from_float(sim_f32(x_base + 5u * stride_sv + nb));
-    let Wi: fp64  = fp64_from_float(sim_f32(x_base + 6u * stride_sv + nb));
-    let ou: fp64  = fp64_from_float(sim_f32(x_base + 7u * stride_sv + nb));
+    let E: fp64   = fp64_from_float(E_f);
+    let I: fp64   = fp64_from_float(I_f);
+    let Cee: fp64 = fp64_from_float(Cee_f);
+    let Cei: fp64 = fp64_from_float(Cei_f);
+    let Cii: fp64 = fp64_from_float(Cii_f);
+    let We: fp64  = fp64_from_float(We_f);
+    let Wi: fp64  = fp64_from_float(Wi_f);
+    let ou: fp64  = fp64_from_float(ou_f);
 
-    let c0_v: fp64 = fp64_from_float(sim_f32(c_base + 0u * stride_sv + nb));
-    var lc_E: fp64 = FP64_ZERO;
-    if (has_lc != 0u && n_lc >= 1u) {
-      lc_E = fp64_from_float(sim_f32(lc_base + 0u * stride_sv + nb));
-    }
-    var lc_I: fp64 = FP64_ZERO;
-    if (has_lc != 0u && n_lc >= 2u) {
-      lc_I = fp64_from_float(sim_f32(lc_base + 1u * stride_sv + nb));
-    }
+    let c0_v: fp64 = fp64_from_float(c0_f);
+    let lc_E: fp64 = fp64_from_float(lc_E_f);
+    let lc_I: fp64 = fp64_from_float(lc_I_f);
 
     var E_in_ex: fp64 = fp64_add(fp64_add(c0_v, lc_E), fp64_add(exex, fp64_mul(wn, ou)));
     if (fp64_lt(E_in_ex, FP64_ZERO)) {
@@ -291,6 +546,7 @@ fn main(
       var in_in: fp64;
       var w_cur: fp64;
       var el_cur: fp64;
+      var gL_cur: fp64 = gLe;
       if (pass_idx == 0u) {
         for (var k: u32 = 0u; k < 10u; k += 1u) {
           P_cur[k] = Pe[k];
@@ -299,6 +555,7 @@ fn main(
         in_in = E_in_in;
         w_cur = We;
         el_cur = ELe;
+        gL_cur = gLe;
       } else {
         for (var k: u32 = 0u; k < 10u; k += 1u) {
           P_cur[k] = Pi[k];
@@ -307,10 +564,11 @@ fn main(
         in_in = I_in_in;
         w_cur = Wi;
         el_cur = ELi;
+        gL_cur = gLi;
       }
       var muV_tmp: fp64 = FP64_ZERO;
       let j_cur: ZJet2 = z2_TF_jet(
-          gL, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki,
+          gL_cur, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki,
           E, I, in_ex, in_in, w_cur, el_cur, P_cur, &muV_tmp);
       if (pass_idx == 0u) {
         te_j = j_cur;

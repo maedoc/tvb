@@ -89,14 +89,15 @@ plt.show()
 # ## Key Takeaways
 # - **Single-GPU high-density exploration**: TVB's `sweep(..., grid=True, device="vulkan:0")` with coupled
 #   sweep axes evaluates **2,048** coupled 68-region `ZerlautAdaptationSecondOrder` simulations (`2.5 s` each,
-#   `dt = 0.5 ms`, `retain_traces=False, features=("mean", "std")`) on one RTX 4090 in **116.7 s**,
+#   `dt = 0.5 ms`, `retain_traces=False, features=("mean", "std")`) on one RTX 4090 in **1.60 s** (`0.89 s` + `0.71 s`,
+#   **`1,147–1,452 pts/s`**; down from `116.7 s` before the fast-math `f32` `ZJet2F` analytical jet shader),
 #   returning online GPU `grid_view("mean"/"std")` directly.
 # - **Balanced E/I external drive eliminates artifacts**: Sweeping `external_input_ex_ex` and
 #   `external_input_in_ex` together removes the previous unbalanced yellow-bar artifact and reveals a smooth
-#   `(ν_ext, b_e)` boundary separating `AI (Wake)` (`37/1024` pts in `(b_e, G)`, `56/1024` pts in `(ν_ext, b_e)`)
-#   from `Up-Down (SWS)` (`987/1024` and `968/1024` pts; `0` pts met the strict global-mean `Quiescent`/`Locked`
+#   `(ν_ext, b_e)` boundary separating `AI (Wake)` (`36/1024` pts in `(b_e, G)`, `57/1024` pts in `(ν_ext, b_e)`)
+#   from `Up-Down (SWS)` (`988/1024` and `967/1024` pts; `0` pts met the strict global-mean `Quiescent`/`Locked`
 #   thresholds, though individual regions exhibit sparse bursting at low drive and hub locking at high `G`/`ν_ext`).
-# - **Fair warmed-up GPU vs. CPU crossover**: With identical `warmup=True` and `grid_view("mean")` calls,
-#   CPU OpenMP leads at `N = 16, 64, 256` (`0.34×`, `0.27×`, `0.63×`), while RTX 4090 Vulkan pulls ahead at
-#   **`N = 1024`** (**`174.7` vs `88.8 pts/s`, `1.97×` speedup**), even though `model_011_Zerlaut2.wgsl` runs
-#   software-emulated double-double `fp64` `ZJet2` `erfc`.
+# - **Fast-math `ZJet2F` GPU vs. CPU scaling**: With identical `warmup=True` and `grid_view("mean")` calls,
+#   the fast-math `f32` `ZJet2F` tier in `model_011_Zerlaut2.wgsl` puts RTX 4090 Vulkan ahead across **all** tested
+#   sizes: **`N = 16` (`8.70×`)**, **`N = 64` (`8.66×`)**, **`N = 256` (`44.71×`)**, and **`N = 1024` (`71.59×`,
+#   `7,038.2` vs `98.3 pts/s`)** — compared to `1.97×` (`174.7 pts/s`) under software-emulated double-double `fp64` `ZJet2`.

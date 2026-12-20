@@ -4984,6 +4984,7 @@ _HANDWRITTEN_MODEL_SPECS = (
             "S_i",
             *(f"P_e:{k}" for k in range(10)),
             *(f"P_i:{k}" for k in range(10)),
+            "g_L_e", "g_L_i",
         ),
     },
     {

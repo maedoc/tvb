@@ -40,7 +40,7 @@
 # | Cohort & PET data | ADNI HC/MCI/AD fMRI, dMRI, AV45/AV1451 PET | Template 76-region TVB connectome + synthetic DMN $A\beta$ & Braak $\tau$ proxies |
 # | Neural mass model | AD-adapted DMF (`DMF_AD.py`, Deco 2014) | Stochastic `models.SupHopf` ($\omega = 2\pi\cdot 0.05\times 10^{-3}$ rad/ms, `dt=1 ms`) |
 # | Forward BOLD model | Friston/Stephan Balloon-Windkessel | `tvb.analyzers.fmri_balloon.apply_balloon_windkessel` (`TR = 720 ms`, `120–140 s` series) |
-# | Global sweep | CPU 1D $G$ sweep | Stochastic 2D `(G, a_0)` grid sweep (`144 × 120 s` on `cpu-openmp`; `HeunStochastic` on `vulkan:0` stalled) |
+# | Global sweep | CPU 1D $G$ sweep | Stochastic 2D `(G, a_0)` grid sweep (`144 × 120 s` on `vulkan:0`, auto-Philox RNG) |
 # | Fitting / comparison | phFCD KS across $A\beta+\tau$, $A\beta$, $\tau$, BEI | Native `tvb.simulator.fit.FitProblem` + `FCPearsonTarget` + 5-seed stage ablations (`mean ± SD`) |
 
 # %%
@@ -56,13 +56,13 @@ for st in ("HC", "MCI", "AD"):
 # %% [markdown]
 # ## 1. Stochastic 2D Grid Sweep — Global Coupling $G$ vs. Bifurcation Offset $a_0$
 #
-# We evaluate a $12 \times 12 = 144$ grid of stochastic `SupHopf` whole-brain simulations (`120 s` each at `dt = 1.0 ms`, `omega = 2π·0.05e-3 rad/ms` resting-state fMRI scale; note `SupHopf.omega` GUI `Range` docstring starts at `0.05`) with heterogeneous initial phases on **`cpu-openmp`** (note: `HeunStochastic` on `vulkan:0` stalled on `SupHopf` in this build, while `HeunDeterministic` on `vulkan:0` succeeded cleanly in ~30 s), converting neural activity to BOLD with `apply_balloon_windkessel` and mapping the phase-FCD KS landscape.
+# We evaluate a $12 \times 12 = 144$ grid of stochastic `SupHopf` whole-brain simulations (`120 s` each at `dt = 1.0 ms`, `omega = 2π·0.05e-3 rad/ms` resting-state fMRI scale; note `SupHopf.omega` GUI `Range` docstring starts at `0.05`) with heterogeneous initial phases on **`vulkan:0`** (where TVB automatically promotes unset `rng_mode` to counter-based **Philox4x32** for parallel GPU execution), converting neural activity to BOLD with `apply_balloon_windkessel` and mapping the phase-FCD KS landscape.
 
 # %%
 sweep_res = p23.run_vulkan_2d_grid_sweep(data, targets)
 print(
     f"Sweep ({sweep_res['n_runs']} runs × {sweep_res['nstep']} steps): "
-    f"device_used={sweep_res['device_used']} ({sweep_res['cpu_s']:.2f} s)"
+    f"device_used={sweep_res['device_used']} ({sweep_res['gpu_s']:.2f} s)"
 )
 print(
     f"phFCD KS range: [{sweep_res['ks_map'].min():.3f}, {sweep_res['ks_map'].max():.3f}] | "

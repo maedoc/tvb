@@ -198,6 +198,10 @@ TVB_HW_NOINLINE static void dfun_zerlaut2(
       Pe[k] = (double)pk[(30 + k) * W + i];
       Pi[k] = (double)pk[(40 + k) * W + i];
     }
+    double gLe_raw = (n_parm > 50) ? (double)pk[50 * W + i] : 0.0;
+    double gLi_raw = (n_parm > 51) ? (double)pk[51 * W + i] : 0.0;
+    double gLe = (gLe_raw > 0.05) ? gLe_raw : gL;
+    double gLi = (gLi_raw > 0.05) ? gLi_raw : gL;
     double E = (double)E0[i], I = (double)I0[i], Cee = (double)Cee0[i],
            Cei = (double)Cei0[i], Cii = (double)Cii0[i];
     double We = (double)We0[i], Wi = (double)Wi0[i], ou = (double)ou0[i];
@@ -213,11 +217,11 @@ TVB_HW_NOINLINE static void dfun_zerlaut2(
     double E_in_in = lc_I + exin;
     double I_in_in = lc_I + inin;
     auto TF_e = [&](double fe, double fi, double fext, double fixt, double Wx) {
-      return z_TF(gL, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki, fe,
+      return z_TF(gLe, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki, fe,
                   fi, fext, fixt, Wx, ELe, Pe);
     };
     auto TF_i = [&](double fe, double fi, double fext, double fixt, double Wx) {
-      return z_TF(gL, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki, fe,
+      return z_TF(gLi, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki, fe,
                   fi, fext, fixt, Wx, ELi, Pi);
     };
     double _TF_e = TF_e(E, I, E_in_ex, E_in_in, We);
@@ -301,10 +305,10 @@ TVB_HW_NOINLINE static void dfun_zerlaut2(
                  2.0 * Cii * dfi_TF_i + 2.0 * Cei * dfe_TF_i - 2.0 * Cii) /
                 T);
     double muV_e, muV_i, sig_d, tv_d;
-    z_fluct_muV(gL, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki, E, I,
+    z_fluct_muV(gLe, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki, E, I,
                 E_in_ex, E_in_in, We, ELe, muV_e, sig_d, tv_d);
     dWe0[i] = (float)(-We / tw_e + be * E + ae * (muV_e - ELe) / tw_e);
-    z_fluct_muV(gL, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki, E, I,
+    z_fluct_muV(gLi, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki, E, I,
                 I_in_ex, I_in_in, Wi, ELi, muV_i, sig_d, tv_d);
     dWi0[i] = (float)(-Wi / tw_i + bi * I + ai * (muV_i - ELi) / tw_i);
     dou0[i] = (float)(-ou / tou);
@@ -994,6 +998,10 @@ static inline void dfun_zerlaut2_ad(
     Pe[k] = D2(D1(rd(pk[30 + k])));
     Pi[k] = D2(D1(rd(pk[40 + k])));
   }
+  const Inner gLe_raw = (n_parm > 50) ? rd(pk[50]) : Inner(0.0);
+  const Inner gLi_raw = (n_parm > 51) ? rd(pk[51]) : Inner(0.0);
+  const Inner gLe = (static_cast<double>(tvb::ad::tvb_primal(gLe_raw)) > 0.05) ? gLe_raw : gL;
+  const Inner gLi = (static_cast<double>(tvb::ad::tvb_primal(gLi_raw)) > 0.05) ? gLi_raw : gL;
 
   const Inner E = rd(x[(size_t)0 * (size_t)n_node * sw + nb]);
   const Inner I = rd(x[(size_t)1 * (size_t)n_node * sw + nb]);
@@ -1028,11 +1036,11 @@ static inline void dfun_zerlaut2_ad(
 
   auto lift = [](const Inner &v) { return D2(D1(v)); };
   const D2 tf_e2 = z_TF_ad<D2>(
-      lift(gL), lift(Cm), lift(Qe), lift(te), lift(eE), lift(Qi), lift(ti),
+      lift(gLe), lift(Cm), lift(Qe), lift(te), lift(eE), lift(Qi), lift(ti),
       lift(eI), lift(Nt), lift(pce), lift(pci), lift(g), lift(Ke), lift(Ki),
       fe_d, fi_d, lift(E_in_ex), lift(E_in_in), lift(We), lift(ELe), Pe);
   const D2 tf_i2 = z_TF_ad<D2>(
-      lift(gL), lift(Cm), lift(Qe), lift(te), lift(eE), lift(Qi), lift(ti),
+      lift(gLi), lift(Cm), lift(Qe), lift(te), lift(eE), lift(Qi), lift(ti),
       lift(eI), lift(Nt), lift(pce), lift(pci), lift(g), lift(Ke), lift(Ki),
       fe_d, fi_d, lift(I_in_ex), lift(I_in_in), lift(Wi), lift(ELi), Pi);
 
@@ -1053,10 +1061,10 @@ static inline void dfun_zerlaut2_ad(
   const Inner d2fifi_i = tf_i2.dot[1].dot[1];
 
   Inner muV_e, sig_d, tv_d;
-  z_fluct_muV_ad<Inner>(gL, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki,
+  z_fluct_muV_ad<Inner>(gLe, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki,
                         E, I, E_in_ex, E_in_in, We, ELe, muV_e, sig_d, tv_d);
   Inner muV_i;
-  z_fluct_muV_ad<Inner>(gL, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki,
+  z_fluct_muV_ad<Inner>(gLi, Cm, Qe, te, eE, Qi, ti, eI, Nt, pce, pci, g, Ke, Ki,
                         E, I, I_in_ex, I_in_in, Wi, ELi, muV_i, sig_d, tv_d);
 
   dx[(size_t)0 * (size_t)n_node * sw + nb] = tvb::ad::tvb_cast_scalar<Scalar>(
