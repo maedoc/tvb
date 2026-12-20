@@ -181,6 +181,18 @@ examples.
 .. _Reproduce Gast et al. 2024 PNAS Figures: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_figure_Gast_2024_PNAS.ipynb
 .. _Wilson-Cowan Neural Mass Phase-Plane Analysis: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/remake_figure_WilsonCowan.ipynb
 .. _Custom Robinson Corticothalamic DDE Model and EEG Spectra: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/custom_model_robinson_eeg_spectra.ipynb
+.. _Reproduce Lorenzi et al. 2025 Cerebellar cMF-TVB Mosaic: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_Lorenzi_2025_cerebellar_mosaic.ipynb
+.. _Reproduce Mindlin et al. 2026 Homeostatic Inhibitory Plasticity: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_Mindlin_2026_homeostatic_plasticity.ipynb
+.. _Reproduce Forrester et al. 2024 Electrical Synapses: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_Forrester_2024_electrical_synapses.ipynb
+.. _Reproduce Tian et al. 2026 Unified TUS-TMS Plasticity: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_Tian_2026_tfus_tms_plasticity.ipynb
+.. _Reproduce Chen et al. 2026 Opposing EC-FC Gradients: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_Chen_2026_opposing_ec_fc_gradients.ipynb
+.. _Reproduce Jirsa 2009 Neural Field Dynamics with Delays: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_Jirsa_2009_neural_field_delays.ipynb
+.. _Reproduce Pille et al. 2026 Differentiable Whole-Brain Parameter Estimation: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_Pille_2026_differentiable_whole_brain_fit.ipynb
+.. _Reproduce Kashyap et al. 2025 fMRI System Identification and Rest-Task Separation: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_Kashyap_2025_ode_rest_task_separation.ipynb
+.. _Reproduce Gambosi et al. 2026 Cortico-Subcortical Resonance in Parkinson's Disease: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_Gambosi_2026_parkinsons_cortico_subcortical_resonance.ipynb
+.. _Reproduce Geminiani et al. 2026 The Cerebellar Engine (Extending Lorenzi et al. 2025): https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_Geminiani_2026_cerebellar_engine_cortical_coherence.ipynb
+.. _Reproduce Martin et al. 2026 TVB C++ Backend Comparison and Benchmarks: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_Martin_2026_tvb_cpp_backend_benchmarks.ipynb
+.. _Reproduce Hofsähs et al. 2026 TMS-Evoked Potentials and GABAergic Deficits in MDD: https://nbviewer.thevirtualbrain.org/url/docs.thevirtualbrain.org/demos/reproduce_Hofsaehs_2026_tms_tep_gaba_mdd.ipynb
 
 
 .. figure:: figures/analyze_region_corrcoef.png
@@ -578,6 +590,86 @@ Next-Generation & Mean-Field Models
       `Custom Robinson Corticothalamic DDE Model and EEG Spectra`_
 
 
+.. figure:: figures/reproduce_Lorenzi_2025_cerebellar_mosaic.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Lorenzi et al. 2025 Cerebellar cMF-TVB Mosaic`_
+
+      `Reproduce Lorenzi et al. 2025 Cerebellar cMF-TVB Mosaic`_
+
+
+.. figure:: figures/reproduce_Mindlin_2026_homeostatic_plasticity.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Mindlin et al. 2026 Homeostatic Inhibitory Plasticity`_
+
+      `Reproduce Mindlin et al. 2026 Homeostatic Inhibitory Plasticity`_
+
+
+.. figure:: figures/reproduce_Forrester_2024_electrical_synapses.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Forrester et al. 2024 Electrical Synapses`_
+
+      `Reproduce Forrester et al. 2024 Electrical Synapses`_
+
+
+.. figure:: figures/reproduce_Tian_2026_tfus_tms_plasticity.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Tian et al. 2026 Unified TUS-TMS Plasticity`_
+
+      `Reproduce Tian et al. 2026 Unified TUS-TMS Plasticity`_
+
+
+.. figure:: figures/reproduce_Chen_2026_opposing_ec_fc_gradients.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Chen et al. 2026 Opposing EC-FC Gradients`_
+
+      `Reproduce Chen et al. 2026 Opposing EC-FC Gradients`_
+
+
+.. figure:: figures/reproduce_Jirsa_2009_neural_field_delays.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Jirsa 2009 Neural Field Dynamics with Delays`_
+
+      `Reproduce Jirsa 2009 Neural Field Dynamics with Delays`_
+
+
+.. figure:: figures/reproduce_Gambosi_2026_parkinsons_cortico_subcortical_resonance.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Gambosi et al. 2026 Cortico-Subcortical Resonance in Parkinson's Disease`_
+
+      `Reproduce Gambosi et al. 2026 Cortico-Subcortical Resonance in Parkinson's Disease`_
+
+
+.. figure:: figures/reproduce_Geminiani_2026_cerebellar_engine_cortical_coherence.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Geminiani et al. 2026 The Cerebellar Engine (Extending Lorenzi et al. 2025)`_
+
+      `Reproduce Geminiani et al. 2026 The Cerebellar Engine (Extending Lorenzi et al. 2025)`_
+
+
+.. figure:: figures/reproduce_Martin_2026_tvb_cpp_backend_benchmarks.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Martin et al. 2026 TVB C++ Backend Comparison and Benchmarks`_
+
+      `Reproduce Martin et al. 2026 TVB C++ Backend Comparison and Benchmarks`_
+
+
+.. figure:: figures/reproduce_Hofsaehs_2026_tms_tep_gaba_mdd.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Hofsähs et al. 2026 TMS-Evoked Potentials and GABAergic Deficits in MDD`_
+
+      `Reproduce Hofsähs et al. 2026 TMS-Evoked Potentials and GABAergic Deficits in MDD`_
+
+
 Parameter Fitting and Autodiff
 ------------------------------
 
@@ -675,6 +767,22 @@ Parameter Fitting and Autodiff
       :target: `Whole-Brain Hopf FC and FCD Inference (SBI vs Laplace on HCP-84)`_
 
       `Whole-Brain Hopf FC and FCD Inference (SBI vs Laplace on HCP-84)`_
+
+
+.. figure:: figures/reproduce_Pille_2026_differentiable_whole_brain_fit.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Pille et al. 2026 Differentiable Whole-Brain Parameter Estimation`_
+
+      `Reproduce Pille et al. 2026 Differentiable Whole-Brain Parameter Estimation`_
+
+
+.. figure:: figures/reproduce_Kashyap_2025_ode_rest_task_separation.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproduce Kashyap et al. 2025 fMRI System Identification and Rest-Task Separation`_
+
+      `Reproduce Kashyap et al. 2025 fMRI System Identification and Rest-Task Separation`_
 
 
 Simulation-Based Inference

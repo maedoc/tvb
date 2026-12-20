@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -158,12 +159,33 @@ _NON_DIFFERENTIABLE_VBI_HINTS = {
 }
 
 
+def _is_rmse_loss(loss: Any) -> bool:
+    """Return True when *loss* requests root-mean-square error (Pille et al. Eq. 10)."""
+    return isinstance(loss, str) and loss.strip().lower() == "rmse"
+
+
 def _parse_loss_kind(loss: Any) -> Any:
     if isinstance(loss, _cpp_fit.LossKind):
         return loss
     if isinstance(loss, str):
+        if _is_rmse_loss(loss):
+            return _cpp_fit.LossKind.Mse
         return _cpp_fit.parse_loss_kind(loss)
     raise ValueError(f"Unsupported loss kind {loss!r}")
+
+
+def _mse_to_rmse_output(
+    mse_val: float,
+    cot_mse: Any,
+    weight: float,
+    compute_grad: bool,
+) -> Tuple[float, Optional[np.ndarray]]:
+    rmse_val = math.sqrt(max(float(mse_val), 0.0) + 1e-16)
+    loss_out = float(weight) * rmse_val
+    if not compute_grad:
+        return loss_out, None
+    scale = float(weight) / (2.0 * rmse_val)
+    return loss_out, np.asarray(np.asarray(cot_mse, dtype=np.float64) * scale, dtype=np.float32)
 
 
 def _canonicalize_fit_feature(feature: str) -> str:
@@ -475,6 +497,10 @@ class TrajectoryTarget(BaseTarget):
         arr = np.ascontiguousarray(data)
         if arr.dtype not in (np.float32, np.float64):
             arr = arr.astype(np.float64)
+        if _is_rmse_loss(self.loss):
+            spec.weight = 1.0
+            mse_val, cot = _cpp_fit.eval_trajectory_target(spec, arr, compute_grad=bool(compute_grad))
+            return _mse_to_rmse_output(mse_val, cot, float(self.weight), bool(compute_grad))
         l_val, cot = _cpp_fit.eval_trajectory_target(spec, arr, compute_grad=bool(compute_grad))
         if not compute_grad:
             return float(l_val), None
@@ -650,6 +676,12 @@ class FeatureTarget(BaseTarget):
         if d_arr.dtype not in (np.float32, np.float64):
             d_arr = d_arr.astype(np.float64)
         spec = self.to_cpp_spec(times=t_arr, auto_fs=True)
+        if _is_rmse_loss(self.loss):
+            spec.weight = 1.0
+            mse_val, cot = _cpp_fit.eval_feature_target(
+                spec, t_arr, d_arr, compute_grad=bool(compute_grad)
+            )
+            return _mse_to_rmse_output(mse_val, cot, float(self.weight), bool(compute_grad))
         l_val, cot = _cpp_fit.eval_feature_target(
             spec, t_arr, d_arr, compute_grad=bool(compute_grad)
         )

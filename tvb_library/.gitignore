@@ -22,6 +22,7 @@ libnanobind-static-abi3.a
 libnanobind-stat.a
 libtvb_auto2000*
 tvb_auto2000*
+cpp/libtvb_*.a
 _cpp*.so
 build/
 

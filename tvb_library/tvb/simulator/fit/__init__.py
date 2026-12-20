@@ -3,6 +3,15 @@
 
 from __future__ import annotations
 
+from .analysis import (
+    AdiabaticScanResult,
+    IdentifiabilityResult,
+    LyapunovResult,
+    adiabatic_scan,
+    analyze_identifiability,
+    maximum_lyapunov_exponent,
+    sample_parameter_space,
+)
 from .inference_bridge import InferencePrior, coerce_fit_priors, fit_params_from_prior
 from .linearized import (
     LinearizedMoments,
@@ -21,7 +30,7 @@ from .neural_ode import (
     make_horizon_curriculum,
     simulate_neural_mass_batch,
 )
-from .optimizers import AdamWOptimizer, ScipyOptimizer
+from .optimizers import AdaBeliefOptimizer, AdamWOptimizer, RMSPropOptimizer, ScipyOptimizer
 from ..backend.cpp.ir_adapters import pack_model_params
 from .params import (
     Bijector,
@@ -50,7 +59,9 @@ from .shooting import ShootingProblem
 from .targets import BaseTarget, CustomTarget, FeatureTarget, TrajectoryTarget
 
 __all__ = [
+    "AdaBeliefOptimizer",
     "AdamWOptimizer",
+    "AdiabaticScanResult",
     "BasePrior",
     "BaseTarget",
     "Bijector",
@@ -63,15 +74,18 @@ __all__ = [
     "FitResult",
     "GaussianPrior",
     "GraphLaplacianPrior",
+    "IdentifiabilityResult",
     "Identity",
     "InferencePrior",
     "LaplacePrior",
     "LaplaceResult",
     "LinearizedMoments",
     "Log",
+    "LyapunovResult",
     "NutsResult",
     "ParamLayout",
     "PathfinderResult",
+    "RMSPropOptimizer",
     "RegularizedHorseshoePrior",
     "ScipyOptimizer",
     "ShootingProblem",
@@ -83,7 +97,9 @@ __all__ = [
     "StanNutsSampler",
     "StanPathfinderSampler",
     "TrajectoryTarget",
+    "adiabatic_scan",
     "analytical_psd",
+    "analyze_identifiability",
     "available_fit_params",
     "coerce_fit_priors",
     "estimate_time_derivatives",
@@ -95,9 +111,11 @@ __all__ = [
     "lyapunov_fc",
     "make_eeg_monitor",
     "make_horizon_curriculum",
+    "maximum_lyapunov_exponent",
     "model_jacobian",
     "network_jacobian",
     "pack_model_params",
+    "sample_parameter_space",
     "simulate",
     "simulate_neural_mass_batch",
     "warmstart_fc",

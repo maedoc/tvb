@@ -49,6 +49,9 @@ else:
 
 def _is_builtin_cpp_target(tgt: BaseTarget) -> bool:
     """Return ``True`` if *tgt* executes natively via ``_cpp.fit`` without Python overrides."""
+    loss_attr = getattr(tgt, "loss", None)
+    if isinstance(loss_attr, str) and loss_attr.strip().lower() == "rmse":
+        return False
     inst_dict = getattr(tgt, "__dict__", None)
     if inst_dict is not None and (
         "loss_and_cotangent" in inst_dict or "to_cpp_spec" in inst_dict

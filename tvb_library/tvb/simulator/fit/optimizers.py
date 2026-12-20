@@ -361,10 +361,13 @@ class AdamWOptimizer(ReprHTMLMixin):
 
             _sync_frozen(cur_frozen)
 
+            g_raw = np.asarray(ev.grad_z, dtype=np.float64)
+            if not np.all(np.isfinite(g_raw)):
+                g_raw = np.nan_to_num(g_raw, nan=0.0, posinf=0.0, neginf=0.0)
             if not use_groups:
-                gnorm, _ = opt.step(ev.grad_z)
+                gnorm, _ = opt.step(np.ascontiguousarray(g_raw, dtype=np.float64))
             else:
-                g_full = np.asarray(ev.grad_z, dtype=np.float64).copy()
+                g_full = g_raw.copy()
                 if cur_frozen:
                     g_full[list(cur_frozen)] = 0.0
                 gnorm = float(np.linalg.norm(g_full))
@@ -757,4 +760,330 @@ class ScipyOptimizer(ReprHTMLMixin):
             subtitles=f"maxiter={self.maxiter}, ftol={format_value(self.ftol)}",
             details=details,
             status="neutral",
+        )
+
+
+def _scheduled_lr(base_lr: float, step_i: int, warmup_steps: int, total_steps: int) -> float:
+    """Linear warmup followed by cosine decay when ``total_steps > warmup_steps``."""
+    if warmup_steps > 0 and step_i < warmup_steps:
+        return base_lr * float(step_i + 1) / float(warmup_steps)
+    if total_steps <= warmup_steps:
+        return base_lr
+    progress = min(1.0, max(0.0, float(step_i - warmup_steps) / float(max(1, total_steps - warmup_steps))))
+    return base_lr * 0.5 * (1.0 + float(np.cos(np.pi * progress)))
+
+
+def _clip_and_mask_grad(
+    grad_z: np.ndarray,
+    frozen_set: set,
+    max_grad_norm: float,
+) -> Tuple[np.ndarray, float]:
+    """Zero frozen entries and apply global L2 gradient clipping (Pille et al. Eq. 14)."""
+    g = np.asarray(grad_z, dtype=np.float64).copy()
+    if not np.all(np.isfinite(g)):
+        g = np.nan_to_num(g, nan=0.0, posinf=0.0, neginf=0.0)
+    if frozen_set:
+        g[list(frozen_set)] = 0.0
+    gnorm = float(np.linalg.norm(g))
+    if max_grad_norm > 0.0 and np.isfinite(gnorm) and gnorm > max_grad_norm:
+        g *= max_grad_norm / gnorm
+    return g, gnorm
+
+
+def _build_lr_mult_vec(
+    problem: Any,
+    dim: int,
+    lr_multipliers: Optional[Mapping[str, float]],
+) -> np.ndarray:
+    """Build per-coordinate learning-rate multiplier array from ``lr_multipliers``."""
+    mult_vec = np.ones(dim, dtype=np.float64)
+    if not lr_multipliers:
+        return mult_vec
+    layout = getattr(problem, "layout", None)
+    if layout is None or not hasattr(layout, "slot_by_path"):
+        raise ValueError("lr_multipliers requires a problem exposing layout.slot_by_path")
+    for p_path, m_val in lr_multipliers.items():
+        if not np.isfinite(m_val) or m_val < 0.0:
+            raise ValueError(f"lr_multipliers[{p_path!r}] must be finite and >= 0, got {m_val!r}")
+        if p_path not in layout.slot_by_path:
+            raise ValueError(
+                f"Unknown parameter path {p_path!r} in lr_multipliers "
+                f"(available: {list(layout.slot_by_path.keys())})"
+            )
+        sl = layout.slot_by_path[p_path]
+        mult_vec[sl.z_start : sl.z_stop] = float(m_val)
+    return mult_vec
+
+
+def _finalize_adaptive_run(
+    problem: Any,
+    z_cur: np.ndarray,
+    best_z: np.ndarray,
+    best_ev: Any,
+    best_loss: float,
+    last_ev: Any,
+    took_step: bool,
+    restore_best: bool,
+    history_loss: List[float],
+    history_gnorm: List[float],
+    message: str,
+    t0: float,
+) -> FitResult:
+    if took_step or last_ev is None:
+        post_ev = problem.evaluate(z_cur, compute_grad=False)
+        if post_ev.loss < best_loss:
+            best_z, best_ev = z_cur.copy(), post_ev
+    else:
+        post_ev = last_ev
+    z_final, final_ev = (best_z, best_ev) if (restore_best and best_ev is not None) else (z_cur, post_ev)
+    return FitResult(
+        params=problem.params_dict(z_final),
+        theta=final_ev.theta,
+        z=z_final,
+        loss=final_ev.loss,
+        data_loss=final_ev.data_loss,
+        prior_loss=final_ev.prior_loss,
+        success=bool(np.isfinite(final_ev.loss)),
+        n_iter=len(history_loss),
+        message=message,
+        history_loss=history_loss,
+        history_grad_norm=history_gnorm,
+        outputs=final_ev.outputs,
+        elapsed_seconds=time.perf_counter() - t0,
+    )
+
+
+def _should_early_stop(history_loss: List[float], tol: float, grad_z: np.ndarray, frozen: set) -> bool:
+    if len(history_loss) < 2:
+        return False
+    if abs(history_loss[-1] - history_loss[-2]) > tol * max(1.0, abs(history_loss[-1])):
+        return False
+    g_chk = np.asarray(grad_z, dtype=np.float64)
+    if frozen:
+        g_chk = g_chk.copy()
+        g_chk[list(frozen)] = 0.0
+    return float(np.linalg.norm(g_chk)) < 1e-6
+
+
+def _run_adaptive_loop(
+    problem: Any,
+    init_z: np.ndarray,
+    *,
+    n_steps: int,
+    base_lr: float,
+    warmup_steps: int,
+    total_sched: int,
+    max_grad_norm: float,
+    tol: float,
+    restore_best: bool,
+    step_fn: Callable[[np.ndarray, np.ndarray, float, int], np.ndarray],
+    callback: Optional[Callable[[int, float, np.ndarray], None]],
+    message: str,
+) -> FitResult:
+    """Shared execution loop for first-order adaptive optimizers."""
+    t0 = time.perf_counter()
+    z_cur = init_z.copy()
+    best_z = init_z.copy()
+    best_loss = float("inf")
+    best_ev = None
+    last_ev = None
+    history_loss: List[float] = []
+    history_gnorm: List[float] = []
+    took_step = False
+
+    for step_i in range(int(n_steps)):
+        ev = problem.evaluate(z_cur, compute_grad=True)
+        last_ev = ev
+        history_loss.append(float(ev.loss))
+        if ev.loss < best_loss:
+            best_loss, best_z, best_ev = float(ev.loss), z_cur.copy(), ev
+        if callback is not None:
+            callback(step_i, float(ev.loss), z_cur)
+
+        frozen = set(getattr(problem, "frozen_indices", ()))
+        if _should_early_stop(history_loss, tol, ev.grad_z, frozen):
+            history_gnorm.append(0.0)
+            break
+
+        g_eff, gnorm = _clip_and_mask_grad(ev.grad_z, frozen, max_grad_norm)
+        lr_t = _scheduled_lr(base_lr, step_i, warmup_steps, total_sched)
+        z_next = step_fn(z_cur, g_eff, lr_t, step_i + 1)
+        if frozen:
+            z_next[list(frozen)] = z_cur[list(frozen)]
+        z_cur = z_next
+        took_step = True
+        history_gnorm.append(gnorm)
+
+    return _finalize_adaptive_run(
+        problem, z_cur, best_z, best_ev, best_loss, last_ev, took_step, restore_best, history_loss, history_gnorm, message, t0
+    )
+
+
+class AdaBeliefOptimizer(ReprHTMLMixin):
+    """AdaBelief adaptive optimizer (Zhuang et al. 2020; Pille et al. 2026 Eq. 13)."""
+
+    def __init__(
+        self,
+        lr: float = 1e-2,
+        *,
+        beta1: float = 0.9,
+        beta2: float = 0.999,
+        eps: float = 1e-16,
+        weight_decay: float = 0.0,
+        max_grad_norm: float = 10.0,
+        warmup_steps: int = 0,
+        total_steps: Optional[int] = None,
+        restore_best: bool = True,
+        tol: float = 1e-9,
+        lr_multipliers: Optional[Mapping[str, float]] = None,
+    ):
+        self.lr = float(lr)
+        self.beta1 = float(beta1)
+        self.beta2 = float(beta2)
+        self.eps = float(eps)
+        self.weight_decay = float(weight_decay)
+        self.max_grad_norm = float(max_grad_norm)
+        self.warmup_steps = int(warmup_steps)
+        self.total_steps = total_steps
+        self.restore_best = bool(restore_best)
+        self.tol = float(tol)
+        self.lr_multipliers: Optional[Dict[str, float]] = (
+            {str(k): float(v) for k, v in lr_multipliers.items()}
+            if lr_multipliers is not None
+            else None
+        )
+
+    def run(
+        self,
+        problem: Any,
+        z0: Optional[Union[np.ndarray, Mapping[str, Any]]] = None,
+        *,
+        n_steps: int = 100,
+        callback: Optional[Callable[[int, float, np.ndarray], None]] = None,
+    ) -> FitResult:
+        init_z = _resolve_init_z(problem, z0)
+        mult = _build_lr_mult_vec(problem, init_z.size, self.lr_multipliers)
+        m = np.zeros_like(init_z)
+        s = np.zeros_like(init_z)
+        total_sched = int(self.total_steps) if self.total_steps is not None else 0
+
+        def _step(z: np.ndarray, g: np.ndarray, lr_t: float, t: int) -> np.ndarray:
+            nonlocal m, s
+            m = self.beta1 * m + (1.0 - self.beta1) * g
+            diff = g - m
+            s = self.beta2 * s + (1.0 - self.beta2) * (diff * diff) + self.eps
+            m_hat = m / (1.0 - (self.beta1 ** t))
+            s_hat = s / (1.0 - (self.beta2 ** t))
+            upd = m_hat / (np.sqrt(np.maximum(s_hat, 0.0)) + self.eps)
+            if self.weight_decay > 0.0:
+                upd = upd + self.weight_decay * z
+            return z - (lr_t * mult) * upd
+
+        return _run_adaptive_loop(
+            problem, init_z, n_steps=n_steps, base_lr=self.lr, warmup_steps=self.warmup_steps,
+            total_sched=total_sched, max_grad_norm=self.max_grad_norm, tol=self.tol,
+            restore_best=self.restore_best, step_fn=_step, callback=callback,
+            message="AdaBelief completed",
+        )
+
+    def _tvb_visual_block_(self):
+        details: Dict[str, Any] = {
+            "lr": format_value(self.lr),
+            "beta1": format_value(self.beta1),
+            "beta2": format_value(self.beta2),
+            "eps": format_value(self.eps),
+            "weight_decay": format_value(self.weight_decay),
+            "max_grad_norm": format_value(self.max_grad_norm),
+        }
+        return VisualBlock(
+            "single", (), names="AdaBeliefOptimizer",
+            subtitles=f"lr={format_value(self.lr)}, wd={format_value(self.weight_decay)}",
+            details=details, status="neutral",
+        )
+
+
+class RMSPropOptimizer(ReprHTMLMixin):
+    """RMSProp adaptive optimizer (Tieleman & Hinton 2012; Pille et al. 2026 Eq. 13)."""
+
+    def __init__(
+        self,
+        lr: float = 1e-3,
+        *,
+        rho: float = 0.9,
+        eps: float = 1e-8,
+        momentum: float = 0.0,
+        centered: bool = False,
+        weight_decay: float = 0.0,
+        max_grad_norm: float = 10.0,
+        warmup_steps: int = 0,
+        total_steps: Optional[int] = None,
+        restore_best: bool = True,
+        tol: float = 1e-9,
+        lr_multipliers: Optional[Mapping[str, float]] = None,
+    ):
+        self.lr = float(lr)
+        self.rho = float(rho)
+        self.eps = float(eps)
+        self.momentum = float(momentum)
+        self.centered = bool(centered)
+        self.weight_decay = float(weight_decay)
+        self.max_grad_norm = float(max_grad_norm)
+        self.warmup_steps = int(warmup_steps)
+        self.total_steps = total_steps
+        self.restore_best = bool(restore_best)
+        self.tol = float(tol)
+        self.lr_multipliers: Optional[Dict[str, float]] = (
+            {str(k): float(v) for k, v in lr_multipliers.items()}
+            if lr_multipliers is not None
+            else None
+        )
+
+    def run(
+        self,
+        problem: Any,
+        z0: Optional[Union[np.ndarray, Mapping[str, Any]]] = None,
+        *,
+        n_steps: int = 100,
+        callback: Optional[Callable[[int, float, np.ndarray], None]] = None,
+    ) -> FitResult:
+        init_z = _resolve_init_z(problem, z0)
+        mult = _build_lr_mult_vec(problem, init_z.size, self.lr_multipliers)
+        v = np.zeros_like(init_z)
+        g_avg = np.zeros_like(init_z)
+        buf = np.zeros_like(init_z)
+        total_sched = int(self.total_steps) if self.total_steps is not None else 0
+
+        def _step(z: np.ndarray, g: np.ndarray, lr_t: float, _t: int) -> np.ndarray:
+            nonlocal v, g_avg, buf
+            v = self.rho * v + (1.0 - self.rho) * (g * g)
+            if self.centered:
+                g_avg = self.rho * g_avg + (1.0 - self.rho) * g
+                denom = np.sqrt(np.maximum(v - g_avg * g_avg, 0.0) + self.eps)
+            else:
+                denom = np.sqrt(np.maximum(v, 0.0) + self.eps)
+            raw_step = g / denom
+            buf = self.momentum * buf + raw_step
+            upd = buf + self.weight_decay * z if self.weight_decay > 0.0 else buf
+            return z - (lr_t * mult) * upd
+
+        return _run_adaptive_loop(
+            problem, init_z, n_steps=n_steps, base_lr=self.lr, warmup_steps=self.warmup_steps,
+            total_sched=total_sched, max_grad_norm=self.max_grad_norm, tol=self.tol,
+            restore_best=self.restore_best, step_fn=_step, callback=callback,
+            message="RMSProp completed",
+        )
+
+    def _tvb_visual_block_(self):
+        details: Dict[str, Any] = {
+            "lr": format_value(self.lr),
+            "rho": format_value(self.rho),
+            "eps": format_value(self.eps),
+            "momentum": format_value(self.momentum),
+            "centered": self.centered,
+            "weight_decay": format_value(self.weight_decay),
+        }
+        return VisualBlock(
+            "single", (), names="RMSPropOptimizer",
+            subtitles=f"lr={format_value(self.lr)}, rho={format_value(self.rho)}",
+            details=details, status="neutral",
         )
