@@ -14,8 +14,8 @@
 #include <cstdio>
 
 #include "../ui/theme.hpp"
-#include "src/tvb_isa_dispatch.hpp"
-#include "src/tvb_model_registry.hpp"
+#include <tvb/models/tvb_isa_dispatch.hpp>
+#include <tvb/models/tvb_model_registry.hpp>
 
 namespace tvb_gui {
 namespace viz {

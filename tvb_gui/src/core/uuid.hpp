@@ -14,7 +14,7 @@
 #include <string>
 #include <string_view>
 
-#include "tvb_rng.hpp"
+#include <tvb/core/tvb_rng.hpp>
 
 namespace tvb_gui {
 

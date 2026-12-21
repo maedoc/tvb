@@ -7,7 +7,7 @@
 #include "../dao/project_dao.hpp"
 #include "../io/data_downloader.hpp"
 #include "../io/importers.hpp"
-#include "src/tvb_runner.hpp"
+#include <tvb/sim/tvb_runner.hpp>
 
 #include <algorithm>
 #include <charconv>

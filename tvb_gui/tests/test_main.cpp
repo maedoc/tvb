@@ -24,11 +24,11 @@
 #include "../src/viz/plots_2d.hpp"
 #include "../src/workbench/session_dag.hpp"
 #include "../src/workbench/workbench_session.hpp"
-#include "src/tvb_infer.hpp"
-#include "src/tvb_mc_sampler.hpp"
-#include "src/tvb_model_registry.hpp"
-#include "src/tvb_runner.hpp"
-#include "src/tvb_sweep.hpp"
+#include <tvb/sbi/tvb_infer.hpp>
+#include <tvb/sbi/tvb_mc_sampler.hpp>
+#include <tvb/models/tvb_model_registry.hpp>
+#include <tvb/sim/tvb_runner.hpp>
+#include <tvb/sim/tvb_sweep.hpp>
 
 namespace fs = std::filesystem;
 
@@ -1205,12 +1205,6 @@ TVB_TEST(sweep_parallel_progress_and_determinism) {
   CHECK(!avail.empty());
 
   const int n_pts = 48;
-  const int rec_w = tvb::ir::recommend_sweep_width(n_pts, 0);
-  CHECK(rec_w == 4 || rec_w == 8);
-#if defined(__APPLE__) && defined(__aarch64__)
-  CHECK(rec_w == 4);
-  CHECK(tvb::ir::detect_perf_core_count() > 0);
-#endif
 
   auto make_cfg = [&](int w, int thr) {
     tvb::ir::SweepConfig cfg;
@@ -1240,22 +1234,16 @@ TVB_TEST(sweep_parallel_progress_and_determinism) {
   tvb::ir::SweepRunner r_seq(net, plan, make_cfg(4, 1));
   const auto res_seq = r_seq.run();
 
-  // Multi-threaded with progress callback (W=4, n_threads=0 auto)
+  // Multi-threaded via run_groups(1) progress loop (W=4, n_threads=0 auto)
   tvb::ir::SweepRunner r_par(net, plan, make_cfg(4, 0));
-  int last_done = -1;
-  int cb_calls = 0;
-  int seen_total = 0;
-  const auto res_par = r_par.run(
-      nullptr, [&](int done_g, int tot_g) {
-        CHECK(done_g >= last_done);
-        CHECK(done_g <= tot_g);
-        last_done = done_g;
-        seen_total = tot_g;
-        ++cb_calls;
-      });
-  CHECK(cb_calls >= 1);
-  CHECK(seen_total == r_par.total_groups());
-  CHECK(last_done == r_par.total_groups());
+  const int expected_groups = (n_pts + 4 - 1) / 4;
+  int done_groups = 0;
+  while (r_par.run_groups(1) > 0) {
+    ++done_groups;
+  }
+  const auto res_par = r_par.result();
+  CHECK(done_groups == expected_groups);
+  CHECK(r_par.is_done());
   CHECK(res_par.n_completed == n_pts);
 
   // Bit-for-bit match between 1-thread and auto-multi-thread

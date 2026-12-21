@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "tvb-studio": {
+      "command": "/ABSOLUTE/PATH/TO/tvb_gui/build-macos/tvb-mcp",
+      "args": [
+        "--storage",
+        "/Users/YOU/.tvb-studio"
+      ]
+    }
+  }
+}

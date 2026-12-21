@@ -14,9 +14,9 @@
 #include <stdexcept>
 #include <unordered_map>
 
-#include "src/tvb_bifurcation.hpp"
-#include "src/tvb_model_node_ad.hpp"
-#include "src/tvb_model_registry.hpp"
+#include <tvb/bifurcation/tvb_bifurcation.hpp>
+#include <tvb/models/tvb_model_node_ad.hpp>
+#include <tvb/models/tvb_model_registry.hpp>
 
 namespace tvb::workbench {
 namespace {

@@ -18,11 +18,11 @@
 
 #include "../analyzers/native_analyzers.hpp"
 #include "../io/importers.hpp"
-#include "src/tvb_infer.hpp"
-#include "src/tvb_mc_sampler.hpp"
-#include "src/tvb_runner.hpp"
-#include "src/tvb_sweep.hpp"
-#include "tvb_features.hpp"
+#include <tvb/sbi/tvb_infer.hpp>
+#include <tvb/sbi/tvb_mc_sampler.hpp>
+#include <tvb/sim/tvb_runner.hpp>
+#include <tvb/sim/tvb_sweep.hpp>
+#include <tvb/sim/tvb_features.hpp>
 
 namespace tvb_gui {
 namespace app {
@@ -1208,12 +1208,21 @@ bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id
         auto net = lowered->compiled_net;
         auto plan = lowered->monitor_plan;
 
+        const auto recommend_width = [](int pts, int threads) -> int {
+          const int hw = (threads > 0)
+                             ? threads
+                             : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+          if (pts <= hw) return 1;
+          if (pts >= hw * 16) return 16;
+          if (pts >= hw * 8) return 8;
+          return 4;
+        };
+
         const int eff_width =
             (spec.simd_width == 1 || spec.simd_width == 4 ||
              spec.simd_width == 8 || spec.simd_width == 16)
                 ? spec.simd_width
-                : tvb::ir::recommend_sweep_width(static_cast<int>(n_points),
-                                                 spec.n_threads);
+                : recommend_width(static_cast<int>(n_points), spec.n_threads);
 
         tvb::ir::SweepConfig cfg;
         cfg.n_sweep = static_cast<int>(n_points);
@@ -1280,7 +1289,7 @@ bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id
             }
           }
         }
-        const int total_groups = std::max(1, runner.total_groups());
+        const int total_groups = std::max(1, static_cast<int>((n_points + eff_width - 1) / eff_width));
         auto check_cb = [&]() {
           if (cancel.load()) throw JobCancelled();
         };
@@ -1294,7 +1303,14 @@ bool JobManager::launch_parameter_sweep(dao::ProjectDao& dao, int64_t project_id
                    0.0);
         tvb::ir::SweepResult res;
         try {
-          res = runner.run(check_cb, progress_cb);
+          int done_groups = 0;
+          while (runner.run_groups(1, check_cb) > 0) {
+            ++done_groups;
+            const int denom = std::max(1, total_groups);
+            set_status("Sweeping group " + std::to_string(done_groups) + "/" + std::to_string(denom),
+                       std::min(1.0, static_cast<double>(done_groups) / static_cast<double>(denom)));
+          }
+          res = runner.result();
         } catch (const JobCancelled&) {
           if (!spec.checkpoint_path.empty()) {
             try {
@@ -1439,9 +1455,16 @@ bool JobManager::launch_monte_carlo_bank(dao::ProjectDao& dao, int64_t project_i
             (spec.simd_width == 1 || spec.simd_width == 4 ||
              spec.simd_width == 8 || spec.simd_width == 16)
                 ? spec.simd_width
-                : tvb::ir::recommend_sweep_width(
-                      static_cast<int>(std::min<int64_t>(spec.n_sims, 1000000)),
-                      spec.n_threads);
+                : [](int pts, int threads) -> int {
+                    const int hw = (threads > 0)
+                                       ? threads
+                                       : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+                    if (pts <= hw) return 1;
+                    if (pts >= hw * 16) return 16;
+                    if (pts >= hw * 8) return 8;
+                    return 4;
+                  }(static_cast<int>(std::min<int64_t>(spec.n_sims, 1000000)),
+                    spec.n_threads);
 
         tvb::infer::MonteCarloConfig mccfg;
         mccfg.n_sims = spec.n_sims;
@@ -1478,7 +1501,7 @@ bool JobManager::launch_monte_carlo_bank(dao::ProjectDao& dao, int64_t project_i
         };
 
         auto res = tvb::infer::MonteCarloSweepRunner::run_with_dim(
-            net, plan, spec.prior, spec.targets, {fspec}, mccfg, chunk_cb, check_cb);
+            net, plan, spec.prior, spec.targets, {fspec}, mccfg, chunk_cb);
 
         SimulationBankData bank;
         bank.title = spec.bank_title;

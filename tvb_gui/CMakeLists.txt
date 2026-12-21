@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 project(tvb_gui LANGUAGES C CXX)
+if(APPLE AND NOT EMSCRIPTEN)
+  enable_language(OBJC OBJCXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -44,10 +47,14 @@ else()
   set(_TVB_LIB_DEFAULT "${CMAKE_CURRENT_SOURCE_DIR}/../tvb_library")
 endif()
 set(TVB_LIB_DIR "${_TVB_LIB_DEFAULT}" CACHE PATH "Path to tvb_library")
+set(TVB_CPP_SDK_DIR "${TVB_LIB_DIR}/cpp")
 set(TVB_CPP_DIR "${TVB_LIB_DIR}/tvb/simulator/backend/cpp")
 
-if(NOT EXISTS "${TVB_CPP_DIR}/src/tvb_ir_specs.hpp")
-  message(FATAL_ERROR "Could not locate TVB C++17 engine headers at ${TVB_CPP_DIR}")
+if(NOT EXISTS "${TVB_CPP_SDK_DIR}/CMakeLists.txt")
+  message(FATAL_ERROR "Could not locate TVB C++17 SDK at ${TVB_CPP_SDK_DIR}")
+endif()
+if(NOT EXISTS "${TVB_CPP_DIR}/dfungen.py")
+  message(FATAL_ERROR "Could not locate dfungen.py at ${TVB_CPP_DIR}")
 endif()
 
 if(NOT EMSCRIPTEN)
@@ -309,58 +316,33 @@ if(TVB_BUILD_TUI)
 endif()
 
 # -----------------------------------------------------------------------------
-# 2i. Vendored C11 AUTO-2000 Continuation Core (BSD-3-Clause, zero deps, iOS-safe)
+# 2i. Freestanding 9-Tier TVB C++17 SDK (tvb_library/cpp)
 # -----------------------------------------------------------------------------
-set(_tvb_auto2000_dir "${TVB_CPP_DIR}/third_party/auto2000")
-set(_tvb_auto2000_sources
-  "${_tvb_auto2000_dir}/auto.c"
-  "${_tvb_auto2000_dir}/auto2000_runtime.c"
-  "${_tvb_auto2000_dir}/autlib1.c"
-  "${_tvb_auto2000_dir}/autlib2.c"
-  "${_tvb_auto2000_dir}/autlib3.c"
-  "${_tvb_auto2000_dir}/autlib4.c"
-  "${_tvb_auto2000_dir}/autlib5.c"
-  "${_tvb_auto2000_dir}/conpar.c"
-  "${_tvb_auto2000_dir}/dmatrix.c"
-  "${_tvb_auto2000_dir}/eispack.c"
-  "${_tvb_auto2000_dir}/reduce.c"
-  "${_tvb_auto2000_dir}/setubv.c"
-  "${_tvb_auto2000_dir}/libf2c/cabs.c"
-  "${_tvb_auto2000_dir}/libf2c/d_imag.c"
-  "${_tvb_auto2000_dir}/libf2c/d_lg10.c"
-  "${_tvb_auto2000_dir}/libf2c/d_sign.c"
-  "${_tvb_auto2000_dir}/libf2c/i_dnnt.c"
-  "${_tvb_auto2000_dir}/libf2c/i_nint.c"
-  "${_tvb_auto2000_dir}/libf2c/pow_dd.c"
-  "${_tvb_auto2000_dir}/libf2c/pow_di.c"
-  "${_tvb_auto2000_dir}/libf2c/pow_ii.c"
-  "${_tvb_auto2000_dir}/libf2c/r_lg10.c"
-  "${_tvb_auto2000_dir}/libf2c/z_abs.c"
-  "${_tvb_auto2000_dir}/libf2c/z_exp.c"
-  "${_tvb_auto2000_dir}/libf2c/z_log.c"
-)
-add_library(tvb_auto2000 STATIC ${_tvb_auto2000_sources})
-set_target_properties(tvb_auto2000 PROPERTIES
-  C_STANDARD 11
-  C_STANDARD_REQUIRED ON
-  POSITION_INDEPENDENT_CODE ON
-)
-target_include_directories(tvb_auto2000 PUBLIC "${_tvb_auto2000_dir}/include")
-if(MSVC)
-  target_compile_options(tvb_auto2000 PRIVATE /O2 /fp:precise /W0)
-else()
-  target_compile_options(tvb_auto2000 PRIVATE -O2 -ffp-contract=off -w)
-  if(EMSCRIPTEN)
-    target_compile_options(tvb_auto2000 PRIVATE -fwasm-exceptions)
-  endif()
+set(TVB_CPP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(TVB_INSTALL_CPP_SDK OFF CACHE BOOL "" FORCE)
+set(TVB_CPP_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+set(TVB_CPP_LTO "OFF" CACHE STRING "" FORCE)
+set(TVB_CPP_GEN_INCLUDE_DIR "${_tvb_gen_dir}" CACHE PATH "" FORCE)
+set(TVB_CPP_GEN_SOURCES "${_tvb_gen_cpp};${_tvb_gen_meta_cpp}" CACHE STRING "" FORCE)
+if(EMSCRIPTEN)
+  set(TVB_ENABLE_BLAS OFF CACHE BOOL "" FORCE)
+  set(TVB_CPP_MULTI_ISA OFF CACHE BOOL "" FORCE)
 endif()
+add_subdirectory("${TVB_CPP_SDK_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/tvb_cpp_sdk" EXCLUDE_FROM_ALL)
+foreach(_tvb_sdk_tgt tvb_models tvb_sim tvb_fit tvb_bifurcation)
+  if(TARGET ${_tvb_sdk_tgt})
+    add_dependencies(${_tvb_sdk_tgt} tvb_gui_generated_models)
+  endif()
+endforeach()
+# Restore top-level output directories after add_subdirectory.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
 # -----------------------------------------------------------------------------
-# 3. TVB Pure C++17 Scientific Core + GUI Core Static Library
+# 3. TVB GUI Core Static Library (linked against 9-tier tvb::* SDK)
 # -----------------------------------------------------------------------------
 set(TVB_GUI_CORE_SOURCES
-  "${_tvb_gen_cpp}"
-  "${_tvb_gen_meta_cpp}"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/core/datatypes.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/core/resource_monitor.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/dao/h5_io.cpp"
@@ -376,21 +358,6 @@ set(TVB_GUI_CORE_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/workbench_session.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/session_dag.cpp"
 )
-if(TVB_ENABLE_VULKAN_SWEEP AND NOT IOS AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-  if(EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp")
-    list(APPEND TVB_GUI_CORE_SOURCES
-      "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp"
-    )
-    set_source_files_properties("${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp"
-      PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
-  endif()
-endif()
-if(_tvb_use_multi_isa_x86)
-  list(APPEND TVB_GUI_CORE_SOURCES
-    "${TVB_CPP_DIR}/tvb_isa_sse42.cpp"
-    "${TVB_CPP_DIR}/tvb_isa_avx2.cpp"
-  )
-endif()
 
 add_library(tvb_gui_core STATIC ${TVB_GUI_CORE_SOURCES})
 set_target_properties(tvb_gui_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -398,35 +365,18 @@ add_dependencies(tvb_gui_core tvb_gui_generated_models)
 
 target_include_directories(tvb_gui_core PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
-  "${TVB_CPP_DIR}"
+  "${TVB_CPP_SDK_DIR}/include"
   "${_tvb_gen_dir}"
   "${hdf5_src_SOURCE_DIR}/src"
   "${hdf5_src_BINARY_DIR}/src"
 )
 
-target_compile_definitions(tvb_gui_core PUBLIC
-  TVB_HAVE_BUILTIN_GEN=1
-  TVB_HAVE_GEN_KERNELS_HPP=1
-)
 if(NOT TVB_ENABLE_VULKAN_SWEEP)
   target_compile_definitions(tvb_gui_core PUBLIC TVB_DISABLE_VULKAN_SWEEP=1)
-endif()
-if(_tvb_use_multi_isa_x86)
-  target_compile_definitions(tvb_gui_core PUBLIC TVB_MULTI_ISA_X86=1)
 endif()
 
 if(MSVC)
   target_compile_options(tvb_gui_core PRIVATE /O2 /fp:precise /wd4068)
-  if(TVB_ENABLE_VULKAN_SWEEP AND EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp" AND NOT IOS AND NOT EMSCRIPTEN)
-    set_source_files_properties("${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp"
-      PROPERTIES COMPILE_OPTIONS "/O2;/GL-")
-  endif()
-  if(_tvb_use_multi_isa_x86)
-    set_source_files_properties("${TVB_CPP_DIR}/tvb_isa_sse42.cpp"
-      PROPERTIES COMPILE_OPTIONS "/O2;/fp:precise;/wd4068;/GL-" OBJECT_DEPENDS "${_tvb_gen_kernels}")
-    set_source_files_properties("${TVB_CPP_DIR}/tvb_isa_avx2.cpp"
-      PROPERTIES COMPILE_OPTIONS "/O2;/arch:AVX2;/fp:precise;/wd4068;/GL-" OBJECT_DEPENDS "${_tvb_gen_kernels}")
-  endif()
 else()
   set(_tvb_simd_flag "")
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -440,25 +390,17 @@ else()
   endif()
   target_compile_options(tvb_gui_core PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O3> -ffp-contract=off -Wno-unknown-pragmas ${_tvb_simd_flag})
   if(EMSCRIPTEN)
-    target_compile_options(tvb_gui_core PUBLIC -msimd128 -fwasm-exceptions)
-  endif()
-  if(TVB_ENABLE_VULKAN_SWEEP AND EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp" AND NOT IOS AND NOT EMSCRIPTEN)
-    set_source_files_properties("${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp"
-      PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto")
-  endif()
-  if(_tvb_use_multi_isa_x86)
-    set_source_files_properties("${TVB_CPP_DIR}/tvb_isa_sse42.cpp"
-      PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O3>;-msse4.2;-mno-avx;-mno-fma;-ffp-contract=off;-fno-lto" OBJECT_DEPENDS "${_tvb_gen_kernels}")
-    set_source_files_properties("${TVB_CPP_DIR}/tvb_isa_avx2.cpp"
-      PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O3>;-mavx2;-mno-avx512f;-mno-fma;-ffp-contract=off;-fno-lto" OBJECT_DEPENDS "${_tvb_gen_kernels}")
+    target_compile_options(tvb_gui_core PUBLIC -msimd128 -fexceptions)
   endif()
 endif()
 
 target_link_libraries(tvb_gui_core PUBLIC
+  tvb::sbi
+  tvb::bifurcation
+  tvb::gdist
   hdf5-static
   tvb_sqlite3
   tvb_miniz
-  tvb_auto2000
   nlohmann_json::nlohmann_json
 )
 if(NOT EMSCRIPTEN)
@@ -587,11 +529,12 @@ if(TVB_BUILD_WASM AND EMSCRIPTEN)
     SUFFIX ".js"
   )
   target_link_libraries(tvb_studio_wasm PRIVATE tvb_gui_core)
-  target_compile_options(tvb_studio_wasm PRIVATE -O3 -msimd128 -fwasm-exceptions -ffp-contract=off)
+  target_compile_options(tvb_studio_wasm PRIVATE -O3 -msimd128 -fexceptions -ffp-contract=off)
   target_link_options(tvb_studio_wasm PRIVATE
     -O3
     -msimd128
-    -fwasm-exceptions
+    -fexceptions
+    -sDISABLE_EXCEPTION_CATCHING=0
     -lembind
     -lidbfs.js
     -sMODULARIZE=1

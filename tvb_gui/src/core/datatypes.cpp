@@ -16,9 +16,10 @@
 
 #include <nlohmann/json.hpp>
 
-#include "src/tvb_compiled_network.hpp"
-#include "src/tvb_model_registry.hpp"
-#include "src/tvb_monitor_plan.hpp"
+#include <tvb/sim/tvb_compiled_network.hpp>
+#include <tvb/models/tvb_model_configure.hpp>
+#include <tvb/models/tvb_model_registry.hpp>
+#include <tvb/sim/tvb_monitor_plan.hpp>
 
 namespace tvb_gui {
 
@@ -1426,6 +1427,21 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
     if (info->derived_size > 0 &&
         static_cast<int>(cat->default_derived.size()) == info->derived_size) {
       sn.derived_data = cat->default_derived;
+    }
+    // Recompute pure-C++ derived tables for ReducedSet* and EpileptorCodim3* models.
+    if (info->derived_kind != tvb::ir::DerivedKind::None) {
+      std::vector<float> recomputed;
+      if (tvb::models::compute_reduced_set_derived(
+              info->id, sn.n_modes, sn.params.data(), sn.params.size(),
+              tvb::models::kDefaultReducedSetNu, tvb::models::kDefaultReducedSetNv,
+              /*corrected_d_p=*/true, recomputed) &&
+          static_cast<int>(recomputed.size()) == info->derived_size) {
+        sn.derived_data = std::move(recomputed);
+      }
+    }
+    if (info->name == "EpileptorCodim3" || info->name == "EpileptorCodim3SlowMod") {
+      tvb::models::configure_codim3_arc_params(
+          info->name, info->id, sn.params.data(), sn.params.size());
     }
 
     if (cfg.stim_enabled) {

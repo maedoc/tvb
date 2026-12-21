@@ -16,12 +16,12 @@
 
 #include "model_catalog_data.hpp"
 #include "neotraits.hpp"
-#include "src/tvb_compiled_network.hpp"
-#include "src/tvb_enums.hpp"
-#include "src/tvb_infer.hpp"
-#include "src/tvb_ir_specs.hpp"
-#include "src/tvb_mc_sampler.hpp"
-#include "src/tvb_monitor_plan.hpp"
+#include <tvb/sim/tvb_compiled_network.hpp>
+#include <tvb/core/tvb_enums.hpp>
+#include <tvb/sbi/tvb_infer.hpp>
+#include <tvb/sim/tvb_ir_specs.hpp>
+#include <tvb/sbi/tvb_mc_sampler.hpp>
+#include <tvb/sim/tvb_monitor_plan.hpp>
 
 namespace tvb_gui {
 

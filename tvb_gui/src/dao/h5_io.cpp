@@ -18,7 +18,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include "src/tvb_model_registry.hpp"
+#include <tvb/models/tvb_model_registry.hpp>
 
 namespace tvb_gui {
 namespace dao {

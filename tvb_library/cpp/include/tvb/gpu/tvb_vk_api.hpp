@@ -14,7 +14,16 @@
 #include <string>
 #include <vector>
 
-#if !defined(__EMSCRIPTEN__)
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if defined(__EMSCRIPTEN__) || \
+    (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#define TVB_SWEEP_NO_VULKAN_RUNTIME 1
+#endif
+
+#if !defined(TVB_SWEEP_NO_VULKAN_RUNTIME)
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -946,7 +955,7 @@ struct VkLibrary {
 
   VkLibrary() = default;
   ~VkLibrary() {
-#if !defined(__EMSCRIPTEN__)
+#if !defined(TVB_SWEEP_NO_VULKAN_RUNTIME)
     if (handle != nullptr) {
 #if defined(_WIN32)
       FreeLibrary(static_cast<HMODULE>(handle));
@@ -963,7 +972,7 @@ struct VkLibrary {
   /// @brief Load `libvulkan` / `vulkan-1.dll` / `libMoltenVK` dynamically and resolve `vkGetInstanceProcAddr`.
   /// @return `true` if `vkGetInstanceProcAddr` was resolved; `false` otherwise.
   bool load() {
-#if defined(__EMSCRIPTEN__)
+#if defined(TVB_SWEEP_NO_VULKAN_RUNTIME)
     return false;
 #else
     std::lock_guard<std::mutex> lk(mtx);

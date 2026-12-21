@@ -83,11 +83,33 @@ build_slice() {
   local lib_core="$slice_dir/libtvb_gui_core.a"
   local lib_sqlite="$slice_dir/libtvb_sqlite3.a"
   local lib_miniz="$slice_dir/libtvb_miniz.a"
-  local lib_auto="$slice_dir/libtvb_auto2000.a"
   local lib_hdf5
   lib_hdf5="$(find "$slice_dir" -name 'libhdf5.a' -o -name 'libhdf5_debug.a' | head -n 1)"
 
-  for f in "$lib_core" "$lib_sqlite" "$lib_miniz" "$lib_auto" "$lib_hdf5"; do
+  local sdk_libs=()
+  local sdk_names=(
+    libtvb_auto2000.a
+    libtvb_core.a
+    libtvb_models.a
+    libtvb_gpu.a
+    libtvb_gdist.a
+    libtvb_bifurcation.a
+    libtvb_sim.a
+    libtvb_ml.a
+    libtvb_fit.a
+    libtvb_sbi.a
+  )
+  for name in "${sdk_names[@]}"; do
+    local found
+    found="$(find "$slice_dir" -name "$name" | head -n 1)"
+    if [[ -z "$found" || ! -f "$found" ]]; then
+      echo "ERROR: Missing expected TVB C++ SDK static archive for $slice_name: '$name'" >&2
+      exit 1
+    fi
+    sdk_libs+=("$found")
+  done
+
+  for f in "$lib_core" "$lib_sqlite" "$lib_miniz" "$lib_hdf5"; do
     if [[ -z "$f" || ! -f "$f" ]]; then
       echo "ERROR: Missing expected static archive for $slice_name: '$f'" >&2
       exit 1
@@ -96,7 +118,7 @@ build_slice() {
 
   local merged="$slice_dir/libTVBGuiCore.a"
   echo "==> Merging static archives -> $merged"
-  libtool -static -o "$merged" "$lib_core" "$lib_sqlite" "$lib_miniz" "$lib_auto" "$lib_hdf5"
+  libtool -static -o "$merged" "$lib_core" "$lib_sqlite" "$lib_miniz" "$lib_hdf5" "${sdk_libs[@]}"
 
   # Verify no forbidden iOS App Store process/dynamic-loader symbols leaked in.
   local bad_syms
@@ -122,12 +144,14 @@ mkdir -p "$HEADERS_DIR/tvb_gui" "$HEADERS_DIR/tvb_cpp" "$HEADERS_DIR/generated"
   cp "$GUI_DIR/src/$rel" "$HEADERS_DIR/tvb_gui/$rel"
 done)
 
-# Copy tvb_library C++ engine headers
-TVB_CPP_DIR="$REPO_ROOT/tvb_library/tvb/simulator/backend/cpp"
-(cd "$TVB_CPP_DIR" && find . -maxdepth 4 \( -name '*.hpp' -o -name '*.h' -o -name '*.inc' \) | while read -r rel; do
-  mkdir -p "$HEADERS_DIR/tvb_cpp/$(dirname "$rel")"
-  cp "$TVB_CPP_DIR/$rel" "$HEADERS_DIR/tvb_cpp/$rel"
-done)
+# Copy tvb_library C++17 SDK headers
+if [[ -d "$GUI_DIR/vendor/tvb/tvb_library/cpp/include/tvb" ]]; then
+  TVB_SDK_INCLUDE="$GUI_DIR/vendor/tvb/tvb_library/cpp/include/tvb"
+else
+  TVB_SDK_INCLUDE="$REPO_ROOT/tvb_library/cpp/include/tvb"
+fi
+mkdir -p "$HEADERS_DIR/tvb"
+cp -R "$TVB_SDK_INCLUDE/." "$HEADERS_DIR/tvb/"
 
 # Copy generated model headers & nlohmann/json headers
 cp "$BUILD_ROOT/iphoneos/generated/models_kernels_gen.hpp" "$HEADERS_DIR/generated/"

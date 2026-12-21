@@ -40,10 +40,10 @@
 #include "tvb_gui/workbench/session_dag.hpp"
 #include "tvb_gui/workbench/workbench_session.hpp"
 
-#include "src/tvb_infer.hpp"
-#include "src/tvb_isa_dispatch.hpp"
-#include "src/tvb_model_registry.hpp"
-#include "tvb_features.hpp"
+#include <tvb/sbi/tvb_infer.hpp>
+#include <tvb/models/tvb_isa_dispatch.hpp>
+#include <tvb/models/tvb_model_registry.hpp>
+#include <tvb/sim/tvb_features.hpp>
 
 using json = nlohmann::json;
 

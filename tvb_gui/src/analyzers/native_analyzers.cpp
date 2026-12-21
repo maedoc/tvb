@@ -12,8 +12,8 @@
 #include <limits>
 #include <numeric>
 
-#include "src/tvb_linalg.hpp"
-#include "tvb_features.hpp"
+#include <tvb/core/tvb_linalg.hpp>
+#include <tvb/sim/tvb_features.hpp>
 
 namespace tvb_gui {
 namespace analyzers {

@@ -14,15 +14,15 @@
 #include <string>
 #include <vector>
 
-#include "src/tvb_runner.hpp"
-#include "src/tvb_adjoint.hpp"
-#include "src/tvb_compiled_network.hpp"
-#include "src/tvb_fit_targets.hpp"
-#include "src/tvb_ir_specs.hpp"
-#include "src/tvb_model_registry.hpp"
-#include "src/tvb_monitor_plan.hpp"
-#include "src/tvb_optim.hpp"
-#include "src/tvb_sweep.hpp"
+#include <tvb/sim/tvb_runner.hpp>
+#include <tvb/fit/tvb_adjoint.hpp>
+#include <tvb/sim/tvb_compiled_network.hpp>
+#include <tvb/fit/tvb_fit_targets.hpp>
+#include <tvb/sim/tvb_ir_specs.hpp>
+#include <tvb/models/tvb_model_registry.hpp>
+#include <tvb/sim/tvb_monitor_plan.hpp>
+#include <tvb/fit/tvb_optim.hpp>
+#include <tvb/sim/tvb_sweep.hpp>
 
 namespace tvb::workbench {
 namespace {

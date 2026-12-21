@@ -839,6 +839,8 @@ inline const std::vector<ModelCatalogEntry>& builtin_model_catalog() {
         {"P_i:7", "P_i", "Polynome of inhibitory phenomenological threshold (order 9)", 0.004502706285, -1, 1.009005413, 0.02009005413},
         {"P_i:8", "P_i", "Polynome of inhibitory phenomenological threshold (order 9)", 0.002847219035, -1, 1.005694438, 0.02005694438},
         {"P_i:9", "P_i", "Polynome of inhibitory phenomenological threshold (order 9)", -0.01535780459, -1.030715609, 1, 0.02030715609},
+        {"g_L_e", "g_{Le}", "Excitatory leak conductance override [nS] (0 uses g_L)", 0.0, 0.0, 100.0, 0.1},
+        {"g_L_i", "g_{Li}", "Inhibitory leak conductance override [nS] (0 uses g_L)", 0.0, 0.0, 100.0, 0.1},
       },
       {}
     },
