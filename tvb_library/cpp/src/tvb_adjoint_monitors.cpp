@@ -135,48 +135,58 @@ static void step_bold_monitor_backward(
                   1;
     const double fo_scale = cm.hrf_first_order ? cm.hrf_k1_v0 : 1.0;
     if (cm.kind == MonitorKind::Bold) {
-      for (size_t e = 0; e < src_elems; ++e) {
-        const double ge = static_cast<double>(cot[e]) * fo_scale;
-        if (ge == 0.0) continue;
-        for (int q = 0; q < S; ++q) {
-          int hk = (q - r) % S;
-          if (hk < 0) hk += S;
-          mad.adj_hrf_stock[static_cast<size_t>(q) * src_elems + e] +=
-              ge * cm.hrf_kernel[static_cast<size_t>(hk)];
-          if (want_hrf) {
-            grad_hrf[static_cast<size_t>(hk)] +=
-                ge * hb->hrf_stock[static_cast<size_t>(q) * src_elems + e];
-          }
+      // Loop-interchange: q outer, e inner for contiguous cache/SIMD access and hoisted hk.
+      for (int q = 0; q < S; ++q) {
+        int hk = (q - r) % S;
+        if (hk < 0) hk += S;
+        const double hk_w = cm.hrf_kernel[static_cast<size_t>(hk)];
+        double *adj_row =
+            mad.adj_hrf_stock.data() + static_cast<size_t>(q) * src_elems;
+        const double *primal_row =
+            want_hrf
+                ? (hb->hrf_stock.data() + static_cast<size_t>(q) * src_elems)
+                : nullptr;
+        double gh_acc = 0.0;
+        for (size_t e = 0; e < src_elems; ++e) {
+          const double ge = static_cast<double>(cot[e]) * fo_scale;
+          if (ge == 0.0) continue;
+          adj_row[e] += ge * hk_w;
+          if (want_hrf) gh_acc += ge * primal_row[e];
         }
+        if (want_hrf) grad_hrf[static_cast<size_t>(hk)] += gh_acc;
       }
     } else {
-      for (int v = 0; v < cm.n_voi; ++v) {
-        for (int node = 0; node < cm.src_n_nodes; ++node) {
-          const int roi = cm.roi_mapping[static_cast<size_t>(node)];
-          const double inv_cnt = cm.inv_roi_counts[static_cast<size_t>(roi)];
-          for (int m = 0; m < cm.n_out_modes; ++m) {
-            const size_t out_off =
-                (static_cast<size_t>(v) * cm.n_rois + roi) * cm.n_out_modes +
-                m;
-            const size_t e =
+      for (int q = 0; q < S; ++q) {
+        int hk = (q - r) % S;
+        if (hk < 0) hk += S;
+        const double hk_w = cm.hrf_kernel[static_cast<size_t>(hk)];
+        double *adj_row =
+            mad.adj_hrf_stock.data() + static_cast<size_t>(q) * src_elems;
+        const double *primal_row =
+            want_hrf
+                ? (hb->hrf_stock.data() + static_cast<size_t>(q) * src_elems)
+                : nullptr;
+        double gh_acc = 0.0;
+        for (int v = 0; v < cm.n_voi; ++v) {
+          for (int node = 0; node < cm.src_n_nodes; ++node) {
+            const int roi = cm.roi_mapping[static_cast<size_t>(node)];
+            const double inv_cnt = cm.inv_roi_counts[static_cast<size_t>(roi)];
+            const size_t out_base =
+                (static_cast<size_t>(v) * cm.n_rois + roi) * cm.n_out_modes;
+            const size_t e_base =
                 (static_cast<size_t>(v) * cm.src_n_nodes + node) *
-                    cm.n_out_modes +
-                m;
-            const double ge =
-                static_cast<double>(cot[out_off]) * inv_cnt * fo_scale;
-            if (ge == 0.0) continue;
-            for (int q = 0; q < S; ++q) {
-              int hk = (q - r) % S;
-              if (hk < 0) hk += S;
-              mad.adj_hrf_stock[static_cast<size_t>(q) * src_elems + e] +=
-                  ge * cm.hrf_kernel[static_cast<size_t>(hk)];
-              if (want_hrf) {
-                grad_hrf[static_cast<size_t>(hk)] +=
-                    ge * hb->hrf_stock[static_cast<size_t>(q) * src_elems + e];
-              }
+                cm.n_out_modes;
+            for (int m = 0; m < cm.n_out_modes; ++m) {
+              const double ge =
+                  static_cast<double>(cot[out_base + m]) * inv_cnt * fo_scale;
+              if (ge == 0.0) continue;
+              const size_t e = e_base + static_cast<size_t>(m);
+              adj_row[e] += ge * hk_w;
+              if (want_hrf) gh_acc += ge * primal_row[e];
             }
           }
         }
+        if (want_hrf) grad_hrf[static_cast<size_t>(hk)] += gh_acc;
       }
     }
   }
@@ -185,17 +195,18 @@ static void step_bold_monitor_backward(
   if (mrec.did_push_hrf) {
     const double inv_ii = 1.0 / static_cast<double>(ii);
     const size_t row_off = mrec.hrf_push_row * src_elems;
-    for (size_t e = 0; e < src_elems; ++e) {
-      const double gh = mad.adj_hrf_stock[row_off + e];
-      mad.adj_hrf_stock[row_off + e] = 0.0;
-      hb->hrf_stock[row_off + e] = mrec.hrf_prev_row[e];
-      if (gh != 0.0) {
-        const double add = gh * inv_ii;
-        for (int q = 0; q < ii; ++q) {
-          mad.adj_interim_stock[static_cast<size_t>(q) * src_elems + e] += add;
-        }
+    const double *gh_row = mad.adj_hrf_stock.data() + row_off;
+    for (int q = 0; q < ii; ++q) {
+      double *irow =
+          mad.adj_interim_stock.data() + static_cast<size_t>(q) * src_elems;
+      for (size_t e = 0; e < src_elems; ++e) {
+        const double gh = gh_row[e];
+        if (gh != 0.0) irow[e] += gh * inv_ii;
       }
     }
+    std::fill_n(mad.adj_hrf_stock.data() + row_off, src_elems, 0.0);
+    std::copy_n(mrec.hrf_prev_row.data(), src_elems,
+                hb->hrf_stock.data() + row_off);
   }
 
   // Step 1 VJP: scatter adj_interim_stock[slot_i] -> adj_states_, restore & zero

@@ -257,9 +257,9 @@ def _build_mosaic_sim(
         )
     ]
     sn.add_stimulus(
-        mosaic.pulse_stim(
-            sn, amp=DEFAULT_STIM_AMP, onset=onset, T=2000.0,
-            tau=DEFAULT_STIM_TAU, target_cvar=1, weight=stim_weights,
+        mosaic.single_pulse_stim(
+            sn, amp=DEFAULT_STIM_AMP, onset=onset,
+            tau=DEFAULT_STIM_TAU, cvar=1, weight=stim_weights,
         )
     )
     ns = mosaic.NetworkSet(subnets=[sn]).configure()
@@ -316,7 +316,14 @@ def _fit_quad_reg(x: np.ndarray, y: np.ndarray) -> Dict[str, object]:
     f_stat = ((tss - sse) / 2.0) / max(sse / max(n - 3, 1), 1e-18)
     p_val = float(1.0 - stats.f.cdf(f_stat, 2, max(n - 3, 1)))
     r_val = float(abs(stats.pearsonr(y, yhat).statistic)) if np.std(yhat) > 1e-12 else 0.0
-    return {"kind": "Quadratic", "yhat": yhat, "sse": sse, "r": r_val, "p": p_val}
+    return {
+        "kind": "Quadratic",
+        "yhat": yhat,
+        "sse": sse,
+        "r": r_val,
+        "p": p_val,
+        "coeff2": float(coeffs[0]),
+    }
 
 
 def _fit_exp_reg(x: np.ndarray, y: np.ndarray) -> Dict[str, object]:
@@ -352,6 +359,17 @@ def fit_best_regression(x: np.ndarray, y: np.ndarray) -> Dict[str, object]:
     best = min(candidates, key=lambda d: d["sse"])
     best["all_sse"] = {c["kind"]: c["sse"] for c in candidates}
     return best
+
+
+def describe_regression_shape(reg: Dict[str, object]) -> str:
+    """Return a concise shape descriptor matching the winning regression curve."""
+    kind = str(reg.get("kind", ""))
+    yhat = np.asarray(reg.get("yhat", []), dtype=np.float64)
+    if kind == "Quadratic":
+        return "(U-shaped)" if float(reg.get("coeff2", 0.0)) >= 0.0 else "(inverted-U)"
+    if yhat.size >= 2:
+        return "(decaying)" if yhat[-1] < yhat[0] else "(rising)"
+    return "(flat)"
 
 
 def _fmt_p(p_val: float) -> str:
@@ -420,9 +438,10 @@ def _baseline_correct_tep(raw_ch_t: np.ndarray) -> np.ndarray:
     return seg - np.mean(seg[:50], axis=0, keepdims=True)
 
 
-def _optimize_single_subject(
-    data: Dict[str, object], sub_idx: int, n_steps: int = 12
-) -> Dict[str, object]:
+def build_subject_fit_problem(
+    data: Dict[str, object], sub_idx: int, *, lr: float = 0.02
+) -> Tuple[fit.FitProblem, np.ndarray, sp.csr_matrix, float]:
+    """Assemble Stage-1 ``FitProblem`` with baseline-matched Trajectory + GMFA targets."""
     emp = _baseline_correct_tep(data["teps"][sub_idx])
     sc_sp = np.asarray(data["sc_sparse"], dtype=np.float64)
     sc_csr = sp.csr_matrix(sc_sp)
@@ -433,10 +452,14 @@ def _optimize_single_subject(
 
     sim = _build_mosaic_sim(
         sc_csr, dist, sw, leadfield=lf, q_con=DEFAULT_Q_CON, g_cou=DEFAULT_G_COU,
-        sim_len=360.0, onset=110.0, stochastic=False, use_eeg_monitor=True,
+        sim_len=410.0, onset=160.0, stochastic=False, use_eeg_monitor=True,
     )
     x0 = _default_x0(dist.shape[0])
-    target = fit.TrajectoryTarget(emp[:, None, :, None], monitor_idx=0, loss="mse")
+    # Baseline-matched losses: both target and simulation subtract t in [-50, 0) ms
+    targets = [
+        fit.TrajectoryTarget(emp[:, None, :, None], monitor_idx=0, loss="mse", baseline_window=(0, 50)),
+        fit.GMFATarget(compute_gmfa(emp), monitor_idx=0, baseline_window=(0, 50), weight=0.5),
+    ]
     params = [
         fit.FitParameter(
             "ctx.intra.weights",
@@ -449,9 +472,17 @@ def _optimize_single_subject(
     ]
     priors = [fit.GaussianPrior("ctx.intra.weights", mean=1.0, std=0.25)]
     prob = fit.FitProblem(
-        sim, [target], params, priors=priors, simulation_length=360.0, burn_in=60.0, initial_states=[x0]
+        sim, targets, params, priors=priors,
+        simulation_length=410.0, burn_in=110.0, initial_states=[x0],
     )
-    res = fit.AdamWOptimizer(lr=0.06, max_grad_norm=5.0).run(prob, prob.initial_z(), n_steps=n_steps)
+    return prob, emp, sc_csr, float(lr)
+
+
+def _optimize_single_subject(
+    data: Dict[str, object], sub_idx: int, n_steps: int = 12, lr: float = 0.02
+) -> Dict[str, object]:
+    prob, emp, sc_csr, opt_lr = build_subject_fit_problem(data, sub_idx, lr=lr)
+    res = fit.AdamWOptimizer(lr=opt_lr, max_grad_norm=5.0).run(prob, prob.initial_z(), n_steps=n_steps)
     ev = prob.evaluate(res.z)
     sim_eeg = np.asarray(ev.outputs[0][1], dtype=np.float64)[:, 0, :, 0]
     sim_eeg = sim_eeg - np.mean(sim_eeg[:50], axis=0, keepdims=True)
@@ -482,10 +513,11 @@ def run_fig1_workflow_and_optimization(
     data: Dict[str, object],
     subject_indices: Sequence[int] = COHORT_SUBJECT_INDICES,
     n_steps: int = 12,
+    lr: float = 0.02,
 ) -> Dict[str, object]:
     """Optimize sparse Schaefer-200 SCs across the healthy subject cohort (Fig. 1)."""
     t0 = time.perf_counter()
-    subjects = [_optimize_single_subject(data, idx, n_steps=n_steps) for idx in subject_indices]
+    subjects = [_optimize_single_subject(data, idx, n_steps=n_steps, lr=lr) for idx in subject_indices]
     elapsed = time.perf_counter() - t0
 
     # Example sub-15 (index 14) low / default / high b waveforms for Fig. 1H–I
@@ -566,9 +598,9 @@ def plot_fig1_workflow(res1: Dict[str, object], data: Dict[str, object]) -> plt.
     ex = res1["example_sub"]
     sc_opt = ex["w_opt_norm"].copy()
     pos = sc_opt[sc_opt > 0.0]
-    sc_log = np.where(sc_opt > 0.0, sc_opt, float(pos.min()) if pos.size else 1e-6)
-    im_c = ax_c.imshow(sc_log, cmap=CMAP_SC, norm=mcolors.LogNorm(vmin=float(sc_log.min()), vmax=float(sc_log.max())))
-    ax_c.set_title(f"C. Optimized SC $M$ (sub-{ex['sub_idx'] + 1:02d}, log scale)", fontsize=9.8, fontweight="bold")
+    vmax_c = float(np.percentile(pos, 99.0)) if pos.size else 1.0
+    im_c = ax_c.imshow(sc_opt, cmap=CMAP_SC, vmin=0.0, vmax=vmax_c)
+    ax_c.set_title(f"C. Optimized SC $M$ (sub-{ex['sub_idx'] + 1:02d}, linear)", fontsize=9.8, fontweight="bold")
     ax_c.set_xlabel("Region", fontsize=8.5); ax_c.set_ylabel("Region", fontsize=8.5)
     cb_c = plt.colorbar(im_c, ax=ax_c, fraction=0.046, pad=0.03)
     cb_c.ax.tick_params(labelsize=7.5)
@@ -578,7 +610,7 @@ def plot_fig1_workflow(res1: Dict[str, object], data: Dict[str, object]) -> plt.
     ax_d.bar(np.arange(len(sw)), sw, width=1.8, color=COL_BLUE, edgecolor=COL_DARK_BLUE, lw=0.4)
     idx_nz = data["stim_indices"]
     ax_d.scatter(idx_nz, sw[idx_nz], color=COL_DARK_MAG, s=26, zorder=4, label=f"{len(idx_nz)} L-M1 parcels")
-    ax_d.set_xlim(0, 65)
+    ax_d.set_xlim(0, 100)
     ax_d.set_xlabel("Parcel index (left hemi)", fontsize=8.5)
     ax_d.set_ylabel("Normalized E-field", fontsize=8.5)
     ax_d.set_title("D. Virtual Left-M1 TMS", fontsize=10, fontweight="bold")
@@ -722,6 +754,16 @@ def run_fig2_fig3_inhibitory_sweeps(
     rel_c4 = 100.0 * auc_c4 / np.maximum(auc_c4[:, 25:26], 1e-12)
     mean_b, std_b = rel_b.mean(axis=0), rel_b.std(axis=0)
     mean_c4, std_c4 = rel_c4.mean(axis=0), rel_c4.std(axis=0)
+    pre_b = gmfa_b_all[:, :, :50]
+    pre_c4 = gmfa_c4_all[:, :, :50]
+    prestim_stats = {
+        "b_mean_uv": pre_b[:, [0, 25, 50], :].mean(axis=(0, 2)),
+        "b_drift_uv": np.ptp(pre_b[:, [0, 25, 50], :], axis=2).mean(axis=0),
+        "c4_mean_uv": pre_c4[:, [0, 25, 50], :].mean(axis=(0, 2)),
+        "c4_drift_uv": np.ptp(pre_c4[:, [0, 25, 50], :], axis=2).mean(axis=0),
+        "q_grid": qs,
+        "g_grid": gs,
+    }
     return {
         "b_vals_s": b_vals_s,
         "c4_vals": c4_vals,
@@ -734,6 +776,7 @@ def run_fig2_fig3_inhibitory_sweeps(
         "std_b": std_b,
         "mean_c4": mean_c4,
         "std_c4": std_c4,
+        "prestim_stats": prestim_stats,
         "reg_b": fit_best_regression(b_vals_s, mean_b),
         "reg_c4": fit_best_regression(c4_vals, mean_c4),
         "t_ms": np.arange(-50, 300, dtype=np.float64),
@@ -806,6 +849,9 @@ def _plot_fig2_or_3(res2: Dict[str, object], *, is_b: bool) -> plt.Figure:
         ax_e.plot(t_ms, gmfas[idx], color=col_i, lw=2.0, label=ll)
     ax_e.axvline(0.0, color="#111827", ls="--", lw=1.0)
     ax_e.set_xlim(-50, 300)
+    g_lo = max(0.0, float(np.min(gmfas)) * 0.88)
+    g_hi = float(np.max(gmfas)) * 1.28 + 1e-6
+    ax_e.set_ylim(g_lo, g_hi)
     ax_e.set_xlabel("Time (ms)", fontsize=9.5)
     ax_e.set_ylabel("GMFA (µV)", fontsize=8.5)
     ax_e.set_title("E. GMFA Comparison", fontsize=9.5)
@@ -982,7 +1028,7 @@ def plot_fig5_supplementary_mechanisms(res5: Dict[str, object]) -> plt.Figure:
     ax_c.plot(c3, reg3["yhat"], color="#111827", ls="--", lw=2.0, label=f"{reg3['kind']} Fit (|r|={reg3['r']:.2f}, {_fmt_p(reg3['p'])})")
     ax_c.set_xlim(float(c3[0]), float(c3[-1]))
     ax_c.set_xlabel("$C_3$ (PC $\\to$ IIN synapses)"); ax_c.set_ylabel("GMFA (% of default)")
-    ax_c.set_title("C. Effect of $C_3$ Alteration (Supp. S6)", fontsize=10.2, fontweight="bold")
+    ax_c.set_title("C. Effect of $C_3$ Alteration (Supp. S6, sub-15, 1 seed)", fontsize=9.8, fontweight="bold")
     ax_c.legend(fontsize=7.8, frameon=True, loc="upper right"); ax_c.grid(alpha=0.25)
 
     # D: 2D (b, C4) interaction heatmap (Supp. Fig. S3) — true unclipped vmax
@@ -996,7 +1042,7 @@ def plot_fig5_supplementary_mechanisms(res5: Dict[str, object]) -> plt.Figure:
     )
     ax_d.scatter([DEFAULT_C4], [50.0], color="#22d3ee", edgecolor="black", s=65, zorder=5, label="Default (50, 33.75)")
     ax_d.set_xlabel("$C_4$ (IIN $\\to$ PC synapses)"); ax_d.set_ylabel("$b$ (s$^{-1}$)")
-    ax_d.set_title(f"D. Simultaneous $(b, C_4)$ Grid (peak={vmax:.1f}%)", fontsize=10.0, fontweight="bold")
+    ax_d.set_title(f"D. Simultaneous $(b, C_4)$ Grid (sub-15, 1 seed; peak={vmax:.1f}%)", fontsize=9.5, fontweight="bold")
     ax_d.legend(fontsize=7.8, loc="upper right", frameon=True)
     plt.colorbar(im, ax=ax_d, fraction=0.046, pad=0.03, label="GMFA (% of default)")
 

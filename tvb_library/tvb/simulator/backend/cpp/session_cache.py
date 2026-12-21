@@ -35,6 +35,7 @@ import dataclasses
 import hashlib
 import threading
 import weakref
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -78,6 +79,16 @@ class _CacheEntry:
     # a clean rebuild so Python-level NetworkSet state cannot silently drift.
     expected_revision: int
     session: Any
+    binding_keys: frozenset = frozenset()
+
+
+_RO_ARRAY_HASH_CACHE: Dict[Tuple[int, Tuple[int, ...], str], str] = {}
+_RO_ARRAY_HASH_LOCK = threading.Lock()
+
+
+def _forget_ro_array_hash(key: Tuple[int, Tuple[int, ...], str]) -> None:
+    with _RO_ARRAY_HASH_LOCK:
+        _RO_ARRAY_HASH_CACHE.pop(key, None)
 
 
 def _hash_object(val: Any, seen: set) -> Any:
@@ -89,12 +100,16 @@ def _hash_object(val: Any, seen: set) -> Any:
     try:
         t_names = getattr(type(val), "declarative_attrs", None)
         if t_names is not None:
-            attrs = tuple(
-                (str(k), _hash_value(getattr(val, k, None), seen))
-                for k in sorted(t_names)
-                if not str(k).startswith("_") and not callable(getattr(val, k, None))
-            )
-            return ("traits", type(val).__qualname__, attrs)
+            attrs = []
+            for k in sorted(t_names):
+                ks = str(k)
+                if ks.startswith("_"):
+                    continue
+                aval = getattr(val, k, None)
+                if callable(aval):
+                    continue
+                attrs.append((ks, _hash_value(aval, seen)))
+            return ("traits", type(val).__qualname__, tuple(attrs))
         obj_dict = getattr(val, "__dict__", None)
         if obj_dict is not None:
             items = tuple(
@@ -109,12 +124,31 @@ def _hash_object(val: Any, seen: set) -> Any:
 
 
 def _hash_ndarray(val: np.ndarray, seen: Optional[set]) -> Any:
-    """Hash contiguous numeric arrays by bytes or object arrays element-wise."""
+    """Hash contiguous numeric arrays zero-copy via blake2b; object arrays element-wise."""
     if val.dtype == object:
         active = set() if seen is None else seen
         return ("nd_obj", val.shape, "object", tuple(_hash_value(x, active) for x in val.flat))
+    dtype_s = str(val.dtype)
+    if not val.flags.writeable and val.flags.c_contiguous:
+        cache_key = (id(val), val.shape, dtype_s)
+        with _RO_ARRAY_HASH_LOCK:
+            cached_digest = _RO_ARRAY_HASH_CACHE.get(cache_key)
+        if cached_digest is not None:
+            return ("nd", val.shape, dtype_s, cached_digest)
+        digest = hashlib.blake2b(memoryview(val), digest_size=16).hexdigest()
+        with _RO_ARRAY_HASH_LOCK:
+            _RO_ARRAY_HASH_CACHE[cache_key] = digest
+        try:
+            weakref.finalize(val, _forget_ro_array_hash, cache_key)
+        except TypeError:
+            pass
+        return ("nd", val.shape, dtype_s, digest)
+    if val.flags.c_contiguous:
+        digest = hashlib.blake2b(memoryview(val), digest_size=16).hexdigest()
+        return ("nd", val.shape, dtype_s, digest)
     arr = np.ascontiguousarray(val)
-    return ("nd", arr.shape, str(arr.dtype), hashlib.sha256(arr.tobytes()).hexdigest())
+    digest = hashlib.blake2b(memoryview(arr), digest_size=16).hexdigest()
+    return ("nd", arr.shape, str(arr.dtype), digest)
 
 
 def _hash_mapping(val: Mapping[Any, Any], seen: Optional[set]) -> Any:
@@ -189,9 +223,11 @@ def _model_struct_and_params(
     t_names = getattr(type(model), "declarative_attrs", ())
     params_sig = []
     for k in sorted(t_names):
-        if k.startswith("_") or callable(getattr(model, k, None)):
+        if k.startswith("_"):
             continue
         val = getattr(model, k, None)
+        if callable(val):
+            continue
         arr = (
             _as_patchable_f32(val, nnodes)
             if k not in _NON_PATCHABLE_MODEL_ATTRS
@@ -224,9 +260,11 @@ def _cfun_struct_and_params(
     t_names = getattr(type(cfun), "declarative_attrs", ())
     attrs_sig = []
     for k in sorted(t_names):
-        if k.startswith("_") or callable(getattr(cfun, k, None)):
+        if k.startswith("_"):
             continue
         val = getattr(cfun, k, None)
+        if callable(val):
+            continue
         arr = _as_patchable_f32(val, None)
         if arr is not None:
             snapshot[f"{canonical}.{k}"] = arr
@@ -281,7 +319,7 @@ def _subnet_struct_and_params(
     noise = getattr(scheme, "noise", None)
     noise_sig = (
         type(noise).__name__,
-        _obj_attrs_digest(noise, ("nsig", "ntau", "noise_seed", "b", "tau")),
+        _obj_attrs_digest(noise, ("nsig", "ntau", "b", "tau")),
     )
     intra_projs = tuple(
         _projection_struct_and_params(
@@ -303,12 +341,14 @@ def _subnet_struct_and_params(
 
 def _network_structural_and_params(
     network_set: Any,
+    proj_registry: Optional[Sequence[Any]] = None,
 ) -> Tuple[Tuple[Any, ...], Dict[str, np.ndarray]]:
     """Compute structural topology tuple and live-patchable parameter snapshot."""
     snapshot: Dict[str, np.ndarray] = {}
+    reg = _build_projection_registry(network_set) if proj_registry is None else proj_registry
     proj_canonical = {
         id(entry["proj"]): str(entry["canonical"])
-        for entry in _build_projection_registry(network_set)
+        for entry in reg
     }
     subnets = getattr(network_set, "subnets", ())
     projs = getattr(network_set, "projections", ())
@@ -389,7 +429,10 @@ def _try_live_patch_entry(
         return sess
     if entry.structural_sig != structural_sig:
         return None
-    binding_keys = set(sess.binding_table.list_paths())
+    binding_keys = entry.binding_keys
+    if not binding_keys:
+        binding_keys = frozenset(sess.binding_table.list_paths())
+        entry.binding_keys = binding_keys
     changed = _changed_patch_keys(entry.param_snapshot, param_snapshot, binding_keys)
     if changed is None:
         return None
@@ -415,6 +458,17 @@ class _SessionCacheStore:
         self._entries: weakref.WeakKeyDictionary[Any, _CacheEntry] = (
             weakref.WeakKeyDictionary()
         )
+        self._lru: OrderedDict[int, weakref.ReferenceType] = OrderedDict()
+
+    def _touch_lru_locked(self, network_set: Any) -> None:
+        oid = id(network_set)
+        if oid in self._lru:
+            self._lru.move_to_end(oid)
+            return
+        try:
+            self._lru[oid] = weakref.ref(network_set)
+        except TypeError:
+            pass
 
     def _lookup_or_patch_locked(
         self,
@@ -426,11 +480,20 @@ class _SessionCacheStore:
         entry = self._entries.get(network_set)
         if entry is None:
             return None
-        return _try_live_patch_entry(entry, structural_sig, full_sig, param_snapshot)
+        sess = _try_live_patch_entry(entry, structural_sig, full_sig, param_snapshot)
+        if sess is not None:
+            self._touch_lru_locked(network_set)
+        return sess
 
     def _evict_if_full_locked(self, network_set: Any) -> None:
         if network_set in self._entries or len(self._entries) < self._max_entries:
             return
+        while self._lru:
+            oid, wref = self._lru.popitem(last=False)
+            obj = wref()
+            if obj is not None and obj in self._entries:
+                self._entries.pop(obj, None)
+                return
         oldest_key = next(iter(self._entries), None)
         if oldest_key is not None:
             self._entries.pop(oldest_key, None)
@@ -446,7 +509,10 @@ class _SessionCacheStore:
         """Return a cached/live-patched C++ ``NetworkSession`` or build a fresh one."""
         ir = _cpp.ir
         eff_profile = ir.ScientificProfile.MosaicLegacy if profile is None else profile
-        net_struct, param_snapshot = _network_structural_and_params(network_set)
+        proj_reg = _build_projection_registry(network_set)
+        net_struct, param_snapshot = _network_structural_and_params(
+            network_set, proj_registry=proj_reg
+        )
         structural_sig = (
             net_struct,
             _monitors_signature(monitors),
@@ -467,6 +533,7 @@ class _SessionCacheStore:
             monitors=list(monitors),
             profile=eff_profile,
             rng_mode=rng_mode,
+            proj_registry=proj_reg,
         )
         session = ir.NetworkSession(net_spec, mon_specs)
         with self._lock:

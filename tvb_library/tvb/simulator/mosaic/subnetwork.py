@@ -168,6 +168,20 @@ class Subnetwork(t.HasTraits):
         output in original connectome order rather than concatenated subnetwork
         order.  Must satisfy ``len(node_indices) == nnodes``.""",
     )
+    region_labels = t.Attr(
+        field_type=object,
+        required=False,
+        default=None,
+        label="Region labels",
+        doc="""Optional sequence/array of length ``nnodes`` with human-readable region names.""",
+    )
+    hemispheres = t.Attr(
+        field_type=object,
+        required=False,
+        default=None,
+        label="Hemispheres",
+        doc="""Optional sequence/array of length ``nnodes`` identifying node hemisphere (e.g. 0/1 or 'L'/'R').""",
+    )
     local_connectivity = t.Attr(
         field_type=LocalConnectivityProjection,
         required=False,
@@ -640,9 +654,17 @@ class Subnetwork(t.HasTraits):
         # Calculate internal coupling first, passing the current step
         internal_c = self.cfun(step, x)
         # Apply stimuli owned by this subnetwork
+        svar_stim_offsets = []
         for stim in self.stimuli:
             stim_coupling = stim.get_coupling(step)
-            internal_c[stim.target_cvar] += stim_coupling
+            t_kind = getattr(stim, "target_kind", "coupling_slot") or "coupling_slot"
+            if t_kind == "state_derivative":
+                t_svar = getattr(stim, "target_svar", None)
+                if t_svar is None:
+                    t_svar = stim.target_cvar
+                svar_stim_offsets.append((np.atleast_1d(np.asarray(t_svar, dtype=np.int_)), stim_coupling))
+            else:
+                internal_c[stim.target_cvar] += stim_coupling
         # Add internal coupling (with stimuli) to external coupling
         total_c = internal_c if c is None else (c + internal_c)
         local_coupling = (
@@ -650,7 +672,18 @@ class Subnetwork(t.HasTraits):
             if self.local_connectivity is not None
             else 0.0
         )
-        nx = self.scheme.scheme(x, self.model.dfun, total_c, local_coupling, 0.0)
+        if svar_stim_offsets:
+            base_dfun = self.model.dfun
+
+            def _dfun_with_stim(state_vars, coupling_arr, lc=0.0):
+                dx = np.array(base_dfun(state_vars, coupling_arr, lc), copy=True)
+                for idx_arr, off in svar_stim_offsets:
+                    dx[idx_arr] += off
+                return dx
+
+            nx = self.scheme.scheme(x, _dfun_with_stim, total_c, local_coupling, 0.0)
+        else:
+            nx = self.scheme.scheme(x, self.model.dfun, total_c, local_coupling, 0.0)
         self.scheme.bound_and_clamp(nx)
         # Record monitored variables
         for monitor in self.monitors:
@@ -666,6 +699,21 @@ class Subnetwork(t.HasTraits):
                 monitor.record(step, self.model.observe(nx))
         return nx
 
+
+    def available_coupling_slots(self):
+        """Return ``[(slot, cvar_state_idx, state_name, coupling_term_name), ...]``."""
+        m = self.model
+        if m is None:
+            return []
+        svars = list(getattr(m, "state_variables", ()))
+        cvars = [int(i) for i in np.atleast_1d(getattr(m, "cvar", np.zeros(0, dtype=np.int_))).ravel()]
+        cterms = list(getattr(m, "coupling_terms", None) or ())
+        out = []
+        for slot, cidx in enumerate(cvars):
+            sname = svars[cidx] if 0 <= cidx < len(svars) else None
+            tname = cterms[slot] if slot < len(cterms) else None
+            out.append((slot, cidx, sname, tname))
+        return out
 
     def add_stimulus(self, stimulus, stimulus_cvar=None, **kwargs):
         """Attach an external stimulus or pre-built :class:`Stim` to this subnetwork.
@@ -733,12 +781,18 @@ class Subnetwork(t.HasTraits):
                 "add_stimulus() missing required argument: 'stimulus_cvar'"
             )
 
+        target_kind = kwargs.pop("target_kind", "coupling_slot")
+        target_svar = kwargs.pop("target_svar", None)
         stim = stimulus_utils.create_stimulus(
             target_subnet=self,
             stimulus=stimulus,
             stimulus_cvar=stimulus_cvar,
             **kwargs,
         )
+        if target_kind != "coupling_slot":
+            stim.target_kind = target_kind
+        if target_svar is not None:
+            stim.target_svar = np.atleast_1d(np.asarray(target_svar, dtype=np.int_))
 
         # NOTE default for t.List() is a tuple
         if isinstance(self.stimuli, tuple):

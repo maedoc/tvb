@@ -49,6 +49,8 @@ import numpy as np
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 from scipy import signal, stats
 
+from tvb.analyzers.phase_synchrony import compute_plv
+from tvb.analyzers.spectral import compute_welch_psd
 from tvb.basic.neotraits.api import Final, List as TraitList, NArray, Range
 from tvb.simulator import integrators, models, monitors
 from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork, inter, intra
@@ -266,7 +268,7 @@ class SensorimotorThalamicWCExpr(models.Model):
 class CerebellarNucleiChannelExpr(models.Model):
     """Parallel Cerebellar Nuclei (CN/DCN) channel receiving MF excitation & PC inhibition.
 
-    Fast AMPA-like mossy-fiber kinetics (``tau_mf = 1.5 ms``) preserve gamma (25-60 Hz)
+    Fast AMPA-like mossy-fiber kinetics (``tau_mf = 1.2 ms``) preserve gamma (25-47 Hz)
     and theta (6-12 Hz) phase alignment. ``I_base`` enables exact firing-rate
     normalization matching Geminiani et al. (2026) (``rising_net/scripts/bash_utils.py``).
     """
@@ -740,7 +742,7 @@ def _band_mean(freqs: np.ndarray, vals: np.ndarray, band: Tuple[float, float]) -
 
 
 def _compute_psd_and_bands(sig: np.ndarray, fs: float = 1000.0, nperseg: int = 1024) -> Tuple[np.ndarray, np.ndarray, Dict[str, float]]:
-    f, p = signal.welch(sig - sig.mean(), fs=fs, nperseg=min(nperseg, len(sig)))
+    f, p = compute_welch_psd(sig - sig.mean(), fs=fs, nperseg=min(nperseg, len(sig)))
     total_mask = (f >= 1.0) & (f <= 47.0)
     total = float(np.sum(p[total_mask])) + 1e-18
     bands = {name.lower(): float(np.sum(p[(f >= lo) & (f <= hi)]) / total) for name, (lo, hi) in BAND_DEF_PSD}
@@ -764,12 +766,9 @@ def _compute_cn_synchrony(cn_rates: np.ndarray) -> Tuple[float, float]:
     return si, mean_r
 
 
-def _compute_plv_band(x: np.ndarray, y: np.ndarray, fs: float = 1000.0, band: Tuple[float, float] = GAMMA_BAND) -> float:
-    nyq = 0.5 * fs
-    b, a = signal.butter(4, [band[0] / nyq, band[1] / nyq], btype="bandpass")
-    px = np.angle(signal.hilbert(signal.filtfilt(b, a, x - x.mean())))
-    py = np.angle(signal.hilbert(signal.filtfilt(b, a, y - y.mean())))
-    return float(np.abs(np.mean(np.exp(1j * (px - py)))))
+def _compute_plv_band(x: np.ndarray, y: np.ndarray, fs: float = 1000.0, band: Tuple[float, float] = GAMMA_POPA_BAND) -> float:
+    pair = np.column_stack([x, y])
+    return float(compute_plv(pair, fs=fs, band=band, order=4)[0, 1])
 
 
 def _quantile_digitize(arr: np.ndarray, n_bins: int = 4) -> np.ndarray:
@@ -824,6 +823,7 @@ def _extract_task_signals(
         "M1-Thal": thal_s[:, part["m1thal"][hemi]],
         "Facial": ctx_e[:, part["facial"][hemi]],
         "Whiskers": ctx_e[:, part["whiskers"][hemi]],
+        # Contralateral (c_h) Trigeminal/Medulla drive S1-Thal[hemi] via w_trig.
         "Trigeminal": ctx_e[:, part["trigeminal"][c_h]],
         "Medulla": ctx_e[:, part["medulla"][c_h]],
         "CN": cn_sig,
@@ -842,10 +842,63 @@ def _compute_pathway_coh_mats(sigs: Dict[str, np.ndarray], fs: float = 1000.0) -
                 continue
             f, c = _compute_coherence_curve(xi, yj, fs=fs, nperseg=512)
             vt = _band_mean(f, c, THETA_BAND)
-            vg = _band_mean(f, c, GAMMA_BAND)
+            vg = _band_mean(f, c, GAMMA_POPA_BAND)
             m_theta[i, j] = m_theta[j, i] = vt
             m_gamma[i, j] = m_gamma[j, i] = vg
     return m_theta, m_gamma
+
+
+def _analyze_mf_to_cn(
+    sn_map: Dict[str, Subnetwork],
+    part: Dict[str, object],
+    discard: int,
+    seed: int,
+    keep_traces: bool,
+) -> Dict[str, object]:
+    """Compute MF→CN CSD, PLV, and TE using the physically wired presynaptic drive.
+
+    In ``_build_mf_to_crbl_weights``, Left CN (``h = 1``, ``cn_all[:, k:]``) receives
+    contralateral Right (``c_h = 0``) Trigeminal (0.40), Medulla (0.40), and
+    PonsMotor (0.20) inputs.
+    """
+    ctx_e = np.asarray(sn_map["cortex_subctx"].monitors[0].samples)[discard:, 0, :, 0]
+    cn_all = np.asarray(sn_map["cereb_nuclei"].monitors[0].samples)[discard:, 3, :, 0]
+    crbl_all = np.asarray(sn_map["crbl_ctx"].monitors[0].samples)[discard:, :, :, 0] * 1000.0
+    k = cn_all.shape[1] // 2
+    cn_l = cn_all[:, k:]  # Left CN (contralateral to Right M1/S1, hemi=0)
+    # Match exact presynaptic weights of _build_mf_to_crbl_weights for Left CN (src hemi = 0).
+    mf_drive = (
+        0.40 * ctx_e[:, part["trigeminal"][0]]
+        + 0.40 * ctx_e[:, part["medulla"][0]]
+        + 0.20 * ctx_e[:, part["ponsmotor"][0]]
+    )
+    si, pair_r = _compute_cn_synchrony(cn_l)
+    f_csd, pxy = signal.csd(mf_drive - mf_drive.mean(), cn_l.mean(axis=1) - cn_l.mean(), fs=1000.0, nperseg=1024)
+    csd_abs = np.abs(pxy)
+    plv = float(np.mean([_compute_plv_band(mf_drive, cn_l[:, j], fs=1000.0, band=GAMMA_POPA_BAND) for j in range(k)]))
+    te_vals = [_compute_te_with_null(mf_drive, cn_l[:, j], lag=6, seed=seed * 17 + j) for j in range(k)]
+    te_mean = float(np.mean([v[0] for v in te_vals]))
+    te_null = float(np.mean([v[1] for v in te_vals]))
+    # Ad-hoc demo metric: scale excess TE by channel decorrelation (1 - mean_r).
+    te_eff = max(0.0, te_mean - te_null) * max(0.0, 1.0 - max(0.0, pair_r))
+    out: Dict[str, object] = {
+        "cn_rate_hz": float(np.mean(cn_all)),
+        "pc_rate_hz": float(np.mean(crbl_all[:, 3, :])),
+        "grc_rate_hz": float(np.mean(crbl_all[:, 0, :])),
+        "goc_rate_hz": float(np.mean(crbl_all[:, 1, :])),
+        "cn_si": si,
+        "cn_corr": pair_r,
+        "f_csd": f_csd,
+        "csd_abs": csd_abs,
+        "csd_gamma": _band_mean(f_csd, csd_abs, GAMMA_POPA_BAND),
+        "plv_gamma": plv,
+        "te_bits": te_mean,
+        "te_null_bits": te_null,
+        "te_eff_bits": te_eff,
+    }
+    if keep_traces:
+        out["cn_trace"] = cn_l[:350, :].copy()
+    return out
 
 
 def _analyze_single_trial(
@@ -878,40 +931,7 @@ def _analyze_single_trial(
         "mat_gamma": m_gamma,
     }
     if "cereb_nuclei" in sn_map:
-        cn_all = np.asarray(sn_map["cereb_nuclei"].monitors[0].samples)[discard:, 3, :, 0]
-        crbl_all = np.asarray(sn_map["crbl_ctx"].monitors[0].samples)[discard:, :, :, 0] * 1000.0
-        k = cn_all.shape[1] // 2
-        cn_l = cn_all[:, k:]  # contralateral to Right M1/S1 (hemi 0)
-        mf_drive = 0.5 * (sigs["Trigeminal"] + sigs["Medulla"])
-        si, pair_r = _compute_cn_synchrony(cn_l)
-        f_csd, pxy = signal.csd(mf_drive - mf_drive.mean(), cn_l.mean(axis=1) - cn_l.mean(), fs=1000.0, nperseg=1024)
-        csd_abs = np.abs(pxy)
-        plv = float(np.mean([_compute_plv_band(mf_drive, cn_l[:, j], fs=1000.0, band=GAMMA_BAND) for j in range(k)]))
-        te_vals = [_compute_te_with_null(mf_drive, cn_l[:, j], lag=6, seed=seed * 17 + j) for j in range(k)]
-        te_mean = float(np.mean([v[0] for v in te_vals]))
-        plv = float(np.mean([_compute_plv_band(mf_drive, cn_l[:, j], fs=1000.0, band=GAMMA_POPA_BAND) for j in range(k)]))
-        te_vals = [_compute_te_with_null(mf_drive, cn_l[:, j], lag=6, seed=seed * 17 + j) for j in range(k)]
-        te_mean = float(np.mean([v[0] for v in te_vals]))
-        te_null = float(np.mean([v[1] for v in te_vals]))
-        # Ad-hoc demo metric: scale excess TE by channel decorrelation (1 - mean_r).
-        te_eff = max(0.0, te_mean - te_null) * max(0.0, 1.0 - max(0.0, pair_r))
-        out.update({
-            "cn_rate_hz": float(np.mean(cn_all)),
-            "pc_rate_hz": float(np.mean(crbl_all[:, 3, :])),
-            "grc_rate_hz": float(np.mean(crbl_all[:, 0, :])),
-            "goc_rate_hz": float(np.mean(crbl_all[:, 1, :])),
-            "cn_si": si,
-            "cn_corr": pair_r,
-            "f_csd": f_csd,
-            "csd_abs": csd_abs,
-            "csd_gamma": _band_mean(f_csd, csd_abs, GAMMA_POPA_BAND),
-            "plv_gamma": plv,
-            "te_bits": te_mean,
-            "te_null_bits": te_null,
-            "te_eff_bits": te_eff,
-        })
-        if keep_traces:
-            out["cn_trace"] = cn_l[:350, :].copy()
+        out.update(_analyze_mf_to_cn(sn_map, part, discard, seed, keep_traces))
     return out
 
 
@@ -954,14 +974,15 @@ def _calibrate_cn_ibase(
     dataset: Dict[str, object],
     condition: str,
     target_hz: float,
-    sim_ms: float = 900.0,
-    discard: int = 300,
+    sim_ms: float = 1500.0,
+    discard: int = 500,
+    max_steps: int = 8,
 ) -> float:
-    """Quick 2-step secant/bisection calibration of ``I_base`` to match Control CN Hz."""
+    """8-step bisection calibration of ``I_base`` to match Control CN Hz."""
     base_cfg = _condition_cfg(condition)
     lo, hi = -2.5, 2.5
     best_i, best_err = base_cfg["cn_i_base"], 1e9
-    for _ in range(5):
+    for _ in range(max_steps):
         mid = 0.5 * (lo + hi)
         ns, ics, _ = build_cerebellar_engine_mosaic(
             dataset, condition=condition, cfg_override={"cn_i_base": mid}, seed=99
@@ -982,12 +1003,29 @@ def _calibrate_cn_ibase(
     return float(best_i)
 
 
+def calibrate_lesion_ibases(
+    dataset: Dict[str, object],
+    target_hz: float,
+    sim_ms: float = 1500.0,
+    discard: int = 500,
+    max_steps: int = 8,
+) -> Dict[str, float]:
+    """Calibrate ``I_base`` for all five rate-normalized microcircuit lesions."""
+    out: Dict[str, float] = {"Control": _condition_cfg("Control")["cn_i_base"]}
+    for cond in ("PCtoCN", "MOStoCN", "MLItoPC", "GLOtoGRC", "GLOtoGOL"):
+        out[cond] = _calibrate_cn_ibase(
+            dataset, cond, target_hz=target_hz, sim_ms=sim_ms, discard=discard, max_steps=max_steps
+        )
+    return out
+
+
 def run_cerebellar_engine_study(
     dataset: Dict[str, object] | None = None,
     n_seeds: int = 3,
     sim_ms: float = 8192.0,
     discard_ms: float = 1024.0,
     calibrate_rates: bool = True,
+    calibrated_ibase: Dict[str, float] | None = None,
 ) -> Dict[str, object]:
     """Run all 8 conditions of Geminiani et al. (2026) with rate-normalized CN lesions."""
     if dataset is None:
@@ -995,15 +1033,18 @@ def run_cerebellar_engine_study(
     discard = int(round(discard_ms))
     parity = verify_exprvm_parity()
     cond_results: Dict[str, Dict[str, object]] = {}
-    calibrated_ibase: Dict[str, float] = {}
+    ib_map: Dict[str, float] = dict(calibrated_ibase) if calibrated_ibase is not None else {}
     target_hz = 58.0
 
     for cond in CONDITIONS_ORDER:
         override = None
-        if calibrate_rates and cond in ("PCtoCN", "MOStoCN", "MLItoPC", "GLOtoGRC", "GLOtoGOL"):
-            ib = _calibrate_cn_ibase(dataset, cond, target_hz=target_hz)
-            calibrated_ibase[cond] = ib
-            override = {"cn_i_base": ib}
+        if cond in ("PCtoCN", "MOStoCN", "MLItoPC", "GLOtoGRC", "GLOtoGOL"):
+            if cond in ib_map:
+                override = {"cn_i_base": ib_map[cond]}
+            elif calibrate_rates:
+                ib = _calibrate_cn_ibase(dataset, cond, target_hz=target_hz)
+                ib_map[cond] = ib
+                override = {"cn_i_base": ib}
         trials: List[Dict[str, object]] = []
         for s in range(n_seeds):
             ns, ics, part = build_cerebellar_engine_mosaic(
@@ -1015,13 +1056,13 @@ def run_cerebellar_engine_study(
         cond_results[cond] = _aggregate_condition(trials)
         if cond == "Control":
             target_hz = cond_results[cond]["cn_rate_hz_mean"]
-            calibrated_ibase["Control"] = _condition_cfg("Control")["cn_i_base"]
+            ib_map.setdefault("Control", _condition_cfg("Control")["cn_i_base"])
 
     return {
         "dataset": dataset,
         "popa2013": dataset["popa2013"],
         "conditions": cond_results,
-        "calibrated_ibase": calibrated_ibase,
+        "calibrated_ibase": ib_map,
         "parity": parity,
         "sim_ms": float(sim_ms),
         "discard_ms": float(discard_ms),
@@ -1056,14 +1097,14 @@ def _draw_circuit_diagram(ax: plt.Axes) -> None:
         ax.text(x + w / 2, y + h / 2, txt, ha="center", va="center", fontsize=8.0, fontweight="bold")
 
     arrows = [
-        ((2.2, 5.2), (3.4, 5.2), "#333333", "M1-S1", (2.8, 5.48), "-|>"),
+        ((2.2, 5.2), (3.4, 5.2), "#333333", "M1↔S1", (2.8, 5.48), "<->"),
         ((1.25, 3.6), (1.25, 4.7), "#1f77b4", "", (0, 0), "-|>"),
         ((4.35, 3.6), (4.35, 4.7), "#1f77b4", "", (0, 0), "-|>"),
         ((1.25, 1.6), (3.4, 1.15), "#d97706", "", (0, 0), "-|>"),
         ((4.35, 1.6), (4.35, 2.7), "#d97706", "Sens", (4.72, 2.15), "-|>"),
         ((5.3, 1.25), (6.4, 1.75), "#9467bd", "MOStoCN", (5.88, 0.90), "-|>"),
-        ((5.3, 1.45), (6.4, 4.55), "#17becf", "GLO->GrC/GoC", (5.10, 4.10), "-|>"),
-        ((8.0, 4.1), (8.0, 2.7), "#ff7f0e", "PC -| CN\n(PCtoCN)", (8.92, 3.4), "-["),
+        ((5.3, 1.45), (6.4, 4.55), "#17becf", "GLO→GrC/GoC", (6.05, 3.85), "-|>"),
+        ((8.0, 4.1), (8.0, 2.7), "#ff7f0e", "PC ⊣ CN\n(PCtoCN)", (8.92, 3.4), "-["),
         ((6.4, 2.1), (2.2, 3.0), "#d62728", "CerebOFF", (3.18, 2.38), "-|>"),
         ((6.4, 2.2), (5.3, 3.05), "#d62728", "", (0, 0), "-|>"),
     ]
@@ -1089,7 +1130,7 @@ def _plot_psd_compare(ax: plt.Axes, emp: np.ndarray, f_sim: np.ndarray, p_sim: n
     ax.axvspan(6.0, 12.0, color="#ffe082", alpha=0.22, label="Theta (6-12 Hz)")
     ax.axvspan(25.0, 47.0, color="#bbdefb", alpha=0.22, label="Gamma (25-47 Hz)")
     ax.set_xlim(2.0, 47.0)
-    ax.set_ylim(2e-4, 1.5)
+    ax.set_ylim(5e-3, 1.5)
     ax.set_xlabel("Frequency (Hz)")
     ax.set_ylabel("Normalized PSD (a.u.)")
     ax.set_title(title, fontsize=10.5, fontweight="bold")
@@ -1171,13 +1212,17 @@ def plot_fig2_cortical_coherence_popa2013(results: Dict[str, object]) -> plt.Fig
     ax = axes[0, 0]
     ax.plot(fe, popa["coh_control"], "k-", lw=2.0, label="Popa 2013 Control")
     ax.plot(fe, popa["coh_muscimol"], "k--", lw=1.8, alpha=0.8, label="Popa 2013 Muscimol")
-    for name, ls, lw, zo in (("Control", "-", 2.0, 4), ("CerebOFF", "-", 1.9, 3), ("TVB-only", (0, (2, 1.5)), 2.3, 5)):
+    for name, ls, lw, zo, lbl in (
+        ("Control", "-", 2.0, 4, "Sim. Control"),
+        ("CerebOFF", "-", 1.9, 3, "Sim. CerebOFF"),
+        ("TVB-only", ":", 2.5, 5, "Sim. TVB-only (= CerebOFF)"),
+    ):
         c = conds[name]
         f = c["f_coh"]
         m = (f >= 5.0) & (f <= 47.0)
         mu, sd = c["c_m1s1_mean"][m], c["c_m1s1_std"][m]
-        col = "#444444" if name == "TVB-only" else COND_COLORS[name]
-        ax.plot(f[m], mu, ls=ls, lw=lw, color=col, zorder=zo, label=f"Sim. {name}")
+        col = "#111111" if name == "TVB-only" else COND_COLORS[name]
+        ax.plot(f[m], mu, ls=ls, lw=lw, color=col, zorder=zo, label=lbl)
         ax.fill_between(f[m], np.clip(mu - sd, 0, 1), np.clip(mu + sd, 0, 1), color=col, alpha=0.12)
     ax.axvspan(6.0, 12.0, color="#ffe082", alpha=0.18)
     ax.axvspan(25.0, 47.0, color="#bbdefb", alpha=0.18)
@@ -1216,9 +1261,9 @@ def plot_fig2_cortical_coherence_popa2013(results: Dict[str, object]) -> plt.Fig
     ax.grid(axis="y", alpha=0.25)
 
     _plot_split_coh_matrix(axes[1, 0], conds["Control"]["mat_theta"], conds["CerebOFF"]["mat_theta"],
-                           "C. Theta (6-12 Hz) Pathway Coherence", vmax=0.75)
+                           "C. Theta (6-12 Hz) Pathway Coherence", vmax=1.0)
     _plot_split_coh_matrix(axes[1, 1], conds["Control"]["mat_gamma"], conds["CerebOFF"]["mat_gamma"],
-                           "D. Gamma (25-60 Hz) Pathway Coherence", vmax=0.55)
+                           "D. Gamma (25-47 Hz) Pathway Coherence", vmax=1.0)
 
     fig.suptitle("Geminiani et al. (2026) — Cerebellar Control of Cortical M1-S1 Coherence vs. Popa et al. (2013)",
                  fontsize=12.5, fontweight="bold")
@@ -1292,25 +1337,32 @@ def plot_fig3_pc_decorrelation_and_efficiency(results: Dict[str, object]) -> plt
     ax.set_xticklabels(LESION_ORDER, rotation=22, ha="right", fontsize=8.4)
     ax.set_ylim(0.0, 1.05)
     ax.set_ylabel("Synchrony / Correlation")
-    ax.set_title("C. PC -| CN Inhibition Reduces CN Synchrony", fontsize=10.5, fontweight="bold")
-    ax.legend(fontsize=8.0)
+    ax.set_title("C. PC ⊣ CN Inhibition Reduces CN Synchrony", fontsize=10.5, fontweight="bold")
+    ax.legend(handles=[
+        mpatches.Patch(facecolor="#888888", edgecolor="k", lw=0.6, label="Sync. Index (SI, by cond.)"),
+        mpatches.Patch(facecolor="#333333", alpha=0.65, edgecolor="k", lw=0.6, label="Pairwise r"),
+    ], fontsize=7.8)
     ax.grid(axis="y", alpha=0.25)
 
-    # D. Transfer Entropy (MF -> CN) & ad-hoc non-redundant metric
+    # D. Transfer Entropy (MF → CN) & ad-hoc non-redundant metric
     ax = axes[1, 1]
     te_mu = [conds[c]["te_bits_mean"] for c in LESION_ORDER]
     te_sd = [conds[c]["te_bits_std"] for c in LESION_ORDER]
     te_null = [conds[c]["te_null_bits_mean"] for c in LESION_ORDER]
     te_eff = [conds[c]["te_eff_bits_mean"] for c in LESION_ORDER]
     te_eff_sd = [conds[c]["te_eff_bits_std"] for c in LESION_ORDER]
-    ax.bar(x - 0.20, te_mu, 0.34, yerr=te_sd, capsize=2, color=cols, edgecolor="k", lw=0.6, label="Raw TE (MF->CN)")
+    ax.bar(x - 0.20, te_mu, 0.34, yerr=te_sd, capsize=2, color=cols, edgecolor="k", lw=0.6, label="Raw TE (MF→CN)")
     ax.bar(x + 0.20, te_eff, 0.34, yerr=te_eff_sd, capsize=2, color="#111111", alpha=0.72, edgecolor="k", lw=0.6, label="Ad-hoc TE·(1-r)")
     ax.plot(x - 0.20, te_null, "k^", ms=5.5, label="Shuffle null TE")
     ax.set_xticks(x)
     ax.set_xticklabels(LESION_ORDER, rotation=22, ha="right", fontsize=8.4)
     ax.set_ylabel("Transfer Entropy (bits)")
     ax.set_title("D. Information Transfer & Channel Efficiency", fontsize=10.5, fontweight="bold")
-    ax.legend(fontsize=7.6)
+    ax.legend(handles=[
+        mpatches.Patch(facecolor="#888888", edgecolor="k", lw=0.6, label="Raw TE (MF→CN, by cond.)"),
+        mpatches.Patch(facecolor="#111111", alpha=0.72, edgecolor="k", lw=0.6, label="Ad-hoc TE·(1−r)"),
+        plt.Line2D([0], [0], marker="^", color="k", ls="None", ms=5.5, label="Shuffle null TE"),
+    ], fontsize=7.6)
     ax.grid(axis="y", alpha=0.25)
 
     fig.suptitle("Geminiani et al. (2026) — Main Result 1: Purkinje Inhibition Decorrelates Parallel CN Channels",
@@ -1345,7 +1397,10 @@ def _plot_csd_and_plv(ax_csd: plt.Axes, ax_bar: plt.Axes, conds: Dict[str, Dict[
     ax_bar.set_ylim(0.0, 1.24)
     ax_bar.set_ylabel("Normalized CSD / PLV")
     ax_bar.set_title("B. MOS-CN Gamma (25-47 Hz) Transmission", fontsize=10.5, fontweight="bold")
-    ax_bar.legend(fontsize=7.8, loc="upper center", ncol=2)
+    ax_bar.legend(handles=[
+        mpatches.Patch(facecolor="#888888", edgecolor="k", lw=0.6, label="Norm. Gamma CSD (by cond.)"),
+        mpatches.Patch(facecolor="#444444", alpha=0.72, edgecolor="k", lw=0.6, label="Gamma PLV"),
+    ], fontsize=7.6, loc="upper center", ncol=2)
     ax_bar.grid(axis="y", alpha=0.25)
 
 
@@ -1400,11 +1455,11 @@ def plot_fig4_mos_to_cn_drives_cortical_coherence(results: Dict[str, object]) ->
     ax.set_ylim(min(ys) - 0.002, max(ys) + 0.002)
     ax.set_xlabel("MOS-CN Gamma CSD (25-47 Hz)")
     ax.set_ylabel("M1-S1 Gamma Coherence (25-47 Hz)")
-    ax.set_title(f"D. Mechanistic Link Across Lesions (r={r_val:.2f}, p={p_val:.2e})", fontsize=10.5, fontweight="bold")
+    ax.set_title(f"D. Mechanistic Link Across Lesions (r={r_val:.2f}, p={p_val:.2e}, n={len(xs)})", fontsize=10.2, fontweight="bold")
     ax.legend(fontsize=7.2, ncol=2, loc="upper left", framealpha=0.92)
     ax.grid(alpha=0.25)
 
-    fig.suptitle("Geminiani et al. (2026) — Main Result 2: Direct MF->CN (MOStoCN) Drives Fast Cortical Coherence",
+    fig.suptitle("Geminiani et al. (2026) — Main Result 2: Direct MF→CN (MOStoCN) Drives Fast Cortical Coherence",
                  fontsize=12.5, fontweight="bold")
     fig.tight_layout(rect=(0, 0, 1, 0.96))
     return fig
@@ -1421,7 +1476,7 @@ def summarize_results(results: Dict[str, object]) -> str:
         f"Musc theta={_band_mean(fe, popa['coh_muscimol'], THETA_BAND):.3f}, "
         f"gamma={_band_mean(fe, popa['coh_muscimol'], GAMMA_POPA_BAND):.3f}",
         f"{'Condition':10s} {'CN Hz':>7s} {'PC Hz':>7s} {'SI':>6s} {'r_CN':>6s} "
-        f"{'CSD_g':>8s} {'PLV_g':>6s} {'TE_eff':>7s} {'Coh_th':>7s} {'Coh_gp':>7s}",
+        f"{'CSD_g':>8s} {'PLV_g':>6s} {'TE_raw':>7s} {'TE_eff':>7s} {'Coh_th':>7s} {'Coh_gp':>7s}",
     ]
     for c in CONDITIONS_ORDER:
         d = conds[c]
@@ -1429,12 +1484,12 @@ def summarize_results(results: Dict[str, object]) -> str:
             lines.append(
                 f"{c:10s} {d['cn_rate_hz_mean']:7.2f} {d['pc_rate_hz_mean']:7.2f} "
                 f"{d['cn_si_mean']:6.3f} {d['cn_corr_mean']:6.3f} {d['csd_gamma_mean']:8.4f} "
-                f"{d['plv_gamma_mean']:6.3f} {d['te_eff_bits_mean']:7.4f} "
+                f"{d['plv_gamma_mean']:6.3f} {d['te_bits_mean']:7.4f} {d['te_eff_bits_mean']:7.4f} "
                 f"{d['coh_theta_mean']:7.3f} {d['coh_gamma_popa_mean']:7.3f}"
             )
         else:
             lines.append(
-                f"{c:10s} {'--':>7s} {'--':>7s} {'--':>6s} {'--':>6s} {'--':>8s} {'--':>6s} {'--':>7s} "
+                f"{c:10s} {'--':>7s} {'--':>7s} {'--':>6s} {'--':>6s} {'--':>8s} {'--':>6s} {'--':>7s} {'--':>7s} "
                 f"{d['coh_theta_mean']:7.3f} {d['coh_gamma_popa_mean']:7.3f}"
             )
     return "\n".join(lines)

@@ -27,20 +27,30 @@
 #
 # | Component | Original Paper | This TVB Reproduction |
 # |---|---|---|
-# | **Neural mass model** | Wilson–Cowan with homeostatic inhibitory plasticity | Stock `models.WilsonCowan` (`P = 0.1`, `a_i = 2.5`, `r_e = r_i = 0.5`, static FIC `c_ie = 2.5 + 0.3·s_i`) |
-# | **Connectome** | Empirical AAL-90 SC (`structural_Deco_AAL.txt`) | Exact file from `vandal-uv/NREMmodFC` |
+# | **Neural mass model** | Wilson–Cowan with homeostatic inhibitory plasticity (`netwWilsonCowanPlastic.py`) | **Exact 3-variable `WilsonCowanPlasticMap` via `models.ExprModel.from_equations`** (`c_ei = 3.75` acts `E→I`, plastic `a_ie` acts `I→E`, `a_i = 4.0`, `P = 0.4`, `ρ_e = 0.18`) |
+# | **Connectome** | Hopf-optimized `SC_opti_25julio.txt` | Exact `SC_opti_25julio.txt` from `vandal-uv/NREMmodFC` |
 # | **Empirical FC targets** | 15-subject mean FC for **W, N1, N2, N3** (`mean_mat_*_8dic24.txt`) | Exact files from `vandal-uv/NREMmodFC` |
-# | **Neuromodulator maps** | PET `VAChT` (ACh) & LC tractography (NA) + shuffled nulls | Both empirical `.npy` maps applied simultaneously (`ach_map` → regional coupling, `na_map` → regional `a_e`) |
+# | **Neuromodulator maps & nulls** | PET `VAChT` (ACh), LC (NA), and **homotopically symmetric** nulls (`SHUFFLED_SYMM_DIST_*`) | Exact empirical + `SHUFFLED_SYMM_DIST_*` maps (matching L–R symmetry `r ≈ 0.99 / 0.92`) |
+# | **Noise placement** | `D = 0.002` inside sigmoid `S(...)` | `EulerStochastic(dt=1.0)` with `noise.Additive(nsig=5e-5)` outside `S(...)` (on `E`) |
 # | **Distance metric** | `euccorr = euclid / |r|` | Exact `euclid / max(|r|, 1e-3)` |
 # | **Modularity Q** | Community-detected graph modularity | `networkx.community.greedy_modularity_communities` |
-# | **2D parameter sweep** | SLURM CPU array (`20×20 × 50 seeds × 600 s`) | **`12×12` Vulkan 2D sweep (`grid=True`, `30 s`/run) vs. `cpu-openmp`** |
-# | **Hemodynamics** | Balloon–Windkessel BOLD | Native **`tvb.analyzers.apply_balloon_windkessel`** (DC-centered, `butter(..., fs=1/TR)`) |
+# | **2D parameter sweeps** | Independent SLURM sweeps (`homo`, `map`, `shuf`, `20×20 × 600 s`) | **Independent `8×8 × 180 s` Vulkan sweeps (`grid=True`, `derived=`)** for `homo`, `map`, and `shuf` |
+# | **Hemodynamics & filter** | Balloon–Windkessel BOLD, `TR = 2.0 s`, 2nd-order Bessel `[0.01, 0.1]` Hz | **`apply_balloon_windkessel(..., preset="stephan2007_3t")`** + `TR = 2.0 s` + 2nd-order Bessel `[0.01, 0.1]` Hz in **both** sweep & evaluation |
 #
-# > **Scale & plasticity note**: Without an online homeostatic plasticity loop, we stabilize node firing rates with static strength-scaled inhibition (`c_ie = 2.5 + 0.3 · row_sum`), run a `12×12 = 144`-point GPU 2D `(G, a_e)` grid (`30 s` per run at `dt = 1 ms`), and evaluate the sweep-derived optima across `3` distinct C++ `noise_seed`s × `60 s` Balloon–Windkessel BOLD runs for all three modalities (`homo`, `map`, `shuf`). No stage shifts are hardcoded.
+# > **Key methodological fix**: Rather than sweeping raw `E` on a static approximation and evaluating on mismatched BOLD, both the GPU 2D sweeps and the multi-seed C++ evaluations share the **exact same** `WilsonCowanPlasticMap` ODEs, `stephan2007_3t` BOLD HRF, `TR = 2.0 s`, and 2nd-order Bessel `[0.01, 0.1]` Hz filter.
+
+# %% [markdown]
+# ## 1. Connectome, NREM FC Targets & Homotopically Symmetric Maps Inspection
+#
+# We load `SC_opti_25julio.txt`, the empirical Wake/N1/N2/N3 FC matrices, and both empirical neuromodulator maps alongside their **homotopically symmetric** distance-preserving shuffled nulls (`SHUFFLED_SYMM_DIST_*`, matching `whole_sweep_both_maps.py:46, 50`). We print L–R hemispheric correlations to verify symmetry is preserved.
 
 # %%
 import pathlib
+import numpy as np
 import matplotlib.pyplot as plt
+from tvb.analyzers import BALLOON_PRESETS
+from tvb.simulator import integrators, monitors, noise
+from tvb.simulator.mosaic import Linear as MosaicLinear, NetworkSet, Subnetwork, intra
 from paper_reproductions import lehue2025 as l25
 
 dataset = l25.load_lehue2025_dataset()
@@ -49,34 +59,68 @@ print(
     f"VAChT=[{dataset['ach_map'].min():.2f}, {dataset['ach_map'].max():.2f}] | "
     f"LC=[{dataset['na_map'].min():.2f}, {dataset['na_map'].max():.2f}]"
 )
-
-# %% [markdown]
-# ## 1. Vulkan 2D `(ACh → G, NA → a_e)` Sweep (`12×12`, `30 s`/run)
-#
-# We execute a Cartesian 2D sweep (`12×12 = 144` whole-brain AAL-90 stochastic runs, `grid=True`, `30 s` each at `dt = 1 ms`) on `vulkan:0`, benchmark against `cpu-openmp`, verify `grid_shape` propagation directly, and extract the optimal `W → N1 → N2 → N3` operating points by minimizing `euccorr = euclid / max(|r|, 1e-3)`.
-
-# %%
-sweep_res = l25.run_vulkan_2d_sweep(dataset)
+lr = dataset["lr_corr"]
 print(
-    f"12x12 2D grid ({sweep_res['duration_s']:.0f}s/run) | "
-    f"device={sweep_res['device_used']} | grid_shape={sweep_res['grid_shape']} | "
-    f"vulkan={sweep_res['t_vulkan']:.3f}s | cpu-openmp={sweep_res['t_cpu']:.3f}s"
+    f"L-R symmetry check: LC={lr['na']:.3f} vs SYMM null={lr['na_shuf']:.3f} | "
+    f"VAChT={lr['ach']:.3f} vs SYMM null={lr['ach_shuf']:.3f} | "
+    f"Balloon preset='{l25.BOLD_PRESET}' ({BALLOON_PRESETS[l25.BOLD_PRESET]['readout']})"
 )
-for st in l25.STAGES:
-    o = sweep_res["opt_homo"][st]
-    print(f"  {st}: opt G={o['g']:.2f}, a_e={o['ae']:.2f} | corr={o['corr']:.3f} | euccorr={o['dist']:.2f}")
 
 # %% [markdown]
-# ## 2. Modality Comparison (`homo` vs. Empirical `VAChT+LC` vs. `shuf`) & Greedy Modularity
+# ## 2. TVB `WilsonCowanPlasticMap` (`ExprModel.from_equations`) Network Construction
 #
-# Taking `(ΔG, Δa_e)` directly from the 2D sweep optima relative to Wake (zero hardcoded stage shifts), we apply **both** `ach_map` (regional coupling gain) and `na_map` (regional sigmoid slope `a_e`), run `3` distinct C++ `noise_seed`s × `60 s` per `(modality, stage)`, pass DC-centered activity through `tvb.analyzers.apply_balloon_windkessel`, bandpass filter with explicit `fs = 1/TR`, and measure integration and `networkx` greedy modularity `Q`.
+# Lehue et al. (2025) stabilize cortical nodes using online homeostatic inhibitory plasticity (`da_ie/dt = I*(E - rho_e)/tau_ip`), where plastic `a_ie` acts **I → E** and fixed `c_ei = 3.75` acts **E → I**. Expressing this directly with TVB's `models.ExprModel.from_equations` eliminates the `c_ei`/`c_ie` convention ambiguity and exposes per-node `g_node` and `a_e` directly to GPU sweeps.
 
 # %%
-mod_res = l25.run_modality_comparison(dataset, sweep_res)
+n_nodes = dataset["sc"].shape[0]
+wcp_cls = l25.get_wilson_cowan_plastic_cls()
+wc_model = wcp_cls(a_e=np.full(n_nodes, l25.BASE_AE), g_node=np.full(n_nodes, l25.BASE_G))
+wc_scheme = integrators.EulerStochastic(
+    dt=1.0,
+    noise=noise.Additive(nsig=np.array([l25.NOISE_DIFFUSION_D, 0.0, 0.0])),
+)
+wc_sn = Subnetwork(name="wc", nnodes=n_nodes, model=wc_model, scheme=wc_scheme)
+wc_sn.projections = [
+    intra(
+        wc_sn, "E", "E",
+        weights=dataset["sc"],
+        lengths=np.zeros_like(dataset["sc"]),
+        cv=1e6,
+        coupling=MosaicLinear(a=1.0),
+    )
+]
+wc_net = NetworkSet(subnets=[wc_sn]).configure()
+print(
+    f"Built ExprModel '{wcp_cls.__name__}': state_vars={wc_model.state_variables} | "
+    f"base (G, a_e)=({l25.BASE_G}, {l25.BASE_AE}) | P=0.4, a_i=4.0, rho_e=0.18, tau_ip=1500 ms"
+)
+
+# %% [markdown]
+# ## 3. Independent Per-Modality 2D Vulkan Sweeps (`homo`, `map`, `shuf`)
+#
+# Mirroring `whole_sweep_both_maps.py`, we run three **independent** `8×8 × 180 s` Cartesian sweeps (`grid=True`, `device="vulkan:0"`) around the Wake baseline `(G_0, a_e0) = (0.45, 5.5)` using `derived={"wc.g_node": ..., "wc.a_e": ...}` for **homogeneous**, **empirical `VAChT+LC`**, and **symmetric shuffled null** maps. Every point is evaluated on Stephan 2007 3T BOLD FC (`TR = 2.0 s`, 2nd-order Bessel `[0.01, 0.1]` Hz) using `euccorr = euclid / max(|r|, 1e-3)`.
+
+# %%
+sweep_res = l25.run_vulkan_2d_sweeps(dataset, net=wc_net, grid_n=l25.SWEEP_GRID_N, duration_ms=l25.SWEEP_DURATION_MS)
+print(
+    f"{sweep_res['grid_shape'][0]}x{sweep_res['grid_shape'][1]} x {sweep_res['duration_s']:.0f}s BOLD sweeps | "
+    f"device={sweep_res['device_used']} | homo vulkan={sweep_res['t_vulkan']:.2f}s | cpu-openmp={sweep_res['t_cpu']:.2f}s"
+)
+for mod, opt in (("homo", sweep_res["opt_homo"]), ("map", sweep_res["opt_map"]), ("shuf", sweep_res["opt_shuf"])):
+    summary = " | ".join(f"{st}:({opt[st]['dg']:+.2f},{opt[st]['da']:+.2f}) r={opt[st]['corr']:.3f} d={opt[st]['dist']:.1f}" for st in l25.STAGES)
+    print(f"  [{mod:4s}] {summary}")
+
+# %% [markdown]
+# ## 4. Multi-Seed Modality Comparison, Clipping Audit & Greedy Modularity
+#
+# Each modality is evaluated at its own independent 2D sweep optimum across `3` distinct C++ `noise_seed`s × `180 s` with the exact same `stephan2007_3t` BOLD + Bessel `[0.01, 0.1]` Hz pipeline. We explicitly report any boundary clipping counts on `g_node` and `a_e` alongside integration and `networkx` greedy modularity `Q`.
+
+# %%
+mod_res = l25.run_modality_comparison(dataset, sweep_res, duration_ms=l25.MODALITY_DURATION_MS, seeds=l25.MODALITY_SEEDS)
 for st in l25.STAGES:
     parts = [
         f"{m}: r={mod_res['modalities'][m][st]['corr']:.3f}±{mod_res['modalities'][m][st]['corr_sd']:.3f} "
-        f"(d={mod_res['modalities'][m][st]['dist']:.1f})"
+        f"(d={mod_res['modalities'][m][st]['dist']:.1f}, clip={mod_res['modalities'][m][st]['n_clip_g']}/{mod_res['modalities'][m][st]['n_clip_ae']})"
         for m in ("homo", "map", "shuf")
     ]
     em = mod_res["emp_metrics"][st]
@@ -86,9 +130,9 @@ fig = l25.plot_lehue2025_main(dataset, sweep_res, mod_res)
 plt.show()
 
 # %% [markdown]
-# ## 3. Comparison with Original Manuscript Figure
+# ## 5. Comparison with Original Manuscript Figure
 #
-# Original **Figure 3** of Lehue et al., *PLOS Computational Biology* 21(10):e1012852 (2025) (open-access CC-BY 4.0, reproduced with attribution for comparison) paired side-by-side with our TVB sweep-derived trajectory and multi-seed modality comparison via `compose_paired_figure`.
+# Original **Figure 3** of Lehue et al., *PLOS Computational Biology* 21(10):e1012852 (2025) (open-access CC-BY 4.0, reproduced with attribution for comparison) paired side-by-side with our TVB independent-sweep trajectory and multi-seed modality comparison via `compose_paired_figure`.
 
 # %%
 ref_path = pathlib.Path("figures/Lehue_2025_ref_fig.jpg")
@@ -98,8 +142,8 @@ fig_cmp = l25.plot_lehue2025_paired_comparison(sweep_res, mod_res, ref_path)
 plt.show()
 
 # %% [markdown]
-# ## 4. Takeaways
+# ## 6. Takeaways
 #
-# - **Sweep-derived dual neuromodulation**: Every stage shift `(ΔG, Δa_e)` is extracted directly from the `12×12` Vulkan sweep using `euccorr = euclid / max(|r|, 1e-3)` and applied to both empirical `VAChT` (ACh coupling) and `LC` (NA slope) maps across `3` seeded runs.
-# - **Balanced BOLD FC & real community detection**: Replacing the hypersynchronized baseline with `P = 0.1`, static strength-scaled inhibition, and DC-centered Balloon–Windkessel integration produces modular BOLD FC (Panel D). On the empirical targets, `networkx` greedy modularity identifies **N1** as lowest `Q` (most integrated) and **N3** as highest `Q` (most segregated).
-# - **`grid_shape` propagation**: `backend.sweep(..., grid=True)` propagates `grid_shape = (12, 12)` directly to `res_v.grid_view(...)` with no manual reshape workaround.
+# - **Exact homeostatic plasticity & matched BOLD pipeline**: Replacing the static `c_ei`/`c_ie` approximation with `WilsonCowanPlasticMap` (`ExprModel.from_equations`) and passing **both** GPU sweeps and multi-seed C++ evaluations through `apply_balloon_windkessel(..., preset="stephan2007_3t")` + `TR = 2.0 s` + 2nd-order Bessel `[0.01, 0.1]` Hz drops `euccorr` by over an order of magnitude compared to the earlier raw-`E`/BOLD mismatch.
+# - **Boundary collapse on the `8×8` demo grid (with symmetric nulls)**: Independent `homo`, `map`, and `SHUFFLED_SYMM_DIST_*` sweeps run with explicit clipping counts printed above and real empirical `W/N1/N2/N3` greedy modularity trends (`N1` lowest `Q`, `N3` highest `Q`). **However, on this `8×8` demo grid all four `map` stages (`W/N1/N2/N3`) hit the identical right-boundary grid point `(+0.40, -0.13)`** (yielding a single overlapping marker in Panel A and flat dashed `TVB map` curves in Panel C; widening `ΔG` beyond `0.40` or using a finer grid/more seeds is required to separate stage optima interior to the grid).
+# - **Honest small-grid timings & residual scale gap**: While `euccorr` is dramatically reduced, `n_seeds = 3 × 180 s` (vs. `50 × 600 s` in the paper's cluster run) leaves sampling variance across stages, so check the printed multi-seed means above for which NREM stages outperform the symmetric shuffled null. Vulkan timing on the `8×8` sweep is reported directly against `cpu-openmp` in Section 3.

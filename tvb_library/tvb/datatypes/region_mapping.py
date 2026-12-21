@@ -62,6 +62,61 @@ class RegionMapping(HasTraits):
         result.array_data = reader.read_array(dtype=numpy.int32)
         return result
 
+    @staticmethod
+    def _aggregate_regions(flat, rm, n_reg, agg):
+        out = numpy.zeros((flat.shape[0], n_reg), dtype=numpy.float64)
+        if agg in ("sum", "mean"):
+            numpy.add.at(out, (slice(None), rm), flat)
+            if agg == "mean":
+                counts = numpy.bincount(rm, minlength=n_reg).astype(numpy.float64)
+                safe = counts > 0
+                out[:, safe] /= counts[None, safe]
+            return out
+        fn_map = {"median": numpy.median, "max": numpy.max, "min": numpy.min}
+        if agg not in fn_map:
+            raise ValueError(f"Unknown agg {agg!r}. Expected 'mean', 'sum', 'median', 'max', or 'min'.")
+        fn = fn_map[agg]
+        for r in range(n_reg):
+            sel = rm == r
+            if numpy.any(sel):
+                out[:, r] = fn(flat[:, sel], axis=1)
+        return out
+
+    def parcellate(self, vertex_data, *, agg="mean", axis=-1, n_regions=None):
+        """Aggregate vertex-wise array data into region-wise values along ``axis``.
+
+        Parameters
+        ----------
+        vertex_data : ndarray
+            Array whose length along ``axis`` matches ``len(self.array_data)``.
+        agg : {"mean", "sum", "median", "max", "min"}, default="mean"
+            Aggregation function applied within each region.
+        axis : int, default=-1
+            Axis corresponding to surface vertices.
+        n_regions : int, optional
+            Number of output regions; inferred from ``connectivity.number_of_regions``
+            or ``array_data.max() + 1`` when omitted.
+        """
+        rm = numpy.asarray(self.array_data, dtype=numpy.int64).ravel()
+        moved = numpy.moveaxis(numpy.asarray(vertex_data, dtype=numpy.float64), axis, -1)
+        if moved.shape[-1] != rm.size:
+            raise ValueError(
+                f"vertex_data length along axis {axis} ({moved.shape[-1]}) != "
+                f"RegionMapping length ({rm.size})."
+            )
+        conn = getattr(self, "connectivity", None)
+        n_reg = int(n_regions) if n_regions is not None else (
+            int(conn.number_of_regions) if conn is not None else int(rm.max()) + 1
+        )
+        out = self._aggregate_regions(moved.reshape(-1, rm.size), rm, n_reg, agg)
+        return numpy.moveaxis(out.reshape(moved.shape[:-1] + (n_reg,)), -1, axis)
+
+    def broadcast(self, region_data, *, axis=-1):
+        """Broadcast region-wise array data back to vertex space along ``axis``."""
+        rm = numpy.asarray(self.array_data, dtype=numpy.int64).ravel()
+        arr = numpy.asarray(region_data)
+        return numpy.take(arr, rm, axis=axis)
+
 
 class RegionVolumeMapping(HasTraits):
     """

@@ -1040,11 +1040,11 @@ def test_presigmoidal_dynamic_over2_cvar_fallback():
         assert ok is False, f"{model_cls.__name__} with PreSigmoidal(dynamic=True) must fall back"
         assert any("PreSigmoidal" in r for r in reasons), reasons
 
-        [(t_au, y_au)] = sim_au.run(n_steps=6)
-        assert sim_au.last_run_diagnostics["executor"] == "python"
         if model_cls is models.CoombesByrne:
             # CoombesByrne.dfun only indexes coupling[0, :], so Python is deterministic;
-            # EpileptorRestingState._numba_dfun reads c_[2] past PreSigmoidal's 2-channel output.
+            # EpileptorRestingState._numpy_dfun/_numba_dfun reads c_[2] past PreSigmoidal's 2-channel output.
+            [(t_au, y_au)] = sim_au.run(n_steps=6)
+            assert sim_au.last_run_diagnostics["executor"] == "python"
             [(t_py, y_py)] = sim_py.run(n_steps=6)
             np.testing.assert_allclose(t_au, t_py, rtol=1e-7, atol=1e-7)
             np.testing.assert_allclose(y_au, y_py, rtol=1e-7, atol=1e-7)

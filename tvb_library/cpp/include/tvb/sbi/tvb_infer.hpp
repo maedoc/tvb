@@ -871,19 +871,35 @@ class NpePosterior {
         cde::PhiloxRng ord_rng(seed, 997ull);
         ord_rng.shuffle(member_order);
       }
-      int64_t s_off = 0;
-      std::vector<float> tmp;
+      std::vector<int64_t> s_offs(static_cast<size_t>(M), 0);
+      std::vector<int64_t> cnts(static_cast<size_t>(M), 0);
+      int64_t s_cur = 0;
       for (int idx = 0; idx < M; ++idx) {
-        const int m = member_order[static_cast<size_t>(idx)];
+        s_offs[static_cast<size_t>(idx)] = s_cur;
         const int64_t cnt = base_cnt + (idx < rem ? 1 : 0);
-        if (cnt <= 0) continue;
-        tmp.resize(cde::serde_detail::checked_mul(
+        cnts[static_cast<size_t>(idx)] = cnt;
+        s_cur += cnt;
+      }
+
+      auto sample_member = [&](int64_t idx) {
+        const int m = member_order[static_cast<size_t>(idx)];
+        const int64_t cnt = cnts[static_cast<size_t>(idx)];
+        const int64_t s_off = s_offs[static_cast<size_t>(idx)];
+        if (cnt <= 0) return;
+        const uint64_t m_seed = tvb::philox4x32_sweep_key(
+            seed, static_cast<uint64_t>(m) + 1000ull);
+        if (n_cond == 1) {
+          float *dst = u_std.data() + static_cast<size_t>(s_off) * D;
+          members_[static_cast<size_t>(m)].sample(
+              x_std.empty() ? nullptr : x_std.data(), 1, cnt, m_seed, dst,
+              bias_ptr, override_bias_heads);
+          return;
+        }
+        std::vector<float> tmp(cde::serde_detail::checked_mul(
             cde::serde_detail::checked_mul(static_cast<size_t>(n_cond),
                                            static_cast<size_t>(cnt),
                                            "NpePosterior::sample: tmp_rows"),
             static_cast<size_t>(D), "NpePosterior::sample: tmp"));
-        const uint64_t m_seed = tvb::philox4x32_sweep_key(
-            seed, static_cast<uint64_t>(m) + 1000ull);
         members_[static_cast<size_t>(m)].sample(
             x_std.empty() ? nullptr : x_std.data(), n_cond, cnt, m_seed,
             tmp.data(), bias_ptr, override_bias_heads);
@@ -893,7 +909,14 @@ class NpePosterior {
                        (static_cast<size_t>(n) * n_samples + s_off) * D;
           std::copy(src, src + static_cast<size_t>(cnt) * D, dst);
         }
-        s_off += cnt;
+      };
+
+      if (n_samples >= 256) {
+        infer_detail::parallel_for_index(M, 0, sample_member);
+      } else {
+        for (int idx = 0; idx < M; ++idx) {
+          sample_member(static_cast<int64_t>(idx));
+        }
       }
 
       // Shuffle along sample axis per condition so prefix slices stay unbiased.

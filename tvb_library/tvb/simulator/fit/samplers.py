@@ -248,7 +248,7 @@ def _resolve_cpp_slot_kind(sl: Any) -> Optional[Any]:
         wm = getattr(sl.spec, "weight_mode", "direct")
         weight_kind_map = {
             "additive": _fit.CppFitSlotKind.ProjWeightsAdditive,
-            "multiplicative": _fit.CppFitSlotKind.ProjWeightsMultiplicative,
+            "log_scale": _fit.CppFitSlotKind.ProjWeightsMultiplicative,
         }
         return weight_kind_map.get(wm, _fit.CppFitSlotKind.ProjWeightsDirect)
     return _slot_kind_map().get(sl.kind)

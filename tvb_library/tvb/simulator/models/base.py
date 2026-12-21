@@ -78,6 +78,16 @@ class Model(HasTraits):
     stvar = None
     state_variable_boundaries = None
     state_variable_mask = None
+    state_variable_units = None
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        for prop_name in ("nvar", "nintvar"):
+            if prop_name in cls.__dict__ and not isinstance(cls.__dict__[prop_name], property):
+                raise TypeError(
+                    f"{cls.__name__}.{prop_name} shadows Model.{prop_name} property; "
+                    f"set _{prop_name} instead."
+                )
 
     def _build_observer(self):
         template = ("def observe(state):\n"
@@ -180,15 +190,33 @@ class Model(HasTraits):
         dt = integrator.dt
         return self.initial(dt, shape, rng)
 
-    @abc.abstractmethod
-    def dfun(self, state_variables, coupling, local_coupling=0.0):
+    def dfun(self, state_variables, coupling, local_coupling=0.0, t_ms=0.0):
         """
         Defines the dynamic equations. That is, the derivative of the
         state-variables given their current state ``state_variables``, the past
         state from other regions of the brain currently arriving ``coupling``,
         and the current state of the "local" neighbourhood ``local_coupling``.
 
+        Subclasses declaring ``state_variable_dfuns`` without overriding this
+        method automatically get a vectorized NumPy implementation synthesized
+        from the normalized expression AST.
         """
+        svd = getattr(self, "state_variable_dfuns", None)
+        if isinstance(svd, dict) and svd:
+            fn = getattr(self, "_synthesized_dfun_cache", None)
+            if fn is None:
+                from tvb.simulator.backend.cpp.expr_compiler import compile_python_dfun
+                fn = compile_python_dfun(self)
+                object.__setattr__(self, "_synthesized_dfun_cache", fn)
+            return fn(state_variables, coupling, local_coupling=local_coupling, t_ms=t_ms)
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement dfun() or define state_variable_dfuns."
+        )
+
+    def compute_observables(self, state, coupling=None, *, t_ms=0.0):
+        """Evaluate declarative ``self.observables`` reusing ``dfun_intermediates``."""
+        from tvb.simulator.backend.cpp.expr_compiler import compute_model_observables
+        return compute_model_observables(self, state, coupling=coupling, t_ms=t_ms)
 
 
     # TODO refactor as a NodeSimulator class
@@ -251,7 +279,7 @@ class Model(HasTraits):
         # todo: this exclusion list is fragile, consider excluding declarative attrs that are not arrays
         excluded_params = ("state_variable_range", "state_variable_boundaries", "variables_of_interest",
                            "noise", "psi_table", "nerf_table", "gid", "state_variable_dfuns",
-                           "parameter_names", "coupling_terms",
+                           "parameter_names", "coupling_terms", "observables", "state_variable_units",
                            "dfun_constants", "dfun_helpers", "dfun_intermediates")
         spatial_reshape = self.spatial_param_reshape
         for param in type(self).declarative_attrs:

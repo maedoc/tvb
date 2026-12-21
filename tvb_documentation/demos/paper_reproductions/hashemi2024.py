@@ -58,7 +58,12 @@ def detect_vulkan_device() -> tuple[str, str]:
 
 
 def load_disordered_connectome() -> dict[str, Any]:
-    """Load HCP-84 connectome and construct inter/intra-hemispheric lesion masks."""
+    """Load HCP-84 connectome (no ROI labels; paper uses N_n=88) and full-hemisphere lesion proxies.
+
+    Note: Hashemi et al. (2024) Section 2.2 defines M_intra as limbic-system afferent/efferent
+    connections. Because bundled hcp_84_connectome.npz omits ROI labels, `m_intra_all` is a
+    full-hemisphere intra-hemispheric proxy (92.2% of SC weight), NOT limbic-only.
+    """
     raw = np.load(_demos_dir() / "data" / "hcp_84_connectome.npz")
     w = np.asarray(raw["weights_avg"], dtype=np.float64)
     w = 0.5 * (w + w.T)
@@ -70,12 +75,12 @@ def load_disordered_connectome() -> dict[str, Any]:
     m_inter = np.zeros_like(w_norm)
     m_inter[:half, half:] = w_norm[:half, half:]
     m_inter[half:, :half] = w_norm[half:, :half]
-    m_intra = w_norm - m_inter
+    m_intra_all = w_norm - m_inter
     return {
         "weights": w_norm,
         "weights_max": w_max,
         "m_inter": m_inter,
-        "m_intra": m_intra,
+        "m_intra_all": m_intra_all,
         "n_nodes": n,
         "half": half,
     }
@@ -84,13 +89,13 @@ def load_disordered_connectome() -> dict[str, Any]:
 def apply_disorder_masks(
     data: dict[str, Any], g: float, alpha: float, beta: float
 ) -> np.ndarray:
-    """Compute SC_disordered = max(0, G*SC - alpha*M_inter - beta*M_intra)."""
-    sc = g * data["weights"] - alpha * data["m_inter"] - beta * data["m_intra"]
+    """Compute SC_disordered = max(0, G*SC - alpha*M_inter - beta*M_intra_all)."""
+    sc = g * data["weights"] - alpha * data["m_inter"] - beta * data["m_intra_all"]
     return np.maximum(sc, 0.0)
 
 
 def summarize_disorder_lesions(data: dict[str, Any]) -> dict[str, float]:
-    """Evaluate inter- and intra-hemispheric structural lesion masks."""
+    """Evaluate inter- and full-hemisphere intra-hemispheric proxy lesion masks."""
     base = float(apply_disorder_masks(data, g=1.0, alpha=0.0, beta=0.0).sum())
     inter_les = float(apply_disorder_masks(data, g=1.0, alpha=0.5, beta=0.0).sum())
     intra_les = float(apply_disorder_masks(data, g=1.0, alpha=0.0, beta=0.5).sum())
@@ -134,8 +139,8 @@ def _build_mpr_net(
     j_val: float = 14.5,
     delta: float = 0.7,
     scale: float = 1.4,
-    dt: float = 0.1,
-    nsig: float | list[float] = (0.008, 0.008),
+    dt: float = 0.02,
+    nsig: float | list[float] = (0.002, 0.002),
 ) -> mosaic.NetworkSet:
     mpr = models.MontbrioPazoRoxin(
         eta=np.array([eta]),
@@ -172,36 +177,39 @@ def run_mpr_homogeneous_sbi(
     data: dict[str, Any],
     n_train: int = 3600,
     n_cal: int = 400,
-    n_steps: int = 6000,
+    n_steps: int = 30000,
     epochs: int = 90,
 ) -> dict[str, Any]:
-    """Infer 4D (G, J, eta, Delta) via Vulkan MPR sweep & show Fig. 4 ridges."""
+    """Infer 4D (G, J, eta, Delta) via stable dt=0.02 Vulkan MPR sweep & show Fig. 4 ridges."""
     dev_id, dev_name = detect_vulkan_device()
-    net = _build_mpr_net(data["weights_max"], scale=1.2, dt=0.1, nsig=[0.002, 0.002])
+    dt = 0.02  # cuts invalid_rate from 28.9% (dt=0.1) to ~1.5%!
+    net = _build_mpr_net(data["weights_max"], scale=1.2, dt=dt, nsig=[0.002, 0.002])
     params = ["coupling_scale", "mpr.J", "mpr.eta", "mpr.Delta"]
-    # Demo-scaled 4D prior around the Hashemi et al. (2024) Fig. 4 MPR operating point
-    # (max-weight HCP-84 connectome requires G up to 2.5 vs [0, 1] in the paper's SC scaling).
+    # Demo-scaled 4D prior vs paper (G:[0,1], J:[1,30], eta:[-6,-3.5], Delta:[0.1,2]).
     prior = BoxUniform([0.05, 8.0, -5.8, 0.25], [2.5, 22.0, -3.7, 1.6])
     theta_target = np.array([1.20, 14.5, -4.6, 0.70])
     period = 5.0
     burn_in_ms = 50.0
-    fp = FeaturePipeline(
-        ["mean", "std", "skewness", "kurtosis", "average_power", "fc_summary"],
-        voi_indices=[0],
-        burn_in_ms=burn_in_ms,
-    )
+    feature_names = ["mean", "std", "skewness", "kurtosis", "average_power", "fc_summary"]
+    fp = FeaturePipeline(feature_names, voi_indices=[0], burn_in_ms=burn_in_ms)
+    fp_fc = FeaturePipeline(["fc_summary"], voi_indices=[0], burn_in_ms=burn_in_ms)
     mon = [monitors.TemporalAverage(period=period)]
 
+    n_requested = n_train + n_cal
     t0 = time.perf_counter()
     bank = sample_prior_predictive(
         net, prior, param_names=params, feature_pipeline=fp,
-        n_sims=n_train + n_cal, seed=10, n_steps=n_steps, device=dev_id, monitors=mon,
+        n_sims=n_requested, seed=10, n_steps=n_steps, device=dev_id, monitors=mon,
     )
     t_sim = time.perf_counter() - t0
 
-    # Slice fc_summary directly from bank.features (no duplicate simulation call!)
+    # Derive and verify exact fc_summary slice width from FeaturePipeline.
     n_fc_cols = 5
-    n_tr = min(n_train, int(0.85 * bank.n_valid))
+    probe_fc = fp_fc.transform(np.zeros((1, 20, 1, data["n_nodes"], 1)))
+    if probe_fc.shape[-1] != n_fc_cols:
+        raise ValueError(f"Expected fc_summary width {n_fc_cols}, got {probe_fc.shape[-1]}")
+
+    n_tr = min(n_train, int(0.85 * int(bank.n_valid)))
     th_tr, x_tr = bank.theta[:n_tr], bank.features[:n_tr]
     th_cal, x_cal = bank.theta[n_tr:], bank.features[n_tr:]
     dists = np.linalg.norm(
@@ -248,22 +256,29 @@ def run_mpr_homogeneous_sbi(
         "device_id": dev_id,
         "device_name": dev_name,
         "params": ["G", "J", r"$\eta$", r"$\Delta$"],
+        "feature_names": feature_names,
         "prior": prior,
-        "theta_true": th_obs,
+        "theta_target": theta_target,
+        "theta_true": np.asarray(th_obs, dtype=np.float64),
         "samples": np.asarray(post_full.samples, dtype=np.float64),
         "samples_fc": np.asarray(post_fc.samples, dtype=np.float64),
-        "shrink_full": sh_full[0],
-        "shrink_fc": sh_fc[0],
-        "z_full": z_full[0],
+        "shrink_full": np.asarray(sh_full[0], dtype=np.float64),
+        "shrink_fc": np.asarray(sh_fc[0], dtype=np.float64),
+        "z_full": np.asarray(z_full[0], dtype=np.float64),
         "corr": np.corrcoef(post_full.samples.T),
         "ts_obs": ts_obs,
         "ts_pred": ts_pred,
+        "dt": dt,
         "period": period,
         "fc_obs": _compute_fc(ts_obs),
         "fc_pred": _compute_fc(ts_pred),
         "fcd_obs": _compute_fcd(ts_obs, win=win, step=step),
         "fcd_pred": _compute_fcd(ts_pred, win=win, step=step),
+        "n_requested": n_requested,
         "n_valid": int(bank.n_valid),
+        "valid_rate": float(bank.valid_rate),
+        "invalid_rate": float(bank.invalid_rate),
+        "n_train_actual": int(n_tr),
         "t_sim": t_sim,
     }
 
@@ -272,10 +287,10 @@ def _build_epileptor_2subnet(
     weights12: np.ndarray,
     focus_idx: int = 2,
     x0_focus: float = -1.48,
-    x0_healthy: float = -2.5,
+    x0_healthy: float = -2.05,
     scale: float = 0.28,
 ) -> mosaic.NetworkSet:
-    """Build 2-subnet Epileptor2D (focus: 1 node, healthy: 11 nodes) with active Ks=-0.5."""
+    """Build 2-subnet Epileptor2D (focus: 1 node, propagation-zone healthy: 11 nodes, Ks=-0.5)."""
     n = int(weights12.shape[0])
     f_idx = np.array([focus_idx], dtype=int)
     h_idx = np.array([i for i in range(n) if i != focus_idx], dtype=int)
@@ -304,38 +319,42 @@ def _build_epileptor_2subnet(
 
 
 def run_epileptor_sbi_vs_fit(
-    data: dict[str, Any], n_train: int = 2000, n_steps: int = 4000
+    data: dict[str, Any], n_train: int = 2400, n_steps: int = 4000
 ) -> dict[str, Any]:
-    """Compare NPE, StanPathfinderSampler & StanLaplaceSampler on identical (healthy_to_focus.a, focus.x0)."""
+    """Compare NPE, StanPathfinder & StanLaplace on identical (focus_to_healthy.a, focus.x0)."""
     dev_id, dev_name = detect_vulkan_device()
     w12 = data["weights"][:12, :12].copy()
     w12 = w12 / max(float(w12.sum(axis=1).max()), 1e-12)
     true_g, true_x0 = 0.28, -1.48
-    net = _build_epileptor_2subnet(w12, focus_idx=2, x0_focus=true_x0, scale=true_g)
+    net = _build_epileptor_2subnet(w12, focus_idx=2, x0_focus=true_x0, x0_healthy=-2.05, scale=true_g)
     mon = monitors.TemporalAverage(period=0.5)
     obs = np.asarray(simulate(net, n_steps=n_steps, monitors=[mon])[0][1], dtype=np.float64)
-    obs_x = obs[:, 0, :, 0]  # (T, 12): col 0 = focus, cols 1..11 = healthy
+    obs_x = obs[:, 0, :, 0]  # (T, 12): col 0 = focus, cols 1..11 = propagation-zone healthy
 
-    param_names = ["healthy_to_focus.a", "focus.x0"]
+    param_names = ["focus_to_healthy.a", "focus.x0"]
     prior = BoxUniform([0.05, -2.4], [0.60, -1.1])
     burn_in_ms = 100.0
-    fp = FeaturePipeline(["mean", "std", "max"], voi_indices=[0], burn_in_ms=burn_in_ms)
+    fp = FeaturePipeline(["mean", "std", "max", "skewness", "kurtosis"], voi_indices=[0], burn_in_ms=burn_in_ms)
+    n_requested = n_train + 200
     t0 = time.perf_counter()
     bank = sample_prior_predictive(
         net, prior, param_names=param_names,
-        feature_pipeline=fp, n_sims=n_train + 200, seed=42,
+        feature_pipeline=fp, n_sims=n_requested, seed=42,
         n_steps=n_steps, device=dev_id, monitors=[mon],
     )
     t_vk = time.perf_counter() - t0
-    npe = NPE(estimator="MAF", prior=prior)
-    npe.fit(bank.theta[:n_train], bank.features[:n_train], epochs=80, batch_size=128, seed=42)
-    # Extract features from the exact same obs_x used by Pathfinder and Laplace!
+    t_tr0 = time.perf_counter()
+    npe = NPE(estimator="MAF", ensemble_size=3, prior=prior)
+    npe.fit(bank.theta[:n_train], bank.features[:n_train], n_epochs=90, batch_size=128, seed=42)
+    t_npe_train = time.perf_counter() - t_tr0
+    t_inf0 = time.perf_counter()
     x_obs_feat = fp.transform(obs)[0]
     post_npe = infer_posterior(npe, x_obs_feat, n_samples=1500, seed=42)
+    t_npe_infer = time.perf_counter() - t_inf0
     npe_draws = np.asarray(post_npe.samples, dtype=np.float64)
 
     params = [
-        FitParameter("healthy_to_focus.a", initial=0.20, bounds=(0.05, 0.60)),
+        FitParameter("focus_to_healthy.a", initial=0.20, bounds=(0.05, 0.60)),
         FitParameter("focus.x0", initial=-1.80, bounds=(-2.4, -1.1)),
     ]
     prob = FitProblem(
@@ -355,11 +374,11 @@ def run_epileptor_sbi_vs_fit(
 
     burn_idx = int(round(burn_in_ms / 0.5))
 
-    def _ppc_energy(draws: np.ndarray, k: int = 18) -> np.ndarray:
+    def _ppc_energy(draws: np.ndarray, k: int = 16) -> np.ndarray:
         idx = np.linspace(0, len(draws) - 1, k, dtype=int)
         vals = []
         for g_v, x0_v in draws[idx]:
-            net_p = _build_epileptor_2subnet(w12, focus_idx=2, x0_focus=float(x0_v), scale=float(g_v))
+            net_p = _build_epileptor_2subnet(w12, focus_idx=2, x0_focus=float(x0_v), x0_healthy=-2.05, scale=float(g_v))
             tr = np.asarray(simulate(net_p, n_steps=n_steps, monitors=[mon])[0][1], dtype=np.float64)[burn_idx:, 0, :, 0]
             vals.append(tr.std(axis=0))
         return np.stack(vals, axis=0)
@@ -368,6 +387,7 @@ def run_epileptor_sbi_vs_fit(
         ident.eigenvalues if hasattr(ident, "eigenvalues") else lap.hessian_eigenvalues,
         dtype=np.float64,
     )
+    evecs = np.asarray(ident.eigenvectors, dtype=np.float64) if hasattr(ident, "eigenvectors") else np.eye(2)
     return {
         "device_id": dev_id,
         "device_name": dev_name,
@@ -379,14 +399,20 @@ def run_epileptor_sbi_vs_fit(
         "lap_draws": np.asarray(lap.theta, dtype=np.float64),
         "lap_mode": np.asarray(lap.theta_mode, dtype=np.float64),
         "hess_eigs": eigs,
+        "hess_evecs": evecs,
         "t_vk": t_vk,
+        "t_npe_train": t_npe_train,
+        "t_npe_infer": t_npe_infer,
+        "t_npe_total": t_vk + t_npe_train + t_npe_infer,
         "t_pf": t_pf,
         "t_lap": t_lap,
         "obs_std": obs_x[burn_idx:].std(axis=0),
         "obs_x": obs_x,
         "ppc_npe": _ppc_energy(npe_draws, k=16),
         "ppc_lap": _ppc_energy(np.asarray(lap.theta, dtype=np.float64), k=16),
+        "n_requested": n_requested,
         "n_valid": int(bank.n_valid),
+        "invalid_rate": float(bank.invalid_rate),
     }
 
 
@@ -432,16 +458,19 @@ def plot_mpr_fig4_repro(mpr: dict[str, Any]) -> plt.Figure:
         ax.axhline(1.0 / (hi[i] - lo[i]), color="#1f77b4", lw=1.2)
         ax.set(xlim=(lo[i], hi[i]), xlabel=names[i], yticks=[])
         if i == 0:
+            ax.set_xticks([0.05, 1.0, 2.0, 2.5])
             ax.legend(fontsize=6.5, loc="upper right")
         for j in range(i + 1, d):
             ax2 = fig.add_subplot(gs[i, j])
             ax2.hist2d(s[:, j], s[:, i], bins=26, range=[[lo[j], hi[j]], [lo[i], hi[i]]], cmap="hot")
             ax2.scatter([th[j]], [th[i]], marker="*", s=85, color="#00e676", edgecolor="k", lw=0.4)
             rho = float(mpr["corr"][i, j])
+            # Place badge opposite the ridge orientation to avoid overlapping bright density peaks.
+            bx, by, ha = (0.95, 0.80, "right") if rho < 0 else (0.05, 0.80, "left")
             ax2.text(
-                0.05, 0.80, rf"$\rho={rho:.2f}$", transform=ax2.transAxes,
+                bx, by, rf"$\rho={rho:.2f}$", transform=ax2.transAxes, ha=ha,
                 color="white", fontsize=7.5,
-                bbox=dict(boxstyle="round,pad=0.18", facecolor="black", alpha=0.65, edgecolor="none"),
+                bbox=dict(boxstyle="round,pad=0.18", facecolor="black", alpha=0.70, edgecolor="none"),
             )
             ax2.set(xticks=[], yticks=[])
 
@@ -450,56 +479,76 @@ def plot_mpr_fig4_repro(mpr: dict[str, Any]) -> plt.Figure:
     for r in range(3):
         sig = mpr["ts_obs"][:, r * 20]
         ax_tr.plot(t, sig - sig.mean() + r * 0.04, color="#2ca02c", lw=0.9)
-    ax_tr.set(title="Observed", yticks=[], xticks=[])
+    ax_tr.set(title="Observed (550 ms)", ylabel="r [a.u.]", yticks=[], xticks=[])
     ax_pr = fig.add_subplot(gs[2, 0])
     for r in range(3):
         sig = mpr["ts_pred"][:, r * 20]
         ax_pr.plot(t, sig - sig.mean() + r * 0.04, color="#d62728", lw=0.9)
-    ax_pr.set(title="Predicted", yticks=[], xlabel="t [ms]")
+    ax_pr.set(title="Predicted (550 ms)", ylabel="r [a.u.]", yticks=[], xlabel="t [ms]")
     ax_fc = fig.add_subplot(gs[3, 0])
     im_fc = _split_matrix(ax_fc, mpr["fc_obs"], mpr["fc_pred"], "FC (obs/pred)", "", vmin=-0.15, vmax=0.45)
     plt.colorbar(im_fc, ax=ax_fc, fraction=0.046, pad=0.04)
     ax_fcd = fig.add_subplot(gs[3, 1])
     im_fcd = _split_matrix(ax_fcd, mpr["fcd_obs"], mpr["fcd_pred"], "FCD (obs/pred)", "", vmin=0.0, vmax=0.5)
     plt.colorbar(im_fcd, ax=ax_fcd, fraction=0.046, pad=0.04)
-    fig.suptitle(f"Hashemi et al. (2024) Fig. 4 — MPR Non-Identifiable Ridges ({mpr['device_name']})", fontsize=11.5)
+    fig.suptitle(f"Hashemi et al. (2024) Fig. 4 — MPR Ridges ({mpr['device_name']}, dt={mpr['dt']} ms)", fontsize=11.5)
     fig.subplots_adjust(left=0.06, right=0.97, top=0.92, bottom=0.08)
     return fig
 
 
 def plot_epileptor_comparison(epi: dict[str, Any]) -> plt.Figure:
-    """Compare NPE vs StanPathfinder vs StanLaplace + PPC seizure propagation."""
-    fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.2))
+    """Compare NPE vs StanPathfinder vs StanLaplace + Hessian eigenvectors + PPC recruitment."""
+    fig, axes = plt.subplots(1, 3, figsize=(14.0, 4.4))
     ax = axes[0]
-    ax.scatter(epi["npe_draws"][::2, 0], epi["npe_draws"][::2, 1], s=8, alpha=0.25, color="#1f77b4", label=f"NPE ({epi['t_vk']:.1f}s Vk)")
+    npe_lbl = f"NPE ({epi['t_npe_total']:.1f}s total: {epi['t_vk']:.1f}s Vk)"
+    ax.scatter(epi["npe_draws"][::2, 0], epi["npe_draws"][::2, 1], s=8, alpha=0.25, color="#1f77b4", label=npe_lbl)
     ax.scatter(epi["pf_draws"][:, 0], epi["pf_draws"][:, 1], s=10, alpha=0.35, color="#ff7f0e", label=f"Pathfinder ({epi['t_pf']:.1f}s)")
     ax.scatter(epi["lap_draws"][:, 0], epi["lap_draws"][:, 1], s=10, alpha=0.35, color="#d62728", label=f"Laplace ({epi['t_lap']:.1f}s)")
     ax.scatter([epi["theta_true"][0]], [epi["theta_true"][1]], marker="*", s=160, color="#00e676", edgecolor="k", zorder=6, label="True")
-    ax.set(xlabel="healthy→focus coupling $a$", ylabel="Focus excitability (focus.x0)", title="A. NPE vs. Pathfinder vs. Laplace")
-    ax.legend(fontsize=7.2, loc="best")
+    ax.set(xlabel="focus→healthy coupling $a$", ylabel="Focus excitability (focus.x0)", title="A. NPE vs. Pathfinder vs. Laplace")
+    ax.legend(fontsize=6.8, loc="best")
     ax.grid(alpha=0.3)
 
     ax = axes[1]
-    eigs = np.sort(np.abs(epi["hess_eigs"]))[::-1]
-    ax.bar([r"$\lambda_1$ (stiff)", r"$\lambda_2$ (sloppy)"], np.maximum(eigs[:2], 1e-8), color=["#2ca02c", "#9467bd"], alpha=0.85)
-    ax.set(yscale="log", ylabel="|Hessian eigenvalue|", title="B. Adjoint Identifiability Spectrum")
+    eigs_raw = np.abs(epi["hess_eigs"])
+    order = np.argsort(eigs_raw)[::-1]
+    eigs = np.maximum(eigs_raw[order], 1e-8)
+    p_short = ["a", "x0"]
+    bar_labels = []
+    for k, oi in enumerate(order):
+        dom = p_short[int(np.argmax(np.abs(epi["hess_evecs"][:, oi])))]
+        bar_labels.append(rf"$\lambda_{k+1}$ ({dom})")
+    bars = ax.bar(bar_labels, eigs, color=["#2ca02c", "#9467bd"], alpha=0.85)
+    for bar, val in zip(bars, eigs):
+        ax.text(bar.get_x() + bar.get_width() / 2, val * 1.35, f"{val:.2e}", ha="center", va="bottom", fontsize=7.5)
+    ax.set(yscale="log", ylabel="|Hessian eigenvalue|", ylim=(eigs.min() * 0.25, eigs.max() * 8.0),
+           title="B. Adjoint Identifiability Spectrum")
     ax.grid(alpha=0.3, axis="y")
 
     ax = axes[2]
     rois = np.arange(12)
+    npe_q10, npe_q90 = np.quantile(epi["ppc_npe"], 0.1, axis=0), np.quantile(epi["ppc_npe"], 0.9, axis=0)
+    lap_q10, lap_q90 = np.quantile(epi["ppc_lap"], 0.1, axis=0), np.quantile(epi["ppc_lap"], 0.9, axis=0)
     ax.plot(rois, epi["obs_std"], "ko-", lw=1.8, ms=5, label="Observed")
-    ax.fill_between(
-        rois, np.quantile(epi["ppc_npe"], 0.1, axis=0), np.quantile(epi["ppc_npe"], 0.9, axis=0),
-        color="#1f77b4", alpha=0.30, label="NPE 10–90% PPC",
-    )
-    ax.fill_between(
-        rois, np.quantile(epi["ppc_lap"], 0.1, axis=0), np.quantile(epi["ppc_lap"], 0.9, axis=0),
-        color="#d62728", alpha=0.30, label="Laplace 10–90% PPC",
-    )
-    ax.set(xlabel="2-subnet ROI index (0 = focus, 1–11 = healthy)", ylabel="Post-burn-in activity std",
+    ax.fill_between(rois, npe_q10, npe_q90, color="#1f77b4", alpha=0.32, label="NPE 10–90% PPC")
+    ax.fill_between(rois, lap_q10, lap_q90, color="#d62728", alpha=0.32, label="Laplace 10–90% PPC")
+    ax.set(xlabel="2-subnet ROI index (0 = focus, 1–11 = prop. zone)", ylabel="Post-burn-in activity std",
            title="C. Posterior Predictive Recruitment Check")
-    ax.legend(fontsize=7.2)
+    ax.legend(fontsize=7.0, loc="lower left")
     ax.grid(alpha=0.3)
+
+    # Focus-node inset zoom so narrow PPC bands are directly verifiable.
+    inset = ax.inset_axes([0.52, 0.20, 0.43, 0.36])
+    inset.errorbar([0], [epi["obs_std"][0]], fmt="ko", ms=4.5)
+    inset.vlines([-0.15], npe_q10[0], npe_q90[0], color="#1f77b4", lw=4, alpha=0.8)
+    inset.vlines([0.15], lap_q10[0], lap_q90[0], color="#d62728", lw=4, alpha=0.8)
+    pad = max(0.01, (max(npe_q90[0], lap_q90[0], epi["obs_std"][0]) - min(npe_q10[0], lap_q10[0], epi["obs_std"][0])) * 0.4)
+    inset.set(xlim=(-0.4, 0.4), ylim=(min(npe_q10[0], lap_q10[0], epi["obs_std"][0]) - pad, max(npe_q90[0], lap_q90[0], epi["obs_std"][0]) + pad),
+              xticks=[-0.15, 0, 0.15], xticklabels=["NPE", "Obs", "Lap"])
+    inset.set_title("Focus zoom", fontsize=6.5)
+    inset.tick_params(labelsize=6.2)
+    inset.grid(alpha=0.25)
+
     fig.tight_layout()
     return fig
 

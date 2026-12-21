@@ -80,6 +80,8 @@ class Stim(t.HasTraits):
     stimulus = t.Attr(field_type=SpatioTemporalPattern, required=False, default=None)
     target = t.Attr(field_type=t.HasTraits, required=False, default=None)
     target_cvar = t.NArray(dtype=np.int_, required=False, default=None)
+    target_kind = t.Attr(field_type=str, required=False, default="coupling_slot")
+    target_svar = t.NArray(dtype=np.int_, required=False, default=None)
     projection_scale = t.Float(default=1.0)
     weights = t.Attr(field_type=sp.csr_matrix, required=False, default=None)
     dt = t.Float(required=False, default=None)
@@ -96,7 +98,35 @@ class Stim(t.HasTraits):
         # Resolve cvar names to indices BEFORE calling super().__init__()
         # to avoid type validation errors with string cvar names
         target_cvar_input = kwargs.pop("target_cvar", None)
+        target_svar_input = kwargs.pop("target_svar", None)
+        target_kind_input = kwargs.get("target_kind", "coupling_slot")
+        if target_kind_input not in ("coupling_slot", "state_derivative"):
+            raise ValueError(
+                f"Invalid target_kind={target_kind_input!r}; expected 'coupling_slot' or 'state_derivative'."
+            )
         target_subnet = kwargs.get("target")
+
+        if target_svar_input is not None:
+            if isinstance(target_svar_input, str) or (
+                isinstance(target_svar_input, (list, tuple, np.ndarray))
+                and len(target_svar_input) > 0
+                and isinstance(target_svar_input[0], str)
+            ):
+                if target_subnet is None:
+                    raise ValueError("target must be provided to resolve target_svar names")
+                sv_names = list(getattr(target_subnet.model, "state_variables", ()))
+                raw_list = [target_svar_input] if isinstance(target_svar_input, str) else list(target_svar_input)
+                resolved_sv = []
+                for nm in raw_list:
+                    if nm not in sv_names:
+                        raise ValueError(
+                            f"Unknown target_svar {nm!r} for {type(target_subnet.model).__name__}; "
+                            f"available: {sv_names}"
+                        )
+                    resolved_sv.append(sv_names.index(nm))
+                kwargs["target_svar"] = np.array(resolved_sv, dtype=np.int_)
+            else:
+                kwargs["target_svar"] = np.atleast_1d(np.asarray(target_svar_input, dtype=np.int_))
 
         if target_cvar_input is not None:
             if isinstance(target_cvar_input, str) or (

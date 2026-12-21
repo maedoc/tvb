@@ -12,7 +12,9 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iomanip>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -23,6 +25,8 @@
 #include <utility>
 #include <vector>
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#include <cerrno>
+#include <cstdio>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -146,6 +150,106 @@ inline std::vector<uint32_t> strip_workgroup_array_stride_spv(
   return out;
 }
 
+inline std::string tvb_shader_cache_dir() {
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+  return {};
+#else
+  if (const char *dis = std::getenv("TVB_DISABLE_SHADER_CACHE")) {
+    if (dis[0] == '1' && dis[1] == '\0') return {};
+  }
+  const char *xdg = std::getenv("XDG_CACHE_HOME");
+  if (xdg != nullptr && xdg[0] != '\0') {
+    return std::string(xdg) + "/tvb";
+  }
+  const char *home = std::getenv("HOME");
+  if (home != nullptr && home[0] != '\0') {
+    return std::string(home) + "/.cache/tvb";
+  }
+  return {};
+#endif
+}
+
+inline bool tvb_mkdir_p(const std::string &dir) {
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+  (void)dir;
+  return false;
+#else
+  if (dir.empty()) return false;
+  std::string cur;
+  cur.reserve(dir.size());
+  for (size_t i = 0; i < dir.size(); ++i) {
+    const char ch = dir[i];
+    cur.push_back(ch);
+    if (ch == '/' && cur.size() > 1u) {
+      if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+        return false;
+      }
+    }
+  }
+  if (::mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST) {
+    return false;
+  }
+  struct stat st{};
+  return ::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+inline bool tvb_atomic_write_file(const std::string &path, const void *data,
+                                  size_t bytes) {
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+  (void)path;
+  (void)data;
+  (void)bytes;
+  return false;
+#else
+  if (path.empty()) return false;
+  static std::atomic<uint64_t> tmp_seq{0u};
+  const uint64_t id = tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+  const std::string tmp = path + ".tmp." + std::to_string(::getpid()) + "." +
+                          std::to_string(id);
+  {
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    if (bytes > 0u) {
+      ofs.write(static_cast<const char *>(data),
+                static_cast<std::streamsize>(bytes));
+    }
+    ofs.flush();
+    if (!ofs) {
+      ::unlink(tmp.c_str());
+      return false;
+    }
+  }
+  if (::rename(tmp.c_str(), path.c_str()) != 0) {
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  return true;
+#endif
+}
+
+inline std::string tvb_wgsl_content_hash_hex(const std::string &wgsl_src) {
+  // Dual independent 64-bit FNV-1a-style hashes + length for 128-bit content key.
+  uint64_t h1 = 14695981039346656037ULL;
+  uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+  static constexpr char kTag[] = "spirv11_compact_v1:";
+  for (size_t i = 0; i < sizeof(kTag) - 1u; ++i) {
+    const uint64_t b = static_cast<uint8_t>(kTag[i]);
+    h1 = (h1 ^ b) * 1099511628211ULL;
+    h2 = (h2 ^ (b + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2)));
+  }
+  for (unsigned char c : wgsl_src) {
+    h1 = (h1 ^ static_cast<uint64_t>(c)) * 1099511628211ULL;
+    h2 ^= static_cast<uint64_t>(c) + 0x9e3779b97f4a7c15ULL + (h2 << 6) +
+          (h2 >> 2);
+  }
+  h2 ^= static_cast<uint64_t>(wgsl_src.size()) * 0xff51afd7ed558ccdULL;
+  std::ostringstream oss;
+  oss << std::hex << std::setfill('0') << std::setw(16) << h1 << std::setw(16)
+      << h2;
+  return oss.str();
+}
+
 inline std::vector<uint32_t> compile_wgsl_to_spv_via_naga(
     const std::string &wgsl_src, uint64_t tag_hash) {
 #if defined(_WIN32) || defined(__EMSCRIPTEN__)
@@ -153,11 +257,38 @@ inline std::vector<uint32_t> compile_wgsl_to_spv_via_naga(
   (void)tag_hash;
   throw std::runtime_error("runtime naga WGSL compilation unavailable on this platform");
 #else
+  constexpr uint32_t kSpvMagic = 0x07230203u;
+  const std::string base_cache = tvb_shader_cache_dir();
+  const std::string spv_cache_dir =
+      base_cache.empty() ? std::string() : (base_cache + "/wgsl_spv_cache");
+  const std::string spv_cache_path =
+      spv_cache_dir.empty()
+          ? std::string()
+          : (spv_cache_dir + "/" + tvb_wgsl_content_hash_hex(wgsl_src) +
+             ".spv");
+  if (!spv_cache_path.empty()) {
+    std::ifstream ifs(spv_cache_path, std::ios::binary | std::ios::ate);
+    if (ifs) {
+      const std::streamsize fsize = ifs.tellg();
+      if (fsize >= 20 && (fsize % 4) == 0) {
+        std::vector<uint32_t> cached(static_cast<size_t>(fsize) / 4u);
+        ifs.seekg(0, std::ios::beg);
+        if (ifs.read(reinterpret_cast<char *>(cached.data()), fsize) &&
+            cached[0] == kSpvMagic) {
+          return cached;
+        }
+      }
+    }
+  }
+
   const std::string naga = find_naga_executable();
   if (naga.empty()) {
     throw std::runtime_error(
         "Vulkan runtime ExprVm requires 'naga' CLI in PATH or TVB_WGSL_TOOLS_BIN");
   }
+  const char *val_env = std::getenv("TVB_VALIDATE_WGSL");
+  const bool do_validate =
+      (val_env != nullptr && val_env[0] == '1' && val_env[1] == '\0');
   static std::atomic<uint64_t> seq{0u};
   const uint64_t uniq = seq.fetch_add(1u, std::memory_order_relaxed);
   const std::string base = "/tmp/tvb_vk_expr_" + std::to_string(::getpid()) +
@@ -180,9 +311,15 @@ inline std::vector<uint32_t> compile_wgsl_to_spv_via_naga(
   }
   const pid_t pid = ::fork();
   if (pid == 0) {
-    ::execl(naga.c_str(), naga.c_str(), "--validate", "63", "--compact",
-            "--spirv-version", "1.1", wgsl_path.c_str(), spv_path.c_str(),
-            static_cast<char *>(nullptr));
+    if (do_validate) {
+      ::execl(naga.c_str(), naga.c_str(), "--validate", "63", "--compact",
+              "--spirv-version", "1.1", wgsl_path.c_str(), spv_path.c_str(),
+              static_cast<char *>(nullptr));
+    } else {
+      ::execl(naga.c_str(), naga.c_str(), "--compact", "--spirv-version", "1.1",
+              wgsl_path.c_str(), spv_path.c_str(),
+              static_cast<char *>(nullptr));
+    }
     ::_exit(127);
   }
   if (pid < 0) {
@@ -209,7 +346,14 @@ inline std::vector<uint32_t> compile_wgsl_to_spv_via_naga(
   std::vector<uint32_t> words(static_cast<size_t>(fsize) / 4u);
   ifs.read(reinterpret_cast<char *>(words.data()), fsize);
   cleanup();
-  return strip_workgroup_array_stride_spv(std::move(words));
+  words = strip_workgroup_array_stride_spv(std::move(words));
+  if (!spv_cache_path.empty() && words.size() >= 5u && words[0] == kSpvMagic) {
+    if (tvb_mkdir_p(spv_cache_dir)) {
+      (void)tvb_atomic_write_file(
+          spv_cache_path, words.data(), words.size() * sizeof(uint32_t));
+    }
+  }
+  return words;
 #endif
 }
 
@@ -318,6 +462,25 @@ inline constexpr uint32_t kPcWindowBytes = 64u;
 inline constexpr size_t kMinBufferBytes = 64u;
 inline constexpr sweep_vk::VkDescriptorType kVkDescriptorTypeUniformBufferDynamic =
     static_cast<sweep_vk::VkDescriptorType>(8);
+inline constexpr sweep_vk::VkStructureType kVkStructureTypePipelineCacheCreateInfo =
+    static_cast<sweep_vk::VkStructureType>(17);
+
+struct VkPipelineCacheCreateInfoLocal {
+  sweep_vk::VkStructureType sType;
+  const void *pNext;
+  uint32_t flags;
+  size_t initialDataSize;
+  const void *pInitialData;
+};
+
+using PFN_vkCreatePipelineCacheLocal = sweep_vk::VkResult(TVB_SWEEP_VK_PTR *)(
+    sweep_vk::VkDevice, const VkPipelineCacheCreateInfoLocal *,
+    const sweep_vk::VkAllocationCallbacks *, sweep_vk::VkPipelineCache *);
+using PFN_vkDestroyPipelineCacheLocal = void(TVB_SWEEP_VK_PTR *)(
+    sweep_vk::VkDevice, sweep_vk::VkPipelineCache,
+    const sweep_vk::VkAllocationCallbacks *);
+using PFN_vkGetPipelineCacheDataLocal = sweep_vk::VkResult(TVB_SWEEP_VK_PTR *)(
+    sweep_vk::VkDevice, sweep_vk::VkPipelineCache, size_t *, void *);
 
 struct VulkanBuffer {
   sweep_vk::VkBuffer buf{};
@@ -353,6 +516,9 @@ struct VkDeviceFns {
   sweep_vk::PFN_vkDestroyPipelineLayout DestroyPipelineLayout = nullptr;
   sweep_vk::PFN_vkCreateComputePipelines CreateComputePipelines = nullptr;
   sweep_vk::PFN_vkDestroyPipeline DestroyPipeline = nullptr;
+  PFN_vkCreatePipelineCacheLocal CreatePipelineCache = nullptr;
+  PFN_vkDestroyPipelineCacheLocal DestroyPipelineCache = nullptr;
+  PFN_vkGetPipelineCacheDataLocal GetPipelineCacheData = nullptr;
   sweep_vk::PFN_vkCreateDescriptorPool CreateDescriptorPool = nullptr;
   sweep_vk::PFN_vkDestroyDescriptorPool DestroyDescriptorPool = nullptr;
   sweep_vk::PFN_vkAllocateDescriptorSets AllocateDescriptorSets = nullptr;
@@ -405,6 +571,12 @@ struct VkDeviceFns {
     get(DestroyPipelineLayout, "vkDestroyPipelineLayout");
     get(CreateComputePipelines, "vkCreateComputePipelines");
     get(DestroyPipeline, "vkDestroyPipeline");
+    CreatePipelineCache = reinterpret_cast<PFN_vkCreatePipelineCacheLocal>(
+        gdpa(dev, "vkCreatePipelineCache"));
+    DestroyPipelineCache = reinterpret_cast<PFN_vkDestroyPipelineCacheLocal>(
+        gdpa(dev, "vkDestroyPipelineCache"));
+    GetPipelineCacheData = reinterpret_cast<PFN_vkGetPipelineCacheDataLocal>(
+        gdpa(dev, "vkGetPipelineCacheData"));
     get(CreateDescriptorPool, "vkCreateDescriptorPool");
     get(DestroyDescriptorPool, "vkDestroyDescriptorPool");
     get(AllocateDescriptorSets, "vkAllocateDescriptorSets");
@@ -440,11 +612,17 @@ struct VkDeviceContext {
   sweep_vk::VkQueue queue = nullptr;
   sweep_vk::VkDescriptorSetLayout dsl{};
   sweep_vk::VkPipelineLayout pipe_layout{};
+  sweep_vk::VkPipelineCache pipe_cache{};
+  std::string pipe_cache_path;
   std::array<sweep_vk::VkPipeline, gpu_sweep::kNumSweepPipelines> pipelines{};
   std::array<sweep_vk::VkPipeline, tvb::dl_vk::kNumDlPipelines> dl_pipelines{};
   static constexpr size_t kMaxDynVkPipelines = 64u;
-  std::unordered_map<std::string, sweep_vk::VkPipeline> dyn_pipelines;
-  std::vector<std::string> dyn_fifo;
+  struct DynPipeEntry {
+    sweep_vk::VkPipeline pipe{};
+    std::list<std::string>::iterator lru_it;
+  };
+  std::unordered_map<std::string, DynPipeEntry> dyn_pipelines;
+  std::list<std::string> dyn_lru;
   std::mutex pipeline_mu;
   std::mutex exec_mu;
 
@@ -453,6 +631,7 @@ struct VkDeviceContext {
   sweep_vk::VkLibrary *vk_lib = nullptr;
   VkDeviceFns vk{};
   std::shared_ptr<tvb::gpu::ShaderArchive> shader_archive;
+  std::unique_ptr<VulkanSweepSession> sweep_session_;
   std::unique_ptr<VulkanSweepSession> dl_session_;
 
   sweep_vk::PFN_vkDestroyInstance pfnDestroyInstance = nullptr;
@@ -474,6 +653,7 @@ struct VkDeviceContext {
   inline ~VkDeviceContext();
 
   // Caller must hold `exec_mu`.
+  inline VulkanSweepSession &get_or_create_sweep_session();
   inline VulkanSweepSession &get_or_create_dl_session();
 
   template <typename Fn>
@@ -625,6 +805,79 @@ struct VkDeviceContext {
     sweep_vk::check_vk(
         vk.CreatePipelineLayout(device, &plci, nullptr, &pipe_layout),
         "vkCreatePipelineLayout");
+
+    load_pipeline_cache();
+  }
+
+  void load_pipeline_cache() {
+    if (!vk.CreatePipelineCache) return;
+    const std::string base_dir = tvb_shader_cache_dir();
+    std::vector<uint8_t> init_data;
+    if (!base_dir.empty()) {
+      std::ostringstream oss;
+      oss << base_dir << "/vk_pipeline_cache_" << std::hex << std::setfill('0')
+          << std::setw(8) << props.vendorID << "_" << std::setw(8)
+          << props.deviceID << ".bin";
+      pipe_cache_path = oss.str();
+      std::ifstream ifs(pipe_cache_path, std::ios::binary | std::ios::ate);
+      if (ifs) {
+        const std::streamsize fsize = ifs.tellg();
+        if (fsize >= 32) {
+          std::vector<uint8_t> blob(static_cast<size_t>(fsize));
+          ifs.seekg(0, std::ios::beg);
+          if (ifs.read(reinterpret_cast<char *>(blob.data()), fsize)) {
+            uint32_t hdr_size = 0u, hdr_ver = 0u, vid = 0u, did = 0u;
+            std::memcpy(&hdr_size, blob.data() + 0u, 4u);
+            std::memcpy(&hdr_ver, blob.data() + 4u, 4u);
+            std::memcpy(&vid, blob.data() + 8u, 4u);
+            std::memcpy(&did, blob.data() + 12u, 4u);
+            if (hdr_size >= 32u && hdr_ver == 1u && vid == props.vendorID &&
+                did == props.deviceID &&
+                std::memcmp(blob.data() + 16u, props.pipelineCacheUUID,
+                            sweep_vk::kUuidSize) == 0) {
+              init_data = std::move(blob);
+            }
+          }
+        }
+      }
+    }
+    VkPipelineCacheCreateInfoLocal pcci{};
+    pcci.sType = kVkStructureTypePipelineCacheCreateInfo;
+    pcci.initialDataSize = init_data.size();
+    pcci.pInitialData = init_data.empty() ? nullptr : init_data.data();
+    if (vk.CreatePipelineCache(device, &pcci, nullptr, &pipe_cache) !=
+        sweep_vk::VK_SUCCESS) {
+      // Retry empty cache if driver rejected stale binary blob.
+      pipe_cache = sweep_vk::VkPipelineCache{};
+      if (!init_data.empty()) {
+        pcci.initialDataSize = 0u;
+        pcci.pInitialData = nullptr;
+        (void)vk.CreatePipelineCache(device, &pcci, nullptr, &pipe_cache);
+      }
+    }
+  }
+
+  // Caller should hold `pipeline_mu`.
+  void save_pipeline_cache_locked() const {
+    if (pipe_cache == sweep_vk::VkPipelineCache{} || !vk.GetPipelineCacheData ||
+        pipe_cache_path.empty()) {
+      return;
+    }
+    size_t sz = 0u;
+    if (vk.GetPipelineCacheData(device, pipe_cache, &sz, nullptr) !=
+            sweep_vk::VK_SUCCESS ||
+        sz < 32u) {
+      return;
+    }
+    std::vector<uint8_t> blob(sz);
+    if (vk.GetPipelineCacheData(device, pipe_cache, &sz, blob.data()) !=
+            sweep_vk::VK_SUCCESS ||
+        sz < 32u) {
+      return;
+    }
+    const std::string base_dir = tvb_shader_cache_dir();
+    if (base_dir.empty() || !tvb_mkdir_p(base_dir)) return;
+    (void)tvb_atomic_write_file(pipe_cache_path, blob.data(), sz);
   }
 
   uint32_t find_memory_type(uint32_t type_bits,
@@ -771,8 +1024,8 @@ struct VkDeviceContext {
     cpci.layout = pipe_layout;
 
     sweep_vk::VkPipeline pipe{};
-    const sweep_vk::VkResult pr = vk.CreateComputePipelines(
-        device, sweep_vk::VkPipelineCache{}, 1u, &cpci, nullptr, &pipe);
+    const sweep_vk::VkResult pr =
+        vk.CreateComputePipelines(device, pipe_cache, 1u, &cpci, nullptr, &pipe);
     vk.DestroyShaderModule(device, mod, nullptr);
     sweep_vk::check_vk(pr, "vkCreateComputePipelines");
     return pipe;
@@ -781,6 +1034,7 @@ struct VkDeviceContext {
   void ensure_pipelines(uint64_t used_pids_mask) {
     std::lock_guard<std::mutex> lk(pipeline_mu);
     std::shared_ptr<tvb::gpu::ShaderArchive> arch = shader_archive;
+    bool compiled_any = false;
     for (uint32_t pid = 0u; pid < gpu_sweep::kNumSweepPipelines; ++pid) {
       if (((used_pids_mask >> pid) & 1ULL) == 0ULL) continue;
       if (pipelines[pid] != sweep_vk::VkPipeline{}) continue;
@@ -791,7 +1045,9 @@ struct VkDeviceContext {
           (arch != nullptr) ? arch->lookup_sweep_spv(pid)
                             : tvb::gpu::ArchiveSpvSpan{};
       pipelines[pid] = compile_compute_pipeline(spv, "sweep", pid);
+      compiled_any = true;
     }
+    if (compiled_any) save_pipeline_cache_locked();
   }
 
   void ensure_dynamic_pipelines(
@@ -800,6 +1056,7 @@ struct VkDeviceContext {
     dyn_pipes_out.clear();
     if (dyn_models.empty()) return;
     std::lock_guard<std::mutex> lk(pipeline_mu);
+    bool compiled_any = false;
     for (const auto &dm : dyn_models) {
       if (dm.pid < gpu_sweep::kNumSweepPipelines) {
         throw std::runtime_error("invalid dynamic ExprVm Vulkan pipeline pid " +
@@ -810,13 +1067,15 @@ struct VkDeviceContext {
       if (dyn_idx >= dyn_pipes_out.size()) {
         dyn_pipes_out.resize(dyn_idx + 1u, sweep_vk::VkPipeline{});
       }
+      // Content-addressed key (independent of registry model_id counter).
       const std::string key =
-          std::to_string(dm.model_id) + ":" + std::to_string(dm.n_svar) + ":" +
-          std::to_string(dm.n_cvar) + ":" + std::to_string(dm.n_parm) + ":" +
-          std::to_string(dm.n_lc_channels) + ":" +
-          std::to_string(dm.program_hash);
+          std::to_string(dm.n_svar) + ":" + std::to_string(dm.n_cvar) + ":" +
+          std::to_string(dm.n_parm) + ":" + std::to_string(dm.n_lc_channels) +
+          ":" + std::to_string(dm.program_hash) + ":" +
+          (dm.use_ds64 ? "ds64" : "f32");
       auto it = dyn_pipelines.find(key);
-      if (it == dyn_pipelines.end() || it->second == sweep_vk::VkPipeline{}) {
+      if (it == dyn_pipelines.end() ||
+          it->second.pipe == sweep_vk::VkPipeline{}) {
         const auto expr_prog =
             dm.expr_program
                 ? dm.expr_program
@@ -827,37 +1086,46 @@ struct VkDeviceContext {
                                    " missing ExprProgram for Vulkan compilation");
         }
         const std::string wgsl_src = expr_prog->emit_wgsl_sweep_kernel(
-            dm.n_svar, dm.n_cvar, dm.n_parm, dm.n_lc_channels);
+            dm.n_svar, dm.n_cvar, dm.n_parm, dm.n_lc_channels, dm.use_ds64);
         const std::vector<uint32_t> spv_words =
             compile_wgsl_to_spv_via_naga(wgsl_src, dm.program_hash);
         tvb::gpu::ArchiveSpvSpan span{spv_words.data(), spv_words.size()};
         sweep_vk::VkPipeline pipe =
             compile_compute_pipeline(span, "dynamic_expr_sweep", dm.pid);
+        compiled_any = true;
         if (it != dyn_pipelines.end()) {
-          it->second = pipe;
+          it->second.pipe = pipe;
+          dyn_lru.splice(dyn_lru.end(), dyn_lru, it->second.lru_it);
         } else {
-          if (dyn_pipelines.size() >= kMaxDynVkPipelines && !dyn_fifo.empty()) {
-            const std::string old_k = dyn_fifo.front();
-            dyn_fifo.erase(dyn_fifo.begin());
+          if (dyn_pipelines.size() >= kMaxDynVkPipelines && !dyn_lru.empty()) {
+            const std::string old_k = dyn_lru.front();
+            dyn_lru.pop_front();
             auto old_it = dyn_pipelines.find(old_k);
             if (old_it != dyn_pipelines.end()) {
-              if (old_it->second != sweep_vk::VkPipeline{} && vk.DestroyPipeline) {
-                vk.DestroyPipeline(device, old_it->second, nullptr);
+              if (old_it->second.pipe != sweep_vk::VkPipeline{} &&
+                  vk.DestroyPipeline) {
+                vk.DestroyPipeline(device, old_it->second.pipe, nullptr);
               }
               dyn_pipelines.erase(old_it);
             }
           }
-          it = dyn_pipelines.emplace(key, pipe).first;
-          dyn_fifo.push_back(key);
+          dyn_lru.push_back(key);
+          auto lru_it = std::prev(dyn_lru.end());
+          it = dyn_pipelines.emplace(key, DynPipeEntry{pipe, lru_it}).first;
         }
+      } else {
+        // Touch LRU entry on cache hit.
+        dyn_lru.splice(dyn_lru.end(), dyn_lru, it->second.lru_it);
       }
-      dyn_pipes_out[dyn_idx] = it->second;
+      dyn_pipes_out[dyn_idx] = it->second.pipe;
     }
+    if (compiled_any) save_pipeline_cache_locked();
   }
 
   void ensure_dl_pipelines(uint32_t used_dl_mask) {
     std::lock_guard<std::mutex> lk(pipeline_mu);
     std::shared_ptr<tvb::gpu::ShaderArchive> arch = shader_archive;
+    bool compiled_any = false;
     for (uint32_t pid = 0u; pid < tvb::dl_vk::kNumDlPipelines; ++pid) {
       if (((used_dl_mask >> pid) & 1u) == 0u) continue;
       if (dl_pipelines[pid] != sweep_vk::VkPipeline{}) continue;
@@ -868,7 +1136,9 @@ struct VkDeviceContext {
           (arch != nullptr) ? arch->lookup_dl_spv(pid)
                             : tvb::gpu::ArchiveSpvSpan{};
       dl_pipelines[pid] = compile_compute_pipeline(spv, "DL", pid);
+      compiled_any = true;
     }
+    if (compiled_any) save_pipeline_cache_locked();
   }
 
   uint64_t device_local_bytes() const {
@@ -902,33 +1172,37 @@ class VulkanSweepSession {
   }
 
  private:
+  static constexpr size_t kMaxInFlight = 3u;
+
   void init() {
     try {
       sweep_vk::VkDescriptorPoolSize pool_sizes[3]{};
       pool_sizes[0].type = sweep_vk::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      pool_sizes[0].descriptorCount = 5u;
+      pool_sizes[0].descriptorCount = static_cast<uint32_t>(5u * kMaxInFlight);
       pool_sizes[1].type = sweep_vk::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-      pool_sizes[1].descriptorCount = 1u;
+      pool_sizes[1].descriptorCount = static_cast<uint32_t>(kMaxInFlight);
       pool_sizes[2].type = kVkDescriptorTypeUniformBufferDynamic;
-      pool_sizes[2].descriptorCount = 1u;
+      pool_sizes[2].descriptorCount = static_cast<uint32_t>(kMaxInFlight);
 
       sweep_vk::VkDescriptorPoolCreateInfo dpci{};
       dpci.sType = sweep_vk::VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-      dpci.maxSets = 1u;
+      dpci.maxSets = static_cast<uint32_t>(kMaxInFlight);
       dpci.poolSizeCount = 3u;
       dpci.pPoolSizes = pool_sizes;
       sweep_vk::check_vk(
           ctx_.vk.CreateDescriptorPool(ctx_.device, &dpci, nullptr, &desc_pool_),
           "vkCreateDescriptorPool");
 
+      std::array<sweep_vk::VkDescriptorSetLayout, kMaxInFlight> dsls{};
+      dsls.fill(ctx_.dsl);
       sweep_vk::VkDescriptorSetAllocateInfo dsai{};
       dsai.sType = sweep_vk::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
       dsai.descriptorPool = desc_pool_;
-      dsai.descriptorSetCount = 1u;
-      dsai.pSetLayouts = &ctx_.dsl;
-      sweep_vk::check_vk(
-          ctx_.vk.AllocateDescriptorSets(ctx_.device, &dsai, &desc_set_),
-          "vkAllocateDescriptorSets");
+      dsai.descriptorSetCount = static_cast<uint32_t>(kMaxInFlight);
+      dsai.pSetLayouts = dsls.data();
+      sweep_vk::check_vk(ctx_.vk.AllocateDescriptorSets(ctx_.device, &dsai,
+                                                        desc_sets_.data()),
+                         "vkAllocateDescriptorSets");
 
       sweep_vk::VkCommandPoolCreateInfo cpci{};
       cpci.sType = sweep_vk::VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -942,15 +1216,18 @@ class VulkanSweepSession {
       cbai.sType = sweep_vk::VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
       cbai.commandPool = cmd_pool_;
       cbai.level = sweep_vk::VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-      cbai.commandBufferCount = 1u;
-      sweep_vk::check_vk(
-          ctx_.vk.AllocateCommandBuffers(ctx_.device, &cbai, &cmd_buf_),
-          "vkAllocateCommandBuffers");
+      cbai.commandBufferCount = static_cast<uint32_t>(kMaxInFlight);
+      sweep_vk::check_vk(ctx_.vk.AllocateCommandBuffers(ctx_.device, &cbai,
+                                                        cmd_bufs_.data()),
+                         "vkAllocateCommandBuffers");
 
       sweep_vk::VkFenceCreateInfo fci{};
       fci.sType = sweep_vk::VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-      sweep_vk::check_vk(ctx_.vk.CreateFence(ctx_.device, &fci, nullptr, &fence_),
-                         "vkCreateFence");
+      for (size_t s = 0u; s < kMaxInFlight; ++s) {
+        sweep_vk::check_vk(
+            ctx_.vk.CreateFence(ctx_.device, &fci, nullptr, &fences_[s]),
+            "vkCreateFence");
+      }
 
       ubo_dev_ = ctx_.create_buffer(
           kUboBytes,
@@ -964,21 +1241,23 @@ class VulkanSweepSession {
       const sweep_vk::VkBufferUsageFlags pc_usage =
           sweep_vk::VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
           sweep_vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-      try {
-        pc_dev_ = ctx_.create_buffer(
-            pc_bytes, pc_usage,
-            sweep_vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                sweep_vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            sweep_vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
-      } catch (const std::exception &) {
-        pc_dev_ = ctx_.create_buffer(
-            pc_bytes, pc_usage, sweep_vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            0u, false);
-        pc_stage_ = ctx_.create_buffer(
-            pc_bytes, sweep_vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            sweep_vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                sweep_vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            0u, true);
+      for (size_t s = 0u; s < kMaxInFlight; ++s) {
+        try {
+          pc_devs_[s] = ctx_.create_buffer(
+              pc_bytes, pc_usage,
+              sweep_vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                  sweep_vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+              sweep_vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+        } catch (const std::exception &) {
+          pc_devs_[s] = ctx_.create_buffer(
+              pc_bytes, pc_usage, sweep_vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+              0u, false);
+          pc_stages_[s] = ctx_.create_buffer(
+              pc_bytes, sweep_vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+              sweep_vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                  sweep_vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+              0u, true);
+        }
       }
     } catch (...) {
       cleanup();
@@ -993,9 +1272,12 @@ class VulkanSweepSession {
   void cleanup() noexcept {
     if (ctx_.device != nullptr) {
       if (ctx_.vk.DeviceWaitIdle) ctx_.vk.DeviceWaitIdle(ctx_.device);
-      if (fence_ != sweep_vk::VkFence{} && ctx_.vk.DestroyFence) {
-        ctx_.vk.DestroyFence(ctx_.device, fence_, nullptr);
-        fence_ = sweep_vk::VkFence{};
+      for (size_t s = 0u; s < kMaxInFlight; ++s) {
+        if (fences_[s] != sweep_vk::VkFence{} && ctx_.vk.DestroyFence) {
+          ctx_.vk.DestroyFence(ctx_.device, fences_[s], nullptr);
+          fences_[s] = sweep_vk::VkFence{};
+        }
+        inflight_[s] = false;
       }
       if (desc_pool_ != sweep_vk::VkDescriptorPool{} &&
           ctx_.vk.DestroyDescriptorPool) {
@@ -1006,7 +1288,7 @@ class VulkanSweepSession {
           ctx_.vk.DestroyCommandPool) {
         ctx_.vk.DestroyCommandPool(ctx_.device, cmd_pool_, nullptr);
         cmd_pool_ = sweep_vk::VkCommandPool{};
-        cmd_buf_ = nullptr;
+        cmd_bufs_.fill(nullptr);
       }
       ctx_.destroy_buffer(static_dev_);
       ctx_.destroy_buffer(sim_dev_);
@@ -1014,8 +1296,10 @@ class VulkanSweepSession {
       ctx_.destroy_buffer(out_dev_);
       ctx_.destroy_buffer(flags_dev_);
       ctx_.destroy_buffer(ubo_dev_);
-      ctx_.destroy_buffer(pc_dev_);
-      ctx_.destroy_buffer(pc_stage_);
+      for (size_t s = 0u; s < kMaxInFlight; ++s) {
+        ctx_.destroy_buffer(pc_devs_[s]);
+        ctx_.destroy_buffer(pc_stages_[s]);
+      }
       ctx_.destroy_buffer(upload_stage_);
       ctx_.destroy_buffer(read_stage_);
     }
@@ -1023,20 +1307,47 @@ class VulkanSweepSession {
 
   ~VulkanSweepSession() { cleanup(); }
 
-  void run_batch(const gpu_sweep::ArenaPlan & /*ap*/,
+  void run_batch(const gpu_sweep::ArenaPlan &ap,
                  const gpu_sweep::GpuPreparedBatchPlan &bp,
                  uint32_t *out_dst, uint32_t *flags_dst, uint32_t *mf_dst,
                  const std::function<void()> &check_interrupt_cb,
                  bool is_dl = false, uint32_t used_dl_mask = 0u) {
+    run_batch_impl(ap, bp, out_dst, flags_dst, mf_dst, {},
+                   check_interrupt_cb, is_dl, used_dl_mask);
+  }
+
+  using DirectScatterFn = std::function<void(
+      const uint32_t *out_src, const uint32_t *flags_src,
+      const uint32_t *mf_src, size_t mf_src_base_word)>;
+
+  void run_batch_and_scatter(const gpu_sweep::ArenaPlan &ap,
+                             const gpu_sweep::GpuPreparedBatchPlan &bp,
+                             const DirectScatterFn &scatter_fn,
+                             const std::function<void()> &check_interrupt_cb) {
+    run_batch_impl(ap, bp, nullptr, nullptr, nullptr, scatter_fn,
+                   check_interrupt_cb, /*is_dl=*/false, /*used_dl_mask=*/0u);
+  }
+
+ private:
+  void run_batch_impl(const gpu_sweep::ArenaPlan &ap,
+                      const gpu_sweep::GpuPreparedBatchPlan &bp,
+                      uint32_t *out_dst, uint32_t *flags_dst, uint32_t *mf_dst,
+                      const DirectScatterFn &scatter_fn,
+                      const std::function<void()> &check_interrupt_cb,
+                      bool is_dl, uint32_t used_dl_mask) {
     if (bp.chunks.empty()) {
-      if (out_dst != nullptr && bp.out_total_words > 0u) {
-        std::fill_n(out_dst, bp.out_total_words, 0u);
-      }
-      if (flags_dst != nullptr && bp.flags_total_words > 0u) {
-        std::fill_n(flags_dst, bp.flags_total_words, 0u);
-      }
-      if (mf_dst != nullptr && bp.mf_total_words > 0u) {
-        std::fill_n(mf_dst, bp.mf_total_words, 0u);
+      if (scatter_fn) {
+        scatter_fn(nullptr, nullptr, nullptr, 0u);
+      } else {
+        if (out_dst != nullptr && bp.out_total_words > 0u) {
+          std::fill_n(out_dst, bp.out_total_words, 0u);
+        }
+        if (flags_dst != nullptr && bp.flags_total_words > 0u) {
+          std::fill_n(flags_dst, bp.flags_total_words, 0u);
+        }
+        if (mf_dst != nullptr && bp.mf_total_words > 0u) {
+          std::fill_n(mf_dst, bp.mf_total_words, 0u);
+        }
       }
       return;
     }
@@ -1124,7 +1435,7 @@ class VulkanSweepSession {
                 sweep_vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
 
     if (desc_dirty_) {
-      update_descriptor_set();
+      update_descriptor_sets();
       desc_dirty_ = false;
     }
 
@@ -1150,15 +1461,41 @@ class VulkanSweepSession {
     ctx_.flush_buffer(upload_stage_);
 
     const size_t out_bytes = bp.out_total_words * sizeof(uint32_t);
+    const bool want_flags = static_cast<bool>(scatter_fn) || (flags_dst != nullptr);
     const size_t flags_read_words =
-        (flags_dst != nullptr)
-            ? std::min<size_t>(bp.b_stride, bp.flags_total_words)
-            : 0u;
+        want_flags ? std::min<size_t>(bp.b_stride, bp.flags_total_words) : 0u;
     const size_t flags_read_bytes = flags_read_words * sizeof(uint32_t);
-    const size_t mf_read_bytes =
-        bp.need_hybrid_host_mf_readback
-            ? (bp.mf_total_words * sizeof(uint32_t))
-            : 0u;
+
+    // Slice-only hybrid MonFeatArena readback over the tight [mf_read_off_words, mf_read_end_words) span.
+    size_t mf_read_off_words = 0u;
+    size_t mf_read_words = 0u;
+    if (bp.need_hybrid_host_mf_readback) {
+      size_t min_off = std::numeric_limits<size_t>::max();
+      size_t max_end = 0u;
+      const size_t B_batch = static_cast<size_t>(bp.n_sweep_rows);
+      for (const auto &fsl : ap.fslots) {
+        if (fsl.need_hybrid_host && fsl.mf_ts_off != 0xFFFFFFFFu &&
+            fsl.w_len > 0u) {
+          const size_t start = static_cast<size_t>(fsl.mf_ts_off);
+          const size_t len = B_batch * static_cast<size_t>(fsl.n_series) *
+                             static_cast<size_t>(fsl.w_len);
+          const size_t end = std::min<size_t>(start + len, bp.mf_total_words);
+          if (start < bp.mf_total_words && end > start) {
+            min_off = std::min(min_off, start);
+            max_end = std::max(max_end, end);
+          }
+        }
+      }
+      if (min_off < max_end) {
+        mf_read_off_words = min_off;
+        mf_read_words = max_end - min_off;
+      } else {
+        mf_read_off_words = 0u;
+        mf_read_words = bp.mf_total_words;
+      }
+    }
+    const size_t mf_read_bytes = mf_read_words * sizeof(uint32_t);
+
     const size_t read_out_off = 0u;
     const size_t read_flags_off = align_up(read_out_off + out_bytes, 256u);
     const size_t read_mf_off =
@@ -1167,7 +1504,18 @@ class VulkanSweepSession {
         std::max<size_t>(read_mf_off + mf_read_bytes, 256u);
     ensure_read_stage(read_total);
 
+    struct InFlightGuard {
+      VulkanSweepSession *self;
+      ~InFlightGuard() { self->wait_all_inflight_nothrow(); }
+    } guard{this};
+
     for (size_t c = 0u; c < bp.chunks.size(); ++c) {
+      const size_t slot = c % kMaxInFlight;
+      if (inflight_[slot]) {
+        wait_slot(slot);
+        if (check_interrupt_cb) check_interrupt_cb();
+      }
+
       const auto &chunk = bp.chunks[c];
       if (chunk.n_cmds > gpu_sweep::kMaxCmdsPerChunk) {
         throw std::runtime_error("chunk command count exceeds kMaxCmdsPerChunk");
@@ -1180,8 +1528,10 @@ class VulkanSweepSession {
         throw std::runtime_error("Vulkan chunk pc_words truncated");
       }
 
+      VulkanBuffer &pc_dev = pc_devs_[slot];
+      VulkanBuffer &pc_stage = pc_stages_[slot];
       if (chunk.n_cmds > 0u) {
-        VulkanBuffer &pc_host = pc_dev_.host_visible ? pc_dev_ : pc_stage_;
+        VulkanBuffer &pc_host = pc_dev.host_visible ? pc_dev : pc_stage;
         auto *pc_ptr = static_cast<uint8_t *>(pc_host.mapped);
         for (uint32_t i = 0u; i < chunk.n_cmds; ++i) {
           std::memcpy(pc_ptr + static_cast<size_t>(i) * kPcStrideBytes,
@@ -1191,12 +1541,13 @@ class VulkanSweepSession {
         ctx_.flush_buffer(pc_host);
       }
 
-      sweep_vk::check_vk(ctx_.vk.ResetCommandBuffer(cmd_buf_, 0u),
+      sweep_vk::VkCommandBuffer cb = cmd_bufs_[slot];
+      sweep_vk::check_vk(ctx_.vk.ResetCommandBuffer(cb, 0u),
                          "vkResetCommandBuffer");
       sweep_vk::VkCommandBufferBeginInfo cbbi{};
       cbbi.sType = sweep_vk::VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
       cbbi.flags = sweep_vk::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-      sweep_vk::check_vk(ctx_.vk.BeginCommandBuffer(cmd_buf_, &cbbi),
+      sweep_vk::check_vk(ctx_.vk.BeginCommandBuffer(cb, &cbbi),
                          "vkBeginCommandBuffer");
 
       bool need_transfer_to_compute = false;
@@ -1208,14 +1559,14 @@ class VulkanSweepSession {
           reg.srcOffset = static_cast<sweep_vk::VkDeviceSize>(src_off);
           reg.dstOffset = 0u;
           reg.size = static_cast<sweep_vk::VkDeviceSize>(bytes);
-          ctx_.vk.CmdCopyBuffer(cmd_buf_, upload_stage_.buf, dst, 1u, &reg);
+          ctx_.vk.CmdCopyBuffer(cb, upload_stage_.buf, dst, 1u, &reg);
         };
         copy_stage(ubo_dev_.buf, ubo_off, kUboBytes);
         copy_stage(sim_dev_.buf, sim_off, sim_bytes);
         const size_t sim_total_bytes = bp.sim_total_words * sizeof(uint32_t);
         if (sim_total_bytes > sim_bytes) {
           ctx_.vk.CmdFillBuffer(
-              cmd_buf_, sim_dev_.buf,
+              cb, sim_dev_.buf,
               static_cast<sweep_vk::VkDeviceSize>(sim_bytes),
               static_cast<sweep_vk::VkDeviceSize>(sim_total_bytes - sim_bytes),
               0u);
@@ -1225,7 +1576,7 @@ class VulkanSweepSession {
         const size_t mf_total_bytes = bp.mf_total_words * sizeof(uint32_t);
         if (mf_total_bytes > mf_init_bytes) {
           ctx_.vk.CmdFillBuffer(
-              cmd_buf_, mf_dev_.buf,
+              cb, mf_dev_.buf,
               static_cast<sweep_vk::VkDeviceSize>(mf_init_bytes),
               static_cast<sweep_vk::VkDeviceSize>(mf_total_bytes -
                                                   mf_init_bytes),
@@ -1233,41 +1584,51 @@ class VulkanSweepSession {
         }
         if (out_bytes > 0u) {
           ctx_.vk.CmdFillBuffer(
-              cmd_buf_, out_dev_.buf, 0u,
+              cb, out_dev_.buf, 0u,
               static_cast<sweep_vk::VkDeviceSize>(out_bytes), 0u);
         }
         const size_t flags_total_bytes =
             bp.flags_total_words * sizeof(uint32_t);
         if (flags_total_bytes > 0u) {
           ctx_.vk.CmdFillBuffer(
-              cmd_buf_, flags_dev_.buf, 0u,
+              cb, flags_dev_.buf, 0u,
               static_cast<sweep_vk::VkDeviceSize>(flags_total_bytes), 0u);
         }
         need_transfer_to_compute = true;
       }
 
-      if (!pc_dev_.host_visible && chunk.n_cmds > 0u) {
+      if (!pc_dev.host_visible && chunk.n_cmds > 0u) {
         sweep_vk::VkBufferCopy pc_copy{};
         pc_copy.srcOffset = 0u;
         pc_copy.dstOffset = 0u;
         pc_copy.size = static_cast<sweep_vk::VkDeviceSize>(chunk.n_cmds) *
                        kPcStrideBytes;
-        ctx_.vk.CmdCopyBuffer(cmd_buf_, pc_stage_.buf, pc_dev_.buf, 1u,
-                              &pc_copy);
+        ctx_.vk.CmdCopyBuffer(cb, pc_stage.buf, pc_dev.buf, 1u, &pc_copy);
         need_transfer_to_compute = true;
       }
 
       if (need_transfer_to_compute) {
         emit_memory_barrier(
+            cb,
             sweep_vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
             sweep_vk::VK_ACCESS_TRANSFER_WRITE_BIT,
             sweep_vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             sweep_vk::VK_ACCESS_SHADER_READ_BIT |
                 sweep_vk::VK_ACCESS_SHADER_WRITE_BIT |
                 sweep_vk::VK_ACCESS_UNIFORM_READ_BIT);
+      } else if (c > 0u) {
+        // Order compute writes from the prior queued chunk before reads in this chunk.
+        emit_memory_barrier(
+            cb,
+            sweep_vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            sweep_vk::VK_ACCESS_SHADER_WRITE_BIT,
+            sweep_vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            sweep_vk::VK_ACCESS_SHADER_READ_BIT |
+                sweep_vk::VK_ACCESS_SHADER_WRITE_BIT);
       }
 
       uint32_t bound_pid = UINT32_MAX;
+      sweep_vk::VkDescriptorSet ds = desc_sets_[slot];
       for (uint32_t i = 0u; i < chunk.n_cmds; ++i) {
         const size_t mbase = static_cast<size_t>(i) * 4u;
         const uint32_t pid = chunk.cmd_meta[mbase + 0u];
@@ -1275,7 +1636,8 @@ class VulkanSweepSession {
         const uint32_t cmd_slot = chunk.cmd_meta[mbase + 2u];
         const uint32_t flags = chunk.cmd_meta[mbase + 3u];
         if ((flags & gpu_sweep::kCmdBarrierBefore) != 0u) {
-          emit_memory_barrier(sweep_vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          emit_memory_barrier(cb,
+                              sweep_vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                               sweep_vk::VK_ACCESS_SHADER_WRITE_BIT,
                               sweep_vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                               sweep_vk::VK_ACCESS_SHADER_READ_BIT |
@@ -1312,67 +1674,85 @@ class VulkanSweepSession {
             target_pipe = dyn_pipes[dyn_idx];
           }
           ctx_.vk.CmdBindPipeline(
-              cmd_buf_, sweep_vk::VK_PIPELINE_BIND_POINT_COMPUTE, target_pipe);
+              cb, sweep_vk::VK_PIPELINE_BIND_POINT_COMPUTE, target_pipe);
           bound_pid = pid;
         }
         const uint32_t dyn_off = cmd_slot * kPcStrideBytes;
         ctx_.vk.CmdBindDescriptorSets(
-            cmd_buf_, sweep_vk::VK_PIPELINE_BIND_POINT_COMPUTE,
-            ctx_.pipe_layout, 0u, 1u, &desc_set_, 1u, &dyn_off);
-        ctx_.vk.CmdDispatch(cmd_buf_, wg_x, 1u, 1u);
+            cb, sweep_vk::VK_PIPELINE_BIND_POINT_COMPUTE, ctx_.pipe_layout, 0u,
+            1u, &ds, 1u, &dyn_off);
+        ctx_.vk.CmdDispatch(cb, wg_x, 1u, 1u);
       }
 
       const bool last_chunk = (c + 1u == bp.chunks.size());
       if (last_chunk) {
-        emit_memory_barrier(sweep_vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        emit_memory_barrier(cb,
+                            sweep_vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             sweep_vk::VK_ACCESS_SHADER_WRITE_BIT,
                             sweep_vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
                             sweep_vk::VK_ACCESS_TRANSFER_READ_BIT);
-        auto copy_read = [&](sweep_vk::VkBuffer src, size_t dst_off,
-                             size_t bytes) {
+        auto copy_read = [&](sweep_vk::VkBuffer src, size_t src_off,
+                             size_t dst_off, size_t bytes) {
           if (bytes == 0u) return;
           sweep_vk::VkBufferCopy reg{};
-          reg.srcOffset = 0u;
+          reg.srcOffset = static_cast<sweep_vk::VkDeviceSize>(src_off);
           reg.dstOffset = static_cast<sweep_vk::VkDeviceSize>(dst_off);
           reg.size = static_cast<sweep_vk::VkDeviceSize>(bytes);
-          ctx_.vk.CmdCopyBuffer(cmd_buf_, src, read_stage_.buf, 1u, &reg);
+          ctx_.vk.CmdCopyBuffer(cb, src, read_stage_.buf, 1u, &reg);
         };
-        copy_read(out_dev_.buf, read_out_off, out_bytes);
-        copy_read(flags_dev_.buf, read_flags_off, flags_read_bytes);
-        copy_read(mf_dev_.buf, read_mf_off, mf_read_bytes);
+        copy_read(out_dev_.buf, 0u, read_out_off, out_bytes);
+        copy_read(flags_dev_.buf, 0u, read_flags_off, flags_read_bytes);
+        copy_read(mf_dev_.buf, mf_read_off_words * sizeof(uint32_t),
+                  read_mf_off, mf_read_bytes);
 
-        emit_memory_barrier(sweep_vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+        emit_memory_barrier(cb,
+                            sweep_vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
                             sweep_vk::VK_ACCESS_TRANSFER_WRITE_BIT,
                             sweep_vk::VK_PIPELINE_STAGE_HOST_BIT,
                             sweep_vk::VK_ACCESS_HOST_READ_BIT);
       }
 
-      sweep_vk::check_vk(ctx_.vk.EndCommandBuffer(cmd_buf_),
-                         "vkEndCommandBuffer");
-      submit_and_wait();
-      if (!last_chunk && check_interrupt_cb) check_interrupt_cb();
+      sweep_vk::check_vk(ctx_.vk.EndCommandBuffer(cb), "vkEndCommandBuffer");
+      submit_slot(slot);
     }
 
+    wait_all_inflight();
     ctx_.invalidate_buffer(read_stage_);
     const auto *rd_ptr = static_cast<const uint8_t *>(read_stage_.mapped);
-    if (out_dst != nullptr && out_bytes > 0u) {
-      std::memcpy(out_dst, rd_ptr + read_out_off, out_bytes);
-    }
-    if (flags_dst != nullptr) {
-      if (flags_read_bytes > 0u) {
-        std::memcpy(flags_dst, rd_ptr + read_flags_off, flags_read_bytes);
+    if (scatter_fn) {
+      const uint32_t *out_src =
+          (out_bytes > 0u)
+              ? reinterpret_cast<const uint32_t *>(rd_ptr + read_out_off)
+              : nullptr;
+      const uint32_t *flags_src =
+          (flags_read_bytes > 0u)
+              ? reinterpret_cast<const uint32_t *>(rd_ptr + read_flags_off)
+              : nullptr;
+      const uint32_t *mf_src =
+          (mf_read_bytes > 0u)
+              ? reinterpret_cast<const uint32_t *>(rd_ptr + read_mf_off)
+              : nullptr;
+      scatter_fn(out_src, flags_src, mf_src, mf_read_off_words);
+    } else {
+      if (out_dst != nullptr && out_bytes > 0u) {
+        std::memcpy(out_dst, rd_ptr + read_out_off, out_bytes);
       }
-      if (bp.flags_total_words > flags_read_words) {
-        std::fill(flags_dst + flags_read_words, flags_dst + bp.flags_total_words,
-                  0u);
+      if (flags_dst != nullptr) {
+        if (flags_read_bytes > 0u) {
+          std::memcpy(flags_dst, rd_ptr + read_flags_off, flags_read_bytes);
+        }
+        if (bp.flags_total_words > flags_read_words) {
+          std::fill(flags_dst + flags_read_words,
+                    flags_dst + bp.flags_total_words, 0u);
+        }
       }
-    }
-    if (mf_dst != nullptr && mf_read_bytes > 0u) {
-      std::memcpy(mf_dst, rd_ptr + read_mf_off, mf_read_bytes);
+      if (mf_dst != nullptr && mf_read_bytes > 0u) {
+        std::memcpy(mf_dst + mf_read_off_words, rd_ptr + read_mf_off,
+                    mf_read_bytes);
+      }
     }
   }
 
- private:
   static size_t align_up(size_t v, size_t a) {
     return (v + (a - 1u)) & ~(a - 1u);
   }
@@ -1404,32 +1784,36 @@ class VulkanSweepSession {
 
   void upload_sync(VulkanBuffer &dst, const void *src, size_t bytes) {
     if (bytes == 0u) return;
+    if (inflight_[0]) wait_slot(0u);
     ensure_upload_stage(bytes);
     std::memcpy(upload_stage_.mapped, src, bytes);
     ctx_.flush_buffer(upload_stage_);
 
-    sweep_vk::check_vk(ctx_.vk.ResetCommandBuffer(cmd_buf_, 0u),
+    sweep_vk::VkCommandBuffer cb = cmd_bufs_[0];
+    sweep_vk::check_vk(ctx_.vk.ResetCommandBuffer(cb, 0u),
                        "vkResetCommandBuffer(static)");
     sweep_vk::VkCommandBufferBeginInfo cbbi{};
     cbbi.sType = sweep_vk::VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags = sweep_vk::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    sweep_vk::check_vk(ctx_.vk.BeginCommandBuffer(cmd_buf_, &cbbi),
+    sweep_vk::check_vk(ctx_.vk.BeginCommandBuffer(cb, &cbbi),
                        "vkBeginCommandBuffer(static)");
     sweep_vk::VkBufferCopy reg{};
     reg.srcOffset = 0u;
     reg.dstOffset = 0u;
     reg.size = static_cast<sweep_vk::VkDeviceSize>(bytes);
-    ctx_.vk.CmdCopyBuffer(cmd_buf_, upload_stage_.buf, dst.buf, 1u, &reg);
-    emit_memory_barrier(sweep_vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+    ctx_.vk.CmdCopyBuffer(cb, upload_stage_.buf, dst.buf, 1u, &reg);
+    emit_memory_barrier(cb, sweep_vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
                         sweep_vk::VK_ACCESS_TRANSFER_WRITE_BIT,
                         sweep_vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                         sweep_vk::VK_ACCESS_SHADER_READ_BIT);
-    sweep_vk::check_vk(ctx_.vk.EndCommandBuffer(cmd_buf_),
+    sweep_vk::check_vk(ctx_.vk.EndCommandBuffer(cb),
                        "vkEndCommandBuffer(static)");
-    submit_and_wait();
+    submit_slot(0u);
+    wait_slot(0u);
   }
 
-  void emit_memory_barrier(sweep_vk::VkPipelineStageFlags src_stage,
+  void emit_memory_barrier(sweep_vk::VkCommandBuffer cb,
+                           sweep_vk::VkPipelineStageFlags src_stage,
                            sweep_vk::VkAccessFlags src_access,
                            sweep_vk::VkPipelineStageFlags dst_stage,
                            sweep_vk::VkAccessFlags dst_access) const {
@@ -1437,82 +1821,108 @@ class VulkanSweepSession {
     mb.sType = sweep_vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb.srcAccessMask = src_access;
     mb.dstAccessMask = dst_access;
-    ctx_.vk.CmdPipelineBarrier(cmd_buf_, src_stage, dst_stage, 0u, 1u, &mb, 0u,
+    ctx_.vk.CmdPipelineBarrier(cb, src_stage, dst_stage, 0u, 1u, &mb, 0u,
                                nullptr, 0u, nullptr);
   }
 
-  void submit_and_wait() const {
-    sweep_vk::check_vk(ctx_.vk.ResetFences(ctx_.device, 1u, &fence_),
+  void submit_slot(size_t slot) {
+    sweep_vk::check_vk(ctx_.vk.ResetFences(ctx_.device, 1u, &fences_[slot]),
                        "vkResetFences");
     sweep_vk::VkSubmitInfo si{};
     si.sType = sweep_vk::VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1u;
-    si.pCommandBuffers = &cmd_buf_;
-    sweep_vk::check_vk(ctx_.vk.QueueSubmit(ctx_.queue, 1u, &si, fence_),
+    si.pCommandBuffers = &cmd_bufs_[slot];
+    sweep_vk::check_vk(ctx_.vk.QueueSubmit(ctx_.queue, 1u, &si, fences_[slot]),
                        "vkQueueSubmit");
-    sweep_vk::check_vk(
-        ctx_.vk.WaitForFences(ctx_.device, 1u, &fence_, sweep_vk::kTrue,
-                              (std::numeric_limits<uint64_t>::max)()),
-        "vkWaitForFences");
+    inflight_[slot] = true;
   }
 
-  void update_descriptor_set() const {
-    std::array<sweep_vk::VkDescriptorBufferInfo, 7> infos{};
-    infos[0].buffer = static_dev_.buf;
-    infos[0].offset = 0u;
-    infos[0].range = sweep_vk::kWholeSize;
+  void wait_slot(size_t slot) {
+    if (!inflight_[slot]) return;
+    sweep_vk::check_vk(
+        ctx_.vk.WaitForFences(ctx_.device, 1u, &fences_[slot], sweep_vk::kTrue,
+                              (std::numeric_limits<uint64_t>::max)()),
+        "vkWaitForFences");
+    inflight_[slot] = false;
+  }
 
-    infos[1].buffer = sim_dev_.buf;
-    infos[1].offset = 0u;
-    infos[1].range = sweep_vk::kWholeSize;
-
-    infos[2].buffer = mf_dev_.buf;
-    infos[2].offset = 0u;
-    infos[2].range = sweep_vk::kWholeSize;
-
-    infos[3].buffer = out_dev_.buf;
-    infos[3].offset = 0u;
-    infos[3].range = sweep_vk::kWholeSize;
-
-    infos[4].buffer = flags_dev_.buf;
-    infos[4].offset = 0u;
-    infos[4].range = sweep_vk::kWholeSize;
-
-    infos[5].buffer = ubo_dev_.buf;
-    infos[5].offset = 0u;
-    infos[5].range = kUboBytes;
-
-    infos[6].buffer = pc_dev_.buf;
-    infos[6].offset = 0u;
-    infos[6].range = kPcWindowBytes;
-
-    std::array<sweep_vk::VkWriteDescriptorSet, 7> writes{};
-    for (uint32_t i = 0u; i < 7u; ++i) {
-      writes[i].sType = sweep_vk::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-      writes[i].dstSet = desc_set_;
-      writes[i].dstBinding = i;
-      writes[i].descriptorCount = 1u;
-      if (i < 5u) {
-        writes[i].descriptorType = sweep_vk::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      } else if (i == 5u) {
-        writes[i].descriptorType = sweep_vk::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-      } else {
-        writes[i].descriptorType = kVkDescriptorTypeUniformBufferDynamic;
-      }
-      writes[i].pBufferInfo = &infos[i];
+  void wait_all_inflight() {
+    for (size_t s = 0u; s < kMaxInFlight; ++s) {
+      if (inflight_[s]) wait_slot(s);
     }
-    ctx_.vk.UpdateDescriptorSets(ctx_.device,
-                                 static_cast<uint32_t>(writes.size()),
-                                 writes.data(), 0u, nullptr);
+  }
+
+  void wait_all_inflight_nothrow() noexcept {
+    for (size_t s = 0u; s < kMaxInFlight; ++s) {
+      if (inflight_[s] && ctx_.vk.WaitForFences) {
+        (void)ctx_.vk.WaitForFences(ctx_.device, 1u, &fences_[s],
+                                    sweep_vk::kTrue,
+                                    (std::numeric_limits<uint64_t>::max)());
+        inflight_[s] = false;
+      }
+    }
+  }
+
+  void update_descriptor_sets() const {
+    for (size_t s = 0u; s < kMaxInFlight; ++s) {
+      std::array<sweep_vk::VkDescriptorBufferInfo, 7> infos{};
+      infos[0].buffer = static_dev_.buf;
+      infos[0].offset = 0u;
+      infos[0].range = sweep_vk::kWholeSize;
+
+      infos[1].buffer = sim_dev_.buf;
+      infos[1].offset = 0u;
+      infos[1].range = sweep_vk::kWholeSize;
+
+      infos[2].buffer = mf_dev_.buf;
+      infos[2].offset = 0u;
+      infos[2].range = sweep_vk::kWholeSize;
+
+      infos[3].buffer = out_dev_.buf;
+      infos[3].offset = 0u;
+      infos[3].range = sweep_vk::kWholeSize;
+
+      infos[4].buffer = flags_dev_.buf;
+      infos[4].offset = 0u;
+      infos[4].range = sweep_vk::kWholeSize;
+
+      infos[5].buffer = ubo_dev_.buf;
+      infos[5].offset = 0u;
+      infos[5].range = kUboBytes;
+
+      infos[6].buffer = pc_devs_[s].buf;
+      infos[6].offset = 0u;
+      infos[6].range = kPcWindowBytes;
+
+      std::array<sweep_vk::VkWriteDescriptorSet, 7> writes{};
+      for (uint32_t i = 0u; i < 7u; ++i) {
+        writes[i].sType = sweep_vk::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = desc_sets_[s];
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1u;
+        if (i < 5u) {
+          writes[i].descriptorType = sweep_vk::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        } else if (i == 5u) {
+          writes[i].descriptorType = sweep_vk::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        } else {
+          writes[i].descriptorType = kVkDescriptorTypeUniformBufferDynamic;
+        }
+        writes[i].pBufferInfo = &infos[i];
+      }
+      ctx_.vk.UpdateDescriptorSets(ctx_.device,
+                                   static_cast<uint32_t>(writes.size()),
+                                   writes.data(), 0u, nullptr);
+    }
   }
 
   std::shared_ptr<VkDeviceContext> ctx_owner_;
   VkDeviceContext &ctx_;
   sweep_vk::VkDescriptorPool desc_pool_{};
-  sweep_vk::VkDescriptorSet desc_set_{};
+  std::array<sweep_vk::VkDescriptorSet, kMaxInFlight> desc_sets_{};
   sweep_vk::VkCommandPool cmd_pool_{};
-  sweep_vk::VkCommandBuffer cmd_buf_ = nullptr;
-  sweep_vk::VkFence fence_{};
+  std::array<sweep_vk::VkCommandBuffer, kMaxInFlight> cmd_bufs_{};
+  std::array<sweep_vk::VkFence, kMaxInFlight> fences_{};
+  std::array<bool, kMaxInFlight> inflight_{};
 
   VulkanBuffer static_dev_{};
   VulkanBuffer sim_dev_{};
@@ -1520,8 +1930,8 @@ class VulkanSweepSession {
   VulkanBuffer out_dev_{};
   VulkanBuffer flags_dev_{};
   VulkanBuffer ubo_dev_{};
-  VulkanBuffer pc_dev_{};
-  VulkanBuffer pc_stage_{};
+  std::array<VulkanBuffer, kMaxInFlight> pc_devs_{};
+  std::array<VulkanBuffer, kMaxInFlight> pc_stages_{};
   VulkanBuffer upload_stage_{};
   VulkanBuffer read_stage_{};
 
@@ -1531,7 +1941,8 @@ class VulkanSweepSession {
 };
 
 inline VkDeviceContext::~VkDeviceContext() {
-  // Destroy the persistent DL session cleanly before vkDestroyDevice.
+  // Destroy pooled sessions cleanly before vkDestroyDevice.
+  sweep_session_.reset();
   dl_session_.reset();
   if (device != nullptr) {
     if (vk.DeviceWaitIdle) vk.DeviceWaitIdle(device);
@@ -1542,18 +1953,23 @@ inline VkDeviceContext::~VkDeviceContext() {
       }
     }
     for (auto &kv : dyn_pipelines) {
-      if (kv.second != sweep_vk::VkPipeline{} && vk.DestroyPipeline) {
-        vk.DestroyPipeline(device, kv.second, nullptr);
-        kv.second = sweep_vk::VkPipeline{};
+      if (kv.second.pipe != sweep_vk::VkPipeline{} && vk.DestroyPipeline) {
+        vk.DestroyPipeline(device, kv.second.pipe, nullptr);
+        kv.second.pipe = sweep_vk::VkPipeline{};
       }
     }
     dyn_pipelines.clear();
-    dyn_fifo.clear();
+    dyn_lru.clear();
     for (auto &p : dl_pipelines) {
       if (p != sweep_vk::VkPipeline{} && vk.DestroyPipeline) {
         vk.DestroyPipeline(device, p, nullptr);
         p = sweep_vk::VkPipeline{};
       }
+    }
+    if (pipe_cache != sweep_vk::VkPipelineCache{} && vk.DestroyPipelineCache) {
+      save_pipeline_cache_locked();
+      vk.DestroyPipelineCache(device, pipe_cache, nullptr);
+      pipe_cache = sweep_vk::VkPipelineCache{};
     }
     if (pipe_layout != sweep_vk::VkPipelineLayout{} &&
         vk.DestroyPipelineLayout) {
@@ -1574,6 +1990,13 @@ inline VkDeviceContext::~VkDeviceContext() {
     pfnDestroyInstance(instance, nullptr);
     instance = nullptr;
   }
+}
+
+inline VulkanSweepSession &VkDeviceContext::get_or_create_sweep_session() {
+  if (!sweep_session_) {
+    sweep_session_ = std::make_unique<VulkanSweepSession>(*this);
+  }
+  return *sweep_session_;
 }
 
 inline VulkanSweepSession &VkDeviceContext::get_or_create_dl_session() {
@@ -1654,20 +2077,25 @@ inline void execute_vulkan_groups(
           ? ctx->props.limits.maxComputeWorkGroupCount[0]
           : 65535u;
 
+  const bool is_unified =
+      (ctx->props.deviceType ==
+           sweep_vk::VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+       ctx->props.deviceType == sweep_vk::VK_PHYSICAL_DEVICE_TYPE_CPU);
   std::lock_guard<std::mutex> exec_lk(ctx->exec_mu);
-  vulkan_detail::VulkanSweepSession session(*ctx);
-  gpu_sweep::execute_gpu_groups_with_runner(
+  vulkan_detail::VulkanSweepSession &session =
+      ctx->get_or_create_sweep_session();
+  gpu_sweep::execute_gpu_groups_with_direct_runner(
       net, plan, cfg, pre, max_ssbo, max_alloc, dev_local, max_wg_x,
       groups_to_run, completed_groups, result, check_interrupt_cb,
       [&](const gpu_sweep::ArenaPlan &ap,
-          const gpu_sweep::GpuPreparedBatchPlan &bp, uint32_t *out_dst,
-          uint32_t *flags_dst, uint32_t *mf_dst) {
-        session.run_batch(ap, bp, out_dst, flags_dst, mf_dst,
-                          check_interrupt_cb);
+          const gpu_sweep::GpuPreparedBatchPlan &bp,
+          const gpu_sweep::DirectScatterCallback &scatter_cb) {
+        session.run_batch_and_scatter(ap, bp, scatter_cb, check_interrupt_cb);
       },
       /*override_b_cap=*/0u,
       /*prebuilt_ap=*/nullptr,
-      /*force_ds64=*/resolved_dev.force_ds64);
+      /*force_ds64=*/resolved_dev.force_ds64,
+      /*is_unified_memory=*/is_unified);
 }
 
 /// @brief Execute a batch of sweep groups on Vulkan using the default GPU context.

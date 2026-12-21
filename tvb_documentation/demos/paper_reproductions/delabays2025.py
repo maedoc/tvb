@@ -6,6 +6,14 @@ Paper:
     Hypergraph reconstruction from dynamics. Nature Communications 16:2691.
     DOI: 10.1038/s41467-025-57664-2. (arXiv:2402.00078v3, CC-BY 4.0)
     Repo: https://github.com/TaylorBasedHypergraphInference/THIS
+
+Regularization & expansion notes:
+    - Compared to ``this.jl`` defaults (``rho = 1.0``, tol ``1e-6``), we use
+      ``rho = 1e-4`` (Fig. 2 noiseless) / ``1e-3`` (noisy brain motif) and tol
+      ``1e-8`` to suit low-amplitude synthetic perturbations.
+    - Sampling ``x0 ~ U[-0.8, 0.8]`` with ``delta = 0.2`` avoids the degenerate
+      ``x0 = 0`` point where the degree-2 triadic cross-term
+      ``-a3 * sin(x0_j + x0_k - 2*x0_i) * dx_j * dx_k`` vanishes identically.
 """
 
 from __future__ import annotations
@@ -18,8 +26,6 @@ from typing import Any
 import matplotlib.pyplot as plt
 import numpy as np
 
-from tvb.basic.neotraits.api import Final
-from tvb.basic.neotraits.api import List as TraitList
 from tvb.simulator import integrators, models, monitors, mosaic
 from tvb.simulator.backend import has_cpp
 from tvb.simulator.fit import estimate_time_derivatives
@@ -57,7 +63,7 @@ def get_fig2_hypergraph() -> dict[str, Any]:
 
 
 def get_brain_motif_hypergraph() -> dict[str, Any]:
-    """Build a 7-region HCP brain-motif hypergraph with hub triadic 2-simplices."""
+    """Build a 7-region HCP brain-motif hypergraph with directed hub triads into Area 1."""
     data_path = _demos_dir() / "data" / "hcp_84_connectome.npz"
     raw = np.load(data_path)
     w = np.asarray(raw["weights_avg"][:7, :7], dtype=np.float64)
@@ -66,6 +72,7 @@ def get_brain_motif_hypergraph() -> dict[str, Any]:
     w = w / max(float(w.max()), 1e-12)
     a2 = np.where(w > 0.35, 0.8 * w, 0.0)
     edges = [(i, j) for i in range(7) for j in range(i + 1, 7) if a2[i, j] > 0]
+    # All 6 triadic 2-simplices project strictly into hub node 0 (Area 1).
     tris_directed = [(0, 3, 6), (0, 3, 4), (0, 3, 5), (0, 4, 6), (0, 5, 6), (0, 2, 3)]
     a3 = np.zeros((7, 7, 7), dtype=np.float64)
     for i, j, k in tris_directed:
@@ -84,7 +91,7 @@ def get_brain_motif_hypergraph() -> dict[str, Any]:
 
 
 def _build_expr_dfuns(hg: dict[str, Any], k2: float = 1.0, k3: float = 1.0) -> dict[str, str]:
-    """Generate canonical ExprVm ODE strings for Eq. (3) higher-order Kuramoto."""
+    """Generate canonical ExprModel ODE strings for Eq. (3) higher-order Kuramoto."""
     n = hg["n_nodes"]
     a2, a3, omega = hg["a2"], hg["a3"], hg["omega"]
     dfuns: dict[str, str] = {}
@@ -105,33 +112,22 @@ def _build_expr_dfuns(hg: dict[str, Any], k2: float = 1.0, k3: float = 1.0) -> d
 def make_higher_order_kuramoto_model(
     hg: dict[str, Any], k2: float = 1.0, k3: float = 1.0
 ) -> models.Model:
-    """Create a 7-variable ExprVm TVB Model for higher-order Kuramoto dynamics."""
+    """Create a 7-variable TVB ``ExprModel.from_equations`` model for Eq. (3)."""
     dfuns = _build_expr_dfuns(hg, k2=k2, k3=k3)
     names = tuple(f"th{i}" for i in range(hg["n_nodes"]))
-    sv_range = {nm: np.array([-np.pi, np.pi]) for nm in names}
-    expr_map = dict(dfuns)
-    expr_sig = hashlib.sha1(str(sorted(expr_map.items())).encode("utf-8")).hexdigest()[:8]
-    cls_name = f"HigherOrderKuramotoExpr_{expr_sig}"
-
-    class HigherOrderKuramoto7Expr(models.Model):
-        """Higher-order Kuramoto oscillator hypergraph encoded for C++ ExprVm."""
-
-        state_variables = names
-        _nvar = len(names)
-        cvar = np.array([0], dtype=np.int32)
-        coupling_terms = ("c_th",)
-        parameter_names = ()
-        variables_of_interest = TraitList(of=str, default=names, choices=names)
-        state_variable_range = Final(default=sv_range)
-        state_variable_dfuns = Final(default=expr_map)
-
-        def dfun(self, state_variables, coupling, local_coupling=0.0):
-            th = state_variables[:, :, 0].T
-            return kuramoto_rhs(th, hg, k2=k2, k3=k3).T[:, :, None]
-
-    HigherOrderKuramoto7Expr.__name__ = cls_name
-    HigherOrderKuramoto7Expr.__qualname__ = cls_name
-    model = HigherOrderKuramoto7Expr()
+    expr_sig = hashlib.sha1(str(sorted(dfuns.items())).encode("utf-8")).hexdigest()[:8]
+    cls = models.ExprModel.from_equations(
+        name=f"HigherOrderKuramotoExpr_{expr_sig}",
+        state_vars=names,
+        params={},
+        equations=dfuns,
+        cvar=(0,),
+        coupling_terms=("c_th",),
+        ranges={nm: (-float(np.pi), float(np.pi)) for nm in names},
+        voi=names,
+        doc="7-node higher-order Kuramoto hypergraph (Delabays et al. 2025, Eq. 3).",
+    )
+    model = cls()
     model.configure()
     return model
 
@@ -164,7 +160,7 @@ def simulate_hypergraph_exprvm(
     k2: float = 1.0,
     k3: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Integrate the ExprVm model on C++ and report C++ vs Python parity error."""
+    """Integrate the ExprModel on C++ and report C++ vs Python parity error."""
     model_c = make_higher_order_kuramoto_model(hg, k2=k2, k3=k3)
     model_p = make_higher_order_kuramoto_model(hg, k2=k2, k3=k3)
     if has_cpp():
@@ -218,7 +214,7 @@ def build_taylor_library(
 def build_arni_mismatch_library(
     x: np.ndarray,
 ) -> tuple[np.ndarray, list[tuple[int, ...]]]:
-    """Basis-mismatched trigonometric ARNI library centered at 0 (not around x0)."""
+    """Optional ablation: uncentered trigonometric ARNI library centered at 0."""
     n_t, n_n = x.shape
     cols = [np.ones(n_t, dtype=np.float64)]
     monos: list[tuple[int, ...]] = [()]
@@ -285,7 +281,7 @@ def arni_regression(theta: np.ndarray, y: np.ndarray, max_terms: int = 18) -> np
 def _score_hyperedges(
     xi: np.ndarray, monos: list[tuple[int, ...]], n_nodes: int
 ) -> tuple[dict[tuple[int, int], float], dict[tuple[int, int, int], float]]:
-    """Aggregate SINDy/ARNI coefficients into undirected pairwise & triadic scores."""
+    """Aggregate coefficients into undirected pairwise & triadic scores (max over vertices)."""
     mono_map = {m: idx for idx, m in enumerate(monos)}
     s2: dict[tuple[int, int], float] = {}
     for j in range(n_nodes):
@@ -351,22 +347,25 @@ def _avg_roc_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def run_fig2_roc_benchmark(
-    sample_sizes: tuple[int, ...] = (15, 25, 40, 60, 100, 150),
+    hg: dict[str, Any] | None = None,
+    sample_sizes: tuple[int, ...] = (10, 15, 25, 40, 60, 100, 150),
     n_trials: int = 10,
     delta: float = 0.2,
     stlsq_lam: float = 0.05,
     seed: int = 2025,
 ) -> dict[str, Any]:
-    """Reproduce Delabays et al. (2025) Fig. 2: 10-trial averaged THIS vs ARNI ROC."""
+    """Reproduce Fig. 2: THIS vs matched centered-Taylor ARNI (+ mismatched ablation)."""
     rng = np.random.default_rng(seed)
-    hg = get_fig2_hypergraph()
+    if hg is None:
+        hg = get_fig2_hypergraph()
     ic0 = rng.uniform(-delta / 2.0, delta / 2.0, size=hg["n_nodes"])
     _, _, parity_err = simulate_hypergraph_exprvm(hg, ic0, dt=0.02, sim_len=2.0)
 
     this_res: dict[int, dict[str, Any]] = {}
     arni_res: dict[int, dict[str, Any]] = {}
+    arni_mis_res: dict[int, dict[str, Any]] = {}
     for n_s in sample_sizes:
-        t_trials, a_trials = [], []
+        t_trials, a_trials, am_trials = [], [], []
         for _ in range(n_trials):
             x0 = rng.uniform(-0.8, 0.8, size=(1, hg["n_nodes"]))
             dx = rng.uniform(-delta / 2.0, delta / 2.0, size=(n_s, hg["n_nodes"]))
@@ -374,19 +373,27 @@ def run_fig2_roc_benchmark(
             y = kuramoto_rhs(x, hg, k2=1.0, k3=1.0)
             th_t, mo_t = build_taylor_library(dx, max_deg=2)
             xi_t = my_sindy(th_t, y, lam=stlsq_lam, rho=1e-4, niter=8)
-            th_a, mo_a = build_arni_mismatch_library(x)
-            xi_a = arni_regression(th_a, y, max_terms=18)
+            # Fair matched-basis ARNI on the exact same centered Taylor library
+            xi_a = arni_regression(th_t, y, max_terms=18)
+            # Optional mismatched uncentered trig-basis ablation
+            th_m, mo_m = build_arni_mismatch_library(x)
+            xi_m = arni_regression(th_m, y, max_terms=18)
             t_trials.append(_eval_scores(hg, xi_t, mo_t))
-            a_trials.append(_eval_scores(hg, xi_a, mo_a))
+            a_trials.append(_eval_scores(hg, xi_a, mo_t))
+            am_trials.append(_eval_scores(hg, xi_m, mo_m))
         this_res[n_s] = _avg_roc_trials(t_trials)
         arni_res[n_s] = _avg_roc_trials(a_trials)
+        arni_mis_res[n_s] = _avg_roc_trials(am_trials)
     return {
         "hg": hg,
         "sample_sizes": sample_sizes,
         "n_trials": n_trials,
         "this": this_res,
         "arni": arni_res,
+        "arni_mismatch": arni_mis_res,
         "parity_err": parity_err,
+        "delta": delta,
+        "stlsq_lam": stlsq_lam,
     }
 
 
@@ -411,6 +418,7 @@ def _compute_order_ratios(
 
 
 def run_brain_motif_analysis(
+    hg: dict[str, Any] | None = None,
     noise_std: float = 0.004,
     dt: float = 0.02,
     sim_len: float = 0.6,
@@ -419,7 +427,8 @@ def run_brain_motif_analysis(
 ) -> dict[str, Any]:
     """Run THIS with spectral vs FD derivatives in a co-rotating equilibrium regime."""
     rng = np.random.default_rng(7)
-    hg = get_brain_motif_hypergraph()
+    if hg is None:
+        hg = get_brain_motif_hypergraph()
     # Co-rotating phase-locked equilibrium x0 so small perturbations stay |delta| <= 0.25 rad
     x0 = np.array([0.0, 0.35, -0.25, 0.45, -0.40, 0.20, -0.30], dtype=np.float64)
     hg_co = dict(hg)
@@ -449,29 +458,11 @@ def run_brain_motif_analysis(
     dx_true = np.vstack(d_true_list)
     dx_spec = np.vstack(d_spec_list)
     dx_fd = np.vstack(d_fd_list)
-    err_spec = float(np.sqrt(np.mean((dx_spec - dx_true) ** 2)))
-    err_fd = float(np.sqrt(np.mean((dx_fd - dx_true) ** 2)))
-
     theta, monos = build_taylor_library(x_c, max_deg=2)
     thresholds = np.linspace(0.02, 0.40, 10)
-    rho2_s, rho3_s, rho2_f, rho3_f = [], [], [], []
-    rho3_samples = None
-    for lam in thresholds:
-        xi_s = my_sindy(theta, dx_spec, lam=float(lam), rho=1e-3, niter=8)
-        xi_f = my_sindy(theta, dx_fd, lam=float(lam), rho=1e-3, niter=8)
-        r2_s, r3_s = _compute_order_ratios(xi_s, monos, theta, hg_co["n_nodes"])
-        r2_f, r3_f = _compute_order_ratios(xi_f, monos, theta, hg_co["n_nodes"])
-        rho2_s.append(float(np.median(r2_s)))
-        rho3_s.append(float(np.median(r3_s)))
-        rho2_f.append(float(np.median(r2_f)))
-        rho3_f.append(float(np.median(r3_f)))
-        if abs(lam - 0.10) < 0.03:
-            rho3_samples = r3_s
-    if rho3_samples is None:
-        xi_def = my_sindy(theta, dx_spec, lam=0.10, rho=1e-3, niter=8)
-        _, rho3_samples = _compute_order_ratios(xi_def, monos, theta, hg_co["n_nodes"])
-
-    # Compute ROC directly on the actual spectral vs FD derivative arrays (zero synthetic noise!)
+    idx_lam = int(np.argmin(np.abs(thresholds - 0.10)))
+    sweep_ratios = _sweep_order_ratios(theta, dx_spec, dx_fd, monos, hg_co["n_nodes"], thresholds, idx_lam)
+    # Continuous ROC ranking uses unthresholded Ridge (lam=0.0, niter=1)
     roc_spec = _eval_scores(hg_co, my_sindy(theta, dx_spec, lam=0.0, rho=1e-3, niter=1), monos)
     roc_fd = _eval_scores(hg_co, my_sindy(theta, dx_fd, lam=0.0, rho=1e-3, niter=1), monos)
     return {
@@ -479,17 +470,45 @@ def run_brain_motif_analysis(
         "times": example_t,
         "ts": example_ts,
         "max_delta": float(np.max(np.abs(x_c))),
-        "err_spec": err_spec,
-        "err_fd": err_fd,
+        "err_spec": float(np.sqrt(np.mean((dx_spec - dx_true) ** 2))),
+        "err_fd": float(np.sqrt(np.mean((dx_fd - dx_true) ** 2))),
         "parity_err": parity_err,
         "thresholds": thresholds,
+        "idx_lam_010": idx_lam,
+        "roc_spec": roc_spec,
+        "roc_fd": roc_fd,
+        **sweep_ratios,
+    }
+
+
+def _sweep_order_ratios(
+    theta: np.ndarray,
+    dx_spec: np.ndarray,
+    dx_fd: np.ndarray,
+    monos: list[tuple[int, ...]],
+    n_nodes: int,
+    thresholds: np.ndarray,
+    idx_lam: int,
+) -> dict[str, np.ndarray]:
+    rho2_s, rho3_s, rho2_f, rho3_f = [], [], [], []
+    rho3_samples = None
+    for i, lam in enumerate(thresholds):
+        xi_s = my_sindy(theta, dx_spec, lam=float(lam), rho=1e-3, niter=8)
+        xi_f = my_sindy(theta, dx_fd, lam=float(lam), rho=1e-3, niter=8)
+        r2_s, r3_s = _compute_order_ratios(xi_s, monos, theta, n_nodes)
+        r2_f, r3_f = _compute_order_ratios(xi_f, monos, theta, n_nodes)
+        rho2_s.append(float(np.median(r2_s)))
+        rho3_s.append(float(np.median(r3_s)))
+        rho2_f.append(float(np.median(r2_f)))
+        rho3_f.append(float(np.median(r3_f)))
+        if i == idx_lam:
+            rho3_samples = r3_s
+    return {
         "rho2_med": np.array(rho2_s),
         "rho3_med": np.array(rho3_s),
         "rho2_fd_med": np.array(rho2_f),
         "rho3_fd_med": np.array(rho3_f),
         "rho3_samples": rho3_samples,
-        "roc_spec": roc_spec,
-        "roc_fd": roc_fd,
     }
 
 
@@ -519,35 +538,36 @@ def _draw_hypergraph_inset(ax: plt.Axes, hg: dict[str, Any]) -> None:
 
 
 def plot_fig2_roc(res: dict[str, Any], *, compact_vertical: bool = False) -> plt.Figure:
-    """Plot THIS vs ARNI ROC curves (and AUC vs N_s unless compact_vertical)."""
+    """Plot THIS vs matched centered-Taylor ARNI ROC curves (and AUC vs N_s)."""
     sizes = res["sample_sizes"]
     cmap = plt.get_cmap("plasma")
     if compact_vertical:
         fig, axes = plt.subplots(2, 1, figsize=(5.2, 7.6))
     else:
-        fig, axes = plt.subplots(1, 3, figsize=(13.2, 4.3))
+        fig, axes = plt.subplots(1, 3, figsize=(13.4, 4.4))
     for k, n_s in enumerate(sizes):
         col = cmap(0.1 + 0.85 * k / max(len(sizes) - 1, 1))
         fpr, tpr, auc = res["this"][n_s]["roc_all"]
-        axes[0].plot(fpr, tpr, color=col, lw=1.9, label=f"N={n_s} ({auc:.2f})")
+        axes[0].plot(fpr, tpr, color=col, lw=1.9, label=f"N={n_s} ({auc:.3f})")
         fpr_a, tpr_a, auc_a = res["arni"][n_s]["roc_all"]
-        axes[1].plot(fpr_a, tpr_a, color=col, lw=1.9, label=f"N={n_s} ({auc_a:.2f})")
+        axes[1].plot(fpr_a, tpr_a, color=col, lw=1.9, label=f"N={n_s} ({auc_a:.3f})")
     axes[0].plot([0, 1], [0, 1], "k:", lw=0.8)
     axes[0].set(xlabel="False Positive Rate", ylabel="True Positive Rate", title=f"THIS (Taylor + STLSQ, {res['n_trials']} trials)")
-    axes[0].legend(fontsize=7, loc="lower right")
+    axes[0].legend(fontsize=6.8, loc="lower right")
     inset = axes[0].inset_axes([0.50, 0.36, 0.45, 0.45])
     _draw_hypergraph_inset(inset, res["hg"])
     axes[1].plot([0, 1], [0, 1], "k:", lw=0.8)
-    axes[1].set(xlabel="False Positive Rate", ylabel="True Positive Rate", title="ARNI (Mismatched Trig Basis)")
-    axes[1].legend(fontsize=7, loc="lower right")
+    axes[1].set(xlabel="False Positive Rate", ylabel="True Positive Rate", title="ARNI (Matched Centered Taylor Basis)")
+    axes[1].legend(fontsize=6.8, loc="lower right")
 
     if not compact_vertical:
         axes[2].plot(sizes, [res["this"][n]["roc_2"][2] for n in sizes], "o-", color="#1f77b4", lw=2, label="THIS: pairwise (1-simplex)")
         axes[2].plot(sizes, [res["this"][n]["roc_3"][2] for n in sizes], "s-", color="#d62728", lw=2, label="THIS: triadic (2-simplex)")
-        axes[2].plot(sizes, [res["arni"][n]["roc_all"][2] for n in sizes], "^--", color="#666666", lw=1.6, label="ARNI: mismatched basis")
+        axes[2].plot(sizes, [res["arni"][n]["roc_all"][2] for n in sizes], "^-", color="#2ca02c", lw=1.8, label="ARNI: matched Taylor")
+        axes[2].plot(sizes, [res["arni_mismatch"][n]["roc_all"][2] for n in sizes], "v--", color="#777777", lw=1.4, label="ARNI: mismatched trig ablation")
         axes[2].set(xlabel="Sample size $N_s$", ylabel="ROC AUC", ylim=(0.25, 1.03), title="Order-resolved AUC vs. $N_s$")
         axes[2].grid(alpha=0.3)
-        axes[2].legend(fontsize=7.5, loc="lower right")
+        axes[2].legend(fontsize=7.2, loc="lower right")
         fig.suptitle("Delabays et al. (2025) Fig. 2 — Higher-Order Kuramoto Hypergraph Recovery", fontsize=11.5)
         fig.tight_layout(rect=[0, 0, 1, 0.94])
     else:
@@ -556,14 +576,14 @@ def plot_fig2_roc(res: dict[str, Any], *, compact_vertical: bool = False) -> plt
 
 
 def plot_brain_motif(bm: dict[str, Any]) -> plt.Figure:
-    """Plot brain-motif ExprVm trajectories, Eq. (4) ratios & spectral vs FD ROC."""
-    fig, axes = plt.subplots(1, 3, figsize=(13.4, 4.2))
+    """Plot brain-motif ExprModel trajectories, Eq. (4) ratios & spectral vs FD ROC."""
+    fig, axes = plt.subplots(1, 3, figsize=(13.6, 4.3))
     for i in range(bm["hg"]["n_nodes"]):
         axes[0].plot(bm["times"], bm["ts"][:, i], lw=1.2, label=f"A{i+1}")
     axes[0].set(
         xlabel="Time [s]",
         ylabel=r"Phase $\theta_i$ [rad]",
-        title=f"TVB ExprVm Perturbation (max|δ|={bm['max_delta']:.2f} rad)",
+        title=f"TVB ExprModel Perturbation (max|δ|={bm['max_delta']:.2f} rad)",
     )
     axes[0].grid(alpha=0.3)
     axes[0].legend(fontsize=6.8, ncol=4, loc="best")
@@ -579,11 +599,11 @@ def plot_brain_motif(bm: dict[str, Any]) -> plt.Figure:
 
     fs, ts_, auc_s = bm["roc_spec"]["roc_3"]
     ff, tf_, auc_f = bm["roc_fd"]["roc_3"]
-    axes[2].plot(fs, ts_, lw=2.2, color="#d62728", label=f"spectral (RMSE={bm['err_spec']:.2e}, AUC={auc_s:.2f})")
-    axes[2].plot(ff, tf_, lw=2.0, ls="--", color="#1f77b4", label=f"fd (RMSE={bm['err_fd']:.2e}, AUC={auc_f:.2f})")
+    axes[2].plot(fs, ts_, lw=2.2, color="#d62728", label=f"spectral (RMSE={bm['err_spec']:.2e}, AUC={auc_s:.3f})")
+    axes[2].plot(ff, tf_, lw=2.0, ls="--", color="#1f77b4", label=f"fd (RMSE={bm['err_fd']:.2e}, AUC={auc_f:.3f})")
     axes[2].plot([0, 1], [0, 1], "k:", lw=0.8)
-    axes[2].set(xlabel="False Positive Rate", ylabel="True Positive Rate", title="2-Simplex Recovery (actual derivatives)")
-    axes[2].legend(fontsize=7.3, loc="lower right")
+    axes[2].set(xlabel="False Positive Rate", ylabel="True Positive Rate", title="2-Simplex Recovery (Ridge, λ=0)")
+    axes[2].legend(fontsize=7.2, loc="lower right")
     axes[2].grid(alpha=0.3)
     fig.tight_layout()
     return fig
@@ -598,7 +618,7 @@ def plot_paired_reference(res: dict[str, Any]) -> plt.Figure:
             ref_path,
             repro,
             ref_title="Original Fig. 2 (Delabays et al., 2025, arXiv:2402.00078v3, CC-BY)",
-            repro_title="TVB ExprVm + THIS vs. Mismatched ARNI (10-trial avg)",
+            repro_title="TVB ExprModel + THIS vs. Matched ARNI (10-trial avg)",
             layout="horizontal",
             figsize=(12.2, 6.8),
         )

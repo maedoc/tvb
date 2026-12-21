@@ -335,10 +335,19 @@ def _build_feature_options(
                 )
             roi_indices.append(int(idx_el))
 
+    t_start_raw = opt.get("t_start")
+    burn_in_ms_raw = opt.get("burn_in_ms")
+    if t_start_raw is not None and burn_in_ms_raw is not None:
+        if not math.isclose(float(t_start_raw), float(burn_in_ms_raw), rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(
+                f"Conflicting feature options: t_start={t_start_raw} vs burn_in_ms={burn_in_ms_raw}"
+            )
+    t_start_eff = t_start_raw if t_start_raw is not None else burn_in_ms_raw
+
     return _cpp_fit.FeatureOptions(
         fs=fs_val,
         dt=dt_val,
-        t_start=(float(opt["t_start"]) if opt.get("t_start") is not None else None),
+        t_start=(float(t_start_eff) if t_start_eff is not None else None),
         t_stop=(float(opt["t_stop"]) if opt.get("t_stop") is not None else None),
         lo=(float(opt["lo"]) if opt.get("lo") is not None else None),
         hi=(float(opt["hi"]) if opt.get("hi") is not None else None),
@@ -1244,18 +1253,26 @@ class CustomTarget(BaseTarget):
 
 
 def fcd_quantile_length(
-    n_steps: int,
-    dt: float,
-    period: float,
-    win_samples: int,
-    step_samples: int,
+    n_steps: int = 0,
+    dt: float = 1.0,
+    period: float = 1.0,
+    win_samples: int = 1,
+    step_samples: int = 1,
     *,
     burn_in_steps: int = 0,
     n_quantiles: int = 20,
+    n_samples: Optional[int] = None,
 ) -> int:
-    """Return expected flattened FCD quantile vector length for given window settings."""
-    total_ms = max(0, int(n_steps) - int(burn_in_steps)) * float(dt)
-    n_emit = int(round(total_ms / float(period)))
+    """Return expected flattened FCD quantile vector length for given window settings.
+
+    Pass ``n_samples`` directly when you already know the post-burn emitted sample count
+    (e.g. ``n_tr_post``) instead of ``(n_steps, dt, period)``.
+    """
+    if n_samples is not None:
+        n_emit = max(0, int(n_samples))
+    else:
+        total_ms = max(0, int(n_steps) - int(burn_in_steps)) * float(dt)
+        n_emit = int(round(total_ms / float(period)))
     n_win = max(0, (n_emit - int(win_samples)) // max(1, int(step_samples)) + 1)
     n_pairs = n_win * (n_win - 1) // 2
     return min(int(n_quantiles), n_pairs) if n_pairs > 0 else int(n_quantiles)
@@ -1370,11 +1387,12 @@ def FCMSETarget(
     """Convenience target minimizing MSE between simulated and empirical FC.
 
     Accepts either ``emp_fc`` (positional or keyword) or alias ``target_fc``.
+    ``burn_in`` is in milliseconds (mapped to ``t_start`` on C++ ``FeatureOptions``).
     """
     raw = emp_fc if emp_fc is not None else target_fc
     if raw is None:
         raise ValueError("FCMSETarget requires emp_fc (or alias target_fc).")
-    opts = {"burn_in_ms": float(burn_in)} if burn_in else {}
+    opts = {"t_start": float(burn_in)} if burn_in else {}
     return FeatureTarget(
         feature="fc",
         target_value=np.asarray(raw, dtype=np.float64),
@@ -1435,4 +1453,194 @@ def ECTarget(
         return loss, grad_sub
 
     _fn.__name__ = f"ec_lag{k}"
+    return CustomTarget(fn=_fn, monitor_idx=monitor_idx, weight=weight)
+
+
+def _extract_2d_slice(data: np.ndarray, voi: Optional[int], mode: int) -> np.ndarray:
+    arr = np.asarray(data, dtype=np.float64)
+    if arr.ndim == 4:
+        return arr[:, 0 if voi is None else int(voi), :, int(mode)]
+    if arr.ndim == 3:
+        return arr[:, 0 if voi is None else int(voi), :]
+    return arr
+
+
+def _scatter_2d_grad(
+    grad_2d: np.ndarray, orig_shape: Tuple[int, ...], voi: Optional[int], mode: int
+) -> np.ndarray:
+    if len(orig_shape) == 4:
+        g = np.zeros(orig_shape, dtype=np.float64)
+        g[:, 0 if voi is None else int(voi), :, int(mode)] = grad_2d
+        return g
+    if len(orig_shape) == 3:
+        g = np.zeros(orig_shape, dtype=np.float64)
+        g[:, 0 if voi is None else int(voi), :] = grad_2d
+        return g
+    return grad_2d
+
+
+def GMFATarget(
+    emp_gmfa: np.ndarray,
+    *,
+    monitor_idx: int = 0,
+    baseline_window: Optional[Tuple[int, int]] = None,
+    weight: float = 1.0,
+    voi: Optional[int] = 0,
+    mode: int = 0,
+    eps: float = 1e-12,
+) -> CustomTarget:
+    """Differentiable Global Mean Field Amplitude target with exact analytic VJP.
+
+    Computes ``GMFA(t) = sqrt(mean_s((x_bc(t, s) - mean_s(x_bc(t, s)))^2) + eps)``
+    with optional baseline subtraction over ``baseline_window=(b0, b1)`` samples.
+    """
+    emp = np.asarray(emp_gmfa, dtype=np.float64).ravel()
+    if emp.size == 0 or not np.all(np.isfinite(emp)):
+        raise ValueError("GMFATarget requires a non-empty finite target array.")
+    bw = (int(baseline_window[0]), int(baseline_window[1])) if baseline_window is not None else None
+    eps_f = max(float(eps), 1e-24)
+
+    def _fn(y: np.ndarray) -> Tuple[float, np.ndarray]:
+        arr = np.asarray(y, dtype=np.float64)
+        ts = _extract_2d_slice(arr, voi, mode)
+        if bw is not None:
+            b0, b1 = bw
+            ts_bc = ts - np.mean(ts[b0:b1], axis=0, keepdims=True)
+        else:
+            ts_bc = ts
+        n_t, n_s = ts_bc.shape
+        if emp.size != n_t:
+            raise ValueError(f"GMFATarget length mismatch: simulated T={n_t} vs target {emp.size}")
+        centered = ts_bc - np.mean(ts_bc, axis=1, keepdims=True)
+        gmfa = np.sqrt(np.mean(centered * centered, axis=1) + eps_f)
+        diff = gmfa - emp
+        loss = float(np.mean(diff * diff))
+        d_gmfa = (2.0 / float(n_t)) * diff
+        d_cent = (d_gmfa / (float(n_s) * gmfa))[:, None] * centered
+        d_bc = d_cent - np.mean(d_cent, axis=1, keepdims=True)
+        if bw is not None:
+            b0, b1 = bw
+            d_ts = d_bc.copy()
+            d_ts[b0:b1] -= np.sum(d_bc, axis=0) / float(max(1, b1 - b0))
+        else:
+            d_ts = d_bc
+        return loss, _scatter_2d_grad(d_ts, arr.shape, voi, mode)
+
+    _fn.__name__ = "gmfa"
+    return CustomTarget(fn=_fn, monitor_idx=monitor_idx, weight=weight)
+
+
+def _welch_psd_windows(n_t: int, nperseg: Optional[int], noverlap: Optional[int]) -> Tuple[int, List[int]]:
+    n_seg = n_t if nperseg is None else min(max(1, int(nperseg)), n_t)
+    if n_seg == n_t:
+        return n_seg, [0]
+    n_ov = (n_seg // 2) if noverlap is None else min(max(0, int(noverlap)), n_seg - 1)
+    step = max(1, n_seg - n_ov)
+    return n_seg, list(range(0, n_t - n_seg + 1, step))
+
+
+def _per_roi_pearson_loss_and_grad(x: np.ndarray, target: np.ndarray) -> Tuple[float, np.ndarray]:
+    n_roi = x.shape[1]
+    tgt = np.broadcast_to(target[:, None] if target.ndim == 1 else target, x.shape)
+    xc = x - np.mean(x, axis=0, keepdims=True)
+    yc = tgt - np.mean(tgt, axis=0, keepdims=True)
+    sx = np.maximum(np.sqrt(np.sum(xc * xc, axis=0)), 1e-12)
+    sy = np.maximum(np.sqrt(np.sum(yc * yc, axis=0)), 1e-12)
+    r = np.sum(xc * yc, axis=0) / (sx * sy)
+    loss = float(1.0 - np.mean(r))
+    dr_dx = (yc / (sx * sy)[None, :]) - (r / (sx * sx))[None, :] * xc
+    return loss, (-1.0 / float(n_roi)) * dr_dx
+
+
+def PSDPearsonTarget(
+    target_psd: np.ndarray,
+    *,
+    fs: float,
+    lo: Optional[float] = None,
+    hi: Optional[float] = None,
+    nperseg: Optional[int] = None,
+    noverlap: Optional[int] = None,
+    log_psd: bool = False,
+    log_eps: float = 1e-12,
+    monitor_idx: int = 0,
+    weight: float = 1.0,
+    voi: Optional[int] = 0,
+    mode: int = 0,
+    burn_in: int = 0,
+) -> CustomTarget:
+    """Per-ROI mean Welch-PSD Pearson correlation target: ``1 - mean_i r(PSD_i, target_i)``.
+
+    Avoids global-flatten amplitude dominance across ROIs (e.g. Cauchy PSD templates).
+    ``target_psd`` may be 1D ``(n_freq,)`` (shared template) or 2D ``(n_freq, n_roi)``.
+    """
+    tgt = np.asarray(target_psd, dtype=np.float64)
+    if tgt.ndim not in (1, 2) or tgt.size == 0 or not np.all(np.isfinite(tgt)):
+        raise ValueError("PSDPearsonTarget requires a finite 1D or 2D target_psd array.")
+    fs_f = float(fs)
+    if not (math.isfinite(fs_f) and fs_f > 0.0):
+        raise ValueError(f"PSDPearsonTarget requires positive finite fs, got {fs!r}")
+    b = max(0, int(burn_in))
+
+    def _fn(y: np.ndarray) -> Tuple[float, np.ndarray]:
+        arr = np.asarray(y, dtype=np.float64)
+        sub = arr[b:] if b > 0 else arr
+        ts = _extract_2d_slice(sub, voi, mode)
+        n_t, _ = ts.shape
+        n_seg, starts = _welch_psd_windows(n_t, nperseg, noverlap)
+        win = np.hanning(n_seg) if n_seg > 1 else np.ones(1, dtype=np.float64)
+        sc = 1.0 / max(fs_f * float(np.sum(win * win)), 1e-30)
+        n_win = len(starts)
+        is_even = (n_seg % 2) == 0
+        onesided = np.full(n_seg // 2 + 1, 2.0, dtype=np.float64)
+        onesided[0] = 1.0
+        if is_even and onesided.size > 1:
+            onesided[-1] = 1.0
+
+        ffts = []
+        psd = np.zeros((n_seg // 2 + 1, ts.shape[1]), dtype=np.float64)
+        for s0 in starts:
+            seg_c = ts[s0 : s0 + n_seg] - np.mean(ts[s0 : s0 + n_seg], axis=0, keepdims=True)
+            xf = np.fft.rfft(seg_c * win[:, None], axis=0)
+            ffts.append(xf)
+            psd += (xf.real * xf.real + xf.imag * xf.imag) * (sc * onesided[:, None])
+        psd *= 1.0 / float(n_win)
+
+        freqs = np.fft.rfftfreq(n_seg, d=1.0 / fs_f)
+        fmask = np.ones(freqs.size, dtype=bool)
+        if lo is not None:
+            fmask &= freqs >= float(lo)
+        if hi is not None:
+            fmask &= freqs <= float(hi)
+        if not np.any(fmask):
+            raise ValueError("PSDPearsonTarget frequency band [lo, hi] selected 0 bins.")
+
+        vals = np.log(np.maximum(psd, log_eps)) if log_psd else psd
+        sel = vals[fmask, :]
+        if tgt.shape[0] != sel.shape[0]:
+            raise ValueError(
+                f"PSDPearsonTarget frequency bin mismatch: simulated {sel.shape[0]} vs target {tgt.shape[0]}"
+            )
+        loss, d_sel = _per_roi_pearson_loss_and_grad(sel, tgt)
+        d_val = np.zeros_like(vals)
+        d_val[fmask, :] = d_sel
+        d_psd = (d_val / np.maximum(psd, log_eps)) * (psd > log_eps) if log_psd else d_val
+        w_bin = d_psd * ((sc / float(n_win)) * onesided[:, None])
+
+        d_ts = np.zeros_like(ts)
+        for s0, xf in zip(starts, ffts):
+            g_spec = w_bin * xf
+            g_spec[0, :] *= 2.0
+            if is_even and g_spec.shape[0] > 1:
+                g_spec[-1, :] *= 2.0
+            g_seg = np.fft.irfft(g_spec, n=n_seg, axis=0) * float(n_seg) * win[:, None]
+            d_ts[s0 : s0 + n_seg] += g_seg - np.mean(g_seg, axis=0, keepdims=True)
+
+        g_sub = _scatter_2d_grad(d_ts, sub.shape, voi, mode)
+        if b > 0:
+            g_full = np.zeros_like(arr)
+            g_full[b:] = g_sub
+            return loss, g_full
+        return loss, g_sub
+
+    _fn.__name__ = "psd_pearson"
     return CustomTarget(fn=_fn, monitor_idx=monitor_idx, weight=weight)

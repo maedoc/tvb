@@ -33,10 +33,13 @@ normalization and registration against ``_cpp.ir.register_custom_expr_model``.
 from __future__ import annotations
 
 import ast
+import difflib
 import math
+import operator
 import re
 import threading
-from typing import Dict, List, Optional, Tuple
+import warnings
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -186,6 +189,10 @@ class _ExprNormalizer(ast.NodeVisitor):
         active_helpers: Optional[set] = None,
         ast_depth: int = 0,
         helper_calls_box: Optional[list] = None,
+        model_name: str = "",
+        expr_key: str = "",
+        coupling_terms: Tuple[str, ...] = (),
+        cvar_indices: Tuple[int, ...] = (),
     ):
         self.known_names = set(known_names)
         self.helpers = helpers
@@ -199,9 +206,48 @@ class _ExprNormalizer(ast.NodeVisitor):
         self.helper_calls_box = (
             helper_calls_box if helper_calls_box is not None else [0]
         )
+        self.model_name = str(model_name)
+        self.expr_key = str(expr_key)
+        self.coupling_terms = tuple(coupling_terms)
+        self.cvar_indices = tuple(cvar_indices)
         self.used_cvar_slots: set = set()
         self.used_lc_slots: set = set()
         self.used_local_coupling = False
+
+    def _context_prefix(self) -> str:
+        if self.model_name and self.expr_key:
+            return f"{self.model_name}.{self.expr_key}: "
+        if self.model_name:
+            return f"{self.model_name}: "
+        if self.expr_key:
+            return f"{self.expr_key}: "
+        return ""
+
+    def _format_unknown_name_error(self, name: str) -> str:
+        prefix = self._context_prefix()
+        candidates = sorted(
+            self.known_names
+            | set(self.const_inline)
+            | set(self.name_subst)
+            | {"pi", "e", "t", "local_coupling"}
+        )
+        if self.cvar_indices:
+            candidates.extend(f"c_{i}" for i in range(len(self.cvar_indices)))
+        matches = difflib.get_close_matches(name, candidates, n=3, cutoff=0.55)
+        hint_parts = []
+        if matches:
+            hint_parts.append(f"Did you mean {', '.join(repr(m) for m in matches)}?")
+        if name == "coupling":
+            cpl_desc = ", ".join(repr(c) for c in self.coupling_terms) if self.coupling_terms else "'c_0'"
+            hint_parts.append(f"Use coupling[0] or {cpl_desc} (indexed slots 'c_0', 'c_1', ...).")
+        else:
+            cpl_hint = []
+            if self.coupling_terms:
+                cpl_hint.extend(repr(c) for c in self.coupling_terms)
+            n_slots = max(len(self.cvar_indices), len(self.coupling_terms), 1)
+            cpl_hint.extend(repr(f"c_{i}") for i in range(n_slots))
+            hint_parts.append(f"Available coupling: {', '.join(cpl_hint)}; time: 't'.")
+        return f"{prefix}unknown identifier {name!r} in dfun expression. {' '.join(hint_parts)}"
 
     def visit(self, node):
         self.ast_depth += 1
@@ -270,7 +316,7 @@ class _ExprNormalizer(ast.NodeVisitor):
             else:
                 self.used_lc_slots.add(idx)
             return n
-        raise ValueError(f"unknown identifier {n!r} in dfun expression")
+        raise ValueError(self._format_unknown_name_error(n))
 
     def visit_Attribute(self, node: ast.Attribute) -> str:
         base = node.value
@@ -279,19 +325,29 @@ class _ExprNormalizer(ast.NodeVisitor):
                 return repr(math.pi) if "pi" in self.shadowed_consts else "pi"
             if node.attr == "e":
                 return repr(math.e) if "e" in self.shadowed_consts else "e"
-        raise ValueError(f"unsupported attribute {ast.dump(node)} in dfun")
+        raise ValueError(f"{self._context_prefix()}unsupported attribute {ast.dump(node)} in dfun")
 
     def visit_Subscript(self, node: ast.Subscript) -> str:
         slc = node.slice
-        if (
-            isinstance(slc, ast.Constant)
-            and isinstance(slc.value, int)
-            and not isinstance(slc.value, bool)
-            and slc.value == 0
-        ):
-            return self.visit(node.value)
+        if isinstance(slc, ast.Constant) and isinstance(slc.value, int) and not isinstance(slc.value, bool):
+            idx = int(slc.value)
+            if isinstance(node.value, ast.Name) and node.value.id in ("coupling", "local_coupling"):
+                if idx < 0:
+                    raise ValueError(
+                        f"{self._context_prefix()}{node.value.id}[{idx}] requires a non-negative integer index"
+                    )
+                if node.value.id == "coupling" and node.value.id not in self.known_names:
+                    self.used_cvar_slots.add(idx)
+                    return f"c_{idx}"
+                if node.value.id == "local_coupling" and node.value.id not in self.known_names:
+                    self.used_local_coupling = True
+                    self.used_lc_slots.add(idx)
+                    return f"lc_{idx}"
+            if idx == 0:
+                return self.visit(node.value)
         raise ValueError(
-            f"unsupported subscript {ast.dump(node.slice)}; only [0] is supported"
+            f"{self._context_prefix()}unsupported subscript {ast.dump(node.slice)}; "
+            "use [0] for parameters or non-negative integer index for coupling[i]/local_coupling[i]"
         )
 
     def visit_UnaryOp(self, node: ast.UnaryOp) -> str:
@@ -389,6 +445,10 @@ class _ExprNormalizer(ast.NodeVisitor):
             active_helpers=self.active_helpers | {fname},
             ast_depth=self.ast_depth,
             helper_calls_box=self.helper_calls_box,
+            model_name=self.model_name,
+            expr_key=f"{self.expr_key}->{fname}" if self.expr_key else fname,
+            coupling_terms=self.coupling_terms,
+            cvar_indices=self.cvar_indices,
         )
         res = sub_norm.normalize(body_expr)
         self.used_cvar_slots |= sub_norm.used_cvar_slots
@@ -419,6 +479,14 @@ class _ExprNormalizer(ast.NodeVisitor):
         if fname in self.helpers:
             return self._inline_helper(fname, list(node.args))
         args = [self.visit(a) for a in node.args]
+        if fname == "time_mod":
+            if len(args) == 1:
+                return f"time_mod({args[0]}, 0.0)"
+            if len(args) == 2:
+                return f"time_mod({args[0]}, {args[1]})"
+            raise ValueError(
+                f"{self._context_prefix()}time_mod() expects 1 or 2 argument(s), got {len(args)}"
+            )
         if fname in _UNARY_FN_MAP:
             _require_arity(fname, args, 1)
             return f"{_UNARY_FN_MAP[fname]}({args[0]})"
@@ -504,6 +572,14 @@ def _extract_coupling_meta(model, n_svar: int) -> Tuple[List[str], List[int], Li
     for idx in stvar_indices:
         if idx < 0 or idx >= n_svar:
             raise ValueError(f"{name}: stvar index {idx} out of range [0, {n_svar})")
+    if cvars and cvar_indices and len(cvars) != len(cvar_indices):
+        warnings.warn(
+            f"{name}: coupling_terms length ({len(cvars)}: {cvars}) does not match "
+            f"cvar length ({len(cvar_indices)}: {cvar_indices}); extra/missing slots "
+            "may cause wiring mismatches.",
+            UserWarning,
+            stacklevel=2,
+        )
     return cvars, cvar_indices, stvar_indices
 
 
@@ -589,6 +665,10 @@ def _normalize_model_expressions(model, svar_names, parm_names, cvars):
     used_cvar_slots: set = set()
     used_lc_slots: set = set()
 
+    cvar_raw = getattr(model, "cvar", None)
+    cvar_idx_tuple = tuple(int(v) for v in np.asarray(cvar_raw).ravel()) if cvar_raw is not None else ()
+    cterms_tuple = tuple(cvars)
+
     for raw_iname, raw_iexpr in inter_raw:
         eff_iname = (
             f"_tvb_inter_{raw_iname}" if raw_iname in ("pi", "e") else raw_iname
@@ -596,6 +676,8 @@ def _normalize_model_expressions(model, svar_names, parm_names, cvars):
         norm = _ExprNormalizer(
             known, helpers, out_inters, counter_box,
             name_subst=name_subst, const_inline=const_inline, shadowed_consts=shadowed,
+            model_name=name, expr_key=f"dfun_intermediates[{raw_iname!r}]",
+            coupling_terms=cterms_tuple, cvar_indices=cvar_idx_tuple,
         )
         norm_iexpr = norm.normalize(raw_iexpr)
         used_cvar_slots |= norm.used_cvar_slots
@@ -611,6 +693,8 @@ def _normalize_model_expressions(model, svar_names, parm_names, cvars):
         norm = _ExprNormalizer(
             known, helpers, out_inters, counter_box,
             name_subst=name_subst, const_inline=const_inline, shadowed_consts=shadowed,
+            model_name=name, expr_key=f"state_variable_dfuns[{sv!r}]",
+            coupling_terms=cterms_tuple, cvar_indices=cvar_idx_tuple,
         )
         dfun_exprs.append(norm.normalize(svd_raw[sv]))
         used_cvar_slots |= norm.used_cvar_slots
@@ -750,47 +834,300 @@ def has_custom_expr_model(name: str) -> bool:
         return mi is not None and mi.id >= _cpp.ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID
 
 
+def _np_erfc(x):
+    try:
+        from scipy.special import erfc as _sp_erfc
+        return _sp_erfc(x)
+    except Exception:
+        return np.vectorize(math.erfc, otypes=[np.float64])(x)
+
+
+def _np_erf(x):
+    try:
+        from scipy.special import erf as _sp_erf
+        return _sp_erf(x)
+    except Exception:
+        return np.vectorize(math.erf, otypes=[np.float64])(x)
+
+
+def _np_time_mod(per, onset=0.0, *, t_val: float = 0.0):
+    per_arr = np.asarray(per, dtype=np.float64)
+    onset_arr = np.asarray(onset, dtype=np.float64)
+    safe_per = np.where(per_arr > 0.0, per_arr, 1.0)
+    mod_val = (float(t_val) - onset_arr) % safe_per
+    res = np.where(per_arr > 0.0, mod_val, 0.0)
+    return float(res) if res.ndim == 0 else res
+
+
+def _build_numpy_math_ns(t_val: float) -> Dict[str, object]:
+    return {
+        "exp": np.exp,
+        "log": np.log,
+        "log10": np.log10,
+        "log1p": np.log1p,
+        "expm1": np.expm1,
+        "sqrt": np.sqrt,
+        "cbrt": np.cbrt,
+        "sin": np.sin,
+        "cos": np.cos,
+        "tan": np.tan,
+        "tanh": np.tanh,
+        "sinh": np.sinh,
+        "cosh": np.cosh,
+        "atan": np.arctan,
+        "asin": np.arcsin,
+        "acos": np.arccos,
+        "abs": np.abs,
+        "floor": np.floor,
+        "ceil": np.ceil,
+        "sign": np.sign,
+        "erf": _np_erf,
+        "erfc": _np_erfc,
+        "isnan": np.isnan,
+        "isinf": np.isinf,
+        "isfinite": np.isfinite,
+        "logical_not": np.logical_not,
+        "min": np.minimum,
+        "max": np.maximum,
+        "pow": np.power,
+        "fmod": np.fmod,
+        "atan2": np.arctan2,
+        "copysign": np.copysign,
+        "hypot": np.hypot,
+        "logical_and": np.logical_and,
+        "logical_or": np.logical_or,
+        "where": np.where,
+        "clip": np.clip,
+        "time_mod": lambda per, onset=0.0: _np_time_mod(per, onset, t_val=t_val),
+    }
+
+
+_NUMPY_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: np.power,
+}
+
+_NUMPY_CMPOPS = {
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+}
+
+
+def _eval_normalized_node(node: ast.AST, ns: dict, fns: dict):
+    """Evaluate a canonicalized ExprVm AST node with vectorized NumPy semantics."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        return ns[node.id]
+    if isinstance(node, ast.UnaryOp):
+        val = _eval_normalized_node(node.operand, ns, fns)
+        if isinstance(node.op, ast.UAdd):
+            return val
+        if isinstance(node.op, ast.USub):
+            return -val
+        return np.logical_not(val)
+    if isinstance(node, ast.BinOp):
+        left = _eval_normalized_node(node.left, ns, fns)
+        right = _eval_normalized_node(node.right, ns, fns)
+        return _NUMPY_BINOPS[type(node.op)](left, right)
+    if isinstance(node, ast.BoolOp):
+        acc = _eval_normalized_node(node.values[0], ns, fns)
+        comb = np.logical_and if isinstance(node.op, ast.And) else np.logical_or
+        for v in node.values[1:]:
+            acc = comb(acc, _eval_normalized_node(v, ns, fns))
+        return acc
+    if isinstance(node, ast.Compare):
+        left = _eval_normalized_node(node.left, ns, fns)
+        acc = None
+        for op, comp in zip(node.ops, node.comparators):
+            right = _eval_normalized_node(comp, ns, fns)
+            cur = _NUMPY_CMPOPS[type(op)](left, right)
+            acc = cur if acc is None else np.logical_and(acc, cur)
+            left = right
+        return acc
+    if isinstance(node, ast.Call):
+        fname = node.func.id
+        args = [_eval_normalized_node(a, ns, fns) for a in node.args]
+        return fns[fname](*args)
+    raise ValueError(f"Unsupported normalized AST node: {type(node).__name__}")
+
+
+def _populate_eval_namespace(
+    model,
+    spec_consts: dict,
+    state_variables,
+    coupling,
+    local_coupling,
+    t_ms: float,
+    cvars: List[str],
+    used_cvar_slots: set,
+    used_lc_slots: set,
+    parm_names: List[str],
+) -> dict:
+    ns: dict = {"pi": math.pi, "e": math.e, "t": float(t_ms)}
+    for k, v in spec_consts.items():
+        ns[k] = float(v)
+    for pname in parm_names:
+        if hasattr(model, pname):
+            arr = np.asarray(getattr(model, pname))
+            ns[pname] = arr.item() if arr.size == 1 else arr
+    state_arr = np.asarray(state_variables, dtype=np.float64)
+    for idx, sv in enumerate(getattr(model, "state_variables", ())):
+        ns[str(sv)] = state_arr[idx]
+    zero_template = np.zeros_like(state_arr[0], dtype=np.float64)
+    _populate_coupling_ns(ns, coupling, cvars, used_cvar_slots, zero_template)
+    _populate_local_coupling_ns(ns, local_coupling, used_lc_slots, zero_template)
+    return ns
+
+
+def _populate_coupling_ns(ns: dict, coupling, cvars: List[str], used_slots: set, zero_template: np.ndarray) -> None:
+    if coupling is None or (np.ndim(coupling) == 0 and float(coupling) == 0.0):
+        n_slots = max(len(cvars), (max(used_slots) + 1) if used_slots else 0, 1)
+        for idx in range(n_slots):
+            ns[f"c_{idx}"] = zero_template
+            if idx < len(cvars):
+                ns[cvars[idx]] = zero_template
+        return
+    c_arr = np.asarray(coupling, dtype=np.float64)
+    if c_arr.ndim == 0:
+        c_arr = c_arr.reshape(1)
+    for idx in range(c_arr.shape[0]):
+        ns[f"c_{idx}"] = c_arr[idx]
+        if idx < len(cvars):
+            ns[cvars[idx]] = c_arr[idx]
+    for idx in used_slots:
+        ns.setdefault(f"c_{idx}", zero_template)
+
+
+def _populate_local_coupling_ns(ns: dict, local_coupling, used_lc_slots: set, zero_template: np.ndarray) -> None:
+    if local_coupling is None:
+        ns["lc_0"] = zero_template
+        for idx in used_lc_slots:
+            ns.setdefault(f"lc_{idx}", zero_template)
+        return
+    lc_arr = np.asarray(local_coupling, dtype=np.float64)
+    if lc_arr.ndim == 0:
+        ns["lc_0"] = lc_arr.item()
+        for idx in used_lc_slots:
+            ns.setdefault(f"lc_{idx}", lc_arr.item())
+        return
+    if lc_arr.ndim >= 2 and lc_arr.shape[0] >= 1:
+        for idx in range(lc_arr.shape[0]):
+            ns[f"lc_{idx}"] = lc_arr[idx]
+    else:
+        ns["lc_0"] = lc_arr
+    for idx in used_lc_slots:
+        ns.setdefault(f"lc_{idx}", zero_template)
+
+
+def compile_python_dfun(model) -> Callable:
+    """Synthesize a vectorized NumPy ``dfun`` callable from ``state_variable_dfuns``."""
+    svar_names = [str(s) for s in model.state_variables]
+    parm_names = _extract_and_validate_parm_names(model)
+    cvars = [str(c) for c in (getattr(model, "coupling_terms", None) or ())]
+    spec_consts, out_inters, dfun_exprs, used_cvar, used_lc = _normalize_model_expressions(
+        model, svar_names, parm_names, cvars
+    )
+    inter_asts = [(name, ast.parse(expr, mode="eval").body) for name, expr in out_inters]
+    dfun_asts = [ast.parse(expr, mode="eval").body for expr in dfun_exprs]
+
+    def _synthesized_dfun(state_variables, coupling=None, local_coupling=0.0, t_ms=0.0):
+        t_val = float(t_ms)
+        fns = _build_numpy_math_ns(t_val)
+        ns = _populate_eval_namespace(
+            model, spec_consts, state_variables, coupling, local_coupling, t_val,
+            cvars, used_cvar, used_lc, parm_names,
+        )
+        for iname, iast in inter_asts:
+            ns[iname] = _eval_normalized_node(iast, ns, fns)
+        state_arr = np.asarray(state_variables, dtype=np.float64)
+        out = np.empty_like(state_arr, dtype=np.float64)
+        for idx, dast in enumerate(dfun_asts):
+            out[idx] = _eval_normalized_node(dast, ns, fns)
+        return out
+
+    return _synthesized_dfun
+
+
 def compute_model_observables(
     model,
     state: np.ndarray,
     coupling: Optional[np.ndarray] = None,
     *,
+    local_coupling=0.0,
     t_ms: float = 0.0,
 ) -> Dict[str, np.ndarray]:
-    """Evaluate declarative ``model.observables`` reusing ``dfun_intermediates``."""
+    """Evaluate declarative ``model.observables`` reusing ``_ExprNormalizer`` and ``dfun_intermediates``."""
     obs_spec = getattr(model, "observables", None)
     if not obs_spec:
         return {}
+    model_name = type(model).__name__
+    svar_names = [str(s) for s in getattr(model, "state_variables", ())]
+    parm_names = [str(p) for p in (getattr(model, "parameter_names", None) or ())]
+    cvars = [str(c) for c in (getattr(model, "coupling_terms", None) or ())]
+    cvar_raw = getattr(model, "cvar", None)
+    cvar_idx_tuple = tuple(int(v) for v in np.asarray(cvar_raw).ravel()) if cvar_raw is not None else ()
+    inter_raw = [(str(k), str(v)) for k, v in (getattr(model, "dfun_intermediates", None) or ())]
+    inter_names = {k for k, _ in inter_raw}
+    var_shadow = set(svar_names) | set(parm_names) | set(cvars)
+    constants_raw = dict(getattr(model, "dfun_constants", None) or {})
+    spec_consts, const_inline = _partition_constants(constants_raw, model_name, var_shadow, inter_names)
+    helpers = _parse_helpers(model)
+
+    known = set(svar_names) | set(parm_names) | set(cvars) | set(spec_consts)
+    shadowed = set(var_shadow) | set(constants_raw)
+    name_subst: Dict[str, str] = {}
+    out_inters: List[Tuple[str, str]] = []
+    counter_box = [0]
+    used_cvar_slots: set = set()
+    used_lc_slots: set = set()
+    for raw_iname, raw_iexpr in inter_raw:
+        eff_iname = f"_tvb_inter_{raw_iname}" if raw_iname in ("pi", "e") else raw_iname
+        norm = _ExprNormalizer(
+            known, helpers, out_inters, counter_box,
+            name_subst=name_subst, const_inline=const_inline, shadowed_consts=shadowed,
+            model_name=model_name, expr_key=f"dfun_intermediates[{raw_iname!r}]",
+            coupling_terms=tuple(cvars), cvar_indices=cvar_idx_tuple,
+        )
+        norm_iexpr = norm.normalize(raw_iexpr)
+        used_cvar_slots |= norm.used_cvar_slots
+        used_lc_slots |= norm.used_lc_slots
+        out_inters.append((eff_iname, norm_iexpr))
+        known.add(eff_iname)
+        shadowed.add(raw_iname)
+        if eff_iname != raw_iname:
+            name_subst[raw_iname] = eff_iname
+
+    obs_exprs: List[Tuple[str, str]] = []
+    for raw_ok, raw_oexpr in dict(obs_spec).items():
+        norm = _ExprNormalizer(
+            known, helpers, out_inters, counter_box,
+            name_subst=name_subst, const_inline=const_inline, shadowed_consts=shadowed,
+            model_name=model_name, expr_key=f"observables[{raw_ok!r}]",
+            coupling_terms=tuple(cvars), cvar_indices=cvar_idx_tuple,
+        )
+        obs_exprs.append((str(raw_ok), norm.normalize(str(raw_oexpr))))
+        used_cvar_slots |= norm.used_cvar_slots
+        used_lc_slots |= norm.used_lc_slots
+
     t_val = float(t_ms)
-    ns: dict = {
-        "np": np, "numpy": np, "math": math, "pi": math.pi, "e": math.e,
-        "exp": np.exp, "log": np.log, "log1p": np.log1p, "expm1": np.expm1,
-        "sqrt": np.sqrt, "sin": np.sin, "cos": np.cos, "tanh": np.tanh,
-        "abs": np.abs, "where": np.where, "clip": np.clip,
-        "t": t_val,
-        "time_mod": lambda per, onset=0.0: float((t_val - float(onset)) % float(per)) if float(per) > 0 else 0.0,
-    }
-    for name, val in (getattr(model, "dfun_constants", None) or {}).items():
-        ns[str(name)] = float(val)
-    for pname in getattr(model, "parameter_names", ()):
-        if hasattr(model, pname):
-            arr = np.asarray(getattr(model, pname))
-            ns[pname] = arr.item() if arr.size == 1 else arr
-    state_arr = np.asarray(state)
-    for idx, sv in enumerate(getattr(model, "state_variables", ())):
-        ns[sv] = state_arr[idx]
-    if coupling is not None:
-        c_arr = np.asarray(coupling)
-        cterms = list(getattr(model, "coupling_terms", None) or ())
-        for idx in range(c_arr.shape[0]):
-            ns[f"c_{idx}"] = c_arr[idx]
-            if idx < len(cterms):
-                ns[cterms[idx]] = c_arr[idx]
-    for k, expr in (getattr(model, "dfun_intermediates", None) or ()):
-        ns[str(k)] = eval(str(expr), {"__builtins__": {}}, ns)  # noqa: S307
+    fns = _build_numpy_math_ns(t_val)
+    ns = _populate_eval_namespace(
+        model, spec_consts, state, coupling, local_coupling, t_val,
+        cvars, used_cvar_slots, used_lc_slots, parm_names,
+    )
+    for iname, iexpr in out_inters:
+        ns[iname] = _eval_normalized_node(ast.parse(iexpr, mode="eval").body, ns, fns)
     return {
-        str(k): np.asarray(eval(str(expr), {"__builtins__": {}}, ns))  # noqa: S307
-        for k, expr in dict(obs_spec).items()
+        oname: np.asarray(_eval_normalized_node(ast.parse(oexpr, mode="eval").body, ns, fns))
+        for oname, oexpr in obs_exprs
     }
 
 
@@ -798,5 +1135,6 @@ __all__ = [
     "ensure_custom_expr_model",
     "clear_custom_expr_cache",
     "has_custom_expr_model",
+    "compile_python_dfun",
     "compute_model_observables",
 ]

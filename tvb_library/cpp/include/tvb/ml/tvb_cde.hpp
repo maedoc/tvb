@@ -1150,9 +1150,16 @@ struct MadeBlock {
     std::vector<std::vector<T>> W_hidden_masked;
     std::vector<T> W_out_masked;
     std::vector<std::vector<T>> hs;  // [L][N * H_l]
+    // Reusable backward scratch buffers (eliminates per-minibatch heap allocs).
+    mutable std::vector<T *> dW_hidden_buf;
+    mutable std::vector<T *> db_h_buf;
+    mutable std::vector<T> bar_h_buf;
+    mutable std::vector<T> bar_pre_buf;
+    const MadeBlock<T> *masked_owner = nullptr;
   };
 
-  void forward(int64_t N, const T *p, const T *ctx, T *out, Cache &cache) const {
+  void forward(int64_t N, const T *p, const T *ctx, T *out, Cache &cache,
+               bool reuse_masked_weights = false) const {
     const size_t L = hidden_dims.size();
     const int Ni = checked_int_from_size(N, "cde");
     const int H0 = hidden_dims[0];
@@ -1162,21 +1169,29 @@ struct MadeBlock {
     cache.p = p;
     cache.ctx = ctx;
 
-    cache.W_in_masked.resize(W_in.size());
-    for (size_t i = 0; i < W_in.size(); ++i) {
-      cache.W_in_masked[i] = masks[0][i] ? W_in[i] : T(0);
-    }
-    cache.W_hidden_masked.resize(L - 1u);
-    for (size_t l = 1; l < L; ++l) {
-      cache.W_hidden_masked[l - 1u].resize(W_hidden[l - 1u].size());
-      for (size_t i = 0; i < W_hidden[l - 1u].size(); ++i) {
-        cache.W_hidden_masked[l - 1u][i] =
-            masks[l][i] ? W_hidden[l - 1u][i] : T(0);
+    const bool need_remask =
+        !reuse_masked_weights || cache.masked_owner != this ||
+        cache.W_in_masked.size() != W_in.size() ||
+        cache.W_out_masked.size() != W_out.size() ||
+        cache.W_hidden_masked.size() != L - 1u;
+    if (need_remask) {
+      cache.W_in_masked.resize(W_in.size());
+      for (size_t i = 0; i < W_in.size(); ++i) {
+        cache.W_in_masked[i] = masks[0][i] ? W_in[i] : T(0);
       }
-    }
-    cache.W_out_masked.resize(W_out.size());
-    for (size_t i = 0; i < W_out.size(); ++i) {
-      cache.W_out_masked[i] = masks[L][i] ? W_out[i] : T(0);
+      cache.W_hidden_masked.resize(L - 1u);
+      for (size_t l = 1; l < L; ++l) {
+        cache.W_hidden_masked[l - 1u].resize(W_hidden[l - 1u].size());
+        for (size_t i = 0; i < W_hidden[l - 1u].size(); ++i) {
+          cache.W_hidden_masked[l - 1u][i] =
+              masks[l][i] ? W_hidden[l - 1u][i] : T(0);
+        }
+      }
+      cache.W_out_masked.resize(W_out.size());
+      for (size_t i = 0; i < W_out.size(); ++i) {
+        cache.W_out_masked[i] = masks[L][i] ? W_out[i] : T(0);
+      }
+      cache.masked_owner = this;
     }
 
     cache.hs.resize(L);
@@ -1222,8 +1237,10 @@ struct MadeBlock {
     // Locate gradient slices in exact collect_params order.
     T *dW_in = nullptr;
     T *dW_ctx_h0 = nullptr;
-    std::vector<T *> dW_hidden(L - 1u, nullptr);
-    std::vector<T *> db_h(L, nullptr);
+    auto &dW_hidden = cache.dW_hidden_buf;
+    auto &db_h = cache.db_h_buf;
+    dW_hidden.assign(L - 1u, nullptr);
+    db_h.assign(L, nullptr);
     T *dW_out = nullptr;
     T *dW_ctx_out = nullptr;
     T *db_out = nullptr;
@@ -1251,11 +1268,12 @@ struct MadeBlock {
       linalg::gemm_nn<T>(Ni, C_eff, out_dim, bar_out, W_ctx_out.data(), bar_ctx);
     }
 
-    std::vector<T> bar_h(static_cast<size_t>(cache.N) * H_last);
+    auto &bar_h = cache.bar_h_buf;
+    bar_h.resize(static_cast<size_t>(cache.N) * H_last);
     linalg::gemm_nn<T>(Ni, H_last, out_dim, bar_out, cache.W_out_masked.data(),
                        bar_h.data());
 
-    std::vector<T> bar_pre;
+    auto &bar_pre = cache.bar_pre_buf;
     for (size_t l = L - 1u; l >= 1u; --l) {
       const int H_cur = hidden_dims[l];
       const int H_prev = hidden_dims[l - 1u];
@@ -2532,7 +2550,7 @@ class MafEstimator {
       std::fill(u.begin(), u.end(), T(0));
       for (int d = 0; d < D; ++d) {
         blk.forward(total, u.data(), c_eff > 0 ? ctx_rep.data() : nullptr,
-                    made_out.data(), blk_cache);
+                    made_out.data(), blk_cache, /*reuse_masked_weights=*/d > 0);
         for (int64_t row = 0; row < total; ++row) {
           const T mu = made_out[static_cast<size_t>(row) * 2 * D + 2 * d];
           const T pre = made_out[static_cast<size_t>(row) * 2 * D + 2 * d + 1];
@@ -3432,7 +3450,7 @@ class NsfEstimator {
       std::fill(u.begin(), u.end(), T(0));
       for (int d = 0; d < D; ++d) {
         blk.forward(total, u.data(), c_eff > 0 ? ctx_rep.data() : nullptr,
-                    made_out.data(), blk_cache);
+                    made_out.data(), blk_cache, /*reuse_masked_weights=*/d > 0);
         for (int64_t row = 0; row < total; ++row) {
           const T *raw =
               made_out.data() + (static_cast<size_t>(row) * D + d) * p_out;

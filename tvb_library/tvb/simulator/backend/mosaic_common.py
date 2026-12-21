@@ -87,6 +87,11 @@ class SweepResult:
     meg: Optional[dict] = None
     seeg: Optional[dict] = None
     projection_traces: Optional[dict] = None
+    time_unit: str = "ms"
+    warmup_seconds: float = 0.0
+    merge_unavailable_reason: Optional[str] = None
+    bound_violations: Optional[dict] = None
+    stop_triggered: Optional[np.ndarray] = None
 
     def grid_view(self, data, *, svar: Optional[int] = None, subnet: Optional[str] = None):
         """Reshape a flat sweep array or feature name to ``(*grid_shape, ...)``."""
@@ -110,22 +115,109 @@ class SweepResult:
         return float(self.elapsed)
 
     @property
+    def times_s(self) -> np.ndarray:
+        """Time axis converted from milliseconds to seconds."""
+        if self.times is None:
+            return np.zeros(0, dtype=np.float64)
+        return np.asarray(self.times, dtype=np.float64) * 1e-3
+
+    @property
+    def axis_names(self) -> tuple:
+        """Ordered axis names of ``grid_axes`` (empty tuple if non-grid)."""
+        if not self.grid_axes:
+            return ()
+        return tuple(self.grid_axes.keys())
+
+    @property
     def any_non_finite(self) -> bool:
         """Scalar summary of ``had_non_finite`` (safe for boolean checks)."""
         if self.had_non_finite is None:
             return False
         return bool(np.any(self.had_non_finite))
 
+    @property
+    def any_saturated(self) -> bool:
+        """True if any sweep row violated ``check_bounds`` or ``stop_conditions``."""
+        if isinstance(self.bound_violations, dict) and self.bound_violations.get("mask") is not None:
+            if bool(np.any(self.bound_violations["mask"])):
+                return True
+        if self.stop_triggered is not None and bool(np.any(self.stop_triggered)):
+            return True
+        return False
+
+    def check_bounds(self, bounds, *, subnet=None, svar=None) -> dict:
+        """Check retained traces against ``(lo, hi)`` bounds (catches e.g. PFP saturation)."""
+        arr = self._resolve_trace_array_for_bounds(subnet)
+        if isinstance(bounds, dict):
+            lo_map, hi_map = {}, {}
+            row_mask = np.zeros(arr.shape[0], dtype=bool)
+            for k, pair in bounds.items():
+                lo, hi = float(pair[0]), float(pair[1])
+                idx = int(k)
+                slc = arr[:, :, idx, :]
+                lo_map[idx] = float(np.nanmin(slc))
+                hi_map[idx] = float(np.nanmax(slc))
+                row_mask |= np.any((slc < lo) | (slc > hi) | ~np.isfinite(slc), axis=(1, 2))
+            report = {
+                "mask": row_mask,
+                "min": lo_map,
+                "max": hi_map,
+                "bounds": dict(bounds),
+                "n_saturated": int(np.sum(row_mask)),
+            }
+        else:
+            lo, hi = float(bounds[0]), float(bounds[1])
+            slc = arr if svar is None else arr[:, :, int(svar), :]
+            reduce_axes = tuple(range(1, slc.ndim))
+            row_mask = np.any((slc < lo) | (slc > hi) | ~np.isfinite(slc), axis=reduce_axes)
+            report = {
+                "mask": row_mask,
+                "min": np.nanmin(slc, axis=reduce_axes),
+                "max": np.nanmax(slc, axis=reduce_axes),
+                "lo": lo,
+                "hi": hi,
+                "n_saturated": int(np.sum(row_mask)),
+            }
+        self.bound_violations = report
+        return report
+
+    def _resolve_trace_array_for_bounds(self, subnet=None) -> np.ndarray:
+        if subnet is not None:
+            return np.asarray(self.tavg[subnet])[..., 0]
+        if self.merged_tavg is not None:
+            return np.asarray(self.merged_tavg)[..., 0]
+        if len(self.tavg) == 1:
+            return np.asarray(next(iter(self.tavg.values())))[..., 0]
+        raise ValueError(
+            f"No merged_tavg available to check bounds ({self.merge_unavailable_reason or 'unmerged'}). "
+            f"Pass subnet= from {sorted(self.tavg.keys())}."
+        )
+
     # --- notebook sugar --------------------------------------------------
-    def squeezed(self, subnet=None):
+    def squeezed(self, subnet=None, *, mode=None):
         """(sweep, time, svar, node) view for one subnet (or the merged).
 
         The trailing ``[..., 1]`` lane axis is dropped; ``subnet`` selects a
         named subnet, defaulting to the merged table for multi-subnet nets.
+        Raises ``ValueError`` if ``merged_tavg`` is unavailable or if
+        ``n_modes > 1`` without an explicit ``mode=`` index.
         """
         if subnet is None:
-            return np.asarray(self.merged_tavg)[..., 0]
-        return np.asarray(self.tavg[subnet])[..., 0]
+            if self.merged_tavg is None:
+                reason = self.merge_unavailable_reason or "merged_tavg is None"
+                raise ValueError(
+                    f"No merged_tavg available ({reason}). "
+                    f"Pass subnet= from {sorted(self.tavg.keys())}."
+                )
+            arr = np.asarray(self.merged_tavg)
+        else:
+            arr = np.asarray(self.tavg[subnet])
+        if arr.ndim == 5 and arr.shape[-1] > 1 and mode is None:
+            raise ValueError(
+                f"Trace has {arr.shape[-1]} modes; pass mode=<idx> to squeezed() "
+                "or index result.merged_tavg / result.tavg[subnet] directly."
+            )
+        return arr[..., 0 if mode is None else int(mode)]
 
     def ts(self, svar=0, subnet=None):
         """(sweep, node, time) time series for one state variable.

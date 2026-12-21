@@ -1121,7 +1121,7 @@ def test_default_zip_and_grid_single_parameter():
         nb.sweep(ns, 4, workers=1, coupling_scale=[0.5], **params)
 
 
-@pytest.mark.parametrize("values", [[], [[1, 2]], 1])
+@pytest.mark.parametrize("values", [[], [[[1, 2]]], 1])
 def test_grid_rejects_non_vector_or_empty(values):
     with pytest.raises(ValueError, match="nonempty 1-D"):
         nb.sweep(None, grid=True, **{"A.eta": values})

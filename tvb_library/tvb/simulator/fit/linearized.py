@@ -49,7 +49,7 @@ def _resolve_model_and_params(
             )
         p_arr = np.ascontiguousarray(params, dtype=np.float64).copy()
     else:
-        info = _lookup_model_info(model_or_name, allow_custom=False)
+        info = _lookup_model_info(model_or_name, allow_custom=True)
         model_name = str(info.name)
         if params is None:
             p_arr = np.ascontiguousarray(
@@ -641,7 +641,7 @@ def network_jacobian(
         else:
             from ..backend.cpp.ir_adapters import _lookup_model_info
 
-            info_pre = _lookup_model_info(model_name, allow_custom=False)
+            info_pre = _lookup_model_info(model_name, allow_custom=True)
             p_cand = np.asarray(params)
             if (
                 p_cand.ndim == 2

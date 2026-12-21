@@ -249,6 +249,7 @@ class BaseProjection(t.HasTraits):
     source_cvar = t.NArray(dtype=np.int_, required=False, default=None)
     target_cvar = t.NArray(dtype=np.int_, required=False, default=None)
     scale: float = t.Float(default=1.0)
+    name = t.Attr(field_type=str, required=False, default=None)
     target_scales = t.NArray(
         required=False,
         label="Per-target-cvar scaling",
@@ -509,8 +510,8 @@ class BaseProjection(t.HasTraits):
         )
         if not same_sparsity:
             w_coo = w_harm.tocoo()
-            lengths_full = l_harm.toarray()
-            new_data = lengths_full[w_coo.row, w_coo.col].astype(l_base.dtype)
+            l_csr = l_harm.tocsr()
+            new_data = np.asarray(l_csr[w_coo.row, w_coo.col], dtype=l_base.dtype).ravel()
             l_harm = sp.csr_matrix(
                 (new_data, (w_coo.row, w_coo.col)),
                 shape=w_harm.shape,
@@ -535,6 +536,52 @@ class BaseProjection(t.HasTraits):
         self._horizon = max(1, int(self.max_delay) + 1)
         self._csr_initialized = True
         self._snapshot_finalized()
+
+    def connected_pairs(self, target_mask=None, source_mask=None):
+        """Return ``(src_pos, tgt_pos)`` arrays of nonzero edge indices matching optional masks."""
+        if self.weights is None:
+            return np.zeros(0, dtype=np.intp), np.zeros(0, dtype=np.intp)
+        coo = self.weights.tocoo()
+        mask = coo.data != 0
+        if target_mask is not None:
+            t_mask = np.asarray(target_mask, dtype=bool).ravel()
+            mask &= t_mask[coo.row]
+        if source_mask is not None:
+            s_mask = np.asarray(source_mask, dtype=bool).ravel()
+            mask &= s_mask[coo.col]
+        return coo.col[mask].astype(np.intp), coo.row[mask].astype(np.intp)
+
+    def assert_laterality(self, mode: str = "contralateral", *, source=None, target=None) -> None:
+        """Assert that all nonzero edges obey ``'contralateral'`` or ``'ipsilateral'`` wiring."""
+        if mode not in ("contralateral", "ipsilateral"):
+            raise ValueError(f"mode must be 'contralateral' or 'ipsilateral', got {mode!r}")
+        src = source if source is not None else getattr(self, "source", None)
+        tgt = target if target is not None else getattr(self, "target", None)
+        if tgt is None:
+            tgt = src
+        src_hemi = getattr(src, "hemispheres", None) if src is not None else None
+        tgt_hemi = getattr(tgt, "hemispheres", None) if tgt is not None else None
+        if src_hemi is None or tgt_hemi is None:
+            raise ValueError(
+                "assert_laterality() requires hemispheres metadata on source and target Subnetworks."
+            )
+        src_h = np.asarray(src_hemi).ravel()
+        tgt_h = np.asarray(tgt_hemi).ravel()
+        src_pos, tgt_pos = self.connected_pairs()
+        if src_pos.size == 0:
+            return
+        if mode == "contralateral":
+            bad = src_h[src_pos] == tgt_h[tgt_pos]
+        else:
+            bad = src_h[src_pos] != tgt_h[tgt_pos]
+        if np.any(bad):
+            n_bad = int(np.sum(bad))
+            first = int(np.flatnonzero(bad)[0])
+            raise ValueError(
+                f"Projection {getattr(self, 'name', type(self).__name__)!r} violates "
+                f"{mode!r} laterality on {n_bad} edge(s) (first: src[{src_pos[first]}]="
+                f"hemi {src_h[src_pos[first]]} -> tgt[{tgt_pos[first]}]=hemi {tgt_h[tgt_pos[first]]})."
+            )
 
     def configure(self):
         """Finalize weights, delays, and horizon, recomputing on post-init edits.

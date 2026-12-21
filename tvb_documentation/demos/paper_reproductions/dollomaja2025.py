@@ -84,14 +84,13 @@ def build_patient_hypotheses(data: dict) -> dict:
 
 
 def build_seeg_leadfield(centres: np.ndarray, ez: np.ndarray, pz: np.ndarray, hz_pick: np.ndarray) -> tuple:
-    """Create 12 true bipolar SEEG channels via ``gain(pos_{2k}) - gain(pos_{2k+1})``."""
+    """Create 12 radial bipolar SEEG channels via ``monitors.iEEG.from_bipolar_contacts``."""
     picks = np.concatenate([ez[:3], pz[:4], hz_pick[:5]])
     n_pairs = len(picks)
-    rng = np.random.default_rng(2025)
-    # Place adjacent contact pairs separated by ~5 mm around each picked region centroid
+    # Orient bipolar pairs radially outward from brain centroid to avoid random dipole cancellation
     base = centres[picks]
-    delta = rng.normal(0.0, 1.0, size=(n_pairs, 3))
-    delta = 2.5 * delta / (np.linalg.norm(delta, axis=1, keepdims=True) + 1e-12)
+    radial = base - centres.mean(axis=0, keepdims=True)
+    delta = 2.5 * radial / (np.linalg.norm(radial, axis=1, keepdims=True) + 1e-12)
     pos_a = base + delta
     pos_b = base - delta
     positions = np.empty((2 * n_pairs, 3), dtype=np.float64)
@@ -102,8 +101,6 @@ def build_seeg_leadfield(centres: np.ndarray, ez: np.ndarray, pz: np.ndarray, hz
     dist2 = np.sum(diff ** 2, axis=-1) + 25.0
     mono_gain = 1.0 / dist2
     mono_gain /= mono_gain.sum(axis=1, keepdims=True)
-    # True adjacent bipolar referencing: V_bipolar[k] = V(pos_{2k}) - V(pos_{2k+1})
-    gain = mono_gain[0::2] - mono_gain[1::2]
 
     ch_names = (
         [f"EZ{2*i+1}-{2*i+2}" for i in range(3)]
@@ -111,13 +108,17 @@ def build_seeg_leadfield(centres: np.ndarray, ez: np.ndarray, pz: np.ndarray, hz
         + [f"HZ{2*i+1}-{2*i+2}" for i in range(5)]
     )
     ch_groups = np.array(["EZ"] * 3 + ["PZ"] * 4 + ["HZ"] * 5)
+    ieeg_mon = monitors.iEEG.from_bipolar_contacts(
+        mono_gain, contacts=positions, period=10.0, labels=ch_names
+    )
+    gain = mono_gain[0::2] - mono_gain[1::2]
     seeg_sensors = sensors.SensorsInternal(locations=positions)
     seeg_sensors.labels = np.array(
         [f"EZ{i+1}" for i in range(6)]
         + [f"PZ{i+1}" for i in range(8)]
         + [f"HZ{i+1}" for i in range(10)]
     )
-    return gain, ch_names, ch_groups, seeg_sensors, picks
+    return gain, ch_names, ch_groups, seeg_sensors, picks, ieeg_mon
 
 
 def simulate_6d_spontaneous_seizure(data: dict, patient: dict, sim_len_ms: float = 12000.0) -> dict:
@@ -127,7 +128,7 @@ def simulate_6d_spontaneous_seizure(data: dict, patient: dict, sim_len_ms: float
     all_idx = np.arange(n_reg)
     hz = np.setdiff1d(all_idx, np.union1d(ez, pz))
     hz_pick = hz[:: max(1, len(hz) // 5)][:5]
-    gain, ch_names, ch_groups, seeg_sensors, picks = build_seeg_leadfield(data["centres"], ez, pz, hz_pick)
+    gain, ch_names, ch_groups, seeg_sensors, picks, _ = build_seeg_leadfield(data["centres"], ez, pz, hz_pick)
 
     x0 = np.full(n_reg, -2.35, dtype=np.float64)
     x0[pz] = -1.98
@@ -279,7 +280,7 @@ def run_vulkan_ez_pz_sweep(data: dict, patient: dict) -> dict:
     net, hz = _build_epileptor2d_mosaic(data, ez, pz, x0_ez=-1.5, x0_pz=-1.9, k_couple=1.8)
     x0_ez_grid = np.linspace(-2.10, -1.20, 16)
     x0_pz_grid = np.linspace(-2.45, -1.75, 16)
-    nstep = 4000  # 2000 ms at dt=0.5 ms
+    nstep = 12000  # 6000 ms (3 slow time constants 1/r = 2000 ms) at dt=0.5 ms
     ic = [
         np.full((1, 2, len(ez), 1), -1.6),
         np.full((1, 2, len(pz), 1), -1.8),
@@ -353,15 +354,29 @@ def run_vulkan_ez_pz_sweep(data: dict, patient: dict) -> dict:
     }
 
 
-def _seeg_envelope_energy(sig: np.ndarray, fs_hz: float) -> np.ndarray:
-    """High-pass / envelope energy per region for EZ classification."""
+def _seeg_hilbert_envelope(sig: np.ndarray, fs_hz: float) -> np.ndarray:
+    """Bandpass (2–40 Hz) Hilbert envelope time series for SEEG onset/offset detection."""
     nyq = 0.5 * fs_hz
     lo = min(2.0 / nyq, 0.25)
     hi = min(40.0 / nyq, 0.90)
     b, a = butter(3, [lo, hi], btype="band")
     filt = filtfilt(b, a, sig - sig.mean(axis=0, keepdims=True), axis=0)
-    env = np.abs(hilbert(filt, axis=0))
-    return np.percentile(env, 95, axis=0)
+    return np.abs(hilbert(filt, axis=0))
+
+
+def _detect_seeg_onset_offset(t: np.ndarray, seeg: np.ndarray, ez_ch: np.ndarray) -> tuple:
+    """Detect ictal onset/offset from the 2–40 Hz Hilbert envelope across EZ contacts."""
+    fs_hz = 1.0 / max(float(t[1] - t[0]), 1e-6)
+    env = _seeg_hilbert_envelope(seeg[:, ez_ch], fs_hz).mean(axis=1)
+    skip = min(50, len(t) // 8)
+    win = np.ones(15, dtype=np.float64) / 15.0
+    env_sm = np.convolve(env[skip:], win, mode="same")
+    base = env_sm[: min(100, max(10, len(env_sm) // 5))]
+    thr = float(np.median(base) + 4.0 * np.std(base))
+    active = np.where(env_sm > thr)[0]
+    if len(active) <= 5:
+        return None, None
+    return float(t[skip + active[0]]), float(t[skip + active[-1]])
 
 
 def _precision_recall_f1(pred_mask: np.ndarray, true_mask: np.ndarray) -> tuple:
@@ -423,7 +438,7 @@ def run_virtual_cohort_evaluation(data: dict, n_patients: int = 30, n_seeds: int
     for pid in range(n_patients):
         ez = np.sort(rng.choice(n_reg, size=4, replace=False))
         pz = _select_hub_and_pz(w, ez, 6)
-        # Mildly overlapping subthreshold PZ excitability near Epileptor2D threshold x0_c ~ -2.05
+        # Non-overlapping but mostly supercritical PZ excitability (Epileptor2D threshold x0_c ~ -2.06)
         x0_ez = float(rng.uniform(-1.62, -1.35))
         x0_pz = float(rng.uniform(-2.15, -1.68))
         rows = [
@@ -480,7 +495,7 @@ def _plot_connectome_panel(ax, data: dict, res_pt: dict) -> None:
     sc = ax.scatter(
         pos[res_pt["picks"], 0], pos[res_pt["picks"], 1],
         s=105, c=res_pt["ch_power"], cmap="turbo", edgecolor="#0f172a",
-        linewidths=0.6, vmin=0, vmax=1, zorder=5,
+        linewidths=0.6, vmin=0, vmax=1, zorder=5, label="SEEG contacts (color=power)",
     )
     plt.colorbar(sc, ax=ax, fraction=0.042, pad=0.02, label="Norm. log SEEG power")
     ax.set_title("A. Virtual Patient Network & Bipolar SEEG Power", fontsize=10, fontweight="bold")
@@ -505,20 +520,16 @@ def _plot_seeg_panel(ax, res_pt: dict) -> None:
         yticks.append(offset)
     ax.set_yticks(yticks)
     ax.set_yticklabels(res_pt["ch_names"], fontsize=7.5)
-    # Detect seizure onset/offset strictly after initial settling transient
-    skip = min(300, len(t) // 4)
-    lfp_ez = res_pt["lfp"][skip:, res_pt["ez"]].mean(axis=1)
-    lfp_lp = np.convolve(lfp_ez, np.ones(40) / 40.0, mode="same")
-    hi = lfp_lp > (lfp_lp.min() + 0.45 * np.ptp(lfp_lp))
-    active = np.where(hi)[0]
-    if len(active) > 10:
-        t_on = min(t[-1] - 0.15, t[skip + active[0]])
-        t_off = min(t[-1] - 0.10, t[skip + active[-1]])
-        ax.axvline(t_on, color="#dc2626", ls="--", lw=1.1, alpha=0.85, label="Onset / offset")
-        ax.axvline(t_off, color="#dc2626", ls="--", lw=1.1, alpha=0.85)
+    # Detect seizure onset/offset using 2–40 Hz Hilbert envelope across EZ SEEG contacts
+    ez_ch = np.where(res_pt["ch_groups"] == "EZ")[0]
+    t_on, t_off = _detect_seeg_onset_offset(t, seeg, ez_ch)
+    if t_on is not None and t_off is not None:
+        ax.axvline(min(t[-1] - 0.10, t_on), color="#dc2626", ls="--", lw=1.1, alpha=0.85, label="Onset / offset")
+        ax.axvline(min(t[-1] - 0.05, t_off), color="#dc2626", ls="--", lw=1.1, alpha=0.85)
     ax.set_xlim(t[0], t[-1])
     ax.set_xlabel("Time (s)")
-    ax.set_title(f"B. Bipolar SEEG — {res_pt['name']} (6D Epileptor)", fontsize=10, fontweight="bold")
+    ax.set_title(f"B. Bipolar SEEG — {res_pt['name']} (6D Epileptor, 12 s)", fontsize=9.8, fontweight="bold")
+    ax.legend(fontsize=7.2, loc="upper right", frameon=True)
     ax.grid(axis="x", alpha=0.25)
 
 
@@ -544,7 +555,7 @@ def _plot_sweep_panel(ax, sweep_res: dict) -> None:
     )
     ax.set_xlabel("PZ excitability $x_{0,\\mathrm{PZ}}$")
     ax.set_ylabel("EZ excitability $x_{0,\\mathrm{EZ}}$")
-    ax.set_title("C. RTX 4090 Vulkan Sweep: PZ Seizure Amplitude", fontsize=10, fontweight="bold")
+    ax.set_title("C. Vulkan vs. CPU Sweep: PZ Seizure Amplitude (6 s)", fontsize=9.8, fontweight="bold")
 
 
 def _plot_cohort_panel(ax, cohort_res: dict) -> None:
@@ -563,10 +574,10 @@ def _plot_cohort_panel(ax, cohort_res: dict) -> None:
     ax.set_xticks(x)
     ax.set_xticklabels(metrics)
     ax.set_ylim(0, 1.30)
-    ax.set_ylabel("Score")
+    ax.set_ylabel("Top-k Source Separability (P ≡ R ≡ F1)")
     ax.set_title(
-        f"D. EZ Classification (EZ/HZ env. ratio = {cohort_res['ez_hz_ratio'].mean():.1f}×)",
-        fontsize=10, fontweight="bold",
+        f"D. Forward EZ Separability (EZ/HZ $(x_1+1.5)^+$ = {cohort_res['ez_hz_ratio'].mean():.1f}×)",
+        fontsize=9.6, fontweight="bold",
     )
     ax.legend(fontsize=8, loc="upper center", ncol=2, frameon=True)
     ax.grid(axis="y", alpha=0.25)
@@ -581,7 +592,7 @@ def plot_main_figure(data: dict, res_pt: dict, sweep_res: dict, cohort_res: dict
     _plot_sweep_panel(fig.add_subplot(gs[1, 0]), sweep_res)
     _plot_cohort_panel(fig.add_subplot(gs[1, 1]), cohort_res)
     fig.suptitle(
-        "Dollomaja et al. (2025) Reproduction — Virtual Epilepsy Patient Cohort (TVB + RTX 4090 Vulkan)",
+        "Dollomaja et al. (2025) Reproduction — Virtual Epilepsy Patient Cohort (TVB Epileptor + mosaic)",
         fontsize=12.5, fontweight="bold", y=0.985,
     )
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
@@ -605,9 +616,9 @@ def plot_paired_comparison(repro_path: str = OUT_FIG_PATH, repro_fig=None):
             "PLOS Comput Biol 21(4):e1012911 | Empirical & Simulated SEEG"
         ),
         repro_title=(
-            "This TVB Reproduction (Template 76-Region Proxy + RTX 4090 Vulkan)\n"
-            "6D Epileptor Bipolar SEEG + Coupled Epileptor2D Sweep + N=30 Cohort"
+            "This TVB Reproduction (Template 76-Region Proxy)\n"
+            "6D Epileptor Bipolar SEEG + Epileptor2D Sweep + N=30 Cohort"
         ),
         layout="horizontal",
-        figsize=(15.5, 7.2),
+        figsize=(16.0, 6.4),
     )

@@ -37,6 +37,7 @@ import numpy as np
 import scipy.sparse as sp
 from scipy import signal, stats
 
+from tvb.analyzers.fcd import compute_fc
 from tvb.basic.neotraits.api import Final, List as TraitList, NArray, Range
 from tvb.simulator import integrators, models, monitors, noise
 from tvb.simulator.fit import (
@@ -139,11 +140,7 @@ def make_sindy_mosaic_net(
 # ---------------------------------------------------------------------------
 
 def _compute_fc(ts_tn: np.ndarray) -> np.ndarray:
-    with np.errstate(invalid="ignore", divide="ignore"):
-        fc = np.corrcoef(np.asarray(ts_tn, dtype=np.float64).T)
-    fc = np.nan_to_num(fc, nan=0.0, posinf=0.0, neginf=0.0)
-    np.fill_diagonal(fc, 1.0)
-    return fc
+    return compute_fc(np.asarray(ts_tn, dtype=np.float64), method="pearson", diag=1.0)
 
 
 def _roi_deriv_corrs(pred: np.ndarray, target: np.ndarray) -> np.ndarray:
@@ -299,9 +296,12 @@ def run_fig1_network_ode_decomposition(
     (_, y_sim), = simulate(net_sim, monitors=[monitors.SubSample(period=2.0)], n_steps=800, burn_in_steps=120, initial_states=[ic0])
     fc_net = _compute_fc(y_sim[:, 0, :, 0])
     fc_meas = _compute_fc(x_te)
+    resid_p1 = dx_te - pred_p1
     resid_te = dx_te - pred_p3
     fc_resid = _compute_fc(resid_te)
-    r2_te = float(1.0 - np.sum(resid_te ** 2) / max(float(np.sum((dx_te - dx_te.mean(axis=0)) ** 2)), 1e-12))
+    denom_te = max(float(np.sum((dx_te - dx_te.mean(axis=0)) ** 2)), 1e-12)
+    r2_p1_te = float(1.0 - np.sum(resid_p1 ** 2) / denom_te)
+    r2_te = float(1.0 - np.sum(resid_te ** 2) / denom_te)
 
     # Held-out sample run (sub-0005) derivative decomposition
     s5_dx = rest_te[0]["dx"][6:76]
@@ -328,6 +328,7 @@ def run_fig1_network_ode_decomposition(
         "mean_abs_fc_net": float(np.mean(np.abs(fc_net[tril]))),
         "mean_abs_fc_resid": float(np.mean(np.abs(fc_resid[tril]))),
         "fc_sim_r": _safe_pearson(fc_net[tril], fc_meas[tril]),
+        "r2_p1_te": r2_p1_te,
         "r2_te": r2_te,
         "s5_r2": s5_r2,
         "s5_dx": s5_dx,
@@ -354,7 +355,7 @@ def _plot_edge_functions(ax: plt.Axes, xi_p3: Sequence[np.ndarray], masks: Tuple
     ax.axhline(0.0, color="#9ca3af", lw=0.7)
     ax.set_xlabel(r"Neighbor Activity $x_k$ [z]")
     ax.set_ylabel(r"Mean Edge Function $E(x_k)$")
-    ax.set_title("c. Learned Edge Polynomials (Fig. 1D)", fontsize=10.3)
+    ax.set_title("c. Learned Edge Polynomials (p=3, Fig. 1D)", fontsize=10.0)
     ax.legend(fontsize=7.3, loc="upper left", frameon=True)
     ax.grid(alpha=0.25)
 
@@ -374,7 +375,7 @@ def plot_fig1_network_ode_decomposition(res: Dict[str, object], data: Dict[str, 
     """Plot Kashyap et al. (2025) Fig. 1 reproduction on held-out OpenNeuro ds002790."""
     fig = plt.figure(figsize=(15.4, 8.6))
     gs_top = fig.add_gridspec(1, 3, left=0.055, right=0.975, top=0.93, bottom=0.56, wspace=0.40)
-    gs_bot = fig.add_gridspec(1, 4, left=0.045, right=0.975, top=0.43, bottom=0.08, wspace=0.42)
+    gs_bot = fig.add_gridspec(1, 4, left=0.045, right=0.975, top=0.43, bottom=0.08, wspace=0.52)
     ax_a = fig.add_subplot(gs_top[0, 0])
     ax_b = fig.add_subplot(gs_top[0, 1])
     ax_c = fig.add_subplot(gs_top[0, 2])
@@ -392,7 +393,7 @@ def plot_fig1_network_ode_decomposition(res: Dict[str, object], data: Dict[str, 
     ax_a.set_yticks([42, 132, 222])
     ax_a.set_yticklabels(["Measured\ndX/dt", "SINDy\nNetwork", "Residual"], fontsize=8.1)
     ax_a.set_xlabel("Time [TR = 2 s]")
-    ax_a.set_title(f"a. Deriv. Separation (per-strip norm, R²={res['s5_r2']:.2f})", fontsize=9.8)
+    ax_a.set_title(f"a. Deriv. Sep. (p=3, per-strip norm, R²={res['s5_r2']:.2f})", fontsize=9.5)
     plt.colorbar(im0, ax=ax_a, fraction=0.046)
 
     # Panel b: Pure data-driven EC-SC correlation across odd vs even polynomial orders
@@ -403,7 +404,7 @@ def plot_fig1_network_ode_decomposition(res: Dict[str, object], data: Dict[str, 
     ax_b.set_xticks(orders)
     ax_b.set_xticklabels([f"p^{k}" for k in orders])
     ax_b.set_ylabel("Correlation to DTI SC")
-    ax_b.set_title("b. Unbiased EC–SC (α=350, Fig. 1C)", fontsize=9.8)
+    ax_b.set_title("b. Unbiased EC–SC (p=1–5, α=350, Fig. 1C)", fontsize=9.5)
     ax_b.legend(fontsize=7.8, loc="upper right")
     ax_b.grid(alpha=0.25, axis="y")
 
@@ -419,8 +420,8 @@ def plot_fig1_network_ode_decomposition(res: Dict[str, object], data: Dict[str, 
     ax_d.set_xlabel("ROI Index")
     ax_d.set_ylabel("ROI Index")
     ax_d.set_title(
-        f"d. FC (r={res['fc_sim_r']:.2f})\n|Meas|={res['mean_abs_fc_meas']:.2f}, |Sim|={res['mean_abs_fc_net']:.2f}",
-        fontsize=9.1,
+        f"d. FC (p=1 sim, r={res['fc_sim_r']:.2f})\n|Meas|={res['mean_abs_fc_meas']:.2f}, |Sim|={res['mean_abs_fc_net']:.2f}",
+        fontsize=9.0,
     )
     plt.colorbar(im3, ax=ax_d, fraction=0.046)
 
@@ -433,7 +434,7 @@ def plot_fig1_network_ode_decomposition(res: Dict[str, object], data: Dict[str, 
     # Panel f: Axial MNI DK-84 glass-brain map of held-out ROI deriv r
     _plot_axial_glass_brain(
         ax_f, data, res["roi_r_p3"], cmap="cividis", vmin=0.0, vmax=0.65,
-        title=f"f. ROI Deriv r (med={np.median(res['roi_r_p3']):.2f})",
+        title=f"f. ROI Deriv r (p=3, med={np.median(res['roi_r_p3']):.2f})",
         cbar_label="Pearson r",
     )
 
@@ -446,7 +447,7 @@ def plot_fig1_network_ode_decomposition(res: Dict[str, object], data: Dict[str, 
     for patch, col in zip(bp["boxes"], ["#9ca3af", "#60a5fa", "#1d4ed8"]):
         patch.set_facecolor(col)
     ax_g.set_ylabel("Held-Out ROI Deriv r")
-    ax_g.set_title("g. System ID vs. Fixed-SC", fontsize=9.3)
+    ax_g.set_title("g. System ID vs. Fixed-SC\n(sub-0005/0006)", fontsize=9.0)
     ax_g.tick_params(axis="x", labelsize=8.0)
     ax_g.grid(alpha=0.25, axis="y")
 
@@ -563,6 +564,7 @@ def plot_fig2_hyperparameter_pareto_and_hrf(res: Dict[str, object]) -> plt.Figur
     axes[0, 1].set_ylabel("Held-Out Median ROI Deriv r", color="#1d4ed8")
     ax_t = axes[0, 1].twinx()
     ax_t.plot(orders, res["ord_sc"], "s--", color="#d97706", lw=2.0, ms=6, label="Intra EC–SC r (right)")
+    ax_t.set_ylim(0.15, 0.25)
     ax_t.set_ylabel(r"$p^1$ Intra EC–SC r", color="#d97706")
     h_b0, l_b0 = axes[0, 1].get_legend_handles_labels()
     h_b1, l_b1 = ax_t.get_legend_handles_labels()
@@ -643,8 +645,8 @@ def _collect_loso_trials(
     x0_all: List[np.ndarray] = []
 
     for ho_i in range(n_sub):
-        xi_r = fit_constrained_sindy([r for k, r in enumerate(runs["restingstate"]) if k != ho_i], lam=0.21, order=3, alpha=400.0)
-        xi_t = fit_constrained_sindy([r for k, r in enumerate(runs[task_name]) if k != ho_i], lam=0.21, order=3, alpha=400.0)
+        xi_r = fit_constrained_sindy([r for k, r in enumerate(runs["restingstate"]) if k != ho_i], lam=0.21, order=3, alpha=350.0)
+        xi_t = fit_constrained_sindy([r for k, r in enumerate(runs[task_name]) if k != ho_i], lam=0.21, order=3, alpha=350.0)
         run = runs[task_name][ho_i]
         nr = eval_sindy_network(run["x"], xi_r)
         nt = eval_sindy_network(run["x"], xi_t)
@@ -803,7 +805,7 @@ def plot_fig3_rest_task_separation_and_rt(res: Dict[str, object]) -> plt.Figure:
     halo = [pe.withStroke(linewidth=2.4, foreground="#111827")]
     axes[1, 1].text(0.06, 1.06, "Rest (1, 0)", color="white", fontsize=8.0, fontweight="bold", path_effects=halo)
     axes[1, 1].text(0.92, 0.12, "Task (0, +1)", color="white", fontsize=8.0, ha="right", fontweight="bold", path_effects=halo)
-    axes[1, 1].text(-1.05, 1.15, "ACM (1, -1)", color="white", fontsize=8.0, ha="center", fontweight="bold", path_effects=halo)
+    axes[1, 1].text(-0.85, 1.22, "ACM (1, -1)", color="white", fontsize=8.0, ha="left", fontweight="bold", path_effects=halo)
     axes[1, 1].set_xlim(res["c2_vals"][0], res["c2_vals"][-1])
     axes[1, 1].set_ylim(res["c1_vals"][0], res["c1_vals"][-1])
     axes[1, 1].set_xlabel(r"$c_2$ (Task weight)")
@@ -836,8 +838,9 @@ def run_fig4_neural_ode_bonus(
     fc_tr = _compute_fc(x_tr)
     fc_te = _compute_fc(x_te)
 
+    # Use linear SINDy (xi_p1[0]) for a strictly apples-to-apples FC comparison against SINDy (p=1).
     xi_r = res1["xi_p3"]
-    w1 = xi_r[0]
+    w1 = res1["xi_p1"][0]
     c_tr = (x_tr @ w1.T).reshape(-1, 1).astype(np.float32)
     c_te = (x_te @ w1.T).reshape(-1, 1).astype(np.float32)
 
@@ -864,6 +867,9 @@ def run_fig4_neural_ode_bonus(
     # Evaluate Stage-1 BEFORE whole-brain fine-tuning
     pred_s1_te = node_m.dfun(x_te.reshape(1, -1, 1), c_te.reshape(1, -1, 1))[0, :, 0].reshape(x_te.shape)
     roi_r_s1 = _roi_deriv_corrs(pred_s1_te, dx_te)
+    denom_te = max(float(np.sum((dx_te - dx_te.mean(axis=0)) ** 2)), 1e-12)
+    r2_s1 = float(1.0 - np.sum((dx_te - pred_s1_te) ** 2) / denom_te)
+    rmse_s1 = float(np.sqrt(np.mean((dx_te - pred_s1_te) ** 2)))
 
     sn_nd = Subnetwork(
         name="nd",
@@ -897,6 +903,9 @@ def run_fig4_neural_ode_bonus(
 
     pred_s2_te = node_m.dfun(x_te.reshape(1, -1, 1), (g_nd * (x_te @ w1.T)).reshape(1, -1, 1))[0, :, 0].reshape(x_te.shape)
     roi_r_s2 = _roi_deriv_corrs(pred_s2_te, dx_te)
+    r2_s2 = float(1.0 - np.sum((dx_te - pred_s2_te) ** 2) / denom_te)
+    rmse_s2 = float(np.sqrt(np.mean((dx_te - pred_s2_te) ** 2)))
+    std_ratio_s2 = float(np.std(pred_s2_te) / max(float(np.std(dx_te)), 1e-12))
 
     # Vector-field slices f_theta(X, c) vs cubic SINDy
     x_grid = np.linspace(-2.5, 2.5, 100)
@@ -920,6 +929,11 @@ def run_fig4_neural_ode_bonus(
         "n_s1_adam": 180,
         "roi_r_s1": roi_r_s1,
         "roi_r_s2": roi_r_s2,
+        "r2_s1": r2_s1,
+        "r2_s2": r2_s2,
+        "rmse_s1": rmse_s1,
+        "rmse_s2": rmse_s2,
+        "std_ratio_s2": std_ratio_s2,
         "fc_r_s2": fc_r_s2,
         "g_nd": g_nd,
         "x_grid": x_grid,
@@ -938,12 +952,15 @@ def plot_fig4_neural_ode_bonus(res: Dict[str, object], res1: Dict[str, object]) 
     """Plot 2-stage TVB C++ NeuralODE bonus results vs Fixed-SC and SINDy."""
     fig, axes = plt.subplots(2, 2, figsize=(12.6, 8.1))
 
-    # Panel a: Unclipped sequential training losses (Stage 1 AdamW + L-BFGS | Stage 2 WB FC)
+    # Panel a: Unclipped sequential training losses (Stage 1 AdamW + L-BFGS probes vs running best | Stage 2 WB FC)
     n1 = len(res["loss_s1"])
     n2 = len(res["loss_s2"])
     x1 = np.arange(n1)
     x2 = np.arange(n1, n1 + n2)
-    axes[0, 0].semilogy(x1, res["loss_s1"], color="#1d4ed8", lw=1.8, label="Stage 1: Deriv MSE")
+    loss_s1 = np.asarray(res["loss_s1"], dtype=np.float64)
+    loss_s1_best = np.minimum.accumulate(loss_s1)
+    axes[0, 0].semilogy(x1, loss_s1, color="#93c5fd", lw=1.0, alpha=0.8, label="Stage 1: Raw eval (incl. L-BFGS probes)")
+    axes[0, 0].semilogy(x1, loss_s1_best, color="#1d4ed8", lw=1.9, label="Stage 1: Best Deriv MSE")
     axes[0, 0].axvline(res["n_s1_adam"], color="#64748b", ls=":", lw=1.2, label="L-BFGS polish")
     axes[0, 0].axvline(n1 - 0.5, color="#111827", ls="--", lw=1.2)
     ax0_t = axes[0, 0].twinx()
@@ -995,7 +1012,7 @@ def plot_fig4_neural_ode_bonus(res: Dict[str, object], res1: Dict[str, object]) 
     axes[1, 0].set_xticklabels(labels, fontsize=8.2)
     axes[1, 0].set_ylim(0.0, max(max(deriv_meds), res1["fc_sim_r"], res["fc_r_s2"]) + 0.11)
     axes[1, 0].set_ylabel("Held-Out Correlation (Pearson r)")
-    axes[1, 0].set_title("c. Held-Out Deriv r & WB Sim FC r", fontsize=10.4)
+    axes[1, 0].set_title("c. Held-Out Deriv r & WB Sim FC r (sub-0005/0006)", fontsize=9.8)
     axes[1, 0].legend(fontsize=7.6, loc="upper left")
     axes[1, 0].grid(alpha=0.25, axis="y")
 

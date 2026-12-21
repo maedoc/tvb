@@ -35,6 +35,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy import signal, stats
 
+from tvb.analyzers import fcd as fcd_analyzer
+from tvb.analyzers.fmri_balloon import BALLOON_PRESETS
 from tvb.basic.neotraits.api import Final, List as TraitList, NArray, Range
 from tvb.datatypes.connectivity import Connectivity
 from tvb.simulator import backend, integrators, models, monitors
@@ -43,6 +45,7 @@ from tvb.simulator.mosaic.coupling import Linear
 
 AAL_FIT_SLOPE = -0.92416023
 AAL_FIT_INTERCEPT = 12.42424635
+BW_STEPHAN = BALLOON_PRESETS["stephan2007_3t"]
 BW_E0, BW_TE, BW_V0 = 0.4, 0.04, 0.04
 BW_K1 = 4.3 * 40.3 * BW_E0 * BW_TE
 BW_K2 = 25.0 * BW_E0 * BW_TE
@@ -90,6 +93,9 @@ class HomeostaticDMFExpr(models.Model):
     with_decay = NArray(default=np.array([1.0]), domain=Range(lo=0.0, hi=1.0))
     use_dyn_gain = NArray(default=np.array([0.0]), domain=Range(lo=0.0, hi=1.0))
     tau_wg = NArray(default=np.array([1000.0]), domain=Range(lo=10.0, hi=1e5))
+    wg_mean = NArray(default=np.array([0.0]), domain=Range(lo=0.0, hi=1.0))
+    bw_kappa = NArray(default=np.array([float(BW_STEPHAN["kappa"])]), domain=Range(lo=0.05, hi=5.0))
+    bw_gamma = NArray(default=np.array([float(BW_STEPHAN["gamma"])]), domain=Range(lo=0.05, hi=5.0))
     nvc_sigmoid = NArray(default=np.array([1.0]), domain=Range(lo=0.0, hi=1.0))
     nvc_u50 = NArray(default=np.array([12.0]), domain=Range(lo=1.0, hi=50.0))
     nvc_k = NArray(default=np.array([0.25]), domain=Range(lo=0.01, hi=2.0))
@@ -129,8 +135,8 @@ class HomeostaticDMFExpr(models.Model):
         "tau_n", "tau_g", "gamma_e", "J_N", "I_0", "W_e", "W_i", "w_p",
         "g_e", "I_thr_e", "c_e", "g_i", "I_thr_i", "c_i",
         "G", "wgain", "D_rec", "J_static", "lr_j", "tau_j", "obj_rate",
-        "with_plasticity", "with_decay", "use_dyn_gain", "tau_wg",
-        "nvc_sigmoid", "nvc_u50", "nvc_k",
+        "with_plasticity", "with_decay", "use_dyn_gain", "tau_wg", "wg_mean",
+        "bw_kappa", "bw_gamma", "nvc_sigmoid", "nvc_u50", "nvc_k",
     )
     default_compensated_f32 = True
 
@@ -160,8 +166,8 @@ class HomeostaticDMFExpr(models.Model):
                 "where(with_plasticity > 0.5, "
                 "(-J_gaba / tau_j) * with_decay + lr_j * r_i * (r_e - obj_rate) * 1e-6, 0.0)"
             ),
-            "wgain_dyn": "where(use_dyn_gain > 0.5, -wgain_dyn / tau_wg, 0.0)",
-            "bw_s": "0.001 * (0.5 * z_nvc - (1.0 / 0.65) * bw_s - (1.0 / 0.41) * (bw_f - 1.0))",
+            "wgain_dyn": "where(use_dyn_gain > 0.5, -(wgain_dyn - wg_mean) / tau_wg, 0.0)",
+            "bw_s": "0.001 * (0.5 * z_nvc - bw_kappa * bw_s - bw_gamma * (bw_f - 1.0))",
             "bw_f": "0.001 * bw_s",
             "bw_v": "(0.001 / 0.98) * (bw_f - pow(fv, 1.0 / 0.32))",
             "bw_q": (
@@ -195,8 +201,8 @@ class HomeostaticDMFExpr(models.Model):
             (-j_g / self.tau_j) * self.with_decay + self.lr_j * r_i * (r_e - self.obj_rate) * 1e-6,
             0.0,
         )
-        dwg = np.where(self.use_dyn_gain > 0.5, -wg_d / self.tau_wg, 0.0)
-        dbw_s = 0.001 * (0.5 * z_nvc - (1.0 / 0.65) * bw_s - (1.0 / 0.41) * (bw_f - 1.0))
+        dwg = np.where(self.use_dyn_gain > 0.5, -(wg_d - self.wg_mean) / self.tau_wg, 0.0)
+        dbw_s = 0.001 * (0.5 * z_nvc - self.bw_kappa * bw_s - self.bw_gamma * (bw_f - 1.0))
         dbw_f = 0.001 * bw_s
         dbw_v = (0.001 / 0.98) * (bw_f - np.power(fv, 1.0 / 0.32))
         dbw_q = (0.001 / 0.98) * (
@@ -248,32 +254,22 @@ def filter_bold_bandpass(bold_tn: np.ndarray, tr_s: float = 2.0, flp: float = 0.
 
 
 def compute_fcd_vec(bold_tn: np.ndarray, win: int = 15, overlap: int = 14) -> np.ndarray:
-    """Sliding-window upper-triangle FCD values (pooled)."""
-    n_t, n_r = bold_tn.shape
+    """Sliding-window upper-triangle FCD values via Stage 1 ``tvb.analyzers.fcd.compute_sw_fcd``."""
+    n_t = bold_tn.shape[0]
     if n_t <= win + 2:
         return np.array([0.0])
-    iu = np.triu_indices(n_r, k=1)
     step = max(1, win - overlap)
-    vecs = []
-    for start in range(0, n_t - win, step):
-        c = np.corrcoef(bold_tn[start : start + win].T)
-        c = np.nan_to_num(c, nan=0.0)
-        vecs.append(c[iu])
-    mat = np.array(vecs)
-    if mat.shape[0] < 2:
-        return np.array([0.0])
-    fcd = np.corrcoef(mat)
-    fcd = np.nan_to_num(fcd, nan=0.0)
-    return fcd[np.triu_indices(fcd.shape[0], k=1)]
+    _, fcd_vals = fcd_analyzer.compute_sw_fcd(bold_tn, window_size=win, window_step=step)
+    return np.nan_to_num(fcd_vals, nan=0.0) if fcd_vals.size else np.array([0.0])
 
 
-def _make_ic(n_nodes: int, j_init: np.ndarray | float = 1.0, seed: int = 0) -> np.ndarray:
+def _make_ic(n_nodes: int, j_init: np.ndarray | float = 1.0, seed: int = 0, wg_init: float = 0.0) -> np.ndarray:
     rng = np.random.default_rng(seed)
     ic = np.zeros((8, n_nodes, 1), dtype=np.float32)
     ic[0, :, 0] = 0.001 + 0.001 * rng.random(n_nodes)
     ic[1, :, 0] = 0.001 + 0.001 * rng.random(n_nodes)
     ic[2, :, 0] = np.broadcast_to(np.asarray(j_init, dtype=np.float32), (n_nodes,))
-    ic[3, :, 0] = 0.0
+    ic[3, :, 0] = float(wg_init)
     ic[4, :, 0] = 0.0
     ic[5:8, :, 0] = 1.0
     return ic
@@ -306,6 +302,7 @@ def build_hdmf_mosaic(
     wgain: float = 0.0,
     d_rec: np.ndarray | float = 0.0,
     use_dyn_gain: bool = False,
+    wg_mean: float = 0.0,
     dt: float = 0.2,
     tavg_period: float = 20.0,
     sigma_wg: float = 0.0,
@@ -334,6 +331,7 @@ def build_hdmf_mosaic(
         with_plasticity=np.array([1.0 if with_plasticity else 0.0]),
         with_decay=np.array([1.0 if with_decay else 0.0]),
         use_dyn_gain=np.array([1.0 if use_dyn_gain else 0.0]),
+        wg_mean=np.array([float(wg_mean)]),
     )
     sn = Subnetwork(
         name="ctx",
@@ -358,14 +356,16 @@ def run_hdmf_once(
     g_val = float(kwargs.get("g_val", 2.0))
     alpha = float(kwargs.get("alpha", 0.75))
     j_init = kwargs.get("j_static_override", alpha * g_val * sc.sum(axis=1) + 1.0)
+    wg_init = float(kwargs.get("wg_mean", 0.0)) if kwargs.get("use_dyn_gain", False) else 0.0
     ns = build_hdmf_mosaic(sc, seed=seed, **kwargs)
     sim = Simulator(nets=ns, simulation_length=sim_len_ms, backend="cpp").configure()
-    sim.run(initial_conditions=[_make_ic(sc.shape[0], j_init=j_init, seed=seed)], random_state=seed)
+    sim.run(initial_conditions=[_make_ic(sc.shape[0], j_init=j_init, seed=seed, wg_init=wg_init)], random_state=seed)
     t_ms, y = sim.local_results["ctx"][0]
     s_e, s_i, j_g, bw_v, bw_q, wg_d = [y[:, k, :, 0] for k in range(6)]
+    wg_eff = wg_d if kwargs.get("use_dyn_gain", False) else float(kwargs.get("wgain", 0.0))
     r_e, r_i = firing_rates_from_states(
         s_e, s_i, j_g if kwargs.get("with_plasticity", True) else np.broadcast_to(j_init, s_e.shape),
-        sc, g_val, float(kwargs.get("wgain", 0.0)), kwargs.get("d_rec", 0.0),
+        sc, g_val, wg_eff, kwargs.get("d_rec", 0.0),
     )
     return {
         "t_ms": t_ms, "r_e": r_e, "r_i": r_i, "j_g": j_g, "wgain_dyn": wg_d,
@@ -386,7 +386,7 @@ def _fit_calibration_ridge(lrs: np.ndarray, taus: np.ndarray, mean_mm: np.ndarra
 def _sweep_grid_mismatch(sc: np.ndarray, lrs: np.ndarray, taus: np.ndarray, gs: np.ndarray, target: float = 3.44) -> Tuple[np.ndarray, np.ndarray]:
     """Evaluate % firing rate mismatch across (tau, lr) averaged over G using backend.sweep."""
     ns_base = build_hdmf_mosaic(sc, g_val=2.0, lr=10.0, tau_j=1000.0, obj_rate=target, dt=0.5, tavg_period=100.0)
-    nstep = 10000  # 5000 ms
+    nstep = 16000  # 8000 ms
     stack = np.empty((len(gs), len(taus), len(lrs)))
     for gi, g_val in enumerate(gs):
         j_init = 0.75 * float(g_val) * sc.sum(axis=1) + 1.0
@@ -398,8 +398,9 @@ def _sweep_grid_mismatch(sc: np.ndarray, lrs: np.ndarray, taus: np.ndarray, gs: 
             grid=True,
             initial_states=[ic0],
             n_workers=4,
+            device="cpu",
         )
-        arr = sw.tavg["ctx"][:, -15:, :, :, 0]
+        arr = sw.tavg["ctx"][:, -20:, :, :, 0]
         s_e, s_i, j_g = arr[:, :, 0, :], arr[:, :, 1, :], arr[:, :, 2, :]
         r_e, _ = firing_rates_from_states(s_e, s_i, j_g, sc, float(g_val))
         mm = 100.0 * (r_e.mean(axis=(1, 2)) - target) / target
@@ -417,23 +418,25 @@ def run_fig1_and_fig2(data: Dict[str, np.ndarray]) -> Dict[str, object]:
     mean_mm, std_mm = _sweep_grid_mismatch(sc, lrs, taus, gs_cal, target=3.44)
 
     gs = np.linspace(0.0, 8.0, 13)
+    lr_fig2d = 35.0  # tau_decay ~ 9.3 s matches the 10 s demo horizon (vs. 78 s at LR=3.5)
     mm_dyn, mm_sta, mm_mix, corrs, mses = [], [], [], [], []
     for g_val in gs:
-        r_d = run_hdmf_once(sc, g_val=float(g_val), lr=3.5, sim_len_ms=10000.0, dt=0.4, tavg_period=50.0)
-        j_dyn_mean = r_d["j_g"][len(r_d["t_ms"]) // 2 :].mean(axis=0)
+        r_d = run_hdmf_once(sc, g_val=float(g_val), lr=lr_fig2d, sim_len_ms=12000.0, dt=0.4, tavg_period=50.0)
+        tail = (len(r_d["t_ms"]) * 2) // 3
+        j_dyn_mean = r_d["j_g"][tail:].mean(axis=0)
         j_stat = 0.75 * g_val * sc.sum(axis=1) + 1.0
         r_s = run_hdmf_once(sc, g_val=float(g_val), with_plasticity=False, sim_len_ms=10000.0, dt=0.4, tavg_period=50.0)
         r_m = run_hdmf_once(sc, g_val=float(g_val), with_plasticity=False, j_static_override=j_dyn_mean, sim_len_ms=10000.0, dt=0.4, tavg_period=50.0)
-        tail = len(r_d["t_ms"]) // 2
+        tail_sm = len(r_s["t_ms"]) // 2
         mm_dyn.append(100.0 * (r_d["r_e"][tail:].mean() - 3.44) / 3.44)
-        mm_sta.append(100.0 * (r_s["r_e"][tail:].mean() - 3.44) / 3.44)
-        mm_mix.append(100.0 * (r_m["r_e"][tail:].mean() - 3.44) / 3.44)
+        mm_sta.append(100.0 * (r_s["r_e"][tail_sm:].mean() - 3.44) / 3.44)
+        mm_mix.append(100.0 * (r_m["r_e"][tail_sm:].mean() - 3.44) / 3.44)
         corrs.append(float(np.corrcoef(j_stat, j_dyn_mean)[0, 1]) if g_val > 0 else float("nan"))
         mses.append(float(np.mean((j_stat - j_dyn_mean) ** 2)))
 
     return {
         "fig1": ex, "lrs": lrs, "taus": taus, "mean_mm": mean_mm, "std_mm": std_mm,
-        "gs": gs, "mm_dyn": np.array(mm_dyn), "mm_sta": np.array(mm_sta),
+        "gs": gs, "lr_fig2d": lr_fig2d, "mm_dyn": np.array(mm_dyn), "mm_sta": np.array(mm_sta),
         "mm_mix": np.array(mm_mix), "corrs": np.array(corrs), "mses": np.array(mses),
     }
 
@@ -548,9 +551,8 @@ def run_fig5_heterogeneity(data: Dict[str, np.ndarray]) -> Dict[str, object]:
 
 def _eval_fc_fcd(bold_raw: np.ndarray, emp_fc: np.ndarray, emp_fcd: np.ndarray) -> Tuple[float, float, np.ndarray, np.ndarray]:
     b_filt = filter_bold_bandpass(bold_raw[8:], tr_s=2.0)
-    fc = np.corrcoef(b_filt.T)
+    fc = fcd_analyzer.compute_fc(b_filt, method="pearson", diag=0.0)
     fc = np.nan_to_num(fc, nan=0.0)
-    np.fill_diagonal(fc, 0.0)
     iu = np.triu_indices(fc.shape[0], k=1)
     r_fc = float(stats.pearsonr(fc[iu], emp_fc[iu]).statistic) if np.std(fc[iu]) > 0 else 0.0
     fcd_v = compute_fcd_vec(b_filt, win=12, overlap=11)
@@ -598,8 +600,8 @@ def run_fig6_fmri_fit(data: Dict[str, np.ndarray]) -> Dict[str, object]:
     g_d, al_d, fc_d, ks_d, _ = _sweep_fmri_grid(sc, emp_fc, emp_fcd, False)
     seeds = list(range(10))
     seed_fc_d, seed_ks_d, seed_fc_h, seed_ks_h = [], [], [], []
+    pooled_fcd_d, pooled_fcd_h = [], []
     last_fc_d = last_fc_h = None
-    last_fcd_d = last_fcd_h = None
     for sd in seeds:
         rd = run_hdmf_once(sc, g_val=1.0, alpha=0.7, with_plasticity=False, sim_len_ms=72000.0, dt=1.0, tavg_period=2000.0, seed=sd)
         rh = run_hdmf_once(sc, g_val=1.1, lr=0.8, sim_len_ms=72000.0, dt=1.0, tavg_period=2000.0, seed=sd)
@@ -607,7 +609,8 @@ def run_fig6_fmri_fit(data: Dict[str, np.ndarray]) -> Dict[str, object]:
         rfh, ksh, fch_mat, fcd_vh = _eval_fc_fcd(rh["bold"], emp_fc, emp_fcd)
         seed_fc_d.append(rfd); seed_ks_d.append(ksd)
         seed_fc_h.append(rfh); seed_ks_h.append(ksh)
-        last_fc_d, last_fc_h, last_fcd_d, last_fcd_h = fcd_mat, fch_mat, fcd_vd, fcd_vh
+        pooled_fcd_d.append(fcd_vd); pooled_fcd_h.append(fcd_vh)
+        last_fc_d, last_fc_h = fcd_mat, fch_mat
     return {
         "emp_fc": emp_fc, "emp_fcd": emp_fcd,
         "g_h": g_h, "lr_h": lr_h, "fc_h": fc_h, "ks_h": ks_h, "pf_h": pf_h,
@@ -615,7 +618,7 @@ def run_fig6_fmri_fit(data: Dict[str, np.ndarray]) -> Dict[str, object]:
         "seed_fc_d": np.array(seed_fc_d), "seed_ks_d": np.array(seed_ks_d),
         "seed_fc_h": np.array(seed_fc_h), "seed_ks_h": np.array(seed_ks_h),
         "dmf_fc": last_fc_d, "hdmf_fc": last_fc_h,
-        "dmf_fcd": last_fcd_d, "hdmf_fcd": last_fcd_h,
+        "dmf_fcd": np.concatenate(pooled_fcd_d), "hdmf_fcd": np.concatenate(pooled_fcd_h),
     }
 
 
@@ -628,9 +631,15 @@ def run_supplemental_experiments(data: Dict[str, np.ndarray]) -> Dict[str, objec
     # S2: with vs without decay
     s2_with = run_hdmf_once(sc, g_val=2.5, lr=3.5, with_decay=True, sim_len_ms=15000.0, dt=0.4, tavg_period=40.0)
     s2_no = run_hdmf_once(sc, g_val=2.5, lr=3.5, with_decay=False, sim_len_ms=15000.0, dt=0.4, tavg_period=40.0)
-    # S4: dynamic OU neuromodulatory gain vs static baseline (no gain)
-    s4 = run_hdmf_once(sc, g_val=2.55, lr=3.5, d_rec=data["receptor_5ht2a"], use_dyn_gain=True, sigma_wg=0.02, sim_len_ms=12000.0, dt=0.4, tavg_period=40.0)
-    s4_sta = run_hdmf_once(sc, g_val=2.55, lr=3.5, d_rec=data["receptor_5ht2a"], use_dyn_gain=False, wgain=0.0, sim_len_ms=12000.0, dt=0.4, tavg_period=40.0)
+    # S4: positive-mean OU dynamic gain comparing HDMF vs Static DMF under the same trajectory
+    s4 = run_hdmf_once(
+        sc, g_val=2.55, lr=35.0, d_rec=data["receptor_5ht2a"],
+        use_dyn_gain=True, wg_mean=0.25, sigma_wg=0.004, sim_len_ms=12000.0, dt=0.4, tavg_period=40.0, seed=42,
+    )
+    s4_sta = run_hdmf_once(
+        sc, g_val=2.55, with_plasticity=False, d_rec=data["receptor_5ht2a"],
+        use_dyn_gain=True, wg_mean=0.25, sigma_wg=0.004, sim_len_ms=12000.0, dt=0.4, tavg_period=40.0, seed=42,
+    )
     # S6: alternative 68-region connectome calibration
     conn68 = Connectivity.from_file("connectivity_68.zip"); conn68.configure()
     w68 = np.array(conn68.weights, dtype=np.float64); np.fill_diagonal(w68, 0.0)
@@ -673,13 +682,14 @@ def plot_fig2(res: Dict[str, object]) -> plt.Figure:
     im0 = axes[0, 0].pcolormesh(lrs, taus, res["mean_mm"], cmap="seismic", vmin=-100, vmax=100, shading="auto")
     axes[0, 0].plot(lr_opt[interior], taus[interior], "o", color="#2ca02c", ms=4.5, label="Min |mismatch| (interior)")
     if not np.all(interior):
-        axes[0, 0].plot(lr_opt[~interior], taus[~interior], "x", color="#999999", ms=4.5, label="Boundary-clipped")
-    axes[0, 0].plot(lrs, np.exp(intercept + slope * np.log(lrs)), color="#116611", lw=1.5, label=fit_lbl)
+        axes[0, 0].plot(lr_opt[~interior], taus[~interior], "x", color="#ffffff", markeredgecolor="#111111", ms=5.0, mew=1.4, label="Boundary-clipped")
+    axes[0, 0].plot(lrs, np.exp(intercept + slope * np.log(lrs)), color="#116611", lw=1.6, label=fit_lbl)
+    axes[0, 0].plot(lrs, tau_decay_from_lr(lrs), "k--", lw=1.3, label=f"Paper ref (slope={AAL_FIT_SLOPE:.2f})")
     axes[0, 0].set_xscale("log"); axes[0, 0].set_yscale("log")
     axes[0, 0].set_xlim(lrs.min(), lrs.max()); axes[0, 0].set_ylim(taus.min(), taus.max())
     axes[0, 0].set_xlabel("Learning Rate"); axes[0, 0].set_ylabel("Decay")
     axes[0, 0].set_title("A  Mean homeostatic fit", fontweight="bold")
-    axes[0, 0].legend(fontsize=6.8, frameon=True, loc="lower left")
+    axes[0, 0].legend(fontsize=6.4, frameon=True, loc="lower left")
     fig.colorbar(im0, ax=axes[0, 0], label="% Firing Rate Mismatch")
 
     im1 = axes[0, 1].pcolormesh(lrs, taus, res["std_mm"], cmap="magma", shading="auto")
@@ -690,7 +700,7 @@ def plot_fig2(res: Dict[str, object]) -> plt.Figure:
     fig.colorbar(im1, ax=axes[0, 1], label="SD")
 
     ax_c = axes[1, 0]; ax_c2 = ax_c.twinx()
-    ax_c.plot(res["gs"], res["corrs"], color="#ff7f0e", lw=2.0, label="Correlation (G>0)")
+    ax_c.plot(res["gs"], res["corrs"], "o-", ms=3.5, color="#ff7f0e", lw=2.0, label="Correlation (G>0)")
     ax_c2.plot(res["gs"], res["mses"], color="#1f77b4", lw=2.0, label="MSE")
     ax_c.set_xlabel("G"); ax_c.set_ylabel("Correlation", color="#ff7f0e")
     ax_c2.set_ylabel("MSE", color="#1f77b4")
@@ -699,12 +709,22 @@ def plot_fig2(res: Dict[str, object]) -> plt.Figure:
     ax_c.legend(hc1 + hc2, lc1 + lc2, frameon=False, fontsize=7.5, loc="center left")
 
     ax_d = axes[1, 1]
-    ax_d.plot(res["gs"], res["mm_dyn"], color="#e6ab02", lw=2.2, label="HDMF")
+    ax_d.plot(res["gs"], res["mm_dyn"], color="#e6ab02", lw=2.2, label=f"HDMF (LR={res.get('lr_fig2d', 3.5):.0f})")
     ax_d.plot(res["gs"], res["mm_sta"], color="#1b9e77", lw=2.0, ls="--", label="DMF (static)")
     ax_d.plot(res["gs"], res["mm_mix"], color="#222222", lw=2.0, ls=":", label="Mixed")
+    ax_d.axhline(0.0, color="#888", ls=":", lw=0.8)
     ax_d.set_xlabel("G"); ax_d.set_ylabel("% Firing Rate Mismatch")
-    ax_d.set_title("D  Homeostatic Stability (Target: 3.44 Hz)", fontweight="bold")
-    ax_d.legend(frameon=False, fontsize=8); ax_d.grid(alpha=0.25)
+    ax_d.set_title(f"D  Homeostatic Stability (LR={res.get('lr_fig2d', 3.5):.0f}, Target: 3.44 Hz)", fontweight="bold", fontsize=9.8)
+    ax_d.legend(frameon=False, fontsize=7.6, loc="upper left"); ax_d.grid(alpha=0.25)
+    ins_d = ax_d.inset_axes([0.10, 0.24, 0.44, 0.42])
+    ins_d.plot(res["gs"], res["mm_dyn"], color="#e6ab02", lw=1.8)
+    ins_d.plot(res["gs"], res["mm_sta"], color="#1b9e77", lw=1.5, ls="--")
+    ins_d.plot(res["gs"], res["mm_mix"], color="#222222", lw=1.5, ls=":")
+    ins_d.axhline(0.0, color="#888", ls=":", lw=0.7)
+    ins_d.set_ylim(-65.0, 65.0)
+    ins_d.set_title("Zoom [-65, +65]%", fontsize=6.8, pad=2)
+    ins_d.tick_params(labelsize=6.0)
+    ins_d.grid(alpha=0.2)
 
     fig.suptitle("Mindlin et al. (2026) Fig. 2 — Local Inhibitory Plasticity Controls Homeostasis", fontsize=12, fontweight="bold")
     fig.tight_layout()
@@ -735,6 +755,8 @@ def plot_fig3_neuromod(res: Dict[str, object]) -> plt.Figure:
         ins.scatter(rec, y, s=8, alpha=0.6, color=col)
         xr = np.array([rec.min(), rec.max()])
         ins.plot(xr, m * xr + b, color=col, lw=1.1)
+    ins.axhline(3.44, color="#555", ls=":", lw=0.9)
+    ins.text(rec.max(), 3.44, " 3.44 Hz", va="bottom", ha="right", fontsize=6.0, color="#444")
     ins.set_title("HDMF zoomed", fontsize=8); ins.tick_params(labelsize=6.5)
     fig.suptitle("Mindlin et al. (2026) Fig. 3 — Neuromodulation via 5-HT2A Receptor Map", fontsize=12, fontweight="bold")
     fig.tight_layout()
@@ -938,7 +960,7 @@ def plot_supplemental_figs(supp: Dict[str, object]) -> plt.Figure:
     for rho, r in supp["s1"].items():
         ax.plot(r["t_ms"] / 1000.0, r["r_e"].mean(axis=1), lw=1.2, label=f"ρ={rho} Hz")
         ax.axhline(rho, ls=":", lw=0.7, color="#888")
-    ax.set_title("S1  Target firing rates ρ"); ax.set_xlabel("Time (s)"); ax.set_ylabel("Mean r^E (Hz)"); ax.legend(fontsize=7.5, frameon=False)
+    ax.set_title("S1  Target firing rates ρ"); ax.set_xlabel("Time (s)"); ax.set_ylabel(r"Mean $r^{(E)}$ (Hz)"); ax.legend(fontsize=7.5, frameon=False)
 
     ax = axes[0, 1]
     ax.plot(supp["s2_with"]["t_ms"] / 1000.0, supp["s2_with"]["r_e"].mean(axis=1), label="With decay", color="#e6ab02")
@@ -949,12 +971,12 @@ def plot_supplemental_figs(supp: Dict[str, object]) -> plt.Figure:
     ax = axes[0, 2]
     t4 = supp["s4"]["t_ms"] / 1000.0
     ax.axvspan(0.0, 2.5, color="#cccccc", alpha=0.3, label="Burn-in")
-    ax.plot(t4, supp["s4"]["r_e"].mean(axis=1), color="#7570b3", lw=1.1, label="Dynamic OU")
-    ax.plot(t4, supp["s4_sta"]["r_e"].mean(axis=1), color="#999999", lw=0.9, ls="--", label="Static (wgain=0)")
+    ax.plot(t4, supp["s4"]["r_e"].mean(axis=1), color="#7570b3", lw=1.2, label="HDMF (dyn. OU)")
+    ax.plot(t4, supp["s4_sta"]["r_e"].mean(axis=1), color="#1b9e77", lw=1.0, ls="--", label="Static DMF (same OU)")
     ax.axhline(3.44, ls=":", color="#444")
     ax2 = ax.twinx()
-    ax2.plot(t4, supp["s4"]["wgain_dyn"].mean(axis=1), color="#d95f02", lw=0.9, alpha=0.8, label="wgain_dyn")
-    ax2.set_ylabel("wgain_dyn", color="#d95f02", fontsize=8)
+    ax2.plot(t4, supp["s4"]["wgain_dyn"].mean(axis=1), color="#d95f02", lw=0.9, alpha=0.8, label=r"$w_{\mathrm{gain}}(t)$ OU")
+    ax2.set_ylabel(r"$w_{\mathrm{gain}}(t)$", color="#d95f02", fontsize=8)
     ax.set_title("S4  Dynamic OU Neuromodulation"); ax.set_xlabel("Time (s)")
     h1, l1 = ax.get_legend_handles_labels(); h2, l2 = ax2.get_legend_handles_labels()
     ax.legend(h1 + h2, l1 + l2, fontsize=6.5, frameon=True, facecolor="white", framealpha=0.88, loc="center right", bbox_to_anchor=(0.98, 0.52))
@@ -975,8 +997,8 @@ def plot_supplemental_figs(supp: Dict[str, object]) -> plt.Figure:
     ax.scatter(supp["rho_vec"], achieved, s=22, alpha=0.8, color="#e6ab02", edgecolors="#444", lw=0.3)
     lims = [1.0, 6.5]
     ax.plot(lims, lims, "k--", lw=1.0)
-    ax.set_xlabel("Target ρ_i (Hz)"); ax.set_ylabel("Achieved r_i^E (Hz)")
-    ax.set_title("S8  Heterogeneous Targets ρ_i")
+    ax.set_xlabel(r"Target $\rho_i$ (Hz)"); ax.set_ylabel(r"Achieved $r_i^{(E)}$ (Hz)")
+    ax.set_title(r"S8  Heterogeneous Targets $\rho_i$")
 
     axes[1, 2].axis("off")
     axes[1, 2].text(0.5, 0.5, "Supp. Fig. S5 (LSD fMRI)\nEmpirical LSD fMRI cohort\nis not publicly released in\nfastHDMF-code.",

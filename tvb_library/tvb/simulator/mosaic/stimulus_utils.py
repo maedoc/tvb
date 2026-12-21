@@ -44,6 +44,8 @@ __all__ = [
     "create_stimulus",
     "constant_stim",
     "pulse_stim",
+    "single_pulse_stim",
+    "burst_stim",
     "sinusoid_stim",
 ]
 
@@ -188,6 +190,8 @@ def _build_region_stim(
     projection_scale=1.0,
     scale=None,
     simulation_length=None,
+    target_kind="coupling_slot",
+    target_svar=None,
 ):
     """Create a regional Stim wrapping *temporal* with resolved cvar/weights."""
     from tvb.datatypes.patterns import StimuliRegion
@@ -202,6 +206,8 @@ def _build_region_stim(
         target=subnet,
         stimulus=pattern,
         target_cvar=cvar_arr,
+        target_kind=target_kind,
+        target_svar=target_svar,
         projection_scale=float(eff_scale),
     )
     if simulation_length is not None:
@@ -221,6 +227,8 @@ def constant_stim(
     amp=None,
     cvar=None,
     scale=None,
+    target_kind="coupling_slot",
+    target_svar=None,
 ):
     """Create a constant-amplitude stimulus in one call."""
     from tvb.datatypes import equations as eqs
@@ -241,6 +249,8 @@ def constant_stim(
         projection_scale=projection_scale,
         scale=scale,
         simulation_length=simulation_length,
+        target_kind=target_kind,
+        target_svar=target_svar,
     )
 
 
@@ -262,6 +272,8 @@ def pulse_stim(
     tau=None,
     cvar=None,
     scale=None,
+    target_kind="coupling_slot",
+    target_svar=None,
 ):
     """Create a pulse-train stimulus in one call."""
     from tvb.datatypes import equations as eqs
@@ -292,6 +304,118 @@ def pulse_stim(
         projection_scale=projection_scale,
         scale=scale,
         simulation_length=simulation_length,
+        target_kind=target_kind,
+        target_svar=target_svar,
+    )
+
+
+def single_pulse_stim(
+    subnet,
+    amplitude=None,
+    onset=0.0,
+    width=None,
+    target_node=0,
+    target_cvar=0,
+    projection_scale=1.0,
+    simulation_length=None,
+    *,
+    weight=None,
+    amp=None,
+    tau=None,
+    cvar=None,
+    scale=None,
+    target_kind="coupling_slot",
+    target_svar=None,
+):
+    """Create a single non-repeating rectangular pulse stimulus (TMS / evoked pulse)."""
+    from tvb.datatypes import equations as eqs
+
+    eff_amp = amplitude if amp is None else amp
+    eff_width = width if tau is None else tau
+    if eff_amp is None or eff_width is None:
+        raise TypeError("single_pulse_stim() requires amplitude/amp and width/tau")
+    eff_period = max(
+        float(simulation_length) * 10.0 if simulation_length is not None else 1e9,
+        float(onset) + float(eff_width) * 10.0 + 1e6,
+    )
+    temporal = eqs.PulseTrain()
+    temporal.parameters["onset"] = float(onset)
+    temporal.parameters["T"] = float(eff_period)
+    temporal.parameters["tau"] = float(eff_width)
+    temporal.parameters["amp"] = float(eff_amp)
+    return _build_region_stim(
+        subnet,
+        temporal,
+        target_node=target_node,
+        target_cvar=target_cvar,
+        cvar=cvar,
+        weight=weight,
+        projection_scale=projection_scale,
+        scale=scale,
+        simulation_length=simulation_length,
+        target_kind=target_kind,
+        target_svar=target_svar,
+    )
+
+
+def burst_stim(
+    subnet,
+    amplitude=None,
+    onset=0.0,
+    n_pulses: int = 3,
+    isi: float = 10.0,
+    width=None,
+    target_node=0,
+    target_cvar=0,
+    projection_scale=1.0,
+    simulation_length=None,
+    *,
+    weight=None,
+    amp=None,
+    tau=None,
+    cvar=None,
+    scale=None,
+    target_kind="coupling_slot",
+    target_svar=None,
+):
+    """Create a burst of ``n_pulses`` rectangular pulses separated by ``isi`` ms."""
+    from tvb.datatypes import equations as eqs
+
+    eff_amp = amplitude if amp is None else amp
+    eff_width = width if tau is None else tau
+    if eff_amp is None or eff_width is None:
+        raise TypeError("burst_stim() requires amplitude/amp and width/tau")
+    if int(n_pulses) <= 0:
+        raise ValueError(f"n_pulses must be positive, got {n_pulses}")
+    if float(isi) <= 0.0:
+        raise ValueError(f"isi must be positive, got {isi}")
+
+    class _BurstTemporal(eqs.TemporalApplicableEquation):
+        def evaluate(self, var):
+            t_arr = np.asarray(var, dtype=np.float64)
+            out = np.zeros_like(t_arr, dtype=np.float64)
+            on = float(onset)
+            w = float(eff_width)
+            step = float(isi)
+            a = float(eff_amp)
+            for k in range(int(n_pulses)):
+                t0 = on + k * step
+                out = np.where((t_arr >= t0) & (t_arr < t0 + w), a, out)
+            return out
+
+    temporal = _BurstTemporal()
+    return _build_region_stim(
+        subnet,
+        temporal,
+        target_node=target_node,
+        target_cvar=target_cvar,
+        cvar=cvar,
+        weight=weight,
+        projection_scale=projection_scale,
+        scale=scale,
+        simulation_length=simulation_length,
+        target_kind=target_kind,
+        target_svar=target_svar,
     )
 
 
@@ -309,6 +433,8 @@ def sinusoid_stim(
     freq=None,
     cvar=None,
     scale=None,
+    target_kind="coupling_slot",
+    target_svar=None,
 ):
     """Create a sinusoidal stimulus in one call."""
     from tvb.datatypes import equations as eqs
@@ -332,4 +458,6 @@ def sinusoid_stim(
         projection_scale=projection_scale,
         scale=scale,
         simulation_length=simulation_length,
+        target_kind=target_kind,
+        target_svar=target_svar,
     )

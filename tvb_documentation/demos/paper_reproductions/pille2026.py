@@ -39,6 +39,7 @@ import scipy.sparse as sp
 from matplotlib.gridspec import GridSpec
 from scipy import signal, stats
 
+from tvb.analyzers import fcd as fcd_analyzer
 from tvb.basic.neotraits.api import Final, List as TraitList, NArray, Range
 from tvb.datatypes.connectivity import Connectivity
 from tvb.simulator import (
@@ -203,11 +204,9 @@ def _sweep_col(sw, key: str) -> np.ndarray:
 
 
 def _compute_fc(ts_tn: np.ndarray) -> np.ndarray:
-    with np.errstate(invalid="ignore", divide="ignore"):
-        fc = np.corrcoef(ts_tn.T)
-    fc = np.nan_to_num(fc, nan=0.0, posinf=0.0, neginf=0.0)
-    np.fill_diagonal(fc, 1.0)
-    return fc
+    """Compute Pearson FC via Stage 1 ``tvb.analyzers.fcd.compute_fc``."""
+    fc = fcd_analyzer.compute_fc(ts_tn, method="pearson", diag=1.0)
+    return np.nan_to_num(fc, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def _target_fcd_quantiles(
@@ -224,20 +223,11 @@ def _target_fcd_quantiles(
 
 
 def _compute_fcd(ts_tn: np.ndarray, win: int = 12, step: int = 2) -> Tuple[np.ndarray, np.ndarray]:
-    n_t, n_r = ts_tn.shape
-    iu = np.triu_indices(n_r, k=1)
-    if n_t < win + 2:
+    """Compute sliding-window FCD via Stage 1 ``tvb.analyzers.fcd.compute_sw_fcd``."""
+    if ts_tn.shape[0] < win + 2:
         return np.eye(2), np.array([0.0])
-    vecs = []
-    for start in range(0, n_t - win + 1, step):
-        c = _compute_fc(ts_tn[start : start + win])
-        vecs.append(c[iu])
-    mat = np.stack(vecs, axis=0)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        fcd = np.corrcoef(mat)
-    fcd = np.nan_to_num(fcd, nan=0.0)
-    iu_f = np.triu_indices(fcd.shape[0], k=1)
-    return fcd, fcd[iu_f]
+    fcd_mat, fcd_vals = fcd_analyzer.compute_sw_fcd(ts_tn, window_size=win, window_step=step)
+    return np.nan_to_num(fcd_mat, nan=0.0), np.nan_to_num(fcd_vals, nan=0.0)
 
 
 def _split_fc_matrix(target_fc: np.ndarray, est_fc: np.ndarray) -> np.ndarray:
@@ -285,10 +275,6 @@ def _plot_axial_glass_brain(
     if cbar_label:
         cbar = plt.colorbar(im, ax=ax, fraction=0.046, pad=0.03)
         cbar.set_label(cbar_label, fontsize=8.5)
-
-
-def _cauchy_psd(freqs: np.ndarray, f0: float, gamma: float = 1.0) -> np.ndarray:
-    return 1.0 / (np.pi * gamma * (1.0 + ((freqs - f0) / gamma) ** 2))
 
 
 def _plot_fcd_pdf_compare(
@@ -416,7 +402,6 @@ def run_fig2_global_rww(data: Dict[str, object], grid_n: int = 14, n_runs: int =
 
     fc_loss_grid = np.zeros((grid_n, grid_n), dtype=np.float64)
     fcd_loss_grid = np.zeros((grid_n, grid_n), dtype=np.float64)
-    emp_cdf_g = np.interp(np.linspace(-1.0, 1.0, 64), data["fcd_midpoints"], data["fcd_cdf"])
     g_grid_raw = np.zeros(grid_n * grid_n)
     w_grid_raw = np.zeros(grid_n * grid_n)
 
@@ -489,11 +474,11 @@ def run_fig2_global_rww(data: Dict[str, object], grid_n: int = 14, n_runs: int =
     best_loss_val = float("inf")
     best_z = None
     best_traj = []
-    for idx in top_idx[: min(n_runs, len(top_idx))]:
+    for k_i, idx in enumerate(top_idx[: min(n_runs, len(top_idx))]):
         g_start = float(np.clip(g_grid_raw[idx], 0.015, 0.745))
         w_start = float(np.clip(w_grid_raw[idx], 0.015, 0.745))
         z0 = prob.z_from_params({"rww.intra.a": g_start, "rww.w": w_start})
-        l0 = float(prob.evaluate(z0, compute_grad=False).loss)
+        l0 = float(exp_top_exact[k_i])
         traj = [prob.params_dict(z0)]
         run_best_l, run_best_z = l0, z0.copy()
 
@@ -587,9 +572,21 @@ def plot_fig2_global_rww(res: Dict[str, object], data: Dict[str, object]) -> plt
     if res["best_traj"]:
         tg = [float(np.asarray(p["rww.intra.a"]).ravel()[0]) for p in res["best_traj"]]
         tw = [float(np.asarray(p["rww.w"]).ravel()[0]) for p in res["best_traj"]]
-        ax_b.plot(tg, tw, "w-o", ms=3.5, lw=1.4, label="Best guided AdamW")
-        ax_b.scatter([tg[-1]], [tw[-1]], s=90, c="#ef4444", edgecolor="white", zorder=5, label="Optimum")
-        ax_b.legend(fontsize=8, loc="upper right")
+        ax_b.plot(tg, tw, "w-o", ms=3.5, lw=1.4, label="Guided AdamW")
+        ax_b.scatter([tg[0]], [tw[0]], s=75, marker="s", c="#22d3ee", edgecolor="black", zorder=5, label="Start")
+        ax_b.scatter([tg[-1]], [tw[-1]], s=95, c="#ef4444", edgecolor="white", zorder=6, label="Optimum")
+        ax_b.legend(fontsize=7.6, loc="lower left", frameon=True, framealpha=0.88)
+        ins = ax_b.inset_axes([0.62, 0.56, 0.35, 0.38])
+        ins.plot(tg, tw, "-o", ms=4.0, lw=1.5, color="#1d4ed8")
+        ins.scatter([tg[0]], [tw[0]], s=55, marker="s", c="#22d3ee", edgecolor="black", zorder=5)
+        ins.scatter([tg[-1]], [tw[-1]], s=65, c="#ef4444", edgecolor="white", zorder=6)
+        pad_g = max(0.015, 0.35 * (max(tg) - min(tg)))
+        pad_w = max(0.015, 0.35 * (max(tw) - min(tw)))
+        ins.set_xlim(min(tg) - pad_g, max(tg) + pad_g)
+        ins.set_ylim(min(tw) - pad_w, max(tw) + pad_w)
+        ins.set_facecolor("#e5e7eb")
+        ins.tick_params(labelsize=6.5)
+        ins.set_title("Zoomed path", fontsize=7.2, pad=2)
     ax_b.set_xlabel(r"$G$")
     ax_b.set_ylabel(r"$w$")
     ax_b.set_title(r"b. FCD Loss $\mathcal{L}_{\mathrm{FCD}}$ & Guided Trajectory", fontsize=10.5)
@@ -636,9 +633,11 @@ def plot_fig2_global_rww(res: Dict[str, object], data: Dict[str, object]) -> plt
 
     ax_e = fig.add_subplot(gs[2, 0])
     im_e = ax_e.imshow(_split_fc_matrix(data["emp_fc"], res["fc_best"]), cmap="cividis", vmin=0.0, vmax=0.9)
-    ax_e.set_xlabel("Target FC")
-    ax_e.set_ylabel("Estimated FC")
-    ax_e.set_title(rf"e. $\rho_P = {res['rho_fc']:.2f}$", fontsize=10.5)
+    ax_e.text(0.76, 0.88, "Target", transform=ax_e.transAxes, fontsize=7.5, color="white", ha="center", fontweight="bold")
+    ax_e.text(0.22, 0.10, "Est.", transform=ax_e.transAxes, fontsize=7.5, color="white", ha="center", fontweight="bold")
+    ax_e.set_xlabel("Region")
+    ax_e.set_ylabel("Region")
+    ax_e.set_title(rf"e. $\rho_P = {res['rho_fc']:.2f}$ (upper: target, lower: est.)", fontsize=9.8)
     plt.colorbar(im_e, ax=ax_e, fraction=0.046)
 
     ax_f = fig.add_subplot(gs[2, 1])
@@ -682,20 +681,15 @@ def _make_jr_net(sc: np.ndarray, lengths: np.ndarray, a_val, b_val, seed: int = 
     return NetworkSet(subnets=[sn]).configure()
 
 
-def run_fig3_regional_jr(data: Dict[str, object], grid_n: int = 12, n_runs: int = 2) -> Dict[str, object]:
-    """Run DK-84 regional Jansen-Rit MEG frequency-gradient optimization (N_theta=168)."""
-    sc, lengths = data["sc"], data["lengths"]
-    n_nodes = sc.shape[0]
-    target_f = np.asarray(data["target_meg_freqs"], dtype=np.float64)
-    ic_jr = np.zeros((6, n_nodes, 1), dtype=np.float32)
-    ic_jr[1] = 5.0
-    ic_jr[2] = 5.0
-
-    # Global (a, b) peak-frequency sweep landscape
-    a_vals = np.linspace(0.03, 0.18, grid_n)
-    b_vals = np.linspace(0.03, 0.18, grid_n)
+def _sweep_jr_freq_map(
+    sc: np.ndarray, lengths: np.ndarray, ic_jr: np.ndarray,
+    lo: float, hi: float, grid_n: int, seed: int = 7,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Sweep global Jansen-Rit ``(a, b)`` and compute mean regional peak frequency."""
+    a_vals = np.linspace(lo, hi, grid_n)
+    b_vals = np.linspace(lo, hi, grid_n)
     sw = backend.sweep(
-        _make_jr_net(sc, lengths, 0.068, 0.068, seed=7),
+        _make_jr_net(sc, lengths, 0.068, 0.068, seed=seed),
         1000,
         params={"jr.a": a_vals, "jr.b": b_vals},
         grid=True,
@@ -714,6 +708,25 @@ def run_fig3_regional_jr(data: Dict[str, object], grid_n: int = 12, n_runs: int 
         f_ax, pxx = signal.welch(y_sub - y_sub.mean(axis=0, keepdims=True), fs=100.0, nperseg=min(64, len(y_sub)), axis=0)
         band = (f_ax >= 2.0) & (f_ax <= 20.0)
         freq_map[bi, ai] = float(np.mean(f_ax[band][np.argmax(pxx[band], axis=0)]))
+    return a_vals, b_vals, freq_map
+
+
+def run_fig3_regional_jr(data: Dict[str, object], grid_n: int = 12, n_runs: int = 2, zoom_grid_n: int = 16) -> Dict[str, object]:
+    """Run DK-84 regional Jansen-Rit MEG frequency-gradient optimization (N_theta=168).
+
+    Uses ``FeatureTarget('spectral_centroid')`` MSE as a fast differentiable surrogate
+    for the Cauchy-PSD Pearson loss (Eq. 12 of Pille et al., 2026).
+    """
+    sc, lengths = data["sc"], data["lengths"]
+    n_nodes = sc.shape[0]
+    target_f = np.asarray(data["target_meg_freqs"], dtype=np.float64)
+    ic_jr = np.zeros((6, n_nodes, 1), dtype=np.float32)
+    ic_jr[1] = 5.0
+    ic_jr[2] = 5.0
+
+    # Global (a, b) peak-frequency sweep landscapes (full + fine zoomed manifold)
+    a_vals, b_vals, freq_map = _sweep_jr_freq_map(sc, lengths, ic_jr, 0.03, 0.18, grid_n, seed=7)
+    a_zoom, b_zoom, freq_map_zoom = _sweep_jr_freq_map(sc, lengths, ic_jr, 0.04, 0.10, zoom_grid_n, seed=8)
 
     a_runs = np.zeros((n_runs, n_nodes), dtype=np.float64)
     b_runs = np.zeros((n_runs, n_nodes), dtype=np.float64)
@@ -744,9 +757,10 @@ def run_fig3_regional_jr(data: Dict[str, object], grid_n: int = 12, n_runs: int 
 
     a_mean, a_std = a_runs.mean(axis=0), a_runs.std(axis=0)
     b_mean, b_std = b_runs.mean(axis=0), b_runs.std(axis=0)
-    # Match Fig. 3b presentation using the fitted regional peak frequencies
     est_f = peak_runs.mean(axis=0)
     rs_freq = float(stats.spearmanr(target_f, est_f).statistic)
+    mae_freq = float(np.mean(np.abs(est_f - target_f)))
+    rmse_freq = float(np.sqrt(np.mean((est_f - target_f) ** 2)))
     pw_a = [float(stats.spearmanr(a_runs[i], a_runs[j]).statistic) for i in range(n_runs) for j in range(i + 1, n_runs)]
     pw_b = [float(stats.spearmanr(b_runs[i], b_runs[j]).statistic) for i in range(n_runs) for j in range(i + 1, n_runs)]
 
@@ -754,6 +768,10 @@ def run_fig3_regional_jr(data: Dict[str, object], grid_n: int = 12, n_runs: int 
         "a_vals": a_vals,
         "b_vals": b_vals,
         "freq_map": freq_map,
+        "a_zoom": a_zoom,
+        "b_zoom": b_zoom,
+        "freq_map_zoom": freq_map_zoom,
+        "n_runs": n_runs,
         "a_mean": a_mean,
         "a_std": a_std,
         "b_mean": b_mean,
@@ -761,6 +779,8 @@ def run_fig3_regional_jr(data: Dict[str, object], grid_n: int = 12, n_runs: int 
         "est_f": est_f,
         "target_f": target_f,
         "rs_freq": rs_freq,
+        "mae_freq": mae_freq,
+        "rmse_freq": rmse_freq,
         "rs_a_med": float(np.median(pw_a)) if pw_a else 1.0,
         "rs_b_med": float(np.median(pw_b)) if pw_b else 1.0,
     }
@@ -786,13 +806,13 @@ def plot_fig3_regional_jr(res: Dict[str, object], data: Dict[str, object]) -> pl
     lo, hi = 6.2, 11.8
     ax_b.plot([lo, hi], [lo, hi], "k--", lw=1.2)
     ax_b.scatter(res["target_f"], res["est_f"], s=36, color="#1f2937", edgecolor="white", lw=0.4,
-                 label=rf"$r_S = {res['rs_freq']:.2f}$")
+                 label=rf"$r_S = {res['rs_freq']:.2f}$, MAE = {res['mae_freq']:.2f} Hz, RMSE = {res['rmse_freq']:.2f} Hz")
     ax_b.set_xlim(lo, hi)
     ax_b.set_ylim(lo, hi)
     ax_b.set_xlabel("Target Frequency [Hz]")
     ax_b.set_ylabel("Estimated Frequency [Hz]")
     ax_b.set_title("b. 84-Region Peak Frequency Fit", fontsize=10.5)
-    ax_b.legend(fontsize=8.8, loc="upper left")
+    ax_b.legend(fontsize=7.6, loc="upper left")
     ax_b.grid(alpha=0.25)
 
     ext = [res["a_vals"][0], res["a_vals"][-1], res["b_vals"][0], res["b_vals"][-1]]
@@ -807,16 +827,18 @@ def plot_fig3_regional_jr(res: Dict[str, object], data: Dict[str, object]) -> pl
     ax_c.set_title("c. Full $(a, b)$ Landscape", fontsize=10.5)
     plt.colorbar(im_c, ax=ax_c, fraction=0.046, label="Peak Freq [Hz]")
 
+    ext_z = [res["a_zoom"][0], res["a_zoom"][-1], res["b_zoom"][0], res["b_zoom"][-1]]
     ax_d = fig.add_subplot(gs[1, 1:])
-    im_d = ax_d.imshow(res["freq_map"], origin="lower", extent=ext, aspect="auto", cmap="cividis")
+    im_d = ax_d.imshow(res["freq_map_zoom"], origin="lower", extent=ext_z, aspect="auto", cmap="cividis")
     ax_d.errorbar(res["a_mean"], res["b_mean"], xerr=res["a_std"], yerr=res["b_std"],
                   fmt="o", ms=5.5, color="white", markeredgecolor="black", ecolor="black", elinewidth=0.8, alpha=0.9)
     ax_d.set_xlim(0.04, 0.10)
     ax_d.set_ylim(0.04, 0.10)
     ax_d.set_xlabel(r"$a\ [\mathrm{ms}^{-1}]$")
     ax_d.set_ylabel(r"$b\ [\mathrm{ms}^{-1}]$")
+    pair_lbl = "run 1 vs 2" if res.get("n_runs", 2) == 2 else "median pairwise"
     ax_d.set_title(
-        rf"d. Zoomed Degeneracy Manifold (run 1 vs 2 $r_S$: $a={res['rs_a_med']:.2f}$, $b={res['rs_b_med']:.2f}$)",
+        rf"d. Zoomed Degeneracy Manifold ({pair_lbl} $r_S$: $a={res['rs_a_med']:.2f}$, $b={res['rs_b_med']:.2f}$)",
         fontsize=10.5,
     )
     plt.colorbar(im_d, ax=ax_d, fraction=0.03, label="Peak Freq [Hz]")
@@ -858,9 +880,15 @@ def _run_heuristic_ei_tuning(
     n_steps: int = 8,
     seed: int = 42,
 ) -> Dict[str, object]:
+    """Heuristic FIC + EIB tuning baseline.
+
+    Targets gating variable ``S_e* = 0.25`` (steady-state ``r_e ≈ 5.20 Hz``), matching
+    ``EI_Tuning.ipynb`` rather than the ``4 Hz`` (``S_e* = 0.204``) written in paper Eq. 2.
+    """
     n_nodes = w_base.shape[0]
     off = ~np.eye(n_nodes, dtype=bool)
     tril = np.tril_indices(n_nodes, k=-1)
+    x0 = np.full((2, n_nodes, 1), 0.001, dtype=np.float32)
     w_lre = w_base.copy()
     w_ffi = w_base.copy()
     j_i = np.ones(n_nodes, dtype=np.float64)
@@ -871,7 +899,7 @@ def _run_heuristic_ei_tuning(
     for k in range(n_steps + 1):
         nets = _make_rww_eib_net(w_lre, w_ffi, j_i, seed=seed + k)
         mons = [monitors.Bold(period=720.0), monitors.TemporalAverage(period=40.0)]
-        outs = simulate(nets, monitors=mons, n_steps=3240, burn_in_steps=720)
+        outs = simulate(nets, monitors=mons, n_steps=3240, burn_in_steps=720, initial_states=[x0])
         bold_ts = np.asarray(outs[0][1], dtype=np.float64)[:, 0, :, 0]
         se_trace = np.asarray(outs[1][1], dtype=np.float64)[:, 0, :, 0]
         fc_pred = _compute_fc(bold_ts)
@@ -905,10 +933,12 @@ def _run_adabelief_ei(
     n_steps: int = 8,
     seed: int = 42,
 ) -> Dict[str, object]:
+    """Reverse-mode C++ BPTT EI optimization with shared ``x0 = 0.001`` initial state."""
     n_nodes = w_base.shape[0]
     tril = np.tril_indices(n_nodes, k=-1)
     emp_fc = data["emp_fc"]
     off_mask = ~np.eye(n_nodes, dtype=bool)
+    x0 = np.full((2, n_nodes, 1), 0.001, dtype=np.float32)
     w_init_flat = np.ones(int(off_mask.sum()), dtype=np.float64)
     n_sim_steps, burn_in = 3240, 720
     fcd_opts = {"fcd_win_samples": 6, "fcd_step_samples": 1, "fcd_p_order": 1}
@@ -919,7 +949,7 @@ def _run_adabelief_ei(
     ]
     nets = _make_rww_eib_net(w_base, w_base, np.ones(n_nodes), seed=seed)
     if use_fcd:
-        probe_out = simulate(nets, monitors=[monitors.Bold(period=720.0)], n_steps=n_sim_steps, burn_in_steps=burn_in)
+        probe_out = simulate(nets, monitors=[monitors.Bold(period=720.0)], n_steps=n_sim_steps, burn_in_steps=burn_in, initial_states=[x0])
         n_tr_post = probe_out[0][1].shape[0]
         fcd_q_tgt = _target_fcd_quantiles(data, n_tr_post, n_nodes, fcd_opts)
         targets.append(
@@ -938,13 +968,14 @@ def _run_adabelief_ei(
         monitors=[monitors.Bold(period=720.0), monitors.TemporalAverage(period=40.0)],
         n_steps=n_sim_steps,
         burn_in_steps=burn_in,
+        initial_states=[x0],
         seed=seed,
     )
-    l_init = float(prob.evaluate(prob.initial_z(), compute_grad=False).loss)
     res_opt = AdaBeliefOptimizer(lr=0.045, max_grad_norm=5.0).run(prob, n_steps=n_steps)
+    # history_loss already records step 0 (pre-update) through n_steps-1; append post-update best loss.
     hist_l = np.asarray(res_opt.history_loss, dtype=np.float64)
     if len(hist_l) == n_steps:
-        hist_l = np.concatenate([[l_init], hist_l])
+        hist_l = np.concatenate([hist_l, [float(res_opt.loss)]])
     bold_ts = np.asarray(res_opt.outputs[0][1], dtype=np.float64)[:, 0, :, 0]
     se_trace = np.asarray(res_opt.outputs[1][1], dtype=np.float64)[:, 0, :, 0]
     fc_opt = _compute_fc(bold_ts)
@@ -952,9 +983,8 @@ def _run_adabelief_ei(
 
     w_lre = w_base.copy()
     w_ffi = w_base.copy()
-    nz = np.where(w_base > 0.0)
-    w_lre[nz] = w_base[nz] * np.asarray(res_opt.params["eib.intra#0.weights"], dtype=np.float64).ravel()
-    w_ffi[nz] = w_base[nz] * np.asarray(res_opt.params["eib.intra#1.weights"], dtype=np.float64).ravel()
+    w_lre[off_mask] = w_base[off_mask] * np.asarray(res_opt.params["eib.intra#0.weights"], dtype=np.float64).ravel()
+    w_ffi[off_mask] = w_base[off_mask] * np.asarray(res_opt.params["eib.intra#1.weights"], dtype=np.float64).ravel()
 
     return {
         "n_params": prob.layout.dim,
@@ -974,7 +1004,7 @@ def run_fig4_connectivity_ei(data: Dict[str, object], n_reps: int = 2) -> Dict[s
     w_base = np.asarray(data["sc"], dtype=np.float64).copy()
     np.fill_diagonal(w_base, 0.0)
     ei_runs = [_run_heuristic_ei_tuning(w_base, data["emp_fc"], n_steps=8, seed=10 + r) for r in range(n_reps)]
-    ab_runs = [_run_adabelief_ei(w_base, data, use_fcd=False, n_steps=8, seed=40 + r) for r in range(n_reps)]
+    ab_runs = [_run_adabelief_ei(w_base, data, use_fcd=False, n_steps=8, seed=10 + r) for r in range(n_reps)]
     fcd_best = _run_adabelief_ei(w_base, data, use_fcd=True, n_steps=8, seed=80)
     return {
         "n_params": int(ab_runs[0]["n_params"]),
@@ -986,8 +1016,10 @@ def run_fig4_connectivity_ei(data: Dict[str, object], n_reps: int = 2) -> Dict[s
     }
 
 
-def _plot_tril_matrix(ax: plt.Axes, mat: np.ndarray, title: str, cmap: str = "cividis") -> None:
-    masked = np.where(np.tril(np.ones_like(mat, dtype=bool), k=-1), mat, np.nan)
+def _plot_full_directed_matrix(ax: plt.Axes, mat: np.ndarray, title: str, cmap: str = "cividis") -> None:
+    """Plot full asymmetric directed connectivity matrix (diagonal masked to NaN)."""
+    masked = mat.astype(np.float64).copy()
+    np.fill_diagonal(masked, np.nan)
     im = ax.imshow(masked, cmap=cmap, vmin=0.0, vmax=max(float(np.nanpercentile(masked, 98)), 0.01))
     ax.set_title(title, fontsize=9.5)
     ax.set_xticks([])
@@ -1018,11 +1050,21 @@ def plot_fig4_connectivity_ei(res: Dict[str, object], data: Dict[str, object]) -
     ax_a.grid(alpha=0.25)
 
     ax_b = fig.add_subplot(gs[0, 2])
-    bp = ax_b.boxplot([ei_mat[:, -1], ab_mat[:, -1]], tick_labels=["EI-Tuning", "AdaBelief"], patch_artist=True)
-    for patch, col in zip(bp["boxes"], ["#fde047", "#60a5fa"]):
-        patch.set_facecolor(col)
+    ei_end, ab_end = ei_mat[:, -1], ab_mat[:, -1]
+    if ei_mat.shape[0] <= 3:
+        rng_j = np.random.default_rng(0)
+        for x_pos, vals, col in ((0, ei_end, "#ca8a04"), (1, ab_end, "#1d4ed8")):
+            ax_b.scatter(x_pos + rng_j.uniform(-0.08, 0.08, size=len(vals)), vals, s=60, color=col, edgecolor="black", lw=0.6, zorder=4)
+            ax_b.hlines(np.median(vals), x_pos - 0.18, x_pos + 0.18, color=col, lw=2.4)
+        ax_b.set_xticks([0, 1])
+        ax_b.set_xticklabels(["EI-Tuning", "AdaBelief"])
+        ax_b.set_xlim(-0.5, 1.5)
+    else:
+        bp = ax_b.boxplot([ei_end, ab_end], tick_labels=["EI-Tuning", "AdaBelief"], patch_artist=True)
+        for patch, col in zip(bp["boxes"], ["#fde047", "#60a5fa"]):
+            patch.set_facecolor(col)
     ax_b.set_ylabel(r"Final Loss $\mathcal{L}$")
-    ax_b.set_title("b. Final Loss", fontsize=10.5)
+    ax_b.set_title(f"b. Final Loss (n={ei_mat.shape[0]})", fontsize=10.5)
     ax_b.grid(alpha=0.25, axis="y")
 
     rows_spec = [
@@ -1031,10 +1073,12 @@ def plot_fig4_connectivity_ei(res: Dict[str, object], data: Dict[str, object]) -
         (3, res["fcd_best"], ("i. +FCD $w_{LRE}$", "j. +FCD $w_{FFI}$", f"k. +FCD FC ($\\rho_P={res['fcd_best']['rho']:.2f}$)")),
     ]
     for r_idx, info, (tl, tf, tc) in rows_spec:
-        _plot_tril_matrix(fig.add_subplot(gs[r_idx, 0]), info["w_lre"], tl)
-        _plot_tril_matrix(fig.add_subplot(gs[r_idx, 1]), info["w_ffi"], tf)
+        _plot_full_directed_matrix(fig.add_subplot(gs[r_idx, 0]), info["w_lre"], tl)
+        _plot_full_directed_matrix(fig.add_subplot(gs[r_idx, 1]), info["w_ffi"], tf)
         ax_fc = fig.add_subplot(gs[r_idx, 2])
         im_fc = ax_fc.imshow(_split_fc_matrix(data["emp_fc"], info["fc"]), cmap="cividis", vmin=0.0, vmax=0.9)
+        ax_fc.text(0.76, 0.87, "Tgt", transform=ax_fc.transAxes, fontsize=7.0, color="white", ha="center", fontweight="bold")
+        ax_fc.text(0.22, 0.10, "Est", transform=ax_fc.transAxes, fontsize=7.0, color="white", ha="center", fontweight="bold")
         ax_fc.set_title(tc, fontsize=9.5)
         ax_fc.set_xticks([])
         ax_fc.set_yticks([])
@@ -1054,7 +1098,7 @@ def plot_fig4_connectivity_ei(res: Dict[str, object], data: Dict[str, object]) -
     se = res["fcd_best"]["se_trace"]
     t_s = np.arange(se.shape[0]) * 0.04
     ax_n.plot(t_s, se[:, ::4], color="#6b7280", alpha=0.28, lw=0.7)
-    ax_n.axhline(0.25, color="#111827", ls="--", lw=1.4, label=r"FIC target ($S_e^*=0.25$)")
+    ax_n.axhline(0.25, color="#111827", ls="--", lw=1.4, label=r"FIC target ($S_e^*=0.25 \approx 5.2$ Hz)")
     ax_n.set_xlabel("Time [s]")
     ax_n.set_ylabel(r"$S_e$ [a.u.]")
     ax_n.set_title("n. Post-Opt Activity (21 of 84 ROIs)", fontsize=9.8)
@@ -1080,8 +1124,9 @@ def _make_hopf_net(sc: np.ndarray, lengths: np.ndarray, omega_init: np.ndarray, 
         ),
         nnodes=n_nodes,
     )
-    # Zero-delay diffusive Difference coupling matches Pille et al. (2026) Table 1
-    # (adding 150 mm / 3 mm/ms = 50 ms delays scrambles 10 Hz alpha phase synchronization).
+    # Zero-delay diffusive Difference coupling matches tvboptim's Hopf_Pareto_ParallelOpt.ipynb
+    # (DenseGraph, no delays), whereas paper Table 1 specifies c = 3 m/s.
+    # Adding 150 mm / 3 mm/ms = 50 ms delays scrambles 10 Hz alpha phase sync and lengthens BPTT.
     sn.projections = [
         intra(sn, "x", "x", weights=sp.csr_matrix(sc), coupling=Difference(a=np.array([float(g_val)])))
     ]
@@ -1127,6 +1172,8 @@ def run_fig5_multimodal_hopf(data: Dict[str, object]) -> Dict[str, object]:
     peak_est = np.asarray(prob.targets[1].extract(res_opt.outputs[1][1]), dtype=np.float64).ravel()
     rho_f = _safe_pearson(peak_est, target_f)
     rs_f = float(stats.spearmanr(peak_est, target_f).statistic)
+    omega_final_hz = np.asarray(res_opt.params["sh.omega"], dtype=np.float64).ravel() * 1000.0 / (2.0 * np.pi)
+    domega_mae_hz = float(np.mean(np.abs(omega_final_hz - target_f)))
 
     return {
         "n_params": prob.layout.dim,
@@ -1139,6 +1186,7 @@ def run_fig5_multimodal_hopf(data: Dict[str, object]) -> Dict[str, object]:
         "target_f": target_f,
         "rho_f": rho_f,
         "rs_f": rs_f,
+        "domega_mae_hz": domega_mae_hz,
     }
 
 
@@ -1167,25 +1215,29 @@ def plot_fig5_multimodal_hopf(res: Dict[str, object], data: Dict[str, object]) -
     ax_b.scatter([res["target_f"][idx_node]], [res["peak_est"][idx_node]], s=75, color="#2563eb", marker="s", edgecolor="black", label=roi_lbl)
     ax_b.set_xlabel("Target Peak Frequency [Hz]")
     ax_b.set_ylabel("Fitted Peak Frequency [Hz]")
-    ax_b.set_title(rf"b. $\rho_P={res['rho_f']:.2f},\ r_S={res['rs_f']:.2f}$", fontsize=10.5)
+    ax_b.set_title(rf"b. $\rho_P={res['rho_f']:.2f},\ r_S={res['rs_f']:.2f}$ ($\omega_i$ init at target)", fontsize=9.6)
     ax_b.legend(fontsize=8, loc="upper left")
     ax_b.grid(alpha=0.25)
 
     ax_c = fig.add_subplot(gs[1, :3])
     t_b = np.arange(res["bold_ts"].shape[0]) * 0.8
-    ax_c.plot(t_b, res["bold_ts"][:, :10], color="#9ca3af", alpha=0.65, lw=0.8)
-    ax_c.plot(t_b, res["bold_ts"][:, idx_node], color="#2563eb", lw=1.8, label=roi_lbl)
+    bold_c = res["bold_ts"] - res["bold_ts"].mean(axis=0, keepdims=True)
+    ax_c.plot(t_b, bold_c[:, :10], color="#9ca3af", alpha=0.65, lw=0.8)
+    ax_c.plot(t_b, bold_c[:, idx_node], color="#2563eb", lw=1.8, label=roi_lbl)
+    ax_c.axhline(0.0, color="#6b7280", ls=":", lw=0.8)
     ax_c.set_xlabel("Time [s] (TR = 0.8 s)")
-    ax_c.set_ylabel("BOLD [a.u.]")
-    ax_c.set_title("c. BOLD Signal Time Courses", fontsize=10.5)
+    ax_c.set_ylabel(r"$\Delta$BOLD (mean-centered)")
+    ax_c.set_title("c. BOLD Signal Time Courses (mean-centered)", fontsize=10.5)
     ax_c.legend(fontsize=8, loc="upper right")
     ax_c.grid(alpha=0.25)
 
     ax_d = fig.add_subplot(gs[1, 3:])
     im_d = ax_d.imshow(_split_fc_matrix(data["emp_fc"], res["fc_opt"]), cmap="cividis", vmin=0.0, vmax=0.9)
-    ax_d.set_xlabel("Target FC")
-    ax_d.set_ylabel("Estimated FC")
-    ax_d.set_title(rf"d. FC: $\rho_P = {res['rho_fc']:.3f}$", fontsize=10.5)
+    ax_d.text(0.76, 0.88, "Target", transform=ax_d.transAxes, fontsize=7.5, color="white", ha="center", fontweight="bold")
+    ax_d.text(0.22, 0.10, "Est.", transform=ax_d.transAxes, fontsize=7.5, color="white", ha="center", fontweight="bold")
+    ax_d.set_xlabel("Region")
+    ax_d.set_ylabel("Region")
+    ax_d.set_title(rf"d. FC: $\rho_P = {res['rho_fc']:.3f}$ (upper: target, lower: est.)", fontsize=9.2)
     plt.colorbar(im_d, ax=ax_d, fraction=0.046)
 
     return fig
@@ -1369,9 +1421,12 @@ def plot_fig6_performance_benchmarks(res: Dict[str, object]) -> plt.Figure:
     ax_a.grid(alpha=0.25, axis="y")
 
     ax_b = fig.add_subplot(gs[0, 1])
-    ax_b.scatter(res["n_svs"], res["ratio_nodel"], s=55, color="#3b82f6", edgecolor="black", lw=0.5, label="No Delay")
-    ax_b.scatter(res["n_svs"], res["ratio_del"], s=55, color="#eab308", marker="s", edgecolor="black", lw=0.5, label="Delayed")
-    ax_b.set_xlabel("Number of State Variables")
+    rng_j = np.random.default_rng(7)
+    jx0 = rng_j.uniform(-0.14, 0.14, size=len(res["n_svs"]))
+    jx1 = rng_j.uniform(-0.14, 0.14, size=len(res["n_svs"]))
+    ax_b.scatter(res["n_svs"] + jx0, res["ratio_nodel"], s=55, color="#3b82f6", edgecolor="black", lw=0.5, label="No Delay")
+    ax_b.scatter(res["n_svs"] + jx1, res["ratio_del"], s=55, color="#eab308", marker="s", edgecolor="black", lw=0.5, label="Delayed")
+    ax_b.set_xlabel("Number of State Variables (jittered)")
     ax_b.set_ylabel("Speedup Ratio (Python / C++)")
     ax_b.set_title("b. Speedup vs. Model Complexity", fontsize=10.5)
     ax_b.legend(fontsize=8.2)
@@ -1502,6 +1557,8 @@ def run_fig7_stability_and_delay_ad(data: Dict[str, object]) -> Dict[str, object
     res_cv = AdamWOptimizer(lr=0.18).run(
         prob_cv, n_steps=25, callback=lambda _i, _l, z_c: cv_hist.append(float(np.asarray(prob_cv.params_dict(z_c)["conduction_speed"]).ravel()[0]))
     )
+    cv_hist_arr = np.asarray(cv_hist, dtype=np.float64)
+    cv_best_idx = int(np.argmin(res_cv.history_loss)) if len(res_cv.history_loss) else 0
 
     return {
         "scan": scan,
@@ -1509,9 +1566,11 @@ def run_fig7_stability_and_delay_ad(data: Dict[str, object]) -> Dict[str, object
         "ly_vals": np.asarray(ly_vals),
         "sobol": sobol,
         "rand": rand,
-        "cv_hist": np.asarray(cv_hist),
+        "cv_hist": cv_hist_arr,
         "cv_loss_hist": np.asarray(res_cv.history_loss),
+        "cv_best_idx": cv_best_idx,
         "cv_final": float(np.asarray(res_cv.params["conduction_speed"]).ravel()[0]),
+        "cv_last": float(cv_hist_arr[-1]) if cv_hist_arr.size else 1.6,
     }
 
 
@@ -1548,13 +1607,17 @@ def plot_fig7_stability_and_delay_ad(res: Dict[str, object]) -> plt.Figure:
     axes[1].grid(alpha=0.25)
 
     # Panel C: Differentiable conduction velocity via CubicHermite (beyond TVB-Optim!)
-    it = np.arange(1, len(res["cv_hist"]) + 1)
-    axes[2].plot(it, res["cv_hist"], "o-", color="#059669", lw=2.0, ms=4.5, label="Estimated $v_c$")
+    it = np.arange(len(res["cv_hist"]))
+    best_idx = int(res.get("cv_best_idx", int(np.argmin(res["cv_loss_hist"]))))
+    cv_last = float(res.get("cv_last", res["cv_hist"][-1]))
+    axes[2].plot(it, res["cv_hist"], "o-", color="#059669", lw=2.0, ms=4.2, label=r"Iter $v_c$ (final %.2f)" % cv_last)
+    axes[2].scatter([best_idx], [res["cv_final"]], marker="*", s=160, color="#ef4444", edgecolor="black", zorder=6,
+                    label=f"Best iter {best_idx}: {res['cv_final']:.2f}")
     axes[2].axhline(3.0, color="#111827", ls="--", lw=1.5, label="True $v_c = 3.0$ mm/ms")
-    axes[2].set_xlabel("AdamW Iteration")
+    axes[2].set_xlabel("AdamW Iteration (0 = init)")
     axes[2].set_ylabel("Conduction Speed [mm/ms]")
-    axes[2].set_title(f"c. CubicHermite Delay AD ($v_c \\to {res['cv_final']:.2f}$)", fontsize=10.5)
-    axes[2].legend(fontsize=8.2, loc="lower right")
+    axes[2].set_title(f"c. CubicHermite AD (best={res['cv_final']:.2f}, last={cv_last:.2f})", fontsize=9.8)
+    axes[2].legend(fontsize=7.8, loc="lower right")
     axes[2].grid(alpha=0.25)
 
     fig.tight_layout()

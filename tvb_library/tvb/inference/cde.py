@@ -136,6 +136,63 @@ def _normalize_attn_type(attn_type: Optional[Any]) -> str:
     return s
 
 
+def _raise_unknown_kwargs(label: str, unknown: List[str], valid: Sequence[str]) -> None:
+    import difflib
+
+    hints: List[str] = []
+    valid_list = sorted(set(valid))
+    for k in unknown:
+        close = difflib.get_close_matches(k, valid_list, n=2, cutoff=0.5)
+        if close:
+            hints.append(f"{k!r} (did you mean {', '.join(repr(c) for c in close)}?)")
+        else:
+            hints.append(repr(k))
+    raise TypeError(
+        f"Unexpected {label}: {', '.join(hints)}. Valid keys: {valid_list}"
+    )
+
+
+def _resolve_train_aliases(kwargs: Dict[str, Any], cfg: Dict[str, Any]) -> None:
+    alias_map = {
+        "n_iter": "n_epochs",
+        "epochs": "n_epochs",
+        "lr": "learning_rate",
+        "val_frac": "validation_fraction",
+        "grad_clip": "clip_norm",
+    }
+    seen_dst: Dict[str, str] = {}
+    for src, dst in alias_map.items():
+        if src not in kwargs:
+            continue
+        src_val = kwargs.pop(src)
+        if src_val is None:
+            continue
+        if dst in kwargs and kwargs[dst] is not None:
+            raise ValueError(
+                f"Conflicting training kwargs: {src!r} and {dst!r} both specify {dst!r}."
+            )
+        if dst in seen_dst:
+            raise ValueError(
+                f"Conflicting training aliases: {seen_dst[dst]!r} and {src!r} both specify {dst!r}."
+            )
+        kwargs[dst] = src_val
+        seen_dst[dst] = src
+
+    if "early_stopping" in kwargs:
+        es = kwargs.pop("early_stopping")
+        if es is not None:
+            if "patience" in kwargs and kwargs["patience"] is not None:
+                raise ValueError(
+                    "Conflicting training kwargs: 'early_stopping' and 'patience' cannot both be set."
+                )
+            kwargs["patience"] = (cfg["patience"] if es else 0) if isinstance(es, bool) else int(es)
+
+    unknown = sorted(set(kwargs.keys()) - set(cfg.keys()))
+    if unknown:
+        valid = set(cfg.keys()) | set(alias_map.keys()) | {"early_stopping"}
+        _raise_unknown_kwargs("training kwargs", unknown, sorted(valid))
+
+
 def _parse_train_kwargs(config: Any = None, **kwargs: Any) -> Dict[str, Any]:
     cfg: Dict[str, Any] = {
         "n_epochs": 200,
@@ -153,35 +210,18 @@ def _parse_train_kwargs(config: Any = None, **kwargs: Any) -> Dict[str, Any]:
     }
     if config is not None:
         if isinstance(config, dict):
+            unknown_cfg = sorted(set(config.keys()) - set(cfg.keys()))
+            if unknown_cfg:
+                _raise_unknown_kwargs("training config keys", unknown_cfg, sorted(cfg.keys()))
             for k, v in config.items():
-                if k in cfg and v is not None:
+                if v is not None:
                     cfg[k] = v
         else:
             for k in list(cfg.keys()):
                 if hasattr(config, k):
                     cfg[k] = getattr(config, k)
 
-    # Compatibility aliases (tvbl/cde.py -> Step 4)
-    alias_map = {
-        "n_iter": "n_epochs",
-        "epochs": "n_epochs",
-        "lr": "learning_rate",
-        "val_frac": "validation_fraction",
-        "grad_clip": "clip_norm",
-    }
-    for src, dst in alias_map.items():
-        if src in kwargs and dst not in kwargs:
-            kwargs[dst] = kwargs.pop(src)
-        else:
-            kwargs.pop(src, None)
-
-    if "early_stopping" in kwargs:
-        es = kwargs.pop("early_stopping")
-        if "patience" not in kwargs:
-            if isinstance(es, bool):
-                kwargs["patience"] = cfg["patience"] if es else 0
-            else:
-                kwargs["patience"] = int(es)
+    _resolve_train_aliases(kwargs, cfg)
 
     for k in list(cfg.keys()):
         if k in kwargs and kwargs[k] is not None:

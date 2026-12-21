@@ -2476,7 +2476,7 @@ def test_vulkan_sbi_monte_carlo_device_chunking_and_multi_batch_single_pass(gpu_
     post, bank_online = sbi_train_online(
         ns, prior, feature_pipeline=fpipe, n_sims=16, chunk_size=0,
         estimator="MDN", estimator_kwargs={"n_components": 2, "hidden_dims": [16]},
-        train_kwargs={"max_epochs": 5, "batch_size": 8},
+        train_kwargs={"n_epochs": 5, "batch_size": 8},
         seed=11, noise_seed=23, backend="cpp", return_bank=True,
         n_steps=20, monitors=mons, device=gpu_dev,
     )

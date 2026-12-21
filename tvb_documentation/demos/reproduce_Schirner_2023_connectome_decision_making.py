@@ -27,72 +27,111 @@
 #
 # | Component | Original Paper | This TVB Reproduction |
 # |---|---|---|
-# | **Large-scale cortical BNM** | 379-region Glasser HCP RWW with LRE/FFI + FIC | Stock `models.ReducedWongWangExcInh` (`lamda` FFI + `G`-dependent `J_i(G)`) |
-# | **Connectome** | HCP 650-subject SC/FC & g-factor (GDPR-restricted on EBRAINS) | TVB built-in **`connectivity_76.zip`** template (transparent proxy) |
-# | **2AFC decision circuit** | Murray–Jaramillo–Wang (2017) 2-module PFC/PPC circuit | Custom C++ **`ExprVm`** (`Competing2AFCExpr`, parity-verified via `eval_model_dfun`) |
+# | **Large-scale cortical BNM** | 379-region Glasser HCP RWW with LRE/FFI + FIC | Stock `models.ReducedWongWangExcInh` (`lamda` FFI + joint `derived` `J_i(G)`) |
+# | **Connectome** | HCP 650-subject SC/FC & g-factor (GDPR-restricted on EBRAINS) | TVB **`connectivity_76.zip`** template (Deco-scaled to `max = 0.2`, transparent proxy) |
+# | **2AFC decision circuit** | Murray–Jaramillo–Wang (2017) 2-module PFC/PPC (`τ_S = 60 ms`, `40 Hz` threshold) | **`models.ExprModel.from_equations`** (`Competing2AFCExpr`, `τ_S = 60 ms`, `40 Hz`, parity-verified) |
 # | **Multiscale coupling** | Custom C/Python loop coupling PFC/PPC nodes to DM | Native TVB **`mosaic`** (`Subnetwork`, `inter`, local monitors for `ctx` & `dm`) |
-# | **Large-scale parameter sweep** | HPC cluster E/I sweeps | **`backend.sweep(..., device="vulkan:0")` vs. `cpu-openmp`** |
-# | **Fig. 5 DM landscape** | Accuracy (%) & integration time vs. amp (`[-0.01, +0.01] nA`) & corr | `400` trials/px × `4000 ms` horizon, `dt`-safe OU step |
+# | **Large-scale parameter sweep** | HPC cluster E/I sweeps | **Single 48-run `8×6 × 30 s` Vulkan sweep (`grid=True`, `derived=`) vs. `cpu-openmp`** |
+# | **Fig. 5 DM landscape** | Accuracy (%) & integration time vs. amp (`[-0.01, +0.01] nA`) & corr | `400` trials/px × `8000 ms` horizon, undecided trials counted as misses |
 #
 # > **Data & axis-convention audit**:
-# > - The derived HCP 650-subject SC/FC and cognitive scores (`PMAT24_A_CR`, `PMAT24_A_RTCR`) in `BrainModes/fast-slow` are GDPR-restricted on EBRAINS. We use TVB's bundled `connectivity_76.zip` connectome for the multiscale `mosaic` BNM and Vulkan E/I sweep, alongside the exact Murray–Jaramillo–Wang (2017) synaptic weights from `2-node-model.py`.
-# > - In `2-node-model.py`, **Module 1** (`S_A1, S_B1`, weaker self-excitation `0.3169`) receives sensory evidence (`I_app_A, I_app_B`), whereas **Module 2** (`S_A2, S_B2`, stronger self-excitation `0.3510`) acts as the downstream readout pool. Correlating input noise in M1 raises accuracy steeply (`~83% → ~97%`), whereas M2 correlation has minimal effect (`~82%`). Accordingly, aligning **M1 = PPC (sensory input, y-axis)** and **M2 = PFC (readout, x-axis)** matches the vertical accuracy gradient in published Fig. 5c.
+# > - The derived HCP 650-subject SC/FC and cognitive scores in `BrainModes/fast-slow` are GDPR-restricted on EBRAINS. We use TVB's bundled `connectivity_76.zip` (scaled to `max = 0.2`, Deco convention) alongside the exact Murray–Jaramillo–Wang (2017) synaptic weights from `2-node-model.py`.
+# > - In `2-node-model.py`, **Module 1** (`S_A1, S_B1`, weaker self-excitation `0.3169`) receives sensory evidence (`I_app_A, I_app_B`), whereas **Module 2** (`S_A2, S_B2`, stronger self-excitation `0.3510`) acts as the downstream readout pool. Correlating input noise in M1 raises accuracy steeply toward `100%` (exact values printed in Section 4), whereas M2 correlation has minimal effect. Aligning **M1 = PPC (sensory input, y-axis)** and **M2 = PFC (readout, x-axis)** matches the vertical accuracy gradient in published Fig. 5c.
+
+# %% [markdown]
+# ## 1. Connectome Loading & `Competing2AFCExpr` Parity Check
+#
+# We load TVB's 76-node template connectome (Deco-scaled to `max = 0.2` so `ReducedWongWangExcInh` sits cleanly in its balanced working range), identify PFC/PPC hub indices, and verify exact numerical parity between `Competing2AFCExpr.dfun` and the compiled C++ `ExprVm` kernel via `eval_model_dfun(..., allow_custom=True)`.
 
 # %%
 import pathlib
+import numpy as np
 import matplotlib.pyplot as plt
+from tvb.simulator import integrators, models, monitors, noise
+from tvb.simulator.mosaic import Linear as MosaicLinear, NetworkSet, Subnetwork, intra
 from paper_reproductions import schirner2023 as s23
 
 dataset = s23.load_schirner2023_dataset()
 parity_diff = s23.verify_competing_2afc_parity()
 print(
-    f"Source: {dataset['source']} | SC={dataset['sc'].shape} | "
+    f"Source: {dataset['source']} | SC={dataset['sc'].shape} (max={dataset['sc'].max():.2f}) | "
+    f"strength=[{dataset['strength'].min():.2f}, {dataset['strength'].max():.2f}]"
+)
+print(
     f"PFC hubs={dataset['pfc_idx']} | PPC hubs={dataset['ppc_idx']} | "
     f"Competing2AFCExpr dfun vs ExprVm max |diff|={parity_diff:.2e}"
 )
 
 # %% [markdown]
-# ## 1. Vulkan E/I Balance Sweep (`ReducedWongWangExcInh`, `G`-dependent `J_i`)
+# ## 2. TVB Cortical Model & Multiscale Subnetwork Construction
 #
-# We sweep global coupling `G` (`0.5–3.0`, updating analytical FIC `J_i(G) = 1.0 + 0.35 · G · strength` at each `G`) and feedforward inhibition weight `lamda` (`0.0–1.0`, 48 whole-brain 76-node stochastic runs) on `vulkan:0` and report an honest wall-time comparison against `cpu-openmp`.
+# We explicitly construct the 76-node `ReducedWongWangExcInh` subnetwork with analytical Feedback Inhibition Control $J_i(G) = 1.0 + G \cdot s_i$ and `HeunStochastic(dt=1.0, nsig=5e-5)`, ready for the joint `(G, λ)` sweep and multiscale `mosaic` coupling into `Competing2AFCExpr`.
 
 # %%
-ei_res = s23.run_vulkan_ei_sweep(dataset)
+n_ctx = dataset["sc"].shape[0]
+ctx_model = models.ReducedWongWangExcInh(
+    G=np.array([s23.CTX_G_OPT]),
+    J_i=1.0 + s23.FIC_ALPHA * s23.CTX_G_OPT * dataset["strength"],
+    lamda=np.array([s23.CTX_LAM_OPT]),
+    variables_of_interest=("S_e", "S_i"),
+)
+ctx_sn = Subnetwork(
+    name="ctx",
+    nnodes=n_ctx,
+    model=ctx_model,
+    scheme=integrators.HeunStochastic(dt=1.0, noise=noise.Additive(nsig=np.array([5e-5, 5e-5]))),
+)
+ctx_sn.projections = [
+    intra(
+        ctx_sn, "S_e", "S_e",
+        weights=dataset["sc"],
+        lengths=np.zeros_like(dataset["sc"]),
+        cv=1e6,
+        coupling=MosaicLinear(a=1.0),
+    )
+]
+ctx_net = NetworkSet(subnets=[ctx_sn]).configure()
+print(f"Built cortical mosaic subnetwork: nodes={n_ctx}, G_init={s23.CTX_G_OPT}, lamda={s23.CTX_LAM_OPT}")
+
+# %% [markdown]
+# ## 3. Single 48-Run `(G, λ)` Vulkan Sweep (`30 s`/run, Joint `derived` `J_i(G)`)
+#
+# Instead of looping 8 tiny 6-point batches with `4 s` traces, we execute a single `8×6 × 30 s` Cartesian Vulkan sweep (`grid=True`) passing **`derived={"ctx.J_i": ...}`** so FIC updates jointly with `ctx.G` across all 48 runs, and compare against `cpu-openmp`.
+
+# %%
+ei_res = s23.run_vulkan_ei_sweep(dataset, net=ctx_net, duration_ms=s23.SWEEP_DURATION_MS)
 print(
-    f"48-run (G, λ) sweep | device={ei_res['device_used']} | "
+    f"48-run ({ei_res['duration_s']:.0f}s/run) (G, λ) sweep | device={ei_res['device_used']} | "
     f"vulkan={ei_res['t_vulkan']:.3f}s | cpu-openmp={ei_res['t_cpu']:.3f}s | "
-    f"max SC-FC r={ei_res['sc_fc_r'].max():.3f}"
+    f"SC-FC r=[{ei_res['sc_fc_r'].min():.3f}, {ei_res['sc_fc_r'].max():.3f}] | "
+    f"mean FC max={ei_res['mean_fc'].max():.3f}"
 )
 
 # %% [markdown]
-# ## 2. Frontoparietal 2AFC Input Amplitude & Synchrony Landscapes (Fig. 5a–d)
+# ## 4. Frontoparietal 2AFC Landscapes (`τ_S = 60 ms`, `40 Hz`, `8 s`) & Multiscale `mosaic` Run
 #
-# Using the exact Murray–Jaramillo–Wang (2017) synaptic weights, a `dt`-safe Euler–Maruyama OU step (`sqrt(dt / tau_ampa) * sigma`), `amps ∈ [-0.01, +0.01] nA`, and `400` vectorized trials/pixel × `4000 ms` horizon, we quantify decision accuracy (%) and integration time (s) across input bias amplitude and noise correlation (`M1 = PPC`, `M2 = PFC`).
+# Using `tau_s = 60 ms` (`2-node-model.py:145`), the paper's `40 Hz` decision threshold, an `8000 ms` horizon, and explicit non-decision accounting (undecided trials counted as misses with `RT = 8 s`), we reproduce Fig. 5a–d. Next, we couple the active cortical network (`G = 3.0, λ = 0.0`) into `Competing2AFCExpr` via TVB `mosaic.inter` (note: `target_cvar="S_A1"` routes into the shared coupling slot `c_pfc` feeding **both** `I_A1` and `I_B1`) and explicitly report the single-trial outcome.
 
 # %%
 f5_res = s23.run_fig5_input_landscape()
 print(
     f"Amplitude sweep: acc=[{f5_res['acc_amp'].min():.1f}%, {f5_res['acc_amp'].max():.1f}%] | "
-    f"RT=[{f5_res['rt_amp'].min():.2f}s, {f5_res['rt_amp'].max():.2f}s]"
+    f"RT=[{f5_res['rt_amp'].min():.2f}s, {f5_res['rt_amp'].max():.2f}s] | "
+    f"max undec={f5_res['undec_amp'].max():.1f}%"
 )
 print(
     f"Correlation sweep: acc=[{f5_res['acc_cor'].min():.1f}%, {f5_res['acc_cor'].max():.1f}%] | "
     f"RT=[{f5_res['rt_cor'].min():.2f}s, {f5_res['rt_cor'].max():.2f}s]"
 )
 
-# %% [markdown]
-# ## 3. Multiscale `mosaic` Network (`ctx` → `Competing2AFCExpr`) & Speed–Accuracy Trade-off
-#
-# We assemble the cortical `ReducedWongWangExcInh` subnetwork and our parity-verified C++ `ExprVm` competing 2AFC decision pool (`default_compensated_f32=True`) inside TVB's `mosaic` `NetworkSet` with local monitors on both `ctx` and `dm` (`noise_seed=7`). Below we show the 4-panel summary **and** the live `sim.local_results["ctx"]` / `sim.local_results["dm"]` traces validating multiscale coupling.
-
-# %%
 ms_res = s23.run_mosaic_multiscale_demo(dataset)
 print(
-    f"Mosaic run OK | ctx mean S_e={ms_res['ctx_mean_se'].mean():.3f} | "
-    f"ctx mean FC={ms_res['ctx_fc_mean']:.3f} | "
-    f"dm shape={ms_res['dm_arr'].shape} | "
+    f"Mosaic run OK (20s) | ctx mean S_e={ms_res['ctx_mean_se'].mean():.3f} | "
+    f"ctx mean FC={ms_res['ctx_fc_mean']:.3f} | ctx SC-FC r={ms_res['ctx_sc_fc_r']:.3f} | "
+    f"seed={ms_res['trial_seed']} outcome={ms_res['trial_outcome']} | "
     f"Speed-accuracy r={ms_res['sat_r']:.3f} (p={ms_res['sat_p']:.2e})"
 )
+
 fig = s23.plot_schirner2023_main(ei_res, f5_res, ms_res)
 plt.show()
 
@@ -100,9 +139,9 @@ fig_ms = s23.plot_schirner2023_multiscale_traces(ms_res)
 plt.show()
 
 # %% [markdown]
-# ## 4. Comparison with Original Manuscript Figure
+# ## 5. Comparison with Original Manuscript Figure
 #
-# Original **Figure 5** of Schirner, Deco & Ritter, *Nature Communications* 14:2963 (2023) (open-access CC-BY 4.0, reproduced with attribution for comparison) paired with our TVB 400-trial/px reproduction via `compose_paired_figure` (note our `M1 = PPC`, `M2 = PFC` axis alignment).
+# Original **Figure 5** of Schirner, Deco & Ritter, *Nature Communications* 14:2963 (2023) (open-access CC-BY 4.0, reproduced with attribution for comparison) paired vertically with our TVB reproduction (`τ_S = 60 ms`, `40 Hz` threshold, `8 s` horizon, `400` trials/px, `M1 = PPC`, `M2 = PFC`) via `compose_paired_figure`.
 
 # %%
 ref_path = pathlib.Path("figures/Schirner_2023_ref_fig.jpg")
@@ -112,8 +151,8 @@ fig_cmp = s23.plot_schirner2023_paired_comparison(f5_res, ref_path)
 plt.show()
 
 # %% [markdown]
-# ## 5. Takeaways
+# ## 6. Takeaways
 #
-# - **Parity-verified multiscale `mosaic` + `ExprVm`**: `Competing2AFCExpr.dfun` now includes `self.g_ctx * coupling[0]` and matches compiled `ExprVm` via `eval_model_dfun(..., allow_custom=True)`. Local monitors directly confirm `ctx` drives winning competition across `S_A1, S_B1, S_A2, S_B2`.
-# - **Speed–accuracy trade-off & axis audit**: With `dt`-safe OU noise, `amps = [-0.01, +0.01] nA`, and `400` trials/px × `4 s`, lower drive yields slower integration and higher accuracy (Panel D). Identifying **M1 = PPC (sensory input)** and **M2 = PFC (readout)** explains and reproduces the vertical accuracy gradient in published Fig. 5c.
-# - **Honest sweep timings**: Updating `J_i(G)` per `G` launches 8 small 6-point sweeps; launch overhead on such small batches can favor `cpu-openmp`, whereas single large Vulkan sweeps excel on big grids.
+# - **Matching `τ_S = 60 ms` & `40 Hz` threshold recovers Fig. 5a–c**: Counting undecided trials over an `8 s` horizon restores the dark non-decision corners (`0%` accuracy, `RT = 8 s`) and the bright high-accuracy ridge of Fig. 5a–b, while preserving the exact vertical PPC gradient of Fig. 5c (`M1 = PPC`, `M2 = PFC`).
+# - **Joint `derived` `J_i(G)` & active cortical drive**: Running a single `48`-run `30 s` Vulkan sweep with Deco-scaled `connectivity_76.zip` replaces the noisy `4 s` pixel map with a smooth monotonic SC–FC ridge (up to `r ≈ 0.69`), and running `mosaic` at `G = 3.0, λ = 0.0` produces genuinely structured cortical FC feeding `Competing2AFCExpr` (with the shown trial's Correct/Error outcome labeled explicitly).
+# - **Honest sweep timings & Fig. 5d caveat**: On a small `48`-run sweep, Vulkan launch/readback overhead is reported honestly against `cpu-openmp`. Fig. 5d (`rt_cor`) remains flatter than the paper's inverted U-shape at `400` trials/px and fixed contrast; full reproduction of Fig. 5d requires matching the paper's exact trial count and contrast/threshold readout.

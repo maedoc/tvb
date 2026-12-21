@@ -37,6 +37,7 @@ import scipy.sparse as sp
 from matplotlib.gridspec import GridSpec
 from scipy import signal
 
+from tvb.analyzers.spectral import compute_welch_psd
 from tvb.basic.neotraits.api import Final, List as TraitList, NArray, Range
 from tvb.simulator import integrators, models, monitors
 from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork, intra
@@ -286,7 +287,7 @@ def _draw_field_schematic(ax: plt.Axes) -> None:
     ax.text(5.5, -1.32, r"$f_{21}(x, X) = \mu_{21}\,\delta(x - x_2)\delta(X - x_1)$",
             ha="center", va="top", fontsize=10.5, color="#7f1d1d")
 
-    ax.text(5.5, -0.22, r"$d = |x_2 - x_1|, \quad \tau = d / v$",
+    ax.text(5.5, -0.35, r"$d = |x_2 - x_1|, \quad \tau = d / v$",
             ha="center", va="top", fontsize=9.2, color="#374151")
     ax.set_title("A. 1D Neural Field with Two-Point Heterogeneous Delay (Fig. 1)", fontsize=11, pad=8)
 
@@ -305,7 +306,7 @@ def plot_fig1_architecture_and_greens() -> plt.Figure:
 
     ax2.plot(k, g_exact_0, lw=2.0, color="#111827", label=r"Exact $2\pi\tilde{G}(k, 0) = [1+(\sigma k)^2]^{-1}$")
     ax2.plot(k, g_exact_delay, lw=1.8, ls="-.", color="#2563eb", label=r"Exact $\mathrm{Re}[2\pi\tilde{G}(k, \omega)]$ ($\omega/c = 1.0\,k$)")
-    ax2.plot(k, g_diff, lw=1.8, ls="--", color="#dc2626", label=r"Diffusive approx. $1 - \sigma^2 k^2$ (Eq. 2.11)")
+    ax2.plot(k, g_diff, lw=1.8, ls="--", color="#dc2626", label=r"Diffusive approx. $1 - \sigma^2 k^2$ ($\omega=0$, Eq. 2.11)")
     ax2.axhline(0.0, color="#9ca3af", lw=0.8)
     ax2.set_xlim(0.0, 2.2)
     ax2.set_ylim(0.2, 1.08)
@@ -468,7 +469,7 @@ def plot_fig2_stability_surface(res: Dict[str, object]) -> plt.Figure:
     ax_cs.set_xlim(0.1, 1.1)
     ax_cs.set_ylim(0.0, 1.8)
     ax_cs.set_xlabel(r"Antisymmetric strength $\mu = \mu_{12} = -\mu_{21}$")
-    ax_cs.set_ylabel(r"Critical delay $\tau$")
+    ax_cs.set_ylabel(r"Critical delay $\tau$ (ms)")
     ax_cs.set_title(r"B. Cross-Section at $\epsilon = 0.1\ \mathrm{ms}^{-1}$ (Eq. 3.5)", fontsize=10.5)
     ax_cs.legend(fontsize=8, loc="upper right")
     ax_cs.grid(alpha=0.25)
@@ -477,8 +478,19 @@ def plot_fig2_stability_surface(res: Dict[str, object]) -> plt.Figure:
     ax_tr = fig.add_subplot(gs[1, 1])
     for label, info in res["traces"].items():
         if label.startswith("U:"):
-            mask = info["t"] <= 12.0
-            ax_tr.plot(info["t"][mask], np.clip(info["x1"][mask], -0.92, 0.92), lw=1.6, ls="--", color=info["color"], label=label)
+            abs_x = np.abs(info["x1"])
+            hit = np.flatnonzero(abs_x >= 0.96)
+            end = int(hit[0]) + 1 if hit.size else len(abs_x)
+            t_u = info["t"][:end]
+            x_u = np.clip(info["x1"][:end], -0.96, 0.96)
+            ax_tr.plot(t_u, x_u, lw=1.6, ls="--", color=info["color"], label=label)
+            ax_tr.annotate(
+                "diverges",
+                xy=(t_u[-1], x_u[-1]),
+                xytext=(min(t_u[-1] + 2.5, 36.0), 0.78),
+                fontsize=7.6, color=info["color"],
+                arrowprops=dict(arrowstyle="->", color=info["color"], lw=0.9),
+            )
         else:
             ax_tr.plot(info["t"], info["x1"], lw=1.4, color=info["color"], label=label)
     ax_tr.set_xlim(0.0, 45.0)
@@ -544,7 +556,7 @@ def plot_fig3_dispersion_relation(
     ax_b.set_yticks([-1, 0, 1, 2])
     ax_b.set_xticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4])
     ax_b.set_xlabel(r"$k$", fontsize=11)
-    ax_b.set_ylabel(r"Mode growth / $\mu\cos(kd)$", fontsize=10)
+    ax_b.set_ylabel(r"Damping $Dk^2+\epsilon$ / $\mu\cos(kd)$", fontsize=10)
     ax_b.text(-0.14, 1.85, "(b)", fontsize=11, fontstyle="italic", va="top")
     ax_b.legend(fontsize=8.3, loc="upper center", bbox_to_anchor=(0.5, -0.22), frameon=False, ncol=3)
     ax_b.spines["top"].set_visible(False)
@@ -584,7 +596,7 @@ def _simulate_gfp(
     discard = int(5000.0 / dt)
     sig = y[discard:, 0, :, 0]
     fs = 1000.0 / dt
-    f, pxx = signal.welch(sig, fs=fs, nperseg=32768, axis=0)
+    f, pxx = compute_welch_psd(sig, fs=fs, nperseg=32768, axis=0)
     return f, pxx.mean(axis=1), bname
 
 

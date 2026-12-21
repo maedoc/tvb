@@ -3,24 +3,23 @@
 
 Whole-brain modeling of the differential influences of amyloid-beta and tau in
 Alzheimer's disease.
-Uses heterogeneous ``models.SupHopf``, tau-scaled SC disconnection, RTX 4090 Vulkan
-2D grid sweep (``grid=True, device="vulkan:0"``), ``apply_balloon_windkessel`` BOLD
-simulation, ``tvb.simulator.fit`` fine-tuning (``FitProblem`` + ``ScipyOptimizer``
-when available, plus Nelder-Mead protein-burden refinement), and BOLD FC / phFCD KS
-landscape comparisons across HC, MCI, and AD stages.
+Uses heterogeneous ``models.SupHopf``, optional tau-scaled SC disconnection proxy,
+a 2D Vulkan grid sweep (``grid=True, device="vulkan:0"``),
+``apply_balloon_windkessel(..., preset="stephan2007_3t")`` BOLD synthesis,
+``tvb.analyzers.fcd`` (``compute_fc``, ``compute_ph_fcd``, ``fcd_ks_distance``),
+and ``tvb.simulator.fit`` neural-FC ``G_opt`` optimization fed directly into the
+HC/MCI/AD stage ablations.
 """
 
 from __future__ import annotations
 
 import os
-import time
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
-from scipy.signal import butter, filtfilt, hilbert
-from scipy.stats import ks_2samp, pearsonr
+from scipy.stats import pearsonr
 
-from tvb.analyzers.fmri_balloon import apply_balloon_windkessel
+from tvb.analyzers import fcd, fmri_balloon
 from tvb.datatypes import connectivity
 from tvb.simulator import (
     backend,
@@ -36,7 +35,9 @@ from paper_reproductions.data_utils import compose_paired_figure
 
 # Resting-state fMRI Hopf carrier frequency: 0.05 Hz in rad/ms (~3.14e-4 rad/ms)
 OMEGA_RS_RAD_MS = 2.0 * np.pi * 0.05e-3
-TRUE_PARAMS = {"a0": -0.05, "b_abeta": 0.22, "b_tau": -0.18, "c_tau": 1.10, "G": 0.28}
+TRUE_PARAMS = {"a0": -0.08, "b_abeta": 0.16, "b_tau": -0.14, "c_tau": 0.80, "G": 0.45}
+BOLD_PRESET = "stephan2007_3t"
+TR_MS = 720.0
 
 REF_FIG_CANDIDATES = (
     "figures/Patow_2023_ref_fig.jpg",
@@ -45,8 +46,8 @@ REF_FIG_CANDIDATES = (
 OUT_FIG_PATH = "tvb_documentation/demos/figures/reproduce_Patow_2023_alzheimers_abeta_tau.png"
 
 
-def _upper_tri(mat: np.ndarray) -> np.ndarray:
-    idx = np.triu_indices(mat.shape[0], k=1)
+def _upper_tri(mat: np.ndarray, k: int = 1) -> np.ndarray:
+    idx = np.triu_indices(mat.shape[0], k=k)
     return mat[idx]
 
 
@@ -57,12 +58,10 @@ def _normalize_sc(w: np.ndarray) -> np.ndarray:
 
 
 def _build_protein_maps(labels: np.ndarray, centres: np.ndarray) -> dict:
-    """Construct anatomically motivated synthetic A-beta & tau stage maps (proxy for ADNI)."""
+    """Construct Braak-staged synthetic A-beta & tau maps (proxy for ADNI PET)."""
     n = len(labels)
     lbls = [str(x).upper() for x in labels]
-    # A-beta: diffuse association cortex (DMN, precuneus, prefrontal, cingulate)
     ab_base = np.zeros(n, dtype=np.float64)
-    # Tau: Braak-like limbic/temporal seed -> parietal -> neocortex
     tau_base = np.zeros(n, dtype=np.float64)
     for i, s in enumerate(lbls):
         if any(k in s for k in ("PFC", "CC", "PC", "PF", "TCC", "IP")):
@@ -77,7 +76,6 @@ def _build_protein_maps(labels: np.ndarray, centres: np.ndarray) -> dict:
             tau_base[i] = 0.55
         else:
             tau_base[i] = 0.22
-    # Smooth subtly by Euclidean distance so burdens are spatially autocorrelated
     dmat = np.linalg.norm(centres[:, None, :] - centres[None, :, :], axis=-1)
     kern = np.exp(-(dmat / 35.0) ** 2)
     kern /= kern.sum(axis=1, keepdims=True)
@@ -85,10 +83,11 @@ def _build_protein_maps(labels: np.ndarray, centres: np.ndarray) -> dict:
     tau_base = kern @ tau_base
     ab_base = (ab_base - ab_base.min()) / (np.ptp(ab_base) + 1e-12)
     tau_base = (tau_base - tau_base.min()) / (np.ptp(tau_base) + 1e-12)
+    # Realistic Braak staging: amyloid accumulates strongly by MCI while tau surges in AD
     return {
-        "HC": {"abeta": 0.22 * ab_base, "tau": 0.14 * tau_base},
-        "MCI": {"abeta": 0.68 * ab_base, "tau": 0.42 * tau_base},
-        "AD": {"abeta": 0.88 * ab_base, "tau": 0.92 * tau_base},
+        "HC": {"abeta": 0.20 * ab_base, "tau": 0.10 * tau_base},
+        "MCI": {"abeta": 0.75 * ab_base, "tau": 0.22 * tau_base},
+        "AD": {"abeta": 0.90 * ab_base, "tau": 0.95 * tau_base},
     }
 
 
@@ -109,34 +108,20 @@ def load_patow_template_data() -> dict:
     }
 
 
-def _compute_bold_and_metrics(x_ts: np.ndarray, dt_ms: float, tr_ms: float = 720.0) -> tuple:
-    """Convert neural ``(T, N)`` activity to BOLD via Balloon-Windkessel, then FC & FCD."""
+def _compute_bold_and_metrics(x_ts: np.ndarray, dt_ms: float, tr_ms: float = TR_MS) -> tuple:
+    """Convert neural ``(T, N)`` activity to BOLD via ``stephan2007_3t`` preset, then FC & phFCD."""
     x_safe = np.clip(np.nan_to_num(x_ts, nan=0.0, posinf=2.0, neginf=-2.0), -2.0, 2.0)
-    _, bold = apply_balloon_windkessel(x_safe, dt_ms=dt_ms, tr_ms=tr_ms, drive_scale=0.8, substeps=2)
+    _, bold = fmri_balloon.apply_balloon_windkessel(
+        x_safe, dt_ms=dt_ms, tr_ms=tr_ms, preset=BOLD_PRESET, drive_scale=0.8, substeps=2
+    )
     bold = np.nan_to_num(bold, nan=0.0)
     burn = min(15, bold.shape[0] // 5)
     b = bold[burn:]
-    b = b - b.mean(axis=0, keepdims=True)
-    fc = np.corrcoef(b.T)
-    fc = np.nan_to_num(fc, nan=0.0)
-    np.fill_diagonal(fc, 1.0)
-    # Phase FCD (Hilbert instantaneous phase synchrony cosine across time)
-    fs = 1000.0 / tr_ms
-    nyq = 0.5 * fs
-    lo = max(0.01, min(0.02 / nyq, 0.2))
-    hi = min(0.10 / nyq, 0.85)
-    if b.shape[0] > 20 and lo < hi:
-        bb, aa = butter(2, [lo, hi], btype="band")
-        bf = filtfilt(bb, aa, b, axis=0)
-    else:
-        bf = b
-    phase = np.angle(hilbert(bf, axis=0))
-    tri = np.triu_indices(phase.shape[1], k=1)
-    vecs = np.cos(phase[:, tri[0]] - phase[:, tri[1]])
-    norms = np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-12
-    vn = vecs / norms
-    fcd = np.clip(vn @ vn.T, -1.0, 1.0)
-    return bold, fc, fcd
+    fc = fcd.compute_fc(b)
+    fcd_mat, _ = fcd.compute_ph_fcd(
+        b, discard_offset=2, avg_window=3, tr_s=tr_ms / 1000.0, band=(0.02, 0.10)
+    )
+    return bold, fc, fcd_mat
 
 
 def _simulate_suphopf_stage(
@@ -147,7 +132,7 @@ def _simulate_suphopf_stage(
     sim_len_ms: float = 140000.0,
     seed: int = 123,
 ) -> tuple:
-    """Run one stochastic heterogeneous ``SupHopf`` simulation and return ``(bold, fc, fcd)``."""
+    """Run one stochastic heterogeneous ``SupHopf`` simulation and return ``(neural_fc, bold, fc, fcd)``."""
     n_reg = data["n_regions"]
     sc = connectivity.Connectivity(
         weights=w_eff,
@@ -157,7 +142,6 @@ def _simulate_suphopf_stage(
         speed=np.array([10.0]),
     )
     sc.configure()
-    # Resting-state fMRI scale (0.05 Hz in rad/ms); note SupHopf.omega Range docstring notes this.
     omega = np.full(n_reg, OMEGA_RS_RAD_MS, dtype=np.float64)
     rng = np.random.default_rng(seed)
     ic = rng.normal(0.0, 0.08, size=(1, 2, n_reg, 1))
@@ -175,27 +159,13 @@ def _simulate_suphopf_stage(
     sim.configure()
     _, y = sim.run(simulation_length=sim_len_ms)[0]
     x_ts = np.asarray(y[:, 0, :, 0], dtype=np.float64)
-    return _compute_bold_and_metrics(x_ts, dt_ms=100.0, tr_ms=720.0)
-
-
-def generate_synthetic_cohort_targets(data: dict) -> dict:
-    """Create ground-truth HC/MCI/AD target FC & FCD (transparent synthetic ADNI proxy)."""
-    targets = {}
-    true_params = dict(TRUE_PARAMS)
-    for idx, stage in enumerate(("HC", "MCI", "AD")):
-        ab = data["stages"][stage]["abeta"]
-        tau = data["stages"][stage]["tau"]
-        a_vec = true_params["a0"] + true_params["b_abeta"] * ab + true_params["b_tau"] * tau
-        w_eff = data["weights_norm"] * np.exp(-true_params["c_tau"] * 0.5 * (tau[:, None] + tau[None, :]))
-        bold, fc, fcd = _simulate_suphopf_stage(
-            data, a_vec, w_eff, true_params["G"], sim_len_ms=140000.0, seed=100 + idx
-        )
-        targets[stage] = {"bold": bold, "fc": fc, "fcd": fcd, "a_true": a_vec, "w_eff": w_eff}
-    return {"stages": targets, "true_params": true_params}
+    neural_fc = fcd.compute_fc(x_ts[min(150, len(x_ts) // 5) :])
+    bold, fc, fcd_mat = _compute_bold_and_metrics(x_ts, dt_ms=100.0, tr_ms=TR_MS)
+    return neural_fc, bold, fc, fcd_mat
 
 
 def _fcd_ks_distance(fcd_sim: np.ndarray, fcd_emp: np.ndarray) -> float:
-    return float(ks_2samp(_upper_tri(fcd_sim), _upper_tri(fcd_emp)).statistic)
+    return float(fcd.fcd_ks_distance(_upper_tri(fcd_sim, k=3), _upper_tri(fcd_emp, k=3)))
 
 
 def _fc_pearson(fc_sim: np.ndarray, fc_emp: np.ndarray) -> float:
@@ -206,12 +176,32 @@ def _fc_pearson(fc_sim: np.ndarray, fc_emp: np.ndarray) -> float:
     return 0.0 if not np.isfinite(r) else r
 
 
-def run_vulkan_2d_grid_sweep(data: dict, targets: dict) -> dict:
-    """Stochastic 2D grid sweep over ``(G, a_0)`` vs HC target FC & phFCD KS on Vulkan.
+def generate_synthetic_cohort_targets(data: dict) -> dict:
+    """Create ground-truth HC/MCI/AD target BOLD FC, neural FC & phFCD (synthetic ADNI proxy)."""
+    targets = {}
+    true_params = dict(TRUE_PARAMS)
+    for idx, stage in enumerate(("HC", "MCI", "AD")):
+        ab = data["stages"][stage]["abeta"]
+        tau = data["stages"][stage]["tau"]
+        a_vec = true_params["a0"] + true_params["b_abeta"] * ab + true_params["b_tau"] * tau
+        w_eff = data["weights_norm"] * np.exp(-true_params["c_tau"] * 0.5 * (tau[:, None] + tau[None, :]))
+        neural_fc, bold, fc, fcd_mat = _simulate_suphopf_stage(
+            data, a_vec, w_eff, true_params["G"], sim_len_ms=140000.0, seed=100 + idx
+        )
+        targets[stage] = {
+            "neural_fc": neural_fc,
+            "bold": bold,
+            "fc": fc,
+            "fcd": fcd_mat,
+            "fcd_offdiag_std": float(np.std(_upper_tri(fcd_mat, k=3))),
+            "a_true": a_vec,
+            "w_eff": w_eff,
+        }
+    return {"stages": targets, "true_params": true_params}
 
-    Uses ``HeunStochastic(dt=1.0)`` on ``vulkan:0`` (auto-promoting ``rng_mode`` to
-    counter-based ``philox`` for massively parallel GPU execution).
-    """
+
+def run_vulkan_2d_grid_sweep(data: dict, targets: dict) -> dict:
+    """Stochastic 2D grid sweep over ``(G, a_0)`` vs HC target FC & phFCD KS on Vulkan."""
     n_reg = data["n_regions"]
     sc = connectivity.Connectivity(
         weights=data["weights_norm"],
@@ -232,9 +222,8 @@ def run_vulkan_2d_grid_sweep(data: dict, targets: dict) -> dict:
     )
     sim.configure()
     rng = np.random.default_rng(7)
-    # Heterogeneous randomized initial phases prevent trivial collapse to (0, 0) for a0 < 0
     ic = rng.normal(0.0, 0.08, size=sim.current_state.shape)
-    g_grid = np.linspace(0.04, 0.60, 12)
+    g_grid = np.linspace(0.08, 0.72, 12)
     a0_grid = np.linspace(-0.22, 0.12, 12)
     sim_len_ms = 120000.0
 
@@ -247,7 +236,6 @@ def run_vulkan_2d_grid_sweep(data: dict, targets: dict) -> dict:
         initial_states=[ic],
         params={"coupling.a": g_grid, "model.a": a0_grid},
     )
-
     key = next(iter(res.tavg))
     traces = np.asarray(res.tavg[key][:, :, 0, :, 0], dtype=np.float64)
     hc_fc = targets["stages"]["HC"]["fc"]
@@ -256,7 +244,7 @@ def run_vulkan_2d_grid_sweep(data: dict, targets: dict) -> dict:
     fc_map = np.zeros((n_g, n_a), dtype=np.float64)
     ks_map = np.zeros((n_g, n_a), dtype=np.float64)
     for m in range(n_g * n_a):
-        _, fc_m, fcd_m = _compute_bold_and_metrics(traces[m], dt_ms=100.0, tr_ms=720.0)
+        _, fc_m, fcd_m = _compute_bold_and_metrics(traces[m], dt_ms=100.0, tr_ms=TR_MS)
         i, j = divmod(m, n_a)
         fc_map[i, j] = _fc_pearson(fc_m, hc_fc)
         ks_map[i, j] = _fcd_ks_distance(fcd_m, hc_fcd)
@@ -268,14 +256,20 @@ def run_vulkan_2d_grid_sweep(data: dict, targets: dict) -> dict:
         "ks_map": ks_map,
         "device_used": res.device_used,
         "gpu_s": float(res.elapsed_seconds),
-        "cpu_s": float(res.elapsed_seconds),
         "n_runs": n_g * n_a,
         "nstep": int(sim_len_ms / 1.0),
     }
 
 
 def _evaluate_model_variant(
-    data: dict, targets: dict, stage: str, b_ab: float, b_tau: float, c_tau: float, n_seeds: int = 5
+    data: dict,
+    targets: dict,
+    stage: str,
+    b_ab: float,
+    b_tau: float,
+    c_tau: float,
+    g_val: float,
+    n_seeds: int = 5,
 ) -> dict:
     """Evaluate a protein-burden model variant across ``n_seeds`` stochastic realizations."""
     ab = data["stages"][stage]["abeta"]
@@ -285,12 +279,12 @@ def _evaluate_model_variant(
     fc_rs, ks_vals = [], []
     fc_last, fcd_last = None, None
     for s_idx in range(n_seeds):
-        _, fc, fcd = _simulate_suphopf_stage(
-            data, a_vec, w_eff, g_val=TRUE_PARAMS["G"], sim_len_ms=140000.0, seed=2023 + s_idx * 31
+        _, _, fc, fcd_mat = _simulate_suphopf_stage(
+            data, a_vec, w_eff, g_val=g_val, sim_len_ms=140000.0, seed=2023 + s_idx * 31
         )
         fc_rs.append(_fc_pearson(fc, targets["stages"][stage]["fc"]))
-        ks_vals.append(_fcd_ks_distance(fcd, targets["stages"][stage]["fcd"]))
-        fc_last, fcd_last = fc, fcd
+        ks_vals.append(_fcd_ks_distance(fcd_mat, targets["stages"][stage]["fcd"]))
+        fc_last, fcd_last = fc, fcd_mat
     return {
         "fc_r": float(np.mean(fc_rs)),
         "fc_r_std": float(np.std(fc_rs)),
@@ -301,8 +295,8 @@ def _evaluate_model_variant(
     }
 
 
-def fit_and_ablate_stages(data: dict, targets: dict, n_seeds: int = 5) -> dict:
-    """Fine-tune ``G`` via ``tvb.simulator.fit.FitProblem`` and compare A-beta vs tau ablations."""
+def build_g_fit_problem(data: dict, targets: dict) -> FitProblem:
+    """Build a modality-matched neural-FC ``FitProblem`` to optimize global coupling ``G``."""
     n_reg = data["n_regions"]
     sc = connectivity.Connectivity(
         weights=data["weights_norm"],
@@ -312,31 +306,40 @@ def fit_and_ablate_stages(data: dict, targets: dict, n_seeds: int = 5) -> dict:
         speed=np.array([10.0]),
     )
     sc.configure()
+    rng = np.random.default_rng(100)
+    ic = rng.normal(0.0, 0.08, size=(1, 2, n_reg, 1))
     sim = simulator.Simulator(
         model=models.SupHopf(a=np.full(n_reg, TRUE_PARAMS["a0"]), omega=np.full(n_reg, OMEGA_RS_RAD_MS)),
         connectivity=sc,
-        coupling=coupling.Linear(a=np.array([0.20])),
+        coupling=coupling.Linear(a=np.array([0.35])),
         integrator=integrators.HeunStochastic(
             dt=1.0, noise=noise.Additive(nsig=np.array([0.02, 0.02]), noise_seed=100)
         ),
         monitors=(monitors.TemporalAverage(period=100.0),),
-        initial_conditions=np.full((1, 2, n_reg, 1), 0.05),
+        initial_conditions=ic,
     )
     sim.configure()
-    target = FCPearsonTarget(target_fc=targets["stages"]["HC"]["fc"], burn_in=20)
-    problem = FitProblem(
+    # Compare raw neural FC against HC neural FC (same modality, no Balloon mismatch)
+    target = FCPearsonTarget(target_fc=targets["stages"]["HC"]["neural_fc"], burn_in=150)
+    return FitProblem(
         sim,
         targets=[target],
-        params=[FitParameter("coupling.a", initial=0.20, bounds=(0.02, 0.65))],
-        simulation_length=35000.0,
+        params=[FitParameter("coupling.a", initial=0.35, bounds=(0.15, 0.70))],
+        simulation_length=90000.0,
         seed=100,
     )
-    res_fit = ScipyOptimizer(method="L-BFGS-B", maxiter=8).run(problem)
+
+
+def fit_and_ablate_stages(data: dict, targets: dict, n_seeds: int = 5) -> dict:
+    """Fit ``G_opt`` on HC neural FC and feed ``G_opt`` directly into the stage ablations."""
+    problem = build_g_fit_problem(data, targets)
+    res_fit = ScipyOptimizer(method="L-BFGS-B", maxiter=12).run(problem)
+    g_opt = float(np.asarray(res_fit.params["coupling.a"]).ravel()[0])
     fit_info = {
-        "g_opt": float(np.asarray(res_fit.params["coupling.a"]).ravel()[0]),
+        "g_opt": g_opt,
         "loss": float(res_fit.loss),
         "n_iter": int(res_fit.n_iter),
-        "method": "tvb.simulator.fit.FitProblem + ScipyOptimizer (L-BFGS-B)",
+        "method": "tvb.simulator.fit.FitProblem + ScipyOptimizer (L-BFGS-B, neural FC)",
     }
 
     variants = {
@@ -348,10 +351,15 @@ def fit_and_ablate_stages(data: dict, targets: dict, n_seeds: int = 5) -> dict:
     ablation = {}
     for stage in ("HC", "MCI", "AD"):
         ablation[stage] = {
-            name: _evaluate_model_variant(data, targets, stage, *pars, n_seeds=n_seeds)
+            name: _evaluate_model_variant(data, targets, stage, *pars, g_val=g_opt, n_seeds=n_seeds)
             for name, pars in variants.items()
         }
-    return {"fit_info": fit_info, "ablation": ablation, "variants": list(variants.keys()), "n_seeds": n_seeds}
+    return {
+        "fit_info": fit_info,
+        "ablation": ablation,
+        "variants": list(variants.keys()),
+        "n_seeds": n_seeds,
+    }
 
 
 def _plot_ks_landscape(ax, sweep_res: dict) -> None:
@@ -371,8 +379,7 @@ def _plot_ks_landscape(ax, sweep_res: dict) -> None:
         sweep_res["a0_grid"][best_idx[1]], sweep_res["g_grid"][best_idx[0]],
         s=120, marker="*", color="#facc15", edgecolor="black", lw=0.7, label="Best (G, $a_0$)",
     )
-    badge = f"{sweep_res['device_used']} (stoch. Philox): {sweep_res['gpu_s']:.2f}s ({sweep_res['n_runs']}×120s)"
-    # Place badge outside the heatmap above the right edge so it never overlaps the optimum star
+    badge = f"{sweep_res['device_used']} (Philox): {sweep_res['gpu_s']:.2f}s ({sweep_res['n_runs']}×120s)"
     ax.text(
         1.0, 1.02, badge, transform=ax.transAxes, ha="right", va="bottom", fontsize=7.0,
         color="white", bbox=dict(boxstyle="round,pad=0.22", fc="#0f172a", alpha=0.88),
@@ -412,10 +419,11 @@ def _plot_ablation_bars(ax, fit_res: dict) -> None:
         vals = [fit_res["ablation"][s][var]["fcd_ks"] for s in stages]
         errs = [fit_res["ablation"][s][var]["fcd_ks_std"] for s in stages]
         ax.bar(x + (k - 1.5) * width, vals, width=width, yerr=errs, capsize=2.5, color=colors[k], label=var)
+    g_opt = fit_res["fit_info"]["g_opt"]
     ax.set_xticks(x)
     ax.set_xticklabels(stages, fontweight="bold")
     ax.set_ylabel("phFCD KS Distance (mean ± SD, lower = better)")
-    ax.set_title(f"C. Aβ vs. τ Stage Ablation (n={fit_res.get('n_seeds', 5)} seeds)", fontsize=10, fontweight="bold")
+    ax.set_title(f"C. Aβ vs. τ Ablation ($G_{{opt}}$={g_opt:.2f}, n={fit_res.get('n_seeds', 5)} seeds)", fontsize=9.8, fontweight="bold")
     ax.legend(fontsize=7.5, ncol=2, loc="upper left", frameon=True)
     ax.grid(axis="y", alpha=0.25)
 
@@ -424,17 +432,18 @@ def _plot_protein_trajectories(ax, data: dict) -> None:
     stages = ["HC", "MCI", "AD"]
     ab_means = [data["stages"][s]["abeta"].mean() for s in stages]
     tau_means = [data["stages"][s]["tau"].mean() for s in stages]
-    # Synced strictly with TRUE_PARAMS: a0=-0.05, b_abeta=+0.22, b_tau=-0.18, c_tau=1.10
     a0, b_ab, b_tau, c_tau = TRUE_PARAMS["a0"], TRUE_PARAMS["b_abeta"], TRUE_PARAMS["b_tau"], TRUE_PARAMS["c_tau"]
     a_ab = [(a0 + b_ab * data["stages"][s]["abeta"]).mean() for s in stages]
     a_tau = [(a0 + b_tau * data["stages"][s]["tau"]).mean() for s in stages]
+    a_net = [(a0 + b_ab * data["stages"][s]["abeta"] + b_tau * data["stages"][s]["tau"]).mean() for s in stages]
     sc_keep = [
         float(np.exp(-c_tau * 0.5 * (data["stages"][s]["tau"][:, None] + data["stages"][s]["tau"][None, :])).mean()) * 100.0
         for s in stages
     ]
     x = np.arange(len(stages))
-    ax.plot(x, a_ab, "-o", color="#f59e0b", lw=2.2, label=f"Aβ shift ({a0:+.2f}+{b_ab:.2f}·Aβ)")
-    ax.plot(x, a_tau, "-s", color="#16a34a", lw=2.2, label=f"τ shift ({a0:+.2f}{b_tau:+.2f}·τ)")
+    ax.plot(x, a_ab, "-o", color="#f59e0b", lw=2.0, label=f"Aβ shift ({a0:+.2f}+{b_ab:.2f}·Aβ)")
+    ax.plot(x, a_tau, "-s", color="#16a34a", lw=2.0, label=f"τ shift ({a0:+.2f}{b_tau:+.2f}·τ)")
+    ax.plot(x, a_net, "-D", color="#0f172a", lw=2.2, label="Net Aβ+τ")
     ax.axhline(0.0, color="#64748b", ls=":", lw=1.0, label="Hopf bifurcation ($a=0$)")
     ax.set_xticks(x)
     ax.set_xticklabels(stages, fontweight="bold")
@@ -447,7 +456,7 @@ def _plot_protein_trajectories(ax, data: dict) -> None:
     ax2.set_ylim(20, 105)
     h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, fontsize=6.9, loc="lower left", frameon=True)
+    ax.legend(h1 + h2, l1 + l2, fontsize=6.7, loc="lower left", frameon=True)
     ax.set_title(
         f"D. Protein Burden Mechanics (Aβ: {ab_means[0]:.2f}→{ab_means[2]:.2f}, τ: {tau_means[0]:.2f}→{tau_means[2]:.2f})",
         fontsize=9.6, fontweight="bold",
@@ -464,8 +473,8 @@ def plot_main_figure(data: dict, targets: dict, sweep_res: dict, fit_res: dict, 
     _plot_ablation_bars(fig.add_subplot(gs[1, 0]), fit_res)
     _plot_protein_trajectories(fig.add_subplot(gs[1, 1]), data)
     fig.suptitle(
-        "Patow et al. (2023) Reproduction — Differential Aβ & τ in Alzheimer's (Stochastic SupHopf + Balloon-Windkessel)",
-        fontsize=12.0, fontweight="bold", y=0.985,
+        "Patow et al. (2023) Reproduction — Differential Aβ & τ in Alzheimer's (Stochastic SupHopf + Stephan-2007 BOLD)",
+        fontsize=11.8, fontweight="bold", y=0.985,
     )
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     fig.savefig(save_path, dpi=140, bbox_inches="tight")
@@ -488,9 +497,9 @@ def plot_paired_comparison(repro_path: str = OUT_FIG_PATH, repro_fig=None):
             "Alzheimers Res Ther 15:210 | G Sweep, FCD & Aβ vs. τ Fits"
         ),
         repro_title=(
-            "This TVB Reproduction (Stochastic SupHopf + Balloon-Windkessel)\n"
-            "2D (G, a₀) Sweep, FitProblem & 5-Seed Stage Ablations"
+            "This TVB Reproduction (SupHopf + stephan2007_3t BOLD)\n"
+            "2D (G, a₀) Sweep, Neural-FC FitProblem & 5-Seed Ablations"
         ),
         layout="horizontal",
-        figsize=(15.5, 7.2),
+        figsize=(16.0, 6.2),
     )

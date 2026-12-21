@@ -136,10 +136,21 @@ def _validate_projection_sensors(m, n_sensors: int):
     return labels
 
 
+def _validate_eeg_reference(m, labels) -> None:
+    if not isinstance(m, EEG) or not getattr(m, "reference", None):
+        return
+    if labels is None:
+        raise ValueError("C++ EEG reference requires ordered sensor labels")
+    if str(m.reference).lower() != "average":
+        if np.flatnonzero(np.asarray(labels) == m.reference).size != 1:
+            raise ValueError(f"C++ EEG reference {m.reference!r} must name one sensor")
+
+
 def _validate_regional_projection(m, n_src_v: int, n_space: int) -> None:
     """Validate regional EEG/MEG/iEEG monitor operator and sensor metadata."""
-    if getattr(m, "obsnoise", None) is not None:
-        raise NotImplementedError("C++ EEG/MEG/iEEG require obsnoise=None")
+    obs = getattr(m, "obsnoise", None)
+    if obs is not None and not hasattr(getattr(_cpp, "ir", None), "ObsNoiseSpec"):
+        raise NotImplementedError("C++ EEG/MEG/iEEG require obsnoise=None when ObsNoiseSpec is unavailable")
     _checked_voi_list(m, n_src_v, "EEG/MEG/iEEG")
 
     gain_raw = m._gain if getattr(m, "_gain_is_explicit", False) else None
@@ -161,12 +172,7 @@ def _validate_regional_projection(m, n_src_v: int, n_space: int) -> None:
         )
 
     labels = _validate_projection_sensors(m, int(gain_f32.shape[0]))
-    if isinstance(m, EEG) and getattr(m, "reference", None):
-        if labels is None:
-            raise ValueError("C++ EEG reference requires ordered sensor labels")
-        if str(m.reference).lower() != "average":
-            if np.flatnonzero(np.asarray(labels) == m.reference).size != 1:
-                raise ValueError(f"C++ EEG reference {m.reference!r} must name one sensor")
+    _validate_eeg_reference(m, labels)
 
 
 def _arr_digest(values):

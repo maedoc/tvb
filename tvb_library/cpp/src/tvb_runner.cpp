@@ -42,6 +42,7 @@
 
 #include "tvb/core/compensated_math.hpp"
 #include "tvb/core/tvb_abi.hpp"
+#include "tvb/core/tvb_ftz_guard.hpp"
 #include "tvb/core/tvb_rng.hpp"
 #include "tvb/models/tvb_dfuns.hpp"
 #include "tvb/models/tvb_equations.hpp"
@@ -1437,6 +1438,7 @@ int IrRunner::advance_unlocked(
     if (n_steps > 0) {
       pending_tail_flush_ = false;
     }
+    const tvb::core::ScopedFtzDaz ftz_guard;
     for (int step = 0; step < n_steps; ++step) {
       try {
         if (net_->coupling_schedule == CouplingStageMode::OncePerStep) {

@@ -27,8 +27,6 @@
 #
 # ## Architectural & Functional Comparison: Standalone `TVB C++` vs. Native `tvb_library`
 #
-# Just as our [Pille et al. (2026) `TVB-Optim`](reproduce_Pille_2026_differentiable_whole_brain_fit.ipynb) demo benchmarked JAX-based differentiation against native `tvb_library`, here we compare **standalone `TVB C++` (`neich/tvb-root-cpp`)** against **`tvb_library`'s built-in C++17 / Unified v2 IR backend** (`tvb.simulator.backend.cpp`).
-#
 # | Capability | Standalone `TVB C++` (`neich/tvb-root-cpp`) | Native `tvb_library` (`backend="cpp"` / `mosaic`) |
 # |---|---|---|
 # | **Execution core** | Eigen 3.9 (paper cites "v3.9") C++ library + pybind11 (`tvbcpp`) | Unified v2 IR (`IrRunner`/`SweepRunner`) + nanobind (`_cpp`) + runtime SSE4.2/AVX2 SIMD |
@@ -36,50 +34,79 @@
 # | **Custom user models** | Subclass `tvb::Model` in C++ and recompile | Python `models.Model` (`state_variable_dfuns`) compiled in-process to C++ **`ExprVm`** bytecode |
 # | **Integrators & delays** | Euler det./stoch. & Heun; dense / no-delay history | Full TVB integrator suite, multi-`dt` `mosaic` clocks, cvar-only source-space delay rings, Philox RNG |
 # | **BOLD monitors** | Post-hoc HRF convolution & Stephan 2007/2008 Balloon-Windkessel | In-loop C++ `monitors.Bold` (HRF) **and** `monitors.BalloonWindkessel` (per-region RK4) |
-# | **Observables & FIC** | `FC`, `swFCD`, `phFCD`, `KS` distance, `balance_fic` | Added here for full parity in **`tvb.analyzers.fcd`** (tested via `pytest`) |
+# | **Observables & FIC** | `FC`, `swFCD`, `phFCD`, `KS` distance, `balance_fic` | Native **`tvb.analyzers.fcd`** |
 # | **Parallel sweeps** | CPU threadpool (vs. external CUDA `RateML` in Fig. 8) | Native **`backend.sweep(..., device="cpu-openmp" \| "vulkan")`** |
-# | **Differentiation / Inference** | Forward simulation & grid sweeps only | Reverse-mode C++ adjoint BPTT (`tvb.simulator.fit`) & Stan/SBI posteriors |
 #
-# > **Data note**: Hagmann `Human_66.npz` is loaded directly from `neich/tvb-root-cpp` (`load_martin2026_dataset()`). The 379-region connectome **`SC379`** used for scaling and parity tests is a deterministic synthetic subdivision/proxy matching the paper's Glasser+subcortical ROI count (`N = 379`) rather than the private HCP MMP1.0 matrix. For **Figure 10** (Deco et al., 2018 Placebo/LSD), because the clinical LSD fMRI dataset and empirical PET map are not bundled (*"The original authors graciously provided the datasets"*, p. 16), we construct a self-consistent reference proxy at $(G^* = 1.8, s^* = 0.20)$ on `Human_66.npz` with a **synthetic cortical `5-HT2A` receptor proxy map** to faithfully demonstrate the full two-stage fitting & FCD KS workflow.
+# > **Data note**: Hagmann `Human_66.npz` is loaded directly from `neich/tvb-root-cpp` (`load_martin2026_dataset()`). `SC379` is a deterministic synthetic subdivision matching the paper's Glasser+subcortical ROI count (`N = 379`). For **Figure 10** (Deco et al., 2018 Placebo/LSD), empirical LSD fMRI and PET maps are not bundled, so we construct a self-consistent reference proxy at $(G^* = 1.8, s^* = 0.20)$ on `Human_66.npz` with a synthetic cortical `5-HT2A` receptor map.
+
+# %% [markdown]
+# ## 1. Dataset Loading & Connectome Inspection
+#
+# We load and inspect `Human_66.npz`, TVB's `SC68` (68 ROIs), the synthetic `SC379` benchmark matrix, and the cortical `5-HT2A` receptor proxy map.
 
 # %%
+import glob, json, shutil, subprocess
+import numpy as np
 import matplotlib.pyplot as plt
+from tvb.analyzers.fcd import balance_fic_analytical, compute_fc, compute_ph_fcd, fcd_ks_distance
+from tvb.simulator import integrators, models, monitors
+from tvb.simulator.mosaic import Linear as MosaicLinear, NetworkSet, Subnetwork, intra
 from paper_reproductions import data_utils, martin2026 as m26
 
 data = data_utils.load_martin2026_dataset()
-print(
-    f"Human_66 source: {data['source_66']} | "
-    f"shapes: SC66={data['sc_66'].shape}, SC68={data['sc_68'].shape}, SC379={data['sc_379'].shape}"
+print(f"Human_66 source: {data['source_66']}")
+for key in ("sc_66", "sc_68", "sc_379", "receptor_5ht2a_66"):
+    arr = data[key]
+    print(f"  {key:18s}: shape={arr.shape}, range=[{arr.min():.4f}, {arr.max():.4f}]")
+
+# %% [markdown]
+# ## 2. Explicit Custom `ExprVm` Model, `Subnetwork` & C++ Parity Construction
+#
+# We explicitly construct both custom `ExprVm` models (`MontbrioElectricalFREExpr` and `ReceptorModulatedBEIExpr`), inspect a `Subnetwork` wired with `intra` + `monitors.BalloonWindkessel`, and verify in-process C++ bytecode parity against Python.
+
+# %%
+bei_model = m26.ReceptorModulatedBEIExpr(G=np.array([1.1]), s_gain=np.array([0.2]), receptor=np.array([0.6]))
+fre_model = m26.MontbrioElectricalFREExpr(a_e=np.array([0.25]))
+bw_sn = Subnetwork(
+    name="rww_bw",
+    model=models.ReducedWongWang(),
+    scheme=integrators.EulerDeterministic(dt=0.5),
+    nnodes=data["n_68"],
+    monitors=[monitors.BalloonWindkessel(period=2000.0, drive_baseline=0.0, drive_scale=0.5)],
 )
+bw_sn.projections = [intra(bw_sn, "S", "S", weights=data["sc_68"], lengths=np.zeros((data["n_68"], data["n_68"])), cv=1e6, coupling=MosaicLinear(a=1.8))]
+bw_net = NetworkSet(subnets=[bw_sn]).configure()
+
 parity = m26.verify_custom_models_parity()
 for name, err in parity.items():
     print(f"Custom ExprVm C++ vs Python parity — {name}: max|diff|={err:.2e}")
+print(f"Configured NetworkSet subnets: {[s.name for s in bw_net.subnets]} | monitors: {[type(m).__name__ for m in bw_sn.monitors]}")
 
 # %% [markdown]
-# ## 1. Figures 4 & 5 — Deterministic & Stochastic Parity + BOLD (HRF & Balloon-Windkessel)
+# ## 3. Figures 4 & 5 — Deterministic & Stochastic Parity + BOLD (HRF & Balloon-Windkessel)
 #
-# With identical initial conditions, native `tvb_library` C++ (`scientific_profile="classic_compat"`) matches `TVB-Python` closely across the 379-ROI `ReducedWongWang` network (`max|py-cpp| ≈ 3e-5`, arising from the C++ engine's internal `float32` state/monitor buffer), the 68-ROI HRF `monitors.Bold` monitor, and the stochastic BEI (`nsig = 1e-5`, matching `tvb-root-cpp`'s $\sigma = \sqrt{2\,\text{nsig}} \approx 4.47\times10^{-3}$ convention so fluctuations and BOLD steady-state distributions are clearly visible). Panel D showcases the native C++ `monitors.BalloonWindkessel` kernel via `mosaic` with `drive_scale = 0.5` (scaling $\Delta S/S$ amplitude relative to the unscaled HRF convolution in Panel C).
+# With identical initial conditions, native `tvb_library` C++ (`scientific_profile="classic_compat"`) matches `TVB-Python` closely across 379-ROI `ReducedWongWang`, 68-ROI HRF `monitors.Bold` (**raw un-demeaned HRF output**), and stochastic BEI. Panel D times our native C++ `monitors.BalloonWindkessel` kernel (reference: Paper **Table 4** reports 68-ROI Balloon–Windkessel timing `FAST_TVB 10.89 s` vs. `TVB C++ 4.26 s`, `2.6×`).
 #
-# > **Numerical note**: Under `EulerStochastic`, built-in `models.ReducedWongWangExcInh` can produce `NaN`s on the C++ backend because its codegen expression lacks a L'Hôpital guard at `x_e = 0`; our `ExprVm` model `ReceptorModulatedBEIExpr(s_gain=0.0)` adds `where(abs(x) < 1e-5, 1/d, ...)` and achieves exact finite Python/C++ parity.
+# > **Noise amplitude discrepancy vs. Paper Fig. 5 caption**: Paper Fig. 5's caption prints `σ = 1e-5`, whereas `tvb-root-cpp` passes `nsig = 1e-5` which under TVB's `Additive` convention yields $\sigma = \sqrt{2\,\text{nsig}} \approx 4.47\times 10^{-3}$ — **`447×` larger** than `σ = 1e-5`! We match `tvb-root-cpp`'s `nsig = 1e-5` so fluctuations are visibly comparable.
 
 # %%
 res_fig1 = m26.run_fig1_parity_and_bold(data)
 print(
     f"379-ROI RWW max|py-cpp|={res_fig1['err_379']:.2e} | "
-    f"68-ROI BOLD HRF max|py-cpp|={res_fig1['err_bold']:.2e}"
+    f"68-ROI BOLD HRF max|py-cpp|={res_fig1['err_bold']:.2e} | "
+    f"68-ROI C++ BalloonWindkessel (60 s): {res_fig1['t_bw_cpp']:.3f}s (Paper Table 4 ref: FAST_TVB 10.89s vs TVB C++ 4.26s = 2.6×)"
 )
 fig1 = m26.plot_fig1_parity_and_bold(res_fig1)
 plt.show()
 
 # %% [markdown]
-# ## 2. Tables 1–3 & Figure 8 — Speedups, $\mathcal{O}(N^2)$ Scaling & CPU-OpenMP vs. Vulkan GPU Sweeps
+# ## 4. Tables 1–3 & Figure 8 — Speedups, Node-Count Scaling & CPU-OpenMP vs. Vulkan GPU Sweeps
 #
-# We benchmark native `tvb_library` C++ (with runtime SIMD dispatch and per-case warmup) against `TVB-Python` on the workload families reported in Martín et al. (2026) Tables 1–3, verify quadratic $\mathcal{O}(N^2)$ node-count scaling (Section 6), and compare parallel sweep throughput on `cpu-openmp` vs. native `vulkan` GPU (`backend.sweep`, mirroring the CPU/GPU crossover in Fig. 8).
+# We benchmark native `tvb_library` C++ against `TVB-Python` on Tables 1–3 workload families, fit empirical log-log scaling slopes vs. the $\mathcal{O}(N^2)$ reference (note: at `2 s, dt = 0.2 ms`, per-step dispatch vs. memory-bandwidth overhead shifts the empirical slopes away from ideal quadratic — `~0.52` Python / `~2.40` C++ on this run, printed dynamically below), and sweep `cpu-openmp` vs. `vulkan` (`backend.sweep`).
 #
-# > **Benchmark comparability caveat**: To keep notebook runtime under 90 s on a single CPU/GPU workstation, these runs use **shorter simulation durations** (`2–30 s`), **deterministic** Euler integration, and local hardware rather than the exact durations, stochastic configurations, and cluster CPU/GPU hardware used in Martín et al. (2026) Tables 1–3.
+# > **Benchmark comparability caveat**: Shorter deterministic demo horizons (`2–30 s`) and local hardware produce total sweep wall times ~`20,000×` shorter than Paper Fig. 8's `~11.5 min` dispatch regime.
 
 # %%
-import shutil, subprocess
 res_fig2 = m26.run_fig2_benchmarks_and_scaling(data)
 _vul_dev = "not exposed (vulkaninfo absent)"
 if shutil.which("vulkaninfo"):
@@ -87,33 +114,45 @@ if shutil.which("vulkaninfo"):
     _names = [ln.split("=", 1)[-1].strip() for ln in _vi.stdout.splitlines() if "deviceName" in ln]
     if _names:
         _vul_dev = ", ".join(_names)
+else:
+    _icds = []
+    for _p in sorted(glob.glob("/usr/share/vulkan/icd.d/*.json")):
+        try:
+            _icds.append(json.load(open(_p)).get("ICD", {}).get("library_path", _p))
+        except Exception:
+            pass
+    if _icds:
+        _vul_dev = "ICD(s): " + ", ".join(_icds)
 print(
-    f"Active SIMD ISA: {res_fig2['isa']} | Vulkan GPU available: {res_fig2['sweeps']['has_vulkan']} "
-    f"| Device: {_vul_dev}"
+    f"Active SIMD ISA: {res_fig2['isa']} | Vulkan GPU available: {res_fig2['sweeps']['has_vulkan']} | Device: {_vul_dev}"
 )
 for r in res_fig2["rows"]:
     lbl = r["label"].replace("\n", " ")
     print(f"  {lbl:28s}: py={r['t_py']:.3f}s  cpp={r['t_cpp']:.3f}s  speedup={r['speedup']:.1f}× (paper: {r['paper_speedup']:.1f}×)")
+_sz_log = np.log10(np.asarray(res_fig2["sizes"], dtype=np.float64))
+_slope_py = float(np.polyfit(_sz_log, np.log10(np.asarray(res_fig2["n_py"], dtype=np.float64)), 1)[0])
+_slope_cpp = float(np.polyfit(_sz_log, np.log10(np.asarray(res_fig2["n_cpp"], dtype=np.float64)), 1)[0])
+print(f"Empirical log-log scaling slopes: TVB-Python={_slope_py:.2f} | TVB C++ ({res_fig2['isa']})={_slope_cpp:.2f} | Ideal O(N²)=2.00")
 fig2 = m26.plot_fig2_benchmarks_and_scaling(res_fig2)
 plt.show()
 
 # %% [markdown]
-# ## 3. Figure 6 — Mean-Field AdEx (`Zerlaut` / di Volo et al., 2019)
+# ## 5. Figure 6 — Mean-Field AdEx (`Zerlaut` / di Volo et al., 2019)
 #
-# We reproduce the 379-ROI whole-brain `ZerlautAdaptationFirstOrder` Python vs. C++ check (**Fig. 6a**; note firing rates are in **`kHz`**, where `1 kHz = 1000 Hz`, and over this 3 s demo window with `b_e = 5 pA, tau_w_e = 500 ms` the deterministic trace stays tonic near `0.193 kHz` rather than showing the slow 10 s adaptation drop of the paper), the stationary excitatory/inhibitory firing rates of `ZerlautAdaptationSecondOrder` across spike-frequency adaptation $b_e \in [0, 150]\text{ pA}$ (**Fig. 6b**, exact parameters from `projects/paper_tvbcpp/zerlaut_figure.cpp`), and the predicted Gaussian rate distributions at $b_e = 60\text{ pA}$ (**Fig. 6c**).
+# We reproduce the 379-ROI `ZerlautAdaptationFirstOrder` Python vs. C++ check (**Fig. 6a**; note that `0.193 kHz` = `193 Hz` sits on the **non-physiological upper saturation branch** over this 3 s tonic window, in contrast to the physiological `1–12 Hz` stationary rates in Panels C–D below), `ZerlautAdaptationSecondOrder` rates vs. $b_e \in [0, 150]\text{ pA}$ (**Fig. 6b**), and Gaussian rate distributions at $b_e = 60\text{ pA}$ (**Fig. 6c**).
 
 # %%
 res_fig3 = m26.run_fig3_zerlaut_adex(data)
-print(f"379-ROI Zerlaut-1 max|py-cpp|={res_fig3['err_z']:.2e}")
+print(f"379-ROI Zerlaut-1 max|py-cpp|={res_fig3['err_z']:.2e} | max E rate={res_fig3['z_whole']['cpp'][1].max():.3f} kHz (upper branch)")
 fig3 = m26.plot_fig3_zerlaut_adex(res_fig3)
 plt.show()
 
 # %% [markdown]
-# ## 4. Figure 7 — Montbrió–Pazó Firing Rate Equations with Electrical Synapses (Eqs. 9–10)
+# ## 6. Figure 7 — Montbrió–Pazó Firing Rate Equations with Electrical Synapses (Eqs. 9–10)
 #
-# Using our custom `ExprVm` model `MontbrioElectricalFREExpr` (matching `src/tvb-cpp/simulator/models/montbrio.{h,cpp}` verbatim), we reproduce the single-population spike-asymmetry regimes $a \in \{1/4, 1, 4\}$ (**Fig. 7a**, Eq. 9 limit; comparable y-axes `0–250 / 0–250 / 0–500 Hz`) and the 68-ROI whole-brain coupled dynamics across $G \in \{0, 1, 3, 5\}$ (**Fig. 7b–c**, Eq. 10, with per-trace `[min, max] Hz` labels).
+# Using `MontbrioElectricalFREExpr` (matching `src/tvb-cpp/simulator/models/montbrio.{h,cpp}`), we reproduce single-population spike-asymmetry regimes $a \in \{1/4, 1, 4\}$ (**Fig. 7a**, `J_ee = 0.5`) and 68-ROI whole-brain coupled dynamics across $G \in \{0, 1, 3, 5\}$ (**Fig. 7b–c**, `J_ee = 0.8`; paper Fig. 7 caption writes *"70 ROI"* Desikan parcellation, while this demo uses `SC68` with 68 ROIs).
 #
-# > **Implementation note**: Both our `ExprVm` model and `neich/tvb-root-cpp` (`montbrio.h:64`) couple the firing rate `r_e` across regions rather than the synaptic gating variable `S_ee` written in Paper Eq. (10).
+# > **Implementation note**: Both our `ExprVm` model and `neich/tvb-root-cpp` (`montbrio.h:64`) couple firing rate `r_e` rather than synaptic gating `S_ee` (Paper Eq. 10).
 
 # %%
 res_fig4 = m26.run_fig4_montbrio_fre(data)
@@ -124,20 +163,23 @@ fig4 = m26.plot_fig4_montbrio_fre(res_fig4)
 plt.show()
 
 # %% [markdown]
-# ## 5. Figures 9 & 10 — Feedback Inhibition Control (Deco et al., 2014) & LSD `5-HT2A` Gain Modulation (Deco et al., 2018)
+# ## 7. Figures 9 & 10 — Feedback Inhibition Control (Deco et al., 2014) & LSD `5-HT2A` Gain Modulation (Deco et al., 2018)
 #
-# Using our new `tvb.analyzers.fcd` module (`balance_fic_analytical`, `compute_fc`, `compute_ph_fcd`, `fcd_ks_distance`) and `ReceptorModulatedBEIExpr` (Eqs. 4–5) on the Hagmann `Human_66.npz` connectome:
-# - **Panel A (Fig. 9)**: Analytical FIC clamps maximum excitatory firing rate near `~3 Hz` up to high coupling $G$, preventing the `E–E` runaway explosion.
-# - **Panels B–D (Fig. 10)**: Two-stage Placebo fitting ($G^*$) followed by `5-HT2A` excitatory gain modulation ($s^*$) recovers the working point and separates simulated Placebo vs. LSD phase-FCD distributions.
+# Using `tvb.analyzers.fcd` (`balance_fic_analytical`, `compute_fc`, `compute_ph_fcd`, `fcd_ks_distance`) and `ReceptorModulatedBEIExpr` on `Human_66.npz`:
+# - **Panel A (Fig. 9)**: Analytical FIC clamps maximum excitatory firing rate near `~3 Hz` up to high coupling $G$, preventing `E–E` runaway.
+# - **Panels B–D (Fig. 10)**: Two-stage Placebo fitting ($G^*$) and LSD `5-HT2A` gain sweep ($s^*$) using **common random numbers** (fixed seed `300` across `G` and `400` across `s` to smooth per-point jitter). Because `b_lsd_ref` uses a distinct realization (`seed = 202`) on a short `96 s` BOLD window, the resulting **single-seed FCD KS offset** shifts the empirical minimum to **`s* = 0.03` vs. target `0.20`** (`KS ≈ 0.37` at `s = 0.20`). Panel D shows `n = 10` virtual participants per condition (paper Fig. 10c uses `n = 15`).
 
 # %%
+j_check = balance_fic_analytical(data["sc_66"], 1.8)
+print(f"Analytical FIC J_i at G=1.8: shape={j_check.shape}, range=[{j_check.min():.3f}, {j_check.max():.3f}]")
 res_fig5 = m26.run_fig5_fic_and_lsd_5ht2a(data)
 i_best_g = int(res_fig5["fcd_fit"].argmin())
 i_best_s = int(res_fig5["ks_vs_lsd"].argmin())
 print(
     f"FIC max rate at G=5.5: E-E={res_fig5['ee_rates'][-1]:.1f} Hz vs FIC={res_fig5['fic_rates'][-1]:.1f} Hz | "
     f"Recovered G*={res_fig5['g_fit'][i_best_g]:.2f} (target {res_fig5['g_true']:.2f}) | "
-    f"Recovered LSD s*={res_fig5['s_grid'][i_best_s]:.2f} (target {res_fig5['s_true']:.2f})"
+    f"Recovered LSD s*={res_fig5['s_grid'][i_best_s]:.2f} (target {res_fig5['s_true']:.2f}; "
+    f"single-seed 96 s FCD offset vs ref seed=202)"
 )
 fig5 = m26.plot_fig5_fic_and_lsd_5ht2a(res_fig5)
 plt.show()

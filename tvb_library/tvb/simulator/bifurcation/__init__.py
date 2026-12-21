@@ -30,10 +30,14 @@ from __future__ import annotations
 
 from tvb.simulator.bifurcation._ext import HAS_CPP
 from tvb.simulator.bifurcation.api import (
+    classify_regime_grid,
     continue_codim2,
     continue_custom,
     continue_equilibria,
     continue_limit_cycles,
+    eval_jacobian,
+    eval_jacobian_batch,
+    eval_rhs,
     find_equilibria,
 )
 from tvb.simulator.bifurcation.plot import plot_diagram
@@ -53,6 +57,10 @@ __all__ = [
     "BifurcationBranch",
     "BifurcationDiagram",
     "PhaseResponseCurve",
+    "eval_rhs",
+    "eval_jacobian",
+    "eval_jacobian_batch",
+    "classify_regime_grid",
     "find_equilibria",
     "continue_equilibria",
     "continue_limit_cycles",

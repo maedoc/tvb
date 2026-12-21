@@ -104,6 +104,98 @@ _STRUCTURAL_MODEL_SWEEP_PARAMS = {
 }
 
 
+def normalize_weights(weights, mode: str = "row_sum"):
+    """Opt-in explicit weight normalization supporting ``'row_sum'``, ``'col_sum'``, or ``'max'``.
+
+    Preserves scipy sparse matrices when passed a sparse input (no densification).
+    """
+    import scipy.sparse as _sp
+
+    if mode not in ("row_sum", "col_sum", "max", "max_row_sum", "frobenius"):
+        raise ValueError(
+            f"Invalid normalization mode={mode!r}; expected 'row_sum', 'col_sum', "
+            "'max', 'max_row_sum', or 'frobenius'."
+        )
+    if _sp.issparse(weights):
+        mat = weights.tocsr().astype(np.float64, copy=True)
+        if mat.nnz == 0:
+            return mat
+        if mode == "max":
+            denom = float(np.max(np.abs(mat.data)))
+            if denom > 0.0:
+                mat.data /= denom
+            return mat
+        if mode == "frobenius":
+            denom = float(np.linalg.norm(mat.data))
+            if denom > 0.0:
+                mat.data /= denom
+            return mat
+        if mode == "row_sum":
+            rsum = np.asarray(mat.sum(axis=1)).ravel()
+            inv = np.where(np.abs(rsum) > 0.0, 1.0 / np.maximum(np.abs(rsum), 1e-30), 0.0)
+            return (_sp.diags(inv) @ mat).tocsr()
+        if mode == "max_row_sum":
+            rsum = np.asarray(np.abs(mat).sum(axis=1)).ravel()
+            denom = float(np.max(rsum))
+            if denom > 0.0:
+                mat.data /= denom
+            return mat
+        csum = np.asarray(mat.sum(axis=0)).ravel()
+        inv = np.where(np.abs(csum) > 0.0, 1.0 / np.maximum(np.abs(csum), 1e-30), 0.0)
+        return (mat @ _sp.diags(inv)).tocsr()
+
+    arr = np.array(weights, dtype=np.float64, copy=True)
+    if arr.size == 0:
+        return arr
+    if mode == "max":
+        denom = float(np.max(np.abs(arr)))
+        return arr / denom if denom > 0.0 else arr
+    if mode == "frobenius":
+        denom = float(np.linalg.norm(arr))
+        return arr / denom if denom > 0.0 else arr
+    if mode == "row_sum":
+        rsum = np.abs(arr).sum(axis=1, keepdims=True)
+        return np.divide(arr, rsum, out=np.zeros_like(arr), where=rsum > 0.0)
+    if mode == "max_row_sum":
+        denom = float(np.max(np.abs(arr).sum(axis=1)))
+        return arr / denom if denom > 0.0 else arr
+    csum = np.abs(arr).sum(axis=0, keepdims=True)
+    return np.divide(arr, csum, out=np.zeros_like(arr), where=csum > 0.0)
+
+
+def _check_shared_stochastic_schemes(subnets) -> None:
+    """Warn when distinct subnetworks share the same stochastic integrator or noise instance."""
+    import warnings
+
+    seen_schemes: dict = {}
+    seen_noises: dict = {}
+    for sn in subnets:
+        sch = getattr(sn, "scheme", None)
+        noise = getattr(sch, "noise", None)
+        if noise is None:
+            continue
+        if id(sch) in seen_schemes:
+            warnings.warn(
+                f"Subnetworks {seen_schemes[id(sch)]!r} and {sn.name!r} share the exact same "
+                f"stochastic integrator instance ({type(sch).__name__}); they will share "
+                "random_stream and noise_seed. Instantiate separate integrators for independent noise.",
+                UserWarning,
+                stacklevel=4,
+            )
+        else:
+            seen_schemes[id(sch)] = sn.name
+        if id(noise) in seen_noises and id(sch) not in seen_schemes:
+            warnings.warn(
+                f"Subnetworks {seen_noises[id(noise)]!r} and {sn.name!r} share the exact same "
+                f"noise instance ({type(noise).__name__}); instantiate separate noise objects "
+                "for independent noise realizations.",
+                UserWarning,
+                stacklevel=4,
+            )
+        else:
+            seen_noises[id(noise)] = sn.name
+
+
 class NetworkSet(t.HasTraits):
     """A collection of subnetworks and their projections.
 
@@ -205,14 +297,15 @@ class NetworkSet(t.HasTraits):
             p.configure()
 
     def _warn_uncoupled_epileptor_targets(self):
-        """Warn when projections target an Epileptor/Epileptor2D with zero coupling gains."""
+        """Warn when projections (inter or intra) target an Epileptor/Epileptor2D with zero coupling gains."""
         import warnings
 
         warned = set()
-        for p in self.projections:
-            if isinstance(p, IntraProjection):
-                continue
-            tgt = getattr(p, "target", None)
+        candidates = [(p, getattr(p, "target", None), "InterProjections") for p in self.projections]
+        for sn in self.subnets:
+            for p in (getattr(sn, "projections", None) or ()):
+                candidates.append((p, sn, "IntraProjections"))
+        for p, tgt, kind in candidates:
             m = getattr(tgt, "model", None)
             if tgt is None or m is None or tgt.name in warned:
                 continue
@@ -225,10 +318,74 @@ class NetworkSet(t.HasTraits):
                 warned.add(tgt.name)
                 warnings.warn(
                     f"Subnetwork {tgt.name!r} uses {mname} with all coupling gains "
-                    "(Ks, Kvf, Kf) equal to 0.0; incoming InterProjections will have no effect.",
+                    f"(Ks, Kvf, Kf) equal to 0.0; incoming {kind} will have no effect.",
                     UserWarning,
                     stacklevel=3,
                 )
+
+    def effective_gains(self) -> list:
+        """Return summary dicts of coupling gains and matrix stats for every projection."""
+        rows = []
+        all_projs = []
+        for sn in self.subnets:
+            for p in (getattr(sn, "projections", None) or ()):
+                all_projs.append((sn.name, sn.name, p, True))
+        for p in self.projections:
+            if isinstance(p, IntraProjection):
+                continue
+            s_name = getattr(getattr(p, "source", None), "name", "?")
+            t_name = getattr(getattr(p, "target", None), "name", "?")
+            all_projs.append((s_name, t_name, p, False))
+        for s_name, t_name, p, is_intra in all_projs:
+            cfun = getattr(p, "cfun", None)
+            a_val = float(np.asarray(getattr(cfun, "a", 1.0)).ravel()[0]) if cfun is not None and hasattr(cfun, "a") else None
+            w = getattr(p, "weights", None)
+            nnz = int(w.nnz) if w is not None else 0
+            if w is not None and w.shape[0] > 0:
+                rsum = np.asarray(w.sum(axis=1)).ravel()
+                rs_range = (float(np.min(rsum)), float(np.max(rsum)))
+            else:
+                rs_range = (0.0, 0.0)
+            pname = getattr(p, "name", None) or (f"{s_name}.intra" if is_intra else f"{s_name}_to_{t_name}")
+            rows.append({
+                "name": str(pname),
+                "source": s_name,
+                "target": t_name,
+                "is_intra": is_intra,
+                "scale": float(getattr(p, "scale", 1.0)),
+                "cfun": type(cfun).__name__ if cfun is not None else None,
+                "cfun_a": a_val,
+                "nnz": nnz,
+                "row_sum_range": rs_range,
+                "source_cvar": np.asarray(p.source_cvar).tolist() if p.source_cvar is not None else None,
+                "target_cvar": np.asarray(p.target_cvar).tolist() if p.target_cvar is not None else None,
+            })
+        return rows
+
+    def summary(self) -> str:
+        """Return a concise human-readable summary of subnetworks and projections."""
+        lines = [f"NetworkSet({len(self.subnets)} subnetwork(s))"]
+        for sn in self.subnets:
+            mname = type(sn.model).__name__ if sn.model is not None else "None"
+            sname = type(sn.scheme).__name__ if sn.scheme is not None else "None"
+            dt = float(sn.scheme.dt) if sn.scheme is not None else float("nan")
+            lines.append(f"  subnet {sn.name!r}: {mname}, N={sn.nnodes}, {sname}(dt={dt} ms)")
+        gains = self.effective_gains()
+        if gains:
+            lines.append(f"  projections ({len(gains)}):")
+            for g in gains:
+                a_str = f", a={g['cfun_a']:.4g}" if g["cfun_a"] is not None else ""
+                lo, hi = g["row_sum_range"]
+                lines.append(
+                    f"    {g['name']}: {g['source']}{g['source_cvar']} -> {g['target']}{g['target_cvar']} "
+                    f"| scale={g['scale']:.4g}, {g['cfun']}({a_str.lstrip(', ')}) "
+                    f"| nnz={g['nnz']}, row_sum=[{lo:.4g}, {hi:.4g}]"
+                )
+        return "\n".join(lines)
+
+    def available_coupling_slots(self) -> dict:
+        """Return ``{subnet_name: [(slot, cvar_state_idx, state_name, coupling_term_name), ...]}``."""
+        return {sn.name: sn.available_coupling_slots() for sn in self.subnets}
 
     def configure(self):
         """Configure all inter-subnetwork projections within the network set."""
@@ -238,6 +395,7 @@ class NetworkSet(t.HasTraits):
                 continue
             self._configure_inter_projection(p)
         self._warn_uncoupled_epileptor_targets()
+        _check_shared_stochastic_schemes(self.subnets)
         return self
 
     def _is_merged_mode(self) -> bool:
@@ -1068,6 +1226,7 @@ class NetworkSet(t.HasTraits):
         conduction_speed=None,
         intra_coupling=None,
         inter_coupling=None,
+        weight_convention: str = "target_by_source",
     ) -> "NetworkSet":
         """Build a configured ``NetworkSet`` by slicing a TVB ``Connectivity``.
 
@@ -1150,13 +1309,36 @@ class NetworkSet(t.HasTraits):
                     f"Subnetwork '{sn.name}' node_indices overlap with earlier subnetworks "
                     f"at indices {sorted(overlap)}."
                 )
+            conn_labels = getattr(connectivity, "region_labels", None)
+            if getattr(sn, "region_labels", None) is None and conn_labels is not None:
+                lbl_arr = np.asarray(conn_labels)
+                if lbl_arr.size == n_regions:
+                    sn.region_labels = lbl_arr[np.asarray(sn.node_indices, dtype=np.intp)]
+            conn_hemis = getattr(connectivity, "hemispheres", None)
+            if getattr(sn, "hemispheres", None) is None and conn_hemis is not None:
+                h_arr = np.asarray(conn_hemis)
+                if h_arr.size == n_regions:
+                    sn.hemispheres = h_arr[np.asarray(sn.node_indices, dtype=np.intp)]
             seen_indices.update(int(i) for i in sn.node_indices)
             subnet_by_name[sn.name] = sn
             built_subnets.append(sn)
 
+        if weight_convention not in ("target_by_source", "source_by_target"):
+            raise ValueError(
+                f"Invalid weight_convention={weight_convention!r}; expected "
+                "'target_by_source' or 'source_by_target'."
+            )
+        eff_conn = connectivity
+        if weight_convention == "source_by_target":
+            import copy as _copy
+            eff_conn = _copy.copy(connectivity)
+            eff_conn.weights = np.asarray(connectivity.weights).T
+            if getattr(connectivity, "tract_lengths", None) is not None:
+                eff_conn.tract_lengths = np.asarray(connectivity.tract_lengths).T
+
         if projections is None:
             inter_projections = cls._build_default_connectivity_projections(
-                connectivity,
+                eff_conn,
                 built_subnets,
                 conduction_speed,
                 intra_coupling,
@@ -1164,7 +1346,7 @@ class NetworkSet(t.HasTraits):
             )
         else:
             inter_projections = cls._build_explicit_connectivity_projections(
-                connectivity,
+                eff_conn,
                 subnet_by_name,
                 projections,
                 conduction_speed,

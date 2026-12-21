@@ -168,7 +168,7 @@ from .local_projection import (
 )
 from .recorder import Recorder
 from .subnetwork import Subnetwork
-from .network import NetworkSet
+from .network import NetworkSet, normalize_weights
 from .simulator import Simulator, MosaicSimulator
 from .stimulus import Stim
 from . import cvar_utils
@@ -181,9 +181,11 @@ from .projection_utils import (
 )
 from . import stimulus_utils
 from .stimulus_utils import (
+    burst_stim,
     constant_stim,
     create_stimulus,
     pulse_stim,
+    single_pulse_stim,
     sinusoid_stim,
 )
 from . import coupling
@@ -210,6 +212,7 @@ __all__ = [
     "Recorder",
     "Subnetwork",
     "NetworkSet",
+    "normalize_weights",
     "Simulator",
     "MosaicSimulator",
     "Stim",
@@ -220,9 +223,11 @@ __all__ = [
     "inter",
     "intra",
     "stimulus_utils",
+    "burst_stim",
     "create_stimulus",
     "constant_stim",
     "pulse_stim",
+    "single_pulse_stim",
     "sinusoid_stim",
     "coupling",
     "Coupling",

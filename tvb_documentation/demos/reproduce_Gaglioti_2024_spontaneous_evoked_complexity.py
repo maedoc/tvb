@@ -14,7 +14,7 @@
 # ---
 
 # %% [markdown]
-# # Reproducing Gaglioti et al. (2024) — Spontaneous `LZc` vs. Evoked `PCIst` Complexity
+# # Reproducing Gaglioti et al. (2024) — Spontaneous `LZc` vs. Evoked `PCI` Complexity
 #
 # **Citation**:
 # > Gaglioti, G., Nieus, T. R., Massimini, M., & Sarasso, S. (2024).
@@ -24,7 +24,7 @@
 # > Code: [`gianlucagag/TVB-LB_complexity`](https://github.com/gianlucagag/TVB-LB_complexity) (CC-BY 4.0).
 #
 # ## Scientific Overview
-# Brain complexity metrics distinguish conscious from unconscious states, yet how **localized cortical silencing** differentially impacts **spontaneous Lempel–Ziv complexity (`LZc`)** versus **evoked perturbational complexity (`PCIst`)** remains poorly understood. Using TVB's **`models.LarterBreakspear`** model on the 76-region **`connectivity_76.zip` (Dconn)** connectome with `HyperbolicTangent` coupling and `PulseTrain` local perturbations, Gaglioti et al. (2024) show that local silencing triggers widespread, site-dependent drops in perturbational complexity relative to spontaneous dynamics.
+# Brain complexity metrics distinguish conscious from unconscious states, yet how **localized cortical silencing** differentially impacts **spontaneous Lempel–Ziv complexity (`LZc`)** versus **evoked perturbational complexity (`PCI`)** remains poorly understood. Using TVB's **`models.LarterBreakspear`** model on the 76-region **`connectivity_76.zip` (Dconn)** connectome with `HyperbolicTangent` coupling and `PulseTrain` local perturbations, Gaglioti et al. (2024) show that local silencing reduces perturbational complexity relative to spontaneous dynamics.
 #
 # ### Citations
 # - Gaglioti, G., Nieus, T. R., Massimini, M., & Sarasso, S. (2024). *Investigating the impact of local manipulations on spontaneous and evoked brain complexity indices: A large-scale computational model.* **Applied Sciences** 14(2):890.
@@ -36,26 +36,78 @@
 # ### Paper vs. Demo Comparison Table
 # | Aspect | Gaglioti et al. (2024) | This TVB Demo |
 # |---|---|---|
-# | Connectomes | 76-node `Dconn` + 998-node `Hconn` | Exact 76-node `Dconn` (`connectivity_76.zip`) |
-# | Neural mass model | TVB `models.LarterBreakspear` (`LB_DconnParams`) | Exact same `models.LarterBreakspear` parameters + `HyperbolicTangent` |
-# | Perturbation | `PulseTrain` on 12 cortical sites × 21 local conditions | `PulseTrain` on 6 cortical sites × 7 conditions (`gk_manip=3.8, k=3`, `4` matched-seed trials) |
+# | Connectomes | 76-node `Dconn` (excluding #37, #75) + 998-node `Hconn` | Exact 76-node `Dconn` (`connectivity_76.zip`), excluding #37 (`rCC`), #75 (`lCC`), and silenced patch |
+# | Neural mass model | TVB `models.LarterBreakspear` (`LB_DconnParams`) | Exact same `LB_DconnParams` (0 diffs across 30 params) + `HyperbolicTangent` coupling |
+# | Signal proxy | Spike-detected IFR (`V > -0.05`, 25 ms window) | Continuous excitatory sigmoid proxy `Q_V = 0.5*(1 + tanh((V - VT)/d_V))` |
+# | Integrator / duration | `dt = 0.1 ms`, `period = 1.0 ms`, `nsig = 1e-7`, long traces | `dt = 0.2 ms`, `period = 2.0 ms`, `nsig = 1e-5`, `1200 ms` spont / `900 ms` evoked |
+# | Perturbation | `PulseTrain` on 12 cortical sites × 21 conditions, 10 subsamples | `PulseTrain(amp=8.0, tau=10 ms)` on 6 cortical sites × 7 conditions (`gk_manip=3.8, k=3`, 4 matched-seed trials) |
 # | Parameter sweep | CPU simulations | RTX 4090 Vulkan 2D `(a, gK)` grid sweep (`144` runs, `device="vulkan:0"`) |
-# | Complexity metrics | Spontaneous `LZc` + evoked `PCI` (LZ76) | Spontaneous `LZc` (LZ76) + SVD/SNR state-transition `PCIst` (Comolatti et al., 2019) |
+# | Complexity metrics | Multivariate LZW `LZc` (`cpr`) + Casali (2013) `PCI` (LZ76) | `tvb.analyzers.complexity.compute_lzc` (C++ LZ76) + shuffle-normalized `cpr` + Casali (2013) `PCI` (with `PCIst` diagnostic) |
+
+# %% [markdown]
+# ## 1. Connectome Loading & Isolated-Node Inspection
+#
+# First we load `connectivity_76.zip` (`Dconn`) and inspect its zero-degree corpus callosum nodes (`rCC` #37 and `lCC` #75). Matching the authors' `figures.ipynb`, both isolated nodes—and any locally silenced patch nodes—are excluded from all complexity metrics.
 
 # %%
+import numpy as np
 import matplotlib.pyplot as plt
+from tvb.analyzers import complexity as tvb_comp
+from tvb.datatypes import equations, patterns
+from tvb.simulator import backend, coupling, integrators, models, monitors, noise, simulator
 from paper_reproductions import gaglioti2024 as g24
 
 data = g24.load_dconn_connectome()
-print(f"Loaded Dconn: N={data['n_regions']} regions | Stim sites={data['stim_names']}")
+conn = data["conn"]
+print(
+    f"Loaded Dconn: N={data['n_regions']} regions | isolated zero-degree nodes={data['isolated_nodes']} "
+    f"({[data['labels'][i] for i in data['isolated_nodes']]})"
+)
+print(f"Stimulation sites (right hemisphere): {list(zip(data['stim_idx'], data['stim_names']))}")
 
 # %% [markdown]
-# ## 1. RTX 4090 Vulkan 2D Grid Sweep — Coupling Gain $a$ vs. Local $g_K$
+# ## 2. Explicit TVB `LarterBreakspear`, Coupling, Stimulus & Monitor Construction
 #
-# We sweep `12 × 12 = 144` `LarterBreakspear` whole-brain simulations (`1.6 s` each, `8,000` steps at `dt = 0.2 ms`) across global `HyperbolicTangent` coupling `a ∈ [0.05, 0.85]` and potassium conductance `gK ∈ [1.6, 3.6]` on **`vulkan:0`**, benchmarked against **`cpu-openmp`**.
+# Below we explicitly assemble the exact `LB_DconnParams()` neural mass model, `HyperbolicTangent` coupling (`a=0.5`, `midpoint=VT=-0.1`, `sigma=d_V=0.65`), a localized `PulseTrain` stimulus targeting the first stimulation site (`rPFCPOL`), stochastic Heun integration (`dt=0.2 ms`, `nsig=1e-5`), and a `TemporalAverage` monitor (`period=2.0 ms`).
 
 # %%
-sweep_res = g24.run_vulkan_lb_sweep(data)
+lb_params = g24.lb_dconn_params()
+lb_model = models.LarterBreakspear(**lb_params)
+lb_coupling = coupling.HyperbolicTangent(
+    a=np.array([0.5]), midpoint=np.array([-0.1]), sigma=np.array([0.65])
+)
+w_stim = np.zeros(data["n_regions"], dtype=np.float64)
+w_stim[data["stim_idx"][0]] = 1.0
+pulse_eqn = equations.PulseTrain(parameters={"onset": 400.0, "tau": 10.0, "T": 1e9, "amp": 8.0})
+lb_stim = patterns.StimuliRegion(temporal=pulse_eqn, connectivity=conn, weight=w_stim)
+lb_integrator = integrators.HeunStochastic(
+    dt=0.2, noise=noise.Additive(nsig=np.array([1e-5, 0.0, 0.0]), noise_seed=42)
+)
+lb_monitor = monitors.TemporalAverage(period=2.0)
+
+demo_sim = simulator.Simulator(
+    model=lb_model,
+    connectivity=conn,
+    coupling=lb_coupling,
+    integrator=lb_integrator,
+    monitors=(lb_monitor,),
+    stimulus=lb_stim,
+).configure()
+print(
+    f"Configured LarterBreakspear simulator: gK={lb_params['gK'][0]}, "
+    f"coupling={type(lb_coupling).__name__}(a=0.5, mid=-0.1, sigma=0.65), "
+    f"dt={lb_integrator.dt} ms, monitor_period={lb_monitor.period} ms"
+)
+
+# %% [markdown]
+# ## 3. RTX 4090 Vulkan 2D Grid Sweep — Coupling Gain $a$ vs. Local $g_K$
+#
+# Before running local silencing experiments, we map the model's working-point landscape across global `HyperbolicTangent` coupling `a ∈ [0.05, 0.85]` and potassium conductance `gK ∈ [1.6, 3.6]` (`12 × 12 = 144` runs × `1.6 s` at `dt = 0.2 ms`) using `backend.sweep(..., device="vulkan:0")` benchmarked against `cpu-openmp` (both warmed up once).
+
+# %%
+c_grid = np.linspace(0.05, 0.85, 12)
+gk_grid = np.linspace(1.6, 3.6, 12)
+sweep_res = g24.run_vulkan_lb_sweep(data, c_grid=c_grid, gk_grid=gk_grid, sim_len_ms=1600.0, dt=0.2, device="vulkan:0")
 speedup = sweep_res["cpu_s"] / max(1e-6, sweep_res["gpu_s"])
 print(
     f"Sweep ({sweep_res['n_runs']} runs × {sweep_res['nstep']} steps): "
@@ -63,33 +115,52 @@ print(
     f"CPU OpenMP ({sweep_res['cpu_s']:.3f} s) -> {speedup:.1f}× speedup"
 )
 print(
-    f"Spontaneous LZc range: [{sweep_res['lzc_map'].min():.3f}, {sweep_res['lzc_map'].max():.3f}] | "
-    f"MFR range: [{sweep_res['mfr_map'].min():.3f}, {sweep_res['mfr_map'].max():.3f}]"
+    f"Spontaneous LZc (C++ LZ76) range: [{sweep_res['lzc_map'].min():.3f}, {sweep_res['lzc_map'].max():.3f}] | "
+    f"Mean Q_V range: [{sweep_res['mfr_map'].min():.3f}, {sweep_res['mfr_map'].max():.3f}]"
 )
 
 # %% [markdown]
-# ## 2. Spontaneous `LZc` vs. Evoked `PCIst` Under Local Conductance Silencing
+# ## 4. Spontaneous `LZc` vs. Evoked Casali `PCI` (and Comolatti `PCIst` Diagnostic)
 #
-# Each local manipulation increases `gK` from `2.5` to `3.8` across a target region and its `3` closest Euclidean neighbors (`k=3`). Using **matched seeds across conditions** (`seed = 100 + trial`, `4` trials per `(site, cond)`), we compare spontaneous `LZc` against the 6 × 7 trial-averaged evoked **Comolatti (2019) `PCIst`** matrix (`compute_pcist_comolatti`).
+# Each local silencing condition raises `gK` from `2.5` to `3.8` across a target region and its `3` closest Euclidean neighbors (`k=3`). Using **matched seeds** (`seed = 100 + trial`, `4` trials per condition) and **excluding nodes #37, #75, and the silenced patch**, we evaluate:
+# - **Spontaneous `LZc`**: exact C++ Kaspar–Schuster LZ76 (`tvb.analyzers.complexity.compute_lzc(..., binarize="hilbert")`) and the authors' shuffle-normalized multivariate LZW (`cpr`).
+# - **Evoked Casali (2013) `PCI`**: 2D column-major LZ76 on the thresholded matched-seed causal difference `|Q_V(evoked) - Q_V(baseline)| > 0.02`.
+# - **Comolatti (2019) `PCIst` diagnostic**: computed via `tvb.analyzers.complexity.compute_pcist` alongside retained SVD+SNR component count `n_comp`, illustrating why raw `PCIst` can invert on near-deterministic `LarterBreakspear` oscillations.
 
 # %%
-study = g24.run_local_manipulation_study(data, n_trials=4, gk_manip=3.8, k_patch=3)
+study = g24.run_local_manipulation_study(data, n_trials=4, gk_manip=3.8, k_patch=3, stim_amp=8.0)
 print(
-    f"Control LZc={study['lzc_vals'][0]:.3f}±{study['lzc_stds'][0]:.3f}, "
-    f"silenced mean={study['lzc_vals'][1:].mean():.3f}"
+    f"Spontaneous LZc (LZ76): Control={study['lzc_vals'][0]:.3f}±{study['lzc_stds'][0]:.3f} | "
+    f"Silenced mean={study['lzc_vals'][1:].mean():.3f}"
 )
 print(
-    f"Control PCIst mean={study['pci_mat'][:, 0].mean():.1f}, "
-    f"silenced mean={study['pci_mat'][:, 1:].mean():.1f}"
+    f"Spontaneous cpr (shuf-norm): Control={study['cpr_vals'][0]:.3f} | "
+    f"Silenced mean={study['cpr_vals'][1:].mean():.3f}"
 )
+print(
+    f"Evoked Casali PCI: Control={study['pci_mat'][:, 0].mean():.3f} (p1={study['p1_mat'][:, 0].mean():.3f}) | "
+    f"Silenced mean={study['pci_mat'][:, 1:].mean():.3f} (p1={study['p1_mat'][:, 1:].mean():.3f})"
+)
+print(
+    f"Diagnostic Comolatti PCIst: Control={study['pcist_mat'][:, 0].mean():.1f} "
+    f"(n_comp={study['ncomp_mat'][:, 0].mean():.1f}) | "
+    f"Silenced mean={study['pcist_mat'][:, 1:].mean():.1f} (n_comp={study['ncomp_mat'][:, 1:].mean():.1f})"
+)
+
 fig = g24.plot_main_figure(sweep_res, study)
 plt.show()
 
 # %% [markdown]
-# ## 3. Comparison with Original Manuscript Figures
+# ## 5. Comparison with Original Manuscript Figures
 #
 # The top row shows the authors' original `LZc` and `PCI` plots from [`gianlucagag/TVB-LB_complexity/figures.ipynb`](https://github.com/gianlucagag/TVB-LB_complexity) (Gaglioti et al., 2024, *Applied Sciences* 14(2):890, CC-BY 4.0) directly above our TVB `LarterBreakspear` + RTX 4090 Vulkan reproduction.
 
 # %%
 fig_comp = g24.plot_paired_comparison(repro_fig=fig)
 plt.show()
+
+# %% [markdown]
+# ## 6. Key Takeaways
+# - **Working-point sensitivity (`Panel A`)**: The baseline `Control` conductance `gK = 2.5` sits adjacent to a sharp dynamical transition around `gK ≈ 2.95`. Raising `gK` to `3.8` in a 4-node patch locally suppresses activity without driving the whole network quiescent.
+# - **Evoked metric comparison (`PCI` vs. `PCIst`)**: Under this fast continuous `Q_V`-proxy protocol with matched-seed causal differencing, local silencing lowers active fraction `p1` (`0.544 → 0.513`), **yet both the primary Casali (2013) `PCI` (`Control = 0.563` vs. `Silenced mean = 0.627`, `+11.4%`, with 6/6 silenced conditions exceeding Control) and diagnostic Comolatti (2019) `PCIst` (`360.9 → 434.2`) increase with silencing — opposite to Gaglioti et al. (2024) Fig. 3** (and spontaneous `LZc`: `0.841 → 0.842`, `cpr`: `0.938 → 0.945` are flat/slightly higher). Raw Comolatti `PCIst` is also inflated (`~300–500`) because tiny residual `~25 Hz` oscillations cross `min_snr=1.1` across dozens of SVD modes against near-zero baseline variance.
+# - **Methodological disclosures**: This fast notebook uses the continuous sigmoid proxy `Q_V` (rather than spike-detected IFR), `dt = 0.2 ms`, `period = 2.0 ms`, `nsig = 1e-5`, and `4` matched-seed trials across `6` right-hemisphere sites, while faithfully excluding isolated nodes `#37` (`rCC`), `#75` (`lCC`), and silenced patch nodes from every complexity index.

@@ -7,6 +7,9 @@ Paper:
     integrative toolkit for efficient probabilistic inference on whole-brain
     models. eLife 14:RP106194. DOI: 10.7554/eLife.106194.
     Repo: https://github.com/ins-amu/vbi (OA CC-BY 4.0).
+
+Source note: The cached eLife article.xml returned an anti-bot HTML challenge;
+scientific details were cross-checked against joss_paper.md and eLife Fig. 7.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import time
 from typing import Any
 
 import matplotlib.pyplot as plt
+import matplotlib.ticker as mticker
 import numpy as np
 from matplotlib.gridspec import GridSpec
 
@@ -47,10 +51,8 @@ def load_hcp84_connectome() -> dict[str, Any]:
     weights = np.asarray(raw["weights_avg"], dtype=np.float64)
     weights = 0.5 * (weights + weights.T)
     np.fill_diagonal(weights, 0.0)
-    max_w = max(float(weights.max()), 1e-12)
-    max_deg = max(float(weights.sum(axis=1).max()), 1e-12)
-    w_max = weights / max_w
-    w_norm = weights / max_deg
+    w_max = weights / max(float(weights.max()), 1e-12)
+    w_norm = weights / max(float(weights.sum(axis=1).max()), 1e-12)
     labels = (
         [str(x) for x in raw["region_labels"]]
         if "region_labels" in raw.files
@@ -62,7 +64,6 @@ def load_hcp84_connectome() -> dict[str, Any]:
         "weights_raw": weights,
         "n_nodes": int(w_norm.shape[0]),
         "labels": labels,
-        "sc_tril": w_norm[np.tril_indices(w_norm.shape[0], -1)],
     }
 
 
@@ -112,8 +113,8 @@ def _build_mosaic_network(
     return mosaic.NetworkSet(subnets=[sn]).configure()
 
 
-def _make_model_configs(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """Build benchmark configs for MPR, RWW, and Epileptor2D."""
+def make_model_configs(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build benchmark configs for MPR (dt=0.02 for stability), RWW, and Epileptor2D."""
     w_norm = data["weights"]
     w_max = data["weights_max"]
     mpr = models.MontbrioPazoRoxin(
@@ -134,21 +135,15 @@ def _make_model_configs(data: dict[str, Any]) -> list[dict[str, Any]]:
         {
             "name": "MPR",
             "net": _build_mosaic_network(
-                mpr, w_max, dt=0.1, scale=1.4, nsig=[0.001, 0.001]
+                mpr, w_max, dt=0.02, scale=1.4, nsig=[0.001, 0.001]
             ),
-            "dt": 0.1,
-            "n_steps": 8000,
+            "dt": 0.02,
+            "n_steps": 40000,  # 800 ms (750 ms post-burn-in; 200x shorter than 150 s eLife BOLD)
             "period": 5.0,
             "burn_in_ms": 50.0,
             "params": ["coupling_scale", "m.eta"],
             "prior": BoxUniform([0.05, -6.0], [3.0, -3.5]),
-            "features": [
-                "mean",
-                "std",
-                "average_power",
-                "fc_summary",
-                "fc_eigenspectrum",
-            ],
+            "features": ["mean", "std", "average_power", "fc_summary", "fc_eigenspectrum"],
         },
         {
             "name": "RWW",
@@ -167,7 +162,7 @@ def _make_model_configs(data: dict[str, Any]) -> list[dict[str, Any]]:
                 epi2d, w_norm, dt=0.05, nsig=1e-4, diffusive=True
             ),
             "dt": 0.05,
-            "n_steps": 2400,
+            "n_steps": 4000,  # 200 ms (180 ms post-burn-in)
             "period": 0.5,
             "burn_in_ms": 20.0,
             "params": ["coupling_scale", "m.x0"],
@@ -177,9 +172,13 @@ def _make_model_configs(data: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+# Keep private alias for backwards compatibility if referenced internally.
+_make_model_configs = make_model_configs
+
+
 def _time_bank(
     cfg: dict[str, Any], n_sims: int, device: str, seed: int = 0
-) -> tuple[float, int]:
+) -> tuple[float, int, float]:
     fp = FeaturePipeline(
         cfg["features"], voi_indices=[0], burn_in_ms=cfg["burn_in_ms"]
     )
@@ -196,7 +195,7 @@ def _time_bank(
         monitors=[monitors.TemporalAverage(period=cfg["period"])],
     )
     elapsed = time.perf_counter() - t0
-    return elapsed, int(bank.n_valid)
+    return elapsed, int(bank.n_valid), float(bank.invalid_rate)
 
 
 def run_vulkan_benchmarks(
@@ -204,14 +203,14 @@ def run_vulkan_benchmarks(
 ) -> dict[str, Any]:
     """Benchmark hardware Vulkan GPU vs CPU OpenMP across MPR, RWW, Epileptor2D."""
     dev_id, dev_name = detect_vulkan_device()
-    cfgs = _make_model_configs(data)
+    cfgs = make_model_configs(data)
     rows: list[dict[str, Any]] = []
     for cfg in cfgs:
         if dev_id.startswith("vulkan"):
             _time_bank({**cfg, "n_steps": 200}, 8, dev_id, seed=99)
         for n_sims in batch_sizes:
-            t_vk, n_ok = _time_bank(cfg, n_sims, dev_id, seed=0)
-            t_cpu, _ = _time_bank(cfg, n_sims, "cpu-openmp", seed=0)
+            t_vk, n_ok, inv_rate = _time_bank(cfg, n_sims, dev_id, seed=0)
+            t_cpu, _, _ = _time_bank(cfg, n_sims, "cpu-openmp", seed=0)
             rows.append(
                 {
                     "model": cfg["name"],
@@ -222,6 +221,7 @@ def run_vulkan_benchmarks(
                     "sps_cpu": float(n_sims / max(t_cpu, 1e-9)),
                     "speedup": float(t_cpu / max(t_vk, 1e-9)),
                     "n_valid": n_ok,
+                    "invalid_rate": inv_rate,
                 }
             )
     return {"device_id": dev_id, "device_name": dev_name, "rows": rows}
@@ -245,7 +245,7 @@ def _simulate_single(
         monitors=[monitors.TemporalAverage(period=period)],
         **kw,
     )
-    return np.asarray(res.squeezed(), dtype=np.float64)[0]  # (T, svar, N)
+    return np.asarray(res.squeezed(), dtype=np.float64)[0]
 
 
 def _compute_fc(ts_tn: np.ndarray) -> np.ndarray:
@@ -294,20 +294,21 @@ def _train_and_eval_model(
     fp = FeaturePipeline(
         cfg["features"], voi_indices=[0], burn_in_ms=cfg["burn_in_ms"]
     )
+    n_requested = n_train + n_cal
     t0 = time.perf_counter()
     bank = sample_prior_predictive(
         cfg["net"],
         cfg["prior"],
         param_names=cfg["params"],
         feature_pipeline=fp,
-        n_sims=n_train + n_cal,
+        n_sims=n_requested,
         seed=seed,
         n_steps=cfg["n_steps"],
         device=device,
         monitors=[monitors.TemporalAverage(period=cfg["period"])],
     )
     t_sim = time.perf_counter() - t0
-    valid = bank.n_valid
+    valid = int(bank.n_valid)
     n_tr = min(n_train, int(0.8 * valid))
     th_tr, x_tr = bank.theta[:n_tr], bank.features[:n_tr]
     th_cal, x_cal = bank.theta[n_tr:], bank.features[n_tr:]
@@ -361,7 +362,10 @@ def _train_and_eval_model(
         "zscore": np.asarray(zsc[0], dtype=np.float64),
         "calibration": cal_report,
         "ranks": np.asarray(ranks, dtype=np.float64),
+        "n_requested": n_requested,
         "n_valid": valid,
+        "valid_rate": float(bank.valid_rate),
+        "invalid_rate": float(bank.invalid_rate),
         "n_train": n_tr,
         "t_sim": t_sim,
         "t_train": t_train,
@@ -400,11 +404,11 @@ def run_vbi_suite(
 ) -> dict[str, Any]:
     """Run amortized NPE inference across MPR, RWW, and Epileptor2D on Vulkan."""
     dev_id, dev_name = detect_vulkan_device()
-    cfgs = _make_model_configs(data)
+    cfgs = make_model_configs(data)
     targets = {
         "MPR": np.array([1.40, -4.6]),
         "RWW": np.array([1.2, 0.85]),
-        "Epileptor2D": np.array([0.22, -2.0]),
+        "Epileptor2D": np.array([0.22, -1.85]),
     }
     results: dict[str, Any] = {}
     for cfg in cfgs:
@@ -445,7 +449,11 @@ def run_vbi_suite(
 
 
 def run_mpr_heterogeneous_demo(
-    data: dict[str, Any], n_groups: int = 12, n_train: int = 1800
+    data: dict[str, Any],
+    n_groups: int = 12,
+    n_train: int = 1800,
+    epochs: int = 45,
+    ensemble_size: int = 3,
 ) -> dict[str, Any]:
     """Infer heterogeneous group-level excitability eta_g on HCP-84 (analytic proxy)."""
     dev_id, _ = detect_vulkan_device()
@@ -472,8 +480,8 @@ def run_mpr_heterogeneous_demo(
     prior = BoxUniform([-6.0] * n_groups, [-3.5] * n_groups)
     theta_all = prior.sample(n_train + 200, rng=rng)
     x_all = np.stack([_group_forward(th, g_true) for th in theta_all], axis=0)
-    npe = NPE(estimator="MAF", prior=prior)
-    npe.fit(theta_all[:n_train], x_all[:n_train], epochs=60, batch_size=128, seed=7)
+    npe = NPE(estimator="MAF", ensemble_size=ensemble_size, prior=prior)
+    npe.fit(theta_all[:n_train], x_all[:n_train], n_epochs=epochs, batch_size=128, seed=7)
     x_obs = _group_forward(eta_true_g, g_true, noise_scale=0.01)
     post = infer_posterior(npe, x_obs, n_samples=2500, seed=7)
     shrink, zsc = shrinkage_zscore(
@@ -486,9 +494,9 @@ def run_mpr_heterogeneous_demo(
         eta=eta_true_g[group_ids], J=np.array([14.5]), Delta=np.array([0.7]),
         cr=np.array([1.0]), cv=np.array([0.0]),
     )
-    net = _build_mosaic_network(mpr, weights, dt=0.1, scale=g_true, nsig=[0.001, 0.001])
+    net = _build_mosaic_network(mpr, weights, dt=0.02, scale=g_true, nsig=[0.001, 0.001])
     res_vk = sweep(
-        net, 2000, coupling_scale=np.array([g_true]), device=dev_id,
+        net, 10000, coupling_scale=np.array([g_true]), device=dev_id,
         monitors=[monitors.TemporalAverage(period=5.0)],
     )
     ts_vk = np.asarray(res_vk.squeezed(), dtype=np.float64)[0, :, 0, :]
@@ -542,32 +550,38 @@ def plot_vulkan_benchmarks(bench: dict[str, Any]) -> plt.Figure:
         axes[0].plot(ns, [r["sps_vk"] for r in sub], "o-", color=colors[name], lw=2, label=f"{name} ({bench['device_id']})")
         axes[0].plot(ns, [r["sps_cpu"] for r in sub], "s--", color=colors[name], alpha=0.55, label=f"{name} (cpu-openmp)")
         axes[1].plot(ns, [r["speedup"] for r in sub], "o-", color=colors[name], lw=2, label=name)
-    axes[0].set(xscale="log", yscale="log", xlabel="Simulation bank size (N_sims)", ylabel="Throughput (sims / s)",
+    for ax in axes:
+        ax.set_xscale("log")
+        ax.xaxis.set_major_locator(mticker.FixedLocator([128, 512, 2048]))
+        ax.xaxis.set_major_formatter(mticker.FixedFormatter(["128", "512", "2048"]))
+        ax.xaxis.set_minor_locator(mticker.NullLocator())
+        ax.grid(alpha=0.3, which="both")
+    axes[0].set(yscale="log", xlabel="Simulation bank size (N_sims)", ylabel="Throughput (sims / s)",
                 title=f"84-ROI Bank Throughput ({bench['device_name']})")
-    axes[0].grid(alpha=0.3, which="both")
     axes[0].legend(fontsize=7, ncol=2)
     axes[1].axhline(1.0, color="gray", ls=":", lw=1)
-    axes[1].set(xscale="log", xlabel="Simulation bank size (N_sims)", ylabel="Vulkan / CPU OpenMP speedup (x)",
+    axes[1].set(xlabel="Simulation bank size (N_sims)", ylabel="Vulkan / CPU OpenMP speedup (x)",
                 title="Vulkan GPU Speedup vs CPU OpenMP")
-    axes[1].grid(alpha=0.3, which="both")
     axes[1].legend(fontsize=8)
     fig.tight_layout()
     return fig
 
 
 def _plot_maf_vs_nsf_bar(ax: plt.Axes, suite: dict[str, Any]) -> None:
-    """Compact grouped bar comparing MPR_MAF vs MPR_NSF calibration metrics."""
+    """Grouped bar comparing MPR_MAF vs MPR_NSF calibration metrics with explicit value labels."""
     maf = suite["models"]["MPR"]
     nsf = suite["models"]["MPR_NSF"]
     labels = ["Shrinkage", "HPD90", "min KS p"]
-    v_maf = [float(maf["shrinkage"].mean()), _hpd90(maf["calibration"]), float(np.min(maf["calibration"].ks_pvalues))]
-    v_nsf = [float(nsf["shrinkage"].mean()), _hpd90(nsf["calibration"]), float(np.min(nsf["calibration"].ks_pvalues))]
+    v_maf = [float(maf["shrinkage"].mean()), float(maf["calibration"].hpd_at(0.9)), float(np.min(maf["calibration"].ks_pvalues))]
+    v_nsf = [float(nsf["shrinkage"].mean()), float(nsf["calibration"].hpd_at(0.9)), float(np.min(nsf["calibration"].ks_pvalues))]
     x = np.arange(len(labels))
     w = 0.34
-    ax.bar(x - w / 2, v_maf, w, color="#e64b35", label=f"MAF (train {maf['t_train']:.2f}s)")
-    ax.bar(x + w / 2, v_nsf, w, color="#4e79a7", label=f"NSF (train {nsf['t_train']:.2f}s)")
+    b1 = ax.bar(x - w / 2, v_maf, w, color="#e64b35", label=f"MAF (train {maf['t_train']:.2f}s)")
+    b2 = ax.bar(x + w / 2, v_nsf, w, color="#4e79a7", label=f"NSF (train {nsf['t_train']:.2f}s)")
+    ax.bar_label(b1, fmt="%.2f", fontsize=7.0, padding=2)
+    ax.bar_label(b2, fmt="%.2f", fontsize=7.0, padding=2)
     ax.axhline(0.90, color="#2ca02c", ls=":", lw=1.0, label="Target HPD90")
-    ax.set(xticks=x, xticklabels=labels, ylim=(0.0, 1.12), title="MPR: MAF vs NSF Comparison")
+    ax.set(xticks=x, xticklabels=labels, ylim=(0.0, 1.18), title="MPR: MAF vs NSF Comparison")
     ax.legend(fontsize=7.2, loc="upper right")
     ax.grid(axis="y", alpha=0.25)
 
@@ -576,7 +590,7 @@ def plot_vbi_overview(suite: dict[str, Any]) -> plt.Figure:
     """Plot MPR, RWW, Epileptor2D posteriors, SBC uniformity & MAF-vs-NSF bar."""
     model_names = ["MPR", "RWW", "Epileptor2D"]
     fig = plt.figure(figsize=(13.8, 10.6))
-    gs = GridSpec(4, 4, height_ratios=[1.0, 1.0, 1.0, 0.72], hspace=0.50, wspace=0.35)
+    gs = GridSpec(4, 4, height_ratios=[1.0, 1.0, 1.0, 0.75], hspace=0.52, wspace=0.35)
     labels_map = {
         "MPR": (r"$G$", r"$\eta$"),
         "RWW": (r"$G$", r"$w$"),
@@ -605,23 +619,25 @@ def plot_vbi_overview(suite: dict[str, Any]) -> plt.Figure:
                title=f"{name}: joint ({res['t_infer_ms']:.1f} ms)")
         ax = fig.add_subplot(gs[row, 3])
         ranks = res["ranks"][:, 0]
-        ax.hist(ranks, bins=10, range=(0, 150), color="#4e79a7", alpha=0.8, edgecolor="white")
+        counts, _, _ = ax.hist(ranks, bins=10, range=(0, 150), color="#4e79a7", alpha=0.8, edgecolor="white")
         ax.axhline(len(ranks) / 10.0, color="k", ls="--", lw=1)
+        max_c = max(float(counts.max()), len(ranks) / 10.0, 1.0)
+        ax.set_ylim(0, max_c * 1.32)
         p_ks = float(np.min(res["calibration"].ks_pvalues))
-        cov90 = _hpd90(res["calibration"])
-        ax.set(xlabel="SBC rank", ylabel="Count",
-               title=f"Shrink={res['shrinkage'].mean():.2f}, |z|={abs(res['zscore'].mean()):.2f}, HPD90={cov90:.2f}")
-        ax.text(0.03, 0.84, f"min KS p={p_ks:.2f}", transform=ax.transAxes, fontsize=7.5,
-                bbox=dict(boxstyle="round,pad=0.2", fc="white", alpha=0.85))
+        cov90 = float(res["calibration"].hpd_at(0.9))
+        mean_abs_z = float(np.abs(res["zscore"]).mean())
+        ax.set(xlabel="SBC rank (G)", ylabel="Count",
+               title=f"Shrink={res['shrinkage'].mean():.3f}, |z|={mean_abs_z:.2f}, HPD90={cov90:.2f}")
+        ax.text(0.03, 0.86, f"min KS p={p_ks:.2f}", transform=ax.transAxes, fontsize=7.5,
+                bbox=dict(boxstyle="round,pad=0.2", fc="white", alpha=0.90))
 
-    # Row 4: MPR_MAF vs MPR_NSF comparison bar + overlay posterior on G
     ax_bar = fig.add_subplot(gs[3, :2])
     _plot_maf_vs_nsf_bar(ax_bar, suite)
     ax_ov = fig.add_subplot(gs[3, 2:])
     maf = suite["models"]["MPR"]
     nsf = suite["models"]["MPR_NSF"]
-    ax_ov.hist(maf["samples"][:, 0], bins=28, density=True, color="#e64b35", alpha=0.55, label=f"MAF (shrink={maf['shrinkage'][0]:.2f})")
-    ax_ov.hist(nsf["samples"][:, 0], bins=28, density=True, color="#4e79a7", alpha=0.55, label=f"NSF (shrink={nsf['shrinkage'][0]:.2f})")
+    ax_ov.hist(maf["samples"][:, 0], bins=28, density=True, color="#e64b35", alpha=0.55, label=f"MAF (shrink={maf['shrinkage'][0]:.3f})")
+    ax_ov.hist(nsf["samples"][:, 0], bins=28, density=True, color="#4e79a7", alpha=0.55, label=f"NSF (shrink={nsf['shrinkage'][0]:.3f})")
     ax_ov.axvline(maf["theta_true"][0], color="#2ca02c", ls="--", lw=2, label="True G")
     ax_ov.set(xlim=(0.05, 3.0), xlabel=r"Global coupling $G$", ylabel="Density", title="MPR $G$ Posterior: MAF vs NSF")
     ax_ov.legend(fontsize=7.2)
@@ -644,29 +660,27 @@ def plot_mpr_elife7_repro(suite: dict[str, Any], het: dict[str, Any]) -> plt.Fig
     ax_a = fig.add_subplot(gs[0, :2])
     for i in range(4):
         sig = mpr["ts_obs"][:, i * 15]
-        sig = sig - sig.mean()
-        ax_a.plot(t, sig + i * 0.04, color="#1b9e3e", lw=1.0)
-    ax_a.set(ylabel="observed", title="A. Observed MPR activity (4 of 84 ROIs, offset)", xticks=[], yticks=[])
+        ax_a.plot(t, sig - sig.mean() + i * 0.04, color="#1b9e3e", lw=1.0)
+    ax_a.set(ylabel="observed", title="A. Observed MPR rate (4/84 ROIs, 750 ms post-burn-in)", xticks=[], yticks=[])
 
     ax_b = fig.add_subplot(gs[1, :2])
     for i in range(4):
         sig = mpr["ts_pred"][:, i * 15]
-        sig = sig - sig.mean()
-        ax_b.plot(t, sig + i * 0.04, color="#e64b35", lw=1.0)
-    ax_b.set(ylabel="predicted", xlabel="Time [ms]", title="B. Posterior-predictive MPR activity (offset)", yticks=[])
+        ax_b.plot(t, sig - sig.mean() + i * 0.04, color="#e64b35", lw=1.0)
+    ax_b.set(ylabel="predicted", xlabel="Time [ms]", title="B. Posterior-predictive MPR rate (750 ms vs 150 s BOLD)", yticks=[])
 
     ax_c = fig.add_subplot(gs[2, 0])
-    im_c = _split_matrix_plot(ax_c, mpr["fc_obs"], mpr["fc_pred"], "C. Observed FC (top)", "Predicted FC (bot)", vmin=-0.15, vmax=0.45)
+    im_c = _split_matrix_plot(ax_c, mpr["fc_obs"], mpr["fc_pred"], "C. Obs FC (top) / Pred (bot)", "", vmin=-0.15, vmax=0.45)
     plt.colorbar(im_c, ax=ax_c, fraction=0.046, pad=0.04)
 
     ax_d = fig.add_subplot(gs[2, 1])
-    im_d = _split_matrix_plot(ax_d, mpr["fcd_obs"], mpr["fcd_pred"], "D. Observed FCD (top)", "Predicted FCD (bot)", vmin=0.0, vmax=0.5)
+    im_d = _split_matrix_plot(ax_d, mpr["fcd_obs"], mpr["fcd_pred"], "D. Obs FCD (top) / Pred (bot)", "", vmin=0.0, vmax=0.5)
     plt.colorbar(im_d, ax=ax_d, fraction=0.046, pad=0.04)
 
     ax_f = fig.add_subplot(gs[3, 0])
     ax_f.hist(mpr["samples"][:, 0], bins=28, density=True, color="#e64b35", alpha=0.8)
     ax_f.axvline(mpr["theta_true"][0], color="#1b9e3e", ls="--", lw=2)
-    ax_f.axhline(1.0 / (3.0 - 0.05), color="#1f77b4", lw=1.3)
+    ax_f.axhline(1.0 / (3.0 - 0.05), color="#1f77b4", lw=1.3, label="Prior")
     ax_f.set(xlim=(0.05, 3.0), xlabel=r"$G$", ylabel="Density", title="F. Global coupling G (Vulkan)")
 
     ax_g = fig.add_subplot(gs[3, 1])
@@ -684,19 +698,22 @@ def plot_mpr_elife7_repro(suite: dict[str, Any], het: dict[str, Any]) -> plt.Fig
         vals = het["samples"][:, g]
         hist, edges = np.histogram(vals, bins=40, range=(-6.0, -3.5), density=True)
         xc = 0.5 * (edges[:-1] + edges[1:])
-        scaled = hist / max(hist.max(), 1e-8) * 0.85
+        h_max = max(float(hist.max()), 1e-8)
+        scaled = hist / h_max * 0.85
         col = cmap(0.2 + 0.75 * (g / max(n_g - 1, 1)))
         ax_e.fill_between(xc, g, g + scaled, color=col, alpha=0.88)
         ax_e.plot(xc, g + scaled, color="white", lw=0.6)
+        # Properly scaled uniform prior reference height for each group's ridge.
+        p_h = (1.0 / 2.5) / h_max * 0.85
+        ax_e.plot([-6.0, -3.5], [g + p_h, g + p_h], color="#1f77b4", ls=":", lw=0.9, alpha=0.8)
         ax_e.plot([het["eta_true"][g], het["eta_true"][g]], [g, g + 0.75], color="#1b9e3e", lw=2.0)
-    ax_e.axhline(0, color="#1f77b4", lw=1.2, alpha=0.8)
     ax_e.set(
         xlim=(-6.0, -3.5),
         ylim=(-0.2, n_g + 0.2),
         yticks=range(n_g),
         yticklabels=het["group_labels"],
         xlabel=r"Excitability $\eta$",
-        title="E. Group posteriors (proxy, 84 ROIs)",
+        title="E. Group posteriors (proxy; dotted blue = prior)",
     )
     ax_e.tick_params(axis="y", labelsize=7.5)
     fig.subplots_adjust(left=0.07, right=0.96, top=0.93, bottom=0.08)
@@ -721,26 +738,24 @@ def plot_paired_reference(suite: dict[str, Any], het: dict[str, Any]) -> plt.Fig
     return fig
 
 
-def _hpd90(cal_report: Any) -> float:
-    levels = np.asarray(cal_report.coverage_levels, dtype=float)
-    cov = np.asarray(cal_report.hpd_coverage, dtype=float)
-    idx = int(np.argmin(np.abs(levels - 0.9)))
-    if cov.ndim == 2:
-        return float(np.mean(cov[idx]))
-    return float(np.mean(cov))
-
-
 def summarize_metrics(bench: dict[str, Any], suite: dict[str, Any]) -> dict[str, Any]:
-    """Extract concise scalar metrics for notebook stdout."""
+    """Extract concise scalar metrics using Stage 1 PosteriorCalibrationReport properties."""
     out: dict[str, Any] = {"device": f"{suite['device_id']} ({suite['device_name']})"}
     for name in ("MPR", "RWW", "Epileptor2D", "MPR_NSF"):
         r = suite["models"][name]
+        cal = r["calibration"]
         out[name] = {
             "shrinkage": float(r["shrinkage"].mean()),
             "shrink_g": float(r["shrinkage"][0]),
             "abs_z": float(np.abs(r["zscore"]).mean()),
-            "hpd90": _hpd90(r["calibration"]),
-            "min_ks_p": float(np.min(r["calibration"].ks_pvalues)),
+            "cal_mean_abs_z": float(cal.mean_abs_z()),
+            "cal_mean_z_bias": float(cal.mean_z_bias()),
+            "hpd90": float(cal.hpd_at(0.9)),
+            "min_ks_p": float(np.min(cal.ks_pvalues)),
+            "n_requested": int(r["n_requested"]),
+            "n_valid": int(r["n_valid"]),
+            "invalid_rate": float(r["invalid_rate"]),
+            "n_train": int(r["n_train"]),
             "t_sim": float(r["t_sim"]),
             "t_train": float(r["t_train"]),
             "t_infer_ms": float(r["t_infer_ms"]),

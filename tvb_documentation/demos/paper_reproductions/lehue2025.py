@@ -9,14 +9,20 @@ PLOS Computational Biology 21(10):e1012852 (2025),
 DOI: ``10.1371/journal.pcbi.1012852``.
 Reference repo: ``https://github.com/vandal-uv/NREMmodFC``.
 
-Uses TVB's stock ``models.WilsonCowan`` with the repository's empirical AAL-90
-connectome, empirical Wake/N1/N2/N3 FC matrices, and empirical VAChT (ACh) and
-LC-tractography (NA) maps (plus shuffled nulls). Runs a 12×12 Vulkan 2D
-``(ACh -> G, NA -> slope a_e)`` sweep (``grid=True, device="vulkan:0"``),
-extracts optimal ``W -> N1 -> N2 -> N3`` operating points via the authors'
-``euccorr = euclid / max(|r|, 1e-3)`` distance, and applies both empirical
-``ach_map`` (regional coupling) and ``na_map`` (regional sigmoid slope ``a_e``)
-across 3 distinct C++ noise seeds.
+Uses TVB's ``models.ExprModel.from_equations`` to implement the exact 3-variable
+plastic Wilson–Cowan equations from ``netwWilsonCowanPlastic.py:81-83``
+(eliminating the ``c_ei`` / ``c_ie`` swap ambiguity of static approximations):
+- ``dE/dt = (-E + (1 - r_e*E) * S(c_ee*E - a_ie*I + g_node*c_coup + P - mu, a_e)) / tau_e``
+- ``dI/dt = (-I + (1 - r_i*I) * S(c_ei*E - c_ii*I + Q - mu, a_i)) / tau_i``
+- ``da_ie/dt = I * (E - rho_e) / tau_ip``
+
+Uses ``SC_opti_25julio.txt``, empirical W/N1/N2/N3 FC matrices, empirical VAChT
+(ACh) and LC-tractography (NA) maps, and homotopically symmetric shuffled nulls
+(``SHUFFLED_SYMM_DIST_*``). Runs independent per-modality 2D Vulkan sweeps
+(``grid=True``, ``derived=``, ``device="vulkan:0"``) with Stage 1
+``apply_balloon_windkessel(..., preset="stephan2007_3t")``, ``TR = 2.0 s``, and
+2nd-order Bessel ``[0.01, 0.1] Hz`` filtering inside BOTH the sweep and
+multi-seed evaluation pipelines.
 """
 
 from __future__ import annotations
@@ -28,10 +34,10 @@ from typing import Dict, Tuple
 
 import networkx as nx
 import numpy as np
-from scipy.signal import butter, filtfilt
+from scipy.signal import bessel, filtfilt
 from scipy.stats import pearsonr
 
-from tvb.analyzers import apply_balloon_windkessel
+from tvb.analyzers import apply_balloon_windkessel, compute_fc
 from tvb.simulator import integrators, models, monitors, noise
 from tvb.simulator.backend import sweep
 from tvb.simulator.mosaic import (
@@ -49,13 +55,19 @@ CACHE_DIR = pathlib.Path.home() / ".cache" / "tvb_paper_reproductions" / "lehue2
 STAGES = ("W", "N1", "N2", "N3")
 STAGE_COLORS = {"W": "#e06c88", "N1": "#f0b44b", "N2": "#66b27e", "N3": "#5b79b8"}
 
-# Non-hypersynchronized balanced Wilson-Cowan parameters (TVB Additive nsig = D -> sqrt(2*D*dt))
-NOISE_DIFFUSION_D = 1e-4
-TR_SECONDS = 0.8
-SWEEP_GRID_N = 12
-SWEEP_DURATION_MS = 30000.0
-MODALITY_DURATION_MS = 60000.0
+NOISE_DIFFUSION_D = 5e-5
+TR_SECONDS = 2.0
+BOLD_PRESET = "stephan2007_3t"
+BOLD_DRIVE_SCALE = 0.5
+BAND_HZ = (0.01, 0.1)
+BASE_G = 0.45
+BASE_AE = 5.5
+SWEEP_GRID_N = 8
+SWEEP_DURATION_MS = 180000.0
+MODALITY_DURATION_MS = 180000.0
 MODALITY_SEEDS = (12, 24, 36)
+G_BOUNDS = (0.05, 3.0)
+AE_BOUNDS = (2.0, 10.0)
 
 
 def _ensure_file(rel_path: str, local_name: str) -> pathlib.Path:
@@ -76,12 +88,11 @@ def _ensure_file(rel_path: str, local_name: str) -> pathlib.Path:
 
 
 def load_lehue2025_dataset() -> Dict[str, object]:
-    """Load empirical AAL-90 SC, W/N1/N2/N3 FC matrices, and ACh/NA maps."""
-    sc_path = _ensure_file("empirical/structural_Deco_AAL.txt", "structural_Deco_AAL.txt")
+    """Load Hopf-optimized AAL-90 SC, W/N1/N2/N3 FC, and symmetric-null ACh/NA maps."""
+    sc_path = _ensure_file("SC_opti_25julio.txt", "SC_opti_25julio.txt")
     sc = np.loadtxt(sc_path)
     sc = 0.5 * (sc + sc.T)
     np.fill_diagonal(sc, 0.0)
-    sc = sc / max(np.max(sc), 1e-8)
 
     emp_fc: Dict[str, np.ndarray] = {}
     for st in STAGES:
@@ -93,63 +104,102 @@ def load_lehue2025_dataset() -> Dict[str, object]:
 
     ach_map = np.load(_ensure_file("empirical/maps/DIST_VAChT_feobv_hc18_aghourian.npy", "ach_map.npy"))
     na_map = np.load(_ensure_file("empirical/maps/DIST_LC_proj.npy", "na_map.npy"))
-    ach_shuf = np.load(_ensure_file("empirical/maps/SHUFFLED_DIST_VAChT_feobv_hc18_aghourian.npy", "ach_shuf.npy"))
-    na_shuf = np.load(_ensure_file("empirical/maps/SHUFFLED_DIST_LC_proj.npy", "na_shuf.npy"))
+    # Homotopically symmetric distance-preserving shuffled nulls (whole_sweep_both_maps.py:46,50)
+    ach_shuf = np.load(_ensure_file("empirical/maps/SHUFFLED_SYMM_DIST_VAChT_feobv_hc18_aghourian.npy", "ach_shuf_symm.npy"))
+    na_shuf = np.load(_ensure_file("empirical/maps/SHUFFLED_SYMM_DIST_LC_proj.npy", "na_shuf_symm.npy"))
+
+    ach_map = np.asarray(ach_map, dtype=np.float64) / max(float(np.mean(ach_map)), 1e-8)
+    na_map = np.asarray(na_map, dtype=np.float64) / max(float(np.mean(na_map)), 1e-8)
+    ach_shuf = np.asarray(ach_shuf, dtype=np.float64) / max(float(np.mean(ach_shuf)), 1e-8)
+    na_shuf = np.asarray(na_shuf, dtype=np.float64) / max(float(np.mean(na_shuf)), 1e-8)
+
+    lr_na = float(pearsonr(na_map[:45], na_map[45:][::-1])[0])
+    lr_na_shuf = float(pearsonr(na_shuf[:45], na_shuf[45:][::-1])[0])
+    lr_ach = float(pearsonr(ach_map[:45], ach_map[45:][::-1])[0])
+    lr_ach_shuf = float(pearsonr(ach_shuf[:45], ach_shuf[45:][::-1])[0])
 
     return {
         "sc": sc,
         "emp_fc": emp_fc,
-        "ach_map": np.asarray(ach_map, dtype=np.float64) / max(float(np.mean(ach_map)), 1e-8),
-        "na_map": np.asarray(na_map, dtype=np.float64) / max(float(np.mean(na_map)), 1e-8),
-        "ach_shuf": np.asarray(ach_shuf, dtype=np.float64) / max(float(np.mean(ach_shuf)), 1e-8),
-        "na_shuf": np.asarray(na_shuf, dtype=np.float64) / max(float(np.mean(na_shuf)), 1e-8),
-        "source": "vandal-uv/NREMmodFC (AAL-90 SC, W/N1/N2/N3 FC, VAChT & LC maps)",
+        "ach_map": ach_map,
+        "na_map": na_map,
+        "ach_shuf": ach_shuf,
+        "na_shuf": na_shuf,
+        "lr_corr": {"na": lr_na, "na_shuf": lr_na_shuf, "ach": lr_ach, "ach_shuf": lr_ach_shuf},
+        "source": "vandal-uv/NREMmodFC (SC_opti_25julio, W/N1/N2/N3 FC, VAChT/LC + SYMM nulls)",
     }
 
 
-def _build_wc_network(
+_WCP_CLS = None
+
+
+def get_wilson_cowan_plastic_cls():
+    """Build (and cache) the exact 3-var plastic Wilson–Cowan ``ExprModel`` class."""
+    global _WCP_CLS
+    if _WCP_CLS is not None:
+        return _WCP_CLS
+    _WCP_CLS = models.ExprModel.from_equations(
+        name="WilsonCowanPlasticMap",
+        state_vars=("E", "I", "a_ie"),
+        params={
+            "c_ee": 3.5, "c_ei": 3.75, "c_ii": 0.0,
+            "tau_e": 10.0, "tau_i": 20.0, "tau_ip": 1500.0,
+            "r_e": 0.5, "r_i": 0.5, "P": 0.4, "Q": 0.0,
+            "a_e": BASE_AE, "a_i": 4.0, "mu": 1.0, "rho_e": 0.18, "g_node": BASE_G,
+        },
+        intermediates=[
+            # Exact Lehue et al. (2025) convention: plastic a_ie acts I->E, c_ei=3.75 acts E->I
+            ("x_e", "c_ee*E - a_ie*I + g_node*c_coup + P - mu"),
+            ("x_i", "c_ei*E - c_ii*I + Q - mu"),
+            ("s_e", "1.0 / (1.0 + exp(-clip(a_e * x_e, -50.0, 50.0)))"),
+            ("s_i", "1.0 / (1.0 + exp(-clip(a_i * x_i, -50.0, 50.0)))"),
+        ],
+        equations={
+            "E": "(-E + (1.0 - r_e*E)*s_e) / tau_e",
+            "I": "(-I + (1.0 - r_i*I)*s_i) / tau_i",
+            "a_ie": "I * (E - rho_e) / tau_ip",
+        },
+        cvar=(0,),
+        coupling_terms=("c_coup",),
+        ranges={"E": (0.0, 1.0), "I": (0.0, 1.0), "a_ie": (0.0, 20.0)},
+        boundaries={"E": (0.0, 1.0), "I": (0.0, 1.0), "a_ie": (0.0, 25.0)},
+        voi=("E",),
+        doc="Wilson–Cowan with homeostatic inhibitory plasticity (netwWilsonCowanPlastic.py).",
+    )
+    return _WCP_CLS
+
+
+def build_wc_network(
     sc: np.ndarray,
-    g_coupling: float = 1.0,
-    a_e: np.ndarray | float = 3.2,
-    c_ee: float = 3.5,
+    g_node: np.ndarray | float = BASE_G,
+    a_e: np.ndarray | float = BASE_AE,
     dt: float = 1.0,
     sigma_d: float = NOISE_DIFFUSION_D,
 ) -> NetworkSet:
-    """Build stock TVB ``models.WilsonCowan`` AAL-90 network with static FIC balance."""
+    """Build 90-node ``WilsonCowanPlasticMap`` mosaic network."""
     n = sc.shape[0]
-    row_sum = sc.sum(axis=1)
-    c_ie_vec = 2.5 + 0.3 * row_sum
-    a_e_arr = np.broadcast_to(np.asarray(a_e, dtype=np.float64), (n,)).copy()
-    model = models.WilsonCowan(
-        c_ee=np.array([float(c_ee)]),
-        c_ei=np.array([3.75]),
-        c_ie=c_ie_vec,
-        c_ii=np.array([0.0]),
-        tau_e=np.array([10.0]),
-        tau_i=np.array([20.0]),
-        a_e=a_e_arr,
-        b_e=np.array([1.0]),
-        c_e=np.array([1.0]),
-        theta_e=np.array([0.0]),
-        a_i=np.array([2.5]),
-        b_i=np.array([1.0]),
-        c_i=np.array([1.0]),
-        theta_i=np.array([0.0]),
-        r_e=np.array([0.5]),
-        r_i=np.array([0.5]),
-        P=np.array([0.1]),
-        Q=np.array([0.0]),
-        variables_of_interest=("E",),
-    )
+    g_arr = np.broadcast_to(np.asarray(g_node, dtype=np.float64), (n,)).copy()
+    ae_arr = np.broadcast_to(np.asarray(a_e, dtype=np.float64), (n,)).copy()
+    cls = get_wilson_cowan_plastic_cls()
+    model = cls(a_e=ae_arr, g_node=g_arr)
     scheme = integrators.EulerStochastic(
         dt=dt,
-        noise=noise.Additive(nsig=np.array([sigma_d, sigma_d])),
+        noise=noise.Additive(nsig=np.array([sigma_d, 0.0, 0.0])),
     )
     sn = Subnetwork(name="wc", nnodes=n, model=model, scheme=scheme)
     sn.projections = [
-        intra(sn, "E", "E", weights=sc, lengths=np.zeros_like(sc), cv=1e6, coupling=MosaicLinear(a=g_coupling))
+        intra(sn, "E", "E", weights=sc, lengths=np.zeros_like(sc), cv=1e6, coupling=MosaicLinear(a=1.0))
     ]
     return NetworkSet(subnets=[sn]).configure()
+
+
+def default_initial_state(n_nodes: int) -> np.ndarray:
+    """Initial condition array ``(3, n_nodes, 1)`` for ``(E, I, a_ie)``."""
+    ic = np.zeros((3, n_nodes, 1), dtype=np.float64)
+    ic[0] = 0.18
+    ic[1] = 0.15
+    ic[2] = 2.5
+    return ic
 
 
 def fc_distance(sim_fc: np.ndarray, emp_fc: np.ndarray) -> float:
@@ -175,84 +225,175 @@ def compute_integration_modularity(fc: np.ndarray) -> Tuple[float, float]:
     return integration, mod_q
 
 
-def run_vulkan_2d_sweep(dataset: Dict[str, object]) -> Dict[str, object]:
-    """Run ``12×12 × 30 s`` Vulkan 2D ``(ACh -> G, NA -> a_e)`` sweep with ``grid=True``."""
-    sc = dataset["sc"]
-    g_vals = np.linspace(0.5, 1.5, SWEEP_GRID_N, dtype=np.float64)
-    ae_vals = np.linspace(2.0, 4.6, SWEEP_GRID_N, dtype=np.float64)
-    net = _build_wc_network(sc, g_coupling=1.0, a_e=3.2, dt=1.0)
-
-    # Warmup shader cache
-    sweep(net, 200, params={"wc.a_e": ae_vals[:2]}, grid=False,
-          monitors=[monitors.TemporalAverage(period=20.0)], device="vulkan:0")
-
-    n_steps = int(SWEEP_DURATION_MS)
-    pgrid = {"wc.intra.a": g_vals, "wc.a_e": ae_vals}
-    t0 = time.perf_counter()
-    res_v = sweep(
-        net, n_steps, params=pgrid, grid=True,
-        monitors=[monitors.TemporalAverage(period=20.0)], device="vulkan:0",
+def compute_bold_fc(e_ts: np.ndarray, dt_ms: float = 20.0, burn_frac: float = 0.5) -> np.ndarray:
+    """Convert excitatory activity ``E`` to Stephan 2007 3T BOLD FC (2nd-order Bessel)."""
+    burn = int(e_ts.shape[0] * burn_frac)
+    e_sub = e_ts[burn:]
+    if float(np.std(e_sub)) < 1e-4:
+        return np.eye(e_ts.shape[1], dtype=np.float64)
+    e_centered = e_sub - e_sub.mean(axis=0, keepdims=True)
+    _, bold = apply_balloon_windkessel(
+        e_centered,
+        dt_ms=dt_ms,
+        tr_ms=TR_SECONDS * 1000.0,
+        drive_scale=BOLD_DRIVE_SCALE,
+        preset=BOLD_PRESET,
     )
-    t_vul = time.perf_counter() - t0
+    b = np.nan_to_num(np.asarray(bold, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    burn_tr = min(10, b.shape[0] // 5)
+    b = b[burn_tr:]
+    b -= b.mean(axis=0, keepdims=True)
+    if b.shape[0] > 18:
+        b_bes, a_bes = bessel(2, list(BAND_HZ), btype="bandpass", fs=1.0 / TR_SECONDS)
+        b = filtfilt(b_bes, a_bes, b, axis=0)
+    return compute_fc(b)
 
-    t0 = time.perf_counter()
-    sweep(
-        net, n_steps, params=pgrid, grid=True,
-        monitors=[monitors.TemporalAverage(period=20.0)], device="cpu-openmp",
-    )
-    t_cpu = time.perf_counter() - t0
 
-    if res_v.grid_shape is None:
-        raise RuntimeError("Expected sweep(grid=True) to propagate grid_shape.")
-    sq = np.asarray(res_v.squeezed())
-    grid_e = np.asarray(res_v.grid_view(sq[:, :, 0, :]))
-    n_g, n_a = res_v.grid_shape
-
+def _score_bold_grid(
+    dataset: Dict[str, object],
+    grid_e: np.ndarray,
+    dg_vals: np.ndarray,
+    da_vals: np.ndarray,
+) -> Dict[str, object]:
+    n_g, n_a = len(dg_vals), len(da_vals)
+    n = dataset["sc"].shape[0]
+    iu = np.triu_indices(n, k=1)
     dist_maps = {st: np.zeros((n_g, n_a)) for st in STAGES}
     corr_maps = {st: np.zeros((n_g, n_a)) for st in STAGES}
     integ_grid = np.zeros((n_g, n_a))
     mod_grid = np.zeros((n_g, n_a))
-    iu = np.triu_indices(sc.shape[0], k=1)
-    burn = grid_e.shape[2] // 4
-
     for i in range(n_g):
         for j in range(n_a):
-            sig = grid_e[i, j, burn:, :]
-            fc = np.nan_to_num(np.corrcoef(sig.T), nan=0.0)
-            np.fill_diagonal(fc, 1.0)
+            fc = compute_bold_fc(grid_e[i, j], dt_ms=20.0, burn_frac=0.5)
             integ_grid[i, j], mod_grid[i, j] = compute_integration_modularity(fc)
             for st in STAGES:
                 emp = dataset["emp_fc"][st]
                 dist_maps[st][i, j] = fc_distance(fc, emp)
                 r = pearsonr(fc[iu], emp[iu])[0] if np.std(fc[iu]) > 1e-8 else 0.0
                 corr_maps[st][i, j] = float(r)
+    opt = _extract_stage_optima(dist_maps, corr_maps, integ_grid, mod_grid, dg_vals, da_vals)
+    return {
+        "dist_maps": dist_maps,
+        "corr_maps": corr_maps,
+        "integ_grid": integ_grid,
+        "mod_grid": mod_grid,
+        "opt": opt,
+    }
 
-    opt_homo = {}
+
+def _extract_stage_optima(
+    dist_maps: Dict[str, np.ndarray],
+    corr_maps: Dict[str, np.ndarray],
+    integ_grid: np.ndarray,
+    mod_grid: np.ndarray,
+    dg_vals: np.ndarray,
+    da_vals: np.ndarray,
+) -> Dict[str, dict]:
+    opt = {}
+    shape = (len(dg_vals), len(da_vals))
     for st in STAGES:
-        idx = np.unravel_index(int(np.argmin(dist_maps[st])), (n_g, n_a))
-        opt_homo[st] = {
-            "g": float(g_vals[idx[0]]),
-            "ae": float(ae_vals[idx[1]]),
+        idx = np.unravel_index(int(np.argmin(dist_maps[st])), shape)
+        opt[st] = {
+            "dg": float(dg_vals[idx[0]]),
+            "da": float(da_vals[idx[1]]),
+            "g": float(BASE_G + dg_vals[idx[0]]),
+            "ae": float(BASE_AE + da_vals[idx[1]]),
             "dist": float(dist_maps[st][idx]),
             "corr": float(corr_maps[st][idx]),
             "integ": float(integ_grid[idx]),
             "mod": float(mod_grid[idx]),
         }
+    return opt
 
+
+def _run_single_modality_sweep(
+    dataset: Dict[str, object],
+    net: NetworkSet,
+    ic: np.ndarray,
+    dg_vals: np.ndarray,
+    da_vals: np.ndarray,
+    ach_vec: np.ndarray,
+    na_vec: np.ndarray,
+    duration_ms: float = SWEEP_DURATION_MS,
+    benchmark_cpu: bool = False,
+) -> Dict[str, object]:
+    derived = {
+        "wc.g_node": lambda p: np.clip(BASE_G + np.asarray(p["dg"])[:, None] * ach_vec[None, :], G_BOUNDS[0], G_BOUNDS[1]),
+        "wc.a_e": lambda p: np.clip(BASE_AE + np.asarray(p["da"])[:, None] * na_vec[None, :], AE_BOUNDS[0], AE_BOUNDS[1]),
+    }
+    mon = [monitors.TemporalAverage(period=20.0)]
+    pgrid = {"dg": dg_vals, "da": da_vals}
+    t0 = time.perf_counter()
+    res_v = sweep(net, int(duration_ms), params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="vulkan:0")
+    t_vul = time.perf_counter() - t0
+    t_cpu = float("nan")
+    if benchmark_cpu:
+        t0 = time.perf_counter()
+        sweep(net, int(duration_ms), params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="cpu-openmp")
+        t_cpu = time.perf_counter() - t0
+    if res_v.grid_shape is None:
+        raise RuntimeError("Expected sweep(grid=True) to propagate grid_shape.")
+    sq = np.asarray(res_v.squeezed())
+    grid_e = np.asarray(res_v.grid_view(sq[:, :, 0, :]))
+    scored = _score_bold_grid(dataset, grid_e, dg_vals, da_vals)
     return {
-        "g_vals": g_vals,
-        "ae_vals": ae_vals,
-        "dist_maps": dist_maps,
-        "corr_maps": corr_maps,
-        "integ_grid": integ_grid,
-        "mod_grid": mod_grid,
-        "opt_homo": opt_homo,
+        **scored,
         "t_vulkan": t_vul,
         "t_cpu": t_cpu,
         "device_used": str(getattr(res_v, "device_used", "vulkan:0")),
         "had_non_finite": bool(np.any(getattr(res_v, "had_non_finite", False))),
         "grid_shape": tuple(int(v) for v in res_v.grid_shape),
-        "duration_s": SWEEP_DURATION_MS / 1000.0,
+    }
+
+
+def run_vulkan_2d_sweeps(
+    dataset: Dict[str, object],
+    net: NetworkSet | None = None,
+    grid_n: int = SWEEP_GRID_N,
+    duration_ms: float = SWEEP_DURATION_MS,
+) -> Dict[str, object]:
+    """Run independent per-modality ``(ΔG·ACh, Δa_e·NA)`` 2D BOLD Vulkan sweeps."""
+    sc = dataset["sc"]
+    n = sc.shape[0]
+    if net is None:
+        net = build_wc_network(sc)
+    ic = default_initial_state(n)
+    dg_vals = np.linspace(-0.2, 0.4, grid_n, dtype=np.float64)
+    da_vals = np.linspace(-0.3, 0.3, grid_n, dtype=np.float64)
+    ones = np.ones(n, dtype=np.float64)
+
+    # Warmup shader cache once
+    sweep(
+        net, 200, params={"dg": dg_vals[:2]},
+        derived={"wc.g_node": lambda p: np.clip(BASE_G + np.asarray(p["dg"])[:, None] * ones[None, :], G_BOUNDS[0], G_BOUNDS[1])},
+        grid=False, initial_states=[ic], monitors=[monitors.TemporalAverage(period=20.0)], device="vulkan:0",
+    )
+
+    specs = (
+        ("homo", ones, ones, True),
+        ("map", dataset["ach_map"], dataset["na_map"], False),
+        ("shuf", dataset["ach_shuf"], dataset["na_shuf"], False),
+    )
+    by_mod = {}
+    for mod, av, nv, bench in specs:
+        by_mod[mod] = _run_single_modality_sweep(
+            dataset, net, ic, dg_vals, da_vals, av, nv, duration_ms=duration_ms, benchmark_cpu=bench,
+        )
+    homo = by_mod["homo"]
+    return {
+        "dg_vals": dg_vals,
+        "da_vals": da_vals,
+        "by_mod": by_mod,
+        "dist_maps": by_mod["map"]["dist_maps"],
+        "opt_homo": homo["opt"],
+        "opt_map": by_mod["map"]["opt"],
+        "opt_shuf": by_mod["shuf"]["opt"],
+        "t_vulkan": homo["t_vulkan"],
+        "t_cpu": homo["t_cpu"],
+        "device_used": homo["device_used"],
+        "had_non_finite": any(v["had_non_finite"] for v in by_mod.values()),
+        "grid_shape": homo["grid_shape"],
+        "duration_s": duration_ms / 1000.0,
     }
 
 
@@ -262,10 +403,9 @@ def _simulate_map_condition(
     a_e_vec: np.ndarray,
     duration_ms: float = MODALITY_DURATION_MS,
     seed: int = 12,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Run WilsonCowan with regional ACh coupling & NA slope maps + Balloon–Windkessel."""
-    sc_mod = sc * np.clip(g_vec, 0.05, 3.0)[:, None]
-    net = _build_wc_network(sc_mod, g_coupling=1.0, a_e=a_e_vec, dt=1.0)
+) -> np.ndarray:
+    net = build_wc_network(sc, g_node=g_vec, a_e=a_e_vec, dt=1.0)
+    ic = default_initial_state(sc.shape[0])
     sim = Simulator(
         nets=net,
         monitors=[monitors.TemporalAverage(period=20.0)],
@@ -273,56 +413,39 @@ def _simulate_map_condition(
         backend="cpp",
     )
     sim.configure()
-    res = sim.run(
-        initial_conditions=[np.full((2, sc.shape[0], 1), 0.15, dtype=np.float64)],
-        noise_seed=int(seed),
-    )
+    res = sim.run(initial_conditions=[ic], noise_seed=int(seed))
     e_ts = np.asarray(res[0][1])[:, 0, :, 0]
-    e_sub = e_ts[e_ts.shape[0] // 4:]
-    # Remove DC offset prior to Balloon-Windkessel to prevent shared step-response hypersynchrony
-    e_centered = e_sub - e_sub.mean(axis=0, keepdims=True)
-    _, bold = apply_balloon_windkessel(e_centered, dt_ms=20.0, tr_ms=TR_SECONDS * 1000.0, drive_scale=0.1)
-    b = np.nan_to_num(np.asarray(bold, dtype=np.float64), nan=0.0)
-    burn_tr = min(15, b.shape[0] // 5)
-    b = b[burn_tr:]
-    b -= b.mean(axis=0, keepdims=True)
-    if b.shape[0] > 18:
-        b_filt, a_filt = butter(2, [0.02, 0.2], btype="bandpass", fs=1.0 / TR_SECONDS)
-        b = filtfilt(b_filt, a_filt, b, axis=0)
-    fc = np.nan_to_num(np.corrcoef(b.T), nan=0.0)
-    np.fill_diagonal(fc, 1.0)
-    iu = np.triu_indices(sc.shape[0], k=1)
-    win = max(5, min(12, b.shape[0] // 3))
-    vecs = [np.nan_to_num(np.corrcoef(b[s:s + win].T)[iu], nan=0.0) for s in range(0, b.shape[0] - win + 1, 2)]
-    fcd = np.nan_to_num(np.corrcoef(np.vstack(vecs)), nan=0.0) if len(vecs) >= 3 else np.eye(1)
-    return fc, fcd
+    return compute_bold_fc(e_ts, dt_ms=20.0, burn_frac=0.5)
 
 
-def _run_modality_stage_seeds(
+def _eval_modality_stage_seeds(
     sc: np.ndarray,
     emp_fc: np.ndarray,
-    g_base: float,
-    delta_g: float,
-    ae_base: float,
-    delta_ae: float,
+    dg: float,
+    da: float,
     ach_vec: np.ndarray,
     na_vec: np.ndarray,
+    duration_ms: float = MODALITY_DURATION_MS,
+    seeds: Tuple[int, ...] = MODALITY_SEEDS,
 ) -> Dict[str, object]:
-    """Evaluate one (modality, stage) across ``MODALITY_SEEDS`` using both ACh and NA maps."""
-    g_vec = np.clip(g_base + delta_g * ach_vec, 0.1, 2.8)
-    ae_vec = np.clip(ae_base + delta_ae * na_vec, 0.8, 7.5)
+    raw_g = BASE_G + dg * ach_vec
+    raw_ae = BASE_AE + da * na_vec
+    g_vec = np.clip(raw_g, G_BOUNDS[0], G_BOUNDS[1])
+    ae_vec = np.clip(raw_ae, AE_BOUNDS[0], AE_BOUNDS[1])
+    n_clip_g = int(np.sum((raw_g < G_BOUNDS[0]) | (raw_g > G_BOUNDS[1])))
+    n_clip_ae = int(np.sum((raw_ae < AE_BOUNDS[0]) | (raw_ae > AE_BOUNDS[1])))
     iu = np.triu_indices(sc.shape[0], k=1)
     dists, corrs, integs, mods = [], [], [], []
-    fc_sample, fcd_sample = None, None
-    for sd in MODALITY_SEEDS:
-        fc, fcd = _simulate_map_condition(sc, g_vec=g_vec, a_e_vec=ae_vec, duration_ms=MODALITY_DURATION_MS, seed=sd)
+    fc_sample = None
+    for sd in seeds:
+        fc = _simulate_map_condition(sc, g_vec=g_vec, a_e_vec=ae_vec, duration_ms=duration_ms, seed=sd)
         integ, mod_q = compute_integration_modularity(fc)
         dists.append(fc_distance(fc, emp_fc))
         corrs.append(float(pearsonr(fc[iu], emp_fc[iu])[0]) if np.std(fc[iu]) > 1e-8 else 0.0)
         integs.append(integ)
         mods.append(mod_q)
         if fc_sample is None:
-            fc_sample, fcd_sample = fc, fcd
+            fc_sample = fc
     return {
         "dist": float(np.mean(dists)),
         "dist_sd": float(np.std(dists)),
@@ -333,104 +456,130 @@ def _run_modality_stage_seeds(
         "mod": float(np.mean(mods)),
         "mod_sd": float(np.std(mods)),
         "fc": fc_sample,
-        "fcd": fcd_sample,
-        "dg": float(delta_g),
-        "da": float(delta_ae),
+        "dg": float(dg),
+        "da": float(da),
+        "n_clip_g": n_clip_g,
+        "n_clip_ae": n_clip_ae,
     }
 
 
-def run_modality_comparison(dataset: Dict[str, object], sweep_res: Dict[str, object]) -> Dict[str, object]:
-    """Compare empirical (VAChT + LC), homogeneous, and shuffled maps from 2D sweep optima."""
+def run_modality_comparison(
+    dataset: Dict[str, object],
+    sweep_res: Dict[str, object],
+    duration_ms: float = MODALITY_DURATION_MS,
+    seeds: Tuple[int, ...] = MODALITY_SEEDS,
+) -> Dict[str, object]:
+    """Evaluate each modality at its own independent 2D sweep optimum across seeds."""
     sc = dataset["sc"]
     n = sc.shape[0]
-    g_w = sweep_res["opt_homo"]["W"]["g"]
-    ae_w = sweep_res["opt_homo"]["W"]["ae"]
     ones = np.ones(n, dtype=np.float64)
-
     map_specs = (
-        ("homo", ones, ones),
-        ("map", dataset["ach_map"], dataset["na_map"]),
-        ("shuf", dataset["ach_shuf"], dataset["na_shuf"]),
+        ("homo", ones, ones, sweep_res["opt_homo"]),
+        ("map", dataset["ach_map"], dataset["na_map"], sweep_res["opt_map"]),
+        ("shuf", dataset["ach_shuf"], dataset["na_shuf"], sweep_res["opt_shuf"]),
     )
-    results: Dict[str, dict] = {mod: {} for mod, _, _ in map_specs}
+    results: Dict[str, dict] = {mod: {} for mod, _, _, _ in map_specs}
     emp_metrics = {}
     for st in STAGES:
         emp_i, emp_q = compute_integration_modularity(dataset["emp_fc"][st])
         emp_metrics[st] = {"integ": emp_i, "mod": emp_q}
-        delta_g = sweep_res["opt_homo"][st]["g"] - g_w
-        delta_ae = sweep_res["opt_homo"][st]["ae"] - ae_w
-        for mod, ach_v, na_v in map_specs:
-            results[mod][st] = _run_modality_stage_seeds(
-                sc,
-                dataset["emp_fc"][st],
-                g_base=g_w,
-                delta_g=delta_g,
-                ae_base=ae_w,
-                delta_ae=delta_ae,
-                ach_vec=ach_v,
-                na_vec=na_v,
+        for mod, ach_v, na_v, opt_dict in map_specs:
+            results[mod][st] = _eval_modality_stage_seeds(
+                sc, dataset["emp_fc"][st],
+                dg=opt_dict[st]["dg"], da=opt_dict[st]["da"],
+                ach_vec=ach_v, na_vec=na_v,
+                duration_ms=duration_ms, seeds=seeds,
             )
     return {
         "modalities": results,
         "emp_metrics": emp_metrics,
-        "g_wake": g_w,
-        "ae_wake": ae_w,
-        "n_seeds": len(MODALITY_SEEDS),
+        "n_seeds": len(seeds),
+        "duration_s": duration_ms / 1000.0,
     }
 
 
 def _timing_label(t_vul: float, t_cpu: float) -> str:
+    if not np.isfinite(t_cpu):
+        return f"{t_vul:.2f}s"
     if t_vul <= t_cpu:
-        return f"{t_vul:.2f}s vs CPU {t_cpu:.2f}s ({t_cpu / max(t_vul, 1e-6):.2f}× GPU)"
-    return f"{t_vul:.2f}s vs CPU {t_cpu:.2f}s ({t_vul / max(t_cpu, 1e-6):.2f}× slower)"
+        return f"{t_vul:.2f}s vs CPU {t_cpu:.2f}s, {t_cpu / max(t_vul, 1e-6):.2f}× GPU"
+    return f"{t_vul:.2f}s vs CPU {t_cpu:.2f}s, {t_vul / max(t_cpu, 1e-6):.2f}× slower"
+
+
+def _scatter_stage_points(ax, pts_by_stage, xlabel: str, ylabel: str, title: str) -> None:
+    """Plot W -> N1 -> N2 -> N3 points with grouped labels to avoid hidden overlaps."""
+    pts = [pts_by_stage[st] for st in STAGES]
+    xs, ys = zip(*pts)
+    ax.plot(xs, ys, "w-", lw=1.6, alpha=0.85, zorder=3)
+    grouped: Dict[Tuple[float, float], list[str]] = {}
+    for st, (px, py) in zip(STAGES, pts):
+        key = (round(px, 3), round(py, 3))
+        grouped.setdefault(key, []).append(st)
+        ax.scatter([px], [py], color=STAGE_COLORS[st], edgecolor="k", s=95, zorder=5, label=st)
+    for (px, py), st_list in grouped.items():
+        ax.annotate(
+            ",".join(st_list),
+            (px, py),
+            textcoords="offset points",
+            xytext=(7, 5),
+            fontsize=8.5,
+            fontweight="bold",
+            color="white",
+            bbox=dict(boxstyle="round,pad=0.18", fc="black", alpha=0.55, ec="none"),
+            zorder=6,
+        )
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
 
 
 def plot_lehue2025_main(dataset: Dict[str, object], sweep_res: Dict[str, object], mod_res: Dict[str, object]):
     """Render 4-panel reproduction mirroring Lehue et al. (2025) Figs. 3–5."""
     import matplotlib.pyplot as plt
 
-    fig, axes = plt.subplots(2, 2, figsize=(12.8, 9.0), constrained_layout=True)
+    fig, axes = plt.subplots(2, 2, figsize=(13.2, 9.4), constrained_layout=True)
 
-    # Panel A: 2D Vulkan (ACh -> G, NA -> a_e) euccorr landscape + W->N1->N2->N3 optima
+    # Panel A: Empirical-map 2D (ΔG·VAChT, Δa_e·LC) BOLD euccorr landscape
     ax = axes[0, 0]
-    g, ae = sweep_res["g_vals"], sweep_res["ae_vals"]
+    dg, da = sweep_res["dg_vals"], sweep_res["da_vals"]
     im = ax.imshow(
         sweep_res["dist_maps"]["N3"].T,
         origin="lower",
         aspect="auto",
-        extent=[g[0], g[-1], ae[0], ae[-1]],
+        extent=[dg[0], dg[-1], da[0], da[-1]],
         cmap="viridis_r",
     )
-    pts = [(sweep_res["opt_homo"][st]["g"], sweep_res["opt_homo"][st]["ae"]) for st in STAGES]
-    xs, ys = zip(*pts)
-    ax.plot(xs, ys, "w-", lw=1.8, alpha=0.85)
-    for st, (px, py) in zip(STAGES, pts):
-        ax.scatter([px], [py], color=STAGE_COLORS[st], edgecolor="k", s=95, zorder=5, label=st)
-    ax.set_xlabel("Global coupling G (← high ACh | low ACh →)")
-    ax.set_ylabel("Sigmoid slope $a_e$ (NA modulation)")
-    ax.set_title(
-        f"A. {sweep_res['device_used']} {sweep_res['grid_shape'][0]}×{sweep_res['grid_shape'][1]} sweep "
-        f"({_timing_label(sweep_res['t_vulkan'], sweep_res['t_cpu'])})"
+    pad_x = 0.08 * (dg[-1] - dg[0])
+    pad_y = 0.10 * (da[-1] - da[0])
+    ax.set_xlim(dg[0] - pad_x, dg[-1] + pad_x)
+    ax.set_ylim(da[0] - pad_y, da[-1] + pad_y)
+    pts_map = {st: (sweep_res["opt_map"][st]["dg"], sweep_res["opt_map"][st]["da"]) for st in STAGES}
+    _scatter_stage_points(
+        ax, pts_map,
+        "ΔG × VAChT (← high ACh | low ACh →)",
+        "Δ$a_e$ × LC (NA slope modulation)",
+        f"A. {sweep_res['device_used']} {sweep_res['grid_shape'][0]}×{sweep_res['grid_shape'][1]} BOLD sweep "
+        f"({_timing_label(sweep_res['t_vulkan'], sweep_res['t_cpu'])})",
     )
-    ax.legend(frameon=True, facecolor="white", framealpha=0.85, ncol=4, fontsize=8, loc="upper right")
-    fig.colorbar(im, ax=ax, label="N3 FC euccorr")
+    fig.colorbar(im, ax=ax, label="N3 BOLD FC euccorr")
 
-    # Panel B: Modality goodness-of-fit with real multi-seed error bars
+    # Panel B: Modality goodness-of-fit (independent sweeps, multi-seed error bars)
     ax = axes[0, 1]
     x = np.arange(len(STAGES))
     w = 0.26
-    for mi, (mod, lbl, col) in enumerate((("homo", "Homogeneous", "#8c8c8c"), ("map", "Empirical ACh+NA", "#2b83e8"), ("shuf", "Shuffled null", "#d9822b"))):
+    specs = (("homo", "Homogeneous", "#8c8c8c"), ("map", "Empirical ACh+NA", "#2b83e8"), ("shuf", "SYMM shuffled null", "#d9822b"))
+    for mi, (mod, lbl, col) in enumerate(specs):
         vals = [mod_res["modalities"][mod][st]["corr"] for st in STAGES]
         errs = [mod_res["modalities"][mod][st]["corr_sd"] for st in STAGES]
         ax.bar(x + (mi - 1) * w, vals, yerr=errs, width=w, color=col, label=lbl, alpha=0.9, capsize=2.5)
     ax.set_xticks(x)
     ax.set_xticklabels(STAGES)
     ax.set_ylabel("BOLD FC correlation r")
-    ax.set_title(f"B. Modality fit (n={mod_res['n_seeds']} seeds, mean ± SD)")
-    ax.legend(frameon=False, fontsize=8.2)
+    ax.set_title(f"B. Modality fit (independent sweeps, n={mod_res['n_seeds']} seeds)")
+    ax.legend(frameon=False, fontsize=8.2, loc="upper right")
     ax.grid(axis="y", alpha=0.25)
 
-    # Panel C: Integration vs. greedy modularity Q across W -> N1 -> N2 -> N3
+    # Panel C: Integration vs greedy modularity Q with non-overlapping top legend
     ax = axes[1, 0]
     emp_int = [mod_res["emp_metrics"][st]["integ"] for st in STAGES]
     sim_int = [mod_res["modalities"]["map"][st]["integ"] for st in STAGES]
@@ -447,10 +596,13 @@ def plot_lehue2025_main(dataset: Dict[str, object], sweep_res: Dict[str, object]
     ax.set_xticklabels(STAGES)
     ax.set_ylabel("Global integration (mean pos FC)")
     ax2.set_ylabel("Greedy modularity Q", color="#c0392b")
-    ax.set_title("C. Integration / segregation (greedy modularity)")
+    ax.set_title("C. Integration / segregation (greedy modularity)", pad=42)
     l1, lb1 = ax.get_legend_handles_labels()
     l2, lb2 = ax2.get_legend_handles_labels()
-    ax.legend(l1 + l2, lb1 + lb2, frameon=False, fontsize=7.6, loc="best")
+    ax.legend(
+        l1 + l2, lb1 + lb2, frameon=False, fontsize=7.6,
+        loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=2,
+    )
     ax.grid(alpha=0.25)
 
     # Panel D: Simulated N3 BOLD FC vs Empirical N3 FC (split triangles)
@@ -469,7 +621,7 @@ def plot_lehue2025_main(dataset: Dict[str, object], sweep_res: Dict[str, object]
     fig.colorbar(im2, ax=ax, label="FC (r)")
 
     fig.suptitle(
-        "Lehue et al. (2025) — TVB Reproduction (WilsonCowan + AAL-90 + VAChT/LC Maps)",
+        "Lehue et al. (2025) — TVB Reproduction (WilsonCowanPlastic ExprModel + SC_opti + VAChT/LC)",
         fontsize=12.5,
         fontweight="bold",
     )
@@ -477,7 +629,7 @@ def plot_lehue2025_main(dataset: Dict[str, object], sweep_res: Dict[str, object]
 
 
 def plot_lehue2025_paired_comparison(sweep_res: Dict[str, object], mod_res: Dict[str, object], ref_path: pathlib.Path):
-    """Pair original Lehue et al. (2025) Fig. 3 with our TVB reproduction via ``compose_paired_figure``."""
+    """Pair original Lehue et al. (2025) Fig. 3 with our TVB reproduction."""
     import matplotlib.pyplot as plt
 
     repro_fig, (ax_t, ax_b) = plt.subplots(2, 1, figsize=(6.8, 7.2), constrained_layout=True)
@@ -486,29 +638,22 @@ def plot_lehue2025_paired_comparison(sweep_res: Dict[str, object], mod_res: Dict
     ax_t.plot(xs, ys, "k-", lw=1.6, alpha=0.7)
     grouped: Dict[Tuple[float, float], list[str]] = {}
     for st, (px, py) in zip(STAGES, pts):
-        key = (round(px, 4), round(py, 4))
+        key = (round(px, 3), round(py, 3))
         grouped.setdefault(key, []).append(st)
         ax_t.scatter([px], [py], color=STAGE_COLORS[st], edgecolor="k", s=105, zorder=5)
     for (px, py), st_list in grouped.items():
-        ax_t.annotate(
-            ",".join(st_list),
-            (px, py),
-            textcoords="offset points",
-            xytext=(8, 4),
-            fontsize=9.5,
-            fontweight="bold",
-        )
-    ax_t.margins(x=0.2, y=0.2)
+        ax_t.annotate(",".join(st_list), (px, py), textcoords="offset points", xytext=(8, 4), fontsize=9.0, fontweight="bold")
+    ax_t.margins(x=0.25, y=0.25)
     ax_t.axhline(0, color="#aaa", lw=0.8, ls="--")
     ax_t.axvline(0, color="#aaa", lw=0.8, ls="--")
-    ax_t.set_xlabel("ΔG vs. Wake optimum (ACh modulation)")
-    ax_t.set_ylabel("Δ$a_e$ vs. Wake optimum (NA modulation)")
-    ax_t.set_title("TVB sweep-derived W → N1 → N2 → N3 trajectory", loc="left", fontsize=9.5)
+    ax_t.set_xlabel("ΔG × VAChT (ACh modulation)")
+    ax_t.set_ylabel("Δ$a_e$ × LC (NA modulation)")
+    ax_t.set_title("TVB independent-map W → N1 → N2 → N3 trajectory", loc="left", fontsize=9.5)
     ax_t.grid(alpha=0.25)
 
     x = np.arange(len(STAGES))
     w = 0.26
-    for mi, (mod, lbl, col) in enumerate((("homo", "homo", "#8c8c8c"), ("map", "map", "#2b83e8"), ("shuf", "shuf", "#d9822b"))):
+    for mi, (mod, lbl, col) in enumerate((("homo", "homo", "#8c8c8c"), ("map", "map", "#2b83e8"), ("shuf", "shuf_symm", "#d9822b"))):
         vals = [mod_res["modalities"][mod][st]["dist"] for st in STAGES]
         errs = [mod_res["modalities"][mod][st]["dist_sd"] for st in STAGES]
         ax_b.bar(x + (mi - 1) * w, vals, yerr=errs, width=w, color=col, label=lbl, alpha=0.9, capsize=2.5)
@@ -523,7 +668,7 @@ def plot_lehue2025_paired_comparison(sweep_res: Dict[str, object], mod_res: Dict
         ref_path,
         repro_fig,
         ref_title="Original — Lehue et al., PLOS Comput Biol 21(10):e1012852 (2025), Fig. 3 (CC-BY 4.0)",
-        repro_title="TVB Reproduction — WilsonCowan (2D sweep + VAChT/LC maps)",
+        repro_title="TVB Reproduction — WilsonCowanPlastic (Stephan 2007 3T BOLD + SYMM nulls)",
         layout="horizontal",
         figsize=(13.8, 7.2),
     )

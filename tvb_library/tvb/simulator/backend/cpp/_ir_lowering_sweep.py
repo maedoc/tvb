@@ -1022,9 +1022,19 @@ def _lower_single_sweep_key(
         return
     if _try_collect_subnet_param_override(ctx, key, eff_key, vals_f32, subnet_lane_overrides, subnet_derived_overrides):
         return
+    import difflib
+    candidates = [e["canonical"] for e in ctx.proj_registry]
+    for sn in ctx.subnets_in:
+        pnames = getattr(sn.model, "parameter_names", ()) or ()
+        candidates.extend(f"{sn.name}.{p}" for p in pnames)
+        candidates.append(f"{sn.name}.nsig")
+        candidates.append(f"{sn.name}.noise_scale")
+    matches = difflib.get_close_matches(key, candidates, n=3, cutoff=0.6)
+    hint = f" Did you mean {', '.join(repr(m) for m in matches)}?" if matches else ""
     raise ValueError(
-        f"Cannot resolve sweep parameter {key!r}. Expected '<subnet>.<param>', "
-        f"'<proj>.<cfun_attr>', '<proj>.scale', or '<subnet>.stim.<idx>.scale'. "
+        f"Cannot resolve sweep parameter {key!r}.{hint} Expected '<subnet>.<param>', "
+        f"'<proj>.<cfun_attr>', '<proj>.scale', '<subnet>.stim.<idx>.scale', "
+        f"'<subnet>.nsig', or '<subnet>.noise_scale'. "
         f"Subnets: {list(ctx.subnet_index.keys())}; "
         f"Projections: {[e['canonical'] for e in ctx.proj_registry]}."
     )
@@ -1075,7 +1085,9 @@ def lower_sweep_overrides(
 
     for si in sorted(set(subnet_lane_overrides.keys()) | set(subnet_derived_overrides.keys())):
         model = ctx.subnets_in[si].model
-        model_info = _lookup_model_info(model, allow_custom=True)
+        model_info = ir.find_model_by_id(int(net_spec.subnets[si].model_id)) if si < len(net_spec.subnets) else None
+        if model_info is None:
+            model_info = _lookup_model_info(model, allow_custom=True)
         parm_names = [str(p) for p in model_info.parm_names]
         parm_to_idx = {p: idx for idx, p in enumerate(parm_names)}
         emitted_param_keys: set = set()
@@ -2319,6 +2331,27 @@ def _scatter_merged_tavg(tavg: Dict[str, np.ndarray], subnets_in, idx_map: Dict[
     return merged
 
 
+def _explain_merge_unavailable(tavg: Dict[str, np.ndarray], global_trace: Optional[np.ndarray], subnets_in, same_dt: bool, merge) -> Optional[str]:
+    if merge is False:
+        return "merge=False was requested."
+    if not tavg:
+        if global_trace is None:
+            return "No tavg monitor outputs were retained."
+        if not same_dt:
+            return "Subnetworks have unequal dt."
+        return None
+    if len(subnets_in) == 1 and subnets_in[0].name in tavg:
+        return None
+    same_shape = len({(v.shape[1], v.shape[2], v.shape[4]) for v in tavg.values()}) == 1
+    if len(tavg) != len(subnets_in):
+        return f"Only {sorted(tavg.keys())} have tavg monitors (expected {[sn.name for sn in subnets_in]})."
+    if not same_dt:
+        return "Subnetworks have unequal dt."
+    if not same_shape:
+        return "Subnetworks have unequal VOI/mode shapes."
+    return None
+
+
 def _merge_sweep_tavg_traces(
     tavg: Dict[str, np.ndarray], global_trace: Optional[np.ndarray], subnets_in, same_dt: bool, node_indices, merge
 ) -> Optional[np.ndarray]:
@@ -2709,6 +2742,7 @@ def run_ir_sweep_result(
         master_grid_zoh, eff_retain_traces, initial_states, int(ir_res.n_sweep), mode_red_eff,
     )
     merged = _merge_sweep_tavg_traces(tavg, global_trace, subnets_in, same_dt, node_indices, merge) if (eff_retain_traces and merge is not False) else None
+    merge_reason = None if merged is not None else _explain_merge_unavailable(tavg, global_trace, subnets_in, same_dt, merge)
 
     online_features = _assemble_sweep_online_features(
         ir_res, eff_fmis, feature_monitor_idx, is_default_auto_raw,
@@ -2743,5 +2777,6 @@ def run_ir_sweep_result(
         device_used=dev_used,
         gpu_hybrid_feature_readback=bool(getattr(ir_res, "gpu_hybrid_feature_readback", False)),
         online_feature_windows=_extract_online_feature_windows(eff_fp),
+        merge_unavailable_reason=merge_reason,
     )
 

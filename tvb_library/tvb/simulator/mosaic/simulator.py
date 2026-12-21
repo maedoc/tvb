@@ -46,7 +46,7 @@ tvb.simulator.simulator : Classic TVB simulator for comparison
 import math
 import warnings
 import numpy as np
-from typing import List
+from typing import List, Optional
 
 import tvb.basic.neotraits.api as t
 from tvb.simulator.monitors import (
@@ -152,10 +152,22 @@ class Simulator(t.HasTraits):
         self._requested_auto_backend = requested_auto
         self._cpp_available = cpp_available
         if requested_auto:
-            if self.nets is not None:
+            probe_key = (
+                id(self.nets),
+                tuple(id(m) for m in (self.monitors or ())),
+                str(self.rng_mode),
+            )
+            if (
+                self._auto_resolved_backend is not None
+                and getattr(self, "_auto_probe_key", None) == probe_key
+            ):
+                self.backend = self._auto_resolved_backend
+            elif self.nets is not None:
                 self.backend = self._resolve_auto_backend(cpp_available)
+                self._auto_probe_key = probe_key
             else:
                 self.backend = "cpp" if cpp_available else "python"
+                self._auto_probe_key = probe_key
             self._auto_resolved_backend = self.backend
             if self.backend == "python" and self.rng_mode == "philox":
                 raise ValueError(
@@ -163,10 +175,14 @@ class Simulator(t.HasTraits):
                 )
         else:
             self._auto_resolved_backend = None
+            self._auto_probe_key = None
 
     def __init__(self, **kwargs):
         self._requested_auto_backend = False
         self._auto_resolved_backend = None
+        self._auto_probe_key = None
+        self._cpp_backend = None
+        self._last_state = None
         self._cpp_available = False
         self._configured = False
         super().__init__(**kwargs)
@@ -407,7 +423,10 @@ class Simulator(t.HasTraits):
 
         if self.backend == "cpp" and any(isinstance(rec.monitor, (EEG, MEG, iEEG))
                                          for sn in self.nets.subnets for rec in sn.monitors):
-            raise NotImplementedError("C++ EEG/MEG/iEEG cannot be local or Recorder monitors")
+            raise NotImplementedError(
+                "C++ EEG/MEG/iEEG monitors cannot be local or Recorder; "
+                "place them in Simulator(monitors=[...]), not Subnetwork.monitors."
+            )
 
     def configure(self):
         """Configure the simulator and its monitors."""
@@ -503,23 +522,27 @@ class Simulator(t.HasTraits):
         noise_seed = kwargs.pop("noise_seed", None)
 
         saved_seeds = []
+        cpp_seed_override = None
         if noise_seed is not None:
             base_seed = int(noise_seed)
-            for idx, sn in enumerate(self.nets.subnets):
-                noise_obj = getattr(getattr(sn, "scheme", None), "noise", None)
-                if noise_obj is not None:
-                    prev_seed = getattr(noise_obj, "noise_seed", None)
-                    prev_rs = getattr(noise_obj, "random_stream", None)
-                    saved_seeds.append((noise_obj, prev_seed, prev_rs))
-                    sn_seed = base_seed + idx
-                    if hasattr(noise_obj, "noise_seed"):
-                        noise_obj.noise_seed = sn_seed
-                    if hasattr(noise_obj, "random_stream") and prev_rs is not None:
-                        noise_obj.random_stream = np.random.RandomState(sn_seed)
+            if self.backend == "cpp":
+                cpp_seed_override = base_seed
+            else:
+                for idx, sn in enumerate(self.nets.subnets):
+                    noise_obj = getattr(getattr(sn, "scheme", None), "noise", None)
+                    if noise_obj is not None:
+                        prev_seed = getattr(noise_obj, "noise_seed", None)
+                        prev_rs = getattr(noise_obj, "random_stream", None)
+                        saved_seeds.append((noise_obj, prev_seed, prev_rs))
+                        sn_seed = base_seed + idx
+                        if hasattr(noise_obj, "noise_seed"):
+                            noise_obj.noise_seed = sn_seed
+                        if hasattr(noise_obj, "random_stream") and prev_rs is not None:
+                            noise_obj.random_stream = np.random.RandomState(sn_seed)
 
         try:
             if self.backend == "cpp":
-                return self._run_cpp(initial_conditions, random_state)
+                return self._run_cpp(initial_conditions, random_state, seed=cpp_seed_override)
             if self.backend == "numpy_ref":
                 return self._run_numpy_ref(initial_conditions, random_state)
             return self._run_python(initial_conditions, random_state)
@@ -529,6 +552,93 @@ class Simulator(t.HasTraits):
                     noise_obj.noise_seed = prev_seed
                 if hasattr(noise_obj, "random_stream") and prev_rs is not None:
                     noise_obj.random_stream = prev_rs
+
+    def snapshot(self) -> dict:
+        """Capture a lightweight snapshot of the current simulator state and model parameters."""
+        if self.nets is None:
+            raise ValueError("Simulator.nets must be set before snapshot().")
+        last_state = getattr(self, "_last_state", None)
+        if last_state is None and hasattr(self.nets, "states") and self.nets.states is not None:
+            last_state = [np.array(s, copy=True) for s in self.nets.states]
+        elif last_state is not None:
+            last_state = [np.array(s, copy=True) for s in last_state]
+        params = {}
+        for sn in self.nets.subnets:
+            sn_params = {}
+            for pname in getattr(sn.model, "parameter_names", ()):
+                if hasattr(sn.model, pname):
+                    sn_params[pname] = np.array(getattr(sn.model, pname), copy=True)
+            params[sn.name] = sn_params
+        return {
+            "states": last_state,
+            "params": params,
+            "simulation_length": float(self.simulation_length),
+        }
+
+    def restore(self, snap: dict, *, reset_vars: Optional[dict] = None) -> "Simulator":
+        """Restore simulator state and parameters from :meth:`snapshot`, optionally resetting vars."""
+        if self.nets is None:
+            raise ValueError("Simulator.nets must be set before restore().")
+        saved_params = snap.get("params") or {}
+        for sn in self.nets.subnets:
+            if sn.name in saved_params:
+                for pname, val in saved_params[sn.name].items():
+                    setattr(sn.model, pname, np.array(val, copy=True))
+        saved_states = snap.get("states")
+        if saved_states is not None:
+            restored = [np.array(s, copy=True) for s in saved_states]
+            if reset_vars:
+                for sn_idx, sn in enumerate(self.nets.subnets):
+                    sv_map = reset_vars.get(sn.name)
+                    if isinstance(sv_map, dict):
+                        sv_names = list(getattr(sn.model, "state_variables", ()))
+                        for sv_name, val in sv_map.items():
+                            sv_i = sv_names.index(sv_name) if isinstance(sv_name, str) else int(sv_name)
+                            restored[sn_idx][sv_i] = val
+            self._last_state = restored
+            if hasattr(self.nets, "states"):
+                self.nets.states = [np.array(s, copy=True) for s in restored]
+        return self
+
+    def continue_from(self, state_or_snap, *, simulation_length: Optional[float] = None, **kwargs):
+        """Continue simulation from a prior :meth:`snapshot` dict or list of final state arrays."""
+        prev_len = float(self.simulation_length)
+        if simulation_length is not None:
+            self.simulation_length = float(simulation_length)
+        try:
+            if isinstance(state_or_snap, dict):
+                self.restore(state_or_snap)
+                ics = state_or_snap.get("states")
+            else:
+                ics = [np.array(s, copy=True) for s in state_or_snap]
+            return self.run(initial_conditions=ics, **kwargs)
+        finally:
+            self.simulation_length = prev_len
+
+    def run_batch(
+        self,
+        *,
+        noise_seeds=None,
+        n_seeds: Optional[int] = None,
+        initial_conditions=None,
+        params=None,
+        grid: bool = False,
+        device: Optional[str] = None,
+        **kwargs,
+    ):
+        """Run a batched multi-seed (and optional parameter) sweep via ``notebook.sweep``."""
+        from tvb.simulator.backend.cpp import notebook as _nb
+
+        return _nb.sweep(
+            self,
+            params=params,
+            grid=grid,
+            initial_states=initial_conditions,
+            seeds=noise_seeds,
+            n_seeds=n_seeds,
+            device=device,
+            **kwargs,
+        )
 
     def run_dict(self, **kwargs):
         """Run the simulation and return ``{label: (times, data)}`` dict.
@@ -732,19 +842,24 @@ class Simulator(t.HasTraits):
                         mx.append(maybe_tx[1])
         return [(np.array(t), np.array(x)) for t, x in zip(mts, mxs)]
 
-    def _run_cpp(self, initial_conditions=None, random_state=None):
-        """Run simulation using the CppBackend."""
-        from tvb.simulator.backend.cpp import CppBackend
+    def _run_cpp(self, initial_conditions=None, random_state=None, *, seed=None):
+        """Run simulation using a cached CppBackend instance."""
+        be = getattr(self, "_cpp_backend", None)
+        if be is None:
+            from tvb.simulator.backend.cpp import CppBackend
 
+            be = CppBackend()
+            self._cpp_backend = be
         return self._run_compiled_backend(
-            CppBackend(), initial_conditions, random_state
+            be, initial_conditions, random_state, seed=seed
         )
 
-    def _run_compiled_backend(self, be, initial_conditions=None, random_state=None):
+    def _run_compiled_backend(self, be, initial_conditions=None, random_state=None, *, seed=None):
         """Run simulation using the compiled C++ backend."""
         x = self._resolve_ics(initial_conditions, random_state)
         ics = list(x)
         nstep = int(math.ceil(self.simulation_length / self._dt0))
+        extra_kw = {"seed": int(seed)} if seed is not None else {}
 
         has_recorders = any(sn.monitors for sn in self.nets.subnets)
         if has_recorders:
@@ -760,6 +875,7 @@ class Simulator(t.HasTraits):
                 initial_states=ics,
                 subnet_monitors=subnet_monitors,
                 rng_mode=self.rng_mode,
+                **extra_kw,
             )
             result = self._reassemble_monitor_outputs(raw) if self.monitors else []
             self._populate_subnet_recorders(subnet_results)
@@ -772,6 +888,7 @@ class Simulator(t.HasTraits):
                 monitors=self.monitors,
                 initial_states=ics,
                 rng_mode=self.rng_mode,
+                **extra_kw,
             )
             return self._reassemble_monitor_outputs(raw)
 
@@ -782,6 +899,7 @@ class Simulator(t.HasTraits):
             monitors=[],
             initial_states=ics,
             rng_mode=self.rng_mode,
+            **extra_kw,
         )
         return []
 

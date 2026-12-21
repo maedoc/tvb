@@ -1,0 +1,252 @@
+# -*- coding: utf-8 -*-
+"""Complexity, perturbational complexity (PCIst), spectral entropy, and fluidity analyzers."""
+
+from __future__ import annotations
+
+from typing import Union
+
+import numpy as np
+from scipy import signal
+
+from tvb.analyzers.fcd import compute_sw_fcd
+
+
+def _get_cpp_lz76():
+    try:
+        from tvb.simulator.backend.cpp import _cpp
+        fn = getattr(_cpp, "kaspar_schuster_lz76", None)
+        return fn if callable(fn) else None
+    except ImportError:
+        return None
+
+
+def _lz76_count_bytes(seq: bytes) -> int:
+    """Exact Kaspar-Schuster (1987) LZ76 complexity count using C-accelerated ``bytes.find``."""
+    n = len(seq)
+    if n <= 1:
+        return n
+    c_val = 1
+    l_idx = 1
+    k = 1
+    while l_idx + k <= n:
+        if seq.find(seq[l_idx : l_idx + k], 0, l_idx + k - 1) != -1:
+            k += 1
+        else:
+            c_val += 1
+            l_idx += k
+            k = 1
+    return c_val
+
+
+def _binarize_1d(x: np.ndarray, binarize: str) -> np.ndarray:
+    if binarize == "median":
+        thr = float(np.median(x))
+        return (x > thr).astype(np.uint8)
+    if binarize == "mean":
+        thr = float(np.mean(x))
+        return (x > thr).astype(np.uint8)
+    if binarize == "hilbert":
+        env = np.abs(signal.hilbert(x - np.mean(x)))
+        return (env > float(np.mean(env))).astype(np.uint8)
+    raise ValueError(f"Unknown binarize mode {binarize!r}. Expected 'median', 'mean', or 'hilbert'.")
+
+
+def _lzc_1d(b: np.ndarray, normalize: bool, cpp_fn) -> float:
+    n = b.size
+    if n < 2:
+        return 0.0
+    p1 = float(np.mean(b))
+    p0 = 1.0 - p1
+    if p1 <= 1e-12 or p0 <= 1e-12:
+        return 0.0
+    if cpp_fn is not None:
+        cpp_norm = float(cpp_fn(np.ascontiguousarray(b, dtype=np.uint8)))
+        count = float(round(cpp_norm * n / np.log2(n)))
+    else:
+        count = float(_lz76_count_bytes(b.tobytes()))
+    if not normalize:
+        return count
+    h = -p1 * np.log2(p1) - p0 * np.log2(p0)
+    norm = (n * h) / np.log2(n)
+    return float(count / norm) if norm > 1e-12 else 0.0
+
+
+def compute_lzc(
+    sig: np.ndarray,
+    binarize: str = "median",
+    normalize: bool = True,
+    axis: int = 0,
+) -> Union[float, np.ndarray]:
+    """Compute exact bit-level Kaspar-Schuster (1987) LZ76 complexity.
+
+    Uses ``_cpp.kaspar_schuster_lz76`` when available, falling back to a fast
+    exact ``bytes.find`` implementation. Constant signals return ``0.0``.
+    """
+    arr = np.asarray(sig, dtype=np.float64)
+    if arr.ndim == 0:
+        return 0.0
+    cpp_fn = _get_cpp_lz76()
+    if arr.ndim == 1:
+        return _lzc_1d(_binarize_1d(arr, binarize), normalize, cpp_fn)
+    moved = np.moveaxis(arr, axis, 0)
+    flat = moved.reshape(moved.shape[0], -1)
+    out = np.empty(flat.shape[1], dtype=np.float64)
+    for col in range(flat.shape[1]):
+        out[col] = _lzc_1d(_binarize_1d(flat[:, col], binarize), normalize, cpp_fn)
+    return out.reshape(moved.shape[1:])
+
+
+def _pcist_select_components(
+    sig_tc: np.ndarray,
+    t_base: np.ndarray,
+    t_resp: np.ndarray,
+    max_var: float,
+    min_snr: float,
+) -> np.ndarray:
+    centered = sig_tc - sig_tc[:, t_base].mean(axis=1, keepdims=True)
+    u_mat, s_vals, _ = np.linalg.svd(centered[:, t_resp], full_matrices=False)
+    var = s_vals * s_vals
+    total_var = float(np.sum(var))
+    if total_var <= 1e-18:
+        return np.zeros((0, sig_tc.shape[1]), dtype=np.float64)
+    cum = np.cumsum(var) / total_var
+    n_keep = min(int(np.searchsorted(cum, float(max_var))) + 1, u_mat.shape[1])
+    proj = u_mat[:, :n_keep].T @ centered
+    rms_base = np.sqrt(np.mean(proj[:, t_base] ** 2, axis=1) + 1e-18)
+    rms_resp = np.sqrt(np.mean(proj[:, t_resp] ** 2, axis=1) + 1e-18)
+    return proj[(rms_resp / rms_base) > float(min_snr)]
+
+
+def _transition_curve(seg: np.ndarray, eps_grid: np.ndarray) -> np.ndarray:
+    """Exact transition-count curve across all ``eps_grid`` in one O(n^2) pass."""
+    d = np.abs(seg[:, None] - seg[None, :])
+    d0 = d[:, :-1]
+    d1 = d[:, 1:]
+    lo = np.minimum(d0, d1).ravel()
+    hi = np.maximum(d0, d1).ravel()
+    idx_lo = np.searchsorted(eps_grid, lo, side="left")
+    idx_hi = np.searchsorted(eps_grid, hi, side="left")
+    n_e = eps_grid.size
+    diff = (
+        np.bincount(idx_lo, minlength=n_e + 1)
+        - np.bincount(idx_hi, minlength=n_e + 1)
+    )
+    counts = np.cumsum(diff[:n_e], dtype=np.float64)
+    n = max(1, seg.size)
+    return counts / float(n * n)
+
+
+def _pcist_component_delta(
+    comp: np.ndarray,
+    t_base: np.ndarray,
+    t_resp: np.ndarray,
+    k: float,
+    n_steps: int,
+) -> float:
+    sb = comp[t_base]
+    sr = comp[t_resp]
+    span_b = float(np.ptp(sb)) if sb.size else 0.0
+    span_r = float(np.ptp(sr)) if sr.size else 0.0
+    max_d = max(span_b, span_r, 1e-12)
+    eps_grid = np.linspace(0.0, max_d, max(8, int(n_steps)))
+    tb = _transition_curve(sb, eps_grid)
+    tr = _transition_curve(sr, eps_grid)
+    vals = (tr - float(k) * tb) * float(max(1, t_resp.size))
+    return float(max(0.0, np.max(vals)))
+
+
+def compute_pcist(
+    evoked: np.ndarray,
+    base_mask: np.ndarray,
+    resp_mask: np.ndarray,
+    max_var: float = 0.99,
+    min_snr: float = 1.1,
+    k: float = 1.2,
+    n_steps: int = 40,
+) -> float:
+    """Compute vectorized Comolatti et al. (2019) state-transition ``PCIst``.
+
+    Parameters
+    ----------
+    evoked : ndarray, shape ``(T, C)`` or ``(C, T)``
+        Trial-averaged evoked signal. Axis matching ``len(base_mask)`` is time.
+    base_mask, resp_mask : bool ndarray of length ``T``
+        Boolean masks selecting baseline and response time samples.
+    """
+    arr = np.asarray(evoked, dtype=np.float64)
+    b_mask = np.asarray(base_mask, dtype=bool)
+    r_mask = np.asarray(resp_mask, dtype=bool)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    sig_tc = arr.T if arr.shape[0] == b_mask.size else arr
+    t_base = np.flatnonzero(b_mask)
+    t_resp = np.flatnonzero(r_mask)
+    if t_base.size < 4 or t_resp.size < 4:
+        return 0.0
+    comps = _pcist_select_components(sig_tc, t_base, t_resp, max_var, min_snr)
+    if comps.shape[0] == 0:
+        return 0.0
+    return float(
+        sum(_pcist_component_delta(comps[i], t_base, t_resp, k, n_steps) for i in range(comps.shape[0]))
+    )
+
+
+def compute_spectral_entropy(
+    sig: np.ndarray,
+    axis: int = 0,
+) -> Union[float, np.ndarray]:
+    """Compute normalized Shannon spectral entropy in ``[0, 1]``."""
+    arr = np.asarray(sig, dtype=np.float64)
+    if arr.ndim == 0:
+        return 0.0
+    centered = arr - np.mean(arr, axis=axis, keepdims=True)
+    spec = np.fft.rfft(centered, axis=axis)
+    psd = np.abs(spec) ** 2
+    # Drop DC bin when non-trivial spectrum exists.
+    if psd.shape[axis] > 1:
+        sl = [slice(None)] * psd.ndim
+        sl[axis] = slice(1, None)
+        psd = psd[tuple(sl)]
+    n_bins = psd.shape[axis]
+    if n_bins < 2:
+        return 0.0 if arr.ndim == 1 else np.zeros(np.delete(arr.shape, axis), dtype=np.float64)
+    total = np.sum(psd, axis=axis, keepdims=True)
+    p = np.where(total > 1e-30, psd / np.where(total > 1e-30, total, 1.0), 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        terms = np.where(p > 0.0, -p * np.log2(p), 0.0)
+    ent = np.sum(terms, axis=axis) / np.log2(float(n_bins))
+    ent = np.clip(np.nan_to_num(ent, nan=0.0), 0.0, 1.0)
+    return float(ent) if arr.ndim == 1 else ent
+
+
+def compute_fluidity(
+    fcd_or_ts: np.ndarray,
+    *,
+    window_size: int = 30,
+    window_step: int = 2,
+) -> float:
+    """Compute resting-state fluidity (Breyton et al. 2025) as FCD off-diagonal variance.
+
+    Accepts a 1-D vector of upper-triangular FCD values, a square ``(W, W)`` FCD
+    matrix, or a ``(T, N)`` BOLD time series.
+    """
+    arr = np.asarray(fcd_or_ts, dtype=np.float64)
+    if arr.ndim == 1:
+        vals = arr
+    elif arr.ndim == 2 and arr.shape[0] == arr.shape[1] and arr.shape[0] >= 2:
+        vals = arr[np.triu_indices(arr.shape[0], k=1)]
+    elif arr.ndim == 2:
+        _, vals = compute_sw_fcd(arr, window_size=window_size, window_step=window_step)
+    else:
+        raise ValueError(f"Expected 1-D FCD vector, square FCD matrix, or (T, N) time series, got {arr.shape}.")
+    if vals.size == 0:
+        return 0.0
+    return float(np.var(vals))
+
+
+__all__ = [
+    "compute_lzc",
+    "compute_pcist",
+    "compute_spectral_entropy",
+    "compute_fluidity",
+]

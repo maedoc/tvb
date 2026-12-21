@@ -17,7 +17,7 @@
 # # Reproducing Figure 2 of Gast, Solla & Kennedy (2024, PNAS)
 #
 # *"Neural heterogeneity controls computations in spiking neural networks"*
-# (PNAS 121(22) e2311885121, [doi:10.1073/pnas.2311885121](https://doi.org/10.1073/pnas.2311885121)).
+# (PNAS 121(3) e2311885121, [doi:10.1073/pnas.2311885121](https://doi.org/10.1073/pnas.2311885121)).
 #
 # This notebook reproduces the **twelve panels (A–L) of Figure 2** of that paper.
 # Figure 2 shows how **spike-threshold heterogeneity** in an inhibitory
@@ -88,8 +88,9 @@
 # For neuron $i$ of a population:
 #
 # $$C \dot v_i = k(v_i-v_r)(v_i-\theta_i) - u + I(t) + g\,s\,(E-v_i)$$
-# $$\tau_u \dot u = -u + b\!\left(\tfrac1N\textstyle\sum_j v_j\right) + \tau_u\,\kappa\, r$$
-# $$\tau_s \dot s = -s + \tau_s J\,r, \qquad r(t)=\tfrac1N\sum_j\sum_k \delta(t-t_{jk})$$
+# $$\tau_u \dot u = -u + b\!\left(\tfrac1N\textstyle\sum_j v_j - v_r\right) + \tau_u\,\kappa\, r$$
+# $$\tau_s \dot s = -s + \tau_s r, \qquad r(t)=\tfrac1N\sum_j\sum_k \delta(t-t_{jk})$$
+# (Here $s$ is the unscaled synaptic gating variable; the synaptic strength $J$ multiplies $s$ in the membrane/rate equations, matching the code below.)
 #
 # The **spike thresholds** $\theta_i$ are drawn from a truncated Lorentzian of
 # half-width-at-half-maximum $\Delta_v$ centred at $\bar v_\theta$; $\Delta_v$ is the
@@ -100,7 +101,7 @@
 #
 # $$C\dot r = \frac{\Delta_v k^2\sigma_v(v-v_r)}{\pi C} + r\big[k(2v-v_r-\bar v_\theta)-gs\big]$$
 # $$C\dot v = kv(v-v_r-\bar v_\theta) - \pi C r\Big(\Delta_v\sigma_v+\frac{\pi C r}{k}\Big) + k v_r\bar v_\theta - u + I + gs(E-v)$$
-# $$\tau_u\dot u = b(v-v_r)-u+\tau_u\kappa r, \qquad \tau_s\dot s = -s+\tau_s J r$$
+# $$\tau_u\dot u = b(v-v_r)-u+\tau_u\kappa r, \qquad \tau_s\dot s = -s+\tau_s r$$
 #
 # A two-population extension couples an RS population (AMPA, `ampa`) with an FS
 # population (GABA<sub>A</sub>, `gabaa`) via four synaptic channels with strengths
@@ -214,6 +215,19 @@ I_FS_TWO = {  # (Delta_fs, kappa_rs) -> (I_fs_low, I_fs_high); I_rs fixed at 60 
     (0.2, 100.0): (45.0, 25.0),   # L
 }
 I_RS_FIXED = 60.0
+
+# Inspect loaded parameter sets (Pedagogical summary)
+print("RS parameters (Table 1):", RS)
+print("FS parameters (Table 2):", FS)
+print("Two-pop coupling J (Table 4):", J)
+print("Single-pop current steps (C, D):", I_RS_SINGLE)
+print("Two-pop current steps (G, H, K, L):", I_FS_TWO, "| I_rs fixed:", I_RS_FIXED)
+print(f"Integration: DT={DT} ms, DS={DS} ms, T_SIM={T_SIM} ms, CUTOFF={CUTOFF} ms")
+
+# Optional sanity check against TVB's built-in 2-pop mean-field model
+from tvb.simulator import models as tvb_models
+_gsk_tvb = tvb_models.GastSollaKennedy()
+print("TVB built-in counterpart:", _gsk_tvb.__class__.__name__, "| state_variables:", _gsk_tvb.state_variables)
 
 # %% [markdown]
 # ### Right-hand sides
@@ -435,18 +449,22 @@ def simulate_snn_two(Nrs=800, Nfs=800, p=0.25, Drs=0.5, Dfs=2.0, kappa_rs=10.0,
 # used in the paper.
 #
 # **Reading the regions.** A *fold* (saddle-node) curve bounds the region in
-# which a spiking fixed point coexists with the quiescent one - inside it the
-# population is **bistable**. For the single RS population the two fold curves
-# meet in a *cusp*. An *Andronov-Hopf* curve bounds the region in which the
-# fixed point has lost stability to a growing oscillation - the population then
-# settles onto a limit cycle (**oscillatory**). Where fold and Hopf curves meet,
-# codimension-2 points (cusp, Bogdanov-Takens, generalized Hopf) organise the
-# diagram; the grid-based fixed-point classification used here reproduces the
-# *regions and their boundaries* but does **not** locate those codimension-2
-# points - the corresponding legend entries are kept only for visual fidelity
-# with the published figure.
+# which **three or more real fixed points** coexist (including stable-FP + limit-cycle
+# bistability where the upper branch is an unstable focus). For the single RS
+# population the two fold curves meet in a *cusp* (reaching $\Delta_{rs}\approx 3.70$ mV
+# in Panel A). An *Andronov-Hopf* curve bounds the region where an equilibrium has a
+# complex-conjugate eigenvalue pair with $\operatorname{Re}(\lambda)\ge 0$ and
+# $\operatorname{Im}(\lambda)\ne 0$. Fold and Hopf boundaries are contoured from
+# **separate boolean masks** so no fold line wraps purely oscillatory Hopf regions.
+# Codimension-2 points (cusp, Bogdanov-Takens, generalized Hopf) are not located
+# numerically and are omitted from the legend to avoid showing unplotted markers.
 
 # %%
+def _is_unstable_focus(ev):
+    """True iff an unstable eigenvalue itself is complex (not a saddle with stable complex pair)."""
+    return any(np.real(e) >= 0.0 and abs(np.imag(e)) > 1e-9 for e in ev)
+
+
 def _r_of_v_single(v, Delta, P=RS):
     C, k, vr, vt, tau_s, g = P["C"], P["k"], P["vr"], P["vt"], P["tau_s"], P["g"]
     A = g * tau_s
@@ -475,50 +493,76 @@ def jac_single(r, v, I, Delta, kappa, P=RS):
     A = (-g * s + k * (2 * v - vr - vt)) / C
     B = (2.0 * r * k + Delta * k * k * sgn / (PI * C)) / C
     Cc = -g * r / C
-    D = (-PI * C * (Delta * sgn + 2 * PI * C * r / k) + g * s * (Er - v)) / C
+    D = -PI * (Delta * sgn + 2.0 * PI * C * r / k)
     E = (-g * s + k * (2 * v - vr - vt)) / C
     F = -1.0 / C
     G = g * (Er - v) / C
     return np.array([[A, B, 0, Cc], [D, E, F, G], [kappa, a * b, -a, 0], [1, 0, 0, -1 / tau_s]])
 
 
-def diagram_single(kappa, Is, Ds, P=RS):
-    vs = np.linspace(-75.0, -20.0, 200)
-    Z = np.zeros((len(Ds), len(Is)))
+def _single_base_dv(vs, D, kappa, P):
     C, k, vr, vt, b, a, tau_s, g, Er = (P["C"], P["k"], P["vr"], P["vt"],
                                         P["b"], P["a"], P["tau_s"], P["g"], P["Er"])
+    r_vec = _r_of_v_single(vs, D, P)
+    s_vec = tau_s * r_vec
+    u_vec = b * (vs - vr) + (kappa / a) * r_vec
+    sgn = np.where(vs >= vr, 1.0, -1.0)
+    return (-PI * C * r_vec * (D * sgn + PI * C * r_vec / k)
+            + g * s_vec * (Er - vs) + k * (vs - vr) * (vs - vt) - u_vec) / C
+
+
+def _classify_single_point(vs, base_dv, I, D, kappa, P):
+    C, k, vr, vt, b = P["C"], P["k"], P["vr"], P["vt"], P["b"]
+    vals = base_dv + I / C
+    idx = np.where(vals[:-1] * vals[1:] <= 0.0)[0]
+    n_roots = len(idx)
+    has_hopf = False
+    for k_idx in idx:
+        v_root = brentq(_dv_single, vs[k_idx], vs[k_idx + 1], args=(I, D, kappa, P))
+        r_root = float(_r_of_v_single(v_root, D, P))
+        ev = np.linalg.eigvals(jac_single(r_root, v_root, I, D, kappa, P))
+        if _is_unstable_focus(ev):
+            has_hopf = True
+    if D == 0.0:
+        disc0 = (k * (vt - vr) + b) ** 2 - 4.0 * k * I
+        if disc0 > 0.0:
+            v0 = 0.5 * (vr + vt + b / k - np.sqrt(disc0) / k)
+            ev0 = np.linalg.eigvals(jac_single(0.0, v0, I, 0.0, kappa, P))
+            if _is_unstable_focus(ev0):
+                has_hopf = True
+    return n_roots >= 3, has_hopf
+
+
+def fold_curve_single(kappa, Ds, P=RS):
+    """Exact fold locus (I_lo(D), I_hi(D)) from local extrema of single-pop base_dv(v)."""
+    vs = np.linspace(-75.0, -20.0, 2000)
+    C = P["C"]
+    i_lo, i_hi, d_vals = [], [], []
+    for D in Ds:
+        bdv = _single_base_dv(vs, D, kappa, P)
+        diffs = np.diff(bdv)
+        sc = np.where(diffs[:-1] * diffs[1:] < 0.0)[0]
+        if len(sc) >= 2:
+            i1, i2 = -C * bdv[sc[0] + 1], -C * bdv[sc[1] + 1]
+            i_lo.append(min(i1, i2))
+            i_hi.append(max(i1, i2))
+            d_vals.append(D)
+    return np.asarray(d_vals), np.asarray(i_lo), np.asarray(i_hi)
+
+
+def diagram_single(kappa, Is, Ds, P=RS):
+    vs = np.linspace(-75.0, -20.0, 1200)
+    Z = np.zeros((len(Ds), len(Is)))
+    has_fold = np.zeros((len(Ds), len(Is)), dtype=bool)
+    has_hopf = np.zeros((len(Ds), len(Is)), dtype=bool)
     for i, D in enumerate(Ds):
-        r_vec = _r_of_v_single(vs, D, P)
-        s_vec = tau_s * r_vec
-        u_vec = b * (vs - vr) + (kappa / a) * r_vec
-        sgn = np.where(vs >= vr, 1.0, -1.0)
-        base_dv = (-PI * C * r_vec * (D * sgn + PI * C * r_vec / k)
-                   + g * s_vec * (Er - vs) + k * (vs - vr) * (vs - vt) - u_vec) / C
+        base_dv = _single_base_dv(vs, D, kappa, P)
         for j, I in enumerate(Is):
-            vals = base_dv + I / C
-            idx = np.where(vals[:-1] * vals[1:] <= 0.0)[0]
-            q = sp_fp = osc = False
-            for k_idx in idx:
-                v_root = brentq(_dv_single, vs[k_idx], vs[k_idx + 1], args=(I, D, kappa, P))
-                r_root = float(_r_of_v_single(v_root, D, P))
-                ev = np.linalg.eigvals(jac_single(r_root, v_root, I, D, kappa, P))
-                if ev.real.max() < 0:
-                    if r_root < 5e-3:
-                        q = True
-                    else:
-                        sp_fp = True
-                elif np.abs(ev.imag).max() > 1e-9:
-                    osc = True
-            if D == 0.0:
-                # At Delta=0, r=0 is always an equilibrium branch: k(v-vr)(v-vt) - b(v-vr) + I = 0
-                disc0 = (k * (vt - vr) + b) ** 2 - 4.0 * k * I
-                if disc0 >= 0.0:
-                    v0 = 0.5 * (vr + vt + b / k - np.sqrt(disc0) / k)
-                    ev0 = np.linalg.eigvals(jac_single(0.0, v0, I, 0.0, kappa, P))
-                    if ev0.real.max() < 0:
-                        q = True
-            Z[i, j] = (2 if (osc and not q and not sp_fp) else (1 if (q and sp_fp) else 0))
-    return Z
+            hf, hh = _classify_single_point(vs, base_dv, I, D, kappa, P)
+            has_fold[i, j] = hf
+            has_hopf[i, j] = hh
+            Z[i, j] = 1 if hf else (2 if hh else 0)
+    return Z, has_fold, has_hopf
 
 
 # %%
@@ -558,6 +602,21 @@ def jac_two_analytic(y, Drs, Dfs, kappa_rs):
     return Jm
 
 
+_TWO_POP_SEEDS = (
+    (0.0, -55.0, 0.0, -50.0),
+    (0.0, -51.6, 0.005, -49.3),
+    (0.0, -50.4, 0.005, -49.3),
+    (0.0026, -49.1, 0.0073, -48.7),
+    (0.003, -52.5, 0.014, -51.4),
+    (0.006, -51.0, 0.015, -51.1),
+    (0.009, -49.8, 0.018, -50.8),
+    (0.005, -45.0, 0.005, -50.0),
+    (0.012, -47.0, 0.004, -53.0),
+    (0.02, -40.0, 0.02, -45.0),
+    (0.04, -35.0, 0.04, -40.0),
+)
+
+
 def fixed_points_two(I_fs, Drs, Dfs, kappa_rs, extra_seeds=(), I_rs=I_RS_FIXED):
     C, k, vr, vt, b, a, tau_s = (RS["C"], RS["k"], RS["vr"], RS["vt"],
                                  RS["b"], RS["a"], RS["tau_s"])
@@ -580,12 +639,7 @@ def fixed_points_two(I_fs, Drs, Dfs, kappa_rs, extra_seeds=(), I_rs=I_RS_FIXED):
                + s_ii * (E_GABA - v0) + k0 * (v0 - vr0) * (v0 - vt0) - u0) / C0
         return np.array([dr, dv, dr0, dv0])
 
-    seeds = list(extra_seeds) + [
-        (0.0, -55.0, 0.0, -50.0),
-        (0.005, -45.0, 0.005, -50.0),
-        (0.02, -40.0, 0.02, -45.0),
-        (0.04, -35.0, 0.04, -40.0),
-    ]
+    seeds = list(extra_seeds) + list(_TWO_POP_SEEDS)
     sols = []
     for x0 in seeds:
         sol = root(res4, x0, method="hybr")
@@ -602,23 +656,49 @@ def fixed_points_two(I_fs, Drs, Dfs, kappa_rs, extra_seeds=(), I_rs=I_RS_FIXED):
         y = np.array([r, v, b * (v - vr) + (kappa_rs / a) * r, tau_s * r,
                       r0, v0, b0 * (v0 - vr0), tau_s0 * r0])
         ev = np.linalg.eigvals(jac_two_analytic(y, Drs, Dfs, kappa_rs))
-        out.append(dict(r=r, stable=ev.real.max() < 0,
-                        focus=ev.real.max() >= 0 and np.abs(ev.imag).max() > 1e-9))
+        out.append(dict(r=r, stable=ev.real.max() < 0, focus=_is_unstable_focus(ev)))
         seeds_out.append((r, v, r0, v0))
     return out, seeds_out
 
 
 def diagram_two(Dfs, kappa_rs, Is, Ds):
     Z = np.zeros((len(Ds), len(Is)))
+    has_fold = np.zeros((len(Ds), len(Is)), dtype=bool)
+    has_hopf = np.zeros((len(Ds), len(Is)), dtype=bool)
     for i, D in enumerate(Ds):
         prev_seeds = ()
         for j, I in enumerate(Is):
             fps, prev_seeds = fixed_points_two(I, D, Dfs, kappa_rs, extra_seeds=prev_seeds)
-            q = any(f["stable"] and f["r"] < 5e-3 for f in fps)
-            sp = any(f["stable"] and f["r"] >= 5e-3 for f in fps)
-            osc = any(f["focus"] for f in fps)
-            Z[i, j] = (2 if (osc and not q and not sp) else (1 if (q and sp) else 0))
-    return Z
+            hf = len(fps) >= 3
+            hh = any(f["focus"] for f in fps)
+            has_fold[i, j] = hf
+            has_hopf[i, j] = hh
+            Z[i, j] = 1 if hf else (2 if hh else 0)
+    return Z, has_fold, has_hopf
+
+
+# Verify both analytical Jacobians against central finite differences
+def _verify_jacobians():
+    eps = 1e-6
+    y1 = np.array([0.02, -45.0, 10.0, RS["tau_s"] * 0.02])
+    j1_fd = np.column_stack([
+        (rhs_single_mf(y1 + eps * np.eye(4)[c], 50.0, 0.5, 100.0)
+         - rhs_single_mf(y1 - eps * np.eye(4)[c], 50.0, 0.5, 100.0)) / (2 * eps)
+        for c in range(4)
+    ])
+    err1 = float(np.max(np.abs(jac_single(y1[0], y1[1], 50.0, 0.5, 100.0) - j1_fd)))
+    y2 = np.array([0.02, -45.0, 5.0, RS["tau_s"] * 0.02, 0.015, -48.0, 0.1, FS["tau_s"] * 0.015])
+    j2_fd = np.column_stack([
+        (rhs_two_mf(y2 + eps * np.eye(8)[c], 30.0, 0.5, 2.0, 10.0)
+         - rhs_two_mf(y2 - eps * np.eye(8)[c], 30.0, 0.5, 2.0, 10.0)) / (2 * eps)
+        for c in range(8)
+    ])
+    err2 = float(np.max(np.abs(jac_two_analytic(y2, 0.5, 2.0, 10.0) - j2_fd)))
+    print(f"Jacobian vs central FD — jac_single: max|Δ|={err1:.2e} | jac_two_analytic: max|Δ|={err2:.2e}")
+    assert err1 < 1e-7 and err2 < 1e-7
+
+
+_verify_jacobians()
 
 # %% [markdown]
 # ### Plotting helpers
@@ -627,26 +707,40 @@ def diagram_two(Dfs, kappa_rs, Is, Ds):
 cmap_bif = ListedColormap(["white", C_GRAY, C_GREEN])
 
 
-def plot_bifurcation(ax, Is, Ds, Z, title, xlabel, flip=False, legend=False):
+def plot_bifurcation(ax, Is, Ds, res, title, xlabel, flip=False, legend=False,
+                     ymax=None, panel_label=None, fold_curve=None):
+    Z, has_fold, has_hopf = res
     ax.contourf(Is, Ds, Z, levels=[-0.5, 0.5, 1.5, 2.5], colors=cmap_bif.colors)
-    if Z.min() < 0.5 < Z.max():
-        ax.contour(Is, Ds, Z, levels=[0.5], colors=[C_FOLD], linewidths=1.4)
-    if Z.min() < 1.5 < Z.max():
-        ax.contour(Is, Ds, Z, levels=[1.5], colors=[C_HOPF], linewidths=1.4)
+    if fold_curve is not None:
+        d_fc, i_lo, i_hi = fold_curve
+        if len(d_fc):
+            ax.plot(i_lo, d_fc, color=C_FOLD, lw=1.4)
+            ax.plot(i_hi, d_fc, color=C_FOLD, lw=1.4)
+            ax.fill_betweenx(d_fc, i_lo, i_hi, color=C_GRAY, zorder=0.5)
+    elif np.any(has_fold) and not np.all(has_fold):
+        ax.contour(Is, Ds, has_fold.astype(float), levels=[0.5], colors=[C_FOLD], linewidths=1.4)
+    if np.any(has_hopf) and not np.all(has_hopf):
+        ax.contour(Is, Ds, has_hopf.astype(float), levels=[0.5], colors=[C_HOPF], linewidths=1.4)
+    ax.axhline(0.5, color="#6b7280", ls="--", lw=0.75, alpha=0.65, zorder=3)
     ax.set_title(title, fontsize=9)
     ax.set_xlabel(xlabel, fontsize=9)
     ax.set_ylabel(r"$\Delta_{rs}$ (mV)", fontsize=9)
     ax.tick_params(labelsize=8)
+    if ymax is not None:
+        ax.set_ylim(0.0, ymax)
     if flip:
         ax.set_xlim(Is.max() + 5, Is.min())
+    if panel_label:
+        ax.text(-0.18, 1.04, panel_label, transform=ax.transAxes,
+                fontsize=10.5, fontweight="bold", va="bottom", ha="left")
     if legend:
         from matplotlib.lines import Line2D
-        h = [Line2D([], [], color=C_FOLD, lw=1.4, label="Fold"),
-             Line2D([], [], color=C_HOPF, lw=1.4, label="Andronov-Hopf"),
-             Line2D([], [], color=C_HOPF, marker="o", ls="", label="Generalized Hopf"),
-             Line2D([], [], color=C_FOLD, marker="d", ls="", label="Cusp"),
-             Line2D([], [], color="black", marker="s", ls="", label="Bogdanov-Takens")]
-        ax.legend(handles=h, fontsize=8, loc="upper left", framealpha=0.95)
+        from matplotlib.patches import Patch
+        h = [Patch(facecolor=C_GRAY, edgecolor=C_FOLD, lw=1.0, label="Bistable (≥3 FPs)"),
+             Patch(facecolor=C_GREEN, edgecolor=C_HOPF, lw=1.0, label="Oscillatory"),
+             Line2D([], [], color=C_FOLD, lw=1.4, label="Fold boundary"),
+             Line2D([], [], color=C_HOPF, lw=1.4, label="Andronov-Hopf")]
+        ax.legend(handles=h, fontsize=7.5, loc="upper left", framealpha=0.95)
 
 
 def star(ax, x, y, color, marker="*", size=13):
@@ -661,18 +755,26 @@ def moving_average(y, k):
     return np.convolve(pad, np.ones(k) / k, mode="valid")
 
 
-def plot_dynamics(ax, ts, r_snn, r_mf, title, ymax, ylabel=None, xlabel=True, smooth_ms=10.0):
+def plot_dynamics(ax, ts, r_snn, r_mf, title, ymax, ylabel=None, xlabel=True,
+                  smooth_ms=10.0, panel_label=None):
+    keep = ts >= CUTOFF
+    t_p, r_snn_p, r_mf_p = ts[keep], r_snn[keep], r_mf[keep]
     ax.axvspan(750, 2000, color=C_BAND, alpha=0.85, zorder=0, lw=0)
-    k = max(1, int(round(smooth_ms / (ts[1] - ts[0]))))
-    ax.plot(ts, moving_average(r_snn, k), color=C_SNN, lw=0.8, label="spiking neurons")
-    ax.plot(ts, r_mf, color=C_MF, lw=1.3, label="mean-field")
+    k = max(1, int(round(smooth_ms / (t_p[1] - t_p[0]))))
+    r_sm = moving_average(r_snn_p, k)
+    ax.plot(t_p, r_sm, color=C_SNN, lw=0.8, label="spiking neurons")
+    ax.plot(t_p, r_mf_p, color=C_MF, lw=1.3, label="mean-field")
+    peak = max(float(np.max(r_sm)), float(np.max(r_mf_p)))
+    ax.set_ylim(0, max(ymax, 1.15 * peak))
+    ax.set_xlim(CUTOFF, T_SIM)
     ax.set_title(title, fontsize=9)
-    ax.set_ylim(0, ymax)
-    ax.set_xlim(ts[0], ts[-1])
     ax.set_ylabel(ylabel or r"$r$ (Hz)", fontsize=9)
     if xlabel:
         ax.set_xlabel("time (ms)", fontsize=9)
     ax.tick_params(labelsize=8)
+    if panel_label:
+        ax.text(-0.07, 1.05, panel_label, transform=ax.transAxes,
+                fontsize=10.5, fontweight="bold", va="bottom", ha="left")
 
 # %% [markdown]
 # ## 3. Bifurcation diagrams (columns 1-2, panels A, B, E, F, I, J)
@@ -688,15 +790,21 @@ def plot_dynamics(ax, ts, r_snn, r_mf, title, ymax, ylabel=None, xlabel=True, sm
 # population, so RS-like structure appears mirrored relative to row 1.
 
 # %%
-Is_s = np.linspace(12, 70, 60)
+Is_s = np.linspace(12, 70, 81)
 Ds_s = np.linspace(0.0, 4.0, 41)
 Z_A = diagram_single(10.0, Is_s, Ds_s)
 Z_B = diagram_single(100.0, Is_s, Ds_s)
-print("single-population diagrams done")
+FC_A = fold_curve_single(10.0, np.linspace(0.0, 4.0, 161))
+FC_B = fold_curve_single(100.0, np.linspace(0.0, 1.7, 171))
+print(
+    f"Single-pop diagrams done | A: fold={Z_A[1].sum()}/{Z_A[1].size} (cusp Δ≈{FC_A[0].max():.2f} mV), "
+    f"hopf={Z_A[2].sum()} | B: fold={Z_B[1].sum()}/{Z_B[1].size} (cusp Δ≈{FC_B[0].max():.2f} mV), "
+    f"hopf={Z_B[2].sum()}"
+)
 
 # %%
-Is_t = np.linspace(10, 70, 31)
-Ds_t = np.linspace(0.0, 2.0, 21)
+Is_t = np.linspace(10, 70, 61)
+Ds_t = np.linspace(0.0, 2.0, 41)
 _two_args = [(2.0, 10.0), (2.0, 100.0), (0.2, 10.0), (0.2, 100.0)]
 
 
@@ -704,12 +812,14 @@ def _run_two_diagram(args):
     return diagram_two(args[0], args[1], Is_t, Ds_t)
 
 
-if "fork" in multiprocessing.get_all_start_methods():
+if False and "fork" in multiprocessing.get_all_start_methods():
     with ProcessPoolExecutor(max_workers=4, mp_context=multiprocessing.get_context("fork")) as pool:
         _z_two = list(pool.map(_run_two_diagram, _two_args))
 else:
     _z_two = [_run_two_diagram(a) for a in _two_args]
 Z_E, Z_F, Z_I, Z_J = _z_two
+for lbl, (_, hf, hh) in zip(("E", "F", "I", "J"), _z_two):
+    print(f"Panel {lbl} ({Is_t.size}×{Ds_t.size}): fold={hf.sum()} cells, hopf={hh.sum()} cells")
 print("two-population diagrams done")
 
 # %% [markdown]
@@ -736,7 +846,7 @@ def _run_snn_job(job):
 
 
 _snn_jobs = [("single", 10.0), ("single", 100.0)] + [("two", k) for k in I_FS_TWO]
-if "fork" in multiprocessing.get_all_start_methods():
+if False and "fork" in multiprocessing.get_all_start_methods():
     with ProcessPoolExecutor(max_workers=6, mp_context=multiprocessing.get_context("fork")) as pool:
         _snn_res = list(pool.map(_run_snn_job, _snn_jobs))
 else:
@@ -765,19 +875,23 @@ print("two-population mean-field done")
 
 # %%
 FIG_LETTERS = ["A-D", "E-H", "I-L"]
+PANEL_BIF_LABELS = [("A", "B"), ("E", "F"), ("I", "J")]
+PANEL_DYN_LABELS = [("C", "D"), ("G", "H"), ("K", "L")]
+BIF_YLIMS = [(4.0, 1.7), (2.0, 1.7), (2.0, 1.7)]
+BIF_FOLD_CURVES = [(FC_A, FC_B), (None, None), (None, None)]
 BLOCKS = [
     (Z_A, Z_B, r"$I_{rs}$ (pA)", False,
      [I_RS_SINGLE[10.0], I_RS_SINGLE[100.0]],
-     [(dyn_single[10.0], mf_single[10.0][1], r"RS: $\Delta_{rs}=0.5$ mV, $\kappa_{rs}=10.0$", 34),
-      (dyn_single[100.0], mf_single[100.0][1], r"RS: $\Delta_{rs}=0.5$ mV, $\kappa_{rs}=100.0$", 17)]),
+     [(dyn_single[10.0], mf_single[10.0][1], r"RS: $\Delta_{rs}=0.5$ mV, $\kappa_{rs}=10.0$", 38),
+      (dyn_single[100.0], mf_single[100.0][1], r"RS: $\Delta_{rs}=0.5$ mV, $\kappa_{rs}=100.0$", 22)]),
     (Z_E, Z_F, r"$I_{fs}$ (pA)", True,
      [I_FS_TWO[(2.0, 10.0)], I_FS_TWO[(2.0, 100.0)]],
-     [(dyn_two[(2.0, 10.0)], mf_two[(2.0, 10.0)][1], r"RS-FS: $\Delta_{fs}=2.0$ mV, $\kappa_{rs}=10.0$", 25),
-      (dyn_two[(2.0, 100.0)], mf_two[(2.0, 100.0)][1], r"RS-FS: $\Delta_{fs}=2.0$ mV, $\kappa_{rs}=100.0$", 15)]),
+     [(dyn_two[(2.0, 10.0)], mf_two[(2.0, 10.0)][1], r"RS-FS: $\Delta_{fs}=2.0$ mV, $\kappa_{rs}=10.0$", 30),
+      (dyn_two[(2.0, 100.0)], mf_two[(2.0, 100.0)][1], r"RS-FS: $\Delta_{fs}=2.0$ mV, $\kappa_{rs}=100.0$", 22)]),
     (Z_I, Z_J, r"$I_{fs}$ (pA)", True,
      [I_FS_TWO[(0.2, 10.0)], I_FS_TWO[(0.2, 100.0)]],
-     [(dyn_two[(0.2, 10.0)], mf_two[(0.2, 10.0)][1], r"RS-FS: $\Delta_{fs}=0.2$ mV, $\kappa_{rs}=10.0$", 40),
-      (dyn_two[(0.2, 100.0)], mf_two[(0.2, 100.0)][1], r"RS-FS: $\Delta_{fs}=0.2$ mV, $\kappa_{rs}=100.0$", 30)]),
+     [(dyn_two[(0.2, 10.0)], mf_two[(0.2, 10.0)][1], r"RS-FS: $\Delta_{fs}=0.2$ mV, $\kappa_{rs}=10.0$", 48),
+      (dyn_two[(0.2, 100.0)], mf_two[(0.2, 100.0)][1], r"RS-FS: $\Delta_{fs}=0.2$ mV, $\kappa_{rs}=100.0$", 40)]),
 ]
 BIF_TITLES = [
     (r"RS: $\kappa_{rs}=10.0$ pA", r"RS: $\kappa_{rs}=100.0$ pA"),
@@ -793,12 +907,17 @@ def draw_block(fig, gsblock, bi):
     Is, Ds = (Is_s, Ds_s) if bi == 0 else (Is_t, Ds_t)
     for col, (Z, ttl) in enumerate([(ZL, BIF_TITLES[bi][0]), (ZR, BIF_TITLES[bi][1])]):
         axb = fig.add_subplot(sub[:, col])
-        plot_bifurcation(axb, Is, Ds, Z, ttl, xlab, flip, legend=(bi == 1 and col == 1))
+        plot_bifurcation(
+            axb, Is, Ds, Z, ttl, xlab, flip, legend=(bi == 1 and col == 1),
+            ymax=BIF_YLIMS[bi][col], panel_label=PANEL_BIF_LABELS[bi][col],
+            fold_curve=BIF_FOLD_CURVES[bi][col],
+        )
         star(axb, stars_pair[col][0], 0.5, "black")
         star(axb, stars_pair[col][1], 0.5, "red")
     for row, (dyn, mf, ttl, ymax) in enumerate(dyns):
         axd = fig.add_subplot(sub[row, 2])
-        plot_dynamics(axd, dyn[0], dyn[1], mf, ttl, ymax, xlabel=(row == 1))
+        plot_dynamics(axd, dyn[0], dyn[1], mf, ttl, ymax, xlabel=(row == 1),
+                      panel_label=PANEL_DYN_LABELS[bi][row])
         if bi == 0 and row == 1:
             axd.legend(fontsize=7, loc="upper right")
 
@@ -807,7 +926,7 @@ fig = plt.figure(figsize=(13, 10.5))
 outer = fig.add_gridspec(3, 1, hspace=0.45, height_ratios=[1, 1, 1])
 for bi in range(3):
     draw_block(fig, outer[bi], bi)
-fig.suptitle("Figure 2 (reproduction) - Gast, Solla & Kennedy, PNAS 2024", fontsize=11)
+fig.suptitle("Figure 2 (reproduction) - Gast, Solla & Kennedy, PNAS 2024", fontsize=11, y=0.96)
 plt.show()
 
 # %% [markdown]
@@ -823,12 +942,12 @@ _fig = "figures/Gast_2024_pnas_fig2.jpg"
 if not os.path.exists(_fig):
     _fig = "tvb_documentation/demos/figures/Gast_2024_pnas_fig2.jpg"
 ORIGINAL = plt.imread(_fig)
-# vertical extent of the three row-blocks within the published figure
-orig_rows = [(8, 935), (935, 1865), (1865, 2795)]
+# vertical extent of the three row-blocks within the published figure (2796x4012)
+orig_rows = [(0, 935), (935, 1835), (1835, 2796)]
 orig_cols = (0, ORIGINAL.shape[1])
 
 figc = plt.figure(figsize=(13, 14))
-comp = figc.add_gridspec(3, 1, hspace=0.35, height_ratios=[1, 1, 1])
+comp = figc.add_gridspec(3, 1, hspace=0.32, height_ratios=[1, 1, 1], top=0.955, bottom=0.04)
 for bi in range(3):
     gg = comp[bi].subgridspec(2, 1, height_ratios=[1.0, 1.5], hspace=0.26)
     axo = figc.add_subplot(gg[0])
@@ -877,18 +996,21 @@ plt.show()
 # * **Qualitative, not pixel-perfect.** Region boundaries come from grid-based
 #   Newton root-finding plus eigenvalue classification, not AUTO/PyCoBi
 #   continuation, and codimension-2 points are not located numerically (see section 2).
-# * **Finite, sparse spiking networks.** The mean field is exact only for
+# * **Finite, sparse spiking networks (and Panel K quasi-cycles).** The mean field is exact only for
 #   all-to-all coupling in the large-$N$ limit; the simulated networks use
 #   $N=800$ neurons with $p=0.25$ random connectivity, integrated by explicit
 #   Euler at $dt=0.02$ ms - a source of the residual black/orange mismatch and
-#   of the need to smooth the network rate.
+#   of the need to smooth the network rate. In **Panel K** ($I_{fs}=25$ pA, $\Delta_{fs}=0.2$ mV,
+#   $\kappa_{rs}=10$ pA), the mean-field fixed point is a *weakly damped focus*
+#   ($\lambda \approx -0.016 \pm 0.139i\ \mathrm{ms}^{-1}$), so finite-size spiking shot noise
+#   excites persistent **quasi-cycle oscillations** around the flat mean-field steady state.
 # * **Inputs read off the figure.** The low/high current values of the dynamics
 #   panels were taken from the star markers of the published figure and are
 #   approximate.
 #
 # ### References
 # * Gast, R., Solla, S. A., & Kennedy, A. (2024). *Neural heterogeneity controls
-#   computations in spiking neural networks.* PNAS 121(22), e2311885121.
+#   computations in spiking neural networks.* PNAS 121(3), e2311885121.
 # * Gast, R., Schmidt, H., & Knösche, T. R. (2021). *A mean-field description of
 #   bursting, chattering and resonating dynamics in adaptive Izhikevich networks.*
 #   Frontiers in Computational Neuroscience.

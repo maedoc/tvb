@@ -165,7 +165,13 @@ class FitEvalResult(ReprHTMLMixin):
 
 @dataclass
 class FitResult(ReprHTMLMixin):
-    """Optimization result returned by :mod:`tvb.simulator.fit` optimizers."""
+    """Optimization result returned by :mod:`tvb.simulator.fit` optimizers.
+
+    ``history_loss[k]`` records ``L(z_k)`` before step ``k`` (so
+    ``history_loss[0] == L(z_0)``). When ``restore_best=True`` (default on
+    iterative optimizers), ``loss``/``z`` reflect the best iterate seen rather
+    than necessarily ``history_loss[-1]``.
+    """
 
     params: Dict[str, np.ndarray]
     theta: np.ndarray
@@ -180,6 +186,10 @@ class FitResult(ReprHTMLMixin):
     history_grad_norm: List[float] = field(default_factory=list)
     outputs: List[Any] = field(default_factory=list)
     elapsed_seconds: float = 0.0
+    best_iter: int = -1
+    restored_best: bool = False
+    final_loss: Optional[float] = None
+    history_z: Optional[List[np.ndarray]] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
     @property

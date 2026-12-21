@@ -31,6 +31,7 @@
 
 #include "tvb/sim/tvb_sweep_types.hpp"
 #include "tvb/sim/tvb_gpu_sweep_plan.hpp"
+#include "tvb/core/thread_pool.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2477,6 +2478,7 @@ void scatter_hybrid_slot_features(size_t slot, const FeatSlotLayout &fsl,
                                   const sweep_detail::SweepPrecomputed &pre,
                                   const std::vector<size_t> &batch_rows,
                                   const uint32_t *mf_src,
+                                  size_t mf_src_base_word,
                                   std::vector<SweepFeatureOutput> &slot_feats,
                                   SweepResult &result) {
   std::vector<std::string> hybrid_names;
@@ -2499,12 +2501,15 @@ void scatter_hybrid_slot_features(size_t slot, const FeatSlotLayout &fsl,
           ? nullptr
           : (mtimes.data() + fsl.w_start);
   const float *ts_base =
-      (mf_src != nullptr && fsl.mf_ts_off != 0xFFFFFFFFu && fsl.w_len > 0u)
-          ? reinterpret_cast<const float *>(mf_src + fsl.mf_ts_off)
+      (mf_src != nullptr && fsl.mf_ts_off != 0xFFFFFFFFu && fsl.w_len > 0u &&
+       static_cast<size_t>(fsl.mf_ts_off) >= mf_src_base_word)
+          ? reinterpret_cast<const float *>(
+                mf_src + (static_cast<size_t>(fsl.mf_ts_off) - mf_src_base_word))
           : nullptr;
   const size_t row_ts_stride = n_series * static_cast<size_t>(fsl.w_len);
 
-  for (uint32_t b = 0u; b < B_batch; ++b) {
+  auto process_row = [&](int64_t bi) {
+    const uint32_t b = static_cast<uint32_t>(bi);
     const size_t g_row = batch_rows[b];
     const float *row_ts_ptr =
         (ts_base != nullptr) ? (ts_base + static_cast<size_t>(b) * row_ts_stride)
@@ -2525,6 +2530,15 @@ void scatter_hybrid_slot_features(size_t slot, const FeatSlotLayout &fsl,
         std::memcpy(result.features[fi].data.data() + g_row * row_elems,
                     bo.data.data(), row_elems * sizeof(double));
       }
+    }
+  };
+
+  if (B_batch >= 4u) {
+    tvb::core::ThreadPool::global_default().parallel_for(
+        static_cast<int64_t>(B_batch), 0, process_row);
+  } else {
+    for (uint32_t b = 0u; b < B_batch; ++b) {
+      process_row(static_cast<int64_t>(b));
     }
   }
 }
@@ -2633,16 +2647,18 @@ void compute_auto_batch_cap(
     const CompiledNetwork &net, const MonitorPlan &plan, const SweepConfig &cfg,
     const sweep_detail::SweepPrecomputed &pre, const ArenaPlan &ap,
     uint32_t max_rows, uint64_t max_ssbo_range, uint64_t max_alloc_size,
-    uint64_t dev_local_bytes, uint32_t &b_batch_out, uint32_t &b_stride_out) {
+    uint64_t dev_local_bytes, uint32_t &b_batch_out, uint32_t &b_stride_out,
+    bool is_unified_memory) {
   // Clamp probe start to 4096 rows and enforce at least a 64 MiB VRAM budget floor.
   uint32_t cap = std::max<uint32_t>(1u, std::min<uint32_t>(max_rows, 4096u));
   const uint64_t eff_ssbo = max_ssbo_range > 0u ? max_ssbo_range : UINT64_MAX;
   const uint64_t eff_alloc = max_alloc_size > 0u ? max_alloc_size : UINT64_MAX;
   const uint64_t min_sb_limit =
       std::max<uint64_t>(64ull, std::min(eff_ssbo, eff_alloc));
+  const double budget_frac = is_unified_memory ? 0.50 : 0.70;
   const uint64_t vram_budget = static_cast<uint64_t>(
       std::max<double>(64.0 * 1024.0 * 1024.0,
-                       0.70 * static_cast<double>(dev_local_bytes)));
+                       budget_frac * static_cast<double>(dev_local_bytes)));
   const uint64_t st_bytes = std::max<uint64_t>(
       static_cast<uint64_t>(ap.static_words.size()) * sizeof(uint32_t), 64ull);
 
@@ -2668,7 +2684,12 @@ void compute_auto_batch_cap(
           flg_b > min_sb_limit) {
         return false;
       }
-      return (st_bytes + sim_b + mf_b + out_b + flg_b) <= vram_budget;
+      // Unified-memory hosts share physical RAM between device arenas and host read_stage_ copies.
+      const uint64_t host_stage_b =
+          is_unified_memory ? (out_b + (ap.has_hybrid_host_feats ? mf_b : 0ull))
+                            : 0ull;
+      return (st_bytes + sim_b + mf_b + out_b + flg_b + host_stage_b) <=
+             vram_budget;
     } catch (const std::overflow_error &) {
       return false;
     }
@@ -2786,7 +2807,8 @@ struct SweepTapeRecorder {
             if (dm.model_id == sn.model_id && dm.n_svar == sn.n_svar &&
                 dm.n_cvar == sn.n_cvar && dm.n_parm == sn.n_parm &&
                 dm.n_lc_channels == sn.n_lc_channels &&
-                dm.program_hash == phash) {
+                dm.program_hash == phash &&
+                dm.use_ds64 == sn.effective_compensated_f32) {
               found_pid = dm.pid;
               break;
             }
@@ -2797,7 +2819,8 @@ struct SweepTapeRecorder {
                         static_cast<uint32_t>(out.dynamic_expr_models.size());
             out.dynamic_expr_models.push_back(DynamicExprModelInfo{
                 found_pid, sn.model_id, sn.n_svar, sn.n_cvar, sn.n_parm,
-                sn.n_lc_channels, phash, expr_prog});
+                sn.n_lc_channels, phash, expr_prog,
+                sn.effective_compensated_f32});
           }
           subnet_pids[s] = found_pid;
           continue;
@@ -4537,7 +4560,7 @@ void scatter_results(
     const SweepConfig &cfg, const sweep_detail::SweepPrecomputed &pre,
     const ArenaPlan &ap, const std::vector<size_t> &batch_rows,
     const uint32_t *out_src, const uint32_t *flags_src, const uint32_t *mf_src,
-    SweepResult &result) {
+    SweepResult &result, size_t mf_src_base_word) {
   (void)net;
   const uint32_t B_batch = static_cast<uint32_t>(batch_rows.size());
   if (flags_src != nullptr) {
@@ -4562,7 +4585,8 @@ void scatter_results(
     }
     if (fsl.need_hybrid_host && fsl.n_series > 0u) {
       scatter_hybrid_slot_features(slot, fsl, plan, cfg, pre, batch_rows,
-                                   mf_src, slot_feats, result);
+                                   mf_src, mf_src_base_word, slot_feats,
+                                   result);
     }
   }
 }

@@ -188,6 +188,7 @@ struct DynamicExprModelInfo {
   int n_lc_channels = 0;
   uint64_t program_hash = 0ull;
   std::shared_ptr<const tvb::models::ExprProgram> expr_program;
+  bool use_ds64 = false;
 };
 
 /// Generated WGSL source payload for a dynamic ExprVm pipeline ID (>= kNumSweepPipelines).
@@ -515,7 +516,8 @@ void compute_auto_batch_cap(
     const CompiledNetwork &net, const MonitorPlan &plan, const SweepConfig &cfg,
     const sweep_detail::SweepPrecomputed &pre, const ArenaPlan &ap,
     uint32_t max_rows, uint64_t max_ssbo_range, uint64_t max_alloc_size,
-    uint64_t dev_local_bytes, uint32_t &b_batch_out, uint32_t &b_stride_out);
+    uint64_t dev_local_bytes, uint32_t &b_batch_out, uint32_t &b_stride_out,
+    bool is_unified_memory = false);
 
 // ---------------------------------------------------------------------------
 // SimArena & MonFeatArena Host Packing
@@ -607,7 +609,7 @@ void scatter_results(
     const SweepConfig &cfg, const sweep_detail::SweepPrecomputed &pre,
     const ArenaPlan &ap, const std::vector<size_t> &batch_rows,
     const uint32_t *out_src, const uint32_t *flags_src, const uint32_t *mf_src,
-    SweepResult &result);
+    SweepResult &result, size_t mf_src_base_word = 0u);
 
 // ---------------------------------------------------------------------------
 // Generic Batched GPU Group Execution Driver
@@ -631,16 +633,23 @@ void scatter_results(
 /// @param override_b_cap Optional override capping batch size (`0` = automatic).
 /// @param prebuilt_ap Optional prebuilt `ArenaPlan` (`nullptr` builds one).
 /// @throws std::runtime_error If an arena buffer exceeds the device storage buffer limit.
-template <typename FnRunBatch>
-inline void execute_gpu_groups_with_runner(
+using DirectScatterCallback = std::function<void(
+    const uint32_t *out_src, const uint32_t *flags_src,
+    const uint32_t *mf_src, size_t mf_src_base_word)>;
+
+/// @brief Execute pending sweep groups scattering directly from backend readback staging memory.
+/// @details Eliminates intermediate `out_buf`/`flags_buf`/`mf_buf` allocations, zero-fills, and host memcpys.
+template <typename FnRunBatchDirect>
+inline void execute_gpu_groups_with_direct_runner(
     const CompiledNetwork &net, const MonitorPlan &plan, const SweepConfig &cfg,
     const sweep_detail::SweepPrecomputed &pre, uint64_t max_ssbo_range,
     uint64_t max_alloc_size, uint64_t dev_local_bytes, uint32_t max_wg_x,
     const std::vector<size_t> &groups_to_run,
     std::vector<uint8_t> &completed_groups, SweepResult &result,
-    const std::function<void()> &check_interrupt_cb, FnRunBatch &&run_batch,
-    uint32_t override_b_cap = 0u, const ArenaPlan *prebuilt_ap = nullptr,
-    bool force_ds64 = false) {
+    const std::function<void()> &check_interrupt_cb,
+    FnRunBatchDirect &&run_batch_direct, uint32_t override_b_cap = 0u,
+    const ArenaPlan *prebuilt_ap = nullptr, bool force_ds64 = false,
+    bool is_unified_memory = false) {
   if (groups_to_run.empty()) return;
 
   struct GroupSlice {
@@ -679,7 +688,8 @@ inline void execute_gpu_groups_with_runner(
     compute_auto_batch_cap(
         net, plan, cfg, pre, *base_ap_ptr,
         static_cast<uint32_t>(std::min<size_t>(total_rows, 4096u)),
-        max_ssbo_range, max_alloc_size, dev_local_bytes, b_cap, b_stride_dummy);
+        max_ssbo_range, max_alloc_size, dev_local_bytes, b_cap, b_stride_dummy,
+        is_unified_memory);
   }
   result.gpu_batch_size = static_cast<int>(b_cap);
   result.gpu_hybrid_feature_readback = base_ap_ptr->has_hybrid_host_feats;
@@ -706,10 +716,6 @@ inline void execute_gpu_groups_with_runner(
     check_arena("out", bp.out_total_words);
     check_arena("flags", bp.flags_total_words);
   };
-
-  std::vector<uint32_t> out_buf;
-  std::vector<uint32_t> flags_buf;
-  std::vector<uint32_t> mf_buf;
 
   size_t gi = 0u;
   size_t row_off_in_group = 0u;
@@ -744,22 +750,16 @@ inline void execute_gpu_groups_with_runner(
         force_ds64);
     check_plan_storage_fits(batch_plan);
 
-    out_buf.assign(batch_plan.out_total_words, 0u);
-    flags_buf.assign(batch_plan.flags_total_words, 0u);
-    uint32_t *mf_dst_ptr = nullptr;
-    if (batch_plan.need_hybrid_host_mf_readback) {
-      mf_buf.assign(batch_plan.mf_total_words, 0u);
-      mf_dst_ptr = mf_buf.data();
-    } else {
-      mf_buf.clear();
-    }
-
-    run_batch(batch_ap, batch_plan, out_buf.data(), flags_buf.data(),
-              mf_dst_ptr);
-    if (check_interrupt_cb) check_interrupt_cb();
-
-    scatter_results(net, plan, cfg, pre, batch_ap, batch_plan.batch_rows,
-                    out_buf.data(), flags_buf.data(), mf_dst_ptr, result);
+    run_batch_direct(
+        batch_ap, batch_plan,
+        DirectScatterCallback([&](const uint32_t *out_src,
+                                  const uint32_t *flags_src,
+                                  const uint32_t *mf_src,
+                                  size_t mf_src_base_word) {
+          if (check_interrupt_cb) check_interrupt_cb();
+          scatter_results(net, plan, cfg, pre, batch_ap, batch_plan.batch_rows,
+                          out_src, flags_src, mf_src, result, mf_src_base_word);
+        }));
 
     for (size_t fg : finished_groups_in_batch) {
       const GroupSlice &gs = g_slices[fg];
@@ -767,6 +767,40 @@ inline void execute_gpu_groups_with_runner(
       result.n_completed += static_cast<int>(gs.rows.size());
     }
   }
+}
+
+template <typename FnRunBatch>
+inline void execute_gpu_groups_with_runner(
+    const CompiledNetwork &net, const MonitorPlan &plan, const SweepConfig &cfg,
+    const sweep_detail::SweepPrecomputed &pre, uint64_t max_ssbo_range,
+    uint64_t max_alloc_size, uint64_t dev_local_bytes, uint32_t max_wg_x,
+    const std::vector<size_t> &groups_to_run,
+    std::vector<uint8_t> &completed_groups, SweepResult &result,
+    const std::function<void()> &check_interrupt_cb, FnRunBatch &&run_batch,
+    uint32_t override_b_cap = 0u, const ArenaPlan *prebuilt_ap = nullptr,
+    bool force_ds64 = false) {
+  std::vector<uint32_t> out_buf;
+  std::vector<uint32_t> flags_buf;
+  std::vector<uint32_t> mf_buf;
+  execute_gpu_groups_with_direct_runner(
+      net, plan, cfg, pre, max_ssbo_range, max_alloc_size, dev_local_bytes,
+      max_wg_x, groups_to_run, completed_groups, result, check_interrupt_cb,
+      [&](const ArenaPlan &batch_ap, const GpuPreparedBatchPlan &batch_plan,
+          const DirectScatterCallback &scatter_cb) {
+        out_buf.resize(batch_plan.out_total_words);
+        flags_buf.resize(batch_plan.flags_total_words);
+        uint32_t *mf_dst_ptr = nullptr;
+        if (batch_plan.need_hybrid_host_mf_readback) {
+          mf_buf.resize(batch_plan.mf_total_words);
+          mf_dst_ptr = mf_buf.data();
+        } else {
+          mf_buf.clear();
+        }
+        run_batch(batch_ap, batch_plan, out_buf.data(), flags_buf.data(),
+                  mf_dst_ptr);
+        scatter_cb(out_buf.data(), flags_buf.data(), mf_dst_ptr, 0u);
+      },
+      override_b_cap, prebuilt_ap, force_ds64, /*is_unified_memory=*/false);
 }
 
 }  // namespace tvb::ir::gpu_sweep

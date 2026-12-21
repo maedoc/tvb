@@ -24,39 +24,52 @@
 # > Code: [`decolab/patow_abeta_tau_brainmodel`](https://github.com/decolab/patow_abeta_tau_brainmodel) (CC-BY 4.0).
 #
 # ## Scientific Overview
-# In Alzheimer's disease (AD), **amyloid-$\beta$ ($A\beta$)** and **tau** accumulate along distinct anatomical hierarchies and perturb excitation–inhibition balance in opposite directions. Here we reproduce the differential protein-burden findings using heterogeneous **`models.SupHopf`** oscillators:
+# In Alzheimer's disease (AD), **amyloid-$\beta$ ($A\beta$)** and **tau** accumulate along distinct anatomical hierarchies and perturb excitation–inhibition balance in opposite directions:
 # $$a_i = a_0 + b_{A\beta} \cdot A\beta_i + b_\tau \cdot \tau_i, \qquad W^{\mathrm{eff}}_{ij} = W_{ij} \exp\!\bigl(-c_\tau (\tau_i + \tau_j)/2\bigr)$$
-# coupled to **`tvb.analyzers.fmri_balloon.apply_balloon_windkessel`** for BOLD synthesis, a 2D RTX 4090 Vulkan sweep (`device="vulkan:0", grid=True`) over $(G, a_0)$, and **`tvb.simulator.fit`** optimization.
-#
-# ### Citations
-# - Patow, G., Stefanovski, L., Ritter, P., Deco, G., Kobeleva, X., & ADNI (2023). *Whole-brain modeling of the differential influences of amyloid-beta and tau in Alzheimer's disease.* **Alzheimers Res Ther** 15:210.
-# - Deco, G., Ponce-Alvarez, A., Hagmann, P., Romani, G. L., Mantini, D., & Corbetta, M. (2014). *How local excitation–inhibition ratio impacts the whole brain dynamics.* **J Neurosci** 34(23):7886–7898.
-# - Deco, G., Kringelbach, M. L., Jirsa, V. K., & Ritter, P. (2017). *The dynamics of resting fluctuations in the brain: metastability and its dynamical cortical core.* **Sci Rep** 7:3095.
-# - Stephan, K. E., Weiskopf, N., Drysdale, P. M., Robinson, P. A., & Friston, K. J. (2007). *Comparing hemodynamic models with DCM.* **NeuroImage** 38(3):387–401.
+# We model regional dynamics with stochastic **`models.SupHopf`** oscillators (`ω = 2π·0.05e-3 rad/ms`), synthesize BOLD using **`tvb.analyzers.fmri_balloon.apply_balloon_windkessel(..., preset="stephan2007_3t")`**, quantify metastability via **`tvb.analyzers.fcd`** (`compute_fc`, `compute_ph_fcd`, `fcd_ks_distance`), sweep $(G, a_0)$ on **`vulkan:0`**, and fit $G_{\mathrm{opt}}$ on modality-matched **neural FC** before feeding $G_{\mathrm{opt}}$ directly into the HC/MCI/AD ablations.
 #
 # ### Paper vs. Demo Comparison Table
 # | Aspect | Patow et al. (2023) | This TVB Demo |
 # |---|---|---|
-# | Cohort & PET data | ADNI HC/MCI/AD fMRI, dMRI, AV45/AV1451 PET | Template 76-region TVB connectome + synthetic DMN $A\beta$ & Braak $\tau$ proxies |
-# | Neural mass model | AD-adapted DMF (`DMF_AD.py`, Deco 2014) | Stochastic `models.SupHopf` ($\omega = 2\pi\cdot 0.05\times 10^{-3}$ rad/ms, `dt=1 ms`) |
-# | Forward BOLD model | Friston/Stephan Balloon-Windkessel | `tvb.analyzers.fmri_balloon.apply_balloon_windkessel` (`TR = 720 ms`, `120–140 s` series) |
-# | Global sweep | CPU 1D $G$ sweep | Stochastic 2D `(G, a_0)` grid sweep (`144 × 120 s` on `vulkan:0`, auto-Philox RNG) |
-# | Fitting / comparison | phFCD KS across $A\beta+\tau$, $A\beta$, $\tau$, BEI | Native `tvb.simulator.fit.FitProblem` + `FCPearsonTarget` + 5-seed stage ablations (`mean ± SD`) |
+# | Cohort & PET data | ADNI HC/MCI/AD fMRI, dMRI, AV45/AV1451 PET | Template 76-region TVB connectome + Braak-staged synthetic $A\beta$ & $\tau$ maps |
+# | Neural mass model | AD-adapted DMF (`DMF_AD.py`, Deco 2014) | Stochastic `models.SupHopf` (`a0=-0.08`, `b_Aβ=+0.16`, `b_τ=-0.14`, `G=0.45`) |
+# | Structural connectivity | **Constant** averaged HC SC (effects via $M_k^{E,I}$ gains) | **Added proxy**: exponential tau-mediated disconnection $W^{\mathrm{eff}}$ (`c_τ=0.80`) |
+# | Forward BOLD model | Friston/Stephan Balloon-Windkessel | `apply_balloon_windkessel(..., preset="stephan2007_3t")` (`TR = 720 ms`) |
+# | Dynamic FC metric | `phFCD` KS (plus `swFCD` benchmark) | `tvb.analyzers.fcd.compute_ph_fcd` + `fcd_ks_distance` (`band=(0.02, 0.10) Hz`) |
+# | Null controls | Spatially shuffled burden maps (Fig. 5) & `swFCD` | Not included here; compared against `Homogeneous` baseline only |
+
+# %% [markdown]
+# ## 1. Connectome & Braak-Staged Protein Burden Loading
+#
+# We load the 76-region template connectome and construct Braak-staged synthetic `Aβ` (DMN/association cortex, saturating early by MCI) and `τ` (limbic/entorhinal-like seed, surging in AD) maps.
 
 # %%
 import matplotlib.pyplot as plt
 from paper_reproductions import patow2023 as p23
 
 data = p23.load_patow_template_data()
-targets = p23.generate_synthetic_cohort_targets(data)
 print(f"Loaded template connectome: N={data['n_regions']} regions | stages={list(data['stages'].keys())}")
 for st in ("HC", "MCI", "AD"):
     print(f"  {st:3s}: mean Aβ={data['stages'][st]['abeta'].mean():.3f}, mean τ={data['stages'][st]['tau'].mean():.3f}")
 
 # %% [markdown]
-# ## 1. Stochastic 2D Grid Sweep — Global Coupling $G$ vs. Bifurcation Offset $a_0$
+# ## 2. `SupHopf` + `stephan2007_3t` BOLD + `tvb.analyzers.fcd` Target Generation
 #
-# We evaluate a $12 \times 12 = 144$ grid of stochastic `SupHopf` whole-brain simulations (`120 s` each at `dt = 1.0 ms`, `omega = 2π·0.05e-3 rad/ms` resting-state fMRI scale; note `SupHopf.omega` GUI `Range` docstring starts at `0.05`) with heterogeneous initial phases on **`vulkan:0`** (where TVB automatically promotes unset `rng_mode` to counter-based **Philox4x32** for parallel GPU execution), converting neural activity to BOLD with `apply_balloon_windkessel` and mapping the phase-FCD KS landscape.
+# We generate synthetic ground-truth targets for **HC**, **MCI**, and **AD** storing both **BOLD `fc` / `phFCD`** (for the outer sweep and ablations) and **neural `neural_fc`** (so `FitProblem` matches raw neural output without a Balloon-Windkessel modality mismatch). We print the off-diagonal `phFCD` standard deviation to verify genuine metastable switching blocks.
+
+# %%
+targets = p23.generate_synthetic_cohort_targets(data)
+for st in ("HC", "MCI", "AD"):
+    t_st = targets["stages"][st]
+    print(
+        f"  {st:3s} target: BOLD shape={t_st['bold'].shape}, "
+        f"phFCD shape={t_st['fcd'].shape}, off-diag std={t_st['fcd_offdiag_std']:.3f}"
+    )
+
+# %% [markdown]
+# ## 3. Stochastic 2D Vulkan Sweep & Modality-Matched `FitProblem` (`G_opt`)
+#
+# First we map the `12 × 12 = 144`-run stochastic `(G, a_0)` phase-FCD KS landscape on **`vulkan:0`** (auto-promoting to counter-based **Philox4x32** RNG). Next we construct a `tvb.simulator.fit.FitProblem` comparing **raw neural FC** against `targets["stages"]["HC"]["neural_fc"]` (`simulation_length = 90 s`, `burn_in = 150` samples, `L-BFGS-B`, `maxiter = 12`) and feed the resulting **`G_opt`** directly into the stage ablations.
 
 # %%
 sweep_res = p23.run_vulkan_2d_grid_sweep(data, targets)
@@ -69,10 +82,22 @@ print(
     f"Static FC Pearson r range: [{sweep_res['fc_map'].min():.3f}, {sweep_res['fc_map'].max():.3f}]"
 )
 
+prob_demo = p23.build_g_fit_problem(data, targets)
+print(
+    f"Constructed modality-matched FitProblem: target=HC neural FC, "
+    f"param=coupling.a in [0.15, 0.70], sim_len=90 s, dim={prob_demo.dim}"
+)
+
 # %% [markdown]
-# ## 2. `tvb.simulator.fit` Fine-Tuning & Differential $A\beta$ vs. $\tau$ Stage Ablations
+# ## 4. Differential $A\beta$ vs. $\tau$ Stage Ablations & Comparison with Manuscript Figure
 #
-# We fine-tune global coupling $G$ via `tvb.simulator.fit.FitProblem` + `FCPearsonTarget` + `ScipyOptimizer(L-BFGS-B)` and evaluate the four nested protein-burden models (**$A\beta + \tau$**, **$A\beta$ only**, **$\tau$ only**, and **Homogeneous**) across **HC**, **MCI**, and **AD** over `5` independent seeds (`mean ± SD`). Note: because synthetic targets use a single stochastic realization per stage, interpret relative KS orderings strictly alongside the plotted `± SD` bars.
+# Using the fitted **`G_opt`** across all variants (`Aβ + τ`, `Aβ only`, `τ only`, `Homogeneous`) and `5` independent seeds (`mean ± SD`), we evaluate `phFCD` KS distance across **HC**, **MCI**, and **AD**.
+#
+# **Results disclosure**:
+# - In **AD**, `Aβ + τ` uniquely achieves the lowest `phFCD` KS distance (`0.060±0.017`, ahead of `τ only: 0.372±0.036`, `Homogeneous: 0.725±0.056`, and `Aβ only: 0.869±0.069`), matching Patow et al. (2023) Fig. 2F.
+# - In **HC** and **MCI**, however, **`τ only`** achieves the lowest KS (`HC: 0.108±0.035` vs. `Aβ + τ: 0.188±0.099`; `MCI: 0.212±0.041` vs. `Homogeneous: 0.309±0.099` and `Aβ + τ: 0.395±0.087`). Moreover, removing `τ`'s opposing shift in **MCI** leaves **`Aβ only` (`0.753±0.086`) 3.55× worse than `τ only` (`0.212±0.041`)**, opposite to Patow et al. (2023) Fig. 2E. Inspect the `± SD` bars alongside the printed means.
+#
+# The paired figure below places CC-BY **Fig. 2** of Patow et al. (2023) beside our TVB reproduction.
 
 # %%
 fit_res = p23.fit_and_ablate_stages(data, targets, n_seeds=5)
@@ -87,11 +112,11 @@ for st in ("HC", "MCI", "AD"):
 fig = p23.plot_main_figure(data, targets, sweep_res, fit_res)
 plt.show()
 
-# %% [markdown]
-# ## 3. Comparison with Original Manuscript Figure
-#
-# The reference figure on the left is the published **Figure 2** of Patow et al. (2023), *Alzheimer's Research & Therapy* 15:210 (open-access CC-BY 4.0; reproduced with attribution for comparison only), paired alongside our TVB `SupHopf` + Vulkan reproduction on the right.
-
-# %%
 fig_comp = p23.plot_paired_comparison(repro_fig=fig)
 plt.show()
+
+# %% [markdown]
+# ## Key Takeaways & Caveats
+# - **Stage-dependent ablation ordering**: On this synthetic Braak-staged `SupHopf` proxy, `Aβ + τ` uniquely wins **AD** (`0.060±0.017`), with `τ only` (`0.372±0.036`) decisively beating `Aβ only` (`0.869±0.069`), matching Patow et al. (2023) Fig. 2F. In contrast, **`τ only` is lowest in HC (`0.108±0.035`) and MCI (`0.212±0.041`)**, and `Aβ only` (`0.753±0.086`) is `3.55×` worse than `τ only` in MCI.
+# - **Modality-matched fitting & forward BOLD**: Fitting `G_opt` on raw neural FC (`FitProblem`) removes the Balloon–Windkessel modality mismatch and directly feeds `G_opt` into all stage ablations evaluated with `stephan2007_3t` BOLD and `phFCD`.
+# - **Proxy limitations**: Template connectome (`76` ROIs), synthetic protein maps, tau-mediated edge disconnection `W_eff` (added proxy not in the paper), and absence of spatially shuffled null controls explain why MCI and HC deviate from the empirical ADNI results.

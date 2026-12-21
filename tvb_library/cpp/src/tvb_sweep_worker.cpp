@@ -45,6 +45,7 @@
 #include "tvb/core/compensated_math.hpp"
 #include "tvb/core/tvb_abi.hpp"
 #include "tvb/core/tvb_enums.hpp"
+#include "tvb/core/tvb_ftz_guard.hpp"
 #include "tvb/core/tvb_rng.hpp"
 #include "tvb/models/tvb_dfuns.hpp"
 #include "tvb/models/tvb_equations.hpp"
@@ -736,6 +737,7 @@ class SweepWorkerState {
   bool run_group(size_t base_row, int active_lanes, SweepResult &result,
                  const std::atomic<bool> *cancel_flag = nullptr,
                  const std::function<void()> *check_interrupt_cb = nullptr) {
+    const tvb::core::ScopedFtzDaz ftz_guard;
     setup_group(base_row, active_lanes);
 
     uint64_t t_abs = 0u;
@@ -2028,6 +2030,81 @@ class SweepWorkerState {
           roi_c2_buf_.resize(static_cast<size_t>(n_rows) *
                              static_cast<size_t>(W));
         }
+        // Fast path for uniform-delay projections: hoist delay slot outside
+        // the O(nnz) SpMV loop and gather source nodes into contiguous L1-hot
+        // scratch buffers (zero idelays[] traffic, zero H_cap-stride misses).
+        if (p.uniform_delay && !tgt.effective_compensated_f32) {
+          const uint64_t d_u = static_cast<uint64_t>(p.uniform_idelay);
+          const uint32_t slot0 = static_cast<uint32_t>((t0_base - d_u) & Hm1);
+          const uint32_t slot1 = (slot0 + 1u) & Hm1_u32;
+          const size_t n_src_sz = static_cast<size_t>(n_src_ring);
+          const size_t w_sz = static_cast<size_t>(W);
+          src_slice0_buf_.resize(n_src_sz * w_sz);
+          src_slice1_buf_.resize(n_src_sz * w_sz);
+          float *__restrict sl0 = src_slice0_buf_.data();
+          float *__restrict sl1 = src_slice1_buf_.data();
+          for (size_t sn_i = 0; sn_i < n_src_sz; ++sn_i) {
+            const float *src_base =
+                sbuf + sn_i * static_cast<size_t>(src_H_cap) * w_sz;
+            const float *b0 = src_base + static_cast<size_t>(slot0) * w_sz;
+            const float *b1 = src_base + static_cast<size_t>(slot1) * w_sz;
+            float *d0 = sl0 + sn_i * w_sz;
+            float *d1 = sl1 + sn_i * w_sz;
+#pragma omp simd
+            for (size_t l = 0; l < w_sz; ++l) {
+              d0[l] = b0[l];
+              d1[l] = b1[l];
+            }
+          }
+          for (int j = 0; j < n_rows; ++j) {
+            float cx0[W];
+            float cx1[W];
+            for (int l = 0; l < W; ++l) {
+              cx0[l] = 0.0f;
+              cx1[l] = 0.0f;
+            }
+            const int i0 = p.indptr[static_cast<size_t>(j)];
+            const int i1 = p.indptr[static_cast<size_t>(j + 1)];
+            for (int nz = i0; nz < i1; ++nz) {
+              const size_t src_off =
+                  static_cast<size_t>(p.indices[static_cast<size_t>(nz)]) * w_sz;
+              const float wgt = p.weights[static_cast<size_t>(nz)];
+              const float *b0 = sl0 + src_off;
+              const float *b1 = sl1 + src_off;
+#pragma omp simd
+              for (int l = 0; l < W; ++l) {
+                cx0[l] += wgt * b0[l];
+                cx1[l] += wgt * b1[l];
+              }
+            }
+            tvb::cfun_post<W>(cfun_id, cx0, cfp);
+            tvb::cfun_post<W>(cfun_id, cx1, cfp);
+            if (roi_rows) {
+              float *dst0 = roi_c_buf_.data() + static_cast<size_t>(j) * w_sz;
+              float *dst1 = roi_c2_buf_.data() + static_cast<size_t>(j) * w_sz;
+#pragma omp simd
+              for (int l = 0; l < W; ++l) {
+                dst0[l] = ts_scale[l] * cx0[l];
+                dst1[l] = ts_scale[l] * cx1[l];
+              }
+            } else {
+              float *dst0 = out0 + static_cast<size_t>(j) * w_sz;
+              float *dst1 = out1 + static_cast<size_t>(j) * w_sz;
+#pragma omp simd
+              for (int l = 0; l < W; ++l) {
+                dst0[l] += ts_scale[l] * cx0[l];
+                dst1[l] += ts_scale[l] * cx1[l];
+              }
+            }
+          }
+          if (roi_rows) {
+            scatter_roi_rows_add_w<W>(nn_tgt, 1, tgt.region_mapping,
+                                      roi_c_buf_.data(), out0);
+            scatter_roi_rows_add_w<W>(nn_tgt, 1, tgt.region_mapping,
+                                      roi_c2_buf_.data(), out1);
+          }
+          continue;
+        }
         for (int j = 0; j < n_rows; ++j) {
           float cx0[W];
           float cx1[W];
@@ -2608,6 +2685,55 @@ class SweepWorkerState {
     if (ctx.roi_rows) {
       roi_c_buf_.resize(static_cast<size_t>(ctx.n_rows) *
                         static_cast<size_t>(W));
+    }
+    // Uniform-delay / zero-delay fast path: hoist delay slot and gather O(N)
+    // contiguous source slice before the O(nnz) SpMV loop.
+    if (ctx.p.uniform_delay && !ctx.tgt.effective_compensated_f32) {
+      const uint32_t slot = static_cast<uint32_t>(
+          (ctx.t_abs_cur - 1u - static_cast<uint64_t>(ctx.p.uniform_idelay)) &
+          ctx.Hm1);
+      const size_t n_src_sz = static_cast<size_t>(ctx.n_src_ring);
+      const size_t w_sz = static_cast<size_t>(W);
+      src_slice0_buf_.resize(n_src_sz * w_sz);
+      float *__restrict sl = src_slice0_buf_.data();
+      for (size_t sn_i = 0; sn_i < n_src_sz; ++sn_i) {
+        const float *b =
+            sbuf + (sn_i * static_cast<size_t>(ctx.src_H_cap) +
+                    static_cast<size_t>(slot)) *
+                       w_sz;
+        float *d = sl + sn_i * w_sz;
+#pragma omp simd
+        for (size_t l = 0; l < w_sz; ++l) d[l] = b[l];
+      }
+      for (int j = 0; j < ctx.n_rows; ++j) {
+        float cx[W];
+        for (int l = 0; l < W; ++l) cx[l] = 0.0f;
+        const int i0 = ctx.p.indptr[static_cast<size_t>(j)];
+        const int i1 = ctx.p.indptr[static_cast<size_t>(j + 1)];
+        for (int nz = i0; nz < i1; ++nz) {
+          const float *b =
+              sl + static_cast<size_t>(ctx.p.indices[static_cast<size_t>(nz)]) *
+                       w_sz;
+          const float wgt = ctx.p.weights[static_cast<size_t>(nz)];
+#pragma omp simd
+          for (int l = 0; l < W; ++l) cx[l] += wgt * b[l];
+        }
+        tvb::cfun_post<W>(cfun_id, cx, cfp);
+        if (ctx.roi_rows) {
+          float *dst = roi_c_buf_.data() + static_cast<size_t>(j) * w_sz;
+#pragma omp simd
+          for (int l = 0; l < W; ++l) dst[l] = ts_scale[l] * cx[l];
+        } else {
+          float *dst = out + static_cast<size_t>(j) * w_sz;
+#pragma omp simd
+          for (int l = 0; l < W; ++l) dst[l] += ts_scale[l] * cx[l];
+        }
+      }
+      if (ctx.roi_rows) {
+        scatter_roi_rows_add_w<W>(ctx.nn_tgt, 1, ctx.tgt.region_mapping,
+                                  roi_c_buf_.data(), out);
+      }
+      return;
     }
     for (int j = 0; j < ctx.n_rows; ++j) {
       float cx[W];
@@ -3847,6 +3973,8 @@ class SweepWorkerState {
   std::vector<float> src_xi_roi_buf_;
   std::vector<float> tgt_x_roi_buf_;
   std::vector<float> roi_c_buf_;
+  std::vector<float> src_slice0_buf_;
+  std::vector<float> src_slice1_buf_;
   std::vector<float> roi_c2_buf_;
   std::vector<float> roi_c_scalar_buf_;
   std::vector<float> ps_theta_col_buf_;

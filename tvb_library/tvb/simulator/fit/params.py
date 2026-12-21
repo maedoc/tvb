@@ -518,13 +518,27 @@ class FitParameter(ReprHTMLMixin):
     bounds: Optional[Tuple[float, float]] = None
     positive: bool = False
     bijector: Optional[Bijector] = None
-    weight_mode: str = "additive"  # 'additive' (W0 + delta), 'multiplicative'/'log_scale' (W0 * exp(delta)), 'direct'
+    weight_mode: str = "additive"  # 'additive' (W0 + delta), 'multiplicative'/'scale' (W0 * theta), 'log_scale' (W0 * exp(delta)), 'direct'
     cv_min: Optional[float] = None
     per_node: bool = False
 
     def __post_init__(self):
-        if self.weight_mode == "log_scale":
+        if self.weight_mode == "scale":
             self.weight_mode = "multiplicative"
+        if self.weight_mode == "log_scale":
+            bij = self.resolve_bijector()
+            is_nonneg = (
+                isinstance(bij, (Softplus, SoftplusSigma)) and float(bij.lo) >= 0.0
+            ) or isinstance(bij, Log)
+            if is_nonneg:
+                warnings.warn(
+                    f"FitParameter({self.path!r}) pairs weight_mode='log_scale' (W0 * exp(delta)) "
+                    f"with {type(bij).__name__}, which prevents weights from shrinking below W0. "
+                    "Use weight_mode='multiplicative' (W0 * theta) for positive linear scaling "
+                    "or an unconstrained Identity bijector for log_scale.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
     def resolve_bijector(self) -> Bijector:
         if self.bijector is not None:
@@ -1430,7 +1444,7 @@ class ParamLayout(ReprHTMLMixin):
                     spec=fp, kind="proj_lengths", index=pi, shape=l0.shape, base_values=l0.copy()
                 )
             if attr == "weights":
-                if fp.weight_mode not in ("additive", "multiplicative", "direct"):
+                if fp.weight_mode not in ("additive", "multiplicative", "log_scale", "direct"):
                     raise ValueError(f"Invalid weight_mode {fp.weight_mode!r}")
                 w0 = np.asarray(pr.weights, dtype=np.float64)
                 return _ResolvedSlot(
@@ -1491,8 +1505,10 @@ class ParamLayout(ReprHTMLMixin):
                     raise ValueError(
                         f"Initial value size {arr.size} != param dim {d} for {sl.spec.path!r}"
                     )
-            elif sl.kind == "proj_weights" and sl.spec.weight_mode in ("additive", "multiplicative"):
+            elif sl.kind == "proj_weights" and sl.spec.weight_mode in ("additive", "log_scale"):
                 init_theta = np.zeros(sl.z_stop - sl.z_start, dtype=np.float64)
+            elif sl.kind == "proj_weights" and sl.spec.weight_mode == "multiplicative":
+                init_theta = np.ones(sl.z_stop - sl.z_start, dtype=np.float64)
             else:
                 init_theta = np.asarray(sl.base_values, dtype=np.float64).ravel().copy()
 
@@ -1891,6 +1907,8 @@ class ParamLayout(ReprHTMLMixin):
                 if sl.spec.weight_mode == "additive":
                     w_eff = sl.base_values + th
                 elif sl.spec.weight_mode == "multiplicative":
+                    w_eff = sl.base_values * th
+                elif sl.spec.weight_mode == "log_scale":
                     in_range = (th >= -20.0) & (th <= 20.0)
                     w_eff = sl.base_values * np.exp(np.clip(th, -20.0, 20.0))
                     mult_weight_masks[sl.index] = in_range
@@ -1966,6 +1984,10 @@ class ParamLayout(ReprHTMLMixin):
             "custom_vjp_slots": custom_vjp_slots,
         }
 
+    def effective_weights(self, z: np.ndarray) -> Dict[int, np.ndarray]:
+        """Return ``{proj_idx: w_eff}`` after applying ``weight_mode`` transforms at *z*."""
+        return self.unpack(z)["eff_weights"]
+
     def pullback_theta_grad(
         self, grad_theta: np.ndarray, unpacked: Dict[str, Any]
     ) -> np.ndarray:
@@ -2025,6 +2047,8 @@ class ParamLayout(ReprHTMLMixin):
             elif sl.kind == "proj_weights":
                 gw = np.asarray(adj_res.grad_proj_weights[sl.index], dtype=np.float64)
                 if sl.spec.weight_mode == "multiplicative":
+                    gw = gw * sl.base_values
+                elif sl.spec.weight_mode == "log_scale":
                     gw = gw * eff_weights[sl.index]
                     if sl.index in mult_weight_masks:
                         gw = gw * mult_weight_masks[sl.index]

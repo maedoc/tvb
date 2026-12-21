@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
@@ -45,6 +46,8 @@
 namespace tvb::models {
 
 namespace detail {
+
+#include "tvb_simd_math.inc"
 
 template <typename S>
 inline S expr_fmod(const S &a, const S &b) {
@@ -319,24 +322,32 @@ class ExprProgram {
   const std::string &fingerprint() const noexcept { return fingerprint_; }
   /// Deterministic 64-bit structural hash over ops, constants, bindings, and output slots.
   uint64_t structural_hash() const noexcept { return structural_hash_; }
+  /// @brief Return true if the program references `Op::Time` or `Op::TimeMod`.
+  bool uses_time() const noexcept { return uses_time_; }
+  /// @brief Return true if the program references `Op::TimeMod`.
+  bool uses_time_mod() const noexcept { return uses_time_mod_; }
 
   /// @brief Emit a standalone WGSL compute `dfun` kernel matching the 7-binding sweep arena ABI.
   /// @param n_svar State variable count.
   /// @param n_cvar Coupling variable count.
   /// @param n_parm Parameter count per node.
   /// @param n_lc_channels Local-coupling channel count.
+  /// @param force_ds64 Emit specialized double-single (`ds64`) kernel when true, else slim `f32`-only kernel.
   /// @return Generated WGSL compute shader source.
   std::string emit_wgsl_sweep_kernel(int n_svar, int n_cvar, int n_parm,
-                                     int n_lc_channels = 0) const;
+                                     int n_lc_channels = 0,
+                                     bool force_ds64 = false) const;
 
   /// @brief Emit a standalone Metal 2.3 MSL compute `dfun` kernel matching the 8-buffer sweep arena ABI.
   /// @param n_svar State variable count.
   /// @param n_cvar Coupling variable count.
   /// @param n_parm Parameter count per node.
   /// @param n_lc_channels Local-coupling channel count.
+  /// @param force_ds64 Emit specialized double-single (`ds64`) kernel when true, else slim `f32`-only kernel.
   /// @return Generated Metal Shading Language kernel source.
   std::string emit_msl_sweep_kernel(int n_svar, int n_cvar, int n_parm,
-                                    int n_lc_channels = 0) const;
+                                    int n_lc_channels = 0,
+                                    bool force_ds64 = false) const;
 
   /// @brief Vectorized SIMD evaluator over `(svar, node, mode, lane)` buffers.
   ///
@@ -456,12 +467,14 @@ class ExprProgram {
 
     constexpr size_t kStackScalars = 64u;
     Scalar stack_buf[kStackScalars];
-    std::vector<Scalar> heap_buf;
     const size_t nreg = static_cast<size_t>(std::max(1, n_regs_));
     Scalar *reg = stack_buf;
     if (nreg > kStackScalars) {
-      heap_buf.resize(nreg);
-      reg = heap_buf.data();
+      thread_local std::vector<Scalar> tls_scalar_buf;
+      if (tls_scalar_buf.size() < nreg) {
+        tls_scalar_buf.resize(nreg);
+      }
+      reg = tls_scalar_buf.data();
     }
 
     const size_t nm = static_cast<size_t>(n_modes);
@@ -705,6 +718,386 @@ class ExprProgram {
                        n_cvar, n_lc);
   }
 
+  /// @brief Single-pass reverse-mode VJP evaluator at `(node, mode)`.
+  ///
+  /// Accumulates `J^T * adj_dx` directly into `adj_x`, `adj_c`, `adj_p`, and
+  /// `adj_lc` (any of which may be `nullptr` if not requested) in a single
+  /// forward primal + backward reverse sweep over the SSA instruction stream.
+  void eval_vjp(int node, int mode, int n_node, int n_modes,
+                const float *x, const float *c, const float *p, int n_parm,
+                const float *lc, const float *adj_dx,
+                float *adj_x, float *adj_c, double *adj_p, float *adj_lc,
+                const uint8_t *is_discrete_param = nullptr,
+                int n_cvar = -1, int n_lc = -1, double t_ms = 0.0) const {
+    const int eff_cvar = (n_cvar >= 0) ? n_cvar : n_cvar_;
+    const int eff_lc = (n_lc >= 0) ? n_lc : n_lc_;
+    const size_t nreg = static_cast<size_t>(std::max(1, n_regs_));
+    const size_t n_ins = instrs_.size();
+
+    constexpr size_t kStackVjp = 64u;
+    float p_stack[kStackVjp];
+    double a_stack[kStackVjp];
+    float *primal = p_stack;
+    double *adj = a_stack;
+    if (nreg > kStackVjp) {
+      thread_local std::vector<float> tls_primal;
+      thread_local std::vector<double> tls_adj;
+      if (tls_primal.size() < nreg) tls_primal.resize(nreg);
+      if (tls_adj.size() < nreg) tls_adj.resize(nreg);
+      primal = tls_primal.data();
+      adj = tls_adj.data();
+    }
+    std::fill_n(adj, nreg, 0.0);
+
+    const size_t nm = static_cast<size_t>(n_modes);
+    const size_t nn_nm = static_cast<size_t>(n_node) * nm;
+    const size_t nb = static_cast<size_t>(node) * nm + static_cast<size_t>(mode);
+    const float *p_node =
+        (p != nullptr) ? (p + static_cast<size_t>(node) * static_cast<size_t>(n_parm))
+                       : nullptr;
+
+    // 1. Forward primal pass (reuses SSA slots verbatim).
+    for (size_t idx = 0; idx < n_ins; ++idx) {
+      const Instr &ins = instrs_[idx];
+      float &dst = primal[ins.dst];
+      switch (ins.op) {
+        case Op::Const:
+          dst = consts_f32_[ins.a];
+          break;
+        case Op::State:
+          dst = x[static_cast<size_t>(ins.a) * nn_nm + nb];
+          break;
+        case Op::Cvar:
+          dst = (c != nullptr && static_cast<int>(ins.a) < eff_cvar)
+                    ? c[static_cast<size_t>(ins.a) * nn_nm + nb]
+                    : 0.0f;
+          break;
+        case Op::Parm:
+          dst = (p_node != nullptr && static_cast<int>(ins.a) < n_parm)
+                    ? p_node[ins.a]
+                    : 0.0f;
+          break;
+        case Op::Lc:
+          dst = (lc != nullptr && static_cast<int>(ins.a) < eff_lc)
+                    ? lc[static_cast<size_t>(ins.a) * nn_nm + nb]
+                    : 0.0f;
+          break;
+        case Op::Neg: dst = -primal[ins.a]; break;
+        case Op::Not: dst = (primal[ins.a] == 0.0f) ? 1.0f : 0.0f; break;
+        case Op::Sqr: { const float v = primal[ins.a]; dst = v * v; break; }
+        case Op::Exp: dst = std::exp(primal[ins.a]); break;
+        case Op::Log: dst = std::log(primal[ins.a]); break;
+        case Op::Log10: dst = std::log10(primal[ins.a]); break;
+        case Op::Log1p: dst = std::log1p(primal[ins.a]); break;
+        case Op::Expm1: dst = std::expm1(primal[ins.a]); break;
+        case Op::Sqrt: dst = std::sqrt(primal[ins.a]); break;
+        case Op::Cbrt: dst = std::cbrt(primal[ins.a]); break;
+        case Op::Sin: dst = std::sin(primal[ins.a]); break;
+        case Op::Cos: dst = std::cos(primal[ins.a]); break;
+        case Op::Tan: dst = std::tan(primal[ins.a]); break;
+        case Op::Tanh: dst = std::tanh(primal[ins.a]); break;
+        case Op::Sinh: dst = std::sinh(primal[ins.a]); break;
+        case Op::Cosh: dst = std::cosh(primal[ins.a]); break;
+        case Op::Atan: dst = std::atan(primal[ins.a]); break;
+        case Op::Asin: dst = std::asin(primal[ins.a]); break;
+        case Op::Acos: dst = std::acos(primal[ins.a]); break;
+        case Op::Abs: dst = std::fabs(primal[ins.a]); break;
+        case Op::Floor: dst = std::floor(primal[ins.a]); break;
+        case Op::Ceil: dst = std::ceil(primal[ins.a]); break;
+        case Op::Sign: {
+          const float v = primal[ins.a];
+          dst = std::isnan(v) ? v : ((v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f));
+          break;
+        }
+        case Op::Erf: dst = std::erf(primal[ins.a]); break;
+        case Op::Erfc: dst = std::erfc(primal[ins.a]); break;
+        case Op::Isnan: dst = std::isnan(primal[ins.a]) ? 1.0f : 0.0f; break;
+        case Op::Isinf: dst = std::isinf(primal[ins.a]) ? 1.0f : 0.0f; break;
+        case Op::Isfinite: dst = std::isfinite(primal[ins.a]) ? 1.0f : 0.0f; break;
+        case Op::Add: dst = primal[ins.a] + primal[ins.b]; break;
+        case Op::Sub: dst = primal[ins.a] - primal[ins.b]; break;
+        case Op::Mul: dst = primal[ins.a] * primal[ins.b]; break;
+        case Op::Div: dst = primal[ins.a] / primal[ins.b]; break;
+        case Op::Pow: dst = std::pow(primal[ins.a], primal[ins.b]); break;
+        case Op::Fmod: dst = std::fmod(primal[ins.a], primal[ins.b]); break;
+        case Op::Atan2: dst = std::atan2(primal[ins.a], primal[ins.b]); break;
+        case Op::Copysign: dst = std::copysign(primal[ins.a], primal[ins.b]); break;
+        case Op::Hypot: dst = std::hypot(primal[ins.a], primal[ins.b]); break;
+        case Op::Min: {
+          const float a = primal[ins.a], b = primal[ins.b];
+          dst = (std::isnan(a) || std::isnan(b))
+                    ? std::numeric_limits<float>::quiet_NaN()
+                    : ((a < b) ? a : b);
+          break;
+        }
+        case Op::Max: {
+          const float a = primal[ins.a], b = primal[ins.b];
+          dst = (std::isnan(a) || std::isnan(b))
+                    ? std::numeric_limits<float>::quiet_NaN()
+                    : ((a > b) ? a : b);
+          break;
+        }
+        case Op::Lt: dst = (primal[ins.a] < primal[ins.b]) ? 1.0f : 0.0f; break;
+        case Op::Le: dst = (primal[ins.a] <= primal[ins.b]) ? 1.0f : 0.0f; break;
+        case Op::Gt: dst = (primal[ins.a] > primal[ins.b]) ? 1.0f : 0.0f; break;
+        case Op::Ge: dst = (primal[ins.a] >= primal[ins.b]) ? 1.0f : 0.0f; break;
+        case Op::Eq: dst = (primal[ins.a] == primal[ins.b]) ? 1.0f : 0.0f; break;
+        case Op::Ne: dst = (primal[ins.a] != primal[ins.b]) ? 1.0f : 0.0f; break;
+        case Op::And:
+          dst = (primal[ins.a] != 0.0f && primal[ins.b] != 0.0f) ? 1.0f : 0.0f;
+          break;
+        case Op::Or:
+          dst = (primal[ins.a] != 0.0f || primal[ins.b] != 0.0f) ? 1.0f : 0.0f;
+          break;
+        case Op::Where:
+          dst = (primal[ins.a] != 0.0f) ? primal[ins.b] : primal[ins.c];
+          break;
+        case Op::Clip: {
+          const float xv = primal[ins.a], lo = primal[ins.b], hi = primal[ins.c];
+          if (std::isnan(xv) || std::isnan(lo) || std::isnan(hi)) {
+            dst = std::numeric_limits<float>::quiet_NaN();
+          } else {
+            const float c_lo = (xv > lo) ? xv : lo;
+            dst = (c_lo < hi) ? c_lo : hi;
+          }
+          break;
+        }
+        case Op::Time:
+          dst = static_cast<float>(t_ms);
+          break;
+        case Op::TimeMod: {
+          const double per = static_cast<double>(primal[ins.a]);
+          const double onset = static_cast<double>(primal[ins.b]);
+          if (per > 0.0 && std::isfinite(per) && std::isfinite(onset)) {
+            const double dt_rel = t_ms - onset;
+            dst = static_cast<float>(dt_rel - std::floor(dt_rel / per) * per);
+          } else {
+            dst = 0.0f;
+          }
+          break;
+        }
+      }
+    }
+
+    // 2. Seed output adjoints.
+    for (int sv = 0; sv < n_svar_; ++sv) {
+      adj[out_regs_[static_cast<size_t>(sv)]] +=
+          static_cast<double>(adj_dx[static_cast<size_t>(sv) * nn_nm + nb]);
+    }
+
+    // 3. Single reverse-mode sweep.
+    for (size_t idx = n_ins; idx-- > static_cast<size_t>(n_const_instrs_);) {
+      const Instr &ins = instrs_[idx];
+      const double g = adj[ins.dst];
+      if (g == 0.0) continue;
+      switch (ins.op) {
+        case Op::Parm:
+          if (adj_p != nullptr && static_cast<int>(ins.a) < n_parm &&
+              (is_discrete_param == nullptr || is_discrete_param[ins.a] == 0u)) {
+            adj_p[static_cast<size_t>(node) * static_cast<size_t>(n_parm) +
+                  static_cast<size_t>(ins.a)] += g;
+          }
+          break;
+        case Op::State:
+          if (adj_x != nullptr) {
+            const size_t off = static_cast<size_t>(ins.a) * nn_nm + nb;
+            adj_x[off] = static_cast<float>(static_cast<double>(adj_x[off]) + g);
+          }
+          break;
+        case Op::Cvar:
+          if (adj_c != nullptr && static_cast<int>(ins.a) < eff_cvar) {
+            const size_t off = static_cast<size_t>(ins.a) * nn_nm + nb;
+            adj_c[off] = static_cast<float>(static_cast<double>(adj_c[off]) + g);
+          }
+          break;
+        case Op::Lc:
+          if (adj_lc != nullptr && static_cast<int>(ins.a) < eff_lc) {
+            const size_t off = static_cast<size_t>(ins.a) * nn_nm + nb;
+            adj_lc[off] = static_cast<float>(static_cast<double>(adj_lc[off]) + g);
+          }
+          break;
+        case Op::Neg: adj[ins.a] -= g; break;
+        case Op::Sqr: adj[ins.a] += 2.0 * static_cast<double>(primal[ins.a]) * g; break;
+        case Op::Exp: adj[ins.a] += static_cast<double>(primal[ins.dst]) * g; break;
+        case Op::Log: adj[ins.a] += g / static_cast<double>(primal[ins.a]); break;
+        case Op::Log10:
+          adj[ins.a] += g / (static_cast<double>(primal[ins.a]) * 2.30258509299404568402);
+          break;
+        case Op::Log1p: adj[ins.a] += g / (1.0 + static_cast<double>(primal[ins.a])); break;
+        case Op::Expm1:
+          adj[ins.a] += (static_cast<double>(primal[ins.dst]) + 1.0) * g;
+          break;
+        case Op::Sqrt: {
+          const double s = static_cast<double>(primal[ins.dst]);
+          adj[ins.a] += (s > 0.0) ? (0.5 / s) * g : 0.0;
+          break;
+        }
+        case Op::Cbrt: {
+          const double c3 = static_cast<double>(primal[ins.dst]);
+          adj[ins.a] += (c3 != 0.0) ? (g / (3.0 * c3 * c3)) : 0.0;
+          break;
+        }
+        case Op::Sin: adj[ins.a] += std::cos(static_cast<double>(primal[ins.a])) * g; break;
+        case Op::Cos: adj[ins.a] -= std::sin(static_cast<double>(primal[ins.a])) * g; break;
+        case Op::Tan: {
+          const double t = static_cast<double>(primal[ins.dst]);
+          adj[ins.a] += (1.0 + t * t) * g;
+          break;
+        }
+        case Op::Tanh: {
+          const double th = static_cast<double>(primal[ins.dst]);
+          adj[ins.a] += (1.0 - th * th) * g;
+          break;
+        }
+        case Op::Sinh: adj[ins.a] += std::cosh(static_cast<double>(primal[ins.a])) * g; break;
+        case Op::Cosh: adj[ins.a] += std::sinh(static_cast<double>(primal[ins.a])) * g; break;
+        case Op::Atan: {
+          const double a = static_cast<double>(primal[ins.a]);
+          adj[ins.a] += g / (1.0 + a * a);
+          break;
+        }
+        case Op::Asin: {
+          const double a = static_cast<double>(primal[ins.a]);
+          const double d = 1.0 - a * a;
+          adj[ins.a] += (d > 0.0) ? (g / std::sqrt(d)) : 0.0;
+          break;
+        }
+        case Op::Acos: {
+          const double a = static_cast<double>(primal[ins.a]);
+          const double d = 1.0 - a * a;
+          adj[ins.a] -= (d > 0.0) ? (g / std::sqrt(d)) : 0.0;
+          break;
+        }
+        case Op::Abs: {
+          const float a = primal[ins.a];
+          if (a > 0.0f) adj[ins.a] += g;
+          else if (a < 0.0f) adj[ins.a] -= g;
+          break;
+        }
+        case Op::Erf: {
+          const double a = static_cast<double>(primal[ins.a]);
+          const double a2 = a * a;
+          if (a2 <= 700.0) adj[ins.a] += 1.12837916709551257390 * std::exp(-a2) * g;
+          break;
+        }
+        case Op::Erfc: {
+          const double a = static_cast<double>(primal[ins.a]);
+          const double a2 = a * a;
+          if (a2 <= 700.0) adj[ins.a] -= 1.12837916709551257390 * std::exp(-a2) * g;
+          break;
+        }
+        case Op::Add:
+          adj[ins.a] += g;
+          adj[ins.b] += g;
+          break;
+        case Op::Sub:
+          adj[ins.a] += g;
+          adj[ins.b] -= g;
+          break;
+        case Op::Mul:
+          adj[ins.a] += static_cast<double>(primal[ins.b]) * g;
+          adj[ins.b] += static_cast<double>(primal[ins.a]) * g;
+          break;
+        case Op::Div: {
+          const double b = static_cast<double>(primal[ins.b]);
+          const double inv_b = 1.0 / b;
+          adj[ins.a] += g * inv_b;
+          adj[ins.b] -= g * static_cast<double>(primal[ins.dst]) * inv_b;
+          break;
+        }
+        case Op::Pow: {
+          const double a = static_cast<double>(primal[ins.a]);
+          const double b = static_cast<double>(primal[ins.b]);
+          const double pv = static_cast<double>(primal[ins.dst]);
+          if (a > 0.0) {
+            adj[ins.a] += b * std::pow(a, b - 1.0) * g;
+            adj[ins.b] += pv * std::log(a) * g;
+          } else if (a == 0.0 && b > 1.0) {
+            // d/da a^b at a=0 is 0
+          }
+          break;
+        }
+        case Op::Fmod: {
+          const double pa = static_cast<double>(primal[ins.a]);
+          const double pb = static_cast<double>(primal[ins.b]);
+          if (pb != 0.0 && std::isfinite(pa) && std::isfinite(pb)) {
+            adj[ins.a] += g;
+            adj[ins.b] -= std::trunc(pa / pb) * g;
+          } else if (std::isinf(pb) && std::isfinite(pa)) {
+            adj[ins.a] += g;
+          }
+          break;
+        }
+        case Op::Atan2: {
+          const double a = static_cast<double>(primal[ins.a]);
+          const double b = static_cast<double>(primal[ins.b]);
+          const double den = a * a + b * b;
+          if (den > 0.0) {
+            adj[ins.a] += (b / den) * g;
+            adj[ins.b] -= (a / den) * g;
+          }
+          break;
+        }
+        case Op::Copysign: {
+          const bool same =
+              (std::signbit(primal[ins.a]) == std::signbit(primal[ins.b]));
+          adj[ins.a] += same ? g : -g;
+          break;
+        }
+        case Op::Hypot: {
+          const double h = static_cast<double>(primal[ins.dst]);
+          if (h > 0.0) {
+            adj[ins.a] += (static_cast<double>(primal[ins.a]) / h) * g;
+            adj[ins.b] += (static_cast<double>(primal[ins.b]) / h) * g;
+          }
+          break;
+        }
+        case Op::Min: {
+          const float a = primal[ins.a], b = primal[ins.b];
+          if (!std::isnan(a) && !std::isnan(b)) {
+            if (a <= b) adj[ins.a] += g;
+            else adj[ins.b] += g;
+          }
+          break;
+        }
+        case Op::Max: {
+          const float a = primal[ins.a], b = primal[ins.b];
+          if (!std::isnan(a) && !std::isnan(b)) {
+            if (a >= b) adj[ins.a] += g;
+            else adj[ins.b] += g;
+          }
+          break;
+        }
+        case Op::Where:
+          if (primal[ins.a] != 0.0f) adj[ins.b] += g;
+          else adj[ins.c] += g;
+          break;
+        case Op::Clip: {
+          const float xv = primal[ins.a], lo = primal[ins.b], hi = primal[ins.c];
+          if (!std::isnan(xv) && !std::isnan(lo) && !std::isnan(hi)) {
+            if (lo >= hi) adj[ins.c] += g;
+            else if (xv < lo) adj[ins.b] += g;
+            else if (xv > hi) adj[ins.c] += g;
+            else adj[ins.a] += g;
+          }
+          break;
+        }
+        case Op::TimeMod: {
+          const double per = static_cast<double>(primal[ins.a]);
+          const double onset = static_cast<double>(primal[ins.b]);
+          if (per > 0.0 && std::isfinite(per) && std::isfinite(onset)) {
+            const double q = std::floor((t_ms - onset) / per);
+            adj[ins.a] -= q * g;
+            adj[ins.b] -= g;
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
  private:
   template <int TileW>
   void eval_reg_tile(float *__restrict reg, int start_idx, int end_idx,
@@ -741,28 +1134,33 @@ class ExprProgram {
         case Op::Exp: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
           #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = std::exp(a[l]);
+          for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_exp_f32(a[l]);
           break;
         }
         case Op::Log: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
           #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = std::log(a[l]);
+          for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_log_f32(a[l]);
           break;
         }
         case Op::Log10: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
+          constexpr float kInvLn10 = 0.43429448190325182f;
           #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = std::log10(a[l]);
+          for (int l = 0; l < active_w; ++l) {
+            dst[l] = detail::fast_log_f32(a[l]) * kInvLn10;
+          }
           break;
         }
         case Op::Log1p: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
+          #pragma omp simd
           for (int l = 0; l < active_w; ++l) dst[l] = std::log1p(a[l]);
           break;
         }
         case Op::Expm1: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
+          #pragma omp simd
           for (int l = 0; l < active_w; ++l) dst[l] = std::expm1(a[l]);
           break;
         }
@@ -774,19 +1172,20 @@ class ExprProgram {
         }
         case Op::Cbrt: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
+          #pragma omp simd
           for (int l = 0; l < active_w; ++l) dst[l] = std::cbrt(a[l]);
           break;
         }
         case Op::Sin: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
           #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = std::sin(a[l]);
+          for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_sin_f32(a[l]);
           break;
         }
         case Op::Cos: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
           #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = std::cos(a[l]);
+          for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_cos_f32(a[l]);
           break;
         }
         case Op::Tan: {
@@ -797,31 +1196,37 @@ class ExprProgram {
         }
         case Op::Tanh: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          for (int l = 0; l < active_w; ++l) dst[l] = std::tanh(a[l]);
+          #pragma omp simd
+          for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_tanh_f32(a[l]);
           break;
         }
         case Op::Sinh: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
+          #pragma omp simd
           for (int l = 0; l < active_w; ++l) dst[l] = std::sinh(a[l]);
           break;
         }
         case Op::Cosh: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
+          #pragma omp simd
           for (int l = 0; l < active_w; ++l) dst[l] = std::cosh(a[l]);
           break;
         }
         case Op::Atan: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
+          #pragma omp simd
           for (int l = 0; l < active_w; ++l) dst[l] = std::atan(a[l]);
           break;
         }
         case Op::Asin: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
+          #pragma omp simd
           for (int l = 0; l < active_w; ++l) dst[l] = std::asin(a[l]);
           break;
         }
         case Op::Acos: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
+          #pragma omp simd
           for (int l = 0; l < active_w; ++l) dst[l] = std::acos(a[l]);
           break;
         }
@@ -856,12 +1261,14 @@ class ExprProgram {
         }
         case Op::Erf: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          for (int l = 0; l < active_w; ++l) dst[l] = std::erf(a[l]);
+          #pragma omp simd
+          for (int l = 0; l < active_w; ++l) dst[l] = detail::erf_fast_f32(a[l]);
           break;
         }
         case Op::Erfc: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          for (int l = 0; l < active_w; ++l) dst[l] = std::erfc(a[l]);
+          #pragma omp simd
+          for (int l = 0; l < active_w; ++l) dst[l] = detail::erfc_fast_f32(a[l]);
           break;
         }
         case Op::Isnan: {
@@ -933,6 +1340,7 @@ class ExprProgram {
         case Op::Atan2: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
           const float *__restrict b = reg + static_cast<size_t>(ins.b) * lw_s;
+          #pragma omp simd
           for (int l = 0; l < active_w; ++l) dst[l] = std::atan2(a[l], b[l]);
           break;
         }
@@ -948,6 +1356,7 @@ class ExprProgram {
         case Op::Hypot: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
           const float *__restrict b = reg + static_cast<size_t>(ins.b) * lw_s;
+          #pragma omp simd
           for (int l = 0; l < active_w; ++l) dst[l] = std::hypot(a[l], b[l]);
           break;
         }
@@ -1084,15 +1493,36 @@ class ExprProgram {
         case Op::TimeMod: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
           const float *__restrict b = reg + static_cast<size_t>(ins.b) * lw_s;
-          for (int l = 0; l < active_w; ++l) {
-            const double per = static_cast<double>(a[l]);
-            const double onset = static_cast<double>(b[l]);
+          const float per0 = a[0];
+          const float onset0 = b[0];
+          bool uniform = (active_w > 1);
+          for (int l = 1; l < active_w; ++l) {
+            if (a[l] != per0 || b[l] != onset0) {
+              uniform = false;
+              break;
+            }
+          }
+          if (uniform) {
+            float rem_f = 0.0f;
+            const double per = static_cast<double>(per0);
+            const double onset = static_cast<double>(onset0);
             if (per > 0.0 && std::isfinite(per) && std::isfinite(onset)) {
-              double rem = std::fmod(t_ms - onset, per);
-              if (rem < 0.0) rem += per;
-              dst[l] = static_cast<float>(rem);
-            } else {
-              dst[l] = 0.0f;
+              const double dt_rel = t_ms - onset;
+              rem_f = static_cast<float>(dt_rel - std::floor(dt_rel / per) * per);
+            }
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = rem_f;
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) {
+              const double per = static_cast<double>(a[l]);
+              const double onset = static_cast<double>(b[l]);
+              if (per > 0.0 && std::isfinite(per) && std::isfinite(onset)) {
+                const double dt_rel = t_ms - onset;
+                dst[l] = static_cast<float>(dt_rel - std::floor(dt_rel / per) * per);
+              } else {
+                dst[l] = 0.0f;
+              }
             }
           }
           break;
@@ -1386,6 +1816,8 @@ class ExprProgram {
   std::vector<float> consts_f32_;
   std::string fingerprint_;
   uint64_t structural_hash_ = 0ull;
+  bool uses_time_ = false;
+  bool uses_time_mod_ = false;
 };
 
 /// Alias for @ref ExprProgram.

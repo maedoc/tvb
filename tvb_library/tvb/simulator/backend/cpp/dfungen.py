@@ -1610,6 +1610,43 @@ def _model_precision(model) -> str:
     return _detect_precision(name, svd, inter, helpers)
 
 
+_KERNEL_DEF_FP_SCHEMA_ATTRS = (
+    "state_variable_dfuns",
+    "dfun_intermediates",
+    "dfun_helpers",
+    "dfun_constants",
+    "state_variables",
+    "coupling_terms",
+    "parameter_names",
+    "dfun_mode",
+    "derived_matrix_names",
+    "derived_matrix_ops",
+)
+_KERNEL_DEF_FP_CACHE: dict = {}
+
+
+def _extract_fp_schema_snapshot(model_obj) -> dict:
+    snap = {}
+    for attr in _KERNEL_DEF_FP_SCHEMA_ATTRS:
+        val = _cls_or_inst_attr(model_obj, attr, None)
+        snap[attr] = val
+    return snap
+
+
+def _matches_cached_fp_schema(model_obj, is_cls: bool, cached_entry) -> bool:
+    if is_cls:
+        return True
+    _, cached_schema = cached_entry
+    inst_dict = getattr(model_obj, "__dict__", None)
+    if not isinstance(inst_dict, dict):
+        return False
+    for attr in _KERNEL_DEF_FP_SCHEMA_ATTRS:
+        if attr in inst_dict:
+            if inst_dict[attr] != cached_schema.get(attr):
+                return False
+    return True
+
+
 def kernel_def_fingerprint(model_cls) -> str:
     """SHA-256 fingerprint of a model class's C++ kernel definition/schema.
 
@@ -1620,6 +1657,11 @@ def kernel_def_fingerprint(model_cls) -> str:
     (so they reuse the same compiled C++ kernel).
     """
     is_cls = isinstance(model_cls, type)
+    cache_cls = model_cls if is_cls else type(model_cls)
+    cached_entry = _KERNEL_DEF_FP_CACHE.get(cache_cls)
+    if cached_entry is not None and _matches_cached_fp_schema(model_cls, is_cls, cached_entry):
+        return cached_entry[0]
+
     name = model_cls.__name__ if is_cls else type(model_cls).__name__
 
     def _norm_expr(expr):
@@ -1679,7 +1721,10 @@ def kernel_def_fingerprint(model_cls) -> str:
     }
     canonical = json.dumps(_plain_value(payload), sort_keys=True,
                            separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if cache_cls not in _KERNEL_DEF_FP_CACHE:
+        _KERNEL_DEF_FP_CACHE[cache_cls] = (digest, _extract_fp_schema_snapshot(model_cls))
+    return digest
 
 
 def configured_instance_fingerprint(model) -> str:

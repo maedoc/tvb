@@ -19,8 +19,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 from scipy.integrate import solve_ivp
-from scipy.signal import welch
 
+from tvb.analyzers import spectral
 from tvb.basic.neotraits.api import Final, List as TraitList, NArray, Range
 from tvb.simulator import backend, bifurcation, integrators, models, mosaic, noise
 from paper_reproductions.data_utils import compose_paired_figure
@@ -188,29 +188,17 @@ def simulate_heterodimer_spreading(data: dict, n_stamps: int = 11) -> dict:
     }
 
 
-def _parabolic_peak_freqs(fb: np.ndarray, pb: np.ndarray) -> np.ndarray:
-    """Estimate sub-bin Welch peak frequency per region via 3-point parabolic interpolation."""
-    idx = np.argmax(pb, axis=0)
-    df = float(fb[1] - fb[0]) if len(fb) > 1 else 0.0
-    out = fb[idx].astype(np.float64).copy()
-    interior = (idx > 0) & (idx < len(fb) - 1)
-    for col in np.flatnonzero(interior):
-        k = int(idx[col])
-        y0, y1, y2 = float(pb[k - 1, col]), float(pb[k, col]), float(pb[k + 1, col])
-        denom = y0 - 2.0 * y1 + y2
-        if abs(denom) > 1e-20:
-            shift = np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5)
-            out[col] = fb[k] + shift * df
-    return out
-
-
 def _spectral_metrics(traces: np.ndarray, fs_hz: float, lobe_idx: np.ndarray) -> tuple:
-    """Compute alpha-band (8–12 Hz) parabolic-interpolated peak freq & absolute power per lobe."""
-    freqs, psd = welch(traces, fs=fs_hz, nperseg=min(4096, traces.shape[0]), axis=0)
-    band = (freqs >= 8.0) & (freqs <= 12.0)
-    fb, pb = freqs[band], psd[band]
-    node_pf = _parabolic_peak_freqs(fb, pb)
-    node_pow = np.trapezoid(pb, fb, axis=0)
+    """Compute alpha-band (8–12 Hz) parabolic peak freq & absolute power via ``tvb.analyzers.spectral``."""
+    freqs, psd = spectral.compute_welch_psd(traces, fs=fs_hz, nperseg=min(4096, traces.shape[0]), axis=0)
+    node_pf = np.asarray(
+        spectral.compute_peak_frequency(freqs, psd, band=(8.0, 12.0), interpolate="parabolic", axis=0),
+        dtype=np.float64,
+    )
+    node_pow = np.asarray(
+        spectral.compute_bandpower(freqs, psd, {"alpha": (8.0, 12.0)}, axis=0)["alpha"],
+        dtype=np.float64,
+    )
     lobe_pf = np.array([node_pf[lobe_idx == k].mean() for k in range(6)])
     lobe_pow = np.array([node_pow[lobe_idx == k].mean() for k in range(6)])
     return lobe_pf, lobe_pow, float(node_pf.mean()), float(node_pow.mean())
@@ -220,49 +208,48 @@ def _run_stage_trials(
     spread: dict,
     data: dict,
     w0: np.ndarray,
-    omega_base: np.ndarray,
     ti: int,
     n_trials: int,
     rng: np.random.Generator,
 ) -> tuple:
-    """Run ``n_trials`` × 11 s (1 s burn-in, 10 s analysis) for one progression timestamp."""
+    """Run ``n_trials`` × 11 s (1 s burn-in, 10 s analysis) using exact author parameters."""
     n = data["n_regions"]
     dt, nstep, burn = 1.0, 11000, 1000  # 10 s post-burn at 1 kHz
     a_vec = np.clip(spread["a"][ti], 0.05, 1.95)
     b_vec = np.clip(spread["b"][ti], 0.05, 1.50)
-    # Explicit phenomenological inhibitory-damage frequency slowing proxy:
-    # omega_eff = omega_base * (0.86 + 0.14 * b_k), documented in notebook Key Equations.
-    omega_eff = omega_base * (0.86 + 0.14 * b_vec)
-    qv = spread["qv"][ti]
-    w_eff = w0 * np.exp(-0.25 * 0.5 * (qv[:, None] + qv[None, :]))
-    model = AlexandersenHopfExpr(
-        a=a_vec,
-        b=b_vec,
-        omega=omega_eff,
-        decay=np.full(n, 0.002),
-        h_gain=np.full(n, 0.004),
-        time_scale=np.full(n, 0.006),
-    )
+    decay_val = -1.0e-5  # -0.01 s^-1 (exact author alzheimer_simulation.py)
+    h_val = 5.0e-3       #  5.0  s^-1
+    ts_val = 1.0e-3      #  1.0  s^-1
     lpf_list, lpw_list, mpf_list, mpw_list = [], [], [], []
     last_tr, dev_used, bk_name = None, "", ""
     for tr_i in range(n_trials):
+        # Match author alzheimer_simulation.py: draw natural frequencies per trial N(10, 1) Hz
+        omega_trial = rng.normal(10.0, 1.0, size=n) * 2.0 * np.pi * 1e-3
+        model = AlexandersenHopfExpr(
+            a=a_vec,
+            b=b_vec,
+            omega=omega_trial,
+            decay=np.full(n, decay_val),
+            h_gain=np.full(n, h_val),
+            time_scale=np.full(n, ts_val),
+        )
         sch = integrators.HeunStochastic(
             dt=dt, noise=noise.Additive(nsig=np.array([1e-5, 1e-5]), noise_seed=100 + ti * 13 + tr_i)
         )
         sub = mosaic.Subnetwork(name="ctx", model=model, nnodes=n, scheme=sch)
         sub.projections = [
             mosaic.intra(
-                sub, 0, 0, weights=w_eff, lengths=data["lengths"], cv=8.0,  # 8.0 mm/ms = 8 m/s
+                sub, 0, 0, weights=w0, lengths=data["lengths"], cv=1.3,  # 1.3 mm/ms = 130 cm/s
                 coupling=mosaic.Linear(a=1.0),
             )
         ]
         net = mosaic.NetworkSet(subnets=[sub])
         theta = rng.uniform(0.0, 2.0 * np.pi, size=n)
-        rad = 0.5 * a_vec
+        rad = rng.uniform(0.0, 1.0, size=n)
         ic = np.stack([rad * np.cos(theta), rad * np.sin(theta)], axis=0)[None, :, :, None]
         res = backend.sweep(
             net, nstep=nstep, device="auto", monitor="tavg", monitor_period=1,
-            initial_states=[ic.astype(np.float32)], **{"ctx.decay": np.array([0.002])},
+            initial_states=[ic.astype(np.float32)], **{"ctx.decay": np.array([decay_val])},
         )
         tr = np.asarray(res.tavg["ctx"][0, burn:, 0, :, 0], dtype=np.float64)
         lpf, lpw, mpf, mpw = _spectral_metrics(tr, fs_hz=1000.0 / dt, lobe_idx=data["lobe_idx"])
@@ -286,10 +273,8 @@ def _run_stage_trials(
 
 def simulate_neural_progression(data: dict, spread: dict, n_trials: int = 4) -> dict:
     """Run ``AlexandersenHopfExpr`` (C++ ``ExprVm``) over ``n_trials`` × 10 s post-burn per stage."""
-    n = data["n_regions"]
-    w0 = data["weights"] / (data["weights"].max() + 1e-12)
+    w0 = data["weights"]  # raw Budapest coupling matrix matching alzheimer_simulation.py
     rng = np.random.default_rng(2023)
-    omega_base = rng.normal(10.0, 0.8, size=n) * 2.0 * np.pi * 1e-3
     t_spread = spread["t_spread"]
     n_t = len(t_spread)
 
@@ -302,7 +287,7 @@ def simulate_neural_progression(data: dict, spread: dict, n_trials: int = 4) -> 
 
     for ti in range(n_t):
         lpf, lpw, mpf, spf, mpw, spw, eeg_p, bk_name, dev_used = _run_stage_trials(
-            spread, data, w0, omega_base, ti, n_trials, rng
+            spread, data, w0, ti, n_trials, rng
         )
         lobe_pf[ti], lobe_pow[ti] = lpf, lpw
         mean_pf[ti], std_pf[ti] = mpf, spf
@@ -380,9 +365,10 @@ def _plot_freq_panel(ax, prog: dict) -> None:
         t, prog["mean_pf"], yerr=prog["std_pf"], fmt="-o", color="black",
         ms=5.0, lw=2.3, capsize=2.5, label=f"Average (n={prog.get('n_trials', 4)} trials)",
     )
+    ax.set_ylim(8.0, 11.0)
     ax.set_xlabel("Disease progression time $t_{\\mathrm{spread}}$")
     ax.set_ylabel("Peak frequency (8–12 Hz)")
-    ax.set_title("C. Oscillatory Slowing (Parabolic Peak, 8–12 Hz)", fontsize=9.8, fontweight="bold")
+    ax.set_title("C. Emergent Oscillatory Slowing (8–12 Hz, cv=1.3 m/s)", fontsize=9.6, fontweight="bold")
     ax.legend(fontsize=6.8, ncol=2, loc="lower left", frameon=True)
     ax.grid(alpha=0.25)
 
@@ -396,10 +382,12 @@ def _plot_power_panel(ax, prog: dict) -> None:
         t, prog["mean_pow"], yerr=prog["std_pow"], fmt="-o", color="black",
         ms=5.0, lw=2.3, capsize=2.5, label=f"Average (n={prog.get('n_trials', 4)} trials)",
     )
+    y_top = float(np.max(prog["lobe_pow"])) * 1.38 + 1e-6
+    ax.set_ylim(0.0, y_top)
     ax.set_xlabel("Disease progression time $t_{\\mathrm{spread}}$")
     ax.set_ylabel("Absolute power (8–12 Hz, a.u.)")
-    ax.set_title("D. Transient Hyperactivity → Late Hypoactivity (8–12 Hz)", fontsize=9.8, fontweight="bold")
-    ax.legend(fontsize=6.8, ncol=2, loc="upper right", frameon=True)
+    ax.set_title("D. Transient Hyperactivity → Late Hypoactivity (8–12 Hz)", fontsize=9.6, fontweight="bold")
+    ax.legend(fontsize=6.8, ncol=2, loc="upper right", bbox_to_anchor=(0.99, 0.99), frameon=True)
     ax.grid(alpha=0.25)
 
 
@@ -436,7 +424,7 @@ def plot_paired_comparison(repro_path: str = OUT_FIG_PATH, repro_fig=None):
             "(Alexandersen et al., 2023, J R Soc Interface, CC-BY 4.0)"
         ),
         repro_title=(
-            "This TVB Reproduction (Budapest 83-Node mm Lengths + cv=8 m/s + ExprVm Hopf, 4×10 s)"
+            "This TVB Reproduction (Budapest 83-Node, cv=1.3 m/s, raw W, ExprVm Hopf, 4×10 s)"
         ),
         layout="vertical",
         figsize=(13.2, 11.4),

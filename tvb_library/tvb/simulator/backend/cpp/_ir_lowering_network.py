@@ -1077,26 +1077,21 @@ def _dense_to_csr(weights: np.ndarray, idelays: np.ndarray) -> Tuple[np.ndarray,
             f"Expected matching 2D weights and idelays matrices, got {w.shape} and {d.shape}."
         )
     n_tgt = int(w.shape[0])
-    indptr = np.zeros(n_tgt + 1, dtype=np.int32)
-    idx_chunks = []
-    w_chunks = []
-    d_chunks = []
-    for row in range(n_tgt):
-        cols = np.flatnonzero(w[row])
-        if cols.size:
-            idx_chunks.append(cols.astype(np.int32, copy=False))
-            w_chunks.append(w[row, cols].astype(np.float32, copy=False))
-            d_chunks.append(d[row, cols].astype(np.int32, copy=False))
-        indptr[row + 1] = indptr[row] + int(cols.size)
-
-    if idx_chunks:
-        indices = np.ascontiguousarray(np.concatenate(idx_chunks), dtype=np.int32)
-        w_data = np.ascontiguousarray(np.concatenate(w_chunks), dtype=np.float32)
-        d_data = np.ascontiguousarray(np.concatenate(d_chunks), dtype=np.int32)
-    else:
-        indices = np.zeros(0, dtype=np.int32)
-        w_data = np.zeros(0, dtype=np.float32)
-        d_data = np.zeros(0, dtype=np.int32)
+    rows, cols = np.nonzero(w)
+    if rows.size == 0:
+        return (
+            np.zeros(0, dtype=np.float32),
+            np.zeros(0, dtype=np.int32),
+            np.zeros(n_tgt + 1, dtype=np.int32),
+            np.zeros(0, dtype=np.int32),
+        )
+    counts = np.bincount(rows, minlength=n_tgt)
+    indptr = np.empty(n_tgt + 1, dtype=np.int32)
+    indptr[0] = 0
+    np.cumsum(counts, out=indptr[1:])
+    indices = np.ascontiguousarray(cols, dtype=np.int32)
+    w_data = np.ascontiguousarray(w[rows, cols], dtype=np.float32)
+    d_data = np.ascontiguousarray(d[rows, cols], dtype=np.int32)
     return w_data, indices, indptr, d_data
 
 
@@ -1344,7 +1339,7 @@ def lower_classic_simulator(
     hist_err = _check_classic_history_hooks(sim)
     if hist_err is not None:
         raise ValueError(hist_err)
-    model_info = _lookup_model_info(model)
+    model_info = _lookup_model_info(model, allow_custom=True)
     n_rois = int(sim.connectivity.number_of_regions)
     region_mapping = np.ascontiguousarray(sim.surface.region_mapping, dtype=np.int32).ravel() if is_surface else None
     if is_surface:
@@ -2268,7 +2263,7 @@ def _check_model_hooks_and_lookup(model, _ir, reasons: List[str]):
             reasons.append(f"Model {cls_name} has instance-level override of {', '.join(inst_ov)}")
             return None
         try:
-            return _lookup_model_info(model)
+            return _lookup_model_info(model, allow_custom=True)
         except (KeyError, ValueError, RuntimeError) as exc:
             reasons.append(str(exc))
             return None
@@ -2376,7 +2371,14 @@ def _check_model_cvar_values(model, cls_name: str, model_n_svar: int, hist, reas
         return None
     model_cvars = [int(c) for c in cvar_arr]
     bad_c = [c for c in model_cvars if c < 0 or c >= model_n_svar]
-    if len(set(model_cvars)) != len(model_cvars):
+    svd = getattr(model, "state_variable_dfuns", None)
+    info = ir.find_model_by_name(cls_name)
+    is_custom_expr = (
+        isinstance(svd, dict)
+        and bool(svd)
+        and (info is None or info.id >= ir.FIRST_DYNAMIC_CUSTOM_MODEL_ID)
+    )
+    if len(set(model_cvars)) != len(model_cvars) and not is_custom_expr:
         reasons.append(f"Model {cls_name}.cvar contains duplicate indices {model_cvars}")
     if cls_name != "Hopfield" and len(model_cvars) < len(getattr(model, "coupling_terms", ())):
         reasons.append(f"Model {cls_name}.cvar length ({len(model_cvars)}) is less than coupling_terms ({len(getattr(model, 'coupling_terms', ()))})")
@@ -3724,11 +3726,27 @@ def _lower_mosaic_stim_spatial(st, pat, sn, n_nodes: int) -> np.ndarray:
     return spatial
 
 
-def _lower_mosaic_single_stim(st, sn, model_info, n_nodes: int, dt0: float, nstep: Optional[int]) -> ir.StimSpec:
-    pat = getattr(st, "stimulus", None)
-    if pat is None or getattr(pat, "temporal", None) is None:
-        raise NotImplementedError(f"Unsupported mosaic stimulus {st!r} for subnetwork {sn.name!r}.")
-    spatial = _lower_mosaic_stim_spatial(st, pat, sn, n_nodes)
+def _resolve_mosaic_stim_target(st, sn, model_info):
+    raw_kind = str(getattr(st, "target_kind", "coupling_slot") or "coupling_slot").strip().lower()
+    if raw_kind in ("state_derivative", "svar", "derivative", "dfun"):
+        raw_svar = getattr(st, "target_svar", None)
+        if raw_svar is None:
+            raw_svar = getattr(st, "target_cvar", None)
+        target_slots = np.atleast_1d(np.asarray(raw_svar))
+        if target_slots.ndim != 1 or target_slots.size == 0:
+            raise ValueError(f"Stimulus for subnetwork {sn.name!r} must have a non-empty 1D target_svar array; got shape {target_slots.shape}.")
+        if target_slots.dtype.kind not in "iu":
+            raise ValueError(f"Stimulus for subnetwork {sn.name!r} has non-integer target_svar {target_slots.tolist()}.")
+        target_indices = [int(i) for i in target_slots]
+        n_svar = int(getattr(model_info, "n_svar", sn.model.nvar))
+        if any(i < 0 or i >= n_svar for i in target_indices):
+            raise ValueError(f"Stimulus for subnetwork {sn.name!r} has target_svar slots {target_indices} outside [0, {n_svar - 1}].")
+        return ir.StimTarget.StateDerivative, target_indices
+    if raw_kind not in ("coupling_slot", "coupling", "cvar"):
+        raise ValueError(
+            f"Unsupported stimulus target_kind {raw_kind!r} for subnetwork {sn.name!r}; "
+            "expected 'coupling_slot' or 'state_derivative'."
+        )
     target_slots = np.asarray(st.target_cvar)
     if target_slots.ndim != 1 or target_slots.size == 0:
         raise ValueError(f"Stimulus for subnetwork {sn.name!r} must have a non-empty 1D target_cvar array; got shape {target_slots.shape}.")
@@ -3737,10 +3755,19 @@ def _lower_mosaic_single_stim(st, sn, model_info, n_nodes: int, dt0: float, nste
     target_indices = [int(i) for i in target_slots]
     if any(i < 0 or i >= int(model_info.n_cvar) for i in target_indices):
         raise ValueError(f"Stimulus for subnetwork {sn.name!r} has target slots {target_indices} outside [0, {int(model_info.n_cvar) - 1}].")
+    return ir.StimTarget.CouplingSlot, target_indices
+
+
+def _lower_mosaic_single_stim(st, sn, model_info, n_nodes: int, dt0: float, nstep: Optional[int]) -> ir.StimSpec:
+    pat = getattr(st, "stimulus", None)
+    if pat is None or getattr(pat, "temporal", None) is None:
+        raise NotImplementedError(f"Unsupported mosaic stimulus {st!r} for subnetwork {sn.name!r}.")
+    spatial = _lower_mosaic_stim_spatial(st, pat, sn, n_nodes)
+    stim_target, target_indices = _resolve_mosaic_stim_target(st, sn, model_info)
     temporal_eq_obj = getattr(pat, "temporal", None)
     if _is_stock_analytic_temporal_equation(temporal_eq_obj):
         return ir.StimSpec(
-            target=ir.StimTarget.CouplingSlot, target_indices=target_indices,
+            target=stim_target, target_indices=target_indices,
             spatial_weights=spatial, discrete_temporal=np.zeros(0, dtype=np.float32),
             continuous_time=False, use_analytic_temporal=True,
             temporal_eq=_lower_equation(temporal_eq_obj), stim_dt=dt0, stim_t0=0.0,
@@ -3753,7 +3780,7 @@ def _lower_mosaic_single_stim(st, sn, model_info, n_nodes: int, dt0: float, nste
         raise ValueError("nstep must be provided to lower mosaic stimuli without preconfigured time.")
     t_grid = np.arange(0, total_steps + 1, dtype=np.float64) * dt0
     temporal = np.ascontiguousarray(pat.temporal.evaluate(t_grid), dtype=np.float32).ravel()
-    return ir.StimSpec(ir.StimTarget.CouplingSlot, target_indices, spatial, temporal, False)
+    return ir.StimSpec(stim_target, target_indices, spatial, temporal, False)
 
 
 def _lower_accum_mode(accum_mode: Optional[str]):
@@ -3886,13 +3913,58 @@ def _needs_cvar_resolve(raw_cvar) -> bool:
     return isinstance(raw_cvar, (list, tuple, np.ndarray)) and any(isinstance(v, (str, np.str_)) for v in np.atleast_1d(raw_cvar))
 
 
-def _lower_mosaic_projection(entry, subnet_index, subnets_in, src_models, tgt_models) -> ir.ProjectionSpec:
-    from tvb.simulator.mosaic.cvar_utils import resolve_source_cvar, resolve_target_cvar
-    p, src_name, tgt_name, is_inter = entry["proj"], entry["src_name"], entry["tgt_name"], entry["is_inter"]
+def _mosaic_proj_csr_sig(p) -> Optional[tuple]:
+    w = getattr(p, "weights", None)
+    if w is None:
+        return None
+    l_obj = getattr(p, "lengths", None)
+    d_obj = getattr(p, "idelays", None)
+    w_data = getattr(w, "data", None)
+    if w_data is None or w_data.flags.writeable:
+        return None
+    if l_obj is not None and hasattr(l_obj, "data") and l_obj.data.flags.writeable:
+        return None
+    if d_obj is not None and hasattr(d_obj, "data") and d_obj.data.flags.writeable:
+        return None
+    return (
+        id(w), tuple(w.shape), str(w.dtype),
+        id(l_obj) if l_obj is not None else 0,
+        id(d_obj) if d_obj is not None else 0,
+        int(getattr(p, "_version", 0)),
+    )
+
+
+def _get_packed_mosaic_proj_csr(p):
+    sig = _mosaic_proj_csr_sig(p)
+    if sig is not None:
+        cached = getattr(p, "_cached_ir_csr", None)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
     weights_csr = p.weights.tocsr().copy().astype(np.float32)
     nz_mask = weights_csr.data.astype(bool)
     weights_csr.eliminate_zeros()
     idelays = _mosaic_proj_idelays(p, weights_csr, nz_mask)
+    lengths_vec = _mosaic_proj_lengths(p, weights_csr, nz_mask)
+    packed = (
+        np.ascontiguousarray(weights_csr.data, dtype=np.float32),
+        np.ascontiguousarray(weights_csr.indices, dtype=np.int32),
+        np.ascontiguousarray(weights_csr.indptr, dtype=np.int32),
+        idelays,
+        lengths_vec,
+        tuple(weights_csr.shape),
+    )
+    if sig is not None:
+        try:
+            object.__setattr__(p, "_cached_ir_csr", (sig, packed))
+        except Exception:
+            pass
+    return packed
+
+
+def _lower_mosaic_projection(entry, subnet_index, subnets_in, src_models, tgt_models) -> ir.ProjectionSpec:
+    from tvb.simulator.mosaic.cvar_utils import resolve_source_cvar, resolve_target_cvar
+    p, src_name, tgt_name, is_inter = entry["proj"], entry["src_name"], entry["tgt_name"], entry["is_inter"]
+    w_data, indices, indptr, idelays, lengths_vec, w_shape = _get_packed_mosaic_proj_csr(p)
 
     raw_src_cvar = resolve_source_cvar(src_models[src_name], p.source_cvar) if _needs_cvar_resolve(p.source_cvar) else p.source_cvar
     raw_tgt_cvar = resolve_target_cvar(tgt_models[tgt_name], p.target_cvar) if _needs_cvar_resolve(p.target_cvar) else p.target_cvar
@@ -3903,11 +3975,10 @@ def _lower_mosaic_projection(entry, subnet_index, subnets_in, src_models, tgt_mo
     pspec = ir.ProjectionSpec()
     pspec.name = str(entry["canonical"])
     pspec.src_subnet, pspec.tgt_subnet = subnet_index[src_name], subnet_index[tgt_name]
-    pspec.weights = np.ascontiguousarray(weights_csr.data, dtype=np.float32)
-    pspec.indices = np.ascontiguousarray(weights_csr.indices, dtype=np.int32)
-    pspec.indptr = np.ascontiguousarray(weights_csr.indptr, dtype=np.int32)
+    pspec.weights = w_data
+    pspec.indices = indices
+    pspec.indptr = indptr
     pspec.idelays = idelays
-    lengths_vec = _mosaic_proj_lengths(p, weights_csr, nz_mask)
     if lengths_vec is not None:
         pspec.lengths = lengths_vec
     p_cv = getattr(p, "cv", None)
@@ -3926,7 +3997,7 @@ def _lower_mosaic_projection(entry, subnet_index, subnets_in, src_models, tgt_mo
             nms = int(getattr(src_models[src_name], "number_of_modes", 1))
             nmt = int(getattr(tgt_models[tgt_name], "number_of_modes", 1))
             pspec.mode_map = np.ones(nms * nmt, dtype=np.float32)
-    _set_mosaic_proj_spaces(pspec, is_inter, subnets_in[pspec.src_subnet], subnets_in[pspec.tgt_subnet], weights_csr.shape)
+    _set_mosaic_proj_spaces(pspec, is_inter, subnets_in[pspec.src_subnet], subnets_in[pspec.tgt_subnet], w_shape)
     return pspec
 
 
@@ -4011,6 +4082,7 @@ def lower_mosaic_network(
     rng_mode: str = "numpy",
     subnet_monitors: Optional[Mapping[str, Sequence]] = None,
     split_per_subnet: bool = False,
+    proj_registry: Optional[Sequence] = None,
 ) -> Tuple[ir.NetworkSpec, List[ir.MonitorSpec]]:
     """Lower a mosaic :class:`tvb.simulator.mosaic.network.NetworkSet` to Layer 1 IR specs.
 
@@ -4028,9 +4100,10 @@ def lower_mosaic_network(
 
     subnet_specs = [_lower_mosaic_subnet(sn, dt0, nstep, rng_mode) for sn in subnets_in]
     models_by_name = {sn.name: sn.model for sn in subnets_in}
+    reg = _build_projection_registry(network_set) if proj_registry is None else proj_registry
     proj_specs = [
         _lower_mosaic_projection(entry, subnet_index, subnets_in, models_by_name, models_by_name)
-        for entry in _build_projection_registry(network_set)
+        for entry in reg
     ]
 
     net_spec = ir.NetworkSpec()

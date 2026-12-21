@@ -437,7 +437,7 @@ def make_jax_model_dfun(
     else:
         from tvb.simulator.backend.cpp.ir_adapters import _lookup_model_info
 
-        info = _lookup_model_info(model_name, allow_custom=False)
+        info = _lookup_model_info(model_name, allow_custom=True)
         eff_name = str(info.name)
         eff_rs_nu = (
             int(getattr(model_name, "nu", 1500)) if rs_nu is None else int(rs_nu)

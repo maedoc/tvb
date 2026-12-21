@@ -1029,7 +1029,6 @@ def test_duck_typed_neural_ode_nlc_without_local_connectivity():
         stvar = np.array([0], dtype=int)
         coupling_terms = ("c_0",)
         number_of_modes = 1
-        nvar = 2
         _nvar = 2
         _nintvar = 2
         state_variable_dfuns = {}

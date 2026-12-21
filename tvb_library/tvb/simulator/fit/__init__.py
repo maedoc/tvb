@@ -63,6 +63,8 @@ from .targets import (
     FCMSETarget,
     FCPearsonTarget,
     FeatureTarget,
+    GMFATarget,
+    PSDPearsonTarget,
     TrajectoryTarget,
     fcd_quantile_length,
 )
@@ -79,6 +81,8 @@ __all__ = [
     "FCMSETarget",
     "FCPearsonTarget",
     "FeatureTarget",
+    "GMFATarget",
+    "PSDPearsonTarget",
     "FitEvalResult",
     "FitParameter",
     "FitParamsCatalog",

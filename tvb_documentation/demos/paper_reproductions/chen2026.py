@@ -29,11 +29,13 @@ Reference:
 from __future__ import annotations
 
 from typing import Dict, List, Sequence, Tuple
+import warnings
 
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy import linalg, optimize, stats
 
+from tvb.analyzers import fcd as fcd_analyzer
 from tvb.basic.neotraits.api import Final, List as TraitList, NArray, Range
 from tvb.simulator import backend, integrators, models, monitors
 from tvb.simulator.fit import AdamWOptimizer, FitParameter, FitProblem, TrajectoryTarget
@@ -189,7 +191,8 @@ def node_strength(mat: np.ndarray, mask_ref: np.ndarray | None = None) -> Tuple[
     if mask_ref is not None:
         work = np.where(np.isnan(mask_ref), np.nan, work)
     np.fill_diagonal(work, np.nan)
-    with np.errstate(invalid="ignore"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
         ns_eff = np.nanmean(work, axis=-2)
         ns_aff = np.nanmean(work, axis=-1)
     return ns_eff, ns_aff
@@ -354,6 +357,7 @@ def simulate_ec_tvb(
         grid=False,
         initial_states=[_make_ic(s_star, t_ms=0.0)],
         n_workers=8,
+        device="cpu",
     )
     traces = sw.tavg["ctx"][:, :, 0, :, 0].astype(np.float64)  # (N_stim, T, N_rec)
     ts_ms = np.arange(traces.shape[1]) * dt - 250.0
@@ -393,10 +397,8 @@ def simulate_fc_tvb(
     keep = t_ms >= burn_ms
     s_ts = y[keep, 0, :, 0].astype(np.float64)
     bold_ts = bold_3t_from_vq(y[keep, 1, :, 0].astype(np.float64), y[keep, 2, :, 0].astype(np.float64))
-    fc_n = np.corrcoef(s_ts.T)
-    fc_b = np.corrcoef(bold_ts.T)
-    np.fill_diagonal(fc_n, np.nan)
-    np.fill_diagonal(fc_b, np.nan)
+    fc_n = fcd_analyzer.compute_fc(s_ts, method="pearson", diag=np.nan)
+    fc_b = fcd_analyzer.compute_fc(bold_ts, method="pearson", diag=np.nan)
     return {
         "t_s": t_ms[keep] / 1000.0,
         "s_ts": s_ts,
@@ -619,12 +621,19 @@ def _fmt_p(p: float) -> str:
     return "p<1e-3" if p < 1e-3 else f"p={p:.3f}"
 
 
-def _add_lr_ap_cues(ax: plt.Axes) -> None:
-    """Add compact L/R and A/P orientation cues to axial cortical scatter plots."""
-    ax.text(0.02, 0.50, "L", transform=ax.transAxes, fontsize=7, color="#555", ha="left", va="center", fontweight="bold")
-    ax.text(0.98, 0.50, "R", transform=ax.transAxes, fontsize=7, color="#555", ha="right", va="center", fontweight="bold")
-    ax.text(0.50, 0.99, "A", transform=ax.transAxes, fontsize=7, color="#555", ha="center", va="top", fontweight="bold")
-    ax.text(0.50, 0.01, "P", transform=ax.transAxes, fontsize=7, color="#555", ha="center", va="bottom", fontweight="bold")
+def _add_lr_ap_cues(ax: plt.Axes, centres: np.ndarray | None = None) -> None:
+    """Pad axial scatter limits and place L/R/A/P orientation cues outside outer dots."""
+    if centres is not None:
+        x_lo, x_hi = float(centres[:, 0].min()), float(centres[:, 0].max())
+        y_lo, y_hi = float(centres[:, 1].min()), float(centres[:, 1].max())
+        px = 0.16 * max(x_hi - x_lo, 1.0)
+        py = 0.16 * max(y_hi - y_lo, 1.0)
+        ax.set_xlim(x_lo - px, x_hi + px)
+        ax.set_ylim(y_lo - py, y_hi + py)
+    ax.text(0.01, 0.50, "L", transform=ax.transAxes, fontsize=7.5, color="#444", ha="left", va="center", fontweight="bold")
+    ax.text(0.99, 0.50, "R", transform=ax.transAxes, fontsize=7.5, color="#444", ha="right", va="center", fontweight="bold")
+    ax.text(0.50, 0.99, "A", transform=ax.transAxes, fontsize=7.5, color="#444", ha="center", va="top", fontweight="bold")
+    ax.text(0.50, 0.01, "P", transform=ax.transAxes, fontsize=7.5, color="#444", ha="center", va="bottom", fontweight="bold")
 
 
 def _add_reg_scatter(ax: plt.Axes, x: np.ndarray, y: np.ndarray, color: str, label: str = "", alpha: float = 0.45, ms: float = 8) -> Tuple[float, float]:
@@ -688,7 +697,7 @@ def plot_fig2_empirical_hierarchy(data: Dict[str, object]) -> plt.Figure:
         mu, sd = float(np.nanmean(vals)), float(np.nanstd(vals))
         sc_p = ax.scatter(centres[:, 0], centres[:, 1], c=vals, cmap="cool", vmin=mu - 2 * sd, vmax=mu + 2 * sd, s=55, edgecolors="#222", lw=0.3)
         ax.set_aspect("equal"); ax.axis("off"); ax.set_title(title, fontweight="bold")
-        _add_lr_ap_cues(ax)
+        _add_lr_ap_cues(ax, centres)
         fig.colorbar(sc_p, ax=ax, shrink=0.72)
 
     # Correlation matrix (Fig. 2C)
@@ -819,7 +828,7 @@ def plot_fig4_two_stage_ensemble(data: Dict[str, object]) -> plt.Figure:
     sc_p = axes[0, 0].scatter(w_tr[:, -1], g_tr[:, -1], c=l_end, cmap="viridis_r", s=38, zorder=5)
     fig.colorbar(sc_p, ax=axes[0, 0], label=r"$\log_{10}(\mathrm{loss}_{EC})$")
     axes[0, 0].set_xlabel(r"mean($w_i$)"); axes[0, 0].set_ylabel("G")
-    axes[0, 0].set_title("A  EC-Stage Trajectories (26 Retained)", fontweight="bold")
+    axes[0, 0].set_title("A  EC-Stage Trajectories (26 Retained)\n(homog. bifurcation curve omitted; see paper)", fontsize=9.2, fontweight="bold")
 
     opt = int(data["opt_idx"])
     axes[0, 1].scatter(data["r_fc_26"], data["r_ec_26"], c="#4c72b0", s=32, alpha=0.85)
@@ -919,8 +928,8 @@ def plot_fig6_parameter_hierarchy(data: Dict[str, object]) -> plt.Figure:
     hier, hids, centres = data["hierarchy"], data["hierarchy_ids"], data["centres"]
     h_picks = [hids.index("T1w/T2w"), hids.index("PV"), hids.index("SST")]
     h_names = ["T1w/T2w", "PV", "SST"]
-    fig = plt.figure(figsize=(14.0, 6.8))
-    gs = fig.add_gridspec(2, 4, width_ratios=[1.0, 1.0, 1.0, 1.25], hspace=0.45, wspace=0.35)
+    fig = plt.figure(figsize=(14.0, 7.6))
+    gs = fig.add_gridspec(2, 4, width_ratios=[1.0, 1.0, 1.0, 1.25], hspace=0.52, wspace=0.35)
 
     ax_v = fig.add_subplot(gs[0, :3])
     colors = ["#4c72b0", "#dd8452", "#55a868"]
@@ -946,7 +955,7 @@ def plot_fig6_parameter_hierarchy(data: Dict[str, object]) -> plt.Figure:
         vals = data[key].mean(axis=0)
         sc_p = ax.scatter(centres[:, 0], centres[:, 1], c=vals, cmap="cool", s=55, edgecolors="#222", lw=0.3)
         ax.set_aspect("equal"); ax.axis("off"); ax.set_title(f"B  {title}", fontweight="bold")
-        _add_lr_ap_cues(ax)
+        _add_lr_ap_cues(ax, centres)
         fig.colorbar(sc_p, ax=ax, shrink=0.72)
 
     # Panel C: released hybrid alpha=0.75 vs two-stage ensemble
@@ -1002,7 +1011,7 @@ def _plot_fig7_panel_f(ax: plt.Axes, theory: Dict[str, object], opt_idx: int) ->
 def plot_fig7_analytical_and_toy(theory: Dict[str, object], toy: Dict[str, np.ndarray]) -> plt.Figure:
     """Fig. 7C-J: Linearized analytical EC/FC validation & 50-node toy mechanism."""
     opt_idx = int(theory.get("opt_idx", 13))
-    fig, axes = plt.subplots(2, 4, figsize=(14.0, 7.1))
+    fig, axes = plt.subplots(2, 4, figsize=(14.0, 7.5))
     vals_c = [theory["r_ec_sim"], theory["r_fcb_sim"], theory["r_fcn_sim"]]
     lbls_c = ["EC", "FC (BOLD)", "FC ($S_i$)"]
     axes[0, 0].bar(range(3), [np.nanmean(v) for v in vals_c], yerr=[np.nanstd(v) for v in vals_c], color="#b3cde3", capsize=4)
@@ -1044,7 +1053,7 @@ def plot_fig7_analytical_and_toy(theory: Dict[str, object], toy: Dict[str, np.nd
         if col == 0:
             ax.legend(frameon=False, fontsize=7.5)
     fig.suptitle("Chen et al. (2026) Fig. 7 — Linearized Theory & 50-Node Toy Mechanism", fontsize=12, fontweight="bold")
-    fig.tight_layout()
+    fig.tight_layout(h_pad=2.2)
     return fig
 
 
@@ -1071,19 +1080,26 @@ def plot_fig8_heterogeneity_perturbation(homo: Dict[str, np.ndarray], pert: Dict
     axes[0, 2].set_title("Supp. S12C — Fit vs Opposing Gradient", fontweight="bold"); axes[0, 2].legend(frameon=False, fontsize=7.5)
 
     steps = np.arange(1, 11)
+    i_vals = np.asarray(pert["seeds"], dtype=np.float64)[:, 2]
+    i_levels = np.unique(np.round(i_vals, 2))
+    palette = {0.5: "#2563eb", 1.5: "#6b7280", 3.0: "#ea580c"}
     for ax, arr, title in (
         (axes[1, 0], pert["r_eff"], "Fig. 8B  r($h$, EC NS eff.)"),
         (axes[1, 1], pert["r_aff"], "Fig. 8B  r($h$, EC NS aff.)"),
         (axes[1, 2], pert["r_fc"], "Fig. 8B  r($h$, FC NS)"),
     ):
-        for row in arr:
-            ax.plot(steps, row, color="#222", alpha=0.25, lw=0.9)
-        ax.plot(steps, np.nanmean(arr, axis=0), color="#d62728", lw=2.2, label="Mean")
+        for row, iv in zip(arr, i_vals):
+            col = palette.get(round(float(iv), 2), "#222")
+            ax.plot(steps, row, color=col, alpha=0.32, lw=0.9)
+        for iv in i_levels:
+            mask = np.isclose(np.round(i_vals, 2), iv)
+            if np.any(mask):
+                col = palette.get(round(float(iv), 2), "#222")
+                ax.plot(steps, np.nanmean(arr[mask], axis=0), color=col, lw=2.2, label=f"I={iv:.1f} mean")
         ax.axhline(0, ls=":", color="#666"); ax.set_ylim(-1.05, 1.05)
         ax.set_xlabel("Perturbation step"); ax.set_ylabel("Pearson r")
-        ax.set_title(title, fontweight="bold"); ax.legend(frameon=False, fontsize=7.5)
-    axes[1, 1].text(0.5, 0.06, "Split reflects baseline (G, w, I) basin", transform=axes[1, 1].transAxes,
-                    ha="center", va="bottom", fontsize=7, color="#555")
+        ax.set_title(title, fontweight="bold")
+        ax.legend(frameon=False, fontsize=7.0, loc="best")
     fig.suptitle("Chen et al. (2026) Fig. 8 & Supp. S12 — Heterogeneity Tunes EC & FC Oppositely", fontsize=11.5, fontweight="bold")
     fig.tight_layout()
     return fig

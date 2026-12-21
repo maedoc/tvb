@@ -287,39 +287,54 @@ void bind_sweep(nanobind::module_ &m_ir) {
     m.attr("TvbGpuAvailableWarning") = gpu_warn_cls;
   }
 
+  auto feature_shape = [](const SweepFeatureOutput &fo) {
+    std::vector<size_t> shape;
+    shape.push_back(static_cast<size_t>(fo.n_sweep));
+    if (fo.has_windows) {
+      shape.push_back(static_cast<size_t>(fo.n_windows));
+    }
+    if (fo.is_stft_tokens) {
+      shape.push_back(static_cast<size_t>(fo.n_tokens));
+      shape.push_back(static_cast<size_t>(fo.d_tok));
+    } else if (fo.is_psd_raw) {
+      shape.push_back(static_cast<size_t>(fo.n_voi));
+      shape.push_back(static_cast<size_t>(fo.n_space));
+      shape.push_back(static_cast<size_t>(fo.n_modes));
+      shape.push_back(static_cast<size_t>(fo.n_freq));
+    } else if (fo.is_multi_component) {
+      shape.push_back(static_cast<size_t>(fo.n_components));
+      shape.push_back(static_cast<size_t>(fo.n_voi));
+      shape.push_back(static_cast<size_t>(fo.n_space));
+      shape.push_back(static_cast<size_t>(fo.n_modes));
+    } else {
+      shape.push_back(static_cast<size_t>(fo.n_voi));
+      shape.push_back(static_cast<size_t>(fo.n_space));
+      shape.push_back(static_cast<size_t>(fo.n_modes));
+    }
+    return shape;
+  };
+
   auto features_vec_to_py_dict =
-      [](const std::vector<SweepFeatureOutput> &fvec) -> nb::dict {
+      [feature_shape](const std::vector<SweepFeatureOutput> &fvec) -> nb::dict {
     nb::dict out;
     for (const SweepFeatureOutput &fo : fvec) {
-      std::vector<size_t> shape;
-      shape.push_back(static_cast<size_t>(fo.n_sweep));
-      if (fo.has_windows) {
-        shape.push_back(static_cast<size_t>(fo.n_windows));
-      }
-      if (fo.is_stft_tokens) {
-        shape.push_back(static_cast<size_t>(fo.n_tokens));
-        shape.push_back(static_cast<size_t>(fo.d_tok));
-      } else if (fo.is_psd_raw) {
-        shape.push_back(static_cast<size_t>(fo.n_voi));
-        shape.push_back(static_cast<size_t>(fo.n_space));
-        shape.push_back(static_cast<size_t>(fo.n_modes));
-        shape.push_back(static_cast<size_t>(fo.n_freq));
-      } else if (fo.is_multi_component) {
-        shape.push_back(static_cast<size_t>(fo.n_components));
-        shape.push_back(static_cast<size_t>(fo.n_voi));
-        shape.push_back(static_cast<size_t>(fo.n_space));
-        shape.push_back(static_cast<size_t>(fo.n_modes));
-      } else {
-        shape.push_back(static_cast<size_t>(fo.n_voi));
-        shape.push_back(static_cast<size_t>(fo.n_space));
-        shape.push_back(static_cast<size_t>(fo.n_modes));
-      }
-      auto arr = make_owned_array<double>(shape);
-      if (!fo.data.empty()) {
-        std::memcpy(arr.data(), fo.data.data(), fo.data.size() * sizeof(double));
-      }
-      out[nb::str(fo.name.c_str())] = arr;
+      auto shape = feature_shape(fo);
+      std::vector<double> copy(fo.data);
+      out[nb::str(fo.name.c_str())] =
+          make_owned_ndarray<double>(std::move(copy), shape);
     }
+    return out;
+  };
+
+  auto take_features_vec_to_py_dict =
+      [feature_shape](std::vector<SweepFeatureOutput> &fvec) -> nb::dict {
+    nb::dict out;
+    for (SweepFeatureOutput &fo : fvec) {
+      auto shape = feature_shape(fo);
+      out[nb::str(fo.name.c_str())] =
+          make_owned_ndarray<double>(std::move(fo.data), shape);
+    }
+    fvec.clear();
     return out;
   };
 
@@ -335,35 +350,83 @@ void bind_sweep(nanobind::module_ &m_ir) {
       .def_ro("warn_gpu_available", &SweepResult::warn_gpu_available)
       .def_ro("gpu_ds64", &SweepResult::gpu_ds64)
       .def_ro("available_gpu_name", &SweepResult::available_gpu_name)
+      .def("take_monitor_outputs",
+           [](SweepResult &r) {
+             nb::list res;
+             for (SweepMonitorOutput &mo : r.monitor_outputs) {
+               auto t_arr = make_owned_ndarray<double>(
+                   std::move(mo.times), {static_cast<size_t>(mo.n_emit)});
+               std::vector<size_t> d_shape =
+                   mo.retained
+                       ? std::vector<size_t>{static_cast<size_t>(mo.n_sweep),
+                                             static_cast<size_t>(mo.n_emit),
+                                             static_cast<size_t>(mo.n_voi),
+                                             static_cast<size_t>(mo.n_space),
+                                             static_cast<size_t>(mo.n_modes)}
+                       : std::vector<size_t>{size_t{0}, size_t{0},
+                                             static_cast<size_t>(mo.n_voi),
+                                             static_cast<size_t>(mo.n_space),
+                                             static_cast<size_t>(mo.n_modes)};
+               auto d_arr =
+                   make_owned_ndarray<float>(std::move(mo.data), d_shape);
+               res.append(nb::make_tuple(std::move(t_arr), std::move(d_arr)));
+             }
+             r.monitor_outputs.clear();
+             return res;
+           })
+      .def("take_features",
+           [take_features_vec_to_py_dict](SweepResult &r) {
+             return take_features_vec_to_py_dict(r.features);
+           })
+      .def("take_feature_freqs",
+           [](SweepResult &r) -> nb::object {
+             const size_t n = r.feature_freqs.size();
+             auto arr =
+                 make_owned_ndarray<double>(std::move(r.feature_freqs), {n});
+             return nb::cast(arr, nb::rv_policy::move);
+           })
+      .def("take_monitor_features",
+           [take_features_vec_to_py_dict](SweepResult &r) {
+             nb::list res;
+             for (auto &mf : r.monitor_features) {
+               res.append(take_features_vec_to_py_dict(mf));
+             }
+             r.monitor_features.clear();
+             return res;
+           })
+      .def("take_monitor_feature_freqs",
+           [](SweepResult &r) {
+             nb::list res;
+             for (auto &ff : r.monitor_feature_freqs) {
+               const size_t n = ff.size();
+               res.append(make_owned_ndarray<double>(std::move(ff), {n}));
+             }
+             r.monitor_feature_freqs.clear();
+             return res;
+           })
       .def_prop_ro(
           "monitor_outputs",
           [](const SweepResult &r) {
             nb::list res;
             for (const SweepMonitorOutput &mo : r.monitor_outputs) {
-              auto t_arr =
-                  make_owned_array<double>({static_cast<size_t>(mo.n_emit)});
-              if (!mo.times.empty()) {
-                std::memcpy(t_arr.data(), mo.times.data(),
-                            mo.times.size() * sizeof(double));
-              }
-              auto d_arr =
+              std::vector<double> t_copy(mo.times);
+              auto t_arr = make_owned_ndarray<double>(
+                  std::move(t_copy), {static_cast<size_t>(mo.n_emit)});
+              std::vector<size_t> d_shape =
                   mo.retained
-                      ? make_owned_array<float>(
-                            {static_cast<size_t>(mo.n_sweep),
-                             static_cast<size_t>(mo.n_emit),
-                             static_cast<size_t>(mo.n_voi),
-                             static_cast<size_t>(mo.n_space),
-                             static_cast<size_t>(mo.n_modes)})
-                      : make_owned_array<float>(
-                            {size_t{0}, size_t{0},
-                             static_cast<size_t>(mo.n_voi),
-                             static_cast<size_t>(mo.n_space),
-                             static_cast<size_t>(mo.n_modes)});
-              if (!mo.data.empty()) {
-                std::memcpy(d_arr.data(), mo.data.data(),
-                            mo.data.size() * sizeof(float));
-              }
-              res.append(nb::make_tuple(t_arr, d_arr));
+                      ? std::vector<size_t>{static_cast<size_t>(mo.n_sweep),
+                                            static_cast<size_t>(mo.n_emit),
+                                            static_cast<size_t>(mo.n_voi),
+                                            static_cast<size_t>(mo.n_space),
+                                            static_cast<size_t>(mo.n_modes)}
+                      : std::vector<size_t>{size_t{0}, size_t{0},
+                                            static_cast<size_t>(mo.n_voi),
+                                            static_cast<size_t>(mo.n_space),
+                                            static_cast<size_t>(mo.n_modes)};
+              std::vector<float> d_copy(mo.data);
+              auto d_arr =
+                  make_owned_ndarray<float>(std::move(d_copy), d_shape);
+              res.append(nb::make_tuple(std::move(t_arr), std::move(d_arr)));
             }
             return res;
           })
@@ -374,12 +437,10 @@ void bind_sweep(nanobind::module_ &m_ir) {
           })
       .def_prop_ro("feature_freqs",
                    [](const SweepResult &r) -> nb::object {
+                     std::vector<double> copy(r.feature_freqs);
+                     const size_t n = copy.size();
                      auto arr =
-                         make_owned_array<double>({r.feature_freqs.size()});
-                     if (!r.feature_freqs.empty()) {
-                       std::memcpy(arr.data(), r.feature_freqs.data(),
-                                   r.feature_freqs.size() * sizeof(double));
-                     }
+                         make_owned_ndarray<double>(std::move(copy), {n});
                      return nb::cast(arr, nb::rv_policy::move);
                    })
       .def_prop_ro(
@@ -394,11 +455,9 @@ void bind_sweep(nanobind::module_ &m_ir) {
       .def_prop_ro("monitor_feature_freqs", [](const SweepResult &r) {
         nb::list res;
         for (const auto &ff : r.monitor_feature_freqs) {
-          auto arr = make_owned_array<double>({ff.size()});
-          if (!ff.empty()) {
-            std::memcpy(arr.data(), ff.data(), ff.size() * sizeof(double));
-          }
-          res.append(arr);
+          std::vector<double> copy(ff);
+          const size_t n = copy.size();
+          res.append(make_owned_ndarray<double>(std::move(copy), {n}));
         }
         return res;
       })

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import functools
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -103,6 +103,7 @@ class _RolloutEvalCtx:
     segment_length: int
     history_loss: List[float]
     history_gnorm: List[float]
+    runners: Dict[int, Any] = field(default_factory=dict)
 
 
 def _extract_options(
@@ -1418,7 +1419,13 @@ def _eval_rollout_horizon(
         want_grad_monitor_params=False,
         want_grad_stim_scales=False,
     )
-    runner = ir.AdjointRunner(ctx.net, ctx.plan, cfg)
+    h_int = int(horizon)
+    runner = ctx.runners.get(h_int)
+    if runner is None:
+        runner = ir.AdjointRunner(ctx.net, ctx.plan, cfg)
+        ctx.runners[h_int] = runner
+    else:
+        runner.reset_with_config(cfg)
     fwd = runner.forward()
     y_sim = np.asarray(fwd.outputs[0][1], dtype=np.float64)
     if not np.all(np.isfinite(y_sim)):

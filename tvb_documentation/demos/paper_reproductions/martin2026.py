@@ -20,7 +20,7 @@
 #
 """Native ``tvb_library`` comparison & main-results reproduction for Martín et al. (2026).
 
-Reproduces Tables 1-4 and Figures 4, 5, 6, 7, 8, 9, and 10 of:
+Reproduces Tables 1-3 (with Table 4 reference timing noted) and Figures 4, 5, 6, 7, 8, 9, and 10 of:
     Martín, I., Zamora-López, G., Fousek, J., Schirner, M., Ritter, P., Jirsa, V.,
     Deco, G., & Patow, G. (2026). TVB C++: A Fast and Flexible Back-End for The
     Virtual Brain. Advanced Science, 13, e06440.
@@ -325,7 +325,9 @@ def run_fig1_parity_and_bold(dataset: Dict[str, object]) -> Dict[str, object]:
     sn_bw.projections = [intra(sn_bw, "S", "S", weights=dataset["sc_68"],
                                lengths=np.zeros((n68, n68)), cv=1e6, coupling=MosaicLinear(a=1.8))]
     msim = MosaicSimulator(nets=NetworkSet(subnets=[sn_bw]).configure(), simulation_length=60000.0, backend="cpp")
+    t0_bw = time.perf_counter()
     msim.run(initial_conditions=[np.full((1, n68, 1), 0.12)])
+    t_bw_cpp = time.perf_counter() - t0_bw
     bw_t = np.asarray(sn_bw.monitors[0].times, dtype=np.float64) / 1000.0
     bw_d = np.asarray(sn_bw.monitors[0].samples, dtype=np.float64)[:, 0, :24, 0]
 
@@ -356,6 +358,7 @@ def run_fig1_parity_and_bold(dataset: Dict[str, object]) -> Dict[str, object]:
         "bold_hrf": bold_hrf,
         "err_bold": err_bold,
         "bw": (bw_t, bw_d),
+        "t_bw_cpp": t_bw_cpp,
         "stoch": stoch,
         "custom_parity": verify_custom_models_parity(),
     }
@@ -370,8 +373,9 @@ def plot_fig1_parity_and_bold(res: Dict[str, object]) -> plt.Figure:
         t, y, _ = res["rww_det"][bk]
         ax = fig.add_subplot(gs[0, col])
         ax.plot(t / 1000.0, y, lw=0.9, alpha=0.8)
-        ax.set_title(f"{'A' if col == 0 else 'B'}. 379-ROI RWW {lbl} (max|diff|={res['err_379']:.2e})",
-                     fontsize=10.0, fontweight="bold")
+        ttl = (f"A. 379-ROI RWW {lbl}" if col == 0
+               else f"B. 379-ROI RWW {lbl} (max|diff|={res['err_379']:.2e})")
+        ax.set_title(ttl, fontsize=10.0, fontweight="bold")
         ax.set_xlabel("Time (s)")
         ax.set_ylabel("S_e")
         ax.grid(alpha=0.25)
@@ -386,7 +390,7 @@ def plot_fig1_parity_and_bold(res: Dict[str, object]) -> plt.Figure:
     ax_hrf.set_title(f"C. 68-ROI BOLD (HRF): max|diff|={res['err_bold']:.2e}",
                      fontsize=10.0, fontweight="bold")
     ax_hrf.set_xlabel("Time (s)")
-    ax_hrf.set_ylabel("BOLD (a.u.)")
+    ax_hrf.set_ylabel("BOLD (a.u., raw un-demeaned HRF output)")
     ax_hrf.legend(fontsize=7.8, loc="upper right")
     ax_hrf.grid(alpha=0.25)
 
@@ -415,7 +419,7 @@ def plot_fig1_parity_and_bold(res: Dict[str, object]) -> plt.Figure:
     ax_hist.hist(yb_p[5:].ravel(), bins=22, density=True, alpha=0.55, color="#1f77b4", label="Python BOLD")
     ax_hist.hist(yb_c[5:].ravel(), bins=22, density=True, alpha=0.50, color="#d62728", label="C++ BOLD")
     ax_hist.set_title("F. Stochastic BOLD Steady-State Distribution", fontsize=10.0, fontweight="bold")
-    ax_hist.set_xlabel("BOLD (a.u.)")
+    ax_hist.set_xlabel("BOLD (a.u., raw un-demeaned HRF output)")
     ax_hist.set_ylabel("Density")
     ax_hist.legend(fontsize=8.5)
     ax_hist.grid(alpha=0.25)
@@ -555,19 +559,23 @@ def plot_fig2_benchmarks_and_scaling(res: Dict[str, object]) -> plt.Figure:
     ax.set_xticks(x)
     ax.set_xticklabels([r["label"] for r in rows], fontsize=8.0)
     ax.set_ylabel("Speedup vs. TVB-Python (×)")
-    ax.set_title("B. Speedup Comparison: TVB C++ vs. Native IR", fontsize=10.5, fontweight="bold")
+    ax.set_title("B. Speedup vs. TVB-Python (Paper vs. Native IR)", fontsize=10.2, fontweight="bold")
     ax.legend(fontsize=8.0)
     ax.grid(axis="y", alpha=0.25)
 
     ax = axes[1, 0]
     sz = np.asarray(res["sizes"], dtype=np.float64)
-    ax.loglog(sz, res["n_py"], "o-", color="#7f8c8d", lw=2.0, label="TVB-Python")
-    ax.loglog(sz, res["n_cpp"], "s-", color="#1f77b4", lw=2.0, label=f"TVB C++ ({res['isa']})")
-    ref_q = res["n_cpp"][0] * (sz / sz[0]) ** 2
-    ax.loglog(sz, ref_q, "k--", lw=1.2, alpha=0.65, label=r"$\mathcal{O}(N^2)$ reference")
+    n_py_arr = np.asarray(res["n_py"], dtype=np.float64)
+    n_cpp_arr = np.asarray(res["n_cpp"], dtype=np.float64)
+    slope_py = float(np.polyfit(np.log10(sz), np.log10(n_py_arr), 1)[0])
+    slope_cpp = float(np.polyfit(np.log10(sz), np.log10(n_cpp_arr), 1)[0])
+    ax.loglog(sz, n_py_arr, "o-", color="#7f8c8d", lw=2.0, label=f"TVB-Python (slope={slope_py:.2f})")
+    ax.loglog(sz, n_cpp_arr, "s-", color="#1f77b4", lw=2.0, label=f"TVB C++ ({res['isa']}, slope={slope_cpp:.2f})")
+    ref_q = n_cpp_arr[0] * (sz / sz[0]) ** 2
+    ax.loglog(sz, ref_q, "k--", lw=1.2, alpha=0.65, label=r"$\mathcal{O}(N^2)$ reference (slope=2.00)")
     ax.set_xlabel("Number of Regions (N)")
     ax.set_ylabel("Wall-Clock Time (s)")
-    ax.set_title("C. Quadratic Network Scaling (Section 6)", fontsize=10.5, fontweight="bold")
+    ax.set_title("C. Node-Count Scaling vs. O(N²) Reference (overhead-limited)", fontsize=9.8, fontweight="bold")
     ax.legend(fontsize=8.0)
     ax.grid(True, which="both", alpha=0.25)
 
@@ -658,8 +666,9 @@ def plot_fig3_zerlaut_adex(res: Dict[str, object]) -> plt.Figure:
         t, y = res["z_whole"][bk]
         ax = axes[0, col]
         ax.plot(t, y, lw=0.9, alpha=0.85)
-        ax.set_title(f"{'A' if col == 0 else 'B'}. Zerlaut-1 379-ROI {lbl} (max|diff|={res['err_z']:.2e})",
-                     fontsize=10.0, fontweight="bold")
+        ttl = (f"A. Zerlaut-1 379-ROI {lbl}" if col == 0
+               else f"B. Zerlaut-1 379-ROI {lbl} (max|diff|={res['err_z']:.2e})")
+        ax.set_title(ttl, fontsize=10.0, fontweight="bold")
         ax.set_xlabel("Time (ms) — 3s tonic demo (paper uses 10s)")
         ax.set_ylabel("E firing rate (kHz; 1 kHz = 1000 Hz)")
         ax.grid(alpha=0.25)
@@ -782,8 +791,8 @@ def plot_fig4_montbrio_fre(res: Dict[str, object]) -> plt.Figure:
 
     fig.text(
         0.5, 0.015,
-        "Note: Both this ExprVm model and neich/tvb-root-cpp (montbrio.h:64) couple firing rate r_e rather than synaptic gating S_ee (Paper Eq. 10).",
-        ha="center", fontsize=8.3, style="italic", color="#4b5563",
+        "Note: Both this ExprVm model and neich/tvb-root-cpp (montbrio.h:64) couple firing rate r_e rather than synaptic gating S_ee (Paper Eq. 10); J_ee=0.5 in A vs 0.8 in B–C (SC68).",
+        ha="center", fontsize=8.1, style="italic", color="#4b5563",
     )
     fig.suptitle("Martín et al. (2026) — Figure 7: Montbrió-Pazó FRE with Electrical Synapses (Eqs. 9-10)",
                  fontsize=12.5, fontweight="bold")
@@ -853,22 +862,24 @@ def run_fig5_fic_and_lsd_5ht2a(dataset: Dict[str, object]) -> Dict[str, object]:
     _, fcd_plac_ref = compute_ph_fcd(b_plac_ref, discard_offset=4)
     _, fcd_lsd_ref = compute_ph_fcd(b_lsd_ref, discard_offset=4)
 
-    # Fig. 10a: Placebo fitting across G in [0.2, 2.5]
+    # Fig. 10a: Placebo fitting across G in [0.2, 2.5] using common random numbers (fixed seed=300)
     g_fit = np.linspace(0.2, 2.5, 13)
     fc_fit, fcd_fit = [], []
-    for i, g in enumerate(g_fit):
+    for g in g_fit:
         jg = balance_fic_analytical(sc, float(g))
-        bg = _sim_receptor_bold(sc, rec, float(g), 0.0, jg, seed=300 + i, sim_ms=84000.0)
+        bg = _sim_receptor_bold(sc, rec, float(g), 0.0, jg, seed=300, sim_ms=96000.0)
         fc_sim = compute_fc(bg)[tril]
         _, fcd_sim = compute_ph_fcd(bg, discard_offset=4)
         fc_fit.append(float(stats.pearsonr(fc_sim, fc_plac_ref).statistic))
         fcd_fit.append(fcd_ks_distance(fcd_sim, fcd_plac_ref))
 
-    # Fig. 10b: LSD 5-HT2A gain sweep s in [0.0, 0.40] at G = G*
+    # Fig. 10b: LSD 5-HT2A gain sweep s in [0.0, 0.40] using common random numbers (fixed seed=400).
+    # Note: b_lsd_ref uses a distinct realization (seed=202) on a short 96 s BOLD window, so the
+    # single-seed FCD KS offset shifts the empirical minimum (s*=0.03) away from target s_true=0.20.
     s_grid = np.linspace(0.0, 0.40, 17)
     ks_vs_plac, ks_vs_lsd = [], []
-    for i, s_val in enumerate(s_grid):
-        bs = _sim_receptor_bold(sc, rec, g_true, float(s_val), j_star, seed=400 + i, sim_ms=84000.0)
+    for s_val in s_grid:
+        bs = _sim_receptor_bold(sc, rec, g_true, float(s_val), j_star, seed=400, sim_ms=96000.0)
         _, fcd_s = compute_ph_fcd(bs, discard_offset=4)
         ks_vs_plac.append(fcd_ks_distance(fcd_s, fcd_plac_ref))
         ks_vs_lsd.append(fcd_ks_distance(fcd_s, fcd_lsd_ref))
@@ -921,7 +932,7 @@ def plot_fig5_fic_and_lsd_5ht2a(res: Dict[str, object]) -> plt.Figure:
     ax.set_title(f"B. Placebo Fitting (Recov. G*={g_rec:.2f} vs. Target {res['g_true']:.1f})", fontsize=10.2, fontweight="bold")
     h0, l0 = ax.get_legend_handles_labels()
     h1, l1 = ax_r.get_legend_handles_labels()
-    ax.legend(h0 + h1, l0 + l1, fontsize=7.4, loc="center left", bbox_to_anchor=(0.01, 0.42))
+    ax.legend(h0 + h1, l0 + l1, fontsize=7.4, loc="upper left", framealpha=0.92)
     ax.grid(alpha=0.25)
 
     ax = axes[1, 0]

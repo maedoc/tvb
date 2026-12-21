@@ -813,7 +813,12 @@ AdjointMemoryEstimate AdjointRunner::compute_memory_estimate_with_hcaps(
         const size_t hist_bytes = ad_detail::checked_mul_sz(
             ad_detail::checked_mul_sz(S + ii, src_elems, "B_bold"),
             sizeof(double), "B_bold");
-        B_chk = ad_detail::checked_add_sz(B_chk, hist_bytes + 64u, "B_chk");
+        // When monitor HRF gradients are not requested, linear FIR history is decoupled from checkpoints.
+        if (cfg.want_grad_monitor_params) {
+          B_chk = ad_detail::checked_add_sz(B_chk, hist_bytes + 64u, "B_chk");
+        } else {
+          B_chk = ad_detail::checked_add_sz(B_chk, 64u, "B_chk");
+        }
         B_live = ad_detail::checked_add_sz(
             B_live, hist_bytes + S * sizeof(double), "B_live");
         B_step = ad_detail::checked_add_sz(
@@ -2079,6 +2084,19 @@ void AdjointRunner::drain_initial_ring_adjoint(size_t s) {
     }
   }
 
+namespace {
+thread_local double g_adjoint_eval_t_ms = 0.0;
+
+struct ScopedAdjointEvalTime {
+  double prev;
+  explicit ScopedAdjointEvalTime(double t_ms) noexcept
+      : prev(g_adjoint_eval_t_ms) {
+    g_adjoint_eval_t_ms = t_ms;
+  }
+  ~ScopedAdjointEvalTime() noexcept { g_adjoint_eval_t_ms = prev; }
+};
+}  // namespace
+
 void AdjointRunner::eval_dfun(size_t s, float *dx_out, const float *x_in,
                  const float *c_in) const {
     const CompiledSubnet &sn = work_net_.subnets[s];
@@ -2111,7 +2129,8 @@ void AdjointRunner::eval_dfun(size_t s, float *dx_out, const float *x_in,
     }
     if (sn.expr_program != nullptr) {
       sn.expr_program->eval_simd<1>(dx_out, x_in, sn.n_nodes, sn.n_modes, c_in,
-                                    p_ptr, sn.n_parm, lc, n_lc, 1, sn.n_cvar);
+                                    p_ptr, sn.n_parm, lc, n_lc, 1, sn.n_cvar,
+                                    g_adjoint_eval_t_ms);
       return;
     }
     const int handled = tvb::eval_dfun_with_isa<1>(
@@ -2447,10 +2466,14 @@ void AdjointRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_loc
       }
     };
 
+    const double t0_ms = static_cast<double>(subnet_local_step) * sn.dt;
     switch (sn.integrator) {
       case IntegratorKind::Euler:
       case IntegratorKind::EulerStochastic: {
-        eval_dfun(s, dx, x, c_in);
+        {
+          ScopedAdjointEvalTime ts(t0_ms);
+          eval_dfun(s, dx, x, c_in);
+        }
         for_int_ranges(
             [&](size_t beg, size_t end) {
               if (use_comp) {
@@ -2475,7 +2498,10 @@ void AdjointRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_loc
       }
       case IntegratorKind::Heun:
       case IntegratorKind::HeunStochastic: {
-        eval_dfun(s, dx, x, c_in);
+        {
+          ScopedAdjointEvalTime ts(t0_ms);
+          eval_dfun(s, dx, x, c_in);
+        }
         for_int_ranges(
             [&](size_t beg, size_t end) {
               if (use_comp) {
@@ -2497,7 +2523,10 @@ void AdjointRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_loc
         ad_detail::eval_constraints_with_mask<1>(
             sn, xi, rec ? &rec->mask_xi1 : nullptr);
         if (rec != nullptr) std::copy(xi, xi + n, rec->xi1.begin());
-        eval_dfun(s, dxi, xi, c_in);
+        {
+          ScopedAdjointEvalTime ts(t0_ms + sn.dt);
+          eval_dfun(s, dxi, xi, c_in);
+        }
         for_int_ranges(
             [&](size_t beg, size_t end) {
               if (use_comp) {
@@ -2528,7 +2557,10 @@ void AdjointRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_loc
         float *k3 = rk_k3_[s].data();
         float *k4 = rk_k4_[s].data();
 
-        eval_dfun(s, dx, x, c_in);
+        {
+          ScopedAdjointEvalTime ts(t0_ms);
+          eval_dfun(s, dx, x, c_in);
+        }
         for_int_ranges(
             [&](size_t beg, size_t end) {
               if (use_comp) {
@@ -2545,7 +2577,10 @@ void AdjointRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_loc
             sn, xi, rec ? &rec->mask_xi1 : nullptr);
         if (rec != nullptr) std::copy(xi, xi + n, rec->xi1.begin());
 
-        eval_dfun(s, k2, xi, c_in);
+        {
+          ScopedAdjointEvalTime ts(t0_ms + 0.5 * sn.dt);
+          eval_dfun(s, k2, xi, c_in);
+        }
         for_int_ranges(
             [&](size_t beg, size_t end) {
               if (use_comp) {
@@ -2562,7 +2597,10 @@ void AdjointRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_loc
             sn, xi, rec ? &rec->mask_xi2 : nullptr);
         if (rec != nullptr) std::copy(xi, xi + n, rec->xi2.begin());
 
-        eval_dfun(s, k3, xi, c_in);
+        {
+          ScopedAdjointEvalTime ts(t0_ms + 0.5 * sn.dt);
+          eval_dfun(s, k3, xi, c_in);
+        }
         for_int_ranges(
             [&](size_t beg, size_t end) {
               if (use_comp) {
@@ -2579,7 +2617,10 @@ void AdjointRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_loc
             sn, xi, rec ? &rec->mask_xi3 : nullptr);
         if (rec != nullptr) std::copy(xi, xi + n, rec->xi3.begin());
 
-        eval_dfun(s, k4, xi, c_in);
+        {
+          ScopedAdjointEvalTime ts(t0_ms + sn.dt);
+          eval_dfun(s, k4, xi, c_in);
+        }
         for_int_ranges(
             [&](size_t beg, size_t end) {
               if (use_comp) {
@@ -2605,7 +2646,10 @@ void AdjointRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_loc
       }
       case IntegratorKind::Identity:
       case IntegratorKind::IdentityStochastic: {
-        eval_dfun(s, dx, x, c_in);
+        {
+          ScopedAdjointEvalTime ts(t0_ms);
+          eval_dfun(s, dx, x, c_in);
+        }
         for_int_ranges(
             [&](size_t beg, size_t end) {
               for (size_t k = beg; k < end; ++k) {
@@ -2713,7 +2757,11 @@ void AdjointRunner::step_forward(StepRecord *rec, bool record_outputs) {
             }
           }
         }
-        eval_dfun(s, dx, x, coupling_[s].empty() ? nullptr : coupling_[s].data());
+        {
+          ScopedAdjointEvalTime ts(static_cast<double>(t1) * sn.dt);
+          eval_dfun(s, dx, x,
+                    coupling_[s].empty() ? nullptr : coupling_[s].data());
+        }
         const bool use_comp =
             sn.effective_compensated_f32 && !state_comps_[s].empty();
         const float *comp = use_comp ? state_comps_[s].data() : nullptr;
@@ -2748,8 +2796,11 @@ void AdjointRunner::step_forward(StepRecord *rec, bool record_outputs) {
         float *comp = use_comp ? state_comps_[s].data() : nullptr;
         if (sn.integrator == IntegratorKind::Heun ||
             sn.integrator == IntegratorKind::HeunStochastic) {
-          eval_dfun(s, dxi, xi,
-                    coupling_[s].empty() ? nullptr : coupling_[s].data());
+          {
+            ScopedAdjointEvalTime ts((static_cast<double>(t1) + 1.0) * sn.dt);
+            eval_dfun(s, dxi, xi,
+                      coupling_[s].empty() ? nullptr : coupling_[s].data());
+          }
           ad_detail::per_stage_heun_correct_range(sn, n, nm, use_comp,
                                                   sn.dt_f32, dx, dxi, sd, nz,
                                                   x, comp);
@@ -3136,8 +3187,10 @@ void AdjointRunner::save_checkpoint(int slot_idx, int seg_idx) {
       }
     }
     const size_t n_mon = work_plan_.monitors.size();
+    const bool inc_bold_hist = cfg_.want_grad_monitor_params;
     for (size_t m = 0; m < n_mon; ++m) {
-      slot.monitor_blobs[m] = monitor_engine_to_bytes(mon_engines_[m]);
+      snapshot_monitor_engine_inplace(mon_engines_[m], slot.monitor_blobs[m],
+                                      inc_bold_hist);
     }
     slot.emit_cursors =
         in_initial_forward_ ? post_burn_emit_counts_ : recompute_emit_cursor_;
@@ -3176,9 +3229,7 @@ void AdjointRunner::restore_checkpoint(int slot_idx, int expected_seg_idx) {
     }
     const size_t n_mon = work_plan_.monitors.size();
     for (size_t m = 0; m < n_mon; ++m) {
-      mon_engines_[m] = monitor_engine_from_bytes(
-          work_plan_.monitors[m], slot.monitor_blobs[m].data(),
-          slot.monitor_blobs[m].size());
+      restore_monitor_engine_inplace(mon_engines_[m], slot.monitor_blobs[m]);
     }
 
     recompute_emit_cursor_ = slot.emit_cursors;

@@ -196,7 +196,7 @@ def _pack_neural_ode_dict(model: Any) -> dict[str, Any]:
 
 
 def _is_stock_cpp_model(model: Any) -> bool:
-    """Return True iff *model* is an unmodified stock TVB model compiled into C++."""
+    """Return True iff *model* is a compiled C++ model (stock or registered ExprVm)."""
     if not HAS_CPP:
         return False
     cls = type(model)
@@ -206,11 +206,9 @@ def _is_stock_cpp_model(model: Any) -> bool:
     import tvb.simulator.models as tvb_models
 
     stock_cls = getattr(tvb_models, cls_name, None)
-    if stock_cls is None or cls is not stock_cls:
-        return False
-    if "dfun" in vars(model):
-        return False
-    return True
+    if stock_cls is not None and cls is stock_cls and "dfun" not in vars(model):
+        return True
+    return getattr(model, "state_variable_dfuns", None) is not None
 
 
 def _ensure_model_configured(model: Any) -> None:
@@ -1004,6 +1002,7 @@ def find_equilibria(
     seed: int = 42,
     coupling: Any = None,
     local_coupling: Any = None,
+    freeze_vars: Mapping[str, float] | None = None,
 ) -> list[Equilibrium]:
     """Find single-node equilibria of any TVB ``Model`` instance.
 
@@ -1049,6 +1048,18 @@ def find_equilibria(
     spec = _extract_model_spec(
         model, coupling=coupling, local_coupling=local_coupling
     )
+    if freeze_vars:
+        return _find_equilibria_frozen(
+            spec,
+            freeze_vars,
+            bounds=bounds,
+            initial_guesses=initial_guesses,
+            n_starts=n_starts,
+            max_iter=max_iter,
+            tol=tol,
+            merge_tol=merge_tol,
+            seed=seed,
+        )
 
     extra_guesses: list[list[float]] = []
     if initial_guesses is not None:
@@ -1531,6 +1542,29 @@ def _run_bidirectional_or_single(
     return _stitch_branches(bwd_branch, fwd_branch, dsmin=dsmin)
 
 
+def _resolve_start_u0(
+    model: Any,
+    spec: _ModelSpec,
+    start: Equilibrium | Sequence[float] | np.ndarray | None,
+    coupling: Any,
+    local_coupling: Any,
+    freeze_vars: Mapping[str, float] | None = None,
+) -> np.ndarray:
+    if isinstance(start, Equilibrium):
+        return np.asarray(start.state, dtype=np.float64).ravel()
+    if start is not None:
+        return np.asarray(start, dtype=np.float64).ravel()
+    eqs = find_equilibria(
+        model, coupling=coupling, local_coupling=local_coupling, freeze_vars=freeze_vars
+    )
+    if not eqs:
+        raise ValueError(
+            f"No equilibrium found for {spec.model_name}; provide an explicit `start` state."
+        )
+    stable_eqs = [ep for ep in eqs if ep.stable]
+    return (stable_eqs[0] if stable_eqs else eqs[0]).state
+
+
 def continue_equilibria(
     model: Any,
     param: str,
@@ -1546,6 +1580,7 @@ def continue_equilibria(
     coupling: Any = None,
     local_coupling: Any = None,
     use_analytic_jac: bool = True,
+    freeze_vars: Mapping[str, float] | None = None,
     **auto_kwargs: Any,
 ) -> BifurcationBranch:
     """Continue a 1-parameter equilibrium branch of *model* along *param*.
@@ -1591,22 +1626,26 @@ def continue_equilibria(
     )
     _validate_continuation_param(spec, param)
 
-    if isinstance(start, Equilibrium):
-        u0 = np.asarray(start.state, dtype=np.float64).ravel()
-    elif start is not None:
-        u0 = np.asarray(start, dtype=np.float64).ravel()
-    else:
-        eqs = find_equilibria(
-            model, coupling=coupling, local_coupling=local_coupling
+    if freeze_vars:
+        return _continue_equilibria_frozen(
+            model,
+            spec,
+            param,
+            freeze_vars,
+            start=start,
+            lim=lim,
+            ds=ds,
+            dsmin=dsmin,
+            dsmax=dsmax,
+            nmx=nmx,
+            bidirectional=bidirectional,
+            uz=uz,
+            coupling=coupling,
+            local_coupling=local_coupling,
+            **auto_kwargs,
         )
-        if not eqs:
-            raise ValueError(
-                f"No equilibrium found for {spec.model_name}; provide an explicit `start` state."
-            )
-        stable_eqs = [ep for ep in eqs if ep.stable]
-        chosen = stable_eqs[0] if stable_eqs else eqs[0]
-        u0 = chosen.state
 
+    u0 = _resolve_start_u0(model, spec, start, coupling, local_coupling)
     if u0.size != spec.ndim:
         raise ValueError(
             f"start state length ({u0.size}) != model state dimension ({spec.ndim})."
@@ -2238,7 +2277,499 @@ def continue_custom(
     )
 
 
+def _resolve_freeze_slice(
+    spec: _ModelSpec,
+    freeze_vars: Mapping[str, float] | None,
+) -> tuple[np.ndarray, np.ndarray, tuple[str, ...]]:
+    """Compute active indices, full template vector, and active state names."""
+    tmpl = np.zeros(spec.ndim, dtype=np.float64)
+    if not freeze_vars:
+        return np.arange(spec.ndim, dtype=int), tmpl, spec.state_names
+    unknown = [k for k in freeze_vars if k not in spec.state_names]
+    if unknown:
+        raise ValueError(f"Unknown freeze_vars {unknown!r} for {spec.model_name}; valid: {spec.state_names}.")
+    act = [i for i, name in enumerate(spec.state_names) if name not in freeze_vars]
+    if not act:
+        raise ValueError("freeze_vars cannot freeze every state variable.")
+    for i, name in enumerate(spec.state_names):
+        if name in freeze_vars:
+            tmpl[i] = float(freeze_vars[name])
+    return np.asarray(act, dtype=int), tmpl, tuple(spec.state_names[i] for i in act)
+
+
+def _apply_params_to_spec(spec: _ModelSpec, params: Mapping[str, float] | None) -> _ModelSpec:
+    """Return a shallow copy of *spec* with scalar parameter overrides applied."""
+    if not params:
+        return spec
+    pdict = dict(spec.params_dict)
+    pvec = spec.params_vec.copy() if spec.params_vec is not None else None
+    for key, val in params.items():
+        if key not in spec.parm_names:
+            raise ValueError(f"Unknown parameter {key!r} for {spec.model_name}.")
+        fv = float(val)
+        pdict[key] = fv
+        if pvec is not None:
+            pvec[spec.parm_names.index(key)] = fv
+    return _ModelSpec(
+        model=spec.model,
+        model_name=spec.model_name,
+        use_cpp=spec.use_cpp,
+        n_svar=spec.n_svar,
+        n_modes=spec.n_modes,
+        ndim=spec.ndim,
+        base_state_names=spec.base_state_names,
+        state_names=spec.state_names,
+        parm_names=spec.parm_names,
+        params_vec=pvec,
+        params_dict=pdict,
+        coupling_cpp=spec.coupling_cpp,
+        local_coupling_cpp=spec.local_coupling_cpp,
+        coupling_py=spec.coupling_py,
+        local_coupling_py=spec.local_coupling_py,
+        nu=spec.nu,
+        nv=spec.nv,
+        neural_ode_spec=spec.neural_ode_spec,
+    )
+
+
+def _eval_full_f(spec: _ModelSpec, u_full: np.ndarray) -> np.ndarray:
+    if spec.use_cpp:
+        return np.asarray(
+            bif_ext.eval_node_f(
+                spec.model_name,
+                u_full,
+                spec.params_vec,
+                coupling=spec.coupling_cpp,
+                local_coupling=spec.local_coupling_cpp,
+                nu=spec.nu,
+                nv=spec.nv,
+                neural_ode=spec.neural_ode_spec,
+            ),
+            dtype=np.float64,
+        )
+    _, rhs = _make_python_rhs(spec, active_params=[])
+    return np.asarray(rhs(u_full), dtype=np.float64)
+
+
+def _eval_full_jac(
+    spec: _ModelSpec,
+    u_full: np.ndarray,
+    active_params: Sequence[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    act_p = list(active_params) if active_params is not None else []
+    if spec.use_cpp:
+        act_idx = [spec.parm_names.index(p) for p in act_p]
+        f, dfdu, dfdp = bif_ext.eval_node_jac(
+            spec.model_name,
+            u_full,
+            spec.params_vec,
+            active_param_indices=act_idx,
+            coupling=spec.coupling_cpp,
+            local_coupling=spec.local_coupling_cpp,
+            nu=spec.nu,
+            nv=spec.nv,
+            neural_ode=spec.neural_ode_spec,
+        )
+        return (
+            np.asarray(f, dtype=np.float64),
+            np.asarray(dfdu, dtype=np.float64),
+            np.asarray(dfdp, dtype=np.float64) if active_params is not None else None,
+        )
+    _, rhs = _make_python_rhs(spec, active_params=act_p)
+    f = np.asarray(rhs(u_full), dtype=np.float64)
+    dfdu = _fd_jacobian(lambda x: np.asarray(rhs(x), dtype=np.float64), u_full)
+    if active_params is None:
+        return f, dfdu, None
+    p_base = np.array([spec.params_dict[p] for p in act_p], dtype=np.float64)
+    dfdp = np.zeros((spec.ndim, len(act_p)), dtype=np.float64)
+    for j, pval in enumerate(p_base):
+        h = max(1e-7, 1e-6 * abs(pval))
+        pp, pm = p_base.copy(), p_base.copy()
+        pp[j] += h
+        pm[j] -= h
+        dfdp[:, j] = (np.asarray(rhs(u_full, pp)) - np.asarray(rhs(u_full, pm))) / (2.0 * h)
+    return f, dfdu, dfdp
+
+
+def eval_rhs(
+    model: Any,
+    state: Sequence[float] | np.ndarray,
+    params: Mapping[str, float] | None = None,
+    *,
+    coupling: Any = None,
+    local_coupling: Any = None,
+    freeze_vars: Mapping[str, float] | None = None,
+) -> np.ndarray:
+    """Evaluate single-node RHS ``f(u, params)`` (using C++ for compiled models)."""
+    spec = _apply_params_to_spec(
+        _extract_model_spec(model, coupling=coupling, local_coupling=local_coupling), params
+    )
+    act, tmpl, _ = _resolve_freeze_slice(spec, freeze_vars)
+    u_in = np.asarray(state, dtype=np.float64).ravel()
+    u_full = tmpl.copy()
+    u_full[act] = u_in
+    f_full = _eval_full_f(spec, u_full)
+    return f_full[act] if freeze_vars else f_full
+
+
+def eval_jacobian(
+    model: Any,
+    state: Sequence[float] | np.ndarray,
+    params: Mapping[str, float] | None = None,
+    *,
+    active_params: Sequence[str] | None = None,
+    coupling: Any = None,
+    local_coupling: Any = None,
+    freeze_vars: Mapping[str, float] | None = None,
+):
+    """Evaluate single-node ``(f, J_x)`` (or ``(f, J_x, J_p)`` when ``active_params`` is given).
+
+    Uses exact forward-mode ``Dual<double>`` differentiation in C++ for compiled models.
+    """
+    spec = _apply_params_to_spec(
+        _extract_model_spec(model, coupling=coupling, local_coupling=local_coupling), params
+    )
+    act, tmpl, _ = _resolve_freeze_slice(spec, freeze_vars)
+    u_in = np.asarray(state, dtype=np.float64).ravel()
+    u_full = tmpl.copy()
+    u_full[act] = u_in
+    f, dfdu, dfdp = _eval_full_jac(spec, u_full, active_params=active_params)
+    if freeze_vars:
+        f = f[act]
+        dfdu = dfdu[np.ix_(act, act)]
+        if dfdp is not None:
+            dfdp = dfdp[act, :]
+    return (f, dfdu) if active_params is None else (f, dfdu, dfdp)
+
+
+def eval_jacobian_batch(
+    model: Any,
+    states: Sequence[Sequence[float]] | np.ndarray,
+    params: Mapping[str, float] | None = None,
+    *,
+    coupling: Any = None,
+    local_coupling: Any = None,
+    freeze_vars: Mapping[str, float] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate batched single-node ``(f_batch, J_batch)`` over states of shape ``(M, ndim)``."""
+    spec = _apply_params_to_spec(
+        _extract_model_spec(model, coupling=coupling, local_coupling=local_coupling), params
+    )
+    act, tmpl, _ = _resolve_freeze_slice(spec, freeze_vars)
+    u_arr = np.asarray(states, dtype=np.float64)
+    if u_arr.ndim == 1:
+        u_arr = u_arr[None, :]
+    n_pts = u_arr.shape[0]
+    u_full = np.broadcast_to(tmpl[None, :], (n_pts, spec.ndim)).copy()
+    u_full[:, act] = u_arr
+    if spec.use_cpp:
+        f_full, j_full = bif_ext.eval_node_jac_batch(
+            spec.model_name,
+            u_full,
+            spec.params_vec,
+            coupling=spec.coupling_cpp,
+            local_coupling=spec.local_coupling_cpp,
+            nu=spec.nu,
+            nv=spec.nv,
+            neural_ode=spec.neural_ode_spec,
+        )
+        f_full = np.asarray(f_full, dtype=np.float64)
+        j_full = np.asarray(j_full, dtype=np.float64)
+    else:
+        f_list, j_list = [], []
+        for k in range(n_pts):
+            fk, jk, _ = _eval_full_jac(spec, u_full[k])
+            f_list.append(fk)
+            j_list.append(jk)
+        f_full = np.stack(f_list, axis=0)
+        j_full = np.stack(j_list, axis=0)
+    if freeze_vars:
+        return f_full[:, act], j_full[:, act, :][:, :, act]
+    return f_full, j_full
+
+
+def _make_reduced_spec(spec: _ModelSpec, act: np.ndarray, act_names: tuple[str, ...]) -> _ModelSpec:
+    """Create a reduced Python-callable ``_ModelSpec`` with frozen state variables pinned."""
+    return _ModelSpec(
+        model=spec.model,
+        model_name=spec.model_name,
+        use_cpp=False,
+        n_svar=act.size,
+        n_modes=1,
+        ndim=act.size,
+        base_state_names=act_names,
+        state_names=act_names,
+        parm_names=spec.parm_names,
+        params_vec=spec.params_vec,
+        params_dict=dict(spec.params_dict),
+        coupling_cpp=spec.coupling_cpp,
+        local_coupling_cpp=spec.local_coupling_cpp,
+        coupling_py=spec.coupling_py,
+        local_coupling_py=spec.local_coupling_py,
+        nu=spec.nu,
+        nv=spec.nv,
+        neural_ode_spec=spec.neural_ode_spec,
+    )
+
+
+def _damped_newton_reduced(
+    f_fn: Callable[[np.ndarray], np.ndarray],
+    j_fn: Callable[[np.ndarray], np.ndarray],
+    u0: np.ndarray,
+    hard_bounds: list[tuple[float, float]],
+    max_iter: int,
+    tol: float,
+) -> np.ndarray | None:
+    lo = np.array([b[0] for b in hard_bounds], dtype=np.float64)
+    hi = np.array([b[1] for b in hard_bounds], dtype=np.float64)
+    u = np.clip(u0.copy(), lo, hi)
+    for _ in range(int(max_iter)):
+        f = f_fn(u)
+        res = float(np.linalg.norm(f))
+        if not np.isfinite(res):
+            return None
+        if res < tol:
+            return u
+        jac = j_fn(u)
+        try:
+            du = np.linalg.solve(jac, -f)
+        except np.linalg.LinAlgError:
+            du, *_ = np.linalg.lstsq(jac, -f, rcond=None)
+        if not np.all(np.isfinite(du)):
+            return None
+        step = 1.0
+        for _ in range(12):
+            cand = np.clip(u + step * du, lo, hi)
+            if float(np.linalg.norm(f_fn(cand))) < res:
+                u = cand
+                break
+            step *= 0.5
+        else:
+            return None
+    return u if float(np.linalg.norm(f_fn(u))) < tol else None
+
+
+def _find_equilibria_frozen(
+    spec: _ModelSpec,
+    freeze_vars: Mapping[str, float],
+    *,
+    bounds: Any,
+    initial_guesses: Sequence[Sequence[float]] | None,
+    n_starts: int,
+    max_iter: int,
+    tol: float,
+    merge_tol: float,
+    seed: int,
+) -> list[Equilibrium]:
+    act, tmpl, act_names = _resolve_freeze_slice(spec, freeze_vars)
+    red_spec = _make_reduced_spec(spec, act, act_names)
+    if bounds is None:
+        full_hard, full_sample = _build_default_bounds(spec)
+        hard_b = [full_hard[i] for i in act]
+        sample_b = [full_sample[i] for i in act]
+    else:
+        hard_b = _parse_user_bounds(red_spec, bounds)
+        sample_b = hard_b
+    guesses = [np.asarray(g, dtype=np.float64).ravel() for g in (initial_guesses or ())]
+    guesses.extend(_halton_starts(sample_b, int(n_starts), int(seed)))
+
+    def _f(u_red: np.ndarray) -> np.ndarray:
+        uf = tmpl.copy()
+        uf[act] = u_red
+        return _eval_full_f(spec, uf)[act]
+
+    def _j(u_red: np.ndarray) -> np.ndarray:
+        uf = tmpl.copy()
+        uf[act] = u_red
+        return _eval_full_jac(spec, uf)[1][np.ix_(act, act)]
+
+    found: list[Equilibrium] = []
+    for g in guesses:
+        sol = _damped_newton_reduced(_f, _j, g, hard_b, max_iter, tol)
+        if sol is None or any(np.linalg.norm(sol - ep.state) < merge_tol for ep in found):
+            continue
+        jac = _j(sol)
+        eigs = np.linalg.eigvals(jac)
+        eigs = eigs[np.argsort(-eigs.real)]
+        label, stable, n_unst = _classify_stability(eigs)
+        found.append(
+            Equilibrium(
+                state=sol,
+                state_names=act_names,
+                residual_norm=float(np.linalg.norm(_f(sol))),
+                eigenvalues=eigs,
+                stability=label,
+                stable=stable,
+                model_name=spec.model_name,
+                params=dict(spec.params_dict),
+                n_unstable=n_unst,
+            )
+        )
+    found.sort(key=lambda ep: tuple(ep.state.tolist()))
+    return found
+
+
+def _continue_equilibria_frozen(
+    model: Any,
+    spec: _ModelSpec,
+    param: str,
+    freeze_vars: Mapping[str, float],
+    *,
+    start: Equilibrium | Sequence[float] | np.ndarray | None,
+    lim: tuple[float | None, float | None] | None,
+    ds: float,
+    dsmin: float,
+    dsmax: float,
+    nmx: int,
+    bidirectional: bool,
+    uz: Sequence[float] | None,
+    coupling: Any,
+    local_coupling: Any,
+    **auto_kwargs: Any,
+) -> BifurcationBranch:
+    act, tmpl, act_names = _resolve_freeze_slice(spec, freeze_vars)
+    if isinstance(start, Equilibrium):
+        u0 = np.asarray(start.state, dtype=np.float64).ravel()
+    elif start is not None:
+        u0 = np.asarray(start, dtype=np.float64).ravel()
+    else:
+        eqs = find_equilibria(
+            model, coupling=coupling, local_coupling=local_coupling, freeze_vars=freeze_vars
+        )
+        if not eqs:
+            raise ValueError(f"No equilibrium found for frozen {spec.model_name}; provide explicit `start`.")
+        stable_eqs = [ep for ep in eqs if ep.stable]
+        u0 = (stable_eqs[0] if stable_eqs else eqs[0]).state
+    p0 = spec.params_dict[param]
+    rl0, rl1 = _default_param_lim(model, param, p0) if lim is None else _normalize_lim_pair(lim)
+
+    def _func(u_red: np.ndarray, par: np.ndarray) -> np.ndarray:
+        sp_cur = _apply_params_to_spec(spec, {param: float(par[0])})
+        uf = tmpl.copy()
+        uf[act] = u_red
+        return _eval_full_f(sp_cur, uf)[act]
+
+    def _jac(u_red: np.ndarray, par: np.ndarray):
+        sp_cur = _apply_params_to_spec(spec, {param: float(par[0])})
+        uf = tmpl.copy()
+        uf[act] = u_red
+        _, dfdu, dfdp = _eval_full_jac(sp_cur, uf, active_params=[param])
+        return dfdu[np.ix_(act, act)], dfdp[act, :1]
+
+    return continue_custom(
+        int(act.size),
+        _func,
+        start_u=u0,
+        par0=[p0],
+        rl0=rl0,
+        rl1=rl1,
+        jac=_jac if spec.use_cpp else None,
+        ds=ds,
+        dsmin=dsmin,
+        dsmax=dsmax,
+        nmx=nmx,
+        bidirectional=bidirectional,
+        uz=uz,
+        param_names=(param,),
+        state_names=act_names,
+        **auto_kwargs,
+    )
+
+
+def _classify_eq_list(eqs: list[Equilibrium]) -> tuple[int, int, int, float, int]:
+    n_eq = len(eqs)
+    if n_eq == 0:
+        return 0, 0, 0, float("nan"), 0
+    n_st = sum(1 for ep in eqs if ep.stable)
+    n_un = n_eq - n_st
+    max_re = max(float(np.max(ep.eigenvalues.real)) for ep in eqs)
+    if n_st >= 2:
+        code = 2
+    elif n_st == 1:
+        code = 1
+    elif any(np.any(np.abs(ep.eigenvalues.imag) > 1e-8) for ep in eqs):
+        code = 3
+    else:
+        code = 4
+    return n_eq, n_st, n_un, max_re, code
+
+
+def classify_regime_grid(
+    model: Any,
+    p1: tuple[str, Sequence[float] | np.ndarray],
+    p2: tuple[str, Sequence[float] | np.ndarray],
+    *,
+    bounds: Any = None,
+    n_starts: int = 32,
+    freeze_vars: Mapping[str, float] | None = None,
+    coupling: Any = None,
+    local_coupling: Any = None,
+    tol: float = 1e-9,
+    merge_tol: float = 1e-5,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Scan a 2-D parameter grid and classify equilibrium multiplicity and stability.
+
+    ``regime_code`` values: ``0`` none, ``1`` monostable, ``2`` bistable/multistable,
+    ``3`` unstable oscillatory (complex eigenvalues), ``4`` unstable real/saddle.
+    """
+    name1, vals1_raw = p1
+    name2, vals2_raw = p2
+    vals1 = np.asarray(vals1_raw, dtype=np.float64).ravel()
+    vals2 = np.asarray(vals2_raw, dtype=np.float64).ravel()
+    n1, n2 = vals1.size, vals2.size
+    n_eq = np.zeros((n1, n2), dtype=np.int32)
+    n_st = np.zeros((n1, n2), dtype=np.int32)
+    n_un = np.zeros((n1, n2), dtype=np.int32)
+    max_re = np.full((n1, n2), np.nan, dtype=np.float64)
+    regime = np.zeros((n1, n2), dtype=np.int32)
+
+    orig1 = getattr(model, name1, None)
+    orig2 = getattr(model, name2, None)
+    try:
+        for i, v1 in enumerate(vals1):
+            setattr(model, name1, np.array([float(v1)], dtype=np.float64))
+            for j, v2 in enumerate(vals2):
+                setattr(model, name2, np.array([float(v2)], dtype=np.float64))
+                eqs = find_equilibria(
+                    model,
+                    bounds=bounds,
+                    n_starts=n_starts,
+                    tol=tol,
+                    merge_tol=merge_tol,
+                    seed=seed,
+                    coupling=coupling,
+                    local_coupling=local_coupling,
+                    freeze_vars=freeze_vars,
+                )
+                c_eq, c_st, c_un, c_re, c_code = _classify_eq_list(eqs)
+                n_eq[i, j] = c_eq
+                n_st[i, j] = c_st
+                n_un[i, j] = c_un
+                max_re[i, j] = c_re
+                regime[i, j] = c_code
+    finally:
+        if orig1 is not None:
+            setattr(model, name1, orig1)
+        if orig2 is not None:
+            setattr(model, name2, orig2)
+
+    return {
+        "param_names": (str(name1), str(name2)),
+        "grid_values": (vals1, vals2),
+        "n_equilibria": n_eq,
+        "n_stable": n_st,
+        "n_unstable": n_un,
+        "max_real": max_re,
+        "regime_code": regime,
+    }
+
+
 __all__ = [
+    "eval_rhs",
+    "eval_jacobian",
+    "eval_jacobian_batch",
+    "classify_regime_grid",
     "find_equilibria",
     "continue_equilibria",
     "continue_limit_cycles",

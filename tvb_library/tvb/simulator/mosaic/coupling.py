@@ -244,8 +244,8 @@ class Linear(Coupling):
     a = t.NArray(
         label=":math:`a`",
         default=np.array([1.0]),
-        domain=t.Range(lo=0.0, hi=10.0, step=0.01),
-        doc="Scaling factor for the coupling.",
+        domain=t.Range(lo=-10.0, hi=10.0, step=0.01),
+        doc="Scaling factor for the coupling (negative values represent inhibitory coupling).",
     )
 
     b = t.NArray(
@@ -330,8 +330,8 @@ class Scaling(Coupling):
     a = t.NArray(
         label="Scaling factor",
         default=np.array([1.0]),
-        domain=t.Range(lo=0.0, hi=10.0, step=0.01),
-        doc="Rescales the connection strength.",
+        domain=t.Range(lo=-10.0, hi=10.0, step=0.01),
+        doc="Rescales the connection strength (negative values represent inhibitory coupling).",
     )
 
     def __init__(self, a=None, **kwargs):

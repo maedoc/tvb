@@ -8,7 +8,7 @@ import math
 import re
 import threading
 import warnings
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -49,6 +49,8 @@ else:
 
 def _is_builtin_cpp_target(tgt: BaseTarget) -> bool:
     """Return ``True`` if *tgt* executes natively via ``_cpp.fit`` without Python overrides."""
+    if getattr(tgt, "baseline_window", None) is not None:
+        return False
     loss_attr = getattr(tgt, "loss", None)
     if isinstance(loss_attr, str) and loss_attr.strip().lower() == "rmse":
         return False
@@ -450,6 +452,51 @@ class FitProblem(ReprHTMLMixin):
                 raise ValueError(
                     f"Target monitor_idx={tgt.monitor_idx} out of range (n_monitors={len(self.mon_specs)})"
                 )
+        self._warn_target_monitor_mismatch()
+
+    def _is_fc_or_fcd_target(self, tgt: BaseTarget) -> bool:
+        if isinstance(tgt, FeatureTarget):
+            return str(tgt.feature).startswith(("fc", "fcd"))
+        fn = getattr(tgt, "fn", None)
+        return getattr(fn, "__name__", "") in ("fc_pearson", "ec_lag1")
+
+    def _warn_target_monitor_mismatch(self) -> None:
+        neural_kinds = {
+            _ir.MonitorKind.Raw,
+            _ir.MonitorKind.SubSample,
+            _ir.MonitorKind.TemporalAverage,
+            _ir.MonitorKind.SpatialAverage,
+            _ir.MonitorKind.GlobalAverage,
+        }
+        hemo_kinds = {
+            _ir.MonitorKind.Bold,
+            _ir.MonitorKind.BoldRegionROI,
+            _ir.MonitorKind.BalloonWindkessel,
+        }
+        total_ms = float(self.n_steps) * float(self.dt0)
+        post_burn_ms = float(max(0, self.n_steps - self.burn_in_steps)) * float(self.dt0)
+        for tgt in self.targets:
+            if not self._is_fc_or_fcd_target(tgt):
+                continue
+            mkind = self.mon_specs[tgt.monitor_idx].kind
+            if mkind in neural_kinds and total_ms > 10_000.0:
+                if getattr(tgt, "modality", None) == "neural":
+                    continue
+                warnings.warn(
+                    f"FC/FCD target on monitor {tgt.monitor_idx} ({mkind}) is attached to a "
+                    f"non-hemodynamic neural monitor over {total_ms / 1000.0:.1f} s. "
+                    "Attach monitors.Bold or monitors.BalloonWindkessel if fitting BOLD FC.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            elif mkind in hemo_kinds and post_burn_ms < 30_000.0:
+                warnings.warn(
+                    f"FC/FCD target on monitor {tgt.monitor_idx} ({mkind}) has only "
+                    f"{post_burn_ms / 1000.0:.1f} s post-burn duration (< 30 s); "
+                    "hemodynamic FC estimates may be noisy or ill-conditioned.",
+                    UserWarning,
+                    stacklevel=3,
+                )
 
     @property
     def dim(self) -> int:
@@ -634,6 +681,18 @@ class FitProblem(ReprHTMLMixin):
 
         for tgt in self.targets:
             times, data = outputs[tgt.monitor_idx]
+            if not np.all(np.isfinite(data)):
+                fin = data[np.isfinite(data)]
+                dmin = float(np.min(fin)) if fin.size else float("nan")
+                dmax = float(np.max(fin)) if fin.size else float("nan")
+                warnings.warn(
+                    f"Forward simulation produced non-finite states on monitor {tgt.monitor_idx} "
+                    f"(finite min={dmin:.4g}, max={dmax:.4g}); returning inf loss and skipping backward pass.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                zeros = [np.zeros_like(d, dtype=np.float32) for _, d in outputs]
+                return float("inf"), [float("inf")] * len(self.targets), zeros
             l_val, cot = tgt.loss_and_cotangent(times, data, compute_grad=compute_grad)
             total_data += float(l_val)
             target_losses.append(float(l_val))
@@ -864,8 +923,11 @@ class FitProblem(ReprHTMLMixin):
                 adj_s = None
                 grad_s = None
                 if compute_grad:
-                    adj_s = runner.backward_from_forward([], mon_cotans)
-                    grad_s = self.layout.pack_grad_z(adj_s, unpacked)
+                    if math.isfinite(d_loss):
+                        adj_s = runner.backward_from_forward([], mon_cotans)
+                        grad_s = self.layout.pack_grad_z(adj_s, unpacked)
+                    else:
+                        grad_s = np.zeros(self.dim, dtype=np.float64)
                 return d_loss, t_losses, outputs_s, finals_s, adj_s, grad_s
 
             if n_seeds == 1:
@@ -919,6 +981,18 @@ class FitProblem(ReprHTMLMixin):
             final_states=last_finals,
             adjoint_result=last_adj,
         )
+
+    def loss(
+        self, z: Optional[Union[np.ndarray, Mapping[str, Any]]] = None
+    ) -> float:
+        """Evaluate scalar total loss (data + prior) at *z* without gradients."""
+        return float(self.evaluate(z, compute_grad=False).loss)
+
+    def effective_weights(
+        self, z: Optional[Union[np.ndarray, Mapping[str, Any]]] = None
+    ) -> Dict[int, np.ndarray]:
+        """Return ``{proj_idx: effective_weight_array}`` after ``weight_mode`` transforms."""
+        return self.layout.effective_weights(self._coerce_z_arg(z))
 
     def loss_and_grad(self, z: Union[np.ndarray, Mapping[str, Any]]) -> Tuple[float, np.ndarray]:
         ev = self.evaluate(z, compute_grad=True)
@@ -1194,6 +1268,12 @@ class FitProblem(ReprHTMLMixin):
             )
             n_sw = int(sw_score.n_sweep)
             data_losses = np.asarray(sw_score.data_losses, dtype=np.float64).copy()
+            n_tgt = int(getattr(sw_score, "n_targets", len(self.targets)))
+            tl_raw = np.asarray(getattr(sw_score, "target_losses", ()), dtype=np.float64)
+            if tl_raw.size == n_sw * n_tgt:
+                target_losses_mat = tl_raw.reshape(n_sw, n_tgt).copy()
+            else:
+                target_losses_mat = np.full((n_sw, len(self.targets)), np.nan, dtype=np.float64)
         else:
             n_sw, traces = self._collect_sweep_traces(sweep_result)
             if n_sw <= 0:
@@ -1207,6 +1287,7 @@ class FitProblem(ReprHTMLMixin):
             empty_t = np.zeros((0,), dtype=np.float64)
             empty_d = np.zeros((0, 1, 1, 1), dtype=np.float32)
             data_losses = np.empty(n_sw, dtype=np.float64)
+            target_losses_mat = np.full((n_sw, len(self.targets)), np.inf, dtype=np.float64)
             for ri in range(n_sw):
                 if had_nf is not None and ri < had_nf.size and bool(had_nf[ri]):
                     data_losses[ri] = np.inf
@@ -1218,8 +1299,10 @@ class FitProblem(ReprHTMLMixin):
                         outputs_row.append((t_m, np.ascontiguousarray(a5_m[ri], dtype=np.float32)))
                     else:
                         outputs_row.append((empty_t, empty_d))
-                d_loss, _, _ = self._eval_targets(outputs_row, compute_grad=False)
+                d_loss, t_losses, _ = self._eval_targets(outputs_row, compute_grad=False)
                 data_losses[ri] = float(d_loss)
+                if len(t_losses) == len(self.targets):
+                    target_losses_mat[ri, :] = np.asarray(t_losses, dtype=np.float64)
 
         prior_losses = np.zeros(n_sw, dtype=np.float64)
         z_rows: Optional[List[np.ndarray]] = [] if tbl_info is not None else None
@@ -1258,12 +1341,154 @@ class FitProblem(ReprHTMLMixin):
             "losses": losses,
             "data_losses": data_losses,
             "prior_losses": prior_losses,
+            "target_losses": target_losses_mat,
             "ranking": ranking,
             "best_index": best_index,
             "best_loss": float(losses[best_index]),
             "best_z": top_z[0] if top_z else None,
             "top_z": top_z,
         }
+
+    def multi_start(
+        self,
+        optimizer: Any,
+        starts: Sequence[Union[np.ndarray, Mapping[str, Any]]],
+        *,
+        n_steps: int = 100,
+        callback: Optional[Callable[[int, int, float, np.ndarray], Any]] = None,
+        **run_kwargs: Any,
+    ) -> Any:
+        """Run *optimizer* from multiple starting points and return the best ``FitResult``."""
+        start_list = list(starts)
+        if not start_list:
+            raise ValueError("multi_start requires at least one starting point.")
+        all_results: List[Any] = []
+        losses: List[float] = []
+        best_idx = 0
+        best_loss = float("inf")
+        for s_idx, s_val in enumerate(start_list):
+            z0 = self._coerce_z_arg(s_val)
+            cb_s = (
+                (lambda it, lv, z, _si=s_idx: callback(_si, it, lv, z))
+                if callback is not None
+                else None
+            )
+            res = optimizer.run(self, z0, n_steps=int(n_steps), callback=cb_s, **run_kwargs)
+            all_results.append(res)
+            lv = float(res.loss)
+            losses.append(lv)
+            if math.isfinite(lv) and lv < best_loss:
+                best_loss = lv
+                best_idx = s_idx
+        best_res = all_results[best_idx]
+        best_res.extra = dict(best_res.extra or {})
+        best_res.extra["all_results"] = all_results
+        best_res.extra["losses"] = losses
+        best_res.extra["best_start_index"] = best_idx
+        return best_res
+
+    def clone_with(
+        self,
+        *,
+        targets: Optional[Sequence[BaseTarget]] = None,
+        params: Optional[Sequence[FitParameter]] = None,
+        priors: Optional[Sequence[Any]] = None,
+        seed: Optional[int] = None,
+        seeds: Optional[Sequence[int]] = None,
+        segment_length: Optional[int] = None,
+        max_checkpoints: Optional[int] = None,
+        worker_scratch_budget_bytes: Optional[int] = None,
+        pool_memory_budget_bytes: Optional[int] = None,
+    ) -> "FitProblem":
+        """Clone this ``FitProblem`` reusing compiled IR and monitor plan without recompiling."""
+        if seed is not None and seeds is not None:
+            raise ValueError("Specify either seed or seeds in clone_with, not both.")
+        clone = FitProblem.__new__(FitProblem)
+        clone.source = self.source
+        clone.targets = list(self.targets if targets is None else targets)
+        clone.priors = list(self.priors) if priors is None else coerce_fit_priors(priors)
+        clone.segment_length = int(self.segment_length if segment_length is None else segment_length)
+        clone.max_checkpoints = int(self.max_checkpoints if max_checkpoints is None else max_checkpoints)
+        clone.worker_scratch_budget_bytes = int(
+            self.worker_scratch_budget_bytes
+            if worker_scratch_budget_bytes is None
+            else worker_scratch_budget_bytes
+        )
+        clone.pool_memory_budget_bytes = int(
+            self.pool_memory_budget_bytes
+            if pool_memory_budget_bytes is None
+            else pool_memory_budget_bytes
+        )
+        if seeds is not None:
+            clone.seeds = [int(s) for s in seeds]
+        elif seed is not None:
+            clone.seeds = [int(seed)]
+        else:
+            clone.seeds = list(self.seeds) if self.seeds is not None else None
+        clone.n_steps = self.n_steps
+        clone.dt0 = self.dt0
+        clone.burn_in_steps = self.burn_in_steps
+        clone._initial_histories = self._initial_histories
+        clone._base_net_spec = self._base_net_spec
+        clone._base_mon_specs = self._base_mon_specs
+        clone._seed_lock = threading.Lock()
+        clone._seed_cache = dict(self._seed_cache)
+        clone._cpp_posterior_cache = {}
+        clone._frozen_indices = set() if params is not None else set(self._frozen_indices)
+
+        if params is None:
+            clone.layout = self.layout
+            clone.net_spec = self.net_spec
+            clone.mon_specs = self.mon_specs
+            clone.compiled_net = self.compiled_net
+            clone.monitor_plan = self.monitor_plan
+        else:
+            ns_tmp = _clone_network_spec(self._base_net_spec)
+            ms_tmp = [_clone_ir_obj(_ir.MonitorSpec, m) for m in self._base_mon_specs]
+            base_x0 = [
+                np.asarray(sl.base_values, dtype=np.float32).reshape(sl.shape)
+                for sl in self.layout.slots
+                if sl.kind == "x0"
+            ]
+            if not base_x0 and hasattr(self.layout, "base_x0"):
+                base_x0 = list(self.layout.base_x0)
+            clone.layout = ParamLayout(
+                ns_tmp,
+                ms_tmp,
+                params,
+                base_x0=base_x0 or [np.zeros((1, 1, 1), dtype=np.float32)],
+                priors=clone.priors,
+                recorder_names=dict(getattr(self.layout, "recorder_names", {})),
+                proj_aliases=dict(getattr(self.layout, "proj_aliases", {})),
+                default_cv_min=getattr(self.layout, "default_cv_min", 0.1),
+                subnet_model_meta=dict(getattr(self.layout, "subnet_model_meta", {})),
+            )
+            clone.net_spec = clone.layout.net_spec
+            clone.mon_specs = clone.layout.mon_specs
+            mutated_delay = any(
+                sl.kind == "proj_lengths" for sl in clone.layout.slots
+            )
+            if mutated_delay:
+                clone.compiled_net = _ir.compile_network(clone.net_spec)
+                clone.monitor_plan = _ir.plan_monitors(clone.compiled_net, clone.mon_specs)
+                clone._base_net_spec = _clone_network_spec(clone.net_spec)
+                clone._seed_cache = {}
+            else:
+                clone.compiled_net = self.compiled_net
+                clone.monitor_plan = self.monitor_plan
+            for sl in clone.layout.slots:
+                if sl.kind == "mon_gain":
+                    sl.base_values = _sanitize_gain_base(
+                        clone.mon_specs[sl.index], clone.monitor_plan, sl.index
+                    )
+
+        for tgt in clone.targets:
+            if tgt.monitor_idx < 0 or tgt.monitor_idx >= len(clone.mon_specs):
+                raise ValueError(
+                    f"Target monitor_idx={tgt.monitor_idx} out of range (n_monitors={len(clone.mon_specs)})"
+                )
+        clone._warn_target_monitor_mismatch()
+        return clone
 
     def z_from_prior_samples(
         self,

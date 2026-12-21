@@ -400,6 +400,9 @@ class DagBuilder {
     if (op == ExprProgram::Op::Neg && nodes_[a].op == ExprProgram::Op::Neg) {
       return nodes_[a].a;
     }
+    if (op == ExprProgram::Op::Neg && nodes_[a].op == ExprProgram::Op::Sub) {
+      return emit_binary(ExprProgram::Op::Sub, nodes_[a].b, nodes_[a].a);
+    }
     return intern_raw(op, a, 0, 0);
   }
 
@@ -425,11 +428,20 @@ class DagBuilder {
       case ExprProgram::Op::Add:
         if (cb && vb == 0.0) return a;
         if (ca && va == 0.0) return b;
+        if (nodes_[b].op == ExprProgram::Op::Neg) {
+          return emit_binary(ExprProgram::Op::Sub, a, nodes_[b].a);
+        }
+        if (nodes_[a].op == ExprProgram::Op::Neg) {
+          return emit_binary(ExprProgram::Op::Sub, b, nodes_[a].a);
+        }
         break;
       case ExprProgram::Op::Sub:
         if (cb && vb == 0.0) return a;
         if (ca && va == 0.0) return emit_unary(ExprProgram::Op::Neg, b);
         if (a == b) return make_const(0.0);
+        if (nodes_[b].op == ExprProgram::Op::Neg) {
+          return emit_binary(ExprProgram::Op::Add, a, nodes_[b].a);
+        }
         break;
       case ExprProgram::Op::Mul:
         if ((ca && va == 0.0 && cb && std::isfinite(vb)) ||
@@ -444,14 +456,71 @@ class DagBuilder {
       case ExprProgram::Op::Div:
         if (cb && vb == 1.0) return a;
         if (cb && vb == -1.0) return emit_unary(ExprProgram::Op::Neg, a);
+        if (cb && vb != 0.0 && std::isfinite(vb)) {
+          const double inv = 1.0 / vb;
+          if (std::isfinite(inv) && std::isnormal(inv)) {
+            return emit_binary(ExprProgram::Op::Mul, a, make_const(inv));
+          }
+        }
         break;
       case ExprProgram::Op::Pow:
         if (cb) {
           if (vb == 0.0) return make_const(1.0);
           if (vb == 1.0) return a;
           if (vb == 2.0) return emit_unary(ExprProgram::Op::Sqr, a);
+          if (vb == 3.0) {
+            return emit_binary(ExprProgram::Op::Mul, a,
+                               emit_unary(ExprProgram::Op::Sqr, a));
+          }
+          if (vb == 4.0) {
+            const uint32_t s = emit_unary(ExprProgram::Op::Sqr, a);
+            return emit_unary(ExprProgram::Op::Sqr, s);
+          }
           if (vb == -1.0) {
             return emit_binary(ExprProgram::Op::Div, make_const(1.0), a);
+          }
+          if (vb == -2.0) {
+            return emit_binary(ExprProgram::Op::Div, make_const(1.0),
+                               emit_unary(ExprProgram::Op::Sqr, a));
+          }
+          if (vb == 0.5) {
+            return emit_unary(ExprProgram::Op::Sqrt, a);
+          }
+          if (vb == -0.5) {
+            return emit_binary(ExprProgram::Op::Div, make_const(1.0),
+                               emit_unary(ExprProgram::Op::Sqrt, a));
+          }
+          if (std::isfinite(vb) && std::floor(vb) == vb &&
+              vb >= -8.0 && vb <= 8.0) {
+            int n = static_cast<int>(vb);
+            const bool neg_exp = (n < 0);
+            if (neg_exp) n = -n;
+            uint32_t base = a;
+            uint32_t acc = 0u;
+            bool has_acc = false;
+            while (n > 0) {
+              if (n & 1) {
+                acc = has_acc ? emit_binary(ExprProgram::Op::Mul, acc, base)
+                              : base;
+                has_acc = true;
+              }
+              n >>= 1;
+              if (n > 0) base = emit_unary(ExprProgram::Op::Sqr, base);
+            }
+            return neg_exp
+                       ? emit_binary(ExprProgram::Op::Div, make_const(1.0), acc)
+                       : acc;
+          }
+        }
+        if (ca) {
+          if (va == 2.0) {
+            constexpr double kLn2 = 0.69314718055994530942;
+            return emit_unary(
+                ExprProgram::Op::Exp,
+                emit_binary(ExprProgram::Op::Mul, b, make_const(kLn2)));
+          }
+          if (va == 2.71828182845904523536) {
+            return emit_unary(ExprProgram::Op::Exp, b);
           }
         }
         break;
@@ -1639,19 +1708,31 @@ std::shared_ptr<const ExprProgram> ExprProgram::compile(
   prog->n_parm_instrs_ =
       static_cast<int>(prog->instrs_.size()) - prog->n_const_instrs_;
 
+  // Group Tier-3 loads (State/Cvar/Lc) contiguously right after Parm so
+  // eval_reg_tile executes in a single contiguous run per node/mode.
   for (size_t nid = 0; nid < dag.size(); ++nid) {
     if (!reachable[nid]) continue;
     const auto &nd = dag[nid];
-    if (nd.op == Op::Const || nd.op == Op::Parm) continue;
+    if (nd.op != Op::State && nd.op != Op::Cvar && nd.op != Op::Lc) continue;
+    const uint32_t reg = static_cast<uint32_t>(prog->instrs_.size());
+    prog->instrs_.push_back(Instr{nd.op, reg, nd.a, 0, 0});
+    old_to_reg[nid] = reg;
+  }
+
+  for (size_t nid = 0; nid < dag.size(); ++nid) {
+    if (!reachable[nid]) continue;
+    const auto &nd = dag[nid];
+    if (nd.op == Op::Const || nd.op == Op::Parm ||
+        nd.op == Op::State || nd.op == Op::Cvar || nd.op == Op::Lc) {
+      continue;
+    }
     const uint32_t reg = static_cast<uint32_t>(prog->instrs_.size());
     Instr ins{};
     ins.op = nd.op;
     ins.dst = reg;
     switch (nd.op) {
-      case Op::State:
-      case Op::Cvar:
-      case Op::Lc:
-        ins.a = nd.a;
+      case Op::Time:
+        prog->uses_time_ = true;
         break;
       case Op::Neg:
       case Op::Not:
@@ -1703,6 +1784,8 @@ std::shared_ptr<const ExprProgram> ExprProgram::compile(
       case Op::And:
       case Op::Or:
       case Op::TimeMod:
+        prog->uses_time_ = true;
+        prog->uses_time_mod_ = true;
         ins.a = old_to_reg[nd.a];
         ins.b = old_to_reg[nd.b];
         break;
@@ -1820,6 +1903,164 @@ std::string fmt_fp64_lit(double v, bool is_msl, const char *rz_arg) {
   const std::string ctor = is_msl ? "metal::float2(" : "vec2<f32>(";
   return ctor + fmt_f32_lit(hi, is_msl, rz_arg) + ", " +
          fmt_f32_lit(lo, is_msl, rz_arg) + ")";
+}
+
+/// @brief Emit slim WGSL sweep arena bindings and f32-only helpers (no fp64 emulation).
+void emit_wgsl_preamble_slim(std::ostringstream &os) {
+  os << R"WGSL(// Auto-generated WGSL compute kernel (slim f32) from ExprProgram
+struct DirectoryUBO {
+  dims: vec4<u32>,
+  counts: vec4<u32>,
+  flags: vec4<u32>,
+  tables_off: vec4<u32>,
+  feat_tables_off: vec4<u32>,
+  scratch_off: vec4<u32>,
+  feat_cfg: vec4<u32>,
+  band_bits: vec4<u32>,
+};
+
+struct PushConstants {
+  idx0: u32, idx1: u32, idx2: u32, idx3: u32,
+  u0: u32, u1: u32, f0: u32, f1: u32,
+  u2: u32, u3: u32, pad0: u32, pad1: u32,
+  pad2: u32, pad3: u32, pad4: u32, pad5: u32,
+};
+
+@group(0) @binding(0) var<storage, read> static_words: array<u32>;
+@group(0) @binding(1) var<storage, read_write> sim_words: array<u32>;
+@group(0) @binding(2) var<storage, read_write> mf_words: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out_words: array<u32>;
+@group(0) @binding(4) var<storage, read_write> flags_words: array<atomic<u32>>;
+@group(0) @binding(5) var<uniform> ubo: DirectoryUBO;
+@group(0) @binding(6) var<uniform> pc: PushConstants;
+
+const K_SUBNET_DESC_WORDS: u32 = 64u;
+
+fn runtime_zero_u32() -> u32 { return ubo.scratch_off.x; }
+fn sn_desc(s: u32, field: u32) -> u32 {
+  return static_words[ubo.tables_off.x + s * K_SUBNET_DESC_WORDS + field];
+}
+fn sim_f32(off: u32) -> f32 { return bitcast<f32>(sim_words[off]); }
+fn sim_store_f32(off: u32, v: f32) { sim_words[off] = bitcast<u32>(v); }
+fn flag_mark_nonfinite(row: u32) {
+  atomicOr(&flags_words[ubo.scratch_off.x + row], 1u);
+}
+
+fn dfun_stage_offsets(s: u32, stage: u32, x_base_out: ptr<function, u32>, dx_base_out: ptr<function, u32>) {
+  if (stage == 0u) {
+    *x_base_out = sn_desc(s, 45u);
+    *dx_base_out = sn_desc(s, 47u);
+  } else {
+    *x_base_out = sn_desc(s, 46u);
+    if (stage == 1u || stage == 2u) {
+      *dx_base_out = sn_desc(s, 48u);
+    } else if (stage == 3u) {
+      *dx_base_out = sn_desc(s, 49u);
+    } else {
+      *dx_base_out = sn_desc(s, 50u);
+    }
+  }
+}
+
+fn f32_signbit(x: f32) -> bool { return (bitcast<u32>(x) >> 31u) != 0u; }
+fn f32_isnan(x: f32) -> bool { return (bitcast<u32>(x) & 0x7FFFFFFFu) > 0x7F800000u; }
+fn f32_isinf(x: f32) -> bool { return (bitcast<u32>(x) & 0x7FFFFFFFu) == 0x7F800000u; }
+fn f32_isfinite(x: f32) -> bool { return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u; }
+fn f32_nan(rz: u32) -> f32 { return bitcast<f32>(0x7FC00000u | rz); }
+fn f32_pos_inf(rz: u32) -> f32 { return bitcast<f32>(0x7F800000u | rz); }
+fn f32_neg_inf(rz: u32) -> f32 { return bitcast<f32>(0xFF800000u | rz); }
+
+fn tvb_f64_bits_to_f32(b: vec2<u32>) -> f32 {
+  let lo_w: u32 = b.x;
+  let hi_w: u32 = b.y;
+  let sbit: u32 = (hi_w >> 31u) << 31u;
+  let exp64: i32 = i32((hi_w >> 20u) & 0x7FFu);
+  let fhi: u32 = hi_w & 0xFFFFFu;
+  if (exp64 == 0x7FF) {
+    return bitcast<f32>(sbit | select(0x7F800000u, 0x7FC00000u, (fhi | lo_w) != 0u));
+  }
+  if (exp64 == 0 && fhi == 0u && lo_w == 0u) { return bitcast<f32>(sbit); }
+  let e_unb: i32 = exp64 - 1023;
+  if (e_unb > 127) { return bitcast<f32>(sbit | 0x7F800000u); }
+  if (e_unb < -126) { return bitcast<f32>(sbit); }
+  let m23: u32 = (fhi << 3u) | (lo_w >> 29u);
+  let round_bit: u32 = (lo_w >> 28u) & 1u;
+  return bitcast<f32>((sbit | (u32(e_unb + 127) << 23u) | m23) + round_bit);
+}
+
+fn tvb_fmin_f(a: f32, b: f32, rz: u32) -> f32 {
+  if (f32_isnan(a) || f32_isnan(b)) { return f32_nan(rz); }
+  return select(b, a, a < b);
+}
+fn tvb_fmax_f(a: f32, b: f32, rz: u32) -> f32 {
+  if (f32_isnan(a) || f32_isnan(b)) { return f32_nan(rz); }
+  return select(b, a, a > b);
+}
+fn tvb_sign_f(v: f32) -> f32 {
+  if (f32_isnan(v)) { return v; }
+  if (v > 0.0) { return 1.0; }
+  if (v < 0.0) { return -1.0; }
+  return 0.0;
+}
+fn tvb_copysign_f(a: f32, b: f32) -> f32 {
+  return bitcast<f32>((bitcast<u32>(a) & 0x7FFFFFFFu) | (bitcast<u32>(b) & 0x80000000u));
+}
+fn tvb_fmod_f(a: f32, b: f32, rz: u32) -> f32 {
+  if (f32_isnan(a) || f32_isnan(b) || b == 0.0 || f32_isinf(a)) { return f32_nan(rz); }
+  if (f32_isinf(b)) { return a; }
+  return a - b * trunc(a / b);
+}
+fn tvb_pow_f(b: f32, e: f32, rz: u32) -> f32 {
+  if (e == 0.0) { return 1.0; }
+  if (b == 1.0) { return 1.0; }
+  if (f32_isnan(b) || f32_isnan(e)) { return f32_nan(rz); }
+  if (f32_isinf(e)) {
+    let ab: f32 = abs(b);
+    if (ab == 1.0) { return 1.0; }
+    if (e > 0.0) { return select(0.0, f32_pos_inf(rz), ab > 1.0); }
+    return select(0.0, f32_pos_inf(rz), ab < 1.0);
+  }
+  if (b == 0.0) { return select(f32_pos_inf(rz), 0.0, e > 0.0); }
+  if (f32_isinf(b) && b < 0.0) {
+    let ei: f32 = round(e);
+    let odd: bool = (ei == e) && (round(ei * 0.5) != ei * 0.5);
+    let mag: f32 = select(0.0, f32_pos_inf(rz), e > 0.0);
+    return select(mag, -mag, odd);
+  }
+  if (b < 0.0) {
+    let ei: f32 = round(e);
+    if (ei == e) {
+      let r: f32 = exp(e * log(-b));
+      let h: f32 = ei * 0.5;
+      return select(r, -r, round(h) != h);
+    }
+    return f32_nan(rz);
+  }
+  return pow(b, e);
+}
+fn tvb_expm1_f(x: f32) -> f32 {
+  if (f32_isnan(x)) { return x; }
+  if (abs(x) <= 0.25) {
+    return x * (1.0 + x * (0.5 + x * (0.1666666716337204 + x * (
+        0.0416666679084301 + x * (0.008333333767950535 + x * 0.0013888889225199819)))));
+  }
+  return exp(x) - 1.0;
+}
+fn tvb_log1p_f(x: f32, rz: u32) -> f32 {
+  if (f32_isnan(x) || x < -1.0) { return f32_nan(rz); }
+  if (x == -1.0) { return f32_neg_inf(rz); }
+  if (abs(x) <= 0.25) {
+    let z: f32 = x / (2.0 + x);
+    let z2: f32 = z * z;
+    return 2.0 * z * (1.0 + z2 * (0.3333333432674408 + z2 * (
+        0.20000000298023224 + z2 * 0.1428571492433548)));
+  }
+  if (f32_isinf(x)) { return x; }
+  if (x >= 1.0e7) { return log(x); }
+  let u: f32 = 1.0 + x;
+  return log(u) * (x / (u - 1.0));
+}
+)WGSL";
 }
 
 /// @brief Emit the shared WGSL sweep arena bindings, IEEE-754 f32 helpers, and `fp64` emulation preamble.
@@ -3609,11 +3850,27 @@ std::string emit_expr_instr_rhs(const ExprProgram::Instr &ins, bool is_msl,
 /// @return Full compute shader source implementing dual `use_ds64` branches and non-finite flag tracking.
 std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
                                    int n_svar, int n_cvar, int n_parm,
-                                   int n_lc_channels) {
+                                   int n_lc_channels, bool force_ds64) {
   const int eff_n_svar = (n_svar > 0) ? n_svar : prog.n_svar();
   const int eff_n_cvar = (n_cvar >= 0) ? n_cvar : prog.n_cvar();
   const int eff_n_parm = (n_parm >= 0) ? n_parm : prog.n_parm();
   const int eff_n_lc = (n_lc_channels >= 0) ? n_lc_channels : prog.n_lc();
+
+  const bool uses_time = prog.uses_time();
+  const bool uses_time_mod = prog.uses_time_mod();
+  bool need_fp64_preamble = force_ds64 || uses_time_mod;
+  if (!need_fp64_preamble) {
+    for (const auto &ins : prog.instrs()) {
+      if (ins.op == ExprProgram::Op::Log10 ||
+          ins.op == ExprProgram::Op::Cbrt ||
+          ins.op == ExprProgram::Op::Erf ||
+          ins.op == ExprProgram::Op::Erfc ||
+          ins.op == ExprProgram::Op::Hypot) {
+        need_fp64_preamble = true;
+        break;
+      }
+    }
+  }
 
   std::ostringstream os;
   if (is_msl) {
@@ -3651,12 +3908,21 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
           "  const uint lc_base = sn_desc(s, 58u, ubo, static_words);\n"
           "  const uint nm_total = n_nodes * n_modes;\n"
           "  const uint total = nm_total * B_batch;\n"
-          "  const uint step_g = nwg.x * 64u;\n"
-          "  const bool use_ds64 = (ubo.flags.w & 1u) != 0u;\n"
-          "  const fp64 t_ms_64 = tvb_f64_bits_to_fp64(pc.f0, pc.f1, rz);\n"
-          "  const float t_ms_f32 = fp64_to_float(t_ms_64);\n";
+          "  const uint step_g = nwg.x * 64u;\n";
+    if (uses_time_mod || (uses_time && force_ds64)) {
+      os << "  const fp64 t_ms_64 = tvb_f64_bits_to_fp64(pc.f0, pc.f1, rz);\n";
+      if (!force_ds64) {
+        os << "  const float t_ms_f32 = fp64_to_float(t_ms_64);\n";
+      }
+    } else if (uses_time) {
+      os << "  const float t_ms_f32 = fp64_to_float(tvb_f64_bits_to_fp64(pc.f0, pc.f1, rz));\n";
+    }
   } else {
-    emit_wgsl_preamble(os);
+    if (need_fp64_preamble) {
+      emit_wgsl_preamble(os);
+    } else {
+      emit_wgsl_preamble_slim(os);
+    }
     os << "\n@compute @workgroup_size(64, 1, 1)\n"
           "fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {\n"
           "  let s: u32 = pc.idx0;\n"
@@ -3679,10 +3945,19 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
           "  let lc_base: u32 = sn_desc(s, 58u);\n"
           "  let nm_total: u32 = n_nodes * n_modes;\n"
           "  let total: u32 = nm_total * B_batch;\n"
-          "  let step_g: u32 = nwg.x * 64u;\n"
-          "  let use_ds64: bool = (ubo.flags.w & 1u) != 0u;\n"
-          "  let t_ms_64: fp64 = tvb_f64_bits_to_fp64(vec2<u32>(pc.f0, pc.f1), rz);\n"
-          "  let t_ms_f32: f32 = fp64_to_float(t_ms_64);\n";
+          "  let step_g: u32 = nwg.x * 64u;\n";
+    if (uses_time_mod || (uses_time && force_ds64)) {
+      os << "  let t_ms_64: fp64 = tvb_f64_bits_to_fp64(vec2<u32>(pc.f0, pc.f1), rz);\n";
+      if (!force_ds64) {
+        os << "  let t_ms_f32: f32 = fp64_to_float(t_ms_64);\n";
+      }
+    } else if (uses_time) {
+      if (need_fp64_preamble) {
+        os << "  let t_ms_f32: f32 = fp64_to_float(tvb_f64_bits_to_fp64(vec2<u32>(pc.f0, pc.f1), rz));\n";
+      } else {
+        os << "  let t_ms_f32: f32 = tvb_f64_bits_to_f32(vec2<u32>(pc.f0, pc.f1));\n";
+      }
+    }
   }
 
   auto emit_branch = [&](bool use_ds64) {
@@ -3799,11 +4074,8 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
     os << "    }\n";
   };
 
-  os << "  if (!use_ds64) {\n";
-  emit_branch(false);
-  os << "  } else {\n";
-  emit_branch(true);
-  os << "  }\n}\n";
+  emit_branch(force_ds64);
+  os << "}\n";
   return os.str();
 }
 
@@ -3812,17 +4084,19 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
 /// @brief Out-of-line implementation dispatching WGSL sweep-kernel generation to `emit_sweep_kernel_impl()`.
 std::string ExprProgram::emit_wgsl_sweep_kernel(int n_svar, int n_cvar,
                                                 int n_parm,
-                                                int n_lc_channels) const {
+                                                int n_lc_channels,
+                                                bool force_ds64) const {
   return emit_sweep_kernel_impl(*this, /*is_msl=*/false, n_svar, n_cvar, n_parm,
-                                n_lc_channels);
+                                n_lc_channels, force_ds64);
 }
 
 /// @brief Out-of-line implementation dispatching Metal 2.3 MSL sweep-kernel generation to `emit_sweep_kernel_impl()`.
 std::string ExprProgram::emit_msl_sweep_kernel(int n_svar, int n_cvar,
                                                int n_parm,
-                                               int n_lc_channels) const {
+                                               int n_lc_channels,
+                                               bool force_ds64) const {
   return emit_sweep_kernel_impl(*this, /*is_msl=*/true, n_svar, n_cvar, n_parm,
-                                n_lc_channels);
+                                n_lc_channels, force_ds64);
 }
 
 }  // namespace tvb::models

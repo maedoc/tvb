@@ -766,6 +766,102 @@ Next-Generation & Mean-Field Models
       `Reproduce Aquilué-Llorens, Goldman and Destexhe 2024 High-Density AdEx State Maps`_
 
 
+.. figure:: figures/reproduce_Rabuffo_2025_neuronal_cascades_brain_dynamics.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproducing Rabuffo et al. (2025/2026): Biophysically Inspired Ion-Exchange Mean-Field Model`_
+
+      `Reproducing Rabuffo et al. (2025/2026): Biophysically Inspired Ion-Exchange Mean-Field Model`_
+
+
+.. figure:: figures/reproduce_Byrne_2022_mean_field_synaptic_kinetics.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproducing Byrne et al. (2022): Mean-Field Models for EEG/MEG — From Oscillations to Waves`_
+
+      `Reproducing Byrne et al. (2022): Mean-Field Models for EEG/MEG — From Oscillations to Waves`_
+
+
+.. figure:: figures/reproduce_Taher_2020_exact_neural_mass_working_memory.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproducing Taher et al. (2020): Exact Neural Mass Model for Synaptic-Based Working Memory`_
+
+      `Reproducing Taher et al. (2020): Exact Neural Mass Model for Synaptic-Based Working Memory`_
+
+
+.. figure:: figures/reproduce_Roberts_2019_metastable_brain_waves.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproducing Roberts et al. (2019): Metastable Brain Waves on the Human Connectome`_
+
+      `Reproducing Roberts et al. (2019): Metastable Brain Waves on the Human Connectome`_
+
+
+.. figure:: figures/reproduce_Kong_2021_sensory_motor_hierarchy_dmf.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproducing Kong et al. (2021): Sensory-Motor Cortices Shape Functional Connectivity Dynamics`_
+
+      `Reproducing Kong et al. (2021): Sensory-Motor Cortices Shape Functional Connectivity Dynamics`_
+
+
+.. figure:: figures/reproduce_Ponce_Alvarez_2024_hopf_whole_brain_tutorial.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproducing Ponce-Alvarez & Deco (2024): The Hopf Whole-Brain Model and Its Linear Approximation`_
+
+      `Reproducing Ponce-Alvarez & Deco (2024): The Hopf Whole-Brain Model and Its Linear Approximation`_
+
+
+.. figure:: figures/reproduce_Breyton_2025_spatiotemporal_brain_complexity.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproducing Breyton et al. (2025): Spatiotemporal Brain Complexity & Fluidity`_
+
+      `Reproducing Breyton et al. (2025): Spatiotemporal Brain Complexity & Fluidity`_
+
+
+.. figure:: figures/reproduce_Luppi_2022_synergistic_workspace_consciousness.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproducing Luppi et al. (2022): Distinct but Convergent Paths to Unconsciousness`_
+
+      `Reproducing Luppi et al. (2022): Distinct but Convergent Paths to Unconsciousness`_
+
+
+.. figure:: figures/reproduce_Coronel_Oliveros_2021_cholinergic_whole_brain.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproducing Coronel-Oliveros et al. (2021): Cholinergic Neuromodulation of Inhibitory Interneurons`_
+
+      `Reproducing Coronel-Oliveros et al. (2021): Cholinergic Neuromodulation of Inhibitory Interneurons`_
+
+
+.. figure:: figures/reproduce_Stasinski_2024_heterogeneous_conductance_nmm.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproducing Stasinski et al. (2024): Homeodynamic Feedback Inhibition Control in Whole-Brain Simulations`_
+
+      `Reproducing Stasinski et al. (2024): Homeodynamic Feedback Inhibition Control in Whole-Brain Simulations`_
+
+
+.. figure:: figures/reproduce_Pascoa_dos_Santos_2023_ei_homeostasis_criticality.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproducing Páscoa dos Santos et al. (2023): E–I Homeostasis & Criticality in Lesioned Cortical Networks`_
+
+      `Reproducing Páscoa dos Santos et al. (2023): E–I Homeostasis & Criticality in Lesioned Cortical Networks`_
+
+
+.. figure:: figures/reproduce_Momi_2023_tms_evoked_propagation_connectome.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproducing Momi et al. (2023): TMS-Evoked Propagation Through the Human Connectome`_
+
+      `Reproducing Momi et al. (2023): TMS-Evoked Propagation Through the Human Connectome`_
+
+
 Parameter Fitting and Autodiff
 ------------------------------
 
@@ -887,6 +983,14 @@ Parameter Fitting and Autodiff
       :target: `Reproduce Delabays et al. 2025 Hypergraph Reconstruction from Dynamics (THIS)`_
 
       `Reproduce Delabays et al. 2025 Hypergraph Reconstruction from Dynamics (THIS)`_
+
+
+.. figure:: figures/reproduce_Idesis_2024_stroke_generative_effective_connectivity.png
+      :width: 200px
+      :figclass: demo-figure
+      :target: `Reproducing Idesis et al. (2024): Generative Effective Connectivity in Stroke`_
+
+      `Reproducing Idesis et al. (2024): Generative Effective Connectivity in Stroke`_
 
 
 Simulation-Based Inference

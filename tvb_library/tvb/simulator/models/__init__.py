@@ -162,6 +162,12 @@ def _delay_model_imports():
             setattr(_Module, model.value, _delay_import_one(mod, model.value))
     # Dynamic-architecture Neural ODE neural mass model (outside fixed-equation ModelsEnum)
     setattr(_Module, "NeuralODE", _delay_import_one("neural_ode", "NeuralODE"))
+    setattr(_Module, "ExprModel", _delay_import_one("expr_model", "ExprModel"))
+    setattr(
+        _Module,
+        "compute_model_observables",
+        _delay_import_one("expr_model", "compute_model_observables"),
+    )
     # register module object
     import sys
     module._module = sys.modules[module.__name__]

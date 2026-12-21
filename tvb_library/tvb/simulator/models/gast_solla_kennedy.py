@@ -87,7 +87,7 @@ class GastSollaKennedy(Model):
 
     .. [Gast_Solla_Kennedy_2024] Gast, R., Solla, S. A., & Kennedy, A. (2024).
         Neural heterogeneity controls computations in spiking neural networks.
-        *PNAS*, 121(22), e2311885121.
+        *PNAS*, 121(3), e2311885121.
     """
 
     # ---------------------------------------------------------------------- #

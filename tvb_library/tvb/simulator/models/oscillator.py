@@ -362,18 +362,22 @@ class Generic2dOscillator(Model):
         # [State_variables, nodes]
         c_0 = coupling[0, :]
 
-        tau = self.tau
-        I = self.I
-        a = self.a
-        b = self.b
-        c = self.c
-        d = self.d
-        e = self.e
-        f = self.f
-        g = self.g
-        beta = self.beta
-        alpha = self.alpha
-        gamma = self.gamma
+        def _align(p):
+            p = numpy.asarray(p)
+            return p[:, numpy.newaxis] if (V.ndim == 2 and p.ndim == 1 and p.shape[0] == V.shape[0] and p.size > 1) else p
+
+        tau = _align(self.tau)
+        I = _align(self.I)
+        a = _align(self.a)
+        b = _align(self.b)
+        c = _align(self.c)
+        d = _align(self.d)
+        e = _align(self.e)
+        f = _align(self.f)
+        g = _align(self.g)
+        beta = _align(self.beta)
+        alpha = _align(self.alpha)
+        gamma = _align(self.gamma)
 
         lc_0 = local_coupling * V
 

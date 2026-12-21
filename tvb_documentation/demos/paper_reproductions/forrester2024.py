@@ -35,6 +35,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy import optimize, signal
 
+from tvb.analyzers.fmri_balloon import BALLOON_PRESETS
+from tvb.analyzers.phase_synchrony import compute_gim_matrix
 from tvb.basic.neotraits.api import Final, List as TraitList, NArray, Range
 from tvb.simulator import backend, integrators, models, monitors
 from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork, intra
@@ -46,7 +48,7 @@ MEG_BANDS: List[Tuple[str, float, float]] = [
     ("α (8–15 Hz)", 8.0, 15.0),
     ("Low β (15–26 Hz)", 15.0, 26.0),
     ("High β (26–35 Hz)", 26.0, 35.0),
-    ("Low γ (25–50 Hz)", 25.0, 50.0),
+    ("Low γ (35–50 Hz)", 35.0, 50.0),
     ("Mid γ (50–76 Hz)", 50.0, 76.0),
     ("High γ (76–120 Hz)", 76.0, 120.0),
 ]
@@ -214,7 +216,12 @@ def _build_local_jacobian_14(
     kv_ei: float = 0.0,
     kv_ie: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Exact 14x14 neural+synaptic Jacobian (s^-1) and coupling matrix C (Paper Eqs. 20, 25–26)."""
+    """Zero-delay (T_ij=0) shunted 14x14 neural+synaptic Jacobian (s^-1) and coupling matrix C.
+
+    Matches the local and coupling blocks of Paper Eqs. (20), (25)–(26) including
+    shunting terms (matching ``NextGenQIFGapExpr``), but omits axonal delay factors
+    ``exp(-lambda * T_ij)``.
+    """
     re, ve, ri, vi = solve_homogeneous_fixed_point(k_ext, kv_ee, kv_ii)
     tau_e, tau_i = 0.011, 0.012
     a_ee, a_ei, a_ie, a_ii, a_ext = 50.0, 40.0, 50.0, 40.0, 40.0
@@ -325,8 +332,11 @@ def run_qif_sim(dk68: Dict[str, object], sim_len_ms: float = 30000.0, **kwargs) 
     r_e, v_e, bw_v, bw_q = [y[:, k, :, 0].astype(np.float64) for k in range(4)]
     w_e = np.pi * 0.011 * r_e + 1j * v_e
     z_e = (1.0 - np.conj(w_e)) / (1.0 + np.conj(w_e))
-    rho, v0, te = 0.34, 0.02, 0.04
-    k1, k2, k3 = 4.3 * 40.3 * rho * te, 25.0 * rho * te, 1.0 - 0.5
+    bw = BALLOON_PRESETS["stephan2007_3t"]
+    rho, v0, te = bw["E0"], 0.02, bw["TE"]
+    k1 = 4.3 * bw["nu0"] * rho * te
+    k2 = bw["r0"] * rho * te
+    k3 = 1.0 - bw["epsilon"]  # Stephan 2007 3T: epsilon=0.5 => k3=0.5
     bold = v0 * (k1 * (1.0 - bw_q) + k2 * (1.0 - bw_q / np.maximum(bw_v, 1e-3)) + k3 * (1.0 - bw_v))
     return {"t_s": t_ms / 1000.0, "R_e": r_e, "V_e": v_e, "Z_e": z_e, "bold": bold, "backend": sim.backend}
 
@@ -341,26 +351,17 @@ def _bandpass(ts_tn: np.ndarray, fs: float, lo: float, hi: float) -> np.ndarray:
 
 
 def compute_gim_fc(ts_tn: np.ndarray, fs: float, lo: float, hi: float) -> np.ndarray:
-    """Global Interaction Measure (GIM, Eq. 15) FC matrix across one frequency band."""
-    filt = _bandpass(ts_tn, fs, lo, hi)
-    n_t, n = filt.shape
-    win = np.hanning(n_t)[:, None]
-    spec = np.fft.rfft(filt * win, axis=0)
-    freqs = np.fft.rfftfreq(n_t, d=1.0 / fs)
-    mask = (freqs >= lo) & (freqs <= min(hi, 0.49 * fs))
-    if not np.any(mask):
-        return np.zeros((n, n))
-    s_band = spec[mask]
-    csd = (s_band.T @ np.conj(s_band)) / max(s_band.shape[0], 1)
-    re_diag = np.maximum(np.real(np.diag(csd)), 1e-12)
-    denom_pair = np.outer(re_diag, re_diag)
-    c_r, c_i = np.real(csd), np.imag(csd)
-    denom = denom_pair * np.maximum(1.0 - (c_r ** 2) / denom_pair, 1e-6)
-    gim = (c_i ** 2) / denom
-    gim = np.nan_to_num(gim, nan=0.0, posinf=0.0, neginf=0.0)
-    np.fill_diagonal(gim, 0.0)
-    mx = gim.max()
-    return gim / mx if mx > 0 else gim
+    """Global Interaction Measure (GIM, Eq. 15) FC matrix across one frequency band.
+
+    Delegates to ``tvb.analyzers.phase_synchrony.compute_gim_matrix`` using 1.0 s
+    Hanning-windowed epochs with 50% overlap (matching Paper p. 9) and NO single-outlier
+    max-normalization, returning raw bivariate GIM values in ``[0, 1]``.
+    """
+    hi_c = min(hi, 0.49 * fs)
+    if lo >= hi_c:
+        n = ts_tn.shape[1]
+        return np.zeros((n, n), dtype=np.float64)
+    return compute_gim_matrix(ts_tn, fs=fs, fmin=lo, fmax=hi_c, epoch_s=1.0, overlap=0.5)
 
 
 def compute_plv(phases_tn: np.ndarray) -> np.ndarray:
@@ -372,9 +373,9 @@ def compute_plv(phases_tn: np.ndarray) -> np.ndarray:
 
 
 def _pearson_dist(a: np.ndarray, b: np.ndarray, include_mean_offset: bool = True) -> float:
-    """Pearson distance with optional mean-offset penalty (Paper Eq. 18).
+    """Pearson distance with squared mean-offset penalty (Paper Eq. 18).
 
-    When ``include_mean_offset=True``, returns ``(1 - r) + |mean(a_iu) - mean(b_iu)|``
+    When ``include_mean_offset=True``, returns ``(1 - r) + (mean(a_iu) - mean(b_iu))**2``
     computed over the strictly upper-triangular entries.
     """
     iu = np.triu_indices(a.shape[0], k=1)
@@ -383,16 +384,17 @@ def _pearson_dist(a: np.ndarray, b: np.ndarray, include_mean_offset: bool = True
     r = 0.0 if np.isnan(r) else float(r)
     dist = 1.0 - r
     if include_mean_offset:
-        dist += float(abs(np.mean(au) - np.mean(bu)))
+        dist += float((np.mean(au) - np.mean(bu)) ** 2)
     return dist
 
 
 def _wsf_clustering(sc: np.ndarray, fc: np.ndarray) -> float:
     """Node-averaged multiplex structure–function clustering C_wsf (Eq. 19).
 
-    Enforces ``k != j`` by zeroing the complement diagonal, uses ``sc_n.T`` to
-    close triangles across structural neighbors ``(j, k)`` of each node ``i``,
-    and averages ``num_i / den_i`` across nodes with non-zero denominator.
+    Matches Paper Eq. (19) ``w_ij^[1] w_jk^[2] w_ki^[1] (1 - w_jk^[1])`` in directed
+    matrix form ``sc_n @ w_comp @ sc_n`` with ``k != j`` enforced via zeroing the
+    complement diagonal, and averages ``num_i / den_i`` over nodes with non-zero
+    denominator.
     """
     sc_n = np.array(sc, dtype=np.float64, copy=True)
     sc_n /= sc_n.max() + 1e-12
@@ -402,10 +404,29 @@ def _wsf_clustering(sc: np.ndarray, fc: np.ndarray) -> float:
     comp = 1.0 - sc_n
     np.fill_diagonal(comp, 0.0)
     w_comp = fc_n * comp
-    num_i = np.diag(sc_n @ w_comp @ sc_n.T)
-    den_i = np.diag(sc_n @ comp @ sc_n.T)
+    num_i = np.diag(sc_n @ w_comp @ sc_n)
+    den_i = np.diag(sc_n @ comp @ sc_n)
     valid = den_i > 1e-12
     return float(np.mean(num_i[valid] / den_i[valid])) if np.any(valid) else 0.0
+
+
+def compute_bold_fc(bold_tn: np.ndarray, fs_hz: float, burn_in_s: float = 12.0) -> np.ndarray:
+    """Compute detrended, bandpassed BOLD functional connectivity after burn-in."""
+    cut = min(int(burn_in_s * fs_hz), int(len(bold_tn) * 0.45))
+    b_tail = bold_tn[cut:] if len(bold_tn) - cut >= 200 else bold_tn
+    b_det = signal.detrend(b_tail - b_tail.mean(axis=0, keepdims=True), axis=0, type="linear")
+    ds_factor = max(1, int(fs_hz / 10.0))
+    b_ds = b_det[::ds_factor]
+    fs_ds = fs_hz / ds_factor
+    dur_s = len(b_ds) / fs_ds
+    lo_hz = max(0.05, 1.5 / max(dur_s, 1.0))
+    hi_hz = min(0.35, 0.45 * fs_ds)
+    b_filt = _bandpass(b_ds, fs_ds, lo_hz, hi_hz) if (lo_hz < hi_hz and len(b_ds) > 30) else b_ds
+    with np.errstate(invalid="ignore", divide="ignore"):
+        fc = np.corrcoef(b_filt.T)
+    fc = np.nan_to_num(fc, nan=0.0)
+    np.fill_diagonal(fc, 0.0)
+    return fc
 
 
 def compute_dfc_bold(bold_tn: np.ndarray, fs_hz: float = 500.0, burn_in_s: float = 10.0) -> Tuple[np.ndarray, np.ndarray]:
@@ -479,21 +500,27 @@ def run_eigenmode_analysis(
     j_mode_order = np.argsort(lead_re)[::-1]
     j_re_modes = evecs[:, j_mode_order] * lead_amp[j_mode_order][None, :]
 
-    def _rescale_to_target(mat: np.ndarray) -> np.ndarray:
-        iu = np.triu_indices(n, k=1)
-        m_std = float(np.std(mat[iu]))
-        t_std = float(np.std(target_fc[iu]))
-        if m_std < 1e-12:
-            return np.zeros_like(mat)
-        return (mat - np.mean(mat[iu])) * (t_std / m_std) + np.mean(target_fc[iu])
+    iu = np.triu_indices(n, k=1)
+    target_u = target_fc[iu]
+
+    def _fit_ols_dist(basis_cols: List[np.ndarray]) -> float:
+        x_mat = np.column_stack(basis_cols)
+        ones = np.ones((len(target_u), 1), dtype=np.float64)
+        design = np.hstack([x_mat, ones])
+        coef, *_ = np.linalg.lstsq(design, target_u, rcond=None)
+        pred = design @ coef
+        mat = np.zeros((n, n), dtype=np.float64)
+        mat[iu] = pred
+        mat[(iu[1], iu[0])] = pred
+        return _pearson_dist(mat, target_fc, include_mean_offset=True)
 
     def _cum_err(modes: np.ndarray, idxs: Sequence[int]) -> np.ndarray:
-        acc = np.zeros((n, n))
+        cols: List[np.ndarray] = []
         errs = []
         for idx in idxs:
             v = modes[:, idx]
-            acc += np.outer(v, v)
-            errs.append(_pearson_dist(_rescale_to_target(acc), target_fc, include_mean_offset=True))
+            cols.append(np.outer(v, v)[iu])
+            errs.append(_fit_ols_dist(cols))
         return np.array(errs)
 
     k_modes = min(20, n)
@@ -501,16 +528,14 @@ def run_eigenmode_analysis(
     err_lam = _cum_err(evecs, list(range(k_modes)))
     err_rnd = _cum_err(evecs, list(rng.permutation(n)[:k_modes]))
     err_jac = _cum_err(j_re_modes, list(range(k_modes)))
-    chosen, rem, acc, err_opt = [], list(range(n)), np.zeros((n, n)), []
+    chosen, rem, cols_opt, err_opt = [], list(range(n)), [], []
+    mode_u = [np.outer(evecs[:, idx], evecs[:, idx])[iu] for idx in range(n)]
     for _ in range(k_modes):
-        best_i = min(
-            rem,
-            key=lambda idx: _pearson_dist(_rescale_to_target(acc + np.outer(evecs[:, idx], evecs[:, idx])), target_fc),
-        )
+        best_i = min(rem, key=lambda idx: _fit_ols_dist(cols_opt + [mode_u[idx]]))
         chosen.append(best_i)
         rem.remove(best_i)
-        acc = acc + np.outer(evecs[:, best_i], evecs[:, best_i])
-        err_opt.append(_pearson_dist(_rescale_to_target(acc), target_fc))
+        cols_opt.append(mode_u[best_i])
+        err_opt.append(_fit_ols_dist(cols_opt))
     return {
         "evals": evals,
         "evecs": evecs,
@@ -547,8 +572,8 @@ def run_gap_junction_comparison(dk68: Dict[str, object], sim_len_ms: float = 300
 
     t_w, wsf_no = _wsf_series(no_gap["R_e"])
     _, wsf_yes = _wsf_series(with_gap["R_e"])
-    dfc_v_no, dfc_l_no = compute_dfc_bold(no_gap["bold"], fs_hz=fs, burn_in_s=10.0)
-    dfc_v_yes, dfc_l_yes = compute_dfc_bold(with_gap["bold"], fs_hz=fs, burn_in_s=10.0)
+    dfc_v_no, dfc_l_no = compute_dfc_bold(no_gap["bold"], fs_hz=fs, burn_in_s=12.0)
+    dfc_v_yes, dfc_l_yes = compute_dfc_bold(with_gap["bold"], fs_hz=fs, burn_in_s=12.0)
     return {
         "no_gap": no_gap, "with_gap": with_gap, "fs": fs,
         "t_wsf": t_w, "wsf_no": wsf_no, "wsf_yes": wsf_yes,
@@ -647,7 +672,7 @@ def plot_fig3_eigenmodes(dk68: Dict[str, object], eig_res: Dict[str, object]) ->
         v = evecs[:, k]
         # Avoid amplifying 1e-16 floating-point noise in the constant Perron–Frobenius mode
         if np.ptp(v) < 1e-6:
-            v_plot = np.full_like(v, float(np.sign(np.mean(v)) * np.mean(np.abs(v))))
+            v_plot = np.full_like(v, float(np.mean(np.abs(v))))
         else:
             v_plot = v
         outer = np.outer(v_plot, v_plot)
@@ -690,7 +715,7 @@ def plot_fig4_stability(eig_res: Dict[str, object]) -> plt.Figure:
     axes[1].scatter(np.real(eig_res["j_evals"]), np.imag(eig_res["j_evals"]), s=14, alpha=0.72, color="#9467bd")
     axes[1].axvline(0, color="#d62728", ls="--", lw=1.0)
     axes[1].set_xlabel(r"Re($\mu$) ($\mathrm{s}^{-1}$)"); axes[1].set_ylabel(r"Im($\mu$) ($\mathrm{s}^{-1}$)")
-    axes[1].set_title(rf"B  14D/Node Network Jacobian ($k_{{\mathrm{{ext}}}}={eig_res['k_ext']:g}$)", fontweight="bold")
+    axes[1].set_title(rf"B  Zero-Delay 14D/Node Jacobian ($T_{{ij}}=0,\ k_{{\mathrm{{ext}}}}={eig_res['k_ext']:g}$)", fontweight="bold")
     axes[1].grid(alpha=0.25)
     fig.suptitle("Forrester et al. (2024) Fig. 4 — Linear Stability & Eigenmode Ordering", fontsize=11.5, fontweight="bold")
     fig.tight_layout()
@@ -717,7 +742,7 @@ def plot_fig5_timeseries(sim_res: Dict[str, np.ndarray], dk68: Dict[str, object]
     gs = fig.add_gridspec(4, 2, hspace=0.48, wspace=0.24, top=0.88, bottom=0.07, left=0.08, right=0.97)
     vars_ = [
         ("R_e", r"$R_E$ ($\mathrm{s}^{-1}$)", "a", "b"),
-        ("V_e", r"$V_E$ (norm. mV)", "c", "d"),
+        ("V_e", r"$V_E$ (dimensionless)", "c", "d"),
         ("Z_abs", r"$|Z_E|$ (–)", "e", "f"),
     ]
     handles = None
@@ -755,12 +780,17 @@ def plot_fig6_fc_methods(sim_res: Dict[str, np.ndarray]) -> plt.Figure:
     plv_z = compute_plv(np.angle(z_sub))
     gim_a = compute_gim_fc(r_sub, fs, 8.0, 15.0)
     fig, axes = plt.subplots(1, 3, figsize=(12.4, 3.8))
-    for ax, mat, title in zip(axes, (plv_r, plv_z, gim_a), ("a  Hilbert PLV ($R_E$)", "b  Kuramoto PLV (arg $Z_E$)", "c  GIM (α band)")):
+    for ax, mat, title in zip(axes, (plv_r, plv_z, gim_a), ("a  Hilbert PLV ($R_E$)", "b  Kuramoto PLV (arg $Z_E$, un-bandpassed)*", "c  GIM (α band, 1 s epochs)")):
         im = ax.imshow(mat, cmap="viridis", vmin=0.0, vmax=1.0)
-        ax.set_title(title, fontweight="bold"); ax.set_xlabel("Region"); ax.set_ylabel("Region")
+        ax.set_title(title, fontweight="bold", fontsize=9.5); ax.set_xlabel("Region"); ax.set_ylabel("Region")
         fig.colorbar(im, ax=ax, shrink=0.82)
+    fig.text(
+        0.5, 0.012,
+        "*Un-bandpassed arg(Z_E) stays pinned between brief downward spikes in this bursting regime, saturating PLV ≈ 0.95–1.0.",
+        ha="center", fontsize=8, color="#4b5563",
+    )
     fig.suptitle("Forrester et al. (2024) Fig. 6 — Simulated Functional Connectivity Estimators", fontsize=11, fontweight="bold")
-    fig.tight_layout()
+    fig.tight_layout(rect=[0, 0.085, 1, 0.95])
     return fig
 
 
@@ -775,12 +805,12 @@ def plot_fig7_gap_junctions(res: Dict[str, object]) -> plt.Figure:
             extent=[res["t_wsf"][0], res["t_wsf"][-1], len(MEG_BANDS) - 0.5, -0.5],
         )
         ax.set_yticks(range(len(MEG_BANDS))); ax.set_yticklabels([b[0] for b in MEG_BANDS], fontsize=7)
-        ax.set_xlabel("Window center (s)"); ax.set_title(title, fontweight="bold")
-        fig.colorbar(im, ax=ax, shrink=0.82, label=r"$C_{\mathrm{wsf}}$")
+        ax.set_xlabel("Window center (s)"); ax.set_title(title, fontweight="bold", fontsize=9.5)
+        fig.colorbar(im, ax=ax, shrink=0.82, pad=0.02, label=r"$C_{\mathrm{wsf}}$")
     axes[0, 2].plot(res["t_wsf"], res["wsf_no"].mean(axis=0), label="No gap", color="#1f77b4", lw=1.6)
     axes[0, 2].plot(res["t_wsf"], res["wsf_yes"].mean(axis=0), label="With gap", color="#d62728", lw=1.6)
     axes[0, 2].set_xlabel("Window center (s)"); axes[0, 2].set_ylabel(r"Mean $C_{\mathrm{wsf}}$")
-    axes[0, 2].set_title(r"A(c)  Band-averaged $C_{\mathrm{wsf}}(t)$", fontweight="bold")
+    axes[0, 2].set_title(r"A(c)  Band-averaged $C_{\mathrm{wsf}}(t)$", fontweight="bold", fontsize=9.5)
     axes[0, 2].legend(frameon=False); axes[0, 2].grid(alpha=0.25)
 
     panels_b = (
@@ -790,35 +820,39 @@ def plot_fig7_gap_junctions(res: Dict[str, object]) -> plt.Figure:
     )
     for ax, mat, title, vlim in panels_b:
         im = ax.imshow(mat, cmap="jet", vmin=vlim[0], vmax=vlim[1])
-        ax.set_title(title, fontweight="bold", fontsize=9)
+        ax.set_title(title, fontweight="bold", fontsize=9.5)
         ax.set_xlabel("Time frame"); ax.set_ylabel("Time frame")
-        fig.colorbar(im, ax=ax, shrink=0.82)
+        fig.colorbar(im, ax=ax, shrink=0.82, pad=0.02)
     fig.text(
         0.5, 0.008,
-        "*No-gap LEiDA matrix (paper Fig. 7B(c)) omitted here; B(c) corresponds to paper Fig. 7B(d) after 10 s burn-in, detrending, and bandpassing.",
+        "*No-gap LEiDA matrix (paper Fig. 7B(c)) omitted here; B(c) corresponds to paper Fig. 7B(d) after 12 s burn-in, detrending, and bandpassing.",
         ha="center", fontsize=8, color="#4b5563",
     )
     fig.suptitle("Forrester et al. (2024) Fig. 7 — Gap Junctions & Dynamic Functional Connectivity (Shared Scale)", fontsize=12, fontweight="bold")
-    fig.tight_layout(rect=[0, 0.025, 1, 0.96])
+    fig.tight_layout(w_pad=2.2, rect=[0, 0.025, 1, 0.96])
     return fig
 
 
 def plot_fig8_meg_bands(res: Dict[str, object]) -> plt.Figure:
-    """Fig. 8: 8-band MEG GIM FC near Hopf (k_ext=0.2) vs nonlinear (k_ext=0.5)."""
+    """Fig. 8: 8-band MEG GIM FC (k_ext=0.2 vs k_ext=0.5), epoch-averaged in [0, 1]."""
     fig8, axes = plt.subplots(2, 8, figsize=(16.0, 4.6))
     im = None
+    vmax_all = max(
+        float(np.percentile(m, 98)) for m in (list(res["gim_hopf"]) + list(res["gim_nl"]))
+    )
+    vmax_all = max(vmax_all, 0.1)
     for col, (bname, _, _) in enumerate(MEG_BANDS):
-        im = axes[0, col].imshow(res["gim_hopf"][col], cmap="viridis", vmin=0.0, vmax=1.0)
+        im = axes[0, col].imshow(res["gim_hopf"][col], cmap="viridis", vmin=0.0, vmax=vmax_all)
         axes[0, col].set_title(bname, fontsize=7.5, fontweight="bold")
         axes[0, col].set_xticks([]); axes[0, col].set_yticks([])
-        axes[1, col].imshow(res["gim_nl"][col], cmap="viridis", vmin=0.0, vmax=1.0)
+        axes[1, col].imshow(res["gim_nl"][col], cmap="viridis", vmin=0.0, vmax=vmax_all)
         axes[1, col].set_xticks([]); axes[1, col].set_yticks([])
-    axes[0, 0].set_ylabel(r"$k_{\mathrm{ext}}=0.2$" + "\n(Near-Hopf)", fontsize=8.5, fontweight="bold")
+    axes[0, 0].set_ylabel(r"$k_{\mathrm{ext}}=0.2$" + "\n(Weakly coupled)", fontsize=8.5, fontweight="bold")
     axes[1, 0].set_ylabel(r"$k_{\mathrm{ext}}=0.5$" + "\n(Nonlinear)", fontsize=8.5, fontweight="bold")
     fig8.subplots_adjust(left=0.06, right=0.92, top=0.83, bottom=0.05, wspace=0.08, hspace=0.12)
     cax = fig8.add_axes([0.935, 0.12, 0.012, 0.68])
-    fig8.colorbar(im, cax=cax, label="Normalized GIM (per band max = 1)")
-    fig8.suptitle("Forrester et al. (2024) Fig. 8 — Frequency-Specific MEG GIM FC (Per-Band Peak-Normalized)", fontsize=11.5, fontweight="bold")
+    fig8.colorbar(im, cax=cax, label=f"GIM (epoch-averaged, shared vmax={vmax_all:.2f})")
+    fig8.suptitle("Forrester et al. (2024) Fig. 8 — Frequency-Specific MEG GIM FC (1 s Hanning, 50% Overlap)", fontsize=11.5, fontweight="bold")
     return fig8
 
 
@@ -856,5 +890,5 @@ def plot_fig10_jr(jr_res: Dict[str, object], qif_fcs: Sequence[np.ndarray]) -> p
         axes[1, col].set_xticks([]); axes[1, col].set_yticks([])
         fig.colorbar(im_q, ax=axes[1, col], shrink=0.78)
     fig.suptitle("Forrester et al. (2024) Fig. 10 — Jansen–Rit vs Next-Gen QIF+Gap (Per-Panel 98th Pct Scaling)", fontsize=11, fontweight="bold")
-    fig.tight_layout(h_pad=1.8, rect=[0, 0, 1, 0.96])
+    fig.tight_layout(h_pad=2.8, rect=[0, 0, 1, 0.94])
     return fig

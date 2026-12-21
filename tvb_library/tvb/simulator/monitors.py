@@ -186,13 +186,15 @@ class BalloonWindkessel(Monitor):
     the right-endpoint fractional BOLD values over a complete ``period``; no
     initial or trailing partial sample is emitted.
 
-    The one shared nominal hemodynamic set is: signal decay 0.65 s, flow
-    feedback denominator 0.41 s², transit time 0.98 s, Grubb exponent 0.32,
+    The one shared nominal hemodynamic set is: signal decay denominator 0.65 s,
+    flow feedback denominator 0.41 s², transit time 0.98 s, Grubb exponent 0.32,
     resting extraction 0.4, intravascular ratio 0.5, frequency offset 40.3 Hz,
     relaxation rate 25 s⁻¹, echo time 0.04 s and resting blood volume fraction
-    0.04. These are nominal parameters, not fitted values. Per-region parameter
-    lowering is not yet supported; the scalar set is applied independently to
-    every region's hemodynamic state.
+    0.04. Note: unlike Stephan (2007) multiplicative rates (κ=0.65 s⁻¹,
+    γ=0.41 s⁻¹), this legacy nominal struct divides by 0.65 and 0.41.
+    Scalar overrides matching the C++ parameter names (e.g. ``transit_time_s``)
+    may be set as attributes or passed when constructing the monitor;
+    per-region parameter lowering is not yet supported.
 
     Resume with the full compiled-run snapshot and compatible monitor setup.
     Keep legacy global companion monitors configured as before and in the same
@@ -205,8 +207,36 @@ class BalloonWindkessel(Monitor):
     period = Float(default=None, label="Sampling period (ms)",
                    doc="A positive integer multiple of 10 ms.")
     variables_of_interest = NArray(dtype=int, label="One observed VOI index")
-    drive_baseline = Float(default=None, label="Neural drive baseline (observation units)")
-    drive_scale = Float(default=None, label="Signed neural drive gain (s⁻² per observation unit)")
+    drive_baseline = Float(
+        default=None,
+        label="Neural drive baseline (observation units)",
+        doc="Subtracted from the 10 ms window mean before scaling (e.g., 0.0 for zero-centered signals; required explicitly to avoid silent mis-scaling).",
+    )
+    drive_scale = Float(
+        default=None,
+        label="Signed neural drive gain (s⁻² per observation unit)",
+        doc="Multiplicative gain mapping (mean - drive_baseline) to s⁻² (e.g., 1.0; model-dependent, required explicitly to avoid silent mis-scaling).",
+    )
+    signal_decay_s = Float(default=None, required=False, label="Signal decay denominator (s)",
+                           doc="Optional scalar override for legacy denominator tau_s (default 0.65 s).")
+    flow_feedback_s2 = Float(default=None, required=False, label="Flow feedback denominator (s²)",
+                             doc="Optional scalar override for legacy denominator tau_f (default 0.41 s²).")
+    transit_time_s = Float(default=None, required=False, label="Transit time tau_o (s)",
+                           doc="Optional scalar override (default 0.98 s).")
+    grubb_exponent = Float(default=None, required=False, label="Grubb exponent alpha",
+                           doc="Optional scalar override (default 0.32).")
+    resting_extraction = Float(default=None, required=False, label="Resting O2 extraction E0",
+                               doc="Optional scalar override (default 0.4).")
+    intravascular_ratio = Float(default=None, required=False, label="Intravascular ratio epsilon",
+                                doc="Optional scalar override (default 0.5).")
+    frequency_offset_hz = Float(default=None, required=False, label="Frequency offset nu0 (Hz)",
+                                doc="Optional scalar override (default 40.3 Hz).")
+    relaxation_rate_per_s = Float(default=None, required=False, label="Relaxation rate r0 (s⁻¹)",
+                                  doc="Optional scalar override (default 25.0 s⁻¹).")
+    echo_time_s = Float(default=None, required=False, label="Echo time TE (s)",
+                        doc="Optional scalar override (default 0.04 s).")
+    resting_blood_volume = Float(default=None, required=False, label="Resting blood volume V0",
+                                 doc="Optional scalar override as a fraction (default 0.04).")
 
     def _config_dt(self, dt):
         self.istep = self._output_ticks(dt)
@@ -611,6 +641,58 @@ class Projection(Monitor):
         result.region_mapping = RegionMapping.from_file(rm_f_name)
         return result
 
+    @classmethod
+    def from_region_gain(
+        cls,
+        gain,
+        *,
+        sensors=None,
+        period=1.0,
+        reference=None,
+        obsnoise=None,
+        variables_of_interest=None,
+        locations=None,
+        labels=None,
+        **kwargs,
+    ):
+        """Construct an :class:`EEG`, :class:`MEG`, or :class:`iEEG` monitor from an explicit region leadfield ``(n_sensors, n_regions)``.
+
+        Creates placeholder sensors matching ``cls.sensors.field_type`` when
+        ``sensors`` is omitted, defaults ``obsnoise=None`` (unlike
+        ``Projection.__init__`` which defaults to ``noise.Additive``) and
+        identity ``region_mapping``, and marks the gain matrix as explicit so
+        both Python and C++ backends preserve it without requiring a surface mesh.
+        """
+        gain_arr = numpy.asarray(gain, dtype=numpy.float64)
+        if gain_arr.ndim != 2:
+            raise ValueError(f"gain must be a 2-D array (n_sensors, n_regions), got shape {gain_arr.shape}.")
+        n_sensors = int(gain_arr.shape[0])
+        if sensors is None:
+            sensor_cls = cls.sensors.field_type if hasattr(cls, "sensors") else sensors_module.SensorsEEG
+            if labels is None:
+                lbl_arr = numpy.array([f"CH{i:03d}" for i in range(n_sensors)], dtype=str)
+            else:
+                lbl_arr = numpy.asarray(labels, dtype=str)
+            if locations is None:
+                loc_arr = numpy.zeros((n_sensors, 3), dtype=numpy.float64)
+            else:
+                loc_arr = numpy.asarray(locations, dtype=numpy.float64)
+            sensors = sensor_cls(labels=lbl_arr, locations=loc_arr)
+        init_kw = dict(sensors=sensors, period=float(period), obsnoise=obsnoise, **kwargs)
+        init_kw.setdefault(
+            "region_mapping",
+            RegionMapping(array_data=numpy.arange(int(gain_arr.shape[1]), dtype=numpy.int32)),
+        )
+        if reference is not None:
+            init_kw["reference"] = reference
+        if variables_of_interest is not None:
+            init_kw["variables_of_interest"] = numpy.asarray(variables_of_interest, dtype=int)
+        mon = cls(**init_kw)
+        mon.gain = gain_arr
+        mon._gain_is_explicit = True
+        mon._preserve_explicit_gain = True
+        return mon
+
     def analytic(self, loc, ori):
         "Construct analytic or default set of spatial filters for simulation."
         # this will not be implemented but kept for API uniformity
@@ -952,49 +1034,6 @@ class EEG(Projection):
                   **kwargs):
         return Projection.from_file.__func__(cls, sensors_fname, projection_fname, **kwargs)
 
-    @classmethod
-    def from_region_gain(
-        cls,
-        gain,
-        *,
-        sensors=None,
-        period=1.0,
-        reference=None,
-        obsnoise=None,
-        variables_of_interest=None,
-        **kwargs,
-    ):
-        """Construct an :class:`EEG` monitor from an explicit region leadfield ``(n_sensors, n_regions)``.
-
-        Creates placeholder :class:`SensorsEEG` with matching channel count when
-        ``sensors`` is omitted, defaults ``obsnoise=None`` (override explicitly to
-        add sensor noise) and identity ``region_mapping``, and marks the gain matrix
-        as explicit so both Python and C++ backends preserve it without requiring a
-        surface mesh.
-        """
-        gain_arr = numpy.asarray(gain, dtype=numpy.float64)
-        if gain_arr.ndim != 2:
-            raise ValueError(f"gain must be a 2-D array (n_sensors, n_regions), got shape {gain_arr.shape}.")
-        n_sensors = int(gain_arr.shape[0])
-        if sensors is None:
-            labels = numpy.array([f"CH{i:03d}" for i in range(n_sensors)], dtype=str)
-            locations = numpy.zeros((n_sensors, 3), dtype=numpy.float64)
-            sensors = sensors_module.SensorsEEG(labels=labels, locations=locations)
-        init_kw = dict(sensors=sensors, period=float(period), obsnoise=obsnoise, **kwargs)
-        init_kw.setdefault(
-            "region_mapping",
-            RegionMapping(array_data=numpy.arange(int(gain_arr.shape[1]), dtype=numpy.int32)),
-        )
-        if reference is not None:
-            init_kw["reference"] = reference
-        if variables_of_interest is not None:
-            init_kw["variables_of_interest"] = numpy.asarray(variables_of_interest, dtype=int)
-        mon = cls(**init_kw)
-        mon.gain = gain_arr
-        mon._gain_is_explicit = True
-        mon._preserve_explicit_gain = True
-        return mon
-
     def config_for_sim(self, simulator):
         super(EEG, self).config_for_sim(simulator)
         self._ref_vec = numpy.zeros((self.sensors.number_of_sensors,))
@@ -1123,6 +1162,63 @@ class iEEG(Projection):
                   projection_fname='projection_seeg_588_surface_16k.npy', **kwargs):
         return Projection.from_file.__func__(cls, sensors_fname, projection_fname, **kwargs)
 
+    @classmethod
+    def from_bipolar_contacts(
+        cls,
+        mono_gain,
+        pairs=None,
+        *,
+        contacts=None,
+        period=1.0,
+        obsnoise=None,
+        variables_of_interest=None,
+        labels=None,
+        **kwargs,
+    ):
+        """Construct a bipolar-referenced :class:`iEEG` monitor from monopolar contact gains.
+
+        Parameters
+        ----------
+        mono_gain : ndarray, shape ``(n_contacts, n_regions)``
+            Monopolar SEEG contact-to-region leadfield matrix.
+        pairs : sequence of (int, int), optional
+            Contact index pairs ``(a, b)`` computing ``gain[a] - gain[b]``.
+            Defaults to adjacent non-overlapping pairs ``(0, 1), (2, 3), ...``.
+        contacts : ndarray, shape ``(n_contacts, 3)``, optional
+            3-D contact coordinates; bipolar sensor locations are set to pair midpoints.
+        """
+        g = numpy.asarray(mono_gain, dtype=numpy.float64)
+        if g.ndim != 2:
+            raise ValueError(f"mono_gain must be a 2-D array (n_contacts, n_regions), got shape {g.shape}.")
+        if pairs is None:
+            n_pairs = g.shape[0] // 2
+            if n_pairs < 1:
+                raise ValueError("mono_gain must contain at least 2 contacts for default adjacent bipolar pairs.")
+            idx_a = numpy.arange(0, 2 * n_pairs, 2, dtype=int)
+            idx_b = idx_a + 1
+        else:
+            pair_arr = numpy.asarray(list(pairs), dtype=int)
+            if pair_arr.ndim != 2 or pair_arr.shape[1] != 2 or pair_arr.shape[0] < 1:
+                raise ValueError("pairs must be a non-empty sequence of (a, b) index pairs.")
+            idx_a = pair_arr[:, 0]
+            idx_b = pair_arr[:, 1]
+        bipolar_gain = g[idx_a] - g[idx_b]
+        locations = None
+        if contacts is not None:
+            c = numpy.asarray(contacts, dtype=numpy.float64)
+            locations = 0.5 * (c[idx_a] + c[idx_b])
+        if labels is None:
+            labels = [f"BP{i:03d}" for i in range(bipolar_gain.shape[0])]
+        return cls.from_region_gain(
+            bipolar_gain,
+            period=period,
+            obsnoise=obsnoise,
+            variables_of_interest=variables_of_interest,
+            locations=locations,
+            labels=labels,
+            **kwargs,
+        )
+
     def analytic(self, loc, ori):
         r"""Compute the projection matrix -- simple distance weight for now.
         Equation 12 from sarvas1987basic (point dipole in homogeneous space):
@@ -1147,7 +1243,13 @@ class iEEG(Projection):
 class Bold(Monitor):
     """
 
-    Base class for the Bold monitor.
+    Base class for the Bold monitor (linear FIR HRF convolution).
+
+    Note: this monitor applies linear convolution with ``hrf_kernel`` (e.g.
+    :class:`~tvb.datatypes.equations.FirstOrderVolterra`), NOT the nonlinear
+    Balloon-Windkessel ODEs. For nonlinear hemodynamics, use
+    :class:`BalloonWindkessel` (online on the C++ backend) or
+    :func:`tvb.analyzers.fmri_balloon.apply_balloon_windkessel` (post-hoc).
 
     **Attributes**
 

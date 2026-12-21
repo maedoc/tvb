@@ -688,9 +688,32 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
     expr_prog = owned_expr_prog.get();
   }
 
-  // Single-node Dual<float, 8> buffers: zero O(n_node) temporary Jacobian matrices!
-  std::vector<D> x_d(sv * nm), dx_d(sv * nm), c_d(cv * nm), p_d(np),
-      drv_d(derived_size), lc_d(nlc * nm);
+  // Fast single-pass reverse-mode VJP for custom ExprVm models (no Dual<8> chunking,
+  // zero per-call heap allocations).
+  if (expr_prog != nullptr && !want_drv) {
+    const uint8_t *disc_ptr = is_disc.empty() ? nullptr : is_disc.data();
+    for (int j = 0; j < n_node; ++j) {
+      for (int m = 0; m < n_modes; ++m) {
+        expr_prog->eval_vjp(j, m, n_node, n_modes, x, c, p, n_parm, lc, adj_dx,
+                            want_x ? adj_x : nullptr,
+                            want_c ? adj_c : nullptr,
+                            want_p ? adj_p : nullptr,
+                            want_lc ? adj_lc : nullptr,
+                            disc_ptr, n_cvar, n_lc);
+      }
+    }
+    return;
+  }
+
+  // Single-node Dual<float, 8> buffers via thread_local scratch: zero per-call
+  // heap allocations and zero O(n_node) temporary Jacobian matrices!
+  thread_local std::vector<D> x_d, dx_d, c_d, p_d, drv_d, lc_d;
+  x_d.resize(sv * nm);
+  dx_d.resize(sv * nm);
+  c_d.resize(cv * nm);
+  p_d.resize(np);
+  drv_d.resize(derived_size);
+  lc_d.resize(nlc * nm);
   const D *c_ptr = c_d.empty() ? nullptr : c_d.data();
   const D *p_ptr = p_d.empty() ? nullptr : p_d.data();
   const D *drv_ptr =

@@ -729,9 +729,10 @@ void exec_pid_gemm(const uint32_t *a, std::vector<float> &arena) {
   const int Mi = static_cast<int>(M);
   const int Ni = static_cast<int>(N);
   const int Ki = static_cast<int>(K);
-  std::vector<float> bt_buf;
+  thread_local std::vector<float> bt_buf;
   if (tA && tB) {
-    bt_buf.resize(static_cast<size_t>(K) * N);
+    const size_t need = static_cast<size_t>(K) * N;
+    if (bt_buf.size() < need) bt_buf.resize(need);
   }
 
   for (uint32_t b = 0u; b < batch; ++b) {
@@ -789,10 +790,19 @@ void exec_pid_rope(const uint32_t *a, std::vector<float> &arena) {
   check_range(oy, total, arena.size(), "PID_ROPE y");
 
   const uint32_t half = D / 2u;
-  std::vector<float> inv_freq(half);
-  for (uint32_t k = 0u; k < half; ++k) {
-    inv_freq[k] = std::pow(base_freq,
-                           -2.0f * static_cast<float>(k) / static_cast<float>(D));
+  thread_local std::vector<float> inv_freq;
+  thread_local uint32_t cached_half = 0u;
+  thread_local uint32_t cached_D = 0u;
+  thread_local float cached_base_freq = 0.0f;
+  if (cached_half != half || cached_D != D || cached_base_freq != base_freq) {
+    inv_freq.resize(half);
+    for (uint32_t k = 0u; k < half; ++k) {
+      inv_freq[k] = std::pow(
+          base_freq, -2.0f * static_cast<float>(k) / static_cast<float>(D));
+    }
+    cached_half = half;
+    cached_D = D;
+    cached_base_freq = base_freq;
   }
 
   for (uint32_t b = 0u; b < B; ++b) {

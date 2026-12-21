@@ -1,0 +1,331 @@
+# -*- coding: utf-8 -*-
+#
+#
+# TheVirtualBrain-Scientific Package. This package holds all simulators, and
+# analysers necessary to run brain-simulations. You can use it stand alone or
+# in conjunction with TheVirtualBrain-Framework Package. See content of the
+# documentation-folder for more details. See also http://www.thevirtualbrain.org
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License along with this
+# program.  If not, see <http://www.gnu.org/licenses/>.
+#
+#
+#   CITATION:
+# When using The Virtual Brain for scientific publications, please cite it as explained here:
+# https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
+#
+#
+
+"""Declarative expression-based neural mass model base class and factory.
+
+``ExprModel`` provides a single-source-of-truth alternative to writing
+duplicate string equations (for C++ ``ExprVm``) and NumPy ``dfun()`` methods.
+Subclasses only declare ``state_variable_dfuns`` (and optionally
+``dfun_intermediates``, ``dfun_helpers``, ``dfun_constants``, ``observables``);
+Python ``dfun()`` is synthesized automatically from the normalized expression
+AST inherited from :class:`~tvb.simulator.models.base.Model`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+from tvb.basic.neotraits.api import Final, List, NArray, Range
+
+from .base import Model
+
+
+def _build_param_trait(pname: str, spec: Any) -> NArray:
+    """Convert a concise parameter specification into a NeoTraits ``NArray``."""
+    if isinstance(spec, NArray):
+        return spec
+    if isinstance(spec, dict):
+        default_val = np.atleast_1d(np.asarray(spec["default"], dtype=float))
+        lo = spec.get("lo")
+        hi = spec.get("hi")
+        step = spec.get("step")
+        label = spec.get("label", pname)
+        doc = spec.get("doc", "")
+        domain = Range(lo=float(lo), hi=float(hi), step=step) if lo is not None and hi is not None else None
+        return NArray(label=label, default=default_val, domain=domain, doc=doc)
+    if isinstance(spec, tuple):
+        if len(spec) == 3:
+            val, lo, hi = spec
+            return NArray(
+                label=pname,
+                default=np.atleast_1d(np.asarray(val, dtype=float)),
+                domain=Range(lo=float(lo), hi=float(hi)),
+            )
+        if len(spec) == 4:
+            val, lo, hi, step = spec
+            return NArray(
+                label=pname,
+                default=np.atleast_1d(np.asarray(val, dtype=float)),
+                domain=Range(lo=float(lo), hi=float(hi), step=float(step)),
+            )
+        raise ValueError(
+            f"Parameter {pname!r} tuple spec must have length 3 (default, lo, hi) "
+            f"or 4 (default, lo, hi, step), got {len(spec)}"
+        )
+    return NArray(label=pname, default=np.atleast_1d(np.asarray(spec, dtype=float)))
+
+
+def _normalize_sv_ranges(
+    state_vars: Sequence[str],
+    ranges: Optional[Mapping[str, Sequence[float]]],
+) -> Dict[str, np.ndarray]:
+    """Normalize ``state_variable_range`` entries to 2-element float64 arrays."""
+    out: Dict[str, np.ndarray] = {}
+    src = dict(ranges or {})
+    for sv in state_vars:
+        if sv in src:
+            pair = src[sv]
+            if len(pair) != 2:
+                raise ValueError(f"Range for state variable {sv!r} must have 2 elements, got {pair!r}")
+            out[sv] = np.array([float(pair[0]), float(pair[1])], dtype=np.float64)
+        else:
+            out[sv] = np.array([-1.0, 1.0], dtype=np.float64)
+    return out
+
+
+def _normalize_sv_boundaries(
+    boundaries: Optional[Mapping[str, Sequence[Optional[float]]]],
+) -> Optional[Dict[str, np.ndarray]]:
+    """Normalize optional ``state_variable_boundaries`` mapping."""
+    if not boundaries:
+        return None
+    out: Dict[str, np.ndarray] = {}
+    for sv, pair in boundaries.items():
+        if len(pair) != 2:
+            raise ValueError(f"Boundary for state variable {sv!r} must have 2 elements, got {pair!r}")
+        lo = None if pair[0] is None else float(pair[0])
+        hi = None if pair[1] is None else float(pair[1])
+        out[str(sv)] = np.array([lo, hi], dtype=object if (lo is None or hi is None) else np.float64)
+    return out
+
+
+def _hash_equation_spec(
+    state_vars: Sequence[str],
+    parm_names: Sequence[str],
+    eq_map: Mapping[str, str],
+    inter_list: Sequence[Tuple[str, str]],
+    cvar_list: Sequence[int],
+    coupling_terms_list: Sequence[str],
+    constants_map: Mapping[str, float],
+    helpers_list: Sequence[Tuple[str, str, str]],
+) -> str:
+    """Compute a short deterministic content hash for ``auto_hash_name=True``."""
+    payload = {
+        "sv": list(state_vars),
+        "p": list(parm_names),
+        "eq": {k: eq_map[k] for k in state_vars},
+        "inter": [[k, v] for k, v in inter_list],
+        "cvar": list(cvar_list),
+        "cterms": list(coupling_terms_list),
+        "consts": {str(k): float(v) for k, v in sorted(constants_map.items())},
+        "helpers": [[str(a), str(b), str(c)] for a, b, c in helpers_list],
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:10]
+
+
+def _normalize_intermediates(
+    intermediates: Optional[Union[Mapping[str, str], Sequence[Tuple[str, str]]]],
+) -> Tuple[Tuple[str, str], ...]:
+    if not intermediates:
+        return ()
+    if isinstance(intermediates, Mapping):
+        return tuple((str(k), str(v)) for k, v in intermediates.items())
+    return tuple((str(k), str(v)) for k, v in intermediates)
+
+
+def _resolve_state_vars(
+    name: str,
+    state_vars: Optional[Sequence[str]],
+    eq_map: Mapping[str, str],
+) -> list:
+    sv_list = [str(s) for s in (state_vars if state_vars is not None else list(eq_map.keys()))]
+    if not sv_list:
+        raise ValueError(f"{name}: state_vars must be non-empty")
+    missing = [sv for sv in sv_list if sv not in eq_map]
+    if missing:
+        raise ValueError(f"{name}: equations missing state variable(s) {missing}")
+    return sv_list
+
+
+def _normalize_coupling_indices(
+    cvar: Optional[Sequence[int]],
+    n_svar: int,
+) -> np.ndarray:
+    arr = np.array([0], dtype=np.int32) if cvar is None else np.atleast_1d(np.asarray(cvar, dtype=np.int32))
+    for idx in arr.ravel():
+        if idx < 0 or idx >= n_svar:
+            raise ValueError(f"cvar index {int(idx)} out of range [0, {n_svar})")
+    return arr
+
+
+class ExprModel(Model):
+    """Base class for declarative ``ExprVm`` neural mass models.
+
+    Subclasses define ``state_variable_dfuns`` (and optional
+    ``dfun_intermediates``, ``dfun_helpers``, ``dfun_constants``,
+    ``observables``, ``coupling_terms``). Python ``dfun()`` is synthesized
+    automatically from the normalized expression AST so C++ ``ExprVm`` and
+    NumPy share a single source of truth.
+    """
+
+    state_variable_dfuns = Final(default={})
+    dfun_intermediates = Final(default=())
+    dfun_helpers = Final(default=())
+    dfun_constants = Final(default={})
+    observables = Final(default={})
+    coupling_terms: Tuple[str, ...] = ()
+    default_compensated_f32: bool = False
+
+    @classmethod
+    def from_equations(
+        cls,
+        name: str,
+        state_vars: Optional[Sequence[str]],
+        params: Optional[Mapping[str, Any]],
+        equations: Mapping[str, str],
+        intermediates: Optional[Union[Mapping[str, str], Sequence[Tuple[str, str]]]] = None,
+        cvar: Optional[Sequence[int]] = None,
+        ranges: Optional[Mapping[str, Sequence[float]]] = None,
+        voi: Optional[Sequence[str]] = None,
+        observables: Optional[Mapping[str, str]] = None,
+        auto_hash_name: bool = False,
+        *,
+        coupling_terms: Optional[Sequence[str]] = None,
+        constants: Optional[Mapping[str, float]] = None,
+        helpers: Optional[Sequence[Tuple[str, str, str]]] = None,
+        boundaries: Optional[Mapping[str, Sequence[Optional[float]]]] = None,
+        stvar: Optional[Sequence[int]] = None,
+        non_integrated_variables: Optional[Sequence[str]] = None,
+        default_compensated_f32: bool = False,
+        number_of_modes: int = 1,
+        units: Optional[Mapping[str, str]] = None,
+        doc: Optional[str] = None,
+    ) -> type:
+        """Build a NeoTraits ``ExprModel`` subclass from declarative equations.
+
+        The returned class is compatible with classic ``Simulator``,
+        ``mosaic.Subnetwork``, C++ ``ExprVm``, ``FitProblem``, and
+        ``bifurcation``.
+
+        Parameters
+        ----------
+        name:
+            Base class name (used as the ``ModelRegistry`` key unless
+            ``auto_hash_name=True`` appends a short content hash).
+        state_vars:
+            Ordered sequence of state variable names. If ``None``, inferred
+            from ``equations.keys()`` insertion order.
+        params:
+            Mapping from parameter name to scalar default, ``(default, lo, hi)``,
+            ``(default, lo, hi, step)``, trait dict, or ``NArray`` trait.
+        equations:
+            Mapping ``{state_var: rhs_expr}``.
+        intermediates:
+            Optional ordered sequence or mapping of ``(name, expr)`` pairs.
+        cvar:
+            Coupling state variable indices (default ``[0]``).
+        ranges:
+            Optional mapping ``{state_var: (lo, hi)}`` (default ``(-1.0, 1.0)``).
+        voi:
+            Optional ``variables_of_interest`` tuple (default: all state vars).
+        observables:
+            Optional mapping ``{obs_name: expr}`` for post-hoc readouts.
+        auto_hash_name:
+            If ``True``, append a deterministic content hash suffix to ``name``
+            to prevent ``ModelRegistry`` collisions for dynamic equation families.
+        """
+        eq_map = {str(k): str(v) for k, v in dict(equations).items()}
+        sv_list = _resolve_state_vars(name, state_vars, eq_map)
+
+        params_map = dict(params or {})
+        parm_names = [str(p) for p in params_map.keys()]
+        inter_tuple = _normalize_intermediates(intermediates)
+        cvar_arr = _normalize_coupling_indices(cvar, len(sv_list))
+        stvar_arr = (
+            _normalize_coupling_indices(stvar, len(sv_list))
+            if stvar is not None
+            else cvar_arr.copy()
+        )
+        cterms_tuple = tuple(str(c) for c in (coupling_terms or ()))
+        consts_dict = {str(k): float(v) for k, v in dict(constants or {}).items()}
+        helpers_tuple = tuple((str(a), str(b), str(c)) for a, b, c in (helpers or ()))
+        obs_dict = {str(k): str(v) for k, v in dict(observables or {}).items()}
+        sv_ranges = _normalize_sv_ranges(sv_list, ranges)
+        sv_bounds = _normalize_sv_boundaries(boundaries)
+        voi_tuple = tuple(str(v) for v in (voi if voi is not None else sv_list))
+
+        class_name = str(name)
+        if auto_hash_name:
+            digest = _hash_equation_spec(
+                sv_list, parm_names, eq_map, inter_tuple,
+                cvar_arr.tolist(), cterms_tuple, consts_dict, helpers_tuple,
+            )
+            class_name = f"{class_name}_{digest}"
+
+        attrs: Dict[str, Any] = {
+            "__doc__": doc or f"Declarative ExprModel '{class_name}'.",
+            "__module__": cls.__module__,
+            "state_variables": sv_list,
+            "_nvar": len(sv_list),
+            "number_of_modes": int(number_of_modes),
+            "cvar": cvar_arr,
+            "stvar": stvar_arr,
+            "state_variable_range": Final(default=sv_ranges),
+            "state_variable_boundaries": Final(default=sv_bounds) if sv_bounds is not None else None,
+            "variables_of_interest": List(of=str, default=voi_tuple, choices=tuple(sv_list)),
+            "parameter_names": List(of=str, default=parm_names),
+            "state_variable_dfuns": Final(default={sv: eq_map[sv] for sv in sv_list}),
+            "dfun_intermediates": Final(default=inter_tuple),
+            "dfun_helpers": Final(default=helpers_tuple),
+            "dfun_constants": Final(default=consts_dict),
+            "observables": Final(default=obs_dict),
+            "coupling_terms": cterms_tuple,
+            "default_compensated_f32": bool(default_compensated_f32),
+            "non_integrated_variables": (
+                tuple(str(v) for v in non_integrated_variables)
+                if non_integrated_variables
+                else None
+            ),
+            "state_variable_units": dict(units) if units else None,
+        }
+        for pname, spec in params_map.items():
+            attrs[str(pname)] = _build_param_trait(str(pname), spec)
+
+        model_cls = type(class_name, (cls,), attrs)
+        model_cls.__qualname__ = class_name
+        return model_cls
+
+
+def compute_model_observables(
+    model,
+    state: np.ndarray,
+    coupling: Optional[np.ndarray] = None,
+    *,
+    t_ms: float = 0.0,
+) -> Dict[str, np.ndarray]:
+    """Evaluate declarative ``model.observables`` reusing ``dfun_intermediates``."""
+    from tvb.simulator.backend.cpp.expr_compiler import (
+        compute_model_observables as _impl,
+    )
+    return _impl(model, state, coupling=coupling, t_ms=t_ms)
+
+
+__all__ = ["ExprModel", "compute_model_observables"]

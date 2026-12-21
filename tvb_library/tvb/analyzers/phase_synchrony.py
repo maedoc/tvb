@@ -77,6 +77,33 @@ def compute_plv(
     return np.clip(plv, 0.0, 1.0)
 
 
+def _epoched_csd(
+    arr: np.ndarray,
+    fs: float,
+    nperseg: int,
+    noverlap: int,
+    eps: float = 1e-12,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute Hanning-windowed, epoch-averaged cross-spectral density ``(F, N, N)``."""
+    n_t, n_ch = arr.shape
+    seg = max(4, min(n_t, int(nperseg)))
+    hop = max(1, seg - min(seg - 1, max(0, int(noverlap))))
+    win = np.hanning(seg)
+    norm_w = max(float(np.sum(win * win)), eps)
+    freqs = np.fft.rfftfreq(seg, d=1.0 / float(fs))
+    csd = np.zeros((freqs.size, n_ch, n_ch), dtype=np.complex128)
+    n_win = 0
+    for start in range(0, n_t - seg + 1, hop):
+        chunk = arr[start : start + seg]
+        chunk = (chunk - chunk.mean(axis=0, keepdims=True)) * win[:, None]
+        spec = np.fft.rfft(chunk, axis=0)
+        csd += np.einsum("fi,fj->fij", spec, np.conj(spec))
+        n_win += 1
+    if n_win > 0:
+        csd /= float(n_win) * norm_w
+    return freqs, csd
+
+
 def compute_gim(
     ts: np.ndarray,
     *,
@@ -98,42 +125,99 @@ def compute_gim(
     if n_ch < 2 or n_t < 8:
         return 0.0
     seg = int(min(n_t, 256 if nperseg is None else nperseg))
-    hop = max(1, seg // 2)
-    win = np.hanning(seg)
-    norm_w = float(np.sum(win * win))
-    freqs = np.fft.rfftfreq(seg, d=1.0 / float(fs))
-    csd = np.zeros((freqs.size, n_ch, n_ch), dtype=np.complex128)
-    n_win = 0
-    for start in range(0, n_t - seg + 1, hop):
-        chunk = arr[start : start + seg]
-        chunk = (chunk - chunk.mean(axis=0, keepdims=True)) * win[:, None]
-        spec = np.fft.rfft(chunk, axis=0)
-        csd += np.einsum("fi,fj->fij", spec, np.conj(spec))
-        n_win += 1
-    if n_win == 0:
-        return 0.0
-    csd /= float(n_win) * max(norm_w, eps)
-    if band is not None:
-        mask = (freqs >= float(band[0])) & (freqs <= float(band[1]))
-    else:
-        mask = freqs > 0.0
+    freqs, csd = _epoched_csd(arr, fs, seg, seg // 2, eps=eps)
+    mask = ((freqs >= float(band[0])) & (freqs <= float(band[1]))) if band is not None else (freqs > 0.0)
     if not np.any(mask):
         return 0.0
+    mats = csd[mask]
+    re = mats.real
+    im = mats.imag
+    traces = np.trace(re, axis1=1, axis2=2) / float(n_ch)
+    reg = eps * np.maximum(traces, 1.0)
+    re_reg = re + reg[:, None, None] * np.eye(n_ch, dtype=np.float64)[None, :, :]
     vals = []
-    eye = np.eye(n_ch, dtype=np.float64)
-    for mat in csd[mask]:
-        re = mat.real
-        im = mat.imag
-        reg = eps * max(float(np.trace(re)) / float(n_ch), 1.0)
-        re_reg = re + reg * eye
-        try:
-            x = np.linalg.solve(re_reg, im)
-            val = float(np.trace(x @ x.T)) / float(2 * n_ch)
-            if np.isfinite(val):
-                vals.append(max(0.0, val))
-        except np.linalg.LinAlgError:
-            continue
+    try:
+        x = np.linalg.solve(re_reg, im)
+        tr_vals = np.einsum("fij,fij->f", x, x) / float(2 * n_ch)
+        finite = tr_vals[np.isfinite(tr_vals)]
+        if finite.size:
+            vals.extend(np.maximum(0.0, finite).tolist())
+    except np.linalg.LinAlgError:
+        return 0.0
     return float(np.mean(vals)) if vals else 0.0
 
 
-__all__ = ["compute_plv", "compute_gim"]
+def compute_gim_matrix(
+    ts: np.ndarray,
+    fs: float,
+    fmin: Optional[float] = None,
+    fmax: Optional[float] = None,
+    epoch_s: float = 1.0,
+    overlap: float = 0.5,
+    *,
+    eps: float = 1e-12,
+) -> np.ndarray:
+    """Compute pairwise unnormalized Global Interaction Measure (GIM) FC matrix in ``[0, 1]``.
+
+    Uses 50%-overlapping Hanning-windowed epochs (configurable via ``epoch_s`` and
+    ``overlap``) to estimate the cross-spectral density ``C(f)`` and computes the
+    exact bivariate Ewald et al. (2012) GIM for each channel pair:
+    ``GIM_ij(f) = Im(C_ij)^2 / (Re(C_ii) Re(C_jj) - Re(C_ij)^2)``,
+    averaged across frequencies in ``[fmin, fmax]``. Values are NOT max-normalized
+    so single outlier pairs cannot suppress the rest of the matrix.
+    """
+    arr = np.asarray(ts, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2-D array (time, channels), got shape {arr.shape}.")
+    n_t, n_ch = arr.shape
+    if n_ch < 2 or n_t < 8:
+        return np.zeros((n_ch, n_ch), dtype=np.float64)
+    seg = max(8, min(n_t, int(round(float(epoch_s) * float(fs)))))
+    noverlap = int(round(seg * float(np.clip(overlap, 0.0, 0.95))))
+    freqs, csd = _epoched_csd(arr, fs, seg, noverlap, eps=eps)
+    lo = 0.0 if fmin is None else float(fmin)
+    hi = float(freqs[-1]) if fmax is None else float(fmax)
+    mask = (freqs >= lo) & (freqs <= hi) & (freqs > 0.0)
+    if not np.any(mask):
+        return np.zeros((n_ch, n_ch), dtype=np.float64)
+    mats = csd[mask]
+    re = mats.real
+    im = mats.imag
+    diag = np.maximum(np.diagonal(re, axis1=1, axis2=2), 0.0)
+    denom = diag[:, :, None] * diag[:, None, :] - re * re
+    scale = np.maximum(diag[:, :, None] * diag[:, None, :], 1.0)
+    safe = denom > (eps * scale)
+    gim_f = np.zeros_like(re)
+    np.divide(im * im, denom, out=gim_f, where=safe)
+    gim = np.mean(np.clip(gim_f, 0.0, 1.0), axis=0)
+    gim = 0.5 * (gim + gim.T)
+    np.fill_diagonal(gim, 0.0)
+    return gim
+
+
+def compute_kuramoto_order(
+    phases_or_ts: np.ndarray,
+    *,
+    fs: Optional[float] = None,
+    band: Optional[Tuple[float, float]] = None,
+    is_phase: bool = False,
+    axis: int = 0,
+) -> Tuple[np.ndarray, float, float]:
+    """Compute vectorized Kuramoto order parameter time series, synchrony, and metastability.
+
+    Returns ``(order_t, synchrony, metastability)`` where ``synchrony = mean(order_t)``
+    and ``metastability = std(order_t)``.
+    """
+    if is_phase:
+        phase = np.asarray(phases_or_ts, dtype=np.float64)
+        if phase.ndim == 1:
+            phase = phase[:, None]
+        if axis != 0:
+            phase = np.moveaxis(phase, axis, 0)
+    else:
+        phase = _analytic_phase(phases_or_ts, fs=fs, band=band, axis=axis)
+    order_t = np.abs(np.mean(np.exp(1j * phase), axis=1))
+    return order_t, float(np.mean(order_t)), float(np.std(order_t))
+
+
+__all__ = ["compute_plv", "compute_gim", "compute_gim_matrix", "compute_kuramoto_order"]

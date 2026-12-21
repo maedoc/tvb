@@ -36,6 +36,7 @@
 #include "core/tvb_abi.hpp"
 #include "core/tvb_dual.hpp"
 #include "core/tvb_enums.hpp"
+#include "core/tvb_ftz_guard.hpp"
 #include "core/tvb_isa_probe.hpp"
 #include "core/tvb_linalg.hpp"
 #include "core/tvb_rng.hpp"

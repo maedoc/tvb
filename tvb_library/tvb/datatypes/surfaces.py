@@ -221,7 +221,9 @@ class Surface(HasTraits):
 
     def geodesic_distance(self, sources, max_dist=None, targets=None):
         """
-        Calculate the geodesic distance between vertices of the surface,
+        Calculate the geodesic distance between vertices of the surface using
+        TVB's built-in parallel C++17 ``tvb.gdist`` engine (``_cpp.gdist``),
+        falling back to external ``gdist`` only when unavailable.
 
         ``sources``: one or more indices into vertices, these are required,
             they specify the vertices from which the distance is calculated.
@@ -623,6 +625,11 @@ class Surface(HasTraits):
           L_K^h f (w) = 1 / (4 pi h^2) sum_{t in K} area(t) / #t sum_{p in V(t)} exp(-||p - w||^2/(4*h)) (f(p) - f(w))
 
 
+        .. note::
+            Legacy dense-matrix Belkin (2008) implementation. For cortical
+            eigenmodes and large meshes, prefer the sparse O(V)-memory FEM
+            operator :meth:`cotangent_lbo` and :meth:`eigenmodes`.
+
         :param fv: a function evaluated on each vertex, shape (n, )
         :param h: default 1.0
         :return: matrix of evaluated L-B operator
@@ -647,6 +654,135 @@ class Surface(HasTraits):
             lbo[w] = mesh_sum / (4.0 * pi * h ** 2)
 
         return lbo
+
+    def cotangent_lbo(self, clamp=50.0):
+        """Assemble sparse FEM cotangent Laplace-Beltrami stiffness and lumped mass matrices.
+
+        Returns ``(stiffness, mass)`` as ``scipy.sparse.csc_matrix`` objects of
+        shape ``(V, V)`` using O(V) memory (suitable for ``cortex_16384`` and
+        larger meshes without allocating a dense geodesic distance matrix).
+        """
+        import scipy.sparse as sp
+
+        verts = numpy.asarray(self.vertices, dtype=numpy.float64)
+        tris = numpy.asarray(self.triangles, dtype=numpy.int64)
+        v0 = verts[tris[:, 0]]
+        v1 = verts[tris[:, 1]]
+        v2 = verts[tris[:, 2]]
+        e0, e1, e2 = v2 - v1, v0 - v2, v1 - v0
+
+        area = 0.5 * numpy.linalg.norm(numpy.cross(e2, -e1), axis=1)
+        area_safe = numpy.maximum(area, 1e-10)
+        lim = float(clamp)
+        c0 = 0.5 * numpy.clip(numpy.sum(-e1 * e2, axis=1) / (2.0 * area_safe), -lim, lim)
+        c1 = 0.5 * numpy.clip(numpy.sum(-e2 * e0, axis=1) / (2.0 * area_safe), -lim, lim)
+        c2 = 0.5 * numpy.clip(numpy.sum(-e0 * e1, axis=1) / (2.0 * area_safe), -lim, lim)
+
+        i0, i1, i2 = tris[:, 0], tris[:, 1], tris[:, 2]
+        rows = numpy.concatenate([i1, i2, i2, i0, i0, i1, i0, i1, i2])
+        cols = numpy.concatenate([i2, i1, i0, i2, i1, i0, i0, i1, i2])
+        vals = numpy.concatenate([-c0, -c0, -c1, -c1, -c2, -c2, c1 + c2, c0 + c2, c0 + c1])
+        n = verts.shape[0]
+        stiffness = sp.csr_matrix((vals, (rows, cols)), shape=(n, n)).tocsc()
+
+        mass_diag = numpy.zeros(n, dtype=numpy.float64)
+        a3 = area_safe / 3.0
+        numpy.add.at(mass_diag, i0, a3)
+        numpy.add.at(mass_diag, i1, a3)
+        numpy.add.at(mass_diag, i2, a3)
+        mass = sp.diags(numpy.maximum(mass_diag, 1e-8), format="csc")
+        return stiffness, mass
+
+    def eigenmodes(self, n_modes=50, method="cotangent", mass_normalized=True, clamp=50.0):
+        """Compute the smallest Laplace-Beltrami geometric eigenmodes of the surface.
+
+        Returns an :class:`EigenmodesResult` namedtuple ``(evals, evecs, wavelengths_mm, mass)``.
+        """
+        from collections import namedtuple
+        import scipy.sparse.linalg as spla
+
+        if method != "cotangent":
+            raise ValueError(f"Unknown eigenmodes method {method!r}. Expected 'cotangent'.")
+        stiffness, mass = self.cotangent_lbo(clamp=clamp)
+        n = stiffness.shape[0]
+        k = max(1, min(int(n_modes), n - 2))
+        evals, evecs = spla.eigsh(stiffness, k=k, M=mass, sigma=-1e-4, which="LM")
+        order = numpy.argsort(evals.real)
+        evals = numpy.maximum(evals[order].real, 0.0)
+        evecs = evecs[:, order].real
+        if mass_normalized:
+            m_diag = mass.diagonal()
+            norms = numpy.sqrt(numpy.maximum(numpy.sum((evecs * evecs) * m_diag[:, None], axis=0), 1e-18))
+            evecs = evecs / norms[None, :]
+        wavelengths = numpy.where(evals > 1e-12, 2.0 * numpy.pi / numpy.sqrt(numpy.maximum(evals, 1e-12)), numpy.inf)
+        result_cls = namedtuple("EigenmodesResult", ["evals", "evecs", "wavelengths_mm", "mass"])
+        return result_cls(evals=evals, evecs=evecs, wavelengths_mm=wavelengths, mass=mass)
+
+    def _select_hemisphere_component(self, labels, n_comp, want_lh, rm_arr, connectivity):
+        if rm_arr is not None and connectivity is not None:
+            prefix = "l" if want_lh else "r"
+            lbls = getattr(connectivity, "region_labels", None)
+            if lbls is not None:
+                matches = [
+                    c for c in range(n_comp)
+                    if all(str(lbls[r]).lower().startswith(prefix) for r in numpy.unique(rm_arr[labels == c]))
+                ]
+                if matches:
+                    return matches[0]
+        mean_y = [float(self.vertices[labels == c, 1].mean()) for c in range(n_comp)]
+        return int(numpy.argmax(mean_y) if want_lh else numpy.argmin(mean_y))
+
+    def extract_hemisphere(self, side="lh", *, region_mapping=None, connectivity=None):
+        """Extract one hemisphere sub-mesh as a new surface instance.
+
+        Parameters
+        ----------
+        side : {"lh", "rh", "left", "right"}, default="lh"
+            Hemisphere to extract.
+        region_mapping : RegionMapping or ndarray, optional
+            Optional vertex-to-region mapping sliced to match the sub-mesh.
+        connectivity : Connectivity, optional
+            Optional connectivity used to verify hemisphere labels (``'l*'`` / ``'r*'``).
+
+        Returns
+        -------
+        ``(sub_surface, vertex_idx, sub_region_map)``
+        """
+        import scipy.sparse as sp
+
+        side_key = str(side).lower()
+        if side_key in ("lh", "left", "l"):
+            want_lh = True
+        elif side_key in ("rh", "right", "r"):
+            want_lh = False
+        else:
+            raise ValueError(f"Unknown hemisphere side {side!r}. Expected 'lh' or 'rh'.")
+
+        verts = numpy.asarray(self.vertices, dtype=numpy.float64)
+        tris = numpy.asarray(self.triangles, dtype=numpy.int64)
+        n = verts.shape[0]
+        rows = numpy.concatenate([tris[:, 0], tris[:, 1], tris[:, 2], tris[:, 1], tris[:, 2], tris[:, 0]])
+        cols = numpy.concatenate([tris[:, 1], tris[:, 2], tris[:, 0], tris[:, 0], tris[:, 1], tris[:, 2]])
+        adj = sp.csr_matrix((numpy.ones(rows.size, dtype=numpy.uint8), (rows, cols)), shape=(n, n))
+        n_comp, labels = sp.csgraph.connected_components(adj, directed=False)
+        if n_comp < 2:
+            sub_rm = None
+            if region_mapping is not None:
+                sub_rm = numpy.asarray(getattr(region_mapping, "array_data", region_mapping), dtype=numpy.int32).copy()
+            return type(self)(vertices=verts.copy(), triangles=tris.astype(numpy.int32).copy()), numpy.arange(n, dtype=numpy.int64), sub_rm
+
+        rm_arr = None
+        if region_mapping is not None:
+            rm_arr = numpy.asarray(getattr(region_mapping, "array_data", region_mapping), dtype=numpy.int32)
+        comp = self._select_hemisphere_component(labels, n_comp, want_lh, rm_arr, connectivity)
+        mask = labels == comp
+        v_idx = numpy.nonzero(mask)[0]
+        remap = numpy.full(n, -1, dtype=numpy.int32)
+        remap[v_idx] = numpy.arange(v_idx.size, dtype=numpy.int32)
+        sub_tris = remap[tris[numpy.all(mask[tris], axis=1)]]
+        sub_surf = type(self)(vertices=verts[v_idx], triangles=sub_tris)
+        sub_rm = rm_arr[v_idx] if rm_arr is not None else None
+        return sub_surf, v_idx, sub_rm
 
     def validate(self):
         self.number_of_vertices = self.vertices.shape[0]

@@ -1853,6 +1853,198 @@ inline MonitorEngine monitor_engine_from_bytes(const CompiledMonitor &cm,
   return eng;
 }
 
+/// @brief Compute exact byte size for an in-place typed snapshot of @p eng.
+/// @param eng Active monitor engine.
+/// @param include_bold_history If `false`, `HrfBoldMon` omits `interim_stock` and `hrf_stock`
+///        (exact when `want_grad_monitor_params == false` because linear FIR adjoints are data-independent).
+inline size_t monitor_engine_snapshot_bytes(const MonitorEngine &eng,
+                                            bool include_bold_history = true) {
+  return std::visit(
+      [&](const auto &m) -> size_t {
+        using T = std::decay_t<decltype(m)>;
+        if constexpr (std::is_same_v<T, PointMon>) {
+          return sizeof(uint32_t) + sizeof(uint64_t);
+        } else if constexpr (std::is_same_v<T, WindowAvgMon>) {
+          return sizeof(uint32_t) + sizeof(uint64_t) + sizeof(int32_t) +
+                 m.accum.size() * sizeof(double) +
+                 m.classic_stock.size() * sizeof(float);
+        } else if constexpr (std::is_same_v<T, HrfBoldMon>) {
+          size_t sz = sizeof(uint32_t) + sizeof(uint64_t) + sizeof(int32_t) +
+                      sizeof(uint8_t);
+          if (include_bold_history) {
+            sz += (m.interim_stock.size() + m.hrf_stock.size()) * sizeof(double);
+          }
+          return sz;
+        } else if constexpr (std::is_same_v<T, BwMon>) {
+          return sizeof(uint32_t) + sizeof(uint64_t) * 2u +
+                 sizeof(int32_t) * 2u + sizeof(uint8_t) * 2u +
+                 m.nodes.size() * sizeof(BwNodeState);
+        } else if constexpr (std::is_same_v<T, ProjectionMon>) {
+          size_t sz = sizeof(uint32_t) + sizeof(uint64_t) + sizeof(int32_t) +
+                      sizeof(uint8_t) + m.accum.size() * sizeof(double);
+          if (m.has_obsnoise) {
+            sz += sizeof(tvb::NumPyMT19937State) + sizeof(uint64_t) * 2u +
+                  m.ou_eta.size() * sizeof(double);
+          }
+          return sz;
+        }
+      },
+      eng);
+}
+
+/// @brief Zero-allocation in-place snapshot of @p eng into a reusable byte buffer @p buf.
+/// @details Uses raw `std::memcpy` on contiguous fields — no element-by-element serde or heap churn
+///          once @p buf has reached steady-state capacity.
+inline void snapshot_monitor_engine_inplace(const MonitorEngine &eng,
+                                            std::vector<uint8_t> &buf,
+                                            bool include_bold_history = true) {
+  const size_t need =
+      monitor_engine_snapshot_bytes(eng, include_bold_history);
+  if (buf.size() != need) buf.resize(need);
+  uint8_t *p = buf.data();
+  auto put = [&](const void *src, size_t n) {
+    if (n > 0u) {
+      std::memcpy(p, src, n);
+      p += n;
+    }
+  };
+  const uint32_t tag = static_cast<uint32_t>(eng.index());
+  put(&tag, sizeof(tag));
+  std::visit(
+      [&](const auto &m) {
+        using T = std::decay_t<decltype(m)>;
+        if constexpr (std::is_same_v<T, PointMon>) {
+          put(&m.m_step, sizeof(m.m_step));
+        } else if constexpr (std::is_same_v<T, WindowAvgMon>) {
+          const int32_t cnt = static_cast<int32_t>(m.accum_count);
+          put(&m.m_step, sizeof(m.m_step));
+          put(&cnt, sizeof(cnt));
+          put(m.accum.data(), m.accum.size() * sizeof(double));
+          put(m.classic_stock.data(), m.classic_stock.size() * sizeof(float));
+        } else if constexpr (std::is_same_v<T, HrfBoldMon>) {
+          const int32_t icnt = static_cast<int32_t>(m.interim_cnt_);
+          const uint8_t has_hist = include_bold_history ? 1u : 0u;
+          put(&m.m_step, sizeof(m.m_step));
+          put(&icnt, sizeof(icnt));
+          put(&has_hist, sizeof(has_hist));
+          if (include_bold_history) {
+            put(m.interim_stock.data(), m.interim_stock.size() * sizeof(double));
+            put(m.hrf_stock.data(), m.hrf_stock.size() * sizeof(double));
+          }
+        } else if constexpr (std::is_same_v<T, BwMon>) {
+          const int32_t d_cnt = static_cast<int32_t>(m.drive_count);
+          const int32_t b_end = static_cast<int32_t>(m.bold_endpoints);
+          const uint8_t pois = m.poisoned ? 1u : 0u;
+          const uint8_t poe = m.poison_on_error ? 1u : 0u;
+          put(&m.m_step, sizeof(m.m_step));
+          put(&m.closed_10ms, sizeof(m.closed_10ms));
+          put(&d_cnt, sizeof(d_cnt));
+          put(&b_end, sizeof(b_end));
+          put(&pois, sizeof(pois));
+          put(&poe, sizeof(poe));
+          put(m.nodes.data(), m.nodes.size() * sizeof(BwNodeState));
+        } else if constexpr (std::is_same_v<T, ProjectionMon>) {
+          const int32_t cnt = static_cast<int32_t>(m.accum_count);
+          const uint8_t has_nz = m.has_obsnoise ? 1u : 0u;
+          put(&m.m_step, sizeof(m.m_step));
+          put(&cnt, sizeof(cnt));
+          put(&has_nz, sizeof(has_nz));
+          put(m.accum.data(), m.accum.size() * sizeof(double));
+          if (m.has_obsnoise) {
+            const tvb::NumPyMT19937State st = m.mt_rng.get_state();
+            put(&st, sizeof(st));
+            put(&m.philox_key, sizeof(m.philox_key));
+            put(&m.philox_step, sizeof(m.philox_step));
+            put(m.ou_eta.data(), m.ou_eta.size() * sizeof(double));
+          }
+        }
+      },
+      eng);
+}
+
+/// @brief Zero-allocation in-place restore of @p eng from a buffer written by `snapshot_monitor_engine_inplace`.
+inline void restore_monitor_engine_inplace(MonitorEngine &eng,
+                                           const std::vector<uint8_t> &buf) {
+  const uint8_t *p = buf.data();
+  const uint8_t *end = p + buf.size();
+  auto get = [&](void *dst, size_t n) {
+    if (n > static_cast<size_t>(end - p)) {
+      throw std::invalid_argument(
+          "restore_monitor_engine_inplace: truncated snapshot buffer");
+    }
+    if (n > 0u) {
+      std::memcpy(dst, p, n);
+      p += n;
+    }
+  };
+  uint32_t tag = 0u;
+  get(&tag, sizeof(tag));
+  if (tag != static_cast<uint32_t>(eng.index())) {
+    throw std::invalid_argument(
+        "restore_monitor_engine_inplace: variant tag mismatch");
+  }
+  std::visit(
+      [&](auto &m) {
+        using T = std::decay_t<decltype(m)>;
+        if constexpr (std::is_same_v<T, PointMon>) {
+          get(&m.m_step, sizeof(m.m_step));
+        } else if constexpr (std::is_same_v<T, WindowAvgMon>) {
+          int32_t cnt = 0;
+          get(&m.m_step, sizeof(m.m_step));
+          get(&cnt, sizeof(cnt));
+          m.accum_count = static_cast<int>(cnt);
+          get(m.accum.data(), m.accum.size() * sizeof(double));
+          get(m.classic_stock.data(), m.classic_stock.size() * sizeof(float));
+        } else if constexpr (std::is_same_v<T, HrfBoldMon>) {
+          int32_t icnt = 0;
+          uint8_t has_hist = 0u;
+          get(&m.m_step, sizeof(m.m_step));
+          get(&icnt, sizeof(icnt));
+          get(&has_hist, sizeof(has_hist));
+          m.interim_cnt_ = static_cast<int>(icnt);
+          if (has_hist != 0u) {
+            get(m.interim_stock.data(), m.interim_stock.size() * sizeof(double));
+            get(m.hrf_stock.data(), m.hrf_stock.size() * sizeof(double));
+          }
+        } else if constexpr (std::is_same_v<T, BwMon>) {
+          int32_t d_cnt = 0;
+          int32_t b_end = 0;
+          uint8_t pois = 0u;
+          uint8_t poe = 0u;
+          get(&m.m_step, sizeof(m.m_step));
+          get(&m.closed_10ms, sizeof(m.closed_10ms));
+          get(&d_cnt, sizeof(d_cnt));
+          get(&b_end, sizeof(b_end));
+          get(&pois, sizeof(pois));
+          get(&poe, sizeof(poe));
+          m.drive_count = static_cast<int>(d_cnt);
+          m.bold_endpoints = static_cast<int>(b_end);
+          m.poisoned = (pois != 0u);
+          m.poison_on_error = (poe != 0u);
+          get(m.nodes.data(), m.nodes.size() * sizeof(BwNodeState));
+        } else if constexpr (std::is_same_v<T, ProjectionMon>) {
+          int32_t cnt = 0;
+          uint8_t has_nz = 0u;
+          get(&m.m_step, sizeof(m.m_step));
+          get(&cnt, sizeof(cnt));
+          get(&has_nz, sizeof(has_nz));
+          m.accum_count = static_cast<int>(cnt);
+          if (has_nz != 0u && m.has_obsnoise) {
+            get(m.accum.data(), m.accum.size() * sizeof(double));
+            tvb::NumPyMT19937State st{};
+            get(&st, sizeof(st));
+            m.mt_rng.set_state(st);
+            get(&m.philox_key, sizeof(m.philox_key));
+            get(&m.philox_step, sizeof(m.philox_step));
+            get(m.ou_eta.data(), m.ou_eta.size() * sizeof(double));
+          } else {
+            get(m.accum.data(), m.accum.size() * sizeof(double));
+          }
+        }
+      },
+      eng);
+}
+
 /// @}
 
 }  // namespace tvb::ir

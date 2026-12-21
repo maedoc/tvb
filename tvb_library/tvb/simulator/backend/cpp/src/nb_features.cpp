@@ -26,6 +26,7 @@
 #include "nb_binding_common.hpp"
 
 #include "../tvb_features.hpp"
+#include "tvb/sim/tvb_balloon_windkessel.hpp"
 #include "tvb_enums.hpp"
 #include "tvb_feature_registry.hpp"
 #include "tvb_ir_specs.hpp"
@@ -324,6 +325,247 @@ struct py_online_feature_accum {
   }
 };
 
+
+// ---- Fast Kaspar-Schuster (1987) LZ76 & Balloon-Windkessel helpers ---------
+
+inline double ks_lz76_norm_1d(const uint8_t *s, size_t n) noexcept {
+  if (n < 2u) return 0.0;
+  size_t c_val = 1u;
+  size_t i = 0u;
+  size_t k = 1u;
+  size_t l_idx = 1u;
+  size_t k_max = 1u;
+  while (l_idx + k <= n) {
+    if (s[i + k - 1u] == s[l_idx + k - 1u]) {
+      ++k;
+      if (k > k_max) k_max = k;
+      continue;
+    }
+    ++i;
+    if (i == l_idx) {
+      ++c_val;
+      l_idx += k_max;
+      i = 0u;
+      k = 1u;
+      k_max = 1u;
+    } else {
+      k = 1u;
+    }
+  }
+  const double nd = static_cast<double>(n);
+  return static_cast<double>(c_val) * std::log2(nd) / nd;
+}
+
+template <typename T>
+void bw_eval_series_clamped_euler(
+    const T *x_ptr, size_t n_t, size_t n_nodes, size_t node_idx, double dt_s,
+    int n_sub, double inv_tau_s, double inv_tau_f, double inv_tau_o,
+    double inv_alpha, double rho, double log_unex, double v0, double k1,
+    double k2, double k3, double drive_baseline, double drive_scale,
+    size_t step, size_t n_out, double *out_ptr) {
+  const double h = dt_s / static_cast<double>(n_sub);
+  double s = 0.0;
+  double f = 1.0;
+  double v = 1.0;
+  double q = 1.0;
+  size_t out_t = 0u;
+  for (size_t t = 0u; t < n_t; ++t) {
+    const double u =
+        drive_scale * (static_cast<double>(x_ptr[t * n_nodes + node_idx]) -
+                       drive_baseline);
+    for (int sub = 0; sub < n_sub; ++sub) {
+      const double v_pow = std::exp(inv_alpha * std::log(v));
+      const double ds = u - inv_tau_s * s - inv_tau_f * (f - 1.0);
+      const double df = s;
+      const double dv = inv_tau_o * (f - v_pow);
+      const double out_o2 = f * (-std::expm1(log_unex / f)) / rho;
+      const double dq = inv_tau_o * (out_o2 - v_pow * (q / v));
+      s += h * ds;
+      f += h * df;
+      if (f < 1e-3) f = 1e-3;
+      else if (f > 50.0) f = 50.0;
+      v += h * dv;
+      if (v < 1e-3) v = 1e-3;
+      else if (v > 50.0) v = 50.0;
+      q += h * dq;
+      if (q < 0.0) q = 0.0;
+      else if (q > 50.0) q = 50.0;
+    }
+    if ((t % step) == 0u && out_t < n_out) {
+      out_ptr[out_t * n_nodes + node_idx] =
+          v0 * (k1 * (1.0 - q) + k2 * (1.0 - q / v) + k3 * (1.0 - v));
+      ++out_t;
+    }
+  }
+}
+
+template <typename T>
+void bw_eval_series_rk4(
+    const T *x_ptr, size_t n_t, size_t n_nodes, size_t node_idx, double dt_s,
+    int n_sub, const ::tvb::balloon_windkessel::Parameters &p, double k1,
+    double k2, double k3, double drive_baseline, double drive_scale,
+    size_t step, size_t n_out, double *out_ptr) {
+  namespace bw = ::tvb::balloon_windkessel;
+  const double h = dt_s / static_cast<double>(n_sub);
+  const double inv_alpha = 1.0 / p.grubb_exponent;
+  const double log_unex = std::log1p(-p.resting_extraction);
+  bw::State x{};
+  size_t out_t = 0u;
+  for (size_t t = 0u; t < n_t; ++t) {
+    const double u =
+        drive_scale * (static_cast<double>(x_ptr[t * n_nodes + node_idx]) -
+                       drive_baseline);
+    bool valid = true;
+    for (int sub = 0; sub < n_sub; ++sub) {
+      if (!bw::detail::valid_state(x)) {
+        valid = false;
+        break;
+      }
+      const auto a = bw::detail::derivative(x, p, u, inv_alpha, log_unex);
+      const auto at_b = bw::detail::shift(x, 0.5 * h, a);
+      if (!bw::detail::valid_state(at_b)) { valid = false; break; }
+      const auto b = bw::detail::derivative(at_b, p, u, inv_alpha, log_unex);
+      const auto at_c = bw::detail::shift(x, 0.5 * h, b);
+      if (!bw::detail::valid_state(at_c)) { valid = false; break; }
+      const auto c = bw::detail::derivative(at_c, p, u, inv_alpha, log_unex);
+      const auto at_d = bw::detail::shift(x, h, c);
+      if (!bw::detail::valid_state(at_d)) { valid = false; break; }
+      const auto d = bw::detail::derivative(at_d, p, u, inv_alpha, log_unex);
+      x = bw::detail::shift(x, h / 6.0, bw::detail::rk4_slopes(a, b, c, d));
+    }
+    if ((t % step) == 0u && out_t < n_out) {
+      out_ptr[out_t * n_nodes + node_idx] =
+          valid && bw::detail::valid_state(x)
+              ? p.resting_blood_volume *
+                    (k1 * (1.0 - x.deoxy) + k2 * (1.0 - x.deoxy / x.volume) +
+                     k3 * (1.0 - x.volume))
+              : std::numeric_limits<double>::quiet_NaN();
+      ++out_t;
+    }
+  }
+}
+
+nb::tuple apply_balloon_windkessel_batch_impl(
+    nb::object neural_obj, double dt_ms, nb::object tr_ms_obj, double kappa,
+    double gamma, double tau, double alpha, double rho, double v0, double k1,
+    double k2, double k3, double epsilon, double drive_baseline,
+    double drive_scale, int substeps, const std::string &scheme) {
+  if (!(dt_ms > 0.0) || !std::isfinite(dt_ms)) {
+    throw std::invalid_argument(
+        "apply_balloon_windkessel_batch: dt_ms must be finite and > 0");
+  }
+  const bool use_rk4 = (scheme == "rk4");
+  const bool use_euler = (scheme == "clamped_euler");
+  if (!use_rk4 && !use_euler) {
+    throw std::invalid_argument(
+        "apply_balloon_windkessel_batch: scheme must be 'clamped_euler' or 'rk4'");
+  }
+  if (!(tau > 0.0) || !(alpha > 0.0) || !(rho > 0.0 && rho < 1.0) ||
+      !(v0 > 0.0 && v0 < 1.0) || !(kappa > 0.0) || !(gamma > 0.0)) {
+    throw std::invalid_argument(
+        "apply_balloon_windkessel_batch: invalid Balloon-Windkessel parameter");
+  }
+
+  auto np = nb::module_::import_("numpy");
+  nb::object arr_obj = np.attr("ascontiguousarray")(neural_obj);
+  const int ndim = nb::cast<int>(arr_obj.attr("ndim"));
+  if (ndim != 2 && ndim != 3) {
+    throw std::invalid_argument(
+        "apply_balloon_windkessel_batch: neural must be 2D (T, N) or 3D (B, T, N)");
+  }
+  const std::string dt_str = nb::cast<std::string>(arr_obj.attr("dtype").attr("name"));
+  const bool is_f32 = (dt_str == "float32");
+  if (!is_f32 && dt_str != "float64") {
+    arr_obj = np.attr("ascontiguousarray")(arr_obj, nb::arg("dtype") = "float64");
+  }
+
+  size_t n_batch = 1u;
+  size_t n_t = 0u;
+  size_t n_nodes = 0u;
+  nb::tuple shape = nb::cast<nb::tuple>(arr_obj.attr("shape"));
+  if (ndim == 2) {
+    n_t = nb::cast<size_t>(shape[0]);
+    n_nodes = nb::cast<size_t>(shape[1]);
+  } else {
+    n_batch = nb::cast<size_t>(shape[0]);
+    n_t = nb::cast<size_t>(shape[1]);
+    n_nodes = nb::cast<size_t>(shape[2]);
+  }
+
+  const double dt_s = dt_ms * 1e-3;
+  const int req_sub = std::max(1, substeps);
+  const int n_sub =
+      use_euler && (dt_s / static_cast<double>(req_sub) > 0.01)
+          ? std::max(req_sub, static_cast<int>(std::ceil(dt_s / 0.005)))
+          : req_sub;
+
+  size_t step = 1u;
+  if (!tr_ms_obj.is_none()) {
+    const double tr_ms = nb::cast<double>(tr_ms_obj);
+    if (tr_ms > dt_ms) {
+      step = static_cast<size_t>(
+          std::max<int64_t>(1, static_cast<int64_t>(std::llround(tr_ms / dt_ms))));
+    }
+  }
+  const size_t n_out = (n_t == 0u) ? 0u : ((n_t - 1u) / step + 1u);
+
+  std::vector<double> times_vec(n_out);
+  for (size_t i = 0u; i < n_out; ++i) {
+    times_vec[i] = static_cast<double>(i * step) * dt_ms;
+  }
+  std::vector<double> bold_vec(
+      checked_mul_size(checked_mul_size(n_batch, n_out, "bw"), n_nodes, "bw"));
+
+  const double inv_alpha = 1.0 / alpha;
+  const double inv_tau_o = 1.0 / tau;
+  const double log_unex = std::log1p(-rho);
+  ::tvb::balloon_windkessel::Parameters p{};
+  p.signal_decay_s = 1.0 / kappa;
+  p.flow_feedback_s2 = 1.0 / gamma;
+  p.transit_time_s = tau;
+  p.grubb_exponent = alpha;
+  p.resting_extraction = rho;
+  p.intravascular_ratio = epsilon;
+  p.resting_blood_volume = v0;
+
+  auto run_typed = [&](const auto *base_ptr) {
+    nb::gil_scoped_release nogil;
+    const size_t in_batch_stride = n_t * n_nodes;
+    const size_t out_batch_stride = n_out * n_nodes;
+    for (size_t b = 0u; b < n_batch; ++b) {
+      const auto *xb = base_ptr + b * in_batch_stride;
+      double *ob = bold_vec.data() + b * out_batch_stride;
+      if (use_euler) {
+        for (size_t j = 0u; j < n_nodes; ++j) {
+          bw_eval_series_clamped_euler(
+              xb, n_t, n_nodes, j, dt_s, n_sub, kappa, gamma, inv_tau_o,
+              inv_alpha, rho, log_unex, v0, k1, k2, k3, drive_baseline,
+              drive_scale, step, n_out, ob);
+        }
+      } else {
+        for (size_t j = 0u; j < n_nodes; ++j) {
+          bw_eval_series_rk4(xb, n_t, n_nodes, j, dt_s, n_sub, p, k1, k2, k3,
+                             drive_baseline, drive_scale, step, n_out, ob);
+        }
+      }
+    }
+  };
+
+  if (is_f32) {
+    auto nd_f32 = nb::cast<nb::ndarray<nb::numpy, const float, nb::c_contig>>(arr_obj);
+    run_typed(nd_f32.data());
+  } else {
+    auto nd_f64 = nb::cast<nb::ndarray<nb::numpy, const double, nb::c_contig>>(arr_obj);
+    run_typed(nd_f64.data());
+  }
+
+  auto times_arr = make_owned_ndarray<double>(std::move(times_vec), {n_out});
+  std::vector<size_t> bold_shape =
+      (ndim == 2) ? std::vector<size_t>{n_out, n_nodes}
+                  : std::vector<size_t>{n_batch, n_out, n_nodes};
+  auto bold_arr = make_owned_ndarray<double>(std::move(bold_vec), bold_shape);
+  return nb::make_tuple(std::move(times_arr), std::move(bold_arr));
+}
 
 }  // namespace
 
@@ -1167,6 +1409,65 @@ void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
              nb::arg("params") = ::tvb::FeatureParams{},
              nb::arg("times_ms") = nb::none());
 
+  parent.def(
+      "kaspar_schuster_lz76",
+      [](nb::object arr_obj) -> nb::object {
+        auto np = nb::module_::import_("numpy");
+        nb::object c_obj =
+            np.attr("ascontiguousarray")(arr_obj, nb::arg("dtype") = "uint8");
+        const int ndim = nb::cast<int>(c_obj.attr("ndim"));
+        if (ndim == 1) {
+          auto a1 = nb::cast<
+              nb::ndarray<nb::numpy, const uint8_t, nb::ndim<1>, nb::c_contig>>(
+              c_obj);
+          double val = 0.0;
+          {
+            nb::gil_scoped_release nogil;
+            val = ::tvb::ks_lz76_norm_1d(a1.data(), a1.shape(0));
+          }
+          return nb::cast(val);
+        }
+        if (ndim == 2) {
+          auto a2 = nb::cast<
+              nb::ndarray<nb::numpy, const uint8_t, nb::ndim<2>, nb::c_contig>>(
+              c_obj);
+          const size_t n_t = a2.shape(0);
+          const size_t n_c = a2.shape(1);
+          std::vector<double> out(n_c, 0.0);
+          {
+            nb::gil_scoped_release nogil;
+            const uint8_t *src = a2.data();
+            if (n_c == 1u) {
+              out[0] = ::tvb::ks_lz76_norm_1d(src, n_t);
+            } else {
+              std::vector<uint8_t> col(n_t);
+              for (size_t c = 0u; c < n_c; ++c) {
+                for (size_t t = 0u; t < n_t; ++t) {
+                  col[t] = src[t * n_c + c];
+                }
+                out[c] = ::tvb::ks_lz76_norm_1d(col.data(), n_t);
+              }
+            }
+          }
+          return nb::cast(make_owned_ndarray<double>(std::move(out), {n_c}),
+                          nb::rv_policy::move);
+        }
+        throw std::invalid_argument(
+            "kaspar_schuster_lz76: expected 1D uint8 or 2D (T, C) uint8 array");
+      },
+      nb::arg("arr"));
+
+  parent.def(
+      "apply_balloon_windkessel_batch",
+      &::tvb::apply_balloon_windkessel_batch_impl,
+      nb::arg("neural"), nb::arg("dt_ms"), nb::arg("tr_ms") = nb::none(),
+      nb::arg("kappa") = 1.0 / 0.65, nb::arg("gamma") = 1.0 / 0.41,
+      nb::arg("tau") = 0.98, nb::arg("alpha") = 0.32, nb::arg("rho") = 0.4,
+      nb::arg("v0") = 0.04, nb::arg("k1") = 4.3 * 40.3 * 0.4 * 0.04,
+      nb::arg("k2") = 1.0 * 25.0 * 0.4 * 0.04, nb::arg("k3") = 0.0,
+      nb::arg("epsilon") = 1.0, nb::arg("drive_baseline") = 0.0,
+      nb::arg("drive_scale") = 1.0, nb::arg("substeps") = 1,
+      nb::arg("scheme") = "clamped_euler");
 
 }
 

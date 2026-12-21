@@ -46,6 +46,7 @@ from matplotlib.patches import Circle, FancyArrowPatch
 from matplotlib.path import Path
 from scipy import signal, stats
 
+from tvb.analyzers.phase_synchrony import compute_plv
 from tvb.basic.neotraits.api import Final, List as TraitList, NArray, Range
 from tvb.simulator import integrators, models, monitors
 from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork, inter, intra
@@ -425,7 +426,7 @@ class CerebellarMicrozoneMFExpr(models.Model):
 
 
 def verify_exprvm_parity() -> Dict[str, float]:
-    """Compare compiled C++ ExprVm against Python backend on identical deterministic 2-node runs."""
+    """Check deterministic single-channel (``cvar[0]``) C++ ExprVm vs Python parity (5 ms)."""
     specs = [
         ("GriffithsCorticalWCExpr", GriffithsCorticalWCExpr(), np.array([-0.2, 0.1, 0.3])),
         ("GriffithsThalamicWCExpr", GriffithsThalamicWCExpr(), np.array([-0.1, -0.5, 0.15, 0.05])),
@@ -513,37 +514,46 @@ def _build_inter_bg_cb_weights(
     inds = conn["inds"]
     n_cx, n_th = len(cx_idx), len(th_idx)
     speed = float(conn["speed"])
+    m1 = inds["m1"]
+    m2 = m1 + 1  # Secondary motor (M2) immediately follows M1 in Allen Mouse ordering.
+    s1 = inds["s1brl"]
+    m1th = inds["m1thal"]
+    m2th = m1th + 1  # M2-thal immediately follows M1-thal in Allen Mouse ordering.
+    s1th = inds["s1brlthal"]
+    thal_ns = inds["thal"]
+    pm = inds["ponsmotor"]
+    ps = inds["ponssens"]
 
     # Cortex -> BG Striatum (M1, M2, S1; severed when bg_conn=False)
     w_cx_bg = np.zeros((2, n_cx), dtype=np.float64)
     l_cx_bg = np.full((2, n_cx), speed * 5.0, dtype=np.float64)
     if bg_conn:
-        for h, (m1_i, s1_i, m2_i) in enumerate(((1, 4, 2), (107, 110, 108))):
-            pos = _pos_in(cx_idx, [m1_i, s1_i, m2_i])
+        for h in (0, 1):
+            pos = _pos_in(cx_idx, [int(m1[h]), int(s1[h]), int(m2[h])])
             w_cx_bg[h, pos] = np.array([0.50, 0.25, 0.25])
 
     # BG SNr -> Motor, Somatosensory & Nonspecific Thalamus (inhibitory sign on coupling)
     w_bg_th = np.zeros((n_th, 2), dtype=np.float64)
     l_bg_th = np.full((n_th, 2), speed * 4.0, dtype=np.float64)
     if connect_snr_thal:
-        for h, (m1th_i, m2th_i, s1th_i, th_i) in enumerate(((44, 45, 47, 91), (150, 151, 153, 197))):
-            pos = _pos_in(th_idx, [m1th_i, m2th_i, s1th_i, th_i])
+        for h in (0, 1):
+            pos = _pos_in(th_idx, [int(m1th[h]), int(m2th[h]), int(s1th[h]), int(thal_ns[h])])
             w_bg_th[pos, h] = np.array([0.95, 0.65, 0.55, 0.70])
 
     # Motor Cortex & Pons -> Cerebellar Mossy Fibers (severed when bg_conn=False)
     w_cx_cb = np.zeros((2, n_cx), dtype=np.float64)
     l_cx_cb = np.full((2, n_cx), speed * 8.0, dtype=np.float64)
     if bg_conn:
-        for h, (m1_i, m2_i, pm_i, ps_i) in enumerate(((1, 2, 98, 97), (107, 108, 204, 203))):
-            pos = _pos_in(cx_idx, [m1_i, m2_i, pm_i, ps_i])
+        for h in (0, 1):
+            pos = _pos_in(cx_idx, [int(m1[h]), int(m2[h]), int(pm[h]), int(ps[h])])
             w_cx_cb[h, pos] = np.array([0.45, 0.25, 0.20, 0.10])
 
     # Cerebellar DCN -> Specific Motor Thalamus (m1thal, m2thal)
     w_cb_th = np.zeros((n_th, 2), dtype=np.float64)
     l_cb_th = np.full((n_th, 2), speed * 7.0, dtype=np.float64)
     if connect_dcn_thal:
-        for h, (m1th_i, m2th_i) in enumerate(((44, 45), (150, 151))):
-            pos = _pos_in(th_idx, [m1th_i, m2th_i])
+        for h in (0, 1):
+            pos = _pos_in(th_idx, [int(m1th[h]), int(m2th[h])])
             w_cb_th[pos, h] = np.array([1.0, 0.55])
 
     return {
@@ -842,18 +852,15 @@ def compute_band_powers(
 
 
 def compute_beta_connectivity(circuit: np.ndarray, fs: float = 1000.0) -> Dict[str, np.ndarray]:
-    """Compute 8x8 Beta (10-30 Hz) coherence, PLV, and STN-referenced phase lags."""
+    """Compute 8x8 Beta (10-30 Hz) coherence, PLV (via ``tvb.analyzers``), and STN phase lags."""
     n_ch = circuit.shape[1]
+    plv = compute_plv(circuit, fs=fs, band=(10.0, 30.0), order=4)
     sos = signal.butter(4, [10.0, 30.0], btype="bandpass", fs=fs, output="sos")
     sig_b = signal.sosfiltfilt(sos, circuit - circuit.mean(axis=0, keepdims=True), axis=0)
-    analytic = signal.hilbert(sig_b, axis=0)
-    phase = np.angle(analytic)
-    plv = np.zeros((n_ch, n_ch), dtype=np.float64)
+    phase = np.angle(signal.hilbert(sig_b, axis=0))
     coh = np.zeros((n_ch, n_ch), dtype=np.float64)
     for i in range(n_ch):
         for j in range(n_ch):
-            dphi = phase[:, i] - phase[:, j]
-            plv[i, j] = float(np.abs(np.mean(np.exp(1j * dphi))))
             f, c = signal.coherence(circuit[:, i], circuit[:, j], fs=fs, nperseg=min(512, len(circuit)))
             m = (f >= 10.0) & (f <= 30.0)
             coh[i, j] = float(np.mean(c[m])) if np.any(m) else 0.0
@@ -950,10 +957,10 @@ def run_gambosi2026_study(
         "Physio Intact": intact[0.0],
         "PD Intact": intact[0.8],
         "All Cortical→BG/CB\nAblated": all_ablated,
-        "PD SNr->Thal\nAblated": _run_condition(
+        "PD SNr→Thal\nAblated": _run_condition(
             conn, 0.8, True, False, True, n_trials, sim_length_ms, transient_ms, base_seed + 6000
         ),
-        "PD DCN->Thal\nAblated": _run_condition(
+        "PD DCN→Thal\nAblated": _run_condition(
             conn, 0.8, True, True, False, n_trials, sim_length_ms, transient_ms, base_seed + 7000
         ),
     }
@@ -1075,19 +1082,19 @@ def _draw_circuit_diagram(ax: plt.Axes) -> None:
         ax.text(x + w / 2, y + h / 2, txt, ha="center", va="center", fontsize=6.5, fontweight="bold")
 
     arrows = [
-        ((0.36, 0.76), (0.42, 0.76), "#222222", "->"),
-        ((0.42, 0.69), (0.36, 0.69), "#222222", "->"),
-        ((0.20, 0.60), (0.20, 0.42), "#992A2A", "->"),
-        ((0.36, 0.42), (0.48, 0.60), "#992A2A", "-|>"),
-        ((0.31, 0.60), (0.54, 0.42), "#5B6E2A", "->"),
-        ((0.60, 0.42), (0.58, 0.60), "#5B6E2A", "->"),
+        ((0.36, 0.76), (0.42, 0.76), "#222222", "-|>"),
+        ((0.42, 0.69), (0.36, 0.69), "#222222", "-|>"),
+        ((0.20, 0.60), (0.20, 0.42), "#992A2A", "-|>"),
+        ((0.36, 0.42), (0.48, 0.60), "#992A2A", "-["),
+        ((0.31, 0.60), (0.54, 0.42), "#5B6E2A", "-|>"),
+        ((0.60, 0.42), (0.58, 0.60), "#5B6E2A", "-|>"),
     ]
-    for p0, p1, col, _ in arrows:
-        ax.add_patch(FancyArrowPatch(p0, p1, arrowstyle="-|>", mutation_scale=10, lw=1.4, color=col))
+    for p0, p1, col, style in arrows:
+        ax.add_patch(FancyArrowPatch(p0, p1, arrowstyle=style, mutation_scale=10, lw=1.4, color=col))
     ax.text(0.08, 0.50, "DA loss\n(bg_conn)", fontsize=5.8, color="#992A2A", ha="left", fontweight="bold")
-    ax.text(0.36, 0.535, "SNr-|Thal", fontsize=5.8, color="#992A2A", ha="center", fontweight="bold",
+    ax.text(0.33, 0.535, "SNr⊣Thal", fontsize=5.8, color="#992A2A", ha="center", fontweight="bold",
             bbox=dict(boxstyle="round,pad=0.12", facecolor="white", edgecolor="none", alpha=0.85))
-    ax.text(0.64, 0.50, "DCN->Thal", fontsize=5.8, color="#5B6E2A", ha="left", fontweight="bold")
+    ax.text(0.64, 0.50, "DCN→Thal", fontsize=5.8, color="#5B6E2A", ha="left", fontweight="bold")
     ax.text(0.84, 0.50, "Zero NEST\n100% C++\nExprVm +\nmosaic", fontsize=6.8, ha="center", va="center",
             bbox=dict(boxstyle="round,pad=0.35", facecolor="#f4f4f4", edgecolor="#888888", lw=0.8))
     ax.set_xlim(0.0, 0.98)
@@ -1145,6 +1152,7 @@ def plot_fig1_mouse_connectome_and_mosaic_circuit(
         ax_d.plot(t[sl], s8_p + offset, color="#b83227", lw=1.2, alpha=0.9, label="PD (0.8)" if row == 0 else None)
         ax_d.text(-8.0, offset, lbl, fontsize=8, ha="right", va="center", fontweight="bold")
     ax_d.set_xlim(-120.0, 610.0)
+    ax_d.set_xticks([0, 100, 200, 300, 400, 500, 600])
     ax_d.set_ylim(-1.6, len(show_idx) * 2.4 - 0.1)
     ax_d.set_yticks([])
     ax_d.set_xlabel("Time post-transient (ms)", fontsize=9)
@@ -1301,20 +1309,27 @@ def _plot_severity_panel(
     xs = np.asarray(DOPA_LEVELS, dtype=np.float64)
     ax.axhline(0.0, color="#666666", lw=0.8, ls="--")
     ax.errorbar(xs, means, yerr=cis, color=col, marker="o", ms=5.5, lw=1.8, capsize=3.5)
-    ax.set_yscale("symlog", linthresh=50.0)
+    ax.set_yscale("symlog", linthresh=10.0)
     hi_all = max(m + c for m, c in zip(means, cis))
     lo_all = min(m - c for m, c in zip(means, cis))
-    ax.set_ylim(min(-25.0, lo_all * 1.4), max(80.0, hi_all * 2.2))
+    y_lo = min(-15.0, lo_all * 1.4)
+    y_hi = max(80.0, hi_all * 2.2)
+    ax.set_ylim(y_lo, y_hi)
+    cand_ticks = [0, 10, 50, 100, 1000, 10000]
+    ticks = [t for t in cand_ticks if y_lo <= t <= y_hi]
+    if ticks:
+        ax.set_yticks(ticks)
+        ax.set_yticklabels([f"{t:d}" for t in ticks], fontsize=7.6)
     for j, (m, ci, pv) in enumerate(zip(means, cis, p_adj_row)):
         star = p_to_stars(float(pv)) if abs(m) >= 5.0 else ""
         if star:
-            y_txt = max(m + ci, 5.0) * 1.35 if (m + ci) > 50.0 else (m + ci + 12.0)
+            y_txt = max(m + ci, 5.0) * 1.35 if (m + ci) > 10.0 else (m + ci + 4.0)
             ax.text(xs[j], y_txt, star, ha="center", va="bottom", fontsize=8.5, fontweight="bold")
     ax.set_xticks(xs)
     ax.set_xticklabels([f"{d:.1f}" for d in DOPA_LEVELS], fontsize=7.6)
     ax.set_xlim(-0.05, 0.86)
     ax.set_xlabel("DA depletion (numeric)", fontsize=8.5)
-    ax.set_ylabel("Δ% Beta (symlog)", fontsize=8.5)
+    ax.set_ylabel("Δ% Beta (linear <10, log ≥10)", fontsize=8.2)
     ax.set_title(f"({chr(97 + panel_idx)}) {grp}", fontsize=9.8, fontweight="bold")
     ax.grid(alpha=0.25)
 
@@ -1380,7 +1395,7 @@ def plot_fig3_severity_progression_and_resonance(
     lags = np.array([tr["conn"]["phase_lag_deg"] for tr in intact[0.8]["trials"]], dtype=np.float64)
     mean_lag, sem_lag = _circular_sem_deg(lags)
     xs = np.arange(len(CIRCUIT_NODE_LABELS))
-    bar_cols = ["#992A2A", "#B24E4E", "#BACEDF", "#EAAEAE", "#81D29E", "#F4C8B0", "#D9D97A", "#B8B84E"]
+    bar_cols = ["#992A2A", "#6C8EAD", "#4A708B", "#EAAEAE", "#81D29E", "#F4C8B0", "#D9D97A", "#B8B84E"]
     ax_h.axhline(0.0, color="#333333", lw=0.8)
     ax_h.bar(xs, mean_lag, yerr=sem_lag, capsize=2.8, color=bar_cols, edgecolor="#333333", lw=0.7)
     ax_h.set_xticks(xs)

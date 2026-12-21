@@ -875,7 +875,10 @@ def _lower_balloon_windkessel_monitor(mon, spec: ir.MonitorSpec) -> ir.MonitorSp
     spec.bw_drive_baseline = float(mon.drive_baseline)
     spec.bw_drive_scale = float(mon.drive_scale)
     spec.bw_params = np.ascontiguousarray(
-        [float(getattr(mon, attr_name, default_val)) for attr_name, default_val in _BW_PARAM_DEFAULTS],
+        [
+            float(default_val if getattr(mon, attr_name, None) is None else getattr(mon, attr_name))
+            for attr_name, default_val in _BW_PARAM_DEFAULTS
+        ],
         dtype=np.float64,
     )
     return spec

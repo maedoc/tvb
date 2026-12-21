@@ -21,81 +21,136 @@
 # **npj Systems Biology and Applications**, 11, 66.
 # DOI: [10.1038/s41540-025-00543-9](https://doi.org/10.1038/s41540-025-00543-9).
 #
-# ## Scientific Motivation
-# Whole-brain simulators conventionally assign a **single generic cortical mean-field model** (such as Reduced Wong-Wang, Wilson-Cowan, or Generic 2D Oscillator) to every brain region—including the cerebellum. However, the cerebellar cortex possesses a markedly different microcircuitry (granule cells `GrC`, Golgi cells `GoC`, molecular layer interneurons `MLI`, and inhibitory Purkinje cells `PC`) whose output **inhibits** the deep cerebellar nuclei (`DCN`).
+# ## Scientific Motivation & TVB `mosaic` Architecture
+# Whole-brain simulators conventionally assign a **single generic cortical mean-field model** to every brain region, including the cerebellum. Here we embed TVB's built-in 4-population cerebellar cortex mean-field model (`models.CerebellarMF`: `GrC`, `GoC`, `MLI`, `PC`) inside a closed-loop 126-node `mosaic` network coupled to a custom two-channel Deco–Wong–Wang model (`DecoWongWangDualChannelExpr`, Eqs. 22–26):
+# - **Units & baseline drive**: `CerebellarMF` integrates firing rates in **kHz** (ms⁻¹); plotted rates multiply by `1000` (Hz). Demo drive `ext_mossy_khz = 0.315e-3` equals **`0.315 Hz`** (lower than the paper's nominal `4 Hz` mossy-fiber input). Because `use_legacy_goc_e_e=False` removes legacy GoC hyperpolarization, resting `GrC` is low (`~0.1 Hz`) while `PC` sits elevated and nearly flat (`~85 Hz`).
+# - **Effective coupling gains (including `J_N = 0.15`)**: Inside `DecoWongWangDualChannelExpr`, long-range coupling enters as `G · J_N · a · c` with `G = 2.0`, `J_N = 0.15`. Thus:
+#   - Excitatory cerebrum/DCN (`a = +0.25`): `G · a = +0.50`, **`G · J_N · a = +0.075`**.
+#   - Inhibitory `PC → DCN` (`a = -0.25`): `G · a = -0.50`, **`G · J_N · a = -0.075`**. Because `CerebellarMF` emits `PC` in **kHz** (`~0.085`), `|G · J_N · c_inh_pc| ≈ 0.0013` is very small compared to `W_e · I_o = 0.382` — a unit-scaling limitation disclosed directly here.
+# - **Paper vs. Demo scope**: Scaled down from **14-min (`1,167 TR`)** HPC runs to **`28.8 s` (`40 TR` total, `27 TR` post-burn-in)** for fast interactive execution. Key short-run divergences from the paper are reported explicitly below.
+
+# %% [markdown]
+# ## 1. Load & Inspect the HCP Multi-Scale Dataset (Zenodo `15181392`)
 #
-# ## TVB `ExprVm` & `mosaic` Architecture
-# - **Cerebellar cortex (27 SUIT nodes)**: TVB's built-in `models.CerebellarMF` with `use_legacy_goc_e_e=False` (fixing the legacy hyperpolarizing GoC reversal-potential bug to use $E_e = 0\text{ mV}$). Because TVB `mosaic` separates cortical/DCN `mossy` inputs (channel `0`) from intra-cerebellar `parallel` inputs (channel `1`) onto independent projections, routing fractions remain `frac_mossy = frac_parallel = 1.0` (matching the multi-model architecture rather than the single-channel `0.57/0.43` split).
-# - **Units convention**: `CerebellarMF` integrates firing rates natively in **kHz** (ms⁻¹); we multiply by `1000` when plotting and reporting rates in **Hz**. Note that the demo baseline drive `ext_mossy_khz = 0.315e-3` equals **`0.315 Hz`** (lower than the paper's nominal `4 Hz` mossy-fiber input to keep demo-scale `use_legacy_goc_e_e=False` rates tightly bounded).
-# - **Cerebrum + DCN (93 + 6 = 99 nodes)**: Custom **`ExprVm`** model `DecoWongWangDualChannelExpr` compiling Eqs. (22)–(26) in-process to C++ bytecode with **separate excitatory (`c_exc`, channel `0`) and inhibitory Purkinje (`c_inh_pc`, channel `1`) coupling channels**.
-# - **Multi-model `mosaic` wiring (verified integer indices)**: Because TVB's `resolve_target_cvar` matches `state_variables[cvar]` rather than `coupling_terms`, projections specify verified integer indices:
-#   - Intra-cerebellar parallel fibers: `intra(crbl, 0, 1, ..., coupling=Linear(a=0.0025))` (`GrC` → `parallel`)
-#   - Cerebral/DCN → cerebellar cortex: `inter(cereb_dcn, crbl, 0, 0, ..., coupling=Linear(a=0.02))` (`S_e` → `mossy`)
-#   - Purkinje → DCN inhibition: `inter(crbl, cereb_dcn, 3, 1, ..., coupling=Linear(a=-0.25))` (`PC` → `c_inh_pc`)
-#   - Effective coupling gains: Inside `DecoWongWangDualChannelExpr`, `G = 2.0` multiplies the linear coupling term, yielding **$G_{\mathrm{eff}} = 2.0 \times 0.25 = 0.50$** for excitatory cerebrum/DCN coupling and **$G_{\mathrm{eff}} = 2.0 \times (-0.25) = -0.50$** for inhibitory PC→DCN projections.
-# - **Reproducible independent noise**: `Simulator.run(random_state=...)` only seeds random initial conditions and is **ignored** whenever explicit `initial_conditions` are supplied. Therefore, `_crbl_scheme` and `_ww_scheme` pass explicit `noise_seed` values (`42+idx` open-loop, `100+idx` / `1100+idx` closed-loop, `200+idx` homogeneous TVB) directly to `integrators.noise.Additive`, ensuring open-loop (Fig. 4A) and closed-loop (Fig. 5A) realizations are strictly distinct.
-#
-# > **Paper vs. Demo scope**: Figures 1, 2A, 3, and Supplementary Figures 1–2 of the paper are conceptual workflow schematics rather than simulation outputs. This notebook reproduces all data figures (**Fig. 2B, Fig. 4, Fig. 5, Fig. 6, Fig. 7, Supp. Figs. 3–5, and Table 3**) using the authors' open Zenodo dataset ([10.5281/zenodo.15181392](https://zenodo.org/records/15181392)), scaled down from the paper's **14-min (`1,167 TR`)** HPC runs to **`28.8 s` (`40 TR` total, `27 TR` post-burn-in)** for fast interactive execution.
+# We inspect the number of subjects, structural connectivity shapes and weight ranges (`weights_126`, `weights_27`, `w_c2d`), and empirical resting-state BOLD duration (`TR = 720 ms`).
 
 # %%
 import numpy as np
 import matplotlib.pyplot as plt
+from tvb.simulator import integrators, models, monitors
+from tvb.simulator.mosaic import NetworkSet, Subnetwork, inter, intra
+from tvb.simulator.mosaic.coupling import Linear
 from paper_reproductions import data_utils, lorenzi2025 as lz
 
 dataset = data_utils.load_lorenzi_dataset(max_subjects=8)
+s0 = dataset["subjects"][dataset["subject_ids"][0]]
+w126 = s0["weights_126"]
+w_c2d = w126[np.ix_(lz.CEREB_DCN_INDICES, lz.CRBL_CTX_INDICES)]
 print(f"Loaded {len(dataset['subject_ids'])} HCP subjects: {dataset['subject_ids']}")
+print(f"w126 shape={w126.shape}, max={w126.max():.4f} | w27 shape={s0['weights_27'].shape}, max={s0['weights_27'].max():.4f}")
+print(f"w_c2d (PC→DCN) max={w_c2d.max():.5f} | emp_bold shape={s0['emp_bold'].shape} ({s0['emp_bold'].shape[0]*0.72/60:.1f} min @ TR=0.72 s)")
 
 # %% [markdown]
-# ## 1. Verify C++ `ExprVm` Parity for `DecoWongWangDualChannelExpr`
+# ## 2. Build & Verify `DecoWongWangDualChannelExpr` and Closed-Loop `cMF-TVB` `mosaic`
 #
-# We verify that our custom two-channel Deco–Wong–Wang model compiles into TVB's C++ `ExprVm` engine and matches the NumPy `dfun` reference within float32 tolerance.
+# We explicitly construct both subnetworks (`models.CerebellarMF` for the 27 SUIT cerebellar cortex nodes and `DecoWongWangDualChannelExpr` for the 99 cerebral + DCN nodes), wire verified integer `cvar` indices (`0="mossy"`, `1="parallel"` on `CerebellarMF`; `0="c_exc"`, `1="c_inh_pc"` on `DecoWongWangDualChannelExpr`), inspect `NetworkSet.summary()`, and verify C++ `ExprVm` parity.
 
 # %%
-ww_model = lz.DecoWongWangDualChannelExpr()
+ww_model = lz.DecoWongWangDualChannelExpr(G=np.array([2.0]))
 x0 = np.array([[0.12], [0.08]])
 c0 = np.array([[0.25], [-0.04]])
 max_diff = data_utils.verify_exprvm_parity(ww_model, x0, c0)
 print(f"DecoWongWangDualChannelExpr C++ ExprVm parity verified (max |Δ| = {max_diff:.2e})")
 
+crbl_sn = Subnetwork(
+    name="crbl_ctx",
+    model=models.CerebellarMF(
+        external_input_ex_ex=np.array([0.315e-3]),
+        external_input_in_ex=np.array([0.315e-3]),
+        use_legacy_goc_e_e=np.array([False]),
+        variables_of_interest=("GrC", "GoC", "MLI", "PC"),
+    ),
+    scheme=lz._crbl_scheme(dt=0.1, seed=100),
+    nnodes=len(lz.CRBL_CTX_INDICES),
+    node_indices=lz.CRBL_CTX_INDICES,
+    monitors=[monitors.TemporalAverage(period=4.0), monitors.Bold(period=720.0)],
+)
+cdcn_sn = Subnetwork(
+    name="cereb_dcn",
+    model=ww_model,
+    scheme=lz._ww_scheme(dt=0.1, seed=1100),
+    nnodes=len(lz.CEREB_DCN_INDICES),
+    node_indices=lz.CEREB_DCN_INDICES,
+    monitors=[monitors.TemporalAverage(period=4.0), monitors.Bold(period=720.0)],
+)
+crbl_sn.projections = [
+    intra(crbl_sn, 0, 1, weights=s0["weights_27"], lengths=s0["lengths_27"], cv=3.0, coupling=Linear(a=0.0025))
+]
+cdcn_sn.projections = [
+    intra(cdcn_sn, 0, 0,
+          weights=w126[np.ix_(lz.CEREB_DCN_INDICES, lz.CEREB_DCN_INDICES)],
+          lengths=s0["lengths_126"][np.ix_(lz.CEREB_DCN_INDICES, lz.CEREB_DCN_INDICES)],
+          cv=3.0, coupling=Linear(a=0.25))
+]
+cmf_example = NetworkSet(
+    subnets=[crbl_sn, cdcn_sn],
+    projections=[
+        inter(cdcn_sn, crbl_sn, 0, 0,
+              weights=w126[np.ix_(lz.CRBL_CTX_INDICES, lz.CEREB_DCN_INDICES)],
+              lengths=s0["lengths_126"][np.ix_(lz.CRBL_CTX_INDICES, lz.CEREB_DCN_INDICES)],
+              cv=3.0, coupling=Linear(a=0.02)),
+        inter(crbl_sn, cdcn_sn, 3, 1,
+              weights=w_c2d,
+              lengths=s0["lengths_126"][np.ix_(lz.CEREB_DCN_INDICES, lz.CRBL_CTX_INDICES)],
+              cv=3.0, coupling=Linear(a=-0.25)),
+    ],
+).configure()
+print(cmf_example.summary())
+
 # %% [markdown]
-# ## 2. Curated Intra-Cerebellar Structural Connectivity (Fig. 2B)
+# ## 3. Curated Intra-Cerebellar Structural Connectivity (Fig. 2B)
 #
-# The 33-node cerebellar subnetwork comprises 27 cerebellar cortical regions (10 left lobules, 10 right lobules, and 7 vermis lobules — **`Vermis_I_IV`, `Vermis_V`, and `Vermis_CrusI` are absent from the SUIT-27 parcellation**, appearing as blank cells in the flat lobule maps below) and 6 deep cerebellar nuclei (`Dentate`, `Interposed`, `Fastigial`). Red edges denote excitatory parallel-fiber and nucleo-cortical feedback tracts; green edges denote inhibitory Purkinje→DCN projections.
+# The 33-node cerebellar subnetwork comprises 27 cerebellar cortical regions (10 left, 10 right, and 7 vermis lobules — `Vermis_I_IV`, `Vermis_V`, and `Vermis_CrusI` are absent from SUIT-27) and 6 deep cerebellar nuclei (`Dentate`, `Interposed`, `Fastigial`).
 
 # %%
-s0 = dataset["subjects"][dataset["subject_ids"][0]]
-w33 = s0["weights_126"][np.ix_(np.arange(93, 126), np.arange(93, 126))]
+w33 = w126[np.ix_(np.arange(93, 126), np.arange(93, 126))]
 lab33 = s0["labels_126"][93:126]
 fig_2b = lz.plot_fig2b_cerebellar_chord(w33, lab33)
 plt.show()
 
 # %% [markdown]
-# ## 3. Open-Loop Multi-Node Cerebellar Simulations (Fig. 4 & Supp. Fig. 3)
+# ## 4. Open-Loop Multi-Node Cerebellar Benchmarks (Fig. 4)
 #
-# Isolated 27-node cerebellar networks are driven by constant **`0.315 Hz` (`0.315e-3 kHz`)** mossy-fiber background input across all 8 HCP subjects (note: the paper's nominal protocol uses `4 Hz`). We compare the region-specific `CerebellarMF` against homogeneous TVB built-in `models.ReducedWongWang` (`WW`, now protected by an upstream L'Hôpital `0/0` singularity guard in both Python and C++ so all 8/8 HCP subjects run NaN-free without a custom `ExprVm` workaround), `WilsonCowan` (`WC`), and `Generic2dOscillator` (`GO`) baselines using **time-point-wise min-max-normalized BOLD MAE** (Lorenzi et al. 2025, Methods p. 15) against empirical HCP resting-state BOLD (`TR = 720 ms`, `27 TRs` post-burn-in). Inset zooms in Panel A show `50 ms` windows matching paper Figs. 4A/5A.
+# Isolated 27-node cerebellar networks are driven by constant **`0.315 Hz` (`0.315e-3 kHz`)** mossy-fiber background input across all 8 HCP subjects, comparing `CerebellarMF` against built-in `ReducedWongWang` (`WW`), `WilsonCowan` (`WC`), and `Generic2dOscillator` (`GO`).
+#
+# > **Short-run divergence (Fig. 4C):** Whereas the paper's `14-min`, `4 Hz` HPC runs show `CRBL MF < WW, WC, GO`, in this `28.8 s`, `0.315 Hz` run **`CRBL MF`, `WC`, and `GO` tie near `~0.26`** (with `GO` slightly lower than `CRBL MF`), while `WW` sits higher (`~0.42`). Also note the depressed `GrC` and elevated flat `PC` firing rates printed below from `use_legacy_goc_e_e=False` at `0.315 Hz`.
 
 # %%
 open_res = lz.run_open_loop_study(dataset, sim_len_ms=28800.0)
 print(f"Open-loop backend: {open_res['backend']}")
+print("Open-loop sub-0 mean firing rates (Hz, vs. ~4 Hz paper drive):",
+      {k: round(v, 3) for k, v in open_res["example_pop_means_hz"].items()})
 for k, v in open_res["mae_regional"].items():
     print(f"  {k:8s} mean time-point-wise BOLD MAE = {v.mean():.4f}")
 fig_4 = lz.plot_fig4_open_loop(open_res)
 plt.show()
 
 # %% [markdown]
-# ## 4. Closed-Loop Whole-Brain `cMF-TVB` vs Homogeneous `TVB` (Figs. 5–6)
+# ## 5. Closed-Loop Whole-Brain `cMF-TVB` vs. Homogeneous `TVB` (Figs. 5–6)
 #
-# Embedding the 27-node `CerebellarMF` inside the 126-node whole-brain `mosaic` network couples cerebral/DCN `S_e` (state `0`) to cerebellar `mossy` inputs (channel `0`) and returns signed inhibitory Purkinje (`PC`, state `3`) output to the 6 DCN nodes via `c_inh_pc` (channel `1`, `Linear(a=-0.25)`, $G_{\mathrm{eff}} = -0.50$). We compare against the homogeneous Wong-Wang `TVB` control across cerebellar cortex (Fig. 5), DCN (Fig. 6A), and the full 126-region brain (Fig. 6B).
+# We compare the 126-node closed-loop `cMF-TVB` network against the homogeneous Wong–Wang `TVB` control across cerebellar cortex (Fig. 5), DCN (Fig. 6A), and whole brain (Fig. 6B).
 #
-# > **Short-run limitation**: At `28.8 s` (`40 TRs`, `27 TRs` after discarding the first third), slow hemodynamic transients dominate the time-point-wise BOLD MAE — especially in the 6 small DCN nuclei, where demo `dcn_cmf` vs `dcn_tvb` MAE may differ in magnitude or ordering from the paper's `14-min (1,167 TR)` steady-state HPC simulations. Exact demo values are printed below.
+# > **Observed short-run DCN reversal (Fig. 6A):** Unlike the paper's `14-min` steady-state HPC result (`cMF-TVB < TVB`), in this `28.8 s` (`27 TR` post-burn-in) run **`dcn_cmf` is *higher* (worse) than `dcn_tvb` across all 8/8 subjects** (exact values printed below) because slow hemodynamic transients dominate the 6 small DCN nodes and `PC → DCN` coupling in kHz units is tiny (`|G · J_N · c_inh_pc| ≈ 0.0013`).
 
 # %%
 closed_res = lz.run_closed_loop_study(dataset, sim_len_ms=28800.0)
 print(f"Closed-loop backend: {closed_res['backend']}")
+print("Closed-loop mean cerebellar firing rates (Hz, all 8 subj):",
+      {k: round(v, 3) for k, v in closed_res["pop_means_hz"].items()})
 for k in ("crbl_cmf", "crbl_tvb", "dcn_cmf", "dcn_tvb", "wb_cmf", "wb_tvb"):
     print(f"  {k:10s} mean time-point-wise BOLD MAE = {closed_res['mae'][k].mean():.4f}")
-diff_open_closed = float(np.max(np.abs(open_res["example_rates_hz"] - closed_res["example_rates_hz"])))
-print(f"Open- vs closed-loop Left Crus II max |Δ rate| = {diff_open_closed:.4f} Hz (independent noise seeds verified)")
+diff_seeds = float(np.max(np.abs(open_res["example_rates_hz"] - closed_res["example_rates_hz"])))
+print(f"Independent-seed difference check (open seed=42 vs. closed seed=100, Left Crus II max |Δ rate| = {diff_seeds:.4f} Hz)")
 fig_5 = lz.plot_fig5_closed_loop_crbl(closed_res)
 plt.show()
 
@@ -104,11 +159,11 @@ fig_6 = lz.plot_fig6_dcn_and_wholebrain(closed_res)
 plt.show()
 
 # %% [markdown]
-# ## 5. Emergent Cerebellar Rhythms (Fig. 7 & Supp. Fig. 5)
+# ## 6. Emergent Cerebellar Rhythms (Fig. 7 & Supp. Fig. 5)
 #
-# From the 250 Hz `TemporalAverage` traces of all four cerebellar populations (`GrC`, `GoC`, `MLI`, `PC`), Welch PSD analysis (`nperseg = min(1024, n_t)`) quantifies **mean normalized PSD** across $\delta$ (`0.4–4 Hz`), $\theta$ (`4–8 Hz`), $\alpha$ (`8–13 Hz`), $\beta$ (`12–30 Hz`), and $\gamma$ (`30–100 Hz`), alongside the regional stacked distribution across all 27 cerebellar cortical nodes. Using the per-band mean avoids trapezoidal edge-bin width bias on narrow low-frequency bands.
+# Welch PSDs are computed via `tvb.analyzers.spectral.compute_welch_psd` on the 250 Hz `TemporalAverage` traces of `GrC`, `GoC`, `MLI`, and `PC`. Following Lorenzi et al. (2025), $\alpha$ (`8–13 Hz`) and $\beta$ (`12–30 Hz`) overlap slightly on `12–13 Hz`.
 #
-# > **Note on band definitions**: Following Lorenzi et al. (2025), $\alpha$ (`8–13 Hz`) and $\beta$ (`12–30 Hz`) **overlap slightly on `12–13 Hz`**.
+# > **Short-run spectral divergence (Fig. 7A–C):** Whereas the paper reports **theta-predominant** peaks (`3, 6, 11, 20, 64 Hz`) and clear regional heterogeneity, in this `0.315 Hz` demo run **Fig. 7A is beta-dominated**, **Fig. 7B is a smooth OU low-pass hump peaking near `~20–25 Hz`**, and **Fig. 7C is nearly uniform across all 27 cerebellar cortical regions**.
 
 # %%
 fig_7 = lz.plot_fig7_rhythms(closed_res, fs_hz=250.0)
@@ -119,11 +174,11 @@ fig_s5 = lz.plot_supp_fig5_psd(closed_res, fs_hz=250.0)
 plt.show()
 
 # %% [markdown]
-# ## 6. Supplemental FC Matrices & Table 3 BOLD Coherence
+# ## 7. Supplemental FC Matrices & Non-Degenerate Table 3 BOLD Coherence
 #
-# Below are the group-averaged 27×27 cerebellar FC matrices for open-loop (Supp. Fig. 3) and closed-loop (Supp. Fig. 4) simulations, followed by the Table 3 BOLD spectral coherence comparison.
-#
-# > **Short-run statistical caveat (Table 3)**: With only **`27 TRs`** post-burn-in (`28.8 s` total at `TR = 720 ms`), Welch coherence operates at **`nperseg = 27`** (far coarser than the paper's `1,167 TR` runs where `nperseg = 128`). Paired $t$-tests below compare `cMF-TVB` vs `TVB` across the 8 subjects against empirical BOLD coherence; treat p-values as illustrative demo-scale checks rather than converged HPC benchmarks.
+# > **Duration & Welch-window caveats:**
+# > - **Supp. Figs. 3–4 (FC):** Empirical FC uses all **`1,200` TRs (`14.4 min`)**, whereas simulated FC uses only **`27` TRs (`19.4 s`)** post-burn-in, so simulated FC matrices lack the empirical homotopic block structure.
+# > - **Table 3 (BOLD coherence):** Setting `nperseg = len(ts)` (`27`) collapses Welch coherence to **identically `1.0000`** (a single segment!). Here both empirical and simulated `_bold_coherence_matrix()` calls use the **exact same shared `nperseg = max(4, min(128, sim_n_trs // 3))`** (`9` for `27` TRs, giving multiple overlapping Welch segments and strictly non-degenerate values `< 1.0`). Treat p-values as illustrative demo-scale checks rather than converged `1,167 TR` HPC benchmarks.
 
 # %%
 fig_s3 = lz.plot_supp_fig3_fc(open_res)

@@ -157,7 +157,7 @@ class ZerlautAdaptationFirstOrder(Model):
     +--------------+------------+------------+
     | K_i_ext      |   0        |            |
     +--------------+------------+------------+
-    |external_input|    0.000   | Hz         |
+    |external_input|    0.000   | kHz        |
     +--------------+------------+------------+
 
     The default coefficients of the transfer function are taken from table I of [MV_2018]_, pag.49
@@ -183,7 +183,7 @@ class ZerlautAdaptationFirstOrder(Model):
     .. math::
         T\dot{E}_k &= F_e-E_k \\
         T\dot{I}_k &= F_i-I_k \\
-        \dot{W}_k &= W_k/tau_w-b*E_k \\
+        \dot{W}_k &= -W_k/\tau_w + b*E_k \\
         F_\lambda = Erfc(V^{eff}_{thre}-\mu_V/\sqrt(2)\sigma_V)
 
     """
@@ -405,11 +405,19 @@ class ZerlautAdaptationFirstOrder(Model):
         parameters, it is used as a mechanism for bounding random initial
         conditions when the simulation isn't started from an explicit history,
         it is also provides the default range of phase-plane plots.\n
-        E: firing rate of excitatory population in KHz\n
-        I: firing rate of inhibitory population in KHz\n
+        E: firing rate of excitatory population in kHz\n
+        I: firing rate of inhibitory population in kHz\n
         W_e: level of adaptation of excitatory in pA\n
         W_i: level of adaptation of inhibitory in pA\n
         """)
+
+    state_variable_units = {
+        "E": "kHz",
+        "I": "kHz",
+        "W_e": "pA",
+        "W_i": "pA",
+        "ou_drift": "kHz",
+    }
 
     variables_of_interest = List(
         of=str,
@@ -439,7 +447,7 @@ class ZerlautAdaptationFirstOrder(Model):
         r"""
         .. math::
             T \dot{\nu_\mu} &= -F_\mu(\nu_e,\nu_i) + \nu_\mu ,{\forall}\mu\in\{e,i\}\\
-            \dot{W}_k &= W_k/tau_w-b*E_k  \\
+            \dot{W}_k &= -W_k/\tau_w + b*E_k  \\
 
         """
         E = state_variables[0, :]
@@ -714,13 +722,21 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
         parameters, it is used as a mechanism for bounding random inital
         conditions when the simulation isn't started from an explicit history,
         it is also provides the default range of phase-plane plots.\n
-        E: firing rate of excitatory population in KHz\n
-        I: firing rate of inhibitory population in KHz\n
+        E: firing rate of excitatory population in kHz\n
+        I: firing rate of inhibitory population in kHz\n
         C_ee: the variance of the excitatory population activity \n
         C_ei: the covariance between the excitatory and inhibitory population activities (always symetric) \n
         C_ie: the variance of the inhibitory population activity \n
         W: level of adaptation
         """)
+
+    state_variable_units = {
+        "E": "kHz",
+        "I": "kHz",
+        "W_e": "pA",
+        "W_i": "pA",
+        "ou_drift": "kHz",
+    }
 
     variables_of_interest = List(
         of=str,
@@ -752,7 +768,7 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
             - 2  c_{\lambda \eta}
             \end{aligned}\\
             \right. \\
-            &\frac{\partial W_\mu}{\partial t} = \frac{W_\mu}{\tau_{w\mu}}-b_\mu*\nu_\mu +
+            &\frac{\partial W_\mu}{\partial t} = -\frac{W_\mu}{\tau_{w\mu}}+b_\mu*\nu_\mu +
             \frac{a_\mu(\mu_V-E_{L_\mu})}{\tau_{w\mu}}\\
             \end{aligned}
 

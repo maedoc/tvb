@@ -22,45 +22,40 @@
 # > bioRxiv `10.64898/2026.04.02.715849v3`.
 #
 # **Reference empirical & connectome data**:
-# > Popa, D., Spolidoro, M., Proville, R. D., Guyon, N., Belliveau, L., & Léna, C. (2013).
-# > *Functional role of the cerebellum in gamma-band synchronization of the sensory and motor cortices.*
-# > *Journal of Neuroscience*, 33(15), 6552–6556.
-# >
-# > Oh, S. W. et al. (2014). *A mesoscale connectome of the mouse brain.* *Nature*, 508, 207–214.
-#
-# ---
+# > Popa, D., et al. (2013). *J. Neurosci.*, 33(15), 6552–6556.
+# > Oh, S. W., et al. (2014). *Nature*, 508, 207–214.
 #
 # ## How This Demo Extends Lorenzi et al. (2025)
-#
-# In [`reproduce_Lorenzi_2025_cerebellar_mosaic.ipynb`](reproduce_Lorenzi_2025_cerebellar_mosaic.ipynb), we embedded TVB's built-in 4-population cerebellar cortex mean-field model (`models.CerebellarMF`: **GrC, GoC, MLI, PC**) inside a closed-loop `mosaic` network with signed inhibitory `PC -| DCN` coupling to reproduce **slow resting-state BOLD functional connectivity** (`TR = 720 ms`), treating each deep cerebellar nucleus as a single lumped rate unit.
-#
-# Here we extend that exact `CerebellarMF + mosaic` architecture to **fast millisecond sensorimotor dynamics (`5–60 Hz`)** during rhythmic mouse whisking (`~7.5 Hz` theta + `25–60 Hz` gamma), using:
-#
-# 1. **Real 214-ROI Allen Mouse + Whiskers connectome & Popa et al. (2013) LFP targets** loaded from `virtual-twin/tvb-multiscale-rising-net` (`data_utils.load_geminiani2026_dataset()`).
-# 2. **Multi-channel pure-TVB Olivocerebellar Engine** (zero NEST dependency):
-#    - `K = 8` parallel **`models.CerebellarMF`** microzones per hemisphere (`16` total) with independent OU noise and microzone heterogeneity (`use_legacy_goc_e_e=False`, `add_noise_mli_pc=True`).
-#    - `K = 8` parallel **`CerebellarNucleiChannelExpr`** (`ExprVm` C++ custom model) channels per hemisphere receiving both **direct excitatory mossy-fiber projections (`MF -> CN`, `MOStoCN`)** and **signed inhibitory Purkinje projections (`PC -| CN`, `PCtoCN`)**, projecting convergently to contralateral `M1-Thal` and `S1-Thal`.
-#    - Specific thalamocortical loops (`SensorimotorThalamicWCExpr`) and cortical/subcortical nodes (`SensorimotorCorticalWCExpr`) with peripheral `~7.5 Hz` whisking theta and `~38 Hz` gamma drive entering exclusively via `Whiskers`, `Trigeminal`, and `Medulla`.
-# 3. **Firing-rate-normalized *in silico* microcircuit lesions** matching `rising_net/scripts/bash_utils.py`:
-#    - `Control`, `CerebOFF` (muscimol equivalent), `TVB-only` (no explicit cerebellar microcircuit), `PCtoCN` (`PKJtoDCN`), `MOStoCN` (`MOStoDCN`), `MLItoPC` (`INHtoPKJ`), `GLOtoGRC`, and `GLOtoGOL`.
+# We extend the closed-loop `CerebellarMF + mosaic` architecture from slow resting-state BOLD FC to **fast millisecond sensorimotor dynamics (`5–47 Hz`)** during rhythmic mouse whisking (`~7.5 Hz` theta + `25–47 Hz` gamma), using `K = 8` parallel `models.CerebellarMF` microzones per hemisphere coupled to `K = 8` parallel `CerebellarNucleiChannelExpr` (`ExprVm` C++) channels receiving both direct excitatory **`MF → CN`** (`MOStoCN`) and signed inhibitory **`PC ⊣ CN`** (`PCtoCN`) projections.
 #
 # > **Methodological & transparency notes (demo reformulation vs. NEST paper)**:
-# > - **Mean-field substitution**: Replaces the spiking NEST cerebellar scaffold with `K = 8` parallel `models.CerebellarMF` microzones per hemisphere coupled to `CerebellarNucleiChannelExpr` (`ExprVm` C++). Because `CerebellarMF` outputs rates in **kHz** while `CN` reports **Hz**, the inhibitory gain `w_pc_cn = 22.0` absorbs the `kHz → Hz`/synaptic-conductance unit scaling.
-# > - **Synaptic kinetics**: The NEST reference uses `tau_inh = 0.7 ms < tau_exc = 1.0 ms`; here `tau_pc = 8.5 ms` acts as a slower mean-field GABA filter tuned to preserve parallel-channel synchrony contrasts.
-# > - **Peripheral drive**: Embedded Stuart–Landau theta (`~7.5 Hz`) and damped gamma (`29–43 Hz`) oscillators inside `SensorimotorCorticalWCExpr` substitute for the paper's external Poisson whisking spike trains.
-# > - **Lesion scope**: Rate-normalized lesions follow `rising_net/scripts/bash_utils.py`, except **`MLItoMLI` is omitted** here (only `Control`, `CerebOFF`, `TVB-only`, `PCtoCN`, `MOStoCN`, `MLItoPC`, `GLOtoGRC`, and `GLOtoGOL` are run).
-# > - **Metric alignment**: Both `MOS–CN` CSD/PLV and `M1–S1` gamma coherence use the exact same **`25–47 Hz`** Popa et al. (2013) band (`GAMMA_POPA_BAND`). The `TE · (1 − r)` bar in Fig. 3D is an **ad-hoc demo efficiency metric** illustrating redundancy penalties and is not from the original paper.
-# > - **Cortical PSD limitation**: With fast Wilson–Cowan time constants (`tau_e = 6.5 ms, tau_i = 5.5 ms`), the simulated `M1`/`S1` spectrum is **gamma-dominated** (inverted slope) relative to Popa et al. (2013)'s empirical `1/f` theta-peaked LFP spectrum.
+# > - **Mean-field substitution & units**: Replaces spiking NEST scaffold with `K = 8` parallel `models.CerebellarMF` microzones per hemisphere (`kHz`) coupled to `CerebellarNucleiChannelExpr` (`Hz`); `w_pc_cn = 22.0` absorbs the `kHz → Hz`/synaptic-conductance unit scaling.
+# > - **Synaptic kinetics**: NEST uses `tau_inh = 0.7 ms < tau_exc = 1.0 ms`; here `tau_pc = 8.5 ms` acts as a slower mean-field GABA filter tuned to preserve parallel-channel synchrony contrasts (`tau_mf = 1.2 ms`).
+# > - **Peripheral drive**: Embedded Stuart–Landau theta (`~7.5 Hz`) and damped gamma (`29–43 Hz`) oscillators inside `SensorimotorCorticalWCExpr` substitute for external Poisson whisking spike trains.
+# > - **Lesion scope & `MLItoPC` override**: `MLItoMLI` is omitted. In addition to setting `q_mli_pc: 1.244 → 1e-6`, **`MLItoPC` applies manual overrides `e_l_pc_shift = -5.0` and `alpha_pc = 2.85` (from `5.0`)** to keep `PC` in its physiological operating range.
+# > - **Matched frequency band**: Both `MOS–CN` CSD/PLV, pathway coherence matrix (Fig. 2D), and `M1–S1` gamma coherence use the exact same **`25–47 Hz`** Popa et al. (2013) band (`GAMMA_POPA_BAND`). The `TE · (1 − r)` bar in Fig. 3D is an **ad-hoc demo efficiency metric** (not from the paper).
+# > - **Cortical PSD limitation**: Fast Wilson–Cowan time constants (`tau_e = 6.5 ms, tau_i = 5.5 ms`) yield a **gamma-dominated** simulated `M1`/`S1` spectrum (inverted slope vs. empirical `1/f` theta-peaked LFP), and `CerebOFF` shifts relative `M1` Gamma power substantially down (`~0.65 → 0.47` vs. Popa 2013 `0.04 → 0.05`).
+
+# %% [markdown]
+# ## 1. Load & Inspect the 214-ROI Allen Mouse + Whiskers Connectome & Popa (2013) Targets
+#
+# We load the dataset from `virtual-twin/tvb-multiscale-rising-net` and inspect shapes, weight ranges, and empirical `M1–S1` coherence targets.
 
 # %%
+import numpy as np
 import matplotlib.pyplot as plt
-
+from tvb.simulator import integrators, models, monitors
+from tvb.simulator.mosaic import NetworkSet, Subnetwork, inter, intra
+from tvb.simulator.mosaic.coupling import Linear
 from paper_reproductions import geminiani2026 as g
 
 dataset = g.load_geminiani2026_dataset()
 popa = dataset["popa2013"]
 fe = popa["freqs_coh"]
+w_all = dataset["weights"]
 print(f"Loaded dataset: {dataset['source']} ({len(dataset['region_labels'])} ROIs)")
+print(f"weights shape={w_all.shape}, range=[{w_all.min():.4f}, {w_all.max():.4f}] | "
+      f"tract_lengths max={dataset['tract_lengths'].max():.2f} mm")
 print("Popa (2013) empirical M1-S1 coherence:")
 print(f"  Control  theta (6-12 Hz)={g._band_mean(fe, popa['coh_control'], g.THETA_BAND):.3f}, "
       f"gamma (25-47 Hz)={g._band_mean(fe, popa['coh_control'], g.GAMMA_POPA_BAND):.3f}")
@@ -68,9 +63,45 @@ print(f"  Muscimol theta (6-12 Hz)={g._band_mean(fe, popa['coh_muscimol'], g.THE
       f"gamma (25-47 Hz)={g._band_mean(fe, popa['coh_muscimol'], g.GAMMA_POPA_BAND):.3f}")
 
 # %% [markdown]
-# ## 1. Run the 8-Condition Multiscale Study (with C++ `ExprVm` Parity & Rate Normalization)
+# ## 2. Build & Verify the 4-Subnetwork Olivocerebellar `mosaic` Circuit
 #
-# To balance finite-sample Welch coherence variance against demo runtime (`< 90 s`), we run `sim_ms = 8192 ms` (`discard_ms = 1024 ms`, yielding `7168 ms` analyzed per seed at `1 kHz` with `nperseg = 512` Welch windows) across `n_seeds = 2` seeds (`12` points in Fig. 4D; increasing to `n_seeds >= 4` is recommended for HPC statistical power). Before each microcircuit lesion run, `CN` baseline current `I_base` is automatically calibrated so mean `CN` firing rate matches `Control`.
+# We explicitly construct the `Control` 4-subnetwork `mosaic` (`SensorimotorCorticalWCExpr`, `SensorimotorThalamicWCExpr`, `models.CerebellarMF` with `K = 8 × 2 = 16` parallel microzones, and `CerebellarNucleiChannelExpr`), inspect `NetworkSet.summary()`, and verify deterministic C++ vs. Python `ExprVm` parity.
+
+# %%
+example_ns, example_ics, example_part = g.build_cerebellar_engine_mosaic(
+    dataset, condition="Control", k_channels=g.K_CHANNELS, dt=0.1, seed=1
+)
+print(example_ns.summary())
+print(f"Subnetwork node counts: "
+      + ", ".join(f"{sn.name}={sn.nnodes}" for sn in example_ns.subnets))
+print(f"Motor/sensory indices (hemi 0=R, 1=L): M1={example_part['m1']}, S1={example_part['s1']}, "
+      f"Trigeminal={example_part['trigeminal']}, Medulla={example_part['medulla']}")
+
+parity = g.verify_exprvm_parity()
+print("ExprVm C++ vs Python parity max |diff| (deterministic 5 ms):")
+for name, err in parity.items():
+    print(f"  {name}: {err:.2e}")
+
+# %% [markdown]
+# ## 3. Calibrate `CN` Baseline Current (`I_base`) for Rate-Normalized Microcircuit Lesions
+#
+# First we run a quick `Control` probe to obtain the target `CN` firing rate, then run an **8-step bisection** (`sim_ms = 1500 ms`, `discard = 500 ms`) for each of the five microcircuit lesions (`PCtoCN`, `MOStoCN`, `MLItoPC`, `GLOtoGRC`, `GLOtoGOL`) so mean `CN` firing rate matches `Control`.
+
+# %%
+from tvb.simulator.mosaic import Simulator
+sim_ctrl_probe = Simulator(nets=example_ns, backend="cpp", simulation_length=1500.0)
+sim_ctrl_probe.run(initial_conditions=example_ics)
+sn_cn_probe = {s.name: s for s in example_ns.subnets}["cereb_nuclei"]
+target_cn_hz = float(np.mean(np.asarray(sn_cn_probe.monitors[0].samples)[500:, 3, :, 0]))
+print(f"Control probe target CN firing rate: {target_cn_hz:.2f} Hz")
+
+cal_ibase = g.calibrate_lesion_ibases(dataset, target_hz=target_cn_hz, sim_ms=1500.0, discard=500, max_steps=8)
+print("Calibrated CN I_base (8-step bisection):", {k: round(v, 4) for k, v in cal_ibase.items()})
+
+# %% [markdown]
+# ## 4. Run the Full 8-Condition Multiscale Study
+#
+# Using the calibrated `I_base` values above, we run `sim_ms = 8192 ms` (`discard_ms = 1024 ms`, `7168 ms` analyzed at `1 kHz`, `nperseg = 512` Welch coherence) across `n_seeds = 2` seeds (`12` points in Fig. 4D). Note that **`MF → CN` CSD, PLV (via `tvb.analyzers.phase_synchrony.compute_plv`), and TE use the exact physically wired contralateral presynaptic drive** matching `_build_mf_to_crbl_weights`: Left `CN` (`cn_all[:, k:]`) driven by Right (`hemi = 0`) `0.40·Trigeminal + 0.40·Medulla + 0.20·PonsMotor`.
 
 # %%
 results = g.run_cerebellar_engine_study(
@@ -78,45 +109,47 @@ results = g.run_cerebellar_engine_study(
     n_seeds=2,
     sim_ms=8192.0,
     discard_ms=1024.0,
-    calibrate_rates=True,
+    calibrate_rates=False,
+    calibrated_ibase=cal_ibase,
 )
-print("ExprVm C++ vs Python parity max |diff|:")
-for name, err in results["parity"].items():
-    print(f"  {name}: {err:.2e}")
-print("\nCalibrated CN I_base:", {k: round(v, 3) for k, v in results["calibrated_ibase"].items()})
-print("\n" + g.summarize_results(results))
+print(g.summarize_results(results))
+print("\nM1 relative band powers (sim vs. empirical Popa 2013):")
+print("  Control :", {k: round(v, 3) for k, v in results["conditions"]["Control"]["bands_m1"].items()})
+print("  CerebOFF:", {k: round(v, 3) for k, v in results["conditions"]["CerebOFF"]["bands_m1"].items()})
 
 # %% [markdown]
-# ## 2. Figure 1 — Multiscale Architecture & Empirical Cortical PSDs (Popa et al., 2013)
+# ## 5. Figure 1 — Multiscale Architecture & Empirical Cortical PSDs (Popa et al., 2013)
 #
-# Peripheral whisking enters via `Whiskers -> Trigeminal/Medulla` and splits into two parallel pathways: (i) the direct lemniscal relay (`S1-Thal -> S1`) and (ii) the cerebellar engine (`MF -> CerebellarMF + CN -> {M1-Thal, S1-Thal}`). Comparing simulated `M1` and `S1` Welch PSDs and normalized band powers against **Popa et al. (2013)** reveals an important **model limitation**: because the cortical Wilson–Cowan nodes use fast membrane constants (`tau_e = 6.5 ms, tau_i = 5.5 ms`), the simulated PSD is **gamma-dominated** (inverted slope) rather than reproducing the empirical `1/f` theta-peaked spectrum.
+# Peripheral whisking enters via `Whiskers → Trigeminal/Medulla` and splits into the lemniscal relay (`S1-Thal → S1`) and the cerebellar engine (`MF → CerebellarMF + CN → {M1-Thal, S1-Thal}`). Panel **(d)** highlights the disclosed cortical PSD limitation: fast Wilson–Cowan nodes yield a **gamma-dominated** spectrum (`0.65`) and `CerebOFF` drops relative Gamma power sharply (`0.65 → 0.47`) while raising Delta/Theta/Beta, unlike empirical Popa (2013) where Gamma stays near `0.04–0.05`.
 
 # %%
 fig1 = g.plot_fig1_architecture_and_psd(results)
 plt.show()
 
 # %% [markdown]
-# ## 3. Figure 2 — Cerebellar Modulation of Cortical `M1–S1` Coherence
+# ## 6. Figure 2 — Cerebellar Modulation of Cortical `M1–S1` Coherence
 #
-# Silencing the cerebellar nuclei output to thalamus (`CerebOFF`, analogous to pharmacological **muscimol** inactivation in Popa et al., 2013) modestly reduces simulated `M1–S1` theta (`6–12 Hz`) and gamma (`25–47 Hz`) coherence relative to `Control`, qualitatively mirroring the empirical `Control > Muscimol` sign while remaining smaller in amplitude than the *in vivo* effect. The `TVB-only` baseline without the explicit multi-channel cerebellar engine overlaps the `CerebOFF` floor.
+# Silencing cerebellar nuclei output to thalamus (`CerebOFF`, analogous to **muscimol** inactivation in Popa et al., 2013) modestly reduces simulated `M1–S1` theta (`6–12 Hz`) and gamma (`25–47 Hz`) coherence relative to `Control`. `TVB-only` (dotted black overlay) is mathematically identical to `CerebOFF`. Both pathway matrices **(c, d)** share `vmax = 1.0` and matched bands (`6–12 Hz` theta, `25–47 Hz` gamma); note that `S1-Thal ↔ CN` retains moderate theta coherence even in `CerebOFF` via shared peripheral whisking drive.
 
 # %%
 fig2 = g.plot_fig2_cortical_coherence_popa2013(results)
 plt.show()
 
 # %% [markdown]
-# ## 4. Figure 3 — Main Result 1: Purkinje Inhibition (`PC -| CN`) Reduces Parallel `CN` Synchrony
+# ## 7. Figure 3 — Main Result 1: Purkinje Inhibition (`PC ⊣ CN`) Reduces Parallel `CN` Synchrony
 #
-# Under **firing-rate-normalized** lesions, severing Purkinje cell inhibition onto the Cerebellar Nuclei (`PCtoCN`) leaves mean `CN` firing rate matched to `Control`, yet **increases synchronization across the `K = 8` parallel `CN` channels**: both the variance-based Synchronization Index (`SI`) and mean pairwise channel correlation rise noticeably above `Control`. (Note that baseline `Control` channels remain moderately correlated because they share common mossy-fiber input.) Panel D shows both raw `MF → CN` Transfer Entropy (`TE`) and an **ad-hoc demo metric** `TE · (1 − r)` illustrating how higher channel redundancy penalizes parallel information diversity.
+# Under firing-rate-normalized lesions, severing `PC ⊣ CN` (`PCtoCN`) increases synchronization across the `K = 8` parallel `CN` channels (both `SI` and pairwise `r` jump sharply above `Control`). Note two important details visible in the summary table above:
+# - **Raw `TE` vs. `TE_eff`**: raw `MF → CN` Transfer Entropy *rises* under `PCtoCN` (`~0.30 → 0.41 bits`) because uninhibited `CN` tracks common mossy-fiber drive more linearly; the redundancy-penalized ad-hoc metric `TE · (1 − r)` falls (`~0.10 → 0.04 bits`).
+# - **`GLOtoGRC` / `GLOtoGOL` near-null effect**: at the current `w_mf_crbl = 0.035` scaling relative to `ext_grc = 0.004`, severing mossy input to GrC or GoC produces minimal change in `PC Hz`, `SI`, `r_CN`, or `TE_eff`.
 
 # %%
 fig3 = g.plot_fig3_pc_decorrelation_and_efficiency(results)
 plt.show()
 
 # %% [markdown]
-# ## 5. Figure 4 — Main Result 2: Direct `MF -> CN` (`MOStoCN`) Drives Fast Cortical Coherence
+# ## 8. Figure 4 — Main Result 2: Direct `MF → CN` (`MOStoCN`) Drives Fast Cortical Coherence
 #
-# Whereas `PCtoCN` raises parallel `CN` synchrony while preserving `MF -> CN` transmission, severing the direct mossy-fiber-to-nuclei pathway (`MOStoCN`) **collapses `MOS–CN` gamma (`25–47 Hz`) Cross-Spectral Density (`|P_xy|`)** and shifts downstream cortical `M1–S1` coherence toward `CerebOFF`/muscimol levels. Across all lesion conditions and `n_seeds = 2` trials (`12` samples; use `n_seeds >= 4` on HPC for tighter inference), panel D reports the exact Pearson correlation (`r, p`) between `MOS–CN` gamma CSD and cortical `M1–S1` gamma coherence in the matched `25–47 Hz` band.
+# Severing the direct mossy-fiber-to-nuclei pathway (`MOStoCN`) collapses **all three** physically wired `MF → CN` transmission metrics: gamma CSD (`|P_xy|`), gamma `PLV` (via `tvb.analyzers.phase_synchrony.compute_plv`), and `TE` (both raw and `TE · (1 − r)`). Note that in Panel **(c)**, `MOStoCN` drops **theta** coherence (`-37%`, below `CerebOFF`) more strongly than **gamma** (`-11%`), and `CerebOFF` theta exhibits a wide standard deviation at `n_seeds = 2`. Panel **(d)** displays the exact Pearson correlation `(r, p, n = 12)` across lesions; although statistically significant here (`p < 0.05`), note that it is strongly driven by a **binary cluster** (`MOStoCN` vs. the other 5 conditions), so larger `n_seeds ≥ 4` is recommended on HPC.
 
 # %%
 fig4 = g.plot_fig4_mos_to_cn_drives_cortical_coherence(results)
@@ -127,15 +160,13 @@ plt.show()
 #
 # | Result | Mechanism in Geminiani et al. (2026) | Pure-TVB `CerebellarMF` + `ExprVm` Reproduction |
 # |---|---|---|
-# | **Multiscale baseline** | 214-ROI Mouse + Whiskers loop matched to Popa et al. (2013) | `SensorimotorCorticalWCExpr` + `SensorimotorThalamicWCExpr` + `K=8` `CerebellarMF` + `CN` (gamma-dominated PSD disclosed) |
-# | **Cerebellar coherence gain** | `Control > Muscimol` (`CerebOFF`) in theta & gamma `M1–S1` coherence | `Control` modestly exceeds `CerebOFF` & `TVB-only` in both bands |
-# | **Main Result 1 (`PC -| CN`)** | Rate-normalized `PCtoCN` lesion increases `CN` synchrony & cuts efficiency | `PCtoCN` raises `CN` `SI` & pairwise `r` above `Control`, reducing ad-hoc `TE · (1 − r)` |
-# | **Main Result 2 (`MF -> CN`)** | Rate-normalized `MOStoCN` lesion collapses `MF–CN` gamma & `M1–S1` coherence | `MOStoCN` selectively collapses `|P_xy|` gamma CSD (`25–47 Hz`); panel D shows empirical `(r, p)` |
+# | **Multiscale baseline** | 214-ROI Mouse + Whiskers loop matched to Popa et al. (2013) | `SensorimotorCorticalWCExpr` + `SensorimotorThalamicWCExpr` + `K=8` `CerebellarMF` + `CN` (gamma-dominated PSD & `CerebOFF` shift disclosed) |
+# | **Cerebellar coherence gain** | `Control > Muscimol` (`CerebOFF`) in theta & gamma `M1–S1` coherence | `Control` modestly exceeds `CerebOFF` & `TVB-only` (`= CerebOFF`) in both bands |
+# | **Main Result 1 (`PC ⊣ CN`)** | Rate-normalized `PCtoCN` lesion increases `CN` synchrony & cuts efficiency | `PCtoCN` raises `CN` `SI` & `r` above `Control`; raw `TE` rises while ad-hoc `TE · (1 − r)` falls |
+# | **Main Result 2 (`MF → CN`)** | Rate-normalized `MOStoCN` lesion collapses `MF–CN` gamma & `M1–S1` coherence | Using the exact contralateral wired `MF` drive, `MOStoCN` collapses `CSD_g`, `PLV_g`, and `TE`; panel D reports `(r, p, n=12)` noting binary clustering |
 #
 # ### References
-# - Geminiani, A. et al. (2026). *The Cerebellar Engine: Multiscale Digital Brain Co-simulations Reveal How Cerebellar Spiking Architecture Shapes Cortical Coherence.* bioRxiv `10.64898/2026.04.02.715849v3`.
-# - Lorenzi, R. M. et al. (2025). *Region-specific mean field models enhance simulations of local and global brain dynamics.* *npj Systems Biology and Applications*, 11, 66. `10.1038/s41540-025-00543-9`.
-# - Lorenzi, R. M. et al. (2023). *Dirichlet-Escalon Fractal Network model of cerebellar cortex.* *Nature Communications*, 14, 6826.
-# - Popa, D. et al. (2013). *Functional role of the cerebellum in gamma-band synchronization of the sensory and motor cortices.* *J. Neurosci.*, 33(15), 6552–6556.
-# - Griffiths, J. D. et al. (2020). *Whole-brain modelling: past, present, and future.* *Progress in Neurobiology*.
-# - Oh, S. W. et al. (2014). *A mesoscale connectome of the mouse brain.* *Nature*, 508, 207–214.
+# - Geminiani, A. et al. (2026). bioRxiv `10.64898/2026.04.02.715849v3`.
+# - Lorenzi, R. M. et al. (2025). *npj Syst. Biol. Appl.*, 11, 66.
+# - Popa, D. et al. (2013). *J. Neurosci.*, 33(15), 6552–6556.
+# - Oh, S. W. et al. (2014). *Nature*, 508, 207–214.

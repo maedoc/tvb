@@ -528,6 +528,12 @@ class SimulationBank(_InferenceDataType):
         label="Master seed",
         doc="Master Philox/RNG seed used for prior sampling.",
     )
+    invalid_theta = _FloatNArray(
+        default_dtype=np.float32,
+        required=False,
+        label="Invalid prior parameters",
+        doc="Optional parameter matrix of shape (N_invalid, D) for dropped draws.",
+    )
     simulator_gid = Attr(
         field_type=str,
         required=False,
@@ -535,6 +541,79 @@ class SimulationBank(_InferenceDataType):
         label="Simulator GID",
         doc="Optional identifier/GID of the source simulator or NetworkSet.",
     )
+
+    @property
+    def invalid_count(self) -> int:
+        """Number of attempted simulations that failed validity checks."""
+        return max(0, int(self.n_sims or 0) - int(self.n_valid or 0))
+
+    @property
+    def invalid_rate(self) -> float:
+        """Fraction of attempted simulations that failed validity checks."""
+        n_s = int(self.n_sims or 0)
+        return float(self.invalid_count) / float(n_s) if n_s > 0 else 0.0
+
+    @property
+    def valid_rate(self) -> float:
+        """Fraction of attempted simulations that succeeded."""
+        n_s = int(self.n_sims or 0)
+        return float(self.n_valid or 0) / float(n_s) if n_s > 0 else 0.0
+
+    @staticmethod
+    def _matches_prefix_boundary(token: str, selector: str) -> bool:
+        if token == selector:
+            return True
+        if token.startswith(selector) and len(token) > len(selector):
+            rest = token[len(selector) :]
+            if rest[0] in ("[", ".", ":"):
+                return True
+            if rest[0] == "_" and len(rest) > 1 and rest[1].isdigit():
+                return True
+        return False
+
+    @classmethod
+    def _feature_name_matches(cls, name: str, selector: str) -> bool:
+        if not selector:
+            return False
+        if cls._matches_prefix_boundary(name, selector):
+            return True
+        for sep in (":", "."):
+            if sep in name and cls._matches_prefix_boundary(name.rsplit(sep, 1)[-1], selector):
+                return True
+        return False
+
+    def select_features(self, indices_or_names):
+        """Select a subset of feature columns by integer indices or feature name/prefix selectors.
+
+        Returns ``(features_sub, names_sub)``.
+        """
+        if self.features is None:
+            raise ValueError("SimulationBank.features is empty.")
+        names = list(self.feature_names or [])
+        feats = np.asarray(self.features)
+        if isinstance(indices_or_names, str):
+            selectors = [indices_or_names]
+        else:
+            selectors = list(indices_or_names)
+        if not selectors:
+            raise ValueError("select_features requires at least one index or name selector.")
+
+        if all(isinstance(s, (int, np.integer)) and not isinstance(s, bool) for s in selectors):
+            idx = [int(s) for s in selectors]
+            sub_names = [names[i] for i in idx] if names else []
+            return feats[..., idx], sub_names
+
+        str_sels = [str(s) for s in selectors]
+        idx = [
+            i
+            for i, nm in enumerate(names)
+            if any(self._feature_name_matches(nm, sel) for sel in str_sels)
+        ]
+        if not idx:
+            raise ValueError(
+                f"No features matched selectors {str_sels!r}. Available feature_names sample: {names[:10]}"
+            )
+        return feats[..., idx], [names[i] for i in idx]
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -813,6 +892,92 @@ class PosteriorCalibrationReport(_InferenceDataType):
         label="Posterior samples per case",
         doc="Number of posterior draws per calibration test case.",
     )
+
+    def _reduce_matrix_stat(self, arr, *, take_abs: bool, per_param: bool):
+        if arr is None or np.asarray(arr).size == 0:
+            return np.array([], dtype=np.float64) if per_param else float("nan")
+        vals = np.asarray(arr, dtype=np.float64)
+        if take_abs:
+            vals = np.abs(vals)
+        with np.errstate(all="ignore"):
+            if per_param and vals.ndim == 2:
+                return np.nanmean(vals, axis=0)
+            return float(np.nanmean(vals))
+
+    def mean_abs_z(self, per_param: bool = False):
+        """Mean absolute posterior z-score ``mean(|z|)`` (avoids ``abs(z.mean())`` cancellation)."""
+        return self._reduce_matrix_stat(self.zscore, take_abs=True, per_param=per_param)
+
+    def mean_z_bias(self, per_param: bool = False):
+        """Signed mean posterior z-score ``mean(z)`` measuring directional bias."""
+        return self._reduce_matrix_stat(self.zscore, take_abs=False, per_param=per_param)
+
+    def mean_shrinkage(self, per_param: bool = False):
+        """Mean posterior shrinkage."""
+        return self._reduce_matrix_stat(self.shrinkage, take_abs=False, per_param=per_param)
+
+    def _find_coverage_level_index(self, level: float) -> int:
+        if self.coverage_levels is None or np.asarray(self.coverage_levels).size == 0:
+            raise ValueError("PosteriorCalibrationReport has no coverage_levels recorded.")
+        levels = np.asarray(self.coverage_levels, dtype=np.float64).ravel()
+        matches = np.where(np.isclose(levels, float(level), atol=1e-6))[0]
+        if matches.size == 0:
+            raise ValueError(
+                f"Coverage level {level} not found in coverage_levels={levels.tolist()}."
+            )
+        return int(matches[0])
+
+    def hpd_at(self, level: float = 0.9) -> float:
+        """Return empirical joint HPD coverage at nominal credibility *level*."""
+        if self.hpd_coverage is None:
+            raise ValueError("PosteriorCalibrationReport has no hpd_coverage recorded.")
+        idx = self._find_coverage_level_index(level)
+        hpd = np.asarray(self.hpd_coverage, dtype=np.float64).ravel()
+        return float(hpd[idx])
+
+    def central_at(self, level: float = 0.9, per_param: bool = False):
+        """Return empirical central interval coverage at nominal credibility *level*."""
+        if self.central_coverage is None:
+            raise ValueError("PosteriorCalibrationReport has no central_coverage recorded.")
+        idx = self._find_coverage_level_index(level)
+        cent = np.asarray(self.central_coverage, dtype=np.float64)
+        row = cent[idx] if cent.ndim >= 1 else cent
+        if per_param:
+            return np.asarray(row, dtype=np.float64).copy()
+        return float(np.nanmean(row))
+
+    @property
+    def min_ks_pvalue(self) -> float:
+        """Minimum KS uniformity p-value across parameters (``nan`` if absent)."""
+        if self.ks_pvalues is None or np.asarray(self.ks_pvalues).size == 0:
+            return float("nan")
+        ks = np.asarray(self.ks_pvalues, dtype=np.float64).ravel()
+        finite = ks[np.isfinite(ks)]
+        return float(np.min(finite)) if finite.size else float("nan")
+
+    def metrics_dict(self):
+        """Return canonical scalar calibration summary dictionary."""
+        out = {
+            "n_calibration": int(self.n_calibration or 0),
+            "n_posterior_samples": int(self.n_posterior_samples or 0),
+            "mean_abs_z": self.mean_abs_z(per_param=False),
+            "mean_z_bias": self.mean_z_bias(per_param=False),
+            "mean_shrinkage": self.mean_shrinkage(per_param=False),
+            "min_ks_pvalue": self.min_ks_pvalue,
+        }
+        if self.coverage_levels is not None and np.asarray(self.coverage_levels).size > 0:
+            levels = np.asarray(self.coverage_levels, dtype=np.float64).ravel()
+            if self.hpd_coverage is not None:
+                hpd = np.asarray(self.hpd_coverage, dtype=np.float64).ravel()
+                out["hpd_coverage_by_level"] = {
+                    float(lv): float(hpd[i]) for i, lv in enumerate(levels) if i < hpd.size
+                }
+                if np.any(np.isclose(levels, 0.9, atol=1e-6)):
+                    out["hpd_90"] = self.hpd_at(0.9)
+            if self.central_coverage is not None:
+                if np.any(np.isclose(levels, 0.9, atol=1e-6)):
+                    out["central_90"] = self.central_at(0.9)
+        return out
 
     def summary_info(self):
         """Return summary metadata dictionary for this calibration report."""

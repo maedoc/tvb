@@ -28,8 +28,49 @@ from tvb.analyzers.metric_variance_global import compute_variance_global_metric
 from tvb.analyzers.metric_kuramoto_index import compute_kuramoto_index_metric
 from tvb.analyzers.metric_proxy_metastability import compute_proxy_metastability_metric
 from tvb.analyzers.metric_variance_of_node_variance import compute_variance_of_node_variance_metric
-from tvb.analyzers.phase_synchrony import compute_gim, compute_plv
-from tvb.analyzers.fmri_balloon import apply_balloon_windkessel
+from tvb.analyzers import complexity, control, fcd, fmri_balloon, phase_synchrony, spectral, waves
+from tvb.analyzers.complexity import (
+    compute_fluidity,
+    compute_lzc,
+    compute_pcist,
+    compute_spectral_entropy,
+)
+from tvb.analyzers.control import (
+    average_controllability,
+    controllability_gramian,
+    lyapunov_lagged_fc,
+    minimum_control_energy,
+    modal_controllability,
+    time_reversal_asymmetry,
+)
+from tvb.analyzers.fcd import (
+    balance_fic,
+    balance_fic_analytical,
+    compute_fc,
+    compute_ph_fcd,
+    compute_phase_interaction_matrix,
+    compute_sw_fcd,
+    fcd_ks_distance,
+)
+from tvb.analyzers.phase_synchrony import (
+    compute_gim,
+    compute_gim_matrix,
+    compute_kuramoto_order,
+    compute_plv,
+)
+from tvb.analyzers.fmri_balloon import BALLOON_PRESETS, BalloonModel, apply_balloon_windkessel
+from tvb.analyzers.spectral import (
+    compute_bandpower,
+    compute_peak_frequency,
+    compute_welch_psd,
+    detrend_one_over_f,
+)
+from tvb.analyzers.waves import (
+    amplitude_turbulence,
+    detect_phase_waves,
+    information_cascade,
+    local_kuramoto_order,
+)
 
 METRICS = {'GlobalVariance': compute_variance_global_metric,
            'KuramotoIndex': compute_kuramoto_index_metric,
@@ -38,11 +79,47 @@ METRICS = {'GlobalVariance': compute_variance_global_metric,
 
 __all__ = [
     'METRICS',
+    'BALLOON_PRESETS',
+    'BalloonModel',
+    'complexity',
+    'control',
+    'fcd',
+    'fmri_balloon',
+    'phase_synchrony',
+    'spectral',
+    'waves',
     'apply_balloon_windkessel',
+    'balance_fic',
+    'balance_fic_analytical',
+    'compute_bandpower',
+    'compute_fc',
+    'compute_fluidity',
     'compute_gim',
-    'compute_plv',
+    'compute_gim_matrix',
     'compute_kuramoto_index_metric',
+    'compute_kuramoto_order',
+    'compute_lzc',
+    'compute_pcist',
+    'compute_ph_fcd',
+    'compute_phase_interaction_matrix',
+    'compute_peak_frequency',
+    'compute_plv',
     'compute_proxy_metastability_metric',
+    'compute_spectral_entropy',
+    'compute_sw_fcd',
     'compute_variance_global_metric',
     'compute_variance_of_node_variance_metric',
+    'compute_welch_psd',
+    'controllability_gramian',
+    'average_controllability',
+    'modal_controllability',
+    'minimum_control_energy',
+    'lyapunov_lagged_fc',
+    'time_reversal_asymmetry',
+    'detrend_one_over_f',
+    'fcd_ks_distance',
+    'local_kuramoto_order',
+    'amplitude_turbulence',
+    'information_cascade',
+    'detect_phase_waves',
 ]

@@ -37,6 +37,8 @@ import numpy as np
 from matplotlib.colors import Normalize
 from scipy import signal, stats
 
+from tvb.analyzers.fcd import compute_fc
+from tvb.analyzers.spectral import compute_welch_psd
 from tvb.basic.neotraits.api import Final, List as TraitList, NArray, Range
 from tvb.simulator import integrators, models, monitors
 from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork, inter, intra
@@ -209,10 +211,7 @@ def _ww_scheme(dt: float = 0.1, sigma: float = 0.001, seed: int = 42) -> integra
 
 def _make_bold_matrix(emp_bold: np.ndarray, idx: np.ndarray) -> np.ndarray:
     sub = emp_bold[:, idx]
-    fc = np.corrcoef(sub.T)
-    fc = np.nan_to_num(fc, nan=0.0)
-    np.fill_diagonal(fc, 0.0)
-    return fc
+    return compute_fc(sub, method="pearson", diag=0.0)
 
 
 def _gmm(x: np.ndarray) -> np.ndarray:
@@ -229,10 +228,7 @@ def _bold_timepoint_mae(emp_norm: np.ndarray, sim_norm: np.ndarray) -> np.ndarra
 def _sim_bold_to_fc(bold_ts: np.ndarray, discard_frac: float = 1.0 / 3.0) -> np.ndarray:
     t_cut = int(len(bold_ts) * discard_frac)
     data = bold_ts[t_cut:]
-    fc = np.corrcoef(data.T)
-    fc = np.nan_to_num(fc, nan=0.0)
-    np.fill_diagonal(fc, 0.0)
-    return fc
+    return compute_fc(data, method="pearson", diag=0.0)
 
 
 def build_open_loop_mosaic(
@@ -393,6 +389,10 @@ def run_open_loop_study(
                 t_burn = min(250, len(t_tavg) // 4)
                 example_t = t_tavg[t_burn:] / 1000.0
                 example_rates = y_tavg[t_burn:, :, LEFT_CRUS_II_POS, 0] * 1000.0
+                open_pop_means_hz = {
+                    p: float(np.mean(y_tavg[t_burn:, pi, :, 0]) * 1000.0)
+                    for pi, p in enumerate(("GrC", "GoC", "MLI", "PC"))
+                }
 
     return {
         "backend": backend_used,
@@ -403,19 +403,27 @@ def run_open_loop_study(
         "emp_fc_mean": np.mean(emp_fcs, axis=0),
         "example_t_s": example_t,
         "example_rates_hz": example_rates,
+        "example_pop_means_hz": open_pop_means_hz,
     }
 
 
-def _bold_coherence_matrix(ts: np.ndarray, fs: float = 1.0 / 0.72) -> np.ndarray:
+def _bold_coherence_matrix(
+    ts: np.ndarray,
+    fs: float = 1.0 / 0.72,
+    nperseg: int | None = None,
+) -> Tuple[np.ndarray, int]:
+    """Compute pairwise Welch magnitude-squared coherence using an explicit shared ``nperseg``."""
     n = ts.shape[1]
     coh = np.eye(n, dtype=np.float64)
-    nper = min(128, len(ts))
+    # Require >= 3 segments (nperseg <= len(ts) // 3) so coherence is never identically 1.0.
+    default_nper = max(4, min(128, len(ts) // 3))
+    nper = int(default_nper if nperseg is None else min(nperseg, len(ts)))
     for i in range(n):
         for j in range(i + 1, n):
             _, cxy = signal.coherence(ts[:, i], ts[:, j], fs=fs, nperseg=nper, noverlap=nper // 2)
             val = float(np.nanmean(cxy))
             coh[i, j] = coh[j, i] = val
-    return coh
+    return coh, nper
 
 
 def _coherence_metrics(emp_coh: np.ndarray, sim_coh: np.ndarray) -> Dict[str, float]:
@@ -459,6 +467,9 @@ def run_closed_loop_study(
     }
     fc_crbl_cmf, fc_crbl_tvb, emp_fc_crbl_list = [], [], []
     coh_cmf, coh_tvb = [], []
+    emp_coh_means, cmf_coh_means, tvb_coh_means = [], [], []
+    coh_nperseg = 0
+    sim_n_trs = 0
     rates_250hz = []
     example_t, example_rates = None, None
     backend_used = None
@@ -467,16 +478,14 @@ def run_closed_loop_study(
         sub = subjects[sid]
         emp_wb = _make_bold_matrix(sub["emp_bold"], np.arange(126))
         emp_crbl = emp_wb[np.ix_(CRBL_CTX_INDICES, CRBL_CTX_INDICES)]
-        emp_dcn = emp_wb[np.ix_(DCN_INDICES, DCN_INDICES)]
         emp_fc_crbl_list.append(emp_crbl)
-        emp_coh = _bold_coherence_matrix(sub["emp_bold"][:, CRBL_CTX_INDICES])
 
         ns_c, ics_c = build_closed_loop_cmf_mosaic(sub["weights_126"], sub["lengths_126"], seed=100 + idx)
         sim_c = Simulator(nets=ns_c, simulation_length=sim_len_ms, backend="cpp").configure()
         sim_c.run(initial_conditions=ics_c)
         backend_used = sim_c.backend
         t_c, y_c = sim_c.local_results["crbl_ctx"][0]
-        fc_crbl_c, fc_dcn_c, fc_wb_c, b_crbl_c = _extract_closed_loop_fcs(sim_c)
+        fc_crbl_c, _, _, b_crbl_c = _extract_closed_loop_fcs(sim_c)
         t_cut = len(t_c) // 3
         rates_250hz.append(y_c[t_cut:, :, :, 0] * 1000.0)
         if idx == 0:
@@ -510,10 +519,24 @@ def run_closed_loop_study(
         fc_crbl_cmf.append(fc_crbl_c)
         fc_crbl_tvb.append(fc_crbl_t)
 
-        t_bcut = b_cut
-        coh_cmf.append(_coherence_metrics(emp_coh, _bold_coherence_matrix(b_crbl_c[t_bcut:])))
-        coh_tvb.append(_coherence_metrics(emp_coh, _bold_coherence_matrix(b_wb_arr[t_bcut:, CRBL_CTX_INDICES])))
+        # Match nperseg across empirical and simulated BOLD coherence to avoid single-segment degeneracy (= 1.0).
+        sim_n_trs = int(n_pts)
+        coh_nperseg = max(4, min(128, sim_n_trs // 3))
+        emp_coh, _ = _bold_coherence_matrix(sub["emp_bold"][:, CRBL_CTX_INDICES], nperseg=coh_nperseg)
+        cmf_coh_m, _ = _bold_coherence_matrix(b_crbl_c[b_cut:], nperseg=coh_nperseg)
+        tvb_coh_m, _ = _bold_coherence_matrix(b_wb_arr[b_cut:, CRBL_CTX_INDICES], nperseg=coh_nperseg)
+        iu = np.triu_indices(emp_coh.shape[0], k=1)
+        emp_coh_means.append(float(np.mean(emp_coh[iu])))
+        cmf_coh_means.append(float(np.mean(cmf_coh_m[iu])))
+        tvb_coh_means.append(float(np.mean(tvb_coh_m[iu])))
+        coh_cmf.append(_coherence_metrics(emp_coh, cmf_coh_m))
+        coh_tvb.append(_coherence_metrics(emp_coh, tvb_coh_m))
 
+    rates_arr = np.array(rates_250hz)  # (subj, time, 4, 27)
+    pop_means_hz = {
+        p: float(np.mean(rates_arr[:, :, pi, :]))
+        for pi, p in enumerate(("GrC", "GoC", "MLI", "PC"))
+    }
     return {
         "backend": backend_used,
         "subject_ids": sids,
@@ -524,11 +547,19 @@ def run_closed_loop_study(
         "emp_fc_crbl_mean": np.mean(emp_fc_crbl_list, axis=0),
         "cmf_fc_crbl_mean": np.mean(fc_crbl_cmf, axis=0),
         "tvb_fc_crbl_mean": np.mean(fc_crbl_tvb, axis=0),
-        "rates_250hz": np.array(rates_250hz),  # (subj, time, 4, 27)
+        "rates_250hz": rates_arr,
+        "pop_means_hz": pop_means_hz,
         "example_t_s": example_t,
         "example_rates_hz": example_rates,
         "coherence_cmf": coh_cmf,
         "coherence_tvb": coh_tvb,
+        "coherence_meta": {
+            "nperseg": int(coh_nperseg),
+            "sim_n_trs": int(sim_n_trs),
+            "emp_mean": float(np.mean(emp_coh_means)),
+            "cmf_mean": float(np.mean(cmf_coh_means)),
+            "tvb_mean": float(np.mean(tvb_coh_means)),
+        },
     }
 
 
@@ -547,7 +578,7 @@ def _draw_cerebellar_lobule_map(ax: plt.Axes, values: np.ndarray, labels: Sequen
         row_lookup = {"I_IV": 0, "V": 1, "VI": 2, "CrusI": 3, "CrusII": 4, "VIIb": 5, "VIIIa": 6, "VIIIb": 7, "IX": 8, "X": 9}
         if key in row_lookup:
             grid[row_lookup[key], col] = values[idx]
-    im = ax.imshow(grid, cmap="jet", vmin=0.0, vmax=1.00, aspect="auto")
+    im = ax.imshow(grid, cmap="viridis", vmin=0.0, vmax=1.00, aspect="auto")
     ax.set_xticks([0, 1, 2])
     ax.set_xticklabels(["Left", "Vermis", "Right"], fontsize=8)
     ax.set_yticks(range(10))
@@ -600,7 +631,14 @@ def plot_fig2b_cerebellar_chord(weights_33: np.ndarray, labels_33: Sequence[str]
         ang_deg = np.degrees(angles[i])
         ha = "left" if -90 < ang_deg < 90 or ang_deg > 270 else "right"
         rot = ang_deg if ha == "left" else ang_deg - 180
-        ax.text(1.09 * xs[i], 1.09 * ys[i], str(lab).replace("_", " "), fontsize=6.5,
+        clean_lab = (
+            str(lab)
+            .replace("_I_IV", " I–IV")
+            .replace("CrusII", "Crus II")
+            .replace("CrusI", "Crus I")
+            .replace("_", " ")
+        )
+        ax.text(1.09 * xs[i], 1.09 * ys[i], clean_lab, fontsize=6.5,
                 ha=ha, va="center", rotation=rot, rotation_mode="anchor")
 
     handles = [
@@ -625,15 +663,15 @@ def _plot_rate_grid(fig: plt.Figure, gs_slot, t_s: np.ndarray, rates_hz: np.ndar
         ax.plot(t_s, rates_hz[:, k], color="#7f7f7f", lw=0.6, label="Left Crus II")
         ymin, ymax = float(np.min(rates_hz[:, k])), float(np.max(rates_hz[:, k]))
         span = max(ymax - ymin, 1e-3)
-        ax.set_ylim(ymin - 0.08 * span, ymax + 0.55 * span)
+        ax.set_ylim(ymin - 0.08 * span, ymax + 0.62 * span)
         ax.set_ylabel(r"$\nu$ [Hz]", fontsize=8)
         ax.set_xlabel("t [s]", fontsize=8)
         ax.set_title(pop, fontsize=9, fontweight="bold")
         ax.tick_params(labelsize=7)
-        ins = ax.inset_axes([0.63, 0.60, 0.34, 0.32])
+        ins = ax.inset_axes([0.63, 0.58, 0.34, 0.30])
         ins.plot(t_s[:z_end] * 1000.0, rates_hz[:z_end, k], color="#374151", lw=0.9)
         ins.set_xticks([]); ins.set_yticks([])
-        ins.set_title("50 ms zoom", fontsize=6.5, pad=3)
+        ins.set_title("50 ms zoom", fontsize=6.2, pad=2)
     fig.text(0.02, 0.96, title, fontsize=11, fontweight="bold")
     fig.text(0.04, 0.905, "A.", fontsize=11, fontweight="bold")
 
@@ -661,8 +699,8 @@ def _plot_subject_mae_and_box(
     ax_line.set_xlabel("Subject #", fontsize=9)
     ax_line.set_ylabel("MAE", fontsize=9)
     ax_line.set_xticks(x)
-    ax_line.set_title(title, fontsize=10, fontweight="bold")
-    ax_line.legend(frameon=False, fontsize=8)
+    ax_line.set_title(title, fontsize=10, fontweight="bold", pad=18)
+    ax_line.legend(frameon=False, fontsize=8, ncol=max(2, len(mae_dict)), loc="lower center", bbox_to_anchor=(0.5, 1.00))
     ax_line.grid(alpha=0.25)
 
     bp = ax_box.boxplot(box_data, patch_artist=True, widths=0.55)
@@ -686,6 +724,7 @@ def plot_fig4_open_loop(open_res: Dict[str, object]) -> plt.Figure:
     for col, (key, title) in enumerate(names):
         ax = fig.add_subplot(gs[1, col])
         im = _draw_cerebellar_lobule_map(ax, open_res["mae_regional"][key].mean(axis=0), open_res["labels_27"], title)
+    fig.text(0.04, 0.59, "B.", fontsize=11, fontweight="bold")
     cax = fig.add_axes([0.92, 0.37, 0.015, 0.22])
     fig.colorbar(im, cax=cax, label="MAE")
 
@@ -704,11 +743,11 @@ def plot_fig5_closed_loop_crbl(closed_res: Dict[str, object]) -> plt.Figure:
     _plot_rate_grid(fig, gs[0, :], closed_res["example_t_s"], closed_res["example_rates_hz"],
                     "Lorenzi et al. (2025) Fig. 5 — Closed-Loop cMF-TVB (Cerebellar Cortex)")
 
-    ax_m1 = fig.add_subplot(gs[1, :2])
+    ax_m1 = fig.add_subplot(gs[1, 1])
     im1 = _draw_cerebellar_lobule_map(ax_m1, closed_res["mae"]["crbl_cmf"].mean(axis=0), closed_res["labels_27"], "B  cMF-TVB")
-    ax_m2 = fig.add_subplot(gs[1, 2:])
+    ax_m2 = fig.add_subplot(gs[1, 2])
     _draw_cerebellar_lobule_map(ax_m2, closed_res["mae"]["crbl_tvb"].mean(axis=0), closed_res["labels_27"], "TVB (WW)")
-    cax = fig.add_axes([0.92, 0.37, 0.015, 0.22])
+    cax = fig.add_axes([0.76, 0.37, 0.015, 0.22])
     fig.colorbar(im1, cax=cax, label="MAE")
 
     ax_l = fig.add_subplot(gs[2, :3])
@@ -748,7 +787,7 @@ def plot_fig7_rhythms(closed_res: Dict[str, object], fs_hz: float = 250.0) -> pl
     rates = closed_res["rates_250hz"]  # (n_subj, n_t, 4, 27)
     n_t = rates.shape[1]
     nper = min(1024, n_t)
-    freqs, psd = signal.welch(rates, fs=fs_hz, nperseg=nper, axis=1)
+    freqs, psd = compute_welch_psd(rates, fs=fs_hz, nperseg=nper, axis=1)
     # psd: (n_subj, n_freq, 4, 27), normalize per pop/region
     psd_mean = psd.mean(axis=0)  # (n_freq, 4, 27)
     psd_norm = psd_mean / (psd_mean.max(axis=0, keepdims=True) + 1e-12)
@@ -809,7 +848,7 @@ def plot_supp_fig5_psd(closed_res: Dict[str, object], fs_hz: float = 250.0) -> p
     """Supp. Fig. 5: Population-specific Welch PSD profiles across 27 cerebellar regions."""
     rates = closed_res["rates_250hz"]
     nper = min(1024, rates.shape[1])
-    freqs, psd = signal.welch(rates, fs=fs_hz, nperseg=nper, axis=1)
+    freqs, psd = compute_welch_psd(rates, fs=fs_hz, nperseg=nper, axis=1)
     psd_mean = psd.mean(axis=0)
     pops = ("GrC", "GoC", "MLI", "PC")
     fig_s5, axes = plt.subplots(2, 2, figsize=(10.2, 6.4), sharex=True)
@@ -867,7 +906,14 @@ def summarize_table3_coherence(closed_res: Dict[str, object]) -> str:
     """Format Table 3 BOLD coherence comparison (cMF-TVB vs homogeneous TVB)."""
     cmf = closed_res["coherence_cmf"]
     tvb = closed_res["coherence_tvb"]
-    lines = ["Metric      | cMF-TVB mean | TVB mean     | p-value (paired t)"]
+    meta = closed_res.get("coherence_meta", {})
+    lines = []
+    if meta:
+        lines.append(
+            f"Shared nperseg={meta['nperseg']} (sim post-burn-in TRs={meta['sim_n_trs']}) | "
+            f"mean off-diag coh: emp={meta['emp_mean']:.4f}, cMF-TVB={meta['cmf_mean']:.4f}, TVB={meta['tvb_mean']:.4f}"
+        )
+    lines.append("Metric      | cMF-TVB mean | TVB mean     | p-value (paired t)")
     lines.append("-" * 64)
     for key in ("MAE", "Frobenius", "Cosine", "KL", "PCC", "SCC"):
         a = np.array([d[key] for d in cmf])

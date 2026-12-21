@@ -51,11 +51,82 @@ References:
 
 """
 
+import math
 import numpy
 
 import tvb.datatypes.time_series as time_series
 from tvb.basic.neotraits.api import HasTraits, TVBEnum, Attr, NArray, Range, Float, EnumAttr
 import tvb.simulator.integrators as integrators_module
+
+
+BALLOON_PRESETS = {
+    "tvb_legacy_bw": {
+        "description": (
+            "Historical TVB apply_balloon_windkessel convention (divides by "
+            "tau_s=0.65 s, tau_f=0.41 s; revised Stephan 2007 readout with epsilon=1.0, "
+            "E0=0.4, V0=0.04). Preserved as default for exact backward compatibility."
+        ),
+        "rate_form": False,
+        "readout": "stephan2007",
+        "tau_s": 0.65,
+        "tau_f": 0.41,
+        "kappa": 1.0 / 0.65,
+        "gamma": 1.0 / 0.41,
+        "tau_o": 0.98,
+        "alpha": 0.32,
+        "E0": 0.4,
+        "V0": 0.04,
+        "epsilon": 1.0,
+        "TE": 0.04,
+        "nu0": 40.3,
+        "r0": 25.0,
+    },
+    "stephan2007_3t": {
+        "description": (
+            "Stephan et al. (2007) Table 1 3T revised BOLD model with multiplicative "
+            "rates kappa=0.65 s^-1 (tau_s=1/kappa~1.538 s), gamma=0.41 s^-1 "
+            "(tau_f=1/gamma~2.439 s), tau_o=0.98 s, alpha=0.32, E0=rho=0.34, V0=0.04, "
+            "epsilon=0.5, TE=0.04 s, nu0=40.3 Hz, r0=25.0 Hz. "
+            "Readout: k1=4.3*nu0*E0*TE, k2=epsilon*r0*E0*TE, k3=1-epsilon."
+        ),
+        "rate_form": True,
+        "readout": "stephan2007",
+        "kappa": 0.65,
+        "gamma": 0.41,
+        "tau_s": 1.0 / 0.65,
+        "tau_f": 1.0 / 0.41,
+        "tau_o": 0.98,
+        "alpha": 0.32,
+        "E0": 0.34,
+        "V0": 0.04,
+        "epsilon": 0.5,
+        "TE": 0.04,
+        "nu0": 40.3,
+        "r0": 25.0,
+    },
+    "friston2003_15t": {
+        "description": (
+            "Friston et al. (2003) / Obata et al. (2004) 1.5T classical BOLD model with "
+            "multiplicative rates kappa=0.65 s^-1, gamma=0.41 s^-1, tau_o=0.98 s, "
+            "alpha=0.32, E0=rho=0.34, V0=0.02. "
+            "Readout: k1=7*E0, k2=2.0, k3=2*E0-0.2."
+        ),
+        "rate_form": True,
+        "readout": "obata2004",
+        "kappa": 0.65,
+        "gamma": 0.41,
+        "tau_s": 1.0 / 0.65,
+        "tau_f": 1.0 / 0.41,
+        "tau_o": 0.98,
+        "alpha": 0.32,
+        "E0": 0.34,
+        "V0": 0.02,
+        "epsilon": 1.0,
+        "TE": 0.04,
+        "nu0": 40.3,
+        "r0": 25.0,
+    },
+}
 
 
 class NeuralInputTransformations(TVBEnum):
@@ -130,16 +201,16 @@ class BalloonModel(HasTraits):
         label=r":math:`\tau_s`",
         default=1.54,
         required=True,
-        doc="""Balloon model parameter. Time of signal decay (s)""")
+        doc="""Balloon model parameter. Time of signal decay (s), equal to 1/kappa
+        (Stephan 2007 kappa=0.65 s^-1 -> tau_s~1.54 s).""")
 
     tau_f = Float(
         label=r":math:`\tau_f`",
         default=1.44,
         required=True,
-        doc=""" Balloon model parameter. Time of flow-dependent elimination or
-        feedback regulation (s). The average  time blood take to traverse the
-        venous compartment. It is the  ratio of resting blood volume (V0) to
-        resting blood flow (F0).""")
+        doc="""Balloon model parameter. Time of flow-dependent elimination or
+        feedback regulation (s), equal to 1/gamma. Note: legacy TVB default is
+        1.44 s; Stephan (2007) gamma=0.41 s^-1 corresponds to tau_f~2.44 s.""")
 
     tau_o = Float(
         label=r":math:`\tau_o`",
@@ -166,7 +237,7 @@ class BalloonModel(HasTraits):
         label=":math:`V_0`",
         default=4.0,
         required=True,
-        doc="""BOLD parameter. Resting blood volume fraction.""")
+        doc="""BOLD parameter. Resting blood volume in percent (legacy BalloonModel default 4.0 == 0.04 fraction).""")
 
     E0 = Float(
         label=":math:`E_0`",
@@ -175,7 +246,7 @@ class BalloonModel(HasTraits):
         doc="""BOLD parameter. Resting oxygen extraction fraction.""")
 
     epsilon = NArray(
-        label=":math:`\epsilon`",
+        label=r":math:`\epsilon`",
         default=numpy.array([0.5]),
         domain=Range(lo=0.5, hi=2.0, step=0.25),
         required=True,
@@ -386,83 +457,268 @@ class BalloonModel(HasTraits):
         return extend_size
 
 
+def _compute_readout_coeffs(cfg):
+    e0_val = float(cfg["E0"])
+    if cfg["readout"] == "obata2004":
+        return 7.0 * e0_val, 2.0, 2.0 * e0_val - 0.2
+    if cfg["readout"] == "stephan2007":
+        k1 = 4.3 * float(cfg["nu0"]) * e0_val * float(cfg["TE"])
+        k2 = float(cfg["epsilon"]) * float(cfg["r0"]) * e0_val * float(cfg["TE"])
+        return k1, k2, 1.0 - float(cfg["epsilon"])
+    raise ValueError(f"Unknown readout {cfg['readout']!r}. Expected 'stephan2007' or 'obata2004'.")
+
+
+def _apply_rate_overrides(cfg, tau_s, tau_f, kappa, gamma):
+    has_tau = tau_s is not None or tau_f is not None
+    has_rate = kappa is not None or gamma is not None
+    if has_tau and has_rate:
+        raise ValueError("Specify either (kappa, gamma) rates or (tau_s, tau_f) denominators, not both.")
+    if has_rate:
+        cfg["kappa"] = float(kappa) if kappa is not None else cfg["kappa"]
+        cfg["gamma"] = float(gamma) if gamma is not None else cfg["gamma"]
+        cfg["tau_s"], cfg["tau_f"] = 1.0 / cfg["kappa"], 1.0 / cfg["gamma"]
+        return
+    if has_tau:
+        cfg["tau_s"] = float(tau_s) if tau_s is not None else cfg["tau_s"]
+        cfg["tau_f"] = float(tau_f) if tau_f is not None else cfg["tau_f"]
+        cfg["kappa"], cfg["gamma"] = 1.0 / cfg["tau_s"], 1.0 / cfg["tau_f"]
+
+
+def _resolve_balloon_params(
+    preset,
+    tau_s,
+    tau_f,
+    kappa,
+    gamma,
+    tau_o,
+    alpha,
+    E0,
+    V0,
+    epsilon,
+    TE,
+    nu0,
+    r0,
+    readout,
+):
+    """Resolve effective Balloon-Windkessel rates and readout coefficients."""
+    key = "tvb_legacy_bw" if preset is None else str(preset)
+    if key not in BALLOON_PRESETS:
+        raise ValueError(f"Unknown Balloon preset {preset!r}. Expected one of {tuple(BALLOON_PRESETS)}.")
+    cfg = dict(BALLOON_PRESETS[key])
+    _apply_rate_overrides(cfg, tau_s, tau_f, kappa, gamma)
+    overrides = {
+        "tau_o": tau_o, "alpha": alpha, "E0": E0, "V0": V0,
+        "epsilon": epsilon, "TE": TE, "nu0": nu0, "r0": r0, "readout": readout,
+    }
+    for name, val in overrides.items():
+        if val is not None:
+            cfg[name] = val if name == "readout" else float(val)
+    k1, k2, k3 = _compute_readout_coeffs(cfg)
+    cfg["k1"], cfg["k2"], cfg["k3"] = float(k1), float(k2), float(k3)
+    return cfg
+
+
+def _get_cpp_balloon_batch():
+    """Return optional C++ batch Balloon-Windkessel binding if available."""
+    try:
+        from tvb.simulator.backend.cpp import _cpp
+        fn = getattr(_cpp, "apply_balloon_windkessel_batch", None)
+        return fn if callable(fn) else None
+    except ImportError:
+        return None
+
+
+def _try_cpp_balloon(x_3d, dt_ms, tr_ms, drive_scale, cfg, n_sub, integrator):
+    """Attempt fast C++ batch Balloon-Windkessel evaluation; return ``(times, bold)`` or None."""
+    fn = _get_cpp_balloon_batch()
+    if fn is None:
+        return None
+    times_arr, bold_arr = fn(
+        numpy.ascontiguousarray(x_3d, dtype=numpy.float64),
+        float(dt_ms),
+        None if tr_ms is None else float(tr_ms),
+        kappa=float(cfg["kappa"]),
+        gamma=float(cfg["gamma"]),
+        tau=float(cfg["tau_o"]),
+        alpha=float(cfg["alpha"]),
+        rho=float(cfg["E0"]),
+        v0=float(cfg["V0"]),
+        k1=float(cfg["k1"]),
+        k2=float(cfg["k2"]),
+        k3=float(cfg["k3"]),
+        epsilon=float(cfg["epsilon"]),
+        drive_baseline=0.0,
+        drive_scale=float(drive_scale),
+        substeps=int(n_sub),
+        scheme=str(integrator),
+    )
+    return (
+        numpy.asarray(times_arr, dtype=numpy.float64),
+        numpy.asarray(bold_arr, dtype=numpy.float64),
+    )
+
+
+def _bw_deriv(s, f, v, q, u, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex):
+    """Compute Balloon-Windkessel state derivatives with safe clamping on f, v."""
+    v_pow = numpy.exp(inv_alpha * numpy.log(v))
+    out_o2 = f * (1.0 - numpy.exp(log_unex / f)) * inv_e0
+    ds = u - kappa * s - gamma * (f - 1.0)
+    df = s
+    dv = inv_tau_o * (f - v_pow)
+    dq = inv_tau_o * (out_o2 - v_pow * (q / v))
+    return ds, df, dv, dq
+
+
+def _clamp_inplace(arr, lo, hi):
+    numpy.maximum(arr, lo, out=arr)
+    numpy.minimum(arr, hi, out=arr)
+    return arr
+
+
+def _run_bw_numpy(x_3d, h, n_sub, drive_scale, cfg, integrator):
+    """Pure-NumPy Balloon-Windkessel solver over ``(B, T, N)`` without redundant clips."""
+    n_b, n_t, n_nodes = x_3d.shape
+    kappa = float(cfg["kappa"])
+    gamma = float(cfg["gamma"])
+    inv_tau_o = 1.0 / float(cfg["tau_o"])
+    inv_alpha = 1.0 / float(cfg["alpha"])
+    e0 = float(cfg["E0"])
+    inv_e0 = 1.0 / e0
+    log_unex = math.log1p(-e0)
+    v0, k1, k2, k3 = float(cfg["V0"]), float(cfg["k1"]), float(cfg["k2"]), float(cfg["k3"])
+    use_rk4 = integrator == "rk4"
+
+    s = numpy.zeros((n_b, n_nodes), dtype=numpy.float64)
+    f = numpy.ones((n_b, n_nodes), dtype=numpy.float64)
+    v = numpy.ones((n_b, n_nodes), dtype=numpy.float64)
+    q = numpy.ones((n_b, n_nodes), dtype=numpy.float64)
+    bold = numpy.empty((n_b, n_t, n_nodes), dtype=numpy.float64)
+    half_h = 0.5 * h
+    h6 = h / 6.0
+
+    for t_idx in range(n_t):
+        u = float(drive_scale) * x_3d[:, t_idx, :]
+        for _ in range(n_sub):
+            if use_rk4:
+                s, f, v, q = _bw_rk4_step(
+                    s, f, v, q, u, h, half_h, h6,
+                    kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex,
+                )
+            else:
+                ds, df, dv, dq = _bw_deriv(
+                    s, f, v, q, u, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex
+                )
+                s = s + h * ds
+                f = _clamp_inplace(f + h * df, 1e-3, 50.0)
+                v = _clamp_inplace(v + h * dv, 1e-3, 50.0)
+                q = _clamp_inplace(q + h * dq, 0.0, 50.0)
+        bold[:, t_idx, :] = v0 * (k1 * (1.0 - q) + k2 * (1.0 - q / v) + k3 * (1.0 - v))
+    return bold
+
+
+def _bw_rk4_step(s, f, v, q, u, h, half_h, h6, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex):
+    """Single clamped RK4 substep for the Balloon-Windkessel ODEs."""
+    k1s, k1f, k1v, k1q = _bw_deriv(s, f, v, q, u, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex)
+    f2 = _clamp_inplace(f + half_h * k1f, 1e-3, 50.0)
+    v2 = _clamp_inplace(v + half_h * k1v, 1e-3, 50.0)
+    q2 = _clamp_inplace(q + half_h * k1q, 0.0, 50.0)
+    k2s, k2f, k2v, k2q = _bw_deriv(
+        s + half_h * k1s, f2, v2, q2, u, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex
+    )
+    f3 = _clamp_inplace(f + half_h * k2f, 1e-3, 50.0)
+    v3 = _clamp_inplace(v + half_h * k2v, 1e-3, 50.0)
+    q3 = _clamp_inplace(q + half_h * k2q, 0.0, 50.0)
+    k3s, k3f, k3v, k3q = _bw_deriv(
+        s + half_h * k2s, f3, v3, q3, u, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex
+    )
+    f4 = _clamp_inplace(f + h * k3f, 1e-3, 50.0)
+    v4 = _clamp_inplace(v + h * k3v, 1e-3, 50.0)
+    q4 = _clamp_inplace(q + h * k3q, 0.0, 50.0)
+    k4s, k4f, k4v, k4q = _bw_deriv(
+        s + h * k3s, f4, v4, q4, u, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex
+    )
+    s_new = s + h6 * (k1s + 2.0 * (k2s + k3s) + k4s)
+    f_new = _clamp_inplace(f + h6 * (k1f + 2.0 * (k2f + k3f) + k4f), 1e-3, 50.0)
+    v_new = _clamp_inplace(v + h6 * (k1v + 2.0 * (k2v + k3v) + k4v), 1e-3, 50.0)
+    q_new = _clamp_inplace(q + h6 * (k1q + 2.0 * (k2q + k3q) + k4q), 0.0, 50.0)
+    return s_new, f_new, v_new, q_new
+
+
 def apply_balloon_windkessel(
     neural_ts,
     dt_ms: float,
     *,
     tr_ms: float = None,
     drive_scale: float = 1.0,
-    tau_s: float = 0.65,
-    tau_f: float = 0.41,
-    tau_o: float = 0.98,
-    alpha: float = 0.32,
-    E0: float = 0.4,
-    V0: float = 0.04,
-    epsilon: float = 1.0,
-    TE: float = 0.04,
-    nu0: float = 40.3,
-    r0: float = 25.0,
+    preset: str = None,
+    integrator: str = "clamped_euler",
+    tau_s: float = None,
+    tau_f: float = None,
+    kappa: float = None,
+    gamma: float = None,
+    tau_o: float = None,
+    alpha: float = None,
+    E0: float = None,
+    V0: float = None,
+    epsilon: float = None,
+    TE: float = None,
+    nu0: float = None,
+    r0: float = None,
+    readout: str = None,
     substeps: int = 1,
 ):
-    """Apply the Friston/Stephan Balloon-Windkessel model to a ``(T, N)`` neural trace.
+    """Apply the Friston/Stephan Balloon-Windkessel model to a ``(T, N)`` or ``(B, T, N)`` neural trace.
 
     Returns ``(times_ms, bold)`` where ``bold`` is fractional signal change
     ``Delta S / S_0`` sampled at ``dt_ms`` (or downsampled to ``tr_ms`` when given).
 
-    Notes
-    -----
-    * Default ``tau_s=0.65 s, tau_f=0.41 s`` follow Friston (2003) / Deco et al.
-      (2013), whereas :class:`BalloonModel` defaults to Stephan (2007)
-      (``tau_s=1.54 s, tau_f=1.44 s``).
-    * Input ``neural_ts`` is interpreted as a zero-baseline fluctuation (center or
-      z-score positive gating variables before scaling with ``drive_scale`` so
-      signals from different neural models are comparable).
-    * Internal Euler sub-stepping is automatically refined when ``dt_ms / substeps > 10 ms``,
-      and ``f, v`` are safely clamped to ``[1e-3, 50.0]`` to avoid overflow/NaN.
+    Parameters
+    ----------
+    preset : {"tvb_legacy_bw", "stephan2007_3t", "friston2003_15t"}, optional
+        Named hemodynamic preset from :data:`BALLOON_PRESETS`. Defaults to
+        ``"tvb_legacy_bw"`` for backward compatibility. Note that legacy TVB
+        divides by ``tau_s=0.65 s, tau_f=0.41 s``, whereas Friston (2003) and
+        Stephan (2007) define **multiplicative rates** ``kappa=0.65 s^-1``
+        (``tau_s~1.538 s``) and ``gamma=0.41 s^-1`` (``tau_f~2.439 s``).
+    integrator : {"clamped_euler", "rk4"}, default="clamped_euler"
+        Time-stepping scheme. Both clamp ``f, v`` to ``[1e-3, 50.0]`` and ``q``
+        to ``[0.0, 50.0]`` to prevent overflow/NaN.
+    tau_s, tau_f : float, optional
+        Decay/feedback **denominators** in seconds (mutually exclusive with ``kappa, gamma``).
+    kappa, gamma : float, optional
+        Decay/feedback **rates** in s^-1 (mutually exclusive with ``tau_s, tau_f``).
     """
+    if integrator not in ("clamped_euler", "rk4"):
+        raise ValueError(f"Unknown integrator {integrator!r}. Expected 'clamped_euler' or 'rk4'.")
     x = numpy.asarray(neural_ts, dtype=numpy.float64)
-    if x.ndim == 1:
-        x = x[:, None]
-    if x.ndim != 2:
-        raise ValueError(f"Expected 2-D array (time, nodes), got shape {x.shape}.")
-    n_t, n_nodes = x.shape
+    orig_ndim = x.ndim
+    if orig_ndim == 1:
+        x_3d = x[None, :, None]
+    elif orig_ndim == 2:
+        x_3d = x[None, :, :]
+    elif orig_ndim == 3:
+        x_3d = x
+    else:
+        raise ValueError(f"Expected 1-D, 2-D (time, nodes), or 3-D (batch, time, nodes) array, got shape {x.shape}.")
+
+    cfg = _resolve_balloon_params(
+        preset, tau_s, tau_f, kappa, gamma, tau_o, alpha, E0, V0, epsilon, TE, nu0, r0, readout
+    )
+    n_t = x_3d.shape[1]
     dt_s = float(dt_ms) * 1e-3
     req_sub = max(1, int(substeps))
     n_sub = max(req_sub, int(numpy.ceil(dt_s / 0.005))) if dt_s / req_sub > 0.01 else req_sub
     h = dt_s / n_sub
-    k1 = 4.3 * nu0 * E0 * TE
-    k2 = epsilon * r0 * E0 * TE
-    k3 = 1.0 - epsilon
-    inv_tau_s = 1.0 / float(tau_s)
-    inv_tau_f = 1.0 / float(tau_f)
-    inv_tau_o = 1.0 / float(tau_o)
-    inv_alpha = 1.0 / float(alpha)
 
-    s = numpy.zeros(n_nodes, dtype=numpy.float64)
-    f = numpy.ones(n_nodes, dtype=numpy.float64)
-    v = numpy.ones(n_nodes, dtype=numpy.float64)
-    q = numpy.ones(n_nodes, dtype=numpy.float64)
-    bold = numpy.empty((n_t, n_nodes), dtype=numpy.float64)
+    cpp_res = _try_cpp_balloon(x_3d, dt_ms, tr_ms, drive_scale, cfg, n_sub, integrator)
+    if cpp_res is not None:
+        times_ms, bold_3d = cpp_res
+        return times_ms, (bold_3d[0] if orig_ndim < 3 else bold_3d)
 
-    for t_idx in range(n_t):
-        u = float(drive_scale) * x[t_idx]
-        for _ in range(n_sub):
-            f_pos = numpy.clip(f, 1e-3, 50.0)
-            v_pos = numpy.clip(v, 1e-3, 50.0)
-            v_pow = v_pos ** inv_alpha
-            ds = u - inv_tau_s * s - inv_tau_f * (f_pos - 1.0)
-            df = s
-            dv = inv_tau_o * (f_pos - v_pow)
-            out_o2 = f_pos * (1.0 - (1.0 - E0) ** (1.0 / f_pos)) / E0
-            dq = inv_tau_o * (out_o2 - v_pow * (q / v_pos))
-            s = s + h * ds
-            f = numpy.clip(f + h * df, 1e-3, 50.0)
-            v = numpy.clip(v + h * dv, 1e-3, 50.0)
-            q = numpy.clip(q + h * dq, 0.0, 50.0)
-        bold[t_idx] = V0 * (k1 * (1.0 - q) + k2 * (1.0 - q / v) + k3 * (1.0 - v))
-
+    bold_3d = _run_bw_numpy(x_3d, h, n_sub, drive_scale, cfg, integrator)
+    bold = bold_3d[0] if orig_ndim < 3 else bold_3d
     times_ms = numpy.arange(n_t, dtype=numpy.float64) * float(dt_ms)
     if tr_ms is not None and float(tr_ms) > float(dt_ms):
         step = max(1, int(round(float(tr_ms) / float(dt_ms))))
-        return times_ms[::step], bold[::step]
+        return times_ms[::step], (bold[::step] if orig_ndim < 3 else bold[:, ::step, :])
     return times_ms, bold

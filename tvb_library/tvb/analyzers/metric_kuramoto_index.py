@@ -31,9 +31,9 @@ Filler analyzer: Takes a TimeSeries object and returns a Float.
 
 """
 
-import cmath
 import numpy
 from tvb.basic.logger.builder import get_logger
+from tvb.analyzers.phase_synchrony import compute_kuramoto_order
 
 
 """
@@ -96,10 +96,9 @@ def compute_kuramoto_index_metric(params):
     # TODO: Generalise. The Kuramoto order parameter is computed over sliding
     #      time windows and then normalised
 
-    theta_sum = numpy.sum(numpy.exp(0.0 + 1j * (numpy.vectorize(cmath.polar)
-                (numpy.vectorize(complex)(time_series.data[:, 0, :, 0],
-                    time_series.data[:, 1, :, 0]))[1])), axis=1)
-                     
-    result = numpy.vectorize(cmath.polar)(theta_sum / time_series.data.shape[2])
-
-    return result[0].mean()
+    phases = numpy.arctan2(
+        time_series.data[:, 1, :, 0],
+        time_series.data[:, 0, :, 0],
+    )
+    _, synchrony, _ = compute_kuramoto_order(phases, is_phase=True, axis=0)
+    return synchrony

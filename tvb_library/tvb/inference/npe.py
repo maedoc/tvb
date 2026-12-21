@@ -36,6 +36,7 @@ import io
 import json
 import math
 import sys
+import warnings
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -403,6 +404,35 @@ class NPE(ReprHTMLMixin):
             raise ValueError(f"Expected 2D x (N, F), got shape {arr.shape}.")
         return np.ascontiguousarray(arr), int(arr.shape[1]), 0, 0
 
+    def _validate_estimator_kwargs(self, kw: Mapping[str, Any], known_keys: set[str]) -> None:
+        import difflib
+
+        unknown = sorted(set(kw.keys()) - known_keys)
+        if unknown:
+            valid = sorted(known_keys)
+            hints = []
+            for k in unknown:
+                close = difflib.get_close_matches(k, valid, n=2, cutoff=0.5)
+                hints.append(
+                    f"{k!r} (did you mean {', '.join(repr(c) for c in close)}?)"
+                    if close
+                    else repr(k)
+                )
+            raise TypeError(
+                f"Unexpected estimator_kwargs for {self.estimator_kind}: {', '.join(hints)}. Valid keys: {valid}"
+            )
+        conflict_groups = (
+            ("n_blocks", "n_flows", "flow_blocks"),
+            ("enc_n_blocks", "enc_blocks"),
+            ("seq_len", "n_tokens"),
+        )
+        for group in conflict_groups:
+            present = [k for k in group if kw.get(k) is not None]
+            if len(present) > 1:
+                raise ValueError(
+                    f"Conflicting estimator_kwargs aliases: {present} refer to the same parameter."
+                )
+
     def _build_cpp_estimator_params(self, cpp: Any, sl: int, td: int) -> Any:
         kw = self.estimator_kwargs
         ep_kwargs: Dict[str, Any] = {
@@ -424,6 +454,18 @@ class NPE(ReprHTMLMixin):
             "ffn_mult",
             "attn_type",
         )
+        known_keys = set(direct_keys) | {
+            "n_flows",
+            "flow_blocks",
+            "enc_n_blocks",
+            "enc_blocks",
+            "seq_len",
+            "n_tokens",
+            "token_dim",
+            "attn_bias",
+            "backend",
+        }
+        self._validate_estimator_kwargs(kw, known_keys)
         for k in direct_keys:
             if k in kw and kw[k] is not None:
                 v = kw[k]
@@ -434,13 +476,13 @@ class NPE(ReprHTMLMixin):
                 ep_kwargs[k] = v
 
         # Alias mappings between CDE constructors and C++ EstimatorParams
-        if "n_flows" in kw and "n_blocks" not in ep_kwargs:
+        if kw.get("n_flows") is not None and "n_blocks" not in ep_kwargs:
             ep_kwargs["n_blocks"] = int(kw["n_flows"])
-        if "flow_blocks" in kw and "n_blocks" not in ep_kwargs:
+        if kw.get("flow_blocks") is not None and "n_blocks" not in ep_kwargs:
             ep_kwargs["n_blocks"] = int(kw["flow_blocks"])
-        if "enc_n_blocks" in kw and kw["enc_n_blocks"] is not None:
+        if kw.get("enc_n_blocks") is not None:
             ep_kwargs["enc_n_blocks"] = int(kw["enc_n_blocks"])
-        elif "enc_blocks" in kw and kw["enc_blocks"] is not None:
+        elif kw.get("enc_blocks") is not None:
             ep_kwargs["enc_n_blocks"] = int(kw["enc_blocks"])
 
         if sl > 0 and td > 0:
@@ -2153,10 +2195,16 @@ def _sample_prior_predictive_python(
     if out_token_shape is not None:
         fcfg["token_shape"] = list(out_token_shape)
 
+    invalid_theta_out = (
+        np.ascontiguousarray(theta_all[~valid_mask_all], dtype=np.float32)
+        if np.any(~valid_mask_all)
+        else np.empty((0, len(param_names)), dtype=np.float32)
+    )
     return SimulationBank(
         theta=theta_out,
         features=feats_out,
         valid_mask=valid_mask_all,
+        invalid_theta=invalid_theta_out,
         param_names=list(param_names),
         feature_names=out_feat_names,
         prior_spec=_prior_to_dict_safe(prior),
@@ -2166,6 +2214,28 @@ def _sample_prior_predictive_python(
         seed=int(seed),
         simulator_gid=sim_gid,
     )
+
+
+def _validate_and_warn_bank(
+    bank: SimulationBank,
+    *,
+    warn_invalid_rate: float = 0.05,
+    min_valid: Optional[int] = None,
+) -> SimulationBank:
+    if bank.n_sims > 0 and bank.invalid_rate > float(warn_invalid_rate):
+        warnings.warn(
+            f"sample_prior_predictive: {bank.n_valid}/{bank.n_sims} simulations valid "
+            f"({100.0 * bank.invalid_rate:.1f}% dropped). Consider reducing dt, narrowing "
+            "prior bounds, or setting state_abs_bound to diagnose diverged draws.",
+            UserWarning,
+            stacklevel=3,
+        )
+    if min_valid is not None and int(bank.n_valid) < int(min_valid):
+        raise RuntimeError(
+            f"Only {bank.n_valid}/{bank.n_sims} valid simulations obtained, "
+            f"below min_valid={int(min_valid)}."
+        )
+    return bank
 
 
 def sample_prior_predictive(
@@ -2190,6 +2260,8 @@ def sample_prior_predictive(
     profile: Any = None,
     nan_fill_value: Optional[float] = None,
     device: Optional[str] = None,
+    warn_invalid_rate: float = 0.05,
+    min_valid: Optional[int] = None,
 ) -> SimulationBank:
     """
     Generate a prior-predictive :class:`SimulationBank` from a prior and TVB simulator.
@@ -2269,7 +2341,7 @@ def sample_prior_predictive(
                 if fpipe.is_stft_only() and feat_arr.ndim == 2 and feat_arr.shape[1] == tok_shape[0] * tok_shape[1]:
                     feat_arr = feat_arr.reshape(feat_arr.shape[0], tok_shape[0], tok_shape[1])
 
-            return SimulationBank(
+            bank = SimulationBank(
                 theta=theta_arr,
                 features=feat_arr,
                 valid_mask=np.asarray(mc_res.valid_mask, dtype=bool),
@@ -2281,6 +2353,9 @@ def sample_prior_predictive(
                 n_valid=int(mc_res.n_valid),
                 seed=int(seed),
                 simulator_gid=sim_gid or str(sim_cfg.get("simulator_gid", "")),
+            )
+            return _validate_and_warn_bank(
+                bank, warn_invalid_rate=warn_invalid_rate, min_valid=min_valid
             )
         except (ImportError, NotImplementedError, TypeError):
             if str(backend).strip().lower() == "cpp":
@@ -2294,7 +2369,7 @@ def sample_prior_predictive(
                 f"cannot execute on Python/NumPy fallback (backend={backend!r})."
             )
 
-    return _sample_prior_predictive_python(
+    bank = _sample_prior_predictive_python(
         simulator_or_net=simulator_or_net,
         prior=prior,
         param_names=pnames,
@@ -2311,6 +2386,9 @@ def sample_prior_predictive(
         simulation_length=simulation_length,
         monitors=monitors,
         nan_fill_value=eff_fill,
+    )
+    return _validate_and_warn_bank(
+        bank, warn_invalid_rate=warn_invalid_rate, min_valid=min_valid
     )
 
 

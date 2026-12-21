@@ -51,8 +51,8 @@ EMPIRICAL_FIG2C = {
 FUNG_FIG2C = {
     "cTB-TMS-40s": -2.5,
     "cTB-TMS-80s": 5.5,
-    "cTB-TUS-40s": 0.0,
-    "cTB-TUS-80s": 0.0,
+    "cTB-TUS-40s": np.nan,
+    "cTB-TUS-80s": np.nan,
 }
 EMPIRICAL_FIG2E = {
     "2Hz-TUS": 18.0,
@@ -603,25 +603,32 @@ def plot_fig2_bars(protos: Dict[str, Dict[str, np.ndarray]]) -> plt.Figure:
     x = np.arange(4); w = 0.25
 
     norm_m = 100.0 * m_bc / np.maximum(np.abs(m_bc[[1, 1, 3, 3]]), 1e-6)
-    norm_f = 100.0 * f_bc / np.maximum(np.abs(f_bc[[1, 1, 3, 3]]), 1.0)
+    norm_f = np.where(np.isfinite(f_bc), 100.0 * f_bc / np.maximum(np.abs(f_bc[1]), 1.0), np.nan)
     norm_e = 100.0 * e_bc / np.abs(e_bc[[1, 1, 3, 3]])
     for ax, vals, title, yl in ((axes[0, 0], (norm_m, norm_f, norm_e), "b  Normalized to 80 s", "% change (norm. to 80s)"),
-                                (axes[0, 1], (m_bc, f_bc, e_bc), "c  Raw % change in ν_ee", "% change from baseline")):
+                                (axes[0, 1], (m_bc, f_bc, e_bc), r"c  Raw % change in $\nu_{ee}$", "% change from baseline")):
         ax.bar(x - w, vals[0], w, color="#e31a1c", label="Present work (mosaic)")
-        ax.bar(x, vals[1], w, color="#1f78b4", label="Fung & Robinson 2014")
+        f_plot = np.nan_to_num(vals[1], nan=0.0)
+        ax.bar(x, f_plot, w, color="#1f78b4", label="Fung & Robinson 2014")
         ax.bar(x + w, vals[2], w, color="white", edgecolor="#333", label="Empirical MEP")
+        for idx_na in np.where(~np.isfinite(vals[1]))[0]:
+            na_h = 8.0 if "Normalized" in title else 4.0
+            ax.bar([idx_na], [na_h], w, facecolor="#f4f4f4", edgecolor="#999", hatch="//", ls="--",
+                   label="No F&R TUS model" if idx_na == 2 else None)
+            ax.text(idx_na, na_h + 1.0, "N/A", ha="center", va="bottom", fontsize=6.5, color="#666")
         ax.axhline(0, color="#333", lw=0.8)
         ax.set_xticks(x); ax.set_xticklabels(keys_bc, fontsize=8); ax.set_ylabel(yl); ax.set_title(title, fontweight="bold")
-        ax.legend(frameon=False, fontsize=7.5)
+        ax.legend(frameon=False, fontsize=7.0)
 
     keys_d = ["cTB-TMS-40s", "iTB-TMS-200s", "rTMS-1Hz-600s", "rTMS-20Hz-30s"]
+    emp_signs_d = ["emp: −", "emp: +", "emp: −", "emp: +"]
     md_vals = [protos[k]["pct_change"] for k in keys_d]
-    lbls_d = [f"{k}\n(post={int(protos[k].get('post_s', 0))}s)" for k in keys_d]
-    axes[1, 0].bar(np.arange(4), md_vals, 0.50, color="#e31a1c", label="Present work")
+    lbls_d = [f"{k}\n(post={int(protos[k].get('post_s', 0))}s, {sg})" for k, sg in zip(keys_d, emp_signs_d)]
+    axes[1, 0].bar(np.arange(4), md_vals, 0.50, color="#e31a1c", label="Present work (model only)")
     axes[1, 0].axhline(0, color="#333", lw=0.8)
-    axes[1, 0].set_xticks(range(4)); axes[1, 0].set_xticklabels(lbls_d, fontsize=7.6)
-    axes[1, 0].set_ylabel("% change from baseline"); axes[1, 0].set_title("d  600-pulse TMS protocols", fontweight="bold")
-    axes[1, 0].legend(frameon=False, fontsize=8)
+    axes[1, 0].set_xticks(range(4)); axes[1, 0].set_xticklabels(lbls_d, fontsize=7.2)
+    axes[1, 0].set_ylabel("% change from baseline"); axes[1, 0].set_title("d  600-pulse TMS (emp. signs: −, +, −, +)", fontweight="bold")
+    axes[1, 0].legend(frameon=False, fontsize=7.6)
 
     keys_e = ["2Hz-TUS", "5Hz(cTB)-TUS", "10Hz-TUS", "30Hz-TUS"]
     me_vals = [protos[k]["pct_change"] for k in keys_e]
@@ -665,10 +672,11 @@ def plot_supp_s1_omega() -> plt.Figure:
     fig, ax = plt.subplots(figsize=(6.4, 3.8))
     ax.plot(ca, om_new, "k-", lw=2.0, label="Tian et al. (2026)")
     ax.plot(ca, om_fung, "k--", lw=1.8, label="Fung & Robinson (2014)")
-    ax.axvline(0.200, ls=":", color="#888"); ax.axvline(0.336, ls=":", color="#888")
+    ax.axvline(0.200, ls=":", color="#1f77b4", label=r"$\theta_d = 0.20\ \mu$M")
+    ax.axvline(0.336, ls=":", color="#d62728", label=r"$\theta_p = 0.336\ \mu$M")
     ax.set_xlabel(r"$[\mathrm{Ca}^{2+}]$ ($\mu$M)"); ax.set_ylabel(r"$\Omega([\mathrm{Ca}^{2+}])$")
     ax.set_title("Tian et al. (2026) Supp. Fig. S1 — Ω Curve Comparison", fontweight="bold")
-    ax.legend(frameon=False); fig.tight_layout()
+    ax.legend(frameon=False, fontsize=8); fig.tight_layout()
     return fig
 
 
@@ -714,7 +722,7 @@ def plot_fig3e_mechanistic(protos: Dict[str, Dict[str, np.ndarray]]) -> plt.Figu
         ax2.plot(t, ca_ma, color="#117711", lw=1.3, label=r"$[\mathrm{Ca}^{2+}]$ 1s avg")
         ax2.axhline(0.200, ls=":", color="#1f77b4", lw=0.9, label=r"$\theta_d = 0.20\ \mu$M")
         ax2.axhline(0.336, ls="-.", color="#d62728", lw=0.9, label=r"$\theta_p = 0.336\ \mu$M")
-        ax2.text(0.98, 0.94, f"stim mean $[Ca^{{2+}}]$ = {ca_mean:.2f} μM",
+        ax2.text(0.98, 0.94, rf"stim mean $[\mathrm{{Ca}}^{{2+}}]$ = {ca_mean:.2f} μM",
                  transform=ax2.transAxes, ha="right", va="top", fontsize=7.5,
                  bbox=dict(boxstyle="round,pad=0.22", facecolor="white", edgecolor="#ccc", alpha=0.88))
         ax.set_title(f"{name}  (Δν = {d['pct_change']:+.1f}%, post={int(d.get('post_s', 0))}s)", fontweight="bold")
@@ -723,7 +731,7 @@ def plot_fig3e_mechanistic(protos: Dict[str, Dict[str, np.ndarray]]) -> plt.Figu
         if idx == 0:
             h1, l1 = ax.get_legend_handles_labels()
             h2, l2 = ax2.get_legend_handles_labels()
-            ax2.legend(h1 + h2, l1 + l2, frameon=True, facecolor="white", framealpha=0.92, fontsize=6.6, loc="lower right", ncol=2)
+            ax2.legend(h1 + h2, l1 + l2, frameon=True, facecolor="white", framealpha=0.92, fontsize=6.5, loc="center right", ncol=2, bbox_to_anchor=(0.99, 0.56))
     fig.suptitle("Tian et al. (2026) Fig. 3e — Calcium & Plasticity Trajectories", fontsize=12, fontweight="bold")
     fig.tight_layout()
     return fig
@@ -750,15 +758,17 @@ def plot_fig4_sweeps(sweeps: Dict[str, Tuple[np.ndarray, np.ndarray]]) -> plt.Fi
             i_def = int(np.argmin(np.abs(x - au0)))
             i_hi = int(np.argmin(y))
             ax.plot(x[i_def], y[i_def], "*", color="#d62728", ms=13, markeredgecolor="k", zorder=6, label=f"Default $A_u$={au0:.1f}")
-            ax.plot(x[i_hi], y[i_hi], "*", color="#800080", ms=13, markeredgecolor="k", zorder=6, label=f"Over-stim ({x[i_hi]:.0f})")
-            ax.legend(frameon=False, fontsize=7.5, loc="upper right")
+            ax.plot(au0, EMPIRICAL_FIG2C["cTB-TUS-80s"], "*", color="#800080", ms=13, markeredgecolor="k", zorder=7,
+                    label=f"Empirical (Zeng 2024: {EMPIRICAL_FIG2C['cTB-TUS-80s']:+.0f}%)")
+            ax.plot(x[i_hi], y[i_hi], "v", color="#555555", ms=7, zorder=5, label=f"LTD min ($A_u$={x[i_hi]:.0f})")
+            ax.legend(frameon=False, fontsize=7.0, loc="upper right")
         if key == "dc_energy":
             m_fit = x >= 5.0
             sl, ic, r, p, _ = stats.linregress(x[m_fit], y[m_fit])
             ax.plot(x[m_fit], sl * x[m_fit] + ic, "k--", lw=1.3, label=f"k={sl:.2f}, p={p:.2g}")
             ax.legend(frameon=False, fontsize=7.5)
     axes[1, 2].axis("off")
-    fig.suptitle("Tian et al. (2026) Fig. 4 — TUS Parameter Sweep Predictions", fontsize=12, fontweight="bold")
+    fig.suptitle("Tian et al. (2026) Fig. 4 — TUS Parameter Sweep Predictions (post = 200 s)", fontsize=12, fontweight="bold")
     fig.tight_layout()
     return fig
 

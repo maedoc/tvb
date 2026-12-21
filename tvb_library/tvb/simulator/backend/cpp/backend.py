@@ -1243,32 +1243,72 @@ class CompiledCppSim:
             "proj_spec_monitors": state["proj_spec_monitors"],
         }
 
+    def _warn_if_zero_ic_outside_range(self, si: int) -> None:
+        """Warn when defaulting ``initial_states=None`` to 0.0 falls outside model range."""
+        sn_list = getattr(getattr(self, "_network_set", None), "subnets", None)
+        if not sn_list or si >= len(sn_list):
+            return
+        model = getattr(sn_list[si], "model", None)
+        svr = getattr(model, "state_variable_range", None)
+        if not isinstance(svr, dict):
+            return
+        bad = []
+        for sv, pair in svr.items():
+            if pair is not None and len(pair) >= 2:
+                lo, hi = float(pair[0]), float(pair[1])
+                if lo > 0.0 or hi < 0.0:
+                    bad.append(f"{sv}: [{lo}, {hi}]")
+        if bad:
+            import warnings
+            warnings.warn(
+                f"Subnetwork {self._subnet_names[si]!r}: initial_states=None defaults to 0.0, "
+                f"which is outside {type(model).__name__}.state_variable_range "
+                f"({', '.join(bad)}). Pass explicit initial_states= to avoid saturation or drift.",
+                UserWarning,
+                stacklevel=3,
+            )
+
+    @staticmethod
+    def _coerce_strict_ic_array(raw, shape: tuple, label: str) -> np.ndarray:
+        """Validate IC shape strictly without masking axis transpositions via reshape()."""
+        arr = np.asarray(raw, dtype=np.float32)
+        if arr.shape == shape:
+            return np.ascontiguousarray(arr, dtype=np.float32)
+        if arr.ndim == 4 and arr.shape == (1,) + shape:
+            return np.ascontiguousarray(arr[0], dtype=np.float32)
+        if arr.ndim == 4 and len(shape) == 3 and arr.shape == shape + (1,):
+            return np.ascontiguousarray(arr[..., 0], dtype=np.float32)
+        if arr.ndim == 2 and len(shape) == 3 and shape[2] == 1 and arr.shape == shape[:2]:
+            return np.ascontiguousarray(arr[..., np.newaxis], dtype=np.float32)
+        raise ValueError(
+            f"Invalid initial_states shape for {label}: got {arr.shape}, expected {shape} "
+            f"(or (1, {shape[0]}, {shape[1]}, {shape[2]}))."
+        )
+
     def _normalize_initial_states_w1(self, initial_states) -> List[np.ndarray]:
         """Normalize per-subnet initial states to ``(n_svar, n_nodes, n_modes)`` float32."""
         out: List[np.ndarray] = []
         for si in range(len(self._subnet_names)):
             shape = (self._n_svar_list[si], self._n_nodes_list[si], self._n_modes_list[si])
             if initial_states is not None and si < len(initial_states) and initial_states[si] is not None:
-                arr = np.ascontiguousarray(initial_states[si], dtype=np.float32)
-                if arr.ndim == 4 and arr.shape[-1] == 1:
-                    arr = arr[..., 0]
-                out.append(np.ascontiguousarray(arr.reshape(shape), dtype=np.float32))
+                out.append(self._coerce_strict_ic_array(initial_states[si], shape, repr(self._subnet_names[si])))
             else:
+                self._warn_if_zero_ic_outside_range(si)
                 out.append(np.zeros(shape, dtype=np.float32))
         return out
 
-    @staticmethod
-    def _normalize_single_subnet_ic_wide(shape: tuple, raw, width: int) -> tuple:
+    @classmethod
+    def _normalize_single_subnet_ic_wide(cls, shape: tuple, raw, width: int, label: str = "subnet") -> tuple:
         if raw is None:
             base = np.zeros(shape, dtype=np.float32)
             return base, [base] * width, True
-        arr = np.ascontiguousarray(raw, dtype=np.float32)
+        arr = np.asarray(raw, dtype=np.float32)
         if arr.ndim == 4 and arr.shape == shape + (width,):
             sweep_ic = np.ascontiguousarray(np.moveaxis(arr, -1, 0), dtype=np.float32)
             lane_ics = [np.ascontiguousarray(arr[..., lane], dtype=np.float32) for lane in range(width)]
             identical = all(np.array_equal(arr[..., lane], arr[..., 0]) for lane in range(1, width))
             return sweep_ic, lane_ics, identical
-        base = np.ascontiguousarray(arr.reshape(shape), dtype=np.float32)
+        base = cls._coerce_strict_ic_array(raw, shape, label)
         return base, [base] * width, True
 
     def _normalize_initial_states_wide(self, initial_states):
@@ -1283,7 +1323,11 @@ class CompiledCppSim:
         for si in range(len(self._subnet_names)):
             shape = (self._n_svar_list[si], self._n_nodes_list[si], self._n_modes_list[si])
             raw = initial_states[si] if (initial_states is not None and si < len(initial_states)) else None
-            sweep_ic, lane_ics, identical = self._normalize_single_subnet_ic_wide(shape, raw, W)
+            if raw is None:
+                self._warn_if_zero_ic_outside_range(si)
+            sweep_ic, lane_ics, identical = self._normalize_single_subnet_ic_wide(
+                shape, raw, W, label=repr(self._subnet_names[si])
+            )
             sweep_ics.append(sweep_ic)
             for lane, lane_ic in enumerate(lane_ics):
                 per_lane_ics[lane].append(lane_ic)
@@ -3449,6 +3493,7 @@ class CppBackend:
         simulation_length: Optional[float] = None,
         feature_params: Optional[dict] = None,
         device: Optional[str] = None,
+        n_sweep: Optional[int] = None,
     ) -> "SweepResult":
         """Run a parameter sweep as multithreaded SIMD batches.
 
@@ -3495,7 +3540,7 @@ class CppBackend:
             network_set, params, int(nstep), n_workers=n_workers, monitor=monitor, monitor_period=int(monitor_period),
             bold_period=bold_period, chunk_size=chunk_size, initial_states=initial_states, node_indices=node_indices,
             width=width, progress=bool(progress), features=features, noise_seeds=noise_seeds, shared_noise=shared_noise,
-            rng_mode=rng_mode, seed=seed, bw=bw, retain_traces=bool(retain_traces), feature_params=feature_params, device=device,
+            rng_mode=rng_mode, seed=seed, bw=bw, retain_traces=bool(retain_traces), feature_params=feature_params, device=device, n_sweep=n_sweep,
         )
 
     @staticmethod

@@ -832,7 +832,10 @@ def _lower_bw_monitor(mon: Any, dt_clock: float, base: Dict[str, Any]) -> Dict[s
     bw_bold_steps = istep // bw_drive_steps
     voi_raw = getattr(mon, "variables_of_interest", None)
     voi_idx = 0 if voi_raw is None or len(np.atleast_1d(voi_raw)) == 0 else int(np.atleast_1d(voi_raw)[0])
-    bw_params = {k: float(getattr(mon, k, dflt)) for k, dflt in _BW_PARAM_DEFAULTS}
+    bw_params = {
+        k: float(dflt if getattr(mon, k, None) is None else getattr(mon, k))
+        for k, dflt in _BW_PARAM_DEFAULTS
+    }
     return {
         **base,
         "kind": "BalloonWindkessel",
