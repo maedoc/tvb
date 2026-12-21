@@ -44,6 +44,8 @@ tvb.simulator.mosaic.intra_projection : IntraProjection
 
 from __future__ import annotations
 
+import re
+import warnings
 import numpy as np
 from typing import List
 import tvb.basic.neotraits.api as t
@@ -340,8 +342,10 @@ class Subnetwork(t.HasTraits):
                 self.scheme.noise.configure_coloured(self.scheme.dt, noise_shape)
             else:
                 self.scheme.noise.configure_white(self.scheme.dt, noise_shape)
+        pending_targets = []
         for p in self.projections:
             p: IntraProjection
+            pending_targets.append((p, getattr(p, "_pending_target_cvar", None)))
             # Set model reference for cvar name resolution (if using named cvars)
             if hasattr(p, "set_model_for_cvar_resolution"):
                 p.set_model_for_cvar_resolution(self.model)
@@ -351,6 +355,7 @@ class Subnetwork(t.HasTraits):
             p.configure_buffer(
                 self.model.nvar, proj_n_nodes, self.model.number_of_modes
             )
+        self._warn_ambiguous_target_cvar_slots(pending_targets)
         # Configure owned stimuli
         if simulation_length is not None:
             for stim in self.stimuli:
@@ -699,6 +704,59 @@ class Subnetwork(t.HasTraits):
                 monitor.record(step, self.model.observe(nx))
         return nx
 
+
+    @staticmethod
+    def _extract_slot_receivers(tok: str, eq_map: dict, csum: dict) -> list:
+        if isinstance(csum, dict) and tok in csum:
+            entry = csum[tok]
+            if isinstance(entry, dict):
+                enters = entry.get("enters", ())
+                return [enters] if isinstance(enters, str) else [str(x) for x in enters]
+            if isinstance(entry, (list, tuple, set)):
+                return [str(x) for x in entry]
+            return [str(entry)] if entry else []
+        if isinstance(eq_map, dict):
+            pat = re.compile(rf"\b{re.escape(tok)}\b")
+            return [eq_v for eq_v, rhs in eq_map.items() if pat.search(str(rhs))]
+        return []
+
+    def _check_proj_target_slot(self, p, raw_t, svars: list, eq_map: dict, csum: dict = None) -> None:
+        target_idx = getattr(p, "target_cvar", None)
+        if target_idx is None:
+            return
+        cvars = [int(i) for i in np.atleast_1d(getattr(self.model, "cvar", ())).ravel()]
+        for si_raw in np.atleast_1d(target_idx).ravel():
+            si = int(si_raw)
+            eff_t = raw_t
+            if eff_t is None and 0 <= si < len(cvars) and 0 <= cvars[si] < len(svars):
+                eff_t = svars[cvars[si]]
+            if not isinstance(eff_t, str) or eff_t not in svars:
+                continue
+            tok = f"c_{si}"
+            receivers = self._extract_slot_receivers(tok, eq_map, csum)
+            if receivers and eff_t not in receivers:
+                warnings.warn(
+                    f"Subnetwork {self.name!r}: target_cvar={eff_t!r} maps to slot {tok}, "
+                    f"which enters equation(s) {receivers} (not {eff_t!r}). "
+                    f"Declare coupling_terms= on {type(self.model).__name__} to name target slots explicitly.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+
+    def _warn_ambiguous_target_cvar_slots(self, pending_targets) -> None:
+        """Warn when a multi-cvar model without coupling_terms binds a mismatched equation slot."""
+        m = self.model
+        if m is None or getattr(m, "coupling_terms", None):
+            return
+        if np.atleast_1d(getattr(m, "cvar", ())).size <= 1:
+            return
+        csum = getattr(m, "coupling_summary", None)
+        eq_map = getattr(m, "equations", None) or getattr(m, "_equations", None)
+        if not isinstance(csum, dict) and not isinstance(eq_map, dict):
+            return
+        svars = list(getattr(m, "state_variables", ()))
+        for p, raw_t in pending_targets:
+            self._check_proj_target_slot(p, raw_t, svars, eq_map, csum=csum)
 
     def available_coupling_slots(self):
         """Return ``[(slot, cvar_state_idx, state_name, coupling_term_name), ...]``."""

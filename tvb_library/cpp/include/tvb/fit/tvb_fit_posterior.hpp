@@ -52,6 +52,7 @@ enum class CppFitSlotKind : int {
   MonBwVec = 14,                 ///< Full 10-parameter Balloon-Windkessel vector.
   MonBwField = 15,               ///< Single Balloon-Windkessel parameter field.
   HorseshoeAux = 16,             ///< Auxiliary hyperparameter slice for joint regularized horseshoe.
+  ProjWeightsLinearScale = 17,   ///< Linear multiplicative scale (`W0 * theta`) on structural edges.
 };
 
 /// @brief Mapping from unconstrained coordinates `u` to a network/monitor parameter slot.

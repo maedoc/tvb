@@ -828,12 +828,13 @@ class NpePosterior {
   /// @param out_theta_phys Output buffer `[n_cond, n_samples, param_dim]`.
   /// @param override_bias Optional runtime attention bias (AttnMAF only).
   /// @param override_bias_heads Head count for @p override_bias.
+  /// @param n_threads Maximum worker threads (`<= 0` uses hardware concurrency).
   /// @throws std::runtime_error If posterior is not trained.
   /// @throws std::invalid_argument On null pointers or incompatible attention bias.
   void sample(const double *x_obs, int64_t n_cond, int64_t n_samples,
               uint64_t seed, double *out_theta_phys,
               const double *override_bias = nullptr,
-              int override_bias_heads = 0) const {
+              int override_bias_heads = 0, int n_threads = 0) const {
     ensure_ready();
     std::vector<float> bias_f;
     prepare_override_bias(override_bias, override_bias_heads, bias_f);
@@ -858,10 +859,11 @@ class NpePosterior {
         total_sz, static_cast<size_t>(D), "NpePosterior::sample: total_d");
     std::vector<float> u_std(total_d_sz);
 
+    const int eff_threads = ::tvb::core::resolve_threads(n_threads);
     if (M == 1) {
       members_[0].sample(x_std.empty() ? nullptr : x_std.data(), n_cond,
                          n_samples, seed, u_std.data(), bias_ptr,
-                         override_bias_heads);
+                         override_bias_heads, eff_threads);
     } else {
       const int64_t base_cnt = n_samples / M;
       const int64_t rem = n_samples % M;
@@ -881,6 +883,10 @@ class NpePosterior {
         s_cur += cnt;
       }
 
+      const bool par_members = (n_samples >= 256 && M >= eff_threads) ||
+                               (n_samples >= 256 && M >= 4);
+      const int member_threads = par_members ? 1 : eff_threads;
+
       auto sample_member = [&](int64_t idx) {
         const int m = member_order[static_cast<size_t>(idx)];
         const int64_t cnt = cnts[static_cast<size_t>(idx)];
@@ -892,7 +898,7 @@ class NpePosterior {
           float *dst = u_std.data() + static_cast<size_t>(s_off) * D;
           members_[static_cast<size_t>(m)].sample(
               x_std.empty() ? nullptr : x_std.data(), 1, cnt, m_seed, dst,
-              bias_ptr, override_bias_heads);
+              bias_ptr, override_bias_heads, member_threads);
           return;
         }
         std::vector<float> tmp(cde::serde_detail::checked_mul(
@@ -902,7 +908,7 @@ class NpePosterior {
             static_cast<size_t>(D), "NpePosterior::sample: tmp"));
         members_[static_cast<size_t>(m)].sample(
             x_std.empty() ? nullptr : x_std.data(), n_cond, cnt, m_seed,
-            tmp.data(), bias_ptr, override_bias_heads);
+            tmp.data(), bias_ptr, override_bias_heads, member_threads);
         for (int64_t n = 0; n < n_cond; ++n) {
           const float *src = tmp.data() + static_cast<size_t>(n) * cnt * D;
           float *dst = u_std.data() +
@@ -911,8 +917,8 @@ class NpePosterior {
         }
       };
 
-      if (n_samples >= 256) {
-        infer_detail::parallel_for_index(M, 0, sample_member);
+      if (par_members) {
+        infer_detail::parallel_for_index(M, eff_threads, sample_member);
       } else {
         for (int idx = 0; idx < M; ++idx) {
           sample_member(static_cast<int64_t>(idx));

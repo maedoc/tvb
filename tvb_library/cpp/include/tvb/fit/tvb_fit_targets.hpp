@@ -187,6 +187,8 @@ struct TrajectoryTargetSpec {
   std::optional<int64_t> voi;
   /// Optional mode slice index.
   std::optional<int64_t> mode;
+  /// Optional half-open `[b0, b1)` baseline window for per-channel mean subtraction.
+  std::optional<std::pair<int64_t, int64_t>> baseline_window;
 };
 
 /// @brief Differentiable summary-feature fitting target specification against monitor output.

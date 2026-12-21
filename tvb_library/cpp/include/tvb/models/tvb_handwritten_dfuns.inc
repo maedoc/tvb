@@ -132,18 +132,38 @@ TVB_HW_INLINE ZJet2F zjf_sqrt(const ZJet2F &a) noexcept {
       d1 * a.hii + d2 * a.di * a.di};
 }
 TVB_HW_INLINE ZJet2F zjf_erfc(const ZJet2F &u) noexcept {
-  const float val = erfc_fast_f32(u.v);
-  const float u2 = u.v * u.v;
-  const bool big = !(u2 == u2) ? false : (u2 > 80.0f);
+  const bool is_nan = !(u.v == u.v);
+  const float z = std::fabs(u.v);
+  const bool is_big = (z > 10.0f);
+  const float z_c = is_big ? 0.0f : z;
+  const float u2 = z_c * z_c;
+  const float t = 1.0f / (1.0f + 0.5f * z_c);
+  const float poly =
+      -1.26551223f +
+      t * (1.00002368f +
+           t * (0.37409196f +
+                t * (0.09678418f +
+                     t * (-0.18628806f +
+                          t * (0.27886807f +
+                               t * (-1.13520398f +
+                                    t * (1.48851587f +
+                                         t * (-0.82215223f +
+                                              t * 0.17087277f))))))));
+  const float r = t * fast_exp_neg_u2_f32(u2 - poly);
+  const float body = (u.v < 0.0f) ? (2.0f - r) : r;
+  const float sat = (u.v < 0.0f) ? 2.0f : 0.0f;
+  const float val = is_nan ? u.v : (is_big ? sat : body);
+  // Guard against 0 * ±inf = NaN when |u.v| is in the saturated tail.
+  const bool big = is_big || (!is_nan && (u2 > 80.0f));
   const float d1 = big ? 0.0f : (-1.1283791670955126f * fast_exp_neg_u2_f32(u2));
   const float d2 = big ? 0.0f : (-2.0f * u.v * d1);
   return ZJet2F{
       val,
-      d1 * u.de,
-      d1 * u.di,
-      d1 * u.hee + d2 * u.de * u.de,
-      d1 * u.hei + d2 * u.de * u.di,
-      d1 * u.hii + d2 * u.di * u.di};
+      big ? 0.0f : (d1 * u.de),
+      big ? 0.0f : (d1 * u.di),
+      big ? 0.0f : (d1 * u.hee + d2 * u.de * u.de),
+      big ? 0.0f : (d1 * u.hei + d2 * u.de * u.di),
+      big ? 0.0f : (d1 * u.hii + d2 * u.di * u.di)};
 }
 
 /// @brief Evaluate Zerlaut second-order transfer-function jet using register-resident polynomial coefficients.
@@ -165,17 +185,18 @@ TVB_HW_INLINE Z2TfOutF z2_TF_jet_f32(
   const ZJet2F muGe = zjf_scale(fe, Qe * te);
   const ZJet2F muGi = zjf_scale(fi, Qi * ti);
   const ZJet2F muG = zjf_add(zjf_const(gL), zjf_add(muGe, muGi));
-  const ZJet2F Tm = zjf_div(zjf_const(Cm), muG);
+  const ZJet2F inv_muG = zjf_div(zjf_const(1.0f), muG);
+  const ZJet2F Tm = zjf_scale(inv_muG, Cm);
   const ZJet2F numV = zjf_sub(
       zjf_add(zjf_scale(muGe, Ee),
               zjf_add(zjf_scale(muGi, Ei), zjf_const(gL * E_L))),
       zjf_const(wad));
-  const ZJet2F muV = zjf_div(numV, muG);
+  const ZJet2F muV = zjf_mul(numV, inv_muG);
 
   const ZJet2F Ue =
-      zjf_mul(zjf_div(zjf_const(Qe), muG), zjf_sub(zjf_const(Ee), muV));
+      zjf_mul(zjf_scale(inv_muG, Qe), zjf_sub(zjf_const(Ee), muV));
   const ZJet2F Ui =
-      zjf_mul(zjf_div(zjf_const(Qi), muG), zjf_sub(zjf_const(Ei), muV));
+      zjf_mul(zjf_scale(inv_muG, Qi), zjf_sub(zjf_const(Ei), muV));
   const ZJet2F uete = zjf_scale(Ue, te);
   const ZJet2F uiti = zjf_scale(Ui, ti);
   const ZJet2F fe_ue2 = zjf_mul(fe, zjf_mul(uete, uete));
@@ -853,11 +874,97 @@ static inline double crbl_TF_3d(double Fe, double Fi, double Fe_ext,
   return crbl_firing_rate(mu_V, sigma_V, T_V, V_thre, Gl, Cm, alpha);
 }
 
+TVB_HW_INLINE float crbl_TF_2d_f32(
+    float Fe, float Fi, float Fe_ext, float Fi_ext, float Q_e, float tau_e,
+    float Ee, float Q_i, float tau_i, float Ei, float Gl, float Cm, float El,
+    float Ke, float Ki, float alpha, float P0, float P1, float P2, float P3,
+    float P4) noexcept {
+  constexpr float kE = 2.718281828459045f;
+  constexpr float kE2 = kE * kE;
+  float fe = (Fe + 1.0e-6f) + Fe_ext;
+  float fi = (Fi + 1.0e-6f) + Fi_ext;
+  const float mu_Ge = Q_e * tau_e * fe * Ke;
+  const float mu_Gi = Q_i * tau_i * fi * Ki;
+  const float mu_G = Gl + mu_Ge + mu_Gi;
+  const float inv_mu_G = 1.0f / mu_G;
+  const float mu_V = (kE * (mu_Ge * Ee + mu_Gi * Ei + Gl * El)) * inv_mu_G;
+  const float muGn = mu_G / Gl;
+  const float Tm = Cm * inv_mu_G;
+  const float Ue = Q_e * inv_mu_G * (Ee - mu_V);
+  const float Ui = Q_i * inv_mu_G * (Ei - mu_V);
+  const float a_e = (kE * Ue * tau_e) / (2.0f * (tau_e + Tm));
+  const float a_i = (kE * Ui * tau_i) / (2.0f * (tau_i + Tm));
+  const float sVe = (2.0f * Tm + tau_e) * (a_e * a_e) * Ke * fe;
+  const float sVi = (2.0f * Tm + tau_i) * (a_i * a_i) * Ki * fi;
+  const float sigma_V = fast_sqrt_pos_f32(sVe + sVi);
+  fe += 1.0e-9f;
+  fi += 1.0e-9f;
+  const float Tv_num = (Ke * fe * Ue * Ue * tau_e * tau_e +
+                        Ki * fi * Ui * Ui * tau_i * tau_i) *
+                       kE2;
+  const float sd = sigma_V + 1.0e-20f;
+  const float Tv = 0.5f * Tv_num / (sd * sd);
+  const float T_V = Tv * Gl / Cm;
+  const float V = (mu_V + 60.0f) * 0.1f;
+  const float S = (sigma_V - 4.0f) * (1.0f / 6.0f);
+  const float T = T_V - 0.5f;
+  const float Vth = (P0 + P1 * V + P2 * S + P3 * T + P4 * fast_log_f32(muGn)) * 1000.0f;
+  return (0.5f / T_V) * (Gl / Cm) *
+         erfc_fast_f32((Vth - mu_V) / (1.4142135623730951f * sigma_V)) * alpha;
+}
+
+TVB_HW_INLINE float crbl_TF_3d_f32(
+    float Fe, float Fi, float Fe_ext, float Qe_gr, float Te_gr, float Ee,
+    float Qi, float Ti, float Ei, float Gl, float Cm, float El, float Ke_grc,
+    float Ki, float Ke_ext, float Qe_ext, float Te_ext, float alpha, float P0,
+    float P1, float P2, float P3, float P4) noexcept {
+  constexpr float kE = 2.718281828459045f;
+  constexpr float kE2 = kE * kE;
+  float fe_g = Fe + 1.0e-6f;
+  float fe_m = Fe_ext;
+  float fi = Fi + 1.0e-6f;
+  const float muGe_g = Qe_gr * Ke_grc * Te_gr * fe_g;
+  const float muGe_m = Qe_ext * Ke_ext * Te_ext * fe_m;
+  const float muGi = Qi * Ki * Ti * fi;
+  const float mu_G = Gl + muGe_g + muGe_m + muGi;
+  const float inv_mu_G = 1.0f / mu_G;
+  const float mu_V =
+      (kE * (muGe_g * Ee + muGe_m * Ee + muGi * Ei + Gl * El)) * inv_mu_G;
+  const float muGn = mu_G / Gl;
+  const float Tm = Cm * inv_mu_G;
+  const float Ue_g = Qe_gr * inv_mu_G * (Ee - mu_V);
+  const float Ue_m = Qe_ext * inv_mu_G * (Ee - mu_V);
+  const float Ui = Qi * inv_mu_G * (Ei - mu_V);
+  const float a_eg = (kE * Ue_g * Te_gr) / (2.0f * (Te_gr + Tm));
+  const float a_em = (kE * Ue_m * Te_ext) / (2.0f * (Te_ext + Tm));
+  const float a_i = (kE * Ui * Ti) / (2.0f * (Ti + Tm));
+  const float sVe_g = (2.0f * Tm + Te_gr) * (a_eg * a_eg) * Ke_grc * fe_g;
+  const float sVe_m = (2.0f * Tm + Te_ext) * (a_em * a_em) * Ke_ext * fe_m;
+  const float sVi = (2.0f * Tm + Ti) * (a_i * a_i) * Ki * fi;
+  const float sigma_V = fast_sqrt_pos_f32(sVe_g + sVe_m + sVi);
+  fe_m += 1.0e-15f;
+  fe_g += 1.0e-15f;
+  fi += 1.0e-15f;
+  const float Tv_num = (Ke_grc * fe_g * Ue_g * Ue_g * Te_gr * Te_gr +
+                        Ke_ext * fe_m * Ue_m * Ue_m * Te_ext * Te_ext +
+                        Ki * fi * Ui * Ui * Ti * Ti) *
+                       kE2;
+  const float sd = sigma_V + 1.0e-20f;
+  const float Tv = 0.5f * Tv_num / (sd * sd);
+  const float T_V = Tv * Gl / Cm;
+  const float V = (mu_V + 60.0f) * 0.1f;
+  const float S = (sigma_V - 4.0f) * (1.0f / 6.0f);
+  const float T = T_V - 0.5f;
+  const float Vth = (P0 + P1 * V + P2 * S + P3 * T + P4 * fast_log_f32(muGn)) * 1000.0f;
+  return (0.5f / T_V) * (Gl / Cm) *
+         erfc_fast_f32((Vth - mu_V) / (1.4142135623730951f * sigma_V)) * alpha;
+}
+
 template <int W>
 TVB_HW_NOINLINE static void dfun_crbl(float *dx, const float *x, int node,
                                       int mode, int n_node, int n_modes,
                                       const float *c, const float *p,
-                                      int n_parm) {
+                                      int n_parm, bool force_ds64 = false) {
   const float *GrC0 = x + TVB_HW_XOFF(0);
   const float *GoC0 = x + TVB_HW_XOFF(1);
   const float *MLI0 = x + TVB_HW_XOFF(2);
@@ -871,6 +978,89 @@ TVB_HW_NOINLINE static void dfun_crbl(float *dx, const float *x, int node,
   const float *c_mossy = c + TVB_HW_COFF(0);
   const float *c_par = c + TVB_HW_COFF(1);
   const float *pk = p + (size_t)node * (size_t)n_parm * (size_t)W;
+  if (!force_ds64 && !tvb_hw_strict_ieee()) {
+#pragma omp simd
+    for (int i = 0; i < W; i++) {
+      const float GrC = GrC0[i], GoC = GoC0[i], MLI = MLI0[i], PC = PC0[i],
+                  noise = nz0[i];
+      const float mossy = c_mossy[i], parallel = c_par[i];
+      const bool legacy_ee = pk[82 * W + i] != 0.0f;
+      const bool add_nz = pk[83 * W + i] != 0.0f;
+      const float gL_grc = pk[0 * W + i], gL_goc = pk[1 * W + i],
+                  gL_mli = pk[2 * W + i], gL_pc = pk[3 * W + i];
+      const float EL_grc = pk[4 * W + i], EL_goc = pk[5 * W + i],
+                  EL_mli = pk[6 * W + i], EL_pc = pk[7 * W + i];
+      const float Cm_grc = pk[8 * W + i], Cm_goc = pk[9 * W + i],
+                  Cm_mli = pk[10 * W + i], Cm_pc = pk[11 * W + i];
+      const float E_e = pk[12 * W + i], E_i = pk[13 * W + i];
+      const float Q_mf_grc = pk[14 * W + i], Q_mf_goc = pk[15 * W + i];
+      const float Q_grc_goc = pk[16 * W + i], Q_grc_mli = pk[17 * W + i],
+                  Q_grc_pc = pk[18 * W + i];
+      const float Q_goc_grc = pk[19 * W + i], Q_goc_goc = pk[20 * W + i];
+      const float Q_mli_mli = pk[21 * W + i], Q_mli_pc = pk[22 * W + i];
+      const float tau_mf_grc = pk[23 * W + i], tau_mf_goc = pk[24 * W + i];
+      const float tau_grc_goc = pk[25 * W + i], tau_grc_mli = pk[26 * W + i],
+                  tau_grc_pc = pk[27 * W + i];
+      const float tau_goc_grc = pk[28 * W + i], tau_goc_goc = pk[29 * W + i];
+      const float tau_mli_mli = pk[30 * W + i], tau_mli_pc = pk[31 * W + i];
+      const float K_mossy_grc = pk[32 * W + i], K_mossy_goc = pk[33 * W + i];
+      const float K_grc_goc = pk[34 * W + i], K_grc_mli = pk[35 * W + i],
+                  K_grc_pc = pk[36 * W + i];
+      const float K_goc_goc = pk[37 * W + i], K_mli_mli = pk[38 * W + i],
+                  K_mli_pc = pk[39 * W + i];
+      const float alpha_grc = pk[45 * W + i], alpha_goc = pk[46 * W + i],
+                  alpha_mli = pk[47 * W + i], alpha_pc = pk[48 * W + i];
+      const float inv_T = 1.0f / pk[49 * W + i];
+      const float tau_OU = pk[50 * W + i], weight_noise = pk[51 * W + i];
+      const float eie = pk[52 * W + i], eiin = pk[53 * W + i],
+                  ein_ex = pk[54 * W + i];
+      const float fm = pk[55 * W + i], fp = pk[56 * W + i];
+      const float mf_to_grc = pk[57 * W + i], mf_to_goc = pk[58 * W + i];
+      const float pf_to_goc = pk[59 * W + i], pf_to_mli = pk[60 * W + i],
+                  pf_to_pc = pk[61 * W + i];
+      const float wn = weight_noise * noise;
+      float Fe_tod1 = mossy * fm * mf_to_grc + wn;
+      float Fe_tod2 = mossy * fm * mf_to_goc + parallel * fp * pf_to_goc + wn;
+      const float nz_mli_pc = add_nz ? wn : 0.0f;
+      float Fe_tod3 = parallel * fp * pf_to_mli + nz_mli_pc;
+      float Fe_tod4 = parallel * fp * pf_to_pc + nz_mli_pc;
+      Fe_tod1 = (Fe_tod1 * K_mossy_grc < 0.0f) ? 0.0f : Fe_tod1;
+      Fe_tod2 = (Fe_tod2 * K_mossy_goc < 0.0f) ? 0.0f : Fe_tod2;
+      Fe_tod3 = (Fe_tod3 * K_grc_mli < 0.0f) ? 0.0f : Fe_tod3;
+      Fe_tod4 = (Fe_tod4 * K_grc_pc < 0.0f) ? 0.0f : Fe_tod4;
+      const float goc_Ee = legacy_ee ? E_i : E_e;
+
+      dGrC[i] = (crbl_TF_2d_f32(
+                     Fe_tod1 + eie, GoC, 0.0f, eiin, Q_mf_grc, tau_mf_grc, E_e,
+                     Q_goc_grc, tau_goc_grc, E_i, gL_grc, Cm_grc, EL_grc,
+                     K_mossy_grc, K_mossy_goc, alpha_grc, pk[62 * W + i],
+                     pk[63 * W + i], pk[64 * W + i], pk[65 * W + i],
+                     pk[66 * W + i]) -
+                 GrC) * inv_T;
+      dGoC[i] = (crbl_TF_3d_f32(
+                     GrC, GoC, Fe_tod2 + ein_ex, Q_grc_goc, tau_grc_goc, goc_Ee,
+                     Q_goc_goc, tau_goc_goc, E_i, gL_goc, Cm_goc, EL_goc,
+                     K_grc_goc, K_goc_goc, K_mossy_goc, Q_mf_goc, tau_mf_goc,
+                     alpha_goc, pk[67 * W + i], pk[68 * W + i], pk[69 * W + i],
+                     pk[70 * W + i], pk[71 * W + i]) -
+                 GoC) * inv_T;
+      dMLI[i] = (crbl_TF_2d_f32(
+                     GrC, MLI, Fe_tod3, 0.0f, Q_grc_mli, tau_grc_mli, E_e,
+                     Q_mli_mli, tau_mli_mli, E_i, gL_mli, Cm_mli, EL_mli,
+                     K_grc_mli, K_mli_mli, alpha_mli, pk[72 * W + i],
+                     pk[73 * W + i], pk[74 * W + i], pk[75 * W + i],
+                     pk[76 * W + i]) -
+                 MLI) * inv_T;
+      dPC[i] = (crbl_TF_2d_f32(
+                    GrC, MLI, Fe_tod4, 0.0f, Q_grc_pc, tau_grc_pc, E_e,
+                    Q_mli_pc, tau_mli_pc, E_i, gL_pc, Cm_pc, EL_pc, K_grc_pc,
+                    K_mli_pc, alpha_pc, pk[77 * W + i], pk[78 * W + i],
+                    pk[79 * W + i], pk[80 * W + i], pk[81 * W + i]) -
+                PC) * inv_T;
+      dnz[i] = -noise / tau_OU;
+    }
+    return;
+  }
   for (int i = 0; i < W; i++) {
     double GrC = GrC0[i], GoC = GoC0[i], MLI = MLI0[i], PC = PC0[i],
            noise = nz0[i];
@@ -1068,6 +1258,9 @@ static inline void heun_fused_model_loop(
     } else if constexpr (kModelId == 2) {
       tvb::gen::dfun_KIonEx_w<W>(dx_loc, x_loc, 0, 0, 1, 1, c_loc, p_node,
                                  n_parm, nullptr, nullptr);
+    } else if constexpr (kModelId == 11) {
+      dfun_zerlaut2<W>(dx_loc, x_loc, 0, 0, 1, 1, c_loc, p_node, n_parm,
+                       nullptr);
     } else {
       tvb::gen::dfun_MontbrioPazoRoxin_w<W>(dx_loc, x_loc, 0, 0, 1, 1, c_loc,
                                             p_node, n_parm, nullptr, nullptr);
@@ -1216,6 +1409,13 @@ static inline int heun_fused_mpr_kionex(
   }
   if (substep_policy == 2 && n_svar == 5) {
     heun_fused_model_loop<W, 2, 5>(
+        n_node, n_parm, n_cvar, dt, n_sub, H_cap, ring_slot0, n_hc, hist_cvars,
+        store_mid_xi, sv_lo, sv_hi, n_clamp, clamp_idx, clamp_val, x, xi_mid,
+        c0, c1, p, nz0, nz1, ring, lane_nonfinite);
+    return 1;
+  }
+  if (model_id == 11 && n_svar == 8 && n_cvar == 1) {
+    heun_fused_model_loop<W, 11, 8>(
         n_node, n_parm, n_cvar, dt, n_sub, H_cap, ring_slot0, n_hc, hist_cvars,
         store_mid_xi, sv_lo, sv_hi, n_clamp, clamp_idx, clamp_val, x, xi_mid,
         c0, c1, p, nz0, nz1, ring, lane_nonfinite);

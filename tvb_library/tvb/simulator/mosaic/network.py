@@ -42,6 +42,7 @@ framework.
 from __future__ import annotations
 
 import collections
+from collections.abc import Mapping
 import numpy as np
 import scipy.sparse as sp
 import tvb.basic.neotraits.api as t
@@ -363,9 +364,34 @@ class NetworkSet(t.HasTraits):
             })
         return rows
 
+    @staticmethod
+    def _format_single_slot(si: int, slots: list, csum: dict) -> str:
+        if not (0 <= si < len(slots)):
+            return str(si)
+        _, _, sname, tname = slots[si]
+        label = tname or sname or str(si)
+        eqs = csum.get(f"c_{si}") or (csum.get(tname) if tname else None)
+        if not eqs:
+            return str(label)
+        if isinstance(eqs, Mapping):
+            enters = eqs.get("enters", ())
+            eq_str = enters if isinstance(enters, str) else ",".join(str(x) for x in enters)
+            return f"{label}->{eq_str}" if eq_str else str(label)
+        return f"{label}->{eqs}"
+
+    @classmethod
+    def _format_target_slots(cls, sn, target_cvar) -> str:
+        if target_cvar is None or sn is None or getattr(sn, "model", None) is None:
+            return str(target_cvar)
+        slots = sn.available_coupling_slots()
+        csum = getattr(sn.model, "coupling_summary", None) or {}
+        parts = [cls._format_single_slot(int(idx), slots, csum) for idx in np.atleast_1d(target_cvar).ravel()]
+        return "[" + ", ".join(parts) + "]"
+
     def summary(self) -> str:
         """Return a concise human-readable summary of subnetworks and projections."""
         lines = [f"NetworkSet({len(self.subnets)} subnetwork(s))"]
+        sn_by_name = {sn.name: sn for sn in self.subnets}
         for sn in self.subnets:
             mname = type(sn.model).__name__ if sn.model is not None else "None"
             sname = type(sn.scheme).__name__ if sn.scheme is not None else "None"
@@ -377,8 +403,9 @@ class NetworkSet(t.HasTraits):
             for g in gains:
                 a_str = f", a={g['cfun_a']:.4g}" if g["cfun_a"] is not None else ""
                 lo, hi = g["row_sum_range"]
+                tgt_str = self._format_target_slots(sn_by_name.get(g["target"]), g["target_cvar"])
                 lines.append(
-                    f"    {g['name']}: {g['source']}{g['source_cvar']} -> {g['target']}{g['target_cvar']} "
+                    f"    {g['name']}: {g['source']}{g['source_cvar']} -> {g['target']}{tgt_str} "
                     f"| scale={g['scale']:.4g}, {g['cfun']}({a_str.lstrip(', ')}) "
                     f"| nnz={g['nnz']}, row_sum=[{lo:.4g}, {hi:.4g}]"
                 )

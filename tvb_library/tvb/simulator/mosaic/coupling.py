@@ -1027,15 +1027,22 @@ class SigmoidalJansenRit(Coupling):
         label="use_classic",
     )
 
+    legacy_scaling = t.Attr(
+        field_type=bool,
+        default=False,
+        doc="Explicitly opt into the legacy single-cvar scaling fallback without emitting a RuntimeWarning.",
+        label="legacy_scaling",
+    )
+
     def __init__(
-        self, a=None, e0=None, r=None, v0=None, cmin=None, cmax=None, midpoint=None, **kwargs
+        self, a=None, e0=None, r=None, v0=None, cmin=None, cmax=None, midpoint=None, legacy_scaling=False, **kwargs
     ):
         """Initialize SigmoidalJansenRit coupling with scalar or array parameters."""
         converted = _coerce_array_params([
             ('a', a), ('e0', e0), ('r', r), ('v0', v0),
             ('cmin', cmin), ('cmax', cmax), ('midpoint', midpoint),
         ])
-        super().__init__(**converted, **kwargs)
+        super().__init__(**converted, legacy_scaling=bool(legacy_scaling), **kwargs)
 
     @property
     def n_cvar_in(self):
@@ -1057,12 +1064,12 @@ class SigmoidalJansenRit(Coupling):
         if not self.use_classic:
             return False
         shape_matches = getattr(x_j, 'ndim', 0) >= 1 and x_j.shape[0] == 2
-        if not shape_matches:
+        if not shape_matches and not bool(getattr(self, "legacy_scaling", False)):
             warnings.warn(
                 f"{type(self).__name__}: use_classic=1 but input has "
                 f"shape {getattr(x_j, 'shape', '?')} (leading dim != 2). "
-                f"Falling back to legacy single-cvar formula. "
-                f"Results will NOT match classic TVB.",
+                f"Falling back to the legacy single-cvar formula (squares 'a' and uses 2*e0=5.0 "
+                f"instead of cmax=0.005). Pass source_cvar=['y1', 'y2'] or legacy_scaling=True to silence.",
                 RuntimeWarning, stacklevel=2,
             )
         return shape_matches

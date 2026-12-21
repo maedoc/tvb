@@ -23,15 +23,14 @@ Licensing note:
 
 from __future__ import annotations
 
-import gzip
 import pathlib
-import struct
 import warnings
 from typing import Dict, List, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.signal import butter, detrend, filtfilt
+from tvb.io import read_nifti1
 
 from . import data_utils, neuro_io
 
@@ -43,39 +42,25 @@ STATES = ("restawake", "restlight", "restdeep")
 STATE_LABELS = {"restawake": "Awake", "restlight": "Light", "restdeep": "Deep"}
 COREMATRIX_URL = "https://raw.githubusercontent.com/macshine/corematrix/main/calb_minus_pvalb.nii"
 
-_NIFTI_DTYPES = {
-    2: np.uint8,
-    4: np.int16,
-    8: np.int32,
-    16: np.float32,
-    64: np.float64,
-    512: np.uint16,
-}
-
-
 def read_nifti1_affine(path: pathlib.Path) -> np.ndarray:
-    """Read the 3×4 ``sform`` affine (falling back to header ``qform_code`` check)."""
-    raw = gzip.open(path, "rb").read(352) if path.suffix == ".gz" else path.read_bytes()[:352]
-    srow = [struct.unpack("<4f", raw[off : off + 16]) for off in (280, 296, 312)]
-    return np.asarray(srow, dtype=np.float64)
+    """Read the 3×4 affine matrix via ``tvb.io.read_nifti1`` (``sform`` with ``qform`` fallback)."""
+    _, affine, _ = read_nifti1(path)
+    return affine[:3, :]
 
 
 def read_nifti1_volume(path: pathlib.Path) -> Tuple[np.ndarray, Tuple[float, ...]]:
-    """Read a 3D/4D ``.nii`` or ``.nii.gz`` NIfTI-1 file using stdlib ``gzip``/``struct``."""
-    raw = gzip.open(path, "rb").read() if path.suffix == ".gz" else path.read_bytes()
-    dims = struct.unpack("<8h", raw[40:56])
-    dt_code = struct.unpack("<h", raw[70:72])[0]
-    pixdim = struct.unpack("<8f", raw[76:108])
-    vox_off = int(struct.unpack("<f", raw[108:112])[0])
-    slope, inter = struct.unpack("<ff", raw[112:120])
+    """Read a 3D/4D NIfTI-1 file via ``tvb.io.read_nifti1``, transposed to ``(z, y, x)`` / ``(t, z, y, x)``."""
+    data, _, hdr = read_nifti1(path)
+    dims = hdr["dims"]
     ndim = int(dims[0])
-    spatial = (int(dims[3]), int(dims[2]), int(dims[1]))
-    shape = (int(dims[4]),) + spatial if ndim >= 4 and dims[4] > 1 else spatial
-    n_elem = int(np.prod(shape))
-    arr = np.frombuffer(raw[vox_off:], dtype=_NIFTI_DTYPES[dt_code], count=n_elem)
-    arr = arr.reshape(shape).astype(np.float32)
-    if slope != 0.0 and np.isfinite(slope):
-        arr = arr * np.float32(slope) + np.float32(inter)
+    pixdim = hdr["pixdim"]
+    # Explicit transpose from canonical (x, y, z[, t]) to legacy (z, y, x) / (t, z, y, x) order
+    if data.ndim == 4:
+        arr = np.transpose(data, (3, 2, 1, 0)).astype(np.float32)
+    elif data.ndim == 3:
+        arr = np.transpose(data, (2, 1, 0)).astype(np.float32)
+    else:
+        arr = np.asarray(data, dtype=np.float32)
     return arr, tuple(float(p) for p in pixdim[1 : ndim + 1])
 
 

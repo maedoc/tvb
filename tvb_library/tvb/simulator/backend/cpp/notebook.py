@@ -52,6 +52,7 @@ Example
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import os
 import platform
@@ -75,6 +76,8 @@ from .backend import CppBackend
 
 __all__ = [
     "sweep",
+    "paired_sweep",
+    "PairedSweepResult",
     "available_sweep_params",
     "list_sweep_params",
     "default_width",
@@ -84,6 +87,7 @@ __all__ = [
 
 _VALID_WIDTHS = (1, 4, 8, 16)
 _GPU_WARNED_ONCE = False
+_DET_SEED_WARNED_ONCE = False
 
 _KNOWN_CONTROL_KWARGS = frozenset({
     "progress", "width", "workers", "n_workers", "monitor", "monitors",
@@ -92,7 +96,7 @@ _KNOWN_CONTROL_KWARGS = frozenset({
     "features", "grid", "bw", "rng_mode", "seed", "seeds", "n_seeds",
     "noise_seeds", "shared_noise", "retain_traces", "n_steps",
     "simulation_length", "feature_params", "device", "params",
-    "derived", "check_bounds", "stop_conditions",
+    "derived", "check_bounds", "stop_conditions", "labels",
 })
 
 _SWEEP_TYPO_MAP = {
@@ -544,45 +548,149 @@ def _project_sweep_traces(res: SweepResult, proj_mons: list, dt_ms: float) -> No
             res.seeg = proj
 
 
-def _trim_sweep_burn_in(res: SweepResult, *, burn_in_steps: int, burn_in_ms: Optional[float], dt_ms: float) -> None:
-    eff_ms = float(burn_in_ms) if burn_in_ms is not None else float(burn_in_steps) * float(dt_ms)
-    if eff_ms <= 0.0 or res.times is None or res.times.size == 0:
+def _trim_stream_by_times(times, data, t_cut: float):
+    """Trim a time-series array ``(S, T, ...)`` against its own 1-D ``times`` vector."""
+    if times is None or data is None:
+        return times, data
+    t_arr = np.asarray(times, dtype=np.float64)
+    d_arr = np.asarray(data)
+    if t_arr.ndim != 1 or t_arr.size == 0 or d_arr.ndim < 2 or d_arr.shape[1] != t_arr.size:
+        return times, data
+    keep = t_arr >= t_cut
+    if np.all(keep):
+        return times, data
+    if not np.any(keep):
+        warnings.warn(
+            f"burn_in cutoff ({t_cut:.4g} ms) trimmed all {t_arr.size} samples "
+            f"(stream ends at {t_arr[-1]:.4g} ms); returning empty trace.",
+            UserWarning,
+            stacklevel=3,
+        )
+    return t_arr[keep], d_arr[:, keep, ...]
+
+
+def _trim_dict_by_mask(d, keep: np.ndarray) -> None:
+    if not isinstance(d, dict):
         return
-    keep = np.asarray(res.times, dtype=np.float64) >= (float(res.times[0]) + eff_ms - 1e-9)
-    if not np.any(keep) or np.all(keep):
+    for k, v in list(d.items()):
+        if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
+            d[k] = v[:, keep, ...]
+
+
+def _trim_raw_streams(res: SweepResult, t_cut: float) -> None:
+    raw_map = getattr(res, "raw", None)
+    rt_map = getattr(res, "raw_times_by_subnet", None)
+    if not isinstance(raw_map, dict) or not isinstance(rt_map, dict):
         return
-    res.times = res.times[keep]
+    for k, v in list(raw_map.items()):
+        if k in rt_map and isinstance(v, np.ndarray):
+            t_new, v_new = _trim_stream_by_times(rt_map[k], v, t_cut)
+            rt_map[k] = t_new
+            raw_map[k] = v_new
+    if not rt_map:
+        return
+    vals = list(rt_map.values())
+    all_same = all(
+        o.shape == vals[0].shape and (vals[0].size == 0 or np.allclose(o, vals[0], rtol=1e-5, atol=1e-5))
+        for o in vals[1:]
+    )
+    res.raw_times = vals[0] if all_same else None
+
+
+def _trim_bw_streams(res: SweepResult, t_cut: float) -> None:
+    bw_g = getattr(res, "bw_global", None)
+    if isinstance(bw_g, tuple) and len(bw_g) == 2:
+        res.bw_global = _trim_stream_by_times(bw_g[0], bw_g[1], t_cut)
+    bw_l = getattr(res, "bw_local", None)
+    if not isinstance(bw_l, dict):
+        return
+    for k, pair in list(bw_l.items()):
+        if isinstance(pair, tuple) and len(pair) == 2:
+            bw_l[k] = _trim_stream_by_times(pair[0], pair[1], t_cut)
+
+
+def _trim_raw_and_bw_streams(res: SweepResult, t_cut: float) -> None:
+    _trim_raw_streams(res, t_cut)
+    _trim_bw_streams(res, t_cut)
+
+
+def _trim_bold_stream(res: SweepResult, t_cut: float, fallback_keep: Optional[np.ndarray]) -> None:
+    bold_map = getattr(res, "bold", None)
+    if not isinstance(bold_map, dict) or not bold_map:
+        return
+    bt = getattr(res, "bold_times", None)
+    if bt is None or np.asarray(bt).size == 0:
+        if fallback_keep is not None:
+            _trim_dict_by_mask(bold_map, fallback_keep)
+        return
+    bt_arr = np.asarray(bt, dtype=np.float64)
+    keep_b = bt_arr >= t_cut
+    if np.all(keep_b):
+        return
+    if not np.any(keep_b):
+        warnings.warn(
+            f"burn_in cutoff ({t_cut:.4g} ms) trimmed all {bt_arr.size} BOLD samples "
+            f"(stream ends at {bt_arr[-1]:.4g} ms); returning empty BOLD trace.",
+            UserWarning,
+            stacklevel=3,
+        )
+    res.bold_times = bt_arr[keep_b]
+    _trim_dict_by_mask(bold_map, keep_b)
+
+
+def _trim_monitor_outputs_list(res: SweepResult, t_cut: float) -> None:
+    mon_outs = getattr(res, "monitor_outputs", None)
+    if not mon_outs:
+        return
+    trimmed_mons = []
+    for entry in mon_outs:
+        if isinstance(entry, (tuple, list)) and len(entry) == 2:
+            t_new, d_new = _trim_stream_by_times(entry[0], entry[1], t_cut)
+            trimmed_mons.append((t_new, d_new))
+        else:
+            trimmed_mons.append(entry)
+    res.monitor_outputs = trimmed_mons
+
+
+def _trim_primary_streams(res: SweepResult, t_cut: float) -> Optional[np.ndarray]:
+    if res.times is None or res.times.size == 0:
+        return None
+    t_arr = np.asarray(res.times, dtype=np.float64)
+    keep = t_arr >= t_cut
+    if np.all(keep):
+        return None
+    if not np.any(keep):
+        warnings.warn(
+            f"burn_in cutoff ({t_cut:.4g} ms) trimmed all {t_arr.size} samples "
+            f"(stream ends at {t_arr[-1]:.4g} ms); returning empty traces.",
+            UserWarning,
+            stacklevel=3,
+        )
+    res.times = t_arr[keep]
     if res.merged_tavg is not None and res.merged_tavg.shape[1] == keep.size:
         res.merged_tavg = res.merged_tavg[:, keep, ...]
-    if isinstance(res.tavg, dict):
-        for k, v in list(res.tavg.items()):
-            if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
-                res.tavg[k] = v[:, keep, ...]
-    if isinstance(getattr(res, "bold", None), dict):
-        for k, v in list(res.bold.items()):
-            if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
-                res.bold[k] = v[:, keep, ...]
-    if getattr(res, "projection_traces", None):
-        for k, v in list(res.projection_traces.items()):
-            if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
-                res.projection_traces[k] = v[:, keep, ...]
-        for attr in ("eeg", "meg", "seeg"):
-            v = getattr(res, attr, None)
-            if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
-                setattr(res, attr, v[:, keep, ...])
-    mon_outs = getattr(res, "monitor_outputs", None)
-    if mon_outs:
-        trimmed_mons = []
-        for entry in mon_outs:
-            if isinstance(entry, (tuple, list)) and len(entry) == 2:
-                tm, dm = entry
-                t_arr = np.asarray(tm)
-                d_arr = np.asarray(dm)
-                if t_arr.ndim == 1 and t_arr.shape[0] == keep.size and d_arr.ndim >= 2 and d_arr.shape[1] == keep.size:
-                    trimmed_mons.append((t_arr[keep], d_arr[:, keep, ...]))
-                    continue
-            trimmed_mons.append(entry)
-        res.monitor_outputs = trimmed_mons
+    _trim_dict_by_mask(res.tavg, keep)
+    _trim_dict_by_mask(getattr(res, "ctavg", None), keep)
+    _trim_dict_by_mask(getattr(res, "projection_traces", None), keep)
+    for attr in ("eeg", "meg", "seeg"):
+        v = getattr(res, attr, None)
+        if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
+            setattr(res, attr, v[:, keep, ...])
+    return keep
+
+
+def _trim_sweep_burn_in(res: SweepResult, *, burn_in_steps: int, burn_in_ms: Optional[float], dt_ms: float) -> None:
+    eff_ms = float(burn_in_ms) if burn_in_ms is not None else float(burn_in_steps) * float(dt_ms)
+    if eff_ms <= 0.0:
+        return
+    base_times = res.times if (res.times is not None and res.times.size > 0) else getattr(res, "bold_times", None)
+    if base_times is None or np.asarray(base_times).size == 0:
+        return
+    t_cut = float(np.asarray(base_times, dtype=np.float64)[0]) + eff_ms - 1e-9
+    fallback_keep = _trim_primary_streams(res, t_cut)
+    _trim_bold_stream(res, t_cut, fallback_keep)
+    _trim_raw_and_bw_streams(res, t_cut)
+    _trim_monitor_outputs_list(res, t_cut)
 
 
 def _sweep_classic_simulator(
@@ -744,7 +852,8 @@ def _sweep_classic_simulator(
         )
     else:
         sweep_values = np.zeros((n, 0), dtype=np.float32)
-    mon_outputs = list(getattr(ir_res, "monitor_outputs", ()) or ())
+    take_mon = getattr(ir_res, "take_monitor_outputs", None)
+    mon_outputs = list((take_mon() if callable(take_mon) else getattr(ir_res, "monitor_outputs", ())) or ())
     if mon_outputs and bool(retain_traces):
         t0_arr, d0_arr = mon_outputs[0]
         times = np.asarray(t0_arr, dtype=np.float64)
@@ -755,7 +864,9 @@ def _sweep_classic_simulator(
         times = np.zeros(0, dtype=np.float64)
         tavg = {}
         merged_tavg = None
-    raw_feats = dict(ir_res.features) if getattr(ir_res, "features", None) else None
+    take_feats = getattr(ir_res, "take_features", None)
+    raw_src = take_feats() if callable(take_feats) else getattr(ir_res, "features", None)
+    raw_feats = dict(raw_src) if raw_src else None
     online_features = (
         {"classic": _ir_adapters._normalize_sweep_feature_dict(raw_feats)}
         if raw_feats
@@ -783,11 +894,197 @@ def _sweep_classic_simulator(
         warmup_seconds=float(warmup_seconds),
     )
     res.monitor_outputs = mon_outputs
-    res.n_sweep = int(getattr(ir_res, "n_sweep", sweep_values.shape[0]))
+    n_sw = int(getattr(ir_res, "n_sweep", sweep_values.shape[0]))
+    res.n_sweep = n_sw
+    raw_n_comp = getattr(ir_res, "n_completed", None)
+    res.n_completed = int(raw_n_comp) if raw_n_comp is not None else n_sw
     if proj_mons and bool(retain_traces):
         _project_sweep_traces(res, proj_mons, dt_cl)
     _trim_sweep_burn_in(res, burn_in_steps=burn_in_steps, burn_in_ms=burn_in_ms, dt_ms=dt_cl)
     return res
+
+
+def _validate_raw_monitor_period(monitor, monitor_period: int, monitor_period_ms: Optional[float]) -> None:
+    if monitor is None or str(monitor).lower() != "raw":
+        return
+    if int(monitor_period) != 1 or monitor_period_ms is not None:
+        detail = (
+            f"monitor_period_ms={monitor_period_ms}"
+            if monitor_period_ms is not None
+            else f"monitor_period={int(monitor_period)}"
+        )
+        raise ValueError(
+            f"monitor='raw' records every integration step and ignores {detail}. "
+            "Use monitor='subsample' (point sampling) or monitor='tavg' (window average), "
+            "or omit monitor_period / monitor_period_ms."
+        )
+
+
+def _target_subnet_count(network_set) -> int:
+    if _is_classic_simulator(network_set):
+        return 1
+    if _is_mosaic_simulator(network_set):
+        return len(network_set.nets.subnets)
+    return len(getattr(network_set, "subnets", ()))
+
+
+def _infer_batched_ic_count(initial_states, network_set) -> Optional[int]:
+    if initial_states is None:
+        return None
+    n_sn = _target_subnet_count(network_set)
+    if isinstance(initial_states, np.ndarray):
+        if n_sn == 1 and initial_states.ndim == 4:
+            return int(initial_states.shape[0])
+        raise ValueError(
+            f"initial_states must be a length-{n_sn} list of per-subnet arrays "
+            f"(got ndarray with shape {initial_states.shape}). For single-subnet batched ICs, "
+            f"pass initial_states=[np.stack([ic0, ic1])] or a 4-D ndarray (B, V, N, M)."
+        )
+    seq = list(initial_states)
+    if len(seq) != n_sn:
+        hint = " For single-subnet batched ICs, pass initial_states=[np.stack([ic0, ic1])]." if n_sn == 1 else ""
+        raise ValueError(
+            f"initial_states has length {len(seq)}, expected {n_sn} (one entry per subnetwork).{hint}"
+        )
+    ic_counts = [int(np.asarray(x).shape[0]) for x in seq if x is not None and np.asarray(x).ndim == 4]
+    if not ic_counts:
+        return None
+    if len(set(ic_counts)) > 1:
+        raise ValueError(f"Mismatched 4-D initial_states batch sizes across subnetworks: {ic_counts}")
+    return ic_counts[0]
+
+
+def _normalize_ic_list_for_crossing(initial_states, n_sn: int) -> list:
+    if isinstance(initial_states, np.ndarray) and n_sn == 1 and initial_states.ndim == 4:
+        return [initial_states]
+    return list(initial_states)
+
+
+def _tile_batched_ics(ic_seq: list, n_existing: int) -> list:
+    return [
+        (np.tile(np.asarray(arr), (n_existing, 1, 1, 1)) if (arr is not None and np.asarray(arr).ndim == 4) else arr)
+        for arr in ic_seq
+    ]
+
+
+def _resolve_existing_sweep_len(param_map, n_sweep_override, eff_noise_seeds) -> int:
+    if n_sweep_override is not None:
+        return int(n_sweep_override)
+    return len(next(iter(param_map.values()))) if param_map else len(eff_noise_seeds)
+
+
+def _cross_initial_states_with_grid(
+    initial_states, n_ic: Optional[int], network_set, param_map, n_sweep_override, eff_noise_seeds,
+    grid_shape, grid_axes, *, grid: bool,
+):
+    if n_ic is None:
+        return initial_states, param_map, n_sweep_override, eff_noise_seeds, grid_shape, grid_axes
+    ic_seq = _normalize_ic_list_for_crossing(initial_states, _target_subnet_count(network_set))
+    if not param_map and eff_noise_seeds is None:
+        return (
+            ic_seq, param_map, int(n_ic), eff_noise_seeds,
+            (int(n_ic),) if grid else grid_shape,
+            {"ic_idx": np.arange(int(n_ic), dtype=np.int64)} if grid else grid_axes,
+        )
+    n_existing = _resolve_existing_sweep_len(param_map, n_sweep_override, eff_noise_seeds)
+    if not grid:
+        if n_existing != int(n_ic):
+            raise ValueError(
+                f"4-D initial_states batch size ({n_ic}) does not match sweep length ({n_existing}) "
+                "with grid=False. Pass matching lengths or set grid=True to cross them."
+            )
+        return ic_seq, param_map, n_sweep_override, eff_noise_seeds, grid_shape, grid_axes
+    new_map = {k: np.repeat(np.asarray(v), int(n_ic), axis=0) for k, v in param_map.items()}
+    new_seeds = np.repeat(np.asarray(eff_noise_seeds), int(n_ic)).tolist() if eff_noise_seeds is not None else None
+    new_axes = dict(grid_axes or {})
+    new_axes["ic_idx"] = np.arange(int(n_ic), dtype=np.int64)
+    return _tile_batched_ics(ic_seq, n_existing), new_map, n_existing * int(n_ic), new_seeds, tuple(grid_shape or (n_existing,)) + (int(n_ic),), new_axes
+
+
+def _check_burn_in_conflict(existing: float, eff_ms: float, label: str) -> None:
+    if abs(existing - eff_ms) > 1e-6:
+        raise ValueError(
+            f"Conflicting burn_in_ms: sweep burn_in implies {eff_ms} ms, but {label}={existing} ms."
+        )
+
+
+def _propagate_burn_in_to_feature_params(features, feature_params, burn_in_steps: int, burn_in_ms: Optional[float], dt_ms: float):
+    if not features:
+        return feature_params
+    eff_ms = float(burn_in_ms) if burn_in_ms is not None else float(burn_in_steps) * float(dt_ms)
+    if eff_ms <= 0.0:
+        return feature_params
+    if feature_params is None:
+        return {"burn_in_ms": eff_ms}
+    if isinstance(feature_params, Mapping):
+        if feature_params.get("burn_in_ms") is not None:
+            _check_burn_in_conflict(float(feature_params["burn_in_ms"]), eff_ms, "feature_params['burn_in_ms']")
+        return {**feature_params, "burn_in_ms": eff_ms}
+    if hasattr(feature_params, "burn_in_ms"):
+        existing = float(getattr(feature_params, "burn_in_ms") or 0.0)
+        if existing > 0.0:
+            _check_burn_in_conflict(existing, eff_ms, "feature_params.burn_in_ms")
+        import copy as _copy
+        fp_copy = _copy.copy(feature_params)
+        fp_copy.burn_in_ms = eff_ms
+        return fp_copy
+    return feature_params
+
+
+def _validate_and_attach_labels(res: SweepResult, labels: Optional[Sequence[str]]) -> None:
+    if labels is None or not isinstance(res, SweepResult):
+        return
+    lbl_list = [str(x) for x in labels]
+    n_rows = int(res.sweep_values.shape[0]) if res.sweep_values is not None else len(lbl_list)
+    if len(lbl_list) != n_rows:
+        raise ValueError(f"labels length ({len(lbl_list)}) must match sweep size ({n_rows}).")
+    seen = set()
+    dups = []
+    for lbl in lbl_list:
+        if lbl in seen and lbl not in dups:
+            dups.append(lbl)
+        seen.add(lbl)
+    if dups:
+        raise ValueError(f"Sweep labels must be unique; found duplicate label(s): {dups}.")
+    res.labels = lbl_list
+
+
+def _maybe_warn_deterministic_seed(network_set, seed, seeds, n_seeds, shared_noise: bool) -> None:
+    global _DET_SEED_WARNED_ONCE
+    if _DET_SEED_WARNED_ONCE or shared_noise:
+        return
+    if seed is None and seeds is None and n_seeds is None:
+        return
+    if _is_classic_simulator(network_set):
+        from tvb.simulator import integrators as _tvb_int
+        is_det = not isinstance(getattr(network_set, "integrator", None), _tvb_int.IntegratorStochastic)
+    else:
+        nets = network_set.nets if _is_mosaic_simulator(network_set) else network_set
+        subnets = getattr(nets, "subnets", ())
+        is_det = bool(subnets) and all(
+            getattr(getattr(sn, "scheme", None), "noise", None) is None for sn in subnets
+        )
+    if is_det:
+        _DET_SEED_WARNED_ONCE = True
+        warnings.warn(
+            "seed=/seeds=/n_seeds= only controls noise RNG (never initial conditions), "
+            "and this network is deterministic. Trajectories will be identical across seeds "
+            "unless initial_states varies.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+def _split_mosaic_monitors_for_proj(monitors, msim_src, monitor_period: int, dt_ref: float):
+    base_mons, proj_mons = _split_projection_monitors(monitors)
+    if monitors is None and msim_src is not None and getattr(msim_src, "monitors", None):
+        base_mons, proj_mons = _split_projection_monitors(msim_src.monitors)
+    if proj_mons and not base_mons:
+        from tvb.simulator import monitors as tvb_mon
+        has_sn_mons = msim_src is not None and any(getattr(sn, "monitors", None) for sn in msim_src.nets.subnets)
+        if not has_sn_mons:
+            base_mons = [tvb_mon.TemporalAverage(period=max(dt_ref, monitor_period * dt_ref))]
+    return (base_mons if base_mons else None), proj_mons
 
 
 def sweep(
@@ -827,6 +1124,7 @@ def sweep(
     derived: Optional[Union[Callable, Mapping[str, Callable]]] = None,
     check_bounds=None,
     stop_conditions=None,
+    labels: Optional[Sequence[str]] = None,
     **sweeps,
 ) -> SweepResult:
     """Run a multithreaded SIMD parameter sweep on *network_set*.
@@ -851,6 +1149,11 @@ def sweep(
         passed a ``mosaic.Simulator`` with attached monitors).
     monitor_period : int
         Sampling period in steps for temporal-average monitors.
+    burn_in_steps : int, default=0
+        Initial transient to discard in integration steps (not monitor samples).
+        Mutually exclusive with ``burn_in_ms``.
+    burn_in_ms : float, optional
+        Initial transient to discard in milliseconds.
     bold_period : float, optional
         BOLD repetition time in ms when requested.
     chunk_size : int, optional
@@ -914,8 +1217,10 @@ def sweep(
         workers = n_workers
 
     eff_seeds, has_seed_axis = _resolve_seed_axis(seeds, n_seeds, seed, noise_seeds)
+    n_ic = _infer_batched_ic_count(initial_states, network_set)
+    allow_empty = has_seed_axis or (seed is not None) or (noise_seeds is not None) or (n_ic is not None and n_ic > 0)
     param_map, grid_shape, grid_axes = _resolve_sweep_param_grid(
-        merged_sweeps, grid=grid, allow_empty=has_seed_axis
+        merged_sweeps, grid=grid, allow_empty=allow_empty
     )
     eff_noise_seeds = noise_seeds
     eff_n_sweep_override: Optional[int] = None
@@ -923,6 +1228,17 @@ def sweep(
         param_map, eff_n_sweep_override, eff_noise_seeds, grid_shape, grid_axes = (
             _cross_params_with_seeds(param_map, grid_shape, grid_axes, eff_seeds, grid=grid)
         )
+    elif not param_map and eff_noise_seeds is not None:
+        eff_n_sweep_override = len(eff_noise_seeds)
+    elif not param_map and seed is not None and n_ic is None:
+        eff_n_sweep_override = 1
+    initial_states, param_map, eff_n_sweep_override, eff_noise_seeds, grid_shape, grid_axes = (
+        _cross_initial_states_with_grid(
+            initial_states, n_ic, network_set, param_map, eff_n_sweep_override,
+            eff_noise_seeds, grid_shape, grid_axes, grid=grid,
+        )
+    )
+    _maybe_warn_deterministic_seed(network_set, seed, seeds, n_seeds, shared_noise)
     if derived is not None:
         n_rows_for_derived = (
             eff_n_sweep_override
@@ -931,14 +1247,19 @@ def sweep(
         )
         param_map = _apply_derived_params(param_map, n_rows_for_derived, derived)
 
-    if monitor_period_ms is not None:
-        if _is_classic_simulator(network_set):
-            _dt_ref = float(network_set.integrator.dt)
-        elif _is_mosaic_simulator(network_set):
-            _dt_ref = float(min(sn.scheme.dt for sn in network_set.nets.subnets))
-        else:
-            _dt_ref = float(min(sn.scheme.dt for sn in network_set.subnets))
+    if _is_classic_simulator(network_set):
+        _dt_ref = float(network_set.integrator.dt)
+    elif _is_mosaic_simulator(network_set):
+        _dt_ref = float(min(sn.scheme.dt for sn in network_set.nets.subnets))
+    elif getattr(network_set, "subnets", None):
+        _dt_ref = float(min(sn.scheme.dt for sn in network_set.subnets))
+    else:
+        _dt_ref = None
+    if monitor_period_ms is not None and _dt_ref is not None:
         monitor_period = max(1, int(round(float(monitor_period_ms) / _dt_ref)))
+    _validate_raw_monitor_period(monitor, monitor_period, monitor_period_ms)
+    if _dt_ref is not None:
+        feature_params = _propagate_burn_in_to_feature_params(features, feature_params, burn_in_steps, burn_in_ms, _dt_ref)
 
     if _is_classic_simulator(network_set):
         res_cl = _sweep_classic_simulator(
@@ -968,6 +1289,7 @@ def sweep(
             burn_in_ms=burn_in_ms,
             warmup=warmup,
         )
+        _validate_and_attach_labels(res_cl, labels)
         _apply_post_checks(res_cl, check_bounds=check_bounds, stop_conditions=stop_conditions)
         return res_cl
 
@@ -1030,18 +1352,13 @@ def sweep(
     if use_msim_monitors:
         from . import ir_adapters as _ir_adapters
 
-        eff_monitors = None
+        eff_monitors, proj_mons = _split_mosaic_monitors_for_proj(monitors, msim_src, monitor_period, _dt_ref)
         sn_mons = None
         if monitors is not None:
             if monitor is not None or bold_period is not None or bw is not None or chunk_size is not None:
                 raise ValueError(
                     "monitors= cannot be combined with monitor=, bold_period=, bw=, or chunk_size=."
                 )
-            eff_monitors = (
-                list(monitors)
-                if hasattr(monitors, "__iter__") and not isinstance(monitors, (str, bytes))
-                else [monitors]
-            )
             if msim_src is not None and any(getattr(sn, "monitors", None) for sn in msim_src.nets.subnets):
                 sn_mons = {
                     sn.name: [rec.monitor for rec in sn.monitors]
@@ -1113,7 +1430,10 @@ def sweep(
         if isinstance(res_ir, SweepResult):
             res_ir.warmup_seconds = float(warmup_seconds)
             _dt_ms = float(min(sn.scheme.dt for sn in network_set.subnets))
+            if proj_mons and bool(retain_traces):
+                _project_sweep_traces(res_ir, proj_mons, _dt_ms)
             _trim_sweep_burn_in(res_ir, burn_in_steps=burn_in_steps, burn_in_ms=burn_in_ms, dt_ms=_dt_ms)
+            _validate_and_attach_labels(res_ir, labels)
             _apply_post_checks(res_ir, check_bounds=check_bounds, stop_conditions=stop_conditions)
         return res_ir
 
@@ -1204,5 +1524,133 @@ def sweep(
         res_ms.warmup_seconds = float(warmup_seconds)
         _dt_ms = float(min(sn.scheme.dt for sn in network_set.subnets))
         _trim_sweep_burn_in(res_ms, burn_in_steps=burn_in_steps, burn_in_ms=burn_in_ms, dt_ms=_dt_ms)
+        _validate_and_attach_labels(res_ms, labels)
         _apply_post_checks(res_ms, check_bounds=check_bounds, stop_conditions=stop_conditions)
     return res_ms
+
+
+@dataclasses.dataclass
+class PairedSweepResult:
+    """Result container for :func:`paired_sweep` CRN ``stim`` vs ``sham`` runs."""
+
+    stim: Any
+    sham: Any
+    delta: Any
+    times: np.ndarray
+    seeds: np.ndarray
+    sweep_result: SweepResult
+
+
+def _build_paired_param_array(sham_val, stim_val, n_pairs: int) -> np.ndarray:
+    sh = np.asarray(sham_val, dtype=np.float32)
+    st = np.asarray(stim_val, dtype=np.float32)
+    if sh.ndim == 0 and st.ndim == 0:
+        return np.tile(np.array([float(sh), float(st)], dtype=np.float32), n_pairs)
+    if sh.ndim == 1 and st.ndim == 1 and sh.shape == st.shape:
+        pair = np.stack([sh, st], axis=0)
+        return np.tile(pair, (n_pairs, 1))
+    if sh.ndim == 2 and st.ndim == 2 and sh.shape == st.shape and sh.shape[0] == n_pairs:
+        out = np.empty((2 * n_pairs, sh.shape[1]), dtype=np.float32)
+        out[0::2] = sh
+        out[1::2] = st
+        return out
+    raise ValueError(f"Incompatible paired parameter shapes: sham={sh.shape}, stim={st.shape}, n_pairs={n_pairs}.")
+
+
+def _build_paired_params(stim_params, sham_params, n_pairs: int) -> dict:
+    st_map = dict(stim_params or {})
+    sh_map = dict(sham_params or {})
+    keys = list(dict.fromkeys([*st_map.keys(), *sh_map.keys()]))
+    out = {}
+    for k in keys:
+        has_st, has_sh = k in st_map, k in sh_map
+        if has_st and has_sh:
+            out[k] = _build_paired_param_array(sh_map[k], st_map[k], n_pairs)
+        elif has_st and k.endswith(".scale") and (".stim." in k or k.startswith("stim.")):
+            out[k] = _build_paired_param_array(0.0, st_map[k], n_pairs)
+        else:
+            raise ValueError(
+                f"paired_sweep() requires both stim_params and sham_params for {k!r} "
+                "(only stim.*.scale keys default sham to 0.0)."
+            )
+    return out
+
+
+def _pair_single_ic(sh, st, n_pairs: int):
+    if sh is None and st is None:
+        return None
+    sh_a = np.asarray(sh, dtype=np.float32)
+    st_a = np.asarray(st, dtype=np.float32)
+    if sh_a.shape != st_a.shape:
+        raise ValueError(f"Mismatched IC shapes: sham={sh_a.shape}, stim={st_a.shape}.")
+    return np.tile(np.stack([sh_a, st_a], axis=0), (n_pairs, 1, 1, 1))
+
+
+def _build_paired_ics(target, sham_ic, stim_ic, n_pairs: int):
+    if sham_ic is None and stim_ic is None:
+        return None
+    if sham_ic is None or stim_ic is None:
+        raise ValueError("paired_sweep() requires both sham_ic and stim_ic when perturbing initial states.")
+    n_sn = _target_subnet_count(target)
+    sh_list = [sham_ic] if (isinstance(sham_ic, np.ndarray) and n_sn == 1) else list(sham_ic)
+    st_list = [stim_ic] if (isinstance(stim_ic, np.ndarray) and n_sn == 1) else list(stim_ic)
+    if len(sh_list) != n_sn or len(st_list) != n_sn:
+        raise ValueError(f"sham_ic/stim_ic must each have length {n_sn} (one entry per subnetwork).")
+    return [_pair_single_ic(sh, st, n_pairs) for sh, st in zip(sh_list, st_list)]
+
+
+def _split_paired_traces(res: SweepResult, contrast):
+    if res.merged_tavg is not None:
+        base = np.asarray(res.merged_tavg)
+        sham, stim = base[0::2], base[1::2]
+        delta = contrast(stim, sham) if contrast is not None else (stim - sham)
+        return stim, sham, delta
+    if len(res.tavg) == 1:
+        base = np.asarray(next(iter(res.tavg.values())))
+        sham, stim = base[0::2], base[1::2]
+        delta = contrast(stim, sham) if contrast is not None else (stim - sham)
+        return stim, sham, delta
+    sham = {k: np.asarray(v)[0::2] for k, v in res.tavg.items()}
+    stim = {k: np.asarray(v)[1::2] for k, v in res.tavg.items()}
+    delta = {k: (contrast(stim[k], sham[k]) if contrast is not None else (stim[k] - sham[k])) for k in stim}
+    return stim, sham, delta
+
+
+def paired_sweep(
+    target,
+    *,
+    simulation_length: Optional[float] = None,
+    nstep: Optional[int] = None,
+    stim_params: Optional[Mapping[str, Any]] = None,
+    sham_params: Optional[Mapping[str, Any]] = None,
+    stim_ic=None,
+    sham_ic=None,
+    seeds: Optional[Sequence[int]] = None,
+    n_seeds: Optional[int] = None,
+    seed: Optional[int] = 42,
+    contrast: Optional[Callable[[np.ndarray, np.ndarray], np.ndarray]] = None,
+    **sweep_kwargs,
+) -> PairedSweepResult:
+    """Run paired ``[sham, stim]`` counterfactual sweeps with matched CRN noise."""
+    eff_seeds, has_seed_axis = _resolve_seed_axis(seeds, n_seeds, seed, None)
+    if not has_seed_axis:
+        eff_seeds = np.array([int(42 if seed is None else seed)], dtype=np.int64)
+    n_pairs = int(eff_seeds.size)
+    row_seeds = np.repeat(eff_seeds, 2).tolist()
+    paired_params = _build_paired_params(stim_params, sham_params, n_pairs)
+    paired_ics = _build_paired_ics(target, sham_ic, stim_ic, n_pairs)
+    if not paired_params and paired_ics is None:
+        raise ValueError("paired_sweep() requires stim_params=/sham_params= and/or stim_ic=/sham_ic=.")
+    res = sweep(
+        target,
+        nstep=nstep,
+        simulation_length=simulation_length,
+        params=paired_params or None,
+        initial_states=paired_ics,
+        noise_seeds=row_seeds,
+        shared_noise=True,
+        **sweep_kwargs,
+    )
+    stim, sham, delta = _split_paired_traces(res, contrast)
+    times = np.asarray(res.times, dtype=np.float64) if res.times is not None else np.zeros(0, dtype=np.float64)
+    return PairedSweepResult(stim=stim, sham=sham, delta=delta, times=times, seeds=eff_seeds, sweep_result=res)

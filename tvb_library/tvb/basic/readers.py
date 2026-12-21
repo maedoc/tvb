@@ -166,7 +166,8 @@ class ZipReader(object):
                 return True
         return False
 
-    def read_array_from_file(self, file_name, dtype=numpy.float64, skip_rows=0, use_cols=None, matlab_data_name=None):
+    def read_array_from_file(self, file_name, dtype=numpy.float64, skip_rows=0, use_cols=None,
+                             matlab_data_name=None, quiet=False):
 
         matching_file_name = None
         for actual_name in self.zip_archive.namelist():
@@ -175,7 +176,8 @@ class ZipReader(object):
                 break
 
         if matching_file_name is None:
-            self.logger.warning("File %r not found in ZIP." % file_name)
+            if not quiet:
+                self.logger.warning("File %r not found in ZIP." % file_name)
             raise ReaderException("File %r not found in ZIP." % file_name)
 
         zip_entry = self.zip_archive.open(matching_file_name, 'r')
@@ -195,7 +197,9 @@ class ZipReader(object):
     def read_optional_array_from_file(self, file_name, dtype=numpy.float64, skip_rows=0,
                                       use_cols=None, matlab_data_name=None):
         try:
-            return self.read_array_from_file(file_name, dtype, skip_rows, use_cols, matlab_data_name)
+            return self.read_array_from_file(
+                file_name, dtype, skip_rows, use_cols, matlab_data_name, quiet=True
+            )
         except ReaderException:
             return numpy.array([], dtype=dtype)
 

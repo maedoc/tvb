@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import pathlib
-import re
 import struct
 import subprocess
 import urllib.error
@@ -21,9 +20,9 @@ import zipfile
 import zlib
 from typing import Dict, List, Optional, Tuple
 
-import h5py
 import numpy as np
-from scipy.io import loadmat, netcdf_file
+from scipy.io import netcdf_file
+from tvb.io.eeg import _parse_vhdr, _parse_vmrk, read_edf_bdf, read_eeglab_set
 
 from .data_utils import cache_dir, ensure_file
 
@@ -127,30 +126,63 @@ def _decompress_zip_member(raw: bytes, method: int) -> bytes:
     raise RuntimeError(f"Unsupported ZIP compression method: {method}")
 
 
+def _fetch_member_at_local_offset(
+    url: str,
+    lh_off: int,
+    comp_size: int,
+    method: int,
+    timeout: int,
+    expected_name: Optional[str] = None,
+) -> bytes:
+    lh = fetch_http_range(url, lh_off, lh_off + 29, timeout=timeout)
+    if lh[:4] != b"PK\x03\x04":
+        raise RuntimeError("Invalid ZIP local file header signature")
+    fn_len, ex_len = struct.unpack_from("<HH", lh, 26)
+    if expected_name is not None:
+        name_bytes = fetch_http_range(url, lh_off + 30, lh_off + 29 + fn_len, timeout=timeout)
+        if not name_bytes.decode("utf-8", errors="replace").endswith(expected_name):
+            raise RuntimeError("Local header filename mismatch")
+    data_start = lh_off + 30 + fn_len + ex_len
+    comp_data = fetch_http_range(url, data_start, data_start + comp_size - 1, timeout=timeout)
+    return _decompress_zip_member(comp_data, method)
+
+
 def fetch_remote_zip_member(
     url: str,
     member_substr: str,
     dest: pathlib.Path,
     timeout: int = 120,
     tail_bytes: int = 65536,
+    *,
+    local_hdr_offset: Optional[int] = None,
+    comp_size: Optional[int] = None,
+    method: Optional[int] = None,
 ) -> pathlib.Path:
     """Extract a single member from a large remote ZIP using HTTP Range requests."""
     if dest.exists() and dest.stat().st_size > 0:
         return dest
-    tail = fetch_http_suffix(url, tail_bytes, timeout=timeout)
-    cd_size, cd_offset = _parse_zip_eocd(tail)
-    cd_bytes = fetch_http_range(url, cd_offset, cd_offset + cd_size - 1, timeout=timeout)
-    match = next((e for e in _iter_cd_entries(cd_bytes) if member_substr in e[0]), None)
-    if match is None:
-        raise FileNotFoundError(f"Member matching {member_substr!r} not found in {url}")
-    _, method, comp_size, _, lh_off = match
-    lh = fetch_http_range(url, lh_off, lh_off + 29, timeout=timeout)
-    if lh[:4] != b"PK\x03\x04":
-        raise RuntimeError("Invalid ZIP local file header signature")
-    fn_len, ex_len = struct.unpack_from("<HH", lh, 26)
-    data_start = lh_off + 30 + fn_len + ex_len
-    comp_data = fetch_http_range(url, data_start, data_start + comp_size - 1, timeout=timeout)
-    payload = _decompress_zip_member(comp_data, method)
+    payload: Optional[bytes] = None
+    if local_hdr_offset is not None and comp_size is not None and method is not None:
+        try:
+            payload = _fetch_member_at_local_offset(
+                url,
+                local_hdr_offset,
+                comp_size,
+                method,
+                timeout=min(timeout, 60),
+                expected_name=pathlib.Path(member_substr).name,
+            )
+        except Exception:
+            payload = None
+    if payload is None:
+        tail = fetch_http_suffix(url, tail_bytes, timeout=timeout)
+        cd_size, cd_offset = _parse_zip_eocd(tail)
+        cd_bytes = fetch_http_range(url, cd_offset, cd_offset + cd_size - 1, timeout=timeout)
+        match = next((e for e in _iter_cd_entries(cd_bytes) if member_substr in e[0]), None)
+        if match is None:
+            raise FileNotFoundError(f"Member matching {member_substr!r} not found in {url}")
+        _, cd_method, cd_comp_size, _, cd_lh_off = match
+        payload = _fetch_member_at_local_offset(url, cd_lh_off, cd_comp_size, cd_method, timeout=timeout)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     tmp.write_bytes(payload)
@@ -172,207 +204,12 @@ def extract_archive(archive_path: pathlib.Path, dest_dir: pathlib.Path) -> pathl
     raise ValueError(f"Unsupported archive format: {archive_path.name}")
 
 
-def _extract_mat_eeg_meta(set_path: pathlib.Path) -> Dict[str, object]:
-    """Read EEGLAB ``.set`` metadata via SciPy (v5) with HDF5 (v7.3) fallback."""
-    try:
-        mat = loadmat(set_path, squeeze_me=True, struct_as_record=False)
-        eeg = mat["EEG"] if "EEG" in mat else mat
-        get = (lambda k, d=None: getattr(eeg, k, d)) if not isinstance(eeg, dict) else eeg.get
-        srate = float(get("srate", 250.0))
-        nbchan = int(get("nbchan", 0))
-        pnts = int(get("pnts", 0))
-        trials = int(get("trials", 1))
-        data_field = get("data", None)
-        chanlocs = get("chanlocs", ())
-        ch_names = _extract_chan_names(chanlocs, nbchan)
-        return {"srate": srate, "nbchan": nbchan, "pnts": pnts, "trials": trials, "data": data_field, "ch_names": ch_names}
-    except NotImplementedError:
-        return _extract_h5_eeg_meta(set_path)
-
-
-def _extract_chan_names(chanlocs, nbchan: int) -> List[str]:
-    if isinstance(chanlocs, np.ndarray):
-        names = [str(getattr(c, "labels", f"Ch{i}")) for i, c in enumerate(chanlocs.ravel())]
-        if names:
-            return names
-    if hasattr(chanlocs, "labels"):
-        return [str(chanlocs.labels)]
-    return [f"Ch{i}" for i in range(max(0, nbchan))]
-
-
-def _extract_h5_eeg_meta(set_path: pathlib.Path) -> Dict[str, object]:
-    with h5py.File(set_path, "r") as hf:
-        root = hf["EEG"] if "EEG" in hf else hf
-        srate = float(np.asarray(root["srate"]).ravel()[0])
-        nbchan = int(np.asarray(root["nbchan"]).ravel()[0])
-        pnts = int(np.asarray(root["pnts"]).ravel()[0])
-        trials = int(np.asarray(root["trials"]).ravel()[0]) if "trials" in root else 1
-        data_obj = root["data"]
-        if data_obj.dtype.kind in ("U", "S") or data_obj.shape == (1, 1) or data_obj.ndim == 2 and data_obj.shape[0] < 4:
-            raw = np.asarray(data_obj).ravel()
-            data_field: object = "".join(chr(int(c)) for c in raw) if raw.dtype.kind in ("u", "i") else str(raw[0])
-        else:
-            data_field = np.asarray(data_obj, dtype=np.float64)
-    return {"srate": srate, "nbchan": nbchan, "pnts": pnts, "trials": trials, "data": data_field, "ch_names": [f"Ch{i}" for i in range(nbchan)]}
-
-
-def _read_fdt_samples(fdt_path: pathlib.Path, nbchan: int, n_keep: Optional[int]) -> np.ndarray:
-    """Read EEGLAB ``.fdt`` float32 little-endian matrix ``(nbchan, n_samples)``."""
-    raw = np.memmap(fdt_path, dtype="<f4", mode="r")
-    n_total = raw.size // nbchan
-    n_use = min(n_total, int(n_keep)) if n_keep is not None else n_total
-    return np.asarray(raw[: n_use * nbchan], dtype=np.float64).reshape((n_use, nbchan)).T.copy()
-
-
-def read_eeglab_set(
-    set_path: pathlib.Path,
-    max_seconds: Optional[float] = None,
-) -> Dict[str, object]:
-    """Read an EEGLAB ``.set`` (embedded or companion ``.fdt``) without MNE."""
-    meta = _extract_mat_eeg_meta(set_path)
-    srate = float(meta["srate"])
-    nbchan = int(meta["nbchan"])
-    n_keep = int(round(max_seconds * srate)) if max_seconds is not None else None
-    data_field = meta["data"]
-    if isinstance(data_field, str):
-        fdt = set_path.parent / data_field
-        if not fdt.exists():
-            fdt = set_path.with_suffix(".fdt")
-        arr = _read_fdt_samples(fdt, nbchan, n_keep)
-    elif isinstance(data_field, np.ndarray):
-        arr = np.asarray(data_field, dtype=np.float64)
-        if arr.ndim == 3:
-            arr = arr.reshape((arr.shape[0], -1), order="F")
-        if arr.shape[0] != nbchan and arr.shape[1] == nbchan:
-            arr = arr.T
-        if n_keep is not None:
-            arr = arr[:, :n_keep]
-    else:
-        raise RuntimeError(f"Unsupported EEGLAB data payload in {set_path.name}")
-    ch_names = list(meta["ch_names"])
-    if len(ch_names) != arr.shape[0]:
-        ch_names = [f"Ch{i}" for i in range(arr.shape[0])]
-    return {"data": arr, "sfreq": srate, "ch_names": ch_names}
-
-
-def _parse_edf_bdf_header(fh) -> Dict[str, object]:
-    fixed = fh.read(256)
-    is_bdf = fixed[0:1] == b"\xff" or fixed[1:4] == b"BIO"
-    n_rec = int(fixed[236:244].decode("ascii").strip() or "-1")
-    rec_dur = float(fixed[244:252].decode("ascii").strip() or "1")
-    n_sig = int(fixed[252:256].decode("ascii").strip())
-
-    def _fields(width: int) -> List[str]:
-        return [fh.read(width).decode("latin1").strip() for _ in range(n_sig)]
-
-    labels = _fields(16)
-    _fields(80)  # transducer
-    _fields(8)  # physical dimension
-    phys_min = np.array([float(x or 0.0) for x in _fields(8)], dtype=np.float64)
-    phys_max = np.array([float(x or 1.0) for x in _fields(8)], dtype=np.float64)
-    dig_min = np.array([float(x or -32768.0) for x in _fields(8)], dtype=np.float64)
-    dig_max = np.array([float(x or 32767.0) for x in _fields(8)], dtype=np.float64)
-    _fields(80)  # prefiltering
-    n_samp = np.array([int(x or 0) for x in _fields(8)], dtype=np.int64)
-    _fields(32)  # reserved
-    scale = (phys_max - phys_min) / np.where(dig_max == dig_min, 1.0, dig_max - dig_min)
-    offset = phys_min - dig_min * scale
-    return {
-        "is_bdf": is_bdf,
-        "n_rec": n_rec,
-        "rec_dur": rec_dur,
-        "n_sig": n_sig,
-        "labels": labels,
-        "n_samp": n_samp,
-        "scale": scale,
-        "offset": offset,
-    }
-
-
-def _decode_int24_le(raw: bytes) -> np.ndarray:
-    buf = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
-    vals = (
-        buf[:, 0].astype(np.int32)
-        | (buf[:, 1].astype(np.int32) << 8)
-        | (buf[:, 2].astype(np.int32) << 16)
-    )
-    vals = np.where(vals >= 0x800000, vals - 0x1000000, vals)
-    return vals.astype(np.float64)
-
-
 def read_bdf(
     bdf_path: pathlib.Path,
     max_seconds: Optional[float] = None,
 ) -> Dict[str, object]:
     """Read a BioSemi 24-bit ``.bdf`` or standard 16-bit ``.edf`` file into physical units."""
-    with open(bdf_path, "rb") as fh:
-        hdr = _parse_edf_bdf_header(fh)
-        is_bdf = bool(hdr["is_bdf"])
-        bps = 3 if is_bdf else 2
-        n_samp: np.ndarray = hdr["n_samp"]  # type: ignore[assignment]
-        labels: List[str] = hdr["labels"]  # type: ignore[assignment]
-        keep_idx = [i for i, lab in enumerate(labels) if not lab.upper().startswith(("EDF ANN", "BDF ANN", "STATUS"))]
-        rec_bytes = int(np.sum(n_samp)) * bps
-        rec_dur = float(hdr["rec_dur"])
-        n_rec = int(hdr["n_rec"])
-        if max_seconds is not None and rec_dur > 0.0:
-            n_rec = min(n_rec if n_rec > 0 else 10**9, max(1, int(np.ceil(max_seconds / rec_dur))))
-        raw_all = fh.read(rec_bytes * n_rec) if n_rec > 0 else fh.read()
-    actual_rec = len(raw_all) // max(1, rec_bytes)
-    n_ch0 = int(n_samp[keep_idx[0]])
-    out = np.zeros((len(keep_idx), actual_rec * n_ch0), dtype=np.float64)
-    scale = hdr["scale"]
-    offset = hdr["offset"]
-    offsets_s = np.concatenate([[0], np.cumsum(n_samp)])
-    for r in range(actual_rec):
-        rb = raw_all[r * rec_bytes : (r + 1) * rec_bytes]
-        for out_i, ch_i in enumerate(keep_idx):
-            s0, s1 = int(offsets_s[ch_i]) * bps, int(offsets_s[ch_i + 1]) * bps
-            if int(n_samp[ch_i]) != n_ch0:
-                continue
-            seg = _decode_int24_le(rb[s0:s1]) if is_bdf else np.frombuffer(rb[s0:s1], dtype="<i2").astype(np.float64)
-            out[out_i, r * n_ch0 : (r + 1) * n_ch0] = seg * scale[ch_i] + offset[ch_i]
-    sfreq = n_ch0 / max(rec_dur, 1e-12)
-    return {"data": out, "sfreq": float(sfreq), "ch_names": [labels[i] for i in keep_idx]}
-
-
-def _parse_vhdr(text: str) -> Dict[str, object]:
-    n_chan = 0
-    samp_us = 1000.0
-    bin_fmt = "INT_16"
-    ch_names: List[str] = []
-    resolutions: List[float] = []
-    for line in text.splitlines():
-        s = line.strip()
-        if s.startswith("NumberOfChannels="):
-            n_chan = int(s.split("=", 1)[1])
-        elif s.startswith("SamplingInterval="):
-            samp_us = float(s.split("=", 1)[1])
-        elif s.startswith("BinaryFormat="):
-            bin_fmt = s.split("=", 1)[1].strip()
-        elif re.match(r"^Ch\d+=", s):
-            parts = s.split("=", 1)[1].split(",")
-            ch_names.append(parts[0].strip())
-            res = float(parts[2].strip()) if len(parts) > 2 and parts[2].strip() else 1.0
-            resolutions.append(res)
-    return {
-        "n_chan": n_chan,
-        "sfreq": 1e6 / samp_us,
-        "bin_fmt": bin_fmt,
-        "ch_names": ch_names,
-        "res": np.array(resolutions, dtype=np.float64),
-    }
-
-
-def _parse_vmrk(text: str) -> List[Dict[str, object]]:
-    markers: List[Dict[str, object]] = []
-    for line in text.splitlines():
-        m = re.match(r"^Mk\d+=([^,]*),([^,]*),(\d+),(\d+)", line.strip())
-        if m:
-            markers.append(
-                {"type": m.group(1), "desc": m.group(2), "sample": int(m.group(3)) - 1, "duration": int(m.group(4))}
-            )
-    return markers
+    return read_edf_bdf(bdf_path, max_seconds=max_seconds)
 
 
 def fetch_brainvision_window(
@@ -416,6 +253,11 @@ def fetch_brainvision_window(
 
 def load_netcdf_arrays(nc_path: pathlib.Path) -> Dict[str, np.ndarray]:
     """Load all numeric variables from a NetCDF-4 (HDF5) or NetCDF-3 file."""
+    try:
+        import h5py
+    except ImportError:
+        with netcdf_file(nc_path, "r", mmap=False) as nc:
+            return {k: np.array(v.data) for k, v in nc.variables.items()}
     try:
         with h5py.File(nc_path, "r") as hf:
             out: Dict[str, np.ndarray] = {}

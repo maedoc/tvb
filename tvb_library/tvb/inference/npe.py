@@ -2136,9 +2136,16 @@ def _sample_prior_predictive_python(
                 (arr if arr is not None else np.full(known_feat_shape, np.nan, dtype=np.float32))
                 for arr in per_sim_feats
             ]
-            feat_c = np.stack(filled_feats, axis=0).astype(np.float32)
+            feat_c = np.stack(filled_feats, axis=0)
+            if feat_c.dtype != np.float32:
+                feat_c = feat_c.astype(np.float32)
 
-        feat_c = np.where(np.isfinite(feat_c), feat_c, 0.0).astype(np.float32)
+        if feat_c.dtype != np.float32:
+            feat_c = feat_c.astype(np.float32)
+        if not np.all(val_c):
+            fin_mask = np.isfinite(feat_c)
+            if not np.all(fin_mask):
+                feat_c = np.where(fin_mask, feat_c, np.float32(0.0))
         if known_feat_shape is None:
             known_feat_shape = tuple(feat_c.shape[1:])
         if not out_feat_names:

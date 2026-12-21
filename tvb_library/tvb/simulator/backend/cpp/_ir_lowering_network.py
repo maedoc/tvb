@@ -804,6 +804,15 @@ def _pack_mosaic_coupling(cfun, n_src_cvars: int = 1) -> Tuple[ir.CouplingKind, 
         if use_classic and int(n_src_cvars) == 2:
             return ir.CouplingKind.SigmoidalJansenRit, params
         if use_classic:
+            if not bool(getattr(cfun, "legacy_scaling", False)):
+                warnings.warn(
+                    f"SigmoidalJansenRit(use_classic=1) received {int(n_src_cvars)} source coupling "
+                    f"variable(s) instead of 2; falling back to the legacy formula (squares 'a' and "
+                    f"uses 2*e0=5.0 instead of cmax=0.005). Pass source_cvar=['y1', 'y2'] for classic "
+                    f"TVB scaling, or set legacy_scaling=True to opt in explicitly.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             params = params.copy()
             params[0] *= params[0]
         return ir.CouplingKind.SigmoidalJansenRitLegacy, params

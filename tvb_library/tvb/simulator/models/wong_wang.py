@@ -187,26 +187,33 @@ class ReducedWongWang(Model):
 
     def _numpy_dfun(self, state_variables, coupling, local_coupling=0.0):
         S = state_variables[0, :]
-
         c_0 = coupling[0, :]
-
+        p = self._promote_spatial_param
+        a = p(self.a, state_variables)
+        b = p(self.b, state_variables)
+        d = p(self.d, state_variables)
+        gamma = p(self.gamma, state_variables)
+        tau_s = p(self.tau_s, state_variables)
+        w = p(self.w, state_variables)
+        J_N = p(self.J_N, state_variables)
+        I_o = p(self.I_o, state_variables)
 
         # if applicable
         lc_0 = local_coupling * S
 
-        x  = self.w * self.J_N * S + self.I_o + self.J_N * c_0 + self.J_N * lc_0
-        u = self.a * x - self.b
-        du = self.d * u
+        x = w * J_N * S + I_o + J_N * c_0 + J_N * lc_0
+        u = a * x - b
+        du = d * u
         safe_du = numpy.where(numpy.abs(du) < 1e-5, 1.0, du)
         H = numpy.where(
             numpy.abs(du) < 1e-5,
-            1.0 / self.d + 0.5 * u,
+            1.0 / d + 0.5 * u,
             u / (1.0 - numpy.exp(-safe_du)),
         )
-        dS = - (S / self.tau_s) + (1 - S) * H * self.gamma
+        dS = -(S / tau_s) + (1 - S) * H * gamma
 
         derivative = numpy.array([dS])
-        return derivative
+        return self._check_dfun_shape(state_variables, derivative)
 
     def dfun(self, x, c, local_coupling=0.0):
         r"""
@@ -218,6 +225,8 @@ class ReducedWongWang(Model):
                  \dot{S}_k &= -\dfrac{S_k}{\tau_s} + (1 - S_k) \, H(x_k) \, \gamma
 
         """
+        if x.ndim == 3 and x.shape[2] > 1:
+            return self._numpy_dfun(x, c, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_wong_wang)
         if nb_dfun is None:
             return self._numpy_dfun(x, c, local_coupling)
@@ -235,4 +244,4 @@ class ReducedWongWang(Model):
             _numba_param_1d(self.J_N),
             _numba_param_1d(self.I_o),
         )
-        return deriv.T[..., numpy.newaxis]
+        return self._check_dfun_shape(x, deriv.T[..., numpy.newaxis])

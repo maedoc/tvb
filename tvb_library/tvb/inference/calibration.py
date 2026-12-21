@@ -45,6 +45,7 @@ __all__ = [
     "central_coverage",
     "hpd_coverage",
     "shrinkage_zscore",
+    "posterior_contraction",
     "active_subspace",
     "ks_uniformity_pvalues",
     "evaluate_calibration",
@@ -445,6 +446,60 @@ def shrinkage_zscore(
         return np.asarray(sh, dtype=np.float64), np.asarray(zs, dtype=np.float64)
 
     return _shrinkage_zscore_numpy(samp, th, pstd)
+
+
+def _extract_prior_bounds(
+    prior: Any,
+    dim: int,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    if not (hasattr(prior, "low") and hasattr(prior, "high")):
+        return None
+    lo = np.broadcast_to(np.asarray(prior.low, dtype=np.float64).ravel(), (dim,))
+    hi = np.broadcast_to(np.asarray(prior.high, dtype=np.float64).ravel(), (dim,))
+    if not np.any(np.isfinite(lo) | np.isfinite(hi)):
+        return None
+    return lo, hi
+
+
+def posterior_contraction(
+    samples: np.ndarray,
+    prior: Any,
+) -> Dict[str, np.ndarray]:
+    """Compute per-parameter contraction diagnostics without requiring ``theta_true``.
+
+    Accepts ``samples`` of shape ``(S, D)`` (single observation) or ``(N_cal, S, D)``
+    (batch), and either a prior object exposing ``.std`` (and optional ``.low``/``.high``)
+    or a ``prior_std`` array/scalar. Returns a dict with ``std_ratio``
+    (``post_std / prior_std``), ``shrinkage`` (``1 - std_ratio^2``), and—when
+    prior bounds are available—``oob_fraction`` (fraction outside ``[low, high]``).
+    """
+    samp = np.asarray(samples, dtype=np.float64)
+    if samp.ndim == 1:
+        samp = samp[:, None]
+    if samp.ndim not in (2, 3) or samp.shape[-2] <= 0 or samp.shape[-1] <= 0:
+        raise ValueError(
+            f"samples must be non-empty 2D (S, D) or 3D (N_cal, S, D), got {samp.shape}."
+        )
+    dim = int(samp.shape[-1])
+    if isinstance(prior, (np.ndarray, np.generic, list, tuple, float, int)) or not hasattr(prior, "std"):
+        raw_std = prior
+    elif callable(prior.std):
+        raw_std = prior.std()
+    else:
+        raw_std = prior.std
+    pstd = np.broadcast_to(np.asarray(raw_std, dtype=np.float64).ravel(), (dim,))
+    post_std = np.std(samp, axis=-2)
+    safe_pstd = np.where(pstd > 1e-30, pstd, np.nan)
+    ratio = post_std / safe_pstd
+    out: Dict[str, np.ndarray] = {
+        "std_ratio": ratio,
+        "shrinkage": 1.0 - ratio * ratio,
+    }
+    bounds = _extract_prior_bounds(prior, dim)
+    if bounds is not None:
+        lo, hi = bounds
+        out["oob_fraction"] = np.mean((samp < lo) | (samp > hi), axis=-2)
+    return out
 
 
 def active_subspace(

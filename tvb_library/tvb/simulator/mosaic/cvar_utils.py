@@ -243,15 +243,16 @@ def resolve_target_cvar(model, cvar_spec):
         if isinstance(item, (int, np.integer)):
             indices.append(int(item))
         elif isinstance(item, str):
-            if item in names:
-                indices.append(names.index(item))
-            elif coupling_terms and item in coupling_terms:
+            if coupling_terms and item in coupling_terms:
                 indices.append(coupling_terms.index(item))
+            elif item in names:
+                indices.append(names.index(item))
             else:
+                valid = coupling_terms if coupling_terms else names
                 raise ValueError(
                     f"'{item}' is not a coupling variable of "
                     f"{model.__class__.__name__}. "
-                    f"Coupling variables are: {names}. "
+                    f"Valid target slots: {valid}. "
                     f"(All state variables: {list(model.state_variables)})"
                 )
         else:

@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -48,6 +49,14 @@ namespace tvb::models {
 namespace detail {
 
 #include "tvb_simd_math.inc"
+
+static inline bool expr_vm_strict_ieee() noexcept {
+  static const bool kStrict = []() noexcept -> bool {
+    const char *env = std::getenv("TVB_STRICT_IEEE_DENORMALS");
+    return (env != nullptr && env[0] == '1' && env[1] == '\0');
+  }();
+  return kStrict;
+}
 
 template <typename S>
 inline S expr_fmod(const S &a, const S &b) {
@@ -319,6 +328,8 @@ class ExprProgram {
   int n_const_instrs() const noexcept { return n_const_instrs_; }
   /// @brief Return count of parameter-load instructions.
   int n_parm_instrs() const noexcept { return n_parm_instrs_; }
+  /// @brief Return exclusive end index of node-invariant `Const`+`Parm` hoisted compute tier.
+  int n_parm_compute_end() const noexcept { return n_parm_compute_end_; }
   /// @brief Return compiled SSA instruction sequence.
   const std::vector<Instr> &instrs() const noexcept { return instrs_; }
   /// @brief Return uncompacted SSA operand tuples aligned 1-to-1 with @ref instrs.
@@ -1129,7 +1140,7 @@ class ExprProgram {
     }
   }
 
-  /// @brief Load node-scoped parameters into pinned parameter registers of @p reg.
+  /// @brief Load node-scoped parameters and hoisted `Const`+`Parm` subexpressions into pinned registers of @p reg.
   template <int W>
   void load_node_parms_simd(float *__restrict reg, const float *__restrict p_node,
                             int n_parm) const noexcept {
@@ -1148,6 +1159,9 @@ class ExprProgram {
         for (int l = 0; l < W; ++l) dst[l] = 0.0f;
       }
     }
+    if (n_parm_compute_end_ > parm_end) {
+      eval_reg_tile<W>(reg, parm_end, n_parm_compute_end_, W, 0.0);
+    }
   }
 
   /// @brief Evaluate `dfun` for one L1-resident node using preloaded constants and parameters in @p reg.
@@ -1155,11 +1169,15 @@ class ExprProgram {
   void eval_one_node_simd(float *__restrict dx_node,
                           const float *__restrict x_node,
                           const float *__restrict c_node,
-                          int n_cvar, float *__restrict reg) const noexcept {
+                          int n_cvar, float *__restrict reg,
+                          double t_ms = 0.0) const noexcept {
     constexpr size_t lw_s = static_cast<size_t>(W);
-    const int parm_end = n_const_instrs_ + n_parm_instrs_;
+    const int body_start =
+        (n_parm_compute_end_ > n_const_instrs_ + n_parm_instrs_)
+            ? n_parm_compute_end_
+            : (n_const_instrs_ + n_parm_instrs_);
     const int total_instrs = static_cast<int>(instrs_.size());
-    for (int idx = parm_end; idx < total_instrs;) {
+    for (int idx = body_start; idx < total_instrs;) {
       const Instr &ins = instrs_[static_cast<size_t>(idx)];
       if (ins.op == Op::State || ins.op == Op::Cvar || ins.op == Op::Lc) {
         float *__restrict dst = reg + static_cast<size_t>(ins.dst) * lw_s;
@@ -1185,7 +1203,7 @@ class ExprProgram {
         if (op == Op::State || op == Op::Cvar || op == Op::Lc) break;
         ++run_end;
       }
-      eval_reg_tile<W>(reg, idx, run_end, W, 0.0);
+      eval_reg_tile<W>(reg, idx, run_end, W, t_ms);
       idx = run_end;
     }
     for (int sv = 0; sv < n_svar_; ++sv) {
@@ -1253,14 +1271,24 @@ class ExprProgram {
         }
         case Op::Log1p: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = std::log1p(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_log1p_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::log1p(a[l]);
+          }
           break;
         }
         case Op::Expm1: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = std::expm1(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_expm1_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::expm1(a[l]);
+          }
           break;
         }
         case Op::Sqrt: {
@@ -1271,8 +1299,13 @@ class ExprProgram {
         }
         case Op::Cbrt: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = std::cbrt(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_cbrt_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::cbrt(a[l]);
+          }
           break;
         }
         case Op::Sin: {
@@ -1289,8 +1322,13 @@ class ExprProgram {
         }
         case Op::Tan: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = std::tan(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_tan_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::tan(a[l]);
+          }
           break;
         }
         case Op::Tanh: {
@@ -1301,20 +1339,35 @@ class ExprProgram {
         }
         case Op::Sinh: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = std::sinh(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_sinh_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::sinh(a[l]);
+          }
           break;
         }
         case Op::Cosh: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = std::cosh(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_cosh_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::cosh(a[l]);
+          }
           break;
         }
         case Op::Atan: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = std::atan(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_atan_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::atan(a[l]);
+          }
           break;
         }
         case Op::Asin: {
@@ -1425,6 +1478,106 @@ class ExprProgram {
         case Op::Pow: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
           const float *__restrict b = reg + static_cast<size_t>(ins.b) * lw_s;
+          const float b0 = b[0];
+          bool uniform_b = (active_w > 0);
+          for (int l = 1; l < active_w; ++l) {
+            if (b[l] != b0) {
+              uniform_b = false;
+              break;
+            }
+          }
+          if (uniform_b && std::isfinite(b0)) {
+            if (b0 == 0.0f) {
+              #pragma omp simd
+              for (int l = 0; l < active_w; ++l) dst[l] = 1.0f;
+              break;
+            }
+            if (b0 == 1.0f) {
+              #pragma omp simd
+              for (int l = 0; l < active_w; ++l) dst[l] = a[l];
+              break;
+            }
+            if (b0 == 2.0f) {
+              #pragma omp simd
+              for (int l = 0; l < active_w; ++l) dst[l] = a[l] * a[l];
+              break;
+            }
+            if (b0 == 3.0f) {
+              #pragma omp simd
+              for (int l = 0; l < active_w; ++l) dst[l] = a[l] * a[l] * a[l];
+              break;
+            }
+            if (b0 == -1.0f) {
+              #pragma omp simd
+              for (int l = 0; l < active_w; ++l) dst[l] = 1.0f / a[l];
+              break;
+            }
+            if (b0 == -2.0f) {
+              #pragma omp simd
+              for (int l = 0; l < active_w; ++l) {
+                const float v = a[l];
+                dst[l] = 1.0f / (v * v);
+              }
+              break;
+            }
+            if (b0 == 0.5f) {
+              #pragma omp simd
+              for (int l = 0; l < active_w; ++l) {
+                const float v = a[l];
+                dst[l] = (v == 0.0f)
+                             ? 0.0f
+                             : (v == -std::numeric_limits<float>::infinity()
+                                    ? std::numeric_limits<float>::infinity()
+                                    : std::sqrt(v));
+              }
+              break;
+            }
+            if (b0 == -0.5f) {
+              #pragma omp simd
+              for (int l = 0; l < active_w; ++l) {
+                const float v = a[l];
+                dst[l] = (v == 0.0f)
+                             ? std::numeric_limits<float>::infinity()
+                             : (v == -std::numeric_limits<float>::infinity()
+                                    ? 0.0f
+                                    : (1.0f / std::sqrt(v)));
+              }
+              break;
+            }
+            if (std::fabs(b0) <= 16.0f && std::floor(b0) == b0) {
+              const int exp_n = static_cast<int>(std::fabs(b0));
+              const bool neg_exp = (b0 < 0.0f);
+              #pragma omp simd
+              for (int l = 0; l < active_w; ++l) {
+                float base = a[l];
+                float res = 1.0f;
+                int e = exp_n;
+                while (e > 0) {
+                  if (e & 1) res *= base;
+                  base *= base;
+                  e >>= 1;
+                }
+                dst[l] = neg_exp ? (1.0f / res) : res;
+              }
+              break;
+            }
+          }
+          if (!detail::expr_vm_strict_ieee()) {
+            bool all_pos = true;
+            for (int l = 0; l < active_w; ++l) {
+              if (!(a[l] > 0.0f && std::isfinite(a[l]) && std::isfinite(b[l]))) {
+                all_pos = false;
+                break;
+              }
+            }
+            if (all_pos) {
+              #pragma omp simd
+              for (int l = 0; l < active_w; ++l) {
+                dst[l] = detail::fast_pow_pos_f32(a[l], b[l]);
+              }
+              break;
+            }
+          }
           #pragma omp simd
           for (int l = 0; l < active_w; ++l) dst[l] = std::pow(a[l], b[l]);
           break;
@@ -1816,10 +1969,12 @@ class ExprProgram {
     const size_t node_mode_stride =
         static_cast<size_t>(n_node) * nm * lw_s;
     const int parm_end = n_const_instrs_ + n_parm_instrs_;
+    const int body_start =
+        (n_parm_compute_end_ > parm_end) ? n_parm_compute_end_ : parm_end;
     const int total_instrs = static_cast<int>(instrs_.size());
 
     for (int node = 0; node < n_node; ++node) {
-      // 2. Load node-scoped parameter registers once per node.
+      // 2. Load node-scoped parameter registers and hoisted Const+Parm compute once per node.
       for (int idx = n_const_instrs_; idx < parm_end; ++idx) {
         const Instr &ins = instrs_[static_cast<size_t>(idx)];
         const int pk = static_cast<int>(ins.a);
@@ -1837,6 +1992,9 @@ class ExprProgram {
           for (int l = 0; l < lw; ++l) dst[l] = 0.0f;
         }
       }
+      if (body_start > parm_end) {
+        eval_reg_tile<FixedW>(reg, parm_end, body_start, lw, 0.0);
+      }
 
       for (int mode = 0; mode < n_modes; ++mode) {
         const size_t nm_off =
@@ -1844,7 +2002,7 @@ class ExprProgram {
             lw_s;
 
         // 3. Evaluate mode-dependent loads and SSA arithmetic/math ops.
-        for (int idx = parm_end; idx < total_instrs;) {
+        for (int idx = body_start; idx < total_instrs;) {
           const Instr &ins = instrs_[static_cast<size_t>(idx)];
           if (ins.op == Op::State || ins.op == Op::Cvar || ins.op == Op::Lc) {
             float *__restrict dst =
@@ -1909,6 +2067,7 @@ class ExprProgram {
   int n_regs_ = 0;
   int n_const_instrs_ = 0;
   int n_parm_instrs_ = 0;
+  int n_parm_compute_end_ = 0;
   std::vector<Instr> instrs_;
   std::vector<SsaOperands> ssa_ops_;
   std::vector<uint32_t> ssa_out_idx_;

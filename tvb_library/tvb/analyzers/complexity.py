@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Union
+from typing import Optional, Union
 
 import numpy as np
 from scipy import signal
@@ -286,9 +286,71 @@ def compute_fluidity(
     return float(np.var(vals))
 
 
+def _higuchi_length_for_k(flat: np.ndarray, n_t: int, k: int) -> np.ndarray:
+    acc = np.zeros(flat.shape[1], dtype=np.float64)
+    count = 0
+    for m in range(k):
+        sub = flat[m::k]
+        if sub.shape[0] < 2:
+            continue
+        diffs = np.abs(np.diff(sub, axis=0))
+        norm = (n_t - 1.0) / (float(diffs.shape[0]) * float(k * k))
+        acc += np.sum(diffs, axis=0) * norm
+        count += 1
+    return acc / float(max(count, 1))
+
+
+def _higuchi_log_slope(log_x: np.ndarray, l_k: np.ndarray) -> np.ndarray:
+    valid = l_k > 1e-30
+    all_valid = np.all(valid, axis=0)
+    out = np.zeros(l_k.shape[1], dtype=np.float64)
+    if np.any(all_valid):
+        ly = np.log(l_k[:, all_valid])
+        xc = log_x - np.mean(log_x)
+        yc = ly - np.mean(ly, axis=0, keepdims=True)
+        out[all_valid] = (xc @ yc) / float(np.dot(xc, xc))
+    for col in np.flatnonzero(~all_valid):
+        mask = valid[:, col]
+        if np.count_nonzero(mask) < 2:
+            continue
+        lx = log_x[mask]
+        ly = np.log(l_k[mask, col])
+        xc = lx - np.mean(lx)
+        denom = float(np.dot(xc, xc))
+        if denom > 1e-30:
+            out[col] = float(np.dot(xc, ly - np.mean(ly)) / denom)
+    return out
+
+
+def compute_higuchi_fd(
+    sig: np.ndarray,
+    k_max: int = 8,
+    *,
+    axis: int = 0,
+) -> Union[float, np.ndarray]:
+    """Compute vectorized Higuchi (1988) fractal dimension along ``axis``.
+
+    Returns ``0.0`` (or zeros) for constant or too-short (``T < 4``) signals.
+    """
+    arr = np.asarray(sig, dtype=np.float64)
+    if arr.ndim == 0:
+        return 0.0
+    moved = np.moveaxis(arr, axis, 0)
+    n_t = moved.shape[0]
+    if n_t < 4:
+        return 0.0 if arr.ndim == 1 else np.zeros(moved.shape[1:], dtype=np.float64)
+    k_hi = min(max(2, int(k_max)), n_t - 1)
+    flat = moved.reshape(n_t, -1)
+    l_k = np.stack([_higuchi_length_for_k(flat, n_t, k) for k in range(1, k_hi + 1)], axis=0)
+    log_x = np.log(1.0 / np.arange(1, k_hi + 1, dtype=np.float64))
+    fd = _higuchi_log_slope(log_x, l_k)
+    return float(fd[0]) if arr.ndim == 1 else fd.reshape(moved.shape[1:])
+
+
 __all__ = [
     "compute_lzc",
     "compute_pcist",
     "compute_spectral_entropy",
     "compute_fluidity",
+    "compute_higuchi_fd",
 ]

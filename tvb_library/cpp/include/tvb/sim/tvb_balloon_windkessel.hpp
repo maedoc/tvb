@@ -11,6 +11,12 @@ namespace tvb::balloon_windkessel {
 /// @addtogroup tvb_sim
 /// @{
 
+/// @brief BOLD signal readout model convention.
+enum class Readout {
+  Stephan2007,  ///< Revised nonlinear readout: `k1=4.3*nu0*E0*TE`, `k2=eps*r0*E0*TE`, `k3=1-eps`.
+  Obata2004,    ///< Classical nonlinear readout: `k1=7*E0`, `k2=2`, `k3=2*E0-0.2`.
+};
+
 /// @brief Biophysical Balloon-Windkessel hemodynamic and BOLD signal parameters.
 struct Parameters {
   /// Signal decay time constant `tau_s` in seconds.
@@ -33,11 +39,35 @@ struct Parameters {
   double echo_time_s{};
   /// Resting venous blood volume fraction `V_0` in `(0, 1)`.
   double resting_blood_volume{};
+  /// BOLD signal readout coefficient convention.
+  Readout readout = Readout::Stephan2007;
 };
 
-/// @brief Default Stephan et al. (2007) nominal Balloon-Windkessel parameters (3T).
+/// @brief Legacy nominal Balloon-Windkessel parameters preserved for backward compatibility.
+/// @note Uses divisive `tau_s=0.65 s`, `tau_f=0.41 s^2` (NOT Stephan 2007 Table 1 rates
+///       `kappa=0.65 s^-1`, `gamma=0.41 s^-1`) with `E_0=0.4` and `epsilon=0.5`.
+///       Prefer @ref kPresetStephan2007_3T, @ref kPresetFriston2003_15T, or
+///       @ref kPresetTvbLegacyBw for explicit literature conventions.
 inline constexpr Parameters kNominalParameters{
     0.65, 0.41, 0.98, 0.32, 0.4, 0.5, 40.3, 25.0, 0.04, 0.04,
+};
+
+/// @brief Historical TVB `apply_balloon_windkessel` preset (`fmri_balloon.py:BALLOON_PRESETS["tvb_legacy_bw"]`).
+/// @note Divides by `tau_s=0.65 s`, `tau_f=0.41 s^2`; Stephan 2007 readout with `epsilon=1.0`, `E_0=0.4`, `V_0=0.04`.
+inline constexpr Parameters kPresetTvbLegacyBw{
+    0.65, 0.41, 0.98, 0.32, 0.4, 1.0, 40.3, 25.0, 0.04, 0.04, Readout::Stephan2007,
+};
+
+/// @brief Stephan et al. (2007) Table 1 3T revised BOLD preset (`fmri_balloon.py:BALLOON_PRESETS["stephan2007_3t"]`).
+/// @note Rate form `kappa=0.65 s^-1` (`tau_s=1/0.65 s`), `gamma=0.41 s^-1` (`tau_f=1/0.41 s^2`), `E_0=0.34`, `epsilon=0.5`, `V_0=0.04`.
+inline constexpr Parameters kPresetStephan2007_3T{
+    1.0 / 0.65, 1.0 / 0.41, 0.98, 0.32, 0.34, 0.5, 40.3, 25.0, 0.04, 0.04, Readout::Stephan2007,
+};
+
+/// @brief Friston et al. (2003) / Obata et al. (2004) 1.5T classical BOLD preset (`fmri_balloon.py:BALLOON_PRESETS["friston2003_15t"]`).
+/// @note Rate form `kappa=0.65 s^-1`, `gamma=0.41 s^-1`, `E_0=0.34`, `V_0=0.02`, Obata 2004 readout.
+inline constexpr Parameters kPresetFriston2003_15T{
+    1.0 / 0.65, 1.0 / 0.41, 0.98, 0.32, 0.34, 1.0, 40.3, 25.0, 0.04, 0.02, Readout::Obata2004,
 };
 
 /// @brief Four-variable hemodynamic state `(signal, inflow, volume, deoxy)` for one region.
@@ -126,9 +156,15 @@ inline AdvanceResult advance_10ms(State &state, const Parameters &p, double driv
   const double outflow_exponent = 1.0 / p.grubb_exponent;
   const double log_unextracted = std::log1p(-p.resting_extraction);
   const double extraction_echo = p.resting_extraction * p.echo_time_s;
-  const double k1 = 4.3 * p.frequency_offset_hz * extraction_echo;
-  const double k2 = p.intravascular_ratio * p.relaxation_rate_per_s * extraction_echo;
-  const double k3 = 1.0 - p.intravascular_ratio;
+  const double k1 = (p.readout == Readout::Obata2004)
+                        ? (7.0 * p.resting_extraction)
+                        : (4.3 * p.frequency_offset_hz * extraction_echo);
+  const double k2 = (p.readout == Readout::Obata2004)
+                        ? 2.0
+                        : (p.intravascular_ratio * p.relaxation_rate_per_s * extraction_echo);
+  const double k3 = (p.readout == Readout::Obata2004)
+                        ? (2.0 * p.resting_extraction - 0.2)
+                        : (1.0 - p.intravascular_ratio);
   if (!std::isfinite(outflow_exponent) || !std::isfinite(k1) || !std::isfinite(k2)) {
     return AdvanceResult::domain_failure;
   }

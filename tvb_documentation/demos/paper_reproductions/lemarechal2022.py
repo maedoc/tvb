@@ -19,12 +19,12 @@ Dataset license: Zenodo 7015415, CC-BY 4.0.)
 from __future__ import annotations
 
 import pathlib
-import struct
 import warnings
 from typing import Dict, List, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
+from tvb.datatypes.atlases import align_matrix_by_labels, canon_parcel_label
 from tvb.datatypes.connectivity import Connectivity
 
 from . import data_utils, neuro_io
@@ -68,27 +68,17 @@ FTRACT_MEMBERS: Dict[str, Tuple[str, int, int, int]] = {
 
 
 def _fetch_zip_member_at_offset(key: str, dest: pathlib.Path) -> Tuple[pathlib.Path, int]:
-    """Fetch a verified member via HTTP Range at its local header offset, with CD fallback."""
+    """Fetch a verified member via ``neuro_io.fetch_remote_zip_member`` (direct offset + CD fallback)."""
     member_name, lh_off, comp_size, method = FTRACT_MEMBERS[key]
-    if dest.exists() and dest.stat().st_size > 0:
-        return dest, comp_size
-    try:
-        lh = neuro_io.fetch_http_range(FTRACT_ZIP_URL, lh_off, lh_off + 29, timeout=30)
-        if lh[:4] != b"PK\x03\x04":
-            raise RuntimeError("Local header signature mismatch")
-        fn_len, ex_len = struct.unpack_from("<HH", lh, 26)
-        name_bytes = neuro_io.fetch_http_range(FTRACT_ZIP_URL, lh_off + 30, lh_off + 29 + fn_len, timeout=30)
-        if not name_bytes.decode("utf-8", errors="replace").endswith(pathlib.Path(member_name).name):
-            raise RuntimeError("Local header filename mismatch")
-        data_start = lh_off + 30 + fn_len + ex_len
-        comp = neuro_io.fetch_http_range(FTRACT_ZIP_URL, data_start, data_start + comp_size - 1, timeout=60)
-        payload = neuro_io._decompress_zip_member(comp, method)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(payload)
-        return dest, comp_size
-    except Exception:
-        out = neuro_io.fetch_remote_zip_member(FTRACT_ZIP_URL, member_name, dest)
-        return out, int(out.stat().st_size)
+    out = neuro_io.fetch_remote_zip_member(
+        FTRACT_ZIP_URL,
+        member_name,
+        dest,
+        local_hdr_offset=lh_off,
+        comp_size=comp_size,
+        method=method,
+    )
+    return out, int(out.stat().st_size)
 
 
 def _parse_ftract_csv(path: pathlib.Path) -> Tuple[List[str], np.ndarray]:
@@ -103,25 +93,13 @@ def _parse_ftract_csv(path: pathlib.Path) -> Tuple[List[str], np.ndarray]:
 
 
 def _canon_label(label: str) -> str:
-    s = str(label).strip().lower()
-    s = s.replace("ctx-lh-", "l").replace("ctx-rh-", "r")
-    return s.replace("-", "").replace("_", "")
+    return canon_parcel_label(label)
 
 
 def _align_to_dk68(ftract_labels: List[str], mat: np.ndarray, dk_labels: List[str]) -> np.ndarray:
     """Reindex an F-TRACT ``(stim, rec)`` matrix onto TVB ``connectivity_68.zip`` order."""
-    idx_map = {_canon_label(lab): i for i, lab in enumerate(ftract_labels)}
-    n = len(dk_labels)
-    out = np.full((n, n), np.nan, dtype=np.float64)
-    for i, li in enumerate(dk_labels):
-        fi = idx_map.get(_canon_label(li))
-        if fi is None:
-            continue
-        for j, lj in enumerate(dk_labels):
-            fj = idx_map.get(_canon_label(lj))
-            if fj is not None:
-                out[i, j] = mat[fi, fj]
-    return out
+    aligned, _ = align_matrix_by_labels(ftract_labels, mat, dk_labels, fill=np.nan, warn_unmatched=False)
+    return aligned
 
 
 def _synthetic_ftract_dataset(dk_labels: List[str], seed: int = 42) -> Dict[str, object]:

@@ -457,6 +457,7 @@ struct ArenaPlan {
   bool can_skip_zero_c = false;
   bool can_2step_csr = false;
   bool all_subnets_fused_heun = false;
+  bool needs_out_zero = true;
   std::vector<uint8_t> subnet_can_fused_heun;
   std::vector<std::vector<uint8_t>> proj_ch_first_touch;
 

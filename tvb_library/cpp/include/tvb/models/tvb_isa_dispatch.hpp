@@ -20,6 +20,30 @@
 #include "tvb_dfuns.hpp"
 #include "tvb_model_registry.hpp"
 
+/// @brief B15-isolated POD mirror of `tvb::models::ExprProgram::Instr`.
+struct tvb_expr_instr_pod {
+  uint8_t op;
+  uint32_t dst;
+  uint32_t a;
+  uint32_t b;
+  uint32_t c;
+};
+
+/// @brief B15-isolated POD descriptor for `ExprProgram` multi-ISA evaluation.
+struct tvb_expr_vm_desc {
+  const tvb_expr_instr_pod *instrs;
+  const float *consts_f32;
+  const uint32_t *out_regs;
+  int n_instrs;
+  int n_const_instrs;
+  int n_parm_instrs;
+  int n_parm_compute_end;
+  int n_svar;
+  int n_regs;
+  int n_consts;
+  int strict_ieee;
+};
+
 #ifdef TVB_MULTI_ISA_X86
 extern "C" {
 int tvb_dfun_dispatch_w1_sse42(int model_id, int n_node, int n_modes,
@@ -163,6 +187,48 @@ void tvb_neural_ode_dfun_w16_avx2(const tvb_neural_ode_desc *desc,
                                   const float *weights, int n_node, int n_modes,
                                   const float *x, const float *c,
                                   const float *p, const float *lc, float *dx);
+
+int tvb_expr_vm_eval_w1_sse42(const tvb_expr_vm_desc *desc, float *dx,
+                              const float *x, int n_node, int n_modes,
+                              const float *c, const float *p, int n_parm,
+                              const float *lc, int n_lc, int n_cvar,
+                              double t_ms);
+int tvb_expr_vm_eval_w4_sse42(const tvb_expr_vm_desc *desc, float *dx,
+                              const float *x, int n_node, int n_modes,
+                              const float *c, const float *p, int n_parm,
+                              const float *lc, int n_lc, int n_cvar,
+                              double t_ms);
+int tvb_expr_vm_eval_w8_sse42(const tvb_expr_vm_desc *desc, float *dx,
+                              const float *x, int n_node, int n_modes,
+                              const float *c, const float *p, int n_parm,
+                              const float *lc, int n_lc, int n_cvar,
+                              double t_ms);
+int tvb_expr_vm_eval_w16_sse42(const tvb_expr_vm_desc *desc, float *dx,
+                               const float *x, int n_node, int n_modes,
+                               const float *c, const float *p, int n_parm,
+                               const float *lc, int n_lc, int n_cvar,
+                               double t_ms);
+
+int tvb_expr_vm_eval_w1_avx2(const tvb_expr_vm_desc *desc, float *dx,
+                             const float *x, int n_node, int n_modes,
+                             const float *c, const float *p, int n_parm,
+                             const float *lc, int n_lc, int n_cvar,
+                             double t_ms);
+int tvb_expr_vm_eval_w4_avx2(const tvb_expr_vm_desc *desc, float *dx,
+                             const float *x, int n_node, int n_modes,
+                             const float *c, const float *p, int n_parm,
+                             const float *lc, int n_lc, int n_cvar,
+                             double t_ms);
+int tvb_expr_vm_eval_w8_avx2(const tvb_expr_vm_desc *desc, float *dx,
+                             const float *x, int n_node, int n_modes,
+                             const float *c, const float *p, int n_parm,
+                             const float *lc, int n_lc, int n_cvar,
+                             double t_ms);
+int tvb_expr_vm_eval_w16_avx2(const tvb_expr_vm_desc *desc, float *dx,
+                              const float *x, int n_node, int n_modes,
+                              const float *c, const float *p, int n_parm,
+                              const float *lc, int n_lc, int n_cvar,
+                              double t_ms);
 }
 #endif
 
@@ -520,12 +586,58 @@ inline void eval_neural_ode_dfun(const tvb_neural_ode_desc *desc,
                                    n_node, n_modes, x, c, p, lc, dx);
 }
 
+/// @brief Evaluate `ExprProgram` using isolated SSE4.2/AVX2 kernels when available.
+/// @return Non-zero if handled by an isolated multi-ISA kernel, `0` to fall back to `ExprProgram::eval_simd`.
+template <int W>
+inline int eval_expr_vm_with_isa(IsaKind isa, const tvb_expr_vm_desc *desc,
+                                 float *dx, const float *x, int n_node,
+                                 int n_modes, const float *c, const float *p,
+                                 int n_parm, const float *lc, int n_lc,
+                                 int n_cvar, double t_ms = 0.0) {
+  (void)isa;
+#ifdef TVB_MULTI_ISA_X86
+  if (isa == IsaKind::Avx2) {
+    if constexpr (W == 1) {
+      return ::tvb_expr_vm_eval_w1_avx2(desc, dx, x, n_node, n_modes, c, p,
+                                        n_parm, lc, n_lc, n_cvar, t_ms);
+    } else if constexpr (W == 4) {
+      return ::tvb_expr_vm_eval_w4_avx2(desc, dx, x, n_node, n_modes, c, p,
+                                        n_parm, lc, n_lc, n_cvar, t_ms);
+    } else if constexpr (W == 8) {
+      return ::tvb_expr_vm_eval_w8_avx2(desc, dx, x, n_node, n_modes, c, p,
+                                        n_parm, lc, n_lc, n_cvar, t_ms);
+    } else if constexpr (W == 16) {
+      return ::tvb_expr_vm_eval_w16_avx2(desc, dx, x, n_node, n_modes, c, p,
+                                         n_parm, lc, n_lc, n_cvar, t_ms);
+    }
+  } else if (isa == IsaKind::Sse42) {
+    if constexpr (W == 1) {
+      return ::tvb_expr_vm_eval_w1_sse42(desc, dx, x, n_node, n_modes, c, p,
+                                         n_parm, lc, n_lc, n_cvar, t_ms);
+    } else if constexpr (W == 4) {
+      return ::tvb_expr_vm_eval_w4_sse42(desc, dx, x, n_node, n_modes, c, p,
+                                         n_parm, lc, n_lc, n_cvar, t_ms);
+    } else if constexpr (W == 8) {
+      return ::tvb_expr_vm_eval_w8_sse42(desc, dx, x, n_node, n_modes, c, p,
+                                         n_parm, lc, n_lc, n_cvar, t_ms);
+    } else if constexpr (W == 16) {
+      return ::tvb_expr_vm_eval_w16_sse42(desc, dx, x, n_node, n_modes, c, p,
+                                          n_parm, lc, n_lc, n_cvar, t_ms);
+    }
+  }
+#endif
+  (void)desc; (void)dx; (void)x; (void)n_node; (void)n_modes; (void)c;
+  (void)p; (void)n_parm; (void)lc; (void)n_lc; (void)n_cvar; (void)t_ms;
+  return 0;
+}
+
 namespace ir {
 using ::tvb::cpp_executor_supported;
 using ::tvb::dispatch_dfun_isa;
 using ::tvb::dispatch_dfun_isa_with_isa;
 using ::tvb::eval_dfun;
 using ::tvb::eval_dfun_with_isa;
+using ::tvb::eval_expr_vm_with_isa;
 using ::tvb::eval_heun_fused_with_isa;
 using ::tvb::eval_neural_ode_dfun;
 using ::tvb::eval_neural_ode_dfun_with_isa;

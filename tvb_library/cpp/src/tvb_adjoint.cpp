@@ -33,6 +33,122 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+
+namespace tvb::ir {
+
+void snapshot_monitor_typed(const MonitorEngine &eng,
+                            MonitorSnapshotSlot &dst,
+                            bool include_bold_history) {
+  std::visit(
+      [&](const auto &m) {
+        using T = std::decay_t<decltype(m)>;
+        if constexpr (std::is_same_v<T, PointMon>) {
+          if (!std::holds_alternative<PointSnap>(dst)) dst.emplace<PointSnap>();
+          std::get<PointSnap>(dst).m_step = m.m_step;
+        } else if constexpr (std::is_same_v<T, WindowAvgMon>) {
+          if (!std::holds_alternative<WindowAvgSnap>(dst)) {
+            dst.emplace<WindowAvgSnap>();
+          }
+          auto &s = std::get<WindowAvgSnap>(dst);
+          s.m_step = m.m_step;
+          s.accum_count = m.accum_count;
+          s.accum.assign(m.accum.begin(), m.accum.end());
+          s.classic_stock.assign(m.classic_stock.begin(), m.classic_stock.end());
+        } else if constexpr (std::is_same_v<T, HrfBoldMon>) {
+          if (!std::holds_alternative<HrfBoldSnap>(dst)) {
+            dst.emplace<HrfBoldSnap>();
+          }
+          auto &s = std::get<HrfBoldSnap>(dst);
+          s.m_step = m.m_step;
+          s.interim_cnt = m.interim_cnt_;
+          s.has_hist = include_bold_history;
+          if (include_bold_history) {
+            s.interim_stock.assign(m.interim_stock.begin(), m.interim_stock.end());
+            s.hrf_stock.assign(m.hrf_stock.begin(), m.hrf_stock.end());
+          } else {
+            s.interim_stock.clear();
+            s.hrf_stock.clear();
+          }
+        } else if constexpr (std::is_same_v<T, BwMon>) {
+          if (!std::holds_alternative<BwSnap>(dst)) dst.emplace<BwSnap>();
+          auto &s = std::get<BwSnap>(dst);
+          s.m_step = m.m_step;
+          s.closed_10ms = m.closed_10ms;
+          s.drive_count = m.drive_count;
+          s.bold_endpoints = m.bold_endpoints;
+          s.poisoned = m.poisoned;
+          s.poison_on_error = m.poison_on_error;
+          s.nodes.assign(m.nodes.begin(), m.nodes.end());
+        } else if constexpr (std::is_same_v<T, ProjectionMon>) {
+          if (!std::holds_alternative<ProjSnap>(dst)) dst.emplace<ProjSnap>();
+          auto &s = std::get<ProjSnap>(dst);
+          s.m_step = m.m_step;
+          s.accum_count = m.accum_count;
+          s.has_obsnoise = m.has_obsnoise;
+          s.accum.assign(m.accum.begin(), m.accum.end());
+          if (m.has_obsnoise) {
+            s.mt_state = m.mt_rng.get_state();
+            s.philox_key = m.philox_key;
+            s.philox_step = m.philox_step;
+            s.ou_eta.assign(m.ou_eta.begin(), m.ou_eta.end());
+          } else {
+            s.ou_eta.clear();
+          }
+        }
+      },
+      eng);
+}
+
+void restore_monitor_typed(MonitorEngine &eng,
+                           const MonitorSnapshotSlot &src) {
+  std::visit(
+      [&](auto &m) {
+        using T = std::decay_t<decltype(m)>;
+        if constexpr (std::is_same_v<T, PointMon>) {
+          m.m_step = std::get<PointSnap>(src).m_step;
+        } else if constexpr (std::is_same_v<T, WindowAvgMon>) {
+          const auto &s = std::get<WindowAvgSnap>(src);
+          m.m_step = s.m_step;
+          m.accum_count = s.accum_count;
+          std::copy(s.accum.begin(), s.accum.end(), m.accum.begin());
+          std::copy(s.classic_stock.begin(), s.classic_stock.end(),
+                    m.classic_stock.begin());
+        } else if constexpr (std::is_same_v<T, HrfBoldMon>) {
+          const auto &s = std::get<HrfBoldSnap>(src);
+          m.m_step = s.m_step;
+          m.interim_cnt_ = s.interim_cnt;
+          if (s.has_hist) {
+            std::copy(s.interim_stock.begin(), s.interim_stock.end(),
+                      m.interim_stock.begin());
+            std::copy(s.hrf_stock.begin(), s.hrf_stock.end(),
+                      m.hrf_stock.begin());
+          }
+        } else if constexpr (std::is_same_v<T, BwMon>) {
+          const auto &s = std::get<BwSnap>(src);
+          m.m_step = s.m_step;
+          m.closed_10ms = s.closed_10ms;
+          m.drive_count = s.drive_count;
+          m.bold_endpoints = s.bold_endpoints;
+          m.poisoned = s.poisoned;
+          m.poison_on_error = s.poison_on_error;
+          std::copy(s.nodes.begin(), s.nodes.end(), m.nodes.begin());
+        } else if constexpr (std::is_same_v<T, ProjectionMon>) {
+          const auto &s = std::get<ProjSnap>(src);
+          m.m_step = s.m_step;
+          m.accum_count = s.accum_count;
+          std::copy(s.accum.begin(), s.accum.end(), m.accum.begin());
+          if (s.has_obsnoise && m.has_obsnoise) {
+            m.mt_rng.set_state(s.mt_state);
+            m.philox_key = s.philox_key;
+            m.philox_step = s.philox_step;
+            std::copy(s.ou_eta.begin(), s.ou_eta.end(), m.ou_eta.begin());
+          }
+        }
+      },
+      eng);
+}
+
+}  // namespace tvb::ir
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -1680,7 +1796,7 @@ void AdjointRunner::allocate_working_storage() {
       slot.has_noise.assign(n_sn, 0u);
       slot.mt_states.resize(n_sn);
       slot.ou_etas.resize(n_sn);
-      slot.monitor_blobs.resize(n_mon);
+      slot.monitor_snaps.resize(n_mon);
       slot.emit_cursors.assign(n_mon, 0);
       for (size_t s = 0; s < n_sn; ++s) {
         slot.states[s].assign(states_[s].size(), 0.0f);
@@ -3198,8 +3314,8 @@ void AdjointRunner::save_checkpoint(int slot_idx, int seg_idx) {
     const size_t n_mon = work_plan_.monitors.size();
     const bool inc_bold_hist = cfg_.want_grad_monitor_params;
     for (size_t m = 0; m < n_mon; ++m) {
-      snapshot_monitor_engine_inplace(mon_engines_[m], slot.monitor_blobs[m],
-                                      inc_bold_hist);
+      snapshot_monitor_typed(mon_engines_[m], slot.monitor_snaps[m],
+                             inc_bold_hist);
     }
     slot.emit_cursors =
         in_initial_forward_ ? post_burn_emit_counts_ : recompute_emit_cursor_;
@@ -3238,7 +3354,7 @@ void AdjointRunner::restore_checkpoint(int slot_idx, int expected_seg_idx) {
     }
     const size_t n_mon = work_plan_.monitors.size();
     for (size_t m = 0; m < n_mon; ++m) {
-      restore_monitor_engine_inplace(mon_engines_[m], slot.monitor_blobs[m]);
+      restore_monitor_typed(mon_engines_[m], slot.monitor_snaps[m]);
     }
 
     recompute_emit_cursor_ = slot.emit_cursors;

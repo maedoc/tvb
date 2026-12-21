@@ -65,9 +65,10 @@ static void validate_sweep_config_basic(const SweepConfig &cfg) {
   if (cfg.n_sweep <= 0) {
     throw std::invalid_argument("SweepRunner: n_sweep must be > 0");
   }
-  if (cfg.width != 1 && cfg.width != 4 && cfg.width != 8 && cfg.width != 16) {
+  if (cfg.width != 0 && cfg.width != 1 && cfg.width != 4 && cfg.width != 8 &&
+      cfg.width != 16) {
     throw std::invalid_argument(
-        "SweepRunner: width must be one of {1, 4, 8, 16}");
+        "SweepRunner: width must be 0 (auto) or one of {1, 4, 8, 16}");
   }
   if (cfg.n_steps < 0) {
     throw std::invalid_argument("SweepRunner: n_steps must be >= 0");
@@ -560,12 +561,11 @@ static void compute_fastpath_eligibility(const CompiledNetwork &net,
     const CompiledSubnet &sn = net.subnets[s];
     const bool is_builtin_target =
         (sn.expr_program == nullptr &&
-         (sn.substep_policy != SubstepPolicy::None || sn.model_id == 0) &&
-         sn.n_svar > 0 && sn.n_svar <= 5 && sn.n_cvar > 0 && sn.n_cvar <= 2);
+         (((sn.substep_policy != SubstepPolicy::None || sn.model_id == 0) &&
+           sn.n_svar > 0 && sn.n_svar <= 5 && sn.n_cvar > 0 && sn.n_cvar <= 2) ||
+          (sn.model_id == 11 && sn.n_svar == 8 && sn.n_cvar == 1)));
     const bool is_expr_target =
-        (sn.expr_program != nullptr && !sn.expr_program->uses_time() &&
-         !sn.expr_program->uses_time_mod() && sn.n_svar > 0 &&
-         sn.n_svar <= 32 && sn.n_cvar >= 0 && sn.n_cvar <= 16);
+        (sn.expr_program != nullptr && sn.n_svar > 0 && sn.n_cvar >= 0);
     const bool heun_ok = (sn.integrator == IntegratorKind::Heun) ||
                          (sn.integrator == IntegratorKind::HeunStochastic &&
                           sn.noise.kind != NoiseKind::Multiplicative);
@@ -2162,6 +2162,19 @@ size_t SweepRunner::estimate_worker_bytes() const {
 
 void SweepRunner::validate_and_prepare() {
   sweep_detail::validate_sweep_config_basic(cfg_);
+  if (cfg_.width == 0) {
+    int max_nodes = 0;
+    for (const CompiledSubnet &sn : net_->subnets) {
+      if (sn.n_nodes > max_nodes) max_nodes = sn.n_nodes;
+    }
+    if (cfg_.n_sweep <= 4 && max_nodes >= 8) {
+      cfg_.width = 1;
+    } else if (cfg_.n_sweep < 8) {
+      cfg_.width = (cfg_.n_sweep <= 1) ? 1 : 4;
+    } else {
+      cfg_.width = 8;
+    }
+  }
   resolved_device_ =
       sweep_detail::resolve_sweep_execution_device(*net_, cfg_, *gpu_ctx_);
   sweep_detail::init_precomputed_subnet_metadata(*net_, *plan_, pre_);

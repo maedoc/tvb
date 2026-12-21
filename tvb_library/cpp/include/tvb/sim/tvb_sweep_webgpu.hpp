@@ -71,6 +71,16 @@ struct WebGpuRuntimeHooks {
       const std::vector<gpu_sweep::DynamicWgslShader> &dynamic_shaders,
       uint32_t *out_dst, uint32_t *flags_dst, uint32_t *mf_dst)>
       run_sweep_batch_dynamic;
+  /// Optional direct-scatter callback providing mapped staging views to avoid
+  /// intermediate host `out_buf`/`flags_buf`/`mf_buf` allocations and copies.
+  using DirectScatterFn = std::function<void(
+      const uint32_t *out_src, const uint32_t *flags_src,
+      const uint32_t *mf_src, size_t mf_src_base_word)>;
+  std::function<void(
+      const gpu_sweep::GpuPreparedBatchPlan &bp,
+      const std::vector<gpu_sweep::DynamicWgslShader> &dynamic_shaders,
+      const DirectScatterFn &scatter_cb)>
+      run_sweep_batch_direct;
   std::function<void(const gpu_sweep::GpuPreparedBatchPlan &bp, float *out_dst)>
       run_dl_tape_batch;                                            ///< Callback executing a DL tape batch on WebGPU.
 };
@@ -309,7 +319,8 @@ inline void execute_webgpu_groups(
   }
 
   const WebGpuRuntimeHooks hooks = snapshot_webgpu_runtime_hooks();
-  if (!hooks.run_sweep_batch && !hooks.run_sweep_batch_dynamic) {
+  if (!hooks.run_sweep_batch && !hooks.run_sweep_batch_dynamic &&
+      !hooks.run_sweep_batch_direct) {
     throw std::runtime_error(
         "WebGPU sweep backend is only available inside an Emscripten browser runtime");
   }
@@ -334,6 +345,27 @@ inline void execute_webgpu_groups(
   if (max_alloc == 0u) max_alloc = max_ssbo;
   if (dev_local == 0u) dev_local = max_alloc;
   if (max_wg_x == 0u) max_wg_x = 65535u;
+
+  if (hooks.run_sweep_batch_direct) {
+    gpu_sweep::execute_gpu_groups_with_direct_runner(
+        net, plan, cfg, pre, max_ssbo, max_alloc, dev_local, max_wg_x,
+        groups_to_run, completed_groups, result, check_interrupt_cb,
+        [&hooks](const gpu_sweep::ArenaPlan & /*ap*/,
+                 const gpu_sweep::GpuPreparedBatchPlan &bp,
+                 const gpu_sweep::DirectScatterCallback &scatter_cb) {
+          if (bp.dynamic_expr_models.empty()) {
+            const std::vector<gpu_sweep::DynamicWgslShader> empty_dyn;
+            hooks.run_sweep_batch_direct(bp, empty_dyn, scatter_cb);
+            return;
+          }
+          auto dyn_shaders =
+              detail::build_dynamic_wgsl_shaders(bp.dynamic_expr_models);
+          hooks.run_sweep_batch_direct(bp, dyn_shaders, scatter_cb);
+        },
+        /*override_b_cap=*/0u,
+        /*prebuilt_ap=*/nullptr);
+    return;
+  }
 
   gpu_sweep::execute_gpu_groups_with_runner(
       net, plan, cfg, pre, max_ssbo, max_alloc, dev_local, max_wg_x,

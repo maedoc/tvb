@@ -375,49 +375,62 @@ class ReducedWongWangExcInh(Model):
 
     def _numpy_dfun(self, state_variables, coupling, local_coupling=0.0):
         S = state_variables[:, :]
-
         c_0 = coupling[0, :]
+        p = self._promote_spatial_param
+        G = p(self.G, state_variables)
+        J_N = p(self.J_N, state_variables)
+        w_p = p(self.w_p, state_variables)
+        J_i = p(self.J_i, state_variables)
+        W_e = p(self.W_e, state_variables)
+        I_o = p(self.I_o, state_variables)
+        I_ext = p(self.I_ext, state_variables)
+        a_e = p(self.a_e, state_variables)
+        b_e = p(self.b_e, state_variables)
+        d_e = p(self.d_e, state_variables)
+        gamma_e = p(self.gamma_e, state_variables)
+        tau_e = p(self.tau_e, state_variables)
+        W_i = p(self.W_i, state_variables)
+        lamda = p(self.lamda, state_variables)
+        a_i = p(self.a_i, state_variables)
+        b_i = p(self.b_i, state_variables)
+        d_i = p(self.d_i, state_variables)
+        gamma_i = p(self.gamma_i, state_variables)
+        tau_i = p(self.tau_i, state_variables)
 
         # if applicable
         lc_0 = local_coupling * S[0]
 
-        coupling = self.G * self.J_N * (c_0 + lc_0)
+        cpl = G * J_N * (c_0 + lc_0)
 
-        J_N_S_e = self.J_N * S[0]
+        J_N_S_e = J_N * S[0]
 
-        x_e = (
-            self.w_p * J_N_S_e
-            - self.J_i * S[1]
-            + self.W_e * self.I_o
-            + coupling
-            + self.I_ext
-        )
+        x_e = w_p * J_N_S_e - J_i * S[1] + W_e * I_o + cpl + I_ext
 
-        x_e = self.a_e * x_e - self.b_e
-        du_e = self.d_e * x_e
+        x_e = a_e * x_e - b_e
+        du_e = d_e * x_e
         H_e = numpy.where(
             numpy.abs(du_e) < 1e-5,
-            1.0 / self.d_e + 0.5 * x_e,
+            1.0 / d_e + 0.5 * x_e,
             x_e / (1.0 - numpy.exp(-numpy.where(numpy.abs(du_e) < 1e-5, 1.0, du_e))),
         )
 
-        dS_e = -(S[0] / self.tau_e) + (1 - S[0]) * H_e * self.gamma_e
+        dS_e = -(S[0] / tau_e) + (1 - S[0]) * H_e * gamma_e
 
-        x_i = J_N_S_e - S[1] + self.W_i * self.I_o + self.lamda * coupling
+        x_i = J_N_S_e - S[1] + W_i * I_o + lamda * cpl
 
-        x_i = self.a_i * x_i - self.b_i
-        du_i = self.d_i * x_i
+        x_i = a_i * x_i - b_i
+        du_i = d_i * x_i
         H_i = numpy.where(
             numpy.abs(du_i) < 1e-5,
-            1.0 / self.d_i + 0.5 * x_i,
+            1.0 / d_i + 0.5 * x_i,
             x_i / (1.0 - numpy.exp(-numpy.where(numpy.abs(du_i) < 1e-5, 1.0, du_i))),
         )
 
-        dS_i = -(S[1] / self.tau_i) + H_i * self.gamma_i
+        dS_i = -(S[1] / tau_i) + H_i * gamma_i
 
         derivative = numpy.array([dS_e, dS_i])
 
-        return derivative
+        return self._check_dfun_shape(state_variables, derivative)
 
     def dfun(self, x, c, local_coupling=0.0, **kwargs):
         r"""
@@ -433,6 +446,8 @@ class ReducedWongWangExcInh(Model):
                  \dot{S}_{ik} &= -\dfrac{S_{ik}}{\tau_i} + \gamma_iH(x_{ik}) \\
 
         """
+        if x.ndim == 3 and x.shape[2] > 1:
+            return self._numpy_dfun(x, c, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_wong_wang_exc_inh)
         if nb_dfun is None:
             return self._numpy_dfun(x, c, local_coupling)
@@ -461,7 +476,7 @@ class ReducedWongWangExcInh(Model):
             _numba_param_1d(self.I_o),
             _numba_param_1d(self.I_ext),
         )
-        return deriv.T[..., numpy.newaxis]
+        return self._check_dfun_shape(x, deriv.T[..., numpy.newaxis])
 
 
 @functools.lru_cache(maxsize=1)

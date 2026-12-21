@@ -153,7 +153,7 @@ void bind_sweep(nanobind::module_ &m_ir) {
             tmp.feature_t_end = feature_t_end;
             new (self) SweepConfig(std::move(tmp));
           },
-          nb::arg("n_sweep") = 1, nb::arg("width") = 8,
+          nb::arg("n_sweep") = 1, nb::arg("width") = 0,
           nb::arg("n_threads") = 0, nb::arg("n_steps") = 0,
           nb::arg("retain_traces") = true, nb::arg("shared_noise") = false,
           nb::arg("seed") = nb::none(), nb::arg("feature_names") = nb::none(),

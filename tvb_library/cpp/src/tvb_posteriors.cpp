@@ -265,7 +265,8 @@ inline void validate_slots_and_defaults(
       }
       case CppFitSlotKind::ProjWeightsDirect:
       case CppFitSlotKind::ProjWeightsAdditive:
-      case CppFitSlotKind::ProjWeightsMultiplicative: {
+      case CppFitSlotKind::ProjWeightsMultiplicative:
+      case CppFitSlotKind::ProjWeightsLinearScale: {
         if (sl.index < 0 ||
             static_cast<size_t>(sl.index) >= net.projections.size()) {
           throw std::invalid_argument(
@@ -437,7 +438,8 @@ CppFitPosterior::CppFitPosterior(CppFitPosteriorConfig cfg) : cfg_(std::move(cfg
       }
       if (!sl.base_values.empty() &&
           (sl.kind == CppFitSlotKind::ProjWeightsAdditive ||
-           sl.kind == CppFitSlotKind::ProjWeightsMultiplicative)) {
+           sl.kind == CppFitSlotKind::ProjWeightsMultiplicative ||
+           sl.kind == CppFitSlotKind::ProjWeightsLinearScale)) {
         if (sl.base_values.size() != static_cast<size_t>(len)) {
           throw std::invalid_argument(
               "CppFitPosterior: base_values length mismatch");
@@ -1042,7 +1044,8 @@ bool CppFitPosterior::build_seed_config(
         }
         case CppFitSlotKind::ProjWeightsDirect:
         case CppFitSlotKind::ProjWeightsAdditive:
-        case CppFitSlotKind::ProjWeightsMultiplicative: {
+        case CppFitSlotKind::ProjWeightsMultiplicative:
+        case CppFitSlotKind::ProjWeightsLinearScale: {
           if (compute_grad) cfg_out.want_grad_proj_weights = true;
           auto &we = eff_weights_out[si];
           we.resize(static_cast<size_t>(len));
@@ -1064,6 +1067,19 @@ bool CppFitPosterior::build_seed_config(
                       ? sl.base_values[static_cast<size_t>(k)]
                       : 0.0;
               const double w = base + th[k];
+              we[static_cast<size_t>(k)] = w;
+              if (!fit_post_detail::to_finite_f32(
+                      w, ov.values[static_cast<size_t>(k)])) {
+                return false;
+              }
+            }
+          } else if (sl.kind == CppFitSlotKind::ProjWeightsLinearScale) {
+            for (int k = 0; k < len; ++k) {
+              const double base =
+                  (static_cast<size_t>(k) < sl.base_values.size())
+                      ? sl.base_values[static_cast<size_t>(k)]
+                      : 0.0;
+              const double w = base * th[k];
               we[static_cast<size_t>(k)] = w;
               if (!fit_post_detail::to_finite_f32(
                       w, ov.values[static_cast<size_t>(k)])) {
@@ -1372,6 +1388,25 @@ void CppFitPosterior::accumulate_adjoint_theta_grad(
           for (int k = 0; k < len; ++k) {
             const size_t uk = static_cast<size_t>(k);
             if (mk[uk] != 0u) g_sl[k] += scale * gv[uk] * we[uk];
+          }
+          break;
+        }
+        case CppFitSlotKind::ProjWeightsLinearScale: {
+          if (sl.index < 0 ||
+              static_cast<size_t>(sl.index) >= adj.grad_proj_weights.size()) {
+            throw std::runtime_error(
+                "CppFitPosterior: grad_proj_weights index out of range");
+          }
+          const auto &gv = adj.grad_proj_weights[static_cast<size_t>(sl.index)];
+          if (static_cast<size_t>(len) > gv.size()) {
+            throw std::runtime_error(
+                "CppFitPosterior: linear-scale grad_proj_weights length mismatch");
+          }
+          for (int k = 0; k < len; ++k) {
+            const size_t uk = static_cast<size_t>(k);
+            const double base =
+                (uk < sl.base_values.size()) ? sl.base_values[uk] : 0.0;
+            g_sl[k] += scale * gv[uk] * base;
           }
           break;
         }

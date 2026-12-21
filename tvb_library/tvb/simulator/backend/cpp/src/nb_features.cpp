@@ -29,6 +29,7 @@
 #include "nb_binding_common.hpp"
 
 #include "../tvb_features.hpp"
+#include "tvb/core/parallel_for.hpp"
 #include "tvb/sim/tvb_balloon_windkessel.hpp"
 #include "tvb_enums.hpp"
 #include "tvb_feature_registry.hpp"
@@ -361,89 +362,132 @@ inline double ks_lz76_norm_1d(const uint8_t *s, size_t n) noexcept {
 }
 
 template <typename T>
-void bw_eval_series_clamped_euler(
-    const T *x_ptr, size_t n_t, size_t n_nodes, size_t node_idx, double dt_s,
-    int n_sub, double inv_tau_s, double inv_tau_f, double inv_tau_o,
-    double inv_alpha, double rho, double log_unex, double v0, double k1,
-    double k2, double k3, double drive_baseline, double drive_scale,
-    size_t step, size_t n_out, double *out_ptr) {
+void bw_eval_batch_clamped_euler(
+    const T *x_ptr, size_t n_t, size_t n_nodes, double dt_s, int n_sub,
+    double kappa, double gamma, double inv_tau_o, double inv_alpha, double rho,
+    double log_unex, double v0, double k1, double k2, double k3,
+    double drive_baseline, double drive_scale, size_t step, size_t n_out,
+    double *out_ptr) {
   const double h = dt_s / static_cast<double>(n_sub);
-  double s = 0.0;
-  double f = 1.0;
-  double v = 1.0;
-  double q = 1.0;
+  const double inv_tau_s = kappa;
+  const double inv_tau_f = gamma;
+  std::vector<double> s_buf(n_nodes, 0.0);
+  std::vector<double> f_buf(n_nodes, 1.0);
+  std::vector<double> v_buf(n_nodes, 1.0);
+  std::vector<double> q_buf(n_nodes, 1.0);
+  double *__restrict s_arr = s_buf.data();
+  double *__restrict f_arr = f_buf.data();
+  double *__restrict v_arr = v_buf.data();
+  double *__restrict q_arr = q_buf.data();
   size_t out_t = 0u;
   for (size_t t = 0u; t < n_t; ++t) {
-    const double u =
-        drive_scale * (static_cast<double>(x_ptr[t * n_nodes + node_idx]) -
-                       drive_baseline);
-    for (int sub = 0; sub < n_sub; ++sub) {
-      const double v_pow = std::exp(inv_alpha * std::log(v));
-      const double ds = u - inv_tau_s * s - inv_tau_f * (f - 1.0);
-      const double df = s;
-      const double dv = inv_tau_o * (f - v_pow);
-      const double out_o2 = f * (-std::expm1(log_unex / f)) / rho;
-      const double dq = inv_tau_o * (out_o2 - v_pow * (q / v));
-      s += h * ds;
-      f += h * df;
-      if (f < 1e-3) f = 1e-3;
-      else if (f > 50.0) f = 50.0;
-      v += h * dv;
-      if (v < 1e-3) v = 1e-3;
-      else if (v > 50.0) v = 50.0;
-      q += h * dq;
-      if (q < 0.0) q = 0.0;
-      else if (q > 50.0) q = 50.0;
+    const T *__restrict x_row = x_ptr + t * n_nodes;
+    for (size_t j = 0u; j < n_nodes; ++j) {
+      const double u =
+          drive_scale * (static_cast<double>(x_row[j]) - drive_baseline);
+      double s = s_arr[j];
+      double f = f_arr[j];
+      double v = v_arr[j];
+      double q = q_arr[j];
+      for (int sub = 0; sub < n_sub; ++sub) {
+        const double v_pow = std::exp(inv_alpha * std::log(v));
+        const double ds = u - inv_tau_s * s - inv_tau_f * (f - 1.0);
+        const double df = s;
+        const double dv = inv_tau_o * (f - v_pow);
+        const double out_o2 = f * (-std::expm1(log_unex / f)) / rho;
+        const double dq = inv_tau_o * (out_o2 - v_pow * (q / v));
+        s += h * ds;
+        f += h * df;
+        if (f < 1e-3) f = 1e-3;
+        else if (f > 50.0) f = 50.0;
+        v += h * dv;
+        if (v < 1e-3) v = 1e-3;
+        else if (v > 50.0) v = 50.0;
+        q += h * dq;
+        if (q < 0.0) q = 0.0;
+        else if (q > 50.0) q = 50.0;
+      }
+      s_arr[j] = s;
+      f_arr[j] = f;
+      v_arr[j] = v;
+      q_arr[j] = q;
     }
     if ((t % step) == 0u && out_t < n_out) {
-      out_ptr[out_t * n_nodes + node_idx] =
-          v0 * (k1 * (1.0 - q) + k2 * (1.0 - q / v) + k3 * (1.0 - v));
+      double *__restrict out_row = out_ptr + out_t * n_nodes;
+      for (size_t j = 0u; j < n_nodes; ++j) {
+        const double v = v_arr[j];
+        const double q = q_arr[j];
+        out_row[j] =
+            v0 * (k1 * (1.0 - q) + k2 * (1.0 - q / v) + k3 * (1.0 - v));
+      }
       ++out_t;
     }
   }
 }
 
 template <typename T>
-void bw_eval_series_rk4(
-    const T *x_ptr, size_t n_t, size_t n_nodes, size_t node_idx, double dt_s,
-    int n_sub, const ::tvb::balloon_windkessel::Parameters &p, double k1,
-    double k2, double k3, double drive_baseline, double drive_scale,
-    size_t step, size_t n_out, double *out_ptr) {
+void bw_eval_batch_rk4(
+    const T *x_ptr, size_t n_t, size_t n_nodes, double dt_s, int n_sub,
+    const ::tvb::balloon_windkessel::Parameters &p, double k1, double k2,
+    double k3, double drive_baseline, double drive_scale, size_t step,
+    size_t n_out, double *out_ptr) {
   namespace bw = ::tvb::balloon_windkessel;
   const double h = dt_s / static_cast<double>(n_sub);
   const double inv_alpha = 1.0 / p.grubb_exponent;
   const double log_unex = std::log1p(-p.resting_extraction);
-  bw::State x{};
+  std::vector<double> s_buf(n_nodes, 0.0);
+  std::vector<double> f_buf(n_nodes, 1.0);
+  std::vector<double> v_buf(n_nodes, 1.0);
+  std::vector<double> q_buf(n_nodes, 1.0);
+  std::vector<uint8_t> valid_buf(n_nodes, 1u);
+  double *__restrict s_arr = s_buf.data();
+  double *__restrict f_arr = f_buf.data();
+  double *__restrict v_arr = v_buf.data();
+  double *__restrict q_arr = q_buf.data();
+  uint8_t *__restrict valid_arr = valid_buf.data();
   size_t out_t = 0u;
   for (size_t t = 0u; t < n_t; ++t) {
-    const double u =
-        drive_scale * (static_cast<double>(x_ptr[t * n_nodes + node_idx]) -
-                       drive_baseline);
-    bool valid = true;
-    for (int sub = 0; sub < n_sub; ++sub) {
-      if (!bw::detail::valid_state(x)) {
-        valid = false;
-        break;
+    const T *__restrict x_row = x_ptr + t * n_nodes;
+    for (size_t j = 0u; j < n_nodes; ++j) {
+      if (!valid_arr[j]) continue;
+      bw::State x{s_arr[j], f_arr[j], v_arr[j], q_arr[j]};
+      const double u =
+          drive_scale * (static_cast<double>(x_row[j]) - drive_baseline);
+      bool valid = true;
+      for (int sub = 0; sub < n_sub; ++sub) {
+        if (!bw::detail::valid_state(x)) {
+          valid = false;
+          break;
+        }
+        const auto a = bw::detail::derivative(x, p, u, inv_alpha, log_unex);
+        const auto at_b = bw::detail::shift(x, 0.5 * h, a);
+        if (!bw::detail::valid_state(at_b)) { valid = false; break; }
+        const auto b = bw::detail::derivative(at_b, p, u, inv_alpha, log_unex);
+        const auto at_c = bw::detail::shift(x, 0.5 * h, b);
+        if (!bw::detail::valid_state(at_c)) { valid = false; break; }
+        const auto c = bw::detail::derivative(at_c, p, u, inv_alpha, log_unex);
+        const auto at_d = bw::detail::shift(x, h, c);
+        if (!bw::detail::valid_state(at_d)) { valid = false; break; }
+        const auto d = bw::detail::derivative(at_d, p, u, inv_alpha, log_unex);
+        x = bw::detail::shift(x, h / 6.0, bw::detail::rk4_slopes(a, b, c, d));
       }
-      const auto a = bw::detail::derivative(x, p, u, inv_alpha, log_unex);
-      const auto at_b = bw::detail::shift(x, 0.5 * h, a);
-      if (!bw::detail::valid_state(at_b)) { valid = false; break; }
-      const auto b = bw::detail::derivative(at_b, p, u, inv_alpha, log_unex);
-      const auto at_c = bw::detail::shift(x, 0.5 * h, b);
-      if (!bw::detail::valid_state(at_c)) { valid = false; break; }
-      const auto c = bw::detail::derivative(at_c, p, u, inv_alpha, log_unex);
-      const auto at_d = bw::detail::shift(x, h, c);
-      if (!bw::detail::valid_state(at_d)) { valid = false; break; }
-      const auto d = bw::detail::derivative(at_d, p, u, inv_alpha, log_unex);
-      x = bw::detail::shift(x, h / 6.0, bw::detail::rk4_slopes(a, b, c, d));
+      valid_arr[j] = (valid && bw::detail::valid_state(x)) ? 1u : 0u;
+      s_arr[j] = x.signal;
+      f_arr[j] = x.inflow;
+      v_arr[j] = x.volume;
+      q_arr[j] = x.deoxy;
     }
     if ((t % step) == 0u && out_t < n_out) {
-      out_ptr[out_t * n_nodes + node_idx] =
-          valid && bw::detail::valid_state(x)
-              ? p.resting_blood_volume *
-                    (k1 * (1.0 - x.deoxy) + k2 * (1.0 - x.deoxy / x.volume) +
-                     k3 * (1.0 - x.volume))
-              : std::numeric_limits<double>::quiet_NaN();
+      double *__restrict out_row = out_ptr + out_t * n_nodes;
+      for (size_t j = 0u; j < n_nodes; ++j) {
+        out_row[j] =
+            valid_arr[j]
+                ? p.resting_blood_volume *
+                      (k1 * (1.0 - q_arr[j]) +
+                       k2 * (1.0 - q_arr[j] / v_arr[j]) +
+                       k3 * (1.0 - v_arr[j]))
+                : std::numeric_limits<double>::quiet_NaN();
+      }
       ++out_t;
     }
   }
@@ -453,7 +497,9 @@ nb::tuple apply_balloon_windkessel_batch_impl(
     nb::object neural_obj, double dt_ms, nb::object tr_ms_obj, double kappa,
     double gamma, double tau, double alpha, double rho, double v0, double k1,
     double k2, double k3, double epsilon, double drive_baseline,
-    double drive_scale, int substeps, const std::string &scheme) {
+    double drive_scale, int substeps, const std::string &scheme,
+    nb::object preset_obj, nb::object readout_obj) {
+  namespace bw = ::tvb::balloon_windkessel;
   if (!(dt_ms > 0.0) || !std::isfinite(dt_ms)) {
     throw std::invalid_argument(
         "apply_balloon_windkessel_batch: dt_ms must be finite and > 0");
@@ -463,6 +509,63 @@ nb::tuple apply_balloon_windkessel_batch_impl(
   if (!use_rk4 && !use_euler) {
     throw std::invalid_argument(
         "apply_balloon_windkessel_batch: scheme must be 'clamped_euler' or 'rk4'");
+  }
+  bw::Readout readout_kind = bw::Readout::Stephan2007;
+  bool override_readout_coeffs = false;
+  double nu0 = 40.3;
+  double r0 = 25.0;
+  double te_s = 0.04;
+  if (!preset_obj.is_none()) {
+    const std::string preset_name = nb::cast<std::string>(preset_obj);
+    bw::Parameters pr{};
+    if (preset_name == "tvb_legacy_bw") {
+      pr = bw::kPresetTvbLegacyBw;
+    } else if (preset_name == "stephan2007_3t") {
+      pr = bw::kPresetStephan2007_3T;
+    } else if (preset_name == "friston2003_15t") {
+      pr = bw::kPresetFriston2003_15T;
+    } else {
+      throw std::invalid_argument(
+          "apply_balloon_windkessel_batch: unknown preset '" + preset_name +
+          "' (expected 'tvb_legacy_bw', 'stephan2007_3t', or 'friston2003_15t')");
+    }
+    kappa = 1.0 / pr.signal_decay_s;
+    gamma = 1.0 / pr.flow_feedback_s2;
+    tau = pr.transit_time_s;
+    alpha = pr.grubb_exponent;
+    rho = pr.resting_extraction;
+    epsilon = pr.intravascular_ratio;
+    nu0 = pr.frequency_offset_hz;
+    r0 = pr.relaxation_rate_per_s;
+    te_s = pr.echo_time_s;
+    v0 = pr.resting_blood_volume;
+    readout_kind = pr.readout;
+    override_readout_coeffs = true;
+  }
+  if (!readout_obj.is_none()) {
+    const std::string rname = nb::cast<std::string>(readout_obj);
+    if (rname == "stephan2007") {
+      readout_kind = bw::Readout::Stephan2007;
+    } else if (rname == "obata2004") {
+      readout_kind = bw::Readout::Obata2004;
+    } else {
+      throw std::invalid_argument(
+          "apply_balloon_windkessel_batch: unknown readout '" + rname +
+          "' (expected 'stephan2007' or 'obata2004')");
+    }
+    override_readout_coeffs = true;
+  }
+  if (override_readout_coeffs) {
+    if (readout_kind == bw::Readout::Obata2004) {
+      k1 = 7.0 * rho;
+      k2 = 2.0;
+      k3 = 2.0 * rho - 0.2;
+    } else {
+      const double e_te = rho * te_s;
+      k1 = 4.3 * nu0 * e_te;
+      k2 = epsilon * r0 * e_te;
+      k3 = 1.0 - epsilon;
+    }
   }
   if (!(tau > 0.0) || !std::isfinite(tau) || !(alpha > 0.0) ||
       !std::isfinite(alpha) || !(rho > 0.0 && rho < 1.0) ||
@@ -541,36 +644,38 @@ nb::tuple apply_balloon_windkessel_batch_impl(
   const double inv_alpha = 1.0 / alpha;
   const double inv_tau_o = 1.0 / tau;
   const double log_unex = std::log1p(-rho);
-  ::tvb::balloon_windkessel::Parameters p{};
+  bw::Parameters p{};
   p.signal_decay_s = 1.0 / kappa;
   p.flow_feedback_s2 = 1.0 / gamma;
   p.transit_time_s = tau;
   p.grubb_exponent = alpha;
   p.resting_extraction = rho;
   p.intravascular_ratio = epsilon;
+  p.frequency_offset_hz = nu0;
+  p.relaxation_rate_per_s = r0;
+  p.echo_time_s = te_s;
   p.resting_blood_volume = v0;
+  p.readout = readout_kind;
 
   auto run_typed = [&](const auto *base_ptr) {
     nb::gil_scoped_release nogil;
     const size_t in_batch_stride = n_t * n_nodes;
     const size_t out_batch_stride = n_out * n_nodes;
-    for (size_t b = 0u; b < n_batch; ++b) {
-      const auto *xb = base_ptr + b * in_batch_stride;
-      double *ob = bold_vec.data() + b * out_batch_stride;
-      if (use_euler) {
-        for (size_t j = 0u; j < n_nodes; ++j) {
-          bw_eval_series_clamped_euler(
-              xb, n_t, n_nodes, j, dt_s, n_sub, kappa, gamma, inv_tau_o,
-              inv_alpha, rho, log_unex, v0, k1, k2, k3, drive_baseline,
-              drive_scale, step, n_out, ob);
-        }
-      } else {
-        for (size_t j = 0u; j < n_nodes; ++j) {
-          bw_eval_series_rk4(xb, n_t, n_nodes, j, dt_s, n_sub, p, k1, k2, k3,
-                             drive_baseline, drive_scale, step, n_out, ob);
-        }
-      }
-    }
+    ::tvb::core::parallel_for_index(
+        static_cast<int64_t>(n_batch), /*n_threads=*/0, [&](int64_t bi) {
+          const size_t b = static_cast<size_t>(bi);
+          const auto *xb = base_ptr + b * in_batch_stride;
+          double *ob = bold_vec.data() + b * out_batch_stride;
+          if (use_euler) {
+            bw_eval_batch_clamped_euler(
+                xb, n_t, n_nodes, dt_s, n_sub, kappa, gamma, inv_tau_o,
+                inv_alpha, rho, log_unex, v0, k1, k2, k3, drive_baseline,
+                drive_scale, step, n_out, ob);
+          } else {
+            bw_eval_batch_rk4(xb, n_t, n_nodes, dt_s, n_sub, p, k1, k2, k3,
+                              drive_baseline, drive_scale, step, n_out, ob);
+          }
+        });
   };
 
   if (is_f32) {
@@ -1490,7 +1595,8 @@ void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
       nb::arg("k2") = 1.0 * 25.0 * 0.4 * 0.04, nb::arg("k3") = 0.0,
       nb::arg("epsilon") = 1.0, nb::arg("drive_baseline") = 0.0,
       nb::arg("drive_scale") = 1.0, nb::arg("substeps") = 1,
-      nb::arg("scheme") = "clamped_euler");
+      nb::arg("scheme") = "clamped_euler", nb::arg("preset") = nb::none(),
+      nb::arg("readout") = nb::none());
 
 }
 

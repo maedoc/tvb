@@ -1100,10 +1100,349 @@ FeatureVjp2dResult vjp_median_abs_dev_2d(const double *y, size_t T, size_t C,
   return res;
 }
 
+// ---------------------------------------------------------------------------
+// Single-pass forward caches & backward pullbacks (FIT-4)
+// ---------------------------------------------------------------------------
+
+struct WelchPsdCache {
+  size_t T = 0u;
+  size_t C = 0u;
+  size_t nperseg = 0u;
+  size_t step = 0u;
+  size_t n_seg = 0u;
+  size_t n_freqs = 0u;
+  double base_norm = 0.0;
+  std::vector<double> win;
+  std::vector<double> freqs;
+  std::vector<double> psd;
+  std::vector<std::complex<double>> all_spec;  // (C, n_seg, n_freqs)
+};
+
+WelchPsdCache welch_psd_forward_cache(const double *y, size_t T, size_t C,
+                                      size_t nperseg, size_t noverlap,
+                                      double fs) {
+  if (T == 0u || C == 0u || nperseg == 0u || nperseg > T ||
+      noverlap >= nperseg || !(fs > 0.0 && std::isfinite(fs))) {
+    throw std::invalid_argument("welch_psd_vjp: invalid window/step/fs");
+  }
+  WelchPsdCache cache;
+  cache.T = T;
+  cache.C = C;
+  cache.nperseg = nperseg;
+  cache.step = nperseg - noverlap;
+  cache.n_seg = (T - nperseg) / cache.step + 1u;
+  cache.n_freqs = nperseg / 2u + 1u;
+
+  cache.win.resize(nperseg);
+  constexpr double kPi = 3.1415926535897932384626433832795;
+  double win_sq_sum = 0.0;
+  for (size_t n = 0u; n < nperseg; ++n) {
+    cache.win[n] = (nperseg > 1u)
+                       ? (0.5 * (1.0 - std::cos(2.0 * kPi *
+                                                static_cast<double>(n) /
+                                                static_cast<double>(nperseg))))
+                       : 1.0;
+    win_sq_sum += cache.win[n] * cache.win[n];
+  }
+  cache.base_norm =
+      1.0 / (fs * win_sq_sum * static_cast<double>(cache.n_seg));
+  cache.freqs.resize(cache.n_freqs);
+  for (size_t f = 0u; f < cache.n_freqs; ++f) {
+    cache.freqs[f] =
+        static_cast<double>(f) * fs / static_cast<double>(nperseg);
+  }
+  cache.psd.assign(cache.n_freqs * C, 0.0);
+  cache.all_spec.resize(C * cache.n_seg * cache.n_freqs);
+
+  std::vector<double> seg(nperseg);
+  std::vector<std::complex<double>> spec;
+  for (size_t c = 0u; c < C; ++c) {
+    for (size_t s = 0u; s < cache.n_seg; ++s) {
+      const size_t t0 = s * cache.step;
+      for (size_t n = 0u; n < nperseg; ++n) {
+        seg[n] = y[(t0 + n) * C + c] * cache.win[n];
+      }
+      tvb::fit::feat::detail::rfft_forward(seg.data(), nperseg, spec);
+      std::complex<double> *dst =
+          cache.all_spec.data() + (c * cache.n_seg + s) * cache.n_freqs;
+      for (size_t f = 0u; f < cache.n_freqs; ++f) {
+        dst[f] = spec[f];
+        const double one_sided =
+            (f == 0u || (f + 1u == cache.n_freqs && (nperseg % 2u) == 0u))
+                ? 1.0
+                : 2.0;
+        const double mag2 =
+            spec[f].real() * spec[f].real() + spec[f].imag() * spec[f].imag();
+        cache.psd[f * C + c] += one_sided * cache.base_norm * mag2;
+      }
+    }
+  }
+  return cache;
+}
+
+std::vector<double> welch_psd_backward(const WelchPsdCache &cache,
+                                       const double *grad_psd) {
+  std::vector<double> grad_input(cache.T * cache.C, 0.0);
+  if (grad_psd == nullptr) return grad_input;
+  std::vector<double> seg_grad(cache.nperseg);
+  std::vector<std::complex<double>> gspec(cache.n_freqs);
+  for (size_t c = 0u; c < cache.C; ++c) {
+    for (size_t s = 0u; s < cache.n_seg; ++s) {
+      const size_t t0 = s * cache.step;
+      const std::complex<double> *spec =
+          cache.all_spec.data() + (c * cache.n_seg + s) * cache.n_freqs;
+      for (size_t f = 0u; f < cache.n_freqs; ++f) {
+        const double one_sided =
+            (f == 0u || (f + 1u == cache.n_freqs && (cache.nperseg % 2u) == 0u))
+                ? 1.0
+                : 2.0;
+        const double w =
+            grad_psd[f * cache.C + c] * one_sided * cache.base_norm * 2.0;
+        gspec[f] = w * spec[f];
+      }
+      std::fill(seg_grad.begin(), seg_grad.end(), 0.0);
+      tvb::fit::feat::detail::rfft_backward(gspec.data(), cache.nperseg,
+                                            seg_grad.data());
+      for (size_t n = 0u; n < cache.nperseg; ++n) {
+        grad_input[(t0 + n) * cache.C + c] += seg_grad[n] * cache.win[n];
+      }
+    }
+  }
+  return grad_input;
+}
+
+struct CoherenceCache {
+  size_t T = 0u;
+  size_t C = 0u;
+  size_t nperseg = 0u;
+  size_t step = 0u;
+  size_t n_seg = 0u;
+  size_t n_freqs = 0u;
+  size_t n_pairs = 0u;
+  double eps = 1e-12;
+  std::vector<double> win;
+  std::vector<double> freqs;
+  std::vector<double> coherence;
+  std::vector<std::complex<double>> all_spec;  // (n_seg, C, F)
+  std::vector<double> pxx;                     // (C, F)
+  std::vector<std::complex<double>> pxy;       // (M, F)
+};
+
+CoherenceCache spectral_coherence_forward_cache(const double *y, size_t T,
+                                                size_t C, size_t nperseg,
+                                                size_t noverlap, double fs,
+                                                double eps) {
+  if (T == 0u || C < 2u || nperseg == 0u || nperseg > T ||
+      noverlap >= nperseg || !(fs > 0.0 && std::isfinite(fs)) ||
+      !(eps > 0.0 && std::isfinite(eps))) {
+    throw std::invalid_argument("spectral_coherence_vjp: invalid arguments");
+  }
+  CoherenceCache cache;
+  cache.T = T;
+  cache.C = C;
+  cache.nperseg = nperseg;
+  cache.step = nperseg - noverlap;
+  cache.n_seg = (T - nperseg) / cache.step + 1u;
+  cache.n_freqs = nperseg / 2u + 1u;
+  cache.n_pairs = tvb::fit::feat::detail::checked_pair_count(
+      C, "spectral_coherence_vjp");
+  cache.eps = eps;
+
+  cache.win.resize(nperseg);
+  constexpr double kPi = 3.1415926535897932384626433832795;
+  for (size_t n = 0u; n < nperseg; ++n) {
+    cache.win[n] = (nperseg > 1u)
+                       ? (0.5 * (1.0 - std::cos(2.0 * kPi *
+                                                static_cast<double>(n) /
+                                                static_cast<double>(nperseg))))
+                       : 1.0;
+  }
+  const size_t F = cache.n_freqs;
+  const size_t M = cache.n_pairs;
+  cache.freqs.resize(F);
+  for (size_t f = 0u; f < F; ++f) {
+    cache.freqs[f] =
+        static_cast<double>(f) * fs / static_cast<double>(nperseg);
+  }
+  cache.coherence.assign(F * M, 0.0);
+  cache.all_spec.resize(cache.n_seg * C * F);
+  cache.pxx.assign(C * F, 0.0);
+  std::vector<double> seg(nperseg);
+  std::vector<std::complex<double>> spec;
+  for (size_t s = 0u; s < cache.n_seg; ++s) {
+    const size_t t0 = s * cache.step;
+    for (size_t c = 0u; c < C; ++c) {
+      for (size_t n = 0u; n < nperseg; ++n) {
+        seg[n] = y[(t0 + n) * C + c] * cache.win[n];
+      }
+      tvb::fit::feat::detail::rfft_forward(seg.data(), nperseg, spec);
+      for (size_t f = 0u; f < F; ++f) {
+        cache.all_spec[(s * C + c) * F + f] = spec[f];
+        cache.pxx[c * F + f] +=
+            spec[f].real() * spec[f].real() + spec[f].imag() * spec[f].imag();
+      }
+    }
+  }
+  cache.pxy.assign(M * F, {0.0, 0.0});
+  for (size_t s = 0u; s < cache.n_seg; ++s) {
+    size_t p = 0u;
+    for (size_t i = 1u; i < C; ++i) {
+      for (size_t j = 0u; j < i; ++j) {
+        for (size_t f = 0u; f < F; ++f) {
+          const auto &Xi = cache.all_spec[(s * C + i) * F + f];
+          const auto &Xj = cache.all_spec[(s * C + j) * F + f];
+          cache.pxy[p * F + f] += Xi * std::conj(Xj);
+        }
+        ++p;
+      }
+    }
+  }
+  const double eps2 = eps * eps;
+  for (size_t f = 0u; f < F; ++f) {
+    size_t p = 0u;
+    for (size_t i = 1u; i < C; ++i) {
+      for (size_t j = 0u; j < i; ++j) {
+        const auto &cxy = cache.pxy[p * F + f];
+        const double num = cxy.real() * cxy.real() + cxy.imag() * cxy.imag();
+        const double denom =
+            (cache.pxx[i * F + f] + eps2) * (cache.pxx[j * F + f] + eps2);
+        cache.coherence[f * M + p] = num / denom;
+        ++p;
+      }
+    }
+  }
+  return cache;
+}
+
+std::vector<double> spectral_coherence_backward(const CoherenceCache &cache,
+                                                const double *grad_coh) {
+  std::vector<double> grad_input(cache.T * cache.C, 0.0);
+  if (grad_coh == nullptr) return grad_input;
+  const size_t C = cache.C;
+  const size_t F = cache.n_freqs;
+  const size_t M = cache.n_pairs;
+  const double eps2 = cache.eps * cache.eps;
+  std::vector<double> g_pxx(C * F, 0.0);
+  std::vector<std::complex<double>> g_pxy(M * F, {0.0, 0.0});
+  for (size_t f = 0u; f < F; ++f) {
+    size_t p = 0u;
+    for (size_t i = 1u; i < C; ++i) {
+      for (size_t j = 0u; j < i; ++j) {
+        const double g = grad_coh[f * M + p];
+        const double pi_reg = cache.pxx[i * F + f] + eps2;
+        const double pj_reg = cache.pxx[j * F + f] + eps2;
+        const double denom = pi_reg * pj_reg;
+        g_pxy[p * F + f] = (2.0 * g / denom) * cache.pxy[p * F + f];
+        const double gd = -g * cache.coherence[f * M + p] / denom;
+        g_pxx[i * F + f] += gd * pj_reg;
+        g_pxx[j * F + f] += gd * pi_reg;
+        ++p;
+      }
+    }
+  }
+  std::vector<std::complex<double>> g_spec(C * F);
+  std::vector<double> seg_grad(cache.nperseg);
+  for (size_t s = 0u; s < cache.n_seg; ++s) {
+    const size_t t0 = s * cache.step;
+    for (size_t c = 0u; c < C; ++c) {
+      for (size_t f = 0u; f < F; ++f) {
+        g_spec[c * F + f] =
+            (2.0 * g_pxx[c * F + f]) * cache.all_spec[(s * C + c) * F + f];
+      }
+    }
+    size_t p = 0u;
+    for (size_t i = 1u; i < C; ++i) {
+      for (size_t j = 0u; j < i; ++j) {
+        for (size_t f = 0u; f < F; ++f) {
+          const auto &Xi = cache.all_spec[(s * C + i) * F + f];
+          const auto &Xj = cache.all_spec[(s * C + j) * F + f];
+          const auto &gp = g_pxy[p * F + f];
+          g_spec[i * F + f] += gp * Xj;
+          g_spec[j * F + f] += std::conj(gp) * Xi;
+        }
+        ++p;
+      }
+    }
+    for (size_t c = 0u; c < C; ++c) {
+      std::fill(seg_grad.begin(), seg_grad.end(), 0.0);
+      tvb::fit::feat::detail::rfft_backward(g_spec.data() + c * F,
+                                            cache.nperseg, seg_grad.data());
+      for (size_t n = 0u; n < cache.nperseg; ++n) {
+        grad_input[(t0 + n) * C + c] += seg_grad[n] * cache.win[n];
+      }
+    }
+  }
+  return grad_input;
+}
+
+struct FcCorrcoefCache {
+  const double *y = nullptr;
+  size_t T = 0u;
+  size_t C = 0u;
+  bool fisher_z = false;
+  double shrinkage = 0.0;
+  double eps = 1e-6;
+  std::vector<double> r_tril;
+  std::vector<double> mean;
+  std::vector<double> inv_sn;
+  std::vector<double> features;
+};
+
+FcCorrcoefCache fc_corrcoef_tril_forward_cache(const double *y, size_t T,
+                                               size_t C, bool fisher_z,
+                                               double shrinkage, double eps) {
+  if (T < 2u || C < 2u || !std::isfinite(shrinkage) || shrinkage < 0.0 ||
+      shrinkage >= 1.0 || !(eps > 0.0 && std::isfinite(eps))) {
+    throw std::invalid_argument("fc_corrcoef_tril_vjp: invalid arguments");
+  }
+  FcCorrcoefCache cache;
+  cache.y = y;
+  cache.T = T;
+  cache.C = C;
+  cache.fisher_z = fisher_z;
+  cache.shrinkage = shrinkage;
+  cache.eps = eps;
+  tvb::fit::feat::detail::pearson_tril(y, T, C, eps, cache.r_tril, cache.mean,
+                                       cache.inv_sn);
+  const size_t M = cache.r_tril.size();
+  cache.features.resize(M);
+  const double scale = 1.0 - shrinkage;
+  for (size_t k = 0u; k < M; ++k) {
+    const double raw_rs = scale * cache.r_tril[k];
+    cache.features[k] =
+        fisher_z ? std::atanh(std::clamp(raw_rs, -0.999999, 0.999999)) : raw_rs;
+  }
+  return cache;
+}
+
+std::vector<double> fc_corrcoef_tril_backward(const FcCorrcoefCache &cache,
+                                              const double *grad_fc) {
+  std::vector<double> grad_input(cache.T * cache.C, 0.0);
+  if (grad_fc == nullptr) return grad_input;
+  const size_t M = cache.r_tril.size();
+  const double scale = 1.0 - cache.shrinkage;
+  std::vector<double> grad_r(M, 0.0);
+  for (size_t k = 0u; k < M; ++k) {
+    if (cache.fisher_z) {
+      const double raw_rs = scale * cache.r_tril[k];
+      const double rs = std::clamp(raw_rs, -0.999999, 0.999999);
+      grad_r[k] = (std::abs(raw_rs) < 0.999999)
+                      ? (grad_fc[k] * scale / (1.0 - rs * rs))
+                      : 0.0;
+    } else {
+      grad_r[k] = grad_fc[k] * scale;
+    }
+  }
+  tvb::fit::feat::detail::pearson_tril_vjp(
+      cache.y, cache.T, cache.C, cache.eps, cache.mean, cache.inv_sn,
+      cache.r_tril, grad_r.data(), grad_input.data());
+  return grad_input;
+}
+
 FeatureVjp2dResult vjp_psd_raw_2d(
-    const double *y, size_t T, size_t C, size_t eff_np, size_t eff_nov,
-    double fs, const SpectralResult &fwd, const FeatureOptions &opt,
+    const WelchPsdCache &fwd, const FeatureOptions &opt,
     const double *grad_feat, size_t grad_feat_len) {
+  const size_t T = fwd.T, C = fwd.C;
   FeatureOptions raw_opt = opt;
   raw_opt.lo.reset();
   raw_opt.hi.reset();
@@ -1126,8 +1465,7 @@ FeatureVjp2dResult vjp_psd_raw_2d(
         g_full[sel_bins[k] * C + c] += gf[k * C + c];
       }
     }
-    res.grad_input =
-        welch_psd_vjp(y, T, C, eff_np, eff_nov, fs, g_full.data()).grad_input;
+    res.grad_input = welch_psd_backward(fwd, g_full.data());
   } else {
     res.grad_input.assign(T * C, 0.0);
   }
@@ -1135,9 +1473,9 @@ FeatureVjp2dResult vjp_psd_raw_2d(
 }
 
 FeatureVjp2dResult vjp_welch_psd_2d(
-    const double *y, size_t T, size_t C, size_t eff_np, size_t eff_nov,
-    double fs, const SpectralResult &fwd, const std::vector<size_t> &sel_bins,
+    const WelchPsdCache &fwd, const std::vector<size_t> &sel_bins,
     const FeatureOptions &opt, const double *grad_feat, size_t grad_feat_len) {
+  const size_t T = fwd.T, C = fwd.C;
   if (opt.log_psd && !(opt.log_eps > 0.0 && std::isfinite(opt.log_eps))) {
     throw std::invalid_argument("welch_psd: log_eps must be finite > 0");
   }
@@ -1165,8 +1503,7 @@ FeatureVjp2dResult vjp_welch_psd_2d(
             opt.log_psd ? (g / (psd_sel[k * C + c] + opt.log_eps)) : g;
       }
     }
-    res.grad_input =
-        welch_psd_vjp(y, T, C, eff_np, eff_nov, fs, g_full.data()).grad_input;
+    res.grad_input = welch_psd_backward(fwd, g_full.data());
   } else {
     res.grad_input.assign(T * C, 0.0);
   }
@@ -1174,9 +1511,9 @@ FeatureVjp2dResult vjp_welch_psd_2d(
 }
 
 FeatureVjp2dResult vjp_spectral_centroid_2d(
-    const double *y, size_t T, size_t C, size_t eff_np, size_t eff_nov,
-    double fs, const SpectralResult &fwd, const std::vector<size_t> &sel_bins,
+    const WelchPsdCache &fwd, const std::vector<size_t> &sel_bins,
     const FeatureOptions &opt, const double *grad_feat, size_t grad_feat_len) {
+  const size_t T = fwd.T, C = fwd.C;
   const double eps = opt.eps.value_or(1e-12);
   const size_t F_sel = sel_bins.size();
   FeatureVjp2dResult res;
@@ -1203,8 +1540,7 @@ FeatureVjp2dResult vjp_spectral_centroid_2d(
         g_full[dk * C + c] += gf[c] * (fk - res.features[c]) / den[c];
       }
     }
-    res.grad_input =
-        welch_psd_vjp(y, T, C, eff_np, eff_nov, fs, g_full.data()).grad_input;
+    res.grad_input = welch_psd_backward(fwd, g_full.data());
   } else {
     res.grad_input.assign(T * C, 0.0);
   }
@@ -1212,9 +1548,9 @@ FeatureVjp2dResult vjp_spectral_centroid_2d(
 }
 
 FeatureVjp2dResult vjp_soft_peak_freq_2d(
-    const double *y, size_t T, size_t C, size_t eff_np, size_t eff_nov,
-    double fs, const SpectralResult &fwd, const std::vector<size_t> &sel_bins,
+    const WelchPsdCache &fwd, const std::vector<size_t> &sel_bins,
     const FeatureOptions &opt, const double *grad_feat, size_t grad_feat_len) {
+  const size_t T = fwd.T, C = fwd.C;
   const double temp = opt.soft_peak_temp;
   if (!(std::isfinite(temp) && temp > 0.0)) {
     throw std::invalid_argument(
@@ -1253,8 +1589,7 @@ FeatureVjp2dResult vjp_soft_peak_freq_2d(
     }
   }
   if (gf != nullptr) {
-    res.grad_input =
-        welch_psd_vjp(y, T, C, eff_np, eff_nov, fs, g_full.data()).grad_input;
+    res.grad_input = welch_psd_backward(fwd, g_full.data());
   } else {
     res.grad_input.assign(T * C, 0.0);
   }
@@ -1271,25 +1606,22 @@ FeatureVjp2dResult vjp_welch_family_2d(
       tvb::ir::resolve_welch_window(T_clamped, opt.nperseg, opt.noverlap);
   const size_t eff_np = static_cast<size_t>(eff_np_i);
   const size_t eff_nov = static_cast<size_t>(eff_nov_i);
-  const SpectralResult fwd =
-      welch_psd_vjp(y, T, C, eff_np, eff_nov, fs, nullptr);
+  const WelchPsdCache fwd =
+      welch_psd_forward_cache(y, T, C, eff_np, eff_nov, fs);
 
   if (feature == "psd_raw") {
-    return vjp_psd_raw_2d(y, T, C, eff_np, eff_nov, fs, fwd, opt, grad_feat,
-                          grad_feat_len);
+    return vjp_psd_raw_2d(fwd, opt, grad_feat, grad_feat_len);
   }
   const std::vector<size_t> sel_bins =
       select_spectral_bins(fwd.freqs, opt, /*welch_rules=*/true);
   if (feature == "welch_psd") {
-    return vjp_welch_psd_2d(y, T, C, eff_np, eff_nov, fs, fwd, sel_bins, opt,
-                            grad_feat, grad_feat_len);
+    return vjp_welch_psd_2d(fwd, sel_bins, opt, grad_feat, grad_feat_len);
   }
   if (feature == "spectral_centroid") {
-    return vjp_spectral_centroid_2d(y, T, C, eff_np, eff_nov, fs, fwd, sel_bins,
-                                    opt, grad_feat, grad_feat_len);
+    return vjp_spectral_centroid_2d(fwd, sel_bins, opt, grad_feat,
+                                    grad_feat_len);
   }
-  return vjp_soft_peak_freq_2d(y, T, C, eff_np, eff_nov, fs, fwd, sel_bins,
-                               opt, grad_feat, grad_feat_len);
+  return vjp_soft_peak_freq_2d(fwd, sel_bins, opt, grad_feat, grad_feat_len);
 }
 
 FeatureVjp2dResult vjp_coherence_2d(
@@ -1304,8 +1636,8 @@ FeatureVjp2dResult vjp_coherence_2d(
   const size_t eff_np = static_cast<size_t>(eff_np_i);
   const size_t eff_nov = static_cast<size_t>(eff_nov_i);
 
-  const CoherenceResult fwd =
-      spectral_coherence_vjp(y, T, C, eff_np, eff_nov, fs, nullptr, eps);
+  const CoherenceCache fwd =
+      spectral_coherence_forward_cache(y, T, C, eff_np, eff_nov, fs, eps);
   const std::vector<size_t> sel_bins =
       select_spectral_bins(fwd.freqs, opt, /*welch_rules=*/true);
   const size_t F_sel = sel_bins.size();
@@ -1328,9 +1660,7 @@ FeatureVjp2dResult vjp_coherence_2d(
         const size_t dk = sel_bins[k];
         for (size_t p = 0u; p < M; ++p) g_full[dk * M + p] += gf[p] * inv_F;
       }
-      res.grad_input =
-          spectral_coherence_vjp(y, T, C, eff_np, eff_nov, fs, g_full.data(), eps)
-              .grad_input;
+      res.grad_input = spectral_coherence_backward(fwd, g_full.data());
     } else {
       res.grad_input.assign(T * C, 0.0);
     }
@@ -1351,9 +1681,7 @@ FeatureVjp2dResult vjp_coherence_2d(
       const size_t dk = sel_bins[k];
       for (size_t p = 0u; p < M; ++p) g_full[dk * M + p] += gf[k * M + p];
     }
-    res.grad_input =
-        spectral_coherence_vjp(y, T, C, eff_np, eff_nov, fs, g_full.data(), eps)
-            .grad_input;
+    res.grad_input = spectral_coherence_backward(fwd, g_full.data());
   } else {
     res.grad_input.assign(T * C, 0.0);
   }
@@ -1376,8 +1704,8 @@ FeatureVjp2dResult vjp_fc_2d(const std::string &feature, const double *y,
     return {std::move(r.features), {M}, std::move(r.grad_input)};
   }
 
-  const FeatureVjpResult r_fwd =
-      fc_corrcoef_tril_vjp(y, T, C, nullptr, fz, sh, eps);
+  const FcCorrcoefCache r_fwd =
+      fc_corrcoef_tril_forward_cache(y, T, C, fz, sh, eps);
   FeatureVjp2dResult res;
   res.feat_shape = {C, C};
   res.features.assign(C * C, 0.0);
@@ -1399,8 +1727,7 @@ FeatureVjp2dResult vjp_fc_2d(const std::string &feature, const double *y,
         g_tril[idx++] = gm[i * C + j] + gm[j * C + i];
       }
     }
-    res.grad_input =
-        fc_corrcoef_tril_vjp(y, T, C, g_tril.data(), fz, sh, eps).grad_input;
+    res.grad_input = fc_corrcoef_tril_backward(r_fwd, g_tril.data());
   } else {
     res.grad_input.assign(T * C, 0.0);
   }
@@ -1416,8 +1743,8 @@ FeatureVjp2dResult vjp_fc_sc_corr_2d(const double *y, size_t T, size_t C,
     throw std::invalid_argument(
         "fc_sc_corr requires >= 3 spatial channels (n_pairs >= 2)");
   }
-  const FeatureVjpResult r_tril =
-      fc_corrcoef_tril_vjp(y, T, C, nullptr, false, 0.0, eps);
+  const FcCorrcoefCache r_tril =
+      fc_corrcoef_tril_forward_cache(y, T, C, false, 0.0, eps);
   const size_t M = r_tril.features.size();
   if (opt.sc_tril.size() != M || M < 2u) {
     throw std::invalid_argument(
@@ -1466,8 +1793,7 @@ FeatureVjp2dResult vjp_fc_sc_corr_2d(const double *y, size_t T, size_t C,
     }
     mean_gdr *= inv_M;
     for (size_t k = 0u; k < M; ++k) g_dr[k] -= mean_gdr;
-    res.grad_input =
-        fc_corrcoef_tril_vjp(y, T, C, g_dr.data(), false, 0.0, eps).grad_input;
+    res.grad_input = fc_corrcoef_tril_backward(r_tril, g_dr.data());
   } else {
     res.grad_input.assign(T * C, 0.0);
   }
@@ -1483,8 +1809,8 @@ FeatureVjp2dResult vjp_fc_summary_2d(const double *y, size_t T, size_t C,
         "FeatureTarget('fc_summary') requires >= 2 spatial channels.");
   }
   const double eps = opt.eps.value_or(1e-6);
-  const FeatureVjpResult r_tril =
-      fc_corrcoef_tril_vjp(y, T, C, nullptr, false, 0.0, eps);
+  const FcCorrcoefCache r_tril =
+      fc_corrcoef_tril_forward_cache(y, T, C, false, 0.0, eps);
   const size_t M = r_tril.features.size();
   const FeatureVjpResult m5 =
       temporal_moments_vjp(r_tril.features.data(), M, 1u, nullptr, eps);
@@ -1513,15 +1839,15 @@ FeatureVjp2dResult vjp_fc_summary_2d(const double *y, size_t T, size_t C,
                              degen ? 0.0 : gf[2], degen ? 0.0 : gf[3], 0.0};
     const FeatureVjpResult gr =
         temporal_moments_vjp(r_tril.features.data(), M, 1u, gm.data(), eps);
-    const FeatureVjpResult gy_fc =
-        fc_corrcoef_tril_vjp(y, T, C, gr.grad_input.data(), false, 0.0, eps);
+    const std::vector<double> gy_fc =
+        fc_corrcoef_tril_backward(r_tril, gr.grad_input.data());
     std::vector<double> ge(C, 0.0);
     ge[C - 1u] = gf[4] / static_cast<double>(C);
     const FeatureVjpResult gy_eig =
         fc_eigenspectrum_vjp(y, T, C, ge.data(), eps);
     res.grad_input.resize(T * C);
     for (size_t i = 0u; i < T * C; ++i) {
-      res.grad_input[i] = gy_fc.grad_input[i] + gy_eig.grad_input[i];
+      res.grad_input[i] = gy_fc[i] + gy_eig.grad_input[i];
     }
   } else {
     res.grad_input.assign(T * C, 0.0);
@@ -2067,8 +2393,8 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
         tvb::ir::resolve_welch_window(T_clamped, opt.nperseg, opt.noverlap);
     const size_t eff_np = static_cast<size_t>(eff_np_i);
     const size_t eff_nov = static_cast<size_t>(eff_nov_i);
-    auto fwd = std::make_shared<SpectralResult>(
-        welch_psd_vjp(y, T, C, eff_np, eff_nov, fs, nullptr));
+    auto fwd = std::make_shared<WelchPsdCache>(
+        welch_psd_forward_cache(y, T, C, eff_np, eff_nov, fs));
 
     if (feature == "psd_raw") {
       FeatureOptions raw_opt = opt;
@@ -2085,19 +2411,16 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
                     out.features.data() + k * C);
       }
       if (need_grad) {
-        const size_t n_freqs = fwd->n_freqs;
-        out.pullback = [y, T, C, eff_np, eff_nov, fs, n_freqs, sel_bins](
-                           const double *gf, size_t gf_len) {
+        out.pullback = [T, C, fwd, sel_bins](const double *gf, size_t gf_len) {
           const double *g =
               checked_grad_ptr("psd_raw", gf, gf_len, sel_bins->size() * C);
           if (g == nullptr) return std::vector<double>(T * C, 0.0);
-          std::vector<double> g_full(n_freqs * C, 0.0);
+          std::vector<double> g_full(fwd->n_freqs * C, 0.0);
           for (size_t k = 0u; k < sel_bins->size(); ++k) {
             const size_t dk = (*sel_bins)[k];
             for (size_t c = 0u; c < C; ++c) g_full[dk * C + c] += g[k * C + c];
           }
-          return welch_psd_vjp(y, T, C, eff_np, eff_nov, fs, g_full.data())
-              .grad_input;
+          return welch_psd_backward(*fwd, g_full.data());
         };
       }
       return true;
@@ -2125,14 +2448,12 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
         }
       }
       if (need_grad) {
-        const size_t n_freqs = fwd->n_freqs;
-        out.pullback = [y, T, C, eff_np, eff_nov, fs, n_freqs, sel_bins,
-                        log_psd, log_eps,
+        out.pullback = [T, C, fwd, sel_bins, log_psd, log_eps,
                         psd_sel](const double *gf, size_t gf_len) {
           const double *g =
               checked_grad_ptr("welch_psd", gf, gf_len, sel_bins->size() * C);
           if (g == nullptr) return std::vector<double>(T * C, 0.0);
-          std::vector<double> g_full(n_freqs * C, 0.0);
+          std::vector<double> g_full(fwd->n_freqs * C, 0.0);
           for (size_t k = 0u; k < sel_bins->size(); ++k) {
             const size_t dk = (*sel_bins)[k];
             for (size_t c = 0u; c < C; ++c) {
@@ -2141,8 +2462,7 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
                   log_psd ? (gv / ((*psd_sel)[k * C + c] + log_eps)) : gv;
             }
           }
-          return welch_psd_vjp(y, T, C, eff_np, eff_nov, fs, g_full.data())
-              .grad_input;
+          return welch_psd_backward(*fwd, g_full.data());
         };
       }
       return true;
@@ -2165,8 +2485,8 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
       for (size_t c = 0u; c < C; ++c) out.features[c] /= (*den)[c];
       if (need_grad) {
         auto feats_copy = out.features;
-        out.pullback = [y, T, C, eff_np, eff_nov, fs, fwd, sel_bins, den,
-                        feats_copy](const double *gf, size_t gf_len) {
+        out.pullback = [T, C, fwd, sel_bins, den, feats_copy](
+                           const double *gf, size_t gf_len) {
           const double *g =
               checked_grad_ptr("spectral_centroid", gf, gf_len, C);
           if (g == nullptr) return std::vector<double>(T * C, 0.0);
@@ -2178,8 +2498,7 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
               g_full[dk * C + c] += g[c] * (fk - feats_copy[c]) / (*den)[c];
             }
           }
-          return welch_psd_vjp(y, T, C, eff_np, eff_nov, fs, g_full.data())
-              .grad_input;
+          return welch_psd_backward(*fwd, g_full.data());
         };
       }
       return true;
@@ -2213,8 +2532,8 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
     }
     if (need_grad) {
       auto feats_copy = out.features;
-      out.pullback = [y, T, C, eff_np, eff_nov, fs, fwd, sel_bins, temp, max_ps,
-                      denoms, feats_copy](const double *gf, size_t gf_len) {
+      out.pullback = [T, C, fwd, sel_bins, temp, max_ps, denoms,
+                      feats_copy](const double *gf, size_t gf_len) {
         const double *g = checked_grad_ptr("soft_peak_freq", gf, gf_len, C);
         if (g == nullptr) return std::vector<double>(T * C, 0.0);
         std::vector<double> g_full(fwd->n_freqs * C, 0.0);
@@ -2229,8 +2548,7 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
                 g_over_temp * prob * (fwd->freqs[dk] - feats_copy[c]);
           }
         }
-        return welch_psd_vjp(y, T, C, eff_np, eff_nov, fs, g_full.data())
-            .grad_input;
+        return welch_psd_backward(*fwd, g_full.data());
       };
     }
     return true;
@@ -2245,13 +2563,12 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
         tvb::ir::resolve_welch_window(T_clamped, opt.nperseg, opt.noverlap);
     const size_t eff_np = static_cast<size_t>(eff_np_i);
     const size_t eff_nov = static_cast<size_t>(eff_nov_i);
-    const CoherenceResult fwd =
-        spectral_coherence_vjp(y, T, C, eff_np, eff_nov, fs, nullptr, eps);
+    auto fwd = std::make_shared<CoherenceCache>(
+        spectral_coherence_forward_cache(y, T, C, eff_np, eff_nov, fs, eps));
     auto sel_bins = std::make_shared<std::vector<size_t>>(
-        select_spectral_bins(fwd.freqs, opt, /*welch_rules=*/true));
+        select_spectral_bins(fwd->freqs, opt, /*welch_rules=*/true));
     const size_t F_sel = sel_bins->size();
-    const size_t M = fwd.n_pairs;
-    const size_t n_freqs = fwd.n_freqs;
+    const size_t M = fwd->n_pairs;
     if (feature == "band_coherence") {
       out.feat_shape = {M};
       out.features.assign(M, 0.0);
@@ -2259,23 +2576,21 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
       for (size_t k = 0u; k < F_sel; ++k) {
         const size_t sk = (*sel_bins)[k];
         for (size_t p = 0u; p < M; ++p)
-          out.features[p] += fwd.coherence[sk * M + p];
+          out.features[p] += fwd->coherence[sk * M + p];
       }
       for (size_t p = 0u; p < M; ++p) out.features[p] *= inv_F;
       if (need_grad) {
-        out.pullback = [y, T, C, eff_np, eff_nov, fs, eps, n_freqs, M, inv_F,
-                        sel_bins](const double *gf, size_t gf_len) {
+        out.pullback = [T, C, fwd, M, inv_F, sel_bins](const double *gf,
+                                                       size_t gf_len) {
           const double *g =
               checked_grad_ptr("band_coherence", gf, gf_len, M);
           if (g == nullptr) return std::vector<double>(T * C, 0.0);
-          std::vector<double> g_full(n_freqs * M, 0.0);
+          std::vector<double> g_full(fwd->n_freqs * M, 0.0);
           for (size_t k = 0u; k < sel_bins->size(); ++k) {
             const size_t dk = (*sel_bins)[k];
             for (size_t p = 0u; p < M; ++p) g_full[dk * M + p] += g[p] * inv_F;
           }
-          return spectral_coherence_vjp(y, T, C, eff_np, eff_nov, fs,
-                                        g_full.data(), eps)
-              .grad_input;
+          return spectral_coherence_backward(*fwd, g_full.data());
         };
       }
       return true;
@@ -2283,23 +2598,20 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
     out.feat_shape = {F_sel, M};
     out.features.resize(F_sel * M);
     for (size_t k = 0u; k < F_sel; ++k) {
-      std::copy_n(fwd.coherence.data() + (*sel_bins)[k] * M, M,
+      std::copy_n(fwd->coherence.data() + (*sel_bins)[k] * M, M,
                   out.features.data() + k * M);
     }
     if (need_grad) {
-      out.pullback = [y, T, C, eff_np, eff_nov, fs, eps, n_freqs, M,
-                      sel_bins](const double *gf, size_t gf_len) {
+      out.pullback = [T, C, fwd, M, sel_bins](const double *gf, size_t gf_len) {
         const double *g = checked_grad_ptr("spectral_coherence", gf, gf_len,
                                            sel_bins->size() * M);
         if (g == nullptr) return std::vector<double>(T * C, 0.0);
-        std::vector<double> g_full(n_freqs * M, 0.0);
+        std::vector<double> g_full(fwd->n_freqs * M, 0.0);
         for (size_t k = 0u; k < sel_bins->size(); ++k) {
           const size_t dk = (*sel_bins)[k];
           for (size_t p = 0u; p < M; ++p) g_full[dk * M + p] += g[k * M + p];
         }
-        return spectral_coherence_vjp(y, T, C, eff_np, eff_nov, fs,
-                                      g_full.data(), eps)
-            .grad_input;
+        return spectral_coherence_backward(*fwd, g_full.data());
       };
     }
     return true;
@@ -2311,9 +2623,9 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
       throw std::invalid_argument(
           "fc_sc_corr requires >= 3 spatial channels (n_pairs >= 2)");
     }
-    const FeatureVjpResult r_tril =
-        fc_corrcoef_tril_vjp(y, T, C, nullptr, false, 0.0, eps);
-    const size_t M = r_tril.features.size();
+    auto fc_cache = std::make_shared<FcCorrcoefCache>(
+        fc_corrcoef_tril_forward_cache(y, T, C, false, 0.0, eps));
+    const size_t M = fc_cache->features.size();
     if (opt.sc_tril.size() != M || M < 2u) {
       throw std::invalid_argument(
           "fc_sc_corr sc_tril size must match n_pairs >= 2");
@@ -2323,7 +2635,7 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
     const double inv_M = 1.0 / static_cast<double>(M);
     double mr = 0.0, ms = 0.0;
     for (size_t k = 0u; k < M; ++k) {
-      mr += r_tril.features[k];
+      mr += fc_cache->features[k];
       ms += opt.sc_tril[k];
     }
     mr *= inv_M;
@@ -2332,7 +2644,7 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
     auto ds = std::make_shared<std::vector<double>>(M);
     double sr2 = 0.0, ss2 = 0.0, dot = 0.0;
     for (size_t k = 0u; k < M; ++k) {
-      (*dr)[k] = r_tril.features[k] - mr;
+      (*dr)[k] = fc_cache->features[k] - mr;
       (*ds)[k] = opt.sc_tril[k] - ms;
       sr2 += (*dr)[k] * (*dr)[k];
       ss2 += (*ds)[k] * (*ds)[k];
@@ -2348,7 +2660,7 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
     out.feat_shape = {1u};
     out.features = {corr};
     if (need_grad) {
-      out.pullback = [y, T, C, M, inv_M, eps, nr, ns, corr, dr, ds](
+      out.pullback = [T, C, M, inv_M, nr, ns, corr, dr, ds, fc_cache](
                          const double *gf, size_t gf_len) {
         const double *g = checked_grad_ptr("fc_sc_corr", gf, gf_len, 1u);
         if (g == nullptr) return std::vector<double>(T * C, 0.0);
@@ -2363,8 +2675,7 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
         }
         mean_gdr *= inv_M;
         for (size_t k = 0u; k < M; ++k) g_dr[k] -= mean_gdr;
-        return fc_corrcoef_tril_vjp(y, T, C, g_dr.data(), false, 0.0, eps)
-            .grad_input;
+        return fc_corrcoef_tril_backward(*fc_cache, g_dr.data());
       };
     }
     return true;
@@ -2376,16 +2687,16 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
           "FeatureTarget('fc_summary') requires >= 2 spatial channels.");
     }
     const double eps = opt.eps.value_or(1e-6);
-    auto r_tril = std::make_shared<std::vector<double>>(
-        fc_corrcoef_tril_vjp(y, T, C, nullptr, false, 0.0, eps).features);
-    const size_t M = r_tril->size();
+    auto fc_cache = std::make_shared<FcCorrcoefCache>(
+        fc_corrcoef_tril_forward_cache(y, T, C, false, 0.0, eps));
+    const size_t M = fc_cache->features.size();
     const FeatureVjpResult m5 =
-        temporal_moments_vjp(r_tril->data(), M, 1u, nullptr, eps);
+        temporal_moments_vjp(fc_cache->features.data(), M, 1u, nullptr, eps);
     double mean_r = 0.0;
-    for (double v : *r_tril) mean_r += v;
+    for (double v : fc_cache->features) mean_r += v;
     mean_r /= static_cast<double>(M);
     double m2_fc = 0.0;
-    for (double v : *r_tril) {
+    for (double v : fc_cache->features) {
       const double d = v - mean_r;
       m2_fc += d * d;
     }
@@ -2399,23 +2710,23 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
     out.feat_shape = {5u};
     out.features = {m5.features[0], std_v, skew_v, kurt_v, lam_norm};
     if (need_grad) {
-      out.pullback = [y, T, C, M, eps, degen, r_tril](const double *gf,
-                                                      size_t gf_len) {
+      out.pullback = [y, T, C, M, eps, degen, fc_cache](const double *gf,
+                                                         size_t gf_len) {
         const double *g = checked_grad_ptr("fc_summary", gf, gf_len, 5u);
         if (g == nullptr) return std::vector<double>(T * C, 0.0);
         std::array<double, 5> gm{g[0], (M < 2u) ? 0.0 : g[1],
                                  degen ? 0.0 : g[2], degen ? 0.0 : g[3], 0.0};
-        const FeatureVjpResult gr =
-            temporal_moments_vjp(r_tril->data(), M, 1u, gm.data(), eps);
-        const FeatureVjpResult gy_fc =
-            fc_corrcoef_tril_vjp(y, T, C, gr.grad_input.data(), false, 0.0, eps);
+        const FeatureVjpResult gr = temporal_moments_vjp(
+            fc_cache->features.data(), M, 1u, gm.data(), eps);
+        const std::vector<double> gy_fc =
+            fc_corrcoef_tril_backward(*fc_cache, gr.grad_input.data());
         std::vector<double> ge(C, 0.0);
         ge[C - 1u] = g[4] / static_cast<double>(C);
         const FeatureVjpResult gy_eig =
             fc_eigenspectrum_vjp(y, T, C, ge.data(), eps);
         std::vector<double> grad_in(T * C);
         for (size_t i = 0u; i < T * C; ++i) {
-          grad_in[i] = gy_fc.grad_input[i] + gy_eig.grad_input[i];
+          grad_in[i] = gy_fc[i] + gy_eig.grad_input[i];
         }
         return grad_in;
       };
@@ -2748,6 +3059,26 @@ double eval_trajectory_target_impl(const TrajectoryTargetSpec &spec,
     }
   }
 
+  if (spec.baseline_window.has_value()) {
+    const int64_t b0 = spec.baseline_window->first;
+    const int64_t b1 = spec.baseline_window->second;
+    if (b0 < 0 || b0 >= b1 || b1 > static_cast<int64_t>(T_raw)) {
+      throw std::invalid_argument(
+          "TrajectoryTarget.baseline_window out of bounds for T");
+    }
+    const double inv_blen = 1.0 / static_cast<double>(b1 - b0);
+    for (size_t c = 0u; c < C_eff; ++c) {
+      double sum = 0.0;
+      for (int64_t t = b0; t < b1; ++t) {
+        sum += y_flat[static_cast<size_t>(t) * C_eff + c];
+      }
+      const double mean = sum * inv_blen;
+      for (size_t t = 0u; t < T_raw; ++t) {
+        y_flat[t * C_eff + c] -= mean;
+      }
+    }
+  }
+
   LossVjpResult lres;
   switch (spec.loss) {
     case LossKind::Mse:
@@ -2776,6 +3107,22 @@ double eval_trajectory_target_impl(const TrajectoryTargetSpec &spec,
       lres = loss_envelope_phase_vjp(y_flat.data(), tgt_flat.data(), T_raw,
                                      C_eff, spec.w_env, spec.w_phase, spec.eps);
       break;
+  }
+
+  if (cot_out != nullptr && spec.baseline_window.has_value()) {
+    const int64_t b0 = spec.baseline_window->first;
+    const int64_t b1 = spec.baseline_window->second;
+    const double inv_blen = 1.0 / static_cast<double>(b1 - b0);
+    for (size_t c = 0u; c < C_eff; ++c) {
+      double g_sum = 0.0;
+      for (size_t t = 0u; t < T_raw; ++t) {
+        g_sum += lres.grad[t * C_eff + c];
+      }
+      const double g_mean = g_sum * inv_blen;
+      for (int64_t t = b0; t < b1; ++t) {
+        lres.grad[static_cast<size_t>(t) * C_eff + c] -= g_mean;
+      }
+    }
   }
 
   const double loss_w = spec.weight * lres.loss;

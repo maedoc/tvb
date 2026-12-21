@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
 from scipy import linalg
@@ -160,6 +160,101 @@ def time_reversal_asymmetry(ts: np.ndarray, lag: int = 1) -> float:
     return float(np.mean((fc_fwd - fc_rev) ** 2))
 
 
+def _eval_fdt_curve(
+    j_mat: np.ndarray,
+    flux_d_inv: np.ndarray,
+    tau_eval: np.ndarray,
+) -> np.ndarray:
+    n = j_mat.shape[0]
+    v_fdt = np.empty(tau_eval.size, dtype=np.float64)
+    is_uniform_zero = (
+        tau_eval.size >= 2
+        and abs(tau_eval[0]) <= 1e-15
+        and bool(np.allclose(np.diff(tau_eval), tau_eval[1] - tau_eval[0], rtol=1e-9, atol=1e-12))
+    )
+    if is_uniform_zero:
+        step = linalg.expm(j_mat * float(tau_eval[1] - tau_eval[0]))
+        prop = np.eye(n, dtype=np.float64)
+        for i in range(tau_eval.size):
+            v_fdt[i] = float(np.linalg.norm(prop @ flux_d_inv, ord="fro"))
+            if i + 1 < tau_eval.size:
+                prop = step @ prop
+        return v_fdt
+    for i, t in enumerate(tau_eval):
+        v_fdt[i] = float(np.linalg.norm(linalg.expm(j_mat * float(t)) @ flux_d_inv, ord="fro"))
+    return v_fdt
+
+
+def _compute_fdt_violation(
+    j_mat: np.ndarray,
+    flux_d_inv: np.ndarray,
+    taus: np.ndarray,
+) -> Tuple[np.ndarray, float]:
+    tau_arr = np.asarray(taus, dtype=np.float64).ravel()
+    if tau_arr.size == 0:
+        return np.zeros(0, dtype=np.float64), 0.0
+    order = (
+        np.argsort(tau_arr, kind="mergesort")
+        if (tau_arr.size >= 2 and np.any(np.diff(tau_arr) < 0.0))
+        else None
+    )
+    tau_eval = tau_arr[order] if order is not None else tau_arr
+    v_fdt = _eval_fdt_curve(j_mat, flux_d_inv, tau_eval)
+    trap_fn = getattr(np, "trapezoid", None) or np.trapz
+    fdt_int = float(trap_fn(v_fdt, tau_eval)) if tau_eval.size >= 2 else 0.0
+    if order is not None:
+        inv = np.empty_like(order)
+        inv[order] = np.arange(order.size)
+        v_fdt = v_fdt[inv]
+    return v_fdt, fdt_int
+
+
+def langevin_thermodynamics(
+    J: np.ndarray,
+    Q: np.ndarray,
+    taus: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Compute non-equilibrium linear Langevin thermodynamics from ``(J, Q)``.
+
+    Solves ``J Sigma + Sigma J^T + Q = 0`` (with diffusion ``D = Q / 2``) via
+    :func:`lyapunov_lagged_fc` and returns stationary covariance ``cov``,
+    probability flux curl ``flux = 0.5 (J Sigma - Sigma J^T)``, entropy
+    production rate ``epr = -Tr(D^+ J flux) >= 0``, and irreversibility ratio
+    ``||J Sigma - Sigma J^T||_F / ||J Sigma + Sigma J^T||_F``. When ``taus`` is
+    provided, also evaluates ``fdt_violation(tau) = ||exp(J tau) flux D^+||_F``
+    and its trapezoidal integral ``fdt_integral``.
+    """
+    j_mat = np.asarray(J, dtype=np.float64)
+    eigs = np.linalg.eigvals(j_mat)
+    max_re = float(np.max(np.real(eigs)))
+    if not np.isfinite(max_re) or max_re >= 0.0:
+        raise ValueError(
+            f"langevin_thermodynamics requires a Hurwitz-stable Jacobian J (max Re(eig(J)) < 0), "
+            f"got max Re(eig(J))={max_re:.6g}."
+        )
+    q_arr = np.asarray(Q, dtype=np.float64)
+    q_mat = np.diag(q_arr) if q_arr.ndim == 1 else q_arr
+    cov, _ = lyapunov_lagged_fc(j_mat, q_mat, tau=0.0)
+    d_mat = 0.5 * q_mat
+    d_inv = linalg.pinv(d_mat)
+    js = j_mat @ cov
+    flux = 0.5 * (js - js.T)
+    sym_norm = float(np.linalg.norm(js + js.T, ord="fro"))
+    irrev = float(np.linalg.norm(js - js.T, ord="fro") / max(sym_norm, 1e-15))
+    epr = float(max(0.0, -np.trace(d_inv @ j_mat @ flux)))
+    out: Dict[str, Any] = {
+        "cov": cov,
+        "flux": flux,
+        "epr": epr,
+        "irreversibility": irrev,
+    }
+    if taus is not None:
+        v_fdt, fdt_int = _compute_fdt_violation(j_mat, flux @ d_inv, taus)
+        out["fdt_violation"] = v_fdt
+        out["fdt_integral"] = fdt_int
+    return out
+
+
 __all__ = [
     "controllability_gramian",
     "average_controllability",
@@ -167,4 +262,5 @@ __all__ = [
     "minimum_control_energy",
     "lyapunov_lagged_fc",
     "time_reversal_asymmetry",
+    "langevin_thermodynamics",
 ]

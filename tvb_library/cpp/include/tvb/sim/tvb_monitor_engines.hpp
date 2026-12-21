@@ -2029,16 +2029,14 @@ inline void restore_monitor_engine_inplace(MonitorEngine &eng,
           get(&cnt, sizeof(cnt));
           get(&has_nz, sizeof(has_nz));
           m.accum_count = static_cast<int>(cnt);
+          get(m.accum.data(), m.accum.size() * sizeof(double));
           if (has_nz != 0u && m.has_obsnoise) {
-            get(m.accum.data(), m.accum.size() * sizeof(double));
             tvb::NumPyMT19937State st{};
             get(&st, sizeof(st));
             m.mt_rng.set_state(st);
             get(&m.philox_key, sizeof(m.philox_key));
             get(&m.philox_step, sizeof(m.philox_step));
             get(m.ou_eta.data(), m.ou_eta.size() * sizeof(double));
-          } else {
-            get(m.accum.data(), m.accum.size() * sizeof(double));
           }
         }
       },

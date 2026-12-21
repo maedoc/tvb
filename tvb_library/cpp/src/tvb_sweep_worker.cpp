@@ -1740,9 +1740,118 @@ class SweepWorkerState {
       return;
     }
     if (sn.expr_program != nullptr) {
-      sn.expr_program->eval_simd<W>(dx_out, x_in, sn.n_nodes, sn.n_modes, c_ptr,
-                                    p_ptr, sn.n_parm, lc, n_lc, W, sn.n_cvar,
-                                    t_ms);
+      const auto &prog = *sn.expr_program;
+      using ExprInstr = tvb::models::ExprProgram::Instr;
+      using ExprOp = tvb::models::ExprProgram::Op;
+      static_assert(std::is_standard_layout_v<ExprInstr>,
+                    "ExprProgram::Instr must be standard-layout");
+      static_assert(std::is_trivially_copyable_v<ExprInstr>,
+                    "ExprProgram::Instr must be trivially copyable");
+      static_assert(std::is_standard_layout_v<tvb_expr_instr_pod>,
+                    "tvb_expr_instr_pod must be standard-layout");
+      static_assert(std::is_trivially_copyable_v<tvb_expr_instr_pod>,
+                    "tvb_expr_instr_pod must be trivially copyable");
+      static_assert(std::is_standard_layout_v<tvb_expr_vm_desc>,
+                    "tvb_expr_vm_desc must be standard-layout");
+      static_assert(std::is_trivially_copyable_v<tvb_expr_vm_desc>,
+                    "tvb_expr_vm_desc must be trivially copyable");
+      static_assert(sizeof(ExprInstr) == sizeof(tvb_expr_instr_pod),
+                    "ExprProgram::Instr size mismatch with tvb_expr_instr_pod");
+      static_assert(alignof(ExprInstr) == alignof(tvb_expr_instr_pod),
+                    "ExprProgram::Instr align mismatch with tvb_expr_instr_pod");
+      static_assert(offsetof(ExprInstr, op) == offsetof(tvb_expr_instr_pod, op),
+                    "ExprProgram::Instr::op offset mismatch");
+      static_assert(offsetof(ExprInstr, dst) == offsetof(tvb_expr_instr_pod, dst),
+                    "ExprProgram::Instr::dst offset mismatch");
+      static_assert(offsetof(ExprInstr, a) == offsetof(tvb_expr_instr_pod, a),
+                    "ExprProgram::Instr::a offset mismatch");
+      static_assert(offsetof(ExprInstr, b) == offsetof(tvb_expr_instr_pod, b),
+                    "ExprProgram::Instr::b offset mismatch");
+      static_assert(offsetof(ExprInstr, c) == offsetof(tvb_expr_instr_pod, c),
+                    "ExprProgram::Instr::c offset mismatch");
+      // Guard numeric opcode literals duplicated in tvb_isa_{sse42,avx2}.cpp.
+      static_assert(static_cast<uint8_t>(ExprOp::Const) == 0 &&
+                        static_cast<uint8_t>(ExprOp::State) == 1 &&
+                        static_cast<uint8_t>(ExprOp::Cvar) == 2 &&
+                        static_cast<uint8_t>(ExprOp::Parm) == 3 &&
+                        static_cast<uint8_t>(ExprOp::Lc) == 4 &&
+                        static_cast<uint8_t>(ExprOp::Neg) == 5 &&
+                        static_cast<uint8_t>(ExprOp::Not) == 6 &&
+                        static_cast<uint8_t>(ExprOp::Sqr) == 7 &&
+                        static_cast<uint8_t>(ExprOp::Exp) == 8 &&
+                        static_cast<uint8_t>(ExprOp::Log) == 9 &&
+                        static_cast<uint8_t>(ExprOp::Log10) == 10 &&
+                        static_cast<uint8_t>(ExprOp::Log1p) == 11 &&
+                        static_cast<uint8_t>(ExprOp::Expm1) == 12 &&
+                        static_cast<uint8_t>(ExprOp::Sqrt) == 13 &&
+                        static_cast<uint8_t>(ExprOp::Cbrt) == 14 &&
+                        static_cast<uint8_t>(ExprOp::Sin) == 15 &&
+                        static_cast<uint8_t>(ExprOp::Cos) == 16 &&
+                        static_cast<uint8_t>(ExprOp::Tan) == 17 &&
+                        static_cast<uint8_t>(ExprOp::Tanh) == 18 &&
+                        static_cast<uint8_t>(ExprOp::Sinh) == 19 &&
+                        static_cast<uint8_t>(ExprOp::Cosh) == 20 &&
+                        static_cast<uint8_t>(ExprOp::Atan) == 21 &&
+                        static_cast<uint8_t>(ExprOp::Asin) == 22 &&
+                        static_cast<uint8_t>(ExprOp::Acos) == 23 &&
+                        static_cast<uint8_t>(ExprOp::Abs) == 24 &&
+                        static_cast<uint8_t>(ExprOp::Floor) == 25 &&
+                        static_cast<uint8_t>(ExprOp::Ceil) == 26 &&
+                        static_cast<uint8_t>(ExprOp::Sign) == 27 &&
+                        static_cast<uint8_t>(ExprOp::Erf) == 28 &&
+                        static_cast<uint8_t>(ExprOp::Erfc) == 29 &&
+                        static_cast<uint8_t>(ExprOp::Isnan) == 30 &&
+                        static_cast<uint8_t>(ExprOp::Isinf) == 31 &&
+                        static_cast<uint8_t>(ExprOp::Isfinite) == 32 &&
+                        static_cast<uint8_t>(ExprOp::Add) == 33 &&
+                        static_cast<uint8_t>(ExprOp::Sub) == 34 &&
+                        static_cast<uint8_t>(ExprOp::Mul) == 35 &&
+                        static_cast<uint8_t>(ExprOp::Div) == 36 &&
+                        static_cast<uint8_t>(ExprOp::Pow) == 37 &&
+                        static_cast<uint8_t>(ExprOp::Fmod) == 38 &&
+                        static_cast<uint8_t>(ExprOp::Atan2) == 39 &&
+                        static_cast<uint8_t>(ExprOp::Copysign) == 40 &&
+                        static_cast<uint8_t>(ExprOp::Hypot) == 41 &&
+                        static_cast<uint8_t>(ExprOp::Min) == 42 &&
+                        static_cast<uint8_t>(ExprOp::Max) == 43 &&
+                        static_cast<uint8_t>(ExprOp::Lt) == 44 &&
+                        static_cast<uint8_t>(ExprOp::Le) == 45 &&
+                        static_cast<uint8_t>(ExprOp::Gt) == 46 &&
+                        static_cast<uint8_t>(ExprOp::Ge) == 47 &&
+                        static_cast<uint8_t>(ExprOp::Eq) == 48 &&
+                        static_cast<uint8_t>(ExprOp::Ne) == 49 &&
+                        static_cast<uint8_t>(ExprOp::And) == 50 &&
+                        static_cast<uint8_t>(ExprOp::Or) == 51 &&
+                        static_cast<uint8_t>(ExprOp::Where) == 52 &&
+                        static_cast<uint8_t>(ExprOp::Clip) == 53 &&
+                        static_cast<uint8_t>(ExprOp::Time) == 54 &&
+                        static_cast<uint8_t>(ExprOp::TimeMod) == 55,
+                    "ExprProgram::Op integer values must match tvb_isa_{sse42,avx2}.cpp");
+      static const bool kStrictIeee = []() noexcept -> bool {
+        const char *env = std::getenv("TVB_STRICT_IEEE_DENORMALS");
+        return (env != nullptr && env[0] == '1' && env[1] == '\0');
+      }();
+      tvb_expr_vm_desc desc{};
+      desc.instrs =
+          reinterpret_cast<const tvb_expr_instr_pod *>(prog.instrs().data());
+      desc.consts_f32 = prog.consts_f32().data();
+      desc.out_regs = prog.out_regs().data();
+      desc.n_instrs = static_cast<int>(prog.instrs().size());
+      desc.n_const_instrs = prog.n_const_instrs();
+      desc.n_parm_instrs = prog.n_parm_instrs();
+      desc.n_parm_compute_end = prog.n_parm_compute_end();
+      desc.n_svar = prog.n_svar();
+      desc.n_regs = prog.n_regs();
+      desc.n_consts = static_cast<int>(prog.consts_f32().size());
+      desc.strict_ieee = kStrictIeee ? 1 : 0;
+      if (tvb::eval_expr_vm_with_isa<W>(exec_isa_, &desc, dx_out, x_in,
+                                        sn.n_nodes, sn.n_modes, c_ptr, p_ptr,
+                                        sn.n_parm, lc, n_lc, sn.n_cvar,
+                                        t_ms) != 0) {
+        return;
+      }
+      prog.eval_simd<W>(dx_out, x_in, sn.n_nodes, sn.n_modes, c_ptr, p_ptr,
+                        sn.n_parm, lc, n_lc, W, sn.n_cvar, t_ms);
       return;
     }
     const int handled = tvb::eval_dfun_with_isa<W>(
@@ -1982,11 +2091,34 @@ class SweepWorkerState {
       float *reg = expr_reg_tls.data();
       prog.preload_consts_simd<W>(reg);
 
-      float x_loc[32 * W];
-      float xi_loc[32 * W];
-      float dx1_loc[32 * W];
-      float dx2_loc[32 * W];
-      float c_loc[16 * W];
+      float x_stack[32 * W];
+      float xi_stack[32 * W];
+      float dx1_stack[32 * W];
+      float dx2_stack[32 * W];
+      float c_stack[16 * W];
+      float *x_loc = x_stack;
+      float *xi_loc = xi_stack;
+      float *dx1_loc = dx1_stack;
+      float *dx2_loc = dx2_stack;
+      float *c_loc = c_stack;
+      const size_t nw = static_cast<size_t>(n_sv) * static_cast<size_t>(W);
+      if (n_sv > 32) {
+        thread_local std::vector<float> tls_x, tls_xi, tls_dx1, tls_dx2;
+        if (tls_x.size() < nw) tls_x.resize(nw);
+        if (tls_xi.size() < nw) tls_xi.resize(nw);
+        if (tls_dx1.size() < nw) tls_dx1.resize(nw);
+        if (tls_dx2.size() < nw) tls_dx2.resize(nw);
+        x_loc = tls_x.data();
+        xi_loc = tls_xi.data();
+        dx1_loc = tls_dx1.data();
+        dx2_loc = tls_dx2.data();
+      }
+      if (n_cv > 16) {
+        const size_t ncw = static_cast<size_t>(n_cv) * static_cast<size_t>(W);
+        thread_local std::vector<float> tls_c;
+        if (tls_c.size() < ncw) tls_c.resize(ncw);
+        c_loc = tls_c.data();
+      }
       auto apply_loc_bounds = [&](float *buf, int j) noexcept {
         if (sv_lo != nullptr) {
           for (int sv = 0; sv < n_sv; ++sv) {
@@ -2024,7 +2156,6 @@ class SweepWorkerState {
 
       float *x_base = sw.x.data();
       float *xi_base = sw.xi.data();
-      const size_t nw = static_cast<size_t>(n_sv) * static_cast<size_t>(W);
       for (int j = 0; j < n_node; ++j) {
         const float *p_node =
             (p_ptr != nullptr)
@@ -2050,7 +2181,9 @@ class SweepWorkerState {
             }
           }
           const float *nz_cur = (sub == 0) ? nz0 : nz1;
-          prog.eval_one_node_simd<W>(dx1_loc, x_loc, (n_cv > 0) ? c_loc : nullptr, n_cv, reg);
+          const double t0_ms =
+              static_cast<double>(sw.subnet_step + 1u + static_cast<uint64_t>(sub)) * sn.dt;
+          prog.eval_one_node_simd<W>(dx1_loc, x_loc, (n_cv > 0) ? c_loc : nullptr, n_cv, reg, t0_ms);
           if (nz_cur != nullptr) {
             for (int sv = 0; sv < n_sv; ++sv) {
               const size_t off = static_cast<size_t>(sv) * static_cast<size_t>(W);
@@ -2064,7 +2197,7 @@ class SweepWorkerState {
             for (size_t k = 0; k < nw; ++k) xi_loc[k] = x_loc[k] + dt * dx1_loc[k];
           }
           apply_loc_bounds(xi_loc, j);
-          prog.eval_one_node_simd<W>(dx2_loc, xi_loc, (n_cv > 0) ? c_loc : nullptr, n_cv, reg);
+          prog.eval_one_node_simd<W>(dx2_loc, xi_loc, (n_cv > 0) ? c_loc : nullptr, n_cv, reg, t0_ms + sn.dt);
           if (nz_cur != nullptr) {
             for (int sv = 0; sv < n_sv; ++sv) {
               const size_t off = static_cast<size_t>(sv) * static_cast<size_t>(W);
@@ -2193,7 +2326,7 @@ class SweepWorkerState {
         // Fast path for uniform-delay projections: hoist delay slot outside
         // the O(nnz) SpMV loop and gather source nodes into contiguous L1-hot
         // scratch buffers (zero idelays[] traffic, zero H_cap-stride misses).
-        if (p.uniform_delay && !tgt.effective_compensated_f32) {
+        if (p.uniform_delay) {
           const uint64_t d_u = static_cast<uint64_t>(p.uniform_idelay);
           const uint32_t slot0 = static_cast<uint32_t>((t0_base - d_u) & Hm1);
           const uint32_t slot1 = (slot0 + 1u) & Hm1_u32;
@@ -2225,16 +2358,36 @@ class SweepWorkerState {
             }
             const int i0 = p.indptr[static_cast<size_t>(j)];
             const int i1 = p.indptr[static_cast<size_t>(j + 1)];
-            for (int nz = i0; nz < i1; ++nz) {
-              const size_t src_off =
-                  static_cast<size_t>(p.indices[static_cast<size_t>(nz)]) * w_sz;
-              const float wgt = p.weights[static_cast<size_t>(nz)];
-              const float *b0 = sl0 + src_off;
-              const float *b1 = sl1 + src_off;
-#pragma omp simd
+            if (tgt.effective_compensated_f32 && (i1 - i0) > 32) {
+              tvb::math::KahanAccumulatorF32 kx0[W];
+              tvb::math::KahanAccumulatorF32 kx1[W];
+              for (int nz = i0; nz < i1; ++nz) {
+                const size_t src_off =
+                    static_cast<size_t>(p.indices[static_cast<size_t>(nz)]) * w_sz;
+                const float wgt = p.weights[static_cast<size_t>(nz)];
+                const float *b0 = sl0 + src_off;
+                const float *b1 = sl1 + src_off;
+                for (int l = 0; l < W; ++l) {
+                  kx0[l].add(wgt * b0[l]);
+                  kx1[l].add(wgt * b1[l]);
+                }
+              }
               for (int l = 0; l < W; ++l) {
-                cx0[l] += wgt * b0[l];
-                cx1[l] += wgt * b1[l];
+                cx0[l] = kx0[l].value();
+                cx1[l] = kx1[l].value();
+              }
+            } else {
+              for (int nz = i0; nz < i1; ++nz) {
+                const size_t src_off =
+                    static_cast<size_t>(p.indices[static_cast<size_t>(nz)]) * w_sz;
+                const float wgt = p.weights[static_cast<size_t>(nz)];
+                const float *b0 = sl0 + src_off;
+                const float *b1 = sl1 + src_off;
+#pragma omp simd
+                for (int l = 0; l < W; ++l) {
+                  cx0[l] += wgt * b0[l];
+                  cx1[l] += wgt * b1[l];
+                }
               }
             }
             tvb::cfun_post<W>(cfun_id, cx0, cfp);
@@ -2848,7 +3001,7 @@ class SweepWorkerState {
     }
     // Uniform-delay / zero-delay fast path: hoist delay slot and gather O(N)
     // contiguous source slice before the O(nnz) SpMV loop.
-    if (ctx.p.uniform_delay && !ctx.tgt.effective_compensated_f32) {
+    if (ctx.p.uniform_delay) {
       const uint32_t slot = static_cast<uint32_t>(
           (ctx.t_abs_cur - 1u - static_cast<uint64_t>(ctx.p.uniform_idelay)) &
           ctx.Hm1);
@@ -2870,13 +3023,25 @@ class SweepWorkerState {
         for (int l = 0; l < W; ++l) cx[l] = 0.0f;
         const int i0 = ctx.p.indptr[static_cast<size_t>(j)];
         const int i1 = ctx.p.indptr[static_cast<size_t>(j + 1)];
-        for (int nz = i0; nz < i1; ++nz) {
-          const float *b =
-              sl + static_cast<size_t>(ctx.p.indices[static_cast<size_t>(nz)]) *
-                       w_sz;
-          const float wgt = ctx.p.weights[static_cast<size_t>(nz)];
+        if (ctx.tgt.effective_compensated_f32 && (i1 - i0) > 32) {
+          tvb::math::KahanAccumulatorF32 kx[W];
+          for (int nz = i0; nz < i1; ++nz) {
+            const float *b =
+                sl + static_cast<size_t>(ctx.p.indices[static_cast<size_t>(nz)]) *
+                         w_sz;
+            const float wgt = ctx.p.weights[static_cast<size_t>(nz)];
+            for (int l = 0; l < W; ++l) kx[l].add(wgt * b[l]);
+          }
+          for (int l = 0; l < W; ++l) cx[l] = kx[l].value();
+        } else {
+          for (int nz = i0; nz < i1; ++nz) {
+            const float *b =
+                sl + static_cast<size_t>(ctx.p.indices[static_cast<size_t>(nz)]) *
+                         w_sz;
+            const float wgt = ctx.p.weights[static_cast<size_t>(nz)];
 #pragma omp simd
-          for (int l = 0; l < W; ++l) cx[l] += wgt * b[l];
+            for (int l = 0; l < W; ++l) cx[l] += wgt * b[l];
+          }
         }
         tvb::cfun_post<W>(cfun_id, cx, cfp);
         if (ctx.roi_rows) {
@@ -3013,15 +3178,25 @@ class SweepWorkerState {
         for (auto &ka : kahan_cx0_buf_) ka.reset();
       }
 
+      const bool uniform_hoist = ctx.p.uniform_delay && !ctx.has_delay_interp &&
+                                 !ctx.pw.has_cv_override;
+      const uint32_t u_delay =
+          uniform_hoist ? static_cast<uint32_t>(ctx.p.uniform_idelay) : 0u;
       for (int nz = i0; nz < i1; ++nz) {
         const int src_node = ctx.p.indices[static_cast<size_t>(nz)];
         const float wgt = ctx.p.weights[static_cast<size_t>(nz)];
         for (int m = 0; m < ctx.nms; ++m) {
           std::fill_n(v_buf_.data(), n_v * static_cast<size_t>(W), 0.0f);
           for (size_t cv = 0; cv < n_scv; ++cv) {
-            read_src_edge_w(ctx, src_node, m, ch.src_cvars[cv],
-                            ch.hist_cvar_slots[cv], nz,
-                            v_buf_.data() + cv * static_cast<size_t>(W));
+            if (uniform_hoist) {
+              read_src_w(ctx, src_node, m, ch.src_cvars[cv],
+                         ch.hist_cvar_slots[cv], u_delay,
+                         v_buf_.data() + cv * static_cast<size_t>(W));
+            } else {
+              read_src_edge_w(ctx, src_node, m, ch.src_cvars[cv],
+                              ch.hist_cvar_slots[cv], nz,
+                              v_buf_.data() + cv * static_cast<size_t>(W));
+            }
           }
           if (ctx.p.has_pre) {
             if (any_gT) {

@@ -1708,24 +1708,66 @@ std::shared_ptr<const ExprProgram> ExprProgram::compile(
   prog->n_parm_instrs_ =
       static_cast<int>(prog->instrs_.size()) - prog->n_const_instrs_;
 
-  // Group Tier-3 loads (State/Cvar/Lc) contiguously right after Parm so
-  // eval_reg_tile executes in a single contiguous run per node/mode.
+  // Identify pure Const+Parm subexpressions eligible for Tier 2b (hoisted once per node).
+  // `dag` is in topological order (all operand indices < node index).
+  auto is_tier2b_op = [](Op op) noexcept -> bool {
+    switch (op) {
+      case Op::Const:
+      case Op::Parm:
+      case Op::State:
+      case Op::Cvar:
+      case Op::Lc:
+      case Op::Time:
+      case Op::TimeMod:
+        return false;
+      default:
+        return true;
+    }
+  };
+  std::vector<uint8_t> is_parm_pure(dag.size(), 0u);
+  std::vector<uint8_t> depends_on_parm(dag.size(), 0u);
   for (size_t nid = 0; nid < dag.size(); ++nid) {
     if (!reachable[nid]) continue;
     const auto &nd = dag[nid];
-    if (nd.op != Op::State && nd.op != Op::Cvar && nd.op != Op::Lc) continue;
-    const uint32_t reg = static_cast<uint32_t>(prog->instrs_.size());
-    prog->instrs_.push_back(Instr{nd.op, reg, nd.a, 0, 0});
-    old_to_reg[nid] = reg;
+    if (nd.op == Op::Const) {
+      is_parm_pure[nid] = 1u;
+    } else if (nd.op == Op::Parm) {
+      is_parm_pure[nid] = 1u;
+      depends_on_parm[nid] = 1u;
+    } else if (is_tier2b_op(nd.op)) {
+      bool ok = true;
+      bool dp = false;
+      switch (nd.op) {
+        case Op::Neg: case Op::Not: case Op::Sqr: case Op::Exp: case Op::Log:
+        case Op::Log10: case Op::Log1p: case Op::Expm1: case Op::Sqrt:
+        case Op::Cbrt: case Op::Sin: case Op::Cos: case Op::Tan: case Op::Tanh:
+        case Op::Sinh: case Op::Cosh: case Op::Atan: case Op::Asin:
+        case Op::Acos: case Op::Abs: case Op::Floor: case Op::Ceil:
+        case Op::Sign: case Op::Erf: case Op::Erfc: case Op::Isnan:
+        case Op::Isinf: case Op::Isfinite:
+          ok = (is_parm_pure[nd.a] != 0u);
+          dp = (depends_on_parm[nd.a] != 0u);
+          break;
+        case Op::Where: case Op::Clip:
+          ok = (is_parm_pure[nd.a] != 0u) && (is_parm_pure[nd.b] != 0u) &&
+               (is_parm_pure[nd.c] != 0u);
+          dp = (depends_on_parm[nd.a] != 0u) || (depends_on_parm[nd.b] != 0u) ||
+               (depends_on_parm[nd.c] != 0u);
+          break;
+        default:
+          ok = (is_parm_pure[nd.a] != 0u) && (is_parm_pure[nd.b] != 0u);
+          dp = (depends_on_parm[nd.a] != 0u) || (depends_on_parm[nd.b] != 0u);
+          break;
+      }
+      if (ok && dp) {
+        is_parm_pure[nid] = 1u;
+        depends_on_parm[nid] = 1u;
+      }
+    }
   }
 
-  for (size_t nid = 0; nid < dag.size(); ++nid) {
-    if (!reachable[nid]) continue;
+  auto emit_dag_instr = [&](size_t nid) {
     const auto &nd = dag[nid];
-    if (nd.op == Op::Const || nd.op == Op::Parm ||
-        nd.op == Op::State || nd.op == Op::Cvar || nd.op == Op::Lc) {
-      continue;
-    }
     const uint32_t reg = static_cast<uint32_t>(prog->instrs_.size());
     Instr ins{};
     ins.op = nd.op;
@@ -1783,6 +1825,9 @@ std::shared_ptr<const ExprProgram> ExprProgram::compile(
       case Op::Ne:
       case Op::And:
       case Op::Or:
+        ins.a = old_to_reg[nd.a];
+        ins.b = old_to_reg[nd.b];
+        break;
       case Op::TimeMod:
         prog->uses_time_ = true;
         prog->uses_time_mod_ = true;
@@ -1800,6 +1845,36 @@ std::shared_ptr<const ExprProgram> ExprProgram::compile(
     }
     prog->instrs_.push_back(ins);
     old_to_reg[nid] = reg;
+  };
+
+  // Emit Tier 2b: node-invariant pure Const+Parm subexpressions.
+  for (size_t nid = 0; nid < dag.size(); ++nid) {
+    if (!reachable[nid] || is_parm_pure[nid] == 0u) continue;
+    const Op op = dag[nid].op;
+    if (op == Op::Const || op == Op::Parm) continue;
+    emit_dag_instr(nid);
+  }
+  prog->n_parm_compute_end_ = static_cast<int>(prog->instrs_.size());
+
+  // Group Tier-3 loads (State/Cvar/Lc) contiguously right after Tier 2b so
+  // eval_reg_tile executes in a single contiguous run per node/mode.
+  for (size_t nid = 0; nid < dag.size(); ++nid) {
+    if (!reachable[nid]) continue;
+    const auto &nd = dag[nid];
+    if (nd.op != Op::State && nd.op != Op::Cvar && nd.op != Op::Lc) continue;
+    const uint32_t reg = static_cast<uint32_t>(prog->instrs_.size());
+    prog->instrs_.push_back(Instr{nd.op, reg, nd.a, 0, 0});
+    old_to_reg[nid] = reg;
+  }
+
+  for (size_t nid = 0; nid < dag.size(); ++nid) {
+    if (!reachable[nid] || is_parm_pure[nid] != 0u) continue;
+    const auto &nd = dag[nid];
+    if (nd.op == Op::Const || nd.op == Op::Parm ||
+        nd.op == Op::State || nd.op == Op::Cvar || nd.op == Op::Lc) {
+      continue;
+    }
+    emit_dag_instr(nid);
   }
 
   // Preserve immutable SSA operand indices for eval_vjp and WGSL/MSL emitters
@@ -1864,8 +1939,9 @@ std::shared_ptr<const ExprProgram> ExprProgram::compile(
           return 2;
       }
     };
-    const size_t pin_end =
-        static_cast<size_t>(prog->n_const_instrs_ + prog->n_parm_instrs_);
+    const size_t pin_end = static_cast<size_t>(
+        std::max(prog->n_const_instrs_ + prog->n_parm_instrs_,
+                 prog->n_parm_compute_end_));
     std::vector<size_t> last_use(n_ins, 0u);
     for (size_t i = 0; i < n_ins; ++i) {
       last_use[i] = (i < pin_end) ? n_ins : i;
@@ -1943,6 +2019,7 @@ std::shared_ptr<const ExprProgram> ExprProgram::compile(
     sh.i64(prog->n_regs_);
     sh.i64(prog->n_const_instrs_);
     sh.i64(prog->n_parm_instrs_);
+    sh.i64(prog->n_parm_compute_end_);
     sh.u64(prog->consts_f64_.size());
     for (double cv : prog->consts_f64_) {
       sh.f64(cv);
@@ -2109,7 +2186,9 @@ fn tvb_f64_bits_to_f32(b: vec2<u32>) -> f32 {
   if (e_unb < -126) { return bitcast<f32>(sbit); }
   let m23: u32 = (fhi << 3u) | (lo_w >> 29u);
   let round_bit: u32 = (lo_w >> 28u) & 1u;
-  return bitcast<f32>((sbit | (u32(e_unb + 127) << 23u) | m23) + round_bit);
+  let sticky: u32 = lo_w & 0x0FFFFFFFu;
+  let round_up: u32 = round_bit & select(m23 & 1u, 1u, sticky != 0u);
+  return bitcast<f32>((sbit | (u32(e_unb + 127) << 23u) | m23) + round_up);
 }
 
 fn tvb_fmin_f(a: f32, b: f32, rz: u32) -> f32 {
@@ -2183,6 +2262,85 @@ fn tvb_log1p_f(x: f32, rz: u32) -> f32 {
   if (x >= 1.0e7) { return log(x); }
   let u: f32 = 1.0 + x;
   return log(u) * (x / (u - 1.0));
+}
+fn tvb_f32_to_f64_bits(v: f32) -> vec2<u32> {
+  let b: u32 = bitcast<u32>(v);
+  let sbit: u32 = b & 0x80000000u;
+  let exp32: i32 = i32((b >> 23u) & 0xFFu);
+  let m23: u32 = b & 0x7FFFFFu;
+  if (exp32 == 0xFF) {
+    if (m23 != 0u) { return vec2<u32>(0u, sbit | 0x7FF80000u); }
+    return vec2<u32>(0u, sbit | 0x7FF00000u);
+  }
+  if (exp32 == 0) {
+    return vec2<u32>(0u, sbit);
+  }
+  let exp64: u32 = u32(exp32 - 127 + 1023);
+  return vec2<u32>(m23 << 29u, sbit | (exp64 << 20u) | (m23 >> 3u));
+}
+fn tvb_log10_f(x: f32, rz: u32) -> f32 {
+  if (f32_isnan(x) || x < 0.0) { return f32_nan(rz); }
+  if (x == 0.0) { return f32_neg_inf(rz); }
+  if (f32_isinf(x)) { return x; }
+  return log(x) * 0.43429448190325182;
+}
+fn tvb_cbrt_f(x: f32, rz: u32) -> f32 {
+  if (f32_isnan(x)) { return x; }
+  let ax: f32 = abs(x);
+  if (ax == 0.0 || f32_isinf(ax)) { return x; }
+  let is_small: bool = ax < 1.0e-28;
+  let is_big: bool = ax > 1.0e36;
+  let xs: f32 = select(select(ax, ax * 9.31322574615478515625e-10, is_big), ax * 1073741824.0, is_small);
+  let gy: u32 = bitcast<u32>(xs) / 3u + 0x2A5137A0u;
+  var y: f32 = bitcast<f32>(gy);
+  var y3: f32 = y * y * y;
+  y = y * ((y3 + 2.0 * xs) / (2.0 * y3 + xs));
+  y3 = y * y * y;
+  y = y * ((y3 + 2.0 * xs) / (2.0 * y3 + xs));
+  y = select(select(y, y * 1024.0, is_big), y * 0.0009765625, is_small);
+  let out: f32 = select(y, -y, x < 0.0);
+  if (rz != 0u) { return f32_nan(rz); }
+  return out;
+}
+fn tvb_hypot_f(a: f32, b: f32, rz: u32) -> f32 {
+  let aa: f32 = abs(a);
+  let ab: f32 = abs(b);
+  if (f32_isinf(aa) || f32_isinf(ab)) { return f32_pos_inf(rz); }
+  if (f32_isnan(aa) || f32_isnan(ab)) { return f32_nan(rz); }
+  let hi: f32 = max(aa, ab);
+  let lo: f32 = min(aa, ab);
+  if (hi == 0.0) { return 0.0; }
+  let r: f32 = lo / hi;
+  return hi * sqrt(1.0 + r * r);
+}
+fn tvb_erfc_f(x: f32, rz: u32) -> f32 {
+  if (f32_isnan(x)) { return x; }
+  let z: f32 = abs(x);
+  if (z > 10.0) { return select(0.0, 2.0, x < 0.0); }
+  let t: f32 = 1.0 / (1.0 + 0.5 * z);
+  let poly: f32 = -1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (
+      0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (
+      1.48851587 + t * (-0.82215223 + t * 0.17087277))))))));
+  let r: f32 = t * exp(-(z * z - poly));
+  if (rz != 0u) { return f32_nan(rz); }
+  return select(r, 2.0 - r, x < 0.0);
+}
+fn tvb_erf_f(x: f32, rz: u32) -> f32 {
+  if (f32_isnan(x)) { return x; }
+  let ax: f32 = abs(x);
+  if (ax > 4.0) { return select(1.0, -1.0, x < 0.0); }
+  if (ax < 0.5) {
+    let x2: f32 = x * x;
+    var p: f32 = -7.57575758e-4;
+    p = p * x2 + 4.62962963e-3;
+    p = p * x2 - 2.38095238e-2;
+    p = p * x2 + 1.00000000e-1;
+    p = p * x2 - 3.33333333e-1;
+    p = p * x2 + 1.0;
+    return 1.1283791670955126 * x * p;
+  }
+  let m: f32 = 1.0 - tvb_erfc_f(ax, rz);
+  return select(m, -m, x < 0.0);
 }
 )WGSL";
 }
@@ -2880,6 +3038,19 @@ fn fp64_cody_erf_core(x: fp64, do_erfc: bool, rz: u32) -> fp64 {
 fn fp64_erf(x: fp64, rz: u32) -> fp64 { return fp64_cody_erf_core(x, false, rz); }
 fn fp64_erfc(x: fp64, rz: u32) -> fp64 { return fp64_cody_erf_core(x, true, rz); }
 
+fn tvb_f32_to_f64_bits(v: f32) -> vec2<u32> {
+  let b: u32 = bitcast<u32>(v);
+  let sbit: u32 = b & 0x80000000u;
+  let exp32: i32 = i32((b >> 23u) & 0xFFu);
+  let m23: u32 = b & 0x7FFFFFu;
+  if (exp32 == 0xFF) {
+    if (m23 != 0u) { return vec2<u32>(0u, sbit | 0x7FF80000u); }
+    return vec2<u32>(0u, sbit | 0x7FF00000u);
+  }
+  if (exp32 == 0) { return vec2<u32>(0u, sbit); }
+  let exp64: u32 = u32(exp32 - 127 + 1023);
+  return vec2<u32>(m23 << 29u, sbit | (exp64 << 20u) | (m23 >> 3u));
+}
 fn tvb_f64_bits_to_fp64(b: vec2<u32>, rz: u32) -> fp64 {
   let lo_w: u32 = b.x;
   let hi_w: u32 = b.y;
@@ -2929,6 +3100,247 @@ fn tvb_erfc_f(x: f32, rz: u32) -> f32 { return fp64_to_float(fp64_erfc(fp64_from
 fn tvb_cbrt_f(x: f32, rz: u32) -> f32 { return fp64_to_float(fp64_cbrt(fp64_from_float(x), rz)); }
 fn tvb_hypot_f(a: f32, b: f32, rz: u32) -> f32 { return fp64_to_float(fp64_hypot(fp64_from_float(a), fp64_from_float(b), rz)); }
 )WGSL";
+}
+
+/// @brief Emit slim Metal 2.3 MSL sweep arena bindings and f32-only helpers (no fp64 emulation).
+void emit_msl_preamble_slim(std::ostringstream &os) {
+  os << R"MSL(// Auto-generated Metal 2.3 MSL compute kernel (slim f32) from ExprProgram
+// language: metal2.3
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using metal::uint;
+
+struct _mslBufferSizes {
+  uint size1;
+  uint size2;
+};
+
+struct DirectoryUBO {
+  metal::uint4 dims;
+  metal::uint4 counts;
+  metal::uint4 flags;
+  metal::uint4 tables_off;
+  metal::uint4 feat_tables_off;
+  metal::uint4 scratch_off;
+  metal::uint4 feat_cfg;
+  metal::uint4 band_bits;
+};
+
+struct PushConstants {
+  uint idx0; uint idx1; uint idx2; uint idx3;
+  uint u0; uint u1; uint f0; uint f1;
+  uint u2; uint u3; uint pad0; uint pad1;
+  uint pad2; uint pad3; uint pad4; uint pad5;
+};
+
+constant uint K_SUBNET_DESC_WORDS = 64u;
+
+inline uint sn_desc(uint s, uint field, constant DirectoryUBO& ubo, device const uint* static_words) {
+  return static_words[ubo.tables_off.x + s * K_SUBNET_DESC_WORDS + field];
+}
+inline float sim_f32(uint off, device const uint* sim_words) {
+  return as_type<float>(sim_words[off]);
+}
+inline void sim_store_f32(uint off, float v, device uint* sim_words) {
+  sim_words[off] = as_type<uint>(v);
+}
+inline void flag_mark_nonfinite(uint row, constant DirectoryUBO& ubo, device metal::atomic_uint* flags_words) {
+  metal::atomic_fetch_or_explicit(&flags_words[ubo.scratch_off.x + row], 1u, metal::memory_order_relaxed);
+}
+
+inline void dfun_stage_offsets(uint s, uint stage, thread uint& x_base_out, thread uint& dx_base_out,
+                               constant DirectoryUBO& ubo, device const uint* static_words) {
+  if (stage == 0u) {
+    x_base_out = sn_desc(s, 45u, ubo, static_words);
+    dx_base_out = sn_desc(s, 47u, ubo, static_words);
+  } else {
+    x_base_out = sn_desc(s, 46u, ubo, static_words);
+    if (stage == 1u || stage == 2u) {
+      dx_base_out = sn_desc(s, 48u, ubo, static_words);
+    } else if (stage == 3u) {
+      dx_base_out = sn_desc(s, 49u, ubo, static_words);
+    } else {
+      dx_base_out = sn_desc(s, 50u, ubo, static_words);
+    }
+  }
+}
+
+inline bool f32_signbit(float x) { return (as_type<uint>(x) >> 31u) != 0u; }
+inline bool f32_isnan(float x) { return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u; }
+inline bool f32_isinf(float x) { return (as_type<uint>(x) & 0x7FFFFFFFu) == 0x7F800000u; }
+inline bool f32_isfinite(float x) { return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u; }
+inline float f32_nan(uint rz) { return as_type<float>(0x7FC00000u | rz); }
+inline float f32_pos_inf(uint rz) { return as_type<float>(0x7F800000u | rz); }
+inline float f32_neg_inf(uint rz) { return as_type<float>(0xFF800000u | rz); }
+
+inline float tvb_f64_bits_to_f32(uint lo_w, uint hi_w) {
+  const uint sbit = (hi_w >> 31u) << 31u;
+  const int exp64 = int((hi_w >> 20u) & 0x7FFu);
+  const uint fhi = hi_w & 0xFFFFFu;
+  if (exp64 == 0x7FF) {
+    return as_type<float>(sbit | (((fhi | lo_w) != 0u) ? 0x7FC00000u : 0x7F800000u));
+  }
+  if (exp64 == 0 && fhi == 0u && lo_w == 0u) { return as_type<float>(sbit); }
+  const int e_unb = exp64 - 1023;
+  if (e_unb > 127) { return as_type<float>(sbit | 0x7F800000u); }
+  if (e_unb < -126) { return as_type<float>(sbit); }
+  const uint m23 = (fhi << 3u) | (lo_w >> 29u);
+  const uint round_bit = (lo_w >> 28u) & 1u;
+  const uint sticky = lo_w & 0x0FFFFFFFu;
+  const uint round_up = round_bit & ((sticky != 0u) ? 1u : (m23 & 1u));
+  return as_type<float>((sbit | (uint(e_unb + 127) << 23u) | m23) + round_up);
+}
+inline metal::uint2 tvb_f32_to_f64_bits(float v) {
+  const uint b = as_type<uint>(v);
+  const uint sbit = b & 0x80000000u;
+  const int exp32 = int((b >> 23u) & 0xFFu);
+  const uint m23 = b & 0x7FFFFFu;
+  if (exp32 == 0xFF) {
+    return metal::uint2(0u, sbit | ((m23 != 0u) ? 0x7FF80000u : 0x7FF00000u));
+  }
+  if (exp32 == 0) { return metal::uint2(0u, sbit); }
+  const uint exp64 = uint(exp32 - 127 + 1023);
+  return metal::uint2(m23 << 29u, sbit | (exp64 << 20u) | (m23 >> 3u));
+}
+
+inline float tvb_fmin_f(float a, float b, uint rz) {
+  if (f32_isnan(a) || f32_isnan(b)) { return f32_nan(rz); }
+  return (a < b) ? a : b;
+}
+inline float tvb_fmax_f(float a, float b, uint rz) {
+  if (f32_isnan(a) || f32_isnan(b)) { return f32_nan(rz); }
+  return (a > b) ? a : b;
+}
+inline float tvb_sign_f(float v) {
+  if (f32_isnan(v)) { return v; }
+  if (v > 0.0f) { return 1.0f; }
+  if (v < 0.0f) { return -1.0f; }
+  return 0.0f;
+}
+inline float tvb_copysign_f(float a, float b) {
+  return as_type<float>((as_type<uint>(a) & 0x7FFFFFFFu) | (as_type<uint>(b) & 0x80000000u));
+}
+inline float tvb_fmod_f(float a, float b, uint rz) {
+  if (f32_isnan(a) || f32_isnan(b) || b == 0.0f || f32_isinf(a)) { return f32_nan(rz); }
+  if (f32_isinf(b)) { return a; }
+  return a - b * metal::trunc(a / b);
+}
+inline float tvb_pow_f(float b, float e, uint rz) {
+  if (e == 0.0f || b == 1.0f) { return 1.0f; }
+  if (f32_isnan(b) || f32_isnan(e)) { return f32_nan(rz); }
+  if (f32_isinf(e)) {
+    const float ab = metal::fabs(b);
+    if (ab == 1.0f) { return 1.0f; }
+    if (e > 0.0f) { return (ab > 1.0f) ? f32_pos_inf(rz) : 0.0f; }
+    return (ab < 1.0f) ? f32_pos_inf(rz) : 0.0f;
+  }
+  if (b == 0.0f) { return (e > 0.0f) ? 0.0f : f32_pos_inf(rz); }
+  if (f32_isinf(b) && b < 0.0f) {
+    const float ei = metal::round(e);
+    const bool odd = (ei == e) && (metal::round(ei * 0.5f) != ei * 0.5f);
+    const float mag = (e > 0.0f) ? f32_pos_inf(rz) : 0.0f;
+    return odd ? -mag : mag;
+  }
+  if (b < 0.0f) {
+    const float ei = metal::round(e);
+    if (ei == e) {
+      const float r = metal::exp(e * metal::log(-b));
+      const float h = ei * 0.5f;
+      return (metal::round(h) != h) ? -r : r;
+    }
+    return f32_nan(rz);
+  }
+  return metal::pow(b, e);
+}
+inline float tvb_expm1_f(float x) {
+  if (f32_isnan(x)) { return x; }
+  if (metal::fabs(x) <= 0.25f) {
+    return x * (1.0f + x * (0.5f + x * (0.1666666716337204f + x * (
+        0.0416666679084301f + x * (0.008333333767950535f + x * 0.0013888889225199819f)))));
+  }
+  return metal::exp(x) - 1.0f;
+}
+inline float tvb_log1p_f(float x, uint rz) {
+  if (f32_isnan(x) || x < -1.0f) { return f32_nan(rz); }
+  if (x == -1.0f) { return f32_neg_inf(rz); }
+  if (metal::fabs(x) <= 0.25f) {
+    const float z = x / (2.0f + x);
+    const float z2 = z * z;
+    return 2.0f * z * (1.0f + z2 * (0.3333333432674408f + z2 * (
+        0.20000000298023224f + z2 * 0.1428571492433548f)));
+  }
+  if (f32_isinf(x)) { return x; }
+  if (x >= 1.0e7f) { return metal::log(x); }
+  const float u = 1.0f + x;
+  return metal::log(u) * (x / (u - 1.0f));
+}
+inline float tvb_log10_f(float x, uint rz) {
+  if (f32_isnan(x) || x < 0.0f) { return f32_nan(rz); }
+  if (x == 0.0f) { return f32_neg_inf(rz); }
+  if (f32_isinf(x)) { return x; }
+  return metal::log(x) * 0.43429448190325182f;
+}
+inline float tvb_cbrt_f(float x, uint rz) {
+  if (f32_isnan(x)) { return x; }
+  const float ax = metal::fabs(x);
+  if (ax == 0.0f || f32_isinf(ax)) { return x; }
+  const bool is_small = ax < 1.0e-28f;
+  const bool is_big = ax > 1.0e36f;
+  const float xs = is_small ? (ax * 1073741824.0f)
+                 : is_big   ? (ax * 9.31322574615478515625e-10f)
+                            : ax;
+  const uint gy = as_type<uint>(xs) / 3u + 0x2A5137A0u;
+  float y = as_type<float>(gy);
+  float y3 = y * y * y;
+  y = y * ((y3 + 2.0f * xs) / (2.0f * y3 + xs));
+  y3 = y * y * y;
+  y = y * ((y3 + 2.0f * xs) / (2.0f * y3 + xs));
+  y = is_small ? (y * 0.0009765625f) : (is_big ? (y * 1024.0f) : y);
+  if (rz != 0u) { return f32_nan(rz); }
+  return (x < 0.0f) ? -y : y;
+}
+inline float tvb_hypot_f(float a, float b, uint rz) {
+  const float aa = metal::fabs(a);
+  const float ab = metal::fabs(b);
+  if (f32_isinf(aa) || f32_isinf(ab)) { return f32_pos_inf(rz); }
+  if (f32_isnan(aa) || f32_isnan(ab)) { return f32_nan(rz); }
+  const float hi = metal::max(aa, ab);
+  const float lo = metal::min(aa, ab);
+  if (hi == 0.0f) { return 0.0f; }
+  const float r = lo / hi;
+  return hi * metal::sqrt(1.0f + r * r);
+}
+inline float tvb_erfc_f(float x, uint rz) {
+  if (f32_isnan(x)) { return x; }
+  const float z = metal::fabs(x);
+  if (z > 10.0f) { return (x < 0.0f) ? 2.0f : 0.0f; }
+  const float t = 1.0f / (1.0f + 0.5f * z);
+  const float poly = -1.26551223f + t * (1.00002368f + t * (0.37409196f + t * (
+      0.09678418f + t * (-0.18628806f + t * (0.27886807f + t * (-1.13520398f + t * (
+      1.48851587f + t * (-0.82215223f + t * 0.17087277f))))))));
+  const float r = t * metal::exp(-(z * z - poly));
+  if (rz != 0u) { return f32_nan(rz); }
+  return (x < 0.0f) ? (2.0f - r) : r;
+}
+inline float tvb_erf_f(float x, uint rz) {
+  if (f32_isnan(x)) { return x; }
+  const float ax = metal::fabs(x);
+  if (ax > 4.0f) { return (x < 0.0f) ? -1.0f : 1.0f; }
+  if (ax < 0.5f) {
+    const float x2 = x * x;
+    float p = -7.57575758e-4f;
+    p = p * x2 + 4.62962963e-3f;
+    p = p * x2 - 2.38095238e-2f;
+    p = p * x2 + 1.00000000e-1f;
+    p = p * x2 - 3.33333333e-1f;
+    p = p * x2 + 1.0f;
+    return 1.1283791670955126f * x * p;
+  }
+  const float m = 1.0f - tvb_erfc_f(ax, rz);
+  return (x < 0.0f) ? -m : m;
+}
+)MSL";
 }
 
 /// @brief Emit the shared Metal 2.3 MSL sweep arena helpers, f32 helpers, and `fp64` emulation preamble.
@@ -3626,6 +4038,18 @@ inline fp64 fp64_cody_erf_core(fp64 x, bool do_erfc, uint rz) {
 inline fp64 fp64_erf(fp64 x, uint rz) { return fp64_cody_erf_core(x, false, rz); }
 inline fp64 fp64_erfc(fp64 x, uint rz) { return fp64_cody_erf_core(x, true, rz); }
 
+inline metal::uint2 tvb_f32_to_f64_bits(float v) {
+  const uint b = as_type<uint>(v);
+  const uint sbit = b & 0x80000000u;
+  const int exp32 = int((b >> 23u) & 0xFFu);
+  const uint m23 = b & 0x7FFFFFu;
+  if (exp32 == 0xFF) {
+    return metal::uint2(0u, sbit | ((m23 != 0u) ? 0x7FF80000u : 0x7FF00000u));
+  }
+  if (exp32 == 0) { return metal::uint2(0u, sbit); }
+  const uint exp64 = uint(exp32 - 127 + 1023);
+  return metal::uint2(m23 << 29u, sbit | (exp64 << 20u) | (m23 >> 3u));
+}
 inline fp64 tvb_f64_bits_to_fp64(uint lo_w, uint hi_w, uint rz) {
   const uint sbit = hi_w >> 31u;
   const int exp64 = int((hi_w >> 20u) & 0x7FFu);
@@ -3992,27 +4416,111 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
 
   const bool uses_time = prog.uses_time();
   const bool uses_time_mod = prog.uses_time_mod();
-  bool need_fp64_preamble = force_ds64 || uses_time_mod;
-  if (!need_fp64_preamble) {
-    for (const auto &ins : prog.instrs()) {
-      if (ins.op == ExprProgram::Op::Log10 ||
-          ins.op == ExprProgram::Op::Cbrt ||
-          ins.op == ExprProgram::Op::Erf ||
-          ins.op == ExprProgram::Op::Erfc ||
-          ins.op == ExprProgram::Op::Hypot) {
-        need_fp64_preamble = true;
-        break;
-      }
-    }
-  }
+  const bool need_fp64_preamble = force_ds64 || uses_time_mod;
+  const bool need_t_ms_64 = force_ds64 || uses_time_mod;
 
-  const bool emit_wgsl_fused_heun =
-      (!is_msl && !uses_time && !uses_time_mod && eff_n_svar > 0 &&
-       eff_n_svar <= 32 && eff_n_cvar >= 0 && eff_n_cvar <= 16);
+  const bool emit_fused_heun =
+      (eff_n_svar > 0 && eff_n_svar <= 32 && eff_n_cvar >= 0 && eff_n_cvar <= 16);
 
   std::ostringstream os;
   if (is_msl) {
-    emit_msl_preamble(os);
+    if (need_fp64_preamble) {
+      emit_msl_preamble(os);
+    } else {
+      emit_msl_preamble_slim(os);
+    }
+    if (emit_fused_heun) {
+      os << R"MSL(
+inline float expr_st_f32(uint off, device const uint* static_words) { return as_type<float>(static_words[off]); }
+inline float expr_clamp_lo(float v, float lo) {
+  if (f32_isnan(v) || f32_isnan(lo)) { return v; }
+  return (v < lo) ? lo : v;
+}
+inline float expr_clamp_hi(float v, float hi) {
+  if (f32_isnan(v) || f32_isnan(hi)) { return v; }
+  return (v > hi) ? hi : v;
+}
+inline float expr_apply_bounds(uint sv, uint nm, uint nm_node, float v_in,
+                               uint sv_lo_off, uint sv_hi_off, uint n_clamp,
+                               uint clamp_idx_off, uint clamp_val_off,
+                               device const uint* static_words) {
+  float v = v_in;
+  if (sv_lo_off != 0xFFFFFFFFu) { v = expr_clamp_lo(v, expr_st_f32(sv_lo_off + sv, static_words)); }
+  if (sv_hi_off != 0xFFFFFFFFu) { v = expr_clamp_hi(v, expr_st_f32(sv_hi_off + sv, static_words)); }
+  for (uint ci = 0u; ci < n_clamp; ci += 1u) {
+    if (static_words[clamp_idx_off + ci] == sv) {
+      v = expr_st_f32(clamp_val_off + ci * nm_node + nm, static_words);
+      break;
+    }
+  }
+  return v;
+}
+inline metal::uint2 expr_umul_ext(uint a, uint b) {
+  const uint a_lo = a & 0xFFFFu; const uint a_hi = a >> 16u;
+  const uint b_lo = b & 0xFFFFu; const uint b_hi = b >> 16u;
+  const uint p0 = a_lo * b_lo; const uint p1 = a_lo * b_hi;
+  const uint p2 = a_hi * b_lo; const uint p3 = a_hi * b_hi;
+  const uint mid = (p0 >> 16u) + (p1 & 0xFFFFu) + (p2 & 0xFFFFu);
+  return metal::uint2((p0 & 0xFFFFu) | ((mid & 0xFFFFu) << 16u), p3 + (p1 >> 16u) + (p2 >> 16u) + (mid >> 16u));
+}
+inline float expr_philox_n1(metal::uint4 ctr_in, metal::uint2 key_in, uint lane) {
+  metal::uint4 ctr = ctr_in;
+  metal::uint2 key = key_in;
+  for (int r = 0; r < 10; r += 1) {
+    const metal::uint2 p0 = expr_umul_ext(0xD2511F53u, ctr.x);
+    const metal::uint2 p1 = expr_umul_ext(0xCD9E8D57u, ctr.z);
+    ctr = metal::uint4(p1.y ^ ctr.y ^ key.x, p1.x, p0.y ^ ctr.w ^ key.y, p0.x);
+    if (r < 9) { key.x += 0x9E3779B9u; key.y += 0xBB67AE85u; }
+  }
+  const uint a = ((lane & 2u) == 0u) ? ctr.x : ctr.z;
+  const uint b = ((lane & 2u) == 0u) ? ctr.y : ctr.w;
+  const float u1 = float(a >> 16u) * (1.0f / 65536.0f) + (float(a & 0xFFFFu) + 1.0f) * (1.0f / 4294967296.0f);
+  const float u2 = float(b >> 16u) * (1.0f / 65536.0f) + (float(b & 0xFFFFu) + 1.0f) * (1.0f / 4294967296.0f);
+  const float rad = metal::sqrt(-2.0f * metal::log(u1));
+  const float theta = 6.28318530717958647692f * u2;
+  return ((lane & 1u) == 0u) ? (rad * metal::cos(theta)) : (rad * metal::sin(theta));
+}
+)MSL";
+      const int p_arr_len = std::max(1, eff_n_parm);
+      const int c_arr_len = std::max(1, eff_n_cvar);
+      const std::string ty = force_ds64 ? "fp64" : "float";
+      const auto &instrs_p = prog.instrs();
+      const auto &sops_p = prog.ssa_ops();
+      const auto &sout_p = prog.ssa_out_idx();
+      os << "inline void eval_expr_point(uint rz, thread const metal::array<float, " << p_arr_len
+         << ">& p_arr, thread const metal::array<float, " << eff_n_svar
+         << ">& x_arr, thread const metal::array<float, " << c_arr_len
+         << ">& c_arr, thread metal::array<float, " << eff_n_svar << ">& dx_arr";
+      if (need_t_ms_64) {
+        os << ", fp64 t_ms_64";
+      }
+      if (uses_time && !force_ds64) {
+        os << ", float t_ms_f32";
+      }
+      os << ") {\n";
+      for (size_t idx = 0; idx < instrs_p.size(); ++idx) {
+        ExprProgram::Instr ins_ssa = instrs_p[idx];
+        ins_ssa.dst = static_cast<uint32_t>(idx);
+        ins_ssa.a = sops_p[idx].a;
+        ins_ssa.b = sops_p[idx].b;
+        ins_ssa.c = sops_p[idx].c;
+        os << "  const " << ty << " r" << idx << " = "
+           << emit_expr_instr_rhs(ins_ssa, /*is_msl=*/true, force_ds64,
+                                  prog.consts_f32(), prog.consts_f64(),
+                                  eff_n_svar, eff_n_cvar, eff_n_parm, eff_n_lc,
+                                  /*point_mode=*/true)
+           << ";\n";
+      }
+      const int n_out_p = std::min(prog.n_svar(), eff_n_svar);
+      for (int sv = 0; sv < n_out_p; ++sv) {
+        const uint32_t sid = sout_p[static_cast<size_t>(sv)];
+        os << "  dx_arr[" << sv << "] = "
+           << (force_ds64 ? ("fp64_to_float(r" + std::to_string(sid) + ")")
+                          : ("r" + std::to_string(sid)))
+           << ";\n";
+      }
+      os << "}\n";
+    }
     os << "\nkernel void main_(\n"
           "  metal::uint3 gid [[thread_position_in_grid]],\n"
           "  metal::uint3 nwg [[threadgroups_per_grid]],\n"
@@ -4038,31 +4546,191 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
           "  const uint n_modes = sn_desc(s, 4u, ubo, static_words);\n"
           "  const uint n_lc_rt = sn_desc(s, 14u, ubo, static_words);\n"
           "  const uint has_lc = sn_desc(s, 15u, ubo, static_words);\n"
-          "  uint x_base = 0u;\n"
-          "  uint dx_base = 0u;\n"
-          "  dfun_stage_offsets(s, stage, x_base, dx_base, ubo, static_words);\n"
           "  const uint c_base = sn_desc(s, 52u, ubo, static_words);\n"
           "  const uint p_base = sn_desc(s, 55u, ubo, static_words);\n"
           "  const uint lc_base = sn_desc(s, 58u, ubo, static_words);\n"
           "  const uint nm_total = n_nodes * n_modes;\n"
           "  const uint total = nm_total * B_batch;\n"
           "  const uint step_g = nwg.x * 64u;\n";
-    if (uses_time_mod || (uses_time && force_ds64)) {
+    if (need_t_ms_64) {
       os << "  const fp64 t_ms_64 = tvb_f64_bits_to_fp64(pc.f0, pc.f1, rz);\n";
       if (!force_ds64) {
         os << "  const float t_ms_f32 = fp64_to_float(t_ms_64);\n";
       }
     } else if (uses_time) {
-      os << "  const float t_ms_f32 = fp64_to_float(tvb_f64_bits_to_fp64(pc.f0, pc.f1, rz));\n";
+      os << "  const float t_ms_f32 = tvb_f64_bits_to_f32(pc.f0, pc.f1);\n";
     }
+    if (emit_fused_heun) {
+      const int p_arr_len = std::max(1, eff_n_parm);
+      const int c_arr_len = std::max(1, eff_n_cvar);
+      os << "  if (stage >= 10u) {\n"
+            "    const uint n_sub = (stage == 11u) ? 2u : 1u;\n"
+            "    const uint ring_slot0 = pc.idx2;\n"
+            "    const uint c0_base = pc.u2;\n"
+            "    const uint c1_base = pc.idx3;\n"
+            "    const bool write_mid_xi = (pc.u3 & 1u) != 0u;\n"
+            "    const bool noise_active = (pc.u3 & 2u) != 0u;\n"
+            "    const float dt = as_type<float>(sn_desc(s, 22u, ubo, static_words));\n"
+            "    const uint xf_base = sn_desc(s, 45u, ubo, static_words);\n"
+            "    const uint xif_base = sn_desc(s, 46u, ubo, static_words);\n"
+            "    const uint ring_base = sn_desc(s, 59u, ubo, static_words);\n"
+            "    const uint H_cap = sn_desc(s, 7u, ubo, static_words);\n"
+            "    const uint n_hc = sn_desc(s, 8u, ubo, static_words);\n"
+            "    const uint st_hcv = sn_desc(s, 32u, ubo, static_words);\n"
+            "    const uint sv_lo_off = sn_desc(s, 34u, ubo, static_words);\n"
+            "    const uint sv_hi_off = sn_desc(s, 35u, ubo, static_words);\n"
+            "    const uint n_clamp = sn_desc(s, 20u, ubo, static_words);\n"
+            "    const uint clamp_idx_off = sn_desc(s, 36u, ubo, static_words);\n"
+            "    const uint clamp_val_off = sn_desc(s, 37u, ubo, static_words);\n"
+            "    const uint ou_eta_off = sn_desc(s, 61u, ubo, static_words);\n"
+            "    const bool is_ou = noise_active && (ou_eta_off != 0xFFFFFFFFu);\n"
+            "    uint nsig_off = 0u;\n"
+            "    uint pkey_base = 0u;\n"
+            "    float sqrt_dt_f = 0.0f;\n"
+            "    float ou_E = 0.0f;\n"
+            "    float ou_s1E2 = 0.0f;\n"
+            "    float ou_dtl = 0.0f;\n"
+            "    if (noise_active) {\n"
+            "      sqrt_dt_f = metal::sqrt(dt);\n"
+            "      nsig_off = sn_desc(s, 43u, ubo, static_words);\n"
+            "      pkey_base = sn_desc(s, 62u, ubo, static_words);\n"
+            "      if (is_ou) {\n";
+      if (need_fp64_preamble) {
+        os << "        ou_dtl = fp64_to_float(tvb_f64_bits_to_fp64(sn_desc(s, 23u, ubo, static_words), sn_desc(s, 24u, ubo, static_words), rz));\n"
+              "        ou_E = fp64_to_float(tvb_f64_bits_to_fp64(sn_desc(s, 25u, ubo, static_words), sn_desc(s, 26u, ubo, static_words), rz));\n"
+              "        ou_s1E2 = fp64_to_float(tvb_f64_bits_to_fp64(sn_desc(s, 27u, ubo, static_words), sn_desc(s, 28u, ubo, static_words), rz));\n";
+      } else {
+        os << "        ou_dtl = tvb_f64_bits_to_f32(sn_desc(s, 23u, ubo, static_words), sn_desc(s, 24u, ubo, static_words));\n"
+              "        ou_E = tvb_f64_bits_to_f32(sn_desc(s, 25u, ubo, static_words), sn_desc(s, 26u, ubo, static_words));\n"
+              "        ou_s1E2 = tvb_f64_bits_to_f32(sn_desc(s, 27u, ubo, static_words), sn_desc(s, 28u, ubo, static_words));\n";
+      }
+      os << "      }\n"
+            "    }\n"
+            "    for (uint tid = gid.x; tid < total; tid += step_g) {\n"
+            "      const uint nm = tid / B_batch;\n"
+            "      const uint row = tid - nm * B_batch;\n"
+            "      const uint node = nm / n_modes;\n"
+            "      const uint nb = nm * B_stride + row;\n"
+            "      const uint stride_sv = nm_total * B_stride;\n"
+            "      const uint pk = p_base + node * n_parm_rt * B_stride + row;\n"
+            "      metal::array<float, " << p_arr_len << "> p_vals;\n";
+      if (eff_n_parm > 0) {
+        os << "      if (p_base != 0xFFFFFFFFu) {\n"
+              "        for (uint pi = 0u; pi < " << eff_n_parm << "u; pi += 1u) {\n"
+              "          p_vals[pi] = (pi < n_parm_rt) ? sim_f32(pk + pi * B_stride, sim_words) : 0.0f;\n"
+              "        }\n"
+              "      }\n";
+      } else {
+        os << "      p_vals[0] = 0.0f;\n";
+      }
+      os << "      metal::array<float, " << eff_n_svar << "> x_cur;\n"
+            "      for (uint sv = 0u; sv < " << eff_n_svar << "u; sv += 1u) {\n"
+            "        x_cur[sv] = (sv < n_svar_rt) ? sim_f32(xf_base + sv * stride_sv + nb, sim_words) : 0.0f;\n"
+            "      }\n"
+            "      metal::uint2 pkey = metal::uint2(0u, 0u);\n"
+            "      metal::array<float, " << eff_n_svar << "> g_amp;\n"
+            "      if (noise_active) {\n"
+            "        pkey = metal::uint2(sim_words[pkey_base + 0u * B_stride + row], sim_words[pkey_base + 1u * B_stride + row]);\n"
+            "        for (uint sv = 0u; sv < " << eff_n_svar << "u; sv += 1u) {\n"
+            "          g_amp[sv] = metal::sqrt(2.0f * expr_st_f32(nsig_off + (sv * nm_total + nm), static_words)) * (is_ou ? ou_dtl : sqrt_dt_f);\n"
+            "        }\n"
+            "      }\n"
+            "      for (uint sub = 0u; sub < n_sub; sub += 1u) {\n"
+            "        const uint cb = (sub == 0u) ? c0_base : c1_base;\n"
+            "        metal::array<float, " << c_arr_len << "> c_vals;\n";
+      if (eff_n_cvar > 0) {
+        os << "        if (cb != 0xFFFFFFFFu) {\n"
+              "          for (uint cv = 0u; cv < " << eff_n_cvar << "u; cv += 1u) {\n"
+              "            c_vals[cv] = (cv < n_cvar_rt) ? sim_f32(cb + cv * stride_sv + nb, sim_words) : 0.0f;\n"
+              "          }\n"
+              "        }\n";
+      } else {
+        os << "        c_vals[0] = 0.0f;\n";
+      }
+      os << "        metal::array<float, " << eff_n_svar << "> nz;\n"
+            "        for (uint sv = 0u; sv < " << eff_n_svar << "u; sv += 1u) { nz[sv] = 0.0f; }\n"
+            "        if (noise_active) {\n"
+            "          const uint slo = pc.u0 + sub;\n"
+            "          const uint shi = pc.u1 + ((slo < pc.u0) ? 1u : 0u);\n"
+            "          for (uint sv = 0u; sv < " << eff_n_svar << "u; sv += 1u) {\n"
+            "            const uint elem_idx = sv * nm_total + nm;\n"
+            "            const float z = expr_philox_n1(metal::uint4(slo, shi, elem_idx >> 2u, s), pkey, elem_idx & 3u);\n"
+            "            if (is_ou) {\n"
+            "              const uint eoff = ou_eta_off + (elem_idx * B_stride + row) * 2u;\n";
+      if (need_fp64_preamble) {
+        os << "              const float eta_prev = fp64_to_float(tvb_f64_bits_to_fp64(sim_words[eoff], sim_words[eoff + 1u], rz));\n"
+              "              const float eta_new = eta_prev * ou_E + ou_s1E2 * z;\n"
+              "              const metal::uint2 eb = tvb_f32_to_f64_bits(eta_new);\n"
+              "              sim_words[eoff] = eb.x; sim_words[eoff + 1u] = eb.y;\n";
+      } else {
+        os << "              const float eta_prev = tvb_f64_bits_to_f32(sim_words[eoff], sim_words[eoff + 1u]);\n"
+              "              const float eta_new = eta_prev * ou_E + ou_s1E2 * z;\n"
+              "              const metal::uint2 eb = tvb_f32_to_f64_bits(eta_new);\n"
+              "              sim_words[eoff] = eb.x; sim_words[eoff + 1u] = eb.y;\n";
+      }
+      os << "              nz[sv] = g_amp[sv] * eta_new;\n"
+            "            } else {\n"
+            "              nz[sv] = g_amp[sv] * z;\n"
+            "            }\n"
+            "          }\n"
+            "        }\n"
+            "        metal::array<float, " << eff_n_svar << "> x_eval;\n"
+            "        metal::array<float, " << eff_n_svar << "> dx1;\n"
+            "        for (uint sv = 0u; sv < " << eff_n_svar << "u; sv += 1u) { x_eval[sv] = x_cur[sv]; }\n"
+            "        for (uint rk = 0u; rk < 2u; rk += 1u) {\n"
+            "          metal::array<float, " << eff_n_svar << "> dx_cur;\n";
+      if (need_t_ms_64) {
+        os << "          const fp64 t_ms_rk64 = fp64_add(t_ms_64, fp64_from_float(float(sub + rk) * dt), rz);\n";
+      }
+      if (uses_time && !force_ds64) {
+        os << "          const float t_ms_rk32 = t_ms_f32 + float(sub + rk) * dt;\n";
+      }
+      os << "          eval_expr_point(rz, p_vals, x_eval, c_vals, dx_cur";
+      if (need_t_ms_64) os << ", t_ms_rk64";
+      if (uses_time && !force_ds64) os << ", t_ms_rk32";
+      os << ");\n"
+            "          if (rk == 0u) {\n"
+            "            for (uint sv = 0u; sv < " << eff_n_svar << "u; sv += 1u) {\n"
+            "              dx1[sv] = dx_cur[sv];\n"
+            "              const float v = x_cur[sv] + dt * dx1[sv] + nz[sv];\n"
+            "              x_eval[sv] = expr_apply_bounds(sv, nm, nm_total, v, sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off, static_words);\n"
+            "            }\n"
+            "          } else {\n"
+            "            for (uint sv = 0u; sv < " << eff_n_svar << "u; sv += 1u) {\n"
+            "              float v = x_cur[sv] + dt * 0.5f * (dx1[sv] + dx_cur[sv]) + nz[sv];\n"
+            "              v = expr_apply_bounds(sv, nm, nm_total, v, sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off, static_words);\n"
+            "              if (f32_isnan(v) || f32_isinf(v)) { flag_mark_nonfinite(row, ubo, flags_words); }\n"
+            "              x_cur[sv] = v;\n"
+            "            }\n"
+            "          }\n"
+            "        }\n"
+            "        if (n_hc > 0u) {\n"
+            "          const uint rslot = (ring_slot0 + sub) & (H_cap - 1u);\n"
+            "          for (uint hc = 0u; hc < n_hc; hc += 1u) {\n"
+            "            const uint hsv = static_words[st_hcv + hc];\n"
+            "            sim_store_f32(ring_base + (((hc * H_cap + rslot) * nm_total) + nm) * B_stride + row, x_cur[hsv], sim_words);\n"
+            "          }\n"
+            "        }\n"
+            "        if (n_sub == 2u && sub == 0u && write_mid_xi) {\n"
+            "          for (uint sv = 0u; sv < " << eff_n_svar << "u; sv += 1u) { sim_store_f32(xif_base + sv * stride_sv + nb, x_cur[sv], sim_words); }\n"
+            "        }\n"
+            "      }\n"
+            "      for (uint sv = 0u; sv < " << eff_n_svar << "u; sv += 1u) { sim_store_f32(xf_base + sv * stride_sv + nb, x_cur[sv], sim_words); }\n"
+            "    }\n"
+            "    return;\n"
+            "  }\n";
+    }
+    os << "  uint x_base = 0u;\n"
+          "  uint dx_base = 0u;\n"
+          "  dfun_stage_offsets(s, stage, x_base, dx_base, ubo, static_words);\n";
   } else {
     if (need_fp64_preamble) {
       emit_wgsl_preamble(os);
     } else {
       emit_wgsl_preamble_slim(os);
     }
-    if (emit_wgsl_fused_heun) {
-      // Compact fused Heun helpers (white Philox + bounds clamping).
+    if (emit_fused_heun) {
+      // Compact fused Heun helpers (white/OU Philox + bounds clamping).
       os << R"WGSL(
 fn expr_st_f32(off: u32) -> f32 { return bitcast<f32>(static_words[off]); }
 fn expr_clamp_lo(v: f32, lo: f32) -> f32 {
@@ -4122,7 +4790,14 @@ fn expr_philox_n1(ctr_in: vec4<u32>, key_in: vec2<u32>, lane: u32) -> f32 {
       os << "fn eval_expr_point(rz: u32, p_arr: array<f32, " << p_arr_len
          << ">, x_arr: array<f32, " << eff_n_svar
          << ">, c_arr: array<f32, " << c_arr_len
-         << ">, dx_arr: ptr<function, array<f32, " << eff_n_svar << ">>) {\n";
+         << ">, dx_arr: ptr<function, array<f32, " << eff_n_svar << ">>";
+      if (need_t_ms_64) {
+        os << ", t_ms_64: fp64";
+      }
+      if (uses_time && !force_ds64) {
+        os << ", t_ms_f32: f32";
+      }
+      os << ") {\n";
       for (size_t idx = 0; idx < instrs_p.size(); ++idx) {
         ExprProgram::Instr ins_ssa = instrs_p[idx];
         ins_ssa.dst = static_cast<uint32_t>(idx);
@@ -4166,7 +4841,15 @@ fn expr_philox_n1(ctr_in: vec4<u32>, key_in: vec2<u32>, lane: u32) -> f32 {
           "  let nm_total: u32 = n_nodes * n_modes;\n"
           "  let total: u32 = nm_total * B_batch;\n"
           "  let step_g: u32 = nwg.x * 64u;\n";
-    if (emit_wgsl_fused_heun) {
+    if (need_t_ms_64) {
+      os << "  let t_ms_64: fp64 = tvb_f64_bits_to_fp64(vec2<u32>(pc.f0, pc.f1), rz);\n";
+      if (!force_ds64) {
+        os << "  let t_ms_f32: f32 = fp64_to_float(t_ms_64);\n";
+      }
+    } else if (uses_time) {
+      os << "  let t_ms_f32: f32 = tvb_f64_bits_to_f32(vec2<u32>(pc.f0, pc.f1));\n";
+    }
+    if (emit_fused_heun) {
       const int p_arr_len = std::max(1, eff_n_parm);
       const int c_arr_len = std::max(1, eff_n_cvar);
       os << "  if (stage >= 10u) {\n"
@@ -4188,13 +4871,29 @@ fn expr_philox_n1(ctr_in: vec4<u32>, key_in: vec2<u32>, lane: u32) -> f32 {
             "    let n_clamp: u32 = sn_desc(s, 20u);\n"
             "    let clamp_idx_off: u32 = sn_desc(s, 36u);\n"
             "    let clamp_val_off: u32 = sn_desc(s, 37u);\n"
+            "    let ou_eta_off: u32 = sn_desc(s, 61u);\n"
+            "    let is_ou: bool = noise_active && (ou_eta_off != 0xFFFFFFFFu);\n"
             "    var nsig_off: u32 = 0u;\n"
             "    var pkey_base: u32 = 0u;\n"
             "    var sqrt_dt_f: f32 = 0.0;\n"
+            "    var ou_E: f32 = 0.0;\n"
+            "    var ou_s1E2: f32 = 0.0;\n"
+            "    var ou_dtl: f32 = 0.0;\n"
             "    if (noise_active) {\n"
             "      sqrt_dt_f = sqrt(dt);\n"
             "      nsig_off = sn_desc(s, 43u);\n"
             "      pkey_base = sn_desc(s, 62u);\n"
+            "      if (is_ou) {\n";
+      if (need_fp64_preamble) {
+        os << "        ou_dtl = fp64_to_float(tvb_f64_bits_to_fp64(vec2<u32>(sn_desc(s, 23u), sn_desc(s, 24u)), rz));\n"
+              "        ou_E = fp64_to_float(tvb_f64_bits_to_fp64(vec2<u32>(sn_desc(s, 25u), sn_desc(s, 26u)), rz));\n"
+              "        ou_s1E2 = fp64_to_float(tvb_f64_bits_to_fp64(vec2<u32>(sn_desc(s, 27u), sn_desc(s, 28u)), rz));\n";
+      } else {
+        os << "        ou_dtl = tvb_f64_bits_to_f32(vec2<u32>(sn_desc(s, 23u), sn_desc(s, 24u)));\n"
+              "        ou_E = tvb_f64_bits_to_f32(vec2<u32>(sn_desc(s, 25u), sn_desc(s, 26u)));\n"
+              "        ou_s1E2 = tvb_f64_bits_to_f32(vec2<u32>(sn_desc(s, 27u), sn_desc(s, 28u)));\n";
+      }
+      os << "      }\n"
             "    }\n"
             "    for (var tid: u32 = gid.x; tid < total; tid += step_g) {\n"
             "      let nm: u32 = tid / B_batch;\n"
@@ -4216,11 +4915,11 @@ fn expr_philox_n1(ctr_in: vec4<u32>, key_in: vec2<u32>, lane: u32) -> f32 {
             "        if (sv < n_svar_rt) { x_cur[sv] = sim_f32(xf_base + sv * stride_sv + nb); }\n"
             "      }\n"
             "      var pkey: vec2<u32> = vec2<u32>(0u, 0u);\n"
-            "      var g_white: array<f32, " << eff_n_svar << ">;\n"
+            "      var g_amp: array<f32, " << eff_n_svar << ">;\n"
             "      if (noise_active) {\n"
             "        pkey = vec2<u32>(sim_words[pkey_base + 0u * B_stride + row], sim_words[pkey_base + 1u * B_stride + row]);\n"
             "        for (var sv: u32 = 0u; sv < " << eff_n_svar << "u; sv += 1u) {\n"
-            "          g_white[sv] = sqrt(2.0 * expr_st_f32(nsig_off + (sv * nm_total + nm))) * sqrt_dt_f;\n"
+            "          g_amp[sv] = sqrt(2.0 * expr_st_f32(nsig_off + (sv * nm_total + nm))) * select(sqrt_dt_f, ou_dtl, is_ou);\n"
             "        }\n"
             "      }\n"
             "      for (var sub: u32 = 0u; sub < n_sub; sub += 1u) {\n"
@@ -4239,15 +4938,41 @@ fn expr_philox_n1(ctr_in: vec4<u32>, key_in: vec2<u32>, lane: u32) -> f32 {
             "          let shi: u32 = pc.u1 + select(0u, 1u, slo < pc.u0);\n"
             "          for (var sv: u32 = 0u; sv < " << eff_n_svar << "u; sv += 1u) {\n"
             "            let elem_idx: u32 = sv * nm_total + nm;\n"
-            "            nz[sv] = g_white[sv] * expr_philox_n1(vec4<u32>(slo, shi, elem_idx >> 2u, s), pkey, elem_idx & 3u);\n"
+            "            let z: f32 = expr_philox_n1(vec4<u32>(slo, shi, elem_idx >> 2u, s), pkey, elem_idx & 3u);\n"
+            "            if (is_ou) {\n"
+            "              let eoff: u32 = ou_eta_off + (elem_idx * B_stride + row) * 2u;\n";
+      if (need_fp64_preamble) {
+        os << "              let eta_prev: f32 = fp64_to_float(tvb_f64_bits_to_fp64(vec2<u32>(sim_words[eoff], sim_words[eoff + 1u]), rz));\n"
+              "              let eta_new: f32 = eta_prev * ou_E + ou_s1E2 * z;\n"
+              "              let eb: vec2<u32> = tvb_f32_to_f64_bits(eta_new);\n"
+              "              sim_words[eoff] = eb.x; sim_words[eoff + 1u] = eb.y;\n";
+      } else {
+        os << "              let eta_prev: f32 = tvb_f64_bits_to_f32(vec2<u32>(sim_words[eoff], sim_words[eoff + 1u]));\n"
+              "              let eta_new: f32 = eta_prev * ou_E + ou_s1E2 * z;\n"
+              "              let eb: vec2<u32> = tvb_f32_to_f64_bits(eta_new);\n"
+              "              sim_words[eoff] = eb.x; sim_words[eoff + 1u] = eb.y;\n";
+      }
+      os << "              nz[sv] = g_amp[sv] * eta_new;\n"
+            "            } else {\n"
+            "              nz[sv] = g_amp[sv] * z;\n"
+            "            }\n"
             "          }\n"
             "        }\n"
             "        var x_eval: array<f32, " << eff_n_svar << ">;\n"
             "        var dx1: array<f32, " << eff_n_svar << ">;\n"
             "        for (var sv: u32 = 0u; sv < " << eff_n_svar << "u; sv += 1u) { x_eval[sv] = x_cur[sv]; }\n"
             "        for (var rk: u32 = 0u; rk < 2u; rk += 1u) {\n"
-            "          var dx_cur: array<f32, " << eff_n_svar << ">;\n"
-            "          eval_expr_point(rz, p_vals, x_eval, c_vals, &dx_cur);\n"
+            "          var dx_cur: array<f32, " << eff_n_svar << ">;\n";
+      if (need_t_ms_64) {
+        os << "          let t_ms_rk64: fp64 = fp64_add(t_ms_64, fp64_from_float(f32(sub + rk) * dt), rz);\n";
+      }
+      if (uses_time && !force_ds64) {
+        os << "          let t_ms_rk32: f32 = t_ms_f32 + f32(sub + rk) * dt;\n";
+      }
+      os << "          eval_expr_point(rz, p_vals, x_eval, c_vals, &dx_cur";
+      if (need_t_ms_64) os << ", t_ms_rk64";
+      if (uses_time && !force_ds64) os << ", t_ms_rk32";
+      os << ");\n"
             "          if (rk == 0u) {\n"
             "            for (var sv: u32 = 0u; sv < " << eff_n_svar << "u; sv += 1u) {\n"
             "              dx1[sv] = dx_cur[sv];\n"
@@ -4282,18 +5007,6 @@ fn expr_philox_n1(ctr_in: vec4<u32>, key_in: vec2<u32>, lane: u32) -> f32 {
     os << "  var x_base: u32 = 0u;\n"
           "  var dx_base: u32 = 0u;\n"
           "  dfun_stage_offsets(s, stage, &x_base, &dx_base);\n";
-    if (uses_time_mod || (uses_time && force_ds64)) {
-      os << "  let t_ms_64: fp64 = tvb_f64_bits_to_fp64(vec2<u32>(pc.f0, pc.f1), rz);\n";
-      if (!force_ds64) {
-        os << "  let t_ms_f32: f32 = fp64_to_float(t_ms_64);\n";
-      }
-    } else if (uses_time) {
-      if (need_fp64_preamble) {
-        os << "  let t_ms_f32: f32 = fp64_to_float(tvb_f64_bits_to_fp64(vec2<u32>(pc.f0, pc.f1), rz));\n";
-      } else {
-        os << "  let t_ms_f32: f32 = tvb_f64_bits_to_f32(vec2<u32>(pc.f0, pc.f1));\n";
-      }
-    }
   }
 
   auto emit_branch = [&](bool use_ds64) {

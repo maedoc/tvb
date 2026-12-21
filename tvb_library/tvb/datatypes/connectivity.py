@@ -32,6 +32,7 @@ The Connectivity datatype.
 
 """
 
+import os
 import numpy
 import scipy.stats
 from copy import copy
@@ -40,6 +41,44 @@ from tvb.basic.exceptions import ValidationException
 from tvb.basic.neotraits.api import Attr, NArray, List, HasTraits, Int, narray_summary_info
 from tvb.basic.neotraits.ex import TraitAttributeError
 from tvb.basic.readers import ZipReader, H5Reader, try_get_absolute_path
+
+_KNOWN_COORD_FRAMES = {
+    "connectivity_68.zip": "PLS",
+    "connectivity_76.zip": "ALS",
+}
+_AXIS_GROUP = {
+    "R": (0, "L"), "L": (0, "R"),
+    "A": (1, "P"), "P": (1, "A"),
+    "S": (2, "I"), "I": (2, "S"),
+}
+_AXIS_TARGET_DIR = {
+    "AP": "P", "PA": "A",
+    "RL": "L", "LR": "R",
+    "IS": "S", "SI": "I",
+}
+
+
+def _validate_coord_frame(code):
+    """Validate a 3-letter orthogonal anatomical coordinate frame code (e.g. 'RAS')."""
+    if not isinstance(code, str) or len(code) != 3:
+        raise ValueError(f"Expected 3-letter anatomical coord_frame (e.g. 'RAS'), got {code!r}")
+    upper = code.upper()
+    groups = set()
+    for ch in upper:
+        if ch not in _AXIS_GROUP:
+            raise ValueError(f"Invalid direction letter {ch!r} in coord_frame {code!r}; use L/R, P/A, I/S")
+        grp = _AXIS_GROUP[ch][0]
+        if grp in groups:
+            raise ValueError(f"Duplicate anatomical axis in coord_frame {code!r}")
+        groups.add(grp)
+    return upper
+
+
+def _pairwise_euclidean_distances(centres):
+    """Return vectorized pairwise Euclidean distance matrix for ``(N, D)`` centres."""
+    c = numpy.asarray(centres, dtype=numpy.float64)
+    diff = c[:, numpy.newaxis, :] - c[numpy.newaxis, :, :]
+    return numpy.linalg.norm(diff, axis=-1)
 
 
 class Connectivity(HasTraits):
@@ -70,6 +109,15 @@ class Connectivity(HasTraits):
     centres = NArray(
         label="Region centres",
         doc="An array specifying the location of the centre of each region.")
+
+    coord_frame = Attr(
+        field_type=str,
+        default=None,
+        required=False,
+        doc="""Optional 3-letter anatomical axis code naming the positive direction
+            of ``centres`` columns ``(x, y, z)``, e.g. ``'RAS'`` (standard MNI:
+            +x Right, +y Anterior, +z Superior), ``'PLS'`` (``connectivity_68.zip``),
+            or ``'ALS'`` (``connectivity_76.zip``).""")
 
     cortical = NArray(
         dtype=bool,
@@ -273,11 +321,94 @@ class Connectivity(HasTraits):
         # NOTE: Because of the conduction_speed hack for UI this must be evaluated here, even if delays
         # already has a value, otherwise setting speed in the UI has no effect...
         self.delays = self.tract_lengths / self.speed
+        self._warn_zero_tract_lengths()
 
         if (self.weights.transpose() == self.weights).all():
             self.undirected = True
 
         self.validate()
+
+    def _warn_zero_tract_lengths(self):
+        """Log once if off-diagonal nonzero weights have zero tract length at finite speed."""
+        if self.tract_lengths is None or self.weights is None or self.speed is None:
+            return
+        if not numpy.isfinite(self.speed).any():
+            return
+        n = self.weights.shape[0]
+        off_diag = ~numpy.eye(n, dtype=bool)
+        nz_edges = (self.weights != 0) & off_diag
+        n_nz = int(numpy.count_nonzero(nz_edges))
+        if n_nz == 0:
+            return
+        n_zero = int(numpy.count_nonzero(nz_edges & (self.tract_lengths == 0.0)))
+        if n_zero > 0:
+            pct = 100.0 * n_zero / n_nz
+            self.log.warning(
+                "%d/%d (%.1f%%) nonzero off-diagonal connections have tract_lengths == 0.0 "
+                "(0 ms delay). Consider calling repair_tract_lengths(mode='euclidean').",
+                n_zero, n_nz, pct,
+            )
+
+    def axis_index(self, axis: str):
+        """Return ``(col_idx, sign)`` in ``self.centres`` for an anatomical axis.
+
+        Parameters
+        ----------
+        axis:
+            One of ``'AP'``, ``'PA'``, ``'RL'``, ``'LR'``, ``'IS'``, ``'SI'``.
+            The second letter names the positive direction (e.g. ``'PA'`` increases
+            from Posterior toward Anterior).
+        """
+        if not self.coord_frame:
+            raise ValueError(
+                "Connectivity.coord_frame is not set; assign a 3-letter anatomical code "
+                "(e.g. 'RAS', 'PLS', or 'ALS') before querying axis orientation."
+            )
+        key = str(axis).upper()
+        if key not in _AXIS_TARGET_DIR:
+            raise ValueError(f"Unsupported axis {axis!r}; expected one of {sorted(_AXIS_TARGET_DIR)}")
+        frame = _validate_coord_frame(self.coord_frame)
+        target_dir = _AXIS_TARGET_DIR[key]
+        opp_dir = _AXIS_GROUP[target_dir][1]
+        if target_dir in frame:
+            return frame.index(target_dir), 1
+        return frame.index(opp_dir), -1
+
+    def anterior_posterior_axis(self) -> numpy.ndarray:
+        """Return region centre coordinates in mm along the Posterior → Anterior axis."""
+        dim, sign = self.axis_index("PA")
+        return sign * numpy.asarray(self.centres[:, dim], dtype=numpy.float64)
+
+    def centres_in_frame(self, target: str = "RAS") -> numpy.ndarray:
+        """Return ``self.centres`` reordered and sign-flipped into *target* frame.
+
+        Note: this performs axis permutation and sign inversion only — it does NOT
+        apply an affine translation or scaling to shift origins (e.g. into MNI space).
+        """
+        if not self.coord_frame:
+            raise ValueError(
+                "Connectivity.coord_frame is not set; cannot reorient centres without a source frame."
+            )
+        src = _validate_coord_frame(self.coord_frame)
+        dst = _validate_coord_frame(target)
+        out = numpy.empty((self.centres.shape[0], 3), dtype=numpy.float64)
+        for out_col, dst_dir in enumerate(dst):
+            if dst_dir in src:
+                out[:, out_col] = self.centres[:, src.index(dst_dir)]
+            else:
+                opp = _AXIS_GROUP[dst_dir][1]
+                out[:, out_col] = -self.centres[:, src.index(opp)]
+        return out
+
+    @property
+    def mni_centres(self) -> numpy.ndarray:
+        """Axis-reordered ``centres`` in ``'RAS'`` axis order (NO affine origin shift).
+
+        This property performs axis permutation and sign-flip only. It is NOT a
+        full affine MNI registration when the source archive uses a shifted origin
+        (such as ``connectivity_68.zip``).
+        """
+        return self.centres_in_frame("RAS")
 
     def summary_info(self):
         summary = {
@@ -331,14 +462,40 @@ class Connectivity(HasTraits):
         the Euclidean distance between region centres to use as a proxy.
 
         """
-        nor = self.number_of_regions
-        tract_lengths = numpy.zeros((nor, nor))
-        # Suggestion for optimization: redundant by half, do half triangle then flip...
-        for region in range(nor):
-            temp = self.centres - self.centres[region, :][numpy.newaxis, :]
-            tract_lengths[region, :] = numpy.sqrt(numpy.sum(temp ** 2, axis=1))
+        self.tract_lengths = _pairwise_euclidean_distances(self.centres)
 
-        self.tract_lengths = tract_lengths
+    def repair_tract_lengths(
+        self,
+        mode: str = "euclidean",
+        *,
+        only_nonzero_weights: bool = True,
+        in_place: bool = True,
+    ) -> numpy.ndarray:
+        """Backfill off-diagonal zero ``tract_lengths`` entries using centre distances.
+
+        Parameters
+        ----------
+        mode:
+            Repair strategy; currently only ``'euclidean'`` is supported.
+        only_nonzero_weights:
+            If ``True``, fill only off-diagonal edges where ``weights != 0``.
+        in_place:
+            If ``True``, assign the repaired matrix back to ``self.tract_lengths``.
+        """
+        if mode != "euclidean":
+            raise ValueError(f"Unsupported repair mode {mode!r}; expected 'euclidean'.")
+        base = numpy.array(self.tract_lengths, dtype=numpy.float64, copy=True)
+        n = base.shape[0]
+        off_diag = ~numpy.eye(n, dtype=bool)
+        mask = off_diag & (base == 0.0)
+        if only_nonzero_weights and self.weights is not None and self.weights.size > 0:
+            mask = mask & (self.weights != 0.0)
+        if numpy.any(mask):
+            dists = _pairwise_euclidean_distances(self.centres)
+            base[mask] = dists[mask]
+        if in_place:
+            self.tract_lengths = base
+        return base
 
     def compute_region_labels(self):
         """
@@ -741,6 +898,10 @@ class Connectivity(HasTraits):
         else:
             reader = ZipReader(source_full_path)
             result = cls._read(reader)
+
+        known_frame = _KNOWN_COORD_FRAMES.get(os.path.basename(source_file))
+        if known_frame is not None and result.coord_frame is None:
+            result.coord_frame = known_frame
 
         return result
 

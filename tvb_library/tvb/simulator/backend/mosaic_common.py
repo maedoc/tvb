@@ -72,6 +72,7 @@ class SweepResult:
     raw_times: Optional[np.ndarray] = None
     raw_times_by_subnet: Optional[dict] = None
     bold: Optional[dict] = None
+    bold_times: Optional[np.ndarray] = None
     param_keys: Optional[list] = None
     online_features: Optional[dict] = None
     bw_global: Optional[tuple] = None
@@ -92,6 +93,8 @@ class SweepResult:
     merge_unavailable_reason: Optional[str] = None
     bound_violations: Optional[dict] = None
     stop_triggered: Optional[np.ndarray] = None
+    labels: Optional[list] = None
+    n_completed: Optional[int] = None
 
     def grid_view(self, data, *, svar: Optional[int] = None, subnet: Optional[str] = None):
         """Reshape a flat sweep array or feature name to ``(*grid_shape, ...)``."""
@@ -108,6 +111,72 @@ class SweepResult:
                 f"Cannot reshape leading axis {arr.shape[0]} to grid_shape={self.grid_shape} (product {expected})."
             )
         return arr.reshape((*self.grid_shape, *arr.shape[1:]))
+
+    def _default_sel_array(self, data):
+        if data is not None:
+            if isinstance(data, str):
+                feat_map = self.features([data], svar=0)
+                return np.asarray(feat_map[data])
+            return np.asarray(data)
+        if self.merged_tavg is not None:
+            return np.asarray(self.merged_tavg)
+        if len(self.tavg) == 1:
+            return np.asarray(next(iter(self.tavg.values())))
+        raise ValueError(
+            f"No merged_tavg available for sel(); pass data= explicitly "
+            f"(available tavg keys: {sorted(self.tavg.keys())})."
+        )
+
+    @staticmethod
+    def _find_axis_index(ax_name: str, ax_vals, target) -> int:
+        vals_arr = np.asarray(ax_vals)
+        if vals_arr.dtype.kind in ("i", "u") and isinstance(target, (int, np.integer)):
+            hits = np.flatnonzero(vals_arr == int(target))
+        else:
+            t_val = float(target)
+            exact = np.flatnonzero(vals_arr == t_val)
+            hits = exact if exact.size > 0 else np.flatnonzero(np.isclose(vals_arr, t_val, rtol=1e-7, atol=1e-12))
+        if hits.size == 0:
+            raise KeyError(f"Value {target!r} not found on axis {ax_name!r}.")
+        if hits.size > 1:
+            raise ValueError(
+                f"Ambiguous coordinate {ax_name}={target!r}: matched multiple indices "
+                f"{hits.tolist()} with values {vals_arr[hits].tolist()}."
+            )
+        return int(hits[0])
+
+    def _select_by_label(self, arr, label: str, coords: dict):
+        if coords:
+            raise ValueError("Pass either label= or coordinate kwargs to sel(), not both.")
+        if not self.labels:
+            raise ValueError("sel(label=...) requires SweepResult.labels to be populated.")
+        cnt = self.labels.count(label)
+        if cnt == 0:
+            raise KeyError(f"Unknown label {label!r}; available: {list(self.labels)}")
+        if cnt > 1:
+            raise ValueError(
+                f"Duplicate label {label!r} matched {cnt} entries; labels must be unique."
+            )
+        return arr[self.labels.index(label)]
+
+    def sel(self, data=None, *, label: Optional[str] = None, **coords):
+        """Select a row by ``label`` or slice a ``grid=True`` result by axis values."""
+        arr = self._default_sel_array(data)
+        if label is not None:
+            return self._select_by_label(arr, label, coords)
+        if not coords:
+            raise ValueError("sel() requires label= or at least one axis coordinate.")
+        if self.grid_shape is None or not self.grid_axes:
+            raise ValueError("sel(**coords) requires a result produced with grid=True.")
+        indexer = [slice(None)] * len(self.grid_shape)
+        for ax_idx, (ax_name, ax_vals) in enumerate(self.grid_axes.items()):
+            if ax_name in coords:
+                indexer[ax_idx] = self._find_axis_index(ax_name, ax_vals, coords.pop(ax_name))
+        if coords:
+            raise KeyError(
+                f"Unknown grid axis name(s) {sorted(coords)}; available: {list(self.grid_axes.keys())}"
+            )
+        return self.grid_view(arr)[tuple(indexer)]
 
     @property
     def elapsed_seconds(self) -> float:
@@ -256,7 +325,8 @@ class SweepResult:
         for node in range(va.shape[2]):
             col = va[:, :, node]
             data[str(node)] = col.mean(axis=1) if average_time else col[:, -1]
-        return pd.DataFrame(data, index=range(n))
+        idx = list(self.labels) if (self.labels is not None and len(self.labels) == n) else range(n)
+        return pd.DataFrame(data, index=idx)
 
     def features(self, feature_names, svar=0, subnet=None, fs=1.0, **params):
         """Compute data-features over the per-sweep time series.

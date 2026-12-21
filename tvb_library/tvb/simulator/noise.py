@@ -227,6 +227,23 @@ class Additive(Noise):
             squared dynamic range of a Model's state variables."""
     )
 
+    @classmethod
+    def from_sigma(cls, sigma, *, time_scale: float = 1.0, **kwargs):
+        r"""Construct an :class:`Additive` noise instance from standard deviation ``sigma``.
+
+        Converts a per-unit-time noise amplitude ``sigma`` (where the Wiener
+        increment per step ``dt`` has std :math:`\sigma \sqrt{dt}`) into TVB's
+        diffusion coefficient :math:`D = \mathrm{nsig} = \frac{1}{2} \sigma^2
+        \cdot \mathrm{time\_scale}`.
+
+        Use ``time_scale=1.0`` when ``sigma`` is already expressed in the
+        model's native time unit (e.g. ``ms^{-1/2}``), or ``time_scale=1e-3``
+        to convert ``sigma`` given in ``s^{-1/2}`` into ``ms^{-1/2}``.
+        """
+        arr = numpy.atleast_1d(numpy.asarray(sigma, dtype=numpy.float64))
+        nsig = 0.5 * (arr ** 2) * float(time_scale)
+        return cls(nsig=nsig, **kwargs)
+
     def gfun(self, state_variables):
         r"""
         Linear additive noise, thus it ignores the state_variables.
@@ -251,6 +268,11 @@ class Multiplicative(Noise):
     for appropriate coefficients :math:`a(x)` and :math:`b(x)`, which might be
     constants.
 
+    .. note::
+        In :meth:`gfun`, ``nsig`` enters as :math:`\sqrt{2 \cdot \mathrm{nsig}}`
+        (diffusion-coefficient semantics, matching :class:`Additive`), NOT as
+        a linear standard deviation multiplier.
+
     From [KloedenPlaten_1995]_, Equation 1.9, page 104.
 
     """
@@ -260,10 +282,12 @@ class Multiplicative(Noise):
         required=True,
         default=numpy.array([1.0, ]),
         domain=Range(lo=0.0, hi=10.0, step=0.1),
-        doc="""The noise dispersion, it is the standard deviation of the
-            distribution from which the Gaussian random variates are drawn. NOTE:
-            Sensible values are typically ~<< 1% of the dynamic range of a Model's
-            state variables."""
+        doc="""Diffusion variance coefficient :math:`D` used by
+            :math:`g(x) = \\sqrt{2 D}\\,b(x)`. NOTE: historically documented as
+            a standard deviation, but :meth:`gfun` applies ``sqrt(2 * nsig)``
+            (i.e. variance/diffusion semantics, identical to :class:`Additive`).
+            Sensible values are typically ``<< 1%`` of the squared dynamic
+            range of a Model's state variables."""
     )
 
     b = Attr(

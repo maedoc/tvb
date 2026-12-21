@@ -2283,7 +2283,9 @@ class CompiledCppSim:
         cfg = self._build_fast_sweep_config(sweep_ics, nstep, seed, noise_seeds, base_seed)
         s_res = _cpp.ir.SweepRunner(fast_cnet, fast_plan, cfg).run()
         wide_streams = []
-        for t_arr, d_arr in s_res.monitor_outputs:
+        take_mon = getattr(s_res, "take_monitor_outputs", None)
+        mon_iter = take_mon() if callable(take_mon) else s_res.monitor_outputs
+        for t_arr, d_arr in mon_iter:
             t_np = np.asarray(t_arr, dtype=np.float64)
             d_np = np.asarray(d_arr, dtype=np.float32)
             d_src = d_np[..., 0] if (d_np.ndim == 5 and d_np.shape[-1] == 1) else d_np
@@ -3351,7 +3353,7 @@ class CppBackend:
         initial_states: Optional[list],
         node_indices: Optional[dict],
         width: int,
-        progress: bool,
+        progress,
         features: Optional[list],
         noise_seeds: Optional[np.ndarray],
         shared_noise: bool,
@@ -3395,7 +3397,7 @@ class CppBackend:
             features=(str_feats or None), feature_params=self._build_v2_feat_params(str_feats, feature_params, dt_samp),
             feature_monitor_indices=fmis, shared_noise=(False if eff_row_seeds is not None else bool(shared_noise)),
             seed=eff_seed, row_seeds=eff_row_seeds, rng_mode=eff_rng_mode,
-            profile=_cpp.ir.ScientificProfile.MosaicLegacy, progress=bool(progress), want_ctavg=want_ctavg,
+            profile=_cpp.ir.ScientificProfile.MosaicLegacy, progress=progress, want_ctavg=want_ctavg,
             master_grid_zoh=True, master_clock_local=True, node_indices=node_indices, n_sweep=n_sweep,
             flush_partial_tail=True, prefer_raw_feature_monitor=(monitor in ("raw", "subsample")), device=device,
         )
@@ -3563,7 +3565,7 @@ class CppBackend:
         return self._sweep_v2(
             network_set, params, int(nstep), n_workers=n_workers, monitor=monitor, monitor_period=int(monitor_period),
             bold_period=bold_period, chunk_size=chunk_size, initial_states=initial_states, node_indices=node_indices,
-            width=width, progress=bool(progress), features=features, noise_seeds=noise_seeds, shared_noise=shared_noise,
+            width=width, progress=(progress if callable(progress) else bool(progress)), features=features, noise_seeds=noise_seeds, shared_noise=shared_noise,
             rng_mode=rng_mode, seed=seed, bw=bw, retain_traces=bool(retain_traces), feature_params=feature_params, device=device, n_sweep=n_sweep,
         )
 

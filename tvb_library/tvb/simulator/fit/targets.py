@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import warnings
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -484,6 +485,10 @@ class TrajectoryTarget(BaseTarget):
         if isinstance(self.mode, (bool, np.bool_)):
             raise ValueError(f"TrajectoryTarget.mode cannot be bool, got {self.mode!r}")
 
+        bw_opt: Optional[Tuple[int, int]] = None
+        if self.baseline_window is not None:
+            bw_opt = (int(self.baseline_window[0]), int(self.baseline_window[1]))
+
         return _cpp_fit.TrajectoryTargetSpec(
             target_data=(float(tgt_arr) if tgt_arr.ndim == 0 else tgt_arr),
             target_shape=(list(tgt_arr.shape) if tgt_arr.ndim >= 1 else None),
@@ -498,36 +503,12 @@ class TrajectoryTarget(BaseTarget):
             eps=float(self.eps),
             voi=(int(self.voi) if self.voi is not None else None),
             mode=(int(self.mode) if self.mode is not None else None),
+            baseline_window=bw_opt,
         )
 
     def loss_and_cotangent(
         self, times: np.ndarray, data: np.ndarray, *, compute_grad: bool = True
     ) -> Tuple[float, Optional[np.ndarray]]:
-        if self.baseline_window is not None:
-            b0, b1 = int(self.baseline_window[0]), int(self.baseline_window[1])
-            arr = np.asarray(data, dtype=np.float64)
-            if not (0 <= b0 < b1 <= arr.shape[0]):
-                raise ValueError(
-                    f"baseline_window=({b0}, {b1}) out of bounds for T={arr.shape[0]}."
-                )
-            base = np.mean(arr[b0:b1], axis=0, keepdims=True)
-            y_bc = arr - base
-            tgt = np.asarray(self.target_data, dtype=np.float64)
-            diff = y_bc - tgt
-            n = float(diff.size)
-            mse_val = float(np.mean(diff * diff))
-            w = float(self.weight)
-            if not compute_grad:
-                return (w * float(np.sqrt(mse_val)) if _is_rmse_loss(self.loss) else w * mse_val), None
-            g_bc = (2.0 / n) * diff
-            # Exact Jacobian transpose of baseline subtraction: g - mean_over_baseline(g)
-            g_raw = g_bc.copy()
-            g_mean = np.sum(g_bc, axis=0) / float(max(1, b1 - b0))
-            g_raw[b0:b1] -= g_mean
-            if _is_rmse_loss(self.loss):
-                denom = max(float(np.sqrt(mse_val)), 1e-12)
-                return w * float(np.sqrt(mse_val)), np.ascontiguousarray(w * g_raw / (2.0 * denom), dtype=np.float32)
-            return w * mse_val, np.ascontiguousarray(w * g_raw, dtype=np.float32)
         spec = self.to_cpp_spec()
         arr = np.ascontiguousarray(data)
         if arr.dtype not in (np.float32, np.float64):
@@ -535,8 +516,9 @@ class TrajectoryTarget(BaseTarget):
         if _is_rmse_loss(self.loss):
             spec.weight = 1.0
             mse_val, cot = _cpp_fit.eval_trajectory_target(spec, arr, compute_grad=bool(compute_grad))
-            return _mse_to_rmse_output(mse_val, cot, float(self.weight), bool(compute_grad))
-        l_val, cot = _cpp_fit.eval_trajectory_target(spec, arr, compute_grad=bool(compute_grad))
+            l_val, cot = _mse_to_rmse_output(mse_val, cot, float(self.weight), bool(compute_grad))
+        else:
+            l_val, cot = _cpp_fit.eval_trajectory_target(spec, arr, compute_grad=bool(compute_grad))
         if not compute_grad:
             return float(l_val), None
         return float(l_val), np.asarray(cot, dtype=np.float32)
@@ -1330,8 +1312,8 @@ def _fc_pearson_loss(
     dL_dC = np.zeros((n_n, n_n), dtype=np.float64)
     dL_dC[iu] = -dr_dx
     dL_dC = dL_dC + dL_dC.T
-    # dC/dz * dz/dcentered
-    dL_dz = 2.0 * (z @ dL_dC)
+    # dC/dz * dz/dcentered (dL_dC is already symmetrized with zero diagonal)
+    dL_dz = z @ dL_dC
     dot_zz = np.sum(dL_dz * z, axis=0, keepdims=True)
     dL_dc = (dL_dz - z * dot_zz) / norms[None, :]
     dL_dts = dL_dc - dL_dc.mean(axis=0, keepdims=True)
@@ -1345,6 +1327,79 @@ def _fc_pearson_loss(
     return loss, grad
 
 
+def _resolve_burn_in_samples(
+    burn_in: int,
+    burn_in_samples: Optional[int],
+    burn_in_ms: Optional[float],
+    *,
+    fs: Optional[float] = None,
+    fn_name: str,
+) -> int:
+    n_args = (
+        int(burn_in != 0)
+        + int(burn_in_samples is not None)
+        + int(burn_in_ms is not None)
+    )
+    if n_args > 1:
+        raise ValueError(
+            f"{fn_name}: specify at most one of burn_in, burn_in_samples, or burn_in_ms."
+        )
+    if burn_in_ms is not None:
+        ms_val = float(burn_in_ms)
+        if ms_val < 0.0:
+            raise ValueError(f"{fn_name}: burn_in_ms must be >= 0, got {burn_in_ms!r}.")
+        if fs is None:
+            if ms_val == 0.0:
+                return 0
+            raise ValueError(
+                f"{fn_name} operates on monitor output samples; pass burn_in_samples= (or fs= with burn_in_ms=)."
+            )
+        return int(round(ms_val * float(fs) / 1000.0))
+    raw = int(burn_in_samples) if burn_in_samples is not None else int(burn_in)
+    if raw < 0:
+        raise ValueError(f"{fn_name}: burn-in samples must be >= 0, got {raw}.")
+    return raw
+
+
+def _resolve_burn_in_ms(
+    burn_in: int,
+    burn_in_samples: Optional[int],
+    burn_in_ms: Optional[float],
+    *,
+    fn_name: str,
+) -> float:
+    n_args = (
+        int(burn_in != 0)
+        + int(burn_in_samples is not None)
+        + int(burn_in_ms is not None)
+    )
+    if n_args > 1:
+        raise ValueError(
+            f"{fn_name}: specify at most one of burn_in, burn_in_samples, or burn_in_ms."
+        )
+    if burn_in_samples is not None:
+        if int(burn_in_samples) == 0:
+            return 0.0
+        raise ValueError(
+            f"{fn_name} uses milliseconds ('t_start'); pass burn_in_ms= instead of burn_in_samples=."
+        )
+    if burn_in_ms is not None:
+        ms_val = float(burn_in_ms)
+        if ms_val < 0.0:
+            raise ValueError(f"{fn_name}: burn_in_ms must be >= 0, got {burn_in_ms!r}.")
+        return ms_val
+    if burn_in > 0:
+        warnings.warn(
+            f"{fn_name}(burn_in=...) interprets burn_in as milliseconds (t_start). "
+            "Pass burn_in_ms= explicitly to silence this warning.",
+            FutureWarning,
+            stacklevel=3,
+        )
+    if burn_in < 0:
+        raise ValueError(f"{fn_name}: burn_in must be >= 0, got {burn_in!r}.")
+    return float(burn_in)
+
+
 def FCPearsonTarget(
     emp_fc: Optional[np.ndarray] = None,
     *,
@@ -1354,21 +1409,31 @@ def FCPearsonTarget(
     voi: Optional[int] = 0,
     mode: int = 0,
     burn_in: int = 0,
+    burn_in_samples: Optional[int] = None,
+    burn_in_ms: Optional[float] = None,
+    fs: Optional[float] = None,
 ) -> CustomTarget:
     """Convenience target minimizing ``1 - Pearson(sim_FC, emp_FC)``.
 
     Accepts either ``emp_fc`` (positional or keyword) or alias ``target_fc``.
-    ``burn_in`` is in monitor output samples.
+    ``burn_in`` / ``burn_in_samples`` are in monitor output samples (or pass
+    ``burn_in_ms`` together with ``fs``).
     """
     raw = emp_fc if emp_fc is not None else target_fc
     if raw is None:
         raise ValueError("FCPearsonTarget requires emp_fc (or alias target_fc).")
     emp = np.asarray(raw, dtype=np.float64)
-    b = max(0, int(burn_in))
+    b = _resolve_burn_in_samples(
+        burn_in, burn_in_samples, burn_in_ms, fs=fs, fn_name="FCPearsonTarget"
+    )
 
     def _fn(y: np.ndarray):
         if b == 0:
             return _fc_pearson_loss(emp, y, voi=voi, mode=mode, compute_grad=True)
+        if b >= y.shape[0]:
+            raise ValueError(
+                f"FCPearsonTarget: burn_in_samples={b} >= simulated length T={y.shape[0]}."
+            )
         loss, g_sub = _fc_pearson_loss(emp, y[b:], voi=voi, mode=mode, compute_grad=True)
         g_full = np.zeros_like(y, dtype=np.float64)
         g_full[b:] = g_sub
@@ -1387,16 +1452,22 @@ def FCMSETarget(
     voi: Optional[int] = 0,
     mode: int = 0,
     burn_in: int = 0,
+    burn_in_samples: Optional[int] = None,
+    burn_in_ms: Optional[float] = None,
 ) -> FeatureTarget:
     """Convenience target minimizing MSE between simulated and empirical FC.
 
     Accepts either ``emp_fc`` (positional or keyword) or alias ``target_fc``.
-    ``burn_in`` is in milliseconds (mapped to ``t_start`` on C++ ``FeatureOptions``).
+    Prefer explicit ``burn_in_ms`` (mapped to ``t_start`` on C++ ``FeatureOptions``);
+    legacy ``burn_in`` is also interpreted as milliseconds.
     """
     raw = emp_fc if emp_fc is not None else target_fc
     if raw is None:
         raise ValueError("FCMSETarget requires emp_fc (or alias target_fc).")
-    opts = {"t_start": float(burn_in)} if burn_in else {}
+    eff_ms = _resolve_burn_in_ms(
+        burn_in, burn_in_samples, burn_in_ms, fn_name="FCMSETarget"
+    )
+    opts = {"t_start": eff_ms} if eff_ms > 0.0 else {}
     return FeatureTarget(
         feature="fc",
         target_value=np.asarray(raw, dtype=np.float64),
@@ -1418,14 +1489,23 @@ def ECTarget(
     voi: Optional[int] = 0,
     mode: int = 0,
     burn_in: int = 0,
+    burn_in_samples: Optional[int] = None,
+    burn_in_ms: Optional[float] = None,
+    fs: Optional[float] = None,
 ) -> CustomTarget:
     """Convenience target minimizing MSE on lag-``k`` cross-covariance (EC proxy)."""
     emp = np.asarray(emp_ec, dtype=np.float64)
     k = int(max(1, lag))
-    b = max(0, int(burn_in))
+    b = _resolve_burn_in_samples(
+        burn_in, burn_in_samples, burn_in_ms, fs=fs, fn_name="ECTarget"
+    )
 
     def _fn(y: np.ndarray):
         arr = np.asarray(y, dtype=np.float64)
+        if b > 0 and b >= arr.shape[0]:
+            raise ValueError(
+                f"ECTarget: burn_in_samples={b} >= simulated length T={arr.shape[0]}."
+            )
         sub = arr[b:] if b > 0 else arr
         if sub.ndim == 4:
             ts = sub[:, 0 if voi is None else int(voi), :, int(mode)]
@@ -1560,9 +1640,45 @@ def _per_roi_pearson_loss_and_grad(x: np.ndarray, target: np.ndarray) -> Tuple[f
     return loss, (-1.0 / float(n_roi)) * dr_dx
 
 
+def _interp_target_psd(
+    tgt: np.ndarray,
+    tgt_freqs: np.ndarray,
+    sim_freqs: np.ndarray,
+) -> np.ndarray:
+    if tgt.ndim == 1:
+        return np.interp(sim_freqs, tgt_freqs, tgt)
+    return np.column_stack(
+        [np.interp(sim_freqs, tgt_freqs, tgt[:, col]) for col in range(tgt.shape[1])]
+    )
+
+
+def _align_psd_target(
+    tgt: np.ndarray,
+    tgt_freqs: Optional[np.ndarray],
+    sim_freqs: np.ndarray,
+    *,
+    n_t: int,
+    n_seg: int,
+    fs_f: float,
+    lo: Optional[float],
+    hi: Optional[float],
+) -> np.ndarray:
+    if tgt_freqs is not None:
+        return _interp_target_psd(tgt, tgt_freqs, sim_freqs)
+    if tgt.shape[0] != sim_freqs.size:
+        df = float(sim_freqs[1] - sim_freqs[0]) if sim_freqs.size > 1 else fs_f
+        raise ValueError(
+            f"PSDPearsonTarget frequency bin mismatch: simulated {sim_freqs.size} vs target {tgt.shape[0]} "
+            f"(n_t={n_t}, n_seg={n_seg}, fs={fs_f}, df={df:.6g}, lo={lo}, hi={hi}). "
+            "Pass target_freqs= to linearly interpolate target_psd onto the simulated Welch grid."
+        )
+    return tgt
+
+
 def PSDPearsonTarget(
     target_psd: np.ndarray,
     *,
+    target_freqs: Optional[np.ndarray] = None,
     fs: float,
     lo: Optional[float] = None,
     hi: Optional[float] = None,
@@ -1575,25 +1691,58 @@ def PSDPearsonTarget(
     voi: Optional[int] = 0,
     mode: int = 0,
     burn_in: int = 0,
+    burn_in_samples: Optional[int] = None,
+    burn_in_ms: Optional[float] = None,
 ) -> CustomTarget:
     """Per-ROI mean Welch-PSD Pearson correlation target: ``1 - mean_i r(PSD_i, target_i)``.
 
     Avoids global-flatten amplitude dominance across ROIs (e.g. Cauchy PSD templates).
     ``target_psd`` may be 1D ``(n_freq,)`` (shared template) or 2D ``(n_freq, n_roi)``.
+    When ``target_freqs`` is supplied, linearly interpolates ``target_psd`` onto the
+    simulated Welch frequency grid inside ``[lo, hi]``.
     """
     tgt = np.asarray(target_psd, dtype=np.float64)
     if tgt.ndim not in (1, 2) or tgt.size == 0 or not np.all(np.isfinite(tgt)):
         raise ValueError("PSDPearsonTarget requires a finite 1D or 2D target_psd array.")
+    tgt_f: Optional[np.ndarray] = None
+    if target_freqs is not None:
+        tgt_f = np.asarray(target_freqs, dtype=np.float64).ravel()
+        if tgt_f.size != tgt.shape[0] or not np.all(np.isfinite(tgt_f)):
+            raise ValueError(
+                f"PSDPearsonTarget target_freqs must be finite 1D matching target_psd.shape[0]={tgt.shape[0]}."
+            )
+        if tgt_f.size > 1:
+            order = np.argsort(tgt_f, kind="mergesort")
+            tgt_f_sorted = tgt_f[order]
+            if np.any(np.diff(tgt_f_sorted) == 0.0):
+                raise ValueError("PSDPearsonTarget target_freqs must not contain duplicate values.")
+            if not np.array_equal(order, np.arange(tgt_f.size)):
+                tgt_f = tgt_f_sorted
+                tgt = tgt[order] if tgt.ndim == 1 else tgt[order, :]
     fs_f = float(fs)
     if not (math.isfinite(fs_f) and fs_f > 0.0):
         raise ValueError(f"PSDPearsonTarget requires positive finite fs, got {fs!r}")
-    b = max(0, int(burn_in))
+    b = _resolve_burn_in_samples(
+        burn_in, burn_in_samples, burn_in_ms, fs=fs_f, fn_name="PSDPearsonTarget"
+    )
+    warned_flags = [False, False]  # [nperseg_clamp, freq_oob]
 
     def _fn(y: np.ndarray) -> Tuple[float, np.ndarray]:
         arr = np.asarray(y, dtype=np.float64)
+        if b > 0 and b >= arr.shape[0]:
+            raise ValueError(
+                f"PSDPearsonTarget: burn_in_samples={b} >= simulated length T={arr.shape[0]}."
+            )
         sub = arr[b:] if b > 0 else arr
         ts = _extract_2d_slice(sub, voi, mode)
         n_t, _ = ts.shape
+        if nperseg is not None and n_t < int(nperseg) and not warned_flags[0]:
+            warned_flags[0] = True
+            warnings.warn(
+                f"PSDPearsonTarget: nperseg={int(nperseg)} clamped to n_t={n_t}.",
+                UserWarning,
+                stacklevel=2,
+            )
         n_seg, starts = _welch_psd_windows(n_t, nperseg, noverlap)
         win = np.hanning(n_seg) if n_seg > 1 else np.ones(1, dtype=np.float64)
         sc = 1.0 / max(fs_f * float(np.sum(win * win)), 1e-30)
@@ -1624,11 +1773,19 @@ def PSDPearsonTarget(
 
         vals = np.log(np.maximum(psd, log_eps)) if log_psd else psd
         sel = vals[fmask, :]
-        if tgt.shape[0] != sel.shape[0]:
-            raise ValueError(
-                f"PSDPearsonTarget frequency bin mismatch: simulated {sel.shape[0]} vs target {tgt.shape[0]}"
+        sim_f = freqs[fmask]
+        if tgt_f is not None and not warned_flags[1] and (sim_f[0] < tgt_f[0] or sim_f[-1] > tgt_f[-1]):
+            warned_flags[1] = True
+            warnings.warn(
+                f"PSDPearsonTarget: simulated frequency band [{sim_f[0]:.4g}, {sim_f[-1]:.4g}] Hz "
+                f"extends outside target_freqs [{tgt_f[0]:.4g}, {tgt_f[-1]:.4g}] Hz; clamping endpoints.",
+                UserWarning,
+                stacklevel=2,
             )
-        loss, d_sel = _per_roi_pearson_loss_and_grad(sel, tgt)
+        tgt_eff = _align_psd_target(
+            tgt, tgt_f, sim_f, n_t=n_t, n_seg=n_seg, fs_f=fs_f, lo=lo, hi=hi
+        )
+        loss, d_sel = _per_roi_pearson_loss_and_grad(sel, tgt_eff)
         d_val = np.zeros_like(vals)
         d_val[fmask, :] = d_sel
         d_psd = (d_val / np.maximum(psd, log_eps)) * (psd > log_eps) if log_psd else d_val

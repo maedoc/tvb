@@ -703,19 +703,17 @@ void compute_fastpath_and_first_touch(
   for (size_t s = 0; s < n_sn; ++s) {
     const CompiledSubnet &sn = net.subnets[s];
     const SubnetLayout &sl = ap.subnets[s];
-    // Fused Heun kernels support built-in Philox4x32 additive noise (and white
-    // Philox4x32 additive noise for ExprProgram shaders) without nsig/scale overrides.
+    // Fused Heun kernels support built-in Philox4x32 additive noise (including
+    // time-dependent and colored OU Philox4x32 additive noise for ExprProgram
+    // shaders) without nsig/scale overrides.
     const bool is_expr_fused = (sn.expr_program != nullptr &&
-                                !sn.expr_program->uses_time() &&
-                                !sn.expr_program->uses_time_mod() &&
                                 sn.n_svar > 0 && sn.n_svar <= 32 &&
                                 sn.n_cvar >= 0 && sn.n_cvar <= 16);
     const bool vk_noise_ok =
         !sl.noise_active ||
         (sn.noise.kind == NoiseKind::Additive &&
          sl.eff_rng_kind == RngKind::Philox4x32 &&
-         !sl.has_nsig_ov && !sl.has_noise_scale_ov &&
-         (!is_expr_fused || sn.noise.ntau <= 0.0));
+         !sl.has_nsig_ov && !sl.has_noise_scale_ov);
     const bool fused_ok =
         ((sweep_model_id_to_pid(sn.model_id) >= 0) || is_expr_fused) &&
         (s < pre.subnet_can_fused_heun.size() &&
@@ -1423,6 +1421,8 @@ void estimate_mf_and_out_words(const MonitorPlan &plan, const SweepConfig &cfg,
   ap.mf_words_per_row = 0u;
   ap.out_words_per_row = 0u;
   ap.flags_words_per_lane = 1u;
+  bool any_bw_retained = false;
+  bool any_gpu_feat = false;
   for (size_t mi = 0; mi < plan.monitors.size(); ++mi) {
     const CompiledMonitor &cm = plan.monitors[mi];
     const MonLayout &ml = ap.mons[mi];
@@ -1443,6 +1443,7 @@ void estimate_mf_and_out_words(const MonitorPlan &plan, const SweepConfig &cfg,
     } else if (ml.is_bw) {
       ap.mf_words_per_lane += 12u * static_cast<size_t>(cm.n_space);
       ap.flags_words_per_lane += 1u;
+      if (cfg.retain_traces) any_bw_retained = true;
     } else if (ml.is_proj) {
       const size_t vs =
           static_cast<size_t>(cm.n_voi) * static_cast<size_t>(cm.n_sensors);
@@ -1484,8 +1485,11 @@ void estimate_mf_and_out_words(const MonitorPlan &plan, const SweepConfig &cfg,
     for (const FeatEntryMeta &em : fsl.entries) {
       if (!em.on_gpu || em.row_elems == 0u) continue;
       ap.out_words_per_row += static_cast<size_t>(em.row_elems) * 2u;
+      any_gpu_feat = true;
     }
   }
+  ap.needs_out_zero =
+      (ap.out_words_per_row == 0u) || any_bw_retained || any_gpu_feat;
 }
 
 // ---------------------------------------------------------------------------
@@ -2981,6 +2985,8 @@ struct SweepTapeRecorder {
     pc.u1 = static_cast<uint32_t>(step0 >> 32);
     pc.u2 = c0_base;
     pc.u3 = (write_mid_xi ? 1u : 0u) | (noise_active ? 2u : 0u);
+    const double t0_ms = static_cast<double>(step0) * sn.dt;
+    write_f64_words(&pc.f0, t0_ms);
     const uint32_t wg_x =
         (total / 64u) + (((total & 63u) != 0u) ? 1u : 0u);
     emit_pid(subnet_pid(s), pc, wg_x);

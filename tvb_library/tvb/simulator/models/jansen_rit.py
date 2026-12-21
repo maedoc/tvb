@@ -259,49 +259,43 @@ class JansenRit(Model):
 
     def _numpy_dfun(self, state_variables, coupling, local_coupling=0.0):
         y0, y1, y2, y3, y4, y5 = state_variables
+        p = self._promote_spatial_param
+        nu_max = p(self.nu_max, state_variables)
+        r = p(self.r, state_variables)
+        v0 = p(self.v0, state_variables)
+        a = p(self.a, state_variables)
+        a_1 = p(self.a_1, state_variables)
+        a_2 = p(self.a_2, state_variables)
+        a_3 = p(self.a_3, state_variables)
+        a_4 = p(self.a_4, state_variables)
+        A = p(self.A, state_variables)
+        b = p(self.b, state_variables)
+        B = p(self.B, state_variables)
+        J = p(self.J, state_variables)
+        mu = p(self.mu, state_variables)
 
         # NOTE: This is assumed to be \sum_j u_kj * S[y_{1_j} - y_{2_j}]
         lrc = coupling[0, :]
         short_range_coupling = local_coupling * (y1 - y2)
 
-        # NOTE: for local couplings
-        # 0: pyramidal cells
-        # 1: excitatory interneurons
-        # 2: inhibitory interneurons
-        # 0 -> 1,
-        # 0 -> 2,
-        # 1 -> 0,
-        # 2 -> 0,
-
         exp = numpy.exp
-        sigm_y1_y2 = 2.0 * self.nu_max / (1.0 + exp(self.r * (self.v0 - (y1 - y2))))
-        sigm_y0_1 = (
-            2.0
-            * self.nu_max
-            / (1.0 + exp(self.r * (self.v0 - (self.a_1 * self.J * y0))))
-        )
-        sigm_y0_3 = (
-            2.0
-            * self.nu_max
-            / (1.0 + exp(self.r * (self.v0 - (self.a_3 * self.J * y0))))
-        )
+        sigm_y1_y2 = 2.0 * nu_max / (1.0 + exp(r * (v0 - (y1 - y2))))
+        sigm_y0_1 = 2.0 * nu_max / (1.0 + exp(r * (v0 - (a_1 * J * y0))))
+        sigm_y0_3 = 2.0 * nu_max / (1.0 + exp(r * (v0 - (a_3 * J * y0))))
 
-        return numpy.array(
+        derivative = numpy.array(
             [
                 y3,
                 y4,
                 y5,
-                self.A * self.a * sigm_y1_y2 - 2.0 * self.a * y3 - self.a**2 * y0,
-                self.A
-                * self.a
-                * (self.mu + self.a_2 * self.J * sigm_y0_1 + lrc + short_range_coupling)
-                - 2.0 * self.a * y4
-                - self.a**2 * y1,
-                self.B * self.b * (self.a_4 * self.J * sigm_y0_3)
-                - 2.0 * self.b * y5
-                - self.b**2 * y2,
+                A * a * sigm_y1_y2 - 2.0 * a * y3 - a**2 * y0,
+                A * a * (mu + a_2 * J * sigm_y0_1 + lrc + short_range_coupling)
+                - 2.0 * a * y4
+                - a**2 * y1,
+                B * b * (a_4 * J * sigm_y0_3) - 2.0 * b * y5 - b**2 * y2,
             ]
         )
+        return self._check_dfun_shape(state_variables, derivative)
 
     def dfun(self, y, c, local_coupling=0.0):
         r"""
@@ -334,6 +328,8 @@ class JansenRit(Model):
             w = 0.005 [s]
 
         """
+        if y.ndim == 3 and y.shape[2] > 1:
+            return self._numpy_dfun(y, c, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_jansen_rit)
         if nb_dfun is None:
             return self._numpy_dfun(y, c, local_coupling)
@@ -358,7 +354,7 @@ class JansenRit(Model):
             _numba_param_1d(self.J),
             _numba_param_1d(self.mu),
         )
-        return deriv.T[..., numpy.newaxis]
+        return self._check_dfun_shape(y, deriv.T[..., numpy.newaxis])
 
 
 @functools.lru_cache(maxsize=1)

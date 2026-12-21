@@ -280,7 +280,11 @@ class _ExprNormalizer(ast.NodeVisitor):
         return self.visit(tree.body)
 
     def generic_visit(self, node):
-        raise ValueError(f"unsupported AST node {type(node).__name__} in dfun")
+        raise ValueError(
+            f"{self._context_prefix()}unsupported AST node {type(node).__name__} in dfun expression. "
+            "Supported syntax: arithmetic (+, -, *, /, **, %, //), comparisons, boolean ops, "
+            "ternary (a if cond else b), indexing (coupling[i], p[0]), and math/np/where/clip/time_mod calls."
+        )
 
     def visit_Constant(self, node: ast.Constant) -> str:
         v = node.value
@@ -358,7 +362,10 @@ class _ExprNormalizer(ast.NodeVisitor):
             return f"(-{operand})"
         if isinstance(node.op, (ast.Not, ast.Invert)):
             return f"(not {operand})"
-        raise ValueError(f"unsupported unary operator {type(node.op).__name__}")
+        raise ValueError(
+            f"{self._context_prefix()}unsupported unary operator {type(node.op).__name__}; "
+            "use +, -, or not."
+        )
 
     def _emit_mod(self, left_node: ast.AST, right_node: ast.AST) -> str:
         l_str = self.visit(left_node)
@@ -383,7 +390,10 @@ class _ExprNormalizer(ast.NodeVisitor):
             return f"(({l_str}) or ({r_str}))"
         sym = _BINOP_SYMBOLS.get(op_type)
         if sym is None:
-            raise ValueError(f"unsupported binary operator {op_type.__name__}")
+            raise ValueError(
+                f"{self._context_prefix()}unsupported binary operator {op_type.__name__}; "
+                "use +, -, *, /, **, %, //, &, or |."
+            )
         return f"({l_str} {sym} {r_str})"
 
     def visit_BoolOp(self, node: ast.BoolOp) -> str:
@@ -399,7 +409,10 @@ class _ExprNormalizer(ast.NodeVisitor):
         for idx, (op, comp) in enumerate(zip(node.ops, node.comparators)):
             sym = _CMP_SYMBOLS.get(type(op))
             if sym is None:
-                raise ValueError(f"unsupported comparison {type(op).__name__}")
+                raise ValueError(
+                    f"{self._context_prefix()}unsupported comparison {type(op).__name__}; "
+                    "use <, <=, >, >=, ==, or !=."
+                )
             rhs_str = self.visit(comp)
             if idx < n_ops - 1 and not _is_atomic_node(comp):
                 rhs_str = self.emit_temp(rhs_str)
@@ -485,7 +498,9 @@ class _ExprNormalizer(ast.NodeVisitor):
             if len(args) == 2:
                 return f"time_mod({args[0]}, {args[1]})"
             raise ValueError(
-                f"{self._context_prefix()}time_mod() expects 1 or 2 argument(s), got {len(args)}"
+                f"{self._context_prefix()}time_mod() expects 1 or 2 argument(s): "
+                f"time_mod(period) or time_mod(period, phase), got {len(args)}. "
+                "(Use time_mod instead of a synthetic clock ODE such as d(tau_ms)/dt = 1.0.)"
             )
         if fname in _UNARY_FN_MAP:
             _require_arity(fname, args, 1)
@@ -502,7 +517,11 @@ class _ExprNormalizer(ast.NodeVisitor):
         ):
             _require_arity(fname, args, 1)
             return self._normalize_special_unary(fname, args[0], node.args[0])
-        raise ValueError(f"unsupported function {fname!r} in dfun expression")
+        raise ValueError(
+            f"{self._context_prefix()}unsupported function {fname!r} in dfun expression. "
+            "Supported builtins include exp, log, sqrt, sin, cos, tanh, abs, min, max, "
+            "where, clip, erf, and time_mod(period[, phase])."
+        )
 
 
 def _require_arity(fname: str, args: list, expected: int) -> None:

@@ -47,6 +47,7 @@ __all__ = [
     "single_pulse_stim",
     "burst_stim",
     "sinusoid_stim",
+    "efield_param_grid",
 ]
 
 
@@ -461,3 +462,28 @@ def sinusoid_stim(
         target_kind=target_kind,
         target_svar=target_svar,
     )
+
+
+def efield_param_grid(base_value, efield_map, alphas, *, gain: float = 1.0, include_sham: bool = True):
+    """Build ``(param_array, labels)`` for spatial E-field montage/dose sweeps."""
+    if not efield_map:
+        raise ValueError("efield_map must contain at least one montage.")
+    first_vec = np.asarray(next(iter(efield_map.values())), dtype=np.float32).ravel()
+    n_nodes = int(first_vec.size)
+    base_arr = np.broadcast_to(np.asarray(base_value, dtype=np.float32), (n_nodes,)).copy()
+    rows = []
+    labels = []
+    if include_sham:
+        rows.append(base_arr.copy())
+        labels.append("Sham")
+    gain_f = float(gain)
+    for montage, raw_vec in efield_map.items():
+        vec = np.asarray(raw_vec, dtype=np.float32).ravel()
+        if vec.size != n_nodes:
+            raise ValueError(f"E-field vector for {montage!r} has length {vec.size}, expected {n_nodes}.")
+        dose_seq = alphas[montage] if isinstance(alphas, dict) else alphas
+        for alpha in dose_seq:
+            a_f = float(alpha)
+            rows.append(base_arr + (gain_f * a_f) * vec)
+            labels.append(f"{montage} ({a_f:.2f})")
+    return np.stack(rows, axis=0).astype(np.float32), labels

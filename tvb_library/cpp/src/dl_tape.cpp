@@ -41,6 +41,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -3638,6 +3639,761 @@ void DlGraph::log_loss(const DlTensor &loss) {
         [](uint32_t k, std::array<uint32_t, MAX_ARGS> &a) { a[3] = k; });
 }
 
+namespace {
+
+struct SimRef {
+  bool in_post = false;
+  size_t cmd_idx = 0u;
+  uint32_t arg_idx = 0u;
+  int32_t mirror_arg_idx = -1;  // e.g. PID_UN fast-fill where a[0] == a[1]
+  uint32_t lo = 0u;
+  uint32_t hi = 0u;
+  bool is_read = false;
+  bool is_write = false;
+  bool is_full_overwrite = false;
+};
+
+inline bool add_sim_ref(std::vector<SimRef> &refs, bool in_post, size_t cmd_idx,
+                        uint32_t arg_idx, uint32_t off, uint64_t len,
+                        bool is_read, bool is_write, bool is_full_overwrite,
+                        int32_t mirror_arg_idx = -1) {
+  if (len == 0u) return true;
+  if (static_cast<uint64_t>(off) + len >
+      static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    return false;
+  }
+  SimRef r;
+  r.in_post = in_post;
+  r.cmd_idx = cmd_idx;
+  r.arg_idx = arg_idx;
+  r.mirror_arg_idx = mirror_arg_idx;
+  r.lo = off;
+  r.hi = off + static_cast<uint32_t>(len);
+  r.is_read = is_read;
+  r.is_write = is_write;
+  r.is_full_overwrite = is_full_overwrite;
+  refs.push_back(r);
+  return true;
+}
+
+inline bool collect_cmd_sim_refs(const Cmd &cmd, bool in_post, size_t cmd_idx,
+                                 std::vector<SimRef> &refs) {
+  const auto &a = cmd.args;
+  switch (cmd.pid) {
+    case PID_UN: {
+      const uint32_t n = a[2];
+      if (n == 0u) return true;
+      const uint32_t op = a[3] & 0xFFu;
+      const bool acc = (a[3] & ACC) != 0u;
+      const bool fast_fill = (op == U_AFFINE && bits_f(a[4]) == 0.0f);
+      if (fast_fill) {
+        return add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], n, acc, true, !acc,
+                           /*mirror_arg_idx=*/0);
+      }
+      return add_sim_ref(refs, in_post, cmd_idx, 0u, a[0], n, true, false,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], n, acc, true, !acc);
+    }
+    case PID_BIN: {
+      const uint32_t n = a[3];
+      if (n == 0u) return true;
+      const bool acc = (a[4] & ACC) != 0u;
+      const uint32_t nb = (a[5] == 0u) ? n : a[5];
+      const uint32_t na = (a[7] == 0u) ? n : a[7];
+      return add_sim_ref(refs, in_post, cmd_idx, 0u, a[0], na, true, false,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], nb, true, false,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], n, acc, true, !acc);
+    }
+    case PID_LN: {
+      const uint32_t rows = a[5], cols = a[6];
+      if (rows == 0u || cols == 0u) return true;
+      const uint64_t rc = static_cast<uint64_t>(rows) * cols;
+      bool ok =
+          add_sim_ref(refs, in_post, cmd_idx, 0u, a[0], rc, true, false,
+                      false) &&
+          add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], rc, false, true,
+                      true) &&
+          add_sim_ref(refs, in_post, cmd_idx, 4u, a[4],
+                      static_cast<uint64_t>(rows) * 2ull, false, true, true);
+      if (ok && a[1] != NO_BIAS) {
+        ok = add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], cols, true, false,
+                         false);
+      }
+      if (ok && a[2] != NO_BIAS) {
+        ok = add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], cols, true, false,
+                         false);
+      }
+      return ok;
+    }
+    case PID_LN_BWD: {
+      const uint32_t rows = a[5], cols = a[6], mode = a[7];
+      const bool acc = (a[8] != 0u);
+      if (rows == 0u || cols == 0u) return true;
+      const uint64_t rc = static_cast<uint64_t>(rows) * cols;
+      bool ok =
+          add_sim_ref(refs, in_post, cmd_idx, 0u, a[0], rc, true, false,
+                      false) &&
+          add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], rc, true, false,
+                      false) &&
+          add_sim_ref(refs, in_post, cmd_idx, 4u, a[4],
+                      static_cast<uint64_t>(rows) * 2ull, true, false, false);
+      if (!ok) return false;
+      if (mode == 0u) {
+        if (a[1] != NO_BIAS) {
+          ok = add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], cols, true, false,
+                           false);
+        }
+        return ok && add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], rc, acc,
+                                 true, !acc);
+      }
+      if (a[3] != NO_BIAS) {
+        ok = add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], cols, acc, true,
+                         !acc);
+      }
+      if (ok && a[9] != NO_BIAS) {
+        ok = add_sim_ref(refs, in_post, cmd_idx, 9u, a[9], cols, acc, true,
+                         !acc);
+      }
+      return ok;
+    }
+    case PID_SMAX: {
+      const uint32_t mode = a[0] & 1u;
+      const uint32_t rows = a[4], cols = a[5];
+      const bool acc = (a[8] != 0u);
+      if (rows == 0u || cols == 0u) return true;
+      const uint64_t rc = static_cast<uint64_t>(rows) * cols;
+      if (mode == 0u) {
+        return add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], rc, true, false,
+                           false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], rc, acc, true,
+                           !acc);
+      }
+      return add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], rc, true, false,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], rc, true, false,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], rc, acc, true, !acc);
+    }
+    case PID_GEMM: {
+      const uint32_t M = a[3], N = a[4], K = a[5], batch = a[6], fl = a[7];
+      if (batch == 0u || M == 0u || N == 0u) return true;
+      const bool acc = (fl & G_ACC) != 0u;
+      const uint32_t bA = ((fl & G_BCAST_A) != 0u) ? 1u : batch;
+      const uint32_t bB = ((fl & G_BCAST_B) != 0u) ? 1u : batch;
+      return add_sim_ref(refs, in_post, cmd_idx, 0u, a[0],
+                         static_cast<uint64_t>(bA) * M * K, true, false,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 1u, a[1],
+                         static_cast<uint64_t>(bB) * K * N, true, false,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 2u, a[2],
+                         static_cast<uint64_t>(batch) * M * N, acc, true, !acc);
+    }
+    case PID_ROPE: {
+      const uint32_t B = a[2], T = a[3], H = a[4], D = a[5];
+      if (B == 0u || T == 0u || H == 0u || D == 0u) return true;
+      const bool acc = (a[7] & ACC) != 0u;
+      const uint64_t tot = static_cast<uint64_t>(B) * T * H * D;
+      return add_sim_ref(refs, in_post, cmd_idx, 0u, a[0], tot, true, false,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], tot, acc, true,
+                         !acc);
+    }
+    case PID_XFER_EMB: {
+      const uint32_t mode = a[0], n_elems = a[4], table_V = a[5], dim_D = a[6];
+      const bool acc = (a[7] != 0u);
+      if (mode == X_STATIC_TO_SIM) {
+        return add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], n_elems, false,
+                           true, true);
+      }
+      if (mode == X_SIM_TO_OUT) {
+        return add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], n_elems, true,
+                           false, false);
+      }
+      if (mode == X_SIM_TO_SIM) {
+        return add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], n_elems, true,
+                           false, false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], n_elems, false,
+                           true, true);
+      }
+      if (mode == X_EMB_GATHER) {
+        if (table_V == 0u || dim_D == 0u) return true;
+        return add_sim_ref(refs, in_post, cmd_idx, 1u, a[1],
+                           static_cast<uint64_t>(table_V) * dim_D, true, false,
+                           false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], n_elems, true,
+                           false, false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 3u, a[3],
+                           static_cast<uint64_t>(n_elems) * dim_D, false, true,
+                           true);
+      }
+      if (mode == X_EMB_SCATTER_ADD) {
+        if (table_V == 0u || dim_D == 0u) return true;
+        return add_sim_ref(refs, in_post, cmd_idx, 1u, a[1],
+                           static_cast<uint64_t>(n_elems) * dim_D, true, false,
+                           false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], n_elems, true,
+                           false, false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 3u, a[3],
+                           static_cast<uint64_t>(table_V) * dim_D, acc, true,
+                           !acc);
+      }
+      return false;
+    }
+    case PID_XENT: {
+      const uint32_t rows = a[4], cols = a[5];
+      if (rows == 0u || cols == 0u) return true;
+      const uint64_t rc = static_cast<uint64_t>(rows) * cols;
+      return add_sim_ref(refs, in_post, cmd_idx, 0u, a[0], rc, true, false,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], rows, true, false,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], rc, false, true,
+                         true) &&
+             add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], rows, false, true,
+                         true);
+    }
+    case PID_RED_AXIS: {
+      const uint32_t outer = a[2], axis_len = a[3], inner = a[4];
+      const bool acc = (a[5] != 0u);
+      if (outer == 0u || inner == 0u) return true;
+      return add_sim_ref(refs, in_post, cmd_idx, 0u, a[0],
+                         static_cast<uint64_t>(outer) * axis_len * inner, true,
+                         false, false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 1u, a[1],
+                         static_cast<uint64_t>(outer) * inner, acc, true, !acc);
+    }
+    case PID_TRANSPOSE: {
+      const uint64_t n = static_cast<uint64_t>(a[2]) * a[3] * a[4] * a[5];
+      if (n == 0u) return true;
+      const bool acc = (a[6] != 0u);
+      return add_sim_ref(refs, in_post, cmd_idx, 0u, a[0], n, true, false,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], n, acc, true, !acc);
+    }
+    case PID_ADAMW: {
+      const uint32_t n = a[4];
+      if (n == 0u) return true;
+      return add_sim_ref(refs, in_post, cmd_idx, 0u, a[0], n, true, true,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], n, true, false,
+                         false);
+    }
+    case PID_CONV2D_3X3: {
+      const uint32_t mode = a[0] & 0xFFu;
+      const bool acc = (a[0] & ACC) != 0u;
+      const uint32_t B = a[5], C_in = a[6], H_in = a[7], W_in = a[8],
+                     C_out = a[9], stride = a[10];
+      if (B == 0u || C_in == 0u || H_in == 0u || W_in == 0u || C_out == 0u ||
+          stride == 0u) {
+        return true;
+      }
+      const uint32_t H_out = (H_in - 1u) / stride + 1u;
+      const uint32_t W_out = (W_in - 1u) / stride + 1u;
+      const uint64_t x_sz = static_cast<uint64_t>(B) * C_in * H_in * W_in;
+      const uint64_t w_sz = static_cast<uint64_t>(C_out) * C_in * 9ull;
+      const uint64_t y_sz = static_cast<uint64_t>(B) * C_out * H_out * W_out;
+      if (mode == 0u) {
+        bool ok = add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], x_sz, true,
+                              false, false) &&
+                  add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], w_sz, true,
+                              false, false) &&
+                  add_sim_ref(refs, in_post, cmd_idx, 4u, a[4], y_sz, acc, true,
+                              !acc);
+        if (ok && a[3] != NO_BIAS) {
+          ok = add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], C_out, true, false,
+                           false);
+        }
+        return ok;
+      }
+      if (mode == 1u) {
+        bool ok = add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], x_sz, acc, true,
+                              !acc) &&
+                  add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], w_sz, true,
+                              false, false) &&
+                  add_sim_ref(refs, in_post, cmd_idx, 4u, a[4], y_sz, true,
+                              false, false);
+        if (ok && a[3] != NO_BIAS) {
+          ok = add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], C_out, true, false,
+                           false);
+        }
+        return ok;
+      }
+      if (mode == 2u) {
+        bool ok = add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], x_sz, true,
+                              false, false) &&
+                  add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], w_sz, acc, true,
+                              !acc) &&
+                  add_sim_ref(refs, in_post, cmd_idx, 4u, a[4], y_sz, true,
+                              false, false);
+        if (ok && a[3] != NO_BIAS) {
+          ok = add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], C_out, acc, true,
+                           !acc);
+        }
+        return ok;
+      }
+      return false;
+    }
+    case PID_MAXPOOL2D_2X2: {
+      const uint32_t mode = a[0] & 0xFFu;
+      const bool acc = (a[0] & ACC) != 0u;
+      const uint32_t B_C = a[4], H_in = a[5], W_in = a[6];
+      if (B_C == 0u) return true;
+      const uint32_t H_out = H_in / 2u, W_out = W_in / 2u;
+      const uint64_t x_sz = static_cast<uint64_t>(B_C) * H_in * W_in;
+      const uint64_t y_sz = static_cast<uint64_t>(B_C) * H_out * W_out;
+      if (mode == 0u) {
+        return add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], x_sz, true, false,
+                           false) &&
+               (y_sz == 0u ||
+                (add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], y_sz, acc, true,
+                             !acc) &&
+                 add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], y_sz, false,
+                             true, true)));
+      }
+      if (mode == 1u) {
+        return add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], x_sz, acc, true,
+                           !acc) &&
+               (y_sz == 0u ||
+                (add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], y_sz, true,
+                             false, false) &&
+                 add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], y_sz, true,
+                             false, false)));
+      }
+      return false;
+    }
+    case PID_FOVEA_POLAR: {
+      const uint32_t mode = a[0] & 0xFFu;
+      const bool acc = (a[0] & ACC) != 0u;
+      const uint32_t B = a[5], C = a[6], H_img = a[7], W_img = a[8];
+      const uint32_t n_rings = a[9] & 0xFFFFu;
+      const uint32_t n_rays = (a[9] >> 16) & 0xFFFFu;
+      if (B == 0u || C == 0u || H_img == 0u || W_img == 0u || n_rings == 0u ||
+          n_rays == 0u) {
+        return true;
+      }
+      const uint64_t img_sz = static_cast<uint64_t>(B) * C * H_img * W_img;
+      const uint64_t out_sz = static_cast<uint64_t>(B) * C * n_rings * n_rays;
+      const uint64_t g_sz = static_cast<uint64_t>(B) * 2ull;
+      if (mode == 0u) {
+        return add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], img_sz, true,
+                           false, false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], g_sz, true, false,
+                           false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], out_sz, acc, true,
+                           !acc);
+      }
+      if (mode == 1u) {
+        return add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], img_sz, true,
+                           false, false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], g_sz, true, false,
+                           false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], out_sz, true,
+                           false, false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 4u, a[4], g_sz, acc, true,
+                           !acc);
+      }
+      if (mode == 2u) {
+        return add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], g_sz, true, false,
+                           false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], out_sz, true,
+                           false, false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 4u, a[4], img_sz, acc, true,
+                           !acc);
+      }
+      return false;
+    }
+    case PID_CONN_KL: {
+      const uint32_t mode = a[0] & 1u, n = a[8];
+      const bool acc = (a[0] & ACC) != 0u;
+      if (n == 0u) return true;
+      bool ok = add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], n, true, false,
+                            false) &&
+                add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], n, true, false,
+                            false);
+      if (ok && a[3] != NO_BIAS) {
+        ok = add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], n, true, false,
+                         false);
+      }
+      if (ok && a[4] != NO_BIAS) {
+        ok = add_sim_ref(refs, in_post, cmd_idx, 4u, a[4], n, true, false,
+                         false);
+      }
+      if (!ok) return false;
+      if (mode == 0u) {
+        return add_sim_ref(refs, in_post, cmd_idx, 5u, a[5], n, acc, true,
+                           !acc);
+      }
+      if (a[5] != NO_BIAS) {
+        ok = add_sim_ref(refs, in_post, cmd_idx, 5u, a[5], n, true, false,
+                         false);
+      }
+      if (ok && a[6] != NO_BIAS) {
+        ok = add_sim_ref(refs, in_post, cmd_idx, 6u, a[6], n, acc, true, !acc);
+      }
+      if (ok && a[7] != NO_BIAS) {
+        ok = add_sim_ref(refs, in_post, cmd_idx, 7u, a[7], n, acc, true, !acc);
+      }
+      return ok;
+    }
+    case PID_HAZARD_NLL: {
+      const uint32_t mode = a[0] & 1u, B = a[5], T = a[6];
+      const bool acc = (a[0] & ACC) != 0u;
+      if (B == 0u || T == 0u) return true;
+      const uint64_t bt = static_cast<uint64_t>(B) * T;
+      bool ok = add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], bt, true, false,
+                            false) &&
+                add_sim_ref(refs, in_post, cmd_idx, 2u, a[2],
+                            static_cast<uint64_t>(B) * 2ull, true, false,
+                            false);
+      if (!ok) return false;
+      if (mode == 0u) {
+        return add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], B, acc, true,
+                           !acc);
+      }
+      if (a[3] != NO_BIAS) {
+        ok = add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], B, true, false,
+                         false);
+      }
+      return ok &&
+             add_sim_ref(refs, in_post, cmd_idx, 4u, a[4], bt, acc, true, !acc);
+    }
+    case PID_EXPECTED_RT: {
+      const uint32_t mode = a[0] & 1u, B = a[4], T = a[5];
+      const bool acc = (a[0] & ACC) != 0u;
+      if (B == 0u || T == 0u) return true;
+      const uint64_t bt = static_cast<uint64_t>(B) * T;
+      bool ok = add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], bt, true, false,
+                            false);
+      if (!ok) return false;
+      if (mode == 0u) {
+        return add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], B, acc, true,
+                           !acc);
+      }
+      if (a[2] != NO_BIAS) {
+        ok = add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], B, true, false,
+                         false);
+      }
+      return ok &&
+             add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], bt, acc, true, !acc);
+    }
+    case PID_RL_LIK: {
+      const uint32_t mode = a[0] & 1u, B = a[5], A = a[6];
+      const bool acc = (a[0] & ACC) != 0u;
+      if (B == 0u || A == 0u) return true;
+      const uint64_t ba = static_cast<uint64_t>(B) * A;
+      bool ok = add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], ba, true, false,
+                            false) &&
+                add_sim_ref(refs, in_post, cmd_idx, 2u, a[2],
+                            static_cast<uint64_t>(B) * 2ull, true, false,
+                            false);
+      if (!ok) return false;
+      if (mode == 0u) {
+        return add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], B, acc, true,
+                           !acc);
+      }
+      if (a[3] != NO_BIAS) {
+        ok = add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], B, true, false,
+                         false);
+      }
+      return ok &&
+             add_sim_ref(refs, in_post, cmd_idx, 4u, a[4], ba, acc, true, !acc);
+    }
+    case PID_BOLD_STEP: {
+      const uint32_t mode = a[0] & 1u, N = a[4];
+      const bool acc = (a[0] & ACC) != 0u;
+      if (N == 0u) return true;
+      const uint64_t sz = static_cast<uint64_t>(N) * 5ull;
+      if (mode == 0u) {
+        return add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], sz, true, false,
+                           false) &&
+               add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], sz, acc, true,
+                           !acc);
+      }
+      return add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], sz, true, false,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 2u, a[2], sz, true, false,
+                         false) &&
+             add_sim_ref(refs, in_post, cmd_idx, 3u, a[3], sz, acc, true, !acc);
+    }
+    default:
+      return false;
+  }
+}
+
+inline uint32_t align4_u32(uint64_t v) {
+  return static_cast<uint32_t>((v + 3ull) & ~3ull);
+}
+
+/// @brief Alias-safe greedy best-fit liveness-interval coloring over non-parameter
+///        single-iteration dead temporary tensors in `tp.iter_cmds`.
+/// @details Preserves the 20-op ABI verbatim by only rewriting offsets inside push
+///          constants. Partially overlapping slices (`view()`), bulk gradient
+///          zero-fills, parameter/grad slices `< 2*P`, loop-carried buffers, and
+///          `tp.post`/`final_out` reads are kept strictly unaliased.
+void optimize_dl_tape_liveness(DlTape &tp, uint32_t P,
+                               const std::optional<DlTensor> &final_out) {
+  const uint64_t param_end64 = static_cast<uint64_t>(P) * 2ull;
+  if (tp.iter_cmds.empty() || param_end64 >= tp.sim_total ||
+      param_end64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    return;
+  }
+  const uint32_t param_end = static_cast<uint32_t>(param_end64);
+
+  std::vector<SimRef> refs;
+  refs.reserve(tp.iter_cmds.size() * 3u + tp.post.size() * 2u + 1u);
+  for (size_t i = 0u; i < tp.iter_cmds.size(); ++i) {
+    if (!collect_cmd_sim_refs(tp.iter_cmds[i], false, i, refs)) return;
+  }
+  for (size_t i = 0u; i < tp.post.size(); ++i) {
+    if (!collect_cmd_sim_refs(tp.post[i], true, i, refs)) return;
+  }
+  if (final_out.has_value() && final_out->size() > 0u) {
+    SimRef fout;
+    fout.in_post = true;
+    fout.cmd_idx = tp.post.size();  // sentinel: do not rewrite
+    fout.lo = final_out->off();
+    fout.hi = checked_u32(
+        static_cast<uint64_t>(final_out->off()) + final_out->size(),
+        "liveness final_out");
+    fout.is_read = true;
+    refs.push_back(fout);
+  }
+  if (refs.empty()) return;
+
+  // Union-Find merging any overlapping [lo, hi) spans so view()/alias slices and
+  // bulk zero-fill spans stay in one atomic component.
+  const size_t n_refs = refs.size();
+  std::vector<size_t> parent(n_refs);
+  std::iota(parent.begin(), parent.end(), 0u);
+  auto find_root = [&](size_t x) {
+    while (parent[x] != x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  auto unite = [&](size_t a, size_t b) {
+    a = find_root(a);
+    b = find_root(b);
+    if (a != b) parent[b] = a;
+  };
+
+  std::vector<size_t> order(n_refs);
+  std::iota(order.begin(), order.end(), 0u);
+  std::sort(order.begin(), order.end(), [&](size_t i, size_t j) {
+    if (refs[i].lo != refs[j].lo) return refs[i].lo < refs[j].lo;
+    return refs[i].hi > refs[j].hi;
+  });
+  uint32_t sweep_max_hi = 0u;
+  size_t sweep_rep = order[0];
+  for (size_t k = 0u; k < n_refs; ++k) {
+    const size_t idx = order[k];
+    if (k > 0u && refs[idx].lo < sweep_max_hi) {
+      unite(sweep_rep, idx);
+      if (refs[idx].hi > sweep_max_hi) {
+        sweep_max_hi = refs[idx].hi;
+        sweep_rep = idx;
+      }
+    } else {
+      sweep_max_hi = refs[idx].hi;
+      sweep_rep = idx;
+    }
+  }
+
+  struct Cluster {
+    uint32_t lo = UINT32_MAX;
+    uint32_t hi = 0u;
+    size_t first_ci = SIZE_MAX;
+    size_t last_ci = 0u;
+    bool exact_match = true;
+    bool touches_params = false;
+    bool touches_post = false;
+    bool read_at_first = false;
+    bool full_overwrite_at_first = false;
+    bool colorable = false;
+    uint32_t new_lo = 0u;
+    std::vector<size_t> ref_indices;
+  };
+  std::unordered_map<size_t, size_t> root_to_cid;
+  std::vector<Cluster> clusters;
+  for (size_t i = 0u; i < n_refs; ++i) {
+    const size_t r = find_root(i);
+    auto it = root_to_cid.find(r);
+    if (it == root_to_cid.end()) {
+      const size_t cid = clusters.size();
+      root_to_cid.emplace(r, cid);
+      clusters.emplace_back();
+      it = root_to_cid.find(r);
+    }
+    Cluster &c = clusters[it->second];
+    const SimRef &sr = refs[i];
+    c.ref_indices.push_back(i);
+    c.lo = std::min(c.lo, sr.lo);
+    c.hi = std::max(c.hi, sr.hi);
+    if (sr.lo < param_end) c.touches_params = true;
+    if (sr.in_post) {
+      c.touches_post = true;
+    } else {
+      if (sr.cmd_idx < c.first_ci) {
+        c.first_ci = sr.cmd_idx;
+        c.read_at_first = sr.is_read;
+        c.full_overwrite_at_first = sr.is_full_overwrite;
+      } else if (sr.cmd_idx == c.first_ci) {
+        c.read_at_first = c.read_at_first || sr.is_read;
+        c.full_overwrite_at_first =
+            c.full_overwrite_at_first || sr.is_full_overwrite;
+      }
+      if (sr.cmd_idx > c.last_ci) c.last_ci = sr.cmd_idx;
+    }
+  }
+
+  for (Cluster &c : clusters) {
+    if (c.touches_params && c.hi > param_end) return;
+    for (size_t ri : c.ref_indices) {
+      if (refs[ri].lo != c.lo || refs[ri].hi != c.hi) {
+        c.exact_match = false;
+        break;
+      }
+    }
+    c.new_lo = c.lo;
+    c.colorable = !c.touches_params && !c.touches_post && c.exact_match &&
+                  c.first_ci != SIZE_MAX && !c.read_at_first &&
+                  c.full_overwrite_at_first;
+  }
+
+  std::vector<size_t> color_order;
+  std::vector<size_t> pinned_nonparam;
+  for (size_t cid = 0u; cid < clusters.size(); ++cid) {
+    if (clusters[cid].colorable) {
+      color_order.push_back(cid);
+    } else if (!clusters[cid].touches_params) {
+      pinned_nonparam.push_back(cid);
+    }
+  }
+  if (color_order.empty()) return;
+
+  // Sort colorable temporaries by (first_write ASC, size DESC).
+  std::sort(color_order.begin(), color_order.end(), [&](size_t a, size_t b) {
+    if (clusters[a].first_ci != clusters[b].first_ci) {
+      return clusters[a].first_ci < clusters[b].first_ci;
+    }
+    return (clusters[a].hi - clusters[a].lo) >
+           (clusters[b].hi - clusters[b].lo);
+  });
+
+  // Always allow recycling in [align4(2*P), min_pinned_lo) and after pinned spans.
+  const uint32_t base_lo = align4_u32(param_end64);
+  std::vector<size_t> placed_color;
+  placed_color.reserve(color_order.size());
+
+  // Optionally compact pinned non-parameter blocks rigidly downward after coloring
+  // if they sit strictly above all colored temporaries.
+  std::vector<std::pair<uint32_t, uint32_t>> forbidden;
+  forbidden.reserve(placed_color.size() + pinned_nonparam.size());
+
+  uint64_t colored_max_hi = base_lo;
+  for (size_t cid : color_order) {
+    Cluster &c = clusters[cid];
+    const uint64_t sz = align4_u32(static_cast<uint64_t>(c.hi - c.lo));
+    forbidden.clear();
+    for (size_t pcid : placed_color) {
+      const Cluster &p = clusters[pcid];
+      if (p.last_ci >= c.first_ci && p.first_ci <= c.last_ci) {
+        forbidden.emplace_back(p.new_lo,
+                               align4_u32(static_cast<uint64_t>(p.new_lo) +
+                                          static_cast<uint64_t>(p.hi - p.lo)));
+      }
+    }
+    std::sort(forbidden.begin(), forbidden.end());
+
+    uint64_t cursor = base_lo;
+    uint64_t best_off = UINT64_MAX;
+    uint64_t best_gap = UINT64_MAX;
+    uint64_t active_max_end = base_lo;
+    for (const auto &fb : forbidden) {
+      if (fb.first > cursor) {
+        const uint64_t gap = fb.first - cursor;
+        if (gap >= sz && gap < best_gap) {
+          best_gap = gap;
+          best_off = cursor;
+        }
+      }
+      if (fb.second > cursor) cursor = fb.second;
+      if (fb.second > active_max_end) active_max_end = fb.second;
+    }
+    const uint64_t chosen =
+        (best_off != UINT64_MAX) ? best_off : active_max_end;
+    if (chosen + sz >
+        static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+      return;  // overflow guard: abort coloring cleanly
+    }
+    c.new_lo = static_cast<uint32_t>(chosen);
+    colored_max_hi = std::max(colored_max_hi, chosen + sz);
+    placed_color.push_back(cid);
+  }
+
+  // Place pinned non-parameter blocks rigidly right after colored temporaries
+  // (in ascending original offset order, preserving exact internal layouts so
+  // view()/alias slices and bulk zero-fill commands remain bit-exact).
+  std::sort(pinned_nonparam.begin(), pinned_nonparam.end(),
+            [&](size_t a, size_t b) {
+              return clusters[a].lo < clusters[b].lo;
+            });
+  uint64_t tail_cursor = align4_u32(colored_max_hi);
+  for (size_t cid : pinned_nonparam) {
+    Cluster &c = clusters[cid];
+    const uint64_t sz = static_cast<uint64_t>(c.hi - c.lo);
+    if (tail_cursor + sz >
+        static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+      return;
+    }
+    c.new_lo = static_cast<uint32_t>(tail_cursor);
+    tail_cursor = align4_u32(tail_cursor + sz);
+  }
+
+  uint64_t new_total = std::max<uint64_t>(param_end64, tail_cursor);
+  new_total = std::max<uint64_t>(1ull, align4_u32(new_total));
+  if (new_total >= tp.sim_total) return;
+
+  // Apply exact delta remapping to every referenced push-constant arg.
+  for (const Cluster &c : clusters) {
+    if (c.new_lo == c.lo) continue;
+    const int64_t delta =
+        static_cast<int64_t>(c.new_lo) - static_cast<int64_t>(c.lo);
+    for (size_t ri : c.ref_indices) {
+      const SimRef &sr = refs[ri];
+      if (sr.in_post && sr.cmd_idx >= tp.post.size()) continue;  // final_out sentinel
+      Cmd &cmd = sr.in_post ? tp.post[sr.cmd_idx] : tp.iter_cmds[sr.cmd_idx];
+      const uint32_t new_arg = static_cast<uint32_t>(
+          static_cast<int64_t>(cmd.args[sr.arg_idx]) + delta);
+      cmd.args[sr.arg_idx] = new_arg;
+      if (sr.mirror_arg_idx >= 0) {
+        cmd.args[static_cast<size_t>(sr.mirror_arg_idx)] = new_arg;
+      }
+    }
+  }
+  // Canonicalize unread fast-fill source offsets even when a[1] did not move,
+  // so no stale a[0] can point into an unrelated tensor or past compacted sim_total.
+  auto canonicalize_fast_fill = [](std::vector<Cmd> &cmds) {
+    for (Cmd &cmd : cmds) {
+      if (cmd.pid != PID_UN || cmd.args[2] == 0u) continue;
+      const uint32_t op = cmd.args[3] & 0xFFu;
+      if (op == U_AFFINE && bits_f(cmd.args[4]) == 0.0f &&
+          cmd.args[0] != cmd.args[1]) {
+        cmd.args[0] = cmd.args[1];
+      }
+    }
+  };
+  canonicalize_fast_fill(tp.iter_cmds);
+  canonicalize_fast_fill(tp.post);
+  tp.sim_total = static_cast<uint32_t>(new_total);
+}
+
+}  // namespace
+
 /// @brief Package the recorded graph, initial parameters, and per-iteration static data into a `DlTape`.
 DlTape DlGraph::build(
     const std::vector<std::map<std::string, std::vector<float>>> &static_blocks,
@@ -3703,6 +4459,7 @@ DlTape DlGraph::build(
     out_total += fsz;
   }
   tp.sim_total = std::max<uint32_t>(1u, cur_);
+  optimize_dl_tape_liveness(tp, *P_, final_out);
   tp.mf_total =
       std::max<uint32_t>(1u, checked_u32(2ull * (*P_), "build mf_total"));
   tp.out_total =

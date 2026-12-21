@@ -1416,16 +1416,42 @@ def _presize_swept_projection_cv(net_spec: ir.NetworkSpec, param_grid, override_
         net_spec.projections = projs_cv
 
 
+def _normalize_initial_states_sequence(initial_states, n_subnets: int):
+    if isinstance(initial_states, np.ndarray):
+        if n_subnets == 1 and initial_states.ndim == 4:
+            return [initial_states]
+        raise ValueError(
+            f"initial_states must be a length-{n_subnets} list of per-subnet arrays "
+            f"(got ndarray with shape {initial_states.shape}). For a single-subnet batched "
+            f"sweep, pass initial_states=[np.stack([ic0, ic1])] or a 4-D ndarray (B, V, N, M)."
+        )
+    seq = list(initial_states)
+    if len(seq) != n_subnets:
+        hint = " For single-subnet batched ICs, pass initial_states=[np.stack([ic0, ic1])]." if n_subnets == 1 else ""
+        raise ValueError(
+            f"initial_states has length {len(seq)}, expected {n_subnets} (one entry per subnetwork).{hint}"
+        )
+    return seq
+
+
 def _lower_sweep_initial_states(initial_states, net_spec: ir.NetworkSpec, compiled_net, eff_n_sweep: int) -> List[np.ndarray]:
+    seq = _normalize_initial_states_sequence(initial_states, len(net_spec.subnets))
     init_list: List[np.ndarray] = []
     for si, sn_spec in enumerate(net_spec.subnets):
         shape = (int(compiled_net.subnets[si].n_svar), int(sn_spec.n_nodes), int(sn_spec.n_modes))
-        has_state = si < len(initial_states) and initial_states[si] is not None
-        if not has_state:
+        if seq[si] is None:
             init_list.append(np.zeros(shape, dtype=np.float32))
             continue
-        arr = np.ascontiguousarray(initial_states[si], dtype=np.float32)
-        init_list.append(arr if (arr.ndim == 4 and arr.shape == (eff_n_sweep,) + shape) else arr.reshape(shape))
+        arr = np.ascontiguousarray(seq[si], dtype=np.float32)
+        if arr.ndim == 4:
+            if arr.shape != (eff_n_sweep,) + shape:
+                raise ValueError(
+                    f"initial_states[{si}] has 4-D shape {arr.shape}, expected "
+                    f"({eff_n_sweep}, {shape[0]}, {shape[1]}, {shape[2]}) for sweep size {eff_n_sweep}."
+                )
+            init_list.append(arr)
+        else:
+            init_list.append(arr.reshape(shape))
     return init_list
 
 
@@ -1464,6 +1490,63 @@ def _build_sweep_config(
     return cfg
 
 
+def _invoke_progress_callback(cb, done: int, total: int) -> bool:
+    try:
+        ret = cb(done, total)
+    except TypeError:
+        ret = cb(done)
+    return ret is not False
+
+
+def _run_sweep_with_tqdm(runner, n_tot: int, width: int):
+    try:
+        import tqdm.auto
+    except Exception:
+        return runner.run()
+    done_rows = 0
+    with tqdm.auto.tqdm(total=n_tot, desc=f"cpp-ir(width={int(width)})", unit="row") as pbar:
+        while not runner.is_done():
+            n_ran = int(runner.run_groups(1))
+            if n_ran <= 0:
+                break
+            nxt = min(n_tot, done_rows + n_ran * int(width))
+            pbar.update(nxt - done_rows)
+            done_rows = nxt
+    return runner.result()
+
+
+def _finalize_sweep_progress(res, done_rows: int, n_tot: int):
+    if done_rows < n_tot:
+        warnings.warn(
+            f"Sweep cancelled early after {done_rows}/{n_tot} rows; remaining rows are unpopulated.",
+            UserWarning,
+            stacklevel=3,
+        )
+        try:
+            res._py_n_completed = int(done_rows)
+        except Exception:
+            pass
+    return res
+
+
+def _execute_sweep_runner(runner, eff_n_sweep: int, width: int, progress):
+    if progress is None or progress is False:
+        return runner.run()
+    n_tot = int(eff_n_sweep)
+    w = max(1, int(width))
+    if callable(progress):
+        done_rows = 0
+        while not runner.is_done():
+            n_ran = int(runner.run_groups(1))
+            if n_ran <= 0:
+                break
+            done_rows = min(n_tot, done_rows + n_ran * w)
+            if not _invoke_progress_callback(progress, done_rows, n_tot):
+                break
+        return _finalize_sweep_progress(runner.result(), done_rows, n_tot)
+    return _run_sweep_with_tqdm(runner, n_tot, w)
+
+
 def run_ir_sweep(
     network_set,
     nstep: Optional[int] = None,
@@ -1491,6 +1574,7 @@ def run_ir_sweep(
     n_steps: Optional[int] = None,
     simulation_length: Optional[float] = None,
     device: Optional[str] = None,
+    progress=False,
 ) -> ir.SweepResult:
     """Lower a mosaic ``NetworkSet`` / ``mosaic.Simulator`` or classic ``Simulator`` and run a SIMD IR sweep."""
     from collections.abc import Mapping as _MappingABC
@@ -1531,7 +1615,8 @@ def run_ir_sweep(
         feature_monitor_idx, feature_monitor_indices, overrides,
         worker_scratch_budget_bytes, device, initial_states, net_spec, compiled_net,
     )
-    return ir.SweepRunner(compiled_net, mon_plan, cfg).run()
+    runner = ir.SweepRunner(compiled_net, mon_plan, cfg)
+    return _execute_sweep_runner(runner, eff_n_sweep, width, progress)
 
 
 def _clone_feature_params_with_fs(
@@ -1663,6 +1748,11 @@ def _resolve_auto_monitor_setup(
         return eff_subnet_monitors, eff_retain_traces, False
     mon_mode = str(monitor).lower()
     if mon_mode == "raw":
+        if monitor_period is not None and int(monitor_period) != 1:
+            raise ValueError(
+                f"monitor='raw' records every integration step and ignores monitor_period={int(monitor_period)}. "
+                "Use monitor='subsample' (point sampling) or monitor='tavg' (window average), or omit monitor_period."
+            )
         return eff_subnet_monitors, eff_retain_traces, True
     if mon_mode in ("features", "none"):
         return eff_subnet_monitors, False, True
@@ -1970,24 +2060,8 @@ def _select_feature_monitor_indices(
 
 
 def _report_sweep_progress(progress, ir_res, width: int) -> None:
-    if progress is None or progress is False:
-        return
-    n_done = int(getattr(ir_res, "n_completed", ir_res.n_sweep))
-    n_tot = int(ir_res.n_sweep)
-    if callable(progress):
-        try:
-            progress(n_done, n_tot)
-        except TypeError:
-            progress(n_done)
-        return
-    if progress is True:
-        try:
-            import tqdm.auto
-
-            with tqdm.auto.tqdm(total=n_tot, desc=f"cpp-ir(width={int(width)})", unit="row") as pbar:
-                pbar.update(n_done)
-        except Exception:
-            pass
+    """No-op: streaming progress is reported live inside ``run_ir_sweep``."""
+    return None
 
 
 def _extract_sweep_param_grid_arrays(param_grid, n_sweep_int: int):
@@ -2168,6 +2242,7 @@ class _SweepUnpackAccum:
     raw_out: Optional[Dict[str, np.ndarray]] = None
     raw_times_map: Dict[str, np.ndarray] = field(default_factory=dict)
     bold_out: Optional[Dict[str, np.ndarray]] = None
+    bold_times: Optional[np.ndarray] = None
     bw_global: Optional[Tuple[np.ndarray, np.ndarray]] = None
     bw_local: Dict[str, Tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
     times: Optional[np.ndarray] = None
@@ -2226,6 +2301,8 @@ def _route_retained_monitor_trace(
     is_local: bool, si: int, subnets_in
 ) -> None:
     if is_bold:
+        if acc.bold_times is None:
+            acc.bold_times = t_np
         acc.bold_out = acc.bold_out or {}
         acc.bold_out[subnets_in[si].name if (is_local or len(subnets_in) == 1) else "global"] = d_np
     elif is_local:
@@ -2304,7 +2381,7 @@ def _unpack_sweep_monitor_outputs(
             mon_outputs, subnets_in, dt0, nstep, prof_enum, master_grid_zoh,
             eff_retain_traces, initial_states, n_sweep_eff, mode_red_eff,
         )
-        return acc.tavg, acc.ctavg, acc.raw_out, acc.raw_times_map, acc.bold_out, acc.bw_global, acc.bw_local, acc.times, acc.global_trace
+        return acc.tavg, acc.ctavg, acc.raw_out, acc.raw_times_map, acc.bold_out, acc.bold_times, acc.bw_global, acc.bw_local, acc.times, acc.global_trace
 
     acc = _SweepUnpackAccum()
     init_cache: Dict[int, np.ndarray] = {}
@@ -2318,7 +2395,7 @@ def _unpack_sweep_monitor_outputs(
         )
     if master_grid_zoh and eff_retain_traces:
         _check_aligned_stream_times(stream_times_by_cat)
-    return acc.tavg, acc.ctavg, acc.raw_out, acc.raw_times_map, acc.bold_out, acc.bw_global, acc.bw_local, acc.times, acc.global_trace
+    return acc.tavg, acc.ctavg, acc.raw_out, acc.raw_times_map, acc.bold_out, acc.bold_times, acc.bw_global, acc.bw_local, acc.times, acc.global_trace
 
 
 def _scatter_merged_tavg(tavg: Dict[str, np.ndarray], subnets_in, idx_map: Dict[str, np.ndarray]) -> np.ndarray:
@@ -2478,7 +2555,9 @@ def _collect_initial_feat_map(
 
 
 def _fallback_single_online_features(ir_res, subnets_in, is_default_auto_raw: bool, feature_monitor_idx: int):
-    raw_feats = dict(ir_res.features) if ir_res.features else None
+    take_feats = getattr(ir_res, "take_features", None)
+    raw_src = take_feats() if callable(take_feats) else ir_res.features
+    raw_feats = dict(raw_src) if raw_src else None
     if not raw_feats:
         return None
     if is_default_auto_raw and feature_monitor_idx < len(subnets_in):
@@ -2611,6 +2690,13 @@ def _prepare_sweep_feature_config(
     return eff_fmis, mon_dt_samps, min_dt_samp, eff_fp
 
 
+def _resolve_ir_n_completed(ir_res, fallback: int) -> int:
+    raw_nc = getattr(ir_res, "_py_n_completed", None)
+    if raw_nc is None:
+        raw_nc = getattr(ir_res, "n_completed", None)
+    return int(raw_nc) if raw_nc is not None else int(fallback)
+
+
 def _format_sweep_backend_label(ir_res, width: int, eff_threads: int) -> Tuple[str, str]:
     dev_used = str(getattr(ir_res, "device_used", "cpu-openmp"))
     gpu_prefix = next((p for p in ("vulkan", "metal", "webgpu") if dev_used.startswith(p)), None)
@@ -2631,6 +2717,17 @@ def _resolve_sweep_stft_token_shape(
         if arr is not None and arr.ndim >= 2 and arr.shape[-1] > 0:
             return (int(arr.shape[-2]), int(arr.shape[-1]))
     return fallback
+
+
+def _invoke_facade_sweep(network_set, nstep, param_grid, run_sweep_kw: dict, progress):
+    if progress is not None and progress is not False:
+        run_sweep_kw["progress"] = progress
+    return _resolve_facade_run_ir_sweep()(network_set, nstep, param_grid, **run_sweep_kw)
+
+
+def _unpack_ir_monitor_outputs(ir_res) -> list:
+    take_mon = getattr(ir_res, "take_monitor_outputs", None)
+    return list(take_mon() if callable(take_mon) else ir_res.monitor_outputs)
 
 
 def run_ir_sweep_result(
@@ -2722,22 +2819,22 @@ def run_ir_sweep_result(
     )
 
     t0 = _time_mod.perf_counter()
-    ir_res = _resolve_facade_run_ir_sweep()(
-        network_set, nstep, param_grid, monitors=eff_monitors, subnet_monitors=eff_subnet_monitors,
+    run_sweep_kw = dict(
+        monitors=eff_monitors, subnet_monitors=eff_subnet_monitors,
         initial_states=initial_states, width=width, n_threads=eff_threads, retain_traces=eff_retain_traces,
         features=features, feature_params=eff_fp, feature_monitor_idx=feature_monitor_idx,
         feature_monitor_indices=eff_fmis, shared_noise=shared_noise, seed=seed,
         row_seeds=row_seeds, rng_mode=eff_rng_mode, worker_scratch_budget_bytes=worker_scratch_budget_bytes,
         profile=prof_enum, coupling_schedule=coupling_schedule, n_sweep=n_sweep, device=device,
     )
+    ir_res = _invoke_facade_sweep(network_set, nstep, param_grid, run_sweep_kw, progress)
     elapsed = _time_mod.perf_counter() - t0
-    _report_sweep_progress(progress, ir_res, width)
 
     param_keys, sweep_values = _extract_sweep_param_grid_arrays(param_grid, int(ir_res.n_sweep))
     mode_red_eff = ir.ModeReduction.Preserve if prof_enum == ir.ScientificProfile.ClassicCompat else ir.ModeReduction.Sum
-    mon_outputs = list(ir_res.monitor_outputs)
+    mon_outputs = _unpack_ir_monitor_outputs(ir_res)
 
-    tavg, ctavg, raw_out, raw_times_map, bold_out, bw_global, bw_local, times, global_trace = _unpack_sweep_monitor_outputs(
+    tavg, ctavg, raw_out, raw_times_map, bold_out, bold_times, bw_global, bw_local, times, global_trace = _unpack_sweep_monitor_outputs(
         is_default_auto_raw, tagged_mons, mon_outputs, subnets_in, dt0, nstep, prof_enum,
         master_grid_zoh, eff_retain_traces, initial_states, int(ir_res.n_sweep), mode_red_eff,
     )
@@ -2756,6 +2853,7 @@ def run_ir_sweep_result(
     stft_token_shape = _resolve_sweep_stft_token_shape(ir_res, online_features, eff_fp)
     backend_label, dev_used = _format_sweep_backend_label(ir_res, width, eff_threads)
 
+    n_completed_eff = _resolve_ir_n_completed(ir_res, int(ir_res.n_sweep))
     return UnifiedSweepResult(
         tavg=tavg,
         merged_tavg=merged,
@@ -2768,6 +2866,7 @@ def run_ir_sweep_result(
         raw_times=_resolve_unified_raw_times(raw_times_map),
         raw_times_by_subnet=(raw_times_map if raw_times_map else None),
         bold=bold_out,
+        bold_times=bold_times,
         param_keys=param_keys,
         online_features=online_features,
         bw_global=bw_global,
@@ -2778,5 +2877,6 @@ def run_ir_sweep_result(
         gpu_hybrid_feature_readback=bool(getattr(ir_res, "gpu_hybrid_feature_readback", False)),
         online_feature_windows=_extract_online_feature_windows(eff_fp),
         merge_unavailable_reason=merge_reason,
+        n_completed=n_completed_eff,
     )
 

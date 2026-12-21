@@ -24,7 +24,7 @@ def _weight_axis_slice(axis_len: int, idx: Optional[int]):
 
 
 def _resolve_init_z(
-    problem: Any, z0: Optional[Union[np.ndarray, Mapping[str, Any]]]
+    problem: Any, z0: Optional[Union[np.ndarray, Mapping[str, Any], FitResult]]
 ) -> np.ndarray:
     if z0 is None:
         return problem.initial_z()
@@ -34,6 +34,8 @@ def _resolve_init_z(
                 f"{type(problem).__name__} does not support mapping z0 (missing z_from_params)"
             )
         return np.ascontiguousarray(problem.z_from_params(z0), dtype=np.float64).copy()
+    if hasattr(z0, "z") and not isinstance(z0, np.ndarray):
+        return np.ascontiguousarray(z0.z, dtype=np.float64).ravel().copy()
     return np.ascontiguousarray(z0, dtype=np.float64).copy()
 
 
@@ -221,7 +223,7 @@ class AdamWOptimizer(ReprHTMLMixin):
     def run(
         self,
         problem: Any,
-        z0: Optional[Union[np.ndarray, Mapping[str, Any]]] = None,
+        z0: Optional[Union[np.ndarray, Mapping[str, Any], FitResult]] = None,
         *,
         n_steps: int = 100,
         callback: Optional[Callable[[int, float, np.ndarray], None]] = None,
@@ -459,7 +461,7 @@ class ScipyOptimizer(ReprHTMLMixin):
     def run(
         self,
         problem: Any,
-        z0: Optional[Union[np.ndarray, Mapping[str, Any]]] = None,
+        z0: Optional[Union[np.ndarray, Mapping[str, Any], FitResult]] = None,
         *,
         residual_fn: Optional[Callable[[np.ndarray], Any]] = None,
         n_steps: Optional[int] = None,
@@ -963,7 +965,7 @@ class AdaBeliefOptimizer(ReprHTMLMixin):
     def run(
         self,
         problem: Any,
-        z0: Optional[Union[np.ndarray, Mapping[str, Any]]] = None,
+        z0: Optional[Union[np.ndarray, Mapping[str, Any], FitResult]] = None,
         *,
         n_steps: int = 100,
         callback: Optional[Callable[[int, float, np.ndarray], None]] = None,
@@ -1048,7 +1050,7 @@ class RMSPropOptimizer(ReprHTMLMixin):
     def run(
         self,
         problem: Any,
-        z0: Optional[Union[np.ndarray, Mapping[str, Any]]] = None,
+        z0: Optional[Union[np.ndarray, Mapping[str, Any], FitResult]] = None,
         *,
         n_steps: int = 100,
         callback: Optional[Callable[[int, float, np.ndarray], None]] = None,

@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
-from typing import Dict, Sequence, Tuple
+import warnings
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy import signal
+from scipy import signal, stats
 
 
 def _ensure_phases(phases_or_amp: np.ndarray, is_phase: bool) -> np.ndarray:
@@ -49,77 +50,222 @@ def amplitude_turbulence(
     return float(np.std(r_local))
 
 
+def _lagged_node_corr(a_centered: np.ndarray, b_centered: np.ndarray) -> float:
+    na = np.linalg.norm(a_centered, axis=0)
+    nb = np.linalg.norm(b_centered, axis=0)
+    valid = (na > 1e-12) & (nb > 1e-12)
+    if not np.any(valid):
+        return 0.0
+    corr = np.sum(a_centered[:, valid] * b_centered[:, valid], axis=0) / (na[valid] * nb[valid])
+    return float(np.mean(np.clip(corr, -1.0, 1.0)))
+
+
+def _exp_kernel(dist_mat: np.ndarray, lam: float, zero_diagonal: bool) -> np.ndarray:
+    kernel = np.exp(-float(lam) * np.asarray(dist_mat, dtype=np.float64))
+    if zero_diagonal:
+        np.fill_diagonal(kernel, 0.0)
+    return kernel
+
+
 def information_cascade(
     phases_or_amp: np.ndarray,
     dist_mat: np.ndarray,
     lags: Sequence[int] = (1, 2, 3),
     *,
     lam: float = 0.18,
+    zero_diagonal: bool = False,
     is_phase: bool = True,
 ) -> np.ndarray:
-    """Compute lagged autocorrelation of local Kuramoto order across ``lags``.
+    """Compute same-scale lagged autocorrelation of ``R_lam`` across ``lags``.
 
-    Evaluates ``R_lambda(t, i)`` with exponential distance kernel ``exp(-lam * dist_mat)``
-    and returns mean Pearson correlation between ``R_lambda(t)`` and ``R_lambda(t + lag)``.
+    Evaluates the local Kuramoto order parameter ``R_lam(t, i)`` with exponential
+    distance kernel ``exp(-lam * dist_mat)`` and returns mean Pearson correlation
+    between ``R_lam(t)`` and ``R_lam(t + lag)`` at the **same** spatial scale
+    ``lam``. For Deco & Kringelbach (2020) cross-scale cascades across adjacent
+    ``lambdas``, use :func:`cross_scale_information_cascade`.
     """
     phi = _ensure_phases(phases_or_amp, is_phase=is_phase)
-    d = np.asarray(dist_mat, dtype=np.float64)
-    kernel = np.exp(-float(lam) * d)
+    kernel = _exp_kernel(dist_mat, lam, zero_diagonal)
     r_loc = local_kuramoto_order(phi, kernel)
     centered = r_loc - r_loc.mean(axis=0, keepdims=True)
     out = np.empty(len(lags), dtype=np.float64)
+    n_t = r_loc.shape[0]
     for idx, lag in enumerate(lags):
         k = int(lag)
-        if k <= 0 or k >= r_loc.shape[0] - 1:
-            out[idx] = 0.0
-            continue
-        a = centered[:-k]
-        b = centered[k:]
-        na = np.linalg.norm(a, axis=0)
-        nb = np.linalg.norm(b, axis=0)
-        valid = (na > 1e-12) & (nb > 1e-12)
-        if not np.any(valid):
-            out[idx] = 0.0
-        else:
-            corr = np.sum(a[:, valid] * b[:, valid], axis=0) / (na[valid] * nb[valid])
-            out[idx] = float(np.mean(np.clip(corr, -1.0, 1.0)))
+        out[idx] = 0.0 if (k <= 0 or k >= n_t - 1) else _lagged_node_corr(centered[:-k], centered[k:])
     return out
+
+
+def cross_scale_information_cascade(
+    phases_or_amp: np.ndarray,
+    dist_mat: np.ndarray,
+    lambdas: Sequence[float] = (0.27, 0.21, 0.15, 0.09, 0.06, 0.03),
+    lags: Sequence[int] = (1, 2, 3),
+    *,
+    zero_diagonal: bool = False,
+    is_phase: bool = True,
+) -> Dict[str, Any]:
+    """Compute Deco & Kringelbach (2020) cross-scale information cascade.
+
+    Correlates ``R_{lam_k}(t)`` with ``R_{lam_{k+1}}(t + lag)`` across adjacent
+    spatial scales in ``lambdas`` and all time lags in ``lags``.
+    """
+    phi = _ensure_phases(phases_or_amp, is_phase=is_phase)
+    lam_tuple = tuple(float(x) for x in lambdas)
+    lag_tuple = tuple(int(x) for x in lags)
+    r_locals = [
+        local_kuramoto_order(phi, _exp_kernel(dist_mat, lam, zero_diagonal))
+        for lam in lam_tuple
+    ]
+    centered = [r - r.mean(axis=0, keepdims=True) for r in r_locals]
+    n_pairs = max(0, len(lam_tuple) - 1)
+    n_lags = len(lag_tuple)
+    cascade_mat = np.zeros((n_pairs, n_lags), dtype=np.float64)
+    n_t = phi.shape[0]
+    for p_idx in range(n_pairs):
+        src = centered[p_idx]
+        dst = centered[p_idx + 1]
+        for l_idx, k in enumerate(lag_tuple):
+            if 0 < k < n_t - 1:
+                cascade_mat[p_idx, l_idx] = _lagged_node_corr(src[:-k], dst[k:])
+    return {
+        "r_local": r_locals,
+        "cascade_matrix": cascade_mat,
+        "cascade_mean": float(np.mean(cascade_mat)) if cascade_mat.size else 0.0,
+    }
+
+
+def circular_linear_corr(
+    angles_rad: np.ndarray,
+    linear_vals: np.ndarray,
+) -> Tuple[float, float]:
+    """Mardia (1976) circular-linear correlation ``r_cl`` in ``[0, 1]`` and p-value.
+
+    Computes ``r_cl = sqrt((r_xc^2 + r_xs^2 - 2 r_xc r_xs r_cs) / (1 - r_cs^2))``
+    with asymptotic chi-squared p-value ``chi2.sf(n * r_cl^2, df=2)``.
+    Guards ``n < 4``, constant linear values, and degenerate phase concentration.
+    """
+    ang = np.asarray(angles_rad, dtype=np.float64).ravel()
+    lin = np.asarray(linear_vals, dtype=np.float64).ravel()
+    if ang.size != lin.size:
+        raise ValueError(f"angles_rad length {ang.size} != linear_vals length {lin.size}.")
+    finite = np.isfinite(ang) & np.isfinite(lin)
+    ang = ang[finite]
+    lin = lin[finite]
+    n = ang.size
+    if n < 4 or float(np.std(lin)) < 1e-12:
+        return 0.0, 1.0
+    cos_a = np.cos(ang)
+    sin_a = np.sin(ang)
+    cos_ok = float(np.std(cos_a)) >= 1e-12
+    sin_ok = float(np.std(sin_a)) >= 1e-12
+    if not cos_ok and not sin_ok:
+        return 0.0, 1.0
+    if not cos_ok or not sin_ok:
+        active = cos_a if cos_ok else sin_a
+        r1 = abs(float(np.corrcoef(lin, active)[0, 1]))
+        return r1, float(stats.chi2.sf(float(n) * r1 * r1, df=1))
+    r_xc = float(np.corrcoef(lin, cos_a)[0, 1])
+    r_xs = float(np.corrcoef(lin, sin_a)[0, 1])
+    r_cs = float(np.corrcoef(cos_a, sin_a)[0, 1])
+    denom = 1.0 - r_cs * r_cs
+    if denom < 1e-12:
+        return 0.0, 1.0
+    r2 = float(np.clip((r_xc * r_xc + r_xs * r_xs - 2.0 * r_xc * r_xs * r_cs) / denom, 0.0, 1.0))
+    return float(np.sqrt(r2)), float(stats.chi2.sf(float(n) * r2, df=2))
 
 
 def _wrap_angle(x: np.ndarray) -> np.ndarray:
     return (x + np.pi) % (2.0 * np.pi) - np.pi
 
 
-def _estimate_spatial_grad(phi: np.ndarray, coords: np.ndarray, k_neighbors: int = 8) -> np.ndarray:
-    """Estimate wrapped spatial phase gradient ``(T, N, D)`` via local kNN least squares."""
+def _resolve_k_eff(dim: int, n_nodes: int, k_neighbors: Optional[int]) -> int:
+    if n_nodes < 2:
+        return 0
+    if k_neighbors is not None:
+        return max(1, min(int(k_neighbors), n_nodes - 1))
+    if dim == 1:
+        return min(2, n_nodes - 1)
+    return max(dim + 1, min(8, n_nodes - 1))
+
+
+def _weighted_pinv_and_weights(
+    dx: np.ndarray,
+    d_nbr: np.ndarray,
+    distance_weighted: bool,
+) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    if not distance_weighted:
+        return np.linalg.pinv(dx), None
+    w = 1.0 / np.maximum(d_nbr, 1e-12)
+    return np.linalg.pinv(dx * w[:, None]), w
+
+
+def _estimate_spatial_grad(
+    phi: np.ndarray,
+    coords: np.ndarray,
+    k_neighbors: Optional[int] = None,
+    distance_weighted: bool = True,
+) -> np.ndarray:
+    """Estimate wrapped spatial phase gradient ``(T, N, D)`` via local kNN (W)LS."""
     n_t, n_nodes = phi.shape
     dim = coords.shape[1]
-    k_eff = max(dim + 1, min(int(k_neighbors), n_nodes - 1))
-    diff_c = coords[:, None, :] - coords[None, :, :]
-    dists = np.linalg.norm(diff_c, axis=-1)
+    k_eff = _resolve_k_eff(dim, n_nodes, k_neighbors)
     grad = np.zeros((n_t, n_nodes, dim), dtype=np.float64)
+    if k_eff == 0:
+        return grad
+    dists = np.linalg.norm(coords[:, None, :] - coords[None, :, :], axis=-1)
+    abs_dphi_samples = [] if dim == 1 else None
     for i in range(n_nodes):
         nbrs = np.argsort(dists[i])[1 : k_eff + 1]
-        dx = coords[nbrs] - coords[i]
-        pinv_dx = np.linalg.pinv(dx)
+        pinv_dx, w = _weighted_pinv_and_weights(
+            coords[nbrs] - coords[i], dists[i, nbrs], distance_weighted
+        )
         dphi = _wrap_angle(phi[:, nbrs] - phi[:, i : i + 1])
-        grad[:, i, :] = dphi @ pinv_dx.T
+        if abs_dphi_samples is not None:
+            abs_dphi_samples.append(np.abs(dphi))
+        rhs = dphi if w is None else (dphi * w[None, :])
+        grad[:, i, :] = rhs @ pinv_dx.T
+    if abs_dphi_samples:
+        med_edge = float(np.median(np.concatenate(abs_dphi_samples, axis=1)))
+        if med_edge > 0.5 * np.pi:
+            warnings.warn(
+                f"detect_phase_waves: 1D chain median |dphi|={med_edge:.3f} rad exceeds pi/2 "
+                "across chosen neighbors; phase wrapping/aliasing may corrupt velocity.",
+                UserWarning,
+                stacklevel=3,
+            )
     return grad
 
 
-def _detect_waves_adj(phi: np.ndarray, adj: np.ndarray, dt_s: float) -> Dict[str, np.ndarray | float]:
+def _detect_waves_adj(
+    phi: np.ndarray,
+    adj: np.ndarray,
+    dt_s: float,
+    *,
+    edge_threshold: Optional[float] = None,
+    weight_edges: bool = False,
+) -> Dict[str, np.ndarray | float]:
     dphi_dt = _wrap_angle(np.diff(phi, axis=0)) / float(dt_s)
     mean_omega = np.mean(dphi_dt, axis=0)
     w = np.asarray(adj, dtype=np.float64)
-    mask = w > 0.0
+    thr = 0.0 if edge_threshold is None else float(edge_threshold)
+    mask = w > thr
     if not np.any(mask):
         return {"mean_omega": mean_omega, "wave_coherence": 0.0, "wave_speed": 0.0, "edge_flow": np.zeros_like(w)}
     rows, cols = np.nonzero(mask)
     edge_dphi = _wrap_angle(phi[:, cols] - phi[:, rows])
     flow_mat = np.zeros_like(w)
-    flow_mat[rows, cols] = np.mean(np.sin(edge_dphi), axis=0)
-    coh = float(np.abs(np.mean(np.exp(1j * edge_dphi))))
-    mean_grad = float(np.mean(np.abs(edge_dphi)))
+    if weight_edges:
+        ew = w[rows, cols]
+        ew_abs = np.abs(ew)
+        ew_sum = max(float(np.sum(ew_abs)), 1e-12)
+        flow_mat[rows, cols] = ew * np.mean(np.sin(edge_dphi), axis=0)
+        coh = float(np.abs(np.sum(np.mean(np.exp(1j * edge_dphi), axis=0) * ew_abs) / ew_sum))
+        mean_grad = float(np.sum(np.mean(np.abs(edge_dphi), axis=0) * ew_abs) / ew_sum)
+    else:
+        flow_mat[rows, cols] = np.mean(np.sin(edge_dphi), axis=0)
+        coh = float(np.abs(np.mean(np.exp(1j * edge_dphi))))
+        mean_grad = float(np.mean(np.abs(edge_dphi)))
     speed = float(np.mean(np.abs(dphi_dt)) / max(mean_grad, 1e-12))
     return {
         "mean_omega": mean_omega,
@@ -135,13 +281,18 @@ def detect_phase_waves(
     dt_s: float = 1.0,
     *,
     is_adjacency: Optional[bool] = None,
+    k_neighbors: Optional[int] = None,
+    distance_weighted: bool = True,
+    edge_threshold: Optional[float] = None,
+    weight_edges: bool = False,
 ) -> Dict[str, np.ndarray | float]:
     """Estimate traveling-wave velocity, direction coherence, and source/sink divergence.
 
-    Accepts either node coordinates ``(N, D)`` (with ``D in (2, 3)``) for kNN
+    Accepts either node coordinates ``(N, D)`` (with ``D in (1, 2, 3)``) for kNN
     spatial phase-gradient optical flow, or a square adjacency matrix ``(N, N)``
     for graph edge-flow summary. Pass ``is_adjacency=True/False`` to disambiguate
-    when ``N in (2, 3)``.
+    when ``N in (2, 3)``. For ``D == 1``, the returned dict also includes
+    ``signed_speed`` (median of ``velocity[..., 0]``).
     """
     phi = np.asarray(phases, dtype=np.float64)
     if phi.ndim != 2 or phi.shape[0] < 2:
@@ -155,12 +306,21 @@ def detect_phase_waves(
     if use_adj:
         if ca.ndim != 2 or ca.shape[0] != ca.shape[1] or ca.shape[0] != phi.shape[1]:
             raise ValueError(f"Adjacency matrix shape {ca.shape} incompatible with N={phi.shape[1]}.")
-        return _detect_waves_adj(phi, ca, dt_s)
+        return _detect_waves_adj(
+            phi, ca, dt_s, edge_threshold=edge_threshold, weight_edges=weight_edges
+        )
     if ca.ndim != 2 or ca.shape[0] != phi.shape[1]:
         raise ValueError(f"coords_or_adj shape {ca.shape} incompatible with N={phi.shape[1]}.")
+    if ca.shape[1] not in (1, 2, 3):
+        raise ValueError(
+            f"Coordinate dimension D={ca.shape[1]} not supported; expected D in (1, 2, 3). "
+            "Pass is_adjacency=True if passing an adjacency matrix."
+        )
 
     dphi_dt = _wrap_angle(np.diff(phi, axis=0)) / float(dt_s)
-    grad = _estimate_spatial_grad(phi[:-1], ca)
+    grad = _estimate_spatial_grad(
+        phi[:-1], ca, k_neighbors=k_neighbors, distance_weighted=distance_weighted
+    )
     g_norm2 = np.sum(grad * grad, axis=-1, keepdims=True)
     safe = g_norm2 > 1e-12
     # Optical flow phase velocity: v = -(dphi/dt) * grad(phi) / |grad(phi)|^2
@@ -173,18 +333,23 @@ def detect_phase_waves(
     r_norm = np.linalg.norm(rel, axis=-1, keepdims=True)
     rel_u = rel / np.where(r_norm > 1e-12, r_norm, 1.0)
     source_sink = float(np.mean(np.sum(unit_v * rel_u[None, :, :], axis=-1)))
-    return {
+    result: Dict[str, np.ndarray | float] = {
         "velocity": vel,
         "wave_speed": float(np.median(speed)),
         "direction_coherence": direction_coherence,
         "mean_omega": np.mean(dphi_dt, axis=0),
         "source_sink_score": source_sink,
     }
+    if ca.shape[1] == 1:
+        result["signed_speed"] = float(np.median(vel[..., 0]))
+    return result
 
 
 __all__ = [
     "local_kuramoto_order",
     "amplitude_turbulence",
     "information_cascade",
+    "cross_scale_information_cascade",
+    "circular_linear_corr",
     "detect_phase_waves",
 ]

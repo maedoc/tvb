@@ -688,6 +688,8 @@ class SupHopf(Model):
     ):
         y = state_variables
         ydot = numpy.empty_like(state_variables)
+        a = self._promote_spatial_param(self.a, y)
+        omega = self._promote_spatial_param(self.omega, y)
 
         # long-range coupling
         c_0 = coupling[0]
@@ -697,12 +699,10 @@ class SupHopf(Model):
         lc_0 = local_coupling * y[0]
 
         # supHopf's equations in Cartesian coordinates:
-        ydot[0] = (
-            (self.a - y[0] ** 2 - y[1] ** 2) * y[0] - self.omega * y[1] + c_0 + lc_0
-        )
-        ydot[1] = (self.a - y[0] ** 2 - y[1] ** 2) * y[1] + self.omega * y[0] + c_1
+        ydot[0] = (a - y[0] ** 2 - y[1] ** 2) * y[0] - omega * y[1] + c_0 + lc_0
+        ydot[1] = (a - y[0] ** 2 - y[1] ** 2) * y[1] + omega * y[0] + c_1
 
-        return ydot
+        return self._check_dfun_shape(state_variables, ydot)
 
     def dfun(self, x, c, local_coupling=0.0):
         r"""
@@ -717,6 +717,8 @@ class SupHopf(Model):
 
         where a is the local bifurcation parameter and omega the angular frequency.
         """
+        if x.ndim == 3 and x.shape[2] > 1:
+            return self._numpy_dfun(x, c, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_suphopf)
         if nb_dfun is None:
             return self._numpy_dfun(x, c, local_coupling)
@@ -725,7 +727,7 @@ class SupHopf(Model):
         lc_0 = numpy.asarray(local_coupling * x[0, :, 0]).reshape(-1)
         deriv = nb_dfun(x_, c_, _numba_param_1d(self.a), _numba_param_1d(self.omega), lc_0)
 
-        return deriv.T[..., numpy.newaxis]
+        return self._check_dfun_shape(x, deriv.T[..., numpy.newaxis])
 
 
 @functools.lru_cache(maxsize=1)

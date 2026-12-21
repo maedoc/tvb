@@ -483,8 +483,10 @@ def test_sparse_signed_normalize_weights_matches_dense():
 
 
 def test_cpp_sampler_rejects_unsupported_multiplicative_weight_mode():
+    from tvb.simulator.backend.cpp import _cpp
     from tvb.simulator.fit.samplers import _resolve_cpp_slot_kind
     from types import SimpleNamespace
-    sl = SimpleNamespace(kind="proj_weights", spec=SimpleNamespace(weight_mode="multiplicative"))
-    with pytest.raises(NotImplementedError, match="multiplicative"):
-        _resolve_cpp_slot_kind(sl)
+    sl_lin = SimpleNamespace(kind="proj_weights", spec=SimpleNamespace(weight_mode="multiplicative"))
+    sl_log = SimpleNamespace(kind="proj_weights", spec=SimpleNamespace(weight_mode="log_scale"))
+    assert _resolve_cpp_slot_kind(sl_lin) == _cpp.fit.CppFitSlotKind.ProjWeightsLinearScale
+    assert _resolve_cpp_slot_kind(sl_log) == _cpp.fit.CppFitSlotKind.ProjWeightsMultiplicative

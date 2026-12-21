@@ -1324,10 +1324,14 @@ void resolve_delays_and_horizons(
       svar_to_hist_slot[s][sn.hist_cvars[slot]] = static_cast<int>(slot);
     }
     sn.horizon = std::max(1, std::max(sn.max_idelay + 1, sn.min_horizon));
-    sn.H_cap = detail::next_pow2_u32(static_cast<uint64_t>(sn.horizon) + 2u);
-    if (sn.min_horizon > 0 &&
-        sn.H_cap < static_cast<uint32_t>(sn.min_horizon)) {
-      sn.H_cap = detail::next_pow2_u32(static_cast<uint64_t>(sn.min_horizon));
+    if (sn.max_idelay == 0 && sn.min_horizon == 0 && !src_uses_roi_hist[s]) {
+      sn.H_cap = 2u;
+    } else {
+      sn.H_cap = detail::next_pow2_u32(static_cast<uint64_t>(sn.horizon) + 2u);
+      if (sn.min_horizon > 0 &&
+          sn.H_cap < static_cast<uint32_t>(sn.min_horizon)) {
+        sn.H_cap = detail::next_pow2_u32(static_cast<uint64_t>(sn.min_horizon));
+      }
     }
     const size_t hist_node_modes =
         static_cast<size_t>(sn.hist_n_nodes) * static_cast<size_t>(sn.n_modes);

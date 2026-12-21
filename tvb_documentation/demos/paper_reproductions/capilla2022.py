@@ -17,9 +17,7 @@ GitHub data/code MIT licensed: https://github.com/necog-UAM/OMEGA-NaturalFrequen
 
 from __future__ import annotations
 
-import gzip
 import pathlib
-import struct
 import warnings
 from typing import Dict, List, Tuple
 
@@ -28,6 +26,7 @@ import numpy as np
 from scipy.io import loadmat
 from scipy.stats import pearsonr, spearmanr
 from tvb.analyzers import spectral
+from tvb.io import read_nifti1
 
 from . import data_utils
 
@@ -42,36 +41,10 @@ CAPILLA_FILES = {
     "voxels_inside_10mm.nii": f"{CAPILLA_BASE}/voxels_inside_10mm.nii",
     "aal_voxel_label_10mm.mat": f"{CAPILLA_BASE}/aal_voxel_label_10mm.mat",
 }
-_NIFTI_DTYPES = {
-    2: np.uint8,
-    4: np.int16,
-    8: np.int32,
-    16: np.float32,
-    64: np.float64,
-}
-
-
 def read_nifti1_volume(path: pathlib.Path) -> Tuple[np.ndarray, np.ndarray]:
-    """Read an uncompressed or gzipped NIfTI-1 file using pure Python ``struct`` (no nibabel)."""
-    raw = path.read_bytes()
-    if raw[:2] == b"\x1f\x8b":
-        raw = gzip.decompress(raw)
-    dims = struct.unpack_from("<8h", raw, 40)
-    datatype = struct.unpack_from("<h", raw, 70)[0]
-    vox_offset = int(struct.unpack_from("<f", raw, 108)[0])
-    scl_slope, scl_inter = struct.unpack_from("<ff", raw, 112)
-    dtype = _NIFTI_DTYPES.get(datatype, np.float32)
-    shape = tuple(int(d) for d in dims[1 : 1 + max(1, dims[0])])
-    arr = np.frombuffer(raw, dtype=dtype, offset=vox_offset).astype(np.float64)
-    n_vox = int(np.prod(shape))
-    vol = np.squeeze(arr[:n_vox].reshape(shape, order="F"))
-    if scl_slope != 0.0 and np.isfinite(scl_slope):
-        vol = vol * scl_slope + scl_inter
-    sx = struct.unpack_from("<4f", raw, 280)
-    sy = struct.unpack_from("<4f", raw, 296)
-    sz = struct.unpack_from("<4f", raw, 312)
-    affine = np.array([sx, sy, sz, (0.0, 0.0, 0.0, 1.0)], dtype=np.float64)
-    return vol, affine
+    """Read an uncompressed or gzipped NIfTI-1 file via ``tvb.io.read_nifti1``."""
+    vol, affine, _ = read_nifti1(path)
+    return np.asarray(vol, dtype=np.float64), affine
 
 
 def _positive_median(vals: np.ndarray, default: float = np.nan) -> float:

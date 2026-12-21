@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "../core/tvb_rng.hpp"
@@ -33,6 +34,58 @@ namespace tvb::ir {
 /// @{
 
 /// @cond
+struct PointSnap {
+  uint64_t m_step = 0u;
+};
+
+struct WindowAvgSnap {
+  uint64_t m_step = 0u;
+  int accum_count = 0;
+  std::vector<double> accum;
+  std::vector<float> classic_stock;
+};
+
+struct HrfBoldSnap {
+  uint64_t m_step = 0u;
+  int interim_cnt = 0;
+  bool has_hist = false;
+  std::vector<double> interim_stock;
+  std::vector<double> hrf_stock;
+};
+
+struct BwSnap {
+  uint64_t m_step = 0u;
+  uint64_t closed_10ms = 0u;
+  int drive_count = 0;
+  int bold_endpoints = 0;
+  bool poisoned = false;
+  bool poison_on_error = false;
+  std::vector<BwNodeState> nodes;
+};
+
+struct ProjSnap {
+  uint64_t m_step = 0u;
+  int accum_count = 0;
+  bool has_obsnoise = false;
+  std::vector<double> accum;
+  tvb::NumPyMT19937State mt_state{};
+  uint64_t philox_key = 0u;
+  uint64_t philox_step = 0u;
+  std::vector<double> ou_eta;
+};
+
+using MonitorSnapshotSlot =
+    std::variant<PointSnap, WindowAvgSnap, HrfBoldSnap, BwSnap, ProjSnap>;
+
+/// @brief Zero-allocation in-place typed snapshot of @p eng into @p dst.
+void snapshot_monitor_typed(const MonitorEngine &eng,
+                            MonitorSnapshotSlot &dst,
+                            bool include_bold_history = true);
+
+/// @brief Zero-allocation in-place typed restore of @p eng from @p src.
+void restore_monitor_typed(MonitorEngine &eng,
+                           const MonitorSnapshotSlot &src);
+
 struct AdjointCheckpointSlot {
   bool valid = false;
   int seg_idx = -1;
@@ -45,7 +98,7 @@ struct AdjointCheckpointSlot {
   std::vector<uint8_t> has_noise;
   std::vector<tvb::NumPyMT19937State> mt_states;
   std::vector<std::vector<double>> ou_etas;
-  std::vector<std::vector<uint8_t>> monitor_blobs;
+  std::vector<MonitorSnapshotSlot> monitor_snaps;
   std::vector<int> emit_cursors;
 };
 

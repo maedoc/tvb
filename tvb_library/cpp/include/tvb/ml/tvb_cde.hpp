@@ -21,6 +21,7 @@
 #include <variant>
 #include <vector>
 
+#include "../core/parallel_for.hpp"
 #include "../core/tvb_rng.hpp"
 #include "../core/tvb_linalg.hpp"
 
@@ -3400,8 +3401,9 @@ class NsfEstimator {
   /// @param n_samples Number of posterior samples per context.
   /// @param seed Deterministic Philox4x32 RNG seed.
   /// @param out_samples Output buffer `[n_cond * n_samples, param_dim]`.
+  /// @param n_threads Maximum worker threads for row-parallel RQS inversion (`<= 0` auto).
   void sample(const T *x_cond, int64_t n_cond, int64_t n_samples, uint64_t seed,
-              T *out_samples) const {
+              T *out_samples, int n_threads = 0) const {
     ensure_ready();
     if (n_cond <= 0 || n_samples <= 0) return;
 
@@ -3443,20 +3445,42 @@ class NsfEstimator {
         total_d, static_cast<size_t>(p_out), "NsfEstimator::sample: made_out"));
     typename made_detail::MadeBlock<T>::Cache blk_cache;
     const auto rcfg = make_rqs_cfg();
-    std::vector<T> pw, ph, W, H, xk, yk, dk, sig_s;
+    const int eff_threads =
+        (total >= 64) ? tvb::core::resolve_threads(n_threads) : 1;
+    const int n_workers =
+        static_cast<int>(std::min<int64_t>(std::max(1, eff_threads), total));
 
+    std::vector<T> pw, ph, W, H, xk, yk, dk, sig_s;
     for (int b = n_blocks_ - 1; b >= 0; --b) {
       const auto &blk = blocks_[static_cast<size_t>(b)];
       std::fill(u.begin(), u.end(), T(0));
       for (int d = 0; d < D; ++d) {
         blk.forward(total, u.data(), c_eff > 0 ? ctx_rep.data() : nullptr,
                     made_out.data(), blk_cache, /*reuse_masked_weights=*/d > 0);
-        for (int64_t row = 0; row < total; ++row) {
-          const T *raw =
-              made_out.data() + (static_cast<size_t>(row) * D + d) * p_out;
-          const T y = x[static_cast<size_t>(row) * D + d];
-          u[static_cast<size_t>(row) * D + d] = rqs_detail::rqs_inverse_scalar(
-              y, raw, rcfg, pw, ph, W, H, xk, yk, dk, sig_s);
+        if (n_workers <= 1) {
+          for (int64_t row = 0; row < total; ++row) {
+            const T *raw =
+                made_out.data() + (static_cast<size_t>(row) * D + d) * p_out;
+            const T y = x[static_cast<size_t>(row) * D + d];
+            u[static_cast<size_t>(row) * D + d] = rqs_detail::rqs_inverse_scalar(
+                y, raw, rcfg, pw, ph, W, H, xk, yk, dk, sig_s);
+          }
+        } else {
+          const int64_t chunk = (total + n_workers - 1) / n_workers;
+          tvb::core::parallel_for_index(n_workers, n_workers, [&](int64_t wid) {
+            const int64_t r0 = wid * chunk;
+            const int64_t r1 = std::min<int64_t>(total, r0 + chunk);
+            if (r0 >= r1) return;
+            std::vector<T> lpw, lph, lW, lH, lxk, lyk, ldk, lsig_s;
+            for (int64_t row = r0; row < r1; ++row) {
+              const T *raw =
+                  made_out.data() + (static_cast<size_t>(row) * D + d) * p_out;
+              const T y = x[static_cast<size_t>(row) * D + d];
+              u[static_cast<size_t>(row) * D + d] =
+                  rqs_detail::rqs_inverse_scalar(y, raw, rcfg, lpw, lph, lW, lH,
+                                                 lxk, lyk, ldk, lsig_s);
+            }
+          });
         }
       }
       for (int64_t row = 0; row < total; ++row) {
@@ -5317,16 +5341,23 @@ class CdeModel {
   /// @param out_samples Output buffer `[n_cond * n_samples, param_dim]`.
   /// @param override_bias Optional attention bias (AttnMAF only).
   /// @param override_bias_heads Number of heads in @p override_bias (AttnMAF only).
+  /// @param n_threads Maximum worker threads for inner estimator sampling (`<= 0` auto).
   /// @throws std::invalid_argument If `override_bias` is supplied for non-AttnMAF estimators.
   void sample(const T *x_cond, int64_t n_cond, int64_t n_samples, uint64_t seed,
               T *out_samples, const T *override_bias = nullptr,
-              int override_bias_heads = 0) const {
+              int override_bias_heads = 0, int n_threads = 0) const {
     std::visit(
         [&](const auto &m) {
           using M = std::decay_t<decltype(m)>;
           if constexpr (std::is_same_v<M, AttnMafEstimator<T>>) {
             m.sample(x_cond, n_cond, n_samples, seed, out_samples,
                      override_bias, override_bias_heads);
+          } else if constexpr (std::is_same_v<M, NsfEstimator<T>>) {
+            if (override_bias != nullptr || override_bias_heads != 0) {
+              throw std::invalid_argument(
+                  "CdeModel::sample: attn_bias is only supported for AttnMAF");
+            }
+            m.sample(x_cond, n_cond, n_samples, seed, out_samples, n_threads);
           } else {
             if (override_bias != nullptr || override_bias_heads != 0) {
               throw std::invalid_argument(

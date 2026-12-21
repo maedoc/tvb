@@ -1008,7 +1008,8 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
                 nb::object target_shape, int monitor_idx, nb::object loss,
                 double weight, nb::object weights, nb::object weights_shape,
                 double delta, double w_env, double w_phase, double eps,
-                std::optional<int64_t> voi, std::optional<int64_t> mode) {
+                std::optional<int64_t> voi, std::optional<int64_t> mode,
+                nb::object baseline_window) {
               TrajectoryTargetSpec tmp;
               if (!target_data.is_none()) {
                 assign_shaped_f64(tmp.target_data, tmp.target_shape,
@@ -1036,6 +1037,16 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
               tmp.eps = eps;
               tmp.voi = voi;
               tmp.mode = mode;
+              if (!baseline_window.is_none()) {
+                const nb::sequence seq = nb::cast<nb::sequence>(baseline_window);
+                if (nb::len(seq) != 2) {
+                  throw std::invalid_argument(
+                      "TrajectoryTargetSpec.baseline_window must have length 2");
+                }
+                const int64_t b0 = nb::cast<int64_t>(seq[0]);
+                const int64_t b1 = nb::cast<int64_t>(seq[1]);
+                tmp.baseline_window = std::pair<int64_t, int64_t>{b0, b1};
+              }
               new (self) TrajectoryTargetSpec(std::move(tmp));
             },
             nb::arg("target_data") = nb::none(),
@@ -1045,7 +1056,8 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
             nb::arg("weights_shape") = nb::none(), nb::arg("delta") = 1.0,
             nb::arg("w_env") = 1.0, nb::arg("w_phase") = 1.0,
             nb::arg("eps") = 1e-6, nb::arg("voi") = nb::none(),
-            nb::arg("mode") = nb::none())
+            nb::arg("mode") = nb::none(),
+            nb::arg("baseline_window") = nb::none())
         .def_prop_rw(
             "target_data",
             [vec_to_f64_shaped_checked](const TrajectoryTargetSpec &s) {
@@ -1098,6 +1110,26 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
         .def_rw("eps", &TrajectoryTargetSpec::eps);
     def_opt_rw(cls_traj_spec, "voi", &TrajectoryTargetSpec::voi);
     def_opt_rw(cls_traj_spec, "mode", &TrajectoryTargetSpec::mode);
+    cls_traj_spec.def_prop_rw(
+        "baseline_window",
+        [](const TrajectoryTargetSpec &s) -> nb::object {
+          if (!s.baseline_window.has_value()) return nb::none();
+          return nb::make_tuple(s.baseline_window->first,
+                                s.baseline_window->second);
+        },
+        [](TrajectoryTargetSpec &s, nb::handle v) {
+          if (v.is_none()) {
+            s.baseline_window.reset();
+            return;
+          }
+          const nb::sequence seq = nb::cast<nb::sequence>(v);
+          if (nb::len(seq) != 2) {
+            throw std::invalid_argument(
+                "TrajectoryTargetSpec.baseline_window must have length 2");
+          }
+          s.baseline_window = std::pair<int64_t, int64_t>{
+              nb::cast<int64_t>(seq[0]), nb::cast<int64_t>(seq[1])};
+        });
 
     auto cls_feat_spec =
         nb::class_<FeatureTargetSpec>(fit, "FeatureTargetSpec");

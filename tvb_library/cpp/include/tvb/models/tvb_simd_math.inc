@@ -295,4 +295,128 @@ TVB_SM_INLINE float erf_fast_f32(float x) noexcept {
   return is_nan ? x : out;
 }
 
+/// @brief Fast branchless float32 `tan(x)` using shared Cody-Waite `sincos` core.
+TVB_SM_INLINE float fast_tan_f32(float x) noexcept {
+  if (!(std::fabs(x) <= 1.0e5f)) {
+    return std::tan(x);
+  }
+  float s = 0.0f;
+  float c = 0.0f;
+  tvb_sm_sincos_core(x, s, c);
+  return s / c;
+}
+
+/// @brief Fast branchless float32 `expm1(x)` (degree-6 Taylor near 0, else `fast_exp_f32(x) - 1`).
+TVB_SM_INLINE float fast_expm1_f32(float x) noexcept {
+  const bool is_nan = !(x == x);
+  const bool is_small = (std::fabs(x) <= 0.25f);
+  const float xs = is_small ? x : 0.0f;
+  const float r_small =
+      xs * (1.0f + xs * (0.5f + xs * (0.166666672f +
+            xs * (0.0416666679f + xs * (0.00833333377f + xs * 0.00138888892f)))));
+  const float r_big = fast_exp_f32(x) - 1.0f;
+  return is_nan ? x : (is_small ? r_small : r_big);
+}
+
+/// @brief Fast branchless float32 `log1p(x)` (atanh-series near 0, else `fast_log_f32(1 + x)`).
+TVB_SM_INLINE float fast_log1p_f32(float x) noexcept {
+  const bool is_nan = !(x == x) || (x < -1.0f);
+  const bool is_neg_one = (x == -1.0f);
+  const bool is_small = (std::fabs(x) <= 0.25f);
+  const float xs = is_small ? x : 0.0f;
+  const float z = xs / (2.0f + xs);
+  const float z2 = z * z;
+  const float r_small =
+      2.0f * z * (1.0f + z2 * (0.333333343f + z2 * (0.200000003f + z2 * 0.142857149f)));
+  const float r_big = fast_log_f32(1.0f + (is_nan || is_neg_one ? 0.0f : x));
+  float out = is_small ? r_small : r_big;
+  out = is_neg_one ? tvb_sm_bits_to_f32(0xFF800000u) : out;
+  return is_nan ? tvb_sm_bits_to_f32(0x7FC00000u) : out;
+}
+
+/// @brief Fast branchless float32 `sinh(x)` (Taylor near 0, else `(exp(x) - exp(-x)) * 0.5`).
+TVB_SM_INLINE float fast_sinh_f32(float x) noexcept {
+  const bool is_nan = !(x == x);
+  const float ax = std::fabs(x);
+  const bool is_small = (ax < 0.5f);
+  const float x2 = x * x;
+  const float r_small =
+      x * (1.0f + x2 * (0.166666672f + x2 * (0.00833333377f + x2 * 0.00019841270f)));
+  const float ep = fast_exp_f32(ax);
+  const float em = fast_exp_f32(-ax);
+  const float r_mid = 0.5f * (ep - em);
+  const float r_big = (x < 0.0f) ? -r_mid : r_mid;
+  // For |x| > 88.72, exp(ax) is +Inf and em is 0 so r_big yields ±Inf cleanly.
+  return is_nan ? x : (is_small ? r_small : r_big);
+}
+
+/// @brief Fast branchless float32 `cosh(x)` (`(exp(|x|) + exp(-|x|)) * 0.5`).
+TVB_SM_INLINE float fast_cosh_f32(float x) noexcept {
+  const bool is_nan = !(x == x);
+  const float ax = std::fabs(x);
+  const float ep = fast_exp_f32(ax);
+  const float em = fast_exp_f32(-ax);
+  const float out = 0.5f * (ep + em);
+  return is_nan ? x : out;
+}
+
+/// @brief Fast branchless float32 `atan(x)` using reciprocal reduction and minimax polynomial.
+TVB_SM_INLINE float fast_atan_f32(float x) noexcept {
+  const bool is_nan = !(x == x);
+  const float ax = std::fabs(x);
+  const bool gt1 = (ax > 1.0f);
+  const float u = gt1 ? (1.0f / ax) : ax;
+  const float u2 = u * u;
+  // Minimax odd polynomial on [0, 1] (max err < ~3e-7).
+  float p = 0.0028662257f;
+  p = p * u2 - 0.0161657367f;
+  p = p * u2 + 0.0429096138f;
+  p = p * u2 - 0.0752896400f;
+  p = p * u2 + 0.1065626393f;
+  p = p * u2 - 0.1420889944f;
+  p = p * u2 + 0.1999355085f;
+  p = p * u2 - 0.3333314528f;
+  const float a0 = u + u * u2 * p;
+  constexpr float kPiHalf = 1.5707963267948966f;
+  const float mag = gt1 ? (kPiHalf - a0) : a0;
+  const float out = (x < 0.0f) ? -mag : mag;
+  return is_nan ? x : out;
+}
+
+/// @brief Fast branchless float32 `cbrt(x)` via IEEE-754 exponent division and two Halley iterations.
+TVB_SM_INLINE float fast_cbrt_f32(float x) noexcept {
+  const bool is_nan = !(x == x);
+  const float ax = std::fabs(x);
+  const uint32_t bits = tvb_sm_f32_to_bits(ax);
+  const bool is_zero = (ax == 0.0f);
+  const bool is_inf = (bits == 0x7F800000u);
+  const bool is_small = (!is_nan && !is_zero && ax < 1.0e-28f);
+  const bool is_big = (!is_nan && !is_inf && ax > 1.0e36f);
+  // Exact power-of-two scaling (2^30 / 2^-30) keeps y3 normal and finite across [FLT_TRUE_MIN, FLT_MAX].
+  const float xs = is_small ? (ax * 1073741824.0f)
+                 : is_big   ? (ax * 9.31322574615478515625e-10f)
+                            : ((is_nan || is_zero || is_inf) ? 1.0f : ax);
+  const uint32_t bxs = tvb_sm_f32_to_bits(xs);
+  // Magic initial guess for cbrt(xs).
+  uint32_t gy = bxs / 3u + 0x2A5137A0u;
+  float y = tvb_sm_bits_to_f32(gy);
+  // Two Halley iterations reach full float32 precision (~1-2 ulp).
+  // Parenthesize ratio so numerator stays ~1.0f and avoids overflow/underflow.
+  float y3 = y * y * y;
+  y = y * ((y3 + 2.0f * xs) / (2.0f * y3 + xs));
+  y3 = y * y * y;
+  y = y * ((y3 + 2.0f * xs) / (2.0f * y3 + xs));
+  y = is_small ? (y * 0.0009765625f) : (is_big ? (y * 1024.0f) : y);
+  const float out = (x < 0.0f) ? -y : y;
+  const float signed_out = (is_zero || is_inf) ? x : out;
+  return is_nan ? x : signed_out;
+}
+
+/// @brief Fast float32 `pow(a, b)` for strictly positive finite `a`, delegating edge cases to `std::pow`.
+TVB_SM_INLINE float fast_pow_pos_f32(float a, float b) noexcept {
+  if (b == 1.0f) return a;
+  if (b == 0.0f) return 1.0f;
+  return fast_exp_f32(b * fast_log_f32(a));
+}
+
 #undef TVB_SM_INLINE

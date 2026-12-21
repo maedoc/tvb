@@ -566,6 +566,8 @@ void bind_fit_bayes(nanobind::module_ &parent, nanobind::module_ &m_ir) {
         .value("ProjWeightsAdditive", CppFitSlotKind::ProjWeightsAdditive)
         .value("ProjWeightsMultiplicative",
                CppFitSlotKind::ProjWeightsMultiplicative)
+        .value("ProjWeightsLinearScale",
+               CppFitSlotKind::ProjWeightsLinearScale)
         .value("InitialState", CppFitSlotKind::InitialState)
         .value("MonGain", CppFitSlotKind::MonGain)
         .value("MonHrf", CppFitSlotKind::MonHrf)

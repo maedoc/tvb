@@ -38,7 +38,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
+import re
+import warnings
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -165,6 +167,155 @@ def _resolve_state_vars(
     return sv_list
 
 
+_IDENT_RE = re.compile(r"(?<!\.)\b([A-Za-z_]\w*)\b")
+_CPL_SLOT_RE = re.compile(r"\bc_(\d+)\b|\bcoupling\[\s*(\d+)\s*\]")
+_CPL_ALIAS_RE = re.compile(r"^c_\d+$")
+_RESERVED_COUPLING_NAMES = frozenset({
+    "t", "pi", "e", "local_coupling", "coupling",
+    # ExprVm module receivers
+    "math", "np", "numpy", "nb", "numba", "scipy", "special",
+    # Unary builtins
+    "exp", "log", "log10", "log1p", "expm1", "sqrt", "cbrt",
+    "sin", "cos", "tan", "tanh", "sinh", "cosh",
+    "atan", "arctan", "asin", "arcsin", "acos", "arccos",
+    "abs", "fabs", "floor", "ceil", "sign", "erf", "erfc",
+    "isnan", "isinf", "isfinite", "logical_not",
+    # Binary builtins
+    "min", "minimum", "fmin", "max", "maximum", "fmax",
+    "pow", "power", "fmod", "atan2", "arctan2", "copysign", "hypot",
+    "logical_and", "logical_or", "time_mod",
+    # Ternary builtins
+    "where", "clip",
+})
+
+
+def _validate_coupling_terms(
+    name: str,
+    cterms_tuple: Tuple[str, ...],
+    sv_list: Sequence[str],
+    parm_names: Sequence[str],
+    inter_tuple: Sequence[Tuple[str, str]],
+    constants_names: Sequence[str] = (),
+    expressions: Sequence[str] = (),
+) -> None:
+    if not cterms_tuple:
+        return
+    if len(set(cterms_tuple)) != len(cterms_tuple):
+        raise ValueError(f"{name}: duplicate names in coupling_terms={cterms_tuple!r}")
+    inter_names = {k for k, _ in inter_tuple}
+    forbidden = (
+        set(sv_list)
+        | set(parm_names)
+        | inter_names
+        | set(constants_names)
+        | _RESERVED_COUPLING_NAMES
+    )
+    direct_slots: Set[str] = set()
+    for expr in expressions:
+        direct_slots |= _extract_coupling_slots(expr)
+    for idx, term in enumerate(cterms_tuple):
+        if not term.isidentifier():
+            raise ValueError(f"{name}: coupling term {term!r} is not a valid Python identifier")
+        if _CPL_ALIAS_RE.match(term):
+            raise ValueError(
+                f"{name}: coupling term {term!r} collides with direct coupling slot alias c_<i>"
+            )
+        if term in forbidden:
+            raise ValueError(
+                f"{name}: coupling term {term!r} collides with an existing state variable, "
+                "parameter, intermediate, constant, built-in function, or reserved identifier"
+            )
+        slot = f"c_{idx}"
+        if slot in direct_slots:
+            raise ValueError(
+                f"{name}: coupling term {term!r} maps to slot {slot!r}, which is already "
+                "referenced directly in equations/intermediates/observables"
+            )
+
+
+def _rewrite_coupling_terms(expr: str, term_to_slot: Mapping[str, str]) -> str:
+    """Replace whole-identifier coupling term names with canonical ``c_<i>`` slots."""
+    if not term_to_slot:
+        return expr
+    pattern = re.compile(
+        r"(?<!\.)\b(" + "|".join(re.escape(k) for k in term_to_slot) + r")\b"
+    )
+    return pattern.sub(lambda m: term_to_slot[m.group(1)], expr)
+
+
+def _extract_coupling_slots(expr: str) -> Set[str]:
+    slots: Set[str] = set()
+    for m in _CPL_SLOT_RE.finditer(expr):
+        idx = m.group(1) if m.group(1) is not None else m.group(2)
+        slots.add(f"c_{int(idx)}")
+    return slots
+
+
+def _collect_expr_slots(expr: str, inter_slots: Mapping[str, Set[str]]) -> Set[str]:
+    deps = _extract_coupling_slots(expr)
+    for ident in _IDENT_RE.findall(expr):
+        if ident in inter_slots:
+            deps |= inter_slots[ident]
+    return deps
+
+
+def _build_coupling_summary(
+    sv_list: Sequence[str],
+    eq_map: Mapping[str, str],
+    inter_tuple: Sequence[Tuple[str, str]],
+    cterms_tuple: Tuple[str, ...],
+) -> Dict[str, Dict[str, Any]]:
+    """Build readable mapping showing which ``c_<i>`` slot enters which state equation(s)."""
+    inter_slots: Dict[str, Set[str]] = {}
+    for iname, iexpr in inter_tuple:
+        inter_slots[iname] = _collect_expr_slots(iexpr, inter_slots)
+
+    slot_to_svs: Dict[str, List[str]] = {}
+    for sv in sv_list:
+        deps = _collect_expr_slots(eq_map[sv], inter_slots)
+        for slot in sorted(deps, key=lambda s: int(s.split("_")[1])):
+            slot_to_svs.setdefault(slot, []).append(sv)
+
+    all_slots = sorted(
+        set(slot_to_svs) | {f"c_{i}" for i in range(len(cterms_tuple))},
+        key=lambda s: int(s.split("_")[1]),
+    )
+    summary: Dict[str, Dict[str, Any]] = {}
+    for slot in all_slots:
+        idx = int(slot.split("_")[1])
+        entry: Dict[str, Any] = {"enters": tuple(slot_to_svs.get(slot, ()))}
+        if idx < len(cterms_tuple):
+            entry["term"] = cterms_tuple[idx]
+        summary[slot] = entry
+    return summary
+
+
+def _warn_unused_params(
+    class_name: str,
+    parm_names: Sequence[str],
+    eq_map: Mapping[str, str],
+    inter_tuple: Sequence[Tuple[str, str]],
+    obs_dict: Mapping[str, str],
+    helpers_tuple: Sequence[Tuple[str, str, str]],
+) -> None:
+    if not parm_names:
+        return
+    used: Set[str] = set()
+    for expr in list(eq_map.values()) + [e for _, e in inter_tuple] + list(obs_dict.values()):
+        used.update(_IDENT_RE.findall(expr))
+    for _, hargs, hbody in helpers_tuple:
+        formal = set(_IDENT_RE.findall(hargs))
+        used.update(set(_IDENT_RE.findall(hbody)) - formal)
+    unused = [p for p in parm_names if p not in used]
+    if unused:
+        warnings.warn(
+            f"{class_name}: parameter(s) {unused} are declared in params but never "
+            "referenced in equations, intermediates, observables, or helpers.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def _normalize_coupling_indices(
     cvar: Optional[Sequence[int]],
     n_svar: int,
@@ -264,10 +415,21 @@ class ExprModel(Model):
             if stvar is not None
             else cvar_arr.copy()
         )
-        cterms_tuple = tuple(str(c) for c in (coupling_terms or ()))
         consts_dict = {str(k): float(v) for k, v in dict(constants or {}).items()}
+        obs_raw = {str(k): str(v) for k, v in dict(observables or {}).items()}
+        cterms_tuple = tuple(str(c) for c in (coupling_terms or ()))
+        all_exprs = list(eq_map.values()) + [e for _, e in inter_tuple] + list(obs_raw.values())
+        _validate_coupling_terms(
+            name, cterms_tuple, sv_list, parm_names, inter_tuple,
+            constants_names=tuple(consts_dict.keys()),
+            expressions=all_exprs,
+        )
+        term_to_slot = {term: f"c_{idx}" for idx, term in enumerate(cterms_tuple)}
+        if term_to_slot:
+            eq_map = {k: _rewrite_coupling_terms(v, term_to_slot) for k, v in eq_map.items()}
+            inter_tuple = tuple((k, _rewrite_coupling_terms(v, term_to_slot)) for k, v in inter_tuple)
         helpers_tuple = tuple((str(a), str(b), str(c)) for a, b, c in (helpers or ()))
-        obs_dict = {str(k): str(v) for k, v in dict(observables or {}).items()}
+        obs_dict = {k: _rewrite_coupling_terms(v, term_to_slot) for k, v in obs_raw.items()}
         sv_ranges = _normalize_sv_ranges(sv_list, ranges)
         sv_bounds = _normalize_sv_boundaries(boundaries)
         voi_tuple = tuple(str(v) for v in (voi if voi is not None else sv_list))
@@ -279,6 +441,9 @@ class ExprModel(Model):
                 cvar_arr.tolist(), cterms_tuple, consts_dict, helpers_tuple,
             )
             class_name = f"{class_name}_{digest}"
+
+        _warn_unused_params(class_name, parm_names, eq_map, inter_tuple, obs_dict, helpers_tuple)
+        coupling_summary = _build_coupling_summary(sv_list, eq_map, inter_tuple, cterms_tuple)
 
         attrs: Dict[str, Any] = {
             "__doc__": doc or f"Declarative ExprModel '{class_name}'.",
@@ -298,6 +463,7 @@ class ExprModel(Model):
             "dfun_constants": Final(default=consts_dict),
             "observables": Final(default=obs_dict),
             "coupling_terms": cterms_tuple,
+            "coupling_summary": coupling_summary,
             "default_compensated_f32": bool(default_compensated_f32),
             "non_integrated_variables": (
                 tuple(str(v) for v in non_integrated_variables)

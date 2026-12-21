@@ -190,6 +190,30 @@ class Model(HasTraits):
         dt = integrator.dt
         return self.initial(dt, shape, rng)
 
+    @staticmethod
+    def _promote_spatial_param(param, state_variables):
+        """Auto-promote 1D ``(N,)`` per-node parameter arrays to ``(N, 1)`` for 3D states."""
+        arr = numpy.asarray(param)
+        if (
+            state_variables.ndim == 3
+            and state_variables.shape[1] > 1
+            and arr.ndim == 1
+            and arr.shape == (state_variables.shape[1],)
+        ):
+            return arr.reshape(-1, 1)
+        return arr
+
+    @classmethod
+    def _check_dfun_shape(cls, state_variables, derivative):
+        """Guard against silent broadcasting mismatches in ``dfun`` / ``_numpy_dfun``."""
+        if derivative.shape != state_variables.shape:
+            raise ValueError(
+                f"{cls.__name__}.dfun returned shape {derivative.shape}, "
+                f"expected state_variables shape {state_variables.shape}. "
+                "Reshape per-node parameter arrays from (N,) to (N, 1)."
+            )
+        return derivative
+
     def dfun(self, state_variables, coupling, local_coupling=0.0, t_ms=0.0):
         """
         Defines the dynamic equations. That is, the derivative of the
@@ -208,7 +232,8 @@ class Model(HasTraits):
                 from tvb.simulator.backend.cpp.expr_compiler import compile_python_dfun
                 fn = compile_python_dfun(self)
                 object.__setattr__(self, "_synthesized_dfun_cache", fn)
-            return fn(state_variables, coupling, local_coupling=local_coupling, t_ms=t_ms)
+            deriv = fn(state_variables, coupling, local_coupling=local_coupling, t_ms=t_ms)
+            return self._check_dfun_shape(state_variables, deriv)
         raise NotImplementedError(
             f"{type(self).__name__} must implement dfun() or define state_variable_dfuns."
         )

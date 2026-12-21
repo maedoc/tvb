@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+import warnings
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 from scipy.signal import butter, filtfilt, hilbert
+
+from tvb.analyzers.surrogates import circular_shift_surrogates
 
 
 def _analytic_phase(
@@ -69,8 +72,15 @@ def compute_plv(
         Symmetric PLV matrix in ``[0, 1]`` with ones on the diagonal.
     """
     phase = _analytic_phase(ts, fs=fs, band=band, axis=axis, order=order)
-    if trim > 0 and phase.shape[0] > 2 * trim:
-        phase = phase[trim:-trim]
+    if trim > 0:
+        if phase.shape[0] > 2 * trim:
+            phase = phase[trim:-trim]
+        else:
+            warnings.warn(
+                f"trim={trim} ignored because 2 * trim >= signal length ({phase.shape[0]}).",
+                UserWarning,
+                stacklevel=2,
+            )
     z = np.exp(1j * phase)  # (T, N)
     plv = np.abs((z.T @ np.conj(z)) / float(z.shape[0]))
     np.fill_diagonal(plv, 1.0)
@@ -202,6 +212,7 @@ def compute_kuramoto_order(
     band: Optional[Tuple[float, float]] = None,
     is_phase: bool = False,
     axis: int = 0,
+    trim: int = 0,
 ) -> Tuple[np.ndarray, float, float]:
     """Compute vectorized Kuramoto order parameter time series, synchrony, and metastability.
 
@@ -216,8 +227,132 @@ def compute_kuramoto_order(
             phase = np.moveaxis(phase, axis, 0)
     else:
         phase = _analytic_phase(phases_or_ts, fs=fs, band=band, axis=axis)
+    if trim > 0:
+        if phase.shape[0] > 2 * trim:
+            phase = phase[trim:-trim]
+        else:
+            warnings.warn(
+                f"trim={trim} ignored because 2 * trim >= signal length ({phase.shape[0]}).",
+                UserWarning,
+                stacklevel=2,
+            )
     order_t = np.abs(np.mean(np.exp(1j * phase), axis=1))
     return order_t, float(np.mean(order_t)), float(np.std(order_t))
 
 
-__all__ = ["compute_plv", "compute_gim", "compute_gim_matrix", "compute_kuramoto_order"]
+def _bandpass_hilbert_1d(
+    sig: np.ndarray,
+    fs: float,
+    band: Tuple[float, float],
+    order: int,
+) -> np.ndarray:
+    arr = np.asarray(sig, dtype=np.float64).ravel()
+    arr = arr - np.mean(arr)
+    lo, hi = float(band[0]), float(band[1])
+    nyq = 0.5 * float(fs)
+    if not (0.0 < lo < hi < nyq):
+        raise ValueError(f"Invalid band ({lo}, {hi}) for Nyquist {nyq} Hz.")
+    b, a = butter(int(order), [lo / nyq, hi / nyq], btype="band")
+    padlen = 3 * max(len(a), len(b))
+    if arr.size > padlen:
+        arr = filtfilt(b, a, arr)
+    else:
+        warnings.warn(
+            f"Signal length ({arr.size}) <= filtfilt padlen ({padlen}); "
+            f"skipping bandpass filter for band=({lo}, {hi}).",
+            UserWarning,
+            stacklevel=3,
+        )
+    return hilbert(arr)
+
+
+def _tort_mi_from_bins(
+    bin_idx: np.ndarray,
+    amp: np.ndarray,
+    n_bins: int,
+    counts: np.ndarray,
+) -> Tuple[float, np.ndarray]:
+    sums = np.bincount(bin_idx, weights=amp, minlength=n_bins)
+    mean_amp = np.divide(sums, counts, out=np.zeros(n_bins, dtype=np.float64), where=counts > 0)
+    total = float(np.sum(mean_amp))
+    if total <= 1e-30:
+        return 0.0, np.full(n_bins, 1.0 / float(n_bins), dtype=np.float64)
+    p = mean_amp / total
+    pos = p > 0.0
+    entropy = -float(np.sum(p[pos] * np.log(p[pos])))
+    log_n = float(np.log(n_bins))
+    mi = float(np.clip((log_n - entropy) / log_n, 0.0, 1.0))
+    return mi, p
+
+
+def compute_pac_mi(
+    v_phase: np.ndarray,
+    v_amp: np.ndarray,
+    fs: float,
+    phase_band: Tuple[float, float],
+    amp_band: Tuple[float, float],
+    *,
+    n_bins: int = 18,
+    n_surrogates: int = 0,
+    seed: Optional[int] = None,
+    order: int = 3,
+    trim: int = 0,
+) -> Dict[str, Any]:
+    """Compute Tort et al. (2010) KL-divergence PAC Modulation Index.
+
+    Optionally evaluates circular-shift surrogates (``n_surrogates > 0``) to
+    return ``null_mean``, ``null_std``, ``null_p``, and ``zscore``.
+    """
+    if float(fs) <= 0.0:
+        raise ValueError(f"fs must be positive, got {fs!r}.")
+    nb = int(n_bins)
+    if nb < 2:
+        raise ValueError(f"n_bins must be >= 2, got {n_bins}.")
+    phase = np.angle(_bandpass_hilbert_1d(v_phase, fs, phase_band, order))
+    amp = np.abs(_bandpass_hilbert_1d(v_amp, fs, amp_band, order))
+    if phase.size != amp.size:
+        raise ValueError(f"v_phase length {phase.size} != v_amp length {amp.size}.")
+    if trim > 0:
+        if phase.size > 2 * trim:
+            phase = phase[trim:-trim]
+            amp = amp[trim:-trim]
+        else:
+            warnings.warn(
+                f"trim={trim} ignored because 2 * trim >= signal length ({phase.size}).",
+                UserWarning,
+                stacklevel=2,
+            )
+    bin_idx = np.clip(
+        np.floor((phase + np.pi) / (2.0 * np.pi) * nb).astype(np.intp), 0, nb - 1
+    )
+    counts = np.bincount(bin_idx, minlength=nb).astype(np.float64)
+    mi, amp_dist = _tort_mi_from_bins(bin_idx, amp, nb, counts)
+    edges = np.linspace(-np.pi, np.pi, nb + 1)
+    out: Dict[str, Any] = {
+        "mi": mi,
+        "bin_centers": 0.5 * (edges[:-1] + edges[1:]),
+        "amp_dist": amp_dist,
+    }
+    n_s = int(n_surrogates)
+    if n_s > 0:
+        shifted = circular_shift_surrogates(amp, n_surrogates=n_s, seed=seed)
+        null_mis = np.array(
+            [_tort_mi_from_bins(bin_idx, shifted[i], nb, counts)[0] for i in range(n_s)],
+            dtype=np.float64,
+        )
+        null_mean = float(np.mean(null_mis))
+        null_std = float(np.std(null_mis))
+        out["null_mean"] = null_mean
+        out["null_std"] = null_std
+        out["null_p"] = float((np.sum(null_mis >= mi) + 1.0) / float(n_s + 1))
+        out["zscore"] = float((mi - null_mean) / max(null_std, 1e-12))
+    return out
+
+
+__all__ = [
+    "compute_plv",
+    "compute_gim",
+    "compute_gim_matrix",
+    "compute_kuramoto_order",
+    "compute_pac_mi",
+]

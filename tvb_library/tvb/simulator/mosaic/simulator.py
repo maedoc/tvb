@@ -525,7 +525,7 @@ class Simulator(t.HasTraits):
         cpp_seed_override = None
         if noise_seed is not None:
             base_seed = int(noise_seed)
-            if self.backend == "cpp":
+            if self.backend == "cpp" and str(self.rng_mode) != "numpy":
                 cpp_seed_override = base_seed
             else:
                 for idx, sn in enumerate(self.nets.subnets):

@@ -567,14 +567,13 @@ def _ensure_pille_files(pdir: pathlib.Path) -> None:
 
 
 def _load_nifti1_int_volume(nii_gz_path: pathlib.Path) -> np.ndarray:
-    """Parse a gzipped NIfTI-1 volume using only Python stdlib + NumPy."""
-    with gzip.open(nii_gz_path, "rb") as fh:
-        raw = fh.read()
-    dims = struct.unpack("<8h", raw[40:56])
-    datatype = struct.unpack("<h", raw[70:72])[0]
-    vox_offset = int(struct.unpack("<f", raw[108:112])[0])
-    dt_map = {2: np.uint8, 4: np.int16, 8: np.int32, 16: np.float32, 64: np.float64, 512: np.uint16}
-    return np.frombuffer(raw[vox_offset:], dtype=dt_map[datatype]).reshape(dims[3], dims[2], dims[1]).T
+    """Parse a gzipped or raw NIfTI-1 volume in canonical ``(x, y, z)`` order via ``tvb.io``."""
+    from tvb.io import read_nifti1
+
+    vol, _, _ = read_nifti1(nii_gz_path)
+    if vol.dtype.kind == "f":
+        vol = np.rint(vol).astype(np.int32)
+    return vol
 
 
 def _build_axial_dk_projection(
@@ -618,25 +617,16 @@ def _build_axial_dk_projection(
 
 
 OPENNEURO_DS002790_BASE = "https://s3.amazonaws.com/openneuro.org/ds002790"
-_NIFTI_DT_MAP = {
-    2: np.uint8,
-    4: np.int16,
-    8: np.int32,
-    16: np.float32,
-    64: np.float64,
-    512: np.uint16,
-}
-
-
 def _read_nifti1_header_and_data(url: str) -> Tuple[np.ndarray, float, float, Tuple[int, ...]]:
+    from tvb.io.nifti import _decode_nifti1_bytes
+
     with urllib.request.urlopen(url, timeout=60) as resp:
-        raw = gzip.decompress(resp.read())
-    dims = struct.unpack("<8h", raw[40:56])
-    datatype = struct.unpack("<h", raw[70:72])[0]
-    vox_offset = int(struct.unpack("<f", raw[108:112])[0])
-    scl_slope, scl_inter = struct.unpack("<ff", raw[112:120])
-    arr = np.frombuffer(raw, dtype=_NIFTI_DT_MAP[datatype], offset=vox_offset)
-    return arr, float(scl_slope), float(scl_inter), dims
+        data, _, hdr = _decode_nifti1_bytes(resp.read(), apply_scaling=False)
+    dims = tuple(int(d) for d in hdr["dims"])
+    # Return raw unscaled flat Fortran vector + header scale metadata matching legacy callers
+    slope = float(hdr["scl_slope"])
+    inter = float(hdr["scl_inter"])
+    return data.ravel(order="F"), slope, inter, dims
 
 
 def _build_fs_lut(csv_path: pathlib.Path, region_labels: List[str], max_label: int) -> np.ndarray:

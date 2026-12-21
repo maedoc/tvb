@@ -300,22 +300,149 @@ inline bool tvb_atomic_write_file(const std::string &path, const void *data,
 #endif
 }
 
-inline std::string tvb_wgsl_content_hash_hex(const std::string &wgsl_src) {
+inline std::pair<uint64_t, uint64_t> tvb_dual_fnv_hash(const void *data,
+                                                        size_t n_bytes,
+                                                        const char *tag,
+                                                        size_t tag_len) {
   // Dual independent 64-bit FNV-1a-style hashes + length for 128-bit content key.
   uint64_t h1 = 14695981039346656037ULL;
   uint64_t h2 = 0x9e3779b97f4a7c15ULL;
-  static constexpr char kTag[] = "spirv11_compact_v1:";
-  for (size_t i = 0; i < sizeof(kTag) - 1u; ++i) {
-    const uint64_t b = static_cast<uint8_t>(kTag[i]);
+  for (size_t i = 0; i < tag_len; ++i) {
+    const uint64_t b = static_cast<uint8_t>(tag[i]);
     h1 = (h1 ^ b) * 1099511628211ULL;
-    h2 = (h2 ^ (b + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2)));
+    h2 ^= b + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2);
   }
-  for (unsigned char c : wgsl_src) {
-    h1 = (h1 ^ static_cast<uint64_t>(c)) * 1099511628211ULL;
-    h2 ^= static_cast<uint64_t>(c) + 0x9e3779b97f4a7c15ULL + (h2 << 6) +
-          (h2 >> 2);
+  const auto *bytes = static_cast<const unsigned char *>(data);
+  for (size_t i = 0; i < n_bytes; ++i) {
+    const uint64_t b = static_cast<uint64_t>(bytes[i]);
+    h1 = (h1 ^ b) * 1099511628211ULL;
+    h2 ^= b + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2);
   }
-  h2 ^= static_cast<uint64_t>(wgsl_src.size()) * 0xff51afd7ed558ccdULL;
+  h2 ^= static_cast<uint64_t>(n_bytes) * 0xff51afd7ed558ccdULL;
+  return {h1, h2};
+}
+
+inline std::array<uint8_t, 32> tvb_sha256(const void *data, size_t n_bytes,
+                                          const char *tag, size_t tag_len) {
+  static constexpr uint32_t kRound[64] = {
+      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu,
+      0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u,
+      0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u,
+      0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+      0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u,
+      0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+      0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
+      0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+      0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u,
+      0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u, 0x1e376c08u,
+      0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu,
+      0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+      0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+  auto rotr = [](uint32_t x, uint32_t n) noexcept -> uint32_t {
+    return (x >> n) | (x << (32u - n));
+  };
+  uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                   0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+  auto compress = [&](const uint8_t blk[64]) noexcept {
+    uint32_t w[64];
+    for (size_t i = 0u; i < 16u; ++i) {
+      w[i] = (static_cast<uint32_t>(blk[i * 4u + 0u]) << 24) |
+             (static_cast<uint32_t>(blk[i * 4u + 1u]) << 16) |
+             (static_cast<uint32_t>(blk[i * 4u + 2u]) << 8) |
+             static_cast<uint32_t>(blk[i * 4u + 3u]);
+    }
+    for (size_t i = 16u; i < 64u; ++i) {
+      const uint32_t s0 =
+          rotr(w[i - 15u], 7u) ^ rotr(w[i - 15u], 18u) ^ (w[i - 15u] >> 3);
+      const uint32_t s1 =
+          rotr(w[i - 2u], 17u) ^ rotr(w[i - 2u], 19u) ^ (w[i - 2u] >> 10);
+      w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+    uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (size_t i = 0u; i < 64u; ++i) {
+      const uint32_t S1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+      const uint32_t ch = (e & f) ^ ((~e) & g);
+      const uint32_t t1 = hh + S1 + ch + kRound[i] + w[i];
+      const uint32_t S0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
+      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      const uint32_t t2 = S0 + maj;
+      hh = g;
+      g = f;
+      f = e;
+      e = d + t1;
+      d = c;
+      c = b;
+      b = a;
+      a = t1 + t2;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+    h[5] += f;
+    h[6] += g;
+    h[7] += hh;
+  };
+  uint8_t buf[64]{};
+  size_t buf_len = 0u;
+  uint64_t total_bytes = 0u;
+  auto update = [&](const uint8_t *p, size_t len) noexcept {
+    total_bytes += static_cast<uint64_t>(len);
+    if (buf_len > 0u && len > 0u) {
+      const size_t take = std::min<size_t>(64u - buf_len, len);
+      std::memcpy(buf + buf_len, p, take);
+      buf_len += take;
+      p += take;
+      len -= take;
+      if (buf_len == 64u) {
+        compress(buf);
+        buf_len = 0u;
+      }
+    }
+    while (len >= 64u) {
+      compress(p);
+      p += 64u;
+      len -= 64u;
+    }
+    if (len > 0u) {
+      std::memcpy(buf, p, len);
+      buf_len = len;
+    }
+  };
+  if (tag != nullptr && tag_len > 0u) {
+    update(reinterpret_cast<const uint8_t *>(tag), tag_len);
+  }
+  if (data != nullptr && n_bytes > 0u) {
+    update(static_cast<const uint8_t *>(data), n_bytes);
+  }
+  const uint64_t bit_len = total_bytes * 8u;
+  buf[buf_len++] = 0x80u;
+  if (buf_len > 56u) {
+    std::memset(buf + buf_len, 0, 64u - buf_len);
+    compress(buf);
+    buf_len = 0u;
+  }
+  std::memset(buf + buf_len, 0, 56u - buf_len);
+  for (int i = 0; i < 8; ++i) {
+    buf[56 + i] = static_cast<uint8_t>((bit_len >> (56 - i * 8)) & 0xFFu);
+  }
+  compress(buf);
+  std::array<uint8_t, 32> out{};
+  for (size_t i = 0u; i < 8u; ++i) {
+    out[i * 4u + 0u] = static_cast<uint8_t>((h[i] >> 24) & 0xFFu);
+    out[i * 4u + 1u] = static_cast<uint8_t>((h[i] >> 16) & 0xFFu);
+    out[i * 4u + 2u] = static_cast<uint8_t>((h[i] >> 8) & 0xFFu);
+    out[i * 4u + 3u] = static_cast<uint8_t>(h[i] & 0xFFu);
+  }
+  return out;
+}
+
+inline std::string tvb_wgsl_content_hash_hex(const std::string &wgsl_src) {
+  static constexpr char kTag[] = "spirv11_compact_v1:";
+  const auto [h1, h2] = tvb_dual_fnv_hash(wgsl_src.data(), wgsl_src.size(),
+                                          kTag, sizeof(kTag) - 1u);
   std::ostringstream oss;
   oss << std::hex << std::setfill('0') << std::setw(16) << h1 << std::setw(16)
       << h2;
@@ -699,6 +826,7 @@ struct VkDeviceContext {
   sweep_vk::VkPipelineLayout pipe_layout{};
   sweep_vk::VkPipelineCache pipe_cache{};
   std::string pipe_cache_path;
+  mutable bool pipe_cache_dirty_ = false;
   std::array<sweep_vk::VkPipeline, gpu_sweep::kNumSweepPipelines> pipelines{};
   std::array<sweep_vk::VkPipeline, tvb::dl_vk::kNumDlPipelines> dl_pipelines{};
   static constexpr size_t kMaxDynVkPipelines = 64u;
@@ -708,7 +836,7 @@ struct VkDeviceContext {
   };
   std::unordered_map<std::string, DynPipeEntry> dyn_pipelines;
   std::list<std::string> dyn_lru;
-  std::mutex pipeline_mu;
+  mutable std::mutex pipeline_mu;
   std::mutex exec_mu;
 
   sweep_vk::VkPhysicalDeviceProperties props{};
@@ -1003,6 +1131,14 @@ struct VkDeviceContext {
     const std::string base_dir = tvb_shader_cache_dir();
     if (base_dir.empty() || !tvb_mkdir_p(base_dir)) return;
     (void)tvb_atomic_write_file(pipe_cache_path, blob.data(), sz);
+    pipe_cache_dirty_ = false;
+  }
+
+  void flush_pipeline_cache_if_dirty() const {
+    std::lock_guard<std::mutex> lk(pipeline_mu);
+    if (pipe_cache_dirty_) {
+      save_pipeline_cache_locked();
+    }
   }
 
   uint32_t find_memory_type(uint32_t type_bits,
@@ -1184,7 +1320,7 @@ struct VkDeviceContext {
       pipelines[pid] = compile_compute_pipeline(spv, "sweep", pid);
       compiled_any = true;
     }
-    if (compiled_any) save_pipeline_cache_locked();
+    if (compiled_any) pipe_cache_dirty_ = true;
   }
 
   void ensure_dynamic_pipelines(
@@ -1269,7 +1405,7 @@ struct VkDeviceContext {
       }
       dyn_pipes_out[dyn_idx] = it->second.pipe;
     }
-    if (compiled_any) save_pipeline_cache_locked();
+    if (compiled_any) pipe_cache_dirty_ = true;
   }
 
   void ensure_dl_pipelines(uint32_t used_dl_mask) {
@@ -1288,7 +1424,7 @@ struct VkDeviceContext {
       dl_pipelines[pid] = compile_compute_pipeline(spv, "DL", pid);
       compiled_any = true;
     }
-    if (compiled_any) save_pipeline_cache_locked();
+    if (compiled_any) pipe_cache_dirty_ = true;
   }
 
   uint64_t device_local_bytes() const {
@@ -1451,7 +1587,8 @@ class VulkanSweepSession {
         ctx_.destroy_buffer(pc_stages_[s]);
       }
       ctx_.destroy_buffer(upload_stage_);
-      ctx_.destroy_buffer(read_stage_);
+      ctx_.destroy_buffer(read_stage_[0]);
+      ctx_.destroy_buffer(read_stage_[1]);
     }
   }
 
@@ -1470,6 +1607,18 @@ class VulkanSweepSession {
       const uint32_t *out_src, const uint32_t *flags_src,
       const uint32_t *mf_src, size_t mf_src_base_word)>;
 
+  struct DeferredReadback {
+    size_t rslot = 0u;
+    size_t read_out_off = 0u;
+    size_t out_bytes = 0u;
+    size_t read_flags_off = 0u;
+    size_t flags_read_bytes = 0u;
+    size_t read_mf_off = 0u;
+    size_t mf_read_bytes = 0u;
+    size_t mf_read_off_words = 0u;
+    bool valid = false;
+  };
+
   void run_batch_and_scatter(const gpu_sweep::ArenaPlan &ap,
                              const gpu_sweep::GpuPreparedBatchPlan &bp,
                              const DirectScatterFn &scatter_fn,
@@ -1478,30 +1627,98 @@ class VulkanSweepSession {
                    check_interrupt_cb, /*is_dl=*/false, /*used_dl_mask=*/0u);
   }
 
- private:
-  void run_batch_impl(const gpu_sweep::ArenaPlan &ap,
-                      const gpu_sweep::GpuPreparedBatchPlan &bp,
-                      uint32_t *out_dst, uint32_t *flags_dst, uint32_t *mf_dst,
-                      const DirectScatterFn &scatter_fn,
-                      const std::function<void()> &check_interrupt_cb,
-                      bool is_dl, uint32_t used_dl_mask) {
+  /// @brief Submit a batch asynchronously targeting the next ping-pong read staging slot.
+  /// Waits for any prior in-flight GPU work before reusing device buffers, so the
+  /// caller may safely read the *previously* returned `DeferredReadback`'s staging slot
+  /// on CPU concurrently while this batch executes on the GPU.
+  DeferredReadback submit_batch_async_readback(
+      const gpu_sweep::ArenaPlan &ap,
+      const gpu_sweep::GpuPreparedBatchPlan &bp,
+      const std::function<void()> &check_interrupt_cb) {
+    wait_all_inflight();
+    const size_t rslot = active_read_slot_;
+    active_read_slot_ ^= 1u;
+    DeferredReadback rb{};
     if (bp.chunks.empty()) {
-      if (scatter_fn) {
-        scatter_fn(nullptr, nullptr, nullptr, 0u);
-      } else {
-        if (out_dst != nullptr && bp.out_total_words > 0u) {
-          std::fill_n(out_dst, bp.out_total_words, 0u);
-        }
-        if (flags_dst != nullptr && bp.flags_total_words > 0u) {
-          std::fill_n(flags_dst, bp.flags_total_words, 0u);
-        }
-        if (mf_dst != nullptr && bp.mf_total_words > 0u) {
-          std::fill_n(mf_dst, bp.mf_total_words, 0u);
-        }
-      }
+      return rb;
+    }
+    rb = submit_batch_chunks(ap, bp, /*out_dst=*/nullptr, /*flags_dst=*/nullptr,
+                             /*want_flags=*/true, /*is_dl=*/false,
+                             /*used_dl_mask=*/0u, rslot, check_interrupt_cb);
+    ctx_.flush_pipeline_cache_if_dirty();
+    return rb;
+  }
+
+  /// @brief Wait for the batch owning @p rb (when @p wait_inflight is true)
+  /// and scatter directly from its staging slot.
+  /// Pass @p wait_inflight = false only immediately after
+  /// submit_batch_async_readback() has synchronized prior work before
+  /// dispatching the next batch into the alternate staging slot.
+  void finish_deferred_readback(const DeferredReadback &rb,
+                                const DirectScatterFn &scatter_fn,
+                                bool wait_inflight = true) {
+    if (!rb.valid) {
+      if (scatter_fn) scatter_fn(nullptr, nullptr, nullptr, 0u);
       return;
     }
+    if (wait_inflight) wait_all_inflight();
+    ctx_.invalidate_buffer(read_stage_[rb.rslot]);
+    const auto *rd_ptr = static_cast<const uint8_t *>(read_stage_[rb.rslot].mapped);
+    if (scatter_fn) {
+      const uint32_t *out_src =
+          (rb.out_bytes > 0u)
+              ? reinterpret_cast<const uint32_t *>(rd_ptr + rb.read_out_off)
+              : nullptr;
+      const uint32_t *flags_src =
+          (rb.flags_read_bytes > 0u)
+              ? reinterpret_cast<const uint32_t *>(rd_ptr + rb.read_flags_off)
+              : nullptr;
+      const uint32_t *mf_src =
+          (rb.mf_read_bytes > 0u)
+              ? reinterpret_cast<const uint32_t *>(rd_ptr + rb.read_mf_off)
+              : nullptr;
+      scatter_fn(out_src, flags_src, mf_src, rb.mf_read_off_words);
+    }
+  }
 
+  /// @brief Block until all in-flight command buffers finish without throwing.
+  void wait_all_inflight_nothrow() noexcept {
+    for (size_t s = 0u; s < kMaxInFlight; ++s) {
+      if (inflight_[s] && ctx_.vk.WaitForFences) {
+        (void)ctx_.vk.WaitForFences(ctx_.device, 1u, &fences_[s],
+                                    sweep_vk::kTrue,
+                                    (std::numeric_limits<uint64_t>::max)());
+        inflight_[s] = false;
+      }
+    }
+  }
+
+ private:
+  struct StaticWordsKey {
+    // 256-bit cryptographic SHA-256 digest + byte length avoids retaining a
+    // duplicate host copy of static_words while eliminating practical collisions.
+    std::array<uint8_t, 32> digest{};
+    size_t byte_len = 0u;
+    bool operator==(const StaticWordsKey &o) const noexcept {
+      return byte_len == o.byte_len && digest == o.digest;
+    }
+  };
+
+  static StaticWordsKey compute_static_key(const std::vector<uint32_t> &words) {
+    static constexpr char kTag[] = "vk_static_sha256_v1:";
+    const size_t n_bytes = words.size() * sizeof(uint32_t);
+    const std::array<uint8_t, 32> digest =
+        tvb_sha256(n_bytes > 0u ? static_cast<const void *>(words.data()) : nullptr,
+                   n_bytes, kTag, sizeof(kTag) - 1u);
+    return StaticWordsKey{digest, n_bytes};
+  }
+
+  DeferredReadback submit_batch_chunks(
+      const gpu_sweep::ArenaPlan &ap,
+      const gpu_sweep::GpuPreparedBatchPlan &bp, uint32_t * /*out_dst*/,
+      uint32_t * /*flags_dst*/, bool want_flags, bool is_dl,
+      uint32_t used_dl_mask, size_t rslot,
+      const std::function<void()> &check_interrupt_cb) {
     if (bp.ubo_words.size() * sizeof(uint32_t) != kUboBytes) {
       throw std::runtime_error("unexpected DirectoryUbo size");
     }
@@ -1549,12 +1766,13 @@ class VulkanSweepSession {
       static_uploaded_ = false;
       desc_dirty_ = true;
     }
-    if (!static_uploaded_ || uploaded_static_words_ != bp.static_words) {
+    const StaticWordsKey st_key = compute_static_key(bp.static_words);
+    if (!static_uploaded_ || !(uploaded_static_key_ == st_key)) {
       if (!bp.static_words.empty()) {
         upload_sync(static_dev_, bp.static_words.data(),
                     bp.static_words.size() * sizeof(uint32_t));
       }
-      uploaded_static_words_ = bp.static_words;
+      uploaded_static_key_ = st_key;
       static_uploaded_ = true;
     }
 
@@ -1611,7 +1829,6 @@ class VulkanSweepSession {
     ctx_.flush_buffer(upload_stage_);
 
     const size_t out_bytes = bp.out_total_words * sizeof(uint32_t);
-    const bool want_flags = static_cast<bool>(scatter_fn) || (flags_dst != nullptr);
     const size_t flags_read_words =
         want_flags ? std::min<size_t>(bp.b_stride, bp.flags_total_words) : 0u;
     const size_t flags_read_bytes = flags_read_words * sizeof(uint32_t);
@@ -1652,12 +1869,7 @@ class VulkanSweepSession {
         align_up(read_flags_off + flags_read_bytes, 256u);
     const size_t read_total =
         std::max<size_t>(read_mf_off + mf_read_bytes, 256u);
-    ensure_read_stage(read_total);
-
-    struct InFlightGuard {
-      VulkanSweepSession *self;
-      ~InFlightGuard() { self->wait_all_inflight_nothrow(); }
-    } guard{this};
+    ensure_read_stage(rslot, read_total);
 
     for (size_t c = 0u; c < bp.chunks.size(); ++c) {
       const size_t slot = c % kMaxInFlight;
@@ -1732,7 +1944,7 @@ class VulkanSweepSession {
                                                   mf_init_bytes),
               0u);
         }
-        if (out_bytes > 0u) {
+        if (out_bytes > 0u && ap.needs_out_zero) {
           ctx_.vk.CmdFillBuffer(
               cb, out_dev_.buf, 0u,
               static_cast<sweep_vk::VkDeviceSize>(out_bytes), 0u);
@@ -1860,7 +2072,7 @@ class VulkanSweepSession {
           reg.srcOffset = static_cast<sweep_vk::VkDeviceSize>(src_off);
           reg.dstOffset = static_cast<sweep_vk::VkDeviceSize>(dst_off);
           reg.size = static_cast<sweep_vk::VkDeviceSize>(bytes);
-          ctx_.vk.CmdCopyBuffer(cb, src, read_stage_.buf, 1u, &reg);
+          ctx_.vk.CmdCopyBuffer(cb, src, read_stage_[rslot].buf, 1u, &reg);
         };
         copy_read(out_dev_.buf, 0u, read_out_off, out_bytes);
         copy_read(flags_dev_.buf, 0u, read_flags_off, flags_read_bytes);
@@ -1878,39 +2090,92 @@ class VulkanSweepSession {
       submit_slot(slot);
     }
 
+    DeferredReadback rb{};
+    rb.rslot = rslot;
+    rb.read_out_off = read_out_off;
+    rb.out_bytes = out_bytes;
+    rb.read_flags_off = read_flags_off;
+    rb.flags_read_bytes = flags_read_bytes;
+    rb.read_mf_off = read_mf_off;
+    rb.mf_read_bytes = mf_read_bytes;
+    rb.mf_read_off_words = mf_read_off_words;
+    rb.valid = true;
+    return rb;
+  }
+
+  void run_batch_impl(const gpu_sweep::ArenaPlan &ap,
+                      const gpu_sweep::GpuPreparedBatchPlan &bp,
+                      uint32_t *out_dst, uint32_t *flags_dst, uint32_t *mf_dst,
+                      const DirectScatterFn &scatter_fn,
+                      const std::function<void()> &check_interrupt_cb,
+                      bool is_dl, uint32_t used_dl_mask) {
+    if (bp.chunks.empty()) {
+      if (scatter_fn) {
+        scatter_fn(nullptr, nullptr, nullptr, 0u);
+      } else {
+        if (out_dst != nullptr && bp.out_total_words > 0u) {
+          std::memset(out_dst, 0, bp.out_total_words * sizeof(uint32_t));
+        }
+        if (flags_dst != nullptr && bp.flags_total_words > 0u) {
+          std::memset(flags_dst, 0, bp.flags_total_words * sizeof(uint32_t));
+        }
+        if (mf_dst != nullptr && bp.mf_total_words > 0u) {
+          std::memset(mf_dst, 0, bp.mf_total_words * sizeof(uint32_t));
+        }
+      }
+      return;
+    }
+
+    const bool want_flags = static_cast<bool>(scatter_fn) || (flags_dst != nullptr);
+    const size_t flags_read_words =
+        want_flags ? std::min<size_t>(bp.b_stride, bp.flags_total_words) : 0u;
+
+    struct InFlightGuard {
+      VulkanSweepSession *self;
+      ~InFlightGuard() { self->wait_all_inflight_nothrow(); }
+    } guard{this};
+
+    const DeferredReadback rb = submit_batch_chunks(
+        ap, bp, out_dst, flags_dst, want_flags, is_dl, used_dl_mask,
+        /*rslot=*/0u, check_interrupt_cb);
+    // Coalesce disk cache flush while the GPU executes the submitted batch.
+    ctx_.flush_pipeline_cache_if_dirty();
+
     wait_all_inflight();
-    ctx_.invalidate_buffer(read_stage_);
-    const auto *rd_ptr = static_cast<const uint8_t *>(read_stage_.mapped);
+    ctx_.invalidate_buffer(read_stage_[rb.rslot]);
+    const auto *rd_ptr =
+        static_cast<const uint8_t *>(read_stage_[rb.rslot].mapped);
     if (scatter_fn) {
       const uint32_t *out_src =
-          (out_bytes > 0u)
-              ? reinterpret_cast<const uint32_t *>(rd_ptr + read_out_off)
+          (rb.out_bytes > 0u)
+              ? reinterpret_cast<const uint32_t *>(rd_ptr + rb.read_out_off)
               : nullptr;
       const uint32_t *flags_src =
-          (flags_read_bytes > 0u)
-              ? reinterpret_cast<const uint32_t *>(rd_ptr + read_flags_off)
+          (rb.flags_read_bytes > 0u)
+              ? reinterpret_cast<const uint32_t *>(rd_ptr + rb.read_flags_off)
               : nullptr;
       const uint32_t *mf_src =
-          (mf_read_bytes > 0u)
-              ? reinterpret_cast<const uint32_t *>(rd_ptr + read_mf_off)
+          (rb.mf_read_bytes > 0u)
+              ? reinterpret_cast<const uint32_t *>(rd_ptr + rb.read_mf_off)
               : nullptr;
-      scatter_fn(out_src, flags_src, mf_src, mf_read_off_words);
+      scatter_fn(out_src, flags_src, mf_src, rb.mf_read_off_words);
     } else {
-      if (out_dst != nullptr && out_bytes > 0u) {
-        std::memcpy(out_dst, rd_ptr + read_out_off, out_bytes);
+      if (out_dst != nullptr && rb.out_bytes > 0u) {
+        std::memcpy(out_dst, rd_ptr + rb.read_out_off, rb.out_bytes);
       }
       if (flags_dst != nullptr) {
-        if (flags_read_bytes > 0u) {
-          std::memcpy(flags_dst, rd_ptr + read_flags_off, flags_read_bytes);
+        if (rb.flags_read_bytes > 0u) {
+          std::memcpy(flags_dst, rd_ptr + rb.read_flags_off,
+                      rb.flags_read_bytes);
         }
         if (bp.flags_total_words > flags_read_words) {
           std::fill(flags_dst + flags_read_words,
                     flags_dst + bp.flags_total_words, 0u);
         }
       }
-      if (mf_dst != nullptr && mf_read_bytes > 0u) {
-        std::memcpy(mf_dst + mf_read_off_words, rd_ptr + read_mf_off,
-                    mf_read_bytes);
+      if (mf_dst != nullptr && rb.mf_read_bytes > 0u) {
+        std::memcpy(mf_dst + rb.mf_read_off_words, rd_ptr + rb.read_mf_off,
+                    rb.mf_read_bytes);
       }
     }
   }
@@ -1931,12 +2196,12 @@ class VulkanSweepSession {
         0u, true);
   }
 
-  void ensure_read_stage(size_t req_bytes) {
+  void ensure_read_stage(size_t rslot, size_t req_bytes) {
     const sweep_vk::VkDeviceSize bytes =
         std::max<sweep_vk::VkDeviceSize>(req_bytes, kMinBufferBytes);
-    if (read_stage_.size >= bytes) return;
-    ctx_.destroy_buffer(read_stage_);
-    read_stage_ = ctx_.create_buffer(
+    if (read_stage_[rslot].size >= bytes) return;
+    ctx_.destroy_buffer(read_stage_[rslot]);
+    read_stage_[rslot] = ctx_.create_buffer(
         bytes, sweep_vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         sweep_vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
         sweep_vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
@@ -2014,17 +2279,6 @@ class VulkanSweepSession {
     }
   }
 
-  void wait_all_inflight_nothrow() noexcept {
-    for (size_t s = 0u; s < kMaxInFlight; ++s) {
-      if (inflight_[s] && ctx_.vk.WaitForFences) {
-        (void)ctx_.vk.WaitForFences(ctx_.device, 1u, &fences_[s],
-                                    sweep_vk::kTrue,
-                                    (std::numeric_limits<uint64_t>::max)());
-        inflight_[s] = false;
-      }
-    }
-  }
-
   void update_descriptor_sets() const {
     for (size_t s = 0u; s < kMaxInFlight; ++s) {
       std::array<sweep_vk::VkDescriptorBufferInfo, 7> infos{};
@@ -2095,9 +2349,10 @@ class VulkanSweepSession {
   std::array<VulkanBuffer, kMaxInFlight> pc_devs_{};
   std::array<VulkanBuffer, kMaxInFlight> pc_stages_{};
   VulkanBuffer upload_stage_{};
-  VulkanBuffer read_stage_{};
+  std::array<VulkanBuffer, 2> read_stage_{};
+  size_t active_read_slot_ = 0u;
 
-  std::vector<uint32_t> uploaded_static_words_;
+  StaticWordsKey uploaded_static_key_{};
   bool static_uploaded_ = false;
   bool desc_dirty_ = true;
 };
@@ -2129,7 +2384,7 @@ inline VkDeviceContext::~VkDeviceContext() {
       }
     }
     if (pipe_cache != sweep_vk::VkPipelineCache{} && vk.DestroyPipelineCache) {
-      save_pipeline_cache_locked();
+      flush_pipeline_cache_if_dirty();
       vk.DestroyPipelineCache(device, pipe_cache, nullptr);
       pipe_cache = sweep_vk::VkPipelineCache{};
     }
@@ -2246,18 +2501,198 @@ inline void execute_vulkan_groups(
   std::lock_guard<std::mutex> exec_lk(ctx->exec_mu);
   vulkan_detail::VulkanSweepSession &session =
       ctx->get_or_create_sweep_session();
-  gpu_sweep::execute_gpu_groups_with_direct_runner(
-      net, plan, cfg, pre, max_ssbo, max_alloc, dev_local, max_wg_x,
-      groups_to_run, completed_groups, result, check_interrupt_cb,
-      [&](const gpu_sweep::ArenaPlan &ap,
-          const gpu_sweep::GpuPreparedBatchPlan &bp,
-          const gpu_sweep::DirectScatterCallback &scatter_cb) {
-        session.run_batch_and_scatter(ap, bp, scatter_cb, check_interrupt_cb);
-      },
-      /*override_b_cap=*/0u,
-      /*prebuilt_ap=*/nullptr,
-      /*force_ds64=*/resolved_dev.force_ds64,
-      /*is_unified_memory=*/is_unified);
+
+  // Check if double-buffered cross-batch read_stage_[2] ping-pong applies:
+  // multi-group sweeps with hybrid host features benefit by overlapping batch k's
+  // CPU scatter with batch k+1's GPU command execution.
+  gpu_sweep::ArenaPlan prebuilt_ap;
+  prebuilt_ap.build_static(net, plan, cfg, pre);
+  const bool use_ping_pong =
+      (prebuilt_ap.has_hybrid_host_feats && groups_to_run.size() > 1u);
+
+  if (!use_ping_pong) {
+    gpu_sweep::execute_gpu_groups_with_direct_runner(
+        net, plan, cfg, pre, max_ssbo, max_alloc, dev_local, max_wg_x,
+        groups_to_run, completed_groups, result, check_interrupt_cb,
+        [&](const gpu_sweep::ArenaPlan &ap,
+            const gpu_sweep::GpuPreparedBatchPlan &bp,
+            const gpu_sweep::DirectScatterCallback &scatter_cb) {
+          session.run_batch_and_scatter(ap, bp, scatter_cb, check_interrupt_cb);
+        },
+        /*override_b_cap=*/0u,
+        /*prebuilt_ap=*/&prebuilt_ap,
+        /*force_ds64=*/resolved_dev.force_ds64,
+        /*is_unified_memory=*/is_unified);
+    return;
+  }
+
+  // Ping-pong path: defer each batch's CPU scatter until after the next batch
+  // is submitted on the GPU so host feature extraction overlaps device compute.
+  struct PendingBatch {
+    vulkan_detail::VulkanSweepSession::DeferredReadback rb{};
+    gpu_sweep::ArenaPlan ap;
+    std::vector<size_t> batch_rows;
+    std::vector<std::pair<size_t, size_t>> finished_groups;
+    bool active = false;
+  };
+  PendingBatch pending;
+  struct PendingCleanup {
+    vulkan_detail::VulkanSweepSession *session = nullptr;
+    ~PendingCleanup() {
+      if (session != nullptr) {
+        session->wait_all_inflight_nothrow();
+      }
+    }
+  } pending_guard{&session};
+  auto commit_finished_groups =
+      [&](const std::vector<std::pair<size_t, size_t>> &fg_list) {
+        for (const auto &[group_idx, n_rows] : fg_list) {
+          completed_groups[group_idx] = 1u;
+          result.n_completed += static_cast<int>(n_rows);
+        }
+      };
+  auto flush_pending = [&]() {
+    if (!pending.active) return;
+    const auto rb = pending.rb;
+    auto ap_copy = std::move(pending.ap);
+    auto rows_copy = std::move(pending.batch_rows);
+    auto finished_copy = std::move(pending.finished_groups);
+    pending.active = false;
+    session.finish_deferred_readback(
+        rb,
+        [&](const uint32_t *out_src, const uint32_t *flags_src,
+            const uint32_t *mf_src, size_t mf_src_base_word) {
+          if (check_interrupt_cb) check_interrupt_cb();
+          gpu_sweep::scatter_results(net, plan, cfg, pre, ap_copy, rows_copy,
+                                     out_src, flags_src, mf_src, result,
+                                     mf_src_base_word);
+        },
+        /*wait_inflight=*/true);
+    commit_finished_groups(finished_copy);
+  };
+
+  struct GroupSlice {
+    size_t group_idx = 0u;
+    std::vector<size_t> rows;
+  };
+  std::vector<GroupSlice> g_slices;
+  g_slices.reserve(groups_to_run.size());
+  size_t total_rows = 0u;
+  for (size_t g : groups_to_run) {
+    const size_t base = g * static_cast<size_t>(cfg.width);
+    const size_t rem = static_cast<size_t>(cfg.n_sweep) - base;
+    const size_t active =
+        std::min<size_t>(static_cast<size_t>(cfg.width), rem);
+    GroupSlice gs;
+    gs.group_idx = g;
+    gs.rows.resize(active);
+    for (size_t l = 0u; l < active; ++l) gs.rows[l] = base + l;
+    total_rows += active;
+    g_slices.push_back(std::move(gs));
+  }
+  if (total_rows == 0u) return;
+
+  uint32_t b_cap = 0u;
+  uint32_t b_stride_dummy = 16u;
+  gpu_sweep::compute_auto_batch_cap(
+      net, plan, cfg, pre, prebuilt_ap,
+      static_cast<uint32_t>(std::min<size_t>(total_rows, 4096u)),
+      max_ssbo, max_alloc, dev_local, b_cap, b_stride_dummy, is_unified);
+  result.gpu_batch_size = static_cast<int>(b_cap);
+  result.gpu_hybrid_feature_readback = prebuilt_ap.has_hybrid_host_feats;
+
+  const uint64_t min_sb_limit =
+      std::min(max_ssbo > 0u ? max_ssbo : UINT64_MAX,
+               max_alloc > 0u ? max_alloc : UINT64_MAX);
+  auto check_plan_storage_fits = [&](const gpu_sweep::GpuPreparedBatchPlan &bp) {
+    if (min_sb_limit == UINT64_MAX) return;
+    auto check_arena = [&](const char *label, size_t words) {
+      const uint64_t bytes =
+          static_cast<uint64_t>(words) * static_cast<uint64_t>(sizeof(uint32_t));
+      if (bytes > min_sb_limit) {
+        throw std::runtime_error(
+            std::string("GPU sweep arena '") + label + "' (" +
+            std::to_string(bytes) + " B) exceeds device storage buffer limit (" +
+            std::to_string(min_sb_limit) + " B) even at B_batch=" +
+            std::to_string(bp.batch_rows.size()));
+      }
+    };
+    check_arena("static", bp.static_words.size());
+    check_arena("sim", bp.sim_total_words);
+    check_arena("mf", bp.mf_total_words);
+    check_arena("out", bp.out_total_words);
+    check_arena("flags", bp.flags_total_words);
+  };
+
+  size_t gi = 0u;
+  size_t row_off_in_group = 0u;
+  while (gi < g_slices.size()) {
+    std::vector<size_t> batch_rows;
+    std::vector<size_t> finished_groups_in_batch;
+    while (gi < g_slices.size()) {
+      const GroupSlice &gs = g_slices[gi];
+      const size_t rem_in_g = gs.rows.size() - row_off_in_group;
+      if (!batch_rows.empty() &&
+          batch_rows.size() + rem_in_g > static_cast<size_t>(b_cap)) {
+        break;
+      }
+      const size_t take = std::min<size_t>(
+          rem_in_g, static_cast<size_t>(b_cap) - batch_rows.size());
+      for (size_t k = 0u; k < take; ++k) {
+        batch_rows.push_back(gs.rows[row_off_in_group + k]);
+      }
+      row_off_in_group += take;
+      if (row_off_in_group >= gs.rows.size()) {
+        finished_groups_in_batch.push_back(gi);
+        ++gi;
+        row_off_in_group = 0u;
+      } else {
+        break;
+      }
+    }
+
+    gpu_sweep::ArenaPlan batch_ap = prebuilt_ap;
+    gpu_sweep::GpuPreparedBatchPlan batch_plan =
+        gpu_sweep::prepare_gpu_batch_plan(
+            net, plan, cfg, pre, batch_ap, batch_rows, /*b_stride=*/0u,
+            max_wg_x, resolved_dev.force_ds64);
+    check_plan_storage_fits(batch_plan);
+
+    PendingBatch prev = std::move(pending);
+    pending.active = false;
+
+    const auto next_rb = session.submit_batch_async_readback(
+        batch_ap, batch_plan, check_interrupt_cb);
+    pending.rb = next_rb;
+    pending.ap = std::move(batch_ap);
+    pending.batch_rows = std::move(batch_plan.batch_rows);
+    pending.finished_groups.clear();
+    pending.finished_groups.reserve(finished_groups_in_batch.size());
+    for (size_t fg : finished_groups_in_batch) {
+      const GroupSlice &gs = g_slices[fg];
+      pending.finished_groups.emplace_back(gs.group_idx, gs.rows.size());
+    }
+    pending.active = true;
+
+    if (prev.active) {
+      // submit_batch_async_readback() already waited on prev's GPU work before
+      // submitting pending into the alternate staging slot, so scatter prev
+      // without waiting for pending (enabling CPU/GPU ping-pong overlap).
+      session.finish_deferred_readback(
+          prev.rb,
+          [&](const uint32_t *out_src, const uint32_t *flags_src,
+              const uint32_t *mf_src, size_t mf_src_base_word) {
+            if (check_interrupt_cb) check_interrupt_cb();
+            gpu_sweep::scatter_results(net, plan, cfg, pre, prev.ap,
+                                       prev.batch_rows, out_src, flags_src,
+                                       mf_src, result, mf_src_base_word);
+          },
+          /*wait_inflight=*/false);
+      commit_finished_groups(prev.finished_groups);
+    }
+  }
+  flush_pending();
+  pending_guard.session = nullptr;
 }
 
 /// @brief Execute a batch of sweep groups on Vulkan using the default GPU context.
@@ -2321,17 +2756,15 @@ inline void execute_vulkan_dl_tape(
       pc_words_ptr, sim_total_words, mf_total_words, out_total_words,
       flags_total_words, max_wg_x, /*insert_barriers=*/true, bp);
 
-  std::vector<uint32_t> out_words(out_total_words, 0u);
+  uint32_t *out_u32 =
+      (out_dst != nullptr && out_total_words > 0u)
+          ? reinterpret_cast<uint32_t *>(out_dst)
+          : nullptr;
   gpu_sweep::ArenaPlan dummy_ap;
   std::lock_guard<std::mutex> exec_lk(ctx->exec_mu);
   vulkan_detail::VulkanSweepSession &session = ctx->get_or_create_dl_session();
-  session.run_batch(dummy_ap, bp,
-                    out_words.empty() ? nullptr : out_words.data(), nullptr,
-                    nullptr, check_interrupt_cb, /*is_dl=*/true, used_dl_mask);
-  if (out_dst != nullptr && out_total_words > 0u) {
-    std::memcpy(out_dst, out_words.data(),
-                static_cast<size_t>(out_total_words) * sizeof(float));
-  }
+  session.run_batch(dummy_ap, bp, out_u32, nullptr, nullptr, check_interrupt_cb,
+                    /*is_dl=*/true, used_dl_mask);
 }
 
 /// @brief Execute a generic 20-op DL forward/backward command tape on Vulkan using the default GPU context.

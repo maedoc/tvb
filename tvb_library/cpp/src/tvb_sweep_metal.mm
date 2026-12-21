@@ -662,20 +662,43 @@ struct MetalDeviceContext {
     }
   }
 
-  void run_batch(const gpu_sweep::ArenaPlan & /*ap*/,
+  void run_batch(const gpu_sweep::ArenaPlan &ap,
                  const gpu_sweep::GpuPreparedBatchPlan &bp, uint32_t *out_dst,
                  uint32_t *flags_dst, uint32_t *mf_dst,
                  const std::function<void()> &check_interrupt_cb,
                  bool is_dl = false, uint32_t used_dl_mask = 0u) {
+    run_batch_impl(ap, bp, out_dst, flags_dst, mf_dst, {}, check_interrupt_cb,
+                   is_dl, used_dl_mask);
+  }
+
+  void run_batch_and_scatter(
+      const gpu_sweep::ArenaPlan &ap,
+      const gpu_sweep::GpuPreparedBatchPlan &bp,
+      const gpu_sweep::DirectScatterCallback &scatter_fn,
+      const std::function<void()> &check_interrupt_cb) {
+    run_batch_impl(ap, bp, nullptr, nullptr, nullptr, scatter_fn,
+                   check_interrupt_cb, /*is_dl=*/false, /*used_dl_mask=*/0u);
+  }
+
+  void run_batch_impl(const gpu_sweep::ArenaPlan & /*ap*/,
+                      const gpu_sweep::GpuPreparedBatchPlan &bp,
+                      uint32_t *out_dst, uint32_t *flags_dst, uint32_t *mf_dst,
+                      const gpu_sweep::DirectScatterCallback &scatter_fn,
+                      const std::function<void()> &check_interrupt_cb,
+                      bool is_dl, uint32_t used_dl_mask) {
     if (bp.chunks.empty()) {
-      if (out_dst != nullptr && bp.out_total_words > 0u) {
-        std::fill_n(out_dst, bp.out_total_words, 0u);
-      }
-      if (flags_dst != nullptr && bp.flags_total_words > 0u) {
-        std::fill_n(flags_dst, bp.flags_total_words, 0u);
-      }
-      if (mf_dst != nullptr && bp.mf_total_words > 0u) {
-        std::fill_n(mf_dst, bp.mf_total_words, 0u);
+      if (scatter_fn) {
+        scatter_fn(nullptr, nullptr, nullptr, 0u);
+      } else {
+        if (out_dst != nullptr && bp.out_total_words > 0u) {
+          std::fill_n(out_dst, bp.out_total_words, 0u);
+        }
+        if (flags_dst != nullptr && bp.flags_total_words > 0u) {
+          std::fill_n(flags_dst, bp.flags_total_words, 0u);
+        }
+        if (mf_dst != nullptr && bp.mf_total_words > 0u) {
+          std::fill_n(mf_dst, bp.mf_total_words, 0u);
+        }
       }
       return;
     }
@@ -916,27 +939,43 @@ struct MetalDeviceContext {
       wait_oldest(/*run_interrupt_cb=*/has_more);
     }
 
-    if (out_dst != nullptr && out_b > 0u) {
-      std::memcpy(out_dst, static_cast<const uint8_t *>(out_buf.contents),
-                  out_b);
-    }
-    if (flags_dst != nullptr) {
-      const size_t flags_read_words =
-          std::min<size_t>(bp.b_stride, bp.flags_total_words);
-      const size_t flags_read_bytes = flags_read_words * sizeof(uint32_t);
-      if (flags_read_bytes > 0u) {
-        std::memcpy(flags_dst, static_cast<const uint8_t *>(flags_buf.contents),
-                    flags_read_bytes);
+    if (scatter_fn) {
+      const uint32_t *out_src =
+          (out_b > 0u) ? static_cast<const uint32_t *>(out_buf.contents)
+                       : nullptr;
+      const uint32_t *flags_src =
+          (flags_total_b > 0u)
+              ? static_cast<const uint32_t *>(flags_buf.contents)
+              : nullptr;
+      const uint32_t *mf_src =
+          (bp.need_hybrid_host_mf_readback && mf_total_b > 0u)
+              ? static_cast<const uint32_t *>(mf_buf.contents)
+              : nullptr;
+      scatter_fn(out_src, flags_src, mf_src, 0u);
+    } else {
+      if (out_dst != nullptr && out_b > 0u) {
+        std::memcpy(out_dst, static_cast<const uint8_t *>(out_buf.contents),
+                    out_b);
       }
-      if (bp.flags_total_words > flags_read_words) {
-        std::fill(flags_dst + flags_read_words,
-                  flags_dst + bp.flags_total_words, 0u);
+      if (flags_dst != nullptr) {
+        const size_t flags_read_words =
+            std::min<size_t>(bp.b_stride, bp.flags_total_words);
+        const size_t flags_read_bytes = flags_read_words * sizeof(uint32_t);
+        if (flags_read_bytes > 0u) {
+          std::memcpy(flags_dst,
+                      static_cast<const uint8_t *>(flags_buf.contents),
+                      flags_read_bytes);
+        }
+        if (bp.flags_total_words > flags_read_words) {
+          std::fill(flags_dst + flags_read_words,
+                    flags_dst + bp.flags_total_words, 0u);
+        }
       }
-    }
-    if (bp.need_hybrid_host_mf_readback && mf_dst != nullptr &&
-        mf_total_b > 0u) {
-      std::memcpy(mf_dst, static_cast<const uint8_t *>(mf_buf.contents),
-                  mf_total_b);
+      if (bp.need_hybrid_host_mf_readback && mf_dst != nullptr &&
+          mf_total_b > 0u) {
+        std::memcpy(mf_dst, static_cast<const uint8_t *>(mf_buf.contents),
+                    mf_total_b);
+      }
     }
   }
 };
@@ -1073,16 +1112,18 @@ void execute_metal_groups(
           : max_ssbo;
   const uint32_t max_wg_x = 65535u;
 
-  gpu_sweep::execute_gpu_groups_with_runner(
+  gpu_sweep::execute_gpu_groups_with_direct_runner(
       net, plan, cfg, pre, max_ssbo, max_alloc, dev_local, max_wg_x,
       groups_to_run, completed_groups, result, check_interrupt_cb,
       [&](const gpu_sweep::ArenaPlan &ap,
-          const gpu_sweep::GpuPreparedBatchPlan &bp, uint32_t *out_dst,
-          uint32_t *flags_dst, uint32_t *mf_dst) {
-        ctx->run_batch(ap, bp, out_dst, flags_dst, mf_dst, check_interrupt_cb);
+          const gpu_sweep::GpuPreparedBatchPlan &bp,
+          const gpu_sweep::DirectScatterCallback &scatter_cb) {
+        ctx->run_batch_and_scatter(ap, bp, scatter_cb, check_interrupt_cb);
       },
       /*override_b_cap=*/0u,
-      /*prebuilt_ap=*/nullptr);
+      /*prebuilt_ap=*/nullptr,
+      /*force_ds64=*/resolved_dev.force_ds64,
+      /*is_unified_memory=*/true);
 }
 
 void execute_metal_groups(

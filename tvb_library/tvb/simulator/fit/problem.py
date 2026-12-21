@@ -49,8 +49,6 @@ else:
 
 def _is_builtin_cpp_target(tgt: BaseTarget) -> bool:
     """Return ``True`` if *tgt* executes natively via ``_cpp.fit`` without Python overrides."""
-    if getattr(tgt, "baseline_window", None) is not None:
-        return False
     loss_attr = getattr(tgt, "loss", None)
     if isinstance(loss_attr, str) and loss_attr.strip().lower() == "rmse":
         return False
@@ -157,6 +155,8 @@ class FitProblem(ReprHTMLMixin):
         nstep: Optional[int] = None,
         burn_in: float = 0.0,
         burn_in_steps: Optional[int] = None,
+        burn_in_ms: Optional[float] = None,
+        burn_in_samples: Optional[int] = None,
         segment_length: int = 0,
         max_checkpoints: int = 0,
         worker_scratch_budget_bytes: int = 256 * 1024 * 1024,
@@ -369,10 +369,32 @@ class FitProblem(ReprHTMLMixin):
             else:
                 base_x0 = [sn.zero_states(dtype=np.float32) for sn in nets.subnets]
 
+        n_burn_args = (
+            int(burn_in_steps is not None)
+            + int(burn_in_samples is not None)
+            + int(burn_in_ms is not None)
+            + int(float(burn_in) != 0.0)
+        )
+        if n_burn_args > 1:
+            raise ValueError(
+                "Specify at most one of burn_in, burn_in_ms, burn_in_steps, or burn_in_samples."
+            )
         if burn_in_steps is not None:
             self.burn_in_steps = int(burn_in_steps)
+        elif burn_in_samples is not None:
+            raise ValueError(
+                "FitProblem does not accept burn_in_samples= (monitor output samples can differ "
+                "from integration steps across monitors). Use burn_in_steps= (integration steps) "
+                "or burn_in_ms= (milliseconds) instead."
+            )
+        elif burn_in_ms is not None:
+            if float(burn_in_ms) < 0.0:
+                raise ValueError(f"burn_in_ms must be >= 0, got {burn_in_ms!r}.")
+            self.burn_in_steps = max(0, int(round(float(burn_in_ms) / self.dt0)))
         else:
             self.burn_in_steps = max(0, int(round(float(burn_in) / self.dt0)))
+        if self.burn_in_steps < 0:
+            raise ValueError(f"burn_in_steps must be >= 0, got {self.burn_in_steps}.")
         if self.burn_in_steps >= self.n_steps:
             raise ValueError(
                 f"burn_in_steps ({self.burn_in_steps}) must be < n_steps ({self.n_steps})"
@@ -759,11 +781,13 @@ class FitProblem(ReprHTMLMixin):
                 )
         return specs
 
-    def _coerce_z_arg(self, z: Optional[Union[np.ndarray, Mapping[str, Any]]]) -> np.ndarray:
+    def _coerce_z_arg(self, z: Optional[Union[np.ndarray, Mapping[str, Any], Any]]) -> np.ndarray:
         if z is None:
             return self.initial_z()
         if isinstance(z, Mapping):
             return self.z_from_params(z)
+        if hasattr(z, "z") and not isinstance(z, np.ndarray):
+            return np.ascontiguousarray(z.z, dtype=np.float64).ravel()
         return np.ascontiguousarray(z, dtype=np.float64).ravel()
 
     def z_from_params(
@@ -1127,8 +1151,12 @@ class FitProblem(ReprHTMLMixin):
             return t_arr, a5
 
         traces: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
-        if hasattr(sweep_result, "monitor_outputs"):
-            mon_outs = list(sweep_result.monitor_outputs)
+        if hasattr(sweep_result, "take_monitor_outputs") or hasattr(sweep_result, "monitor_outputs"):
+            mon_outs = list(
+                sweep_result.take_monitor_outputs()
+                if hasattr(sweep_result, "take_monitor_outputs")
+                else sweep_result.monitor_outputs
+            )
             n_sw_raw = int(getattr(sweep_result, "n_sweep", 0))
             n_comp = int(getattr(sweep_result, "n_completed", n_sw_raw))
             n_sw = min(n_sw_raw, n_comp) if hasattr(sweep_result, "n_sweep") else n_comp
@@ -1349,23 +1377,87 @@ class FitProblem(ReprHTMLMixin):
             "top_z": top_z,
         }
 
+    def _sobol_coord_bounds(
+        self,
+        z_base: np.ndarray,
+    ) -> Tuple[Dict[str, Tuple[float, float]], Dict[str, Tuple[int, Optional[Any]]]]:
+        frozen = set(getattr(self, "frozen_indices", ()))
+        bounds: Dict[str, Tuple[float, float]] = {}
+        coord_meta: Dict[str, Tuple[int, Optional[Any]]] = {}
+        for idx in range(self.dim):
+            if idx in frozen:
+                continue
+            key = f"z_{idx}"
+            slot = next((sl for sl in self.layout.slots if sl.z_start <= idx < sl.z_stop), None)
+            bij = getattr(slot, "bijector", None) if slot is not None else None
+            lo = getattr(bij, "lo", None)
+            hi = getattr(bij, "hi", None)
+            has_box = (
+                lo is not None
+                and hi is not None
+                and math.isfinite(float(lo))
+                and math.isfinite(float(hi))
+                and float(hi) > float(lo)
+            )
+            if has_box:
+                bounds[key] = (float(lo), float(hi))
+                coord_meta[key] = (idx, bij)
+            else:
+                z_i = float(z_base[idx])
+                bounds[key] = (z_i - 1.0, z_i + 1.0)
+                coord_meta[key] = (idx, None)
+        return bounds, coord_meta
+
+    def _generate_sobol_starts(self, n_starts: int, seed: int) -> List[np.ndarray]:
+        from .analysis import sample_parameter_space
+
+        n_s = int(n_starts)
+        if n_s < 1:
+            raise ValueError(f"n_starts must be >= 1, got {n_starts}.")
+        z_base = self.initial_z()
+        bounds, coord_meta = self._sobol_coord_bounds(z_base)
+        if not bounds:
+            return [z_base.copy() for _ in range(n_s)]
+        sampled = sample_parameter_space(bounds, n_s, mode="sobol", seed=seed)
+        starts_out: List[np.ndarray] = []
+        for s_idx in range(n_s):
+            z_row = z_base.copy()
+            for key, (idx, bij) in coord_meta.items():
+                val = float(sampled[key][s_idx])
+                if bij is None:
+                    z_row[idx] = val
+                else:
+                    inv = bij.inverse(np.array([val], dtype=np.float64))
+                    z_row[idx] = float(np.asarray(inv).ravel()[0])
+            starts_out.append(z_row)
+        return starts_out
+
     def multi_start(
         self,
         optimizer: Any,
-        starts: Sequence[Union[np.ndarray, Mapping[str, Any]]],
+        starts: Optional[Sequence[Union[np.ndarray, Mapping[str, Any], Any]]] = None,
         *,
+        n_starts: int = 8,
+        seed: int = 42,
         n_steps: int = 100,
         callback: Optional[Callable[[int, int, float, np.ndarray], Any]] = None,
         **run_kwargs: Any,
     ) -> Any:
-        """Run *optimizer* from multiple starting points and return the best ``FitResult``."""
-        start_list = list(starts)
+        """Run *optimizer* from multiple starting points and return the best ``FitResult``.
+
+        When ``starts`` is ``None``, draws ``n_starts`` Sobol starting points
+        within parameter bounds (using ``seed``).
+        """
+        start_list = (
+            self._generate_sobol_starts(n_starts, seed) if starts is None else list(starts)
+        )
         if not start_list:
             raise ValueError("multi_start requires at least one starting point.")
         all_results: List[Any] = []
         losses: List[float] = []
         best_idx = 0
         best_loss = float("inf")
+        any_finite = False
         for s_idx, s_val in enumerate(start_list):
             z0 = self._coerce_z_arg(s_val)
             cb_s = (
@@ -1380,6 +1472,13 @@ class FitProblem(ReprHTMLMixin):
             if math.isfinite(lv) and lv < best_loss:
                 best_loss = lv
                 best_idx = s_idx
+                any_finite = True
+        if not any_finite:
+            warnings.warn(
+                "multi_start: all starting points produced non-finite loss; returning start 0.",
+                UserWarning,
+                stacklevel=2,
+            )
         best_res = all_results[best_idx]
         best_res.extra = dict(best_res.extra or {})
         best_res.extra["all_results"] = all_results

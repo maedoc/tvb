@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from scipy import signal
@@ -110,20 +110,46 @@ def compute_bandpower(
     return out
 
 
-def _fit_one_over_f_1d(log_f: np.ndarray, log_p: np.ndarray, peak_z: float) -> Tuple[np.ndarray, float, float]:
+def _build_fit_keep_mask(
+    freqs_fit: np.ndarray,
+    exclude_bands: Optional[Sequence[Tuple[float, float]]],
+) -> np.ndarray:
+    keep = np.ones(freqs_fit.size, dtype=bool)
+    if not exclude_bands:
+        return keep
+    for lo, hi in exclude_bands:
+        keep &= ~((freqs_fit >= float(lo)) & (freqs_fit <= float(hi)))
+    return keep
+
+
+def _fit_one_over_f_1d(
+    log_f: np.ndarray,
+    log_p: np.ndarray,
+    peak_z: float,
+    base_mask: np.ndarray,
+) -> Tuple[np.ndarray, float, float, float]:
     """Two-pass robust linear regression in log10-log10 space to separate 1/f background."""
+    eff_base = base_mask & np.isfinite(log_p)
+    if np.count_nonzero(eff_base) < 3:
+        raise ValueError("Need at least 3 finite unexcluded frequency bins for 1/f detrending.")
     design = np.column_stack([log_f, np.ones_like(log_f)])
-    slope1, intercept1 = np.linalg.lstsq(design, log_p, rcond=None)[0]
+    slope1, intercept1 = np.linalg.lstsq(design[eff_base], log_p[eff_base], rcond=None)[0]
     resid1 = log_p - (slope1 * log_f + intercept1)
-    mad = float(np.median(np.abs(resid1 - np.median(resid1))))
-    scale = max(1.4826 * mad, float(np.std(resid1)) * 0.25, 1e-12)
-    keep = resid1 <= (float(peak_z) * scale)
+    r_base = resid1[eff_base]
+    mad = float(np.median(np.abs(r_base - np.median(r_base))))
+    scale = max(1.4826 * mad, float(np.std(r_base)) * 0.25, 1e-12)
+    keep = eff_base & (resid1 <= (float(peak_z) * scale))
     if np.count_nonzero(keep) >= 3:
         slope2, intercept2 = np.linalg.lstsq(design[keep], log_p[keep], rcond=None)[0]
     else:
         slope2, intercept2 = slope1, intercept1
-    resid = log_p - (slope2 * log_f + intercept2)
-    return resid, float(slope2), float(intercept2)
+    aperiodic = slope2 * log_f + intercept2
+    resid = log_p - aperiodic
+    lp_b = log_p[eff_base]
+    ss_res = float(np.sum((lp_b - aperiodic[eff_base]) ** 2))
+    ss_tot = float(np.sum((lp_b - np.mean(lp_b)) ** 2))
+    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 1e-30 else 0.0
+    return resid, float(slope2), float(intercept2), float(r2)
 
 
 def detrend_one_over_f(
@@ -131,13 +157,20 @@ def detrend_one_over_f(
     psd: np.ndarray,
     *,
     fit_range: Optional[Tuple[float, float]] = None,
+    exclude_bands: Optional[Sequence[Tuple[float, float]]] = None,
     peak_z: float = 1.0,
     axis: int = 0,
-) -> Tuple[np.ndarray, Union[float, np.ndarray], Union[float, np.ndarray]]:
+    return_info: bool = False,
+) -> Union[
+    Tuple[np.ndarray, Union[float, np.ndarray], Union[float, np.ndarray]],
+    Tuple[np.ndarray, Union[float, np.ndarray], Union[float, np.ndarray], Dict[str, Any]],
+]:
     """Remove aperiodic 1/f background via two-pass linear log10-log10 regression.
 
     Returns ``(detrended_log10_psd, slope, intercept)`` restricted to the fitted
-    frequency mask (all ``freqs > 0`` when ``fit_range`` is omitted).
+    frequency mask (all ``freqs > 0`` when ``fit_range`` is omitted). When
+    ``return_info=True``, returns a 4-tuple appending
+    ``info = {"r2", "freqs", "periodic", "aperiodic_log10"}``.
     """
     f = np.asarray(freqs, dtype=np.float64).ravel()
     p = np.asarray(psd, dtype=np.float64)
@@ -147,20 +180,47 @@ def detrend_one_over_f(
         mask = f > 0.0
     if np.count_nonzero(mask) < 3:
         raise ValueError("Need at least 3 positive frequency bins inside fit_range for 1/f detrending.")
-    log_f = np.log10(f[mask])
+    f_fit = f[mask]
+    base_mask = _build_fit_keep_mask(f_fit, exclude_bands)
+    if np.count_nonzero(base_mask) < 3:
+        raise ValueError("Need at least 3 unexcluded frequency bins for 1/f detrending.")
+    log_f = np.log10(f_fit)
     p_sub = np.maximum(np.compress(mask, p, axis=axis), 1e-30)
     log_p = np.log10(p_sub)
     if p.ndim == 1:
-        return _fit_one_over_f_1d(log_f, log_p, peak_z)
+        resid, slope, intercept, r2 = _fit_one_over_f_1d(log_f, log_p, peak_z, base_mask)
+        if not return_info:
+            return resid, slope, intercept
+        return resid, slope, intercept, {
+            "r2": r2,
+            "freqs": f_fit,
+            "periodic": np.power(10.0, resid),
+            "aperiodic_log10": slope * log_f + intercept,
+        }
     moved = np.moveaxis(log_p, axis, 0)
     flat = moved.reshape(moved.shape[0], -1)
     resid_flat = np.empty_like(flat)
     slopes = np.empty(flat.shape[1], dtype=np.float64)
     intercepts = np.empty(flat.shape[1], dtype=np.float64)
+    r2s = np.empty(flat.shape[1], dtype=np.float64)
     for col in range(flat.shape[1]):
-        resid_flat[:, col], slopes[col], intercepts[col] = _fit_one_over_f_1d(log_f, flat[:, col], peak_z)
+        resid_flat[:, col], slopes[col], intercepts[col], r2s[col] = _fit_one_over_f_1d(
+            log_f, flat[:, col], peak_z, base_mask
+        )
     resid = np.moveaxis(resid_flat.reshape(moved.shape), 0, axis)
-    return resid, slopes.reshape(moved.shape[1:]), intercepts.reshape(moved.shape[1:])
+    slopes_out = slopes.reshape(moved.shape[1:])
+    intercepts_out = intercepts.reshape(moved.shape[1:])
+    if not return_info:
+        return resid, slopes_out, intercepts_out
+    aperiodic = np.moveaxis(
+        (log_f[:, None] * slopes[None, :] + intercepts[None, :]).reshape(moved.shape), 0, axis
+    )
+    return resid, slopes_out, intercepts_out, {
+        "r2": r2s.reshape(moved.shape[1:]),
+        "freqs": f_fit,
+        "periodic": np.power(10.0, resid),
+        "aperiodic_log10": aperiodic,
+    }
 
 
 __all__ = [
