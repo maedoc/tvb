@@ -967,14 +967,18 @@ void render_plot2d_scene(const char* id,
   if (scene.has_heatmap && scene.heatmap.rows > 0 && scene.heatmap.cols > 0) {
     ImPlot::PushColormap(scene.heatmap.diverging ? ImPlotColormap_RdBu : ImPlotColormap_Viridis);
   }
-  if (ImPlot::BeginPlot(title.c_str(), ImVec2(-1, height))) {
+  const bool has_hm = scene.has_heatmap && scene.heatmap.rows > 0 && scene.heatmap.cols > 0 &&
+                      scene.heatmap.values.size() >=
+                          static_cast<size_t>(scene.heatmap.rows) * static_cast<size_t>(scene.heatmap.cols);
+  const float avail_w = ImGui::GetContentRegionAvail().x;
+  const bool show_cbar = has_hm && avail_w > 240.0f;
+  const float plot_w = show_cbar ? std::max(140.0f, avail_w - 64.0f) : -1.0f;
+  if (ImPlot::BeginPlot(title.c_str(), ImVec2(plot_w, height))) {
     ImPlot::SetupAxes(scene.x_label.c_str(), scene.y_label.c_str());
     ImPlot::SetupAxesLimits(scene.x_min, scene.x_max, scene.y_min, scene.y_max, ImPlotCond_Once);
 
     // 0. Optional Heatmap backdrop (FC, FCD, PSE, Coherence, Wavelet, Weights)
-    if (scene.has_heatmap && scene.heatmap.rows > 0 && scene.heatmap.cols > 0 &&
-        scene.heatmap.values.size() >=
-            static_cast<size_t>(scene.heatmap.rows) * static_cast<size_t>(scene.heatmap.cols)) {
+    if (has_hm) {
       ImPlot::PlotHeatmap("##hm", scene.heatmap.values.data(),
                           scene.heatmap.rows, scene.heatmap.cols,
                           scene.heatmap.vmin, scene.heatmap.vmax, nullptr,
@@ -1010,11 +1014,35 @@ void render_plot2d_scene(const char* id,
                          ImPlotSpec(ImPlotProp_LineColor, col, ImPlotProp_LineWeight, pl.width));
       } else {
         const ImU32 ucol = ImGui::ColorConvertFloat4ToU32(col);
-        for (size_t k = 0; k + 1 < pl.xs.size(); k += 2) {
+        ImPlot::PushPlotClipRect();
+        constexpr float kDashLen = 7.0f;
+        constexpr float kGapLen = 5.0f;
+        const float cycle = kDashLen + kGapLen;
+        float dist_in_cycle = 0.0f;
+        for (size_t k = 0; k + 1 < pl.xs.size(); ++k) {
           const ImVec2 p0 = ImPlot::PlotToPixels(pl.xs[k], pl.ys[k]);
           const ImVec2 p1 = ImPlot::PlotToPixels(pl.xs[k + 1], pl.ys[k + 1]);
-          dl->AddLine(p0, p1, ucol, pl.width);
+          const float dx = p1.x - p0.x;
+          const float dy = p1.y - p0.y;
+          const float seg_len = std::sqrt(dx * dx + dy * dy);
+          if (seg_len < 1e-3f) continue;
+          const float ux = dx / seg_len;
+          const float uy = dy / seg_len;
+          float s = 0.0f;
+          while (s < seg_len) {
+            const float rem_in_cycle = cycle - dist_in_cycle;
+            const bool drawing = dist_in_cycle < kDashLen;
+            const float step = std::min(seg_len - s, drawing ? (kDashLen - dist_in_cycle) : rem_in_cycle);
+            if (drawing && step > 0.25f) {
+              dl->AddLine(ImVec2(p0.x + ux * s, p0.y + uy * s),
+                          ImVec2(p0.x + ux * (s + step), p0.y + uy * (s + step)),
+                          ucol, pl.width);
+            }
+            s += step;
+            dist_in_cycle = std::fmod(dist_in_cycle + step, cycle);
+          }
         }
+        ImPlot::PopPlotClipRect();
         if (!pl.label.empty()) {
           ImPlot::PlotDummy(pl.label.c_str(),
                             ImPlotSpec(ImPlotProp_LineColor, col, ImPlotProp_LineWeight, pl.width));
@@ -1064,6 +1092,10 @@ void render_plot2d_scene(const char* id,
     }
 
     ImPlot::EndPlot();
+  }
+  if (show_cbar) {
+    ImGui::SameLine(0.0f, 4.0f);
+    ImPlot::ColormapScale("##hm_scale", scene.heatmap.vmin, scene.heatmap.vmax, ImVec2(58.0f, height));
   }
   if (scene.has_heatmap && scene.heatmap.rows > 0 && scene.heatmap.cols > 0) {
     ImPlot::PopColormap();
@@ -1138,6 +1170,7 @@ void render_workbench_panel(
       if (!pvals.is_object()) pvals = nlohmann::json::object();
 
       for (const auto& p : spec->params) {
+        if (!tvb::workbench::is_param_visible(p, pvals, spec)) continue;
         if (!pvals.contains(p.name)) pvals[p.name] = p.default_value;
         ImGui::PushID(p.name.c_str());
         if (p.kind == tvb::workbench::ParamKind::Float) {
@@ -1178,9 +1211,7 @@ void render_workbench_panel(
           if (ImGui::BeginCombo(p.label.c_str(), preview.c_str())) {
             if (ImGui::Selectable("(Auto: latest)", cur.empty())) pvals[p.name] = "";
             for (const auto& r : project_records) {
-              const bool match = p.datatype_filter.empty() ||
-                                 r.type.find(p.datatype_filter) != std::string::npos ||
-                                 (p.datatype_filter == "MosaicConfig" && r.type.find("Mosaic") != std::string::npos);
+              const bool match = tvb::workbench::datatype_matches_filter(r.type, p.datatype_filter);
               if (!match) continue;
               if (ImGui::Selectable((r.title + " [" + r.type + "]##" + r.gid).c_str(), r.gid == cur)) {
                 pvals[p.name] = r.gid;

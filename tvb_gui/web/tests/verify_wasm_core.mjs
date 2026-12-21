@@ -308,7 +308,10 @@ try {
     0.2,
     0,
     0,
-    -1
+    -1,
+    '',
+    'Auto',
+    0
   );
   assert.ok(mesh && mesh.triVertices instanceof Float32Array && mesh.triVertices.length > 0, 'triVertices Float32Array missing');
   assert.ok(mesh.triIndices instanceof Uint32Array && mesh.triIndices.length > 0, 'triIndices Uint32Array missing');
@@ -339,9 +342,89 @@ try {
     0.2,
     0,
     0,
-    1
+    1,
+    '',
+    'Auto',
+    0
   );
   assert.ok(staticMesh && staticMesh.nTime === 0 && staticMesh.triVertices.length > 0, 'Static mesh build failed');
+
+  // Verify scalar_map_gid eigenmode mesh build (scalarLabel non-empty + static color update)
+  const eigCellId = Module.sessionAddCell(
+    handle,
+    'surface.eigenmodes',
+    JSON.stringify({ source: 'Connectome', n_modes: 4, active_mode: 1 }),
+    '',
+    false
+  );
+  Module.sessionRunCell(handle, eigCellId, false, false);
+  pumpUntilIdle(handle);
+  snap = JSON.parse(Module.sessionSnapshotJson(handle));
+  const eigCell = snap.cells.find((c) => c.id === eigCellId);
+  assert.equal(eigCell?.state, 'clean', `surface.eigenmodes failed: ${eigCell?.error}`);
+  const scalarMapGid = eigCell?.payload?.scalar_map_gid || eigCell?.output_gids?.[0] || '';
+  assert.ok(scalarMapGid, 'surface.eigenmodes must produce a scalar_map_gid');
+  const scalarMesh = Module.buildBrainMesh(
+    handle,
+    'verify_scalar',
+    surfDt.gid,
+    rmDt.gid,
+    connDt.gid,
+    '',
+    '',
+    tsDt.gid,
+    '',
+    0,
+    false,
+    true,
+    true,
+    0.2,
+    0,
+    0,
+    -1,
+    scalarMapGid,
+    'ScalarMap',
+    0
+  );
+  assert.ok(scalarMesh && scalarMesh.nTime === 0 && scalarMesh.triVertices.length > 0, 'ScalarMap mesh build failed');
+  assert.ok(typeof scalarMesh.scalarLabel === 'string' && scalarMesh.scalarLabel.length > 0, 'ScalarMap scalarLabel must be non-empty');
+  const scalarUpdated = Module.updateBrainMeshColors(handle, 'verify_scalar', 0, 0, 2);
+  assert.ok(scalarUpdated instanceof Float32Array && scalarUpdated.length === scalarMesh.triVertices.length, 'Static ScalarMap updateBrainMeshColors must return valid Float32Array');
+
+  // Verify model.custom_expr runtime catalog lookup
+  const customCellId = Module.sessionAddCell(
+    handle,
+    'model.custom_expr',
+    JSON.stringify({ preset: 'FitzHughNagumo', model_name: 'CustomFHNVerify' }),
+    '',
+    false
+  );
+  Module.sessionRunCell(handle, customCellId, false, false);
+  pumpUntilIdle(handle);
+  snap = JSON.parse(Module.sessionSnapshotJson(handle));
+  const customCell = snap.cells.find((c) => c.id === customCellId);
+  assert.equal(customCell?.state, 'clean', `model.custom_expr failed: ${customCell?.error}`);
+  const customCatalog = JSON.parse(Module.modelCatalogParamsJson('CustomFHNVerify'));
+  assert.ok(Array.isArray(customCatalog) && customCatalog.length > 0, 'modelCatalogParamsJson must return runtime params for model.custom_expr');
+
+  // Verify 76-region fit.sparse_ec (in fresh session so no 16-region TS auto-binds)
+  const conn76Gid = Module.createSyntheticConnectivity(handle, projectId, 'Synth76', 76, 0.25);
+  assert.ok(conn76Gid, 'createSyntheticConnectivity(76) must succeed');
+  const ec76CellId = Module.sessionAddCell(
+    handle,
+    'fit.sparse_ec',
+    JSON.stringify({ conn_gid: conn76Gid, target_fc_gid: '', ts_gid: '', l1_lambda: 0.02, apply_homeostasis: true, max_iters: 20 }),
+    '',
+    false
+  );
+  Module.sessionSetCellBinding(handle, ec76CellId, 'ts_gid', '');
+  Module.sessionSetCellBinding(handle, ec76CellId, 'target_fc_gid', '');
+  Module.sessionRunCell(handle, ec76CellId, false, false);
+  pumpUntilIdle(handle);
+  snap = JSON.parse(Module.sessionSnapshotJson(handle));
+  const ec76Cell = snap.cells.find((c) => c.id === ec76CellId);
+  assert.equal(ec76Cell?.state, 'clean', `76-region fit.sparse_ec failed: ${ec76Cell?.error}`);
+  assert.ok((ec76Cell?.scenes?.length ?? 0) >= 1, '76-region fit.sparse_ec must emit >=1 Plot2DScene');
 
   // Verify sessionNew cancels any queued pending tasks cleanly
   Module.sessionAddCell(handle, 'sim.run_mosaic', JSON.stringify({ length_ms: 200.0 }), '', true);

@@ -329,6 +329,28 @@ export interface ConnectivityRegionInfo {
   selected: boolean;
 }
 
+export interface BuildBrainMeshOpts {
+  cellId: string;
+  surfGid: string;
+  rmGid: string;
+  connGid: string;
+  sensGid: string;
+  tractsGid: string;
+  tsGid: string;
+  mosaicJson: string;
+  mode: number;
+  splitHemi: boolean;
+  showEdges: boolean;
+  showBorders: boolean;
+  edgeThresh: number;
+  timeIdx: number;
+  stateVarIdx: number;
+  selectedRegion: number;
+  scalarMapGid?: string;
+  overlayMode?: string;
+  scalarRow?: number;
+}
+
 export interface BrainMeshPayload {
   triVertices: Float32Array;
   triIndices: Uint32Array;
@@ -342,6 +364,75 @@ export interface BrainMeshPayload {
   nStateVars: number;
   nVertices: number;
   regionLabels: string[];
+  scalarLabel?: string;
+}
+
+export function stripIndexSuffix(t: string): string {
+  return t.length > 5 && t.endsWith('Index') ? t.slice(0, -5) : t;
+}
+
+export function isMatrixAnalysisType(raw: string): boolean {
+  const t = stripIndexSuffix(raw);
+  return (
+    t === 'MatrixAnalysis' ||
+    t === 'CorrelationCoefficients' ||
+    t === 'FcdMatrix' ||
+    t === 'Fcd' ||
+    t === 'CrossCorrelation' ||
+    t === 'FourierSpectrum' ||
+    t === 'CoherenceSpectrum' ||
+    t === 'WaveletCoefficients' ||
+    t === 'PrincipalComponents' ||
+    t === 'ConnectivityMeasure' ||
+    t === 'MultiscaleEntropy' ||
+    t === 'KuramotoMetastability' ||
+    t === 'EvokedComplexity' ||
+    t === 'SurfaceScalarMap' ||
+    t === 'RegionalScalarMap' ||
+    t === 'GeometricEigenmodes'
+  );
+}
+
+export function datatypeMatchesFilter(actualType: string, filter: string): boolean {
+  if (!filter) return true;
+  if (!actualType) return false;
+  if (filter.includes('|')) {
+    return filter
+      .split('|')
+      .map((part) => part.trim())
+      .some((part) => part.length > 0 && datatypeMatchesFilter(actualType, part));
+  }
+  const a = stripIndexSuffix(actualType);
+  const f = stripIndexSuffix(filter);
+  if (a === f || actualType === filter) return true;
+  if (f === 'DynamicsRange' || f === 'DynamicalRegime') {
+    return a === 'DynamicsRange' || a === 'DynamicalRegime';
+  }
+  if (f === 'ParameterSpace' || f === 'FeaturePipeline' || f === 'FitWarmStart') {
+    return a === f;
+  }
+  if (f === 'MosaicConfig' || f === 'MosaicNetwork') {
+    return a === 'MosaicConfig' || a === 'MosaicNetwork' || a.includes('Mosaic');
+  }
+  if (f === 'TimeSeries') {
+    return a.includes('TimeSeries');
+  }
+  if (f === 'MatrixAnalysis') {
+    return isMatrixAnalysisType(a);
+  }
+  if (f === 'PseSweepGroup' || f === 'DataTypeGroup') {
+    return a === 'PseSweepGroup' || a === 'DataTypeGroup';
+  }
+  if (f === 'Sensors') {
+    return a.includes('Sensors');
+  }
+  if (f === 'Surface') {
+    return a.includes('Surface') && !a.includes('Projection') && !a.includes('TimeSeries');
+  }
+  if (f === 'Connectivity') {
+    return a === 'Connectivity';
+  }
+  return a.includes(f);
 }
 
 export function formatBytes(bytes: number): string {

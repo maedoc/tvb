@@ -497,7 +497,7 @@ fun ModelParamEditorSheet(
     }
 }
 
-// MARK: - 4. Fuzzy Parameter Space Picker Sheet (`param.space`)
+// MARK: - 4. Fuzzy Parameter Space & Fit Parameter Picker Sheet (`param.space`, `fit.*`)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -506,15 +506,68 @@ fun ParamSpacePickerSheet(
     viewModel: TvbViewModel,
     onDismiss: () -> Unit
 ) {
-    val available = remember(cell) { AvailableParamItem.parse(cell) }
-    var activeAxis by remember { mutableIntStateOf(0) }
-    var query by remember { mutableStateOf("") }
+    val isFitBayesian = cell.toolId == "fit.bayesian_posterior"
+    val isFitSingle = cell.toolId == "fit.run_adjoint" || cell.toolId == "fit.score_sweep"
+    val isFitTool = isFitBayesian || isFitSingle
+    val isParamSpace = cell.toolId == "param.space"
 
-    val currentKey = remember(cell, activeAxis) {
-        cell.params["axis${activeAxis}_key"].stringVal().orEmpty()
+    var available by remember(cell.id) { mutableStateOf(AvailableParamItem.parse(cell)) }
+    var loading by remember(cell.id) { mutableStateOf(true) }
+    var activeAxis by remember(cell.id) { mutableIntStateOf(0) }
+    var query by remember(cell.id) { mutableStateOf("") }
+
+    LaunchedEffect(cell.id, cell.toolId) {
+        loading = true
+        available = if (isFitTool) {
+            val modelName = resolveModelName(cell)
+            val base = mutableListOf(
+                AvailableParamItem(
+                    key = "coupling_scale",
+                    description = "Global projection coupling multiplier",
+                    defaultVal = 1.0,
+                    lo = 0.1,
+                    hi = 3.0
+                ),
+                AvailableParamItem(
+                    key = "cv",
+                    description = "Axonal conduction velocity (mm/ms)",
+                    defaultVal = 4.0,
+                    lo = 1.0,
+                    hi = 12.0
+                )
+            )
+            val cat = viewModel.modelCatalogParams(modelName)
+            for (mp in cat) {
+                val lo = if (mp.hi > mp.lo) mp.lo else mp.defaultVal - 2.0
+                val hi = if (mp.hi > mp.lo) mp.hi else mp.defaultVal + 2.0
+                base.add(
+                    AvailableParamItem(
+                        key = "model.${mp.name}",
+                        description = mp.doc.ifBlank { mp.label },
+                        defaultVal = mp.defaultVal,
+                        lo = lo,
+                        hi = hi
+                    )
+                )
+            }
+            base
+        } else {
+            val loaded = viewModel.availableSweepParams(cell.id)
+            if (loaded.isNotEmpty()) loaded else AvailableParamItem.parse(cell)
+        }
+        loading = false
+    }
+
+    val keyField = when {
+        isFitBayesian -> if (activeAxis == 0) "param0_key" else "param1_key"
+        isFitSingle -> "param_path"
+        else -> "axis${activeAxis}_key"
+    }
+    val currentKey = remember(cell, keyField) {
+        cell.params[keyField].stringVal().orEmpty()
     }
     val currentDist = remember(cell, activeAxis) {
-        cell.params["axis${activeAxis}_dist"].stringVal() ?: "uniform"
+        cell.params["axis${activeAxis}_dist"].stringVal() ?: "Uniform"
     }
     val seedFromDyn = remember(cell) {
         cell.params["seed_from_dyn"].boolVal() ?: true
@@ -528,6 +581,12 @@ fun ParamSpacePickerSheet(
         }
     }
 
+    val title = when {
+        isFitBayesian -> "Pick Fit Parameter $activeAxis"
+        isFitSingle -> "Pick Fit Parameter"
+        else -> "Configure Parameter Space"
+    }
+
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
@@ -537,80 +596,97 @@ fun ParamSpacePickerSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "Configure Parameter Space",
+                text = title,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold
             )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilterChip(
-                    selected = activeAxis == 0,
-                    onClick = { activeAxis = 0 },
-                    label = { Text("Axis 0") }
-                )
-                FilterChip(
-                    selected = activeAxis == 1,
-                    onClick = { activeAxis = 1 },
-                    label = { Text("Axis 1") }
-                )
-                Spacer(Modifier.weight(1f))
-                Text("Bifurcation Seed", style = MaterialTheme.typography.labelSmall)
-                Switch(
-                    checked = seedFromDyn,
-                    onCheckedChange = { enabled ->
-                        viewModel.setCellParam(cell.id, "seed_from_dyn", if (enabled) "true" else "false")
+            if (isParamSpace || isFitBayesian) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = activeAxis == 0,
+                        onClick = { activeAxis = 0 },
+                        label = { Text(if (isFitBayesian) "Param 0" else "Axis 0") }
+                    )
+                    FilterChip(
+                        selected = activeAxis == 1,
+                        onClick = { activeAxis = 1 },
+                        label = { Text(if (isFitBayesian) "Param 1" else "Axis 1") }
+                    )
+                    if (isParamSpace) {
+                        Spacer(Modifier.weight(1f))
+                        Text("Bifurcation Seed", style = MaterialTheme.typography.labelSmall)
+                        Switch(
+                            checked = seedFromDyn,
+                            onCheckedChange = { enabled ->
+                                viewModel.setCellParam(cell.id, "seed_from_dyn", if (enabled) "true" else "false")
+                            }
+                        )
                     }
-                )
+                }
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                for (dist in listOf("uniform", "normal", "truncated_normal")) {
-                    FilterChip(
-                        selected = currentDist == dist,
-                        onClick = {
-                            viewModel.setCellParam(cell.id, "axis${activeAxis}_dist", Json.encodeToString(dist))
-                        },
-                        label = { Text(dist) }
-                    )
+            if (isParamSpace) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    for (dist in listOf("Uniform", "LogNormal", "Normal")) {
+                        FilterChip(
+                            selected = currentDist == dist,
+                            onClick = {
+                                viewModel.setCellParam(cell.id, "axis${activeAxis}_dist", Json.encodeToString(dist))
+                            },
+                            label = { Text(dist) }
+                        )
+                    }
                 }
             }
 
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("Search sweep/prior parameter keys…") },
+                placeholder = { Text("Search parameter keys (e.g. coupling, cv, eta, tau)…") },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
 
-            if (activeAxis == 1) {
+            if ((isParamSpace || isFitBayesian) && activeAxis == 1) {
                 AssistChip(
                     onClick = {
                         val patch = buildJsonObject {
-                            put("axis1_key", "none")
-                            put("axis1_lo", 0.0)
-                            put("axis1_hi", 0.0)
+                            if (isFitBayesian) {
+                                put("param1_key", "none")
+                            } else {
+                                put("axis1_key", "none")
+                                put("axis1_lo", 0.0)
+                                put("axis1_hi", 0.0)
+                            }
                         }
                         viewModel.setCellParams(cell.id, Json.encodeToString(patch))
                         onDismiss()
                     },
-                    label = { Text("Disable Axis 1 (1D Sweep / Prior)") }
+                    label = { Text(if (isFitBayesian) "Disable Param 1 (1D Fit)" else "Disable Axis 1 (1D Sweep / Prior)") }
                 )
             }
 
-            if (filtered.isEmpty()) {
+            if (loading) {
                 Text(
-                    "Run upstream Mosaic cell first to populate sweepable parameters.",
+                    "Loading available parameters…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else if (filtered.isEmpty()) {
+                Text(
+                    if (isFitTool) "No matching model parameters."
+                    else "Run upstream Mosaic cell first to populate sweepable parameters.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -622,11 +698,26 @@ fun ParamSpacePickerSheet(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    // Reset lo/hi to 0.0 so C++ param.space auto-adopts physiological or bifurcation-seeded bounds.
                                     val patch = buildJsonObject {
-                                        put("axis${activeAxis}_key", item.key)
-                                        put("axis${activeAxis}_lo", 0.0)
-                                        put("axis${activeAxis}_hi", 0.0)
+                                        when {
+                                            isFitBayesian -> {
+                                                put(keyField, item.key)
+                                            }
+                                            cell.toolId == "fit.score_sweep" -> {
+                                                put("param_path", item.key)
+                                                put("p_min", item.lo)
+                                                put("p_max", item.hi)
+                                            }
+                                            cell.toolId == "fit.run_adjoint" -> {
+                                                put("param_path", item.key)
+                                            }
+                                            else -> {
+                                                // Reset lo/hi to 0.0 so C++ param.space auto-adopts physiological or bifurcation-seeded bounds.
+                                                put("axis${activeAxis}_key", item.key)
+                                                put("axis${activeAxis}_lo", 0.0)
+                                                put("axis${activeAxis}_hi", 0.0)
+                                            }
+                                        }
                                     }
                                     viewModel.setCellParams(cell.id, Json.encodeToString(patch))
                                     onDismiss()

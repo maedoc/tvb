@@ -1,6 +1,7 @@
 package org.thevirtualbrain.studio
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -15,6 +16,9 @@ import org.thevirtualbrain.studio.model.QueueSnapshot
 import org.thevirtualbrain.studio.model.SessionCellModel
 import org.thevirtualbrain.studio.model.SessionSnapshot
 import org.thevirtualbrain.studio.model.TVBDatatypeMatching
+import org.thevirtualbrain.studio.model.ToolParamSpecModel
+import org.thevirtualbrain.studio.model.ToolSpecModel
+import org.thevirtualbrain.studio.model.isParamVisible
 import org.thevirtualbrain.studio.ui.compressIndexRanges
 import org.thevirtualbrain.studio.ui.modelParamsDictKeyForTool
 
@@ -228,5 +232,66 @@ class TvbModelsTest {
         assertEquals(43L, snap.queued[0].jobId)
         assertEquals(1, snap.recentHistory.size)
         assertEquals("FC Matrix", snap.recentHistory[0].title)
+    }
+
+    @Test
+    fun visibleWhen_andMultiline_decodeAndEvaluate() {
+        val raw = """
+            {
+              "id": "fit.bayesian_posterior",
+              "title": "Bayesian Fit",
+              "params": [
+                {"name": "method", "kind": "enum", "default": "Laplace", "choices": ["Laplace", "NUTS"]},
+                {"name": "n_chains", "kind": "int", "default": 2, "visible_when": {"param": "method", "values": ["NUTS", "Pathfinder"], "negate": false}},
+                {"name": "notes", "kind": "string", "multiline": true, "visible_when": {"param": "method", "values": ["Laplace"], "negate": true}}
+              ]
+            }
+        """.trimIndent()
+        val spec = json.decodeFromString<ToolSpecModel>(raw)
+        val nChains = spec.params.first { it.name == "n_chains" }
+        val notes = spec.params.first { it.name == "notes" }
+        assertTrue(notes.multiline)
+        assertFalse(isParamVisible(nChains, emptyMap(), spec))
+        assertTrue(isParamVisible(nChains, mapOf("method" to JsonPrimitive("NUTS")), spec))
+        assertFalse(isParamVisible(notes, mapOf("method" to JsonPrimitive("Laplace")), spec))
+        assertTrue(isParamVisible(notes, mapOf("method" to JsonPrimitive("NUTS")), spec))
+    }
+
+    @Test
+    fun plot2DScene_decodesTabLabelAndBadges() {
+        val raw = """
+            {
+              "id": "bif",
+              "title": "1D Continuation",
+              "tab_label": "Bif",
+              "badges": [
+                {"label": "Hopf", "value": "eta=-4.8", "color_rgba": 3951198207}
+              ]
+            }
+        """.trimIndent()
+        val scene = json.decodeFromString<Plot2DScene>(raw)
+        assertEquals("Bif", scene.tabLabel)
+        assertEquals(1, scene.badges.size)
+        assertEquals("Hopf", scene.badges[0].label)
+        assertEquals("eta=-4.8", scene.badges[0].value)
+        assertEquals(3951198207L, scene.badges[0].colorRgba)
+    }
+
+    @Test
+    fun datatypeMatching_supportsPipeUnionsAndMatrixSubtypes() {
+        assertTrue(TVBDatatypeMatching.matches("ConnectivityIndex", "Connectivity"))
+        assertFalse(TVBDatatypeMatching.matches("ConnectivityMeasureIndex", "Connectivity"))
+        assertTrue(TVBDatatypeMatching.matches("TimeSeriesRegionIndex", "TimeSeries|Surface"))
+        assertTrue(TVBDatatypeMatching.matches("SurfaceIndex", "TimeSeries|Surface"))
+        assertFalse(TVBDatatypeMatching.matches("ProjectionSurfaceEEGIndex", "Surface"))
+        assertFalse(TVBDatatypeMatching.matches("TimeSeriesSurfaceIndex", "Surface"))
+        assertTrue(TVBDatatypeMatching.matches("KuramotoMetastabilityIndex", "MatrixAnalysis"))
+        assertTrue(TVBDatatypeMatching.matches("EvokedComplexity", "MatrixAnalysis"))
+        assertTrue(TVBDatatypeMatching.matches("SurfaceScalarMap", "MatrixAnalysis"))
+        assertTrue(TVBDatatypeMatching.matches("RegionalScalarMap", "MatrixAnalysis"))
+        assertTrue(TVBDatatypeMatching.matches("GeometricEigenmodes", "MatrixAnalysis"))
+        assertTrue(TVBDatatypeMatching.matches("DynamicalRegime", "DynamicsRange"))
+        assertTrue(TVBDatatypeMatching.matches("MosaicNetwork", "MosaicConfig"))
+        assertFalse(TVBDatatypeMatching.matches("Connectivity", "MatrixAnalysis|TimeSeries"))
     }
 }

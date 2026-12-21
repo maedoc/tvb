@@ -241,6 +241,8 @@ class TuiApp {
     std::unordered_map<std::string, std::optional<SensorsData>> sensors;
     std::unordered_map<std::string, std::optional<TractsData>> tracts;
     std::unordered_map<std::string, std::optional<TimeSeriesData>> ts;
+    std::unordered_map<std::string, std::optional<MatrixAnalysisData>> scalar;
+    std::unordered_map<std::string, std::pair<std::vector<float>, std::string>> scalar_rows;
 
     void clear() {
       conn.clear();
@@ -249,6 +251,8 @@ class TuiApp {
       sensors.clear();
       tracts.clear();
       ts.clear();
+      scalar.clear();
+      scalar_rows.clear();
     }
   };
 

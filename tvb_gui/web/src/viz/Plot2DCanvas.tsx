@@ -89,7 +89,8 @@ export const Plot2DCanvas: React.FC<Plot2DCanvasProps> = ({ scene, dark, height 
   const baseBoundsRef = useRef(baseBounds);
   baseBoundsRef.current = baseBounds;
 
-  const pad = { l: 48, r: 14, t: 24, b: 32 };
+  const hasColorbar = Boolean(scene.has_heatmap && scene.heatmap && scene.heatmap.rows > 0 && scene.heatmap.cols > 0);
+  const pad = { l: 48, r: hasColorbar ? 58 : 14, t: 24, b: 32 };
 
   const heatmapCanvas = useMemo(() => {
     if (!scene.has_heatmap || !scene.heatmap || scene.heatmap.rows <= 0 || scene.heatmap.cols <= 0) {
@@ -108,7 +109,7 @@ export const Plot2DCanvas: React.FC<Plot2DCanvasProps> = ({ scene, dark, height 
         const val = hm.values[r * hm.cols + c] ?? 0;
         const norm = Number.isFinite(val) ? (val - hm.vmin) / span : 0.5;
         const [cr, cg, cb] = sampleHeatmapRgb(norm, hm.diverging);
-        const dstRow = hm.rows - 1 - r;
+        const dstRow = r;
         const idx = (dstRow * hm.cols + c) * 4;
         img.data[idx] = cr;
         img.data[idx + 1] = cg;
@@ -227,16 +228,31 @@ export const Plot2DCanvas: React.FC<Plot2DCanvasProps> = ({ scene, dark, height 
     }
 
     if (scene.arrows.length > 0) {
-      ctx.strokeStyle = dark ? 'rgba(96, 165, 250, 0.55)' : 'rgba(37, 99, 235, 0.55)';
+      const xSpan = Math.max(1e-9, bounds.xMax - bounds.xMin);
+      const ySpan = Math.max(1e-9, bounds.yMax - bounds.yMin);
+      ctx.strokeStyle = dark ? 'rgba(96, 165, 250, 0.65)' : 'rgba(37, 99, 235, 0.65)';
       ctx.lineWidth = 1.1;
       for (const a of scene.arrows) {
         const sx = toPxX(a.x);
         const sy = toPxY(a.y);
-        const ex = toPxX(a.x + a.dx);
-        const ey = toPxY(a.y + a.dy);
+        const ex = toPxX(a.x + a.dx * (0.032 * xSpan));
+        const ey = toPxY(a.y + a.dy * (0.032 * ySpan));
         ctx.beginPath();
         ctx.moveTo(sx, sy);
         ctx.lineTo(ex, ey);
+        const adx = ex - sx;
+        const ady = ey - sy;
+        const len = Math.hypot(adx, ady);
+        if (len > 3) {
+          const ux = adx / len;
+          const uy = ady / len;
+          const head = Math.min(5, len * 0.38);
+          const wing = head * 0.55;
+          ctx.moveTo(ex, ey);
+          ctx.lineTo(ex - ux * head - uy * wing, ey - uy * head + ux * wing);
+          ctx.moveTo(ex, ey);
+          ctx.lineTo(ex - ux * head + uy * wing, ey - uy * head - ux * wing);
+        }
         ctx.stroke();
       }
     }
@@ -293,6 +309,12 @@ export const Plot2DCanvas: React.FC<Plot2DCanvasProps> = ({ scene, dark, height 
         ctx.lineTo(px - r, py);
         ctx.closePath();
         ctx.fill();
+      } else if (m.shape === 'triangle') {
+        ctx.moveTo(px, py - r);
+        ctx.lineTo(px + r, py + r * 0.85);
+        ctx.lineTo(px - r, py + r * 0.85);
+        ctx.closePath();
+        ctx.fill();
       } else if (m.shape === 'circle_open') {
         ctx.arc(px, py, r, 0, Math.PI * 2);
         ctx.stroke();
@@ -313,6 +335,36 @@ export const Plot2DCanvas: React.FC<Plot2DCanvasProps> = ({ scene, dark, height 
     ctx.strokeStyle = axisColor;
     ctx.lineWidth = 1;
     ctx.strokeRect(pad.l, pad.t, pw, ph);
+
+    if (hasColorbar && scene.heatmap) {
+      const hm = scene.heatmap;
+      const barX = pad.l + pw + 8;
+      const barW = 8;
+      const barY = pad.t;
+      const barH = ph;
+      const grad = ctx.createLinearGradient(0, barY, 0, barY + barH);
+      const stops = 8;
+      for (let i = 0; i <= stops; i += 1) {
+        const frac = i / stops;
+        const [cr, cg, cb] = sampleHeatmapRgb(1 - frac, hm.diverging);
+        grad.addColorStop(frac, `rgb(${cr}, ${cg}, ${cb})`);
+      }
+      ctx.fillStyle = grad;
+      ctx.fillRect(barX, barY, barW, barH);
+      ctx.strokeStyle = axisColor;
+      ctx.strokeRect(barX, barY, barW, barH);
+      ctx.fillStyle = textColor;
+      ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(formatNum(hm.vmax), barX + barW + 4, barY);
+      if (hm.diverging) {
+        ctx.textBaseline = 'middle';
+        ctx.fillText(formatNum((hm.vmin + hm.vmax) * 0.5), barX + barW + 4, barY + barH / 2);
+      }
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(formatNum(hm.vmin), barX + barW + 4, barY + barH);
+    }
 
     ctx.fillStyle = textColor;
     ctx.font = '600 11px system-ui, -apple-system, sans-serif';

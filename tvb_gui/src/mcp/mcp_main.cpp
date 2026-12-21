@@ -7,6 +7,7 @@
 // Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -184,7 +185,7 @@ struct HeadlessBackend {
     if (method == "copilot.model_catalog") {
       const std::string model_name = params.value("model", std::string{});
       json out = json::array();
-      for (const auto& m : tvb_gui::builtin_model_catalog()) {
+      for (const auto& m : tvb_gui::all_model_catalog_entries()) {
         if (!model_name.empty() && m.name != model_name) continue;
         json ps = json::array();
         for (const auto& p : m.params) {
@@ -379,9 +380,18 @@ struct HeadlessBackend {
 
     if (method == "copilot.set_policy") {
       auto& pol = session.policy_mut();
-      if (params.contains("enabled")) pol.enabled = params["enabled"].get<bool>();
-      if (params.contains("threshold_ms")) pol.threshold_ms = params["threshold_ms"].get<double>();
-      if (params.contains("always_rerun_all")) pol.always_rerun_all = params["always_rerun_all"].get<bool>();
+      if (params.contains("enabled")) {
+        if (!params["enabled"].is_boolean()) return {{"ok", false}, {"error", "enabled must be a boolean"}};
+        pol.enabled = params["enabled"].get<bool>();
+      }
+      if (params.contains("threshold_ms")) {
+        if (!params["threshold_ms"].is_number()) return {{"ok", false}, {"error", "threshold_ms must be a number"}};
+        pol.threshold_ms = params["threshold_ms"].get<double>();
+      }
+      if (params.contains("always_rerun_all")) {
+        if (!params["always_rerun_all"].is_boolean()) return {{"ok", false}, {"error", "always_rerun_all must be a boolean"}};
+        pol.always_rerun_all = params["always_rerun_all"].get<bool>();
+      }
       session.save_to_dao(nullptr);
       return {{"ok", true}, {"result", build_session_json()}};
     }
@@ -792,10 +802,19 @@ bool read_mcp_message(std::istream& in, std::string& out_body, bool& out_content
     if (line.empty()) continue;
     if (line.rfind("Content-Length:", 0) == 0 || line.rfind("content-length:", 0) == 0) {
       out_content_length_mode = true;
-      size_t content_len = std::stoull(line.substr(line.find(':') + 1));
+      std::string len_str = line.substr(line.find(':') + 1);
+      while (!len_str.empty() && (len_str.front() == ' ' || len_str.front() == '\t')) len_str.erase(len_str.begin());
+      while (!len_str.empty() && (len_str.back() == ' ' || len_str.back() == '\t')) len_str.pop_back();
+      size_t content_len = 0;
+      const auto [ptr, ec] = std::from_chars(len_str.data(), len_str.data() + len_str.size(), content_len);
       while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) break;
+      }
+      constexpr size_t kMaxMcpPayload = 32u * 1024u * 1024u;
+      if (ec != std::errc() || ptr != len_str.data() + len_str.size() || content_len > kMaxMcpPayload) {
+        out_body.clear();
+        return false;
       }
       out_body.resize(content_len);
       in.read(out_body.data(), static_cast<std::streamsize>(content_len));
@@ -912,12 +931,16 @@ int main(int argc, char** argv) {
     } else if (method == "tools/list") {
       result = {{"tools", build_tools_list()}};
     } else if (method == "tools/call") {
-      const std::string tool_name = params.value("name", std::string{});
-      const json tool_args =
-          params.contains("arguments") && params["arguments"].is_object()
-              ? params["arguments"]
-              : json::object();
-      result = dispatch_tool_call(router, tool_name, tool_args);
+      try {
+        const std::string tool_name = params.value("name", std::string{});
+        const json tool_args =
+            params.contains("arguments") && params["arguments"].is_object()
+                ? params["arguments"]
+                : json::object();
+        result = dispatch_tool_call(router, tool_name, tool_args);
+      } catch (const std::exception& e) {
+        error = {{"code", -32603}, {"message", e.what()}};
+      }
     } else if (method == "resources/list") {
       result = {
           {"resources", json::array({
@@ -928,15 +951,19 @@ int main(int argc, char** argv) {
           })},
       };
     } else if (method == "resources/read") {
-      const std::string uri = params.value("uri", std::string{});
-      json data;
-      if (uri == "tvb://session/current") data = router.invoke("copilot.get_session", json::object());
-      else if (uri == "tvb://catalog/tools") data = router.invoke("copilot.list_tools", json::object());
-      else if (uri == "tvb://catalog/workflows") data = router.invoke("copilot.list_workflows", json::object());
-      else if (uri == "tvb://project/datatypes") data = router.invoke("copilot.list_datatypes", json::object());
-      else error = {{"code", -32002}, {"message", "Resource not found: " + uri}};
-      if (error.is_null()) {
-        result = {{"contents", json::array({{{"uri", uri}, {"mimeType", "application/json"}, {"text", data.dump(2)}}})}};
+      try {
+        const std::string uri = params.value("uri", std::string{});
+        json data;
+        if (uri == "tvb://session/current") data = router.invoke("copilot.get_session", json::object());
+        else if (uri == "tvb://catalog/tools") data = router.invoke("copilot.list_tools", json::object());
+        else if (uri == "tvb://catalog/workflows") data = router.invoke("copilot.list_workflows", json::object());
+        else if (uri == "tvb://project/datatypes") data = router.invoke("copilot.list_datatypes", json::object());
+        else error = {{"code", -32002}, {"message", "Resource not found: " + uri}};
+        if (error.is_null()) {
+          result = {{"contents", json::array({{{"uri", uri}, {"mimeType", "application/json"}, {"text", data.dump(2)}}})}};
+        }
+      } catch (const std::exception& e) {
+        error = {{"code", -32603}, {"message", e.what()}};
       }
     } else {
       error = {{"code", -32601}, {"message", "Method not found: " + method}};

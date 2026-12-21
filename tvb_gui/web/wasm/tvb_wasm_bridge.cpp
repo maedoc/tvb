@@ -147,10 +147,7 @@ std::string category_name(tvb_gui::io::DatasetCategory c) {
 }
 
 const tvb_gui::ModelCatalogEntry* find_catalog_model(const std::string& name) {
-  for (const auto& entry : tvb_gui::builtin_model_catalog()) {
-    if (entry.name == name) return &entry;
-  }
-  return nullptr;
+  return tvb_gui::find_model_catalog_entry(name);
 }
 
 struct BrainMeshSlot {
@@ -162,6 +159,11 @@ struct BrainMeshSlot {
   std::optional<tvb_gui::TractsData> tracts;
   std::optional<tvb_gui::TimeSeriesData> ts;
   std::optional<tvb_gui::MosaicConfigData> mosaic;
+  std::string scalar_map_gid;
+  std::string overlay_mode;
+  int scalar_row = 0;
+  std::vector<float> scalar_slice;
+  std::string scalar_label;
   tvb_gui::viz::BrainMeshOptions opt{};
   tvb_gui::viz::BrainMeshOutput out{};
 };
@@ -243,6 +245,11 @@ struct CoreContext {
       if (s.tracts && s.tracts->gid.str() == gid) s.tracts.reset();
       if (s.ts && s.ts->gid.str() == gid) s.ts.reset();
       if (s.mosaic && s.mosaic->gid.str() == gid) s.mosaic.reset();
+      if (s.scalar_map_gid == gid) {
+        s.scalar_map_gid.clear();
+        s.scalar_slice.clear();
+        s.scalar_label.clear();
+      }
     }
   }
 
@@ -401,6 +408,7 @@ std::string wasm_session_load_latest(double handle_d) {
     ctx->session->new_session("Untitled Session");
     ctx->session->save_to_dao(nullptr);
   }
+  ctx->clear_all_meshes();
   return ctx->snapshot_json_locked();
 }
 
@@ -1289,7 +1297,10 @@ emscripten::val wasm_build_brain_mesh(double handle_d,
                                       float edge_thresh,
                                       int time_idx,
                                       int state_var_idx,
-                                      int selected_region) {
+                                      int selected_region,
+                                      const std::string& scalar_map_gid,
+                                      const std::string& overlay_mode,
+                                      int scalar_row) {
   auto ctx = acquire_ctx(handle_d);
   if (!ctx || !ctx->dao) return emscripten::val::null();
 
@@ -1325,14 +1336,53 @@ emscripten::val wasm_build_brain_mesh(double handle_d,
     slot.mosaic.reset();
   }
 
+  const bool want_scalar =
+      (overlay_mode == "ScalarMap" || overlay_mode == "Auto") && !scalar_map_gid.empty();
+  const int safe_scalar_row = std::max(0, scalar_row);
+  if (!want_scalar) {
+    slot.scalar_map_gid.clear();
+    slot.scalar_slice.clear();
+    slot.scalar_label.clear();
+  } else if (slot.scalar_map_gid != scalar_map_gid || slot.scalar_row != safe_scalar_row ||
+             slot.scalar_slice.empty()) {
+    slot.scalar_map_gid = scalar_map_gid;
+    slot.scalar_row = safe_scalar_row;
+    slot.scalar_slice.clear();
+    slot.scalar_label.clear();
+    if (auto sm = ctx->dao->load_matrix_analysis(scalar_map_gid); sm && !sm->array_data.empty()) {
+      int rows = 1;
+      int cols = static_cast<int>(sm->array_data.size());
+      if (sm->shape.size() >= 2 && sm->shape[0] > 0 && sm->shape[1] > 0) {
+        rows = static_cast<int>(sm->shape[0]);
+        cols = static_cast<int>(sm->shape[1]);
+      }
+      const int rr = std::clamp(safe_scalar_row, 0, std::max(0, rows - 1));
+      slot.scalar_slice.resize(static_cast<size_t>(cols));
+      for (int c = 0; c < cols; ++c) {
+        const size_t idx = static_cast<size_t>(rr * cols + c);
+        slot.scalar_slice[static_cast<size_t>(c)] =
+            (idx < sm->array_data.size()) ? static_cast<float>(sm->array_data[idx]) : 0.0f;
+      }
+      slot.scalar_label =
+          (static_cast<size_t>(rr) < sm->labels.size() && !sm->labels[static_cast<size_t>(rr)].empty())
+              ? sm->labels[static_cast<size_t>(rr)]
+              : sm->analysis_kind;
+    }
+  }
+  slot.overlay_mode = overlay_mode;
+  slot.scalar_row = safe_scalar_row;
+
+  const bool suppress_ts = (overlay_mode == "Parcellation" || overlay_mode == "ScalarMap");
+
   tvb_gui::viz::BrainMeshScene scene;
   scene.surface = slot.surface ? &(*slot.surface) : nullptr;
   scene.region_mapping = slot.rm ? &(*slot.rm) : nullptr;
   scene.connectivity = slot.conn ? &(*slot.conn) : nullptr;
   scene.sensors = slot.sensors ? &(*slot.sensors) : nullptr;
   scene.tracts = slot.tracts ? &(*slot.tracts) : nullptr;
-  scene.timeseries = slot.ts ? &(*slot.ts) : nullptr;
+  scene.timeseries = (!suppress_ts && slot.ts) ? &(*slot.ts) : nullptr;
   scene.mosaic = slot.mosaic ? &(*slot.mosaic) : nullptr;
+  scene.scalar_overlay = (!slot.scalar_slice.empty()) ? &slot.scalar_slice : nullptr;
 
   slot.opt.mode = static_cast<tvb_gui::viz::BrainMeshMode>(std::clamp<int>(mode, 0, 3));
   slot.opt.split_hemispheres = split_hemi;
@@ -1365,11 +1415,12 @@ emscripten::val wasm_build_brain_mesh(double handle_d,
   res.set("boundingRadius", slot.out.bounding_radius);
   res.set("tsMin", slot.out.ts_min);
   res.set("tsMax", slot.out.ts_max);
-  res.set("samplePeriodMs", slot.ts ? slot.ts->sample_period : 1.0);
-  res.set("nTime", slot.ts ? static_cast<int>(slot.ts->shape[0]) : 0);
-  res.set("nStateVars", slot.ts ? static_cast<int>(std::max<int64_t>(1, slot.ts->shape[1])) : 1);
+  res.set("samplePeriodMs", scene.timeseries ? scene.timeseries->sample_period : 1.0);
+  res.set("nTime", scene.timeseries ? static_cast<int>(scene.timeseries->shape[0]) : 0);
+  res.set("nStateVars", scene.timeseries ? static_cast<int>(std::max<int64_t>(1, scene.timeseries->shape[1])) : 1);
   res.set("nVertices", static_cast<int>(slot.out.tri_vertices.size() / 9));
   res.set("regionLabels", labels);
+  res.set("scalarLabel", slot.scalar_label);
   return res;
 }
 
@@ -1386,14 +1437,18 @@ emscripten::val wasm_update_brain_mesh_colors(double handle_d,
   auto& slot = it->second;
   slot.last_used_tick = ++ctx->mesh_lru_clock;
 
+  const bool suppress_ts =
+      (slot.overlay_mode == "Parcellation" || slot.overlay_mode == "ScalarMap");
+
   tvb_gui::viz::BrainMeshScene scene;
   scene.surface = slot.surface ? &(*slot.surface) : nullptr;
   scene.region_mapping = slot.rm ? &(*slot.rm) : nullptr;
   scene.connectivity = slot.conn ? &(*slot.conn) : nullptr;
   scene.sensors = slot.sensors ? &(*slot.sensors) : nullptr;
   scene.tracts = slot.tracts ? &(*slot.tracts) : nullptr;
-  scene.timeseries = slot.ts ? &(*slot.ts) : nullptr;
+  scene.timeseries = (!suppress_ts && slot.ts) ? &(*slot.ts) : nullptr;
   scene.mosaic = slot.mosaic ? &(*slot.mosaic) : nullptr;
+  scene.scalar_overlay = (!slot.scalar_slice.empty()) ? &slot.scalar_slice : nullptr;
 
   slot.opt.scrub_time_idx = time_idx;
   slot.opt.state_var_idx = state_var_idx;

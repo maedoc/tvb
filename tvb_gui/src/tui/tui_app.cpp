@@ -318,12 +318,9 @@ std::string build_slider_track(double val, double lo, double hi) {
 
 const ModelParamMeta* find_model_param_meta(const std::string& model_name,
                                             const std::string& param_name) {
-  for (const auto& entry : builtin_model_catalog()) {
-    if (entry.name == model_name) {
-      for (const auto& pm : entry.params) {
-        if (pm.name == param_name) return &pm;
-      }
-      break;
+  if (const auto* entry = find_model_catalog_entry(model_name)) {
+    for (const auto& pm : entry->params) {
+      if (pm.name == param_name) return &pm;
     }
   }
   return nullptr;
@@ -550,7 +547,14 @@ bool TuiApp::poll_jobs_and_telemetry() {
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(out_path).parent_path(), ec);
         std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
-        if (ofs) ofs << plain;
+        if (!ofs) {
+          return nlohmann::json{{"ok", false}, {"error", "Failed to open snapshot output path: " + out_path}};
+        }
+        ofs << plain;
+        ofs.flush();
+        if (!ofs.good()) {
+          return nlohmann::json{{"ok", false}, {"error", "Failed to write snapshot output path: " + out_path}};
+        }
       }
       return nlohmann::json{
           {"ok", true},
@@ -780,6 +784,8 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
   // Dedicated 9-chip layout for viz.brain so bindings, modes, and camera sliders
   // stay accessible without being truncated by the generic 6-chip cap.
   if (cell.tool_id == "viz.brain") {
+    const std::string ov_mode =
+        cell.params.is_object() ? cell.params.value("overlay_mode", std::string("Auto")) : "Auto";
     chips.push_back(CellChip{ChipKind::Binding, "surface_gid", "surf", false, {}, false, 0.0, 1.0, {}, "Surface"});
     chips.push_back(CellChip{ChipKind::Binding, "timeseries_gid", "ts", false, {}, false, 0.0, 1.0, {}, "TimeSeries"});
     chips.push_back(CellChip{ChipKind::Binding, "scalar_map_gid", "scalar", false, {}, false, 0.0, 1.0, {}, "MatrixAnalysis"});
@@ -788,7 +794,9 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
     chips.push_back(CellChip{ChipKind::Bool, "split_hemispheres", "split"});
     chips.push_back(CellChip{ChipKind::Slider, "yaw_deg", "yaw", false, {}, false, -180.0, 180.0});
     chips.push_back(CellChip{ChipKind::Slider, "pitch_deg", "pitch", false, {}, false, -85.0, 85.0});
-    chips.push_back(CellChip{ChipKind::Slider, "scalar_row", "row", false, {}, true, 0.0, 32.0});
+    if (ov_mode == "Auto" || ov_mode == "ScalarMap") {
+      chips.push_back(CellChip{ChipKind::Slider, "scalar_row", "row", false, {}, true, 0.0, 32.0});
+    }
     return chips;
   }
 
@@ -921,11 +929,8 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
       }
       if (active_model.empty()) active_model = "MontbrioPazoRoxin";
       std::vector<std::string> param_choices;
-      for (const auto& entry : tvb_gui::builtin_model_catalog()) {
-        if (entry.name == active_model) {
-          for (const auto& mp : entry.params) param_choices.push_back(mp.name);
-          break;
-        }
+      if (const auto* entry = tvb_gui::find_model_catalog_entry(active_model)) {
+        for (const auto& mp : entry->params) param_choices.push_back(mp.name);
       }
       if (!param_choices.empty()) {
         CellChip ch;
@@ -934,6 +939,13 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
         ch.display_name = short_param_label(p.name);
         ch.enum_choices = std::move(param_choices);
         chips.push_back(std::move(ch));
+      }
+    } else if (p.kind == tvb::workbench::ParamKind::String) {
+      if ((cell.tool_id.rfind("fit.", 0) == 0) &&
+          (p.name == "param0_key" || p.name == "param1_key" || p.name == "param_path")) {
+        chips.push_back(CellChip{ChipKind::ParamPicker, p.name, short_param_label(p.name)});
+      } else {
+        chips.push_back(CellChip{ChipKind::TextInput, p.name, short_param_label(p.name)});
       }
     } else if (p.kind == tvb::workbench::ParamKind::Bool) {
       CellChip ch;
@@ -1131,6 +1143,30 @@ void TuiApp::cycle_enum_chip(const std::string& cell_id, const CellChip& chip, i
   json patch = json::object();
   patch[chip.param_name] = chosen;
 
+  // Auto-sync continuation bounds when cycling a ModelParam chip
+  if (const auto* spec = workbench_.find_tool(cell->tool_id)) {
+    for (const auto& sp : spec->params) {
+      if (sp.name == chip.param_name && sp.kind == tvb::workbench::ParamKind::ModelParam) {
+        const std::string active_model =
+            cell->params.is_object() ? cell->params.value("model", std::string("MontbrioPazoRoxin"))
+                                     : std::string("MontbrioPazoRoxin");
+        if (const auto* meta = find_model_param_meta(active_model, chosen); meta && meta->hi > meta->lo) {
+          if (sp.name == "param_name" && cell->tool_id == "dyn.continue_1d") {
+            patch["p_min"] = meta->lo;
+            patch["p_max"] = meta->hi;
+          } else if (sp.name == "param1" && cell->tool_id == "dyn.continue_codim2") {
+            patch["p1_min"] = meta->lo;
+            patch["p1_max"] = meta->hi;
+          } else if (sp.name == "param2" && cell->tool_id == "dyn.continue_codim2") {
+            patch["p2_min"] = meta->lo;
+            patch["p2_max"] = meta->hi;
+          }
+        }
+        break;
+      }
+    }
+  }
+
   if (chip.param_name == "preset" && cell->tool_id == "model.configure") {
     if (chosen != "custom") {
       // Clear label and params atomically so the preset cleanly adopts its curated label/model/params
@@ -1153,14 +1189,23 @@ void TuiApp::cycle_enum_chip(const std::string& cell_id, const CellChip& chip, i
     } else if (cell->tool_id.rfind("dyn.", 0) == 0) {
       patch["params"] = json::object();
       patch["dyn_range"] = "";
-      const bool has_mosaic =
-          (cell->input_bindings.count("mosaic_gid") > 0 &&
-           !cell->input_bindings.at("mosaic_gid").empty()) ||
-          (cell->params.is_object() && cell->params.contains("mosaic_gid") &&
-           cell->params["mosaic_gid"].is_string() &&
-           !cell->params["mosaic_gid"].get<std::string>().empty());
-      if (has_mosaic) {
-        patch["inherit_mosaic"] = false;
+      patch["inherit_mosaic"] = false;
+      if (const auto* entry = tvb_gui::find_model_catalog_entry(chosen);
+          entry && !entry->params.empty()) {
+        if (cell->tool_id == "dyn.continue_1d") {
+          patch["param_name"] = entry->params[0].name;
+          patch["p_min"] = entry->params[0].lo;
+          patch["p_max"] = entry->params[0].hi;
+        } else if (cell->tool_id == "dyn.continue_codim2") {
+          patch["param1"] = entry->params[0].name;
+          patch["p1_min"] = entry->params[0].lo;
+          patch["p1_max"] = entry->params[0].hi;
+          if (entry->params.size() > 1) {
+            patch["param2"] = entry->params[1].name;
+            patch["p2_min"] = entry->params[1].lo;
+            patch["p2_max"] = entry->params[1].hi;
+          }
+        }
       }
     } else if (cell->tool_id == "mosaic.add_subnetwork") {
       patch["model_params"] = json::object();
@@ -4024,6 +4069,11 @@ Element TuiApp::render_viz_brain_cell(const tvb::workbench::SessionCell& cell,
   const std::string sensors_gid = get_str("sensors_gid");
   const std::string tracts_gid = get_str("tracts_gid");
   const std::string ts_gid = get_str("ts_gid");
+  const std::string scalar_map_gid = get_str("scalar_map_gid");
+  const std::string overlay_mode =
+      cell.params.is_object() ? cell.params.value("overlay_mode", std::string("Auto")) : "Auto";
+  const int scalar_row =
+      cell.params.is_object() ? std::max(0, cell.params.value("scalar_row", 0)) : 0;
 
   auto load_cached = [&](auto& cache_map, const std::string& gid, auto loader) -> const auto* {
     if (gid.empty() || !dao_) return static_cast<decltype(&(*cache_map.begin()->second))>(nullptr);
@@ -4041,7 +4091,40 @@ Element TuiApp::render_viz_brain_cell(const tvb::workbench::SessionCell& cell,
   sc.rm = load_cached(brain_cache_.rm, rm_gid, [&](const std::string& g) { return dao_->load_region_mapping(g); });
   sc.sensors = load_cached(brain_cache_.sensors, sensors_gid, [&](const std::string& g) { return dao_->load_sensors(g); });
   sc.tracts = load_cached(brain_cache_.tracts, tracts_gid, [&](const std::string& g) { return dao_->load_tracts(g); });
-  sc.ts = load_cached(brain_cache_.ts, ts_gid, [&](const std::string& g) { return dao_->load_timeseries(g); });
+  if (overlay_mode != "Parcellation" && overlay_mode != "ScalarMap") {
+    sc.ts = load_cached(brain_cache_.ts, ts_gid, [&](const std::string& g) { return dao_->load_timeseries(g); });
+  }
+  if (overlay_mode != "Parcellation" && dao_ && !scalar_map_gid.empty() &&
+      (overlay_mode == "ScalarMap" || overlay_mode == "Auto")) {
+    const std::string rkey = scalar_map_gid + ":" + std::to_string(scalar_row);
+    auto rit = brain_cache_.scalar_rows.find(rkey);
+    if (rit == brain_cache_.scalar_rows.end()) {
+      if (const auto* sm = load_cached(brain_cache_.scalar, scalar_map_gid,
+                                       [&](const std::string& g) { return dao_->load_matrix_analysis(g); });
+          sm && !sm->array_data.empty()) {
+        int rows = 1, cols = static_cast<int>(sm->array_data.size());
+        if (sm->shape.size() >= 2 && sm->shape[0] > 0 && sm->shape[1] > 0) {
+          rows = static_cast<int>(sm->shape[0]);
+          cols = static_cast<int>(sm->shape[1]);
+        }
+        const int rr = std::clamp(scalar_row, 0, rows - 1);
+        std::vector<float> vals(static_cast<size_t>(cols), 0.0f);
+        for (int c = 0; c < cols; ++c) {
+          const size_t si = static_cast<size_t>(rr * cols + c);
+          vals[static_cast<size_t>(c)] = (si < sm->array_data.size()) ? static_cast<float>(sm->array_data[si]) : 0.0f;
+        }
+        const std::string lbl = (static_cast<size_t>(rr) < sm->labels.size() && !sm->labels[static_cast<size_t>(rr)].empty())
+                                    ? sm->labels[static_cast<size_t>(rr)]
+                                    : sm->analysis_kind;
+        if (brain_cache_.scalar_rows.size() > 16u) brain_cache_.scalar_rows.clear();
+        rit = brain_cache_.scalar_rows.emplace(rkey, std::make_pair(std::move(vals), lbl)).first;
+      }
+    }
+    if (rit != brain_cache_.scalar_rows.end() && !rit->second.first.empty()) {
+      sc.scalar_overlay = &rit->second.first;
+      sc.scalar_label = rit->second.second;
+    }
+  }
 
   if (!sc.conn && !sc.surf && !sc.sensors && !sc.tracts) {
     return make_plot_placeholder_element(
@@ -4286,8 +4369,14 @@ Element TuiApp::render_cell_card(const tvb::workbench::SessionCell& cell,
         Elements bgs;
         for (size_t bi = 0; bi < sc.badges.size(); ++bi) {
           if (bi > 0) bgs.push_back(text("  ") | color(fg_c(pal.text_dim)));
+          const uint32_t rgba = sc.badges[bi].color_rgba;
+          const Rgb bcol = (rgba != 0u)
+                               ? Rgb{static_cast<uint8_t>((rgba >> 24) & 0xFFu),
+                                     static_cast<uint8_t>((rgba >> 16) & 0xFFu),
+                                     static_cast<uint8_t>((rgba >> 8) & 0xFFu)}
+                               : pal.accent;
           bgs.push_back(text("[" + sc.badges[bi].label + ": " + sc.badges[bi].value + "]") |
-                        color(fg_c(pal.accent)));
+                        color(fg_c(bcol)));
         }
         card_rows.push_back(hbox(std::move(bgs)));
       }

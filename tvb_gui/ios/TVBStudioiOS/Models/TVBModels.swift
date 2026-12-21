@@ -447,6 +447,23 @@ struct SuggestedToolItem: Decodable, Identifiable, Equatable {
     }
 }
 
+struct VisibleWhenSpec: Decodable, Equatable {
+    let param: String
+    let values: [String]
+    let negate: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case param, values, negate
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        param = try c.decodeIfPresent(String.self, forKey: .param) ?? ""
+        values = try c.decodeIfPresent([String].self, forKey: .values) ?? []
+        negate = try c.decodeIfPresent(Bool.self, forKey: .negate) ?? false
+    }
+}
+
 struct ToolParamSpecModel: Decodable, Identifiable {
     var id: String { name }
     let name: String
@@ -459,11 +476,14 @@ struct ToolParamSpecModel: Decodable, Identifiable {
     let max: Double
     let choices: [String]?
     let datatype_filter: String?
+    let multiline: Bool
+    let visible_when: VisibleWhenSpec?
 
     enum CodingKeys: String, CodingKey {
         case name, label, kind, description
         case defaultValue = "default"
         case has_range, min, max, choices, datatype_filter
+        case multiline, visible_when
     }
 
     init(from decoder: Decoder) throws {
@@ -478,6 +498,69 @@ struct ToolParamSpecModel: Decodable, Identifiable {
         max = try c.decodeIfPresent(Double.self, forKey: .max) ?? 1.0
         choices = try c.decodeIfPresent([String].self, forKey: .choices)
         datatype_filter = try c.decodeIfPresent(String.self, forKey: .datatype_filter)
+        multiline = try c.decodeIfPresent(Bool.self, forKey: .multiline) ?? false
+        visible_when = try c.decodeIfPresent(VisibleWhenSpec.self, forKey: .visible_when)
+    }
+}
+
+func isParamVisible(_ param: ToolParamSpecModel,
+                    params: [String: JSONValue],
+                    spec: ToolSpecModel? = nil) -> Bool {
+    guard let vw = param.visible_when, !vw.param.isEmpty else { return true }
+    let rawVal = params[vw.param] ?? spec?.params.first(where: { $0.name == vw.param })?.defaultValue
+    let curStr: String
+    if let v = rawVal {
+        switch v {
+        case .string(let s): curStr = s
+        case .bool(let b): curStr = b ? "true" : "false"
+        case .null: curStr = ""
+        case .int(let i): curStr = String(i)
+        case .double(let d): curStr = d.isFinite ? String(d) : ""
+        default: curStr = v.toJSONString()
+        }
+    } else {
+        curStr = ""
+    }
+    let matched = vw.values.contains(curStr)
+    return vw.negate ? !matched : matched
+}
+
+struct WorkflowStepSpecModel: Decodable, Identifiable {
+    var id: String { "\(tool_id)_\(label)" }
+    let tool_id: String
+    let label: String
+    let default_params: [String: JSONValue]
+
+    enum CodingKeys: String, CodingKey {
+        case tool_id, label, default_params
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tool_id = try c.decodeIfPresent(String.self, forKey: .tool_id) ?? ""
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? tool_id
+        default_params = try c.decodeIfPresent([String: JSONValue].self, forKey: .default_params) ?? [:]
+    }
+}
+
+struct WorkflowSpecModel: Decodable, Identifiable {
+    let id: String
+    let title: String
+    let category: String
+    let description: String
+    let steps: [WorkflowStepSpecModel]
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, category, description, steps
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? id
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? "general"
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        steps = try c.decodeIfPresent([WorkflowStepSpecModel].self, forKey: .steps) ?? []
     }
 }
 
@@ -693,6 +776,12 @@ enum TVBDatatypeMatching {
     static func matches(actualType: String, filter: String) -> Bool {
         if filter.isEmpty { return true }
         if actualType.isEmpty { return false }
+        if filter.contains("|") {
+            return filter.split(separator: "|").contains { part in
+                let trimmed = part.trimmingCharacters(in: .whitespaces)
+                return !trimmed.isEmpty && matches(actualType: actualType, filter: trimmed)
+            }
+        }
         let a = stripIndex(actualType)
         let f = stripIndex(filter)
         if a == f || actualType == filter { return true }
@@ -713,7 +802,8 @@ enum TVBDatatypeMatching {
                 "CorrelationCoefficients", "FunctionalConnectivityDynamics", "Fcd", "FcdMatrix",
                 "CrossCorrelation", "FourierSpectrum", "CoherenceSpectrum",
                 "WaveletCoefficients", "PrincipalComponents", "GraphMetrics", "ConnectivityMeasure",
-                "MultiscaleEntropy"
+                "MultiscaleEntropy", "KuramotoMetastability", "EvokedComplexity",
+                "SurfaceScalarMap", "RegionalScalarMap", "GeometricEigenmodes"
             ]
             return matrixTypes.contains(a)
         }

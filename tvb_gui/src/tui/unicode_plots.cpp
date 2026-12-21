@@ -805,11 +805,24 @@ ftxui::Element make_plot2d_scene_element(tvb::workbench::Plot2DScene scene,
         fspec.y_max = ymax;
         fspec.show_ticks = true;
 
+        // Collect concise deduplicated legend entries from polylines + markers
+        auto add_leg = [&](const std::string& sym, const std::string& lbl, Rgb col) {
+          if (lbl.empty() || fspec.legend.size() >= 10u) return;
+          for (const auto& e : fspec.legend) {
+            if (e.label == lbl) return;
+          }
+          fspec.legend.push_back({sym, lbl.substr(0, 18), col});
+        };
         const bool valid_hm = scene.has_heatmap && scene.heatmap.rows > 0 && scene.heatmap.cols > 0 &&
                               scene.heatmap.values.size() >=
                                   static_cast<size_t>(scene.heatmap.rows) *
                                       static_cast<size_t>(scene.heatmap.cols);
         if (valid_hm) {
+          for (const auto& m : scene.markers) {
+            if (m.label.empty() || m.tag == "label_mean" || m.tag == "label_truth") continue;
+            const Rgb mcol = unpack_rgba_u32(m.color_rgba, pal.secondary);
+            add_leg(marker_glyph_for_shape(m.shape), m.label, mcol);
+          }
           fspec.show_colorbar = true;
           fspec.colorbar_cmap = scene.heatmap.diverging ? ColorMap::Diverging : ColorMap::Plasma;
           fspec.cb_vmin = scene.heatmap.vmin;
@@ -822,15 +835,6 @@ ftxui::Element make_plot2d_scene_element(tvb::workbench::Plot2DScene scene,
           blit_heatmap_to_screen(screen, hc, g.canvas_x, g.canvas_y);
           return;
         }
-
-        // Collect concise deduplicated legend entries from polylines + markers
-        auto add_leg = [&](const std::string& sym, const std::string& lbl, Rgb col) {
-          if (lbl.empty() || fspec.legend.size() >= 10u) return;
-          for (const auto& e : fspec.legend) {
-            if (e.label == lbl) return;
-          }
-          fspec.legend.push_back({sym, lbl.substr(0, 18), col});
-        };
         for (size_t i = 0; i < scene.polylines.size(); ++i) {
           const auto& pl = scene.polylines[i];
           const Rgb col = unpack_rgba_u32(pl.color_rgba, series_color(static_cast<int>(i), pal));
@@ -1587,9 +1591,29 @@ ftxui::Element make_brain_2d_projection_element(const SoftBrainScene& scene,
 
         const auto proj = build_brain_ortho(cam, cx, cy, cz, max_r, pw, ph);
 
-        // Optional region activity vector from TimeSeries at scrub_time_idx
+        // Optional vertex/region scalar vector from MatrixAnalysis scalar_overlay or TimeSeries
         std::vector<float> reg_act;
-        if (scene.ts && scene.ts->shape[0] > 0 && scene.ts->shape[2] > 0 && !scene.ts->data.empty()) {
+        const bool use_scalar = (scene.scalar_overlay && !scene.scalar_overlay->empty());
+        if (use_scalar) {
+          float vmin = std::numeric_limits<float>::infinity();
+          float vmax = -std::numeric_limits<float>::infinity();
+          for (float v : *scene.scalar_overlay) {
+            if (std::isfinite(v)) {
+              vmin = std::min(vmin, v);
+              vmax = std::max(vmax, v);
+            }
+          }
+          const float span = (std::isfinite(vmin) && vmax > vmin + 1e-6f) ? (vmax - vmin) : 1.0f;
+          reg_act.resize(scene.scalar_overlay->size(), 0.5f);
+          for (size_t i = 0; i < scene.scalar_overlay->size(); ++i) {
+            const float v = (*scene.scalar_overlay)[i];
+            reg_act[i] = std::isfinite(v) ? std::clamp((v - vmin) / span, 0.0f, 1.0f) : 0.5f;
+          }
+          fspec.show_colorbar = true;
+          fspec.colorbar_cmap = ColorMap::Plasma;
+          fspec.cb_vmin = std::isfinite(vmin) ? vmin : 0.0f;
+          fspec.cb_vmax = std::isfinite(vmax) ? vmax : 1.0f;
+        } else if (scene.ts && scene.ts->shape[0] > 0 && scene.ts->shape[2] > 0 && !scene.ts->data.empty()) {
           const int64_t T = scene.ts->shape[0];
           const int64_t SV = std::max<int64_t>(1, scene.ts->shape[1]);
           const int64_t R = scene.ts->shape[2];
@@ -1664,10 +1688,14 @@ ftxui::Element make_brain_2d_projection_element(const SoftBrainScene& scene,
               // Cull far back-facing interior edges slightly so front hemisphere reads cleanly
               if (!cam.wireframe && dm < -0.35f * max_r) continue;
               Rgb base = pal.accent;
-              if (!reg_act.empty() && scene.rm && ids[0] < scene.rm->array_data.size()) {
-                const int64_t rid = scene.rm->array_data[ids[0]];
-                if (rid >= 0 && static_cast<size_t>(rid) < reg_act.size()) {
-                  base = sample_colormap(ColorMap::Plasma, reg_act[static_cast<size_t>(rid)]);
+              if (!reg_act.empty()) {
+                if (use_scalar && ids[0] < reg_act.size()) {
+                  base = sample_colormap(ColorMap::Plasma, reg_act[ids[0]]);
+                } else if (scene.rm && ids[0] < scene.rm->array_data.size()) {
+                  const int64_t rid = scene.rm->array_data[ids[0]];
+                  if (rid >= 0 && static_cast<size_t>(rid) < reg_act.size()) {
+                    base = sample_colormap(ColorMap::Plasma, reg_act[static_cast<size_t>(rid)]);
+                  }
                 }
               }
               const Rgb col = depth_shade(base, dm);
@@ -1691,10 +1719,14 @@ ftxui::Element make_brain_2d_projection_element(const SoftBrainScene& scene,
             for (size_t i = 0; i < nv; i += stride) {
               if (!pvs[i].ok) continue;
               Rgb base = faint ? lerp_rgb(pal.bg_child, pal.border, 0.7f) : pal.accent;
-              if (!faint && !reg_act.empty() && scene.rm && i < scene.rm->array_data.size()) {
-                const int64_t rid = scene.rm->array_data[i];
-                if (rid >= 0 && static_cast<size_t>(rid) < reg_act.size()) {
-                  base = sample_colormap(ColorMap::Plasma, reg_act[static_cast<size_t>(rid)]);
+              if (!faint && !reg_act.empty()) {
+                if (use_scalar && i < reg_act.size()) {
+                  base = sample_colormap(ColorMap::Plasma, reg_act[i]);
+                } else if (scene.rm && i < scene.rm->array_data.size()) {
+                  const int64_t rid = scene.rm->array_data[i];
+                  if (rid >= 0 && static_cast<size_t>(rid) < reg_act.size()) {
+                    base = sample_colormap(ColorMap::Plasma, reg_act[static_cast<size_t>(rid)]);
+                  }
                 }
               }
               pts.push_back({static_cast<int>(std::llround(pvs[i].sx)),

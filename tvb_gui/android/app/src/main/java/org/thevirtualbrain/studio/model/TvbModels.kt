@@ -79,9 +79,17 @@ data class PlotHeatmap(
 )
 
 @Serializable
+data class PlotBadge(
+    val label: String = "",
+    val value: String = "",
+    @SerialName("color_rgba") val colorRgba: Long = 0x38BDF8FFL
+)
+
+@Serializable
 data class Plot2DScene(
     val id: String = "",
     val title: String = "",
+    @SerialName("tab_label") val tabLabel: String = "",
     @SerialName("x_label") val xLabel: String = "",
     @SerialName("y_label") val yLabel: String = "",
     @SerialName("x_min") val xMin: Double = 0.0,
@@ -92,7 +100,8 @@ data class Plot2DScene(
     val heatmap: PlotHeatmap? = null,
     val polylines: List<PlotPolyline> = emptyList(),
     val markers: List<PlotMarker> = emptyList(),
-    val arrows: List<PlotArrow> = emptyList()
+    val arrows: List<PlotArrow> = emptyList(),
+    val badges: List<PlotBadge> = emptyList()
 )
 
 // MARK: - Reactive SessionDAG Models
@@ -192,6 +201,13 @@ data class SuggestedToolItem(
 )
 
 @Serializable
+data class VisibleWhenSpec(
+    val param: String = "",
+    val values: List<String> = emptyList(),
+    val negate: Boolean = false
+)
+
+@Serializable
 data class ToolParamSpecModel(
     val name: String = "",
     val label: String = "",
@@ -202,8 +218,32 @@ data class ToolParamSpecModel(
     val min: Double = 0.0,
     val max: Double = 1.0,
     val choices: List<String>? = null,
-    @SerialName("datatype_filter") val datatypeFilter: String? = null
+    @SerialName("datatype_filter") val datatypeFilter: String? = null,
+    val multiline: Boolean = false,
+    @SerialName("visible_when") val visibleWhen: VisibleWhenSpec? = null
 )
+
+fun isParamVisible(
+    param: ToolParamSpecModel,
+    params: Map<String, JsonElement>,
+    spec: ToolSpecModel? = null
+): Boolean {
+    val vw = param.visibleWhen ?: return true
+    if (vw.param.isEmpty()) return true
+    val cur = params[vw.param] ?: spec?.params?.firstOrNull { it.name == vw.param }?.defaultValue
+    val curStr = when (cur) {
+        null -> ""
+        is JsonPrimitive -> when {
+            cur.isString -> cur.content
+            cur.booleanOrNull != null -> if (cur.booleanOrNull == true) "true" else "false"
+            cur.content == "null" -> ""
+            else -> cur.content
+        }
+        else -> cur.toString()
+    }
+    val matched = vw.values.any { it == curStr }
+    return if (vw.negate) !matched else matched
+}
 
 @Serializable
 data class ToolSpecModel(
@@ -543,7 +583,69 @@ fun JsonElement?.compactDisplay(): String {
 
 object TVBDatatypeMatching {
     fun stripIndex(raw: String): String =
-        if (raw.endsWith("Index")) raw.dropLast(5) else raw
+        if (raw.length > 5 && raw.endsWith("Index")) raw.dropLast(5) else raw
+
+    fun isMatrixAnalysisType(raw: String): Boolean = when (stripIndex(raw)) {
+        "MatrixAnalysis",
+        "CorrelationCoefficients",
+        "FcdMatrix",
+        "Fcd",
+        "CrossCorrelation",
+        "FourierSpectrum",
+        "CoherenceSpectrum",
+        "WaveletCoefficients",
+        "PrincipalComponents",
+        "ConnectivityMeasure",
+        "MultiscaleEntropy",
+        "KuramotoMetastability",
+        "EvokedComplexity",
+        "SurfaceScalarMap",
+        "RegionalScalarMap",
+        "GeometricEigenmodes" -> true
+        else -> false
+    }
+
+    fun matches(actualType: String, filter: String): Boolean {
+        if (filter.isEmpty()) return true
+        if (actualType.isEmpty()) return false
+        if (filter.contains('|')) {
+            return filter.split('|').any { token ->
+                val trimmed = token.trim()
+                trimmed.isNotEmpty() && matches(actualType, trimmed)
+            }
+        }
+        val a = stripIndex(actualType)
+        val f = stripIndex(filter)
+        if (a == f || actualType == filter) return true
+        if (f == "DynamicsRange" || f == "DynamicalRegime") {
+            return a == "DynamicsRange" || a == "DynamicalRegime"
+        }
+        if (f == "ParameterSpace" || f == "FeaturePipeline" || f == "FitWarmStart") {
+            return a == f
+        }
+        if (f == "MosaicConfig" || f == "MosaicNetwork") {
+            return a == "MosaicConfig" || a == "MosaicNetwork" || a.contains("Mosaic")
+        }
+        if (f == "TimeSeries") {
+            return a.contains("TimeSeries")
+        }
+        if (f == "MatrixAnalysis") {
+            return isMatrixAnalysisType(a)
+        }
+        if (f == "PseSweepGroup" || f == "DataTypeGroup") {
+            return a == "PseSweepGroup" || a == "DataTypeGroup"
+        }
+        if (f == "Sensors") {
+            return a.contains("Sensors")
+        }
+        if (f == "Surface") {
+            return a.contains("Surface") && !a.contains("Projection") && !a.contains("TimeSeries")
+        }
+        if (f == "Connectivity") {
+            return a == "Connectivity"
+        }
+        return a.contains(f)
+    }
 
     fun shortBadge(raw: String): String {
         val clean = stripIndex(raw)

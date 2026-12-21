@@ -186,6 +186,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) int32_t nStateVars;
 @property (nonatomic, assign) double samplePeriodMs;
 @property (nonatomic, copy) NSArray<NSString *> *regionLabels;
+@property (nonatomic, copy) NSString *scalarLabel;
 @end
 
 @interface TVBTimeSeriesPayload : NSObject
@@ -389,6 +390,24 @@ NS_ASSUME_NONNULL_BEGIN
 - (TVBResourceSnapshot *)resourceSnapshotForProject:(int64_t)projectId;
 
 // Visualization Payloads
+- (TVBBrainMeshPayload *)buildBrainMeshWithSurfaceGid:(nullable NSString *)surfaceGid
+                                     regionMappingGid:(nullable NSString *)regionMappingGid
+                                      connectivityGid:(nullable NSString *)connectivityGid
+                                           sensorsGid:(nullable NSString *)sensorsGid
+                                            tractsGid:(nullable NSString *)tractsGid
+                                        timeseriesGid:(nullable NSString *)timeseriesGid
+                                         scalarMapGid:(nullable NSString *)scalarMapGid
+                                          overlayMode:(nullable NSString *)overlayMode
+                                            scalarRow:(NSInteger)scalarRow
+                                           mosaicJSON:(nullable NSString *)mosaicJSON
+                                                 mode:(int32_t)mode
+                                     splitHemispheres:(BOOL)splitHemispheres
+                                            showEdges:(BOOL)showEdges
+                                    showRegionBorders:(BOOL)showRegionBorders
+                                        edgeThreshold:(float)edgeThreshold
+                                            timeIndex:(int32_t)timeIndex
+                                        stateVarIndex:(int32_t)stateVarIndex
+                                       selectedRegion:(int32_t)selectedRegion;
 - (TVBBrainMeshPayload *)buildBrainMeshWithSurfaceGid:(nullable NSString *)surfaceGid
                                      regionMappingGid:(nullable NSString *)regionMappingGid
                                       connectivityGid:(nullable NSString *)connectivityGid

@@ -2,7 +2,9 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ConnectivityRegionInfo,
   DatatypeItem,
+  datatypeMatchesFilter,
   formatBytes,
+  isMatrixAnalysisType,
   isParamVisible,
   ModelParamCatalogEntry,
   SessionCell,
@@ -195,10 +197,11 @@ export const CellInspectorSheet: React.FC<{
   loadModelCatalog: (modelName: string) => Promise<ModelParamCatalogEntry[]>;
   onSetParam: (key: string, val: unknown) => Promise<void>;
   onSetParams?: (patch: Record<string, unknown>) => Promise<void>;
+  onSetModel?: (nextModel: string) => Promise<void>;
   onSetBinding: (port: string, target: string) => Promise<void>;
   onRun: () => Promise<boolean>;
   onClose: () => void;
-}> = ({ cell, spec, compatibleSources, loadModelCatalog, onSetParam, onSetParams, onSetBinding, onRun, onClose }) => {
+}> = ({ cell, spec, compatibleSources, loadModelCatalog, onSetParam, onSetParams, onSetModel, onSetBinding, onRun, onClose }) => {
   const [compatMap, setCompatMap] = useState<Record<string, string[]>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [sliderDrafts, setSliderDrafts] = useState<Record<string, number>>({});
@@ -293,6 +296,21 @@ export const CellInspectorSheet: React.FC<{
             value={selected}
             onChange={(e) => {
               const nextVal = e.target.value;
+              if (p.name === 'model' && onSetModel) {
+                void onSetModel(nextVal);
+                return;
+              }
+              if (cell.tool_id === 'model.configure' && p.name === 'preset' && onSetParams) {
+                if (nextVal !== 'custom') {
+                  setDrafts((d) => {
+                    const nd = { ...d };
+                    delete nd.label;
+                    return nd;
+                  });
+                  void onSetParams({ preset: nextVal, params: {}, label: '' });
+                  return;
+                }
+              }
               if (cell.tool_id === 'model.custom_expr' && p.name === 'preset' && onSetParams) {
                 const presetPatch = CUSTOM_EXPR_PRESETS[nextVal];
                 if (presetPatch) {
@@ -474,6 +492,7 @@ export const NodeAssignerSheet: React.FC<{
 }> = ({ cell, loadRegions, onSaveIndices, onClose }) => {
   const [regions, setRegions] = useState<ConnectivityRegionInfo[]>([]);
   const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [search, setSearch] = useState('');
 
   useEffect(() => {
     let cancelled = false;
@@ -497,15 +516,59 @@ export const NodeAssignerSheet: React.FC<{
     });
   };
 
+  const q = search.trim().toLowerCase();
+  const visibleRegions = useMemo(
+    () =>
+      !q
+        ? regions
+        : regions.filter(
+            (r) =>
+              r.label.toLowerCase().includes(q) ||
+              String(r.idx).includes(q) ||
+              r.hemi.toLowerCase().includes(q) ||
+              r.owner.toLowerCase().includes(q)
+          ),
+    [regions, q]
+  );
+
   return (
     <SheetModal title="Subnetwork Node Assigner" onClose={onClose}>
-      <div className="chip-row" style={{ marginBottom: '10px' }}>
+      <input
+        type="search"
+        className="search-input"
+        placeholder="Filter regions by name, index, hemi, owner..."
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        style={{ marginBottom: '8px' }}
+      />
+      <div className="chip-row" style={{ marginBottom: '10px', flexWrap: 'wrap' }}>
         <button
           type="button"
           className="mini-btn"
           onClick={() => setSelected(new Set(regions.map((r) => r.idx)))}
         >
           All
+        </button>
+        <button
+          type="button"
+          className="mini-btn"
+          onClick={() => setSelected(new Set(regions.filter((r) => !r.owner).map((r) => r.idx)))}
+        >
+          Free
+        </button>
+        <button
+          type="button"
+          className="mini-btn"
+          onClick={() => setSelected(new Set(regions.filter((r) => r.cortical).map((r) => r.idx)))}
+        >
+          Cortical
+        </button>
+        <button
+          type="button"
+          className="mini-btn"
+          onClick={() => setSelected(new Set(regions.filter((r) => !r.cortical).map((r) => r.idx)))}
+        >
+          Subcortical
         </button>
         <button
           type="button"
@@ -548,7 +611,7 @@ export const NodeAssignerSheet: React.FC<{
         </button>
       </div>
       <div className="node-grid">
-        {regions.map((r) => (
+        {visibleRegions.map((r) => (
           <button
             key={r.idx}
             type="button"
@@ -869,12 +932,20 @@ export const ParamSpacePickerSheet: React.FC<{
 
 export const ProjectLibrarySheet: React.FC<{
   items: DatatypeItem[];
+  focusedCell?: SessionCell | null;
+  focusedToolSpec?: ToolSpec;
+  onBindToCell?: (cellId: string, port: string, gid: string) => Promise<void>;
   onSpawnToolForDatatype: (dt: DatatypeItem) => Promise<void>;
   onClose: () => void;
-}> = ({ items, onSpawnToolForDatatype, onClose }) => {
+}> = ({ items, focusedCell, focusedToolSpec, onBindToCell, onSpawnToolForDatatype, onClose }) => {
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('All');
   const categories = ['All', 'Regimes', 'Connectomes', 'Mosaics', 'TimeSeries', 'Analyses', 'Sweeps', 'Posteriors'];
+
+  const refPorts = useMemo(
+    () => (focusedToolSpec?.params ?? []).filter((p) => p.kind === 'datatype_ref'),
+    [focusedToolSpec]
+  );
 
   const filtered = useMemo(() => {
     const catItems = items.filter((d) => {
@@ -889,16 +960,7 @@ export const ProjectLibrarySheet: React.FC<{
         case 'TimeSeries':
           return t.includes('TimeSeries');
         case 'Analyses':
-          return (
-            t.includes('Correlation') ||
-            t.includes('Fourier') ||
-            t.includes('Entropy') ||
-            t.includes('Coherence') ||
-            t.includes('Wavelet') ||
-            t.includes('Principal') ||
-            t.includes('Graph') ||
-            t.includes('Fcd')
-          );
+          return isMatrixAnalysisType(t) || t.includes('Graph') || t.includes('Fcd');
         case 'Sweeps':
           return t.includes('Sweep') || t.includes('Pse');
         case 'Posteriors':
@@ -942,27 +1004,49 @@ export const ProjectLibrarySheet: React.FC<{
         {filtered.length === 0 ? (
           <p className="muted">No matching datatypes saved in this project.</p>
         ) : (
-          filtered.map((d) => (
-            <div key={d.gid} className="item-card">
-              <div className="item-title">{d.title}</div>
-              <div className="item-meta">
-                <span className="badge">{d.type}</span>
-                <span>{d.shape_summary}</span>
-                <span>{formatBytes(d.disk_size)}</span>
+          filtered.map((d) => {
+            const actualType = d.type || d.type_name || '';
+            const matchingPorts =
+              focusedCell && onBindToCell
+                ? refPorts.filter((p) => datatypeMatchesFilter(actualType, p.datatype_filter || ''))
+                : [];
+            return (
+              <div key={d.gid} className="item-card">
+                <div className="item-title">{d.title}</div>
+                <div className="item-meta">
+                  <span className="badge">{d.type}</span>
+                  <span>{d.shape_summary}</span>
+                  <span>{formatBytes(d.disk_size)}</span>
+                </div>
+                <div className="item-actions">
+                  <button
+                    type="button"
+                    className="btn-inline primary"
+                    onClick={() => {
+                      void onSpawnToolForDatatype(d).then(onClose);
+                    }}
+                  >
+                    Open in Session
+                  </button>
+                  {focusedCell && onBindToCell && matchingPorts.map((mp) => (
+                    <button
+                      key={mp.name}
+                      type="button"
+                      className="btn-inline"
+                      title={`Bind to Cell #${focusedCell.seq_num} (${mp.label || mp.name})`}
+                      onClick={() => {
+                        void onBindToCell(focusedCell.id, mp.name, d.gid).then(onClose);
+                      }}
+                    >
+                      {matchingPorts.length === 1
+                        ? 'Bind to Focused Cell'
+                        : `Bind → ${mp.name}`}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div className="item-actions">
-                <button
-                  type="button"
-                  className="btn-inline primary"
-                  onClick={() => {
-                    void onSpawnToolForDatatype(d).then(onClose);
-                  }}
-                >
-                  Open in Session
-                </button>
-              </div>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
     </SheetModal>

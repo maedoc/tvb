@@ -96,7 +96,10 @@ interface EmbindModule {
     edgeThresh: number,
     timeIdx: number,
     stateVarIdx: number,
-    selectedRegion: number
+    selectedRegion: number,
+    scalarMapGid: string,
+    overlayMode: string,
+    scalarRow: number
   ): Record<string, unknown> | null;
   updateBrainMeshColors(
     handle: number,
@@ -564,7 +567,10 @@ self.onmessage = async (ev: MessageEvent<{ id: number; method: string; args?: un
           Number(args[12] ?? 0.2),
           Number(args[13] ?? 0),
           Number(args[14] ?? 0),
-          Number(args[15] ?? -1)
+          Number(args[15] ?? -1),
+          String(args[16] ?? ''),
+          String(args[17] ?? 'Auto'),
+          Number(args[18] ?? 0)
         );
         break;
       case 'updateBrainMeshColors':

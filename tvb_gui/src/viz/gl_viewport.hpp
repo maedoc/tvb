@@ -107,7 +107,7 @@ class GlViewport {
     size_t mosaic_hash = 0;
     std::string scalar_tag;
     size_t scalar_n = 0;
-    float scalar_first = 0.0f;
+    uint64_t scalar_hash = 0;
 
     bool operator==(const GeomCacheKey& o) const {
       return mode == o.mode && split_hemispheres == o.split_hemispheres &&
@@ -124,7 +124,7 @@ class GlViewport {
              ts_gid == o.ts_gid && ts_n == o.ts_n &&
              mosaic_gid == o.mosaic_gid && mosaic_hash == o.mosaic_hash &&
              scalar_tag == o.scalar_tag && scalar_n == o.scalar_n &&
-             scalar_first == o.scalar_first;
+             scalar_hash == o.scalar_hash;
     }
   };
 
@@ -138,8 +138,8 @@ class GlViewport {
   bool ts_range_valid_ = false;
   std::string ts_range_gid_;
   size_t ts_range_size_ = 0;
-  float ts_range_first_ = 0.0f;
-  float ts_range_last_ = 0.0f;
+  uint32_t ts_range_first_bits_ = 0;
+  uint32_t ts_range_last_bits_ = 0;
   float cached_ts_min_ = -1.0f;
   float cached_ts_max_ = 1.0f;
 

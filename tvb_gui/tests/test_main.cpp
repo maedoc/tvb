@@ -21,6 +21,7 @@
 #include "../src/dao/project_dao.hpp"
 #include "../src/io/data_downloader.hpp"
 #include "../src/io/importers.hpp"
+#include "../src/viz/brain_mesh_builder.hpp"
 #include "../src/viz/plots_2d.hpp"
 #include "../src/workbench/session_dag.hpp"
 #include "../src/workbench/workbench_session.hpp"
@@ -4095,6 +4096,233 @@ TVB_TEST(ux_wave3_brain_overlays_stim_monitors_eigenmodes_and_ec) {
       }
       CHECK(c != nullptr && c->state == tvb::workbench::CellState::Clean);
     }
+  }
+}
+
+TVB_TEST(code_review_and_parity_regressions) {
+  const fs::path root = fresh_temp_dir("cr_parity_");
+  tvb_gui::dao::ProjectDao dao(root.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+
+  tvb_gui::app::JobManager jm;
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, &jm);
+  tvb::workbench::SessionDAG dag;
+  dag.bind(&wb, &dao, proj.id, &jm);
+  dag.new_session("CR Parity Session");
+
+  // 1. fit.sparse_ec on 76-region connectome (>48 cap) + auto-wiring rejects GeometricEigenmodes
+  {
+    auto r_conn76 = wb.invoke_tool("conn.synthetic", {{"n_regions", 76}});
+    CHECK(r_conn76.ok);
+    const std::string c76_gid = r_conn76.payload["conn_gid"].get<std::string>();
+    auto c76 = dao.load_connectivity(c76_gid);
+    CHECK(c76.has_value() && c76->number_of_regions == 76);
+
+    tvb_gui::MatrixAnalysisData fc76;
+    fc76.gid = tvb_gui::Uuid::generate();
+    fc76.analysis_kind = "CorrelationCoefficients";
+    fc76.title = "FC76";
+    fc76.shape = {76, 76};
+    fc76.array_data.assign(76 * 76, 0.0);
+    for (int i = 0; i < 76; ++i) {
+      for (int j = 0; j < 76; ++j) {
+        fc76.array_data[static_cast<size_t>(i * 76 + j)] = (i == j) ? 1.0 : (0.25 * std::cos(0.1 * (i - j)));
+      }
+    }
+    const int64_t op_fc = dao.register_operation(proj.id, "TestFC76", "4-FINISHED", {c76_gid});
+    CHECK(dao.store_matrix_analysis(proj.id, fc76, op_fc, {c76_gid}));
+
+    auto r_ec76 = wb.invoke_tool("fit.sparse_ec",
+                                 {{"conn_gid", c76_gid},
+                                  {"target_fc_gid", fc76.gid.str()},
+                                  {"tau_ms", 20.0},
+                                  {"apply_homeostasis", false},
+                                  {"max_iters", 20}});
+    CHECK(r_ec76.ok);
+    CHECK(r_ec76.payload["n_regions"].get<int>() == 76);
+    CHECK(r_ec76.payload["fc_source"].get<std::string>().rfind("TargetFC:", 0) == 0);
+    auto ec_conn = dao.load_connectivity(r_ec76.payload["ec_conn_gid"].get<std::string>());
+    CHECK(ec_conn.has_value() && ec_conn->number_of_regions == 76);
+    std::string cerr;
+    CHECK(ec_conn.has_value() && ec_conn->validate(&cerr));
+
+    // Explicit mismatched target_fc_gid must fail fast instead of falling back silently
+    auto r_eig = wb.invoke_tool("surface.eigenmodes", {{"source", "Surface"}, {"n_modes", 4}});
+    CHECK(r_eig.ok && !r_eig.created_gids.empty());
+    CHECK(r_eig.created_types[0] == "GeometricEigenmodes");
+    auto r_bad_ec = wb.invoke_tool("fit.sparse_ec",
+                                   {{"conn_gid", c76_gid}, {"target_fc_gid", r_eig.created_gids[0]}});
+    CHECK(!r_bad_ec.ok);
+
+    // Auto-wiring surface.eigenmodes -> fit.sparse_ec must NOT bind target_fc_gid to GeometricEigenmodes
+    const fs::path root2 = fresh_temp_dir("cr_autowire_");
+    tvb_gui::dao::ProjectDao dao2(root2.string());
+    CHECK(dao2.open());
+    auto proj2 = dao2.ensure_default_project();
+    tvb::workbench::WorkbenchSession wb2;
+    wb2.bind_project(&dao2, proj2.id, &jm);
+    tvb::workbench::SessionDAG dag2;
+    dag2.bind(&wb2, &dao2, proj2.id, &jm);
+    dag2.new_session("AutoWire Test");
+    const std::string c_eig = dag2.add_cell("surface.eigenmodes", {{"source", "Surface"}, {"n_modes", 4}}, "", true);
+    const std::string c_ec = dag2.add_cell("fit.sparse_ec", {{"max_iters", 10}}, c_eig, false);
+    const auto* ec_cell = dag2.find_cell(c_ec);
+    CHECK(ec_cell != nullptr);
+    if (ec_cell) {
+      auto it = ec_cell->input_bindings.find("target_fc_gid");
+      if (it != ec_cell->input_bindings.end() && !it->second.empty()) {
+        std::cerr << "  unexpected target_fc_gid binding: " << it->second << "\n";
+      }
+      CHECK(it == ec_cell->input_bindings.end() || it->second.empty());
+    }
+  }
+
+  // 2. MonitorKind::Bold HRF kernel is time-reversed & causal (peak ~3-8s, not ~15s)
+  {
+    auto conn = tvb_gui::ConnectivityData::make_synthetic_test(4, 0.0);
+    tvb_gui::MosaicConfigData mos;
+    mos.gid = tvb_gui::Uuid::generate();
+    mos.connectivity_gid = conn.gid;
+    mos.simulation_length_ms = 10000.0;
+    tvb_gui::SubnetworkConfig sn;
+    sn.name = "s0";
+    sn.model_name = "Generic2dOscillator";
+    sn.node_indices = {0, 1, 2, 3};
+    sn.dt = 1.0;
+    sn.stim_enabled = true;
+    sn.stim_eq_kind = tvb::ir::EquationKind::Gaussian;
+    sn.stim_amp = 5.0;
+    sn.stim_onset = 100.0;
+    sn.stim_sigma = 40.0;
+    mos.subnets.push_back(sn);
+    tvb_gui::MonitorConfig mc;
+    mc.kind = tvb::ir::MonitorKind::Bold;
+    mc.period = 250.0;
+    mc.is_local = true;
+    mc.subnet_idx = 0;
+    mc.voi_indices = {0};
+    mos.monitors.push_back(mc);
+
+    std::string lerr;
+    auto lowered = mos.lower_to_ir(conn, nullptr, nullptr, nullptr, nullptr, &lerr);
+    CHECK(lowered.has_value());
+    if (lowered) {
+      // Verify time-reversal: lag-1 weight (back of kernel) >> far-tail weight (index 1)
+      CHECK(!lowered->mons.empty());
+      const auto& hk = lowered->mons[0].hrf_kernel;
+      CHECK(hk.size() > 100u);
+      if (hk.size() > 100u) {
+        // Peak of canonical MixtureOfGammas HRF (~5s) sits near (S - 5s/dt) in reversed array
+        auto max_it = std::max_element(hk.begin(), hk.end());
+        const size_t peak_idx = static_cast<size_t>(std::distance(hk.begin(), max_it));
+        CHECK(peak_idx > hk.size() / 2u);
+      }
+    }
+  }
+
+  // 3. Alpha stimulus amplitude scaling
+  {
+    auto conn = tvb_gui::ConnectivityData::make_synthetic_test(4, 0.0);
+    auto make_alpha_max = [&](double amp) {
+      tvb_gui::MosaicConfigData mos;
+      mos.connectivity_gid = conn.gid;
+      mos.simulation_length_ms = 120.0;
+      tvb_gui::SubnetworkConfig sn;
+      sn.name = "s0";
+      sn.model_name = "Generic2dOscillator";
+      sn.node_indices = {0, 1, 2, 3};
+      sn.dt = 1.0;
+      sn.stim_enabled = true;
+      sn.stim_eq_kind = tvb::ir::EquationKind::Alpha;
+      sn.stim_amp = amp;
+      sn.stim_onset = 10.0;
+      sn.stim_sigma = 10.0;
+      sn.stim_amp2 = 0.2;
+      mos.subnets.push_back(sn);
+      std::string err;
+      auto lowered = mos.lower_to_ir(conn, nullptr, nullptr, nullptr, nullptr, &err);
+      CHECK(lowered.has_value());
+      float mx = 0.0f;
+      if (lowered && !lowered->net.subnets.empty() && !lowered->net.subnets[0].stimuli.empty()) {
+        for (float w : lowered->net.subnets[0].stimuli[0].spatial_weights) mx = std::max(mx, std::fabs(w));
+      }
+      return mx;
+    };
+    const float w_lo = make_alpha_max(0.2);
+    const float w_hi = make_alpha_max(2.0);
+    CHECK(std::fabs(w_hi - 10.0f * w_lo) < 1e-4f);
+  }
+
+  // 4. Bi-hemispheric 2-component + isolated vertex surface.eigenmodes
+  {
+    tvb_gui::SurfaceData s1 = tvb_gui::SurfaceData::make_synthetic_sphere(6, 8, 25.0);
+    tvb_gui::SurfaceData s2 = tvb_gui::SurfaceData::make_synthetic_sphere(6, 8, 25.0);
+    const int64_t off_v = static_cast<int64_t>(s1.vertices.size() / 3);
+    for (size_t i = 0; i < s2.vertices.size(); i += 3) {
+      s1.vertices.push_back(s2.vertices[i + 0] + 90.0);
+      s1.vertices.push_back(s2.vertices[i + 1]);
+      s1.vertices.push_back(s2.vertices[i + 2]);
+    }
+    for (int64_t tri : s2.triangles) s1.triangles.push_back(tri + off_v);
+    // Add an isolated degree-0 vertex
+    s1.vertices.push_back(200.0); s1.vertices.push_back(0.0); s1.vertices.push_back(0.0);
+    s1.configure();
+    s1.gid = tvb_gui::Uuid::generate();
+    s1.title = "BiHemiPlusIso";
+    const int64_t op_s = dao.register_operation(proj.id, "BiHemiSurf", "4-FINISHED", {});
+    CHECK(dao.store_surface(proj.id, s1, op_s, {}));
+
+    auto r_bi = wb.invoke_tool("surface.eigenmodes",
+                               {{"source", "Surface"}, {"surface_gid", s1.gid.str()}, {"n_modes", 4}});
+    CHECK(r_bi.ok);
+    if (r_bi.ok && !r_bi.created_gids.empty()) {
+      auto mat = dao.load_matrix_analysis(r_bi.created_gids[0]);
+      CHECK(mat.has_value() && !mat->frequencies.empty());
+      if (mat && !mat->frequencies.empty()) {
+        CHECK(mat->frequencies[0] > 1e-3);
+      }
+    }
+  }
+
+  // 5. BrainMeshBuilder static ScalarMap + Connectome3D + NaN safety (no segfault!)
+  {
+    auto conn = tvb_gui::ConnectivityData::make_synthetic_test(8, 0.25);
+    auto surf = tvb_gui::SurfaceData::make_synthetic_sphere(6, 8, 50.0);
+    std::vector<float> node_sc(8, 0.5f);
+    node_sc[2] = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> vert_sc(static_cast<size_t>(surf.number_of_vertices), 0.2f);
+    vert_sc[0] = std::numeric_limits<float>::quiet_NaN();
+
+    tvb_gui::viz::BrainMeshScene sc;
+    sc.connectivity = &conn;
+    sc.surface = &surf;
+    sc.scalar_overlay = &node_sc;
+    tvb_gui::viz::BrainMeshOptions opt;
+    opt.mode = tvb_gui::viz::BrainMeshMode::Connectome3D;
+    tvb_gui::viz::BrainMeshOutput out;
+    tvb_gui::viz::build_brain_mesh(sc, opt, out);
+    CHECK(tvb_gui::viz::update_brain_mesh_colors(sc, opt, out));
+    for (float v : out.tri_vertices) CHECK(std::isfinite(v));
+
+    sc.scalar_overlay = &vert_sc;
+    opt.mode = tvb_gui::viz::BrainMeshMode::SurfaceActivity;
+    tvb_gui::viz::build_brain_mesh(sc, opt, out);
+    CHECK(tvb_gui::viz::update_brain_mesh_colors(sc, opt, out));
+    for (float v : out.tri_vertices) CHECK(std::isfinite(v));
+  }
+
+  // 6. runtime_model_catalog_storage deque pointer stability
+  {
+    const tvb_gui::ModelCatalogEntry* first_ptr = nullptr;
+    for (int i = 0; i < 20; ++i) {
+      tvb_gui::ModelCatalogEntry e;
+      e.name = "CRTestCustom_" + std::to_string(i);
+      const auto* p = tvb_gui::upsert_runtime_model_catalog_entry(std::move(e));
+      if (i == 0) first_ptr = p;
+    }
+    CHECK(first_ptr != nullptr && first_ptr->name == "CRTestCustom_0");
   }
 }
 

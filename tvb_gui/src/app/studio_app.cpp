@@ -1211,8 +1211,17 @@ void StudioApp::capture_pending_gl_snapshot(int fb_w, int fb_h, bool from_fbo) {
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(out_path).parent_path(), ec);
     std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
-    if (ofs) {
-      ofs.write(reinterpret_cast<const char*>(png_buf), static_cast<std::streamsize>(png_len));
+    if (!ofs) {
+      mz_free(png_buf);
+      snap.deferred->send({{"ok", false}, {"error", "Failed to open snapshot output path: " + out_path}});
+      return;
+    }
+    ofs.write(reinterpret_cast<const char*>(png_buf), static_cast<std::streamsize>(png_len));
+    ofs.flush();
+    if (!ofs.good()) {
+      mz_free(png_buf);
+      snap.deferred->send({{"ok", false}, {"error", "Failed to write snapshot output path: " + out_path}});
+      return;
     }
   }
   const std::string b64 =
@@ -1233,6 +1242,10 @@ void StudioApp::capture_pending_gl_snapshot(int fb_w, int fb_h, bool from_fbo) {
 
 void StudioApp::render_frame() {
   // Drain live MCP copilot RPCs safely on the GUI main thread.
+  if (!ctx_.focused_cell_id.empty() && !ctx_.session.find_cell(ctx_.focused_cell_id)) {
+    const auto cells = ctx_.session.active_branch_cells();
+    ctx_.focused_cell_id = cells.empty() ? std::string() : cells.back()->id;
+  }
   if (copilot_.is_running()) {
     copilot_.update_session_id(ctx_.session.session_id());
     copilot::SurfaceCopilotHooks hooks;

@@ -1504,7 +1504,7 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
         st.temporal_eq.params[4] = std::max(1.0, 2.2 * cfg.stim_sigma);
         st.temporal_eq.params[5] = cfg.stim_onset;
       } else if (cfg.stim_eq_kind == tvb::ir::EquationKind::Alpha) {
-        const double alpha_r = std::clamp(cfg.stim_freq > 0.0 ? cfg.stim_freq : 0.05, 1e-3, 5.0);
+        const double alpha_r = std::clamp(1.0 / std::max(0.5, cfg.stim_sigma), 1e-3, 5.0);
         double beta_r = std::clamp(cfg.stim_amp2 > 0.0 ? cfg.stim_amp2 : 0.2, 1e-3, 10.0);
         if (std::abs(beta_r - alpha_r) < 1e-3) beta_r = alpha_r + 0.05;
         st.temporal_eq.params[0] = cfg.stim_onset;
@@ -1652,15 +1652,20 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
       }
       if (mc.kind == tvb::ir::MonitorKind::Bold && ms.hrf_kernel.empty()) {
         if (ms.voi_indices.empty()) ms.voi_indices = {0};
-        const double hrf_len_s = std::clamp(simulation_length_ms * 0.001, 0.4, 20.0);
-        const int n_hrf = std::max(16, static_cast<int>(std::llround(hrf_len_s / 0.004)));
+        const double obs_dt = mc.is_local
+            ? std::max(1e-6, subnets[static_cast<size_t>(ms.subnet_idx)].dt)
+            : std::max(1e-6, lowered.master_dt);
+        const int ii = std::max(1, static_cast<int>(std::llround(4.0 / obs_dt)));
+        const double dt_hrf_s = (static_cast<double>(ii) * obs_dt) * 1e-3;
+        const double hrf_len_s = 20.0;
+        const int n_hrf = std::max(1, static_cast<int>(std::llround(hrf_len_s / dt_hrf_s)));
         tvb::ir::EquationSpec hrf_eq;
         hrf_eq.kind = tvb::ir::EquationKind::MixtureOfGammas;
         hrf_eq.params = {6.0, 13.0, 1.0, 0.4, 0.0, 0.0, 0.0, 0.0};
         ms.hrf_kernel.resize(static_cast<size_t>(n_hrf), 0.0);
         double pos_sum = 0.0;
         for (int k = 0; k < n_hrf; ++k) {
-          const double t_sec = static_cast<double>(k) * 0.004;
+          const double t_sec = static_cast<double>(k) * dt_hrf_s;
           const double v = tvb::ir::eval_equation(hrf_eq, t_sec);
           ms.hrf_kernel[static_cast<size_t>(k)] = std::isfinite(v) ? v : 0.0;
           if (ms.hrf_kernel[static_cast<size_t>(k)] > 0.0) pos_sum += ms.hrf_kernel[static_cast<size_t>(k)];
@@ -1668,6 +1673,9 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
         if (pos_sum > 1e-12) {
           for (double& v : ms.hrf_kernel) v /= pos_sum;
         }
+        // HrfBoldMon::record expects time-reversed circular convolution kernel G[::-1].
+        std::reverse(ms.hrf_kernel.begin(), ms.hrf_kernel.end());
+        ms.interim_istep = ii;
       }
       if (mc.kind == tvb::ir::MonitorKind::EEG ||
           mc.kind == tvb::ir::MonitorKind::MEG ||
@@ -2164,6 +2172,11 @@ std::string MatrixAnalysisData::db_index_class() const {
   if (analysis_kind == "FcdMatrix") return "FcdIndex";
   if (analysis_kind == "ConnectivityMeasure") return "ConnectivityMeasureIndex";
   if (analysis_kind == "MultiscaleEntropy") return "MultiscaleEntropyIndex";
+  if (analysis_kind == "KuramotoMetastability") return "KuramotoMetastabilityIndex";
+  if (analysis_kind == "EvokedComplexity") return "EvokedComplexityIndex";
+  if (analysis_kind == "SurfaceScalarMap") return "SurfaceScalarMapIndex";
+  if (analysis_kind == "RegionalScalarMap") return "RegionalScalarMapIndex";
+  if (analysis_kind == "GeometricEigenmodes") return "GeometricEigenmodesIndex";
   return "CorrelationCoefficientsIndex";
 }
 

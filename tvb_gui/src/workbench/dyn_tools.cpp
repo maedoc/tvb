@@ -1790,15 +1790,21 @@ ToolResult run_model_custom_expr(const WorkbenchContext&, const nlohmann::json& 
     spec.sv_range_lo.assign(spec.svar_names.size(), -2.5f);
     spec.sv_range_hi.assign(spec.svar_names.size(), 2.5f);
 
-    auto& reg = tvb::ir::ModelRegistry::mutable_instance();
-    if (const auto* ex = reg.find_by_name(spec.name)) {
-      if (ex->id >= tvb::ir::kFirstDynamicCustomModelId) {
-        reg.unregister_custom_expr_model(ex->id);
-      } else {
-        throw std::invalid_argument("Cannot override built-in model '" + spec.name + "'");
+    int model_id = -1;
+    const tvb::ir::ModelInfo* mi = nullptr;
+    {
+      std::lock_guard<std::mutex> reg_lk(tvb_gui::runtime_model_catalog_mutex());
+      auto& reg = tvb::ir::ModelRegistry::mutable_instance();
+      if (const auto* ex = reg.find_by_name(spec.name)) {
+        if (ex->id >= tvb::ir::kFirstDynamicCustomModelId) {
+          reg.unregister_custom_expr_model(ex->id);
+        } else {
+          throw std::invalid_argument("Cannot override built-in model '" + spec.name + "'");
+        }
       }
+      model_id = reg.register_custom_expr_model(spec);
+      mi = reg.find_by_id(model_id);
     }
-    const int model_id = reg.register_custom_expr_model(spec);
 
     tvb_gui::ModelCatalogEntry cat;
     cat.name = spec.name;
@@ -1817,7 +1823,6 @@ ToolResult run_model_custom_expr(const WorkbenchContext&, const nlohmann::json& 
     tvb_gui::upsert_runtime_model_catalog_entry(std::move(cat));
 
     // Integrate a short RK4 preview trajectory to confirm numerical stability & plot.
-    const tvb::ir::ModelInfo* mi = reg.find_by_id(model_id);
     auto eval_ctx = tvb::ir::ad::NodeEvalContext::from_model_info(*mi);
     for (size_t i = 0; i < spec.default_params.size() && i < eval_ctx.base_params.size(); ++i) {
       eval_ctx.base_params[i] = static_cast<double>(spec.default_params[i]);
@@ -1927,10 +1932,9 @@ ToolResult run_prc_and_poincare(const WorkbenchContext& ctx_wb, const nlohmann::
   ToolResult res;
   res.tool_id = "dyn.prc_and_poincare";
   try {
-    std::string model_name = req.value("model", std::string("SupHopf"));
-    nlohmann::json params_obj = req.contains("params") && req["params"].is_object()
-                                    ? req["params"]
-                                    : nlohmann::json::object();
+    const ResolvedDynModel rdm = resolve_mosaic_model_and_params(ctx_wb, req, "SupHopf");
+    std::string model_name = rdm.model_name;
+    nlohmann::json params_obj = rdm.params_obj;
     const std::string p_name = req.value("param_name", std::string{});
     if (!p_name.empty() && req.contains("param_value") && req["param_value"].is_number()) {
       params_obj[p_name] = req["param_value"].get<double>();

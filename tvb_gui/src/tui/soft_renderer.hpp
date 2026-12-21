@@ -88,6 +88,8 @@ struct SoftBrainScene {
   const SensorsData* sensors = nullptr;
   const TractsData* tracts = nullptr;
   const TimeSeriesData* ts = nullptr;
+  const std::vector<float>* scalar_overlay = nullptr;
+  std::string scalar_label;
 };
 
 struct CohortForestItem {

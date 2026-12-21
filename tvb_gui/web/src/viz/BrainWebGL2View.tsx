@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { BrainMeshPayload } from '../model/tvbModels';
+import { BrainMeshPayload, BuildBrainMeshOpts } from '../model/tvbModels';
 
 interface BrainWebGL2ViewProps {
   cellId: string;
@@ -10,24 +10,12 @@ interface BrainWebGL2ViewProps {
   tractsGid?: string;
   tsGid?: string;
   mosaicJson?: string;
-  buildMesh: (opts: {
-    cellId: string;
-    surfGid: string;
-    rmGid: string;
-    connGid: string;
-    sensGid: string;
-    tractsGid: string;
-    tsGid: string;
-    mosaicJson: string;
-    mode: number;
-    splitHemi: boolean;
-    showEdges: boolean;
-    showBorders: boolean;
-    edgeThresh: number;
-    timeIdx: number;
-    stateVarIdx: number;
-    selectedRegion: number;
-  }) => Promise<BrainMeshPayload | null>;
+  scalarMapGid?: string;
+  overlayMode?: string;
+  scalarRow?: number;
+  initialMode?: number;
+  initialSplit?: boolean;
+  buildMesh: (opts: BuildBrainMeshOpts) => Promise<BrainMeshPayload | null>;
   updateColors: (
     cellId: string,
     timeIdx: number,
@@ -144,6 +132,11 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
   tractsGid = '',
   tsGid = '',
   mosaicJson = '',
+  scalarMapGid = '',
+  overlayMode = 'Auto',
+  scalarRow = 0,
+  initialMode,
+  initialSplit = false,
   buildMesh,
   updateColors,
   pickRegion,
@@ -166,18 +159,23 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
     radius: number;
   } | null>(null);
 
-  const [mode, setMode] = useState<number>(surfGid ? 0 : 1);
-  const [splitHemi, setSplitHemi] = useState(false);
+  const [mode, setMode] = useState<number>(initialMode ?? (surfGid ? 0 : 1));
+  const [splitHemi, setSplitHemi] = useState(Boolean(initialSplit));
   const [showEdges, setShowEdges] = useState(true);
   const [timeIdx, setTimeIdx] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [selectedRegion, setSelectedRegion] = useState(-1);
   const [rebuildTick, setRebuildTick] = useState(0);
+  const lastColorArgsRef = useRef<{ timeIdx: number; selectedRegion: number }>({
+    timeIdx: 0,
+    selectedRegion: -1,
+  });
   const [meta, setMeta] = useState<{
     nTime: number;
     nStateVars: number;
     samplePeriodMs: number;
     regionLabels: string[];
+    scalarLabel: string;
     tsMin: number;
     tsMax: number;
     loading: boolean;
@@ -187,6 +185,7 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
     nStateVars: 1,
     samplePeriodMs: 1,
     regionLabels: [],
+    scalarLabel: '',
     tsMin: 0,
     tsMax: 0,
     loading: true,
@@ -197,6 +196,14 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchDistRef = useRef<number | null>(null);
   const dragMovedRef = useRef(false);
+
+  useEffect(() => {
+    if (initialMode !== undefined) setMode(initialMode);
+  }, [initialMode]);
+
+  useEffect(() => {
+    if (initialSplit !== undefined) setSplitHemi(Boolean(initialSplit));
+  }, [initialSplit]);
 
   // Reset invalid mode / selection when scene assets change
   useEffect(() => {
@@ -405,6 +412,9 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
       timeIdx,
       stateVarIdx: 0,
       selectedRegion,
+      scalarMapGid,
+      overlayMode,
+      scalarRow,
     })
       .then((mesh) => {
         if (cancelled || !mesh || !glStateRef.current) return;
@@ -423,6 +433,7 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
         st.nLines = Math.floor(mesh.lineVertices.length / 9);
         st.center = mesh.center;
         st.radius = mesh.boundingRadius || 100;
+        lastColorArgsRef.current = { timeIdx, selectedRegion };
 
         setTimeIdx((t) => (mesh.nTime > 0 ? Math.min(t, mesh.nTime - 1) : 0));
         setMeta({
@@ -430,6 +441,7 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
           nStateVars: mesh.nStateVars,
           samplePeriodMs: mesh.samplePeriodMs,
           regionLabels: mesh.regionLabels,
+          scalarLabel: mesh.scalarLabel || '',
           tsMin: mesh.tsMin,
           tsMax: mesh.tsMax,
           loading: false,
@@ -446,17 +458,30 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [cellId, surfGid, rmGid, connGid, sensGid, tractsGid, tsGid, mosaicJson, mode, splitHemi, showEdges, rebuildTick, buildMesh, drawFrame]);
+  }, [cellId, surfGid, rmGid, connGid, sensGid, tractsGid, tsGid, mosaicJson, scalarMapGid, overlayMode, scalarRow, mode, splitHemi, showEdges, rebuildTick, buildMesh, drawFrame]);
 
-  // Fast color refresh on timeIdx or selectedRegion (falls back cleanly when no TimeSeries)
+  // Fast color refresh on timeIdx or selectedRegion (supports static ScalarMap & falls back on parcellation)
   useEffect(() => {
     const st = glStateRef.current;
-    if (!st || st.building || st.nIndices === 0 || meta.nTime <= 0) return;
+    if (!st || st.building || st.nIndices === 0) return;
+    if (
+      lastColorArgsRef.current.timeIdx === timeIdx &&
+      lastColorArgsRef.current.selectedRegion === selectedRegion
+    ) {
+      return;
+    }
     let cancelled = false;
     void updateColors(cellId, timeIdx, 0, selectedRegion).then((verts) => {
       if (cancelled || !glStateRef.current) return;
       const cur = glStateRef.current;
-      if (!verts || cur.building || verts.byteLength !== cur.vboByteLength) return;
+      if (cur.building) return;
+      if (!verts || verts.byteLength !== cur.vboByteLength) {
+        if (meta.nTime <= 0) {
+          setRebuildTick((t) => t + 1);
+        }
+        return;
+      }
+      lastColorArgsRef.current = { timeIdx, selectedRegion };
       const { gl, vbo } = cur;
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, verts);
@@ -518,9 +543,6 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
 
     const hit = await pickRegion(cellId, eye[0], eye[1], eye[2], dx / dl, dy / dl, dz / dl);
     setSelectedRegion(hit);
-    if (meta.nTime <= 0) {
-      setRebuildTick((t) => t + 1);
-    }
   };
 
   return (
@@ -639,6 +661,9 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
               pointerEvents: 'none',
             }}
           >
+            <div style={{ fontSize: 10, fontWeight: 600, marginBottom: 3, opacity: 0.95 }}>
+              {meta.scalarLabel || 'Activity'}
+            </div>
             <div
               style={{
                 height: 6,

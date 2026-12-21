@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BrainMeshPayload,
+  BuildBrainMeshOpts,
   DatatypeItem,
+  isParamVisible,
+  Plot2DScene,
+  rgbaToCss,
   SessionCell,
   SessionSnapshot,
   SuggestedItem,
@@ -25,6 +29,7 @@ interface SessionFeedViewProps {
   onForkBranch: (afterId: string, name: string) => Promise<string>;
   onSwitchBranch: (branchId: string) => Promise<boolean>;
   onSetCellParam: (cellId: string, key: string, val: unknown) => Promise<void>;
+  onSetCellModel: (cellId: string, nextModel: string) => Promise<void>;
   onSuggestNext: (anchorId: string, query: string) => Promise<SuggestedItem[]>;
   onInspectCell: (cellId: string) => void;
   onOpenToolComposer: () => void;
@@ -32,24 +37,7 @@ interface SessionFeedViewProps {
   onOpenModelEditor: (cellId: string) => void;
   onOpenParamSpace: (cellId: string, axisIndex: 0 | 1) => void;
   onUploadIntoCell: (cellId: string, file: File) => Promise<void>;
-  buildBrainMesh: (opts: {
-    cellId: string;
-    surfGid: string;
-    rmGid: string;
-    connGid: string;
-    sensGid: string;
-    tractsGid: string;
-    tsGid: string;
-    mosaicJson: string;
-    mode: number;
-    splitHemi: boolean;
-    showEdges: boolean;
-    showBorders: boolean;
-    edgeThresh: number;
-    timeIdx: number;
-    stateVarIdx: number;
-    selectedRegion: number;
-  }) => Promise<BrainMeshPayload | null>;
+  buildBrainMesh: (opts: BuildBrainMeshOpts) => Promise<BrainMeshPayload | null>;
   updateBrainMeshColors: (
     cellId: string,
     timeIdx: number,
@@ -89,6 +77,7 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
   onForkBranch,
   onSwitchBranch,
   onSetCellParam,
+  onSetCellModel,
   onSuggestNext,
   onInspectCell,
   onOpenToolComposer,
@@ -104,7 +93,10 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
   const [suggestions, setSuggestions] = useState<SuggestedItem[]>([]);
   const [sceneIdxMap, setSceneIdxMap] = useState<Record<string, number>>({});
   const [twoUpMap, setTwoUpMap] = useState<Record<string, boolean>>({});
-  const [probeMap, setProbeMap] = useState<Record<string, { x: number; y: number }>>({});
+  const [expandedBrainMap, setExpandedBrainMap] = useState<Record<string, boolean>>({});
+  const [probeMap, setProbeMap] = useState<
+    Record<string, { x: number; y: number; row?: number; col?: number; value?: number }>
+  >({});
   const [wfCategory, setWfCategory] = useState<'all' | 'dynamics' | 'mosaic' | 'fit'>('all');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadTargetCellRef = useRef<string>('');
@@ -147,6 +139,33 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
     let sensGid = strPayload('sensors_gid') || strPayload('sens_gid');
     let tractsGid = strPayload('tracts_gid');
     let tsGid = strPayload('ts_gid');
+    const scalarMapGid =
+      strPayload('scalar_map_gid') ||
+      (typeof cell.params?.scalar_map_gid === 'string' ? cell.params.scalar_map_gid : '');
+    const overlayMode =
+      strPayload('overlay_mode') ||
+      (typeof cell.params?.overlay_mode === 'string' ? cell.params.overlay_mode : '') ||
+      'Auto';
+    const rawScalarRow = cell.payload?.scalar_row ?? cell.params?.scalar_row;
+    const scalarRow =
+      typeof rawScalarRow === 'number' && Number.isFinite(rawScalarRow)
+        ? Math.max(0, Math.floor(rawScalarRow))
+        : 0;
+    const modeStr = (
+      strPayload('mode') || (typeof cell.params?.mode === 'string' ? cell.params.mode : '')
+    ).toLowerCase();
+    const initialMode =
+      modeStr === 'surface'
+        ? 0
+        : modeStr === 'connectome'
+          ? 1
+          : modeStr === 'sensors'
+            ? 2
+            : modeStr === 'tracts'
+              ? 3
+              : undefined;
+    const splitRaw = cell.payload?.split_hemispheres ?? cell.params?.split_hemispheres;
+    const initialSplit = typeof splitRaw === 'boolean' ? splitRaw : undefined;
     const mosaicJson = strPayload('mosaic_json') || strPayload('mosaic_gid');
 
     cell.output_gids.forEach((gid, idx) => {
@@ -180,7 +199,53 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
       if (!tractsGid && tn.includes('tracts')) tractsGid = dt.gid;
     }
 
-    return { surfGid, rmGid, connGid, sensGid, tractsGid, tsGid, mosaicJson };
+    return {
+      surfGid,
+      rmGid,
+      connGid,
+      sensGid,
+      tractsGid,
+      tsGid,
+      mosaicJson,
+      scalarMapGid,
+      overlayMode,
+      scalarRow,
+      initialMode,
+      initialSplit,
+    };
+  };
+
+  const makePlotClickHandler = (cell: SessionCell, sc: Plot2DScene) => {
+    if (cell.tool_id === 'dyn.phase_plane_2d') {
+      return (x: number, y: number) => {
+        const existing = Array.isArray(cell.params?.orbit_seeds)
+          ? (cell.params.orbit_seeds as number[][])
+          : [];
+        const next = [...existing.slice(-11), [x, y]];
+        void onSetCellParam(cell.id, 'orbit_seeds', next);
+      };
+    }
+    if (cell.tool_id === 'dyn.continue_1d' || cell.tool_id === 'dyn.continue_codim2') {
+      return (x: number, y: number) => setProbeMap((m) => ({ ...m, [cell.id]: { x, y } }));
+    }
+    if (
+      cell.tool_id === 'explore.run_sweep' &&
+      sc.has_heatmap &&
+      sc.heatmap &&
+      sc.heatmap.rows > 0 &&
+      sc.heatmap.cols > 0
+    ) {
+      const hm = sc.heatmap;
+      return (x: number, y: number) => {
+        const ux = Math.max(0, Math.min(1, (x - sc.x_min) / Math.max(1e-12, sc.x_max - sc.x_min)));
+        const uy = Math.max(0, Math.min(1, (y - sc.y_min) / Math.max(1e-12, sc.y_max - sc.y_min)));
+        const row_i = Math.max(0, Math.min(hm.rows - 1, Math.floor((1 - uy) * hm.rows)));
+        const col_i = Math.max(0, Math.min(hm.cols - 1, Math.floor(ux * hm.cols)));
+        const value = hm.values[row_i * hm.cols + col_i];
+        setProbeMap((m) => ({ ...m, [cell.id]: { x, y, row: row_i, col: col_i, value } }));
+      };
+    }
+    return undefined;
   };
 
   return (
@@ -284,15 +349,19 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
             const isTwoUp = cell.scenes.length >= 2 && Boolean(twoUpMap[cell.id]);
             const secondSceneIdx =
               cell.scenes.length >= 2 ? (activeSceneIdx + 1) % cell.scenes.length : 0;
-            const showBrain =
+            const brainEligible =
               cell.state === 'clean' &&
               (cell.tool_id === 'sim.run_mosaic' ||
                 cell.tool_id === 'viz.brain' ||
                 cell.tool_id === 'conn.synthetic' ||
                 cell.tool_id === 'mosaic.configure' ||
                 cell.tool_id === 'data.create_synthetic_kit' ||
+                Boolean(cell.payload?.scalar_map_gid) ||
                 cell.output_types.some((t) => t.includes('TimeSeries') || t === 'Connectivity'));
-            const brainGids = showBrain ? resolveBrainGids(cell) : null;
+            const autoMountBrain =
+              cell.tool_id === 'viz.brain' || cell.tool_id === 'data.create_synthetic_kit';
+            const showBrain = brainEligible && (autoMountBrain || Boolean(expandedBrainMap[cell.id]));
+            const brainGids = brainEligible ? resolveBrainGids(cell) : null;
             const modelParamSpec = spec?.params.find((p) => p.name === 'model' && p.kind === 'enum' && p.choices?.length);
             const activeModel =
               (cell.params?.inherit_mosaic !== false &&
@@ -301,7 +370,21 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
               (typeof cell.params?.model === 'string' && cell.params.model) ||
               (typeof modelParamSpec?.default === 'string' ? modelParamSpec.default : '');
             const paramKeys = Object.entries(cell.params || {})
-              .filter(([k]) => k !== 'model' && k !== 'dyn_range' && k !== 'mosaic_gid' && k !== 'inherit_mosaic' && k !== 'params' && k !== 'model_params')
+              .filter(([k]) => {
+                if (
+                  k === 'model' ||
+                  k === 'dyn_range' ||
+                  k === 'mosaic_gid' ||
+                  k === 'inherit_mosaic' ||
+                  k === 'params' ||
+                  k === 'model_params'
+                ) {
+                  return false;
+                }
+                const pSpec = spec?.params.find((sp) => sp.name === k);
+                if (pSpec && !isParamVisible(pSpec, cell.params ?? {}, spec)) return false;
+                return true;
+              })
               .slice(0, 4);
 
             return (
@@ -347,7 +430,7 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
                     <select
                       className="inline-model-select"
                       value={activeModel}
-                      onChange={(e) => void onSetCellParam(cell.id, 'model', e.target.value)}
+                      onChange={(e) => void onSetCellModel(cell.id, e.target.value)}
                     >
                       {modelParamSpec.choices.map((ch) => (
                         <option key={ch} value={ch}>
@@ -407,20 +490,36 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
                           gap: 10,
                         }}
                       >
-                        {[activeSceneIdx, secondSceneIdx].map((sidx) => {
+                        {[activeSceneIdx, secondSceneIdx].map((sidx, slotPos) => {
                           const sc = cell.scenes[sidx];
                           return (
                             <div key={sc.id || sidx}>
                               {sc.badges && sc.badges.length > 0 && (
                                 <div className="chip-row" style={{ marginBottom: 6 }}>
-                                  {sc.badges.map((bg, bi) => (
-                                    <span key={bi} className="mini-chip" style={{ cursor: 'default' }}>
-                                      <strong>{bg.label}:</strong> {bg.value}
-                                    </span>
-                                  ))}
+                                  {sc.badges.map((bg, bi) => {
+                                    const accent =
+                                      bg.color_rgba !== undefined ? rgbaToCss(bg.color_rgba) : undefined;
+                                    return (
+                                      <span
+                                        key={bi}
+                                        className="mini-chip"
+                                        style={
+                                          accent
+                                            ? { cursor: 'default', borderColor: accent, color: accent }
+                                            : { cursor: 'default' }
+                                        }
+                                      >
+                                        <strong>{bg.label}:</strong> {bg.value}
+                                      </span>
+                                    );
+                                  })}
                                 </div>
                               )}
-                              <Plot2DCanvas scene={sc} dark={dark} />
+                              <Plot2DCanvas
+                                scene={sc}
+                                dark={dark}
+                                onPlotClick={slotPos === 0 ? makePlotClickHandler(cell, sc) : undefined}
+                              />
                             </div>
                           );
                         })}
@@ -430,115 +529,170 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
                         {cell.scenes[activeSceneIdx].badges &&
                           cell.scenes[activeSceneIdx].badges!.length > 0 && (
                             <div className="chip-row" style={{ marginBottom: 6 }}>
-                              {cell.scenes[activeSceneIdx].badges!.map((bg, bi) => (
-                                <span key={bi} className="mini-chip" style={{ cursor: 'default' }}>
-                                  <strong>{bg.label}:</strong> {bg.value}
-                                </span>
-                              ))}
+                              {cell.scenes[activeSceneIdx].badges!.map((bg, bi) => {
+                                const accent =
+                                  bg.color_rgba !== undefined ? rgbaToCss(bg.color_rgba) : undefined;
+                                return (
+                                  <span
+                                    key={bi}
+                                    className="mini-chip"
+                                    style={
+                                      accent
+                                        ? { cursor: 'default', borderColor: accent, color: accent }
+                                        : { cursor: 'default' }
+                                    }
+                                  >
+                                    <strong>{bg.label}:</strong> {bg.value}
+                                  </span>
+                                );
+                              })}
                             </div>
                           )}
                         <Plot2DCanvas
                           scene={cell.scenes[activeSceneIdx]}
                           dark={dark}
-                          onPlotClick={
-                            cell.tool_id === 'dyn.phase_plane_2d'
-                              ? (x, y) => {
-                                  const existing = Array.isArray(cell.params?.orbit_seeds)
-                                    ? (cell.params.orbit_seeds as number[][])
-                                    : [];
-                                  const next = [...existing.slice(-11), [x, y]];
-                                  void onSetCellParam(cell.id, 'orbit_seeds', next);
-                                }
-                              : cell.tool_id === 'dyn.continue_1d' ||
-                                  cell.tool_id === 'dyn.continue_codim2'
-                                ? (x, y) => setProbeMap((m) => ({ ...m, [cell.id]: { x, y } }))
-                                : undefined
-                          }
+                          onPlotClick={makePlotClickHandler(cell, cell.scenes[activeSceneIdx])}
                         />
-                        {cell.tool_id === 'dyn.phase_plane_2d' && (
-                          <div className="chip-row" style={{ marginTop: 6 }}>
-                            {Array.isArray(cell.params?.orbit_seeds) &&
-                              cell.params.orbit_seeds.length > 0 && (
-                                <button
-                                  type="button"
-                                  className="mini-chip"
-                                  onClick={() => void onSetCellParam(cell.id, 'orbit_seeds', [])}
-                                >
-                                  Clear Orbits ({cell.params.orbit_seeds.length})
-                                </button>
-                              )}
-                            <span className="muted-sm">Tap plot to drop RK4 orbit seed</span>
-                          </div>
-                        )}
-                        {probeMap[cell.id] &&
-                          (cell.tool_id === 'dyn.continue_1d' ||
-                            cell.tool_id === 'dyn.continue_codim2') && (
-                            <div className="chip-row" style={{ marginTop: 6, alignItems: 'center' }}>
-                              <span className="mono-small">
-                                Probe: ({probeMap[cell.id].x.toFixed(3)}, {probeMap[cell.id].y.toFixed(3)})
-                              </span>
-                              <button
-                                type="button"
-                                className="mini-chip active"
-                                onClick={() => {
-                                  const pr = probeMap[cell.id];
-                                  const pOverrides: Record<string, number> =
-                                    cell.tool_id === 'dyn.continue_1d'
-                                      ? { [String(cell.params?.param_name ?? 'eta')]: pr.x }
-                                      : {
-                                          [String(cell.params?.param1 ?? 'eta')]: pr.x,
-                                          [String(cell.params?.param2 ?? 'J')]: pr.y,
-                                        };
-                                  void onAddCell(
-                                    'dyn.phase_plane_2d',
-                                    { model: activeModel, params: pOverrides, inherit_mosaic: false },
-                                    cell.id
-                                  );
-                                  setProbeMap((m) => {
-                                    const nm = { ...m };
-                                    delete nm[cell.id];
-                                    return nm;
-                                  });
-                                }}
-                              >
-                                Spawn Phase Plane Here
-                              </button>
-                              <button
-                                type="button"
-                                className="mini-chip"
-                                onClick={() =>
-                                  setProbeMap((m) => {
-                                    const nm = { ...m };
-                                    delete nm[cell.id];
-                                    return nm;
-                                  })
-                                }
-                              >
-                                Dismiss
-                              </button>
-                            </div>
-                          )}
                       </>
+                    )}
+                    {cell.tool_id === 'dyn.phase_plane_2d' && (
+                      <div className="chip-row" style={{ marginTop: 6 }}>
+                        {Array.isArray(cell.params?.orbit_seeds) &&
+                          cell.params.orbit_seeds.length > 0 && (
+                            <button
+                              type="button"
+                              className="mini-chip"
+                              onClick={() => void onSetCellParam(cell.id, 'orbit_seeds', [])}
+                            >
+                              Clear Orbits ({cell.params.orbit_seeds.length})
+                            </button>
+                          )}
+                        <span className="muted-sm">Tap plot to drop RK4 orbit seed</span>
+                      </div>
+                    )}
+                    {probeMap[cell.id] &&
+                      (cell.tool_id === 'dyn.continue_1d' ||
+                        cell.tool_id === 'dyn.continue_codim2') && (
+                        <div className="chip-row" style={{ marginTop: 6, alignItems: 'center' }}>
+                          <span className="mono-small">
+                            Probe: ({probeMap[cell.id].x.toFixed(3)}, {probeMap[cell.id].y.toFixed(3)})
+                          </span>
+                          <button
+                            type="button"
+                            className="mini-chip active"
+                            onClick={() => {
+                              const pr = probeMap[cell.id];
+                              const pOverrides: Record<string, number> =
+                                cell.tool_id === 'dyn.continue_1d'
+                                  ? { [String(cell.params?.param_name ?? 'eta')]: pr.x }
+                                  : {
+                                      [String(cell.params?.param1 ?? 'eta')]: pr.x,
+                                      [String(cell.params?.param2 ?? 'J')]: pr.y,
+                                    };
+                              void onAddCell(
+                                'dyn.phase_plane_2d',
+                                { model: activeModel, params: pOverrides, inherit_mosaic: false },
+                                cell.id
+                              );
+                              setProbeMap((m) => {
+                                const nm = { ...m };
+                                delete nm[cell.id];
+                                return nm;
+                              });
+                            }}
+                          >
+                            Spawn Phase Plane Here
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-chip"
+                            onClick={() =>
+                              setProbeMap((m) => {
+                                const nm = { ...m };
+                                delete nm[cell.id];
+                                return nm;
+                              })
+                            }
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      )}
+                    {probeMap[cell.id] && cell.tool_id === 'explore.run_sweep' && (
+                      <div className="chip-row" style={{ marginTop: 6, alignItems: 'center' }}>
+                        <span className="mono-small">
+                          Probe [r{probeMap[cell.id].row ?? 0}, c{probeMap[cell.id].col ?? 0}]: (
+                          {typeof cell.payload?.axis1 === 'string' ? `${cell.payload.axis1}=` : ''}
+                          {probeMap[cell.id].x.toFixed(3)},{' '}
+                          {typeof cell.payload?.axis0 === 'string' ? `${cell.payload.axis0}=` : ''}
+                          {probeMap[cell.id].y.toFixed(3)})
+                          {typeof probeMap[cell.id].value === 'number' &&
+                          Number.isFinite(probeMap[cell.id].value)
+                            ? ` = ${probeMap[cell.id].value!.toFixed(3)}`
+                            : ''}
+                        </span>
+                        <button
+                          type="button"
+                          className="mini-chip"
+                          onClick={() =>
+                            setProbeMap((m) => {
+                              const nm = { ...m };
+                              delete nm[cell.id];
+                              return nm;
+                            })
+                          }
+                        >
+                          Dismiss
+                        </button>
+                      </div>
                     )}
                   </div>
                 )}
 
-                {brainGids && (brainGids.connGid || brainGids.surfGid) && (
-                  <div className="cell-brain">
-                    <BrainWebGL2View
-                      cellId={cell.id}
-                      surfGid={brainGids.surfGid}
-                      rmGid={brainGids.rmGid}
-                      connGid={brainGids.connGid}
-                      sensGid={brainGids.sensGid}
-                      tractsGid={brainGids.tractsGid}
-                      tsGid={brainGids.tsGid}
-                      mosaicJson={brainGids.mosaicJson}
-                      buildMesh={buildBrainMesh}
-                      updateColors={updateBrainMeshColors}
-                      pickRegion={pickBrainRegion}
-                    />
-                  </div>
+                {brainEligible && brainGids && (brainGids.connGid || brainGids.surfGid) && (
+                  showBrain ? (
+                    <div className="cell-brain">
+                      {!autoMountBrain && (
+                        <div className="chip-row" style={{ marginBottom: 6 }}>
+                          <button
+                            type="button"
+                            className="mini-chip"
+                            onClick={() => setExpandedBrainMap((m) => ({ ...m, [cell.id]: false }))}
+                          >
+                            Hide 3D Brain
+                          </button>
+                        </div>
+                      )}
+                      <BrainWebGL2View
+                        cellId={cell.id}
+                        surfGid={brainGids.surfGid}
+                        rmGid={brainGids.rmGid}
+                        connGid={brainGids.connGid}
+                        sensGid={brainGids.sensGid}
+                        tractsGid={brainGids.tractsGid}
+                        tsGid={brainGids.tsGid}
+                        mosaicJson={brainGids.mosaicJson}
+                        scalarMapGid={brainGids.scalarMapGid}
+                        overlayMode={brainGids.overlayMode}
+                        scalarRow={brainGids.scalarRow}
+                        initialMode={brainGids.initialMode}
+                        initialSplit={brainGids.initialSplit}
+                        buildMesh={buildBrainMesh}
+                        updateColors={updateBrainMeshColors}
+                        pickRegion={pickBrainRegion}
+                      />
+                    </div>
+                  ) : (
+                    <div className="chip-row" style={{ marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="mini-chip"
+                        onClick={() => setExpandedBrainMap((m) => ({ ...m, [cell.id]: true }))}
+                      >
+                        Show 3D Brain
+                      </button>
+                    </div>
+                  )
                 )}
 
                 <footer className="cell-actions">

@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 
 #include "../ui/theme.hpp"
 #include "brain_mesh_builder.hpp"
@@ -105,6 +107,10 @@ std::array<float, 16> make_look_at(float ex, float ey, float ez,
 }
 
 void value_to_colormap(float norm01, ImVec4& out_col) {
+  if (!std::isfinite(norm01)) {
+    out_col = ImVec4(0.48f, 0.54f, 0.50f, 1.0f);
+    return;
+  }
   const float t = std::clamp(norm01, 0.0f, 1.0f);
   if (t < 0.25f) {
     float k = t / 0.25f;
@@ -253,6 +259,9 @@ bool GlViewport::ensure_fbo(int w, int h) {
   fbo_ = color_tex_ = depth_rb_ = 0;
   fbo_w_ = fbo_h_ = 0;
 
+  GLint prev_draw_fbo = 0, prev_read_fbo = 0;
+  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo);
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
   gl.GenFramebuffers(1, &fbo_);
   gl.BindFramebuffer(GL_FRAMEBUFFER, fbo_);
 
@@ -269,7 +278,8 @@ bool GlViewport::ensure_fbo(int w, int h) {
   gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth_rb_);
 
   const bool complete = (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
-  gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+  gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prev_draw_fbo));
+  gl.BindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_read_fbo));
   if (!complete) {
     if (color_tex_) glDeleteTextures(1, &color_tex_);
     if (depth_rb_) gl.DeleteRenderbuffers(1, &depth_rb_);
@@ -330,7 +340,14 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
   if (use_scalar) {
     key.scalar_tag = scene.scalar_label;
     key.scalar_n = scene.scalar_overlay->size();
-    key.scalar_first = (*scene.scalar_overlay)[0];
+    uint64_t h = 1469598103934665603ULL;
+    for (float fv : *scene.scalar_overlay) {
+      uint32_t bits = 0;
+      std::memcpy(&bits, &fv, sizeof(bits));
+      h ^= bits;
+      h *= 1099511628211ULL;
+    }
+    key.scalar_hash = h;
   }
 
   if (geom_cache_valid_ && geom_cache_key_ == key) {
@@ -365,8 +382,11 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
     const size_t tsz = scene.timeseries->data.size();
     const float tfirst = scene.timeseries->data.front();
     const float tlast = scene.timeseries->data.back();
+    uint32_t fbits = 0, lbits = 0;
+    std::memcpy(&fbits, &tfirst, sizeof(fbits));
+    std::memcpy(&lbits, &tlast, sizeof(lbits));
     if (!ts_range_valid_ || ts_range_gid_ != tgid || ts_range_size_ != tsz ||
-        ts_range_first_ != tfirst || ts_range_last_ != tlast) {
+        ts_range_first_bits_ != fbits || ts_range_last_bits_ != lbits) {
       const auto [it_min, it_max] =
           std::minmax_element(scene.timeseries->data.begin(), scene.timeseries->data.end());
       cached_ts_min_ = std::isfinite(*it_min) ? *it_min : -1.0f;
@@ -374,8 +394,8 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
                                               : (cached_ts_min_ + 1.0f);
       ts_range_gid_ = tgid;
       ts_range_size_ = tsz;
-      ts_range_first_ = tfirst;
-      ts_range_last_ = tlast;
+      ts_range_first_bits_ = fbits;
+      ts_range_last_bits_ = lbits;
       ts_range_valid_ = true;
     }
     ts_min = cached_ts_min_;
@@ -605,6 +625,11 @@ bool GlViewport::render_gl_scene(const BrainSceneInput& /*scene*/, int w, int h)
   auto& gl = gl_procs();
   if (!gl.loaded || !ensure_fbo(w, h)) return false;
 
+  GLint prev_draw_fbo = 0, prev_read_fbo = 0;
+  GLint prev_vp[4] = {0, 0, 0, 0};
+  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo);
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
+  glGetIntegerv(GL_VIEWPORT, prev_vp);
   gl.BindFramebuffer(GL_FRAMEBUFFER, fbo_);
   glViewport(0, 0, w, h);
   const auto& pal = ui::active_palette();
@@ -675,7 +700,9 @@ bool GlViewport::render_gl_scene(const BrainSceneInput& /*scene*/, int w, int h)
   gl.BindVertexArray(0);
   gl.UseProgram(0);
   glDisable(GL_DEPTH_TEST);
-  gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+  gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prev_draw_fbo));
+  gl.BindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_read_fbo));
+  glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
   return true;
 }
 

@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.PlayArrow
@@ -84,6 +85,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -96,11 +98,17 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.thevirtualbrain.studio.bridge.BrainMeshNativePayload
 import org.thevirtualbrain.studio.gl.BrainGLView
 import org.thevirtualbrain.studio.model.BrainVizMode
+import org.thevirtualbrain.studio.model.Formatters
 import org.thevirtualbrain.studio.model.MosaicSummaryInfo
 import org.thevirtualbrain.studio.model.Plot2DScene
+import org.thevirtualbrain.studio.model.PlotBadge
 import org.thevirtualbrain.studio.model.SavedSessionSummary
 import org.thevirtualbrain.studio.model.SessionCellModel
 import org.thevirtualbrain.studio.model.SuggestedToolItem
@@ -110,6 +118,7 @@ import org.thevirtualbrain.studio.model.ToolSpecModel
 import org.thevirtualbrain.studio.model.boolVal
 import org.thevirtualbrain.studio.model.compactDisplay
 import org.thevirtualbrain.studio.model.doubleVal
+import org.thevirtualbrain.studio.model.isParamVisible
 import org.thevirtualbrain.studio.model.stringVal
 import org.thevirtualbrain.studio.state.TvbUiState
 import org.thevirtualbrain.studio.state.TvbViewModel
@@ -513,6 +522,18 @@ private fun EmptyWelcomeView(
     onOpenComposer: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var wfCategory by remember { mutableStateOf("all") }
+    val filteredWorkflows = remember(state.workflows, wfCategory) {
+        state.workflows.filter { wf ->
+            when (wfCategory) {
+                "dynamics" -> wf.category == "dynamics"
+                "mosaic" -> wf.category == "mosaic" || wf.category == "simulate" || wf.category == "analyze"
+                "fit" -> wf.category == "fit" || wf.category == "sbi" || wf.category == "explore"
+                else -> true
+            }
+        }
+    }
+
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(16.dp),
@@ -530,6 +551,45 @@ private fun EmptyWelcomeView(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+        }
+
+        item {
+            ElevatedCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        viewModel.addCellAndThen("data.create_synthetic_kit", "{}", "", autoRun = true) { kitId ->
+                            viewModel.addCell("viz.brain", """{"mode":"surface"}""", kitId, autoRun = true)
+                        }
+                    }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Synthetic Brain Kit + 3D",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Generate a synthetic connectome, cortical surface, and region mapping with an interactive 3D brain view.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Icon(
+                        Icons.Default.PlayArrow,
+                        contentDescription = "Launch Synthetic Brain Kit + 3D",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
         }
 
@@ -574,15 +634,37 @@ private fun EmptyWelcomeView(
         }
 
         item {
-            Text(
-                text = "Template Workflows",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.SemiBold
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Template Workflows (${filteredWorkflows.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val cats = listOf(
+                        "all" to "All",
+                        "dynamics" to "Dynamics",
+                        "mosaic" to "Mosaic & Sim",
+                        "fit" to "Fit & SBI"
+                    )
+                    for ((cid, label) in cats) {
+                        FilterChip(
+                            selected = wfCategory == cid,
+                            onClick = { wfCategory = cid },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+            }
         }
 
-        items(state.workflows, key = { it.id }) { wf ->
+        items(filteredWorkflows, key = { it.id }) { wf ->
             ElevatedCard(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -638,6 +720,8 @@ private fun SessionCellCard(
     onExpandPlot: (Plot2DScene) -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    var isTwoUp by remember(cell.id) { mutableStateOf(false) }
+    var probeCoord by remember(cell.id) { mutableStateOf<Pair<Double, Double>?>(null) }
     var selectedSceneIdx by remember(cell.id, cell.scenes.size) {
         mutableIntStateOf(cell.activeSceneIdx.coerceIn(0, (cell.scenes.size - 1).coerceAtLeast(0)))
     }
@@ -787,11 +871,15 @@ private fun SessionCellCard(
                             label = { Text("Model Params") }
                         )
                     }
-                    if (cell.toolId == "param.space") {
+                    if (cell.toolId == "param.space" ||
+                        cell.toolId == "fit.bayesian_posterior" ||
+                        cell.toolId == "fit.run_adjoint" ||
+                        cell.toolId == "fit.score_sweep"
+                    ) {
                         AssistChip(
                             onClick = onOpenParamSpace,
                             leadingIcon = { Icon(Icons.Default.Search, null, Modifier.size(16.dp)) },
-                            label = { Text("Pick Axis") }
+                            label = { Text(if (cell.toolId == "param.space") "Pick Axis" else "Pick Param") }
                         )
                     }
                     if (cell.toolId == "data.import_file") {
@@ -815,7 +903,9 @@ private fun SessionCellCard(
                         )
                     }
 
-                    val regularParams = spec?.params?.filter { it.kind != "datatype_ref" }.orEmpty()
+                    val regularParams = spec?.params
+                        ?.filter { it.kind != "datatype_ref" && isParamVisible(it, cell.params, spec) }
+                        .orEmpty()
                     for (ps in regularParams.take(8)) {
                         val curVal = cell.params[ps.name] ?: ps.defaultValue
                         val display = curVal.compactDisplay()
@@ -835,7 +925,8 @@ private fun SessionCellCard(
                                 val isModel = ps.name == "model" &&
                                     (cell.toolId == "model.configure" ||
                                         cell.toolId == "mosaic.add_subnetwork" ||
-                                        cell.toolId.startsWith("dyn."))
+                                        cell.toolId.startsWith("dyn.") ||
+                                        cell.toolId.startsWith("fit."))
                                 val curStr = if (isModel) {
                                     activeModelName(cell)
                                 } else {
@@ -878,33 +969,204 @@ private fun SessionCellCard(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            cell.scenes.forEachIndexed { idx, sc ->
-                                FilterChip(
-                                    selected = idx == selectedSceneIdx,
-                                    onClick = { selectedSceneIdx = idx },
-                                    label = {
-                                        Text(
-                                            sc.title.ifBlank { "Plot ${idx + 1}" },
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                            FilterChip(
+                                selected = isTwoUp,
+                                onClick = { isTwoUp = !isTwoUp },
+                                label = { Text(if (isTwoUp) "[1-Up]" else "[2-Up]", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            if (!isTwoUp) {
+                                cell.scenes.forEachIndexed { idx, sc ->
+                                    FilterChip(
+                                        selected = idx == selectedSceneIdx,
+                                        onClick = { selectedSceneIdx = idx },
+                                        label = {
+                                            Text(
+                                                sc.tabLabel.ifBlank { sc.title.ifBlank { "Plot ${idx + 1}" } },
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    val existingSeeds = remember(cell.params["orbit_seeds"]) {
+                        (cell.params["orbit_seeds"] as? JsonArray)?.mapNotNull { el ->
+                            val pair = el as? JsonArray ?: return@mapNotNull null
+                            val x = pair.getOrNull(0).doubleVal() ?: return@mapNotNull null
+                            val y = pair.getOrNull(1).doubleVal() ?: return@mapNotNull null
+                            listOf(x, y)
+                        } ?: emptyList()
+                    }
+                    val isPhasePlane = cell.toolId == "dyn.phase_plane_2d"
+                    val isProbePlot = cell.toolId == "dyn.continue_1d" ||
+                        cell.toolId == "dyn.continue_codim2" ||
+                        cell.toolId == "explore.run_sweep"
+
+                    val tapHandler: ((Double, Double) -> Unit)? = when {
+                        isPhasePlane -> { x, y ->
+                            val next = existingSeeds.takeLast(11) + listOf(listOf(x, y))
+                            val arr = buildJsonArray {
+                                for (pair in next) {
+                                    add(buildJsonArray {
+                                        add(JsonPrimitive(pair[0]))
+                                        add(JsonPrimitive(pair[1]))
+                                    })
+                                }
+                            }
+                            viewModel.setCellParam(cell.id, "orbit_seeds", Json.encodeToString(arr))
+                        }
+                        isProbePlot -> { x, y -> probeCoord = x to y }
+                        else -> null
+                    }
+
+                    if (isTwoUp && cell.scenes.size > 1) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            for (rowScenes in cell.scenes.chunked(2)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    for (sc in rowScenes) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            if (sc.badges.isNotEmpty()) {
+                                                PlotBadgeRow(badges = sc.badges)
+                                            }
+                                            Box(modifier = Modifier.fillMaxWidth()) {
+                                                Plot2DSceneCanvas(
+                                                    scene = sc,
+                                                    showLegend = false,
+                                                    showTitle = sc.title.isNotBlank(),
+                                                    onTapCoordinate = tapHandler,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(176.dp)
+                                                )
+                                                IconButton(
+                                                    onClick = { onExpandPlot(sc) },
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .size(28.dp)
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.OpenInFull,
+                                                        contentDescription = "Expand Plot",
+                                                        modifier = Modifier.size(15.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
+                                    if (rowScenes.size == 1) {
+                                        Spacer(Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        val activeScene = cell.scenes[selectedSceneIdx.coerceIn(0, cell.scenes.lastIndex)]
+                        if (activeScene.badges.isNotEmpty()) {
+                            PlotBadgeRow(badges = activeScene.badges)
+                        }
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            Plot2DSceneCanvas(
+                                scene = activeScene,
+                                showLegend = true,
+                                showTitle = activeScene.title.isNotBlank(),
+                                onTapCoordinate = tapHandler,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(220.dp)
+                            )
+                            IconButton(
+                                onClick = { onExpandPlot(activeScene) },
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(32.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.OpenInFull,
+                                    contentDescription = "Expand Plot",
+                                    modifier = Modifier.size(16.dp)
                                 )
                             }
                         }
                     }
-                    val activeScene = cell.scenes[selectedSceneIdx.coerceIn(0, cell.scenes.lastIndex)]
-                    Plot2DSceneCanvas(
-                        scene = activeScene,
-                        showLegend = true,
-                        showTitle = activeScene.title.isNotBlank(),
-                        onExpand = { onExpandPlot(activeScene) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(220.dp)
-                    )
+
+                    if (isPhasePlane) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (existingSeeds.isNotEmpty()) {
+                                AssistChip(
+                                    onClick = { viewModel.setCellParam(cell.id, "orbit_seeds", "[]") },
+                                    label = { Text("Clear Orbits (${existingSeeds.size})", style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                            Text(
+                                text = "Tap plot to drop RK4 orbit seed",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    if (isProbePlot && probeCoord != null) {
+                        val (px, py) = probeCoord!!
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = String.format(Locale.US, "Probe: (%.3f, %.3f)", px, py),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            if (cell.toolId == "dyn.continue_1d" || cell.toolId == "dyn.continue_codim2") {
+                                AssistChip(
+                                    onClick = {
+                                        val paramOverrides = buildJsonObject {
+                                            if (cell.toolId == "dyn.continue_1d") {
+                                                val pName = cell.params["param_name"].stringVal().orEmpty().ifBlank { "eta" }
+                                                put(pName, px)
+                                            } else {
+                                                val p1 = cell.params["param1"].stringVal().orEmpty().ifBlank { "eta" }
+                                                val p2 = cell.params["param2"].stringVal().orEmpty().ifBlank { "J" }
+                                                put(p1, px)
+                                                put(p2, py)
+                                            }
+                                        }
+                                        val payload = buildJsonObject {
+                                            put("model", activeModelName(cell))
+                                            put("params", paramOverrides)
+                                            put("inherit_mosaic", false)
+                                        }
+                                        viewModel.addCell("dyn.phase_plane_2d", Json.encodeToString(payload), cell.id, autoRun = true)
+                                        probeCoord = null
+                                    },
+                                    label = { Text("Spawn Phase Plane", style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                            TextButton(onClick = { probeCoord = null }) {
+                                Text("Dismiss", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
                 }
 
                 if (cell.isError && cell.error.isNotBlank()) {
@@ -955,6 +1217,33 @@ private fun SessionCellCard(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlotBadgeRow(badges: List<PlotBadge>) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        for (bg in badges) {
+            val col = Formatters.colorFromRgba(bg.colorRgba)
+            Box(
+                modifier = Modifier
+                    .background(col.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = if (bg.label.isNotBlank()) "${bg.label}: ${bg.value}" else bg.value,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = col,
+                    maxLines = 1
+                )
             }
         }
     }
@@ -1058,12 +1347,24 @@ private fun EmbeddedBrainCellCard(
     val sensGid = cell.payload["sensors_gid"].stringVal().orEmpty()
     val tractsGid = cell.payload["tracts_gid"].stringVal().orEmpty()
     val tsGid = cell.payload["ts_gid"].stringVal().orEmpty()
+    val overlayMode = cell.params["overlay_mode"].stringVal()
+        ?: cell.payload["overlay_mode"].stringVal()
+        ?: "Auto"
+    val scalarMapGid = cell.payload["scalar_map_gid"].stringVal().orEmpty().ifBlank {
+        val bind = cell.inputBindings["scalar_map_gid"].orEmpty()
+        if (bind.startsWith("gid:")) bind.removePrefix("gid:") else ""
+    }
+    val scalarRow = (cell.params["scalar_row"].doubleVal()
+        ?: cell.payload["scalar_row"].doubleVal()
+        ?: 0.0).toInt().coerceAtLeast(0)
+    // Do not fall back to TimeSeries when user explicitly selects Parcellation or ScalarMap.
+    val effectiveTsGid = if (overlayMode == "Parcellation" || overlayMode == "ScalarMap") "" else tsGid
     val splitHemi = cell.payload["split_hemispheres"].boolVal() ?: false
     val mosaicJson = remember(cell, activeCells, connGid) {
         resolveMosaicJsonForBrainCell(cell, activeCells, connGid)
     }
 
-    val payloadKey = "$connGid|$surfGid|$rmGid|$sensGid|$tractsGid|$tsGid|${mosaicJson.hashCode()}|${mode.rawValue}|$splitHemi|${cell.lastElapsedMs}"
+    val payloadKey = "$connGid|$surfGid|$rmGid|$sensGid|$tractsGid|$effectiveTsGid|$scalarMapGid|$overlayMode|$scalarRow|${mosaicJson.hashCode()}|${mode.rawValue}|$splitHemi|${cell.lastElapsedMs}"
 
     LaunchedEffect(payloadKey) {
         if (connGid.isNotEmpty() || surfGid.isNotEmpty() || sensGid.isNotEmpty() || tractsGid.isNotEmpty()) {
@@ -1074,7 +1375,10 @@ private fun EmbeddedBrainCellCard(
                 connectivityGid = connGid,
                 sensorsGid = sensGid,
                 tractsGid = tractsGid,
-                timeseriesGid = tsGid,
+                timeseriesGid = effectiveTsGid,
+                scalarMapGid = scalarMapGid,
+                overlayMode = overlayMode,
+                scalarRow = scalarRow,
                 mosaicJson = mosaicJson,
                 mode = mode.rawValue,
                 splitHemispheres = splitHemi,
@@ -1090,12 +1394,15 @@ private fun EmbeddedBrainCellCard(
         }
     }
 
-    LaunchedEffect(cell.id, payload) {
+    LaunchedEffect(cell.id, payload, scalarMapGid, overlayMode, scalarRow) {
         val floatCount = payload?.triVertices?.size ?: 0
         if (floatCount <= 0) return@LaunchedEffect
         for ((tIdx, regIdx) in colorRefreshChannel) {
             val updated = viewModel.updateBrainMeshColorsSnapshot(
                 cellId = cell.id,
+                scalarMapGid = scalarMapGid,
+                overlayMode = overlayMode,
+                scalarRow = scalarRow,
                 timeIndex = tIdx,
                 stateVarIndex = 0,
                 selectedRegion = regIdx,
@@ -1201,8 +1508,58 @@ private fun EmbeddedBrainCellCard(
                 }
             }
 
-            // Bottom TimeSeries playback & scrubber overlay (always accessible when TimeSeries attached)
+            // HUD scalar / activity colorbar legend
             val p = payload
+            if (p != null && p.scalarLabel.isNotBlank() && p.tsMax > p.tsMin) {
+                val stops = remember { (0..6).map { i -> Formatters.colormapRGB(i / 6.0) } }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
+                    tonalElevation = 2.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(
+                            start = 12.dp,
+                            end = 12.dp,
+                            bottom = if (p.nTimeSteps > 1) 52.dp else 8.dp
+                        )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = p.scalarLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%.2g", p.tsMin),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(72.dp)
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Brush.horizontalGradient(stops))
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%.2g", p.tsMax),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // Bottom TimeSeries playback & scrubber overlay (always accessible when TimeSeries attached)
             if (p != null && p.nTimeSteps > 1) {
                 Surface(
                     shape = RoundedCornerShape(999.dp),
@@ -1423,7 +1780,9 @@ private fun CellInspectorSheet(
                 }
             }
 
-            val bindingParams = spec?.params?.filter { it.kind == "datatype_ref" }.orEmpty()
+            val bindingParams = spec?.params
+                ?.filter { it.kind == "datatype_ref" && isParamVisible(it, cell.params, spec) }
+                .orEmpty()
             if (bindingParams.isNotEmpty()) {
                 item {
                     Text("Input Bindings", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
@@ -1433,7 +1792,9 @@ private fun CellInspectorSheet(
                 }
             }
 
-            val regularParams = spec?.params?.filter { it.kind != "datatype_ref" }.orEmpty()
+            val regularParams = spec?.params
+                ?.filter { it.kind != "datatype_ref" && isParamVisible(it, cell.params, spec) }
+                .orEmpty()
             if (regularParams.isNotEmpty()) {
                 item {
                     Text("Parameters", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
@@ -1561,7 +1922,8 @@ private fun ParamEditorControl(
     val isModel = param.name == "model" &&
         (cell.toolId == "model.configure" ||
             cell.toolId == "mosaic.add_subnetwork" ||
-            cell.toolId.startsWith("dyn."))
+            cell.toolId.startsWith("dyn.") ||
+            cell.toolId.startsWith("fit."))
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         when {
@@ -1602,7 +1964,7 @@ private fun ParamEditorControl(
                         FilterChip(
                             selected = ch == cur,
                             onClick = {
-                                viewModel.setCellParam(cell.id, param.name, Json.encodeToString(ch))
+                                viewModel.setCellModelParam(cell.id, param.name, activeModel, ch)
                             },
                             label = { Text(ch) }
                         )
@@ -1674,32 +2036,49 @@ private fun ParamEditorControl(
                 var txt by remember(cell.id, param.name, rawVal) {
                     mutableStateOf(rawVal.stringVal().orEmpty())
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedTextField(
-                        value = txt,
-                        onValueChange = { txt = it },
-                        label = { Text(param.label.ifBlank { param.name }) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = {
-                        when {
-                            isPreset -> viewModel.setCellPreset(cell.id, txt)
-                            isModel -> viewModel.setCellModel(cell.id, txt)
-                            else -> {
-                                val payload = when (param.kind) {
-                                    "int" -> txt.toIntOrNull()?.toString() ?: Json.encodeToString(txt)
-                                    "float" -> txt.toDoubleOrNull()?.toString() ?: Json.encodeToString(txt)
-                                    else -> Json.encodeToString(txt)
-                                }
-                                viewModel.setCellParam(cell.id, param.name, payload)
+                val commit: () -> Unit = {
+                    when {
+                        isPreset -> viewModel.setCellPreset(cell.id, txt)
+                        isModel -> viewModel.setCellModel(cell.id, txt)
+                        else -> {
+                            val payload = when (param.kind) {
+                                "int" -> txt.toIntOrNull()?.toString() ?: Json.encodeToString(txt)
+                                "float" -> txt.toDoubleOrNull()?.toString() ?: Json.encodeToString(txt)
+                                else -> Json.encodeToString(txt)
                             }
+                            viewModel.setCellParam(cell.id, param.name, payload)
                         }
-                    }) { Text("Set") }
+                    }
+                }
+                if (param.multiline) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        OutlinedTextField(
+                            value = txt,
+                            onValueChange = { txt = it },
+                            label = { Text(param.label.ifBlank { param.name }) },
+                            singleLine = false,
+                            minLines = 3,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            TextButton(onClick = commit) { Text("Set") }
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = txt,
+                            onValueChange = { txt = it },
+                            label = { Text(param.label.ifBlank { param.name }) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = commit) { Text("Set") }
+                    }
                 }
             }
         }

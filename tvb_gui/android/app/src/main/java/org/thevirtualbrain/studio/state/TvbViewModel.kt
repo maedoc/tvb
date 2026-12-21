@@ -36,6 +36,7 @@ import kotlinx.serialization.json.put
 import org.thevirtualbrain.studio.bridge.BrainMeshNativePayload
 import org.thevirtualbrain.studio.bridge.TvbNativeBridge
 import org.thevirtualbrain.studio.model.AppTab
+import org.thevirtualbrain.studio.model.AvailableParamItem
 import org.thevirtualbrain.studio.model.CatalogItem
 import org.thevirtualbrain.studio.model.ConnectivityRegionItem
 import org.thevirtualbrain.studio.model.DatatypeItem
@@ -50,8 +51,10 @@ import org.thevirtualbrain.studio.model.ResourceSnapshot
 import org.thevirtualbrain.studio.model.SavedSessionSummary
 import org.thevirtualbrain.studio.model.SessionSnapshot
 import org.thevirtualbrain.studio.model.SuggestedToolItem
+import org.thevirtualbrain.studio.model.TVBDatatypeMatching
 import org.thevirtualbrain.studio.model.ToolSpecModel
 import org.thevirtualbrain.studio.model.WorkflowSpecModel
+import org.thevirtualbrain.studio.model.stringVal
 import org.thevirtualbrain.studio.service.ComputeForegroundService
 import java.io.File
 import java.io.FileOutputStream
@@ -646,6 +649,30 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
+                toolId.startsWith("fit.") -> {
+                    val catalogParams = decodeOrDefault(
+                        TvbNativeBridge.nativeModelCatalogParamsJson(model),
+                        emptyList<ModelCatalogParamItem>()
+                    )
+                    val p0 = catalogParams.firstOrNull()
+                    if (toolId == "fit.bayesian_posterior") {
+                        if (p0 != null) {
+                            put("param0_key", "model.${p0.name}")
+                        }
+                        val existingP1 = _uiState.value.session.cell(cellId)?.params?.get("param1_key").stringVal().orEmpty()
+                        if (existingP1.startsWith("model.")) {
+                            put("param1_key", "coupling_scale")
+                        }
+                    } else if (toolId == "fit.run_adjoint" || toolId == "fit.score_sweep") {
+                        if (p0 != null) {
+                            put("param_path", "model.${p0.name}")
+                            if (toolId == "fit.score_sweep") {
+                                put("p_min", if (p0.hi > p0.lo) p0.lo else p0.defaultVal - 2.0)
+                                put("p_max", if (p0.hi > p0.lo) p0.hi else p0.defaultVal + 2.0)
+                            }
+                        }
+                    }
+                }
                 else -> {
                     put("params", buildJsonObject {})
                 }
@@ -653,6 +680,39 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (!TvbNativeBridge.nativeSessionSetCellParams(h, cellId, Json.encodeToString(patch))) {
             showToast("Failed setting model \"$model\"", isError = true)
+        }
+    }
+
+    fun setCellModelParam(cellId: String, paramName: String, modelName: String, chosenParam: String) = runCore { h ->
+        val toolId = _uiState.value.session.cell(cellId)?.toolId.orEmpty()
+        val catalogParams = decodeOrDefault(
+            TvbNativeBridge.nativeModelCatalogParamsJson(modelName),
+            emptyList<ModelCatalogParamItem>()
+        )
+        val meta = catalogParams.firstOrNull { it.name == chosenParam }
+        val patch = buildJsonObject {
+            put(paramName, chosenParam)
+            if (meta != null) {
+                val lo = if (meta.hi > meta.lo) meta.lo else meta.defaultVal - 2.0
+                val hi = if (meta.hi > meta.lo) meta.hi else meta.defaultVal + 2.0
+                when {
+                    toolId == "dyn.continue_1d" && paramName == "param_name" -> {
+                        put("p_min", lo)
+                        put("p_max", hi)
+                    }
+                    toolId == "dyn.continue_codim2" && paramName == "param1" -> {
+                        put("p1_min", lo)
+                        put("p1_max", hi)
+                    }
+                    toolId == "dyn.continue_codim2" && paramName == "param2" -> {
+                        put("p2_min", lo)
+                        put("p2_max", hi)
+                    }
+                }
+            }
+        }
+        if (!TvbNativeBridge.nativeSessionSetCellParams(h, cellId, Json.encodeToString(patch))) {
+            showToast("Failed setting $paramName to \"$chosenParam\"", isError = true)
         }
     }
 
@@ -708,8 +768,7 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
         val matchingPort = spec?.params
             ?.filter { it.kind == "datatype_ref" }
             ?.firstOrNull { p ->
-                val f = p.datatypeFilter.orEmpty()
-                f.isEmpty() || typeName.contains(f, ignoreCase = true) || f.contains(typeName, ignoreCase = true)
+                TVBDatatypeMatching.matches(typeName, p.datatypeFilter.orEmpty())
             }
         if (matchingPort == null) {
             showToast("Cell #${targetCell.seqNum} has no port accepting $typeName", isError = true)
@@ -793,6 +852,31 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
                 TvbNativeBridge.nativeConnectivityRegionsJsonForCell(h, cellId),
                 emptyList()
             )
+        }
+
+    suspend fun availableSweepParams(cellId: String): List<AvailableParamItem> =
+        withContext(Dispatchers.IO) {
+            val h = nativeHandle.get()
+            if (h == 0L) emptyList()
+            else {
+                val raw = TvbNativeBridge.nativeSessionAvailableSweepParamsJson(h, cellId)
+                val arr = runCatching { json.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonArray }.getOrNull()
+                    ?: return@withContext emptyList()
+                arr.mapNotNull { el ->
+                    val obj = el as? JsonObject ?: return@mapNotNull null
+                    val key = obj["key"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    val defVal = obj["default_val"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: 0.0
+                    val lo = obj["lo"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: (defVal - 1.0)
+                    val hi = obj["hi"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: (defVal + 1.0)
+                    AvailableParamItem(
+                        key = key,
+                        description = obj["description"]?.jsonPrimitive?.content.orEmpty(),
+                        defaultVal = defVal,
+                        lo = lo,
+                        hi = hi
+                    )
+                }
+            }
         }
 
     suspend fun modelCatalogParams(modelName: String): List<ModelCatalogParamItem> =
@@ -1012,6 +1096,9 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
         sensorsGid: String,
         tractsGid: String,
         timeseriesGid: String,
+        scalarMapGid: String = "",
+        overlayMode: String = "Auto",
+        scalarRow: Int = 0,
         mosaicJson: String,
         mode: Int,
         splitHemispheres: Boolean,
@@ -1026,14 +1113,17 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
         if (h == 0L) null
         else TvbNativeBridge.nativeBuildBrainMesh(
             h, cellId, surfaceGid, regionMappingGid, connectivityGid, sensorsGid,
-            tractsGid, timeseriesGid, mosaicJson, mode, splitHemispheres,
-            showEdges, showRegionBorders, edgeThreshold, timeIndex,
-            stateVarIndex, selectedRegion
+            tractsGid, timeseriesGid, scalarMapGid, overlayMode, scalarRow, mosaicJson,
+            mode, splitHemispheres, showEdges, showRegionBorders, edgeThreshold,
+            timeIndex, stateVarIndex, selectedRegion
         )
     }
 
     suspend fun updateBrainMeshColorsSnapshot(
         cellId: String,
+        scalarMapGid: String = "",
+        overlayMode: String = "Auto",
+        scalarRow: Int = 0,
         timeIndex: Int,
         stateVarIndex: Int,
         selectedRegion: Int,
@@ -1042,7 +1132,11 @@ class TvbViewModel(application: Application) : AndroidViewModel(application) {
         val h = nativeHandle.get()
         if (h == 0L || floatCount <= 0) return@withContext null
         val out = FloatArray(floatCount)
-        if (TvbNativeBridge.nativeUpdateBrainMeshColors(h, cellId, timeIndex, stateVarIndex, selectedRegion, out)) {
+        if (TvbNativeBridge.nativeUpdateBrainMeshColors(
+                h, cellId, scalarMapGid, overlayMode, scalarRow,
+                timeIndex, stateVarIndex, selectedRegion, out
+            )
+        ) {
             out
         } else {
             null

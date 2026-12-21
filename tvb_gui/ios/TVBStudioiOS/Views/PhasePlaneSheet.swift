@@ -48,9 +48,17 @@ struct WBPlotHeatmap: Decodable {
     let diverging: Bool
 }
 
+struct WBPlotBadge: Decodable, Identifiable {
+    var id: String { "\(label)_\(value)" }
+    let label: String
+    let value: String
+    let color_rgba: UInt32?
+}
+
 struct WBPlot2DScene: Decodable {
     let id: String
     let title: String
+    let tab_label: String?
     let x_label: String
     let y_label: String
     let x_min: Double
@@ -62,6 +70,7 @@ struct WBPlot2DScene: Decodable {
     let polylines: [WBPlotPolyline]
     let markers: [WBPlotMarker]
     let arrows: [WBPlotArrow]
+    let badges: [WBPlotBadge]?
 }
 
 struct WBToolResponse: Decodable {
@@ -260,6 +269,13 @@ struct Plot2DSceneView: View {
                                 dp.addLine(to: CGPoint(x: pt.x - r, y: pt.y))
                                 dp.closeSubpath()
                                 layer.fill(dp, with: .color(col))
+                            } else if m.shape == "triangle" {
+                                var tp = Path()
+                                tp.move(to: CGPoint(x: pt.x, y: pt.y - r))
+                                tp.addLine(to: CGPoint(x: pt.x + r, y: pt.y + r))
+                                tp.addLine(to: CGPoint(x: pt.x - r, y: pt.y + r))
+                                tp.closeSubpath()
+                                layer.fill(tp, with: .color(col))
                             } else {
                                 layer.fill(Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: 2 * r, height: 2 * r)),
                                            with: .color(col))

@@ -102,9 +102,21 @@ def test_headless(mcp_bin: str):
             assert cid, add
             sess = mcp.call_tool_json("tvb_session_get")
             assert any(c["id"] == cid and c["state"] == "clean" for c in sess["result"]["cells"]), sess
+            # Verify wrong-typed set_policy returns clean error without crashing tvb-mcp
+            bad_pol = mcp.rpc("tools/call", {
+                "name": "tvb_session_manage",
+                "arguments": {"action": "set_policy", "enabled": "not-a-bool"},
+            })
+            assert "result" in bad_pol and bad_pol["result"].get("isError", False), bad_pol
+            ping = mcp.rpc("ping", {})
+            assert "result" in ping, ping
             print("  -> headless PASSED (surface=headless, cell=", cid, ")")
         finally:
             mcp.close()
+        # Verify malformed Content-Length exits cleanly without throwing/aborting
+        for hdr in (b"Content-Length: bad\r\n\r\n{}", b"Content-Length: 999999999999\r\n\r\n{}"):
+            p = subprocess.run([mcp_bin, "--storage", tmp], input=hdr, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+            assert p.returncode == 0 and b"terminate called" not in p.stderr and b"what()" not in p.stderr, (hdr, p.returncode, p.stderr)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

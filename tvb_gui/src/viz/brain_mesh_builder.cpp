@@ -155,6 +155,7 @@ bool ray_triangle_intersect(const std::array<float, 3>& ro,
 }  // namespace
 
 std::array<float, 3> brain_value_to_rgb(float norm01) {
+  if (!std::isfinite(norm01)) return {0.48f, 0.54f, 0.50f};
   const float t = std::clamp(norm01, 0.0f, 1.0f);
   if (t < 0.25f) {
     const float k = t / 0.25f;
@@ -520,7 +521,11 @@ bool update_brain_mesh_colors(const BrainMeshScene& scene,
     if (out.tri_vertices.size() != N * 6 * 9) return false;
     for (size_t i = 0; i < N; ++i) {
       std::array<float, 3> col{0.18f, 0.72f, 0.96f};
-      if (static_cast<int64_t>(i) < scene.timeseries->shape[2]) {
+      if (use_scalar && i < scene.scalar_overlay->size()) {
+        const float v = (*scene.scalar_overlay)[i];
+        if (std::isfinite(v)) col = brain_value_to_rgb(norm_val(v));
+      } else if (scene.timeseries && !scene.timeseries->data.empty() &&
+                 static_cast<int64_t>(i) < scene.timeseries->shape[2]) {
         col = brain_value_to_rgb(norm_val(
             sample_timeseries_scalar(scene.timeseries, opt.scrub_time_idx, opt.state_var_idx,
                                      static_cast<int>(i))));

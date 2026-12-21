@@ -19,7 +19,26 @@ struct SessionFeedView: View {
     @State private var alertTextBuffer: String = ""
 
     @State private var foldedCells: Set<String> = []
+    @State private var twoUpCells: Set<String> = []
     @State private var activeSceneByCell: [String: Int] = [:]
+    @State private var workflowCategory: WorkflowCategoryFilter = .all
+
+    private enum WorkflowCategoryFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case dynamics = "Dynamics"
+        case mosaicSim = "Mosaic & Sim"
+        case fitSBI = "Fit & SBI"
+        var id: String { rawValue }
+
+        func matches(_ wf: WorkflowSpecModel) -> Bool {
+            switch self {
+            case .all: return true
+            case .dynamics: return wf.category == "dynamics"
+            case .mosaicSim: return wf.category == "mosaic" || wf.category == "simulate"
+            case .fitSBI: return wf.category == "fit" || wf.category == "sbi"
+            }
+        }
+    }
 
     @State private var showFileImporter = false
     @State private var fileImportTargetCellId: String? = nil
@@ -156,6 +175,7 @@ struct SessionFeedView: View {
                 }
                 .onChange(of: store.sessionSnapshot.session_id) { _, _ in
                     foldedCells.removeAll()
+                    twoUpCells.removeAll()
                     activeSceneByCell.removeAll()
                 }
                 .onAppear(perform: handleLaunchTriggers)
@@ -331,6 +351,7 @@ struct SessionFeedView: View {
             spec: store.toolSpecsById[cell.tool_id],
             isFocused: store.focusedCellId == cell.id,
             isFolded: foldedCells.contains(cell.id),
+            isTwoUp: twoUpCells.contains(cell.id),
             activeSceneIndex: Binding(
                 get: { activeSceneByCell[cell.id] ?? cell.active_scene_idx },
                 set: { activeSceneByCell[cell.id] = $0 }
@@ -356,13 +377,22 @@ struct SessionFeedView: View {
                 }
                 Haptics.light()
             },
+            onToggleTwoUp: {
+                if twoUpCells.contains(cell.id) {
+                    twoUpCells.remove(cell.id)
+                } else {
+                    twoUpCells.insert(cell.id)
+                }
+                Haptics.selection()
+            },
             onDelete: {
                 store.removeCell(cellId: cell.id)
             },
-            onExpandScene: { scene in
+            onExpandScene: { scene, onTap in
                 activeSheet = .expandedPlot(ExpandedPlotItem(
                     title: "#\(cell.seq_num) \(cell.title)",
-                    scene: scene
+                    scene: scene,
+                    onTapCoordinate: onTap
                 ))
             },
             onOpenNodeAssigner: {
@@ -646,36 +676,61 @@ struct SessionFeedView: View {
                 }
             }
 
-            // Zone 2 — Template Workflows
-            Text("Template Workflows")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .textCase(.uppercase)
+            // Zone 2 — Template Workflows (dynamic from store.workflows)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Template Workflows")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .textCase(.uppercase)
+                    Spacer()
+                    Text("\(filteredWorkflows.count)/\(store.workflows.count)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
                 .padding(.horizontal, 4)
-                .padding(.top, 2)
 
-            quickStartCard(
-                title: "Corticothalamic Sweep",
-                subtitle: "2-subnetwork Cortex + Thalamus Mosaic, bifurcation seeding, 2D param.space & sweep",
-                icon: "square.grid.2x2.fill",
-                tint: .purple,
-                badge: "Granular · 2D Sweep"
-            ) {
-                store.addWorkflow(workflowId: "workflow.corticothalamic_sweep", afterCellId: "", autoRun: true)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(WorkflowCategoryFilter.allCases) { cat in
+                            let selected = (workflowCategory == cat)
+                            Button {
+                                workflowCategory = cat
+                                Haptics.selection()
+                            } label: {
+                                Text(cat.rawValue)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? .white : .primary)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        selected ? Color.accentColor : Color(.secondarySystemFill),
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                }
+            }
+            .padding(.top, 2)
+
+            ForEach(filteredWorkflows) { wf in
+                let style = workflowVisualStyle(for: wf.category)
+                quickStartCard(
+                    title: wf.title,
+                    subtitle: wf.description,
+                    icon: style.icon,
+                    tint: style.tint,
+                    badge: "\(wf.steps.count) Cells · \(wf.category.capitalized)"
+                ) {
+                    store.addWorkflow(workflowId: wf.id, afterCellId: "", autoRun: true)
+                }
             }
 
             quickStartCard(
-                title: "MPR Bifurcation Map",
-                subtitle: "Phase Portrait, 1D S-Curve Continuation & 2D Fold/Cusp Map (PRX 2015)",
-                icon: "waveform.path.ecg.rectangle",
-                tint: .indigo,
-                badge: "3 Cells · < 0.2s"
-            ) {
-                store.addWorkflow(workflowId: "workflow.mpr_bifurcation_map", afterCellId: "", autoRun: true)
-            }
-
-            quickStartCard(
-                title: "Synthetic Brain Kit + 3D Brain",
+                title: "Synthetic Brain Kit + 3D",
                 subtitle: "Create 16-region connectome, cortical sphere & interactive Metal 3D Brain",
                 icon: "brain.head.profile",
                 tint: .blue,
@@ -686,6 +741,21 @@ struct SessionFeedView: View {
             }
         }
         .padding(.top, 4)
+    }
+
+    private var filteredWorkflows: [WorkflowSpecModel] {
+        store.workflows.filter { workflowCategory.matches($0) }
+    }
+
+    private func workflowVisualStyle(for category: String) -> (icon: String, tint: Color) {
+        switch category {
+        case "dynamics": return ("waveform.path.ecg.rectangle", .indigo)
+        case "mosaic": return ("square.grid.2x2.fill", .purple)
+        case "simulate": return ("waveform.path", .blue)
+        case "fit": return ("scope", .orange)
+        case "sbi": return ("sparkles", .pink)
+        default: return ("square.stack.3d.up.fill", .teal)
+        }
     }
 
     private func scratchCard(
@@ -908,6 +978,13 @@ private struct ExpandedPlotItem: Identifiable {
     let id = UUID()
     let title: String
     let scene: WBPlot2DScene
+    let onTapCoordinate: ((Double, Double) -> Void)?
+}
+
+private struct PlotProbe: Equatable {
+    let x: Double
+    let y: Double
+    let sceneIdx: Int
 }
 
 // MARK: - Reactive Session Cell Card
@@ -919,6 +996,7 @@ private struct SessionCellCard: View {
     let spec: ToolSpecModel?
     let isFocused: Bool
     let isFolded: Bool
+    let isTwoUp: Bool
     @Binding var activeSceneIndex: Int
 
     let onSelect: () -> Void
@@ -926,13 +1004,16 @@ private struct SessionCellCard: View {
     let onFork: () -> Void
     let onInspect: () -> Void
     let onToggleFold: () -> Void
+    let onToggleTwoUp: () -> Void
     let onDelete: () -> Void
-    let onExpandScene: (WBPlot2DScene) -> Void
+    let onExpandScene: (WBPlot2DScene, ((Double, Double) -> Void)?) -> Void
     let onOpenNodeAssigner: () -> Void
     let onOpenModelParams: () -> Void
     let onOpenParamSpace: (Int) -> Void
     let onOpenFileImporter: () -> Void
     let onEditTextParam: (String, String, String) -> Void
+
+    @State private var plotProbe: PlotProbe? = nil
 
     private var statusInfo: (text: String, color: Color) {
         switch cell.state {
@@ -1349,6 +1430,34 @@ private struct SessionCellCard: View {
                 action: .openFileImporter
             ))
             consumedParams.insert("path")
+        } else if cell.tool_id == "fit.bayesian_posterior" {
+            let p0 = cell.params["param0_key"]?.stringValue ?? "model.a"
+            let p1 = cell.params["param1_key"]?.stringValue ?? "coupling_scale"
+            out.append(ParamChip(
+                id: "fit_p0",
+                label: "P0: \(p0)",
+                tint: .blue,
+                isToggleable: false,
+                action: .openParamSpace(axisIndex: 0)
+            ))
+            out.append(ParamChip(
+                id: "fit_p1",
+                label: "P1: \(p1)",
+                tint: .indigo,
+                isToggleable: false,
+                action: .openParamSpace(axisIndex: 1)
+            ))
+            consumedParams.formUnion(["param0_key", "param1_key"])
+        } else if cell.tool_id == "fit.run_adjoint" || cell.tool_id == "fit.score_sweep" {
+            let pp = cell.params["param_path"]?.stringValue ?? "model.I"
+            out.append(ParamChip(
+                id: "fit_pp",
+                label: "Param: \(pp)",
+                tint: .blue,
+                isToggleable: false,
+                action: .openParamSpace(axisIndex: 2)
+            ))
+            consumedParams.insert("param_path")
         }
 
         // 1. Input bindings (e.g. [mosaic ← #1])
@@ -1380,9 +1489,11 @@ private struct SessionCellCard: View {
             }
         }
 
-        // 3. ToolSpec parameters (non-binding, non-empty)
+        // 3. ToolSpec parameters (non-binding, non-empty, visible_when filtered)
         if let spec {
-            for p in spec.params where p.kind != "datatype_ref" && !consumedParams.contains(p.name) {
+            for p in spec.params where p.kind != "datatype_ref"
+                && !consumedParams.contains(p.name)
+                && isParamVisible(p, params: cell.params, spec: spec) {
                 let rawVal = cell.params[p.name] ?? p.defaultValue
                 guard let val = rawVal else { continue }
                 if case .object = val { continue }
@@ -1410,7 +1521,8 @@ private struct SessionCellCard: View {
                     } else if p.name == "model" &&
                                 (cell.tool_id == "model.configure" ||
                                  cell.tool_id == "mosaic.add_subnetwork" ||
-                                 cell.tool_id.hasPrefix("dyn.")) {
+                                 cell.tool_id.hasPrefix("dyn.") ||
+                                 cell.tool_id.hasPrefix("fit.")) {
                         let displayedModel = store.activeModelName(for: cell)
                         out.append(ParamChip(
                             id: "p_\(p.name)",
@@ -1486,47 +1598,167 @@ private struct SessionCellCard: View {
 
     // MARK: Plot2DScene Body
 
+    private func sceneTabTitle(_ sc: WBPlot2DScene, index: Int) -> String {
+        if let tl = sc.tab_label, !tl.isEmpty { return shortTabLabel(tl) }
+        if !sc.title.isEmpty { return shortTabLabel(sc.title) }
+        return "Plot \(index + 1)"
+    }
+
+    private func makePlotTapHandler(sceneIdx: Int) -> ((Double, Double) -> Void)? {
+        if cell.tool_id == "dyn.phase_plane_2d" {
+            return { x, y in
+                var seeds = cell.params["orbit_seeds"]?.arrayValue ?? []
+                if seeds.count >= 12 {
+                    seeds.removeFirst(seeds.count - 11)
+                }
+                seeds.append(.array([.double(x), .double(y)]))
+                Haptics.light()
+                store.setCellParams(cellId: cell.id, patch: ["orbit_seeds": .array(seeds)])
+            }
+        }
+        if cell.tool_id == "dyn.continue_1d" ||
+            cell.tool_id == "dyn.continue_codim2" ||
+            cell.tool_id == "explore.run_sweep" {
+            return { x, y in
+                Haptics.light()
+                plotProbe = PlotProbe(x: x, y: y, sceneIdx: sceneIdx)
+            }
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func sceneBadgesStrip(_ badges: [WBPlotBadge]?) -> some View {
+        if let badges, !badges.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(badges) { b in
+                        let col = Plot2DSceneView.colorFromRGBA(b.color_rgba ?? 0x38BDF8FF)
+                        HStack(spacing: 3) {
+                            Text(b.label)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Text(b.value)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(col)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(col.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().stroke(col.opacity(0.32), lineWidth: 0.5))
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func singleSceneCard(_ sc: WBPlot2DScene, index: Int, height: CGFloat) -> some View {
+        let tapHandler = makePlotTapHandler(sceneIdx: index)
+        ZStack(alignment: .topTrailing) {
+            Plot2DSceneView(
+                scene: sc,
+                showLegend: true,
+                showTitle: !sc.title.isEmpty,
+                onTapCoordinate: tapHandler
+            )
+            .frame(height: height)
+            .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(.separator).opacity(0.4), lineWidth: 0.5))
+
+            Button {
+                onExpandScene(sc, tapHandler)
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .padding(8)
+            .accessibilityLabel("Expand Plot")
+        }
+    }
+
     private var plotScenesBody: some View {
         let clampedIdx = min(max(0, activeSceneIndex), max(0, cell.scenes.count - 1))
         let scene = cell.scenes[clampedIdx]
+        let effectiveTwoUp = isTwoUp && cell.scenes.count >= 2
 
         return VStack(alignment: .leading, spacing: 8) {
             if cell.scenes.count > 1 {
-                Picker("Scene", selection: Binding(
-                    get: { clampedIdx },
-                    set: { newIdx in
-                        activeSceneIndex = min(max(0, newIdx), max(0, cell.scenes.count - 1))
+                HStack(spacing: 8) {
+                    Picker("Scene", selection: Binding(
+                        get: { clampedIdx },
+                        set: { newIdx in
+                            activeSceneIndex = min(max(0, newIdx), max(0, cell.scenes.count - 1))
+                        }
+                    )) {
+                        ForEach(0..<cell.scenes.count, id: \.self) { i in
+                            Text(sceneTabTitle(cell.scenes[i], index: i)).tag(i)
+                        }
                     }
-                )) {
-                    ForEach(0..<cell.scenes.count, id: \.self) { i in
-                        let sc = cell.scenes[i]
-                        Text(sc.title.isEmpty ? "Plot \(i + 1)" : shortTabLabel(sc.title)).tag(i)
+                    .pickerStyle(.segmented)
+
+                    Button(action: onToggleTwoUp) {
+                        Text("2-Up")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(effectiveTwoUp ? .white : .primary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(
+                                effectiveTwoUp ? Color.accentColor : Color(.tertiarySystemFill),
+                                in: Capsule()
+                            )
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Toggle 2-Up Side-by-Side Plots")
                 }
-                .pickerStyle(.segmented)
             }
 
-            ZStack(alignment: .topTrailing) {
-                Plot2DSceneView(scene: scene, showLegend: true, showTitle: !scene.title.isEmpty)
-                    .frame(height: 230)
-                    .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(.separator).opacity(0.4), lineWidth: 0.5))
-                    .onTapGesture {
-                        onExpandScene(scene)
+            if effectiveTwoUp {
+                let secondIdx = (clampedIdx + 1) % cell.scenes.count
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        sceneBadgesStrip(cell.scenes[clampedIdx].badges)
+                        singleSceneCard(cell.scenes[clampedIdx], index: clampedIdx, height: 195)
                     }
-
-                Button {
-                    onExpandScene(scene)
-                } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(6)
-                        .background(.ultraThinMaterial, in: Circle())
+                    VStack(alignment: .leading, spacing: 4) {
+                        sceneBadgesStrip(cell.scenes[secondIdx].badges)
+                        singleSceneCard(cell.scenes[secondIdx], index: secondIdx, height: 195)
+                    }
                 }
-                .buttonStyle(.plain)
-                .padding(8)
-                .accessibilityLabel("Expand Plot")
+            } else {
+                sceneBadgesStrip(scene.badges)
+                singleSceneCard(scene, index: clampedIdx, height: 230)
+            }
+
+            // Direct manipulation bar: Clear Orbits (phase plane) or Probed Coordinate readout
+            if cell.tool_id == "dyn.phase_plane_2d" {
+                let seedCount = cell.params["orbit_seeds"]?.arrayValue?.count ?? 0
+                HStack(spacing: 8) {
+                    if seedCount > 0 {
+                        Button {
+                            Haptics.light()
+                            store.setCellParams(cellId: cell.id, patch: ["orbit_seeds": .array([])])
+                        } label: {
+                            Label("Clear Orbits (\(seedCount))", systemImage: "xmark.circle.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Text("Tap plot to drop orbit seed")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+            } else if let pr = plotProbe {
+                probeReadoutBar(pr, fallbackScene: scene)
             }
 
             if !scene.markers.isEmpty {
@@ -1550,6 +1782,94 @@ private struct SessionCellCard: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func probeReadoutBar(_ pr: PlotProbe, fallbackScene: WBPlot2DScene) -> some View {
+        let sc = (pr.sceneIdx >= 0 && pr.sceneIdx < cell.scenes.count) ? cell.scenes[pr.sceneIdx] : fallbackScene
+        HStack(spacing: 8) {
+            if cell.tool_id == "dyn.continue_1d" {
+                let pname = cell.params["param_name"]?.stringValue ?? "eta"
+                Text(String(format: "Probe: %@=%.4g", pname, pr.x))
+                    .font(.caption2.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.primary)
+                Spacer()
+                Button {
+                    let ppParams: [String: Any] = [
+                        "model": store.activeModelName(for: cell),
+                        "params": [pname: pr.x],
+                        "inherit_mosaic": false
+                    ]
+                    store.addCell(toolId: "dyn.phase_plane_2d", params: ppParams, afterCellId: cell.id, autoRun: true)
+                    plotProbe = nil
+                } label: {
+                    Text("Spawn Phase Plane")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+            } else if cell.tool_id == "dyn.continue_codim2" {
+                let p1 = cell.params["param1"]?.stringValue ?? "eta"
+                let p2 = cell.params["param2"]?.stringValue ?? "J"
+                Text(String(format: "Probe: %@=%.3g, %@=%.3g", p1, pr.x, p2, pr.y))
+                    .font(.caption2.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    let ppParams: [String: Any] = [
+                        "model": store.activeModelName(for: cell),
+                        "params": [p1: pr.x, p2: pr.y],
+                        "inherit_mosaic": false
+                    ]
+                    store.addCell(toolId: "dyn.phase_plane_2d", params: ppParams, afterCellId: cell.id, autoRun: true)
+                    plotProbe = nil
+                } label: {
+                    Text("Spawn Phase Plane")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+            } else if cell.tool_id == "explore.run_sweep" {
+                let valAt: Double? = {
+                    guard sc.has_heatmap == true, let hm = sc.heatmap,
+                          hm.rows > 0, hm.cols > 0 else { return nil }
+                    let ux = (sc.x_max > sc.x_min)
+                        ? min(0.9999, max(0.0, (pr.x - sc.x_min) / (sc.x_max - sc.x_min))) : 0.0
+                    let uy = (sc.y_max > sc.y_min)
+                        ? min(0.9999, max(0.0, (pr.y - sc.y_min) / (sc.y_max - sc.y_min))) : 0.0
+                    let colIdx = min(max(0, Int(ux * Double(hm.cols))), hm.cols - 1)
+                    // Heatmap row 0 corresponds to top (y_max).
+                    let rowIdx = min(max(0, Int((1.0 - uy) * Double(hm.rows))), hm.rows - 1)
+                    let idx = rowIdx * hm.cols + colIdx
+                    guard idx >= 0 && idx < hm.values.count else { return nil }
+                    return hm.values[idx].isFinite ? hm.values[idx] : nil
+                }()
+                if let v = valAt {
+                    Text(String(format: "Probe: (%.3g, %.3g) → %.4g", pr.x, pr.y, v))
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.primary)
+                } else {
+                    Text(String(format: "Probe: (%.3g, %.3g)", pr.x, pr.y))
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+                Spacer()
+            }
+
+            Button {
+                plotProbe = nil
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss Probe")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func shortTabLabel(_ title: String) -> String {
@@ -1616,8 +1936,11 @@ private struct EmbeddedBrainCellView: View {
         let s = cell.payload["surf_gid"]?.stringValue ?? ""
         let t = cell.payload["ts_gid"]?.stringValue ?? ""
         let m = cell.payload["mode"]?.stringValue ?? ""
+        let om = cell.payload["overlay_mode"]?.stringValue ?? cell.params["overlay_mode"]?.stringValue ?? "Auto"
+        let sm = cell.payload["scalar_map_gid"]?.stringValue ?? cell.params["scalar_map_gid"]?.stringValue ?? ""
+        let sr = cell.payload["scalar_row"]?.intValue ?? cell.params["scalar_row"]?.intValue ?? 0
         let split = cell.payload["split_hemispheres"]?.boolValue ?? false
-        return "\(c)|\(s)|\(t)|\(m)|\(split)|\(cell.last_elapsed_ms)"
+        return "\(c)|\(s)|\(t)|\(m)|\(om)|\(sm)|\(sr)|\(split)|\(cell.last_elapsed_ms)"
     }
 
     var body: some View {
@@ -1679,47 +2002,88 @@ private struct EmbeddedBrainCellView: View {
                         }
                 }
 
-                if selectedRegion >= 0, let p = meshPayload {
-                    let lbl = Int(selectedRegion) < p.regionLabels.count
-                        ? p.regionLabels[Int(selectedRegion)] : "Region \(selectedRegion)"
-                    HStack(spacing: 6) {
-                        Image(systemName: "mappin.circle.fill").foregroundStyle(.yellow)
-                        Text("\(lbl) (#\(selectedRegion))")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.bottom, 8)
-                } else if let p = meshPayload, p.nTimeSteps > 1 {
-                    HStack(spacing: 8) {
-                        Button {
-                            togglePlayback()
-                        } label: {
-                            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                                .font(.caption.weight(.bold))
-                                .frame(width: 26, height: 26)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .clipShape(Circle())
-
-                        Slider(value: Binding(
-                            get: { Double(scrubTimeIdx) },
-                            set: { v in
-                                scrubTimeIdx = Int32(v)
+                VStack(spacing: 6) {
+                    if selectedRegion >= 0, let p = meshPayload {
+                        let lbl = Int(selectedRegion) < p.regionLabels.count
+                            ? p.regionLabels[Int(selectedRegion)] : "Region \(selectedRegion)"
+                        HStack(spacing: 6) {
+                            Image(systemName: "mappin.circle.fill").foregroundStyle(.yellow)
+                            Text("\(lbl) (#\(selectedRegion))")
+                                .font(.caption2.weight(.semibold))
+                            Button {
+                                selectedRegion = -1
+                                Haptics.light()
                                 updateColorsFast()
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                             }
-                        ), in: 0...Double(max(1, p.nTimeSteps - 1)), step: 1)
-
-                        Text(String(format: "%.0fms", Double(scrubTimeIdx) * p.samplePeriodMs))
-                            .font(.caption2.monospacedDigit())
-                            .frame(width: 44, alignment: .trailing)
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss Selected Region")
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial, in: Capsule())
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-                    .padding(8)
+
+                    if let p = meshPayload, p.tsMax > p.tsMin, (p.nTimeSteps > 1 || !p.scalarLabel.isEmpty) {
+                        HStack(spacing: 6) {
+                            if !p.scalarLabel.isEmpty {
+                                Text(p.scalarLabel)
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            }
+                            Text(String(format: "%.2g", p.tsMin))
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            LinearGradient(
+                                colors: (0...6).map { Formatters.colormapRGB(Double($0) / 6.0) },
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .frame(width: 72, height: 6)
+                            .clipShape(Capsule())
+                            Text(String(format: "%.2g", p.tsMax))
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    }
+
+                    if let p = meshPayload, p.nTimeSteps > 1 {
+                        HStack(spacing: 8) {
+                            Button {
+                                togglePlayback()
+                            } label: {
+                                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.caption.weight(.bold))
+                                    .frame(width: 26, height: 26)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .clipShape(Circle())
+
+                            Slider(value: Binding(
+                                get: { Double(scrubTimeIdx) },
+                                set: { v in
+                                    scrubTimeIdx = Int32(v)
+                                    updateColorsFast()
+                                }
+                            ), in: 0...Double(max(1, p.nTimeSteps - 1)), step: 1)
+
+                            Text(String(format: "%.0fms", Double(scrubTimeIdx) * p.samplePeriodMs))
+                                .font(.caption2.monospacedDigit())
+                                .frame(width: 44, alignment: .trailing)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    }
                 }
+                .padding(8)
             }
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(.separator).opacity(0.4), lineWidth: 0.5))
         }
@@ -1747,12 +2111,23 @@ private struct EmbeddedBrainCellView: View {
     }
 
     private func rebuildMesh(overrideMode: BrainVizMode) {
+        let overlayMode = cell.payload["overlay_mode"]?.stringValue
+            ?? cell.params["overlay_mode"]?.stringValue
+            ?? "Auto"
         let connGid = nonEmpty(cell.payload["conn_gid"]?.stringValue) ?? nonEmpty(store.selectedConnectivityGid)
         let surfGid = nonEmpty(cell.payload["surf_gid"]?.stringValue) ?? nonEmpty(store.selectedSurfaceGid)
         let rmGid = nonEmpty(cell.payload["rm_gid"]?.stringValue) ?? nonEmpty(store.selectedRegionMappingGid)
         let sensorsGid = nonEmpty(cell.payload["sensors_gid"]?.stringValue) ?? nonEmpty(store.selectedSensorsGid)
         let tractsGid = nonEmpty(cell.payload["tracts_gid"]?.stringValue) ?? nonEmpty(store.selectedTractsGid)
-        let tsGid = nonEmpty(cell.payload["ts_gid"]?.stringValue) ?? nonEmpty(store.selectedTimeSeriesGid)
+        // NEVER fall back to store.selectedTimeSeriesGid when overlay_mode is Parcellation or ScalarMap.
+        let tsGid: String? = (overlayMode == "Parcellation" || overlayMode == "ScalarMap")
+            ? nil
+            : (nonEmpty(cell.payload["ts_gid"]?.stringValue) ?? nonEmpty(store.selectedTimeSeriesGid))
+        let scalarMapGid: String? = (overlayMode == "Parcellation")
+            ? nil
+            : (nonEmpty(cell.payload["scalar_map_gid"]?.stringValue)
+               ?? nonEmpty(cell.params["scalar_map_gid"]?.stringValue))
+        let scalarRow = cell.payload["scalar_row"]?.intValue ?? cell.params["scalar_row"]?.intValue ?? 0
         let splitHemi = cell.payload["split_hemispheres"]?.boolValue ?? cell.params["split_hemispheres"]?.boolValue ?? false
 
         guard connGid != nil || surfGid != nil else {
@@ -1762,20 +2137,23 @@ private struct EmbeddedBrainCellView: View {
             return
         }
         dynamicVertexData = nil
-        let built = store.bridge.buildBrainMesh(
-            withSurfaceGid: surfGid,
+        let built = store.buildBrainMesh(
+            surfaceGid: surfGid,
             regionMappingGid: rmGid,
             connectivityGid: connGid,
             sensorsGid: sensorsGid,
             tractsGid: tractsGid,
             timeseriesGid: tsGid,
+            scalarMapGid: scalarMapGid,
+            overlayMode: overlayMode,
+            scalarRow: scalarRow,
             mosaicJSON: store.mosaic.toJSONString(),
             mode: overrideMode.rawValue,
             splitHemispheres: splitHemi,
             showEdges: true,
             showRegionBorders: true,
             edgeThreshold: 0.2,
-            time: scrubTimeIdx,
+            timeIndex: scrubTimeIdx,
             stateVarIndex: 0,
             selectedRegion: selectedRegion
         )
@@ -1871,6 +2249,7 @@ private struct CellInspectorSheet: View {
                        cell.tool_id == "model.configure" ||
                        cell.tool_id.hasPrefix("dyn.") ||
                        cell.tool_id == "param.space" ||
+                       cell.tool_id.hasPrefix("fit.") ||
                        cell.tool_id == "data.import_file" {
                         Section("Granular Editors") {
                             if cell.tool_id == "mosaic.add_subnetwork" {
@@ -1894,6 +2273,18 @@ private struct CellInspectorSheet: View {
                                     Label("Pick Axis 1 Parameter / 1D...", systemImage: "arrow.up.and.down")
                                 }
                             }
+                            if cell.tool_id == "fit.bayesian_posterior" {
+                                Button { onOpenParamSpace(0) } label: {
+                                    Label("Pick Parameter 0...", systemImage: "arrow.left.and.right")
+                                }
+                                Button { onOpenParamSpace(1) } label: {
+                                    Label("Pick Parameter 1 (or None)...", systemImage: "arrow.up.and.down")
+                                }
+                            } else if cell.tool_id == "fit.run_adjoint" || cell.tool_id == "fit.score_sweep" {
+                                Button { onOpenParamSpace(2) } label: {
+                                    Label("Pick Fit Parameter...", systemImage: "slider.horizontal.below.rectangle")
+                                }
+                            }
                             if cell.tool_id == "data.import_file" {
                                 Button(action: onOpenFileImporter) {
                                     Label("Choose File (.npz / .zip / .h5)...", systemImage: "doc.badge.plus")
@@ -1910,7 +2301,9 @@ private struct CellInspectorSheet: View {
                         }
                     }
 
-                    let bindingParams = (spec?.params ?? []).filter { $0.kind == "datatype_ref" }
+                    let bindingParams = (spec?.params ?? []).filter {
+                        $0.kind == "datatype_ref" && isParamVisible($0, params: cell.params, spec: spec)
+                    }
                     if !bindingParams.isEmpty {
                         Section("Input Bindings") {
                             ForEach(bindingParams) { p in
@@ -1927,7 +2320,9 @@ private struct CellInspectorSheet: View {
                         }
                     }
 
-                    let regularParams = (spec?.params ?? []).filter { $0.kind != "datatype_ref" }
+                    let regularParams = (spec?.params ?? []).filter {
+                        $0.kind != "datatype_ref" && isParamVisible($0, params: cell.params, spec: spec)
+                    }
                     if !regularParams.isEmpty {
                         Section("Parameters") {
                             ForEach(regularParams) { p in
@@ -2161,7 +2556,8 @@ private struct CellInspectorSheet: View {
             let isModel = (param.name == "model" &&
                            (cell.tool_id == "model.configure" ||
                             cell.tool_id == "mosaic.add_subnetwork" ||
-                            cell.tool_id.hasPrefix("dyn.")))
+                            cell.tool_id.hasPrefix("dyn.") ||
+                            cell.tool_id.hasPrefix("fit.")))
             let selectedChoice: String = {
                 if isModel { return store.activeModelName(for: cell) }
                 return current.stringValue ?? choices[0]
@@ -2295,19 +2691,44 @@ private struct CellInspectorSheet: View {
         } else if param.kind == "string" {
             let storedStr = current.stringValue ?? ""
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(param.label).font(.subheadline.weight(.medium))
-                    Spacer()
-                    TextField(param.name, text: Binding(
+                if param.multiline {
+                    HStack {
+                        Text(param.label).font(.subheadline.weight(.medium))
+                        Spacer()
+                        if stringDrafts[param.name] != nil {
+                            Button("Apply") {
+                                commitStringDraft(paramName: param.name)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                    TextEditor(text: Binding(
                         get: { stringDrafts[param.name] ?? storedStr },
                         set: { stringDrafts[param.name] = $0 }
                     ))
                     .focused($focusedStringParam, equals: param.name)
-                    .multilineTextAlignment(.trailing)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .onSubmit {
-                        commitStringDraft(paramName: param.name)
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(minHeight: 88)
+                    .padding(4)
+                    .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(.separator).opacity(0.5), lineWidth: 0.5))
+                } else {
+                    HStack {
+                        Text(param.label).font(.subheadline.weight(.medium))
+                        Spacer()
+                        TextField(param.name, text: Binding(
+                            get: { stringDrafts[param.name] ?? storedStr },
+                            set: { stringDrafts[param.name] = $0 }
+                        ))
+                        .focused($focusedStringParam, equals: param.name)
+                        .multilineTextAlignment(.trailing)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .onSubmit {
+                            commitStringDraft(paramName: param.name)
+                        }
                     }
                 }
                 if !param.description.isEmpty {
@@ -2607,7 +3028,12 @@ private struct FullScreenPlotSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                Plot2DSceneView(scene: item.scene, showLegend: true, showTitle: true)
+                Plot2DSceneView(
+                    scene: item.scene,
+                    showLegend: true,
+                    showTitle: true,
+                    onTapCoordinate: item.onTapCoordinate
+                )
                     .padding(10)
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
                     .padding(.horizontal, 14)

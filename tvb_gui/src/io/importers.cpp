@@ -1774,20 +1774,21 @@ bool load_numeric_vector_file(const std::string& path,
       if (err) *err = "Expected numeric NumPy array in " + path;
       return false;
     }
-    out_vals.reserve(arr.as_double.size());
-    for (double v : arr.as_double) {
-      if (std::isfinite(v)) out_vals.push_back(v);
-    }
+    out_vals = arr.as_double;
   } else {
     const std::string text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     const auto mat = parse_numeric_matrix_text(text);
     for (const auto& row : mat) {
       for (double v : row) {
-        if (std::isfinite(v)) out_vals.push_back(v);
+        out_vals.push_back(v);
       }
     }
   }
-  if (out_vals.empty()) {
+  bool any_finite = false;
+  for (double v : out_vals) {
+    if (std::isfinite(v)) { any_finite = true; break; }
+  }
+  if (out_vals.empty() || !any_finite) {
     if (err) *err = "No finite numeric values found in " + path;
     return false;
   }

@@ -1779,7 +1779,7 @@ ToolResult run_surface_geodesic_coupling(const WorkbenchContext& ctx, const nloh
                                                                : std::vector<std::string>{used_surf_gid})) {
         scalar_map_gid = smat.gid.str();
         res.created_gids.push_back(scalar_map_gid);
-        res.created_types.push_back("MatrixAnalysis");
+        res.created_types.push_back("SurfaceScalarMap");
       }
     }
 
@@ -2477,15 +2477,16 @@ ToolSpec spec_mosaic_add_stimulus() {
       {"kind", "Waveform Kind", ParamKind::Enum, "Temporal stimulus waveform equation", "PulseTrain", 0, 0, false,
        {"PulseTrain", "Sinusoid", "Cosine", "Gaussian", "DoubleGaussian", "Alpha"}, ""},
       {"amp", "Amplitude", ParamKind::Float, "Peak stimulus amplitude", 0.5, 0.0, 10.0, true, {}, ""},
-      {"onset", "Onset / Center (ms)", ParamKind::Float, "Pulse onset or Gaussian midpoint (ms)", 20.0, 0.0, 5000.0, true, {}, ""},
+      {"onset", "Onset / Center (ms)", ParamKind::Float, "Pulse onset or Gaussian midpoint (ms)", 20.0, 0.0, 5000.0, true, {}, "",
+       false, "kind", {"Sinusoid", "Cosine"}, true},
       {"duration", "Duration (ms)", ParamKind::Float, "Pulse duration (ms)", 20.0, 1.0, 2000.0, true, {}, "",
        false, "kind", {"PulseTrain"}, false},
       {"period", "Period (ms)", ParamKind::Float, "Pulse repetition period (ms)", 100.0, 5.0, 5000.0, true, {}, "",
        false, "kind", {"PulseTrain"}, false},
       {"freq_hz", "Frequency (Hz)", ParamKind::Float, "Sinusoid/Cosine oscillation frequency (Hz)", 20.0, 0.1, 250.0, true, {}, "",
        false, "kind", {"Sinusoid", "Cosine"}, false},
-      {"sigma_ms", "Sigma Width (ms)", ParamKind::Float, "Gaussian / DoubleGaussian width (ms)", 15.0, 0.5, 1000.0, true, {}, "",
-       false, "kind", {"Gaussian", "DoubleGaussian"}, false},
+      {"sigma_ms", "Sigma / Rise Tau (ms)", ParamKind::Float, "Gaussian width or Alpha rise time constant (ms)", 15.0, 0.5, 1000.0, true, {}, "",
+       false, "kind", {"Gaussian", "DoubleGaussian", "Alpha"}, false},
       {"amp2", "Surround Amp / Decay", ParamKind::Float, "DoubleGaussian surround amplitude or Alpha decay rate", 0.3, 0.0, 10.0, true, {}, "",
        false, "kind", {"DoubleGaussian", "Alpha"}, false},
       {"target_node", "Local Target Node (-1=all)", ParamKind::Int, "Subnetwork-local node index (-1 = all nodes in subnet)", -1, -1, 512, true, {}, ""},
@@ -2601,7 +2602,7 @@ ToolResult run_mosaic_add_stimulus(const WorkbenchContext& ctx, const nlohmann::
     } else if (eq.kind == tvb::ir::EquationKind::DoubleGaussian) {
       eq.params = {sn.stim_amp, std::max(0.5, sn.stim_sigma), sn.stim_onset, sn.stim_amp2, std::max(1.0, 2.2 * sn.stim_sigma), sn.stim_onset, 0, 0};
     } else if (eq.kind == tvb::ir::EquationKind::Alpha) {
-      const double alpha_r = std::clamp(sn.stim_freq > 0.0 ? sn.stim_freq : 0.05, 1e-3, 5.0);
+      const double alpha_r = std::clamp(1.0 / std::max(0.5, sn.stim_sigma), 1e-3, 5.0);
       double beta_r = std::clamp(sn.stim_amp2 > 0.0 ? sn.stim_amp2 : 0.2, 1e-3, 10.0);
       if (std::abs(beta_r - alpha_r) < 1e-3) beta_r = alpha_r + 0.05;
       eq.params = {sn.stim_onset, alpha_r, beta_r, 0, 0, 0, 0, 0};
@@ -3134,8 +3135,19 @@ ToolResult run_mosaic_apply_heterogeneity(const WorkbenchContext& ctx, const nlo
       if (!tvb_gui::io::load_numeric_vector_file(path, parsed, &ferr)) {
         throw std::runtime_error("mosaic.apply_heterogeneity: " + ferr);
       }
+      if (parsed.size() != n_nodes) {
+        throw std::invalid_argument(
+            "mosaic.apply_heterogeneity: map_file has " + std::to_string(parsed.size()) +
+            " entries, expected " + std::to_string(n_nodes) + " matching target subnetwork nodes");
+      }
+      double fsum = 0.0;
+      size_t fcnt = 0;
+      for (double v : parsed) {
+        if (std::isfinite(v)) { fsum += v; ++fcnt; }
+      }
+      const double fmean = (fcnt > 0) ? (fsum / static_cast<double>(fcnt)) : 0.0;
       for (size_t i = 0; i < n_nodes; ++i) {
-        raw_grad[i] = parsed[i % parsed.size()];
+        raw_grad[i] = std::isfinite(parsed[i]) ? parsed[i] : fmean;
       }
     } else if (conn_opt && conn_opt->number_of_regions > 0) {
       const int64_t N = conn_opt->number_of_regions;
@@ -4098,8 +4110,15 @@ ToolResult run_explore_run_sweep(const WorkbenchContext& ctx, const nlohmann::js
             const int nx = static_cast<int>(pse->axes[0].values.size());
             const int ny = static_cast<int>(pse->axes[1].values.size());
             std::vector<double> grid(static_cast<size_t>(nx * ny), 0.0);
-            for (int p = 0; p < nx * ny && static_cast<size_t>(p) * M + mi < pse->metric_values.size(); ++p) {
-              grid[static_cast<size_t>(p)] = pse->metric_values[static_cast<size_t>(p) * M + mi];
+            for (int ix = 0; ix < nx; ++ix) {
+              for (int iy = 0; iy < ny; ++iy) {
+                const int p = ix * ny + iy;
+                if (static_cast<size_t>(p) * M + mi < pse->metric_values.size()) {
+                  // Row 0 renders at top (y_max) across all 5 UI surfaces.
+                  grid[static_cast<size_t>((nx - 1 - ix) * ny + iy)] =
+                      pse->metric_values[static_cast<size_t>(p) * M + mi];
+                }
+              }
             }
             res.scenes.push_back(make_heatmap_scene(
                 "pse_heatmap",
@@ -4836,7 +4855,7 @@ ToolResult run_analyze_run(const WorkbenchContext& ctx, const nlohmann::json& re
 
     res.ok = true;
     res.created_gids = {mat.gid.str()};
-    res.created_types = {"MatrixAnalysis"};
+    res.created_types = {mat.analysis_kind.empty() ? "MatrixAnalysis" : mat.analysis_kind};
     res.summary = "Computed " + kind + " analysis (" + mat.title + ")";
     res.payload = {{"analysis_gid", mat.gid.str()}, {"kind", kind}, {"shape", mat.shape}};
   } catch (const std::exception& e) {
@@ -4923,7 +4942,7 @@ ToolResult run_analyze_batch_cohort(const WorkbenchContext& ctx, const nlohmann:
         throw std::runtime_error("Failed storing subject analysis: " + err);
       }
       res.created_gids.push_back(mat.gid.str());
-      res.created_types.push_back("MatrixAnalysis");
+      res.created_types.push_back(mat.analysis_kind.empty() ? "MatrixAnalysis" : mat.analysis_kind);
       subject_gids.push_back(mat.gid.str());
 
       if (mean_count == 0) {
@@ -4964,7 +4983,7 @@ ToolResult run_analyze_batch_cohort(const WorkbenchContext& ctx, const nlohmann:
       throw std::runtime_error("Failed storing COHORT_MEAN: " + merr);
     }
     res.created_gids.push_back(grp.gid.str());
-    res.created_types.push_back("MatrixAnalysis");
+    res.created_types.push_back(grp.analysis_kind.empty() ? "MatrixAnalysis" : grp.analysis_kind);
 
     Plot2DScene sc;
     if (make_matrix_analysis_scene(kind, grp, sc, "cohort_mean_")) {
@@ -6471,23 +6490,28 @@ ToolResult run_surface_eigenmodes(const WorkbenchContext& ctx, const nlohmann::j
       N = static_cast<int>(surf.number_of_vertices);
       src_label = surf.title.empty() ? "CorticalSurface" : surf.title;
       adj.assign(static_cast<size_t>(N), {});
-      std::vector<std::set<int>> nbrs(static_cast<size_t>(N));
+      std::vector<std::vector<int>> nbrs(static_cast<size_t>(N));
       const int offset = surf.zero_based_triangles ? 0 : 1;
       for (size_t t = 0; t + 2 < surf.triangles.size(); t += 3) {
         const int a = static_cast<int>(surf.triangles[t]) - offset;
         const int b = static_cast<int>(surf.triangles[t + 1]) - offset;
         const int c = static_cast<int>(surf.triangles[t + 2]) - offset;
         if (a >= 0 && a < N && b >= 0 && b < N && c >= 0 && c < N) {
-          nbrs[static_cast<size_t>(a)].insert(b); nbrs[static_cast<size_t>(b)].insert(a);
-          nbrs[static_cast<size_t>(b)].insert(c); nbrs[static_cast<size_t>(c)].insert(b);
-          nbrs[static_cast<size_t>(c)].insert(a); nbrs[static_cast<size_t>(a)].insert(c);
+          nbrs[static_cast<size_t>(a)].push_back(b); nbrs[static_cast<size_t>(b)].push_back(a);
+          nbrs[static_cast<size_t>(b)].push_back(c); nbrs[static_cast<size_t>(c)].push_back(b);
+          nbrs[static_cast<size_t>(c)].push_back(a); nbrs[static_cast<size_t>(a)].push_back(c);
         }
       }
       for (int i = 0; i < N; ++i) {
+        auto& ni = nbrs[static_cast<size_t>(i)];
+        std::sort(ni.begin(), ni.end());
+        ni.erase(std::unique(ni.begin(), ni.end()), ni.end());
         const double xi = surf.vertices[static_cast<size_t>(i * 3 + 0)];
         const double yi = surf.vertices[static_cast<size_t>(i * 3 + 1)];
         const double zi = surf.vertices[static_cast<size_t>(i * 3 + 2)];
-        for (int j : nbrs[static_cast<size_t>(i)]) {
+        adj[static_cast<size_t>(i)].reserve(ni.size());
+        for (int j : ni) {
+          if (j == i) continue;
           const double dx = xi - surf.vertices[static_cast<size_t>(j * 3 + 0)];
           const double dy = yi - surf.vertices[static_cast<size_t>(j * 3 + 1)];
           const double dz = zi - surf.vertices[static_cast<size_t>(j * 3 + 2)];
@@ -6512,17 +6536,16 @@ ToolResult run_surface_eigenmodes(const WorkbenchContext& ctx, const nlohmann::j
                                                : 0.0;
     }
 
-    // Apply shifted normalized adjacency S = I + D^{-1/2} A D^{-1/2} = 2I - L (positive semidefinite,
-    // largest eigenvalues of S correspond directly to smallest eigenvalues of L!)
+    // Apply shifted normalized adjacency S = I + D^{-1/2} A D^{-1/2} = 2I - L on active nodes
+    // (isolated degree-0 vertices are mapped to 0 so they never generate spurious lambda=1 modes).
     auto apply_S = [&](const std::vector<double>& x, std::vector<double>& y) {
       y.assign(static_cast<size_t>(N), 0.0);
       for (int i = 0; i < N; ++i) {
         const double isdi = inv_sqrt_d[static_cast<size_t>(i)];
+        if (isdi <= 0.0) continue;
         double acc = 0.0;
-        if (isdi > 0.0) {
-          for (const auto& [j, w] : adj[static_cast<size_t>(i)]) {
-            acc += w * isdi * inv_sqrt_d[static_cast<size_t>(j)] * x[static_cast<size_t>(j)];
-          }
+        for (const auto& [j, w] : adj[static_cast<size_t>(i)]) {
+          acc += w * isdi * inv_sqrt_d[static_cast<size_t>(j)] * x[static_cast<size_t>(j)];
         }
         y[static_cast<size_t>(i)] = x[static_cast<size_t>(i)] + acc;
       }
@@ -6540,14 +6563,50 @@ ToolResult run_surface_eigenmodes(const WorkbenchContext& ctx, const nlohmann::j
       return n;
     };
 
-    // Constant nullspace vector v0 ~ D^{1/2} 1 (for L v0 = 0, S v0 = 2 v0)
+    // Build one lambda=0 nullspace basis vector u_c(i) ~ sqrt(deg[i]) per connected component
+    // (essential for bi-hemispheric cortical meshes where LH and RH are disjoint!).
     std::vector<std::vector<double>> basis;
-    std::vector<double> v0(static_cast<size_t>(N), 0.0);
-    for (int i = 0; i < N; ++i) v0[static_cast<size_t>(i)] = std::sqrt(std::max(1e-12, deg[static_cast<size_t>(i)]));
-    normalize_v(v0);
-    basis.push_back(std::move(v0));
+    std::vector<int> comp_id(static_cast<size_t>(N), -1);
+    std::vector<int> bfs_q;
+    bfs_q.reserve(static_cast<size_t>(N));
+    int n_comps = 0;
+    for (int start = 0; start < N && n_comps < 32; ++start) {
+      if (comp_id[static_cast<size_t>(start)] >= 0 || inv_sqrt_d[static_cast<size_t>(start)] <= 0.0) continue;
+      bfs_q.clear();
+      bfs_q.push_back(start);
+      comp_id[static_cast<size_t>(start)] = n_comps;
+      for (size_t qi = 0; qi < bfs_q.size(); ++qi) {
+        const int u = bfs_q[qi];
+        for (const auto& [v, w] : adj[static_cast<size_t>(u)]) {
+          (void)w;
+          if (comp_id[static_cast<size_t>(v)] < 0 && inv_sqrt_d[static_cast<size_t>(v)] > 0.0) {
+            comp_id[static_cast<size_t>(v)] = n_comps;
+            bfs_q.push_back(v);
+          }
+        }
+      }
+      if (bfs_q.size() >= 2u) {
+        std::vector<double> vc(static_cast<size_t>(N), 0.0);
+        for (int u : bfs_q) {
+          vc[static_cast<size_t>(u)] = std::sqrt(std::max(1e-12, deg[static_cast<size_t>(u)]));
+        }
+        if (normalize_v(vc) > 1e-12) {
+          basis.push_back(std::move(vc));
+        }
+      }
+      ++n_comps;
+    }
+    auto project_out_nullspace = [&](std::vector<double>& v) {
+      for (int i = 0; i < N; ++i) {
+        if (inv_sqrt_d[static_cast<size_t>(i)] <= 0.0) v[static_cast<size_t>(i)] = 0.0;
+      }
+      for (const auto& b : basis) {
+        const double p = dot(v, b);
+        for (int i = 0; i < N; ++i) v[static_cast<size_t>(i)] -= p * b[static_cast<size_t>(i)];
+      }
+    };
 
-    // Orthogonal subspace iteration on S = 2I - L (converges cleanly to smallest K modes of L)
+    // Orthogonal subspace iteration on S = 2I - L (converges cleanly to smallest K non-trivial modes of L)
     std::vector<std::vector<double>> Q(static_cast<size_t>(K), std::vector<double>(static_cast<size_t>(N), 0.0));
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
     auto rand_u = [&]() -> double {
@@ -6556,6 +6615,12 @@ ToolResult run_surface_eigenmodes(const WorkbenchContext& ctx, const nlohmann::j
     };
     for (int k = 0; k < K; ++k) {
       for (int i = 0; i < N; ++i) Q[static_cast<size_t>(k)][static_cast<size_t>(i)] = rand_u();
+      project_out_nullspace(Q[static_cast<size_t>(k)]);
+      for (int j = 0; j < k; ++j) {
+        const double pj = dot(Q[static_cast<size_t>(k)], Q[static_cast<size_t>(j)]);
+        for (int i = 0; i < N; ++i) Q[static_cast<size_t>(k)][static_cast<size_t>(i)] -= pj * Q[static_cast<size_t>(j)][static_cast<size_t>(i)];
+      }
+      normalize_v(Q[static_cast<size_t>(k)]);
     }
     std::vector<double> tmp;
     const int n_iter = (N > 256) ? 35 : 45;
@@ -6563,9 +6628,8 @@ ToolResult run_surface_eigenmodes(const WorkbenchContext& ctx, const nlohmann::j
       for (int k = 0; k < K; ++k) {
         apply_S(Q[static_cast<size_t>(k)], tmp);
         Q[static_cast<size_t>(k)].swap(tmp);
-        // Deflate constant mode v0
-        const double p0 = dot(Q[static_cast<size_t>(k)], basis[0]);
-        for (int i = 0; i < N; ++i) Q[static_cast<size_t>(k)][static_cast<size_t>(i)] -= p0 * basis[0][static_cast<size_t>(i)];
+        // Deflate all connected-component nullspace modes
+        project_out_nullspace(Q[static_cast<size_t>(k)]);
         // Modified Gram-Schmidt against previous modes
         for (int j = 0; j < k; ++j) {
           const double pj = dot(Q[static_cast<size_t>(k)], Q[static_cast<size_t>(j)]);
@@ -6614,7 +6678,7 @@ ToolResult run_surface_eigenmodes(const WorkbenchContext& ctx, const nlohmann::j
                                                          : std::vector<std::string>{src_gid})) {
         mat_gid = mat.gid.str();
         res.created_gids.push_back(mat_gid);
-        res.created_types.push_back("MatrixAnalysis");
+        res.created_types.push_back("GeometricEigenmodes");
       }
     }
 
@@ -6731,7 +6795,7 @@ ToolSpec spec_fit_sparse_ec() {
   s.exec_mode = ToolExecMode::Interactive;
   s.params = {
       {"conn_gid", "Structural Prior", ParamKind::DatatypeRef, "Structural Connectivity prior (empty = latest or synthetic)", "", 0, 0, false, {}, "Connectivity"},
-      {"target_fc_gid", "Target FC Matrix", ParamKind::DatatypeRef, "Optional empirical FC MatrixAnalysis", "", 0, 0, false, {}, "MatrixAnalysis"},
+      {"target_fc_gid", "Target FC Matrix", ParamKind::DatatypeRef, "Optional empirical FC MatrixAnalysis", "", 0, 0, false, {}, "CorrelationCoefficients|ConnectivityMeasure"},
       {"ts_gid", "Or Target TimeSeries", ParamKind::DatatypeRef, "Optional TimeSeries (computes Pearson FC)", "", 0, 0, false, {}, "TimeSeries"},
       {"l1_lambda", "L1 Sparsity", ParamKind::Float, "Soft-thresholding sparsity penalty", 0.02, 0.0, 0.5, true, {}, ""},
       {"tau_ms", "Time Constant (ms)", ParamKind::Float, "Local decay time constant tau (ms)", 10.0, 1.0, 100.0, true, {}, ""},
@@ -6763,7 +6827,7 @@ ToolResult run_fit_sparse_ec(const WorkbenchContext& ctx, const nlohmann::json& 
       conn = tvb_gui::ConnectivityData::make_synthetic_test(12, 0.25);
       conn_gid.clear();
     }
-    const int N = static_cast<int>(std::min<int64_t>(conn.number_of_regions, 48));
+    const int N = static_cast<int>(std::min<int64_t>(conn.number_of_regions, 256));
     const size_t N2 = static_cast<size_t>(N * N);
 
     // Resolve target FC (empirical MatrixAnalysis, TimeSeries Pearson FC, or synthetic ground-truth OU FC)
@@ -6773,24 +6837,33 @@ ToolResult run_fit_sparse_ec(const WorkbenchContext& ctx, const nlohmann::json& 
 
     const std::string tfc_gid = req.value("target_fc_gid", std::string());
     if (!tfc_gid.empty()) {
-      if (auto m = ctx.dao->load_matrix_analysis(tfc_gid);
-          m && m->shape.size() >= 2 && m->shape[0] == N && m->shape[1] == N && m->array_data.size() >= N2) {
-        for (size_t i = 0; i < N2; ++i) target_fc[i] = std::isfinite(m->array_data[i]) ? m->array_data[i] : 0.0;
-        fc_source = "TargetFC:" + tfc_gid.substr(0, 8);
-        got_fc = true;
+      auto m = ctx.dao->load_matrix_analysis(tfc_gid);
+      if (!m || m->shape.size() < 2 || m->shape[0] != N || m->shape[1] != N || m->array_data.size() < N2) {
+        std::string got_desc = (!m) ? "missing" : (std::to_string(m->shape.size() >= 1 ? m->shape[0] : 0) + "x" +
+                                                     std::to_string(m->shape.size() >= 2 ? m->shape[1] : 0));
+        throw std::invalid_argument("fit.sparse_ec: target_fc_gid (" + got_desc +
+                                    ") must be a square " + std::to_string(N) + "x" + std::to_string(N) + " matrix");
       }
+      for (size_t i = 0; i < N2; ++i) target_fc[i] = std::isfinite(m->array_data[i]) ? m->array_data[i] : 0.0;
+      fc_source = "TargetFC:" + tfc_gid.substr(0, 8);
+      got_fc = true;
     }
     if (!got_fc) {
       const std::string ts_gid = req.value("ts_gid", std::string());
       if (!ts_gid.empty()) {
-        if (auto ts = ctx.dao->load_timeseries(ts_gid); ts && ts->shape[2] == N && ts->shape[0] >= 4) {
-          auto fc_m = tvb_gui::analyzers::compute_pearson_fc(*ts);
-          if (fc_m.array_data.size() >= N2) {
-            for (size_t i = 0; i < N2; ++i) target_fc[i] = std::isfinite(fc_m.array_data[i]) ? fc_m.array_data[i] : 0.0;
-            fc_source = "TimeSeriesFC:" + ts_gid.substr(0, 8);
-            got_fc = true;
-          }
+        auto ts = ctx.dao->load_timeseries(ts_gid);
+        if (!ts || ts->shape[2] != N || ts->shape[0] < 4) {
+          std::string got_desc = (!ts) ? "missing" : (std::to_string(ts->shape[0]) + "x" + std::to_string(ts->shape[2]));
+          throw std::invalid_argument("fit.sparse_ec: ts_gid (" + got_desc +
+                                      ") must have at least 4 samples and " + std::to_string(N) + " regions");
         }
+        auto fc_m = tvb_gui::analyzers::compute_pearson_fc(*ts);
+        if (fc_m.array_data.size() < N2) {
+          throw std::runtime_error("fit.sparse_ec: failed computing Pearson FC from ts_gid " + ts_gid);
+        }
+        for (size_t i = 0; i < N2; ++i) target_fc[i] = std::isfinite(fc_m.array_data[i]) ? fc_m.array_data[i] : 0.0;
+        fc_source = "TimeSeriesFC:" + ts_gid.substr(0, 8);
+        got_fc = true;
       }
     }
 
@@ -6873,7 +6946,7 @@ ToolResult run_fit_sparse_ec(const WorkbenchContext& ctx, const nlohmann::json& 
       }
     }
     const double base_decay = 10.0 / tau_ms;
-    std::vector<double> J(static_cast<size_t>(N), std::max(1.0, base_decay));
+    std::vector<double> J(static_cast<size_t>(N), std::max(1e-3, base_decay));
     for (int i = 0; i < N; ++i) {
       double row_sum = 0.0;
       for (int j = 0; j < N; ++j) {
@@ -6885,7 +6958,12 @@ ToolResult run_fit_sparse_ec(const WorkbenchContext& ctx, const nlohmann::json& 
           row_sum += W[static_cast<size_t>(i * N + j)];
         }
       }
-      if (apply_homeo) J[static_cast<size_t>(i)] = std::max(1.0, 1.15 * row_sum + 0.55);
+      if (apply_homeo) {
+        J[static_cast<size_t>(i)] = std::max(1e-3, std::max(base_decay, 1.15 * row_sum + 0.55));
+      } else if (row_sum >= 0.92 * J[static_cast<size_t>(i)]) {
+        const double sc = (0.92 * J[static_cast<size_t>(i)]) / row_sum;
+        for (int j = 0; j < N; ++j) W[static_cast<size_t>(i * N + j)] *= sc;
+      }
     }
 
     if (!got_fc) {
@@ -6905,24 +6983,57 @@ ToolResult run_fit_sparse_ec(const WorkbenchContext& ctx, const nlohmann::json& 
       ou_cov_to_fc(W_gt, J_gt, target_fc);
     }
 
-    // Proximal ISTA covariance-matching update on sparse W_eff
-    std::vector<double> model_fc(N2, 0.0);
-    const double lr = 0.14;
-    for (int it = 0; it < max_iters; ++it) {
-      if (!ou_cov_to_fc(W, J, model_fc)) break;
+    auto fc_mse = [&](const std::vector<double>& mfc) -> double {
+      double s = 0.0;
+      size_t cnt = 0;
       for (int i = 0; i < N; ++i) {
-        double row_sum = 0.0;
-        for (int j = 0; j < N; ++j) {
-          if (i == j || !mask[static_cast<size_t>(i * N + j)]) continue;
-          const double err = target_fc[static_cast<size_t>(i * N + j)] - model_fc[static_cast<size_t>(i * N + j)];
-          const double cand = W[static_cast<size_t>(i * N + j)] + lr * err;
-          // Non-negative L1 soft-thresholding
-          const double shrunk = std::max(0.0, cand - lr * l1_lambda);
-          W[static_cast<size_t>(i * N + j)] = std::min(1.5, shrunk);
-          row_sum += W[static_cast<size_t>(i * N + j)];
+        for (int j = i + 1; j < N; ++j) {
+          const double d = target_fc[static_cast<size_t>(i * N + j)] - mfc[static_cast<size_t>(i * N + j)];
+          s += d * d;
+          ++cnt;
         }
-        if (apply_homeo) {
-          J[static_cast<size_t>(i)] = std::max(1.0, 1.18 * row_sum + 0.50);
+      }
+      return (cnt > 0) ? (s / static_cast<double>(cnt)) : 0.0;
+    };
+
+    // Proximal ISTA covariance-matching update on sparse W_eff with Hurwitz safety & backtracking
+    std::vector<double> model_fc(N2, 0.0);
+    double lr = 0.14;
+    if (ou_cov_to_fc(W, J, model_fc)) {
+      double cur_mse = fc_mse(model_fc);
+      std::vector<double> W_cand(N2, 0.0), J_cand(static_cast<size_t>(N), 0.0), fc_cand(N2, 0.0);
+      for (int it = 0; it < max_iters && lr > 1e-4; ++it) {
+        W_cand = W;
+        J_cand = J;
+        for (int i = 0; i < N; ++i) {
+          double row_sum = 0.0;
+          for (int j = 0; j < N; ++j) {
+            if (i == j || !mask[static_cast<size_t>(i * N + j)]) continue;
+            const double err = target_fc[static_cast<size_t>(i * N + j)] - model_fc[static_cast<size_t>(i * N + j)];
+            const double cand = W[static_cast<size_t>(i * N + j)] + lr * err;
+            const double shrunk = std::max(0.0, cand - lr * l1_lambda);
+            W_cand[static_cast<size_t>(i * N + j)] = std::min(1.5, shrunk);
+            row_sum += W_cand[static_cast<size_t>(i * N + j)];
+          }
+          if (apply_homeo) {
+            J_cand[static_cast<size_t>(i)] = std::max(1e-3, std::max(base_decay, 1.18 * row_sum + 0.50));
+          } else if (row_sum >= 0.92 * J_cand[static_cast<size_t>(i)]) {
+            const double sc = (0.92 * J_cand[static_cast<size_t>(i)]) / row_sum;
+            for (int j = 0; j < N; ++j) W_cand[static_cast<size_t>(i * N + j)] *= sc;
+          }
+        }
+        if (ou_cov_to_fc(W_cand, J_cand, fc_cand)) {
+          const double cand_mse = fc_mse(fc_cand);
+          if (cand_mse <= cur_mse * 1.005 || it == 0) {
+            W.swap(W_cand);
+            J.swap(J_cand);
+            model_fc.swap(fc_cand);
+            cur_mse = cand_mse;
+          } else {
+            lr *= 0.5;
+          }
+        } else {
+          lr *= 0.5;
         }
       }
     }
@@ -6983,7 +7094,11 @@ ToolResult run_fit_sparse_ec(const WorkbenchContext& ctx, const nlohmann::json& 
     else ec_conn.tract_lengths.resize(N2);
     if (ec_conn.region_labels.size() > static_cast<size_t>(N)) ec_conn.region_labels.resize(static_cast<size_t>(N));
     if (ec_conn.centres.size() > static_cast<size_t>(N * 3)) ec_conn.centres.resize(static_cast<size_t>(N * 3));
+    if (ec_conn.orientations.size() > static_cast<size_t>(N * 3)) ec_conn.orientations.resize(static_cast<size_t>(N * 3));
+    if (ec_conn.areas.size() > static_cast<size_t>(N)) ec_conn.areas.resize(static_cast<size_t>(N));
+    if (ec_conn.cortical.size() > static_cast<size_t>(N)) ec_conn.cortical.resize(static_cast<size_t>(N));
     if (ec_conn.hemispheres.size() > static_cast<size_t>(N)) ec_conn.hemispheres.resize(static_cast<size_t>(N));
+    ec_conn.configure();
     const int64_t op = ctx.dao->register_operation(
         ctx.project_id, "FitSparseEC", "4-FINISHED",
         conn_gid.empty() ? std::vector<std::string>{} : std::vector<std::string>{conn_gid});

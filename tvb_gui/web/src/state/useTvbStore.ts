@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BrainMeshPayload,
+  BuildBrainMeshOpts,
   CatalogItem,
   ConnectivityRegionInfo,
   DatatypeItem,
@@ -70,6 +71,8 @@ export function useTvbStore() {
   activeProjectIdRef.current = activeProjectId;
   const selectedCellIdRef = useRef(selectedCellId);
   selectedCellIdRef.current = selectedCellId;
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
 
   const pushToast = useCallback((severity: number, title: string, body: string) => {
     const tid = nextToastId.current++;
@@ -254,6 +257,8 @@ export function useTvbStore() {
     for (const t of tools) map.set(t.id, t);
     return map;
   }, [tools]);
+  const toolsByIdRef = useRef(toolsById);
+  toolsByIdRef.current = toolsById;
 
   const actions = useMemo(() => ({
     toggleTheme: () => setDarkTheme((d) => !d),
@@ -325,6 +330,47 @@ export function useTvbStore() {
       return res.removed;
     },
     setCellParam: async (cellId: string, paramName: string, val: unknown) => {
+      if (
+        (paramName === 'param_name' || paramName === 'param1' || paramName === 'param2') &&
+        typeof val === 'string' &&
+        val.length > 0
+      ) {
+        const cell = sessionRef.current?.cells.find((c) => c.id === cellId);
+        const spec = cell ? toolsByIdRef.current.get(cell.tool_id) : undefined;
+        const paramSpec = spec?.params.find((p) => p.name === paramName);
+        if (cell && paramSpec?.kind === 'model_param') {
+          const activeModel =
+            (cell.params?.inherit_mosaic !== false &&
+              typeof cell.payload?.model === 'string' &&
+              cell.payload.model) ||
+            (typeof cell.params?.model === 'string' && cell.params.model) ||
+            'MontbrioPazoRoxin';
+          const catStr = await callWorker<string>('modelCatalogParamsJson', [activeModel]);
+          const catalog = JSON.parse(catStr) as ModelParamCatalogEntry[];
+          const pm = catalog.find((m) => m.name === val);
+          if (pm) {
+            const lo = pm.hi > pm.lo ? pm.lo : pm.default_val - 2.0;
+            const hi = pm.hi > pm.lo ? pm.hi : pm.default_val + 2.0;
+            const patch: Record<string, unknown> = { [paramName]: val };
+            if (paramName === 'param_name') {
+              patch.p_min = lo;
+              patch.p_max = hi;
+            } else if (paramName === 'param1') {
+              patch.p1_min = lo;
+              patch.p1_max = hi;
+            } else if (paramName === 'param2') {
+              patch.p2_min = lo;
+              patch.p2_max = hi;
+            }
+            const snapStr = await callWorker<string>('sessionSetCellParams', [
+              cellId,
+              JSON.stringify(patch),
+            ]);
+            setSession(JSON.parse(snapStr));
+            return;
+          }
+        }
+      }
       const snapStr = await callWorker<string>('sessionSetCellParam', [
         cellId,
         paramName,
@@ -333,6 +379,72 @@ export function useTvbStore() {
       setSession(JSON.parse(snapStr));
     },
     setCellParams: async (cellId: string, patch: Record<string, unknown>) => {
+      const snapStr = await callWorker<string>('sessionSetCellParams', [
+        cellId,
+        JSON.stringify(patch),
+      ]);
+      setSession(JSON.parse(snapStr));
+    },
+    setCellModel: async (cellId: string, nextModel: string) => {
+      const cell = sessionRef.current?.cells.find((c) => c.id === cellId);
+      const spec = cell ? toolsByIdRef.current.get(cell.tool_id) : undefined;
+      const hasParam = (name: string) => Boolean(spec?.params.some((p) => p.name === name));
+      const patch: Record<string, unknown> = {
+        model: nextModel,
+        inherit_mosaic: false,
+        dyn_range: '',
+        params: {},
+        model_params: {},
+      };
+      const catStr = await callWorker<string>('modelCatalogParamsJson', [nextModel]);
+      const catalog = JSON.parse(catStr) as ModelParamCatalogEntry[];
+      if (catalog.length > 0) {
+        const pickBounds = (pm: ModelParamCatalogEntry): [number, number] =>
+          pm.hi > pm.lo ? [pm.lo, pm.hi] : [pm.default_val - 2.0, pm.default_val + 2.0];
+        const pickAlt = (avoid: string): ModelParamCatalogEntry => {
+          for (const pref of ['I', 'a', 'G']) {
+            if (pref !== avoid) {
+              const found = catalog.find((m) => m.name === pref);
+              if (found) return found;
+            }
+          }
+          return catalog.find((m) => m.name !== avoid) ?? catalog[0];
+        };
+        if (cell?.tool_id.startsWith('dyn.')) {
+          if (hasParam('param_name')) {
+            const pm = catalog[0];
+            const [lo, hi] = pickBounds(pm);
+            patch.param_name = pm.name;
+            if (hasParam('p_min')) patch.p_min = lo;
+            if (hasParam('p_max')) patch.p_max = hi;
+          }
+          if (hasParam('param1')) {
+            const pm1 = catalog[0];
+            const [lo1, hi1] = pickBounds(pm1);
+            patch.param1 = pm1.name;
+            if (hasParam('p1_min')) patch.p1_min = lo1;
+            if (hasParam('p1_max')) patch.p1_max = hi1;
+            if (hasParam('param2')) {
+              const pm2 = pickAlt(pm1.name);
+              const [lo2, hi2] = pickBounds(pm2);
+              patch.param2 = pm2.name;
+              if (hasParam('p2_min')) patch.p2_min = lo2;
+              if (hasParam('p2_max')) patch.p2_max = hi2;
+            }
+          } else if (hasParam('param2')) {
+            const pm2 = pickAlt('');
+            const [lo2, hi2] = pickBounds(pm2);
+            patch.param2 = pm2.name;
+            if (hasParam('p2_min')) patch.p2_min = lo2;
+            if (hasParam('p2_max')) patch.p2_max = hi2;
+          }
+        }
+        if (cell?.tool_id.startsWith('fit.')) {
+          if (hasParam('param0_key')) patch.param0_key = `model.${catalog[0].name}`;
+          if (hasParam('param1_key')) patch.param1_key = `model.${pickAlt(catalog[0].name).name}`;
+          if (hasParam('param_path')) patch.param_path = `model.${catalog[0].name}`;
+        }
+      }
       const snapStr = await callWorker<string>('sessionSetCellParams', [
         cellId,
         JSON.stringify(patch),
@@ -448,24 +560,7 @@ export function useTvbStore() {
       await refreshData();
       return ok;
     },
-    buildBrainMesh: async (opts: {
-      cellId: string;
-      surfGid: string;
-      rmGid: string;
-      connGid: string;
-      sensGid: string;
-      tractsGid: string;
-      tsGid: string;
-      mosaicJson: string;
-      mode: number;
-      splitHemi: boolean;
-      showEdges: boolean;
-      showBorders: boolean;
-      edgeThresh: number;
-      timeIdx: number;
-      stateVarIdx: number;
-      selectedRegion: number;
-    }) => {
+    buildBrainMesh: async (opts: BuildBrainMeshOpts) => {
       return callWorker<BrainMeshPayload | null>('buildBrainMesh', [
         opts.cellId,
         opts.surfGid,
@@ -483,6 +578,9 @@ export function useTvbStore() {
         opts.timeIdx,
         opts.stateVarIdx,
         opts.selectedRegion,
+        opts.scalarMapGid ?? '',
+        opts.overlayMode ?? 'Auto',
+        opts.scalarRow ?? 0,
       ]);
     },
     updateBrainMeshColors: (cellId: string, timeIdx: number, stateVarIdx: number, selectedRegion: number) =>

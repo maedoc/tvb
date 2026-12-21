@@ -14,7 +14,10 @@ class BrainMeshNativePayload(
     val nTimeSteps: Int,
     val nStateVars: Int,
     val triVertexCount: Int,
-    regionLabelsJson: String
+    regionLabelsJson: String,
+    val tsMin: Float = -1f,
+    val tsMax: Float = 1f,
+    val scalarLabel: String = ""
 ) {
     val regionLabels: List<String> = runCatching {
         Json.decodeFromString<List<String>>(regionLabelsJson)
@@ -85,6 +88,10 @@ object TvbNativeBridge {
         handle: Long,
         cellId: String,
         portName: String
+    ): String
+    @JvmStatic external fun nativeSessionAvailableSweepParamsJson(
+        handle: Long,
+        cellId: String
     ): String
     @JvmStatic external fun nativeSessionRunCell(
         handle: Long,
@@ -206,6 +213,9 @@ object TvbNativeBridge {
         sensorsGid: String,
         tractsGid: String,
         timeseriesGid: String,
+        scalarMapGid: String,
+        overlayMode: String,
+        scalarRow: Int,
         mosaicJson: String,
         mode: Int,
         splitHemispheres: Boolean,
@@ -220,6 +230,9 @@ object TvbNativeBridge {
     @JvmStatic external fun nativeUpdateBrainMeshColors(
         handle: Long,
         cellId: String,
+        scalarMapGid: String,
+        overlayMode: String,
+        scalarRow: Int,
         timeIndex: Int,
         stateVarIndex: Int,
         selectedRegion: Int,

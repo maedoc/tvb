@@ -597,7 +597,12 @@ inline bool is_matrix_analysis_type(const std::string& raw) {
          t == "WaveletCoefficients" ||
          t == "PrincipalComponents" ||
          t == "ConnectivityMeasure" ||
-         t == "MultiscaleEntropy";
+         t == "MultiscaleEntropy" ||
+         t == "KuramotoMetastability" ||
+         t == "EvokedComplexity" ||
+         t == "SurfaceScalarMap" ||
+         t == "RegionalScalarMap" ||
+         t == "GeometricEigenmodes";
 }
 
 inline bool is_json_spec_artifact_type(const std::string& raw) {

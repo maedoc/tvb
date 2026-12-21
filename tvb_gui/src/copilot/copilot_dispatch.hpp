@@ -376,9 +376,18 @@ inline std::optional<nlohmann::json> dispatch_copilot_rpc(
 
   if (method == "copilot.set_policy") {
     auto& pol = session.policy_mut();
-    if (params.contains("enabled")) pol.enabled = params["enabled"].get<bool>();
-    if (params.contains("threshold_ms")) pol.threshold_ms = params["threshold_ms"].get<double>();
-    if (params.contains("always_rerun_all")) pol.always_rerun_all = params["always_rerun_all"].get<bool>();
+    if (params.contains("enabled")) {
+      if (!params["enabled"].is_boolean()) return json{{"ok", false}, {"error", "enabled must be a boolean"}};
+      pol.enabled = params["enabled"].get<bool>();
+    }
+    if (params.contains("threshold_ms")) {
+      if (!params["threshold_ms"].is_number()) return json{{"ok", false}, {"error", "threshold_ms must be a number"}};
+      pol.threshold_ms = params["threshold_ms"].get<double>();
+    }
+    if (params.contains("always_rerun_all")) {
+      if (!params["always_rerun_all"].is_boolean()) return json{{"ok", false}, {"error", "always_rerun_all must be a boolean"}};
+      pol.always_rerun_all = params["always_rerun_all"].get<bool>();
+    }
     session.save_to_dao(nullptr);
     return json{{"ok", true}, {"result", build_copilot_session_json(session)}};
   }

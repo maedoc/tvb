@@ -179,10 +179,7 @@ std::string category_name(tvb_gui::io::DatasetCategory c) {
 }
 
 const tvb_gui::ModelCatalogEntry* find_catalog_model(const std::string& name) {
-  for (const auto& entry : tvb_gui::builtin_model_catalog()) {
-    if (entry.name == name) return &entry;
-  }
-  return nullptr;
+  return tvb_gui::find_model_catalog_entry(name);
 }
 
 // Initialized once in JNI_OnLoad; read-only thereafter (thread-safe).
@@ -278,6 +275,12 @@ struct BrainMeshSlot {
   std::optional<tvb_gui::TractsData> tracts;
   std::optional<tvb_gui::TimeSeriesData> ts;
   std::optional<tvb_gui::MosaicConfigData> mosaic;
+  std::optional<tvb_gui::MatrixAnalysisData> scalar_map;
+  std::vector<float> scalar_overlay_row;
+  std::string scalar_label;
+  std::string cached_scalar_gid;
+  int cached_scalar_row = -1;
+  std::string overlay_mode = "Auto";
   tvb_gui::viz::BrainMeshOptions opt{};
   tvb_gui::viz::BrainMeshOutput out{};
 };
@@ -358,6 +361,13 @@ struct CoreContext {
       if (s.tracts && s.tracts->gid.str() == gid) s.tracts.reset();
       if (s.ts && s.ts->gid.str() == gid) s.ts.reset();
       if (s.mosaic && s.mosaic->gid.str() == gid) s.mosaic.reset();
+      if (s.scalar_map && s.scalar_map->gid.str() == gid) {
+        s.scalar_map.reset();
+        s.scalar_overlay_row.clear();
+        s.scalar_label.clear();
+        s.cached_scalar_gid.clear();
+        s.cached_scalar_row = -1;
+      }
     }
   }
 
@@ -420,6 +430,77 @@ std::shared_ptr<CoreContext> detach_ctx(jlong handle) {
   return ctx;
 }
 
+void update_slot_scalar_overlay(CoreContext& ctx,
+                                BrainMeshSlot& slot,
+                                const std::string& scalar_map_gid,
+                                const std::string& overlay_mode,
+                                int scalar_row) {
+  slot.overlay_mode = overlay_mode.empty() ? "Auto" : overlay_mode;
+  if (slot.overlay_mode == "Parcellation" || scalar_map_gid.empty() ||
+      (slot.overlay_mode != "ScalarMap" && slot.overlay_mode != "Auto")) {
+    slot.scalar_map.reset();
+    slot.scalar_overlay_row.clear();
+    slot.scalar_label.clear();
+    slot.cached_scalar_gid.clear();
+    slot.cached_scalar_row = -1;
+    return;
+  }
+  const int req_row = std::max(0, scalar_row);
+  if (!slot.scalar_map || slot.cached_scalar_gid != scalar_map_gid) {
+    slot.scalar_map = ctx.dao ? ctx.dao->load_matrix_analysis(scalar_map_gid) : std::nullopt;
+    slot.cached_scalar_gid = scalar_map_gid;
+    slot.cached_scalar_row = -1;
+    slot.scalar_overlay_row.clear();
+    slot.scalar_label.clear();
+  }
+  if (slot.scalar_map && !slot.scalar_map->array_data.empty() && slot.cached_scalar_row != req_row) {
+    const auto& sm = *slot.scalar_map;
+    int rows = 1;
+    int cols = static_cast<int>(sm.array_data.size());
+    if (sm.shape.size() >= 2 && sm.shape[0] > 0 && sm.shape[1] > 0) {
+      rows = static_cast<int>(sm.shape[0]);
+      cols = static_cast<int>(sm.shape[1]);
+    }
+    const int rr = std::clamp(req_row, 0, rows - 1);
+    slot.scalar_overlay_row.resize(static_cast<size_t>(cols));
+    for (int c = 0; c < cols; ++c) {
+      const size_t idx = static_cast<size_t>(rr * cols + c);
+      slot.scalar_overlay_row[static_cast<size_t>(c)] =
+          (idx < sm.array_data.size()) ? static_cast<float>(sm.array_data[idx]) : 0.0f;
+    }
+    slot.scalar_label =
+        (static_cast<size_t>(rr) < sm.labels.size() && !sm.labels[static_cast<size_t>(rr)].empty())
+            ? sm.labels[static_cast<size_t>(rr)]
+            : sm.analysis_kind;
+    slot.cached_scalar_row = req_row;
+  }
+}
+
+tvb_gui::viz::BrainMeshScene populate_brain_scene(const BrainMeshSlot& slot) {
+  tvb_gui::viz::BrainMeshScene scene;
+  scene.surface = slot.surface ? &(*slot.surface) : nullptr;
+  scene.region_mapping = slot.rm ? &(*slot.rm) : nullptr;
+  scene.connectivity = slot.conn ? &(*slot.conn) : nullptr;
+  scene.sensors = slot.sensors ? &(*slot.sensors) : nullptr;
+  scene.tracts = slot.tracts ? &(*slot.tracts) : nullptr;
+  scene.mosaic = slot.mosaic ? &(*slot.mosaic) : nullptr;
+  if (slot.overlay_mode == "Parcellation") {
+    scene.timeseries = nullptr;
+    scene.scalar_overlay = nullptr;
+  } else if (slot.overlay_mode == "ScalarMap") {
+    scene.timeseries = nullptr;
+    scene.scalar_overlay = !slot.scalar_overlay_row.empty() ? &slot.scalar_overlay_row : nullptr;
+  } else if (slot.overlay_mode == "Activity") {
+    scene.timeseries = slot.ts ? &(*slot.ts) : nullptr;
+    scene.scalar_overlay = nullptr;
+  } else {
+    // Auto: prefer scalar_overlay if bound, otherwise timeseries.
+    scene.timeseries = slot.ts ? &(*slot.ts) : nullptr;
+    scene.scalar_overlay = !slot.scalar_overlay_row.empty() ? &slot.scalar_overlay_row : nullptr;
+  }
+  return scene;
+}
+
 }  // namespace
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
@@ -448,7 +529,8 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 
   jclass payload_local = env->FindClass("org/thevirtualbrain/studio/bridge/BrainMeshNativePayload");
   if (payload_local && !env->ExceptionCheck()) {
-    jmethodID ctor = env->GetMethodID(payload_local, "<init>", "([F[I[FFFFFDIIILjava/lang/String;)V");
+    jmethodID ctor = env->GetMethodID(
+        payload_local, "<init>", "([F[I[FFFFFDIIILjava/lang/String;FFLjava/lang/String;)V");
     if (ctor && !env->ExceptionCheck()) {
       g_brain_payload_cls = reinterpret_cast<jclass>(env->NewGlobalRef(payload_local));
       g_brain_payload_ctor = ctor;
@@ -590,6 +672,7 @@ JNI_FN(void, nativeBindProject)(JNIEnv*, jclass, jlong handle, jlong project_id)
   auto ctx = acquire_ctx(handle);
   if (!ctx) return;
   std::lock_guard<std::recursive_mutex> lk(ctx->session_mtx);
+  if (ctx->jobs) ctx->jobs->cancel_all();
   const int64_t pid = static_cast<int64_t>(project_id);
   ctx->active_project_id.store(pid, std::memory_order_relaxed);
   ctx->clear_all_meshes();
@@ -645,6 +728,7 @@ JNI_FN(jstring, nativeSessionLoadLatest)(JNIEnv* env, jclass, jlong handle) {
     ctx->session->new_session("Untitled Session");
     ctx->session->save_to_dao(nullptr);
   }
+  ctx->clear_all_meshes();
   return utf8_to_jstring(env, ctx->snapshot_json_locked());
   TVB_JNI_CATCH(safe_ascii_jstring(env, "{}"))
 }
@@ -794,6 +878,99 @@ JNI_FN(jstring, nativeSessionCompatibleSourcesJson)(
   const auto srcs = ctx->session->compatible_sources_for_port(
       jstring_to_utf8(env, jcell_id), jstring_to_utf8(env, jport));
   return utf8_to_jstring(env, json_dump_safe(json(srcs)));
+  TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
+}
+
+JNI_FN(jstring, nativeSessionAvailableSweepParamsJson)(
+    JNIEnv* env, jclass, jlong handle, jstring jcell_id) {
+  TVB_JNI_TRY
+  auto ctx = acquire_ctx(handle);
+  if (!ctx || !ctx->session) return utf8_to_jstring(env, "[]");
+  std::lock_guard<std::recursive_mutex> lk(ctx->session_mtx);
+
+  auto append_from_json_arr = [](const json& arr, json& out) {
+    for (const auto& item : arr) {
+      if (!item.is_object()) continue;
+      const std::string key = item.value("key", "");
+      if (key.empty()) continue;
+      const double def_val = item.value("default", item.value("default_val", 0.0));
+      const double lo = item.value("lo", item.value("min", def_val - 1.0));
+      const double hi = item.value("hi", item.value("max", def_val + 1.0));
+      out.push_back({
+          {"key", key},
+          {"label", item.value("label", key)},
+          {"category", item.value("category", "model")},
+          {"description", item.value("description", "")},
+          {"default_val", def_val},
+          {"lo", lo},
+          {"hi", hi},
+      });
+    }
+  };
+
+  json out = json::array();
+  const std::string cell_id = jstring_to_utf8(env, jcell_id);
+  const auto* cell = ctx->session->find_cell(cell_id);
+  if (cell && cell->payload.is_object() && cell->payload.contains("available_params") &&
+      cell->payload["available_params"].is_array() && !cell->payload["available_params"].empty()) {
+    append_from_json_arr(cell->payload["available_params"], out);
+    return utf8_to_jstring(env, json_dump_safe(out));
+  }
+
+  std::string mos_gid;
+  if (cell) {
+    auto bit = cell->input_bindings.find("mosaic_gid");
+    if (bit != cell->input_bindings.end()) {
+      const std::string& tgt = bit->second;
+      if (tgt.rfind("cell:", 0) == 0) {
+        if (const auto* src = ctx->session->find_cell(tgt.substr(5))) {
+          if (src->payload.is_object() && src->payload.contains("available_params") &&
+              src->payload["available_params"].is_array() && !src->payload["available_params"].empty()) {
+            append_from_json_arr(src->payload["available_params"], out);
+            return utf8_to_jstring(env, json_dump_safe(out));
+          }
+          if (!src->output_gids.empty()) mos_gid = src->output_gids.front();
+        }
+      } else if (tgt.rfind("gid:", 0) == 0) {
+        mos_gid = tgt.substr(4);
+      }
+    }
+  }
+
+  if (mos_gid.empty() && ctx->dao) {
+    const int64_t pid = ctx->active_project_id.load(std::memory_order_relaxed);
+    auto recs = ctx->dao->list_datatypes(pid, "");
+    for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
+      if (tvb::workbench::datatype_matches_filter(it->type, "MosaicNetwork") ||
+          tvb::workbench::datatype_matches_filter(it->type, "MosaicConfig")) {
+        mos_gid = it->gid;
+        break;
+      }
+    }
+  }
+
+  if (!mos_gid.empty() && ctx->dao) {
+    if (auto mos = ctx->dao->load_mosaic(mos_gid)) {
+      for (const auto& sp : mos->available_sweep_params()) {
+        std::string cat = "model";
+        if (sp.key.rfind("coupling", 0) == 0 || sp.key.rfind("proj", 0) == 0 || sp.key == "conduction_speed") {
+          cat = "coupling";
+        } else if (sp.key.rfind("noise", 0) == 0) {
+          cat = "noise";
+        }
+        out.push_back({
+            {"key", sp.key},
+            {"label", sp.key},
+            {"category", cat},
+            {"description", sp.description},
+            {"default_val", sp.default_val},
+            {"lo", sp.domain.lo},
+            {"hi", sp.domain.hi},
+        });
+      }
+    }
+  }
+  return utf8_to_jstring(env, json_dump_safe(out));
   TVB_JNI_CATCH(safe_ascii_jstring(env, "[]"))
 }
 
@@ -1132,6 +1309,12 @@ JNI_FN(jstring, nativeDeleteProjectJson)(JNIEnv* env, jclass, jlong handle, jlon
     return utf8_to_jstring(env, R"({"ok":false,"error":"DAO unavailable."})");
   }
   const int64_t pid = static_cast<int64_t>(project_id);
+  if (pid == ctx->active_project_id.load(std::memory_order_relaxed)) {
+    return utf8_to_jstring(env, json_dump_safe({
+        {"ok", false},
+        {"error", "Cannot delete the currently active project. Switch projects first."},
+    }));
+  }
   ctx->jobs->cancel_jobs_for_project(pid);
   auto busy = [&]() -> bool {
     const auto snap = ctx->jobs->queue_snapshot();
@@ -1584,7 +1767,8 @@ JNI_FN(jboolean, nativeQueueAction)(
 JNI_FN(jobject, nativeBuildBrainMesh)(
     JNIEnv* env, jclass, jlong handle, jstring jcell_id,
     jstring jsurf_gid, jstring jrm_gid, jstring jconn_gid, jstring jsens_gid,
-    jstring jtracts_gid, jstring jts_gid, jstring jmosaic_json,
+    jstring jtracts_gid, jstring jts_gid, jstring jscalar_map_gid, jstring joverlay_mode,
+    jint scalar_row, jstring jmosaic_json,
     jint mode, jboolean split_hemi, jboolean show_edges, jboolean show_borders,
     jfloat edge_thresh, jint time_idx, jint state_var_idx, jint selected_region) {
   TVB_JNI_TRY
@@ -1598,6 +1782,8 @@ JNI_FN(jobject, nativeBuildBrainMesh)(
   const std::string sens_gid = jstring_to_utf8(env, jsens_gid);
   const std::string tracts_gid = jstring_to_utf8(env, jtracts_gid);
   const std::string ts_gid = jstring_to_utf8(env, jts_gid);
+  const std::string scalar_map_gid = jstring_to_utf8(env, jscalar_map_gid);
+  const std::string overlay_mode = jstring_to_utf8(env, joverlay_mode);
   const std::string mjson = jstring_to_utf8(env, jmosaic_json);
 
   std::lock_guard<std::mutex> lk(ctx->mesh_mtx);
@@ -1617,6 +1803,7 @@ JNI_FN(jobject, nativeBuildBrainMesh)(
   load_or_clear(sens_gid, slot.sensors, [&](const std::string& g) { return ctx->dao->load_sensors(g); });
   load_or_clear(tracts_gid, slot.tracts, [&](const std::string& g) { return ctx->dao->load_tracts(g); });
   load_or_clear(ts_gid, slot.ts, [&](const std::string& g) { return ctx->dao->load_timeseries(g); });
+  update_slot_scalar_overlay(*ctx, slot, scalar_map_gid, overlay_mode, static_cast<int>(scalar_row));
 
   if (!mjson.empty()) {
     if (mjson.front() == '{') {
@@ -1632,14 +1819,7 @@ JNI_FN(jobject, nativeBuildBrainMesh)(
     slot.mosaic.reset();
   }
 
-  tvb_gui::viz::BrainMeshScene scene;
-  scene.surface = slot.surface ? &(*slot.surface) : nullptr;
-  scene.region_mapping = slot.rm ? &(*slot.rm) : nullptr;
-  scene.connectivity = slot.conn ? &(*slot.conn) : nullptr;
-  scene.sensors = slot.sensors ? &(*slot.sensors) : nullptr;
-  scene.tracts = slot.tracts ? &(*slot.tracts) : nullptr;
-  scene.timeseries = slot.ts ? &(*slot.ts) : nullptr;
-  scene.mosaic = slot.mosaic ? &(*slot.mosaic) : nullptr;
+  tvb_gui::viz::BrainMeshScene scene = populate_brain_scene(slot);
 
   slot.opt.mode = static_cast<tvb_gui::viz::BrainMeshMode>(std::clamp<int>(mode, 0, 3));
   slot.opt.split_hemispheres = (split_hemi == JNI_TRUE);
@@ -1700,20 +1880,42 @@ JNI_FN(jobject, nativeBuildBrainMesh)(
     return nullptr;
   }
 
-  const jint n_time = slot.ts ? static_cast<jint>(slot.ts->shape[0]) : 0;
-  const jint n_svars = slot.ts ? static_cast<jint>(std::max<int64_t>(1, slot.ts->shape[1])) : 1;
-  const jdouble sp_ms = slot.ts ? slot.ts->sample_period : 1.0;
+  const bool has_scalar_overlay = (scene.scalar_overlay != nullptr && !scene.scalar_overlay->empty());
+  const bool has_active_ts = (!has_scalar_overlay && scene.timeseries != nullptr && !scene.timeseries->data.empty());
+  const jint n_time = has_active_ts ? static_cast<jint>(scene.timeseries->shape[0]) : 0;
+  const jint n_svars = has_active_ts ? static_cast<jint>(std::max<int64_t>(1, scene.timeseries->shape[1])) : 1;
+  const jdouble sp_ms = has_active_ts ? scene.timeseries->sample_period : 1.0;
+  const std::string active_scalar_label =
+      has_scalar_overlay ? (slot.scalar_label.empty() ? "Scalar Map" : slot.scalar_label)
+      : (has_active_ts ? "Activity" : "");
+
+  jstring jscalar_label = utf8_to_jstring(env, active_scalar_label);
+  if (!jscalar_label || env->ExceptionCheck()) {
+    env->ExceptionClear();
+    env->DeleteLocalRef(jtv);
+    env->DeleteLocalRef(jti);
+    env->DeleteLocalRef(jlv);
+    env->DeleteLocalRef(jlabels);
+    return nullptr;
+  }
 
   jobject obj = env->NewObject(
       g_brain_payload_cls, g_brain_payload_ctor, jtv, jti, jlv,
-      slot.out.center[0], slot.out.center[1], slot.out.center[2],
-      slot.out.bounding_radius, sp_ms,
-      n_time, n_svars, static_cast<jint>(tv.size() / 9), jlabels);
+      static_cast<jfloat>(slot.out.center[0]),
+      static_cast<jfloat>(slot.out.center[1]),
+      static_cast<jfloat>(slot.out.center[2]),
+      static_cast<jfloat>(slot.out.bounding_radius),
+      static_cast<jdouble>(sp_ms),
+      n_time, n_svars, static_cast<jint>(tv.size() / 9), jlabels,
+      static_cast<jfloat>(slot.out.ts_min),
+      static_cast<jfloat>(slot.out.ts_max),
+      jscalar_label);
 
   env->DeleteLocalRef(jtv);
   env->DeleteLocalRef(jti);
   env->DeleteLocalRef(jlv);
   env->DeleteLocalRef(jlabels);
+  env->DeleteLocalRef(jscalar_label);
   if (env->ExceptionCheck()) {
     env->ExceptionClear();
     return nullptr;
@@ -1723,26 +1925,29 @@ JNI_FN(jobject, nativeBuildBrainMesh)(
 }
 
 JNI_FN(jboolean, nativeUpdateBrainMeshColors)(
-    JNIEnv* env, jclass, jlong handle, jstring jcell_id, jint time_idx, jint state_var_idx,
-    jint selected_region, jfloatArray jout_vertices) {
+    JNIEnv* env, jclass, jlong handle, jstring jcell_id,
+    jstring jscalar_map_gid, jstring joverlay_mode, jint scalar_row,
+    jint time_idx, jint state_var_idx, jint selected_region, jfloatArray jout_vertices) {
   TVB_JNI_TRY
   auto ctx = acquire_ctx(handle);
   if (!ctx || !jout_vertices) return JNI_FALSE;
   const std::string cell_key = jstring_to_utf8(env, jcell_id);
+  const std::string scalar_map_gid = jstring_to_utf8(env, jscalar_map_gid);
+  const std::string overlay_mode = jstring_to_utf8(env, joverlay_mode);
+  const int req_row = static_cast<int>(scalar_row);
   std::lock_guard<std::mutex> lk(ctx->mesh_mtx);
   auto it = ctx->mesh_slots.find(cell_key.empty() ? "_default" : cell_key);
   if (it == ctx->mesh_slots.end()) return JNI_FALSE;
   auto& slot = it->second;
   slot.last_used_tick = ++ctx->mesh_lru_clock;
 
-  tvb_gui::viz::BrainMeshScene scene;
-  scene.surface = slot.surface ? &(*slot.surface) : nullptr;
-  scene.region_mapping = slot.rm ? &(*slot.rm) : nullptr;
-  scene.connectivity = slot.conn ? &(*slot.conn) : nullptr;
-  scene.sensors = slot.sensors ? &(*slot.sensors) : nullptr;
-  scene.tracts = slot.tracts ? &(*slot.tracts) : nullptr;
-  scene.timeseries = slot.ts ? &(*slot.ts) : nullptr;
-  scene.mosaic = slot.mosaic ? &(*slot.mosaic) : nullptr;
+  if (scalar_map_gid != slot.cached_scalar_gid ||
+      (overlay_mode.empty() ? std::string("Auto") : overlay_mode) != slot.overlay_mode ||
+      std::max(0, req_row) != slot.cached_scalar_row) {
+    update_slot_scalar_overlay(*ctx, slot, scalar_map_gid, overlay_mode, req_row);
+  }
+
+  tvb_gui::viz::BrainMeshScene scene = populate_brain_scene(slot);
 
   slot.opt.scrub_time_idx = time_idx;
   slot.opt.state_var_idx = state_var_idx;

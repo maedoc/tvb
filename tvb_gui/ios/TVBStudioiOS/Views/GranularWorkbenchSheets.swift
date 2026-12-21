@@ -570,7 +570,19 @@ struct ParamSpacePickerSheet: View {
         store.sessionSnapshot.cell(id: cellId)
     }
 
-    private var keyParamName: String { axisIndex == 0 ? "axis0_key" : "axis1_key" }
+    private var isFitTool: Bool {
+        cell?.tool_id.hasPrefix("fit.") ?? false
+    }
+
+    private var keyParamName: String {
+        if isFitTool {
+            if cell?.tool_id == "fit.run_adjoint" || cell?.tool_id == "fit.score_sweep" || axisIndex == 2 {
+                return "param_path"
+            }
+            return axisIndex == 0 ? "param0_key" : "param1_key"
+        }
+        return axisIndex == 0 ? "axis0_key" : "axis1_key"
+    }
     private var distParamName: String { axisIndex == 0 ? "axis0_dist" : "axis1_dist" }
     private var loParamName: String { axisIndex == 0 ? "axis0_lo" : "axis1_lo" }
     private var hiParamName: String { axisIndex == 0 ? "axis0_hi" : "axis1_hi" }
@@ -606,49 +618,51 @@ struct ParamSpacePickerSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Axis \(axisIndex) Prior & Seeding") {
-                    Picker("Distribution", selection: Binding(
-                        get: { currentDist },
-                        set: { newDist in
-                            Haptics.selection()
-                            store.setCellParam(cellId: cellId, paramName: distParamName, value: .string(newDist))
+                if !isFitTool {
+                    Section("Axis \(axisIndex) Prior & Seeding") {
+                        Picker("Distribution", selection: Binding(
+                            get: { currentDist },
+                            set: { newDist in
+                                Haptics.selection()
+                                store.setCellParam(cellId: cellId, paramName: distParamName, value: .string(newDist))
+                            }
+                        )) {
+                            Text("Uniform").tag("Uniform")
+                            Text("LogNormal").tag("LogNormal")
+                            Text("Normal").tag("Normal")
                         }
-                    )) {
-                        Text("Uniform").tag("Uniform")
-                        Text("LogNormal").tag("LogNormal")
-                        Text("Normal").tag("Normal")
-                    }
-                    .pickerStyle(.segmented)
+                        .pickerStyle(.segmented)
 
-                    Toggle(isOn: Binding(
-                        get: { seedFromDyn },
-                        set: { val in
-                            Haptics.selection()
-                            store.setCellParam(cellId: cellId, paramName: "seed_from_dyn", value: .bool(val))
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Seed from Bifurcation")
-                                .font(.subheadline.weight(.medium))
-                            Text("Auto-adopt bounds from bound DynamicsRange")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                        Toggle(isOn: Binding(
+                            get: { seedFromDyn },
+                            set: { val in
+                                Haptics.selection()
+                                store.setCellParam(cellId: cellId, paramName: "seed_from_dyn", value: .bool(val))
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Seed from Bifurcation")
+                                    .font(.subheadline.weight(.medium))
+                                Text("Auto-adopt bounds from bound DynamicsRange")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
 
-                Section("Sweepable Mosaic Parameters (\(filteredParams.count))") {
-                    if axisIndex == 1 {
+                Section(isFitTool ? "Fit Parameters (\(filteredParams.count))" : "Sweepable Mosaic Parameters (\(filteredParams.count))") {
+                    if keyParamName == "axis1_key" || keyParamName == "param1_key" {
                         let isNone = currentKey.lowercased() == "none"
                         Button {
                             selectParameterKey("none")
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("None (1D Space)")
+                                    Text(isFitTool ? "None (1D Fit)" : "None (1D Space)")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
-                                    Text("Disable Axis 1 to run a 1D parameter sweep or prior")
+                                    Text(isFitTool ? "Disable Parameter 1 to run a 1D fit" : "Disable Axis 1 to run a 1D parameter sweep or prior")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
@@ -702,7 +716,7 @@ struct ParamSpacePickerSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Axis \(axisIndex) Parameter")
+            .navigationTitle(isFitTool ? (keyParamName == "param_path" ? "Fit Parameter" : "Parameter \(axisIndex)") : "Axis \(axisIndex) Parameter")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
                         prompt: "Fuzzy search (e.g. eta, intra, inter0, nsig)")
@@ -721,12 +735,16 @@ struct ParamSpacePickerSheet: View {
 
     private func selectParameterKey(_ key: String) {
         Haptics.selection()
-        // Reset explicit lo/hi to 0 atomically so param.space auto-adopts the new parameter's physiological bounds
-        store.setCellParams(cellId: cellId, patch: [
-            loParamName: .double(0.0),
-            hiParamName: .double(0.0),
-            keyParamName: .string(key)
-        ])
+        if isFitTool {
+            store.setCellParam(cellId: cellId, paramName: keyParamName, value: .string(key))
+        } else {
+            // Reset explicit lo/hi to 0 atomically so param.space auto-adopts the new parameter's physiological bounds
+            store.setCellParams(cellId: cellId, patch: [
+                loParamName: .double(0.0),
+                hiParamName: .double(0.0),
+                keyParamName: .string(key)
+            ])
+        }
         dismiss()
     }
 }

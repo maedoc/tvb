@@ -247,6 +247,8 @@ void reset_session_ui_state(SessionUiLocalState& st) {
   st.file_picker_cell_id.clear();
   st.file_picker_param_name = "path";
   st.two_up_cells.clear();
+  st.plot_probes.clear();
+  st.scalar_overlay_cache.clear();
 
   st.show_rename_session_modal = false;
   st.show_rename_branch_modal = false;
@@ -287,6 +289,7 @@ void prune_ui_state_for_cell(SessionUiLocalState& st, const std::string& cell_id
     st.file_picker_param_name = "path";
   }
   st.two_up_cells.erase(cell_id);
+  st.plot_probes.erase(cell_id);
 }
 
 bool is_disk_writing_tool(const std::string& tool_id) {
@@ -1511,7 +1514,7 @@ void set_model_param_cleanly(app::AppContext& ctx, const wb::SessionCell& cell,
         return false;
       };
       const std::string first_p = entry->params[0].name;
-      for (const char* k : {"param0_key", "param_path"}) {
+      for (const char* k : {"param0_key", "param1_key", "param_path"}) {
         if (cell.params.is_object() && cell.params.contains(k) && cell.params[k].is_string()) {
           const std::string cur = cell.params[k].get<std::string>();
           if (cur.rfind("model.", 0) == 0 && !has_param(cur.substr(6))) {
@@ -2298,8 +2301,11 @@ void render_viz_brain_in_cell(app::AppContext& ctx, const wb::SessionCell& cell)
       cell.params.is_object() ? std::max(0, cell.params.value("scalar_row", 0)) : 0;
   if (overlay_mode == "Parcellation") {
     bsc.timeseries = nullptr;
-  } else if (ctx.dao && !scalar_map_gid.empty() &&
-             (overlay_mode == "ScalarMap" || overlay_mode == "Auto")) {
+  } else if (overlay_mode == "ScalarMap") {
+    bsc.timeseries = nullptr;
+  }
+  if (overlay_mode != "Parcellation" && ctx.dao && !scalar_map_gid.empty() &&
+      (overlay_mode == "ScalarMap" || overlay_mode == "Auto")) {
     const std::string ckey = scalar_map_gid + ":" + std::to_string(scalar_row);
     auto cit = st.scalar_overlay_cache.find(ckey);
     if (cit == st.scalar_overlay_cache.end() && !st.failed_viz_gids.count(scalar_map_gid)) {
@@ -2362,16 +2368,6 @@ void render_viz_brain_in_cell(app::AppContext& ctx, const wb::SessionCell& cell)
 
   const std::string vp_id = "gl_brain_" + cell.id;
   ctx.gl_viewport.render(vp_id.c_str(), bsc, ImVec2(-1.0f, 340.0f));
-
-  if (bsc.timeseries && bsc.timeseries->shape[0] > 1) {
-    if (ImGui::SmallButton(ctx.gl_viewport.playing ? "Pause##play_toggle" : "Play##play_toggle")) {
-      ctx.gl_viewport.playing = !ctx.gl_viewport.playing;
-    }
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(200.0f);
-    ImGui::SliderInt("Time##ts_scrub", &ctx.gl_viewport.scrub_time_idx, 0,
-                     static_cast<int>(bsc.timeseries->shape[0] - 1));
-  }
 }
 
 void render_mosaic_pipeline_banner(const wb::SessionCell& cell, const char* id_prefix = "card") {
@@ -3091,8 +3087,15 @@ void render_dyn_inline_controls(app::AppContext& ctx, const wb::SessionCell& cel
   }
 }
 
+struct PendingSpawnCell {
+  std::string tool_id;
+  json params = json::object();
+  std::string after_id;
+};
+
 void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is_focused,
-                      std::string* out_delete_id, std::string* out_fork_id) {
+                      std::string* out_delete_id, std::string* out_fork_id,
+                      PendingSpawnCell* out_spawn) {
   const auto& pal = ui::active_palette();
   const wb::ToolSpec* spec = ctx.workbench.find_tool(cell.tool_id);
 
@@ -3373,19 +3376,22 @@ void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is
               const int idx = (col == 0) ? sidx : sidx2;
               ImGui::TableSetColumnIndex(col);
               const auto& sc_c = cell.scenes[static_cast<size_t>(idx)];
-              if (col == 0) draw_scene_badges(sc_c);
-              else if (!sc_c.badges.empty()) ImGui::Dummy(ImVec2(0.0f, ImGui::GetFrameHeight()));
+              ImGui::PushID(idx);
+              draw_scene_badges(sc_c);
+              ImGui::PopID();
               const std::string pid = "plot_" + cell.id + "_" + std::to_string(idx);
               viz::render_plot2d_scene(pid.c_str(), sc_c, plot_h, make_plot_click_cb(idx));
             }
             ImGui::EndTable();
           }
         } else {
-          const auto& sc = cell.scenes[static_cast<size_t>(sidx)];
-          draw_scene_badges(sc);
+          const auto& sc_single = cell.scenes[static_cast<size_t>(sidx)];
+          draw_scene_badges(sc_single);
           const std::string pid = "plot_" + cell.id + "_" + std::to_string(sidx);
-          viz::render_plot2d_scene(pid.c_str(), sc, plot_h, make_plot_click_cb(sidx));
-
+          viz::render_plot2d_scene(pid.c_str(), sc_single, plot_h, make_plot_click_cb(sidx));
+        }
+        {
+          const auto& sc = cell.scenes[static_cast<size_t>(sidx)];
           // Direct manipulation bar for seeded phase-plane orbits & continuation/sweep probes
           if (cell.tool_id == "dyn.phase_plane_2d") {
             const size_t n_seeds = (cell.params.is_object() && cell.params.contains("orbit_seeds") &&
@@ -3416,9 +3422,7 @@ void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is
                     {"params", json::object({{pname, pr.x}})},
                     {"inherit_mosaic", false},
                 };
-                const std::string ncid = ctx.session.add_cell("dyn.phase_plane_2d", pp_p, cell.id, true);
-                ctx.focused_cell_id = ncid;
-                ctx.scroll_to_cell_id = ncid;
+                if (out_spawn) *out_spawn = {"dyn.phase_plane_2d", std::move(pp_p), cell.id};
                 st.plot_probes.erase(cell.id);
               }
               ImGui::SameLine();
@@ -3437,9 +3441,7 @@ void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is
                     {"params", json::object({{p1, pr.x}, {p2, pr.y}})},
                     {"inherit_mosaic", false},
                 };
-                const std::string ncid = ctx.session.add_cell("dyn.continue_1d", cp, cell.id, true);
-                ctx.focused_cell_id = ncid;
-                ctx.scroll_to_cell_id = ncid;
+                if (out_spawn) *out_spawn = {"dyn.continue_1d", std::move(cp), cell.id};
                 st.plot_probes.erase(cell.id);
               }
               ImGui::SameLine();
@@ -3449,9 +3451,7 @@ void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is
                     {"params", json::object({{p1, pr.x}, {p2, pr.y}})},
                     {"inherit_mosaic", false},
                 };
-                const std::string ncid = ctx.session.add_cell("dyn.phase_plane_2d", pp_p, cell.id, true);
-                ctx.focused_cell_id = ncid;
-                ctx.scroll_to_cell_id = ncid;
+                if (out_spawn) *out_spawn = {"dyn.phase_plane_2d", std::move(pp_p), cell.id};
                 st.plot_probes.erase(cell.id);
               }
               ImGui::SameLine();
@@ -3464,8 +3464,8 @@ void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is
                 const double ux = (sc.x_max > sc.x_min) ? std::clamp((pr.x - sc.x_min) / (sc.x_max - sc.x_min), 0.0, 0.9999) : 0.0;
                 const double uy = (sc.y_max > sc.y_min) ? std::clamp((pr.y - sc.y_min) / (sc.y_max - sc.y_min), 0.0, 0.9999) : 0.0;
                 const int col_i = static_cast<int>(ux * sc.heatmap.cols);
-                const int row_i = static_cast<int>(uy * sc.heatmap.rows);
-                const size_t hi = static_cast<size_t>(row_i * sc.heatmap.cols + col_i);
+                const int row_i = static_cast<int>((1.0 - uy) * sc.heatmap.rows);
+                const size_t hi = static_cast<size_t>(std::clamp(row_i, 0, sc.heatmap.rows - 1) * sc.heatmap.cols + col_i);
                 if (hi < sc.heatmap.values.size()) val_at = sc.heatmap.values[hi];
               }
               if (std::isfinite(val_at)) {
@@ -3552,9 +3552,11 @@ void render_two_zone_welcome(app::AppContext& ctx) {
   const auto& pal = ui::active_palette();
   ImGui::Spacing();
   ImGui::TextColored(pal.accent, "TVB-STUDIO // GRANULAR REACTIVE SCIENTIFIC WORKBENCH");
+  ImGui::PushTextWrapPos(0.0f);
   ImGui::TextColored(pal.text_dim,
                      "Compose any experiment from atomic bricks below, expand a template workflow, "
                      "or type any tool/workflow in the composer (Cmd/Ctrl+K).");
+  ImGui::PopTextWrapPos();
   ImGui::Spacing();
   ImGui::Separator();
   ImGui::Spacing();
@@ -3595,14 +3597,16 @@ void render_two_zone_welcome(app::AppContext& ctx) {
       ImGui::PushID(100 + i);
       ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.bg_panel);
       ImGui::PushStyleColor(ImGuiCol_Border, pal.border);
-      if (ImGui::BeginChild("##brick_card", ImVec2(card_w, 142.0f), ImGuiChildFlags_Borders)) {
+      if (ImGui::BeginChild("##brick_card", ImVec2(card_w, 166.0f), ImGuiChildFlags_Borders)) {
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(pal.accent, "%s", bricks[i].stage);
         ImGui::SameLine(0.0f, 5.0f);
         ImGui::TextColored(pal.text, "%s", bricks[i].title);
         ImGui::TextColored(pal.text_dim, "%s", bricks[i].tool_id);
         ImGui::Spacing();
         ImGui::TextWrapped("%s", bricks[i].detail);
-        ImGui::SetCursorPosY(108.0f);
+        ImGui::PopTextWrapPos();
+        ImGui::SetCursorPosY(std::max(132.0f, ImGui::GetCursorPosY() + 4.0f));
         ImGui::PushStyleColor(ImGuiCol_Button,
                               ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.24f));
         ImGui::PushStyleColor(ImGuiCol_Border, pal.accent);
@@ -3661,13 +3665,18 @@ void render_two_zone_welcome(app::AppContext& ctx) {
       ImGui::PushID(200 + static_cast<int>(i));
       ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.bg_panel);
       ImGui::PushStyleColor(ImGuiCol_Border, pal.border);
-      if (ImGui::BeginChild("##wf_card", ImVec2(card_w, 134.0f), ImGuiChildFlags_Borders)) {
+      if (ImGui::BeginChild("##wf_card", ImVec2(card_w, 174.0f), ImGuiChildFlags_Borders)) {
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(pal.secondary, "[%zu steps]", wf.steps.size());
         ImGui::SameLine(0.0f, 5.0f);
         ImGui::TextColored(pal.accent, "%s", wf.title.c_str());
         ImGui::TextColored(pal.text_dim, "%s", wf.id.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::BeginChild("##wf_desc", ImVec2(-1.0f, std::max(36.0f, 134.0f - ImGui::GetCursorPosY())),
+                          ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoInputs);
         ImGui::TextWrapped("%s", wf.description.c_str());
-        ImGui::SetCursorPosY(102.0f);
+        ImGui::EndChild();
+        ImGui::SetCursorPosY(140.0f);
         ImGui::PushStyleColor(ImGuiCol_Button,
                               ImVec4(pal.secondary.x, pal.secondary.y, pal.secondary.z, 0.24f));
         ImGui::PushStyleColor(ImGuiCol_Border, pal.secondary);
@@ -3692,13 +3701,16 @@ void render_two_zone_welcome(app::AppContext& ctx) {
       if (shown % cols != 0) ImGui::SameLine(0.0f, 8.0f);
       ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.bg_panel);
       ImGui::PushStyleColor(ImGuiCol_Border, pal.border);
-      if (ImGui::BeginChild("##wf_card_kit3d", ImVec2(card_w, 134.0f), ImGuiChildFlags_Borders)) {
+      if (ImGui::BeginChild("##wf_card_kit3d", ImVec2(card_w, 174.0f), ImGuiChildFlags_Borders)) {
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(pal.secondary, "[VIZ]");
         ImGui::SameLine(0.0f, 5.0f);
         ImGui::TextColored(pal.accent, "Synthetic Brain Kit + 3D");
         ImGui::TextColored(pal.text_dim, "data.create_synthetic_kit + viz.brain");
+        ImGui::Spacing();
         ImGui::TextWrapped("Create a synthetic connectome, cortical surface, sensors & live OpenGL 3D Brain viewport.");
-        ImGui::SetCursorPosY(102.0f);
+        ImGui::PopTextWrapPos();
+        ImGui::SetCursorPosY(140.0f);
         ImGui::PushStyleColor(ImGuiCol_Button,
                               ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.24f));
         ImGui::PushStyleColor(ImGuiCol_Border, pal.accent);
@@ -3745,8 +3757,18 @@ void render_center_stage(app::AppContext& ctx, float width, float height) {
   } else {
     std::string pending_delete_id;
     std::string pending_fork_id;
+    PendingSpawnCell pending_spawn;
     for (const auto* c : cells) {
-      render_cell_card(ctx, *c, c->id == ctx.focused_cell_id, &pending_delete_id, &pending_fork_id);
+      render_cell_card(ctx, *c, c->id == ctx.focused_cell_id, &pending_delete_id, &pending_fork_id, &pending_spawn);
+    }
+    if (!pending_spawn.tool_id.empty()) {
+      const std::string ncid = ctx.session.add_cell(pending_spawn.tool_id, pending_spawn.params,
+                                                    pending_spawn.after_id, true);
+      if (!ncid.empty()) {
+        ctx.focused_cell_id = ncid;
+        ctx.scroll_to_cell_id = ncid;
+        ctx.refresh_project_state();
+      }
     }
     if (!pending_fork_id.empty()) {
       fork_after_cell(ctx, pending_fork_id);

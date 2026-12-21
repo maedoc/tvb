@@ -355,10 +355,10 @@ std::vector<std::string> expected_output_types_for_tool(const std::string& tool_
     return {"Surface", "RegionMapping"};
   }
   if (tool_id == "surface.geodesic_coupling") {
-    return {"LocalConnectivity", "MatrixAnalysis"};
+    return {"LocalConnectivity", "SurfaceScalarMap"};
   }
   if (tool_id == "surface.eigenmodes") {
-    return {"MatrixAnalysis"};
+    return {"GeometricEigenmodes"};
   }
   if (tool_id == "fit.sparse_ec") {
     return {"Connectivity"};
@@ -417,6 +417,20 @@ std::vector<std::string> expected_output_types_for_tool(const std::string& tool_
 
 std::vector<std::string> effective_cell_output_types(const SessionCell& cell) {
   if (!cell.output_types.empty()) return cell.output_types;
+  if (cell.tool_id == "analyze.run" || cell.tool_id == "analyze.batch_cohort") {
+    const std::string kind = cell.params.is_object() ? cell.params.value("kind", std::string("fc")) : "fc";
+    if (kind == "fc") return {"CorrelationCoefficients"};
+    if (kind == "graph") return {"ConnectivityMeasure"};
+    if (kind == "psd") return {"FourierSpectrum"};
+    if (kind == "fcd") return {"FcdMatrix"};
+    if (kind == "coherence") return {"CoherenceSpectrum"};
+    if (kind == "wavelet") return {"WaveletCoefficients"};
+    if (kind == "pca") return {"PrincipalComponents"};
+    if (kind == "mse") return {"MultiscaleEntropy"};
+    if (kind == "kuramoto") return {"KuramotoMetastability"};
+    if (kind == "complexity") return {"EvokedComplexity"};
+    return {"MatrixAnalysis"};
+  }
   return expected_output_types_for_tool(cell.tool_id);
 }
 

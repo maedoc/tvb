@@ -39,6 +39,7 @@ export const App: React.FC = () => {
   const activeCellIds = store.session?.active_branch_cell_ids;
   const tailCellId =
     activeCellIds && activeCellIds.length > 0 ? activeCellIds[activeCellIds.length - 1] : '';
+  const focusedCell = inspectedCell ?? (tailCellId ? cellsById.get(tailCellId) ?? null : null);
 
   const openDatatypeInSession = useCallback(
     async (dt: DatatypeItem) => {
@@ -51,10 +52,10 @@ export const App: React.FC = () => {
           tailCellId,
           true
         );
+        store.setActiveTab('session');
       } else {
-        await store.actions.addCell('mosaic.configure', { conn_gid: dt.gid }, tailCellId, true);
+        store.pushToast(1, 'No Default Tool', `No session tool is registered for datatype "${typeName}".`);
       }
-      store.setActiveTab('session');
     },
     [store, tailCellId]
   );
@@ -178,6 +179,7 @@ export const App: React.FC = () => {
               onForkBranch={store.actions.forkBranch}
               onSwitchBranch={store.actions.switchBranch}
               onSetCellParam={store.actions.setCellParam}
+              onSetCellModel={store.actions.setCellModel}
               onSuggestNext={store.actions.suggestNext}
               onInspectCell={(id) => store.setSelectedCellId(id)}
               onOpenToolComposer={() => setShowComposer(true)}
@@ -295,6 +297,7 @@ export const App: React.FC = () => {
           loadModelCatalog={store.actions.modelCatalogParams}
           onSetParam={(k, v) => store.actions.setCellParam(inspectedCell.id, k, v)}
           onSetParams={(patch) => store.actions.setCellParams(inspectedCell.id, patch)}
+          onSetModel={(nextModel) => store.actions.setCellModel(inspectedCell.id, nextModel)}
           onSetBinding={(port, tgt) => store.actions.setCellBinding(inspectedCell.id, port, tgt)}
           onRun={() => store.actions.runCell(inspectedCell.id, true)}
           onClose={() => store.setSelectedCellId(null)}
@@ -345,6 +348,11 @@ export const App: React.FC = () => {
       {showLibrary && (
         <ProjectLibrarySheet
           items={store.libraryItems}
+          focusedCell={focusedCell}
+          focusedToolSpec={focusedCell ? store.toolsById.get(focusedCell.tool_id) : undefined}
+          onBindToCell={(cellId, port, gid) =>
+            store.actions.setCellBinding(cellId, port, `gid:${gid}`)
+          }
           onSpawnToolForDatatype={openDatatypeInSession}
           onClose={() => setShowLibrary(false)}
         />

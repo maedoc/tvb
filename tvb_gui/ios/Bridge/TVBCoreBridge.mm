@@ -102,6 +102,7 @@ static TVBBrainMeshPayload *TVBEmptyBrainMeshPayload(void) {
   out.triIndicesData = [NSData data];
   out.lineVerticesData = [NSData data];
   out.regionLabels = @[];
+  out.scalarLabel = @"";
   out.nStateVars = 1;
   out.samplePeriodMs = 1.0;
   return out;
@@ -252,10 +253,7 @@ static void TVBRegisterNativeIOSDownloader(void) {
 // MARK: - Helper to find ModelCatalogEntry & ModelInfo
 
 static const tvb_gui::ModelCatalogEntry *TVBFindCatalogModel(const std::string &name) {
-  for (const auto &entry : tvb_gui::builtin_model_catalog()) {
-    if (entry.name == name) return &entry;
-  }
-  return nullptr;
+  return tvb_gui::find_model_catalog_entry(name);
 }
 
 static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
@@ -289,6 +287,9 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
   std::optional<tvb_gui::TractsData> _cachedTracts;
   std::optional<tvb_gui::TimeSeriesData> _cachedTs;
   std::optional<tvb_gui::MosaicConfigData> _cachedMosaic;
+  std::optional<tvb_gui::MatrixAnalysisData> _cachedScalar;
+  std::vector<float> _scalarSlice;
+  std::string _scalarLabel;
   tvb_gui::viz::BrainMeshOptions _cachedMeshOpt;
   tvb_gui::viz::BrainMeshOutput _cachedMeshOut;
 }
@@ -297,6 +298,21 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
 @end
 
 @implementation TVBCoreBridge
+
+- (void)clearCachedMeshes {
+  std::lock_guard<std::mutex> mlk(_meshMutex);
+  _cachedSurface.reset();
+  _cachedRm.reset();
+  _cachedConn.reset();
+  _cachedSensors.reset();
+  _cachedTracts.reset();
+  _cachedTs.reset();
+  _cachedMosaic.reset();
+  _cachedScalar.reset();
+  _scalarSlice.clear();
+  _scalarLabel.clear();
+  _cachedMeshOut = {};
+}
 
 - (void)evictCachedDatatypeWithGid:(const std::string &)gid {
   if (gid.empty()) return;
@@ -308,6 +324,11 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
   if (_cachedTracts && _cachedTracts->gid.str() == gid) _cachedTracts.reset();
   if (_cachedTs && _cachedTs->gid.str() == gid) _cachedTs.reset();
   if (_cachedMosaic && _cachedMosaic->gid.str() == gid) _cachedMosaic.reset();
+  if (_cachedScalar && _cachedScalar->gid.str() == gid) {
+    _cachedScalar.reset();
+    _scalarSlice.clear();
+    _scalarLabel.clear();
+  }
 }
 
 - (nullable instancetype)initWithStorageRoot:(NSString *)storageRoot
@@ -392,6 +413,17 @@ static std::string TVBCategoryName(tvb_gui::io::DatasetCategory c) {
 
 - (BOOL)deleteProject:(int64_t)projectId error:(NSError * _Nullable * _Nullable)error {
   TVB_TRY
+  {
+    std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
+    if (projectId == _activeProjectId) {
+      if (error) {
+        *error = TVBMakeError(
+            1003,
+            "Cannot delete the active project. Switch to another project first.");
+      }
+      return NO;
+    }
+  }
   _jobs->cancel_jobs_for_project(projectId);
   auto projectStillBusy = [&]() -> bool {
     const auto snap = _jobs->queue_snapshot();
@@ -725,7 +757,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
 
 - (NSArray<TVBModelMetaInfo *> *)modelCatalog {
   TVB_TRY
-  const auto &cat = tvb_gui::builtin_model_catalog();
+  const auto cat = tvb_gui::all_model_catalog_entries();
   NSMutableArray<TVBModelMetaInfo *> *out = [NSMutableArray arrayWithCapacity:cat.size()];
   for (const auto &entry : cat) {
     TVBModelMetaInfo *m = [TVBModelMetaInfo new];
@@ -1489,6 +1521,9 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
                                            sensorsGid:(nullable NSString *)sensorsGid
                                             tractsGid:(nullable NSString *)tractsGid
                                         timeseriesGid:(nullable NSString *)timeseriesGid
+                                         scalarMapGid:(nullable NSString *)scalarMapGid
+                                          overlayMode:(nullable NSString *)overlayMode
+                                            scalarRow:(NSInteger)scalarRow
                                            mosaicJSON:(nullable NSString *)mosaicJSON
                                                  mode:(int32_t)mode
                                      splitHemispheres:(BOOL)splitHemispheres
@@ -1509,12 +1544,50 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
     }
   };
 
+  std::string om = TVBFromNS(overlayMode);
+  if (om.empty()) om = "Auto";
+  const bool suppressTs = (om == "Parcellation" || om == "ScalarMap");
+
   loadOrClear(TVBFromNS(surfaceGid), _cachedSurface, [&](const std::string &g) { return _dao->load_surface(g); });
   loadOrClear(TVBFromNS(regionMappingGid), _cachedRm, [&](const std::string &g) { return _dao->load_region_mapping(g); });
   loadOrClear(TVBFromNS(connectivityGid), _cachedConn, [&](const std::string &g) { return _dao->load_connectivity(g); });
   loadOrClear(TVBFromNS(sensorsGid), _cachedSensors, [&](const std::string &g) { return _dao->load_sensors(g); });
   loadOrClear(TVBFromNS(tractsGid), _cachedTracts, [&](const std::string &g) { return _dao->load_tracts(g); });
-  loadOrClear(TVBFromNS(timeseriesGid), _cachedTs, [&](const std::string &g) { return _dao->load_timeseries(g); });
+  if (suppressTs) {
+    _cachedTs.reset();
+  } else {
+    loadOrClear(TVBFromNS(timeseriesGid), _cachedTs, [&](const std::string &g) { return _dao->load_timeseries(g); });
+  }
+
+  _scalarSlice.clear();
+  _scalarLabel.clear();
+  const std::string smGid = TVBFromNS(scalarMapGid);
+  if (om != "Parcellation" && (om == "ScalarMap" || om == "Auto") && !smGid.empty()) {
+    loadOrClear(smGid, _cachedScalar, [&](const std::string &g) { return _dao->load_matrix_analysis(g); });
+    if (_cachedScalar && !_cachedScalar->array_data.empty()) {
+      int rows = 1;
+      int cols = static_cast<int>(_cachedScalar->array_data.size());
+      if (_cachedScalar->shape.size() >= 2 && _cachedScalar->shape[0] > 0 && _cachedScalar->shape[1] > 0) {
+        rows = static_cast<int>(_cachedScalar->shape[0]);
+        cols = static_cast<int>(_cachedScalar->shape[1]);
+      }
+      const int rr = std::clamp<int>(static_cast<int>(scalarRow), 0, rows - 1);
+      _scalarSlice.resize(static_cast<size_t>(cols));
+      for (int c = 0; c < cols; ++c) {
+        const size_t idx = static_cast<size_t>(rr) * static_cast<size_t>(cols) + static_cast<size_t>(c);
+        _scalarSlice[static_cast<size_t>(c)] =
+            (idx < _cachedScalar->array_data.size() && std::isfinite(_cachedScalar->array_data[idx]))
+                ? static_cast<float>(_cachedScalar->array_data[idx])
+                : 0.0f;
+      }
+      _scalarLabel = (static_cast<size_t>(rr) < _cachedScalar->labels.size() &&
+                      !_cachedScalar->labels[static_cast<size_t>(rr)].empty())
+                         ? _cachedScalar->labels[static_cast<size_t>(rr)]
+                         : _cachedScalar->analysis_kind;
+    }
+  } else {
+    _cachedScalar.reset();
+  }
 
   if (mosaicJSON && mosaicJSON.length > 0) {
     try { _cachedMosaic = tvb_gui::MosaicConfigData::from_json_spec(TVBFromNS(mosaicJSON)); }
@@ -1529,8 +1602,9 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   scene.connectivity = _cachedConn ? &(*_cachedConn) : nullptr;
   scene.sensors = _cachedSensors ? &(*_cachedSensors) : nullptr;
   scene.tracts = _cachedTracts ? &(*_cachedTracts) : nullptr;
-  scene.timeseries = _cachedTs ? &(*_cachedTs) : nullptr;
+  scene.timeseries = (!suppressTs && _cachedTs) ? &(*_cachedTs) : nullptr;
   scene.mosaic = _cachedMosaic ? &(*_cachedMosaic) : nullptr;
+  scene.scalar_overlay = _scalarSlice.empty() ? nullptr : &_scalarSlice;
 
   _cachedMeshOpt.mode = static_cast<tvb_gui::viz::BrainMeshMode>(std::clamp<int>(mode, 0, 3));
   _cachedMeshOpt.split_hemispheres = splitHemispheres;
@@ -1559,9 +1633,10 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   payload.boundingRadius = _cachedMeshOut.bounding_radius;
   payload.tsMin = _cachedMeshOut.ts_min;
   payload.tsMax = _cachedMeshOut.ts_max;
-  payload.nTimeSteps = _cachedTs ? static_cast<int32_t>(_cachedTs->shape[0]) : 0;
-  payload.nStateVars = _cachedTs ? static_cast<int32_t>(std::max<int64_t>(1, _cachedTs->shape[1])) : 1;
-  payload.samplePeriodMs = _cachedTs ? _cachedTs->sample_period : 1.0;
+  payload.nTimeSteps = (!suppressTs && _cachedTs) ? static_cast<int32_t>(_cachedTs->shape[0]) : 0;
+  payload.nStateVars = (!suppressTs && _cachedTs) ? static_cast<int32_t>(std::max<int64_t>(1, _cachedTs->shape[1])) : 1;
+  payload.samplePeriodMs = (!suppressTs && _cachedTs) ? _cachedTs->sample_period : 1.0;
+  payload.scalarLabel = TVBToNS(_scalarLabel);
 
   NSMutableArray<NSString *> *labels = [NSMutableArray array];
   if (_cachedConn) {
@@ -1570,6 +1645,41 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   payload.regionLabels = labels;
   return payload;
   TVB_CATCH_RETURN(TVBEmptyBrainMeshPayload())
+}
+
+- (TVBBrainMeshPayload *)buildBrainMeshWithSurfaceGid:(nullable NSString *)surfaceGid
+                                     regionMappingGid:(nullable NSString *)regionMappingGid
+                                      connectivityGid:(nullable NSString *)connectivityGid
+                                           sensorsGid:(nullable NSString *)sensorsGid
+                                            tractsGid:(nullable NSString *)tractsGid
+                                        timeseriesGid:(nullable NSString *)timeseriesGid
+                                           mosaicJSON:(nullable NSString *)mosaicJSON
+                                                 mode:(int32_t)mode
+                                     splitHemispheres:(BOOL)splitHemispheres
+                                            showEdges:(BOOL)showEdges
+                                    showRegionBorders:(BOOL)showRegionBorders
+                                        edgeThreshold:(float)edgeThreshold
+                                            timeIndex:(int32_t)timeIndex
+                                        stateVarIndex:(int32_t)stateVarIndex
+                                       selectedRegion:(int32_t)selectedRegion {
+  return [self buildBrainMeshWithSurfaceGid:surfaceGid
+                           regionMappingGid:regionMappingGid
+                            connectivityGid:connectivityGid
+                                 sensorsGid:sensorsGid
+                                  tractsGid:tractsGid
+                              timeseriesGid:timeseriesGid
+                               scalarMapGid:nil
+                                overlayMode:@"Auto"
+                                  scalarRow:0
+                                 mosaicJSON:mosaicJSON
+                                       mode:mode
+                           splitHemispheres:splitHemispheres
+                                  showEdges:showEdges
+                          showRegionBorders:showRegionBorders
+                              edgeThreshold:edgeThreshold
+                                  timeIndex:timeIndex
+                              stateVarIndex:stateVarIndex
+                             selectedRegion:selectedRegion];
 }
 
 - (nullable NSData *)updateBrainMeshColorsAtTimeIndex:(int32_t)timeIndex
@@ -1585,6 +1695,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   scene.tracts = _cachedTracts ? &(*_cachedTracts) : nullptr;
   scene.timeseries = _cachedTs ? &(*_cachedTs) : nullptr;
   scene.mosaic = _cachedMosaic ? &(*_cachedMosaic) : nullptr;
+  scene.scalar_overlay = _scalarSlice.empty() ? nullptr : &_scalarSlice;
 
   _cachedMeshOpt.scrub_time_idx = timeIndex;
   _cachedMeshOpt.state_var_idx = stateVarIndex;
@@ -1967,7 +2078,12 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
 - (void)bindWorkbenchProjectId:(int64_t)projectId {
   TVB_TRY
   std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
+  const bool projectChanged = (_activeProjectId != projectId);
   _activeProjectId = projectId;
+  if (projectChanged) {
+    if (_jobs) _jobs->request_cancel();
+    [self clearCachedMeshes];
+  }
   if (_workbench) {
     _workbench->bind_project(_dao.get(), projectId, _jobs.get());
   }
@@ -2063,6 +2179,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   TVB_TRY
   std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return @"{}";
+  [self clearCachedMeshes];
   const std::string t = TVBFromNS(title);
   _session->new_session(t.empty() ? "Untitled Session" : t);
   _session->save_to_dao(nullptr);
@@ -2074,6 +2191,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   TVB_TRY
   std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return @"{}";
+  [self clearCachedMeshes];
   std::string err;
   if (!_session->load_latest_from_dao(&err)) {
     _session->new_session("Untitled Session");
@@ -2087,6 +2205,7 @@ static std::string TVBNormalizeTypeName(const std::string &raw) {
   TVB_TRY
   std::lock_guard<std::recursive_mutex> lk(_sessionMutex);
   if (!_session) return @"{}";
+  [self clearCachedMeshes];
   std::string err;
   _session->load_from_dao(TVBFromNS(idOrPrefix), &err);
   return [self sessionSnapshotJSON];

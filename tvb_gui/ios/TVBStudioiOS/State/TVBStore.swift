@@ -29,7 +29,8 @@ final class TVBStore {
     var focusedCellId: String? = nil
     var toolSpecs: [ToolSpecModel] = []
     var toolSpecsById: [String: ToolSpecModel] = [:]
-    var workflowCount: Int = 7
+    var workflows: [WorkflowSpecModel] = []
+    var workflowCount: Int { workflows.count }
     var savedSessions: [SavedSessionSummary] = []
     var nextSuggestions: [SuggestedToolItem] = []
     var projectLibrary: [ProjectLibraryItem] = []
@@ -301,13 +302,7 @@ final class TVBStore {
     var calibrationList: [TVBDatatypeItem] { datatypes.filter { $0.typeName == "PosteriorCalibrationReport" } }
     var posteriorResultList: [TVBDatatypeItem] { datatypes.filter { $0.typeName == "PosteriorResult" } }
     var matrixAnalyses: [TVBDatatypeItem] {
-        let matrixTypes: Set<String> = [
-            "CorrelationCoefficients", "FunctionalConnectivityDynamics", "Fcd", "FcdMatrix",
-            "CrossCorrelation", "FourierSpectrum", "CoherenceSpectrum",
-            "WaveletCoefficients", "PrincipalComponents", "GraphMetrics", "ConnectivityMeasure",
-            "MultiscaleEntropy"
-        ]
-        return datatypes.filter { matrixTypes.contains($0.typeName) }
+        datatypes.filter { TVBDatatypeMatching.matches(actualType: $0.typeName, filter: "MatrixAnalysis") }
     }
 
     /// Adaptive thread cap respecting iOS thermal state.
@@ -1001,14 +996,8 @@ final class TVBStore {
             toolSpecsById = Dictionary(decoded.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         }
         let wfRaw = bridge.workbenchWorkflowsJSON()
-        if let data = wfRaw.data(using: .utf8) {
-            do {
-                if let arr = try JSONSerialization.jsonObject(with: data) as? [Any] {
-                    workflowCount = arr.count
-                }
-            } catch {
-                logger.error("Failed parsing workbenchWorkflowsJSON: \(error.localizedDescription, privacy: .public)")
-            }
+        if let decodedWf = decodeJSON([WorkflowSpecModel].self, from: wfRaw, context: "workbenchWorkflowsJSON") {
+            workflows = decodedWf
         }
     }
 
@@ -1208,10 +1197,63 @@ final class TVBStore {
         return true
     }
 
-    /// Resolve available sweepable params for a `param.space` cell (from payload or upstream Mosaic).
+    func buildBrainMesh(
+        surfaceGid: String?,
+        regionMappingGid: String?,
+        connectivityGid: String?,
+        sensorsGid: String?,
+        tractsGid: String?,
+        timeseriesGid: String?,
+        scalarMapGid: String? = nil,
+        overlayMode: String = "Auto",
+        scalarRow: Int = 0,
+        mosaicJSON: String? = nil,
+        mode: Int32,
+        splitHemispheres: Bool,
+        showEdges: Bool = true,
+        showRegionBorders: Bool = true,
+        edgeThreshold: Float = 0.2,
+        timeIndex: Int32 = 0,
+        stateVarIndex: Int32 = 0,
+        selectedRegion: Int32 = -1
+    ) -> TVBBrainMeshPayload {
+        let suppressTs = (overlayMode == "Parcellation" || overlayMode == "ScalarMap")
+        return bridge.buildBrainMesh(
+            withSurfaceGid: surfaceGid,
+            regionMappingGid: regionMappingGid,
+            connectivityGid: connectivityGid,
+            sensorsGid: sensorsGid,
+            tractsGid: tractsGid,
+            timeseriesGid: suppressTs ? nil : timeseriesGid,
+            scalarMapGid: overlayMode == "Parcellation" ? nil : scalarMapGid,
+            overlayMode: overlayMode,
+            scalarRow: scalarRow,
+            mosaicJSON: mosaicJSON,
+            mode: mode,
+            splitHemispheres: splitHemispheres,
+            showEdges: showEdges,
+            showRegionBorders: showRegionBorders,
+            edgeThreshold: edgeThreshold,
+            time: timeIndex,
+            stateVarIndex: stateVarIndex,
+            selectedRegion: selectedRegion
+        )
+    }
+
+    /// Resolve available sweepable params for a `param.space` or `fit.*` cell.
     func availableParamsForCell(_ cell: SessionCellModel) -> [AvailableParamItem] {
         let fromPayload = AvailableParamItem.parse(from: cell)
         if !fromPayload.isEmpty { return fromPayload }
+
+        if cell.tool_id.hasPrefix("fit.") {
+            let modelName = activeModelName(for: cell)
+            var out = modelCatalogParams(forModel: modelName).map {
+                AvailableParamItem(key: "model.\($0.name)", description: $0.doc, defaultVal: $0.default_val, lo: $0.lo, hi: $0.hi)
+            }
+            out.append(AvailableParamItem(key: "coupling_scale", description: "Global long-range coupling scale", defaultVal: 1.0, lo: 0.0, hi: 5.0))
+            out.append(AvailableParamItem(key: "cv", description: "Axonal conduction velocity (mm/ms)", defaultVal: 4.0, lo: 0.5, hi: 20.0))
+            return out
+        }
 
         // Fallback: load bound or latest MosaicNetwork and query availableSweepTargets
         var mosGid = ""
@@ -1343,6 +1385,29 @@ final class TVBStore {
     }
 
     func setCellParam(cellId: String, paramName: String, value: JSONValue) {
+        // Auto-sync [p_min, p_max] (or p1/p2 bounds) when a `model_param` picker changes.
+        if let cell = sessionSnapshot.cell(id: cellId),
+           let spec = toolSpecsById[cell.tool_id],
+           let pSpec = spec.params.first(where: { $0.name == paramName }),
+           pSpec.kind == "model_param",
+           let newParamName = value.stringValue, !newParamName.isEmpty {
+            let modelName = activeModelName(for: cell)
+            if let meta = modelCatalogParams(forModel: modelName).first(where: { $0.name == newParamName }) {
+                var patch: [String: JSONValue] = [paramName: value]
+                if paramName == "param_name" {
+                    patch["p_min"] = .double(meta.lo)
+                    patch["p_max"] = .double(meta.hi)
+                } else if paramName == "param1" {
+                    patch["p1_min"] = .double(meta.lo)
+                    patch["p1_max"] = .double(meta.hi)
+                } else if paramName == "param2" {
+                    patch["p2_min"] = .double(meta.lo)
+                    patch["p2_max"] = .double(meta.hi)
+                }
+                setCellParams(cellId: cellId, patch: patch)
+                return
+            }
+        }
         bridge.sessionSetCellParam(cellId, paramName: paramName, valueJSON: value.toJSONString())
         reloadSessionSnapshot()
         refreshAll()
@@ -1405,6 +1470,19 @@ final class TVBStore {
                     patch["param2"] = .string(p1.name)
                     patch["p2_min"] = .double(p1.lo)
                     patch["p2_max"] = .double(p1.hi)
+                }
+            }
+        } else if toolId.hasPrefix("fit.") {
+            let catalogParams = modelCatalogParams(forModel: model)
+            if let first = catalogParams.first, let cell = sessionSnapshot.cell(id: cellId) {
+                let names = Set(catalogParams.map(\.name))
+                for k in ["param0_key", "param1_key", "param_path"] {
+                    if let cur = cell.params[k]?.stringValue, cur.hasPrefix("model.") {
+                        let sub = String(cur.dropFirst(6))
+                        if !names.contains(sub) {
+                            patch[k] = .string("model.\(first.name)")
+                        }
+                    }
                 }
             }
         } else {
@@ -1509,12 +1587,7 @@ final class TVBStore {
                         else if type == "AmortizedPosterior" { selectedPosteriorGid = gid }
                         else if type == "PosteriorCalibrationReport" { selectedCalibrationGid = gid }
                         else if type == "PosteriorResult" { selectedPosteriorResultGid = gid }
-                        else if type == "CorrelationCoefficients" || type == "FunctionalConnectivityDynamics" ||
-                                    type == "Fcd" || type == "FcdMatrix" ||
-                                    type == "FourierSpectrum" || type == "WaveletCoefficients" ||
-                                    type == "PrincipalComponents" || type == "GraphMetrics" ||
-                                    type == "ConnectivityMeasure" || type == "MultiscaleEntropy" ||
-                                    type == "CrossCorrelation" || type == "CoherenceSpectrum" {
+                        else if TVBDatatypeMatching.matches(actualType: type, filter: "MatrixAnalysis") {
                             selectedMatrixGid = gid
                         }
                     }
