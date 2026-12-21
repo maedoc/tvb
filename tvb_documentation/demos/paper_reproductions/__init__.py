@@ -75,4 +75,13 @@ __all__ = [
     "shafiei2023",
     "alamia2019",
     "peters2020",
+    "aristides2026",
+    "clusella2023",
+    "cabral2022",
+    "dong2025",
+    "piccinini2025",
+    "overwiening2024",
+    "sacha2025",
+    "jin2024",
+    "ranjan2024",
 ]

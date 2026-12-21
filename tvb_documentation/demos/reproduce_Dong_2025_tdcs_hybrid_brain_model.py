@@ -1,0 +1,194 @@
+# ---
+# jupyter:
+#   jupytext:
+#     formats: ipynb,py:percent
+#     text_representation:
+#       extension: .py
+#       format_name: percent
+#       format_version: '1.3'
+#       jupytext_version: 1.19.5
+#   kernelspec:
+#     display_name: Python 3
+#     language: python
+#     name: python3
+# ---
+
+# %% [markdown]
+# # Reproducing Dong et al. (2025): tDCS Hybrid Brain Model on DK-68
+#
+# **Citation**: Dong, Y., Wei, J., Peng, S., Wu, X., Xu, Y., Feng, J., Zhang, J., Jirsa, V., & Xiang, J. (2025).
+# *Effects of tDCS of the DLPFC on brain networks: A hybrid brain modeling study.*
+# **PLOS Computational Biology**, 21(9), e1013486.
+# DOI: [10.1371/journal.pcbi.1013486](https://doi.org/10.1371/journal.pcbi.1013486).
+#
+# **License Note**: Paper is **CC-BY 4.0**. Upstream data/code from
+# [`dyqdyqonetwo/tDCS-HBM`](https://github.com/dyqdyqonetwo/tDCS-HBM) has no explicit repository
+# `LICENSE` file (`MFMem_rfMRI_mfm_ode1.m` carries a CBIG MIT header).
+#
+# ## Mathematical Formulation (Deco 2013 Dynamic Mean-Field + tDCS E-field Bias)
+# Each Desikan–Killiany region $k \in \{1,\dots,68\}$ follows TVB's stock `models.ReducedWongWang`:
+#
+# $$x_k = w J_N S_k + J_N G \sum_j C_{kj} S_j + I_{0} + \alpha E^{\mathrm{normal}}_k, \qquad
+# H(x_k) = \frac{a x_k - b}{1 - \exp\big(-d(a x_k - b)\big)}, \qquad
+# \dot{S}_k = -\frac{S_k}{\tau_s} + \gamma_s (1 - S_k) H(x_k) + \sigma \xi_k(t).$$
+#
+# **Implementation Note**: The paper's `Step1_tDCS_HBM_V.m` sets `Si = 0.13 * V` (`V` = SimNIBS normal E-field)
+# and `MFMem_rfMRI_mfm_ode1.m` documents the external stimulation current `I` inside `x` (nA). In TVB's
+# millisecond units: `a = 0.27`, `b = 0.108`, `d = 154.0`, `gamma = 0.641`, `tau_s = 100.0`, `J_N = 0.2609`,
+# and `Linear(a=G)` coupling. We inject the biophysically consistent external current bias
+# $I_{0,k} = I_0 + \alpha V_k$ directly into `ReducedWongWang.I_o` (rather than adding `Si` per 1 ms step to $S$,
+# which appears in the upstream MATLAB loop script).
+#
+# ## Paper vs. Demo Scope
+# | Aspect | Dong et al. (2025) | This Demo |
+# |---|---|---|
+# | Connectome & target FC | Bundled DK-68 `SC` (max scaled to `0.2`), `FC_emp`, `Para_E` | Identical cached `dyqdyqonetwo/tDCS-HBM` bundle |
+# | E-field montages | SimNIBS `F3a-Fp2c` & `F4a-Fp1c` normal fields (`V`) | Both montages across nominal ($\alpha=0.13$) & high-dose ($\alpha=1.0$) |
+# | Hemodynamics | Friston/Stephan BW ODE (`TR = 0.72 s`) | `apply_balloon_windkessel(..., preset="stephan2007_3t", tr_ms=720.0)` |
+# | Trials & runtime | 30 trials × 14.4 min (MATLAB) | 6-condition C++ `nb.sweep` (200 s each) + 180 s pre/during/post run |
+
+# %% [markdown]
+# ## 1. Load DK-68 Structural Connectome, Empirical FC, Pre-Fitted `Para_E`, and SimNIBS E-Fields
+
+# %%
+import matplotlib.pyplot as plt
+import numpy as np
+from tvb.simulator import integrators, models, monitors
+from tvb.simulator.backend.cpp import notebook as nb
+from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork, intra
+from tvb.simulator.mosaic.coupling import Linear
+
+from paper_reproductions import dong2025 as d25
+
+data = d25.load_dong2025_dataset()
+sc = data["sc"]
+lengths_mm = data["lengths_mm"]
+fc_emp = data["fc_emp"]
+w_self, i0_base, g_cpl, sigma_m = [float(x) for x in data["para_e"]]
+v_f3 = data["v_f3a_fp2c"]
+v_f4 = data["v_f4a_fp1c"]
+n_nodes = sc.shape[0]
+
+print(f"Source: {data['source']} | SC: {sc.shape} (max={sc.max():.3f}) | FC_emp: {fc_emp.shape}")
+print(f"Para_E -> w={w_self:.5f}, I0={i0_base:.5f} nA, G={g_cpl:.4f}, sigma={sigma_m:.5f}")
+print(f"F3a-Fp2c V range: [{v_f3.min():.4f}, {v_f3.max():.4f}] | F4a-Fp1c V range: [{v_f4.min():.4f}, {v_f4.max():.4f}]")
+
+fig_in = d25.plot_inputs(data)
+plt.show()
+
+# %% [markdown]
+# ## 2. Build Stock TVB `ReducedWongWang` Mosaic & Run Bilateral Montage `nb.sweep`
+#
+# We explicitly configure `models.ReducedWongWang` with the paper's pre-fitted `Para_E`,
+# coupled via `Linear(a=G)` on the DK-68 `SC`, and sweep `ctx.I_o` across **Sham**,
+# **left DLPFC (`F3a-Fp2c`)**, and **right DLPFC (`F4a-Fp1c`)** at nominal ($\alpha=0.13$),
+# moderate ($\alpha=0.5$), and amplified ($\alpha=1.0$) field-to-current coupling.
+
+# %%
+noise_var_tvb = 0.5 * (sigma_m ** 2) * 1e-3  # match sqrt(2 * nsig * dt_ms) with dt=1 ms
+rww_model = models.ReducedWongWang(
+    a=np.array([0.27]),
+    b=np.array([0.108]),
+    d=np.array([154.0]),
+    gamma=np.array([0.641]),
+    tau_s=np.array([100.0]),
+    w=np.array([w_self]),
+    J_N=np.array([0.2609]),
+    I_o=np.full(n_nodes, i0_base, dtype=np.float64),
+)
+ctx_sn = Subnetwork(
+    name="ctx",
+    model=rww_model,
+    scheme=integrators.EulerStochastic(
+        dt=1.0,
+        noise=integrators.noise.Additive(nsig=np.array([noise_var_tvb]), noise_seed=42),
+    ),
+    nnodes=n_nodes,
+    monitors=[monitors.TemporalAverage(period=40.0)],
+)
+ctx_sn.projections = [
+    intra(ctx_sn, "S", "S", weights=sc, lengths=np.zeros_like(sc), cv=1000.0, coupling=Linear(a=g_cpl))
+]
+nets = NetworkSet(subnets=[ctx_sn]).configure()
+
+conditions = [
+    {"label": "Sham", "montage": "Sham", "alpha": 0.0, "v": np.zeros(n_nodes)},
+    {"label": "F3 (0.13)", "montage": "F3a-Fp2c", "alpha": 0.13, "v": v_f3},
+    {"label": "F3 (0.50)", "montage": "F3a-Fp2c", "alpha": 0.50, "v": v_f3},
+    {"label": "F3 (1.00)", "montage": "F3a-Fp2c", "alpha": 1.00, "v": v_f3},
+    {"label": "F4 (0.13)", "montage": "F4a-Fp1c", "alpha": 0.13, "v": v_f4},
+    {"label": "F4 (1.00)", "montage": "F4a-Fp1c", "alpha": 1.00, "v": v_f4},
+]
+io_sweep = np.stack([i0_base + c["alpha"] * c["v"] for c in conditions], axis=0)
+ic_s = np.full((1, n_nodes, 1), 0.1, dtype=np.float32)
+
+sweep_res = nb.sweep(
+    nets,
+    simulation_length=200000.0,
+    burn_in_ms=20000.0,
+    monitor_period_ms=40.0,
+    initial_states=[ic_s],
+    seed=42,
+    device="cpu",
+    **{"ctx.I_o": io_sweep},
+)
+s_traces = np.asarray(sweep_res.tavg["ctx"], dtype=np.float64)
+print(f"nb.sweep elapsed: {sweep_res.elapsed:.2f} s | S trace shape: {s_traces.shape}")
+
+# %% [markdown]
+# ## 3. Balloon–Windkessel BOLD, FC Reorganization, Metastability & Complexity (Figs. 2–6)
+
+# %%
+rows = d25.summarize_sweep_conditions(s_traces, conditions, fc_emp=fc_emp, sample_dt_ms=40.0, tr_s=0.72)
+print(f"{'Condition':12s} | {'r(FC_emp)':9s} | {'mean FC':7s} | {'Sync R':6s} | {'Meta':6s} | {'FCD med':7s} | {'SpecEnt':7s} | {'LZC':6s}")
+for r in rows:
+    print(
+        f"{r['label']:12s} | {r['fc_corr']:9.4f} | {r['mean_fc']:7.4f} | {r['sync_kuramoto']:6.3f} | "
+        f"{r['meta_kuramoto']:6.3f} | {r['fcd_med']:7.3f} | {r['spec_ent']:7.3f} | {r['lzc']:6.3f}"
+    )
+
+fig_res = d25.plot_montage_results(rows, v_f3=v_f3, v_f4=v_f4, sc=sc)
+plt.show()
+
+# %% [markdown]
+# ## 4. Piecewise Pre / During / Post Stimulation Protocol (`F3a-Fp2c`, Fig. 4)
+#
+# To observe the transient onset and recovery dynamics around a 60 s stimulation window,
+# we chain three contiguous TVB `mosaic` epochs (`60 s pre → 60 s ON → 60 s post`) and compare
+# matched-seed stimulated vs. sham BOLD trajectories across anodal (`+E`), cathodal (`−E`), and whole-brain ROIs.
+
+# %%
+def run_three_epoch(alpha_dur: float, seed: int = 42):
+    """Chain pre / during / post ReducedWongWang epochs carrying final state forward."""
+    io_epochs = [i0_base, i0_base + alpha_dur * v_f3, i0_base]
+    cur_ic = np.full((1, n_nodes, 1), 0.1, dtype=np.float32)
+    segs = []
+    for io_val in io_epochs:
+        m = models.ReducedWongWang(
+            a=np.array([0.27]), b=np.array([0.108]), d=np.array([154.0]),
+            gamma=np.array([0.641]), tau_s=np.array([100.0]), w=np.array([w_self]),
+            J_N=np.array([0.2609]), I_o=np.broadcast_to(io_val, (n_nodes,)).astype(np.float64),
+        )
+        sn = Subnetwork(
+            name="ctx", model=m,
+            scheme=integrators.EulerStochastic(
+                dt=1.0, noise=integrators.noise.Additive(nsig=np.array([noise_var_tvb]), noise_seed=seed),
+            ),
+            nnodes=n_nodes, monitors=[monitors.TemporalAverage(period=40.0)],
+        )
+        sn.projections = [intra(sn, "S", "S", weights=sc, lengths=np.zeros_like(sc), cv=1000.0, coupling=Linear(a=g_cpl))]
+        sim = Simulator(nets=NetworkSet(subnets=[sn]).configure(), simulation_length=60000.0, backend="cpp").configure()
+        sim.run(initial_conditions=[cur_ic])
+        _, y_out = sim.local_results["ctx"][0]
+        segs.append(np.asarray(y_out[:, 0, :, 0], dtype=np.float64))
+        cur_ic = np.asarray(y_out[-1:, 0, :, :], dtype=np.float32).reshape(1, n_nodes, 1)
+    return np.vstack(segs)
+
+
+s_sham_3ep = run_three_epoch(alpha_dur=0.0, seed=42)
+s_stim_3ep = run_three_epoch(alpha_dur=1.0, seed=42)
+bold_sham_3ep = d25.neural_to_bold(s_sham_3ep, dt_ms=40.0, tr_ms=720.0)
+bold_stim_3ep = d25.neural_to_bold(s_stim_3ep, dt_ms=40.0, tr_ms=720.0)
+t_s_3ep = np.arange(bold_stim_3ep.shape[0]) * 0.72
+fig_3ep = d25.plot_pre_during_post(t_s_3ep, bold_stim_3ep, bold_sham_3ep, v_f3, stim_window_s=(60.0, 120.0))
+plt.show()
