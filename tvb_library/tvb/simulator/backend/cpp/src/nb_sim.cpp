@@ -23,6 +23,9 @@
 // (ExecutionContext, Diagnostics, Subnet/Network/Monitor specs, CompiledNetwork,
 // MonitorPlan, IrRunner, MosaicBuilder, ParamBindingTable, NetworkSession).
 
+/// @file nb_sim.cpp
+/// @brief Nanobind bindings for TVB v2 IR network specs, monitor plans, and @ref IrRunner.
+
 #include "nb_binding_common.hpp"
 
 #include "../tvb_rng.hpp"
@@ -66,6 +69,7 @@ struct PyDiagnosticCallback {
 
 namespace nb = nanobind;
 
+/// @brief Register simulation spec, compilation, and `IrRunner` bindings on @p m_ir.
 void bind_sim(nanobind::module_ &m_ir) {
   using namespace nb_detail;
   using ::tvb::make_owned_array;

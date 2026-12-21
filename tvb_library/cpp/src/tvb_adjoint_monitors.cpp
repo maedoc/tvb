@@ -20,6 +20,9 @@
 // When using The Virtual Brain for scientific publications, please cite it as explained here:
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
+/// @file tvb_adjoint_monitors.cpp
+/// @brief Reverse-mode adjoint pullback implementations for TVB monitor engines.
+
 #include "tvb/fit/tvb_adjoint.hpp"
 
 #include <algorithm>

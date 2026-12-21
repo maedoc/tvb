@@ -25,8 +25,12 @@
 
 #include <cstdint>
 
+/// @file tvb_sbi.cpp
+/// @brief Compilation unit exporting the SBI module ABI version symbol.
+
 namespace tvb::sbi {
 
+/// @brief Return the compiled SBI module IR ABI version.
 uint32_t sbi_abi_version() noexcept {
   return ::tvb::ir::kIrVersion;
 }

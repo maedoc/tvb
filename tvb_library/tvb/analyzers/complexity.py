@@ -117,15 +117,38 @@ def _pcist_select_components(
     return proj[(rms_resp / rms_base) > float(min_snr)]
 
 
-def _transition_curve(seg: np.ndarray, eps_grid: np.ndarray) -> np.ndarray:
+def _uniform_searchsorted_left(
+    vals: np.ndarray,
+    eps_grid: np.ndarray,
+    inv_step: float,
+) -> np.ndarray:
+    """O(1) left-side bucket lookup on uniform ``[0, max_d]`` grid matching ``np.searchsorted``."""
+    n_e = eps_grid.size
+    last = n_e - 1
+    idx = np.ceil(vals * inv_step).astype(np.intp)
+    np.clip(idx, 0, n_e, out=idx)
+    clamped_hi = np.minimum(idx, last)
+    bump_up = (idx < n_e) & (eps_grid[clamped_hi] < vals)
+    idx += bump_up
+    clamped_lo = np.maximum(idx - 1, 0)
+    bump_dn = (idx > 0) & (vals <= eps_grid[clamped_lo])
+    idx -= bump_dn
+    return idx
+
+
+def _transition_curve(
+    seg: np.ndarray,
+    eps_grid: np.ndarray,
+    inv_step: float,
+) -> np.ndarray:
     """Exact transition-count curve across all ``eps_grid`` in one O(n^2) pass."""
     d = np.abs(seg[:, None] - seg[None, :])
     d0 = d[:, :-1]
     d1 = d[:, 1:]
     lo = np.minimum(d0, d1).ravel()
     hi = np.maximum(d0, d1).ravel()
-    idx_lo = np.searchsorted(eps_grid, lo, side="left")
-    idx_hi = np.searchsorted(eps_grid, hi, side="left")
+    idx_lo = _uniform_searchsorted_left(lo, eps_grid, inv_step)
+    idx_hi = _uniform_searchsorted_left(hi, eps_grid, inv_step)
     n_e = eps_grid.size
     diff = (
         np.bincount(idx_lo, minlength=n_e + 1)
@@ -148,9 +171,11 @@ def _pcist_component_delta(
     span_b = float(np.ptp(sb)) if sb.size else 0.0
     span_r = float(np.ptp(sr)) if sr.size else 0.0
     max_d = max(span_b, span_r, 1e-12)
-    eps_grid = np.linspace(0.0, max_d, max(8, int(n_steps)))
-    tb = _transition_curve(sb, eps_grid)
-    tr = _transition_curve(sr, eps_grid)
+    n_e = max(8, int(n_steps))
+    eps_grid = np.linspace(0.0, max_d, n_e)
+    inv_step = float(n_e - 1) / max_d
+    tb = _transition_curve(sb, eps_grid, inv_step)
+    tr = _transition_curve(sr, eps_grid, inv_step)
     vals = (tr - float(k) * tb) * float(max(1, t_resp.size))
     return float(max(0.0, np.max(vals)))
 
@@ -163,22 +188,39 @@ def compute_pcist(
     min_snr: float = 1.1,
     k: float = 1.2,
     n_steps: int = 40,
+    *,
+    time_axis: Optional[int] = None,
 ) -> float:
     """Compute vectorized Comolatti et al. (2019) state-transition ``PCIst``.
 
     Parameters
     ----------
     evoked : ndarray, shape ``(T, C)`` or ``(C, T)``
-        Trial-averaged evoked signal. Axis matching ``len(base_mask)`` is time.
+        Trial-averaged evoked signal. Axis matching ``len(base_mask)`` is time
+        unless disambiguated via ``time_axis`` (recommended for square arrays).
     base_mask, resp_mask : bool ndarray of length ``T``
         Boolean masks selecting baseline and response time samples.
     """
     arr = np.asarray(evoked, dtype=np.float64)
     b_mask = np.asarray(base_mask, dtype=bool)
     r_mask = np.asarray(resp_mask, dtype=bool)
+    if b_mask.ndim != 1 or r_mask.ndim != 1 or b_mask.shape != r_mask.shape:
+        raise ValueError(
+            f"base_mask {b_mask.shape} and resp_mask {r_mask.shape} must be 1-D arrays of equal length."
+        )
     if arr.ndim == 1:
         arr = arr[:, None]
-    sig_tc = arr.T if arr.shape[0] == b_mask.size else arr
+    elif arr.ndim != 2:
+        raise ValueError(f"Expected 1-D or 2-D evoked array, got shape {arr.shape}.")
+    if time_axis is not None:
+        ax = int(time_axis) % 2
+        sig_tc = arr.T if ax == 0 else arr
+    else:
+        sig_tc = arr.T if arr.shape[0] == b_mask.size else arr
+    if sig_tc.shape[1] != b_mask.size:
+        raise ValueError(
+            f"No axis of evoked shape {arr.shape} matches mask length {b_mask.size}."
+        )
     t_base = np.flatnonzero(b_mask)
     t_resp = np.flatnonzero(r_mask)
     if t_base.size < 4 or t_resp.size < 4:

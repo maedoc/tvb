@@ -324,12 +324,12 @@ def _run_single_modality_sweep(
     mon = [monitors.TemporalAverage(period=20.0)]
     pgrid = {"dg": dg_vals, "da": da_vals}
     t0 = time.perf_counter()
-    res_v = sweep(net, int(duration_ms), params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="vulkan:0")
+    res_v = sweep(net, int(duration_ms), params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="vulkan:0", seed=42)
     t_vul = time.perf_counter() - t0
     t_cpu = float("nan")
     if benchmark_cpu:
         t0 = time.perf_counter()
-        sweep(net, int(duration_ms), params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="cpu-openmp")
+        sweep(net, int(duration_ms), params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="cpu-openmp", seed=42)
         t_cpu = time.perf_counter() - t0
     if res_v.grid_shape is None:
         raise RuntimeError("Expected sweep(grid=True) to propagate grid_shape.")
@@ -366,7 +366,7 @@ def run_vulkan_2d_sweeps(
     sweep(
         net, 200, params={"dg": dg_vals[:2]},
         derived={"wc.g_node": lambda p: np.clip(BASE_G + np.asarray(p["dg"])[:, None] * ones[None, :], G_BOUNDS[0], G_BOUNDS[1])},
-        grid=False, initial_states=[ic], monitors=[monitors.TemporalAverage(period=20.0)], device="vulkan:0",
+        grid=False, initial_states=[ic], monitors=[monitors.TemporalAverage(period=20.0)], device="vulkan:0", seed=42,
     )
 
     specs = (

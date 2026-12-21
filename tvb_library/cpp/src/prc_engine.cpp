@@ -26,8 +26,12 @@
 
 #include <cstdint>
 
+/// @file prc_engine.cpp
+/// @brief Compilation unit exporting the phase response curve (PRC) engine ABI version symbol.
+
 namespace tvb::ir::bifurcation {
 
+/// @brief Return the compiled PRC engine IR ABI version.
 uint32_t prc_engine_abi_version() noexcept {
   return ::tvb::ir::kIrVersion;
 }

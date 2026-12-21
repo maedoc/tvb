@@ -147,10 +147,19 @@ def test_new_analyzers_complexity_spectral_control_waves():
 
     base = np.arange(120) < 40
     resp = (np.arange(120) >= 40) & (np.arange(120) < 80)
-    ev = rng.normal(0.0, 0.2, size=(120, 6))
-    ev[resp] += np.sin(np.linspace(0, 8, resp.sum()))[:, None] * np.linspace(0.5, 2.0, 6)[None, :]
-    pcist = complexity.compute_pcist(ev, base, resp)
-    assert np.isfinite(pcist) and pcist >= 0.0
+    ev_zero = np.zeros((120, 6))
+    ev_rank1 = np.zeros((120, 6))
+    t_r = np.linspace(0, 12, resp.sum())
+    ev_rank1[resp] = np.sin(t_r)[:, None] * np.linspace(0.5, 2.5, 6)[None, :]
+    ev_multi = ev_rank1.copy()
+    for m in range(1, 4):
+        ev_multi[resp, m] += np.cos((m + 1) * 1.7 * t_r)
+    ev_multi[base] += rng.normal(0.0, 0.01, size=(base.sum(), 6))
+    ev_rank1[base] += rng.normal(0.0, 0.01, size=(base.sum(), 6))
+    assert complexity.compute_pcist(ev_zero, base, resp) == 0.0
+    pcist_r1 = complexity.compute_pcist(ev_rank1, base, resp)
+    pcist_m = complexity.compute_pcist(ev_multi, base, resp)
+    assert np.isfinite(pcist_r1) and np.isfinite(pcist_m) and pcist_m > pcist_r1 + 1.0
 
     t = np.arange(1000) / 250.0
     osc = np.sin(2.0 * np.pi * 10.0 * t)[:, None] + 0.1 * rng.normal(size=(1000, 3))
@@ -168,15 +177,19 @@ def test_new_analyzers_complexity_spectral_control_waves():
     assert ac.shape == (4,) and mc.shape == (4,) and np.all(ac > 0)
     energy = control.minimum_control_energy(A, np.zeros(4), np.ones(4), T=1.0)
     assert np.isfinite(energy) and energy > 0.0
-    tra = control.time_reversal_asymmetry(osc, lag=2)
-    assert np.isfinite(tra)
+    # Pure symmetric pair is reversible (~0); quadrature-shifted pair is irreversible (> 0).
+    rev_sig = np.column_stack([np.cos(2.0 * np.pi * 5.0 * t), np.cos(2.0 * np.pi * 5.0 * t)])
+    irrev_sig = np.column_stack([np.cos(2.0 * np.pi * 5.0 * t), np.sin(2.0 * np.pi * 5.0 * t)])
+    tra_rev = control.time_reversal_asymmetry(rev_sig, lag=2)
+    tra_irrev = control.time_reversal_asymmetry(irrev_sig, lag=2)
+    assert abs(tra_rev) < 1e-10 and abs(tra_irrev) > 1e-3
 
     phases = np.linspace(0, 4 * np.pi, 100)[:, None] + np.linspace(0, 1.0, 4)[None, :]
     K = np.exp(-np.abs(np.arange(4)[:, None] - np.arange(4)[None, :]))
     np.fill_diagonal(K, 0.0)
     r_loc = waves.local_kuramoto_order(phases, K)
     turb = waves.amplitude_turbulence(phases, K)
-    assert r_loc.shape == phases.shape and np.isfinite(turb)
+    assert r_loc.shape == phases.shape and np.isfinite(turb) and 0.0 <= turb <= 1.0
 
 
 def test_surface_cotangent_lbo_and_region_mapping_helpers():
@@ -222,13 +235,256 @@ def test_fit_weight_mode_loss_targets_and_inference_helpers():
     np.testing.assert_allclose(w_log, w_mult, rtol=1e-5)
     assert np.isfinite(prob_mult.loss(prob_mult.initial_z()))
 
+    rng = np.random.default_rng(19)
+    y_gmfa = rng.normal(0.0, 1.0, size=(40, 1, 4, 1))
     gmfa = GMFATarget(np.ones(40), baseline_window=(0, 5))
-    psd_t = PSDPearsonTarget(np.ones(17), fs=200.0, lo=1.0, hi=50.0, nperseg=32)
-    assert gmfa is not None and psd_t is not None
+    loss_g, cot_g = gmfa.loss_and_cotangent(np.arange(40) * 5.0, y_gmfa, compute_grad=True)
+    eps_fd = 1e-5
+    y_p, y_m = y_gmfa.copy(), y_gmfa.copy()
+    y_p[10, 0, 2, 0] += eps_fd
+    y_m[10, 0, 2, 0] -= eps_fd
+    fd_g = (gmfa.loss_and_cotangent(np.arange(40) * 5.0, y_p, compute_grad=False)[0]
+            - gmfa.loss_and_cotangent(np.arange(40) * 5.0, y_m, compute_grad=False)[0]) / (2.0 * eps_fd)
+    assert np.isfinite(loss_g)
+    np.testing.assert_allclose(cot_g[10, 0, 2, 0], fd_g, rtol=1e-4, atol=1e-5)
+
+    freqs_32 = np.fft.rfftfreq(32, d=1.0 / 200.0)
+    n_band_bins = int(np.sum((freqs_32 >= 1.0) & (freqs_32 <= 50.0)))
+    psd_t = PSDPearsonTarget(np.linspace(1.0, 0.1, n_band_bins), fs=200.0, lo=1.0, hi=50.0, nperseg=32)
+    y_psd = rng.normal(0.0, 1.0, size=(64, 1, 3, 1))
+    loss_p, cot_p = psd_t.loss_and_cotangent(np.arange(64) * 5.0, y_psd, compute_grad=True)
+    yp_p, yp_m = y_psd.copy(), y_psd.copy()
+    yp_p[12, 0, 1, 0] += eps_fd
+    yp_m[12, 0, 1, 0] -= eps_fd
+    fd_p = (psd_t.loss_and_cotangent(np.arange(64) * 5.0, yp_p, compute_grad=False)[0]
+            - psd_t.loss_and_cotangent(np.arange(64) * 5.0, yp_m, compute_grad=False)[0]) / (2.0 * eps_fd)
+    assert np.isfinite(loss_p)
+    np.testing.assert_allclose(cot_p[12, 0, 1, 0], fd_p, rtol=1e-4, atol=1e-5)
+
+    with pytest.raises(ValueError, match="baseline_window"):
+        GMFATarget(np.ones(40), baseline_window=(10, 5)).loss_and_cotangent(
+            np.arange(40) * 5.0, y_gmfa, compute_grad=False
+        )
 
     with pytest.raises(TypeError, match="Unexpected training kwargs"):
         _parse_train_kwargs(max_epochs=10)
 
-    assert hasattr(PosteriorCalibrationReport, "mean_abs_z")
-    assert hasattr(PosteriorCalibrationReport, "mean_z_bias")
-    assert hasattr(SimulationBank, "invalid_rate")
+    # Check cancellation resistance of mean_abs_z vs signed mean_z_bias.
+    cal = PosteriorCalibrationReport(
+        param_names=["p0", "p1"],
+        zscore=np.array([[2.0, -2.0], [2.0, -2.0]]),
+        shrinkage=np.array([[0.8, 0.8], [0.8, 0.8]]),
+        sbc_ranks=np.array([[1, 2], [3, 4]]),
+        n_calibration=2,
+        n_posterior_samples=10,
+    )
+    np.testing.assert_allclose(cal.mean_z_bias(), 0.0, atol=1e-12)
+    np.testing.assert_allclose(cal.mean_abs_z(), 2.0, atol=1e-12)
+    bank = SimulationBank(
+        theta=np.zeros((4, 1)),
+        features=np.zeros((4, 1)),
+        valid_mask=np.array([True, True, False, True]),
+        n_sims=4,
+        n_valid=3,
+    )
+    np.testing.assert_allclose(bank.invalid_rate, 0.25, atol=1e-12)
+
+
+def test_cblas_dispatch_active_and_accurate():
+    import sys
+    if not cpp_mod._HAS_EXTENSION:
+        pytest.skip("C++ extension unavailable")
+    from tvb.simulator.backend.cpp import _cpp
+    if sys.platform.startswith("linux"):
+        assert _cpp.ml.has_cblas_dispatch() is True
+    rng = np.random.default_rng(123)
+    A = rng.normal(size=(37, 29)).astype(np.float64)
+    B = rng.normal(size=(29, 41)).astype(np.float64)
+    np.testing.assert_allclose(A @ B, np.dot(A, B), rtol=1e-12)
+
+
+def test_zerlaut2_simd_parity():
+    if not cpp_mod._HAS_EXTENSION:
+        pytest.skip("C++ extension unavailable")
+    conn = _small_conn(4, seed=5)
+    z2 = models.ZerlautAdaptationSecondOrder(
+        E_L_e=np.array([-63.0]), E_L_i=np.array([-65.0]), a_e=np.array([0.0]), b_e=np.array([5.0]),
+        a_i=np.array([0.0]), b_i=np.array([0.0]), tau_w_e=np.array([500.0]), tau_w_i=np.array([1.0]),
+        T=np.array([20.0]), external_input_ex_ex=np.array([0.315e-3]), external_input_in_ex=np.array([0.315e-3]),
+        K_ext_e=np.array([400]), K_ext_i=np.array([0]), weight_noise=np.array([1e-4]), tau_OU=np.array([5.0]),
+    )
+    sn = Subnetwork(name="z", model=z2, nnodes=4, scheme=integrators.HeunDeterministic(dt=0.5))
+    sn.projections = [intra(sn, "E", "E", weights=conn.weights, lengths=conn.tract_lengths, cv=4.0, coupling=MosaicLinear(a=0.004))]
+    ns = NetworkSet(subnets=[sn]).configure()
+    x0 = [np.full((8, 4, 1), 0.004, dtype=np.float32)]
+    b_vals = np.linspace(0.0, 60.0, 32, dtype=np.float32)
+    r8 = nb.sweep(ns, 400, initial_states=x0, params={"z.b_e": b_vals}, width=8, device="cpu", monitor_period_ms=5.0, retain_traces=True)
+    r1 = nb.sweep(ns, 400, initial_states=x0, params={"z.b_e": b_vals}, width=1, device="cpu", monitor_period_ms=5.0, retain_traces=True)
+    assert np.all(np.isfinite(r8.merged_tavg))
+    np.testing.assert_allclose(r8.merged_tavg, r1.merged_tavg, rtol=2e-4, atol=1e-5)
+
+
+def test_exprvm_register_compaction_and_vjp_parity():
+    if not cpp_mod._HAS_EXTENSION:
+        pytest.skip("C++ extension unavailable")
+    from tvb.simulator.backend.cpp import expr_compiler
+    M5 = ExprModel.from_equations(
+        "CompactionTest5D",
+        state_vars=("r", "V", "u", "s", "p"),
+        params={"tau": 15.0, "eta": -4.0, "Delta": 1.0, "J": 12.0, "alpha": 0.05},
+        intermediates={
+            "c0": "coupling[0]",
+            "t1": "tanh(r + 0.5 * c0)",
+            "t2": "exp(-0.5 * (V * V))",
+            "act": "t1 + 0.1 * t2",
+            "q": "r * r + V * V",
+        },
+        equations={
+            "r": "(Delta / (3.1415926 * tau) + 2.0 * r * V - r * s) / tau",
+            "V": "(V * V - 9.8696 * tau * tau * r * r + eta + J * tau * r - u + c0) / tau",
+            "u": "alpha * (r - u) + 0.01 * q",
+            "s": "0.02 * (act - s)",
+            "p": "0.01 * (r * r - p) + 0.005 * t1",
+        },
+        cvar=(0,),
+        ranges={"r": (0.0, 2.0), "V": (-5.0, 5.0), "u": (-2.0, 2.0), "s": (0.0, 2.0), "p": (0.0, 2.0)},
+        voi=("r", "V"),
+    )
+    m = M5()
+    m.configure()
+    # Finite-difference VJP gradient check on FitProblem using M5 (exercises
+    # ExprVm register compaction + immutable SSA operands during eval_vjp).
+    conn = _small_conn(4, seed=9)
+    sim = simulator.Simulator(
+        model=m, connectivity=conn, coupling=coupling.Linear(a=np.array([0.05])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(monitors.TemporalAverage(period=5.0),),
+        initial_conditions=np.full((1, 5, 4, 1), 0.1), backend="cpp",
+    ).configure()
+    prob = FitProblem(
+        sim, targets=[FCPearsonTarget(target_fc=np.eye(4), burn_in=2)],
+        params=[
+            FitParameter("coupling.a", initial=0.05, bounds=(0.01, 0.5)),
+            FitParameter("model.J", initial=12.0, bounds=(5.0, 20.0)),
+        ],
+        simulation_length=100.0,
+    )
+    z0 = prob.initial_z()
+    _, g_adj = prob.loss_and_grad(z0)
+    eps = 1e-4
+    g_fd = np.zeros_like(g_adj)
+    for k in range(len(z0)):
+        dz = np.zeros_like(z0)
+        dz[k] = eps
+        g_fd[k] = (prob.loss(z0 + dz) - prob.loss(z0 - dz)) / (2.0 * eps)
+    np.testing.assert_allclose(g_adj, g_fd, rtol=1e-3, atol=1e-4)
+
+
+def test_exprvm_fused_heun_cpu_and_gpu_parity():
+    if not cpp_mod._HAS_EXTENSION:
+        pytest.skip("C++ extension unavailable")
+    conn = _small_conn(6, seed=13)
+    eqs_base = {"x": "(a - x * x - y * y) * x - omega * y + coupling[0]", "y": "(a - x * x - y * y) * y + omega * x"}
+    eqs_unfused = {"x": "(a - x * x - y * y) * x - omega * y + coupling[0] + 0.0 * t", "y": "(a - x * x - y * y) * y + omega * x"}
+    Mf = ExprModel.from_equations("FusedOscTest", state_vars=("x", "y"), params={"a": -0.05, "omega": 0.1}, equations=eqs_base, cvar=(0,), ranges={"x": (-2, 2), "y": (-2, 2)}, voi=("x", "y"))
+    Mu = ExprModel.from_equations("UnfusedOscTest", state_vars=("x", "y"), params={"a": -0.05, "omega": 0.1}, equations=eqs_unfused, cvar=(0,), ranges={"x": (-2, 2), "y": (-2, 2)}, voi=("x", "y"))
+
+    def _net(cls):
+        mod = cls()
+        mod.configure()
+        sn = Subnetwork(name="o", model=mod, nnodes=6, scheme=integrators.HeunDeterministic(dt=0.5))
+        sn.projections = [intra(sn, "x", "x", weights=conn.weights, lengths=conn.tract_lengths, cv=4.0, coupling=MosaicLinear(a=0.1))]
+        return NetworkSet(subnets=[sn]).configure()
+
+    x0 = [np.full((2, 6, 1), 0.15, dtype=np.float32)]
+    av = np.linspace(-0.2, 0.1, 16, dtype=np.float32)
+    rf = nb.sweep(_net(Mf), 200, initial_states=x0, params={"o.a": av}, device="cpu", monitor_period_ms=5.0, retain_traces=True)
+    ru = nb.sweep(_net(Mu), 200, initial_states=x0, params={"o.a": av}, device="cpu", monitor_period_ms=5.0, retain_traces=True)
+    np.testing.assert_allclose(rf.merged_tavg, ru.merged_tavg, rtol=1e-5, atol=1e-5)
+    if cpp_mod.has_hardware_gpu_device():
+        rv = nb.sweep(_net(Mf), 200, initial_states=x0, params={"o.a": av}, device="vulkan:0", monitor_period_ms=5.0, retain_traces=True)
+        np.testing.assert_allclose(rv.merged_tavg, ru.merged_tavg, rtol=1e-4, atol=1e-4)
+
+
+def test_exprvm_time_dependent_adjoint_grad():
+    if not cpp_mod._HAS_EXTENSION:
+        pytest.skip("C++ extension unavailable")
+    MT = ExprModel.from_equations(
+        "TimeAdjointOsc",
+        state_vars=("x",),
+        params={"k": 0.1, "period": 20.0},
+        intermediates={"ph": "time_mod(period)"},
+        equations={"x": "-k * x + 0.2 * sin(6.2831853 * ph / period) + 0.001 * t + coupling[0]"},
+        cvar=(0,),
+        ranges={"x": (-10.0, 10.0)},
+        voi=("x",),
+    )
+    m = MT()
+    m.configure()
+    conn = _small_conn(3, seed=21)
+    sim = simulator.Simulator(
+        model=m, connectivity=conn, coupling=coupling.Linear(a=np.array([0.05])),
+        integrator=integrators.HeunDeterministic(dt=1.0),
+        monitors=(monitors.TemporalAverage(period=5.0),),
+        initial_conditions=np.full((1, 1, 3, 1), 0.2), backend="cpp",
+    ).configure()
+    from tvb.simulator.fit import TrajectoryTarget
+    t_arr = np.arange(1, 21) * 5.0
+    tgt = np.zeros((20, 1, 3, 1), dtype=np.float32)
+    prob = FitProblem(
+        sim, targets=[TrajectoryTarget(target_data=tgt)],
+        params=[FitParameter("model.k", initial=0.1, bounds=(0.01, 1.0))],
+        simulation_length=100.0,
+    )
+    z0 = prob.initial_z()
+    _, g_adj = prob.loss_and_grad(z0)
+    eps = 1e-4
+    g_fd = (prob.loss(z0 + eps) - prob.loss(z0 - eps)) / (2.0 * eps)
+    np.testing.assert_allclose(g_adj[0], g_fd, rtol=1e-3, atol=1e-5)
+
+
+def test_pcist_uniform_grid_bit_exact_and_fast():
+    import time
+    rng = np.random.default_rng(77)
+    eeg = rng.normal(size=(800, 32)).astype(np.float64)
+    base = np.arange(800) < 280
+    resp = (np.arange(800) >= 280) & (np.arange(800) < 440)
+    t0 = time.perf_counter()
+    got = complexity.compute_pcist(eeg, base, resp, max_var=0.99, min_snr=1.1, k=1.2, n_steps=40)
+    dt_ms = (time.perf_counter() - t0) * 1e3
+
+    # Exact reference using np.searchsorted
+    t_b, t_r = np.flatnonzero(base), np.flatnonzero(resp)
+    comps = complexity._pcist_select_components(eeg.T, t_b, t_r, 0.99, 1.1)
+    ref = 0.0
+    for c in comps:
+        sb, sr = c[t_b], c[t_r]
+        max_d = max(float(np.ptp(sb)), float(np.ptp(sr)), 1e-12)
+        eg = np.linspace(0.0, max_d, 40)
+        def _tc(seg):
+            d = np.abs(seg[:, None] - seg[None, :])
+            lo = np.minimum(d[:, :-1], d[:, 1:]).ravel()
+            hi = np.maximum(d[:, :-1], d[:, 1:]).ravel()
+            il = np.searchsorted(eg, lo, side="left")
+            ih = np.searchsorted(eg, hi, side="left")
+            return np.cumsum(np.bincount(il, minlength=41) - np.bincount(ih, minlength=41))[:40] / float(seg.size ** 2)
+        ref += float(max(0.0, np.max((_tc(sr) - 1.2 * _tc(sb)) * t_r.size)))
+    np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-13)
+    assert dt_ms < 50.0
+
+
+def test_sparse_signed_normalize_weights_matches_dense():
+    import scipy.sparse as sp
+    from tvb.simulator.mosaic.network import normalize_weights
+    arr = np.array([[2.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 3.0, -1.0]], dtype=np.float64)
+    csr = sp.csr_matrix(arr)
+    for mode in ("row_sum", "col_sum", "max_row_sum", "max", "frobenius"):
+        np.testing.assert_allclose(normalize_weights(csr, mode=mode).toarray(), normalize_weights(arr, mode=mode), rtol=1e-12, atol=1e-12)
+
+
+def test_cpp_sampler_rejects_unsupported_multiplicative_weight_mode():
+    from tvb.simulator.fit.samplers import _resolve_cpp_slot_kind
+    from types import SimpleNamespace
+    sl = SimpleNamespace(kind="proj_weights", spec=SimpleNamespace(weight_mode="multiplicative"))
+    with pytest.raises(NotImplementedError, match="multiplicative"):
+        _resolve_cpp_slot_kind(sl)

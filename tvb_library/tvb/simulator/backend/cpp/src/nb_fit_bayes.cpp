@@ -22,12 +22,16 @@
 // Stan-derived L-BFGS / Pathfinder / Laplace / Adaptive Multinomial NUTS,
 // CppFitPosterior, CppShootingPosterior, and Python callback runners.
 
+/// @file nb_fit_bayes.cpp
+/// @brief Nanobind bindings for Bayesian inference (Laplace, Pathfinder, NUTS) on TVB models.
+
 #include "nb_fit_common.hpp"
 
 namespace tvb::ir {
 
 namespace nb = nanobind;
 
+/// @brief Register Bayesian inference bindings on @p parent and @p m_ir.
 void bind_fit_bayes(nanobind::module_ &parent, nanobind::module_ &m_ir) {
   using namespace nb_detail;
   using ::tvb::make_owned_array;

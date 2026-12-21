@@ -242,6 +242,7 @@ struct Dual {
   }
 };
 
+/// @brief Cast between scalar and nested `Dual` types (preserving matching tangent lanes).
 template <typename Dst, typename Src>
 [[maybe_unused]] static inline Dst tvb_cast_scalar(const Src &x) {
   using D = std::decay_t<Dst>;
@@ -270,11 +271,15 @@ template <typename Dst, typename Src>
   }
 }
 
+/// @brief Promote any `float` scalar (recursively inside `Dual`) to `double`.
 template <typename X>
 [[maybe_unused]] static inline PromoteDoubleT<X> promote_double(const X &x) {
   return tvb_cast_scalar<PromoteDoubleT<X>>(x);
 }
 
+/// @name Dual Arithmetic Operators
+/// Binary homogeneous and mixed-depth `+`, `-`, `*`, `/` operators on `Dual<T, K>`.
+/// @{
 // Binary Dual arithmetic (homogeneous + mixed scalar-depth)
 template <typename T, int K>
 [[maybe_unused]] static inline constexpr Dual<T, K> operator+(const Dual<T, K> &a,
@@ -450,6 +455,11 @@ template <typename U, typename T, int K,
   return r;
 }
 
+/// @}
+
+/// @name Dual Comparison Operators
+/// Primal-value comparisons used by branch predicates inside AD kernels.
+/// @{
 // Primal-based comparisons for branch predicates
 template <typename A, typename B,
           std::enable_if_t<DualTraits<std::decay_t<A>>::is_dual ||
@@ -494,10 +504,13 @@ template <typename A, typename B,
   return tvb_primal(a) != tvb_primal(b);
 }
 
+/// @}
+
 // ---------------------------------------------------------------------------
 // Real math intrinsics (`tvb_ad_*`) supporting float, double, Dual<T, K>
 // ---------------------------------------------------------------------------
 
+/// @brief Forward-mode AD exponential `exp(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_exp(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -514,6 +527,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD `expm1(x) = exp(x) - 1`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_expm1(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -530,6 +544,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD natural logarithm `log(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_log(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -546,6 +561,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD base-10 logarithm `log10(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_log10(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -563,6 +579,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD `log1p(x) = log(1 + x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_log1p(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -579,6 +596,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD square root `sqrt(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_sqrt(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -597,6 +615,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD cube root `cbrt(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_cbrt(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -620,6 +639,7 @@ template <typename S>
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_cos(const S &x);
 
+/// @brief Forward-mode AD sine `sin(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_sin(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -634,6 +654,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD cosine `cos(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_cos(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -648,6 +669,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD tangent `tan(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_tan(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -670,6 +692,7 @@ template <typename S>
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_cosh(const S &x);
 
+/// @brief Forward-mode AD hyperbolic sine `sinh(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_sinh(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -686,6 +709,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD hyperbolic cosine `cosh(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_cosh(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -702,6 +726,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD hyperbolic tangent `tanh(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_tanh(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -717,6 +742,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD inverse sine `asin(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_asin(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -733,6 +759,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD inverse cosine `acos(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_acos(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -749,6 +776,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD inverse tangent `atan(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_atan(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -763,6 +791,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD two-argument arctangent `atan2(y, x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_atan2(const S &y, const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -790,6 +819,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD error function `erf(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_erf(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -807,6 +837,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD complementary error function `erfc(x)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_erfc(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -824,6 +855,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD absolute value `|x|` (zero tangent at `x == 0`).
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_fabs(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -841,6 +873,7 @@ template <typename S>
   }
 }
 
+/// @brief Piecewise-constant floor `floor(x)` with zero tangent.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_floor(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -850,6 +883,7 @@ template <typename S>
   }
 }
 
+/// @brief Piecewise-constant ceiling `ceil(x)` with zero tangent.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_ceil(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -859,6 +893,7 @@ template <typename S>
   }
 }
 
+/// @brief Piecewise-constant signum (`-1`, `0`, or `+1`) with zero tangent.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_sign(const S &x) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -869,6 +904,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD minimum `min(a, b)` propagating the selected branch tangent.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_fmin(const S &a, const S &b) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -882,6 +918,7 @@ template <typename S>
   }
 }
 
+/// @brief Forward-mode AD maximum `max(a, b)` propagating the selected branch tangent.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_fmax(const S &a, const S &b) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -923,6 +960,7 @@ template <typename A, typename B,
   return tvb_ad_atan2(tvb_cast_scalar<Out>(y), tvb_cast_scalar<Out>(x));
 }
 
+/// @brief Forward-mode AD Euclidean norm `hypot(a, b)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_hypot(const S &a, const S &b) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -950,6 +988,7 @@ template <typename A, typename B,
   return tvb_ad_hypot(tvb_cast_scalar<Out>(a), tvb_cast_scalar<Out>(b));
 }
 
+/// @brief Forward-mode AD power `pow(b, e)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_pow(const S &b, const S &e) {
   if constexpr (DualTraits<S>::is_dual) {
@@ -1021,9 +1060,10 @@ template <typename A, typename B,
   }
 }
 
-// Guarded Wong-Wang / Deco firing rate: u / (1 - exp(-d * u))
-// Removes the 0/0 derivative singularity at d * u == 0 via 4th-order Taylor
-// and avoids exp(-d * u) overflow when d * u << 0.
+/// @brief Guarded Wong-Wang / Deco firing rate `u / (1 - exp(-d * u))`.
+///
+/// Removes the `0/0` derivative singularity at `d * u == 0` via a 4th-order
+/// Taylor expansion and avoids `exp(-d * u)` overflow when `d * u << 0`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_u_over_neg_expm1(const S &u, const S &d) {
   const double wu = static_cast<double>(tvb_primal(d)) *
@@ -1054,6 +1094,7 @@ template <typename A, typename B,
                                  tvb_cast_scalar<Out>(d));
 }
 
+/// @brief Forward-mode AD Python-semantics modulo `a - floor(a / b) * b`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_py_mod(const S &a, const S &b) {
   const S q = tvb_ad_floor(a / b);
@@ -1067,6 +1108,7 @@ template <typename A, typename B,
   return tvb_ad_py_mod(tvb_cast_scalar<Out>(a), tvb_cast_scalar<Out>(b));
 }
 
+/// @brief Forward-mode AD Python-semantics floor division `floor(a / b)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_py_floordiv(const S &a, const S &b) {
   return tvb_ad_floor(a / b);
@@ -1079,6 +1121,7 @@ template <typename A, typename B,
   return tvb_ad_py_floordiv(tvb_cast_scalar<Out>(a), tvb_cast_scalar<Out>(b));
 }
 
+/// @brief Numerically stable forward-mode AD `log(a / b)`.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_log_ratio(const S &a, const S &b) {
   const auto pa = tvb_primal(a);
@@ -1105,6 +1148,7 @@ template <typename A, typename B,
   return tvb_ad_log_ratio(tvb_cast_scalar<Out>(a), tvb_cast_scalar<Out>(b));
 }
 
+/// @brief Clamped positive `log(max(a, 1e-6) / max(b, 1e-6))` with forward-mode AD.
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_pos_log_ratio(const S &a, const S &b) {
   if (!is_finite_primal(a) || !is_finite_primal(b)) {
@@ -1195,6 +1239,9 @@ struct TvbComplex {
   TvbComplex &operator/=(const Scalar &o) { re /= o; im /= o; return *this; }
 };
 
+/// @name TvbComplex Arithmetic Operators
+/// Binary `+`, `-`, `*`, `/` operators on `TvbComplex<S>` and real scalars.
+/// @{
 template <typename S>
 [[maybe_unused]] static inline constexpr TvbComplex<S> operator+(
     const TvbComplex<S> &a, const TvbComplex<S> &b) {
@@ -1302,6 +1349,11 @@ template <typename U, typename S,
   return TvbComplex<S>(tvb_cast_scalar<S>(a), S(0)) / b;
 }
 
+/// @}
+
+/// @name TvbComplex Accessors & Elementary Math
+/// Real/imaginary accessors, complex promotion, and holomorphic AD intrinsics.
+/// @{
 template <typename S>
 [[maybe_unused]] static inline S tvb_ad_real(const TvbComplex<S> &v) { return v.re; }
 template <typename S>
@@ -1660,6 +1712,8 @@ template <typename S>
 [[maybe_unused]] static inline S tvb_ad_carg(const S &x) {
   return tvb_ad_atan2(S(0), x);
 }
+
+/// @}
 
 /// @}
 

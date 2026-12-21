@@ -28,12 +28,16 @@
 #include <chrono>
 #include <exception>
 
+/// @file thread_pool.cpp
+/// @brief Implementation of the reusable work-stealing `tvb::core::ThreadPool`.
+
 namespace tvb::core {
 
 namespace {
 
 thread_local int g_pool_depth = 0;
 
+/// @brief RAII guard tracking nested execution depth inside pool worker threads.
 struct PoolDepthGuard {
   PoolDepthGuard() noexcept { ++g_pool_depth; }
   ~PoolDepthGuard() noexcept { --g_pool_depth; }
@@ -166,6 +170,7 @@ void ThreadPool::parallel_workers(
   if (on_poll) on_poll();
   const int n_workers = std::min(requested_workers, num_threads_);
 
+  /// Shared synchronization and first-error state for a parallel worker batch.
   struct BatchState {
     std::atomic<int> remaining{0};
     std::atomic<bool> failed{false};

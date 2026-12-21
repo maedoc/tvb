@@ -395,6 +395,7 @@ def run_vulkan_state_sweep(
         initial_states=ic,
         monitors=[monitors.TemporalAverage(period=5.0)],
         device=device,
+        seed=42,
         check_bounds=(-0.01, PFP_THRESHOLD_HZ * 1e-3),
     )
     t_vul = time.perf_counter() - t0
@@ -408,6 +409,8 @@ def run_vulkan_state_sweep(
         initial_states=ic,
         monitors=[monitors.TemporalAverage(period=5.0)],
         device="cpu-openmp",
+        seed=42,
+        check_bounds=(-0.01, PFP_THRESHOLD_HZ * 1e-3),
     )
     t_cpu = time.perf_counter() - t0
 

@@ -20,6 +20,9 @@
 // When using The Virtual Brain for scientific publications, please cite it as explained here:
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
+/// @file mosaic_builder.cpp
+/// @brief Implementation of the fluent @ref tvb::ir::MosaicBuilder network assembly helper.
+
 #include "tvb/sim/mosaic_builder.hpp"
 
 #include <algorithm>
@@ -195,6 +198,7 @@ SubnetSpec make_subnet_spec_from_model(const std::string &model_name,
   return spec;
 }
 
+/// @brief Add a region-level neural mass subnetwork to the builder specification.
 size_t MosaicBuilder::add_region_subnet(const std::string &name,
                                         const std::string &model_name,
                                         int n_nodes, double dt,
@@ -212,6 +216,7 @@ size_t MosaicBuilder::add_region_subnet(const std::string &name,
   return spec_.subnets.size() - 1u;
 }
 
+/// @brief Add a cortical-surface subnetwork with optional local coupling metadata.
 size_t MosaicBuilder::add_surface_subnet(
     const std::string &name, const std::string &model_name, int n_vertices,
     double dt, IntegratorKind integrator,
@@ -246,6 +251,7 @@ size_t MosaicBuilder::add_surface_subnet(
   return spec_.subnets.size() - 1u;
 }
 
+/// @brief Connect two subnetworks with a dense weight and optional tract-length matrix.
 size_t MosaicBuilder::connect_dense(const std::string &name, int src_subnet,
                                     int tgt_subnet,
                                     tvb::Span<const float> weights,
@@ -339,6 +345,7 @@ size_t MosaicBuilder::connect_dense(const std::string &name, int src_subnet,
       std::vector<float>(coupling_params.begin(), coupling_params.end()), scale);
 }
 
+/// @brief Connect two subnetworks with a CSR sparse projection.
 size_t MosaicBuilder::connect_csr(const std::string &name, int src_subnet,
                                   int tgt_subnet, std::vector<int32_t> indptr,
                                   std::vector<int32_t> indices,
@@ -485,6 +492,7 @@ size_t MosaicBuilder::connect_csr(const std::string &name, int src_subnet,
   return spec_.projections.size() - 1u;
 }
 
+/// @brief Configure sparse CSR local cortical coupling on a surface subnetwork.
 void MosaicBuilder::connect_surface_local(int subnet_idx,
                                           const tvb::gdist::GeodesicMesh &mesh,
                                           double cutoff_mm, double sigma_mm,
@@ -612,6 +620,7 @@ void MosaicBuilder::connect_surface_local(int subnet_idx,
   }
 }
 
+/// @brief Append a `Raw` monitor specification.
 size_t MosaicBuilder::add_monitor_raw(double period,
                                       const std::vector<int> &voi_indices,
                                       MonitorScope scope, int subnet_idx) {
@@ -630,6 +639,7 @@ size_t MosaicBuilder::add_monitor_raw(double period,
   return monitors_.size() - 1u;
 }
 
+/// @brief Append a `TemporalAverage` monitor specification.
 size_t MosaicBuilder::add_monitor_temporal_average(
     double period, const std::vector<int> &voi_indices, MonitorScope scope,
     int subnet_idx) {
@@ -648,6 +658,7 @@ size_t MosaicBuilder::add_monitor_temporal_average(
   return monitors_.size() - 1u;
 }
 
+/// @brief Append a `Bold` HRF convolution monitor specification.
 size_t MosaicBuilder::add_monitor_bold(double period,
                                        const std::vector<int> &voi_indices,
                                        MonitorScope scope, int subnet_idx) {
@@ -670,6 +681,7 @@ size_t MosaicBuilder::add_monitor_bold(double period,
   return monitors_.size() - 1u;
 }
 
+/// @brief Append an `EEG` sensor-projection monitor specification.
 size_t MosaicBuilder::add_monitor_eeg(double period,
                                       const std::vector<float> &gain,
                                       int n_sensors,
@@ -696,6 +708,7 @@ size_t MosaicBuilder::add_monitor_eeg(double period,
   return monitors_.size() - 1u;
 }
 
+/// @brief Materialize the assembled @ref BuiltSpec containing network and monitor specs.
 MosaicBuilder::BuiltSpec MosaicBuilder::build() const {
   BuiltSpec out;
   out.network = spec_;

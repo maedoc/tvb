@@ -153,6 +153,8 @@ def compute_sw_fcd(
         Optional bandpass filter frequencies in Hz applied before windowing.
     """
     arr = _maybe_bandpass(np.asarray(bold_ts, dtype=np.float64), tr_s, band)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2-D array (time, regions), got shape {arr.shape}.")
     t_max, _ = arr.shape
     span = min(int(window_size), max(2, t_max - 1))
     win_len = min(t_max, span + 1)
@@ -184,6 +186,8 @@ def compute_phase_interaction_matrix(
     Each entry is ``cos(|phi_i(t) - phi_j(t)|)`` computed from demeaned analytic signals.
     """
     arr = np.asarray(bold_ts, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2-D array (time, regions), got shape {arr.shape}.")
     t_max, _ = arr.shape
     off = int(discard_offset)
     if t_max <= 2 * off:
@@ -210,6 +214,8 @@ def compute_ph_fcd(
     directly on lower-triangular pairs and cumulative sums for window averaging.
     """
     arr = _maybe_bandpass(np.asarray(bold_ts, dtype=np.float64), tr_s, band)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2-D array (time, regions), got shape {arr.shape}.")
     t_max, n_reg = arr.shape
     off = int(discard_offset)
     if t_max <= 2 * off:
@@ -318,7 +324,16 @@ def balance_fic_analytical(
             i_i = W_i * I_o + J_N * s_e - si + lamda * c_lr
             return si - gamma_i * tau_i * _rww_transfer(i_i, a_i, b_i, d_i)
 
-        s_i = float(optimize.brentq(_f_si, 1e-6, 5.0))
+        lo, hi = 1e-6, 5.0
+        f_lo, f_hi = _f_si(lo), _f_si(hi)
+        while f_lo * f_hi > 0.0 and hi < 1e4:
+            hi *= 2.0
+            f_hi = _f_si(hi)
+        if f_lo * f_hi > 0.0:
+            raise ValueError(
+                f"balance_fic_analytical: could not bracket S_i root for node {k} (G={G}, I_o={I_o})."
+            )
+        s_i = float(optimize.brentq(_f_si, lo, hi))
         num = W_e * I_o + w_p * J_N * s_e + c_lr - target_current
         j_i[k] = max(0.01, num / s_i)
     return j_i
@@ -352,7 +367,7 @@ def _mean_exc_current(
     integ = (
         integrators.EulerStochastic(
             dt=dt,
-            noise=noise.Additive(nsig=np.array([0.5 * sigma * sigma, 0.5 * sigma * sigma, 0.0, 0.0])[:2]),
+            noise=noise.Additive(nsig=np.array([0.5 * sigma * sigma, 0.5 * sigma * sigma])),
         )
         if sigma > 0.0
         else integrators.EulerDeterministic(dt=dt)

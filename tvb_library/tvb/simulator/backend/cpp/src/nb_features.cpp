@@ -23,6 +23,9 @@
 // OnlineFeatureAccum, compute_features(_v2), and batched FeaturePipeline
 // extraction.
 
+/// @file nb_features.cpp
+/// @brief Nanobind bindings for online and batch TVB time-series, spectral, and connectivity features.
+
 #include "nb_binding_common.hpp"
 
 #include "../tvb_features.hpp"
@@ -328,6 +331,7 @@ struct py_online_feature_accum {
 
 // ---- Fast Kaspar-Schuster (1987) LZ76 & Balloon-Windkessel helpers ---------
 
+/// @brief Compute normalized Kaspar-Schuster Lempel-Ziv (LZ76) complexity of a 1D binary sequence.
 inline double ks_lz76_norm_1d(const uint8_t *s, size_t n) noexcept {
   if (n < 2u) return 0.0;
   size_t c_val = 1u;
@@ -460,8 +464,12 @@ nb::tuple apply_balloon_windkessel_batch_impl(
     throw std::invalid_argument(
         "apply_balloon_windkessel_batch: scheme must be 'clamped_euler' or 'rk4'");
   }
-  if (!(tau > 0.0) || !(alpha > 0.0) || !(rho > 0.0 && rho < 1.0) ||
-      !(v0 > 0.0 && v0 < 1.0) || !(kappa > 0.0) || !(gamma > 0.0)) {
+  if (!(tau > 0.0) || !std::isfinite(tau) || !(alpha > 0.0) ||
+      !std::isfinite(alpha) || !(rho > 0.0 && rho < 1.0) ||
+      !(v0 > 0.0 && v0 < 1.0) || !(kappa > 0.0) || !std::isfinite(kappa) ||
+      !(gamma > 0.0) || !std::isfinite(gamma) || !std::isfinite(k1) ||
+      !std::isfinite(k2) || !std::isfinite(k3) || !std::isfinite(epsilon) ||
+      !std::isfinite(drive_baseline) || !std::isfinite(drive_scale)) {
     throw std::invalid_argument(
         "apply_balloon_windkessel_batch: invalid Balloon-Windkessel parameter");
   }
@@ -494,17 +502,31 @@ nb::tuple apply_balloon_windkessel_batch_impl(
 
   const double dt_s = dt_ms * 1e-3;
   const int req_sub = std::max(1, substeps);
-  const int n_sub =
-      use_euler && (dt_s / static_cast<double>(req_sub) > 0.01)
-          ? std::max(req_sub, static_cast<int>(std::ceil(dt_s / 0.005)))
-          : req_sub;
+  constexpr int kMaxSubsteps = 100000;
+  int n_sub = req_sub;
+  if (use_euler && (dt_s / static_cast<double>(req_sub) > 0.01)) {
+    const double needed = std::ceil(dt_s / 0.005);
+    if (!std::isfinite(needed) || needed > static_cast<double>(kMaxSubsteps)) {
+      throw std::invalid_argument(
+          "apply_balloon_windkessel_batch: dt_ms requires excessive substeps");
+    }
+    n_sub = std::max(req_sub, static_cast<int>(needed));
+  }
 
   size_t step = 1u;
   if (!tr_ms_obj.is_none()) {
     const double tr_ms = nb::cast<double>(tr_ms_obj);
+    if (!std::isfinite(tr_ms) || !(tr_ms > 0.0)) {
+      throw std::invalid_argument(
+          "apply_balloon_windkessel_batch: tr_ms must be finite and > 0");
+    }
     if (tr_ms > dt_ms) {
-      step = static_cast<size_t>(
-          std::max<int64_t>(1, static_cast<int64_t>(std::llround(tr_ms / dt_ms))));
+      const double ratio = tr_ms / dt_ms;
+      if (!std::isfinite(ratio) || ratio > static_cast<double>(INT64_MAX / 2)) {
+        throw std::invalid_argument(
+            "apply_balloon_windkessel_batch: tr_ms / dt_ms overflows integer stride");
+      }
+      step = static_cast<size_t>(std::max<int64_t>(1, static_cast<int64_t>(std::llround(ratio))));
     }
   }
   const size_t n_out = (n_t == 0u) ? 0u : ((n_t - 1u) / step + 1u);
@@ -575,6 +597,7 @@ namespace tvb::ir {
 
 namespace nb = nanobind;
 
+/// @brief Register feature extraction and metadata registry bindings on @p parent and @p m_ir.
 void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
   using namespace nb_detail;
   using ::tvb::make_owned_array;

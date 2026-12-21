@@ -705,6 +705,8 @@ class Surface(HasTraits):
             raise ValueError(f"Unknown eigenmodes method {method!r}. Expected 'cotangent'.")
         stiffness, mass = self.cotangent_lbo(clamp=clamp)
         n = stiffness.shape[0]
+        if n < 3:
+            raise ValueError(f"Surface.eigenmodes requires at least 3 vertices, got {n}.")
         k = max(1, min(int(n_modes), n - 2))
         evals, evecs = spla.eigsh(stiffness, k=k, M=mass, sigma=-1e-4, which="LM")
         order = numpy.argsort(evals.real)
@@ -725,7 +727,11 @@ class Surface(HasTraits):
             if lbls is not None:
                 matches = [
                     c for c in range(n_comp)
-                    if all(str(lbls[r]).lower().startswith(prefix) for r in numpy.unique(rm_arr[labels == c]))
+                    if all(
+                        0 <= int(r) < len(lbls) and str(lbls[int(r)]).lower().startswith(prefix)
+                        for r in numpy.unique(rm_arr[labels == c])
+                        if int(r) >= 0
+                    ) and numpy.any(rm_arr[labels == c] >= 0)
                 ]
                 if matches:
                     return matches[0]

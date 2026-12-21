@@ -133,18 +133,28 @@ def detect_phase_waves(
     phases: np.ndarray,
     coords_or_adj: np.ndarray,
     dt_s: float = 1.0,
+    *,
+    is_adjacency: Optional[bool] = None,
 ) -> Dict[str, np.ndarray | float]:
     """Estimate traveling-wave velocity, direction coherence, and source/sink divergence.
 
     Accepts either node coordinates ``(N, D)`` (with ``D in (2, 3)``) for kNN
     spatial phase-gradient optical flow, or a square adjacency matrix ``(N, N)``
-    for graph edge-flow summary.
+    for graph edge-flow summary. Pass ``is_adjacency=True/False`` to disambiguate
+    when ``N in (2, 3)``.
     """
     phi = np.asarray(phases, dtype=np.float64)
     if phi.ndim != 2 or phi.shape[0] < 2:
         raise ValueError(f"Expected 2-D phases (T, N) with T >= 2, got shape {phi.shape}.")
     ca = np.asarray(coords_or_adj, dtype=np.float64)
-    if ca.ndim == 2 and ca.shape[0] == ca.shape[1] and ca.shape[0] == phi.shape[1] and ca.shape[1] > 3:
+    use_adj = (
+        bool(is_adjacency)
+        if is_adjacency is not None
+        else (ca.ndim == 2 and ca.shape[0] == ca.shape[1] and ca.shape[0] == phi.shape[1] and ca.shape[1] > 3)
+    )
+    if use_adj:
+        if ca.ndim != 2 or ca.shape[0] != ca.shape[1] or ca.shape[0] != phi.shape[1]:
+            raise ValueError(f"Adjacency matrix shape {ca.shape} incompatible with N={phi.shape[1]}.")
         return _detect_waves_adj(phi, ca, dt_s)
     if ca.ndim != 2 or ca.shape[0] != phi.shape[1]:
         raise ValueError(f"coords_or_adj shape {ca.shape} incompatible with N={phi.shape[1]}.")

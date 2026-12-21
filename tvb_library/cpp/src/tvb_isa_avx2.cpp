@@ -11,6 +11,9 @@
 //     baseline or SSE4.2 TUs).
 //   - Export ONLY plain extern "C" entry points.
 
+/// @file tvb_isa_avx2.cpp
+/// @brief Isolated AVX2 multi-ISA kernel translation unit exporting plain C entry points.
+
 #if defined(_MSC_VER)
 #pragma fp_contract(off)
 #else
@@ -151,10 +154,12 @@ int heun_fused_dispatch_all(
 
 extern "C" {
 
+/// @brief Compute a non-FMA single-precision dot product under AVX2 codegen.
 float tvb_isa_dot_probe_avx2(const float *a, const float *b, size_t n) {
   return dot_probe_impl(a, b, n);
 }
 
+/// @brief Dispatch model dfun evaluation with SIMD width 1 (AVX2 TU).
 int tvb_dfun_dispatch_w1_avx2(int model_id, int n_node, int n_modes, int n_parm,
                               int n_svar, int n_cvar, const float *x,
                               const float *c, const float *p,
@@ -164,6 +169,7 @@ int tvb_dfun_dispatch_w1_avx2(int model_id, int n_node, int n_modes, int n_parm,
                               x, c, p, derived, lc, n_lc, dx);
 }
 
+/// @brief Dispatch model dfun evaluation with SIMD width 4 (AVX2 TU).
 int tvb_dfun_dispatch_w4_avx2(int model_id, int n_node, int n_modes, int n_parm,
                               int n_svar, int n_cvar, const float *x,
                               const float *c, const float *p,
@@ -173,6 +179,7 @@ int tvb_dfun_dispatch_w4_avx2(int model_id, int n_node, int n_modes, int n_parm,
                               x, c, p, derived, lc, n_lc, dx);
 }
 
+/// @brief Dispatch model dfun evaluation with SIMD width 8 (AVX2 TU).
 int tvb_dfun_dispatch_w8_avx2(int model_id, int n_node, int n_modes, int n_parm,
                               int n_svar, int n_cvar, const float *x,
                               const float *c, const float *p,
@@ -182,6 +189,7 @@ int tvb_dfun_dispatch_w8_avx2(int model_id, int n_node, int n_modes, int n_parm,
                               x, c, p, derived, lc, n_lc, dx);
 }
 
+/// @brief Dispatch model dfun evaluation with SIMD width 16 (AVX2 TU).
 int tvb_dfun_dispatch_w16_avx2(int model_id, int n_node, int n_modes,
                                int n_parm, int n_svar, int n_cvar,
                                const float *x, const float *c, const float *p,
@@ -191,6 +199,7 @@ int tvb_dfun_dispatch_w16_avx2(int model_id, int n_node, int n_modes,
                                n_cvar, x, c, p, derived, lc, n_lc, dx);
 }
 
+/// @brief Dispatch fused Heun stepping with SIMD width 1 (AVX2 TU).
 int tvb_heun_fused_w1_avx2(
     int model_id, int n_node, int n_parm, int n_svar, int n_cvar, float dt,
     int n_sub, uint32_t H_cap, uint32_t ring_slot0, int n_hc,
@@ -206,6 +215,7 @@ int tvb_heun_fused_w1_avx2(
       substep_policy);
 }
 
+/// @brief Dispatch fused Heun stepping with SIMD width 4 (AVX2 TU).
 int tvb_heun_fused_w4_avx2(
     int model_id, int n_node, int n_parm, int n_svar, int n_cvar, float dt,
     int n_sub, uint32_t H_cap, uint32_t ring_slot0, int n_hc,
@@ -221,6 +231,7 @@ int tvb_heun_fused_w4_avx2(
       substep_policy);
 }
 
+/// @brief Dispatch fused Heun stepping with SIMD width 8 (AVX2 TU).
 int tvb_heun_fused_w8_avx2(
     int model_id, int n_node, int n_parm, int n_svar, int n_cvar, float dt,
     int n_sub, uint32_t H_cap, uint32_t ring_slot0, int n_hc,
@@ -236,6 +247,7 @@ int tvb_heun_fused_w8_avx2(
       substep_policy);
 }
 
+/// @brief Dispatch fused Heun stepping with SIMD width 16 (AVX2 TU).
 int tvb_heun_fused_w16_avx2(
     int model_id, int n_node, int n_parm, int n_svar, int n_cvar, float dt,
     int n_sub, uint32_t H_cap, uint32_t ring_slot0, int n_hc,
@@ -251,6 +263,7 @@ int tvb_heun_fused_w16_avx2(
       substep_policy);
 }
 
+/// @brief Evaluate Neural ODE dfun with SIMD width 1 (AVX2 TU).
 void tvb_neural_ode_dfun_w1_avx2(const tvb_neural_ode_desc *desc,
                                  const float *weights, int n_node, int n_modes,
                                  const float *x, const float *c, const float *p,
@@ -258,6 +271,7 @@ void tvb_neural_ode_dfun_w1_avx2(const tvb_neural_ode_desc *desc,
   neural_ode_dfun_w<1>(desc, weights, n_node, n_modes, x, c, p, lc, dx);
 }
 
+/// @brief Evaluate Neural ODE dfun with SIMD width 4 (AVX2 TU).
 void tvb_neural_ode_dfun_w4_avx2(const tvb_neural_ode_desc *desc,
                                  const float *weights, int n_node, int n_modes,
                                  const float *x, const float *c, const float *p,
@@ -265,6 +279,7 @@ void tvb_neural_ode_dfun_w4_avx2(const tvb_neural_ode_desc *desc,
   neural_ode_dfun_w<4>(desc, weights, n_node, n_modes, x, c, p, lc, dx);
 }
 
+/// @brief Evaluate Neural ODE dfun with SIMD width 8 (AVX2 TU).
 void tvb_neural_ode_dfun_w8_avx2(const tvb_neural_ode_desc *desc,
                                  const float *weights, int n_node, int n_modes,
                                  const float *x, const float *c, const float *p,
@@ -272,6 +287,7 @@ void tvb_neural_ode_dfun_w8_avx2(const tvb_neural_ode_desc *desc,
   neural_ode_dfun_w<8>(desc, weights, n_node, n_modes, x, c, p, lc, dx);
 }
 
+/// @brief Evaluate Neural ODE dfun with SIMD width 16 (AVX2 TU).
 void tvb_neural_ode_dfun_w16_avx2(const tvb_neural_ode_desc *desc,
                                   const float *weights, int n_node, int n_modes,
                                   const float *x, const float *c,

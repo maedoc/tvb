@@ -21,6 +21,9 @@
 // Nanobind bindings for forward-mode Dual AD, bounded-memory reverse-mode
 // adjoint engine, NetworkSession.adjoint_grad, and NeuralODE AD entry points.
 
+/// @file nb_adjoint.cpp
+/// @brief Nanobind bindings for TVB adjoint differentiation and reverse-mode VJP execution.
+
 #include "nb_fit_common.hpp"
 
 #include "tvb/sim/network_session.hpp"
@@ -29,6 +32,7 @@ namespace tvb::ir {
 
 namespace nb = nanobind;
 
+/// @brief Register adjoint differentiation bindings on @p m_ir.
 void bind_adjoint(nanobind::module_ &m_ir) {
   using namespace nb_detail;
   using ::tvb::make_owned_array;

@@ -109,11 +109,9 @@ def verify_exprvm_parity() -> float:
 
 
 def _ensure_file(filename: str) -> pathlib.Path:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    dest = CACHE_DIR / filename
-    if not dest.exists() or dest.stat().st_size == 0:
-        urllib.request.urlretrieve(f"{REPO_RAW}/{filename}", dest)
-    return dest
+    from .data_utils import ensure_file
+
+    return ensure_file(f"{REPO_RAW}/{filename}", CACHE_DIR / filename)
 
 
 def load_budapest_connectome() -> dict:

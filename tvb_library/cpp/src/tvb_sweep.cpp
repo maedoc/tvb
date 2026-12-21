@@ -20,6 +20,9 @@
 // When using The Virtual Brain for scientific publications, please cite it as explained here:
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
+/// @file tvb_sweep.cpp
+/// @brief Parameter sweep planner, fast-path eligibility checks, checkpointing, and CPU/GPU orchestration.
+
 #include "tvb/sim/tvb_sweep.hpp"
 
 #include <algorithm>
@@ -555,20 +558,25 @@ static void compute_fastpath_eligibility(const CompiledNetwork &net,
   pre.subnet_can_fused_heun.assign(n_sn, 0u);
   for (size_t s = 0; s < n_sn; ++s) {
     const CompiledSubnet &sn = net.subnets[s];
-    const bool is_target_model =
-        (sn.substep_policy != SubstepPolicy::None || sn.model_id == 0);
+    const bool is_builtin_target =
+        (sn.expr_program == nullptr &&
+         (sn.substep_policy != SubstepPolicy::None || sn.model_id == 0) &&
+         sn.n_svar > 0 && sn.n_svar <= 5 && sn.n_cvar > 0 && sn.n_cvar <= 2);
+    const bool is_expr_target =
+        (sn.expr_program != nullptr && !sn.expr_program->uses_time() &&
+         !sn.expr_program->uses_time_mod() && sn.n_svar > 0 &&
+         sn.n_svar <= 32 && sn.n_cvar >= 0 && sn.n_cvar <= 16);
     const bool heun_ok = (sn.integrator == IntegratorKind::Heun) ||
                          (sn.integrator == IntegratorKind::HeunStochastic &&
                           sn.noise.kind != NoiseKind::Multiplicative);
-    const bool ok = !pre.disable_fastpath && is_target_model &&
+    const bool ok = !pre.disable_fastpath &&
+                    (is_builtin_target || is_expr_target) &&
                     !sn.has_neural_ode && sn.custom_kernel == nullptr &&
-                    sn.expr_program == nullptr &&
                     pre.subnet_has_derived[s] == 0u && sn.K == 1u &&
-                    sn.n_modes == 1 && sn.n_svar > 0 && sn.n_svar <= 5 &&
-                    sn.n_cvar > 0 && sn.n_cvar <= 2 &&
-                    sn.all_svars_integrated && !sn.has_local_coupling &&
-                    sn.stimuli.empty() && sn.hist_space == SpaceKind::Node &&
-                    heun_ok && !sn.effective_compensated_f32;
+                    sn.n_modes == 1 && sn.all_svars_integrated &&
+                    !sn.has_local_coupling && sn.stimuli.empty() &&
+                    sn.hist_space == SpaceKind::Node && heun_ok &&
+                    !sn.effective_compensated_f32;
     pre.subnet_can_fused_heun[s] = ok ? 1u : 0u;
   }
 }

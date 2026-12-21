@@ -106,8 +106,8 @@ inline std::vector<uint32_t> strip_workgroup_array_stride_spv(
     } else if (op == kOpTypeArray && wc >= 3u) {
       children[words[idx + 1u]] = {words[idx + 2u]};
     } else if (op == kOpTypeStruct && wc >= 2u) {
-      children[words[idx + 1u]].assign(words.begin() + static_cast<long>(idx + 2u),
-                                       words.begin() + static_cast<long>(idx + wc));
+      children[words[idx + 1u]].assign(words.begin() + static_cast<std::ptrdiff_t>(idx + 2u),
+                                       words.begin() + static_cast<std::ptrdiff_t>(idx + wc));
     }
     idx += wc;
   }
@@ -142,11 +142,83 @@ inline std::vector<uint32_t> strip_workgroup_array_stride_spv(
       }
     }
     if (!skip) {
-      out.insert(out.end(), words.begin() + static_cast<long>(idx),
-                 words.begin() + static_cast<long>(idx + wc));
+      out.insert(out.end(), words.begin() + static_cast<std::ptrdiff_t>(idx),
+                 words.begin() + static_cast<std::ptrdiff_t>(idx + wc));
     }
     idx += wc;
   }
+  return out;
+}
+
+/// @brief Safely inject `OpCapability FloatControls` and `OpExecutionMode DenormFlushToZero 32`
+///        into a validated GLCompute SPIR-V module when not already present.
+inline std::vector<uint32_t> inject_denorm_ftz_f32_spv(
+    const uint32_t *words, size_t word_count, bool &injected_out) {
+  injected_out = false;
+  constexpr uint32_t kSpvMagic = 0x07230203u;
+  constexpr uint32_t kOpCapability = 17u;
+  constexpr uint32_t kCapFloatControls = 4467u;
+  constexpr uint32_t kOpEntryPoint = 15u;
+  constexpr uint32_t kExecModelGLCompute = 5u;
+  constexpr uint32_t kOpExecutionMode = 16u;
+  constexpr uint32_t kExecModeDenormFTZ = 4459u;
+  if (words == nullptr || word_count < 5u || words[0] != kSpvMagic) return {};
+
+  size_t cap_end = 5u;
+  bool seen_non_cap = false;
+  bool has_ftz_cap = false;
+  size_t ep_end = 0u;
+  uint32_t compute_entry_id = 0u;
+  bool has_compute_ep = false;
+  bool has_denorm_ftz32 = false;
+  size_t exec_mode_pos = 0u;
+
+  for (size_t idx = 5u; idx < word_count;) {
+    const uint32_t wc = words[idx] >> 16u;
+    const uint32_t op = words[idx] & 0xFFFFu;
+    if (wc == 0u || idx + wc > word_count) return {};
+    if (op == kOpCapability) {
+      if (seen_non_cap) return {};
+      if (wc >= 2u && words[idx + 1u] == kCapFloatControls) has_ftz_cap = true;
+      cap_end = idx + wc;
+    } else {
+      seen_non_cap = true;
+    }
+    if (op == kOpEntryPoint && wc >= 4u) {
+      if (words[idx + 1u] == kExecModelGLCompute) {
+        if (has_compute_ep) return {};  // Skip multi-entry compute modules safely.
+        has_compute_ep = true;
+        compute_entry_id = words[idx + 2u];
+      }
+      ep_end = idx + wc;
+    } else if (op == kOpExecutionMode && wc >= 4u &&
+               has_compute_ep && words[idx + 1u] == compute_entry_id &&
+               words[idx + 2u] == kExecModeDenormFTZ && words[idx + 3u] == 32u) {
+      has_denorm_ftz32 = true;
+    }
+    if (exec_mode_pos == 0u && op == kOpExecutionMode) exec_mode_pos = idx;
+    idx += wc;
+  }
+  if (!has_compute_ep || has_denorm_ftz32 || ep_end == 0u) return {};
+  const size_t mode_insert = (exec_mode_pos != 0u) ? exec_mode_pos : ep_end;
+  if (mode_insert < cap_end) return {};
+
+  std::vector<uint32_t> out;
+  out.reserve(word_count + (has_ftz_cap ? 0u : 2u) + 4u);
+  out.insert(out.end(), words, words + static_cast<long>(cap_end));
+  if (!has_ftz_cap) {
+    out.push_back((2u << 16u) | kOpCapability);
+    out.push_back(kCapFloatControls);
+  }
+  out.insert(out.end(), words + static_cast<long>(cap_end),
+             words + static_cast<long>(mode_insert));
+  out.push_back((4u << 16u) | kOpExecutionMode);
+  out.push_back(compute_entry_id);
+  out.push_back(kExecModeDenormFTZ);
+  out.push_back(32u);
+  out.insert(out.end(), words + static_cast<long>(mode_insert),
+             words + static_cast<long>(word_count));
+  injected_out = true;
   return out;
 }
 
@@ -289,20 +361,32 @@ inline std::vector<uint32_t> compile_wgsl_to_spv_via_naga(
   const char *val_env = std::getenv("TVB_VALIDATE_WGSL");
   const bool do_validate =
       (val_env != nullptr && val_env[0] == '1' && val_env[1] == '\0');
-  static std::atomic<uint64_t> seq{0u};
-  const uint64_t uniq = seq.fetch_add(1u, std::memory_order_relaxed);
-  const std::string base = "/tmp/tvb_vk_expr_" + std::to_string(::getpid()) +
-                           "_" + std::to_string(tag_hash) + "_" +
-                           std::to_string(uniq);
+  const char *tmp_env = std::getenv("TMPDIR");
+  const std::string tmp_root = (tmp_env != nullptr && tmp_env[0] != '\0')
+                                   ? std::string(tmp_env)
+                                   : std::string("/tmp");
+  std::string dir_tmpl = tmp_root + "/tvb_vk_expr_XXXXXX";
+  std::vector<char> dir_buf(dir_tmpl.begin(), dir_tmpl.end());
+  dir_buf.push_back('\0');
+  const char *made_dir = ::mkdtemp(dir_buf.data());
+  if (made_dir == nullptr) {
+    throw std::runtime_error("mkdtemp() failed while compiling runtime ExprVm WGSL kernel");
+  }
+  const std::string tmp_dir(made_dir);
+  const std::string base = tmp_dir + "/expr_" + std::to_string(tag_hash);
   const std::string wgsl_path = base + ".wgsl";
   const std::string spv_path = base + ".spv";
   auto cleanup = [&]() {
     ::unlink(wgsl_path.c_str());
     ::unlink(spv_path.c_str());
+    ::rmdir(tmp_dir.c_str());
   };
   {
     std::ofstream ofs(wgsl_path, std::ios::binary);
-    if (!ofs) throw std::runtime_error("failed to write temp WGSL file");
+    if (!ofs) {
+      cleanup();
+      throw std::runtime_error("failed to write temp WGSL file");
+    }
     ofs.write(wgsl_src.data(), static_cast<std::streamsize>(wgsl_src.size()));
     if (!ofs) {
       cleanup();
@@ -327,8 +411,9 @@ inline std::vector<uint32_t> compile_wgsl_to_spv_via_naga(
     throw std::runtime_error("fork() failed while launching naga");
   }
   int status = 0;
-  ::waitpid(pid, &status, 0);
-  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+  pid_t wret = -1;
+  while ((wret = ::waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+  if (wret != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     cleanup();
     throw std::runtime_error("naga failed to compile runtime ExprVm WGSL kernel");
   }
@@ -628,6 +713,7 @@ struct VkDeviceContext {
 
   sweep_vk::VkPhysicalDeviceProperties props{};
   sweep_vk::VkPhysicalDeviceMemoryProperties mem_props{};
+  bool supports_denorm_ftz_f32 = false;
   sweep_vk::VkLibrary *vk_lib = nullptr;
   VkDeviceFns vk{};
   std::shared_ptr<tvb::gpu::ShaderArchive> shader_archive;
@@ -719,6 +805,45 @@ struct VkDeviceContext {
 
     pfnGetPhysicalDeviceProperties(phys, &props);
     pfnGetPhysicalDeviceMemoryProperties(phys, &mem_props);
+
+    // Query Vulkan 1.2 shaderDenormFlushToZeroFloat32 via vkGetPhysicalDeviceProperties2.
+    supports_denorm_ftz_f32 = false;
+    if (props.apiVersion >= ((1u << 22u) | (2u << 12u))) {
+      auto pfnProps2 = load_inst_fn<sweep_vk::PFN_vkGetPhysicalDeviceProperties2>(
+          "vkGetPhysicalDeviceProperties2");
+      if (pfnProps2 != nullptr) {
+        struct LocalFloatControlsProps {
+          uint32_t sType;
+          void *pNext;
+          uint32_t denormBehaviorIndependence;
+          uint32_t roundingModeIndependence;
+          uint32_t shaderSignedZeroInfNanPreserveFloat16;
+          uint32_t shaderSignedZeroInfNanPreserveFloat32;
+          uint32_t shaderSignedZeroInfNanPreserveFloat64;
+          uint32_t shaderDenormPreserveFloat16;
+          uint32_t shaderDenormPreserveFloat32;
+          uint32_t shaderDenormPreserveFloat64;
+          uint32_t shaderDenormFlushToZeroFloat16;
+          uint32_t shaderDenormFlushToZeroFloat32;
+          uint32_t shaderDenormFlushToZeroFloat64;
+          uint32_t shaderRoundingModeRTEFloat16;
+          uint32_t shaderRoundingModeRTEFloat32;
+          uint32_t shaderRoundingModeRTEFloat64;
+          uint32_t shaderRoundingModeRTZFloat16;
+          uint32_t shaderRoundingModeRTZFloat32;
+          uint32_t shaderRoundingModeRTZFloat64;
+        };
+        constexpr uint32_t kSTypeFloatControls = 1000197000u;
+        constexpr uint32_t kSTypeProps2 = 1000059001u;
+        LocalFloatControlsProps fc{};
+        fc.sType = kSTypeFloatControls;
+        sweep_vk::VkPhysicalDeviceProperties2 p2{};
+        p2.sType = static_cast<decltype(p2.sType)>(kSTypeProps2);
+        p2.pNext = &fc;
+        pfnProps2(phys, &p2);
+        supports_denorm_ftz_f32 = (fc.shaderDenormFlushToZeroFloat32 != 0u);
+      }
+    }
 
     if (props.limits.minUniformBufferOffsetAlignment > kPcStrideBytes) {
       throw std::runtime_error(
@@ -1006,10 +1131,22 @@ struct VkDeviceContext {
                                " pipeline pid " + std::to_string(pid));
     }
 
+    std::vector<uint32_t> ftz_patched;
+    const uint32_t *code_words = spv.words;
+    size_t code_count = spv.word_count;
+    if (supports_denorm_ftz_f32) {
+      bool injected = false;
+      ftz_patched = inject_denorm_ftz_f32_spv(spv.words, spv.word_count, injected);
+      if (injected && !ftz_patched.empty()) {
+        code_words = ftz_patched.data();
+        code_count = ftz_patched.size();
+      }
+    }
+
     sweep_vk::VkShaderModuleCreateInfo smci{};
     smci.sType = sweep_vk::VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    smci.codeSize = spv.word_count * sizeof(uint32_t);
-    smci.pCode = spv.words;
+    smci.codeSize = code_count * sizeof(uint32_t);
+    smci.pCode = code_words;
     sweep_vk::VkShaderModule mod{};
     sweep_vk::check_vk(vk.CreateShaderModule(device, &smci, nullptr, &mod),
                        "vkCreateShaderModule");
@@ -1056,6 +1193,16 @@ struct VkDeviceContext {
     dyn_pipes_out.clear();
     if (dyn_models.empty()) return;
     std::lock_guard<std::mutex> lk(pipeline_mu);
+    auto make_key = [](const gpu_sweep::DynamicExprModelInfo &dm) {
+      return std::to_string(dm.n_svar) + ":" + std::to_string(dm.n_cvar) + ":" +
+             std::to_string(dm.n_parm) + ":" + std::to_string(dm.n_lc_channels) +
+             ":" + std::to_string(dm.program_hash) + ":" +
+             (dm.use_ds64 ? "ds64" : "f32");
+    };
+    std::unordered_set<std::string> in_batch;
+    in_batch.reserve(dyn_models.size());
+    for (const auto &dm : dyn_models) in_batch.insert(make_key(dm));
+
     bool compiled_any = false;
     for (const auto &dm : dyn_models) {
       if (dm.pid < gpu_sweep::kNumSweepPipelines) {
@@ -1068,11 +1215,7 @@ struct VkDeviceContext {
         dyn_pipes_out.resize(dyn_idx + 1u, sweep_vk::VkPipeline{});
       }
       // Content-addressed key (independent of registry model_id counter).
-      const std::string key =
-          std::to_string(dm.n_svar) + ":" + std::to_string(dm.n_cvar) + ":" +
-          std::to_string(dm.n_parm) + ":" + std::to_string(dm.n_lc_channels) +
-          ":" + std::to_string(dm.program_hash) + ":" +
-          (dm.use_ds64 ? "ds64" : "f32");
+      const std::string key = make_key(dm);
       auto it = dyn_pipelines.find(key);
       if (it == dyn_pipelines.end() ||
           it->second.pipe == sweep_vk::VkPipeline{}) {
@@ -1097,16 +1240,23 @@ struct VkDeviceContext {
           it->second.pipe = pipe;
           dyn_lru.splice(dyn_lru.end(), dyn_lru, it->second.lru_it);
         } else {
-          if (dyn_pipelines.size() >= kMaxDynVkPipelines && !dyn_lru.empty()) {
-            const std::string old_k = dyn_lru.front();
-            dyn_lru.pop_front();
-            auto old_it = dyn_pipelines.find(old_k);
-            if (old_it != dyn_pipelines.end()) {
-              if (old_it->second.pipe != sweep_vk::VkPipeline{} &&
-                  vk.DestroyPipeline) {
-                vk.DestroyPipeline(device, old_it->second.pipe, nullptr);
+          // Evict only entries NOT needed by the active batch to prevent UAF.
+          if (dyn_pipelines.size() >= kMaxDynVkPipelines) {
+            for (auto lru_it = dyn_lru.begin(); lru_it != dyn_lru.end();) {
+              if (in_batch.count(*lru_it) > 0u) {
+                ++lru_it;
+                continue;
               }
-              dyn_pipelines.erase(old_it);
+              auto old_it = dyn_pipelines.find(*lru_it);
+              if (old_it != dyn_pipelines.end()) {
+                if (old_it->second.pipe != sweep_vk::VkPipeline{} &&
+                    vk.DestroyPipeline) {
+                  vk.DestroyPipeline(device, old_it->second.pipe, nullptr);
+                }
+                dyn_pipelines.erase(old_it);
+              }
+              lru_it = dyn_lru.erase(lru_it);
+              if (dyn_pipelines.size() < kMaxDynVkPipelines) break;
             }
           }
           dyn_lru.push_back(key);
@@ -1607,7 +1757,19 @@ class VulkanSweepSession {
         need_transfer_to_compute = true;
       }
 
-      if (need_transfer_to_compute) {
+      if (need_transfer_to_compute && c > 0u) {
+        // Order both staging transfer writes and prior chunk compute writes.
+        emit_memory_barrier(
+            cb,
+            sweep_vk::VK_PIPELINE_STAGE_TRANSFER_BIT |
+                sweep_vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            sweep_vk::VK_ACCESS_TRANSFER_WRITE_BIT |
+                sweep_vk::VK_ACCESS_SHADER_WRITE_BIT,
+            sweep_vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            sweep_vk::VK_ACCESS_SHADER_READ_BIT |
+                sweep_vk::VK_ACCESS_SHADER_WRITE_BIT |
+                sweep_vk::VK_ACCESS_UNIFORM_READ_BIT);
+      } else if (need_transfer_to_compute) {
         emit_memory_barrier(
             cb,
             sweep_vk::VK_PIPELINE_STAGE_TRANSFER_BIT,

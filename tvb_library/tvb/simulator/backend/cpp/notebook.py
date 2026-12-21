@@ -485,7 +485,17 @@ def _is_gpu_unsupported_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return any(
         tok in msg
-        for tok in ("vulkan", "spir-v", "exprvm", "custom", "unsupported", "device", "gpu")
+        for tok in (
+            "vulkan",
+            "spir-v",
+            "naga",
+            "no gpu",
+            "no hardware gpu",
+            "not supported on gpu",
+            "not supported on vulkan",
+            "unsupported device",
+            "exprvm",
+        )
     )
 
 
@@ -556,6 +566,19 @@ def _trim_sweep_burn_in(res: SweepResult, *, burn_in_steps: int, burn_in_ms: Opt
             v = getattr(res, attr, None)
             if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
                 setattr(res, attr, v[:, keep, ...])
+    mon_outs = getattr(res, "monitor_outputs", None)
+    if mon_outs:
+        trimmed_mons = []
+        for entry in mon_outs:
+            if isinstance(entry, (tuple, list)) and len(entry) == 2:
+                tm, dm = entry
+                t_arr = np.asarray(tm)
+                d_arr = np.asarray(dm)
+                if t_arr.ndim == 1 and t_arr.shape[0] == keep.size and d_arr.ndim >= 2 and d_arr.shape[1] == keep.size:
+                    trimmed_mons.append((t_arr[keep], d_arr[:, keep, ...]))
+                    continue
+            trimmed_mons.append(entry)
+        res.monitor_outputs = trimmed_mons
 
 
 def _sweep_classic_simulator(
@@ -678,13 +701,16 @@ def _sweep_classic_simulator(
             wk["param_grid"] = {k: v[:1] for k, v in param_map.items()}
             wk["n_sweep"] = 1 if not param_map else None
             wk["row_seeds"] = noise_seeds[:1] if noise_seeds is not None else None
+            wk["retain_traces"] = False
             try:
                 _ir_adapters.run_ir_sweep(sim, **wk)
-            except Exception:
-                if is_auto_dev and eff_device != "cpu":
+            except Exception as gpu_exc:
+                if is_auto_dev and eff_device != "cpu" and _is_gpu_unsupported_error(gpu_exc):
                     eff_device = "cpu"
                     ir_kw["device"] = "cpu"
                     ir_kw["rng_mode"] = rng_mode
+                else:
+                    raise
             warmup_seconds = time.perf_counter() - tw0
             t0 = time.perf_counter()
         try:
@@ -757,14 +783,6 @@ def _sweep_classic_simulator(
     if proj_mons and bool(retain_traces):
         _project_sweep_traces(res, proj_mons, dt_cl)
     _trim_sweep_burn_in(res, burn_in_steps=burn_in_steps, burn_in_ms=burn_in_ms, dt_ms=dt_cl)
-    if progress is True:
-        try:
-            import tqdm.auto
-
-            with tqdm.auto.tqdm(total=res.n_sweep, desc=res.backend, unit="row") as pbar:
-                pbar.update(res.n_sweep)
-        except Exception:
-            pass
     return res
 
 
@@ -1055,12 +1073,15 @@ def sweep(
             wk["n_sweep"] = 1 if not param_map else None
             wk["row_seeds"] = eff_noise_seeds[:1] if eff_noise_seeds is not None else None
             w_params = {k: v[:1] for k, v in param_map.items()}
+            wk["retain_traces"] = False
             try:
                 _ir_adapters.run_ir_sweep_result(ir_target, min(2, int(eff_nstep)), w_params, **wk)
-            except Exception:
-                if is_auto_dev and eff_device != "cpu":
+            except Exception as gpu_exc:
+                if is_auto_dev and eff_device != "cpu" and _is_gpu_unsupported_error(gpu_exc):
                     eff_device = "cpu"
                     ir_call_kw["device"] = "cpu"
+                else:
+                    raise
             warmup_seconds = time.perf_counter() - tw0
         try:
             res_ir = _ir_adapters.run_ir_sweep_result(

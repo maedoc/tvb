@@ -497,7 +497,7 @@ def run_mpr_heterogeneous_demo(
     net = _build_mosaic_network(mpr, weights, dt=0.02, scale=g_true, nsig=[0.001, 0.001])
     res_vk = sweep(
         net, 10000, coupling_scale=np.array([g_true]), device=dev_id,
-        monitors=[monitors.TemporalAverage(period=5.0)],
+        monitors=[monitors.TemporalAverage(period=5.0)], seed=42,
     )
     ts_vk = np.asarray(res_vk.squeezed(), dtype=np.float64)[0, :, 0, :]
     return {

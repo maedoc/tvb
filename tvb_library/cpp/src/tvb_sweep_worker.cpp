@@ -20,6 +20,9 @@
 // When using The Virtual Brain for scientific publications, please cite it as explained here:
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
+/// @file tvb_sweep_worker.cpp
+/// @brief SIMD worker-thread execution engine for batched CPU parameter sweeps and fused Heun loops.
+
 #include "tvb/core/thread_pool.hpp"
 #include "tvb/sim/tvb_sweep.hpp"
 
@@ -1961,6 +1964,163 @@ class SweepWorkerState {
     const float *c1_ptr =
         (n_sub == 2 && !sw.c2.empty()) ? sw.c2.data() : c0_ptr;
     const float *p_ptr = sw.p.empty() ? nullptr : sw.p.data();
+
+    if (sn.expr_program != nullptr) {
+      // L1-resident fused 1-step/2-step Heun loop for custom ExprProgram models.
+      const auto &prog = *sn.expr_program;
+      const int n_sv = sn.n_svar;
+      const int n_cv = sn.n_cvar;
+      const int n_node = sn.n_nodes;
+      const int n_parm = sn.n_parm;
+      const float dt = sn.dt_f32;
+      const float dt_half = 0.5f * dt;
+      const uint32_t Hm1 = h_cap - 1u;
+      const size_t reg_floats =
+          static_cast<size_t>(std::max(1, prog.n_regs())) * static_cast<size_t>(W);
+      thread_local std::vector<float> expr_reg_tls;
+      if (expr_reg_tls.size() < reg_floats) expr_reg_tls.resize(reg_floats);
+      float *reg = expr_reg_tls.data();
+      prog.preload_consts_simd<W>(reg);
+
+      float x_loc[32 * W];
+      float xi_loc[32 * W];
+      float dx1_loc[32 * W];
+      float dx2_loc[32 * W];
+      float c_loc[16 * W];
+      auto apply_loc_bounds = [&](float *buf, int j) noexcept {
+        if (sv_lo != nullptr) {
+          for (int sv = 0; sv < n_sv; ++sv) {
+            const float lo = sv_lo[sv];
+            if (std::isnan(lo)) continue;
+            float *row = buf + static_cast<size_t>(sv) * static_cast<size_t>(W);
+            #pragma omp simd
+            for (int l = 0; l < W; ++l) {
+              if (!std::isnan(row[l]) && row[l] < lo) row[l] = lo;
+            }
+          }
+        }
+        if (sv_hi != nullptr) {
+          for (int sv = 0; sv < n_sv; ++sv) {
+            const float hi = sv_hi[sv];
+            if (std::isnan(hi)) continue;
+            float *row = buf + static_cast<size_t>(sv) * static_cast<size_t>(W);
+            #pragma omp simd
+            for (int l = 0; l < W; ++l) {
+              if (!std::isnan(row[l]) && row[l] > hi) row[l] = hi;
+            }
+          }
+        }
+        if (n_clamp > 0 && clamp_idx != nullptr && clamp_val != nullptr) {
+          for (int ci = 0; ci < n_clamp; ++ci) {
+            const int sv = clamp_idx[ci];
+            const float cv = clamp_val[static_cast<size_t>(ci) * static_cast<size_t>(n_node) +
+                                       static_cast<size_t>(j)];
+            float *row = buf + static_cast<size_t>(sv) * static_cast<size_t>(W);
+            #pragma omp simd
+            for (int l = 0; l < W; ++l) row[l] = cv;
+          }
+        }
+      };
+
+      float *x_base = sw.x.data();
+      float *xi_base = sw.xi.data();
+      const size_t nw = static_cast<size_t>(n_sv) * static_cast<size_t>(W);
+      for (int j = 0; j < n_node; ++j) {
+        const float *p_node =
+            (p_ptr != nullptr)
+                ? (p_ptr + static_cast<size_t>(j) * static_cast<size_t>(n_parm) * static_cast<size_t>(W))
+                : nullptr;
+        prog.load_node_parms_simd<W>(reg, p_node, n_parm);
+        for (int sv = 0; sv < n_sv; ++sv) {
+          const float *src_x =
+              x_base + (static_cast<size_t>(sv) * static_cast<size_t>(n_node) + static_cast<size_t>(j)) * static_cast<size_t>(W);
+          float *dst_x = x_loc + static_cast<size_t>(sv) * static_cast<size_t>(W);
+          #pragma omp simd
+          for (int l = 0; l < W; ++l) dst_x[l] = src_x[l];
+        }
+        for (int sub = 0; sub < n_sub; ++sub) {
+          const float *c_cur = (sub == 0) ? c0_ptr : c1_ptr;
+          if (c_cur != nullptr) {
+            for (int cv = 0; cv < n_cv; ++cv) {
+              const float *src_c =
+                  c_cur + (static_cast<size_t>(cv) * static_cast<size_t>(n_node) + static_cast<size_t>(j)) * static_cast<size_t>(W);
+              float *dst_c = c_loc + static_cast<size_t>(cv) * static_cast<size_t>(W);
+              #pragma omp simd
+              for (int l = 0; l < W; ++l) dst_c[l] = src_c[l];
+            }
+          }
+          const float *nz_cur = (sub == 0) ? nz0 : nz1;
+          prog.eval_one_node_simd<W>(dx1_loc, x_loc, (n_cv > 0) ? c_loc : nullptr, n_cv, reg);
+          if (nz_cur != nullptr) {
+            for (int sv = 0; sv < n_sv; ++sv) {
+              const size_t off = static_cast<size_t>(sv) * static_cast<size_t>(W);
+              const float *nzw =
+                  nz_cur + (static_cast<size_t>(sv) * static_cast<size_t>(n_node) + static_cast<size_t>(j)) * static_cast<size_t>(W);
+              #pragma omp simd
+              for (int l = 0; l < W; ++l) xi_loc[off + l] = x_loc[off + l] + dt * dx1_loc[off + l] + nzw[l];
+            }
+          } else {
+            #pragma omp simd
+            for (size_t k = 0; k < nw; ++k) xi_loc[k] = x_loc[k] + dt * dx1_loc[k];
+          }
+          apply_loc_bounds(xi_loc, j);
+          prog.eval_one_node_simd<W>(dx2_loc, xi_loc, (n_cv > 0) ? c_loc : nullptr, n_cv, reg);
+          if (nz_cur != nullptr) {
+            for (int sv = 0; sv < n_sv; ++sv) {
+              const size_t off = static_cast<size_t>(sv) * static_cast<size_t>(W);
+              const float *nzw =
+                  nz_cur + (static_cast<size_t>(sv) * static_cast<size_t>(n_node) + static_cast<size_t>(j)) * static_cast<size_t>(W);
+              #pragma omp simd
+              for (int l = 0; l < W; ++l) {
+                x_loc[off + l] += dt_half * (dx1_loc[off + l] + dx2_loc[off + l]) + nzw[l];
+              }
+            }
+          } else {
+            #pragma omp simd
+            for (size_t k = 0; k < nw; ++k) x_loc[k] += dt_half * (dx1_loc[k] + dx2_loc[k]);
+          }
+          apply_loc_bounds(x_loc, j);
+          for (int sv = 0; sv < n_sv; ++sv) {
+            const float *xv = x_loc + static_cast<size_t>(sv) * static_cast<size_t>(W);
+            for (int l = 0; l < W; ++l) {
+              if (!std::isfinite(xv[l])) lane_nonfinite_[static_cast<size_t>(l)] = 1u;
+            }
+          }
+          if (n_hc > 0 && ring_ptr != nullptr) {
+            const uint32_t slot = (ring_slot0 + static_cast<uint32_t>(sub)) & Hm1;
+            for (int hc = 0; hc < n_hc; ++hc) {
+              const int sv = hist_cvars[hc];
+              const float *src_r = x_loc + static_cast<size_t>(sv) * static_cast<size_t>(W);
+              float *dst_r =
+                  ring_ptr + ((static_cast<size_t>(hc) * static_cast<size_t>(n_node) + static_cast<size_t>(j)) *
+                                  static_cast<size_t>(h_cap) +
+                              static_cast<size_t>(slot)) *
+                                 static_cast<size_t>(W);
+              #pragma omp simd
+              for (int l = 0; l < W; ++l) dst_r[l] = src_r[l];
+            }
+          }
+          if (n_sub == 2 && sub == 0 && store_mid_xi && xi_base != nullptr) {
+            for (int sv = 0; sv < n_sv; ++sv) {
+              const float *src_m = x_loc + static_cast<size_t>(sv) * static_cast<size_t>(W);
+              float *dst_m =
+                  xi_base + (static_cast<size_t>(sv) * static_cast<size_t>(n_node) + static_cast<size_t>(j)) * static_cast<size_t>(W);
+              #pragma omp simd
+              for (int l = 0; l < W; ++l) dst_m[l] = src_m[l];
+            }
+          }
+        }
+        for (int sv = 0; sv < n_sv; ++sv) {
+          const float *src_x = x_loc + static_cast<size_t>(sv) * static_cast<size_t>(W);
+          float *dst_x =
+              x_base + (static_cast<size_t>(sv) * static_cast<size_t>(n_node) + static_cast<size_t>(j)) * static_cast<size_t>(W);
+          #pragma omp simd
+          for (int l = 0; l < W; ++l) dst_x[l] = src_x[l];
+        }
+      }
+      sw.subnet_step += static_cast<uint64_t>(n_sub);
+      return;
+    }
 
     const int ok = tvb::eval_heun_fused_with_isa<W>(
         exec_isa_, sn.model_id, sn.n_nodes, sn.n_parm, sn.n_svar, sn.n_cvar,

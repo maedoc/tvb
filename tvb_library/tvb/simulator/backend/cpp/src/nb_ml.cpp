@@ -1,11 +1,15 @@
 // Nanobind bindings for TVB C++17 ML submodule (_cpp.ml).
 
+/// @file nb_ml.cpp
+/// @brief Nanobind bindings for machine-learning tensor and operator helpers (`ml` submodule).
+
 #include "nb_cde_common.hpp"
 
 namespace tvb::cde {
 
 using namespace detail;
 
+/// @brief Register ML tensor/operator bindings on submodule @p m.
 void bind_ml_submodule(nb::module_ &m) {
   using namespace tvb::ml::dl;
 

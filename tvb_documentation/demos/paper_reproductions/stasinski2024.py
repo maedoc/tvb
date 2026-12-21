@@ -29,7 +29,7 @@ Reference:
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -241,7 +241,8 @@ def build_dfic_mosaic(
     adapt_on: float = 1.0,
     speed_m_s: float = 5.0,
     dt: float = 1.0,
-    sigma: float = 0.0,
+    nsig: float = 0.0,
+    sigma: Optional[float] = None,
     tavg_period: float = 5.0,
     seed: int = 42,
 ) -> NetworkSet:
@@ -255,11 +256,12 @@ def build_dfic_mosaic(
         adapt_on=np.array([adapt_on]),
         variables_of_interest=("y0", "y1", "y2", "y0d", "wFIC"),
     )
-    if sigma > 0.0:
-        # Note: TVB Additive uses g(x) = sqrt(2 * nsig); passing sigma directly sets variance rate nsig=sigma.
-        nsig = np.zeros((9, 1, 1), dtype=np.float64)
-        nsig[3, 0, 0] = float(sigma)
-        scheme = integrators.HeunStochastic(dt=dt, noise=integrators.noise.Additive(nsig=nsig, noise_seed=seed))
+    eff_nsig = float(nsig if sigma is None else 0.5 * float(sigma) ** 2)
+    if eff_nsig > 0.0:
+        # TVB Additive uses g(x) = sqrt(2 * nsig), so nsig is the variance rate (D = 0.5 * sigma^2).
+        nsig_arr = np.zeros((9, 1, 1), dtype=np.float64)
+        nsig_arr[3, 0, 0] = eff_nsig
+        scheme = integrators.HeunStochastic(dt=dt, noise=integrators.noise.Additive(nsig=nsig_arr, noise_seed=seed))
     else:
         scheme = integrators.HeunDeterministic(dt=dt)
     sn = Subnetwork(

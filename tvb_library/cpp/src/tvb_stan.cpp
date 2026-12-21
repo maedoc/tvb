@@ -21,6 +21,10 @@
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
 #include "tvb/fit/tvb_mcmc_diagnostics.hpp"
+
+/// @file tvb_stan.cpp
+/// @brief Implementation of MCMC diagnostics (`rhat`, `ess_bulk`, `ess_tail`),
+///        Pathfinder variational inference, NUTS HMC sampling, and Laplace approximation.
 #include "tvb/fit/tvb_stan_pathfinder.hpp"
 #include "tvb/fit/tvb_stan_nuts.hpp"
 #include "tvb/fit/tvb_stan_laplace.hpp"
@@ -257,6 +261,7 @@ inline std::vector<double> extract_param_matrix(const double *chains,
 
 // chains shape: [n_chains, n_draws, dim] row-major -> returns [dim].
 
+/// @brief Compute split rank-normalized R-hat across chains for each parameter.
 std::vector<double> rhat(const double *chains, int64_t n_chains,
                                 int64_t n_draws, int dim) {
   if (n_chains < 1 || n_draws < 1 || dim <= 0 || chains == nullptr) {
@@ -307,6 +312,7 @@ std::vector<double> rhat(const double *chains, int64_t n_chains,
   return out;
 }
 
+/// @brief Compute bulk effective sample size across chains for each parameter.
 std::vector<double> ess_bulk(const double *chains, int64_t n_chains,
                                     int64_t n_draws, int dim) {
   if (n_chains < 1 || n_draws < 1 || dim <= 0 || chains == nullptr) {
@@ -330,6 +336,7 @@ std::vector<double> ess_bulk(const double *chains, int64_t n_chains,
   return out;
 }
 
+/// @brief Compute tail effective sample size across chains for each parameter.
 std::vector<double> ess_tail(const double *chains, int64_t n_chains,
                                     int64_t n_draws, int dim) {
   if (n_chains < 1 || n_draws < 1 || dim <= 0 || chains == nullptr) {

@@ -22,6 +22,9 @@
 
 // Nanobind bindings for TVB C++17 geodesic distances (_cpp.gdist).
 
+/// @file nb_gdist.cpp
+/// @brief Nanobind bindings for geodesic distance computation on cortical triangle meshes.
+
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>
@@ -80,6 +83,7 @@ nb::ndarray<nb::numpy, T> vec_to_zero_copy_ndarray(
   return nb::ndarray<nb::numpy, T>(ptr, shape.size(), shape.data(), owner);
 }
 
+/// @brief Validate vertex and triangle index arrays for manifold geodesic queries.
 inline void validate_mesh_arrays(const VertArray& vertices,
                                  const TriArray& triangles) {
   if (vertices.shape(1) != 3u) {
@@ -199,6 +203,7 @@ nb::tuple mesh_distance_matrix_of_selected_points_csc(const GeodesicMesh& mesh,
 
 }  // namespace
 
+/// @brief Register geodesic distance bindings on module @p m.
 void bind_gdist_module(nb::module_& m) {
   auto g = m.def_submodule(
       "gdist", "Exact polyhedral geodesic distances (C++17 MMP)");

@@ -2849,6 +2849,22 @@ def test_cpp_mrdocs_config_and_public_header_docstrings():
     ]
     assert missing_docs == [], f"Public headers missing /// MrDocs docstrings: {missing_docs}"
 
+    cpp_src_root = tvb_lib_dir / "cpp" / "src"
+    nb_src_root = tvb_lib_dir / "tvb" / "simulator" / "backend" / "cpp" / "src"
+    file_header_targets = (
+        sorted(inc_root.rglob("*.hpp"))
+        + sorted(inc_root.rglob("*.inc"))
+        + sorted(cpp_src_root.glob("*.cpp"))
+        + sorted(nb_src_root.glob("nb_*.cpp"))
+        + sorted(nb_src_root.glob("nb_*.hpp"))
+    )
+    missing_file_tag = [
+        p.relative_to(tvb_lib_dir).as_posix()
+        for p in file_header_targets
+        if "/// @file" not in p.read_text(encoding="utf-8", errors="ignore")
+    ]
+    assert missing_file_tag == [], f"C++ sources/headers missing /// @file: {missing_file_tag}"
+
 
 def test_expr_compiler_depth_dag_caps_and_lookup_enforcement():
     """Verify AST depth/DAG caps in expr_compiler and allow_custom=False gating."""

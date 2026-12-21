@@ -20,6 +20,10 @@
 // When using The Virtual Brain for scientific publications, please cite it as explained here:
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
+/// @file network_session.cpp
+/// @brief Implementation of @ref tvb::ir::ParamBindingTable and @ref tvb::ir::NetworkSession
+///        for interactive compilation, live parameter patching, execution, and sweeps.
+
 #include "tvb/sim/network_session.hpp"
 
 #include <algorithm>
@@ -158,6 +162,7 @@ ParamBindingTable::ParamBindingTable(const NetworkSpec &spec) {
   }
 }
 
+/// @brief Register a symbolic parameter path and its underlying @ref ParamSlotRef.
 void ParamBindingTable::register_path(const std::string &path,
                                       ParamSlotRef ref) {
   auto it = map_.find(path);
@@ -173,11 +178,13 @@ void ParamBindingTable::register_path(const std::string &path,
   paths_.push_back(path);
 }
 
+/// @brief Return true if @p path is registered in the binding table.
 bool ParamBindingTable::contains(const std::string &path) const {
   return ambiguous_.find(path) == ambiguous_.end() &&
          map_.find(path) != map_.end();
 }
 
+/// @brief Look up @p path, returning `std::nullopt` when absent.
 std::optional<ParamSlotRef> ParamBindingTable::find(
     const std::string &path) const {
   if (ambiguous_.find(path) != ambiguous_.end()) {
@@ -190,6 +197,7 @@ std::optional<ParamSlotRef> ParamBindingTable::find(
   return it->second;
 }
 
+/// @brief Resolve @p path to its @ref ParamSlotRef or throw if unregistered.
 const ParamSlotRef &ParamBindingTable::resolve(const std::string &path) const {
   if (ambiguous_.find(path) != ambiguous_.end()) {
     throw std::invalid_argument(
@@ -270,12 +278,14 @@ NetworkSession &NetworkSession::operator=(NetworkSession &&other) noexcept {
   return *this;
 }
 
+/// @brief Escalate session dirty state monotonically to at least @p next_state.
 void NetworkSession::escalate_dirty(SessionDirtyState next_state) noexcept {
   if (static_cast<int32_t>(next_state) > static_cast<int32_t>(dirty_)) {
     dirty_ = next_state;
   }
 }
 
+/// @brief Rebuild mapping from specification projection indices to compiled projection indices.
 void NetworkSession::rebuild_spec_to_compiled_proj_map() {
   spec_to_compiled_proj_.assign(spec_.projections.size(), -1);
   int c_idx = 0;
@@ -296,6 +306,7 @@ void NetworkSession::rebuild_spec_to_compiled_proj_map() {
   }
 }
 
+/// @brief Perform full network and monitor recompilation and refresh live runtime state.
 void NetworkSession::full_compile() {
   std::shared_ptr<const CompiledNetwork> c = compile_network(spec_);
   auto work = std::make_shared<CompiledNetwork>(*c);
@@ -315,6 +326,7 @@ void NetworkSession::full_compile() {
   ++compile_count_;
 }
 
+/// @brief Set a scalar parameter identified by @p path and mark the appropriate dirty state.
 void NetworkSession::set_param(const std::string &path, float value) {
   if (!std::isfinite(value)) {
     throw std::invalid_argument(
@@ -456,6 +468,7 @@ void NetworkSession::set_param(const std::string &path, float value) {
   ++revision_;
 }
 
+/// @brief Set a vector-valued parameter identified by @p path.
 void NetworkSession::set_param_vec(const std::string &path,
                                    tvb::Span<const float> values) {
   if (values.empty()) {
@@ -524,6 +537,7 @@ void NetworkSession::set_param_vec(const std::string &path,
   ++revision_;
 }
 
+/// @brief Retrieve the current values for parameter @p path.
 std::vector<float> NetworkSession::get_param(const std::string &path) const {
   if (compiled_work_ == nullptr) {
     throw std::logic_error(
@@ -562,6 +576,7 @@ std::vector<float> NetworkSession::get_param(const std::string &path) const {
   return {};
 }
 
+/// @brief Replace CSR/dense weights of projection @p proj_idx and schedule live update.
 void NetworkSession::update_projection_weights(
     int proj_idx, tvb::Span<const float> weights) {
   if (proj_idx < 0 ||
@@ -597,6 +612,7 @@ void NetworkSession::update_projection_weights(
   ++revision_;
 }
 
+/// @brief Apply pending parameter patches directly to the live @ref IrRunner without full recompile.
 void NetworkSession::patch_live_runner_params() {
   if (compiled_work_ == nullptr || runner_ == nullptr) {
     throw std::logic_error(
@@ -730,6 +746,7 @@ void NetworkSession::patch_live_runner_params() {
   adj_realloc_fn_ = nullptr;
 }
 
+/// @brief Compile or patch the session so the runtime matches the current spec.
 void NetworkSession::ensure_compiled() {
   if (dirty_ == SessionDirtyState::Clean) {
     return;
@@ -742,17 +759,20 @@ void NetworkSession::ensure_compiled() {
   full_compile();
 }
 
+/// @brief Set initial state buffer for subnetwork @p subnet_idx.
 void NetworkSession::set_initial_state(int subnet_idx,
                                        tvb::Span<const float> x0) {
   ensure_compiled();
   runner_->set_initial_state(subnet_idx, x0.data(), x0.size());
 }
 
+/// @brief Reset the live @ref IrRunner to `t = 0`.
 void NetworkSession::reset() {
   ensure_compiled();
   runner_->reset();
 }
 
+/// @brief Advance the session by @p n_steps master integration steps and drain monitor outputs.
 std::vector<DrainOutput> NetworkSession::run(int n_steps) {
   ctx_.throw_if_cancelled("NetworkSession::run: cancelled by ExecutionContext");
   ensure_compiled();
@@ -774,6 +794,7 @@ std::vector<DrainOutput> NetworkSession::run(int n_steps) {
   return runner_->drain();
 }
 
+/// @brief Capture a serializable @ref IrCheckpoint snapshot of the live session.
 IrCheckpoint NetworkSession::snapshot() const {
   if (runner_ == nullptr || compiled_work_ == nullptr) {
     throw std::logic_error(
@@ -786,11 +807,13 @@ IrCheckpoint NetworkSession::snapshot() const {
   return runner_->snapshot();
 }
 
+/// @brief Restore live session state from @p ckpt.
 void NetworkSession::restore(const IrCheckpoint &ckpt) {
   ensure_compiled();
   runner_->restore(ckpt);
 }
 
+/// @brief Execute a parameter sweep over the compiled session network and monitors.
 SweepResult NetworkSession::sweep(const SweepConfig &cfg) {
   ensure_compiled();
   SweepConfig eff_cfg = cfg;

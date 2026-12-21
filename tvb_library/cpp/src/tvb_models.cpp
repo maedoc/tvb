@@ -26,6 +26,9 @@
 #include "tvb/models/tvb_model_ad.hpp"
 #include "tvb/models/tvb_model_configure.hpp"
 #include "tvb/models/tvb_model_node_ad.hpp"
+/// @file tvb_models.cpp
+/// @brief Model registry initialization, built-in model metadata, and ISA-dispatched `dfun` entry points.
+
 #include "tvb/models/tvb_model_registry.hpp"
 #include "tvb/models/tvb_neural_ode_desc.hpp"
 

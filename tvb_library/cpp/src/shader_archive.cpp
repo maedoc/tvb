@@ -26,6 +26,10 @@
 
 #include "tvb/gpu/shader_archive.hpp"
 
+/// @file shader_archive.cpp
+/// @brief Implementation of `ShaderArchive`, built-in zlib/DEFLATE inflation,
+///        CRC32/Adler32 checks, and default SPIR-V / Metal MSL shader lookups.
+
 #include "tvb/gpu/tvb_dl_metal_msl.hpp"
 #include "tvb/gpu/tvb_dl_vk_spv.hpp"
 #include "tvb/gpu/tvb_sweep_metal_msl.hpp"
@@ -91,6 +95,7 @@ inline uint64_t entry_key(ShaderDomain domain, ShaderBackend backend,
          static_cast<uint64_t>(pid);
 }
 
+/// @brief Check whether `path` refers to a regular file.
 bool is_regular_file(const std::string &path) noexcept {
   if (path.empty()) return false;
 #if defined(_WIN32)
@@ -104,6 +109,7 @@ bool is_regular_file(const std::string &path) noexcept {
 #endif
 }
 
+/// @brief Check whether `path` refers to a directory.
 bool is_directory(const std::string &path) noexcept {
   if (path.empty()) return false;
 #if defined(_WIN32)
@@ -176,6 +182,7 @@ std::string probe_module_relative_archive(const std::string &mod_dir) {
 // Self-contained RFC-1950 / RFC-1951 DEFLATE decompressor
 // ---------------------------------------------------------------------------
 
+/// @brief LSB-first bitstream reader used by the built-in DEFLATE decoder.
 struct BitReader {
   const uint8_t *data = nullptr;
   size_t pos = 0u;
@@ -230,6 +237,7 @@ struct BitReader {
   }
 };
 
+/// @brief Canonical Huffman decoding table for DEFLATE streams.
 struct HuffmanTable {
   static constexpr int kMaxBits = 15;
   static constexpr int kMaxSyms = 288;
@@ -287,6 +295,7 @@ struct HuffmanTable {
   }
 };
 
+/// @brief Lazily initialized static Huffman tables for fixed DEFLATE blocks.
 struct FixedHuffmanTables {
   HuffmanTable litlen;
   HuffmanTable dist;
@@ -459,6 +468,7 @@ void inflate_stored_block(BitReader &br, std::vector<uint8_t> &out,
 // Default singleton state & internal archive structures
 // ---------------------------------------------------------------------------
 
+/// @brief Process-wide state backing the default `ShaderArchive` lookup.
 struct DefaultArchiveState {
   std::mutex mu;
   uint64_t generation = 0u;
@@ -476,6 +486,7 @@ DefaultArchiveState &default_state() {
   return *state;
 }
 
+/// @brief Index entry describing a single compressed or decoded shader payload.
 struct EntrySlot {
   ShaderDomain domain = ShaderDomain::Sweep;
   ShaderBackend backend = ShaderBackend::SpirV;
@@ -541,6 +552,7 @@ std::string resolve_archive_path_with_override(
 
 }  // namespace
 
+/// @brief Private implementation state for `ShaderArchive`.
 struct ShaderArchive::Impl {
   std::mutex mu;
   bool loaded = false;

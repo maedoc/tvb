@@ -22,6 +22,9 @@
 // Nanobind bindings for TVB C++ SweepRunner, GPU sweep devices,
 // TvbGpuAvailableWarning, and GPU tape execution.
 
+/// @file nb_sweep.cpp
+/// @brief Nanobind bindings for TVB parameter sweeps, device discovery, and sweep checkpoints.
+
 #include "nb_binding_common.hpp"
 
 #include "../tvb_rng.hpp"
@@ -42,6 +45,7 @@ namespace tvb::ir {
 
 namespace nb = nanobind;
 
+/// @brief Register `SweepRunner`, `SweepConfig`, device selection, and checkpoint bindings on @p m_ir.
 void bind_sweep(nanobind::module_ &m_ir) {
   using namespace nb_detail;
   using ::tvb::make_owned_array;

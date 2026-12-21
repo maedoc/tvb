@@ -345,7 +345,7 @@ def _fit_exp_reg(x: np.ndarray, y: np.ndarray) -> Dict[str, object]:
         f_stat = ((tss - sse) / 2.0) / max(sse / max(n - 3, 1), 1e-18)
         p_val = float(1.0 - stats.f.cdf(f_stat, 2, max(n - 3, 1)))
         r_val = float(abs(stats.pearsonr(y, yhat).statistic)) if np.std(yhat) > 1e-12 else 0.0
-    except Exception:
+    except (RuntimeError, ValueError):
         yhat = np.full_like(y, float(np.mean(y)))
         sse, r_val, p_val = float("inf"), 0.0, 1.0
     return {"kind": "Exponential", "yhat": yhat, "sse": sse, "r": r_val, "p": p_val}

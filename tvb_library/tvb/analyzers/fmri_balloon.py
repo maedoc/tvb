@@ -513,6 +513,14 @@ def _resolve_balloon_params(
     for name, val in overrides.items():
         if val is not None:
             cfg[name] = val if name == "readout" else float(val)
+    if not (0.0 < float(cfg["E0"]) < 1.0):
+        raise ValueError(f"Balloon-Windkessel E0 must be in (0, 1), got {cfg['E0']}.")
+    for p_name in ("tau_o", "alpha", "kappa", "gamma", "V0"):
+        p_val = float(cfg[p_name])
+        if not math.isfinite(p_val) or p_val <= 0.0:
+            raise ValueError(f"Balloon-Windkessel {p_name} must be finite and > 0, got {p_val}.")
+    if float(cfg["V0"]) >= 1.0:
+        raise ValueError(f"Balloon-Windkessel V0 must be in (0, 1), got {cfg['V0']}.")
     k1, k2, k3 = _compute_readout_coeffs(cfg)
     cfg["k1"], cfg["k2"], cfg["k3"] = float(k1), float(k2), float(k3)
     return cfg

@@ -254,7 +254,7 @@ function(_tvb_cpp_configure_cxx_target tgt)
     )
   elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_compile_options(${tgt} PRIVATE
-      -O3 -funroll-loops -fopenmp-simd -ffp-contract=off ${_tvb_cpp_werror_cxx20}
+      -O3 -funroll-loops -fopenmp-simd -fno-math-errno -ffp-contract=off ${_tvb_cpp_werror_cxx20}
     )
     if(TVB_CPP_NATIVE_ARCH AND NOT CMAKE_CROSSCOMPILING)
       target_compile_options(${tgt} PRIVATE -march=native)
@@ -334,6 +334,12 @@ if(TVB_ENABLE_BLAS AND NOT _tvb_cpp_is_emscripten)
         set(_tvb_need_blas_dep TRUE)
       endif()
     endif()
+    if(NOT _tvb_need_blas_dep AND CMAKE_DL_LIBS)
+      # Enable runtime dlopen CBLAS fallback when <cblas.h> headers are absent.
+      target_link_libraries(tvb_core PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+  elseif(UNIX AND NOT MSVC AND CMAKE_DL_LIBS)
+    target_link_libraries(tvb_core PRIVATE ${CMAKE_DL_LIBS})
   endif()
 endif()
 
@@ -366,11 +372,11 @@ if(_tvb_cpp_use_multi_isa_x86)
   else()
     set_source_files_properties(
       src/tvb_isa_sse42.cpp
-      PROPERTIES COMPILE_OPTIONS "-O3;-msse4.2;-mno-avx;-mno-fma;-ffp-contract=off;-fno-lto"
+      PROPERTIES COMPILE_OPTIONS "-O3;-msse4.2;-mno-avx;-mno-fma;-fno-math-errno;-ffp-contract=off;-fno-lto"
     )
     set_source_files_properties(
       src/tvb_isa_avx2.cpp
-      PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mno-avx512f;-mno-fma;-ffp-contract=off;-fno-lto"
+      PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mno-avx512f;-mno-fma;-fno-math-errno;-ffp-contract=off;-fno-lto"
     )
   endif()
 endif()

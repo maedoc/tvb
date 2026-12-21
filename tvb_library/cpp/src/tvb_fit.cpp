@@ -21,6 +21,10 @@
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
 #include "tvb/core/errors.hpp"
+
+/// @file tvb_fit.cpp
+/// @brief Implementation of parameter bijectors, batched adjoint evaluation,
+///        `CppAdamW`, and `FusedAdjointRunnerPool` for `tvb::fit`.
 #include "tvb/core/thread_pool.hpp"
 #include "tvb/fit/tvb_adjoint.hpp"
 #include "tvb/fit/tvb_features_ad.hpp"
@@ -49,6 +53,7 @@
 
 namespace tvb::fit {
 
+/// @brief Return the compiled fitting module IR ABI version.
 uint32_t fit_abi_version() noexcept {
   return ::tvb::ir::kIrVersion;
 }
@@ -57,6 +62,7 @@ uint32_t fit_abi_version() noexcept {
 
 namespace tvb::fit::optim {
 
+/// @brief Numerically stable logistic sigmoid.
 double sigmoid_stable(double z) {
   if (z >= 0.0) {
     return 1.0 / (1.0 + std::exp(-z));
@@ -65,12 +71,14 @@ double sigmoid_stable(double z) {
   return e / (1.0 + e);
 }
 
+/// @brief Numerically stable softplus `log(1 + exp(z))`.
 double softplus_stable(double z) {
   if (z > 30.0) return z;
   if (z < -30.0) return std::exp(z);
   return std::log1p(std::exp(z));
 }
 
+/// @brief Numerically stable inverse softplus `log(expm1(y))`.
 double inv_softplus_stable(double y) {
   if (y <= 0.0) throw std::invalid_argument("inv_softplus requires y > 0");
   if (y > 30.0) return y;

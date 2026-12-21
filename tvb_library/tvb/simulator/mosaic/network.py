@@ -131,8 +131,8 @@ def normalize_weights(weights, mode: str = "row_sum"):
                 mat.data /= denom
             return mat
         if mode == "row_sum":
-            rsum = np.asarray(mat.sum(axis=1)).ravel()
-            inv = np.where(np.abs(rsum) > 0.0, 1.0 / np.maximum(np.abs(rsum), 1e-30), 0.0)
+            rsum = np.asarray(np.abs(mat).sum(axis=1)).ravel()
+            inv = np.where(rsum > 0.0, 1.0 / np.maximum(rsum, 1e-30), 0.0)
             return (_sp.diags(inv) @ mat).tocsr()
         if mode == "max_row_sum":
             rsum = np.asarray(np.abs(mat).sum(axis=1)).ravel()
@@ -140,8 +140,8 @@ def normalize_weights(weights, mode: str = "row_sum"):
             if denom > 0.0:
                 mat.data /= denom
             return mat
-        csum = np.asarray(mat.sum(axis=0)).ravel()
-        inv = np.where(np.abs(csum) > 0.0, 1.0 / np.maximum(np.abs(csum), 1e-30), 0.0)
+        csum = np.asarray(np.abs(mat).sum(axis=0)).ravel()
+        inv = np.where(csum > 0.0, 1.0 / np.maximum(csum, 1e-30), 0.0)
         return (mat @ _sp.diags(inv)).tocsr()
 
     arr = np.array(weights, dtype=np.float64, copy=True)
@@ -174,7 +174,8 @@ def _check_shared_stochastic_schemes(subnets) -> None:
         noise = getattr(sch, "noise", None)
         if noise is None:
             continue
-        if id(sch) in seen_schemes:
+        shared_scheme = id(sch) in seen_schemes
+        if shared_scheme:
             warnings.warn(
                 f"Subnetworks {seen_schemes[id(sch)]!r} and {sn.name!r} share the exact same "
                 f"stochastic integrator instance ({type(sch).__name__}); they will share "
@@ -184,7 +185,7 @@ def _check_shared_stochastic_schemes(subnets) -> None:
             )
         else:
             seen_schemes[id(sch)] = sn.name
-        if id(noise) in seen_noises and id(sch) not in seen_schemes:
+        if id(noise) in seen_noises and not shared_scheme:
             warnings.warn(
                 f"Subnetworks {seen_noises[id(noise)]!r} and {sn.name!r} share the exact same "
                 f"noise instance ({type(noise).__name__}); instantiate separate noise objects "

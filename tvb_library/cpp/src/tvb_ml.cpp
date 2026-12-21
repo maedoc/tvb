@@ -25,8 +25,12 @@
 
 #include <cstdint>
 
+/// @file tvb_ml.cpp
+/// @brief Compilation unit exporting the ML module ABI version symbol.
+
 namespace tvb::ml {
 
+/// @brief Return the compiled ML module IR ABI version.
 uint32_t ml_abi_version() noexcept {
   return ::tvb::ir::kIrVersion;
 }

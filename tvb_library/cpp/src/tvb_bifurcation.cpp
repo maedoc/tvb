@@ -24,12 +24,17 @@
 
 #include <cstdint>
 
+/// @file tvb_bifurcation.cpp
+/// @brief Compilation unit exporting bifurcation ABI version and AUTO-2000 reset helpers.
+
 namespace tvb::bifurcation {
 
+/// @brief Return the compiled bifurcation module IR ABI version.
 uint32_t bifurcation_abi_version() noexcept {
   return ::tvb::ir::kIrVersion;
 }
 
+/// @brief Reset AUTO-2000 global continuation state between runs.
 void bifurcation_auto2000_reset() noexcept {
   ::auto2000_reset_globals();
 }

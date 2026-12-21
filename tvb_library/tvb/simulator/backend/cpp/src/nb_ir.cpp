@@ -1,6 +1,9 @@
 // Nanobind bindings for the TVB C++ `_cpp` extension module
 // and its typed C++ IR submodule (`_cpp.ir`, Layers 0-3).
 
+/// @file nb_ir.cpp
+/// @brief Top-level nanobind module entry point (`_cpp`) assembling all TVB domain submodules.
+
 #include "nb_binding_common.hpp"
 
 #include "../tvb_abi.hpp"
@@ -71,6 +74,7 @@ nb::dict generic_model_table() {
 
 }  // namespace tvb
 
+/// @brief Initialize the TVB `_cpp` Python extension module and register all submodules.
 NB_MODULE(_cpp, m) {
   m.doc() = "TVB C++ simulator core (typed IR + runtime SIMD kernels)";
   auto err_cls = nb::exception<tvb::Error>(m, "TvbError", PyExc_RuntimeError);

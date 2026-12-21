@@ -21,6 +21,10 @@
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
 #include "tvb/fit/tvb_adjoint.hpp"
+
+/// @file tvb_adjoint.cpp
+/// @brief Implementation of `AdjointRunner` forward integration, checkpointed
+///        reverse-mode (Revolve) differentiation, and stimulus VJPs.
 #include "tvb/sim/network_session.hpp"
 
 #include <algorithm>
@@ -2145,7 +2149,7 @@ void AdjointRunner::eval_dfun(size_t s, float *dx_out, const float *x_in,
 
 void AdjointRunner::eval_dfun_vjp(size_t s, const float *x_in, const float *c_in,
                      const double *adj_dx_in, double *adj_x_out,
-                     double *adj_c_out) {
+                     double *adj_c_out, double t_ms) {
     const CompiledSubnet &sn = work_net_.subnets[s];
     if (sn.custom_kernel != nullptr) {
       throw std::invalid_argument(
@@ -2201,7 +2205,7 @@ void AdjointRunner::eval_dfun_vjp(size_t s, const float *x_in, const float *c_in
           n_lc, x_in, c_in, p_ptr, derived, sn.derived_data.size(), lc,
           tmp_adj_dx_f32_.data(), tmp_adj_x_f32_.data(),
           c_sz > 0u ? tmp_adj_c_f32_.data() : nullptr, adj_p, adj_lc_ptr, nullptr,
-          adj_drv, sn.expr_program.get());
+          adj_drv, sn.expr_program.get(), t_ms);
     }
 
     if (sn.has_local_coupling && adj_lc_ptr != nullptr) {
@@ -2921,6 +2925,7 @@ void AdjointRunner::reverse_one_tick(
           for (size_t k = beg; k < end; ++k) adj_x_pre_[s][k] += adj_xi_[s][k];
         };
 
+        const double t0_ms = static_cast<double>(sub_step_0) * sn.dt;
         switch (sn.integrator) {
           case IntegratorKind::Euler:
           case IntegratorKind::EulerStochastic: {
@@ -2938,7 +2943,7 @@ void AdjointRunner::reverse_one_tick(
                 },
                 pass_unmasked_x);
             eval_dfun_vjp(s, sr.x_pre.data(), c_ptr, adj_dx_[s].data(),
-                          adj_x_pre_[s].data(), adj_coupling_[s].data());
+                          adj_x_pre_[s].data(), adj_coupling_[s].data(), t0_ms);
             break;
           }
           case IntegratorKind::Heun:
@@ -2958,7 +2963,8 @@ void AdjointRunner::reverse_one_tick(
                 },
                 pass_unmasked_x);
             eval_dfun_vjp(s, sr.xi1.data(), c_ptr, adj_dxi_[s].data(),
-                          adj_xi_[s].data(), adj_coupling_[s].data());
+                          adj_xi_[s].data(), adj_coupling_[s].data(),
+                          t0_ms + sn.dt);
             ad_detail::apply_clamp_mask_adj(n, sr.mask_xi1.data(),
                                             adj_xi_[s].data());
             accumulate_stim_sd_masked(s, sn, sub_step_0, rec.stim_step,
@@ -2976,7 +2982,7 @@ void AdjointRunner::reverse_one_tick(
                 },
                 pass_unmasked_xi);
             eval_dfun_vjp(s, sr.x_pre.data(), c_ptr, adj_dx_[s].data(),
-                          adj_x_pre_[s].data(), adj_coupling_[s].data());
+                          adj_x_pre_[s].data(), adj_coupling_[s].data(), t0_ms);
             break;
           }
           case IntegratorKind::RK4: {
@@ -3004,10 +3010,11 @@ void AdjointRunner::reverse_one_tick(
             auto rk4_stage_vjp = [&](const float *xi_stage,
                                      const uint64_t *mask_stage,
                                      const double *adj_k_out,
-                                     double *adj_k_prev, double step_dt) {
+                                     double *adj_k_prev, double step_dt,
+                                     double stage_t_ms) {
               std::fill(adj_xi_[s].begin(), adj_xi_[s].end(), 0.0);
               eval_dfun_vjp(s, xi_stage, c_ptr, adj_k_out, adj_xi_[s].data(),
-                            adj_coupling_[s].data());
+                            adj_coupling_[s].data(), stage_t_ms);
               ad_detail::apply_clamp_mask_adj(n, mask_stage, adj_xi_[s].data());
               ad_detail::adjoint_for_int_ranges(
                   sn, n, nm,
@@ -3020,13 +3027,13 @@ void AdjointRunner::reverse_one_tick(
                   pass_unmasked_xi);
             };
             rk4_stage_vjp(sr.xi3.data(), sr.mask_xi3.data(), adj_k4_[s].data(),
-                          adj_k3_[s].data(), dt);
+                          adj_k3_[s].data(), dt, t0_ms + sn.dt);
             rk4_stage_vjp(sr.xi2.data(), sr.mask_xi2.data(), adj_k3_[s].data(),
-                          adj_k2_[s].data(), dt2);
+                          adj_k2_[s].data(), dt2, t0_ms + 0.5 * sn.dt);
             rk4_stage_vjp(sr.xi1.data(), sr.mask_xi1.data(), adj_k2_[s].data(),
-                          adj_dx_[s].data(), dt2);
+                          adj_dx_[s].data(), dt2, t0_ms + 0.5 * sn.dt);
             eval_dfun_vjp(s, sr.x_pre.data(), c_ptr, adj_dx_[s].data(),
-                          adj_x_pre_[s].data(), adj_coupling_[s].data());
+                          adj_x_pre_[s].data(), adj_coupling_[s].data(), t0_ms);
             break;
           }
           case IntegratorKind::Identity:
@@ -3044,7 +3051,7 @@ void AdjointRunner::reverse_one_tick(
                 },
                 pass_unmasked_x);
             eval_dfun_vjp(s, sr.x_pre.data(), c_ptr, adj_dx_[s].data(),
-                          adj_x_pre_[s].data(), adj_coupling_[s].data());
+                          adj_x_pre_[s].data(), adj_coupling_[s].data(), t0_ms);
             break;
           }
         }
@@ -3099,7 +3106,8 @@ void AdjointRunner::reverse_one_tick(
             });
         const float *c2 = sr.c_stage2.empty() ? nullptr : sr.c_stage2.data();
         eval_dfun_vjp(s, sr.xi1.data(), c2, adj_dxi_[s].data(),
-                      adj_xi_[s].data(), adj_coupling_[s].data());
+                      adj_xi_[s].data(), adj_coupling_[s].data(),
+                      (static_cast<double>(rec.t_abs) + 1.0) * sn.dt);
       } else {
         std::copy(adj_states_[s].begin(), adj_states_[s].end(),
                   adj_xi_[s].begin());
@@ -3157,7 +3165,8 @@ void AdjointRunner::reverse_one_tick(
                                           adj_x_pre_[s].data());
       const float *c1 = sr.c_stage1.empty() ? nullptr : sr.c_stage1.data();
       eval_dfun_vjp(s, sr.x_pre.data(), c1, adj_dx_[s].data(),
-                    adj_x_pre_[s].data(), adj_coupling_[s].data());
+                    adj_x_pre_[s].data(), adj_coupling_[s].data(),
+                    static_cast<double>(rec.t_abs) * sn.dt);
     }
 
     flush_pre_coupling_and_proj(adj_x_pre_);

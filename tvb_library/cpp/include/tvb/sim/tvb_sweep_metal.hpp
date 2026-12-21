@@ -25,14 +25,14 @@ namespace tvb::ir::metal {
 
 /// Metadata describing an enumerated Apple Metal compute device.
 struct MetalDeviceInfo {
-  int ordinal = 0;
-  std::string name;
-  uint64_t max_buffer_length = 0u;
-  uint64_t recommended_max_working_set_size = 0u;
-  bool has_unified_memory = false;
-  bool is_software_rasterizer = false;
-  uint32_t max_threadgroup_memory_length = 32768u;
-  uint32_t max_threads_per_threadgroup = 64u;
+  int ordinal = 0;                                   ///< Backend-local device ordinal.
+  std::string name;                                  ///< Human-readable Metal device name.
+  uint64_t max_buffer_length = 0u;                   ///< Maximum single `MTLBuffer` allocation in bytes.
+  uint64_t recommended_max_working_set_size = 0u;    ///< Recommended GPU working-set size in bytes.
+  bool has_unified_memory = false;                   ///< True on Apple Silicon / unified memory devices.
+  bool is_software_rasterizer = false;               ///< True if device is software-emulated.
+  uint32_t max_threadgroup_memory_length = 32768u;   ///< Maximum threadgroup shared memory in bytes.
+  uint32_t max_threads_per_threadgroup = 64u;        ///< Maximum threads per threadgroup for compute dispatch.
 };
 
 #if !defined(__APPLE__) || defined(__EMSCRIPTEN__)

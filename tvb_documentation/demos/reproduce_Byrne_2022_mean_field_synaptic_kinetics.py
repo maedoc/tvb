@@ -48,8 +48,7 @@
 # %%
 import numpy as np
 import matplotlib.pyplot as plt
-from tvb.simulator import backend, integrators, models, monitors
-from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork
+from tvb.simulator import models
 from paper_reproductions import byrne2022 as by, data_utils
 
 single_m = by.make_single_pop_model(eta_0=1.0, kappa_v=1.0, kappa_s=1.0, tau=15.0, alpha=0.5, gamma=0.5)
@@ -88,7 +87,7 @@ plt.show()
 # %% [markdown]
 # ## 3. Single-Population Hopf Bifurcation & 2D Loci (Fig. 5)
 #
-# We explicitly run `backend.sweep` across 19 values of $\kappa_v \in [0.2, 2.0]$ to trace the limit-cycle min/max envelope above the supercritical Hopf bifurcation ($\kappa_v \approx 1.0$), alongside exact 4×4 Jacobian eigenvalue stability (fixed points solved globally via the exact quartic in $V$) and two-parameter $(\kappa_v, \eta_0)$ Hopf loci for $\gamma \in \{0.3, 0.5, 0.7\}$.
+# We call `by.run_fig5_bifurcation_analysis()`, which runs `backend.sweep` across 19 values of $\kappa_v \in [0.2, 2.0]$ to trace the limit-cycle min/max envelope above the supercritical Hopf bifurcation ($\kappa_v \approx 1.0$), alongside exact 4×4 Jacobian eigenvalue stability (fixed points solved globally via the exact quartic in $V$) and two-parameter $(\kappa_v, \eta_0)$ Hopf loci for $\gamma \in \{0.3, 0.5, 0.7\}$.
 #
 # > **Scale note vs. paired Fig. 5a**: Our steady-state firing rate ($R_{\mathrm{fp}} \approx 0.022\text{ ms}^{-1}$, LC max $\approx 0.204\text{ ms}^{-1}$) is consistent with the synaptic trace $U \approx 0.022$ in Fig. 3 (Eqs. 3–4 with $\tau = 15$ ms), whereas printed Fig. 5a in Byrne et al. (2022) displays values $\approx 13\times$ larger ($R_{\mathrm{fp}} \approx 0.28$, LC max $\approx 2.7$), reflecting a firing-rate unit/$\tau$ rescaling in that panel.
 

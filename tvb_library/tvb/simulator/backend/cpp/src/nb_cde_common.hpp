@@ -1,5 +1,7 @@
 // Shared nanobind helpers and submodule declarations for ml, cde, and infer.
 #pragma once
+/// @file nb_cde_common.hpp
+/// @brief Shared nanobind helpers and submodule binder declarations for `ml`, `cde`, and `infer`.
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -422,8 +424,11 @@ void extract_attn_bias(nb::handle obj, int seq_len, int n_heads,
 
 }  // namespace detail
 
+/// @brief Bind machine-learning tensor/operator helpers onto @p m.
 void bind_ml_submodule(nanobind::module_ &m);
+/// @brief Bind conditional density estimation (CDE) classes and helpers onto @p m.
 void bind_cde_submodule(nanobind::module_ &m);
+/// @brief Bind simulation-based inference (NPE/SBI) classes and helpers onto @p m.
 void bind_infer_submodule(nanobind::module_ &m);
 
 }  // namespace tvb::cde

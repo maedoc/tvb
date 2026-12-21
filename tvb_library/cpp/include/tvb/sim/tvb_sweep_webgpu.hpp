@@ -46,23 +46,23 @@ namespace tvb::ir::webgpu {
 
 /// Descriptor for a single WebGPU adapter reported by the runtime bridge.
 struct WebGpuDeviceInfo {
-  int ordinal = 0;
-  std::string name;
-  uint64_t max_storage_buffer_binding_size = 0u;
-  uint64_t max_buffer_size = 0u;
-  uint32_t max_workgroup_count_x = 65535u;
-  bool is_software_rasterizer = false;
-  std::string diagnostic;
+  int ordinal = 0;                               ///< Backend-local adapter ordinal.
+  std::string name;                              ///< Human-readable adapter name.
+  uint64_t max_storage_buffer_binding_size = 0u; ///< Maximum storage buffer binding size in bytes.
+  uint64_t max_buffer_size = 0u;                 ///< Maximum single WebGPU buffer size in bytes.
+  uint32_t max_workgroup_count_x = 65535u;       ///< Maximum dispatch workgroups along X.
+  bool is_software_rasterizer = false;           ///< True if adapter is a software rasterizer.
+  std::string diagnostic;                        ///< Optional adapter probe diagnostic string.
 };
 
 /// Host-registered callbacks bridging synchronous C++ sweeps to WebGPU.
 struct WebGpuRuntimeHooks {
-  std::function<std::vector<WebGpuDeviceInfo>()> enumerate_devices;
-  std::function<std::string()> probe_diagnostic;
+  std::function<std::vector<WebGpuDeviceInfo>()> enumerate_devices; ///< Callback returning available adapters.
+  std::function<std::string()> probe_diagnostic;                    ///< Callback returning availability diagnostics.
   std::function<void(const gpu_sweep::GpuPreparedBatchPlan &bp,
                      uint32_t *out_dst, uint32_t *flags_dst,
                      uint32_t *mf_dst)>
-      run_sweep_batch;
+      run_sweep_batch;                                              ///< Callback executing a precompiled WGSL sweep batch.
   /// Optional dynamic-shader batch callback receiving emitted WGSL kernels
   /// out-of-line; falls back to `run_sweep_batch` with `bp.dynamic_wgsl_shaders`
   /// populated when unset.
@@ -72,7 +72,7 @@ struct WebGpuRuntimeHooks {
       uint32_t *out_dst, uint32_t *flags_dst, uint32_t *mf_dst)>
       run_sweep_batch_dynamic;
   std::function<void(const gpu_sweep::GpuPreparedBatchPlan &bp, float *out_dst)>
-      run_dl_tape_batch;
+      run_dl_tape_batch;                                            ///< Callback executing a DL tape batch on WebGPU.
 };
 
 /// Return the mutex protecting concurrent reads/writes to @ref webgpu_runtime_hooks().

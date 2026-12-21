@@ -22,12 +22,16 @@
 // differentiable trajectory/feature losses & VJPs, bijectors, simplex
 // transforms, priors, CppAdamW, and fused multi-seed / NeuralODE objectives.
 
+/// @file nb_fit_optim.cpp
+/// @brief Nanobind bindings for differentiable features, objectives, priors, and C++ optimizers.
+
 #include "nb_fit_common.hpp"
 
 namespace tvb::ir {
 
 namespace nb = nanobind;
 
+/// @brief Register optimization and fitting bindings on @p parent and @p m_ir.
 void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
   using namespace nb_detail;
   using ::tvb::make_owned_array;

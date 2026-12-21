@@ -23,6 +23,10 @@
 //   - tvb_handwritten_dfuns.inc (tvb_dfuns.hpp, tvb_isa_sse42.cpp, tvb_isa_avx2.cpp)
 //   - expr_vm.hpp (inside tvb::models::detail)
 //
+/// @file tvb_simd_math.inc
+/// @brief Linkage-neutral branchless float32 SIMD math polynomial kernels shared
+///        by handwritten dfuns and `ExprProgram` under `-ffp-contract=off`.
+//
 // Callers must include <cmath>, <cstdint>, and <cstring> BEFORE including
 // this file. Every function has internal linkage (`static inline`) and zero
 // external/STL/arch-intrinsic dependencies so GCC/Clang/MSVC auto-vectorize
@@ -61,7 +65,7 @@ TVB_SM_INLINE float fast_exp_f32(float x) noexcept {
   const bool is_nan = !(x == x);
   const bool ovf = (x >= 88.722839f);
   const bool udf = (x <= -103.972077f);
-  const float x_hi = (x < -87.336544f) ? -87.336544f : (ovf ? 0.0f : x);
+  const float x_hi = (is_nan || ovf) ? 0.0f : ((x < -87.336544f) ? -87.336544f : x);
   constexpr float kLog2E = 1.4426950408889634f;
   constexpr float kLn2Hi = 0.693145751953125f;
   constexpr float kLn2Lo = 1.4286067653301870e-6f;
@@ -79,7 +83,7 @@ TVB_SM_INLINE float fast_exp_f32(float x) noexcept {
   const float scale = tvb_sm_bits_to_f32(static_cast<uint32_t>((n + 127) << 23));
   float out = p * scale;
   // Subnormal tail taper for x in (-103.97, -87.34).
-  const float rem = (x < -87.336544f && !udf) ? (x - x_hi) : 0.0f;
+  const float rem = (!is_nan && x < -87.336544f && !udf) ? (x - x_hi) : 0.0f;
   const float n2_f = std::floor(rem * kLog2E + 0.5f);
   const float r2 = (rem - n2_f * kLn2Hi) - n2_f * kLn2Lo;
   const float p2 = 1.0f + r2 * (1.0f + r2 * (0.5f + r2 * 0.166666672f));
@@ -92,9 +96,42 @@ TVB_SM_INLINE float fast_exp_f32(float x) noexcept {
   return is_nan ? x : out;
 }
 
-/// Fast branchless float32 log(x) using IEEE-754 exponent extraction and
-/// atanh-series minimax polynomial on [sqrt(1/2), sqrt(2)].
-/// Handles x <= 0, NaN, and +Inf cleanly.
+/// @brief Fast branchless float32 `exp(-u2)` specialized for non-negative `u2` (e.g. Gaussian tails).
+///
+/// Uses a single Cody-Waite range reduction and degree-5 polynomial with direct
+/// IEEE-754 exponent scaling, avoiding the subnormal second `floor` branch in
+/// `fast_exp_f32` (exact zero for `u2 >= 87.33f` under FTZ/DAZ).
+TVB_SM_INLINE float fast_exp_neg_u2_f32(float u2) noexcept {
+  const bool is_nan = !(u2 == u2);
+  const bool udf = (u2 > 87.336544f);
+  const float x = (is_nan || udf) ? 0.0f : -u2;
+  constexpr float kLog2E = 1.4426950408889634f;
+  constexpr float kLn2Hi = 0.693145751953125f;
+  constexpr float kLn2Lo = 1.4286067653301870e-6f;
+  const float n_f = std::floor(x * kLog2E + 0.5f);
+  const int32_t n = static_cast<int32_t>(n_f);
+  const float r = (x - n_f * kLn2Hi) - n_f * kLn2Lo;
+  float p = 0.00833333377f;
+  p = p * r + 0.0416666679f;
+  p = p * r + 0.166666672f;
+  p = p * r + 0.5f;
+  p = p * r + 1.0f;
+  p = p * r + 1.0f;
+  const int32_t exp_bits = (n > -126) ? ((n + 127) << 23) : 0;
+  const float scale = tvb_sm_bits_to_f32(static_cast<uint32_t>(exp_bits));
+  const float out = udf ? 0.0f : (p * scale);
+  return is_nan ? u2 : out;
+}
+
+/// @brief SIMD-friendly positive square root clamping negative inputs to zero.
+TVB_SM_INLINE float fast_sqrt_pos_f32(float x) noexcept {
+  return std::sqrt((x > 0.0f) ? x : 0.0f);
+}
+
+/// @brief Fast branchless float32 `log(x)` using IEEE-754 exponent extraction and
+///        atanh-series minimax polynomial on `[sqrt(1/2), sqrt(2)]`.
+///
+/// Handles `x <= 0`, `NaN`, and `+Inf` cleanly.
 TVB_SM_INLINE float fast_log_f32(float x) noexcept {
   const bool is_nan = !(x == x);
   const bool is_neg = (x < 0.0f);
@@ -228,7 +265,7 @@ TVB_SM_INLINE float erfc_fast_f32(float x) noexcept {
                                     t * (1.48851587f +
                                          t * (-0.82215223f +
                                               t * 0.17087277f))))))));
-  const float r = t * fast_exp_f32(-z_c * z_c + poly);
+  const float r = t * fast_exp_neg_u2_f32(z_c * z_c - poly);
   const float body = (x < 0.0f) ? (2.0f - r) : r;
   const float sat = (x < 0.0f) ? 2.0f : 0.0f;
   const float out = is_big ? sat : body;

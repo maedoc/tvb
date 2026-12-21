@@ -23,6 +23,10 @@
 // eigensolver, and hardened AUTO2000 continuation (`continue_node` with GIL
 // release and `continue_custom` for arbitrary Python vector fields).
 
+/// @file nb_bifurcation.cpp
+/// @brief Nanobind bindings for `_cpp.bifurcation` equilibrium finding, phase-plane analysis,
+///        and AUTO2000 bifurcation continuation.
+
 #include "nb_bifurcation.hpp"
 
 #include "nb_binding_common.hpp"
@@ -557,6 +561,7 @@ nb::dict continuation_result_to_dict(
 
 }  // namespace
 
+/// @brief Register `_cpp.bifurcation` continuation and phase-plane bindings under @p parent.
 void bind_bifurcation_module(nanobind::module_ &parent) {
   auto m = parent.def_submodule(
       "bifurcation",

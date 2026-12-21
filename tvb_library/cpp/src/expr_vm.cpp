@@ -1802,11 +1802,135 @@ std::shared_ptr<const ExprProgram> ExprProgram::compile(
     old_to_reg[nid] = reg;
   }
 
-  prog->n_regs_ = static_cast<int>(prog->instrs_.size());
-  prog->out_regs_.resize(static_cast<size_t>(n_svar));
+  // Preserve immutable SSA operand indices for eval_vjp and WGSL/MSL emitters
+  // before compacting instrs_ virtual register slots via linear-scan liveness.
+  const size_t n_ins = prog->instrs_.size();
+  prog->ssa_ops_.resize(n_ins);
+  for (size_t i = 0; i < n_ins; ++i) {
+    const Instr &ins = prog->instrs_[i];
+    prog->ssa_ops_[i] = SsaOperands{ins.a, ins.b, ins.c};
+  }
+  prog->ssa_out_idx_.resize(static_cast<size_t>(n_svar));
   for (int sv = 0; sv < n_svar; ++sv) {
-    prog->out_regs_[static_cast<size_t>(sv)] =
+    prog->ssa_out_idx_[static_cast<size_t>(sv)] =
         old_to_reg[root_nodes[static_cast<size_t>(sv)]];
+  }
+
+  // Linear-scan register liveness compaction: pin Const and Parm slots permanently
+  // so eval_simd_impl / eval_one_node_simd reuse them across modes and substeps.
+  {
+    auto op_arity = [](Op op) noexcept -> int {
+      switch (op) {
+        case Op::Const:
+        case Op::State:
+        case Op::Cvar:
+        case Op::Parm:
+        case Op::Lc:
+        case Op::Time:
+          return 0;
+        case Op::Neg:
+        case Op::Not:
+        case Op::Sqr:
+        case Op::Exp:
+        case Op::Log:
+        case Op::Log10:
+        case Op::Log1p:
+        case Op::Expm1:
+        case Op::Sqrt:
+        case Op::Cbrt:
+        case Op::Sin:
+        case Op::Cos:
+        case Op::Tan:
+        case Op::Tanh:
+        case Op::Sinh:
+        case Op::Cosh:
+        case Op::Atan:
+        case Op::Asin:
+        case Op::Acos:
+        case Op::Abs:
+        case Op::Floor:
+        case Op::Ceil:
+        case Op::Sign:
+        case Op::Erf:
+        case Op::Erfc:
+        case Op::Isnan:
+        case Op::Isinf:
+        case Op::Isfinite:
+          return 1;
+        case Op::Where:
+        case Op::Clip:
+          return 3;
+        default:
+          return 2;
+      }
+    };
+    const size_t pin_end =
+        static_cast<size_t>(prog->n_const_instrs_ + prog->n_parm_instrs_);
+    std::vector<size_t> last_use(n_ins, 0u);
+    for (size_t i = 0; i < n_ins; ++i) {
+      last_use[i] = (i < pin_end) ? n_ins : i;
+    }
+    for (size_t i = 0; i < n_ins; ++i) {
+      const int ar = op_arity(prog->instrs_[i].op);
+      const SsaOperands &sop = prog->ssa_ops_[i];
+      if (ar >= 1 && sop.a < n_ins && last_use[sop.a] < i) last_use[sop.a] = i;
+      if (ar >= 2 && sop.b < n_ins && last_use[sop.b] < i) last_use[sop.b] = i;
+      if (ar >= 3 && sop.c < n_ins && last_use[sop.c] < i) last_use[sop.c] = i;
+    }
+    for (uint32_t out_i : prog->ssa_out_idx_) {
+      if (out_i < n_ins) last_use[out_i] = n_ins;
+    }
+
+    std::vector<uint32_t> ssa_to_phys(n_ins, 0u);
+    for (size_t i = 0; i < pin_end && i < n_ins; ++i) {
+      ssa_to_phys[i] = static_cast<uint32_t>(i);
+    }
+    uint32_t next_phys = static_cast<uint32_t>(pin_end);
+    std::vector<uint32_t> free_slots;
+    std::vector<size_t> active_ssa;
+    active_ssa.reserve(64u);
+
+    for (size_t i = pin_end; i < n_ins; ++i) {
+      // Release registers whose last use occurred strictly before instruction i.
+      for (size_t k = active_ssa.size(); k-- > 0u;) {
+        const size_t sid = active_ssa[k];
+        if (last_use[sid] < i) {
+          free_slots.push_back(ssa_to_phys[sid]);
+          active_ssa[k] = active_ssa.back();
+          active_ssa.pop_back();
+        }
+      }
+      uint32_t slot = 0u;
+      if (!free_slots.empty()) {
+        // Pick lowest available slot for compact L1 locality.
+        size_t best = 0u;
+        for (size_t k = 1u; k < free_slots.size(); ++k) {
+          if (free_slots[k] < free_slots[best]) best = k;
+        }
+        slot = free_slots[best];
+        free_slots[best] = free_slots.back();
+        free_slots.pop_back();
+      } else {
+        slot = next_phys++;
+      }
+      ssa_to_phys[i] = slot;
+      if (last_use[i] >= i) active_ssa.push_back(i);
+
+      Instr &ins = prog->instrs_[i];
+      const int ar = op_arity(ins.op);
+      const SsaOperands &sop = prog->ssa_ops_[i];
+      ins.dst = slot;
+      if (ar >= 1) ins.a = ssa_to_phys[sop.a];
+      if (ar >= 2) ins.b = ssa_to_phys[sop.b];
+      if (ar >= 3) ins.c = ssa_to_phys[sop.c];
+    }
+
+    prog->n_regs_ = static_cast<int>(next_phys);
+    prog->out_regs_.resize(static_cast<size_t>(n_svar));
+    for (int sv = 0; sv < n_svar; ++sv) {
+      prog->out_regs_[static_cast<size_t>(sv)] =
+          ssa_to_phys[prog->ssa_out_idx_[static_cast<size_t>(sv)]];
+    }
   }
   prog->fingerprint_ = compute_spec_fingerprint(spec, eff_n_cvar, eff_n_lc);
 
@@ -3550,7 +3674,7 @@ inline float tvb_hypot_f(float a, float b, uint rz) { return fp64_to_float(fp64_
 }
 
 /// @brief Emit the right-hand side WGSL or MSL expression for a single `ExprProgram::Instr`.
-/// @param ins SSA instruction to translate.
+/// @param ins SSA instruction to translate (with uncompacted SSA operands restored by caller).
 /// @param is_msl Emit Metal MSL (`true`) or WebGPU WGSL (`false`) syntax.
 /// @param use_ds64 Emit double-single `fp64` (`true`) or native `f32`/`float` (`false`) arithmetic.
 /// @param consts_f32 Program `float` constant table.
@@ -3559,6 +3683,7 @@ inline float tvb_hypot_f(float a, float b, uint rz) { return fp64_to_float(fp64_
 /// @param eff_n_cvar Effective coupling-variable slot bound.
 /// @param eff_n_parm Effective parameter slot bound.
 /// @param eff_n_lc Effective local-coupling channel bound.
+/// @param point_mode When `true`, emit register-array loads (`p_arr`/`x_arr`/`c_arr`) for fused Heun kernels.
 /// @return Shader source expression evaluating @p ins in the target language and precision mode.
 /// @note Preserves IEEE-754 NaN propagation on `Min`/`Max`/`Clip` and safe `Pow`/`Fmod` helpers across WGSL and MSL.
 std::string emit_expr_instr_rhs(const ExprProgram::Instr &ins, bool is_msl,
@@ -3566,7 +3691,7 @@ std::string emit_expr_instr_rhs(const ExprProgram::Instr &ins, bool is_msl,
                                 const std::vector<float> &consts_f32,
                                 const std::vector<double> &consts_f64,
                                 int eff_n_svar, int eff_n_cvar, int eff_n_parm,
-                                int eff_n_lc) {
+                                int eff_n_lc, bool point_mode = false) {
   auto reg = [](uint32_t idx) { return "r" + std::to_string(idx); };
   auto sel = [&](const std::string &cond, const std::string &t,
                  const std::string &f) {
@@ -3592,6 +3717,9 @@ std::string emit_expr_instr_rhs(const ExprProgram::Instr &ins, bool is_msl,
                       : fmt_f32_lit(consts_f32[ins.a], is_msl, "rz");
     case Op::Parm: {
       if (static_cast<int>(ins.a) >= eff_n_parm) return zero_s;
+      if (point_mode) {
+        return wrap_in("p_arr[" + std::to_string(ins.a) + "u]");
+      }
       const std::string cond = "(" + std::to_string(ins.a) + "u < n_parm_rt && p_base != 0xFFFFFFFFu)";
       const std::string ld =
           wrap_in("sim_f32(pk + " + std::to_string(ins.a) + "u * B_stride" + sim_tail);
@@ -3599,6 +3727,9 @@ std::string emit_expr_instr_rhs(const ExprProgram::Instr &ins, bool is_msl,
     }
     case Op::State: {
       if (static_cast<int>(ins.a) >= eff_n_svar) return zero_s;
+      if (point_mode) {
+        return wrap_in("x_arr[" + std::to_string(ins.a) + "u]");
+      }
       const std::string cond = "(" + std::to_string(ins.a) + "u < n_svar_rt)";
       const std::string ld =
           wrap_in("sim_f32(x_base + " + std::to_string(ins.a) + "u * stride_sv + nb" + sim_tail);
@@ -3606,6 +3737,9 @@ std::string emit_expr_instr_rhs(const ExprProgram::Instr &ins, bool is_msl,
     }
     case Op::Cvar: {
       if (static_cast<int>(ins.a) >= eff_n_cvar) return zero_s;
+      if (point_mode) {
+        return wrap_in("c_arr[" + std::to_string(ins.a) + "u]");
+      }
       const std::string cond =
           "(c_base != 0xFFFFFFFFu && " + std::to_string(ins.a) + "u < n_cvar_rt)";
       const std::string ld =
@@ -3613,7 +3747,7 @@ std::string emit_expr_instr_rhs(const ExprProgram::Instr &ins, bool is_msl,
       return sel(cond, ld, zero_s);
     }
     case Op::Lc: {
-      if (static_cast<int>(ins.a) >= eff_n_lc) return zero_s;
+      if (static_cast<int>(ins.a) >= eff_n_lc || point_mode) return zero_s;
       const std::string cond =
           "(has_lc != 0u && lc_base != 0xFFFFFFFFu && " + std::to_string(ins.a) + "u < n_lc_rt)";
       const std::string ld =
@@ -3872,6 +4006,10 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
     }
   }
 
+  const bool emit_wgsl_fused_heun =
+      (!is_msl && !uses_time && !uses_time_mod && eff_n_svar > 0 &&
+       eff_n_svar <= 32 && eff_n_cvar >= 0 && eff_n_cvar <= 16);
+
   std::ostringstream os;
   if (is_msl) {
     emit_msl_preamble(os);
@@ -3923,6 +4061,91 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
     } else {
       emit_wgsl_preamble_slim(os);
     }
+    if (emit_wgsl_fused_heun) {
+      // Compact fused Heun helpers (white Philox + bounds clamping).
+      os << R"WGSL(
+fn expr_st_f32(off: u32) -> f32 { return bitcast<f32>(static_words[off]); }
+fn expr_clamp_lo(v: f32, lo: f32) -> f32 {
+  if (f32_isnan(v) || f32_isnan(lo)) { return v; }
+  return select(v, lo, v < lo);
+}
+fn expr_clamp_hi(v: f32, hi: f32) -> f32 {
+  if (f32_isnan(v) || f32_isnan(hi)) { return v; }
+  return select(v, hi, v > hi);
+}
+fn expr_apply_bounds(sv: u32, nm: u32, nm_node: u32, v_in: f32,
+                     sv_lo_off: u32, sv_hi_off: u32, n_clamp: u32,
+                     clamp_idx_off: u32, clamp_val_off: u32) -> f32 {
+  var v: f32 = v_in;
+  if (sv_lo_off != 0xFFFFFFFFu) { v = expr_clamp_lo(v, expr_st_f32(sv_lo_off + sv)); }
+  if (sv_hi_off != 0xFFFFFFFFu) { v = expr_clamp_hi(v, expr_st_f32(sv_hi_off + sv)); }
+  for (var ci: u32 = 0u; ci < n_clamp; ci += 1u) {
+    if (static_words[clamp_idx_off + ci] == sv) {
+      v = expr_st_f32(clamp_val_off + ci * nm_node + nm);
+      break;
+    }
+  }
+  return v;
+}
+fn expr_umul_ext(a: u32, b: u32) -> vec2<u32> {
+  let a_lo: u32 = a & 0xFFFFu; let a_hi: u32 = a >> 16u;
+  let b_lo: u32 = b & 0xFFFFu; let b_hi: u32 = b >> 16u;
+  let p0: u32 = a_lo * b_lo; let p1: u32 = a_lo * b_hi;
+  let p2: u32 = a_hi * b_lo; let p3: u32 = a_hi * b_hi;
+  let mid: u32 = (p0 >> 16u) + (p1 & 0xFFFFu) + (p2 & 0xFFFFu);
+  return vec2<u32>((p0 & 0xFFFFu) | ((mid & 0xFFFFu) << 16u), p3 + (p1 >> 16u) + (p2 >> 16u) + (mid >> 16u));
+}
+fn expr_philox_n1(ctr_in: vec4<u32>, key_in: vec2<u32>, lane: u32) -> f32 {
+  var ctr: vec4<u32> = ctr_in;
+  var key: vec2<u32> = key_in;
+  for (var r: i32 = 0; r < 10; r += 1) {
+    let p0: vec2<u32> = expr_umul_ext(0xD2511F53u, ctr.x);
+    let p1: vec2<u32> = expr_umul_ext(0xCD9E8D57u, ctr.z);
+    ctr = vec4<u32>(p1.y ^ ctr.y ^ key.x, p1.x, p0.y ^ ctr.w ^ key.y, p0.x);
+    if (r < 9) { key.x += 0x9E3779B9u; key.y += 0xBB67AE85u; }
+  }
+  let a: u32 = select(ctr.z, ctr.x, (lane & 2u) == 0u);
+  let b: u32 = select(ctr.w, ctr.y, (lane & 2u) == 0u);
+  let u1: f32 = f32(a >> 16u) * (1.0 / 65536.0) + (f32(a & 0xFFFFu) + 1.0) * (1.0 / 4294967296.0);
+  let u2: f32 = f32(b >> 16u) * (1.0 / 65536.0) + (f32(b & 0xFFFFu) + 1.0) * (1.0 / 4294967296.0);
+  let rad: f32 = sqrt(-2.0 * log(u1));
+  let theta: f32 = 6.28318530717958647692 * u2;
+  return select(rad * sin(theta), rad * cos(theta), (lane & 1u) == 0u);
+}
+)WGSL";
+      const int p_arr_len = std::max(1, eff_n_parm);
+      const int c_arr_len = std::max(1, eff_n_cvar);
+      const std::string ty = force_ds64 ? "fp64" : "f32";
+      const auto &instrs_p = prog.instrs();
+      const auto &sops_p = prog.ssa_ops();
+      const auto &sout_p = prog.ssa_out_idx();
+      os << "fn eval_expr_point(rz: u32, p_arr: array<f32, " << p_arr_len
+         << ">, x_arr: array<f32, " << eff_n_svar
+         << ">, c_arr: array<f32, " << c_arr_len
+         << ">, dx_arr: ptr<function, array<f32, " << eff_n_svar << ">>) {\n";
+      for (size_t idx = 0; idx < instrs_p.size(); ++idx) {
+        ExprProgram::Instr ins_ssa = instrs_p[idx];
+        ins_ssa.dst = static_cast<uint32_t>(idx);
+        ins_ssa.a = sops_p[idx].a;
+        ins_ssa.b = sops_p[idx].b;
+        ins_ssa.c = sops_p[idx].c;
+        os << "  let r" << idx << ": " << ty << " = "
+           << emit_expr_instr_rhs(ins_ssa, /*is_msl=*/false, force_ds64,
+                                  prog.consts_f32(), prog.consts_f64(),
+                                  eff_n_svar, eff_n_cvar, eff_n_parm, eff_n_lc,
+                                  /*point_mode=*/true)
+           << ";\n";
+      }
+      const int n_out_p = std::min(prog.n_svar(), eff_n_svar);
+      for (int sv = 0; sv < n_out_p; ++sv) {
+        const uint32_t sid = sout_p[static_cast<size_t>(sv)];
+        os << "  (*dx_arr)[" << sv << "] = "
+           << (force_ds64 ? ("fp64_to_float(r" + std::to_string(sid) + ")")
+                          : ("r" + std::to_string(sid)))
+           << ";\n";
+      }
+      os << "}\n";
+    }
     os << "\n@compute @workgroup_size(64, 1, 1)\n"
           "fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {\n"
           "  let s: u32 = pc.idx0;\n"
@@ -3937,15 +4160,128 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
           "  let n_modes: u32 = sn_desc(s, 4u);\n"
           "  let n_lc_rt: u32 = sn_desc(s, 14u);\n"
           "  let has_lc: u32 = sn_desc(s, 15u);\n"
-          "  var x_base: u32 = 0u;\n"
-          "  var dx_base: u32 = 0u;\n"
-          "  dfun_stage_offsets(s, stage, &x_base, &dx_base);\n"
           "  let c_base: u32 = sn_desc(s, 52u);\n"
           "  let p_base: u32 = sn_desc(s, 55u);\n"
           "  let lc_base: u32 = sn_desc(s, 58u);\n"
           "  let nm_total: u32 = n_nodes * n_modes;\n"
           "  let total: u32 = nm_total * B_batch;\n"
           "  let step_g: u32 = nwg.x * 64u;\n";
+    if (emit_wgsl_fused_heun) {
+      const int p_arr_len = std::max(1, eff_n_parm);
+      const int c_arr_len = std::max(1, eff_n_cvar);
+      os << "  if (stage >= 10u) {\n"
+            "    let n_sub: u32 = select(1u, 2u, stage == 11u);\n"
+            "    let ring_slot0: u32 = pc.idx2;\n"
+            "    let c0_base: u32 = pc.u2;\n"
+            "    let c1_base: u32 = pc.idx3;\n"
+            "    let write_mid_xi: bool = (pc.u3 & 1u) != 0u;\n"
+            "    let noise_active: bool = (pc.u3 & 2u) != 0u;\n"
+            "    let dt: f32 = bitcast<f32>(sn_desc(s, 22u));\n"
+            "    let xf_base: u32 = sn_desc(s, 45u);\n"
+            "    let xif_base: u32 = sn_desc(s, 46u);\n"
+            "    let ring_base: u32 = sn_desc(s, 59u);\n"
+            "    let H_cap: u32 = sn_desc(s, 7u);\n"
+            "    let n_hc: u32 = sn_desc(s, 8u);\n"
+            "    let st_hcv: u32 = sn_desc(s, 32u);\n"
+            "    let sv_lo_off: u32 = sn_desc(s, 34u);\n"
+            "    let sv_hi_off: u32 = sn_desc(s, 35u);\n"
+            "    let n_clamp: u32 = sn_desc(s, 20u);\n"
+            "    let clamp_idx_off: u32 = sn_desc(s, 36u);\n"
+            "    let clamp_val_off: u32 = sn_desc(s, 37u);\n"
+            "    var nsig_off: u32 = 0u;\n"
+            "    var pkey_base: u32 = 0u;\n"
+            "    var sqrt_dt_f: f32 = 0.0;\n"
+            "    if (noise_active) {\n"
+            "      sqrt_dt_f = sqrt(dt);\n"
+            "      nsig_off = sn_desc(s, 43u);\n"
+            "      pkey_base = sn_desc(s, 62u);\n"
+            "    }\n"
+            "    for (var tid: u32 = gid.x; tid < total; tid += step_g) {\n"
+            "      let nm: u32 = tid / B_batch;\n"
+            "      let row: u32 = tid - nm * B_batch;\n"
+            "      let node: u32 = nm / n_modes;\n"
+            "      let nb: u32 = nm * B_stride + row;\n"
+            "      let stride_sv: u32 = nm_total * B_stride;\n"
+            "      let pk: u32 = p_base + node * n_parm_rt * B_stride + row;\n"
+            "      var p_vals: array<f32, " << p_arr_len << ">;\n";
+      if (eff_n_parm > 0) {
+        os << "      if (p_base != 0xFFFFFFFFu) {\n"
+              "        for (var pi: u32 = 0u; pi < " << eff_n_parm << "u; pi += 1u) {\n"
+              "          if (pi < n_parm_rt) { p_vals[pi] = sim_f32(pk + pi * B_stride); }\n"
+              "        }\n"
+              "      }\n";
+      }
+      os << "      var x_cur: array<f32, " << eff_n_svar << ">;\n"
+            "      for (var sv: u32 = 0u; sv < " << eff_n_svar << "u; sv += 1u) {\n"
+            "        if (sv < n_svar_rt) { x_cur[sv] = sim_f32(xf_base + sv * stride_sv + nb); }\n"
+            "      }\n"
+            "      var pkey: vec2<u32> = vec2<u32>(0u, 0u);\n"
+            "      var g_white: array<f32, " << eff_n_svar << ">;\n"
+            "      if (noise_active) {\n"
+            "        pkey = vec2<u32>(sim_words[pkey_base + 0u * B_stride + row], sim_words[pkey_base + 1u * B_stride + row]);\n"
+            "        for (var sv: u32 = 0u; sv < " << eff_n_svar << "u; sv += 1u) {\n"
+            "          g_white[sv] = sqrt(2.0 * expr_st_f32(nsig_off + (sv * nm_total + nm))) * sqrt_dt_f;\n"
+            "        }\n"
+            "      }\n"
+            "      for (var sub: u32 = 0u; sub < n_sub; sub += 1u) {\n"
+            "        let cb: u32 = select(c1_base, c0_base, sub == 0u);\n"
+            "        var c_vals: array<f32, " << c_arr_len << ">;\n";
+      if (eff_n_cvar > 0) {
+        os << "        if (cb != 0xFFFFFFFFu) {\n"
+              "          for (var cv: u32 = 0u; cv < " << eff_n_cvar << "u; cv += 1u) {\n"
+              "            if (cv < n_cvar_rt) { c_vals[cv] = sim_f32(cb + cv * stride_sv + nb); }\n"
+              "          }\n"
+              "        }\n";
+      }
+      os << "        var nz: array<f32, " << eff_n_svar << ">;\n"
+            "        if (noise_active) {\n"
+            "          let slo: u32 = pc.u0 + sub;\n"
+            "          let shi: u32 = pc.u1 + select(0u, 1u, slo < pc.u0);\n"
+            "          for (var sv: u32 = 0u; sv < " << eff_n_svar << "u; sv += 1u) {\n"
+            "            let elem_idx: u32 = sv * nm_total + nm;\n"
+            "            nz[sv] = g_white[sv] * expr_philox_n1(vec4<u32>(slo, shi, elem_idx >> 2u, s), pkey, elem_idx & 3u);\n"
+            "          }\n"
+            "        }\n"
+            "        var x_eval: array<f32, " << eff_n_svar << ">;\n"
+            "        var dx1: array<f32, " << eff_n_svar << ">;\n"
+            "        for (var sv: u32 = 0u; sv < " << eff_n_svar << "u; sv += 1u) { x_eval[sv] = x_cur[sv]; }\n"
+            "        for (var rk: u32 = 0u; rk < 2u; rk += 1u) {\n"
+            "          var dx_cur: array<f32, " << eff_n_svar << ">;\n"
+            "          eval_expr_point(rz, p_vals, x_eval, c_vals, &dx_cur);\n"
+            "          if (rk == 0u) {\n"
+            "            for (var sv: u32 = 0u; sv < " << eff_n_svar << "u; sv += 1u) {\n"
+            "              dx1[sv] = dx_cur[sv];\n"
+            "              let v: f32 = x_cur[sv] + dt * dx1[sv] + nz[sv];\n"
+            "              x_eval[sv] = expr_apply_bounds(sv, nm, nm_total, v, sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);\n"
+            "            }\n"
+            "          } else {\n"
+            "            for (var sv: u32 = 0u; sv < " << eff_n_svar << "u; sv += 1u) {\n"
+            "              var v: f32 = x_cur[sv] + dt * 0.5 * (dx1[sv] + dx_cur[sv]) + nz[sv];\n"
+            "              v = expr_apply_bounds(sv, nm, nm_total, v, sv_lo_off, sv_hi_off, n_clamp, clamp_idx_off, clamp_val_off);\n"
+            "              if (f32_isnan(v) || f32_isinf(v)) { flag_mark_nonfinite(row); }\n"
+            "              x_cur[sv] = v;\n"
+            "            }\n"
+            "          }\n"
+            "        }\n"
+            "        if (n_hc > 0u) {\n"
+            "          let rslot: u32 = (ring_slot0 + sub) & (H_cap - 1u);\n"
+            "          for (var hc: u32 = 0u; hc < n_hc; hc += 1u) {\n"
+            "            let hsv: u32 = static_words[st_hcv + hc];\n"
+            "            sim_store_f32(ring_base + (((hc * H_cap + rslot) * nm_total) + nm) * B_stride + row, x_cur[hsv]);\n"
+            "          }\n"
+            "        }\n"
+            "        if (n_sub == 2u && sub == 0u && write_mid_xi) {\n"
+            "          for (var sv: u32 = 0u; sv < " << eff_n_svar << "u; sv += 1u) { sim_store_f32(xif_base + sv * stride_sv + nb, x_cur[sv]); }\n"
+            "        }\n"
+            "      }\n"
+            "      for (var sv: u32 = 0u; sv < " << eff_n_svar << "u; sv += 1u) { sim_store_f32(xf_base + sv * stride_sv + nb, x_cur[sv]); }\n"
+            "    }\n"
+            "    return;\n"
+            "  }\n";
+    }
+    os << "  var x_base: u32 = 0u;\n"
+          "  var dx_base: u32 = 0u;\n"
+          "  dfun_stage_offsets(s, stage, &x_base, &dx_base);\n";
     if (uses_time_mod || (uses_time && force_ds64)) {
       os << "  let t_ms_64: fp64 = tvb_f64_bits_to_fp64(vec2<u32>(pc.f0, pc.f1), rz);\n";
       if (!force_ds64) {
@@ -3970,14 +4306,20 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
     };
 
     const auto &instrs = prog.instrs();
+    const auto &sops = prog.ssa_ops();
+    const auto &sout = prog.ssa_out_idx();
     const int n_const = prog.n_const_instrs();
     const int total_instrs = static_cast<int>(instrs.size());
 
     for (int idx = 0; idx < n_const; ++idx) {
-      const auto &ins = instrs[static_cast<size_t>(idx)];
+      ExprProgram::Instr ins_ssa = instrs[static_cast<size_t>(idx)];
+      ins_ssa.dst = static_cast<uint32_t>(idx);
+      ins_ssa.a = sops[static_cast<size_t>(idx)].a;
+      ins_ssa.b = sops[static_cast<size_t>(idx)].b;
+      ins_ssa.c = sops[static_cast<size_t>(idx)].c;
       os << "  "
-         << decl(ins.dst,
-                 emit_expr_instr_rhs(ins, is_msl, use_ds64, prog.consts_f32(),
+         << decl(ins_ssa.dst,
+                 emit_expr_instr_rhs(ins_ssa, is_msl, use_ds64, prog.consts_f32(),
                                      prog.consts_f64(), eff_n_svar, eff_n_cvar,
                                      eff_n_parm, eff_n_lc));
     }
@@ -4001,7 +4343,11 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
     }
 
     for (int idx = n_const; idx < total_instrs; ++idx) {
-      const auto &ins = instrs[static_cast<size_t>(idx)];
+      ExprProgram::Instr ins = instrs[static_cast<size_t>(idx)];
+      ins.dst = static_cast<uint32_t>(idx);
+      ins.a = sops[static_cast<size_t>(idx)].a;
+      ins.b = sops[static_cast<size_t>(idx)].b;
+      ins.c = sops[static_cast<size_t>(idx)].c;
       if (!is_msl &&
           (ins.op == ExprProgram::Op::Parm || ins.op == ExprProgram::Op::State ||
            ins.op == ExprProgram::Op::Cvar || ins.op == ExprProgram::Op::Lc)) {
@@ -4049,7 +4395,7 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
 
     const int n_out = std::min(prog.n_svar(), eff_n_svar);
     for (int sv = 0; sv < n_out; ++sv) {
-      const uint32_t reg_idx = prog.out_regs()[static_cast<size_t>(sv)];
+      const uint32_t reg_idx = sout[static_cast<size_t>(sv)];
       const std::string out_expr =
           use_ds64 ? ("fp64_to_float(r" + std::to_string(reg_idx) + ")")
                    : ("r" + std::to_string(reg_idx));

@@ -506,6 +506,10 @@ class TrajectoryTarget(BaseTarget):
         if self.baseline_window is not None:
             b0, b1 = int(self.baseline_window[0]), int(self.baseline_window[1])
             arr = np.asarray(data, dtype=np.float64)
+            if not (0 <= b0 < b1 <= arr.shape[0]):
+                raise ValueError(
+                    f"baseline_window=({b0}, {b1}) out of bounds for T={arr.shape[0]}."
+                )
             base = np.mean(arr[b0:b1], axis=0, keepdims=True)
             y_bc = arr - base
             tgt = np.asarray(self.target_data, dtype=np.float64)
@@ -1505,6 +1509,10 @@ def GMFATarget(
         ts = _extract_2d_slice(arr, voi, mode)
         if bw is not None:
             b0, b1 = bw
+            if not (0 <= b0 < b1 <= ts.shape[0]):
+                raise ValueError(
+                    f"baseline_window=({b0}, {b1}) out of bounds for T={ts.shape[0]}."
+                )
             ts_bc = ts - np.mean(ts[b0:b1], axis=0, keepdims=True)
         else:
             ts_bc = ts

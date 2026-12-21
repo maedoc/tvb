@@ -319,15 +319,15 @@ def run_vulkan_coupling_sweep(
 
     derived = {"dmf.J_i": _fic_derived}
     mon = [monitors.TemporalAverage(period=10.0)]
-    sweep(net, 200, params={"dmf.G": g_vals[:2]}, derived=derived, grid=False, monitors=mon, device="vulkan:0")
+    sweep(net, 200, params={"dmf.G": g_vals[:2]}, derived=derived, grid=False, monitors=mon, device="vulkan:0", seed=42)
 
     n_steps = int(duration_ms)
     t0 = time.perf_counter()
-    res_v = sweep(net, n_steps, params={"dmf.G": g_vals}, derived=derived, grid=False, monitors=mon, device="vulkan:0")
+    res_v = sweep(net, n_steps, params={"dmf.G": g_vals}, derived=derived, grid=False, monitors=mon, device="vulkan:0", seed=42)
     t_vul = time.perf_counter() - t0
 
     t0 = time.perf_counter()
-    sweep(net, n_steps, params={"dmf.G": g_vals}, derived=derived, grid=False, monitors=mon, device="cpu-openmp")
+    sweep(net, n_steps, params={"dmf.G": g_vals}, derived=derived, grid=False, monitors=mon, device="cpu-openmp", seed=42)
     t_cpu = time.perf_counter() - t0
 
     return summarize_coupling_sweep(dataset, res_v, g_vals, t_vul, t_cpu, duration_ms)

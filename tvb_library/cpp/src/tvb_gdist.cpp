@@ -25,8 +25,12 @@
 
 #include <cstdint>
 
+/// @file tvb_gdist.cpp
+/// @brief Compilation unit exporting the geodesic distance module ABI version symbol.
+
 namespace tvb::gdist {
 
+/// @brief Return the compiled geodesic distance module IR ABI version.
 uint32_t gdist_abi_version() noexcept {
   return ::tvb::ir::kIrVersion;
 }

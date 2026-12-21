@@ -22,6 +22,9 @@
 // Nanobind bindings for TVB C++ IR Layer 0-1 model registry, ExprVm,
 // equations, noise, stimuli, coupling, and NeuralODE specs.
 
+/// @file nb_models.cpp
+/// @brief Nanobind bindings for TVB model registry introspection and dynamic model registration.
+
 #include "nb_binding_common.hpp"
 
 #include "../tvb_rng.hpp"
@@ -36,6 +39,7 @@ namespace tvb::ir {
 
 namespace nb = nanobind;
 
+/// @brief Register model registry and custom-model bindings on @p m_ir.
 void bind_models(nanobind::module_ &m_ir) {
   using namespace nb_detail;
   using ::tvb::make_owned_array;

@@ -247,10 +247,16 @@ def _resolve_cpp_slot_kind(sl: Any) -> Optional[Any]:
     if sl.kind == "proj_weights":
         wm = getattr(sl.spec, "weight_mode", "direct")
         weight_kind_map = {
+            "direct": _fit.CppFitSlotKind.ProjWeightsDirect,
             "additive": _fit.CppFitSlotKind.ProjWeightsAdditive,
             "log_scale": _fit.CppFitSlotKind.ProjWeightsMultiplicative,
         }
-        return weight_kind_map.get(wm, _fit.CppFitSlotKind.ProjWeightsDirect)
+        if wm not in weight_kind_map:
+            raise NotImplementedError(
+                f"C++ sampler does not support weight_mode={wm!r}; "
+                "supported modes are 'direct', 'additive', and 'log_scale'."
+            )
+        return weight_kind_map[wm]
     return _slot_kind_map().get(sl.kind)
 
 

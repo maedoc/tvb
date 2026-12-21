@@ -1,4 +1,6 @@
 #pragma once
+/// @file nb_bifurcation.hpp
+/// @brief Declaration for `_cpp.bifurcation` nanobind bindings (implemented in `nb_bifurcation.cpp`).
 // -*- coding: utf-8 -*-
 //
 // TheVirtualBrain-Scientific Package. This package holds all simulators, and
@@ -26,6 +28,7 @@
 
 namespace tvb::ir {
 
+/// @brief Register bifurcation continuation and phase-plane bindings under @p parent.
 void bind_bifurcation_module(nanobind::module_ &parent);
 
 }  // namespace tvb::ir

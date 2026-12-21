@@ -20,6 +20,9 @@
 // When using The Virtual Brain for scientific publications, please cite it as explained here:
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
+/// @file tvb_adjoint_projections.cpp
+/// @brief Reverse-mode adjoint pullback implementations for delay-ring projections and coupling kernels.
+
 #include "tvb/fit/tvb_adjoint.hpp"
 
 #include <algorithm>
@@ -616,7 +619,7 @@ static void backprop_row_edges(const ProjVjpContext &ctx,
       if (ctx.p.has_pre) {
         if (any_gT) ctx.v_d_buf[1] = static_cast<double>(ctx.gthr_buf[m]);
         const int xi_m = (m < ctx.nmt) ? m : 0;
-        if (ctx.cfun_id == 6 || ctx.cfun_id == 8) {
+        if (!any_gT && (ctx.cfun_id == 6 || ctx.cfun_id == 8)) {
           // Closed-form scalar sigmoid forward + VJP fast path (avoids Dual<double, 8> exp()).
           const double g_pre = adj_c * wgt;
           const double v0 = ctx.v_d_buf[0];
@@ -649,7 +652,7 @@ static void backprop_row_edges(const ProjVjpContext &ctx,
             }
             if (ctx.want_cp) {
               auto &gcp = ctx.grad_coupling_params[ctx.p_idx];
-              if (ctx.np_spec > 2u) {
+              if (ctx.np_spec > 2u && sig_d != 0.0) {
                 gcp[2] += g_pre * (-span * (x0 - (v0 - v1)) * sig_d);
               }
               if (ctx.np_spec > 4u) gcp[4] += g_pre * (1.0 - inv1);
@@ -674,7 +677,7 @@ static void backprop_row_edges(const ProjVjpContext &ctx,
               auto &gcp = ctx.grad_coupling_params[ctx.p_idx];
               if (ctx.np_spec > 0u) gcp[0] += g_pre * (2.0 * cmax * inv1);
               if (ctx.np_spec > 1u) gcp[1] += g_pre * (2.0 * a * inv1);
-              if (ctx.np_spec > 2u) {
+              if (ctx.np_spec > 2u && sig_d != 0.0) {
                 gcp[2] += g_pre * (-amp * (x0 - v0) * sig_d);
               }
               if (ctx.np_spec > 3u) gcp[3] += g_pre * (-amp * r * sig_d);

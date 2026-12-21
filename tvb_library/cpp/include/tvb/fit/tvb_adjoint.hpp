@@ -220,7 +220,7 @@ class AdjointRunner {
 
   void eval_dfun_vjp(size_t s, const float *x_in, const float *c_in,
                      const double *adj_dx_in, double *adj_x_out,
-                     double *adj_c_out);
+                     double *adj_c_out, double t_ms = 0.0);
 
   static bool eval_stim_amp(const CompiledStim &st, uint64_t idx,
                             float &amp_out);

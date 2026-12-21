@@ -20,6 +20,10 @@
 // When using The Virtual Brain for scientific publications, please cite it as explained here:
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
+/// @file tvb_features.cpp
+/// @brief Implementation of TVB C++ time-series, spectral (Welch/STFT/coherence),
+///        connectivity (FC/FCD/Kuramoto), and batched pipeline feature extraction.
+
 #include "tvb/sim/tvb_features.hpp"
 
 #include <algorithm>
@@ -158,6 +162,7 @@ FeatureLayout resolve_feature_layout(
 
 }  // namespace detail
 
+/// @brief Compute effective spatial channel count after applying @ref FeatureParams::spatial_reduction.
 int effective_spatial_count(const FeatureParams &params, int n_space) {
   if (n_space < 0) return 0;
   switch (params.spatial_reduction) {
@@ -173,6 +178,7 @@ int effective_spatial_count(const FeatureParams &params, int n_space) {
   return n_space;
 }
 
+/// @brief Validate feature extraction parameters and optional ROI index bounds.
 void validate_feature_params(const FeatureParams &params, int n_space) {
   if (!std::isfinite(params.burn_in_ms) || params.burn_in_ms < 0.0) {
     throw std::invalid_argument(
@@ -676,6 +682,7 @@ void compute_order_stats_row(std::vector<double> &work,
   }
 }
 
+/// @brief Initialize a power-of-two Cooley-Tukey radix-2 FFT plan.
 void Radix2FftPlan::init(int n_pow2) {
   if (n_pow2 <= 0 || (n_pow2 & (n_pow2 - 1)) != 0) {
     throw std::invalid_argument("Radix2FftPlan: N must be a power of 2");
@@ -704,6 +711,7 @@ void Radix2FftPlan::init(int n_pow2) {
   }
 }
 
+/// @brief Execute an in-place forward or inverse radix-2 complex FFT.
 void Radix2FftPlan::transform(double *re, double *im, bool inverse) const {
   if (N <= 1) return;
   const size_t n_sz = static_cast<size_t>(N);
@@ -745,6 +753,7 @@ void Radix2FftPlan::transform(double *re, double *im, bool inverse) const {
   }
 }
 
+/// @brief Initialize an arbitrary-length real/complex DFT plan (using Bluestein when non-power-of-two).
 void ArbitraryRealDftPlan::init(int len) {
   if (len <= 0) {
     throw std::invalid_argument("ArbitraryRealDftPlan: len must be > 0");
@@ -795,6 +804,7 @@ void ArbitraryRealDftPlan::init(int len) {
   buf_im.resize(l_sz);
 }
 
+/// @brief Compute a real-input one-sided DFT into `(out_re, out_im)`.
 void ArbitraryRealDftPlan::rfft(const double *in, double *out_re,
                                 double *out_im) {
   const int n_freq = M / 2 + 1;
@@ -836,6 +846,7 @@ void ArbitraryRealDftPlan::rfft(const double *in, double *out_re,
   }
 }
 
+/// @brief Compute a full complex DFT from `(in_re, in_im)` into `(out_re, out_im)`.
 void ArbitraryRealDftPlan::cfft(const double *in_re, const double *in_im,
                                 double *out_re, double *out_im, bool inverse) {
   if (is_pow2) {
@@ -882,6 +893,7 @@ void ArbitraryRealDftPlan::cfft(const double *in_re, const double *in_im,
   }
 }
 
+/// @brief Initialize an STFT plan for window size, hop length, sampling rate, and max frequency.
 void StftPlan::init(int n_win_, int n_hop_, double fs_, double f_max_hz_) {
   if (n_win_ < 2) throw std::invalid_argument("StftPlan: n_win must be >= 2");
   if (n_hop_ < 1) throw std::invalid_argument("StftPlan: n_hop must be >= 1");
@@ -921,6 +933,7 @@ void StftPlan::init(int n_win_, int n_hop_, double fs_, double f_max_hz_) {
   dft.init(n_win);
 }
 
+/// @brief Compute magnitude STFT token frames for a single 1D time series.
 void StftPlan::compute_series(const double *series, int n_time, double *out_base,
                               size_t out_tok_stride) {
   const int n_tok = num_tokens(n_time);
@@ -946,6 +959,7 @@ void StftPlan::compute_series(const double *series, int n_time, double *out_base
   }
 }
 
+/// @brief Initialize a Welch periodogram PSD plan for the given signal length and segment parameters.
 void WelchPlan::init(int n_time, double fs_, int req_nperseg,
                      int req_noverlap) {
   if (n_time <= 0) {
@@ -991,6 +1005,7 @@ void WelchPlan::init(int n_time, double fs_, int req_nperseg,
   dft.init(nperseg);
 }
 
+/// @brief Compute Welch PSD estimate for a single 1D time series.
 void WelchPlan::compute_series(const double *series, int n_time,
                                double *psd_out) {
   std::fill(psd_out, psd_out + n_freq, 0.0);
@@ -1027,6 +1042,7 @@ void WelchPlan::compute_series(const double *series, int n_time,
   }
 }
 
+/// @brief Return frequency bin indices within the requested band `[lo, hi]`.
 std::vector<int> WelchPlan::selected_freq_indices(bool has_band, double lo,
                                                   double hi) const {
   std::vector<int> sel;
@@ -1042,6 +1058,7 @@ std::vector<int> WelchPlan::selected_freq_indices(bool has_band, double lo,
   return sel;
 }
 
+/// @brief Compute pairwise Welch spectral coherence across all lower-triangular node pairs.
 void compute_welch_coherence_group(const double *node_traces, int n_space,
                                    int n_time, WelchPlan &wp,
                                    const std::vector<int> &sel,
@@ -1138,6 +1155,7 @@ void compute_welch_coherence_group(const double *node_traces, int n_space,
   }
 }
 
+/// @brief Compute strict lower-triangular Pearson correlation FC matrix for a time slice.
 void compute_fc_tril_slice(const double *node_traces, int n_space, int stride_t,
                            int start_t, int len_t, double *out_tril) {
   const size_t n_pairs = pair_count_tril(n_space);
@@ -1191,6 +1209,7 @@ void compute_fc_tril_slice(const double *node_traces, int n_space, int stride_t,
                            C_tril.data(), nf, out_tril);
 }
 
+/// @brief Compute sliding-window functional connectivity dynamics (FCD) summary statistics.
 void compute_fcd_summary_group(const double *node_traces, int n_space,
                                int n_time, int win_samples, int step_samples,
                                double *out_5) {
@@ -1276,6 +1295,7 @@ void compute_fcd_summary_group(const double *node_traces, int n_space,
   out_5[4] = sorted_percentile_linear(fcd_vals.data(), nf_int, 75.0);
 }
 
+/// @brief Compute Kuramoto order-parameter mean and variance via Hilbert analytic phase.
 void compute_kuramoto_group(const double *node_traces, int n_space, int n_time,
                             ArbitraryRealDftPlan &dft_plan, double *out_2) {
   const double nan_v = quiet_nan();
@@ -2536,6 +2556,7 @@ std::vector<BatchFeatureOutput> compute_pipeline_entry_row(
 
 }  // namespace detail
 
+/// @brief Extract requested summary features from float32 time series `(n_series, n_time)`.
 std::vector<BatchFeatureOutput> compute_batch_features(
     const float *ts, int n_series, int n_time, double fs,
     const std::vector<std::string> &names) {
@@ -2544,6 +2565,7 @@ std::vector<BatchFeatureOutput> compute_batch_features(
   return compute_batch_features<float>(ts, n_series, n_time, names, p);
 }
 
+/// @brief Extract requested summary features from float64 time series `(n_series, n_time)`.
 std::vector<BatchFeatureOutput> compute_batch_features(
     const double *ts, int n_series, int n_time, double fs,
     const std::vector<std::string> &names) {
@@ -2552,6 +2574,7 @@ std::vector<BatchFeatureOutput> compute_batch_features(
   return compute_batch_features<double>(ts, n_series, n_time, names, p);
 }
 
+/// @brief Extract requested features across a heterogeneous batch of pipeline entries.
 PipelineBatchResult extract_pipeline_batch(
     const std::vector<PipelineBatchEntry> &entries, int64_t n_sims,
     bool has_nan_fill, float nan_fill_value, int n_threads) {

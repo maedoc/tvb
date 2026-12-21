@@ -163,7 +163,7 @@ ic_post = ic_wb.copy()
 ic_post[8, :, 0] = pfic_wb.astype(np.float32)
 ns_post = st.build_dfic_mosaic(
     w_dk, dk68["lengths_mm"], mu=0.09, G=g_wb, y0_target=target_wb,
-    adapt_on=0.0, dt=1.0, sigma=1e-6, tavg_period=4.0, seed=7,
+    adapt_on=0.0, dt=1.0, nsig=1e-6, tavg_period=4.0, seed=7,
 )
 sim_post = Simulator(nets=ns_post, simulation_length=30000.0, backend="cpp").configure()
 sim_post.run(initial_conditions=[ic_post])
@@ -171,7 +171,7 @@ t_wb_ms, y_post = sim_post.local_results["ctx"][0]
 
 ns_nofic = st.build_dfic_mosaic(
     w_dk, dk68["lengths_mm"], mu=0.09, G=g_wb, y0_target=target_wb,
-    adapt_on=0.0, dt=1.0, sigma=1e-6, tavg_period=4.0, seed=7,
+    adapt_on=0.0, dt=1.0, nsig=1e-6, tavg_period=4.0, seed=7,
 )
 sim_nofic = Simulator(nets=ns_nofic, simulation_length=30000.0, backend="cpp").configure()
 sim_nofic.run(initial_conditions=[ic_wb])

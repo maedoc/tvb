@@ -21,6 +21,9 @@
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
 #include "tvb/core/thread_pool.hpp"
+
+/// @file tvb_posteriors.cpp
+/// @brief Implementation of compiled and shooting Bayesian posteriors for `tvb::fit::bayes`.
 #include "tvb/fit/tvb_fit_posterior.hpp"
 #include "tvb/fit/tvb_shooting_posterior.hpp"
 

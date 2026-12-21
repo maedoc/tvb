@@ -18,6 +18,8 @@
 // You should have received a copy of the GNU General Public License along with
 // this program.  If not, see <http://www.gnu.org/licenses/>.
 #pragma once
+/// @file nb_fit_common.hpp
+/// @brief Shared nanobind helpers and headers for fit, adjoint, optimization, and Bayes binding TUs.
 
 // Shared helpers and common headers for TVB C++ fit/adjoint/optim/bayes
 // nanobind binding translation units.
@@ -53,6 +55,7 @@ using namespace nb_detail;
 using ::tvb::make_owned_array;
 using ::tvb::make_owned_ndarray;
 
+/// @brief Retrieve existing `fit` submodule on @p parent or create it if absent.
 inline nb::module_ get_or_create_fit_submodule(nb::module_ &parent) {
   if (nb::hasattr(parent, "fit")) {
     return nb::borrow<nb::module_>(parent.attr("fit"));
@@ -61,6 +64,7 @@ inline nb::module_ get_or_create_fit_submodule(nb::module_ &parent) {
       "fit", "Differentiable C++ features, priors, batch pool & CppAdamW");
 }
 
+/// @brief Parse an input array into flattened float64 data, returning `(T, C)` and original shape.
 inline std::vector<double> parse_tc(nb::handle h, size_t &T, size_t &C,
                                     std::vector<size_t> &orig_shape) {
   auto v = to_double_vec(h, &orig_shape);
@@ -81,6 +85,7 @@ inline std::vector<double> parse_tc(nb::handle h, size_t &T, size_t &C,
   return v;
 }
 
+/// @brief Copy a float64 vector into a newly allocated NumPy ndarray with the requested shape.
 inline nb::object vec_to_f64_shaped(const std::vector<double> &v,
                                     const std::vector<size_t> &shape) {
   auto arr = make_owned_array<double>(shape);
@@ -93,6 +98,7 @@ inline nb::object vec_to_f64_shaped(const std::vector<double> &v,
   return nb::cast(arr, nb::rv_policy::move);
 }
 
+/// @brief Copy an int32 vector into a newly allocated NumPy ndarray with the requested shape.
 inline nb::object vec_to_i32_shaped(const std::vector<int32_t> &v,
                                     const std::vector<size_t> &shape) {
   size_t expected = 1u;
@@ -109,6 +115,7 @@ inline nb::object vec_to_i32_shaped(const std::vector<int32_t> &v,
   return nb::cast(arr, nb::rv_policy::move);
 }
 
+/// @brief Copy a uint8 vector into a newly allocated NumPy ndarray with the requested shape.
 inline nb::object vec_to_u8_shaped(const std::vector<uint8_t> &v,
                                    const std::vector<size_t> &shape) {
   size_t expected = 1u;
@@ -125,6 +132,7 @@ inline nb::object vec_to_u8_shaped(const std::vector<uint8_t> &v,
   return nb::cast(arr, nb::rv_policy::move);
 }
 
+/// @brief Copy an int64 vector into a newly allocated NumPy ndarray with the requested shape.
 inline nb::object vec_to_i64_shaped(const std::vector<int64_t> &v,
                                     const std::vector<size_t> &shape) {
   size_t expected = 1u;
@@ -141,6 +149,7 @@ inline nb::object vec_to_i64_shaped(const std::vector<int64_t> &v,
   return nb::cast(arr, nb::rv_policy::move);
 }
 
+/// @brief Parse an optional float64 array requiring length @p expected_len when not `None`.
 inline std::vector<double> opt_f64_expected(nb::object h, size_t expected_len,
                                             const char *name) {
   if (h.is_none()) return {};
@@ -154,6 +163,7 @@ inline std::vector<double> opt_f64_expected(nb::object h, size_t expected_len,
   return v;
 }
 
+/// @brief Parse a required float64 array validating exact length @p expected_len.
 inline std::vector<double> req_f64_expected(nb::handle h, size_t expected_len,
                                             const char *name) {
   if (h.is_none()) {
@@ -169,6 +179,7 @@ inline std::vector<double> req_f64_expected(nb::handle h, size_t expected_len,
   return v;
 }
 
+/// @brief Parse a required float64 array validating exact shape @p expected_shape.
 inline std::vector<double> req_f64_shaped(
     nb::handle h, const std::vector<size_t> &expected_shape,
     const char *name) {
@@ -188,6 +199,7 @@ inline std::vector<double> req_f64_shaped(
   return v;
 }
 
+/// @brief Parse an optional float64 array validating exact shape @p expected_shape when not `None`.
 inline std::vector<double> opt_f64_shaped(
     nb::object h, const std::vector<size_t> &expected_shape,
     const char *name) {
@@ -205,6 +217,7 @@ inline std::vector<double> opt_f64_shaped(
   return v;
 }
 
+/// @brief Overflow-check @p shape and copy float64 vector @p v into a NumPy ndarray.
 inline nb::object vec_to_f64_shaped_checked(const std::vector<double> &v,
                                             const std::vector<size_t> &shape,
                                             const char *ctx) {
@@ -220,6 +233,7 @@ inline nb::object vec_to_f64_shaped_checked(const std::vector<double> &v,
   return vec_to_f64_shaped(v, eff_sh);
 }
 
+/// @brief Convert a Python sequence of target specs into a vector of `FitTargetVariant`.
 inline std::vector<tvb::fit::optim::FitTargetVariant> extract_fit_targets(
     nb::handle targets_h) {
   using tvb::fit::feat::FeatureTargetSpec;

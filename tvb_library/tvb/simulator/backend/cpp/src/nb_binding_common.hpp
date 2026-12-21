@@ -1,4 +1,7 @@
 #pragma once
+/// @file nb_binding_common.hpp
+/// @brief Shared nanobind helpers, checked array allocators, zero-copy ndarray transfers,
+///        and domain submodule binder declarations for TVB C++ bindings.
 // -*- coding: utf-8 -*-
 //
 // TheVirtualBrain-Scientific Package. This package holds all simulators, and
@@ -52,6 +55,7 @@
 
 namespace tvb {
 
+/// @brief Multiply two sizes with overflow checking, throwing `std::overflow_error` on overflow.
 inline size_t checked_mul_size(size_t a, size_t b, const char *ctx) {
   if (a != 0u && b > std::numeric_limits<size_t>::max() / a) {
     throw std::overflow_error(std::string(ctx) + ": array size overflow");
@@ -59,6 +63,7 @@ inline size_t checked_mul_size(size_t a, size_t b, const char *ctx) {
   return a * b;
 }
 
+/// @brief Allocate a zero-initialized NumPy-compatible `nanobind::ndarray` owning its heap buffer.
 template <typename T>
 inline nanobind::ndarray<nanobind::numpy, T> make_owned_array(
     const std::vector<size_t> &shape) {
@@ -79,6 +84,7 @@ inline nanobind::ndarray<nanobind::numpy, T> make_owned_array(
 
 // Transfer ownership of a heap-allocated std::vector<T> into a NumPy ndarray
 // without an extra memcpy when the vector size matches the shape product.
+/// @brief Transfer ownership of @p vec into a NumPy-compatible ndarray without copying.
 template <typename T>
 inline nanobind::ndarray<nanobind::numpy, T> make_owned_ndarray(
     std::vector<T> &&vec, const std::vector<size_t> &shape) {
@@ -112,13 +118,21 @@ inline nanobind::ndarray<nanobind::numpy, T> make_owned_ndarray(
 namespace tvb::ir {
 
 // Forward declarations for domain-scoped IR & bifurcation binding TUs.
+/// @brief Bind model registry metadata and custom-model registration APIs on @p m_ir.
 void bind_models(nanobind::module_ &m_ir);
+/// @brief Bind `IrRunner`, compiled network/monitor specs, and simulation APIs on @p m_ir.
 void bind_sim(nanobind::module_ &m_ir);
+/// @brief Bind `SweepRunner`, sweep configs, device discovery, and checkpoints on @p m_ir.
 void bind_sweep(nanobind::module_ &m_ir);
+/// @brief Bind online and batch feature extraction APIs on @p parent and @p m_ir.
 void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir);
+/// @brief Bind adjoint differentiation and VJP tape APIs on @p m_ir.
 void bind_adjoint(nanobind::module_ &m_ir);
+/// @brief Bind optimization, differentiable objectives, and fitting APIs on @p parent and @p m_ir.
 void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir);
+/// @brief Bind Bayesian inference (Laplace, Pathfinder, NUTS) APIs on @p parent and @p m_ir.
 void bind_fit_bayes(nanobind::module_ &parent, nanobind::module_ &m_ir);
+/// @brief Bind bifurcation continuation and phase-plane APIs on @p parent.
 void bind_bifurcation_module(nanobind::module_ &parent);
 
 namespace nb_detail {

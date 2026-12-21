@@ -20,6 +20,9 @@
 // When using The Virtual Brain for scientific publications, please cite it as explained here:
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
+/// @file compiled_network.cpp
+/// @brief Implementation of TVB v2 IR network validation, compilation, and hashing.
+
 #include "tvb/sim/tvb_compiled_network.hpp"
 
 #include <algorithm>
@@ -1527,6 +1530,7 @@ uint64_t compute_network_hash(const CompiledNetwork &net) {
 
 }  // namespace
 
+/// @brief Compile and validate a declarative Neural ODE specification into runtime descriptor and weights.
 CompiledNeuralOde compile_neural_ode_spec(const NeuralOdeSpec &spec) {
   const int d_in = validate_neural_ode_dims(spec);
 
@@ -1587,6 +1591,7 @@ CompiledNeuralOde compile_neural_ode_spec(const NeuralOdeSpec &spec) {
   return out;
 }
 
+/// @brief Recompute derived buffers (ReducedSet*) or codim-3 arc parameters for a compiled subnetwork.
 void recompute_compiled_subnet_derived(const SubnetSpec &spec_sn,
                                        CompiledSubnet &compiled_sn) {
   (void)spec_sn;
@@ -1648,6 +1653,7 @@ void recompute_compiled_subnet_derived(const SubnetSpec &spec_sn,
   }
 }
 
+/// @brief Validate and compile a declarative @ref NetworkSpec into an immutable @ref CompiledNetwork.
 std::shared_ptr<const CompiledNetwork> compile_network(const NetworkSpec &spec) {
   if (spec.subnets.empty()) {
     throw std::invalid_argument("compile_network: subnets must be non-empty");
@@ -1699,6 +1705,7 @@ std::shared_ptr<const CompiledNetwork> compile_network(const NetworkSpec &spec) 
   return net;
 }
 
+/// @brief Compute the 64-bit FNV-1a experiment fingerprint covering structure, params, noise, and stimuli.
 uint64_t compute_sweep_experiment_hash(const CompiledNetwork &net) {
   detail::Fnv1a64 h;
   h.update_str("tvb::sweep_experiment_hash::v1");

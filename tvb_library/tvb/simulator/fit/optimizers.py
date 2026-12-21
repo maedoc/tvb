@@ -821,6 +821,7 @@ def _finalize_adaptive_run(
     best_z: np.ndarray,
     best_ev: Any,
     best_loss: float,
+    best_iter: int,
     last_ev: Any,
     took_step: bool,
     restore_best: bool,
@@ -833,8 +834,10 @@ def _finalize_adaptive_run(
         post_ev = problem.evaluate(z_cur, compute_grad=False)
         if post_ev.loss < best_loss:
             best_z, best_ev = z_cur.copy(), post_ev
+            best_iter = len(history_loss)
     else:
         post_ev = last_ev
+    restored = bool(restore_best and best_ev is not None and best_iter >= 0 and post_ev.loss > best_ev.loss)
     z_final, final_ev = (best_z, best_ev) if (restore_best and best_ev is not None) else (z_cur, post_ev)
     return FitResult(
         params=problem.params_dict(z_final),
@@ -850,6 +853,9 @@ def _finalize_adaptive_run(
         history_grad_norm=history_gnorm,
         outputs=final_ev.outputs,
         elapsed_seconds=time.perf_counter() - t0,
+        best_iter=int(best_iter),
+        restored_best=restored,
+        final_loss=float(post_ev.loss),
     )
 
 
@@ -885,6 +891,7 @@ def _run_adaptive_loop(
     z_cur = init_z.copy()
     best_z = init_z.copy()
     best_loss = float("inf")
+    best_iter = -1
     best_ev = None
     last_ev = None
     history_loss: List[float] = []
@@ -896,7 +903,7 @@ def _run_adaptive_loop(
         last_ev = ev
         history_loss.append(float(ev.loss))
         if ev.loss < best_loss:
-            best_loss, best_z, best_ev = float(ev.loss), z_cur.copy(), ev
+            best_loss, best_z, best_ev, best_iter = float(ev.loss), z_cur.copy(), ev, step_i
         if callback is not None:
             callback(step_i, float(ev.loss), z_cur)
 
@@ -915,7 +922,7 @@ def _run_adaptive_loop(
         history_gnorm.append(gnorm)
 
     return _finalize_adaptive_run(
-        problem, z_cur, best_z, best_ev, best_loss, last_ev, took_step, restore_best, history_loss, history_gnorm, message, t0
+        problem, z_cur, best_z, best_ev, best_loss, best_iter, last_ev, took_step, restore_best, history_loss, history_gnorm, message, t0
     )
 
 

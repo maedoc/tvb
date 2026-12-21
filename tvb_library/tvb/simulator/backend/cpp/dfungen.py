@@ -1722,7 +1722,13 @@ def kernel_def_fingerprint(model_cls) -> str:
     canonical = json.dumps(_plain_value(payload), sort_keys=True,
                            separators=(",", ":"), ensure_ascii=True)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    if cache_cls not in _KERNEL_DEF_FP_CACHE:
+    # Never let an instance with overridden schema attrs poison the class-level cache.
+    has_inst_override = False
+    if not is_cls:
+        inst_dict = getattr(model_cls, "__dict__", None)
+        if isinstance(inst_dict, dict):
+            has_inst_override = any(a in inst_dict for a in _KERNEL_DEF_FP_SCHEMA_ATTRS)
+    if (is_cls or not has_inst_override) and cache_cls not in _KERNEL_DEF_FP_CACHE:
         _KERNEL_DEF_FP_CACHE[cache_cls] = (digest, _extract_fp_schema_snapshot(model_cls))
     return digest
 

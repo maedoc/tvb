@@ -31,6 +31,9 @@
 
 #include <cstdint>
 
+/// @file tvb_gpu.cpp
+/// @brief Compilation unit exporting GPU ABI version and shader-availability queries.
+
 namespace tvb::gpu {
 
 /// Return the TVB GPU IR ABI version number.

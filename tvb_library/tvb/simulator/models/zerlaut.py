@@ -117,9 +117,9 @@ class ZerlautAdaptationFirstOrder(Model):
     +--------------+------------+------------+
     | C_m          |   200.0    |   pF       |
     +--------------+------------+------------+
-    | b_e          |   60.0     |   nS       |
+    | b_e          |   60.0     |   pA       |
     +--------------+------------+------------+
-    | b_i          |   0.0      |   nS       |
+    | b_i          |   0.0      |   pA       |
     +--------------+------------+------------+
     | a_e          |   4.0      |   nS       |
     +--------------+------------+------------+
@@ -394,7 +394,7 @@ class ZerlautAdaptationFirstOrder(Model):
     # Used for phase-plane axis ranges and to bound random initial() conditions.
     state_variable_range = Final(
         label="State Variable ranges [lo, hi]",
-        default={"E": numpy.array([1e-3, 250.e-3]),  # actually the 100Hz should be replaced by 1/T_refrac
+        default={"E": numpy.array([1e-3, 250.e-3]),  # upper bound in kHz (250 Hz); 1/T_refrac
                  "I": numpy.array([1e-3, 250.e-3]),
                  "W_e": numpy.array([0.0, 200.0]),
                  "W_i": numpy.array([0.0, 0.0]),
@@ -708,7 +708,7 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
     #  Used for phase-plane axis ranges and to bound random initial() conditions.
     state_variable_range = Final(
         label="State Variable ranges [lo, hi]",
-        default={"E": numpy.array([1e-3, 250.e-3]),  # actually the 100Hz should be replaced by 1/T_refrac
+        default={"E": numpy.array([1e-3, 250.e-3]),  # upper bound in kHz (250 Hz); 1/T_refrac
                  "I": numpy.array([1e-3, 250.e-3]),
                  "C_ee": numpy.array([0.0e-3, 0.5e-3]),  # variance is positive or null
                  "C_ei": numpy.array([-0.5e-3, 0.5e-3]),  # the co-variance is in [-c_ee*c_ii,c_ee*c_ii]

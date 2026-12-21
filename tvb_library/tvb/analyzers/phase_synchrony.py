@@ -133,7 +133,7 @@ def compute_gim(
     re = mats.real
     im = mats.imag
     traces = np.trace(re, axis1=1, axis2=2) / float(n_ch)
-    reg = eps * np.maximum(traces, 1.0)
+    reg = eps * np.maximum(traces, 1e-30)
     re_reg = re + reg[:, None, None] * np.eye(n_ch, dtype=np.float64)[None, :, :]
     vals = []
     try:
@@ -185,7 +185,7 @@ def compute_gim_matrix(
     im = mats.imag
     diag = np.maximum(np.diagonal(re, axis1=1, axis2=2), 0.0)
     denom = diag[:, :, None] * diag[:, None, :] - re * re
-    scale = np.maximum(diag[:, :, None] * diag[:, None, :], 1.0)
+    scale = np.maximum(diag[:, :, None] * diag[:, None, :], 1e-30)
     safe = denom > (eps * scale)
     gim_f = np.zeros_like(re)
     np.divide(im * im, denom, out=gim_f, where=safe)

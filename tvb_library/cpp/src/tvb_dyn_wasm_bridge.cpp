@@ -30,6 +30,10 @@
 //     models (zero JS crossings, exact Dual<double> jac=1) AND custom user-typed
 //     JS equations via `Module._customFunc`.
 
+/// @file tvb_dyn_wasm_bridge.cpp
+/// @brief Emscripten C/C++17 WASM bridge (`tvb_dyn_core.wasm`) for model metadata,
+///        single-node phase-plane evaluation, equilibrium finding, and AUTO2000 continuation.
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -899,6 +903,7 @@ extern "C" {
 // Memory management for returned JSON strings
 // ---------------------------------------------------------------------------
 
+/// @brief Free a heap-allocated JSON string previously returned by a `tvb_dyn_*_json` export.
 EMSCRIPTEN_KEEPALIVE
 void tvb_dyn_free_str(char *ptr) {
   if (ptr != nullptr) {
@@ -908,6 +913,7 @@ void tvb_dyn_free_str(char *ptr) {
 
 // Configure (or clear when spec_json is null/empty) the active NeuralODE
 // payload used by UI-thread exports when model_id == MOD_NEURAL_ODE (13).
+/// @brief Configure or clear the active NeuralODE payload used when `model_id == MOD_NEURAL_ODE`.
 EMSCRIPTEN_KEEPALIVE
 int tvb_dyn_set_neural_ode_json(const char *spec_json) {
   if (spec_json == nullptr || spec_json[0] == '\0') {
@@ -934,6 +940,7 @@ int tvb_dyn_set_neural_ode_json(const char *spec_json) {
 // Model metadata introspection
 // ---------------------------------------------------------------------------
 
+/// @brief Return a newly allocated JSON array describing all registered TVB models.
 EMSCRIPTEN_KEEPALIVE
 char *tvb_dyn_list_models_json(void) {
   try {
@@ -973,6 +980,7 @@ char *tvb_dyn_list_models_json(void) {
 // Single-node dynamics & phase-plane primitives (zero WASM->JS crossings)
 // ---------------------------------------------------------------------------
 
+/// @brief Evaluate single-node RHS `f(u)` for the specified model and parameter arrays.
 EMSCRIPTEN_KEEPALIVE
 int tvb_dyn_eval_f(int model_id, const double *u, const double *params,
                    int n_parm, const double *coupling, int n_cvar,
@@ -991,6 +999,7 @@ int tvb_dyn_eval_f(int model_id, const double *u, const double *params,
   }
 }
 
+/// @brief Sample a 2D projected vector field `[x, y, dx/dt, dy/dt]` on an `n_grid x n_grid` mesh.
 EMSCRIPTEN_KEEPALIVE
 int tvb_dyn_vector_field_2d(int model_id, const double *base_u,
                             const double *params, int n_parm,
@@ -1059,6 +1068,7 @@ int tvb_dyn_vector_field_2d(int model_id, const double *base_u,
 // n_grid x n_grid evaluation grid. Each emitted point is written as 2 doubles
 // [x, y] into out_nc_x / out_nc_y (buffer capacity: 2 * max_x / 2 * max_y
 // doubles). *count_x and *count_y receive the number of (x, y) points written.
+/// @brief Extract linearly interpolated `f_ix = 0` and `f_iy = 0` nullcline crossings on a 2D grid.
 EMSCRIPTEN_KEEPALIVE
 int tvb_dyn_nullclines_2d(int model_id, const double *base_u,
                           const double *params, int n_parm,
@@ -1130,6 +1140,7 @@ int tvb_dyn_nullclines_2d(int model_id, const double *base_u,
 // Writes rows [t, u_0, ..., u_{ndim-1}] into out_traj (capacity must be at
 // least (max_steps + 1) * (ndim + 1) doubles). *out_n_steps receives the total
 // number of trajectory rows written (including the t = 0 row).
+/// @brief Integrate a single-node trajectory using deterministic RK4 or Stratonovich Heun.
 EMSCRIPTEN_KEEPALIVE
 int tvb_dyn_integrate(int model_id, const double *u0, const double *params,
                       int n_parm, const double *coupling, int n_cvar,
@@ -1161,6 +1172,7 @@ int tvb_dyn_integrate(int model_id, const double *u0, const double *params,
 // Equilibrium finder (exact Dual<double> Jacobian + Francis QR eigensolver)
 // ---------------------------------------------------------------------------
 
+/// @brief Find equilibria using multi-start damped Newton with exact dual Jacobians; returns JSON.
 EMSCRIPTEN_KEEPALIVE
 char *tvb_dyn_find_equilibria_json(int model_id, const double *params,
                                    int n_parm, const double *coupling,
@@ -1229,6 +1241,7 @@ char *tvb_dyn_find_equilibria_json(int model_id, const double *params,
 // (exact Dual<double, 8> 2x2 Jacobian slice + damped Newton + 2x2 eigenvalues)
 // ---------------------------------------------------------------------------
 
+/// @brief Find fixed points on a 1D/2D clamped-state slice and classify stability; returns JSON.
 EMSCRIPTEN_KEEPALIVE
 char *tvb_dyn_find_fixed_points_2d_json(
     int model_id, const double *base_u, const double *params, int n_parm,
@@ -1310,6 +1323,7 @@ char *tvb_dyn_find_fixed_points_2d_json(
 // AUTO2000 bifurcation continuation for built-in TVB models (Dual<double> jac=1)
 // ---------------------------------------------------------------------------
 
+/// @brief Run AUTO2000 bifurcation continuation for a built-in TVB model or NeuralODE from JSON config.
 EMSCRIPTEN_KEEPALIVE
 char *tvb_dyn_continue_node_json(const char *request_json) {
   if (request_json == nullptr) {
@@ -1428,6 +1442,7 @@ char *tvb_dyn_continue_node_json(const char *request_json) {
 // AUTO2000 bifurcation continuation for custom JS equations (Module._customFunc)
 // ---------------------------------------------------------------------------
 
+/// @brief Run AUTO2000 bifurcation continuation for custom JS equations via `Module._customFunc`.
 EMSCRIPTEN_KEEPALIVE
 char *tvb_dyn_continue_custom_json(const char *request_json) {
   if (request_json == nullptr) {

@@ -20,6 +20,10 @@
 // When using The Virtual Brain for scientific publications, please cite it as explained here:
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
+/// @file tvb_runner.cpp
+/// @brief Implementation of @ref tvb::ir::IrRunner single-trajectory execution,
+///        stochastic noise generation, monitor stepping, and checkpoint serialization.
+
 #include "tvb/sim/tvb_runner.hpp"
 
 #include <algorithm>
@@ -416,21 +420,25 @@ IrRunner::IrRunner(std::shared_ptr<const CompiledNetwork> net,
     init_monitors();
   }
 
+/// @brief Return true if a terminal numerical/runtime error has latched on this runner.
 bool IrRunner::has_terminal_error() const {
     BusyGuard guard(busy_);
     return terminal_error_;
   }
 
+/// @brief Return the current global master integration step counter.
 uint64_t IrRunner::t_abs() const {
     BusyGuard guard(busy_);
     return t_abs_;
   }
 
+/// @brief Return the current stimulus step counter.
 uint64_t IrRunner::stim_step() const {
     BusyGuard guard(busy_);
     return stim_step_;
   }
 
+/// @brief Borrow the live state tensor `(n_svar, n_nodes, n_modes)` of subnetwork @p si.
 const std::vector<float> & IrRunner::state(int si) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("state");
@@ -438,6 +446,7 @@ const std::vector<float> & IrRunner::state(int si) const {
     return states_[static_cast<size_t>(si)];
   }
 
+/// @brief Return a copy of subnetwork @p si state tensor.
 std::vector<float> IrRunner::copy_state(int si) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("copy_state");
@@ -445,6 +454,7 @@ std::vector<float> IrRunner::copy_state(int si) const {
     return states_[static_cast<size_t>(si)];
   }
 
+/// @brief Borrow the live coupling buffer of subnetwork @p si.
 const std::vector<float> & IrRunner::coupling(int si) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("coupling");
@@ -452,6 +462,7 @@ const std::vector<float> & IrRunner::coupling(int si) const {
     return coupling_[static_cast<size_t>(si)];
   }
 
+/// @brief Return a copy of subnetwork @p si coupling buffer.
 std::vector<float> IrRunner::copy_coupling(int si) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("copy_coupling");
@@ -459,6 +470,7 @@ std::vector<float> IrRunner::copy_coupling(int si) const {
     return coupling_[static_cast<size_t>(si)];
   }
 
+/// @brief Borrow the circular delay history ring of subnetwork @p si.
 const std::vector<float> & IrRunner::hist_ring(int si) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("hist_ring");
@@ -466,6 +478,7 @@ const std::vector<float> & IrRunner::hist_ring(int si) const {
     return hist_rings_[static_cast<size_t>(si)];
   }
 
+/// @brief Return a copy of subnetwork @p si circular delay history ring.
 std::vector<float> IrRunner::copy_hist_ring(int si) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("copy_hist_ring");
@@ -473,6 +486,7 @@ std::vector<float> IrRunner::copy_hist_ring(int si) const {
     return hist_rings_[static_cast<size_t>(si)];
   }
 
+/// @brief Return the local integration step counter of subnetwork @p si.
 uint64_t IrRunner::subnet_step(int si) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("subnet_step");
@@ -480,6 +494,7 @@ uint64_t IrRunner::subnet_step(int si) const {
     return subnet_steps_[static_cast<size_t>(si)];
   }
 
+/// @brief Export the NumPy MT19937 PRNG state for subnetwork @p si.
 tvb::NumPyMT19937State IrRunner::get_mt_state(int si) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("get_mt_state");
@@ -487,6 +502,7 @@ tvb::NumPyMT19937State IrRunner::get_mt_state(int si) const {
     return noise_rt_[static_cast<size_t>(si)].mt.get_state();
   }
 
+/// @brief Install a validated NumPy MT19937 PRNG state on subnetwork @p si.
 void IrRunner::set_mt_state(int si, const tvb::NumPyMT19937State &st) {
     BusyGuard guard(busy_);
     require_not_terminal_error("set_mt_state");
@@ -500,6 +516,7 @@ void IrRunner::set_mt_state(int si, const tvb::NumPyMT19937State &st) {
     noise_rt_[s].dirty = false;
   }
 
+/// @brief Borrow the colored Ornstein-Uhlenbeck `eta` buffer of subnetwork @p si.
 const std::vector<double> & IrRunner::get_ou_eta(int si) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("get_ou_eta");
@@ -507,6 +524,7 @@ const std::vector<double> & IrRunner::get_ou_eta(int si) const {
     return noise_rt_[static_cast<size_t>(si)].ou_eta;
   }
 
+/// @brief Return a copy of the colored OU `eta` buffer of subnetwork @p si.
 std::vector<double> IrRunner::copy_ou_eta(int si) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("copy_ou_eta");
@@ -514,6 +532,7 @@ std::vector<double> IrRunner::copy_ou_eta(int si) const {
     return noise_rt_[static_cast<size_t>(si)].ou_eta;
   }
 
+/// @brief Overwrite the colored OU `eta` buffer of subnetwork @p si.
 void IrRunner::set_ou_eta(int si, const double *data, size_t len) {
     BusyGuard guard(busy_);
     require_not_terminal_error("set_ou_eta");
@@ -539,6 +558,7 @@ void IrRunner::set_ou_eta(int si, const double *data, size_t len) {
     noise_rt_[s].dirty = false;
   }
 
+/// @brief Reset all subnetworks, PRNG streams, history rings, and monitors to `t = 0`.
 void IrRunner::reset() {
     BusyGuard guard(busy_);
     const size_t n_sn = net_->subnets.size();
@@ -573,6 +593,7 @@ void IrRunner::reset() {
     reset_monitors(0u);
   }
 
+/// @brief Overwrite the live state buffer of subnetwork @p si without resetting clocks.
 void IrRunner::set_live_state(int si, const float *x, size_t len) {
     BusyGuard guard(busy_);
     require_not_terminal_error("set_live_state");
@@ -590,6 +611,7 @@ void IrRunner::set_live_state(int si, const float *x, size_t len) {
     }
   }
 
+/// @brief Set initial state buffer and history seed for subnetwork @p si.
 void IrRunner::set_initial_state(int si, const float *x0, size_t len) {
     BusyGuard guard(busy_);
     if (terminal_error_ || has_stepped_ || t_abs_ != 0u) {
@@ -623,6 +645,7 @@ void IrRunner::set_initial_state(int si, const float *x0, size_t len) {
     reset_monitors(0u);
   }
 
+/// @brief Populate the circular delay history ring of subnetwork @p si from `(t_hist, ...)` tensor.
 void IrRunner::set_initial_history(int si, const float *hist, int t_hist,
                            bool hist_is_cvars_only, const float *current_state,
                            uint64_t abs_step, uint64_t stim_step_init,
@@ -756,6 +779,7 @@ void IrRunner::set_initial_history(int si, const float *hist, int t_hist,
     reset_monitors(abs_step);
   }
 
+/// @brief Export the most recent @p n_time delay history frames in TVB classic layout.
 std::vector<float> IrRunner::export_classic_history(int si, int n_time) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("export_classic_history");
@@ -797,6 +821,7 @@ std::vector<float> IrRunner::export_classic_history(int si, int n_time) const {
     return out;
   }
 
+/// @brief Restore classic zero-init stock buffer and step counter on monitor @p mi.
 void IrRunner::set_monitor_classic_stock(int mi, const float *stock, size_t len,
                                  uint64_t m_step) {
     BusyGuard guard(busy_);
@@ -810,6 +835,7 @@ void IrRunner::set_monitor_classic_stock(int mi, const float *stock, size_t len,
     wm->set_classic_stock(stock, len, m_step);
   }
 
+/// @brief Export classic zero-init stock buffer from monitor @p mi.
 std::vector<float> IrRunner::export_monitor_classic_stock(int mi) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("export_monitor_classic_stock");
@@ -822,6 +848,7 @@ std::vector<float> IrRunner::export_monitor_classic_stock(int mi) const {
     return wm->export_classic_stock();
   }
 
+/// @brief Restore windowed-average accumulator state on monitor @p mon_idx.
 void IrRunner::set_monitor_window_state(int mon_idx, const WindowAvgState &st) {
     BusyGuard guard(busy_);
     require_not_terminal_error("set_monitor_window_state");
@@ -845,6 +872,7 @@ void IrRunner::set_monitor_window_state(int mon_idx, const WindowAvgState &st) {
     wm->set_window_state(st);
   }
 
+/// @brief Export windowed-average accumulator state from monitor @p mon_idx.
 WindowAvgState IrRunner::export_monitor_window_state(int mon_idx) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("export_monitor_window_state");
@@ -858,6 +886,7 @@ WindowAvgState IrRunner::export_monitor_window_state(int mon_idx) const {
     return wm->export_window_state();
   }
 
+/// @brief Return the minimum number of master steps until any monitor emits its next sample.
 int IrRunner::steps_to_next_emit() const {
     BusyGuard guard(busy_);
     require_not_terminal_error("steps_to_next_emit");
@@ -876,6 +905,7 @@ int IrRunner::steps_to_next_emit() const {
     return std::max(1, min_steps);
   }
 
+/// @brief Restore HRF BOLD stock buffer (float64 overload) on monitor @p mon_idx.
 void IrRunner::set_monitor_bold_state(size_t mon_idx, const double *hrf_stock,
                               size_t hrf_len, const double *interim_stock,
                               size_t interim_len, uint64_t m_step,
@@ -895,6 +925,7 @@ void IrRunner::set_monitor_bold_state(size_t mon_idx, const double *hrf_stock,
                        interim_count);
   }
 
+/// @brief Restore HRF BOLD stock buffer (float32 overload) on monitor @p mon_idx.
 void IrRunner::set_monitor_bold_state(size_t mon_idx, const float *hrf_stock,
                               size_t hrf_len, const float *interim_stock,
                               size_t interim_len, uint64_t m_step,
@@ -914,6 +945,7 @@ void IrRunner::set_monitor_bold_state(size_t mon_idx, const float *hrf_stock,
                        interim_count);
   }
 
+/// @brief Export internal stock buffers and counters from HRF BOLD monitor @p mon_idx.
 BoldMonitorState IrRunner::export_monitor_bold_state(size_t mon_idx) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("export_monitor_bold_state");
@@ -940,6 +972,7 @@ BoldMonitorState IrRunner::export_monitor_bold_state(size_t mon_idx) const {
     return out;
   }
 
+/// @brief Restore accumulator and observation-noise PRNG state on projection monitor @p mon_idx.
 void IrRunner::set_monitor_projection_state(
       size_t mon_idx, const double *accum, size_t accum_len, int accum_count,
       uint64_t m_step, const tvb::NumPyMT19937State *mt_state,
@@ -967,6 +1000,7 @@ void IrRunner::set_monitor_projection_state(
     }
   }
 
+/// @brief Export accumulator and observation-noise PRNG state from projection monitor @p mon_idx.
 ProjectionMonitorState IrRunner::export_monitor_projection_state(size_t mon_idx) const {
     BusyGuard guard(busy_);
     require_not_terminal_error("export_monitor_projection_state");
@@ -995,6 +1029,7 @@ ProjectionMonitorState IrRunner::export_monitor_projection_state(size_t mon_idx)
     return out;
   }
 
+/// @brief Advance the simulation by up to @p n_steps master ticks, optionally invoking callbacks.
 int IrRunner::advance(
       int n_steps,
       const std::function<bool(int, int, uint64_t)> &progress_cb) {
@@ -1003,17 +1038,20 @@ int IrRunner::advance(
     return advance_unlocked(n_steps, progress_cb);
   }
 
+/// @brief Drain and return all accumulated monitor output buffers.
 std::vector<DrainOutput> IrRunner::drain() {
     BusyGuard guard(busy_);
     return drain_unlocked();
   }
 
+/// @brief Flush any trailing partial averaging windows for monitors configured with `flush_partial_tail`.
 void IrRunner::finalize_partial_tails() {
     BusyGuard guard(busy_);
     require_not_terminal_error("finalize_partial_tails");
     pending_tail_flush_ = true;
   }
 
+/// @brief Advance the simulation by @p n_steps master ticks and drain all monitor outputs.
 std::vector<DrainOutput> IrRunner::run(int n_steps) {
     BusyGuard guard(busy_);
     require_not_terminal_error("run");
@@ -1024,6 +1062,7 @@ std::vector<DrainOutput> IrRunner::run(int n_steps) {
     return drain_unlocked();
   }
 
+/// @brief Capture a complete serializable @ref IrCheckpoint of neural, RNG, and monitor state.
 IrCheckpoint IrRunner::snapshot() const {
     BusyGuard guard(busy_);
     require_not_terminal_error("snapshot");
@@ -1069,6 +1108,7 @@ IrCheckpoint IrRunner::snapshot() const {
     return ckpt;
   }
 
+/// @brief Restore full neural, RNG, and monitor state from @p ckpt.
 void IrRunner::restore(const IrCheckpoint &ckpt) {
     BusyGuard guard(busy_);
     if (ckpt.format_version != IrCheckpoint::kFormatVersion) {
@@ -1279,6 +1319,7 @@ void IrRunner::restore(const IrCheckpoint &ckpt) {
     pending_tail_flush_ = false;
   }
 
+/// @brief Restore only neural, history, and RNG state from @p ckpt, leaving monitors unchanged.
 void IrRunner::restore_neural(const IrCheckpoint &ckpt) {
     BusyGuard guard(busy_);
     if (ckpt.format_version != IrCheckpoint::kFormatVersion) {

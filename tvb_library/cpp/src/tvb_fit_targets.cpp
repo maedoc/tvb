@@ -20,6 +20,9 @@
 // When using The Virtual Brain for scientific publications, please cite it as explained here:
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
+/// @file tvb_fit_targets.cpp
+/// @brief Differentiable fitting loss targets and exact reverse-mode cotangent pullbacks.
+
 #include "tvb/fit/tvb_fit_targets.hpp"
 
 #include <algorithm>

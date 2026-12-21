@@ -63,6 +63,8 @@ inline bool strict_ieee_denormals() noexcept {
 /// thread loops and `IrRunner::advance_unlocked`.
 class ScopedFtzDaz {
  public:
+  /// @brief Construct the guard and enable FTZ/DAZ unless `force_strict` or
+  ///        `TVB_STRICT_IEEE_DENORMALS=1` is set.
   explicit ScopedFtzDaz(bool force_strict = false) noexcept
       : active_(!force_strict && !strict_ieee_denormals()) {
     if (!active_) return;
@@ -92,6 +94,7 @@ class ScopedFtzDaz {
 #endif
   }
 
+  /// @brief Restore the caller's original MXCSR / FPCR state if modified.
   ~ScopedFtzDaz() noexcept {
     if (!active_) return;
 #if defined(TVB_FTZ_X86_SSE)
@@ -106,6 +109,7 @@ class ScopedFtzDaz {
   ScopedFtzDaz(ScopedFtzDaz &&) = delete;
   ScopedFtzDaz &operator=(ScopedFtzDaz &&) = delete;
 
+  /// @brief Return true if this guard actively altered MXCSR / FPCR flags.
   bool is_active() const noexcept { return active_; }
 
  private:

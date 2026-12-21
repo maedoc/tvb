@@ -83,9 +83,9 @@ class SweepResult:
     online_feature_windows: Optional[list] = None
     grid_shape: Optional[tuple] = None
     grid_axes: Optional[dict] = None
-    eeg: Optional[dict] = None
-    meg: Optional[dict] = None
-    seeg: Optional[dict] = None
+    eeg: Optional[np.ndarray] = None
+    meg: Optional[np.ndarray] = None
+    seeg: Optional[np.ndarray] = None
     projection_traces: Optional[dict] = None
     time_unit: str = "ms"
     warmup_seconds: float = 0.0
@@ -146,7 +146,7 @@ class SweepResult:
         return False
 
     def check_bounds(self, bounds, *, subnet=None, svar=None) -> dict:
-        """Check retained traces against ``(lo, hi)`` bounds (catches e.g. PFP saturation)."""
+        """Check retained traces against ``(lo, hi)`` bounds across all modes."""
         arr = self._resolve_trace_array_for_bounds(subnet)
         if isinstance(bounds, dict):
             lo_map, hi_map = {}, {}
@@ -154,10 +154,13 @@ class SweepResult:
             for k, pair in bounds.items():
                 lo, hi = float(pair[0]), float(pair[1])
                 idx = int(k)
-                slc = arr[:, :, idx, :]
-                lo_map[idx] = float(np.nanmin(slc))
-                hi_map[idx] = float(np.nanmax(slc))
-                row_mask |= np.any((slc < lo) | (slc > hi) | ~np.isfinite(slc), axis=(1, 2))
+                slc = arr[:, :, idx, ...]
+                reduce_axes = tuple(range(1, slc.ndim))
+                finite_slc = np.where(np.isfinite(slc), slc, np.nan)
+                has_finite = np.any(np.isfinite(slc))
+                lo_map[idx] = float(np.nanmin(finite_slc)) if has_finite else float("nan")
+                hi_map[idx] = float(np.nanmax(finite_slc)) if has_finite else float("nan")
+                row_mask |= np.any((slc < lo) | (slc > hi) | ~np.isfinite(slc), axis=reduce_axes)
             report = {
                 "mask": row_mask,
                 "min": lo_map,
@@ -167,13 +170,20 @@ class SweepResult:
             }
         else:
             lo, hi = float(bounds[0]), float(bounds[1])
-            slc = arr if svar is None else arr[:, :, int(svar), :]
+            slc = arr if svar is None else arr[:, :, int(svar), ...]
             reduce_axes = tuple(range(1, slc.ndim))
             row_mask = np.any((slc < lo) | (slc > hi) | ~np.isfinite(slc), axis=reduce_axes)
+            row_min = np.full(arr.shape[0], np.nan, dtype=np.float64)
+            row_max = np.full(arr.shape[0], np.nan, dtype=np.float64)
+            any_fin = np.any(np.isfinite(slc), axis=reduce_axes)
+            if np.any(any_fin):
+                sub_fin = slc[any_fin]
+                row_min[any_fin] = np.nanmin(sub_fin, axis=reduce_axes)
+                row_max[any_fin] = np.nanmax(sub_fin, axis=reduce_axes)
             report = {
                 "mask": row_mask,
-                "min": np.nanmin(slc, axis=reduce_axes),
-                "max": np.nanmax(slc, axis=reduce_axes),
+                "min": row_min,
+                "max": row_max,
                 "lo": lo,
                 "hi": hi,
                 "n_saturated": int(np.sum(row_mask)),
@@ -183,11 +193,11 @@ class SweepResult:
 
     def _resolve_trace_array_for_bounds(self, subnet=None) -> np.ndarray:
         if subnet is not None:
-            return np.asarray(self.tavg[subnet])[..., 0]
+            return np.asarray(self.tavg[subnet])
         if self.merged_tavg is not None:
-            return np.asarray(self.merged_tavg)[..., 0]
+            return np.asarray(self.merged_tavg)
         if len(self.tavg) == 1:
-            return np.asarray(next(iter(self.tavg.values())))[..., 0]
+            return np.asarray(next(iter(self.tavg.values())))
         raise ValueError(
             f"No merged_tavg available to check bounds ({self.merge_unavailable_reason or 'unmerged'}). "
             f"Pass subnet= from {sorted(self.tavg.keys())}."

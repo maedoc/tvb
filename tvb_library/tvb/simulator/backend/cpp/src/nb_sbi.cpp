@@ -1,5 +1,8 @@
 // Nanobind bindings for TVB C++17 SBI Inference submodule (_cpp.infer).
 
+/// @file nb_sbi.cpp
+/// @brief Nanobind bindings for simulation-based inference (`infer` submodule / NPE posteriors).
+
 #include "nb_cde_common.hpp"
 
 namespace tvb::cde {
@@ -7,6 +10,7 @@ namespace tvb::cde {
 namespace {
 using namespace detail;
 
+/// @brief Validate that @p p is initialized and ready for sampling or log-probability evaluation.
 inline void validate_npe_ready(const tvb::infer::NpePosterior &p) {
   if (!p.is_trained()) {
     throw std::runtime_error("NpePosterior: model is not trained");
@@ -76,6 +80,7 @@ inline std::vector<double> extract_npe_x_obs_batch(
   throw std::invalid_argument("x_obs must have shape (N_cal, F)");
 }
 
+/// @brief Extract optional attention-bias array for `NpePosterior` evaluation.
 inline void extract_npe_attn_bias(const tvb::infer::NpePosterior &p,
                                   nb::handle bias_h,
                                   std::vector<double> &out_bias,
@@ -98,6 +103,7 @@ inline void extract_npe_attn_bias(const tvb::infer::NpePosterior &p,
                             out_bias, out_heads);
 }
 
+/// @brief Validate and unpack observation/context tensors prior to NPE evaluation.
 inline void prepare_npe_eval_inputs(const tvb::infer::NpePosterior &self,
                                     nb::handle theta_h, nb::handle x_obs_h,
                                     std::vector<double> &th,
@@ -180,6 +186,7 @@ auto make_prior_dim_mapper(Fn fn) {
 
 }  // namespace
 
+/// @brief Register simulation-based inference bindings on submodule @p m.
 void bind_infer_submodule(nb::module_ &m) {
   auto inf_m = m.def_submodule(
       "infer", "C++17 Priors, Chunked Monte Carlo Sampler, NPE & Diagnostics");

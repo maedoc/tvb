@@ -20,6 +20,9 @@
 // When using The Virtual Brain for scientific publications, please cite it as explained here:
 // https://www.thevirtualbrain.org/tvb/zwei/neuroscience-publications
 
+/// @file tvb_sim.cpp
+/// @brief Umbrella translation unit for `tvb::sim` runtime, sweep, and monitor components.
+
 #include "tvb/sim/tvb_balloon_windkessel.hpp"
 #include "tvb/sim/tvb_compiled_network.hpp"
 #include "tvb/sim/tvb_coupling.hpp"

@@ -11,6 +11,11 @@
 #ifndef TVB_NEURAL_ODE_KERNEL_INC_INCLUDED
 #define TVB_NEURAL_ODE_KERNEL_INC_INCLUDED
 
+/// @file tvb_neural_ode_kernel.inc
+/// @brief Pure C++17 small-MLP Neural ODE forward, Dual AD, and analytical
+///        reverse-mode VJP kernels shared across baseline, SSE4.2, and AVX2 TUs.
+
+/// @brief Numerically stable single-precision logistic sigmoid.
 static inline float tvb_node_sigmoid_f(float z) {
   if (z >= 0.0f) {
     return 1.0f / (1.0f + std::exp(-z));
@@ -19,6 +24,7 @@ static inline float tvb_node_sigmoid_f(float z) {
   return ez / (1.0f + ez);
 }
 
+/// @brief Numerically stable double-precision logistic sigmoid.
 static inline double tvb_node_sigmoid_d(double z) {
   if (z >= 0.0) {
     return 1.0 / (1.0 + std::exp(-z));
@@ -27,6 +33,10 @@ static inline double tvb_node_sigmoid_d(double z) {
   return ez / (1.0 + ez);
 }
 
+/// @brief Evaluate a Neural ODE activation function in single precision.
+/// @param z Pre-activation scalar.
+/// @param act Activation enum code (`TVB_NODE_ACT_*`).
+/// @param leaky_slope Negative-region slope for `TVB_NODE_ACT_LEAKY_RELU`.
 static inline float tvb_node_act_fwd_f(float z, int32_t act, float leaky_slope) {
   switch (act) {
     case TVB_NODE_ACT_TANH:
@@ -46,6 +56,10 @@ static inline float tvb_node_act_fwd_f(float z, int32_t act, float leaky_slope) 
   }
 }
 
+/// @brief Evaluate the derivative of a Neural ODE activation in double precision.
+/// @param z Pre-activation scalar.
+/// @param act Activation enum code (`TVB_NODE_ACT_*`).
+/// @param leaky_slope Negative-region slope for `TVB_NODE_ACT_LEAKY_RELU`.
 static inline double tvb_node_act_deriv_d(double z, int32_t act,
                                           double leaky_slope) {
   switch (act) {
@@ -70,6 +84,11 @@ static inline double tvb_node_act_deriv_d(double z, int32_t act,
   }
 }
 
+/// @brief Forward-mode AD evaluation of a Neural ODE activation function.
+/// @tparam Scalar Primal or nested `tvb::ad::Dual` scalar type.
+/// @param z Pre-activation value.
+/// @param act Activation enum code (`TVB_NODE_ACT_*`).
+/// @param leaky_slope Negative-region slope for `TVB_NODE_ACT_LEAKY_RELU`.
 template <typename Scalar>
 static inline Scalar tvb_node_act_ad(const Scalar &z, int32_t act,
                                      double leaky_slope) {

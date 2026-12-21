@@ -23,13 +23,17 @@
 //   - tvb_isa_sse42.cpp   (included inside anonymous `namespace`)
 //   - tvb_isa_avx2.cpp    (included inside anonymous `namespace`)
 //
+/// @file tvb_handwritten_dfuns.inc
+/// @brief Linkage-neutral hand-written SIMD/AD `dfun` kernels and fused Heun
+///        loops shared by `tvb_dfuns.hpp` and multi-ISA translation units.
+//
 // Every helper and template here has internal linkage (`static`) so including
 // this file inside anonymous multi-ISA TUs leaks zero external/COMDAT symbols.
 // Callers must include <cmath> and <cstddef> (and models_kernels_gen.hpp when
 // TVB_HAVE_GEN_KERNELS_HPP is defined) prior to including this file.
 
 #if defined(_MSC_VER) && !defined(__clang__)
-#define TVB_HW_INLINE static inline
+#define TVB_HW_INLINE static __forceinline
 #define TVB_HW_NOINLINE
 #else
 #define TVB_HW_INLINE static __attribute__((always_inline)) inline
@@ -51,7 +55,6 @@
 
 #include "tvb_simd_math.inc"
 
-#if defined(TVB_ISA_ISOLATED_TU)
 static inline bool tvb_hw_strict_ieee() noexcept {
   static const bool kStrict = []() noexcept -> bool {
     const char *env = ::getenv("TVB_STRICT_IEEE_DENORMALS");
@@ -59,9 +62,6 @@ static inline bool tvb_hw_strict_ieee() noexcept {
   }();
   return kStrict;
 }
-#else
-static inline bool tvb_hw_strict_ieee() noexcept { return false; }
-#endif
 
 // ---- Analytical 2nd-order Taylor jet for Zerlaut TF (f32 fast SIMD tier) ----
 // Mirrors model_011_Zerlaut2.wgsl (ZJet2F): 2 erfc calls total instead of 34
@@ -107,8 +107,20 @@ TVB_HW_INLINE ZJet2F zjf_div(const ZJet2F &a, const ZJet2F &b) noexcept {
       (a.hei - (rde * b.di + rdi * b.de + rv * b.hei)) * inv,
       (a.hii - (2.0f * rdi * b.di + rv * b.hii)) * inv};
 }
+/// @brief Second-order Taylor jet paired with mean membrane potential `muV`.
+struct Z2TfOutF {
+  ZJet2F tf;
+  float muV;
+};
+
+/// @brief Scalar float32 transfer-function output paired with mean membrane potential `muV`.
+struct Z1TfOutF {
+  float tf;
+  float muV;
+};
+
 TVB_HW_INLINE ZJet2F zjf_sqrt(const ZJet2F &a) noexcept {
-  const float sv = std::sqrt(a.v);
+  const float sv = fast_sqrt_pos_f32(a.v);
   const float d1 = 0.5f / sv;
   const float d2 = -d1 / (2.0f * a.v);
   return ZJet2F{
@@ -122,8 +134,9 @@ TVB_HW_INLINE ZJet2F zjf_sqrt(const ZJet2F &a) noexcept {
 TVB_HW_INLINE ZJet2F zjf_erfc(const ZJet2F &u) noexcept {
   const float val = erfc_fast_f32(u.v);
   const float u2 = u.v * u.v;
-  const float d1 = (u2 > 80.0f) ? 0.0f : (-1.1283791670955126f * fast_exp_f32(-u2));
-  const float d2 = -2.0f * u.v * d1;
+  const bool big = !(u2 == u2) ? false : (u2 > 80.0f);
+  const float d1 = big ? 0.0f : (-1.1283791670955126f * fast_exp_neg_u2_f32(u2));
+  const float d2 = big ? 0.0f : (-2.0f * u.v * d1);
   return ZJet2F{
       val,
       d1 * u.de,
@@ -133,11 +146,13 @@ TVB_HW_INLINE ZJet2F zjf_erfc(const ZJet2F &u) noexcept {
       d1 * u.hii + d2 * u.di * u.di};
 }
 
-TVB_HW_INLINE ZJet2F z2_TF_jet_f32(
+/// @brief Evaluate Zerlaut second-order transfer-function jet using register-resident polynomial coefficients.
+TVB_HW_INLINE Z2TfOutF z2_TF_jet_f32(
     float gL, float Cm, float Qe, float te, float Ee, float Qi, float ti,
     float Ei, float ke_fac, float ki_fac, float Ke, float Ki,
     float Fe0, float Fi0, float Fe_ext, float Fi_ext, float wad, float E_L,
-    const float P[10], float &muV0_out) noexcept {
+    float P0, float P1, float P2, float P3, float P4,
+    float P5, float P6, float P7, float P8, float P9) noexcept {
   constexpr float kInvQ = 1.0e-3f;
   constexpr float kEps = 1.0e-6f;
   const ZJet2F Fe{Fe0, kInvQ, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -156,7 +171,6 @@ TVB_HW_INLINE ZJet2F z2_TF_jet_f32(
               zjf_add(zjf_scale(muGi, Ei), zjf_const(gL * E_L))),
       zjf_const(wad));
   const ZJet2F muV = zjf_div(numV, muG);
-  muV0_out = muV.v;
 
   const ZJet2F Ue =
       zjf_mul(zjf_div(zjf_const(Qe), muG), zjf_sub(zjf_const(Ee), muV));
@@ -180,21 +194,21 @@ TVB_HW_INLINE ZJet2F z2_TF_jet_f32(
   const ZJet2F S = zjf_scale(zjf_sub(sigV, zjf_const(4.0f)), 1.0f / 6.0f);
   const ZJet2F T = zjf_sub(TvN, zjf_const(0.5f));
 
-  ZJet2F Vth = zjf_const(P[0]);
-  Vth = zjf_add(Vth, zjf_scale(V, P[1]));
-  Vth = zjf_add(Vth, zjf_scale(S, P[2]));
-  Vth = zjf_add(Vth, zjf_scale(T, P[3]));
-  Vth = zjf_add(Vth, zjf_scale(zjf_mul(V, V), P[4]));
-  Vth = zjf_add(Vth, zjf_scale(zjf_mul(S, S), P[5]));
-  Vth = zjf_add(Vth, zjf_scale(zjf_mul(T, T), P[6]));
-  Vth = zjf_add(Vth, zjf_scale(zjf_mul(V, S), P[7]));
-  Vth = zjf_add(Vth, zjf_scale(zjf_mul(V, T), P[8]));
-  Vth = zjf_add(Vth, zjf_scale(zjf_mul(S, T), P[9]));
+  ZJet2F Vth = zjf_const(P0);
+  Vth = zjf_add(Vth, zjf_scale(V, P1));
+  Vth = zjf_add(Vth, zjf_scale(S, P2));
+  Vth = zjf_add(Vth, zjf_scale(T, P3));
+  Vth = zjf_add(Vth, zjf_scale(zjf_mul(V, V), P4));
+  Vth = zjf_add(Vth, zjf_scale(zjf_mul(S, S), P5));
+  Vth = zjf_add(Vth, zjf_scale(zjf_mul(T, T), P6));
+  Vth = zjf_add(Vth, zjf_scale(zjf_mul(V, S), P7));
+  Vth = zjf_add(Vth, zjf_scale(zjf_mul(V, T), P8));
+  Vth = zjf_add(Vth, zjf_scale(zjf_mul(S, T), P9));
   Vth = zjf_scale(Vth, 1000.0f);
 
   const ZJet2F arg =
       zjf_div(zjf_sub(Vth, muV), zjf_scale(sigV, 1.4142135623730951f));
-  return zjf_div(zjf_erfc(arg), zjf_scale(tV, 2.0f));
+  return Z2TfOutF{zjf_div(zjf_erfc(arg), zjf_scale(tV, 2.0f)), muV.v};
 }
 
 // ---- Analytical 2nd-order Taylor jet in double (strict IEEE / ds64 tier) ----
@@ -327,11 +341,13 @@ TVB_HW_INLINE ZJet2D z2_TF_jet_f64(
   return zjd_div(zjd_erfc(arg), zjd_scale(tV, 2.0));
 }
 
-TVB_HW_INLINE float z_TF_fast_f32(
+/// @brief Evaluate Zerlaut first-order float32 transfer function using register-resident polynomial coefficients.
+TVB_HW_INLINE Z1TfOutF z_TF_fast_f32(
     float gL, float Cm, float Qe, float te, float Ee, float Qi, float ti,
     float Ei, float ke_fac, float ki_fac, float Ke, float Ki,
     float Fe, float Fi, float Fe_ext, float Fi_ext, float wad, float E_L,
-    const float P[10], float &muV_out) noexcept {
+    float P0, float P1, float P2, float P3, float P4,
+    float P5, float P6, float P7, float P8, float P9) noexcept {
   const float fe = (Fe + 1.0e-6f) * ke_fac + Fe_ext * Ke;
   const float fi = (Fi + 1.0e-6f) * ki_fac + Fi_ext * Ki;
   const float muGe = Qe * te * fe;
@@ -339,7 +355,6 @@ TVB_HW_INLINE float z_TF_fast_f32(
   const float muG = gL + muGe + muGi;
   const float Tm = Cm / muG;
   const float muV = (muGe * Ee + muGi * Ei + gL * E_L - wad) / muG;
-  muV_out = muV;
   const float Ue = Qe / muG * (Ee - muV);
   const float Ui = Qi / muG * (Ei - muV);
   const float ue_te = Ue * te;
@@ -349,18 +364,19 @@ TVB_HW_INLINE float z_TF_fast_f32(
   const float q_e = fe_ue2 / (te + Tm);
   const float q_i = fi_ui2 / (ti + Tm);
   const float tvd = q_e + q_i;
-  const float sigV = std::sqrt(0.5f * tvd);
+  const float sigV = fast_sqrt_pos_f32(0.5f * tvd);
   const float tV = (tvd != 0.0f) ? ((fe_ue2 + fi_ui2) / tvd) : 1.0f;
   const float TvN = tV * gL / Cm;
   const float V = (muV + 60.0f) * 0.1f;
   const float S = (sigV - 4.0f) * (1.0f / 6.0f);
   const float T = TvN - 0.5f;
   const float Vth =
-      (P[0] + P[1] * V + P[2] * S + P[3] * T + P[4] * V * V + P[5] * S * S +
-       P[6] * T * T + P[7] * V * S + P[8] * V * T + P[9] * S * T) *
+      (P0 + P1 * V + P2 * S + P3 * T + P4 * V * V + P5 * S * S +
+       P6 * T * T + P7 * V * S + P8 * V * T + P9 * S * T) *
       1000.0f;
-  return erfc_fast_f32((Vth - muV) / (1.4142135623730951f * sigV)) /
-         (2.0f * tV);
+  return Z1TfOutF{
+      erfc_fast_f32((Vth - muV) / (1.4142135623730951f * sigV)) / (2.0f * tV),
+      muV};
 }
 
 // ---- Zerlaut transfer-function pipeline (scalar double, per-lane) ----
@@ -446,11 +462,6 @@ TVB_HW_NOINLINE static void dfun_zerlaut1(
                   exin = pk[24 * W + i], inex = pk[25 * W + i],
                   inin = pk[26 * W + i], tou = pk[27 * W + i],
                   wn = pk[28 * W + i];
-      float Pe[10], Pi[10];
-      for (int k = 0; k < 10; k++) {
-        Pe[k] = pk[(29 + k) * W + i];
-        Pi[k] = pk[(39 + k) * W + i];
-      }
       const float E = E0[i], I = I0[i], We = We0[i], Wi = Wi0[i], ou = ou0[i];
       const float lc_E = (lcE != nullptr) ? lcE[i] : 0.0f;
       const float lc_I = (lcI != nullptr) ? lcI[i] : 0.0f;
@@ -459,18 +470,23 @@ TVB_HW_NOINLINE static void dfun_zerlaut1(
       const float Fi_ext = lc_I;
       const float ke_fac = (1.0f - g) * pce * Nt;
       const float ki_fac = g * pci * Nt;
-      float muV_e = 0.0f, muV_i = 0.0f;
-      const float tf_e = z_TF_fast_f32(
+      const Z1TfOutF oe = z_TF_fast_f32(
           gL, Cm, Qe, te, eE, Qi, ti, eI, ke_fac, ki_fac, Ke, Ki,
-          E, I, Fe_ext + exex, Fi_ext + exin, We, ELe, Pe, muV_e);
-      const float tf_i = z_TF_fast_f32(
+          E, I, Fe_ext + exex, Fi_ext + exin, We, ELe,
+          pk[29 * W + i], pk[30 * W + i], pk[31 * W + i], pk[32 * W + i],
+          pk[33 * W + i], pk[34 * W + i], pk[35 * W + i], pk[36 * W + i],
+          pk[37 * W + i], pk[38 * W + i]);
+      const Z1TfOutF oi = z_TF_fast_f32(
           gL, Cm, Qe, te, eE, Qi, ti, eI, ke_fac, ki_fac, Ke, Ki,
-          E, I, Fe_ext + inex, Fi_ext + inin, Wi, ELi, Pi, muV_i);
+          E, I, Fe_ext + inex, Fi_ext + inin, Wi, ELi,
+          pk[39 * W + i], pk[40 * W + i], pk[41 * W + i], pk[42 * W + i],
+          pk[43 * W + i], pk[44 * W + i], pk[45 * W + i], pk[46 * W + i],
+          pk[47 * W + i], pk[48 * W + i]);
       const float inv_T = 1.0f / T;
-      dE0[i] = (tf_e - E) * inv_T;
-      dI0[i] = (tf_i - I) * inv_T;
-      dWe0[i] = -We / tw_e + be * E + ae * (muV_e - ELe) / tw_e;
-      dWi0[i] = -Wi / tw_i + bi * I + ai * (muV_i - ELi) / tw_i;
+      dE0[i] = (oe.tf - E) * inv_T;
+      dI0[i] = (oi.tf - I) * inv_T;
+      dWe0[i] = -We / tw_e + be * E + ae * (oe.muV - ELe) / tw_e;
+      dWi0[i] = -Wi / tw_i + bi * I + ai * (oi.muV - ELi) / tw_i;
       dou0[i] = -ou / tou;
     }
     return;
@@ -560,11 +576,6 @@ TVB_HW_NOINLINE static void dfun_zerlaut2(
       const float Ne = Nt * (1.0f - g), Ni = Nt * g;
       const float ke_fac = (1.0f - g) * pce * Nt;
       const float ki_fac = g * pci * Nt;
-      float Pe[10], Pi[10];
-      for (int k = 0; k < 10; k++) {
-        Pe[k] = pk[(30 + k) * W + i];
-        Pi[k] = pk[(40 + k) * W + i];
-      }
       const float gLe_raw = (n_parm > 50) ? pk[50 * W + i] : 0.0f;
       const float gLi_raw = (n_parm > 51) ? pk[51 * W + i] : 0.0f;
       const float gLe = (gLe_raw > 0.05f) ? gLe_raw : gL;
@@ -582,13 +593,22 @@ TVB_HW_NOINLINE static void dfun_zerlaut2(
       const float E_in_in = lc_I + exin;
       const float I_in_in = lc_I + inin;
 
-      float muV_e = 0.0f, muV_i = 0.0f;
-      const ZJet2F je = z2_TF_jet_f32(
+      const Z2TfOutF oe = z2_TF_jet_f32(
           gLe, Cm, Qe, te, eE, Qi, ti, eI, ke_fac, ki_fac, Ke, Ki,
-          E, I, E_in_ex, E_in_in, We, ELe, Pe, muV_e);
-      const ZJet2F ji = z2_TF_jet_f32(
+          E, I, E_in_ex, E_in_in, We, ELe,
+          pk[30 * W + i], pk[31 * W + i], pk[32 * W + i], pk[33 * W + i],
+          pk[34 * W + i], pk[35 * W + i], pk[36 * W + i], pk[37 * W + i],
+          pk[38 * W + i], pk[39 * W + i]);
+      const Z2TfOutF oi = z2_TF_jet_f32(
           gLi, Cm, Qe, te, eE, Qi, ti, eI, ke_fac, ki_fac, Ke, Ki,
-          E, I, I_in_ex, I_in_in, Wi, ELi, Pi, muV_i);
+          E, I, I_in_ex, I_in_in, Wi, ELi,
+          pk[40 * W + i], pk[41 * W + i], pk[42 * W + i], pk[43 * W + i],
+          pk[44 * W + i], pk[45 * W + i], pk[46 * W + i], pk[47 * W + i],
+          pk[48 * W + i], pk[49 * W + i]);
+      const ZJet2F je = oe.tf;
+      const ZJet2F ji = oi.tf;
+      const float muV_e = oe.muV;
+      const float muV_i = oi.muV;
 
       const float inv_T = 1.0f / T;
       dE0[i] = (je.v - E + 0.5f * Cee * je.hee + Cei * je.hei +

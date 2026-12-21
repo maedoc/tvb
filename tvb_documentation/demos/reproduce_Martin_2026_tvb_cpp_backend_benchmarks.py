@@ -118,8 +118,9 @@ else:
     _icds = []
     for _p in sorted(glob.glob("/usr/share/vulkan/icd.d/*.json")):
         try:
-            _icds.append(json.load(open(_p)).get("ICD", {}).get("library_path", _p))
-        except Exception:
+            with open(_p, encoding="utf-8") as _fh:
+                _icds.append(json.load(_fh).get("ICD", {}).get("library_path", _p))
+        except (OSError, json.JSONDecodeError):
             pass
     if _icds:
         _vul_dev = "ICD(s): " + ", ".join(_icds)

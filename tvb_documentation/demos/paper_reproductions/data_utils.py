@@ -31,10 +31,12 @@ import pathlib
 import re
 import shutil
 import struct
+import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 import zipfile
-from typing import Dict, List, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 from scipy.stats import pearsonr
@@ -121,13 +123,20 @@ def cache_dir(subdir: str = "") -> pathlib.Path:
 
 
 def ensure_file(url: str, dest: pathlib.Path, timeout: int = 120) -> pathlib.Path:
-    """Download *url* to *dest* if missing or empty."""
+    """Download *url* to *dest* atomically with timeout if missing or empty."""
     if dest.exists() and dest.stat().st_size > 0:
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    urllib.request.urlretrieve(url, tmp)
-    tmp.replace(dest)
+    req = urllib.request.Request(url, headers={"User-Agent": "tvb-paper-reproductions/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as out:
+            shutil.copyfileobj(resp, out)
+        tmp.replace(dest)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
     return dest
 
 
@@ -333,7 +342,8 @@ def _decode_bp_tree(obj):
 
 def _load_bp_from_url(rel_path: str) -> Dict[str, object]:
     url = f"{CHEN_RAW_BASE}/" + urllib.parse.quote(rel_path.lstrip("./"), safe="/")
-    raw = urllib.request.urlopen(url, timeout=120).read()
+    with urllib.request.urlopen(url, timeout=120) as resp:
+        raw = resp.read()
     return _decode_bp_tree(_mp_unpack(raw, 0)[0])
 
 
@@ -523,16 +533,14 @@ def verify_exprvm_parity(
 
 
 def _ensure_pille_files(pdir: pathlib.Path) -> None:
-    local_ref = pathlib.Path(
-        "/home/duke/.gemini/antigravity/brain/9265d7de-3cfe-4655-9dd8-dbaa6a1c0494"
-        "/scratch/tvboptim_ref/repo/src/tvboptim/data"
-    )
+    env_local = os.environ.get("TVB_PILLE_LOCAL_DIR")
+    local_ref = pathlib.Path(env_local) if env_local else None
     for local_name, rel_url in PILLE_FILES.items():
         dst = pdir / local_name
         if dst.exists():
             continue
-        src_local = local_ref / rel_url
-        if src_local.exists():
+        src_local = (local_ref / rel_url) if local_ref is not None else None
+        if src_local is not None and src_local.exists():
             shutil.copy2(src_local, dst)
         else:
             ensure_file(f"{TVBOPTIM_RAW_BASE}/{rel_url}", dst)
@@ -540,7 +548,8 @@ def _ensure_pille_files(pdir: pathlib.Path) -> None:
 
 def _load_nifti1_int_volume(nii_gz_path: pathlib.Path) -> np.ndarray:
     """Parse a gzipped NIfTI-1 volume using only Python stdlib + NumPy."""
-    raw = gzip.open(nii_gz_path, "rb").read()
+    with gzip.open(nii_gz_path, "rb") as fh:
+        raw = fh.read()
     dims = struct.unpack("<8h", raw[40:56])
     datatype = struct.unpack("<h", raw[70:72])[0]
     vox_offset = int(struct.unpack("<f", raw[108:112])[0])
@@ -600,7 +609,8 @@ _NIFTI_DT_MAP = {
 
 
 def _read_nifti1_header_and_data(url: str) -> Tuple[np.ndarray, float, float, Tuple[int, ...]]:
-    raw = gzip.decompress(urllib.request.urlopen(url, timeout=60).read())
+    with urllib.request.urlopen(url, timeout=60) as resp:
+        raw = gzip.decompress(resp.read())
     dims = struct.unpack("<8h", raw[40:56])
     datatype = struct.unpack("<h", raw[70:72])[0]
     vox_offset = int(struct.unpack("<f", raw[108:112])[0])
@@ -623,7 +633,8 @@ def _build_fs_lut(csv_path: pathlib.Path, region_labels: List[str], max_label: i
 
 
 def _parse_openneuro_events(ev_url: str) -> np.ndarray:
-    ev_txt = urllib.request.urlopen(ev_url, timeout=20).read().decode("utf-8")
+    with urllib.request.urlopen(ev_url, timeout=20) as resp:
+        ev_txt = resp.read().decode("utf-8")
     rows = []
     for row in csv.DictReader(io.StringIO(ev_txt), delimiter="\t"):
         rt_s = str(row.get("response_time", "n/a")).strip()
@@ -775,8 +786,9 @@ def _ensure_gambosi_files(target_dir: pathlib.Path) -> bool:
     for name in missing:
         url = f"{GAMBOSI_RAW_BASE}/{name}"
         try:
-            _download(url, target_dir / name)
-        except Exception:
+            ensure_file(url, target_dir / name)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            warnings.warn(f"Failed to download Gambosi file {name!r}: {exc}; using synthetic fallback.", RuntimeWarning)
             return False
     return True
 
@@ -1114,8 +1126,9 @@ def _download_geminiani_files(pdir: pathlib.Path) -> bool:
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         try:
-            _download_url(f"{_GEMINIANI_RAW_BASE}{rel}", dst)
-        except Exception:
+            ensure_file(f"{_GEMINIANI_RAW_BASE}{rel}", dst)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            warnings.warn(f"Failed to download Geminiani file {rel!r}: {exc}; using synthetic fallback.", RuntimeWarning)
             return False
     return True
 
@@ -1223,8 +1236,13 @@ def _wire_geminiani_pathways(
 
     w[np.ix_(sb_nt, inds["thalspec"])] = 0.0
     w[np.ix_(inds["thalspec"], sb_nt)] = 0.0
-    w[np.ix_(inds["crtx"], inds["thalspec"])] = 1.0
-    w[np.ix_(inds["thalspec"], inds["crtx"])] = 1.0
+    # Paired 1-to-1 specific thalamocortical relay loops (matching load_gambosi2026_mouse_connectome).
+    if len(inds["crtx"]) == len(inds["thalspec"]):
+        w[inds["crtx"], inds["thalspec"]] = 1.0
+        w[inds["thalspec"], inds["crtx"]] = 1.0
+    else:
+        w[np.ix_(inds["crtx"], inds["thalspec"])] = 1.0
+        w[np.ix_(inds["thalspec"], inds["crtx"])] = 1.0
     w[inds["whiskers"], inds["facial"]] = gains["WHISKERS_GAIN"] / 60.0
     w[inds["trigeminal"], inds["whiskers"]] = 1.0
     w[inds["s1brlthal"], trig_c] = np.maximum(keep_ts, 0.5) * gains["TRIGS1_GAIN"]
@@ -1335,12 +1353,12 @@ def _load_human66_sc(pdir: pathlib.Path) -> Tuple[np.ndarray, str]:
     if not dst.is_file():
         pdir.mkdir(parents=True, exist_ok=True)
         try:
-            _download_url(_MARTIN2026_SC_URL, dst)
-        except Exception:
-            pass
+            ensure_file(_MARTIN2026_SC_URL, dst)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            warnings.warn(f"Failed to download Human_66.npz: {exc}; using TVB default fallback.", RuntimeWarning)
     if dst.is_file():
-        npz = np.load(dst)
-        sc = np.asarray(npz["SC"], dtype=np.float64)
+        with np.load(dst) as npz:
+            sc = np.asarray(npz["SC"], dtype=np.float64)
         np.fill_diagonal(sc, 0.0)
         mx = float(np.max(sc))
         return (sc / mx * 0.2 if mx > 0.0 else sc), "neich/tvb-root-cpp Human_66.npz"

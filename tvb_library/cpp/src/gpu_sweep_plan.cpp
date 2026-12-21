@@ -703,14 +703,21 @@ void compute_fastpath_and_first_touch(
   for (size_t s = 0; s < n_sn; ++s) {
     const CompiledSubnet &sn = net.subnets[s];
     const SubnetLayout &sl = ap.subnets[s];
-    // Fused Heun kernels only support built-in Philox4x32 additive noise without nsig/scale overrides.
+    // Fused Heun kernels support built-in Philox4x32 additive noise (and white
+    // Philox4x32 additive noise for ExprProgram shaders) without nsig/scale overrides.
+    const bool is_expr_fused = (sn.expr_program != nullptr &&
+                                !sn.expr_program->uses_time() &&
+                                !sn.expr_program->uses_time_mod() &&
+                                sn.n_svar > 0 && sn.n_svar <= 32 &&
+                                sn.n_cvar >= 0 && sn.n_cvar <= 16);
     const bool vk_noise_ok =
         !sl.noise_active ||
         (sn.noise.kind == NoiseKind::Additive &&
          sl.eff_rng_kind == RngKind::Philox4x32 &&
-         !sl.has_nsig_ov && !sl.has_noise_scale_ov);
+         !sl.has_nsig_ov && !sl.has_noise_scale_ov &&
+         (!is_expr_fused || sn.noise.ntau <= 0.0));
     const bool fused_ok =
-        (sweep_model_id_to_pid(sn.model_id) >= 0) &&
+        ((sweep_model_id_to_pid(sn.model_id) >= 0) || is_expr_fused) &&
         (s < pre.subnet_can_fused_heun.size() &&
          pre.subnet_can_fused_heun[s] != 0u) &&
         vk_noise_ok;

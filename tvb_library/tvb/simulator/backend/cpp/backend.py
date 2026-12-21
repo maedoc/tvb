@@ -90,6 +90,7 @@ from tvb.simulator.integrators import (
     EulerDeterministic,
     HeunStochastic,
     EulerStochastic,
+    IntegratorStochastic,
 )
 
 __all__ = [
@@ -324,10 +325,24 @@ class CompiledCppSim:
             for sn, vs in zip(network_set.subnets, self._voi_specs)
         ]
 
-        from tvb.simulator import integrators as tvb_integ
         self._has_stochastic = any(
-            isinstance(sn.scheme, tvb_integ.IntegratorStochastic)
+            isinstance(sn.scheme, IntegratorStochastic)
             for sn in network_set.subnets
+        )
+        self._stochastic_subnet_specs = tuple(
+            (
+                si,
+                sn,
+                getattr(sn.scheme, "noise", None),
+                float(np.asarray(getattr(getattr(sn.scheme, "noise", None), "ntau", 0.0)).ravel()[0])
+                if getattr(sn.scheme, "noise", None) is not None
+                else 0.0,
+                int(getattr(getattr(sn.scheme, "noise", None), "noise_seed", 42))
+                if getattr(sn.scheme, "noise", None) is not None
+                else 42,
+            )
+            for si, sn in enumerate(network_set.subnets)
+            if isinstance(sn.scheme, IntegratorStochastic) and getattr(sn.scheme, "noise", None) is not None
         )
         self._has_discrete_stim = _network_has_discrete_stim(network_set)
         self._compiled_nets = {("numpy", 0, None, False): (net_spec, compiled_net)}
@@ -1371,33 +1386,39 @@ class CompiledCppSim:
             runner.set_ou_eta(si, np.ascontiguousarray(eta, dtype=np.float64).ravel())
 
     def _seed_subnet_rng_state(
-        self, runner, compiled_net, si: int, sn, rng_mode: str, seed: Optional[int], mt_seed_row: Optional[int], init_ou_etas: Optional[dict]
+        self, runner, compiled_net, si: int, sn, rng_mode: str, seed: Optional[int], mt_seed_row: Optional[int], init_ou_etas: Optional[dict],
+        nz=None, ntau: Optional[float] = None, noise_seed: Optional[int] = None,
     ) -> None:
-        from . import ir_adapters as _ir_adapters
-        from tvb.simulator import integrators as tvb_integ
-
-        if not isinstance(sn.scheme, tvb_integ.IntegratorStochastic):
-            return
-        nz = getattr(sn.scheme, "noise", None)
         if nz is None:
-            return
-        ntau = float(np.asarray(getattr(nz, "ntau", 0.0)).ravel()[0])
+            if not isinstance(sn.scheme, IntegratorStochastic):
+                return
+            nz = getattr(sn.scheme, "noise", None)
+            if nz is None:
+                return
+        if ntau is None:
+            ntau = float(np.asarray(getattr(nz, "ntau", 0.0)).ravel()[0])
+        if noise_seed is None:
+            noise_seed = int(getattr(nz, "noise_seed", 42))
         eta_live = init_ou_etas.get(si) if init_ou_etas is not None else getattr(nz, "_eta", None)
         if rng_mode != "numpy":
             if seed is None and ntau > 0.0:
                 self._seed_single_subnet_ou_eta(runner, si, eta_live)
             return
         if seed is not None:
-            mixed = self._mix_mt_seed_value(seed, 0 if mt_seed_row is None else int(mt_seed_row), si, int(getattr(nz, "noise_seed", 42)))
+            mixed = self._mix_mt_seed_value(seed, 0 if mt_seed_row is None else int(mt_seed_row), si, noise_seed)
             rs = np.random.RandomState(mixed)
             if ntau > 0.0:
                 csn = compiled_net.subnets[si]
                 eta0 = rs.normal(size=int(csn.n_int_svar) * int(csn.n_nodes) * int(csn.n_modes))
                 runner.set_ou_eta(si, np.ascontiguousarray(eta0, dtype=np.float64))
+            from . import ir_adapters as _ir_adapters
+
             runner.set_mt_state(si, _ir_adapters._extract_mt_state(rs))
             return
         rs = getattr(nz, "random_stream", None)
         if rs is not None:
+            from . import ir_adapters as _ir_adapters
+
             runner.set_mt_state(si, _ir_adapters._extract_mt_state(rs))
         if ntau > 0.0:
             self._seed_single_subnet_ou_eta(runner, si, eta_live)
@@ -1407,8 +1428,11 @@ class CompiledCppSim:
     ) -> None:
         if not self._has_stochastic:
             return
-        for si, sn in enumerate(self._network_set.subnets):
-            self._seed_subnet_rng_state(runner, compiled_net, si, sn, rng_mode, seed, mt_seed_row, init_ou_etas)
+        for si, sn, nz, ntau, noise_seed in self._stochastic_subnet_specs:
+            self._seed_subnet_rng_state(
+                runner, compiled_net, si, sn, rng_mode, seed, mt_seed_row, init_ou_etas,
+                nz=nz, ntau=ntau, noise_seed=noise_seed,
+            )
 
     @staticmethod
     def _sync_proj_obsnoise_eta(obs, pst) -> None:

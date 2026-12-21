@@ -640,6 +640,7 @@ inline void eval_model_jvp(int model_id, int n_node, int n_modes, int n_svar,
 /// @param parm_names Optional override parameter names (or `nullptr` to use registry).
 /// @param adj_derived Optional float64 accumulated adjoint wrt `derived` (or `nullptr`).
 /// @param expr_prog Optional pre-fetched `ExprProgram` pointer for dynamic models (or `nullptr`).
+/// @param t_ms Simulation time in milliseconds for `Op::Time`/`Op::TimeMod` `ExprProgram` models.
 /// @throws std::invalid_argument If `derived` is non-null but smaller than required.
 inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
                            int n_cvar, int n_parm, int n_lc, const float *x,
@@ -649,7 +650,8 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
                            double *adj_p, float *adj_lc,
                            const std::vector<std::string> *parm_names = nullptr,
                            double *adj_derived = nullptr,
-                           const tvb::models::ExprProgram *expr_prog = nullptr) {
+                           const tvb::models::ExprProgram *expr_prog = nullptr,
+                           double t_ms = 0.0) {
   constexpr size_t K = 8u;
   using D = Dual<float, 8>;
 
@@ -699,7 +701,7 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
                             want_c ? adj_c : nullptr,
                             want_p ? adj_p : nullptr,
                             want_lc ? adj_lc : nullptr,
-                            disc_ptr, n_cvar, n_lc);
+                            disc_ptr, n_cvar, n_lc, t_ms);
       }
     }
     return;

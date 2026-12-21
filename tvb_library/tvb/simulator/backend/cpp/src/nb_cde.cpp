@@ -1,5 +1,8 @@
 // Nanobind bindings for TVB C++17 CDE submodule (_cpp.cde).
 
+/// @file nb_cde.cpp
+/// @brief Nanobind bindings for conditional density estimation (`cde` submodule).
+
 #include "nb_cde_common.hpp"
 
 namespace tvb::cde {
@@ -7,6 +10,7 @@ namespace tvb::cde {
 namespace {
 using namespace detail;
 
+/// @brief Extract optional attention-bias array for `AttnMafEstimator` evaluation.
 inline void extract_amaf_attn_bias(const AttnMafEstimator<float> &est,
                                    nb::handle bias_h,
                                    std::vector<float> &out_bias,
@@ -144,6 +148,7 @@ void prepare_theta_x_seq(nb::handle theta_h, nb::handle x_h, int D, int T_seq,
 }
 
 template <typename Est>
+/// @brief Bind shared 2D CDE fit/sample/log_prob methods on estimator class binding @p cls.
 void bind_common_2d_cde_methods(nb::class_<Est> &cls) {
   cls.def_prop_ro("param_dim", &Est::param_dim)
       .def_prop_ro("feature_dim", &Est::feature_dim)
@@ -327,6 +332,7 @@ void bind_common_2d_cde_methods(nb::class_<Est> &cls) {
 
 }  // namespace
 
+/// @brief Register conditional density estimation bindings on submodule @p m.
 void bind_cde_submodule(nb::module_ &m) {
   // -------------------------------------------------------------------------
   // Submodule _cpp.cde
