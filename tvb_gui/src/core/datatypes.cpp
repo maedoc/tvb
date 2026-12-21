@@ -17,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include <tvb/sim/tvb_compiled_network.hpp>
+#include <tvb/models/tvb_equations.hpp>
 #include <tvb/models/tvb_model_configure.hpp>
 #include <tvb/models/tvb_model_registry.hpp>
 #include <tvb/sim/tvb_monitor_plan.hpp>
@@ -200,14 +201,24 @@ tvb::ir::MonitorKind string_to_monitor(const std::string& s) {
 
 std::string eq_to_string(tvb::ir::EquationKind k) {
   using EK = tvb::ir::EquationKind;
-  if (k == EK::Sinusoid) return "Sinusoid";
-  if (k == EK::PulseTrain) return "PulseTrain";
-  return "PulseTrain";
+  switch (k) {
+    case EK::Sinusoid: return "Sinusoid";
+    case EK::Cosine: return "Cosine";
+    case EK::Gaussian: return "Gaussian";
+    case EK::DoubleGaussian: return "DoubleGaussian";
+    case EK::Alpha: return "Alpha";
+    case EK::PulseTrain: return "PulseTrain";
+    default: return "PulseTrain";
+  }
 }
 
 tvb::ir::EquationKind string_to_eq(const std::string& s) {
   using EK = tvb::ir::EquationKind;
   if (s == "Sinusoid") return EK::Sinusoid;
+  if (s == "Cosine") return EK::Cosine;
+  if (s == "Gaussian") return EK::Gaussian;
+  if (s == "DoubleGaussian") return EK::DoubleGaussian;
+  if (s == "Alpha") return EK::Alpha;
   return EK::PulseTrain;
 }
 
@@ -1480,6 +1491,28 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
         st.temporal_eq.params[1] = std::max(0.1, cfg.stim_duration);
         st.temporal_eq.params[2] = cfg.stim_amp;
         st.temporal_eq.params[3] = cfg.stim_onset;
+      } else if (cfg.stim_eq_kind == tvb::ir::EquationKind::Gaussian) {
+        st.temporal_eq.params[0] = cfg.stim_amp;
+        st.temporal_eq.params[1] = std::max(0.5, cfg.stim_sigma);
+        st.temporal_eq.params[2] = cfg.stim_onset;
+        st.temporal_eq.params[3] = 0.0;
+      } else if (cfg.stim_eq_kind == tvb::ir::EquationKind::DoubleGaussian) {
+        st.temporal_eq.params[0] = cfg.stim_amp;
+        st.temporal_eq.params[1] = std::max(0.5, cfg.stim_sigma);
+        st.temporal_eq.params[2] = cfg.stim_onset;
+        st.temporal_eq.params[3] = cfg.stim_amp2;
+        st.temporal_eq.params[4] = std::max(1.0, 2.2 * cfg.stim_sigma);
+        st.temporal_eq.params[5] = cfg.stim_onset;
+      } else if (cfg.stim_eq_kind == tvb::ir::EquationKind::Alpha) {
+        const double alpha_r = std::clamp(cfg.stim_freq > 0.0 ? cfg.stim_freq : 0.05, 1e-3, 5.0);
+        double beta_r = std::clamp(cfg.stim_amp2 > 0.0 ? cfg.stim_amp2 : 0.2, 1e-3, 10.0);
+        if (std::abs(beta_r - alpha_r) < 1e-3) beta_r = alpha_r + 0.05;
+        st.temporal_eq.params[0] = cfg.stim_onset;
+        st.temporal_eq.params[1] = alpha_r;
+        st.temporal_eq.params[2] = beta_r;
+        for (float& w : st.spatial_weights) {
+          w *= static_cast<float>(cfg.stim_amp);
+        }
       } else {
         st.temporal_eq.params[0] = cfg.stim_amp;
         st.temporal_eq.params[1] = cfg.stim_freq;
@@ -1617,6 +1650,25 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
         ms.bw_drive_baseline = mc.bw_drive_baseline;
         ms.bw_drive_scale = mc.bw_drive_scale;
       }
+      if (mc.kind == tvb::ir::MonitorKind::Bold && ms.hrf_kernel.empty()) {
+        if (ms.voi_indices.empty()) ms.voi_indices = {0};
+        const double hrf_len_s = std::clamp(simulation_length_ms * 0.001, 0.4, 20.0);
+        const int n_hrf = std::max(16, static_cast<int>(std::llround(hrf_len_s / 0.004)));
+        tvb::ir::EquationSpec hrf_eq;
+        hrf_eq.kind = tvb::ir::EquationKind::MixtureOfGammas;
+        hrf_eq.params = {6.0, 13.0, 1.0, 0.4, 0.0, 0.0, 0.0, 0.0};
+        ms.hrf_kernel.resize(static_cast<size_t>(n_hrf), 0.0);
+        double pos_sum = 0.0;
+        for (int k = 0; k < n_hrf; ++k) {
+          const double t_sec = static_cast<double>(k) * 0.004;
+          const double v = tvb::ir::eval_equation(hrf_eq, t_sec);
+          ms.hrf_kernel[static_cast<size_t>(k)] = std::isfinite(v) ? v : 0.0;
+          if (ms.hrf_kernel[static_cast<size_t>(k)] > 0.0) pos_sum += ms.hrf_kernel[static_cast<size_t>(k)];
+        }
+        if (pos_sum > 1e-12) {
+          for (double& v : ms.hrf_kernel) v /= pos_sum;
+        }
+      }
       if (mc.kind == tvb::ir::MonitorKind::EEG ||
           mc.kind == tvb::ir::MonitorKind::MEG ||
           mc.kind == tvb::ir::MonitorKind::iEEG ||
@@ -1741,6 +1793,8 @@ std::string MosaicConfigData::to_json_spec() const {
     js["stim_duration"] = sn.stim_duration;
     js["stim_period"] = sn.stim_period;
     js["stim_freq"] = sn.stim_freq;
+    js["stim_sigma"] = sn.stim_sigma;
+    js["stim_amp2"] = sn.stim_amp2;
     js["stim_local_nodes"] = sn.stim_local_nodes;
     j["subnets"].push_back(std::move(js));
   }
@@ -1842,6 +1896,8 @@ MosaicConfigData MosaicConfigData::from_json_spec(const std::string& json_str) {
         sn.stim_duration = js.value("stim_duration", 20.0);
         sn.stim_period = js.value("stim_period", 200.0);
         sn.stim_freq = js.value("stim_freq", 0.01);
+        sn.stim_sigma = js.value("stim_sigma", 15.0);
+        sn.stim_amp2 = js.value("stim_amp2", 0.3);
         if (js.contains("stim_local_nodes") && js["stim_local_nodes"].is_array())
           sn.stim_local_nodes = js["stim_local_nodes"].get<std::vector<int32_t>>();
         m.subnets.push_back(std::move(sn));

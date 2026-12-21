@@ -107,4 +107,10 @@ ToolResult run_compare_diff(const WorkbenchContext& ctx, const nlohmann::json& p
 ToolResult run_ts_inspect(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_compare_overlay(const WorkbenchContext& ctx, const nlohmann::json& params);
 
+// Wave 3 (P2-P3): Geometric Eigenmodes & Sparse Effective Connectivity
+ToolSpec spec_surface_eigenmodes();
+ToolSpec spec_fit_sparse_ec();
+ToolResult run_surface_eigenmodes(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_fit_sparse_ec(const WorkbenchContext& ctx, const nlohmann::json& params);
+
 }  // namespace tvb::workbench

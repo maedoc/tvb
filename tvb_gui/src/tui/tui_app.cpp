@@ -777,6 +777,21 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
 
   // Dedicated ergonomic chip layout for mosaic.add_projection:
   // Row 1: [mosaic←#3 MOSA] [src: ...] [tgt: ...]
+  // Dedicated 9-chip layout for viz.brain so bindings, modes, and camera sliders
+  // stay accessible without being truncated by the generic 6-chip cap.
+  if (cell.tool_id == "viz.brain") {
+    chips.push_back(CellChip{ChipKind::Binding, "surface_gid", "surf", false, {}, false, 0.0, 1.0, {}, "Surface"});
+    chips.push_back(CellChip{ChipKind::Binding, "timeseries_gid", "ts", false, {}, false, 0.0, 1.0, {}, "TimeSeries"});
+    chips.push_back(CellChip{ChipKind::Binding, "scalar_map_gid", "scalar", false, {}, false, 0.0, 1.0, {}, "MatrixAnalysis"});
+    chips.push_back(CellChip{ChipKind::Enum, "mode", "mode", false, {}, false, 0.0, 1.0, {"surface", "connectome", "sensors", "tracts"}});
+    chips.push_back(CellChip{ChipKind::Enum, "overlay_mode", "overlay", false, {}, false, 0.0, 1.0, {"Auto", "Activity", "ScalarMap", "Parcellation"}});
+    chips.push_back(CellChip{ChipKind::Bool, "split_hemispheres", "split"});
+    chips.push_back(CellChip{ChipKind::Slider, "yaw_deg", "yaw", false, {}, false, -180.0, 180.0});
+    chips.push_back(CellChip{ChipKind::Slider, "pitch_deg", "pitch", false, {}, false, -85.0, 85.0});
+    chips.push_back(CellChip{ChipKind::Slider, "scalar_row", "row", false, {}, true, 0.0, 32.0});
+    return chips;
+  }
+
   // Row 2: [bidir: ON/OFF] [a: ...] [scale: ...]
   if (cell.tool_id == "mosaic.add_projection") {
     chips.push_back(CellChip{ChipKind::Binding, "mosaic_gid", "mosaic", false, {}, false, 0.0, 1.0, {}, "MosaicNetwork"});

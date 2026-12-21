@@ -161,6 +161,16 @@ struct SessionUiLocalState {
   // Multi-scene cells toggled into side-by-side 2-Up view
   std::unordered_set<std::string> two_up_cells;
 
+  // Welcome screen workflow category filter (0=All, 1=Dynamics, 2=Mosaic & Sim, 3=Fit & SBI)
+  int welcome_wf_cat = 0;
+
+  // Cached scalar overlay rows for viz.brain (key = "gid:row")
+  struct ScalarOverlayCache {
+    std::vector<float> values;
+    std::string label;
+  };
+  std::unordered_map<std::string, ScalarOverlayCache> scalar_overlay_cache;
+
   // Direct click-to-probe state per cell (dyn.continue_*, explore.run_sweep)
   struct PlotProbePoint {
     double x = 0.0;
@@ -2281,6 +2291,48 @@ void render_viz_brain_in_cell(app::AppContext& ctx, const wb::SessionCell& cell)
     bsc.timeseries = &(*ctx.active_ts);
   }
 
+  const std::string overlay_mode =
+      cell.params.is_object() ? cell.params.value("overlay_mode", std::string("Auto")) : "Auto";
+  const std::string scalar_map_gid = get_str("scalar_map_gid");
+  const int scalar_row =
+      cell.params.is_object() ? std::max(0, cell.params.value("scalar_row", 0)) : 0;
+  if (overlay_mode == "Parcellation") {
+    bsc.timeseries = nullptr;
+  } else if (ctx.dao && !scalar_map_gid.empty() &&
+             (overlay_mode == "ScalarMap" || overlay_mode == "Auto")) {
+    const std::string ckey = scalar_map_gid + ":" + std::to_string(scalar_row);
+    auto cit = st.scalar_overlay_cache.find(ckey);
+    if (cit == st.scalar_overlay_cache.end() && !st.failed_viz_gids.count(scalar_map_gid)) {
+      if (auto sm = ctx.dao->load_matrix_analysis(scalar_map_gid); sm && !sm->array_data.empty()) {
+        int rows = 1;
+        int cols = static_cast<int>(sm->array_data.size());
+        if (sm->shape.size() >= 2 && sm->shape[0] > 0 && sm->shape[1] > 0) {
+          rows = static_cast<int>(sm->shape[0]);
+          cols = static_cast<int>(sm->shape[1]);
+        }
+        const int rr = std::clamp(scalar_row, 0, rows - 1);
+        SessionUiLocalState::ScalarOverlayCache entry;
+        entry.values.resize(static_cast<size_t>(cols));
+        for (int c = 0; c < cols; ++c) {
+          const size_t idx = static_cast<size_t>(rr * cols + c);
+          entry.values[static_cast<size_t>(c)] =
+              (idx < sm->array_data.size()) ? static_cast<float>(sm->array_data[idx]) : 0.0f;
+        }
+        entry.label = (static_cast<size_t>(rr) < sm->labels.size() && !sm->labels[static_cast<size_t>(rr)].empty())
+                          ? sm->labels[static_cast<size_t>(rr)]
+                          : sm->analysis_kind;
+        if (st.scalar_overlay_cache.size() > 32u) st.scalar_overlay_cache.clear();
+        cit = st.scalar_overlay_cache.emplace(ckey, std::move(entry)).first;
+      } else {
+        st.failed_viz_gids.insert(scalar_map_gid);
+      }
+    }
+    if (cit != st.scalar_overlay_cache.end() && !cit->second.values.empty()) {
+      bsc.scalar_overlay = &cit->second.values;
+      bsc.scalar_label = cit->second.label;
+    }
+  }
+
   if (!bsc.connectivity && !bsc.surface && !bsc.sensors && !bsc.tracts) {
     ImGui::TextDisabled("No brain assets bound yet — add data.create_synthetic_kit and run this cell.");
     return;
@@ -3569,56 +3621,94 @@ void render_two_zone_welcome(app::AppContext& ctx) {
   ImGui::Separator();
   ImGui::Spacing();
 
-  // ZONE 2: Or Expand a Template Workflow
-  ImGui::TextColored(pal.secondary, "OR EXPAND A TEMPLATE WORKFLOW");
+  // ZONE 2: Browse All Template Workflows & Tutorials
+  auto& st = ui_state();
+  const auto all_wfs = ctx.workbench.list_workflows();
+  ImGui::TextColored(pal.secondary, "OR LAUNCH A SCIENTIFIC WORKFLOW (%zu)", all_wfs.size());
   ImGui::Spacing();
   {
-    struct WorkflowCard {
-      const char* stage;
-      const char* title;
-      const char* subtitle;
-      const char* detail;
-      const char* btn;
-    };
-    const WorkflowCard wfs[3] = {
-        {"[FLOW]", "Corticothalamic Sweep", "workflow.corticothalamic_sweep",
-         "Granular 8-cell pipeline: connectome, cortex + thalamus subnetworks, projection, param space & sweep.",
-         "Corticothalamic Sweep"},
-        {"[FLOW]", "MPR Bifurcation Map", "workflow.mpr_bifurcation_map",
-         "Phase plane, 1D continuation (LP/HB/LC) & 2D codim-2 cusp map for Montbrio-Pazo-Roxin.",
-         "MPR Bifurcation Map"},
-        {"[VIZ]", "Synthetic Brain Kit + 3D/2D", "data.create_synthetic_kit + viz.brain",
-         "Create a synthetic connectome, cortical surface, sensors & live OpenGL 3D Brain viewport.",
-         "Synthetic Brain Kit + 3D/2D"},
+    const char* cat_names[4] = {"All", "Dynamics", "Mosaic & Sim", "Fit & SBI"};
+    for (int c = 0; c < 4; ++c) {
+      if (c > 0) ImGui::SameLine(0.0f, 6.0f);
+      const bool active = (st.welcome_wf_cat == c);
+      if (active) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.secondary.x, pal.secondary.y, pal.secondary.z, 0.30f));
+        ImGui::PushStyleColor(ImGuiCol_Border, pal.secondary);
+      }
+      if (ImGui::SmallButton((std::string(cat_names[c]) + "##wcat_" + std::to_string(c)).c_str())) {
+        st.welcome_wf_cat = c;
+      }
+      if (active) ImGui::PopStyleColor(2);
+    }
+    ImGui::Spacing();
+
+    auto wf_matches_cat = [&](const wb::WorkflowSpec& wf) -> bool {
+      if (st.welcome_wf_cat == 0) return true;
+      if (st.welcome_wf_cat == 1) return wf.category == "dynamics";
+      if (st.welcome_wf_cat == 2) return wf.category == "mosaic" || wf.category == "simulate" || wf.category == "analyze";
+      if (st.welcome_wf_cat == 3) return wf.category == "fit" || wf.category == "sbi" || wf.category == "explore";
+      return true;
     };
 
-    const bool side_by_side = (avail_w >= 620.0f);
-    const float card_w = side_by_side ? ((avail_w - 16.0f) / 3.0f) : avail_w;
+    const int cols = (avail_w >= 720.0f) ? 3 : ((avail_w >= 460.0f) ? 2 : 1);
+    const float card_w = (cols > 1) ? ((avail_w - 8.0f * (cols - 1)) / static_cast<float>(cols)) : avail_w;
 
-    for (int i = 0; i < 3; ++i) {
-      if (side_by_side && i > 0) ImGui::SameLine(0.0f, 8.0f);
-      ImGui::PushID(200 + i);
+    int shown = 0;
+    for (size_t i = 0; i < all_wfs.size(); ++i) {
+      const auto& wf = all_wfs[i];
+      if (!wf_matches_cat(wf)) continue;
+      if (shown % cols != 0) ImGui::SameLine(0.0f, 8.0f);
+      ImGui::PushID(200 + static_cast<int>(i));
       ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.bg_panel);
       ImGui::PushStyleColor(ImGuiCol_Border, pal.border);
-      if (ImGui::BeginChild("##wf_card", ImVec2(card_w, 146.0f), ImGuiChildFlags_Borders)) {
-        ImGui::TextColored(pal.secondary, "%s", wfs[i].stage);
+      if (ImGui::BeginChild("##wf_card", ImVec2(card_w, 134.0f), ImGuiChildFlags_Borders)) {
+        ImGui::TextColored(pal.secondary, "[%zu steps]", wf.steps.size());
         ImGui::SameLine(0.0f, 5.0f);
-        ImGui::TextColored(pal.accent, "%s", wfs[i].title);
-        ImGui::TextColored(pal.text_dim, "%s", wfs[i].subtitle);
-        ImGui::Spacing();
-        ImGui::TextWrapped("%s", wfs[i].detail);
-        ImGui::SetCursorPosY(112.0f);
+        ImGui::TextColored(pal.accent, "%s", wf.title.c_str());
+        ImGui::TextColored(pal.text_dim, "%s", wf.id.c_str());
+        ImGui::TextWrapped("%s", wf.description.c_str());
+        ImGui::SetCursorPosY(102.0f);
         ImGui::PushStyleColor(ImGuiCol_Button,
                               ImVec4(pal.secondary.x, pal.secondary.y, pal.secondary.z, 0.24f));
         ImGui::PushStyleColor(ImGuiCol_Border, pal.secondary);
-        if (ImGui::Button(wfs[i].btn, ImVec2(-1.0f, 24.0f))) {
-          launch_template_workflow(ctx, i);
+        if (ImGui::Button("Launch Workflow", ImVec2(-1.0f, 22.0f))) {
+          const auto ids = ctx.session.add_workflow(wf.id, "", /*auto_run=*/true);
+          if (!ids.empty()) {
+            ctx.focused_cell_id = ids.back();
+            ctx.scroll_to_cell_id = ids.back();
+            ctx.refresh_project_state();
+            ctx.toast("Launched " + wf.title + " (" + std::to_string(ids.size()) + " steps)");
+          }
         }
         ImGui::PopStyleColor(2);
       }
       ImGui::EndChild();
       ImGui::PopStyleColor(2);
       ImGui::PopID();
+      ++shown;
+    }
+
+    if (st.welcome_wf_cat == 0 || st.welcome_wf_cat == 2) {
+      if (shown % cols != 0) ImGui::SameLine(0.0f, 8.0f);
+      ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.bg_panel);
+      ImGui::PushStyleColor(ImGuiCol_Border, pal.border);
+      if (ImGui::BeginChild("##wf_card_kit3d", ImVec2(card_w, 134.0f), ImGuiChildFlags_Borders)) {
+        ImGui::TextColored(pal.secondary, "[VIZ]");
+        ImGui::SameLine(0.0f, 5.0f);
+        ImGui::TextColored(pal.accent, "Synthetic Brain Kit + 3D");
+        ImGui::TextColored(pal.text_dim, "data.create_synthetic_kit + viz.brain");
+        ImGui::TextWrapped("Create a synthetic connectome, cortical surface, sensors & live OpenGL 3D Brain viewport.");
+        ImGui::SetCursorPosY(102.0f);
+        ImGui::PushStyleColor(ImGuiCol_Button,
+                              ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.24f));
+        ImGui::PushStyleColor(ImGuiCol_Border, pal.accent);
+        if (ImGui::Button("Launch 3D Brain Kit", ImVec2(-1.0f, 22.0f))) {
+          launch_template_workflow(ctx, 2);
+        }
+        ImGui::PopStyleColor(2);
+      }
+      ImGui::EndChild();
+      ImGui::PopStyleColor(2);
     }
   }
 }

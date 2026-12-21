@@ -357,6 +357,12 @@ std::vector<std::string> expected_output_types_for_tool(const std::string& tool_
   if (tool_id == "surface.geodesic_coupling") {
     return {"LocalConnectivity", "MatrixAnalysis"};
   }
+  if (tool_id == "surface.eigenmodes") {
+    return {"MatrixAnalysis"};
+  }
+  if (tool_id == "fit.sparse_ec") {
+    return {"Connectivity"};
+  }
   if (tool_id == "dyn.phase_plane_2d" || tool_id == "dyn.continue_1d" ||
       tool_id == "dyn.continue_codim2" || tool_id == "dyn.prc_and_poincare") {
     return {"DynamicsRange"};

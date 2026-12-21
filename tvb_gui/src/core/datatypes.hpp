@@ -256,6 +256,8 @@ struct SubnetworkConfig {
   double stim_duration = 20.0;
   double stim_period = 200.0;
   double stim_freq = 0.01;
+  double stim_sigma = 15.0;      // Gaussian / DoubleGaussian width (ms) or Alpha rise rate
+  double stim_amp2 = 0.3;        // DoubleGaussian surround amplitude or Alpha decay rate
   std::vector<int32_t> stim_local_nodes;  // empty => all nodes in subnetwork
 
   void apply_model_defaults(const std::string& new_model);

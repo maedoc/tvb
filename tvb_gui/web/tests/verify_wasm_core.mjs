@@ -36,8 +36,8 @@ try {
   // 1. Catalog & Workbench Tools/Workflows
   const tools = JSON.parse(Module.workbenchToolsJson(handle));
   const workflows = JSON.parse(Module.workbenchWorkflowsJson(handle));
-  assert.equal(tools.length, 41, `Expected 41 tools, got ${tools.length}`);
-  assert.equal(workflows.length, 9, `Expected 9 workflows, got ${workflows.length}`);
+  assert.equal(tools.length, 43, `Expected 43 tools, got ${tools.length}`);
+  assert.equal(workflows.length, 10, `Expected 10 workflows, got ${workflows.length}`);
   console.log(`[ok] Workbench loaded: ${tools.length} tools, ${workflows.length} workflows`);
 
   // 2. Fuzzy suggestions & datatype default tool helper
@@ -188,6 +188,54 @@ try {
     assert.ok((cell?.scenes?.length ?? 0) >= 1, `${label} must emit >=1 Plot2DScene`);
   }
   console.log(`[ok] Mosaic simulation + sweepParams (${sweepParams.length}) + Wave 1/2 tools (kuramoto/complexity/geodesic/ts.inspect/Laplace/Pathfinder/compare.overlay) verified`);
+
+  // Verify Wave 3 tools (mosaic.add_stimulus, mosaic.add_monitor, surface.eigenmodes, fit.sparse_ec)
+  const cStimW3 = Module.sessionAddCell(
+    handle,
+    'mosaic.add_stimulus',
+    JSON.stringify({ kind: 'DoubleGaussian', amp: 0.6, sigma_ms: 14.0, amp2: 0.25, onset: 30.0 }),
+    cMos,
+    false
+  );
+  const cMonW3 = Module.sessionAddCell(
+    handle,
+    'mosaic.add_monitor',
+    JSON.stringify({ kind: 'EEG', period: 10.0, auto_leadfield: true, n_sensors: 12 }),
+    cStimW3,
+    false
+  );
+  const cEigW3 = Module.sessionAddCell(
+    handle,
+    'surface.eigenmodes',
+    JSON.stringify({ source: 'Connectome', n_modes: 4, active_mode: 2 }),
+    cConn,
+    false
+  );
+  const cEcW3 = Module.sessionAddCell(
+    handle,
+    'fit.sparse_ec',
+    JSON.stringify({ l1_lambda: 0.02, apply_homeostasis: true, max_iters: 30 }),
+    cConn,
+    false
+  );
+  Module.sessionRunCell(handle, cStimW3, false, false);
+  pumpUntilIdle(handle);
+  Module.sessionRunCell(handle, cMonW3, false, false);
+  Module.sessionRunCell(handle, cEigW3, false, false);
+  Module.sessionRunCell(handle, cEcW3, false, false);
+  pumpUntilIdle(handle);
+  snap = JSON.parse(Module.sessionSnapshotJson(handle));
+  for (const [cid, label] of [
+    [cStimW3, 'mosaic.add_stimulus(DoubleGaussian)'],
+    [cMonW3, 'mosaic.add_monitor(EEG)'],
+    [cEigW3, 'surface.eigenmodes'],
+    [cEcW3, 'fit.sparse_ec'],
+  ]) {
+    const cell = snap.cells.find((c) => c.id === cid);
+    assert.equal(cell?.state, 'clean', `${label} should be clean in WASM, got ${cell?.state}: ${cell?.error}`);
+    assert.ok((cell?.scenes?.length ?? 0) >= 1, `${label} must emit >=1 Plot2DScene`);
+  }
+  console.log('[ok] Wave 3 tools (mosaic.add_stimulus/add_monitor/surface.eigenmodes/fit.sparse_ec) verified');
 
   // 5. Full SBI Pipeline
   const tSbi0 = performance.now();

@@ -29,6 +29,7 @@ struct BrainMeshScene {
   const TractsData* tracts = nullptr;
   const TimeSeriesData* timeseries = nullptr;
   const MosaicConfigData* mosaic = nullptr;
+  const std::vector<float>* scalar_overlay = nullptr;
 };
 
 struct BrainMeshOptions {

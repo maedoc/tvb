@@ -178,6 +178,8 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
     nStateVars: number;
     samplePeriodMs: number;
     regionLabels: string[];
+    tsMin: number;
+    tsMax: number;
     loading: boolean;
     error: string | null;
   }>({
@@ -185,6 +187,8 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
     nStateVars: 1,
     samplePeriodMs: 1,
     regionLabels: [],
+    tsMin: 0,
+    tsMax: 0,
     loading: true,
     error: null,
   });
@@ -426,6 +430,8 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
           nStateVars: mesh.nStateVars,
           samplePeriodMs: mesh.samplePeriodMs,
           regionLabels: mesh.regionLabels,
+          tsMin: mesh.tsMin,
+          tsMax: mesh.tsMax,
           loading: false,
           error: null,
         });
@@ -617,6 +623,34 @@ export const BrainWebGL2View: React.FC<BrainWebGL2ViewProps> = ({
         {selectedRegion >= 0 && (
           <div className="brain-region-pill">
             Region {selectedRegion}: {meta.regionLabels[selectedRegion] ?? `R${selectedRegion}`}
+          </div>
+        )}
+        {meta.tsMax > meta.tsMin && (
+          <div
+            style={{
+              position: 'absolute',
+              right: 8,
+              bottom: 8,
+              background: 'rgba(10, 14, 24, 0.82)',
+              border: '1px solid rgba(148, 163, 184, 0.35)',
+              borderRadius: 6,
+              padding: '4px 8px',
+              minWidth: 118,
+              pointerEvents: 'none',
+            }}
+          >
+            <div
+              style={{
+                height: 6,
+                borderRadius: 3,
+                background: 'linear-gradient(90deg, #0f2e6b, #0f85bd, #38eb61, #f2c71f, #ff4538)',
+                marginBottom: 3,
+              }}
+            />
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, opacity: 0.9 }}>
+              <span>{meta.tsMin.toFixed(2)}</span>
+              <span>{meta.tsMax.toFixed(2)}</span>
+            </div>
           </div>
         )}
       </div>

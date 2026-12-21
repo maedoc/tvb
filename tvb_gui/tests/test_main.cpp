@@ -1979,11 +1979,11 @@ TVB_TEST(granular_from_scratch_pipeline) {
   tvb::workbench::WorkbenchSession wb;
   wb.bind_project(&dao, proj.id, &jm);
 
-  // 1. Verify exact registered tool count (41) and workflow count (9) + valid param specs
+  // 1. Verify exact registered tool count (43) and workflow count (10) + valid param specs
   const auto all_tools = wb.list_tools();
   const auto all_wfs = wb.list_workflows();
-  CHECK(all_tools.size() == 41u);
-  CHECK(all_wfs.size() == 9u);
+  CHECK(all_tools.size() == 43u);
+  CHECK(all_wfs.size() == 10u);
   for (const auto& t : all_tools) {
     for (const auto& p : t.params) {
       if (p.kind == tvb::workbench::ParamKind::Float ||
@@ -3065,7 +3065,7 @@ TVB_TEST(core_review_tools_and_datatypes_fixes) {
     // Unknown stimulus kind rejected
     auto r_bad_stim = wb.invoke_tool("mosaic.add_stimulus",
                                      {{"mosaic_gid", r_inc.payload["mosaic_gid"]},
-                                      {"kind", "DoubleGaussian"}});
+                                      {"kind", "InvalidWaveform"}});
     CHECK(!r_bad_stim.ok);
   }
 
@@ -3998,6 +3998,103 @@ TVB_TEST(ux_wave2_ts_inspect_compare_overlay_and_orbits) {
     bool has_w1 = false;
     for (const auto& b : r_cp.scenes[1].badges) if (b.label == "W1") has_w1 = true;
     CHECK(has_w1);
+  }
+}
+
+TVB_TEST(ux_wave3_brain_overlays_stim_monitors_eigenmodes_and_ec) {
+  const fs::path tmp = fresh_temp_dir("ux_wave3");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+  tvb_gui::app::JobManager jm;
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, &jm);
+
+  auto r_kit = wb.invoke_tool("data.create_synthetic_kit", {});
+  CHECK(r_kit.ok);
+
+  // 1. surface.geodesic_coupling persists SurfaceScalarMap MatrixAnalysis GID
+  auto r_gd = wb.invoke_tool("surface.geodesic_coupling", {{"max_distance_mm", 55.0}, {"kernel_kind", "MexicanHat"}});
+  CHECK(r_gd.ok);
+  const std::string gd_map_gid = r_gd.payload.value("scalar_map_gid", std::string());
+  CHECK(!gd_map_gid.empty());
+  CHECK(dao.load_matrix_analysis(gd_map_gid).has_value());
+
+  // 2. surface.eigenmodes on Surface and Connectome
+  auto r_es = wb.invoke_tool("surface.eigenmodes", {{"source", "Surface"}, {"n_modes", 5}, {"active_mode", 2}});
+  if (!r_es.ok) std::cerr << "  eigenmodes surf err: " << r_es.error << "\n";
+  CHECK(r_es.ok && r_es.scenes.size() == 2u);
+  const std::string eig_gid = r_es.payload.value("scalar_map_gid", std::string());
+  CHECK(!eig_gid.empty());
+
+  auto r_ec_m = wb.invoke_tool("surface.eigenmodes", {{"source", "Connectome"}, {"n_modes", 4}, {"active_mode", 1}});
+  if (!r_ec_m.ok) std::cerr << "  eigenmodes conn err: " << r_ec_m.error << "\n";
+  CHECK(r_ec_m.ok && r_ec_m.scenes.size() == 2u);
+
+  // 3. viz.brain binds scalar_map_gid cleanly
+  auto r_vb = wb.invoke_tool("viz.brain", {{"overlay_mode", "ScalarMap"}, {"scalar_map_gid", eig_gid}, {"scalar_row", 1}});
+  CHECK(r_vb.ok);
+  CHECK(r_vb.payload.value("scalar_map_gid", std::string()) == eig_gid);
+  CHECK(r_vb.payload.value("overlay_mode", std::string()) == "ScalarMap");
+
+  // 4. mosaic.add_stimulus across Gaussian, DoubleGaussian, Alpha, Cosine + preview scenes
+  auto r_base_m = wb.invoke_tool("mosaic.configure", {{"model", "Generic2dOscillator"}, {"length_ms", 120.0}});
+  CHECK(r_base_m.ok);
+  std::string mos_gid = r_base_m.payload.value("mosaic_gid", std::string());
+  for (const char* sk : {"Gaussian", "DoubleGaussian", "Alpha", "Cosine"}) {
+    auto r_st = wb.invoke_tool("mosaic.add_stimulus", {
+        {"mosaic_gid", mos_gid}, {"subnet_idx", 0}, {"kind", sk}, {"amp", 0.7},
+        {"onset", 40.0}, {"sigma_ms", 12.0}, {"amp2", 0.3}, {"freq_hz", 15.0},
+        {"target_nodes", "0,1"},
+    });
+    if (!r_st.ok) std::cerr << "  stim " << sk << " err: " << r_st.error << "\n";
+    CHECK(r_st.ok && r_st.scenes.size() == 2u);
+    CHECK(r_st.scenes[0].tab_label == "Waveform u(t)");
+    CHECK(r_st.scenes[1].tab_label == "Spatial Weights");
+    mos_gid = r_st.payload.value("mosaic_gid", mos_gid);
+  }
+
+  // 5. mosaic.add_monitor (EEG/MEG/iEEG auto-leadfield + Bold HRF + BalloonWindkessel)
+  for (const char* mk : {"EEG", "MEG", "iEEG"}) {
+    auto r_mn = wb.invoke_tool("mosaic.add_monitor", {
+        {"mosaic_gid", mos_gid}, {"kind", mk}, {"period", 10.0}, {"auto_leadfield", true}, {"n_sensors", 8},
+    });
+    if (!r_mn.ok) std::cerr << "  mon " << mk << " err: " << r_mn.error << "\n";
+    CHECK(r_mn.ok && !r_mn.scenes.empty() && r_mn.scenes[0].tab_label == "Leadfield Gain");
+    CHECK(!r_mn.payload.value("projection_gid", std::string()).empty());
+  }
+  auto r_bold = wb.invoke_tool("mosaic.add_monitor", {{"mosaic_gid", mos_gid}, {"kind", "Bold"}, {"period", 20.0}});
+  CHECK(r_bold.ok && !r_bold.scenes.empty() && r_bold.scenes[0].tab_label == "HRF Kernel");
+
+  // 6. fit.sparse_ec recovers target FC & stores ConnectivityData
+  auto r_sp = wb.invoke_tool("fit.sparse_ec", {{"l1_lambda", 0.01}, {"apply_homeostasis", true}, {"max_iters", 80}});
+  if (!r_sp.ok) std::cerr << "  sparse_ec err: " << r_sp.error << "\n";
+  CHECK(r_sp.ok && r_sp.scenes.size() == 2u);
+  CHECK(r_sp.payload.value("pearson_r", 0.0) > 0.75);
+  CHECK(!r_sp.created_gids.empty() && dao.load_connectivity(r_sp.created_gids[0]).has_value());
+
+  // 7. workflow.multimodal_stim_bold_eeg auto-chains end-to-end
+  {
+    tvb::workbench::SessionDAG dag;
+    dag.bind(&wb, &dao, proj.id, &jm);
+    dag.new_session("Multimodal Wave3 Test");
+    const auto ids = dag.add_workflow("workflow.multimodal_stim_bold_eeg", "", /*auto_run=*/true);
+    CHECK(ids.size() == 7u);
+    for (int iter = 0; iter < 16; ++iter) {
+      jm.wait();
+      dag.poll_async_completions();
+      if (dag.running_or_queued_count() == 0u) break;
+    }
+    jm.wait();
+    dag.poll_async_completions();
+    for (const auto& cid : ids) {
+      const auto* c = dag.find_cell(cid);
+      if (!c || c->state != tvb::workbench::CellState::Clean) {
+        std::cerr << "  wf3 cell " << cid << " (" << (c ? c->tool_id : "null")
+                  << ") err=" << (c ? c->error : "") << "\n";
+      }
+      CHECK(c != nullptr && c->state == tvb::workbench::CellState::Clean);
+    }
   }
 }
 

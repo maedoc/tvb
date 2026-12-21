@@ -8,6 +8,7 @@
 #include "../io/data_downloader.hpp"
 #include "../io/importers.hpp"
 #include <tvb/gdist/tvb_gdist.hpp>
+#include <tvb/models/tvb_equations.hpp>
 #include <tvb/sim/tvb_runner.hpp>
 
 #include <algorithm>
@@ -1754,10 +1755,39 @@ ToolResult run_surface_geodesic_coupling(const WorkbenchContext& ctx, const nloh
     hist_sc.polylines.push_back({"Vertices", bin_x, bin_y, 0x22C55EFFu, false, 2.2f});
     res.scenes.push_back(std::move(hist_sc));
 
+    std::string scalar_map_gid;
+    if (ctx.dao && ctx.project_id > 0 && n_verts > 0) {
+      tvb_gui::MatrixAnalysisData smat;
+      smat.gid = tvb_gui::Uuid::generate();
+      smat.analysis_kind = "SurfaceScalarMap";
+      smat.title = "Geodesic Map (" + kernel_kind + ", seed=" + std::to_string(seed_v) + ")";
+      smat.shape = {2, n_verts};
+      smat.array_data.assign(static_cast<size_t>(2 * n_verts), 0.0);
+      for (int vi = 0; vi < n_verts; ++vi) {
+        const double d = dists[static_cast<size_t>(vi)];
+        const double df = std::isfinite(d) ? d : plot_d_max;
+        smat.array_data[static_cast<size_t>(vi)] = df;
+        smat.array_data[static_cast<size_t>(n_verts + vi)] = std::isfinite(d) ? eval_kernel(d) : 0.0;
+      }
+      smat.labels = {"Geodesic Distance (mm)", "Coupling Kernel K(d)"};
+      if (!used_surf_gid.empty()) smat.source_gid = tvb_gui::Uuid::from_string(used_surf_gid);
+      const int64_t op = ctx.dao->register_operation(
+          ctx.project_id, "SurfaceGeodesicCoupling", "4-FINISHED",
+          used_surf_gid.empty() ? std::vector<std::string>{} : std::vector<std::string>{used_surf_gid});
+      if (ctx.dao->store_matrix_analysis(ctx.project_id, smat, op,
+                                         used_surf_gid.empty() ? std::vector<std::string>{}
+                                                               : std::vector<std::string>{used_surf_gid})) {
+        scalar_map_gid = smat.gid.str();
+        res.created_gids.push_back(scalar_map_gid);
+        res.created_types.push_back("MatrixAnalysis");
+      }
+    }
+
     res.ok = true;
     res.summary = "Geodesic coupling (" + kernel_kind + "): " + sbuf;
     res.payload = {
         {"surface_gid", used_surf_gid},
+        {"scalar_map_gid", scalar_map_gid},
         {"synthetic_fallback", used_surf_gid.empty()},
         {"n_vertices", n_verts},
         {"n_triangles", surf.number_of_triangles},
@@ -2437,18 +2467,29 @@ ToolSpec spec_mosaic_add_stimulus() {
   s.title = "Add Subnetwork Stimulus";
   s.category = "mosaic";
   s.description =
-      "Immutably clone a MosaicNetwork and configure an analytic temporal stimulus "
-      "(PulseTrain or Sinusoid) on a subnetwork.";
+      "Immutably clone a MosaicNetwork and design an analytic temporal stimulus "
+      "(PulseTrain, Sinusoid, Cosine, Gaussian, DoubleGaussian, or Alpha) with live "
+      "waveform & spatial weight previews.";
   s.exec_mode = ToolExecMode::Interactive;
   s.params = {
       {"mosaic_gid", "Mosaic Network", ParamKind::DatatypeRef, "Base MosaicNetwork GID (empty = latest)", "", 0, 0, false, {}, "MosaicNetwork"},
       {"subnet_idx", "Subnetwork Index", ParamKind::Int, "Target subnetwork index", 0, 0, 16, true, {}, ""},
-      {"kind", "Waveform Kind", ParamKind::Enum, "Temporal stimulus waveform equation", "PulseTrain", 0, 0, false, {"PulseTrain", "Sinusoid"}, ""},
-      {"amp", "Amplitude", ParamKind::Float, "Stimulus amplitude", 0.5, 0.0, 10.0, true, {}, ""},
-      {"onset", "Onset (ms)", ParamKind::Float, "Stimulus onset time", 20.0, 0.0, 5000.0, true, {}, ""},
-      {"duration", "Duration (ms)", ParamKind::Float, "Pulse duration", 20.0, 1.0, 2000.0, true, {}, ""},
-      {"period", "Period (ms)", ParamKind::Float, "Pulse repetition period", 100.0, 5.0, 5000.0, true, {}, ""},
+      {"kind", "Waveform Kind", ParamKind::Enum, "Temporal stimulus waveform equation", "PulseTrain", 0, 0, false,
+       {"PulseTrain", "Sinusoid", "Cosine", "Gaussian", "DoubleGaussian", "Alpha"}, ""},
+      {"amp", "Amplitude", ParamKind::Float, "Peak stimulus amplitude", 0.5, 0.0, 10.0, true, {}, ""},
+      {"onset", "Onset / Center (ms)", ParamKind::Float, "Pulse onset or Gaussian midpoint (ms)", 20.0, 0.0, 5000.0, true, {}, ""},
+      {"duration", "Duration (ms)", ParamKind::Float, "Pulse duration (ms)", 20.0, 1.0, 2000.0, true, {}, "",
+       false, "kind", {"PulseTrain"}, false},
+      {"period", "Period (ms)", ParamKind::Float, "Pulse repetition period (ms)", 100.0, 5.0, 5000.0, true, {}, "",
+       false, "kind", {"PulseTrain"}, false},
+      {"freq_hz", "Frequency (Hz)", ParamKind::Float, "Sinusoid/Cosine oscillation frequency (Hz)", 20.0, 0.1, 250.0, true, {}, "",
+       false, "kind", {"Sinusoid", "Cosine"}, false},
+      {"sigma_ms", "Sigma Width (ms)", ParamKind::Float, "Gaussian / DoubleGaussian width (ms)", 15.0, 0.5, 1000.0, true, {}, "",
+       false, "kind", {"Gaussian", "DoubleGaussian"}, false},
+      {"amp2", "Surround Amp / Decay", ParamKind::Float, "DoubleGaussian surround amplitude or Alpha decay rate", 0.3, 0.0, 10.0, true, {}, "",
+       false, "kind", {"DoubleGaussian", "Alpha"}, false},
       {"target_node", "Local Target Node (-1=all)", ParamKind::Int, "Subnetwork-local node index (-1 = all nodes in subnet)", -1, -1, 512, true, {}, ""},
+      {"target_nodes", "Target Nodes Filter", ParamKind::String, "Optional comma-separated local node indices (e.g. '0,2,4') or label filter ('L.')", "", 0, 0, false, {}, ""},
   };
   return s;
 }
@@ -2475,28 +2516,71 @@ ToolResult run_mosaic_add_stimulus(const WorkbenchContext& ctx, const nlohmann::
     auto& sn = mos.subnets[static_cast<size_t>(sidx)];
     const std::string kind = req.value("kind", std::string("PulseTrain"));
     sn.stim_enabled = true;
-    if (kind == "Sinusoid") {
-      sn.stim_eq_kind = tvb::ir::EquationKind::Sinusoid;
-    } else if (kind == "PulseTrain") {
-      sn.stim_eq_kind = tvb::ir::EquationKind::PulseTrain;
-    } else {
-      throw std::invalid_argument("mosaic.add_stimulus: unsupported stimulus kind '" + kind +
-                                  "' (supported: PulseTrain, Sinusoid)");
+    if (kind == "Sinusoid") sn.stim_eq_kind = tvb::ir::EquationKind::Sinusoid;
+    else if (kind == "Cosine") sn.stim_eq_kind = tvb::ir::EquationKind::Cosine;
+    else if (kind == "Gaussian") sn.stim_eq_kind = tvb::ir::EquationKind::Gaussian;
+    else if (kind == "DoubleGaussian") sn.stim_eq_kind = tvb::ir::EquationKind::DoubleGaussian;
+    else if (kind == "Alpha") sn.stim_eq_kind = tvb::ir::EquationKind::Alpha;
+    else if (kind == "PulseTrain") sn.stim_eq_kind = tvb::ir::EquationKind::PulseTrain;
+    else {
+      throw std::invalid_argument("mosaic.add_stimulus: unsupported stimulus kind '" + kind + "'");
     }
     sn.stim_amp = std::clamp(req.value("amp", 0.5), 0.0, 10.0);
     sn.stim_onset = std::clamp(req.value("onset", 20.0), 0.0, 5000.0);
     sn.stim_duration = std::clamp(req.value("duration", 20.0), 1.0, 2000.0);
     sn.stim_period = std::clamp(req.value("period", 100.0), 5.0, 5000.0);
-    const int target_node = req.value("target_node", -1);
-    if (target_node >= 0 && target_node < static_cast<int>(sn.node_indices.size())) {
-      sn.stim_local_nodes = {static_cast<int32_t>(target_node)};
-    } else {
-      sn.stim_local_nodes.clear();
-    }
+    sn.stim_freq = std::clamp(req.value("freq_hz", 20.0), 0.1, 250.0) * 0.001;
+    sn.stim_sigma = std::clamp(req.value("sigma_ms", 15.0), 0.5, 1000.0);
+    sn.stim_amp2 = std::clamp(req.value("amp2", 0.3), 0.0, 10.0);
 
     std::optional<tvb_gui::ConnectivityData> conn_opt;
     if (!mos.connectivity_gid.is_null()) {
       conn_opt = ctx.dao->load_connectivity(mos.connectivity_gid.str());
+    }
+
+    const int n_nodes = static_cast<int>(sn.node_indices.size());
+    sn.stim_local_nodes.clear();
+    const std::string target_nodes_str = req.value("target_nodes", std::string());
+    if (!target_nodes_str.empty()) {
+      auto lower_s = [](std::string str) {
+        std::transform(str.begin(), str.end(), str.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return str;
+      };
+      bool all_int = true;
+      std::vector<int32_t> parsed;
+      size_t pos = 0;
+      while (pos <= target_nodes_str.size()) {
+        const size_t sep = target_nodes_str.find_first_of(",; ", pos);
+        const std::string tok = (sep == std::string::npos)
+                                    ? target_nodes_str.substr(pos)
+                                    : target_nodes_str.substr(pos, sep - pos);
+        if (!tok.empty()) {
+          char* ep = nullptr;
+          const long v = std::strtol(tok.c_str(), &ep, 10);
+          if (ep == tok.c_str() || *ep != '\0') { all_int = false; break; }
+          if (v >= 0 && v < n_nodes) parsed.push_back(static_cast<int32_t>(v));
+        }
+        if (sep == std::string::npos) break;
+        pos = sep + 1;
+      }
+      if (all_int && !parsed.empty()) {
+        sn.stim_local_nodes = std::move(parsed);
+      } else if (conn_opt) {
+        const std::string q = lower_s(target_nodes_str);
+        for (int li = 0; li < n_nodes; ++li) {
+          const int32_t gi = sn.node_indices[static_cast<size_t>(li)];
+          if (gi >= 0 && static_cast<size_t>(gi) < conn_opt->region_labels.size() &&
+              lower_s(conn_opt->region_labels[static_cast<size_t>(gi)]).find(q) != std::string::npos) {
+            sn.stim_local_nodes.push_back(li);
+          }
+        }
+      }
+    } else {
+      const int target_node = req.value("target_node", -1);
+      if (target_node >= 0 && target_node < n_nodes) {
+        sn.stim_local_nodes = {static_cast<int32_t>(target_node)};
+      }
     }
 
     const int64_t op = ctx.dao->register_operation(ctx.project_id, "MosaicAddStimulus", "4-FINISHED", {base_gid});
@@ -2505,14 +2589,118 @@ ToolResult run_mosaic_add_stimulus(const WorkbenchContext& ctx, const nlohmann::
       throw std::runtime_error("Failed storing MosaicNetwork: " + err);
     }
 
+    // Build exact EquationSpec matching datatypes.cpp lower_to_ir() for waveform preview
+    tvb::ir::EquationSpec eq;
+    eq.kind = sn.stim_eq_kind;
+    eq.params.fill(0.0);
+    double eq_scale = 1.0;
+    if (eq.kind == tvb::ir::EquationKind::PulseTrain) {
+      eq.params = {std::max(1.0, sn.stim_period), std::max(0.1, sn.stim_duration), sn.stim_amp, sn.stim_onset, 0, 0, 0, 0};
+    } else if (eq.kind == tvb::ir::EquationKind::Gaussian) {
+      eq.params = {sn.stim_amp, std::max(0.5, sn.stim_sigma), sn.stim_onset, 0, 0, 0, 0, 0};
+    } else if (eq.kind == tvb::ir::EquationKind::DoubleGaussian) {
+      eq.params = {sn.stim_amp, std::max(0.5, sn.stim_sigma), sn.stim_onset, sn.stim_amp2, std::max(1.0, 2.2 * sn.stim_sigma), sn.stim_onset, 0, 0};
+    } else if (eq.kind == tvb::ir::EquationKind::Alpha) {
+      const double alpha_r = std::clamp(sn.stim_freq > 0.0 ? sn.stim_freq : 0.05, 1e-3, 5.0);
+      double beta_r = std::clamp(sn.stim_amp2 > 0.0 ? sn.stim_amp2 : 0.2, 1e-3, 10.0);
+      if (std::abs(beta_r - alpha_r) < 1e-3) beta_r = alpha_r + 0.05;
+      eq.params = {sn.stim_onset, alpha_r, beta_r, 0, 0, 0, 0, 0};
+      eq_scale = sn.stim_amp;
+    } else {
+      eq.params = {sn.stim_amp, sn.stim_freq, 0, 0, 0, 0, 0, 0};
+    }
+
+    const double t_max = std::max(50.0, mos.simulation_length_ms);
+    const int n_pts = 400;
+    std::vector<double> ts(n_pts), us(n_pts);
+    double u_min = 0.0, u_max = 0.0, energy_sq = 0.0;
+    const double dt_p = t_max / static_cast<double>(n_pts - 1);
+    for (int i = 0; i < n_pts; ++i) {
+      const double t = static_cast<double>(i) * dt_p;
+      const double u = eq_scale * tvb::ir::eval_equation(eq, t);
+      ts[static_cast<size_t>(i)] = t;
+      us[static_cast<size_t>(i)] = std::isfinite(u) ? u : 0.0;
+      u_min = std::min(u_min, us[static_cast<size_t>(i)]);
+      u_max = std::max(u_max, us[static_cast<size_t>(i)]);
+      energy_sq += us[static_cast<size_t>(i)] * us[static_cast<size_t>(i)] * dt_p;
+    }
+    const double peak = std::max(std::fabs(u_min), std::fabs(u_max));
+    const double l2_e = std::sqrt(energy_sq);
+    const int active_nodes = sn.stim_local_nodes.empty() ? n_nodes : static_cast<int>(sn.stim_local_nodes.size());
+    char pk_buf[24], e_buf[24];
+    std::snprintf(pk_buf, sizeof(pk_buf), "%.3g", peak);
+    std::snprintf(e_buf, sizeof(e_buf), "%.3g", l2_e);
+
+    // Scene 1: Waveform u(t)
+    {
+      Plot2DScene sc;
+      sc.id = "stim_waveform";
+      sc.tab_label = "Waveform u(t)";
+      sc.title = "Stimulus Waveform: " + kind + " (" + sn.name + ")";
+      sc.x_label = "Time (ms)";
+      sc.y_label = "u(t)";
+      sc.x_min = 0.0;
+      sc.x_max = t_max;
+      const double ypad = 0.14 * std::max(0.1, u_max - u_min);
+      sc.y_min = u_min - ypad;
+      sc.y_max = u_max + ypad;
+      sc.badges = {
+          {"Kind", kind, 0xA855F7FFu},
+          {"Peak", pk_buf, 0x38BDF8FFu},
+          {"Active", std::to_string(active_nodes) + "/" + std::to_string(n_nodes), 0x22C55EFFu},
+          {"L2", e_buf, 0xF59E0BFFu},
+      };
+      sc.polylines.push_back({kind, ts, us, 0x38BDF8FFu, false, 2.2f});
+      sc.polylines.push_back({"Zero", {0.0, t_max}, {0.0, 0.0}, 0x64748BFFu, true, 1.0f});
+      res.scenes.push_back(std::move(sc));
+    }
+
+    // Scene 2: Spatial Weights across target subnetwork nodes
+    {
+      std::vector<double> xs(static_cast<size_t>(std::max(1, n_nodes)), 0.0);
+      std::vector<double> ws(static_cast<size_t>(std::max(1, n_nodes)), 0.0);
+      std::set<int32_t> active_set(sn.stim_local_nodes.begin(), sn.stim_local_nodes.end());
+      for (int i = 0; i < n_nodes; ++i) {
+        xs[static_cast<size_t>(i)] = static_cast<double>(i);
+        ws[static_cast<size_t>(i)] = (active_set.empty() || active_set.count(i)) ? sn.stim_amp : 0.0;
+      }
+      Plot2DScene sc;
+      sc.id = "stim_spatial";
+      sc.tab_label = "Spatial Weights";
+      sc.title = "Spatial Stimulus Weights (" + sn.name + ")";
+      sc.x_label = "Local Node Index";
+      sc.y_label = "Weight";
+      sc.x_min = -0.5;
+      sc.x_max = static_cast<double>(std::max(1, n_nodes)) - 0.5;
+      sc.y_min = -0.1 * std::max(0.5, sn.stim_amp);
+      sc.y_max = std::max(0.5, sn.stim_amp * 1.2);
+      sc.badges = {
+          {"Active", std::to_string(active_nodes) + "/" + std::to_string(n_nodes), 0x22C55EFFu},
+          {"Amp", pk_buf, 0xF59E0BFFu},
+      };
+      sc.polylines.push_back({"Weight", xs, ws, 0xF59E0BFFu, false, 2.0f});
+      for (int i = 0; i < n_nodes && i < 64; ++i) {
+        if (ws[static_cast<size_t>(i)] > 0.0) {
+          sc.markers.push_back({"", "Node " + std::to_string(i), xs[static_cast<size_t>(i)],
+                                ws[static_cast<size_t>(i)], "circle", 0x38BDF8FFu, 4.0f, "stim_node"});
+        }
+      }
+      res.scenes.push_back(std::move(sc));
+    }
+
     res.ok = true;
     res.created_gids = {mos.gid.str()};
     res.created_types = {"MosaicNetwork"};
-    res.summary = "Attached " + kind + " stimulus (amp=" + std::to_string(sn.stim_amp) +
-                  ") to subnetwork '" + sn.name + "'";
+    res.summary = "Attached " + kind + " stimulus (peak=" + pk_buf + ", " +
+                  std::to_string(active_nodes) + "/" + std::to_string(n_nodes) +
+                  " nodes) to '" + sn.name + "'";
     res.payload = {
         {"mosaic_gid", mos.gid.str()},
         {"base_mosaic_gid", base_gid},
+        {"kind", kind},
+        {"active_nodes", active_nodes},
+        {"peak", peak},
+        {"l2_energy", l2_e},
         {"mosaic_summary", serialize_mosaic_summary(mos)},
         {"available_params", serialize_available_params(mos)},
     };
@@ -2530,14 +2718,21 @@ ToolSpec spec_mosaic_add_monitor() {
   s.title = "Add Mosaic Monitor";
   s.category = "mosaic";
   s.description =
-      "Immutably clone a MosaicNetwork and append (or replace with) a TemporalAverage, "
-      "Raw, BalloonWindkessel BOLD, or EEG MonitorConfig.";
+      "Immutably clone a MosaicNetwork and attach TemporalAverage, Raw, GlobalAverage, "
+      "BalloonWindkessel BOLD, Bold HRF, EEG, MEG, or iEEG monitors with guided auto-leadfield "
+      "sensor/projection pairing and preview plots.";
   s.exec_mode = ToolExecMode::Interactive;
   s.params = {
       {"mosaic_gid", "Mosaic Network", ParamKind::DatatypeRef, "Base MosaicNetwork GID (empty = latest)", "", 0, 0, false, {}, "MosaicNetwork"},
-      {"kind", "Monitor Kind", ParamKind::Enum, "Recording monitor type", "TemporalAverage", 0, 0, false, {"TemporalAverage", "Raw", "BalloonWindkessel", "EEG"}, ""},
+      {"kind", "Monitor Kind", ParamKind::Enum, "Recording monitor type", "TemporalAverage", 0, 0, false,
+       {"TemporalAverage", "Raw", "GlobalAverage", "BalloonWindkessel", "Bold", "EEG", "MEG", "iEEG"}, ""},
       {"period", "Sampling Period (ms)", ParamKind::Float, "Monitor sampling period in ms", 10.0, 0.5, 2000.0, true, {}, ""},
-      {"bw_drive_scale", "BOLD Drive Scale", ParamKind::Float, "Balloon-Windkessel neural drive scale", 0.5, 0.05, 50.0, true, {}, ""},
+      {"bw_drive_scale", "BOLD Drive Scale", ParamKind::Float, "Balloon-Windkessel neural drive scale", 0.5, 0.05, 50.0, true, {}, "",
+       false, "kind", {"BalloonWindkessel"}, false},
+      {"auto_leadfield", "Auto Leadfield Pairing", ParamKind::Bool, "Reuse compatible Sensors+ProjectionMatrix or synthesize 1/r^2 leadfield", true, 0, 1, false, {}, "",
+       false, "kind", {"EEG", "MEG", "iEEG"}, false},
+      {"n_sensors", "Synthesized Sensors", ParamKind::Int, "Number of synthetic sensors if no compatible projection exists", 16, 4, 128, true, {}, "",
+       false, "kind", {"EEG", "MEG", "iEEG"}, false},
       {"replace_existing", "Replace Existing", ParamKind::Bool, "Replace existing monitors instead of appending", false, 0, 1, false, {}, ""},
       {"subnet_idx", "Local Subnetwork (-1=global)", ParamKind::Int, "Local subnetwork index (-1 = global monitor)", -1, -1, 16, true, {}, ""},
   };
@@ -2560,8 +2755,12 @@ ToolResult run_mosaic_add_monitor(const WorkbenchContext& ctx, const nlohmann::j
     const std::string kind = req.value("kind", std::string("TemporalAverage"));
     tvb_gui::MonitorConfig mc;
     if (kind == "Raw") mc.kind = tvb::ir::MonitorKind::Raw;
+    else if (kind == "GlobalAverage") mc.kind = tvb::ir::MonitorKind::GlobalAverage;
     else if (kind == "BalloonWindkessel") mc.kind = tvb::ir::MonitorKind::BalloonWindkessel;
+    else if (kind == "Bold") mc.kind = tvb::ir::MonitorKind::Bold;
     else if (kind == "EEG") mc.kind = tvb::ir::MonitorKind::EEG;
+    else if (kind == "MEG") mc.kind = tvb::ir::MonitorKind::MEG;
+    else if (kind == "iEEG") mc.kind = tvb::ir::MonitorKind::iEEG;
     else mc.kind = tvb::ir::MonitorKind::TemporalAverage;
 
     double raw_period = req.value("period", 10.0);
@@ -2587,13 +2786,116 @@ ToolResult run_mosaic_add_monitor(const WorkbenchContext& ctx, const nlohmann::j
       mc.subnet_idx = 0;
     }
 
-    if (req.value("replace_existing", false)) mos.monitors.clear();
-    mos.monitors.push_back(std::move(mc));
-
     std::optional<tvb_gui::ConnectivityData> conn_opt;
     if (!mos.connectivity_gid.is_null()) {
       conn_opt = ctx.dao->load_connectivity(mos.connectivity_gid.str());
     }
+
+    const bool is_proj = (mc.kind == tvb::ir::MonitorKind::EEG ||
+                          mc.kind == tvb::ir::MonitorKind::MEG ||
+                          mc.kind == tvb::ir::MonitorKind::iEEG);
+    const bool auto_lf = req.value("auto_leadfield", true);
+    int n_sens_used = 0;
+    std::optional<tvb_gui::ProjectionMatrixData> paired_proj;
+    std::string sensors_gid_out, proj_gid_out;
+    if (is_proj && auto_lf && conn_opt && conn_opt->number_of_regions > 0) {
+      const int64_t n_reg = conn_opt->number_of_regions;
+      const std::string want_ptype = (kind == "MEG") ? "projMEG" : ((kind == "iEEG") ? "projSEEG" : "projEEG");
+      const auto recs = ctx.dao->list_datatypes(ctx.project_id);
+      for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
+        if (it->type.find("Projection") != std::string::npos) {
+          if (auto pr = ctx.dao->load_projection(it->gid); pr && pr->n_sources == n_reg &&
+              pr->projection_type == want_ptype) {
+            paired_proj = *pr;
+            mc.projection_gid = pr->gid;
+            mc.sensors_gid = pr->sensors_gid;
+            proj_gid_out = pr->gid.str();
+            sensors_gid_out = pr->sensors_gid.str();
+            n_sens_used = static_cast<int>(pr->n_sensors);
+            break;
+          }
+        }
+      }
+      if (!paired_proj) {
+        const int n_sens = std::clamp(req.value("n_sensors", 16), 4, 128);
+        tvb_gui::SensorsData sd;
+        sd.gid = tvb_gui::Uuid::generate();
+        sd.sensors_type = (kind == "MEG") ? "MEG" : ((kind == "iEEG") ? "INTERNAL" : "EEG");
+        sd.title = kind + " Synthetic Sensors (" + std::to_string(n_sens) + ")";
+        sd.number_of_sensors = n_sens;
+        sd.usable.assign(static_cast<size_t>(n_sens), 1u);
+        sd.locations.resize(static_cast<size_t>(n_sens * 3), 0.0);
+        sd.labels.resize(static_cast<size_t>(n_sens));
+        const double kGolden = 2.399963229728653;
+        const double rad = (kind == "MEG") ? 108.0 : 92.0;
+        for (int s = 0; s < n_sens; ++s) {
+          if (kind == "iEEG") {
+            const double t = static_cast<double>(s) / static_cast<double>(std::max(1, n_sens - 1));
+            const double side = (s % 2 == 0) ? -1.0 : 1.0;
+            sd.locations[static_cast<size_t>(s * 3 + 0)] = side * (16.0 + 36.0 * t);
+            sd.locations[static_cast<size_t>(s * 3 + 1)] = -10.0 + 20.0 * std::sin(t * 3.14159265);
+            sd.locations[static_cast<size_t>(s * 3 + 2)] = -12.0 + 34.0 * t;
+            sd.labels[static_cast<size_t>(s)] = "sEEG" + std::to_string(s);
+          } else {
+            const double z01 = 0.08 + 0.90 * (static_cast<double>(s) + 0.5) / static_cast<double>(n_sens);
+            const double r_xy = std::sqrt(std::max(0.0, 1.0 - z01 * z01));
+            const double ang = kGolden * static_cast<double>(s);
+            sd.locations[static_cast<size_t>(s * 3 + 0)] = rad * r_xy * std::cos(ang);
+            sd.locations[static_cast<size_t>(s * 3 + 1)] = rad * r_xy * std::sin(ang);
+            sd.locations[static_cast<size_t>(s * 3 + 2)] = rad * z01;
+            sd.labels[static_cast<size_t>(s)] = kind + std::to_string(s);
+          }
+        }
+        tvb_gui::ProjectionMatrixData pm;
+        pm.gid = tvb_gui::Uuid::generate();
+        pm.projection_type = want_ptype;
+        pm.title = kind + " Leadfield (" + std::to_string(n_sens) + "x" + std::to_string(n_reg) + ")";
+        pm.n_sensors = n_sens;
+        pm.n_sources = n_reg;
+        pm.sources_gid = conn_opt->gid;
+        pm.sensors_gid = sd.gid;
+        pm.projection_data.assign(static_cast<size_t>(n_sens * n_reg), 0.0);
+        for (int s = 0; s < n_sens; ++s) {
+          const double sx = sd.locations[static_cast<size_t>(s * 3 + 0)];
+          const double sy = sd.locations[static_cast<size_t>(s * 3 + 1)];
+          const double sz = sd.locations[static_cast<size_t>(s * 3 + 2)];
+          double row_sum = 0.0;
+          for (int64_t r = 0; r < n_reg; ++r) {
+            const double rx = (static_cast<size_t>(r * 3 + 2) < conn_opt->centres.size())
+                                  ? conn_opt->centres[static_cast<size_t>(r * 3 + 0)]
+                                  : 0.0;
+            const double ry = (static_cast<size_t>(r * 3 + 2) < conn_opt->centres.size())
+                                  ? conn_opt->centres[static_cast<size_t>(r * 3 + 1)]
+                                  : 0.0;
+            const double rz = (static_cast<size_t>(r * 3 + 2) < conn_opt->centres.size())
+                                  ? conn_opt->centres[static_cast<size_t>(r * 3 + 2)]
+                                  : 0.0;
+            const double d2 = (sx - rx) * (sx - rx) + (sy - ry) * (sy - ry) + (sz - rz) * (sz - rz);
+            const double g = 1.0 / (d2 + 225.0);
+            pm.projection_data[static_cast<size_t>(s * n_reg + r)] = g;
+            row_sum += g;
+          }
+          if (row_sum > 1e-12) {
+            for (int64_t r = 0; r < n_reg; ++r) {
+              pm.projection_data[static_cast<size_t>(s * n_reg + r)] /= row_sum;
+            }
+          }
+        }
+        const int64_t op_s = ctx.dao->register_operation(ctx.project_id, "SynthesizeSensors", "4-FINISHED", {conn_opt->gid.str()});
+        ctx.dao->store_sensors(ctx.project_id, sd, op_s, {conn_opt->gid.str()});
+        const int64_t op_p = ctx.dao->register_operation(ctx.project_id, "SynthesizeLeadfield", "4-FINISHED", {conn_opt->gid.str(), sd.gid.str()});
+        ctx.dao->store_projection(ctx.project_id, pm, op_p, {conn_opt->gid.str(), sd.gid.str()});
+        mc.sensors_gid = sd.gid;
+        mc.projection_gid = pm.gid;
+        sensors_gid_out = sd.gid.str();
+        proj_gid_out = pm.gid.str();
+        n_sens_used = n_sens;
+        paired_proj = std::move(pm);
+      }
+    }
+
+    if (req.value("replace_existing", false)) mos.monitors.clear();
+    mos.monitors.push_back(std::move(mc));
 
     const int64_t op = ctx.dao->register_operation(ctx.project_id, "MosaicAddMonitor", "4-FINISHED", {base_gid});
     std::string err;
@@ -2602,16 +2904,99 @@ ToolResult run_mosaic_add_monitor(const WorkbenchContext& ctx, const nlohmann::j
     }
 
     const double eff_period = mos.monitors.back().period;
+    const double fs_hz = 1000.0 / std::max(0.5, eff_period);
+    char fs_buf[24], per_buf[24];
+    std::snprintf(fs_buf, sizeof(fs_buf), "%.1f Hz", fs_hz);
+    std::snprintf(per_buf, sizeof(per_buf), "%.1f ms", eff_period);
+
+    if (paired_proj) {
+      Plot2DScene sc = make_heatmap_scene(
+          "mon_leadfield",
+          kind + " Leadfield Gain (" + std::to_string(paired_proj->n_sensors) + "x" + std::to_string(paired_proj->n_sources) + ")",
+          "Source Region", "Sensor Channel",
+          static_cast<int>(paired_proj->n_sensors), static_cast<int>(paired_proj->n_sources),
+          paired_proj->projection_data, false);
+      sc.tab_label = "Leadfield Gain";
+      sc.badges = {
+          {"Kind", kind, 0x38BDF8FFu},
+          {"Sensors", std::to_string(n_sens_used), 0xA855F7FFu},
+          {"Fs", fs_buf, 0x22C55EFFu},
+          {"Total Mons", std::to_string(mos.monitors.size()), 0xF59E0BFFu},
+      };
+      res.scenes.push_back(std::move(sc));
+    } else if (mc.kind == tvb::ir::MonitorKind::BalloonWindkessel || mc.kind == tvb::ir::MonitorKind::Bold) {
+      const int nh = 100;
+      std::vector<double> tx(nh), hy(nh);
+      tvb::ir::EquationSpec hrf;
+      hrf.kind = tvb::ir::EquationKind::MixtureOfGammas;
+      hrf.params = {6.0, 13.0, 1.0, 0.4, 0, 0, 0, 0};
+      double mn = 0.0, mx = 0.01;
+      for (int i = 0; i < nh; ++i) {
+        const double t_s = 20.0 * static_cast<double>(i) / static_cast<double>(nh - 1);
+        tx[static_cast<size_t>(i)] = t_s;
+        hy[static_cast<size_t>(i)] = tvb::ir::eval_equation(hrf, t_s);
+        mn = std::min(mn, hy[static_cast<size_t>(i)]);
+        mx = std::max(mx, hy[static_cast<size_t>(i)]);
+      }
+      Plot2DScene sc;
+      sc.id = "mon_hrf";
+      sc.tab_label = "HRF Kernel";
+      sc.title = kind + " Hemodynamic Impulse Response (HRF)";
+      sc.x_label = "Time (s)";
+      sc.y_label = "HRF Weight";
+      sc.x_min = 0.0;
+      sc.x_max = 20.0;
+      sc.y_min = mn - 0.1 * std::max(0.01, mx - mn);
+      sc.y_max = mx * 1.15;
+      sc.badges = {
+          {"Kind", kind, 0xF43F5EFFu},
+          {"TR", per_buf, 0x38BDF8FFu},
+          {"Total Mons", std::to_string(mos.monitors.size()), 0x22C55EFFu},
+      };
+      sc.polylines.push_back({"MixtureOfGammas", tx, hy, 0xF43F5EFFu, false, 2.2f});
+      sc.polylines.push_back({"Zero", {0.0, 20.0}, {0.0, 0.0}, 0x64748BFFu, true, 1.0f});
+      res.scenes.push_back(std::move(sc));
+    } else {
+      const int n_ticks = std::min(40, std::max(4, static_cast<int>(mos.simulation_length_ms / eff_period)));
+      std::vector<double> tx(static_cast<size_t>(n_ticks)), sy(static_cast<size_t>(n_ticks), 1.0);
+      for (int i = 0; i < n_ticks; ++i) tx[static_cast<size_t>(i)] = static_cast<double>(i) * eff_period;
+      Plot2DScene sc;
+      sc.id = "mon_sampling";
+      sc.tab_label = "Sampling Grid";
+      sc.title = kind + " Monitor Sampling Cadence";
+      sc.x_label = "Time (ms)";
+      sc.y_label = "Sample Tick";
+      sc.x_min = 0.0;
+      sc.x_max = std::max(eff_period, tx.back());
+      sc.y_min = 0.0;
+      sc.y_max = 1.5;
+      sc.badges = {
+          {"Kind", kind, 0x38BDF8FFu},
+          {"Fs", fs_buf, 0x22C55EFFu},
+          {"Period", per_buf, 0xF59E0BFFu},
+          {"Total Mons", std::to_string(mos.monitors.size()), 0xA855F7FFu},
+      };
+      for (int i = 0; i < n_ticks; ++i) {
+        sc.markers.push_back({"", "", tx[static_cast<size_t>(i)], 1.0, "circle", 0x38BDF8FFu, 4.0f, "tick"});
+      }
+      sc.polylines.push_back({"Baseline", {sc.x_min, sc.x_max}, {1.0, 1.0}, 0x64748BFFu, true, 1.0f});
+      res.scenes.push_back(std::move(sc));
+    }
+
     res.ok = true;
     res.created_gids = {mos.gid.str()};
     res.created_types = {"MosaicNetwork"};
     res.summary = "Configured " + kind + " monitor (period=" + std::to_string(eff_period) +
                   "ms" +
+                  (n_sens_used > 0 ? (", " + std::to_string(n_sens_used) + " sensors") : "") +
                   (period_snapped ? (", snapped from " + std::to_string(req_period) + "ms") : "") +
                   ") -> " + std::to_string(mos.monitors.size()) + " monitor(s)";
     res.payload = {
         {"mosaic_gid", mos.gid.str()},
         {"base_mosaic_gid", base_gid},
+        {"sensors_gid", sensors_gid_out},
+        {"projection_gid", proj_gid_out},
+        {"n_sensors", n_sens_used},
         {"effective_period", eff_period},
         {"period_snapped", period_snapped},
         {"mosaic_summary", serialize_mosaic_summary(mos)},
@@ -2809,6 +3194,28 @@ ToolResult run_mosaic_apply_heterogeneity(const WorkbenchContext& ctx, const nlo
       throw std::runtime_error("Failed storing MosaicNetwork: " + err);
     }
 
+    std::string scalar_map_gid;
+    if (conn_opt && conn_opt->number_of_regions > 0) {
+      const int64_t n_reg = conn_opt->number_of_regions;
+      tvb_gui::MatrixAnalysisData smat;
+      smat.gid = tvb_gui::Uuid::generate();
+      smat.analysis_kind = "RegionalScalarMap";
+      smat.title = "Heterogeneity (" + param_name + ")";
+      smat.shape = {1, n_reg};
+      smat.array_data.assign(static_cast<size_t>(n_reg), base_val);
+      for (size_t i = 0; i < n_nodes; ++i) {
+        if (nodes[i] >= 0 && nodes[i] < n_reg) {
+          smat.array_data[static_cast<size_t>(nodes[i])] = final_vals[i];
+        }
+      }
+      smat.labels = {param_name};
+      smat.connectivity_gid = conn_opt->gid;
+      const int64_t op_hm = ctx.dao->register_operation(ctx.project_id, "HeterogeneityScalarMap", "4-FINISHED", {mos.gid.str()});
+      if (ctx.dao->store_matrix_analysis(ctx.project_id, smat, op_hm, {mos.gid.str()})) {
+        scalar_map_gid = smat.gid.str();
+      }
+    }
+
     // Plot regional parameter profile
     std::vector<double> xs(n_nodes);
     double vmin = final_vals[0], vmax = final_vals[0];
@@ -2850,6 +3257,7 @@ ToolResult run_mosaic_apply_heterogeneity(const WorkbenchContext& ctx, const nlo
     res.payload = {
         {"mosaic_gid", mos.gid.str()},
         {"base_mosaic_gid", base_gid},
+        {"scalar_map_gid", scalar_map_gid},
         {"subnet_idx", sn_idx},
         {"param_name", param_name},
         {"gradient_source", source},
@@ -4769,6 +5177,11 @@ ToolSpec spec_viz_brain() {
       {"connectivity_gid", "Connectivity", ParamKind::DatatypeRef, "Connectivity GID (empty = latest)", "", 0, 0, false, {}, "Connectivity"},
       {"surface_gid", "Surface", ParamKind::DatatypeRef, "Surface GID (empty = latest)", "", 0, 0, false, {}, "Surface"},
       {"timeseries_gid", "TimeSeries", ParamKind::DatatypeRef, "TimeSeries GID for animated activity overlay", "", 0, 0, false, {}, "TimeSeries"},
+      {"scalar_map_gid", "Scalar Map (optional)", ParamKind::DatatypeRef, "MatrixAnalysis scalar overlay (eigenmode, geodesic distance, heterogeneity)", "", 0, 0, false, {}, "MatrixAnalysis"},
+      {"overlay_mode", "Overlay Mode", ParamKind::Enum, "3D surface coloring source", "Auto", 0, 0, false,
+       {"Auto", "Activity", "ScalarMap", "Parcellation"}, ""},
+      {"scalar_row", "Scalar Row / Mode", ParamKind::Int, "Row index inside Scalar Map matrix", 0, 0, 32, true, {}, "",
+       false, "overlay_mode", {"Auto", "ScalarMap"}, false},
       {"mode", "Render Mode", ParamKind::Enum, "3D brain rendering mode", "surface", 0, 0, false,
        {"surface", "connectome", "sensors", "tracts"}, ""},
       {"yaw_deg", "Camera Yaw (deg)", ParamKind::Float, "Horizontal orbit angle in degrees", -40.0, -180.0, 180.0, true, {}, ""},
@@ -4795,6 +5208,9 @@ ToolResult run_viz_brain(const WorkbenchContext& ctx, const nlohmann::json& req)
     if (surf_req.empty()) surf_req = req.value("surf_gid", std::string());
     std::string ts_req = req.value("timeseries_gid", std::string());
     if (ts_req.empty()) ts_req = req.value("ts_gid", std::string());
+    const std::string overlay_mode = req.value("overlay_mode", std::string("Auto"));
+    const int scalar_row = std::clamp(req.value("scalar_row", 0), 0, 32);
+    const std::string smap_req = req.value("scalar_map_gid", std::string());
 
     const std::string conn_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, conn_req, "Connectivity");
     const std::string surf_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, surf_req, "Surface");
@@ -4802,6 +5218,22 @@ ToolResult run_viz_brain(const WorkbenchContext& ctx, const nlohmann::json& req)
     const std::string sensors_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, "", "Sensors");
     const std::string tracts_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, "", "Tracts");
     const std::string ts_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, ts_req, "TimeSeries");
+    std::string scalar_map_gid;
+    if (!smap_req.empty()) {
+      scalar_map_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, smap_req, "MatrixAnalysis");
+    } else if (overlay_mode == "ScalarMap") {
+      const auto recs = ctx.dao->list_datatypes(ctx.project_id);
+      for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
+        if (it->type.find("ScalarMap") != std::string::npos ||
+            it->type.find("Eigenmodes") != std::string::npos) {
+          scalar_map_gid = it->gid;
+          break;
+        }
+      }
+      if (scalar_map_gid.empty()) {
+        scalar_map_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, "", "MatrixAnalysis");
+      }
+    }
 
     int bound_count = 0;
     if (!conn_gid.empty()) ++bound_count;
@@ -4810,9 +5242,11 @@ ToolResult run_viz_brain(const WorkbenchContext& ctx, const nlohmann::json& req)
     if (!sensors_gid.empty()) ++bound_count;
     if (!tracts_gid.empty()) ++bound_count;
     if (!ts_gid.empty()) ++bound_count;
+    if (!scalar_map_gid.empty()) ++bound_count;
 
     res.ok = true;
-    res.summary = "3D Brain (" + mode + ", yaw=" + std::to_string(static_cast<int>(std::lround(yaw_deg))) +
+    res.summary = "3D Brain (" + mode + ", " + overlay_mode +
+                  ", yaw=" + std::to_string(static_cast<int>(std::lround(yaw_deg))) +
                   ", pitch=" + std::to_string(static_cast<int>(std::lround(pitch_deg))) +
                   "): " + std::to_string(bound_count) + " asset(s) bound";
     res.payload = {
@@ -4822,6 +5256,9 @@ ToolResult run_viz_brain(const WorkbenchContext& ctx, const nlohmann::json& req)
         {"sensors_gid", sensors_gid},
         {"tracts_gid", tracts_gid},
         {"ts_gid", ts_gid},
+        {"scalar_map_gid", scalar_map_gid},
+        {"overlay_mode", overlay_mode},
+        {"scalar_row", scalar_row},
         {"mode", mode},
         {"yaw_deg", yaw_deg},
         {"pitch_deg", pitch_deg},
@@ -5948,6 +6385,679 @@ ToolResult run_compare_overlay(const WorkbenchContext& ctx, const nlohmann::json
           {"rmse", rmse},
       };
     }
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3 (P3): surface.eigenmodes — Geometric Surface & Connectome Eigenmodes
+// ---------------------------------------------------------------------------
+
+ToolSpec spec_surface_eigenmodes() {
+  ToolSpec s;
+  s.id = "surface.eigenmodes";
+  s.title = "Geometric Surface & Connectome Eigenmodes";
+  s.category = "anatomy";
+  s.description =
+      "Compute the smallest non-trivial eigenmodes of the symmetric normalized graph/mesh "
+      "Laplacian L = I - D^{-1/2} A D^{-1/2} on a cortical Surface or Connectivity matrix "
+      "and store them as a MatrixAnalysis overlay ready for viz.brain.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"source", "Geometry Source", ParamKind::Enum, "Mesh surface or structural connectome", "Surface", 0, 0, false,
+       {"Surface", "Connectome"}, ""},
+      {"surface_gid", "Surface", ParamKind::DatatypeRef, "Cortical Surface GID (empty = latest or synthetic sphere)", "", 0, 0, false, {}, "Surface",
+       false, "source", {"Surface"}, false},
+      {"conn_gid", "Connectivity", ParamKind::DatatypeRef, "Connectivity GID (empty = latest)", "", 0, 0, false, {}, "Connectivity",
+       false, "source", {"Connectome"}, false},
+      {"n_modes", "Number of Modes", ParamKind::Int, "Number of non-trivial eigenmodes to compute", 6, 2, 24, true, {}, ""},
+      {"active_mode", "Active Mode (Plot)", ParamKind::Int, "1-based mode index to profile", 1, 1, 24, true, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_surface_eigenmodes(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "surface.eigenmodes";
+  try {
+    const std::string source = req.value("source", std::string("Surface"));
+    const int n_modes = std::clamp(req.value("n_modes", 6), 2, 24);
+    const int active_mode = std::clamp(req.value("active_mode", 1), 1, n_modes);
+
+    int N = 0;
+    std::string src_gid;
+    std::string src_label;
+    // Sparse symmetric adjacency list of normalized Laplacian off-diagonals -w/(sqrt(d_i*d_j))
+    std::vector<std::vector<std::pair<int, double>>> adj;
+
+    if (source == "Connectome") {
+      require_dao(ctx, "surface.eigenmodes");
+      src_gid = resolve_gid_or_latest(*ctx.dao, ctx.project_id, req.value("conn_gid", std::string()), "Connectivity");
+      auto conn_opt = ctx.dao->load_connectivity(src_gid);
+      if (!conn_opt || conn_opt->number_of_regions < 3) {
+        throw std::runtime_error("Connectivity requires at least 3 regions for eigenmodes.");
+      }
+      N = static_cast<int>(conn_opt->number_of_regions);
+      src_label = conn_opt->title.empty() ? "Connectivity" : conn_opt->title;
+      adj.assign(static_cast<size_t>(N), {});
+      for (int i = 0; i < N; ++i) {
+        for (int j = i + 1; j < N; ++j) {
+          const double w = 0.5 * (std::fabs(conn_opt->weights[static_cast<size_t>(i * N + j)]) +
+                                  std::fabs(conn_opt->weights[static_cast<size_t>(j * N + i)]));
+          if (w > 1e-12) {
+            adj[static_cast<size_t>(i)].push_back({j, w});
+            adj[static_cast<size_t>(j)].push_back({i, w});
+          }
+        }
+      }
+    } else {
+      tvb_gui::SurfaceData surf;
+      if (ctx.dao && ctx.project_id > 0) {
+        src_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, req.value("surface_gid", std::string()), "Surface");
+        if (!src_gid.empty()) {
+          if (auto loaded = ctx.dao->load_surface(src_gid)) surf = std::move(*loaded);
+          else src_gid.clear();
+        }
+      }
+      if (surf.number_of_vertices < 6 || surf.triangles.size() < 9) {
+        surf = tvb_gui::SurfaceData::make_synthetic_sphere(12, 18, 65.0);
+        src_gid.clear();
+      }
+      N = static_cast<int>(surf.number_of_vertices);
+      src_label = surf.title.empty() ? "CorticalSurface" : surf.title;
+      adj.assign(static_cast<size_t>(N), {});
+      std::vector<std::set<int>> nbrs(static_cast<size_t>(N));
+      const int offset = surf.zero_based_triangles ? 0 : 1;
+      for (size_t t = 0; t + 2 < surf.triangles.size(); t += 3) {
+        const int a = static_cast<int>(surf.triangles[t]) - offset;
+        const int b = static_cast<int>(surf.triangles[t + 1]) - offset;
+        const int c = static_cast<int>(surf.triangles[t + 2]) - offset;
+        if (a >= 0 && a < N && b >= 0 && b < N && c >= 0 && c < N) {
+          nbrs[static_cast<size_t>(a)].insert(b); nbrs[static_cast<size_t>(b)].insert(a);
+          nbrs[static_cast<size_t>(b)].insert(c); nbrs[static_cast<size_t>(c)].insert(b);
+          nbrs[static_cast<size_t>(c)].insert(a); nbrs[static_cast<size_t>(a)].insert(c);
+        }
+      }
+      for (int i = 0; i < N; ++i) {
+        const double xi = surf.vertices[static_cast<size_t>(i * 3 + 0)];
+        const double yi = surf.vertices[static_cast<size_t>(i * 3 + 1)];
+        const double zi = surf.vertices[static_cast<size_t>(i * 3 + 2)];
+        for (int j : nbrs[static_cast<size_t>(i)]) {
+          const double dx = xi - surf.vertices[static_cast<size_t>(j * 3 + 0)];
+          const double dy = yi - surf.vertices[static_cast<size_t>(j * 3 + 1)];
+          const double dz = zi - surf.vertices[static_cast<size_t>(j * 3 + 2)];
+          const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+          const double w = 1.0 / std::max(0.5, dist);
+          adj[static_cast<size_t>(i)].push_back({j, w});
+        }
+      }
+    }
+
+    const int K = std::min(n_modes, std::max(1, N - 2));
+    std::vector<double> deg(static_cast<size_t>(N), 0.0);
+    for (int i = 0; i < N; ++i) {
+      double s = 0.0;
+      for (const auto& [j, w] : adj[static_cast<size_t>(i)]) { (void)j; s += w; }
+      deg[static_cast<size_t>(i)] = s;
+    }
+    std::vector<double> inv_sqrt_d(static_cast<size_t>(N), 0.0);
+    for (int i = 0; i < N; ++i) {
+      inv_sqrt_d[static_cast<size_t>(i)] = (deg[static_cast<size_t>(i)] > 1e-12)
+                                               ? (1.0 / std::sqrt(deg[static_cast<size_t>(i)]))
+                                               : 0.0;
+    }
+
+    // Apply shifted normalized adjacency S = I + D^{-1/2} A D^{-1/2} = 2I - L (positive semidefinite,
+    // largest eigenvalues of S correspond directly to smallest eigenvalues of L!)
+    auto apply_S = [&](const std::vector<double>& x, std::vector<double>& y) {
+      y.assign(static_cast<size_t>(N), 0.0);
+      for (int i = 0; i < N; ++i) {
+        const double isdi = inv_sqrt_d[static_cast<size_t>(i)];
+        double acc = 0.0;
+        if (isdi > 0.0) {
+          for (const auto& [j, w] : adj[static_cast<size_t>(i)]) {
+            acc += w * isdi * inv_sqrt_d[static_cast<size_t>(j)] * x[static_cast<size_t>(j)];
+          }
+        }
+        y[static_cast<size_t>(i)] = x[static_cast<size_t>(i)] + acc;
+      }
+    };
+    auto dot = [](const std::vector<double>& a, const std::vector<double>& b) {
+      double s = 0.0;
+      for (size_t i = 0; i < a.size(); ++i) s += a[i] * b[i];
+      return s;
+    };
+    auto normalize_v = [&](std::vector<double>& v) {
+      const double n = std::sqrt(std::max(0.0, dot(v, v)));
+      if (n > 1e-15) {
+        for (double& x : v) x /= n;
+      }
+      return n;
+    };
+
+    // Constant nullspace vector v0 ~ D^{1/2} 1 (for L v0 = 0, S v0 = 2 v0)
+    std::vector<std::vector<double>> basis;
+    std::vector<double> v0(static_cast<size_t>(N), 0.0);
+    for (int i = 0; i < N; ++i) v0[static_cast<size_t>(i)] = std::sqrt(std::max(1e-12, deg[static_cast<size_t>(i)]));
+    normalize_v(v0);
+    basis.push_back(std::move(v0));
+
+    // Orthogonal subspace iteration on S = 2I - L (converges cleanly to smallest K modes of L)
+    std::vector<std::vector<double>> Q(static_cast<size_t>(K), std::vector<double>(static_cast<size_t>(N), 0.0));
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    auto rand_u = [&]() -> double {
+      rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+      return (static_cast<double>(rng * 2685821657736338717ULL >> 11) * (1.0 / 9007199254740992.0)) * 2.0 - 1.0;
+    };
+    for (int k = 0; k < K; ++k) {
+      for (int i = 0; i < N; ++i) Q[static_cast<size_t>(k)][static_cast<size_t>(i)] = rand_u();
+    }
+    std::vector<double> tmp;
+    const int n_iter = (N > 256) ? 35 : 45;
+    for (int it = 0; it < n_iter; ++it) {
+      for (int k = 0; k < K; ++k) {
+        apply_S(Q[static_cast<size_t>(k)], tmp);
+        Q[static_cast<size_t>(k)].swap(tmp);
+        // Deflate constant mode v0
+        const double p0 = dot(Q[static_cast<size_t>(k)], basis[0]);
+        for (int i = 0; i < N; ++i) Q[static_cast<size_t>(k)][static_cast<size_t>(i)] -= p0 * basis[0][static_cast<size_t>(i)];
+        // Modified Gram-Schmidt against previous modes
+        for (int j = 0; j < k; ++j) {
+          const double pj = dot(Q[static_cast<size_t>(k)], Q[static_cast<size_t>(j)]);
+          for (int i = 0; i < N; ++i) Q[static_cast<size_t>(k)][static_cast<size_t>(i)] -= pj * Q[static_cast<size_t>(j)][static_cast<size_t>(i)];
+        }
+        normalize_v(Q[static_cast<size_t>(k)]);
+      }
+    }
+
+    // Compute Rayleigh quotients lambda_k = 2 - <q_k, S q_k> and sort ascending
+    std::vector<std::pair<double, int>> eigs;
+    eigs.reserve(static_cast<size_t>(K));
+    for (int k = 0; k < K; ++k) {
+      apply_S(Q[static_cast<size_t>(k)], tmp);
+      const double lam = std::max(0.0, 2.0 - dot(Q[static_cast<size_t>(k)], tmp));
+      eigs.push_back({lam, k});
+    }
+    std::sort(eigs.begin(), eigs.end());
+
+    std::vector<double> evals(static_cast<size_t>(K), 0.0);
+    std::vector<double> packed(static_cast<size_t>(K * N), 0.0);
+    std::vector<std::string> mode_labels;
+    for (int m = 0; m < K; ++m) {
+      evals[static_cast<size_t>(m)] = eigs[static_cast<size_t>(m)].first;
+      const auto& q = Q[static_cast<size_t>(eigs[static_cast<size_t>(m)].second)];
+      std::copy(q.begin(), q.end(), packed.begin() + static_cast<size_t>(m * N));
+      mode_labels.push_back("Mode " + std::to_string(m + 1));
+    }
+
+    std::string mat_gid;
+    if (ctx.dao && ctx.project_id > 0) {
+      tvb_gui::MatrixAnalysisData mat;
+      mat.gid = tvb_gui::Uuid::generate();
+      mat.analysis_kind = "GeometricEigenmodes";
+      mat.title = src_label + " Eigenmodes (" + std::to_string(K) + ")";
+      mat.shape = {K, N};
+      mat.array_data = packed;
+      mat.frequencies = evals;
+      mat.labels = mode_labels;
+      if (!src_gid.empty()) mat.source_gid = tvb_gui::Uuid::from_string(src_gid);
+      const int64_t op = ctx.dao->register_operation(
+          ctx.project_id, "GeometricEigenmodes", "4-FINISHED",
+          src_gid.empty() ? std::vector<std::string>{} : std::vector<std::string>{src_gid});
+      if (ctx.dao->store_matrix_analysis(ctx.project_id, mat, op,
+                                         src_gid.empty() ? std::vector<std::string>{}
+                                                         : std::vector<std::string>{src_gid})) {
+        mat_gid = mat.gid.str();
+        res.created_gids.push_back(mat_gid);
+        res.created_types.push_back("MatrixAnalysis");
+      }
+    }
+
+    const int show_m = std::clamp(active_mode - 1, 0, K - 1);
+    const double lam_show = evals[static_cast<size_t>(show_m)];
+    const double wlen = (lam_show > 1e-6) ? (6.283185307179586 / std::sqrt(lam_show)) : 0.0;
+    char l_buf[24], wl_buf[24];
+    std::snprintf(l_buf, sizeof(l_buf), "%.4f", lam_show);
+    std::snprintf(wl_buf, sizeof(wl_buf), "%.2f", wlen);
+
+    // Scene 1: Eigenvalue Spectrum
+    {
+      std::vector<double> mx(static_cast<size_t>(K)), my = evals;
+      double emax = 1e-4;
+      for (int m = 0; m < K; ++m) {
+        mx[static_cast<size_t>(m)] = static_cast<double>(m + 1);
+        emax = std::max(emax, my[static_cast<size_t>(m)]);
+      }
+      Plot2DScene sc;
+      sc.id = "eig_spectrum";
+      sc.tab_label = "Eigenvalue Spectrum";
+      sc.title = "Laplacian Eigenvalue Spectrum (" + source + ")";
+      sc.x_label = "Mode Index k";
+      sc.y_label = "Eigenvalue \xCE\xBB_k";
+      sc.x_min = 0.5;
+      sc.x_max = static_cast<double>(K) + 0.5;
+      sc.y_min = 0.0;
+      sc.y_max = emax * 1.18;
+      sc.badges = {
+          {"Source", source, 0xA855F7FFu},
+          {"\xCE\xBB_" + std::to_string(show_m + 1), l_buf, 0x38BDF8FFu},
+          {"Wavelength", wl_buf, 0xF59E0BFFu},
+          {"Nodes", std::to_string(N), 0x22C55EFFu},
+      };
+      sc.polylines.push_back({"\xCE\xBB_k", mx, my, 0x38BDF8FFu, false, 2.2f});
+      for (int m = 0; m < K; ++m) {
+        sc.markers.push_back({(m == show_m) ? ("M" + std::to_string(m + 1)) : "", "",
+                              mx[static_cast<size_t>(m)], my[static_cast<size_t>(m)],
+                              (m == show_m) ? "diamond" : "circle",
+                              (m == show_m) ? 0xF59E0BFFu : 0x38BDF8FFu,
+                              (m == show_m) ? 6.0f : 4.0f, "eig"});
+      }
+      res.scenes.push_back(std::move(sc));
+    }
+
+    // Scene 2: Active Mode Spatial Profile
+    {
+      const int n_plot = std::min(N, 500);
+      const int stride = std::max(1, N / n_plot);
+      std::vector<double> xs, ys;
+      double ymin = 0.0, ymax = 0.0;
+      for (int i = 0; i < N; i += stride) {
+        const double v = packed[static_cast<size_t>(show_m * N + i)];
+        xs.push_back(static_cast<double>(i));
+        ys.push_back(v);
+        ymin = std::min(ymin, v);
+        ymax = std::max(ymax, v);
+      }
+      const double ypad = 0.12 * std::max(1e-4, ymax - ymin);
+      Plot2DScene sc;
+      sc.id = "eig_profile";
+      sc.tab_label = "Mode Profile";
+      sc.title = "Eigenmode " + std::to_string(show_m + 1) + " Spatial Loading";
+      sc.x_label = (source == "Connectome") ? "Region Index" : "Vertex Index";
+      sc.y_label = "Mode Amplitude";
+      sc.x_min = 0.0;
+      sc.x_max = static_cast<double>(std::max(1, N - 1));
+      sc.y_min = ymin - ypad;
+      sc.y_max = ymax + ypad;
+      sc.badges = {
+          {"Mode", "#" + std::to_string(show_m + 1), 0xA855F7FFu},
+          {"\xCE\xBB", l_buf, 0x38BDF8FFu},
+          {"Nodes", std::to_string(N), 0x22C55EFFu},
+      };
+      sc.polylines.push_back({"Mode " + std::to_string(show_m + 1), xs, ys, 0x22C55EFFu, false, 1.8f});
+      sc.polylines.push_back({"Zero", {0.0, sc.x_max}, {0.0, 0.0}, 0x64748BFFu, true, 1.0f});
+      res.scenes.push_back(std::move(sc));
+    }
+
+    char sbuf[192];
+    std::snprintf(sbuf, sizeof(sbuf), "Computed %d Laplacian eigenmodes on %s (%d nodes, lambda_1=%.4f)",
+                  K, source.c_str(), N, evals[0]);
+    res.ok = true;
+    res.summary = sbuf;
+    res.payload = {
+        {"source", source},
+        {"source_gid", src_gid},
+        {"scalar_map_gid", mat_gid},
+        {"n_modes", K},
+        {"n_nodes", N},
+        {"eigenvalues", evals},
+    };
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3 (P3): fit.sparse_ec — Sparse Effective Connectivity & Homeostasis Fit
+// ---------------------------------------------------------------------------
+
+ToolSpec spec_fit_sparse_ec() {
+  ToolSpec s;
+  s.id = "fit.sparse_ec";
+  s.title = "Sparse Effective Connectivity & Homeostasis Fit";
+  s.category = "fit";
+  s.description =
+      "Fit a non-negative sparse effective connectivity (EC) matrix via linearized "
+      "Ornstein-Uhlenbeck covariance matching (proximal ISTA with L1 sparsity) and "
+      "optional local inhibitory homeostasis J_i stabilization. Stores inferred ConnectivityData.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"conn_gid", "Structural Prior", ParamKind::DatatypeRef, "Structural Connectivity prior (empty = latest or synthetic)", "", 0, 0, false, {}, "Connectivity"},
+      {"target_fc_gid", "Target FC Matrix", ParamKind::DatatypeRef, "Optional empirical FC MatrixAnalysis", "", 0, 0, false, {}, "MatrixAnalysis"},
+      {"ts_gid", "Or Target TimeSeries", ParamKind::DatatypeRef, "Optional TimeSeries (computes Pearson FC)", "", 0, 0, false, {}, "TimeSeries"},
+      {"l1_lambda", "L1 Sparsity", ParamKind::Float, "Soft-thresholding sparsity penalty", 0.02, 0.0, 0.5, true, {}, ""},
+      {"tau_ms", "Time Constant (ms)", ParamKind::Float, "Local decay time constant tau (ms)", 10.0, 1.0, 100.0, true, {}, ""},
+      {"apply_homeostasis", "Homeostatic J_i", ParamKind::Bool, "Stabilize local inhibitory feedback J_i per region", true, 0, 1, false, {}, ""},
+      {"max_iters", "ISTA Iterations", ParamKind::Int, "Maximum proximal gradient iterations", 60, 10, 300, true, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_fit_sparse_ec(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "fit.sparse_ec";
+  try {
+    require_dao(ctx, "fit.sparse_ec");
+    const double l1_lambda = std::clamp(req.value("l1_lambda", 0.02), 0.0, 0.5);
+    const double tau_ms = std::clamp(req.value("tau_ms", 10.0), 1.0, 100.0);
+    const bool apply_homeo = req.value("apply_homeostasis", true);
+    const int max_iters = std::clamp(req.value("max_iters", 60), 10, 300);
+
+    // Load or synthesize structural prior
+    tvb_gui::ConnectivityData conn;
+    std::string conn_gid = resolve_gid_optional(*ctx.dao, ctx.project_id, req.value("conn_gid", std::string()), "Connectivity");
+    if (!conn_gid.empty()) {
+      if (auto c = ctx.dao->load_connectivity(conn_gid)) conn = std::move(*c);
+      else conn_gid.clear();
+    }
+    if (conn.number_of_regions < 3 || conn.weights.empty()) {
+      conn = tvb_gui::ConnectivityData::make_synthetic_test(12, 0.25);
+      conn_gid.clear();
+    }
+    const int N = static_cast<int>(std::min<int64_t>(conn.number_of_regions, 48));
+    const size_t N2 = static_cast<size_t>(N * N);
+
+    // Resolve target FC (empirical MatrixAnalysis, TimeSeries Pearson FC, or synthetic ground-truth OU FC)
+    std::vector<double> target_fc(N2, 0.0);
+    std::string fc_source = "SyntheticGroundTruth";
+    bool got_fc = false;
+
+    const std::string tfc_gid = req.value("target_fc_gid", std::string());
+    if (!tfc_gid.empty()) {
+      if (auto m = ctx.dao->load_matrix_analysis(tfc_gid);
+          m && m->shape.size() >= 2 && m->shape[0] == N && m->shape[1] == N && m->array_data.size() >= N2) {
+        for (size_t i = 0; i < N2; ++i) target_fc[i] = std::isfinite(m->array_data[i]) ? m->array_data[i] : 0.0;
+        fc_source = "TargetFC:" + tfc_gid.substr(0, 8);
+        got_fc = true;
+      }
+    }
+    if (!got_fc) {
+      const std::string ts_gid = req.value("ts_gid", std::string());
+      if (!ts_gid.empty()) {
+        if (auto ts = ctx.dao->load_timeseries(ts_gid); ts && ts->shape[2] == N && ts->shape[0] >= 4) {
+          auto fc_m = tvb_gui::analyzers::compute_pearson_fc(*ts);
+          if (fc_m.array_data.size() >= N2) {
+            for (size_t i = 0; i < N2; ++i) target_fc[i] = std::isfinite(fc_m.array_data[i]) ? fc_m.array_data[i] : 0.0;
+            fc_source = "TimeSeriesFC:" + ts_gid.substr(0, 8);
+            got_fc = true;
+          }
+        }
+      }
+    }
+
+    auto invert_matrix = [](int n, const std::vector<double>& A, std::vector<double>& invA) -> bool {
+      std::vector<double> aug(static_cast<size_t>(n * 2 * n), 0.0);
+      for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < n; ++j) aug[static_cast<size_t>(i * 2 * n + j)] = A[static_cast<size_t>(i * n + j)];
+        aug[static_cast<size_t>(i * 2 * n + n + i)] = 1.0;
+      }
+      for (int col = 0; col < n; ++col) {
+        int piv = col;
+        double mx = std::fabs(aug[static_cast<size_t>(col * 2 * n + col)]);
+        for (int r = col + 1; r < n; ++r) {
+          const double v = std::fabs(aug[static_cast<size_t>(r * 2 * n + col)]);
+          if (v > mx) { mx = v; piv = r; }
+        }
+        if (mx < 1e-10) return false;
+        if (piv != col) {
+          for (int k = 0; k < 2 * n; ++k) {
+            std::swap(aug[static_cast<size_t>(col * 2 * n + k)], aug[static_cast<size_t>(piv * 2 * n + k)]);
+          }
+        }
+        const double diag = aug[static_cast<size_t>(col * 2 * n + col)];
+        for (int k = 0; k < 2 * n; ++k) aug[static_cast<size_t>(col * 2 * n + k)] /= diag;
+        for (int r = 0; r < n; ++r) {
+          if (r == col) continue;
+          const double f = aug[static_cast<size_t>(r * 2 * n + col)];
+          if (std::fabs(f) < 1e-15) continue;
+          for (int k = 0; k < 2 * n; ++k) {
+            aug[static_cast<size_t>(r * 2 * n + k)] -= f * aug[static_cast<size_t>(col * 2 * n + k)];
+          }
+        }
+      }
+      invA.assign(static_cast<size_t>(n * n), 0.0);
+      for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < n; ++j) invA[static_cast<size_t>(i * n + j)] = aug[static_cast<size_t>(i * 2 * n + n + j)];
+      }
+      return true;
+    };
+
+    auto ou_cov_to_fc = [&](const std::vector<double>& W, const std::vector<double>& J,
+                            std::vector<double>& out_fc) -> bool {
+      std::vector<double> A(N2, 0.0);
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < N; ++j) {
+          A[static_cast<size_t>(i * N + j)] = (i == j) ? J[static_cast<size_t>(i)] : (-W[static_cast<size_t>(i * N + j)]);
+        }
+      }
+      std::vector<double> invA;
+      if (!invert_matrix(N, A, invA)) return false;
+      std::vector<double> cov(N2, 0.0);
+      for (int i = 0; i < N; ++i) {
+        for (int j = i; j < N; ++j) {
+          double s = 0.0;
+          for (int k = 0; k < N; ++k) s += invA[static_cast<size_t>(i * N + k)] * invA[static_cast<size_t>(j * N + k)];
+          cov[static_cast<size_t>(i * N + j)] = s;
+          cov[static_cast<size_t>(j * N + i)] = s;
+        }
+      }
+      out_fc.assign(N2, 0.0);
+      for (int i = 0; i < N; ++i) {
+        const double si = std::sqrt(std::max(1e-12, cov[static_cast<size_t>(i * N + i)]));
+        for (int j = 0; j < N; ++j) {
+          const double sj = std::sqrt(std::max(1e-12, cov[static_cast<size_t>(j * N + j)]));
+          out_fc[static_cast<size_t>(i * N + j)] = std::clamp(cov[static_cast<size_t>(i * N + j)] / (si * sj), -1.0, 1.0);
+        }
+      }
+      return true;
+    };
+
+    // Normalized structural prior mask
+    double w_max = 1e-9;
+    std::vector<double> W(N2, 0.0);
+    std::vector<uint8_t> mask(N2, 0u);
+    for (int i = 0; i < N; ++i) {
+      for (int j = 0; j < N; ++j) {
+        if (i == j) continue;
+        const double w = std::fabs(conn.weights[static_cast<size_t>(i * conn.number_of_regions + j)]);
+        w_max = std::max(w_max, w);
+      }
+    }
+    const double base_decay = 10.0 / tau_ms;
+    std::vector<double> J(static_cast<size_t>(N), std::max(1.0, base_decay));
+    for (int i = 0; i < N; ++i) {
+      double row_sum = 0.0;
+      for (int j = 0; j < N; ++j) {
+        if (i == j) continue;
+        const double wn = std::fabs(conn.weights[static_cast<size_t>(i * conn.number_of_regions + j)]) / w_max;
+        if (wn > 1e-6) {
+          mask[static_cast<size_t>(i * N + j)] = 1u;
+          W[static_cast<size_t>(i * N + j)] = 0.25 * wn;
+          row_sum += W[static_cast<size_t>(i * N + j)];
+        }
+      }
+      if (apply_homeo) J[static_cast<size_t>(i)] = std::max(1.0, 1.15 * row_sum + 0.55);
+    }
+
+    if (!got_fc) {
+      // Synthetic ground truth derived from scaled structural prior
+      std::vector<double> W_gt(N2, 0.0);
+      std::vector<double> J_gt(static_cast<size_t>(N), 1.0);
+      for (int i = 0; i < N; ++i) {
+        double rs = 0.0;
+        for (int j = 0; j < N; ++j) {
+          if (i == j || !mask[static_cast<size_t>(i * N + j)]) continue;
+          const double gain = 0.45 + 0.35 * std::sin(0.7 * i + 1.1 * j);
+          W_gt[static_cast<size_t>(i * N + j)] = gain * (std::fabs(conn.weights[static_cast<size_t>(i * conn.number_of_regions + j)]) / w_max);
+          rs += W_gt[static_cast<size_t>(i * N + j)];
+        }
+        J_gt[static_cast<size_t>(i)] = std::max(1.0, 1.2 * rs + 0.5);
+      }
+      ou_cov_to_fc(W_gt, J_gt, target_fc);
+    }
+
+    // Proximal ISTA covariance-matching update on sparse W_eff
+    std::vector<double> model_fc(N2, 0.0);
+    const double lr = 0.14;
+    for (int it = 0; it < max_iters; ++it) {
+      if (!ou_cov_to_fc(W, J, model_fc)) break;
+      for (int i = 0; i < N; ++i) {
+        double row_sum = 0.0;
+        for (int j = 0; j < N; ++j) {
+          if (i == j || !mask[static_cast<size_t>(i * N + j)]) continue;
+          const double err = target_fc[static_cast<size_t>(i * N + j)] - model_fc[static_cast<size_t>(i * N + j)];
+          const double cand = W[static_cast<size_t>(i * N + j)] + lr * err;
+          // Non-negative L1 soft-thresholding
+          const double shrunk = std::max(0.0, cand - lr * l1_lambda);
+          W[static_cast<size_t>(i * N + j)] = std::min(1.5, shrunk);
+          row_sum += W[static_cast<size_t>(i * N + j)];
+        }
+        if (apply_homeo) {
+          J[static_cast<size_t>(i)] = std::max(1.0, 1.18 * row_sum + 0.50);
+        }
+      }
+    }
+    ou_cov_to_fc(W, J, model_fc);
+
+    // Compute off-diagonal FC Pearson r, sparsity, and spectral radius rho(W / J)
+    std::vector<double> emp_off, mod_off;
+    emp_off.reserve(N2); mod_off.reserve(N2);
+    int nnz_ec = 0, total_off = 0;
+    for (int i = 0; i < N; ++i) {
+      for (int j = 0; j < N; ++j) {
+        if (i == j) continue;
+        ++total_off;
+        if (W[static_cast<size_t>(i * N + j)] > 1e-4) ++nnz_ec;
+        if (j > i) {
+          emp_off.push_back(target_fc[static_cast<size_t>(i * N + j)]);
+          mod_off.push_back(model_fc[static_cast<size_t>(i * N + j)]);
+        }
+      }
+    }
+    double pearson_r = 0.0;
+    if (emp_off.size() >= 2u) {
+      double se = 0.0, sm = 0.0;
+      for (size_t k = 0; k < emp_off.size(); ++k) { se += emp_off[k]; sm += mod_off[k]; }
+      const double me = se / static_cast<double>(emp_off.size());
+      const double mm = sm / static_cast<double>(emp_off.size());
+      double cov = 0.0, ve = 0.0, vm = 0.0;
+      for (size_t k = 0; k < emp_off.size(); ++k) {
+        const double de = emp_off[k] - me, dm = mod_off[k] - mm;
+        cov += de * dm; ve += de * de; vm += dm * dm;
+      }
+      if (ve > 1e-18 && vm > 1e-18) pearson_r = std::clamp(cov / std::sqrt(ve * vm), -1.0, 1.0);
+    }
+    // Power-iteration estimate of spectral radius rho(D_J^{-1} W)
+    std::vector<double> pv(static_cast<size_t>(N), 1.0 / std::sqrt(static_cast<double>(N))), pv2(static_cast<size_t>(N), 0.0);
+    double rho = 0.0;
+    for (int it = 0; it < 20; ++it) {
+      double nrm = 0.0;
+      for (int i = 0; i < N; ++i) {
+        double s = 0.0;
+        for (int j = 0; j < N; ++j) s += W[static_cast<size_t>(i * N + j)] * pv[static_cast<size_t>(j)];
+        pv2[static_cast<size_t>(i)] = s / std::max(1e-6, J[static_cast<size_t>(i)]);
+        nrm += pv2[static_cast<size_t>(i)] * pv2[static_cast<size_t>(i)];
+      }
+      rho = std::sqrt(nrm);
+      if (rho < 1e-12) break;
+      for (int i = 0; i < N; ++i) pv[static_cast<size_t>(i)] = pv2[static_cast<size_t>(i)] / rho;
+    }
+    const double sparsity = 1.0 - static_cast<double>(nnz_ec) / static_cast<double>(std::max(1, total_off));
+
+    // Store inferred ConnectivityData
+    tvb_gui::ConnectivityData ec_conn = conn;
+    ec_conn.gid = tvb_gui::Uuid::generate();
+    ec_conn.title = "SparseEC (" + std::to_string(N) + ", r=" + std::to_string(pearson_r).substr(0, 5) + ")";
+    ec_conn.number_of_regions = N;
+    ec_conn.weights = W;
+    if (ec_conn.tract_lengths.size() < N2) ec_conn.tract_lengths.assign(N2, 10.0);
+    else ec_conn.tract_lengths.resize(N2);
+    if (ec_conn.region_labels.size() > static_cast<size_t>(N)) ec_conn.region_labels.resize(static_cast<size_t>(N));
+    if (ec_conn.centres.size() > static_cast<size_t>(N * 3)) ec_conn.centres.resize(static_cast<size_t>(N * 3));
+    if (ec_conn.hemispheres.size() > static_cast<size_t>(N)) ec_conn.hemispheres.resize(static_cast<size_t>(N));
+    const int64_t op = ctx.dao->register_operation(
+        ctx.project_id, "FitSparseEC", "4-FINISHED",
+        conn_gid.empty() ? std::vector<std::string>{} : std::vector<std::string>{conn_gid});
+    std::string err;
+    if (!ctx.dao->store_connectivity(ctx.project_id, ec_conn, op,
+                                     conn_gid.empty() ? std::vector<std::string>{} : std::vector<std::string>{conn_gid},
+                                     &err)) {
+      throw std::runtime_error("Failed storing inferred EC Connectivity: " + err);
+    }
+
+    char r_buf[24], sp_buf[24], rh_buf[24];
+    std::snprintf(r_buf, sizeof(r_buf), "%.3f", pearson_r);
+    std::snprintf(sp_buf, sizeof(sp_buf), "%.0f%%", sparsity * 100.0);
+    std::snprintf(rh_buf, sizeof(rh_buf), "%.3f", rho);
+    std::vector<PlotBadge> badges = {
+        {"Pearson r", r_buf, 0x22C55EFFu},
+        {"Sparsity", sp_buf, 0xA855F7FFu},
+        {"Spectral \xCF\x81", rh_buf, (rho < 0.95 ? 0x38BDF8FFu : 0xF43F5EFFu)},
+        {"Homeostasis", apply_homeo ? "ON" : "OFF", 0xF59E0BFFu},
+    };
+
+    // Scene 1: Inferred EC heatmap
+    {
+      Plot2DScene sc = make_heatmap_scene(
+          "sparse_ec_mat", "Inferred Sparse Effective Connectivity (W_eff)",
+          "Source Region", "Target Region", N, N, W, false);
+      sc.tab_label = "Inferred EC";
+      sc.badges = badges;
+      res.scenes.push_back(std::move(sc));
+    }
+
+    // Scene 2: FC Fit Scatter (Empirical vs Model FC)
+    {
+      double fmin = 0.0, fmax = 0.5;
+      for (size_t k = 0; k < emp_off.size(); ++k) {
+        fmin = std::min({fmin, emp_off[k], mod_off[k]});
+        fmax = std::max({fmax, emp_off[k], mod_off[k]});
+      }
+      const double fpad = 0.08 * std::max(0.2, fmax - fmin);
+      Plot2DScene sc;
+      sc.id = "sparse_ec_fc_fit";
+      sc.tab_label = "FC Fit Scatter";
+      sc.title = "Model vs Target Off-Diagonal FC (" + fc_source + ")";
+      sc.x_label = "Target FC";
+      sc.y_label = "Model FC (OU Linearized)";
+      sc.x_min = fmin - fpad;
+      sc.x_max = fmax + fpad;
+      sc.y_min = fmin - fpad;
+      sc.y_max = fmax + fpad;
+      sc.badges = badges;
+      sc.polylines.push_back({"Identity", {sc.x_min, sc.x_max}, {sc.x_min, sc.x_max}, 0x64748BFFu, true, 1.2f});
+      const size_t step = std::max<size_t>(1, emp_off.size() / 120);
+      for (size_t k = 0; k < emp_off.size(); k += step) {
+        sc.markers.push_back({"", "", emp_off[k], mod_off[k], "circle", 0x38BDF8FFu, 3.6f, "fc_pt"});
+      }
+      res.scenes.push_back(std::move(sc));
+    }
+
+    char sbuf[192];
+    std::snprintf(sbuf, sizeof(sbuf), "Sparse EC (%dx%d, %s): FC r=%.3f, sparsity=%.0f%%, rho=%.3f",
+                  N, N, fc_source.c_str(), pearson_r, sparsity * 100.0, rho);
+    res.ok = true;
+    res.created_gids = {ec_conn.gid.str()};
+    res.created_types = {"Connectivity"};
+    res.summary = sbuf;
+    res.payload = {
+        {"ec_conn_gid", ec_conn.gid.str()},
+        {"n_regions", N},
+        {"fc_source", fc_source},
+        {"pearson_r", pearson_r},
+        {"sparsity", sparsity},
+        {"spectral_radius", rho},
+        {"apply_homeostasis", apply_homeo},
+    };
   } catch (const std::exception& e) {
     res.ok = false;
     res.error = e.what();

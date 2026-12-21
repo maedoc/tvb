@@ -10,6 +10,7 @@
 #include <cmath>
 
 #include "../ui/theme.hpp"
+#include "brain_mesh_builder.hpp"
 #include "gl_loader.hpp"
 
 namespace tvb_gui {
@@ -325,6 +326,12 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
     }
     key.mosaic_hash = mh;
   }
+  const bool use_scalar = (scene.scalar_overlay && !scene.scalar_overlay->empty());
+  if (use_scalar) {
+    key.scalar_tag = scene.scalar_label;
+    key.scalar_n = scene.scalar_overlay->size();
+    key.scalar_first = (*scene.scalar_overlay)[0];
+  }
 
   if (geom_cache_valid_ && geom_cache_key_ == key) {
     return;
@@ -335,7 +342,25 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
   line_vertices_.clear();
 
   float ts_min = -1.0f, ts_max = 1.0f;
-  if (scene.timeseries && !scene.timeseries->data.empty()) {
+  has_active_cbar_ = false;
+  if (use_scalar) {
+    float mn = std::numeric_limits<float>::max();
+    float mx = std::numeric_limits<float>::lowest();
+    bool any = false;
+    for (float v : *scene.scalar_overlay) {
+      if (!std::isfinite(v)) continue;
+      mn = std::min(mn, v);
+      mx = std::max(mx, v);
+      any = true;
+    }
+    if (any) {
+      ts_min = mn;
+      ts_max = std::max(mn + 1e-5f, mx);
+      has_active_cbar_ = true;
+      active_cbar_min_ = ts_min;
+      active_cbar_max_ = ts_max;
+    }
+  } else if (scene.timeseries && !scene.timeseries->data.empty()) {
     const std::string tgid = scene.timeseries->gid.str();
     const size_t tsz = scene.timeseries->data.size();
     const float tfirst = scene.timeseries->data.front();
@@ -355,6 +380,9 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
     }
     ts_min = cached_ts_min_;
     ts_max = cached_ts_max_;
+    has_active_cbar_ = true;
+    active_cbar_min_ = ts_min;
+    active_cbar_max_ = ts_max;
   }
   auto norm_val = [&](float v) -> float { return (v - ts_min) / (ts_max - ts_min); };
 
@@ -402,7 +430,13 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
         if (scene.region_mapping && i < scene.region_mapping->array_data.size()) {
           reg = static_cast<int>(scene.region_mapping->array_data[i]);
         }
-        if (scene.timeseries && !scene.timeseries->data.empty()) {
+        if (use_scalar) {
+          if (scene.scalar_overlay->size() == nv) {
+            value_to_colormap(norm_val((*scene.scalar_overlay)[i]), col);
+          } else if (reg >= 0 && static_cast<size_t>(reg) < scene.scalar_overlay->size()) {
+            value_to_colormap(norm_val((*scene.scalar_overlay)[static_cast<size_t>(reg)]), col);
+          }
+        } else if (scene.timeseries && !scene.timeseries->data.empty()) {
           if (scene.timeseries->time_series_type == "TimeSeriesSurface" &&
               static_cast<int64_t>(i) < scene.timeseries->shape[2]) {
             value_to_colormap(norm_val(sample_ts_value(scene.timeseries, scrub_time_idx, static_cast<int>(i))), col);
@@ -484,7 +518,9 @@ void GlViewport::build_geometry(const BrainSceneInput& scene) {
                        ? ImVec4(1.0f, 0.65f, 0.15f, 1.0f)
                        : ImVec4(0.20f, 1.0f, 0.45f, 1.0f);
       if (i < reg_sub.size() && reg_sub[i] >= 0) col = sub_cols[reg_sub[i] % 6];
-      if (scene.timeseries && !scene.timeseries->data.empty() &&
+      if (use_scalar && i < scene.scalar_overlay->size()) {
+        value_to_colormap(norm_val((*scene.scalar_overlay)[i]), col);
+      } else if (scene.timeseries && !scene.timeseries->data.empty() &&
           static_cast<int64_t>(i) < scene.timeseries->shape[2]) {
         value_to_colormap(norm_val(sample_ts_value(scene.timeseries, scrub_time_idx, static_cast<int>(i))), col);
       }
@@ -709,6 +745,50 @@ void GlViewport::handle_input(const ImVec2& canvas_p0, const ImVec2& canvas_sz,
     if (std::fabs(io.MouseWheel) > 0.0f) {
       distance = std::clamp(distance * std::pow(0.9f, io.MouseWheel), 35.0f, 800.0f);
     }
+    if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+      const ImVec2 drag = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
+      if (drag.x * drag.x + drag.y * drag.y < 16.0f &&
+          canvas_sz.x > 10.0f && canvas_sz.y > 10.0f) {
+        const float yr = yaw_deg * kPi / 180.0f;
+        const float pr = std::clamp(pitch_deg, -85.0f, 85.0f) * kPi / 180.0f;
+        const float ex = pan_x + distance * std::cos(pr) * std::cos(yr);
+        const float ey = pan_y + distance * std::cos(pr) * std::sin(yr);
+        const float ez = distance * std::sin(pr);
+        auto norm3 = [](std::array<float, 3> v) -> std::array<float, 3> {
+          const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+          return l > 1e-6f ? std::array<float, 3>{v[0] / l, v[1] / l, v[2] / l} : std::array<float, 3>{0, 0, 1};
+        };
+        const std::array<float, 3> fwd = norm3({pan_x - ex, pan_y - ey, -ez});
+        const std::array<float, 3> right = norm3({fwd[1] * 1.0f - fwd[2] * 0.0f,
+                                                  fwd[2] * 0.0f - fwd[0] * 1.0f,
+                                                  0.0f});
+        const std::array<float, 3> up = {
+            right[1] * fwd[2] - right[2] * fwd[1],
+            right[2] * fwd[0] - right[0] * fwd[2],
+            right[0] * fwd[1] - right[1] * fwd[0]};
+        const ImVec2 mp = io.MousePos;
+        const float ndc_x = 2.0f * (mp.x - canvas_p0.x) / canvas_sz.x - 1.0f;
+        const float ndc_y = 1.0f - 2.0f * (mp.y - canvas_p0.y) / canvas_sz.y;
+        const float aspect = canvas_sz.x / canvas_sz.y;
+        const float tan_h = std::tan(22.5f * kPi / 180.0f);
+        const std::array<float, 3> rd = norm3({
+            fwd[0] + ndc_x * aspect * tan_h * right[0] + ndc_y * tan_h * up[0],
+            fwd[1] + ndc_x * aspect * tan_h * right[1] + ndc_y * tan_h * up[1],
+            fwd[2] + ndc_x * aspect * tan_h * right[2] + ndc_y * tan_h * up[2]});
+        BrainMeshScene ms{scene.surface, scene.region_mapping, scene.connectivity,
+                          scene.sensors, scene.tracts, scene.timeseries,
+                          scene.mosaic, scene.scalar_overlay};
+        BrainMeshOptions mo;
+        mo.mode = static_cast<BrainMeshMode>(static_cast<int>(mode));
+        mo.split_hemispheres = split_hemispheres;
+        mo.show_edges = show_edges;
+        mo.show_region_borders = show_region_borders;
+        mo.edge_threshold_norm = edge_threshold_norm;
+        mo.scrub_time_idx = scrub_time_idx;
+        mo.selected_region = selected_region;
+        selected_region = pick_brain_region_from_ray(ms, mo, {ex, ey, ez}, rd);
+      }
+    }
   }
   if ((ImGui::IsWindowFocused() || ImGui::IsItemHovered()) &&
       !io.WantTextInput && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt) {
@@ -750,13 +830,13 @@ void GlViewport::render(const char* id, const BrainSceneInput& scene, const ImVe
   ImGui::Checkbox("Hemi[H]", &split_hemispheres);
   ImGui::SameLine();
   ImGui::Checkbox("Wire", &wireframe);
-  ImGui::SameLine();
   if (mode == BrainVizMode::Connectome3D) {
+    ImGui::SameLine();
     ImGui::SetNextItemWidth(90.0f);
     ImGui::SliderFloat("Thr", &edge_threshold_norm, 0.0f, 0.9f, "%.2f");
-    ImGui::SameLine();
   }
   if (scene.timeseries && scene.timeseries->shape[0] > 1) {
+    ImGui::SameLine();
     if (ImGui::SmallButton(playing ? "PAUSE" : "PLAY")) playing = !playing;
     ImGui::SameLine();
     ImGui::SetNextItemWidth(140.0f);
@@ -785,6 +865,69 @@ void GlViewport::render(const char* id, const BrainSceneInput& scene, const ImVe
     ImGui::InvisibleButton("##sw_canvas", ImVec2(w, h));
     render_software_fallback(scene, p0, ImVec2(p0.x + w, p0.y + h));
     handle_input(p0, ImVec2(w, h), scene);
+  }
+
+  // HUD Colorbar (bottom-right) & Selected Region Pill (top-left)
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const auto& pal = ui::active_palette();
+  if (has_active_cbar_ && w >= 190.0f && h >= 80.0f) {
+    const float cb_w = 160.0f;
+    const float cb_h = 38.0f;
+    const ImVec2 bx0(p0.x + w - cb_w - 10.0f, p0.y + h - cb_h - 10.0f);
+    const ImVec2 bx1(bx0.x + cb_w, bx0.y + cb_h);
+    dl->AddRectFilled(bx0, bx1, IM_COL32(8, 12, 16, 205), 3.0f);
+    dl->AddRect(bx0, bx1, ImGui::ColorConvertFloat4ToU32(pal.border), 3.0f);
+    const std::string lbl = !scene.scalar_label.empty() ? scene.scalar_label : "Activity";
+    dl->AddText(ImVec2(bx0.x + 6.0f, bx0.y + 3.0f),
+                ImGui::ColorConvertFloat4ToU32(pal.text), lbl.c_str());
+    const float bar_x0 = bx0.x + 6.0f;
+    const float bar_x1 = bx1.x - 6.0f;
+    const float bar_y0 = bx0.y + 18.0f;
+    const float bar_y1 = bx0.y + 25.0f;
+    constexpr int kSegs = 20;
+    for (int k = 0; k < kSegs; ++k) {
+      const float t0 = static_cast<float>(k) / static_cast<float>(kSegs);
+      const float t1 = static_cast<float>(k + 1) / static_cast<float>(kSegs);
+      ImVec4 cc;
+      value_to_colormap(0.5f * (t0 + t1), cc);
+      dl->AddRectFilled(ImVec2(bar_x0 + (bar_x1 - bar_x0) * t0, bar_y0),
+                        ImVec2(bar_x0 + (bar_x1 - bar_x0) * t1 + 0.5f, bar_y1),
+                        ImGui::ColorConvertFloat4ToU32(cc));
+    }
+    char lo_buf[32], hi_buf[32];
+    std::snprintf(lo_buf, sizeof(lo_buf), "%.3g", active_cbar_min_);
+    std::snprintf(hi_buf, sizeof(hi_buf), "%.3g", active_cbar_max_);
+    dl->AddText(ImVec2(bar_x0, bar_y1 + 1.0f),
+                ImGui::ColorConvertFloat4ToU32(pal.text_dim), lo_buf);
+    const float hi_w = ImGui::CalcTextSize(hi_buf).x;
+    dl->AddText(ImVec2(bar_x1 - hi_w, bar_y1 + 1.0f),
+                ImGui::ColorConvertFloat4ToU32(pal.text_dim), hi_buf);
+  }
+  if (selected_region >= 0 && w >= 160.0f && h >= 60.0f) {
+    std::string rname = "R" + std::to_string(selected_region);
+    if (scene.connectivity &&
+        static_cast<size_t>(selected_region) < scene.connectivity->region_labels.size() &&
+        !scene.connectivity->region_labels[static_cast<size_t>(selected_region)].empty()) {
+      rname = scene.connectivity->region_labels[static_cast<size_t>(selected_region)];
+    }
+    std::string pill = "Region #" + std::to_string(selected_region) + ": " + rname;
+    if (scene.scalar_overlay && static_cast<size_t>(selected_region) < scene.scalar_overlay->size()) {
+      char vb[32];
+      std::snprintf(vb, sizeof(vb), "  val=%.3g", (*scene.scalar_overlay)[static_cast<size_t>(selected_region)]);
+      pill += vb;
+    } else if (scene.timeseries && !scene.timeseries->data.empty() &&
+               selected_region < scene.timeseries->shape[2]) {
+      char vb[32];
+      std::snprintf(vb, sizeof(vb), "  val=%.3g", sample_ts_value(scene.timeseries, scrub_time_idx, selected_region));
+      pill += vb;
+    }
+    const ImVec2 tsz = ImGui::CalcTextSize(pill.c_str());
+    const ImVec2 pp0(p0.x + 8.0f, p0.y + 8.0f);
+    const ImVec2 pp1(pp0.x + tsz.x + 12.0f, pp0.y + tsz.y + 6.0f);
+    dl->AddRectFilled(pp0, pp1, IM_COL32(8, 12, 16, 215), 3.0f);
+    dl->AddRect(pp0, pp1, ImGui::ColorConvertFloat4ToU32(pal.accent), 3.0f);
+    dl->AddText(ImVec2(pp0.x + 6.0f, pp0.y + 3.0f),
+                ImGui::ColorConvertFloat4ToU32(pal.accent), pill.c_str());
   }
   ImGui::PopID();
 }

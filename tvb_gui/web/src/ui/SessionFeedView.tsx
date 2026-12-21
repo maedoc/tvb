@@ -105,6 +105,7 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
   const [sceneIdxMap, setSceneIdxMap] = useState<Record<string, number>>({});
   const [twoUpMap, setTwoUpMap] = useState<Record<string, boolean>>({});
   const [probeMap, setProbeMap] = useState<Record<string, { x: number; y: number }>>({});
+  const [wfCategory, setWfCategory] = useState<'all' | 'dynamics' | 'mosaic' | 'fit'>('all');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadTargetCellRef = useRef<string>('');
 
@@ -227,22 +228,49 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
             ))}
           </div>
 
-          <div className="section-label">One-Tap Scientific Workflows</div>
-          <div className="wf-list">
-            {workflows.map((wf) => (
+          <div className="section-label">One-Tap Scientific Workflows ({workflows.length})</div>
+          <div className="chip-row" style={{ marginBottom: 8 }}>
+            {(
+              [
+                ['all', 'All'],
+                ['dynamics', 'Dynamics'],
+                ['mosaic', 'Mosaic & Sim'],
+                ['fit', 'Fit & SBI'],
+              ] as const
+            ).map(([cid, label]) => (
               <button
-                key={wf.id}
+                key={cid}
                 type="button"
-                className="wf-card"
-                onClick={() => void onAddWorkflow(wf.id, '')}
+                className={`mini-chip ${wfCategory === cid ? 'active' : ''}`}
+                onClick={() => setWfCategory(cid)}
               >
-                <div className="wf-head">
-                  <span className="wf-title">{wf.title}</span>
-                  <span className="badge">{wf.steps.length} steps</span>
-                </div>
-                <p className="wf-desc">{wf.description}</p>
+                {label}
               </button>
             ))}
+          </div>
+          <div className="wf-list">
+            {workflows
+              .filter((wf) => {
+                if (wfCategory === 'all') return true;
+                if (wfCategory === 'dynamics') return wf.category === 'dynamics';
+                if (wfCategory === 'mosaic')
+                  return wf.category === 'mosaic' || wf.category === 'simulate' || wf.category === 'analyze';
+                return wf.category === 'fit' || wf.category === 'sbi' || wf.category === 'explore';
+              })
+              .map((wf) => (
+                <button
+                  key={wf.id}
+                  type="button"
+                  className="wf-card"
+                  onClick={() => void onAddWorkflow(wf.id, '')}
+                >
+                  <div className="wf-head">
+                    <span className="wf-title">{wf.title}</span>
+                    <span className="badge">{wf.steps.length} steps</span>
+                  </div>
+                  <p className="wf-desc">{wf.description}</p>
+                </button>
+              ))}
           </div>
         </div>
       ) : (

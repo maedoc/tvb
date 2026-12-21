@@ -213,6 +213,14 @@ void WorkbenchSession::register_builtin_tools() {
                 [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
                   return run_compare_overlay(c, p);
                 });
+  register_tool(spec_surface_eigenmodes(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_surface_eigenmodes(c, p);
+                });
+  register_tool(spec_fit_sparse_ec(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_fit_sparse_ec(c, p);
+                });
 }
 
 void WorkbenchSession::register_builtin_workflows() {
@@ -430,6 +438,37 @@ void WorkbenchSession::register_builtin_workflows() {
          {{"kind", "kuramoto"}}},
         {"analyze.run", "Evoked Complexity (LZc / PCIst)",
          {{"kind", "complexity"}}},
+    };
+    register_workflow(std::move(wf));
+  }
+
+  // 10. Wave 3: Multimodal Stimulation + BOLD & Auto-Leadfield EEG Pipeline
+  {
+    WorkflowSpec wf;
+    wf.id = "workflow.multimodal_stim_bold_eeg";
+    wf.title = "Stimulus -> Multimodal BOLD + EEG Pipeline";
+    wf.category = "mosaic";
+    wf.description =
+        "Build a synthetic connectome, configure a DoubleGaussian evoked stimulus, attach "
+        "auto-synthesized EEG leadfield + Balloon-Windkessel BOLD monitors, simulate, and "
+        "inspect the resulting waveforms.";
+    wf.steps = {
+        {"conn.synthetic", "Synthetic Connectivity (12)",
+         {{"n_regions", 12}, {"density", 0.35}, {"speed", 4.0}}},
+        {"mosaic.configure", "Configure Network (200ms)",
+         {{"model", "Generic2dOscillator"}, {"coupling", 0.14}, {"noise", 0.002},
+          {"length_ms", 200.0}}},
+        {"mosaic.add_stimulus", "Add DoubleGaussian Stimulus",
+         {{"subnet_idx", 0}, {"kind", "DoubleGaussian"}, {"amp", 0.8},
+          {"onset", 50.0}, {"sigma_ms", 12.0}, {"amp2", 0.3}, {"target_nodes", "0,1,2"}}},
+        {"mosaic.add_monitor", "Add Auto-Leadfield EEG Monitor",
+         {{"kind", "EEG"}, {"period", 10.0}, {"auto_leadfield", true}, {"n_sensors", 12}}},
+        {"mosaic.add_monitor", "Add Balloon-Windkessel BOLD Monitor",
+         {{"kind", "BalloonWindkessel"}, {"period", 20.0}, {"bw_drive_scale", 0.8}}},
+        {"sim.run_mosaic", "Run Multimodal Simulation",
+         {{"length_ms", 200.0}}},
+        {"ts.inspect", "Inspect Evoked TimeSeries",
+         {{"view_mode", "Stacked"}, {"max_channels", 8}, {"zscore", true}}},
     };
     register_workflow(std::move(wf));
   }

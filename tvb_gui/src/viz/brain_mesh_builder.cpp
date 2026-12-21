@@ -214,7 +214,22 @@ void build_brain_mesh(const BrainMeshScene& scene,
 
   float ts_min = -1.0f;
   float ts_max = 1.0f;
-  if (scene.timeseries && !scene.timeseries->data.empty()) {
+  const bool use_scalar = (scene.scalar_overlay && !scene.scalar_overlay->empty());
+  if (use_scalar) {
+    float mn = std::numeric_limits<float>::max();
+    float mx = std::numeric_limits<float>::lowest();
+    bool any = false;
+    for (float v : *scene.scalar_overlay) {
+      if (!std::isfinite(v)) continue;
+      mn = std::min(mn, v);
+      mx = std::max(mx, v);
+      any = true;
+    }
+    if (any) {
+      ts_min = mn;
+      ts_max = std::max(mn + 1e-5f, mx);
+    }
+  } else if (scene.timeseries && !scene.timeseries->data.empty()) {
     if (precomputed_ts_min < precomputed_ts_max) {
       ts_min = precomputed_ts_min;
       ts_max = precomputed_ts_max;
@@ -261,7 +276,13 @@ void build_brain_mesh(const BrainMeshScene& scene,
         if (scene.region_mapping && i < scene.region_mapping->array_data.size()) {
           reg = static_cast<int>(scene.region_mapping->array_data[i]);
         }
-        if (scene.timeseries && !scene.timeseries->data.empty()) {
+        if (use_scalar) {
+          if (scene.scalar_overlay->size() == nv) {
+            col = brain_value_to_rgb(norm_val((*scene.scalar_overlay)[i]));
+          } else if (reg >= 0 && static_cast<size_t>(reg) < scene.scalar_overlay->size()) {
+            col = brain_value_to_rgb(norm_val((*scene.scalar_overlay)[static_cast<size_t>(reg)]));
+          }
+        } else if (scene.timeseries && !scene.timeseries->data.empty()) {
           if (scene.timeseries->time_series_type == "TimeSeriesSurface" &&
               static_cast<int64_t>(i) < scene.timeseries->shape[2]) {
             col = brain_value_to_rgb(norm_val(
@@ -352,7 +373,9 @@ void build_brain_mesh(const BrainMeshScene& scene,
       if (i < reg_sub.size() && reg_sub[i] >= 0) {
         col = kSubnetColors[static_cast<size_t>(reg_sub[i]) % kSubnetColors.size()];
       }
-      if (scene.timeseries && !scene.timeseries->data.empty() &&
+      if (use_scalar && i < scene.scalar_overlay->size()) {
+        col = brain_value_to_rgb(norm_val((*scene.scalar_overlay)[i]));
+      } else if (scene.timeseries && !scene.timeseries->data.empty() &&
           static_cast<int64_t>(i) < scene.timeseries->shape[2]) {
         col = brain_value_to_rgb(norm_val(
             sample_timeseries_scalar(scene.timeseries, opt.scrub_time_idx, opt.state_var_idx,
@@ -445,7 +468,8 @@ void build_brain_mesh(const BrainMeshScene& scene,
 bool update_brain_mesh_colors(const BrainMeshScene& scene,
                               const BrainMeshOptions& opt,
                               BrainMeshOutput& out) {
-  if (!scene.timeseries || scene.timeseries->data.empty()) return false;
+  const bool use_scalar = (scene.scalar_overlay && !scene.scalar_overlay->empty());
+  if (!use_scalar && (!scene.timeseries || scene.timeseries->data.empty())) return false;
   const float inv_span = 1.0f / std::max(1e-5f, out.ts_max - out.ts_min);
   auto norm_val = [&](float v) -> float { return (v - out.ts_min) * inv_span; };
 
@@ -455,14 +479,21 @@ bool update_brain_mesh_colors(const BrainMeshScene& scene,
         scene.surface->vertices.size() / 3);
     if (out.tri_vertices.size() != nv * 9) return false;
 
-    const bool is_surface_ts = (scene.timeseries->time_series_type == "TimeSeriesSurface");
+    const bool is_surface_ts = (!use_scalar && scene.timeseries &&
+                                scene.timeseries->time_series_type == "TimeSeriesSurface");
     for (size_t i = 0; i < nv; ++i) {
       int reg = -1;
       if (scene.region_mapping && i < scene.region_mapping->array_data.size()) {
         reg = static_cast<int>(scene.region_mapping->array_data[i]);
       }
       std::array<float, 3> col{0.68f, 0.72f, 0.76f};
-      if (is_surface_ts && static_cast<int64_t>(i) < scene.timeseries->shape[2]) {
+      if (use_scalar) {
+        if (scene.scalar_overlay->size() == nv) {
+          col = brain_value_to_rgb(norm_val((*scene.scalar_overlay)[i]));
+        } else if (reg >= 0 && static_cast<size_t>(reg) < scene.scalar_overlay->size()) {
+          col = brain_value_to_rgb(norm_val((*scene.scalar_overlay)[static_cast<size_t>(reg)]));
+        }
+      } else if (is_surface_ts && static_cast<int64_t>(i) < scene.timeseries->shape[2]) {
         col = brain_value_to_rgb(norm_val(
             sample_timeseries_scalar(scene.timeseries, opt.scrub_time_idx, opt.state_var_idx,
                                      static_cast<int>(i))));

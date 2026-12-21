@@ -30,6 +30,8 @@ struct BrainSceneInput {
   const TractsData* tracts = nullptr;
   const TimeSeriesData* timeseries = nullptr;
   const MosaicConfigData* mosaic = nullptr;
+  const std::vector<float>* scalar_overlay = nullptr;
+  std::string scalar_label;
 };
 
 class GlViewport {
@@ -103,6 +105,9 @@ class GlViewport {
     size_t ts_n = 0;
     std::string mosaic_gid;
     size_t mosaic_hash = 0;
+    std::string scalar_tag;
+    size_t scalar_n = 0;
+    float scalar_first = 0.0f;
 
     bool operator==(const GeomCacheKey& o) const {
       return mode == o.mode && split_hemispheres == o.split_hemispheres &&
@@ -117,12 +122,18 @@ class GlViewport {
              sens_gid == o.sens_gid && sens_n == o.sens_n &&
              tracts_gid == o.tracts_gid && tracts_n == o.tracts_n &&
              ts_gid == o.ts_gid && ts_n == o.ts_n &&
-             mosaic_gid == o.mosaic_gid && mosaic_hash == o.mosaic_hash;
+             mosaic_gid == o.mosaic_gid && mosaic_hash == o.mosaic_hash &&
+             scalar_tag == o.scalar_tag && scalar_n == o.scalar_n &&
+             scalar_first == o.scalar_first;
     }
   };
 
   bool geom_cache_valid_ = false;
   GeomCacheKey geom_cache_key_;
+
+  bool has_active_cbar_ = false;
+  float active_cbar_min_ = -1.0f;
+  float active_cbar_max_ = 1.0f;
 
   bool ts_range_valid_ = false;
   std::string ts_range_gid_;
