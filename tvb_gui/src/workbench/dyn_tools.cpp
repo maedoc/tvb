@@ -1582,6 +1582,76 @@ std::vector<std::string> split_trim_dyn(const std::string& s, char delim) {
 
 }  // namespace
 
+nlohmann::json custom_expr_preset_params(const std::string& preset_name) {
+  if (preset_name == "FitzHughNagumo") {
+    return {
+        {"preset", "FitzHughNagumo"},
+        {"model_name", "CustomFHN"},
+        {"state_vars", "V, W"},
+        {"parameters", "a=0.7, b=0.8, tau=12.5, I_ext=0.5"},
+        {"equations", "dV = V - (V*V*V)/3.0 - W + I_ext + c_0;\ndW = (V + a - b*W) / tau"},
+        {"cvar_indices", "0"},
+    };
+  }
+  if (preset_name == "ThetaNeuron") {
+    return {
+        {"preset", "ThetaNeuron"},
+        {"model_name", "CustomTheta"},
+        {"state_vars", "theta, I_syn"},
+        {"parameters", "eta=-0.4, J=2.5, tau_s=4.0"},
+        {"equations",
+         "let r = (1.0 - cos(theta));\n"
+         "dtheta = (1.0 - cos(theta)) + (1.0 + cos(theta)) * (eta + J * I_syn + c_0);\n"
+         "dI_syn = (-I_syn + r) / tau_s"},
+        {"cvar_indices", "0"},
+    };
+  }
+  if (preset_name == "WilsonCowan2D") {
+    return {
+        {"preset", "WilsonCowan2D"},
+        {"model_name", "CustomWC"},
+        {"state_vars", "E, I"},
+        {"parameters", "w_ee=12.0, w_ei=10.0, w_ie=10.0, w_ii=2.0, P=1.25, Q=0.0, tau_e=10.0, tau_i=10.0"},
+        {"equations",
+         "let se = 1.0 / (1.0 + exp(-(w_ee*E - w_ei*I + P + c_0)));\n"
+         "let si = 1.0 / (1.0 + exp(-(w_ie*E - w_ii*I + Q)));\n"
+         "dE = (-E + se) / tau_e;\n"
+         "dI = (-I + si) / tau_i"},
+        {"cvar_indices", "0"},
+    };
+  }
+  if (preset_name == "RobinsonCorticothalamic") {
+    return {
+        {"preset", "RobinsonCorticothalamic"},
+        {"model_name", "CustomRobinson"},
+        {"state_vars", "phi_e, dphi_e, V_e, V_t"},
+        {"parameters", "gamma_e=0.116, alpha=0.083, beta=0.77, nu_ee=1.2, nu_ei=-1.8, nu_es=0.8, nu_se=1.0, Q_max=0.34, theta_thr=13.0, sigma_r=3.8"},
+        {"equations",
+         "let Q_e = Q_max / (1.0 + exp(-(V_e - theta_thr) / sigma_r));\n"
+         "let Q_t = Q_max / (1.0 + exp(-(V_t - theta_thr) / sigma_r));\n"
+         "dphi_e = dphi_e;\n"
+         "ddphi_e = gamma_e * gamma_e * (Q_e - phi_e) - 2.0 * gamma_e * dphi_e;\n"
+         "dV_e = alpha * beta * (nu_ee * phi_e + nu_ei * Q_e + nu_es * Q_t + c_0 - V_e);\n"
+         "dV_t = alpha * beta * (nu_se * phi_e - V_t)"},
+        {"cvar_indices", "0"},
+    };
+  }
+  if (preset_name == "SupHopfNormalForm") {
+    return {
+        {"preset", "SupHopfNormalForm"},
+        {"model_name", "CustomHopf"},
+        {"state_vars", "x, y"},
+        {"parameters", "a=0.25, omega=1.0"},
+        {"equations",
+         "let r2 = x*x + y*y;\n"
+         "dx = (a - r2)*x - omega*y + c_0;\n"
+         "dy = omega*x + (a - r2)*y"},
+        {"cvar_indices", "0"},
+    };
+  }
+  return nlohmann::json::object();
+}
+
 ToolSpec spec_model_custom_expr() {
   ToolSpec s;
   s.id = "model.custom_expr";
@@ -1592,20 +1662,35 @@ ToolSpec spec_model_custom_expr() {
       "freestanding ExprVm bytecode/AD engine so it works in phase-plane, mosaic, and sweeps.";
   s.exec_mode = ToolExecMode::Interactive;
   s.params = {
+      {"preset", "Template Preset", ParamKind::Enum, "Optional ODE template preset", "Custom", 0, 0, false,
+       {"Custom", "FitzHughNagumo", "ThetaNeuron", "WilsonCowan2D", "RobinsonCorticothalamic", "SupHopfNormalForm"}, ""},
       {"model_name", "Model Name", ParamKind::String, "Unique name for the custom model", "CustomFitzHugh", 0, 0, false, {}, ""},
       {"state_vars", "State Variables", ParamKind::String, "Comma-separated state variable names", "V, W", 0, 0, false, {}, ""},
       {"parameters", "Parameters (name=val)", ParamKind::String, "Comma-separated parameter defaults", "a=0.7, b=0.8, tau=12.5, I_ext=0.5", 0, 0, false, {}, ""},
-      {"equations", "ODE Equations", ParamKind::String, "Semicolon-separated dVar = expr equations", "dV = V - (V*V*V)/3.0 - W + I_ext + c_0; dW = (V + a - b*W) / tau", 0, 0, false, {}, ""},
+      {"equations", "ODE Equations", ParamKind::String, "Semicolon/newline-separated dVar = expr equations (supports 'let tmp = ...')",
+       "dV = V - (V*V*V)/3.0 - W + I_ext + c_0;\ndW = (V + a - b*W) / tau", 0, 0, false, {}, "", /*multiline=*/true},
       {"cvar_indices", "Coupling Var Indices", ParamKind::String, "Comma-separated coupling variable indices", "0", 0, 0, false, {}, ""},
   };
   return s;
 }
 
-ToolResult run_model_custom_expr(const WorkbenchContext&, const nlohmann::json& req) {
+ToolResult run_model_custom_expr(const WorkbenchContext&, const nlohmann::json& req_in) {
   const auto t0 = Clock::now();
   ToolResult res;
   res.tool_id = "model.custom_expr";
   try {
+    nlohmann::json req = req_in.is_object() ? req_in : nlohmann::json::object();
+    const std::string preset = req.value("preset", std::string("Custom"));
+    if (preset != "Custom") {
+      const nlohmann::json pp = custom_expr_preset_params(preset);
+      if (pp.is_object()) {
+        for (auto it = pp.begin(); it != pp.end(); ++it) {
+          if (!req.contains(it.key()) || (req[it.key()].is_string() && req[it.key()].get<std::string>().empty())) {
+            req[it.key()] = it.value();
+          }
+        }
+      }
+    }
     tvb::models::CustomExprModelSpec spec;
     spec.name = trim_copy_dyn(req.value("model_name", std::string("CustomFitzHugh")));
     if (spec.name.empty()) throw std::invalid_argument("model_name must be non-empty");
@@ -1749,6 +1834,13 @@ ToolResult run_model_custom_expr(const WorkbenchContext&, const nlohmann::json& 
     Plot2DScene sc;
     sc.id = "custom_expr_preview";
     sc.title = spec.name + " Preview Trajectory";
+    sc.tab_label = "Trajectory";
+    sc.badges = {
+        {"Model", spec.name, 0x22D3EEFFu},
+        {"ID", std::to_string(model_id), 0xA855F7FFu},
+        {"Vars", std::to_string(spec.svar_names.size()), 0x22C55EFFu},
+        {"Params", std::to_string(spec.parm_names.size()), 0xF59E0BFFu},
+    };
     sc.x_label = "t (ms)";
     sc.y_label = spec.svar_names[0];
     sc.x_min = 0.0;
@@ -1934,6 +2026,7 @@ ToolResult run_prc_and_poincare(const WorkbenchContext& ctx_wb, const nlohmann::
     Plot2DScene sc_prc;
     sc_prc.id = "prc_curve";
     sc_prc.title = model_name + " Malkin Adjoint iPRC Z(phi)";
+    sc_prc.tab_label = "iPRC Z(phi)";
     sc_prc.x_label = "Phase phi (rad)";
     sc_prc.y_label = "Z(phi)";
     sc_prc.x_min = 0.0;
@@ -1956,7 +2049,8 @@ ToolResult run_prc_and_poincare(const WorkbenchContext& ctx_wb, const nlohmann::
     // Scene 2: Limit-cycle waveform over one period
     Plot2DScene sc_orb;
     sc_orb.id = "limit_cycle_waveform";
-    sc_orb.title = model_name + " Limit Cycle (T=" + std::to_string(period).substr(0, 5) + " ms)";
+    sc_orb.title = model_name + " Limit Cycle";
+    sc_orb.tab_label = "Limit Cycle";
     sc_orb.x_label = "Phase phi (rad)";
     sc_orb.y_label = "State";
     sc_orb.x_min = 0.0;
@@ -1979,6 +2073,7 @@ ToolResult run_prc_and_poincare(const WorkbenchContext& ctx_wb, const nlohmann::
     Plot2DScene sc_pm;
     sc_pm.id = "poincare_map";
     sc_pm.title = model_name + " Orbit & Poincare Section";
+    sc_pm.tab_label = "Poincare Map";
     const int qvar = (ndim > 1) ? ((pvar == 0) ? 1 : 0) : 0;
     sc_pm.x_label = mi->svar_names[pvar];
     sc_pm.y_label = mi->svar_names[qvar];
@@ -2005,6 +2100,18 @@ ToolResult run_prc_and_poincare(const WorkbenchContext& ctx_wb, const nlohmann::
     std::snprintf(sbuf, sizeof(sbuf),
                   "%s iPRC: T=%.2f ms (%.1f Hz), %zu Poincare crossings, drift=%.2e",
                   model_name.c_str(), period, freq_hz, cross_t.size(), prc.max_cycle_drift);
+    char tbuf[32], fbuf[32], dbuf[32];
+    std::snprintf(tbuf, sizeof(tbuf), "%.2f ms", period);
+    std::snprintf(fbuf, sizeof(fbuf), "%.1f Hz", freq_hz);
+    std::snprintf(dbuf, sizeof(dbuf), "%.1e", prc.max_cycle_drift);
+    sc_prc.badges = {
+        {"Period", tbuf, 0x22D3EEFFu},
+        {"Freq", fbuf, 0x22C55EFFu},
+        {"Crossings", std::to_string(cross_t.size()), 0xF59E0BFFu},
+        {"Drift", dbuf, prc.max_cycle_drift < 1e-4 ? 0x22C55EFFu : 0xF59E0BFFu},
+    };
+    sc_orb.badges = sc_prc.badges;
+    sc_pm.badges = sc_prc.badges;
     res.ok = true;
     res.summary = sbuf;
     res.payload = {

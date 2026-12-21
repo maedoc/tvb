@@ -103,6 +103,7 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
   const [query, setQuery] = useState('');
   const [suggestions, setSuggestions] = useState<SuggestedItem[]>([]);
   const [sceneIdxMap, setSceneIdxMap] = useState<Record<string, number>>({});
+  const [twoUpMap, setTwoUpMap] = useState<Record<string, boolean>>({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadTargetCellRef = useRef<string>('');
 
@@ -251,6 +252,9 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
               sceneIdxMap[cell.id] ?? cell.active_scene_idx ?? 0,
               Math.max(0, cell.scenes.length - 1)
             );
+            const isTwoUp = cell.scenes.length >= 2 && Boolean(twoUpMap[cell.id]);
+            const secondSceneIdx =
+              cell.scenes.length >= 2 ? (activeSceneIdx + 1) % cell.scenes.length : 0;
             const showBrain =
               cell.state === 'clean' &&
               (cell.tool_id === 'sim.run_mosaic' ||
@@ -346,15 +350,67 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
                           <button
                             key={sc.id || idx}
                             type="button"
-                            className={`mini-chip ${idx === activeSceneIdx ? 'active' : ''}`}
+                            className={`mini-chip ${
+                              idx === activeSceneIdx || (isTwoUp && idx === secondSceneIdx)
+                                ? 'active'
+                                : ''
+                            }`}
                             onClick={() => setSceneIdxMap((m) => ({ ...m, [cell.id]: idx }))}
                           >
-                            {sc.title || `Plot ${idx + 1}`}
+                            {sc.tab_label || sc.title || `Plot ${idx + 1}`}
                           </button>
                         ))}
+                        <button
+                          type="button"
+                          className={`mini-chip ${isTwoUp ? 'active' : ''}`}
+                          onClick={() => setTwoUpMap((m) => ({ ...m, [cell.id]: !m[cell.id] }))}
+                          title="Toggle side-by-side 2-up subplot layout"
+                        >
+                          {isTwoUp ? '[1-Up]' : '[2-Up]'}
+                        </button>
                       </div>
                     )}
-                    <Plot2DCanvas scene={cell.scenes[activeSceneIdx]} dark={dark} />
+                    {isTwoUp ? (
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                          gap: 10,
+                        }}
+                      >
+                        {[activeSceneIdx, secondSceneIdx].map((sidx) => {
+                          const sc = cell.scenes[sidx];
+                          return (
+                            <div key={sc.id || sidx}>
+                              {sc.badges && sc.badges.length > 0 && (
+                                <div className="chip-row" style={{ marginBottom: 6 }}>
+                                  {sc.badges.map((bg, bi) => (
+                                    <span key={bi} className="mini-chip" style={{ cursor: 'default' }}>
+                                      <strong>{bg.label}:</strong> {bg.value}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                              <Plot2DCanvas scene={sc} dark={dark} />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <>
+                        {cell.scenes[activeSceneIdx].badges &&
+                          cell.scenes[activeSceneIdx].badges!.length > 0 && (
+                            <div className="chip-row" style={{ marginBottom: 6 }}>
+                              {cell.scenes[activeSceneIdx].badges!.map((bg, bi) => (
+                                <span key={bi} className="mini-chip" style={{ cursor: 'default' }}>
+                                  <strong>{bg.label}:</strong> {bg.value}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        <Plot2DCanvas scene={cell.scenes[activeSceneIdx]} dark={dark} />
+                      </>
+                    )}
                   </div>
                 )}
 
@@ -409,6 +465,33 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
                       onClick={() => onOpenModelEditor(cell.id)}
                     >
                       Model Params
+                    </button>
+                  )}
+                  {cell.tool_id === 'fit.bayesian_posterior' && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-inline"
+                        onClick={() => onOpenParamSpace(cell.id, 0)}
+                      >
+                        Pick Param 0…
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-inline"
+                        onClick={() => onOpenParamSpace(cell.id, 1)}
+                      >
+                        Pick Param 1…
+                      </button>
+                    </>
+                  )}
+                  {(cell.tool_id === 'fit.run_adjoint' || cell.tool_id === 'fit.score_sweep') && (
+                    <button
+                      type="button"
+                      className="btn-inline"
+                      onClick={() => onOpenParamSpace(cell.id, 0)}
+                    >
+                      Pick Fit Param…
                     </button>
                   )}
                   {cell.tool_id === 'param.space' && (

@@ -56,6 +56,11 @@ struct CohortCandidateFile {
   uint64_t bytes = 0;
 };
 
+// Load a flat 1D numeric vector from a .npy, .csv, .tsv, or .txt file (finite values only).
+bool load_numeric_vector_file(const std::string& path,
+                              std::vector<double>& out_vals,
+                              std::string* err = nullptr);
+
 // Recursively scans a cohort/BIDS directory for supported neuroimaging files and
 // infers subject IDs (e.g. `sub-01` from folder/filename tokens).
 std::vector<CohortCandidateFile> scan_cohort_directory(

@@ -1,6 +1,7 @@
 #include "workbench_session.hpp"
 
 #include "../app/job_manager.hpp"
+#include "../core/model_catalog_data.hpp"
 #include "dyn_tools.hpp"
 #include "fit_tools.hpp"
 #include "studio_tools.hpp"
@@ -451,10 +452,22 @@ void WorkbenchSession::register_workflow(WorkflowSpec spec) {
 }
 
 std::vector<ToolSpec> WorkbenchSession::list_tools(const std::string& category_filter) const {
-  if (category_filter.empty() || category_filter == "all") return tool_specs_;
+  const auto dyn_models = tvb_gui::all_model_catalog_names();
   std::vector<ToolSpec> out;
-  for (const auto& s : tool_specs_) {
-    if (s.category == category_filter) out.push_back(s);
+  for (auto s : tool_specs_) {
+    if (!category_filter.empty() && category_filter != "all" && s.category != category_filter) {
+      continue;
+    }
+    for (auto& p : s.params) {
+      if (p.kind == ParamKind::Enum && p.name == "model") {
+        for (const auto& mn : dyn_models) {
+          if (std::find(p.enum_choices.begin(), p.enum_choices.end(), mn) == p.enum_choices.end()) {
+            p.enum_choices.push_back(mn);
+          }
+        }
+      }
+    }
+    out.push_back(std::move(s));
   }
   return out;
 }

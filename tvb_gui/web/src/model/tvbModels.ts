@@ -9,6 +9,12 @@ export type ParamKind =
   | 'model_param'
   | 'datatype_ref';
 
+export interface ToolParamVisibleWhen {
+  param: string;
+  values: string[];
+  negate?: boolean;
+}
+
 export interface ToolParamSpec {
   name: string;
   label: string;
@@ -20,6 +26,34 @@ export interface ToolParamSpec {
   max: number;
   choices?: string[];
   datatype_filter?: string;
+  multiline?: boolean;
+  visible_when?: ToolParamVisibleWhen;
+}
+
+export function isParamVisible(
+  p: ToolParamSpec,
+  cellParams: Record<string, unknown>,
+  spec?: ToolSpec
+): boolean {
+  const vw = p.visible_when;
+  if (!vw || !vw.param) return true;
+  let cur: unknown = cellParams[vw.param];
+  if (cur === undefined && spec) {
+    const def = spec.params.find((sp) => sp.name === vw.param);
+    if (def) cur = def.default;
+  }
+  const curStr =
+    typeof cur === 'string'
+      ? cur
+      : typeof cur === 'boolean'
+        ? cur
+          ? 'true'
+          : 'false'
+        : cur === null || cur === undefined
+          ? ''
+          : String(cur);
+  const matched = vw.values.includes(curStr);
+  return vw.negate ? !matched : matched;
 }
 
 export interface ToolSpec {
@@ -93,9 +127,16 @@ export interface PlotHeatmap {
   diverging: boolean;
 }
 
+export interface PlotBadge {
+  label: string;
+  value: string;
+  color_rgba?: number;
+}
+
 export interface Plot2DScene {
   id: string;
   title: string;
+  tab_label?: string;
   x_label: string;
   y_label: string;
   x_min: number;
@@ -107,6 +148,7 @@ export interface Plot2DScene {
   polylines: PlotPolyline[];
   markers: PlotMarker[];
   arrows: PlotArrow[];
+  badges?: PlotBadge[];
 }
 
 export interface SessionCell {

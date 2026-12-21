@@ -294,6 +294,7 @@ export const App: React.FC = () => {
           compatibleSources={store.actions.compatibleSources}
           loadModelCatalog={store.actions.modelCatalogParams}
           onSetParam={(k, v) => store.actions.setCellParam(inspectedCell.id, k, v)}
+          onSetParams={(patch) => store.actions.setCellParams(inspectedCell.id, patch)}
           onSetBinding={(port, tgt) => store.actions.setCellBinding(inspectedCell.id, port, tgt)}
           onRun={() => store.actions.runCell(inspectedCell.id, true)}
           onClose={() => store.setSelectedCellId(null)}
@@ -325,6 +326,7 @@ export const App: React.FC = () => {
           cell={paramSpaceCell}
           axisIndex={paramSpaceTarget.axisIndex}
           loadSweepParams={store.actions.availableSweepParams}
+          loadModelCatalog={store.actions.modelCatalogParams}
           onSelect={(patch) => store.actions.setCellParams(paramSpaceCell.id, patch)}
           onClose={() => setParamSpaceTarget(null)}
         />

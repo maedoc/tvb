@@ -9,6 +9,7 @@
 #include <implot.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -27,6 +28,7 @@
 #include "../ui/theme.hpp"
 #include "../viz/gl_viewport.hpp"
 #include "../viz/plots_2d.hpp"
+#include "../workbench/dyn_tools.hpp"
 
 namespace tvb_gui {
 namespace workspaces {
@@ -147,13 +149,17 @@ struct SessionUiLocalState {
   char model_params_filter[128]{};
   std::vector<ModelParamEditRow> model_params_rows;
 
-  // Directory & File Browser Modal (for data.import_file)
+  // Directory & File Browser Modal (for data.import_file & mosaic.apply_heterogeneity map_file)
   bool show_file_picker = false;
   std::string file_picker_cell_id;
+  std::string file_picker_param_name = "path";
   std::string file_picker_dir;
   char file_picker_query[128]{};
   char file_picker_path_buf[4096]{};
   std::vector<FilePickerEntry> file_picker_entries;
+
+  // Multi-scene cells toggled into side-by-side 2-Up view
+  std::unordered_set<std::string> two_up_cells;
 
   // Cross-Session Project Library Modal
   bool show_library_modal = false;
@@ -220,6 +226,8 @@ void reset_session_ui_state(SessionUiLocalState& st) {
 
   st.show_file_picker = false;
   st.file_picker_cell_id.clear();
+  st.file_picker_param_name = "path";
+  st.two_up_cells.clear();
 
   st.show_rename_session_modal = false;
   st.show_rename_branch_modal = false;
@@ -257,7 +265,9 @@ void prune_ui_state_for_cell(SessionUiLocalState& st, const std::string& cell_id
   if (st.file_picker_cell_id == cell_id) {
     st.show_file_picker = false;
     st.file_picker_cell_id.clear();
+    st.file_picker_param_name = "path";
   }
+  st.two_up_cells.erase(cell_id);
 }
 
 bool is_disk_writing_tool(const std::string& tool_id) {
@@ -769,12 +779,73 @@ std::pair<double, double> read_param_space_axis_bounds(const app::AppContext& ct
   return resolve_param_space_axis_domain(ctx, cell, axis_idx);
 }
 
+std::vector<std::string> merged_enum_choices(const wb::ToolParamSpec& p) {
+  std::vector<std::string> out = p.enum_choices;
+  if (p.name == "model") {
+    for (const auto& mn : tvb_gui::all_model_catalog_names()) {
+      if (std::find(out.begin(), out.end(), mn) == out.end()) {
+        out.push_back(mn);
+      }
+    }
+  }
+  return out;
+}
+
+std::string resolve_active_model_name(const wb::SessionCell& cell);
+
+std::vector<ParamPickerEntry> discover_fit_params_for_cell(const app::AppContext& ctx,
+                                                           const wb::SessionCell& cell,
+                                                           bool include_none) {
+  std::vector<ParamPickerEntry> entries;
+  if (include_none) {
+    ParamPickerEntry none;
+    none.key = "none";
+    none.description = "(none — 1D inference)";
+    none.is_none = true;
+    entries.push_back(std::move(none));
+  }
+  entries.push_back({"coupling_scale", "Global projection coupling multiplier", 1.0, 0.1, 3.0, false});
+  entries.push_back({"cv", "Axonal conduction velocity (mm/ms)", 4.0, 1.0, 12.0, false});
+  std::string mname = resolve_active_model_name(cell);
+  auto mit = cell.input_bindings.find("mosaic_gid");
+  if (mit != cell.input_bindings.end() && !mit->second.empty()) {
+    if (mit->second.rfind("cell:", 0) == 0) {
+      if (const auto* src = ctx.session.find_cell(mit->second.substr(5))) {
+        if (src->payload.is_object() && src->payload.contains("mosaic_summary") &&
+            src->payload["mosaic_summary"].contains("subnets") &&
+            src->payload["mosaic_summary"]["subnets"].is_array() &&
+            !src->payload["mosaic_summary"]["subnets"].empty()) {
+          mname = src->payload["mosaic_summary"]["subnets"][0].value("model", mname);
+        }
+      }
+    } else if (ctx.dao) {
+      if (auto mos = ctx.dao->load_mosaic(mit->second); mos && !mos->subnets.empty()) {
+        mname = mos->subnets[0].model_name;
+      }
+    }
+  }
+  if (const auto* cat = find_model_entry(mname)) {
+    for (const auto& pm : cat->params) {
+      ParamPickerEntry e;
+      e.key = "model." + pm.name;
+      e.description = mname + "." + pm.name + (pm.doc.empty() ? "" : (" — " + pm.doc));
+      e.default_val = pm.default_val;
+      e.lo = (pm.hi > pm.lo) ? pm.lo : (pm.default_val - 2.0);
+      e.hi = (pm.hi > pm.lo) ? pm.hi : (pm.default_val + 2.0);
+      entries.push_back(std::move(e));
+    }
+  }
+  return entries;
+}
+
 void open_param_picker(app::AppContext& ctx, const std::string& cell_id,
                        const std::string& param_name) {
   const auto* cell = ctx.session.find_cell(cell_id);
   if (!cell) return;
-  const bool include_none = (param_name == "axis1_key");
-  auto entries = discover_available_params_for_cell(ctx, *cell, include_none);
+  const bool is_fit = (cell->tool_id.rfind("fit.", 0) == 0);
+  const bool include_none = (param_name == "axis1_key" || param_name == "param1_key");
+  auto entries = is_fit ? discover_fit_params_for_cell(ctx, *cell, include_none)
+                        : discover_available_params_for_cell(ctx, *cell, include_none);
   if (entries.empty()) {
     ctx.toast("No sweepable Mosaic parameters found yet — add a Mosaic subnetwork first");
     return;
@@ -1080,20 +1151,22 @@ void refresh_file_picker_entries() {
 }
 
 void open_file_picker(app::AppContext& ctx, const std::string& cell_id,
-                      const std::string& start_dir = "") {
+                      const std::string& start_dir = "",
+                      const std::string& param_name = "path") {
   const auto* cell = ctx.session.find_cell(cell_id);
   if (!cell) return;
   auto& st = ui_state();
   st.show_file_picker = true;
   st.file_picker_cell_id = cell_id;
+  st.file_picker_param_name = param_name.empty() ? "path" : param_name;
   st.file_picker_query[0] = '\0';
 
   std::error_code ec;
   fs::path dir;
   std::string cur_path;
-  if (cell->params.is_object() && cell->params.contains("path") &&
-      cell->params["path"].is_string()) {
-    cur_path = cell->params["path"].get<std::string>();
+  if (cell->params.is_object() && cell->params.contains(st.file_picker_param_name) &&
+      cell->params[st.file_picker_param_name].is_string()) {
+    cur_path = cell->params[st.file_picker_param_name].get<std::string>();
   }
   std::snprintf(st.file_picker_path_buf, sizeof(st.file_picker_path_buf), "%s", cur_path.c_str());
 
@@ -1145,16 +1218,21 @@ void submit_file_picker_path(app::AppContext& ctx, const std::string& raw_path) 
   }
 
   const std::string cid = st.file_picker_cell_id;
+  const std::string pname = st.file_picker_param_name.empty() ? "path" : st.file_picker_param_name;
   st.show_file_picker = false;
   if (!cid.empty() && !path.empty() && ctx.session.find_cell(cid) != nullptr) {
-    ctx.session.set_cell_param(cid, "path", path);
-    if (const auto* c = ctx.session.find_cell(cid)) {
-      if (c->state != wb::CellState::Clean) {
-        ctx.session.run_cell(cid, /*cascade_downstream=*/true, /*force_sync=*/false);
+    ctx.session.set_cell_param(cid, pname, path);
+    if (pname == "path") {
+      if (const auto* c = ctx.session.find_cell(cid)) {
+        if (c->state != wb::CellState::Clean) {
+          ctx.session.run_cell(cid, /*cascade_downstream=*/true, /*force_sync=*/false);
+        }
       }
+      ctx.toast("Importing: " + fs::path(path).filename().string());
+    } else {
+      ctx.toast("Selected " + pname + ": " + fs::path(path).filename().string());
     }
     ctx.refresh_project_state();
-    ctx.toast("Importing: " + fs::path(path).filename().string());
   }
 }
 
@@ -1403,6 +1481,24 @@ void set_model_param_cleanly(app::AppContext& ctx, const wb::SessionCell& cell,
       if (bound_model.empty() || bound_model != chosen_model) {
         patch["apply_dyn"] = false;
         disabled_dyn_toast = true;
+      }
+    }
+  } else if (cell.tool_id.rfind("fit.", 0) == 0) {
+    if (const auto* entry = find_model_entry(chosen_model); entry && !entry->params.empty()) {
+      auto has_param = [&](const std::string& p) {
+        for (const auto& pm : entry->params) {
+          if (pm.name == p) return true;
+        }
+        return false;
+      };
+      const std::string first_p = entry->params[0].name;
+      for (const char* k : {"param0_key", "param_path"}) {
+        if (cell.params.is_object() && cell.params.contains(k) && cell.params[k].is_string()) {
+          const std::string cur = cell.params[k].get<std::string>();
+          if (cur.rfind("model.", 0) == 0 && !has_param(cur.substr(6))) {
+            patch[k] = "model." + first_p;
+          }
+        }
       }
     }
   }
@@ -1919,7 +2015,9 @@ void render_left_sidebar(app::AppContext& ctx, float width, float height) {
 
   // A. BRANCHES
   ImGui::TextColored(pal.secondary, "BRANCHES");
-  ImGui::SameLine(std::max(100.0f, ImGui::GetContentRegionAvail().x - 36.0f));
+  const float fork_btn_w =
+      ImGui::CalcTextSize("+Fork").x + ImGui::GetStyle().FramePadding.x * 2.0f + 8.0f;
+  ImGui::SameLine(std::max(84.0f, ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - fork_btn_w));
   if (ImGui::SmallButton("+Fork##lfork")) {
     fork_after_cell(ctx, ctx.focused_cell_id);
   }
@@ -2370,7 +2468,8 @@ const wb::ToolParamSpec* find_param_spec(const wb::ToolSpec& spec, const std::st
 void render_enum_chip(app::AppContext& ctx, const wb::SessionCell& cell,
                       const wb::ToolParamSpec& p, const std::function<void(float)>& place_chip,
                       float width = 136.0f) {
-  if (p.enum_choices.empty()) return;
+  const auto choices = merged_enum_choices(p);
+  if (choices.empty()) return;
   const bool use_resolved_model =
       (p.name == "model" &&
        (cell.tool_id == "model.configure" || cell.tool_id == "mosaic.add_subnetwork" ||
@@ -2381,13 +2480,13 @@ void render_enum_chip(app::AppContext& ctx, const wb::SessionCell& cell,
           : ((cell.params.is_object() && cell.params.contains(p.name) && cell.params[p.name].is_string())
                  ? cell.params[p.name].get<std::string>()
                  : (p.default_value.is_string() ? p.default_value.get<std::string>()
-                                                : p.enum_choices.front()));
+                                                : choices.front()));
   place_chip(width + 10.0f);
   ImGui::PushID(("ec_" + p.name).c_str());
   ImGui::SetNextItemWidth(width);
   const std::string preview = short_param_label(p.name) + ": " + (cur.empty() ? "all" : cur);
   if (ImGui::BeginCombo("##e", preview.c_str())) {
-    for (const auto& ch : p.enum_choices) {
+    for (const auto& ch : choices) {
       const std::string clbl = ch.empty() ? "(all)" : ch;
       if (ImGui::Selectable((clbl + "##" + ch).c_str(), ch == cur)) {
         ctx.focused_cell_id = cell.id;
@@ -2396,6 +2495,11 @@ void render_enum_chip(app::AppContext& ctx, const wb::SessionCell& cell,
         } else if (cell.tool_id == "model.configure" && p.name == "preset") {
           ctx.session.set_cell_params(
               cell.id, json{{"preset", ch}, {"label", ""}, {"params", json::object()}});
+          ctx.refresh_project_state();
+        } else if (cell.tool_id == "model.custom_expr" && p.name == "preset") {
+          const json pp = wb::custom_expr_preset_params(ch);
+          if (pp.is_object() && !pp.empty()) ctx.session.set_cell_params(cell.id, pp);
+          else ctx.session.set_cell_param(cell.id, "preset", ch);
           ctx.refresh_project_state();
         } else {
           ctx.session.set_cell_param(cell.id, p.name, ch);
@@ -3075,6 +3179,7 @@ void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is
         for (const auto& p : spec->params) {
           if (chips_drawn >= kMaxInlineChips) break;
           if (p.kind != wb::ParamKind::DatatypeRef) continue;
+          if (!wb::is_param_visible(p, cell.params, spec)) continue;
           render_binding_chip(ctx, cell, p, place_chip);
           ++chips_drawn;
         }
@@ -3082,6 +3187,7 @@ void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is
         // 2b. ToolSpec Float / Int / Enum / Bool inline controls
         for (const auto& p : spec->params) {
           if (chips_drawn >= kMaxInlineChips) break;
+          if (!wb::is_param_visible(p, cell.params, spec)) continue;
           if (p.kind == wb::ParamKind::Float && p.has_range && p.max_val > p.min_val) {
             render_float_chip(ctx, cell, p, place_chip, 130.0f);
             ++chips_drawn;
@@ -3089,12 +3195,26 @@ void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is
             render_int_chip(ctx, cell, p, place_chip, 124.0f);
             ++chips_drawn;
           } else if (p.kind == wb::ParamKind::Enum && !p.enum_choices.empty()) {
-            render_enum_chip(ctx, cell, p, place_chip, 134.0f);
+            const float ew = (p.name == "preset" || p.name == "model") ? 192.0f : 164.0f;
+            render_enum_chip(ctx, cell, p, place_chip, ew);
             ++chips_drawn;
           } else if (p.kind == wb::ParamKind::Bool) {
             render_bool_chip(ctx, cell, p, place_chip);
             ++chips_drawn;
           }
+        }
+        if (cell.tool_id == "fit.bayesian_posterior") {
+          place_chip(180.0f);
+          if (ImGui::SmallButton("Pick P0...")) open_param_picker(ctx, cell.id, "param0_key");
+          ImGui::SameLine(0.0f, 4.0f);
+          if (ImGui::SmallButton("Pick P1...")) open_param_picker(ctx, cell.id, "param1_key");
+        } else if (cell.tool_id == "model.custom_expr") {
+          place_chip(160.0f);
+          if (ImGui::SmallButton("Edit ODEs in Inspector")) ctx.focused_cell_id = cell.id;
+        } else if (cell.tool_id == "mosaic.apply_heterogeneity" &&
+                   cell.params.value("gradient_source", std::string()) == "CustomFile") {
+          place_chip(130.0f);
+          if (ImGui::SmallButton("Load Map...")) open_file_picker(ctx, cell.id, "", "map_file");
         }
       }
     }
@@ -3105,21 +3225,25 @@ void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is
       if (cell.tool_id == "viz.brain") {
         render_viz_brain_in_cell(ctx, cell);
       } else if (!cell.scenes.empty()) {
+        auto& st = ui_state();
         int sidx = std::clamp(cell.active_scene_idx, 0, static_cast<int>(cell.scenes.size()) - 1);
+        const bool is_two_up = (cell.scenes.size() >= 2u && st.two_up_cells.count(cell.id) > 0);
         if (cell.scenes.size() > 1u) {
           for (int i = 0; i < static_cast<int>(cell.scenes.size()); ++i) {
-            if (i > 0) ImGui::SameLine();
-            const bool act = (i == sidx);
+            if (i > 0) ImGui::SameLine(0.0f, 4.0f);
+            const bool act = (i == sidx) || (is_two_up && i == (sidx + 1) % static_cast<int>(cell.scenes.size()));
             if (act) {
               ImGui::PushStyleColor(ImGuiCol_Button,
                                     ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.30f));
               ImGui::PushStyleColor(ImGuiCol_Border, pal.accent);
             }
-            const std::string tlbl = "[" + std::to_string(i + 1) + "] " +
-                                     (cell.scenes[static_cast<size_t>(i)].title.empty()
-                                          ? ("Scene " + std::to_string(i + 1))
-                                          : cell.scenes[static_cast<size_t>(i)].title) +
-                                     "##sc_" + std::to_string(i);
+            const auto& tab_sc = cell.scenes[static_cast<size_t>(i)];
+            const std::string short_lbl = !tab_sc.tab_label.empty()
+                                              ? tab_sc.tab_label
+                                              : (tab_sc.title.empty()
+                                                     ? ("Scene " + std::to_string(i + 1))
+                                                     : trunc_str(tab_sc.title, 24));
+            const std::string tlbl = std::to_string(i + 1) + ":" + short_lbl + "##sc_" + std::to_string(i);
             if (ImGui::SmallButton(tlbl.c_str())) {
               sidx = i;
               if (auto* cm = ctx.session.find_cell_mut(cell.id)) {
@@ -3128,27 +3252,72 @@ void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is
             }
             if (act) ImGui::PopStyleColor(2);
           }
+          ImGui::SameLine(0.0f, 10.0f);
+          if (is_two_up) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.secondary.x, pal.secondary.y, pal.secondary.z, 0.30f));
+          }
+          if (ImGui::SmallButton(is_two_up ? "[1-Up]" : "[2-Up]")) {
+            if (is_two_up) st.two_up_cells.erase(cell.id);
+            else st.two_up_cells.insert(cell.id);
+          }
+          if (is_two_up) ImGui::PopStyleColor();
         }
-        const auto& sc = cell.scenes[static_cast<size_t>(sidx)];
-        const float plot_h = is_focused ? 280.0f : 210.0f;
-        const std::string pid = "plot_" + cell.id + "_" + std::to_string(sidx);
-        viz::render_plot2d_scene(pid.c_str(), sc, plot_h);
+        auto draw_scene_badges = [&](const wb::Plot2DScene& sc_b) {
+          if (sc_b.badges.empty()) return;
+          for (size_t bi = 0; bi < sc_b.badges.size(); ++bi) {
+            if (bi > 0) ImGui::SameLine(0.0f, 6.0f);
+            const auto& bg = sc_b.badges[bi];
+            const ImVec4 bc(((bg.color_rgba >> 24) & 0xFFu) / 255.0f,
+                          ((bg.color_rgba >> 16) & 0xFFu) / 255.0f,
+                          ((bg.color_rgba >> 8) & 0xFFu) / 255.0f, 1.0f);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(bc.x, bc.y, bc.z, 0.16f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(bc.x, bc.y, bc.z, 0.24f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(bc.x, bc.y, bc.z, 0.65f));
+            ImGui::PushStyleColor(ImGuiCol_Text, bc);
+            const std::string bl = bg.label + ": " + bg.value + "##bdg_" + std::to_string(bi);
+            ImGui::SmallButton(bl.c_str());
+            ImGui::PopStyleColor(4);
+          }
+        };
+        const float plot_h = is_focused ? 270.0f : 205.0f;
+        if (is_two_up) {
+          const int sidx2 = (sidx + 1) % static_cast<int>(cell.scenes.size());
+          if (ImGui::BeginTable(("##2up_" + cell.id).c_str(), 2, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextRow();
+            for (int col = 0; col < 2; ++col) {
+              const int idx = (col == 0) ? sidx : sidx2;
+              ImGui::TableSetColumnIndex(col);
+              const auto& sc_c = cell.scenes[static_cast<size_t>(idx)];
+              if (col == 0) draw_scene_badges(sc_c);
+              else if (!sc_c.badges.empty()) ImGui::Dummy(ImVec2(0.0f, ImGui::GetFrameHeight()));
+              const std::string pid = "plot_" + cell.id + "_" + std::to_string(idx);
+              viz::render_plot2d_scene(pid.c_str(), sc_c, plot_h);
+            }
+            ImGui::EndTable();
+          }
+        } else {
+          const auto& sc = cell.scenes[static_cast<size_t>(sidx)];
+          draw_scene_badges(sc);
+          const std::string pid = "plot_" + cell.id + "_" + std::to_string(sidx);
+          viz::render_plot2d_scene(pid.c_str(), sc, plot_h);
 
-        if (!sc.markers.empty()) {
-          std::string msum = "Markers: ";
-          const size_t nshow = std::min<size_t>(sc.markers.size(), 6u);
-          for (size_t i = 0; i < nshow; ++i) {
-            const auto& m = sc.markers[i];
-            if (i > 0) msum += "  \xC2\xB7  ";
-            char mb[96];
-            std::snprintf(mb, sizeof(mb), "%s (%.3g, %.3g)",
-                          m.label.empty() ? "pt" : m.label.c_str(), m.x, m.y);
-            msum += mb;
+          if (!sc.markers.empty()) {
+            std::string msum = "Markers: ";
+            size_t shown = 0;
+            for (const auto& m : sc.markers) {
+              if (m.label.empty() || m.tag == "label_mean" || m.tag == "label_truth") continue;
+              if (shown >= 6u) {
+                msum += "  (+" + std::to_string(sc.markers.size() - shown) + " more)";
+                break;
+              }
+              if (shown > 0) msum += "  \xC2\xB7  ";
+              char mb[96];
+              std::snprintf(mb, sizeof(mb), "%s (%.3g, %.3g)", m.label.c_str(), m.x, m.y);
+              msum += mb;
+              ++shown;
+            }
+            if (shown > 0) ImGui::TextColored(pal.text_dim, "%s", msum.c_str());
           }
-          if (sc.markers.size() > nshow) {
-            msum += "  (+" + std::to_string(sc.markers.size() - nshow) + " more)";
-          }
-          ImGui::TextColored(pal.text_dim, "%s", msum.c_str());
         }
       } else {
         if (!cell.summary.empty()) {
@@ -3584,7 +3753,9 @@ void render_right_inspector(app::AppContext& ctx, float width, float height) {
       (cell->tool_id == "model.configure" || cell->tool_id == "mosaic.add_subnetwork" ||
        cell->tool_id.rfind("dyn.", 0) == 0);
   if (has_model_params_popup || cell->tool_id == "mosaic.add_subnetwork" ||
-      cell->tool_id == "data.import_file" || cell->tool_id == "param.space") {
+      cell->tool_id == "data.import_file" || cell->tool_id == "param.space" ||
+      cell->tool_id.rfind("fit.", 0) == 0 ||
+      cell->tool_id == "mosaic.apply_heterogeneity") {
     ImGui::Spacing();
     if (has_model_params_popup) {
       ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.22f));
@@ -3608,6 +3779,19 @@ void render_right_inspector(app::AppContext& ctx, float width, float height) {
       if (ImGui::SmallButton("Pick Axis 0...")) open_param_picker(ctx, cell->id, "axis0_key");
       ImGui::SameLine();
       if (ImGui::SmallButton("Pick Axis 1...")) open_param_picker(ctx, cell->id, "axis1_key");
+    }
+    if (cell->tool_id == "fit.bayesian_posterior") {
+      if (ImGui::SmallButton("Pick Param 0...")) open_param_picker(ctx, cell->id, "param0_key");
+      ImGui::SameLine();
+      if (ImGui::SmallButton("Pick Param 1...")) open_param_picker(ctx, cell->id, "param1_key");
+    } else if (cell->tool_id == "fit.run_adjoint" || cell->tool_id == "fit.score_sweep") {
+      if (ImGui::SmallButton("Pick Fit Param...")) open_param_picker(ctx, cell->id, "param_path");
+    }
+    if (cell->tool_id == "mosaic.apply_heterogeneity" &&
+        cell->params.value("gradient_source", std::string()) == "CustomFile") {
+      if (ImGui::SmallButton("Browse Map File (.npy/.csv)...")) {
+        open_file_picker(ctx, cell->id, "", "map_file");
+      }
     }
   }
 
@@ -3633,6 +3817,7 @@ void render_right_inspector(app::AppContext& ctx, float width, float height) {
       ImGui::TextColored(pal.secondary, "INPUT BINDINGS");
       for (const auto& p : spec->params) {
         if (p.kind != wb::ParamKind::DatatypeRef) continue;
+        if (!wb::is_param_visible(p, cell->params, spec)) continue;
         std::string bound;
         if (auto it = cell->input_bindings.find(p.name); it != cell->input_bindings.end()) {
           bound = it->second;
@@ -3754,6 +3939,11 @@ void render_right_inspector(app::AppContext& ctx, float width, float height) {
     auto& st = ui_state();
     for (const auto& p : spec->params) {
       if (p.kind == wb::ParamKind::DatatypeRef) continue;
+      if (!wb::is_param_visible(p, cell->params, spec)) continue;
+      if (cell->tool_id == "dyn.prc_and_poincare" &&
+          (p.name == "param_name" || p.name == "param_value")) {
+        continue;
+      }
       ImGui::PushID(("tp_" + p.name).c_str());
 
       if (p.kind == wb::ParamKind::Float) {
@@ -3797,6 +3987,63 @@ void render_right_inspector(app::AppContext& ctx, float width, float height) {
           ImGui::SetNextItemWidth(-1.0f);
           if (ImGui::InputFloat("##fi", &v, 0.0f, 0.0f, "%.4g")) {
             ctx.session.set_cell_param(cell->id, p.name, static_cast<double>(v));
+            ctx.refresh_project_state();
+          }
+        }
+      } else if (p.kind == wb::ParamKind::Int &&
+                 cell->tool_id == "mosaic.apply_heterogeneity" && p.name == "subnet_idx") {
+        const int cur_sn = cell->params.value("subnet_idx", 0);
+        std::vector<std::pair<int, std::string>> sn_opts;
+        auto mit = cell->input_bindings.find("mosaic_gid");
+        if (mit != cell->input_bindings.end() && mit->second.rfind("cell:", 0) == 0) {
+          if (const auto* src = ctx.session.find_cell(mit->second.substr(5))) {
+            if (src->payload.contains("mosaic_summary") &&
+                src->payload["mosaic_summary"].contains("subnets") &&
+                src->payload["mosaic_summary"]["subnets"].is_array()) {
+              const auto& subs = src->payload["mosaic_summary"]["subnets"];
+              for (int i = 0; i < static_cast<int>(subs.size()); ++i) {
+                const auto& sn = subs[static_cast<size_t>(i)];
+                char lbl[160];
+                std::snprintf(lbl, sizeof(lbl), "s%d: %s (%s, %zu n)", i,
+                              sn.value("name", std::string("subnet")).c_str(),
+                              sn.value("model", std::string("?")).c_str(),
+                              sn.value("n_nodes", size_t(0)));
+                sn_opts.emplace_back(i, lbl);
+              }
+            }
+          }
+        } else if (ctx.dao && mit != cell->input_bindings.end() && !mit->second.empty()) {
+          if (auto mos = ctx.dao->load_mosaic(mit->second)) {
+            for (int i = 0; i < static_cast<int>(mos->subnets.size()); ++i) {
+              const auto& sn = mos->subnets[static_cast<size_t>(i)];
+              char lbl[160];
+              std::snprintf(lbl, sizeof(lbl), "s%d: %s (%s, %zu n)", i,
+                            sn.name.c_str(), sn.model_name.c_str(), sn.node_indices.size());
+              sn_opts.emplace_back(i, lbl);
+            }
+          }
+        }
+        ImGui::Text("%s", p.label.c_str());
+        if (!sn_opts.empty()) {
+          std::string preview = "s" + std::to_string(cur_sn);
+          for (const auto& [idx, lbl] : sn_opts) {
+            if (idx == cur_sn) { preview = lbl; break; }
+          }
+          ImGui::SetNextItemWidth(-1.0f);
+          if (ImGui::BeginCombo("##het_sn", preview.c_str())) {
+            for (const auto& [idx, lbl] : sn_opts) {
+              if (ImGui::Selectable(lbl.c_str(), idx == cur_sn)) {
+                ctx.session.set_cell_param(cell->id, "subnet_idx", idx);
+                ctx.refresh_project_state();
+              }
+            }
+            ImGui::EndCombo();
+          }
+        } else {
+          int v = cur_sn;
+          ImGui::SetNextItemWidth(-1.0f);
+          if (ImGui::SliderInt("##iv", &v, 0, 16)) {
+            ctx.session.set_cell_param(cell->id, p.name, v);
             ctx.refresh_project_state();
           }
         }
@@ -3855,6 +4102,7 @@ void render_right_inspector(app::AppContext& ctx, float width, float height) {
           ctx.refresh_project_state();
         }
       } else if (p.kind == wb::ParamKind::Enum && !p.enum_choices.empty()) {
+        const auto choices = merged_enum_choices(p);
         const bool use_resolved_model =
             (p.name == "model" &&
              (cell->tool_id == "model.configure" || cell->tool_id == "mosaic.add_subnetwork" ||
@@ -3865,11 +4113,11 @@ void render_right_inspector(app::AppContext& ctx, float width, float height) {
                 : ((cell->params.is_object() && cell->params.contains(p.name) && cell->params[p.name].is_string())
                        ? cell->params[p.name].get<std::string>()
                        : (p.default_value.is_string() ? p.default_value.get<std::string>()
-                                                      : p.enum_choices.front()));
+                                                      : choices.front()));
         ImGui::Text("%s", p.label.c_str());
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::BeginCombo("##ec", cur.empty() ? "(all)" : cur.c_str())) {
-          for (const auto& ch : p.enum_choices) {
+          for (const auto& ch : choices) {
             const std::string clbl = ch.empty() ? "(all)" : ch;
             if (ImGui::Selectable((clbl + "##" + ch).c_str(), ch == cur)) {
               if (p.name == "model") {
@@ -3877,6 +4125,11 @@ void render_right_inspector(app::AppContext& ctx, float width, float height) {
               } else if (cell->tool_id == "model.configure" && p.name == "preset") {
                 ctx.session.set_cell_params(
                     cell->id, json{{"preset", ch}, {"label", ""}, {"params", json::object()}});
+                ctx.refresh_project_state();
+              } else if (cell->tool_id == "model.custom_expr" && p.name == "preset") {
+                const json pp = wb::custom_expr_preset_params(ch);
+                if (pp.is_object() && !pp.empty()) ctx.session.set_cell_params(cell->id, pp);
+                else ctx.session.set_cell_param(cell->id, "preset", ch);
                 ctx.refresh_project_state();
               } else {
                 ctx.session.set_cell_param(cell->id, p.name, ch);
@@ -3920,9 +4173,69 @@ void render_right_inspector(app::AppContext& ctx, float width, float height) {
             }
             ImGui::EndCombo();
           }
+        } else if (cell->tool_id == "mosaic.apply_heterogeneity" && p.name == "param_name") {
+          std::string sn_model;
+          const int sn_idx = cell->params.value("subnet_idx", 0);
+          auto mit = cell->input_bindings.find("mosaic_gid");
+          if (mit != cell->input_bindings.end() && mit->second.rfind("cell:", 0) == 0) {
+            if (const auto* src = ctx.session.find_cell(mit->second.substr(5))) {
+              if (src->payload.contains("mosaic_summary") &&
+                  src->payload["mosaic_summary"].contains("subnets") &&
+                  src->payload["mosaic_summary"]["subnets"].is_array()) {
+                const auto& subs = src->payload["mosaic_summary"]["subnets"];
+                if (sn_idx >= 0 && sn_idx < static_cast<int>(subs.size())) {
+                  sn_model = subs[static_cast<size_t>(sn_idx)].value("model", std::string());
+                }
+              }
+            }
+          } else if (ctx.dao && mit != cell->input_bindings.end() && !mit->second.empty()) {
+            if (auto mos = ctx.dao->load_mosaic(mit->second)) {
+              if (sn_idx >= 0 && sn_idx < static_cast<int>(mos->subnets.size())) {
+                sn_model = mos->subnets[static_cast<size_t>(sn_idx)].model_name;
+              }
+            }
+          }
+          const ModelCatalogEntry* het_entry = sn_model.empty() ? nullptr : find_model_entry(sn_model);
+          if (het_entry && !het_entry->params.empty()) {
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::BeginCombo("##het_pc", cur.empty() ? "(default)" : cur.c_str())) {
+              for (const auto& pm : het_entry->params) {
+                char plbl[128];
+                std::snprintf(plbl, sizeof(plbl), "%s (def=%.3g)", pm.name.c_str(), pm.default_val);
+                if (ImGui::Selectable(plbl, pm.name == cur)) {
+                  ctx.session.set_cell_param(cell->id, "param_name", pm.name);
+                  ctx.refresh_project_state();
+                }
+              }
+              ImGui::EndCombo();
+            }
+          } else {
+            render_inline_text_param(ctx, *cell, p.name, p.label.c_str(), -1.0f, "insp", false);
+          }
+        } else if (p.multiline) {
+          const std::string buf_key = cell->id + ":insp_ml:" + p.name;
+          auto& buf_str = st.inline_text_bufs[buf_key];
+          if (buf_str.empty() && !cur.empty()) buf_str = cur;
+          static std::array<char, 8192> ml_buf{};
+          std::snprintf(ml_buf.data(), ml_buf.size(), "%s", buf_str.c_str());
+          if (ImGui::InputTextMultiline("##ml", ml_buf.data(), ml_buf.size(),
+                                        ImVec2(-1.0f, 120.0f),
+                                        ImGuiInputTextFlags_AllowTabInput)) {
+            buf_str = ml_buf.data();
+          }
+          if (ImGui::SmallButton("Apply & Compile Equations")) {
+            ctx.session.set_cell_param(cell->id, p.name, buf_str);
+            ctx.session.run_cell(cell->id, /*cascade_downstream=*/true, /*force_sync=*/false);
+            ctx.refresh_project_state();
+          }
         } else {
           render_inline_text_param(ctx, *cell, p.name, p.label.c_str(), -1.0f, "insp",
                                    cell->tool_id == "data.import_file" && p.name == "path");
+          if (cell->tool_id == "mosaic.apply_heterogeneity" && p.name == "map_file") {
+            if (ImGui::SmallButton("Browse Map File (.npy/.csv)...##mpf")) {
+              open_file_picker(ctx, cell->id, "", "map_file");
+            }
+          }
         }
       }
 
@@ -3933,6 +4246,40 @@ void render_right_inspector(app::AppContext& ctx, float width, float height) {
       }
       ImGui::Spacing();
       ImGui::PopID();
+    }
+
+    // Fixed State Slice sliders for >2D models in dyn.phase_plane_2d
+    if (cell->tool_id == "dyn.phase_plane_2d") {
+      if (const auto* entry = find_model_entry(resolve_active_model_name(*cell));
+          entry && entry->svar_names.size() > 2u) {
+        const int sx = cell->params.value("state_x", 0);
+        const int sy = cell->params.value("state_y", 1);
+        json sv_obj = (cell->params.contains("slice_values") && cell->params["slice_values"].is_object())
+                          ? cell->params["slice_values"]
+                          : json::object();
+        ImGui::Separator();
+        ImGui::TextColored(pal.accent, "Fixed State Slice (>2D)");
+        for (size_t si = 0; si < entry->svar_names.size(); ++si) {
+          if (static_cast<int>(si) == sx || static_cast<int>(si) == sy) continue;
+          const std::string& sn = entry->svar_names[si];
+          const float slo = (si < entry->svar_lo.size()) ? static_cast<float>(entry->svar_lo[si]) : -2.5f;
+          const float shi = (si < entry->svar_hi.size() && entry->svar_hi[si] > slo)
+                                ? static_cast<float>(entry->svar_hi[si])
+                                : (slo + 5.0f);
+          float v = sv_obj.contains(sn) && sv_obj[sn].is_number()
+                        ? static_cast<float>(sv_obj[sn].get<double>())
+                        : (0.5f * (slo + shi));
+          ImGui::PushID(("sl_" + sn).c_str());
+          ImGui::SetNextItemWidth(-1.0f);
+          const std::string fmt = sn + " = %.3g";
+          if (ImGui::SliderFloat("##slv", &v, slo, shi, fmt.c_str())) {
+            sv_obj[sn] = static_cast<double>(v);
+            ctx.session.set_cell_param(cell->id, "slice_values", sv_obj);
+            ctx.refresh_project_state();
+          }
+          ImGui::PopID();
+        }
+      }
     }
   }
 

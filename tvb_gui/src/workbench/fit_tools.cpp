@@ -1143,9 +1143,12 @@ ToolSpec spec_fit_bayesian_posterior() {
        {"trajectory", "fc", "mean", "std"}, ""},
       {"param0_key", "Parameter 0", ParamKind::String, "model.<name>, coupling_scale, or cv", "model.a", 0, 0, false, {}, ""},
       {"param1_key", "Parameter 1 (optional)", ParamKind::String, "Second parameter or 'none' for 1D", "coupling_scale", 0, 0, false, {}, ""},
-      {"prior_sigma", "Prior Sigma", ParamKind::Float, "Standard deviation in unconstrained space", 1.5, 0.2, 10.0, true, {}, ""},
+      {"prior_family", "Prior Family", ParamKind::Enum, "Prior distribution family in constrained parameter space", "Gaussian", 0, 0, false,
+       {"Gaussian", "Laplace", "RegularizedHorseshoe"}, ""},
+      {"prior_sigma", "Prior Sigma", ParamKind::Float, "Standard deviation / scale multiplier", 1.5, 0.2, 10.0, true, {}, ""},
       {"n_draws", "Posterior Draws", ParamKind::Int, "Number of posterior samples to emit", 120, 20, 1000, true, {}, ""},
-      {"n_chains", "Chains / Paths", ParamKind::Int, "Markov chains (NUTS) or paths (Pathfinder)", 2, 1, 8, true, {}, ""},
+      {"n_chains", "Chains / Paths", ParamKind::Int, "Markov chains (NUTS) or paths (Pathfinder/Multi-Start)", 2, 1, 8, true, {}, "",
+       false, "method", {"Pathfinder", "NUTS", "MultiStartLBFGS"}, false},
       {"max_iters", "Max Iters / Warmup", ParamKind::Int, "Max L-BFGS iterations or NUTS warmup steps", 35, 10, 300, true, {}, ""},
       {"seed", "Seed", ParamKind::Int, "Deterministic Philox4x32 seed", 42, 0, 1000000, true, {}, ""},
   };
@@ -1161,6 +1164,7 @@ ToolResult run_fit_bayesian_posterior(const WorkbenchContext& ctx,
   try {
     const std::string method = req.value("method", std::string("Laplace"));
     const std::string target_kind = req.value("target_kind", std::string("trajectory"));
+    const std::string prior_family = req.value("prior_family", std::string("Gaussian"));
     const double prior_sigma = std::clamp(req.value("prior_sigma", 1.5), 0.2, 10.0);
     const int n_draws = std::clamp(req.value("n_draws", 120), 20, 1000);
     const int n_chains = std::clamp(req.value("n_chains", 2), 1, 8);
@@ -1252,14 +1256,26 @@ ToolResult run_fit_bayesian_posterior(const WorkbenchContext& ctx,
       slots.push_back(std::move(slot));
 
       tvb::fit::bayes::CppFitPriorSpec ps;
-      ps.kind = tvb::fit::bayes::CppFitPriorKind::Gaussian;
       ps.theta_start = z_cursor;
       ps.theta_len = 1;
       ps.weight = 1.0;
       const double mid = 0.5 * (lo + hi);
       const double span_sd = std::max(1e-3, 0.25 * (hi - lo) * prior_sigma);
-      ps.vec_a = {mid};
-      ps.vec_b = {span_sd};
+      if (prior_family == "Laplace") {
+        ps.kind = tvb::fit::bayes::CppFitPriorKind::Laplace;
+        ps.vec_a = {mid};
+        ps.vec_b = {span_sd};
+        ps.scalar_a = 1e-3;
+      } else if (prior_family == "RegularizedHorseshoe") {
+        ps.kind = tvb::fit::bayes::CppFitPriorKind::HorseshoeCollapsed;
+        ps.scalar_a = std::max(1e-3, 0.25 * span_sd);  // tau
+        ps.scalar_b = std::max(1e-2, span_sd);          // c_slab
+        ps.scalar_c = 0.0;                              // alpha
+      } else {
+        ps.kind = tvb::fit::bayes::CppFitPriorKind::Gaussian;
+        ps.vec_a = {mid};
+        ps.vec_b = {span_sd};
+      }
       priors.push_back(std::move(ps));
 
       param_names.push_back(mapped);
@@ -1502,45 +1518,108 @@ ToolResult run_fit_bayesian_posterior(const WorkbenchContext& ctx,
       }
     }
 
-    // Scene 1: Marginal credible intervals forest plot
+    // Scene 1: Marginal credible intervals forest plot with non-overlapping labels & diagnostic badges
     Plot2DScene sc_forest;
     sc_forest.id = "posterior_forest";
     sc_forest.title = method + " Posterior Marginals (90% CI)";
+    sc_forest.tab_label = "90% CI Forest";
     sc_forest.x_label = "Parameter Value";
-    sc_forest.y_label = "Parameter Index";
+    sc_forest.y_label = "Parameter";
+    sc_forest.badges.push_back({"Method", method, 0x38BDF8FFu});
+    sc_forest.badges.push_back({"Prior", prior_family, 0xA855F7FFu});
+    sc_forest.badges.push_back({"Draws", std::to_string(n_out_draws), 0x94A3B8FFu});
+    auto fmt_diag = [](double v, const char* fmt = "%.2f") {
+      char buf[48];
+      std::snprintf(buf, sizeof(buf), fmt, v);
+      return std::string(buf);
+    };
+    if (std::isfinite(log_evidence)) {
+      sc_forest.badges.push_back({"logZ", fmt_diag(log_evidence), 0x22C55EFFu});
+    }
+    if (std::isfinite(elbo)) {
+      sc_forest.badges.push_back({"ELBO", fmt_diag(elbo), 0x22C55EFFu});
+    }
+    if (std::isfinite(pareto_k)) {
+      const uint32_t pk_col =
+          (pareto_k < 0.5) ? 0x22C55EFFu : ((pareto_k < 0.7) ? 0xF59E0BFFu : 0xEF4444FFu);
+      sc_forest.badges.push_back({"Pareto-k", fmt_diag(pareto_k), pk_col});
+    }
+    if (!rhat_vec.empty()) {
+      double max_rh = 0.0;
+      for (double v : rhat_vec) {
+        if (std::isfinite(v)) max_rh = std::max(max_rh, v);
+      }
+      if (max_rh > 0.0) {
+        sc_forest.badges.push_back({"Rhat", fmt_diag(max_rh, "%.3f"),
+                                    max_rh < 1.05 ? 0x22C55EFFu : 0xF59E0BFFu});
+      }
+    }
+    if (!ess_bulk_vec.empty()) {
+      double min_ess = 1e30;
+      for (double v : ess_bulk_vec) {
+        if (std::isfinite(v)) min_ess = std::min(min_ess, v);
+      }
+      if (min_ess < 1e29) {
+        sc_forest.badges.push_back({"ESS", fmt_diag(min_ess, "%.0f"), 0x38BDF8FFu});
+      }
+    }
+    if (method == "NUTS") {
+      sc_forest.badges.push_back({"Div", std::to_string(total_div),
+                                  total_div == 0 ? 0x22C55EFFu : 0xEF4444FFu});
+    }
+
     double xmin = 1e30, xmax = -1e30;
     for (int j = 0; j < z_cursor; ++j) {
       xmin = std::min({xmin, prd.posterior_q05[j], truth_thetas[j]});
       xmax = std::max({xmax, prd.posterior_q95[j], truth_thetas[j]});
+      const double y_row = static_cast<double>(j);
       sc_forest.polylines.push_back({
           param_names[j] + " 90% CI",
           {prd.posterior_q05[j], prd.posterior_q95[j]},
-          {static_cast<double>(j), static_cast<double>(j)},
+          {y_row, y_row},
           0x22D3EEFFu, false, 3.0f,
       });
+      // Place labels cleanly above/below the CI line so text never collides with markers or bars.
       sc_forest.markers.push_back({
-          param_names[j], "mean=" + std::to_string(prd.posterior_mean[j]),
-          prd.posterior_mean[j], static_cast<double>(j),
+          "", "mean=" + fmt_diag(prd.posterior_mean[j], "%.3f") +
+                  " [" + fmt_diag(prd.posterior_q05[j], "%.3f") + ", " +
+                  fmt_diag(prd.posterior_q95[j], "%.3f") + "]",
+          prd.posterior_mean[j], y_row,
           "circle_filled", 0x22C55EFFu, 8.0f, "mean",
       });
       sc_forest.markers.push_back({
-          "Ref", "truth=" + std::to_string(truth_thetas[j]),
-          truth_thetas[j], static_cast<double>(j),
+          param_names[j] + "=" + fmt_diag(prd.posterior_mean[j], "%.3f"),
+          "Posterior mean",
+          prd.posterior_mean[j], y_row + 0.19,
+          "circle_filled", 0x22C55E00u, 1.0f, "label_mean",
+      });
+      sc_forest.markers.push_back({
+          "", "truth=" + fmt_diag(truth_thetas[j], "%.3f"),
+          truth_thetas[j], y_row,
           "cross", 0xEF4444FFu, 7.0f, "truth",
       });
+      sc_forest.markers.push_back({
+          "truth=" + fmt_diag(truth_thetas[j], "%.3f"),
+          "Ground-truth reference",
+          truth_thetas[j], y_row - 0.19,
+          "cross", 0xEF444400u, 1.0f, "label_truth",
+      });
     }
-    const double xpad = std::max(0.1, 0.15 * (xmax - xmin));
+    const double xpad = std::max(0.1, 0.18 * (xmax - xmin));
     sc_forest.x_min = xmin - xpad;
     sc_forest.x_max = xmax + xpad;
     sc_forest.y_min = -0.6;
     sc_forest.y_max = static_cast<double>(z_cursor - 1) + 0.6;
+    const auto forest_badges = sc_forest.badges;
     res.scenes.push_back(std::move(sc_forest));
 
     // Scene 2: 2D joint posterior scatter when >= 2 parameters
     if (z_cursor >= 2 && n_out_draws > 1) {
       Plot2DScene sc_joint;
       sc_joint.id = "posterior_joint";
-      sc_joint.title = method + " Joint Posterior (" + param_names[0] + " vs " + param_names[1] + ")";
+      sc_joint.title = method + " Joint Posterior";
+      sc_joint.tab_label = "Joint 2D Draws";
+      sc_joint.badges = forest_badges;
       sc_joint.x_label = param_names[0];
       sc_joint.y_label = param_names[1];
       sc_joint.x_min = prior_lo[0];
@@ -1572,6 +1651,7 @@ ToolResult run_fit_bayesian_posterior(const WorkbenchContext& ctx,
     res.created_types = {"PosteriorResult"};
     res.payload = {
         {"method", method},
+        {"prior_family", prior_family},
         {"model", b.model_info->name},
         {"param_names", param_names},
         {"posterior_mean", prd.posterior_mean},

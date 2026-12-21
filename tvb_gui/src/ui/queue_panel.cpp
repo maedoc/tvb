@@ -320,11 +320,17 @@ void render_toast_notifications(app::AppContext& ctx) {
   const auto& pal = active_palette();
   ImGuiViewport* vp = ImGui::GetMainViewport();
   const float pad = 12.0f;
-  const float toast_w = 360.0f;
+  const float avail_w = std::max(0.0f, vp->WorkSize.x - 16.0f);
+  const float min_right = std::min(340.0f, std::max(200.0f, avail_w * 0.31f));
+  const float max_right = std::max(min_right, std::min(500.0f, avail_w * 0.42f));
+  const float right_inspector_w =
+      ctx.show_right_sidebar ? (std::clamp(vp->WorkSize.x * 0.31f, min_right, max_right) + 18.0f) : 0.0f;
+  const float toast_w = std::min(330.0f, std::max(220.0f, vp->WorkSize.x - right_inspector_w - 40.0f));
   const float wrap_w = toast_w - 20.0f;
-  float cur_y = vp->WorkPos.y + vp->WorkSize.y - 34.0f;
+  const float toast_x = vp->WorkPos.x + vp->WorkSize.x - right_inspector_w - toast_w - pad;
+  float cur_y = vp->WorkPos.y + vp->WorkSize.y - 72.0f;
 
-  // Show up to 4 most recent banners stacked upward from bottom-right
+  // Show up to 4 most recent banners stacked upward above composer bar, left of right inspector
   const size_t max_show = std::min<size_t>(4u, ctx.toast_banners.size());
   for (size_t k = 0; k < max_show; ++k) {
     const auto& b = ctx.toast_banners[ctx.toast_banners.size() - 1 - k];
@@ -337,8 +343,7 @@ void render_toast_notifications(app::AppContext& ctx) {
     const ImVec2 body_sz = ImGui::CalcTextSize(b.body.c_str(), nullptr, false, wrap_w);
     const float est_h = std::max(54.0f, title_sz.y + body_sz.y + ImGui::GetStyle().ItemSpacing.y + 18.0f);
     cur_y -= est_h + 6.0f;
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - toast_w - pad, cur_y),
-                            ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(toast_x, cur_y), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(toast_w, 0.0f), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(alpha * 0.92f);
 

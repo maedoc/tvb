@@ -1246,14 +1246,7 @@ void StudioApp::render_frame() {
     hooks.session = &ctx_.session;
     hooks.get_focused_cell_id = [this]() { return ctx_.focused_cell_id; };
     hooks.get_active_workspace = [this]() -> std::string {
-      switch (ctx_.active_workspace) {
-        case ui::WorkspaceId::Data: return "data";
-        case ui::WorkspaceId::Mosaic: return "mosaic";
-        case ui::WorkspaceId::Sweep: return "sweep";
-        case ui::WorkspaceId::Sbi: return "sbi";
-        case ui::WorkspaceId::Analyze: return "analyze";
-        case ui::WorkspaceId::Viz: return "viz";
-      }
+      (void)this;
       return "session";
     };
     hooks.on_project_dirty = [this]() { ctx_.refresh_project_state(); };

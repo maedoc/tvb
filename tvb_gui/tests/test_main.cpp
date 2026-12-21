@@ -3732,6 +3732,152 @@ TVB_TEST(notebook_gap_p0_p2_tools) {
   }
 }
 
+TVB_TEST(ux_wave1_visibility_presets_and_workflows) {
+  const fs::path tmp = fresh_temp_dir("ux_wave1");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+  tvb_gui::app::JobManager jm;
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, &jm);
+
+  // 1. Conditional parameter visibility (is_param_visible)
+  {
+    const auto* an_spec = wb.find_tool("analyze.run");
+    CHECK(an_spec != nullptr);
+    auto find_p = [](const tvb::workbench::ToolSpec* s, const std::string& n) -> const tvb::workbench::ToolParamSpec* {
+      for (const auto& p : s->params) {
+        if (p.name == n) return &p;
+      }
+      return nullptr;
+    };
+    const auto* fcd_w = find_p(an_spec, "fcd_window");
+    const auto* z_thr = find_p(an_spec, "z_thresh");
+    const auto* ts_ref = find_p(an_spec, "ts_gid");
+    const auto* cn_ref = find_p(an_spec, "conn_gid");
+    CHECK(fcd_w && z_thr && ts_ref && cn_ref);
+    CHECK(!tvb::workbench::is_param_visible(*fcd_w, {{"kind", "kuramoto"}}, an_spec));
+    CHECK(tvb::workbench::is_param_visible(*fcd_w, {{"kind", "fcd"}}, an_spec));
+    CHECK(tvb::workbench::is_param_visible(*z_thr, {{"kind", "complexity"}}, an_spec));
+    CHECK(!tvb::workbench::is_param_visible(*z_thr, {{"kind", "fc"}}, an_spec));
+    CHECK(!tvb::workbench::is_param_visible(*ts_ref, {{"kind", "graph"}}, an_spec));
+    CHECK(tvb::workbench::is_param_visible(*cn_ref, {{"kind", "graph"}}, an_spec));
+
+    const auto* bayes_spec = wb.find_tool("fit.bayesian_posterior");
+    const auto* n_ch = find_p(bayes_spec, "n_chains");
+    CHECK(n_ch != nullptr);
+    CHECK(!tvb::workbench::is_param_visible(*n_ch, {{"method", "Laplace"}}, bayes_spec));
+    CHECK(tvb::workbench::is_param_visible(*n_ch, {{"method", "NUTS"}}, bayes_spec));
+    CHECK(tvb::workbench::is_param_visible(*n_ch, {{"method", "Pathfinder"}}, bayes_spec));
+
+    const auto* geo_spec = wb.find_tool("surface.geodesic_coupling");
+    const auto* s_inh = find_p(geo_spec, "sigma_inh_mm");
+    CHECK(s_inh != nullptr);
+    CHECK(tvb::workbench::is_param_visible(*s_inh, {{"kernel_kind", "MexicanHat"}}, geo_spec));
+    CHECK(!tvb::workbench::is_param_visible(*s_inh, {{"kernel_kind", "Gaussian"}}, geo_spec));
+  }
+
+  // 2. Dynamic model.custom_expr preset + WorkbenchSession::list_tools() live enum propagation
+  {
+    auto r_rob = wb.invoke_tool("model.custom_expr", {
+        {"preset", "RobinsonCorticothalamic"},
+        {"model_name", ""},
+        {"state_vars", ""},
+        {"parameters", ""},
+        {"equations", ""},
+    });
+    if (!r_rob.ok) std::cerr << "  Robinson preset err: " << r_rob.error << "\n";
+    CHECK(r_rob.ok);
+    CHECK(!r_rob.scenes.empty() && !r_rob.scenes[0].badges.empty());
+    CHECK(r_rob.scenes[0].tab_label == "Trajectory");
+
+    bool found_in_pp = false;
+    for (const auto& t : wb.list_tools()) {
+      if (t.id == "dyn.phase_plane_2d") {
+        for (const auto& p : t.params) {
+          if (p.name == "model") {
+            found_in_pp = (std::find(p.enum_choices.begin(), p.enum_choices.end(), "CustomRobinson") !=
+                           p.enum_choices.end());
+          }
+        }
+      }
+    }
+    CHECK(found_in_pp);
+  }
+
+  // 3. fit.bayesian_posterior Laplace & RegularizedHorseshoe priors + PlotBadge diagnostics
+  {
+    for (const char* pf : {"Laplace", "RegularizedHorseshoe"}) {
+      auto r_b = wb.invoke_tool("fit.bayesian_posterior", {
+          {"model", "Generic2dOscillator"},
+          {"method", "Laplace"},
+          {"prior_family", pf},
+          {"n_draws", 32},
+          {"max_iters", 15},
+          {"n_nodes", 4},
+          {"n_steps", 32},
+          {"seed", 42},
+      });
+      if (!r_b.ok) std::cerr << "  Bayes " << pf << " err: " << r_b.error << "\n";
+      CHECK(r_b.ok);
+      CHECK(!r_b.scenes.empty());
+      CHECK(r_b.scenes[0].tab_label == "90% CI Forest");
+      CHECK(!r_b.scenes[0].badges.empty());
+    }
+  }
+
+  // 4. mosaic.apply_heterogeneity CustomFile (.csv) loading
+  {
+    const fs::path csv_path = tmp / "het_map.csv";
+    {
+      std::ofstream ofs(csv_path);
+      ofs << "-0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0\n";
+    }
+    auto r_c = wb.invoke_tool("conn.synthetic", {{"n_regions", 8}});
+    CHECK(r_c.ok);
+    auto r_m = wb.invoke_tool("mosaic.configure", {
+        {"conn_gid", r_c.payload.value("conn_gid", std::string())},
+        {"model", "Generic2dOscillator"},
+    });
+    CHECK(r_m.ok);
+    auto r_cf = wb.invoke_tool("mosaic.apply_heterogeneity", {
+        {"mosaic_gid", r_m.payload.value("mosaic_gid", std::string())},
+        {"param_name", "I"},
+        {"gradient_source", "CustomFile"},
+        {"map_file", csv_path.string()},
+    });
+    if (!r_cf.ok) std::cerr << "  CustomFile het err: " << r_cf.error << "\n";
+    CHECK(r_cf.ok);
+    CHECK(!r_cf.scenes.empty() && r_cf.scenes[0].tab_label == "Regional Profile");
+  }
+
+  // 5. SessionDAG::add_workflow(auto_run=true) auto-chains Interactive -> Queued -> downstream Clean!
+  {
+    tvb::workbench::SessionDAG dag;
+    dag.bind(&wb, &dao, proj.id, &jm);
+    dag.new_session("Auto-Chain Workflow Test");
+    const auto ids = dag.add_workflow("workflow.heterogeneous_hierarchy_sim", "", /*auto_run=*/true);
+    CHECK(ids.size() == 6u);
+    for (int iter = 0; iter < 16; ++iter) {
+      jm.wait();
+      dag.poll_async_completions();
+      if (dag.running_or_queued_count() == 0u) break;
+    }
+    jm.wait();
+    dag.poll_async_completions();
+    for (const auto& cid : ids) {
+      const auto* c = dag.find_cell(cid);
+      if (!c || c->state != tvb::workbench::CellState::Clean) {
+        std::cerr << "  cell " << cid << " (" << (c ? c->tool_id : "null")
+                  << ") state=" << (c ? static_cast<int>(c->state) : -1)
+                  << " auto=" << (c ? c->auto_run_when_ready : false)
+                  << " err=" << (c ? c->error : "") << "\n";
+      }
+      CHECK(c != nullptr && c->state == tvb::workbench::CellState::Clean);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {

@@ -61,6 +61,10 @@ struct ToolParamSpec {
   bool has_range = false;
   std::vector<std::string> enum_choices;
   std::string datatype_filter;  // for ParamKind::DatatypeRef (e.g. "TimeSeries", "Connectivity")
+  bool multiline = false;
+  std::string visible_when_param;
+  std::vector<std::string> visible_when_values;
+  bool visible_when_negate = false;
 };
 
 enum class ToolExecMode {
@@ -118,9 +122,16 @@ struct PlotHeatmap {
   bool diverging = false;
 };
 
+struct PlotBadge {
+  std::string label;
+  std::string value;
+  uint32_t color_rgba = 0x38BDF8FFu;  // 0xRRGGBBAA
+};
+
 struct Plot2DScene {
   std::string id;
   std::string title;
+  std::string tab_label;
   std::string x_label = "x";
   std::string y_label = "y";
   double x_min = -1.0;
@@ -132,6 +143,7 @@ struct Plot2DScene {
   std::vector<PlotPolyline> polylines;
   std::vector<PlotMarker> markers;
   std::vector<PlotArrow> arrows;
+  std::vector<PlotBadge> badges;
 };
 
 struct ToolResult {
@@ -177,6 +189,39 @@ struct WorkflowResult {
 // JSON Serialization Helpers (shared by iOS bridge, CLI, DAO, and tests)
 // ---------------------------------------------------------------------------
 
+inline bool is_param_visible(const ToolParamSpec& p,
+                             const nlohmann::json& cell_params,
+                             const ToolSpec* spec = nullptr) {
+  if (p.visible_when_param.empty()) return true;
+  nlohmann::json cur;
+  if (cell_params.is_object() && cell_params.contains(p.visible_when_param)) {
+    cur = cell_params[p.visible_when_param];
+  } else if (spec) {
+    for (const auto& sp : spec->params) {
+      if (sp.name == p.visible_when_param) {
+        cur = sp.default_value;
+        break;
+      }
+    }
+  }
+  std::string cur_s;
+  if (cur.is_string()) {
+    cur_s = cur.get<std::string>();
+  } else if (cur.is_boolean()) {
+    cur_s = cur.get<bool>() ? "true" : "false";
+  } else if (!cur.is_null()) {
+    cur_s = cur.dump();
+  }
+  bool matched = false;
+  for (const auto& v : p.visible_when_values) {
+    if (cur_s == v) {
+      matched = true;
+      break;
+    }
+  }
+  return p.visible_when_negate ? !matched : matched;
+}
+
 inline nlohmann::json to_json(const ToolParamSpec& p) {
   nlohmann::json j = {
       {"name", p.name},
@@ -190,6 +235,14 @@ inline nlohmann::json to_json(const ToolParamSpec& p) {
   };
   if (!p.enum_choices.empty()) j["choices"] = p.enum_choices;
   if (!p.datatype_filter.empty()) j["datatype_filter"] = p.datatype_filter;
+  if (p.multiline) j["multiline"] = true;
+  if (!p.visible_when_param.empty()) {
+    j["visible_when"] = {
+        {"param", p.visible_when_param},
+        {"values", p.visible_when_values},
+        {"negate", p.visible_when_negate},
+    };
+  }
   return j;
 }
 
@@ -266,6 +319,14 @@ inline nlohmann::json to_json(const Plot2DScene& sc) {
       {"markers", std::move(mks)},
       {"arrows", std::move(ars)},
   };
+  if (!sc.tab_label.empty()) j["tab_label"] = sc.tab_label;
+  if (!sc.badges.empty()) {
+    nlohmann::json bgs = nlohmann::json::array();
+    for (const auto& b : sc.badges) {
+      bgs.push_back({{"label", b.label}, {"value", b.value}, {"color_rgba", b.color_rgba}});
+    }
+    j["badges"] = std::move(bgs);
+  }
   if (sc.has_heatmap) j["heatmap"] = to_json(sc.heatmap);
   return j;
 }
@@ -461,6 +522,7 @@ inline Plot2DScene plot_scene_from_json(const nlohmann::json& j) {
   if (!j.is_object()) return sc;
   sc.id = detail::json_safe_string(j, "id");
   sc.title = detail::json_safe_string(j, "title");
+  sc.tab_label = detail::json_safe_string(j, "tab_label");
   sc.x_label = detail::json_safe_string(j, "x_label", "x");
   sc.y_label = detail::json_safe_string(j, "y_label", "y");
   sc.x_min = detail::json_finite_double(j, "x_min", -1.0);
@@ -494,6 +556,17 @@ inline Plot2DScene plot_scene_from_json(const nlohmann::json& j) {
     sc.arrows.reserve(j["arrows"].size());
     for (const auto& el : j["arrows"]) {
       if (el.is_object()) sc.arrows.push_back(plot_arrow_from_json(el));
+    }
+  }
+  if (j.contains("badges") && j["badges"].is_array()) {
+    sc.badges.reserve(j["badges"].size());
+    for (const auto& el : j["badges"]) {
+      if (!el.is_object()) continue;
+      PlotBadge b;
+      b.label = detail::json_safe_string(el, "label");
+      b.value = detail::json_safe_string(el, "value");
+      b.color_rgba = detail::json_safe_u32(el, "color_rgba", 0x38BDF8FFu);
+      if (!b.label.empty() || !b.value.empty()) sc.badges.push_back(std::move(b));
     }
   }
   return sc;

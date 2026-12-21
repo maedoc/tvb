@@ -595,11 +595,59 @@ int main(int argc, char** argv) {
                               ? std::clamp(std::round(static_cast<float>(dw_init) / static_cast<float>(ww)), 1.0f, 4.0f)
                               : 1.0f;
   ImFontConfig font_cfg;
-  font_cfg.SizePixels = 13.0f * dpi_scale;
-  font_cfg.OversampleH = 1;
-  font_cfg.OversampleV = 1;
+  font_cfg.SizePixels = 13.5f * dpi_scale;
+  font_cfg.OversampleH = 2;
+  font_cfg.OversampleV = 2;
   font_cfg.PixelSnapH = true;
-  io.Fonts->AddFontDefault(&font_cfg);
+
+  static const ImWchar kGlyphRanges[] = {
+      0x0020, 0x00FF,  // Basic Latin + Latin Supplement (middle dot, multiplication sign)
+      0x0370, 0x03FF,  // Greek & Coptic (Delta, etc.)
+      0x2000, 0x206F,  // General Punctuation (em-dash, etc.)
+      0x2190, 0x21FF,  // Arrows
+      0x2200, 0x22FF,  // Math Operators
+      0x2440, 0x245F,  // Optical Character Recognition (branch icon U+2442)
+      0x25A0, 0x25FF,  // Geometric Shapes (play, circles, dots)
+      0x2600, 0x27BF,  // Misc Symbols & Dingbats (checkmark, heavy cross)
+      0,
+  };
+  static const char* kPrimaryMonoFonts[] = {
+      "/System/Library/Fonts/SFNSMono.ttf",
+      "/System/Library/Fonts/Menlo.ttc",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+      "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+      "C:\\Windows\\Fonts\\consola.ttf",
+  };
+  static const char* kSymbolFallbackFonts[] = {
+      "/System/Library/Fonts/Apple Symbols.ttf",
+      "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+      "C:\\Windows\\Fonts\\seguisym.ttf",
+  };
+  std::error_code f_ec;
+  ImFont* loaded_font = nullptr;
+  for (const char* fp : kPrimaryMonoFonts) {
+    if (fs::exists(fp, f_ec)) {
+      loaded_font = io.Fonts->AddFontFromFileTTF(fp, 13.5f * dpi_scale, &font_cfg, kGlyphRanges);
+      if (loaded_font) break;
+    }
+  }
+  if (loaded_font) {
+    for (const char* sp : kSymbolFallbackFonts) {
+      if (fs::exists(sp, f_ec)) {
+        ImFontConfig merge_cfg = font_cfg;
+        merge_cfg.MergeMode = true;
+        merge_cfg.PixelSnapH = true;
+        io.Fonts->AddFontFromFileTTF(sp, 13.0f * dpi_scale, &merge_cfg, kGlyphRanges);
+      }
+    }
+  } else {
+    font_cfg.OversampleH = 1;
+    font_cfg.OversampleV = 1;
+    font_cfg.SizePixels = 13.0f * dpi_scale;
+    io.Fonts->AddFontDefault(&font_cfg);
+  }
   io.FontGlobalScale = 1.0f / dpi_scale;
 
   tvb_gui::ui::apply_theme(tvb_gui::ui::ThemePreset::PhosphorCrt);

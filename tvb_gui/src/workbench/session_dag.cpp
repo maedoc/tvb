@@ -354,16 +354,19 @@ std::vector<std::string> expected_output_types_for_tool(const std::string& tool_
   if (tool_id == "surface.synthetic") {
     return {"Surface", "RegionMapping"};
   }
+  if (tool_id == "surface.geodesic_coupling") {
+    return {"LocalConnectivity", "MatrixAnalysis"};
+  }
   if (tool_id == "dyn.phase_plane_2d" || tool_id == "dyn.continue_1d" ||
-      tool_id == "dyn.continue_codim2") {
+      tool_id == "dyn.continue_codim2" || tool_id == "dyn.prc_and_poincare") {
     return {"DynamicsRange"};
   }
-  if (tool_id == "model.configure") {
+  if (tool_id == "model.configure" || tool_id == "model.custom_expr") {
     return {"DynamicalRegime", "DynamicsRange"};
   }
   if (tool_id == "mosaic.configure" || tool_id == "mosaic.add_subnetwork" ||
       tool_id == "mosaic.add_projection" || tool_id == "mosaic.add_stimulus" ||
-      tool_id == "mosaic.add_monitor") {
+      tool_id == "mosaic.add_monitor" || tool_id == "mosaic.apply_heterogeneity") {
     return {"MosaicNetwork"};
   }
   if (tool_id == "param.space") {
@@ -393,7 +396,8 @@ std::vector<std::string> expected_output_types_for_tool(const std::string& tool_
   if (tool_id == "sbi.calibrate_posterior") {
     return {"PosteriorCalibrationReport"};
   }
-  if (tool_id == "sbi.infer_observation" || tool_id == "sbi.batch_cohort_infer") {
+  if (tool_id == "sbi.infer_observation" || tool_id == "sbi.batch_cohort_infer" ||
+      tool_id == "fit.bayesian_posterior") {
     return {"PosteriorResult"};
   }
   if (tool_id == "analyze.run" || tool_id == "analyze.batch_cohort") {
@@ -680,6 +684,17 @@ void SessionDAG::auto_wire_cell(SessionCell& cell,
     ports_by_filter[p.datatype_filter].push_back(&p);
   }
 
+  bool has_preceding_conn_without_mosaic = false;
+  if (cell.tool_id == "mosaic.configure") {
+    for (auto it = preceding_cells.rbegin(); it != preceding_cells.rend(); ++it) {
+      if (cell_outputs_match_filter(**it, "MosaicNetwork")) break;
+      if (cell_outputs_match_filter(**it, "Connectivity")) {
+        has_preceding_conn_without_mosaic = true;
+        break;
+      }
+    }
+  }
+
   for (const auto& [filter, ports] : ports_by_filter) {
     // Collect candidate sources newest-first: preceding cells on active branch, then DAO records
     std::vector<std::string> candidates;
@@ -698,7 +713,8 @@ void SessionDAG::auto_wire_cell(SessionCell& cell,
     const bool allow_dao_fallback =
         !is_json_spec_artifact_type(filter) &&
         !(filter == "MosaicNetwork" &&
-          (cell.tool_id.rfind("dyn.", 0) == 0 || cell.tool_id == "mosaic.add_subnetwork")) &&
+          (cell.tool_id.rfind("dyn.", 0) == 0 || cell.tool_id == "mosaic.add_subnetwork" ||
+           (cell.tool_id == "mosaic.configure" && has_preceding_conn_without_mosaic))) &&
         !(cell.tool_id == "sbi.infer_observation" && filter == "TimeSeries");
     if (dao_ && project_id_ > 0 && allow_dao_fallback) {
       const auto recs = dao_->list_datatypes(project_id_);
@@ -855,12 +871,26 @@ std::vector<std::string> SessionDAG::add_workflow(const std::string& workflow_id
 
   std::string prev = after_cell_id;
   for (const auto& step : wf->steps) {
-    const std::string cid = add_cell(step.tool_id, step.default_params, prev, auto_run);
+    // Always defer execution until the full workflow chain is wired so Queued
+    // steps and their downstream dependents auto-chain end-to-end.
+    const std::string cid = add_cell(step.tool_id, step.default_params, prev, /*auto_run=*/false);
     if (SessionCell* c = find_cell_mut(cid)) {
       if (!step.label.empty()) c->title = step.label;
     }
     created.push_back(cid);
     prev = cid;
+  }
+  if (auto_run) {
+    for (const auto& cid : created) {
+      SessionCell* c = find_cell_mut(cid);
+      if (!c) continue;
+      if (upstream_bindings_ready(*c)) {
+        run_cell(cid, /*cascade_downstream=*/false, /*force_sync=*/false);
+      } else {
+        c->auto_run_when_ready = true;
+        append_cell_log(*c, "Queued in workflow pipeline (waiting for upstream step)");
+      }
+    }
   }
   maybe_auto_save();
   return created;

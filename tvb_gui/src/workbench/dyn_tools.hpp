@@ -16,6 +16,9 @@ ToolSpec spec_continue_codim2();
 ToolSpec spec_model_custom_expr();
 ToolSpec spec_prc_and_poincare();
 
+// Return default parameter JSON object for a named model.custom_expr preset.
+nlohmann::json custom_expr_preset_params(const std::string& preset_name);
+
 // Compile and register a custom symbolic ODE neural mass model via ExprVm.
 ToolResult run_model_custom_expr(const WorkbenchContext& ctx, const nlohmann::json& params);
 

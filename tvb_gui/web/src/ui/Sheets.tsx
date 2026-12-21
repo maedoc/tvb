@@ -3,6 +3,7 @@ import {
   ConnectivityRegionInfo,
   DatatypeItem,
   formatBytes,
+  isParamVisible,
   ModelParamCatalogEntry,
   SessionCell,
   SessionListItem,
@@ -139,16 +140,65 @@ export const ToolComposerSheet: React.FC<{
   );
 };
 
+const CUSTOM_EXPR_PRESETS: Record<string, Record<string, unknown>> = {
+  FitzHughNagumo: {
+    preset: 'FitzHughNagumo',
+    model_name: 'CustomFHN',
+    state_vars: 'V, W',
+    parameters: 'a=0.7, b=0.8, tau=12.5, I_ext=0.5',
+    equations: 'dV = V - (V*V*V)/3.0 - W + I_ext + c_0;\ndW = (V + a - b*W) / tau',
+    cvar_indices: '0',
+  },
+  ThetaNeuron: {
+    preset: 'ThetaNeuron',
+    model_name: 'CustomTheta',
+    state_vars: 'theta, I_syn',
+    parameters: 'eta=-0.4, J=2.5, tau_s=4.0',
+    equations:
+      'let r = (1.0 - cos(theta));\ndtheta = (1.0 - cos(theta)) + (1.0 + cos(theta)) * (eta + J * I_syn + c_0);\ndI_syn = (-I_syn + r) / tau_s',
+    cvar_indices: '0',
+  },
+  WilsonCowan2D: {
+    preset: 'WilsonCowan2D',
+    model_name: 'CustomWC',
+    state_vars: 'E, I',
+    parameters: 'w_ee=12.0, w_ei=10.0, w_ie=10.0, w_ii=2.0, P=1.25, Q=0.0, tau_e=10.0, tau_i=10.0',
+    equations:
+      'let se = 1.0 / (1.0 + exp(-(w_ee*E - w_ei*I + P + c_0)));\nlet si = 1.0 / (1.0 + exp(-(w_ie*E - w_ii*I + Q)));\ndE = (-E + se) / tau_e;\ndI = (-I + si) / tau_i',
+    cvar_indices: '0',
+  },
+  RobinsonCorticothalamic: {
+    preset: 'RobinsonCorticothalamic',
+    model_name: 'CustomRobinson',
+    state_vars: 'phi_e, dphi_e, V_e, V_t',
+    parameters:
+      'gamma_e=0.116, alpha=0.083, beta=0.77, nu_ee=1.2, nu_ei=-1.8, nu_es=0.8, nu_se=1.0, Q_max=0.34, theta_thr=13.0, sigma_r=3.8',
+    equations:
+      'let Q_e = Q_max / (1.0 + exp(-(V_e - theta_thr) / sigma_r));\nlet Q_t = Q_max / (1.0 + exp(-(V_t - theta_thr) / sigma_r));\ndphi_e = dphi_e;\nddphi_e = gamma_e * gamma_e * (Q_e - phi_e) - 2.0 * gamma_e * dphi_e;\ndV_e = alpha * beta * (nu_ee * phi_e + nu_ei * Q_e + nu_es * Q_t + c_0 - V_e);\ndV_t = alpha * beta * (nu_se * phi_e - V_t)',
+    cvar_indices: '0',
+  },
+  SupHopfNormalForm: {
+    preset: 'SupHopfNormalForm',
+    model_name: 'CustomHopf',
+    state_vars: 'x, y',
+    parameters: 'a=0.25, omega=1.0',
+    equations:
+      'let r2 = x*x + y*y;\ndx = (a - r2)*x - omega*y + c_0;\ndy = omega*x + (a - r2)*y',
+    cvar_indices: '0',
+  },
+};
+
 export const CellInspectorSheet: React.FC<{
   cell: SessionCell;
   spec?: ToolSpec;
   compatibleSources: (cellId: string, port: string) => Promise<string[]>;
   loadModelCatalog: (modelName: string) => Promise<ModelParamCatalogEntry[]>;
   onSetParam: (key: string, val: unknown) => Promise<void>;
+  onSetParams?: (patch: Record<string, unknown>) => Promise<void>;
   onSetBinding: (port: string, target: string) => Promise<void>;
   onRun: () => Promise<boolean>;
   onClose: () => void;
-}> = ({ cell, spec, compatibleSources, loadModelCatalog, onSetParam, onSetBinding, onRun, onClose }) => {
+}> = ({ cell, spec, compatibleSources, loadModelCatalog, onSetParam, onSetParams, onSetBinding, onRun, onClose }) => {
   const [compatMap, setCompatMap] = useState<Record<string, string[]>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [sliderDrafts, setSliderDrafts] = useState<Record<string, number>>({});
@@ -197,6 +247,7 @@ export const CellInspectorSheet: React.FC<{
   }, [cell.id, spec, compatibleSources]);
 
   const renderParam = (p: ToolParamSpec) => {
+    if (!isParamVisible(p, cell.params ?? {}, spec)) return null;
     const val = cell.params?.[p.name] ?? p.default;
 
     if (p.kind === 'datatype_ref') {
@@ -240,7 +291,26 @@ export const CellInspectorSheet: React.FC<{
           <label>{p.label || p.name}</label>
           <select
             value={selected}
-            onChange={(e) => void onSetParam(p.name, e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              if (cell.tool_id === 'model.custom_expr' && p.name === 'preset' && onSetParams) {
+                const presetPatch = CUSTOM_EXPR_PRESETS[nextVal];
+                if (presetPatch) {
+                  setDrafts((d) => {
+                    const nd = { ...d };
+                    delete nd.model_name;
+                    delete nd.state_vars;
+                    delete nd.parameters;
+                    delete nd.equations;
+                    delete nd.cvar_indices;
+                    return nd;
+                  });
+                  void onSetParams(presetPatch);
+                  return;
+                }
+              }
+              void onSetParam(p.name, nextVal);
+            }}
           >
             {p.choices.map((ch) => (
               <option key={ch} value={ch}>
@@ -308,6 +378,27 @@ export const CellInspectorSheet: React.FC<{
 
     const isObjVal = val !== null && typeof val === 'object';
     const strVal = drafts[p.name] ?? (isObjVal ? JSON.stringify(val) : String(val ?? ''));
+    if (p.multiline) {
+      return (
+        <div key={p.name} className="param-row">
+          <label>{p.label || p.name}</label>
+          <textarea
+            rows={5}
+            style={{ width: '100%', fontFamily: 'monospace', fontSize: 12 }}
+            value={strVal}
+            onChange={(e) => setDrafts((d) => ({ ...d, [p.name]: e.target.value }))}
+          />
+          <button
+            type="button"
+            className="mini-btn"
+            style={{ marginTop: 4 }}
+            onClick={() => void onSetParam(p.name, drafts[p.name] ?? strVal)}
+          >
+            Apply
+          </button>
+        </div>
+      );
+    }
     return (
       <div key={p.name} className="param-row">
         <label>{p.label || p.name}</label>
@@ -611,17 +702,78 @@ export const ParamSpacePickerSheet: React.FC<{
   cell: SessionCell;
   axisIndex: 0 | 1;
   loadSweepParams: (cellId: string) => Promise<SweepParamEntry[]>;
+  loadModelCatalog: (modelName: string) => Promise<ModelParamCatalogEntry[]>;
   onSelect: (patch: Record<string, unknown>) => Promise<void>;
   onClose: () => void;
-}> = ({ cell, axisIndex, loadSweepParams, onSelect, onClose }) => {
+}> = ({ cell, axisIndex, loadSweepParams, loadModelCatalog, onSelect, onClose }) => {
   const [query, setQuery] = useState('');
   const [entries, setEntries] = useState<SweepParamEntry[]>([]);
   const [loading, setLoading] = useState(true);
 
+  const isFitBayesian = cell.tool_id === 'fit.bayesian_posterior';
+  const isFitSingle = cell.tool_id === 'fit.run_adjoint' || cell.tool_id === 'fit.score_sweep';
+  const isFitTool = isFitBayesian || isFitSingle;
+
+  const keyField = isFitBayesian
+    ? axisIndex === 0
+      ? 'param0_key'
+      : 'param1_key'
+    : isFitSingle
+      ? 'param_path'
+      : axisIndex === 0
+        ? 'axis0_key'
+        : 'axis1_key';
+  const loField = axisIndex === 0 ? 'axis0_lo' : 'axis1_lo';
+  const hiField = axisIndex === 0 ? 'axis0_hi' : 'axis1_hi';
+  const currentKey = String(cell.params?.[keyField] ?? '');
+  const allowNone = (cell.tool_id === 'param.space' || isFitBayesian) && axisIndex === 1;
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    void loadSweepParams(cell.id).then((list) => {
+    const load = async () => {
+      if (isFitTool) {
+        const modelName =
+          (typeof cell.payload?.model === 'string' && cell.payload.model) ||
+          (typeof cell.params?.model === 'string' && cell.params.model) ||
+          'MontbrioPazoRoxin';
+        const base: SweepParamEntry[] = [
+          {
+            key: 'coupling_scale',
+            label: 'coupling_scale',
+            category: 'global',
+            default_val: 1.0,
+            lo: 0.1,
+            hi: 3.0,
+            description: 'Global projection coupling multiplier',
+          },
+          {
+            key: 'cv',
+            label: 'cv',
+            category: 'global',
+            default_val: 4.0,
+            lo: 1.0,
+            hi: 12.0,
+            description: 'Axonal conduction velocity (mm/ms)',
+          },
+        ];
+        const cat = await loadModelCatalog(modelName);
+        for (const mp of cat) {
+          base.push({
+            key: `model.${mp.name}`,
+            label: `${modelName}.${mp.name}`,
+            category: modelName,
+            default_val: mp.default_val,
+            lo: mp.hi > mp.lo ? mp.lo : mp.default_val - 2.0,
+            hi: mp.hi > mp.lo ? mp.hi : mp.default_val + 2.0,
+            description: mp.doc || mp.label,
+          });
+        }
+        return base;
+      }
+      return loadSweepParams(cell.id);
+    };
+    void load().then((list) => {
       if (!cancelled) {
         setEntries(list);
         setLoading(false);
@@ -630,7 +782,7 @@ export const ParamSpacePickerSheet: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [cell.id, loadSweepParams]);
+  }, [cell.id, cell.payload?.model, cell.params?.model, isFitTool, loadModelCatalog, loadSweepParams]);
 
   const q = query.trim().toLowerCase();
   const filtered = entries.filter(
@@ -642,23 +794,24 @@ export const ParamSpacePickerSheet: React.FC<{
       e.description.toLowerCase().includes(q)
   );
 
-  const keyField = axisIndex === 0 ? 'axis0_key' : 'axis1_key';
-  const loField = axisIndex === 0 ? 'axis0_lo' : 'axis1_lo';
-  const hiField = axisIndex === 0 ? 'axis0_hi' : 'axis1_hi';
-  const currentKey = String(cell.params?.[keyField] ?? '');
+  const modalTitle = isFitBayesian
+    ? `Pick Fit Parameter ${axisIndex}`
+    : isFitSingle
+      ? 'Pick Fit Parameter'
+      : `Pick Sweep Axis ${axisIndex} Parameter`;
 
   return (
-    <SheetModal title={`Pick Sweep Axis ${axisIndex} Parameter`} onClose={onClose}>
+    <SheetModal title={modalTitle} onClose={onClose}>
       <input
         type="search"
         className="search-input"
-        placeholder="Fuzzy search sweep parameters (e.g. G, speed, eta, tau)..."
+        placeholder="Fuzzy search parameters (e.g. coupling, cv, eta, tau)..."
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         autoFocus
       />
       <div className="card-list">
-        {axisIndex === 1 && (
+        {allowNone && (
           <button
             type="button"
             className={`item-card clickable ${!currentKey || currentKey === 'none' ? 'active-border' : ''}`}
@@ -667,14 +820,18 @@ export const ParamSpacePickerSheet: React.FC<{
               onClose();
             }}
           >
-            <div className="item-title">(none — 1D sweep)</div>
-            <div className="muted-sm">Disable second axis for a 1D parameter sweep</div>
+            <div className="item-title">{isFitTool ? '(none — 1D inference)' : '(none — 1D sweep)'}</div>
+            <div className="muted-sm">
+              {isFitTool ? 'Disable second parameter for 1D Bayesian fitting' : 'Disable second axis for a 1D parameter sweep'}
+            </div>
           </button>
         )}
         {loading ? (
-          <p className="muted">Loading sweep parameters from mosaic...</p>
+          <p className="muted">Loading parameters...</p>
         ) : filtered.length === 0 ? (
-          <p className="muted">No matching parameters. Bind a MosaicConfig upstream first.</p>
+          <p className="muted">
+            {isFitTool ? 'No matching model parameters.' : 'No matching parameters. Bind a MosaicConfig upstream first.'}
+          </p>
         ) : (
           filtered.map((p) => (
             <button
@@ -682,11 +839,14 @@ export const ParamSpacePickerSheet: React.FC<{
               type="button"
               className={`item-card clickable ${p.key === currentKey ? 'active-border' : ''}`}
               onClick={() => {
-                void onSelect({
-                  [keyField]: p.key,
-                  [loField]: p.lo,
-                  [hiField]: p.hi,
-                });
+                const patch: Record<string, unknown> = isFitTool
+                  ? { [keyField]: p.key }
+                  : {
+                      [keyField]: p.key,
+                      [loField]: p.lo,
+                      [hiField]: p.hi,
+                    };
+                void onSelect(patch);
                 onClose();
               }}
             >

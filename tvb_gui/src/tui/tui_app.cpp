@@ -28,6 +28,7 @@
 #include <nlohmann/json.hpp>
 
 #include "../copilot/copilot_dispatch.hpp"
+#include "../workbench/dyn_tools.hpp"
 #include "../core/model_catalog_data.hpp"
 #include "unicode_plots.hpp"
 
@@ -866,6 +867,7 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
   // 3. ToolSpec interactive controls (Sliders, Enums, Bools)
   for (const auto& p : spec->params) {
     if (is_dyn_tool && p.name == "model") continue;
+    if (!tvb::workbench::is_param_visible(p, cell.params, spec)) continue;
     if ((p.kind == tvb::workbench::ParamKind::Float ||
          p.kind == tvb::workbench::ParamKind::Int) &&
         p.has_range && p.max_val > p.min_val) {
@@ -883,6 +885,13 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
       ch.param_name = p.name;
       ch.display_name = short_param_label(p.name);
       ch.enum_choices = p.enum_choices;
+      if (p.name == "model") {
+        for (const auto& mn : tvb_gui::all_model_catalog_names()) {
+          if (std::find(ch.enum_choices.begin(), ch.enum_choices.end(), mn) == ch.enum_choices.end()) {
+            ch.enum_choices.push_back(mn);
+          }
+        }
+      }
       chips.push_back(std::move(ch));
     } else if (p.kind == tvb::workbench::ParamKind::ModelParam) {
       std::string active_model;
@@ -1113,6 +1122,13 @@ void TuiApp::cycle_enum_chip(const std::string& cell_id, const CellChip& chip, i
       patch["label"] = "";
       patch["params"] = json::object();
     }
+  } else if (chip.param_name == "preset" && cell->tool_id == "model.custom_expr") {
+    const json preset_patch = tvb::workbench::custom_expr_preset_params(chosen);
+    if (preset_patch.is_object() && !preset_patch.empty()) {
+      for (auto it = preset_patch.begin(); it != preset_patch.end(); ++it) {
+        patch[it.key()] = it.value();
+      }
+    }
   } else if (chip.param_name == "model") {
     // When switching neural mass model, clear stale parameter overrides and detaching inherited regimes
     if (cell->tool_id == "model.configure") {
@@ -1133,6 +1149,33 @@ void TuiApp::cycle_enum_chip(const std::string& cell_id, const CellChip& chip, i
       }
     } else if (cell->tool_id == "mosaic.add_subnetwork") {
       patch["model_params"] = json::object();
+    } else if (cell->tool_id.rfind("fit.", 0) == 0) {
+      if (const auto* entry = tvb_gui::find_model_catalog_entry(chosen);
+          entry && !entry->params.empty()) {
+        auto has_param = [&](const std::string& p) {
+          for (const auto& pm : entry->params) {
+            if (pm.name == p) return true;
+          }
+          return false;
+        };
+        const std::string first_p = entry->params[0].name;
+        for (const char* k : {"param0_key", "param_path"}) {
+          if (cell->params.is_object() && cell->params.contains(k) && cell->params[k].is_string()) {
+            const std::string cur = cell->params[k].get<std::string>();
+            if (cur.rfind("model.", 0) == 0 && !has_param(cur.substr(6))) {
+              patch[k] = "model." + first_p;
+            }
+          }
+        }
+        if (cell->params.is_object() && cell->params.contains("param1_key") &&
+            cell->params["param1_key"].is_string()) {
+          const std::string cur = cell->params["param1_key"].get<std::string>();
+          if (cur.rfind("model.", 0) == 0 && !has_param(cur.substr(6))) {
+            patch["param1_key"] =
+                (entry->params.size() > 1) ? ("model." + entry->params[1].name) : "coupling_scale";
+          }
+        }
+      }
     }
   }
   session_.set_cell_params(cell_id, patch);
@@ -4224,6 +4267,15 @@ Element TuiApp::render_cell_card(const tvb::workbench::SessionCell& cell,
     } else if (!cell.scenes.empty()) {
       const int idx = std::clamp(cell.active_scene_idx, 0, static_cast<int>(cell.scenes.size()) - 1);
       const auto& sc = cell.scenes[static_cast<size_t>(idx)];
+      if (!sc.badges.empty()) {
+        Elements bgs;
+        for (size_t bi = 0; bi < sc.badges.size(); ++bi) {
+          if (bi > 0) bgs.push_back(text("  ") | color(fg_c(pal.text_dim)));
+          bgs.push_back(text("[" + sc.badges[bi].label + ": " + sc.badges[bi].value + "]") |
+                        color(fg_c(pal.accent)));
+        }
+        card_rows.push_back(hbox(std::move(bgs)));
+      }
       card_rows.push_back(
           make_plot2d_scene_element(sc, pal, 28, plot_rows) | size(HEIGHT, EQUAL, plot_rows));
 
@@ -4234,10 +4286,11 @@ Element TuiApp::render_cell_card(const tvb::workbench::SessionCell& cell,
         Element btn_next = make_hit(
             text("[\xE2\x96\xB6]") | color(fg_c(pal.secondary)),
             HitTarget{HitKind::NextScene, cell.id, {}, 0, 10, true});
+        const std::string tab_txt = !sc.tab_label.empty() ? sc.tab_label : sc.title;
         card_rows.push_back(hbox({
             btn_prev,
-            text(" Scene " + std::to_string(idx + 1) + "/" + std::to_string(cell.scenes.size()) +
-                 "  " + sc.title + " ") | color(fg_c(pal.text_dim)),
+            text(" " + std::to_string(idx + 1) + "/" + std::to_string(cell.scenes.size()) +
+                 "  " + tab_txt + " ") | color(fg_c(pal.text_dim)),
             btn_next,
         }));
       }

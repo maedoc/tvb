@@ -434,7 +434,13 @@ struct McpRouter {
   void wait_until_idle(int timeout_ms) {
     auto live = try_live();
     if (!live) {
-      headless.jobs.wait();
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(500, timeout_ms));
+      while ((headless.jobs.is_busy() || headless.session.running_or_queued_count() > 0u) &&
+             std::chrono::steady_clock::now() < deadline) {
+        headless.jobs.wait();
+        headless.session.poll_async_completions();
+      }
       headless.session.poll_async_completions();
       headless.session.save_to_dao(nullptr);
       return;

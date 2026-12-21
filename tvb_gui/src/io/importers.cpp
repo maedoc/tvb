@@ -1753,5 +1753,46 @@ std::vector<CohortCandidateFile> scan_cohort_directory(const std::string& root_d
   return out;
 }
 
+bool load_numeric_vector_file(const std::string& path,
+                              std::vector<double>& out_vals,
+                              std::string* err) {
+  out_vals.clear();
+  std::vector<uint8_t> bytes;
+  if (!read_file_bytes(path, bytes, err)) return false;
+  if (bytes.empty()) {
+    if (err) *err = "File is empty: " + path;
+    return false;
+  }
+  std::string ext = fs::path(path).extension().string();
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  const bool looks_npy = (ext == ".npy") ||
+                         (bytes.size() >= 6 && std::memcmp(bytes.data(), "\x93NUMPY", 6) == 0);
+  if (looks_npy) {
+    NpyArray arr = parse_npy_memory(bytes.data(), bytes.size());
+    if (!arr.ok || arr.is_string || arr.as_double.empty()) {
+      if (err) *err = "Expected numeric NumPy array in " + path;
+      return false;
+    }
+    out_vals.reserve(arr.as_double.size());
+    for (double v : arr.as_double) {
+      if (std::isfinite(v)) out_vals.push_back(v);
+    }
+  } else {
+    const std::string text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    const auto mat = parse_numeric_matrix_text(text);
+    for (const auto& row : mat) {
+      for (double v : row) {
+        if (std::isfinite(v)) out_vals.push_back(v);
+      }
+    }
+  }
+  if (out_vals.empty()) {
+    if (err) *err = "No finite numeric values found in " + path;
+    return false;
+  }
+  return true;
+}
+
 }  // namespace io
 }  // namespace tvb_gui

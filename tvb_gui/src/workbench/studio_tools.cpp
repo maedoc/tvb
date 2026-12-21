@@ -321,7 +321,8 @@ bool make_matrix_analysis_scene(const std::string& kind,
   if (kind == "kuramoto" && !mat.time_axis.empty()) {
     Plot2DScene sc;
     sc.id = id_prefix + "kuramoto";
-    sc.title = mat.title.empty() ? "Kuramoto Order Parameter R(t)" : mat.title;
+    sc.title = "Kuramoto Order Parameter R(t)";
+    sc.tab_label = "Order R(t)";
     sc.x_label = "Sample";
     sc.y_label = "Order Parameter R(t)";
     std::vector<double> xs(mat.time_axis.size());
@@ -332,10 +333,15 @@ bool make_matrix_analysis_scene(const std::string& kind,
     sc.y_max = 1.05;
     sc.polylines.push_back({"R(t)", xs, mat.time_axis, 0x38BDF8FFu, false, 2.0f});
     if (mat.frequencies.size() >= 3u) {
-      char buf[160];
-      std::snprintf(buf, sizeof(buf), " (R=%.2f, meta=%.2f, PLV=%.2f)",
-                    mat.frequencies[0], mat.frequencies[1], mat.frequencies[2]);
-      sc.title += buf;
+      char b0[24], b1[24], b2[24];
+      std::snprintf(b0, sizeof(b0), "%.3f", mat.frequencies[0]);
+      std::snprintf(b1, sizeof(b1), "%.3f", mat.frequencies[1]);
+      std::snprintf(b2, sizeof(b2), "%.3f", mat.frequencies[2]);
+      sc.badges = {
+          {"Mean R", b0, 0x22C55EFFu},
+          {"Metastability", b1, 0xF59E0BFFu},
+          {"Mean PLV", b2, 0x38BDF8FFu},
+      };
       sc.polylines.push_back({"Mean R", {0.0, sc.x_max}, {mat.frequencies[0], mat.frequencies[0]}, 0x22C55EFFu, true, 1.4f});
     }
     out_scene = std::move(sc);
@@ -351,13 +357,18 @@ bool make_matrix_analysis_scene(const std::string& kind,
     }
     Plot2DScene sc = make_heatmap_scene(
         id_prefix + "complexity",
-        mat.title.empty() ? "Evoked Binary Activity Raster (LZc / PCIst)" : mat.title,
+        "Evoked Binary Activity Raster",
         "Time Bin", "Region", r, c, slice, false);
+    sc.tab_label = "Binary Raster";
     if (mat.time_axis.size() >= 3u) {
-      char buf[160];
-      std::snprintf(buf, sizeof(buf), " (LZc=%.2f, PCIst=%.1f)",
-                    mat.time_axis[0], mat.time_axis[1]);
-      sc.title += buf;
+      char b0[24], b1[24];
+      std::snprintf(b0, sizeof(b0), "%.3f", mat.time_axis[0]);
+      std::snprintf(b1, sizeof(b1), "%.2f", mat.time_axis[1]);
+      sc.badges = {
+          {"LZc", b0, 0x22C55EFFu},
+          {"PCIst", b1, 0xA855F7FFu},
+          {"SVD Comps", std::to_string(static_cast<int>(std::round(mat.time_axis[2]))), 0x38BDF8FFu},
+      };
     }
     out_scene = std::move(sc);
     return true;
@@ -1591,8 +1602,10 @@ ToolSpec spec_surface_geodesic_coupling() {
       {"kernel_kind", "Local Kernel", ParamKind::Enum, "Local connectivity kernel shape", "MexicanHat", 0, 0, false,
        {"MexicanHat", "Gaussian", "Exponential"}, ""},
       {"sigma_exc_mm", "Excitatory Sigma (mm)", ParamKind::Float, "Spatial spread of excitation", 10.0, 0.5, 100.0, true, {}, ""},
-      {"sigma_inh_mm", "Inhibitory Sigma (mm)", ParamKind::Float, "Spatial spread of inhibition (MexicanHat)", 22.0, 1.0, 150.0, true, {}, ""},
-      {"inh_ratio", "Inhibition Ratio", ParamKind::Float, "Relative inhibition amplitude (MexicanHat)", 0.5, 0.0, 3.0, true, {}, ""},
+      {"sigma_inh_mm", "Inhibitory Sigma (mm)", ParamKind::Float, "Spatial spread of inhibition (MexicanHat)", 22.0, 1.0, 150.0, true, {}, "",
+       false, "kernel_kind", {"MexicanHat"}, false},
+      {"inh_ratio", "Inhibition Ratio", ParamKind::Float, "Relative inhibition amplitude (MexicanHat)", 0.5, 0.0, 3.0, true, {}, "",
+       false, "kernel_kind", {"MexicanHat"}, false},
   };
   return s;
 }
@@ -1689,6 +1702,7 @@ ToolResult run_surface_geodesic_coupling(const WorkbenchContext& ctx, const nloh
     Plot2DScene kern_sc;
     kern_sc.id = "surface_geodesic_kernel";
     kern_sc.title = "Local Coupling Kernel K(d): " + kernel_kind;
+    kern_sc.tab_label = "Kernel K(d)";
     kern_sc.x_label = "Geodesic Distance d (mm)";
     kern_sc.y_label = "Coupling Weight K(d)";
     kern_sc.x_min = 0.0;
@@ -1701,6 +1715,15 @@ ToolResult run_surface_geodesic_coupling(const WorkbenchContext& ctx, const nloh
     std::snprintf(sbuf, sizeof(sbuf),
                   "seed=%d | reached=%zu/%d | mean_d=%.1fmm | max_d=%.1fmm",
                   seed_v, n_reached, n_verts, d_mean, d_max_reached);
+    char md_buf[24], mx_buf[24];
+    std::snprintf(md_buf, sizeof(md_buf), "%.1f mm", d_mean);
+    std::snprintf(mx_buf, sizeof(mx_buf), "%.1f mm", d_max_reached);
+    kern_sc.badges = {
+        {"Seed", std::to_string(seed_v), 0x38BDF8FFu},
+        {"Reached", std::to_string(n_reached) + "/" + std::to_string(n_verts), 0x22C55EFFu},
+        {"Mean d", md_buf, 0xF59E0BFFu},
+        {"Max d", mx_buf, 0xA855F7FFu},
+    };
     res.scenes.push_back(std::move(kern_sc));
 
     // Scene 2: Geodesic distance histogram from seed vertex
@@ -1717,6 +1740,11 @@ ToolResult run_surface_geodesic_coupling(const WorkbenchContext& ctx, const nloh
     Plot2DScene hist_sc;
     hist_sc.id = "surface_geodesic_dist_hist";
     hist_sc.title = "Geodesic Distance Distribution (mm)";
+    hist_sc.tab_label = "Distance Hist";
+    hist_sc.badges = {
+        {"Reached", std::to_string(n_reached) + "/" + std::to_string(n_verts), 0x22C55EFFu},
+        {"Mean d", md_buf, 0xF59E0BFFu},
+    };
     hist_sc.x_label = "Geodesic Distance (mm)";
     hist_sc.y_label = "Vertex Count";
     hist_sc.x_min = 0.0;
@@ -2612,11 +2640,16 @@ ToolSpec spec_mosaic_apply_heterogeneity() {
       {"subnet_idx", "Subnetwork Index", ParamKind::Int, "Target subnetwork index", 0, 0, 64, true, {}, ""},
       {"param_name", "Parameter Name", ParamKind::String, "Model parameter name (empty = first model param)", "", 0, 0, false, {}, ""},
       {"gradient_source", "Gradient Source", ParamKind::Enum, "Source of regional variation", "StructuralStrength", 0, 0, false,
-       {"StructuralStrength", "AnteriorPosteriorY", "InferiorSuperiorZ", "LeftRightAsymmetry", "CorticalHierarchyProxy", "CustomCSV"}, ""},
+       {"StructuralStrength", "AnteriorPosteriorY", "InferiorSuperiorZ", "LeftRightAsymmetry", "CorticalHierarchyProxy", "CustomCSV", "CustomFile"}, ""},
       {"use_model_default_base", "Use Model Default Base", ParamKind::Bool, "Use the subnetwork's current uniform parameter value as base", true, 0, 0, false, {}, ""},
-      {"base_value", "Base Value", ParamKind::Float, "Baseline parameter value (when not using model default)", 0.0, -100.0, 100.0, true, {}, ""},
-      {"gradient_scale", "Gradient Scale", ParamKind::Float, "Amplitude added over normalized gradient [-1, +1]", 0.2, -100.0, 100.0, true, {}, ""},
-      {"custom_values", "Custom CSV Values", ParamKind::String, "Comma-separated per-region values (for CustomCSV)", "", 0, 0, false, {}, ""},
+      {"base_value", "Base Value", ParamKind::Float, "Baseline parameter value (when not using model default)", 0.0, -100.0, 100.0, true, {}, "",
+       false, "use_model_default_base", {"false"}, false},
+      {"gradient_scale", "Gradient Scale", ParamKind::Float, "Amplitude added over normalized gradient [-1, +1]", 0.2, -100.0, 100.0, true, {}, "",
+       false, "gradient_source", {"CustomCSV", "CustomFile"}, true},
+      {"custom_values", "Custom CSV Values", ParamKind::String, "Comma-separated per-region values (for CustomCSV)", "", 0, 0, false, {}, "",
+       true, "gradient_source", {"CustomCSV"}, false},
+      {"map_file", "Map File (.npy/.csv)", ParamKind::String, "Path to a regional map file (.npy, .csv, .tsv, .txt)", "", 0, 0, false, {}, "",
+       false, "gradient_source", {"CustomFile"}, false},
   };
   return s;
 }
@@ -2706,6 +2739,19 @@ ToolResult run_mosaic_apply_heterogeneity(const WorkbenchContext& ctx, const nlo
       for (size_t i = 0; i < n_nodes; ++i) {
         raw_grad[i] = parsed[i % parsed.size()];
       }
+    } else if (source == "CustomFile") {
+      const std::string path = req.value("map_file", std::string());
+      if (path.empty()) {
+        throw std::invalid_argument("mosaic.apply_heterogeneity: CustomFile requires a non-empty map_file path");
+      }
+      std::vector<double> parsed;
+      std::string ferr;
+      if (!tvb_gui::io::load_numeric_vector_file(path, parsed, &ferr)) {
+        throw std::runtime_error("mosaic.apply_heterogeneity: " + ferr);
+      }
+      for (size_t i = 0; i < n_nodes; ++i) {
+        raw_grad[i] = parsed[i % parsed.size()];
+      }
     } else if (conn_opt && conn_opt->number_of_regions > 0) {
       const int64_t N = conn_opt->number_of_regions;
       for (size_t i = 0; i < n_nodes; ++i) {
@@ -2740,7 +2786,7 @@ ToolResult run_mosaic_apply_heterogeneity(const WorkbenchContext& ctx, const nlo
     }
 
     std::vector<double> final_vals(n_nodes, base_val);
-    if (source == "CustomCSV") {
+    if (source == "CustomCSV" || source == "CustomFile") {
       final_vals = raw_grad;
     } else {
       double gmin = raw_grad[0], gmax = raw_grad[0];
@@ -2774,7 +2820,16 @@ ToolResult run_mosaic_apply_heterogeneity(const WorkbenchContext& ctx, const nlo
     const double pad = std::max(1e-3, 0.15 * (vmax - vmin));
     Plot2DScene sc;
     sc.id = "mosaic_heterogeneity_profile";
-    sc.title = "Regional Heterogeneity: " + sn.model_name + "." + param_name + " (" + source + ")";
+    sc.title = "Regional Heterogeneity: " + sn.model_name + "." + param_name;
+    sc.tab_label = "Regional Profile";
+    char rbuf[48];
+    std::snprintf(rbuf, sizeof(rbuf), "[%.3f, %.3f]", vmin, vmax);
+    sc.badges = {
+        {"Param", param_name, 0xF59E0BFFu},
+        {"Source", source, 0xA855F7FFu},
+        {"Nodes", std::to_string(n_nodes), 0x38BDF8FFu},
+        {"Range", rbuf, 0x22C55EFFu},
+    };
     sc.x_label = "Region Index";
     sc.y_label = param_name;
     sc.x_min = xs.front();
@@ -3198,6 +3253,7 @@ ToolSpec spec_mosaic_configure() {
   s.exec_mode = ToolExecMode::Interactive;
   s.params = {
       {"mosaic_gid", "Base Mosaic", ParamKind::DatatypeRef, "Base MosaicNetwork GID (empty = latest or build from Connectivity)", "", 0, 0, false, {}, "MosaicNetwork"},
+      {"conn_gid", "Connectivity", ParamKind::DatatypeRef, "Connectivity GID (builds fresh Mosaic when Base Mosaic is unset)", "", 0, 0, false, {}, "Connectivity"},
       {"model", "Neural Mass Model", ParamKind::Enum, "TVB neural mass model", "Generic2dOscillator", 0, 0, false, builtin_model_names(), ""},
       {"coupling", "Coupling (a)", ParamKind::Float, "Intra-network linear coupling strength", 0.15, 0.0, 2.0, true, {}, ""},
       {"noise", "Noise (nsig)", ParamKind::Float, "Additive Gaussian noise amplitude", 0.001, 0.0, 0.2, true, {}, ""},
@@ -3227,14 +3283,19 @@ ToolResult run_mosaic_configure(const WorkbenchContext& ctx, const nlohmann::jso
     const bool enable_delays = has_delays ? req["enable_delays"].get<bool>() : true;
     const std::string custom_title = req.value("title", std::string());
 
-    std::string base_mos_gid = resolve_gid_optional(
-        *ctx.dao, ctx.project_id, req.value("mosaic_gid", std::string()), "MosaicNetwork");
+    const std::string explicit_mos_gid = req.value("mosaic_gid", std::string());
+    const std::string explicit_conn_gid = req.value("conn_gid", std::string());
+    std::string base_mos_gid;
+    if (!explicit_mos_gid.empty() || explicit_conn_gid.empty()) {
+      base_mos_gid = resolve_gid_optional(
+          *ctx.dao, ctx.project_id, explicit_mos_gid, "MosaicNetwork");
+    }
     std::optional<tvb_gui::MosaicConfigData> base_mos;
     if (!base_mos_gid.empty()) {
       base_mos = ctx.dao->load_mosaic(base_mos_gid);
     }
 
-    std::string conn_gid = req.value("conn_gid", std::string());
+    std::string conn_gid = explicit_conn_gid;
     if (conn_gid.empty() && base_mos && !base_mos->connectivity_gid.is_null()) {
       conn_gid = base_mos->connectivity_gid.str();
     }
@@ -3247,9 +3308,24 @@ ToolResult run_mosaic_configure(const WorkbenchContext& ctx, const nlohmann::jso
     tvb_gui::MosaicConfigData mos;
     std::vector<std::string> inputs;
     if (base_mos) {
-      mos = *base_mos;
-      inputs.push_back(base_mos_gid);
-      if (conn_opt && mos.connectivity_gid.is_null()) mos.connectivity_gid = conn_opt->gid;
+      bool conn_mismatch = false;
+      if (conn_opt) {
+        if (!base_mos->connectivity_gid.is_null() &&
+            base_mos->connectivity_gid != conn_opt->gid) {
+          conn_mismatch = true;
+        } else if (!base_mos->subnets.empty() &&
+                   !base_mos->validate_partition(conn_opt->number_of_regions)) {
+          conn_mismatch = true;
+        }
+      }
+      if (conn_mismatch && conn_opt) {
+        mos = tvb_gui::MosaicConfigData::make_default_for_connectivity(*conn_opt, model);
+        inputs.push_back(conn_gid);
+      } else {
+        mos = *base_mos;
+        inputs.push_back(base_mos_gid);
+        if (conn_opt && mos.connectivity_gid.is_null()) mos.connectivity_gid = conn_opt->gid;
+      }
     } else if (conn_opt) {
       mos = tvb_gui::MosaicConfigData::make_default_for_connectivity(*conn_opt, model);
       inputs.push_back(conn_gid);
@@ -4245,12 +4321,18 @@ ToolSpec spec_analyze_run() {
   s.params = {
       {"kind", "Analyzer", ParamKind::Enum, "Signal or graph analyzer", "fc", 0, 0, false,
        {"fc", "fcd", "xcorr", "fourier", "coherence", "wavelet", "pca", "mse", "kuramoto", "complexity", "graph"}, ""},
-      {"ts_gid", "TimeSeries", ParamKind::DatatypeRef, "TimeSeries GID (empty = latest)", "", 0, 0, false, {}, "TimeSeries"},
-      {"conn_gid", "Connectivity (for graph)", ParamKind::DatatypeRef, "Connectivity GID (empty = latest)", "", 0, 0, false, {}, "Connectivity"},
-      {"fcd_window", "FCD Window", ParamKind::Int, "FCD sliding window samples", 20, 4, 200, true, {}, ""},
-      {"fcd_step", "FCD Step", ParamKind::Int, "FCD sliding step samples", 4, 1, 100, true, {}, ""},
-      {"mse_scales", "MSE Max Scale", ParamKind::Int, "Costa MSE coarse-graining scales", 8, 2, 20, true, {}, ""},
-      {"z_thresh", "Complexity Z-Threshold", ParamKind::Float, "Z-score threshold for LZc/PCIst binarization", 2.0, 0.5, 6.0, true, {}, ""},
+      {"ts_gid", "TimeSeries", ParamKind::DatatypeRef, "TimeSeries GID (empty = latest)", "", 0, 0, false, {}, "TimeSeries",
+       false, "kind", {"graph"}, true},
+      {"conn_gid", "Connectivity (for graph)", ParamKind::DatatypeRef, "Connectivity GID (empty = latest)", "", 0, 0, false, {}, "Connectivity",
+       false, "kind", {"graph"}, false},
+      {"fcd_window", "FCD Window", ParamKind::Int, "FCD sliding window samples", 20, 4, 200, true, {}, "",
+       false, "kind", {"fcd"}, false},
+      {"fcd_step", "FCD Step", ParamKind::Int, "FCD sliding step samples", 4, 1, 100, true, {}, "",
+       false, "kind", {"fcd"}, false},
+      {"mse_scales", "MSE Max Scale", ParamKind::Int, "Costa MSE coarse-graining scales", 8, 2, 20, true, {}, "",
+       false, "kind", {"mse"}, false},
+      {"z_thresh", "Complexity Z-Threshold", ParamKind::Float, "Z-score threshold for LZc/PCIst binarization", 2.0, 0.5, 6.0, true, {}, "",
+       false, "kind", {"complexity"}, false},
   };
   return s;
 }
@@ -4309,19 +4391,25 @@ ToolResult run_analyze_run(const WorkbenchContext& ctx, const nlohmann::json& re
 
     // Build frontend-agnostic Plot2DScene tailored to analyzer output shape
     Plot2DScene sc;
+    std::vector<PlotBadge> shared_badges;
     if (make_matrix_analysis_scene(kind, mat, sc, "analyzer_")) {
+      shared_badges = sc.badges;
       res.scenes.push_back(std::move(sc));
     }
     if (kind == "kuramoto" && mat.shape.size() == 2u) {
       Plot2DScene plv_sc;
       if (make_matrix_analysis_scene("fc", mat, plv_sc, "analyzer_plv_")) {
         plv_sc.title = "Pairwise Phase-Locking Value (PLV)";
+        plv_sc.tab_label = "PLV Matrix";
+        plv_sc.badges = shared_badges;
         res.scenes.push_back(std::move(plv_sc));
       }
     } else if (kind == "complexity" && !mat.frequencies.empty()) {
       Plot2DScene pci_sc;
       pci_sc.id = "analyzer_pcist_curve";
-      pci_sc.title = "PCIst Cumulative SVD State-Transition Curve";
+      pci_sc.title = "PCIst Cumulative SVD Curve";
+      pci_sc.tab_label = "PCIst SVD";
+      pci_sc.badges = shared_badges;
       pci_sc.x_label = "SVD Component";
       pci_sc.y_label = "Cumulative PCIst";
       std::vector<double> xs(mat.frequencies.size());
