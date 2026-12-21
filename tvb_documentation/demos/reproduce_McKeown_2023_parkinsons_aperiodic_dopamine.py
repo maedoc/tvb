@@ -32,7 +32,9 @@
 #   (slow/structural E/I remodeling that robustly shifts the broadband `1/f` exponent $\chi$).
 # - **Acute dopaminergic axis (`μ`)**: external cortical drive/gain $\mu \in [0.12, 0.44]\,\mathrm{mV}$
 #   (fast L-DOPA-like gain modulation that alters narrowband beta power `13–30 Hz` strongly at
-#   intermediate/healthy $b$, while leaving the steep PD-like `1/f` exponent nearly invariant at low $b$).
+#   intermediate/healthy $b$; in the low-$b$ PD-like regime `b=0.040`, the steep `1/f` exponent $\chi$
+#   remains comparatively stable ($\Delta\chi \approx 0.24$), whereas at healthy `b=0.064`, $\chi$
+#   flattens substantially under increasing drive ($\Delta\chi \approx -0.62$)).
 #
 # ## Paper vs. Demo Scope
 # | Aspect | McKeown et al. (2023/2024) | This Demo |
@@ -166,10 +168,12 @@ for i in range(len(b_vals)):
 
 print(
     f"PD-like steep axis (b=0.040): 1/f χ range = [{exp_grid[0].min():.2f}, {exp_grid[0].max():.2f}] "
-    f"(Δχ={exp_grid[0].max() - exp_grid[0].min():.2f})"
+    f"(Δχ={exp_grid[0].max() - exp_grid[0].min():.2f}, relatively stable)"
 )
 print(
-    f"HC/intermediate axis (b=0.064): rel_β range = [{beta_grid[2].min():.3f}, {beta_grid[2].max():.3f}] "
+    f"HC/intermediate axis (b=0.064): 1/f χ shifts {exp_grid[2, 0]:.2f} -> {exp_grid[2, -1]:.2f} "
+    f"(Δχ={exp_grid[2, -1] - exp_grid[2, 0]:+.2f}) | "
+    f"rel_β range = [{beta_grid[2].min():.3f}, {beta_grid[2].max():.3f}] "
     f"(ratio={beta_grid[2].max() / max(beta_grid[2].min(), 1e-6):.2f}x)"
 )
 print(

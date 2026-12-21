@@ -131,7 +131,7 @@ ic_jr[0] = 0.06 + 0.03 * rng.standard_normal((n_nodes, 1)).astype(np.float32)
 ic_jr[1] = 18.0 + 4.0 * rng.standard_normal((n_nodes, 1)).astype(np.float32)
 ic_jr[2] = 12.0 + 2.5 * rng.standard_normal((n_nodes, 1)).astype(np.float32)
 
-eps_vals = np.array([0.0, 5.0, 15.0, 30.0, 50.0, 80.0, 110.0, 150.0], dtype=np.float64)
+eps_vals = np.array([0.0, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0, 80.0], dtype=np.float64)
 jr_sweep = nb.sweep(
     jr_nets,
     simulation_length=4500.0,
@@ -147,19 +147,24 @@ fs_jr = 1000.0 / float(np.median(np.diff(jr_sweep.times)))
 jr_metrics = []
 for idx in range(len(eps_vals)):
     psp = jr_traces[idx, :, 1, :, 0] - jr_traces[idx, :, 2, :, 0]
-    jr_metrics.append(cl23.extract_wave_sync_metrics(psp, w_row, fs_hz=fs_jr, band=(5.0, 20.0)))
+    m_jr = cl23.extract_wave_sync_metrics(psp, w_row, fs_hz=fs_jr, band=(5.0, 20.0))
+    m_jr["psp_std"] = float(np.std(psp))
+    jr_metrics.append(m_jr)
 
 for ev, m in zip(eps_vals, jr_metrics):
     print(
         f"  eps={ev:5.1f} | R={m['synchrony']:.3f} | meta={m['metastability']:.3f} "
         f"| R_loc={m['local_order_mean']:.3f} | transv_std={m['transverse_std']:.2f} mV "
-        f"| f_peak={m['peak_hz']:.1f} Hz | wave_coh={m['wave_coherence']:.3f}"
+        f"| psp_std={m['psp_std']:.2f} mV | f_peak={m['peak_hz']:.1f} Hz | wave_coh={m['wave_coherence']:.3f}"
     )
 
+best_meta_i = int(np.argmax([m["metastability"] for m in jr_metrics]))
 t_jr = np.arange(jr_traces.shape[1]) / fs_jr
 showcase = {
     rf"JR $\varepsilon={eps_vals[1]:.0f}$ (weak)": jr_traces[1, :, 1, :, 0] - jr_traces[1, :, 2, :, 0],
-    rf"JR $\varepsilon={eps_vals[4]:.0f}$ (transverse)": jr_traces[4, :, 1, :, 0] - jr_traces[4, :, 2, :, 0],
+    rf"JR $\varepsilon={eps_vals[best_meta_i]:.0f}$ (max meta)": (
+        jr_traces[best_meta_i, :, 1, :, 0] - jr_traces[best_meta_i, :, 2, :, 0]
+    ),
 }
 print(f"JansenRit nb.sweep elapsed: {jr_sweep.elapsed:.2f} s")
 fig_2 = cl23.plot_jr_spatiotemporal_sweep(eps_vals, jr_metrics, showcase, t_jr)
@@ -175,18 +180,23 @@ plt.show()
 # %%
 mpr_model = models.MontbrioPazoRoxin(
     tau=np.array([1.0]),
-    Delta=np.array([0.7]),
-    J=np.array([14.5]),
-    eta=np.array([-4.6]),
-    I=np.array([0.0]),
+    Delta=np.array([1.0]),
+    J=np.array([15.0]),
+    eta=np.array([-5.0]),
+    I=np.array([1.5]),
     cr=np.array([1.0]),
     cv=np.array([0.0]),
     variables_of_interest=("r", "V"),
 )
+mpr_lengths = np.full_like(w_row, 0.5)
+np.fill_diagonal(mpr_lengths, 0.0)
 mpr_sn = Subnetwork(
     name="ng",
     model=mpr_model,
-    scheme=integrators.HeunDeterministic(dt=0.002),
+    scheme=integrators.HeunStochastic(
+        dt=0.01,
+        noise=integrators.noise.Additive(nsig=np.array([0.0, 0.05]), noise_seed=42),
+    ),
     nnodes=n_nodes,
 )
 mpr_sn.projections = [
@@ -195,8 +205,8 @@ mpr_sn.projections = [
         "r",
         "r",
         weights=w_row,
-        lengths=np.zeros_like(w_row),
-        cv=1000.0,
+        lengths=mpr_lengths,
+        cv=1.0,
         scale=1.0,
         coupling=Linear(a=1.0),
     )
@@ -204,14 +214,14 @@ mpr_sn.projections = [
 mpr_nets = NetworkSet(subnets=[mpr_sn]).configure()
 
 ic_mpr = np.zeros((2, n_nodes, 1), dtype=np.float32)
-ic_mpr[0] = 0.2 + 0.12 * np.abs(rng.standard_normal((n_nodes, 1))).astype(np.float32)
-ic_mpr[1] = -2.0 + 0.5 * rng.standard_normal((n_nodes, 1)).astype(np.float32)
+ic_mpr[0] = 0.3 + 0.4 * rng.random((n_nodes, 1)).astype(np.float32)
+ic_mpr[1] = -1.5 + 1.5 * rng.standard_normal((n_nodes, 1)).astype(np.float32)
 
 k_vals = np.array([0.0, 0.25, 0.5, 1.0, 1.5, 2.5, 4.0], dtype=np.float64)
 mpr_sweep = nb.sweep(
     mpr_nets,
-    simulation_length=80.0,
-    burn_in_ms=30.0,
+    simulation_length=120.0,
+    burn_in_ms=40.0,
     monitor="tavg",
     monitor_period_ms=0.2,
     initial_states=[ic_mpr],
@@ -228,10 +238,13 @@ sync_mpr = np.array([m["synchrony"] for m in mpr_metrics])
 meta_mpr = np.array([m["metastability"] for m in mpr_metrics])
 finite_mask = np.isfinite(meta_mpr)
 best_i = int(np.nanargmax(np.where(finite_mask, meta_mpr, -1.0))) if np.any(finite_mask) else 0
+r_best_std = float(np.std(mpr_traces[best_i, :, 0, :, 0]))
+assert r_best_std > 1e-2, f"Expected dynamic MPR activity, got std={r_best_std:.3e}"
 t_mpr = np.arange(mpr_traces.shape[1]) / fs_mpr
 print(
     f"MPR nb.sweep elapsed: {mpr_sweep.elapsed:.2f} s | finite={int(finite_mask.sum())}/{len(k_vals)} "
-    f"| max metastability at K={k_vals[best_i]:.2f}: R={sync_mpr[best_i]:.3f}, meta={meta_mpr[best_i]:.3f}"
+    f"| R range [{sync_mpr.min():.3f}, {sync_mpr.max():.3f}] "
+    f"| max metastability at K={k_vals[best_i]:.2f}: R={sync_mpr[best_i]:.3f}, meta={meta_mpr[best_i]:.3f}, std(r)={r_best_std:.3f}"
 )
 fig_3 = cl23.plot_mpr_generalization(
     k_vals, sync_mpr, meta_mpr, mpr_traces[best_i, :, 0, :, 0], t_mpr, mpr_metrics[best_i]["r_series"]

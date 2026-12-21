@@ -339,7 +339,7 @@ def plot_transient_destabilization(
     axes[0, 1].plot(t_win, chi_pcb.mean(axis=1), "s--", lw=1.8, color="steelblue", label="PCB χ(t)")
     axes[0, 1].set_xlabel("Window Center (s)")
     axes[0, 1].set_ylabel("Whole-brain reactivity χ(t)")
-    axes[0, 1].set_title("Transient Reactivity to Periodic Forcing (Fig. 4)")
+    axes[0, 1].set_title("Transient Reactivity (single-seed, strong-forcing proxy)")
     axes[0, 1].legend(fontsize=8)
 
     pet_bel = np.asarray(data["pet_beliveau"], dtype=np.float64)
@@ -349,8 +349,8 @@ def plot_transient_destabilization(
     xs = np.linspace(0.0, 1.0, 50)
     axes[1, 0].plot(xs, m * xs + b, "k--", lw=1.3)
     axes[1, 0].set_xlabel("5-HT2A PET density (Beliveau, norm.)")
-    axes[1, 0].set_ylabel("Peak Δχ (DMT − PCB)")
-    axes[1, 0].set_title(f"Simulated Δχ_max vs. 5-HT2A (r={r_bel:.3f}, p={p_bel:.2e})")
+    axes[1, 0].set_ylabel(r"Peak $\Delta\chi$ (DMT − PCB)")
+    axes[1, 0].set_title(rf"Simulated $\Delta\chi_{{\max}}$ vs. 5-HT2A (r={r_bel:.3f}, p={p_bel:.2e})")
 
     emp_pk = data["emp_delta_peak"]
     axes[1, 1].scatter(emp_pk["receptor_5ht2a"], emp_pk["delta_peak_mean"], s=55, color="teal")

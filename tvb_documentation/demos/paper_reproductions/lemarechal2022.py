@@ -240,8 +240,8 @@ def plot_lemarechal2022_results(
     tag = " [synthetic fallback]" if is_synthetic else " (Zenodo 7015415, CC-BY 4.0)"
 
     ax = axes[0, 0]
-    im = ax.imshow(ds["adult_delay_ms"], vmin=0.0, vmax=30.0, cmap="viridis_r", aspect="auto")
-    fig.colorbar(im, ax=ax, shrink=0.82, label="Axonal delay (ms)")
+    im = ax.imshow(ds["adult_delay_ms"], vmin=0.0, vmax=40.0, cmap="viridis_r", aspect="auto")
+    fig.colorbar(im, ax=ax, shrink=0.82, label="Axonal delay (ms, clipped at 40)")
     ax.set_title(f"F-TRACT Adult Axonal Delays (DK-68){tag}")
     ax.set_xlabel("Recorded region")
     ax.set_ylabel("Stimulated region")
@@ -275,9 +275,9 @@ def plot_lemarechal2022_results(
     ok_e = np.isfinite(emp_peak) & np.isfinite(lat_homo) & np.isfinite(lat_het)
     err_h = float(np.sqrt(np.mean((lat_homo[ok_e] - emp_peak[ok_e]) ** 2))) if np.any(ok_e) else float("nan")
     err_f = float(np.sqrt(np.mean((lat_het[ok_e] - emp_peak[ok_e]) ** 2))) if np.any(ok_e) else float("nan")
-    ax.scatter(emp_peak[ok_e], lat_homo[ok_e], s=26, alpha=0.70, color="#c05621", label=f"Constant v=3.9 m/s (RMSE={err_h:.1f} ms)")
+    ax.scatter(emp_peak[ok_e], lat_homo[ok_e], s=26, alpha=0.70, color="#c05621", label=f"Constant v=4.1 m/s (RMSE={err_h:.1f} ms)")
     ax.scatter(emp_peak[ok_e], lat_het[ok_e], s=26, alpha=0.78, color="#2f855a", label=f"F-TRACT delays (RMSE={err_f:.1f} ms)")
-    lim = [10.0, 90.0]
+    lim = [10.0, 96.0]
     ax.plot(lim, lim, "k--", lw=1.0, alpha=0.6)
     ax.set_xlim(lim)
     ax.set_ylim(lim)

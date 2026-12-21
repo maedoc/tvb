@@ -296,7 +296,7 @@ def plot_empirical_manifold(
     ax.set_yticks(y_pos)
     ax.set_yticklabels(SUBCORTEX_LABELS, fontsize=8)
     ax.set_xlabel("Subcortical-weighted manifold score")
-    ax.set_title("Cortico-Subcortical Manifold (SC_sctx, WeightedMan)")
+    ax.set_title("Cortico-Subcortical Manifold (SC_sctx; Acc=0 in data.mat)")
     ax.invert_yaxis()
 
     ax = axes[1, 1]
@@ -308,7 +308,7 @@ def plot_empirical_manifold(
     ax.set_xticklabels([f"G{k}" for k in idx])
     ax.set_ylim(0.0, 1.0)
     ax.set_ylabel("Correlation / Variance share")
-    ax.set_title("Diffusion-Map Reproduction vs. Empirical gm_ind")
+    ax.set_title("DM vs. gm_ind (top-10% SC; G1 modest r, G2/G3 high)")
     ax.legend(fontsize=8)
 
     fig.tight_layout(rect=[0, 0, 1, 0.96])
@@ -364,7 +364,7 @@ def plot_adolescent_expansion_and_tvb(
     ax.plot(st_b, scfc_bold_hi, "s", color="#c84630", ms=7, label="TVB BOLD: high-ecc")
     ax.set_xlabel("Adolescent maturation stage (0=early → 1=late)")
     ax.set_ylabel("Node SC–FC Spearman coupling")
-    ax.set_title("Adolescent SC–FC Decoupling (Transmodal vs. Anchor)")
+    ax.set_title("SC–FC Coupling (modest stage shift, prelim. hierarchy)")
     ax.legend(fontsize=8)
 
     ax = axes[1, 1]

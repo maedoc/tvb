@@ -313,12 +313,14 @@ def plot_jr_spatiotemporal_sweep(
     ax.plot(eps_vals, meta, "s--", color="#f97316", lw=1.6, label="Metastability")
     ax.set_xlabel(r"Coupling strength $\varepsilon$")
     ax.set_ylabel("Order Parameter")
-    ax.set_ylim(0, 1.05)
+    ax.set_ylim(-0.04, 1.05)
     ax.set_title("Jansen-Rit Sync vs. Coupling")
     ax2 = ax.twinx()
     ax2.plot(eps_vals, tstd, "^:", color="#7c3aed", lw=1.3, label="Transverse std")
     ax2.set_ylabel("Transverse std (mV)", color="#7c3aed")
-    ax.legend(loc="lower left", frameon=False, fontsize=8)
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="upper left", bbox_to_anchor=(0.0, 1.24), ncol=2, frameon=True, framealpha=0.9, fontsize=7.5)
     ax.grid(alpha=0.25)
 
     keys = list(traces_showcase.keys())
@@ -370,14 +372,14 @@ def plot_mpr_generalization(
         cmap="magma",
     )
     ax.set_title(r"NG-NMM Firing Rate $r_i(t)$ Raster")
-    ax.set_xlabel("Time (s)")
+    ax.set_xlabel(r"Time (a.u., $\tau$)")
     ax.set_ylabel("ROI index")
     fig.colorbar(im, ax=ax, shrink=0.82)
 
     ax = axes[2]
     ax.plot(t_s, r_series, color="#0f766e", lw=1.3)
     ax.set_ylim(0, 1.05)
-    ax.set_xlabel("Time (s)")
+    ax.set_xlabel(r"Time (a.u., $\tau$)")
     ax.set_ylabel("Kuramoto Order R(t)")
     ax.set_title("Traveling-Wave Synchrony Trace")
     ax.grid(alpha=0.25)

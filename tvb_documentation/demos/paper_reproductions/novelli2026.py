@@ -282,7 +282,7 @@ def plot_empirical_novelli2026(emp: Dict[str, object]) -> plt.Figure:
     ax.set_xticks(x_t)
     ax.set_xticklabels([TASK_LABELS[t] for t in tasks_ord])
     ax.set_ylabel("Global-signal LZc")
-    ax.set_title(f"{emp['subject_id']} Context × Session LZc")
+    ax.set_title(f"{emp['subject_id']} Context × Session LZc (FD 0.11→0.21)")
     ax.legend(frameon=False, fontsize=8)
     ax.grid(alpha=0.25)
 
@@ -292,8 +292,18 @@ def plot_empirical_novelli2026(emp: Dict[str, object]) -> plt.Figure:
     cols = ["#0f766e" if v >= 0 else "#dc2626" for v in dlzc]
     ax.bar(x_t, dlzc, color=cols, width=0.55)
     ax.axhline(0.0, color="#1f2937", linewidth=0.9)
+    y_lo = min(float(dlzc.min()) - 0.025, -0.042)
+    y_hi = max(float(dlzc.max()) + 0.022, 0.128)
+    ax.set_ylim(y_lo, y_hi)
     for idx, (dv, fd) in enumerate(zip(dlzc, fd_2)):
-        ax.text(idx, dv + (0.008 if dv >= 0 else -0.015), f"FD={fd:.2f}", ha="center", fontsize=7.5)
+        ax.text(
+            idx,
+            dv + (0.004 if dv >= 0 else -0.006),
+            f"FD={fd:.2f}",
+            ha="center",
+            va="bottom" if dv >= 0 else "top",
+            fontsize=7.5,
+        )
     ax.set_xticks(x_t)
     ax.set_xticklabels([TASK_LABELS[t] for t in tasks_ord])
     ax.set_ylabel("ΔLZc (ses-02 − ses-01)")
@@ -318,7 +328,7 @@ def plot_2d_context_heatmaps(
     )
     fig, axes = plt.subplots(2, 2, figsize=(11.6, 8.2))
     fig.suptitle(
-        "TVB ReducedWongWangExcInh — 5-HT2A Gain × Sensory-Context Drive Sweep",
+        "TVB ReducedWongWangExcInh — 5-HT2A Gain × Sensory-Context Drive (single seed, G=1.2)",
         fontsize=11.5,
         fontweight="bold",
     )

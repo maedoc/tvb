@@ -71,15 +71,19 @@ print(
 )
 
 # %% [markdown]
-# ## 2. Competing TVB Delay Models: Constant `v = 3.9 m/s` vs. Empirical F-TRACT Delays
+# ## 2. Competing TVB Delay Models: Constant `v = 4.1 m/s` vs. Empirical F-TRACT Delays
 #
 # We simulate single-pulse CCEP propagation in TVB **`JansenRit`** across 4 representative
 # left-hemisphere seed hubs (`l_insula`, `l_precentral`, `l_rostralmiddlefrontal`,
 # `l_middletemporal`), recording cortical responses with **`monitors.iEEG.from_region_gain`**
-# and extracting N1 latencies with **`tvb.analyzers.extract_ccep_n1_latency`**.
+# and extracting negative N1 trough latencies with **`tvb.analyzers.extract_ccep_n1_latency`**
+# (`polarity="neg"`). Matching identical deterministic zero initial conditions across paired
+# stimulated/baseline runs eliminates pre-stimulus relaxation artifacts; the remaining constant
+# positive offset (~30 ms) reflects the Jansen–Rit synaptic kernel cascade.
 
 # %%
-v_ref = 3.9
+v_ref = 4.1
+dt = 0.5
 base_conn = Connectivity.from_file("connectivity_68.zip")
 base_conn.configure()
 w_norm = base_conn.weights.copy()
@@ -106,6 +110,8 @@ def _sim_ccep(lengths_mm: np.ndarray, seed_idx: int, amp: float) -> tuple:
         speed=np.array([v_ref]),
     )
     conn.configure()
+    conn.set_idelays(dt)
+    ic_zero = np.zeros((conn.horizon, 6, n_reg, 1), dtype=np.float64)
     w = np.zeros(n_reg, dtype=np.float64)
     w[seed_idx] = 1.0
     stimulus = StimuliRegion(
@@ -119,7 +125,7 @@ def _sim_ccep(lengths_mm: np.ndarray, seed_idx: int, amp: float) -> tuple:
         a=np.array([0.10]),
         b=np.array([0.05]),
         v0=np.array([6.0]),
-        mu=np.array([0.12]),
+        mu=np.array([0.22]),
         variables_of_interest=("y1", "y2"),
     )
     mon = monitors.iEEG.from_region_gain(gain=ieeg_gain, period=1.0, variables_of_interest=[0, 1])
@@ -127,14 +133,16 @@ def _sim_ccep(lengths_mm: np.ndarray, seed_idx: int, amp: float) -> tuple:
         model=mdl,
         connectivity=conn,
         coupling=coupling.SigmoidalJansenRit(a=np.array([15.0])),
-        integrator=integrators.HeunDeterministic(dt=0.5),
+        integrator=integrators.HeunDeterministic(dt=dt),
         monitors=(mon,),
         stimulus=stimulus,
+        initial_conditions=ic_zero,
         simulation_length=sim_len_ms,
     )
     sim.configure()
+    t0 = float(sim.current_step) * dt
     (t_arr, data_arr), = sim.run()
-    return t_arr, data_arr[:, 0, :, 0] - data_arr[:, 1, :, 0]
+    return t_arr - t0, data_arr[:, 0, :, 0] - data_arr[:, 1, :, 0]
 
 
 def run_ccep_latencies(lengths_mm: np.ndarray, seed_idx: int) -> np.ndarray:
@@ -151,6 +159,7 @@ def run_ccep_latencies(lengths_mm: np.ndarray, seed_idx: int) -> np.ndarray:
         baseline_window_ms=(-80.0, -5.0),
         n1_window_ms=(9.0, 95.0),
         min_zscore=3.0,
+        polarity="neg",
     )
     return res["latency_ms"]
 

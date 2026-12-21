@@ -430,7 +430,7 @@ def plot_fc_and_tvb_validation(
     mm = psd_fit["model_mean"]
     axes[1, 1].fill_between(f, np.maximum(em - es, 1e-4), em + es, color="#718096", alpha=0.25, label="MEG ±1 SD (N=36)")
     axes[1, 1].plot(f, em, color="#1a202c", lw=2.0, label="Empirical MEG mean")
-    axes[1, 1].plot(f, mm, color="#c05621", lw=2.0, ls="--", label=f"SGM (r = {psd_fit['r_psd']:.3f})")
+    axes[1, 1].plot(f, mm, color="#c05621", lw=2.0, ls="--", label=f"SGM (log-PSD r = {psd_fit['r_psd']:.3f})")
     axes[1, 1].set_yscale("log")
     axes[1, 1].set_xlabel("Frequency (Hz)")
     axes[1, 1].set_ylabel("Normalized PSD")
@@ -454,15 +454,17 @@ def plot_npe_posteriors(npe_res: Dict[str, object]) -> plt.Figure:
 
     fig, axes = plt.subplots(1, len(PARAM_NAMES), figsize=(14.8, 3.4), constrained_layout=True)
     for idx, ax in enumerate(axes):
-        ax.hist(samples[:, idx], bins=24, density=True, color="#4299e1", alpha=0.72, edgecolor="white")
-        ax.axvline(truth[idx], color="#c53030", lw=2.0, label="Target")
-        ax.axvline(post_mean[idx], color="#1a202c", lw=1.6, ls="--", label="Post. mean")
+        n_bins = 40 if idx == 4 else 24
+        ax.hist(samples[:, idx], bins=n_bins, density=True, color="#4299e1", alpha=0.72, edgecolor="white", zorder=3)
+        ax.axvline(truth[idx], color="#c53030", lw=1.8, label="Target", zorder=4)
+        ax.axvline(post_mean[idx], color="#1a202c", lw=1.2, ls="--", label="Post. mean", zorder=5)
         ax.set_xlim(PRIOR_LOW[idx], PRIOR_HIGH[idx])
+        ax.set_ylim(0.0, ax.get_ylim()[1] * 1.18)
         ax.set_title(PARAM_LABELS[idx], fontsize=10, fontweight="bold")
         ax.set_xlabel(f"μ={post_mean[idx]:.3f} ± {post_std[idx]:.3f}", fontsize=8.5)
         if idx == 0:
             ax.set_ylabel("Posterior density")
-            ax.legend(fontsize=7.5, loc="upper left")
+            ax.legend(fontsize=7.5, loc="upper right")
     fig.suptitle(
         f"TVB Native NPE Posteriors ({npe_res['backend'].upper()} backend, N={len(samples)} draws)",
         fontsize=12,

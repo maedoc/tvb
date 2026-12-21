@@ -293,7 +293,7 @@ def plot_tvb_alpha_gating(
     axes[1, 1].plot(sweep_a, sweep_gate, "o-", color="#2a9d8f", lw=2.2)
     axes[1, 1].axhline(0.0, color="k", lw=0.8, ls=":")
     axes[1, 1].set_xlabel("Hopf bifurcation parameter a (ms⁻¹)")
-    axes[1, 1].set_ylabel("Mean gating (Weak − Strong ΔBOLD)")
+    axes[1, 1].set_ylabel("Mean gating (Weak − Strong power excess ×10³)")
     axes[1, 1].set_title(
         f"Gating Near Bifurcation (Emp mean diff = {float(np.nanmean(emp_diff_me)):+.2f} β)"
     )

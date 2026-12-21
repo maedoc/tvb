@@ -340,8 +340,8 @@ def plot_tvb_bilateral_attention(
     axes[1, 1].plot(bias_vals, rh_sweep_lr, "s-", color="#e63946", lw=2.2, label="Right Hem (Oz→Fz)")
     axes[1, 1].axhline(0.0, color="k", ls=":", lw=1.0)
     axes[1, 1].set_xlabel("Spatial attention cue bias (+ = Attend Right)")
-    axes[1, 1].set_ylabel("Alpha (8–12 Hz) FW/BW (dB)")
-    axes[1, 1].set_title("Lateralized Cue-Gating Crossover")
+    axes[1, 1].set_ylabel("Alpha (8–12 Hz) FW/BW (dB, + = Oz→Fz)")
+    axes[1, 1].set_title("Cue-Gating Crossover (single seed)")
     axes[1, 1].legend(frameon=False, fontsize=8.5)
     axes[1, 1].grid(alpha=0.3)
 

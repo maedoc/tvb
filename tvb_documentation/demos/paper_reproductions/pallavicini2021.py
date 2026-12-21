@@ -244,7 +244,7 @@ def _plot_emp_bands(ax, emp_ec: Dict[str, object], emp_dmt: Dict[str, object]) -
     ax.set_xticks(x)
     ax.set_xticklabels([k.capitalize() for k in BAND_ORDER], fontsize=8.5)
     ax.set_ylabel("Relative posterior power")
-    ax.set_title("Empirical Alpha Collapse", fontsize=10, fontweight="bold")
+    ax.set_title("Empirical PSD Band Shift (Δ↑, α↓)", fontsize=10, fontweight="bold")
     ax.legend(frameon=False, fontsize=8)
     ax.grid(axis="y", alpha=0.25)
 

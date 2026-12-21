@@ -87,8 +87,8 @@ plt.show()
 # ## 2. Visible TVB `ReducedWongWangExcInh` + FIC Propofol `ESC` Sweep
 #
 # Using `connectivity_68.zip` (zero-diagonal, max-normalized), we solve analytical feedback inhibition control
-# (`balance_fic_analytical`) at global coupling `G = 2.0` and sweep `ctx.J_i` across 7 empirical propofol
-# effect-site concentrations spanning `0.0 → 2.86 μg/mL` via `nb.sweep` (`bold_period = 800.0 ms`, `seed = 42`).
+# (`balance_fic_analytical`) at global coupling `G = 1.8` and sweep `ctx.J_i` across 7 empirical propofol
+# effect-site concentrations spanning `0.0 → 2.86 μg/mL` via `nb.sweep` (`bold_period = 800.0 ms`, `nsig = 3e-4`, `seed = 42`).
 
 # %%
 conn = Connectivity.from_file("connectivity_68.zip")
@@ -100,7 +100,7 @@ lengths = 0.5 * (conn.tract_lengths + conn.tract_lengths.T)
 np.fill_diagonal(lengths, 0.0)
 n_nodes = conn.number_of_regions
 
-g_cpl = 2.0
+g_cpl = 1.8
 ji_base = balance_fic_analytical(w, G=g_cpl)
 rww = models.ReducedWongWangExcInh(G=np.array([g_cpl]), J_i=ji_base)
 ctx_sn = Subnetwork(
@@ -108,7 +108,7 @@ ctx_sn = Subnetwork(
     model=rww,
     scheme=integrators.EulerStochastic(
         dt=1.0,
-        noise=integrators.noise.Additive(nsig=np.array([5e-5, 5e-5]), noise_seed=42),
+        noise=integrators.noise.Additive(nsig=np.array([3e-4, 3e-4]), noise_seed=42),
     ),
     nnodes=n_nodes,
     monitors=[monitors.TemporalAverage(period=100.0)],
@@ -135,9 +135,10 @@ print(f"nb.sweep elapsed: {sweep_res.elapsed_seconds:.2f} s | BOLD shape: {bold_
 # %% [markdown]
 # ## 3. Simulated FC Attenuation, FCD Fluidity Collapse & KS Divergence
 #
-# As `J_i(ESC)` climbs across `sub-02`'s empirical `LOR` threshold (`1.43 μg/mL`), the model passes through
-# critical slowing (elevated `FCD` similarity and reduced fluidity) before collapsing into an over-damped,
-# low-`|FC|` deep-sedation state.
+# As `J_i(ESC)` climbs across `sub-02`'s empirical `LOR` threshold (`1.43 μg/mL`), simulated `mean|FC|` declines
+# smoothly from realistic sparse wake connectivity (~0.45) to an over-damped deep-sedation state (~0.16) while
+# fluidity trends downward. Note that in the single-subject empirical trace (`sub-02`), `task3` crosses the `ROR`
+# transition window, so its pooled fluidity reflects mixed sedation/recovery states rather than pure deep sedation.
 
 # %%
 iu = np.triu_indices(n_nodes, k=1)

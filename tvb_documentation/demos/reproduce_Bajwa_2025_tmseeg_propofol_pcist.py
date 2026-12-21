@@ -88,8 +88,11 @@ row_sums = w_norm.sum(axis=1, keepdims=True)
 conn.weights = np.divide(w_norm, row_sums, out=np.zeros_like(w_norm), where=row_sums > 0)
 conn.speed = np.array([3.9])
 conn.configure()
+dt = 0.5
+conn.set_idelays(dt)
 
 n_reg = conn.number_of_regions
+ic_zero = np.zeros((conn.horizon, 6, n_reg, 1), dtype=np.float64)
 labels = [str(l) for l in conn.region_labels]
 stim_idx = next(i for i, l in enumerate(labels) if "l_precentral" in l.lower())
 eeg_gain = b25.build_spherical_eeg_gain(conn.centres, n_sensors=64)
@@ -117,15 +120,17 @@ def _sim_jr_eeg(b_ms: float, B_mv: float, amp: float) -> tuple:
         model=mdl,
         connectivity=conn,
         coupling=coupling.SigmoidalJansenRit(a=np.array([12.0])),
-        integrator=integrators.HeunDeterministic(dt=0.5),
+        integrator=integrators.HeunDeterministic(dt=dt),
         monitors=(mon,),
         stimulus=stimulus,
+        initial_conditions=ic_zero.copy(),
         simulation_length=sim_len_ms,
     )
     sim.configure()
+    t0 = float(sim.current_step) * dt
     (t_arr, data_arr), = sim.run()
-    # Pyramidal membrane potential proxy: PSP_exc (y1) - PSP_inh (y2)
-    return t_arr, (data_arr[:, 0, :, 0] - data_arr[:, 1, :, 0]).T
+    # Subtract history-buffer start offset so stimulus onset aligns with stim_ms.
+    return t_arr - t0, (data_arr[:, 0, :, 0] - data_arr[:, 1, :, 0]).T
 
 
 def run_tms_state(b_ms: float, B_mv: float, seed: int = 42) -> dict:

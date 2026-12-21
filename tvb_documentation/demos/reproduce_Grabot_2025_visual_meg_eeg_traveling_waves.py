@@ -156,7 +156,7 @@ print(
 # %% [markdown]
 # ## 3. Conduction-Velocity Sweep: When Do MEG and EEG Disambiguate Wave Topologies?
 #
-# Sweeping axonal conduction velocity (`cv = 0.4–1.6 m/s`) modulates the cortical phase gradient across V1 eccentricity rings. Slower velocities produce stronger spatial phase dispersion across the folded calcarine sulcus, sharply boosting MEG and EEG separation of traveling-out, traveling-in, and standing waves.
+# Sweeping axonal conduction velocity (`cv = 0.4–1.6 m/s`) modulates the cortical phase gradient across V1 eccentricity rings. Because this single-seed idealized V1 patch has minimal sensor noise, simulated discriminability (`D ≈ 0.39–0.87`) is substantially higher than empirical `n = 19` MEG/EEG (`D ≈ 0.06–0.08`) and varies non-monotonically with `cv` due to phase-wrap interference along the folded calcarine strip.
 
 # %%
 cvs = np.array([0.4, 0.6, 0.9, 1.2, 1.6], dtype=np.float64)

@@ -254,14 +254,17 @@ def _plot_region_bars(
 ) -> None:
     x = np.array([0.0, 1.0])
     width = 0.24
+    max_val = 0.0
     for gi, (grp, col) in enumerate(zip(groups, colors)):
         vals = [metric_fn(summary[grp]["Ant"]), metric_fn(summary[grp]["Post"])]
+        max_val = max(max_val, float(np.max(vals)))
         ax.bar(x + (gi - 1) * width, vals, width=width, color=col, label=grp)
     ax.set_xticks(x)
     ax.set_xticklabels(["Anterior\n(frontal)", "Posterior\n(parieto-occ.)"])
     ax.set_ylabel(ylabel)
+    ax.set_ylim(0.0, max(max_val * 1.26, 1e-6))
     ax.set_title(title)
-    ax.legend(frameon=False, fontsize=8.0)
+    ax.legend(frameon=False, fontsize=8.0, loc="upper center", ncol=len(groups))
     ax.grid(axis="y", alpha=0.3)
 
 

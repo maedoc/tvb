@@ -25,6 +25,7 @@ import warnings
 from typing import Dict, List, Tuple
 
 import matplotlib.pyplot as plt
+from matplotlib.ticker import NullFormatter, ScalarFormatter
 import numpy as np
 from scipy.optimize import curve_fit
 from scipy.stats import pearsonr
@@ -283,6 +284,9 @@ def plot_fig2_empirical_ieeg(emp_human: Dict[str, np.ndarray]) -> plt.Figure:
     axes[1].set_xticklabels([LOBE_NAMES[lid] for lid in lobe_ids], rotation=20)
     axes[1].set_ylabel(r"Intrinsic timescale $\tau$ (ms)")
     axes[1].set_yscale("log")
+    axes[1].set_yticks([5, 10, 20, 40])
+    axes[1].yaxis.set_major_formatter(ScalarFormatter())
+    axes[1].yaxis.set_minor_formatter(NullFormatter())
     axes[1].set_title("(b) Timescale by Cortical Lobe")
 
     for lid in lobe_ids:
@@ -296,6 +300,9 @@ def plot_fig2_empirical_ieeg(emp_human: Dict[str, np.ndarray]) -> plt.Figure:
             label=LOBE_NAMES[lid],
         )
     axes[2].set_xscale("log")
+    axes[2].set_xticks([2, 5, 10, 20, 50])
+    axes[2].xaxis.set_major_formatter(ScalarFormatter())
+    axes[2].xaxis.set_minor_formatter(NullFormatter())
     axes[2].set_xlabel(r"Lorentzian knee frequency $f_k$ (Hz)")
     axes[2].set_ylabel(r"Aperiodic exponent $\chi$")
     axes[2].set_title("(c) Knee Frequency vs. 1/f Exponent")
@@ -347,6 +354,9 @@ def plot_tvb_vs_empirical(
         axes[0, 0].loglog(fm, psd_sim[f_mask, idx], color=col, alpha=0.55, linewidth=1.2)
         fit_y = 10.0 ** lorentzian_log10(fm, *fits_sim["popts"][idx])
         axes[0, 0].loglog(fm, fit_y, color=col, linestyle="--", linewidth=1.8, label=lab)
+    axes[0, 0].set_xticks([2, 5, 10, 20, 50])
+    axes[0, 0].xaxis.set_major_formatter(ScalarFormatter())
+    axes[0, 0].xaxis.set_minor_formatter(NullFormatter())
     axes[0, 0].set_xlabel("Frequency (Hz)")
     axes[0, 0].set_ylabel("PSD (a.u./Hz)")
     axes[0, 0].set_title(f"(a) TVB PSDs & Lorentzian Fits (med R²={np.median(fits_sim['r2']):.3f})")
@@ -356,7 +366,7 @@ def plot_tvb_vs_empirical(
     xs, ys, r_val, p_val = _ols_line(h_proxy, fits_sim["log_tau_ms"])
     axes[0, 1].scatter(h_proxy, fits_sim["log_tau_ms"], s=28, alpha=0.8, color="#2a9d8f", edgecolors="white", linewidths=0.3)
     axes[0, 1].plot(xs, ys, color="#1f2937", linestyle="--", linewidth=1.8)
-    axes[0, 1].set_xlabel("DK-68 Hierarchy Proxy (0=Unimodal → 1=Transmodal)")
+    axes[0, 1].set_xlabel("DK-68 5-tier Hierarchy Proxy (0=Unimodal → 1=Transmodal)")
     axes[0, 1].set_ylabel(r"Simulated $\log_{10}(\tau\;[\mathrm{ms}])$")
     axes[0, 1].set_title(f"(b) TVB Timescale Hierarchy (r={r_val:+.3f}, p={p_val:.1e})")
 
@@ -369,10 +379,13 @@ def plot_tvb_vs_empirical(
     ax_c.set_ylim(-0.3, 1.05)
     ax_c2 = ax_c.twinx()
     ax_c2.fill_between(sweep_slopes, sweep_tau_min, sweep_tau_max, color="#e76f51", alpha=0.2, label="Sim τ range")
-    ax_c2.axhline(float(emp_features["tau_ms"].min()), color="#6b7280", linestyle=":", linewidth=1.1)
+    ax_c2.axhline(float(emp_features["tau_ms"].min()), color="#6b7280", linestyle=":", linewidth=1.1, label="Emp τ min/max")
     ax_c2.axhline(float(emp_features["tau_ms"].max()), color="#6b7280", linestyle=":", linewidth=1.1)
     ax_c2.set_ylabel(r"$\tau$ min–max span (ms)", color="#c44e52")
     ax_c2.tick_params(axis="y", labelcolor="#c44e52")
+    h1, l1 = ax_c.get_legend_handles_labels()
+    h2, l2 = ax_c2.get_legend_handles_labels()
+    ax_c.legend(h1 + h2, l1 + l2, frameon=False, fontsize=7.5, loc="upper left")
     ax_c.set_title("(c) Graded vs. Homogeneous Time Constants")
 
     # (d) Distribution comparison: empirical Glasser-180 vs. simulated DK-68

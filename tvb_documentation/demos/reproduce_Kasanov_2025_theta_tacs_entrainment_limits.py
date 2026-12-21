@@ -45,7 +45,7 @@
 # |---|---|---|
 # | Behavioral cohort | Exp 1 (*n* = 31), 3 tasks × 2 loads | Full OSF `v2qwc` `Exp1_behData.csv` (*n* = 31) paired verum − sham analysis |
 # | Resting EEG | 25 public subjects on `ds005034` (129-ch EGI, EC+EO) | Paired `sub-04` eyes-closed resting-state EEG (smallest complete pair, ~174 MB cached) via pure NumPy/SciPy EEGLAB reader |
-# | Mechanism | Empirical null theta + off-target alpha suppression | `SupHopf` Arnold tongue + `Sinusoid` (`0.006` kHz) + `nb.sweep` post-stimulus relaxation limit + `monitors.EEG.from_region_gain` |
+# | Mechanism | Empirical null theta + off-target alpha suppression | Native TVB **`nb.sweep`** for subcritical relaxation limit (panel B) + matching Python Euler `SupHopf` integration for Arnold tongue (A) & 6-node `Sinusoid`/`EEG` circuit (C–D) |
 
 # %% [markdown]
 # ## 1. Empirical Resting-State EEG & Behavioral Working-Memory Results
@@ -94,13 +94,13 @@ plt.show()
 # ## 2. 6 Hz `SupHopf` Arnold Tongue & Post-Stimulus Relaxation Limit (`nb.sweep`)
 #
 # First we evaluate a 2D Arnold-tongue grid `(f_tacs, A_tacs)` on a 6 Hz `SupHopf` oscillator
-# ($\omega_0 = 2\pi \cdot 0.006\,\mathrm{rad/ms}$). Then we run TVB's native C++ `nb.sweep`
-# across Hopf bifurcation values $a \in [-0.010, -0.001]\,\mathrm{ms}^{-1}$ to measure how quickly
-# a driven subcritical theta envelope decays once external stimulation switches off.
+# ($\omega_0 = 2\pi \cdot 0.006\,\mathrm{rad/ms}$) using matching Python Euler integration. Then we run
+# TVB's native C++ **`nb.sweep`** across Hopf bifurcation values $a \in [-0.010, -0.001]\,\mathrm{ms}^{-1}$
+# to measure how quickly a driven subcritical theta envelope decays once external stimulation switches off.
 
 # %%
 freqs_hz = np.linspace(4.0, 8.0, 17)
-amps = np.linspace(0.0, 0.0028, 15)
+amps = np.linspace(0.0, 0.0016, 15)
 f_grid, a_grid = np.meshgrid(freqs_hz, amps)
 w_drive = 2.0 * np.pi * f_grid * 1e-3
 w0 = 2.0 * np.pi * 6.0 * 1e-3
@@ -167,9 +167,9 @@ print(f"Arnold tongue PLV @ 6 Hz (amp={amps[3]:.4f}): {plv_map[3, 8]:.3f} | @ 5 
 # ## 3. Coupled Fronto-Parietal `SupHopf` + `Sinusoid` (`0.006` kHz) & `EEG.from_region_gain`
 #
 # We apply a realistic dipolar `Fpz–CPz` 6 Hz `Sinusoid` drive across 3 stimulation strengths
-# (`sham = 0.0`, `weak = 0.0008`, `strong = 0.0022`) to a 6-node fronto-parietal circuit
-# (3 frontal theta hubs + 3 posterior alpha hubs) and evaluate post-stimulation EEG PSD via
-# `monitors.EEG.from_region_gain`.
+# (`sham = 0.0`, `weak = 0.0005`, `strong = 0.0012`) to a 6-node fronto-parietal circuit
+# (3 frontal theta hubs + 3 posterior alpha hubs) integrated with matching Python Euler steps
+# (using `Sinusoid.evaluate` and `monitors.EEG.from_region_gain.gain`).
 
 # %%
 n_nodes = 6
@@ -222,7 +222,7 @@ def run_frontoparietal_condition(amp_tacs: float, n_trials: int = 8, seed0: int 
             yn = yn + dy + 0.0008 * rr.standard_normal(n_nodes)
             tr_x[k] = xn
         eeg_post = tr_x[stim_off : stim_off + 2500] @ eeg_mon.gain.T
-        fr, psd_ch = compute_welch_psd(eeg_post, fs=1000.0, nperseg=1000, noverlap=500, axis=0)
+        fr, psd_ch = compute_welch_psd(eeg_post, fs=1000.0, nperseg=2000, noverlap=1000, axis=0)
         psd_m = psd_ch.mean(axis=1)
         bp = compute_bandpower(fr, psd_m, {"theta": (4.0, 8.0), "alpha": (8.0, 13.0)}, relative=False)
         freqs_out = fr
@@ -232,8 +232,8 @@ def run_frontoparietal_condition(amp_tacs: float, n_trials: int = 8, seed0: int 
     return freqs_out, np.mean(psds, axis=0), float(np.mean(bp_t)), float(np.mean(bp_a))
 
 
-cond_labels = ["Sham\n(0.0)", "Weak\n(0.0008)", "Strong\n(0.0022)"]
-cond_amps = [0.0, 0.0008, 0.0022]
+cond_labels = ["Sham\n(0.0)", "Weak\n(0.0005)", "Strong\n(0.0012)"]
+cond_amps = [0.0, 0.0005, 0.0012]
 sim_res = [run_frontoparietal_condition(a_v) for a_v in cond_amps]
 t0_b, a0_b = sim_res[0][2], sim_res[0][3]
 post_theta_pct = np.array([100.0 * (r[2] / t0_b - 1.0) for r in sim_res])
@@ -245,8 +245,8 @@ fig_tvb = ka.plot_tvb_tacs_limits(
     freqs_hz,
     amps,
     plv_map,
-    0.0008,
-    0.0022,
+    0.0005,
+    0.0012,
     relax_a,
     relax_tau_ms,
     cond_labels,

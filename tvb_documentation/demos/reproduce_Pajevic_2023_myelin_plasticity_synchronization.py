@@ -84,12 +84,68 @@ plt.show()
 # (updating `Connectivity.tract_lengths = delays_ms * speed` at each epoch boundary).
 
 # %%
+from tvb.analyzers import metric_kuramoto_index
+from tvb.datatypes.connectivity import Connectivity
+from tvb.simulator import coupling, integrators, models, monitors, simulator
+
 taug_vals = np.array([10.0, 20.0, 30.0, 50.0])
 jitter_vals = np.array([1.0, 3.0, 5.0, 10.0])
 sw_res = p23.sweep_omp_robustness(taug_vals, jitter_vals, seed=42)
 print(f"Fig. 4 sweep: min ratio={sw_res['spread_ratio'].min():.2f}, max ratio={sw_res['spread_ratio'].max():.2f}")
 
-tvb_res = p23.run_tvb_kuramoto_omp_epochs(corr_res["delays_ms"], sim_len_ms=1500.0, dt_ms=0.5, seed=42)
+# Explicit epoch-based TVB Kuramoto loop updating Connectivity.tract_lengths = delays * speed
+omp_delays = corr_res["delays_ms"]
+epoch_indices = np.linspace(0, omp_delays.shape[0] - 1, 7, dtype=int)
+n_ax = omp_delays.shape[1]
+speed_mm_ms = 1.0
+dt_ms = 0.5
+omega_rad_ms = 2.0 * np.pi * 60.0 * 1e-3  # 60 Hz * 50 ms nominal delay = 3 full cycles
+kur_mean = np.zeros(len(epoch_indices), dtype=np.float64)
+kur_meta = np.zeros(len(epoch_indices), dtype=np.float64)
+spread_ms = np.zeros(len(epoch_indices), dtype=np.float64)
+r_traces = []
+for idx, ep in enumerate(epoch_indices):
+    delays = omp_delays[ep]
+    spread_ms[idx] = float(np.std(delays))
+    d_mat = 0.5 * (delays[:, None] + delays[None, :])
+    np.fill_diagonal(d_mat, 0.0)
+    conn = Connectivity(
+        weights=(np.ones((n_ax, n_ax)) - np.eye(n_ax)) / max(1, n_ax - 1),
+        tract_lengths=np.maximum(0.5, d_mat * speed_mm_ms),
+        region_labels=np.array([f"Ax{i}" for i in range(n_ax)]),
+        centres=np.column_stack([np.arange(n_ax) * 10.0, np.zeros(n_ax), np.zeros(n_ax)]),
+        speed=np.array([speed_mm_ms]),
+    )
+    conn.configure()
+    sim = simulator.Simulator(
+        model=models.Kuramoto(omega=np.full(n_ax, omega_rad_ms, dtype=np.float64)),
+        connectivity=conn,
+        coupling=coupling.Kuramoto(a=np.array([0.005], dtype=np.float64)),
+        integrator=integrators.HeunDeterministic(dt=dt_ms),
+        monitors=(monitors.TemporalAverage(period=1.0),),
+        simulation_length=1500.0,
+    ).configure()
+    h_len = sim.history.buffer.shape[0]
+    t_hist = np.arange(-h_len + 1, 1, dtype=np.float64) * dt_ms
+    lag_phi = -omega_rad_ms * (delays - np.mean(delays))
+    sim.history.buffer[:, 0, :, 0] = t_hist[:, None] * omega_rad_ms + lag_phi[None, :]
+    sim.current_state[:] = sim.history.buffer[-1]
+    ((t_ms, y),) = sim.run()
+    r_t, r_m, r_s = metric_kuramoto_index.compute_kuramoto_order(
+        np.asarray(y[200:, 0, :, 0], dtype=np.float64), is_phase=True, axis=0
+    )
+    kur_mean[idx], kur_meta[idx] = float(r_m), float(r_s)
+    r_traces.append(r_t)
+    t_out = np.asarray(t_ms[200:], dtype=np.float64)
+
+tvb_res = {
+    "epoch_indices": epoch_indices,
+    "spread_ms": spread_ms,
+    "kuramoto_r": kur_mean,
+    "metastability": kur_meta,
+    "r_traces": np.asarray(r_traces, dtype=np.float64),
+    "t_ms": t_out,
+}
 print(
     f"TVB Kuramoto adaptive delays: σ_τ {tvb_res['spread_ms'][0]:.2f} → {tvb_res['spread_ms'][-1]:.2f} ms "
     f"| mean R {tvb_res['kuramoto_r'][0]:.3f} → {tvb_res['kuramoto_r'][-1]:.3f}"

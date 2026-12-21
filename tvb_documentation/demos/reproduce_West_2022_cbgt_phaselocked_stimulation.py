@@ -49,7 +49,9 @@
 # %%
 import matplotlib.pyplot as plt
 import numpy as np
-from tvb.simulator.mosaic import Simulator
+from tvb.simulator import integrators, monitors, noise
+from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork, inter
+from tvb.simulator.mosaic.coupling import Sigmoidal
 from paper_reproductions import data_utils, west2022 as w22
 
 params = w22.load_west2022_params(synthetic=False)
@@ -60,7 +62,56 @@ mmc_check = w22.build_mmc_expr_model(params)
 parity_mmc = data_utils.verify_exprvm_parity(mmc_check, np.zeros((8, 1, 1)), np.zeros((1, 1, 1)))
 print(f"MMC ExprVm parity (8 ODEs): max|diff| = {parity_mmc:.2e}")
 
-nets, subnets = w22.build_cbgt_mosaic(params, dt_ms=0.5, noise_scale=0.03, seed=42)
+# Explicitly construct the 6 heterogeneous CBGT Subnetworks and 10 delayed inter() projections
+a_ms = np.asarray(params["a_ms"], dtype=np.float64)
+d_ms = np.asarray(params["d_ms"], dtype=np.float64)
+rz_ext = np.asarray(params["rz_ext"], dtype=np.float64)
+c_gain = np.asarray(params["c_gain"], dtype=np.float64)
+cv_m_s = 10.0
+subnets = {}
+for idx, name in enumerate(w22.REGION_NAMES):
+    if idx == 0:
+        mdl = w22.build_mmc_expr_model(params, stim_amp=0.0)
+        ns = 0.03 * c_gain[idx] * 50.0
+        nsig = np.array([0.0, ns, 0.0, 0.0, 0.0, 0.0, 0.0, ns])
+    else:
+        g_arr = params["g_ms"][idx]
+        r_arr = params["rz_int"][idx]
+        mdl = w22.build_bg_pop_expr_model(
+            name,
+            float(params["t_ms"][idx][0]),
+            float(g_arr[0]) if len(g_arr) else 0.0,
+            float(r_arr[0]) if len(r_arr) else 0.67,
+        )
+        nsig = np.array([0.0, 0.03 * c_gain[idx] * 50.0])
+    subnets[name] = Subnetwork(
+        name=name,
+        model=mdl,
+        scheme=integrators.HeunStochastic(
+            dt=0.5, noise=noise.Additive(nsig=nsig, random_stream=np.random.RandomState(42 + idx))
+        ),
+        nnodes=1,
+        node_indices=np.array([idx]),
+        monitors=[monitors.TemporalAverage(period=1.0)],
+    )
+
+projections = [
+    inter(
+        subnets[src_name],
+        subnets[dst_name],
+        source_cvar="v_sp" if src_i == 0 else "v",
+        target_cvar="v_sp" if dst_i == 0 else "v",
+        weights=np.array([[1.0]], dtype=np.float64),
+        lengths=float(d_ms[dst_i, src_i] * cv_m_s),
+        cv=cv_m_s,
+        scale=float(a_ms[dst_i, src_i]),
+        coupling=Sigmoidal(cmin=-0.5, cmax=0.5, midpoint=0.0, a=float(rz_ext[src_i]), sigma=1.0),
+    )
+    for dst_i, dst_name in enumerate(w22.REGION_NAMES)
+    for src_i, src_name in enumerate(w22.REGION_NAMES)
+    if abs(float(a_ms[dst_i, src_i])) >= 1e-4 and d_ms[dst_i, src_i] > 0.0
+]
+nets = NetworkSet(subnets=list(subnets.values()), projections=projections).configure()
 sim = Simulator(nets=nets, simulation_length=4000.0, backend="cpp").configure()
 sim.run(initial_conditions=list(nets.zero_states()))
 

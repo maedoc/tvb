@@ -23,7 +23,8 @@
 # **Data Repository**: [domdunstan/NerualMassModellingToolbox](https://github.com/domdunstan/NerualMassModellingToolbox) (MIT).
 #
 # ## Scientific Concept
-# Fitting biophysically grounded cortical neural mass models (Jansen–Rit family) to resting-state EEG often
+# Fitting biophysically grounded cortical neural mass models (Jansen–Rit family, with pyramidal membrane potential
+# proxy $V_{\mathrm{pyr}}(t) = y_1(t) - y_2(t)$) to resting-state EEG often
 # suffers from **parameter degeneracy and sloppy directions**: distinct vectors $(A, B, a, b)$ can generate
 # nearly identical power spectra. Dunstan et al. (2023) demonstrate how **multi-objective optimization** across
 # complementary spectral and waveform features exposes trade-offs hidden by single-objective scalar losses and
@@ -77,6 +78,7 @@ jr_model = models.JansenRit(
     B=np.array([22.0]),
     a=np.array([0.10]),
     b=np.array([0.05]),
+    v0=np.array([6.0]),
     mu=np.array([0.22]),
     variables_of_interest=("y0", "y1", "y2"),
 )
@@ -85,13 +87,18 @@ sn = Subnetwork(
     model=jr_model,
     scheme=integrators.EulerStochastic(
         dt=0.5,
-        noise=integrators.noise.Additive(nsig=np.array([1e-4]), noise_seed=42),
+        noise=integrators.noise.Additive(
+            nsig=np.array([[0.0], [0.0], [0.0], [0.0], [0.004], [0.0]]),
+            noise_seed=42,
+        ),
     ),
     nnodes=1,
 )
 nets = NetworkSet(subnets=[sn]).configure()
 
-# Evaluate a differentiable TVB FitProblem + PSDPearsonTarget on Control PSD
+# Evaluate a differentiable TVB FitProblem + PSDPearsonTarget on Control PSD.
+# Note: PSDPearsonTarget accepts a single integer voi, so this baseline tracks the
+# excitatory PSP state (y1) alone, while the global nb.sweep and NPE below use y1 - y2.
 target_psd_obj = PSDPearsonTarget(
     np.asarray(ctrl_feat["psd_norm"], dtype=np.float64),
     fs=250.0,
@@ -121,7 +128,7 @@ print(f"FitProblem (PSDPearsonTarget) baseline loss={float(eval0.loss):.4f}")
 rng = np.random.default_rng(42)
 n_draws = 1536
 theta = rng.uniform(d23.PRIOR_LOW, d23.PRIOR_HIGH, size=(n_draws, 4))
-ic_jr = np.array([[[0.0], [18.0], [12.0], [0.0], [0.0], [0.0]]], dtype=np.float32).transpose(1, 2, 0)
+ic_jr = np.zeros((6, 1, 1), dtype=np.float32)
 
 sw = nb.sweep(
     nets,
@@ -168,7 +175,8 @@ plt.show()
 #
 # Training TVB's native C++ **`tvb.inference.npe.NPE`** density estimator on the 1536 simulated
 # `(theta, summary_features)` pairs reveals full 4D posteriors for **both** Control (`10.0 Hz`) and
-# Focal Epilepsy (`8.5 Hz`) EEG, exposing strong posterior correlations (degeneracy ridges) across `(A, B, a, b)`.
+# Focal Epilepsy (`8.5 Hz`) EEG, exposing posterior marginal spread and the strongest pairwise trade-off
+# (reported directly from `corr_ctrl` and `corr_fe`, rather than assuming a steep ridge).
 
 # %%
 npe_res = d23.fit_npe_for_conditions(
@@ -182,10 +190,15 @@ npe_res = d23.fit_npe_for_conditions(
 )
 print(f"NPE backend: {npe_res['backend']} | valid sims: {npe_res['n_valid']}/{n_draws}")
 for i, name in enumerate(d23.PARAM_NAMES):
-    mc, sc = float(npe_res["samp_ctrl"][:, i].mean()), float(npe_res["samp_ctrl"][:, i].std())
-    mf, sf = float(npe_res["samp_fe"][:, i].mean()), float(npe_res["samp_fe"][:, i].std())
-    print(f"  {name}: Control={mc:.4f} ± {sc:.4f} | FE={mf:.4f} ± {sf:.4f}")
-print(f"Posterior corr(A, a): Control={npe_res['corr_ctrl'][0, 2]:+.3f} | FE={npe_res['corr_fe'][0, 2]:+.3f}")
+    mc, sd_c = float(npe_res["samp_ctrl"][:, i].mean()), float(npe_res["samp_ctrl"][:, i].std())
+    mf, sd_f = float(npe_res["samp_fe"][:, i].mean()), float(npe_res["samp_fe"][:, i].std())
+    print(f"  {name}: Control={mc:.4f} ± {sd_c:.4f} | FE={mf:.4f} ± {sd_f:.4f}")
+pi, pj = d23.strongest_corr_pair(npe_res["corr_ctrl"])
+print(
+    f"Posterior corr(A, a): Control={npe_res['corr_ctrl'][0, 2]:+.3f} | FE={npe_res['corr_fe'][0, 2]:+.3f} | "
+    f"Strongest pair ({d23.PARAM_NAMES[pi]}, {d23.PARAM_NAMES[pj]}): "
+    f"Control={npe_res['corr_ctrl'][pi, pj]:+.3f} | FE={npe_res['corr_fe'][pi, pj]:+.3f}"
+)
 
 fig_npe = d23.plot_npe_degeneracy(npe_res)
 plt.show()
@@ -193,8 +206,10 @@ plt.show()
 # %% [markdown]
 # ## Key Takeaways
 # - Real `Control_EEG_data.mat` (`10.0 Hz` alpha peak) and `FE_EEG_data.mat` (`8.5 Hz` slowed alpha peak)
-#   are cleanly contrasted via stock TVB `models.JansenRit` (`y1 - y2`) and `FitProblem` (`PSDPearsonTarget`).
+#   are contrasted via stock TVB `models.JansenRit` (`v0 = 6.0 mV`, `y1 - y2` EEG proxy) and a single-state
+#   `FitProblem` (`PSDPearsonTarget`, `voi = 1` excitatory PSP baseline).
 # - Multi-objective Pareto screening separates distinct solutions trading off spectral shape (`1 - r`) against
-#   peak-frequency accuracy and waveform statistics, annotated with `LinearizedMoments.network_jacobian` stability.
-# - TVB native `NPE` posteriors directly visualize the **sloppy degeneracy ridges** (e.g., `(A, a)` compensation)
-#   that single-objective point estimates conceal.
+#   peak-frequency accuracy and waveform statistics, with all Pareto points evaluated via multi-seed
+#   `LinearizedMoments.find_fixed_point` + `network_jacobian` stability.
+# - TVB native `NPE` posteriors honestly quantify marginal uncertainty and pairwise correlations (e.g., `(a, b)`
+#   and `(A, a)` compensation) from compact PSD/summary statistics rather than over-claiming sharp ridges.

@@ -163,7 +163,11 @@ mae_grad = float(np.mean(np.abs(grad_peaks - target_f)))
 
 print(f"Homogeneous JansenRit -> r={r_hom:+.3f} | MAE={mae_hom:.2f} Hz | std={hom_peaks.std():.2f} Hz")
 print(f"Graded JansenRit      -> r={r_grad:+.3f} | MAE={mae_grad:.2f} Hz | range=[{grad_peaks.min():.1f}, {grad_peaks.max():.1f}] Hz")
-print(f"MEG 48-sensor peaks   -> median={np.median(meg_peaks):.1f} Hz | range=[{meg_peaks.min():.1f}, {meg_peaks.max():.1f}] Hz")
+print(
+    f"MEG 48-sensor peaks   -> median={np.median(meg_peaks):.1f} Hz | "
+    f"range=[{meg_peaks.min():.1f}, {meg_peaks.max():.1f}] Hz "
+    "(unipolar 1/r² mixing compresses sensor peaks toward slow 2–3.5 Hz)"
+)
 
 fig_tvb = cp.plot_tvb_natural_freq_reproduction(
     conn.centres,

@@ -327,6 +327,7 @@ def plot_empirical_turbulence(emp: Dict[str, object]) -> plt.Figure:
     cas_sems = [emp["groups"][g]["cascade"].std() / np.sqrt(max(len(emp["groups"][g]["cascade"]), 1)) for g in order]
     axes[1].bar(np.arange(len(order)), cas_means, yerr=cas_sems, color=[colors[g] for g in order], alpha=0.88, capsize=4)
     axes[1].set_xticks(np.arange(len(order)), [labels[g] for g in order])
+    axes[1].set_ylim(max(0.0, min(cas_means) - 0.12), min(1.0, max(cas_means) + 0.12))
     axes[1].set_ylabel("Information cascade (mean lag 1–3)")
     axes[1].set_title("Longitudinal Recovery Trajectory")
 
@@ -366,9 +367,19 @@ def plot_hopf_sweep_and_reactivity(
     bi_t1, g_t1 = sw_scores["best_g"]["TBI_3mo"]
     c = sw_scores["fc_dist_centers"]
     axes[1].plot(c, emp["groups"]["HC"]["fc_dist_curve"], color="#1b9e77", lw=2.0, label="HC emp")
-    axes[1].plot(c, sw_scores["fc_dist_curves"][bi_hc], "--", color="#1b9e77", lw=1.6, label=f"Sim G={g_hc:.2f}")
     axes[1].plot(c, emp["groups"]["TBI_3mo"]["fc_dist_curve"], color="#d95f02", lw=2.0, label="TBI 3mo emp")
-    axes[1].plot(c, sw_scores["fc_dist_curves"][bi_t1], "--", color="#d95f02", lw=1.6, label=f"Sim G={g_t1:.2f}")
+    if bi_hc == bi_t1:
+        axes[1].plot(
+            c,
+            sw_scores["fc_dist_curves"][bi_hc],
+            ls="--",
+            color="#2d3748",
+            lw=1.8,
+            label=f"Sim G={g_hc:.2f} (shared best)",
+        )
+    else:
+        axes[1].plot(c, sw_scores["fc_dist_curves"][bi_hc], "--", color="#1b9e77", lw=1.6, label=f"Sim HC G={g_hc:.2f}")
+        axes[1].plot(c, sw_scores["fc_dist_curves"][bi_t1], ":", color="#d95f02", lw=1.9, label=f"Sim TBI G={g_t1:.2f}")
     axes[1].set_xlabel("Euclidean distance (mm)")
     axes[1].set_ylabel("Mean FC")
     axes[1].set_title("Empirical vs TVB SupHopf FC Decay")

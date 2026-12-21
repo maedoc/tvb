@@ -179,26 +179,49 @@ def pareto_front_mask(obj_mat: np.ndarray) -> np.ndarray:
     return keep
 
 
+def _solve_jr_fixed_point(jr_base: JansenRit, ov: Dict[str, float], w_zero: np.ndarray) -> Tuple[np.ndarray, bool]:
+    """Find a finite Jansen-Rit fixed point using multi-seed fallback."""
+    for y1, y2 in ((18.0, 12.0), (10.0, 8.0), (25.0, 15.0), (5.0, 5.0), (2.0, 1.0)):
+        x_init = np.array([[[0.0]], [[y1]], [[y2]], [[0.0]], [[0.0]], [[0.0]]], dtype=np.float64)
+        x_star, ok = LinearizedMoments.find_fixed_point(
+            jr_base, x_init, weights=w_zero, param_overrides=ov, tol=1e-6, max_iter=200
+        )
+        if ok and np.all(np.isfinite(x_star)):
+            return x_star, True
+    return np.zeros((6, 1, 1), dtype=np.float64), False
+
+
 def classify_jr_stability(theta_batch: np.ndarray) -> np.ndarray:
     """Evaluate max Re(lambda) (s^-1) of each JR parameter vector via TVB LinearizedMoments."""
-    jr_base = JansenRit()
+    jr_base = JansenRit(v0=np.array([6.0]))
     jr_base.configure()
     w_zero = np.zeros((1, 1), dtype=np.float64)
-    x_init = np.array([[[0.0]], [[18.0]], [[12.0]], [[0.0]], [[0.0]], [[0.0]]], dtype=np.float64)
     max_re = np.zeros(len(theta_batch), dtype=np.float64)
     for i, th in enumerate(theta_batch):
         ov = {"A": float(th[0]), "B": float(th[1]), "a": float(th[2]), "b": float(th[3])}
-        x_star, ok = LinearizedMoments.find_fixed_point(
-            jr_base, x_init, weights=w_zero, param_overrides=ov, tol=1e-7, max_iter=30
-        )
-        if not ok or not np.all(np.isfinite(x_star)):
+        x_star, ok = _solve_jr_fixed_point(jr_base, ov, w_zero)
+        if not ok:
             max_re[i] = np.nan
             continue
-        j_mat, _ = LinearizedMoments.network_jacobian(
+        j_local, j_cpl = LinearizedMoments.network_jacobian(
             jr_base, x_star, weights=w_zero, param_overrides=ov
         )
-        max_re[i] = float(np.max(np.linalg.eigvals(j_mat).real) * 1e3)
+        max_re[i] = float(np.max(np.linalg.eigvals(j_local + j_cpl).real) * 1e3)
     return max_re
+
+
+def strongest_corr_pair(corr_mat: np.ndarray) -> Tuple[int, int]:
+    """Return indices (i, j) with largest |corr| off the diagonal."""
+    n = corr_mat.shape[0]
+    best = (0, 2)
+    best_abs = -1.0
+    for i in range(n):
+        for j in range(i + 1, n):
+            val = abs(float(corr_mat[i, j]))
+            if np.isfinite(val) and val > best_abs:
+                best_abs = val
+                best = (i, j)
+    return best
 
 
 def fit_npe_for_conditions(
@@ -267,7 +290,7 @@ def plot_eeg_and_pareto(
         axes[2].hist(finite_re, bins=16, color="#319795", alpha=0.8, edgecolor="white")
         axes[2].axvline(0.0, color="#c53030", ls="--", lw=1.6, label="Hopf boundary")
         axes[2].legend(fontsize=8.5)
-    axes[2].set_title(r"Pareto Set Stability (TVB `network_jacobian`)")
+    axes[2].set_title(f"Pareto Stability ({finite_re.size}/{len(max_re_pareto)} converged)")
     axes[2].set_xlabel(r"max Re($\lambda$) (s$^{-1}$)")
     axes[2].set_ylabel("Count")
 
@@ -294,13 +317,14 @@ def plot_npe_degeneracy(npe_res: Dict[str, object]) -> plt.Figure:
             axes[i].set_ylabel("Posterior density")
             axes[i].legend(fontsize=8)
 
-    # Joint scatter reveals sloppy/degenerate parameter ridge (A vs a)
-    axes[4].scatter(sc[:, 0], sc[:, 2], s=8, alpha=0.35, color="#2b6cb0", label="Control")
-    axes[4].scatter(sf[:, 0], sf[:, 2], s=8, alpha=0.35, color="#c53030", label="FE")
-    r_aa = float(npe_res["corr_ctrl"][0, 2])
-    axes[4].set_title(f"Degeneracy Ridge (r={r_aa:+.2f})", fontweight="bold", fontsize=10)
-    axes[4].set_xlabel("A (mV)")
-    axes[4].set_ylabel(r"$a$ (ms$^{-1}$)")
+    # Joint scatter shows the strongest off-diagonal posterior correlation pair
+    pi, pj = strongest_corr_pair(npe_res["corr_ctrl"])
+    axes[4].scatter(sc[:, pi], sc[:, pj], s=8, alpha=0.35, color="#2b6cb0", label="Control")
+    axes[4].scatter(sf[:, pi], sf[:, pj], s=8, alpha=0.35, color="#c53030", label="FE")
+    r_best = float(npe_res["corr_ctrl"][pi, pj])
+    axes[4].set_title(f"Pair ({PARAM_NAMES[pi]}, {PARAM_NAMES[pj]}) (r={r_best:+.2f})", fontweight="bold", fontsize=10)
+    axes[4].set_xlabel(PARAM_LABELS[pi])
+    axes[4].set_ylabel(PARAM_LABELS[pj])
 
     fig.suptitle(
         f"TVB Native NPE ({npe_res['backend'].upper()}) — Control vs. Focal Epilepsy Posterior Ridges",

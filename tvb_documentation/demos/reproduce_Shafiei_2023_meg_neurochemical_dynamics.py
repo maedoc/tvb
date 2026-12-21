@@ -47,7 +47,7 @@
 # %% [markdown]
 # ## 1. Empirical Resting-State MEG `hctsa` vs. PET Receptor & Micro-Architecture Maps (Figs. 1–4)
 #
-# We download the live Schaefer-100 dataset from `netneurolab/shafiei_megdynamics`, extract the dominant neurophysiological axis (PC1 via SVD, oriented with intracortical `myelinmap`), and correlate it against all 18 PET neurotransmitter receptor maps and all 45 micro-architectural maps.
+# We download the live Schaefer-100 dataset from `netneurolab/shafiei_megdynamics`, extract the dominant neurophysiological axis (PC1 via SVD, oriented with intracortical `myelinmap`), and correlate it against all 18 PET neurotransmitter receptor maps and all 45 micro-architectural maps (note that the source `all_microsc_schaefer100.npy` bundle includes several PET maps such as `D1`, `5HT1a`, `MOR`, and `NET` alongside structural/cellular maps).
 
 # %%
 import numpy as np
@@ -160,7 +160,7 @@ print(f"Simulated LFP shape: {lfp_het.shape} | MEG sensor shape: {meg_het.shape}
 # %% [markdown]
 # ## 3. Spectral & Complexity Sweep Comparing Homogeneous vs. Receptor-Modulated Networks
 #
-# We evaluate TVB's native `analyzers.spectral` (`compute_welch_psd`, `detrend_one_over_f`, `compute_bandpower`, `compute_peak_frequency`) and `analyzers.complexity` (`compute_spectral_entropy`, `compute_lzc`) across a sweep of receptor heterogeneity strengths $s_{\mathrm{rec}}$.
+# We evaluate TVB's native `analyzers.spectral` (`compute_welch_psd`, `detrend_one_over_f`, `compute_bandpower`, `compute_peak_frequency`) and `analyzers.complexity` (`compute_spectral_entropy`, `compute_lzc`) across a sweep of receptor heterogeneity strengths $s_{\mathrm{rec}}$. Note that strong inhibitory receptor modulation ($B_j, b_j$) shifts the mean `JansenRit` resonance downward into the theta band (~5 Hz), so both theta (4–8 Hz) and alpha (8–13 Hz) bands are shaded in the sensor-space PSD panel.
 
 # %%
 from tvb.analyzers import spectral as tvb_spec

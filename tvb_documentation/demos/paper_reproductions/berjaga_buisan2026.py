@@ -275,7 +275,7 @@ def analyze_cohort_thermo(
         f_all = data[f"freq_{cond}"]
         sig_all = data[f"sigma_{cond}"]
         eprs, irrecs, asyms, ivfdts, curves = [], [], [], [], []
-        eprs_sym, eprs_ou, curves_sym = [], [], []
+        eprs_sym, eprs_ou, eprs_ou_sym, curves_sym = [], [], [], []
         for s in range(ceff_all.shape[0]):
             omega = 2.0 * np.pi * f_all[s]
             sig_2n = np.concatenate([sig_all[s], sig_all[s]])
@@ -294,6 +294,9 @@ def analyze_cohort_thermo(
             jac_ou = build_ou_jacobian(ceff_all[s], gamma=0.02)
             th_ou = compute_langevin_thermo(jac_ou, sig_all[s], (0.0, 2.0))
             eprs_ou.append(th_ou["epr"])
+            jac_ou_sym = build_ou_jacobian(c_sym, gamma=0.02)
+            th_ou_sym = compute_langevin_thermo(jac_ou_sym, sig_all[s], (0.0, 2.0))
+            eprs_ou_sym.append(th_ou_sym["epr"])
         results[cond] = {
             "epr": np.array(eprs),
             "irrec": np.array(irrecs),
@@ -301,7 +304,9 @@ def analyze_cohort_thermo(
             "iv_fdt": np.array(ivfdts),
             "fdt_curves": np.stack(curves, axis=0),
             "epr_sym_null": np.array(eprs_sym),
+            "epr_asym_excess": np.array(eprs) - np.array(eprs_sym),
             "epr_ou": np.array(eprs_ou),
+            "epr_ou_sym_null": np.array(eprs_ou_sym),
             "fdt_curves_sym": np.stack(curves_sym, axis=0),
             "taus": tau_arr,
         }
@@ -380,41 +385,53 @@ def plot_wake_vs_n3_thermodynamics(
     thermo: Dict[str, Dict[str, object]],
     pub_metrics: Dict[str, Dict[str, np.ndarray]],
 ) -> plt.Figure:
-    """Plot analytical EPR, irreciprocity, published iV-FDT, and FDT violation decay."""
-    fig, axes = plt.subplots(1, 3, figsize=(12.6, 3.8), constrained_layout=True)
-    x = np.arange(3)
-    epr_vals = [thermo["W"]["epr"], thermo["N3"]["epr"], thermo["W"]["epr_sym_null"]]
+    """Plot OU EPR (directed C_eff), Hopf EPR (+het. omega), published iV-FDT, and FDT violation."""
+    fig, axes = plt.subplots(1, 4, figsize=(16.2, 3.8), constrained_layout=True)
     colors = ["#d95f02", "#7570b3", "#666666"]
-    labels = ["Wake", "N3 Sleep", "Sym. Null"]
-    for i, vals in enumerate(epr_vals):
+
+    # Panel 1: Pure directed C_eff asymmetry (OU EPR: Sym Eq Null = 0 exactly)
+    ou_vals = [thermo["W"]["epr_ou"], thermo["N3"]["epr_ou"], thermo["W"]["epr_ou_sym_null"]]
+    for i, vals in enumerate(ou_vals):
         axes[0].bar(i, float(np.mean(vals)), yerr=float(np.std(vals) / np.sqrt(len(vals))), color=colors[i], alpha=0.85, capsize=4)
-    axes[0].set_xticks(x, labels)
-    axes[0].set_ylabel("Entropy Production Rate $\\Phi$ (a.u./s)")
-    axes[0].set_title("Analytical Lyapunov EPR")
+    axes[0].set_xticks(np.arange(3), ["Wake", "N3 Sleep", "Sym. Eq.\nNull"])
+    axes[0].set_ylabel("OU EPR $\\Phi_{\\mathrm{OU}}$ (a.u./s)")
+    axes[0].set_title("Directed $C_{\\mathrm{eff}}$ EPR (Wake > N3)")
+
+    # Panel 2: Full Hopf EPR vs Sym. C_eff Null (het. omega) — explains N3 elevation from wider f_diff
+    xw = np.arange(2)
+    bw = 0.36
+    hopf_full = [float(np.mean(thermo["W"]["epr"])), float(np.mean(thermo["N3"]["epr"]))]
+    hopf_sym = [float(np.mean(thermo["W"]["epr_sym_null"])), float(np.mean(thermo["N3"]["epr_sym_null"]))]
+    axes[1].bar(xw - 0.5 * bw, hopf_full, bw, color=[colors[0], colors[1]], alpha=0.9, label="Full Hopf (+het. $\\omega$)")
+    axes[1].bar(xw + 0.5 * bw, hopf_sym, bw, color=colors[2], alpha=0.65, label="Sym. $C_{\\mathrm{eff}}$ Null (het. $\\omega$)")
+    axes[1].set_xticks(xw, ["Wake", "N3 Sleep"])
+    axes[1].set_ylabel("Hopf EPR $\\Phi$ (a.u./s)")
+    axes[1].set_title("Hopf EPR (Excess $\\Delta\\Phi$: W>N3)")
+    axes[1].legend(frameon=False, fontsize=7.5)
 
     iv_w = pub_metrics["W"]["I_var_tot_RMS"]
     iv_n = pub_metrics["N3"]["I_var_tot_RMS"]
     for s in range(min(len(iv_w), len(iv_n))):
-        axes[1].plot([0, 1], [iv_w[s], iv_n[s]], color="gray", alpha=0.35, lw=1.0)
-    axes[1].scatter(np.zeros_like(iv_w), iv_w, color=colors[0], s=32, zorder=3, label=f"Wake (mean={iv_w.mean():.3f})")
-    axes[1].scatter(np.ones_like(iv_n), iv_n, color=colors[1], s=32, zorder=3, label=f"N3 (mean={iv_n.mean():.3f})")
-    axes[1].set_xticks([0, 1], ["Wake", "N3 Sleep"])
-    axes[1].set_ylabel("Published $I_{\\mathrm{var}}^{\\mathrm{RMS}}$ (iV-FDT)")
-    axes[1].set_title("Zenodo 24835553 Wake vs N3")
-    axes[1].legend(frameon=False, fontsize=8)
+        axes[2].plot([0, 1], [iv_w[s], iv_n[s]], color="gray", alpha=0.35, lw=1.0)
+    axes[2].scatter(np.zeros_like(iv_w), iv_w, color=colors[0], s=32, zorder=3, label=f"Wake (mean={iv_w.mean():.3f})")
+    axes[2].scatter(np.ones_like(iv_n), iv_n, color=colors[1], s=32, zorder=3, label=f"N3 (mean={iv_n.mean():.3f})")
+    axes[2].set_xticks([0, 1], ["Wake", "N3 Sleep"])
+    axes[2].set_ylabel("Published $I_{\\mathrm{var}}^{\\mathrm{RMS}}$ (iV-FDT)")
+    axes[2].set_title("Zenodo 24835553 Wake vs N3")
+    axes[2].legend(frameon=False, fontsize=8)
 
     taus = thermo["W"]["taus"]
     for cond, col, lbl in (("W", colors[0], "Wake"), ("N3", colors[1], "N3 Sleep")):
         mean_c = thermo[cond]["fdt_curves"].mean(axis=0)
         sem_c = thermo[cond]["fdt_curves"].std(axis=0) / np.sqrt(thermo[cond]["fdt_curves"].shape[0])
-        axes[2].plot(taus, mean_c, color=col, lw=2.0, label=lbl)
-        axes[2].fill_between(taus, mean_c - sem_c, mean_c + sem_c, color=col, alpha=0.18)
+        axes[3].plot(taus, mean_c, color=col, lw=2.0, label=lbl)
+        axes[3].fill_between(taus, mean_c - sem_c, mean_c + sem_c, color=col, alpha=0.18)
     null_c = thermo["W"]["fdt_curves_sym"].mean(axis=0)
-    axes[2].plot(taus, null_c, color=colors[2], ls="--", lw=1.5, label="Sym. Eq. Null")
-    axes[2].set_xlabel("Lag $\\tau$ (s)")
-    axes[2].set_ylabel("$\\|V_{\\mathrm{FDT}}(\\tau)\\|_F / \\sqrt{2N}$")
-    axes[2].set_title("Analytical FDT Violation Curve")
-    axes[2].legend(frameon=False, fontsize=8)
+    axes[3].plot(taus, null_c, color=colors[2], ls="--", lw=1.5, label="Sym. C_eff Null (het. ω)")
+    axes[3].set_xlabel("Lag $\\tau$ (s)")
+    axes[3].set_ylabel("$\\|V_{\\mathrm{FDT}}(\\tau)\\|_F / \\sqrt{2N}$")
+    axes[3].set_title("Analytical FDT Violation Curve")
+    axes[3].legend(frameon=False, fontsize=7.5)
     return fig
 
 
@@ -425,7 +442,7 @@ def plot_perturbation_and_tra(
 ) -> plt.Figure:
     """Plot virtual pulse-perturbation impulse responses and INSIDEOUT time-reversal asymmetry."""
     fig, axes = plt.subplots(1, 2, figsize=(10.2, 3.8), constrained_layout=True)
-    palette = {"Wake": "#d95f02", "N3 Sleep": "#7570b3", "Sym. Null": "#666666"}
+    palette = {"Wake": "#d95f02", "N3 Sleep": "#7570b3", "Sym. C_eff (het. ω)": "#666666"}
     for lbl, curve in resp_curves.items():
         axes[0].plot(t_resp[: len(curve)], curve, lw=2.0, color=palette.get(lbl, "#1b9e77"), label=lbl)
     axes[0].axhline(0.0, color="k", lw=0.7, ls=":")
@@ -440,5 +457,5 @@ def plot_perturbation_and_tra(
     axes[1].bar(np.arange(len(lbls)), vals, color=cols, alpha=0.88)
     axes[1].set_xticks(np.arange(len(lbls)), lbls)
     axes[1].set_ylabel("Time-Reversal Asymmetry (INSIDEOUT)")
-    axes[1].set_title("Simulated Arrow of Time (`control.time_reversal_asymmetry`)")
+    axes[1].set_title("Simulated Arrow of Time (control.time_reversal_asymmetry)")
     return fig

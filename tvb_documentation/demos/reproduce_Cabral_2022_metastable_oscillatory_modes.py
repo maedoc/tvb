@@ -41,7 +41,7 @@
 # |---|---|---|
 # | Connectome & MEG PSD | `SC_90aal_32HCP.mat` + 89-subj planar MEG PSD | **Exact cached files** from `Hopf_Delay_Toolbox` |
 # | Local node model | Damped 40 Hz Stuart–Landau (`a = -5`) | **Stock `models.SupHopf`** + delayed `Difference` coupling |
-# | Parameter grid | 28×21 `(K, MD)` (`50 s` runs on cluster) | Fast 7×6 `(K, MD)` C++ `nb.sweep` compared side-by-side to bundled `Model_Spectral_Features.mat` |
+# | Parameter grid | 28×21 `(K, MD)` (`50 s` runs on cluster) | Fast 7×7 `(K, MD)` C++ `nb.sweep` aligned to `Model_Spectral_Features.mat` axes/colorbars (zero-delay `MD=0` uses `cv=1000` with lower noise duration vs. reference binning) |
 # | Metrics | Global peak freq, synchrony, metastability, MEG PSD fit | `spectral.compute_welch_psd`, `metric_kuramoto_index`, `metric_proxy_metastability` |
 
 # %% [markdown]

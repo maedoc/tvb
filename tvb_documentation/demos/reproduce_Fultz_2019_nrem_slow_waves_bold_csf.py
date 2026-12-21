@@ -146,9 +146,10 @@ print(f"nb.sweep elapsed: {sweep_res.elapsed_seconds:.2f} s | tavg shape: {tavg_
 # %% [markdown]
 # ## 3. EEG Delta Envelope → Balloon–Windkessel BOLD → CSF Inflow Lag Comparison
 #
-# Raising `b_e` shifts the cortical network from low-variance asynchronous activity toward higher-amplitude
-# slow-wave fluctuations; neurovascular low-pass filtering converts delta bursts into slow BOLD waves, whose
-# relaxation (`−dBOLD/dt`) reproduces the negative lagged `BOLD ↔ CSF` coupling observed in `sleepdata.mat`.
+# Raising `b_e` initially boosts slow-wave fluctuation amplitude (peaking near `b_e = 20 pA` before
+# tapering at higher adaptation in this 100 s run); neurovascular low-pass filtering converts fluctuations
+# into slow BOLD waves, whose relaxation (`−dBOLD/dt`) reproduces the negative lagged `BOLD ↔ CSF` coupling
+# observed in `sleepdata.mat` (while `EEG δ ↔ BOLD` correlation remains modest at `|r| < 0.1`).
 
 # %%
 gain_reg = f19.load_region_eeg_gain(conn.number_of_regions)

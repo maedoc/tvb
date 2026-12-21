@@ -40,7 +40,7 @@
 # |---|---|---|
 # | Empirical rs-fMRI | HCP 100 unrelated, 200 parcels (`edge-ts`) | Open `brain-networks/edge-ts` `data/ts.mat` `(1200, 200)` + `hcp200.mat` |
 # | Null model | Circular-shift / phase-randomized surrogates | Independent-phase FFT surrogate + TVB `models.Linear` stationary null |
-# | Generative TVB test | Empirical analysis paper | Modular 200-node 16-system SC driving `SupHopf` (critical) & `ReducedWongWang` + BOLD |
+# | Generative TVB test | Empirical analysis paper | Modular 200-node 16-system SC driving `SupHopf` (critical, 1200 TRs) & `ReducedWongWang` + BOLD (~468 TRs) |
 # | Dynamic FC metric | ETS carpet + top-`p%` FC reconstruction | Exact ETS/RSS + `tvb.analyzers.fcd.{compute_sw_fcd, fcd_ks_distance}` |
 
 # %% [markdown]
@@ -77,7 +77,8 @@ plt.show()
 #
 # To avoid leaking empirical FC into the connectome, we build a clean 16-system modular
 # structural matrix (`sc_mod`) solely from the canonical `hcp200.mat` system assignments (`labels`).
-# We simulate **1,200 TRs (`TR = 0.72 s`, `864 s`)** across:
+# We simulate **1,200 TRs (`TR = 0.72 s`, `864 s`)** for `SupHopf` and `Linear`, and **`~468` post-burn-in TRs**
+# (after dropping the initial 60 BOLD frames to remove Balloon startup transients) for `ReducedWongWang`:
 # 1. **Near-critical `models.SupHopf`** (diffusive `Difference` coupling, `a = -0.02`, `f ≈ 0.04 Hz`).
 # 2. **Biophysical `models.ReducedWongWang`** + `apply_balloon_windkessel(..., preset="stephan2007_3t", tr_ms=720.0)`.
 # 3. **Stationary `models.Linear` (Ornstein–Uhlenbeck) null** on the exact same modular SC.
@@ -122,23 +123,23 @@ sw_hopf = nb.sweep(
 ts_hopf = np.asarray(sw_hopf.tavg["ctx"][0, :, 0, :, 0], dtype=np.float64)
 print(f"SupHopf elapsed: {sw_hopf.elapsed:.2f} s | shape: {ts_hopf.shape}")
 
-# (2) Near-critical ReducedWongWang + Balloon-Windkessel BOLD (in ms)
+# (2) Near-critical ReducedWongWang + Balloon-Windkessel BOLD (in ms; stationary subcritical regime)
 rww_sn = Subnetwork(
     name="ctx",
     model=models.ReducedWongWang(
         a=np.array([0.27]), b=np.array([0.108]), d=np.array([154.0]),
         gamma=np.array([0.641]), tau_s=np.array([100.0]), w=np.array([0.9]),
-        J_N=np.array([0.2609]), I_o=np.array([0.33]),
+        J_N=np.array([0.2609]), I_o=np.array([0.30]),
     ),
     scheme=integrators.EulerStochastic(
         dt=2.0,
-        noise=integrators.noise.Additive(nsig=np.array([2e-7]), noise_seed=42),
+        noise=integrators.noise.Additive(nsig=np.array([1e-4]), noise_seed=42),
     ),
     nnodes=n_nodes,
     monitors=[monitors.TemporalAverage(period=60.0)],
 )
 rww_sn.projections = [
-    intra(rww_sn, "S", "S", weights=sc_mod, lengths=np.zeros_like(sc_mod), cv=1000.0, coupling=Linear(a=1.2)),
+    intra(rww_sn, "S", "S", weights=sc_mod, lengths=np.zeros_like(sc_mod), cv=1000.0, coupling=Linear(a=0.35)),
 ]
 sw_rww = nb.sweep(
     NetworkSet(subnets=[rww_sn]).configure(),
@@ -148,13 +149,13 @@ sw_rww = nb.sweep(
     initial_states=[np.full((1, n_nodes, 1), 0.1, dtype=np.float32)],
     seed=42,
     device="cpu",
-    **{"ctx.intra.a": np.array([1.2])},
+    **{"ctx.intra.a": np.array([0.35])},
 )
 s_raw = np.asarray(sw_rww.tavg["ctx"], dtype=np.float64)
 s_rww = s_raw[0, :, 0, :, 0] if s_raw.ndim == 5 else s_raw[0, :, :, 0]
 _, bold_rww = apply_balloon_windkessel(s_rww, dt_ms=60.0, tr_ms=720.0, preset="stephan2007_3t")
 bold_arr = np.asarray(bold_rww, dtype=np.float64)
-ts_rww = (bold_arr[:, 0, :, 0] if bold_arr.ndim == 4 else bold_arr)[30:]
+ts_rww = (bold_arr[:, 0, :, 0] if bold_arr.ndim == 4 else bold_arr)[60:]
 print(f"ReducedWongWang + BOLD elapsed: {sw_rww.elapsed:.2f} s | shape: {ts_rww.shape}")
 
 # (3) Stationary Linear (OU) null on identical modular SC

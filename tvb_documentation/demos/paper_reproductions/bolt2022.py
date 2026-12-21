@@ -309,10 +309,10 @@ def plot_tvb_cpca_and_waves(
         ax.set_xticklabels([f"{c:.2g}" for c in cv_vals])
         ax.set_yticks(np.arange(len(g_vals)))
         ax.set_yticklabels([f"{g:.2g}" for g in g_vals])
-        ax.plot(best_idx[1], best_idx[0], "*", color="cyan", ms=12, markeredgecolor="k")
+        ax.plot(best_idx[1], best_idx[0], "*", color="cyan", ms=12, markeredgecolor="k", label="Selected (G, cv)")
         ax.set_xlabel("Conduction speed cv (mm/s)")
         ax.set_ylabel("Global coupling G")
-        ax.set_title(title)
+        ax.set_title(f"{title} (★=selected)")
         fig.colorbar(im, ax=ax, shrink=0.82)
 
     fig.tight_layout()

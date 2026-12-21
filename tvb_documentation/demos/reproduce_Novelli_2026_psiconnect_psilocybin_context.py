@@ -51,7 +51,8 @@
 #
 # We fetch the compact CC0 phenotype tables (`n = 65` demographics, `ses-01` vs `ses-02` `ASC-11`, `EDI`)
 # and `sub-PC001` fMRIPrep confound time series across `meditation`, `music`, and `movie` runs, highlighting
-# how increasing external sensory drive moderates the acute psilocybin `ΔLZc` shift.
+# how increasing external sensory drive moderates the acute psilocybin `ΔLZc` shift
+# (note: median head motion `FD` rises `0.11 → 0.15 → 0.21` across contexts in `ses-02`, a confound for global-signal `LZc`).
 
 # %%
 import matplotlib.pyplot as plt
@@ -95,7 +96,8 @@ lengths = 0.5 * (conn.tract_lengths + conn.tract_lengths.T)
 np.fill_diagonal(lengths, 0.0)
 n_nodes = conn.number_of_regions
 
-g_cpl = 2.0
+# Lower coupling (g_cpl=1.2) keeps the network below global hypersynchrony for clearer dynamic range.
+g_cpl = 1.2
 ji_base = balance_fic_analytical(w, G=g_cpl)
 h_5ht2a, sensory_w = n26.build_receptor_and_sensory_maps(w, conn.centres)
 
@@ -138,7 +140,8 @@ print(f"nb.sweep elapsed: {sweep_res.elapsed_seconds:.2f} s | BOLD shape: {bold_
 # ## 3. FCD KS Distance, Proxy Metastability & `LZc` Interaction Maps
 #
 # We evaluate `fcd_ks_distance` (relative to baseline `s_5HT2A = 0, ΔI_o = 0`), TVB's
-# `compute_proxy_metastability_metric`, mean regional `compute_lzc`, and mean `|FC|` across all 16 points.
+# `compute_proxy_metastability_metric`, mean regional `compute_lzc`, and mean `|FC|` across all 16 points
+# (single-seed `seed=42` heatmaps reflect finite-sample variability and modest dynamic ranges).
 
 # %%
 metrics = n26.analyze_2d_context_sweep(bold_all, s_grid, ctx_grid, tr_s=1.0)

@@ -24,6 +24,7 @@ import warnings
 from typing import Dict, List, Tuple
 
 import matplotlib.pyplot as plt
+from matplotlib.colors import TwoSlopeNorm
 import numpy as np
 from scipy.io import loadmat
 from scipy.stats import pearsonr
@@ -235,7 +236,9 @@ def plot_fig2_tsn_vs_sc_fc(sc: np.ndarray, fc: np.ndarray, tsn: np.ndarray) -> p
     fig.colorbar(im0, ax=axes[0], shrink=0.82)
     axes[0].set_title("(a) log(1 + SC) Schaefer-400")
 
-    im1 = axes[1].imshow(tsn, cmap="coolwarm", vmin=-0.6, vmax=1.0, aspect="auto")
+    im1 = axes[1].imshow(
+        tsn, cmap="coolwarm", norm=TwoSlopeNorm(vmin=-0.6, vcenter=0.0, vmax=1.0), aspect="auto"
+    )
     fig.colorbar(im1, ax=axes[1], shrink=0.82)
     axes[1].set_title("(b) Empirical TSN")
 
@@ -268,21 +271,21 @@ def plot_fig3_tvb_vs_empirical(
     axes[0, 0].scatter(myelin, ana_homo_ac1, s=16, alpha=0.55, color="#94a3b8", label="Homogeneous (β=0)")
     axes[0, 0].scatter(myelin, ana_grad_ac1, s=16, alpha=0.72, color="#3b6fb6", label="Myelin-graded (β=0.20)")
     axes[0, 0].set_xlabel("T1w/T2w cortical myelin")
-    axes[0, 0].set_ylabel("Analytical lag-1 AC")
-    axes[0, 0].set_title("(a) Linearized Leaky-Network AC1 vs. Myelin")
+    axes[0, 0].set_ylabel("Analytical lag-1 AC (τ=0.72 s)")
+    axes[0, 0].set_title("(a) Linearized AC1 vs. Myelin (α_i ≥ 0.45 clip)")
     axes[0, 0].legend(frameon=False, fontsize=8.5)
 
     # (b) TVB ReducedWongWang AC1 vs. myelin
     axes[0, 1].scatter(myelin, rww_homo_ac1, s=16, alpha=0.55, color="#94a3b8", label="Homogeneous (β=0)")
     axes[0, 1].scatter(myelin, rww_grad_ac1, s=16, alpha=0.72, color="#e76f51", label="Myelin-graded (β=0.12)")
     axes[0, 1].set_xlabel("T1w/T2w cortical myelin")
-    axes[0, 1].set_ylabel("Simulated RWW lag-1 AC (S)")
+    axes[0, 1].set_ylabel("Simulated RWW lag-1 AC (S, Δt=0.10 s)")
     axes[0, 1].set_title("(b) TVB ReducedWongWang AC1 vs. Myelin")
     axes[0, 1].legend(frameon=False, fontsize=8.5)
 
     # (c) Coupling G-sweep FC correlation
     axes[1, 0].plot(g_vals, r_fc_rww, "o-", color="#e76f51", linewidth=2.0, label="RWW neural S FC")
-    axes[1, 0].axhline(r_fc_ana_ref, color="#3b6fb6", linestyle="--", linewidth=1.6, label=f"Analytical FC (r={r_fc_ana_ref:+.3f})")
+    axes[1, 0].axhline(r_fc_ana_ref, color="#3b6fb6", linestyle="--", linewidth=1.6, label=f"Analytical graded FC (r={r_fc_ana_ref:+.3f})")
     axes[1, 0].set_xlabel("Global coupling G")
     axes[1, 0].set_ylabel("r(FC_sim, FC_emp)")
     axes[1, 0].set_title("(c) SC–FC Fit Across Global Coupling G")

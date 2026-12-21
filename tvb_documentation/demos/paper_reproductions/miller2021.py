@@ -101,7 +101,7 @@ def _preprocess_ccep_epoch(
     stim_pair: Tuple[int, int],
     target_sfreq: float = TARGET_SFREQ,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    # Exclude EKG (last channel) and blank stimulation artifact [-4, +10] ms
+    # Exclude EKG (last channel) and blank stimulation artifact [-4, +20] ms
     ch_mask = np.ones(raw_89.shape[0], dtype=bool)
     ch_mask[-1] = False
     for idx in stim_pair:
@@ -109,7 +109,7 @@ def _preprocess_ccep_epoch(
             ch_mask[idx] = False
     clean = raw_89.copy()
     i0 = max(0, stim_sample - int(round(0.004 * sfreq)))
-    i1 = min(clean.shape[1] - 1, stim_sample + int(round(0.010 * sfreq)))
+    i1 = min(clean.shape[1] - 1, stim_sample + int(round(0.020 * sfreq)))
     if i1 > i0 + 1:
         a = np.linspace(0.0, 1.0, i1 - i0 + 1)[None, :]
         clean[:, i0 : i1 + 1] = (1.0 - a) * clean[:, i0 : i0 + 1] + a * clean[:, i1 : i1 + 1]
@@ -127,7 +127,7 @@ def _preprocess_ccep_epoch(
     base_mask = (t_ms >= -150.0) & (t_ms <= -15.0)
     ep = ep - np.mean(ep[:, base_mask], axis=1, keepdims=True)
     sd = np.maximum(np.std(ep[:, base_mask], axis=1, keepdims=True), 1e-6)
-    return np.clip(ep / sd, -20.0, 20.0), t_ms
+    return np.clip(ep / sd, -12.0, 12.0), t_ms
 
 
 def _pair_coords(site: str, name_to_idx: Dict[str, int], elecs: List[Dict[str, object]]) -> Tuple[Tuple[int, int], np.ndarray]:
@@ -144,12 +144,15 @@ def _pick_target_contact(
     ch_names: List[str],
     stim_indices: set,
 ) -> int:
-    resp_mask = (t_ms >= 15.0) & (t_ms <= 250.0)
+    resp_mask = (t_ms >= 20.0) & (t_ms <= 250.0)
     best_i, best_score = 0, -1.0
     for i, nm in enumerate(ch_names):
         if i in stim_indices or nm.upper().startswith("EKG"):
             continue
-        score = float(np.sqrt(np.mean(epochs[:, i, resp_mask] ** 2)))
+        seg = epochs[:, i, resp_mask]
+        if float(np.mean(np.abs(seg) >= 11.5)) > 0.05:
+            continue
+        score = float(np.sqrt(np.mean(seg ** 2)))
         if score > best_score:
             best_i, best_score = i, score
     return best_i
@@ -267,12 +270,12 @@ def plot_miller2021_results(
     colors = ("#2b6cb0", "#c05621", "#2f855a")
 
     ax = axes[0, 0]
-    im = ax.imshow(emp_mat, aspect="auto", cmap="RdBu_r", vmin=-6.0, vmax=6.0,
+    im = ax.imshow(np.clip(emp_mat, -6.0, 6.0), aspect="auto", cmap="RdBu_r", vmin=-6.0, vmax=6.0,
                    extent=[emp_t_ms[0], emp_t_ms[-1], len(stim_sites) - 0.5, -0.5])
     ax.axvline(0.0, color="k", ls="--", lw=1.0)
     ax.set_yticks(range(len(stim_sites)))
     ax.set_yticklabels(stim_sites, fontsize=7.5)
-    fig.colorbar(im, ax=ax, shrink=0.82, label="z-scored CCEP")
+    fig.colorbar(im, ax=ax, shrink=0.82, label="z-scored CCEP (clipped ±6)")
     ax.set_title(f"Convergent CCEPs → {target_name}{tag}")
     ax.set_xlabel("Time relative to stimulation (ms)")
 
@@ -291,7 +294,7 @@ def plot_miller2021_results(
         ve = 100.0 * float(sim_bpc["var_explained"][ci])
         ax.plot(sim_bpc["times_ms"], sim_bpc["bpcs"][ci], color=colors[ci], lw=2.1,
                 label=f"TVB BPC {ci + 1} ({ve:.1f}%)")
-    ax.set_title("TVB Jansen-Rit Convergent BPCs (iEEG Monitor)")
+    ax.set_title("TVB Jansen-Rit Convergent BPCs (iEEG Monitor, +5 DK hubs)")
     ax.set_xlabel("Post-stimulus time (ms)")
     ax.set_ylabel("Normalized motif amplitude")
     ax.legend(fontsize=8.5)

@@ -82,7 +82,7 @@ STATE_CONFIGS: Dict[str, Dict[str, object]] = {
         "iext": 0.315e-3,
     },
     "nrem": {
-        "label": "NREM (high b_e)",
+        "label": r"NREM (high $b_e$)",
         "color": "#2f855a",
         "b_e": 120.0,
         "tau_i": 5.0,
@@ -90,7 +90,7 @@ STATE_CONFIGS: Dict[str, Dict[str, object]] = {
         "iext": 0.315e-3,
     },
     "propofol": {
-        "label": "Propofol (high tau_i)",
+        "label": r"Propofol (high $\tau_i$)",
         "color": "#805ad5",
         "b_e": 5.0,
         "tau_i": 7.5,
@@ -98,7 +98,7 @@ STATE_CONFIGS: Dict[str, Dict[str, object]] = {
         "iext": 0.315e-3,
     },
     "ketamine": {
-        "label": "Ketamine (low tau_e)",
+        "label": r"Ketamine (low $\tau_e$)",
         "color": "#c05621",
         "b_e": 5.0,
         "tau_i": 5.0,
@@ -419,7 +419,7 @@ def _run_two_stage_pulse(
     cfg: Dict[str, object],
     stim_nodes: List[int],
     *,
-    stim_delta_khz: float = 0.035,
+    stim_delta_khz: float = 0.002,
     base_ms: float = 1200.0,
     resp_ms: float = 800.0,
     dt_ms: float = 0.25,
@@ -434,6 +434,8 @@ def _run_two_stage_pulse(
         tau_e=float(cfg["tau_e"]),
         iext=float(cfg["iext"]),
     )
+    # Record all 8 state variables so we carry the full end state (including C_*, W_*, ou_drift).
+    model_b.variables_of_interest = tuple(models.ZerlautAdaptationSecondOrder.state_variables)
     nets_b = make_zerlaut_network(
         w_norm, lengths_mm, model_b, dt_ms=dt_ms, monitor_period_ms=monitor_period_ms, seed=seed
     )
@@ -442,11 +444,9 @@ def _run_two_stage_pulse(
     t_b, y_b = sim_b.local_results["ctx"][0]
     e_b = np.asarray(y_b[:, 0, :, 0], dtype=np.float64) * 1e3
 
-    # Build post-pulse initial state from steady baseline + focal excitatory kick
-    ic_post = default_initial_conditions(n)
-    ic_post[0, :, 0] = np.clip(e_b[-1] * 1e-3, 0.0, 0.1)
-    ic_post[1, :, 0] = np.clip(e_b[-1] * 1e-3 * 1.5, 0.0, 0.1)
-    ic_post[0, stim_nodes, 0] += stim_delta_khz
+    # Carry forward full 8-state baseline end vector and apply a small focal excitatory kick.
+    ic_post = np.asarray(y_b[-1], dtype=np.float32).copy()
+    ic_post[0, stim_nodes, 0] += float(stim_delta_khz)
 
     model_r = build_zerlaut_model(
         b_e=float(cfg["b_e"]),
@@ -473,7 +473,7 @@ def run_pci_protocol(
     lengths_mm: np.ndarray,
     stim_nodes: Optional[List[int]] = None,
     *,
-    stim_delta_khz: float = 0.035,
+    stim_delta_khz: float = 0.002,
     n_seeds: int = 3,
     seed: int = 42,
 ) -> Dict[str, Dict[str, object]]:
@@ -550,14 +550,16 @@ def plot_state_dynamics(state_results: Dict[str, Dict[str, object]]) -> plt.Figu
             fig.colorbar(im, ax=axes[0, col], label="Rate (Hz)", fraction=0.046)
         axes[1, col].plot(t_s, mean_hz, color=str(sr["color"]), lw=1.2)
         axes[1, col].set_xlabel("Time (s)")
-        axes[1, col].set_ylim(0.0, max(6.0, float(mean_hz.max() * 1.15)))
+        axes[1, col].set_ylim(0.0, max(6.8, float(mean_hz.max() * 1.25)))
         axes[1, col].text(
-            0.04,
-            0.84,
+            0.96,
+            0.94,
             f"mean={sr['mean_rate']:.2f} Hz\nCV={sr['slow_wave_cv']:.2f}",
             transform=axes[1, col].transAxes,
+            ha="right",
+            va="top",
             fontsize=8,
-            bbox={"boxstyle": "round,pad=0.25", "facecolor": "white", "alpha": 0.8},
+            bbox={"boxstyle": "round,pad=0.25", "facecolor": "white", "alpha": 0.88},
         )
         if col == 0:
             axes[1, col].set_ylabel("Mean E (Hz)")
@@ -591,14 +593,14 @@ def plot_bifurcation_heatmaps(
             cmap="viridis",
         )
         mask = (t_pre >= tv[0]) & (t_pre <= tv[-1])
-        ax.plot(t_pre[mask], b_pre[mask], color="#ff6b6b", lw=2.2, ls="--", label="Paper $b_{crit}$ (Zenodo)")
+        ax.plot(t_pre[mask], b_pre[mask], color="#ff6b6b", lw=2.2, ls="--", label=r"Paper $b_{\mathrm{crit}}$ (Zenodo)")
         ax.set_xlabel(xlabel)
         ax.set_ylabel(r"Adaptation $b_e$ (pA)")
         ax.set_title(f"Slow-Wave CV ({xlabel.split('—')[1].strip()})")
-        ax.legend(loc="upper left", fontsize=8, frameon=True)
+        ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.12), fontsize=8, frameon=True)
         fig.colorbar(im, ax=ax, label="Global rate CV")
     fig.suptitle(
-        "AI → UP–DOWN Transition Across Molecular Parameters vs. Precomputed $b_{crit}$",
+        r"AI → UP–DOWN Transition Across Molecular Parameters vs. Precomputed $b_{\mathrm{crit}}$",
         fontsize=12,
         fontweight="bold",
     )
@@ -649,6 +651,7 @@ def plot_sc_fc_and_pci(
     # (1, 1) PCI-st & evoked LZC
     pci_vals = [float(pci_results[k]["pci_st"]) for k in STATE_ORDER]
     bars = axes[1, 1].bar(x, pci_vals, color=colors, edgecolor="#1a202c", linewidth=0.6)
+    axes[1, 1].set_ylim(0.0, max(pci_vals + [1.0]) * 1.18)
     for bar, val in zip(bars, pci_vals):
         axes[1, 1].text(bar.get_x() + bar.get_width() / 2, val + 0.02 * max(pci_vals + [1.0]), f"{val:.2f}", ha="center", va="bottom", fontsize=8.5)
     axes[1, 1].set_xticks(x)

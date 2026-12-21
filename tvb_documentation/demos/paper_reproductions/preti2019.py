@@ -217,7 +217,7 @@ def plot_fig2_sdi_topography(
 
     sc2 = axes[0, 1].scatter(
         centers[:, 1], centers[:, 2], c=sim_log2, cmap="coolwarm",
-        vmin=-1.0, vmax=1.0, s=28, edgecolors="white", linewidths=0.25,
+        vmin=-vlim, vmax=vlim, s=28, edgecolors="white", linewidths=0.25,
     )
     fig.colorbar(sc2, ax=axes[0, 1], shrink=0.86).set_label(r"$\log_2(\mathrm{SDI})$")
     axes[0, 1].set_xlabel("MNI y (Posterior → Anterior, mm)")

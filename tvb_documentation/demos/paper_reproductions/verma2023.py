@@ -293,7 +293,7 @@ def tvb_jacobian_stability_map(
     out = np.zeros((len(tau_e_s_vals), len(alpha_vals)), dtype=np.float64)
     for i, te_s in enumerate(tau_e_s_vals):
         for j, al in enumerate(alpha_vals):
-            j_mat, _ = LinearizedMoments.network_jacobian(
+            j_local, j_cpl = LinearizedMoments.network_jacobian(
                 model,
                 x_star,
                 weights=adj,
@@ -307,7 +307,7 @@ def tvb_jacobian_stability_map(
                     "alpha": float(al),
                 },
             )
-            eigs = np.linalg.eigvals(j_mat)
+            eigs = np.linalg.eigvals(j_local + j_cpl)
             # Convert ms^-1 back to s^-1 for direct comparison with SGM poles
             out[i, j] = float(np.max(eigs.real) * 1e3)
     return out
@@ -346,18 +346,24 @@ def simulate_dynamic_tracking(
     x = np.zeros(n_t, dtype=np.float64)
     y = np.zeros(n_t, dtype=np.float64)
     z = np.zeros(n_t, dtype=np.float64)
+    x[0] = 0.05
     rng = np.random.default_rng(42)
-    noise = 0.02 * np.sqrt(dt_s) * rng.standard_normal(n_t)
+    noise = 8.0 * np.sqrt(dt_s) * rng.standard_normal(n_t)
     # 3rd-order ODE representation of (tau_e d/dt + 1)^2 dx/dt = -(x - alpha*mu*x(t-tau_d))/tau_c
+    # Expanding gives: x''' = (drive - 2*tau_e*x'' - x') / tau_e^2
     inv_te = 1.0 / tau_e
+    inv_te2 = inv_te * inv_te
     for t in range(n_t - 1):
         x_del = x[t - delay_steps] if t >= delay_steps else 0.0
-        drive = -(x[t] - float(alpha_sched[t]) * mu_dom * x_del) / tau_c
-        # Saturate softly only in unstable excursion so trace remains visually readable
-        z_next = z[t] + dt_s * (drive - 2.0 * inv_te * z[t] - (inv_te ** 2) * y[t]) + noise[t]
+        raw_drive = -(x[t] - float(alpha_sched[t]) * mu_dom * x_del) / tau_c
+        # Soft cubic saturation keeps supercritical excursions bounded
+        drive = raw_drive - 0.12 * (x[t] ** 3) / tau_c
+        z_next = z[t] + dt_s * (inv_te2 * drive - 2.0 * inv_te * z[t] - inv_te2 * y[t]) + noise[t]
         y_next = y[t] + dt_s * z[t]
-        x_next = np.tanh(0.4 * (x[t] + dt_s * y[t])) / 0.4
-        z[t + 1], y[t + 1], x[t + 1] = np.clip(z_next, -500.0, 500.0), np.clip(y_next, -80.0, 80.0), x_next
+        x_next = np.tanh(0.8 * (x[t] + dt_s * y[t])) / 0.8
+        z[t + 1] = float(np.clip(z_next, -5000.0, 5000.0))
+        y[t + 1] = float(np.clip(y_next, -80.0, 80.0))
+        x[t + 1] = x_next
     return np.arange(n_t) * dt_s, x, alpha_sched
 
 
@@ -408,7 +414,7 @@ def plot_poles_and_phase(
         colors="k",
         linewidths=1.8,
     )
-    axes[1, 1].set_title(r"TVB `LinearizedMoments.network_jacobian` max Re($\lambda$)")
+    axes[1, 1].set_title(r"TVB LinearizedMoments.network_jacobian max Re($\lambda$)")
     axes[1, 1].set_xlabel(r"Macroscopic gain $\alpha$")
     axes[1, 1].set_ylabel(r"$\tau_e$ (ms)")
     fig.colorbar(im3, ax=axes[1, 1], fraction=0.046)
@@ -448,7 +454,7 @@ def plot_spectrum_and_sweep(
 
     ext = [alpha_sweep[0], alpha_sweep[-1], tau_e_sweep[0] * 1e3, tau_e_sweep[-1] * 1e3]
     im = axes[1].imshow(growth_mat, origin="lower", aspect="auto", extent=ext, cmap="coolwarm", vmin=-1.0, vmax=1.0)
-    axes[1].set_title(r"TVB `nb.sweep` Growth Ratio $\log_{10}(\mathrm{RMS}_2/\mathrm{RMS}_1)$")
+    axes[1].set_title(r"TVB nb.sweep Growth Ratio $\log_{10}(\mathrm{RMS}_2/\mathrm{RMS}_1)$")
     axes[1].set_xlabel(r"Macroscopic gain $\alpha$")
     axes[1].set_ylabel(r"$\tau_e$ (ms)")
     fig.colorbar(im, ax=axes[1], fraction=0.046)
@@ -464,7 +470,7 @@ def plot_spectrum_and_sweep(
     ax_r = axes[2].twinx()
     axes[2].plot(t_dyn, x_dyn, color="#1a202c", lw=0.9, label="Mode activity $x(t)$")
     ax_r.plot(t_dyn, alpha_dyn, color="#c53030", lw=1.8, ls="--", label=r"$\alpha(t)$")
-    axes[2].set_title("Dynamic Regime Switching")
+    axes[2].set_title(r"Dynamic Regime Switching ($\alpha_c \approx 1.01$)")
     axes[2].set_xlabel("Time (s)")
     axes[2].set_ylabel("Mode amplitude")
     ax_r.set_ylabel(r"Gain $\alpha(t)$", color="#c53030")

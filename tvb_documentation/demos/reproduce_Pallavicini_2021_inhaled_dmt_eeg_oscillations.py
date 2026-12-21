@@ -150,6 +150,10 @@ plt.show()
 
 # %% [markdown]
 # ## 3. Key Findings & Modeling Caveat
-# - Empirical `S32` inhaled DMT EEG exhibits a sharp posterior alpha collapse (`0.148 → 0.056`, **−62%**), substantial `1/f` flattening (`-1.81 → -1.13`, **+0.68**), and higher 2–40 Hz LZC (`0.814 → 0.841`, **+0.027**).
-# - TVB's `ZerlautAdaptationSecondOrder` 5-HT2A leak-blockade sweep reproduces the strong `1/f` flattening and LZC surge as the cortical network transitions from adapted low-activity fluctuations into high-entropy asynchronous dynamics.
+# - Empirical `S32` inhaled DMT EEG exhibits a sharp posterior alpha collapse (`0.148 → 0.056`, **−62%**)
+#   alongside a prominent broadband delta surge (`0.41 → 0.62`, reflecting slow residual drift in uncleaned
+#   `S32-DMT` epochs), substantial `1/f` flattening (`-1.81 → -1.13`, **+0.68**), and higher 2–40 Hz LZC (`0.814 → 0.841`, **+0.027**).
+# - TVB's `ZerlautAdaptationSecondOrder` 5-HT2A leak-blockade sweep reproduces the **qualitative direction**
+#   of `1/f` flattening and LZC surge (overshooting empirical magnitudes by ~2× and ~11×, respectively) as the
+#   cortical network transitions from adapted low-activity fluctuations into high-entropy asynchronous dynamics.
 # - **Caveat**: Single-population firing-rate readout in `ZerlautAdaptationSecondOrder` does not generate an isolated narrowband posterior alpha generator (unlike a corticothalamic or Jansen–Rit loop), so alpha band power rises alongside broadband high-rate power at `s = 1.0` even as `1/f` flattening and LZC match the empirical DMT signature.

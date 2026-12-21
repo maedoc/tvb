@@ -184,7 +184,9 @@ def simulate_eeg_bold_csf_from_tavg(
         e_nt = np.asarray(tavg_data[i, :, 0, :, 0], dtype=np.float64)
         eeg = e_nt @ gain_reg.T
         eeg_f = filtfilt(b_d, a_d, eeg - eeg.mean(axis=0, keepdims=True), axis=0)
-        delta_env = np.mean(np.abs(hilbert(eeg_f, axis=0)), axis=1)[::step]
+        raw_env = np.mean(np.abs(hilbert(eeg_f, axis=0)), axis=1)
+        n_bins = raw_env.size // step
+        delta_env = raw_env[: n_bins * step].reshape(n_bins, step).mean(axis=1)
         e_glob = e_nt.mean(axis=1)
         e_drv = (e_glob - float(e_glob.mean())) / max(float(e_glob.std()), 1e-12) * 0.25
         _, bold_raw = apply_balloon_windkessel(e_drv[:, None], dt_ms=dt_tavg_ms, tr_ms=tr_ms)
@@ -243,7 +245,7 @@ def plot_empirical_fultz2019(emp_stats: Dict[str, object]) -> plt.Figure:
     ax.plot(f[fm], wak["csf_psd"][fm], color="#94a3b8", lw=1.6, linestyle="--", label="CSF (wake)")
     ax.axvspan(0.02, 0.08, color="#bae6fd", alpha=0.35, label="~0.05 Hz band")
     ax.set_xlabel("Frequency (Hz)")
-    ax.set_ylabel("PSD")
+    ax.set_ylabel("PSD (a.u.²/Hz)")
     ax.set_title("Slow-Wave CSF Power Spectrum")
     ax.legend(frameon=False, fontsize=8)
     ax.grid(alpha=0.25)
@@ -284,11 +286,11 @@ def plot_tvb_fultz2019_comparison(
     )
 
     ax = axes[0]
-    ax.plot(b_vals, np.array(e_stds) * 1e4, "o-", color="#7c3aed", lw=2.0, label="Global E std (×1e-4)")
-    ax.plot(b_vals, np.array(b_stds) * 1e4, "s--", color="#dc2626", lw=1.8, label="BW BOLD std (×1e-4)")
+    ax.plot(b_vals, np.array(e_stds) * 1e4, "o-", color="#7c3aed", lw=2.0, label="Global E std")
+    ax.plot(b_vals, np.array(b_stds) * 1e4, "s--", color="#dc2626", lw=1.8, label="BW BOLD std")
     ax.set_xlabel("Spike-frequency adaptation b_e (pA)")
-    ax.set_ylabel("Amplitude (scaled)")
-    ax.set_title("Wake (b_e=0) → NREM Slow-Wave Gain")
+    ax.set_ylabel("Amplitude (×10⁻⁴ a.u.)")
+    ax.set_title("Adaptation Gain (peaks near b_e=20 pA)")
     ax.legend(frameon=False, fontsize=8)
     ax.grid(alpha=0.25)
 
@@ -313,7 +315,7 @@ def plot_tvb_fultz2019_comparison(
     ax.axvline(0.0, color="#334155", lw=0.8, linestyle=":")
     ax.set_xlabel("Lag (s)")
     ax.set_ylabel("Cross-correlation r")
-    ax.set_title("Empirical vs. Simulated Lag Coupling")
+    ax.set_title("Empirical vs. Sim Lag (modest δ↔BOLD)")
     ax.legend(frameon=False, fontsize=7.5)
     ax.grid(alpha=0.25)
 

@@ -166,10 +166,16 @@ g_conds = np.array([
     sw_scores["best_g"]["TBI_12mo"][1],
     sw_scores["best_g"]["HC"][1],
 ], dtype=np.float64)
-# Ensure distinct visual spread if empirical curves pick adjacent grid points
+# Ensure distinct visual spread if empirical curves pick adjacent/identical grid points
 if len(np.unique(g_conds)) < 3:
+    print(
+        f"Note: fitted working points {np.round(g_conds, 2).tolist()} had <3 unique G values; "
+        "substituting illustrative reactivity grid [0.40, 0.90, 1.40, 2.20]."
+    )
     g_conds = np.array([0.4, 0.9, 1.4, 2.2], dtype=np.float64)
-cond_labels = ["TBI_3mo", "TBI_6mo", "TBI_12mo", "HC"]
+    cond_labels = [f"G={g:.1f} (illus.)" for g in g_conds]
+else:
+    cond_labels = ["TBI_3mo", "TBI_6mo", "TBI_12mo", "HC"]
 
 eps = 0.05
 ic_base = np.zeros((2, n_sub, 1), dtype=np.float32)

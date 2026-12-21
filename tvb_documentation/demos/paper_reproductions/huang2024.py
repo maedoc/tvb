@@ -329,7 +329,7 @@ def plot_empirical_huang2024(emp: Dict[str, object]) -> plt.Figure:
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
     ax.set_ylabel("Metric value")
-    ax.set_title("Gradient Segregation Collapse vs. EV1")
+    ax.set_title("Gradient Segregation vs. EV1 (note: single-run Light EV1=0.41)")
     ax.legend(frameon=False, fontsize=8)
     ax.grid(axis="y", alpha=0.25)
 
@@ -393,7 +393,8 @@ def plot_tvb_core_matrix_sweep(
     fc_a = np.asarray(records[0]["fc"], dtype=np.float64)[np.ix_(order, order)]
     fc_d = np.asarray(records[-1]["fc"], dtype=np.float64)[np.ix_(order, order)]
     tri = np.where(np.triu(np.ones_like(fc_a, dtype=bool), k=1), fc_d, fc_a)
-    im = ax.imshow(tri, cmap="RdBu_r", vmin=-0.8, vmax=0.8, aspect="equal")
+    np.fill_diagonal(tri, np.nan)
+    im = ax.imshow(tri, cmap="RdBu_r", vmin=-1.0, vmax=1.0, aspect="equal")
     ax.set_title("Sim FC: Awake (lower) vs. Deep (upper)")
     ax.set_xlabel("DK-68 region (Awake G1 order)")
     ax.set_ylabel("DK-68 region (Awake G1 order)")

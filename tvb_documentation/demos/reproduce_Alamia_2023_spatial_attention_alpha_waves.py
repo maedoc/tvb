@@ -78,7 +78,7 @@ plt.show()
 # %% [markdown]
 # ## 2. Two-Hemisphere TVB `mosaic` Predictive-Coding Model (`intra` + `inter` + `monitors.EEG`)
 #
-# We explicitly construct two 7-level `Subnetwork` hemispheres (`left_hem` and `right_hem`) using `ExprModel.from_equations`, couple each hemisphere hierarchically with directed 12 ms delayed `intra` projections (`FW: Oz→Fz`, `BW: Fz→Oz`), connect homotopic cortical levels across the corpus callosum via `inter(..., lengths=25 mm)`, and project both strips through symmetric Gaussian EEG leadfields (`monitors.EEG.from_region_gain`).
+# We explicitly construct two 7-level `Subnetwork` hemispheres (`left_hem` and `right_hem`) using `ExprModel.from_equations`, couple each hemisphere hierarchically with directed 12 ms delayed `intra` projections (`FW: Oz→Fz`, `BW: Fz→Oz`), connect homotopic cortical levels across the corpus callosum via `inter(..., lengths=25 mm)`, and project both strips from `monitors.TemporalAverage` through symmetric Gaussian EEG leadfields.
 
 # %%
 BilateralPC = ExprModel.from_equations(

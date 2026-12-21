@@ -517,7 +517,7 @@ def plot_state_waveforms_and_psd(
         axes[0, idx].plot(t[win], ve[win], color=colors[name], lw=0.9)
         axes[0, idx].set_title(f"{name.capitalize()} — Cortical $V_e$")
         axes[0, idx].set_xlabel("Time (s)")
-        axes[0, idx].set_ylabel("$V_e$ (V)")
+        axes[0, idx].set_ylabel("$V_e$ (a.u.)")
         axes[0, idx].grid(alpha=0.25)
 
         keep = t >= 1.5
@@ -540,41 +540,41 @@ def plot_criticality_vs_cfc(
     """Compare simulated wake→anesthesia/seizure CFC vs. K-statistic against Fig. 8 data."""
     fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.5), constrained_layout=True)
 
-    # Row 0: Our simulated EIRS-BG sweeps
+    # Row 0: Our simulated EIRS-BG sweeps (5 s runs; non-negative lagged MI proxy)
     axes[0, 0].scatter(sw_anes["k_stat"], sw_anes["t2c_cfc"], c="#dc2626", s=55, alpha=0.85, label="Wake→Anesthesia")
     axes[0, 0].scatter(sw_seiz["k_stat"], sw_seiz["t2c_cfc"], c="#2563eb", marker="^", s=55, alpha=0.85, label="Wake→Seizure")
     axes[0, 0].scatter(sw_anes["k_stat"][0], sw_anes["t2c_cfc"][0], c="#16a34a", marker="*", s=160, zorder=5, label="Wake")
-    axes[0, 0].set_title("Simulated: Thalamocortical CFC (1–13→52–104 Hz)")
-    axes[0, 0].set_xlabel("0–1 Chaos K-statistic")
-    axes[0, 0].set_ylabel("Lagged MI (nats)")
+    axes[0, 0].set_title("Simulated (5 s demo): Thalamocortical Lagged MI\n(non-negative proxy, 1–13→52–104 Hz)", fontsize=9.5)
+    axes[0, 0].set_xlabel("0–1 Chaos K-statistic (5 s window)")
+    axes[0, 0].set_ylabel("Lagged MI (nats, ≥ 0)")
     axes[0, 0].legend(fontsize=8)
     axes[0, 0].grid(alpha=0.25)
 
     axes[0, 1].scatter(sw_anes["k_stat"], sw_anes["c2t_cfc"], c="#dc2626", s=55, alpha=0.85)
     axes[0, 1].scatter(sw_seiz["k_stat"], sw_seiz["c2t_cfc"], c="#2563eb", marker="^", s=55, alpha=0.85)
     axes[0, 1].scatter(sw_anes["k_stat"][0], sw_anes["c2t_cfc"][0], c="#16a34a", marker="*", s=160, zorder=5)
-    axes[0, 1].set_title("Simulated: Corticothalamic CFC (1–13→52–104 Hz)")
-    axes[0, 1].set_xlabel("0–1 Chaos K-statistic")
-    axes[0, 1].set_ylabel("Lagged MI (nats)")
+    axes[0, 1].set_title("Simulated (5 s demo): Corticothalamic Lagged MI\n(non-negative proxy, 1–13→52–104 Hz)", fontsize=9.5)
+    axes[0, 1].set_xlabel("0–1 Chaos K-statistic (5 s window)")
+    axes[0, 1].set_ylabel("Lagged MI (nats, ≥ 0)")
     axes[0, 1].grid(alpha=0.25)
 
-    # Row 1: Published figure_8_data.mat reference
+    # Row 1: Published figure_8_data.mat reference (nftsim; normalized transfer entropy)
     axes[1, 0].scatter(fig8_ref["simulated_anesthesia_k"], fig8_ref["simulated_anesthesia_thal_to_cort"], c="#dc2626", s=40, alpha=0.75, label="Anesthesia")
     axes[1, 0].scatter(fig8_ref["simulated_seizure_k"], fig8_ref["simulated_seizure_thal_to_cort"], c="#2563eb", marker="^", s=40, alpha=0.75, label="Seizure")
     axes[1, 0].scatter(fig8_ref["simulated_anesthesia_k"][0], fig8_ref["simulated_anesthesia_thal_to_cort"][0], c="#16a34a", marker="*", s=160, zorder=5, label="Wake")
-    axes[1, 0].set_title("Published Fig. 8 Reference: Thalamocortical Transfer")
-    axes[1, 0].set_xlabel("K-statistic")
-    axes[1, 0].set_ylabel("Cross-freq transfer")
+    axes[1, 0].set_title("Published Fig. 8 Ref. (nftsim): Thalamocortical TE\n(signed/normalized scale; separate from MI above)", fontsize=9.5)
+    axes[1, 0].set_xlabel("Ref. K-statistic (long nftsim run)")
+    axes[1, 0].set_ylabel("Ref. normalized TE (signed)")
     axes[1, 0].legend(fontsize=8)
     axes[1, 0].grid(alpha=0.25)
 
     axes[1, 1].scatter(fig8_ref["simulated_anesthesia_k"], fig8_ref["simulated_anesthesia_cort_to_thal"], c="#dc2626", s=40, alpha=0.75)
     axes[1, 1].scatter(fig8_ref["simulated_seizure_k"], fig8_ref["simulated_seizure_cort_to_thal"], c="#2563eb", marker="^", s=40, alpha=0.75)
     axes[1, 1].scatter(fig8_ref["simulated_anesthesia_k"][0], fig8_ref["simulated_anesthesia_cort_to_thal"][0], c="#16a34a", marker="*", s=160, zorder=5)
-    axes[1, 1].set_title("Published Fig. 8 Reference: Corticothalamic Transfer")
-    axes[1, 1].set_xlabel("K-statistic")
-    axes[1, 1].set_ylabel("Cross-freq transfer")
+    axes[1, 1].set_title("Published Fig. 8 Ref. (nftsim): Corticothalamic TE\n(signed/normalized scale; separate from MI above)", fontsize=9.5)
+    axes[1, 1].set_xlabel("Ref. K-statistic (long nftsim run)")
+    axes[1, 1].set_ylabel("Ref. normalized TE (signed)")
     axes[1, 1].grid(alpha=0.25)
 
-    fig.suptitle("Toker et al. (2024) — Edge-of-Chaos Criticality & Cross-Frequency Transfer", fontsize=12)
+    fig.suptitle("Toker et al. (2024) — Edge-of-Chaos Criticality & CFC Transfer (Distinct Demo vs. Ref. Scales)", fontsize=11.5)
     return fig

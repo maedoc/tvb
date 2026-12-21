@@ -236,6 +236,36 @@ def build_spherical_eeg_gain(centres: np.ndarray, n_sensors: int = 64) -> np.nda
     return gain / np.maximum(gain.sum(axis=1, keepdims=True), 1e-12)
 
 
+def _plot_emp_tep_panel(
+    ax: plt.Axes,
+    emp: Dict[str, object],
+    *,
+    color: str,
+    gfp_color: str,
+    title: str,
+    ylabel: str = "",
+    clip_z: float = 8.0,
+) -> None:
+    """Plot an empirical TEP panel, clipping extreme rail artifacts for readability."""
+    t_rel = emp["t_rel"]
+    ev = np.asarray(emp["evoked"], dtype=np.float64)
+    raw_peak = float(np.max(np.abs(ev)))
+    ev_disp = np.clip(ev, -clip_z, clip_z)
+    gfp_disp = np.std(ev_disp, axis=0)
+    ax.plot(t_rel, ev_disp.T, color=color, alpha=0.22, lw=0.7)
+    lbl = f"GFP (PCIst={emp['pcist']:.2f}"
+    if raw_peak > clip_z:
+        lbl += f", raw peak ±{raw_peak:.1f} z"
+    lbl += ")"
+    ax.plot(t_rel, gfp_disp, color=gfp_color, lw=2.0, label=lbl)
+    ax.axvline(0.0, color="#c53030", ls="--", lw=1.0)
+    ax.set_ylim(-clip_z * 1.12, clip_z * 1.12)
+    ax.set_title(title)
+    if ylabel:
+        ax.set_ylabel(ylabel)
+    ax.legend(loc="upper right", fontsize=8.0)
+
+
 def plot_bajwa2025_results(
     emp_aw: Dict[str, object],
     emp_sd: Dict[str, object],
@@ -247,28 +277,28 @@ def plot_bajwa2025_results(
     fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.6), constrained_layout=True)
     tag = " [synthetic fallback]" if is_synthetic else " (OpenNeuro ds005620, sub-1016)"
 
-    ax = axes[0, 0]
-    t_aw = emp_aw["t_rel"]
-    ax.plot(t_aw, emp_aw["evoked"].T, color="#2b6cb0", alpha=0.22, lw=0.7)
-    ax.plot(t_aw, emp_aw["gfp"], color="#1a365d", lw=2.0, label=f"GFP (PCIst={emp_aw['pcist']:.2f})")
-    ax.axvline(0.0, color="#c53030", ls="--", lw=1.0)
-    ax.set_title(f"Empirical Awake TMS-EEG{tag}")
-    ax.set_ylabel("Baseline-normalized TEP (z)")
-    ax.legend(loc="upper right", fontsize=8.5)
-
-    ax = axes[0, 1]
-    t_sd = emp_sd["t_rel"]
-    ax.plot(t_sd, emp_sd["evoked"].T, color="#c05621", alpha=0.22, lw=0.7)
-    ax.plot(t_sd, emp_sd["gfp"], color="#7b341e", lw=2.0, label=f"GFP (PCIst={emp_sd['pcist']:.2f})")
-    ax.axvline(0.0, color="#c53030", ls="--", lw=1.0)
-    ax.set_title(f"Empirical Propofol TMS-EEG{tag}")
-    ax.legend(loc="upper right", fontsize=8.5)
+    _plot_emp_tep_panel(
+        axes[0, 0],
+        emp_aw,
+        color="#2b6cb0",
+        gfp_color="#1a365d",
+        title=f"Empirical Awake TMS-EEG{tag}",
+        ylabel="Baseline-normalized TEP (z, clipped ±8)",
+    )
+    _plot_emp_tep_panel(
+        axes[0, 1],
+        emp_sd,
+        color="#c05621",
+        gfp_color="#7b341e",
+        title=f"Empirical Propofol TMS-EEG{tag}",
+    )
 
     ax = axes[1, 0]
     sim_aw, sim_sd = sim_states[0], sim_states[-1]
     ax.plot(sim_aw["t_rel"], sim_aw["gfp"], color="#2b6cb0", lw=2.0, label=f"TVB Awake (b={sim_aw['b_ms']:.3f} ms⁻¹)")
     ax.plot(sim_sd["t_rel"], sim_sd["gfp"], color="#c05621", lw=2.0, label=f"TVB Propofol (b={sim_sd['b_ms']:.3f} ms⁻¹)")
     ax.axvline(0.0, color="#c53030", ls="--", lw=1.0)
+    ax.set_xlim(-250.0, 450.0)
     ax.set_title("TVB Jansen-Rit Simulated TMS-EEG GFP")
     ax.set_xlabel("Time relative to TMS pulse (ms)")
     ax.set_ylabel("Simulated GFP (a.u.)")
@@ -279,12 +309,38 @@ def plot_bajwa2025_results(
     pcis = [float(s["pcist"]) for s in sim_states]
     ax.plot(b_vals, pcis, "o-", color="#2f855a", lw=2.2, ms=7, label="TVB Jansen-Rit PCIst")
     ax.invert_xaxis()
-    ax.axhline(float(emp_aw["pcist"]), color="#2b6cb0", ls="--", lw=1.2, label=f"Emp Awake PCIst ({emp_aw['pcist']:.2f})")
-    ax.axhline(float(emp_sd["pcist"]), color="#c05621", ls=":", lw=1.4, label=f"Emp Propofol PCIst ({emp_sd['pcist']:.2f})")
+    ymax = max(max(pcis), 1.0) * 1.22
+    ax.set_ylim(0.0, ymax)
+    # Keep raw 3-pulse empirical PCIst values as a callout so rail artifacts don't squash TVB scale.
+    raw_note = (
+        "Raw 3-pulse slice (no ICA/SOUND):\n"
+        f"  Emp Awake PCIst = {emp_aw['pcist']:.2f}\n"
+        f"  Emp Propofol PCIst = {emp_sd['pcist']:.2f}*"
+    )
+    ax.text(
+        0.97,
+        0.62,
+        raw_note,
+        transform=ax.transAxes,
+        ha="right",
+        va="center",
+        fontsize=7.8,
+        bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f8fafc", "edgecolor": "#cbd5e1"},
+    )
+    ax.text(
+        0.97,
+        0.04,
+        "*inflated by residual ±15 z propofol artifact",
+        transform=ax.transAxes,
+        ha="right",
+        va="bottom",
+        fontsize=7.0,
+        color="#64748b",
+    )
     ax.set_title("PCIst Collapse Under GABA_A Prolongation")
     ax.set_xlabel("Inhibitory decay rate b (s⁻¹; awake → propofol)")
     ax.set_ylabel("PCIst (tvb.analyzers.complexity.compute_pcist)")
-    ax.legend(loc="best", fontsize=8)
+    ax.legend(loc="upper right", fontsize=8.2)
     for axis in axes.ravel():
         axis.grid(alpha=0.25)
     return fig

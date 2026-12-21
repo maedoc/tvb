@@ -207,13 +207,20 @@ def plot_parameter_space_comparison(
     ext_ref = [float(REF_MD_MS[0]), float(REF_MD_MS[-1]), float(REF_EXP_K[0]), float(REF_EXP_K[-1])]
     fig, axes = plt.subplots(2, 3, figsize=(13.0, 7.0))
 
+    meta_vmax = max(0.25, float(tvb_meta.max()), float(np.nanmax(data["ref_meta"])))
     _draw_heatmap(axes[0, 0], tvb_peak, ext_tvb, "TVB Global Peak Freq (Hz)", "jet", 0, 45, fig)
     _draw_heatmap(axes[0, 1], tvb_sync, ext_tvb, "TVB Kuramoto Synchrony", "viridis", 0, 1, fig)
-    _draw_heatmap(axes[0, 2], tvb_meta, ext_tvb, "TVB Kuramoto Metastability", "magma", 0, max(0.22, float(tvb_meta.max())), fig)
+    _draw_heatmap(axes[0, 2], tvb_meta, ext_tvb, "TVB Kuramoto Metastability", "magma", 0, meta_vmax, fig)
 
     _draw_heatmap(axes[1, 0], data["ref_peak_global"], ext_ref, "Ref Peak Freq (Hz)", "jet", 0, 45, fig)
     _draw_heatmap(axes[1, 1], data["ref_sync"], ext_ref, "Ref Synchrony", "viridis", 0, 1, fig)
-    _draw_heatmap(axes[1, 2], data["ref_meta"], ext_ref, "Ref Metastability", "magma", 0, 0.25, fig)
+    _draw_heatmap(axes[1, 2], data["ref_meta"], ext_ref, "Ref Metastability", "magma", 0, meta_vmax, fig)
+
+    # Align y-axis limits across paired TVB vs. published reference rows for direct comparison.
+    y_lo = min(ext_tvb[2], ext_ref[2])
+    y_hi = max(ext_tvb[3], ext_ref[3])
+    for ax in axes.ravel():
+        ax.set_ylim(y_lo, y_hi)
 
     fig.suptitle("Cabral et al. (2022) — Spacetime Connectome (K, MD) Parameter Space", y=1.01)
     fig.tight_layout()
@@ -276,10 +283,13 @@ def plot_mom_transient_bursts(
     glob -= glob.mean()
     f_sp, t_sp, sxx = spectrogram(glob, fs=fs_hz, nperseg=min(256, len(glob) // 4), noverlap=192)
     f_mask = f_sp <= 50.0
+    t_sp_shifted = t_sp + float(t_s[0])
 
-    fig, axes = plt.subplots(2, 1, figsize=(11.0, 5.8), sharex=True)
+    fig, axes = plt.subplots(2, 1, figsize=(11.0, 5.8), sharex=False)
     ax = axes[0]
-    im = ax.pcolormesh(t_sp + float(t_s[0]), f_sp[f_mask], np.log10(np.maximum(sxx[f_mask], 1e-12)), shading="gouraud", cmap="inferno")
+    im = ax.pcolormesh(t_sp_shifted, f_sp[f_mask], np.log10(np.maximum(sxx[f_mask], 1e-12)), shading="gouraud", cmap="inferno")
+    ax.set_xlim(float(t_sp_shifted[0]), float(t_sp_shifted[-1]))
+    ax.set_xlabel("Time (s)")
     ax.set_ylabel("Frequency (Hz)")
     ax.set_title("Transient Metastable Oscillatory Modes (Spectrogram)")
     fig.colorbar(im, ax=ax, shrink=0.85, label="log10 power")
@@ -288,10 +298,11 @@ def plot_mom_transient_bursts(
     colors = {"Theta (4-8 Hz)": "#7c3aed", "Alpha (8-13 Hz)": "#0284c7", "Beta (13-30 Hz)": "#f97316", "Gamma (30-45 Hz)": "#10b981"}
     for name, env in envelopes.items():
         ax.plot(t_s, env / max(float(env.max()), 1e-12), lw=1.3, color=colors.get(name, "#334155"), label=name)
+    ax.set_xlim(float(t_s[0]), float(t_s[-1]))
     ax.set_xlabel("Time (s)")
     ax.set_ylabel("Normalized Envelope")
-    ax.set_title("Band-Limited MOM Burst Envelopes")
-    ax.legend(ncol=4, frameon=False, fontsize=8, loc="upper right")
+    ax.set_title("Band-Limited MOM Burst Envelopes", pad=22)
+    ax.legend(ncol=4, frameon=False, fontsize=8, loc="lower center", bbox_to_anchor=(0.5, 1.0))
     ax.grid(alpha=0.25)
 
     fig.tight_layout()

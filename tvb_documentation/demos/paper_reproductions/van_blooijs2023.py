@@ -193,8 +193,9 @@ def plot_empirical_maturation(
     y_err = np.vstack([bins["median"] - bins["q25"], bins["q75"] - bins["median"]])
     ax.bar(x_idx, bins["median"], color="#3b82f6", alpha=0.85, width=0.62)
     ax.errorbar(x_idx, bins["median"], yerr=y_err, fmt="none", ecolor="#0f172a", capsize=4)
-    for xi, med, ns in zip(x_idx, bins["median"], bins["n_subj"]):
-        ax.text(xi, med + 1.4, f"n={ns}", ha="center", fontsize=8)
+    for xi, q75_i, ns in zip(x_idx, bins["q75"], bins["n_subj"]):
+        ax.text(xi, q75_i + 0.8, f"n={ns}", ha="center", va="bottom", fontsize=8)
+    ax.set_ylim(0.0, float(bins["q75"].max()) * 1.18)
     ax.set_xticks(x_idx)
     ax.set_xticklabels(bins["labels"])
     ax.set_xlabel("Age bin (years)")
@@ -237,7 +238,8 @@ def plot_tvb_ccep_comparison(
     ax = axes[0, 0]
     colors = plt.cm.viridis(np.linspace(0.1, 0.9, len(waveforms)))
     for (spd, (t_rel, trace)), col in zip(waveforms.items(), colors):
-        ax.plot(t_rel, trace, color=col, linewidth=1.8, label=f"v = {spd:.1f} m/s")
+        m = (t_rel >= -20.0) & (t_rel <= 110.0)
+        ax.plot(t_rel[m], trace[m], color=col, linewidth=1.8, label=f"v = {spd:.1f} m/s")
     ax.axvline(0.0, color="#64748b", linestyle="--", linewidth=1.0)
     ax.set_xlim(-20.0, 110.0)
     ax.set_xlabel("Time from pulse onset (ms)")
@@ -256,8 +258,8 @@ def plot_tvb_ccep_comparison(
     ax.grid(alpha=0.25)
 
     ax = axes[1, 0]
-    ax.scatter(d_slow, l_slow, s=28, color="#dc2626", alpha=0.85, label="v = 1.5 m/s (child-like)")
-    ax.scatter(d_fast, l_fast, s=28, color="#0f766e", alpha=0.85, label="v = 6.0 m/s (adult-like)")
+    ax.scatter(d_slow, l_slow, s=28, color="#dc2626", alpha=0.85, label=f"v = {float(speeds[0]):.1f} m/s (child-like)")
+    ax.scatter(d_fast, l_fast, s=28, color="#0f766e", alpha=0.85, label=f"v = {float(speeds[-1]):.1f} m/s (adult-like)")
     ax.set_xlabel("Tract length from stim node (mm)")
     ax.set_ylabel("N1 peak latency (ms)")
     ax.set_title("Tract-Length Slope Steepening at Slow Speed")
@@ -265,11 +267,14 @@ def plot_tvb_ccep_comparison(
     ax.grid(alpha=0.25)
 
     ax = axes[1, 1]
-    matched_speed = np.interp(emp_med_n1, sim_med_n1[::-1], speeds[::-1])
+    mono_lat = np.minimum.accumulate(sim_med_n1)
+    matched_speed = np.interp(emp_med_n1, mono_lat[::-1], speeds[::-1])
+    frac_ceil = float(np.mean(emp_med_n1 <= mono_lat[-1]))
     ax.scatter(emp_ages, matched_speed, s=26, color="#7c3aed", alpha=0.8, label="Inferred TVB speed")
     coeffs = np.polyfit(emp_ages, matched_speed, deg=2)
     xg = np.linspace(float(emp_ages.min()), float(emp_ages.max()), 100)
     ax.plot(xg, np.polyval(coeffs, xg), color="#ea580c", linewidth=2.2, label="Quadratic trend")
+    ax.axhline(float(speeds[-1]), color="#64748b", linestyle=":", linewidth=1.1, label=f"Sim cap ({speeds[-1]:.0f} m/s; {100*frac_ceil:.0f}% at cap)")
     ax.set_xlabel("Empirical age (years)")
     ax.set_ylabel("Inferred TVB speed v (m/s)")
     ax.set_title("Effective Myelination Trajectory Mapped to ds004080")

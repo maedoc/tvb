@@ -85,8 +85,11 @@ row_sums = w_norm.sum(axis=1, keepdims=True)
 conn.weights = np.divide(w_norm, row_sums, out=np.zeros_like(w_norm), where=row_sums > 0)
 conn.speed = np.array([3.9])
 conn.configure()
+dt = 0.5
+conn.set_idelays(dt)
 
 n_reg = conn.number_of_regions
+ic_zero = np.zeros((conn.horizon, 6, n_reg, 1), dtype=np.float64)
 labels = [str(l) for l in conn.region_labels]
 src_nodes = m21.map_mni_to_dk68(ds["stim_mni"], conn.centres)
 tgt_node = int(m21.map_mni_to_dk68(ds["target_mni"], conn.centres)[0])
@@ -114,7 +117,7 @@ def _sim_tgt_trace(src_idx: int, amp: float) -> tuple:
         a=np.array([0.10]),
         b=np.array([0.05]),
         v0=np.array([6.0]),
-        mu=np.array([0.12]),
+        mu=np.array([0.22]),
         variables_of_interest=("y1", "y2"),
     )
     mon = monitors.iEEG.from_region_gain(gain=gain_tgt, period=2.0, variables_of_interest=[0, 1])
@@ -122,14 +125,16 @@ def _sim_tgt_trace(src_idx: int, amp: float) -> tuple:
         model=mdl,
         connectivity=conn,
         coupling=coupling.SigmoidalJansenRit(a=np.array([15.0])),
-        integrator=integrators.HeunDeterministic(dt=0.5),
+        integrator=integrators.HeunDeterministic(dt=dt),
         monitors=(mon,),
         stimulus=stimulus,
+        initial_conditions=ic_zero.copy(),
         simulation_length=sim_len_ms,
     )
     sim.configure()
+    t0 = float(sim.current_step) * dt
     (t_arr, data_arr), = sim.run()
-    return t_arr - stim_ms, data_arr[:, 0, 0, 0] - data_arr[:, 1, 0, 0]
+    return (t_arr - t0) - stim_ms, data_arr[:, 0, 0, 0] - data_arr[:, 1, 0, 0]
 
 
 def simulate_convergent_pulse(src_idx: int, base_trace: np.ndarray) -> tuple:

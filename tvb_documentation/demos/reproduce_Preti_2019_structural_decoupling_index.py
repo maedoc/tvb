@@ -101,7 +101,7 @@ print(
 # %% [markdown]
 # ## 3. Glasser-360 `SupHopf` Whole-Brain Simulation: Homogeneous vs. Noise-Graded
 #
-# We explicitly construct TVB's `models.SupHopf` on the empirical `SC_avg56` connectome (infra-slow $f = 0.04\text{ Hz}$, $a = -0.02\text{ s}^{-1}$, diffusive `Difference` coupling) and pass both homogeneous and anterior–posterior noise-graded simulations through `compute_structural_decoupling_index`.
+# We explicitly construct TVB's `models.SupHopf` on the empirical `SC_avg56` connectome (infra-slow $f = 0.04\text{ Hz}$, $a = -0.02\text{ s}^{-1}$, diffusive `Difference` coupling `g = 5.0e-3 ms^-1`) and pass both homogeneous and anterior–posterior noise-graded simulations through `compute_structural_decoupling_index`.
 
 # %%
 sc_norm = sc / max(float(np.linalg.norm(sc, 2)), 1e-12)
@@ -122,8 +122,8 @@ def _run_hopf_sdi(noise_scale: np.ndarray, seed: int = 42) -> dict:
         monitors=[monitors.TemporalAverage(period=700.0)],
     )
     sn.projections = [
-        intra(sn, "x", "x", weights=sc_norm, lengths=np.zeros_like(sc_norm), cv=1000.0, coupling=Difference(a=0.5 * 1e-3)),
-        intra(sn, "y", "y", weights=sc_norm, lengths=np.zeros_like(sc_norm), cv=1000.0, coupling=Difference(a=0.5 * 1e-3)),
+        intra(sn, "x", "x", weights=sc_norm, lengths=np.zeros_like(sc_norm), cv=1000.0, coupling=Difference(a=5.0 * 1e-3)),
+        intra(sn, "y", "y", weights=sc_norm, lengths=np.zeros_like(sc_norm), cv=1000.0, coupling=Difference(a=5.0 * 1e-3)),
     ]
     sim = Simulator(
         nets=NetworkSet(subnets=[sn]).configure(),

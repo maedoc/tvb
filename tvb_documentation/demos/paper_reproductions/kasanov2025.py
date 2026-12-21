@@ -272,6 +272,7 @@ def plot_empirical_kasanov(
         ax.text(i, max(sv, vv) * 1.04, f"{pct:+.1f}%", ha="center", fontsize=8.5, fontweight="bold")
     ax.set_xticks(xb)
     ax.set_xticklabels([b.capitalize() for b in bands])
+    ax.set_ylim(0.0, max(s_abs + v_abs) * 1.16)
     ax.set_ylabel("Absolute bandpower (µV²)")
     ax.set_title("Verum vs. Sham Resting Bandpower")
     ax.legend(fontsize=8)
@@ -334,8 +335,8 @@ def plot_tvb_tacs_limits(
     ax.axhline(strong_amp, color="#e63946", ls=":", lw=1.8, label=f"Strong ({strong_amp:.4f})")
     ax.set_xlabel("tACS frequency (Hz)")
     ax.set_ylabel("Drive amplitude A (TVB units)")
-    ax.set_title("6 Hz SupHopf Arnold Tongue (Stimulus PLV)")
-    ax.legend(fontsize=7.5, loc="lower right")
+    ax.set_title("6 Hz SupHopf Arnold Tongue (Python Euler)")
+    ax.legend(fontsize=7.5, loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=3, frameon=False)
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="PLV")
 
     ax = axes[0, 1]

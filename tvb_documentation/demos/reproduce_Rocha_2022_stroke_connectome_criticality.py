@@ -97,8 +97,7 @@ print(
     f"Stroke 12mo={data['ref_t'][int(np.argmax(data['ref_pat_t3_s2']))]:.4f}"
 )
 
-# Re-tag subsampled t_vals cleanly for plotting
-ctrl_coh_plot = {**ctrl_coh, "t_vals": t_sub}
+# Re-tag template sweep cleanly for plotting
 gh_tpl_plot = {**gh_tpl, "t_vals": r22.DYN_T_VALS}
 fig_gh = r22.plot_gh_criticality(
     gh_tpl_plot,
@@ -118,7 +117,7 @@ plt.show()
 # global coupling $G$ in C++ via **`nb.sweep`**.
 
 # %%
-g_vals = np.linspace(0.4, 2.8, 13)
+g_vals = np.linspace(0.0, 0.70, 15)
 
 
 def run_rww_for_sc(sc_mat: np.ndarray) -> dict:
@@ -128,14 +127,14 @@ def run_rww_for_sc(sc_mat: np.ndarray) -> dict:
         I_o=np.array([0.30]),
         J_N=np.array([0.2609]),
         tau_s=np.array([100.0]),
-        gamma=np.array([0.000641]),
+        gamma=np.array([0.641]),
     )
     sn = Subnetwork(
         name="ctx",
         model=rww,
         scheme=integrators.EulerStochastic(
-            dt=1.0,
-            noise=integrators.noise.Additive(nsig=np.array([1e-4]), noise_seed=42),
+            dt=2.0,
+            noise=integrators.noise.Additive(nsig=np.array([1e-3]), noise_seed=42),
         ),
         nnodes=sc_mat.shape[0],
     )
@@ -146,8 +145,8 @@ def run_rww_for_sc(sc_mat: np.ndarray) -> dict:
     ic_s = np.full((1, sc_mat.shape[0], 1), 0.12, dtype=np.float32)
     sw = nb.sweep(
         nets,
-        simulation_length=3500.0,
-        burn_in_ms=1000.0,
+        simulation_length=35000.0,
+        burn_in_ms=5000.0,
         monitor="tavg",
         monitor_period_ms=10.0,
         initial_states=[ic_s],
@@ -179,5 +178,7 @@ plt.show()
 #   peak observed in Rocha et al. (2022) `Source_Data.zip` on the real 319-ROI human connectome.
 # - Individual stroke structural connectomes shift the critical point relative to controls at 3 months (`t1`)
 #   and move back toward the control regime during longitudinal remodeling at 12 months (`t3`).
-# - The continuous TVB **`ReducedWongWang`** `nb.sweep` confirms that susceptibility and SC–FC coupling peaks
-#   respond smoothly to individual connectome topology, unifying discrete and continuous criticality modeling.
+# - The continuous TVB **`ReducedWongWang`** `nb.sweep` (using TVB's ms-unit `gamma = 0.641` over 30 s
+#   post-burn-in runs) exhibits a smooth sigmoid in mean synaptic gating `⟨S⟩`, a clear susceptibility peak
+#   near `G ≈ 0.35–0.45`, and an inverted-U SC–FC correlation (`r` peaking near `0.21–0.24`), unifying
+#   discrete and continuous criticality modeling.

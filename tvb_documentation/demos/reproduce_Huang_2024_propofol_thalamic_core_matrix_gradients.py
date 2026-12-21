@@ -41,10 +41,10 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Huang et al. (2024) | This Demo |
 # |---|---|---|
-# | Cohort | Multi-subject propofol fMRI (`ds003171`) | Single-subject `sub-02CB` (`restawake`, `restlight`, `restdeep`, CC0) |
+# | Cohort | Multi-subject propofol fMRI (`ds003171`) | Single-subject `sub-02CB` (`restawake`, `restlight`, `restdeep`, CC0); note single-run `restlight` exhibits global co-fluctuation (elevated EV1) |
 # | Parcellation | Schaefer-400 + thalamic voxel mapping | Pure-Python `gzip`/`struct` NIfTI-1 reader → ~502 aligned coarse 3D parcels |
 # | Core–Matrix Map | `CALB1 − PVALB` (Muller et al., 2020) | Same `calb_minus_pvalb.nii` (1,787 thalamic voxels) quantile-mapped to DK-68 |
-# | Mechanistic Model | Empirical gradient/CPB analysis | TVB `ReducedWongWangExcInh` + heterogeneous `(J_i, w_p)` `nb.sweep` + `Bold` |
+# | Mechanistic Model | Empirical gradient/CPB analysis | TVB `ReducedWongWangExcInh` + heterogeneous `(J_i, w_p)` `nb.sweep` (`depth ∈ [0, 0.6]`, below hypersynchrony bifurcation) + `Bold` |
 
 # %% [markdown]
 # ## 1. Empirical FC Gradient Contraction (`ds003171`) & `CALB1 − PVALB` Map
@@ -118,7 +118,8 @@ ctx_sn = Subnetwork(
 ctx_sn.projections = [intra(ctx_sn, "S_e", "S_e", weights=w, lengths=lengths, cv=4.0, coupling=Linear(a=1.0))]
 nets = NetworkSet(subnets=[ctx_sn]).configure()
 
-depth_grid = np.linspace(0.0, 1.0, 6, dtype=np.float64)
+# Stay within the stable pre-bifurcation regime (depth ∈ [0, 0.6]) to avoid global hypersynchrony rebound.
+depth_grid = np.linspace(0.0, 0.6, 6, dtype=np.float64)
 ji_sweep = np.array([ji_base * (1.0 + d * (0.05 + 0.35 * matrix_w)) for d in depth_grid], dtype=np.float64)
 wp_sweep = np.array([1.4 * (1.0 - 0.12 * d * matrix_w) for d in depth_grid], dtype=np.float64)
 
@@ -138,9 +139,9 @@ print(f"nb.sweep elapsed: {sweep_res.elapsed_seconds:.2f} s | BOLD shape: {bold_
 # %% [markdown]
 # ## 3. Simulated Core Preservation vs. Matrix-Gradient Collapse
 #
-# As matrix-weighted inhibitory gain rises and recurrent matrix coupling weakens, the simulated principal FC
-# gradient loses pole segregation and rotates away from the awake axis, while core/unimodal coupling remains
-# relatively spared compared to transmodal/matrix coupling.
+# As matrix-weighted inhibitory gain rises and recurrent matrix coupling weakens within the stable regime
+# (`depth ∈ [0, 0.6]`), simulated principal FC gradient segregation drops and `G1` rotates away from the
+# awake axis, while core/unimodal `|FC|` stays substantially higher than matrix/transmodal `|FC|`.
 
 # %%
 sim_res = h24.analyze_simulated_gradients(bold_all, matrix_w)

@@ -328,11 +328,12 @@ def plot_tvb_receptor_comparison(
     )
 
     axes[0, 0].semilogy(meg_freqs, meg_psd_mean, color="#1d3557", lw=2.0)
+    axes[0, 0].axvspan(4.0, 8.0, color="#fde68a", alpha=0.35, label="Theta (4–8 Hz)")
     axes[0, 0].axvspan(8.0, 13.0, color="#a8dadc", alpha=0.35, label="Alpha (8–13 Hz)")
     axes[0, 0].set_xlim(1.0, 45.0)
     axes[0, 0].set_xlabel("Frequency (Hz)")
     axes[0, 0].set_ylabel("Mean sensor PSD (a.u.)")
-    axes[0, 0].set_title("Simulated MEG Sensor-Space PSD (Heterogeneous)")
+    axes[0, 0].set_title("Simulated MEG PSD (Receptor-Shifted Theta–Alpha)")
     axes[0, 0].legend(frameon=False)
     axes[0, 0].grid(alpha=0.3)
 

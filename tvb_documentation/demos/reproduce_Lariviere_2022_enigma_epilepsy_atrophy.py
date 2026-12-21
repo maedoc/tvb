@@ -83,7 +83,7 @@ plt.show()
 # %% [markdown]
 # ## 3. Whole-Brain TVB `Epileptor2D` Model, `nb.sweep` & Virtual Resection
 #
-# We explicitly construct TVB's `models.Epileptor2D` on the 82-node HCP connectome with atrophy-weighted epileptogenicity $x_0$, run a C++ `nb.sweep` across coupling strength $K_s$, and compare **epicenter virtual resection** (zeroing SC rows/cols + stabilizing the top empirical epicenter) against a **control cortical resection** (`L_bankssts`, index 0).
+# We explicitly construct TVB's `models.Epileptor2D` on the 82-node HCP connectome with atrophy-weighted epileptogenicity $x_0$ (`x0_base = -2.24`, `k_atrophy = 0.32`), run a C++ `nb.sweep` across coupling strength $K_s$, and compare **epicenter virtual resection** (zeroing SC rows/cols + stabilizing the top empirical epicenter) against a **control cortical resection** (`L_bankssts`, index 0). Note that with milder diffuse atrophy, `GGE` remains subthreshold (`max x_0 ≈ -2.11 < -2.05`), cleanly contrasting focal `L-TLE`/`R-TLE` recruitment against generalized subthreshold excitability.
 
 # %%
 def _run_epileptor_sim(weights, x0_vec, ks_val, sim_len_ms=4000.0, seed=42):
@@ -157,8 +157,8 @@ resection_res = {}
 sweep_summary = {"ks_vals": ks_vals}
 
 for syn in ("tlemtsl", "tlemtsr", "gge"):
-    x0_syn = lar.build_syndrome_x0(data["d_icv"][syn], x0_base=-2.22, k_atrophy=0.30)
-    t_ms, x1_intact = _run_epileptor_sim(w_base, x0_syn, ks_val=-0.12, sim_len_ms=4000.0, seed=42)
+    x0_syn = lar.build_syndrome_x0(data["d_icv"][syn], x0_base=-2.24, k_atrophy=0.32)
+    t_ms, x1_intact = _run_epileptor_sim(w_base, x0_syn, ks_val=-0.10, sim_len_ms=4000.0, seed=42)
     x1_traces[syn] = x1_intact
     seiz_intact, _ = lar.compute_recruitment_metrics(x1_intact, t_ms)
 
@@ -166,13 +166,13 @@ for syn in ("tlemtsl", "tlemtsr", "gge"):
     epi_idx = int(epi_stats[syn]["top_idx"])
     w_epi, x0_epi = w_base.copy(), x0_syn.copy()
     w_epi[epi_idx, :] = 0.0; w_epi[:, epi_idx] = 0.0; x0_epi[epi_idx] = -3.0
-    _, x1_epi = _run_epileptor_sim(w_epi, x0_epi, ks_val=-0.12, sim_len_ms=4000.0, seed=42)
+    _, x1_epi = _run_epileptor_sim(w_epi, x0_epi, ks_val=-0.10, sim_len_ms=4000.0, seed=42)
     seiz_epi, _ = lar.compute_recruitment_metrics(x1_epi, t_ms)
 
     ctrl_idx = 0 if epi_idx != 0 else 1
     w_ctrl, x0_ctrl = w_base.copy(), x0_syn.copy()
     w_ctrl[ctrl_idx, :] = 0.0; w_ctrl[:, ctrl_idx] = 0.0; x0_ctrl[ctrl_idx] = -3.0
-    _, x1_ctrl = _run_epileptor_sim(w_ctrl, x0_ctrl, ks_val=-0.12, sim_len_ms=4000.0, seed=42)
+    _, x1_ctrl = _run_epileptor_sim(w_ctrl, x0_ctrl, ks_val=-0.10, sim_len_ms=4000.0, seed=42)
     seiz_ctrl, _ = lar.compute_recruitment_metrics(x1_ctrl, t_ms)
 
     resection_res[syn] = {

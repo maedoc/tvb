@@ -79,7 +79,15 @@ plt.show()
 #
 # We evaluate the steady-state entropy production rate $\Phi$, irreciprocity ratio,
 # and FDT violation curve $V_{\mathrm{FDT}}(\tau)$ across all 15 Wake vs. N3 subjects,
-# comparing against both a **symmetrized null** and published Zenodo `iV-FDT` metrics.
+# comparing against both a **symmetrized $C_{\mathrm{eff}}$ null** and published Zenodo `iV-FDT` metrics.
+#
+# **Important interpretation note**: Heterogeneous intrinsic frequencies ($\omega_i \ne \omega_j$)
+# break detailed balance *even when $C_{\mathrm{eff}}$ is symmetrized*, yielding nonzero Hopf EPR and
+# $V_{\mathrm{FDT}}(\tau)$. Because the companion Zenodo N3 fits have nearly twice the frequency spread
+# ($\mathrm{std}(f_{\mathrm{N3}}) \approx 0.011$ Hz vs. $\mathrm{std}(f_{\mathrm{W}}) \approx 0.006$ Hz),
+# full Hopf EPR is larger in N3 than Wake — whereas **OU EPR** (which removes $\omega_i$ rotation) and the
+# **excess Hopf EPR above the symmetrized $C_{\mathrm{eff}}$ null** ($\Delta\Phi = \Phi - \Phi_{\mathrm{sym}}$)
+# both isolate directed $C_{\mathrm{eff}}$ asymmetry and align with published `I_var_tot_RMS` (**Wake > N3**).
 
 # %%
 thermo = bb26.analyze_cohort_thermo(data)
@@ -89,8 +97,9 @@ d_iv, p_iv = bb26.summarize_paired_stats(pub["W"]["I_var_tot_RMS"], pub["N3"]["I
 d_asym, p_asym = bb26.summarize_paired_stats(thermo["W"]["ceff_asym"], thermo["N3"]["ceff_asym"])
 
 print(f"Wake vs N3 C_eff asymmetry : W={thermo['W']['ceff_asym'].mean():.4f} | N3={thermo['N3']['ceff_asym'].mean():.4f} | p={p_asym:.4f}")
-print(f"Wake vs N3 OU EPR (C_eff)  : W={thermo['W']['epr_ou'].mean():.4f} | N3={thermo['N3']['epr_ou'].mean():.4f} (isolates directed coupling)")
-print(f"Wake vs N3 Hopf EPR (+ω)   : W={thermo['W']['epr'].mean():.4f} | N3={thermo['N3']['epr'].mean():.4f} | SymNull={thermo['W']['epr_sym_null'].mean():.4f} | p={p_epr:.4f}")
+print(f"Wake vs N3 OU EPR (C_eff)  : W={thermo['W']['epr_ou'].mean():.4f} | N3={thermo['N3']['epr_ou'].mean():.4f} | SymEq={thermo['W']['epr_ou_sym_null'].mean():.2e}")
+print(f"Wake vs N3 Hopf EPR (+ω)   : W={thermo['W']['epr'].mean():.4f} | N3={thermo['N3']['epr'].mean():.4f} | SymNull(W)={thermo['W']['epr_sym_null'].mean():.4f} | p={p_epr:.4f}")
+print(f"Hopf excess (EPR−SymNull)  : W={thermo['W']['epr_asym_excess'].mean():.4f} | N3={thermo['N3']['epr_asym_excess'].mean():.4f} (directed C_eff contribution: W > N3)")
 print(f"Wake vs N3 Analytical iV   : W={thermo['W']['iv_fdt'].mean():.4f} | N3={thermo['N3']['iv_fdt'].mean():.4f}")
 print(f"Published I_var_tot_RMS    : W={pub['W']['I_var_tot_RMS'].mean():.4f} | N3={pub['N3']['I_var_tot_RMS'].mean():.4f} | diff={d_iv:+.4f} | p={p_iv:.4f}")
 
@@ -154,7 +163,7 @@ c_sym_null = 0.5 * (c_wake_mean + c_wake_mean.T)
 cond_specs = [
     ("Wake", c_wake_mean, f_wake_mean),
     ("N3 Sleep", c_n3_mean, f_n3_mean),
-    ("Sym. Null", c_sym_null, f_wake_mean),
+    ("Sym. C_eff (het. ω)", c_sym_null, f_wake_mean),
 ]
 
 ic_base = np.zeros((2, n_nodes, 1), dtype=np.float32)

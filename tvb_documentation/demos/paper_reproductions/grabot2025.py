@@ -257,17 +257,31 @@ def measure_source_wave_direction(src_ring_ts: np.ndarray, dt_s: float, ecc_mm: 
     }
 
 
-def _draw_heatmap(ax, mat: np.ndarray, labels: Sequence[str], title: str, vmin: float, vmax: float, cmap: str) -> None:
+def _draw_heatmap(
+    ax,
+    mat: np.ndarray,
+    labels: Sequence[str],
+    title: str,
+    vmin: float,
+    vmax: float,
+    cmap: str,
+    *,
+    dark_low: bool = True,
+) -> None:
     im = ax.imshow(mat, vmin=vmin, vmax=vmax, cmap=cmap)
     ax.set_xticks(np.arange(len(labels)))
     ax.set_xticklabels(labels, fontsize=8.5)
     ax.set_yticks(np.arange(len(labels)))
     ax.set_yticklabels(labels, fontsize=8.5)
     ax.set_title(title, fontsize=10, fontweight="bold")
+    mid = vmin + 0.55 * (vmax - vmin)
     for r in range(mat.shape[0]):
         for c in range(mat.shape[1]):
             val = mat[r, c]
-            color = "white" if val > 0.55 * (vmin + vmax) else "black"
+            if dark_low:
+                color = "black" if val > mid else "white"
+            else:
+                color = "white" if val > mid else "black"
             ax.text(c, r, f"{val:.2f}", ha="center", va="center", color=color, fontsize=8.5)
     plt.colorbar(im, ax=ax, shrink=0.78)
 
@@ -336,13 +350,14 @@ def plot_tvb_dual_meeg(
 
     axes[3].plot(cvs, disc_meg, marker="s", lw=2.0, color="#2b6cb0", label="TVB MEG-248")
     axes[3].plot(cvs, disc_eeg, marker="o", lw=2.0, color="#c53030", label="TVB EEG-62")
+    d_comb = discriminability_index(sim_comb_mat)
+    axes[3].scatter([0.6], [d_comb], marker="D", s=46, color="#2f855a", zorder=4, label=f"Combined (cv=0.6: {d_comb:.2f})")
     axes[3].axhline(discriminability_index(emp_cond_mat["m"]), color="#2b6cb0", ls="--", lw=1.2, label="Emp. MEG-Mag")
     axes[3].axhline(discriminability_index(emp_cond_mat["e"]), color="#c53030", ls="--", lw=1.2, label="Emp. EEG")
     axes[3].set_xlabel("Conduction velocity (m/s)")
     axes[3].set_ylabel("Discriminability (diag − off-diag R²)")
     axes[3].set_title("Velocity Sweep vs. Empirical", fontsize=10, fontweight="bold")
-    axes[3].legend(frameon=False, fontsize=7.5)
+    axes[3].legend(frameon=False, fontsize=7.0)
     axes[3].grid(alpha=0.25)
     fig.tight_layout(rect=(0, 0, 1, 0.92))
-    _ = sim_comb_mat
     return fig

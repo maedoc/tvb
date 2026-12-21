@@ -110,6 +110,7 @@ ns = NetworkSet(subnets=[sn]).configure()
 g_grid = np.array([0.08, 0.25, 0.60, 1.40], dtype=np.float64)
 cv_grid = np.array([20.0, 50.0, 150.0, 2000.0], dtype=np.float64)
 
+# Note: nb.sweep *_ms kwargs inherit SupHopf's internal seconds time unit.
 sweep_res = nb.sweep(
     ns,
     simulation_length=320.0,
@@ -154,7 +155,7 @@ for gi in range(n_g):
         sim_norm = np.asarray(met["cpca"]["var_ratio_top10"], dtype=np.float64)
         scree_err = float(np.linalg.norm(sim_norm - emp_norm))
         # Reward non-degenerate traveling-wave phase spread alongside scree fit
-        score = scree_err - 0.05 * min(float(met["phase_spread_rad"]), 1.0)
+        score = scree_err - 0.15 * min(float(met["phase_spread_rad"]), 1.2)
         if score < best_score:
             best_score = score
             best_idx = (gi, ci)
@@ -162,7 +163,11 @@ for gi in range(n_g):
             best_bold = bold_ts
 
 lag_proj = bt.extract_lag_projection(best_bold, max_lag=4)
-p1_delay = best_metrics["cpca"]["p1_phase_delay_rad"]
+p1_raw = np.asarray(best_metrics["cpca"]["p1_phase_delay_rad"], dtype=np.float64)
+# Center phase delay circularly around its median to avoid ±pi wrap outliers
+p1_med = float(np.median(p1_raw))
+p1_delay = np.angle(np.exp(1j * (p1_raw - p1_med)))
+best_metrics["cpca"]["p1_phase_delay_rad"] = p1_delay
 r_scree = float(np.corrcoef(emp_norm, best_metrics["cpca"]["var_ratio_top10"])[0, 1])
 r_lag = float(np.corrcoef(lag_proj, p1_delay)[0, 1])
 

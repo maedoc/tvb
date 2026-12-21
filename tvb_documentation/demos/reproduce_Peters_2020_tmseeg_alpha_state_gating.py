@@ -35,8 +35,8 @@
 # |---|---|---|
 # | Empirical data | Concurrent TMS-EEG-fMRI (`Fig3and4_Matlab_data.rar`, 2 high-activator subj, 40 trials × 2 alpha classes × 10 ROIs) | Live cached `fMRIactivity_AlphaClasses.mat` extracted from Zenodo `4305564` |
 # | Network | Whole-brain cortico-subcortical motor system | 10-ROI motor cortico-striato-thalamo-cortical circuit matching the exact empirical ROIs |
-# | Neural dynamics | Endogenous occipital/motor alpha gating | TVB `SupHopf` near bifurcation (`a ≈ 0`) + `PulseTrain` + stochastic ensemble sorted by pre-TMS alpha power |
-# | Forward models | Simultaneous scalp EEG + 3T fMRI GLM beta | `monitors.EEG.from_region_gain` (pre-TMS alpha sorting) + `analyzers.apply_balloon_windkessel` (evoked ΔBOLD) |
+# | Neural dynamics | Endogenous occipital/motor alpha gating | Vectorized Euler–Maruyama matching TVB `SupHopf` near bifurcation (`a ≈ 0`) + `PulseTrain` + stochastic ensemble sorted by pre-TMS alpha power |
+# | Forward models | Simultaneous scalp EEG + 3T fMRI GLM beta | `monitors.EEG.from_region_gain` (applied to project source activity for pre-TMS alpha sorting) + `analyzers.apply_balloon_windkessel` (evoked ΔBOLD) |
 
 # %% [markdown]
 # ## 1. Empirical Cortical & Subcortical TMS-BOLD Gating (Figs. 3–4)
@@ -78,9 +78,10 @@ omega_rad_ms = 2.0 * np.pi * 10.0 * 1e-3
 tms_eq = PulseTrain(parameters={"T": 10000.0, "tau": 5.0, "amp": 0.085, "onset": 1400.0})
 t_sim_ms = np.arange(0.0, 2600.0, 1.0)
 tms_pulse = tms_eq.evaluate(t_sim_ms)
-# Also build a minimal EEG region-gain monitor for documentation of sensor-space projection
+# Project source activity through TVB's EEG region-gain monitor for pre-TMS alpha sorting
 eeg_mon = monitors.EEG.from_region_gain(np.eye(n_rois), period=1.0)
-print(f"PulseTrain peak={tms_pulse.max():.3f} at t={t_sim_ms[int(np.argmax(tms_pulse))]:.0f} ms | EEG sensors={eeg_mon.gain.shape[0]}")
+eeg_gain = np.asarray(eeg_mon.gain, dtype=np.float64)
+print(f"PulseTrain peak={tms_pulse.max():.3f} at t={t_sim_ms[int(np.argmax(tms_pulse))]:.0f} ms | EEG sensors={eeg_gain.shape[0]}")
 
 def run_tms_ensemble(a_val: float, g_val: float = 0.006, sig: float = 0.004, n_trials: int = 72, seed0: int = 100):
     dt = 1.0
@@ -91,6 +92,8 @@ def run_tms_ensemble(a_val: float, g_val: float = 0.006, sig: float = 0.004, n_t
         rng = np.random.default_rng(seed0 + ti)
         x = np.zeros(n_rois)
         y = np.zeros(n_rois)
+        x_tr = np.zeros((n_steps, n_rois))
+        y_tr = np.zeros((n_steps, n_rois))
         pow_tr = np.zeros((n_steps, n_rois))
         noise_x = sig * rng.standard_normal((n_steps, n_rois))
         noise_y = sig * rng.standard_normal((n_steps, n_rois))
@@ -101,11 +104,16 @@ def run_tms_ensemble(a_val: float, g_val: float = 0.006, sig: float = 0.004, n_t
             dx[0] += tms_pulse[k]
             x = x + dx * dt + noise_x[k]
             y = y + dy * dt + noise_y[k]
+            x_tr[k] = x
+            y_tr[k] = y
             pow_tr[k] = x * x + y * y
-        # Measure pre-TMS alpha power at stimulated motor cortex (rPMd, node 0) in [-500, 0] ms
-        pre_alpha[ti] = float(pow_tr[900:1400, 0].mean())
+        # Project pre-TMS activity through TVB's EEG region-gain matrix and measure power at rPMd (sensor 0)
+        sens_x = x_tr[900:1400] @ eeg_gain.T
+        sens_y = y_tr[900:1400] @ eeg_gain.T
+        pre_alpha[ti] = float(np.mean(sens_x[:, 0] ** 2 + sens_y[:, 0] ** 2))
         baseline = pow_tr[900:1400].mean(axis=0, keepdims=True)
         neural_excess[ti] = np.maximum(pow_tr - baseline, 0.0)
+        neural_excess[ti, :1400, :] = 0.0  # causal: no post-TMS drive prior to pulse onset at t=1400 ms
     return pre_alpha, neural_excess
 
 pre_alpha, neural_excess = run_tms_ensemble(a_val=-0.001, n_trials=72, seed0=100)

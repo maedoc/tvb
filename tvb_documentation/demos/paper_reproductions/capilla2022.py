@@ -259,7 +259,7 @@ def plot_empirical_atlas(ds: Dict[str, object], is_synthetic: bool = False) -> p
     err_hi = np.maximum(hi[pick] - roi_f[pick], 0.0)
     axes[2].errorbar(roi_f[pick], yp, xerr=[err_lo, err_hi], fmt="o", color="#1d3557", ecolor="#8d99ae", capsize=3)
     axes[2].set_yticks(yp)
-    axes[2].set_yticklabels([names[i][:24] for i in pick], fontsize=7.5)
+    axes[2].set_yticklabels([names[i][:28].rstrip(" (") for i in pick], fontsize=7.5)
     axes[2].set_xlabel("Natural frequency (Hz) with 95% CI")
     axes[2].set_title("Posterior → Anterior ROI Profile")
     axes[2].grid(axis="x", alpha=0.3)
@@ -326,7 +326,7 @@ def plot_tvb_natural_freq_reproduction(
     axes[1, 1].hist(meg_peaks, bins=12, alpha=0.45, color="#2a9d8f", label="MEG sensor peaks")
     axes[1, 1].set_xlabel("Peak frequency (Hz)")
     axes[1, 1].set_ylabel("Count")
-    axes[1, 1].set_title("Empirical vs. Source vs. MEG Peak Distribution")
+    axes[1, 1].set_title("Emp. vs. Source vs. MEG (1/r² → 2–3.5 Hz)")
     axes[1, 1].legend(frameon=False, fontsize=8.5)
     axes[1, 1].grid(axis="y", alpha=0.3)
 

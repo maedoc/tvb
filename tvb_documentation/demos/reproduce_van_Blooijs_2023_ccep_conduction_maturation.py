@@ -34,7 +34,7 @@
 #
 # In TVB's `JansenRit` cortical column model (`models.JansenRit`), the local postsynaptic potential difference
 # $\mathrm{LFP}(t) = y_1(t) - y_2(t)$ generates an evoked biphasic N1/N2 waveform after a brief `PulseTrain` stimulus.
-# Varying a single myelination parameter — `connectivity.speed` $v \in [1.5, 6.0]\ \mathrm{m/s}$ — reproduces the
+# Varying a single myelination parameter — `connectivity.speed` $v \in [1.5, 12.0]\ \mathrm{m/s}$ — reproduces the
 # developmental halving of long-range N1 latency while keeping tract lengths and local synaptic dynamics fixed.
 #
 # **TVB Unit Conversion**: Time is in ms, tract lengths are in mm, and `speed` is in m/s ($\equiv$ mm/ms).
@@ -45,7 +45,7 @@
 # | Cohort | 74 UMCU RESPect ECoG patients (4–51 yr) | All 74 subjects from `ds004080` `ccepData_V1.mat` (40,092 N1 pairs) |
 # | Distance metric | Subject-specific DWI tract lengths (mm) | Illustrative fixed $L_{\mathrm{eff}} = 60\ \mathrm{mm}$ proxy for empirical speed; full DK-68 `tract_lengths` in TVB |
 # | Model | Linear/quadratic latency-vs-distance fits | TVB `JansenRit` + `PulseTrain` + `TemporalAverage` LFP (`y1 - y2`) + `extract_ccep_n1_latency` |
-# | Speed range | ~1.5–3 m/s (childhood) to ~3–6 m/s (adult) | Sweep `connectivity.speed` across 1.5–6.0 m/s |
+# | Speed range | ~1.5–3 m/s (childhood) to ~3–6 m/s (adult) | Sweep `connectivity.speed` across 1.5–12.0 m/s |
 
 # %% [markdown]
 # ## 1. Empirical CCEP N1 Latency Maturation (`ds004080`)
@@ -106,7 +106,7 @@ stim_weights[stim_idx] = 1.0
 eqn_t = PulseTrain(parameters={"T": 2000.0, "tau": 2.0, "amp": 1.5, "onset": 600.0})
 stim = StimuliRegion(temporal=eqn_t, connectivity=conn, weight=stim_weights)
 
-speeds = np.array([1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0], dtype=np.float64)
+speeds = np.array([1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0], dtype=np.float64)
 sim_med_n1 = np.zeros(speeds.size, dtype=np.float64)
 sim_q25 = np.zeros(speeds.size, dtype=np.float64)
 sim_q75 = np.zeros(speeds.size, dtype=np.float64)
@@ -149,7 +149,7 @@ for i, spd in enumerate(speeds):
     sim_q25[i] = float(np.nanpercentile(lat[valid], 25))
     sim_q75[i] = float(np.nanpercentile(lat[valid], 75))
     dist_lat_by_speed[float(spd)] = (lengths[stim_idx, valid], lat[valid])
-    if spd in (1.5, 2.5, 4.0, 6.0):
+    if spd in (1.5, 2.5, 4.0, 6.0, 10.0):
         base_m = (t_ms >= 500.0) & (t_ms <= 595.0)
         waveforms[float(spd)] = (t_ms - 600.0, lfp[:, probe_node] - lfp[base_m, probe_node].mean())
     r_dl = float(np.corrcoef(lengths[stim_idx, valid], lat[valid])[0, 1])
@@ -163,8 +163,8 @@ for i, spd in enumerate(speeds):
 # myelination parameter (`connectivity.speed`) accounts for the developmental halving of long-range CCEP delay.
 
 # %%
-d_slow, l_slow = dist_lat_by_speed[1.5]
-d_fast, l_fast = dist_lat_by_speed[6.0]
+d_slow, l_slow = dist_lat_by_speed[float(speeds[0])]
+d_fast, l_fast = dist_lat_by_speed[float(speeds[-1])]
 fig_cmp = vb.plot_tvb_ccep_comparison(
     speeds,
     sim_med_n1,

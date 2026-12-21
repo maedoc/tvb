@@ -37,8 +37,8 @@
 # |---|---|---|
 # | Brain states & parameters | 3 `.conf` files (`wake`, `anesthesia`, `seizure`) | **Exact parsed `.conf` files** from Figshare `24777081` |
 # | TVB model | `nftsim` C++ neural field (`Nodes=1`) | **20-ODE `EIRSBG` via `ExprModel.from_equations`** + `nb.sweep` + exact 31-dendrite delayed check |
-# | Criticality metrics | LLE + modified 0–1 chaos test $K$-statistic | Twin-trajectory divergence proxy + 0–1 chaos test $K$ (1–13 Hz) |
-# | CFC information transfer | Transfer entropy 1–13 Hz → 52–104 Hz | Lagged mutual information (1–13 Hz → 52–104 Hz) + `analyzers.complexity` |
+# | Criticality metrics | LLE + modified 0–1 chaos test $K$-statistic | Twin-trajectory divergence proxy + 0–1 chaos test $K$ (5 s window; shifts $K$ upward vs. long `nftsim` runs) |
+# | CFC information transfer | Signed/normalized transfer entropy (1–13 → 52–104 Hz) | Non-negative lagged mutual information proxy (nats, ≥ 0; separate scale from Ref. Fig. 8) + `analyzers.complexity` |
 # | Reference benchmark | Published Fig. 8 sweeps (51 steps each) | Direct comparison against downloaded `figure_8_data.mat` |
 
 # %% [markdown]

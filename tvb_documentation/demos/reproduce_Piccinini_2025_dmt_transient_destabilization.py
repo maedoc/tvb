@@ -79,6 +79,8 @@ print(
 #
 # We explicitly construct TVB's stock `models.SupHopf` with diffusive `Difference(a=g*1e-3)` coupling
 # and evaluate FC correlation and `fcd_ks_distance` across a `3 × 4` `(G, a)` grid using `nb.sweep`.
+# Because this fast demo scores raw `SupHopf` `x` over `280 s` (without Balloon–Windkessel BOLD
+# convolution or narrowband envelope filtering), baseline FC `r` stays low and FCD KS spans a narrow range.
 
 # %%
 g_grid = np.array([0.25, 0.50, 0.75], dtype=np.float64)
@@ -141,8 +143,14 @@ plt.show()
 # We construct `DmtHopfPK` via `models.ExprModel.from_equations`, verify Python vs. C++ `ExprVm`
 # numerical parity, and run matched unperturbed vs. periodically forced trajectories for **DMT**
 # ($\Delta a = 0.06, \beta = 284\text{ s}$) and **Placebo** ($\Delta a = 0.007, \beta = 588\text{ s}$)
-# weighted by the empirical Beliveau 5-HT2A map (note: upstream `template_sim.py` uses uniform
-# `a_0 = 0.07` with `max(a_dist) = 0.0223` for DMT and `0.0068` for PCB, keeping nodes near criticality).
+# weighted by the empirical Beliveau 5-HT2A map, matching upstream `template_sim.py`'s sign convention
+# (`a_eff = a_0 - a_dist`, pushing `a` downward from `+0.07` toward `0`).
+#
+# > **Demo vs. Paper Note**: Upstream `template_sim.py` uses uniform `a_0 = 0.07` with smaller
+# > `max(a_dist) = 0.0223` (DMT) vs. `0.0068` (PCB), weak forcing `F_ext = 0.01`, and multi-seed
+# > trial averaging. With this demo's single seed, receptor-weighted `delta_a`, and strong forcing
+# > (`f_amp = 0.08`), `RMS(x_pert - x_base)` can dip below PCB during the bolus and yield a negative
+# > $\Delta\chi_{\max}$ vs. 5-HT2A correlation — opposite in sign to the bundled RSN summary CSV (Fig. 5).
 
 # %%
 # Verify Python dfun vs C++ ExprVm parity

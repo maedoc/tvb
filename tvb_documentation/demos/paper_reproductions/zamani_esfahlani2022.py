@@ -343,6 +343,7 @@ def plot_predictor_benchmark(
     bars = axes[0].barh(y, global_rs, color=colors)
     for bar, val in zip(bars, global_rs):
         axes[0].text(val + 0.008, bar.get_y() + bar.get_height() / 2, f"{val:.3f}", va="center", fontsize=8)
+    axes[0].set_xlim(0.0, max(global_rs) * 1.18)
     axes[0].set_yticks(y)
     axes[0].set_yticklabels(names, fontsize=8.5)
     axes[0].set_xlabel(r"Global Pearson $r$ (upper triangle)")
@@ -388,7 +389,10 @@ def plot_tvb_sweep_and_scatter(
     axes[1].set_title("Polysynaptic Gains vs Direct SC")
     axes[1].legend(fontsize=8)
 
-    im = axes[2].imshow(rww_res["fc_pred"], cmap="RdBu_r", vmin=-0.5, vmax=0.8, aspect="auto")
+    off = np.asarray(rww_res["fc_pred"], dtype=np.float64).copy()
+    np.fill_diagonal(off, 0.0)
+    v = max(float(np.percentile(np.abs(off), 98)), 1e-6)
+    im = axes[2].imshow(off, cmap="RdBu_r", vmin=-v, vmax=v, aspect="auto")
     fig.colorbar(im, ax=axes[2], label="Predicted r")
     axes[2].set_title(f"RWW-EI (FIC) Predicted FC (r={rww_res['r_glob']:.3f})")
     axes[2].set_xlabel("Parcel")

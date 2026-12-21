@@ -471,8 +471,12 @@ def plot_model_fit_and_acf(
     colors = ["#9e9e9e", "#bdbdbd", "#e34a33", "#b30000"]
     bars = axes[2].bar(labels, vals, color=colors)
     for bar, val in zip(bars, vals):
-        axes[2].text(bar.get_x() + bar.get_width() / 2, val + 0.01, f"{val:.3f}", ha="center", fontsize=8)
-    axes[2].set_ylim(0.0, max(vals) + 0.14)
+        if val >= 0.0:
+            axes[2].text(bar.get_x() + bar.get_width() / 2, val + 0.015, f"{val:.3f}", ha="center", va="bottom", fontsize=8)
+        else:
+            axes[2].text(bar.get_x() + bar.get_width() / 2, val - 0.015, f"{val:.3f}", ha="center", va="top", fontsize=8)
+    axes[2].axhline(0.0, color="k", lw=0.8)
+    axes[2].set_ylim(min(0.0, min(vals)) - 0.12, max(vals) + 0.14)
     axes[2].set_title("2- vs 3-Parameter Fit Summary")
     axes[2].set_ylabel(r"Pearson $r$ vs empirical $\tau$")
     fig.suptitle("TVB Linear Model Fitted via Lyapunov Autocorrelation Integral", fontweight="bold")
@@ -512,8 +516,8 @@ def plot_evoked_vs_rest(
     r_rww = float(stats.pearsonr(rww_res["tau_ms"], data["tau_disc"]).statistic)
     axes[2].scatter(rww_res["tau_ms"], data["tau_disc"], s=16, alpha=0.65, color="#ff7f0e")
     axes[2].set_title(f"ReducedWongWang Check (r = {r_rww:.3f})")
-    axes[2].set_xlabel(r"Linearized RWW $\tau$ (ms)")
-    axes[2].set_ylabel(r"Empirical median $\tau$ (s)")
+    axes[2].set_xlabel(r"Linearized RWW $\tau$ (ms, neural)")
+    axes[2].set_ylabel(r"Empirical median $\tau$ (s, BOLD)")
     fig.suptitle("Rest vs Evoked Hierarchy & Biophysical ReducedWongWang Validation", fontweight="bold")
     fig.tight_layout()
     return fig

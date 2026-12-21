@@ -66,7 +66,10 @@ sc_emp = np.asarray(data["sc"], dtype=np.float64)
 sc_sctx = np.asarray(data["sc_sctx"], dtype=np.float64)
 gm_ind = np.asarray(data["gm_ind"], dtype=np.float64)
 
-dm_emb, dm_lam = pk.compute_diffusion_map(sc_emp, n_components=5, alpha=0.5, t_diff=0.5)
+# Apply row-wise top-10% thresholding (BrainSpace sparsity=0.90 convention) before normalized-angle affinity.
+sc_thr = np.quantile(sc_emp, 0.90, axis=1, keepdims=True)
+sc_sp90 = 0.5 * (np.where(sc_emp >= sc_thr, sc_emp, 0.0) + np.where(sc_emp >= sc_thr, sc_emp, 0.0).T)
+dm_emb, dm_lam = pk.compute_diffusion_map(sc_sp90, n_components=5, alpha=0.5, t_diff=0.5)
 dm_aligned = pk.procrustes_align(dm_emb, gm_ind)
 ecc_emp = pk.compute_manifold_eccentricity(gm_ind, n_comp=3)
 ecc_dm0 = pk.compute_manifold_eccentricity(dm_emb, n_comp=3)

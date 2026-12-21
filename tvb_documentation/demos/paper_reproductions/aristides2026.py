@@ -391,10 +391,17 @@ def plot_parameter_space_maps(summary: Dict[str, np.ndarray]) -> plt.Figure:
     ax.set_xlabel(r"$p_4$ drive to $P_2$ (Hz)")
     ax.set_ylabel(r"$p_1$ drive to $P_1$ (Hz)")
     handles = [Patch(facecolor=c, edgecolor="#334155", label=lab) for c, lab in zip(REGIME_COLORS, REGIME_LABELS)]
-    ax.legend(handles=handles, loc="upper left", fontsize=7.5, framealpha=0.9)
+    ax.legend(
+        handles=handles,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.22),
+        ncol=2,
+        fontsize=7.5,
+        framealpha=0.92,
+    )
 
-    fig.suptitle("LaNMM Parameter-Space Sweep via TVB C++ `nb.sweep`", y=1.01)
-    fig.tight_layout()
+    fig.suptitle("LaNMM Parameter-Space Sweep via TVB C++ nb.sweep", y=1.01)
+    fig.tight_layout(rect=[0.0, 0.04, 1.0, 0.99])
     return fig
 
 

@@ -235,7 +235,7 @@ def plot_empirical_ets_and_rss(data: Dict[str, object], emp_rec: Dict[str, objec
     fig, axes = plt.subplots(2, 1, figsize=(11.2, 5.4), sharex=True, gridspec_kw={"height_ratios": [2.2, 1.0]}, constrained_layout=True)
     im = axes[0].imshow(ets, aspect="auto", cmap="RdBu_r", vmin=-3.0, vmax=3.0, extent=[t_s[0], t_s[-1], ets.shape[0], 0])
     axes[0].set_ylabel("Sampled edges (ordered)")
-    axes[0].set_title("Empirical Edge Time Series (ETS) — `brain-networks/edge-ts`")
+    axes[0].set_title("Empirical Edge Time Series (ETS) — brain-networks/edge-ts")
     plt.colorbar(im, ax=axes[0], fraction=0.015, pad=0.01, label="$z_i(t) z_j(t)$")
 
     axes[1].plot(t_s, rss, color="#1f78b4", lw=1.0, label="RSS amplitude")
@@ -258,17 +258,18 @@ def plot_fc_reconstruction_grid(
     order = np.argsort(labels)
     emp = summary["Empirical"]
     fig, axes = plt.subplots(1, 4, figsize=(14.4, 3.5), constrained_layout=True)
-    for ax, key, title in (
-        (axes[0], "fc_full", "Empirical Full FC"),
-        (axes[1], "fc_top5", f"Top-5% Events (r={emp['r_top5']:.3f})"),
-        (axes[2], "fc_bot50", f"Bottom-50% Frames (r={emp['r_bot50']:.3f})"),
+    for ax, key, title, cb_lbl in (
+        (axes[0], "fc_full", "Empirical Full FC", "Pearson r"),
+        (axes[1], "fc_top5", f"Top-5% Events (r={emp['r_top5']:.3f})", "Mean ETS $e_{ij} = z_i z_j$"),
+        (axes[2], "fc_bot50", f"Bottom-50% Frames (r={emp['r_bot50']:.3f})", "Mean ETS $e_{ij} = z_i z_j$"),
     ):
         mat = emp[key][np.ix_(order, order)]
-        im = ax.imshow(mat, cmap="RdBu_r", vmin=-0.8, vmax=0.8)
+        vlim = 0.8 if key == "fc_full" else float(max(0.25, np.percentile(np.abs(mat), 98)))
+        im = ax.imshow(mat, cmap="RdBu_r", vmin=-vlim, vmax=vlim)
         ax.set_title(title)
         ax.set_xlabel("Parcel (system order)")
         ax.set_ylabel("Parcel (system order)")
-        plt.colorbar(im, ax=ax, fraction=0.046)
+        plt.colorbar(im, ax=ax, fraction=0.046, label=cb_lbl)
 
     pal = {
         "Empirical": "#000000",
@@ -321,5 +322,5 @@ def plot_rss_tails_and_fcd(summary: Dict[str, Dict[str, object]]) -> plt.Figure:
     axes[2].bar(np.arange(len(mod_names)), ks_vals, color=m_cols, alpha=0.88)
     axes[2].set_xticks(np.arange(len(mod_names)), [n.split(" ")[0] for n in mod_names], rotation=20, ha="right", fontsize=8)
     axes[2].set_ylabel("FCD KS distance vs Empirical")
-    axes[2].set_title("Dynamic FC Fit (`fcd_ks_distance`)")
+    axes[2].set_title("Dynamic FC Fit (fcd_ks_distance)")
     return fig

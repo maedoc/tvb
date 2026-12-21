@@ -32,9 +32,11 @@
 #
 # $$q_k(s) = s + \frac{1}{\tau_C} F_e(s)\,\lambda_k(s) = 0.$$
 #
-# Roots $s = \sigma + i\omega$ classify the brain into **damped** ($\sigma < 0$), **Hopf / limit-cycle** ($\sigma = 0$),
-# and **unstable** ($\sigma > 0$) regimes, demonstrating that **alpha-band (~8–12 Hz) oscillations emerge purely from
-# long-range excitatory delays** without intrinsic local oscillators.
+# Roots $s = \sigma + i\omega$ classify the brain into **damped** ($\sigma < 0$), **critical** ($\sigma = 0$),
+# and **unstable** ($\sigma > 0$) regimes. For the default dominant connectome mode ($\mu_{\mathrm{dom}} \approx 0.99$),
+# the first crossing at $\alpha \approx 1/\mu_{\mathrm{dom}} \approx 1.01$ is a **real-pole (DC / saddle-node) divergence**
+# independent of $\tau_e$ and $v$, while delayed oscillatory eigenmodes remain damped near 6–10 Hz unless
+# lower $\tau_C$ or stronger delay pushes a complex conjugate pair across $\mathrm{Re}(s)=0$ first.
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Verma et al. (2023) | This Demo |
@@ -131,11 +133,11 @@ plt.show()
 # %%
 sgm_cls = v23.build_sgm_local_expr_model()
 sgm_model = sgm_cls(
-    tau_e=np.array([15.0]),
-    tau_i=np.array([20.0]),
-    g_ee=np.array([0.35]),
-    g_ei=np.array([0.65]),
-    alpha=np.array([0.5]),
+    tau_e=np.array([12.0]),
+    tau_i=np.array([14.0]),
+    g_ee=np.array([0.20]),
+    g_ei=np.array([1.80]),
+    alpha=np.array([0.50]),
     c_drive=np.array([0.0]),
 )
 sn = Subnetwork(
@@ -153,7 +155,7 @@ sn.projections = [
 nets = NetworkSet(subnets=[sn]).configure()
 
 alpha_sw = np.linspace(0.25, 1.15, 5)
-tau_e_sw = np.linspace(10.0, 26.0, 4)
+tau_e_sw = np.linspace(8.0, 20.0, 4)
 ic_sgm = np.zeros((4, sc.shape[0], 1), dtype=np.float32)
 ic_sgm[0, :, 0] = 0.05
 
@@ -197,9 +199,9 @@ print(
     f"median peak={np.median(pk_loc):.1f} Hz | growth range [{gr_loc.min():.2f}, {gr_loc.max():.2f}]"
 )
 
-# Synthetic time-varying alpha(t) tracking across Hopf boundary
+# Synthetic time-varying alpha(t) tracking across the real-pole stability boundary (alpha_c ~= 1/mu_dom)
 t_ax = np.arange(0.0, 6.0, 0.002)
-alpha_sched = 0.85 + 0.35 * np.sin(2.0 * np.pi * t_ax / 5.0)
+alpha_sched = 0.85 + 0.45 * np.sin(2.0 * np.pi * t_ax / 5.0)
 t_dyn, x_dyn, a_dyn = v23.simulate_dynamic_tracking(
     mu_dom, params["tau_e"], params["tauC"], mean_delay_s, alpha_sched
 )
@@ -214,7 +216,11 @@ plt.show()
 # - Solving the exact delayed characteristic quasi-polynomial $q_k(s) = 0$ on the real 86-ROI HCP connectome
 #   predicts **emergent alpha-band (~8–12 Hz) oscillations** driven by long-range excitatory delays even when
 #   local cortical oscillation terms are removed (`macro_only=True`).
-# - Both the analytical SGM boundary and TVB's `LinearizedMoments.network_jacobian` separate damped, critical,
-#   and unstable regimes cleanly as functions of $(\alpha, \tau_e)$ and conduction velocity $v$.
-# - Time-domain C++ `nb.sweep` trajectories over $(\tau_e, \tau_i, \alpha, g_{ee})$ confirm the predicted
-#   transition from exponential damping to growing oscillatory modes across the Hopf boundary.
+# - Both the analytical delayed quasi-polynomial and TVB's `LinearizedMoments.network_jacobian`
+#   (summing local and coupling blocks `A0 + A_coupling`) cleanly separate damped (`Re < 0`) and unstable
+#   (`Re > 0`) regimes as functions of $(\alpha, \tau_e)$.
+# - At the default macroscopic parameters, the vertical boundary at $\alpha \approx 1/\mu_{\mathrm{dom}} \approx 1.01$
+#   reflects a **real-pole (DC / saddle-node) instability**, while complex oscillatory eigenmodes stay damped
+#   in the left-half plane; higher delay or lower $\tau_C$ shifts the oscillatory pair closer to criticality.
+# - Time-domain C++ `nb.sweep` trajectories over $(\alpha, \tau_e)$ with `g_ee = 0.20, g_ei = 1.80` oscillate
+#   in the alpha band (~8–12 Hz) and show increasing growth ratio across $\alpha$.

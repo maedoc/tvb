@@ -279,8 +279,8 @@ def run_tvb_kuramoto_omp_epochs(
     if epoch_indices is None:
         epoch_indices = np.linspace(0, omp_delays_ms.shape[0] - 1, 7, dtype=int)
     n_ax = omp_delays_ms.shape[1]
-    # 20 Hz full-cycle resonance (20 Hz * 50 ms = 1 cycle = 2*pi rad) keeps delayed coupling attractive.
-    omega_hz = 20.0
+    # 60 Hz full-cycle resonance (60 Hz * 50 ms = 3 cycles = 6*pi rad) keeps delayed coupling attractive.
+    omega_hz = 60.0
     omega_rad_ms = 2.0 * np.pi * omega_hz * 1e-3
     kur_mean = np.zeros(len(epoch_indices), dtype=np.float64)
     kur_meta = np.zeros(len(epoch_indices), dtype=np.float64)
@@ -295,14 +295,17 @@ def run_tvb_kuramoto_omp_epochs(
         sim = simulator.Simulator(
             model=mdl,
             connectivity=conn,
-            coupling=coupling.Kuramoto(a=np.array([0.04], dtype=np.float64)),
+            coupling=coupling.Kuramoto(a=np.array([0.005], dtype=np.float64)),
             integrator=integrators.HeunDeterministic(dt=dt_ms),
             monitors=(monitors.TemporalAverage(period=1.0),),
             simulation_length=sim_len_ms,
         ).configure()
-        # Arrival-phase offsets directly reflect each axon's residual latency relative to mean.
-        lag_phi = omega_rad_ms * (delays - np.mean(delays))
-        sim.history.buffer[:] = lag_phi[None, None, :, None]
+        # Rotating-wave history carrying each axon's arrival-delay phase mismatch relative to mean.
+        h_len = sim.history.buffer.shape[0]
+        t_hist = np.arange(-h_len + 1, 1, dtype=np.float64) * dt_ms
+        lag_phi = -omega_rad_ms * (delays - np.mean(delays))
+        sim.history.buffer[:, 0, :, 0] = t_hist[:, None] * omega_rad_ms + lag_phi[None, :]
+        sim.current_state[:] = sim.history.buffer[-1]
         ((t_ms, y),) = sim.run()
         phases = np.asarray(y[200:, 0, :, 0], dtype=np.float64)
         r_t, r_mean, r_std = metric_kuramoto_index.compute_kuramoto_order(
@@ -332,13 +335,13 @@ def plot_omp_sync_and_selective(
         axes[0].plot(ep, corr_res["delays_ms"][:, ax_i], lw=1.0, alpha=0.85)
     axes[0].set_title("Fig. 2: Axonal Delays Converge (10 Correlated)")
     axes[0].set_xlabel("Plasticity Epoch")
-    axes[0].set_ylabel("Total Delay τ_i (ms)")
+    axes[0].set_ylabel(r"Total Delay $\tau_i$ (ms)")
     axes[0].grid(alpha=0.25)
 
     axes[1].plot(ep, corr_res["spread_all"], "o-", color="#2563eb", lw=1.5, label="All correlated")
-    axes[1].set_title("Latency Spread σ_τ Collapse")
+    axes[1].set_title(r"Latency Spread $\sigma_\tau$ Collapse")
     axes[1].set_xlabel("Plasticity Epoch")
-    axes[1].set_ylabel("σ_τ (ms)")
+    axes[1].set_ylabel(r"$\sigma_\tau$ (ms)")
     axes[1].legend(fontsize=8)
     axes[1].grid(alpha=0.25)
 
@@ -347,7 +350,7 @@ def plot_omp_sync_and_selective(
     axes[2].plot(em, mixed_res["spread_uncorr"], "s--", color="#dc2626", lw=1.4, label="Uncorrelated (n=5)")
     axes[2].set_title("Fig. 3: Selective Synchronization (Mixed)")
     axes[2].set_xlabel("Plasticity Epoch")
-    axes[2].set_ylabel("σ_τ (ms)")
+    axes[2].set_ylabel(r"$\sigma_\tau$ (ms)")
     axes[2].legend(fontsize=8)
     axes[2].grid(alpha=0.25)
     fig.suptitle("Pajevic et al. (2023) — Oligodendrocyte-Mediated Myelin Plasticity (OMP)", fontsize=12)
@@ -358,31 +361,36 @@ def plot_omp_sweep_and_tvb(
     sw: Dict[str, np.ndarray], tvb_res: Dict[str, np.ndarray]
 ) -> plt.Figure:
     """Plot OMP robustness sweep (Fig. 4) and coupled TVB ``Kuramoto`` synchronization."""
-    fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0), constrained_layout=True)
+    fig, axes = plt.subplots(1, 3, figsize=(14.2, 4.1))
     im = axes[0].imshow(
         sw["spread_ratio"],
         origin="lower",
         aspect="auto",
         cmap="viridis_r",
         vmin=0.0,
-        vmax=1.2,
+        vmax=0.8,
     )
+    for r in range(sw["spread_ratio"].shape[0]):
+        for c in range(sw["spread_ratio"].shape[1]):
+            val = float(sw["spread_ratio"][r, c])
+            txt_c = "white" if val < 0.45 else "#0f172a"
+            axes[0].text(c, r, f"{val:.2f}", ha="center", va="center", fontsize=8, color=txt_c)
     axes[0].set_xticks(range(len(sw["jitter_vals"])))
     axes[0].set_xticklabels([f"{v:.0f}" for v in sw["jitter_vals"]])
     axes[0].set_yticks(range(len(sw["taug_vals"])))
     axes[0].set_yticklabels([f"{v:.0f}" for v in sw["taug_vals"]])
     axes[0].set_xlabel("Spike Jitter (ms)")
-    axes[0].set_ylabel("OL Transient τ_g (ms)")
-    axes[0].set_title("Fig. 4: Final / Initial σ_τ Ratio")
-    fig.colorbar(im, ax=axes[0], shrink=0.85)
+    axes[0].set_ylabel(r"OL Transient $\tau_g$ (ms)")
+    axes[0].set_title(r"Fig. 4: Final / Initial $\sigma_\tau$ Ratio")
+    fig.colorbar(im, ax=axes[0], shrink=0.85, pad=0.03)
 
     ep = tvb_res["epoch_indices"]
     axes[1].plot(ep, tvb_res["kuramoto_r"], "o-", color="#7c3aed", lw=1.6, label="Mean Kuramoto R")
     ax2 = axes[1].twinx()
-    ax2.plot(ep, tvb_res["spread_ms"], "s--", color="#ea580c", lw=1.4, label="Delay spread σ_τ")
+    ax2.plot(ep, tvb_res["spread_ms"], "s--", color="#ea580c", lw=1.4, label=r"Delay spread $\sigma_\tau$")
     axes[1].set_xlabel("Plasticity Epoch")
     axes[1].set_ylabel("Kuramoto Order R", color="#7c3aed")
-    ax2.set_ylabel("σ_τ (ms)", color="#ea580c")
+    ax2.set_ylabel(r"$\sigma_\tau$ (ms)", color="#ea580c")
     axes[1].set_title("TVB Kuramoto + Adaptive Delays")
     axes[1].grid(alpha=0.25)
 
@@ -396,4 +404,5 @@ def plot_omp_sweep_and_tvb(
     axes[2].legend(fontsize=8)
     axes[2].grid(alpha=0.25)
     fig.suptitle("Pajevic et al. (2023) — Robustness & TVB Epoch-Based Adaptive Delays", fontsize=12)
+    fig.subplots_adjust(left=0.06, right=0.97, bottom=0.14, top=0.84, wspace=0.44)
     return fig

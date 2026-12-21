@@ -117,10 +117,10 @@ print(
 # %% [markdown]
 # ## 3. Biophysical 400-Node `ReducedWongWang` `nb.sweep` & Balloon-Windkessel BOLD
 #
-# We keep nodes in the non-saturated regime ($w_0 = 0.60, I_o = 0.30, \langle S \rangle \approx 0.34$) and run two C++ SIMD `nb.sweep` calls across global coupling $G \in \{0.05, 0.15, 0.30\}$: homogeneous ($w_i = 0.60$) vs. myelin-graded ($w_i = 0.60 - 0.12\,z_{\mathrm{myelin}, i}$). We also pass the optimal synaptic gating trace through `fmri_balloon.apply_balloon_windkessel` (`TR = 720 ms`) to illustrate hemodynamic smoothing of lag-1 autocorrelation.
+# We keep nodes in the non-saturated regime ($w_0 = 0.60, I_o = 0.30, \langle S \rangle \approx 0.34$–$0.46$) and run two C++ SIMD `nb.sweep` calls across global coupling $G \in \{0.05, 0.25, 0.50, 0.75, 1.00\}$: homogeneous ($w_i = 0.60$) vs. myelin-graded ($w_i = 0.60 - 0.12\,z_{\mathrm{myelin}, i}$). Note that synaptic gating `S` lag-1 AC is sampled at `Δt = 0.10 s`, whereas the analytical Lyapunov baseline and `fmri_balloon.apply_balloon_windkessel` BOLD trace use `TR = 0.72 s`.
 
 # %%
-g_vals = np.array([0.05, 0.15, 0.30])
+g_vals = np.array([0.05, 0.25, 0.50, 0.75, 1.00])
 
 def _sweep_rww(beta: float, seed: int = 42):
     w_vec = np.clip(0.60 - beta * mz, 0.3, 0.9)
@@ -180,11 +180,11 @@ _, bold_grad = fmri_balloon.apply_balloon_windkessel(s_grad_best, dt_ms=100.0, t
 ac1_bold_grad = shafiei2020.compute_lag1_ac(np.asarray(bold_grad[20:], dtype=np.float64))
 
 print(
-    f"RWW Homo (G=0.30): S_mean={s_homo_best.mean():.3f} | "
+    f"RWW Homo (G={g_vals[-1]:.2f}): S_mean={s_homo_best.mean():.3f} | "
     f"r(AC1, myelin)={pearsonr(ac1_homo_list[-1], myelin).statistic:+.3f}"
 )
 print(
-    f"RWW Graded (G=0.30): S_mean={s_grad_best.mean():.3f} | "
+    f"RWW Graded (G={g_vals[-1]:.2f}): S_mean={s_grad_best.mean():.3f} | "
     f"r(AC1_S, myelin)={pearsonr(ac1_grad_list[-1], myelin).statistic:+.3f} | "
     f"r(AC1_BOLD, myelin)={pearsonr(ac1_bold_grad, myelin).statistic:+.3f} | "
     f"BOLD AC1=[{ac1_bold_grad.min():.2f}, {ac1_bold_grad.max():.2f}]"
@@ -194,6 +194,6 @@ fig_3 = shafiei2020.plot_fig3_tvb_vs_empirical(
     myelin, pca["pc1"],
     ana_homo_ac1, ana_grad_ac1,
     ac1_homo_list[-1], ac1_grad_list[-1],
-    g_vals, r_fc_grad, r_fc_ana_homo,
+    g_vals, r_fc_grad, r_fc_ana_grad,
 )
 plt.show()
