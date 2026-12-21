@@ -1,0 +1,399 @@
+# -*- coding: utf-8 -*-
+#
+# TheVirtualBrain-Scientific Package. This package holds all simulators, and
+# analysers necessary to run brain-simulations.
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+# GPL-3.0-or-later
+#
+"""Clean-room helpers for reproducing Pajevic et al. (2023), eLife 12:e81982.
+
+DOI: https://doi.org/10.7554/eLife.81982 (CC0 paper; reference repo GPL-3.0).
+This module implements the published Oligodendrocyte-Mediated Myelin Plasticity
+(OMP) equations clean-room in Python and couples them with TVB's ``Kuramoto``
+model through an epoch-based adaptive ``Connectivity.tract_lengths`` wrapper.
+"""
+
+from __future__ import annotations
+
+import io
+import warnings
+import zipfile
+from typing import Dict, List, Tuple
+
+import matplotlib.pyplot as plt
+import numpy as np
+from tvb.analyzers import metric_kuramoto_index
+from tvb.datatypes.connectivity import Connectivity
+from tvb.simulator import coupling, integrators, models, monitors, simulator
+
+from . import data_utils
+
+OMP_ZIP_URL = "https://github.com/pajevic/OMPmodel/archive/refs/heads/main.zip"
+DEFAULT_PARAMS: Dict[str, float] = {
+    "taunom": 50.0,
+    "taumin": 3.0,
+    "taumax": 100.0,
+    "taug": 30.0,
+    "taus": 200.0,
+    "lamm": 0.1,
+    "lama": 0.01,
+    "lamh": 1e-5,
+    "nax": 10,
+    "nol": 5,
+    "fixedel_std": 5.0,
+    "jitter": 1.0,
+    "qa": 1.0,
+}
+
+
+def load_omp_defaults(synthetic: bool = False) -> Dict[str, object]:
+    """Fetch ``pajevic/OMPmodel`` archive for default parameter metadata."""
+    if synthetic:
+        return {"params": dict(DEFAULT_PARAMS), "source": "synthetic"}
+    cache = data_utils.cache_dir("pajevic2023")
+    zp = cache / "ompmodel.zip"
+    try:
+        data_utils.ensure_file(OMP_ZIP_URL, zp, timeout=30)
+        with zipfile.ZipFile(zp) as zf:
+            txt = zf.read("OMPmodel-main/scripts/DefaultValues.txt").decode("utf-8", errors="replace")
+            ref_bytes = zf.read("OMPmodel-main/results/testrun1orig-results.npy")
+        parsed = dict(DEFAULT_PARAMS)
+        for line in txt.splitlines():
+            if "=" in line and not line.strip().startswith("#"):
+                k, v = line.split("=", 1)
+                k = k.strip()
+                first = v.split(",")[0].strip()
+                if k in ("taunom", "taumin", "taumax", "taug", "taus", "lamm", "lama", "lamh"):
+                    parsed[k] = float(first)
+                elif k in ("nax", "nol"):
+                    parsed[k] = int(first)
+        ref_arr = np.load(io.BytesIO(ref_bytes), allow_pickle=True)
+        return {"params": parsed, "ref_len": int(np.size(ref_arr)), "source": "github_ompmodel"}
+    except Exception as exc:  # pragma: no cover - network fallback
+        warnings.warn(f"Pajevic 2023 OMPmodel download failed ({exc}); using embedded defaults.")
+        return {"params": dict(DEFAULT_PARAMS), "source": "synthetic"}
+
+
+def omp_release_coeffs(taur: float, taud: float, qa: float = 1.0) -> Tuple[float, float, float]:
+    """Return second-order OL transient coefficients ``(aic, bic, cic)``."""
+    tausum = taud + taur
+    aic = tausum / (taud * taur)
+    bic = 1.0 / taud
+    cic = qa * tausum / (taur * taud * taud)
+    return aic, bic, cic
+
+
+def _sample_poisson_times(t_epoch_ms: float, taus_ms: float, rng: np.random.Generator) -> List[float]:
+    times: List[float] = []
+    t = float(rng.exponential(taus_ms))
+    while t < t_epoch_ms:
+        times.append(t)
+        t += float(rng.exponential(taus_ms))
+    return times
+
+
+def _generate_epoch_spikes(
+    nax: int,
+    t_epoch_ms: float,
+    taus_ms: float,
+    jitter_ms: float,
+    rng: np.random.Generator,
+    uncorrelated_mask: np.ndarray | None = None,
+) -> List[Tuple[float, int]]:
+    """Generate correlated (or mixed correlated/uncorrelated) Poisson spike events."""
+    mask = np.zeros(nax, dtype=bool) if uncorrelated_mask is None else uncorrelated_mask
+    events: List[Tuple[float, int]] = []
+    for base_t in _sample_poisson_times(t_epoch_ms, taus_ms, rng):
+        for i in np.where(~mask)[0]:
+            tsp = base_t + float(rng.normal(0.0, jitter_ms))
+            if 0.0 <= tsp < t_epoch_ms:
+                events.append((tsp, int(i)))
+    for i in np.where(mask)[0]:
+        events.extend((tu, int(i)) for tu in _sample_poisson_times(t_epoch_ms, taus_ms, rng))
+    events.sort(key=lambda pair: pair[0])
+    return events
+
+
+def _advance_omp_exact_state(
+    dt: float,
+    a1: float,
+    a2: float,
+    mprom: np.ndarray,
+    tau_ol: np.ndarray,
+    dmrate: float,
+    cfg: Dict[str, float],
+) -> Tuple[float, float, np.ndarray, np.ndarray, float]:
+    """Exact closed-form update for OL alpha transient, promoter, delay, and rate."""
+    if dt <= 0.0:
+        return a1, a2, mprom, tau_ol, dmrate
+    nol = int(cfg["nol"])
+    otmin = cfg["taumin"] / nol
+    otmax = cfg["taumax"] / nol
+    otnom = cfg["taunom"] / nol
+    span = otmax - otmin
+    taug = cfg["taug"]
+    lama = cfg["lama"]
+    e1 = float(np.exp(-dt / taug))
+    e2 = e1 * e1
+    em = float(np.exp(-lama * dt))
+    fd = np.clip((otmax - tau_ol) / span, 0.0, 1.0)
+    fm = np.clip((tau_ol - otmin) / span, 0.0, 1.0)
+    dm_new = dmrate * float(np.exp(dt * cfg["lamh"] * (otnom - float(np.mean(tau_ol)))))
+    tau_new = np.clip(tau_ol + dmrate * dt * fd - mprom * (1.0 - em) * fm, otmin, otmax)
+    return a1 * e1, a2 * e2, mprom * em, tau_new, max(1e-9, dm_new)
+
+
+def _step_ol_chain(
+    spikes: List[Tuple[float, int]],
+    mprom: np.ndarray,
+    tau_ol: np.ndarray,
+    dmrate: np.ndarray,
+    cfg: Dict[str, float],
+) -> None:
+    nol = int(cfg["nol"])
+    otnom = cfg["taunom"] / nol
+    c_jump = 2.0 * cfg["qa"] / cfg["taug"]
+    for ol in range(nol):
+        a1, a2, t_prev = 0.0, 0.0, 0.0
+        mp, to, dr = mprom[ol], tau_ol[ol], float(dmrate[ol])
+        next_spikes: List[Tuple[float, int]] = []
+        for tsp, ax in spikes:
+            a1, a2, mp, to, dr = _advance_omp_exact_state(tsp - t_prev, a1, a2, mp, to, dr, cfg)
+            t_prev = tsp
+            g_val = a1 - a2
+            a1 += c_jump
+            a2 += c_jump
+            mp[ax] += cfg["lamm"] * g_val
+            next_spikes.append((tsp + float(to[ax]) - otnom, ax))
+        mprom[ol], tau_ol[ol], dmrate[ol] = mp, to, dr
+        next_spikes.sort(key=lambda pair: pair[0])
+        spikes = next_spikes
+
+
+def run_omp_experiment(
+    *,
+    n_epochs: int = 36,
+    epoch_s: float = 10.0,
+    taug: float = 30.0,
+    jitter: float = 1.0,
+    mixed: bool = False,
+    seed: int = 42,
+    override: Dict[str, float] | None = None,
+) -> Dict[str, np.ndarray]:
+    """Run clean-room OMP myelin-plasticity simulation across chained OLs."""
+    cfg = dict(DEFAULT_PARAMS)
+    cfg.update({"taug": float(taug), "jitter": float(jitter)})
+    if override:
+        cfg.update(override)
+    rng = np.random.default_rng(seed)
+    nax, nol = int(cfg["nax"]), int(cfg["nol"])
+    otnom = cfg["taunom"] / nol
+    fixedel = rng.normal(0.0, cfg["fixedel_std"], size=nax)
+    fixedel -= fixedel.mean()
+    tau_ol = np.full((nol, nax), otnom, dtype=np.float64) + rng.normal(0.0, 0.05 * otnom, size=(nol, nax))
+    dmrate = np.full(nol, cfg["lamm"] * nax / (cfg["taus"] ** 2), dtype=np.float64)
+    mprom = np.zeros((nol, nax), dtype=np.float64)
+    uncorr = np.zeros(nax, dtype=bool)
+    if mixed:
+        uncorr[nax // 2 :] = True
+
+    delay_hist = np.zeros((n_epochs + 1, nax), dtype=np.float64)
+    spread_all = np.zeros(n_epochs + 1, dtype=np.float64)
+    spread_corr = np.zeros(n_epochs + 1, dtype=np.float64)
+    spread_uncorr = np.zeros(n_epochs + 1, dtype=np.float64)
+
+    def _record(ep: int) -> None:
+        tot = fixedel + tau_ol.sum(axis=0)
+        delay_hist[ep] = tot
+        spread_all[ep] = float(np.std(tot))
+        spread_corr[ep] = float(np.std(tot[~uncorr])) if mixed else spread_all[ep]
+        spread_uncorr[ep] = float(np.std(tot[uncorr])) if mixed else 0.0
+
+    _record(0)
+    t_ep_ms = epoch_s * 1000.0
+    for ep in range(1, n_epochs + 1):
+        raw_spikes = _generate_epoch_spikes(nax, t_ep_ms, cfg["taus"], cfg["jitter"], rng, uncorr if mixed else None)
+        # Apply fixed axonal delay offsets at entry to the first oligodendrocyte.
+        spikes = sorted(((tsp + float(fixedel[ax]), ax) for tsp, ax in raw_spikes), key=lambda p: p[0])
+        _step_ol_chain(spikes, mprom, tau_ol, dmrate, cfg)
+        _record(ep)
+
+    return {
+        "epochs": np.arange(n_epochs + 1, dtype=np.float64),
+        "delays_ms": delay_hist,
+        "spread_all": spread_all,
+        "spread_corr": spread_corr,
+        "spread_uncorr": spread_uncorr,
+        "fixedel_ms": fixedel,
+        "uncorr_mask": uncorr,
+    }
+
+
+def sweep_omp_robustness(
+    taug_vals: np.ndarray, jitter_vals: np.ndarray, seed: int = 42
+) -> Dict[str, np.ndarray]:
+    """Compact Fig. 4 robustness sweep over OL time constant ``taug`` and spike ``jitter``."""
+    ratio = np.zeros((len(taug_vals), len(jitter_vals)), dtype=np.float64)
+    for i, tg in enumerate(taug_vals):
+        for j, jit in enumerate(jitter_vals):
+            res = run_omp_experiment(n_epochs=24, epoch_s=10.0, taug=float(tg), jitter=float(jit), seed=seed)
+            ratio[i, j] = res["spread_all"][-1] / (res["spread_all"][0] + 1e-12)
+    return {"taug_vals": taug_vals, "jitter_vals": jitter_vals, "spread_ratio": ratio}
+
+
+def _make_bundle_connectivity(delays_ms: np.ndarray, speed_mm_ms: float = 1.0) -> Connectivity:
+    """Build a 10-node TVB ``Connectivity`` encoding axonal conduction delays."""
+    n = delays_ms.size
+    weights = (np.ones((n, n), dtype=np.float64) - np.eye(n)) / max(1, n - 1)
+    # Symmetrized pairwise arrival-delay matrix so TVB's ring buffer matches OMP delays.
+    d_mat = 0.5 * (delays_ms[:, None] + delays_ms[None, :])
+    np.fill_diagonal(d_mat, 0.0)
+    lengths = np.maximum(0.5, d_mat * speed_mm_ms)
+    conn = Connectivity(
+        weights=weights,
+        tract_lengths=lengths,
+        region_labels=np.array([f"Ax{i}" for i in range(n)]),
+        centres=np.column_stack([np.arange(n, dtype=np.float64) * 10.0, np.zeros(n), np.zeros(n)]),
+        speed=np.array([speed_mm_ms]),
+    )
+    conn.configure()
+    return conn
+
+
+def run_tvb_kuramoto_omp_epochs(
+    omp_delays_ms: np.ndarray,
+    *,
+    epoch_indices: np.ndarray | None = None,
+    sim_len_ms: float = 1500.0,
+    dt_ms: float = 0.5,
+    seed: int = 42,
+) -> Dict[str, np.ndarray]:
+    """Evaluate TVB ``Kuramoto`` synchronization as OMP updates ``Connectivity.tract_lengths``.
+
+    Stock TVB ``Simulator`` fixes axonal conduction delays inside a static integer-step
+    history ring buffer at ``configure()`` time. This wrapper steps across plasticity
+    epochs, re-configuring ``Connectivity.tract_lengths = delays_ms * speed`` at each
+    epoch boundary and quantifying synchrony with ``analyzers.metric_kuramoto_index``.
+    """
+    if epoch_indices is None:
+        epoch_indices = np.linspace(0, omp_delays_ms.shape[0] - 1, 7, dtype=int)
+    n_ax = omp_delays_ms.shape[1]
+    # 20 Hz full-cycle resonance (20 Hz * 50 ms = 1 cycle = 2*pi rad) keeps delayed coupling attractive.
+    omega_hz = 20.0
+    omega_rad_ms = 2.0 * np.pi * omega_hz * 1e-3
+    kur_mean = np.zeros(len(epoch_indices), dtype=np.float64)
+    kur_meta = np.zeros(len(epoch_indices), dtype=np.float64)
+    spread = np.zeros(len(epoch_indices), dtype=np.float64)
+    r_traces = []
+    t_out = None
+    for idx, ep in enumerate(epoch_indices):
+        delays = omp_delays_ms[ep]
+        spread[idx] = float(np.std(delays))
+        conn = _make_bundle_connectivity(delays, speed_mm_ms=1.0)
+        mdl = models.Kuramoto(omega=np.full(n_ax, omega_rad_ms, dtype=np.float64))
+        sim = simulator.Simulator(
+            model=mdl,
+            connectivity=conn,
+            coupling=coupling.Kuramoto(a=np.array([0.04], dtype=np.float64)),
+            integrator=integrators.HeunDeterministic(dt=dt_ms),
+            monitors=(monitors.TemporalAverage(period=1.0),),
+            simulation_length=sim_len_ms,
+        ).configure()
+        # Arrival-phase offsets directly reflect each axon's residual latency relative to mean.
+        lag_phi = omega_rad_ms * (delays - np.mean(delays))
+        sim.history.buffer[:] = lag_phi[None, None, :, None]
+        ((t_ms, y),) = sim.run()
+        phases = np.asarray(y[200:, 0, :, 0], dtype=np.float64)
+        r_t, r_mean, r_std = metric_kuramoto_index.compute_kuramoto_order(
+            phases, is_phase=True, axis=0
+        )
+        kur_mean[idx] = float(r_mean)
+        kur_meta[idx] = float(r_std)
+        r_traces.append(r_t)
+        t_out = np.asarray(t_ms[200:], dtype=np.float64)
+    return {
+        "epoch_indices": epoch_indices,
+        "spread_ms": spread,
+        "kuramoto_r": kur_mean,
+        "metastability": kur_meta,
+        "r_traces": np.asarray(r_traces, dtype=np.float64),
+        "t_ms": t_out,
+    }
+
+
+def plot_omp_sync_and_selective(
+    corr_res: Dict[str, np.ndarray], mixed_res: Dict[str, np.ndarray]
+) -> plt.Figure:
+    """Plot OMP delay convergence (Fig. 2) and selective correlated-bundle sync (Fig. 3)."""
+    fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0), constrained_layout=True)
+    ep = corr_res["epochs"]
+    for ax_i in range(corr_res["delays_ms"].shape[1]):
+        axes[0].plot(ep, corr_res["delays_ms"][:, ax_i], lw=1.0, alpha=0.85)
+    axes[0].set_title("Fig. 2: Axonal Delays Converge (10 Correlated)")
+    axes[0].set_xlabel("Plasticity Epoch")
+    axes[0].set_ylabel("Total Delay τ_i (ms)")
+    axes[0].grid(alpha=0.25)
+
+    axes[1].plot(ep, corr_res["spread_all"], "o-", color="#2563eb", lw=1.5, label="All correlated")
+    axes[1].set_title("Latency Spread σ_τ Collapse")
+    axes[1].set_xlabel("Plasticity Epoch")
+    axes[1].set_ylabel("σ_τ (ms)")
+    axes[1].legend(fontsize=8)
+    axes[1].grid(alpha=0.25)
+
+    em = mixed_res["epochs"]
+    axes[2].plot(em, mixed_res["spread_corr"], "o-", color="#16a34a", lw=1.5, label="Correlated (n=5)")
+    axes[2].plot(em, mixed_res["spread_uncorr"], "s--", color="#dc2626", lw=1.4, label="Uncorrelated (n=5)")
+    axes[2].set_title("Fig. 3: Selective Synchronization (Mixed)")
+    axes[2].set_xlabel("Plasticity Epoch")
+    axes[2].set_ylabel("σ_τ (ms)")
+    axes[2].legend(fontsize=8)
+    axes[2].grid(alpha=0.25)
+    fig.suptitle("Pajevic et al. (2023) — Oligodendrocyte-Mediated Myelin Plasticity (OMP)", fontsize=12)
+    return fig
+
+
+def plot_omp_sweep_and_tvb(
+    sw: Dict[str, np.ndarray], tvb_res: Dict[str, np.ndarray]
+) -> plt.Figure:
+    """Plot OMP robustness sweep (Fig. 4) and coupled TVB ``Kuramoto`` synchronization."""
+    fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0), constrained_layout=True)
+    im = axes[0].imshow(
+        sw["spread_ratio"],
+        origin="lower",
+        aspect="auto",
+        cmap="viridis_r",
+        vmin=0.0,
+        vmax=1.2,
+    )
+    axes[0].set_xticks(range(len(sw["jitter_vals"])))
+    axes[0].set_xticklabels([f"{v:.0f}" for v in sw["jitter_vals"]])
+    axes[0].set_yticks(range(len(sw["taug_vals"])))
+    axes[0].set_yticklabels([f"{v:.0f}" for v in sw["taug_vals"]])
+    axes[0].set_xlabel("Spike Jitter (ms)")
+    axes[0].set_ylabel("OL Transient τ_g (ms)")
+    axes[0].set_title("Fig. 4: Final / Initial σ_τ Ratio")
+    fig.colorbar(im, ax=axes[0], shrink=0.85)
+
+    ep = tvb_res["epoch_indices"]
+    axes[1].plot(ep, tvb_res["kuramoto_r"], "o-", color="#7c3aed", lw=1.6, label="Mean Kuramoto R")
+    ax2 = axes[1].twinx()
+    ax2.plot(ep, tvb_res["spread_ms"], "s--", color="#ea580c", lw=1.4, label="Delay spread σ_τ")
+    axes[1].set_xlabel("Plasticity Epoch")
+    axes[1].set_ylabel("Kuramoto Order R", color="#7c3aed")
+    ax2.set_ylabel("σ_τ (ms)", color="#ea580c")
+    axes[1].set_title("TVB Kuramoto + Adaptive Delays")
+    axes[1].grid(alpha=0.25)
+
+    t = tvb_res["t_ms"]
+    axes[2].plot(t, tvb_res["r_traces"][0], color="#94a3b8", lw=1.1, label=f"Epoch {ep[0]} (initial)")
+    axes[2].plot(t, tvb_res["r_traces"][-1], color="#7c3aed", lw=1.4, label=f"Epoch {ep[-1]} (myelinated)")
+    axes[2].set_xlabel("Time (ms)")
+    axes[2].set_ylabel("Instantaneous R(t)")
+    axes[2].set_ylim(0.0, 1.05)
+    axes[2].set_title("Kuramoto R(t): Pre vs. Post Plasticity")
+    axes[2].legend(fontsize=8)
+    axes[2].grid(alpha=0.25)
+    fig.suptitle("Pajevic et al. (2023) — Robustness & TVB Epoch-Based Adaptive Delays", fontsize=12)
+    return fig

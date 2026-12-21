@@ -1,0 +1,192 @@
+# ---
+# jupyter:
+#   jupytext:
+#     formats: ipynb,py:percent
+#     text_representation:
+#       extension: .py
+#       format_name: percent
+#       format_version: '1.3'
+#       jupytext_version: 1.19.5
+#   kernelspec:
+#     display_name: Python 3
+#     language: python
+#     name: python3
+# ---
+
+# %% [markdown]
+# # Reproducing Bolt et al. (2022): Global Infra-Slow fMRI Standing & Traveling Waves (CPCA)
+#
+# **Citation**: Bolt, T., Nomi, J. S., Bzdok, D., Salas, J. A., Chang, C., Yeo, B. T. T., Uddin, L. Q., & Keilholz, S. D. (2022).
+# *A parsimonious description of global functional brain organization in three spatiotemporal patterns.*
+# **Nature Neuroscience**, 25(8), 1093–1103.
+# DOI: [10.1038/s41593-022-01118-1](https://doi.org/10.1038/s41593-022-01118-1)
+# (Springer green OA; companion bioRxiv preprint CC-BY 4.0 — **no manuscript figures are copied, embedded, or composed**).
+#
+# ## Mathematical Formulation (Complex PCA & Delayed Infra-Slow `SupHopf`)
+# Given z-scored, bandpass-filtered (`0.01–0.10 Hz`) BOLD signals $X \in \mathbb{R}^{T \times N}$, the analytic signal
+#
+# $$Z(t) = X(t) + i\,\mathcal{H}[X(t)] \in \mathbb{C}^{T \times N}$$
+#
+# admits a complex SVD $Z = U \Sigma V^H$, whose eigenvalues $\lambda_k = \sigma_k^2 / (T - 1)$ separate dominant spatiotemporal standing + traveling waves (`cPC1–cPC3`) from residual noise. The relative phase angle $\Delta \phi_{j,1} = \arg(v_{j,1}) - \bar{\phi}_1$ captures the propagation delay of Pattern 1 across cortex.
+#
+# We reproduce the sharp top-3 CPCA scree elbow and complex wave delays with TVB's `models.SupHopf` ($\dot{z}_j = (a + i\omega)z_j - |z_j|^2 z_j + G\sum_k W_{jk}[z_k(t-\tau_{jk}) - z_j] + \eta_j$) passed through TVB's Balloon-Windkessel hemodynamic readout (`apply_balloon_windkessel`), swept across global coupling $G$ and effective conduction speed $c_v$ via `nb.sweep`.
+#
+# ## Paper vs. Demo Scope
+# | Aspect | Bolt et al. (2022) | This Demo |
+# |---|---|---|
+# | Empirical data | HCP vertex-level CIFTI rs-fMRI (`59,412` grayordinates) | Compact open pickles from `tsb46/BOLD_WAVES/demo_files/` (`pca_complex_eigenvalues.pkl`, `pca_complex_ts.pkl`, `global_synch_results_w50.pkl`) |
+# | Manuscript figures | Published Nature Neuroscience figs | **Not copied** — empirical data plotted directly from open pickles alongside TVB outputs |
+# | Generative TVB model | Empirical spatiotemporal decomposition | Explicit 76-region `models.SupHopf` + `Difference` delayed coupling (`nb.sweep` over `(G, cv)`) + `apply_balloon_windkessel` (`TR = 0.72 s`) |
+# | Wave analyzers | CPCA, lag projections, QPPs, global synchrony | Hilbert CPCA scree, phase-delay vs. lag projection, plus `tvb.analyzers.waves.{local_kuramoto_order, amplitude_turbulence, information_cascade}` |
+
+# %% [markdown]
+# ## 1. Empirical Open CPCA Dataset (`tsb46/BOLD_WAVES/demo_files/`)
+#
+# We load the compact empirical eigenvalue spectrum (`(10,)`), complex PC time courses (`(60000, 10)`), and windowed global synchrony trace (`59,950` windows) directly from GitHub without downloading large `.dtseries.nii` CIFTI files.
+
+# %%
+import os
+os.environ["TVB_SILENCE_GPU_WARNING"] = "1"
+
+import matplotlib.pyplot as plt
+import numpy as np
+from tvb.analyzers.fmri_balloon import apply_balloon_windkessel
+from tvb.datatypes.connectivity import Connectivity
+from tvb.simulator import integrators, models
+from tvb.simulator.backend.cpp import notebook as nb
+from tvb.simulator.mosaic import NetworkSet, Subnetwork, intra
+from tvb.simulator.mosaic.coupling import Difference
+from paper_reproductions import bolt2022 as bt
+
+emp = bt.load_bolt2022_dataset(seed=42)
+emp_eigs = np.asarray(emp["eigenvalues"], dtype=np.float64)
+emp_top3_pct = 100.0 * float(emp_eigs[:3].sum() / emp_eigs.sum())
+print(
+    f"Synthetic fallback: {emp['is_synthetic']} | "
+    f"eigs: {emp_eigs.shape} | complex_ts: {emp['complex_ts'].shape} | "
+    f"global_synch: {emp['global_synch'].shape}"
+)
+print(
+    f"Empirical CPCA eigenvalues (top 5): {np.round(emp_eigs[:5], 1)} | "
+    f"top-3 share of top-10 = {emp_top3_pct:.1f}%"
+)
+
+fig_emp = bt.plot_empirical_cpca(emp, is_synthetic=bool(emp["is_synthetic"]))
+plt.show()
+
+# %% [markdown]
+# ## 2. Whole-Brain Delayed Infra-Slow `SupHopf` + Balloon BOLD `(G, cv)` Sweep
+#
+# We build a 76-region TVB `SupHopf` network directly in the infra-slow band ($f_0 = 0.045\text{ Hz}$, $a = -0.02\text{ s}^{-1}$) with diffusive `Difference` coupling on the empirical structural connectome and finite axonal conduction delays `lengths / cv`. Using `nb.sweep(..., grid=True)`, we sweep coupling `G` and effective propagation speed `cv` (spanning slow delayed wave propagation to near-instantaneous coupling), pass each run through `apply_balloon_windkessel` (`TR = 0.72 s`), and evaluate CPCA + TVB wave analyzers.
+
+# %%
+conn = Connectivity.from_file()
+conn.configure()
+n_reg = conn.number_of_regions
+weights = conn.weights / max(float(np.linalg.norm(conn.weights, 2)), 1e-12)
+lengths = np.asarray(conn.tract_lengths, dtype=np.float64)
+
+f0_hz = 0.045
+# TVB SupHopf evolves in seconds-scale intrinsic units (a, omega in s^-1)
+model = models.SupHopf(
+    a=np.full(n_reg, -0.02, dtype=np.float64),
+    omega=np.full(n_reg, 2.0 * np.pi * f0_hz, dtype=np.float64),
+    variables_of_interest=("x", "y"),
+)
+sn = Subnetwork(
+    name="ctx",
+    model=model,
+    scheme=integrators.EulerStochastic(
+        dt=0.05,
+        noise=integrators.noise.Additive(nsig=np.array([[0.03], [0.03]]), noise_seed=42),
+    ),
+    nnodes=n_reg,
+)
+sn.projections = [
+    intra(sn, "x", "x", weights=weights, lengths=lengths, cv=50.0, coupling=Difference(a=0.35))
+]
+ns = NetworkSet(subnets=[sn]).configure()
+
+g_grid = np.array([0.08, 0.25, 0.60, 1.40], dtype=np.float64)
+cv_grid = np.array([20.0, 50.0, 150.0, 2000.0], dtype=np.float64)
+
+sweep_res = nb.sweep(
+    ns,
+    simulation_length=320.0,
+    burn_in_ms=40.0,
+    monitor_period_ms=0.18,
+    grid=True,
+    device="cpu",
+    **{"ctx.intra.a": g_grid, "ctx.intra.cv": cv_grid},
+)
+tavg = np.asarray(sweep_res.tavg["ctx"], dtype=np.float64)
+print(
+    f"Sweep completed in {sweep_res.elapsed_seconds:.2f} s | "
+    f"tavg['ctx'] shape={tavg.shape} | grid={sweep_res.grid_shape}"
+)
+
+# %% [markdown]
+# ## 3. Complex PCA Scree, Lag Projection & `tvb.analyzers.waves` Metrics
+#
+# For every `(G, cv)` cell, we compute Balloon-Windkessel BOLD at `TR = 0.72 s` (`dt = 180 ms`), apply analytic Hilbert CPCA, and evaluate `local_kuramoto_order`, `amplitude_turbulence`, and `information_cascade`. We select the working point minimizing the normalized top-10 scree mismatch against empirical `pca_complex_eigenvalues.pkl` while maintaining non-trivial phase-delay spread.
+
+# %%
+emp_norm = emp_eigs / emp_eigs.sum()
+n_g, n_cv = len(g_grid), len(cv_grid)
+top3_grid = np.zeros((n_g, n_cv), dtype=np.float64)
+turb_grid = np.zeros((n_g, n_cv), dtype=np.float64)
+spread_grid = np.zeros((n_g, n_cv), dtype=np.float64)
+best_score = np.inf
+best_idx = (0, 0)
+best_metrics = None
+best_bold = None
+fs_bold = 1.0 / 0.72
+
+tavg_grid = tavg.reshape((n_g, n_cv) + tavg.shape[1:])
+for gi in range(n_g):
+    for ci in range(n_cv):
+        neural_x = tavg_grid[gi, ci, :, 0, :, 0]
+        _, bold_ts = apply_balloon_windkessel(neural_x, dt_ms=180.0, tr_ms=720.0, drive_scale=0.5, substeps=4)
+        met = bt.evaluate_wave_metrics(bold_ts, fs_hz=fs_bold, tract_lengths=lengths, lam=0.03)
+        top3_grid[gi, ci] = float(met["top3_of_10"])
+        turb_grid[gi, ci] = float(met["turbulence"])
+        spread_grid[gi, ci] = float(met["phase_spread_rad"])
+        sim_norm = np.asarray(met["cpca"]["var_ratio_top10"], dtype=np.float64)
+        scree_err = float(np.linalg.norm(sim_norm - emp_norm))
+        # Reward non-degenerate traveling-wave phase spread alongside scree fit
+        score = scree_err - 0.05 * min(float(met["phase_spread_rad"]), 1.0)
+        if score < best_score:
+            best_score = score
+            best_idx = (gi, ci)
+            best_metrics = met
+            best_bold = bold_ts
+
+lag_proj = bt.extract_lag_projection(best_bold, max_lag=4)
+p1_delay = best_metrics["cpca"]["p1_phase_delay_rad"]
+r_scree = float(np.corrcoef(emp_norm, best_metrics["cpca"]["var_ratio_top10"])[0, 1])
+r_lag = float(np.corrcoef(lag_proj, p1_delay)[0, 1])
+
+print(
+    f"Best working point: G={g_grid[best_idx[0]]:.2f}, cv={cv_grid[best_idx[1]]:.0f} mm/s | "
+    f"scree r={r_scree:.3f} | top-3 of top-10={100.0 * best_metrics['top3_of_10']:.1f}% "
+    f"(emp={emp_top3_pct:.1f}%)"
+)
+print(
+    f"Wave analyzers: LKO mean={best_metrics['lko_mean']:.3f} | "
+    f"turbulence={best_metrics['turbulence']:.3f} | "
+    f"cascade={np.round(best_metrics['cascade'], 3)} | "
+    f"r(lag_proj, cPC1_phase)={r_lag:+.3f}"
+)
+
+fig_tvb = bt.plot_tvb_cpca_and_waves(
+    emp_eigs,
+    best_metrics,
+    lag_proj,
+    g_grid,
+    cv_grid,
+    turb_grid,
+    top3_grid,
+    spread_grid,
+    best_idx,
+)
+plt.show()
