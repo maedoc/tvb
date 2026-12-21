@@ -20,7 +20,7 @@
 #include <TargetConditionals.h>
 #endif
 
-#if (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(__ANDROID__)
+#if (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(__ANDROID__) || defined(__EMSCRIPTEN__)
 #define TVB_MOBILE_SANDBOX 1
 #else
 #define TVB_MOBILE_SANDBOX 0
@@ -578,6 +578,8 @@ DownloadResult download_url_to_file(const std::string& url,
   fs::remove(part_path, ec);
 #if defined(__ANDROID__)
   res.error = "No native Android HTTP downloader registered.";
+#elif defined(__EMSCRIPTEN__)
+  res.error = "No Emscripten fetch downloader registered.";
 #else
   res.error = "No native iOS URLSession downloader registered.";
 #endif

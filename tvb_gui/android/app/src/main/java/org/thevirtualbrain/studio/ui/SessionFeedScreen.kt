@@ -1584,6 +1584,31 @@ private fun ParamEditorControl(
                     )
                 }
             }
+            param.kind == "model_param" -> {
+                val activeModel = activeModelName(cell)
+                var modelParams by remember(activeModel) { mutableStateOf<List<String>>(emptyList()) }
+                LaunchedEffect(activeModel) {
+                    modelParams = viewModel.modelCatalogParams(activeModel).map { it.name }
+                }
+                val cur = rawVal.stringVal() ?: modelParams.firstOrNull().orEmpty()
+                Text(param.label.ifBlank { param.name }, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    for (ch in modelParams) {
+                        FilterChip(
+                            selected = ch == cur,
+                            onClick = {
+                                viewModel.setCellParam(cell.id, param.name, Json.encodeToString(ch))
+                            },
+                            label = { Text(ch) }
+                        )
+                    }
+                }
+            }
             !param.choices.isNullOrEmpty() -> {
                 val cur = if (isModel) {
                     activeModelName(cell)

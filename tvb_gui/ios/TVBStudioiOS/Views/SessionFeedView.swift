@@ -2190,6 +2190,33 @@ private struct CellInspectorSheet: View {
                     Text(param.description).font(.caption2).foregroundStyle(.secondary)
                 }
             }
+        } else if param.kind == "model_param" {
+            let modelName = store.activeModelName(for: cell)
+            let choices = store.modelCatalogParams(forModel: modelName).map { $0.name }
+            let selectedChoice = current.stringValue ?? choices.first ?? ""
+            VStack(alignment: .leading, spacing: 4) {
+                if !choices.isEmpty {
+                    Picker(param.label, selection: Binding(
+                        get: { selectedChoice },
+                        set: { newChoice in
+                            store.setCellParam(cellId: cell.id, paramName: param.name, value: .string(newChoice))
+                        }
+                    )) {
+                        ForEach(choices, id: \.self) { ch in
+                            Text(ch).tag(ch)
+                        }
+                        if !selectedChoice.isEmpty && !choices.contains(selectedChoice) {
+                            Text(selectedChoice).tag(selectedChoice)
+                        }
+                    }
+                } else {
+                    Text(param.label).font(.subheadline.weight(.medium))
+                    Text(selectedChoice).font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+                if !param.description.isEmpty {
+                    Text(param.description).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
         } else if param.kind == "float" {
             let storedVal = current.doubleValue ?? param.defaultValue?.doubleValue ?? 0.0
             let cur = floatSliderDrafts[param.name] ?? storedVal

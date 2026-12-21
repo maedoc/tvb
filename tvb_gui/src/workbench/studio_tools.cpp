@@ -60,6 +60,14 @@ std::string resolve_gid_or_latest(tvb_gui::dao::ProjectDao& dao, int64_t project
 // Run a local JobManager job synchronously while honoring an external cancel flag
 tvb_gui::app::JobCompletionEvent wait_local_job(tvb_gui::app::JobManager& local_jm,
                                                 const std::atomic<bool>* cancel_flag) {
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+  while (local_jm.pump_one_sync()) {
+    if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+      local_jm.cancel_all();
+      break;
+    }
+  }
+#else
   if (cancel_flag) {
     while (local_jm.is_busy()) {
       if (cancel_flag->load(std::memory_order_relaxed)) {
@@ -70,6 +78,7 @@ tvb_gui::app::JobCompletionEvent wait_local_job(tvb_gui::app::JobManager& local_
     }
   }
   local_jm.wait();
+#endif
   auto evs = local_jm.poll_completed();
   if (evs.empty()) {
     tvb_gui::app::JobCompletionEvent ev;

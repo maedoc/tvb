@@ -669,7 +669,7 @@ fun ProjectLibrarySheet(
     var renameText by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<ProjectLibraryItem?>(null) }
 
-    val categories = listOf("All", "Regimes", "Connectomes", "Mosaics", "TimeSeries", "Analyses", "Sweeps")
+    val categories = listOf("All", "Regimes", "Connectomes", "Mosaics", "TimeSeries", "Analyses", "Sweeps", "Posteriors")
 
     val filtered = remember(items, query, category) {
         val catFiltered = when (category) {
@@ -682,7 +682,10 @@ fun ProjectLibrarySheet(
                     it.type.contains("Coherence") || it.type.contains("Wavelet") || it.type.contains("Principal") ||
                     it.type.contains("Graph") || it.type.contains("Fcd")
             }
-            "Sweeps" -> items.filter { it.type.contains("Sweep") || it.type.contains("Bank") || it.type.contains("Posterior") }
+            "Sweeps" -> items.filter { it.type.contains("Sweep") || it.type.contains("Pse") }
+            "Posteriors" -> items.filter {
+                it.type.contains("Posterior") || it.type.contains("Calibration") || it.type.contains("Bank")
+            }
             else -> items
         }
         val q = query.trim().lowercase(Locale.US)

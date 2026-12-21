@@ -29,6 +29,8 @@
 #elif defined(__linux__)
 #include <sys/resource.h>
 #include <unistd.h>
+#elif defined(__EMSCRIPTEN__)
+#include <emscripten/heap.h>
 #elif defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -100,6 +102,8 @@ double read_process_cpu_seconds() {
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
   };
   return static_cast<double>(to_u64(kernel_ft) + to_u64(user_ft)) * 1e-7;
+#elif defined(__EMSCRIPTEN__)
+  return 0.0;
 #else
   struct rusage ru{};
   if (getrusage(RUSAGE_SELF, &ru) != 0) return 0.0;
@@ -202,6 +206,11 @@ void read_ram_usage(uint64_t& out_proc_rss, uint64_t& out_sys_used, uint64_t& ou
       out_sys_used = (total_kb - avail_kb) * 1024ULL;
     }
   }
+#elif defined(__EMSCRIPTEN__)
+  const size_t heap_sz = emscripten_get_heap_size();
+  out_proc_rss = static_cast<uint64_t>(heap_sz);
+  out_sys_used = static_cast<uint64_t>(heap_sz);
+  out_sys_total = 2ULL * 1024ULL * 1024ULL * 1024ULL;
 #elif defined(_WIN32)
   PROCESS_MEMORY_COUNTERS pmc{};
   if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {

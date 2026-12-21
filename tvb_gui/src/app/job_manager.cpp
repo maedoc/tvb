@@ -339,8 +339,17 @@ JobManager::~JobManager() {
 }
 
 void JobManager::wait() {
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+  while (pump_one_sync()) {}
+#else
   std::unique_lock<std::mutex> lk(state_mutex_);
   idle_cv_.wait(lk, [this]() { return !active_running_ && queue_.empty(); });
+#endif
+}
+
+void JobManager::set_progress_hook(ProgressHook hook) {
+  std::lock_guard<std::mutex> lk(state_mutex_);
+  progress_hook_ = std::move(hook);
 }
 
 void JobManager::request_cancel() {
@@ -642,13 +651,20 @@ QueueSnapshot JobManager::queue_snapshot() const {
 void JobManager::set_status(const std::string& s, double prog) {
   const double clamped = std::clamp(prog, 0.0, 1.0);
   progress_01_.store(clamped);
-  std::lock_guard<std::mutex> lk(state_mutex_);
-  status_text_ = s;
-  if (active_running_) {
-    if (active_progress_updates_ == 0) {
-      active_initial_progress_ = clamped;
+  ProgressHook hook_copy;
+  {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    status_text_ = s;
+    if (active_running_) {
+      if (active_progress_updates_ == 0) {
+        active_initial_progress_ = clamped;
+      }
+      ++active_progress_updates_;
     }
-    ++active_progress_updates_;
+    hook_copy = progress_hook_;
+  }
+  if (hook_copy) {
+    hook_copy(s, clamped);
   }
 }
 
@@ -687,16 +703,188 @@ std::vector<QueueNotice> JobManager::poll_notices() {
 }
 
 void JobManager::ensure_dispatcher_locked() {
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+  // Single-threaded WASM builds pump queued tasks synchronously via pump_one_sync().
+  dispatcher_started_ = true;
+#else
   if (!dispatcher_started_) {
     dispatcher_started_ = true;
     dispatcher_ = std::thread([this]() { dispatcher_loop(); });
   }
+#endif
+}
+
+void JobManager::begin_active_task_locked(const QueuedTask& cur, size_t remaining_after_pop) {
+  active_running_ = true;
+  active_id_ = cur.id;
+  active_project_id_ = cur.project_id;
+  active_kind_val_ = cur.kind;
+  active_eta_bucket_ = cur.eta_bucket;
+  active_title_ = cur.title;
+  active_work_units_ = std::max(1.0, cur.work_units);
+  active_progress_updates_ = 0;
+  active_initial_progress_ = 0.0;
+  started_at_ = std::chrono::steady_clock::now();
+  status_text_ = cur.initial_status;
+  snapshot_ = LivePreviewSnapshot{};
+
+  cancel_requested_.store(false);
+  progress_01_.store(0.0);
+  active_kind_.store(cur.kind);
+  // Set running_ BEFORE decrementing queued_count_ so is_busy() never flickers false.
+  running_.store(true);
+  queued_count_.store(remaining_after_pop);
+
+  if (cur.was_queued) {
+    std::string body = "Starting #" + std::to_string(cur.id) + ": " + cur.title;
+    if (remaining_after_pop > 0) {
+      body += " (" + std::to_string(remaining_after_pop) + " left in queue)";
+    }
+    push_notice_locked(NoticeSeverity::Info, "Next queued job started", body, false);
+  }
+}
+
+void JobManager::execute_task(QueuedTask cur) {
+  ProgressHook hook_copy;
+  std::string init_status;
+  {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    hook_copy = progress_hook_;
+    init_status = status_text_;
+  }
+  if (hook_copy) {
+    hook_copy(init_status, 0.0);
+  }
+
+  JobCompletionEvent ev;
+  ev.kind = cur.kind;
+  ev.title = cur.title;
+  try {
+    ev = cur.task(cancel_requested_);
+    if (ev.title.empty()) ev.title = cur.title;
+  } catch (const JobCancelled&) {
+    ev.success = false;
+    ev.cancelled = true;
+    ev.title = cur.title;
+    ev.message = "Job cancelled by user.";
+  } catch (const std::exception& e) {
+    ev.success = false;
+    ev.title = cur.title;
+    ev.message = e.what();
+  } catch (...) {
+    ev.success = false;
+    ev.title = cur.title;
+    ev.message = "Unknown internal error during job execution.";
+  }
+
+  const double elapsed_s = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() - started_at_)
+                               .count();
+
+  {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    ev.job_id = cur.id;
+    ev.project_id = cur.project_id;
+    ev.duration_seconds = elapsed_s;
+    ev.remaining_in_queue = queue_.size();
+
+    if (ev.success && elapsed_s >= 0.02 && cur.work_units > 0.0) {
+      const double rate = elapsed_s / cur.work_units;
+      auto it = ema_sec_per_unit_.find(cur.eta_bucket);
+      if (it == ema_sec_per_unit_.end()) {
+        ema_sec_per_unit_[cur.eta_bucket] = rate;
+      } else {
+        it->second = 0.45 * rate + 0.55 * it->second;
+      }
+    }
+
+    if (ev.success) ++session_completed_count_;
+    else if (!ev.cancelled) ++session_failed_count_;
+
+    CompletedJobRecord rec;
+    rec.id = cur.id;
+    rec.kind = cur.kind;
+    rec.title = cur.title;
+    rec.message = ev.message;
+    rec.success = ev.success;
+    rec.cancelled = ev.cancelled;
+    rec.duration_seconds = elapsed_s;
+    history_.push_back(std::move(rec));
+    if (history_.size() > 32) history_.erase(history_.begin());
+
+    active_running_ = false;
+    active_id_ = 0;
+    active_project_id_ = 0;
+    active_kind_val_ = JobKind::Idle;
+    active_eta_bucket_ = 0;
+    active_progress_updates_ = 0;
+    active_initial_progress_ = 0.0;
+    active_title_.clear();
+    running_.store(false);
+    active_kind_.store(JobKind::Idle);
+    progress_01_.store(ev.success ? 1.0 : 0.0);
+    status_text_ = queue_.empty()
+        ? (ev.success ? "READY" : (ev.cancelled ? "CANCELLED" : "ERROR"))
+        : "STARTING NEXT JOB...";
+
+    double rem_eta = 0.0;
+    bool has_rem_eta = false;
+    for (const auto& q : queue_) {
+      const double est = estimate_job_duration_locked(q.eta_bucket, q.work_units, 0.0);
+      if (est >= 0.0) {
+        rem_eta += est;
+        has_rem_eta = true;
+      }
+    }
+
+    if (ev.success) {
+      if (queue_.empty()) {
+        const std::string body =
+            cur.title + " finished in " + format_duration_short(elapsed_s) +
+            (cur.was_queued ? " — all queued work complete!" : ".");
+        push_notice_locked(NoticeSeverity::Success,
+                           cur.was_queued ? "Work Queue Complete" : "Job Complete",
+                           body, true);
+      } else {
+        std::string body = cur.title + " done (" + format_duration_short(elapsed_s) + ") — " +
+                           std::to_string(queue_.size()) + " remaining";
+        if (has_rem_eta) body += ", ETA ~" + format_duration_short(rem_eta);
+        push_notice_locked(NoticeSeverity::Success, "Queue Progress", body, true);
+      }
+    } else if (ev.cancelled) {
+      push_notice_locked(NoticeSeverity::Warning, "Job Cancelled",
+                         cur.title + " stopped (" + std::to_string(queue_.size()) + " queued).",
+                         false);
+    } else {
+      push_notice_locked(NoticeSeverity::Error, "Job Failed",
+                         cur.title + ": " + ev.message, true);
+    }
+
+    push_completed_locked(std::move(ev));
+    if (queue_.empty()) {
+      idle_cv_.notify_all();
+    }
+  }
+}
+
+bool JobManager::pump_one_sync() {
+  QueuedTask cur;
+  {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    if (shutting_down_ || active_running_ || queue_.empty()) {
+      return false;
+    }
+    cur = std::move(queue_.front());
+    queue_.pop_front();
+    begin_active_task_locked(cur, queue_.size());
+  }
+  execute_task(std::move(cur));
+  return true;
 }
 
 void JobManager::dispatcher_loop() {
   while (true) {
     QueuedTask cur;
-    size_t remaining_after_pop = 0;
     {
       std::unique_lock<std::mutex> lk(state_mutex_);
       queue_cv_.wait(lk, [this]() { return shutting_down_ || !queue_.empty(); });
@@ -704,146 +892,9 @@ void JobManager::dispatcher_loop() {
 
       cur = std::move(queue_.front());
       queue_.pop_front();
-      remaining_after_pop = queue_.size();
-
-      active_running_ = true;
-      active_id_ = cur.id;
-      active_project_id_ = cur.project_id;
-      active_kind_val_ = cur.kind;
-      active_eta_bucket_ = cur.eta_bucket;
-      active_title_ = cur.title;
-      active_work_units_ = std::max(1.0, cur.work_units);
-      active_progress_updates_ = 0;
-      active_initial_progress_ = 0.0;
-      started_at_ = std::chrono::steady_clock::now();
-      status_text_ = cur.initial_status;
-      snapshot_ = LivePreviewSnapshot{};
-
-      cancel_requested_.store(false);
-      progress_01_.store(0.0);
-      active_kind_.store(cur.kind);
-      // Set running_ BEFORE decrementing queued_count_ so is_busy() never flickers false.
-      running_.store(true);
-      queued_count_.store(remaining_after_pop);
-
-      if (cur.was_queued) {
-        std::string body = "Starting #" + std::to_string(cur.id) + ": " + cur.title;
-        if (remaining_after_pop > 0) {
-          body += " (" + std::to_string(remaining_after_pop) + " left in queue)";
-        }
-        push_notice_locked(NoticeSeverity::Info, "Next queued job started", body, false);
-      }
+      begin_active_task_locked(cur, queue_.size());
     }
-
-    JobCompletionEvent ev;
-    ev.kind = cur.kind;
-    ev.title = cur.title;
-    try {
-      ev = cur.task(cancel_requested_);
-      if (ev.title.empty()) ev.title = cur.title;
-    } catch (const JobCancelled&) {
-      ev.success = false;
-      ev.cancelled = true;
-      ev.title = cur.title;
-      ev.message = "Job cancelled by user.";
-    } catch (const std::exception& e) {
-      ev.success = false;
-      ev.title = cur.title;
-      ev.message = e.what();
-    } catch (...) {
-      ev.success = false;
-      ev.title = cur.title;
-      ev.message = "Unknown internal error during job execution.";
-    }
-
-    const double elapsed_s = std::chrono::duration<double>(
-                                 std::chrono::steady_clock::now() - started_at_)
-                                 .count();
-
-    {
-      std::lock_guard<std::mutex> lk(state_mutex_);
-      ev.job_id = cur.id;
-      ev.project_id = cur.project_id;
-      ev.duration_seconds = elapsed_s;
-      ev.remaining_in_queue = queue_.size();
-
-      if (ev.success && elapsed_s >= 0.02 && cur.work_units > 0.0) {
-        const double rate = elapsed_s / cur.work_units;
-        auto it = ema_sec_per_unit_.find(cur.eta_bucket);
-        if (it == ema_sec_per_unit_.end()) {
-          ema_sec_per_unit_[cur.eta_bucket] = rate;
-        } else {
-          it->second = 0.45 * rate + 0.55 * it->second;
-        }
-      }
-
-      if (ev.success) ++session_completed_count_;
-      else if (!ev.cancelled) ++session_failed_count_;
-
-      CompletedJobRecord rec;
-      rec.id = cur.id;
-      rec.kind = cur.kind;
-      rec.title = cur.title;
-      rec.message = ev.message;
-      rec.success = ev.success;
-      rec.cancelled = ev.cancelled;
-      rec.duration_seconds = elapsed_s;
-      history_.push_back(std::move(rec));
-      if (history_.size() > 32) history_.erase(history_.begin());
-
-      active_running_ = false;
-      active_id_ = 0;
-      active_project_id_ = 0;
-      active_kind_val_ = JobKind::Idle;
-      active_eta_bucket_ = 0;
-      active_progress_updates_ = 0;
-      active_initial_progress_ = 0.0;
-      active_title_.clear();
-      running_.store(false);
-      active_kind_.store(JobKind::Idle);
-      progress_01_.store(ev.success ? 1.0 : 0.0);
-      status_text_ = queue_.empty()
-          ? (ev.success ? "READY" : (ev.cancelled ? "CANCELLED" : "ERROR"))
-          : "STARTING NEXT JOB...";
-
-      double rem_eta = 0.0;
-      bool has_rem_eta = false;
-      for (const auto& q : queue_) {
-        const double est = estimate_job_duration_locked(q.eta_bucket, q.work_units, 0.0);
-        if (est >= 0.0) {
-          rem_eta += est;
-          has_rem_eta = true;
-        }
-      }
-
-      if (ev.success) {
-        if (queue_.empty()) {
-          const std::string body =
-              cur.title + " finished in " + format_duration_short(elapsed_s) +
-              (cur.was_queued ? " — all queued work complete!" : ".");
-          push_notice_locked(NoticeSeverity::Success,
-                             cur.was_queued ? "Work Queue Complete" : "Job Complete",
-                             body, true);
-        } else {
-          std::string body = cur.title + " done (" + format_duration_short(elapsed_s) + ") — " +
-                             std::to_string(queue_.size()) + " remaining";
-          if (has_rem_eta) body += ", ETA ~" + format_duration_short(rem_eta);
-          push_notice_locked(NoticeSeverity::Success, "Queue Progress", body, true);
-        }
-      } else if (ev.cancelled) {
-        push_notice_locked(NoticeSeverity::Warning, "Job Cancelled",
-                           cur.title + " stopped (" + std::to_string(queue_.size()) + " queued).",
-                           false);
-      } else {
-        push_notice_locked(NoticeSeverity::Error, "Job Failed",
-                           cur.title + ": " + ev.message, true);
-      }
-
-      push_completed_locked(std::move(ev));
-      if (queue_.empty()) {
-        idle_cv_.notify_all();
-      }
-    }
+    execute_task(std::move(cur));
   }
 }
 

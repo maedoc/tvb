@@ -23,19 +23,36 @@ endif()
 
 option(TVB_BUILD_GUI "Build native OpenGL/SDL2 tvb-studio GUI executable" ON)
 option(TVB_BUILD_TUI "Build standalone terminal tvb-tui executable (Ghostty/Kitty + Unicode)" ON)
+option(TVB_BUILD_WASM "Build Emscripten WebAssembly module tvb_studio_wasm" OFF)
 option(TVB_GUI_BUILD_TESTS "Build tvb_gui unit and integration tests" ON)
 option(TVB_CPP_MULTI_ISA "Enable multi-ISA x86_64 dispatch (SSE4.2 + AVX2)" ON)
 option(TVB_CPP_NATIVE_ARCH "Build with -march=native (not portable)" OFF)
 option(TVB_ENABLE_VULKAN_SWEEP "Embed Vulkan SPIR-V GPU parameter sweep kernels" ON)
 
-set(TVB_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tvb_library" CACHE PATH "Path to tvb_library")
+if(EMSCRIPTEN)
+  set(TVB_BUILD_GUI OFF CACHE BOOL "" FORCE)
+  set(TVB_BUILD_TUI OFF CACHE BOOL "" FORCE)
+  set(TVB_GUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(TVB_CPP_MULTI_ISA OFF CACHE BOOL "" FORCE)
+  set(TVB_ENABLE_VULKAN_SWEEP OFF CACHE BOOL "" FORCE)
+  set(TVB_BUILD_WASM ON CACHE BOOL "" FORCE)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/tvb/tvb_library")
+  set(_TVB_LIB_DEFAULT "${CMAKE_CURRENT_SOURCE_DIR}/vendor/tvb/tvb_library")
+else()
+  set(_TVB_LIB_DEFAULT "${CMAKE_CURRENT_SOURCE_DIR}/../tvb_library")
+endif()
+set(TVB_LIB_DIR "${_TVB_LIB_DEFAULT}" CACHE PATH "Path to tvb_library")
 set(TVB_CPP_DIR "${TVB_LIB_DIR}/tvb/simulator/backend/cpp")
 
 if(NOT EXISTS "${TVB_CPP_DIR}/src/tvb_ir_specs.hpp")
   message(FATAL_ERROR "Could not locate TVB C++17 engine headers at ${TVB_CPP_DIR}")
 endif()
 
-find_package(Threads REQUIRED)
+if(NOT EMSCRIPTEN)
+  find_package(Threads REQUIRED)
+endif()
 if(TVB_BUILD_GUI)
   find_package(OpenGL REQUIRED)
 endif()
@@ -119,8 +136,12 @@ add_custom_target(tvb_gui_generated_models
 # -----------------------------------------------------------------------------
 include(FetchContent)
 
-# Check if system zlib exists (Linux/macOS always have zlib; Windows may omit zlib).
-find_package(ZLIB QUIET)
+# Check if system zlib exists (Linux/macOS always have zlib; Windows/Emscripten omit host zlib).
+if(NOT EMSCRIPTEN)
+  find_package(ZLIB QUIET)
+else()
+  set(ZLIB_FOUND FALSE)
+endif()
 
 # 2a. SQLite 3.46.1 amalgamation
 FetchContent_Declare(
@@ -136,12 +157,12 @@ add_library(tvb_sqlite3 STATIC
 set_target_properties(tvb_sqlite3 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(tvb_sqlite3 PUBLIC "${sqlite3_amalgamation_SOURCE_DIR}")
 target_compile_definitions(tvb_sqlite3 PRIVATE
-  SQLITE_THREADSAFE=1
+  SQLITE_THREADSAFE=$<IF:$<BOOL:${EMSCRIPTEN}>,0,1>
   SQLITE_ENABLE_JSON1=1
   SQLITE_DEFAULT_WAL_SYNCHRONOUS=1
   SQLITE_ENABLE_FTS5=1
 )
-if(UNIX AND NOT APPLE)
+if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
   target_link_libraries(tvb_sqlite3 PRIVATE ${CMAKE_DL_LIBS} Threads::Threads m)
 endif()
 
@@ -203,6 +224,9 @@ FetchContent_Declare(
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(hdf5_src)
+if(EMSCRIPTEN AND TARGET hdf5-static)
+  target_compile_definitions(hdf5-static PRIVATE FE_INVALID=0)
+endif()
 
 # HDF5's CMakeLists overrides global output directories into _deps/hdf5_src-build/bin;
 # restore build-root output directories for downstream targets.
@@ -326,6 +350,9 @@ if(MSVC)
   target_compile_options(tvb_auto2000 PRIVATE /O2 /fp:precise /W0)
 else()
   target_compile_options(tvb_auto2000 PRIVATE -O2 -ffp-contract=off -w)
+  if(EMSCRIPTEN)
+    target_compile_options(tvb_auto2000 PRIVATE -fwasm-exceptions)
+  endif()
 endif()
 
 # -----------------------------------------------------------------------------
@@ -412,6 +439,9 @@ else()
     endif()
   endif()
   target_compile_options(tvb_gui_core PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O3> -ffp-contract=off -Wno-unknown-pragmas ${_tvb_simd_flag})
+  if(EMSCRIPTEN)
+    target_compile_options(tvb_gui_core PUBLIC -msimd128 -fwasm-exceptions)
+  endif()
   if(TVB_ENABLE_VULKAN_SWEEP AND EXISTS "${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp" AND NOT IOS AND NOT EMSCRIPTEN)
     set_source_files_properties("${TVB_CPP_DIR}/src/tvb_sweep_vk_spv.cpp"
       PROPERTIES COMPILE_OPTIONS "-O2;-fno-lto")
@@ -430,12 +460,14 @@ target_link_libraries(tvb_gui_core PUBLIC
   tvb_miniz
   tvb_auto2000
   nlohmann_json::nlohmann_json
-  Threads::Threads
 )
+if(NOT EMSCRIPTEN)
+  target_link_libraries(tvb_gui_core PUBLIC Threads::Threads)
+endif()
 if(ZLIB_FOUND)
   target_link_libraries(tvb_gui_core PUBLIC ZLIB::ZLIB)
 endif()
-if(UNIX AND NOT APPLE)
+if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
   target_link_libraries(tvb_gui_core PUBLIC ${CMAKE_DL_LIBS})
 elseif(WIN32)
   target_link_libraries(tvb_gui_core PUBLIC winhttp psapi)
@@ -541,4 +573,38 @@ if(TVB_GUI_BUILD_TESTS)
     # Runs in an isolated temp directory created & removed automatically by tvb-tui --self-test.
     add_test(NAME tvb_tui_selftest COMMAND tvb-tui --self-test)
   endif()
+endif()
+
+# -----------------------------------------------------------------------------
+# 6. Emscripten WebAssembly Module: tvb_studio_wasm
+# -----------------------------------------------------------------------------
+if(TVB_BUILD_WASM AND EMSCRIPTEN)
+  add_executable(tvb_studio_wasm
+    "${CMAKE_CURRENT_SOURCE_DIR}/web/wasm/tvb_wasm_bridge.cpp"
+  )
+  set_target_properties(tvb_studio_wasm PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    SUFFIX ".js"
+  )
+  target_link_libraries(tvb_studio_wasm PRIVATE tvb_gui_core)
+  target_compile_options(tvb_studio_wasm PRIVATE -O3 -msimd128 -fwasm-exceptions -ffp-contract=off)
+  target_link_options(tvb_studio_wasm PRIVATE
+    -O3
+    -msimd128
+    -fwasm-exceptions
+    -lembind
+    -lidbfs.js
+    -sMODULARIZE=1
+    -sEXPORT_ES6=1
+    -sEXPORT_NAME=createTvbModule
+    -sENVIRONMENT=web,worker,node
+    -sALLOW_MEMORY_GROWTH=1
+    -sINITIAL_MEMORY=134217728
+    -sMAXIMUM_MEMORY=2147483648
+    -sSTACK_SIZE=8388608
+    -sALLOW_TABLE_GROWTH=1
+    -sFILESYSTEM=1
+    -sFORCE_FILESYSTEM=1
+    -sEXPORTED_RUNTIME_METHODS=FS,IDBFS,HEAPF32,HEAPU32,HEAPU8
+  )
 endif()

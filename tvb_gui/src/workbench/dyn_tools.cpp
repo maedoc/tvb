@@ -889,9 +889,12 @@ ToolResult run_continue_1d(const WorkbenchContext& wb_ctx, const nlohmann::json&
     auto ctx = build_node_ctx(model_name, p_obj, c_arr, &mi);
     int pidx = find_param_index(*mi, param_name);
     bool auto_switched_param = false;
-    if (pidx < 0 && resolved.inherited_model && param_name == "eta" && !mi->parm_names.empty()) {
-      // Fallback to a sensible parameter on the inherited model (prefer "I", else first param)
+    if (pidx < 0 && !mi->parm_names.empty()) {
+      // Fallback to a sensible parameter on the active model when the stored param
+      // (e.g. default "eta") does not exist on the selected/inherited model.
       pidx = find_param_index(*mi, "I");
+      if (pidx < 0) pidx = find_param_index(*mi, "a");
+      if (pidx < 0) pidx = find_param_index(*mi, "G");
       if (pidx < 0) pidx = 0;
       param_name = mi->parm_names[static_cast<size_t>(pidx)];
       auto_switched_param = true;
@@ -1252,13 +1255,16 @@ ToolResult run_continue_codim2(const WorkbenchContext& wb_ctx, const nlohmann::j
     int pidx2 = find_param_index(*mi, param2);
     bool switched_p1 = false;
     bool switched_p2 = false;
-    if ((pidx1 < 0 || pidx2 < 0) && resolved.inherited_model && mi->parm_names.size() >= 2u) {
-      if (pidx1 < 0 && param1 == "eta") {
-        pidx1 = 0;
-        param1 = mi->parm_names[0];
+    if ((pidx1 < 0 || pidx2 < 0) && mi->parm_names.size() >= 2u) {
+      if (pidx1 < 0) {
+        pidx1 = find_param_index(*mi, "I");
+        if (pidx1 < 0) pidx1 = find_param_index(*mi, "a");
+        if (pidx1 < 0) pidx1 = 0;
+        if (pidx1 == pidx2) pidx1 = (pidx2 == 0) ? 1 : 0;
+        param1 = mi->parm_names[static_cast<size_t>(pidx1)];
         switched_p1 = true;
       }
-      if (pidx2 < 0 && param2 == "J") {
+      if (pidx2 < 0 || pidx2 == pidx1) {
         pidx2 = (pidx1 == 0) ? 1 : 0;
         param2 = mi->parm_names[static_cast<size_t>(pidx2)];
         switched_p2 = true;

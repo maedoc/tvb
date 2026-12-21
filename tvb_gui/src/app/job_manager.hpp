@@ -211,6 +211,10 @@ class JobManager {
   void clear_history();
   void wait();  // waits until active job AND all queued jobs finish
 
+  using ProgressHook = std::function<void(const std::string&, double)>;
+  void set_progress_hook(ProgressHook hook);
+  bool pump_one_sync();  // executes the head queued job synchronously (for single-threaded WASM)
+
   QueueSnapshot queue_snapshot() const;
   LivePreviewSnapshot live_snapshot() const;
   std::vector<JobCompletionEvent> poll_completed();
@@ -316,10 +320,13 @@ class JobManager {
   int session_failed_count_ = 0;
   std::vector<JobCompletionEvent> completed_;
   std::vector<QueueNotice> notices_;
+  ProgressHook progress_hook_;
   std::thread dispatcher_;
 
   void ensure_dispatcher_locked();
   void dispatcher_loop();
+  void begin_active_task_locked(const QueuedTask& cur, size_t remaining_after_pop);
+  void execute_task(QueuedTask cur);
   bool enqueue_task(JobKind kind, const std::string& title,
                     const std::string& initial_status, double work_units,
                     std::function<JobCompletionEvent(const std::atomic<bool>&)> task,

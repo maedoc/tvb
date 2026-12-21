@@ -24,10 +24,15 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kSchemaSql = R"SQL(
-PRAGMA journal_mode=WAL;
-PRAGMA foreign_keys=ON;
-PRAGMA busy_timeout=5000;
+#ifdef __EMSCRIPTEN__
+#define TVB_SQLITE_PRAGMAS \
+  "PRAGMA journal_mode=MEMORY;\nPRAGMA synchronous=NORMAL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;\n"
+#else
+#define TVB_SQLITE_PRAGMAS \
+  "PRAGMA journal_mode=WAL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;\n"
+#endif
+
+constexpr const char* kSchemaSql = TVB_SQLITE_PRAGMAS R"SQL(
 
 CREATE TABLE IF NOT EXISTS USERS (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

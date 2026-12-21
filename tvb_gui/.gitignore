@@ -1,5 +1,12 @@
 build/
 build-*/
-cmake-build-*/
-*.ini
 .DS_Store
+*.xcworkspace
+*.xcuserstate
+DerivedData/
+web/node_modules/
+web/dist/
+web/public/wasm/*.wasm
+web/public/wasm/*.js
+web/public/wasm/*.worker.js
+*.dSYM/

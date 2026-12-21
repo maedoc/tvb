@@ -806,6 +806,33 @@ std::vector<TuiApp::CellChip> TuiApp::chips_for_cell(
       ch.display_name = short_param_label(p.name);
       ch.enum_choices = p.enum_choices;
       chips.push_back(std::move(ch));
+    } else if (p.kind == tvb::workbench::ParamKind::ModelParam) {
+      std::string active_model;
+      const bool inh = cell.params.is_object() && cell.params.value("inherit_mosaic", true);
+      if (inh && cell.payload.is_object() && cell.payload.contains("model") &&
+          cell.payload["model"].is_string()) {
+        active_model = cell.payload["model"].get<std::string>();
+      }
+      if (active_model.empty() && cell.params.is_object() && cell.params.contains("model") &&
+          cell.params["model"].is_string()) {
+        active_model = cell.params["model"].get<std::string>();
+      }
+      if (active_model.empty()) active_model = "MontbrioPazoRoxin";
+      std::vector<std::string> param_choices;
+      for (const auto& entry : tvb_gui::builtin_model_catalog()) {
+        if (entry.name == active_model) {
+          for (const auto& mp : entry.params) param_choices.push_back(mp.name);
+          break;
+        }
+      }
+      if (!param_choices.empty()) {
+        CellChip ch;
+        ch.kind = ChipKind::Enum;
+        ch.param_name = p.name;
+        ch.display_name = short_param_label(p.name);
+        ch.enum_choices = std::move(param_choices);
+        chips.push_back(std::move(ch));
+      }
     } else if (p.kind == tvb::workbench::ParamKind::Bool) {
       CellChip ch;
       ch.kind = ChipKind::Bool;

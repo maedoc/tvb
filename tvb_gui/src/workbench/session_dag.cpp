@@ -2,6 +2,7 @@
 
 #include "../app/job_manager.hpp"
 #include "../core/datatypes.hpp"
+#include "../core/model_catalog_data.hpp"
 #include "../dao/project_dao.hpp"
 
 #include <algorithm>
@@ -1065,6 +1066,111 @@ void SessionDAG::set_cell_params(const std::string& cell_id,
       }
     } else {
       cell->params[param_name] = value;
+    }
+  }
+
+  // Keep ParamKind::ModelParam values & continuation bounds synchronized across all UI surfaces
+  // whenever "model" or a continuation parameter is edited on a dyn.* cell.
+  if (spec && cell->params.is_object()) {
+    auto find_catalog = [](const std::string& mname) -> const tvb_gui::ModelCatalogEntry* {
+      for (const auto& entry : tvb_gui::builtin_model_catalog()) {
+        if (entry.name == mname) return &entry;
+      }
+      return nullptr;
+    };
+    auto apply_param_bounds = [&](const std::string& pkey, const tvb_gui::ModelParamMeta& pm) {
+      const double lo = (pm.hi > pm.lo) ? pm.lo : (pm.default_val - 2.0);
+      const double hi = (pm.hi > pm.lo) ? pm.hi : (pm.default_val + 2.0);
+      if (pkey == "param_name" && !patch.contains("p_min") && !patch.contains("p_max")) {
+        cell->params["p_min"] = lo;
+        cell->params["p_max"] = hi;
+      } else if (pkey == "param1" && !patch.contains("p1_min") && !patch.contains("p1_max")) {
+        cell->params["p1_min"] = lo;
+        cell->params["p1_max"] = hi;
+      } else if (pkey == "param2" && !patch.contains("p2_min") && !patch.contains("p2_max")) {
+        cell->params["p2_min"] = lo;
+        cell->params["p2_max"] = hi;
+      }
+    };
+
+    if (patch.contains("model") && patch["model"].is_string()) {
+      const std::string new_model = patch["model"].get<std::string>();
+      if (cell->tool_id.rfind("dyn.", 0) == 0 && !new_model.empty()) {
+        if (!patch.contains("inherit_mosaic")) {
+          cell->params["inherit_mosaic"] = false;
+        }
+        if (!patch.contains("params")) {
+          cell->params.erase("params");
+        }
+      }
+      if (const auto* mentry = find_catalog(new_model); mentry && !mentry->params.empty()) {
+        auto find_pm = [&](const std::string& nm) -> const tvb_gui::ModelParamMeta* {
+          for (const auto& pm : mentry->params) {
+            if (pm.name == nm) return &pm;
+          }
+          return nullptr;
+        };
+        auto pick_pm = [&](const std::string& avoid) -> const tvb_gui::ModelParamMeta* {
+          for (const char* pref : {"I", "a", "G"}) {
+            if (avoid != pref) {
+              if (const auto* pm = find_pm(pref)) return pm;
+            }
+          }
+          for (const auto& pm : mentry->params) {
+            if (pm.name != avoid) return &pm;
+          }
+          return &mentry->params.front();
+        };
+
+        std::string chosen_p1;
+        for (const auto& p : spec->params) {
+          if (p.kind != ParamKind::ModelParam) continue;
+          const std::string cur =
+              (cell->params.contains(p.name) && cell->params[p.name].is_string())
+                  ? cell->params[p.name].get<std::string>()
+                  : "";
+          if (!patch.contains(p.name)) {
+            const bool invalid = !find_pm(cur) || (p.name == "param2" && cur == chosen_p1);
+            if (invalid) {
+              const auto* pm = pick_pm(p.name == "param2" ? chosen_p1 : "");
+              if (pm) {
+                cell->params[p.name] = pm->name;
+                apply_param_bounds(p.name, *pm);
+              }
+            }
+          }
+          if (p.name == "param1" && cell->params.contains("param1") &&
+              cell->params["param1"].is_string()) {
+            chosen_p1 = cell->params["param1"].get<std::string>();
+          }
+        }
+      }
+    }
+
+    // If caller changed a ModelParam directly without explicit bounds, update bounds to catalog range
+    std::string active_model;
+    if (cell->params.contains("inherit_mosaic") && cell->params["inherit_mosaic"].is_boolean() &&
+        cell->params["inherit_mosaic"].get<bool>() && cell->payload.is_object() &&
+        cell->payload.contains("model") && cell->payload["model"].is_string()) {
+      active_model = cell->payload["model"].get<std::string>();
+    }
+    if (active_model.empty() && cell->params.contains("model") && cell->params["model"].is_string()) {
+      active_model = cell->params["model"].get<std::string>();
+    }
+    if (const auto* mentry = find_catalog(active_model)) {
+      for (const auto& p : spec->params) {
+        if (p.kind != ParamKind::ModelParam || !patch.contains(p.name) ||
+            !patch[p.name].is_string()) {
+          continue;
+        }
+        const std::string nm = patch[p.name].get<std::string>();
+        for (const auto& pm : mentry->params) {
+          if (pm.name == nm) {
+            apply_param_bounds(p.name, pm);
+            break;
+          }
+        }
+      }
     }
   }
 
