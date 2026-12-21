@@ -1,0 +1,403 @@
+# -*- coding: utf-8 -*-
+#
+# TheVirtualBrain-Scientific Package. This package holds all simulators, and
+# analysers necessary to run brain-simulations. You can use it stand alone or
+# in conjunction with TheVirtualBrain-Framework Package.
+#
+# (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
+# GPL-3.0-or-later
+#
+"""Data loader, pure-Python NIfTI-1 gradient analysis, and plots for Huang et al. (2024).
+
+Reference:
+    Huang, Z., Mashour, G. A., & Hudetz, A. G. (2024). Propofol disrupts the
+    functional core-matrix architecture of the thalamus in humans.
+    Nature Communications, 15, 7496. https://doi.org/10.1038/s41467-024-51837-1
+
+Licensing note:
+    The companion article carries a CC-BY-NC-ND 4.0 license. No manuscript PDF
+    figure is copied, embedded, or composed here. All empirical panels are plotted
+    directly from the CC0 OpenNeuro ds003171 BOLD runs and the public
+    macshine/corematrix CALB1-PVALB thalamic expression map (Muller et al., 2020).
+"""
+
+from __future__ import annotations
+
+import gzip
+import pathlib
+import struct
+import warnings
+from typing import Dict, List, Tuple
+
+import matplotlib.pyplot as plt
+import numpy as np
+from scipy.signal import butter, detrend, filtfilt
+
+from . import data_utils, neuro_io
+
+DATASET_ID = "ds003171"
+CACHE_SUBDIR = "huang2024"
+SUBJECT_ID = "sub-02CB"
+BOLD_TR_S = 2.0
+STATES = ("restawake", "restlight", "restdeep")
+STATE_LABELS = {"restawake": "Awake", "restlight": "Light", "restdeep": "Deep"}
+COREMATRIX_URL = "https://raw.githubusercontent.com/macshine/corematrix/main/calb_minus_pvalb.nii"
+
+_NIFTI_DTYPES = {
+    2: np.uint8,
+    4: np.int16,
+    8: np.int32,
+    16: np.float32,
+    64: np.float64,
+    512: np.uint16,
+}
+
+
+def read_nifti1_volume(path: pathlib.Path) -> Tuple[np.ndarray, Tuple[float, ...]]:
+    """Read a 3D/4D ``.nii`` or ``.nii.gz`` NIfTI-1 file using stdlib ``gzip``/``struct``."""
+    raw = gzip.open(path, "rb").read() if path.suffix == ".gz" else path.read_bytes()
+    dims = struct.unpack("<8h", raw[40:56])
+    dt_code = struct.unpack("<h", raw[70:72])[0]
+    pixdim = struct.unpack("<8f", raw[76:108])
+    vox_off = int(struct.unpack("<f", raw[108:112])[0])
+    slope, inter = struct.unpack("<ff", raw[112:120])
+    ndim = int(dims[0])
+    spatial = (int(dims[3]), int(dims[2]), int(dims[1]))
+    shape = (int(dims[4]),) + spatial if ndim >= 4 and dims[4] > 1 else spatial
+    n_elem = int(np.prod(shape))
+    arr = np.frombuffer(raw[vox_off:], dtype=_NIFTI_DTYPES[dt_code], count=n_elem)
+    arr = arr.reshape(shape).astype(np.float32)
+    if slope != 0.0 and np.isfinite(slope):
+        arr = arr * np.float32(slope) + np.float32(inter)
+    return arr, tuple(float(p) for p in pixdim[1 : ndim + 1])
+
+
+def _extract_corematrix_values(path: pathlib.Path) -> np.ndarray:
+    """Return finite nonzero ``CALB1 - PVALB`` thalamic expression voxels."""
+    vol, _ = read_nifti1_volume(path)
+    vals = np.asarray(vol, dtype=np.float64).ravel()
+    return vals[np.isfinite(vals) & (vals != 0.0)]
+
+
+def _build_shared_blocks(
+    vols: Dict[str, np.ndarray],
+    block: Tuple[int, int, int] = (4, 6, 6),
+    mask_pct: float = 60.0,
+    min_vox: int = 16,
+) -> List[Tuple[int, int, int, np.ndarray]]:
+    """Build spatially aligned coarse 3D parcel masks shared across sedation runs."""
+    mean_all = sum(v.mean(axis=0) for v in vols.values()) / float(len(vols))
+    pos = mean_all[mean_all > 0.0]
+    mask = mean_all > float(np.percentile(pos, mask_pct))
+    bz, by, bx = block
+    nz, ny, nx = mask.shape
+    blocks: List[Tuple[int, int, int, np.ndarray]] = []
+    for z0 in range(0, nz - bz + 1, bz):
+        for y0 in range(0, ny - by + 1, by):
+            for x0 in range(0, nx - bx + 1, bx):
+                m = mask[z0 : z0 + bz, y0 : y0 + by, x0 : x0 + bx]
+                if int(m.sum()) >= min_vox:
+                    blocks.append((z0, y0, x0, m))
+    return blocks
+
+
+def _preprocess_parcel_ts(ts: np.ndarray, tr_s: float = BOLD_TR_S) -> np.ndarray:
+    """Linearly detrend, regress global signal, and bandpass-filter (0.01-0.1 Hz)."""
+    out = detrend(ts.astype(np.float64), axis=0)
+    gs = out.mean(axis=1, keepdims=True)
+    gs_std = max(float(gs.std()), 1e-12)
+    gs = (gs - gs.mean()) / gs_std
+    denom = max(float((gs**2).sum()), 1e-12)
+    out = out - (out.T @ gs).T / denom * gs
+    nyq = 0.5 / tr_s
+    b, a = butter(3, [0.01 / nyq, min(0.1 / nyq, 0.95)], btype="band")
+    return filtfilt(b, a, out, axis=0)
+
+
+def _compute_gradient_metrics(
+    fc: np.ndarray,
+    g1_ref: np.ndarray | None = None,
+) -> Dict[str, object]:
+    """Compute principal FC eigenvector gradient metrics and pole segregation."""
+    fc_c = np.nan_to_num(fc.copy(), nan=0.0)
+    np.fill_diagonal(fc_c, 0.0)
+    evals, evecs = np.linalg.eigh(fc_c)
+    g1 = evecs[:, -1].copy()
+    ref = g1 if g1_ref is None else g1_ref
+    if float(np.corrcoef(g1, ref)[0, 1]) < 0.0:
+        g1 = -g1
+    ev1 = max(float(evals[-1]), 0.0)
+    ev_pos_sum = max(float(np.sum(np.maximum(evals, 0.0))), 1e-12)
+    g1_scaled = g1 * np.sqrt(ev1)
+    lo = ref <= float(np.percentile(ref, 33.3))
+    hi = ref >= float(np.percentile(ref, 66.7))
+    intra_lo = fc_c[np.ix_(lo, lo)][np.triu_indices(int(lo.sum()), k=1)]
+    intra_hi = fc_c[np.ix_(hi, hi)][np.triu_indices(int(hi.sum()), k=1)]
+    intra_mean = 0.5 * (float(intra_lo.mean()) + float(intra_hi.mean()))
+    inter_mean = float(fc_c[np.ix_(lo, hi)].mean())
+    iu = np.triu_indices(fc_c.shape[0], k=1)
+    return {
+        "fc": fc_c,
+        "g1": g1,
+        "g1_scaled": g1_scaled,
+        "ev1": ev1,
+        "ev1_frac": ev1 / ev_pos_sum,
+        "span_scaled": float(np.percentile(g1_scaled, 95) - np.percentile(g1_scaled, 5)),
+        "r_g1_awake": float(np.corrcoef(g1, ref)[0, 1]),
+        "segregation": intra_mean - inter_mean,
+        "mean_abs_fc": float(np.mean(np.abs(fc_c[iu]))),
+        "top_evals": np.maximum(evals[-12:][::-1], 0.0),
+    }
+
+
+def _synthetic_huang2024_fallback(seed: int = 42) -> Dict[str, object]:
+    """Build deterministic synthetic fallback data if ds003171/corematrix fail."""
+    rng = np.random.default_rng(seed)
+    n_roi = 120
+    axis = np.linspace(-1.0, 1.0, n_roi)
+    base_fc = np.outer(axis, axis) * 0.5
+    state_metrics: Dict[str, Dict[str, object]] = {}
+    g1_ref = None
+    for state, scale in (("restawake", 1.0), ("restlight", 0.55), ("restdeep", 0.30)):
+        noise = rng.normal(0.0, 0.15, (n_roi, n_roi))
+        fc = scale * base_fc + 0.5 * (noise + noise.T)
+        fc = np.clip(fc, -0.95, 0.95)
+        m = _compute_gradient_metrics(fc, g1_ref=g1_ref)
+        if g1_ref is None:
+            g1_ref = np.asarray(m["g1"], dtype=np.float64)
+        state_metrics[state] = m
+    cpb = np.linspace(-0.5, 0.45, 500) + rng.normal(0.0, 0.03, 500)
+    return {
+        "tr_s": BOLD_TR_S,
+        "subject_id": SUBJECT_ID,
+        "n_parcels": n_roi,
+        "states": list(STATES),
+        "state_metrics": state_metrics,
+        "cpb_voxels": cpb,
+        "source": "synthetic-fallback",
+    }
+
+
+def _extract_state_rois(
+    vol: np.ndarray,
+    blocks: List[Tuple[int, int, int, np.ndarray]],
+) -> np.ndarray:
+    """Average voxels inside each shared coarse block for one 4D BOLD run."""
+    bz, by, bx = blocks[0][3].shape
+    cols = [
+        vol[:, z0 : z0 + bz, y0 : y0 + by, x0 : x0 + bx][:, m].mean(axis=1)
+        for z0, y0, x0, m in blocks
+    ]
+    return np.column_stack(cols)
+
+
+def load_huang2024_data() -> Dict[str, object]:
+    """Download and analyze OpenNeuro ``ds003171`` ``sub-02CB`` + ``corematrix``."""
+    try:
+        vols: Dict[str, np.ndarray] = {}
+        tr_s = BOLD_TR_S
+        for state in STATES:
+            rel = f"{SUBJECT_ID}/func/{SUBJECT_ID}_task-{state}_run-01_bold.nii.gz"
+            p = neuro_io.fetch_openneuro_s3_file(DATASET_ID, rel, subdir=CACHE_SUBDIR)
+            arr, pixdim = read_nifti1_volume(p)
+            vols[state] = arr
+            if len(pixdim) >= 4 and pixdim[3] > 0.0:
+                tr_s = float(pixdim[3])
+        cpb_path = data_utils.cache_dir(CACHE_SUBDIR) / "calb_minus_pvalb.nii"
+        data_utils.ensure_file(COREMATRIX_URL, cpb_path)
+        cpb_vox = _extract_corematrix_values(cpb_path)
+    except Exception as exc:
+        warnings.warn(
+            f"ds003171/corematrix download failed ({exc}); using synthetic fallback.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return _synthetic_huang2024_fallback()
+
+    blocks = _build_shared_blocks(vols)
+    state_metrics: Dict[str, Dict[str, object]] = {}
+    g1_ref: np.ndarray | None = None
+    for state in STATES:
+        ts = _extract_state_rois(vols[state], blocks)
+        ts_f = _preprocess_parcel_ts(ts, tr_s=tr_s)
+        fc = np.corrcoef(ts_f.T)
+        m = _compute_gradient_metrics(fc, g1_ref=g1_ref)
+        if g1_ref is None:
+            g1_ref = np.asarray(m["g1"], dtype=np.float64)
+        state_metrics[state] = m
+
+    return {
+        "tr_s": tr_s,
+        "subject_id": SUBJECT_ID,
+        "n_parcels": len(blocks),
+        "states": list(STATES),
+        "state_metrics": state_metrics,
+        "cpb_voxels": cpb_vox,
+        "source": f"openneuro:{DATASET_ID}/{SUBJECT_ID}+macshine/corematrix",
+    }
+
+
+def compute_matrix_weights(
+    weights: np.ndarray,
+    cpb_voxels: np.ndarray,
+) -> np.ndarray:
+    """Map TVB DK-68 nodes onto a normalized core (0) to matrix (1) weight vector.
+
+    Combines the structural principal eigenvector with the empirical quantile
+    distribution of ``CALB1 - PVALB`` voxels from Muller et al. (2020).
+    """
+    w_sym = 0.5 * (weights + weights.T)
+    np.fill_diagonal(w_sym, 0.0)
+    _, evecs = np.linalg.eigh(w_sym)
+    order = np.argsort(evecs[:, -1])
+    q_grid = np.linspace(5.0, 95.0, weights.shape[0])
+    cpb_q = np.percentile(cpb_voxels, q_grid)
+    cpb_norm = (cpb_q - cpb_q.min()) / max(float(cpb_q.max() - cpb_q.min()), 1e-12)
+    out = np.zeros(weights.shape[0], dtype=np.float64)
+    out[order] = cpb_norm
+    return out
+
+
+def analyze_simulated_gradients(
+    bold_all: np.ndarray,
+    matrix_w: np.ndarray,
+) -> Dict[str, object]:
+    """Compute simulated FC gradients, segregation, and core-vs-matrix pole FC."""
+    n_depth = int(bold_all.shape[0])
+    core_mask = matrix_w <= float(np.percentile(matrix_w, 33.3))
+    mat_mask = matrix_w >= float(np.percentile(matrix_w, 66.7))
+    iu_core = np.triu_indices(int(core_mask.sum()), k=1)
+    iu_mat = np.triu_indices(int(mat_mask.sum()), k=1)
+
+    g1_ref: np.ndarray | None = None
+    records: List[Dict[str, object]] = []
+    for i in range(n_depth):
+        ts = bold_all[i, :, 0, :, 0]
+        fc = np.corrcoef(ts.T)
+        m = _compute_gradient_metrics(fc, g1_ref=g1_ref)
+        if g1_ref is None:
+            g1_ref = np.asarray(m["g1"], dtype=np.float64)
+        fc_c = np.asarray(m["fc"], dtype=np.float64)
+        m["core_fc"] = float(np.mean(np.abs(fc_c[np.ix_(core_mask, core_mask)][iu_core])))
+        m["matrix_fc"] = float(np.mean(np.abs(fc_c[np.ix_(mat_mask, mat_mask)][iu_mat])))
+        records.append(m)
+
+    return {
+        "records": records,
+        "span_scaled": np.array([float(r["span_scaled"]) for r in records]),
+        "segregation": np.array([float(r["segregation"]) for r in records]),
+        "r_g1_awake": np.array([float(r["r_g1_awake"]) for r in records]),
+        "ev1_frac": np.array([float(r["ev1_frac"]) for r in records]),
+        "core_fc": np.array([float(r["core_fc"]) for r in records]),
+        "matrix_fc": np.array([float(r["matrix_fc"]) for r in records]),
+    }
+
+
+def plot_empirical_huang2024(emp: Dict[str, object]) -> plt.Figure:
+    """Plot CC0 OpenNeuro ds003171 FC gradients and macshine/corematrix CPB map."""
+    sm = emp["state_metrics"]
+    states = emp["states"]
+    cpb = np.asarray(emp["cpb_voxels"], dtype=np.float64)
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.0, 8.6))
+    fig.suptitle(
+        f"Empirical Propofol Gradients — OpenNeuro ds003171 ({emp['subject_id']}, "
+        f"{emp['n_parcels']} coarse parcels) & CALB1−PVALB",
+        fontsize=11.5,
+        fontweight="bold",
+    )
+
+    ax = axes[0, 0]
+    order = np.argsort(np.asarray(sm["restawake"]["g1"], dtype=np.float64))
+    colors = {"restawake": "#0f766e", "restlight": "#d97706", "restdeep": "#991b1b"}
+    for st in states:
+        g = np.asarray(sm[st]["g1_scaled"], dtype=np.float64)[order]
+        ax.plot(g, color=colors[st], alpha=0.85, linewidth=1.2, label=f"{STATE_LABELS[st]} (span={sm[st]['span_scaled']:.2f})")
+    ax.set_xlabel("Parcels sorted by Awake G1")
+    ax.set_ylabel("Scaled G1 loading")
+    ax.set_title("Principal FC Gradient Across Sedation")
+    ax.legend(frameon=False, fontsize=8)
+    ax.grid(alpha=0.25)
+
+    ax = axes[0, 1]
+    labels = [STATE_LABELS[s] for s in states]
+    x = np.arange(len(states))
+    seg = [float(sm[s]["segregation"]) for s in states]
+    ev1 = [float(sm[s]["ev1_frac"]) for s in states]
+    ax.bar(x - 0.18, seg, width=0.35, color="#0f766e", label="Pole segregation (intra−inter)")
+    ax.bar(x + 0.18, ev1, width=0.35, color="#7c3aed", label="EV1 variance fraction")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels)
+    ax.set_ylabel("Metric value")
+    ax.set_title("Gradient Segregation Collapse vs. EV1")
+    ax.legend(frameon=False, fontsize=8)
+    ax.grid(axis="y", alpha=0.25)
+
+    ax = axes[1, 0]
+    fc_diff = np.asarray(sm["restdeep"]["fc"]) - np.asarray(sm["restawake"]["fc"])
+    fc_diff_ord = fc_diff[np.ix_(order, order)]
+    im = ax.imshow(fc_diff_ord, cmap="RdBu_r", vmin=-0.5, vmax=0.5, aspect="auto")
+    ax.set_title("ΔFC (Deep − Awake), Sorted by Awake G1")
+    ax.set_xlabel("Parcel index (Awake G1 order)")
+    ax.set_ylabel("Parcel index (Awake G1 order)")
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+
+    ax = axes[1, 1]
+    ax.hist(cpb, bins=40, color="#2563eb", alpha=0.75, edgecolor="white", linewidth=0.4)
+    ax.axvline(0.0, color="#dc2626", linestyle="--", linewidth=1.3, label="Core (<0) / Matrix (>0)")
+    ax.set_xlabel("CALB1 − PVALB standardized expression")
+    ax.set_ylabel("Thalamic voxel count")
+    ax.set_title(f"Muller et al. (2020) Core-Matrix Map (n={cpb.size})")
+    ax.legend(frameon=False, fontsize=8)
+    ax.grid(alpha=0.25)
+
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
+    return fig
+
+
+def plot_tvb_core_matrix_sweep(
+    depth_grid: np.ndarray,
+    sim_res: Dict[str, object],
+) -> plt.Figure:
+    """Plot TVB ReducedWongWangExcInh core-vs-matrix propofol sweep."""
+    records = sim_res["records"]
+    g1_a = np.asarray(records[0]["g1"], dtype=np.float64)
+    order = np.argsort(g1_a)
+
+    fig, axes = plt.subplots(1, 3, figsize=(14.0, 4.3))
+    fig.suptitle(
+        "TVB ReducedWongWangExcInh — Selective Matrix-Thalamic Disruption Sweep",
+        fontsize=11.5,
+        fontweight="bold",
+    )
+
+    ax = axes[0]
+    ax.plot(depth_grid, sim_res["segregation"], "o-", color="#0f766e", linewidth=2.0, label="Pole segregation")
+    ax.plot(depth_grid, sim_res["r_g1_awake"], "s--", color="#7c3aed", linewidth=1.8, label="Corr(G1, G1_awake)")
+    ax.set_xlabel("Propofol matrix-disruption depth")
+    ax.set_ylabel("Value")
+    ax.set_title("Gradient Contraction & Realignment")
+    ax.legend(frameon=False, fontsize=8)
+    ax.grid(alpha=0.25)
+
+    ax = axes[1]
+    ax.plot(depth_grid, sim_res["core_fc"], "o-", color="#2563eb", linewidth=2.0, label="Core / unimodal |FC|")
+    ax.plot(depth_grid, sim_res["matrix_fc"], "s-", color="#dc2626", linewidth=2.0, label="Matrix / transmodal |FC|")
+    ax.set_xlabel("Propofol matrix-disruption depth")
+    ax.set_ylabel("Mean within-pole |FC|")
+    ax.set_title("Core Preservation vs. Matrix Collapse")
+    ax.legend(frameon=False, fontsize=8)
+    ax.grid(alpha=0.25)
+
+    ax = axes[2]
+    fc_a = np.asarray(records[0]["fc"], dtype=np.float64)[np.ix_(order, order)]
+    fc_d = np.asarray(records[-1]["fc"], dtype=np.float64)[np.ix_(order, order)]
+    tri = np.where(np.triu(np.ones_like(fc_a, dtype=bool), k=1), fc_d, fc_a)
+    im = ax.imshow(tri, cmap="RdBu_r", vmin=-0.8, vmax=0.8, aspect="equal")
+    ax.set_title("Sim FC: Awake (lower) vs. Deep (upper)")
+    ax.set_xlabel("DK-68 region (Awake G1 order)")
+    ax.set_ylabel("DK-68 region (Awake G1 order)")
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.92))
+    return fig

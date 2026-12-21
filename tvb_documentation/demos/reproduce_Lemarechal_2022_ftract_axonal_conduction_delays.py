@@ -1,0 +1,182 @@
+# ---
+# jupyter:
+#   jupytext:
+#     formats: ipynb,py:percent
+#     text_representation:
+#       extension: .py
+#       format_name: percent
+#       format_version: '1.3'
+#       jupytext_version: 1.19.5
+#   kernelspec:
+#     display_name: Python 3
+#     language: python
+#     name: python3
+# ---
+
+# %% [markdown]
+# # Reproducing Lemaréchal et al. (2022): F-TRACT Axonal Conduction Delays in TVB
+#
+# **Citation**: Lemaréchal, J.-D., Jedynak, M., Trebaul, L., et al. (F-TRACT Consortium, 2022).
+# *A brain atlas of axonal and synaptic delays based on modelling of cortico-cortical evoked potentials.*
+# **Brain**, 145(5), 1653–1667.
+# DOI: [10.1093/brain/awab362](https://doi.org/10.1093/brain/awab362)
+#
+# > **License Notice**: The *Brain* manuscript carries a **CC-BY-NC 4.0** license; **no manuscript
+# > figures are copied, embedded, or reproduced here**. All empirical data come exclusively from
+# > the **CC-BY 4.0** Zenodo dataset [`7015415`](https://zenodo.org/records/7015415) (`f-tract_v2112.zip`).
+#
+# ## Homogeneous Velocity vs. Empirical F-TRACT Delays
+# Standard whole-brain connectome models assign conduction delays via a single uniform velocity:
+# $\tau_{ij}^{\mathrm{homo}} = L_{ij} / v_0$ (with $v_0 \approx 3.9\ \mathrm{m/s}$).
+# F-TRACT directly measures heterogeneous inter-parcel axonal conduction delays $\tau_{ij}^{\mathrm{F\text{-}TRACT}}$
+# across human SEEG single-pulse stimulations, which we inject into TVB by setting effective
+# `tract_lengths` $L_{ij}^{\mathrm{eff}} = \tau_{ij}^{\mathrm{F\text{-}TRACT}} \cdot v_0$.
+#
+# ## Paper vs. Demo Scope
+# | Aspect | Lemaréchal et al. (2022) | This Demo |
+# |---|---|---|
+# | Delay atlas | Full multi-parcellation archive (`f-tract_v2112.zip`, 915 MB) | **HTTP-Range extraction** of 7 `Lausanne2008-33` (DK-68-aligned) CSV matrices (**118.5 KB total** — 7,720× smaller!) |
+# | Age stratification | `<15 y` vs. `≥15 y` whole-brain delay distributions | Both `ages_0_15` and `ages_15_100` delay & velocity matrices compared |
+# | Forward model | DCM-style single-edge CCEP fitting | Whole-brain TVB DK-68 **`JansenRit`** + **`PulseTrain`** + **`monitors.iEEG.from_region_gain`** + **`tvb.analyzers.extract_ccep_n1_latency`** |
+
+# %% [markdown]
+# ## 1. Fetch Compact F-TRACT `Lausanne2008-33` Matrices (`< 150 KB` via HTTP Range)
+
+# %%
+import os
+os.environ["TVB_SILENCE_GPU_WARNING"] = "1"
+
+import matplotlib.pyplot as plt
+import numpy as np
+from tvb.analyzers import extract_ccep_n1_latency
+from tvb.datatypes.connectivity import Connectivity
+from tvb.datatypes.equations import PulseTrain
+from tvb.datatypes.patterns import StimuliRegion
+from tvb.simulator import coupling, integrators, models, monitors, simulator
+from paper_reproductions import lemarechal2022 as l22
+
+ds = l22.load_lemarechal2022_dataset(seed=42, synthetic=False)
+stats = l22.summarize_ftract_atlas(ds)
+print(
+    f"Synthetic fallback: {ds['is_synthetic']} | "
+    f"Downloaded: {ds['bytes_downloaded'] / 1e3:.1f} KB (from 915 MB ZIP) | "
+    f"Valid DK-68 pairs: {int(stats['n_valid_pairs'])}"
+)
+print(
+    f"Adult (≥15 y): median delay={stats['adult_median_delay_ms']:.2f} ms "
+    f"(frac >20 ms = {100*stats['adult_frac_gt20ms']:.1f}%), "
+    f"median velocity={stats['adult_median_velocity_ms']:.2f} m/s, "
+    f"insula median delay={stats['insula_median_delay_ms']:.2f} ms | "
+    f"Child (<15 y): median delay={stats['child_median_delay_ms']:.2f} ms"
+)
+
+# %% [markdown]
+# ## 2. Competing TVB Delay Models: Constant `v = 3.9 m/s` vs. Empirical F-TRACT Delays
+#
+# We simulate single-pulse CCEP propagation in TVB **`JansenRit`** across 4 representative
+# left-hemisphere seed hubs (`l_insula`, `l_precentral`, `l_rostralmiddlefrontal`,
+# `l_middletemporal`), recording cortical responses with **`monitors.iEEG.from_region_gain`**
+# and extracting N1 latencies with **`tvb.analyzers.extract_ccep_n1_latency`**.
+
+# %%
+v_ref = 3.9
+base_conn = Connectivity.from_file("connectivity_68.zip")
+base_conn.configure()
+w_norm = base_conn.weights.copy()
+np.fill_diagonal(w_norm, 0.0)
+row_sums = w_norm.sum(axis=1, keepdims=True)
+w_norm = np.divide(w_norm, row_sums, out=np.zeros_like(w_norm), where=row_sums > 0)
+dk_labels = [str(l) for l in base_conn.region_labels]
+n_reg = base_conn.number_of_regions
+het_lengths = l22.build_heterogeneous_tract_lengths(base_conn.tract_lengths, ds["adult_delay_ms"], speed_ref=v_ref)
+
+seed_names = ("l_insula", "l_precentral", "l_rostralmiddlefrontal", "l_middletemporal")
+seed_indices = [next(i for i, l in enumerate(dk_labels) if nm in l.lower()) for nm in seed_names]
+stim_ms = 300.0
+sim_len_ms = 450.0
+ieeg_gain = np.eye(n_reg, dtype=np.float64)
+
+
+def _sim_ccep(lengths_mm: np.ndarray, seed_idx: int, amp: float) -> tuple:
+    conn = Connectivity(
+        weights=w_norm.copy(),
+        tract_lengths=np.array(lengths_mm, copy=True),
+        centres=np.array(base_conn.centres, copy=True),
+        region_labels=np.array(base_conn.region_labels, copy=True),
+        speed=np.array([v_ref]),
+    )
+    conn.configure()
+    w = np.zeros(n_reg, dtype=np.float64)
+    w[seed_idx] = 1.0
+    stimulus = StimuliRegion(
+        temporal=PulseTrain(parameters={"T": 1000.0, "tau": 2.5, "amp": amp, "onset": stim_ms}),
+        connectivity=conn,
+        weight=w,
+    )
+    mdl = models.JansenRit(
+        A=np.array([3.25]),
+        B=np.array([22.0]),
+        a=np.array([0.10]),
+        b=np.array([0.05]),
+        v0=np.array([6.0]),
+        mu=np.array([0.12]),
+        variables_of_interest=("y1", "y2"),
+    )
+    mon = monitors.iEEG.from_region_gain(gain=ieeg_gain, period=1.0, variables_of_interest=[0, 1])
+    sim = simulator.Simulator(
+        model=mdl,
+        connectivity=conn,
+        coupling=coupling.SigmoidalJansenRit(a=np.array([15.0])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(mon,),
+        stimulus=stimulus,
+        simulation_length=sim_len_ms,
+    )
+    sim.configure()
+    (t_arr, data_arr), = sim.run()
+    return t_arr, data_arr[:, 0, :, 0] - data_arr[:, 1, :, 0]
+
+
+def run_ccep_latencies(lengths_mm: np.ndarray, seed_idx: int) -> np.ndarray:
+    """Pulse one cortical hub (baseline-subtracted) and return simulated N1 latencies."""
+    t_arr, y_stim = _sim_ccep(lengths_mm, seed_idx, amp=2.5)
+    _, y_base = _sim_ccep(lengths_mm, seed_idx, amp=0.0)
+    evoked = y_stim - y_base
+    rng = np.random.default_rng(42)
+    floor = max(float(np.std(evoked)) * 1e-4, 1e-9)
+    res = extract_ccep_n1_latency(
+        t_arr,
+        evoked + floor * rng.standard_normal(evoked.shape),
+        stim_ms=stim_ms,
+        baseline_window_ms=(-80.0, -5.0),
+        n1_window_ms=(9.0, 95.0),
+        min_zscore=3.0,
+    )
+    return res["latency_ms"]
+
+
+lat_homo_list, lat_het_list, emp_list = [], [], []
+for si in seed_indices:
+    lat_homo_list.append(run_ccep_latencies(base_conn.tract_lengths, si))
+    lat_het_list.append(run_ccep_latencies(het_lengths, si))
+    emp_list.append(np.asarray(ds["adult_peak_ms"][si], dtype=np.float64))
+
+lat_homo = np.concatenate(lat_homo_list)
+lat_het = np.concatenate(lat_het_list)
+emp_peak = np.concatenate(emp_list)
+ok = np.isfinite(emp_peak) & np.isfinite(lat_homo) & np.isfinite(lat_het)
+if np.any(ok):
+    rmse_h = float(np.sqrt(np.mean((lat_homo[ok] - emp_peak[ok]) ** 2)))
+    rmse_f = float(np.sqrt(np.mean((lat_het[ok] - emp_peak[ok]) ** 2)))
+    print(f"Matched N1 pairs={int(ok.sum())} | RMSE homogeneous={rmse_h:.2f} ms | RMSE F-TRACT={rmse_f:.2f} ms")
+else:
+    print("No overlapping responder pairs passed N1 z-threshold.")
+
+# %% [markdown]
+# ## 3. Atlas Distributions & Simulated N1 Latency Benchmark
+
+# %%
+fig = l22.plot_lemarechal2022_results(
+    ds, stats, lat_homo, lat_het, emp_peak, is_synthetic=bool(ds["is_synthetic"])
+)
+plt.show()

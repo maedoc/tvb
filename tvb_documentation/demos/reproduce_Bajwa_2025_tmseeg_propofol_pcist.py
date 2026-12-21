@@ -1,0 +1,163 @@
+# ---
+# jupyter:
+#   jupytext:
+#     formats: ipynb,py:percent
+#     text_representation:
+#       extension: .py
+#       format_name: percent
+#       format_version: '1.3'
+#       jupytext_version: 1.19.5
+#   kernelspec:
+#     display_name: Python 3
+#     language: python
+#     name: python3
+# ---
+
+# %% [markdown]
+# # Reproducing Bajwa et al. (2025): Propofol Sedation & Perturbational Complexity (`PCIst`)
+#
+# **Citation**: Bajwa, I. J., Nilsen, A. S., Skukies, R., Aamodt, A., Ernst, G., Storm, J. F.,
+# & Juel, B. E. (2025). *A repeated awakening study exploring the capacity of complexity measures
+# to capture dreaming during propofol sedation.* **Scientific Reports**, 15, 32746.
+# DOI: [10.1038/s41598-025-12695-z](https://doi.org/10.1038/s41598-025-12695-z)
+# (Paper **CC-BY 4.0**; OpenNeuro [`ds005620`](https://openneuro.org/datasets/ds005620) **CC0 1.0**).
+#
+# ## Biophysical Mechanism: GABA_A Prolongation Collapses `PCIst`
+# Propofol potentiates GABA_A-mediated inhibition, lengthening the inhibitory postsynaptic potential
+# decay time constant ($\tau_i = 1/b$) and increasing inhibitory synaptic gain ($B$) in the
+# Jansen–Rit cortical column:
+#
+# $$\ddot{y}_2 = B\,b\,S(C_3 y_0) - 2b\,\dot{y}_2 - b^2 y_2.$$
+#
+# Lowering $b$ (50 → 20 s⁻¹, i.e., `0.050 → 0.020 ms⁻¹`) and elevating $B$ pushes the coupled
+# whole-brain network from rich, spatially differentiated propagating TMS-evoked waves (high `PCIst`)
+# toward stereotyped low-complexity slow waves (collapsed `PCIst`).
+#
+# ## Paper vs. Demo Scope
+# | Aspect | Bajwa et al. (2025) | This Demo |
+# |---|---|---|
+# | Empirical TMS-EEG | 20 healthy subjects, 64-ch 5 kHz (~770 MB/run), ~200 TMS pulses cleaned via ICA/SOUND/SSP-SIR | **Paired awake/propofol HTTP-Range slices** from `ds005620` `sub-1016` (5.5 s each, **~14.1 MB total**, 3 TMS pulses/condition, bad-channel & artifact blanking) |
+# | Complexity metric | `PCIst` (Comolatti et al. 2019) + LZc | Native **`tvb.analyzers.complexity.compute_pcist`** |
+# | Mechanistic model | Empirical finding (no whole-brain simulation) | TVB DK-68 **`JansenRit`** + **`PulseTrain`** + **`monitors.EEG.from_region_gain`** sweep over GABA_A decay rate `b` |
+# | Caveat | Full-run cleaned averages show wake > propofol `PCIst` | Uncleaned 3-pulse raw slices carry residual slow-wave/TMS decay SNR; the TVB model reproduces the canonical wake → propofol `PCIst` collapse |
+
+# %% [markdown]
+# ## 1. Fetch Paired Awake vs. Propofol TMS-EEG Slices (`ds005620`, `< 15 MB`)
+
+# %%
+import os
+os.environ["TVB_SILENCE_GPU_WARNING"] = "1"
+
+import matplotlib.pyplot as plt
+import numpy as np
+from tvb.datatypes.connectivity import Connectivity
+from tvb.datatypes.equations import PulseTrain
+from tvb.datatypes.patterns import StimuliRegion
+from tvb.simulator import coupling, integrators, models, monitors, simulator
+from paper_reproductions import bajwa2025 as b25
+
+ds = b25.load_bajwa2025_dataset(seed=42, synthetic=False)
+emp_aw = b25.compute_tep_metrics(ds["awake_evoked"], ds["times_ms"])
+emp_sd = b25.compute_tep_metrics(ds["propofol_evoked"], ds["times_ms"])
+
+print(
+    f"Synthetic fallback: {ds['is_synthetic']} | "
+    f"Participants metadata: {ds['n_subjects_meta']} | "
+    f"Downloaded: {ds['bytes_downloaded'] / 1e6:.2f} MB | "
+    f"Pulses: {ds['n_pulses']}"
+)
+print(
+    f"Empirical 3-pulse raw slice (no ICA/SOUND): "
+    f"awake ch={emp_aw['evoked'].shape[0]}, PCIst={emp_aw['pcist']:.2f} | "
+    f"propofol ch={emp_sd['evoked'].shape[0]}, PCIst={emp_sd['pcist']:.2f}"
+)
+
+# %% [markdown]
+# ## 2. TVB Whole-Brain `JansenRit` + `PulseTrain` + `monitors.EEG.from_region_gain`
+#
+# We construct a 68-region Desikan–Killiany connectome (`connectivity_68.zip`), place a
+# smooth 64-sensor upper-hemisphere EEG leadfield (`monitors.EEG.from_region_gain`), apply a
+# focal single-pulse TMS `PulseTrain` to left motor cortex (`l_precentral`), and sweep the
+# Jansen–Rit GABA_A inhibitory rate `b` (`0.050 → 0.020 ms⁻¹`) and gain `B` (`22 → 36 mV`).
+
+# %%
+conn = Connectivity.from_file("connectivity_68.zip")
+w_norm = conn.weights.copy()
+np.fill_diagonal(w_norm, 0.0)
+row_sums = w_norm.sum(axis=1, keepdims=True)
+conn.weights = np.divide(w_norm, row_sums, out=np.zeros_like(w_norm), where=row_sums > 0)
+conn.speed = np.array([3.9])
+conn.configure()
+
+n_reg = conn.number_of_regions
+labels = [str(l) for l in conn.region_labels]
+stim_idx = next(i for i, l in enumerate(labels) if "l_precentral" in l.lower())
+eeg_gain = b25.build_spherical_eeg_gain(conn.centres, n_sensors=64)
+
+weight = np.zeros(n_reg, dtype=np.float64)
+weight[stim_idx] = 1.0
+stim_ms = 600.0
+sim_len_ms = 1050.0
+
+
+def _sim_jr_eeg(b_ms: float, B_mv: float, amp: float) -> tuple:
+    eqn = PulseTrain(parameters={"T": 2000.0, "tau": 3.0, "amp": amp, "onset": stim_ms})
+    stimulus = StimuliRegion(temporal=eqn, connectivity=conn, weight=weight)
+    mdl = models.JansenRit(
+        A=np.array([3.25]),
+        B=np.array([B_mv]),
+        a=np.array([0.10]),
+        b=np.array([b_ms]),
+        v0=np.array([6.0]),
+        mu=np.array([0.12]),
+        variables_of_interest=("y1", "y2"),
+    )
+    mon = monitors.EEG.from_region_gain(gain=eeg_gain, period=4.0, variables_of_interest=[0, 1])
+    sim = simulator.Simulator(
+        model=mdl,
+        connectivity=conn,
+        coupling=coupling.SigmoidalJansenRit(a=np.array([12.0])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(mon,),
+        stimulus=stimulus,
+        simulation_length=sim_len_ms,
+    )
+    sim.configure()
+    (t_arr, data_arr), = sim.run()
+    # Pyramidal membrane potential proxy: PSP_exc (y1) - PSP_inh (y2)
+    return t_arr, (data_arr[:, 0, :, 0] - data_arr[:, 1, :, 0]).T
+
+
+def run_tms_state(b_ms: float, B_mv: float, seed: int = 42) -> dict:
+    """Run paired stimulated/baseline Jansen-Rit TMS trials and score PCIst."""
+    t_arr, eeg_stim = _sim_jr_eeg(b_ms, B_mv, amp=2.5)
+    _, eeg_base = _sim_jr_eeg(b_ms, B_mv, amp=0.0)
+    evoked = eeg_stim - eeg_base
+    sd = max(float(np.std(evoked[:, t_arr >= stim_ms + 10.0])), 1e-9)
+    rng = np.random.default_rng(seed)
+    evoked_noisy = evoked + rng.normal(0.0, 0.015 * sd, size=evoked.shape)
+    metrics = b25.compute_tep_metrics(evoked_noisy, t_arr, stim_ms=stim_ms)
+    metrics["b_ms"] = b_ms
+    metrics["B_mv"] = B_mv
+    return metrics
+
+
+state_grid = [
+    (0.050, 22.0),  # Awake baseline
+    (0.042, 25.0),  # Light sedation
+    (0.035, 28.0),  # Moderate sedation
+    (0.028, 31.5),  # Deep sedation
+    (0.022, 35.0),  # Propofol slow-wave state
+]
+sim_states = [run_tms_state(b_ms, B_mv, seed=42) for b_ms, B_mv in state_grid]
+for s in sim_states:
+    print(f"b={s['b_ms']*1000:4.1f} s⁻¹ | B={s['B_mv']:4.1f} mV | TVB PCIst={s['pcist']:.2f} | peak GFP={s['gfp'].max():.3f}")
+
+# %% [markdown]
+# ## 3. Empirical TEPs vs. TVB `PCIst` Collapse Across Sedation Depth
+
+# %%
+fig = b25.plot_bajwa2025_results(
+    emp_aw, emp_sd, sim_states, is_synthetic=bool(ds["is_synthetic"])
+)
+plt.show()
