@@ -185,7 +185,7 @@ def test_live_gui(mcp_bin: str, gui_bin: str):
     print("[3/3] Testing tvb-mcp live copilot with tvb-studio GUI...")
     tmp = tempfile.mkdtemp(prefix="tvb_mcp_gui_")
     gui_proc = subprocess.Popen(
-        [gui_bin, "--storage", tmp],
+        [gui_bin, "--headless", "--storage", tmp],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

@@ -229,7 +229,7 @@ class StudioApp {
 
   // Called right after ImGui_ImplOpenGL3_RenderDrawData and before SDL_GL_SwapWindow
   // so tvb-mcp can capture exact rendered OpenGL screenshots safely.
-  void capture_pending_gl_snapshot(int fb_w, int fb_h);
+  void capture_pending_gl_snapshot(int fb_w, int fb_h, bool from_fbo = false);
 
   // Triggered by main loop / headless self-test to switch programmatically.
   void set_workspace(ui::WorkspaceId ws);

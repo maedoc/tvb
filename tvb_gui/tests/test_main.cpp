@@ -1979,10 +1979,10 @@ TVB_TEST(granular_from_scratch_pipeline) {
   tvb::workbench::WorkbenchSession wb;
   wb.bind_project(&dao, proj.id, &jm);
 
-  // 1. Verify exact registered tool count (39) and workflow count (9) + valid param specs
+  // 1. Verify exact registered tool count (41) and workflow count (9) + valid param specs
   const auto all_tools = wb.list_tools();
   const auto all_wfs = wb.list_workflows();
-  CHECK(all_tools.size() == 39u);
+  CHECK(all_tools.size() == 41u);
   CHECK(all_wfs.size() == 9u);
   for (const auto& t : all_tools) {
     for (const auto& p : t.params) {
@@ -3875,6 +3875,129 @@ TVB_TEST(ux_wave1_visibility_presets_and_workflows) {
       }
       CHECK(c != nullptr && c->state == tvb::workbench::CellState::Clean);
     }
+  }
+}
+
+TVB_TEST(ux_wave2_ts_inspect_compare_overlay_and_orbits) {
+  const fs::path tmp = fresh_temp_dir("ux_wave2");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+  tvb_gui::app::JobManager jm;
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, &jm);
+
+  // 1. Pipe-union datatype_matches_filter
+  CHECK(tvb::workbench::datatype_matches_filter("PosteriorResult", "PosteriorResult|MatrixAnalysis|TimeSeries"));
+  CHECK(tvb::workbench::datatype_matches_filter("CorrelationCoefficients", "PosteriorResult|MatrixAnalysis|TimeSeries"));
+  CHECK(tvb::workbench::datatype_matches_filter("TimeSeriesRegion", "PosteriorResult|MatrixAnalysis|TimeSeries"));
+  CHECK(!tvb::workbench::datatype_matches_filter("Connectivity", "PosteriorResult|MatrixAnalysis|TimeSeries"));
+
+  // 2. dyn.phase_plane_2d orbit_seeds markers & badge
+  {
+    auto r_pp = wb.invoke_tool("dyn.phase_plane_2d", {
+        {"model", "Generic2dOscillator"},
+        {"orbit_seeds", nlohmann::json::array({{0.5, -0.2}, {-1.0, 0.4}})},
+    });
+    if (!r_pp.ok) std::cerr << "  pp orbit err: " << r_pp.error << "\n";
+    CHECK(r_pp.ok);
+    CHECK(!r_pp.scenes.empty());
+    bool has_s1 = false, has_s2 = false, has_badge = false;
+    for (const auto& m : r_pp.scenes[0].markers) {
+      if (m.label == "S1") has_s1 = true;
+      if (m.label == "S2") has_s2 = true;
+    }
+    for (const auto& b : r_pp.scenes[0].badges) {
+      if (b.label == "Orbits" && b.value == "2") has_badge = true;
+    }
+    CHECK(has_s1 && has_s2 && has_badge);
+  }
+
+  // 3. Build 2 synthetic simulations + 2 Fourier analyses for ts.inspect & compare.overlay
+  auto r_kit = wb.invoke_tool("data.create_synthetic_kit", {});
+  CHECK(r_kit.ok);
+  auto r_sim1 = wb.invoke_tool("sim.run_mosaic", {{"length_ms", 100.0}});
+  CHECK(r_sim1.ok && !r_sim1.created_gids.empty());
+  const std::string ts1_gid = r_sim1.created_gids[0];
+  auto r_m2 = wb.invoke_tool("mosaic.configure", {{"model", "Generic2dOscillator"}, {"coupling", 0.28}, {"length_ms", 100.0}});
+  CHECK(r_m2.ok);
+  auto r_sim2 = wb.invoke_tool("sim.run_mosaic", {{"mosaic_gid", r_m2.payload.value("mosaic_gid", std::string())}, {"length_ms", 100.0}});
+  CHECK(r_sim2.ok && !r_sim2.created_gids.empty());
+  const std::string ts2_gid = r_sim2.created_gids[0];
+
+  // ts.inspect in all 3 view modes
+  for (const char* vm : {"Stacked", "Overlaid", "CarpetHeatmap"}) {
+    auto r_ti = wb.invoke_tool("ts.inspect", {
+        {"ts_gid", ts2_gid},
+        {"view_mode", vm},
+        {"region_filter", "0,1,2,3"},
+        {"zscore", true},
+    });
+    if (!r_ti.ok) std::cerr << "  ts.inspect " << vm << " err: " << r_ti.error << "\n";
+    CHECK(r_ti.ok);
+    CHECK(r_ti.scenes.size() == 2u);
+    CHECK(!r_ti.scenes[0].badges.empty());
+    CHECK(r_ti.scenes[1].tab_label == "Regional RMS");
+  }
+
+  // compare.overlay TimeSeries
+  {
+    auto r_ct = wb.invoke_tool("compare.overlay", {
+        {"mode", "TimeSeries"},
+        {"item_a_gid", ts1_gid},
+        {"item_b_gid", ts2_gid},
+        {"spatial_mean", true},
+        {"normalize", false},
+    });
+    if (!r_ct.ok) std::cerr << "  cmp TS err: " << r_ct.error << "\n";
+    CHECK(r_ct.ok && !r_ct.scenes.empty());
+    CHECK(r_ct.payload.value("family", std::string()) == "TimeSeries");
+    bool has_r = false;
+    for (const auto& b : r_ct.scenes[0].badges) if (b.label == "Pearson r") has_r = true;
+    CHECK(has_r);
+  }
+
+  // compare.overlay Spectra (Fourier PSDs)
+  auto r_f1 = wb.invoke_tool("analyze.run", {{"kind", "fourier"}, {"ts_gid", ts1_gid}});
+  auto r_f2 = wb.invoke_tool("analyze.run", {{"kind", "fourier"}, {"ts_gid", ts2_gid}});
+  CHECK(r_f1.ok && !r_f1.created_gids.empty() && r_f2.ok && !r_f2.created_gids.empty());
+  {
+    auto r_cs = wb.invoke_tool("compare.overlay", {
+        {"mode", "Spectra"},
+        {"item_a_gid", r_f1.created_gids[0]},
+        {"item_b_gid", r_f2.created_gids[0]},
+    });
+    if (!r_cs.ok) std::cerr << "  cmp Spectra err: " << r_cs.error << "\n";
+    CHECK(r_cs.ok && !r_cs.scenes.empty());
+    CHECK(r_cs.payload.value("family", std::string()) == "Spectra");
+    bool has_r = false;
+    for (const auto& b : r_cs.scenes[0].badges) if (b.label == "Pearson r") has_r = true;
+    CHECK(has_r);
+  }
+
+  // compare.overlay Posteriors (Laplace vs Pathfinder)
+  auto r_b1 = wb.invoke_tool("fit.bayesian_posterior", {
+      {"model", "Generic2dOscillator"}, {"method", "Laplace"}, {"n_draws", 40},
+      {"max_iters", 15}, {"n_nodes", 4}, {"n_steps", 32}, {"seed", 11},
+  });
+  auto r_b2 = wb.invoke_tool("fit.bayesian_posterior", {
+      {"model", "Generic2dOscillator"}, {"method", "Pathfinder"}, {"n_draws", 40},
+      {"max_iters", 15}, {"n_nodes", 4}, {"n_steps", 32}, {"seed", 22},
+  });
+  CHECK(r_b1.ok && !r_b1.created_gids.empty() && r_b2.ok && !r_b2.created_gids.empty());
+  {
+    auto r_cp = wb.invoke_tool("compare.overlay", {
+        {"mode", "Posteriors"},
+        {"item_a_gid", r_b1.created_gids[0]},
+        {"item_b_gid", r_b2.created_gids[0]},
+    });
+    if (!r_cp.ok) std::cerr << "  cmp Post err: " << r_cp.error << "\n";
+    CHECK(r_cp.ok && r_cp.scenes.size() == 2u);
+    CHECK(r_cp.scenes[0].tab_label == "90% CI Forest");
+    CHECK(r_cp.scenes[1].tab_label == "Marginal KDE");
+    bool has_w1 = false;
+    for (const auto& b : r_cp.scenes[1].badges) if (b.label == "W1") has_w1 = true;
+    CHECK(has_w1);
   }
 }
 

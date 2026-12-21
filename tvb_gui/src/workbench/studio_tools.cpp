@@ -4994,4 +4994,966 @@ ToolResult run_compare_diff(const WorkbenchContext& ctx, const nlohmann::json& r
   return res;
 }
 
+// ---------------------------------------------------------------------------
+// Wave 2 (P1-B): ts.inspect — Interactive TimeSeries Region & Window Explorer
+// ---------------------------------------------------------------------------
+
+ToolSpec spec_ts_inspect() {
+  ToolSpec s;
+  s.id = "ts.inspect";
+  s.title = "Explore TimeSeries Channels & Window";
+  s.category = "analyze";
+  s.description =
+      "Interactively inspect TimeSeries channels/regions, state variables, time windows, "
+      "and per-channel z-scoring in Stacked, Overlaid, or CarpetHeatmap view with Regional RMS.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"ts_gid", "TimeSeries", ParamKind::DatatypeRef, "Source TimeSeries GID (empty = latest)", "", 0, 0, false, {}, "TimeSeries"},
+      {"view_mode", "View Mode", ParamKind::Enum, "Waveform or carpet heatmap layout", "Stacked", 0, 0, false,
+       {"Stacked", "Overlaid", "CarpetHeatmap"}, ""},
+      {"state_var", "State Variable", ParamKind::Int, "State variable index", 0, 0, 15, true, {}, ""},
+      {"first_channel", "First Channel", ParamKind::Int, "Starting region/channel index", 0, 0, 128, true, {}, ""},
+      {"max_channels", "Max Channels", ParamKind::Int, "Maximum channels to plot", 12, 1, 64, true, {}, ""},
+      {"region_filter", "Region Filter", ParamKind::String, "Comma-separated indices (e.g. '0,3,7') or label substring (e.g. 'L.')", "", 0, 0, false, {}, ""},
+      {"t_start_ms", "Start (ms)", ParamKind::Float, "Window start time (ms)", 0.0, 0.0, 60000.0, true, {}, ""},
+      {"t_end_ms", "End (ms, 0=full)", ParamKind::Float, "Window end time (ms; 0 = full series)", 0.0, 0.0, 60000.0, true, {}, ""},
+      {"zscore", "Per-Channel Z-Score", ParamKind::Bool, "Normalize each channel to zero mean and unit std", false, 0, 0, false, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_ts_inspect(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "ts.inspect";
+  try {
+    require_dao(ctx, "ts.inspect");
+    const std::string ts_gid = resolve_gid_or_latest(
+        *ctx.dao, ctx.project_id, req.value("ts_gid", std::string()), "TimeSeries");
+    auto ts_opt = ctx.dao->load_timeseries(ts_gid);
+    if (!ts_opt) throw std::runtime_error("Could not load TimeSeries " + ts_gid);
+    const auto& ts = *ts_opt;
+
+    const int64_t T = ts.shape[0];
+    const int64_t V = std::max<int64_t>(1, ts.shape[1]);
+    const int64_t S = std::max<int64_t>(1, ts.shape[2]);
+    const int64_t M = std::max<int64_t>(1, ts.shape[3]);
+    if (T < 2 || ts.data.empty()) {
+      throw std::runtime_error("TimeSeries has fewer than 2 samples.");
+    }
+
+    const std::string view_mode = req.value("view_mode", std::string("Stacked"));
+    const int svar = std::clamp(req.value("state_var", 0), 0, static_cast<int>(V - 1));
+    const int first_ch = std::clamp(req.value("first_channel", 0), 0, static_cast<int>(S - 1));
+    const int max_ch = std::clamp(req.value("max_channels", 12), 1, static_cast<int>(S));
+    const std::string filter_raw = req.value("region_filter", std::string());
+    const bool zscore = req.value("zscore", false);
+    const double dt_ms = (ts.sample_period > 0.0 && std::isfinite(ts.sample_period)) ? ts.sample_period : 1.0;
+    const double t_origin = std::isfinite(ts.start_time) ? ts.start_time : 0.0;
+    const double t_last = t_origin + static_cast<double>(T - 1) * dt_ms;
+    const double req_t0 = req.value("t_start_ms", 0.0);
+    const double req_t1 = req.value("t_end_ms", 0.0);
+    const double win_t0 = std::clamp(req_t0, t_origin, t_last);
+    const double win_t1 = (req_t1 > win_t0) ? std::min(req_t1, t_last) : t_last;
+
+    int64_t i0 = std::clamp(static_cast<int64_t>(std::floor((win_t0 - t_origin) / dt_ms)), int64_t{0}, T - 2);
+    int64_t i1 = std::clamp(static_cast<int64_t>(std::ceil((win_t1 - t_origin) / dt_ms)), i0 + 1, T - 1);
+    const int64_t n_win = i1 - i0 + 1;
+    const int64_t stride = std::max<int64_t>(1, n_win / 1200);
+
+    auto lower_ascii = [](std::string s) {
+      std::transform(s.begin(), s.end(), s.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      return s;
+    };
+    auto ch_label = [&](int c) -> std::string {
+      if (static_cast<size_t>(c) < ts.space_labels.size() && !ts.space_labels[static_cast<size_t>(c)].empty()) {
+        return ts.space_labels[static_cast<size_t>(c)];
+      }
+      return "R" + std::to_string(c);
+    };
+
+    std::vector<int> sel_channels;
+    if (!filter_raw.empty()) {
+      // Check if comma/space-separated integers first
+      bool all_int = true;
+      std::vector<int> parsed_ids;
+      size_t pos = 0;
+      while (pos <= filter_raw.size()) {
+        const size_t sep = filter_raw.find_first_of(",; ", pos);
+        const std::string tok = (sep == std::string::npos) ? filter_raw.substr(pos) : filter_raw.substr(pos, sep - pos);
+        if (!tok.empty()) {
+          char* ep = nullptr;
+          const long v = std::strtol(tok.c_str(), &ep, 10);
+          if (ep == tok.c_str() || *ep != '\0') {
+            all_int = false;
+            break;
+          }
+          if (v >= 0 && v < S) parsed_ids.push_back(static_cast<int>(v));
+        }
+        if (sep == std::string::npos) break;
+        pos = sep + 1;
+      }
+      if (all_int && !parsed_ids.empty()) {
+        std::set<int> seen;
+        for (int idx : parsed_ids) {
+          if (seen.insert(idx).second && static_cast<int>(sel_channels.size()) < max_ch) {
+            sel_channels.push_back(idx);
+          }
+        }
+      } else {
+        const std::string q = lower_ascii(filter_raw);
+        for (int c = 0; c < static_cast<int>(S) && static_cast<int>(sel_channels.size()) < max_ch; ++c) {
+          if (lower_ascii(ch_label(c)).find(q) != std::string::npos) {
+            sel_channels.push_back(c);
+          }
+        }
+      }
+    }
+    if (sel_channels.empty()) {
+      for (int c = first_ch; c < static_cast<int>(S) && static_cast<int>(sel_channels.size()) < max_ch; ++c) {
+        sel_channels.push_back(c);
+      }
+    }
+
+    auto read_sample = [&](int64_t t, int c) -> double {
+      const size_t idx = static_cast<size_t>(((t * V + svar) * S + c) * M + 0);
+      if (idx >= ts.data.size()) return 0.0;
+      const double v = static_cast<double>(ts.data[idx]);
+      return std::isfinite(v) ? v : 0.0;
+    };
+
+    // Per-channel stats over selected window (across ALL S regions for Regional RMS scene)
+    std::vector<double> reg_xs(static_cast<size_t>(S), 0.0);
+    std::vector<double> reg_rms(static_cast<size_t>(S), 0.0);
+    std::vector<double> reg_mean(static_cast<size_t>(S), 0.0);
+    std::vector<double> reg_std(static_cast<size_t>(S), 0.0);
+    double global_sq = 0.0;
+    int64_t global_cnt = 0;
+    int top_rms_ch = 0;
+    double top_rms_val = -1.0;
+
+    for (int c = 0; c < static_cast<int>(S); ++c) {
+      reg_xs[static_cast<size_t>(c)] = static_cast<double>(c);
+      double sum = 0.0, sq = 0.0;
+      int64_t cnt = 0;
+      for (int64_t t = i0; t <= i1; ++t) {
+        const double v = read_sample(t, c);
+        sum += v;
+        sq += v * v;
+        ++cnt;
+      }
+      const double mean = sum / static_cast<double>(std::max<int64_t>(1, cnt));
+      const double rms = std::sqrt(sq / static_cast<double>(std::max<int64_t>(1, cnt)));
+      const double var = std::max(0.0, sq / static_cast<double>(std::max<int64_t>(1, cnt)) - mean * mean);
+      reg_mean[static_cast<size_t>(c)] = mean;
+      reg_rms[static_cast<size_t>(c)] = rms;
+      reg_std[static_cast<size_t>(c)] = std::sqrt(var);
+      global_sq += sq;
+      global_cnt += cnt;
+      if (rms > top_rms_val) {
+        top_rms_val = rms;
+        top_rms_ch = c;
+      }
+    }
+    const double global_rms = std::sqrt(global_sq / static_cast<double>(std::max<int64_t>(1, global_cnt)));
+    const double fs_hz = 1000.0 / dt_ms;
+    const std::string svar_lbl = (static_cast<size_t>(svar) < ts.svar_labels.size() &&
+                                  !ts.svar_labels[static_cast<size_t>(svar)].empty())
+                                     ? ts.svar_labels[static_cast<size_t>(svar)]
+                                     : ("v" + std::to_string(svar));
+
+    auto fmt_num = [](double v, int prec = 2) -> std::string {
+      char buf[64];
+      std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
+      return buf;
+    };
+    std::vector<PlotBadge> common_badges = {
+        {"Channels", std::to_string(sel_channels.size()) + "/" + std::to_string(S), 0x38BDF8FFu},
+        {"Var", svar_lbl, 0xA78BFAFFu},
+        {"Window", fmt_num(win_t0, 0) + ".." + fmt_num(win_t1, 0) + "ms", 0x94A3B8FFu},
+        {"Fs", fmt_num(fs_hz, 0) + " Hz", 0x34D399FFu},
+        {"RMS", fmt_num(global_rms, 3), 0xF59E0BFFu},
+    };
+
+    static const uint32_t kCols[8] = {
+        0x38BDF8FFu, 0xF59E0BFFu, 0x34D399FFu, 0xF43F5EFFu,
+        0xA78BFAFFu, 0x22D3EEFFu, 0xFB923CFFu, 0xE879F9FFu,
+    };
+
+    // Scene 1: Traces (Stacked / Overlaid) or CarpetHeatmap
+    if (view_mode == "CarpetHeatmap") {
+      std::vector<double> t_bins;
+      for (int64_t t = i0; t <= i1; t += stride) {
+        t_bins.push_back(t_origin + static_cast<double>(t) * dt_ms);
+      }
+      const int rows = static_cast<int>(sel_channels.size());
+      const int cols = static_cast<int>(t_bins.size());
+      std::vector<double> mat(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0);
+      for (int r = 0; r < rows; ++r) {
+        const int c = sel_channels[static_cast<size_t>(r)];
+        const double mu = reg_mean[static_cast<size_t>(c)];
+        const double sd = std::max(1e-8, reg_std[static_cast<size_t>(c)]);
+        for (int j = 0; j < cols; ++j) {
+          const int64_t t = i0 + static_cast<int64_t>(j) * stride;
+          const double raw = read_sample(t, c);
+          mat[static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(j)] =
+              zscore ? ((raw - mu) / sd) : raw;
+        }
+      }
+      Plot2DScene sc = make_heatmap_scene(
+          "ts_carpet",
+          "TimeSeries Carpet (" + svar_lbl + (zscore ? ", Z-scored" : "") + ")",
+          "Time (ms)", "Selected Channel Row", rows, cols, mat, /*diverging=*/zscore);
+      sc.tab_label = "Carpet";
+      sc.x_min = t_bins.front();
+      sc.x_max = std::max(t_bins.front() + dt_ms, t_bins.back());
+      sc.y_min = 0.0;
+      sc.y_max = static_cast<double>(std::max(1, rows));
+      sc.badges = common_badges;
+      res.scenes.push_back(std::move(sc));
+    } else {
+      Plot2DScene sc;
+      sc.id = "ts_traces";
+      sc.tab_label = "Traces";
+      sc.title = "TimeSeries Explorer — " + view_mode + " (" + svar_lbl + (zscore ? ", Z" : "") + ")";
+      sc.x_label = "Time (ms)";
+      sc.y_label = (view_mode == "Stacked") ? "Channel + Offset" : (zscore ? "Z-score" : "Amplitude");
+      sc.badges = common_badges;
+
+      // Compute robust vertical step for Stacked view
+      double offset_step = 1.0;
+      if (view_mode == "Stacked") {
+        if (zscore) {
+          offset_step = 3.2;
+        } else {
+          std::vector<double> sds;
+          for (int c : sel_channels) sds.push_back(reg_std[static_cast<size_t>(c)]);
+          std::sort(sds.begin(), sds.end());
+          const double med_sd = sds.empty() ? 0.0 : sds[sds.size() / 2];
+          offset_step = (med_sd > 1e-6) ? (2.8 * med_sd) : std::max(0.5, global_rms * 2.0);
+        }
+      }
+
+      double ymin = std::numeric_limits<double>::infinity();
+      double ymax = -std::numeric_limits<double>::infinity();
+      for (size_t pi = 0; pi < sel_channels.size(); ++pi) {
+        const int c = sel_channels[pi];
+        const double mu = reg_mean[static_cast<size_t>(c)];
+        const double sd = std::max(1e-8, reg_std[static_cast<size_t>(c)]);
+        const double y_off = (view_mode == "Stacked")
+                                 ? (static_cast<double>(sel_channels.size() - 1 - pi) * offset_step)
+                                 : 0.0;
+        PlotPolyline pl;
+        pl.label = (pi < 12u) ? ch_label(c) : "";
+        pl.color_rgba = kCols[pi % 8];
+        pl.width = 1.45f;
+        for (int64_t t = i0; t <= i1; t += stride) {
+          const double raw = read_sample(t, c);
+          const double val = zscore ? ((raw - mu) / sd) : (view_mode == "Stacked" ? (raw - mu) : raw);
+          const double yv = val + y_off;
+          pl.xs.push_back(t_origin + static_cast<double>(t) * dt_ms);
+          pl.ys.push_back(yv);
+          ymin = std::min(ymin, yv);
+          ymax = std::max(ymax, yv);
+        }
+        if (pl.xs.size() >= 2u) sc.polylines.push_back(std::move(pl));
+      }
+      sc.x_min = t_origin + static_cast<double>(i0) * dt_ms;
+      sc.x_max = std::max(sc.x_min + dt_ms, t_origin + static_cast<double>(i1) * dt_ms);
+      if (!std::isfinite(ymin) || ymax <= ymin) {
+        sc.y_min = -1.0;
+        sc.y_max = 1.0;
+      } else {
+        const double pad = 0.08 * (ymax - ymin);
+        sc.y_min = ymin - pad;
+        sc.y_max = ymax + pad;
+      }
+      res.scenes.push_back(std::move(sc));
+    }
+
+    // Scene 2: Regional RMS & Mean profile across ALL S regions
+    {
+      Plot2DScene sc;
+      sc.id = "ts_regional_rms";
+      sc.tab_label = "Regional RMS";
+      sc.title = "Regional RMS & Mean (" + svar_lbl + ")";
+      sc.x_label = "Region Index";
+      sc.y_label = "Amplitude";
+      sc.badges = {
+          {"Top Region", ch_label(top_rms_ch), 0xF59E0BFFu},
+          {"Top RMS", fmt_num(top_rms_val, 3), 0x38BDF8FFu},
+          {"Regions", std::to_string(S), 0x94A3B8FFu},
+      };
+      PlotPolyline pl_rms;
+      pl_rms.label = "RMS";
+      pl_rms.xs = reg_xs;
+      pl_rms.ys = reg_rms;
+      pl_rms.color_rgba = 0x38BDF8FFu;
+      pl_rms.width = 1.9f;
+      PlotPolyline pl_mean;
+      pl_mean.label = "Mean";
+      pl_mean.xs = reg_xs;
+      pl_mean.ys = reg_mean;
+      pl_mean.color_rgba = 0xF59E0BFFu;
+      pl_mean.width = 1.4f;
+      pl_mean.dashed = true;
+      sc.polylines.push_back(std::move(pl_rms));
+      sc.polylines.push_back(std::move(pl_mean));
+
+      PlotMarker mk_top;
+      mk_top.label = ch_label(top_rms_ch);
+      mk_top.detail = "Highest RMS = " + fmt_num(top_rms_val, 4);
+      mk_top.x = static_cast<double>(top_rms_ch);
+      mk_top.y = top_rms_val;
+      mk_top.shape = "diamond";
+      mk_top.color_rgba = 0xF43F5EFFu;
+      mk_top.size = 6.0f;
+      sc.markers.push_back(std::move(mk_top));
+
+      double rmin = 0.0, rmax = std::max(1e-6, top_rms_val);
+      for (double m : reg_mean) {
+        rmin = std::min(rmin, m);
+        rmax = std::max(rmax, m);
+      }
+      const double rpad = 0.12 * std::max(1e-6, rmax - rmin);
+      sc.x_min = -0.5;
+      sc.x_max = static_cast<double>(S) - 0.5;
+      sc.y_min = rmin - rpad;
+      sc.y_max = rmax + rpad;
+      res.scenes.push_back(std::move(sc));
+    }
+
+    char sbuf[192];
+    std::snprintf(sbuf, sizeof(sbuf), "Inspected %zu/%lld ch (%s, %.0f..%.0f ms, RMS=%.3g, top=%s)",
+                  sel_channels.size(), static_cast<long long>(S), svar_lbl.c_str(),
+                  win_t0, win_t1, global_rms, ch_label(top_rms_ch).c_str());
+    res.ok = true;
+    res.summary = sbuf;
+    res.payload = {
+        {"ts_gid", ts_gid},
+        {"view_mode", view_mode},
+        {"state_var", svar},
+        {"n_regions_total", S},
+        {"n_channels_shown", sel_channels.size()},
+        {"global_rms", global_rms},
+        {"top_rms_channel", top_rms_ch},
+        {"top_rms_label", ch_label(top_rms_ch)},
+        {"top_rms_value", top_rms_val},
+    };
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 (P1-B): compare.overlay — Overlay Posteriors, Spectra, or Traces
+// ---------------------------------------------------------------------------
+
+ToolSpec spec_compare_overlay() {
+  ToolSpec s;
+  s.id = "compare.overlay";
+  s.title = "Overlay Posteriors, Spectra, or Traces";
+  s.category = "analyze";
+  s.description =
+      "Overlay 2–3 PosteriorResult distributions (90% CI Forest + Marginal KDE + Wasserstein-1), "
+      "MatrixAnalysis spectra/profiles, or TimeSeries waveforms on shared axes.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"mode", "Family Mode", ParamKind::Enum, "Data family to overlay (Auto picks newest matching pair)", "Auto", 0, 0, false,
+       {"Auto", "Posteriors", "Spectra", "TimeSeries"}, ""},
+      {"item_a_gid", "Item A (Baseline)", ParamKind::DatatypeRef, "First item GID", "", 0, 0, false, {}, "PosteriorResult|MatrixAnalysis|TimeSeries"},
+      {"item_b_gid", "Item B (Comparison)", ParamKind::DatatypeRef, "Second item GID", "", 0, 0, false, {}, "PosteriorResult|MatrixAnalysis|TimeSeries"},
+      {"item_c_gid", "Item C (Optional 3rd)", ParamKind::DatatypeRef, "Optional third item GID", "", 0, 0, false, {}, "PosteriorResult|MatrixAnalysis|TimeSeries"},
+      {"index", "Param / Channel Index", ParamKind::Int, "Parameter index (for KDE) or channel index (when spatial_mean is off)", 0, 0, 64, true, {}, ""},
+      {"spatial_mean", "Spatial Mean", ParamKind::Bool, "Use spatial average across channels for TimeSeries/Spectra", true, 0, 0, false, {}, "",
+       /*multiline=*/false, "mode", {"Posteriors"}, /*visible_when_negate=*/true},
+      {"normalize", "Normalize Curves", ParamKind::Bool, "Peak- or Z-score-normalize overlaid waveforms/spectra", false, 0, 0, false, {}, "",
+       /*multiline=*/false, "mode", {"Posteriors"}, /*visible_when_negate=*/true},
+  };
+  return s;
+}
+
+ToolResult run_compare_overlay(const WorkbenchContext& ctx, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "compare.overlay";
+  try {
+    require_dao(ctx, "compare.overlay");
+    const std::string mode_req = req.value("mode", std::string("Auto"));
+    const int sel_idx = std::max(0, req.value("index", 0));
+    const bool spatial_mean = req.value("spatial_mean", true);
+    const bool normalize = req.value("normalize", false);
+
+    const auto recs = ctx.dao->list_datatypes(ctx.project_id);
+    auto family_of_type = [](const std::string& ty) -> std::string {
+      if (datatype_matches_filter(ty, "PosteriorResult")) return "Posteriors";
+      if (datatype_matches_filter(ty, "MatrixAnalysis")) return "Spectra";
+      if (datatype_matches_filter(ty, "TimeSeries")) return "TimeSeries";
+      return "";
+    };
+    auto find_rec = [&](const std::string& gid) -> const tvb_gui::dao::DataTypeRecord* {
+      if (gid.empty()) return nullptr;
+      for (const auto& r : recs) {
+        if (r.gid == gid) return &r;
+      }
+      return nullptr;
+    };
+
+    const std::string req_a = req.value("item_a_gid", std::string());
+    const std::string req_b = req.value("item_b_gid", std::string());
+    const std::string req_c = req.value("item_c_gid", std::string());
+
+    std::string family = (mode_req == "Auto") ? std::string() : mode_req;
+    if (family.empty()) {
+      if (const auto* rb = find_rec(req_b)) family = family_of_type(rb->type);
+      if (family.empty()) {
+        if (const auto* ra = find_rec(req_a)) family = family_of_type(ra->type);
+      }
+      if (family.empty()) {
+        std::map<std::string, int> counts;
+        for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
+          const std::string f = family_of_type(it->type);
+          if (!f.empty() && ++counts[f] >= 2) {
+            family = f;
+            break;
+          }
+        }
+        if (family.empty()) {
+          for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
+            const std::string f = family_of_type(it->type);
+            if (!f.empty()) {
+              family = f;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (family.empty()) {
+      throw std::runtime_error("No PosteriorResult, MatrixAnalysis, or TimeSeries found in project.");
+    }
+
+    // Collect matching GIDs in [A, B, C] order, repairing mismatched auto-bindings cleanly
+    std::vector<std::string> gids;
+    std::vector<std::string> titles;
+    auto push_if_match = [&](const std::string& gid) {
+      if (gid.empty()) return;
+      if (std::find(gids.begin(), gids.end(), gid) != gids.end()) return;
+      if (const auto* r = find_rec(gid)) {
+        if (family_of_type(r->type) == family) {
+          gids.push_back(r->gid);
+          titles.push_back(r->title.empty() ? r->gid.substr(0, 8) : r->title);
+        }
+      }
+    };
+    push_if_match(req_a);
+    push_if_match(req_b);
+    push_if_match(req_c);
+    if (gids.size() < 2u) {
+      for (auto it = recs.rbegin(); it != recs.rend() && gids.size() < 2u; ++it) {
+        if (family_of_type(it->type) == family &&
+            std::find(gids.begin(), gids.end(), it->gid) == gids.end()) {
+          gids.insert(gids.begin(), it->gid);
+          titles.insert(titles.begin(), it->title.empty() ? it->gid.substr(0, 8) : it->title);
+        }
+      }
+    }
+    if (gids.empty()) {
+      throw std::runtime_error("No records found for compare.overlay family '" + family + "'.");
+    }
+
+    static const uint32_t kOverlayCols[3] = {0x38BDF8FFu, 0xF59E0BFFu, 0xA855F7FFu};
+    static const char* kSlotTag[3] = {"A", "B", "C"};
+    auto fmt_num = [](double v, int prec = 3) -> std::string {
+      char buf[64];
+      std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
+      return buf;
+    };
+    auto short_title = [](const std::string& s) -> std::string {
+      return s.size() <= 24u ? s : (s.substr(0, 21) + "...");
+    };
+    auto compute_pair_metrics = [](const std::vector<double>& a, const std::vector<double>& b,
+                                   double& out_r, double& out_rmse) {
+      const size_t n = std::min(a.size(), b.size());
+      if (n < 2u) {
+        out_r = 0.0;
+        out_rmse = 0.0;
+        return;
+      }
+      double sa = 0.0, sb = 0.0, se = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        sa += a[i];
+        sb += b[i];
+        const double d = b[i] - a[i];
+        se += d * d;
+      }
+      const double ma = sa / static_cast<double>(n);
+      const double mb = sb / static_cast<double>(n);
+      double cov = 0.0, va = 0.0, vb = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        const double da = a[i] - ma;
+        const double db = b[i] - mb;
+        cov += da * db;
+        va += da * da;
+        vb += db * db;
+      }
+      out_rmse = std::sqrt(se / static_cast<double>(n));
+      out_r = (va > 1e-18 && vb > 1e-18) ? std::clamp(cov / std::sqrt(va * vb), -1.0, 1.0)
+                                         : (out_rmse < 1e-12 ? 1.0 : 0.0);
+    };
+
+    if (family == "Posteriors") {
+      std::vector<tvb_gui::PosteriorResultData> posts;
+      std::vector<std::string> plabels;
+      for (size_t i = 0; i < gids.size(); ++i) {
+        if (auto p = ctx.dao->load_posterior_result(gids[i])) {
+          posts.push_back(std::move(*p));
+          plabels.push_back(std::string(kSlotTag[i]) + ": " + short_title(titles[i]));
+        }
+      }
+      if (posts.empty()) throw std::runtime_error("Failed to load PosteriorResult records.");
+
+      const int D = static_cast<int>(posts[0].param_dim);
+      const int p_idx = std::clamp(sel_idx, 0, std::max(0, D - 1));
+      const std::string p_name = (static_cast<size_t>(p_idx) < posts[0].param_names.size())
+                                     ? posts[0].param_names[static_cast<size_t>(p_idx)]
+                                     : ("p" + std::to_string(p_idx));
+
+      // Compute Wasserstein-1 (1D quantile integral), Mean delta, and 90% CI Jaccard for A vs B
+      double w1 = 0.0, mean_delta = 0.0, ci_jaccard = 0.0;
+      auto extract_param_draws = [](const tvb_gui::PosteriorResultData& pr, int d) {
+        std::vector<double> out;
+        if (pr.param_dim <= 0 || d < 0 || d >= pr.param_dim) return out;
+        const int64_t ns = std::min<int64_t>(pr.n_samples, static_cast<int64_t>(pr.samples.size() / static_cast<size_t>(pr.param_dim)));
+        out.reserve(static_cast<size_t>(std::max<int64_t>(0, ns)));
+        for (int64_t s = 0; s < ns; ++s) {
+          const double v = pr.samples[static_cast<size_t>(s * pr.param_dim + d)];
+          if (std::isfinite(v)) out.push_back(v);
+        }
+        return out;
+      };
+      if (posts.size() >= 2u && posts[0].param_dim > p_idx && posts[1].param_dim > p_idx) {
+        const auto da = extract_param_draws(posts[0], p_idx);
+        const auto db = extract_param_draws(posts[1], p_idx);
+        auto sda = da, sdb = db;
+        std::sort(sda.begin(), sda.end());
+        std::sort(sdb.begin(), sdb.end());
+        if (!sda.empty() && !sdb.empty()) {
+          const int Q = 100;
+          double acc = 0.0;
+          for (int q = 0; q < Q; ++q) {
+            const double u = (static_cast<double>(q) + 0.5) / static_cast<double>(Q);
+            const double qa = sda[std::min(sda.size() - 1, static_cast<size_t>(u * (sda.size() - 1)))];
+            const double qb = sdb[std::min(sdb.size() - 1, static_cast<size_t>(u * (sdb.size() - 1)))];
+            acc += std::fabs(qb - qa);
+          }
+          w1 = acc / static_cast<double>(Q);
+        }
+        if (static_cast<size_t>(p_idx) < posts[0].posterior_mean.size() &&
+            static_cast<size_t>(p_idx) < posts[1].posterior_mean.size()) {
+          mean_delta = posts[1].posterior_mean[static_cast<size_t>(p_idx)] -
+                       posts[0].posterior_mean[static_cast<size_t>(p_idx)];
+        }
+        if (static_cast<size_t>(p_idx) < posts[0].posterior_q05.size() &&
+            static_cast<size_t>(p_idx) < posts[0].posterior_q95.size() &&
+            static_cast<size_t>(p_idx) < posts[1].posterior_q05.size() &&
+            static_cast<size_t>(p_idx) < posts[1].posterior_q95.size()) {
+          const double lo_a = posts[0].posterior_q05[static_cast<size_t>(p_idx)];
+          const double hi_a = posts[0].posterior_q95[static_cast<size_t>(p_idx)];
+          const double lo_b = posts[1].posterior_q05[static_cast<size_t>(p_idx)];
+          const double hi_b = posts[1].posterior_q95[static_cast<size_t>(p_idx)];
+          const double inter = std::max(0.0, std::min(hi_a, hi_b) - std::max(lo_a, lo_b));
+          const double uni = std::max(1e-12, std::max(hi_a, hi_b) - std::min(lo_a, lo_b));
+          ci_jaccard = inter / uni;
+        }
+      }
+
+      std::vector<PlotBadge> pbadges = {
+          {"Param", p_name, 0xA78BFAFFu},
+          {"Runs", std::to_string(posts.size()), 0x94A3B8FFu},
+      };
+      if (posts.size() >= 2u) {
+        pbadges.push_back({"Mean \xCE\x94", fmt_num(mean_delta, 3), 0xF59E0BFFu});
+        pbadges.push_back({"W1", fmt_num(w1, 3), 0x38BDF8FFu});
+        pbadges.push_back({"CI IoU", fmt_num(ci_jaccard, 2), 0x34D399FFu});
+      }
+
+      // Scene 1: Grouped 90% CI Forest
+      {
+        Plot2DScene sc;
+        sc.id = "cmp_forest";
+        sc.tab_label = "90% CI Forest";
+        sc.title = "Posterior Comparison — 90% CI Forest";
+        sc.x_label = "Parameter Value";
+        sc.y_label = "Parameter Row";
+        sc.badges = pbadges;
+        double xmin = std::numeric_limits<double>::infinity();
+        double xmax = -std::numeric_limits<double>::infinity();
+        for (size_t k = 0; k < posts.size(); ++k) {
+          const auto& pr = posts[k];
+          const double dy = (static_cast<double>(k) - 0.5 * static_cast<double>(posts.size() - 1)) * 0.24;
+          for (int d = 0; d < std::min<int>(D, static_cast<int>(pr.param_dim)); ++d) {
+            const size_t du = static_cast<size_t>(d);
+            if (du >= pr.posterior_mean.size()) continue;
+            const double mu = pr.posterior_mean[du];
+            const double lo = (du < pr.posterior_q05.size()) ? pr.posterior_q05[du] : mu;
+            const double hi = (du < pr.posterior_q95.size()) ? pr.posterior_q95[du] : mu;
+            const double y = static_cast<double>(d) + dy;
+            PlotPolyline ci;
+            ci.label = (d == 0) ? plabels[k] : "";
+            ci.xs = {lo, hi};
+            ci.ys = {y, y};
+            ci.color_rgba = kOverlayCols[k % 3];
+            ci.width = 3.2f;
+            sc.polylines.push_back(std::move(ci));
+
+            PlotMarker mk;
+            mk.label = (d == 0 && k == 0) ? ((du < pr.param_names.size()) ? pr.param_names[du] : "p0")
+                                          : ((k == 0 && du < pr.param_names.size()) ? pr.param_names[du] : "");
+            mk.detail = plabels[k] + " mean=" + fmt_num(mu, 3) + " [" + fmt_num(lo, 3) + ", " + fmt_num(hi, 3) + "]";
+            mk.x = mu;
+            mk.y = y;
+            mk.shape = "circle";
+            mk.color_rgba = kOverlayCols[k % 3];
+            mk.size = 5.5f;
+            mk.tag = "label_mean";
+            sc.markers.push_back(std::move(mk));
+            xmin = std::min({xmin, lo, hi, mu});
+            xmax = std::max({xmax, lo, hi, mu});
+          }
+          if (k == 0 && !pr.ground_truth_theta.empty()) {
+            for (int d = 0; d < std::min<int>(D, static_cast<int>(pr.ground_truth_theta.size())); ++d) {
+              PlotMarker tm;
+              tm.label = "Truth";
+              tm.x = pr.ground_truth_theta[static_cast<size_t>(d)];
+              tm.y = static_cast<double>(d);
+              tm.shape = "cross";
+              tm.color_rgba = 0xF43F5EFFu;
+              tm.size = 6.0f;
+              tm.tag = "label_truth";
+              sc.markers.push_back(std::move(tm));
+              xmin = std::min(xmin, tm.x);
+              xmax = std::max(xmax, tm.x);
+            }
+          }
+        }
+        const double xpad = 0.14 * std::max(1e-3, std::isfinite(xmax - xmin) ? (xmax - xmin) : 1.0);
+        sc.x_min = std::isfinite(xmin) ? (xmin - xpad) : -1.0;
+        sc.x_max = std::isfinite(xmax) ? (xmax + xpad) : 1.0;
+        sc.y_min = -0.6;
+        sc.y_max = static_cast<double>(std::max(1, D)) - 0.4;
+        res.scenes.push_back(std::move(sc));
+      }
+
+      // Scene 2: Smooth 80-bin Gaussian KDE Overlay
+      {
+        Plot2DScene sc;
+        sc.id = "cmp_kde";
+        sc.tab_label = "Marginal KDE";
+        sc.title = "Marginal Posterior KDE (" + p_name + ")";
+        sc.x_label = p_name;
+        sc.y_label = "Density";
+        sc.badges = pbadges;
+
+        double gmin = std::numeric_limits<double>::infinity();
+        double gmax = -std::numeric_limits<double>::infinity();
+        std::vector<std::vector<double>> all_draws;
+        for (const auto& pr : posts) {
+          auto d = extract_param_draws(pr, p_idx);
+          for (double v : d) {
+            gmin = std::min(gmin, v);
+            gmax = std::max(gmax, v);
+          }
+          all_draws.push_back(std::move(d));
+        }
+        if (std::isfinite(gmin) && std::isfinite(gmax)) {
+          if (gmax <= gmin) {
+            gmin -= 0.5;
+            gmax += 0.5;
+          }
+          const double pad = 0.15 * (gmax - gmin);
+          const double x0 = gmin - pad;
+          const double x1 = gmax + pad;
+          const int NB = 80;
+          double peak_d = 1e-6;
+          for (size_t k = 0; k < all_draws.size(); ++k) {
+            const auto& d = all_draws[k];
+            if (d.size() < 2u) continue;
+            double sum = 0.0, sq = 0.0;
+            for (double v : d) { sum += v; sq += v * v; }
+            const double mu = sum / static_cast<double>(d.size());
+            const double sd = std::sqrt(std::max(1e-12, sq / static_cast<double>(d.size()) - mu * mu));
+            const double bw = std::max(1e-4, 1.06 * sd * std::pow(static_cast<double>(d.size()), -0.2));
+            const double inv_norm = 1.0 / (static_cast<double>(d.size()) * bw * std::sqrt(2.0 * 3.14159265358979323846));
+            PlotPolyline pl;
+            pl.label = plabels[k];
+            pl.color_rgba = kOverlayCols[k % 3];
+            pl.width = 2.1f;
+            pl.xs.resize(NB);
+            pl.ys.resize(NB);
+            for (int b = 0; b < NB; ++b) {
+              const double gx = x0 + (x1 - x0) * (static_cast<double>(b) / static_cast<double>(NB - 1));
+              double dens = 0.0;
+              for (double v : d) {
+                const double z = (gx - v) / bw;
+                dens += std::exp(-0.5 * z * z);
+              }
+              pl.xs[static_cast<size_t>(b)] = gx;
+              pl.ys[static_cast<size_t>(b)] = dens * inv_norm;
+              peak_d = std::max(peak_d, pl.ys[static_cast<size_t>(b)]);
+            }
+            sc.polylines.push_back(std::move(pl));
+          }
+          sc.x_min = x0;
+          sc.x_max = x1;
+          sc.y_min = 0.0;
+          sc.y_max = peak_d * 1.12;
+        }
+        res.scenes.push_back(std::move(sc));
+      }
+
+      char sbuf[192];
+      std::snprintf(sbuf, sizeof(sbuf), "Overlaid %zu posteriors (%s: dMean=%.3g, W1=%.3g, CI IoU=%.2f)",
+                    posts.size(), p_name.c_str(), mean_delta, w1, ci_jaccard);
+      res.ok = true;
+      res.summary = sbuf;
+      res.payload = {
+          {"family", "Posteriors"},
+          {"gids", gids},
+          {"param_name", p_name},
+          {"param_index", p_idx},
+          {"mean_delta", mean_delta},
+          {"wasserstein_1", w1},
+          {"ci90_jaccard", ci_jaccard},
+      };
+    } else if (family == "Spectra") {
+      std::vector<std::vector<double>> xs_list, ys_list;
+      std::vector<std::string> slabels;
+      std::string kind_lbl = "MatrixAnalysis";
+      std::string x_lbl = "Index";
+      for (size_t i = 0; i < gids.size(); ++i) {
+        auto m_opt = ctx.dao->load_matrix_analysis(gids[i]);
+        if (!m_opt || m_opt->array_data.empty()) continue;
+        const auto& m = *m_opt;
+        if (i == 0) kind_lbl = m.analysis_kind;
+        std::vector<double> xs, ys;
+        if (!m.frequencies.empty()) {
+          x_lbl = "Frequency (Hz)";
+          const size_t nf = m.frequencies.size();
+          const size_t nch = std::max<size_t>(1, m.array_data.size() / nf);
+          xs = m.frequencies;
+          ys.resize(nf, 0.0);
+          if (spatial_mean) {
+            for (size_t f = 0; f < nf; ++f) {
+              double s = 0.0;
+              for (size_t c = 0; c < nch; ++c) {
+                const size_t idx = (c * nf + f < m.array_data.size()) ? (c * nf + f) : f;
+                const double v = m.array_data[idx];
+                if (std::isfinite(v)) s += v;
+              }
+              ys[f] = s / static_cast<double>(nch);
+            }
+          } else {
+            const size_t c = std::min<size_t>(static_cast<size_t>(sel_idx), nch - 1);
+            for (size_t f = 0; f < nf; ++f) {
+              const size_t idx = (c * nf + f < m.array_data.size()) ? (c * nf + f) : f;
+              ys[f] = std::isfinite(m.array_data[idx]) ? m.array_data[idx] : 0.0;
+            }
+          }
+        } else if (m.shape.size() >= 2 && m.shape[0] == m.shape[1] && m.shape[0] > 1) {
+          x_lbl = "Region Index (Node Strength)";
+          const int N = static_cast<int>(m.shape[0]);
+          xs.resize(static_cast<size_t>(N));
+          ys.resize(static_cast<size_t>(N), 0.0);
+          for (int r = 0; r < N; ++r) {
+            xs[static_cast<size_t>(r)] = static_cast<double>(r);
+            double s = 0.0;
+            for (int c = 0; c < N; ++c) {
+              if (c == r) continue;
+              const double v = m.array_data[static_cast<size_t>(r * N + c)];
+              if (std::isfinite(v)) s += std::fabs(v);
+            }
+            ys[static_cast<size_t>(r)] = s / static_cast<double>(std::max(1, N - 1));
+          }
+        } else {
+          x_lbl = !m.time_axis.empty() ? "Time / Scale" : "Index";
+          const size_t n = std::min<size_t>(m.array_data.size(), 1200u);
+          xs.resize(n);
+          ys.resize(n);
+          for (size_t j = 0; j < n; ++j) {
+            xs[j] = (j < m.time_axis.size()) ? m.time_axis[j] : static_cast<double>(j);
+            ys[j] = std::isfinite(m.array_data[j]) ? m.array_data[j] : 0.0;
+          }
+        }
+        if (normalize && !ys.empty()) {
+          double mx = 1e-12;
+          for (double v : ys) mx = std::max(mx, std::fabs(v));
+          for (double& v : ys) v /= mx;
+        }
+        xs_list.push_back(std::move(xs));
+        ys_list.push_back(std::move(ys));
+        slabels.push_back(std::string(kSlotTag[i]) + ": " + short_title(titles[i]));
+      }
+      if (ys_list.empty()) throw std::runtime_error("Failed to load MatrixAnalysis records.");
+
+      double r = 0.0, rmse = 0.0;
+      if (ys_list.size() >= 2u) compute_pair_metrics(ys_list[0], ys_list[1], r, rmse);
+      auto peak_x = [&](size_t k) -> double {
+        if (ys_list[k].empty() || xs_list[k].empty()) return 0.0;
+        const size_t bi = static_cast<size_t>(
+            std::distance(ys_list[k].begin(), std::max_element(ys_list[k].begin(), ys_list[k].end())));
+        return xs_list[k][std::min(bi, xs_list[k].size() - 1)];
+      };
+      Plot2DScene sc;
+      sc.id = "cmp_spectra";
+      sc.tab_label = "Overlay";
+      sc.title = "Analysis Overlay (" + kind_lbl + (normalize ? ", Norm" : "") + ")";
+      sc.x_label = x_lbl;
+      sc.y_label = normalize ? "Normalized Value" : "Value";
+      sc.badges = {{"Kind", kind_lbl, 0xA78BFAFFu}};
+      if (ys_list.size() >= 2u) {
+        sc.badges.push_back({"Pearson r", fmt_num(r, 3), 0x34D399FFu});
+        sc.badges.push_back({"RMSE", fmt_num(rmse, 3), 0xF59E0BFFu});
+        sc.badges.push_back({"Peak A/B", fmt_num(peak_x(0), 2) + "/" + fmt_num(peak_x(1), 2), 0x38BDF8FFu});
+      }
+      double xmin = std::numeric_limits<double>::infinity();
+      double xmax = -std::numeric_limits<double>::infinity();
+      double ymin = std::numeric_limits<double>::infinity();
+      double ymax = -std::numeric_limits<double>::infinity();
+      for (size_t k = 0; k < ys_list.size(); ++k) {
+        PlotPolyline pl;
+        pl.label = slabels[k];
+        pl.xs = xs_list[k];
+        pl.ys = ys_list[k];
+        pl.color_rgba = kOverlayCols[k % 3];
+        pl.width = 2.0f;
+        for (double x : pl.xs) { xmin = std::min(xmin, x); xmax = std::max(xmax, x); }
+        for (double y : pl.ys) { ymin = std::min(ymin, y); ymax = std::max(ymax, y); }
+        if (pl.xs.size() >= 2u) sc.polylines.push_back(std::move(pl));
+      }
+      const double ypad = 0.1 * std::max(1e-6, ymax - ymin);
+      sc.x_min = std::isfinite(xmin) ? xmin : 0.0;
+      sc.x_max = (std::isfinite(xmax) && xmax > sc.x_min) ? xmax : (sc.x_min + 1.0);
+      sc.y_min = std::isfinite(ymin) ? (ymin - ypad) : 0.0;
+      sc.y_max = (std::isfinite(ymax) && ymax > ymin) ? (ymax + ypad) : 1.0;
+      res.scenes.push_back(std::move(sc));
+
+      char sbuf[192];
+      std::snprintf(sbuf, sizeof(sbuf), "Overlaid %zu %s profiles (r=%.3f, RMSE=%.3g)",
+                    ys_list.size(), kind_lbl.c_str(), r, rmse);
+      res.ok = true;
+      res.summary = sbuf;
+      res.payload = {
+          {"family", "Spectra"},
+          {"gids", gids},
+          {"kind", kind_lbl},
+          {"pearson_r", r},
+          {"rmse", rmse},
+      };
+    } else {
+      // TimeSeries overlay
+      std::vector<std::vector<double>> xs_list, ys_list;
+      std::vector<std::string> tlabels;
+      for (size_t i = 0; i < gids.size(); ++i) {
+        auto ts_opt = ctx.dao->load_timeseries(gids[i]);
+        if (!ts_opt || ts_opt->shape[0] < 2 || ts_opt->data.empty()) continue;
+        const auto& ts = *ts_opt;
+        const int64_t T = ts.shape[0];
+        const int64_t V = std::max<int64_t>(1, ts.shape[1]);
+        const int64_t S = std::max<int64_t>(1, ts.shape[2]);
+        const int64_t M = std::max<int64_t>(1, ts.shape[3]);
+        const double dt_ms = (ts.sample_period > 0.0) ? ts.sample_period : 1.0;
+        const int64_t stride = std::max<int64_t>(1, T / 1200);
+        std::vector<double> xs, ys;
+        for (int64_t t = 0; t < T; t += stride) {
+          double v = 0.0;
+          if (spatial_mean) {
+            double s = 0.0;
+            for (int64_t c = 0; c < S; ++c) {
+              const size_t idx = static_cast<size_t>(((t * V + 0) * S + c) * M + 0);
+              if (idx < ts.data.size() && std::isfinite(ts.data[idx])) s += ts.data[idx];
+            }
+            v = s / static_cast<double>(S);
+          } else {
+            const int64_t c = std::min<int64_t>(sel_idx, S - 1);
+            const size_t idx = static_cast<size_t>(((t * V + 0) * S + c) * M + 0);
+            if (idx < ts.data.size() && std::isfinite(ts.data[idx])) v = ts.data[idx];
+          }
+          xs.push_back(ts.start_time + static_cast<double>(t) * dt_ms);
+          ys.push_back(v);
+        }
+        if (normalize && ys.size() >= 2u) {
+          double sum = 0.0, sq = 0.0;
+          for (double v : ys) { sum += v; sq += v * v; }
+          const double mu = sum / static_cast<double>(ys.size());
+          const double sd = std::sqrt(std::max(1e-12, sq / static_cast<double>(ys.size()) - mu * mu));
+          for (double& v : ys) v = (v - mu) / sd;
+        }
+        xs_list.push_back(std::move(xs));
+        ys_list.push_back(std::move(ys));
+        tlabels.push_back(std::string(kSlotTag[i]) + ": " + short_title(titles[i]));
+      }
+      if (ys_list.empty()) throw std::runtime_error("Failed to load TimeSeries records.");
+
+      double r = 0.0, rmse = 0.0;
+      if (ys_list.size() >= 2u) compute_pair_metrics(ys_list[0], ys_list[1], r, rmse);
+      Plot2DScene sc;
+      sc.id = "cmp_ts";
+      sc.tab_label = "Overlay";
+      sc.title = std::string("TimeSeries Overlay (") + (spatial_mean ? "Spatial Mean" : ("Ch " + std::to_string(sel_idx))) +
+                 (normalize ? ", Z" : "") + ")";
+      sc.x_label = "Time (ms)";
+      sc.y_label = normalize ? "Z-score" : "Amplitude";
+      sc.badges = {{"Source", spatial_mean ? "Mean" : ("Ch " + std::to_string(sel_idx)), 0xA78BFAFFu}};
+      if (ys_list.size() >= 2u) {
+        sc.badges.push_back({"Pearson r", fmt_num(r, 3), 0x34D399FFu});
+        sc.badges.push_back({"RMSE", fmt_num(rmse, 3), 0xF59E0BFFu});
+      }
+      double xmin = std::numeric_limits<double>::infinity();
+      double xmax = -std::numeric_limits<double>::infinity();
+      double ymin = std::numeric_limits<double>::infinity();
+      double ymax = -std::numeric_limits<double>::infinity();
+      for (size_t k = 0; k < ys_list.size(); ++k) {
+        PlotPolyline pl;
+        pl.label = tlabels[k];
+        pl.xs = xs_list[k];
+        pl.ys = ys_list[k];
+        pl.color_rgba = kOverlayCols[k % 3];
+        pl.width = 1.8f;
+        for (double x : pl.xs) { xmin = std::min(xmin, x); xmax = std::max(xmax, x); }
+        for (double y : pl.ys) { ymin = std::min(ymin, y); ymax = std::max(ymax, y); }
+        if (pl.xs.size() >= 2u) sc.polylines.push_back(std::move(pl));
+      }
+      const double ypad = 0.1 * std::max(1e-6, ymax - ymin);
+      sc.x_min = std::isfinite(xmin) ? xmin : 0.0;
+      sc.x_max = (std::isfinite(xmax) && xmax > sc.x_min) ? xmax : (sc.x_min + 1.0);
+      sc.y_min = std::isfinite(ymin) ? (ymin - ypad) : -1.0;
+      sc.y_max = (std::isfinite(ymax) && ymax > ymin) ? (ymax + ypad) : 1.0;
+      res.scenes.push_back(std::move(sc));
+
+      char sbuf[192];
+      std::snprintf(sbuf, sizeof(sbuf), "Overlaid %zu TimeSeries (%s, r=%.3f, RMSE=%.3g)",
+                    ys_list.size(), spatial_mean ? "mean" : ("ch" + std::to_string(sel_idx)).c_str(), r, rmse);
+      res.ok = true;
+      res.summary = sbuf;
+      res.payload = {
+          {"family", "TimeSeries"},
+          {"gids", gids},
+          {"spatial_mean", spatial_mean},
+          {"pearson_r", r},
+          {"rmse", rmse},
+      };
+    }
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
 }  // namespace tvb::workbench

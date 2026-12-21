@@ -619,6 +619,23 @@ inline bool datatype_matches_filter(const std::string& actual_type,
                                     const std::string& filter) {
   if (filter.empty()) return true;
   if (actual_type.empty()) return false;
+  if (filter.find('|') != std::string::npos) {
+    size_t start = 0;
+    while (start <= filter.size()) {
+      const size_t sep = filter.find('|', start);
+      const size_t end = (sep == std::string::npos) ? filter.size() : sep;
+      size_t s = start;
+      while (s < end && (filter[s] == ' ' || filter[s] == '\t')) ++s;
+      size_t e = end;
+      while (e > s && (filter[e - 1] == ' ' || filter[e - 1] == '\t')) --e;
+      if (e > s && datatype_matches_filter(actual_type, filter.substr(s, e - s))) {
+        return true;
+      }
+      if (sep == std::string::npos) break;
+      start = sep + 1;
+    }
+    return false;
+  }
   const std::string a = strip_index_suffix(actual_type);
   const std::string f = strip_index_suffix(filter);
   if (a == f || actual_type == filter) return true;

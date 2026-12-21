@@ -5,6 +5,7 @@ interface Plot2DCanvasProps {
   scene: Plot2DScene;
   dark: boolean;
   height?: number;
+  onPlotClick?: (x: number, y: number) => void;
 }
 
 function niceTicks(lo: number, hi: number, target = 5): number[] {
@@ -58,12 +59,13 @@ function sampleHeatmapRgb(t01: number, diverging: boolean): [number, number, num
   return [r, g, b];
 }
 
-export const Plot2DCanvas: React.FC<Plot2DCanvasProps> = ({ scene, dark, height = 240 }) => {
+export const Plot2DCanvas: React.FC<Plot2DCanvasProps> = ({ scene, dark, height = 240, onPlotClick }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [zoom, setZoom] = useState<{ xMin: number; xMax: number; yMin: number; yMax: number } | null>(null);
   const [hoverInfo, setHoverInfo] = useState<string | null>(null);
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchDistRef = useRef<number | null>(null);
+  const downPosRef = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     setZoom(null);
@@ -399,6 +401,11 @@ export const Plot2DCanvas: React.FC<Plot2DCanvasProps> = ({ scene, dark, height 
             // ignore
           }
           pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+          if (pointersRef.current.size === 1) {
+            downPosRef.current = { x: e.clientX, y: e.clientY };
+          } else {
+            downPosRef.current = null;
+          }
           if (pointersRef.current.size === 2) {
             const pts = Array.from(pointersRef.current.values());
             pinchDistRef.current = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
@@ -443,6 +450,25 @@ export const Plot2DCanvas: React.FC<Plot2DCanvasProps> = ({ scene, dark, height 
           handlePointer(e.clientX, e.clientY);
         }}
         onPointerUp={(e) => {
+          const dp = downPosRef.current;
+          if (dp && onPlotClick && canvasRef.current && pointersRef.current.size === 1) {
+            if (Math.hypot(e.clientX - dp.x, e.clientY - dp.y) < 6) {
+              const rect = canvasRef.current.getBoundingClientRect();
+              const px = e.clientX - rect.left;
+              const py = e.clientY - rect.top;
+              const pw = Math.max(20, rect.width - pad.l - pad.r);
+              const ph = Math.max(20, height - pad.t - pad.b);
+              if (px >= pad.l && px <= pad.l + pw && py >= pad.t && py <= pad.t + ph) {
+                const b = boundsRef.current;
+                const x = b.xMin + ((px - pad.l) / pw) * (b.xMax - b.xMin);
+                const y = b.yMax - ((py - pad.t) / ph) * (b.yMax - b.yMin);
+                if (Number.isFinite(x) && Number.isFinite(y)) {
+                  onPlotClick(x, y);
+                }
+              }
+            }
+          }
+          downPosRef.current = null;
           pointersRef.current.delete(e.pointerId);
           pinchDistRef.current = null;
         }}

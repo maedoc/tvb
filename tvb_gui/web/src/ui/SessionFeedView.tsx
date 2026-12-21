@@ -104,6 +104,7 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
   const [suggestions, setSuggestions] = useState<SuggestedItem[]>([]);
   const [sceneIdxMap, setSceneIdxMap] = useState<Record<string, number>>({});
   const [twoUpMap, setTwoUpMap] = useState<Record<string, boolean>>({});
+  const [probeMap, setProbeMap] = useState<Record<string, { x: number; y: number }>>({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadTargetCellRef = useRef<string>('');
 
@@ -408,7 +409,87 @@ export const SessionFeedView: React.FC<SessionFeedViewProps> = ({
                               ))}
                             </div>
                           )}
-                        <Plot2DCanvas scene={cell.scenes[activeSceneIdx]} dark={dark} />
+                        <Plot2DCanvas
+                          scene={cell.scenes[activeSceneIdx]}
+                          dark={dark}
+                          onPlotClick={
+                            cell.tool_id === 'dyn.phase_plane_2d'
+                              ? (x, y) => {
+                                  const existing = Array.isArray(cell.params?.orbit_seeds)
+                                    ? (cell.params.orbit_seeds as number[][])
+                                    : [];
+                                  const next = [...existing.slice(-11), [x, y]];
+                                  void onSetCellParam(cell.id, 'orbit_seeds', next);
+                                }
+                              : cell.tool_id === 'dyn.continue_1d' ||
+                                  cell.tool_id === 'dyn.continue_codim2'
+                                ? (x, y) => setProbeMap((m) => ({ ...m, [cell.id]: { x, y } }))
+                                : undefined
+                          }
+                        />
+                        {cell.tool_id === 'dyn.phase_plane_2d' && (
+                          <div className="chip-row" style={{ marginTop: 6 }}>
+                            {Array.isArray(cell.params?.orbit_seeds) &&
+                              cell.params.orbit_seeds.length > 0 && (
+                                <button
+                                  type="button"
+                                  className="mini-chip"
+                                  onClick={() => void onSetCellParam(cell.id, 'orbit_seeds', [])}
+                                >
+                                  Clear Orbits ({cell.params.orbit_seeds.length})
+                                </button>
+                              )}
+                            <span className="muted-sm">Tap plot to drop RK4 orbit seed</span>
+                          </div>
+                        )}
+                        {probeMap[cell.id] &&
+                          (cell.tool_id === 'dyn.continue_1d' ||
+                            cell.tool_id === 'dyn.continue_codim2') && (
+                            <div className="chip-row" style={{ marginTop: 6, alignItems: 'center' }}>
+                              <span className="mono-small">
+                                Probe: ({probeMap[cell.id].x.toFixed(3)}, {probeMap[cell.id].y.toFixed(3)})
+                              </span>
+                              <button
+                                type="button"
+                                className="mini-chip active"
+                                onClick={() => {
+                                  const pr = probeMap[cell.id];
+                                  const pOverrides: Record<string, number> =
+                                    cell.tool_id === 'dyn.continue_1d'
+                                      ? { [String(cell.params?.param_name ?? 'eta')]: pr.x }
+                                      : {
+                                          [String(cell.params?.param1 ?? 'eta')]: pr.x,
+                                          [String(cell.params?.param2 ?? 'J')]: pr.y,
+                                        };
+                                  void onAddCell(
+                                    'dyn.phase_plane_2d',
+                                    { model: activeModel, params: pOverrides, inherit_mosaic: false },
+                                    cell.id
+                                  );
+                                  setProbeMap((m) => {
+                                    const nm = { ...m };
+                                    delete nm[cell.id];
+                                    return nm;
+                                  });
+                                }}
+                              >
+                                Spawn Phase Plane Here
+                              </button>
+                              <button
+                                type="button"
+                                className="mini-chip"
+                                onClick={() =>
+                                  setProbeMap((m) => {
+                                    const nm = { ...m };
+                                    delete nm[cell.id];
+                                    return nm;
+                                  })
+                                }
+                              >
+                                Dismiss
+                              </button>
+                            </div>
+                          )}
                       </>
                     )}
                   </div>

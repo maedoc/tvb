@@ -19,6 +19,7 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <thread>
 
 #include "analyzers/native_analyzers.hpp"
 #include "app/studio_app.hpp"
@@ -53,6 +54,8 @@ void print_help() {
       << "  --list-sessions            List saved sessions in ProjectDao\n"
       << "  --run <file|workflow|tool> Run headlessly, save to DAO, and print resume hash\n"
       << "  --export <path.json>       Export session JSON to file\n"
+      << "  --headless                 Run offscreen via hidden 2880x1800 OpenGL FBO (no window/focus steal)\n"
+      << "  --headless-size <WxH>      Logical size for --headless mode (default: 1440x900)\n"
       << "  --self-test                Run headless end-to-end verification suite\n"
       << "  -h, --help                 Show this help message\n";
 }
@@ -493,6 +496,12 @@ int main(int argc, char** argv) {
   std::string continue_hash;
   std::string run_target;
   std::string export_path;
+  bool headless = false;
+  if (const char* env_hl = std::getenv("TVB_HEADLESS")) {
+    if (std::string(env_hl) == "1") headless = true;
+  }
+  int headless_logical_w = 1440;
+  int headless_logical_h = 900;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -503,6 +512,19 @@ int main(int argc, char** argv) {
       self_test = true;
     } else if (arg == "--list-sessions") {
       list_sessions = true;
+    } else if (arg == "--headless") {
+      headless = true;
+    } else if (arg == "--headless-size" && i + 1 < argc) {
+      const std::string sz = argv[++i];
+      const auto xp = sz.find('x');
+      if (xp != std::string::npos) {
+        const int lw = std::atoi(sz.substr(0, xp).c_str());
+        const int lh = std::atoi(sz.substr(xp + 1).c_str());
+        if (lw >= 640 && lh >= 400) {
+          headless_logical_w = std::clamp(lw, 640, 3840);
+          headless_logical_h = std::clamp(lh, 400, 2160);
+        }
+      }
     } else if (arg == "--storage" && i + 1 < argc) {
       storage_dir = argv[++i];
       storage_explicit = true;
@@ -543,6 +565,11 @@ int main(int argc, char** argv) {
     return run_headless_target(storage_dir, run_target, export_path);
   }
 
+  if (headless) {
+    SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
+    SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
+  }
+
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
     std::cerr << "SDL_Init Error: " << SDL_GetError() << "\n";
     return 1;
@@ -560,11 +587,19 @@ int main(int argc, char** argv) {
   SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
   SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 
+  Uint32 win_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_ALLOW_HIGHDPI;
+  if (headless) {
+    win_flags |= SDL_WINDOW_HIDDEN;
+  } else {
+    win_flags |= SDL_WINDOW_RESIZABLE;
+  }
+
   SDL_Window* window = SDL_CreateWindow(
       "TVB-STUDIO // Native Virtual Brain Workbench",
       SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-      1440, 900,
-      SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+      headless ? headless_logical_w : 1440,
+      headless ? headless_logical_h : 900,
+      win_flags);
   if (!window) {
     std::cerr << "SDL_CreateWindow Error: " << SDL_GetError() << "\n";
     SDL_Quit();
@@ -579,8 +614,59 @@ int main(int argc, char** argv) {
     return 1;
   }
   SDL_GL_MakeCurrent(window, gl_context);
-  SDL_GL_SetSwapInterval(1);
+  SDL_GL_SetSwapInterval(headless ? 0 : 1);
   tvb_gui::viz::init_gl_functions();
+
+  int ww = headless_logical_w, wh = headless_logical_h;
+  int dw_init = headless_logical_w * 2, dh_init = headless_logical_h * 2;
+  float dpi_scale = 2.0f;
+  GLuint headless_fbo = 0, headless_tex = 0, headless_rbo = 0;
+  int headless_fb_w = headless_logical_w * 2;
+  int headless_fb_h = headless_logical_h * 2;
+
+  if (headless) {
+    auto& gl = tvb_gui::viz::gl_procs();
+    if (!gl.loaded) {
+      std::cerr << "tvb-studio --headless: OpenGL FBO extensions unavailable.\n";
+      SDL_GL_DeleteContext(gl_context);
+      SDL_DestroyWindow(window);
+      SDL_Quit();
+      return 1;
+    }
+    gl.GenFramebuffers(1, &headless_fbo);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, headless_fbo);
+    glGenTextures(1, &headless_tex);
+    glBindTexture(GL_TEXTURE_2D, headless_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, headless_fb_w, headless_fb_h, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, headless_tex, 0);
+
+    gl.GenRenderbuffers(1, &headless_rbo);
+    gl.BindRenderbuffer(GL_RENDERBUFFER, headless_rbo);
+    gl.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, headless_fb_w, headless_fb_h);
+    gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, headless_rbo);
+
+    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      std::cerr << "tvb-studio --headless: offscreen FBO incomplete.\n";
+      gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+      glDeleteTextures(1, &headless_tex);
+      gl.DeleteRenderbuffers(1, &headless_rbo);
+      gl.DeleteFramebuffers(1, &headless_fbo);
+      SDL_GL_DeleteContext(gl_context);
+      SDL_DestroyWindow(window);
+      SDL_Quit();
+      return 1;
+    }
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+  } else {
+    SDL_GetWindowSize(window, &ww, &wh);
+    SDL_GL_GetDrawableSize(window, &dw_init, &dh_init);
+    dpi_scale = (ww > 0 && dw_init > ww)
+                    ? std::clamp(std::round(static_cast<float>(dw_init) / static_cast<float>(ww)), 1.0f, 4.0f)
+                    : 1.0f;
+  }
 
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
@@ -588,12 +674,6 @@ int main(int argc, char** argv) {
   ImGuiIO& io = ImGui::GetIO();
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
   io.IniFilename = nullptr;
-  int ww = 1, wh = 1, dw_init = 1, dh_init = 1;
-  SDL_GetWindowSize(window, &ww, &wh);
-  SDL_GL_GetDrawableSize(window, &dw_init, &dh_init);
-  const float dpi_scale = (ww > 0 && dw_init > ww)
-                              ? std::clamp(std::round(static_cast<float>(dw_init) / static_cast<float>(ww)), 1.0f, 4.0f)
-                              : 1.0f;
   ImFontConfig font_cfg;
   font_cfg.SizePixels = 13.5f * dpi_scale;
   font_cfg.OversampleH = 2;
@@ -696,20 +776,38 @@ int main(int argc, char** argv) {
 
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL2_NewFrame();
+    if (headless) {
+      io.DisplaySize = ImVec2(static_cast<float>(headless_logical_w),
+                              static_cast<float>(headless_logical_h));
+      io.DisplayFramebufferScale = ImVec2(dpi_scale, dpi_scale);
+    }
     ImGui::NewFrame();
 
     app.render_frame();
 
     ImGui::Render();
     int dw = 0, dh = 0;
-    SDL_GL_GetDrawableSize(window, &dw, &dh);
+    const bool use_fbo = headless && headless_fbo != 0;
+    if (use_fbo) {
+      tvb_gui::viz::gl_procs().BindFramebuffer(GL_FRAMEBUFFER, headless_fbo);
+      dw = headless_fb_w;
+      dh = headless_fb_h;
+    } else {
+      SDL_GL_GetDrawableSize(window, &dw, &dh);
+    }
     glViewport(0, 0, dw, dh);
     const auto& bg = tvb_gui::ui::active_palette().bg_dark;
     glClearColor(bg.x, bg.y, bg.z, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-    app.capture_pending_gl_snapshot(dw, dh);
-    SDL_GL_SwapWindow(window);
+    app.capture_pending_gl_snapshot(dw, dh, use_fbo);
+    if (use_fbo) {
+      glFlush();
+      tvb_gui::viz::gl_procs().BindFramebuffer(GL_FRAMEBUFFER, 0);
+      std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    } else {
+      SDL_GL_SwapWindow(window);
+    }
   }
 
   app.save_session(nullptr);
@@ -720,6 +818,12 @@ int main(int argc, char** argv) {
   print_session_resume_banner(app.context().session);
 
   app.shutdown();
+  if (headless_fbo != 0) {
+    auto& gl = tvb_gui::viz::gl_procs();
+    if (headless_tex) glDeleteTextures(1, &headless_tex);
+    if (headless_rbo) gl.DeleteRenderbuffers(1, &headless_rbo);
+    gl.DeleteFramebuffers(1, &headless_fbo);
+  }
   ImGui_ImplOpenGL3_Shutdown();
   ImGui_ImplSDL2_Shutdown();
   ImPlot::DestroyContext();

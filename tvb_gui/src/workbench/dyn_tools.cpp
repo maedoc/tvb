@@ -827,18 +827,37 @@ ToolResult run_phase_plane_2d(const WorkbenchContext& wb_ctx, const nlohmann::js
       const double orb_dt = std::isfinite(raw_orb_dt) ? std::clamp(raw_orb_dt, 1e-4, 5.0) : 0.05;
       const int orb_steps = std::clamp(req.value("orbit_steps", 800), 10, 5000);
       bool orb_lbl = false;
+      int seed_count = 0;
       for (const auto& sd : req["orbit_seeds"]) {
         if (!sd.is_array() || sd.size() < 2) continue;
+        if (!sd[0].is_number() || !sd[1].is_number()) continue;
+        const double x0 = sd[0].get<double>();
+        const double y0 = sd[1].get<double>();
+        if (!std::isfinite(x0) || !std::isfinite(y0)) continue;
+        ++seed_count;
         PlotPolyline pl;
         pl.label = orb_lbl ? "" : "Orbit";
         orb_lbl = true;
         pl.color_rgba = 0xF8FAFCFFu;
         pl.width = 1.8f;
         integrate_rk4_2d_orbit(ctx, base_u, x_var, y_var,
-                               sd[0].get<double>(), sd[1].get<double>(),
+                               x0, y0,
                                orb_dt, orb_steps, x_min, x_max, y_min, y_max,
                                pl.xs, pl.ys);
         if (pl.xs.size() >= 2u) scene.polylines.push_back(std::move(pl));
+        PlotMarker sm;
+        sm.label = "S" + std::to_string(seed_count);
+        sm.detail = "Orbit seed (" + std::to_string(x0) + ", " + std::to_string(y0) + ")";
+        sm.x = x0;
+        sm.y = y0;
+        sm.shape = "circle_open";
+        sm.color_rgba = 0x38BDF8FFu;
+        sm.size = 4.5f;
+        sm.tag = "orbit_seed";
+        scene.markers.push_back(std::move(sm));
+      }
+      if (seed_count > 0) {
+        scene.badges.push_back({"Orbits", std::to_string(seed_count), 0x38BDF8FFu});
       }
     }
 

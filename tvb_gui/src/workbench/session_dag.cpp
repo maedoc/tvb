@@ -403,6 +403,9 @@ std::vector<std::string> expected_output_types_for_tool(const std::string& tool_
   if (tool_id == "analyze.run" || tool_id == "analyze.batch_cohort") {
     return {"MatrixAnalysis"};
   }
+  if (tool_id == "ts.inspect" || tool_id == "compare.overlay") {
+    return {};
+  }
   return {};
 }
 
@@ -730,6 +733,42 @@ void SessionDAG::auto_wire_cell(SessionCell& cell,
 
     if (ports.size() == 1u) {
       cell.input_bindings[ports[0]->name] = candidates[0];
+    } else if (cell.tool_id == "compare.overlay" && ports.size() >= 2u &&
+               ports[0]->name == "item_a_gid" && ports[1]->name == "item_b_gid") {
+      auto candidate_family = [&](const std::string& cand) -> std::string {
+        auto type_family = [](const std::string& ty) -> std::string {
+          if (datatype_matches_filter(ty, "PosteriorResult")) return "PosteriorResult";
+          if (datatype_matches_filter(ty, "MatrixAnalysis")) return "MatrixAnalysis";
+          if (datatype_matches_filter(ty, "TimeSeries")) return "TimeSeries";
+          return "";
+        };
+        if (cand.rfind("cell:", 0) == 0) {
+          if (const SessionCell* sc = find_cell(cand.substr(5))) {
+            for (const auto& ty : effective_cell_output_types(*sc)) {
+              const std::string fam = type_family(ty);
+              if (!fam.empty()) return fam;
+            }
+          }
+        } else if (cand.rfind("gid:", 0) == 0 && dao_ && project_id_ > 0) {
+          const std::string gid = cand.substr(4);
+          for (const auto& r : dao_->list_datatypes(project_id_)) {
+            if (r.gid == gid) return type_family(r.type);
+          }
+        }
+        return "";
+      };
+      const std::string fam_b = candidate_family(candidates[0]);
+      cell.input_bindings[ports[1]->name] = candidates[0];
+      std::string pick_a;
+      for (size_t i = 1; i < candidates.size(); ++i) {
+        if (!fam_b.empty() && candidate_family(candidates[i]) == fam_b) {
+          pick_a = candidates[i];
+          break;
+        }
+      }
+      if (!pick_a.empty()) {
+        cell.input_bindings[ports[0]->name] = pick_a;
+      }
     } else if (ports.size() == 2u && candidates.size() >= 2u &&
                ports[0]->name == "analysis_a_gid" && ports[1]->name == "analysis_b_gid") {
       // For B - A diff: A = older/baseline, B = newer/target

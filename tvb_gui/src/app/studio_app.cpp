@@ -1169,7 +1169,7 @@ void StudioApp::request_quit() {
   }
 }
 
-void StudioApp::capture_pending_gl_snapshot(int fb_w, int fb_h) {
+void StudioApp::capture_pending_gl_snapshot(int fb_w, int fb_h, bool from_fbo) {
   if (!pending_snapshot_ || !pending_snapshot_->deferred) return;
   auto snap = std::move(*pending_snapshot_);
   pending_snapshot_.reset();
@@ -1180,7 +1180,7 @@ void StudioApp::capture_pending_gl_snapshot(int fb_w, int fb_h) {
   const size_t row_bytes = static_cast<size_t>(fb_w) * 4u;
   std::vector<uint8_t> raw(row_bytes * static_cast<size_t>(fb_h));
   glPixelStorei(GL_PACK_ALIGNMENT, 1);
-  glReadBuffer(GL_BACK);
+  glReadBuffer(from_fbo ? GL_COLOR_ATTACHMENT0 : GL_BACK);
   glReadPixels(0, 0, fb_w, fb_h, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
   // Flip vertically from OpenGL bottom-left to PNG top-left
   std::vector<uint8_t> flipped(raw.size());

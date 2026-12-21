@@ -161,6 +161,15 @@ struct SessionUiLocalState {
   // Multi-scene cells toggled into side-by-side 2-Up view
   std::unordered_set<std::string> two_up_cells;
 
+  // Direct click-to-probe state per cell (dyn.continue_*, explore.run_sweep)
+  struct PlotProbePoint {
+    double x = 0.0;
+    double y = 0.0;
+    int scene_idx = 0;
+    bool active = false;
+  };
+  std::unordered_map<std::string, PlotProbePoint> plot_probes;
+
   // Cross-Session Project Library Modal
   bool show_library_modal = false;
   char library_query[128]{};
@@ -3280,6 +3289,30 @@ void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is
           }
         };
         const float plot_h = is_focused ? 270.0f : 205.0f;
+        auto make_plot_click_cb = [&](int scene_idx) -> std::function<void(double, double)> {
+          if (cell.tool_id == "dyn.phase_plane_2d") {
+            return [&ctx, cid = cell.id](double x, double y) {
+              const auto* cptr = ctx.session.find_cell(cid);
+              if (!cptr) return;
+              json seeds = json::array();
+              if (cptr->params.is_object() && cptr->params.contains("orbit_seeds") &&
+                  cptr->params["orbit_seeds"].is_array()) {
+                seeds = cptr->params["orbit_seeds"];
+              }
+              while (seeds.size() >= 12u) seeds.erase(seeds.begin());
+              seeds.push_back(json::array({x, y}));
+              ctx.session.set_cell_params(cid, {{"orbit_seeds", seeds}});
+              ctx.refresh_project_state();
+            };
+          }
+          if (cell.tool_id == "dyn.continue_1d" || cell.tool_id == "dyn.continue_codim2" ||
+              cell.tool_id == "explore.run_sweep") {
+            return [&st, cid = cell.id, scene_idx](double x, double y) {
+              st.plot_probes[cid] = {x, y, scene_idx, true};
+            };
+          }
+          return nullptr;
+        };
         if (is_two_up) {
           const int sidx2 = (sidx + 1) % static_cast<int>(cell.scenes.size());
           if (ImGui::BeginTable(("##2up_" + cell.id).c_str(), 2, ImGuiTableFlags_SizingStretchSame)) {
@@ -3291,7 +3324,7 @@ void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is
               if (col == 0) draw_scene_badges(sc_c);
               else if (!sc_c.badges.empty()) ImGui::Dummy(ImVec2(0.0f, ImGui::GetFrameHeight()));
               const std::string pid = "plot_" + cell.id + "_" + std::to_string(idx);
-              viz::render_plot2d_scene(pid.c_str(), sc_c, plot_h);
+              viz::render_plot2d_scene(pid.c_str(), sc_c, plot_h, make_plot_click_cb(idx));
             }
             ImGui::EndTable();
           }
@@ -3299,7 +3332,101 @@ void render_cell_card(app::AppContext& ctx, const wb::SessionCell& cell, bool is
           const auto& sc = cell.scenes[static_cast<size_t>(sidx)];
           draw_scene_badges(sc);
           const std::string pid = "plot_" + cell.id + "_" + std::to_string(sidx);
-          viz::render_plot2d_scene(pid.c_str(), sc, plot_h);
+          viz::render_plot2d_scene(pid.c_str(), sc, plot_h, make_plot_click_cb(sidx));
+
+          // Direct manipulation bar for seeded phase-plane orbits & continuation/sweep probes
+          if (cell.tool_id == "dyn.phase_plane_2d") {
+            const size_t n_seeds = (cell.params.is_object() && cell.params.contains("orbit_seeds") &&
+                                    cell.params["orbit_seeds"].is_array())
+                                       ? cell.params["orbit_seeds"].size()
+                                       : 0u;
+            if (n_seeds > 0u) {
+              const std::string clbl = "Clear Orbits (" + std::to_string(n_seeds) + ")##clr_orb_" + cell.id;
+              if (ImGui::SmallButton(clbl.c_str())) {
+                ctx.session.set_cell_params(cell.id, {{"orbit_seeds", json::array()}});
+                ctx.refresh_project_state();
+              }
+              ImGui::SameLine();
+              ImGui::TextDisabled("Click plot to drop RK4 orbit seed");
+            } else {
+              ImGui::TextDisabled("Tip: click plot to drop RK4 orbit seed");
+            }
+          } else if (auto pit = st.plot_probes.find(cell.id);
+                     pit != st.plot_probes.end() && pit->second.active) {
+            const auto& pr = pit->second;
+            if (cell.tool_id == "dyn.continue_1d") {
+              const std::string pname = cell.params.value("param_name", std::string("eta"));
+              ImGui::TextColored(pal.secondary, "Probe: %s=%.4g", pname.c_str(), pr.x);
+              ImGui::SameLine();
+              if (ImGui::SmallButton(("Spawn Phase Plane Here##pp_" + cell.id).c_str())) {
+                json pp_p = {
+                    {"model", resolve_active_model_name(cell)},
+                    {"params", json::object({{pname, pr.x}})},
+                    {"inherit_mosaic", false},
+                };
+                const std::string ncid = ctx.session.add_cell("dyn.phase_plane_2d", pp_p, cell.id, true);
+                ctx.focused_cell_id = ncid;
+                ctx.scroll_to_cell_id = ncid;
+                st.plot_probes.erase(cell.id);
+              }
+              ImGui::SameLine();
+              if (ImGui::SmallButton(("Dismiss##prb_x_" + cell.id).c_str())) {
+                st.plot_probes.erase(cell.id);
+              }
+            } else if (cell.tool_id == "dyn.continue_codim2") {
+              const std::string p1 = cell.params.value("param1", std::string("eta"));
+              const std::string p2 = cell.params.value("param2", std::string("J"));
+              ImGui::TextColored(pal.secondary, "Probe: %s=%.4g, %s=%.4g", p1.c_str(), pr.x, p2.c_str(), pr.y);
+              ImGui::SameLine();
+              if (ImGui::SmallButton(("Spawn 1D Cont##c1_" + cell.id).c_str())) {
+                json cp = {
+                    {"model", resolve_active_model_name(cell)},
+                    {"param_name", p1},
+                    {"params", json::object({{p1, pr.x}, {p2, pr.y}})},
+                    {"inherit_mosaic", false},
+                };
+                const std::string ncid = ctx.session.add_cell("dyn.continue_1d", cp, cell.id, true);
+                ctx.focused_cell_id = ncid;
+                ctx.scroll_to_cell_id = ncid;
+                st.plot_probes.erase(cell.id);
+              }
+              ImGui::SameLine();
+              if (ImGui::SmallButton(("Spawn Phase Plane##pp2_" + cell.id).c_str())) {
+                json pp_p = {
+                    {"model", resolve_active_model_name(cell)},
+                    {"params", json::object({{p1, pr.x}, {p2, pr.y}})},
+                    {"inherit_mosaic", false},
+                };
+                const std::string ncid = ctx.session.add_cell("dyn.phase_plane_2d", pp_p, cell.id, true);
+                ctx.focused_cell_id = ncid;
+                ctx.scroll_to_cell_id = ncid;
+                st.plot_probes.erase(cell.id);
+              }
+              ImGui::SameLine();
+              if (ImGui::SmallButton(("Dismiss##prb_x_" + cell.id).c_str())) {
+                st.plot_probes.erase(cell.id);
+              }
+            } else if (cell.tool_id == "explore.run_sweep") {
+              double val_at = std::numeric_limits<double>::quiet_NaN();
+              if (sc.has_heatmap && sc.heatmap.rows > 0 && sc.heatmap.cols > 0) {
+                const double ux = (sc.x_max > sc.x_min) ? std::clamp((pr.x - sc.x_min) / (sc.x_max - sc.x_min), 0.0, 0.9999) : 0.0;
+                const double uy = (sc.y_max > sc.y_min) ? std::clamp((pr.y - sc.y_min) / (sc.y_max - sc.y_min), 0.0, 0.9999) : 0.0;
+                const int col_i = static_cast<int>(ux * sc.heatmap.cols);
+                const int row_i = static_cast<int>(uy * sc.heatmap.rows);
+                const size_t hi = static_cast<size_t>(row_i * sc.heatmap.cols + col_i);
+                if (hi < sc.heatmap.values.size()) val_at = sc.heatmap.values[hi];
+              }
+              if (std::isfinite(val_at)) {
+                ImGui::TextColored(pal.secondary, "Probe: (%.4g, %.4g) -> val=%.4g", pr.x, pr.y, val_at);
+              } else {
+                ImGui::TextColored(pal.secondary, "Probe: (%.4g, %.4g)", pr.x, pr.y);
+              }
+              ImGui::SameLine();
+              if (ImGui::SmallButton(("Dismiss##prb_x_" + cell.id).c_str())) {
+                st.plot_probes.erase(cell.id);
+              }
+            }
+          }
 
           if (!sc.markers.empty()) {
             std::string msum = "Markers: ";

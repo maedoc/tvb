@@ -96,11 +96,15 @@ ToolSpec spec_analyze_run();
 ToolSpec spec_analyze_batch_cohort();
 ToolSpec spec_viz_brain();
 ToolSpec spec_compare_diff();
+ToolSpec spec_ts_inspect();
+ToolSpec spec_compare_overlay();
 
 ToolResult run_analyze_run(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_analyze_batch_cohort(const WorkbenchContext& ctx, const nlohmann::json& params,
                                     const std::atomic<bool>* cancel_flag = nullptr);
 ToolResult run_viz_brain(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_compare_diff(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_ts_inspect(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_compare_overlay(const WorkbenchContext& ctx, const nlohmann::json& params);
 
 }  // namespace tvb::workbench

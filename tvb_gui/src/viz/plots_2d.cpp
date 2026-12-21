@@ -1055,9 +1055,12 @@ void render_plot2d_scene(const char* id,
       }
     }
 
-    if (on_click && ImPlot::IsPlotHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-      const ImPlotPoint pt = ImPlot::GetPlotMousePos();
-      on_click(pt.x, pt.y);
+    if (on_click && ImPlot::IsPlotHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+      const ImVec2 drag = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
+      if (drag.x * drag.x + drag.y * drag.y < 16.0f) {
+        const ImPlotPoint pt = ImPlot::GetPlotMousePos();
+        on_click(pt.x, pt.y);
+      }
     }
 
     ImPlot::EndPlot();

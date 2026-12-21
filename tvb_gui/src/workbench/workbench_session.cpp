@@ -205,6 +205,14 @@ void WorkbenchSession::register_builtin_tools() {
                 [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
                   return run_compare_diff(c, p);
                 });
+  register_tool(spec_ts_inspect(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_ts_inspect(c, p);
+                });
+  register_tool(spec_compare_overlay(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_compare_overlay(c, p);
+                });
 }
 
 void WorkbenchSession::register_builtin_workflows() {
