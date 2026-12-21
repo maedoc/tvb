@@ -196,18 +196,30 @@ def measure_phase_wave_direction(
     arr_ch_t: np.ndarray,
     fs_hz: float,
     band: Tuple[float, float] = (8.0, 12.0),
+    arc_mm: np.ndarray | None = None,
 ) -> Dict[str, object]:
-    """Filter into alpha band, extract Hilbert phase, and run ``waves.detect_phase_waves``."""
+    """Filter into alpha band and compute adjacent-channel circular phase-gradient speed (mm/s).
+
+    Using adjacent pairs avoids ``k_neighbors=8`` phase-wrapping blow-up along a 7-electrode chain.
+    Positive ``adj_vel_mm_s`` indicates forward (``Oz -> Fz``) propagation.
+    """
     sos = signal.butter(3, [band[0], band[1]], btype="bandpass", fs=fs_hz, output="sos")
     filt = signal.sosfiltfilt(sos, arr_ch_t, axis=1)
     phases = np.angle(signal.hilbert(filt, axis=1)).T  # (n_t, n_ch)
-    coords = np.column_stack([np.arange(arr_ch_t.shape[0], dtype=np.float64), np.zeros(arr_ch_t.shape[0])])
-    det = waves.detect_phase_waves(phases, coords, dt_s=1.0 / fs_hz)
+    n_ch = phases.shape[1]
+    pos_mm = np.arange(n_ch, dtype=np.float64) * 33.6 if arc_mm is None else np.asarray(arc_mm, dtype=np.float64)
+    dx_mm = np.maximum(np.diff(pos_mm), 1e-6)
+    dphi = np.angle(np.exp(1j * np.diff(phases, axis=1)))
+    grad = float(np.median(dphi / dx_mm[None, :]))
+    dphi_dt = np.angle(np.exp(1j * np.diff(phases, axis=0))) * fs_hz
+    omega = float(np.median(np.abs(dphi_dt)))
+    adj_vel = -omega / grad if abs(grad) > 1e-5 else 0.0
     f_psd, psd = spectral.compute_welch_psd(arr_ch_t.T, fs=fs_hz, nperseg=min(256, arr_ch_t.shape[1]), axis=0)
     peak_f = float(spectral.compute_peak_frequency(f_psd, psd.mean(axis=1), band=(4.0, 20.0)))
     return {
         "peak_f_hz": peak_f,
-        "det": det,
+        "adj_dphi": float(np.median(dphi)),
+        "adj_vel_mm_s": float(adj_vel),
         "phases": phases,
     }
 

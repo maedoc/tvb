@@ -203,14 +203,14 @@ def build_maturation_sc(
     return sc_mod * (total_base / total_mod)
 
 
-def build_linear_rww_jacobian(
+def build_linear_leaky_jacobian(
     w_sc: np.ndarray,
     g_cpl: float,
     trans_axis: np.ndarray,
     stage: float,
     tau_s: float = 0.1,
 ) -> np.ndarray:
-    """Build a stable linearized cortical Jacobian with adolescent hierarchical gain."""
+    """Build a 1-variable scalar leaky rate Jacobian (not a 2N×2N RWW-EI linearization)."""
     n = w_sc.shape[0]
     row_sum = np.maximum(w_sc.sum(axis=1), 1e-12)
     w_norm = w_sc / row_sum[:, None]
@@ -364,7 +364,7 @@ def plot_adolescent_expansion_and_tvb(
     ax.plot(st_b, scfc_bold_hi, "s", color="#c84630", ms=7, label="TVB BOLD: high-ecc")
     ax.set_xlabel("Adolescent maturation stage (0=early → 1=late)")
     ax.set_ylabel("Node SC–FC Spearman coupling")
-    ax.set_title("SC–FC Coupling (modest stage shift, prelim. hierarchy)")
+    ax.set_title("SC–FC (inverted by SC_deg–ecc r=+0.42 in scaffold)")
     ax.legend(fontsize=8)
 
     ax = axes[1, 1]

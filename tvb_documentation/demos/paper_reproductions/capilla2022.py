@@ -170,8 +170,13 @@ def map_atlas_to_connectome(
     roi_mni: np.ndarray,
     roi_freq_hz: np.ndarray,
 ) -> np.ndarray:
-    """Assign each TVB connectome region the median empirical frequency of its nearest AAL ROI."""
-    dists = np.linalg.norm(conn_centres[:, None, :] - roi_mni[None, :, :], axis=-1)
+    """Assign each TVB connectome region the median empirical frequency of its nearest AAL ROI.
+
+    TVB ``connectivity_76.zip`` uses ``(PA, RL, IS)`` axes whereas MNI uses ``(LR, PA, IS)``;
+    rotate connectome centres via ``(-y_tvb, x_tvb, z_tvb)`` before matching.
+    """
+    c_mni = np.column_stack([-conn_centres[:, 1], conn_centres[:, 0], conn_centres[:, 2]])
+    dists = np.linalg.norm(c_mni[:, None, :] - roi_mni[None, :, :], axis=-1)
     nn_idx = np.argmin(dists, axis=1)
     return np.asarray(roi_freq_hz[nn_idx], dtype=np.float64)
 
@@ -181,12 +186,12 @@ def build_meg_helmet_gain(
     n_sensors: int = 48,
     radius_scale: float = 1.45,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Build a synthetic upper-hemisphere MEG sensor array and inverse-distance leadfield."""
+    """Build a synthetic upper spherical-cap sensor array and unipolar ``1/r^2`` smoother."""
     center = conn_centres.mean(axis=0)
     span = float(np.max(np.linalg.norm(conn_centres - center, axis=1)))
     r_helm = span * radius_scale
     idx = np.arange(n_sensors, dtype=np.float64) + 0.5
-    phi = np.arccos(1.0 - 0.88 * idx / n_sensors)  # upper cap
+    phi = np.arccos(1.0 - 0.88 * idx / n_sensors)  # upper spherical cap
     theta = np.pi * (1.0 + np.sqrt(5.0)) * idx
     sx = r_helm * np.sin(phi) * np.cos(theta)
     sy = r_helm * np.sin(phi) * np.sin(theta)
@@ -194,7 +199,7 @@ def build_meg_helmet_gain(
     sensors = center[None, :] + np.column_stack([sx, sy, sz])
     disp = sensors[:, None, :] - conn_centres[None, :, :]
     dist = np.maximum(np.linalg.norm(disp, axis=-1), 10.0)
-    # Dipolar 1/r^2 decay projected loosely onto tangential field proxy
+    # Scalar unipolar 1/r^2 spatial smoother (not a signed dipolar tangential MEG leadfield)
     gain = 1.0 / (dist ** 2)
     gain = gain / np.maximum(gain.sum(axis=1, keepdims=True), 1e-12)
     return gain, sensors
@@ -208,7 +213,7 @@ def extract_peak_frequencies(
     """Compute Welch PSD and peak natural frequency per region/sensor."""
     x = np.asarray(ts_t_n, dtype=np.float64)
     x = x - x.mean(axis=0, keepdims=True)
-    nperseg = min(1024, x.shape[0])
+    nperseg = min(512, x.shape[0])
     freqs, psd = spectral.compute_welch_psd(x, fs=fs_hz, nperseg=nperseg, axis=0)
     peaks = np.array(
         [float(spectral.compute_peak_frequency(freqs, psd[:, i], band=band)) for i in range(x.shape[1])],
@@ -293,14 +298,15 @@ def plot_tvb_natural_freq_reproduction(
     axes[0, 0].plot(lims, lims, "k--", lw=1.0)
     axes[0, 0].set_xlabel("Empirical atlas frequency (Hz)")
     axes[0, 0].set_ylabel("TVB simulated peak frequency (Hz)")
-    axes[0, 0].set_title("Region-Wise Natural Frequency Match")
+    axes[0, 0].set_title("Prescribed Time-Rescaling Check (by construction)")
     axes[0, 0].legend(frameon=False, fontsize=8.5)
     axes[0, 0].grid(alpha=0.3)
 
-    y_ap = conn_centres[:, 1]
+    # TVB connectivity_76 stores Posterior -> Anterior along centres[:, 0]
+    y_ap = conn_centres[:, 0]
     axes[0, 1].scatter(y_ap, target_f, s=26, color="#1d3557", alpha=0.7, label="Empirical AAL target")
     axes[0, 1].scatter(y_ap, grad_peaks, s=28, color="#e63946", marker="^", alpha=0.85, label="TVB graded JansenRit")
-    axes[0, 1].set_xlabel("Connectome Y — Posterior → Anterior (mm)")
+    axes[0, 1].set_xlabel("Connectome X — Posterior → Anterior (mm)")
     axes[0, 1].set_ylabel("Peak frequency (Hz)")
     axes[0, 1].set_title("Caudo-Rostral Frequency Gradient")
     axes[0, 1].legend(frameon=False, fontsize=8.5)

@@ -33,10 +33,10 @@
 # | Aspect | Grabot et al. (2025) | This Demo |
 # |---|---|---|
 # | Empirical data | 19-subject simultaneous MEG (mag+grad) + EEG + pRF FreeSurfer (~28 GB raw) | Live Zenodo `13968952` `2_code_toolbox.zip` (431 KB) + `Pipeline6_*_R2.csv` fetched via HTTP Range from `1_code_figures.zip` |
-# | Cortical geometry | Subject-specific retinotopic V1–V3 pRF surfaces | TVB bundled `cortex_16384.zip` bilateral `lV1` + `rV1` patch (32 eccentricity-ordered vertices) |
+# | Cortical geometry | Subject-specific retinotopic V1–V3 pRF surfaces | TVB bundled `cortex_16384.zip` bilateral `lV1` + `rV1` patch (32 eccentricity-ordered vertices; ~184 mm surface arc span vs. 9.2 mm Horton–Hoyt `cort_eccen_mm`, uniform 12 mm coupling lengths) |
 # | Wave generator | Analytic retinotopic sinusoids (`TRAV_OUT`, `TRAV_IN`, `STANDING`) | TVB `ExprModel.from_equations` (5 Hz Hopf-like oscillators) with delayed directed `intra` projections |
-# | Forward operators | Subject MEG (mag+grad) + EEG BEM leadfields | Simultaneous TVB `monitors.EEG.from_region_gain` (62-ch) + `monitors.MEG.from_region_gain` (248-ch) |
-# | Evaluation metric | Complex cross-condition $R^2$ & frequency specificity (Figs. 4–5) | Identical complex $R^2$ confusion matrix + discriminability index $D = \overline{R^2_{\mathrm{diag}}} - \overline{R^2_{\mathrm{off}}}$ + `analyzers.waves.detect_phase_waves` |
+# | Forward operators | Subject MEG (mag+grad) + EEG BEM leadfields | Simultaneous TVB `monitors.EEG.from_region_gain` (62-ch) + `monitors.MEG.from_region_gain` (248-ch; dimensionless scaled leadfield `std ≈ 2.4e-6`) |
+# | Evaluation metric | Complex cross-condition $R^2$ & frequency specificity (Figs. 4–5) | Identical complex $R^2$ confusion matrix + discriminability index $D = \overline{R^2_{\mathrm{diag}}} - \overline{R^2_{\mathrm{off}}}$ + adjacent-ring circular phase-gradient speed (`Δφ`, `mm/s`) |
 
 # %% [markdown]
 # ## 1. Empirical V1 Wave Model-Comparison Data (Zenodo `13968952`)
@@ -78,6 +78,8 @@ n_v = len(patch["patch_idx"])
 n_rings = int(patch["n_rings"])
 print(
     f"Bilateral V1 patch: {n_v} vertices (from {int(patch['n_v1_total'])} V1 vertices) | "
+    f"surface ring arc span={float(patch['ring_arc_mm']):.1f} mm (median step={float(patch['ring_step_median_mm']):.1f} mm) "
+    f"vs. Horton–Hoyt cort_eccen_mm span={float(patch['ecc_span_mm']):.1f} mm | "
     f"EEG gain={patch['eeg_gain'].shape} | MEG gain={patch['meg_gain'].shape}"
 )
 
@@ -133,22 +135,33 @@ def run_v1_wave(mode: str, cv_m_s: float = 0.6, sim_ms: float = 3000.0, burn_ms:
     return t_s, eeg_ts, meg_ts, src_ts
 
 
-phasors_eeg, phasors_meg, phasors_comb = {}, {}, {}
-for mode in gr.WAVE_MODES:
-    t_s, eeg_ts, meg_ts, src_ts = run_v1_wave(mode, cv_m_s=0.6, seed=42)
-    ce = gr.complex_sensor_vector(eeg_ts, t_s, freq_hz=5.0)
-    cm = gr.complex_sensor_vector(meg_ts, t_s, freq_hz=5.0)
-    phasors_eeg[mode] = ce
-    phasors_meg[mode] = cm
-    phasors_comb[mode] = np.concatenate([ce / np.linalg.norm(ce), cm / np.linalg.norm(cm)])
-    pw = gr.measure_source_wave_direction(src_ts[:, :n_rings], dt_s=0.01, ecc_mm=patch["ecc_mm"][:n_rings])
-    print(f"  {mode:8s}: source wave coh={pw['coherence']:.2f}, v_x={pw['velocity_x']:+.2f} mm/s")
+# Average confusion matrices across 3 seeds to reduce single-seed STANDING drift asymmetry.
+seeds_cm = (42, 43, 44)
+sim_eeg_mats, sim_meg_mats, sim_comb_mats = [], [], []
+for s_idx, seed_val in enumerate(seeds_cm):
+    pe_s, pm_s, pc_s = {}, {}, {}
+    for mode in gr.WAVE_MODES:
+        t_s, eeg_ts, meg_ts, src_ts = run_v1_wave(mode, cv_m_s=0.6, seed=seed_val)
+        ce = gr.complex_sensor_vector(eeg_ts, t_s, freq_hz=5.0)
+        cm = gr.complex_sensor_vector(meg_ts, t_s, freq_hz=5.0)
+        pe_s[mode] = ce
+        pm_s[mode] = cm
+        pc_s[mode] = np.concatenate([ce / np.linalg.norm(ce), cm / np.linalg.norm(cm)])
+        if s_idx == 0:
+            pw = gr.measure_source_wave_direction(src_ts[:, :n_rings], dt_s=0.01, ecc_mm=patch["ecc_mm"][:n_rings])
+            print(
+                f"  {mode:8s} (seed {seed_val}): Δφ={pw['dphi_rad']:+.3f} rad/ring, "
+                f"coh={pw['coherence']:.2f}, v_x={pw['velocity_x']:+.1f} mm/s (ecc scale)"
+            )
+    sim_eeg_mats.append(gr.compute_confusion_matrix(pe_s))
+    sim_meg_mats.append(gr.compute_confusion_matrix(pm_s))
+    sim_comb_mats.append(gr.compute_confusion_matrix(pc_s))
 
-sim_eeg_mat = gr.compute_confusion_matrix(phasors_eeg)
-sim_meg_mat = gr.compute_confusion_matrix(phasors_meg)
-sim_comb_mat = gr.compute_confusion_matrix(phasors_comb)
+sim_eeg_mat = np.mean(sim_eeg_mats, axis=0)
+sim_meg_mat = np.mean(sim_meg_mats, axis=0)
+sim_comb_mat = np.mean(sim_comb_mats, axis=0)
 print(
-    f"Sensor discriminability D: EEG-62={gr.discriminability_index(sim_eeg_mat):+.3f} | "
+    f"3-seed mean sensor discriminability D: EEG-62={gr.discriminability_index(sim_eeg_mat):+.3f} | "
     f"MEG-248={gr.discriminability_index(sim_meg_mat):+.3f} | "
     f"Combined={gr.discriminability_index(sim_comb_mat):+.3f}"
 )

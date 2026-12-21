@@ -36,9 +36,9 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Miller et al. (2021) | This Demo |
 # |---|---|---|
-# | Empirical CCEP | `ds003708` `sub-01` full run (2.90 GB, 41 stim pairs × ~10 pulses) | **12 distinct stimulation sites** fetched via targeted HTTP-Range windows (**8.31 MB total**, 349× smaller) + `_electrodes.tsv` (6.8 KB) & `_events.tsv` (48 KB) |
-# | BPC extraction | Iterative NMF-like BPC clustering (no sklearn needed) | Sign-aligned **SVD Basis Profile Curves** (`np.linalg.svd`) |
-# | Mechanistic model | Conceptual pathway decomposition | TVB DK-68 **`JansenRit`** + sequential **`PulseTrain`** from MNI-mapped source nodes → single target **`monitors.iEEG.from_region_gain`** sensor |
+# | Empirical CCEP | `ds003708` `sub-01` full run (2.90 GB, 41 stim pairs × ~10 pulses) | **12 distinct stimulation sites** (1 middle pulse per block; single-pulse variance disclosed) via HTTP-Range (**8.31 MB**, 349× smaller); `[-4, +20] ms` blanked, SVD starts at `25 ms` |
+# | BPC extraction | Iterative NMF-like BPC clustering (no sklearn needed) | Row std-normalized, sign-aligned **SVD Basis Profile Curves** (`np.linalg.svd`) for both empirical and TVB matrices |
+# | Mechanistic model | Conceptual pathway decomposition | TVB DK-68 **`JansenRit`** + sequential **`PulseTrain`** from **Destrieux-mapped** source nodes (self-stim excluded) → target **`monitors.iEEG.from_region_gain`** sensor |
 
 # %% [markdown]
 # ## 1. Fetch Multi-Site Convergent CCEP Windows (`ds003708`, `< 10 MB`)
@@ -56,7 +56,9 @@ from tvb.simulator import coupling, integrators, models, monitors, simulator
 from paper_reproductions import miller2021 as m21
 
 ds = m21.load_miller2021_dataset(seed=42, synthetic=False)
-emp_bpc = m21.compute_svd_bpcs(ds["ccep_matrix"], ds["times_ms"], n_components=3)
+emp_bpc = m21.compute_svd_bpcs(
+    ds["ccep_matrix"], ds["times_ms"], resp_window_ms=(25.0, 350.0), n_components=3, normalize_rows=True
+)
 
 print(
     f"Synthetic fallback: {ds['is_synthetic']} | "
@@ -72,10 +74,19 @@ print(
 # %% [markdown]
 # ## 2. TVB Convergent Multi-Source `PulseTrain` → Target `iEEG` Simulation
 #
-# We map each stimulated bipolar pair and the recording target (`LAD2`) from MNI152 space onto
-# the nearest parcel of TVB's `connectivity_68.zip` (`DK-68`), then stimulate each source node
-# sequentially while recording exclusively at the single target node through
+# We map each stimulated bipolar pair and the **auto-selected** recording target (highest
+# post-stimulus RMS across non-stimulated contacts, yielding **`LPD3`** on `ds003708 sub-01`) onto
+# TVB's `connectivity_68.zip` (`DK-68`) using the anatomical **`Destrieux_label_text`** already
+# provided in `electrodes.tsv` (avoiding the dorsal shift of an axis-aligned MNI bounding-box
+# stretch), explicitly **exclude `tgt_node` from `sim_sources`** so zero self-stimulation occurs,
+# and stimulate each distinct inter-regional source while recording at `tgt_node` via
 # **`monitors.iEEG.from_region_gain`**.
+#
+# *Interpretation note:* Under weakly damped `JansenRit` (`a=0.10, b=0.05, mu=0.22`), the first two
+# TVB SVD components naturally form a ~90° quadrature pair of phase-shifted 10 Hz damped eigenmodes
+# spanning conduction-delay differences across pathways. On the empirical side, each row is a single
+# pulse per block (linearly blanked over `[-4, +20] ms` before zero-phase `1–45 Hz` filtering), so
+# SVD starts at `25 ms` to reduce blanking-edge ringing.
 
 # %%
 conn = Connectivity.from_file("connectivity_68.zip")
@@ -91,11 +102,18 @@ conn.set_idelays(dt)
 n_reg = conn.number_of_regions
 ic_zero = np.zeros((conn.horizon, 6, n_reg, 1), dtype=np.float64)
 labels = [str(l) for l in conn.region_labels]
-src_nodes = m21.map_mni_to_dk68(ds["stim_mni"], conn.centres)
-tgt_node = int(m21.map_mni_to_dk68(ds["target_mni"], conn.centres)[0])
-unique_srcs = sorted({int(i) for i in src_nodes})
-print(f"Target {ds['target_name']} → DK-68 node {tgt_node} ({labels[tgt_node]})")
-print(f"Mapped {len(ds['stim_sites'])} stim pairs → {len(unique_srcs)} unique DK-68 sources")
+src_nodes = m21.map_destrieux_to_dk68(ds["stim_destrieux"], labels, ds["stim_mni"], conn.centres)
+tgt_node = int(
+    m21.map_destrieux_to_dk68([ds["target_destrieux"]], labels, ds["target_mni"], conn.centres)[0]
+)
+unique_srcs = sorted({int(i) for i in src_nodes if int(i) != tgt_node})
+print(
+    f"Target {ds['target_name']} ({ds['target_destrieux']}) → DK-68 node {tgt_node} ({labels[tgt_node]})"
+)
+print(
+    f"Mapped {len(ds['stim_sites'])} stim pairs → {len(unique_srcs)} unique non-target DK-68 sources "
+    f"(self-stim excluded: {tgt_node not in unique_srcs})"
+)
 
 gain_tgt = np.zeros((1, n_reg), dtype=np.float64)
 gain_tgt[0, tgt_node] = 1.0
@@ -147,18 +165,21 @@ def simulate_convergent_pulse(src_idx: int, base_trace: np.ndarray) -> tuple:
 sim_sources = list(unique_srcs)
 for extra in ("l_precentral", "l_superiorfrontal", "l_lateraloccipital", "l_insula", "l_precuneus"):
     ei = next(i for i, l in enumerate(labels) if extra in l.lower())
-    if ei not in sim_sources:
+    if ei != tgt_node and ei not in sim_sources:
         sim_sources.append(ei)
+assert tgt_node not in sim_sources, "Self-stimulation detected: target node must not be in sim_sources."
+print("Simulated DK-68 source hubs:", [labels[i] for i in sim_sources])
 
 sim_t_ms, base_trace = _sim_tgt_trace(sim_sources[0], amp=0.0)
 sim_traces = []
 for si in sim_sources:
     sim_t_ms, ev = simulate_convergent_pulse(si, base_trace)
-    norm_s = max(float(np.std(ev[sim_t_ms >= 15.0])), 1e-9)
-    sim_traces.append(ev / norm_s)
+    sim_traces.append(ev)
 
 sim_mat = np.stack(sim_traces, axis=0)
-sim_bpc = m21.compute_svd_bpcs(sim_mat, sim_t_ms, resp_window_ms=(15.0, 350.0), n_components=3)
+sim_bpc = m21.compute_svd_bpcs(
+    sim_mat, sim_t_ms, resp_window_ms=(25.0, 350.0), n_components=3, normalize_rows=True
+)
 print(
     f"Simulated convergent matrix: {sim_mat.shape} | "
     f"TVB SVD variance explained (top 3 BPCs): "

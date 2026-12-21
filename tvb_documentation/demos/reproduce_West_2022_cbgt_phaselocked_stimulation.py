@@ -36,7 +36,7 @@
 # | Circuit & parameters | `SimModelData_M10.mat` (6 regions, 10 tracts) | **Exact posterior loaded from Zenodo `5971846`** |
 # | Simulator | Custom MATLAB `spm_fx_compile_120319.m` | **TVB `mosaic`** (`6 Subnetwork`s + delayed `inter()` + `Sigmoidal`) |
 # | Pathway sweep | Hyperdirect × pallidosubthalamic (Figs. 2–3) | 5×5 `MMC→STN` × `GPe→STN` beta-power map |
-# | Closed-loop stim | `BAA_sim_phaseLockedStim.m` (Figs. 4–5) | 8-phase Hilbert-tracked STN beta → MMC stimulation |
+# | Closed-loop stim | `BAA_sim_phaseLockedStim.m` (Figs. 4–5) | 8-phase closed-loop loop (matched ms→s noise scaling, 5 ms updates) |
 # | Spectral metrics | NPD & cross-spectra (6–68 Hz) | `analyzers.spectral` + `analyzers.node_coherence` |
 
 # %% [markdown]
@@ -112,13 +112,13 @@ projections = [
     if abs(float(a_ms[dst_i, src_i])) >= 1e-4 and d_ms[dst_i, src_i] > 0.0
 ]
 nets = NetworkSet(subnets=list(subnets.values()), projections=projections).configure()
-sim = Simulator(nets=nets, simulation_length=4000.0, backend="cpp").configure()
+sim = Simulator(nets=nets, simulation_length=8000.0, backend="cpp").configure()
 sim.run(initial_conditions=list(nets.zero_states()))
 
 t_ms, traces = w22.extract_mosaic_traces(sim)
 base_sum = w22.compute_cbgt_spectral_summary(traces, fs_hz=1000.0, burn_samples=1000)
 print(
-    f"Mosaic CBGT baseline: STN peak = {base_sum['stn_peak_hz']:.2f} Hz | "
+    f"Mosaic CBGT baseline (8 s): STN peak = {base_sum['stn_peak_hz']:.2f} Hz | "
     f"STN beta power = {base_sum['stn_beta_pow']:.3e} | MMC–STN beta coherence = {base_sum['beta_coh']:.3f}"
 )
 fig_1 = w22.plot_baseline_cbgt_spectra(t_ms, traces, base_sum)
@@ -127,11 +127,24 @@ plt.show()
 # %% [markdown]
 # ## 2. Pathway Modulation Sweep (Figs. 2–3) & Closed-Loop Phase-Locked Stimulation (Figs. 4–5)
 #
+# For per-step closed-loop phase feedback we use `_simulate_cbgt_euler_with_stim`, matching the
+# TVB `mosaic` `HeunStochastic` noise variance (`1000 * sqrt(2 * nsig * dt_ms)`) exactly in seconds
+# units (and verifying baseline STN beta-power parity directly against Cell 1).
 # We sweep the **hyperdirect (`MMC → STN`)** and **pallidosubthalamic (`GPe → STN`)** coupling scales
 # around the fitted Parkinsonian operating point, then run closed-loop cortical (`MMC`) stimulation
-# phase-locked to ongoing beta-band (14–26 Hz) activity sensed in `STN` across 8 target phases $\phi^*$.
+# phase-locked to ongoing beta-band (14–26 Hz) activity sensed in `STN` across 8 target phases $\phi^*$
+# (wrapped cleanly to `360°`). Note that `filtfilt` + endpoint `hilbert` is a non-causal proxy updated
+# every `5 ms` (~36° at 20 Hz beta).
 
 # %%
+euler_base = w22._simulate_cbgt_euler_with_stim(params, t_end_s=4.0, target_phase=None, seed=42)
+euler_sum = w22.compute_cbgt_spectral_summary(euler_base, fs_hz=1000.0, burn_samples=1000)
+print(
+    f"Baseline parity (mosaic vs Euler): STN peak {base_sum['stn_peak_hz']:.2f} vs {euler_sum['stn_peak_hz']:.2f} Hz | "
+    f"STN beta power {base_sum['stn_beta_pow']:.3e} vs {euler_sum['stn_beta_pow']:.3e} "
+    f"(ratio={euler_sum['stn_beta_pow'] / max(base_sum['stn_beta_pow'], 1e-18):.2f}x)"
+)
+
 hd_vals = np.linspace(0.5, 1.5, 5)
 ps_vals = np.linspace(0.6, 1.4, 5)
 pw_res = w22.run_pathway_modulation_sweep(params, hd_vals, ps_vals, seed=42)
@@ -140,7 +153,7 @@ print(
     f"{pw_res['beta_pow'].max() / (pw_res['beta_pow'].min() + 1e-18):.2f}x"
 )
 
-pl_res = w22.run_phase_locked_stim_sweep(params, n_phases=8, stim_amp=0.002, seed=42)
+pl_res = w22.run_phase_locked_stim_sweep(params, n_phases=8, stim_amp=1.0, seed=42)
 pct_delta = (pl_res["rel_beta"] - 1.0) * 100.0
 best_i = int(np.argmin(pct_delta))
 worst_i = int(np.argmax(pct_delta))

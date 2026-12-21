@@ -42,7 +42,14 @@ LEMON_META_URL = (
     "Behavioural_Data_MPILMBB_LEMON/"
     "META_File_IDs_Age_Gender_Education_Drug_Smoke_SKID_LEMON.csv"
 )
-EXEMPLARS = (("Young", "sub-010003"), ("Older", "sub-010002"))
+EXEMPLARS = (
+    ("Young", "sub-010003"),
+    ("Young", "sub-010017"),
+    ("Young", "sub-010022"),
+    ("Older", "sub-010002"),
+    ("Older", "sub-010004"),
+    ("Older", "sub-010006"),
+)
 POST_LABELS = ("O1", "O2", "Oz", "PO3", "PO4", "POz", "P3", "P4", "Pz")
 TEN20_BRAINSTORM = (
     "Fp1", "Fp2", "F3", "F4", "C3", "C4", "P3", "P4", "O1", "O2",
@@ -71,30 +78,26 @@ def _synthetic_lemon(seed: int = 42) -> Dict[str, object]:
     n_samp = int(60.0 * fs)
     t = np.arange(n_samp, dtype=np.float64) / fs
     freqs_fft = np.fft.rfftfreq(n_samp, d=1.0 / fs)
-    subjects: Dict[str, Dict[str, object]] = {}
+    groups: Dict[str, List[Dict[str, object]]] = {"Young": [], "Older": []}
     specs = {
-        "Young": ("sub-010003", "20-25", "Gymnasium", 10.1, 1.95, 5.0),
-        "Older": ("sub-010002", "65-70", "Realschule", 8.9, 1.15, 2.8),
+        "Young": (("sub-010003", "sub-010017", "sub-010022"), "20-25", 10.1, 1.85, 5.0),
+        "Older": (("sub-010002", "sub-010004", "sub-010006"), "65-70", 9.0, 1.15, 2.8),
     }
-    for label, (sid, age, edu, iapf, chi, a_amp) in specs.items():
-        data = np.zeros((len(POST_LABELS), n_samp), dtype=np.float64)
-        pink = (np.maximum(freqs_fft, 0.5)) ** (-0.5 * chi)
-        for ci in range(len(POST_LABELS)):
-            spec = pink * (rng.standard_normal(freqs_fft.size) + 1j * rng.standard_normal(freqs_fft.size))
-            bg = np.fft.irfft(spec, n=n_samp)
-            bg = bg / np.maximum(bg.std(), 1e-12) * (2.5 if label == "Young" else 1.2)
-            alpha = a_amp * np.sin(2.0 * np.pi * iapf * t + rng.uniform(0.0, 2.0 * np.pi))
-            data[ci] = bg + alpha
-        subjects[label] = {
-            "sid": sid,
-            "data": data,
-            "sfreq": fs,
-            "ch_names": list(POST_LABELS),
-            "age": age,
-            "education": edu,
-        }
+    for label, (sids, age, iapf_mu, chi_mu, a_amp) in specs.items():
+        for sid in sids:
+            chi = chi_mu + rng.normal(0.0, 0.08)
+            iapf = iapf_mu + rng.normal(0.0, 0.25)
+            data = np.zeros((len(POST_LABELS), n_samp), dtype=np.float64)
+            pink = np.maximum(freqs_fft, 0.5) ** (-0.5 * chi)
+            for ci in range(len(POST_LABELS)):
+                spec = pink * (rng.standard_normal(freqs_fft.size) + 1j * rng.standard_normal(freqs_fft.size))
+                bg = np.fft.irfft(spec, n=n_samp)
+                bg = bg / np.maximum(bg.std(), 1e-12) * (2.5 if label == "Young" else 1.2)
+                alpha = a_amp * np.sin(2.0 * np.pi * iapf * t + rng.uniform(0.0, 2.0 * np.pi))
+                data[ci] = bg + alpha
+            groups[label].append({"sid": sid, "data": data, "sfreq": fs, "ch_names": list(POST_LABELS), "age": age, "education": "n/a"})
     return {
-        "subjects": subjects,
+        "groups": groups,
         "meta_summary": {"young": 153, "older": 74, "total": 227},
         "is_synthetic": True,
     }
@@ -109,29 +112,29 @@ def load_montemurro2024_dataset(
     max_seconds: float = 60.0,
     seed: int = 42,
 ) -> Dict[str, object]:
-    """Load LEMON metadata CSV plus 1 young and 1 older eyes-closed ``.set/.fdt`` pair."""
+    """Load LEMON metadata CSV plus 3 young and 3 older eyes-closed ``.set/.fdt`` recordings."""
     ldir = data_utils.cache_dir(SUBDIR)
     try:
         meta_path = data_utils.ensure_file(LEMON_META_URL, ldir / "META_LEMON.csv")
         with open(meta_path, newline="", encoding="utf-8") as fh:
             rows = list(csv.DictReader(fh))
         meta_map = {str(r.get("ID", "")).strip(): r for r in rows}
-        subjects: Dict[str, Dict[str, object]] = {}
+        groups: Dict[str, List[Dict[str, object]]] = {"Young": [], "Older": []}
         for label, sid in EXEMPLARS:
             sp = data_utils.ensure_file(f"{LEMON_EEG_BASE}/{sid}_EC.set", ldir / f"{sid}_EC.set")
             data_utils.ensure_file(f"{LEMON_EEG_BASE}/{sid}_EC.fdt", ldir / f"{sid}_EC.fdt")
             rec = neuro_io.read_eeglab_set(sp, max_seconds=max_seconds)
             meta = meta_map.get(sid, {})
-            subjects[label] = {
+            groups[label].append({
                 "sid": sid,
                 "data": _average_reference(np.asarray(rec["data"], dtype=np.float64)),
                 "sfreq": float(rec["sfreq"]),
                 "ch_names": list(rec["ch_names"]),
                 "age": str(meta.get("Age", "n/a")),
                 "education": str(meta.get("Education", "n/a")),
-            }
+            })
         return {
-            "subjects": subjects,
+            "groups": groups,
             "meta_summary": _summarize_meta_ages(rows),
             "is_synthetic": False,
         }
@@ -144,6 +147,22 @@ def load_montemurro2024_dataset(
         return _synthetic_lemon(seed=seed)
 
 
+def _fit_aperiodic_excluding_alpha(
+    f_fit: np.ndarray,
+    psd_fit: np.ndarray,
+    excl_band: Tuple[float, float] = (7.0, 13.0),
+) -> Tuple[float, float, float]:
+    """Fit log10 PSD = intercept + slope*log10(f) excluding the broad alpha peak."""
+    log_f = np.log10(f_fit)
+    log_p = np.log10(np.maximum(psd_fit, 1e-18))
+    bg = (f_fit < excl_band[0]) | (f_fit > excl_band[1])
+    slope, intercept = np.polyfit(log_f[bg], log_p[bg], 1)
+    pred_bg = intercept + slope * log_f[bg]
+    ss_res = float(np.sum((log_p[bg] - pred_bg) ** 2))
+    ss_tot = max(float(np.sum((log_p[bg] - log_p[bg].mean()) ** 2)), 1e-12)
+    return float(slope), float(intercept), 1.0 - ss_res / ss_tot
+
+
 def analyze_aperiodic_and_alpha(
     data_ch_t: np.ndarray,
     sfreq: float,
@@ -153,7 +172,7 @@ def analyze_aperiodic_and_alpha(
     fit_range: Tuple[float, float] = (2.0, 40.0),
     alpha_band: Tuple[float, float] = (6.0, 14.0),
 ) -> Dict[str, object]:
-    """Extract Welch PSD, 1/f exponent/offset, detrended periodic spectrum, and IAPF."""
+    """Extract Welch PSD, alpha-excluded 1/f exponent/offset/R², periodic spectrum, and IAPF."""
     lower = [str(c).strip().lower() for c in ch_names]
     wanted = {t.lower() for t in target_labels}
     idx = [i for i, name in enumerate(lower) if name in wanted]
@@ -161,9 +180,12 @@ def analyze_aperiodic_and_alpha(
     nperseg = int(min(4.0 * sfreq, sub.shape[1]))
     freqs, psd = spectral.compute_welch_psd(sub.T, fs=sfreq, nperseg=nperseg, axis=0)
     psd_mean = psd.mean(axis=1)
-    det_log, slope, intercept = spectral.detrend_one_over_f(freqs, psd_mean, fit_range=fit_range)
+    _, slope_raw, _ = spectral.detrend_one_over_f(freqs, psd_mean, fit_range=fit_range)
     mask = (freqs >= fit_range[0]) & (freqs <= fit_range[1]) & (freqs > 0.0)
     f_fit = freqs[mask]
+    psd_fit = psd_mean[mask]
+    slope, intercept, r2 = _fit_aperiodic_excluding_alpha(f_fit, psd_fit)
+    det_log = np.log10(np.maximum(psd_fit, 1e-18)) - (intercept + slope * np.log10(f_fit))
     periodic = 10.0 ** det_log
     iapf_raw = float(spectral.compute_peak_frequency(freqs, psd_mean, band=alpha_band))
     iapf_per = float(spectral.compute_peak_frequency(f_fit, periodic, band=alpha_band))
@@ -174,11 +196,39 @@ def analyze_aperiodic_and_alpha(
         "periodic": periodic,
         "fit_line": 10.0 ** (intercept + slope * np.log10(f_fit)),
         "exponent": float(-slope),
+        "exponent_tvb_raw": float(-slope_raw),
         "offset": float(intercept),
+        "fit_r2": float(r2),
         "iapf_raw": iapf_raw,
         "iapf_periodic": iapf_per,
         "n_channels": len(idx),
     }
+
+
+def summarize_lemon_groups(group_recs: Dict[str, List[Dict[str, object]]]) -> Dict[str, Dict[str, object]]:
+    """Aggregate Young and Older LEMON mini-cohort spectra as medians & IQRs."""
+    out: Dict[str, Dict[str, object]] = {}
+    for grp, recs in group_recs.items():
+        items = [analyze_aperiodic_and_alpha(r["data"], r["sfreq"], r["ch_names"]) for r in recs]
+        f_fit = items[0]["f_fit"]
+        p_stack = np.stack([it["psd"][(it["freqs"] >= 2.0) & (it["freqs"] <= 40.0)] for it in items])
+        per_stack = np.stack([np.log10(it["periodic"]) for it in items])
+        fit_stack = np.stack([it["fit_line"] for it in items])
+        out[grp] = {
+            "n": len(items),
+            "items": items,
+            "f_fit": f_fit,
+            "psd_q50": np.median(p_stack, axis=0),
+            "psd_q25": np.percentile(p_stack, 25.0, axis=0),
+            "psd_q75": np.percentile(p_stack, 75.0, axis=0),
+            "fit_q50": np.median(fit_stack, axis=0),
+            "per_q50": np.median(per_stack, axis=0),
+            "exponent": np.percentile([it["exponent"] for it in items], [25, 50, 75]),
+            "offset": np.percentile([it["offset"] for it in items], [25, 50, 75]),
+            "fit_r2": float(np.median([it["fit_r2"] for it in items])),
+            "iapf_periodic": np.percentile([it["iapf_periodic"] for it in items], [25, 50, 75]),
+        }
+    return out
 
 
 def build_dk68_eeg_setup() -> Dict[str, object]:
@@ -220,33 +270,40 @@ def build_dk68_eeg_setup() -> Dict[str, object]:
 
 
 def plot_empirical_lemon(
-    emp_res: Dict[str, Dict[str, object]],
-    subjects: Dict[str, Dict[str, object]],
+    emp_sum: Dict[str, Dict[str, object]],
     meta_summary: Dict[str, int],
     is_synthetic: bool = False,
 ) -> plt.Figure:
-    """Plot Young vs. Older log-log PSD with 1/f fits, periodic spectrum, and parameter bars."""
+    """Plot Young vs. Older mini-cohort log-log PSD with α-excluded 1/f fits, periodic peak, & bars."""
     fig, axes = plt.subplots(1, 3, figsize=(14.4, 4.3))
+    n_y, n_o = emp_sum["Young"]["n"], emp_sum["Older"]["n"]
     fig.suptitle(
-        f"Montemurro et al. (2024) — LEMON Aging EEG Exemplars "
-        f"(Cohort: {meta_summary['young']} Young, {meta_summary['older']} Older)"
+        f"Montemurro et al. (2024) — LEMON Aging Mini-Cohort (n={n_y} Young, {n_o} Older; "
+        f"full: {meta_summary['young']}/{meta_summary['older']})"
         + (" [Synthetic Fallback]" if is_synthetic else ""),
-        fontsize=11.2,
+        fontsize=11.0,
         fontweight="bold",
     )
     colors = {"Young": "#1d3557", "Older": "#e63946"}
     for grp, col in colors.items():
-        r = emp_res[grp]
-        age = subjects[grp]["age"]
-        axes[0].loglog(r["f_fit"], r["psd"][(r["freqs"] >= 2.0) & (r["freqs"] <= 40.0)], color=col, lw=2.0, label=f"{grp} ({age} yr)")
-        axes[0].loglog(r["f_fit"], r["fit_line"], color=col, ls="--", lw=1.4, label=f"1/f χ={r['exponent']:.2f}")
-        axes[1].plot(r["f_fit"], np.log10(r["periodic"]), color=col, lw=2.0, label=f"{grp}: IAPF={r['iapf_periodic']:.2f} Hz")
+        r = emp_sum[grp]
+        axes[0].loglog(r["f_fit"], r["psd_q50"], color=col, lw=2.0, label=f"{grp} median")
+        axes[0].fill_between(r["f_fit"], r["psd_q25"], r["psd_q75"], color=col, alpha=0.14)
+        axes[0].loglog(
+            r["f_fit"], r["fit_q50"], color=col, ls="--", lw=1.4,
+            label=f"1/f χ={r['exponent'][1]:.2f} (R²={r['fit_r2']:.2f})",
+        )
+        axes[1].plot(
+            r["f_fit"], r["per_q50"], color=col, lw=2.0,
+            label=f"{grp}: med IAPF={r['iapf_periodic'][1]:.2f} Hz",
+        )
     axes[0].set_xticks([2, 5, 10, 20, 40])
-    axes[0].get_xaxis().set_major_formatter(plt.ScalarFormatter())
+    axes[0].xaxis.set_major_formatter(plt.ScalarFormatter())
+    axes[0].xaxis.set_minor_formatter(plt.NullFormatter())
     axes[0].set_xlabel("Frequency (Hz)")
-    axes[0].set_ylabel("PSD (log scale)")
-    axes[0].set_title("Log–Log Posterior PSD & 1/f Fit")
-    axes[0].legend(frameon=False, fontsize=7.6)
+    axes[0].set_ylabel("PSD (median ± IQR)")
+    axes[0].set_title("Posterior PSD & α-Excluded 1/f Fit")
+    axes[0].legend(frameon=False, fontsize=7.4)
     axes[0].grid(alpha=0.3, which="both")
 
     axes[1].axvspan(8.0, 12.0, color="#ffb703", alpha=0.20)
@@ -260,13 +317,15 @@ def plot_empirical_lemon(
 
     x = np.array([0.0, 1.0])
     w = 0.34
-    exps = [emp_res["Young"]["exponent"], emp_res["Older"]["exponent"]]
-    offs = [emp_res["Young"]["offset"], emp_res["Older"]["offset"]]
-    axes[2].bar(x - 0.5 * w, exps, width=w, color="#1d3557", label="1/f exponent χ")
-    axes[2].bar(x + 0.5 * w, offs, width=w, color="#457b9d", label="1/f offset")
+    for offset_x, key, col, lbl in ((-0.5 * w, "exponent", "#1d3557", "1/f exponent χ"), (0.5 * w, "offset", "#457b9d", "1/f offset")):
+        qs = [emp_sum["Young"][key], emp_sum["Older"][key]]
+        meds = [q[1] for q in qs]
+        lo = [q[1] - q[0] for q in qs]
+        hi = [q[2] - q[1] for q in qs]
+        axes[2].bar(x + offset_x, meds, width=w, color=col, yerr=[lo, hi], capsize=3, label=lbl)
     axes[2].set_xticks(x)
-    axes[2].set_xticklabels([f"Young\n({subjects['Young']['age']})", f"Older\n({subjects['Older']['age']})"])
-    axes[2].set_ylabel("Aperiodic parameter value")
+    axes[2].set_xticklabels(["Young\n(20–25 yr)", "Older\n(65–70 yr)"])
+    axes[2].set_ylabel("Aperiodic parameter (median ± IQR)")
     axes[2].set_title("Empirical 1/f Flattening in Aging")
     axes[2].legend(frameon=False, fontsize=8.0)
     axes[2].grid(axis="y", alpha=0.3)
@@ -318,7 +377,7 @@ def plot_tvb_aging_manifold(
     h1, l1 = axes[2].get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
     axes[2].legend(h1 + h2, l1 + l2, loc="upper right", frameon=False, fontsize=8.0)
-    axes[2].set_title("Conduction-Velocity Sensitivity")
+    axes[2].set_title("Velocity Invariance (Weak a=0.45)")
     axes[2].grid(alpha=0.3)
     fig.tight_layout()
     return fig

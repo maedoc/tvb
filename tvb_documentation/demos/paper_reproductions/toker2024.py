@@ -328,7 +328,8 @@ def extract_effective_tvb_params(cfg: Dict[str, dict]) -> Dict[str, float]:
         if src == "Excitatory" and cfg["props"][c]["kind"] == "Wave":
             gam_e.append(cfg["props"][c]["gamma"])
         tag = "stim" if src == "Stimulus" else POP_SHORT[p2i[src]]
-        params[f"nu_{tag}_{POP_SHORT[di]}"] = cfg["nus"][c]
+        # Convert coupling weights from V*s to V*ms (1 s = 1000 ms) to match ms^-1 firing rates
+        params[f"nu_{tag}_{POP_SHORT[di]}"] = cfg["nus"][c] * 1000.0
     for i, s in enumerate(POP_SHORT):
         params[f"theta_{s}"] = cfg["pops"][i + 1]["theta"]
         params[f"sigma_{s}"] = cfg["pops"][i + 1]["sigma"]
@@ -381,7 +382,7 @@ def build_eirs_bg_expr_model(cfg: Dict[str, dict]) -> ExprModel:
 
     state_vars = [f"v_{s}" for s in POP_SHORT] + [f"u_{s}" for s in POP_SHORT] + ["phi_e", "dphi_e"]
     cls = ExprModel.from_equations(
-        "EIRSBG",
+        "EIRSBG_Vms",
         state_vars=state_vars,
         params=params,
         intermediates=intermediates,
@@ -408,7 +409,7 @@ def _bandpass(x: np.ndarray, fs_hz: float, band: Tuple[float, float]) -> np.ndar
 def compute_zero_one_k(x: np.ndarray, fs_hz: float, seed: int = 42, n_c: int = 24) -> float:
     """Modified Gottwald–Melbourne 0–1 chaos test ``K`` on 1–13 Hz filtered activity."""
     sig = _bandpass(np.asarray(x, dtype=np.float64), fs_hz, (1.0, 13.0))
-    step = max(1, int(round(fs_hz / 40.0)))
+    step = max(1, int(round(fs_hz / 80.0)))  # 80 Hz downsampling doubles lag count vs 40 Hz
     xs = sig[::step]
     xs = (xs - xs.mean()) / (xs.std() + 1e-12)
     n = xs.size
@@ -446,26 +447,44 @@ def _binned_mutual_info(a: np.ndarray, b: np.ndarray, bins: int = 8) -> float:
 
 
 def compute_cfc_transfer(
-    src_ts: np.ndarray, dst_ts: np.ndarray, fs_hz: float, lag_ms: float = 20.0
+    src_ts: np.ndarray,
+    dst_ts: np.ndarray,
+    fs_hz: float,
+    lag_ms: float = 20.0,
+    n_surr: int = 30,
+    bins: int = 4,
+    seed: int = 42,
 ) -> float:
-    """Lagged cross-frequency MI: source 1–13 Hz amplitude -> target 52–104 Hz gamma envelope."""
+    """Surrogate-corrected lagged cross-frequency MI (1–13 Hz -> 52–104 Hz gamma envelope).
+
+    Uses ``bins=4`` and subtracts the mean circular-shift surrogate MI so finite-sample
+    positive bias does not swamp genuine thalamocortical/corticothalamic transfer.
+    """
     s_low = np.abs(hilbert(_bandpass(src_ts, fs_hz, (1.0, 13.0))))
     d_gam = np.abs(hilbert(_bandpass(dst_ts, fs_hz, (52.0, 104.0))))
     lag = max(1, int(round(lag_ms * 1e-3 * fs_hz)))
     if s_low.size <= lag + 32:
         return 0.0
-    return _binned_mutual_info(s_low[:-lag], d_gam[lag:], bins=8)
+    a = s_low[:-lag]
+    b = d_gam[lag:]
+    mi_obs = _binned_mutual_info(a, b, bins=bins)
+    if n_surr <= 0:
+        return mi_obs
+    rng = np.random.default_rng(seed)
+    shifts = rng.integers(max(10, a.size // 10), max(11, a.size - a.size // 10), size=n_surr)
+    mi_null = np.mean([_binned_mutual_info(a, np.roll(b, int(sh)), bins=bins) for sh in shifts])
+    return float(mi_obs - mi_null)
 
 
 def evaluate_state_metrics(
     v_e: np.ndarray, v_s: np.ndarray, fs_hz: float, seed: int = 42
 ) -> Dict[str, float]:
-    """Compute K-statistic, cross-frequency transfer, spectral entropy, and peak frequency."""
+    """Compute K-statistic, surrogate-corrected CFC MI, spectral entropy, and peak freq."""
     f, psd = spectral.compute_welch_psd(v_e - np.mean(v_e), fs_hz, nperseg=min(1024, v_e.size))
     return {
         "k_stat": compute_zero_one_k(v_e, fs_hz, seed=seed),
-        "t2c_cfc": compute_cfc_transfer(v_s, v_e, fs_hz),
-        "c2t_cfc": compute_cfc_transfer(v_e, v_s, fs_hz),
+        "t2c_cfc": compute_cfc_transfer(v_s, v_e, fs_hz, seed=seed),
+        "c2t_cfc": compute_cfc_transfer(v_e, v_s, fs_hz, seed=seed + 17),
         "spec_ent": float(complexity.compute_spectral_entropy(v_e - np.mean(v_e), axis=0)),
         "peak_hz": float(spectral.compute_peak_frequency(f, psd, band=(1.0, 30.0))),
     }
@@ -476,28 +495,24 @@ def sweep_state_transition(
     cfg_end: Dict[str, dict],
     fracs: np.ndarray,
     *,
-    t_end_s: float = 5.0,
+    t_end_s: float = 10.0,
     dt_s: float = 0.0005,
     seed: int = 42,
 ) -> Dict[str, np.ndarray]:
-    """Run delayed EIRS-BG interpolation sweep plus finite-time Lyapunov proxy."""
+    """Run delayed EIRS-BG interpolation sweep over wake → anesthesia/seizure transitions."""
     n = len(fracs)
-    keys = ("lyap", "k_stat", "t2c_cfc", "c2t_cfc", "spec_ent", "peak_hz", "ve_std")
+    keys = ("k_stat", "t2c_cfc", "c2t_cfc", "spec_ent", "peak_hz", "ve_std")
     out = {k: np.zeros(n, dtype=np.float64) for k in keys}
     for i, fr in enumerate(fracs):
         cfg = interpolate_eirs_cfg(cfg_start, cfg_end, float(fr))
         sim1 = simulate_exact_eirs_delayed(cfg, t_end_s=t_end_s, dt_s=dt_s, seed=seed + i)
-        sim2 = simulate_exact_eirs_delayed(cfg, t_end_s=t_end_s, dt_s=dt_s, seed=seed + 1000 + i)
         fs = float(sim1["fs_hz"][0])
         keep = sim1["t_s"] >= 1.5
         ve1, vs1 = sim1["v_pop"][keep, 0], sim1["v_pop"][keep, 3]
-        ve2 = sim2["v_pop"][keep, 0]
         m = evaluate_state_metrics(ve1, vs1, fs, seed=seed + i)
         for k in ("k_stat", "t2c_cfc", "c2t_cfc", "spec_ent", "peak_hz"):
             out[k][i] = m[k]
         out["ve_std"][i] = float(np.std(ve1))
-        diff = np.abs(ve1 - ve2)
-        out["lyap"][i] = float(np.log((np.mean(diff[-200:]) + 1e-9) / (np.std(ve1) + 1e-9) + 1e-9))
     out["frac"] = np.asarray(fracs, dtype=np.float64)
     return out
 
@@ -540,22 +555,24 @@ def plot_criticality_vs_cfc(
     """Compare simulated wake→anesthesia/seizure CFC vs. K-statistic against Fig. 8 data."""
     fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.5), constrained_layout=True)
 
-    # Row 0: Our simulated EIRS-BG sweeps (5 s runs; non-negative lagged MI proxy)
+    # Row 0: Our simulated EIRS-BG sweeps (10 s runs; surrogate-corrected lagged MI)
     axes[0, 0].scatter(sw_anes["k_stat"], sw_anes["t2c_cfc"], c="#dc2626", s=55, alpha=0.85, label="Wake→Anesthesia")
     axes[0, 0].scatter(sw_seiz["k_stat"], sw_seiz["t2c_cfc"], c="#2563eb", marker="^", s=55, alpha=0.85, label="Wake→Seizure")
     axes[0, 0].scatter(sw_anes["k_stat"][0], sw_anes["t2c_cfc"][0], c="#16a34a", marker="*", s=160, zorder=5, label="Wake")
-    axes[0, 0].set_title("Simulated (5 s demo): Thalamocortical Lagged MI\n(non-negative proxy, 1–13→52–104 Hz)", fontsize=9.5)
-    axes[0, 0].set_xlabel("0–1 Chaos K-statistic (5 s window)")
-    axes[0, 0].set_ylabel("Lagged MI (nats, ≥ 0)")
+    axes[0, 0].axhline(0.0, color="#64748b", ls="--", lw=0.8)
+    axes[0, 0].set_title("Simulated (10 s, surr.-corr.): Thalamocortical MI\n(bins=4 minus 30-shift null, 1–13→52–104 Hz)", fontsize=9.5)
+    axes[0, 0].set_xlabel("0–1 Chaos K-statistic (10 s window, 80 Hz)")
+    axes[0, 0].set_ylabel("Δ Lagged MI (obs − null, nats)")
     axes[0, 0].legend(fontsize=8)
     axes[0, 0].grid(alpha=0.25)
 
     axes[0, 1].scatter(sw_anes["k_stat"], sw_anes["c2t_cfc"], c="#dc2626", s=55, alpha=0.85)
     axes[0, 1].scatter(sw_seiz["k_stat"], sw_seiz["c2t_cfc"], c="#2563eb", marker="^", s=55, alpha=0.85)
     axes[0, 1].scatter(sw_anes["k_stat"][0], sw_anes["c2t_cfc"][0], c="#16a34a", marker="*", s=160, zorder=5)
-    axes[0, 1].set_title("Simulated (5 s demo): Corticothalamic Lagged MI\n(non-negative proxy, 1–13→52–104 Hz)", fontsize=9.5)
-    axes[0, 1].set_xlabel("0–1 Chaos K-statistic (5 s window)")
-    axes[0, 1].set_ylabel("Lagged MI (nats, ≥ 0)")
+    axes[0, 1].axhline(0.0, color="#64748b", ls="--", lw=0.8)
+    axes[0, 1].set_title("Simulated (10 s, surr.-corr.): Corticothalamic MI\n(bins=4 minus 30-shift null, 1–13→52–104 Hz)", fontsize=9.5)
+    axes[0, 1].set_xlabel("0–1 Chaos K-statistic (10 s window, 80 Hz)")
+    axes[0, 1].set_ylabel("Δ Lagged MI (obs − null, nats)")
     axes[0, 1].grid(alpha=0.25)
 
     # Row 1: Published figure_8_data.mat reference (nftsim; normalized transfer entropy)

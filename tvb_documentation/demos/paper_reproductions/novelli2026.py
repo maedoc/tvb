@@ -110,15 +110,24 @@ def _summarize_confound_run(path: pathlib.Path) -> Dict[str, float]:
     csf = _to_float_array(rows, "csf")
     fd = _to_float_array(rows, "framewise_displacement")
     gs_clean = np.nan_to_num(gs, nan=float(np.nanmean(gs)))
+    fd_clean = np.nan_to_num(fd, nan=float(np.nanmedian(fd)))
     gs_d = detrend(gs_clean)
     gs_z = gs_d / max(float(gs_d.std()), 1e-12)
+    # Linearly regress FD out of detrended global signal for motion-sensitivity comparison.
+    fd_c = fd_clean - float(fd_clean.mean())
+    denom = float(np.dot(fd_c, fd_c))
+    beta = float(np.dot(gs_d, fd_c) / denom) if denom > 1e-12 else 0.0
+    gs_reg = gs_d - beta * fd_c
+    gs_reg_z = gs_reg / max(float(gs_reg.std()), 1e-12)
     csf_d = detrend(np.nan_to_num(csf, nan=float(np.nanmean(csf))))
     return {
         "n_tr": float(gs.size),
         "gs_std": float(gs_d.std()),
         "csf_std": float(csf_d.std()),
         "fd_med": float(np.nanmedian(fd)),
+        "fd_gt_02": float(np.mean(fd_clean > 0.2)),
         "gs_lzc": float(compute_lzc(gs_z)),
+        "gs_lzc_fdreg": float(compute_lzc(gs_reg_z)),
     }
 
 
@@ -130,14 +139,14 @@ def _synthetic_novelli2026_fallback() -> Dict[str, object]:
     }
     ctx_stats = {
         "ses-01": {
-            "meditation": {"n_tr": 405.0, "gs_std": 9.9, "csf_std": 26.2, "fd_med": 0.08, "gs_lzc": 0.51},
-            "music": {"n_tr": 728.0, "gs_std": 11.8, "csf_std": 30.2, "fd_med": 0.08, "gs_lzc": 0.51},
-            "movie": {"n_tr": 372.0, "gs_std": 6.6, "csf_std": 28.6, "fd_med": 0.10, "gs_lzc": 0.53},
+            "meditation": {"n_tr": 405.0, "gs_std": 9.9, "csf_std": 26.2, "fd_med": 0.08, "fd_gt_02": 0.05, "gs_lzc": 0.51, "gs_lzc_fdreg": 0.50},
+            "music": {"n_tr": 728.0, "gs_std": 11.8, "csf_std": 30.2, "fd_med": 0.08, "fd_gt_02": 0.06, "gs_lzc": 0.51, "gs_lzc_fdreg": 0.51},
+            "movie": {"n_tr": 372.0, "gs_std": 6.6, "csf_std": 28.6, "fd_med": 0.10, "fd_gt_02": 0.12, "gs_lzc": 0.53, "gs_lzc_fdreg": 0.52},
         },
         "ses-02": {
-            "meditation": {"n_tr": 372.0, "gs_std": 10.9, "csf_std": 30.1, "fd_med": 0.12, "gs_lzc": 0.62},
-            "music": {"n_tr": 729.0, "gs_std": 13.0, "csf_std": 33.6, "fd_med": 0.15, "gs_lzc": 0.56},
-            "movie": {"n_tr": 372.0, "gs_std": 14.3, "csf_std": 39.6, "fd_med": 0.21, "gs_lzc": 0.50},
+            "meditation": {"n_tr": 372.0, "gs_std": 10.9, "csf_std": 30.1, "fd_med": 0.115, "fd_gt_02": 0.20, "gs_lzc": 0.62, "gs_lzc_fdreg": 0.60},
+            "music": {"n_tr": 729.0, "gs_std": 13.0, "csf_std": 33.6, "fd_med": 0.148, "fd_gt_02": 0.37, "gs_lzc": 0.56, "gs_lzc_fdreg": 0.55},
+            "movie": {"n_tr": 372.0, "gs_std": 14.3, "csf_std": 39.6, "fd_med": 0.210, "fd_gt_02": 0.52, "gs_lzc": 0.50, "gs_lzc_fdreg": 0.49},
         },
     }
     return {
@@ -190,18 +199,37 @@ def load_novelli2026_data() -> Dict[str, object]:
     }
 
 
+_MOTOR_LOW_5HT2A = ("precentral", "postcentral", "paracentral", "transversetemporal")
+
+
 def build_receptor_and_sensory_maps(
     weights: np.ndarray,
     centres: np.ndarray,
+    region_labels: np.ndarray | None = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Build smooth transmodal (5-HT2A proxy) and posterior sensory masks on DK-68."""
+    """Build smooth anterior/associative 5-HT2A proxy and bilateral occipital sensory mask on DK-68.
+
+    In ``connectivity_68.zip`` the coordinate order is ``(AP, RL, IS)`` so axis 0
+    runs Anterior -> Posterior (``r_frontalpole`` ~27 mm to ``l_lateraloccipital`` ~177 mm).
+    """
+    x_ap = np.asarray(centres[:, 0], dtype=np.float64)
+    ap_norm = (x_ap - x_ap.min()) / max(float(x_ap.max() - x_ap.min()), 1e-12)
+    # Bilateral posterior occipital sensory gradient (peaks at 1.0 in occipital cortex).
+    sensory_w = np.clip((ap_norm - 0.35) / 0.65, 0.0, 1.0)
+    # Anterior/associative 5-HT2A proxy (peaks in prefrontal/associative cortex, low in sensorimotor strip).
     w_sym = 0.5 * (weights + weights.T)
     np.fill_diagonal(w_sym, 0.0)
     deg = w_sym.sum(axis=1)
-    h_5ht2a = (deg - deg.min()) / max(float(deg.max() - deg.min()), 1e-12)
-    y_ap = centres[:, 1]
-    sensory = (y_ap.max() - y_ap) / max(float(y_ap.max() - y_ap.min()), 1e-12)
-    sensory_w = np.clip((sensory - 0.35) / 0.65, 0.0, 1.0)
+    deg_n = (deg - deg.min()) / max(float(deg.max() - deg.min()), 1e-12)
+    ant_w = 1.0 - ap_norm
+    h_raw = 0.65 * ant_w + 0.35 * deg_n
+    if region_labels is not None:
+        is_motor = np.array(
+            [any(tag in str(lbl).lower() for tag in _MOTOR_LOW_5HT2A) for lbl in region_labels],
+            dtype=bool,
+        )
+        h_raw = np.where(is_motor, h_raw * 0.25, h_raw)
+    h_5ht2a = (h_raw - h_raw.min()) / max(float(h_raw.max() - h_raw.min()), 1e-12)
     return h_5ht2a, sensory_w
 
 
@@ -282,13 +310,14 @@ def plot_empirical_novelli2026(emp: Dict[str, object]) -> plt.Figure:
     ax.set_xticks(x_t)
     ax.set_xticklabels([TASK_LABELS[t] for t in tasks_ord])
     ax.set_ylabel("Global-signal LZc")
-    ax.set_title(f"{emp['subject_id']} Context × Session LZc (FD 0.11→0.21)")
+    fd_2_all = [float(ctx["ses-02"][t]["fd_med"]) for t in tasks_ord]
+    ax.set_title(f"{emp['subject_id']} Context × Session LZc (FD {fd_2_all[0]:.3f}→{fd_2_all[-1]:.3f})")
     ax.legend(frameon=False, fontsize=8)
     ax.grid(alpha=0.25)
 
     ax = axes[2]
     dlzc = np.array(lzc_2) - np.array(lzc_1)
-    fd_2 = [float(ctx["ses-02"][t]["fd_med"]) for t in tasks_ord]
+    fd_2 = fd_2_all
     cols = ["#0f766e" if v >= 0 else "#dc2626" for v in dlzc]
     ax.bar(x_t, dlzc, color=cols, width=0.55)
     ax.axhline(0.0, color="#1f2937", linewidth=0.9)
@@ -299,7 +328,7 @@ def plot_empirical_novelli2026(emp: Dict[str, object]) -> plt.Figure:
         ax.text(
             idx,
             dv + (0.004 if dv >= 0 else -0.006),
-            f"FD={fd:.2f}",
+            f"FD={fd:.3f}",
             ha="center",
             va="bottom" if dv >= 0 else "top",
             fontsize=7.5,
@@ -307,7 +336,7 @@ def plot_empirical_novelli2026(emp: Dict[str, object]) -> plt.Figure:
     ax.set_xticks(x_t)
     ax.set_xticklabels([TASK_LABELS[t] for t in tasks_ord])
     ax.set_ylabel("ΔLZc (ses-02 − ses-01)")
-    ax.set_title("Sensory Context Dampens ΔLZc")
+    ax.set_title("sub-PC001 Raw Global-Signal ΔLZc (Motion-Confounded)", fontsize=9.8)
     ax.grid(axis="y", alpha=0.25)
 
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.92))

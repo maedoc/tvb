@@ -77,7 +77,7 @@ print(
 # %% [markdown]
 # ## 2. Analytical Diffusive Baseline (`lyapunov_lagged_fc` Cross-Check)
 #
-# For diffusive linear dynamics $\dot{x} = -(I + G L)x + \eta$, the exact stationary covariance is $C(G) = \frac{1}{2} U \operatorname{diag}\!\big((1 + G\lambda_k)^{-1}\big) U^\top$. We verify exact agreement against `tvb.analyzers.control.lyapunov_lagged_fc` at $G = 5$ and sweep $G \in [0.2, 25]$.
+# For diffusive linear dynamics $\dot{x} = -(I + G L)x + \eta$ with $Q = I$, the exact stationary covariance is $C(G) = \frac{1}{2} U \operatorname{diag}\!\big((1 + G\lambda_k)^{-1}\big) U^\top$. We verify exact agreement against `tvb.analyzers.control.lyapunov_lagged_fc` at $G = 5$ and sweep $G \in [0.2, 25]$. Note that empirical `X_RS` rows are demeaned without z-scoring (faithful to Preti & Van De Ville, 2019).
 
 # %%
 g_check = 5.0
@@ -99,9 +99,14 @@ print(
 )
 
 # %% [markdown]
-# ## 3. Glasser-360 `SupHopf` Whole-Brain Simulation: Homogeneous vs. Noise-Graded
+# ## 3. Glasser-360 `SupHopf` Whole-Brain Simulation vs. Matched `L_unnorm` Linear Baseline
 #
-# We explicitly construct TVB's `models.SupHopf` on the empirical `SC_avg56` connectome (infra-slow $f = 0.04\text{ Hz}$, $a = -0.02\text{ s}^{-1}$, diffusive `Difference` coupling `g = 5.0e-3 ms^-1`) and pass both homogeneous and anterior–posterior noise-graded simulations through `compute_structural_decoupling_index`.
+# We explicitly construct TVB's `models.SupHopf` on the empirical `SC_avg56` connectome (infra-slow $f = 0.04\text{ Hz}$, $a = -2\times 10^{-5}\text{ ms}^{-1}$, diffusive `Difference` coupling `g = 5.0e-3 ms^-1`, which is **250× |a|**).
+#
+# **Important apples-to-apples controls**:
+# - Cell 2 uses the **normalized** Laplacian $L_{\mathrm{norm}} = I - D^{-1/2} W D^{-1/2}$ ($r \approx +0.29$), whereas TVB's `Difference` coupling implements the **unnormalized** Laplacian $L_{\mathrm{unnorm}} = D - W$. Because empirical $\log_2(\mathrm{SDI})$ correlates strongly with raw degree ($r = -0.772$), the exact linear `L_unnorm` baseline ($J = aI - g L_{\mathrm{unnorm}}$) already matches or exceeds the homogeneous `SupHopf` correlation ($r = +0.607$ vs. $+0.573$).
+# - Scaling `nsig` by $(0.4 + 1.4\,y_{\mathrm{norm}})^2$ introduces a **20.25× noise-variance ratio** along MNI $y$ (which already correlates $r = +0.460$ with empirical $\log_2(\mathrm{SDI})$); we compare directly against the linear `L_unnorm` baseline with that same diagonal $Q = \operatorname{diag}\!\big((0.4 + 1.4\,y_{\mathrm{norm}})^2\big)$.
+# - Empirical `X_RS` has a much steeper harmonic decay (per-subject cutoffs `k = 1–29`, mean `11.1`) than un-filtered `SupHopf` state `x` (`k ≈ 99–108`, no Balloon-Windkessel HRF or bandpass filter).
 
 # %%
 sc_norm = sc / max(float(np.linalg.norm(sc, 2)), 1e-12)
@@ -143,6 +148,19 @@ sdi_het = _run_hopf_sdi(base_nsig * (0.4 + 1.4 * y_norm) ** 2, seed=42)
 
 sim_homo_log2 = np.log2(np.maximum(sdi_homo["sdi"], 1e-12))
 sim_het_log2 = np.log2(np.maximum(sdi_het["sdi"], 1e-12))
+# Matched linear unnormalized-Laplacian baselines (exact TVB Difference coupling operator)
+l_unnorm_hom = preti2019.analytical_unnorm_laplacian_sdi(sc_norm, eigvecs, a_val=-2.0e-5, g_val=5.0e-3)
+q_y_diag = (0.4 + 1.4 * y_norm) ** 2
+l_unnorm_het = preti2019.analytical_unnorm_laplacian_sdi(sc_norm, eigvecs, a_val=-2.0e-5, g_val=5.0e-3, q_diag=q_y_diag)
+print(
+    f"Matched Linear L_unnorm (homo): r(emp, lin)={float(pearsonr(emp_log2, l_unnorm_hom['log2_sdi']).statistic):+.3f} "
+    f"| k={l_unnorm_hom['cut']}  [vs L_norm r={float(pearsonr(emp_log2, ana_best['log2_sdi']).statistic):+.3f}]"
+)
+print(
+    f"Matched Linear L_unnorm (20.25x MNI-y Q): r(emp, lin)={float(pearsonr(emp_log2, l_unnorm_het['log2_sdi']).statistic):+.3f} "
+    f"| k={l_unnorm_het['cut']} | r(emp, MNI_y)={float(pearsonr(emp_log2, centers[:, 1]).statistic):+.3f} "
+    f"| r(emp, SC_deg)={float(pearsonr(emp_log2, sc.sum(axis=1)).statistic):+.3f}"
+)
 print(
     f"TVB Homogeneous SupHopf: r(emp, sim)={float(pearsonr(emp_log2, sim_homo_log2).statistic):+.3f} "
     f"| log2(SDI)=[{sim_homo_log2.min():.2f}, {sim_homo_log2.max():.2f}] | k={int(sdi_homo['cutoff_idx'])}"
@@ -151,6 +169,7 @@ print(
     f"TVB Noise-Graded SupHopf: r(emp, sim)={float(pearsonr(emp_log2, sim_het_log2).statistic):+.3f} "
     f"| log2(SDI)=[{sim_het_log2.min():.2f}, {sim_het_log2.max():.2f}] | k={int(sdi_het['cutoff_idx'])}"
 )
+print(f"Empirical per-subject cutoff range: k={int(emp['cuts'].min())}–{int(emp['cuts'].max())} (mean={float(emp['cut_mean']):.1f})")
 
 fig_1 = preti2019.plot_fig1_harmonic_psd(
     eigvals, emp["psd_norm"], ana_best["psd_norm"], sdi_het["psd"],
@@ -161,5 +180,7 @@ fig_2 = preti2019.plot_fig2_sdi_topography(
     centers, emp_log2, sim_het_log2, emp["sdi_subj"], float(emp["split_half_r"]),
 )
 plt.show()
-fig_3 = preti2019.plot_fig3_coupling_sweep(sweep_ana, emp_log2, sim_homo_log2, sim_het_log2)
+fig_3 = preti2019.plot_fig3_coupling_sweep(
+    sweep_ana, emp_log2, sim_homo_log2, sim_het_log2, l_unnorm_hom["log2_sdi"], l_unnorm_het["log2_sdi"],
+)
 plt.show()

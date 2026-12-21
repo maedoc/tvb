@@ -143,10 +143,12 @@ def compute_static_predictors(sc: np.ndarray, dist: np.ndarray) -> Dict[str, np.
     np.fill_diagonal(comm, 0.0)
     si = _compute_search_information(sc, sp_pred)
     cos_sim = _compute_cosine_similarity(sc)
+    finite_sp = np.isfinite(sp_len)
+    sp_max = float(np.max(sp_len[finite_sp])) if np.any(finite_sp) else 0.0
     return {
         "Distance": -np.asarray(dist, dtype=np.float64),
         "Direct SC": np.asarray(sc, dtype=np.float64),
-        "Shortest Path": -np.where(np.isfinite(sp_len), sp_len, 0.0),
+        "Shortest Path": -np.where(finite_sp, sp_len, sp_max),
         "Communicability": comm,
         "Search Info": -si,
         "Cosine Sim": cos_sim,
@@ -170,18 +172,36 @@ def evaluate_scfc_coupling(
     return r_glob, r2_loc
 
 
+def _cv_ols_r2(x_mat: np.ndarray, y_vec: np.ndarray, n_folds: int = 5, seed: int = 42) -> Tuple[float, np.ndarray]:
+    """Compute k-fold out-of-sample OLS predictions and R^2 without sklearn."""
+    n = len(y_vec)
+    perm = np.random.default_rng(seed).permutation(n)
+    folds = np.array_split(perm, n_folds)
+    preds = np.empty(n, dtype=np.float64)
+    for k in range(n_folds):
+        val = folds[k]
+        tr_mask = np.ones(n, dtype=bool)
+        tr_mask[val] = False
+        beta, _, _, _ = np.linalg.lstsq(x_mat[tr_mask], y_vec[tr_mask], rcond=None)
+        preds[val] = x_mat[val] @ beta
+    ss_tot = float(np.sum((y_vec - y_vec.mean()) ** 2))
+    ss_res = float(np.sum((y_vec - preds) ** 2))
+    return 1.0 - ss_res / max(ss_tot, 1e-12), preds
+
+
 def evaluate_multipredictor_ols(
     predictors: Dict[str, np.ndarray],
     fc_emp: np.ndarray,
+    n_folds: int = 5,
 ) -> Tuple[float, np.ndarray]:
-    """Fit global and per-node OLS combining all static communication predictors."""
+    """Fit global and per-node 5-fold CV OLS combining all static communication predictors."""
     keys = list(predictors.keys())
     n = fc_emp.shape[0]
     iu = np.triu_indices(n, k=1)
     x_glob = np.column_stack([predictors[k][iu] for k in keys] + [np.ones(len(iu[0]))])
     y_glob = fc_emp[iu]
-    beta_g, _, _, _ = np.linalg.lstsq(x_glob, y_glob, rcond=None)
-    r_glob = float(stats.pearsonr(x_glob @ beta_g, y_glob).statistic)
+    _, pred_g = _cv_ols_r2(x_glob, y_glob, n_folds=n_folds, seed=42)
+    r_glob = float(stats.pearsonr(pred_g, y_glob).statistic)
 
     r2_loc = np.empty(n, dtype=np.float64)
     for i in range(n):
@@ -189,11 +209,7 @@ def evaluate_multipredictor_ols(
         mask[i] = False
         xi = np.column_stack([predictors[k][i, mask] for k in keys] + [np.ones(n - 1)])
         yi = fc_emp[i, mask]
-        beta_i, _, _, _ = np.linalg.lstsq(xi, yi, rcond=None)
-        pred_i = xi @ beta_i
-        ss_tot = float(np.sum((yi - yi.mean()) ** 2))
-        ss_res = float(np.sum((yi - pred_i) ** 2))
-        r2_loc[i] = 1.0 - ss_res / max(ss_tot, 1e-12)
+        r2_loc[i], _ = _cv_ols_r2(xi, yi, n_folds=n_folds, seed=42 + i)
     return r_glob, r2_loc
 
 
@@ -247,6 +263,8 @@ def _relax_rww_fixed_point(
         x = np.stack([se, si], axis=0)[:, :, None]
         c = (sc_w @ se)[None, :, None]
         dx = model.dfun(x, c)
+        if dx.shape != (2, n, 1):
+            raise ValueError(f"Expected dfun shape (2, {n}, 1), got {dx.shape}; reshape per-node params to (N, 1).")
         se = np.clip(se + dx[0, :, 0], 1e-5, 0.999)
         si = np.clip(si + dx[1, :, 0], 1e-5, 0.999)
     return se, si
@@ -278,13 +296,18 @@ def _rww_block_jacobian(
 def compute_rww_ei_fic_fc(
     sc: np.ndarray,
     fc_emp: np.ndarray,
-    g_val: float = 1.0,
+    g_val: float = 0.8,
 ) -> Dict[str, object]:
     """Compute analytical Lyapunov FC of FIC-balanced ``ReducedWongWangExcInh``."""
     n = sc.shape[0]
-    sc_w = sc / max(float(sc.max()), 1e-12)
+    rho = float(np.max(np.real(np.linalg.eigvals(sc))))
+    sc_w = sc / max(rho, 1e-12)
     j_i = fcd.balance_fic_analytical(sc_w, g_val)
-    rww = models.ReducedWongWangExcInh(G=np.full(n, g_val), J_i=j_i, lamda=np.zeros(n))
+    rww = models.ReducedWongWangExcInh(
+        G=np.full((n, 1), g_val),
+        J_i=j_i[:, None],
+        lamda=np.zeros((n, 1)),
+    )
     se, si = _relax_rww_fixed_point(rww, sc_w)
     a_mat = _rww_block_jacobian(rww, sc_w, se, si)
     cov_full, _ = control.lyapunov_lagged_fc(a_mat, np.eye(2 * n), tau=0.0)

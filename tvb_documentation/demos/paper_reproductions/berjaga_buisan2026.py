@@ -402,8 +402,10 @@ def plot_wake_vs_n3_thermodynamics(
     bw = 0.36
     hopf_full = [float(np.mean(thermo["W"]["epr"])), float(np.mean(thermo["N3"]["epr"]))]
     hopf_sym = [float(np.mean(thermo["W"]["epr_sym_null"])), float(np.mean(thermo["N3"]["epr_sym_null"]))]
-    axes[1].bar(xw - 0.5 * bw, hopf_full, bw, color=[colors[0], colors[1]], alpha=0.9, label="Full Hopf (+het. $\\omega$)")
-    axes[1].bar(xw + 0.5 * bw, hopf_sym, bw, color=colors[2], alpha=0.65, label="Sym. $C_{\\mathrm{eff}}$ Null (het. $\\omega$)")
+    full_sem = [float(np.std(thermo["W"]["epr"]) / np.sqrt(len(thermo["W"]["epr"]))), float(np.std(thermo["N3"]["epr"]) / np.sqrt(len(thermo["N3"]["epr"])))]
+    sym_sem = [float(np.std(thermo["W"]["epr_sym_null"]) / np.sqrt(len(thermo["W"]["epr_sym_null"]))), float(np.std(thermo["N3"]["epr_sym_null"]) / np.sqrt(len(thermo["N3"]["epr_sym_null"])))]
+    axes[1].bar(xw - 0.5 * bw, hopf_full, bw, yerr=full_sem, capsize=3, color=[colors[0], colors[1]], alpha=0.9, label="Full Hopf (+het. $\\omega$)")
+    axes[1].bar(xw + 0.5 * bw, hopf_sym, bw, yerr=sym_sem, capsize=3, color=colors[2], alpha=0.65, label="Sym. $C_{\\mathrm{eff}}$ Null (het. $\\omega$)")
     axes[1].set_xticks(xw, ["Wake", "N3 Sleep"])
     axes[1].set_ylabel("Hopf EPR $\\Phi$ (a.u./s)")
     axes[1].set_title("Hopf EPR (Excess $\\Delta\\Phi$: W>N3)")
@@ -439,17 +441,20 @@ def plot_perturbation_and_tra(
     t_resp: np.ndarray,
     resp_curves: Dict[str, np.ndarray],
     tra_stats: Dict[str, Dict[str, float]],
+    fdt_eq_curve: np.ndarray | None = None,
 ) -> plt.Figure:
-    """Plot virtual pulse-perturbation impulse responses and INSIDEOUT time-reversal asymmetry."""
-    fig, axes = plt.subplots(1, 2, figsize=(10.2, 3.8), constrained_layout=True)
+    """Plot virtual pulse-perturbation impulse responses vs equilibrium FDT and INSIDEOUT TRA."""
+    fig, axes = plt.subplots(1, 2, figsize=(10.6, 3.8), constrained_layout=True)
     palette = {"Wake": "#d95f02", "N3 Sleep": "#7570b3", "Sym. C_eff (het. ω)": "#666666"}
     for lbl, curve in resp_curves.items():
         axes[0].plot(t_resp[: len(curve)], curve, lw=2.0, color=palette.get(lbl, "#1b9e77"), label=lbl)
+    if fdt_eq_curve is not None:
+        axes[0].plot(t_resp[: len(fdt_eq_curve)], fdt_eq_curve, lw=1.6, ls="--", color="#111827", label=r"Eq. FDT $-\dot{C}/D$ (Wake)")
     axes[0].axhline(0.0, color="k", lw=0.7, ls=":")
     axes[0].set_xlabel("Time post-pulse $\\tau$ (s)")
     axes[0].set_ylabel("Linear response $R_{ii}(\\tau)$")
-    axes[0].set_title("TVB SupHopf Virtual Perturbation Response")
-    axes[0].legend(frameon=False, fontsize=8)
+    axes[0].set_title("SupHopf Response vs. Eq. FDT")
+    axes[0].legend(frameon=False, fontsize=7.5)
 
     lbls = list(tra_stats.keys())
     vals = [tra_stats[k]["tra"] for k in lbls]
@@ -457,5 +462,5 @@ def plot_perturbation_and_tra(
     axes[1].bar(np.arange(len(lbls)), vals, color=cols, alpha=0.88)
     axes[1].set_xticks(np.arange(len(lbls)), lbls)
     axes[1].set_ylabel("Time-Reversal Asymmetry (INSIDEOUT)")
-    axes[1].set_title("Simulated Arrow of Time (control.time_reversal_asymmetry)")
+    axes[1].set_title("Single-Seed TRA (~5 slow cycles; high var.)")
     return fig

@@ -31,15 +31,17 @@
 #
 # $$x_{0,i} = x_{0,\mathrm{base}} + k_{\mathrm{atr}} \max(0, -d_{\mathrm{ICV},i}),$$
 #
-# where negative `d_icv` (thinner cortex / smaller subcortical volume, e.g. `Lhippo` in L-TLE, `Rhippo` in R-TLE, bilateral thalamus in GGE) shifts nodes closer to or above the seizure threshold ($x_0 \approx -2.05$). Under `Difference` coupling with $K_s < 0$, seizing regions ($x_{1,j} > x_{1,i}$) suppress the slow permittivity variable $z_i$ of SC-connected neighbors, recruiting them into ictal discharge.
+# where negative `d_icv` (thinner cortex / smaller subcortical volume, e.g. `Lhippo` in L-TLE, `Rhippo` in R-TLE, bilateral thalamus in GGE) shifts nodes closer to or above the seizure threshold ($x_{0,\mathrm{crit}} \approx -2.062$ for `Iext=3.1, c=1.0, r=0.002`). Under `Difference` coupling with $K_s < 0$ (and `lengths = 0`, instantaneous coupling), seizing regions ($x_{1,j} > x_{1,i}$) suppress the slow permittivity variable $z_i$ of SC-connected neighbors, recruiting them into ictal discharge.
+#
+# *Quenching note on unnormalized `W`:* Because `w_norm = w / w.max()` is **not row-normalized**, `Rhippo` (`row sum = 19.37`) and `Lhippo` (`row sum = 17.30`) experience strong coupling pull. At large `|Ks|` (`≥ 0.18`), non-seizing neighbors add positive `dz/dt` to the seizing `Rhippo` epicenter, **quenching its burst** before recruitment spreads (`R-TLE` drops `82/82 → 1/82`!). Note also that `tract_lengths = 1 / max(w_norm, 1e-3)` on `Connectivity` is a dimensionless topological proxy (HCP Euclidean/fiber lengths in mm are not bundled in `MICA-MNI/ENIGMA`).
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Larivière et al. (2022) | This Demo |
 # |---|---|---|
-# | Cohort data | Worldwide ENIGMA-Epilepsy meta-analysis | Live `MICA-MNI/ENIGMA` CSVs (`allepi`, `gge`, `tlemtsl`, `tlemtsr`: 68 CT + 14 SubVol) |
-# | Connectome | HCP normative cortico-subcortical SC/FC | Exact live `strucMatrix_with_sctx.csv` & `funcMatrix_with_sctx.csv` `(82, 82)` |
-# | Graph analysis | Hub vulnerability & epicenter likelihood | `tvb.analyzers.graph` (`betweenness_bin`, `efficiency_bin`, `sequential_targeted_deletion`) |
-# | Generative model | Static structural-genetic associations | TVB `Epileptor2D` whole-brain propagation, `nb.sweep` over `Ks`, and virtual resection |
+# | Cohort data | Worldwide ENIGMA-Epilepsy meta-analysis | Live `MICA-MNI/ENIGMA` CSVs (`allepi`, `gge`, `tlemtsl`, `tlemtsr`: 68 CT + 14 SubVol; note positive `d_icv` in `Lamyg`/`Ramyg` in TLE) |
+# | Connectome | HCP normative cortico-subcortical SC/FC | Exact live `strucMatrix_with_sctx.csv` & `funcMatrix_with_sctx.csv` `(82, 82)` (`lengths=0` instantaneous in Epileptor) |
+# | Graph analysis | Hub vulnerability & epicenter likelihood | `tvb.analyzers.graph` (`betweenness_bin`, `efficiency_bin`) + local `_sequential_targeted_deletion_fixed` workaround (fixes `BC==0` tie-picking bug in stock analyzer) |
+# | Generative model | Static structural-genetic associations | TVB `Epileptor2D` whole-brain propagation (`4000 ms`, `period=10 ms`), matched `nb.sweep` over `Ks`, and virtual resection |
 
 # %% [markdown]
 # ## 1. Load Live ENIGMA-Epilepsy 82-ROI Atrophy Maps & Epicenter Correlations
@@ -83,7 +85,7 @@ plt.show()
 # %% [markdown]
 # ## 3. Whole-Brain TVB `Epileptor2D` Model, `nb.sweep` & Virtual Resection
 #
-# We explicitly construct TVB's `models.Epileptor2D` on the 82-node HCP connectome with atrophy-weighted epileptogenicity $x_0$ (`x0_base = -2.24`, `k_atrophy = 0.32`), run a C++ `nb.sweep` across coupling strength $K_s$, and compare **epicenter virtual resection** (zeroing SC rows/cols + stabilizing the top empirical epicenter) against a **control cortical resection** (`L_bankssts`, index 0). Note that with milder diffuse atrophy, `GGE` remains subthreshold (`max x_0 ≈ -2.11 < -2.05`), cleanly contrasting focal `L-TLE`/`R-TLE` recruitment against generalized subthreshold excitability.
+# We explicitly construct TVB's `models.Epileptor2D` on the 82-node HCP connectome with atrophy-weighted epileptogenicity $x_0$ (`x0_base = -2.24`, `k_atrophy = 0.32`), run a C++ `nb.sweep` across coupling strength $K_s$ (matching **`sim_len_ms = 4000.0`** and **`period = 10.0 ms`** to virtual resection), and compare **epicenter virtual resection** against a **control cortical resection** (`L_bankssts`, index 0). In `GGE`, `R_precentral` ranks above `Rthal`/`Lthal` in `epi_score` because `epi_score` weights regional atrophy and SC-neighbor atrophy equally; with milder diffuse atrophy, `GGE` remains subthreshold (`max x_0 = -2.111 < -2.062`).
 
 # %%
 def _run_epileptor_sim(weights, x0_vec, ks_val, sim_len_ms=4000.0, seed=42):
@@ -116,7 +118,7 @@ def _run_epileptor_sim(weights, x0_vec, ks_val, sim_len_ms=4000.0, seed=42):
     return np.asarray(t_ms, dtype=np.float64), np.asarray(y_out[:, 0, :, 0], dtype=np.float64)
 
 
-def _sweep_ks_recruitment(weights, x0_vec, ks_vals, sim_len_ms=3500.0, seed=42):
+def _sweep_ks_recruitment(weights, x0_vec, ks_vals, sim_len_ms=4000.0, seed=42):
     """Sweep coupling strength Ks in parallel lanes via tvb.simulator.backend.cpp.notebook.sweep."""
     n = weights.shape[0]
     ep_model = models.Epileptor2D(
@@ -129,7 +131,7 @@ def _sweep_ks_recruitment(weights, x0_vec, ks_vals, sim_len_ms=3500.0, seed=42):
             dt=0.5, noise=integrators.noise.Additive(nsig=np.array([[1e-5], [0.0]]), noise_seed=seed)
         ),
         nnodes=n,
-        monitors=[monitors.TemporalAverage(period=20.0)],
+        monitors=[monitors.TemporalAverage(period=10.0)],
     )
     sn.projections = [
         intra(sn, "x1", "x1", weights=weights, lengths=np.zeros_like(weights), cv=1000.0, coupling=Difference(a=1.0))
@@ -140,7 +142,7 @@ def _sweep_ks_recruitment(weights, x0_vec, ks_vals, sim_len_ms=3500.0, seed=42):
         ns,
         simulation_length=sim_len_ms,
         monitor="tavg",
-        monitor_period_ms=20.0,
+        monitor_period_ms=10.0,
         initial_states=[init_ic],
         seed=seed,
         device="cpu",
@@ -182,9 +184,10 @@ for syn in ("tlemtsl", "tlemtsr", "gge"):
         "epicenter_label": data["labels"][epi_idx],
     }
     sweep_summary[syn] = _sweep_ks_recruitment(w_base, x0_syn, ks_vals)
+    sw_txt = ", ".join(f"{abs(k):.2f}:{int(c)}" for k, c in zip(ks_vals, sweep_summary[syn]))
     print(
         f"{syn:8s} (cut {resection_res[syn]['epicenter_label']:8s}): "
-        f"intact={seiz_intact.sum():2d}, epi_cut={seiz_epi.sum():2d}, ctrl_cut={seiz_ctrl.sum():2d} / 82"
+        f"intact={seiz_intact.sum():2d}, epi_cut={seiz_epi.sum():2d}, ctrl_cut={seiz_ctrl.sum():2d} / 82 | |Ks|->n: {sw_txt}"
     )
 
 fig_epi = lar.plot_epileptor_and_resection(t_ms, x1_traces, resection_res, sweep_summary)

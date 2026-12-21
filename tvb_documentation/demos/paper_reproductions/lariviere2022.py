@@ -143,6 +143,7 @@ def build_enigma82_connectivity(sc: np.ndarray, labels: Sequence[str]) -> Connec
     w_norm = w / max(float(w.max()), 1e-12)
     conn = Connectivity(
         weights=w_norm,
+        # Dimensionless topological inverse-weight proxy (HCP fiber lengths in mm are not bundled in ENIGMA).
         tract_lengths=np.where(w > 0.0, 1.0 / np.maximum(w_norm, 1e-3), 0.0),
         region_labels=np.asarray(list(labels)),
         centres=np.zeros((w.shape[0], 3), dtype=np.float64),
@@ -326,9 +327,13 @@ def plot_graph_robustness(
     """Plot SC hubness vs atrophy and masked targeted-deletion robustness curves."""
     fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0))
     steps = np.arange(gmetrics["del_global_eff"].shape[0])
-    for col, lbl, colr in [(0, "Strength", "#1f77b4"), (1, "Degree", "#2ca02c"), (2, "Betweenness", "#d62728")]:
-        axes[0].plot(steps, gmetrics["del_global_eff"][:, col], lw=2.0, label=lbl, color=colr)
-        axes[1].plot(steps, gmetrics["del_lcc"][:, col], lw=2.0, label=lbl, color=colr)
+    for col, lbl, colr, ls, lw in [
+        (0, "Strength", "#1f77b4", "-", 2.4),
+        (1, "Degree", "#2ca02c", "--", 2.0),
+        (2, "Betweenness", "#d62728", ":", 2.1),
+    ]:
+        axes[0].plot(steps, gmetrics["del_global_eff"][:, col], lw=lw, ls=ls, label=lbl, color=colr)
+        axes[1].plot(steps, gmetrics["del_lcc"][:, col], lw=lw, ls=ls, label=lbl, color=colr)
     axes[0].set_title("Global Efficiency Under Targeted Deletion")
     axes[0].set_xlabel("Nodes removed")
     axes[0].set_ylabel("Global efficiency")
@@ -366,9 +371,13 @@ def plot_epileptor_and_resection(
         extent=[t_ms[0] / 1000.0, t_ms[-1] / 1000.0, 0, x1_traces["tlemtsl"].shape[1]],
     )
     fig.colorbar(im, ax=axes[0], label=r"Fast variable $x_1$")
+    axes[0].axhline(71, color="w", ls="--", lw=0.7, alpha=0.8)
+    axes[0].axhline(74, color="y", ls=":", lw=0.8, alpha=0.9)
+    axes[0].text(0.15, 67.5, "Lhippo (71)", color="w", fontsize=6.5, fontweight="bold")
+    axes[0].text(0.15, 76.0, "Lthal (74)", color="y", fontsize=6.5, fontweight="bold")
     axes[0].set_xlabel("Time (s)")
     axes[0].set_ylabel("ENIGMA ROI index (0–81)")
-    axes[0].set_title("TVB Epileptor2D Seizure Spread (L-TLE)")
+    axes[0].set_title("TVB Epileptor2D Spread (L-TLE, Ks=-0.10)")
 
     ks_vals = sweep_summary["ks_vals"]
     for syn, colr in [("tlemtsl", "#c44e52"), ("tlemtsr", "#8172b3"), ("gge", "#55a868")]:

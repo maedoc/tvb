@@ -74,6 +74,30 @@ def _extract_cell_ts(mat_path, col_idx: int = 0) -> List[np.ndarray]:
     return out
 
 
+def diagnose_schaefer400_alignment(
+    hc_ts_list: Sequence[np.ndarray],
+    fc_ref: np.ndarray,
+) -> Dict[str, float]:
+    """Compare homotopic (i, i+200) FC and global FC correlation to detect parcel misalignment."""
+    n = fc_ref.shape[0]
+    half = n // 2
+    iu = np.triu_indices(n, k=1)
+    fc_emp = np.mean([compute_fc(ts) for ts in hc_ts_list], axis=0)
+    emp_homo = float(np.mean([fc_emp[i, i + half] for i in range(half)]))
+    ref_homo = float(np.mean([fc_ref[i, i + half] for i in range(half)]))
+    emp_glob = float(fc_emp[iu].mean())
+    ref_glob = float(fc_ref[iu].mean())
+    r_val = float(np.corrcoef(fc_emp[iu], fc_ref[iu])[0, 1])
+    return {
+        "emp_homo": emp_homo,
+        "emp_global": emp_glob,
+        "ref_homo": ref_homo,
+        "ref_global": ref_glob,
+        "r_fc_grp_ref": r_val,
+        "is_aligned": bool(emp_homo > 2.0 * max(emp_glob, 1e-6) and r_val > 0.4),
+    }
+
+
 def _make_synthetic_martinez_molina2024() -> Dict[str, object]:
     """Deterministic synthetic fallback mirroring Schaefer-400 longitudinal TBI fMRI."""
     rng = np.random.default_rng(42)
@@ -98,6 +122,8 @@ def _make_synthetic_martinez_molina2024() -> Dict[str, object]:
         "groups": groups,
         "dist_mm": dist,
         "sc_emp": sc,
+        "fc_ref": sc,
+        "alignment": {"emp_homo": 0.0, "emp_global": 0.0, "ref_homo": 0.0, "ref_global": 0.0, "r_fc_grp_ref": 0.0, "is_aligned": False},
         "participants": {"n_tbi": 14, "n_hc": 12, "mean_mo_tp1": 2.9, "mean_mo_tp2": 6.0, "mean_mo_tp3": 11.7},
         "dataset_name": "Cost Analysis TBI (synthetic fallback)",
         "tr_s": 2.0,
@@ -118,6 +144,7 @@ def load_martinez_molina2024_dataset() -> Dict[str, object]:
         sc_mat = loadmat(p_sc)
         dist = np.asarray(sc_mat["d"], dtype=np.float64)
         sc_emp = np.asarray(sc_mat["sc"], dtype=np.float64)
+        fc_ref = np.asarray(sc_mat["fc"], dtype=np.float64)
         np.fill_diagonal(dist, 0.0)
         np.fill_diagonal(sc_emp, 0.0)
         dd = json.loads(p_dd.read_text(encoding="utf-8", errors="replace"))
@@ -127,11 +154,22 @@ def load_martinez_molina2024_dataset() -> Dict[str, object]:
             "TBI_6mo": _extract_cell_ts(p_tbi, col_idx=1),
             "TBI_12mo": _extract_cell_ts(p_tbi, col_idx=2),
         }
+        alignment = diagnose_schaefer400_alignment(groups["HC"], fc_ref)
+        if not alignment["is_aligned"]:
+            warnings.warn(
+                f"Schaefer-400 parcel ordering mismatch detected between OpenNeuro .mat and "
+                f"hcp_group_mtrx-400.mat (homotopic FC={alignment['emp_homo']:.3f} vs "
+                f"{alignment['ref_homo']:.3f}; r={alignment['r_fc_grp_ref']:.3f}). "
+                f"Distance-kernel metrics on OpenNeuro TS are exploratory until aligned.",
+                RuntimeWarning,
+            )
         return {
             "source": "github:noechan/TBI_ON_turbu_Hopf + openneuro:ds000220 + brain-networks/local_scfc",
             "groups": groups,
             "dist_mm": dist,
             "sc_emp": sc_emp,
+            "fc_ref": fc_ref,
+            "alignment": alignment,
             "participants": parse_participants_tsv(p_pt),
             "dataset_name": dd.get("Name", "Cost Analysis TBI"),
             "tr_s": 2.0,
@@ -189,11 +227,38 @@ def compute_fc_distance_curve(
     return centers, curve
 
 
+def compute_cross_scale_cascade(
+    r_locals: Sequence[np.ndarray],
+    lags: Sequence[int] = (1, 2, 3),
+) -> float:
+    """True Deco & Kringelbach (2020) cross-scale info cascade across adjacent ``lam`` values.
+
+    Computes mean Pearson correlation between ``R_{lam_k}(t)`` and ``R_{lam_{k+1}}(t + lag)``
+    averaged across adjacent spatial scales and lags. Note that TVB's
+    ``analyzers.waves.information_cascade`` instead computes same-scale temporal autocorrelation.
+    """
+    corrs: List[float] = []
+    for k in range(len(r_locals) - 1):
+        a_all = r_locals[k] - r_locals[k].mean(axis=0, keepdims=True)
+        b_all = r_locals[k + 1] - r_locals[k + 1].mean(axis=0, keepdims=True)
+        for lag in lags:
+            a = a_all[:-lag]
+            b = b_all[lag:]
+            na = np.linalg.norm(a, axis=0)
+            nb = np.linalg.norm(b, axis=0)
+            valid = (na > 1e-12) & (nb > 1e-12)
+            if np.any(valid):
+                c = np.sum(a[:, valid] * b[:, valid], axis=0) / (na[valid] * nb[valid])
+                corrs.append(float(np.mean(np.clip(c, -1.0, 1.0))))
+    return float(np.mean(corrs)) if corrs else 0.0
+
+
 def compute_empirical_turbulence(
     data: Dict[str, object],
     lambdas: Sequence[float] = (0.27, 0.21, 0.15, 0.09, 0.06, 0.03),
+    lam_ref: float = 0.09,
 ) -> Dict[str, object]:
-    """Evaluate TVB ``amplitude_turbulence`` & ``information_cascade`` across HC and TBI TP1-3."""
+    """Evaluate TVB ``amplitude_turbulence``, same-scale autocorr, and cross-scale cascade."""
     dist_mm = data["dist_mm"]
     tr_s = float(data["tr_s"])
     lam_arr = np.asarray(lambdas, dtype=np.float64)
@@ -202,28 +267,35 @@ def compute_empirical_turbulence(
     for gname, ts_list in data["groups"].items():
         turb_mat = np.zeros((len(ts_list), len(lam_arr)), dtype=np.float64)
         rloc_means = np.zeros((len(ts_list), len(lam_arr)), dtype=np.float64)
+        autocorr_vals = np.zeros(len(ts_list), dtype=np.float64)
         cascade_vals = np.zeros(len(ts_list), dtype=np.float64)
         fc_sum = np.zeros((dist_mm.shape[0], dist_mm.shape[0]), dtype=np.float64)
         for s_idx, ts in enumerate(ts_list):
             phases = bandpass_hilbert_phase(ts, tr_s=tr_s)
+            r_locals = []
             for l_idx, kern in enumerate(kernels):
-                turb_mat[s_idx, l_idx] = amplitude_turbulence(phases, kern, is_phase=True)
-                rloc_means[s_idx, l_idx] = float(np.mean(local_kuramoto_order(phases, kern)))
-            ic_lags = information_cascade(phases, dist_mm, lags=(1, 2, 3), lam=0.18, is_phase=True)
-            cascade_vals[s_idx] = float(np.mean(ic_lags))
+                r_loc = local_kuramoto_order(phases, kern)
+                r_locals.append(r_loc)
+                turb_mat[s_idx, l_idx] = float(np.std(r_loc))
+                rloc_means[s_idx, l_idx] = float(np.mean(r_loc))
+            # Match lam_ref across empirical & simulated TVB information_cascade (same-scale autocorr)
+            ic_lags = information_cascade(phases, dist_mm, lags=(1, 2, 3), lam=lam_ref, is_phase=True)
+            autocorr_vals[s_idx] = float(np.mean(ic_lags))
+            cascade_vals[s_idx] = compute_cross_scale_cascade(r_locals, lags=(1, 2, 3))
             fc_sum += compute_fc(ts)
         fc_mean = fc_sum / max(len(ts_list), 1)
         centers, fc_curve = compute_fc_distance_curve(fc_mean, dist_mm)
         results[gname] = {
             "turb_mat": turb_mat,
             "rloc_means": rloc_means,
+            "autocorr": autocorr_vals,
             "cascade": cascade_vals,
             "fc_mean": fc_mean,
             "fc_dist_centers": centers,
             "fc_dist_curve": fc_curve,
             "f_diff": compute_peak_frequencies(ts_list, tr_s=tr_s),
         }
-    return {"lambdas": lam_arr, "groups": results}
+    return {"lambdas": lam_arr, "lam_ref": float(lam_ref), "groups": results}
 
 
 def build_edr_connectome(
@@ -328,8 +400,8 @@ def plot_empirical_turbulence(emp: Dict[str, object]) -> plt.Figure:
     axes[1].bar(np.arange(len(order)), cas_means, yerr=cas_sems, color=[colors[g] for g in order], alpha=0.88, capsize=4)
     axes[1].set_xticks(np.arange(len(order)), [labels[g] for g in order])
     axes[1].set_ylim(max(0.0, min(cas_means) - 0.12), min(1.0, max(cas_means) + 0.12))
-    axes[1].set_ylabel("Information cascade (mean lag 1–3)")
-    axes[1].set_title("Longitudinal Recovery Trajectory")
+    axes[1].set_ylabel("Cross-scale info cascade (lags 1–3)")
+    axes[1].set_title("Cross-Scale Cascade (Exploratory)")
 
     for g in order:
         axes[2].plot(
@@ -359,8 +431,8 @@ def plot_hopf_sweep_and_reactivity(
     axes[0].set_xlabel("Global coupling $G$")
     axes[0].set_ylabel("Amplitude turbulence", color="#d95f02")
     ax0_r = axes[0].twinx()
-    ax0_r.plot(gv, sw_scores["cascade"], "--s", color="#1b9e77", lw=1.7, label="Info cascade")
-    ax0_r.set_ylabel("Information cascade", color="#1b9e77")
+    ax0_r.plot(gv, sw_scores["cascade"], "--s", color="#1b9e77", lw=1.7, label=r"$R_\lambda$ autocorr.")
+    ax0_r.set_ylabel(r"$R_\lambda$ temp. autocorr. ($\lambda=0.09$)", color="#1b9e77")
     axes[0].set_title("TVB SupHopf $G$-Sweep Dynamics")
 
     bi_hc, g_hc = sw_scores["best_g"]["HC"]
@@ -386,9 +458,11 @@ def plot_hopf_sweep_and_reactivity(
     axes[1].legend(frameon=False, fontsize=7.5)
 
     pal = {"HC": "#1b9e77", "TBI_3mo": "#d95f02", "TBI_6mo": "#7570b3", "TBI_12mo": "#e7298a"}
-    for lbl, info in reactivity.items():
+    fallback_colors = plt.cm.viridis(np.linspace(0.15, 0.88, max(len(reactivity), 1)))
+    for idx, (lbl, info) in enumerate(reactivity.items()):
         t_axis = np.arange(len(info["curve"])) * float(dt_out_s)
-        axes[2].plot(t_axis, info["curve"], lw=2.0, color=pal.get(lbl, "#333333"), label=f"{lbl} (mean={info['mean_reactivity']:.2f})")
+        col = pal.get(lbl, fallback_colors[idx])
+        axes[2].plot(t_axis, info["curve"], lw=2.0, color=col, label=f"{lbl} (mean={info['mean_reactivity']:.2f})")
     axes[2].set_xlabel("Time post-perturbation (s)")
     axes[2].set_ylabel("Reactivity $\\|\\Delta x(t)\\| / \\varepsilon$")
     axes[2].set_title("In Silico Perturbation Reactivity")

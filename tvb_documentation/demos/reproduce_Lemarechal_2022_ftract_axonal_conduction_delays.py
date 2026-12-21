@@ -27,17 +27,21 @@
 #
 # ## Homogeneous Velocity vs. Empirical F-TRACT Delays
 # Standard whole-brain connectome models assign conduction delays via a single uniform velocity:
-# $\tau_{ij}^{\mathrm{homo}} = L_{ij} / v_0$ (with $v_0 \approx 3.9\ \mathrm{m/s}$).
+# $\tau_{ij}^{\mathrm{homo}} = L_{ij} / v_0$ (paper headline median $v_0 \approx 3.9\ \mathrm{m/s}$;
+# this DK-68 Lausanne2008-33 subset has empirical adult median `v_ref = 4.1 m/s`, which we use for
+# the benchmark simulation).
 # F-TRACT directly measures heterogeneous inter-parcel axonal conduction delays $\tau_{ij}^{\mathrm{F\text{-}TRACT}}$
 # across human SEEG single-pulse stimulations, which we inject into TVB by setting effective
-# `tract_lengths` $L_{ij}^{\mathrm{eff}} = \tau_{ij}^{\mathrm{F\text{-}TRACT}} \cdot v_0$.
+# `tract_lengths` $L_{ij}^{\mathrm{eff}} = \tau_{ij}^{\mathrm{F\text{-}TRACT}} \cdot v_{\mathrm{ref}}$
+# for the **45.2%** (`2,089 / 4,624`) of directed DK-68 pairs with valid empirical delays (the
+# remaining **54.8%** retain the baseline homogeneous DK-68 lengths).
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Lemaréchal et al. (2022) | This Demo |
 # |---|---|---|
-# | Delay atlas | Full multi-parcellation archive (`f-tract_v2112.zip`, 915 MB) | **HTTP-Range extraction** of 7 `Lausanne2008-33` (DK-68-aligned) CSV matrices (**118.5 KB total** — 7,720× smaller!) |
-# | Age stratification | `<15 y` vs. `≥15 y` whole-brain delay distributions | Both `ages_0_15` and `ages_15_100` delay & velocity matrices compared |
-# | Forward model | DCM-style single-edge CCEP fitting | Whole-brain TVB DK-68 **`JansenRit`** + **`PulseTrain`** + **`monitors.iEEG.from_region_gain`** + **`tvb.analyzers.extract_ccep_n1_latency`** |
+# | Delay atlas | Full multi-parcellation archive (`f-tract_v2112.zip`, 915 MB) | **HTTP-Range extraction** of 7 `Lausanne2008-33` CSV matrices (**118.5 KB**); `45.2%` pair coverage (`54.8%` homogeneous backfill) |
+# | Age stratification | `<15 y` vs. `≥15 y` whole-brain delay distributions | Both `ages_0_15` and `ages_15_100` delay & velocity matrices compared (`<20 m/s` shown in histogram) |
+# | Forward model | DCM-style single-edge CCEP fitting | Whole-brain TVB DK-68 **`JansenRit`** + **`PulseTrain`** + **`monitors.iEEG`** + `extract_ccep_n1_latency` (evaluated only on pairs with finite empirical F-TRACT peak latencies) |
 
 # %% [markdown]
 # ## 1. Fetch Compact F-TRACT `Lausanne2008-33` Matrices (`< 150 KB` via HTTP Range)
@@ -60,7 +64,7 @@ stats = l22.summarize_ftract_atlas(ds)
 print(
     f"Synthetic fallback: {ds['is_synthetic']} | "
     f"Downloaded: {ds['bytes_downloaded'] / 1e3:.1f} KB (from 915 MB ZIP) | "
-    f"Valid DK-68 pairs: {int(stats['n_valid_pairs'])}"
+    f"Valid DK-68 pairs: {int(stats['n_valid_pairs'])} ({stats['coverage_pct']:.1f}% coverage; {100.0 - stats['coverage_pct']:.1f}% homogeneous backfill)"
 )
 print(
     f"Adult (≥15 y): median delay={stats['adult_median_delay_ms']:.2f} ms "
@@ -78,8 +82,12 @@ print(
 # `l_middletemporal`), recording cortical responses with **`monitors.iEEG.from_region_gain`**
 # and extracting negative N1 trough latencies with **`tvb.analyzers.extract_ccep_n1_latency`**
 # (`polarity="neg"`). Matching identical deterministic zero initial conditions across paired
-# stimulated/baseline runs eliminates pre-stimulus relaxation artifacts; the remaining constant
-# positive offset (~30 ms) reflects the Jansen–Rit synaptic kernel cascade.
+# stimulated/baseline runs eliminates pre-stimulus relaxation artifacts. *Synaptic kernel caveat:*
+# under default `JansenRit` (`a=0.10, b=0.05 ms^-1`), the evoked impulse response has a **double
+# negative trough** (~45 ms and ~78 ms for a 10 ms axonal delay), so global argmin creates a
+# **~25–30+ ms positive offset** and bimodal horizontal banding relative to empirical F-TRACT peak
+# latencies (median synaptic delay `25.0 ms`). We therefore report **mean-centered RMSE (`cRMSE`)
+# and Pearson `r`** alongside raw RMSE to isolate the delay-matrix improvement.
 
 # %%
 v_ref = 4.1
@@ -177,7 +185,15 @@ ok = np.isfinite(emp_peak) & np.isfinite(lat_homo) & np.isfinite(lat_het)
 if np.any(ok):
     rmse_h = float(np.sqrt(np.mean((lat_homo[ok] - emp_peak[ok]) ** 2)))
     rmse_f = float(np.sqrt(np.mean((lat_het[ok] - emp_peak[ok]) ** 2)))
-    print(f"Matched N1 pairs={int(ok.sum())} | RMSE homogeneous={rmse_h:.2f} ms | RMSE F-TRACT={rmse_f:.2f} ms")
+    crmse_h = float(np.sqrt(np.mean(((lat_homo[ok] - np.mean(lat_homo[ok] - emp_peak[ok])) - emp_peak[ok]) ** 2)))
+    crmse_f = float(np.sqrt(np.mean(((lat_het[ok] - np.mean(lat_het[ok] - emp_peak[ok])) - emp_peak[ok]) ** 2)))
+    r_h = float(np.corrcoef(emp_peak[ok], lat_homo[ok])[0, 1])
+    r_f = float(np.corrcoef(emp_peak[ok], lat_het[ok])[0, 1])
+    print(
+        f"Matched N1 pairs={int(ok.sum())} (finite empirical F-TRACT peaks only) | "
+        f"Homo (v=4.1): raw={rmse_h:.2f} ms, cRMSE={crmse_h:.2f} ms, r={r_h:+.3f} | "
+        f"F-TRACT: raw={rmse_f:.2f} ms, cRMSE={crmse_f:.2f} ms, r={r_f:+.3f}"
+    )
 else:
     print("No overlapping responder pairs passed N1 z-threshold.")
 

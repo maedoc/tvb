@@ -93,7 +93,7 @@ def compute_eeg_summary(
     data_ch_t: np.ndarray,
     fs_hz: float,
     n_lzc_ch: int = 24,
-    fit_range: Tuple[float, float] = (2.0, 40.0),
+    fit_range: Tuple[float, float] = (3.0, 40.0),
 ) -> Dict[str, object]:
     """Extract Welch PSD, peak frequency, ``1/f`` exponent, relative bandpower, LZC, and spectral entropy."""
     xf = preprocess_eeg(data_ch_t, fs_hz)
@@ -121,14 +121,17 @@ def compute_eeg_summary(
 
 
 def build_eeg_gain_matrix(centres_mm: np.ndarray, n_sensors: int = 61) -> np.ndarray:
-    """Build a smooth spherical-proxy cortical-to-EEG gain matrix matching 61-channel montage."""
+    """Build a smooth upper-hemisphere spherical-proxy cortical-to-EEG gain matrix (61 sensors)."""
     pts = np.asarray(centres_mm, dtype=np.float64)
-    norms = np.linalg.norm(pts, axis=1, keepdims=True) + 1e-12
-    u_reg = pts / norms
+    pts_c = pts - pts.mean(axis=0, keepdims=True)
+    norms = np.linalg.norm(pts_c, axis=1, keepdims=True) + 1e-12
+    u_reg = pts_c / norms
     idx = np.arange(n_sensors, dtype=np.float64) + 0.5
-    phi = np.arccos(np.clip(1.0 - 2.0 * idx / n_sensors, -1.0, 1.0))
+    # Upper-hemisphere Fibonacci montage (z in [0.15, 1.0]) matching scalp EEG coverage.
+    z = 0.15 + 0.85 * (idx / n_sensors)
     theta = np.pi * (1.0 + 5.0 ** 0.5) * idx
-    u_sen = np.column_stack([np.sin(phi) * np.cos(theta), np.sin(phi) * np.sin(theta), np.cos(phi)])
+    r_xy = np.sqrt(np.maximum(0.0, 1.0 - z ** 2))
+    u_sen = np.column_stack([r_xy * np.cos(theta), r_xy * np.sin(theta), z])
     cos_ang = np.clip(u_sen @ u_reg.T, -1.0, 1.0)
     gain = np.exp(-3.0 * (1.0 - cos_ang))
     return gain / np.maximum(gain.sum(axis=1, keepdims=True), 1e-12)
@@ -163,7 +166,7 @@ def plot_xiang_comparison(
         fontweight="bold",
     )
     _plot_psd_panel(axes[0], emp_ns, emp_sd, "Empirical sub-01 EC PSD", "NS (ses-1)", "SD (ses-2)")
-    _plot_psd_panel(axes[1], sim_ns, sim_sd, "TVB JansenRit EEG PSD", "NS (b=0.068)", "SD (b=0.060)")
+    _plot_psd_panel(axes[1], sim_ns, sim_sd, "TVB JansenRit EEG PSD", f"NS (b={b_vals[0]:.3f})", f"SD (b={b_vals[1]:.3f})")
     _plot_bandpower_panel(axes[2], emp_ns, emp_sd, sim_ns, sim_sd)
     _plot_sweep_panel(axes[3], b_vals, sweep_res, emp_ns, emp_sd)
     fig.tight_layout(rect=(0, 0, 1, 0.92))
@@ -216,4 +219,7 @@ def _plot_sweep_panel(ax, b_vals: np.ndarray, sweep_res: List[Dict[str, object]]
     ax2 = ax.twinx()
     ax2.plot(b_vals * 1000.0, alphas, marker="s", color="#d69e2e", lw=1.8, label="Rel. alpha")
     ax2.set_ylabel("Relative alpha power", color="#b7791f")
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="best", frameon=False, fontsize=7.5)
     ax.grid(alpha=0.25)

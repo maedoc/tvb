@@ -217,11 +217,11 @@ def fit_population_knees(
     }
 
 
-def _parcel_hierarchy_score(label: str, y_coord: float) -> float:
+def _parcel_hierarchy_score(label: str, ap_coord: float) -> float:
     low = label.lower()
-    if any(k in low for k in ("peric", "cunea", "lingu", "locc", "postc", "prec", "transv")):
+    if any(k in low for k in ("peric", "cunea", "lingu", "locc", "postcentral", "precentral", "transv")):
         base = 0.0
-    elif any(k in low for k in ("spar", "ipar", "supr", "parac", "isth", "precun")):
+    elif any(k in low for k in ("precun", "spar", "ipar", "supr", "paracentral", "isth")):
         base = 0.35
     elif any(k in low for k in ("mtemp", "stemp", "itemp", "fusif", "bank")):
         base = 0.55
@@ -229,15 +229,15 @@ def _parcel_hierarchy_score(label: str, y_coord: float) -> float:
         base = 0.90
     else:
         base = 0.65
-    # Blend gentle posterior-to-anterior gradient from MNI y coordinate.
-    y_norm = np.clip((y_coord + 90.0) / 150.0, 0.0, 1.0)
-    return 0.65 * base + 0.35 * float(y_norm)
+    # TVB connectivity_68.zip stores Anterior->Posterior along centres[:, 0] (frontal~40, occipital~173).
+    ap_norm = np.clip((180.0 - ap_coord) / 150.0, 0.0, 1.0)
+    return 0.65 * base + 0.35 * float(ap_norm)
 
 
 def build_dk68_hierarchy_proxy(labels: np.ndarray, centres: np.ndarray) -> np.ndarray:
     """Return normalized ``[0, 1]`` sensory-to-transmodal hierarchy score on DK-68."""
     raw = np.array(
-        [_parcel_hierarchy_score(str(lab), float(centres[i, 1])) for i, lab in enumerate(labels)],
+        [_parcel_hierarchy_score(str(lab), float(centres[i, 0])) for i, lab in enumerate(labels)],
         dtype=np.float64,
     )
     return (raw - raw.min()) / max(float(raw.max() - raw.min()), 1e-12)
@@ -324,7 +324,8 @@ def plot_fig3_microarchitecture(emp_features: Dict[str, np.ndarray]) -> plt.Figu
         ax.plot(xs, ys, color="#1f2937", linewidth=1.8, linestyle="--")
         ax.set_xlabel(xlabel)
         ax.set_ylabel(r"$\log_{10}(\tau\;[\mathrm{ms}])$")
-        ax.set_title(f"{title}  (r={r_val:+.3f}, p={p_val:.1e})")
+        ax.set_title(f"{title}  (r={r_val:+.3f}, OLS p={p_val:.1e}*)")
+    fig.suptitle("*Parametric OLS p-values (no spin-null correction)", fontsize=9, y=0.01, color="#555555")
     return fig
 
 
@@ -366,7 +367,7 @@ def plot_tvb_vs_empirical(
     xs, ys, r_val, p_val = _ols_line(h_proxy, fits_sim["log_tau_ms"])
     axes[0, 1].scatter(h_proxy, fits_sim["log_tau_ms"], s=28, alpha=0.8, color="#2a9d8f", edgecolors="white", linewidths=0.3)
     axes[0, 1].plot(xs, ys, color="#1f2937", linestyle="--", linewidth=1.8)
-    axes[0, 1].set_xlabel("DK-68 5-tier Hierarchy Proxy (0=Unimodal → 1=Transmodal)")
+    axes[0, 1].set_xlabel("DK-68 Hierarchy Proxy (0=Unimodal → 1=Transmodal)")
     axes[0, 1].set_ylabel(r"Simulated $\log_{10}(\tau\;[\mathrm{ms}])$")
     axes[0, 1].set_title(f"(b) TVB Timescale Hierarchy (r={r_val:+.3f}, p={p_val:.1e})")
 
@@ -385,7 +386,7 @@ def plot_tvb_vs_empirical(
     ax_c2.tick_params(axis="y", labelcolor="#c44e52")
     h1, l1 = ax_c.get_legend_handles_labels()
     h2, l2 = ax_c2.get_legend_handles_labels()
-    ax_c.legend(h1 + h2, l1 + l2, frameon=False, fontsize=7.5, loc="upper left")
+    ax_c.legend(h1 + h2, l1 + l2, frameon=False, fontsize=7.0, loc="lower right")
     ax_c.set_title("(c) Graded vs. Homogeneous Time Constants")
 
     # (d) Distribution comparison: empirical Glasser-180 vs. simulated DK-68

@@ -52,8 +52,8 @@ LANMM_PARAMS_SEC: Dict[str, float] = {
     "p4": 90.0,
 }
 
-REGIME_LABELS = ("Other / Low-amp", "Delta-Gamma", "Theta-Gamma", "Alpha-Gamma")
-REGIME_COLORS = ("#cbd5e1", "#7c3aed", "#0ea5e9", "#f97316")
+REGIME_LABELS = ("Low-amp / Fixed pt", "Sub-gamma / Beta", "Delta-Gamma", "Theta-Gamma", "Alpha-Gamma")
+REGIME_COLORS = ("#cbd5e1", "#eab308", "#7c3aed", "#0ea5e9", "#f97316")
 
 
 def build_lanmm_expr_model(
@@ -206,7 +206,7 @@ def compute_pac_modulation_index(
     v_fast: np.ndarray,
     fs_hz: float,
     slow_band: Tuple[float, float] = (1.0, 14.0),
-    fast_band: Tuple[float, float] = (25.0, 80.0),
+    fast_band: Tuple[float, float] = (30.0, 80.0),
     n_bins: int = 18,
 ) -> Tuple[float, np.ndarray, np.ndarray]:
     """Compute Tort et al. (2010) KL-divergence phase-amplitude Modulation Index."""
@@ -232,16 +232,56 @@ def compute_pac_modulation_index(
     return mi, centers, dist
 
 
+def compute_pac_surrogate_threshold(
+    v_slow: np.ndarray,
+    v_fast: np.ndarray,
+    fs_hz: float,
+    *,
+    slow_band: Tuple[float, float] = (1.0, 14.0),
+    fast_band: Tuple[float, float] = (30.0, 80.0),
+    n_bins: int = 18,
+    n_surr: int = 50,
+    seed: int = 42,
+) -> Tuple[float, float]:
+    """Return ``(mean_null, max_null)`` circular-shift surrogate PAC MI distribution."""
+    s_sig = _bandpass(np.asarray(v_slow, dtype=np.float64), fs_hz, slow_band)
+    f_sig = _bandpass(np.asarray(v_fast, dtype=np.float64), fs_hz, fast_band)
+    phase = np.angle(hilbert(s_sig))
+    amp = np.abs(hilbert(f_sig))
+    if float(np.std(amp)) < 1e-6 or float(np.std(s_sig)) < 1e-6:
+        return 0.0, 0.0
+    edges = np.linspace(-np.pi, np.pi, n_bins + 1)
+    bin_idx = np.clip(np.digitize(phase, edges) - 1, 0, n_bins - 1)
+    counts = np.bincount(bin_idx, minlength=n_bins).astype(np.float64)
+    valid = counts > 0
+    rng = np.random.default_rng(seed)
+    lo_s = max(1, amp.size // 10)
+    shifts = rng.integers(lo_s, max(lo_s + 1, amp.size - lo_s), size=n_surr)
+    nulls = np.zeros(n_surr, dtype=np.float64)
+    log_n = np.log(n_bins)
+    for k, sh in enumerate(shifts):
+        sums = np.bincount(bin_idx, weights=np.roll(amp, int(sh)), minlength=n_bins)
+        means = np.zeros(n_bins, dtype=np.float64)
+        means[valid] = sums[valid] / counts[valid]
+        tot = float(means.sum())
+        if tot > 1e-12:
+            dist = means / tot
+            nulls[k] = float(np.clip(np.sum(dist * np.log((dist + 1e-12) * n_bins)) / log_n, 0.0, 1.0))
+    return float(nulls.mean()), float(nulls.max())
+
+
 def classify_cfc_regime(f_p1: float, f_p2: float, amp_p1: float, amp_p2: float) -> int:
-    """Classify laminar multifrequency regime: 0=other, 1=delta-gamma, 2=theta-gamma, 3=alpha-gamma."""
-    if amp_p1 < 0.25 or amp_p2 < 0.25 or f_p2 < 22.0:
+    """Classify laminar regime: 0=low-amp, 1=sub-gamma/beta, 2=delta-gamma, 3=theta-gamma, 4=alpha-gamma."""
+    if amp_p1 < 0.25 or amp_p2 < 0.25:
         return 0
-    if 0.5 <= f_p1 < 4.0:
+    if f_p2 < 30.0:
         return 1
-    if 4.0 <= f_p1 < 8.0:
+    if 0.5 <= f_p1 < 4.0:
         return 2
-    if 8.0 <= f_p1 <= 15.0:
+    if 4.0 <= f_p1 < 8.0:
         return 3
+    if 8.0 <= f_p1 <= 15.0:
+        return 4
     return 0
 
 
@@ -319,16 +359,16 @@ def plot_single_column_multifrequency(
     ax.set_title(r"Slow Column $v_{P_1}$ (alpha/theta/delta)")
     ax.set_xlabel("Time (s)")
     ax.set_ylabel("Potential (mV)")
-    ax.legend(frameon=False, fontsize=8)
+    ax.legend(frameon=False, fontsize=8, ncol=2, loc="upper right", bbox_to_anchor=(1.0, 1.15))
     ax.grid(alpha=0.25)
 
     ax = axes[0, 1]
     ax.plot(t_w, vp2_tvb[mask], color="#FF470E", lw=1.4, label=r"TVB $v_{P_2}$")
     ax.plot(ref_scipy["t_s"][rm], ref_scipy["v_p2"][rm], color="#1e293b", ls="--", lw=0.9, label="SciPy ref")
-    ax.set_title(r"Fast Column $v_{P_2}$ (PING-like gamma)")
+    ax.set_title(r"Fast Column $v_{P_2}$ (1:5 locked to $v_{P_1}$)")
     ax.set_xlabel("Time (s)")
     ax.set_ylabel("Potential (mV)")
-    ax.legend(frameon=False, fontsize=8)
+    ax.legend(frameon=False, fontsize=8, ncol=2, loc="upper right", bbox_to_anchor=(1.0, 1.15))
     ax.grid(alpha=0.25)
 
     ax = axes[1, 0]
@@ -386,7 +426,7 @@ def plot_parameter_space_maps(summary: Dict[str, np.ndarray]) -> plt.Figure:
 
     ax = axes[1, 1]
     cmap_reg = ListedColormap(REGIME_COLORS)
-    ax.imshow(summary["regime"], origin="lower", aspect="auto", extent=extent, cmap=cmap_reg, vmin=-0.5, vmax=3.5)
+    ax.imshow(summary["regime"], origin="lower", aspect="auto", extent=extent, cmap=cmap_reg, vmin=-0.5, vmax=len(REGIME_LABELS) - 0.5)
     ax.set_title("Cross-Frequency Coupling Regime Map (Fig. 8)")
     ax.set_xlabel(r"$p_4$ drive to $P_2$ (Hz)")
     ax.set_ylabel(r"$p_1$ drive to $P_1$ (Hz)")
@@ -428,10 +468,13 @@ def plot_coupled_column_asymmetry(
     ax.grid(alpha=0.25)
 
     ax = axes[1]
-    ax.scatter(peak_p1_nodes, peak_p2_nodes, c="#0284c7", alpha=0.8, s=28, edgecolors="white", lw=0.4)
+    colors = np.where(peak_p2_nodes >= 30.0, "#0284c7", "#eab308")
+    ax.scatter(peak_p1_nodes, peak_p2_nodes, c=colors, alpha=0.85, s=28, edgecolors="white", lw=0.4)
+    ax.axhline(30.0, color="#64748b", ls="--", lw=0.9, label="Beta/Gamma (30 Hz)")
     ax.set_xlabel(r"Regional $v_{P_1}$ peak (Hz)")
     ax.set_ylabel(r"Regional $v_{P_2}$ peak (Hz)")
-    ax.set_title("Regional Alpha-Gamma Asymmetry")
+    ax.set_title("Regional 1:5 Locking (Beta vs. Gamma)")
+    ax.legend(frameon=False, fontsize=7.5)
     ax.grid(alpha=0.25)
 
     ax = axes[2]

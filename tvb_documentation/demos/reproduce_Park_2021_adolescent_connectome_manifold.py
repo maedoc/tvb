@@ -40,7 +40,7 @@
 # | Cohort / SC | Longitudinal NSPN (ages 14–24, controlled-access) + group scaffold | Open `MICA-MNI/micaopen` `data.mat` (40.8 KB): `SC_group (200×200)`, `SC_sctx (200×14)`, `gm_ind (200×5)` |
 # | Manifold geometry | BrainSpace diffusion-map gradients, `ManEccen.m`, `WeightedMan.m`, `WiringDist.m` | Exact NumPy/SciPy ports verified via Procrustes alignment against `gm_ind` |
 # | Adolescent trajectory | Individual longitudinal age regression | Controlled maturation perturbation of long-range high-eccentricity edges conserving total SC |
-# | TVB extension | Structural connectome analysis | 200-node `ReducedWongWangExcInh` + `balance_fic_analytical` + `Bold` (`nb.sweep`) + `lyapunov_lagged_fc` (uniform 50 mm tract-length proxy since `data.mat` omits lengths) |
+# | TVB extension | Structural connectome analysis | 200-node `ReducedWongWangExcInh` + `balance_fic_analytical` + `Bold` (`nb.sweep`, 20 s burn-in trimmed) + scalar leaky Lyapunov sweep (`build_linear_leaky_jacobian`; note `SC_group` degree correlates `+0.416` with `ecc_dm0`, inverting SC–FC hierarchy vs. empirical NSPN) |
 
 # %% [markdown]
 # ## 1. Empirical Schaefer-200 Structural Connectome & Manifold Geometry
@@ -81,8 +81,11 @@ print(
     f"Source: {data['source']} | SC: {sc_emp.shape} | SC_sctx: {sc_sctx.shape} | gm_ind: {gm_ind.shape}"
 )
 print(f"Procrustes DM vs gm_ind r (G1..G5): {[round(v, 3) for v in align_r]}")
+# Note: SC_sctx in data.mat is identically L/R symmetric, has negative entries (min -1.10), and zero Acc columns.
 print(
     f"Empirical eccentricity range: [{ecc_emp.min():.4f}, {ecc_emp.max():.4f}] | "
+    f"r(ecc_dm0, ecc_emp)={float(np.corrcoef(ecc_dm0, ecc_emp)[0, 1]):+.3f} | "
+    f"r(SC_deg, ecc_dm0)={float(np.corrcoef(sc_emp.sum(axis=1), ecc_dm0)[0, 1]):+.3f} | "
     f"WeightedMan finite: {int(np.sum(np.isfinite(w_sctx)))}/14"
 )
 
@@ -112,10 +115,13 @@ print(
 # ## 3. TVB 200-Node `ReducedWongWangExcInh` BOLD Sweep & Analytical SC–FC Divergence
 #
 # We configure a 200-node TVB `ReducedWongWangExcInh` network on `SC_group` with feedback
-# inhibition control (`balance_fic_analytical`) and sweep 4 developmental stages of hierarchical
-# recurrent excitation $w_p(i)$ (maturing transmodal gain) via `nb.sweep` with BOLD output.
-# In parallel, we evaluate a 9-stage `lyapunov_lagged_fc` curve capturing both structural
-# long-range maturation and local gain differentiation.
+# inhibition control (`balance_fic_analytical`) and sweep 4 developmental stages of mild hierarchical
+# recurrent excitation $w_p(i)$ via `nb.sweep` with BOLD output (`burn_in_ms = 20000.0` trimmed cleanly
+# by `notebook.py`, leaving `162` post-burn-in TRs at `0.8 s`). In parallel, we evaluate a 9-stage
+# scalar leaky Lyapunov curve (`build_linear_leaky_jacobian`). **Important caveat**: in the open
+# `SC_group` scaffold, degree correlates positively with eccentricity (`r = +0.416`), so both models
+# exhibit higher SC–FC coupling in high-eccentricity than low-eccentricity regions (inverted relative
+# to canonical human unimodal-high / transmodal-low decoupling in Park et al., 2021).
 
 # %%
 n_nodes = sc_emp.shape[0]
@@ -129,7 +135,7 @@ g_cpl = 1.2
 ji_base = balance_fic_analytical(w_base, G=g_cpl)
 stages_bold = np.array([0.0, 0.33, 0.67, 1.0], dtype=np.float64)
 wp_sweep = np.array(
-    [np.clip(1.40 + 0.25 * s * trans_z, 1.05, 1.85) for s in stages_bold],
+    [np.clip(1.40 + 0.12 * s * trans_z, 1.20, 1.60) for s in stages_bold],
     dtype=np.float64,
 )
 
@@ -190,7 +196,7 @@ scfc_lyap_hi = np.zeros(len(stages_lyap))
 q_eye = np.eye(n_nodes, dtype=np.float64)
 for idx, st in enumerate(stages_lyap):
     sc_st = pk.build_maturation_sc(sc_emp, ecc_dm0, wd_mat, stage=float(st), strength=0.9)
-    jac_st = pk.build_linear_rww_jacobian(sc_st, g_cpl=0.82, trans_axis=trans_norm, stage=float(st))
+    jac_st = pk.build_linear_leaky_jacobian(sc_st, g_cpl=0.82, trans_axis=trans_norm, stage=float(st))
     cov_st, _ = lyapunov_lagged_fc(jac_st, q_eye, tau=0.0)
     sd_st = np.sqrt(np.maximum(np.diag(cov_st), 1e-12))
     fc_st = cov_st / np.outer(sd_st, sd_st)

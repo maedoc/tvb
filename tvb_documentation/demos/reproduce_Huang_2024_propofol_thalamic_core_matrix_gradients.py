@@ -41,9 +41,9 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Huang et al. (2024) | This Demo |
 # |---|---|---|
-# | Cohort | Multi-subject propofol fMRI (`ds003171`) | Single-subject `sub-02CB` (`restawake`, `restlight`, `restdeep`, CC0); note single-run `restlight` exhibits global co-fluctuation (elevated EV1) |
-# | Parcellation | Schaefer-400 + thalamic voxel mapping | Pure-Python `gzip`/`struct` NIfTI-1 reader → ~502 aligned coarse 3D parcels |
-# | Core–Matrix Map | `CALB1 − PVALB` (Muller et al., 2020) | Same `calb_minus_pvalb.nii` (1,787 thalamic voxels) quantile-mapped to DK-68 |
+# | Cohort | Multi-subject propofol fMRI (`ds003171`) | Single-subject `sub-02CB` raw unpreprocessed BOLD (`restawake`, `restlight`, `restdeep`, CC0; no motion/slice-timing/skull-strip; `restlight` exhibits global co-fluctuation with elevated `EV1=0.411`) |
+# | Parcellation | Schaefer-400 + thalamic voxel mapping | Pure-Python `gzip`/`struct` NIfTI-1 reader (with `sform`/`qform` agreement assertion) → ~502 aligned coarse 3D parcels (`mean > p60` intensity mask) |
+# | Core–Matrix Map | `CALB1 − PVALB` (Muller et al., 2020) | Same `calb_minus_pvalb.nii` (1,787 thalamic voxels) quantile-mapped onto a deterministic anatomical DK-68 unimodal (Core) → transmodal (Matrix) hierarchy |
 # | Mechanistic Model | Empirical gradient/CPB analysis | TVB `ReducedWongWangExcInh` + heterogeneous `(J_i, w_p)` `nb.sweep` (`depth ∈ [0, 0.6]`, below hypersynchrony bifurcation) + `Bold` |
 
 # %% [markdown]
@@ -86,9 +86,10 @@ plt.show()
 # ## 2. Visible TVB `ReducedWongWangExcInh` Heterogeneous Core–Matrix Sweep
 #
 # Using `connectivity_68.zip` (zero-diagonal, max-normalized), we solve `balance_fic_analytical` at `G = 2.0`,
-# map the empirical `CALB1 − PVALB` quantiles onto the structural principal axis (`matrix_w ∈ [0, 1]`), and
-# sweep both `ctx.J_i` and `ctx.w_p` across 6 propofol disruption depths via `nb.sweep` (`bold_period = 2000 ms`,
-# matching `ds003171`'s `TR = 2.0 s`, `seed = 42`).
+# map the empirical `CALB1 − PVALB` quantiles onto a deterministic anatomical unimodal → transmodal DK-68 hierarchy
+# (`matrix_w ∈ [0, 1]`, with V1/A1/S1/M1 assigned to Core ≈ 0 and prefrontal/PCC/precuneus/IPL/MTG to Matrix ≈ 1),
+# and sweep both `ctx.J_i` and `ctx.w_p` across 6 propofol disruption depths via `nb.sweep` (`bold_period = 2000 ms`,
+# matching `ds003171`'s `TR = 2.0 s`, averaged over 2 noise seeds for smoother curves).
 
 # %%
 conn = Connectivity.from_file("connectivity_68.zip")
@@ -102,7 +103,11 @@ n_nodes = conn.number_of_regions
 
 g_cpl = 2.0
 ji_base = balance_fic_analytical(w, G=g_cpl)
-matrix_w = h24.compute_matrix_weights(w, emp["cpb_voxels"])
+matrix_w = h24.compute_matrix_weights(w, emp["cpb_voxels"], region_labels=conn.region_labels)
+core_names = [str(conn.region_labels[i]) for i in np.argsort(matrix_w)[:6]]
+mat_names = [str(conn.region_labels[i]) for i in np.argsort(matrix_w)[-6:]]
+print(f"Core (lowest matrix_w): {core_names}")
+print(f"Matrix (highest matrix_w): {mat_names}")
 
 rww = models.ReducedWongWangExcInh(G=np.array([g_cpl]), J_i=ji_base)
 ctx_sn = Subnetwork(
@@ -123,28 +128,37 @@ depth_grid = np.linspace(0.0, 0.6, 6, dtype=np.float64)
 ji_sweep = np.array([ji_base * (1.0 + d * (0.05 + 0.35 * matrix_w)) for d in depth_grid], dtype=np.float64)
 wp_sweep = np.array([1.4 * (1.0 - 0.12 * d * matrix_w) for d in depth_grid], dtype=np.float64)
 
-sweep_res = nb.sweep(
-    nets,
-    simulation_length=240000.0,
-    burn_in_ms=20000.0,
-    monitor="bold",
-    bold_period=2000.0,
-    seed=42,
-    device="cpu",
-    **{"ctx.J_i": ji_sweep, "ctx.w_p": wp_sweep},
-)
-bold_all = np.asarray(sweep_res.bold["ctx"], dtype=np.float64)
-print(f"nb.sweep elapsed: {sweep_res.elapsed_seconds:.2f} s | BOLD shape: {bold_all.shape}")
+seeds = (42, 43)
+bold_runs = []
+elapsed_tot = 0.0
+for sd in seeds:
+    sw_i = nb.sweep(
+        nets,
+        simulation_length=240000.0,
+        burn_in_ms=20000.0,
+        monitor="bold",
+        bold_period=2000.0,
+        seed=sd,
+        device="cpu",
+        **{"ctx.J_i": ji_sweep, "ctx.w_p": wp_sweep},
+    )
+    bold_runs.append(np.asarray(sw_i.bold["ctx"], dtype=np.float64))
+    elapsed_tot += float(sw_i.elapsed_seconds)
+print(f"nb.sweep elapsed ({len(seeds)} seeds): {elapsed_tot:.2f} s | BOLD shape: {bold_runs[0].shape}")
 
 # %% [markdown]
 # ## 3. Simulated Core Preservation vs. Matrix-Gradient Collapse
 #
 # As matrix-weighted inhibitory gain rises and recurrent matrix coupling weakens within the stable regime
-# (`depth ∈ [0, 0.6]`), simulated principal FC gradient segregation drops and `G1` rotates away from the
-# awake axis, while core/unimodal `|FC|` stays substantially higher than matrix/transmodal `|FC|`.
+# (`depth ∈ [0, 0.6]`), we average FC/gradient metrics across 2 noise seeds on the deterministic anatomical Core
+# (`pericalcarine`, `cuneus`, `lingual`, ...) versus Matrix (`precuneus`, `posteriorcingulate`, `superiorfrontal`, ...)
+# axis. Gradient segregation (`0.084 → ~0.01–0.03`) and `r(G1, awake)` (`1.000 → ~0.07–0.18`) collapse sharply,
+# while post-burn-in steady-state within-pole `|FC|` stays near `0.09–0.11` for both poles in this short `110`-TR window.
+# On the empirical single-subject `ds003171` runs, raw unpreprocessed `restlight` shows an elevated `EV1=0.411` and
+# expanded `span` relative to `restawake`.
 
 # %%
-sim_res = h24.analyze_simulated_gradients(bold_all, matrix_w)
+sim_res = h24.analyze_simulated_gradients_multiseed(bold_runs, matrix_w)
 for i, d in enumerate(depth_grid):
     print(
         f"  depth={d:.2f} | seg={sim_res['segregation'][i]:.3f} | "

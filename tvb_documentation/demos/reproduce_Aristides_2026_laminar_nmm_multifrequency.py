@@ -95,9 +95,11 @@ _, psd_p2 = spectral.compute_welch_psd(vp2_tvb - vp2_tvb.mean(), 1000.0, nperseg
 fp1_base = float(spectral.compute_peak_frequency(f_ref, psd_p1, band=(1.0, 25.0)))
 fp2_base = float(spectral.compute_peak_frequency(f_ref, psd_p2, band=(20.0, 85.0)))
 pac_base = a26.compute_pac_modulation_index(vp1_tvb, vp2_tvb, fs_hz=1000.0)
+surr_mean, surr_max = a26.compute_pac_surrogate_threshold(vp1_tvb, vp2_tvb, fs_hz=1000.0, n_surr=50, seed=42)
 print(
     f"Baseline (p1=200, p4=90 Hz): f_P1 = {fp1_base:.2f} Hz | f_P2 = {fp2_base:.2f} Hz "
-    f"| PAC MI = {pac_base[0]:.4f}"
+    f"(ratio={fp2_base / max(fp1_base, 1e-6):.2f}x — 1:5 phase-locked harmonics) | "
+    f"PAC MI (30–80 Hz) = {pac_base[0]:.4f} (50-shift null: mean={surr_mean:.4f}, max={surr_max:.4f})"
 )
 fig_1 = a26.plot_single_column_multifrequency(t_s, vp1_tvb, vp2_tvb, ref, 1000.0, pac_base)
 plt.show()
@@ -144,8 +146,9 @@ plt.show()
 # ## 3. Whole-Brain DK-68 Cortical Extension: Alpha–Gamma Asymmetry
 #
 # Finally, we embed 68 coupled `LaNMM` laminar columns onto TVB's bundled `connectivity_68.zip`
-# (weak heterogeneous long-range excitation via `s0 -> p1`) and compare mean slow ($v_{P_1}$) vs.
-# fast ($v_{P_2}$) spectra and band-limited Kuramoto synchrony.
+# (weak heterogeneous long-range excitation via `s0 -> p1`, effective PSP-to-rate gain
+# `(A_AMPA / a_AMPA) * 0.12 = 3.9`; note `C7 = 1.0` in `LANMM_PARAMS_SEC` is unity and implicit in `in3`).
+# Regions color-coded by `v_P2 >= 30 Hz` (gamma-locked) vs. `< 30 Hz` (beta-locked).
 
 # %%
 dk68 = data_utils.load_dk68_connectome(speed_m_s=10.0)

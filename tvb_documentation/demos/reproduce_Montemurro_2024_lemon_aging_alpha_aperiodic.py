@@ -39,17 +39,18 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Montemurro et al. (2024) | This Demo |
 # |---|---|---|
-# | Cohort | LEMON (`N=179` young & older adults) | Full `META_File_IDs_...csv` age counts + 2 gender-matched EC exemplars (`sub-010003` Young F 20–25, `sub-010002` Older F 65–70; first 60 s) |
-# | Spectral parameterization | `specparam` / `FOOOF` aperiodic + IAPF | TVB `spectral.detrend_one_over_f` (2–40 Hz) + `spectral.compute_peak_frequency` (6–14 Hz) |
-# | Mechanistic TVB extension | Empirical aging & education analysis | Whole-brain `JansenRit` (DK-68) 2D `(b, B)` E/I × synaptic-rate `nb.sweep` + conduction-velocity control + `monitors.EEG.from_region_gain` |
-# | Note on individual variability | Group-level IAPF slows with age | Single older exemplar illustrates massive `1/f` flattening alongside individual-subject IAPF variance |
+# | Cohort | LEMON (`N=179` young & older adults) | Full `META_File_IDs_...csv` age counts + **3-subj/group EC mini-cohort** (`Young`: `sub-010003,17,22`, `Older`: `sub-010002,04,06`; first 60 s) |
+# | Spectral parameterization | `specparam` / `FOOOF` aperiodic + IAPF | Alpha-excluded (`7–13 Hz` masked) log-log `1/f` fit (`R²` reported) compared with raw `spectral.detrend_one_over_f` (`2–40 Hz`) |
+# | Mechanistic TVB extension | Empirical aging & education analysis | Whole-brain `JansenRit` (DK-68, baseline `b=0.062` vs. default `0.05`) 2D `(b, B)` sweep + `cv` control (`a=0.45` weak coupling disclosed) |
+# | Note on individual variability | Group-level IAPF slows with age | 3-subj/group medians ± IQRs dampen single-subject exceptions (still illustrative, not inferential) |
 
 # %% [markdown]
-# ## 1. Empirical LEMON Resting-State Eyes-Closed EEG
+# ## 1. Empirical LEMON Resting-State Eyes-Closed EEG Mini-Cohort
 #
-# We download `META_File_IDs_...csv` and one young (`sub-010003`) plus one older (`sub-010002`)
-# preprocessed eyes-closed `.set/.fdt` recording from GWDG HTTPS, extract the common posterior
-# parieto-occipital channels, and separate the aperiodic `1/f` background from the periodic alpha peak.
+# We download `META_File_IDs_...csv` and **3 young (`20–25 yr`) + 3 older (`65–70 yr`)** preprocessed
+# eyes-closed `.set/.fdt` recordings from GWDG HTTPS, extract the 9 common posterior parieto-occipital
+# channels, and fit the aperiodic `1/f` background after masking out the broad `7–13 Hz` alpha peak
+# (preventing the ~5× `2 Hz` overshoot observed when fitting across the alpha bump).
 
 # %%
 import os
@@ -66,22 +67,23 @@ from tvb.simulator.mosaic.coupling import SigmoidalJansenRit
 from paper_reproductions import montemurro2024 as m24
 
 ds = m24.load_montemurro2024_dataset(max_seconds=60.0, seed=42)
-emp_res = {}
+emp_sum = m24.summarize_lemon_groups(ds["groups"])
 print(f"Synthetic fallback: {ds['is_synthetic']} | META summary: {ds['meta_summary']}")
 for label in ("Young", "Older"):
-    rec = ds["subjects"][label]
-    res = m24.analyze_aperiodic_and_alpha(rec["data"], rec["sfreq"], rec["ch_names"])
-    emp_res[label] = res
+    s = emp_sum[label]
     print(
-        f"  {label:5s} {rec['sid']} (Age={rec['age']}, Edu={rec['education']}): "
-        f"shape={rec['data'].shape}, fs={rec['sfreq']} Hz, post_ch={res['n_channels']} | "
-        f"1/f χ={res['exponent']:.2f}, off={res['offset']:.2f}, "
-        f"IAPF_raw={res['iapf_raw']:.2f} Hz, IAPF_per={res['iapf_periodic']:.2f} Hz"
+        f"  {label:5s} (n={s['n']}): α-excl 1/f χ={s['exponent'][1]:.2f} "
+        f"[{s['exponent'][0]:.2f}, {s['exponent'][2]:.2f}] (R²={s['fit_r2']:.2f}) | "
+        f"off={s['offset'][1]:.2f} | med IAPF_per={s['iapf_periodic'][1]:.2f} Hz "
+        f"[{s['iapf_periodic'][0]:.2f}, {s['iapf_periodic'][2]:.2f}]"
     )
+    for rec, it in zip(ds["groups"][label], s["items"]):
+        print(
+            f"      {rec['sid']}: χ_excl={it['exponent']:.2f} (vs raw_tvb={it['exponent_tvb_raw']:.2f}), "
+            f"R²={it['fit_r2']:.2f}, IAPF_per={it['iapf_periodic']:.2f} Hz"
+        )
 
-fig_emp = m24.plot_empirical_lemon(
-    emp_res, ds["subjects"], ds["meta_summary"], is_synthetic=bool(ds["is_synthetic"])
-)
+fig_emp = m24.plot_empirical_lemon(emp_sum, ds["meta_summary"], is_synthetic=bool(ds["is_synthetic"]))
 plt.show()
 
 # %% [markdown]
@@ -181,9 +183,12 @@ print(
 # %% [markdown]
 # ## 3. Conduction-Velocity Control Sweep (Axonal Delay vs. Local Synaptic Balance)
 #
-# Varying long-range axonal conduction velocity $v \in [2, 4, 7, 10, 14]\,\mathrm{m/s}$ tests whether
-# macroscopic delay prolongation alone accounts for aging IAPF slowing and `1/f` flattening relative
-# to local synaptic parameters `(b, B)`.
+# Varying long-range axonal conduction velocity $v \in [2, 4, 7, 10, 14]\,\mathrm{m/s}$ checks
+# whether macroscopic delay prolongation shifts IAPF or `1/f χ`. **Important caveat:** because this
+# sweep runs with weak inter-regional coupling (`SigmoidalJansenRit(a=0.45)` on max-normalized DK-68
+# weights, `mean |Δy| ≈ 0.02` vs `std ≈ 6.30`), delay invariance holds *in this weakly coupled
+# regime* rather than universally across strongly coupled cortical networks. (Baseline `b = 0.062`
+# is used rather than TVB default `0.05 ms^-1` to place baseline oscillations in the alpha band.)
 
 # %%
 cv_vals = np.array([2.0, 4.0, 7.0, 10.0, 14.0], dtype=np.float64)

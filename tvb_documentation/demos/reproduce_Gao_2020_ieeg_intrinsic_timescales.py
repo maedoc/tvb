@@ -35,7 +35,7 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Gao et al. (2020) | This Demo |
 # |---|---|---|
-# | Empirical iEEG | MNI Open iEEG Atlas (1,722 channels) + Glasser-180 features | **Exact live CSV tables** (`df_human.csv`, `df_human_features.csv`) from `rdgao/field-echos` |
+# | Empirical iEEG | MNI Open iEEG Atlas (1,722 channels) + Glasser-180 features | **Exact live CSV tables** (`df_human.csv` in s, `df_human_features.csv` in ms) from `rdgao/field-echos` |
 # | Microarchitecture | T1w/T2w, gene PC1, laminar thickness, receptor maps | Live empirical `T1T2` and `gPC1` correlations on Glasser-180 |
 # | Forward signal | Bipolar clinical SEEG contacts | Parcel-level LFP proxy (`monitors.TemporalAverage`, 500 Hz) on DK-68 (no clinical montage bundled) |
 # | Mechanistic model | Synaptic/NMDA/GABA timescale discussion | Explicit TVB `ZerlautAdaptationSecondOrder` + `ΔT` gradient sweep |
@@ -43,7 +43,7 @@
 # %% [markdown]
 # ## 1. Empirical MNI Open iEEG Atlas Topography & Microarchitecture (Figs. 2–3)
 #
-# We download and parse `df_human.csv` (1,722 channels) and `df_human_features.csv` (180 Glasser parcels), caching locally in `cache_dir("gao2020")`.
+# We download and parse `df_human.csv` (1,722 channels; `tau` stored in **seconds**, converted to ms) and `df_human_features.csv` (180 Glasser parcels; `tau` stored in **ms**), caching locally in `cache_dir("gao2020")`. Note that empirical lobe-level medians are relatively flat (~13.4–16.9 ms) because the hierarchy varies mainly *within* lobes rather than between lobe averages, and OLS `p`-values below do not apply spatial-autocorrelation-preserving spin nulls (unlike Gao et al., 2020).
 
 # %%
 import matplotlib.pyplot as plt
@@ -140,7 +140,7 @@ print(f"Hierarchy correlation r(h, log10 tau_sim) = {r_hier:+.3f}")
 # %% [markdown]
 # ## 3. Homogeneous vs. Graded Time-Constant Sweep & Empirical Comparison
 #
-# We sweep the heterogeneity slope $\Delta T \in \{0, 10, 20, 30, 40\}\text{ ms}$ (keeping the mean around $\sim 10 + 0.5\Delta T\text{ ms}$) to verify that regional microarchitectural heterogeneity—rather than connectome degree alone—drives the broad unimodal-to-transmodal timescale span observed in the MNI Open iEEG Atlas.
+# We sweep the heterogeneity slope $\Delta T \in \{0, 10, 20, 30, 40\}\text{ ms}$ (keeping the mean around $\sim 10 + 0.5\Delta T\text{ ms}$) to verify that regional microarchitectural heterogeneity—rather than connectome degree alone—drives the broad unimodal-to-transmodal timescale span observed in the MNI Open iEEG Atlas (at $\Delta T = 0$, nonzero $r$ reflects single-seed finite-duration fluctuation).
 
 # %%
 sweep_slopes = np.array([0.0, 10.0, 20.0, 30.0, 40.0])

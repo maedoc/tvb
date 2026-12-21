@@ -35,25 +35,28 @@
 #
 # $$\dot{z}_j = \left(a_j^{\text{eff}} - |z_j|^2\right) z_j + i\omega_j z_j + \sum_k W_{jk} z_k + d_j A_{\text{tACS}} \sin(2\pi f_{\text{tACS}} t) + \sigma \eta_j(t),$$
 #
-# projected to 4 scalp EEG sensors via `monitors.EEG.from_region_gain`. A slow fronto-parietal
-# inhibitory adaptation state ($\tau = 4\,\mathrm{s}$) tracks excess frontal theta drive during
-# stimulation, producing weak/transient theta aftereffects alongside sustained off-target posterior
-# alpha suppression once stimulation ends.
+# projected to 4 scalp EEG sensors via `monitors.EEG.from_region_gain`. A **phenomenological** slow
+# fronto-parietal inhibitory adaptation state ($\tau = 4\,\mathrm{s}$) tracks excess frontal theta
+# drive during stimulation, illustrating weak/transient theta aftereffects alongside sustained
+# off-target posterior alpha suppression once stimulation ends (rather than emerging purely from
+# `w_fp` coupling alone).
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Kasanov et al. (2025) | This Demo |
 # |---|---|---|
 # | Behavioral cohort | Exp 1 (*n* = 31), 3 tasks × 2 loads | Full OSF `v2qwc` `Exp1_behData.csv` (*n* = 31) paired verum − sham analysis |
-# | Resting EEG | 25 public subjects on `ds005034` (129-ch EGI, EC+EO) | Paired `sub-04` eyes-closed resting-state EEG (smallest complete pair, ~174 MB cached) via pure NumPy/SciPy EEGLAB reader |
-# | Mechanism | Empirical null theta + off-target alpha suppression | Native TVB **`nb.sweep`** for subcritical relaxation limit (panel B) + matching Python Euler `SupHopf` integration for Arnold tongue (A) & 6-node `Sinusoid`/`EEG` circuit (C–D) |
+# | EEG finding & caveat | No theta change in rest or task; reduced **WM delay-period** alpha enhancement (25 public subj on `ds005034`) | Illustrative paired `sub-04` resting EC EEG (~174 MB cached; note `ses-verum` lacks an `eyec` marker before `eyeo` at `152.2 s`) |
+# | Mechanism | Empirical null theta + off-target alpha suppression | Native TVB **`nb.sweep`** (`monitor="raw"`, true `dt = 1.0 ms` from `sw_relax.times`) showing rapid post-stimulus relaxation (`τ ≈ 68–210 ms`) limits aftereffects even when online PLV ≈ 0.99; matching Python Euler for Arnold tongue (A) & 6-node phenomenological `adapt` circuit (C–D) |
 
 # %% [markdown]
 # ## 1. Empirical Resting-State EEG & Behavioral Working-Memory Results
 #
-# We load the paired Experiment 1 behavioral dataset (`Exp1_behData.csv`) and paired `sub-04`
-# sham vs. verum resting-state EEG (`ds005034`), compute Welch PSD and bandpower using TVB's
-# native `compute_welch_psd` / `compute_bandpower`, and verify both the null working-memory/theta
-# effect and the off-target alpha suppression.
+# We load the paired Experiment 1 behavioral dataset (`Exp1_behData.csv`) and illustrative paired
+# `sub-04` sham vs. verum resting-state EEG (`ds005034`), compute Welch PSD and bandpower using TVB's
+# native `compute_welch_psd` / `compute_bandpower`, and examine both the null working-memory effect
+# and off-target alpha suppression. *Caveat:* Kasanov et al. (2025) reported **no change in theta
+# during rest or task** and reduced **working-memory delay-period** alpha enhancement; `sub-04`
+# `ses-verum` lacks an explicit `eyec` event marker before `eyeo` at `152.2 s`.
 
 # %%
 import matplotlib.pyplot as plt
@@ -94,9 +97,13 @@ plt.show()
 # ## 2. 6 Hz `SupHopf` Arnold Tongue & Post-Stimulus Relaxation Limit (`nb.sweep`)
 #
 # First we evaluate a 2D Arnold-tongue grid `(f_tacs, A_tacs)` on a 6 Hz `SupHopf` oscillator
-# ($\omega_0 = 2\pi \cdot 0.006\,\mathrm{rad/ms}$) using matching Python Euler integration. Then we run
-# TVB's native C++ **`nb.sweep`** across Hopf bifurcation values $a \in [-0.010, -0.001]\,\mathrm{ms}^{-1}$
-# to measure how quickly a driven subcritical theta envelope decays once external stimulation switches off.
+# ($\omega_0 = 2\pi \cdot 0.006\,\mathrm{rad/ms}$) using matching Python Euler integration. Notice
+# that on resonance (6 Hz), **online entrainment already reaches `PLV ≈ 0.99` at `amp = 0.0005`**.
+# Therefore, the critical biophysical limit is **offline persistence**, not failure of online
+# phase-locking: we run TVB's native C++ **`nb.sweep`** across subcritical Hopf bifurcation values
+# $a \in [-0.010, -0.001]\,\mathrm{ms}^{-1}$ and read `sw_relax.times` directly (`dt = 1.0 ms` raw
+# step, NOT the ignored `monitor_period_ms = 5.0`), showing that driven theta envelopes collapse in
+# **`~68–210 ms`** once stimulation ends.
 
 # %%
 freqs_hz = np.linspace(4.0, 8.0, 17)
@@ -152,16 +159,23 @@ sw_relax = nb.sweep(
     **{"theta.a": relax_a},
 )
 tr_relax = np.asarray(sw_relax.raw["theta"], dtype=np.float64)
-# Extract decay time constant tau (ms) where envelope falls below 1/e of initial peak
-t_rel = np.arange(tr_relax.shape[1], dtype=np.float64) * 5.0
+# Extract decay time constant tau (ms) directly from sw_relax.times (raw monitor outputs dt = 1.0 ms)
+t_rel = np.asarray(sw_relax.times, dtype=np.float64)
+dt_rel = float(t_rel[1] - t_rel[0]) if t_rel.size > 1 else 1.0
 relax_tau_ms = np.zeros(len(relax_a))
 for idx in range(len(relax_a)):
     env = np.hypot(tr_relax[idx, :, 0, 0, 0], tr_relax[idx, :, 1, 0, 0])
     below = np.where(env <= env[0] / np.e)[0]
     relax_tau_ms[idx] = float(t_rel[below[0]]) if below.size else float(t_rel[-1])
 
-print(f"nb.sweep elapsed: {sw_relax.elapsed_seconds:.2f} s | τ(a=-0.010)={relax_tau_ms[0]:.0f} ms → τ(a=-0.001)={relax_tau_ms[-1]:.0f} ms")
-print(f"Arnold tongue PLV @ 6 Hz (amp={amps[3]:.4f}): {plv_map[3, 8]:.3f} | @ 5 Hz: {plv_map[3, 4]:.3f}")
+print(
+    f"nb.sweep elapsed: {sw_relax.elapsed_seconds:.2f} s | raw dt={dt_rel:.1f} ms | "
+    f"τ(a=-0.010)={relax_tau_ms[0]:.0f} ms → τ(a=-0.001)={relax_tau_ms[-1]:.0f} ms"
+)
+print(
+    f"Arnold tongue PLV @ 6 Hz (amps[3]={amps[3]:.4f}): {plv_map[3, 8]:.3f} | "
+    f"@ 5 Hz: {plv_map[3, 4]:.3f} | @ 6 Hz (weak=0.0005): {plv_map[int(np.argmin(np.abs(amps - 0.0005))), 8]:.3f}"
+)
 
 # %% [markdown]
 # ## 3. Coupled Fronto-Parietal `SupHopf` + `Sinusoid` (`0.006` kHz) & `EEG.from_region_gain`
@@ -208,18 +222,19 @@ def run_frontoparietal_condition(amp_tacs: float, n_trials: int = 8, seed0: int 
         yn = np.sqrt(a_nodes) * np.sin(rr.uniform(0.0, 2.0 * np.pi, n_nodes))
         adapt = 0.0
         tr_x = np.zeros((len(t_sim), n_nodes))
+        dt_fp = 1.0
         for k in range(len(t_sim)):
             r2 = xn * xn + yn * yn
             f_excess = max(float(np.mean(r2[:3])) - 0.0075, 0.0)
-            adapt = adapt + (-adapt / 4000.0 + 0.08 * f_excess)
+            adapt = adapt + dt_fp * (-adapt / 4000.0 + 0.08 * f_excess)
             a_eff = a_nodes.copy()
             a_eff[3:] = a_nodes[3:] - 0.0065 * np.tanh(1.2 * adapt)
             dx = (a_eff - r2) * xn - omega_n * yn + w_fp @ xn
             dy = (a_eff - r2) * yn + omega_n * xn + w_fp @ yn
             if stim_on <= k < stim_off:
                 dx = dx + dip * drive_wave[k]
-            xn = xn + dx + 0.0008 * rr.standard_normal(n_nodes)
-            yn = yn + dy + 0.0008 * rr.standard_normal(n_nodes)
+            xn = xn + dt_fp * dx + 0.0008 * rr.standard_normal(n_nodes)
+            yn = yn + dt_fp * dy + 0.0008 * rr.standard_normal(n_nodes)
             tr_x[k] = xn
         eeg_post = tr_x[stim_off : stim_off + 2500] @ eeg_mon.gain.T
         fr, psd_ch = compute_welch_psd(eeg_post, fs=1000.0, nperseg=2000, noverlap=1000, axis=0)
@@ -255,5 +270,6 @@ fig_tvb = ka.plot_tvb_tacs_limits(
     sim_res[0][0],
     sim_res[0][1],
     sim_res[1][1],
+    sim_res[2][1],
 )
 plt.show()

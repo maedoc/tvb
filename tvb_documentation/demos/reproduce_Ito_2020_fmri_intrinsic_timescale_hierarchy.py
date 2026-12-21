@@ -38,9 +38,9 @@
 # |---|---|---|
 # | Parcellation | Glasser-360 cortical atlas (HCP) | Exact live Glasser-360 from `ColeLab/hierarchy2020` |
 # | Empirical targets | Discovery + replication resting $\tau$ (`n = 176` each), myelin, Margulies grad | Exact live files (median across subjects avoids outlier `4.26e5` in replication) |
-# | Structural connectome | Not bundled in `hierarchy2020` | Live CC-BY Glasser-360 `SC_avg56.mat` (`gpreti/GSP_StructuralDecouplingIndex`, L/R aligned `r = 0.876` vs geodesic dist) |
-# | Spatial null | BrainSMASH variogram-preserving maps | Geodesic-distance-binned permutation null using provided `Left/RightParcelGeodesicDistmat.txt` |
-# | TVB model | Empirical task-vs-rest analysis | 3-param `Linear` Lyapunov fit + impulse-response analysis + `ReducedWongWang` linearized check |
+# | Structural connectome | Not bundled in `hierarchy2020` | Live CC-BY Glasser-360 `SC_avg56.mat` (`gpreti/GSP_StructuralDecouplingIndex`; note `r(tau_disc, SC_deg) = -0.478`) |
+# | Grayordinate alignment | Glasser-360 parcel labels | Rank-order match of `Timescales_v1.csv` to `mean(tau_disc)` (`r = 0.9999`, `max |z_diff| = 0.16`) |
+# | TVB model | Empirical task-vs-rest analysis | 3-param `Linear` Lyapunov fit + impulse-response analysis + `ReducedWongWang` linearized check (neural ms vs BOLD s) |
 
 # %% [markdown]
 # ## 1. Load Live Glasser-360 Empirical Data & Spatial Null Statistics
@@ -66,7 +66,7 @@ print(
 null_stats = ito.compute_spatial_null_stats(data, n_perm=500, seed=42)
 print(
     f"Myelin r = {null_stats['r_myelin']:.3f} (geodesic p = {null_stats['p_myelin']:.4f}) | "
-    f"Margulies r = {null_stats['r_margulies']:.3f} (geodesic p = {null_stats['p_margulies']:.4f})"
+    f"Margulies G1 (transmodal +) r = {null_stats['r_margulies']:+.3f} (geodesic p = {null_stats['p_margulies']:.4f})"
 )
 fig_emp = ito.plot_empirical_hierarchy(data, null_stats)
 plt.show()
@@ -74,10 +74,10 @@ plt.show()
 # %% [markdown]
 # ## 2. Fit 2-Parameter Homogeneous vs. 3-Parameter Myelin-Graded TVB `Linear` Model
 #
-# Using `scipy.optimize.minimize` on the discovery cohort (`tau_disc`), we compare a homogeneous connectome-only model ($\alpha = 0$) against a myelin-graded local-damping model ($\gamma_i = \gamma_0(1 + \alpha z(\text{myelin}_i))$). We then cross-check the fitted autocorrelation curves directly with `tvb.analyzers.control.lyapunov_lagged_fc`.
+# Using `scipy.optimize.minimize` on the discovery cohort (`tau_disc`), we compare a homogeneous connectome-only model ($\alpha = 0$) against a myelin-graded local-damping model ($\gamma_i = \gamma_0(1 + \alpha z(\text{myelin}_i))$). Because empirical `SC_deg` *anticorrelates* with `tau_disc` ($r = -0.478$; heavily myelinated sensory hubs have shorter timescales), a positive-coupling homogeneous network $-γI + GW$ drives $G \to 0$ so local myelin damping explains the hierarchy while inter-regional spreading stays tiny (`98–99.9%` local retention). We use a fine `0.25 s` lag grid out to `20 s` to accurately capture the exponential tail.
 
 # %%
-lags_s = np.linspace(0.0, 12.0, 13)
+lags_s = np.linspace(0.0, 20.0, 81)
 fit_hom = ito.fit_timescale_model(
     data["sc_norm"], data["myelin_z"], data["tau_disc"], data["tau_repl"], lags_s, allow_alpha=False
 )
@@ -97,12 +97,13 @@ print(
 conn_g360 = ito.build_glasser360_connectivity(data["sc_norm"], data["centers"])
 lin_model = models.Linear(gamma=np.maximum(fit_het["gamma0"] * (1.0 + fit_het["alpha"] * data["myelin_z"]), 0.02))
 j_check = -np.diag(lin_model.gamma) + fit_het["g_val"] * conn_g360.weights
-cov0_chk, cov_lag_chk = control.lyapunov_lagged_fc(j_check, np.eye(360), tau=lags_s)
-acf_check = np.stack([np.diag(cov_lag_chk[k]) / np.diag(cov0_chk) for k in range(len(lags_s))], axis=1)
-tau_check = np.trapezoid(np.clip(acf_check, 0.0, 1.0), lags_s, axis=1)
-print(f"Max |tau_check - fit_het['tau_pred']| = {np.max(np.abs(tau_check - fit_het['tau_pred'])):.2e} s")
+lags_chk = lags_s[::4]
+cov0_chk, cov_lag_chk = control.lyapunov_lagged_fc(j_check, np.eye(360), tau=lags_chk)
+acf_check = np.stack([np.diag(cov_lag_chk[k]) / np.diag(cov0_chk) for k in range(len(lags_chk))], axis=1)
+tau_check = np.trapezoid(np.clip(acf_check, 0.0, 1.0), lags_chk, axis=1)
+print(f"Max |tau_check (1 s grid) - fit_het['tau_pred'] (0.25 s grid)| = {np.max(np.abs(tau_check - fit_het['tau_pred'])):.2e} s")
 
-fig_fit = ito.plot_model_fit_and_acf(data, fit_hom, fit_het, lags_s, acf_check)
+fig_fit = ito.plot_model_fit_and_acf(data, fit_hom, fit_het, lags_chk, acf_check)
 plt.show()
 
 # %% [markdown]
@@ -114,25 +115,28 @@ plt.show()
 t_grid = np.linspace(0.0, 10.0, 41)
 evoked = ito.compute_evoked_impulse_metrics(fit_het["jacobian"], t_grid)
 
-# Explicit TVB ReducedWongWang linearized validation
+# Explicit TVB ReducedWongWang linearized validation (neural ms vs empirical BOLD s)
 n_nodes = conn_g360.weights.shape[0]
 w_vec = np.clip(0.80 - 0.10 * data["myelin_z"], 0.50, 1.05)
-rww_model = models.ReducedWongWang(w=w_vec)
-x_init = np.full((1, n_nodes, 1), 0.15, dtype=np.float64)
-x_star, converged = find_fixed_point(rww_model, x_init, weights=conn_g360.weights, coupling_a=0.25, state_bounds=(0.0, 1.0))
+rww_model = models.ReducedWongWang(w=w_vec[:, None])
+x_star, converged, max_df = ito.relax_rww_fixed_point(
+    rww_model, conn_g360.weights, coupling_a=0.25, tol=1e-7, max_iter=6000
+)
 j_rww, _ = network_jacobian(rww_model, x_star, weights=conn_g360.weights, coupling_a=0.25)
 cov_rww = lyapunov_fc(j_rww, np.eye(n_nodes), obs_svar=0, n_nodes=n_nodes)
-tau_rww_ms, _ = ito.fast_lyapunov_tau(j_rww, np.linspace(0.0, 1500.0, 13))
+lags_ms = np.linspace(0.0, 8000.0, 81)
+tau_rww_ms, _ = ito.fast_lyapunov_tau(j_rww, lags_ms)
 rww_res = {
     "converged": bool(converged),
+    "max_df": float(max_df),
     "max_re": float(np.max(np.real(np.linalg.eigvals(j_rww)))),
     "cov": cov_rww,
     "tau_ms": tau_rww_ms,
 }
 print(
-    f"RWW fixed point converged={rww_res['converged']} | max Re(eig)={rww_res['max_re']:.4e} | "
-    f"tau_rww range [{tau_rww_ms.min():.1f}, {tau_rww_ms.max():.1f}] ms | "
-    f"r(tau_rww, tau_disc)={np.corrcoef(tau_rww_ms, data['tau_disc'])[0, 1]:.3f}"
+    f"RWW fixed point converged={rww_res['converged']} (max|dfun|={rww_res['max_df']:.2e}) | "
+    f"max Re(eig)={rww_res['max_re']:.4e} | tau_rww range [{tau_rww_ms.min():.1f}, {tau_rww_ms.max():.1f}] ms (neural) | "
+    f"r(tau_rww, tau_disc)={np.corrcoef(tau_rww_ms, data['tau_disc'])[0, 1]:+.3f}"
 )
 fig_ev = ito.plot_evoked_vs_rest(data, t_grid, evoked, fit_het["tau_pred"], rww_res)
 plt.show()

@@ -46,3 +46,33 @@ def test_extract_ccep_n1_latency_recovers_peaks_and_mask():
 
     with pytest.raises(ValueError, match="polarity"):
         extract_ccep_n1_latency(times, ev, polarity="bad")
+
+
+def test_sequential_targeted_deletion_masks_removed_nodes_on_zero_ties():
+    from types import SimpleNamespace
+    from tvb.analyzers.graph import sequential_targeted_deletion
+
+    # Disconnected clusters where BC hits 0 well before all nodes are removed.
+    n = 10
+    w = np.zeros((n, n), dtype=np.float64)
+    for pair in [(0, 1), (1, 2), (3, 4), (5, 6), (7, 8)]:
+        w[pair[0], pair[1]] = w[pair[1], pair[0]] = 1.0
+    _, _, _, _, lcc = sequential_targeted_deletion(SimpleNamespace(weights=w), n)
+    # Final step leaves 2 isolated nodes, so LCC across all 3 criteria must collapse to 1.
+    assert lcc[-1, 0] == 1
+    assert lcc[-1, 1] == 1
+    assert lcc[-1, 2] == 1
+
+
+def test_trim_sweep_burn_in_trims_bold_dict():
+    from tvb.simulator.backend.cpp.notebook import _trim_sweep_burn_in
+    from tvb.simulator.backend.mosaic_common import SweepResult
+
+    t = np.arange(10, dtype=np.float64) * 800.0
+    bold_arr = np.arange(2 * 10 * 3, dtype=np.float64).reshape(2, 10, 3)
+    res = SweepResult(times=t, bold={"ctx": bold_arr}, tavg={"ctx": bold_arr.copy()})
+    _trim_sweep_burn_in(res, burn_in_steps=0, burn_in_ms=2400.0, dt_ms=1.0)
+    assert res.times.shape == (7,)
+    assert res.bold["ctx"].shape == (2, 7, 3)
+    assert res.tavg["ctx"].shape == (2, 7, 3)
+    np.testing.assert_allclose(res.bold["ctx"], bold_arr[:, 3:, :])

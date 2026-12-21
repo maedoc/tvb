@@ -48,8 +48,8 @@ from tvb.simulator.mosaic.coupling import SigmoidalJansenRit
 from paper_reproductions import xiang2024 as xi
 
 pair = xi.load_xiang_pair(max_seconds=60.0, seed=42)
-emp_ns = xi.compute_eeg_summary(pair["ns"]["data"], float(pair["ns"]["sfreq"]))
-emp_sd = xi.compute_eeg_summary(pair["sd"]["data"], float(pair["sd"]["sfreq"]))
+emp_ns = xi.compute_eeg_summary(pair["ns"]["data"], float(pair["ns"]["sfreq"]), fit_range=(3.0, 40.0))
+emp_sd = xi.compute_eeg_summary(pair["sd"]["data"], float(pair["sd"]["sfreq"]), fit_range=(3.0, 40.0))
 
 for name, rec, sm in (("NS (ses-1)", pair["ns"], emp_ns), ("SD (ses-2)", pair["sd"], emp_sd)):
     bp = sm["bandpower"]
@@ -63,7 +63,11 @@ for name, rec, sm in (("NS (ses-1)", pair["ns"], emp_ns), ("SD (ses-2)", pair["s
 # %% [markdown]
 # ## 2. Whole-Brain TVB `JansenRit` + 61-Channel `monitors.EEG` Sleep-Pressure Sweep
 #
-# We construct a 76-region `JansenRit` whole-brain network (`connectivity_76.zip`), project the pyramidal postsynaptic potential proxy (`y1 - y2`) through a 61-channel spherical-proxy `monitors.EEG.from_region_gain` forward operator, and sweep the inhibitory decay rate `b` from `0.068 ms⁻¹` (NS alpha baseline, ~10 Hz) down to `0.045 ms⁻¹` (severe slowing, ~5 Hz).
+# We construct a 76-region `JansenRit` whole-brain network (`connectivity_76.zip`) using canonical
+# `SigmoidalJansenRit` two-variable coupling (`source_cvar=["y1", "y2"]`, avoiding the deprecated single-variable
+# legacy lowering), project the pyramidal postsynaptic potential proxy (`y1 - y2`) through a 61-channel upper-hemisphere
+# spherical-proxy `monitors.EEG.from_region_gain` forward operator, and sweep the inhibitory decay rate `b` centered
+# around canonical Jansen–Rit `0.050 ms⁻¹` (`0.060 → 0.040 ms⁻¹`).
 
 # %%
 conn = Connectivity.from_file("connectivity_76.zip")
@@ -81,7 +85,7 @@ def run_jr_eeg(b_rate: float, sim_ms: float = 8000.0, burn_ms: float = 2000.0, s
         a=np.full(n_reg, 0.10),
         b=np.full(n_reg, b_rate),
         mu=np.full(n_reg, 0.22),
-        v0=np.full(n_reg, 5.52),
+        v0=np.full(n_reg, 6.0),
         p_min=np.full(n_reg, 0.12),
         p_max=np.full(n_reg, 0.32),
     )
@@ -90,11 +94,13 @@ def run_jr_eeg(b_rate: float, sim_ms: float = 8000.0, burn_ms: float = 2000.0, s
         model=model,
         scheme=integrators.HeunStochastic(
             dt=0.5,
+            # Index 4 = y4 (derivative of excitatory PSP y1), equivalent to noisy external drive p(t).
             noise=integrators.noise.Additive(nsig=np.array([[0.0], [0.0], [0.0], [0.0], [0.03], [0.0]]), noise_seed=seed),
         ),
         nnodes=n_reg,
     )
-    sn.projections = [intra(sn, "y1", "y1", weights=w_norm, lengths=lengths_mm, cv=4.0, coupling=SigmoidalJansenRit(a=0.05))]
+    # Classic two-variable SigmoidalJansenRit coupling uses (y1 - y2) in kHz units (avoiding Legacy lowering).
+    sn.projections = [intra(sn, ["y1", "y2"], "y1", weights=w_norm, lengths=lengths_mm, cv=4.0, coupling=SigmoidalJansenRit(a=30.0))]
     mon_eeg = monitors.EEG.from_region_gain(eeg_gain, period=4.0, variables_of_interest=[1, 2])
     sim = Simulator(
         nets=NetworkSet(subnets=[sn]).configure(),
@@ -109,7 +115,7 @@ def run_jr_eeg(b_rate: float, sim_ms: float = 8000.0, burn_ms: float = 2000.0, s
     return eeg_ch_t, fs_sim
 
 
-b_vals = np.array([0.068, 0.060, 0.052, 0.045], dtype=np.float64)
+b_vals = np.array([0.060, 0.050, 0.045, 0.040], dtype=np.float64)
 sweep_res = []
 for idx, b_val in enumerate(b_vals):
     eeg_sim, fs_sim = run_jr_eeg(float(b_val), seed=42 + idx)
@@ -127,5 +133,14 @@ plt.show()
 
 # %% [markdown]
 # ## 3. Quantitative Interpretation & Caveats
-# - Slowing inhibitory decay `b` (`0.068 → 0.060 ms⁻¹`) in `JansenRit` reproduces the empirical `sub-01` eyes-closed downward peak shift (`9.25 → 8.81 Hz` empirical vs. `11.43 → 7.73 Hz` TVB), alpha suppression (`0.47 → 0.35` empirical vs. `0.48 → 0.37` TVB), and theta elevation (`0.18 → 0.22` empirical vs. `0.21 → 0.34` TVB).
-# - In raw uncleaned single-subject `sub-01` SD EEG (no ICA muscle-artifact removal), elevated high-frequency beta/gamma EMG power slightly flattens the empirical `1/f` exponent (`-1.63 → -1.34`) and nudges LZC upward (`0.775 → 0.807`), whereas pure synaptic slowing steepens the simulated `1/f` slope (`-1.77 → -2.05`). This divergence cleanly isolates intrinsic synaptic slowing from peripheral EMG/arousal variance.
+# - With canonical two-variable `SigmoidalJansenRit(["y1", "y2"])` coupling (`a = 30.0`, `v0 = 6.0`) and an
+#   upper-hemisphere 61-channel EEG montage, slowing inhibitory decay `b` across `0.060 → 0.050 → 0.045 → 0.040 ms⁻¹`
+#   monotonically slows the spectral peak (`7.50 → 6.91 → 5.51 → 4.83 Hz`), suppresses relative alpha
+#   (`0.42 → 0.28 → 0.16 → 0.12`), elevates relative theta (`0.31 → 0.51 → 0.58 → 0.62`), and steepens the
+#   matched `3–40 Hz` `1/f` exponent (`-1.82 → -2.25 → -2.54 → -2.51`).
+# - The simulated peak shift from `0.060 → 0.050 ms⁻¹` (`−0.59 Hz`) closely tracks single-subject `sub-01`'s empirical
+#   shift (`9.25 → 8.81 Hz`, `−0.44 Hz`), while the baseline peak sits ~1.75 Hz lower than `sub-01` (one subject from
+#   a 71-adult cohort).
+# - In raw uncleaned single-subject `sub-01` SD EEG (no ICA muscle-artifact removal), elevated high-frequency beta/gamma
+#   EMG power flattens the empirical `3–40 Hz` `1/f` exponent (`-1.83 → -1.43`) and nudges LZC upward
+#   (`0.775 → 0.807`), whereas pure synaptic slowing steepens the simulated `1/f` slope and reduces LZC (`0.705 → 0.548`).

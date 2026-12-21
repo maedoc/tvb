@@ -182,11 +182,17 @@ def build_v1_cortex_patch(n_rings: int = 16) -> Dict[str, np.ndarray]:
     sel_r = _select_eccentricity_rings(surf.vertices, v1_r, n_rings)
     patch_idx = np.concatenate([sel_l, sel_r])
     ecc_deg = np.concatenate([np.linspace(0.5, 10.0, n_rings), np.linspace(0.5, 10.0, n_rings)])
+    coords_mm = np.asarray(surf.vertices[patch_idx], dtype=np.float64)
+    lh_steps = np.linalg.norm(np.diff(coords_mm[:n_rings], axis=0), axis=1)
+    ecc_mm = cort_eccen_mm(ecc_deg)
     return {
         "patch_idx": patch_idx,
-        "coords_mm": np.asarray(surf.vertices[patch_idx], dtype=np.float64),
+        "coords_mm": coords_mm,
         "ecc_deg": ecc_deg,
-        "ecc_mm": cort_eccen_mm(ecc_deg),
+        "ecc_mm": ecc_mm,
+        "ring_arc_mm": np.array(float(np.sum(lh_steps)), dtype=np.float64),
+        "ring_step_median_mm": np.array(float(np.median(lh_steps)), dtype=np.float64),
+        "ecc_span_mm": np.array(float(ecc_mm[n_rings - 1] - ecc_mm[0]), dtype=np.float64),
         "eeg_gain": np.asarray(eeg62[:, patch_idx], dtype=np.float64),
         "meg_gain": np.asarray(meg_clean[:, patch_idx], dtype=np.float64),
         "n_rings": np.array(n_rings, dtype=np.int64),
@@ -245,14 +251,28 @@ def discriminability_index(mat: np.ndarray) -> float:
     return float(np.diag(mat).mean() - off.mean())
 
 
-def measure_source_wave_direction(src_ring_ts: np.ndarray, dt_s: float, ecc_mm: np.ndarray) -> Dict[str, float]:
-    """Compute ``tvb.analyzers.waves.detect_phase_waves`` summary along left-hemisphere V1 rings."""
+def measure_source_wave_direction(
+    src_ring_ts: np.ndarray, dt_s: float, ecc_mm: np.ndarray
+) -> Dict[str, float]:
+    """Compute adjacent-ring circular phase gradient along left-hemisphere V1 eccentricity rings.
+
+    Computes local ``Δφ(i+1 - i)`` directly between neighboring rings to avoid the
+    ``k_neighbors=8`` phase-wrapping inversion in ``waves.detect_phase_waves``:
+    ``TRAV_OUT`` (fovea -> periphery) has ``Δφ < 0`` and ``v_x > 0``; ``TRAV_IN`` has ``Δφ > 0``
+    and ``v_x < 0``.
+    """
     phases = np.angle(signal.hilbert(src_ring_ts, axis=0))
-    coords = np.column_stack([ecc_mm, np.zeros_like(ecc_mm)])
-    det = waves.detect_phase_waves(phases, coords, dt_s=dt_s)
-    vel_x = float(np.nanmean(det["velocity"][..., 0]))
+    dphi = np.angle(np.exp(1j * np.diff(phases, axis=1)))
+    dphi_med = float(np.angle(np.mean(np.exp(1j * dphi))))
+    coh = float(np.abs(np.mean(np.exp(1j * dphi))))
+    dphi_dt = np.angle(np.exp(1j * np.diff(phases, axis=0))) / dt_s
+    omega_med = float(np.median(dphi_dt))
+    dx_med = float(np.median(np.diff(ecc_mm)))
+    grad = dphi_med / max(dx_med, 1e-6)
+    vel_x = float(-omega_med / grad) if abs(grad) > 1e-4 else 0.0
     return {
-        "coherence": float(det["direction_coherence"]),
+        "coherence": coh,
+        "dphi_rad": dphi_med,
         "velocity_x": vel_x,
     }
 
@@ -357,7 +377,7 @@ def plot_tvb_dual_meeg(
     axes[3].set_xlabel("Conduction velocity (m/s)")
     axes[3].set_ylabel("Discriminability (diag − off-diag R²)")
     axes[3].set_title("Velocity Sweep vs. Empirical", fontsize=10, fontweight="bold")
-    axes[3].legend(frameon=False, fontsize=7.0)
+    axes[3].legend(frameon=False, fontsize=7.0, loc="upper right")
     axes[3].grid(alpha=0.25)
     fig.tight_layout(rect=(0, 0, 1, 0.92))
     return fig

@@ -48,8 +48,8 @@
 # | Aspect | Overwiening et al. (2024) | This Demo |
 # |---|---|---|
 # | Spiking validation (Fig. 2) | Brian2 AdEx TC–RE spiking network | Mean-field `ExprModel` verified against Python `dfun` (`ExprVm` parity) |
-# | Transfer-function order | 2nd-order moments (`nu, w, c_ee, c_ei, c_ii`) | 1st-order adaptive (`nu, w`) inside 2-population TVB `mosaic` |
-# | States & protocols | Awake ACh, sleep control, spindle oscillations | All 3 states + sensory pulse + background-drive gain curve |
+# | Transfer-function order | 2nd-order moments (`nu, w, c_ee, c_ei, c_ii`) | 1st-order adaptive (`nu, w`) inside 2-population TVB `mosaic` (captures `w` adaptation, not explicit `I_T` burst current) |
+# | States & protocols | Awake ACh, sleep control rebound, 10–15 Hz spindles | Awake (+pulse), sleep control (**hyperpolarization-release step**), sleep-like **theta (~5.9 Hz)** oscillation (vs. 10–15 Hz spindle band) |
 # | Extra check | — | Confirms stock `ZerlautAdaptationSecondOrder` availability |
 
 # %% [markdown]
@@ -142,36 +142,52 @@ print(f"ThalamicTC ExprVm parity max |diff| = {diff_vm:.3e}")
 
 runs = {
     "awake_ACh": run_tc_re_mosaic("awake_ACh", nu_ext_hz=4.0, stim_amp_hz=40.0),
-    "sleep_control": run_tc_re_mosaic("sleep_control", nu_ext_hz=2.0, stim_amp_hz=40.0),
+    # Negative prepulse tests adaptation-recovery rebound upon release (note: 1st-order MF lacks explicit I_T current)
+    "sleep_control": run_tc_re_mosaic("sleep_control", nu_ext_hz=3.0, stim_amp_hz=-20.0),
     "sleep_spindle": run_tc_re_mosaic("sleep_spindle", nu_ext_hz=0.0, stim_amp_hz=40.0),
 }
 for k, r in runs.items():
     pre = float(r["nu_tc"][500:950].mean())
-    pk = float(r["nu_tc"][1000:1300].max())
-    print(f"{k:14s} | TC pre={pre:5.2f} Hz | pulse peak={pk:5.2f} Hz | gain={pk - pre:5.2f} Hz | std_pre={r['nu_tc'][400:950].std():.2f}")
+    during = float(r["nu_tc"][1010:1140].mean())
+    post_pk = float(r["nu_tc"][1150:1450].max())
+    print(
+        f"{k:14s} | TC pre={pre:5.2f} Hz | during={during:5.2f} Hz | post-release peak={post_pk:5.2f} Hz "
+        f"| std_pre={r['nu_tc'][400:950].std():.2f}"
+    )
 
 fig_states = o24.plot_state_comparison(runs, stim_window_ms=(1000.0, 1150.0))
 plt.show()
 
 # %% [markdown]
-# ## 3. Nonlinear Burst-vs-Tonic Gain Curve & Spindle Oscillation Spectrum (Figs. 3–4, 7)
+# ## 3. State-Dependent Conductance-Gain Curve & Spontaneous Oscillation Spectrum
+#
+# Note that the 1st-order `TC–RE` relaxation oscillation in `sleep_spindle` peaks at **~5.9 Hz (theta)**,
+# driven by slow `RE` adaptation (`tau_w = 100 ms`), rather than the physiological **10–15 Hz human sleep
+# spindle band** (shaded gray for comparison). Because the 1st-order mean-field omits explicit T-type
+# calcium (`I_T`) bursting, the `gain` curve measures conductance-dependent divisive gain rather than
+# true `I_T` burst-vs-tonic amplification.
 
 # %%
 ext_grid = np.array([0.5, 1.5, 3.0, 6.0, 10.0], dtype=np.float64)
 gain_ach = np.zeros_like(ext_grid)
 gain_sleep = np.zeros_like(ext_grid)
 for i, ext_hz in enumerate(ext_grid):
-    r_a = run_tc_re_mosaic("awake_ACh", nu_ext_hz=float(ext_hz), stim_amp_hz=40.0, sim_len_ms=1600.0, t_stim_ms=(900.0, 1050.0))
-    r_s = run_tc_re_mosaic("sleep_control", nu_ext_hz=float(ext_hz), stim_amp_hz=40.0, sim_len_ms=1600.0, t_stim_ms=(900.0, 1050.0))
-    gain_ach[i] = float(r_a["nu_tc"][900:1200].max() - r_a["nu_tc"][500:880].mean())
-    gain_sleep[i] = float(r_s["nu_tc"][900:1200].max() - r_s["nu_tc"][500:880].mean())
+    # Longer burn-in (1200 ms) so RE adaptation w equilibrates before the sensory pulse
+    r_a = run_tc_re_mosaic("awake_ACh", nu_ext_hz=float(ext_hz), stim_amp_hz=40.0, sim_len_ms=2000.0, t_stim_ms=(1200.0, 1350.0))
+    r_s = run_tc_re_mosaic("sleep_control", nu_ext_hz=float(ext_hz), stim_amp_hz=40.0, sim_len_ms=2000.0, t_stim_ms=(1200.0, 1350.0))
+    gain_ach[i] = float(r_a["nu_tc"][1200:1500].max() - r_a["nu_tc"][750:1180].mean())
+    gain_sleep[i] = float(r_s["nu_tc"][1200:1500].max() - r_s["nu_tc"][750:1180].mean())
 
-# Unstimulated 3 s runs for spindle vs. awake PSD comparison
-r_sp0 = run_tc_re_mosaic("sleep_spindle", nu_ext_hz=0.0, stim_amp_hz=0.0, sim_len_ms=3000.0)
-r_aw0 = run_tc_re_mosaic("awake_ACh", nu_ext_hz=4.0, stim_amp_hz=0.0, sim_len_ms=3000.0)
-f_sp, p_sp, pk_sp = o24.compute_psd_peak(r_sp0["nu_tc"][500:], fs_hz=1000.0)
-f_aw, p_aw, pk_aw = o24.compute_psd_peak(r_aw0["nu_tc"][500:], fs_hz=1000.0)
-print(f"Unstimulated PSD peak — Sleep spindle: {pk_sp:.2f} Hz (std={r_sp0['nu_tc'][500:].std():.2f} Hz) | Awake: {pk_aw:.2f} Hz (std={r_aw0['nu_tc'][500:].std():.2f} Hz)")
+# Unstimulated 3.5 s runs (1 s burn-in) for sleep-like theta vs. awake PSD comparison
+r_sp0 = run_tc_re_mosaic("sleep_spindle", nu_ext_hz=0.0, stim_amp_hz=0.0, sim_len_ms=3500.0)
+r_aw0 = run_tc_re_mosaic("awake_ACh", nu_ext_hz=4.0, stim_amp_hz=0.0, sim_len_ms=3500.0)
+f_sp, p_sp, pk_sp = o24.compute_psd_peak(r_sp0["nu_tc"][1000:], fs_hz=1000.0)
+f_aw, p_aw, pk_aw = o24.compute_psd_peak(r_aw0["nu_tc"][1000:], fs_hz=1000.0)
+sp_std = float(r_sp0["nu_tc"][1000:].std())
+aw_std = float(r_aw0["nu_tc"][1000:].std())
+sp_lbl = f"{pk_sp:.2f} Hz (theta band; published spindles 10–15 Hz)" if sp_std >= 0.5 else "aperiodic / fixed point"
+aw_lbl = f"{pk_aw:.2f} Hz" if aw_std >= 0.5 else "aperiodic / fixed point"
+print(f"Unstimulated PSD — Sleep-like osc.: {sp_lbl} (std={sp_std:.2f} Hz) | Awake: {aw_lbl} (std={aw_std:.2f} Hz)")
 
 fig_gain = o24.plot_responsiveness_and_spindle_psd(ext_grid, gain_ach, gain_sleep, f_sp, p_sp, f_aw, p_aw, pk_sp)
 plt.show()

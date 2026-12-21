@@ -135,7 +135,9 @@ def _load_ito_real_files() -> Dict[str, object]:
     ts_gray = np.loadtxt(paths["Timescales_v1.csv"])
     td_mean = np.mean(td_sub, axis=1)
     myelin = _map_grayordinates_to_360(td_mean, ts_gray, np.loadtxt(paths["MyelinParcellated.csv"]))
-    margulies = _map_grayordinates_to_360(td_mean, ts_gray, np.loadtxt(paths["MarguliesGradientParcellated.csv"]))
+    # ColeLab's MarguliesGradientParcellated.csv has positive = sensory/unimodal (r(myelin, g1)=+0.526);
+    # negate so positive = transmodal/DMN, matching standard Margulies (2016) & Ito et al. (2020) convention.
+    margulies = -_map_grayordinates_to_360(td_mean, ts_gray, np.loadtxt(paths["MarguliesGradientParcellated.csv"]))
     sa_mask = _map_grayordinates_to_360(
         td_mean, ts_gray, np.loadtxt(paths["Networkmapping_SensoryAssociation.csv"])
     )
@@ -371,6 +373,27 @@ def compute_evoked_impulse_metrics(
     }
 
 
+def relax_rww_fixed_point(
+    rww: models.ReducedWongWang,
+    sc_norm: np.ndarray,
+    coupling_a: float = 0.25,
+    tol: float = 1e-7,
+    max_iter: int = 6000,
+) -> Tuple[np.ndarray, bool, float]:
+    """Relax 1-variable ``ReducedWongWang`` to steady state until ``max|dfun| < tol``."""
+    n = sc_norm.shape[0]
+    x = np.full((1, n, 1), 0.15, dtype=np.float64)
+    max_df = float("inf")
+    for _ in range(max_iter):
+        c = (sc_norm @ x[0, :, 0])[None, :, None] * float(coupling_a)
+        dx = rww.dfun(x, c)
+        max_df = float(np.max(np.abs(dx)))
+        if max_df < tol:
+            return x, True, max_df
+        x = np.clip(x + 2.0 * dx, 1e-6, 0.999)
+    return x, max_df < 1e-5, max_df
+
+
 def compute_rww_linearized_tau(
     sc_norm: np.ndarray,
     myelin_z: np.ndarray,
@@ -380,15 +403,21 @@ def compute_rww_linearized_tau(
     """Validate hierarchy with TVB ReducedWongWang linearized Jacobian and Lyapunov FC."""
     n = sc_norm.shape[0]
     w_vec = np.clip(0.80 - w_grad * myelin_z, 0.50, 1.05)
-    rww = models.ReducedWongWang(w=w_vec)
-    x_init = np.full((1, n, 1), 0.15, dtype=np.float64)
-    x_star, ok = find_fixed_point(rww, x_init, weights=sc_norm, coupling_a=g_val, state_bounds=(0.0, 1.0))
+    rww = models.ReducedWongWang(w=w_vec[:, None])
+    x_star, ok, max_df = relax_rww_fixed_point(rww, sc_norm, coupling_a=g_val)
     j_rww, _ = network_jacobian(rww, x_star, weights=sc_norm, coupling_a=g_val)
     max_re = float(np.max(np.real(np.linalg.eigvals(j_rww))))
     cov_rww = lyapunov_fc(j_rww, np.eye(n), obs_svar=0, n_nodes=n)
-    lags_ms = np.linspace(0.0, 1500.0, 13)
+    lags_ms = np.linspace(0.0, 8000.0, 81)
     tau_ms, _ = fast_lyapunov_tau(j_rww, lags_ms)
-    return {"converged": bool(ok), "max_re": max_re, "cov": cov_rww, "tau_ms": tau_ms, "x_star": x_star[0, :, 0]}
+    return {
+        "converged": bool(ok),
+        "max_df": float(max_df),
+        "max_re": max_re,
+        "cov": cov_rww,
+        "tau_ms": tau_ms,
+        "x_star": x_star[0, :, 0],
+    }
 
 
 def plot_empirical_hierarchy(
@@ -404,7 +433,8 @@ def plot_empirical_hierarchy(
     fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0))
 
     r_dr = float(stats.pearsonr(tau_d, tau_r).statistic)
-    axes[0].scatter(tau_d, tau_r, s=16, alpha=0.65, c=myelin, cmap="viridis_r")
+    sc_d = axes[0].scatter(tau_d, tau_r, s=16, alpha=0.65, c=myelin, cmap="viridis_r")
+    fig.colorbar(sc_d, ax=axes[0], shrink=0.84, label="T1w/T2w myelin")
     lims = [min(tau_d.min(), tau_r.min()), max(tau_d.max(), tau_r.max())]
     axes[0].plot(lims, lims, "k--", lw=1.0)
     axes[0].set_title(f"Discovery vs Replication (r = {r_dr:.3f})")
@@ -416,8 +446,8 @@ def plot_empirical_hierarchy(
     xs = np.linspace(myelin.min(), myelin.max(), 50)
     axes[1].plot(xs, np.polyval(coef, xs), color="#d62728", lw=1.8)
     axes[1].set_title(
-        f"r={null_stats['r_myelin']:.3f} (geo p={null_stats['p_myelin']:.3g}) | "
-        f"Grad r={null_stats['r_margulies']:.3f}"
+        f"Myelin r={null_stats['r_myelin']:.3f} (p={null_stats['p_myelin']:.3g}) | "
+        f"G1 r={null_stats['r_margulies']:+.3f}"
     )
     axes[1].set_xlabel("Cortical Myelin (T1w/T2w)")
     axes[1].set_ylabel(r"Intrinsic timescale $\tau$ (s)")

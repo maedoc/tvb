@@ -161,7 +161,7 @@ def load_west2022_params(synthetic: bool = False) -> Dict[str, object]:
         rz_int = [
             (2.0 / 3.0) * np.exp(np.atleast_1d(p.int[i].S)[1:]) for i in range(6)
         ]
-        # Reduce MMC 8-slot vector to [mp, sp, ii, dp] voltage positions (0, 2, 4, 6).
+            # Reduce MMC 8-slot vector to [mp, sp, ii, dp] voltage positions (0, 2, 4, 6).
         rz_int[0] = rz_int[0][[0, 2, 4, 6]]
         return {
             "a_ms": a_ms,
@@ -455,19 +455,27 @@ def _simulate_cbgt_euler_with_stim(
     x = np.zeros((18, buf + nt), dtype=np.float64)
     eff = (2, 8, 10, 12, 14, 16)
     x0s = (0, 8, 10, 12, 14, 16)
-    us = rng.standard_normal((buf + nt, 6)) * c_gain * (50.0 * noise_scale)
+    # Match TVB mosaic HeunStochastic(dt_ms=dt_s*1000) Additive(nsig=noise_scale*c_gain*50.0):
+    # In ms units dw_ms = (...) dt_ms + sqrt(2 * nsig * dt_ms) * N(0,1); converting w_s = 1000 * w_ms
+    # gives dw_s = (...) dt_s + 1000 * sqrt(2 * nsig * dt_ms) * N(0,1) (fixes 10^6x variance mismatch).
+    dt_ms = dt_s * 1000.0
+    nsig_w = c_gain * (50.0 * noise_scale)
+    dw_noise = rng.standard_normal((buf + nt, 6)) * (1000.0 * np.sqrt(2.0 * nsig_w * dt_ms))
     b_filt, a_filt = butter(3, [14.0 / 500.0, 26.0 / 500.0], btype="band")
     stim_mmc = 0.0
-    upd_steps = int(0.025 / dt_s)
+    upd_steps = max(1, int(0.005 / dt_s))  # update phase estimate every 5 ms (~36° at 20 Hz beta)
     hist_steps = int(0.300 / dt_s)
 
     for k in range(buf, buf + nt - 1):
         if target_phase is not None and k > buf + hist_steps and (k - buf) % upd_steps == 0:
             stn_win = x[12, k - hist_steps : k : 2]
             phase_now = float(np.angle(hilbert(filtfilt(b_filt, a_filt, stn_win - stn_win.mean())))[-1])
-            stim_mmc = stim_amp * float(np.cos(np.angle(np.exp(1j * (phase_now - target_phase)))))
-        u = _cbgt_extrinsic_drive(x, k, a_s, lag, rz_ext, eff) + us[k]
+            stim_mmc = (stim_amp * 1000.0) * float(np.cos(np.angle(np.exp(1j * (phase_now - target_phase)))))
+        u = _cbgt_extrinsic_drive(x, k, a_s, lag, rz_ext, eff)
         x[:, k + 1] = x[:, k] + dt_s * _cbgt_rhs(x[:, k], u, stim_mmc, t_s, g_s, rz_int, x0s)
+        # Inject noise into velocity slots matching mosaic (MMC mp/dp + all BG/THAL w slots)
+        for slot, gi in ((1, 0), (7, 0), (9, 1), (11, 2), (13, 3), (15, 4), (17, 5)):
+            x[slot, k + 1] += dw_noise[k, gi]
     return {name: x[eff[i], buf::2] for i, name in enumerate(REGION_NAMES)}
 
 
@@ -576,8 +584,12 @@ def plot_pathway_and_stim_results(
     fig.colorbar(im, ax=axes[0], shrink=0.85)
 
     ph_deg = np.rad2deg(pl["phases"])
-    axes[1].plot(ph_deg, (pl["rel_beta"] - 1.0) * 100.0, "o-", color="#dc2626", lw=1.5)
+    ph_wrap = np.append(ph_deg, 360.0)
+    delta_wrap = np.append((pl["rel_beta"] - 1.0) * 100.0, (pl["rel_beta"][0] - 1.0) * 100.0)
+    axes[1].plot(ph_wrap, delta_wrap, "o-", color="#dc2626", lw=1.5)
     axes[1].axhline(0.0, color="#475569", ls="--", lw=1.0)
+    axes[1].set_xlim(0.0, 360.0)
+    axes[1].set_xticks([0, 90, 180, 270, 360])
     axes[1].set_title("Closed-Loop MMC Stim: STN Beta Change")
     axes[1].set_xlabel("Target STN Beta Phase (deg)")
     axes[1].set_ylabel("Δ Beta Power (%)")

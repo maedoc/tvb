@@ -40,9 +40,10 @@
 # | Aspect | Ranjan & Gandhi (2024) | This Demo |
 # |---|---|---|
 # | Connectome | 426-node directed Allen Mouse Brain Atlas | Exact same 426-node CSV connectome (213 × 2 hemispheres, 12 communities) |
-# | Local order term | Binary undirected neighbor order $r_i$ | Weighted incoming neighbor order $r_i$ (enabling native 2-slot C++ `ExprModel`) |
-# | Bifurcation sweep | Adiabatic $\lambda_0$ ramp (Figs. 3 & 6) | Parallel C++ `nb.sweep` across $(\lambda_0, \beta)$ on all 426 nodes |
-# | Baseline comparison | Non-adaptive ES vs. adaptive tES | `AdaptiveKuramotoTES` (`ExprModel`) vs. stock `models.Kuramoto` |
+# | Local order term | Binary undirected neighbor order $r_i$ | Weighted incoming neighbor order $r_i$ (`deg_w ∈ [0.004, 6.60]`, `r(deg_w, k_bin) = 0.305`; enables native 2-slot C++ `ExprModel`) |
+# | Excitability bath | Unclamped $\lambda_i$ | Clamped $\lambda_{\mathrm{eff}} = \max(\lambda_i, 0)$ with smooth depletion gate preventing repulsive $\lambda < 0$ coupling |
+# | Bifurcation sweep | Adiabatic $\lambda_0$ ramp (Figs. 3 & 6) | Non-adiabatic fixed-IC parallel C++ `nb.sweep` across $(\lambda_0, \beta)$ (smooth crossover; hysteresis requires an adiabatic ramp) |
+# | Baseline comparison | Non-adaptive ES vs. adaptive tES | `AdaptiveKuramotoTES` (`ExprModel`) vs. stock `models.Kuramoto` (`coupling_a=3.5` matched to mean effective `λ·r_loc`) |
 
 # %% [markdown]
 # ## 1. Load the 426-Node Allen Mouse Brain Atlas Connectome
@@ -71,7 +72,8 @@ area_groups = data["area_groups"]
 n_nodes = wb.shape[0]
 print(
     f"Allen Mouse Connectome: {n_nodes}x{n_nodes} (synthetic={data['is_synthetic']}) | "
-    f"nnz={np.count_nonzero(wb)} | mean weighted in-degree={deg_w.mean():.3f} | "
+    f"nnz={np.count_nonzero(wb)} | weighted in-deg mean={deg_w.mean():.3f} "
+    f"range=[{deg_w.min():.4f}, {deg_w.max():.2f}] | r(deg_w, k_bin)={data['r_deg_kbin']:.3f} | "
     f"communities={len(area_names)}"
 )
 
@@ -97,10 +99,12 @@ TesModel = ExprModel.from_equations(
     intermediates=[
         ("r_loc", "sqrt(c_cos*c_cos + c_sin*c_sin + 1e-12)"),
         ("k_sin", "deg_w * (cos(theta)*c_sin - sin(theta)*c_cos)"),
+        # Clamp excitability bath >= 0 so strong depletion cannot trigger repulsive coupling.
+        ("lam_eff", "max(lam, 0.0)"),
     ],
     equations={
-        "theta": "omega + lam * r_loc * k_sin",
-        "lam": "alpha * (lam_0 - lam) - beta * r_loc",
+        "theta": "omega + lam_eff * r_loc * k_sin",
+        "lam": "alpha * (lam_0 - lam) - beta * r_loc * (lam_eff / (lam_eff + 0.05))",
         "ct": "k_tr * (cos(theta) - ct)",
         "st": "k_tr * (sin(theta) - st)",
     },
@@ -134,7 +138,7 @@ tes_res = r24.run_tes_simulation(
     TesModel, w_norm, deg_w, omega, ic, area_groups,
     lam_0=24.0, alpha=0.05, beta=1.5, sim_len=350.0, dt=0.01, monitor_period=0.5,
 )
-kur_res = r24.run_kuramoto_baseline(wb, omega, ic[0, :, 0], coupling_a=1.0, sim_len=350.0, dt=0.02)
+kur_res = r24.run_kuramoto_baseline(wb, omega, ic[0, :, 0], coupling_a=3.5, sim_len=350.0, dt=0.02)
 print(
     f"Adaptive tES ({tes_res['backend']}): R mean={tes_res['r_mean']:.3f}, max={tes_res['r_glob'].max():.3f}, "
     f"lam=[{tes_res['lam_mean'].min():.2f}, {tes_res['lam_mean'].max():.2f}] | "
@@ -151,8 +155,12 @@ plt.show()
 # - Using a 2-slot trigonometric encoding inside `ExprModel.from_equations`, the full 426-node
 #   Allen Mouse Brain Atlas adaptive Kuramoto + resource-bath model runs natively in TVB's C++
 #   backend and `nb.sweep` (~20× faster than pure NumPy).
-# - Global synchrony exhibits a sharp transition from incoherent ($R < 0.1$) to locked ($R > 0.85$)
-#   as baseline excitability $\lambda_0$ increases, while resource depletion $\beta > 0$ shifts
-#   the transition threshold rightward and damps sustained hypersynchrony.
-# - Community-resolved Kuramoto order reveals heterogeneous recruitment across the 12 anatomical
-#   communities of the mouse brain, reflecting mesoscale hub structure.
+# - Across this coarse 7-point **non-adiabatic fixed-IC** sweep (`lam_init = 0.0`), global synchrony
+#   shows a smooth monotonic crossover from incoherent (`R < 0.1`) to locked (`R > 0.8`) as baseline
+#   excitability $\lambda_0$ increases; observing a discontinuous first-order explosive jump and
+#   hysteresis loop requires an adiabatic forward/backward $\lambda_0$ ramp (as in the paper's Fig. 3).
+# - Clamping $\lambda_{\mathrm{eff}} = \max(\lambda_i, 0)$ with a smooth depletion gate eliminates
+#   repulsive anti-phase coupling ($\lambda_i < 0$) at low $\lambda_0$ and high $\beta$.
+# - In Section 3, adaptive resource feedback generates recurrent partial-synchrony transient bursts
+#   (`R` peaks ~`0.5–0.6` anti-correlated with slow `lam` dips) rather than full global-lock ictal
+#   events (`R > 0.85`). Community rankings reflect weighted incoming `deg_w` (`r(deg_w, k_bin)=0.305`).

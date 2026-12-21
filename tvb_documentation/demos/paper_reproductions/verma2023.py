@@ -90,7 +90,11 @@ def load_verma2023_data(synthetic: bool = False) -> Dict[str, object]:
 
 
 def normalized_adjacency(sc: np.ndarray) -> np.ndarray:
-    """Compute normalized connectome adjacency matching ``network_transfer.py``."""
+    """Compute left-normalized adjacency matching upstream ``network_transfer.py``.
+
+    Note: ``inv_sqrt[:, None] * c`` is slightly asymmetric even for symmetric ``sc``,
+    so eigenmode decomposition uses ``np.linalg.eig`` rather than ``eigh``.
+    """
     c = np.asarray(sc, dtype=np.float64).copy()
     np.fill_diagonal(c, 0.0)
     row_deg = np.sum(c, axis=1)
@@ -176,11 +180,11 @@ def solve_mode_poles(
 ) -> np.ndarray:
     """Find dominant complex poles s = sigma + i*omega for selected adjacency eigenvalues."""
     poles: List[complex] = []
-    # Seed grid spans damped left-half plane through unstable alpha/beta strip
+    # Denser seed grid spans damped left-half plane through alpha/beta delay branches
     seeds = [
         complex(sr, 2.0 * np.pi * fz)
-        for sr in (-10.0, 4.0)
-        for fz in (0.0, 9.5, 20.0)
+        for sr in (-15.0, -3.0, 4.0)
+        for fz in (0.0, 6.0, 10.0, 16.0, 25.0)
     ]
     for mu_k in mu_vals:
         best_s = complex(-np.inf, 0.0)
@@ -256,10 +260,9 @@ def build_sgm_local_expr_model():
         params={
             "tau_e": 15.0,
             "tau_i": 20.0,
-            "g_ee": 1.0,
-            "g_ei": 0.9,
+            "g_ee": 0.35,
+            "g_ei": 0.65,
             "alpha": 0.5,
-            "tau_c": 12.0,
             "c_drive": 0.0,
         },
         equations={
@@ -314,16 +317,22 @@ def tvb_jacobian_stability_map(
 
 
 def compute_trace_metrics(traces: np.ndarray, fs_hz: float) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute peak frequency (Hz) and log-growth ratio for each swept trajectory."""
+    """Compute peak frequency (Hz) and post-transient log10 envelope growth ratio."""
     n_runs = traces.shape[0]
     peak_f = np.zeros(n_runs, dtype=np.float64)
     growth = np.zeros(n_runs, dtype=np.float64)
-    half = traces.shape[1] // 2
+    n_t = traces.shape[1]
+    # Compare early post-IC response (t ~ 20–300 ms) vs late tail so damped modes show negative growth
+    i0 = max(1, int(0.02 * n_t))
+    i1 = max(i0 + 4, int(0.25 * n_t))
+    i2 = max(i1 + 4, int(0.55 * n_t))
     for idx in range(n_runs):
         sig = traces[idx].mean(axis=1)
         sig = sig - sig.mean()
-        rms1 = float(np.sqrt(np.mean(sig[:half] ** 2)) + 1e-12)
-        rms2 = float(np.sqrt(np.mean(sig[half:] ** 2)) + 1e-12)
+        w1 = sig[i0:i1]
+        w2 = sig[i2:]
+        rms1 = float(np.sqrt(np.mean(w1 ** 2)) + 1e-12)
+        rms2 = float(np.sqrt(np.mean(w2 ** 2)) + 1e-12)
         growth[idx] = float(np.log10(np.clip(rms2 / rms1, 1e-4, 1e4)))
         nperseg = min(512, max(128, len(sig) // 2))
         freqs, psd = welch(np.clip(sig, -1e6, 1e6), fs=fs_hz, nperseg=nperseg)
@@ -400,7 +409,7 @@ def plot_poles_and_phase(
     ext_sp = [alpha_vals[0], alpha_vals[-1], speed_vals[0], speed_vals[-1]]
     im2 = axes[1, 0].imshow(max_re_spd, origin="lower", aspect="auto", extent=ext_sp, cmap="RdBu_r", vmin=-30, vmax=30)
     axes[1, 0].contour(alpha_vals, speed_vals, max_re_spd, levels=[0.0], colors="k", linewidths=1.8)
-    axes[1, 0].set_title(r"Delay Stability: $(\alpha, v)$ — Emergent Alpha")
+    axes[1, 0].set_title(r"Delay Stability: $(\alpha, v)$ — Real-Pole (0 Hz) Boundary")
     axes[1, 0].set_xlabel(r"Macroscopic gain $\alpha$")
     axes[1, 0].set_ylabel("Conduction speed $v$ (m/s)")
     fig.colorbar(im2, ax=axes[1, 0], fraction=0.046)
@@ -470,7 +479,7 @@ def plot_spectrum_and_sweep(
     ax_r = axes[2].twinx()
     axes[2].plot(t_dyn, x_dyn, color="#1a202c", lw=0.9, label="Mode activity $x(t)$")
     ax_r.plot(t_dyn, alpha_dyn, color="#c53030", lw=1.8, ls="--", label=r"$\alpha(t)$")
-    axes[2].set_title(r"Dynamic Regime Switching ($\alpha_c \approx 1.01$)")
+    axes[2].set_title(r"Dynamic DC Saturation Across $\alpha_c \approx 1.01$ (Real Pole)")
     axes[2].set_xlabel("Time (s)")
     axes[2].set_ylabel("Mode amplitude")
     ax_r.set_ylabel(r"Gain $\alpha(t)$", color="#c53030")

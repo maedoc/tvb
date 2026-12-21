@@ -174,41 +174,69 @@ def _integrate_sync_orbit(
     return orbit
 
 
-def _max_floquet_along_orbit(
-    orbit: np.ndarray, eps: float, lam: float, dt_s: float
+def _extract_one_period_orbit(
+    orbit: np.ndarray, dt_s: float
+) -> Tuple[np.ndarray, float]:
+    """Slice one exact limit-cycle period between consecutive late PSP peaks."""
+    from scipy.signal import find_peaks
+
+    psp = orbit[:, 1] - orbit[:, 2]
+    min_dist = max(1, int(round(0.05 / dt_s)))
+    peaks, _ = find_peaks(psp, distance=min_dist)
+    if len(peaks) < 2:
+        return orbit, float((len(orbit) - 1) * dt_s)
+    i0, i1 = int(peaks[-2]), int(peaks[-1])
+    return orbit[i0 : i1 + 1], float((i1 - i0) * dt_s)
+
+
+def _monodromy_max_floquet(
+    cycle: np.ndarray, eps: float, lam: float, dt_s: float, p_hz: float
 ) -> float:
-    v = np.array([1.0, 0.3, -0.2, 0.5, 0.1, -0.1], dtype=np.float64)
-    v /= np.linalg.norm(v)
-    log_sum = 0.0
-    for idx in range(len(orbit)):
-        jac = _jr_msf_jacobian(orbit[idx], eps, lam)
-        k1 = jac @ v
-        k2 = jac @ (v + 0.5 * dt_s * k1)
-        k3 = jac @ (v + 0.5 * dt_s * k2)
-        k4 = jac @ (v + dt_s * k3)
-        v = v + (dt_s / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
-        norm = float(np.linalg.norm(v))
-        if norm > 1e-18:
-            v /= norm
-            log_sum += np.log(norm)
-    return float(log_sum / (len(orbit) * dt_s))
+    """Integrate the exact 6x6 monodromy matrix M(T_p) with midpoint RK4 Jacobians."""
+    m_mat = np.eye(6, dtype=np.float64)
+    n_steps = len(cycle) - 1
+    for idx in range(n_steps):
+        x0 = cycle[idx]
+        x_mid = _rk4_step(x0, 0.5 * dt_s, p_hz, eps)
+        x1 = cycle[idx + 1]
+        j0 = _jr_msf_jacobian(x0, eps, lam)
+        jm = _jr_msf_jacobian(x_mid, eps, lam)
+        j1 = _jr_msf_jacobian(x1, eps, lam)
+        k1 = j0 @ m_mat
+        k2 = jm @ (m_mat + 0.5 * dt_s * k1)
+        k3 = jm @ (m_mat + 0.5 * dt_s * k2)
+        k4 = j1 @ (m_mat + dt_s * k3)
+        m_mat = m_mat + (dt_s / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+    t_period = max(n_steps * dt_s, dt_s)
+    eig_mags = np.maximum(np.abs(np.linalg.eigvals(m_mat)), 1e-30)
+    return float(np.max(np.log(eig_mags)) / t_period)
 
 
 def compute_jr_msf_curve(
     p_hz: float,
     eps: float,
     lambdas: np.ndarray,
-    dt_s: float = 0.002,
-    t_trans: float = 3.0,
-    t_eval: float = 2.5,
-) -> Dict[str, np.ndarray]:
-    """Compute Master Stability Function (largest Lyapunov/Floquet exponent) vs. real eigenvalue."""
+    dt_s: float = 0.0005,
+    t_trans: float = 5.0,
+    t_eval: float = 1.5,
+) -> Dict[str, np.ndarray | float]:
+    """Compute exact periodic-orbit Master Stability Function via 6x6 monodromy matrix."""
     orbit = _integrate_sync_orbit(p_hz, eps, dt_s=dt_s, t_trans=t_trans, t_eval=t_eval)
+    cycle, t_period = _extract_one_period_orbit(orbit, dt_s=dt_s)
     exps = np.array(
-        [_max_floquet_along_orbit(orbit, eps, float(lam), dt_s) for lam in lambdas],
+        [_monodromy_max_floquet(cycle, eps, float(lam), dt_s, p_hz) for lam in lambdas],
         dtype=np.float64,
     )
-    return {"lambdas": lambdas, "msf": exps, "orbit": orbit}
+    return {"lambdas": lambdas, "msf": exps, "orbit": cycle, "period_s": t_period}
+
+
+def _threshold_top_edges(w_adj: np.ndarray, keep_frac: float = 0.15) -> np.ndarray:
+    """Keep the strongest ``keep_frac`` fraction of nonzero directed edges."""
+    pos = w_adj[w_adj > 0.0]
+    if pos.size == 0:
+        return w_adj.copy()
+    thresh = float(np.percentile(pos, 100.0 * (1.0 - keep_frac)))
+    return np.where(w_adj >= thresh, w_adj, 0.0)
 
 
 def extract_wave_sync_metrics(
@@ -216,26 +244,38 @@ def extract_wave_sync_metrics(
     w_adj: np.ndarray,
     fs_hz: float,
     band: Tuple[float, float] = (5.0, 20.0),
+    trim_samples: int = 0,
+    wave_edge_frac: float = 0.15,
 ) -> Dict[str, object]:
     """Compute Kuramoto order, metastability, transverse deviation, and graph wave flow."""
-    data = np.asarray(ts, dtype=np.float64)
-    centered = data - data.mean(axis=0, keepdims=True)
-    _, sync, meta = phase_synchrony.compute_kuramoto_order(
-        centered, fs=fs_hz, band=band, axis=0
-    )
-    transverse_std = float(np.mean(np.std(data, axis=1)))
-    r_series, _, _ = phase_synchrony.compute_kuramoto_order(centered, fs=fs_hz, band=band, axis=0)
     from scipy.signal import butter, filtfilt, hilbert
 
+    data = np.asarray(ts, dtype=np.float64)
+    centered = data - data.mean(axis=0, keepdims=True)
     nyq = 0.5 * fs_hz
     b, a = butter(3, [band[0] / nyq, min(band[1], 0.92 * nyq) / nyq], btype="band")
     phases = np.angle(hilbert(filtfilt(b, a, centered, axis=0), axis=0))
-    row_sum = w_adj.sum(axis=1, keepdims=True)
-    kern = np.divide(w_adj, row_sum, out=np.zeros_like(w_adj), where=row_sum > 0.0)
-    r_loc = waves.local_kuramoto_order(phases, kern)
-    wave_stats = waves.detect_phase_waves(phases, kern, dt_s=1.0 / fs_hz, is_adjacency=True)
+
+    if trim_samples > 0 and 2 * trim_samples < len(phases) - 4:
+        phases_eval = phases[trim_samples:-trim_samples]
+        data_eval = data[trim_samples:-trim_samples]
+        centered_eval = centered[trim_samples:-trim_samples]
+    else:
+        phases_eval = phases
+        data_eval = data
+        centered_eval = centered
+
+    r_series, sync, meta = phase_synchrony.compute_kuramoto_order(
+        phases_eval, is_phase=True, axis=0
+    )
+    transverse_std = float(np.mean(np.std(data_eval, axis=1)))
+    w_thr = _threshold_top_edges(w_adj, keep_frac=wave_edge_frac)
+    row_sum = w_thr.sum(axis=1, keepdims=True)
+    kern = np.divide(w_thr, row_sum, out=np.zeros_like(w_thr), where=row_sum > 0.0)
+    r_loc = waves.local_kuramoto_order(phases_eval, kern)
+    wave_stats = waves.detect_phase_waves(phases_eval, kern, dt_s=1.0 / fs_hz, is_adjacency=True)
     freqs, psd = spectral.compute_welch_psd(
-        centered, fs_hz, nperseg=min(1024, max(128, len(data) // 2)), axis=0
+        centered_eval, fs_hz, nperseg=min(1024, max(128, len(data_eval) // 2)), axis=0
     )
     peak_hz = float(spectral.compute_peak_frequency(freqs, psd.mean(axis=1), band=(1.0, 40.0)))
     return {
@@ -320,7 +360,7 @@ def plot_jr_spatiotemporal_sweep(
     ax2.set_ylabel("Transverse std (mV)", color="#7c3aed")
     h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, loc="upper left", bbox_to_anchor=(0.0, 1.24), ncol=2, frameon=True, framealpha=0.9, fontsize=7.5)
+    ax.legend(h1 + h2, l1 + l2, loc="upper left", bbox_to_anchor=(0.0, 1.18), ncol=2, frameon=True, framealpha=0.9, fontsize=7.5)
     ax.grid(alpha=0.25)
 
     keys = list(traces_showcase.keys())

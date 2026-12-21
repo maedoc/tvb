@@ -43,16 +43,17 @@
 # |---|---|---|
 # | Dataset | Full multimodal PsiConnect (fMRI + EEG + scales) | Compact CC0 TSVs (`ASC-11`/`EDI`/`MEQ-30` + `sub-PC001` confounds, `< 13 MB`) |
 # | Contexts | Rest, meditation, music, movie (`ses-01` vs `ses-02`) | Empirical `meditation`/`music`/`movie` confounds + 2D sensory-drive axis |
-# | 5-HT2A Map | External PET density map | Structural hub-degree transmodal proxy on TVB DK-68 |
-# | Mechanistic Model | Empirical resource descriptor | TVB `ReducedWongWangExcInh` 2D `nb.sweep` (`Bold`, FCD KS, metastability, `LZc`) |
+# | 5-HT2A Map | External PET density map | Coarse anterior/associative anatomical proxy on TVB DK-68 (downweights `precentral`/`postcentral` motor cortex; *not* an empirical PET map) |
+# | Mechanistic Model | Empirical resource descriptor | TVB `ReducedWongWangExcInh` 2D `nb.sweep` (`Bold`, FCD KS, `compute_proxy_metastability_metric` = variance of node variances [spatial heterogeneity proxy, *not* Kuramoto order-parameter SD], `LZc`) |
 
 # %% [markdown]
 # ## 1. Empirical Cohort Phenotypes & Context × Session Global-Signal `LZc` (`ds006110`)
 #
 # We fetch the compact CC0 phenotype tables (`n = 65` demographics, `ses-01` vs `ses-02` `ASC-11`, `EDI`)
-# and `sub-PC001` fMRIPrep confound time series across `meditation`, `music`, and `movie` runs, highlighting
-# how increasing external sensory drive moderates the acute psilocybin `ΔLZc` shift
-# (note: median head motion `FD` rises `0.11 → 0.15 → 0.21` across contexts in `ses-02`, a confound for global-signal `LZc`).
+# and `sub-PC001` fMRIPrep confound time series across `meditation`, `music`, and `movie` runs.
+# Note the severe head-motion confound across `ses-02` contexts (`FD_med` rises `0.115 → 0.148 → 0.210 mm`, with
+# `52.3%` of TRs exceeding `FD > 0.2 mm` in `movie`), so we report both raw and `FD`-regressed global-signal `LZc`
+# alongside `n = 1` caveats rather than making a causal claim.
 
 # %%
 import matplotlib.pyplot as plt
@@ -73,7 +74,8 @@ for ses in ("ses-01", "ses-02"):
         st = emp["context_stats"][ses][task]
         print(
             f"  {ses} {task:10s} | n_TR={int(st['n_tr']):3d} | gs_std={st['gs_std']:5.2f} | "
-            f"FD_med={st['fd_med']:.3f} | gs_LZc={st['gs_lzc']:.3f}"
+            f"FD_med={st['fd_med']:.3f} (>{0.2:.1f}:{100*st['fd_gt_02']:.1f}%) | "
+            f"gs_LZc={st['gs_lzc']:.3f} (FD-reg={st['gs_lzc_fdreg']:.3f})"
         )
 
 fig_emp = n26.plot_empirical_novelli2026(emp)
@@ -99,7 +101,11 @@ n_nodes = conn.number_of_regions
 # Lower coupling (g_cpl=1.2) keeps the network below global hypersynchrony for clearer dynamic range.
 g_cpl = 1.2
 ji_base = balance_fic_analytical(w, G=g_cpl)
-h_5ht2a, sensory_w = n26.build_receptor_and_sensory_maps(w, conn.centres)
+h_5ht2a, sensory_w = n26.build_receptor_and_sensory_maps(w, conn.centres, conn.region_labels)
+# Sanity check: connectivity_68.zip axis 0 is Anterior -> Posterior, so sensory_w is bilaterally symmetric on occipital cortex.
+r_mask = np.array([str(l).startswith("r_") for l in conn.region_labels])
+l_mask = np.array([str(l).startswith("l_") for l in conn.region_labels])
+print(f"sensory_w bilateral mean: R={sensory_w[r_mask].mean():.3f}, L={sensory_w[l_mask].mean():.3f}")
 
 rww = models.ReducedWongWangExcInh(G=np.array([g_cpl]), J_i=ji_base)
 ctx_sn = Subnetwork(
@@ -140,8 +146,11 @@ print(f"nb.sweep elapsed: {sweep_res.elapsed_seconds:.2f} s | BOLD shape: {bold_
 # ## 3. FCD KS Distance, Proxy Metastability & `LZc` Interaction Maps
 #
 # We evaluate `fcd_ks_distance` (relative to baseline `s_5HT2A = 0, ΔI_o = 0`), TVB's
-# `compute_proxy_metastability_metric`, mean regional `compute_lzc`, and mean `|FC|` across all 16 points
-# (single-seed `seed=42` heatmaps reflect finite-sample variability and modest dynamic ranges).
+# `compute_proxy_metastability_metric` (variance of regional BOLD variances — spatial heterogeneity, not Kuramoto SD),
+# mean regional `compute_lzc`, and mean `|FC|` across all 16 points (single-seed `seed=42`).
+# Note: in this fixed-coupling (`G = 1.2`) `ReducedWongWangExcInh` regime, pushing global excitatory gain `w_p`
+# upward can shift the network toward stronger coupling (modest/negative `LZc` slope and higher `|FC|`), opposite to
+# the canonical entropic-brain psychedelic signature; the printed matrix documents the exact direction honestly.
 
 # %%
 metrics = n26.analyze_2d_context_sweep(bold_all, s_grid, ctx_grid, tr_s=1.0)

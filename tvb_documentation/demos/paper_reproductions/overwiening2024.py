@@ -124,7 +124,7 @@ def build_thalamic_pop_model(
             "c_inh_scale": float(c_inh_scale),
         }
     )
-    # Smooth logistic pulse gate avoids discontinuity inside C++ ExprVm
+    # Smooth logistic pulse gate avoids discontinuity inside C++ ExprVm (valid for t <= 10,000 ms)
     intermediates = [
         ("pulse", "0.5 * (tanh((tau_ms - t_s0) * 0.5) - tanh((tau_ms - t_s1) * 0.5))"),
         ("f_exc", "max(nu_ext + stim_amp * pulse + c_exc_scale * c_exc, 1e-6) * N_exc * 0.001"),
@@ -189,20 +189,20 @@ def plot_state_comparison(
     """Plot TC/RE firing rates, adaptation currents, and PSDs across 3 thalamic states."""
     fig, axes = plt.subplots(2, 3, figsize=(14.0, 7.2))
     titles = [
-        ("awake_ACh", "Awake (ACh): Tonic Relay"),
-        ("sleep_control", "Sleep (Control): Rebound Burst"),
-        ("sleep_spindle", "Sleep Spindle State: Rhythmic Gating"),
+        ("awake_ACh", "Awake (ACh): Tonic Relay (+Pulse)"),
+        ("sleep_control", "Sleep (Control): Hyperpol.-Release Step"),
+        ("sleep_spindle", "Sleep-Like Theta (~5.9 Hz) Oscillation"),
     ]
     for col, (key, title) in enumerate(titles):
         r = runs[key]
         t_s = r["t_ms"] * 1e-3
-        axes[0, col].axvspan(stim_window_ms[0] * 1e-3, stim_window_ms[1] * 1e-3, color="gold", alpha=0.28, label="Sensory pulse")
+        lbl_pulse = "Hyperpol. step" if key == "sleep_control" else "Sensory pulse"
+        axes[0, col].axvspan(stim_window_ms[0] * 1e-3, stim_window_ms[1] * 1e-3, color="gold", alpha=0.28, label=lbl_pulse)
         axes[0, col].plot(t_s, r["nu_tc"], lw=1.6, color="royalblue", label="TC ν (Hz)")
         axes[0, col].plot(t_s, r["nu_re"], lw=1.4, color="crimson", alpha=0.85, label="RE ν (Hz)")
-        axes[0, col].set_title(title, fontsize=10.5)
+        axes[0, col].set_title(title, fontsize=10.2)
         axes[0, col].set_ylabel("Firing rate (Hz)")
-        if col == 0:
-            axes[0, col].legend(fontsize=8, loc="upper right")
+        axes[0, col].legend(fontsize=7.5, loc="upper right")
 
         axes[1, col].plot(t_s, r["w_tc"], lw=1.5, color="royalblue", label="TC w (pA)")
         axes[1, col].plot(t_s, r["w_re"], lw=1.3, color="crimson", alpha=0.85, label="RE w (pA)")
@@ -230,17 +230,18 @@ def plot_responsiveness_and_spindle_psd(
     axes[0].plot(ext_grid, gain_sleep, "s-", lw=1.8, color="crimson", label="Sleep (Control) Δν_TC")
     axes[0].set_xlabel("Background cortical/sensory drive ν_ext (Hz)")
     axes[0].set_ylabel("Peak evoked TC response Δν_TC (Hz)")
-    axes[0].set_title("State-Dependent Nonlinear Burst Gain (Figs. 3–4)")
+    axes[0].set_title("State-Dependent Conductance-Gain Curve (Figs. 3–4)")
     axes[0].legend(fontsize=8.5)
 
     mask = freqs_sp <= 25.0
     axes[1].semilogy(freqs_sp[mask], np.maximum(psd_sp[mask], 1e-8), lw=1.8, color="darkorchid",
-                     label=f"Sleep Spindle (peak={pk_sp_hz:.2f} Hz)")
+                     label=f"Sleep-Like Theta (peak={pk_sp_hz:.2f} Hz)")
     axes[1].semilogy(freqs_aw[mask], np.maximum(psd_aw[mask], 1e-8), lw=1.6, color="steelblue", ls="--",
-                     label="Awake (ACh)")
+                     label="Awake (ACh, aperiodic)")
+    axes[1].axvspan(10.0, 15.0, color="gray", alpha=0.14, label="Published spindle band (10–15 Hz)")
     axes[1].set_xlabel("Frequency (Hz)")
     axes[1].set_ylabel("TC Firing-Rate PSD (Hz²/Hz)")
-    axes[1].set_title("Spontaneous Thalamic Oscillation Spectrum (Fig. 7)")
+    axes[1].set_title("Spontaneous Thalamic Oscillation Spectrum (vs. Spindle Band)")
     axes[1].legend(fontsize=8.5)
     fig.tight_layout()
     return fig

@@ -42,10 +42,10 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Martínez-Molina et al. (2024) | This Demo |
 # |---|---|---|
-# | Empirical rs-fMRI | Schaefer-1000 (`ds000220`, 3, 6, 12 mo TBI + HC) | Full Schaefer-400 empirical `.mat` (`12 HC`, `12 TBI × 3 tp`) |
-# | Structural distance/SC | Schaefer-1000 `SchaeferCOG` + `SClongrange` | CC-BY 4.0 Schaefer-400 `hcp_group_mtrx-400.mat` |
-# | Turbulence metrics | Custom MATLAB vortex/cascade toolbox | TVB `analyzers.waves.{local_kuramoto_order, amplitude_turbulence, information_cascade}` |
-# | `SupHopf` `nb.sweep` | 1000-node HPC sweep (`G ∈ [0, 3]`) | Stratified `N=100` cortical sub-parcellation, 8-point `G` sweep + perturbation reactivity |
+# | Empirical rs-fMRI | Schaefer-1000 (`ds000220`, 3, 6, 12 mo TBI + HC) | Schaefer-400 empirical `.mat` (`12 HC`, `12 TBI × 3 tp`; `participants.tsv` lists 14 TBI) |
+# | Structural distance/SC | Aligned Schaefer-1000 `SchaeferCOG` + `SClongrange` | CC-BY 4.0 `hcp_group_mtrx-400.mat` (**ordering mismatch vs OpenNeuro `.mat` flagged!**) |
+# | Turbulence metrics | Cross-scale vortex/cascade toolbox | TVB `amplitude_turbulence`, true cross-scale cascade, & `R_λ` temp. autocorr. (matched `λ=0.09`) |
+# | `SupHopf` `nb.sweep` | 1000-node HPC sweep (`G ∈ [0, 3]`) | Self-consistent `hcp_group_mtrx-400` (`N=100` sub-grid), 8-point `G` sweep + reactivity |
 
 # %% [markdown]
 # ## 1. Load Empirical Longitudinal TBI fMRI, OpenNeuro Metadata & Schaefer-400 Distances
@@ -62,30 +62,54 @@ from paper_reproductions import martinez_molina2024 as mm24
 
 data = mm24.load_martinez_molina2024_dataset()
 part = data["participants"]
+al = data["alignment"]
 print(f"Source: {data['source']}")
 print(
-    f"ds000220 '{data['dataset_name']}': n_TBI={part['n_tbi']}, n_HC={part['n_hc']} | "
-    f"mean months post-injury: TP1={part['mean_mo_tp1']:.1f}, TP2={part['mean_mo_tp2']:.1f}, TP3={part['mean_mo_tp3']:.1f}"
+    f"ds000220 '{data['dataset_name']}': n_TBI={part['n_tbi']} (12 anonymous rows in .mat), "
+    f"n_HC={part['n_hc']} | mean months (all 14): TP1={part['mean_mo_tp1']:.1f}, "
+    f"TP2={part['mean_mo_tp2']:.1f}, TP3={part['mean_mo_tp3']:.1f}"
+)
+print(
+    f"Schaefer-400 alignment check: aligned={al['is_aligned']} | "
+    f"homotopic FC openneuro={al['emp_homo']:.3f} (global={al['emp_global']:.3f}) vs "
+    f"hcp400={al['ref_homo']:.3f} (global={al['ref_global']:.3f}) | "
+    f"r(FC_emp, FC_hcp)={al['r_fc_grp_ref']:.3f}"
 )
 for gname, subs in data["groups"].items():
     print(f"  {gname:8s}: {len(subs)} subjects, shape={subs[0].shape}")
 
 # %% [markdown]
-# ## 2. Empirical Amplitude Turbulence & Longitudinal Recovery (`analyzers.waves`)
+# ## 2. Empirical Amplitude Turbulence & Cross-Scale Cascade (Exploratory)
 #
-# We bandpass-filter (`0.008–0.08 Hz`), extract Hilbert phases, and run TVB's
-# `amplitude_turbulence`, `local_kuramoto_order`, and `information_cascade` across all 400 parcels.
+# > **Important parcellation caveat**: As the diagnostic above confirms, the within-hemisphere
+# > parcel ordering of `tseries_openneuro_*_sch400.mat` does **not** match `hcp_group_mtrx-400.mat`
+# > (`homotopic FC = 0.022` vs. `0.306`, `r = 0.168`). We therefore treat distance-kernel empirical
+# > metrics as **exploratory**, while the `SupHopf` model in Sections 3–4 uses the internally aligned
+# > `hcp_group_mtrx-400.mat` distances and SC.
+# >
+# > Note also that TVB's `analyzers.waves.information_cascade` computes **same-scale** temporal
+# > autocorrelation of $R_\lambda(t)$ at a single $\lambda$ (now matched at $\lambda = 0.09$ for both
+# > empirical and simulated runs). We additionally compute the true Deco & Kringelbach (2020)
+# > **cross-scale** correlation between adjacent scales $\lambda_k \to \lambda_{k+1}$.
 
 # %%
-emp = mm24.compute_empirical_turbulence(data, lambdas=(0.27, 0.21, 0.15, 0.09, 0.06, 0.03))
+from scipy import stats
+
+emp = mm24.compute_empirical_turbulence(data, lambdas=(0.27, 0.21, 0.15, 0.09, 0.06, 0.03), lam_ref=0.09)
 ref_idx = 3  # lambda = 0.09 mm^-1
-print(f"{'Group':9s} | {'Turb (lam=0.09)':15s} | {'Info Cascade':12s} | {'Peak freq (Hz)':14s}")
+print(f"{'Group':9s} | {'Turb (lam=0.09)':15s} | {'Cross-Scale':11s} | {'R_lam Autocorr':14s} | {'Peak freq (Hz)':14s}")
 for gname in ("HC", "TBI_3mo", "TBI_6mo", "TBI_12mo"):
     info = emp["groups"][gname]
     t_mu = info["turb_mat"][:, ref_idx].mean()
     c_mu = info["cascade"].mean()
+    a_mu = info["autocorr"].mean()
     f_mu = info["f_diff"].mean()
-    print(f"{gname:9s} | {t_mu:15.4f} | {c_mu:12.4f} | {f_mu:14.4f}")
+    print(f"{gname:9s} | {t_mu:15.4f} | {c_mu:11.4f} | {a_mu:14.4f} | {f_mu:14.4f}")
+
+_, p_hc_t1 = stats.ttest_ind(emp["groups"]["HC"]["turb_mat"][:, ref_idx], emp["groups"]["TBI_3mo"]["turb_mat"][:, ref_idx])
+_, p_t1_t2 = stats.ttest_rel(emp["groups"]["TBI_3mo"]["turb_mat"][:, ref_idx], emp["groups"]["TBI_6mo"]["turb_mat"][:, ref_idx])
+_, p_t2_t3 = stats.ttest_rel(emp["groups"]["TBI_6mo"]["turb_mat"][:, ref_idx], emp["groups"]["TBI_12mo"]["turb_mat"][:, ref_idx])
+print(f"Turbulence t-tests (lam=0.09): HC vs 3mo p={p_hc_t1:.4f} | 3mo vs 6mo p={p_t1_t2:.4f} | 6mo vs 12mo p={p_t2_t3:.4f}")
 
 fig_emp = mm24.plot_empirical_turbulence(emp)
 plt.show()
@@ -207,3 +231,17 @@ for lbl, g_val in zip(cond_labels, g_conds):
 
 fig_sim = mm24.plot_hopf_sweep_and_reactivity(sw_scores, emp, reactivity, dt_out_s=2.0)
 plt.show()
+
+# %% [markdown]
+# ## Key Takeaways
+# - **Parcel ordering check caught a real mismatch**: OpenNeuro `tseries_openneuro_*_sch400.mat` and
+#   `brain-networks/local_scfc` `hcp_group_mtrx-400.mat` share LH/RH halves but differ in within-hemisphere
+#   Schaefer-400 ordering (`homotopic FC = 0.022` vs `0.306`, `r = 0.168`). Never pair external time series
+#   and distance matrices silently without verifying homotopic FC alignment.
+# - **Metric clarity & matched `λ`**: TVB's `waves.information_cascade` computes same-scale temporal
+#   autocorrelation of $R_\lambda(t)$ (now matched at $\lambda = 0.09$ for both empirical and simulated
+#   runs), distinct from true cross-scale cascade $\mathrm{corr}(R_{\lambda_k}(t), R_{\lambda_{k+1}}(t+\Delta t))$.
+# - **Perturbation reactivity**: Under an unforced impulse with diffusive `Difference` coupling, higher
+#   $G$ dissipates energy out of the stimulated hubs faster (monotonically lower residual norm across the
+#   four distinct viridis-colored working points); sustained periodic forcing near $a = 0^-$ is required
+#   to reproduce increased reactivity in healthy controls.

@@ -51,8 +51,9 @@
 # ## 1. Empirical Propofol Trajectory, FC, FCD & Fluidity (`ds006623`)
 #
 # We load `sub-02`'s XCP-D denoised Schaefer-156 time series (GSR + bandpass) for `rest1` (wake),
-# `task2` (induction crossing `LOR`), `task3` (deep sedation crossing `ROR`), and `rest2` (recovery),
+# `task2` (induction split at `LOR`), `task3` (deep pre-`ROR` vs. post-`ROR` washout), and `rest2` (recovery),
 # alongside `LOR_ROR_Timing.csv` and `sub-02_allrun_ESC.1D`.
+# Both empirical and simulated SW-FCD use matched `window_size = 30` TRs (`24 s` at `TR = 0.8 s`, `window_step = 5` TRs = `4 s`).
 
 # %%
 import matplotlib.pyplot as plt
@@ -68,7 +69,7 @@ from tvb.simulator.mosaic.coupling import Linear
 from paper_reproductions import huang2026 as h26
 
 emp = h26.load_huang2026_data()
-states = h26.summarize_empirical_states(emp, window_size=60, window_step=10)
+states = h26.summarize_empirical_states(emp, window_size=30, window_step=5)
 esc_runs = emp["esc_runs"]
 lor_esc = float(esc_runs["task2"][int(emp["lor_tr_task2"])])
 ror_esc = float(esc_runs["task3"][int(emp["ror_tr_task3"] or 673)])
@@ -135,10 +136,14 @@ print(f"nb.sweep elapsed: {sweep_res.elapsed_seconds:.2f} s | BOLD shape: {bold_
 # %% [markdown]
 # ## 3. Simulated FC Attenuation, FCD Fluidity Collapse & KS Divergence
 #
-# As `J_i(ESC)` climbs across `sub-02`'s empirical `LOR` threshold (`1.43 μg/mL`), simulated `mean|FC|` declines
-# smoothly from realistic sparse wake connectivity (~0.45) to an over-damped deep-sedation state (~0.16) while
-# fluidity trends downward. Note that in the single-subject empirical trace (`sub-02`), `task3` crosses the `ROR`
-# transition window, so its pooled fluidity reflects mixed sedation/recovery states rather than pure deep sedation.
+# As `J_i(ESC)` climbs across `sub-02`'s empirical `LOR` threshold (`1.43 μg/mL`), post-burn-in steady-state
+# simulated `mean|FC|` shifts modestly upward (`0.081 → 0.108`, echoing the empirical `0.184 → 0.193` shift, though
+# simulated BOLD is un-GSR'd and lower-amplitude in this short `225`-TR window), while `FCD_med` rises
+# (`0.064 → 0.162`), `FCD fluidity` declines monotonically (`0.0575 → 0.0454`) across matched `24 s` (`30`-TR)
+# SW-FCD windows, and `FCD KS` divergence vs. wake climbs (`0.000 → 0.680`).
+# Note that in the single-subject empirical trace (`sub-02`), `Deep (task3)` is sliced strictly **pre-ROR**
+# (`task3[:673]`, `T = 673` TRs) and therefore does *not* pool post-ROR recovery TRs; instead, it spans a steep
+# descending propofol washout ramp (`2.67 → 0.95 μg/mL`) during `task-imagery`, giving high finite-sample fluidity.
 
 # %%
 iu = np.triu_indices(n_nodes, k=1)
@@ -151,7 +156,7 @@ fc_wake, fc_deep, fcd_wake = None, None, None
 for i, esc in enumerate(esc_grid):
     ts = bold_all[i, :, 0, :, 0]
     fc_i = compute_fc(ts)
-    _, fcd_v = compute_sw_fcd(ts, window_size=30, window_step=3)
+    _, fcd_v = compute_sw_fcd(ts, window_size=30, window_step=5)
     if i == 0:
         fc_wake, fcd_wake = fc_i, fcd_v
     if i == esc_grid.size - 1:

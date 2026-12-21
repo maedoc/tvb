@@ -26,29 +26,35 @@
 # resting-state BioSemi `.bdf` cohort: 15 PD with paired OFF/ON L-DOPA sessions + 16 HC).
 #
 # ## Chronic E/I Remodeling vs. Acute Dopaminergic Gain (`JansenRit` 2D Sweep)
-# We test a mechanistic dissociation on the DK-68 connectome (`connectivity_68.zip`) with
-# coordinate-aligned 19-channel 10–20 `monitors.EEG.from_region_gain`:
-# - **Chronic disease axis (`b`)**: inhibitory synaptic decay rate $b \in [0.040, 0.088]\,\mathrm{ms}^{-1}$
-#   (slow/structural E/I remodeling that robustly shifts the broadband `1/f` exponent $\chi$).
-# - **Acute dopaminergic axis (`μ`)**: external cortical drive/gain $\mu \in [0.12, 0.44]\,\mathrm{mV}$
-#   (fast L-DOPA-like gain modulation that alters narrowband beta power `13–30 Hz` strongly at
-#   intermediate/healthy $b$; in the low-$b$ PD-like regime `b=0.040`, the steep `1/f` exponent $\chi$
-#   remains comparatively stable ($\Delta\chi \approx 0.24$), whereas at healthy `b=0.064`, $\chi$
-#   flattens substantially under increasing drive ($\Delta\chi \approx -0.62$)).
+# We map a 2D `(b, μ)` parameter space on the DK-68 connectome (`connectivity_68.zip`) with
+# coordinate-aligned 19-channel 10–20 `monitors.EEG.from_region_gain` (using excitatory rate
+# `a = 0.12 ms^-1` vs. TVB default `0.10` to keep the baseline peak near alpha/low-beta):
+# - **Chronic inhibitory decay rate (`b`)**: $b \in [0.040, 0.088]\,\mathrm{ms}^{-1}$.
+# - **Acute dopaminergic drive (`μ`)**: $\mu \in [0.12, 0.44]\,\mathrm{mV}$.
+#
+# Crucially, **we compare raw relative beta (`rel_beta`) directly against aperiodic-detrended
+# periodic beta (`periodic_log`, 13–30 Hz)** to test McKeown et al.'s central methodological
+# finding: elevated `1/f` exponent/offset persists across medication, whereas **no reliable beta
+# difference remains once the `1/f` background is removed**. The heatmaps also reveal *diagonal*
+# `(b, μ)` co-variation rather than strict orthogonality: at `b = 0.040`, dominant frequency drops
+# into delta/theta (`~3.5–5.8 Hz`) where beta is suppressed and `Δχ` is non-monotonic, whereas at
+# healthy `b = 0.064`, `χ` flattens substantially with increasing `μ` (`Δχ ≈ -0.78` on `2–40 Hz`).
 #
 # ## Paper vs. Demo Scope
 # | Aspect | McKeown et al. (2023/2024) | This Demo |
 # |---|---|---|
-# | Cohort | Two datasets (`ds002778` + `ds003490`, N=81) | Full `ds002778` `participants.tsv` + paired `sub-pd3` (OFF & ON, F 52 yr) & matched `sub-hc1` (F 54 yr), first 60 s |
+# | Cohort | Two datasets (`ds002778` + `ds003490`; 81 raw pool, **N = 52 analyzed: 26 PD + 26 CTL**) | Full `ds002778` `participants.tsv` + **3-subj/group mini-cohort** (`3 HC`: `sub-hc1,2,4`; `3 paired PD OFF/ON`: `sub-pd3,5,9`; first 60 s) |
 # | Preprocessing | ICA, notch, artifact rejection | Pure SciPy/NumPy 24-bit `.bdf` read (`neuro_io.read_bdf`) + 1–45 Hz bandpass + average reference |
-# | Spectral metrics | `specparam` / `FOOOF` exponent, offset, peaks | TVB `spectral.{compute_welch_psd, detrend_one_over_f, compute_bandpower}` |
-# | Mechanistic TVB extension | Empirical case-control & ON/OFF stats | 2D `JansenRit` `(b, μ)` `nb.sweep` (`grid=True`) + `monitors.EEG.from_region_gain` |
+# | Spectral metrics | `specparam` / `FOOOF` exponent, offset, periodic peaks | TVB `spectral.{compute_welch_psd, detrend_one_over_f, compute_bandpower}` (unified **`2–40 Hz`** fit range) — plotting **both raw `rel_beta` and detrended `periodic_beta`** |
+# | Mechanistic TVB extension | Empirical case-control & ON/OFF stats | 2D `JansenRit` `(b, μ)` `nb.sweep` (`grid=True`, `a=0.12`) + `monitors.EEG.from_region_gain` |
 
 # %% [markdown]
-# ## 1. Empirical Resting-State PD OFF vs. ON vs. Matched HC (`ds002778`)
+# ## 1. Empirical Resting-State PD OFF vs. ON vs. HC Mini-Cohort (`ds002778`)
 #
-# We load `participants.tsv` and the 32-channel BioSemi `.bdf` recordings for `sub-hc1` (HC, F, 54 yr,
-# MMSE = 30) and paired `sub-pd3` OFF/ON L-DOPA (PD, F, 52 yr, MMSE = 29, disease duration 9 yr).
+# We load `participants.tsv` and 32-channel BioSemi `.bdf` recordings for **3 female HC subjects**
+# (`sub-hc1, sub-hc2, sub-hc4`) and **3 paired female PD subjects** OFF and ON L-DOPA
+# (`sub-pd3, sub-pd5, sub-pd9`), summarizing group medians & IQRs for `1/f χ`, raw `rel_beta`, and
+# **aperiodic-detrended `periodic_beta`**.
 
 # %%
 import os
@@ -66,20 +72,17 @@ from tvb.simulator.mosaic.coupling import SigmoidalJansenRit
 from paper_reproductions import mckeown2023 as mk
 
 ds = mk.load_mckeown2023_dataset(max_seconds=60.0, seed=42)
-emp_res = {}
-print(f"Synthetic fallback: {ds['is_synthetic']} | Cohort counts: {ds['cohort_counts']}")
+emp_sum = mk.summarize_pd_group_metrics(ds["groups"])
+print(f"Synthetic fallback: {ds['is_synthetic']} | Full ds002778 pool: {ds['cohort_counts']}")
 for label in ("HC", "PD_OFF", "PD_ON"):
-    rec = ds["subjects"][label]
-    res = mk.compute_pd_spectral_metrics(rec["data"], rec["sfreq"], rec["ch_names"])
-    emp_res[label] = res
+    s = emp_sum[label]
     print(
-        f"  {label:6s} {rec['sid']} (Age={rec['age']}, {rec['gender']}, MMSE={rec['mmse']}): "
-        f"shape={rec['data'].shape}, fs={rec['sfreq']} Hz | "
-        f"1/f χ={res['exponent']:.2f}, off={res['offset']:.2f}, "
-        f"rel_α={res['rel_alpha']:.3f}, rel_β={res['rel_beta']:.3f}"
+        f"  {label:6s} (n={s['n']}): 1/f χ={s['exponent'][0]:.2f} [{s['exponent'][1]:.2f}, {s['exponent'][2]:.2f}] | "
+        f"off={s['offset'][0]:.2f} | raw rel_β={s['rel_beta'][0]:.3f} | "
+        f"periodic_β={s['periodic_beta'][0]:+.3f} [{s['periodic_beta'][1]:+.3f}, {s['periodic_beta'][2]:+.3f}]"
     )
 
-fig_emp = mk.plot_empirical_pd(emp_res, ds["cohort_counts"], is_synthetic=bool(ds["is_synthetic"]))
+fig_emp = mk.plot_empirical_pd(emp_sum, ds["cohort_counts"], is_synthetic=bool(ds["is_synthetic"]))
 plt.show()
 
 # %% [markdown]
@@ -157,29 +160,35 @@ print(f"nb.sweep elapsed: {sw.elapsed_seconds:.2f} s | grid={sw.grid_shape} | EE
 
 exp_grid = np.zeros((len(b_vals), len(mu_vals)), dtype=np.float64)
 beta_grid = np.zeros_like(exp_grid)
+per_beta_grid = np.zeros_like(exp_grid)
+peak_f_grid = np.zeros_like(exp_grid)
 for i in range(len(b_vals)):
     for j in range(len(mu_vals)):
         k = i * len(mu_vals) + j
         f, p = spectral.compute_welch_psd(eeg_all[k], fs=fs_sim, nperseg=1000, axis=0)
         pm = p.mean(axis=1)
-        _, slope, _ = spectral.detrend_one_over_f(f, pm, fit_range=(3.0, 45.0))
+        det_log, slope, _ = spectral.detrend_one_over_f(f, pm, fit_range=mk.FIT_RANGE)
+        f_fit = f[(f >= mk.FIT_RANGE[0]) & (f <= mk.FIT_RANGE[1]) & (f > 0.0)]
         exp_grid[i, j] = float(-slope)
         beta_grid[i, j] = float(spectral.compute_bandpower(f, pm, {"beta": (13.0, 30.0)}, relative=True)["beta"])
+        per_beta_grid[i, j] = float(np.mean(det_log[(f_fit >= 13.0) & (f_fit <= 30.0)]))
+        peak_f_grid[i, j] = float(spectral.compute_peak_frequency(f, pm, band=(2.0, 30.0)))
 
 print(
-    f"PD-like steep axis (b=0.040): 1/f χ range = [{exp_grid[0].min():.2f}, {exp_grid[0].max():.2f}] "
-    f"(Δχ={exp_grid[0].max() - exp_grid[0].min():.2f}, relatively stable)"
+    f"Low-b slowed axis (b=0.040): 1/f χ {exp_grid[0, 0]:.2f} -> {exp_grid[0, -1]:.2f} "
+    f"(signed Δχ={exp_grid[0, -1] - exp_grid[0, 0]:+.2f}, range={exp_grid[0].max() - exp_grid[0].min():.2f}) | "
+    f"peak_f=[{peak_f_grid[0].min():.2f}, {peak_f_grid[0].max():.2f}] Hz (δ/θ)"
 )
 print(
-    f"HC/intermediate axis (b=0.064): 1/f χ shifts {exp_grid[2, 0]:.2f} -> {exp_grid[2, -1]:.2f} "
-    f"(Δχ={exp_grid[2, -1] - exp_grid[2, 0]:+.2f}) | "
-    f"rel_β range = [{beta_grid[2].min():.3f}, {beta_grid[2].max():.3f}] "
-    f"(ratio={beta_grid[2].max() / max(beta_grid[2].min(), 1e-6):.2f}x)"
+    f"HC/intermediate axis (b=0.064): 1/f χ {exp_grid[2, 0]:.2f} -> {exp_grid[2, -1]:.2f} "
+    f"(signed Δχ={exp_grid[2, -1] - exp_grid[2, 0]:+.2f}) | "
+    f"raw rel_β=[{beta_grid[2].min():.3f}, {beta_grid[2].max():.3f}] | "
+    f"periodic_β=[{per_beta_grid[2].min():+.3f}, {per_beta_grid[2].max():+.3f}]"
 )
 print(
-    f"Across chronic b (at μ=0.20): 1/f χ shifts {exp_grid[0, 1]:.2f} -> {exp_grid[-1, 1]:.2f} "
-    f"(Δχ={exp_grid[0, 1] - exp_grid[-1, 1]:.2f})"
+    f"Across chronic b (at μ=0.20): 1/f χ {exp_grid[0, 1]:.2f} -> {exp_grid[-1, 1]:.2f} "
+    f"(signed Δχ={exp_grid[-1, 1] - exp_grid[0, 1]:+.2f})"
 )
 
-fig_tvb = mk.plot_tvb_pd_dissociation(b_vals, mu_vals, exp_grid, beta_grid)
+fig_tvb = mk.plot_tvb_pd_dissociation(b_vals, mu_vals, exp_grid, beta_grid, per_beta_grid, peak_f_grid)
 plt.show()

@@ -28,13 +28,13 @@
 # $(E, I)$ (in kHz), second-order covariances $(C_{ee}, C_{ei}, C_{ii})$, spike-frequency adaptation
 # $(W_e, W_i)$ (in pA), and an Ornstein–Uhlenbeck drive:
 #
-# $$T \frac{dE}{dt} = \mathcal{F}_e(E, I, C, W_e) - E, \qquad \tau_{w,e}\frac{dW_e}{dt} = -W_e + b_e E,$$
+# $$T \frac{dE}{dt} = \mathcal{F}_e(E, I, C, W_e) - E, \qquad \tau_{w,e}\frac{dW_e}{dt} = -W_e + \tau_{w,e}\,b_e\,E,$$
 #
 # where three distinct **molecular parameters** push the network from asynchronous-irregular (AI)
 # wakefulness into synchronized UP–DOWN slow-wave oscillations:
 # - **NREM sleep (low ACh)**: elevated spike-frequency adaptation $b_e = 5 \to 120\text{ pA}$.
-# - **Propofol (GABA$_A$ agonist)**: prolonged inhibitory synaptic decay $\tau_i = 5.0 \to 7.5\text{ ms}$.
-# - **Ketamine (NMDA antagonist)**: shortened excitatory synaptic decay $\tau_e = 5.0 \to 4.2\text{ ms}$.
+# - **Propofol (GABA$_A$ agonist)**: prolonged inhibitory synaptic decay $\tau_i = 5.0 \to 7.5\text{ ms}$ (with $b_e = 40\text{ pA}$, within `parameter_M_Berlin_new.py` background range).
+# - **Ketamine (NMDA antagonist)**: shortened excitatory synaptic decay $\tau_e = 5.0 \to 3.75\text{ ms}$ (at $b_e = 5\text{ pA}$).
 #
 # **TVB Unit Conversions**: Rates are in kHz (`E * 1e3` gives Hz), time constants and `dt` are in ms,
 # tract lengths are in mm with conduction velocity `cv = 4.0` m/s (= mm/ms), and `QL_20120814`
@@ -45,9 +45,9 @@
 # |---|---|---|
 # | Single-cell → mean-field fit | Brian2/NEST AdEx spiking networks | Pre-fitted `P_e`, `P_i` coefficients from `parameter_M_Berlin_new.py` |
 # | Connectome | 68-region `QL_20120814` (Zenodo `15035287`) | Exact same 68-region `QL_20120814` connectome |
-# | Molecular states | Wake, NREM ($b_e$), propofol ($\tau_i$), ketamine ($\tau_e$, 3.75 ms w/ adjusted drive) | Wake, NREM ($b_e=120$), propofol ($\tau_i=7.5$), ketamine ($\tau_e=4.2$) |
+# | Molecular states | Wake, NREM ($b_e$), propofol ($\tau_i$), ketamine ($\tau_e$, 3.75 ms w/ adjusted drive) | Wake, NREM ($b_e=120$), propofol ($\tau_i=7.5, b_e=40$), ketamine ($\tau_e=3.75, b_e=5$) |
 # | Phase diagrams | Fine 2D grids (`b_thresh_tau_i.npy`, `b_thresh_tau_e.npy`) | C++ `nb.sweep` grids overlaid with Zenodo precomputed $b_{\mathrm{crit}}$ curves |
-# | Perturbational complexity | PCI (`pci_v2.py`, 40 trials, `StimuliRegion`) | Two-stage focal pulse + `complexity.compute_pcist` & `compute_lzc` (3 seeds/state) |
+# | Perturbational complexity | PCI (`pci_v2.py`, 40 trials, `StimuliRegion`) | Paired stim-minus-sham (matched OU noise stream) + `complexity.compute_pcist` & `compute_lzc` (2 seeds/state) |
 
 # %% [markdown]
 # ## 1. Load the Zenodo `QL_20120814` Connectome & Precomputed Bifurcation Curves
@@ -94,6 +94,8 @@ wake_model = models.ZerlautAdaptationSecondOrder(
     E_L_e=np.array([-64.0]),
     E_L_i=np.array([-65.0]),
     C_m=np.array([200.0]),
+    a_e=np.array([0.0]),
+    a_i=np.array([0.0]),
     b_e=np.array([5.0]),
     b_i=np.array([0.0]),
     tau_w_e=np.array([500.0]),
@@ -141,7 +143,7 @@ t_w, y_w = sim_wake.local_results["ctx"][0]
 e_wake_hz = np.asarray(y_w[t_w >= 1000.0, 0, :, 0], dtype=np.float64) * 1e3
 print(f"Explicit wake run backend: {sim_wake.backend} | shape: {e_wake_hz.shape} | mean rate: {e_wake_hz.mean():.2f} Hz")
 
-# Run all 4 molecular conditions with matched seed & duration
+# Run all 4 molecular conditions with matched seed & duration (reuse explicit wake trace for reporting)
 state_results = {}
 for idx, name in enumerate(s25.STATE_ORDER):
     sr = s25.simulate_molecular_state(
@@ -153,6 +155,10 @@ for idx, name in enumerate(s25.STATE_ORDER):
         f"  {name:9s} | mean={sr['mean_rate']:5.2f} Hz | CV={sr['slow_wave_cv']:4.2f} "
         f"| SC-FC r={sr['sc_fc_r']:+.3f} | LZC={sr['lzc_mean']:.3f}"
     )
+print(
+    f"  (max |explicit - helper| wake rate diff = "
+    f"{float(np.max(np.abs(e_wake_hz - state_results['wake']['e_hz']))):.2e} Hz)"
+)
 
 fig_states = s25.plot_state_dynamics(state_results)
 plt.show()
@@ -190,21 +196,28 @@ plt.show()
 # propofol, and ketamine, alongside mean Welch PSDs (`spectral.compute_welch_psd`) and SC–FC coupling.
 
 # %%
-pci_results = s25.run_pci_protocol(w_norm, lengths_mm, stim_nodes=[2, 3, 36, 37], n_seeds=3, seed=42)
+pci_results = s25.run_pci_protocol(w_norm, lengths_mm, stim_nodes=[2, 3, 36, 37], n_seeds=2, seed=42)
 for name in s25.STATE_ORDER:
     pr = pci_results[name]
-    print(f"  {name:9s} | PCI-st={pr['pci_st']:6.2f} | evoked LZC={pr['evoked_lzc']:.3f}")
+    print(
+        f"  {name:9s} | base_RMS={pr['base_rms']:.4f} | resp_RMS={pr['resp_rms']:.4f} "
+        f"| PCI-st={pr['pci_st']:6.2f} | evoked LZC={pr['evoked_lzc']:.3f}"
+    )
 
 fig_summary = s25.plot_sc_fc_and_pci(state_results, pci_results)
 plt.show()
 
 # %% [markdown]
 # ## Key Takeaways
-# - Stock `models.ZerlautAdaptationSecondOrder` reproduces the central finding of Sacha et al. (2025)
-#   directly on the Zenodo `QL_20120814` 68-region human connectome: distinct molecular targets
-#   (adaptation $b_e$, GABA$_A$ decay $\tau_i$, and excitatory decay $\tau_e$) all drive the
-#   transition from steady asynchronous-irregular wakefulness (~4.7 Hz) to slow-wave UP–DOWN dynamics.
-# - The `nb.sweep` slow-wave CV heatmaps align closely with the paper's precomputed $b_{\mathrm{crit}}$
-#   bifurcation boundaries across both $\tau_i$ and $\tau_e$.
-# - Evoked perturbation complexity (`complexity.compute_pcist`), spectral profiles, and SC–FC
-#   coupling cleanly distinguish wakefulness from anesthesia- and sleep-like slow-wave states.
+# - Stock `models.ZerlautAdaptationSecondOrder` (with `a_e = a_i = 0.0 nS` matching Zenodo `parameter_M_Berlin_new.py`)
+#   reproduces the central finding of Sacha et al. (2025) on `QL_20120814`: adaptation $b_e$, GABA$_A$ decay $\tau_i$,
+#   and excitatory decay $\tau_e$ all drive the transition from steady AI wakefulness to slow-wave UP–DOWN dynamics.
+#   (In `QL_20120814`, low-degree nodes `30` `middletemporal_L` and `64` `temporalpole_L` form faint dark raster bands.)
+# - In the short `2.0 s` post-burn-in bifurcation sweeps, CV rises sharply near the precomputed $b_{\mathrm{crit}}$
+#   boundary, but drops back down in the upper-right quadrant (`tau_i >= 6.8 ms, b_e >= 60 pA`) due to quiescent
+#   DOWN-state trapping / cycle periods exceeding `2.0 s`.
+# - Paired **stim-minus-sham** perturbation (matched OU noise stream) cleanly removes spontaneous slow-wave variance
+#   from the pre-stimulus baseline. Note that in humans, anesthetic ketamine typically preserves *high* PCI (dissociated
+#   dreaming) unlike propofol/NREM; in this minimal model, shortening `tau_e` alone still induces slow waves spontaneously
+#   while preserving a larger paired evoked complexity than propofol, and a `+2 Hz` kick during NREM can phase-shift a
+#   global UP wave relative to sham.

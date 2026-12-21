@@ -96,10 +96,14 @@ tvb_cmp = j24.compare_with_tvb_linear(sc_mean, dist_mm, freqs_hz, true_params)
 psd_fit = j24.evaluate_empirical_psd_fit(sc_mean, dist_mm, psd_indiv, freqs_hz, true_params)
 
 print(
-    f"TVB LinearizedMoments vs SGM (zero-delay): FC r={tvb_cmp['r_fc_lyap_vs_sgm']:.3f} "
-    f"| PSD r={tvb_cmp['r_psd_tvb_vs_sgm']:.3f}"
+    f"TVB LinearizedMoments vs SGM (matched 1st-order zero-delay): FC r={tvb_cmp['r_fc_lyap_vs_sgm']:.4f} "
+    f"| PSD r={tvb_cmp['r_psd_tvb_vs_sgm']:.4f}"
 )
-print(f"SGM vs empirical 36-subject MEG log-PSD: r={psd_fit['r_psd']:.3f}")
+print(
+    f"SGM H_total vs 36-subj MEG PSD: log10 r={psd_fit['r_psd']:.3f} | linear r={psd_fit['r_psd_linear']:.3f} | "
+    f"peak emp={psd_fit['emp_peak_hz']:.2f} vs SGM={psd_fit['model_peak_hz']:.2f} Hz | "
+    f"45 Hz ratio={psd_fit['ratio_45hz']:.3f}"
+)
 
 fig_fc = j24.plot_fc_and_tvb_validation(fc_alpha, fc_beta, tvb_cmp, psd_fit)
 plt.show()
@@ -121,7 +125,8 @@ print(f"NPE backend: {npe_res['backend']} | features shape: {sbi_data['features'
 for i, name in enumerate(j24.PARAM_NAMES):
     print(
         f"  {name:6s} | truth={true_params[i]:.4f} | post_mean={npe_res['post_mean'][i]:.4f} "
-        f"± {npe_res['post_std'][i]:.4f}"
+        f"± {npe_res['post_std'][i]:.4f} | post/prior={npe_res['contraction'][i]:.3f} | "
+        f"oob={npe_res['oob_frac'][i]:.2%}"
     )
 
 fig_post = j24.plot_npe_posteriors(npe_res)
@@ -131,9 +136,9 @@ plt.show()
 # ## Key Takeaways
 # - The analytical SGM on the real DK-86 connectome predicts band-specific alpha and beta FC
 #   and matches the zero-delay TVB `LinearizedMoments` / `lyapunov_lagged_fc` benchmark.
-# - Compared directly against the 36-subject empirical MEG PSD (`individual_psd_reordered_matlab.nc`),
-#   the model captures the broad spectral roll-off and resonance structure without expensive
-#   time-domain neural-mass integration.
-# - TVB's native C++ `tvb.inference.npe.NPE` recovers full 5D posterior distributions and
-#   parameter uncertainty over biophysical time constants, macroscopic gain, and conduction speed
-#   in seconds with zero PyTorch dependency.
+# - Compared directly against the 36-subject empirical MEG PSD (`individual_psd_reordered_matlab.nc`) using
+#   the exact cortical E/I transfer function `H_total = H_e + H_i`, we report **both** `log10` and `linear`
+#   Pearson `r`, peak frequency error, and 45 Hz roll-off ratio.
+# - The 1st-order zero-delay operator matches TVB `LinearizedMoments` / `lyapunov_lagged_fc` (`r > 0.999`).
+# - TVB's native C++ `tvb.inference.npe.NPE` reports explicit `post_std / prior_std` contraction ratios,
+#   honestly distinguishing well-identified parameters from weakly constrained local coupling (`g_ee`).

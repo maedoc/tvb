@@ -47,10 +47,30 @@ DEFAULT_PARAMS: Dict[str, float] = {
 }
 
 
+def _parse_default_values_txt(txt: str) -> Tuple[Dict[str, float], Dict[str, List[float]]]:
+    parsed = dict(DEFAULT_PARAMS)
+    sweep_ranges: Dict[str, List[float]] = {}
+    for line in txt.splitlines():
+        if "=" not in line or line.strip().startswith("#"):
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        tokens = [tok.strip() for tok in v.split(",") if tok.strip()]
+        if k in ("taunom", "taumin", "taumax", "taug", "taus", "lamm", "lama", "lamh"):
+            vals = [float(t) for t in tokens]
+            sweep_ranges[k] = vals
+            parsed[k] = vals[0]
+        elif k in ("nax", "nol"):
+            vals_i = [int(t) for t in tokens]
+            sweep_ranges[k] = [float(x) for x in vals_i]
+            parsed[k] = vals_i[0]
+    return parsed, sweep_ranges
+
+
 def load_omp_defaults(synthetic: bool = False) -> Dict[str, object]:
-    """Fetch ``pajevic/OMPmodel`` archive for default parameter metadata."""
+    """Fetch ``pajevic/OMPmodel`` archive for reference ``DefaultValues.txt`` sweep ranges."""
     if synthetic:
-        return {"params": dict(DEFAULT_PARAMS), "source": "synthetic"}
+        return {"params": dict(DEFAULT_PARAMS), "sweep_ranges": {}, "source": "synthetic"}
     cache = data_utils.cache_dir("pajevic2023")
     zp = cache / "ompmodel.zip"
     try:
@@ -58,21 +78,17 @@ def load_omp_defaults(synthetic: bool = False) -> Dict[str, object]:
         with zipfile.ZipFile(zp) as zf:
             txt = zf.read("OMPmodel-main/scripts/DefaultValues.txt").decode("utf-8", errors="replace")
             ref_bytes = zf.read("OMPmodel-main/results/testrun1orig-results.npy")
-        parsed = dict(DEFAULT_PARAMS)
-        for line in txt.splitlines():
-            if "=" in line and not line.strip().startswith("#"):
-                k, v = line.split("=", 1)
-                k = k.strip()
-                first = v.split(",")[0].strip()
-                if k in ("taunom", "taumin", "taumax", "taug", "taus", "lamm", "lama", "lamh"):
-                    parsed[k] = float(first)
-                elif k in ("nax", "nol"):
-                    parsed[k] = int(first)
+        parsed, sweep_ranges = _parse_default_values_txt(txt)
         ref_arr = np.load(io.BytesIO(ref_bytes), allow_pickle=True)
-        return {"params": parsed, "ref_len": int(np.size(ref_arr)), "source": "github_ompmodel"}
+        return {
+            "params": parsed,
+            "sweep_ranges": sweep_ranges,
+            "ref_len": int(np.size(ref_arr)),
+            "source": "github_ompmodel",
+        }
     except Exception as exc:  # pragma: no cover - network fallback
         warnings.warn(f"Pajevic 2023 OMPmodel download failed ({exc}); using embedded defaults.")
-        return {"params": dict(DEFAULT_PARAMS), "source": "synthetic"}
+        return {"params": dict(DEFAULT_PARAMS), "sweep_ranges": {}, "source": "synthetic"}
 
 
 def omp_release_coeffs(taur: float, taud: float, qa: float = 1.0) -> Tuple[float, float, float]:
@@ -242,12 +258,20 @@ def sweep_omp_robustness(
     return {"taug_vals": taug_vals, "jitter_vals": jitter_vals, "spread_ratio": ratio}
 
 
-def _make_bundle_connectivity(delays_ms: np.ndarray, speed_mm_ms: float = 1.0) -> Connectivity:
-    """Build a 10-node TVB ``Connectivity`` encoding axonal conduction delays."""
+def _make_bundle_connectivity(
+    delays_ms: np.ndarray, speed_mm_ms: float = 1.0, symmetric_delays: bool = True
+) -> Connectivity:
+    """Build a 10-node TVB ``Connectivity`` encoding axonal conduction delays.
+
+    When ``symmetric_delays=True``, uses ``0.5 * (tau_i + tau_j)`` (which scales the
+    effective delay std by ``1 / sqrt(2)`` relative to one-way source-axon arrival delays).
+    """
     n = delays_ms.size
     weights = (np.ones((n, n), dtype=np.float64) - np.eye(n)) / max(1, n - 1)
-    # Symmetrized pairwise arrival-delay matrix so TVB's ring buffer matches OMP delays.
-    d_mat = 0.5 * (delays_ms[:, None] + delays_ms[None, :])
+    if symmetric_delays:
+        d_mat = 0.5 * (delays_ms[:, None] + delays_ms[None, :])
+    else:
+        d_mat = np.broadcast_to(delays_ms[None, :], (n, n)).copy()
     np.fill_diagonal(d_mat, 0.0)
     lengths = np.maximum(0.5, d_mat * speed_mm_ms)
     conn = Connectivity(
@@ -261,57 +285,78 @@ def _make_bundle_connectivity(delays_ms: np.ndarray, speed_mm_ms: float = 1.0) -
     return conn
 
 
+def _init_kuramoto_history(
+    sim: simulator.Simulator,
+    delays: np.ndarray,
+    omega_rad_ms: float,
+    dt_ms: float,
+    init_mode: str,
+    phi_rand: np.ndarray,
+) -> None:
+    h_len = sim.history.buffer.shape[0]
+    t_hist = np.arange(-h_len + 1, 1, dtype=np.float64) * dt_ms
+    if init_mode == "lag_phi":
+        phi0 = -omega_rad_ms * (delays - np.mean(delays))
+    else:
+        phi0 = phi_rand
+    sim.history.buffer[:, 0, :, 0] = t_hist[:, None] * omega_rad_ms + phi0[None, :]
+    sim.current_state[:] = sim.history.buffer[-1]
+
+
 def run_tvb_kuramoto_omp_epochs(
     omp_delays_ms: np.ndarray,
     *,
     epoch_indices: np.ndarray | None = None,
-    sim_len_ms: float = 1500.0,
+    sim_len_ms: float = 2500.0,
     dt_ms: float = 0.5,
+    init_mode: str = "lag_phi",
+    symmetric_delays: bool = True,
     seed: int = 42,
 ) -> Dict[str, np.ndarray]:
     """Evaluate TVB ``Kuramoto`` synchronization as OMP updates ``Connectivity.tract_lengths``.
 
-    Stock TVB ``Simulator`` fixes axonal conduction delays inside a static integer-step
-    history ring buffer at ``configure()`` time. This wrapper steps across plasticity
-    epochs, re-configuring ``Connectivity.tract_lengths = delays_ms * speed`` at each
-    epoch boundary and quantifying synchrony with ``analyzers.metric_kuramoto_index``.
+    ``init_mode="lag_phi"`` initializes phases with each axon's arrival-delay offset
+    (physically interpretable as common-source arrival mismatch); ``init_mode="random"``
+    uses identical random initial phases across all epochs for an unconfounded steady-state
+    comparison (``r_end``).
     """
     if epoch_indices is None:
         epoch_indices = np.linspace(0, omp_delays_ms.shape[0] - 1, 7, dtype=int)
     n_ax = omp_delays_ms.shape[1]
+    rng = np.random.default_rng(seed)
+    phi_rand = rng.uniform(-np.pi, np.pi, size=n_ax)
     # 60 Hz full-cycle resonance (60 Hz * 50 ms = 3 cycles = 6*pi rad) keeps delayed coupling attractive.
-    omega_hz = 60.0
-    omega_rad_ms = 2.0 * np.pi * omega_hz * 1e-3
-    kur_mean = np.zeros(len(epoch_indices), dtype=np.float64)
-    kur_meta = np.zeros(len(epoch_indices), dtype=np.float64)
-    spread = np.zeros(len(epoch_indices), dtype=np.float64)
+    omega_rad_ms = 2.0 * np.pi * 60.0 * 1e-3
+    n_ep = len(epoch_indices)
+    kur_mean = np.zeros(n_ep, dtype=np.float64)
+    kur_init = np.zeros(n_ep, dtype=np.float64)
+    kur_end = np.zeros(n_ep, dtype=np.float64)
+    kur_meta = np.zeros(n_ep, dtype=np.float64)
+    spread = np.zeros(n_ep, dtype=np.float64)
     r_traces = []
     t_out = None
     for idx, ep in enumerate(epoch_indices):
         delays = omp_delays_ms[ep]
         spread[idx] = float(np.std(delays))
-        conn = _make_bundle_connectivity(delays, speed_mm_ms=1.0)
-        mdl = models.Kuramoto(omega=np.full(n_ax, omega_rad_ms, dtype=np.float64))
+        conn = _make_bundle_connectivity(delays, speed_mm_ms=1.0, symmetric_delays=symmetric_delays)
         sim = simulator.Simulator(
-            model=mdl,
+            model=models.Kuramoto(omega=np.full(n_ax, omega_rad_ms, dtype=np.float64)),
             connectivity=conn,
             coupling=coupling.Kuramoto(a=np.array([0.005], dtype=np.float64)),
             integrator=integrators.HeunDeterministic(dt=dt_ms),
             monitors=(monitors.TemporalAverage(period=1.0),),
             simulation_length=sim_len_ms,
         ).configure()
-        # Rotating-wave history carrying each axon's arrival-delay phase mismatch relative to mean.
-        h_len = sim.history.buffer.shape[0]
-        t_hist = np.arange(-h_len + 1, 1, dtype=np.float64) * dt_ms
-        lag_phi = -omega_rad_ms * (delays - np.mean(delays))
-        sim.history.buffer[:, 0, :, 0] = t_hist[:, None] * omega_rad_ms + lag_phi[None, :]
-        sim.current_state[:] = sim.history.buffer[-1]
+        _init_kuramoto_history(sim, delays, omega_rad_ms, dt_ms, init_mode, phi_rand)
         ((t_ms, y),) = sim.run()
         phases = np.asarray(y[200:, 0, :, 0], dtype=np.float64)
         r_t, r_mean, r_std = metric_kuramoto_index.compute_kuramoto_order(
             phases, is_phase=True, axis=0
         )
+        tail = max(50, len(r_t) // 5)
+        kur_init[idx] = float(r_t[0])
         kur_mean[idx] = float(r_mean)
+        kur_end[idx] = float(np.mean(r_t[-tail:]))
         kur_meta[idx] = float(r_std)
         r_traces.append(r_t)
         t_out = np.asarray(t_ms[200:], dtype=np.float64)
@@ -319,6 +364,8 @@ def run_tvb_kuramoto_omp_epochs(
         "epoch_indices": epoch_indices,
         "spread_ms": spread,
         "kuramoto_r": kur_mean,
+        "kuramoto_r_init": kur_init,
+        "kuramoto_r_end": kur_end,
         "metastability": kur_meta,
         "r_traces": np.asarray(r_traces, dtype=np.float64),
         "t_ms": t_out,
@@ -382,16 +429,19 @@ def plot_omp_sweep_and_tvb(
     axes[0].set_xlabel("Spike Jitter (ms)")
     axes[0].set_ylabel(r"OL Transient $\tau_g$ (ms)")
     axes[0].set_title(r"Fig. 4: Final / Initial $\sigma_\tau$ Ratio")
-    fig.colorbar(im, ax=axes[0], shrink=0.85, pad=0.03)
+    fig.colorbar(im, ax=axes[0], shrink=0.85, pad=0.03, label=r"Final / initial $\sigma_\tau$ ratio")
 
     ep = tvb_res["epoch_indices"]
-    axes[1].plot(ep, tvb_res["kuramoto_r"], "o-", color="#7c3aed", lw=1.6, label="Mean Kuramoto R")
+    l1 = axes[1].plot(ep, tvb_res["kuramoto_r"], "o-", color="#7c3aed", lw=1.6, label="Mean R (lag_phi)")
+    l_end = axes[1].plot(ep, tvb_res["kuramoto_r_end"], "^:", color="#0f766e", lw=1.3, label="End R (steady)")
     ax2 = axes[1].twinx()
-    ax2.plot(ep, tvb_res["spread_ms"], "s--", color="#ea580c", lw=1.4, label=r"Delay spread $\sigma_\tau$")
+    l2 = ax2.plot(ep, tvb_res["spread_ms"], "s--", color="#ea580c", lw=1.4, label=r"$\sigma_\tau$ (ms)")
     axes[1].set_xlabel("Plasticity Epoch")
     axes[1].set_ylabel("Kuramoto Order R", color="#7c3aed")
     ax2.set_ylabel(r"$\sigma_\tau$ (ms)", color="#ea580c")
     axes[1].set_title("TVB Kuramoto + Adaptive Delays")
+    lines = l1 + l_end + l2
+    axes[1].legend(lines, [ln.get_label() for ln in lines], fontsize=7.0, loc="center right")
     axes[1].grid(alpha=0.25)
 
     t = tvb_res["t_ms"]

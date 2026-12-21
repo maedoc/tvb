@@ -99,8 +99,13 @@ nets = NetworkSet(subnets=[sn]).configure()
 # Evaluate a differentiable TVB FitProblem + PSDPearsonTarget on Control PSD.
 # Note: PSDPearsonTarget accepts a single integer voi, so this baseline tracks the
 # excitatory PSP state (y1) alone, while the global nb.sweep and NPE below use y1 - y2.
+# Interpolate empirical 256 Hz PSD onto the exact 250 Hz Welch grid (nperseg=512).
+f_250 = np.fft.rfftfreq(512, d=1.0 / 250.0)
+m_250 = (f_250 >= 2.0) & (f_250 <= 30.0)
+ctrl_psd_250 = np.interp(f_250[m_250], ctrl_feat["freqs"], ctrl_feat["psd_norm"])
+ctrl_psd_250 = ctrl_psd_250 / np.maximum(ctrl_psd_250.sum(), 1e-18)
 target_psd_obj = PSDPearsonTarget(
-    np.asarray(ctrl_feat["psd_norm"], dtype=np.float64),
+    ctrl_psd_250,
     fs=250.0,
     lo=2.0,
     hi=30.0,
@@ -116,13 +121,13 @@ fit_prob = FitProblem(
         FitParameter("ctx.a", initial=0.10, bounds=(0.06, 0.14)),
         FitParameter("ctx.b", initial=0.05, bounds=(0.025, 0.075)),
     ],
-    simulation_length=2500.0,
-    burn_in=500.0,
+    simulation_length=4000.0,
+    burn_in=1000.0,
     seed=42,
 )
 z0 = np.array([3.25, 22.0, 0.10, 0.05], dtype=np.float64)
 eval0 = fit_prob.evaluate(z0)
-print(f"FitProblem (PSDPearsonTarget) baseline loss={float(eval0.loss):.4f}")
+print(f"FitProblem (PSDPearsonTarget, voi=1 y1-only, 750>=512 samples) baseline loss={float(eval0.loss):.4f}")
 
 # Global nonlinear exploration over 1536 prior draws via C++ nb.sweep
 rng = np.random.default_rng(42)
@@ -167,7 +172,8 @@ print(
     f"SO best PSD loss={obj_ctrl[so_idx, 0]:.3f} (peak err={obj_ctrl[so_idx, 1]:.2f} Hz)"
 )
 
-fig_par = d23.plot_eeg_and_pareto(ctrl_feat, fe_feat, obj_ctrl, p_mask, so_idx, max_re_pareto)
+best_sim_feat = d23.compute_eeg_features(eeg_sim[so_idx], 250.0, nperseg=512)
+fig_par = d23.plot_eeg_and_pareto(ctrl_feat, fe_feat, obj_ctrl, p_mask, so_idx, max_re_pareto, best_sim_feat=best_sim_feat)
 plt.show()
 
 # %% [markdown]
@@ -192,7 +198,12 @@ print(f"NPE backend: {npe_res['backend']} | valid sims: {npe_res['n_valid']}/{n_
 for i, name in enumerate(d23.PARAM_NAMES):
     mc, sd_c = float(npe_res["samp_ctrl"][:, i].mean()), float(npe_res["samp_ctrl"][:, i].std())
     mf, sd_f = float(npe_res["samp_fe"][:, i].mean()), float(npe_res["samp_fe"][:, i].std())
-    print(f"  {name}: Control={mc:.4f} ± {sd_c:.4f} | FE={mf:.4f} ± {sd_f:.4f}")
+    cc, cf = float(npe_res["contraction_ctrl"][i]), float(npe_res["contraction_fe"][i])
+    oc, of = float(npe_res["oob_ctrl"][i]), float(npe_res["oob_fe"][i])
+    print(
+        f"  {name}: Control={mc:.4f} ± {sd_c:.4f} (std/prior={cc:.2f}, oob={oc:.1%}) | "
+        f"FE={mf:.4f} ± {sd_f:.4f} (std/prior={cf:.2f}, oob={of:.1%})"
+    )
 pi, pj = d23.strongest_corr_pair(npe_res["corr_ctrl"])
 print(
     f"Posterior corr(A, a): Control={npe_res['corr_ctrl'][0, 2]:+.3f} | FE={npe_res['corr_fe'][0, 2]:+.3f} | "

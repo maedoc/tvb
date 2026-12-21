@@ -255,6 +255,9 @@ def plot_empirical_propofol(
     ax2 = ax.twinx()
     ax2.plot(x, mean_fc, "s--", color="#ea580c", linewidth=1.6, label="Mean |FC|")
     ax2.set_ylabel("Mean |FC|", color="#ea580c")
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="best", frameon=False, fontsize=8)
     ax.grid(alpha=0.25)
 
     ax = axes[1, 0]
@@ -308,6 +311,9 @@ def plot_tvb_propofol_sweep(
     ax2 = ax.twinx()
     ax2.plot(esc_grid, sim_metrics["fcd_ks"], "^--", color="#0f766e", linewidth=1.8, label="KS vs wake FCD")
     ax2.set_ylabel("FCD KS distance vs wake", color="#0f766e")
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="best", frameon=False, fontsize=8)
     ax.set_title("Simulated FC Attenuation & FCD Divergence")
     ax.grid(alpha=0.25)
 

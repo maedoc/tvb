@@ -81,27 +81,33 @@ plt.show()
 # and FDT violation curve $V_{\mathrm{FDT}}(\tau)$ across all 15 Wake vs. N3 subjects,
 # comparing against both a **symmetrized $C_{\mathrm{eff}}$ null** and published Zenodo `iV-FDT` metrics.
 #
-# **Important interpretation note**: Heterogeneous intrinsic frequencies ($\omega_i \ne \omega_j$)
-# break detailed balance *even when $C_{\mathrm{eff}}$ is symmetrized*, yielding nonzero Hopf EPR and
-# $V_{\mathrm{FDT}}(\tau)$. Because the companion Zenodo N3 fits have nearly twice the frequency spread
-# ($\mathrm{std}(f_{\mathrm{N3}}) \approx 0.011$ Hz vs. $\mathrm{std}(f_{\mathrm{W}}) \approx 0.006$ Hz),
-# full Hopf EPR is larger in N3 than Wake — whereas **OU EPR** (which removes $\omega_i$ rotation) and the
-# **excess Hopf EPR above the symmetrized $C_{\mathrm{eff}}$ null** ($\Delta\Phi = \Phi - \Phi_{\mathrm{sym}}$)
-# both isolate directed $C_{\mathrm{eff}}$ asymmetry and align with published `I_var_tot_RMS` (**Wake > N3**).
+# **Important statistical & mechanistic note**: Heterogeneous intrinsic frequencies ($\omega_i \ne \omega_j$)
+# break detailed balance *even when $C_{\mathrm{eff}}$ is symmetrized*. At `n = 15`, directed `C_eff` metrics
+# (`epr_ou`, `epr_asym_excess`) trend `Wake > N3` but are **not statistically significant** (paired Wilcoxon
+# `p > 0.25`). Likewise, published `I_var_skew_RMS` is `< 1%` of `I_var_tot_RMS` (`p = 0.639`, n.s.), so the
+# published `I_var_tot_RMS` `Wake > N3` difference (`p = 0.0084`) is dominated (~99%) by symmetric
+# `I_var_sym_RMS` rather than directed `C_eff` skew asymmetry.
 
 # %%
 thermo = bb26.analyze_cohort_thermo(data)
 pub = data["global_metrics"]
 d_epr, p_epr = bb26.summarize_paired_stats(thermo["W"]["epr"], thermo["N3"]["epr"])
+d_epr_ou, p_epr_ou = bb26.summarize_paired_stats(thermo["W"]["epr_ou"], thermo["N3"]["epr_ou"])
+d_exc, p_exc = bb26.summarize_paired_stats(thermo["W"]["epr_asym_excess"], thermo["N3"]["epr_asym_excess"])
+d_iv_an, p_iv_an = bb26.summarize_paired_stats(thermo["W"]["iv_fdt"], thermo["N3"]["iv_fdt"])
 d_iv, p_iv = bb26.summarize_paired_stats(pub["W"]["I_var_tot_RMS"], pub["N3"]["I_var_tot_RMS"])
+d_skew, p_skew = bb26.summarize_paired_stats(pub["W"]["I_var_skew_RMS"], pub["N3"]["I_var_skew_RMS"])
+d_sym, p_sym = bb26.summarize_paired_stats(pub["W"]["I_var_sym_RMS"], pub["N3"]["I_var_sym_RMS"])
 d_asym, p_asym = bb26.summarize_paired_stats(thermo["W"]["ceff_asym"], thermo["N3"]["ceff_asym"])
 
 print(f"Wake vs N3 C_eff asymmetry : W={thermo['W']['ceff_asym'].mean():.4f} | N3={thermo['N3']['ceff_asym'].mean():.4f} | p={p_asym:.4f}")
-print(f"Wake vs N3 OU EPR (C_eff)  : W={thermo['W']['epr_ou'].mean():.4f} | N3={thermo['N3']['epr_ou'].mean():.4f} | SymEq={thermo['W']['epr_ou_sym_null'].mean():.2e}")
+print(f"Wake vs N3 OU EPR (C_eff)  : W={thermo['W']['epr_ou'].mean():.4f} | N3={thermo['N3']['epr_ou'].mean():.4f} | diff={d_epr_ou:+.4f} | p={p_epr_ou:.4f} (n.s.)")
 print(f"Wake vs N3 Hopf EPR (+ω)   : W={thermo['W']['epr'].mean():.4f} | N3={thermo['N3']['epr'].mean():.4f} | SymNull(W)={thermo['W']['epr_sym_null'].mean():.4f} | p={p_epr:.4f}")
-print(f"Hopf excess (EPR−SymNull)  : W={thermo['W']['epr_asym_excess'].mean():.4f} | N3={thermo['N3']['epr_asym_excess'].mean():.4f} (directed C_eff contribution: W > N3)")
-print(f"Wake vs N3 Analytical iV   : W={thermo['W']['iv_fdt'].mean():.4f} | N3={thermo['N3']['iv_fdt'].mean():.4f}")
+print(f"Hopf excess (EPR−SymNull)  : W={thermo['W']['epr_asym_excess'].mean():.4f} | N3={thermo['N3']['epr_asym_excess'].mean():.4f} | diff={d_exc:+.4f} | p={p_exc:.4f} (n.s.)")
+print(f"Wake vs N3 Analytical iV   : W={thermo['W']['iv_fdt'].mean():.4f} | N3={thermo['N3']['iv_fdt'].mean():.4f} | diff={d_iv_an:+.4f} | p={p_iv_an:.4f}")
 print(f"Published I_var_tot_RMS    : W={pub['W']['I_var_tot_RMS'].mean():.4f} | N3={pub['N3']['I_var_tot_RMS'].mean():.4f} | diff={d_iv:+.4f} | p={p_iv:.4f}")
+print(f"  -> I_var_skew_RMS (<1%)  : W={pub['W']['I_var_skew_RMS'].mean():.5f} | N3={pub['N3']['I_var_skew_RMS'].mean():.5f} | diff={d_skew:+.5f} | p={p_skew:.4f} (n.s.)")
+print(f"  -> I_var_sym_RMS (~99%)  : W={pub['W']['I_var_sym_RMS'].mean():.4f} | N3={pub['N3']['I_var_sym_RMS'].mean():.4f} | diff={d_sym:+.4f} | p={p_sym:.4f}")
 
 # Cross-check with TVB Linear (Ornstein-Uhlenbeck) model Jacobian (no rotational frequency terms)
 n_nodes = int(data["n_nodes"])
@@ -172,6 +178,7 @@ ic_pert[0, stim_idx, 0] = eps
 
 spont_traces = []
 resp_curves = {}
+fdt_eq_wake = None
 for lbl, c_mat, f_vec in cond_specs:
     net = build_suphopf_net(c_mat, f_vec, sigma=0.05, seed=42)
     sw_spont = nb.sweep(
@@ -180,35 +187,35 @@ for lbl, c_mat, f_vec in cond_specs:
         burn_in_ms=20.0,
         monitor_period_ms=0.5,
         initial_states=[ic_base],
-        seed=42,
+        seeds=[42],
         device="cpu",
-        **{"ctx.intra#0.a": np.array([1.0])},
     )
     spont_traces.append(np.asarray(sw_spont.tavg["ctx"][0, :, 0, :, 0], dtype=np.float64))
 
     sw_b = nb.sweep(
         net,
-        simulation_length=40.0,
+        simulation_length=25.0,
         burn_in_ms=0.0,
-        monitor_period_ms=0.5,
+        monitor_period_ms=0.05,
         initial_states=[ic_base],
-        seed=42,
+        seeds=[42],
         device="cpu",
-        **{"ctx.intra#0.a": np.array([1.0])},
     )
     sw_p = nb.sweep(
         net,
-        simulation_length=40.0,
+        simulation_length=25.0,
         burn_in_ms=0.0,
-        monitor_period_ms=0.5,
+        monitor_period_ms=0.05,
         initial_states=[ic_pert],
-        seed=42,
+        seeds=[42],
         device="cpu",
-        **{"ctx.intra#0.a": np.array([1.0])},
     )
     tb = np.asarray(sw_b.tavg["ctx"][0, :, 0, :, 0], dtype=np.float64)
     tp = np.asarray(sw_p.tavg["ctx"][0, :, 0, :, 0], dtype=np.float64)
-    resp_curves[lbl] = (tp[:, stim_idx] - tb[:, stim_idx]) / eps
+    r_self, fdt_eq = bb26.compute_simulated_fdt_response(tb, tp, eps=eps, stim_idx=stim_idx, sigma=0.05)
+    resp_curves[lbl] = r_self
+    if lbl == "Wake":
+        fdt_eq_wake = fdt_eq
 
 # Verify stock models.Linear also runs cleanly with exact zero-frequency equilibrium dynamics
 lin_model = models.Linear(gamma=np.array([-0.15]))
@@ -222,6 +229,6 @@ tra_stats = bb26.analyze_simulated_trajectories(
 for lbl, st in tra_stats.items():
     print(f"{lbl:10s} | TRA (INSIDEOUT)={st['tra']:.6f} | std(x)={st['std']:.4f}")
 
-t_resp = np.arange(len(next(iter(resp_curves.values())))) * 0.5
-fig_pert = bb26.plot_perturbation_and_tra(t_resp, resp_curves, tra_stats)
+t_resp = np.arange(len(next(iter(resp_curves.values())))) * 0.05
+fig_pert = bb26.plot_perturbation_and_tra(t_resp, resp_curves, tra_stats, fdt_eq_curve=fdt_eq_wake)
 plt.show()

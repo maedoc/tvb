@@ -35,7 +35,7 @@
 # |---|---|---|
 # | Empirical atlas | OMEGA resting-state MEG (`NaturalFreq.nii`, 128 subj, 10 mm grid) | **Exact live NIfTI-1 files** parsed via pure Python `struct` (no `nibabel`) + `aal_voxel_label_10mm.mat` (40 reduced AAL ROIs) |
 # | Manuscript figures | Published NeuroImage figs | **Not copied** — empirical projections plotted directly from `NaturalFreq.nii` + 95% CIs |
-# | Generative TVB model | Empirical k-means spectral atlas | Explicit 76-region TVB `models.JansenRit` (homogeneous vs. time-constant-graded) + `monitors.MEG.from_region_gain` |
+# | Generative TVB model | Empirical k-means spectral atlas | Explicit 76-region TVB `models.JansenRit` (prescribed time-rescaling check) + `monitors.MEG.from_region_gain` (unipolar `1/r²` spatial smoother) |
 # | Spectral metrics | Peak natural frequencies + 95% CI | `tvb.analyzers.spectral.{compute_welch_psd, compute_peak_frequency}` on cortical sources & MEG sensors |
 
 # %% [markdown]
@@ -80,9 +80,7 @@ plt.show()
 # %% [markdown]
 # ## 2. Homogeneous vs. Time-Constant-Graded `JansenRit` + `monitors.MEG.from_region_gain`
 #
-# We map the 40 empirical AAL ROI natural frequencies onto the 76-region TVB connectome (`Connectivity.from_file()`), build a 48-sensor upper-hemisphere MEG leadfield, and compare:
-# 1. **Homogeneous `JansenRit`**: uniform $(a_0, b_0) = (0.10, 0.05)\text{ ms}^{-1}$ across all 76 regions.
-# 2. **Time-constant-graded `JansenRit`**: $(a_i, b_i) = s_i (a_0, b_0)$ scaled to the empirical target frequency $f_i^{\mathrm{atlas}}$, while preserving identical inter-regional coupling and structural delays.
+# We rotate TVB's `connectivity_76` centres `(PA, RL, IS)` into MNI `(LR, PA, IS)` order (`x_mni = -y_tvb, y_mni = x_tvb, z_mni = z_tvb`), map the 40 reduced AAL ROI natural frequencies (note: `aal_voxel_label_10mm.mat` merges L+R homologues, and the wide frontal CI reflects bimodal delta/beta clustering across subjects), and build a 48-sensor spherical-cap unipolar `1/r²` spatial smoother. Because $(a_i, b_i, A_i, B_i)$ are scaled directly by $f_i^{\mathrm{atlas}}/f_{\mathrm{ref}}$, the high correlation ($r \approx 0.99$) is a **prescribed time-rescaling consistency check** verifying whether inter-regional coupling preserves local resonances—not an out-of-sample prediction.
 
 # %%
 conn = Connectivity.from_file()
@@ -161,12 +159,12 @@ r_grad = float(pearsonr(target_f, grad_peaks).statistic) if np.std(grad_peaks) >
 mae_hom = float(np.mean(np.abs(hom_peaks - target_f)))
 mae_grad = float(np.mean(np.abs(grad_peaks - target_f)))
 
-print(f"Homogeneous JansenRit -> r={r_hom:+.3f} | MAE={mae_hom:.2f} Hz | std={hom_peaks.std():.2f} Hz")
-print(f"Graded JansenRit      -> r={r_grad:+.3f} | MAE={mae_grad:.2f} Hz | range=[{grad_peaks.min():.1f}, {grad_peaks.max():.1f}] Hz")
+print(f"Homogeneous JansenRit (uniform)       -> r={r_hom:+.3f} | MAE={mae_hom:.2f} Hz | std={hom_peaks.std():.2f} Hz")
+print(f"Graded JansenRit (prescribed scaling) -> r={r_grad:+.3f} | MAE={mae_grad:.2f} Hz | range=[{grad_peaks.min():.1f}, {grad_peaks.max():.1f}] Hz")
 print(
-    f"MEG 48-sensor peaks   -> median={np.median(meg_peaks):.1f} Hz | "
+    f"MEG 48-sensor peaks (unipolar 1/r²)   -> median={np.median(meg_peaks):.1f} Hz | "
     f"range=[{meg_peaks.min():.1f}, {meg_peaks.max():.1f}] Hz "
-    "(unipolar 1/r² mixing compresses sensor peaks toward slow 2–3.5 Hz)"
+    "(in-phase scalar mixing is dominated by slow high-amplitude frontal delta nodes)"
 )
 
 fig_tvb = cp.plot_tvb_natural_freq_reproduction(

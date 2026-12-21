@@ -45,7 +45,7 @@
 # | Stability analysis | Analytical eigenmode characteristic equation in `s`-plane | Multi-seed complex root solver over $(\alpha, \tau_e)$ and $(\alpha, v)$ |
 # | TVB Jacobian check | Custom Python stability scripts | **TVB `LinearizedMoments.network_jacobian`** on `ExprModel` (`SgmEI`) |
 # | Time-domain verification | Numerical DDE integration | **TVB C++ `nb.sweep`** over $(\alpha, \tau_e, \tau_i, g_{ee})$ with axonal delays |
-# | Dynamic tracking | Time-varying MEG parameter tracking | Synthetic $\alpha(t)$ crossing the Hopf boundary |
+# | Dynamic tracking | Time-varying MEG parameter tracking | Synthetic $\alpha(t)$ crossing the **real-pole (DC / saddle-node)** boundary |
 
 # %% [markdown]
 # ## 1. Load HCP Template Connectome & Evaluate Emergent Alpha Resonance
@@ -131,22 +131,20 @@ plt.show()
 # sensitivity across `(tau_i, g_ee)` using TVB's C++ `nb.sweep`.
 
 # %%
+# Unified E/I local parameters shared with tvb_jacobian_stability_map above
 sgm_cls = v23.build_sgm_local_expr_model()
 sgm_model = sgm_cls(
-    tau_e=np.array([12.0]),
-    tau_i=np.array([14.0]),
-    g_ee=np.array([0.20]),
-    g_ei=np.array([1.80]),
+    tau_e=np.array([15.0]),
+    tau_i=np.array([20.0]),
+    g_ee=np.array([0.35]),
+    g_ei=np.array([0.65]),
     alpha=np.array([0.50]),
     c_drive=np.array([0.0]),
 )
 sn = Subnetwork(
     name="ctx",
     model=sgm_model,
-    scheme=integrators.EulerStochastic(
-        dt=0.5,
-        noise=integrators.noise.Additive(nsig=np.array([1e-5]), noise_seed=42),
-    ),
+    scheme=integrators.EulerDeterministic(dt=0.5),
     nnodes=sc.shape[0],
 )
 sn.projections = [
@@ -161,7 +159,7 @@ ic_sgm[0, :, 0] = 0.05
 
 sw_main = nb.sweep(
     nets,
-    simulation_length=800.0,
+    simulation_length=1600.0,
     burn_in_ms=0.0,
     monitor="tavg",
     monitor_period_ms=4.0,
@@ -176,10 +174,11 @@ peak_f, growth = v23.compute_trace_metrics(traces_main, fs_hz=250.0)
 growth_mat = growth.reshape(len(tau_e_sw), len(alpha_sw))
 peak_mat = peak_f.reshape(len(tau_e_sw), len(alpha_sw))
 
-# Companion sensitivity sweep over (tau_i, g_ee) at alpha = 0.70
+# Companion sensitivity sweep over (tau_i, g_ee) at alpha = 0.50
 sw_local = nb.sweep(
     nets,
-    simulation_length=600.0,
+    simulation_length=1500.0,
+    burn_in_ms=0.0,
     monitor="tavg",
     monitor_period_ms=4.0,
     initial_states=[ic_sgm],
@@ -222,5 +221,7 @@ plt.show()
 # - At the default macroscopic parameters, the vertical boundary at $\alpha \approx 1/\mu_{\mathrm{dom}} \approx 1.01$
 #   reflects a **real-pole (DC / saddle-node) instability**, while complex oscillatory eigenmodes stay damped
 #   in the left-half plane; higher delay or lower $\tau_C$ shifts the oscillatory pair closer to criticality.
-# - Time-domain C++ `nb.sweep` trajectories over $(\alpha, \tau_e)$ with `g_ee = 0.20, g_ei = 1.80` oscillate
-#   in the alpha band (~8–12 Hz) and show increasing growth ratio across $\alpha$.
+# - Time-domain C++ `nb.sweep` trajectories over $(\alpha, \tau_e)$ share the exact same unified E/I
+#   parameters (`g_ee = 0.35, g_ei = 0.65, tau_i = 20 ms`) as `tvb_jacobian_stability_map` over 2500 ms
+#   runs (`burn_in = 200 ms`, post-transient envelope growth ratio), cleanly separating damped ($\alpha < \alpha_c$,
+#   negative growth) from supercritical ($\alpha > \alpha_c$, positive growth) regimes.

@@ -78,8 +78,8 @@ def _build_area_indices() -> Tuple[List[str], List[np.ndarray]]:
     return names, groups
 
 
-def _prepare_normalized_matrices(wb_raw: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Scale weights to [0, 1], form row-normalized incoming matrix w_norm and deg_w."""
+def _prepare_normalized_matrices(wb_raw: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Scale weights to [0, 1], form row-normalized incoming matrix w_norm, deg_w, and r(deg_w, k_bin)."""
     wb = np.asarray(wb_raw, dtype=np.float64).copy()
     np.fill_diagonal(wb, 0.0)
     span = float(wb.max() - wb.min())
@@ -87,8 +87,13 @@ def _prepare_normalized_matrices(wb_raw: np.ndarray) -> Tuple[np.ndarray, np.nda
         wb = (wb - wb.min()) / span
     w_in = wb.T.copy()
     deg_w = w_in.sum(axis=1)
+    # Compare weighted incoming degree vs binary undirected degree (used in paper's tES_Adaptive.py).
+    a_bin = ((wb + wb.T) > 0.0).astype(np.float64)
+    np.fill_diagonal(a_bin, 0.0)
+    k_bin = a_bin.sum(axis=1)
+    r_deg_kbin = float(np.corrcoef(deg_w, k_bin)[0, 1]) if np.std(deg_w) > 0 and np.std(k_bin) > 0 else 0.0
     w_norm = np.divide(w_in, deg_w[:, None], out=np.zeros_like(w_in), where=deg_w[:, None] > 0)
-    return wb, w_norm, deg_w
+    return wb, w_norm, deg_w, r_deg_kbin
 
 
 def _synthetic_fallback() -> Dict[str, object]:
@@ -105,12 +110,13 @@ def _synthetic_fallback() -> Dict[str, object]:
         cursor += count
     sparse_lr = rng.exponential(scale=0.6, size=(n, n)) * (rng.random((n, n)) < 0.05)
     wb_raw += sparse_lr
-    wb, w_norm, deg_w = _prepare_normalized_matrices(wb_raw)
+    wb, w_norm, deg_w, r_deg_kbin = _prepare_normalized_matrices(wb_raw)
     area_names, area_groups = _build_area_indices()
     return {
         "weights": wb,
         "w_norm": w_norm,
         "deg_w": deg_w,
+        "r_deg_kbin": r_deg_kbin,
         "labels": [f"R{i}" for i in range(n)],
         "area_names": area_names,
         "area_groups": area_groups,
@@ -130,12 +136,13 @@ def load_ranjan2024_data(synthetic: bool = False) -> Dict[str, object]:
             lab_i, ipsi = _read_labeled_csv(zf, f"{MBN_BASE}/ipsilateral_original_conn_filtered.csv")
             lab_c, contra = _read_labeled_csv(zf, f"{MBN_BASE}/contralateral_original_conn_filtered.csv")
         wb_raw = np.block([[ipsi, contra], [contra, ipsi]])
-        wb, w_norm, deg_w = _prepare_normalized_matrices(wb_raw)
+        wb, w_norm, deg_w, r_deg_kbin = _prepare_normalized_matrices(wb_raw)
         area_names, area_groups = _build_area_indices()
         return {
             "weights": wb,
             "w_norm": w_norm,
             "deg_w": deg_w,
+            "r_deg_kbin": r_deg_kbin,
             "labels": [f"L-{s}" for s in lab_i] + [f"R-{s}" for s in lab_c],
             "area_names": area_names,
             "area_groups": area_groups,
@@ -158,7 +165,7 @@ def build_tes_expr_model_class() -> type:
         params={
             "omega": 0.0,
             "lam_0": 15.0,
-            "alpha": 0.04,
+            "alpha": 0.06,
             "beta": 0.8,
             "deg_w": 1.0,
             "k_tr": 20.0,
@@ -166,10 +173,12 @@ def build_tes_expr_model_class() -> type:
         intermediates=[
             ("r_loc", "sqrt(c_cos*c_cos + c_sin*c_sin + 1e-12)"),
             ("k_sin", "deg_w * (cos(theta)*c_sin - sin(theta)*c_cos)"),
+            # Clamp excitability bath >= 0 so strong depletion cannot trigger repulsive coupling.
+            ("lam_eff", "max(lam, 0.0)"),
         ],
         equations={
-            "theta": "omega + lam * r_loc * k_sin",
-            "lam": "alpha * (lam_0 - lam) - beta * r_loc",
+            "theta": "omega + lam_eff * r_loc * k_sin",
+            "lam": "alpha * (lam_0 - lam) - beta * r_loc * (lam_eff / (lam_eff + 0.05))",
             "ct": "k_tr * (cos(theta) - ct)",
             "st": "k_tr * (sin(theta) - st)",
         },
@@ -388,7 +397,7 @@ def plot_connectome_and_bifurcation(
         axes[1].plot(lam0, r_end[bi], marker="o", ms=4.5, lw=1.8, color=colors[bi], label=rf"$\beta$={b_val:.2f}")
     axes[1].set_xlabel(r"Baseline excitability $\lambda_0$")
     axes[1].set_ylabel(r"Steady-state Kuramoto $R$")
-    axes[1].set_title("Explosive Synchronization Transition (426 Nodes)")
+    axes[1].set_title("Fixed-IC Synchronization Crossover (426 Nodes)")
     axes[1].legend(fontsize=8)
     axes[1].set_ylim(0.0, 1.0)
 

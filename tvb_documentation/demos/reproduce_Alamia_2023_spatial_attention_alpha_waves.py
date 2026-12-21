@@ -36,9 +36,9 @@
 # | Aspect | Alamia et al. (2023) | This Demo |
 # |---|---|---|
 # | Empirical wave data | `dataWavesAttention.mat` (`14×45×13×5×16`, 16 subj) | **Exact live OSF download** (16.0 MB) folded via `prepareWaves.m` logic |
-# | Behavioral data | `outputBehavioral.mat` (16 subj × 10 blocks) | **Exact live OSF download** (144 KB) summarizing detection accuracy & RT |
-# | Bilateral model | Conceptual two-hemisphere predictive coding | Explicit two-hemisphere TVB `mosaic` (`left_hem` + `right_hem`, `intra` FW/BW + `inter` callosal delays) + symmetric EEG leadfield projection (`TemporalAverage` on C++ backend) |
-# | Wave analyzers | 2D-FFT FW/BW power vs. shuffled null (dB) | Windowed 2D-FFT log-ratio + `tvb.analyzers.waves.{detect_phase_waves, information_cascade}` + `spectral.compute_peak_frequency` |
+# | Behavioral data | `outputBehavioral.mat` (16 subj × 10 blocks) | **Exact live OSF download** (144 KB) reporting accuracy & block duration (`timeResponse` holds `GetSecs()` wall-clock timestamps, not RT) |
+# | Bilateral model | Conceptual two-hemisphere predictive coding | Explicit two-hemisphere TVB `mosaic` (`left_hem` + `right_hem`, `intra` FW/BW + `inter` callosal delays; `tau=14 ms`, `damp=0.40`, `k_fb=1.05`, `g_base=0.45`, `g_cal=0.08`, `d=12 ms`, `d_cal=25 ms`) + symmetric EEG leadfield projection (`TemporalAverage` on C++ backend) |
+# | Wave analyzers | 2D-FFT FW/BW power vs. shuffled null (dB) | Windowed 2D-FFT log-ratio + adjacent-channel circular phase-gradient speed (`mm/s`) + `tvb.analyzers.waves.information_cascade` + `spectral.compute_peak_frequency` |
 
 # %% [markdown]
 # ## 1. Empirical Lateralized Alpha-Band Traveling Waves & Behavior (Figs. 2–3)
@@ -60,23 +60,26 @@ from paper_reproductions import alamia2023 as a23
 ds = a23.load_alamia2023_dataset(seed=42)
 emp = a23.summarize_empirical_attention(ds)
 acc_pct = 100.0 * np.nanmean(ds["behav_perf"]) / 60.0
-rt_med = float(np.nanmedian(ds["behav_rt_ms"]))
+dur_med = float(np.nanmedian(ds["behav_block_dur_s"]))
 print(
     f"Synthetic fallback: {ds['is_synthetic']} | "
     f"fwdBLeft shape={ds['fwdBLeft'].shape} | "
-    f"behavior mean acc={acc_pct:.1f}% | median RT={rt_med:.0f} ms"
+    f"behavior: 600 trials/subj, mean acc={acc_pct:.1f}%, median block dur={dur_med:.0f} s "
+    f"(trial RT unavailable: timeResponse stores GetSecs() timestamps)"
 )
 print(
-    f"Empirical centered alpha (8–12 Hz) [dB]: "
-    f"Contra FW={np.nanmean(emp['contra_fw']):+.3f} vs. Ipsi FW={np.nanmean(emp['ipsi_fw']):+.3f} | "
-    f"Contra BW={np.nanmean(emp['contra_bw']):+.3f} vs. Ipsi BW={np.nanmean(emp['ipsi_bw']):+.3f}"
+    f"Empirical centered alpha (8–12 Hz) [dB] (pair-centering enforces ipsi = -contra): "
+    f"Contra FW={np.nanmean(emp['contra_fw']):+.4f} vs. Ipsi FW={np.nanmean(emp['ipsi_fw']):+.4f} "
+    f"(paired t={emp['fw_ttest_t']:+.2f}, p={emp['fw_ttest_p']:.3f}) | "
+    f"Contra BW={np.nanmean(emp['contra_bw']):+.4f} vs. Ipsi BW={np.nanmean(emp['ipsi_bw']):+.4f} "
+    f"(paired t={emp['bw_ttest_t']:+.2f}, p={emp['bw_ttest_p']:.3f})"
 )
 
 fig_emp = a23.plot_empirical_attention(emp, ds["behav_perf"], is_synthetic=bool(ds["is_synthetic"]))
 plt.show()
 
 # %% [markdown]
-# ## 2. Two-Hemisphere TVB `mosaic` Predictive-Coding Model (`intra` + `inter` + `monitors.EEG`)
+# ## 2. Two-Hemisphere TVB `mosaic` Predictive-Coding Model (`TemporalAverage` + EEG Leadfield Projection)
 #
 # We explicitly construct two 7-level `Subnetwork` hemispheres (`left_hem` and `right_hem`) using `ExprModel.from_equations`, couple each hemisphere hierarchically with directed 12 ms delayed `intra` projections (`FW: Oz→Fz`, `BW: Fz→Oz`), connect homotopic cortical levels across the corpus callosum via `inter(..., lengths=25 mm)`, and project both strips from `monitors.TemporalAverage` through symmetric Gaussian EEG leadfields.
 
@@ -84,7 +87,7 @@ plt.show()
 BilateralPC = ExprModel.from_equations(
     "BilateralPC",
     state_vars=["y", "e"],
-    params={"tau": 19.0, "damp": 0.40, "k_fb": 1.05, "drive": 0.0},
+    params={"tau": 14.0, "damp": 0.40, "k_fb": 1.05, "drive": 0.0},
     equations={
         "y": "(-damp * y + e + c_1 + drive) / tau",
         "e": "(-damp * e - k_fb * y + c_0) / tau",
@@ -110,7 +113,7 @@ eeg_gain_hemi = a23.build_hemisphere_eeg_gain(n_levels=n_levels, sigma=0.70)
 
 def _make_hemi(name: str, seed: int) -> Subnetwork:
     mdl = BilateralPC(
-        tau=np.full(n_levels, 16.5),
+        tau=np.full(n_levels, 14.0),
         damp=np.full(n_levels, 0.40),
         k_fb=np.full(n_levels, 1.05),
         drive=np.zeros(n_levels),
@@ -142,6 +145,8 @@ def run_bilateral_attention(
     lh_fw, lh_bw = g_base * (1.0 + b), g_base * (1.0 - b)
     rh_fw, rh_bw = g_base * (1.0 - b), g_base * (1.0 + b)
 
+    # In mosaic ExprModel cvar ordering: target_cvar="y" binds to c_0 (entering e),
+    # and target_cvar="e" binds to c_1 (entering y), preserving the Markdown equations.
     lh.projections = [
         intra(lh, "y", "y", weights=w_fw, lengths=d_intra, cv=1.0, coupling=Linear(a=lh_fw)),
         intra(lh, "y", "e", weights=w_bw, lengths=d_intra, cv=1.0, coupling=Linear(a=lh_bw)),
@@ -172,12 +177,14 @@ rh_res = a23.analyze_hemisphere_wave(rh_eeg, fs_hz=fs_sim)
 print(
     f"Attend Right (cue_bias=+0.55) | "
     f"Left Hem (contra): peak={lh_res['peak_f_hz']:.2f} Hz, LR={lh_res['fft']['alpha_lr_db']:+.2f} dB, "
-    f"coh={lh_res['direction_coherence']:.2f}, v_x={lh_res['v_x']:+.2f}"
+    f"dphi={lh_res['dphi_rad']:+.3f} rad, coh={lh_res['direction_coherence']:.2f}, "
+    f"v={lh_res['v_mm_s']:+.1f} mm/s, casc1={lh_res['cascade'][0]:.3f}"
 )
 print(
     f"Attend Right (cue_bias=+0.55) | "
     f"Right Hem (ipsi):  peak={rh_res['peak_f_hz']:.2f} Hz, LR={rh_res['fft']['alpha_lr_db']:+.2f} dB, "
-    f"coh={rh_res['direction_coherence']:.2f}, v_x={rh_res['v_x']:+.2f}"
+    f"dphi={rh_res['dphi_rad']:+.3f} rad, coh={rh_res['direction_coherence']:.2f}, "
+    f"v={rh_res['v_mm_s']:+.1f} mm/s, casc1={rh_res['cascade'][0]:.3f}"
 )
 
 # %% [markdown]

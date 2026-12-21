@@ -40,9 +40,9 @@
 # | Aspect | Shafiei et al. (2023) | This Demo |
 # |---|---|---|
 # | Empirical data | HCP resting-state MEG `hctsa` (6,880 features) + 18 PET receptors + 27 microstructural maps (Schaefer-100/400) | Live cached Schaefer-100 `avg_hctsafeat_schaefer100.npy`, `receptor_data_scale100.csv`, `all_microsc_schaefer100.npy` |
-# | Connectome | Schaefer-100 / 400 cortical parcels | TVB bundled `connectivity_68.zip` (DK-68) with hemispheric nearest-rank map resampling |
-# | Dynamics features | Full `hctsa` library + spatial-autocorrelation-preserving spin nulls | TVB `analyzers.spectral` (`compute_welch_psd`, `detrend_one_over_f`, `compute_bandpower`, `compute_peak_frequency`) & `analyzers.complexity` (`compute_spectral_entropy`, `compute_lzc`) |
-# | Forward model | HCP individual MEG source reconstruction (LCMV) | `monitors.MEG.from_region_gain` (32-sensor dipole-weighted helmet proxy) + `TemporalAverage` |
+# | Connectome | Schaefer-100 / 400 cortical parcels | TVB bundled `connectivity_68.zip` (DK-68) with **within-hemisphere MNI centroid matching** (`Schaefer_100_centres.txt`, mean distance ≈ 11 mm) |
+# | Dynamics features | Full `hctsa` library + spatial-autocorrelation-preserving spin nulls | TVB `analyzers.spectral` (`compute_welch_psd`, `detrend_one_over_f`, `compute_bandpower`, `compute_peak_frequency`) & `analyzers.complexity` (`compute_spectral_entropy`, `compute_lzc` at 100 Hz) |
+# | Forward model | HCP individual MEG source reconstruction (LCMV) | `monitors.MEG.from_region_gain` (32-sensor Biot-Savart `1/r³` radial-dipole helmet proxy) + `TemporalAverage` |
 
 # %% [markdown]
 # ## 1. Empirical Resting-State MEG `hctsa` vs. PET Receptor & Micro-Architecture Maps (Figs. 1–4)
@@ -82,6 +82,12 @@ print(
 print(f"hctsa PC1 variance explained: {100.0 * pca['var_exp'][0]:.1f}% | PC2: {100.0 * pca['var_exp'][1]:.1f}%")
 print("Top 5 PET receptors vs hctsa PC1:", [(k, round(r, 3)) for k, r, _ in rec_corrs[:5]])
 print("Top 5 micro-arch maps vs hctsa PC1:", [(k, round(r, 3)) for k, r, _ in micro_corrs[:5]])
+if "perm_en" in emp_feats and "ac1" in emp_feats:
+    print(
+        f"Empirical hctsa anchors vs PC1: AC_1 r={pearsonr(pc1, emp_feats['ac1']).statistic:+.3f} | "
+        f"EN_PermEn r={pearsonr(pc1, emp_feats['perm_en']).statistic:+.3f} "
+        "(negative r(entropy, PC1) = higher-myelin sensory cortex is more rhythmic)"
+    )
 
 fig_emp = sh.plot_empirical_overview(pc1, pca["var_exp"], rec_corrs, micro_corrs, ds["is_synthetic"])
 plt.show()
@@ -96,17 +102,22 @@ dk68 = data_utils.load_dk68_connectome(speed_m_s=10.0)
 w_sc = dk68["weights"]
 lengths_mm = dk68["lengths_mm"]
 n_nodes = w_sc.shape[0]
-emp_pc1_68 = sh.map_schaefer100_to_dk68(pc1)
-rec_axis_68 = np.clip(sh.map_schaefer100_to_dk68(rec_pc1), -2.2, 2.2)
-meg_gain = sh.build_meg_leadfield(dk68["centres"], n_sensors=32, seed=42)
+emp_pc1_68, map_dist_mm = sh.map_schaefer100_to_dk68(pc1, ds["schaefer_centres"], dk68["centres"])
+rec_axis_68, _ = sh.map_schaefer100_to_dk68(rec_pc1, ds["schaefer_centres"], dk68["centres"])
+rec_axis_68 = np.clip(rec_axis_68, -2.2, 2.2)
+meg_gain = sh.build_meg_leadfield(dk68["centres"], n_sensors=32)
+print(f"Centroid-aligned Schaefer-100 -> DK-68 mean nearest-neighbor distance: {map_dist_mm:.1f} mm")
 
-def run_jansen_rit_meg(s_rec: float, sim_ms: float = 12000.0, burn_ms: float = 2000.0, seed: int = 42):
-    b_amp = np.clip(22.0 * (1.0 + s_rec * rec_axis_68), 10.0, 38.0)
-    b_rate = np.clip(0.05 * (1.0 - 0.35 * s_rec * rec_axis_68), 0.025, 0.085)
+def run_jansen_rit_meg(s_rec: float, sim_ms: float = 9000.0, burn_ms: float = 2000.0, seed: int = 42):
+    # Uniform time-rescaling s_0=1.65 (preserving A/a, B/b) centers baseline JansenRit near ~9.2 Hz alpha
+    # (unscaled mu=0.22 oscillates near ~5.8 Hz under TVB's stochastic defaults).
+    s0 = 1.65
+    b_amp = np.clip(22.0 * (1.0 + s_rec * rec_axis_68), 10.0, 38.0) * s0
+    b_rate = np.clip(0.05 * (1.0 - 0.35 * s_rec * rec_axis_68), 0.025, 0.085) * s0
     jr_model = models.JansenRit(
-        A=np.full(n_nodes, 3.25),
+        A=np.full(n_nodes, 3.25 * s0),
         B=b_amp,
-        a=np.full(n_nodes, 0.1),
+        a=np.full(n_nodes, 0.1 * s0),
         b=b_rate,
         mu=np.full(n_nodes, 0.22),
         variables_of_interest=("y0", "y1", "y2"),
@@ -160,7 +171,7 @@ print(f"Simulated LFP shape: {lfp_het.shape} | MEG sensor shape: {meg_het.shape}
 # %% [markdown]
 # ## 3. Spectral & Complexity Sweep Comparing Homogeneous vs. Receptor-Modulated Networks
 #
-# We evaluate TVB's native `analyzers.spectral` (`compute_welch_psd`, `detrend_one_over_f`, `compute_bandpower`, `compute_peak_frequency`) and `analyzers.complexity` (`compute_spectral_entropy`, `compute_lzc`) across a sweep of receptor heterogeneity strengths $s_{\mathrm{rec}}$. Note that strong inhibitory receptor modulation ($B_j, b_j$) shifts the mean `JansenRit` resonance downward into the theta band (~5 Hz), so both theta (4–8 Hz) and alpha (8–13 Hz) bands are shaded in the sensor-space PSD panel.
+# We evaluate TVB's native `analyzers.spectral` (`compute_welch_psd`, `detrend_one_over_f`, `compute_bandpower`, `compute_peak_frequency`) and `analyzers.complexity` (`compute_spectral_entropy`, and `compute_lzc` subsampled at 100 Hz) across a sweep of receptor heterogeneity strengths $s_{\mathrm{rec}}$. Notice that **negative** `r(spec_ent, emp_pc1)` matches the empirical sign (`r(PC1, EN_PermEn) = -0.830`), because high-myelin sensory cortex is more rhythmic and lower-entropy than association cortex. Both Fig. 2b and Fig. 2c use identical `9 s` runs (`7 s` post-burn-in).
 
 # %%
 from tvb.analyzers import spectral as tvb_spec
@@ -174,7 +185,7 @@ sweep_s = np.array([0.0, 0.08, 0.16, 0.22, 0.30])
 sweep_r_ent = np.zeros(len(sweep_s))
 sweep_r_lzc = np.zeros(len(sweep_s))
 for idx, s_val in enumerate(sweep_s):
-    lfp_i, _ = run_jansen_rit_meg(s_rec=float(s_val), sim_ms=9000.0, burn_ms=2000.0, seed=42 + idx)
+    lfp_i, _ = run_jansen_rit_meg(s_rec=float(s_val), sim_ms=9000.0, burn_ms=2000.0, seed=42)
     feat_i = sh.extract_spectral_complexity_features(lfp_i, fs_hz)
     sweep_r_ent[idx] = float(pearsonr(emp_pc1_68, feat_i["spec_ent"]).statistic)
     sweep_r_lzc[idx] = float(pearsonr(emp_pc1_68, feat_i["lzc"]).statistic)

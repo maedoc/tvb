@@ -39,6 +39,7 @@ SHAFIEI_FILES = {
     "all_microsc_schaefer100.npy": "schaefer100/all_microsc_schaefer100.npy",
     "all_microsc_labels.npy": "schaefer100/all_microsc_labels.npy",
     "hctsafeatID_schaefer100.txt": "schaefer100/hctsafeatID_schaefer100.txt",
+    "Schaefer_100_centres.txt": "SchaeferParcellation/Schaefer_100_centres.txt",
     "ops_modified.txt": "ops_modified.txt",
 }
 MEG_BANDS = {
@@ -81,10 +82,24 @@ def _load_feature_names(sdir: pathlib.Path) -> List[str]:
     return [ops[i - 1] if 1 <= i <= len(ops) else f"op_{i}" for i in ids]
 
 
+def _load_schaefer_centres(path: pathlib.Path) -> np.ndarray:
+    coords: List[List[float]] = []
+    for ln in path.read_text(encoding="utf-8").splitlines():
+        toks = ln.split()
+        if len(toks) >= 4:
+            coords.append([float(toks[1]), float(toks[2]), float(toks[3])])
+    return np.asarray(coords, dtype=np.float64)
+
+
 def _synthetic_shafiei_dataset(seed: int = 42) -> Dict[str, object]:
     rng = np.random.default_rng(seed)
     n_parc, n_feat = 100, 200
     axis = np.linspace(-1.5, 1.5, n_parc)
+    s_centres = np.column_stack([
+        np.concatenate([rng.uniform(-55, -5, 50), rng.uniform(5, 55, 50)]),
+        rng.uniform(-80, 55, n_parc),
+        rng.uniform(-20, 65, n_parc),
+    ])
     hctsa = axis[None, :] * rng.normal(0.8, 0.3, (n_feat, 1)) + 0.6 * rng.standard_normal(
         (n_feat, n_parc)
     )
@@ -104,6 +119,7 @@ def _synthetic_shafiei_dataset(seed: int = 42) -> Dict[str, object]:
         "receptor_names": rec_names,
         "microsc": micro,
         "microsc_labels": micro_names,
+        "schaefer_centres": s_centres,
         "is_synthetic": True,
     }
 
@@ -126,6 +142,7 @@ def load_shafiei_dataset(seed: int = 42) -> Dict[str, object]:
             "microsc_labels": np.array(
                 [str(x) for x in np.load(sdir / "all_microsc_labels.npy", allow_pickle=True)]
             ),
+            "schaefer_centres": _load_schaefer_centres(sdir / "Schaefer_100_centres.txt"),
             "is_synthetic": False,
         }
     except Exception as exc:
@@ -180,39 +197,54 @@ def orient_pc1_with_myelin(
     return pc1
 
 
-def map_schaefer100_to_dk68(values_100: np.ndarray) -> np.ndarray:
-    """Resample hemispheric Schaefer-100 map (50 LH + 50 RH) onto DK-68 (34 RH + 34 LH)."""
+def map_schaefer100_to_dk68(
+    values_100: np.ndarray,
+    schaefer_centres: np.ndarray,
+    dk68_centres: np.ndarray,
+) -> Tuple[np.ndarray, float]:
+    """Map Schaefer-100 (0..49 LH, 50..99 RH) onto DK-68 (0..33 RH, 34..67 LH) by MNI centroid.
+
+    TVB ``connectivity_68.zip`` stores ``(AP, RL, IS)`` coordinates; rotate to MNI ``(LR, PA, IS)``
+    and affine-align each hemisphere onto the empirical Schaefer-100 centroids.
+    """
     v = np.asarray(values_100, dtype=np.float64)
-    lh_100, rh_100 = v[:50], v[50:]
-    src = np.linspace(0.0, 1.0, 50)
-    dst = np.linspace(0.0, 1.0, 34)
-    # TVB connectivity_68.zip orders right hemisphere first (0..33), then left (34..67).
-    rh_68 = np.interp(dst, src, rh_100)
-    lh_68 = np.interp(dst, src, lh_100)
-    return _zscore_1d(np.concatenate([rh_68, lh_68]))
+    d_raw = np.asarray(dk68_centres, dtype=np.float64)
+    s_xyz = np.asarray(schaefer_centres, dtype=np.float64)
+    d_mid = d_raw.mean(axis=0)
+    d_mni = np.column_stack([-(d_raw[:, 1] - d_mid[1]), -(d_raw[:, 0] - d_mid[0]), d_raw[:, 2] - d_mid[2]])
+    out = np.empty(d_raw.shape[0], dtype=np.float64)
+    nn_dists: List[np.ndarray] = []
+    # Match right hemisphere (DK 0..33 <-> Schaefer 50..99), then left (DK 34..67 <-> Schaefer 0..49).
+    for sl_d, sl_s in ((slice(0, 34), slice(50, 100)), (slice(34, 68), slice(0, 50))):
+        dm = d_mni[sl_d]
+        sm = s_xyz[sl_s]
+        dm_fit = (dm - dm.mean(axis=0)) / np.maximum(dm.std(axis=0), 1e-6) * sm.std(axis=0) + sm.mean(axis=0)
+        dists = np.linalg.norm(dm_fit[:, None, :] - sm[None, :, :], axis=-1)
+        nn = np.argmin(dists, axis=1)
+        out[sl_d] = v[sl_s][nn]
+        nn_dists.append(dists[np.arange(len(nn)), nn])
+    return _zscore_1d(out), float(np.concatenate(nn_dists).mean())
 
 
-def build_meg_leadfield(centres_mm: np.ndarray, n_sensors: int = 32, seed: int = 42) -> np.ndarray:
-    """Construct a smooth tangential MEG-like region leadfield proxy on a helmet shell."""
+def build_meg_leadfield(centres_mm: np.ndarray, n_sensors: int = 32) -> np.ndarray:
+    """Construct a Biot-Savart ``1/r^3`` radial-dipole MEG leadfield proxy on a helmet shell."""
     pts = np.asarray(centres_mm, dtype=np.float64)
     center = pts.mean(axis=0)
     rel = pts - center
     radius = float(np.max(np.linalg.norm(rel, axis=1))) + 30.0
-    rng = np.random.default_rng(seed)
     idx = np.linspace(0.0, 1.0, n_sensors)
     theta = np.arccos(1.0 - 1.35 * idx)
     phi = np.pi * (1.0 + 5.0 ** 0.5) * np.arange(n_sensors)
     s_pos = radius * np.column_stack(
         [np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)]
     )
-    # Radial orientation at each sensor; project dipole differences smoothly via 1/r^2 decay.
     s_norm = s_pos / np.linalg.norm(s_pos, axis=1, keepdims=True)
     diff = s_pos[:, None, :] - rel[None, :, :]
     dist = np.linalg.norm(diff, axis=2) + 12.0
-    dipole = rng.normal(0.0, 1.0, (rel.shape[0], 3))
-    dipole /= np.linalg.norm(dipole, axis=1, keepdims=True)
+    # Cortical-surface radial dipole orientation (unit vector outward from brain center)
+    dipole = rel / np.maximum(np.linalg.norm(rel, axis=1, keepdims=True), 1e-6)
     cross = np.cross(dipole[None, :, :], diff)
-    gain = np.sum(cross * s_norm[:, None, :], axis=2) / (dist ** 2.5)
+    gain = np.sum(cross * s_norm[:, None, :], axis=2) / (dist ** 3)
     return gain / np.maximum(np.std(gain), 1e-12)
 
 

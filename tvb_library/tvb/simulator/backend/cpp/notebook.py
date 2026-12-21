@@ -558,6 +558,10 @@ def _trim_sweep_burn_in(res: SweepResult, *, burn_in_steps: int, burn_in_ms: Opt
         for k, v in list(res.tavg.items()):
             if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
                 res.tavg[k] = v[:, keep, ...]
+    if isinstance(getattr(res, "bold", None), dict):
+        for k, v in list(res.bold.items()):
+            if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
+                res.bold[k] = v[:, keep, ...]
     if getattr(res, "projection_traces", None):
         for k, v in list(res.projection_traces.items()):
             if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:

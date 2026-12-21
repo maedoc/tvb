@@ -37,8 +37,8 @@
 # |---|---|---|
 # | Brain states & parameters | 3 `.conf` files (`wake`, `anesthesia`, `seizure`) | **Exact parsed `.conf` files** from Figshare `24777081` |
 # | TVB model | `nftsim` C++ neural field (`Nodes=1`) | **20-ODE `EIRSBG` via `ExprModel.from_equations`** + `nb.sweep` + exact 31-dendrite delayed check |
-# | Criticality metrics | LLE + modified 0–1 chaos test $K$-statistic | Twin-trajectory divergence proxy + 0–1 chaos test $K$ (5 s window; shifts $K$ upward vs. long `nftsim` runs) |
-# | CFC information transfer | Signed/normalized transfer entropy (1–13 → 52–104 Hz) | Non-negative lagged mutual information proxy (nats, ≥ 0; separate scale from Ref. Fig. 8) + `analyzers.complexity` |
+# | Criticality metrics | LLE + modified 0–1 chaos test $K$-statistic | 0–1 chaos test $K$ (10 s window, 80 Hz downsampling; shorter than long `nftsim` runs) |
+# | CFC information transfer | Signed/normalized transfer entropy (1–13 → 52–104 Hz) | Surrogate-corrected lagged MI (`bins=4` minus 30-shift null, nats; separate scale from Ref. Fig. 8) |
 # | Reference benchmark | Published Fig. 8 sweeps (51 steps each) | Direct comparison against downloaded `figure_8_data.mat` |
 
 # %% [markdown]
@@ -64,25 +64,34 @@ print(f"figure_8_data keys: {sorted(ds['fig8'].keys())}")
 
 state_sims = {}
 for name in ("wake", "anesthesia", "seizure"):
-    sim_res = t24.simulate_exact_eirs_delayed(ds[name], t_end_s=6.0, dt_s=0.0005, seed=42)
+    sim_res = t24.simulate_exact_eirs_delayed(ds[name], t_end_s=10.0, dt_s=0.0005, seed=42)
     state_sims[name] = sim_res
     ve = sim_res["v_pop"][sim_res["t_s"] >= 1.5, 0]
     vs = sim_res["v_pop"][sim_res["t_s"] >= 1.5, 3]
     m = t24.evaluate_state_metrics(ve, vs, float(sim_res["fs_hz"][0]), seed=42)
     print(
         f"  {name:10s}: std(V_e)={ve.std():.4f} | peak={m['peak_hz']:.1f} Hz "
-        f"| K={m['k_stat']:.3f} | T→C MI={m['t2c_cfc']:.4f} | SpecEnt={m['spec_ent']:.3f}"
+        f"| K={m['k_stat']:.3f} | T→C ΔMI={m['t2c_cfc']:+.4f} | SpecEnt={m['spec_ent']:.3f}"
     )
 
 fig_1 = t24.plot_state_waveforms_and_psd(state_sims)
 plt.show()
 
 # %% [markdown]
+# *Note on `Anesthesia` waveform & noise convention*: In `simulate_exact_eirs_delayed`, external
+# stimulus noise uses the `nftsim`-style per-step Gaussian convention (`s_mean + s_std * N(0,1)`).
+# The deep hyperpolarizing excursions in `Anesthesia` (`std(V_e) ≈ 0.030`) reflect propofol-like
+# down-states arising from the parsed `.conf` parameters (elevated `theta_e = 0.0545` and `nu2`).
+#
 # ## 2. TVB `ExprModel.from_equations` + C++ `nb.sweep` Over Cortical Threshold & Excitation
 #
-# Here we construct the 20-ODE `EIRSBG` mean-field model directly via `ExprModel.from_equations`,
-# verify C++ `ExprVm` vs. Python `dfun` parity, and sweep cortical excitability (`theta_e`)
-# and thalamic drive (`nu_e_s`) in the compiled TVB C++ kernel using `nb.sweep(..., grid=True)`.
+# Here we construct the 20-ODE `EIRSBG_Vms` mean-field model via `ExprModel.from_equations` (converting
+# all 31 synaptic weights `nu` from `V·s` to `V·ms` via `×1000` to match `ms⁻¹` firing rates),
+# verify C++ `ExprVm` vs. Python `dfun` parity, and sweep cortical threshold (`theta_e`) and
+# mean stimulus rate (`stim_mean` in `ms⁻¹`, i.e., `0..25 Hz`) using `nb.sweep(..., grid=True)`.
+# Because this deterministic, delay-free reduction collapses the 31 dendritic `(alpha, beta)` filters,
+# axonal delays `tau`, and stochastic `s_std` drive, it maps the **steady-state excitability manifold**,
+# while Sections 1 & 3 integrate the full 31-dendrite delayed stochastic system.
 
 # %%
 eirs_model = t24.build_eirs_bg_expr_model(ds["wake"])
@@ -127,16 +136,16 @@ print(f"  V_e mean range across (theta_e, stim_mean): [{tr_cpp[:, :, 0].mean(axi
 
 # %%
 fracs = np.linspace(0.0, 1.0, 11)
-sw_anes = t24.sweep_state_transition(ds["wake"], ds["anesthesia"], fracs, t_end_s=5.0, seed=42)
-sw_seiz = t24.sweep_state_transition(ds["wake"], ds["seizure"], fracs, t_end_s=5.0, seed=42)
+sw_anes = t24.sweep_state_transition(ds["wake"], ds["anesthesia"], fracs, t_end_s=10.0, seed=42)
+sw_seiz = t24.sweep_state_transition(ds["wake"], ds["seizure"], fracs, t_end_s=10.0, seed=42)
 
 print(
     f"Wake→Anesthesia: K {sw_anes['k_stat'][0]:.3f}→{sw_anes['k_stat'][-1]:.3f} | "
-    f"T→C MI {sw_anes['t2c_cfc'][0]:.4f}→{sw_anes['t2c_cfc'][-1]:.4f}"
+    f"T→C ΔMI {sw_anes['t2c_cfc'][0]:+.4f}→{sw_anes['t2c_cfc'][-1]:+.4f}"
 )
 print(
     f"Wake→Seizure   : K {sw_seiz['k_stat'][0]:.3f}→{sw_seiz['k_stat'][-1]:.3f} | "
-    f"T→C MI {sw_seiz['t2c_cfc'][0]:.4f}→{sw_seiz['t2c_cfc'][-1]:.4f}"
+    f"T→C ΔMI {sw_seiz['t2c_cfc'][0]:+.4f}→{sw_seiz['t2c_cfc'][-1]:+.4f}"
 )
 fig_2 = t24.plot_criticality_vs_cfc(sw_anes, sw_seiz, ds["fig8"])
 plt.show()

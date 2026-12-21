@@ -40,6 +40,27 @@ TARGET_SFREQ = 256.0
 SELECTED_BLOCK_INDICES = (0, 3, 6, 9, 12, 16, 20, 24, 28, 32, 35, 38)
 
 
+DESTRIEUX_TO_DK68 = {
+    "lh_g_temporal_inf": "l_inferiortemporal",
+    "lh_s_temporal_inf": "l_inferiortemporal",
+    "lh_g_temporal_middle": "l_middletemporal",
+    "lh_g_temp_sup-lateral": "l_superiortemporal",
+    "lh_s_temporal_sup": "l_bankssts",
+    "lh_pole_temporal": "l_temporalpole",
+    "lh_g_oc-temp_lat-fusifor": "l_fusiform",
+    "lh_s_oc-temp_lat": "l_fusiform",
+    "lh_g_oc-temp_med-parahip": "l_parahippocampal",
+    "lh_g_oc-temp_med-lingual": "l_lingual",
+    "lh_s_oc-temp_med&lingual": "l_lingual",
+    "lh_g_occipital_middle": "l_lateraloccipital",
+    "lh_g&s_occipital_inf": "l_lateraloccipital",
+    "lh_g_pariet_inf-supramar": "l_supramarginal",
+    "lh_g_pariet_inf-angular": "l_inferiorparietal",
+    "lh_g_postcentral": "l_postcentral",
+    "lh_g&s_subcentral": "l_postcentral",
+}
+
+
 def _synthetic_miller2021_dataset(seed: int = 42) -> Dict[str, object]:
     rng = np.random.default_rng(seed)
     t_ms = np.arange(-150.0, 450.0, 1000.0 / TARGET_SFREQ)
@@ -59,8 +80,10 @@ def _synthetic_miller2021_dataset(seed: int = 42) -> Dict[str, object]:
         "times_ms": t_ms,
         "stim_sites": names,
         "stim_mni": mni,
-        "target_name": "LAS1",
-        "target_mni": np.array([-29.5, -7.9, -50.2]),
+        "stim_destrieux": ["lh_G_temporal_middle"] * n_s,
+        "target_name": "LPD3",
+        "target_mni": np.array([-55.0, -45.8, -6.2]),
+        "target_destrieux": "lh_G_temporal_inf",
         "n_electrodes_total": 89,
         "bytes_downloaded": 0,
         "is_synthetic": True,
@@ -130,12 +153,23 @@ def _preprocess_ccep_epoch(
     return np.clip(ep / sd, -12.0, 12.0), t_ms
 
 
-def _pair_coords(site: str, name_to_idx: Dict[str, int], elecs: List[Dict[str, object]]) -> Tuple[Tuple[int, int], np.ndarray]:
+def _pair_meta(
+    site: str,
+    name_to_idx: Dict[str, int],
+    elecs: List[Dict[str, object]],
+) -> Tuple[Tuple[int, int], np.ndarray, str]:
     a, b = site.split("-", 1)
     ia, ib = name_to_idx.get(a, -1), name_to_idx.get(b, -1)
     pts = [elecs[i]["xyz"] for i in (ia, ib) if i >= 0 and np.all(np.isfinite(elecs[i]["xyz"]))]
     xyz = np.mean(pts, axis=0) if pts else np.array([-45.0, -30.0, -18.0])
-    return (ia, ib), xyz
+    d_lbl = "n/a"
+    for idx in (ia, ib):
+        if idx >= 0:
+            cand = str(elecs[idx].get("label", "")).strip()
+            if cand.lower() in DESTRIEUX_TO_DK68:
+                d_lbl = cand
+                break
+    return (ia, ib), xyz, d_lbl
 
 
 def _pick_target_contact(
@@ -165,6 +199,7 @@ def _fetch_real_miller2021() -> Dict[str, object]:
     all_ep: List[np.ndarray] = []
     stim_names: List[str] = []
     stim_mni: List[np.ndarray] = []
+    stim_destrieux: List[str] = []
     stim_indices: set = set()
     total_bytes = 0
     t_ms = np.array([])
@@ -175,13 +210,14 @@ def _fetch_real_miller2021() -> Dict[str, object]:
         raw = np.asarray(win["data"], dtype=np.float64)
         total_bytes += int(raw.shape[0] * raw.shape[1] * 4)
         ch_names = list(win["ch_names"])
-        pair_idx, xyz = _pair_coords(str(ev["site"]), name_to_idx, elecs)
+        pair_idx, xyz, d_lbl = _pair_meta(str(ev["site"]), name_to_idx, elecs)
         stim_indices.update(i for i in pair_idx if i >= 0)
         p_samp = int(round(0.30 * float(win["sfreq"])))
         ep, t_ms = _preprocess_ccep_epoch(raw, float(win["sfreq"]), p_samp, pair_idx)
         all_ep.append(ep)
         stim_names.append(str(ev["site"]))
         stim_mni.append(xyz)
+        stim_destrieux.append(d_lbl)
     ep_stack = np.stack(all_ep, axis=0)
     tgt_i = _pick_target_contact(ep_stack, t_ms, ch_names, stim_indices)
     return {
@@ -189,8 +225,10 @@ def _fetch_real_miller2021() -> Dict[str, object]:
         "times_ms": t_ms,
         "stim_sites": stim_names,
         "stim_mni": np.stack(stim_mni, axis=0),
+        "stim_destrieux": stim_destrieux,
         "target_name": ch_names[tgt_i],
         "target_mni": elecs[tgt_i]["xyz"],
+        "target_destrieux": str(elecs[tgt_i].get("label", "n/a")).strip(),
         "n_electrodes_total": len(elecs),
         "bytes_downloaded": total_bytes,
         "is_synthetic": False,
@@ -215,14 +253,19 @@ def load_miller2021_dataset(seed: int = 42, synthetic: bool = False) -> Dict[str
 def compute_svd_bpcs(
     ccep_matrix: np.ndarray,
     times_ms: np.ndarray,
-    resp_window_ms: Tuple[float, float] = (15.0, 350.0),
+    resp_window_ms: Tuple[float, float] = (25.0, 350.0),
     n_components: int = 3,
+    *,
+    normalize_rows: bool = True,
 ) -> Dict[str, np.ndarray]:
     """Extract sign-aligned SVD Basis Profile Curves (BPCs) from convergent CCEPs."""
     t = np.asarray(times_ms, dtype=np.float64)
     mask = (t >= resp_window_ms[0]) & (t <= resp_window_ms[1])
     x = np.asarray(ccep_matrix, dtype=np.float64)[:, mask]
     x = x - np.mean(x, axis=1, keepdims=True)
+    if normalize_rows:
+        sd = np.maximum(np.std(x, axis=1, keepdims=True), 1e-9)
+        x = x / sd
     u, s, vt = np.linalg.svd(x, full_matrices=False)
     k = min(int(n_components), len(s))
     bpcs = vt[:k].copy()
@@ -235,6 +278,22 @@ def compute_svd_bpcs(
             weights[:, ci] *= -1.0
     var_exp = (s[:k] ** 2) / max(float(np.sum(s ** 2)), 1e-12)
     return {"times_ms": t[mask], "bpcs": bpcs, "weights": weights, "var_explained": var_exp}
+
+
+def map_destrieux_to_dk68(
+    destrieux_labels: List[str],
+    dk_labels: List[str],
+    mni_xyz: np.ndarray,
+    dk_centres: np.ndarray,
+) -> np.ndarray:
+    """Map electrode Destrieux anatomical labels to DK-68 nodes (MNI fallback for n/a)."""
+    lbl_idx = {str(lbl).strip().lower(): i for i, lbl in enumerate(dk_labels)}
+    fallback = map_mni_to_dk68(mni_xyz, dk_centres)
+    out = np.empty(len(destrieux_labels), dtype=np.int64)
+    for i, d_lbl in enumerate(destrieux_labels):
+        mapped = DESTRIEUX_TO_DK68.get(str(d_lbl).strip().lower())
+        out[i] = lbl_idx[mapped] if mapped in lbl_idx else int(fallback[i])
+    return out
 
 
 def map_mni_to_dk68(mni_xyz: np.ndarray, dk_centres: np.ndarray) -> np.ndarray:
@@ -284,7 +343,7 @@ def plot_miller2021_results(
         ve = 100.0 * float(emp_bpc["var_explained"][ci])
         ax.plot(emp_bpc["times_ms"], emp_bpc["bpcs"][ci], color=colors[ci], lw=2.1,
                 label=f"Emp BPC {ci + 1} ({ve:.1f}%)")
-    ax.set_title("Empirical SVD Basis Profile Curves")
+    ax.set_title("Empirical SVD BPCs (row-norm, ≥25 ms)")
     ax.set_xlabel("Post-stimulus time (ms)")
     ax.set_ylabel("Normalized motif amplitude")
     ax.legend(fontsize=8.5)
@@ -294,7 +353,7 @@ def plot_miller2021_results(
         ve = 100.0 * float(sim_bpc["var_explained"][ci])
         ax.plot(sim_bpc["times_ms"], sim_bpc["bpcs"][ci], color=colors[ci], lw=2.1,
                 label=f"TVB BPC {ci + 1} ({ve:.1f}%)")
-    ax.set_title("TVB Jansen-Rit Convergent BPCs (iEEG Monitor, +5 DK hubs)")
+    ax.set_title("TVB Jansen-Rit BPCs (Destrieux, no self-stim)")
     ax.set_xlabel("Post-stimulus time (ms)")
     ax.set_ylabel("Normalized motif amplitude")
     ax.legend(fontsize=8.5)

@@ -33,23 +33,30 @@
 # $$b_j = b_0 \big(1 - s\, w_j\big), \qquad B_j = B_0 \big(1 + 0.35\, s\, w_j\big),$$
 #
 # with posterior-weighted $w_j^{\mathrm{AD}} = \frac{1}{2}(1 - a_j)$ for **AD-like posterior slowing**
-# versus anterior-weighted $w_j^{\mathrm{FTD}} = \frac{1}{2}(1 + a_j)$ for **FTD-like frontal slowing**.
+# versus anterior-weighted $w_j^{\mathrm{FTD}} = \frac{1}{2}(1 + a_j)$ for **FTD-like frontal slowing**
+# (baseline `b0 = 0.062 ms^-1` vs. TVB default `0.05` so baseline sits cleanly in the alpha band under
+# `SigmoidalJansenRit(a=0.45)`).
+#
+# *Relation to paper wording:* Ghassemkhani et al. (2025) reported **rostral dominance in fractal
+# dimension (FD) in AD**, **caudal dominance in FTD**, and **reduced LRTCs (particularly caudally)
+# in both disorders**. Because synaptic slowing lowers signal complexity/FD, **posterior slowing in
+# AD** naturally yields higher *rostral* FD (and vice versa for FTD). We compute both matched-window
+# (`10 s` at `100 Hz`) LZC and **Higuchi Fractal Dimension (HFD)** alongside spectral slowing.
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Ghassemkhani et al. (2025) | This Demo |
 # |---|---|---|
-# | Cohort | Full `ds004504` (`n=36` AD, `23` FTD, `29` HC) | Full `participants.tsv` summary + 3 compact `.set` exemplars (`sub-039` HC, `sub-003` AD, `sub-070` FTD; first 60 s) |
-# | Spectral & complexity metrics | Relative bandpower, fractal dimension, LRTC/DFA | TVB `spectral.{compute_welch_psd, compute_peak_frequency, detrend_one_over_f, compute_bandpower}` + `complexity.compute_lzc` |
-# | Mechanistic TVB extension | Empirical cohort analysis | Whole-brain `JansenRit` (DK-68) posterior-AD vs. frontal-FTD synaptic slowing via `nb.sweep` + `monitors.EEG.from_region_gain` |
-# | Statistical scope | Group-level rostrocaudal dissociation | Single-subject exemplars illustrate individual variability; TVB demonstrates the causal double dissociation |
+# | Cohort | Full `ds004504` (`n=36` AD, `23` FTD, `29` HC) | Full `participants.tsv` summary + **3-subj/group mini-cohort** (HC: `sub-038,39,40`; AD: `sub-003,5,6`; FTD: `sub-067,69,70`; first 60 s) |
+# | Spectral & complexity metrics | Relative bandpower, fractal dimension, LRTC/DFA | TVB `spectral.*`, matched `10 s` `complexity.compute_lzc`, and **Higuchi FD** (LRTC/DFA omitted for 60 s window) |
+# | Mechanistic TVB extension | Empirical cohort analysis | Whole-brain `JansenRit` (DK-68, `b0=0.062`) posterior-AD vs. frontal-FTD synaptic slowing via `nb.sweep` + `monitors.EEG.from_region_gain` |
+# | Statistical scope | Group-level rostrocaudal dissociation | 3-subj/group medians ± IQRs dampen single-subject outliers (still illustrative, not inferential) |
 
 # %% [markdown]
-# ## 1. Empirical Resting-State Eyes-Closed EEG (`ds004504`)
+# ## 1. Empirical Resting-State Eyes-Closed EEG Mini-Cohort (`ds004504`)
 #
-# We fetch `participants.tsv` and the preprocessed EEGLAB `.set` derivatives for one healthy control
-# (`sub-039`, M, 70 yr, MMSE = 30), one AD patient (`sub-003`, M, 70 yr, MMSE = 14), and one FTD
-# patient (`sub-070`, F, 67 yr, MMSE = 22), average-reference them, and quantify anterior vs.
-# posterior spectral slowing, `1/f` exponent, and Lempel–Ziv complexity (`compute_lzc`).
+# We fetch `participants.tsv` and preprocessed EEGLAB `.set` derivatives for **3 age-matched subjects
+# per group** (`HC`: `sub-038, 039, 040`; `AD`: `sub-003, 005, 006`; `FTD`: `sub-067, 069, 070`),
+# average-reference them, and report medians & IQRs across anterior vs. posterior channels.
 
 # %%
 import os
@@ -66,23 +73,22 @@ from tvb.simulator.mosaic.coupling import SigmoidalJansenRit
 from paper_reproductions import ghassemkhani2025 as g25
 
 ds = g25.load_ghassemkhani2025_dataset(max_seconds=60.0, seed=42)
-emp_summary = g25.summarize_group_regions(ds["subjects"], peak_band=(4.0, 14.0))
+emp_cohort = g25.summarize_group_cohorts(ds["groups"], peak_band=(4.0, 14.0))
 print(
     f"Synthetic fallback: {ds['is_synthetic']} | "
-    f"Cohort counts: {ds['group_counts']} (total={ds['n_participants']})"
+    f"Full cohort counts: {ds['group_counts']} (total={ds['n_participants']})"
 )
 for grp in ("HC", "AD", "FTD"):
-    rec = ds["subjects"][grp]
-    print(f"{grp:3s} {rec['sid']} (Age={rec['age']}, {rec['gender']}, MMSE={rec['mmse']}): shape={rec['data'].shape}, fs={rec['sfreq']} Hz")
+    n_g = emp_cohort[grp]["n"]
+    print(f"{grp:3s} (n={n_g} mini-cohort):")
     for reg in ("Ant", "Post"):
-        m = emp_summary[grp][reg]
-        bp = m["bandpower"]
+        m = emp_cohort[grp][reg]
         print(
-            f"    {reg:4s}: peak={m['peak_f_hz']:.2f} Hz | 1/f χ={m['exponent']:.2f} | "
-            f"LZC={m['lzc']:.3f} | δ={bp['delta']:.3f} θ={bp['theta']:.3f} α={bp['alpha']:.3f} β={bp['beta']:.3f}"
+            f"    {reg:4s}: med peak={m['peak_f_hz']:.2f} Hz | 1/f χ={m['exponent']:.2f} | "
+            f"slow(δ+θ)={m['slow'][1]:.3f} | LZC(10s)={m['lzc'][1]:.3f} | HFD={m['hfd'][1]:.3f}"
         )
 
-fig_emp = g25.plot_empirical_ad_ftd(emp_summary, ds["group_counts"], is_synthetic=bool(ds["is_synthetic"]))
+fig_emp = g25.plot_empirical_ad_ftd(emp_cohort, ds["group_counts"], is_synthetic=bool(ds["is_synthetic"]))
 plt.show()
 
 # %% [markdown]

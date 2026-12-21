@@ -32,7 +32,7 @@
 # | Empirical cohort | 35 participants, 24-ch BioSemi EO/EC/DMT EEG + psychometrics | Live Zenodo `3992359` `scales_results.csv` (cohort 5D-ASC) + paired `S32-EC.bdf` & `S32-DMT.bdf` (120 s each via `neuro_io.read_bdf`) |
 # | Artifact handling | ICA + visual rejection | Common-average reference + 1–40 Hz (PSD) / 2–40 Hz (LZC) filtering + 75th-percentile RMS 4 s epoch selection |
 # | TVB model | Empirical analysis only | Whole-brain `ZerlautAdaptationSecondOrder` (`connectivity_76.zip`) + 5-HT2A leak/adaptation modulation + 24-ch `monitors.EEG.from_region_gain` |
-# | Metrics | Band power, LZC, entropy, subjective correlations | Posterior band power, `detrend_one_over_f` exponent, `compute_lzc`, `compute_spectral_entropy` |
+# | Metrics | Band power, LZC, entropy, subjective correlations | Posterior band power, matched `detrend_one_over_f` (`3–40 Hz`), `compute_lzc`, `compute_spectral_entropy` (5 empirical posterior electrodes vs. 5 most posterior simulated spherical sensors) |
 
 # %% [markdown]
 # ## 1. Empirical Paired Inhaled-DMT EEG (`S32`: EC vs. DMT) & Psychometric Context
@@ -80,7 +80,8 @@ w_norm = np.divide(w, row_s, out=np.zeros_like(w), where=row_s > 0)
 lengths_mm = 0.5 * (conn.tract_lengths + conn.tract_lengths.T)
 np.fill_diagonal(lengths_mm, 0.0)
 n_reg = len(w_norm)
-eeg_gain = pv.build_biosemi24_gain(conn.centres, n_sensors=24)
+eeg_gain, post_sim_idx = pv.build_biosemi24_gain(conn.centres, n_sensors=24, return_posterior_idx=True)
+print(f"Matched posterior simulated sensor indices (out of 24): {post_sim_idx.tolist()}")
 
 
 def run_zerlaut_dmt(s_5ht2a: float, sim_ms: float = 8000.0, burn_ms: float = 2000.0, seed: int = 42):
@@ -136,7 +137,7 @@ s_vals = np.array([0.0, 0.25, 0.5, 0.75, 1.0], dtype=np.float64)
 sweep_metrics = []
 for idx, s_val in enumerate(s_vals):
     eeg_t_ch, fs_sim = run_zerlaut_dmt(float(s_val), seed=42 + idx)
-    sm = pv.analyze_tvb_eeg(eeg_t_ch, fs_sim)
+    sm = pv.analyze_tvb_eeg(eeg_t_ch, fs_sim, fit_range=(3.0, 40.0), channel_idx=post_sim_idx)
     sweep_metrics.append(sm)
     bp = sm["bandpower"]
     print(
@@ -151,9 +152,14 @@ plt.show()
 # %% [markdown]
 # ## 3. Key Findings & Modeling Caveat
 # - Empirical `S32` inhaled DMT EEG exhibits a sharp posterior alpha collapse (`0.148 → 0.056`, **−62%**)
-#   alongside a prominent broadband delta surge (`0.41 → 0.62`, reflecting slow residual drift in uncleaned
-#   `S32-DMT` epochs), substantial `1/f` flattening (`-1.81 → -1.13`, **+0.68**), and higher 2–40 Hz LZC (`0.814 → 0.841`, **+0.027**).
-# - TVB's `ZerlautAdaptationSecondOrder` 5-HT2A leak-blockade sweep reproduces the **qualitative direction**
-#   of `1/f` flattening and LZC surge (overshooting empirical magnitudes by ~2× and ~11×, respectively) as the
-#   cortical network transitions from adapted low-activity fluctuations into high-entropy asynchronous dynamics.
-# - **Caveat**: Single-population firing-rate readout in `ZerlautAdaptationSecondOrder` does not generate an isolated narrowband posterior alpha generator (unlike a corticothalamic or Jansen–Rit loop), so alpha band power rises alongside broadband high-rate power at `s = 1.0` even as `1/f` flattening and LZC match the empirical DMT signature.
+#   alongside a prominent low-frequency delta surge (`0.41 → 0.62`, substantially driven by uncleaned `1–2 Hz` drift
+#   in `S32-DMT.bdf`, where `1 Hz` PSD sits ~12× above the EC alpha peak and slight `SpEnt` drop `0.756 → 0.744`),
+#   matched `3–40 Hz` `1/f` flattening (`-1.930 → -1.104`, **+0.826**), and higher 2–40 Hz LZC (`0.814 → 0.841`, **+0.027**).
+# - TVB's `ZerlautAdaptationSecondOrder` 5-HT2A leak-blockade sweep (averaged across 5 matched posterior spherical
+#   sensors) reproduces the **qualitative direction** of `3–40 Hz` `1/f` flattening and LZC surge as the cortical network
+#   shifts from adapted low-activity fluctuations into high-entropy asynchronous dynamics (note `s` co-varies 5 parameters:
+#   `b_e`, `ext`, `E_L_e`, `E_L_i`, `g_L`, overshooting empirical magnitudes).
+# - **Caveat**: Single-population firing-rate readout in `ZerlautAdaptationSecondOrder` lacks an isolated narrowband
+#   posterior alpha generator (unlike a corticothalamic or Jansen–Rit loop). Consequently, **delta, alpha, and beta
+#   relative power all invert** relative to uncleaned `S32-DMT` (`delta ↓`, `alpha ↑`, `beta ↑`, and `SpEnt ↑`), even
+#   as `1/f` flattening and LZC match the empirical DMT direction.

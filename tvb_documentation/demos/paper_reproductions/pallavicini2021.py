@@ -125,7 +125,7 @@ def _select_clean_epochs(xf: np.ndarray, fs_hz: float, epoch_s: float = 4.0) -> 
     return eps[:, keep, :]
 
 
-def analyze_dmt_eeg(rec: Dict[str, object], fit_range: Tuple[float, float] = (2.0, 40.0)) -> Dict[str, object]:
+def analyze_dmt_eeg(rec: Dict[str, object], fit_range: Tuple[float, float] = (3.0, 40.0)) -> Dict[str, object]:
     """Compute CAR, RMS-cleaned posterior PSD, ``1/f`` slope, bandpower, and LZC."""
     fs = float(rec["sfreq"])
     ch_names = list(rec["ch_names"])
@@ -162,22 +162,42 @@ def analyze_dmt_eeg(rec: Dict[str, object], fit_range: Tuple[float, float] = (2.
     }
 
 
-def build_biosemi24_gain(centres_mm: np.ndarray, n_sensors: int = 24) -> np.ndarray:
-    """Build a 24-channel spherical-proxy BioSemi EEG forward gain matrix."""
+def build_biosemi24_gain(
+    centres_mm: np.ndarray,
+    n_sensors: int = 24,
+    return_posterior_idx: bool = False,
+):
+    """Build a centered 24-channel spherical-proxy BioSemi EEG forward gain matrix.
+
+    ``connectivity_76.zip`` axis 0 runs Posterior -> Anterior, so the 5 sensors with
+    smallest ``u_sen[:, 0]`` correspond to the posterior subset matching ``Pz, P3, P4, O1, O2``.
+    """
     pts = np.asarray(centres_mm, dtype=np.float64)
-    u_reg = pts / (np.linalg.norm(pts, axis=1, keepdims=True) + 1e-12)
+    pts_c = pts - pts.mean(axis=0, keepdims=True)
+    u_reg = pts_c / (np.linalg.norm(pts_c, axis=1, keepdims=True) + 1e-12)
     idx = np.arange(n_sensors, dtype=np.float64) + 0.5
     phi = np.arccos(np.clip(1.0 - 2.0 * idx / n_sensors, -1.0, 1.0))
     theta = np.pi * (1.0 + 5.0 ** 0.5) * idx
     u_sen = np.column_stack([np.sin(phi) * np.cos(theta), np.sin(phi) * np.sin(theta), np.cos(phi)])
     cos_ang = np.clip(u_sen @ u_reg.T, -1.0, 1.0)
     gain = np.exp(-3.5 * (1.0 - cos_ang))
-    return gain / np.maximum(gain.sum(axis=1, keepdims=True), 1e-12)
+    gain = gain / np.maximum(gain.sum(axis=1, keepdims=True), 1e-12)
+    if return_posterior_idx:
+        post_idx = np.argsort(u_sen[:, 0])[:5]
+        return gain, post_idx
+    return gain
 
 
-def analyze_tvb_eeg(eeg_t_ch: np.ndarray, fs_hz: float, fit_range: Tuple[float, float] = (3.0, 40.0)) -> Dict[str, object]:
+def analyze_tvb_eeg(
+    eeg_t_ch: np.ndarray,
+    fs_hz: float,
+    fit_range: Tuple[float, float] = (3.0, 40.0),
+    channel_idx: np.ndarray | None = None,
+) -> Dict[str, object]:
     """Compute PSD, ``1/f`` slope, bandpower, LZC, and spectral entropy on simulated EEG."""
     x = np.asarray(eeg_t_ch, dtype=np.float64)
+    if channel_idx is not None:
+        x = x[:, channel_idx]
     x = x - x.mean(axis=0, keepdims=True)
     nperseg = min(512, x.shape[0])
     freqs, psd = spectral.compute_welch_psd(x, fs=fs_hz, nperseg=nperseg, axis=0)
@@ -244,7 +264,7 @@ def _plot_emp_bands(ax, emp_ec: Dict[str, object], emp_dmt: Dict[str, object]) -
     ax.set_xticks(x)
     ax.set_xticklabels([k.capitalize() for k in BAND_ORDER], fontsize=8.5)
     ax.set_ylabel("Relative posterior power")
-    ax.set_title("Empirical PSD Band Shift (Δ↑, α↓)", fontsize=10, fontweight="bold")
+    ax.set_title("Empirical Band Shift (Δ↑ incl. 1 Hz drift, α↓)", fontsize=9.3, fontweight="bold")
     ax.legend(frameon=False, fontsize=8)
     ax.grid(axis="y", alpha=0.25)
 
@@ -259,11 +279,14 @@ def _plot_tvb_sweep_metrics(ax, s_vals: np.ndarray, sweep_metrics: List[Dict[str
     ax2 = ax.twinx()
     ax2.plot(s_vals, lzcs, marker="s", color="#d53f8c", lw=2.0, label="LZC")
     ax2.set_ylabel("Lempel-Ziv complexity", color="#b83280")
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="best", frameon=False, fontsize=8)
     ax.grid(alpha=0.25)
 
 
 def _plot_delta_comparison(ax, emp_ec, emp_dmt, tvb_ec, tvb_dmt) -> None:
-    labels = ["Δ 1/f slope\n(DMT − EC)", "Δ LZC\n(DMT − EC)"]
+    labels = ["Δ 1/f (3–40 Hz)\n(DMT − EC)", "Δ LZC\n(DMT − EC)"]
     emp_d = [
         float(emp_dmt["one_over_f_exp"] - emp_ec["one_over_f_exp"]),
         float(emp_dmt["lzc"] - emp_ec["lzc"]),

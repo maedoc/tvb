@@ -175,10 +175,16 @@ def simulate_eeg_bold_csf_from_tavg(
     dt_tavg_ms: float = 20.0,
     tr_ms: float = 200.0,
 ) -> Dict[str, object]:
-    """Project Zerlaut firing rates → EEG delta envelope → BW BOLD → CSF inflow proxy."""
+    """Project Zerlaut firing rates → EEG delta envelope → BW BOLD (Stephan 2007 3T) → CSF inflow proxy."""
     fs_tavg = 1000.0 / dt_tavg_ms
     b_d, a_d = butter(3, [0.2 / (0.5 * fs_tavg), 4.0 / (0.5 * fs_tavg)], btype="band")
     step = max(1, int(round(tr_ms / dt_tavg_ms)))
+    dt_s = tr_ms / 1000.0
+    tau_v_s = 1.8
+    # Trim causal venous-outflow startup transient (~5 * tau_v_s) before z-scoring and xcorr.
+    trim = int(round(5.0 * tau_v_s / dt_s))
+    e_globs = [np.asarray(tavg_data[i, :, 0, :, 0], dtype=np.float64).mean(axis=1) for i in range(len(b_grid))]
+    ref_std = max(float(np.mean([g.std() for g in e_globs])), 1e-12)
     rows = []
     for i, b_val in enumerate(b_grid):
         e_nt = np.asarray(tavg_data[i, :, 0, :, 0], dtype=np.float64)
@@ -187,25 +193,28 @@ def simulate_eeg_bold_csf_from_tavg(
         raw_env = np.mean(np.abs(hilbert(eeg_f, axis=0)), axis=1)
         n_bins = raw_env.size // step
         delta_env = raw_env[: n_bins * step].reshape(n_bins, step).mean(axis=1)
-        e_glob = e_nt.mean(axis=1)
-        e_drv = (e_glob - float(e_glob.mean())) / max(float(e_glob.std()), 1e-12) * 0.25
-        _, bold_raw = apply_balloon_windkessel(e_drv[:, None], dt_ms=dt_tavg_ms, tr_ms=tr_ms)
+        e_glob = e_globs[i]
+        # Single shared scale across all b_e preserves firing-rate amplitude modulation before BW.
+        e_drv = (e_glob - float(e_glob.mean())) / ref_std * 0.25
+        _, bold_raw = apply_balloon_windkessel(e_drv[:, None], dt_ms=dt_tavg_ms, tr_ms=tr_ms, preset="stephan2007_3t")
         bold = np.asarray(bold_raw, dtype=np.float64).ravel()
-        bold_z = (bold - float(bold.mean())) / max(float(bold.std()), 1e-12)
-        csf_raw = np.maximum(0.0, -np.gradient(bold_z, tr_ms / 1000.0))
-        csf = _venous_outflow_delay(csf_raw, dt_s=tr_ms / 1000.0, tau_s=1.8)
-        n_min = min(delta_env.size, bold_z.size, csf.size)
+        bold_s = bold[trim:]
+        delta_s = delta_env[trim:]
+        bold_z = (bold_s - float(bold_s.mean())) / max(float(bold_s.std()), 1e-12)
+        csf_raw = np.maximum(0.0, -np.gradient(bold_z, dt_s))
+        csf = _venous_outflow_delay(csf_raw, dt_s=dt_s, tau_s=tau_v_s)
+        n_min = min(delta_s.size, bold_z.size, csf.size)
         lags, cc_bc = lagged_corr(bold_z[:n_min], csf[:n_min], max_lag=50)
-        _, cc_db = lagged_corr(delta_env[:n_min], bold_z[:n_min], max_lag=50)
+        _, cc_db = lagged_corr(delta_s[:n_min], bold_z[:n_min], max_lag=50)
         rows.append({
             "b_e": float(b_val),
             "e_std": float(e_glob.std()),
-            "delta_env": delta_env[:n_min],
-            "delta_mean": float(delta_env[:n_min].mean()),
-            "bold_std": float(bold.std()),
+            "delta_env": delta_s[:n_min],
+            "delta_mean": float(delta_s[:n_min].mean()),
+            "bold_std": float(bold_s.std()),
             "bold_z": bold_z[:n_min],
             "csf": csf[:n_min],
-            "lags_s": lags * (tr_ms / 1000.0),
+            "lags_s": lags * dt_s,
             "xcorr_bold_csf": cc_bc,
             "xcorr_delta_bold": cc_db,
         })
@@ -286,12 +295,17 @@ def plot_tvb_fultz2019_comparison(
     )
 
     ax = axes[0]
-    ax.plot(b_vals, np.array(e_stds) * 1e4, "o-", color="#7c3aed", lw=2.0, label="Global E std")
-    ax.plot(b_vals, np.array(b_stds) * 1e4, "s--", color="#dc2626", lw=1.8, label="BW BOLD std")
+    b_peak = float(b_vals[int(np.argmax(e_stds))])
+    ax.plot(b_vals, np.array(e_stds) * 1e4, "o-", color="#7c3aed", lw=2.0, label="Global E std (×10⁻⁴)")
     ax.set_xlabel("Spike-frequency adaptation b_e (pA)")
-    ax.set_ylabel("Amplitude (×10⁻⁴ a.u.)")
-    ax.set_title("Adaptation Gain (peaks near b_e=20 pA)")
-    ax.legend(frameon=False, fontsize=8)
+    ax.set_ylabel("Global E std (×10⁻⁴ kHz)", color="#7c3aed")
+    ax2 = ax.twinx()
+    ax2.plot(b_vals, np.array(b_stds) * 1e2, "s--", color="#dc2626", lw=1.8, label="BW BOLD std (×10⁻²)")
+    ax2.set_ylabel("BW BOLD std (×10⁻² a.u.)", color="#dc2626")
+    ax.set_title(f"Adaptation Gain (E std peak b_e={b_peak:.0f} pA)")
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, frameon=False, fontsize=7.5, loc="best")
     ax.grid(alpha=0.25)
 
     ax = axes[1]

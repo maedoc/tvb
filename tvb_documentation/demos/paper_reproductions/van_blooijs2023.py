@@ -123,7 +123,7 @@ def fit_quadratic_trajectory(
 def compute_age_bins(
     ages: np.ndarray,
     values: np.ndarray,
-    edges: Tuple[float, ...] = (4.0, 10.0, 16.0, 25.0, 35.0, 55.0),
+    edges: Tuple[float, ...] = (4.0, 10.0, 16.0, 25.0, 35.0, 52.0),
 ) -> Dict[str, np.ndarray]:
     """Compute binned medians, IQRs, and subject counts across developmental stages."""
     labels, centers, meds, q25s, q75s, counts = [], [], [], [], [], []
@@ -225,6 +225,7 @@ def plot_tvb_ccep_comparison(
     dist_lat_sample: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     emp_ages: np.ndarray,
     emp_med_n1: np.ndarray,
+    probe_title: str = "",
 ) -> plt.Figure:
     """Plot simulated CCEP waveforms, speed-vs-N1 curve, distance slope, and age match."""
     d_slow, l_slow, d_fast, l_fast = dist_lat_sample
@@ -244,7 +245,10 @@ def plot_tvb_ccep_comparison(
     ax.set_xlim(-20.0, 110.0)
     ax.set_xlabel("Time from pulse onset (ms)")
     ax.set_ylabel("PSP difference y1 − y2 (mV)")
-    ax.set_title("Simulated Distant Cortical CCEP Waveform")
+    title_a = "Simulated Distant Cortical CCEP Waveform"
+    if probe_title:
+        title_a = f"Simulated CCEP: {probe_title}"
+    ax.set_title(title_a)
     ax.legend(frameon=False, fontsize=8)
     ax.grid(alpha=0.25)
 

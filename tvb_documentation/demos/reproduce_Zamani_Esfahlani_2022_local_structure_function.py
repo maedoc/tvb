@@ -37,8 +37,8 @@
 # | Aspect | Zamani Esfahlani et al. (2022) | This Demo |
 # |---|---|---|
 # | Dataset | HCP group Schaefer-400 + individual lifespan cohorts | Live `brain-networks/local_scfc` `hcp_group_mtrx-400.mat` (`sc`, `fc`, `d`, `hemi`) |
-# | Static predictors | Distance, SP, communicability, search info, cosine, MFPT, etc. | 6 core predictors + multi-predictor OLS regression |
-# | Generative benchmark | Regression-based communication models | TVB `Linear` Lyapunov G-sweep + FIC-balanced `ReducedWongWangExcInh` |
+# | Static predictors | Distance, SP, communicability, search info, cosine, MFPT, etc. | 6 core predictors (raw SC, finite-max unreachable SP) + 5-fold CV multi-predictor OLS |
+# | Generative benchmark | Regression-based communication models | TVB `Linear` Lyapunov G-sweep + FIC-balanced `ReducedWongWangExcInh` (`Q = I_{2N}`, equal noise on `S_e`/`S_i`) |
 
 # %% [markdown]
 # ## 1. Load Live Schaefer-400 Empirical Connectomes (`sc`, `fc`, `d`)
@@ -53,7 +53,6 @@ from tvb.simulator import models
 from paper_reproductions import zamani_esfahlani2022 as ze
 
 data = ze.load_zamani_esfahlani2022_data()
-conn = ze.build_schaefer400_connectivity(data["sc"], data["d"])
 direct_rg, direct_r2 = ze.evaluate_scfc_coupling(data["sc"], data["fc"])
 print(
     f"Source: {data['source']} | SC: {data['sc'].shape} | FC: {data['fc'].shape} | "
@@ -81,7 +80,7 @@ ols_rg, ols_r2 = ze.evaluate_multipredictor_ols(static_preds, data["fc"])
 names.append("Multi-pred OLS")
 global_rs.append(ols_rg)
 local_r2s.append(ols_r2)
-print(f"  {'Multi-pred OLS':16s}: global r={ols_rg:.4f} | median local R²={np.median(ols_r2):.4f}")
+print(f"  {'Multi-pred OLS (5-fold CV)':16s}: global r={ols_rg:.4f} | median local R²={np.median(ols_r2):.4f}")
 
 # %% [markdown]
 # ## 3. Generative TVB Benchmarks: `Linear` Lyapunov & FIC-Balanced `ReducedWongWangExcInh`
@@ -96,21 +95,33 @@ print(
     f"global r={lin_res['best_r_glob']:.4f} | median local R²={np.median(lin_res['best_r2_loc']):.4f}"
 )
 
-# Explicit TVB ReducedWongWangExcInh + analytical FIC setup
-sc_w = data["sc"] / max(float(data["sc"].max()), 1e-12)
-g_rww = 1.0
+# Explicit TVB ReducedWongWangExcInh + analytical FIC setup (spectral-radius normalized SC)
+# Note: per-node parameters MUST be 2D (N, 1) when calling model.dfun directly so NumPy does
+# not broadcast (N,) * (N, 1) -> (N, N) and silently copy node 0 across all regions.
+n_sc = data["sc"].shape[0]
+rho_sc = float(np.max(np.real(np.linalg.eigvals(data["sc"]))))
+sc_w = data["sc"] / max(rho_sc, 1e-12)
+g_rww = 0.8
 j_i = fcd.balance_fic_analytical(sc_w, g_rww)
-rww_model = models.ReducedWongWangExcInh(G=np.full(sc_w.shape[0], g_rww), J_i=j_i, lamda=np.zeros(sc_w.shape[0]))
+rww_model = models.ReducedWongWangExcInh(
+    G=np.full((n_sc, 1), g_rww),
+    J_i=j_i[:, None],
+    lamda=np.zeros((n_sc, 1)),
+)
 se_star, si_star = ze._relax_rww_fixed_point(rww_model, sc_w)
 a_rww = ze._rww_block_jacobian(rww_model, sc_w, se_star, si_star)
-cov_full, _ = control.lyapunov_lagged_fc(a_rww, np.eye(2 * sc_w.shape[0]), tau=0.0)
-cov_ee = cov_full[: sc_w.shape[0], : sc_w.shape[0]]
+max_re_rww = float(np.max(np.real(np.linalg.eigvals(a_rww))))
+# Equal isotropic noise covariance Q = I_{2N} (uniform scaling leaves correlation invariant;
+# relative E/I noise variance sigma_e / sigma_i can alter E-I coupling strength).
+cov_full, _ = control.lyapunov_lagged_fc(a_rww, np.eye(2 * n_sc), tau=0.0)
+cov_ee = cov_full[:n_sc, :n_sc]
 sd_ee = np.sqrt(np.maximum(np.diag(cov_ee), 1e-12))
 fc_rww = cov_ee / np.outer(sd_ee, sd_ee)
 rww_rg, rww_r2 = ze.evaluate_scfc_coupling(fc_rww, data["fc"])
 rww_res = {"g_val": g_rww, "j_i": j_i, "fc_pred": fc_rww, "r_glob": rww_rg, "r2_loc": rww_r2}
 print(
-    f"TVB RWW-EI FIC (G={g_rww:.1f}, J_i in [{j_i.min():.2f}, {j_i.max():.2f}]): "
+    f"TVB RWW-EI FIC (G={g_rww:.1f}, J_i in [{j_i.min():.2f}, {j_i.max():.2f}], "
+    f"S_e in [{se_star.min():.3f}, {se_star.max():.3f}], max Re(eig)={max_re_rww:.2e}): "
     f"global r={rww_rg:.4f} | median local R²={np.median(rww_r2):.4f}"
 )
 

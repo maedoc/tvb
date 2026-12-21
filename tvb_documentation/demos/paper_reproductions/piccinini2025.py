@@ -62,12 +62,14 @@ def _parse_grid_csv(raw: bytes) -> Dict[str, np.ndarray]:
     return {"beta": beta, "scale": scale, "frob": frob, "condition": cond}
 
 
-def _parse_delta_peak_csv(raw: bytes) -> Dict[str, object]:
-    """Aggregate bundled ``df_susceptibility_delta_peak.csv`` by RSN (no pandas)."""
+def _parse_delta_peak_csv(raw: bytes, f_ext_target: float = 0.01) -> Dict[str, object]:
+    """Aggregate bundled ``df_susceptibility_delta_peak.csv`` by RSN at ``F_ext == f_ext_target``."""
     sums: Dict[str, List[float]] = {}
     rec_map: Dict[str, float] = {}
     reader = csv.DictReader(io.StringIO(raw.decode("utf-8", "replace")))
     for row in reader:
+        if abs(float(row.get("F_ext", -1.0)) - f_ext_target) > 1e-6:
+            continue
         net = str(row.get("net_name", "")).strip()
         if not net:
             continue
@@ -327,19 +329,20 @@ def plot_transient_destabilization(
 ) -> plt.Figure:
     """Plot Figs. 3–5: PK trajectories, reactivity ``chi(t)``, and 5-HT2A alignment."""
     fig, axes = plt.subplots(2, 2, figsize=(12.5, 7.6))
-    axes[0, 0].plot(t_s, a_dmt, lw=2.0, color="crimson", label="DMT (β=284 s, strong PK)")
-    axes[0, 0].plot(t_s, a_pcb, lw=2.0, color="steelblue", ls="--", label="PCB (β=588 s, weak drift)")
+    axes[0, 0].plot(t_s, a_dmt, lw=2.0, color="crimson", label="DMT uniform (Δa=0.022, β=284 s)")
+    axes[0, 0].plot(t_s, a_pcb, lw=2.0, color="steelblue", ls="--", label="PCB uniform (Δa=0.007, β=588 s)")
     axes[0, 0].axhline(0.0, color="0.35", lw=0.9, ls=":")
     axes[0, 0].set_xlabel("Time (s)")
-    axes[0, 0].set_ylabel("Mean bifurcation a(t)")
+    axes[0, 0].set_ylabel("Uniform bifurcation a(t)")
     axes[0, 0].set_title("Pharmacokinetic Bifurcation Trajectory (Fig. 3)")
     axes[0, 0].legend(fontsize=8)
 
     axes[0, 1].plot(t_win, chi_dmt.mean(axis=1), "o-", lw=1.8, color="crimson", label="DMT χ(t)")
     axes[0, 1].plot(t_win, chi_pcb.mean(axis=1), "s--", lw=1.8, color="steelblue", label="PCB χ(t)")
+    axes[0, 1].axvspan(180.0, 900.0, color="gold", alpha=0.12, label="Bolus window")
     axes[0, 1].set_xlabel("Window Center (s)")
     axes[0, 1].set_ylabel("Whole-brain reactivity χ(t)")
-    axes[0, 1].set_title("Transient Reactivity (single-seed, strong-forcing proxy)")
+    axes[0, 1].set_title("Transient Reactivity (4-seed, F_ext=0.01)")
     axes[0, 1].legend(fontsize=8)
 
     pet_bel = np.asarray(data["pet_beliveau"], dtype=np.float64)
@@ -358,6 +361,6 @@ def plot_transient_destabilization(
         axes[1, 1].annotate(name, (xv, yv), xytext=(4, 4), textcoords="offset points", fontsize=8)
     axes[1, 1].set_xlabel("Bundled RSN 5-HT2A Density")
     axes[1, 1].set_ylabel("Paper Empirical Mean Peak Value")
-    axes[1, 1].set_title("Bundled Source CSV: RSN Peak Reactivity vs. 5-HT2A (Fig. 5)")
+    axes[1, 1].set_title("Bundled CSV: RSN Peak vs. 5-HT2A (F_ext=0.01, Fig. 5)")
     fig.tight_layout()
     return fig

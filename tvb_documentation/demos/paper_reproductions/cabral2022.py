@@ -123,28 +123,51 @@ def load_cabral2022_dataset(synthetic: bool = False) -> Dict[str, object]:
         return _synthetic_cabral_dataset()
 
 
+def _extract_peak_band_phases(
+    x_arr: np.ndarray, y_arr: np.ndarray, fs_hz: float, peak_glob: float
+) -> np.ndarray:
+    """Extract narrowband ``peak_glob ± 1 Hz`` Hilbert phases matching the reference script."""
+    nyq = 0.5 * fs_hz
+    lo = max(0.5, float(peak_glob) - 1.0)
+    hi = min(0.92 * nyq, max(lo + 0.5, float(peak_glob) + 1.0))
+    if x_arr.shape[0] < 32 or lo >= hi:
+        return np.arctan2(y_arr, x_arr)
+    b, a = butter(3, [lo / nyq, hi / nyq], btype="band")
+    try:
+        x_filt = filtfilt(b, a, x_arr, axis=0)
+        return np.angle(hilbert(x_filt, axis=0))
+    except ValueError:
+        return np.arctan2(y_arr, x_arr)
+
+
 def compute_mom_metrics(x: np.ndarray, y: np.ndarray, fs_hz: float) -> Dict[str, object]:
-    """Evaluate global PSD, peak frequency, Kuramoto index, and proxy metastability."""
+    """Evaluate global PSD, peak frequency, narrowband Kuramoto Sync/Meta, and normalized proxy meta."""
     x_arr = np.asarray(x, dtype=np.float64)
     y_arr = np.asarray(y, dtype=np.float64)
-    ts_data = np.stack([x_arr, y_arr], axis=1)[..., None]
-    ts_obj = TimeSeries(data=ts_data, sample_period=1.0 / fs_hz)
-    k_idx = float(metric_kuramoto_index.compute_kuramoto_index_metric({"time_series": ts_obj}))
-    pm = metric_proxy_metastability.compute_proxy_metastability_metric(
-        {"time_series": ts_obj, "start_point": 0.0, "segment": 1}
-    )
-    phases = np.arctan2(y_arr, x_arr)
-    _, _, k_meta = phase_synchrony.compute_kuramoto_order(phases, is_phase=True, axis=0)
     z_glob = np.mean(x_arr + 1j * y_arr, axis=1)
     nperseg = min(1024, max(256, len(z_glob) // 2))
     freqs, psd_glob = spectral.compute_welch_psd(z_glob.real - z_glob.real.mean(), fs_hz, nperseg=nperseg)
     peak_glob = float(spectral.compute_peak_frequency(freqs, psd_glob, band=(1.0, 55.0)))
+
+    # Normalize amplitude before proxy metastability so subcritical SupHopf scale does not dominate.
+    ts_raw = np.stack([x_arr, y_arr], axis=1)[..., None]
+    ts_obj = TimeSeries(data=ts_raw, sample_period=1.0 / fs_hz)
+    k_idx_bb = float(metric_kuramoto_index.compute_kuramoto_index_metric({"time_series": ts_obj}))
+    scale = max(float(np.std(ts_raw)), 1e-12)
+    ts_norm = TimeSeries(data=ts_raw / scale, sample_period=1.0 / fs_hz)
+    pm = metric_proxy_metastability.compute_proxy_metastability_metric(
+        {"time_series": ts_norm, "start_point": 0.0, "segment": 1}
+    )
+
+    phases = _extract_peak_band_phases(x_arr, y_arr, fs_hz=fs_hz, peak_glob=peak_glob)
+    _, k_sync, k_meta = phase_synchrony.compute_kuramoto_order(phases, is_phase=True, axis=0)
     return {
         "freqs": freqs,
         "psd_global": psd_glob,
         "peak_global": peak_glob,
-        "kuramoto_sync": k_idx,
+        "kuramoto_sync": float(k_sync),
         "kuramoto_meta": float(k_meta),
+        "kuramoto_index_bb": k_idx_bb,
         "proxy_meta": float(pm["Metastability"]),
     }
 
@@ -281,7 +304,8 @@ def plot_mom_transient_bursts(
     """Plot time-frequency spectrogram and transient alpha/beta/gamma MOM envelopes."""
     glob = np.mean(x, axis=1)
     glob -= glob.mean()
-    f_sp, t_sp, sxx = spectrogram(glob, fs=fs_hz, nperseg=min(256, len(glob) // 4), noverlap=192)
+    nperseg_sp = min(256, max(16, len(glob) // 4))
+    f_sp, t_sp, sxx = spectrogram(glob, fs=fs_hz, nperseg=nperseg_sp, noverlap=(3 * nperseg_sp) // 4)
     f_mask = f_sp <= 50.0
     t_sp_shifted = t_sp + float(t_s[0])
 

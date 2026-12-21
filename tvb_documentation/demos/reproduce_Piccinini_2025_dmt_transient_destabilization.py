@@ -44,8 +44,8 @@
 # |---|---|---|
 # | Connectome & empirical targets | AAL-90 `SC`, `FC/FCD_DMT/PCB`, 3 PET 5-HT2A maps | Identical cached `DMT-whole-brain` bundle |
 # | Static fit (Fig. 2) | Fine `(G, a)` sweep | Compact `3 × 4` `SupHopf` C++ `nb.sweep` + `fcd_ks_distance` |
-# | PK destabilization (Figs. 3–5) | `t_final = 1800 s`, 15–25 runs | `DmtHopfPK` (`ExprModel.from_equations`), matched unpert/pert runs (`1400 s`), `5-HT2A` correlation |
-# | Susceptibility CSV | `df_susceptibility_delta_peak.csv` (8,400 rows) | Parsed with stdlib `csv` (no pandas) and compared to simulated $\Delta\chi_{\max}$ |
+# | PK destabilization (Figs. 3–5) | `t_final = 1800 s`, `t_onset = 600 s`, uniform `a(t)`, `F_ext = 0.01`, 15–25 runs | `DmtHopfPK` (`ExprModel.from_equations`), uniform `a(t)`, `t_onset = 180 s`, `F_ext = 0.01`, 4-seed average (`1400 s`), `5-HT2A` correlation over bolus `[180, 900] s` |
+# | Susceptibility CSV | `df_susceptibility_delta_peak.csv` (`F_ext = 0.01` slice per `analysis_perturbations.py`) | Parsed with stdlib `csv` filtered to `F_ext == 0.01` (no pandas) and compared to simulated $\Delta\chi_{\max}$ |
 
 # %% [markdown]
 # ## 1. Load AAL-90 SC, Empirical DMT/PCB Observables & Three 5-HT2A PET Maps
@@ -141,29 +141,25 @@ plt.show()
 # ## 3. Time-Varying Pharmacokinetic Hopf (`DmtHopfPK`) & Reactivity Analysis (Figs. 3–5)
 #
 # We construct `DmtHopfPK` via `models.ExprModel.from_equations`, verify Python vs. C++ `ExprVm`
-# numerical parity, and run matched unperturbed vs. periodically forced trajectories for **DMT**
-# ($\Delta a = 0.06, \beta = 284\text{ s}$) and **Placebo** ($\Delta a = 0.007, \beta = 588\text{ s}$)
-# weighted by the empirical Beliveau 5-HT2A map, matching upstream `template_sim.py`'s sign convention
-# (`a_eff = a_0 - a_dist`, pushing `a` downward from `+0.07` toward `0`).
-#
-# > **Demo vs. Paper Note**: Upstream `template_sim.py` uses uniform `a_0 = 0.07` with smaller
-# > `max(a_dist) = 0.0223` (DMT) vs. `0.0068` (PCB), weak forcing `F_ext = 0.01`, and multi-seed
-# > trial averaging. With this demo's single seed, receptor-weighted `delta_a`, and strong forcing
-# > (`f_amp = 0.08`), `RMS(x_pert - x_base)` can dip below PCB during the bolus and yield a negative
-# > $\Delta\chi_{\max}$ vs. 5-HT2A correlation — opposite in sign to the bundled RSN summary CSV (Fig. 5).
+# numerical parity, and run **4-seed averaged** matched unperturbed vs. weakly forced (`f_amp = 0.01`, matching
+# upstream `analysis_perturbations.py`) trajectories for **DMT** ($\Delta a = 0.022, \beta = 284\text{ s}$) and
+# **Placebo** ($\Delta a = 0.007, \beta = 588\text{ s}$) using upstream `template_sim.py`'s **uniform**
+# `a(t) = 0.07 - Δa · pk(t)` (`r_5ht2a = 1.0`), extracting $\Delta\chi_{\max}$ inside the bolus window `[180, 900] s`.
+# (For comparison, `df_susceptibility_delta_peak.csv` is now filtered strictly to `F_ext == 0.01`.)
 
 # %%
 # Verify Python dfun vs C++ ExprVm parity
-m_check = p25.build_dmt_hopf_pk_model(omega, pet_bel, a_0=0.07, delta_a=0.06, beta_s=284.0, t_onset_s=180.0, f_amp=0.08)
+r_uniform = np.ones(n_nodes, dtype=np.float64)
+m_check = p25.build_dmt_hopf_pk_model(omega, r_uniform, a_0=0.07, delta_a=0.022, beta_s=284.0, t_onset_s=180.0, f_amp=0.01)
 x0_chk = np.vstack([np.full((1, n_nodes), 0.1), np.full((1, n_nodes), -0.05), np.full((1, n_nodes), 200.0)])[:, :, None]
 diff_vm = data_utils.verify_exprvm_parity(m_check, x0_chk, np.zeros((2, n_nodes, 1)), rtol=1e-4, atol=1e-5)
 print(f"DmtHopfPK ExprVm parity max |diff| = {diff_vm:.3e}")
 
 
 def run_pk_sim(delta_a: float, beta_s: float, f_amp: float, seed: int = 42, sim_len_ms: float = 1400000.0):
-    """Run one time-varying pharmacokinetic Hopf simulation in TVB C++ mosaic."""
+    """Run one time-varying pharmacokinetic Hopf simulation in TVB C++ mosaic (uniform a(t) per upstream)."""
     mdl = p25.build_dmt_hopf_pk_model(
-        omega, pet_bel, a_0=0.07, delta_a=delta_a, beta_s=beta_s, t_onset_s=180.0, f_amp=f_amp, f_stim_hz=0.04,
+        omega, r_uniform, a_0=0.07, delta_a=delta_a, beta_s=beta_s, t_onset_s=180.0, f_amp=f_amp, f_stim_hz=0.04,
     )
     sn = Subnetwork(
         name="ctx",
@@ -189,19 +185,28 @@ def run_pk_sim(delta_a: float, beta_s: float, f_amp: float, seed: int = 42, sim_
     return np.asarray(t_ms, dtype=np.float64) * 1e-3, np.asarray(y_out[:, 0, :, 0], dtype=np.float64)
 
 
-t_s, x_dmt_0 = run_pk_sim(delta_a=0.06, beta_s=284.0, f_amp=0.0, seed=42)
-_, x_dmt_f = run_pk_sim(delta_a=0.06, beta_s=284.0, f_amp=0.08, seed=42)
-_, x_pcb_0 = run_pk_sim(delta_a=0.007, beta_s=588.0, f_amp=0.0, seed=42)
-_, x_pcb_f = run_pk_sim(delta_a=0.007, beta_s=588.0, f_amp=0.08, seed=42)
+seeds_pk = (42, 43, 44, 45)
+chis_dmt, chis_pcb = [], []
+t_s, t_win = np.array([]), np.array([])
+for sd in seeds_pk:
+    t_s, x_dmt_0 = run_pk_sim(delta_a=0.022, beta_s=284.0, f_amp=0.0, seed=sd)
+    _, x_dmt_f = run_pk_sim(delta_a=0.022, beta_s=284.0, f_amp=0.01, seed=sd)
+    _, x_pcb_0 = run_pk_sim(delta_a=0.007, beta_s=588.0, f_amp=0.0, seed=sd)
+    _, x_pcb_f = run_pk_sim(delta_a=0.007, beta_s=588.0, f_amp=0.01, seed=sd)
+    t_win, cd_i = p25.compute_windowed_susceptibility(x_dmt_f, x_dmt_0, t_s)
+    _, cp_i = p25.compute_windowed_susceptibility(x_pcb_f, x_pcb_0, t_s)
+    chis_dmt.append(cd_i)
+    chis_pcb.append(cp_i)
 
-t_win, chi_dmt = p25.compute_windowed_susceptibility(x_dmt_f, x_dmt_0, t_s)
-_, chi_pcb = p25.compute_windowed_susceptibility(x_pcb_f, x_pcb_0, t_s)
-delta_peak = np.max(chi_dmt - chi_pcb, axis=0)
+chi_dmt = np.mean(chis_dmt, axis=0)
+chi_pcb = np.mean(chis_pcb, axis=0)
+bolus_mask = (t_win >= 180.0) & (t_win <= 900.0)
+delta_peak = np.max((chi_dmt - chi_pcb)[bolus_mask], axis=0)
 pet_corrs = p25.correlate_with_pet_maps(delta_peak, data)
 
-a_dmt_traj = 0.07 - 0.06 * float(pet_bel.mean()) * p25.pk_bolus_envelope(t_s, 180.0, 284.0)
-a_pcb_traj = 0.07 - 0.007 * float(pet_bel.mean()) * p25.pk_bolus_envelope(t_s, 180.0, 588.0)
-print(f"Peak mean χ — DMT: {chi_dmt.mean(axis=1).max():.4f} | PCB: {chi_pcb.mean(axis=1).max():.4f}")
+a_dmt_traj = 0.07 - 0.022 * p25.pk_bolus_envelope(t_s, 180.0, 284.0)
+a_pcb_traj = 0.07 - 0.007 * p25.pk_bolus_envelope(t_s, 180.0, 588.0)
+print(f"Bolus peak mean χ (4 seeds, F_ext=0.01) — DMT: {chi_dmt[bolus_mask].mean(axis=1).max():.4f} | PCB: {chi_pcb[bolus_mask].mean(axis=1).max():.4f}")
 for lbl, (r_val, p_val) in pet_corrs.items():
     print(f"  Δχ_max vs. {lbl:20s}: r = {r_val:+.3f} (p = {p_val:.2e})")
 

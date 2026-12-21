@@ -27,7 +27,7 @@
 # $$\tau\,\dot{y}_i = -\gamma\, y_i + e_i + g_{\mathrm{bw}}\, y_{i+1}(t - d) + I_i(t),$$
 # $$\tau\,\dot{e}_i = -\gamma\, e_i - k_{\mathrm{fb}}\, y_i + g_{\mathrm{fw}}\, y_{i-1}(t - d),$$
 #
-# with axonal delay $d = 12\,\mathrm{ms}$ (`lengths = 12 mm`, `cv = 1.0 m/s`), membrane time constant $\tau = 19\,\mathrm{ms}$, damping $\gamma = 0.40$, and feedback stiffness $k_{\mathrm{fb}} = 1.05$ yielding endogenous alpha-band resonance (~10 Hz).
+# with axonal delay $d = 6\,\mathrm{ms}$ (`lengths = 6 mm`, `cv = 1.0 m/s`), membrane time constant $\tau = 16\,\mathrm{ms}$, damping $\gamma = 0.40$, and feedback stiffness $k_{\mathrm{fb}} = 1.25$ yielding endogenous alpha-band resonance (**~9.4–9.6 Hz**) in both backward and forward regimes.
 #
 # The 2D-FFT traveling-wave log-ratio (in dB) separates forward (occipital→frontal, $f>0, k<0$) from backward (frontal→occipital, $f>0, k>0$) spatiotemporal power:
 #
@@ -81,7 +81,7 @@ plt.show()
 PredictiveCodingAlpha = ExprModel.from_equations(
     "PredictiveCodingAlpha",
     state_vars=["y", "e"],
-    params={"tau": 19.0, "damp": 0.40, "k_fb": 1.05, "drive": 0.0},
+    params={"tau": 16.0, "damp": 0.40, "k_fb": 1.25, "drive": 0.0},
     equations={
         "y": "(-damp * y + e + c_1 + drive) / tau",
         "e": "(-damp * e - k_fb * y + c_0) / tau",
@@ -93,7 +93,7 @@ PredictiveCodingAlpha = ExprModel.from_equations(
 n_levels = 7
 w_fw = np.zeros((n_levels, n_levels), dtype=np.float64)
 w_bw = np.zeros((n_levels, n_levels), dtype=np.float64)
-lengths_mm = np.full((n_levels, n_levels), 12.0, dtype=np.float64)  # cv=1.0 mm/ms -> 12 ms delay
+lengths_mm = np.full((n_levels, n_levels), 6.0, dtype=np.float64)  # cv=1.0 mm/ms -> 6 ms delay
 for i in range(n_levels):
     if i > 0:
         w_fw[i, i - 1] = 1.0  # occipital -> frontal
@@ -101,12 +101,15 @@ for i in range(n_levels):
         w_bw[i, i + 1] = 1.0  # frontal -> occipital
 
 eeg_gain = al.build_midline_eeg_leadfield(n_levels=n_levels, sigma_levels=0.70)
+mid_arc_mm = np.concatenate(
+    [[0.0], np.cumsum(np.linalg.norm(np.diff(ds["midline_coords"], axis=0), axis=1))]
+)
 
 def run_pc_chain(g_fw: float, g_bw: float, sim_ms: float = 6000.0, burn_ms: float = 1000.0, seed: int = 42):
     model = PredictiveCodingAlpha(
-        tau=np.full(n_levels, 19.0),
+        tau=np.full(n_levels, 16.0),
         damp=np.full(n_levels, 0.40),
-        k_fb=np.full(n_levels, 1.05),
+        k_fb=np.full(n_levels, 1.25),
         drive=np.zeros(n_levels),
     )
     sn = Subnetwork(
@@ -118,6 +121,8 @@ def run_pc_chain(g_fw: float, g_bw: float, sim_ms: float = 6000.0, burn_ms: floa
         ),
         nnodes=n_levels,
     )
+    # Note mosaic cvar binding: target_cvar="y" binds to c_0 (entering de/dt) and
+    # target_cvar="e" binds to c_1 (entering dy/dt), preserving the Markdown ODEs.
     sn.projections = [
         intra(sn, "y", "y", weights=w_fw, lengths=lengths_mm, cv=1.0, coupling=Linear(a=g_fw)),
         intra(sn, "y", "e", weights=w_bw, lengths=lengths_mm, cv=1.0, coupling=Linear(a=g_bw)),
@@ -144,24 +149,22 @@ fs_sim = 200.0
 
 rest_lr = al.compute_windowed_2dfft_lr(rest_eeg, fs_sim)
 echo_lr = al.compute_windowed_2dfft_lr(echo_eeg, fs_sim)
-rest_pw = al.measure_phase_wave_direction(rest_eeg, fs_sim)
-echo_pw = al.measure_phase_wave_direction(echo_eeg, fs_sim)
+rest_pw = al.measure_phase_wave_direction(rest_eeg, fs_sim, arc_mm=mid_arc_mm)
+echo_pw = al.measure_phase_wave_direction(echo_eeg, fs_sim, arc_mm=mid_arc_mm)
 
 print(
     f"Rest (BW) — peak={rest_pw['peak_f_hz']:.2f} Hz | 2D-FFT alpha LR={rest_lr['alpha_lr_db']:+.2f} dB "
-    f"| wave coh={rest_pw['det']['direction_coherence']:.2f} "
-    f"| v_x={float(np.nanmean(rest_pw['det']['velocity'][..., 0])):+.2f}"
+    f"| adj-grad v={rest_pw['adj_vel_mm_s']:+.0f} mm/s (Δφ={rest_pw['adj_dphi']:+.3f} rad)"
 )
 print(
     f"Echo (FW) — peak={echo_pw['peak_f_hz']:.2f} Hz | 2D-FFT alpha LR={echo_lr['alpha_lr_db']:+.2f} dB "
-    f"| wave coh={echo_pw['det']['direction_coherence']:.2f} "
-    f"| v_x={float(np.nanmean(echo_pw['det']['velocity'][..., 0])):+.2f}"
+    f"| adj-grad v={echo_pw['adj_vel_mm_s']:+.0f} mm/s (Δφ={echo_pw['adj_dphi']:+.3f} rad)"
 )
 
 # %% [markdown]
 # ## 3. Sweep Over Bottom-Up vs. Top-Down Gain Balance (Fig. 4)
 #
-# Sweeping the feedforward fraction $g_{\mathrm{fw}} / (g_{\mathrm{fw}} + g_{\mathrm{bw}})$ at fixed total coupling produces a smooth, monotonic reversal from **backward alpha waves (rest)** to **forward alpha waves (visual echoes)**.
+# Sweeping the feedforward fraction $g_{\mathrm{fw}} / (g_{\mathrm{fw}} + g_{\mathrm{bw}})$ at fixed total coupling (averaged over 3 seeds) produces a smooth reversal from **backward alpha waves (rest)** to **forward alpha waves (visual echoes)**. Note that `frac_fw = 0.50` need not sit exactly at `0 dB` because `g_fw` drives prediction error `e` while `g_bw` drives activity `y` (asymmetric state-space coupling).
 
 # %%
 fractions = np.linspace(0.15, 0.85, 7)
@@ -170,8 +173,11 @@ sweep_alpha_lr = np.zeros(len(fractions))
 for idx, frac in enumerate(fractions):
     g_fw_i = total_g * float(frac)
     g_bw_i = total_g * (1.0 - float(frac))
-    _, eeg_i = run_pc_chain(g_fw=g_fw_i, g_bw=g_bw_i, sim_ms=5000.0, burn_ms=1000.0, seed=42 + idx)
-    sweep_alpha_lr[idx] = al.compute_windowed_2dfft_lr(eeg_i, fs_sim)["alpha_lr_db"]
+    vals = []
+    for sd in (42, 43, 44):
+        _, eeg_i = run_pc_chain(g_fw=g_fw_i, g_bw=g_bw_i, sim_ms=5000.0, burn_ms=1000.0, seed=sd + idx * 10)
+        vals.append(al.compute_windowed_2dfft_lr(eeg_i, fs_sim)["alpha_lr_db"])
+    sweep_alpha_lr[idx] = float(np.mean(vals))
     print(f"frac_fw={frac:.2f} (g_fw={g_fw_i:.2f}, g_bw={g_bw_i:.2f}) -> alpha LR={sweep_alpha_lr[idx]:+.2f} dB")
 
 fig_tvb = al.plot_tvb_wave_reversal(

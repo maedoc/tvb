@@ -75,7 +75,12 @@ print(
     f"r(PC1, FC_str)={pearsonr(pca['pc1'], fc_str).statistic:+.3f} | "
     f"r(PC1, SC_str)={pearsonr(pca['pc1'], sc_str).statistic:+.3f}"
 )
-print(f"Empirical r(log1p SC, FC)={pearsonr(np.log1p(sc[iu]), fc[iu]).statistic:+.3f}")
+mz_raw = (myelin - myelin.mean()) / max(float(myelin.std()), 1e-12)
+keep_m = mz_raw >= -2.5
+print(
+    f"Empirical r(log1p SC, FC)={pearsonr(np.log1p(sc[iu]), fc[iu]).statistic:+.3f} | "
+    f"r(PC1, myelin) excl. {int((~keep_m).sum())} low-myelin outliers={pearsonr(pca['pc1'][keep_m], myelin[keep_m]).statistic:+.3f}"
+)
 
 fig_1 = shafiei2020.plot_fig1_empirical_gradients(pca, myelin, sc_str, fc_str, systems)
 plt.show()
@@ -85,11 +90,11 @@ plt.show()
 # %% [markdown]
 # ## 2. Analytical Linearized Baseline (`control.lyapunov_lagged_fc`)
 #
-# Before launching stochastic neural-mass simulations, we evaluate the exact stationary FC and lag-1 autocorrelation (`τ = 0.72 s`, matching HCP TR) under homogeneous ($\beta = 0$) vs. myelin-graded ($\beta = 0.20$) local decay rates on the spectral-normalized Schaefer-400 connectome.
+# Before launching stochastic neural-mass simulations, we evaluate the exact stationary FC and lag-1 autocorrelation (`τ = 0.72 s`, matching HCP TR) under homogeneous ($\beta = 0$) vs. myelin-graded ($\beta = 0.20$) local decay rates on the spectral-normalized Schaefer-400 connectome. We winsorize `mz` to `[-2.5, 2.5]` to guard against 7–8 extreme low-myelin dropout parcels (`T1w/T2w` down to `0.51`).
 
 # %%
 sc_spec = sc / max(float(np.linalg.norm(sc, 2)), 1e-12)
-mz = (myelin - myelin.mean()) / max(float(myelin.std()), 1e-12)
+mz = np.clip(mz_raw, -2.5, 2.5)
 
 def _eval_analytical(beta: float, g_val: float = 0.38):
     alpha_vec = np.clip(1.0 + beta * mz, 0.45, 2.0)
@@ -117,13 +122,13 @@ print(
 # %% [markdown]
 # ## 3. Biophysical 400-Node `ReducedWongWang` `nb.sweep` & Balloon-Windkessel BOLD
 #
-# We keep nodes in the non-saturated regime ($w_0 = 0.60, I_o = 0.30, \langle S \rangle \approx 0.34$–$0.46$) and run two C++ SIMD `nb.sweep` calls across global coupling $G \in \{0.05, 0.25, 0.50, 0.75, 1.00\}$: homogeneous ($w_i = 0.60$) vs. myelin-graded ($w_i = 0.60 - 0.12\,z_{\mathrm{myelin}, i}$). Note that synaptic gating `S` lag-1 AC is sampled at `Δt = 0.10 s`, whereas the analytical Lyapunov baseline and `fmri_balloon.apply_balloon_windkessel` BOLD trace use `TR = 0.72 s`.
+# We use a biophysically clean noise level (`nsig = 1e-5` at `dt = 5.0 ms`, `std/step = 0.010` — avoiding boundary clamping on `S ∈ [0, 1]`) and sweep global coupling $G \in \{0.25, 0.50, 0.75, 1.00, 1.25, 1.50\}$ comparing homogeneous ($w_i = 0.60$) vs. myelin-graded ($w_i = 0.60 - 0.12\,z_{\mathrm{myelin}, i}$) local recurrence. Both neural `S` and `fmri_balloon.apply_balloon_windkessel(..., preset="tvb_legacy_bw")` `BOLD` autocorrelations are evaluated at the **matched lag `τ ≈ 0.72 s`** (lag 7 at `Δt = 0.10 s` for `S`, lag 1 at `TR = 0.72 s` for `BOLD`).
 
 # %%
-g_vals = np.array([0.05, 0.25, 0.50, 0.75, 1.00])
+g_vals = np.array([0.25, 0.50, 0.75, 1.00, 1.25, 1.50])
 
 def _sweep_rww(beta: float, seed: int = 42):
-    w_vec = np.clip(0.60 - beta * mz, 0.3, 0.9)
+    w_vec = np.clip(0.60 - beta * mz, 0.35, 0.85)
     rww = models.ReducedWongWang(
         w=w_vec,
         J_N=np.array([0.2609]),
@@ -137,7 +142,7 @@ def _sweep_rww(beta: float, seed: int = 42):
         model=rww,
         scheme=integrators.EulerStochastic(
             dt=5.0,
-            noise=integrators.noise.Additive(nsig=np.array([0.002]), noise_seed=seed),
+            noise=integrators.noise.Additive(nsig=np.array([1e-5]), noise_seed=seed),
         ),
         nnodes=n_nodes,
         monitors=[monitors.TemporalAverage(period=100.0)],
@@ -164,36 +169,39 @@ def _sweep_rww(beta: float, seed: int = 42):
         **{"ctx.intra.a": g_vals},
     )
     r_fcs = np.zeros(len(g_vals), dtype=np.float64)
-    ac1_list = []
+    ac_list = []
     for k in range(len(g_vals)):
         s_ts = np.asarray(sw.tavg["ctx"][k, :, 0, :, 0], dtype=np.float64)
-        ac1_list.append(shafiei2020.compute_lag1_ac(s_ts))
+        ac_list.append(shafiei2020.compute_lag_ac(s_ts, lag=7))
         fc_s = fcd.compute_fc(s_ts)
         r_fcs[k] = float(pearsonr(fc_s[iu], fc[iu]).statistic)
-    return ac1_list, r_fcs, np.asarray(sw.tavg["ctx"][-1, :, 0, :, 0], dtype=np.float64)
+    # Use G = 1.0 (index 3) — non-saturated balanced regime
+    s_ref = np.asarray(sw.tavg["ctx"][3, :, 0, :, 0], dtype=np.float64)
+    return ac_list, r_fcs, s_ref
 
-ac1_homo_list, r_fc_homo, s_homo_best = _sweep_rww(beta=0.0, seed=42)
-ac1_grad_list, r_fc_grad, s_grad_best = _sweep_rww(beta=0.12, seed=42)
+ac_homo_list, r_fc_homo, s_homo_ref = _sweep_rww(beta=0.0, seed=42)
+ac_grad_list, r_fc_grad, s_grad_ref = _sweep_rww(beta=0.12, seed=42)
 
-# Pass synaptic gating S through Balloon-Windkessel HRF at HCP TR = 720 ms
-_, bold_grad = fmri_balloon.apply_balloon_windkessel(s_grad_best, dt_ms=100.0, tr_ms=720.0)
-ac1_bold_grad = shafiei2020.compute_lag1_ac(np.asarray(bold_grad[20:], dtype=np.float64))
+# Pass synaptic gating S through Balloon-Windkessel HRF (tvb_legacy_bw preset) at HCP TR = 720 ms
+_, bold_grad = fmri_balloon.apply_balloon_windkessel(s_grad_ref, dt_ms=100.0, tr_ms=720.0, preset="tvb_legacy_bw")
+ac1_bold_grad = shafiei2020.compute_lag_ac(np.asarray(bold_grad[20:], dtype=np.float64), lag=1)
 
 print(
-    f"RWW Homo (G={g_vals[-1]:.2f}): S_mean={s_homo_best.mean():.3f} | "
-    f"r(AC1, myelin)={pearsonr(ac1_homo_list[-1], myelin).statistic:+.3f}"
+    f"RWW Homo (G={g_vals[3]:.2f}): S_mean={s_homo_ref.mean():.3f} | "
+    f"r(AC_0.7s, myelin)={pearsonr(ac_homo_list[3], myelin).statistic:+.3f}"
 )
 print(
-    f"RWW Graded (G={g_vals[-1]:.2f}): S_mean={s_grad_best.mean():.3f} | "
-    f"r(AC1_S, myelin)={pearsonr(ac1_grad_list[-1], myelin).statistic:+.3f} | "
-    f"r(AC1_BOLD, myelin)={pearsonr(ac1_bold_grad, myelin).statistic:+.3f} | "
+    f"RWW Graded (G={g_vals[3]:.2f}): S_mean={s_grad_ref.mean():.3f} | "
+    f"r(AC_S_0.7s, myelin)={pearsonr(ac_grad_list[3], myelin).statistic:+.3f} | "
+    f"r(AC_BOLD_0.72s, myelin)={pearsonr(ac1_bold_grad, myelin).statistic:+.3f} | "
     f"BOLD AC1=[{ac1_bold_grad.min():.2f}, {ac1_bold_grad.max():.2f}]"
 )
 
 fig_3 = shafiei2020.plot_fig3_tvb_vs_empirical(
     myelin, pca["pc1"],
     ana_homo_ac1, ana_grad_ac1,
-    ac1_homo_list[-1], ac1_grad_list[-1],
+    ac_homo_list[3], ac_grad_list[3],
     g_vals, r_fc_grad, r_fc_ana_grad,
+    rww_grad_bold_ac1=ac1_bold_grad,
 )
 plt.show()

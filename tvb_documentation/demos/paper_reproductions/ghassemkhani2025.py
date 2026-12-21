@@ -32,9 +32,15 @@ from . import neuro_io
 
 DATASET_ID = "ds004504"
 SUBDIR = "ghassemkhani2025"
-EXEMPLAR_SUBJECTS = (
+COHORT_SUBJECTS = (
+    ("HC", "sub-038"),
     ("HC", "sub-039"),
+    ("HC", "sub-040"),
     ("AD", "sub-003"),
+    ("AD", "sub-005"),
+    ("AD", "sub-006"),
+    ("FTD", "sub-067"),
+    ("FTD", "sub-069"),
     ("FTD", "sub-070"),
 )
 TEN20_LABELS = (
@@ -59,39 +65,44 @@ def _group_counts(rows: Sequence[Dict[str, str]]) -> Dict[str, int]:
     return counts
 
 
+def _make_synthetic_subject(
+    rng: np.random.Generator,
+    sid: str,
+    t: np.ndarray,
+    fs: float,
+    pf_mu: float,
+    a_amp: float,
+    d_post: float,
+    d_ant: float,
+) -> Dict[str, object]:
+    pf = pf_mu + rng.normal(0.0, 0.35)
+    data = np.zeros((len(TEN20_LABELS), t.size), dtype=np.float64)
+    for ci, ch in enumerate(TEN20_LABELS):
+        d_w = d_ant if ch in ANT_LABELS else (d_post if ch in POST_LABELS else 1.2)
+        alpha_w = a_amp * (1.4 if ch in POST_LABELS else 0.7)
+        sig = alpha_w * np.sin(2.0 * np.pi * pf * t + rng.uniform(0, 2 * np.pi))
+        sig += d_w * np.sin(2.0 * np.pi * 2.8 * t + rng.uniform(0, 2 * np.pi))
+        data[ci] = sig + 1.4 * rng.standard_normal(t.size)
+    return {
+        "sid": sid, "data": data, "sfreq": fs, "ch_names": list(TEN20_LABELS),
+        "age": "68", "gender": "M", "mmse": "22",
+    }
+
+
 def _synthetic_cohort(seed: int = 42) -> Dict[str, object]:
     rng = np.random.default_rng(seed)
     fs = 250.0
-    n_samp = int(60.0 * fs)
-    t = np.arange(n_samp, dtype=np.float64) / fs
-    subjects: Dict[str, Dict[str, object]] = {}
+    t = np.arange(int(60.0 * fs), dtype=np.float64) / fs
+    groups: Dict[str, List[Dict[str, object]]] = {"HC": [], "AD": [], "FTD": []}
     specs = {
-        "HC": ("sub-039", 70, "M", 30, 9.2, 4.5, 1.0, 1.0),
-        "AD": ("sub-003", 70, "M", 14, 6.4, 2.2, 2.6, 1.4),
-        "FTD": ("sub-070", 67, "F", 22, 8.0, 1.6, 2.2, 2.8),
+        "HC": (("sub-038", "sub-039", "sub-040"), 9.4, 4.5, 1.0, 1.0),
+        "AD": (("sub-003", "sub-005", "sub-006"), 6.8, 2.2, 2.6, 1.4),
+        "FTD": (("sub-067", "sub-069", "sub-070"), 7.8, 1.8, 2.0, 2.8),
     }
-    for grp, (sid, age, gender, mmse, pf, a_amp, d_post, d_ant) in specs.items():
-        data = np.zeros((len(TEN20_LABELS), n_samp), dtype=np.float64)
-        for ci, ch in enumerate(TEN20_LABELS):
-            is_ant = ch in ANT_LABELS
-            is_post = ch in POST_LABELS
-            d_w = d_ant if is_ant else (d_post if is_post else 1.2)
-            alpha_w = a_amp * (1.4 if is_post else 0.7)
-            sig = alpha_w * np.sin(2.0 * np.pi * pf * t + rng.uniform(0, 2 * np.pi))
-            sig += d_w * np.sin(2.0 * np.pi * 2.8 * t + rng.uniform(0, 2 * np.pi))
-            sig += 1.4 * rng.standard_normal(n_samp)
-            data[ci] = sig
-        subjects[grp] = {
-            "sid": sid,
-            "data": data,
-            "sfreq": fs,
-            "ch_names": list(TEN20_LABELS),
-            "age": str(age),
-            "gender": gender,
-            "mmse": str(mmse),
-        }
+    for grp, (sids, pf_mu, a_amp, d_post, d_ant) in specs.items():
+        groups[grp] = [_make_synthetic_subject(rng, sid, t, fs, pf_mu, a_amp, d_post, d_ant) for sid in sids]
     return {
-        "subjects": subjects,
+        "groups": groups,
         "group_counts": {"C": 29, "A": 36, "F": 23},
         "n_participants": 88,
         "is_synthetic": True,
@@ -112,18 +123,18 @@ def load_ghassemkhani2025_dataset(
     max_seconds: float = 60.0,
     seed: int = 42,
 ) -> Dict[str, object]:
-    """Load OpenNeuro ``ds004504`` metadata plus 1 HC, 1 AD, and 1 FTD ``.set`` derivative."""
+    """Load OpenNeuro ``ds004504`` metadata plus 3-subj/group HC, AD, and FTD ``.set`` files."""
     try:
         p_tsv = neuro_io.fetch_openneuro_s3_file(DATASET_ID, "participants.tsv", subdir=SUBDIR)
         rows = _read_participants(p_tsv)
         meta_map = {r["participant_id"]: r for r in rows}
-        subjects: Dict[str, Dict[str, object]] = {}
-        for grp, sid in EXEMPLAR_SUBJECTS:
+        groups: Dict[str, List[Dict[str, object]]] = {"HC": [], "AD": [], "FTD": []}
+        for grp, sid in COHORT_SUBJECTS:
             rel = f"derivatives/{sid}/eeg/{sid}_task-eyesclosed_eeg.set"
             set_path = neuro_io.fetch_openneuro_s3_file(DATASET_ID, rel, subdir=SUBDIR)
             rec = neuro_io.read_eeglab_set(set_path, max_seconds=max_seconds)
             meta = meta_map.get(sid, {})
-            subjects[grp] = {
+            groups[grp].append({
                 "sid": sid,
                 "data": _average_reference(np.asarray(rec["data"], dtype=np.float64)),
                 "sfreq": float(rec["sfreq"]),
@@ -131,9 +142,9 @@ def load_ghassemkhani2025_dataset(
                 "age": str(meta.get("Age", "n/a")),
                 "gender": str(meta.get("Gender", "n/a")),
                 "mmse": str(meta.get("MMSE", "n/a")),
-            }
+            })
         return {
-            "subjects": subjects,
+            "groups": groups,
             "group_counts": _group_counts(rows),
             "n_participants": len(rows),
             "is_synthetic": False,
@@ -152,6 +163,27 @@ def _channel_indices(ch_names: Sequence[str], targets: Sequence[str]) -> List[in
     return [i for i, name in enumerate(lower) if name in {t.lower() for t in targets}]
 
 
+def compute_higuchi_fd(x: np.ndarray, k_max: int = 8) -> float:
+    """Compute Higuchi fractal dimension (FD) of a 1D signal (paper's primary metric)."""
+    sig = np.asarray(x, dtype=np.float64)
+    n = sig.size
+    lk = np.zeros(k_max, dtype=np.float64)
+    for k in range(1, k_max + 1):
+        lm = []
+        for m in range(k):
+            idx = np.arange(m, n, k)
+            if idx.size < 2:
+                continue
+            norm = (n - 1) / (float(idx.size - 1) * k)
+            lm.append(float(np.sum(np.abs(np.diff(sig[idx]))) * norm / k))
+        lk[k - 1] = float(np.mean(lm)) if lm else np.nan
+    ok = np.isfinite(lk) & (lk > 0.0)
+    if np.sum(ok) < 2:
+        return float("nan")
+    ks = np.arange(1, k_max + 1, dtype=np.float64)[ok]
+    return float(-np.polyfit(np.log(ks), np.log(lk[ok]), 1)[0])
+
+
 def compute_region_metrics(
     data_ch_t: np.ndarray,
     sfreq: float,
@@ -159,9 +191,9 @@ def compute_region_metrics(
     region_targets: Sequence[str],
     *,
     peak_band: Tuple[float, float] = (4.0, 14.0),
-    lzc_max_samples: int = 3000,
+    lzc_max_samples: int = 1000,
 ) -> Dict[str, object]:
-    """Compute Welch PSD, peak frequency, 1/f exponent, relative bandpower, and LZC."""
+    """Compute Welch PSD, peak freq, 1/f exponent, bandpower, matched-window LZC, and HFD."""
     idx = _channel_indices(ch_names, region_targets)
     sub = np.asarray(data_ch_t[idx], dtype=np.float64)
     nperseg = int(min(4.0 * sfreq, sub.shape[1]))
@@ -171,7 +203,9 @@ def compute_region_metrics(
     _, slope, intercept = spectral.detrend_one_over_f(freqs, psd_mean, fit_range=(2.0, 40.0))
     bp = spectral.compute_bandpower(freqs, psd_mean, BANDS, relative=True)
     step = max(1, int(round(sfreq / 100.0)))
-    lzc_vals = [float(complexity.compute_lzc(sub[ci, ::step][:lzc_max_samples])) for ci in range(sub.shape[0])]
+    segs = [sub[ci, ::step][:lzc_max_samples] for ci in range(sub.shape[0])]
+    lzc_vals = [float(complexity.compute_lzc(s)) for s in segs]
+    hfd_vals = [compute_higuchi_fd(s, k_max=8) for s in segs]
     return {
         "freqs": freqs,
         "psd": psd_mean,
@@ -180,7 +214,38 @@ def compute_region_metrics(
         "offset": float(intercept),
         "bandpower": {k: float(v) for k, v in bp.items()},
         "lzc": float(np.mean(lzc_vals)),
+        "hfd": float(np.nanmean(hfd_vals)),
     }
+
+
+def summarize_group_cohorts(
+    group_recs: Dict[str, List[Dict[str, object]]],
+    *,
+    peak_band: Tuple[float, float] = (4.0, 14.0),
+) -> Dict[str, Dict[str, object]]:
+    """Aggregate anterior/posterior metrics as medians & IQRs across mini-cohort subjects."""
+    out: Dict[str, Dict[str, object]] = {}
+    for grp, recs in group_recs.items():
+        grp_out: Dict[str, object] = {"n": len(recs)}
+        for reg, labels in (("Ant", ANT_LABELS), ("Post", POST_LABELS)):
+            items = [compute_region_metrics(r["data"], r["sfreq"], r["ch_names"], labels, peak_band=peak_band) for r in recs]
+            f_ref = items[0]["freqs"]
+            mask = (f_ref >= 1.5) & (f_ref <= 35.0)
+            p_stack = np.stack([np.interp(f_ref[mask], it["freqs"], it["psd"]) for it in items])
+            grp_out[reg] = {
+                "freqs": f_ref[mask],
+                "psd_q50": np.median(p_stack, axis=0),
+                "psd_q25": np.percentile(p_stack, 25.0, axis=0),
+                "psd_q75": np.percentile(p_stack, 75.0, axis=0),
+                "items": items,
+                "slow": np.percentile([it["bandpower"]["delta"] + it["bandpower"]["theta"] for it in items], [25, 50, 75]),
+                "peak_f_hz": float(np.median([it["peak_f_hz"] for it in items])),
+                "exponent": float(np.median([it["exponent"] for it in items])),
+                "lzc": np.percentile([it["lzc"] for it in items], [25, 50, 75]),
+                "hfd": np.percentile([it["hfd"] for it in items], [25, 50, 75]),
+            }
+        out[grp] = grp_out
+    return out
 
 
 def summarize_group_regions(
@@ -268,52 +333,66 @@ def _plot_region_bars(
     ax.grid(axis="y", alpha=0.3)
 
 
+def _plot_iqr_region_bars(
+    ax: plt.Axes,
+    emp_cohort: Dict[str, Dict[str, object]],
+    key: str,
+    ylabel: str,
+    title: str,
+    groups: Sequence[str],
+    colors: Sequence[str],
+) -> None:
+    x = np.array([0.0, 1.0])
+    width = 0.24
+    max_val = 0.0
+    for gi, (grp, col) in enumerate(zip(groups, colors)):
+        q_ant = emp_cohort[grp]["Ant"][key]
+        q_post = emp_cohort[grp]["Post"][key]
+        meds = [q_ant[1], q_post[1]]
+        err_lo = [q_ant[1] - q_ant[0], q_post[1] - q_post[0]]
+        err_hi = [q_ant[2] - q_ant[1], q_post[2] - q_post[1]]
+        max_val = max(max_val, float(max(q_ant[2], q_post[2])))
+        ax.bar(x + (gi - 1) * width, meds, width=width, color=col, yerr=[err_lo, err_hi], capsize=3, label=grp)
+    ax.set_xticks(x)
+    ax.set_xticklabels(["Anterior\n(frontal)", "Posterior\n(parieto-occ.)"])
+    ax.set_ylabel(ylabel)
+    ax.set_ylim(0.0, max(max_val * 1.24, 1e-6))
+    ax.set_title(title)
+    ax.legend(frameon=False, fontsize=8.0, loc="upper center", ncol=len(groups))
+    ax.grid(axis="y", alpha=0.3)
+
+
 def plot_empirical_ad_ftd(
-    emp_summary: Dict[str, Dict[str, Dict[str, object]]],
+    emp_cohort: Dict[str, Dict[str, object]],
     group_counts: Dict[str, int],
     is_synthetic: bool = False,
 ) -> plt.Figure:
-    """Plot empirical HC vs. AD vs. FTD posterior PSD, relative bandpower, and LZC."""
+    """Plot mini-cohort HC vs. AD vs. FTD posterior PSD, slow-wave, LZC, and Higuchi FD."""
     groups = ("HC", "AD", "FTD")
     colors = ("#1d3557", "#e63946", "#2a9d8f")
-    fig, axes = plt.subplots(1, 3, figsize=(14.4, 4.3))
+    fig, axes = plt.subplots(1, 4, figsize=(16.2, 4.2))
+    n_each = emp_cohort["HC"]["n"]
     title_counts = f"n={group_counts.get('C', 0)} HC, {group_counts.get('A', 0)} AD, {group_counts.get('F', 0)} FTD"
     fig.suptitle(
-        f"Ghassemkhani et al. (2025) — ds004504 Resting EEG Exemplars ({title_counts})"
+        f"Ghassemkhani et al. (2025) — ds004504 Mini-Cohort ({n_each}/grp medians ± IQR; full: {title_counts})"
         + (" [Synthetic Fallback]" if is_synthetic else ""),
-        fontsize=11.5,
+        fontsize=10.8,
         fontweight="bold",
     )
     for grp, col in zip(groups, colors):
-        f = emp_summary[grp]["Post"]["freqs"]
-        p = emp_summary[grp]["Post"]["psd"]
-        mask = (f >= 1.5) & (f <= 35.0)
-        axes[0].semilogy(f[mask], p[mask], color=col, lw=2.0, label=f"{grp} (post)")
+        d = emp_cohort[grp]["Post"]
+        axes[0].semilogy(d["freqs"], d["psd_q50"], color=col, lw=2.0, label=f"{grp} (post)")
+        axes[0].fill_between(d["freqs"], d["psd_q25"], d["psd_q75"], color=col, alpha=0.14)
     axes[0].axvspan(8.0, 13.0, color="#ffb703", alpha=0.18, label="Alpha (8–13 Hz)")
     axes[0].set_xlabel("Frequency (Hz)")
-    axes[0].set_ylabel("PSD (a.u./Hz)")
+    axes[0].set_ylabel("PSD (median ± IQR)")
     axes[0].set_title("Posterior Eyes-Closed PSD")
-    axes[0].legend(frameon=False, fontsize=8.0)
+    axes[0].legend(frameon=False, fontsize=7.8)
     axes[0].grid(alpha=0.3)
 
-    _plot_region_bars(
-        axes[1],
-        emp_summary,
-        lambda m: m["bandpower"]["delta"] + m["bandpower"]["theta"],
-        "Relative (delta + theta) power",
-        "Regional Slow-Wave Burden",
-        groups,
-        colors,
-    )
-    _plot_region_bars(
-        axes[2],
-        emp_summary,
-        lambda m: m["lzc"],
-        "Normalized LZ76 complexity",
-        "Anterior vs. Posterior LZC",
-        groups,
-        colors,
-    )
+    _plot_iqr_region_bars(axes[1], emp_cohort, "slow", "Relative (δ + θ) power", "Regional Slow-Wave Burden", groups, colors)
+    _plot_iqr_region_bars(axes[2], emp_cohort, "lzc", "Normalized LZ76 (10 s)", "Anterior vs. Posterior LZC", groups, colors)
+    _plot_iqr_region_bars(axes[3], emp_cohort, "hfd", "Higuchi Fractal Dim. (k≤8)", "Anterior vs. Posterior HFD", groups, colors)
     fig.tight_layout()
     return fig
 

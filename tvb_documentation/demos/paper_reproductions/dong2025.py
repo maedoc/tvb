@@ -30,13 +30,25 @@ from tvb.analyzers.fcd import compute_fc, compute_sw_fcd
 from tvb.analyzers.fmri_balloon import apply_balloon_windkessel
 from tvb.analyzers.metric_proxy_metastability import compute_proxy_metastability_metric
 from tvb.analyzers.phase_synchrony import compute_kuramoto_order
-from tvb.datatypes.connectivity import Connectivity
 from tvb.datatypes.time_series import TimeSeries
 
 from .data_utils import cache_dir, ensure_file
 
 DONG_ZIP_URL = "https://github.com/dyqdyqonetwo/tDCS-HBM/archive/refs/heads/main.zip"
 DONG_ROOT = "tDCS-HBM-main"
+
+# Exact FreeSurfer aparc alphabetical DK-68 ordering (left-hemisphere 0..33, right-hemisphere 34..67)
+# matching tDCS-HBM's SC, FC_emp, F3a_Fp2c.mat (idx 25=+F3, idx 44=-Fp2), and F4a_Fp1c.mat (idx 59=+F4, idx 10=-Fp1).
+_APARC_34 = (
+    "bankssts", "caudalanteriorcingulate", "caudalmiddlefrontal", "cuneus", "entorhinal",
+    "fusiform", "inferiorparietal", "inferiortemporal", "isthmuscingulate", "lateraloccipital",
+    "lateralorbitofrontal", "lingual", "medialorbitofrontal", "middletemporal", "parahippocampal",
+    "paracentral", "parsopercularis", "parsorbitalis", "parstriangularis", "pericalcarine",
+    "postcentral", "posteriorcingulate", "precentral", "precuneus", "rostralanteriorcingulate",
+    "rostralmiddlefrontal", "superiorfrontal", "superiorparietal", "superiortemporal", "supramarginal",
+    "frontalpole", "temporalpole", "transversetemporal", "insula",
+)
+FREESURFER_DK68_LABELS: List[str] = [f"lh_{r}" for r in _APARC_34] + [f"rh_{r}" for r in _APARC_34]
 
 
 def _read_mat_vector(raw: bytes, key: str = "V") -> np.ndarray:
@@ -50,29 +62,28 @@ def _read_mat_vector(raw: bytes, key: str = "V") -> np.ndarray:
 
 
 def _load_dk68_labels() -> List[str]:
-    conn = Connectivity.from_file("connectivity_68.zip")
-    conn.configure()
-    return [str(lbl) for lbl in conn.region_labels]
+    """Return exact FreeSurfer left-first DK-68 ``aparc`` labels matching ``tDCS-HBM``."""
+    return list(FREESURFER_DK68_LABELS)
 
 
 def _make_synthetic_dong2025() -> Dict[str, object]:
-    """Deterministic synthetic fallback mirroring DK-68 SC, FC_emp, Para_E, and E-fields."""
+    """Deterministic synthetic fallback mirroring FreeSurfer left-first DK-68 inputs."""
     rng = np.random.default_rng(42)
-    conn = Connectivity.from_file("connectivity_68.zip")
-    conn.configure()
-    sc_raw = np.array(conn.weights, dtype=np.float64)
+    sc_raw = rng.random((68, 68))
     sc_raw = 0.5 * (sc_raw + sc_raw.T)
     np.fill_diagonal(sc_raw, 0.0)
     sc = sc_raw / np.maximum(sc_raw.max(), 1e-12) * 0.2
-    lengths = 0.5 * (conn.tract_lengths + conn.tract_lengths.T)
+    lengths = np.full((68, 68), 60.0, dtype=np.float64)
     np.fill_diagonal(lengths, 0.0)
     fc_emp = np.clip(0.35 * (sc / np.maximum(sc.max(), 1e-12)) + 0.1 * rng.standard_normal((68, 68)), -0.2, 0.9)
     fc_emp = 0.5 * (fc_emp + fc_emp.T)
     np.fill_diagonal(fc_emp, 1.0)
     v_f3 = np.zeros(68, dtype=np.float64)
     v_f4 = np.zeros(68, dtype=np.float64)
-    v_f3[24:28] = np.array([0.052, 0.035, -0.025, -0.056])
-    v_f4[58:62] = np.array([0.061, 0.038, -0.022, -0.048])
+    v_f3[25] = 0.0525   # lh_rostralmiddlefrontal (F3 anode)
+    v_f3[44] = -0.0561  # rh_lateralorbitofrontal (Fp2 cathode)
+    v_f4[59] = 0.0609   # rh_rostralmiddlefrontal (F4 anode)
+    v_f4[10] = -0.0484  # lh_lateralorbitofrontal (Fp1 cathode)
     return {
         "source": "synthetic_fallback",
         "sc": sc,
@@ -82,7 +93,7 @@ def _make_synthetic_dong2025() -> Dict[str, object]:
         "para_e": np.array([0.06705993, 0.30583862, 4.36959018, 0.02115425], dtype=np.float64),
         "v_f3a_fp2c": v_f3,
         "v_f4a_fp1c": v_f4,
-        "labels": [str(lbl) for lbl in conn.region_labels],
+        "labels": _load_dk68_labels(),
     }
 
 
@@ -124,11 +135,18 @@ def neural_to_bold(
     dt_ms: float,
     tr_ms: float = 720.0,
     preset: str = "stephan2007_3t",
+    burn_in_trs: int = 25,
 ) -> np.ndarray:
-    """Convert synaptic gating ``S`` ``(T, N)`` to downsampled BOLD ``(T_tr, N)``."""
+    """Convert synaptic gating ``S`` ``(T, N)`` to downsampled BOLD ``(T_tr, N)``.
+
+    Drops the first ``burn_in_trs`` (default 25 TRs = 18 s) to remove the
+    Balloon–Windkessel cold-start step response from ``(z=0, f=v=q=1)``.
+    """
     _, bold = apply_balloon_windkessel(s_trace, dt_ms=dt_ms, tr_ms=tr_ms, preset=preset)
     arr = np.asarray(bold, dtype=np.float64)
-    return arr[:, 0, :, 0] if arr.ndim == 4 else arr
+    out = arr[:, 0, :, 0] if arr.ndim == 4 else arr
+    drop = int(max(0, burn_in_trs))
+    return out[drop:] if drop > 0 and out.shape[0] > drop + 10 else out
 
 
 def _mean_spectral_entropy(bold: np.ndarray) -> float:
@@ -232,11 +250,16 @@ def plot_inputs(data: Dict[str, object]) -> plt.Figure:
     plt.colorbar(im1, ax=axes[1], fraction=0.046)
 
     idx = np.arange(len(v_f3))
-    axes[2].plot(idx, v_f3, lw=1.4, label="F3a-Fp2c (Left DLPFC)")
-    axes[2].plot(idx, v_f4, lw=1.4, alpha=0.85, label="F4a-Fp1c (Right DLPFC)")
+    axes[2].plot(idx, v_f3, lw=1.4, label="F3a-Fp2c (2/68 nonzero)")
+    axes[2].plot(idx, v_f4, lw=1.4, alpha=0.85, label="F4a-Fp1c (2/68 nonzero)")
+    axes[2].annotate("F3 (+)", xy=(25, v_f3[25]), xytext=(12, v_f3[25] + 0.008), fontsize=7.5, color="#1f77b4")
+    axes[2].annotate("Fp2 (−)", xy=(44, v_f3[44]), xytext=(36, v_f3[44] - 0.014), fontsize=7.5, color="#1f77b4")
+    axes[2].annotate("F4 (+)", xy=(59, v_f4[59]), xytext=(48, v_f4[59] + 0.008), fontsize=7.5, color="#ff7f0e")
+    axes[2].annotate("Fp1 (−)", xy=(10, v_f4[10]), xytext=(3, v_f4[10] - 0.014), fontsize=7.5, color="#ff7f0e")
     axes[2].axhline(0.0, color="0.4", lw=0.8, ls="--")
-    axes[2].set_title("SimNIBS Normal E-Field (V)")
-    axes[2].set_xlabel("DK-68 Region Index")
+    axes[2].set_ylim(min(v_f3.min(), v_f4.min()) - 0.025, max(v_f3.max(), v_f4.max()) + 0.025)
+    axes[2].set_title("SimNIBS Normal E-Field (FreeSurfer DK-68)")
+    axes[2].set_xlabel("DK-68 FreeSurfer Region Index (lh 0–33, rh 34–67)")
     axes[2].set_ylabel("E_normal (arb. / V/m scaled)")
     axes[2].legend(fontsize=8)
     fig.tight_layout()
@@ -290,9 +313,9 @@ def plot_montage_results(
     sc_prop_f3 = sc @ v_f3
     axes[1, 2].scatter(v_f3, d_f3, s=22, alpha=0.8, label=f"Direct E (r={pearsonr(v_f3, d_f3).statistic:.2f})")
     axes[1, 2].scatter(sc_prop_f3 / max(np.std(sc_prop_f3), 1e-9) * np.std(v_f3), d_f3, s=22, alpha=0.65,
-                       marker="^", label=f"SC·E (r={pearsonr(sc_prop_f3, d_f3).statistic:.2f})")
+                       marker="^", label=f"SC·E (norm., r={pearsonr(sc_prop_f3, d_f3).statistic:.2f})")
     axes[1, 2].axhline(0.0, color="0.5", lw=0.7, ls="--")
-    axes[1, 2].set_xlabel("Normal E-field / SC-propagated E-field")
+    axes[1, 2].set_xlabel("Normal E-field / normalized SC·E")
     axes[1, 2].set_ylabel("Δ mean S (tDCS − Sham)")
     axes[1, 2].set_title(f"Focal & Network Spread (F3a-Fp2c; F4 Δmax={np.abs(d_f4).max():.3f})", fontsize=9.5)
     axes[1, 2].legend(fontsize=8)

@@ -64,7 +64,8 @@ emp_top3_pct = 100.0 * float(emp_eigs[:3].sum() / emp_eigs.sum())
 print(
     f"Synthetic fallback: {emp['is_synthetic']} | "
     f"eigs: {emp_eigs.shape} | complex_ts: {emp['complex_ts'].shape} | "
-    f"global_synch: {emp['global_synch'].shape}"
+    f"global_synch: {emp['global_synch'].shape} "
+    f"(unnormalized summary [{emp['global_synch'].min():.0f}, {emp['global_synch'].max():.0f}], not Kuramoto R)"
 )
 print(
     f"Empirical CPCA eigenvalues (top 5): {np.round(emp_eigs[:5], 1)} | "
@@ -102,13 +103,21 @@ sn = Subnetwork(
     ),
     nnodes=n_reg,
 )
+# Diffusive coupling on both ("x", "x") and ("y", "y") matches the complex z Hopf equation.
 sn.projections = [
-    intra(sn, "x", "x", weights=weights, lengths=lengths, cv=50.0, coupling=Difference(a=0.35))
+    intra(sn, "x", "x", weights=weights, lengths=lengths, cv=50.0, coupling=Difference(a=0.35)),
+    intra(sn, "y", "y", weights=weights, lengths=lengths, cv=50.0, coupling=Difference(a=0.35)),
 ]
 ns = NetworkSet(subnets=[sn]).configure()
 
 g_grid = np.array([0.08, 0.25, 0.60, 1.40], dtype=np.float64)
-cv_grid = np.array([20.0, 50.0, 150.0, 2000.0], dtype=np.float64)
+# Effective infra-slow propagation speeds (mm/s): slow delayed waves -> fast near-instantaneous coupling.
+cv_grid = np.array([10.0, 30.0, 100.0, 500.0], dtype=np.float64)
+
+# Pair (#0, #1) parameters explicitly so both ("x","x") and ("y","y") share the exact (G, cv) grid.
+gg, cc = np.meshgrid(g_grid, cv_grid, indexing="ij")
+g_flat = gg.ravel()
+c_flat = cc.ravel()
 
 # Note: nb.sweep *_ms kwargs inherit SupHopf's internal seconds time unit.
 sweep_res = nb.sweep(
@@ -116,9 +125,14 @@ sweep_res = nb.sweep(
     simulation_length=320.0,
     burn_in_ms=40.0,
     monitor_period_ms=0.18,
-    grid=True,
+    grid=False,
     device="cpu",
-    **{"ctx.intra.a": g_grid, "ctx.intra.cv": cv_grid},
+    **{
+        "ctx.intra#0.a": g_flat,
+        "ctx.intra#1.a": g_flat,
+        "ctx.intra#0.cv": c_flat,
+        "ctx.intra#1.cv": c_flat,
+    },
 )
 tavg = np.asarray(sweep_res.tavg["ctx"], dtype=np.float64)
 print(
@@ -163,13 +177,10 @@ for gi in range(n_g):
             best_bold = bold_ts
 
 lag_proj = bt.extract_lag_projection(best_bold, max_lag=4)
-p1_raw = np.asarray(best_metrics["cpca"]["p1_phase_delay_rad"], dtype=np.float64)
-# Center phase delay circularly around its median to avoid ±pi wrap outliers
-p1_med = float(np.median(p1_raw))
-p1_delay = np.angle(np.exp(1j * (p1_raw - p1_med)))
-best_metrics["cpca"]["p1_phase_delay_rad"] = p1_delay
+# Retain circular-mean centered phase delays from bt.compute_complex_pca (no linear median!).
+p1_delay = np.asarray(best_metrics["cpca"]["p1_phase_delay_rad"], dtype=np.float64)
 r_scree = float(np.corrcoef(emp_norm, best_metrics["cpca"]["var_ratio_top10"])[0, 1])
-r_lag = float(np.corrcoef(lag_proj, p1_delay)[0, 1])
+r_cl, p_cl = bt.circular_linear_corr(p1_delay, lag_proj)
 
 print(
     f"Best working point: G={g_grid[best_idx[0]]:.2f}, cv={cv_grid[best_idx[1]]:.0f} mm/s | "
@@ -179,8 +190,8 @@ print(
 print(
     f"Wave analyzers: LKO mean={best_metrics['lko_mean']:.3f} | "
     f"turbulence={best_metrics['turbulence']:.3f} | "
-    f"cascade={np.round(best_metrics['cascade'], 3)} | "
-    f"r(lag_proj, cPC1_phase)={r_lag:+.3f}"
+    f"cascade (lags {best_metrics['cascade_lags'].tolist()})={np.round(best_metrics['cascade'], 3)} | "
+    f"circular-linear r_cl(lag_proj, cPC1_phase)={r_cl:.3f} (p={p_cl:.3f})"
 )
 
 fig_tvb = bt.plot_tvb_cpca_and_waves(

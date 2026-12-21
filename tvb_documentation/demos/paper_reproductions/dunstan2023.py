@@ -114,17 +114,22 @@ def compute_eeg_features(
     spec_ent = float(-np.sum(p_norm * np.log(p_norm + 1e-18)) / np.log(len(p_norm)))
     amp_sd = float(np.mean(arr.std(axis=1)))
     kurt = float(np.mean(kurtosis(arr, axis=1, fisher=True)))
-    # Compact 10-bin log-PSD profile + 3 scalar summary stats
+    # Interpolate onto a shared frequency grid so 256 Hz empirical & 250 Hz simulated bins match identically
+    common_freqs = np.linspace(f_lo, f_hi, 57)
+    p_common = np.interp(common_freqs, f_band, p_mean)
     edges = np.linspace(f_lo, f_hi, 11)
     bins = np.array(
-        [np.mean(np.log10(p_mean[(f_band >= edges[i]) & (f_band < edges[i + 1])] + 1e-18)) for i in range(10)],
+        [np.mean(np.log10(p_common[(common_freqs >= edges[i]) & (common_freqs < edges[i + 1])] + 1e-18)) for i in range(10)],
         dtype=np.float64,
     )
     bins = bins - bins.mean()
     vec = np.concatenate([bins, [peak_hz, spec_ent, kurt]])
+    p_sem = np.maximum(psd[:, mask], 1e-18)
+    p_sem = p_sem / np.maximum(p_sem.sum(axis=1, keepdims=True), 1e-18)
     return {
         "freqs": f_band,
         "psd_norm": p_norm,
+        "psd_sem": p_sem.std(axis=0) / np.sqrt(max(p_sem.shape[0], 1)),
         "psd_raw": p_mean,
         "peak_hz": peak_hz,
         "spec_entropy": spec_ent,
@@ -244,16 +249,25 @@ def fit_npe_for_conditions(
     obs_c_n = (obs_ctrl - x_mu) / x_sd
     obs_f_n = (obs_fe - x_mu) / x_sd
 
+    prior_std = (PRIOR_HIGH - PRIOR_LOW) / np.sqrt(12.0)
     prior = priors.BoxUniform(low=PRIOR_LOW, high=PRIOR_HIGH)
     est = npe.NPE(prior=prior)
     est.fit(th_v, x_norm, n_epochs=n_epochs, seed=seed)
-    samp_ctrl = np.clip(np.asarray(est.sample(obs_c_n, n_samples=n_posterior, seed=seed)), PRIOR_LOW, PRIOR_HIGH)
-    samp_fe = np.clip(np.asarray(est.sample(obs_f_n, n_samples=n_posterior, seed=seed + 1)), PRIOR_LOW, PRIOR_HIGH)
+    raw_ctrl = np.asarray(est.sample(obs_c_n, n_samples=n_posterior, seed=seed), dtype=np.float64)
+    raw_fe = np.asarray(est.sample(obs_f_n, n_samples=n_posterior, seed=seed + 1), dtype=np.float64)
+    oob_ctrl = np.mean((raw_ctrl < PRIOR_LOW) | (raw_ctrl > PRIOR_HIGH), axis=0)
+    oob_fe = np.mean((raw_fe < PRIOR_LOW) | (raw_fe > PRIOR_HIGH), axis=0)
+    samp_ctrl = np.clip(raw_ctrl, PRIOR_LOW, PRIOR_HIGH)
+    samp_fe = np.clip(raw_fe, PRIOR_LOW, PRIOR_HIGH)
     return {
         "backend": str(getattr(est, "backend", "cpp")),
         "n_valid": int(valid.sum()),
         "samp_ctrl": samp_ctrl,
         "samp_fe": samp_fe,
+        "contraction_ctrl": samp_ctrl.std(axis=0) / prior_std,
+        "contraction_fe": samp_fe.std(axis=0) / prior_std,
+        "oob_ctrl": oob_ctrl,
+        "oob_fe": oob_fe,
         "corr_ctrl": np.corrcoef(samp_ctrl.T),
         "corr_fe": np.corrcoef(samp_fe.T),
     }
@@ -266,13 +280,25 @@ def plot_eeg_and_pareto(
     pareto_mask: np.ndarray,
     so_idx: int,
     max_re_pareto: np.ndarray,
+    best_sim_feat: Dict[str, object] | None = None,
 ) -> plt.Figure:
-    """Plot Control vs FE PSDs, single- vs multi-objective Pareto trade-off, and stability."""
+    """Plot Control vs FE PSDs (±SEM + best-fit JR), Pareto trade-off, and stability."""
     fig, axes = plt.subplots(1, 3, figsize=(14.6, 4.2), constrained_layout=True)
 
-    axes[0].plot(ctrl_feat["freqs"], ctrl_feat["psd_norm"], color="#2b6cb0", lw=2.0, label=f"Control (peak {ctrl_feat['peak_hz']:.1f} Hz)")
-    axes[0].plot(fe_feat["freqs"], fe_feat["psd_norm"], color="#c53030", lw=2.0, ls="--", label=f"Focal Epilepsy (peak {fe_feat['peak_hz']:.1f} Hz)")
-    axes[0].set_title("Empirical EEG PSDs (20 epochs × 20 s)")
+    fc, pc = ctrl_feat["freqs"], ctrl_feat["psd_norm"]
+    ff, pf = fe_feat["freqs"], fe_feat["psd_norm"]
+    axes[0].plot(fc, pc, color="#2b6cb0", lw=2.0, label=f"Control (peak {ctrl_feat['peak_hz']:.1f} Hz)")
+    if "psd_sem" in ctrl_feat:
+        sc = ctrl_feat["psd_sem"]
+        axes[0].fill_between(fc, np.maximum(pc - sc, 0.0), pc + sc, color="#2b6cb0", alpha=0.18)
+    axes[0].plot(ff, pf, color="#c53030", lw=2.0, ls="--", label=f"Focal Epilepsy (peak {fe_feat['peak_hz']:.1f} Hz)")
+    if "psd_sem" in fe_feat:
+        sf = fe_feat["psd_sem"]
+        axes[0].fill_between(ff, np.maximum(pf - sf, 0.0), pf + sf, color="#c53030", alpha=0.16)
+    if best_sim_feat is not None:
+        p_sim = np.interp(fc, best_sim_feat["freqs"], best_sim_feat["psd_norm"])
+        axes[0].plot(fc, p_sim, color="#16a34a", lw=1.6, ls=":", label=f"JR SO best ({best_sim_feat['peak_hz']:.1f} Hz)")
+    axes[0].set_title("Empirical EEG PSDs (±SEM, 20×20 s)")
     axes[0].set_xlabel("Frequency (Hz)")
     axes[0].set_ylabel("Normalized power")
     axes[0].legend(fontsize=8.5)

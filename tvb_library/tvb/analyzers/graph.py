@@ -350,6 +350,9 @@ def sequential_targeted_deletion(white_matter, nor):
     temp_degree   = white_matter.weights.copy()
     temp_bc       = white_matter.weights.copy()
     temp_degree[temp_degree > 0.0] = 1.0
+    removed_strength = numpy.zeros(nor, dtype=bool)
+    removed_degree = numpy.zeros(nor, dtype=bool)
+    removed_bc = numpy.zeros(nor, dtype=bool)
 
     for idx in range(nor - 2):
 
@@ -367,20 +370,26 @@ def sequential_targeted_deletion(white_matter, nor):
             
             node_betweenness_centrality[:, idx] = betweenness_bin(temp_bc)
             
-            # define target index
-            sorted_strength_indices    = numpy.argsort(node_strength[:, idx])
-            sorted_degree_indices      = numpy.argsort(node_degree[:, idx])
-            sorted_bc_indices          = numpy.argsort(node_betweenness_centrality[:, idx])
+            # define target index (mask already-removed nodes so 0-ties pick distinct nodes)
+            s_scores = numpy.where(removed_strength, -numpy.inf, node_strength[:, idx])
+            d_scores = numpy.where(removed_degree, -numpy.inf, node_degree[:, idx])
+            b_scores = numpy.where(removed_bc, -numpy.inf, node_betweenness_centrality[:, idx])
+            tgt_s = int(numpy.argmax(s_scores))
+            tgt_d = int(numpy.argmax(d_scores))
+            tgt_b = int(numpy.argmax(b_scores))
+            removed_strength[tgt_s] = True
+            removed_degree[tgt_d] = True
+            removed_bc[tgt_b] = True
             
             # lesion
-            temp_strength[sorted_strength_indices[-1], :] = 0.0
-            temp_strength[:, sorted_strength_indices[-1]] = 0.0
+            temp_strength[tgt_s, :] = 0.0
+            temp_strength[:, tgt_s] = 0.0
 
-            temp_degree[sorted_degree_indices[-1], :] = 0.0
-            temp_degree[:, sorted_degree_indices[-1]] = 0.0
+            temp_degree[tgt_d, :] = 0.0
+            temp_degree[:, tgt_d] = 0.0
             
-            temp_bc[sorted_bc_indices[-1], :] = 0.0
-            temp_bc[:, sorted_bc_indices[-1]] = 0.0
+            temp_bc[tgt_b, :] = 0.0
+            temp_bc[:, tgt_b] = 0.0
             
             # global efficiency (BU)
             global_efficiency[idx, 0] = efficiency_bin(temp_strength)  # compute the global eff of the binary matrix ver

@@ -39,8 +39,8 @@
 # | Aspect | Zamani Esfahlani et al. (2020) | This Demo |
 # |---|---|---|
 # | Empirical rs-fMRI | HCP 100 unrelated, 200 parcels (`edge-ts`) | Open `brain-networks/edge-ts` `data/ts.mat` `(1200, 200)` + `hcp200.mat` |
-# | Null model | Circular-shift / phase-randomized surrogates | Independent-phase FFT surrogate + TVB `models.Linear` stationary null |
-# | Generative TVB test | Empirical analysis paper | Modular 200-node 16-system SC driving `SupHopf` (critical, 1200 TRs) & `ReducedWongWang` + BOLD (~468 TRs) |
+# | Null model | Circular-shift / phase-randomized surrogates | **Joint FC-preserving** FFT phase surrogate (plus independent-phase comparator) & TVB `models.Linear` stationary null |
+# | Generative TVB test | Empirical analysis paper | Modular 200-node 16-system SC driving `SupHopf` (critical, 1200 TRs) & `ReducedWongWang` + BOLD (`468` TRs; matched-length `RSS p95/med` & `p99/med` reported alongside `max/med`) |
 # | Dynamic FC metric | ETS carpet + top-`p%` FC reconstruction | Exact ETS/RSS + `tvb.analyzers.fcd.{compute_sw_fcd, fcd_ks_distance}` |
 
 # %% [markdown]
@@ -67,7 +67,10 @@ print(
     f"Empirical RSS -> min={emp_rec['rss'].min():.1f}, median={np.median(emp_rec['rss']):.1f}, "
     f"max={emp_rec['rss'].max():.1f}, max/med={emp_rec['rss_peak_ratio']:.2f}x"
 )
-print(f"FC reconstruction -> top-5% r={emp_rec['r_top5']:.4f} | bottom-50% r={emp_rec['r_bot50']:.4f}")
+print(
+    f"FC reconstruction -> top-5% r={emp_rec['r_top5']:.4f} | "
+    f"bottom-50% r={emp_rec['r_bot50']:.4f} | bottom-5% r={emp_rec['r_bot5']:.4f}"
+)
 
 fig_ets = es20.plot_empirical_ets_and_rss(data, emp_rec)
 plt.show()
@@ -82,7 +85,7 @@ plt.show()
 # 1. **Near-critical `models.SupHopf`** (diffusive `Difference` coupling, `a = -0.02`, `f ≈ 0.04 Hz`).
 # 2. **Biophysical `models.ReducedWongWang`** + `apply_balloon_windkessel(..., preset="stephan2007_3t", tr_ms=720.0)`.
 # 3. **Stationary `models.Linear` (Ornstein–Uhlenbeck) null** on the exact same modular SC.
-# 4. **Independent-phase FFT surrogate** preserving per-parcel power spectra.
+# 4. **Joint FC-preserving FFT surrogate** (shared random phase per frequency across parcels, plus independent-phase comparator).
 
 # %%
 sc_mod = es20.build_modular_sc_200(labels, intra_w=1.0, inter_w=0.06, seed=42)
@@ -110,6 +113,8 @@ hopf_sn.projections = [
     intra(hopf_sn, "x", "x", weights=sc_mod, lengths=np.zeros_like(sc_mod), cv=1000.0, coupling=Difference(a=1.8)),
     intra(hopf_sn, "y", "y", weights=sc_mod, lengths=np.zeros_like(sc_mod), cv=1000.0, coupling=Difference(a=1.8)),
 ]
+# Note: nb.sweep *_ms kwargs inherit seconds units from SupHopf here; empirical ts.mat is
+# ~96% power in 0.01-0.10 Hz while simulated models are evaluated broadband.
 sw_hopf = nb.sweep(
     NetworkSet(subnets=[hopf_sn]).configure(),
     simulation_length=864.0 + 36.0,
@@ -158,7 +163,8 @@ bold_arr = np.asarray(bold_rww, dtype=np.float64)
 ts_rww = (bold_arr[:, 0, :, 0] if bold_arr.ndim == 4 else bold_arr)[60:]
 print(f"ReducedWongWang + BOLD elapsed: {sw_rww.elapsed:.2f} s | shape: {ts_rww.shape}")
 
-# (3) Stationary Linear (OU) null on identical modular SC
+# (3) Stationary Linear (OU) null on identical modular SC (noise std = sqrt(2 * nsig) = 0.316;
+# z-scoring removes overall amplitude scale; gamma + a * lambda_max = -0.07 < 0 is stable).
 lin_sn = Subnetwork(
     name="ctx",
     model=models.Linear(gamma=np.array([-0.25])),
@@ -186,33 +192,61 @@ lin_raw = np.asarray(sw_lin.tavg["ctx"], dtype=np.float64)
 ts_lin = (lin_raw[0, :, 0, :, 0] if lin_raw.ndim == 5 else lin_raw[0, :, :, 0])
 print(f"Linear null elapsed: {sw_lin.elapsed:.2f} s | shape: {ts_lin.shape}")
 
-# (4) Independent-phase FFT surrogate of empirical data
-ts_fft = es20.phase_randomize_surrogate(emp_ts, seed=42)
+# (4) Joint FC-preserving FFT phase surrogate (and independent-phase comparator)
+ts_fft_joint = es20.phase_randomize_surrogate(emp_ts, seed=42, joint=True)
+ts_fft_indep = es20.phase_randomize_surrogate(emp_ts, seed=42, joint=False)
 
 # %% [markdown]
 # ## 3. Quantitative Comparison: Top-5% FC Reconstruction, Heavy Tails & FCD KS
+#
+# Note that `ReducedWongWang + BOLD` runs for **`468` TRs** vs. **`1,200` TRs** for all other conditions;
+# because `RSS max / median` is a sample-maximum order statistic that shrinks at shorter `T`, we also report
+# the length-robust `p95/med` and `p99/med` ratios and matched-`T` (`468` TR) `max/med` below.
+# FCD uses `window_size = 40` TRs (`28.8 s`, `step = 10` TRs).
 
 # %%
+models_dict = {
+    "SupHopf (critical)": ts_hopf,
+    "ReducedWongWang + BOLD": ts_rww,
+    "Linear (stationary null)": ts_lin,
+    "FFT Surrogate (joint)": ts_fft_joint,
+    "FFT Surrogate (indep.)": ts_fft_indep,
+}
 summary = es20.summarize_model_comparison(
     emp_ts,
-    {
-        "SupHopf (critical)": ts_hopf,
-        "ReducedWongWang + BOLD": ts_rww,
-        "Linear (stationary null)": ts_lin,
-        "FFT Phase Surrogate": ts_fft,
-    },
+    models_dict,
     labels=labels,
     window_size=40,
     window_step=10,
 )
-print(f"{'Condition':25s} | {'RSS max/med':11s} | {'p95/med':7s} | {'r(top5%)':8s} | {'r(bot50%)':9s} | {'FCD KS':6s}")
+print(
+    f"{'Condition':25s} | {'T':>4s} | {'max/med':7s} | {'p95/med':7s} | {'p99/med':7s} | "
+    f"{'r(top5%)':8s} | {'r(bot50%)':9s} | {'FCD KS':6s}"
+)
 for name, info in summary.items():
     print(
-        f"{name:25s} | {info['rss_peak_ratio']:11.2f} | {info['rss_p95_med']:7.2f} | "
+        f"{name:25s} | {info['n_t']:4d} | {info['rss_peak_ratio']:7.2f} | "
+        f"{info['rss_p95_med']:7.2f} | {info['rss_p99_med']:7.2f} | "
         f"{info['r_top5']:8.4f} | {info['r_bot50']:9.4f} | {info['fcd_ks']:6.3f}"
     )
+
+t_match = len(ts_rww)
+emp_m = es20.compute_fc_reconstruction_curve(emp_ts[:t_match])
+hopf_m = es20.compute_fc_reconstruction_curve(ts_hopf[:t_match])
+print(
+    f"Matched-length check (T={t_match} TRs): "
+    f"Empirical max/med={emp_m['rss_peak_ratio']:.2f}x | "
+    f"SupHopf max/med={hopf_m['rss_peak_ratio']:.2f}x | "
+    f"RWW+BOLD max/med={summary['ReducedWongWang + BOLD']['rss_peak_ratio']:.2f}x"
+)
 
 fig_rec = es20.plot_fc_reconstruction_grid(summary, labels)
 plt.show()
 fig_tail = es20.plot_rss_tails_and_fcd(summary)
 plt.show()
+
+# %% [markdown]
+# ## Key Takeaways
+# - **Joint vs. independent phase randomization:** Applying a *shared* random phase per frequency across parcels (`FFT Surrogate (joint)`) preserves static FC and cross-spectra, yielding a much stronger `r(top5%)` baseline than the independent-phase comparator (`FFT Surrogate (indep.)`), which destroys static FC. This illustrates the central methodological point of the co-fluctuation "events vs. stationary sampling" debate.
+# - **Heavy-tailed RSS vs. empirical FC/FCD structure:** Near-critical `SupHopf` produces heavy-tailed RSS bursts whose `p95/med` approaches empirical `ts.mat`, yet *all* synthetic-SC models show modest `r(top5%)` (`~0.32–0.46`) and high `FCD KS` (`~0.85–0.94`). Two factors explain this honest gap: (i) the FC-free 16-system modular SC omits empirical cross-network anti-correlations, and (ii) slow `0.04 Hz` oscillations yield only ~35 cycles over `864 s`, producing large sampling variance in `FC_top5`.
+# - **Empirical contrast:** On `ts.mat`, the top-5% RSS frames (`r_top5 ≈ 0.87`) strongly outperform the quietest bottom-5% frames (`r_bot5 ≈ 0.41`), while the bottom-50% frames already recover `r_bot50 ≈ 0.84`.

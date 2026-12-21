@@ -27,7 +27,7 @@ import numpy as np
 from scipy.io import loadmat
 from scipy.stats import pearsonr
 
-from tvb.analyzers import compute_structural_decoupling_index
+from tvb.analyzers import compute_structural_decoupling_index, control
 
 from . import data_utils
 
@@ -123,6 +123,7 @@ def compute_group_sdi(sc: np.ndarray, x_rs: np.ndarray) -> Dict[str, np.ndarray]
         "log2_sdi": np.log2(np.maximum(sdi_mean, 1e-12)),
         "psd_norm": np.mean(psd_list, axis=0),
         "cut_mean": np.array(float(np.mean(cuts))),
+        "cuts": np.asarray(cuts, dtype=np.int64),
         "split_half_r": np.array(r_split),
         "eigvals": res["eigvals"],
     }
@@ -141,6 +142,30 @@ def analytical_laplacian_sdi(
     low_var = np.sum((eigvecs[:, :cut] ** 2) * psd_raw[:cut], axis=1)
     high_var = np.sum((eigvecs[:, cut:] ** 2) * psd_raw[cut:], axis=1)
     log2_sdi = np.log2(np.sqrt(high_var / np.maximum(low_var, 1e-12)))
+    return {"log2_sdi": log2_sdi, "psd_norm": psd_norm, "cut": cut}
+
+
+def analytical_unnorm_laplacian_sdi(
+    sc_norm: np.ndarray,
+    eigvecs_norm: np.ndarray,
+    a_val: float = -2.0e-5,
+    g_val: float = 5.0e-3,
+    q_diag: np.ndarray | None = None,
+) -> Dict[str, object]:
+    """Exact stationary SDI for unnormalized-Laplacian linear flow ``J = a I - g (D - W)``."""
+    n = sc_norm.shape[0]
+    lap_un = np.diag(sc_norm.sum(axis=1)) - sc_norm
+    j_mat = float(a_val) * np.eye(n) - float(g_val) * lap_un
+    q_mat = np.eye(n) if q_diag is None else np.diag(np.asarray(q_diag, dtype=np.float64))
+    cov, _ = control.lyapunov_lagged_fc(j_mat, q_mat, tau=0.0)
+    psd_raw = np.maximum(np.diag(eigvecs_norm.T @ cov @ eigvecs_norm), 0.0)
+    psd_norm = psd_raw / max(float(np.sum(psd_raw)), 1e-12)
+    cut = min(max(1, int(np.searchsorted(np.cumsum(psd_norm), 0.5)) + 1), n - 1)
+    p_lo = eigvecs_norm[:, :cut] @ eigvecs_norm[:, :cut].T
+    p_hi = eigvecs_norm[:, cut:] @ eigvecs_norm[:, cut:].T
+    low_var = np.diag(p_lo @ cov @ p_lo)
+    high_var = np.diag(p_hi @ cov @ p_hi)
+    log2_sdi = np.log2(np.sqrt(np.maximum(high_var, 0.0) / np.maximum(low_var, 1e-12)))
     return {"log2_sdi": log2_sdi, "psd_norm": psd_norm, "cut": cut}
 
 
@@ -188,6 +213,7 @@ def plot_fig1_harmonic_psd(
     sim_n = sim_psd / max(float(np.sum(sim_psd)), 1e-12)
     axes[1].semilogy(modes, np.maximum(sim_n, 1e-8), color="#e76f51", alpha=0.85, linewidth=1.3, label="TVB SupHopf")
     axes[1].axvline(cut_emp, color="#3b6fb6", linestyle="--", linewidth=1.0)
+    axes[1].axvline(cut_sim, color="#e76f51", linestyle=":", linewidth=1.0)
     axes[1].set_xlabel("Graph-harmonic mode index k")
     axes[1].set_ylabel("Normalized harmonic energy")
     axes[1].set_title("(b) Graph-Harmonic Power Spectral Density")
@@ -249,19 +275,28 @@ def plot_fig3_coupling_sweep(
     emp_log2: np.ndarray,
     sim_homo_log2: np.ndarray,
     sim_het_log2: np.ndarray,
+    lin_un_homo: np.ndarray | None = None,
+    lin_un_het: np.ndarray | None = None,
 ) -> plt.Figure:
-    """Plot analytical G-sweep and homogeneous vs. heterogeneous SDI distributions."""
-    fig, axes = plt.subplots(1, 2, figsize=(11.6, 4.2), constrained_layout=True)
+    """Plot analytical L_norm G-sweep and apples-to-apples L_unnorm vs. SupHopf comparison."""
+    fig, axes = plt.subplots(1, 2, figsize=(12.2, 4.3), constrained_layout=True)
 
     ax = axes[0]
-    ax.semilogx(sweep_ana["g_grid"], sweep_ana["r_vals"], "o-", color="#3b6fb6", linewidth=2.0)
+    ax.semilogx(sweep_ana["g_grid"], sweep_ana["r_vals"], "o-", color="#3b6fb6", linewidth=2.0, label="L_norm linear")
+    if lin_un_homo is not None:
+        r_uh = float(pearsonr(emp_log2, lin_un_homo).statistic)
+        ax.axhline(r_uh, color="#2a9d8f", linestyle="--", linewidth=1.4, label=f"L_unnorm linear (r={r_uh:+.3f})")
+    if lin_un_het is not None:
+        r_uhet = float(pearsonr(emp_log2, lin_un_het).statistic)
+        ax.axhline(r_uhet, color="#e76f51", linestyle=":", linewidth=1.4, label=f"L_unnorm + 20.25×y Q (r={r_uhet:+.3f})")
     ax.axhline(0.0, color="#6b7280", linestyle=":", linewidth=1.0)
-    ax.set_xlabel("Diffusive coupling strength G")
-    ax.set_ylabel(r"$r(\mathrm{SDI}_{\mathrm{emp}}, \mathrm{SDI}_{\mathrm{ana}})$", color="#3b6fb6")
-    ax.set_title("(a) Analytical SDI Alignment vs. Coupling G")
+    ax.set_xlabel("Diffusive coupling strength G (L_norm)")
+    ax.set_ylabel(r"$r(\mathrm{SDI}_{\mathrm{emp}}, \mathrm{SDI}_{\mathrm{model}})$", color="#3b6fb6")
+    ax.set_title("(a) L_norm Sweep vs. Matched L_unnorm Baselines")
+    ax.legend(frameon=False, fontsize=7.5, loc="lower right")
     ax2 = ax.twinx()
-    ax2.semilogx(sweep_ana["g_grid"], sweep_ana["cuts"], "s--", color="#e76f51", alpha=0.85)
-    ax2.set_ylabel("Half-energy cutoff mode k", color="#e76f51")
+    ax2.semilogx(sweep_ana["g_grid"], sweep_ana["cuts"], "s--", color="#94a3b8", alpha=0.8)
+    ax2.set_ylabel("Half-energy cutoff mode k (L_norm)", color="#64748b")
 
     bins = np.linspace(-1.5, 1.8, 22)
     axes[1].hist(emp_log2, bins=bins, density=True, alpha=0.45, color="#3b6fb6", label="Empirical (n=10)")

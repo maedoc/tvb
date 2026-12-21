@@ -53,6 +53,13 @@ _NIFTI_DTYPES = {
 }
 
 
+def read_nifti1_affine(path: pathlib.Path) -> np.ndarray:
+    """Read the 3×4 ``sform`` affine (falling back to header ``qform_code`` check)."""
+    raw = gzip.open(path, "rb").read(352) if path.suffix == ".gz" else path.read_bytes()[:352]
+    srow = [struct.unpack("<4f", raw[off : off + 16]) for off in (280, 296, 312)]
+    return np.asarray(srow, dtype=np.float64)
+
+
 def read_nifti1_volume(path: pathlib.Path) -> Tuple[np.ndarray, Tuple[float, ...]]:
     """Read a 3D/4D ``.nii`` or ``.nii.gz`` NIfTI-1 file using stdlib ``gzip``/``struct``."""
     raw = gzip.open(path, "rb").read() if path.suffix == ".gz" else path.read_bytes()
@@ -195,14 +202,18 @@ def load_huang2024_data() -> Dict[str, object]:
     """Download and analyze OpenNeuro ``ds003171`` ``sub-02CB`` + ``corematrix``."""
     try:
         vols: Dict[str, np.ndarray] = {}
+        affines: List[np.ndarray] = []
         tr_s = BOLD_TR_S
         for state in STATES:
             rel = f"{SUBJECT_ID}/func/{SUBJECT_ID}_task-{state}_run-01_bold.nii.gz"
             p = neuro_io.fetch_openneuro_s3_file(DATASET_ID, rel, subdir=CACHE_SUBDIR)
             arr, pixdim = read_nifti1_volume(p)
+            affines.append(read_nifti1_affine(p))
             vols[state] = arr
             if len(pixdim) >= 4 and pixdim[3] > 0.0:
                 tr_s = float(pixdim[3])
+        if any(not np.allclose(affines[0], a, atol=1e-2) for a in affines[1:]):
+            raise RuntimeError("BOLD run sform affines do not agree; cannot align coarse blocks.")
         cpb_path = data_utils.cache_dir(CACHE_SUBDIR) / "calb_minus_pvalb.nii"
         data_utils.ensure_file(COREMATRIX_URL, cpb_path)
         cpb_vox = _extract_corematrix_values(cpb_path)
@@ -237,24 +248,89 @@ def load_huang2024_data() -> Dict[str, object]:
     }
 
 
+# Deterministic anatomical unimodal (0.0 = Core) -> transmodal (1.0 = Matrix) DK-68 hierarchy.
+_DK68_HIERARCHY_RANK: Dict[str, float] = {
+    "pericalcarine": 0.00,
+    "cuneus": 0.04,
+    "lingual": 0.07,
+    "transversetemporal": 0.10,
+    "postcentral": 0.14,
+    "precentral": 0.17,
+    "paracentral": 0.21,
+    "lateraloccipital": 0.25,
+    "superiortemporal": 0.30,
+    "fusiform": 0.34,
+    "insula": 0.38,
+    "bankssts": 0.42,
+    "supramarginal": 0.46,
+    "superiorparietal": 0.50,
+    "parahippocampal": 0.54,
+    "entorhinal": 0.57,
+    "isthmuscingulate": 0.61,
+    "caudalanteriorcingulate": 0.64,
+    "parsopercularis": 0.68,
+    "parstriangularis": 0.71,
+    "parsorbitalis": 0.74,
+    "caudalmiddlefrontal": 0.77,
+    "temporalpole": 0.80,
+    "lateralorbitofrontal": 0.82,
+    "medialorbitofrontal": 0.84,
+    "rostralanteriorcingulate": 0.86,
+    "frontalpole": 0.88,
+    "middletemporal": 0.90,
+    "inferiortemporal": 0.91,
+    "inferiorparietal": 0.93,
+    "rostralmiddlefrontal": 0.95,
+    "precuneus": 0.97,
+    "posteriorcingulate": 0.99,
+    "superiorfrontal": 1.00,
+}
+
+
 def compute_matrix_weights(
     weights: np.ndarray,
     cpb_voxels: np.ndarray,
+    region_labels: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Map TVB DK-68 nodes onto a normalized core (0) to matrix (1) weight vector.
+    """Map TVB DK-68 nodes onto a deterministic Core (0) -> Matrix (1) weight vector.
 
-    Combines the structural principal eigenvector with the empirical quantile
-    distribution of ``CALB1 - PVALB`` voxels from Muller et al. (2020).
+    Uses an explicit anatomical unimodal (V1/A1/S1/M1) -> transmodal (PFC/PCC/precuneus/IPL/MTG)
+    ranking and quantile-matches the empirical ``CALB1 - PVALB`` distribution (Muller et al., 2020)
+    as a cortical-hierarchy proxy (since the source map itself is thalamic).
     """
-    w_sym = 0.5 * (weights + weights.T)
-    np.fill_diagonal(w_sym, 0.0)
-    _, evecs = np.linalg.eigh(w_sym)
-    order = np.argsort(evecs[:, -1])
-    q_grid = np.linspace(5.0, 95.0, weights.shape[0])
+    n_reg = weights.shape[0]
+    if region_labels is not None:
+        scores = np.array(
+            [
+                _DK68_HIERARCHY_RANK.get(str(lbl).lower().split("_", 1)[-1], 0.5)
+                + 1e-4 * (idx / max(n_reg, 1))
+                for idx, lbl in enumerate(region_labels)
+            ],
+            dtype=np.float64,
+        )
+        order = np.argsort(scores)
+    else:
+        w_sym = 0.5 * (weights + weights.T)
+        np.fill_diagonal(w_sym, 0.0)
+        order = np.argsort(w_sym.sum(axis=1))
+    q_grid = np.linspace(5.0, 95.0, n_reg)
     cpb_q = np.percentile(cpb_voxels, q_grid)
     cpb_norm = (cpb_q - cpb_q.min()) / max(float(cpb_q.max() - cpb_q.min()), 1e-12)
-    out = np.zeros(weights.shape[0], dtype=np.float64)
+    out = np.zeros(n_reg, dtype=np.float64)
     out[order] = cpb_norm
+    return out
+
+
+def analyze_simulated_gradients_multiseed(
+    bold_runs: List[np.ndarray],
+    matrix_w: np.ndarray,
+) -> Dict[str, object]:
+    """Average gradient, segregation, and core/matrix |FC| metrics across noise seeds."""
+    per_seed = [analyze_simulated_gradients(b, matrix_w) for b in bold_runs]
+    keys = ("span_scaled", "segregation", "r_g1_awake", "ev1_frac", "core_fc", "matrix_fc")
+    out: Dict[str, object] = {"records": per_seed[0]["records"]}
+    for k in keys:
+        out[k] = np.mean([np.asarray(ps[k], dtype=np.float64) for ps in per_seed], axis=0)
     return out
 
 
@@ -329,7 +405,7 @@ def plot_empirical_huang2024(emp: Dict[str, object]) -> plt.Figure:
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
     ax.set_ylabel("Metric value")
-    ax.set_title("Gradient Segregation vs. EV1 (note: single-run Light EV1=0.41)")
+    ax.set_title(f"Gradient Segregation vs. EV1 (Light EV1={sm['restlight']['ev1_frac']:.2f})")
     ax.legend(frameon=False, fontsize=8)
     ax.grid(axis="y", alpha=0.25)
 

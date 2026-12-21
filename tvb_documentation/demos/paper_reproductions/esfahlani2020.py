@@ -134,8 +134,10 @@ def compute_fc_reconstruction_curve(
     full_vec = fc_full[iu]
 
     k_top5 = max(1, int(round(0.05 * n_t)))
+    k_bot5 = max(1, int(round(0.05 * n_t)))
     k_bot50 = max(1, int(round(0.50 * n_t)))
     fc_top5 = _fc_from_frame_indices(z, order[-k_top5:])
+    fc_bot5 = _fc_from_frame_indices(z, order[:k_bot5])
     fc_bot50 = _fc_from_frame_indices(z, order[:k_bot50])
 
     r_top, r_bot = [], []
@@ -146,9 +148,11 @@ def compute_fc_reconstruction_curve(
         r_top.append(rt)
         r_bot.append(rb)
     return {
+        "n_t": n_t,
         "rss": rss,
         "rss_peak_ratio": float(rss.max() / max(np.median(rss), 1e-12)),
         "rss_p95_med": float(np.percentile(rss, 95) / max(np.median(rss), 1e-12)),
+        "rss_p99_med": float(np.percentile(rss, 99) / max(np.median(rss), 1e-12)),
         "fc_full": fc_full,
         "fc_top5": fc_top5,
         "fc_bot50": fc_bot50,
@@ -156,23 +160,31 @@ def compute_fc_reconstruction_curve(
         "r_top": np.asarray(r_top, dtype=np.float64),
         "r_bot": np.asarray(r_bot, dtype=np.float64),
         "r_top5": float(pearsonr(fc_top5[iu], full_vec)[0]),
+        "r_bot5": float(pearsonr(fc_bot5[iu], full_vec)[0]),
         "r_bot50": float(pearsonr(fc_bot50[iu], full_vec)[0]),
         "top5_threshold": float(rss[order[-k_top5]]),
     }
 
 
-def phase_randomize_surrogate(ts: np.ndarray, seed: int = 42) -> np.ndarray:
-    """Create independent-phase FFT surrogate preserving each node's power spectrum."""
+def phase_randomize_surrogate(ts: np.ndarray, seed: int = 42, joint: bool = True) -> np.ndarray:
+    """Create FFT phase-randomized surrogate.
+
+    When ``joint=True`` (default), a single shared random phase shift per frequency
+    bin is applied across all parcels, preserving both power spectra and static FC
+    / cross-spectra (Prichard & Theiler 1994). When ``joint=False``, each parcel
+    gets an independent phase shift, destroying static FC.
+    """
     rng = np.random.default_rng(seed)
     arr = np.asarray(ts, dtype=np.float64)
     n_t, n_nodes = arr.shape
     fft_vals = np.fft.rfft(arr, axis=0)
     n_freq = fft_vals.shape[0]
-    rand_phases = np.exp(1j * rng.uniform(0.0, 2.0 * np.pi, size=(n_freq, n_nodes)))
+    phase_shape = (n_freq, 1) if joint else (n_freq, n_nodes)
+    rand_phases = np.exp(1j * rng.uniform(0.0, 2.0 * np.pi, size=phase_shape))
     rand_phases[0, :] = 1.0
     if n_t % 2 == 0:
         rand_phases[-1, :] = 1.0
-    surr = np.fft.irfft(np.abs(fft_vals) * rand_phases, n=n_t, axis=0)
+    surr = np.fft.irfft(fft_vals * rand_phases, n=n_t, axis=0)
     return surr
 
 
@@ -259,9 +271,9 @@ def plot_fc_reconstruction_grid(
     emp = summary["Empirical"]
     fig, axes = plt.subplots(1, 4, figsize=(14.4, 3.5), constrained_layout=True)
     for ax, key, title, cb_lbl in (
-        (axes[0], "fc_full", "Empirical Full FC", "Pearson r"),
-        (axes[1], "fc_top5", f"Top-5% Events (r={emp['r_top5']:.3f})", "Mean ETS $e_{ij} = z_i z_j$"),
-        (axes[2], "fc_bot50", f"Bottom-50% Frames (r={emp['r_bot50']:.3f})", "Mean ETS $e_{ij} = z_i z_j$"),
+        (axes[0], "fc_full", "Empirical Full FC (±0.80)", "Pearson r"),
+        (axes[1], "fc_top5", f"Top-5% Events (r={emp['r_top5']:.3f}; auto scale)", "Mean ETS $e_{ij} = z_i z_j$"),
+        (axes[2], "fc_bot50", f"Bottom-50% Frames (r={emp['r_bot50']:.3f}; auto scale)", "Mean ETS $e_{ij} = z_i z_j$"),
     ):
         mat = emp[key][np.ix_(order, order)]
         vlim = 0.8 if key == "fc_full" else float(max(0.25, np.percentile(np.abs(mat), 98)))
@@ -276,7 +288,8 @@ def plot_fc_reconstruction_grid(
         "SupHopf (critical)": "#d95f02",
         "ReducedWongWang + BOLD": "#1b9e77",
         "Linear (stationary null)": "#7570b3",
-        "FFT Phase Surrogate": "#888888",
+        "FFT Surrogate (joint)": "#2b8cbe",
+        "FFT Surrogate (indep.)": "#888888",
     }
     for name, info in summary.items():
         col = pal.get(name, "#333333")
@@ -297,7 +310,8 @@ def plot_rss_tails_and_fcd(summary: Dict[str, Dict[str, object]]) -> plt.Figure:
         "SupHopf (critical)": "#d95f02",
         "ReducedWongWang + BOLD": "#1b9e77",
         "Linear (stationary null)": "#7570b3",
-        "FFT Phase Surrogate": "#888888",
+        "FFT Surrogate (joint)": "#2b8cbe",
+        "FFT Surrogate (indep.)": "#888888",
     }
     for name, info in summary.items():
         norm_rss = np.sort(info["rss"] / max(np.median(info["rss"]), 1e-12))
@@ -310,17 +324,17 @@ def plot_rss_tails_and_fcd(summary: Dict[str, Dict[str, object]]) -> plt.Figure:
 
     names = list(summary.keys())
     cols = [pal.get(n, "#333333") for n in names]
-    ratios = [summary[n]["rss_peak_ratio"] for n in names]
+    ratios = [summary[n]["rss_p95_med"] for n in names]
     axes[1].bar(np.arange(len(names)), ratios, color=cols, alpha=0.88)
-    axes[1].set_xticks(np.arange(len(names)), [n.split(" ")[0] for n in names], rotation=20, ha="right", fontsize=8)
-    axes[1].set_ylabel("RSS max / median")
-    axes[1].set_title("Event Burst Amplitude Ratio")
+    axes[1].set_xticks(np.arange(len(names)), [n.replace("FFT Surrogate ", "FFT ") for n in names], rotation=22, ha="right", fontsize=7.5)
+    axes[1].set_ylabel("RSS p95 / median")
+    axes[1].set_title("Tail Burst Ratio (T-robust)")
 
     mod_names = [n for n in names if n != "Empirical"]
     ks_vals = [summary[n]["fcd_ks"] for n in mod_names]
     m_cols = [pal.get(n, "#333333") for n in mod_names]
     axes[2].bar(np.arange(len(mod_names)), ks_vals, color=m_cols, alpha=0.88)
-    axes[2].set_xticks(np.arange(len(mod_names)), [n.split(" ")[0] for n in mod_names], rotation=20, ha="right", fontsize=8)
+    axes[2].set_xticks(np.arange(len(mod_names)), [n.replace("FFT Surrogate ", "FFT ") for n in mod_names], rotation=22, ha="right", fontsize=7.5)
     axes[2].set_ylabel("FCD KS distance vs Empirical")
     axes[2].set_title("Dynamic FC Fit (fcd_ks_distance)")
     return fig

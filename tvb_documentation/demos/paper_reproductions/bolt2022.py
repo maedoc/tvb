@@ -24,7 +24,7 @@ from typing import Dict, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy import signal
+from scipy import signal, stats
 from tvb.analyzers import waves
 
 from . import data_utils
@@ -132,12 +132,30 @@ def compute_complex_pca(analytic_t_n: np.ndarray, n_modes: int = 10) -> Dict[str
 
 
 def build_spatial_kernel(tract_lengths: np.ndarray, lam: float = 0.03) -> np.ndarray:
-    """Construct normalized Gaussian-like exponential distance kernel for wave analyzers."""
+    """Construct row-normalized pure exponential distance kernel ``exp(-lam * d)``."""
     d = np.asarray(tract_lengths, dtype=np.float64)
     ker = np.exp(-lam * d)
     np.fill_diagonal(ker, 0.0)
     row_sum = np.maximum(ker.sum(axis=1, keepdims=True), 1e-12)
     return ker / row_sum
+
+
+def circular_linear_corr(angles_rad: np.ndarray, linear_vals: np.ndarray) -> Tuple[float, float]:
+    """Compute Mardia's circular–linear correlation ``r_cl`` and asymptotic chi-square p-value."""
+    ang = np.asarray(angles_rad, dtype=np.float64).ravel()
+    lin = np.asarray(linear_vals, dtype=np.float64).ravel()
+    if ang.size < 4 or np.std(lin) < 1e-12:
+        return 0.0, 1.0
+    c_val = np.cos(ang)
+    s_val = np.sin(ang)
+    r_xc = float(np.corrcoef(lin, c_val)[0, 1])
+    r_xs = float(np.corrcoef(lin, s_val)[0, 1])
+    r_cs = float(np.corrcoef(c_val, s_val)[0, 1])
+    denom = max(1.0 - r_cs * r_cs, 1e-12)
+    r2 = np.clip((r_xc * r_xc + r_xs * r_xs - 2.0 * r_xc * r_xs * r_cs) / denom, 0.0, 1.0)
+    r_cl = float(np.sqrt(r2))
+    p_val = float(stats.chi2.sf(ang.size * r2, df=2))
+    return r_cl, p_val
 
 
 def evaluate_wave_metrics(
@@ -146,15 +164,20 @@ def evaluate_wave_metrics(
     tract_lengths: np.ndarray,
     band: Tuple[float, float] = (0.01, 0.10),
     lam: float = 0.03,
+    cascade_lags: Tuple[int, ...] = (2, 5, 10),
 ) -> Dict[str, object]:
-    """Compute CPCA, local Kuramoto order, amplitude turbulence, and information cascade."""
+    """Compute CPCA, local Kuramoto order, amplitude turbulence, and information cascade.
+
+    Note: ``waves.information_cascade`` evaluates lagged spatial correlation across
+    ``cascade_lags`` TRs (longer lags reduce pure bandpass-filter autocorrelation).
+    """
     analytic = compute_analytic_signal(ts_t_n, fs_hz=fs_hz, band=band)
     cpca = compute_complex_pca(analytic, n_modes=10)
     phases = np.angle(analytic)
     ker = build_spatial_kernel(tract_lengths, lam=lam)
     lko = waves.local_kuramoto_order(phases, ker)
     turb = float(waves.amplitude_turbulence(phases, ker, is_phase=True))
-    casc = waves.information_cascade(phases, tract_lengths, lags=(1, 2, 3), lam=lam, is_phase=True)
+    casc = waves.information_cascade(phases, tract_lengths, lags=cascade_lags, lam=lam, is_phase=True)
     # Spectral distance between simulated and empirical shapes is computed in caller
     return {
         "cpca": cpca,
@@ -162,6 +185,7 @@ def evaluate_wave_metrics(
         "lko_std": float(np.std(lko)),
         "turbulence": turb,
         "cascade": np.asarray(casc, dtype=np.float64),
+        "cascade_lags": np.asarray(cascade_lags, dtype=np.int64),
         "top3_frac": float(cpca["var_ratio"][:3].sum()),
         "top3_of_10": float(cpca["var_ratio_top10"][:3].sum()),
         "phase_spread_rad": float(np.std(cpca["p1_phase_delay_rad"])),
@@ -170,7 +194,7 @@ def evaluate_wave_metrics(
 
 
 def extract_lag_projection(ts_t_n: np.ndarray, max_lag: int = 4) -> np.ndarray:
-    """Estimate mean signed lag per node via lagged cross-correlation asymmetry."""
+    """Estimate mean signed centroid lag per node weighted by ``|cross-correlation|``."""
     x = np.asarray(ts_t_n, dtype=np.float64)
     x = (x - x.mean(axis=0, keepdims=True)) / np.maximum(x.std(axis=0, keepdims=True), 1e-12)
     n_t, n_reg = x.shape
@@ -236,8 +260,8 @@ def plot_empirical_cpca(
     axes[2].plot(np.arange(n_gs), gs[:n_gs], color="#457b9d", lw=0.9)
     axes[2].axhline(float(np.median(gs)), color="#e63946", ls="--", lw=1.3, label=f"Median={np.median(gs):.0f}")
     axes[2].set_xlabel("Window index (w=50)")
-    axes[2].set_ylabel("Global synchrony metric")
-    axes[2].set_title("Windowed Global Synchrony Fluctuations")
+    axes[2].set_ylabel("Global synchrony (unnorm. a.u., w=50)")
+    axes[2].set_title("Windowed Global Synchrony (non-Kuramoto scale)")
     axes[2].legend(frameon=False, fontsize=8.5)
     axes[2].grid(alpha=0.3)
 
@@ -283,20 +307,21 @@ def plot_tvb_cpca_and_waves(
     axes[0, 0].grid(axis="y", alpha=0.3)
 
     axes[0, 1].scatter(lag_proj, p1_delay, s=34, color="#2a9d8f", alpha=0.85, edgecolors="k", linewidths=0.3)
-    r_lag = float(np.corrcoef(lag_proj, p1_delay)[0, 1])
-    axes[0, 1].set_xlabel("Mean signed lag projection (TR)")
+    r_cl, p_cl = circular_linear_corr(p1_delay, lag_proj)
+    axes[0, 1].set_xlabel("Mean signed centroid lag (TR)")
     axes[0, 1].set_ylabel("cPC1 relative phase delay (rad)")
-    axes[0, 1].set_title(f"cPC1 Phase vs. Lag Projection (r = {r_lag:+.2f})")
+    axes[0, 1].set_title(rf"cPC1 Phase vs. Lag ($r_{{cl}}$={r_cl:.2f}, p={p_cl:.3f})")
     axes[0, 1].grid(alpha=0.3)
 
     casc = np.asarray(best_metrics["cascade"], dtype=np.float64)
-    axes[0, 2].plot(np.arange(1, len(casc) + 1), casc, "o-", color="#e76f51", lw=2.2, ms=7)
+    c_lags = np.asarray(best_metrics.get("cascade_lags", np.arange(1, len(casc) + 1)))
+    axes[0, 2].plot(c_lags, casc, "o-", color="#e76f51", lw=2.2, ms=7)
     axes[0, 2].set_xlabel("Propagation lag (TR)")
     axes[0, 2].set_ylabel("Information cascade (|corr|)")
     axes[0, 2].set_title(
-        f"Cascade | LKO={best_metrics['lko_mean']:.2f} | Turb={best_metrics['turbulence']:.2f}"
+        f"Cascade | LKO={best_metrics['lko_mean']:.2f} | Turb={best_metrics['turbulence']:.3f}"
     )
-    axes[0, 2].set_xticks(np.arange(1, len(casc) + 1))
+    axes[0, 2].set_xticks(c_lags)
     axes[0, 2].grid(alpha=0.3)
 
     for ax, grid, title, cmap in [
@@ -306,7 +331,7 @@ def plot_tvb_cpca_and_waves(
     ]:
         im = ax.imshow(grid, origin="lower", aspect="auto", cmap=cmap)
         ax.set_xticks(np.arange(len(cv_vals)))
-        ax.set_xticklabels([f"{c:.2g}" for c in cv_vals])
+        ax.set_xticklabels([f"{c:.0f}" for c in cv_vals])
         ax.set_yticks(np.arange(len(g_vals)))
         ax.set_yticklabels([f"{g:.2g}" for g in g_vals])
         ax.plot(best_idx[1], best_idx[0], "*", color="cyan", ms=12, markeredgecolor="k", label="Selected (G, cv)")

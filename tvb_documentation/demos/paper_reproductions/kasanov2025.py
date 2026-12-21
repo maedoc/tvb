@@ -257,7 +257,7 @@ def plot_empirical_kasanov(
     ax.axvline(6.0, color="#2a9d8f", ls="--", lw=1.2, label="tACS 6 Hz")
     ax.set_xlabel("Frequency (Hz)")
     ax.set_ylabel("PSD (µV²/Hz)")
-    ax.set_title(f"Resting-State Eyes-Closed PSD ({subject_id}, ds005034)")
+    ax.set_title(f"Resting-State EC PSD ({subject_id}, ds005034; single subj)")
     ax.legend(fontsize=7.5, loc="upper right")
 
     ax = axes[0, 1]
@@ -311,6 +311,7 @@ def plot_tvb_tacs_limits(
     sim_freqs: np.ndarray,
     sim_psd_sham: np.ndarray,
     sim_psd_weak: np.ndarray,
+    sim_psd_strong: np.ndarray = None,
 ) -> plt.Figure:
     """Plot TVB SupHopf Arnold tongue, relaxation limit, and off-target alpha suppression."""
     fig, axes = plt.subplots(2, 2, figsize=(13.0, 9.0))
@@ -335,8 +336,8 @@ def plot_tvb_tacs_limits(
     ax.axhline(strong_amp, color="#e63946", ls=":", lw=1.8, label=f"Strong ({strong_amp:.4f})")
     ax.set_xlabel("tACS frequency (Hz)")
     ax.set_ylabel("Drive amplitude A (TVB units)")
-    ax.set_title("6 Hz SupHopf Arnold Tongue (Python Euler)")
-    ax.legend(fontsize=7.5, loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=3, frameon=False)
+    ax.set_title("6 Hz SupHopf Arnold Tongue (PLV≈0.99 @ 0.0005)")
+    ax.legend(fontsize=7.3, loc="lower left", frameon=True, facecolor="black", framealpha=0.45, labelcolor="white")
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="PLV")
 
     ax = axes[0, 1]
@@ -344,7 +345,7 @@ def plot_tvb_tacs_limits(
     ax.axvline(0.0, color="#e63946", ls="--", lw=1.1, label="Hopf bifurcation (a=0)")
     ax.set_xlabel("Hopf bifurcation parameter a (ms⁻¹)")
     ax.set_ylabel("Post-stimulus envelope decay τ (ms)")
-    ax.set_title("Aftereffect Persistence Limit (nb.sweep)")
+    ax.set_title("Rapid Post-Stimulus Relaxation (nb.sweep, dt=1 ms)")
     ax.legend(fontsize=8)
 
     ax = axes[1, 0]
@@ -360,14 +361,16 @@ def plot_tvb_tacs_limits(
 
     ax = axes[1, 1]
     f_mask = (sim_freqs >= 2.0) & (sim_freqs <= 16.0)
-    ax.plot(sim_freqs[f_mask], sim_psd_sham[f_mask], color="#1d3557", lw=2.0, label="Sham")
-    ax.plot(sim_freqs[f_mask], sim_psd_weak[f_mask], color="#e63946", lw=2.0, ls="--", label="Verum 6 Hz post")
+    ax.plot(sim_freqs[f_mask], sim_psd_sham[f_mask], color="#1d3557", lw=2.0, label="Sham (0.0)")
+    ax.plot(sim_freqs[f_mask], sim_psd_weak[f_mask], color="#f4a261", lw=1.9, ls="--", label="Weak (0.0005)")
+    if sim_psd_strong is not None:
+        ax.plot(sim_freqs[f_mask], sim_psd_strong[f_mask], color="#e63946", lw=1.9, ls=":", label="Strong (0.0012)")
     ax.axvspan(4.0, 8.0, color="#a8dadc", alpha=0.25)
     ax.axvspan(8.0, 13.0, color="#f4a261", alpha=0.25)
     ax.set_xlabel("Frequency (Hz)")
-    ax.set_ylabel("Sensor EEG PSD (a.u.)")
+    ax.set_ylabel("Sensor EEG PSD (a.u., narrowband)")
     ax.set_title("Simulated Post-tACS EEG Spectrum (EEG.from_region_gain)")
-    ax.legend(fontsize=8)
+    ax.legend(fontsize=7.8)
 
     fig.tight_layout(rect=[0, 0, 1, 0.955])
     return fig

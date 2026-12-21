@@ -34,11 +34,18 @@ from . import neuro_io
 
 DATASET_ID = "ds002778"
 SUBDIR = "mckeown2023"
-EXEMPLAR_FILES = (
+COHORT_FILES = (
     ("HC", "sub-hc1", "sub-hc1/ses-hc/eeg/sub-hc1_ses-hc_task-rest_eeg.bdf"),
+    ("HC", "sub-hc2", "sub-hc2/ses-hc/eeg/sub-hc2_ses-hc_task-rest_eeg.bdf"),
+    ("HC", "sub-hc4", "sub-hc4/ses-hc/eeg/sub-hc4_ses-hc_task-rest_eeg.bdf"),
     ("PD_OFF", "sub-pd3", "sub-pd3/ses-off/eeg/sub-pd3_ses-off_task-rest_eeg.bdf"),
+    ("PD_OFF", "sub-pd5", "sub-pd5/ses-off/eeg/sub-pd5_ses-off_task-rest_eeg.bdf"),
+    ("PD_OFF", "sub-pd9", "sub-pd9/ses-off/eeg/sub-pd9_ses-off_task-rest_eeg.bdf"),
     ("PD_ON", "sub-pd3", "sub-pd3/ses-on/eeg/sub-pd3_ses-on_task-rest_eeg.bdf"),
+    ("PD_ON", "sub-pd5", "sub-pd5/ses-on/eeg/sub-pd5_ses-on_task-rest_eeg.bdf"),
+    ("PD_ON", "sub-pd9", "sub-pd9/ses-on/eeg/sub-pd9_ses-on_task-rest_eeg.bdf"),
 )
+FIT_RANGE = (2.0, 40.0)
 CP_LABELS = ("C3", "C4", "Cz", "CP1", "CP2", "P3", "P4", "Pz", "O1", "O2", "Oz")
 TEN20_BRAINSTORM = (
     "Fp1", "Fp2", "F3", "F4", "C3", "C4", "P3", "P4", "O1", "O2",
@@ -75,32 +82,28 @@ def _synthetic_pd_cohort(seed: int = 42) -> Dict[str, object]:
     t = np.arange(n_samp, dtype=np.float64) / fs
     f_fft = np.fft.rfftfreq(n_samp, d=1.0 / fs)
     specs = {
-        "HC": ("sub-hc1", "54", "f", "30", 1.25, 1.0),
-        "PD_OFF": ("sub-pd3", "52", "f", "29", 1.42, 2.2),
-        "PD_ON": ("sub-pd3", "52", "f", "29", 1.45, 1.4),
+        "HC": (("sub-hc1", "sub-hc2", "sub-hc4"), 1.25, 1.0),
+        "PD_OFF": (("sub-pd3", "sub-pd5", "sub-pd9"), 1.44, 1.15),
+        "PD_ON": (("sub-pd3", "sub-pd5", "sub-pd9"), 1.46, 1.05),
     }
-    subjects: Dict[str, Dict[str, object]] = {}
-    for label, (sid, age, gender, mmse, chi, beta_amp) in specs.items():
-        pink = np.maximum(f_fft, 0.5) ** (-0.5 * chi)
-        data = np.zeros((len(CP_LABELS), n_samp), dtype=np.float64)
-        for ci in range(len(CP_LABELS)):
-            spec = pink * (rng.standard_normal(f_fft.size) + 1j * rng.standard_normal(f_fft.size))
-            bg = np.fft.irfft(spec, n=n_samp)
-            bg = bg / np.maximum(bg.std(), 1e-12) * 3.0
-            beta = beta_amp * np.sin(2.0 * np.pi * 20.0 * t + rng.uniform(0.0, 2.0 * np.pi))
-            alpha = 1.6 * np.sin(2.0 * np.pi * 10.0 * t + rng.uniform(0.0, 2.0 * np.pi))
-            data[ci] = bg + alpha + beta
-        subjects[label] = {
-            "sid": sid,
-            "data": data,
-            "sfreq": fs,
-            "ch_names": list(CP_LABELS),
-            "age": age,
-            "gender": gender,
-            "mmse": mmse,
-        }
+    groups: Dict[str, List[Dict[str, object]]] = {}
+    for label, (sids, chi_mu, beta_amp) in specs.items():
+        recs: List[Dict[str, object]] = []
+        for sid in sids:
+            chi = chi_mu + rng.normal(0.0, 0.06)
+            pink = np.maximum(f_fft, 0.5) ** (-0.5 * chi)
+            data = np.zeros((len(CP_LABELS), n_samp), dtype=np.float64)
+            for ci in range(len(CP_LABELS)):
+                spec = pink * (rng.standard_normal(f_fft.size) + 1j * rng.standard_normal(f_fft.size))
+                bg = np.fft.irfft(spec, n=n_samp)
+                bg = bg / np.maximum(bg.std(), 1e-12) * 3.0
+                beta = beta_amp * np.sin(2.0 * np.pi * 20.0 * t + rng.uniform(0.0, 2.0 * np.pi))
+                alpha = 1.6 * np.sin(2.0 * np.pi * 10.0 * t + rng.uniform(0.0, 2.0 * np.pi))
+                data[ci] = bg + alpha + beta
+            recs.append({"sid": sid, "data": data, "sfreq": fs, "ch_names": list(CP_LABELS), "age": "54", "gender": "f", "mmse": "29"})
+        groups[label] = recs
     return {
-        "subjects": subjects,
+        "groups": groups,
         "cohort_counts": {"PD": 15, "HC": 16, "total": 31},
         "is_synthetic": True,
     }
@@ -110,19 +113,19 @@ def load_mckeown2023_dataset(
     max_seconds: float = 60.0,
     seed: int = 42,
 ) -> Dict[str, object]:
-    """Load OpenNeuro ``ds002778`` metadata plus paired PD OFF/ON and matched HC ``.bdf``."""
+    """Load OpenNeuro ``ds002778`` metadata plus 3-subj/group HC and paired PD OFF/ON ``.bdf``."""
     try:
         p_tsv = neuro_io.fetch_openneuro_s3_file(DATASET_ID, "participants.tsv", subdir=SUBDIR)
         with open(p_tsv, newline="", encoding="utf-8") as fh:
             rows = list(csv.DictReader(fh, delimiter="\t"))
         meta_map = {r["participant_id"]: r for r in rows}
-        subjects: Dict[str, Dict[str, object]] = {}
-        for label, sid, rel in EXEMPLAR_FILES:
+        groups: Dict[str, List[Dict[str, object]]] = {"HC": [], "PD_OFF": [], "PD_ON": []}
+        for label, sid, rel in COHORT_FILES:
             bdf_path = neuro_io.fetch_openneuro_s3_file(DATASET_ID, rel, subdir=SUBDIR)
             rec = neuro_io.read_bdf(bdf_path, max_seconds=max_seconds)
             data, ch_clean = _preprocess_bdf_eeg(rec["data"], rec["ch_names"], float(rec["sfreq"]))
             meta = meta_map.get(sid, {})
-            subjects[label] = {
+            groups[label].append({
                 "sid": sid,
                 "data": data,
                 "sfreq": float(rec["sfreq"]),
@@ -130,9 +133,9 @@ def load_mckeown2023_dataset(
                 "age": str(meta.get("age", "n/a")),
                 "gender": str(meta.get("gender", "n/a")),
                 "mmse": str(meta.get("MMSE", "n/a")),
-            }
+            })
         return {
-            "subjects": subjects,
+            "groups": groups,
             "cohort_counts": _count_cohorts(rows),
             "is_synthetic": False,
         }
@@ -151,9 +154,9 @@ def compute_pd_spectral_metrics(
     ch_names: Sequence[str],
     target_labels: Sequence[str] = CP_LABELS,
     *,
-    fit_range: Tuple[float, float] = (2.0, 40.0),
+    fit_range: Tuple[float, float] = FIT_RANGE,
 ) -> Dict[str, object]:
-    """Compute Welch PSD, 1/f exponent/offset, detrended spectrum, and bandpower."""
+    """Compute Welch PSD, 1/f exponent/offset, raw rel_beta, and detrended periodic beta."""
     lower = [str(c).strip().lower() for c in ch_names]
     wanted = {t.lower() for t in target_labels}
     idx = [i for i, name in enumerate(lower) if name in wanted]
@@ -167,6 +170,8 @@ def compute_pd_spectral_metrics(
     mask = (freqs >= fit_range[0]) & (freqs <= fit_range[1]) & (freqs > 0.0)
     f_fit = freqs[mask]
     bp_rel = spectral.compute_bandpower(freqs, psd_mean, BANDS, relative=True)
+    beta_m = (f_fit >= 13.0) & (f_fit <= 30.0)
+    alpha_m = (f_fit >= 8.0) & (f_fit <= 13.0)
     return {
         "freqs": freqs,
         "psd": psd_mean,
@@ -178,7 +183,37 @@ def compute_pd_spectral_metrics(
         "rel_alpha": float(bp_rel["alpha"]),
         "rel_beta": float(bp_rel["beta"]),
         "rel_theta": float(bp_rel["theta"]),
+        "periodic_alpha": float(np.mean(det_log[alpha_m])),
+        "periodic_beta": float(np.mean(det_log[beta_m])),
     }
+
+
+def _median_iqr(vals: Sequence[float]) -> Tuple[float, float, float]:
+    arr = np.asarray(vals, dtype=np.float64)
+    q25, q50, q75 = np.percentile(arr, [25.0, 50.0, 75.0])
+    return float(q50), float(q25), float(q75)
+
+
+def summarize_pd_group_metrics(group_recs: Dict[str, List[Dict[str, object]]]) -> Dict[str, Dict[str, object]]:
+    """Compute per-group spectral medians & IQRs across mini-cohort subjects."""
+    out: Dict[str, Dict[str, object]] = {}
+    for grp, recs in group_recs.items():
+        items = [compute_pd_spectral_metrics(r["data"], r["sfreq"], r["ch_names"]) for r in recs]
+        f_fit = items[0]["f_fit"]
+        psd_stack = np.stack([it["psd"][(it["freqs"] >= FIT_RANGE[0]) & (it["freqs"] <= FIT_RANGE[1])] for it in items])
+        out[grp] = {
+            "n": len(items),
+            "items": items,
+            "f_fit": f_fit,
+            "psd_q50": np.median(psd_stack, axis=0),
+            "psd_q25": np.percentile(psd_stack, 25.0, axis=0),
+            "psd_q75": np.percentile(psd_stack, 75.0, axis=0),
+            "exponent": _median_iqr([it["exponent"] for it in items]),
+            "offset": _median_iqr([it["offset"] for it in items]),
+            "rel_beta": _median_iqr([it["rel_beta"] for it in items]),
+            "periodic_beta": _median_iqr([it["periodic_beta"] for it in items]),
+        }
+    return out
 
 
 def build_dk68_eeg_setup() -> Dict[str, object]:
@@ -219,51 +254,59 @@ def build_dk68_eeg_setup() -> Dict[str, object]:
     }
 
 
+def _plot_group_iqr_bars(ax: plt.Axes, emp_sum: Dict[str, Dict[str, object]], key: str, ylabel: str, title: str) -> None:
+    groups = ("HC", "PD_OFF", "PD_ON")
+    colors = ("#1d3557", "#e63946", "#2a9d8f")
+    x = np.arange(len(groups))
+    meds = [emp_sum[g][key][0] for g in groups]
+    lo = [emp_sum[g][key][0] - emp_sum[g][key][1] for g in groups]
+    hi = [emp_sum[g][key][2] - emp_sum[g][key][0] for g in groups]
+    ax.bar(x, meds, color=colors, width=0.58, yerr=[lo, hi], capsize=3.5, alpha=0.88)
+    for gi, grp in enumerate(groups):
+        pts = [it[key] for it in emp_sum[grp]["items"]]
+        ax.scatter(np.full(len(pts), gi), pts, color="k", s=16, zorder=4, alpha=0.7)
+    ax.axhline(0.0, color="k", lw=0.7)
+    ax.set_xticks(x)
+    ax.set_xticklabels(groups)
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    ax.grid(axis="y", alpha=0.3)
+
+
 def plot_empirical_pd(
-    emp_res: Dict[str, Dict[str, object]],
+    emp_sum: Dict[str, Dict[str, object]],
     cohort_counts: Dict[str, int],
     is_synthetic: bool = False,
 ) -> plt.Figure:
-    """Plot empirical HC vs. PD OFF vs. PD ON PSD, 1/f exponent, and beta power."""
+    """Plot mini-cohort HC vs. PD OFF vs. PD ON PSD, 1/f exponent, raw & periodic beta."""
     groups = ("HC", "PD_OFF", "PD_ON")
     colors = ("#1d3557", "#e63946", "#2a9d8f")
-    fig, axes = plt.subplots(1, 3, figsize=(14.4, 4.3))
+    fig, axes = plt.subplots(1, 4, figsize=(16.0, 4.2))
+    n_hc, n_pd = emp_sum["HC"]["n"], emp_sum["PD_OFF"]["n"]
     fig.suptitle(
-        f"McKeown et al. (2023/2024) — ds002778 Resting PD OFF/ON Exemplars "
-        f"(Cohort: {cohort_counts['PD']} PD, {cohort_counts['HC']} HC)"
+        f"McKeown et al. (2023/2024) — ds002778 Mini-Cohort (n={n_hc} HC, {n_pd} paired PD; "
+        f"full pool: {cohort_counts['PD']} PD, {cohort_counts['HC']} HC)"
         + (" [Synthetic Fallback]" if is_synthetic else ""),
-        fontsize=11.0,
+        fontsize=10.8,
         fontweight="bold",
     )
     for grp, col in zip(groups, colors):
-        r = emp_res[grp]
-        mask = (r["freqs"] >= 2.0) & (r["freqs"] <= 40.0)
-        axes[0].loglog(r["freqs"][mask], r["psd"][mask], color=col, lw=2.0, label=f"{grp} (χ={r['exponent']:.2f})")
+        s = emp_sum[grp]
+        axes[0].loglog(s["f_fit"], s["psd_q50"], color=col, lw=2.0, label=f"{grp} (χ={s['exponent'][0]:.2f})")
+        axes[0].fill_between(s["f_fit"], s["psd_q25"], s["psd_q75"], color=col, alpha=0.14)
     axes[0].axvspan(13.0, 30.0, color="#ffb703", alpha=0.18, label="Beta (13–30 Hz)")
     axes[0].set_xticks([2, 5, 10, 20, 40])
-    axes[0].get_xaxis().set_major_formatter(plt.ScalarFormatter())
+    axes[0].xaxis.set_major_formatter(plt.ScalarFormatter())
+    axes[0].xaxis.set_minor_formatter(plt.NullFormatter())
     axes[0].set_xlabel("Frequency (Hz)")
-    axes[0].set_ylabel("PSD (log scale)")
+    axes[0].set_ylabel("PSD (median ± IQR)")
     axes[0].set_title("Central–Posterior Resting PSD")
-    axes[0].legend(frameon=False, fontsize=8.0)
+    axes[0].legend(frameon=False, fontsize=7.8)
     axes[0].grid(alpha=0.3, which="both")
 
-    x = np.arange(len(groups))
-    exps = [emp_res[g]["exponent"] for g in groups]
-    betas = [emp_res[g]["rel_beta"] for g in groups]
-    axes[1].bar(x, exps, color=colors, width=0.58)
-    axes[1].set_xticks(x)
-    axes[1].set_xticklabels(groups)
-    axes[1].set_ylabel("Aperiodic 1/f exponent χ")
-    axes[1].set_title("Medication-Invariant 1/f Exponent")
-    axes[1].grid(axis="y", alpha=0.3)
-
-    axes[2].bar(x, betas, color=colors, width=0.58)
-    axes[2].set_xticks(x)
-    axes[2].set_xticklabels(groups)
-    axes[2].set_ylabel("Relative beta power (13–30 Hz)")
-    axes[2].set_title("Beta Power Shift Across L-DOPA")
-    axes[2].grid(axis="y", alpha=0.3)
+    _plot_group_iqr_bars(axes[1], emp_sum, "exponent", "Aperiodic 1/f exponent χ", "1/f Exponent (median ± IQR)")
+    _plot_group_iqr_bars(axes[2], emp_sum, "rel_beta", "Raw relative β (13–30 Hz)", "Raw Relative Beta (1/f-confounded)")
+    _plot_group_iqr_bars(axes[3], emp_sum, "periodic_beta", "Mean log10 periodic β residual", "Periodic Beta (1/f Removed)")
     fig.tight_layout()
     return fig
 
@@ -273,45 +316,43 @@ def plot_tvb_pd_dissociation(
     mu_vals: np.ndarray,
     exp_grid: np.ndarray,
     beta_grid: np.ndarray,
+    per_beta_grid: np.ndarray,
+    peak_f_grid: np.ndarray,
 ) -> plt.Figure:
-    """Plot 2D TVB JansenRit (b, mu) phase maps and orthogonal 1/f vs. beta slices."""
-    fig, axes = plt.subplots(1, 3, figsize=(14.4, 4.3))
+    """Plot 2D TVB JansenRit (b, mu) maps: 1/f χ, raw rel_β, periodic β, and coupled slices."""
+    fig, axes = plt.subplots(2, 2, figsize=(12.2, 8.2))
     fig.suptitle(
-        "TVB JansenRit (DK-68 + 10-20 EEG) — Chronic E/I Remodeling vs. Acute DA Gain",
+        "TVB JansenRit (DK-68 + 10-20 EEG, a=0.12) — Diagonal (b, μ) Co-Variation & Periodic β",
         fontsize=11.4,
         fontweight="bold",
     )
     extent = [float(mu_vals[0]), float(mu_vals[-1]), float(b_vals[0]), float(b_vals[-1])]
-    im0 = axes[0].imshow(exp_grid, origin="lower", aspect="auto", extent=extent, cmap="viridis")
-    axes[0].set_xlabel("Acute DA drive μ (mV)")
-    axes[0].set_ylabel("Chronic inh. rate b (ms⁻¹)")
-    axes[0].set_title("Simulated 1/f Exponent χ")
-    fig.colorbar(im0, ax=axes[0], shrink=0.85)
+    for ax, grid, cmap, title in [
+        (axes[0, 0], exp_grid, "viridis", "Simulated 1/f Exponent χ (2–40 Hz)"),
+        (axes[0, 1], beta_grid, "magma", "Simulated Raw Relative Beta (13–30 Hz)"),
+        (axes[1, 0], per_beta_grid, "coolwarm", "Simulated Periodic Beta (log10, 1/f removed)"),
+    ]:
+        im = ax.imshow(grid, origin="lower", aspect="auto", extent=extent, cmap=cmap)
+        ax.set_xlabel("Acute DA drive μ (mV)")
+        ax.set_ylabel("Chronic inh. rate b (ms⁻¹)")
+        ax.set_title(title)
+        fig.colorbar(im, ax=ax, shrink=0.85)
 
-    im1 = axes[1].imshow(beta_grid, origin="lower", aspect="auto", extent=extent, cmap="magma")
-    axes[1].set_xlabel("Acute DA drive μ (mV)")
-    axes[1].set_ylabel("Chronic inh. rate b (ms⁻¹)")
-    axes[1].set_title("Simulated Relative Beta Power")
-    fig.colorbar(im1, ax=axes[1], shrink=0.85)
-
-    for bi, col in ((0, "#e63946"), (2, "#1d3557"), (len(b_vals) - 1, "#2a9d8f")):
-        axes[2].plot(mu_vals, beta_grid[bi], "o-", color=col, lw=2.0, label=f"β | b={b_vals[bi]:.3f}")
-    axes[2].set_xlabel("Acute DA drive μ (mV)")
-    axes[2].set_ylabel("Relative beta power (13–30 Hz)")
-    b_max = max(float(beta_grid[[0, 2, len(b_vals) - 1]].max()), 1e-6)
-    axes[2].set_ylim(0.0, b_max * 1.42)
-    ax2 = axes[2].twinx()
-    ax2.plot(mu_vals, exp_grid[0], "s--", color="#e63946", lw=1.5, alpha=0.75, label="χ | PD b=0.040")
-    ax2.plot(mu_vals, exp_grid[2], "s--", color="#1d3557", lw=1.5, alpha=0.75, label="χ | HC b=0.064")
-    ax2.set_ylabel("1/f exponent χ")
-    c_min = float(exp_grid[[0, 2]].min())
-    c_max = float(exp_grid[[0, 2]].max())
-    c_span = max(c_max - c_min, 0.2)
-    ax2.set_ylim(c_min - 0.15 * c_span, c_max + 0.55 * c_span)
-    h1, l1 = axes[2].get_legend_handles_labels()
+    ax = axes[1, 1]
+    for bi, col, tag in ((0, "#e63946", "PD-slow"), (2, "#1d3557", "HC")):
+        ax.plot(mu_vals, exp_grid[bi], "s-", color=col, lw=2.0, label=f"χ | {tag} b={b_vals[bi]:.3f}")
+    ax.set_xlabel("Acute DA drive μ (mV)")
+    ax.set_ylabel("1/f exponent χ")
+    ax2 = ax.twinx()
+    ax2.plot(mu_vals, peak_f_grid[0], "^--", color="#e63946", lw=1.6, alpha=0.8, label="peak_f | b=0.040")
+    ax2.plot(mu_vals, peak_f_grid[2], "^--", color="#1d3557", lw=1.6, alpha=0.8, label="peak_f | b=0.064")
+    ax2.set_ylabel("Dominant peak freq (Hz)")
+    h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
-    axes[2].set_title("Low-b Stable χ vs. DA-Sensitive β & HC χ")
-    axes[2].legend(h1 + h2, l1 + l2, frameon=False, fontsize=7.2, loc="upper center", ncol=2)
-    axes[2].grid(alpha=0.3)
+    ax.set_ylim(0.88, 2.08)
+    ax2.set_ylim(3.0, 11.8)
+    ax.legend(h1 + h2, l1 + l2, frameon=False, fontsize=7.2, loc="upper center", ncol=2)
+    ax.set_title("Coupled χ & Peak-Freq Drift (b=0.040 is δ/θ)")
+    ax.grid(alpha=0.3)
     fig.tight_layout()
     return fig

@@ -67,14 +67,15 @@ def _synthetic_fallback() -> Dict[str, object]:
     return {
         "con_mat": con_mat,
         "controls_t1": [con_mat] * 4,
-        "patients_t1": [pat] * 4,
-        "patients_t3": [0.6 * pat + 0.4 * con_mat] * 4,
+        "patients_3mo": [pat] * 4,
+        "patients_12mo": [0.6 * pat + 0.4 * con_mat] * 4,
+        "paired_patient_ids": ["syn0", "syn1", "syn2", "syn3"],
         "ref_t": DYN_T_VALS,
         "ref_ctrl_s1": np.zeros_like(DYN_T_VALS),
         "ref_ctrl_s2": np.zeros_like(DYN_T_VALS),
-        "ref_pat_s1": np.zeros_like(DYN_T_VALS),
-        "ref_pat_s2": np.zeros_like(DYN_T_VALS),
-        "ref_pat_t3_s2": np.zeros_like(DYN_T_VALS),
+        "ref_pat_3mo_s1": np.zeros_like(DYN_T_VALS),
+        "ref_pat_3mo_s2": np.zeros_like(DYN_T_VALS),
+        "ref_pat_1yr_s2": np.zeros_like(DYN_T_VALS),
         "is_synthetic": True,
     }
 
@@ -91,14 +92,41 @@ def _read_cohort_matrices(zf: zipfile.ZipFile, sub_name: str, tp_code: str, max_
     return mats
 
 
+def _read_paired_patient_matrices(
+    zf: zipfile.ZipFile,
+    max_n: int,
+) -> Tuple[List[np.ndarray], List[np.ndarray], List[str]]:
+    """Load longitudinal patient SCs present at BOTH 3 months (pat_3) and 1 year (pat_1).
+
+    Verified verbatim from Source_Data/README.txt:
+      pat3 = 3 months patient (t1, n=54)
+      pat1 = 1 year patient   (t2, n=59)
+    """
+    member = next(n for n in zf.namelist() if n.endswith("patients.zip"))
+    with zipfile.ZipFile(io.BytesIO(zf.read(member))) as szf:
+        names = sorted(x for x in szf.namelist() if x.endswith(".txt"))
+        p3_map = {x.split("/")[-1].split("_")[2]: x for x in names if x.split("/")[-1].startswith("pat_3_")}
+        p1_map = {x.split("/")[-1].split("_")[2]: x for x in names if x.split("/")[-1].startswith("pat_1_")}
+        paired_ids = sorted(set(p3_map) & set(p1_map))[:max_n]
+        mats_3mo = [np.loadtxt(io.BytesIO(szf.read(p3_map[sid])), dtype=np.float64) for sid in paired_ids]
+        mats_1yr = [np.loadtxt(io.BytesIO(szf.read(p1_map[sid])), dtype=np.float64) for sid in paired_ids]
+    return mats_3mo, mats_1yr, paired_ids
+
+
 def _read_source_curve(szf: zipfile.ZipFile, rel_path: str) -> np.ndarray:
     arr = np.loadtxt(io.BytesIO(szf.read(rel_path)), delimiter=",", dtype=np.float64)
     # Row 0 holds subject IDs; rows 1..31 hold values across the 31 thresholds
     return np.nanmean(arr[1:, :], axis=1)
 
 
-def load_rocha2022_data(max_per_group: int = 5, synthetic: bool = False) -> Dict[str, object]:
-    """Load 319-ROI connectome, individual control/stroke SCs, and Source_Data curves."""
+def load_rocha2022_data(max_per_group: int = 6, synthetic: bool = False) -> Dict[str, object]:
+    """Load 319-ROI connectome, paired control/stroke SCs, and Source_Data curves.
+
+    Timepoint mapping verified from ``Source_Data/README.txt``:
+    ``con_3_*`` -> Controls t1 (n=24), ``pat_3_*`` -> Stroke 3 mo t1 (n=54),
+    ``pat_1_*`` -> Stroke 1 yr t2 (n=59). Only longitudinal patients present in
+    BOTH ``pat_3`` and ``pat_1`` (34 total) are returned.
+    """
     if synthetic:
         warnings.warn("Using synthetic connectome fallback for rocha2022.")
         return _synthetic_fallback()
@@ -108,28 +136,28 @@ def load_rocha2022_data(max_per_group: int = 5, synthetic: bool = False) -> Dict
         with zipfile.ZipFile(zpath) as zf:
             cm_name = next(n for n in zf.namelist() if n.endswith("con_mat.txt"))
             con_mat = np.loadtxt(io.BytesIO(zf.read(cm_name)), dtype=np.float64)
-            ctrl_t1 = _read_cohort_matrices(zf, "controls.zip", "1", max_per_group)
-            pat_t1 = _read_cohort_matrices(zf, "patients.zip", "1", max_per_group)
-            pat_t3 = _read_cohort_matrices(zf, "patients.zip", "3", max_per_group)
+            ctrl_t1 = _read_cohort_matrices(zf, "controls.zip", "3", max_per_group)
+            pat_3mo, pat_12mo, paired_ids = _read_paired_patient_matrices(zf, max_per_group)
             sd_name = next(n for n in zf.namelist() if n.endswith("Source_Data.zip"))
             with zipfile.ZipFile(io.BytesIO(zf.read(sd_name))) as szf:
                 ref_t = np.loadtxt(io.BytesIO(szf.read("Source_Data/Fig2-Fig3/controls/t_vals.csv")), delimiter=",")
                 ref_c_s1 = _read_source_curve(szf, "Source_Data/Fig2-Fig3/controls/Controls_t1_S1.csv")
                 ref_c_s2 = _read_source_curve(szf, "Source_Data/Fig2-Fig3/controls/Controls_t1_S2.csv")
-                ref_p_s1 = _read_source_curve(szf, "Source_Data/Fig2-Fig3/patients/Patients_t1_S1.csv")
-                ref_p_s2 = _read_source_curve(szf, "Source_Data/Fig2-Fig3/patients/Patients_t1_S2.csv")
-                ref_p3_s2 = _read_source_curve(szf, "Source_Data/Fig2-Fig3/patients/Patients_t2_S2.csv")
+                ref_p3_s1 = _read_source_curve(szf, "Source_Data/Fig2-Fig3/patients/Patients_t1_S1.csv")
+                ref_p3_s2 = _read_source_curve(szf, "Source_Data/Fig2-Fig3/patients/Patients_t1_S2.csv")
+                ref_p1_s2 = _read_source_curve(szf, "Source_Data/Fig2-Fig3/patients/Patients_t2_S2.csv")
         return {
             "con_mat": con_mat,
             "controls_t1": ctrl_t1,
-            "patients_t1": pat_t1,
-            "patients_t3": pat_t3,
+            "patients_3mo": pat_3mo,
+            "patients_12mo": pat_12mo,
+            "paired_patient_ids": paired_ids,
             "ref_t": ref_t,
             "ref_ctrl_s1": ref_c_s1,
             "ref_ctrl_s2": ref_c_s2,
-            "ref_pat_s1": ref_p_s1,
-            "ref_pat_s2": ref_p_s2,
-            "ref_pat_t3_s2": ref_p3_s2,
+            "ref_pat_3mo_s1": ref_p3_s1,
+            "ref_pat_3mo_s2": ref_p3_s2,
+            "ref_pat_1yr_s2": ref_p1_s2,
             "is_synthetic": False,
         }
     except Exception as exc:
@@ -153,15 +181,43 @@ def _cluster_s1_s2(adj_bin: np.ndarray, excited_hist: np.ndarray) -> Tuple[float
     return float(s1_list.mean()), float(s2_list.mean())
 
 
+def _run_gh_trial(
+    sc_mat: np.ndarray,
+    adj_bin: np.ndarray,
+    thr: float,
+    n_steps: int,
+    burn_in: int,
+    rng: np.random.Generator,
+) -> Tuple[float, float, float, float, np.ndarray]:
+    n = sc_mat.shape[0]
+    state = rng.integers(-1, 1, size=n, dtype=np.int8)
+    hist = np.zeros((n_steps - burn_in, n), dtype=np.int8)
+    for step in range(n_steps):
+        exc = (state == 1).astype(np.float64)
+        input_sum = sc_mat @ exc
+        u = rng.random(n)
+        next_state = np.zeros(n, dtype=np.int8)
+        next_state[(state == 0) & ((u < P_SPONT) | (input_sum >= thr))] = 1
+        next_state[state == 1] = -1
+        next_state[(state == -1) & (u >= P_RECOV)] = -1
+        state = next_state
+        if step >= burn_in:
+            hist[step - burn_in] = (state == 1).astype(np.int8)
+    s1, s2 = _cluster_s1_s2(adj_bin, hist)
+    pop = hist.mean(axis=1)
+    return s1, s2, float(pop.mean()), float(pop.var()), hist
+
+
 def run_gh_sweep(
     sc_mat: np.ndarray,
     t_vals: np.ndarray,
     *,
-    n_steps: int = 450,
-    burn_in: int = 120,
+    n_steps: int = 800,
+    burn_in: int = 200,
+    n_trials: int = 4,
     seed: int = 42,
 ) -> Dict[str, np.ndarray]:
-    """Vectorized 3-state Greenberg-Hastings cellular automaton matching ``DYN.f90``."""
+    """Multi-trial 3-state Greenberg-Hastings cellular automaton matching ``DYN.f90``."""
     rng = np.random.default_rng(seed)
     n = sc_mat.shape[0]
     adj_bin = ((sc_mat + sc_mat.T) > 0.0).astype(np.int8)
@@ -172,29 +228,20 @@ def run_gh_sweep(
     sample_hist = np.zeros((n_steps - burn_in, n), dtype=np.int8)
 
     for ti, thr in enumerate(t_vals):
-        # Initial states {-1, 0} matching DYN.f90: SD_P = -1 + floor(rand()*2)
-        state = rng.integers(-1, 1, size=n, dtype=np.int8)
-        hist = np.zeros((n_steps - burn_in, n), dtype=np.int8)
-        for step in range(n_steps):
-            exc = (state == 1).astype(np.float64)
-            input_sum = sc_mat @ exc
-            u = rng.random(n)
-            next_state = np.zeros(n, dtype=np.int8)
-            q_mask = state == 0
-            r_mask = state == -1
-            # Q -> E (spontaneous or above threshold T); E -> R (prob 1); R -> Q (P_RECOV)
-            next_state[q_mask & ((u < P_SPONT) | (input_sum >= float(thr)))] = 1
-            next_state[state == 1] = -1
-            next_state[r_mask & (u >= P_RECOV)] = -1
-            state = next_state
-            if step >= burn_in:
-                hist[step - burn_in] = (state == 1).astype(np.int8)
-        s1_arr[ti], s2_arr[ti] = _cluster_s1_s2(adj_bin, hist)
-        pop = hist.mean(axis=1)
-        act_mean[ti] = float(pop.mean())
-        act_var[ti] = float(pop.var())
-        if ti == int(len(t_vals) // 3):
-            sample_hist = hist
+        t_s1 = t_s2 = t_am = t_av = 0.0
+        for tr_idx in range(n_trials):
+            s1, s2, am, av, hist = _run_gh_trial(sc_mat, adj_bin, float(thr), n_steps, burn_in, rng)
+            t_s1 += s1
+            t_s2 += s2
+            t_am += am
+            t_av += av
+            if tr_idx == 0 and ti == int(len(t_vals) // 3):
+                sample_hist = hist
+        inv_tr = 1.0 / max(n_trials, 1)
+        s1_arr[ti] = t_s1 * inv_tr
+        s2_arr[ti] = t_s2 * inv_tr
+        act_mean[ti] = t_am * inv_tr
+        act_var[ti] = t_av * inv_tr
     return {
         "t_vals": t_vals,
         "S1": s1_arr,
@@ -210,8 +257,9 @@ def summarize_cohort_gh(
     mats: List[np.ndarray],
     t_vals: np.ndarray,
     *,
-    n_steps: int = 320,
-    burn_in: int = 100,
+    n_steps: int = 400,
+    burn_in: int = 120,
+    n_trials: int = 2,
     seed: int = 42,
 ) -> Dict[str, np.ndarray]:
     """Average Greenberg-Hastings S1/S2 curves across a cohort of connectomes."""
@@ -219,7 +267,7 @@ def summarize_cohort_gh(
     s2_all = np.zeros((len(mats), len(t_vals)), dtype=np.float64)
     tc_all = np.zeros(len(mats), dtype=np.float64)
     for idx, mat in enumerate(mats):
-        res = run_gh_sweep(mat, t_vals, n_steps=n_steps, burn_in=burn_in, seed=seed + idx)
+        res = run_gh_sweep(mat, t_vals, n_steps=n_steps, burn_in=burn_in, n_trials=n_trials, seed=seed + idx)
         s1_all[idx] = res["S1"]
         s2_all[idx] = res["S2"]
         tc_all[idx] = float(res["tc"])
@@ -231,14 +279,28 @@ def summarize_cohort_gh(
     }
 
 
+def scale_sc_by_preserved_degree(sc_mat: np.ndarray, ref_mean_degree: float) -> Tuple[np.ndarray, float]:
+    """Rescale a row-stochastic SC by relative binary degree vs. controls.
+
+    Because Rocha et al. (2022) SCs are row-stochastic (rowsum = 1.0000), a
+    homogeneous mean-field model sees identical total input drive for every
+    patient regardless of lesion extent unless scaled by preserved degree.
+    """
+    mean_deg = float((sc_mat > 0.0).sum(axis=1).mean())
+    ratio = mean_deg / max(float(ref_mean_degree), 1e-12)
+    return sc_mat * ratio, ratio
+
+
 def compute_rww_susceptibility(traces: np.ndarray, sc_mat: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute global variance (susceptibility), mean S, and SC-FC correlation across G."""
+    """Compute global variance (susceptibility), mean S, and symmetrized SC-FC r across G."""
     n_g = traces.shape[0]
     susc = np.zeros(n_g, dtype=np.float64)
     mean_s = np.zeros(n_g, dtype=np.float64)
     sc_fc_r = np.zeros(n_g, dtype=np.float64)
     iu = np.triu_indices(sc_mat.shape[0], k=1)
-    sc_vec = sc_mat[iu]
+    # Symmetrize SC to match undirected Pearson FC
+    sc_sym = 0.5 * (sc_mat + sc_mat.T)
+    sc_vec = sc_sym[iu]
     for i in range(n_g):
         sig = traces[i]  # (n_time, n_roi)
         mean_s[i] = float(sig.mean())
@@ -253,8 +315,8 @@ def compute_rww_susceptibility(traces: np.ndarray, sc_mat: np.ndarray) -> Tuple[
 def plot_gh_criticality(
     gh_tpl: Dict[str, np.ndarray],
     ctrl_coh: Dict[str, np.ndarray],
-    pat1_coh: Dict[str, np.ndarray],
-    pat3_coh: Dict[str, np.ndarray],
+    pat_3mo_coh: Dict[str, np.ndarray],
+    pat_12mo_coh: Dict[str, np.ndarray],
     ref_data: Dict[str, object],
 ) -> plt.Figure:
     """Plot Greenberg-Hastings phase transition, Source_Data comparison, and stroke shift."""
@@ -275,19 +337,20 @@ def plot_gh_criticality(
     h2, l2 = ax_r.get_legend_handles_labels()
     axes[0].legend(h1 + h2, l1 + l2, loc="upper right", fontsize=7.5)
 
-    axes[1].plot(t, ctrl_coh["S2_mean"], color="#2b6cb0", lw=2.0, label="Controls (t1)")
-    axes[1].plot(t, pat1_coh["S2_mean"], color="#c53030", lw=2.0, ls="--", label="Stroke 3 mo (t1)")
-    axes[1].plot(t, pat3_coh["S2_mean"], color="#38a169", lw=2.0, ls="-.", label="Stroke 12 mo (t3)")
-    axes[1].set_title("Simulated Cohort S2 Shift (n = 5/group)")
+    n_pat = len(pat_3mo_coh["tc_vals"])
+    axes[1].plot(t, ctrl_coh["S2_mean"], color="#2b6cb0", lw=2.0, label="Controls t1 (con_3)")
+    axes[1].plot(t, pat_3mo_coh["S2_mean"], color="#c53030", lw=2.0, ls="--", label="Stroke 3 mo (pat_3)")
+    axes[1].plot(t, pat_12mo_coh["S2_mean"], color="#38a169", lw=2.0, ls="-.", label="Stroke 1 yr (pat_1)")
+    axes[1].set_title(f"Paired Cohort S2 Shift (n = {n_pat} paired)")
     axes[1].set_xlabel("Activation threshold T")
     axes[1].set_ylabel("Mean S2 cluster size")
     axes[1].legend(fontsize=8)
 
     if np.any(ref_data["ref_ctrl_s2"] > 0):
         rt = ref_data["ref_t"]
-        axes[2].plot(rt, ref_data["ref_ctrl_s2"], color="#2b6cb0", lw=2.0, label="Controls (N=24)")
-        axes[2].plot(rt, ref_data["ref_pat_s2"], color="#c53030", lw=2.0, ls="--", label="Stroke 3 mo")
-        axes[2].plot(rt, ref_data["ref_pat_t3_s2"], color="#38a169", lw=2.0, ls="-.", label="Stroke 12 mo")
+        axes[2].plot(rt, ref_data["ref_ctrl_s2"], color="#2b6cb0", lw=2.0, label="Controls t1 (N=24)")
+        axes[2].plot(rt, ref_data["ref_pat_3mo_s2"], color="#c53030", lw=2.0, ls="--", label="Stroke 3 mo (N=54)")
+        axes[2].plot(rt, ref_data["ref_pat_1yr_s2"], color="#38a169", lw=2.0, ls="-.", label="Stroke 1 yr (N=59)")
         axes[2].legend(fontsize=8)
     axes[2].set_title("Published Source_Data (Fig. 2–3) Reference")
     axes[2].set_xlabel("Activation threshold T")
@@ -304,22 +367,24 @@ def plot_gh_criticality(
 def plot_tvb_rww_comparison(
     g_vals: np.ndarray,
     rww_ctrl: Dict[str, np.ndarray],
-    rww_pat1: Dict[str, np.ndarray],
-    rww_pat3: Dict[str, np.ndarray],
+    rww_pat_3mo: Dict[str, np.ndarray],
+    rww_pat_12mo: Dict[str, np.ndarray],
+    paired_id: str = "",
 ) -> plt.Figure:
     """Plot continuous TVB ReducedWongWang susceptibility and SC-FC across stroke states."""
     fig, axes = plt.subplots(1, 3, figsize=(14.4, 3.9), constrained_layout=True)
 
+    pid_tag = f" #{paired_id}" if paired_id else ""
     for label, res, col, ls in (
-        ("Control (t1)", rww_ctrl, "#2b6cb0", "-"),
-        ("Stroke 3 mo (t1)", rww_pat1, "#c53030", "--"),
-        ("Stroke 12 mo (t3)", rww_pat3, "#38a169", "-."),
+        ("Control (con_3)", rww_ctrl, "#2b6cb0", "-"),
+        (f"Stroke 3 mo (pat_3{pid_tag})", rww_pat_3mo, "#c53030", "--"),
+        (f"Stroke 1 yr (pat_1{pid_tag})", rww_pat_12mo, "#38a169", "-."),
     ):
         axes[0].plot(g_vals, res["mean_s"], color=col, ls=ls, lw=2.0, label=label)
         axes[1].plot(g_vals, res["susc"], color=col, ls=ls, lw=2.0, label=label)
         axes[2].plot(g_vals, res["sc_fc"], color=col, ls=ls, lw=2.0, label=label)
 
-    axes[0].set_title("Mean Synaptic Gating ⟨S⟩")
+    axes[0].set_title("Mean Synaptic Gating ⟨S⟩ (degree-scaled)")
     axes[0].set_xlabel("Global coupling G")
     axes[0].set_ylabel("⟨S⟩")
     axes[0].legend(fontsize=8)
@@ -328,12 +393,12 @@ def plot_tvb_rww_comparison(
     axes[1].set_xlabel("Global coupling G")
     axes[1].set_ylabel("Variance")
 
-    axes[2].set_title("SC–FC Correlation")
+    axes[2].set_title("Symmetrized SC–FC Correlation")
     axes[2].set_xlabel("Global coupling G")
     axes[2].set_ylabel("Pearson r")
 
     fig.suptitle(
-        "TVB Continuous Counterpart — Stock ReducedWongWang Criticality Shift",
+        "TVB Continuous Counterpart — Degree-Scaled ReducedWongWang Criticality Shift",
         fontsize=12,
         fontweight="bold",
     )

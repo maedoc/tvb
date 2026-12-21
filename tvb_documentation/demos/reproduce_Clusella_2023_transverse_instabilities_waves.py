@@ -69,11 +69,16 @@ print(
     f"| eigs Re range: [{sc_data['eigs_row'].real.min():.3f}, {sc_data['eigs_row'].real.max():.3f}]"
 )
 
-lam_grid = np.linspace(-0.35, 1.05, 36)
-msf_res = cl23.compute_jr_msf_curve(p_hz=230.0, eps=50.0, lambdas=lam_grid, dt_s=0.002, t_trans=2.5, t_eval=2.5)
+lam_grid = np.unique(np.append(np.linspace(-0.35, 1.05, 36), 1.0))
+msf_res = cl23.compute_jr_msf_curve(p_hz=230.0, eps=50.0, lambdas=lam_grid, dt_s=0.0005, t_trans=5.0, t_eval=1.5)
+lam1_idx = int(np.argmin(np.abs(lam_grid - 1.0)))
+lam1_val = float(msf_res["msf"][lam1_idx])
+assert abs(lam1_val) < 0.05, f"Goldstone check failed: Λ(1.0) = {lam1_val:.4f} s^-1"
 ev_msf = np.interp(sc_data["eigs_row"].real[1:], lam_grid, msf_res["msf"])
 n_unstable = int(np.sum(ev_msf > 0.0))
 print(
+    f"Monodromy period T_p={msf_res['period_s']:.5f} s ({1.0/msf_res['period_s']:.2f} Hz) | "
+    f"Goldstone Λ(1.0)={lam1_val:+.4f} s^-1 | "
     f"MSF max={msf_res['msf'].max():.3f} s^-1 | transversely unstable non-sync modes: "
     f"{n_unstable} / {n_nodes - 1}"
 )
@@ -126,10 +131,10 @@ jr_sn.projections = [
 jr_nets = NetworkSet(subnets=[jr_sn]).configure()
 
 rng = np.random.default_rng(42)
-ic_jr = np.zeros((6, n_nodes, 1), dtype=np.float32)
-ic_jr[0] = 0.06 + 0.03 * rng.standard_normal((n_nodes, 1)).astype(np.float32)
-ic_jr[1] = 18.0 + 4.0 * rng.standard_normal((n_nodes, 1)).astype(np.float32)
-ic_jr[2] = 12.0 + 2.5 * rng.standard_normal((n_nodes, 1)).astype(np.float32)
+# Sample random phases along the isolated limit cycle so eps=0 starts genuinely incoherent (R << 1).
+orb_cyc = np.asarray(msf_res["orbit"], dtype=np.float64)
+phase_idx = rng.integers(0, len(orb_cyc), size=n_nodes)
+ic_jr = orb_cyc[phase_idx].T[:, :, None].astype(np.float32)
 
 eps_vals = np.array([0.0, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0, 80.0], dtype=np.float64)
 jr_sweep = nb.sweep(
@@ -159,14 +164,20 @@ for ev, m in zip(eps_vals, jr_metrics):
     )
 
 best_meta_i = int(np.argmax([m["metastability"] for m in jr_metrics]))
-t_jr = np.arange(jr_traces.shape[1]) / fs_jr
+t_jr_full = np.arange(jr_traces.shape[1]) / fs_jr
+# Show a zoomed 1.0 s window so traveling-wave phase lags are clearly visible by eye.
+n_zoom = min(int(round(1.0 * fs_jr)), jr_traces.shape[1])
+t_jr = t_jr_full[-n_zoom:]
 showcase = {
-    rf"JR $\varepsilon={eps_vals[1]:.0f}$ (weak)": jr_traces[1, :, 1, :, 0] - jr_traces[1, :, 2, :, 0],
+    rf"JR $\varepsilon={eps_vals[1]:.0f}$ (weak)": (jr_traces[1, -n_zoom:, 1, :, 0] - jr_traces[1, -n_zoom:, 2, :, 0]),
     rf"JR $\varepsilon={eps_vals[best_meta_i]:.0f}$ (max meta)": (
-        jr_traces[best_meta_i, :, 1, :, 0] - jr_traces[best_meta_i, :, 2, :, 0]
+        jr_traces[best_meta_i, -n_zoom:, 1, :, 0] - jr_traces[best_meta_i, -n_zoom:, 2, :, 0]
     ),
 }
-print(f"JansenRit nb.sweep elapsed: {jr_sweep.elapsed:.2f} s")
+print(
+    f"JansenRit nb.sweep elapsed: {jr_sweep.elapsed:.2f} s "
+    "(note: strong-coupling sync compresses psp_std back down at eps=80)"
+)
 fig_2 = cl23.plot_jr_spatiotemporal_sweep(eps_vals, jr_metrics, showcase, t_jr)
 plt.show()
 
@@ -217,10 +228,11 @@ ic_mpr = np.zeros((2, n_nodes, 1), dtype=np.float32)
 ic_mpr[0] = 0.3 + 0.4 * rng.random((n_nodes, 1)).astype(np.float32)
 ic_mpr[1] = -1.5 + 1.5 * rng.standard_normal((n_nodes, 1)).astype(np.float32)
 
+# Note: nb.sweep *_ms kwargs inherit dimensionless tau units from MontbrioPazoRoxin (tau=1.0).
 k_vals = np.array([0.0, 0.25, 0.5, 1.0, 1.5, 2.5, 4.0], dtype=np.float64)
 mpr_sweep = nb.sweep(
     mpr_nets,
-    simulation_length=120.0,
+    simulation_length=160.0,
     burn_in_ms=40.0,
     monitor="tavg",
     monitor_period_ms=0.2,
@@ -230,23 +242,33 @@ mpr_sweep = nb.sweep(
 )
 mpr_traces = np.asarray(mpr_sweep.tavg["ng"], dtype=np.float64)
 fs_mpr = 1.0 / float(np.median(np.diff(mpr_sweep.times)))
+# Trim 15 tau units on each edge after filtfilt/Hilbert to remove boundary ringing from R(t).
+mpr_trim = int(round(15.0 * fs_mpr))
 mpr_metrics = [
-    cl23.extract_wave_sync_metrics(mpr_traces[i, :, 0, :, 0], w_row, fs_hz=fs_mpr, band=(0.05, 1.5))
+    cl23.extract_wave_sync_metrics(
+        mpr_traces[i, :, 0, :, 0],
+        w_row,
+        fs_hz=fs_mpr,
+        band=(0.05, 1.5),
+        trim_samples=mpr_trim,
+    )
     for i in range(len(k_vals))
 ]
 sync_mpr = np.array([m["synchrony"] for m in mpr_metrics])
 meta_mpr = np.array([m["metastability"] for m in mpr_metrics])
 finite_mask = np.isfinite(meta_mpr)
-best_i = int(np.nanargmax(np.where(finite_mask, meta_mpr, -1.0))) if np.any(finite_mask) else 0
-r_best_std = float(np.std(mpr_traces[best_i, :, 0, :, 0]))
+coupled_mask = finite_mask & (k_vals > 0.0)
+best_i = int(np.nanargmax(np.where(coupled_mask, meta_mpr, -1.0))) if np.any(coupled_mask) else 0
+raster_trim = mpr_traces[best_i, mpr_trim:-mpr_trim, 0, :, 0]
+r_best_std = float(np.std(raster_trim))
 assert r_best_std > 1e-2, f"Expected dynamic MPR activity, got std={r_best_std:.3e}"
-t_mpr = np.arange(mpr_traces.shape[1]) / fs_mpr
+t_mpr = (np.arange(mpr_traces.shape[1]) / fs_mpr)[mpr_trim:-mpr_trim]
 print(
     f"MPR nb.sweep elapsed: {mpr_sweep.elapsed:.2f} s | finite={int(finite_mask.sum())}/{len(k_vals)} "
     f"| R range [{sync_mpr.min():.3f}, {sync_mpr.max():.3f}] "
     f"| max metastability at K={k_vals[best_i]:.2f}: R={sync_mpr[best_i]:.3f}, meta={meta_mpr[best_i]:.3f}, std(r)={r_best_std:.3f}"
 )
 fig_3 = cl23.plot_mpr_generalization(
-    k_vals, sync_mpr, meta_mpr, mpr_traces[best_i, :, 0, :, 0], t_mpr, mpr_metrics[best_i]["r_series"]
+    k_vals, sync_mpr, meta_mpr, raster_trim, t_mpr, mpr_metrics[best_i]["r_series"]
 )
 plt.show()

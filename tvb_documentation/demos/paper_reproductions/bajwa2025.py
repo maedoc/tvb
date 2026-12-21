@@ -259,11 +259,11 @@ def _plot_emp_tep_panel(
     lbl += ")"
     ax.plot(t_rel, gfp_disp, color=gfp_color, lw=2.0, label=lbl)
     ax.axvline(0.0, color="#c53030", ls="--", lw=1.0)
-    ax.set_ylim(-clip_z * 1.12, clip_z * 1.12)
+    ax.set_ylim(-clip_z * 1.15, clip_z * 1.38)
     ax.set_title(title)
     if ylabel:
         ax.set_ylabel(ylabel)
-    ax.legend(loc="upper right", fontsize=8.0)
+    ax.legend(loc="upper right", fontsize=8.0, frameon=True, framealpha=0.9)
 
 
 def plot_bajwa2025_results(
@@ -299,43 +299,37 @@ def plot_bajwa2025_results(
     ax.plot(sim_sd["t_rel"], sim_sd["gfp"], color="#c05621", lw=2.0, label=f"TVB Propofol (b={sim_sd['b_ms']:.3f} ms⁻¹)")
     ax.axvline(0.0, color="#c53030", ls="--", lw=1.0)
     ax.set_xlim(-250.0, 450.0)
+    gfp_peak = max(float(sim_aw["gfp"].max()), float(sim_sd["gfp"].max()), 1e-6)
+    ax.set_ylim(0.0, gfp_peak * 1.28)
     ax.set_title("TVB Jansen-Rit Simulated TMS-EEG GFP")
     ax.set_xlabel("Time relative to TMS pulse (ms)")
     ax.set_ylabel("Simulated GFP (a.u.)")
-    ax.legend(loc="upper right", fontsize=8.5)
+    ax.legend(loc="upper right", fontsize=8.5, frameon=True, framealpha=0.9)
 
     ax = axes[1, 1]
     b_vals = [float(s["b_ms"]) * 1000.0 for s in sim_states]
     pcis = [float(s["pcist"]) for s in sim_states]
     ax.plot(b_vals, pcis, "o-", color="#2f855a", lw=2.2, ms=7, label="TVB Jansen-Rit PCIst")
     ax.invert_xaxis()
-    ymax = max(max(pcis), 1.0) * 1.22
+    ymax = max(max(pcis), 1.0) * 1.28
     ax.set_ylim(0.0, ymax)
-    # Keep raw 3-pulse empirical PCIst values as a callout so rail artifacts don't squash TVB scale.
+    # Keep raw 3-pulse empirical PCIst values and artifact disclosure together inside the callout box.
     raw_note = (
         "Raw 3-pulse slice (no ICA/SOUND):\n"
         f"  Emp Awake PCIst = {emp_aw['pcist']:.2f}\n"
-        f"  Emp Propofol PCIst = {emp_sd['pcist']:.2f}*"
+        f"  Emp Propofol PCIst = {emp_sd['pcist']:.2f}*\n"
+        "*inflated by ±15.3 z transient\n"
+        "  at +80..+120 ms (non-TMS artifact)"
     )
     ax.text(
         0.97,
-        0.62,
+        0.64,
         raw_note,
         transform=ax.transAxes,
         ha="right",
         va="center",
-        fontsize=7.8,
+        fontsize=7.3,
         bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f8fafc", "edgecolor": "#cbd5e1"},
-    )
-    ax.text(
-        0.97,
-        0.04,
-        "*inflated by residual ±15 z propofol artifact",
-        transform=ax.transAxes,
-        ha="right",
-        va="bottom",
-        fontsize=7.0,
-        color="#64748b",
     )
     ax.set_title("PCIst Collapse Under GABA_A Prolongation")
     ax.set_xlabel("Inhibitory decay rate b (s⁻¹; awake → propofol)")

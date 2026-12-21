@@ -165,13 +165,18 @@ def compute_feature_pca(feat_mat: np.ndarray, myelin: np.ndarray) -> Dict[str, n
     return {"pc1": pc1, "pc2": pc2, "pc3": pc3, "var_exp": var_exp}
 
 
-def compute_lag1_ac(ts_tn: np.ndarray) -> np.ndarray:
-    """Compute column-wise lag-1 Pearson autocorrelation for ``(T, N)`` array."""
-    x0 = ts_tn[:-1] - ts_tn[:-1].mean(axis=0, keepdims=True)
-    x1 = ts_tn[1:] - ts_tn[1:].mean(axis=0, keepdims=True)
+def compute_lag_ac(ts_tn: np.ndarray, lag: int = 1) -> np.ndarray:
+    """Compute column-wise lag-``lag`` Pearson autocorrelation for ``(T, N)`` array."""
+    x0 = ts_tn[:-lag] - ts_tn[:-lag].mean(axis=0, keepdims=True)
+    x1 = ts_tn[lag:] - ts_tn[lag:].mean(axis=0, keepdims=True)
     num = np.sum(x0 * x1, axis=0)
     den = np.sqrt(np.maximum(np.sum(x0 ** 2, axis=0) * np.sum(x1 ** 2, axis=0), 1e-18))
     return num / den
+
+
+def compute_lag1_ac(ts_tn: np.ndarray) -> np.ndarray:
+    """Compute column-wise lag-1 Pearson autocorrelation for ``(T, N)`` array."""
+    return compute_lag_ac(ts_tn, lag=1)
 
 
 def plot_fig1_empirical_gradients(
@@ -203,7 +208,7 @@ def plot_fig1_empirical_gradients(
         patch.set_alpha(0.78)
     axes[0, 1].set_xticks(range(1, len(SYSTEM_ORDER) + 1))
     axes[0, 1].set_xticklabels(SYSTEM_ORDER, rotation=28, fontsize=8.5)
-    axes[0, 1].set_ylabel("PC1 score (transmodal +)")
+    axes[0, 1].set_ylabel("PC1 score (oriented vs. −myelin)")
     axes[0, 1].set_title("(b) Intrinsic Dynamics PC1 by Network")
 
     r_my = float(pearsonr(myelin, pca["pc1"]).statistic)
@@ -249,7 +254,7 @@ def plot_fig2_tsn_vs_sc_fc(sc: np.ndarray, fc: np.ndarray, tsn: np.ndarray) -> p
     axes[2].scatter(fc_u[::step], tsn_u[::step], s=5, alpha=0.28, color="#3b6fb6")
     axes[2].set_xlabel("Empirical FC (r)")
     axes[2].set_ylabel("Empirical TSN (r)")
-    axes[2].set_title(f"(c) TSN vs. FC (r={r_tf:+.3f}; log-SC r={r_ts:+.3f})")
+    axes[2].set_title(f"(c) TSN vs. FC (~5k edges; r={r_tf:+.3f}; log-SC r={r_ts:+.3f})")
     return fig
 
 
@@ -263,6 +268,7 @@ def plot_fig3_tvb_vs_empirical(
     g_vals: np.ndarray,
     r_fc_rww: np.ndarray,
     r_fc_ana_ref: float,
+    rww_grad_bold_ac1: np.ndarray | None = None,
 ) -> plt.Figure:
     """Compare homogeneous vs. myelin-graded analytical and ReducedWongWang TVB models."""
     fig, axes = plt.subplots(2, 2, figsize=(12.6, 8.6), constrained_layout=True)
@@ -272,15 +278,15 @@ def plot_fig3_tvb_vs_empirical(
     axes[0, 0].scatter(myelin, ana_grad_ac1, s=16, alpha=0.72, color="#3b6fb6", label="Myelin-graded (β=0.20)")
     axes[0, 0].set_xlabel("T1w/T2w cortical myelin")
     axes[0, 0].set_ylabel("Analytical lag-1 AC (τ=0.72 s)")
-    axes[0, 0].set_title("(a) Linearized AC1 vs. Myelin (α_i ≥ 0.45 clip)")
+    axes[0, 0].set_title("(a) Linearized AC vs. Myelin (winsorized mz)")
     axes[0, 0].legend(frameon=False, fontsize=8.5)
 
-    # (b) TVB ReducedWongWang AC1 vs. myelin
+    # (b) TVB ReducedWongWang AC vs. myelin at matched τ ≈ 0.70 s
     axes[0, 1].scatter(myelin, rww_homo_ac1, s=16, alpha=0.55, color="#94a3b8", label="Homogeneous (β=0)")
     axes[0, 1].scatter(myelin, rww_grad_ac1, s=16, alpha=0.72, color="#e76f51", label="Myelin-graded (β=0.12)")
     axes[0, 1].set_xlabel("T1w/T2w cortical myelin")
-    axes[0, 1].set_ylabel("Simulated RWW lag-1 AC (S, Δt=0.10 s)")
-    axes[0, 1].set_title("(b) TVB ReducedWongWang AC1 vs. Myelin")
+    axes[0, 1].set_ylabel("Simulated RWW AC (S, τ=0.70 s)")
+    axes[0, 1].set_title("(b) TVB ReducedWongWang AC vs. Myelin (nsig=1e-5)")
     axes[0, 1].legend(frameon=False, fontsize=8.5)
 
     # (c) Coupling G-sweep FC correlation
@@ -291,20 +297,23 @@ def plot_fig3_tvb_vs_empirical(
     axes[1, 0].set_title("(c) SC–FC Fit Across Global Coupling G")
     axes[1, 0].legend(frameon=False, fontsize=8.5)
 
-    # (d) Summary alignment bars vs. empirical myelin & PC1
-    labels = ["Ana\nHomo", "Ana\nGraded", "RWW\nHomo", "RWW\nGraded"]
-    preds = (ana_homo_ac1, ana_grad_ac1, rww_homo_ac1, rww_grad_ac1)
+    # (d) Summary alignment bars at matched τ ≈ 0.70–0.72 s (including BOLD)
+    labels = ["Ana\nHomo", "Ana\nGraded", "RWW S\nHomo", "RWW S\nGraded"]
+    preds = [ana_homo_ac1, ana_grad_ac1, rww_homo_ac1, rww_grad_ac1]
+    if rww_grad_bold_ac1 is not None:
+        labels.append("RWW BOLD\nGraded")
+        preds.append(rww_grad_bold_ac1)
     r_pc1 = [float(pearsonr(p, emp_pc1).statistic) for p in preds]
     r_my = [float(pearsonr(p, -myelin).statistic) for p in preds]
     x = np.arange(len(labels))
     w = 0.36
-    axes[1, 1].bar(x - w / 2, r_my, w, color="#2a9d8f", label="r(AC1, −Myelin)")
-    axes[1, 1].bar(x + w / 2, r_pc1, w, color="#8172B2", label="r(AC1, Emp PC1)")
+    axes[1, 1].bar(x - w / 2, r_my, w, color="#2a9d8f", label="r(AC, −Myelin)")
+    axes[1, 1].bar(x + w / 2, r_pc1, w, color="#8172B2", label="r(AC, Emp PC1)")
     axes[1, 1].axhline(0.0, color="#1f2937", linewidth=0.9)
     axes[1, 1].set_xticks(x)
-    axes[1, 1].set_xticklabels(labels)
+    axes[1, 1].set_xticklabels(labels, fontsize=8.5)
     axes[1, 1].set_ylim(-0.6, 1.08)
     axes[1, 1].set_ylabel("Pearson r")
-    axes[1, 1].set_title("(d) Homogeneous vs. Myelin-Graded Alignment")
+    axes[1, 1].set_title("(d) Matched τ≈0.72 s Alignment (incl. BOLD)")
     axes[1, 1].legend(frameon=False, fontsize=8.5)
     return fig

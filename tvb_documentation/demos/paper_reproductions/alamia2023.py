@@ -22,7 +22,7 @@ from typing import Dict, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy import signal
+from scipy import signal, stats
 from scipy.io import loadmat
 from tvb.analyzers import spectral, waves
 
@@ -58,25 +58,30 @@ def _synthetic_alamia2023_dataset(seed: int = 42) -> Dict[str, object]:
         "bwdBLeft": bwd_l,
         "bwdBRight": bwd_r,
         "behav_perf": rng.normal(47.0, 1.5, size=(n_subj, 10)),
-        "behav_rt_ms": rng.normal(960.0, 90.0, size=(n_subj, 10)),
+        "behav_block_dur_s": rng.normal(340.0, 15.0, size=(n_subj, 10)),
+        "rt_available": False,
         "is_synthetic": True,
     }
 
 
 def _extract_behavioral_stats(output_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Extract per-block accuracy (out of 60 trials) and block duration in seconds.
+
+    Note: ``blk.timeResponse`` stores monotonic Psychtoolbox ``GetSecs()`` wall-clock
+    timestamps in seconds (e.g. ~608,030 s), NOT reaction times; trial onset timestamps
+    are not stored in ``outputBehavioral.mat``, so trial-level RT cannot be recovered.
+    """
     n_subj = len(output_arr)
     perf = np.full((n_subj, 10), np.nan, dtype=np.float64)
-    rt_ms = np.full((n_subj, 10), np.nan, dtype=np.float64)
+    block_dur_s = np.full((n_subj, 10), np.nan, dtype=np.float64)
     for si, subj in enumerate(output_arr):
         for bi, blk in enumerate(subj.data):
             perf[si, bi] = float(blk.performance)
-            raw_rt = np.asarray(blk.timeResponse, dtype=np.float64)
-            valid = raw_rt[np.isfinite(raw_rt) & (raw_rt > 0.0)]
-            if valid.size > 0:
-                med = float(np.median(valid))
-                # Convert microsecond timestamps to ms if unusually large
-                rt_ms[si, bi] = med / 1000.0 if med > 5000.0 else med
-    return perf, rt_ms
+            t_resp = np.asarray(blk.timeResponse, dtype=np.float64)
+            valid = t_resp[np.isfinite(t_resp) & (t_resp > 0.0)]
+            if valid.size >= 2:
+                block_dur_s[si, bi] = float(np.max(valid) - np.min(valid))
+    return perf, block_dur_s
 
 
 def load_alamia2023_dataset(seed: int = 42) -> Dict[str, object]:
@@ -87,14 +92,15 @@ def load_alamia2023_dataset(seed: int = 42) -> Dict[str, object]:
         p_b = data_utils.ensure_file(BEHAV_URL, adir / "outputBehavioral.mat")
         res = loadmat(p_w, squeeze_me=True, struct_as_record=False)["results100"]
         out_b = loadmat(p_b, squeeze_me=True, struct_as_record=False)["output"]
-        perf, rt_ms = _extract_behavioral_stats(out_b)
+        perf, block_dur_s = _extract_behavioral_stats(out_b)
         return {
             "fwdBLeft": np.asarray(res.fwdBLeft, dtype=np.float64),
             "fwdBRight": np.asarray(res.fwdBRight, dtype=np.float64),
             "bwdBLeft": np.asarray(res.bwdBLeft, dtype=np.float64),
             "bwdBRight": np.asarray(res.bwdBRight, dtype=np.float64),
             "behav_perf": perf,
-            "behav_rt_ms": rt_ms,
+            "behav_block_dur_s": block_dur_s,
+            "rt_available": False,
             "is_synthetic": False,
         }
     except Exception as exc:
@@ -107,7 +113,13 @@ def load_alamia2023_dataset(seed: int = 42) -> Dict[str, object]:
 
 
 def _center_bilateral_profile(arr_lines_subj: np.ndarray) -> np.ndarray:
-    """Apply Alamia et al. (2023) ``normalizingFunction`` subtracting contra/ipsi mean."""
+    """Apply Alamia et al. (2023) ``normalizingFunction`` subtracting contra/ipsi mean.
+
+    Because each symmetric pair ``(i, 10-i)`` subtracts ``0.5 * (x[i] + x[10-i])``,
+    this transform algebraically enforces ``centered[10-i] == -centered[i]`` (mirror
+    images across the midline), isolating lateralized asymmetry rather than two
+    independent hemispheric amplitudes.
+    """
     out = np.asarray(arr_lines_subj, dtype=np.float64).copy()
     norm = np.zeros_like(out)
     for ii in range(11):
@@ -120,10 +132,12 @@ def _center_bilateral_profile(arr_lines_subj: np.ndarray) -> np.ndarray:
 
 def summarize_empirical_attention(ds: Dict[str, object]) -> Dict[str, np.ndarray]:
     """Replicate ``prepareWaves.m`` + ``plotResBlock.m`` folding Attend-Left & Attend-Right."""
-    fwd_l = np.nanmean(np.nanmedian(ds["fwdBLeft"], axis=2), axis=2)  # (14, 45, 16)
-    fwd_r = np.nanmean(np.nanmedian(ds["fwdBRight"], axis=2), axis=2)
-    bwd_l = np.nanmean(np.nanmedian(ds["bwdBLeft"], axis=2), axis=2)
-    bwd_r = np.nanmean(np.nanmedian(ds["bwdBRight"], axis=2), axis=2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        fwd_l = np.nanmean(np.nanmedian(ds["fwdBLeft"], axis=2), axis=2)  # (14, 45, 16)
+        fwd_r = np.nanmean(np.nanmedian(ds["fwdBRight"], axis=2), axis=2)
+        bwd_l = np.nanmean(np.nanmedian(ds["bwdBLeft"], axis=2), axis=2)
+        bwd_r = np.nanmean(np.nanmedian(ds["bwdBRight"], axis=2), axis=2)
     # Align so lines 0..4 = contralateral hemisphere, 5 = midline, 6..10 = ipsilateral hemisphere
     fwd = 0.5 * (fwd_r[:11] + fwd_l[10::-1])
     bwd = 0.5 * (bwd_r[:11] + bwd_l[10::-1])
@@ -135,6 +149,13 @@ def summarize_empirical_attention(ds: Dict[str, object]) -> Dict[str, np.ndarray
     alpha_fw_ctr = _center_bilateral_profile(alpha_fw_raw)
     alpha_bw_ctr = _center_bilateral_profile(alpha_bw_raw)
 
+    contra_fw = np.nanmean(alpha_fw_ctr[:5], axis=0)
+    ipsi_fw = np.nanmean(alpha_fw_ctr[6:11], axis=0)
+    contra_bw = np.nanmean(alpha_bw_ctr[:5], axis=0)
+    ipsi_bw = np.nanmean(alpha_bw_ctr[6:11], axis=0)
+    t_fw, p_fw = stats.ttest_rel(contra_fw, ipsi_fw, nan_policy="omit")
+    t_bw, p_bw = stats.ttest_rel(contra_bw, ipsi_bw, nan_policy="omit")
+
     return {
         "freqs": freqs,
         "fwd_spec_contra": np.nanmean(fwd[:5], axis=0),  # (45, 16)
@@ -143,10 +164,14 @@ def summarize_empirical_attention(ds: Dict[str, object]) -> Dict[str, np.ndarray
         "bwd_spec_ipsi": np.nanmean(bwd[6:11], axis=0),
         "alpha_fw_lines": alpha_fw_ctr,
         "alpha_bw_lines": alpha_bw_ctr,
-        "contra_fw": np.nanmean(alpha_fw_ctr[:5], axis=0),
-        "ipsi_fw": np.nanmean(alpha_fw_ctr[6:11], axis=0),
-        "contra_bw": np.nanmean(alpha_bw_ctr[:5], axis=0),
-        "ipsi_bw": np.nanmean(alpha_bw_ctr[6:11], axis=0),
+        "contra_fw": contra_fw,
+        "ipsi_fw": ipsi_fw,
+        "contra_bw": contra_bw,
+        "ipsi_bw": ipsi_bw,
+        "fw_ttest_t": float(t_fw),
+        "fw_ttest_p": float(p_fw),
+        "bw_ttest_t": float(t_bw),
+        "bw_ttest_p": float(p_bw),
         "alpha_fw_raw": alpha_fw_raw,
         "alpha_bw_raw": alpha_bw_raw,
     }
@@ -199,24 +224,44 @@ def compute_2dfft_fw_bw_db(
     }
 
 
-def analyze_hemisphere_wave(arr_ch_t: np.ndarray, fs_hz: float) -> Dict[str, object]:
-    """Compute 2D-FFT metrics, peak frequency, phase waves, and information cascade."""
+def _adjacent_phase_wave_stats(
+    phases_t_ch: np.ndarray, fs_hz: float, spacing_mm: float = 35.0
+) -> Tuple[float, float, float]:
+    """Compute circular adjacent-channel phase lag, coherence, and speed (mm/s).
+
+    Avoids the ``k_neighbors=8`` phase-wrapping blow-up on short 1D chains in
+    ``waves.detect_phase_waves``: positive speed denotes Oz -> Fz (forward) waves.
+    """
+    dphi = np.angle(np.exp(1j * np.diff(phases_t_ch, axis=1)))
+    dphi_med = float(np.angle(np.mean(np.exp(1j * dphi))))
+    coh = float(np.abs(np.mean(np.exp(1j * dphi))))
+    dphi_dt = np.angle(np.exp(1j * np.diff(phases_t_ch, axis=0))) * fs_hz
+    omega_med = float(np.median(dphi_dt))
+    grad = dphi_med / spacing_mm
+    speed_mm_s = float(-omega_med / grad) if abs(grad) > 1e-4 else 0.0
+    return dphi_med, coh, speed_mm_s
+
+
+def analyze_hemisphere_wave(
+    arr_ch_t: np.ndarray, fs_hz: float, spacing_mm: float = 35.0
+) -> Dict[str, object]:
+    """Compute 2D-FFT metrics, peak frequency, adjacent phase-gradient wave stats, and cascade."""
     fft_res = compute_2dfft_fw_bw_db(arr_ch_t, fs_hz=fs_hz)
     sos = signal.butter(3, [8.0, 12.0], btype="bandpass", fs=fs_hz, output="sos")
     filt = signal.sosfiltfilt(sos, arr_ch_t, axis=1)
     phases = np.angle(signal.hilbert(filt, axis=1)).T  # (n_t, n_ch)
     n_ch = arr_ch_t.shape[0]
-    coords = np.column_stack([np.arange(n_ch, dtype=np.float64), np.zeros(n_ch)])
-    dist_mat = np.abs(np.arange(n_ch)[:, None] - np.arange(n_ch)[None, :]).astype(np.float64)
-    det = waves.detect_phase_waves(phases, coords, dt_s=1.0 / fs_hz)
-    casc = waves.information_cascade(phases, dist_mat, lags=(1, 2, 3), lam=0.4, is_phase=True)
+    dist_mat = np.abs(np.arange(n_ch)[:, None] - np.arange(n_ch)[None, :]).astype(np.float64) * spacing_mm
+    dphi_med, adj_coh, v_mm_s = _adjacent_phase_wave_stats(phases, fs_hz=fs_hz, spacing_mm=spacing_mm)
+    casc = waves.information_cascade(phases, dist_mat, lags=(1, 2, 3), lam=0.4 / spacing_mm, is_phase=True)
     f_p, psd = spectral.compute_welch_psd(arr_ch_t.T, fs=fs_hz, nperseg=min(256, arr_ch_t.shape[1]), axis=0)
     peak_f = float(spectral.compute_peak_frequency(f_p, psd.mean(axis=1), band=(4.0, 20.0)))
     return {
         "fft": fft_res,
         "peak_f_hz": peak_f,
-        "direction_coherence": float(det["direction_coherence"]),
-        "v_x": float(np.nanmean(det["velocity"][..., 0])),
+        "direction_coherence": adj_coh,
+        "dphi_rad": dphi_med,
+        "v_mm_s": v_mm_s,
         "cascade": np.asarray(casc, dtype=np.float64),
     }
 
@@ -267,7 +312,10 @@ def plot_empirical_attention(
     axes[1].set_xticklabels(["Contralateral\n(attended)", "Ipsilateral\n(unattended)"])
     axes[1].axhline(0.0, color="k", ls="--", lw=0.8)
     axes[1].set_ylabel("Centered alpha wave power (dB)")
-    axes[1].set_title("Hemispheric Double Dissociation")
+    axes[1].set_title(
+        f"Centered Contrast (mirror by const.)\n"
+        f"FW p={emp['fw_ttest_p']:.3f} | BW p={emp['bw_ttest_p']:.3f}"
+    )
     axes[1].legend(frameon=False, fontsize=8.5)
     axes[1].grid(axis="y", alpha=0.3)
 

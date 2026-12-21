@@ -41,8 +41,8 @@
 # |---|---|---|
 # | Connectome & MEG PSD | `SC_90aal_32HCP.mat` + 89-subj planar MEG PSD | **Exact cached files** from `Hopf_Delay_Toolbox` |
 # | Local node model | Damped 40 Hz Stuart–Landau (`a = -5`) | **Stock `models.SupHopf`** + delayed `Difference` coupling |
-# | Parameter grid | 28×21 `(K, MD)` (`50 s` runs on cluster) | Fast 7×7 `(K, MD)` C++ `nb.sweep` aligned to `Model_Spectral_Features.mat` axes/colorbars (zero-delay `MD=0` uses `cv=1000` with lower noise duration vs. reference binning) |
-# | Metrics | Global peak freq, synchrony, metastability, MEG PSD fit | `spectral.compute_welch_psd`, `metric_kuramoto_index`, `metric_proxy_metastability` |
+# | Parameter grid | 28×21 `(K, MD)` (`50 s` runs on cluster) | Fast 7×7 `(K, MD)` C++ `nb.sweep` aligned to `Model_Spectral_Features.mat` axes/colorbars (`log10 K ∈ [-0.5, 1.35]` vs. ref `[-1.0, 1.7]`; `MD=0` zeros `tract_lengths`; `HeunStochastic(dt=0.25)` matches exact damping `0.997502` vs. `0.997503`, avoiding explicit Euler's spurious limit cycle) |
+# | Metrics | Global peak freq, synchrony, metastability, MEG PSD fit | `spectral.compute_welch_psd`, narrowband `peak ± 1 Hz` Hilbert Kuramoto Sync/Meta, normalized `metric_proxy_metastability` |
 
 # %% [markdown]
 # ## 1. Load Empirical 90-ROI AAL Connectome, 89-Subject MEG PSD & Reference Maps
@@ -105,7 +105,7 @@ for j, md_ms in enumerate(md_grid):
     sn = Subnetwork(
         name="ctx",
         model=hopf,
-        scheme=integrators.EulerStochastic(
+        scheme=integrators.HeunStochastic(
             dt=0.25,
             noise=integrators.noise.Additive(nsig=nsig_tvb, noise_seed=42),
         ),
@@ -139,9 +139,9 @@ for j, md_ms in enumerate(md_grid):
         psd_grid[(i, j)] = (m["freqs"], m["psd_global"])
 
 print(
-    f"Sweep (49 delayed runs) total elapsed: {total_elapsed:.2f} s "
+    f"Sweep (49 delayed runs, HeunStochastic dt=0.25) total elapsed: {total_elapsed:.2f} s "
     f"| peak freq range: [{tvb_peak.min():.1f}, {tvb_peak.max():.1f}] Hz "
-    f"| max Kuramoto meta: {tvb_meta.max():.3f} | max proxy meta: {tvb_pmeta.max():.4f}"
+    f"| max Kuramoto meta: {tvb_meta.max():.3f} | max normalized proxy meta: {tvb_pmeta.max():.4f}"
 )
 fig_1 = cb22.plot_parameter_space_comparison(exp_k_grid, md_grid, tvb_peak, tvb_sync, tvb_meta, data)
 plt.show()
@@ -167,22 +167,8 @@ for i in range(len(k_vals)):
 bi, bj = best_pair
 best_k = float(k_vals[bi])
 best_md = float(md_grid[bj])
-f_best, p_best = psd_grid[best_pair]
-r_subj = np.array(
-    [
-        cb22.compute_meg_psd_fit(f_best, p_best, data["meg_freqs_hz"], row)[0]
-        for row in data["meg_subj_psd"]
-    ]
-)
-_, sed_best = cb22.compute_meg_psd_fit(f_best, p_best, data["meg_freqs_hz"], data["meg_mean_psd"])
-print(
-    f"Best MEG PSD fit: K*={best_k:.2f}, MD*={best_md:.0f} ms | "
-    f"r_mean={best_r:.3f}, median r_subj={np.median(r_subj):.3f}, SED={sed_best:.4f}"
-)
-fig_2 = cb22.plot_meg_psd_fit(f_best, p_best, data, best_k, best_md, best_r, r_subj)
-plt.show()
 
-# Longer run at (K*, MD*) to inspect transient MOM burst switching
+# Longer 24 s run (22 s post-burn-in) at (K*, MD*) for clean Welch PSD fit and MOM burst switching
 use_len_b = dist_mm if best_md > 0.0 else np.zeros_like(dist_mm)
 cv_b = (mean_len_mm / best_md) if best_md > 0.0 else 1000.0
 sn_b = Subnetwork(
@@ -192,7 +178,7 @@ sn_b = Subnetwork(
         omega=np.array([2.0 * np.pi * 40.0e-3]),
         variables_of_interest=("x", "y"),
     ),
-    scheme=integrators.EulerStochastic(
+    scheme=integrators.HeunStochastic(
         dt=0.25,
         noise=integrators.noise.Additive(nsig=nsig_tvb, noise_seed=42),
     ),
@@ -203,12 +189,29 @@ sn_b.projections = [
     intra(sn_b, "x", "x", weights=c_mat, lengths=use_len_b, cv=cv_b, coupling=Difference(a=best_k * 1e-3)),
     intra(sn_b, "y", "y", weights=c_mat, lengths=use_len_b, cv=cv_b, coupling=Difference(a=best_k * 1e-3)),
 ]
-sim_b = Simulator(nets=NetworkSet(subnets=[sn_b]).configure(), simulation_length=12000.0, backend="cpp").configure()
+sim_b = Simulator(nets=NetworkSet(subnets=[sn_b]).configure(), simulation_length=24000.0, backend="cpp").configure()
 sim_b.run(initial_conditions=[ic_hopf])
 t_b_ms, y_b = sim_b.local_results["ctx"][0]
 keep_b = t_b_ms >= 2000.0
 t_b_s = np.asarray(t_b_ms[keep_b], dtype=np.float64) / 1000.0
 x_b = np.asarray(y_b[keep_b, 0, :, 0], dtype=np.float64)
+y_b_imag = np.asarray(y_b[keep_b, 1, :, 0], dtype=np.float64)
+m_best = cb22.compute_mom_metrics(x_b, y_b_imag, fs_hz=250.0)
+f_best, p_best = m_best["freqs"], m_best["psd_global"]
+best_r, sed_best = cb22.compute_meg_psd_fit(f_best, p_best, data["meg_freqs_hz"], data["meg_mean_psd"])
+r_subj = np.array(
+    [
+        cb22.compute_meg_psd_fit(f_best, p_best, data["meg_freqs_hz"], row)[0]
+        for row in data["meg_subj_psd"]
+    ]
+)
+print(
+    f"Best MEG PSD fit (22 s post-burn-in): K*={best_k:.2f}, MD*={best_md:.0f} ms | "
+    f"r_mean={best_r:.3f}, median r_subj={np.median(r_subj):.3f}, SED={sed_best:.4f}"
+)
+fig_2 = cb22.plot_meg_psd_fit(f_best, p_best, data, best_k, best_md, best_r, r_subj)
+plt.show()
+
 bands = {
     "Theta (4-8 Hz)": (4.0, 8.0),
     "Alpha (8-13 Hz)": (8.0, 13.0),

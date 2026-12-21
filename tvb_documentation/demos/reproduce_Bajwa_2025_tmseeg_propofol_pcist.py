@@ -36,10 +36,10 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Bajwa et al. (2025) | This Demo |
 # |---|---|---|
-# | Empirical TMS-EEG | 20 healthy subjects, 64-ch 5 kHz (~770 MB/run), ~200 TMS pulses cleaned via ICA/SOUND/SSP-SIR | **Paired awake/propofol HTTP-Range slices** from `ds005620` `sub-1016` (5.5 s each, **~14.1 MB total**, 3 TMS pulses/condition, bad-channel & artifact blanking) |
+# | Empirical TMS-EEG | 20 healthy subjects, 64-ch 5 kHz (~770 MB/run), ~200 TMS pulses cleaned via ICA/SOUND/SSP-SIR | **Paired awake/propofol HTTP-Range slices** from `ds005620` `sub-1016` (5.5 s each, **~14.1 MB total**, 3 TMS pulses/condition, bad-channel & artifact blanking; `participants.tsv` has 21 rows, 16 with `TMS=True`) |
 # | Complexity metric | `PCIst` (Comolatti et al. 2019) + LZc | Native **`tvb.analyzers.complexity.compute_pcist`** |
 # | Mechanistic model | Empirical finding (no whole-brain simulation) | TVB DK-68 **`JansenRit`** + **`PulseTrain`** + **`monitors.EEG.from_region_gain`** sweep over GABA_A decay rate `b` |
-# | Caveat | Full-run cleaned averages show wake > propofol `PCIst` | Uncleaned 3-pulse raw slices carry residual slow-wave/TMS decay SNR; the TVB model reproduces the canonical wake → propofol `PCIst` collapse |
+# | Caveat | Full-run cleaned averages show wake > propofol `PCIst` | Uncleaned 3-pulse propofol slice contains a non-TMS-decay transient (`±15.3 z` at `+80..+120 ms`, likely blink/EMG/recovery) that inflates raw `PCIst` above awake; the TVB model reproduces the canonical wake → propofol `PCIst` collapse |
 
 # %% [markdown]
 # ## 1. Fetch Paired Awake vs. Propofol TMS-EEG Slices (`ds005620`, `< 15 MB`)
@@ -77,8 +77,13 @@ print(
 #
 # We construct a 68-region Desikan–Killiany connectome (`connectivity_68.zip`), place a
 # smooth 64-sensor upper-hemisphere EEG leadfield (`monitors.EEG.from_region_gain`), apply a
-# focal single-pulse TMS `PulseTrain` to left motor cortex (`l_precentral`), and sweep the
-# Jansen–Rit GABA_A inhibitory rate `b` (`0.050 → 0.020 ms⁻¹`) and gain `B` (`22 → 36 mV`).
+# focal single-pulse TMS `PulseTrain` (`amp = 2.5 kHz`, `tau = 3.0 ms`) to left motor cortex (`l_precentral`), and sweep the
+# Jansen–Rit GABA_A inhibitory rate `b` (`0.050 → 0.022 ms⁻¹`) and gain `B` (`22 → 35 mV`).
+# Because `HeunDeterministic` yields identically zero pre-stimulus baseline in `eeg_stim - eeg_base`,
+# we add a single fixed measurement-noise floor `sigma = 0.005 * sd_awake` (calibrated once from the awake
+# condition and held constant across all 5 states; low enough to avoid isotropic noise PCs inflating `k=1.2`
+# recurrence complexity at `b = 42 s⁻¹`) so `compute_pcist` evaluates SNR against a consistent baseline
+# without factoring out the wake → propofol GFP suppression.
 
 # %%
 conn = Connectivity.from_file("connectivity_68.zip")
@@ -104,6 +109,7 @@ sim_len_ms = 1050.0
 
 
 def _sim_jr_eeg(b_ms: float, B_mv: float, amp: float) -> tuple:
+    # amp is in kHz (JansenRit external drive mu=0.12 kHz = 120 Hz; 2.5 kHz over tau=3 ms).
     eqn = PulseTrain(parameters={"T": 2000.0, "tau": 3.0, "amp": amp, "onset": stim_ms})
     stimulus = StimuliRegion(temporal=eqn, connectivity=conn, weight=weight)
     mdl = models.JansenRit(
@@ -133,18 +139,25 @@ def _sim_jr_eeg(b_ms: float, B_mv: float, amp: float) -> tuple:
     return t_arr - t0, (data_arr[:, 0, :, 0] - data_arr[:, 1, :, 0]).T
 
 
-def run_tms_state(b_ms: float, B_mv: float, seed: int = 42) -> dict:
+def run_tms_state(
+    b_ms: float,
+    B_mv: float,
+    noise_sigma: float | None = None,
+    seed: int = 42,
+) -> tuple[dict, float]:
     """Run paired stimulated/baseline Jansen-Rit TMS trials and score PCIst."""
     t_arr, eeg_stim = _sim_jr_eeg(b_ms, B_mv, amp=2.5)
     _, eeg_base = _sim_jr_eeg(b_ms, B_mv, amp=0.0)
     evoked = eeg_stim - eeg_base
-    sd = max(float(np.std(evoked[:, t_arr >= stim_ms + 10.0])), 1e-9)
+    if noise_sigma is None:
+        sd_ref = max(float(np.std(evoked[:, t_arr >= stim_ms + 10.0])), 1e-9)
+        noise_sigma = 0.005 * sd_ref
     rng = np.random.default_rng(seed)
-    evoked_noisy = evoked + rng.normal(0.0, 0.015 * sd, size=evoked.shape)
+    evoked_noisy = evoked + rng.normal(0.0, noise_sigma, size=evoked.shape)
     metrics = b25.compute_tep_metrics(evoked_noisy, t_arr, stim_ms=stim_ms)
     metrics["b_ms"] = b_ms
     metrics["B_mv"] = B_mv
-    return metrics
+    return metrics, noise_sigma
 
 
 state_grid = [
@@ -154,7 +167,12 @@ state_grid = [
     (0.028, 31.5),  # Deep sedation
     (0.022, 35.0),  # Propofol slow-wave state
 ]
-sim_states = [run_tms_state(b_ms, B_mv, seed=42) for b_ms, B_mv in state_grid]
+sim_states = []
+shared_sigma = None
+for b_ms, B_mv in state_grid:
+    st_metrics, shared_sigma = run_tms_state(b_ms, B_mv, noise_sigma=shared_sigma, seed=42)
+    sim_states.append(st_metrics)
+print(f"Shared deterministic-baseline noise floor sigma = {shared_sigma:.5f} a.u. (0.005 * awake evoked SD)")
 for s in sim_states:
     print(f"b={s['b_ms']*1000:4.1f} s⁻¹ | B={s['B_mv']:4.1f} mV | TVB PCIst={s['pcist']:.2f} | peak GFP={s['gfp'].max():.3f}")
 

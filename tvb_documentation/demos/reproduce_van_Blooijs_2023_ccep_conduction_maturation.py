@@ -43,7 +43,7 @@
 # | Aspect | van Blooijs et al. (2023) | This Demo |
 # |---|---|---|
 # | Cohort | 74 UMCU RESPect ECoG patients (4–51 yr) | All 74 subjects from `ds004080` `ccepData_V1.mat` (40,092 N1 pairs) |
-# | Distance metric | Subject-specific DWI tract lengths (mm) | Illustrative fixed $L_{\mathrm{eff}} = 60\ \mathrm{mm}$ proxy for empirical speed; full DK-68 `tract_lengths` in TVB |
+# | Distance metric | Subject-specific DWI tract lengths (mm) | Illustrative fixed $L_{\mathrm{eff}} = 60\ \mathrm{mm}$, $\tau_{\mathrm{syn}} = 10\ \mathrm{ms}$ proxy (clipped at 5 ms floor → 12 m/s cap) for empirical speed; full DK-68 `tract_lengths` in TVB |
 # | Model | Linear/quadratic latency-vs-distance fits | TVB `JansenRit` + `PulseTrain` + `TemporalAverage` LFP (`y1 - y2`) + `extract_ccep_n1_latency` |
 # | Speed range | ~1.5–3 m/s (childhood) to ~3–6 m/s (adult) | Sweep `connectivity.speed` across 1.5–12.0 m/s |
 
@@ -111,7 +111,13 @@ sim_med_n1 = np.zeros(speeds.size, dtype=np.float64)
 sim_q25 = np.zeros(speeds.size, dtype=np.float64)
 sim_q75 = np.zeros(speeds.size, dtype=np.float64)
 waveforms = {}
-probe_node = int(np.argsort(lengths[stim_idx])[45])
+# Pick a genuinely connected distant responder so Panel A displays a crisp N1/N2 waveform.
+connected = np.flatnonzero((lengths[stim_idx] > 25.0) & (conn.weights[:, stim_idx] > 0.01))
+probe_node = int(connected[np.argmax(lengths[stim_idx, connected])])
+assert probe_node != stim_idx and lengths[stim_idx, probe_node] > 0.0
+probe_label = str(conn.region_labels[probe_node])
+probe_len_mm = float(lengths[stim_idx, probe_node])
+print(f"Waveform probe node: {probe_node} ({probe_label}), tract length = {probe_len_mm:.1f} mm, w = {conn.weights[probe_node, stim_idx]:.4f}")
 dist_lat_by_speed = {}
 
 for i, spd in enumerate(speeds):
@@ -144,16 +150,18 @@ for i, spd in enumerate(speeds):
         min_zscore=5.0,
     )
     lat = res["latency_ms"]
+    # Keep direct structurally connected targets (length > 0 mm) so indirect 2-hop relays do not appear at x = 0 mm.
     valid = np.isfinite(lat) & (np.arange(conn.number_of_regions) != stim_idx)
+    direct = valid & (lengths[stim_idx] > 0.0)
     sim_med_n1[i] = float(np.nanmedian(lat[valid]))
     sim_q25[i] = float(np.nanpercentile(lat[valid], 25))
     sim_q75[i] = float(np.nanpercentile(lat[valid], 75))
-    dist_lat_by_speed[float(spd)] = (lengths[stim_idx, valid], lat[valid])
+    dist_lat_by_speed[float(spd)] = (lengths[stim_idx, direct], lat[direct])
     if spd in (1.5, 2.5, 4.0, 6.0, 10.0):
         base_m = (t_ms >= 500.0) & (t_ms <= 595.0)
         waveforms[float(spd)] = (t_ms - 600.0, lfp[:, probe_node] - lfp[base_m, probe_node].mean())
-    r_dl = float(np.corrcoef(lengths[stim_idx, valid], lat[valid])[0, 1])
-    print(f"speed={spd:.1f} m/s | n_resp={int(valid.sum()):2d} | med_N1={sim_med_n1[i]:.2f} ms | r(dist,lat)={r_dl:.3f}")
+    r_dl = float(np.corrcoef(lengths[stim_idx, direct], lat[direct])[0, 1]) if int(direct.sum()) >= 3 else float("nan")
+    print(f"speed={spd:.1f} m/s | n_resp={int(valid.sum()):2d} (direct={int(direct.sum()):2d}) | med_N1={sim_med_n1[i]:.2f} ms | r(dist,lat)={r_dl:.3f}")
 
 # %% [markdown]
 # ## 3. Empirical–Model Comparison & Effective Myelination Trajectory
@@ -174,5 +182,6 @@ fig_cmp = vb.plot_tvb_ccep_comparison(
     (d_slow, l_slow, d_fast, l_fast),
     ages,
     med_n1,
+    probe_title=f"{probe_label} ({probe_len_mm:.1f} mm)",
 )
 plt.show()

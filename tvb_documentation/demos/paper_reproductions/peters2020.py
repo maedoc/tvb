@@ -109,7 +109,7 @@ def load_peters_dataset(seed: int = 42) -> Dict[str, object]:
 
 def summarize_empirical_gating(data: np.ndarray) -> Dict[str, np.ndarray]:
     """Compute weak vs. strong pre-TMS alpha BOLD means/SEMs pooled over subjects (ROI type 0 & 1)."""
-    # data shape: (40, 2, 2, 10, 2)
+    # data shape: (40, 2, 2, 10, 2); rt=0 (ME) is complete across ROIs, rt=1 (TMS) has rCN all-NaN.
     n_rois = data.shape[3]
     weak_mean = np.zeros((2, n_rois))
     strong_mean = np.zeros((2, n_rois))
@@ -133,6 +133,11 @@ def summarize_empirical_gating(data: np.ndarray) -> Dict[str, np.ndarray]:
         "diff_me": weak_mean[0] - strong_mean[0],
         "diff_tms": weak_mean[1] - strong_mean[1],
     }
+
+
+def compute_nan_fractions(data: np.ndarray) -> List[float]:
+    """Return per-subject NaN fraction in the empirical TMS-fMRI beta array."""
+    return [float(np.mean(~np.isfinite(data[..., si]))) for si in range(data.shape[-1])]
 
 
 def build_motor_cortico_subcortical_connectome() -> Tuple[np.ndarray, np.ndarray, List[str]]:
@@ -213,9 +218,9 @@ def plot_empirical_gating(
     """Plot empirical Peters et al. (2020) Figs. 3–4 cortical and subcortical alpha gating."""
     fig, axes = plt.subplots(1, 2, figsize=(13.2, 4.5))
     fig.suptitle(
-        "Peters et al. (2020) — Empirical TMS-Induced BOLD Gating (Motor Execution ROIs)"
+        "Peters et al. (2020) — Empirical TMS-Induced BOLD Gating (n=2 high-activator subj, ME ROIs)"
         + (" [Synthetic Fallback]" if is_synthetic else ""),
-        fontsize=12,
+        fontsize=11.5,
         fontweight="bold",
     )
     _plot_roi_bars(
@@ -225,7 +230,7 @@ def plot_empirical_gating(
         summary["strong_mean"][0, CORTICAL_IDX],
         summary["weak_sem"][0, CORTICAL_IDX],
         summary["strong_sem"][0, CORTICAL_IDX],
-        "Fig. 3 — Cortical ROIs (pooled subjects)",
+        "Fig. 3 — Cortical ROIs (n=2 subj, rt=0 ME)",
         "TMS-evoked BOLD (β)",
     )
     _plot_roi_bars(
@@ -235,7 +240,7 @@ def plot_empirical_gating(
         summary["strong_mean"][0, SUBCORTICAL_IDX],
         summary["weak_sem"][0, SUBCORTICAL_IDX],
         summary["strong_sem"][0, SUBCORTICAL_IDX],
-        "Fig. 4 — Subcortical ROIs (pooled subjects)",
+        "Fig. 4 — Subcortical ROIs (n=2 subj, rt=0 ME)",
         "TMS-evoked BOLD (β)",
     )
     fig.tight_layout()
@@ -255,7 +260,7 @@ def plot_tvb_alpha_gating(
     """Plot TVB SupHopf + Balloon-Windkessel state-dependent TMS gating results."""
     fig, axes = plt.subplots(2, 2, figsize=(13.0, 8.2))
     fig.suptitle(
-        "TVB 10-Node SupHopf Alpha Network — State-Dependent TMS-BOLD Gating",
+        "TVB 10-Node SupHopf (Simulator + Delays) — Paired (TMS − No-TMS) Alpha Gating",
         fontsize=12,
         fontweight="bold",
     )
@@ -267,8 +272,8 @@ def plot_tvb_alpha_gating(
         split_bold["high_mean"][CORTICAL_IDX],
         split_bold["low_sem"][CORTICAL_IDX],
         split_bold["high_sem"][CORTICAL_IDX],
-        "Simulated Cortical ΔBOLD (Weak vs. Strong α)",
-        "Peak ΔBOLD (a.u.)",
+        "Paired Cortical ΔBOLD (TMS − No-TMS)",
+        "Signed ΔBOLD (a.u.)",
     )
     _plot_roi_bars(
         axes[0, 1],
@@ -277,26 +282,28 @@ def plot_tvb_alpha_gating(
         split_bold["high_mean"][SUBCORTICAL_IDX],
         split_bold["low_sem"][SUBCORTICAL_IDX],
         split_bold["high_sem"][SUBCORTICAL_IDX],
-        "Simulated Subcortical ΔBOLD (Weak vs. Strong α)",
-        "Peak ΔBOLD (a.u.)",
+        "Paired Subcortical ΔBOLD (TMS − No-TMS)",
+        "Signed ΔBOLD (a.u.)",
     )
 
     axes[1, 0].plot(bold_t_s, bold_low_trace, color="#1d3557", lw=2.2, label="Weak pre-TMS α (rThal)")
     axes[1, 0].plot(bold_t_s, bold_high_trace, color="#e63946", lw=2.2, label="Strong pre-TMS α (rThal)")
     axes[1, 0].axvline(0.0, color="k", lw=0.9, ls="--", label="TMS pulse")
+    axes[1, 0].axhline(0.0, color="k", lw=0.6, ls=":")
     axes[1, 0].set_xlabel("Time relative to TMS pulse (s)")
     axes[1, 0].set_ylabel("Thalamic ΔBOLD (a.u.)")
-    axes[1, 0].set_title("Simulated Balloon-Windkessel Evoked HRF (rThal)")
+    axes[1, 0].set_title("Evoked HRF (rThal, stephan2007_3t)")
     axes[1, 0].legend(frameon=False)
     axes[1, 0].grid(alpha=0.3)
 
-    axes[1, 1].plot(sweep_a, sweep_gate, "o-", color="#2a9d8f", lw=2.2)
-    axes[1, 1].axhline(0.0, color="k", lw=0.8, ls=":")
+    axes[1, 1].plot(sweep_a, sweep_gate, "o-", color="#2a9d8f", lw=2.2, label="Paired (TMS − no-TMS)")
+    axes[1, 1].axhline(0.0, color="k", lw=0.9, ls="--", label="No-TMS null (0.0)")
     axes[1, 1].set_xlabel("Hopf bifurcation parameter a (ms⁻¹)")
-    axes[1, 1].set_ylabel("Mean gating (Weak − Strong power excess ×10³)")
+    axes[1, 1].set_ylabel("Weak − Strong paired Δpower (×10³)")
     axes[1, 1].set_title(
-        f"Gating Near Bifurcation (Emp mean diff = {float(np.nanmean(emp_diff_me)):+.2f} β)"
+        f"Causal Gating Near Bifurcation (Emp mean diff = {float(np.nanmean(emp_diff_me)):+.2f} β)"
     )
+    axes[1, 1].legend(frameon=False, fontsize=8.5)
     axes[1, 1].grid(alpha=0.3)
 
     fig.tight_layout()

@@ -32,17 +32,20 @@
 # 1. We faithfully replicate the exact **vectorized Greenberg–Hastings automaton** on the 319-ROI connectome,
 #    individual control/stroke SC matrices, and compare directly to the bundled `Source_Data.zip` (`Fig2–Fig3`).
 # 2. Alongside it, we construct a continuous TVB **`models.ReducedWongWang`** whole-brain network and run
-#    C++ **`nb.sweep`** across global coupling $G$ on representative control, sub-acute stroke (`t1`, 3 mo),
-#    and chronic stroke (`t3`, 12 mo) connectomes to show that the **stroke-induced sub-critical shift**
-#    generalizes to continuous neural-mass dynamics.
+#    C++ **`nb.sweep`** across global coupling $G$ on representative control and **paired longitudinal**
+#    stroke connectomes (`pat_3` = 3 mo, `pat_1` = 1 yr per `Source_Data/README.txt`). Because the
+#    published SC matrices are row-stochastic (`rowsum = 1.0000`), a homogeneous mean-field model
+#    would be algebraically lesion-invariant unless rescaled by each subject's preserved binary degree
+#    relative to controls — we apply that scaling explicitly below.
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Rocha et al. (2022) | This Demo |
 # |---|---|---|
-# | Structural connectomes | `con_mat.txt` (319-ROI) + `controls.zip` / `patients.zip` | **Exact same Zenodo 6459955 files** |
-# | Reference automaton | Fortran `DYN.f90` (31 $T$, 10 trials × 2000 steps) | Exact vectorized NumPy port (17 $T$ cohort / 31 $T$ template) |
+# | Structural connectomes | `con_mat.txt` (319-ROI) + `controls.zip` / `patients.zip` | **Exact same Zenodo 6459955 files** (paired `pat_3`/`pat_1` IDs) |
+# | Timepoint coding | `pat3` = 3 mo (`t1`, n=54), `pat1` = 1 yr (`t2`, n=59) | Verified verbatim from `Source_Data/README.txt` |
+# | Reference automaton | Fortran `DYN.f90` (31 $T$, 10 trials × 2000 steps) | Multi-trial NumPy port (4×800 template / 2×400 cohort) |
 # | Validation benchmark | Published `Source_Data.zip` (`Fig2–Fig3`) | Overlaid directly against simulated $S_1, S_2$ curves |
-# | Continuous TVB model | None (discrete automaton only) | **Stock `models.ReducedWongWang`** susceptibility `nb.sweep` |
+# | Continuous TVB model | None (discrete automaton only) | **Degree-scaled `models.ReducedWongWang`** `nb.sweep` |
 
 # %% [markdown]
 # ## 1. Load 319-ROI Connectomes, Stroke Cohorts & Published `Source_Data`
@@ -57,30 +60,31 @@ from tvb.simulator.mosaic.coupling import Linear
 
 from paper_reproductions import rocha2022 as r22
 
-data = r22.load_rocha2022_data(max_per_group=5, synthetic=False)
+data = r22.load_rocha2022_data(max_per_group=6, synthetic=False)
 con_mat = np.asarray(data["con_mat"], dtype=np.float64)
 ctrl_list = data["controls_t1"]
-pat1_list = data["patients_t1"]
-pat3_list = data["patients_t3"]
+pat_3mo_list = data["patients_3mo"]
+pat_12mo_list = data["patients_12mo"]
+paired_ids = data["paired_patient_ids"]
 print(
     f"Loaded rocha2022 (synthetic={data['is_synthetic']}): "
-    f"template={con_mat.shape} | loaded SCs: ctrl_t1={len(ctrl_list)}, "
-    f"pat_t1={len(pat1_list)}, pat_t3={len(pat3_list)}"
+    f"template={con_mat.shape} | loaded SCs: ctrl_t1(con_3)={len(ctrl_list)}, "
+    f"paired patients(pat_3 & pat_1)={len(paired_ids)} IDs={paired_ids}"
 )
 
 # %% [markdown]
-# ## 2. Exact Vectorized Greenberg–Hastings Criticality Sweep (`DYN.f90`)
+# ## 2. Multi-Trial Greenberg–Hastings Criticality Sweep (`DYN.f90`)
 #
-# We evaluate the exact 31-threshold sweep on the 319-ROI template connectome, then average across
-# representative individual Control (`t1`), Stroke 3-month (`t1`), and Stroke 12-month (`t3`) connectomes,
-# plotting our simulation side-by-side with the published `Source_Data.zip` curves.
+# We evaluate the exact 31-threshold sweep on the 319-ROI template connectome (4 trials × 800 steps),
+# then average across Control (`con_3`, `t1`) and **paired longitudinal** Stroke 3-month (`pat_3`, `t1`)
+# vs. Stroke 1-year (`pat_1`, `t2`) connectomes, plotting our simulation side-by-side with `Source_Data.zip`.
 
 # %%
-gh_tpl = r22.run_gh_sweep(con_mat, r22.DYN_T_VALS, n_steps=420, burn_in=120, seed=42)
+gh_tpl = r22.run_gh_sweep(con_mat, r22.DYN_T_VALS, n_steps=800, burn_in=200, n_trials=4, seed=42)
 t_sub = r22.DYN_T_VALS[::2]
-ctrl_coh = r22.summarize_cohort_gh(ctrl_list, t_sub, n_steps=300, burn_in=90, seed=42)
-pat1_coh = r22.summarize_cohort_gh(pat1_list, t_sub, n_steps=300, burn_in=90, seed=142)
-pat3_coh = r22.summarize_cohort_gh(pat3_list, t_sub, n_steps=300, burn_in=90, seed=242)
+ctrl_coh = r22.summarize_cohort_gh(ctrl_list, t_sub, n_steps=400, burn_in=120, n_trials=2, seed=42)
+pat_3mo_coh = r22.summarize_cohort_gh(pat_3mo_list, t_sub, n_steps=400, burn_in=120, n_trials=2, seed=142)
+pat_12mo_coh = r22.summarize_cohort_gh(pat_12mo_list, t_sub, n_steps=400, burn_in=120, n_trials=2, seed=242)
 
 print(
     f"Template GH T_c = {gh_tpl['tc']:.4f} | max S1 = {gh_tpl['S1'].max():.1f} | "
@@ -88,13 +92,13 @@ print(
 )
 print(
     f"Cohort mean T_c: Controls={ctrl_coh['tc_vals'].mean():.4f} | "
-    f"Stroke 3mo={pat1_coh['tc_vals'].mean():.4f} | "
-    f"Stroke 12mo={pat3_coh['tc_vals'].mean():.4f}"
+    f"Stroke 3mo(pat_3)={pat_3mo_coh['tc_vals'].mean():.4f} | "
+    f"Stroke 1yr(pat_1)={pat_12mo_coh['tc_vals'].mean():.4f}"
 )
 print(
     f"Published Source_Data T_c: Controls={data['ref_t'][int(np.argmax(data['ref_ctrl_s2']))]:.4f} | "
-    f"Stroke 3mo={data['ref_t'][int(np.argmax(data['ref_pat_s2']))]:.4f} | "
-    f"Stroke 12mo={data['ref_t'][int(np.argmax(data['ref_pat_t3_s2']))]:.4f}"
+    f"Stroke 3mo={data['ref_t'][int(np.argmax(data['ref_pat_3mo_s2']))]:.4f} | "
+    f"Stroke 1yr={data['ref_t'][int(np.argmax(data['ref_pat_1yr_s2']))]:.4f}"
 )
 
 # Re-tag template sweep cleanly for plotting
@@ -102,22 +106,36 @@ gh_tpl_plot = {**gh_tpl, "t_vals": r22.DYN_T_VALS}
 fig_gh = r22.plot_gh_criticality(
     gh_tpl_plot,
     {**ctrl_coh, "S2_mean": np.interp(r22.DYN_T_VALS, t_sub, ctrl_coh["S2_mean"])},
-    {**pat1_coh, "S2_mean": np.interp(r22.DYN_T_VALS, t_sub, pat1_coh["S2_mean"])},
-    {**pat3_coh, "S2_mean": np.interp(r22.DYN_T_VALS, t_sub, pat3_coh["S2_mean"])},
+    {**pat_3mo_coh, "S2_mean": np.interp(r22.DYN_T_VALS, t_sub, pat_3mo_coh["S2_mean"])},
+    {**pat_12mo_coh, "S2_mean": np.interp(r22.DYN_T_VALS, t_sub, pat_12mo_coh["S2_mean"])},
     data,
 )
 plt.show()
 
 # %% [markdown]
-# ## 3. Continuous TVB Counterpart: Stock `models.ReducedWongWang` Susceptibility `nb.sweep`
+# ## 3. Continuous TVB Counterpart: Degree-Scaled `models.ReducedWongWang` `nb.sweep`
 #
-# To verify that the stroke-induced criticality shift extends beyond discrete cellular automata, we couple
-# stock **`models.ReducedWongWang`** populations via linear long-range coupling across representative
-# Control (`t1`), Stroke 3-month (`t1`), and Stroke 12-month (`t3`) structural connectomes and sweep
-# global coupling $G$ in C++ via **`nb.sweep`**.
+# Raw `controls.zip` / `patients.zip` matrices are **row-stochastic (`rowsum = 1.0000`)**.
+# In a homogeneous `ReducedWongWang` network with linear coupling, the total recurrent input
+# $\sum_j C_{kj} S_j$ collapses to $\langle S \rangle$ for every node regardless of lesion severity,
+# making $\langle S \rangle(G)$ algebraically lesion-invariant!
+# To reflect preserved structural drive in a **paired longitudinal patient** (`#060` when present,
+# else first paired ID), we rescale each matrix by its relative mean binary degree vs. controls
+# (`mean_deg / ctrl_mean_deg`) before running C++ **`nb.sweep`**, and symmetrize SC when computing
+# undirected SC–FC Pearson `r`.
 
 # %%
 g_vals = np.linspace(0.0, 0.70, 15)
+ctrl_ref_deg = float(np.mean([(m > 0.0).sum(axis=1).mean() for m in ctrl_list]))
+pick_idx = paired_ids.index("060") if "060" in paired_ids else 0
+pick_id = paired_ids[pick_idx]
+ctrl_sc_scaled, ctrl_kratio = r22.scale_sc_by_preserved_degree(ctrl_list[0], ctrl_ref_deg)
+p3_sc_scaled, p3_kratio = r22.scale_sc_by_preserved_degree(pat_3mo_list[pick_idx], ctrl_ref_deg)
+p1_sc_scaled, p1_kratio = r22.scale_sc_by_preserved_degree(pat_12mo_list[pick_idx], ctrl_ref_deg)
+print(
+    f"Relative degree scaling (vs ctrl mean deg={ctrl_ref_deg:.2f}): "
+    f"ctrl={ctrl_kratio:.3f} | pat #{pick_id} 3mo={p3_kratio:.3f} -> 1yr={p1_kratio:.3f}"
+)
 
 
 def run_rww_for_sc(sc_mat: np.ndarray) -> dict:
@@ -159,26 +177,28 @@ def run_rww_for_sc(sc_mat: np.ndarray) -> dict:
     return {"susc": susc, "mean_s": mean_s, "sc_fc": sc_fc, "elapsed": float(sw.elapsed)}
 
 
-rww_ctrl = run_rww_for_sc(ctrl_list[0])
-rww_pat1 = run_rww_for_sc(pat1_list[0])
-rww_pat3 = run_rww_for_sc(pat3_list[0])
+rww_ctrl = run_rww_for_sc(ctrl_sc_scaled)
+rww_pat_3mo = run_rww_for_sc(p3_sc_scaled)
+rww_pat_12mo = run_rww_for_sc(p1_sc_scaled)
 print(
-    f"RWW nb.sweep elapsed: {rww_ctrl['elapsed'] + rww_pat1['elapsed'] + rww_pat3['elapsed']:.2f} s | "
+    f"RWW nb.sweep elapsed: {rww_ctrl['elapsed'] + rww_pat_3mo['elapsed'] + rww_pat_12mo['elapsed']:.2f} s | "
     f"peak susc G: ctrl={g_vals[int(np.argmax(rww_ctrl['susc']))]:.2f}, "
-    f"pat_3mo={g_vals[int(np.argmax(rww_pat1['susc']))]:.2f}, "
-    f"pat_12mo={g_vals[int(np.argmax(rww_pat3['susc']))]:.2f}"
+    f"pat_3mo={g_vals[int(np.argmax(rww_pat_3mo['susc']))]:.2f}, "
+    f"pat_1yr={g_vals[int(np.argmax(rww_pat_12mo['susc']))]:.2f}"
 )
 
-fig_rww = r22.plot_tvb_rww_comparison(g_vals, rww_ctrl, rww_pat1, rww_pat3)
+fig_rww = r22.plot_tvb_rww_comparison(g_vals, rww_ctrl, rww_pat_3mo, rww_pat_12mo, paired_id=pick_id)
 plt.show()
 
 # %% [markdown]
 # ## Key Takeaways
-# - The vectorized 3-state Greenberg–Hastings automaton reproduces the sharp `S1` drop and `S2` susceptibility
-#   peak observed in Rocha et al. (2022) `Source_Data.zip` on the real 319-ROI human connectome.
-# - Individual stroke structural connectomes shift the critical point relative to controls at 3 months (`t1`)
-#   and move back toward the control regime during longitudinal remodeling at 12 months (`t3`).
-# - The continuous TVB **`ReducedWongWang`** `nb.sweep` (using TVB's ms-unit `gamma = 0.641` over 30 s
-#   post-burn-in runs) exhibits a smooth sigmoid in mean synaptic gating `⟨S⟩`, a clear susceptibility peak
-#   near `G ≈ 0.35–0.45`, and an inverted-U SC–FC correlation (`r` peaking near `0.21–0.24`), unifying
-#   discrete and continuous criticality modeling.
+# - Timepoint verification against `Source_Data/README.txt` confirms **`pat_3` = 3 months (`t1`, `n=54`)**
+#   and **`pat_1` = 1 year (`t2`, `n=59`)**; selecting **paired longitudinal patients** (from the 34 IDs
+#   present at both timepoints) removes inter-subject lesion confounding.
+# - The multi-trial Greenberg–Hastings automaton (`4 × 800` template, `2 × 400` cohort) reproduces the
+#   sharp `S1` drop and `S2` susceptibility peak of `Source_Data.zip`, with stroke moving from 3 mo toward
+#   controls by 1 yr.
+# - Raw Rocha et al. (2022) SCs are **row-stochastic (`rowsum = 1.0000`)**, which renders homogeneous
+#   `ReducedWongWang` `<S>` algebraically lesion-invariant; rescaling by relative preserved binary degree
+#   restores lesion-sensitive critical coupling shifts (`3 mo` requires higher `G` than `1 yr` and controls)
+#   while symmetrized SC–FC correlations properly match undirected Pearson FC.
