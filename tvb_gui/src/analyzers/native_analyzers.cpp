@@ -763,5 +763,295 @@ MatrixAnalysisData compute_mse(const TimeSeriesData& ts,
   return out;
 }
 
+namespace {
+
+void radix2_fft_inplace(std::vector<double>& re, std::vector<double>& im, bool inverse) {
+  const size_t n = re.size();
+  for (size_t i = 1, j = 0; i < n; ++i) {
+    size_t bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      std::swap(re[i], re[j]);
+      std::swap(im[i], im[j]);
+    }
+  }
+  const double sign = inverse ? 1.0 : -1.0;
+  for (size_t len = 2; len <= n; len <<= 1) {
+    const double ang = sign * (2.0 * 3.14159265358979323846) / static_cast<double>(len);
+    const double wlen_r = std::cos(ang);
+    const double wlen_i = std::sin(ang);
+    for (size_t i = 0; i < n; i += len) {
+      double wr = 1.0, wi = 0.0;
+      const size_t half = len >> 1;
+      for (size_t j = 0; j < half; ++j) {
+        const double ur = re[i + j];
+        const double ui = im[i + j];
+        const double vr = re[i + j + half] * wr - im[i + j + half] * wi;
+        const double vi = re[i + j + half] * wi + im[i + j + half] * wr;
+        re[i + j] = ur + vr;
+        im[i + j] = ui + vi;
+        re[i + j + half] = ur - vr;
+        im[i + j + half] = ui - vi;
+        const double nwr = wr * wlen_r - wi * wlen_i;
+        wi = wr * wlen_i + wi * wlen_r;
+        wr = nwr;
+      }
+    }
+  }
+  if (inverse) {
+    const double inv_n = 1.0 / static_cast<double>(n);
+    for (size_t i = 0; i < n; ++i) {
+      re[i] *= inv_n;
+      im[i] *= inv_n;
+    }
+  }
+}
+
+double lempel_ziv_76_norm(const std::string& s) {
+  const size_t n = s.size();
+  if (n < 2) return 0.0;
+  size_t i = 0, c = 1, l = 1, k = 1, k_max = 1;
+  while (true) {
+    if (i + k > n || l + k > n) {
+      ++c;
+      break;
+    }
+    if (s[i + k - 1] == s[l + k - 1]) {
+      ++k;
+      if (l + k > n) {
+        ++c;
+        break;
+      }
+    } else {
+      if (k > k_max) k_max = k;
+      ++i;
+      if (i == l) {
+        ++c;
+        l += k_max;
+        if (l + 1 > n) break;
+        i = 0;
+        k = 1;
+        k_max = 1;
+      } else {
+        k = 1;
+      }
+    }
+  }
+  const double denom = static_cast<double>(n) / std::log2(static_cast<double>(n));
+  return (denom > 1e-12) ? (static_cast<double>(c) / denom) : 0.0;
+}
+
+}  // namespace
+
+MatrixAnalysisData compute_kuramoto_metastability(const TimeSeriesData& ts,
+                                                  int voi,
+                                                  int mode) {
+  MatrixAnalysisData out;
+  out.analysis_kind = "KuramotoMetastability";
+  out.title = "Kuramoto & Metastability (" + ts.title + ")";
+  out.source_gid = ts.gid;
+  out.subject = ts.subject;
+  out.user_tags = ts.user_tags;
+
+  std::vector<double> ct;
+  int64_t S = 0, T = 0;
+  extract_channels_by_time(ts, voi, mode, ct, S, T);
+  if (T < 8 || S < 1) return out;
+
+  const int64_t T_sub = std::min<int64_t>(T, 2048);
+  const int64_t stride = std::max<int64_t>(1, T / T_sub);
+  const int64_t L = T / stride;
+  size_t nfft = 1;
+  while (nfft < static_cast<size_t>(L)) nfft <<= 1;
+
+  // Analytic phase phi(s, t) via Hilbert transform (FFT -> double positive freqs -> IFFT)
+  std::vector<double> phases(static_cast<size_t>(S * L), 0.0);
+  std::vector<double> re(nfft, 0.0), im(nfft, 0.0);
+
+  for (int64_t s = 0; s < S; ++s) {
+    const double* row = ct.data() + static_cast<size_t>(s * T);
+    double mean = 0.0;
+    for (int64_t t = 0; t < L; ++t) {
+      mean += row[static_cast<size_t>(t * stride)];
+    }
+    mean /= static_cast<double>(L);
+    std::fill(re.begin(), re.end(), 0.0);
+    std::fill(im.begin(), im.end(), 0.0);
+    for (int64_t t = 0; t < L; ++t) {
+      re[static_cast<size_t>(t)] = row[static_cast<size_t>(t * stride)] - mean;
+    }
+    radix2_fft_inplace(re, im, false);
+    for (size_t k = 1; k < nfft / 2; ++k) {
+      re[k] *= 2.0;
+      im[k] *= 2.0;
+    }
+    for (size_t k = nfft / 2 + 1; k < nfft; ++k) {
+      re[k] = 0.0;
+      im[k] = 0.0;
+    }
+    radix2_fft_inplace(re, im, true);
+    for (int64_t t = 0; t < L; ++t) {
+      phases[static_cast<size_t>(s * L + t)] =
+          std::atan2(im[static_cast<size_t>(t)], re[static_cast<size_t>(t)]);
+    }
+  }
+
+  // Instantaneous Kuramoto order parameter R(t) = |(1/S) sum_s exp(i phi_s(t))|
+  out.time_axis.resize(static_cast<size_t>(L), 0.0);
+  double r_sum = 0.0, r_sq = 0.0;
+  for (int64_t t = 0; t < L; ++t) {
+    double cx = 0.0, sy = 0.0;
+    for (int64_t s = 0; s < S; ++s) {
+      const double ph = phases[static_cast<size_t>(s * L + t)];
+      cx += std::cos(ph);
+      sy += std::sin(ph);
+    }
+    const double r = std::hypot(cx, sy) / static_cast<double>(S);
+    out.time_axis[static_cast<size_t>(t)] = r;
+    r_sum += r;
+    r_sq += r * r;
+  }
+  const double mean_R = r_sum / static_cast<double>(L);
+  const double var_R = std::max(0.0, r_sq / static_cast<double>(L) - mean_R * mean_R);
+  const double meta_std_R = std::sqrt(var_R);
+
+  // Pairwise Phase-Locking Value (PLV) matrix [S x S]
+  out.shape = {S, S};
+  out.array_data.assign(static_cast<size_t>(S * S), 1.0);
+  double plv_sum = 0.0;
+  int64_t plv_cnt = 0;
+  for (int64_t i = 0; i < S; ++i) {
+    for (int64_t j = i + 1; j < S; ++j) {
+      double cx = 0.0, sy = 0.0;
+      for (int64_t t = 0; t < L; ++t) {
+        const double dphi =
+            phases[static_cast<size_t>(i * L + t)] - phases[static_cast<size_t>(j * L + t)];
+        cx += std::cos(dphi);
+        sy += std::sin(dphi);
+      }
+      const double plv = std::hypot(cx, sy) / static_cast<double>(L);
+      out.array_data[static_cast<size_t>(i * S + j)] = plv;
+      out.array_data[static_cast<size_t>(j * S + i)] = plv;
+      plv_sum += plv;
+      ++plv_cnt;
+    }
+  }
+  const double mean_plv = (plv_cnt > 0) ? (plv_sum / static_cast<double>(plv_cnt)) : 1.0;
+  out.frequencies = {mean_R, meta_std_R, mean_plv};
+  return out;
+}
+
+MatrixAnalysisData compute_evoked_complexity(const TimeSeriesData& ts,
+                                             double z_thresh,
+                                             int voi,
+                                             int mode) {
+  MatrixAnalysisData out;
+  out.analysis_kind = "EvokedComplexity";
+  out.title = "Evoked Complexity LZc/PCIst (" + ts.title + ")";
+  out.source_gid = ts.gid;
+  out.subject = ts.subject;
+  out.user_tags = ts.user_tags;
+
+  std::vector<double> ct;
+  int64_t S = 0, T = 0;
+  extract_channels_by_time(ts, voi, mode, ct, S, T);
+  if (T < 8 || S < 1) return out;
+
+  const int64_t T_sub = std::min<int64_t>(T, 256);
+  const int64_t stride = std::max<int64_t>(1, T / T_sub);
+  const int64_t L = T / stride;
+  const int64_t n_base = std::max<int64_t>(4, L / 4);
+
+  // Build baseline-z-scored matrix Z [S x L] and binarized raster B [S x L]
+  std::vector<double> Z(static_cast<size_t>(S * L), 0.0);
+  out.shape = {S, L};
+  out.array_data.assign(static_cast<size_t>(S * L), 0.0);
+  std::string bitstring;
+  bitstring.reserve(static_cast<size_t>(S * L));
+
+  for (int64_t s = 0; s < S; ++s) {
+    const double* row = ct.data() + static_cast<size_t>(s * T);
+    double b_sum = 0.0, b_sq = 0.0;
+    for (int64_t t = 0; t < n_base; ++t) {
+      const double val = row[static_cast<size_t>(t * stride)];
+      b_sum += val;
+      b_sq += val * val;
+    }
+    const double b_mean = b_sum / static_cast<double>(n_base);
+    const double b_var = std::max(1e-12, b_sq / static_cast<double>(n_base) - b_mean * b_mean);
+    const double b_sd = std::sqrt(b_var);
+    for (int64_t t = 0; t < L; ++t) {
+      const double val = row[static_cast<size_t>(t * stride)];
+      const double z = (val - b_mean) / b_sd;
+      Z[static_cast<size_t>(s * L + t)] = z;
+      const bool active = (std::fabs(z) >= z_thresh);
+      out.array_data[static_cast<size_t>(s * L + t)] = active ? 1.0 : 0.0;
+      bitstring.push_back(active ? '1' : '0');
+    }
+  }
+
+  const double lzc = lempel_ziv_76_norm(bitstring);
+
+  // PCIst approximation via spatial covariance eigenspectrum + state-transition counting
+  // (Comolatti et al. 2019: sum of ΔNST_n across significant principal components).
+  std::vector<double> cov(static_cast<size_t>(S * S), 0.0);
+  for (int64_t i = 0; i < S; ++i) {
+    for (int64_t j = i; j < S; ++j) {
+      double acc = 0.0;
+      for (int64_t t = 0; t < L; ++t) {
+        acc += Z[static_cast<size_t>(i * L + t)] * Z[static_cast<size_t>(j * L + t)];
+      }
+      const double c = acc / static_cast<double>(L);
+      cov[static_cast<size_t>(i * S + j)] = c;
+      cov[static_cast<size_t>(j * S + i)] = c;
+    }
+  }
+  std::vector<double> evals(static_cast<size_t>(S), 0.0);
+  std::vector<double> evecs(static_cast<size_t>(S * S), 0.0);
+  tvb::cde::linalg::symmetric_jacobi_eigen_desc(
+      static_cast<int>(S), cov.data(), evals.data(), evecs.data());
+
+  double total_var = 0.0;
+  for (double ev : evals) total_var += std::max(0.0, ev);
+  double cum_var = 0.0;
+  int n_comp = 0;
+  double pcist = 0.0;
+  out.frequencies.clear();
+  for (int k = 0; k < static_cast<int>(evals.size()) && k < 16; ++k) {
+    if (total_var <= 1e-12 || cum_var / total_var >= 0.95) break;
+    cum_var += std::max(0.0, evals[static_cast<size_t>(k)]);
+    ++n_comp;
+    // Project Z onto eigenvector k -> temporal score c_k(t)
+    std::vector<double> score(static_cast<size_t>(L), 0.0);
+    for (int64_t t = 0; t < L; ++t) {
+      double acc = 0.0;
+      for (int64_t s = 0; s < S; ++s) {
+        acc += evecs[static_cast<size_t>(s * S + k)] * Z[static_cast<size_t>(s * L + t)];
+      }
+      score[static_cast<size_t>(t)] = acc;
+    }
+    double max_abs_diff = 0.0;
+    for (int64_t t = 0; t < L; ++t) {
+      max_abs_diff = std::max(max_abs_diff, std::fabs(score[static_cast<size_t>(t)]));
+    }
+    const double eps = std::max(0.5, 0.2 * max_abs_diff);
+    int64_t nst_base = 0, nst_resp = 0;
+    for (int64_t t = 0; t + 1 < n_base; ++t) {
+      if (std::fabs(score[static_cast<size_t>(t + 1)] - score[static_cast<size_t>(t)]) > eps) ++nst_base;
+    }
+    for (int64_t t = n_base; t + 1 < L; ++t) {
+      if (std::fabs(score[static_cast<size_t>(t + 1)] - score[static_cast<size_t>(t)]) > eps) ++nst_resp;
+    }
+    const double rate_base = static_cast<double>(nst_base) / std::max<int64_t>(1, n_base - 1);
+    const double rate_resp = static_cast<double>(nst_resp) / std::max<int64_t>(1, L - n_base - 1);
+    const double delta = std::max(0.0, (rate_resp - rate_base) * static_cast<double>(L - n_base));
+    pcist += delta;
+    out.frequencies.push_back(pcist);
+  }
+  out.time_axis = {lzc, pcist, static_cast<double>(n_comp)};
+  return out;
+}
+
 }  // namespace analyzers
 }  // namespace tvb_gui

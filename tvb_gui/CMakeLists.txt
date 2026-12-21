@@ -352,6 +352,7 @@ set(TVB_GUI_CORE_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/analyzers/native_analyzers.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/viz/brain_mesh_builder.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/app/job_manager.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/copilot/copilot_server.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/dyn_tools.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/fit_tools.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/studio_tools.cpp"
@@ -491,6 +492,17 @@ if(TVB_BUILD_TUI)
   )
   set_target_properties(tvb-tui PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   target_link_libraries(tvb-tui PRIVATE tvb_tui_lib)
+endif()
+
+# -----------------------------------------------------------------------------
+# 4c. Standalone MCP Server Executable: tvb-mcp (Live GUI/TUI Copilot + Headless)
+# -----------------------------------------------------------------------------
+if(NOT EMSCRIPTEN AND NOT IOS AND NOT ANDROID)
+  add_executable(tvb-mcp
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/mcp/mcp_main.cpp"
+  )
+  set_target_properties(tvb-mcp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(tvb-mcp PRIVATE tvb_gui_core)
 endif()
 
 # -----------------------------------------------------------------------------

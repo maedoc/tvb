@@ -238,6 +238,7 @@ struct SubnetworkConfig {
 
   std::string model_name = "Generic2dOscillator";
   std::map<std::string, double> model_params;  // overrides on top of ModelCatalogEntry defaults
+  std::map<std::string, std::vector<double>> regional_model_params;  // optional per-node overrides (length == node_indices.size())
   tvb::ir::IntegratorKind integrator = tvb::ir::IntegratorKind::Heun;
   double dt = 0.5;
   double noise_nsig = 0.0;
@@ -314,6 +315,7 @@ struct MosaicConfigData : public HasTraits {
   Uuid surface_gid = Uuid::null();
   Uuid region_mapping_gid = Uuid::null();
   double conduction_speed = 4.0;
+  bool enable_delays = true;
   double simulation_length_ms = 1000.0;
   tvb::ir::RngKind rng_kind = tvb::ir::RngKind::Philox4x32;
   uint64_t seed = 42u;

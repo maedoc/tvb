@@ -17,11 +17,15 @@
 #include <tvb/sim/tvb_runner.hpp>
 #include <tvb/fit/tvb_adjoint.hpp>
 #include <tvb/sim/tvb_compiled_network.hpp>
+#include <tvb/fit/tvb_fit_posterior.hpp>
 #include <tvb/fit/tvb_fit_targets.hpp>
 #include <tvb/sim/tvb_ir_specs.hpp>
 #include <tvb/models/tvb_model_registry.hpp>
 #include <tvb/sim/tvb_monitor_plan.hpp>
 #include <tvb/fit/tvb_optim.hpp>
+#include <tvb/fit/tvb_stan_laplace.hpp>
+#include <tvb/fit/tvb_stan_nuts.hpp>
+#include <tvb/fit/tvb_stan_pathfinder.hpp>
 #include <tvb/sim/tvb_sweep.hpp>
 
 namespace tvb::workbench {
@@ -30,10 +34,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 const tvb_gui::ModelCatalogEntry* find_catalog_entry_fit(const std::string& name) {
-  for (const auto& entry : tvb_gui::builtin_model_catalog()) {
-    if (entry.name == name) return &entry;
-  }
-  return nullptr;
+  return tvb_gui::find_model_catalog_entry(name);
 }
 
 std::vector<std::string> fit_model_names() {
@@ -53,6 +54,9 @@ std::vector<std::string> fit_model_names() {
   }
   for (const auto& e : cat) {
     if (std::find(out.begin(), out.end(), e.name) == out.end()) out.push_back(e.name);
+  }
+  for (const auto& n : tvb_gui::all_model_catalog_names()) {
+    if (std::find(out.begin(), out.end(), n) == out.end()) out.push_back(n);
   }
   return out;
 }
@@ -1107,6 +1111,483 @@ ToolResult run_fit_score_sweep(const WorkbenchContext& ctx,
         }},
     };
     res.scenes.push_back(std::move(scene));
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+// ---------------------------------------------------------------------------
+// P0: Bayesian Posterior Inference (Laplace, Pathfinder, NUTS, MultiStartLBFGS)
+// ---------------------------------------------------------------------------
+
+ToolSpec spec_fit_bayesian_posterior() {
+  ToolSpec s;
+  s.id = "fit.bayesian_posterior";
+  s.title = "Bayesian Posterior Fit (Laplace/Pathfinder/NUTS)";
+  s.category = "fit";
+  s.description =
+      "Run full Bayesian parameter inference via TVB's pure-C++17 Stan-derived "
+      "Laplace, multi-path Pathfinder, adaptive NUTS HMC, or Multi-Start L-BFGS "
+      "with split-Rhat, bulk/tail ESS, Pareto-k, and log-evidence diagnostics.";
+  s.exec_mode = ToolExecMode::Queued;
+  s.params = {
+      {"mosaic_gid", "Mosaic Network (optional)", ParamKind::DatatypeRef, "Optional MosaicNetwork to infer parameters on", "", 0, 0, false, {}, "MosaicNetwork"},
+      {"obs_ts_gid", "Observed TimeSeries (optional)", ParamKind::DatatypeRef, "Optional target TimeSeries (synthetic ground truth if empty)", "", 0, 0, false, {}, "TimeSeries"},
+      {"model", "Model (standalone fallback)", ParamKind::Enum, "Neural mass model when unbound", "Generic2dOscillator", 0, 0, false, fit_model_names(), ""},
+      {"method", "Inference Method", ParamKind::Enum, "Posterior approximation engine", "Laplace", 0, 0, false,
+       {"Laplace", "Pathfinder", "NUTS", "MultiStartLBFGS"}, ""},
+      {"target_kind", "Target Likelihood", ParamKind::Enum, "Observation likelihood target", "trajectory", 0, 0, false,
+       {"trajectory", "fc", "mean", "std"}, ""},
+      {"param0_key", "Parameter 0", ParamKind::String, "model.<name>, coupling_scale, or cv", "model.a", 0, 0, false, {}, ""},
+      {"param1_key", "Parameter 1 (optional)", ParamKind::String, "Second parameter or 'none' for 1D", "coupling_scale", 0, 0, false, {}, ""},
+      {"prior_sigma", "Prior Sigma", ParamKind::Float, "Standard deviation in unconstrained space", 1.5, 0.2, 10.0, true, {}, ""},
+      {"n_draws", "Posterior Draws", ParamKind::Int, "Number of posterior samples to emit", 120, 20, 1000, true, {}, ""},
+      {"n_chains", "Chains / Paths", ParamKind::Int, "Markov chains (NUTS) or paths (Pathfinder)", 2, 1, 8, true, {}, ""},
+      {"max_iters", "Max Iters / Warmup", ParamKind::Int, "Max L-BFGS iterations or NUTS warmup steps", 35, 10, 300, true, {}, ""},
+      {"seed", "Seed", ParamKind::Int, "Deterministic Philox4x32 seed", 42, 0, 1000000, true, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_fit_bayesian_posterior(const WorkbenchContext& ctx,
+                                      const nlohmann::json& req,
+                                      const std::atomic<bool>* cancel_flag) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "fit.bayesian_posterior";
+  try {
+    const std::string method = req.value("method", std::string("Laplace"));
+    const std::string target_kind = req.value("target_kind", std::string("trajectory"));
+    const double prior_sigma = std::clamp(req.value("prior_sigma", 1.5), 0.2, 10.0);
+    const int n_draws = std::clamp(req.value("n_draws", 120), 20, 1000);
+    const int n_chains = std::clamp(req.value("n_chains", 2), 1, 8);
+    const int max_iters = std::clamp(req.value("max_iters", 35), 10, 300);
+    const uint64_t seed = static_cast<uint64_t>(std::max(0, req.value("seed", 42)));
+
+    nlohmann::json net_req = req;
+    if (!net_req.contains("n_nodes")) net_req["n_nodes"] = 4;
+    if (!net_req.contains("n_steps")) net_req["n_steps"] = 80;
+    if (!net_req.contains("dt")) net_req["dt"] = 0.5;
+    if (!net_req.contains("monitor_period_steps")) net_req["monitor_period_steps"] = 2;
+
+    std::string dao_mos_gid = req.value("mosaic_gid", std::string{});
+    std::string dao_ts_gid = req.value("obs_ts_gid", std::string{});
+    if (ctx.dao && !dao_mos_gid.empty()) {
+      if (auto mos = ctx.dao->load_mosaic(dao_mos_gid)) {
+        if (!mos->subnets.empty()) {
+          net_req["model"] = mos->subnets[0].model_name;
+          net_req["dt"] = mos->subnets[0].dt;
+          net_req["coupling_a"] = mos->subnets[0].intra_a;
+          net_req["cv"] = mos->conduction_speed;
+        }
+      }
+    }
+
+    auto b = build_fit_network(net_req, /*use_cubic_hermite=*/false);
+
+    // Resolve 1 or 2 parameter slots
+    std::vector<std::string> requested_keys;
+    const std::string pk0 = req.value("param0_key", std::string("model.a"));
+    const std::string pk1 = req.value("param1_key", std::string("coupling_scale"));
+    if (!pk0.empty() && pk0 != "none") requested_keys.push_back(pk0);
+    if (!pk1.empty() && pk1 != "none" && pk1 != pk0) requested_keys.push_back(pk1);
+    if (requested_keys.empty()) requested_keys.push_back("coupling_scale");
+
+    std::vector<std::string> param_names;
+    std::vector<double> truth_thetas;
+    std::vector<double> prior_lo, prior_hi, prior_mu;
+    std::vector<tvb::fit::bayes::CppFitSlotSpec> slots;
+    std::vector<tvb::fit::bayes::CppFitPriorSpec> priors;
+
+    int z_cursor = 0;
+    for (const auto& raw_key : requested_keys) {
+      std::string mapped = map_sweep_key_to_fit_path(raw_key, b.model_info);
+      if (mapped.empty()) mapped = raw_key;
+      double init_v = 0.2, lo = -2.0, hi = 2.0;
+      if (mapped == "coupling_scale") {
+        init_v = 1.0; lo = 0.1; hi = 3.0;
+      } else if (mapped == "cv") {
+        init_v = 4.0; lo = 1.0; hi = 12.0;
+      } else {
+        mapped = resolve_fit_param_path_for_model(mapped, b.model_info, init_v, lo, hi, false);
+      }
+
+      tvb::fit::bayes::CppFitSlotSpec slot;
+      if (mapped == "coupling_scale") {
+        if (b.net->projections.empty()) continue;
+        slot.kind = tvb::fit::bayes::CppFitSlotKind::ProjScale;
+        slot.index = 0;
+      } else if (mapped == "cv") {
+        if (b.net->projections.empty()) continue;
+        slot.kind = tvb::fit::bayes::CppFitSlotKind::ProjCv;
+        slot.index = 0;
+      } else if (mapped.rfind("model.", 0) == 0) {
+        const std::string pname = mapped.substr(6);
+        int pidx = -1;
+        for (int k = 0; k < b.model_info->n_parm; ++k) {
+          if (b.model_info->parm_names[k] == pname) {
+            pidx = k;
+            break;
+          }
+        }
+        if (pidx < 0) continue;
+        slot.kind = tvb::fit::bayes::CppFitSlotKind::SubnetParam;
+        slot.index = 0;
+        slot.sub_idx = pidx;
+        slot.node_idx = -1;
+      } else {
+        continue;
+      }
+      slot.z_start = z_cursor;
+      slot.z_stop = z_cursor + 1;
+      slot.shape = {1};
+      tvb::fit::optim::BijectorSpec bij;
+      bij.kind = tvb::fit::optim::BijectorKind::SigmoidBox;
+      bij.lo = lo;
+      bij.hi = hi;
+      slot.bijectors = {bij};
+      slots.push_back(std::move(slot));
+
+      tvb::fit::bayes::CppFitPriorSpec ps;
+      ps.kind = tvb::fit::bayes::CppFitPriorKind::Gaussian;
+      ps.theta_start = z_cursor;
+      ps.theta_len = 1;
+      ps.weight = 1.0;
+      const double mid = 0.5 * (lo + hi);
+      const double span_sd = std::max(1e-3, 0.25 * (hi - lo) * prior_sigma);
+      ps.vec_a = {mid};
+      ps.vec_b = {span_sd};
+      priors.push_back(std::move(ps));
+
+      param_names.push_back(mapped);
+      prior_lo.push_back(lo);
+      prior_hi.push_back(hi);
+      prior_mu.push_back(mid);
+      const double eps = 0.08 * (hi - lo);
+      truth_thetas.push_back(std::clamp(init_v + 0.12 * (hi - lo), lo + eps, hi - eps));
+      ++z_cursor;
+    }
+
+    if (slots.empty()) {
+      throw std::invalid_argument("fit.bayesian_posterior: no valid parameter slots resolved for model '" +
+                                  b.model_info->name + "'");
+    }
+
+    // Build ground-truth observation trajectory (synthetic rollout matching b.net/b.plan)
+    tvb::ir::AdjointConfig gt_cfg;
+    gt_cfg.n_steps = b.n_steps;
+    gt_cfg.burn_in_steps = 0;
+    gt_cfg.segment_length = 32;
+    gt_cfg.collect_outputs = true;
+    gt_cfg.collect_final_states = false;
+    gt_cfg.initial_states = {b.initial_state};
+    for (size_t i = 0; i < slots.size(); ++i) {
+      tvb::ir::SweepOverrideSpec ov;
+      ov.values = {static_cast<float>(truth_thetas[i])};
+      if (slots[i].kind == tvb::fit::bayes::CppFitSlotKind::SubnetParam) {
+        ov.target = tvb::ir::OverrideTarget::SubnetParam;
+        ov.index = slots[i].index;
+        ov.param_idx = slots[i].sub_idx;
+        ov.node_idx = -1;
+        gt_cfg.overrides.push_back(std::move(ov));
+      } else if (slots[i].kind == tvb::fit::bayes::CppFitSlotKind::ProjScale) {
+        ov.target = tvb::ir::OverrideTarget::CouplingScale;
+        ov.index = slots[i].index;
+        gt_cfg.overrides.push_back(std::move(ov));
+      } else if (slots[i].kind == tvb::fit::bayes::CppFitSlotKind::ProjCv) {
+        ov.target = tvb::ir::OverrideTarget::ProjectionCv;
+        ov.index = slots[i].index;
+        gt_cfg.overrides.push_back(std::move(ov));
+      }
+    }
+    const auto gt_res = tvb::ir::run_adjoint(b.net, b.plan, gt_cfg);
+    if (gt_res.outputs.empty()) {
+      throw std::runtime_error("fit.bayesian_posterior: forward observation rollout produced no outputs");
+    }
+    const auto& out0 = gt_res.outputs[0];
+    std::vector<double> obs_raw(out0.data.begin(), out0.data.end());
+    std::vector<size_t> obs_shape = {
+        static_cast<size_t>(out0.n_emit),
+        static_cast<size_t>(out0.n_voi),
+        static_cast<size_t>(out0.n_space),
+        static_cast<size_t>(out0.n_modes),
+    };
+
+    std::vector<tvb::fit::optim::FitTargetVariant> targets;
+    if (target_kind == "trajectory") {
+      tvb::fit::feat::TrajectoryTargetSpec ts;
+      ts.monitor_idx = 0;
+      ts.target_data = obs_raw;
+      ts.target_shape = obs_shape;
+      ts.loss = tvb::fit::feat::LossKind::Mse;
+      ts.weight = 1.0;
+      targets.push_back(std::move(ts));
+    } else {
+      tvb::fit::feat::FeatureTargetSpec fs;
+      fs.monitor_idx = 0;
+      fs.feature = target_kind;
+      fs.loss = tvb::fit::feat::LossKind::Mse;
+      fs.weight = 1.0;
+      std::vector<float> ref_f(obs_raw.begin(), obs_raw.end());
+      auto extr = tvb::fit::feat::extract_feature_target(
+          fs, out0.times.empty() ? nullptr : out0.times.data(), out0.times.size(), ref_f.data(), obs_shape);
+      fs.target_value = extr.features;
+      fs.target_shape = extr.shape;
+      targets.push_back(std::move(fs));
+    }
+
+    tvb::fit::bayes::CppFitPosteriorConfig pcfg;
+    pcfg.base_config.n_steps = b.n_steps;
+    pcfg.base_config.burn_in_steps = 0;
+    pcfg.base_config.segment_length = 32;
+    pcfg.base_config.collect_outputs = true;
+    pcfg.base_config.collect_final_states = false;
+    pcfg.base_config.initial_states = {b.initial_state};
+    pcfg.seed_nets = {b.net};
+    pcfg.seed_plans = {b.plan};
+    pcfg.targets = std::move(targets);
+    pcfg.slots = slots;
+    pcfg.priors = priors;
+    pcfg.theta_dim = z_cursor;
+    pcfg.loss_scale = 50.0;
+    pcfg.outer_parallel_workers = std::max(1, n_chains);
+    tvb::fit::bayes::CppFitPosterior posterior(std::move(pcfg));
+
+    const int D = posterior.dim();
+    std::vector<double> u_draws;
+    std::vector<double> lp_draws;
+    int64_t n_out_draws = 0;
+    double log_evidence = std::numeric_limits<double>::quiet_NaN();
+    double elbo = std::numeric_limits<double>::quiet_NaN();
+    double pareto_k = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> rhat_vec, ess_bulk_vec, ess_tail_vec;
+    int64_t total_div = 0;
+
+    if (method == "Laplace") {
+      tvb::fit::bayes::LaplaceConfig lc;
+      lc.num_draws = n_draws;
+      lc.max_lbfgs_iters = max_iters;
+      lc.calculate_lp = true;
+      lc.seed = seed;
+      const auto lr = tvb::fit::bayes::run_laplace(posterior, lc, nullptr, 0, cancel_flag);
+      u_draws = lr.draws;
+      lp_draws = lr.lp;
+      n_out_draws = (D > 0) ? static_cast<int64_t>(u_draws.size() / static_cast<size_t>(D)) : 0;
+      log_evidence = lr.log_evidence;
+      elbo = lr.elbo;
+      pareto_k = lr.pareto_k;
+    } else if (method == "Pathfinder") {
+      tvb::fit::bayes::PathfinderConfig pf;
+      pf.num_paths = n_chains;
+      pf.num_draws = n_draws;
+      pf.num_psis_draws = std::max(n_draws, 200);
+      pf.num_elbo_draws = 12;
+      pf.max_lbfgs_iters = max_iters;
+      pf.seed = seed;
+      const auto pr = tvb::fit::bayes::run_pathfinder(posterior, pf, nullptr, 0, cancel_flag);
+      u_draws = pr.draws;
+      lp_draws = pr.lp;
+      n_out_draws = (D > 0) ? static_cast<int64_t>(u_draws.size() / static_cast<size_t>(D)) : 0;
+      elbo = pr.elbo;
+      pareto_k = pr.pareto_k;
+    } else if (method == "NUTS") {
+      tvb::fit::bayes::NutsConfig nc;
+      nc.num_chains = n_chains;
+      nc.num_warmup = std::clamp(max_iters, 15, 150);
+      nc.num_samples = std::max(16, n_draws / n_chains);
+      nc.metric = tvb::fit::bayes::MetricKind::DiagE;
+      nc.max_treedepth = 6;
+      nc.seed = seed;
+      const auto nr = tvb::fit::bayes::run_nuts(posterior, nc, nullptr, 0, nullptr, 0, cancel_flag);
+      u_draws = nr.draws;
+      lp_draws = nr.log_prob;
+      n_out_draws = (D > 0) ? static_cast<int64_t>(u_draws.size() / static_cast<size_t>(D)) : 0;
+      rhat_vec = nr.rhat;
+      ess_bulk_vec = nr.ess_bulk;
+      ess_tail_vec = nr.ess_tail;
+      for (int64_t dv : nr.n_divergent) total_div += dv;
+    } else {
+      // MultiStartLBFGS
+      std::vector<double> best_u(static_cast<size_t>(D), 0.0);
+      double best_lp = -std::numeric_limits<double>::infinity();
+      for (int s_idx = 0; s_idx < std::max(2, n_chains); ++s_idx) {
+        tvb::fit::bayes::LbfgsConfig lcfg;
+        lcfg.max_iters = max_iters;
+        lcfg.init_radius = 1.0;
+        lcfg.seed = seed + static_cast<uint64_t>(s_idx * 97);
+        const auto lr = tvb::fit::bayes::run_lbfgs(posterior, lcfg, nullptr, cancel_flag);
+        if (lr.success && lr.lp > best_lp) {
+          best_lp = lr.lp;
+          best_u = lr.u_opt;
+        }
+      }
+      u_draws = best_u;
+      lp_draws = {best_lp};
+      n_out_draws = 1;
+    }
+
+    if (n_out_draws <= 0 || u_draws.empty()) {
+      throw std::runtime_error("fit.bayesian_posterior (" + method + ") produced no posterior draws");
+    }
+    const auto th_draws = posterior.u_batch_to_theta(u_draws.data(), static_cast<size_t>(n_out_draws));
+
+    // Summarize posterior marginals
+    tvb_gui::PosteriorResultData prd;
+    prd.title = method + " Posterior (" + b.model_info->name + ")";
+    prd.param_names = param_names;
+    prd.ground_truth_theta = truth_thetas;
+    prd.simulator_gid = dao_mos_gid;
+    prd.n_samples = n_out_draws;
+    prd.param_dim = z_cursor;
+    prd.samples = th_draws;
+    prd.log_prob = lp_draws;
+    prd.posterior_mean.assign(static_cast<size_t>(z_cursor), 0.0);
+    prd.posterior_std.assign(static_cast<size_t>(z_cursor), 0.0);
+    prd.posterior_q05.assign(static_cast<size_t>(z_cursor), 0.0);
+    prd.posterior_q50.assign(static_cast<size_t>(z_cursor), 0.0);
+    prd.posterior_q95.assign(static_cast<size_t>(z_cursor), 0.0);
+    prd.map_estimate.assign(static_cast<size_t>(z_cursor), 0.0);
+
+    size_t best_draw = 0;
+    for (size_t i = 1; i < lp_draws.size(); ++i) {
+      if (std::isfinite(lp_draws[i]) && (!std::isfinite(lp_draws[best_draw]) || lp_draws[i] > lp_draws[best_draw])) {
+        best_draw = i;
+      }
+    }
+    for (int j = 0; j < z_cursor; ++j) {
+      std::vector<double> col(static_cast<size_t>(n_out_draws), 0.0);
+      double sum = 0.0;
+      for (int64_t i = 0; i < n_out_draws; ++i) {
+        const double v = th_draws[static_cast<size_t>(i * z_cursor + j)];
+        col[static_cast<size_t>(i)] = v;
+        sum += v;
+      }
+      const double mean = (n_out_draws > 0) ? (sum / static_cast<double>(n_out_draws)) : 0.0;
+      double var = 0.0;
+      for (double v : col) var += (v - mean) * (v - mean);
+      const double sd = (n_out_draws > 1) ? std::sqrt(var / static_cast<double>(n_out_draws - 1)) : 0.0;
+      std::sort(col.begin(), col.end());
+      auto quant = [&](double q) {
+        if (col.empty()) return 0.0;
+        const double idx = q * static_cast<double>(col.size() - 1);
+        const size_t lo_i = static_cast<size_t>(std::floor(idx));
+        const size_t hi_i = std::min(col.size() - 1, lo_i + 1);
+        const double t = idx - static_cast<double>(lo_i);
+        return col[lo_i] * (1.0 - t) + col[hi_i] * t;
+      };
+      prd.posterior_mean[j] = mean;
+      prd.posterior_std[j] = sd;
+      prd.posterior_q05[j] = quant(0.05);
+      prd.posterior_q50[j] = quant(0.50);
+      prd.posterior_q95[j] = quant(0.95);
+      prd.map_estimate[j] =
+          (best_draw < static_cast<size_t>(n_out_draws))
+              ? th_draws[best_draw * static_cast<size_t>(z_cursor) + static_cast<size_t>(j)]
+              : mean;
+    }
+
+    std::vector<std::string> created_gids;
+    if (ctx.dao && ctx.project_id > 0) {
+      std::vector<std::string> inputs;
+      if (!dao_mos_gid.empty()) inputs.push_back(dao_mos_gid);
+      if (!dao_ts_gid.empty()) inputs.push_back(dao_ts_gid);
+      const int64_t op_id = ctx.dao->register_operation(
+          ctx.project_id, "BayesianPosterior_" + method, "4-FINISHED", inputs);
+      std::string serr;
+      if (ctx.dao->store_posterior_result(ctx.project_id, prd, op_id, inputs, &serr)) {
+        created_gids.push_back(prd.gid.str());
+      }
+    }
+
+    // Scene 1: Marginal credible intervals forest plot
+    Plot2DScene sc_forest;
+    sc_forest.id = "posterior_forest";
+    sc_forest.title = method + " Posterior Marginals (90% CI)";
+    sc_forest.x_label = "Parameter Value";
+    sc_forest.y_label = "Parameter Index";
+    double xmin = 1e30, xmax = -1e30;
+    for (int j = 0; j < z_cursor; ++j) {
+      xmin = std::min({xmin, prd.posterior_q05[j], truth_thetas[j]});
+      xmax = std::max({xmax, prd.posterior_q95[j], truth_thetas[j]});
+      sc_forest.polylines.push_back({
+          param_names[j] + " 90% CI",
+          {prd.posterior_q05[j], prd.posterior_q95[j]},
+          {static_cast<double>(j), static_cast<double>(j)},
+          0x22D3EEFFu, false, 3.0f,
+      });
+      sc_forest.markers.push_back({
+          param_names[j], "mean=" + std::to_string(prd.posterior_mean[j]),
+          prd.posterior_mean[j], static_cast<double>(j),
+          "circle_filled", 0x22C55EFFu, 8.0f, "mean",
+      });
+      sc_forest.markers.push_back({
+          "Ref", "truth=" + std::to_string(truth_thetas[j]),
+          truth_thetas[j], static_cast<double>(j),
+          "cross", 0xEF4444FFu, 7.0f, "truth",
+      });
+    }
+    const double xpad = std::max(0.1, 0.15 * (xmax - xmin));
+    sc_forest.x_min = xmin - xpad;
+    sc_forest.x_max = xmax + xpad;
+    sc_forest.y_min = -0.6;
+    sc_forest.y_max = static_cast<double>(z_cursor - 1) + 0.6;
+    res.scenes.push_back(std::move(sc_forest));
+
+    // Scene 2: 2D joint posterior scatter when >= 2 parameters
+    if (z_cursor >= 2 && n_out_draws > 1) {
+      Plot2DScene sc_joint;
+      sc_joint.id = "posterior_joint";
+      sc_joint.title = method + " Joint Posterior (" + param_names[0] + " vs " + param_names[1] + ")";
+      sc_joint.x_label = param_names[0];
+      sc_joint.y_label = param_names[1];
+      sc_joint.x_min = prior_lo[0];
+      sc_joint.x_max = prior_hi[0];
+      sc_joint.y_min = prior_lo[1];
+      sc_joint.y_max = prior_hi[1];
+      const int64_t step = std::max<int64_t>(1, n_out_draws / 150);
+      for (int64_t i = 0; i < n_out_draws; i += step) {
+        sc_joint.markers.push_back({
+            "", "", th_draws[static_cast<size_t>(i * z_cursor)],
+            th_draws[static_cast<size_t>(i * z_cursor + 1)],
+            "circle_filled", 0x38BDF888u, 4.0f, "draw",
+        });
+      }
+      sc_joint.markers.push_back({"Ref", "truth", truth_thetas[0], truth_thetas[1], "cross", 0xEF4444FFu, 9.0f, "truth"});
+      sc_joint.markers.push_back({"MAP", "MAP", prd.map_estimate[0], prd.map_estimate[1], "diamond", 0x22C55EFFu, 8.5f, "map"});
+      res.scenes.push_back(std::move(sc_joint));
+    }
+
+    char sbuf[200];
+    std::snprintf(sbuf, sizeof(sbuf),
+                  "%s (%s): %lld draw(s), %d param(s), %s=%.3f",
+                  method.c_str(), b.model_info->name.c_str(),
+                  static_cast<long long>(n_out_draws), z_cursor,
+                  param_names[0].c_str(), prd.posterior_mean[0]);
+    res.ok = true;
+    res.summary = sbuf;
+    res.created_gids = created_gids;
+    res.created_types = {"PosteriorResult"};
+    res.payload = {
+        {"method", method},
+        {"model", b.model_info->name},
+        {"param_names", param_names},
+        {"posterior_mean", prd.posterior_mean},
+        {"posterior_std", prd.posterior_std},
+        {"ci05", prd.posterior_q05},
+        {"ci95", prd.posterior_q95},
+        {"map_estimate", prd.map_estimate},
+        {"n_draws", n_out_draws},
+        {"log_evidence", std::isfinite(log_evidence) ? nlohmann::json(log_evidence) : nlohmann::json(nullptr)},
+        {"elbo", std::isfinite(elbo) ? nlohmann::json(elbo) : nlohmann::json(nullptr)},
+        {"pareto_k", std::isfinite(pareto_k) ? nlohmann::json(pareto_k) : nlohmann::json(nullptr)},
+        {"rhat", rhat_vec},
+        {"ess_bulk", ess_bulk_vec},
+        {"ess_tail", ess_tail_vec},
+        {"n_divergent", total_div},
+    };
   } catch (const std::exception& e) {
     res.ok = false;
     res.error = e.what();

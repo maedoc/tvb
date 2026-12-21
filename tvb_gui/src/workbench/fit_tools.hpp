@@ -11,6 +11,7 @@ namespace tvb::workbench {
 
 ToolSpec spec_fit_adjoint();
 ToolSpec spec_fit_score_sweep();
+ToolSpec spec_fit_bayesian_posterior();
 
 ToolResult run_fit_adjoint(const WorkbenchContext& ctx,
                            const nlohmann::json& params,
@@ -18,5 +19,9 @@ ToolResult run_fit_adjoint(const WorkbenchContext& ctx,
 
 ToolResult run_fit_score_sweep(const WorkbenchContext& ctx,
                                const nlohmann::json& params);
+
+ToolResult run_fit_bayesian_posterior(const WorkbenchContext& ctx,
+                                      const nlohmann::json& params,
+                                      const std::atomic<bool>* cancel_flag = nullptr);
 
 }  // namespace tvb::workbench

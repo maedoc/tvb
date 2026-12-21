@@ -74,9 +74,17 @@ void WorkbenchSession::register_builtin_tools() {
                 [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
                   return run_surface_synthetic(c, p);
                 });
+  register_tool(spec_surface_geodesic_coupling(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_surface_geodesic_coupling(c, p);
+                });
   register_tool(spec_model_configure(),
                 [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
                   return run_model_configure(c, p);
+                });
+  register_tool(spec_model_custom_expr(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_model_custom_expr(c, p);
                 });
 
   // Dynamical Systems & AUTO-2000 Bifurcation tools
@@ -91,6 +99,10 @@ void WorkbenchSession::register_builtin_tools() {
   register_tool(spec_continue_codim2(),
                 [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
                   return run_continue_codim2(c, p);
+                });
+  register_tool(spec_prc_and_poincare(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_prc_and_poincare(c, p);
                 });
 
   // Incremental Immutable Mosaic Assembly tools
@@ -109,6 +121,10 @@ void WorkbenchSession::register_builtin_tools() {
   register_tool(spec_mosaic_add_monitor(),
                 [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
                   return run_mosaic_add_monitor(c, p);
+                });
+  register_tool(spec_mosaic_apply_heterogeneity(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
+                  return run_mosaic_apply_heterogeneity(c, p);
                 });
 
   // Parameter Space & Feature Pipeline Spec tools
@@ -143,6 +159,10 @@ void WorkbenchSession::register_builtin_tools() {
   register_tool(spec_fit_score_sweep(),
                 [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>*) {
                   return run_fit_score_sweep(c, p);
+                });
+  register_tool(spec_fit_bayesian_posterior(),
+                [](const WorkbenchContext& c, const nlohmann::json& p, const std::atomic<bool>* cancel) {
+                  return run_fit_bayesian_posterior(c, p, cancel);
                 });
 
   // Simulation-Based Inference (SBI / CDE) tools
@@ -348,6 +368,59 @@ void WorkbenchSession::register_builtin_workflows() {
           {"feat_rms", true}, {"feat_avg_power", true}, {"display_metric", "rms"}}},
         {"explore.run_sweep", "Run 2D Corticothalamic Sweep",
          {{"length_ms", 60.0}}},
+    };
+    register_workflow(std::move(wf));
+  }
+
+  // 8. Bayesian Posterior Inference (Laplace / Pathfinder / NUTS)
+  {
+    WorkflowSpec wf;
+    wf.id = "workflow.bayesian_posterior_fit";
+    wf.title = "Bayesian Posterior Fit (Laplace -> Pathfinder)";
+    wf.category = "fit";
+    wf.description =
+        "Infer model parameters with full uncertainty quantification using TVB's pure-C++17 "
+        "Stan-derived Laplace approximation and multi-path Pathfinder variational inference.";
+    wf.steps = {
+        {"fit.bayesian_posterior", "Laplace Posterior Approximation",
+         {{"model", "Generic2dOscillator"}, {"method", "Laplace"},
+          {"target_kind", "trajectory"}, {"param0_key", "model.a"},
+          {"param1_key", "coupling_scale"}, {"prior_sigma", 1.5},
+          {"n_draws", 80}, {"max_iters", 30}, {"seed", 42}}},
+        {"fit.bayesian_posterior", "Pathfinder Variational Posterior",
+         {{"model", "Generic2dOscillator"}, {"method", "Pathfinder"},
+          {"target_kind", "trajectory"}, {"param0_key", "model.a"},
+          {"param1_key", "coupling_scale"}, {"prior_sigma", 1.5},
+          {"n_draws", 80}, {"n_chains", 3}, {"max_iters", 30}, {"seed", 43}}},
+    };
+    register_workflow(std::move(wf));
+  }
+
+  // 9. Heterogeneous Cortical Hierarchy Simulation + Synchrony & Complexity
+  {
+    WorkflowSpec wf;
+    wf.id = "workflow.heterogeneous_hierarchy_sim";
+    wf.title = "Heterogeneous Hierarchy Sim -> Kuramoto + Complexity";
+    wf.category = "mosaic";
+    wf.description =
+        "Build a synthetic connectome, configure axonal conduction speed & delays, apply a "
+        "cortical hierarchy parameter gradient, simulate, and quantify Kuramoto metastability "
+        "and LZc/PCIst spatiotemporal complexity.";
+    wf.steps = {
+        {"conn.synthetic", "Synthetic Connectivity (16)",
+         {{"n_regions", 16}, {"density", 0.35}, {"speed", 4.0}}},
+        {"mosaic.configure", "Configure Delayed Network",
+         {{"model", "Generic2dOscillator"}, {"coupling", 0.12}, {"noise", 0.002},
+          {"conduction_speed", 4.0}, {"enable_delays", true}, {"length_ms", 160.0}}},
+        {"mosaic.apply_heterogeneity", "Apply Hierarchy Gradient (model.I)",
+         {{"subnet_idx", 0}, {"param_name", "I"}, {"gradient_source", "CorticalHierarchyProxy"},
+          {"use_model_default_base", true}, {"gradient_scale", 0.25}}},
+        {"sim.run_mosaic", "Run Heterogeneous Simulation",
+         {{"length_ms", 160.0}}},
+        {"analyze.run", "Kuramoto Synchrony & Metastability",
+         {{"kind", "kuramoto"}}},
+        {"analyze.run", "Evoked Complexity (LZc / PCIst)",
+         {{"kind", "complexity"}}},
     };
     register_workflow(std::move(wf));
   }

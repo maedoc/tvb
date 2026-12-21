@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -26,6 +27,7 @@
 #include <ftxui/screen/terminal.hpp>
 #include <nlohmann/json.hpp>
 
+#include "../copilot/copilot_dispatch.hpp"
 #include "../core/model_catalog_data.hpp"
 #include "unicode_plots.hpp"
 
@@ -493,6 +495,82 @@ void TuiApp::refresh_project_state() {
 
 bool TuiApp::poll_jobs_and_telemetry() {
   bool dirty = false;
+
+  if (copilot_.is_running()) {
+    copilot_.update_session_id(session_.session_id());
+    copilot::SurfaceCopilotHooks hooks;
+    hooks.surface = "tui";
+    hooks.storage_root = dao_ ? dao_->storage_root() : "";
+    hooks.project_id = active_project_.id;
+    hooks.project_name = active_project_.name;
+    hooks.dao = dao_.get();
+    hooks.jobs = &jobs_;
+    hooks.wb = &workbench_;
+    hooks.session = &session_;
+    hooks.get_focused_cell_id = [this]() { return focused_cell_id_; };
+    hooks.get_active_workspace = []() { return std::string("session"); };
+    hooks.on_project_dirty = [this]() { refresh_project_state(); };
+    hooks.on_toast = [this](const std::string& m) { toast(m); };
+    hooks.on_ui_focus = [this](const nlohmann::json& p) {
+      if (p.contains("focus_cell_id") && p["focus_cell_id"].is_string()) {
+        const std::string cid = p["focus_cell_id"].get<std::string>();
+        if (!cid.empty()) {
+          focus_cell(cid);
+          if (p.contains("active_scene_idx") && p["active_scene_idx"].is_number_integer()) {
+            if (auto* cell = session_.find_cell_mut(cid)) {
+              const int max_idx = std::max(0, static_cast<int>(cell->scenes.size()) - 1);
+              cell->active_scene_idx = std::clamp(p["active_scene_idx"].get<int>(), 0, max_idx);
+            }
+          }
+        }
+      }
+      if (p.contains("show_left_sidebar") && p["show_left_sidebar"].is_boolean()) {
+        left_sidebar_override = p["show_left_sidebar"].get<bool>();
+      }
+      if (p.contains("show_right_sidebar") && p["show_right_sidebar"].is_boolean()) {
+        right_sidebar_override = p["show_right_sidebar"].get<bool>();
+      }
+      if (p.contains("show_queue") && p["show_queue"].is_boolean()) {
+        show_queue = p["show_queue"].get<bool>();
+      }
+      if (p.value("quit", false)) {
+        copilot_quit_requested_ = true;
+      }
+    };
+    hooks.on_capture_snapshot =
+        [this](const nlohmann::json& p,
+               const std::shared_ptr<copilot::DeferredReply>&) -> std::optional<nlohmann::json> {
+      const int c = std::clamp(p.value("cols", 140), 40, 320);
+      const int r = std::clamp(p.value("rows", 42), 16, 120);
+      const std::string ansi = render_offscreen_ansi(c, r, false);
+      const std::string plain = copilot::strip_ansi_escapes(ansi);
+      const std::string out_path = p.value("output_path", std::string{});
+      if (!out_path.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(out_path).parent_path(), ec);
+        std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+        if (ofs) ofs << plain;
+      }
+      return nlohmann::json{
+          {"ok", true},
+          {"result",
+           {
+               {"surface", "tui"},
+               {"cols", c},
+               {"rows", r},
+               {"path", out_path},
+               {"text", plain},
+           }},
+      };
+    };
+    if (copilot_.drain_on_main_thread(
+            [&hooks](const std::string& m, const nlohmann::json& p,
+                     const std::shared_ptr<copilot::DeferredReply>& def) {
+              return copilot::dispatch_copilot_rpc(hooks, m, p, def);
+            }) > 0u) {
+      dirty = true;
+    }
+  }
 
   if (session_.poll_async_completions()) {
     refresh_project_state();
@@ -3671,6 +3749,11 @@ Element TuiApp::render_top_bar(const TuiPalette& pal, int cols) {
       HitTarget{HitKind::ToggleAlwaysRerun, {}, {}, 0, 10, false});
 
   Elements left_items = {brand, sess_pill};
+  if (copilot_.is_running() && copilot_.client_recently_active(15.0)) {
+    left_items.push_back(
+        text(" COPILOT ") | bold | color(fg_c(pal.bg_dark)) | bgcolor(fg_c(pal.secondary)));
+    left_items.push_back(text(" "));
+  }
   if (cols >= 120 && !session_.title().empty()) {
     left_items.push_back(text(trunc_str(session_.title(), 16) + " ") | color(fg_c(pal.text)));
   }
@@ -5477,10 +5560,20 @@ int TuiApp::run_interactive() {
   });
 
   {
+    copilot_quit_requested_ = false;
+    if (dao_) {
+      std::string cerr;
+      copilot_.start(dao_->storage_root(), "tui", session_.session_id(), 0,
+                     [&screen]() { screen.PostEvent(Event::Custom); }, &cerr);
+    }
     ftxui::Loop loop(&screen, app);
     bool was_busy = false;
-    while (!quit_requested && !loop.HasQuitted()) {
+    while (!quit_requested && !copilot_quit_requested_ && !loop.HasQuitted()) {
       const bool dirty = poll_jobs_and_telemetry();
+      if (copilot_quit_requested_) {
+        quit_requested = true;
+        break;
+      }
       const bool now_busy = jobs_.is_busy() || session_.running_or_queued_count() > 0u;
       if (dirty || now_busy || was_busy) {
         screen.PostEvent(Event::Custom);
@@ -5489,6 +5582,7 @@ int TuiApp::run_interactive() {
       loop.RunOnce();
       std::this_thread::sleep_for(std::chrono::milliseconds(40));
     }
+    copilot_.stop();
   }
   save_session(nullptr);
   return 0;

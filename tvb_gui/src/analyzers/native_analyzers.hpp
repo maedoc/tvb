@@ -74,5 +74,22 @@ MatrixAnalysisData compute_mse(const TimeSeriesData& ts,
                                int voi = 0,
                                int mode = 0);
 
+// 10. Kuramoto Synchrony & Metastability (FFT-Hilbert analytic phase):
+//     `array_data`: [S x S] pairwise Phase-Locking Value (PLV) matrix.
+//     `time_axis`: instantaneous Kuramoto order parameter R(t) (length T_sub).
+//     `frequencies`: [0] = mean R (synchrony), [1] = std R (metastability), [2] = mean PLV.
+MatrixAnalysisData compute_kuramoto_metastability(const TimeSeriesData& ts,
+                                                  int voi = 0,
+                                                  int mode = 0);
+
+// 11. Evoked / Spatiotemporal Complexity (LZc & PCIst):
+//     `array_data`: [S x T_sub] binarized z-score activity raster (0/1).
+//     `frequencies`: cumulative SVD state-transition PCIst contribution per component.
+//     `time_axis`: [0] = normalized Lempel-Ziv complexity (LZc), [1] = PCIst score, [2] = n_components.
+MatrixAnalysisData compute_evoked_complexity(const TimeSeriesData& ts,
+                                             double z_thresh = 2.0,
+                                             int voi = 0,
+                                             int mode = 0);
+
 }  // namespace analyzers
 }  // namespace tvb_gui

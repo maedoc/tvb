@@ -91,6 +91,17 @@ inline std::optional<nlohmann::json> dispatch_copilot_rpc(
     const int64_t running =
         static_cast<int64_t>(session.running_or_queued_count()) +
         (h.jobs && h.jobs->is_busy() ? 1 : 0);
+    json queue_j = json::object();
+    if (h.jobs) {
+      const auto qs = h.jobs->queue_snapshot();
+      queue_j = {
+          {"has_active", qs.has_active},
+          {"active_title", qs.active_title},
+          {"active_status", qs.active_status},
+          {"active_progress_01", qs.active_progress_01},
+          {"queued_count", qs.queued.size()},
+      };
+    }
     return json{
         {"ok", true},
         {"result",
@@ -106,7 +117,7 @@ inline std::optional<nlohmann::json> dispatch_copilot_rpc(
              {"active_workspace", h.get_active_workspace ? h.get_active_workspace() : ""},
              {"stale_count", session.stale_count()},
              {"running_jobs", running},
-             {"queue", h.jobs ? h.jobs->queue_snapshot_json() : json::object()},
+             {"queue", std::move(queue_j)},
          }},
     };
   }
@@ -143,7 +154,7 @@ inline std::optional<nlohmann::json> dispatch_copilot_rpc(
   if (method == "copilot.model_catalog") {
     const std::string model_name = params.value("model", std::string{});
     json out = json::array();
-    for (const auto& m : tvb_gui::builtin_model_catalog()) {
+    for (const auto& m : tvb_gui::all_model_catalog_entries()) {
       if (!model_name.empty() && m.name != model_name) continue;
       json ps = json::array();
       for (const auto& p : m.params) {
@@ -156,7 +167,7 @@ inline std::optional<nlohmann::json> dispatch_copilot_rpc(
             {"doc", p.doc},
         });
       }
-      out.push_back({{"name", m.name}, {"n_svar", m.state_vars.size()}, {"params", std::move(ps)}});
+      out.push_back({{"name", m.name}, {"n_svar", m.svar_names.size()}, {"params", std::move(ps)}});
     }
     return json{{"ok", true}, {"result", std::move(out)}};
   }

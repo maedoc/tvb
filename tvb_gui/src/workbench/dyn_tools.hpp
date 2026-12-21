@@ -13,6 +13,15 @@ namespace tvb::workbench {
 ToolSpec spec_phase_plane_2d();
 ToolSpec spec_continue_1d();
 ToolSpec spec_continue_codim2();
+ToolSpec spec_model_custom_expr();
+ToolSpec spec_prc_and_poincare();
+
+// Compile and register a custom symbolic ODE neural mass model via ExprVm.
+ToolResult run_model_custom_expr(const WorkbenchContext& ctx, const nlohmann::json& params);
+
+// Integrate onto a periodic orbit, extract Poincare section crossings, and compute
+// the Malkin adjoint infinitesimal Phase Response Curve Z(phi).
+ToolResult run_prc_and_poincare(const WorkbenchContext& ctx, const nlohmann::json& params);
 
 // Evaluate 2D phase portrait: vector field, marching-squares nullclines,
 // exact Dual<double> equilibria + eigenvalues + stability classification,

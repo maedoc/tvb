@@ -5,6 +5,8 @@
 // Auto-extracted physiological model defaults, ranges, and state variables for all 30 TVB models.
 
 #pragma once
+#include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -876,11 +878,57 @@ inline const std::vector<ModelCatalogEntry>& builtin_model_catalog() {
   return kCatalog;
 }
 
+inline std::mutex& runtime_model_catalog_mutex() {
+  static std::mutex mtx;
+  return mtx;
+}
+
+inline std::deque<ModelCatalogEntry>& runtime_model_catalog_storage() {
+  static std::deque<ModelCatalogEntry> storage;
+  return storage;
+}
+
+// Thread-safe upsert of a runtime-compiled custom ExprProgram model catalog entry.
+// Backed by std::deque so previously returned pointers stay valid for the process lifetime.
+inline const ModelCatalogEntry* upsert_runtime_model_catalog_entry(ModelCatalogEntry entry) {
+  std::lock_guard<std::mutex> lk(runtime_model_catalog_mutex());
+  auto& store = runtime_model_catalog_storage();
+  for (auto& e : store) {
+    if (e.name == entry.name) {
+      e = std::move(entry);
+      return &e;
+    }
+  }
+  store.push_back(std::move(entry));
+  return &store.back();
+}
+
 inline const ModelCatalogEntry* find_model_catalog_entry(const std::string& name) {
   for (const auto& e : builtin_model_catalog()) {
     if (e.name == name) return &e;
   }
+  std::lock_guard<std::mutex> lk(runtime_model_catalog_mutex());
+  for (const auto& e : runtime_model_catalog_storage()) {
+    if (e.name == name) return &e;
+  }
   return nullptr;
+}
+
+inline std::vector<ModelCatalogEntry> all_model_catalog_entries() {
+  std::vector<ModelCatalogEntry> out = builtin_model_catalog();
+  std::lock_guard<std::mutex> lk(runtime_model_catalog_mutex());
+  for (const auto& e : runtime_model_catalog_storage()) {
+    out.push_back(e);
+  }
+  return out;
+}
+
+inline std::vector<std::string> all_model_catalog_names() {
+  std::vector<std::string> out;
+  for (const auto& e : builtin_model_catalog()) out.push_back(e.name);
+  std::lock_guard<std::mutex> lk(runtime_model_catalog_mutex());
+  for (const auto& e : runtime_model_catalog_storage()) out.push_back(e.name);
+  return out;
 }
 
 }  // namespace tvb_gui

@@ -1409,8 +1409,11 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
       sn.noise.nsig = {static_cast<float>(cfg.noise_nsig)};
     }
 
-    sn.params.resize(info->parm_names.size(), 0.0f);
-    for (size_t p = 0; p < info->parm_names.size(); ++p) {
+    // Support uniform (n_parm) or heterogeneous per-node (n_nodes * n_parm) parameters.
+    const bool has_regional = !cfg.regional_model_params.empty() && sn.n_nodes > 0;
+    const size_t n_parm = info->parm_names.size();
+    sn.params.resize(has_regional ? static_cast<size_t>(sn.n_nodes) * n_parm : n_parm, 0.0f);
+    for (size_t p = 0; p < n_parm; ++p) {
       const std::string& pname = info->parm_names[p];
       double val = 0.0;
       for (const auto& mp : cat->params) {
@@ -1421,7 +1424,18 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
       }
       auto it = cfg.model_params.find(pname);
       if (it != cfg.model_params.end()) val = it->second;
-      sn.params[p] = static_cast<float>(val);
+      if (!has_regional) {
+        sn.params[p] = static_cast<float>(val);
+      } else {
+        auto rit = cfg.regional_model_params.find(pname);
+        const bool use_vec =
+            (rit != cfg.regional_model_params.end() &&
+             rit->second.size() == static_cast<size_t>(sn.n_nodes));
+        for (int n = 0; n < sn.n_nodes; ++n) {
+          const double nv = use_vec ? rit->second[static_cast<size_t>(n)] : val;
+          sn.params[static_cast<size_t>(n) * n_parm + p] = static_cast<float>(nv);
+        }
+      }
     }
 
     if (info->derived_size > 0 &&
@@ -1554,11 +1568,14 @@ std::optional<LoweredMosaicIR> MosaicConfigData::lower_to_ir(
         const double w = conn.weights[g_tgt * n_regions + g_src];
         if (std::fabs(w) <= 0.0) continue;
         const double dist = conn.tract_lengths[g_tgt * n_regions + g_src];
-        const double raw_delay = (dist / conduction_speed) / src_dt;
-        const double clamped_delay = std::isfinite(raw_delay)
-                                         ? std::clamp(raw_delay, 0.0, 1000000.0)
-                                         : 0.0;
-        const int idelay = static_cast<int>(std::llround(clamped_delay));
+        int idelay = 0;
+        if (enable_delays && conduction_speed > 0.0) {
+          const double raw_delay = (dist / conduction_speed) / src_dt;
+          const double clamped_delay = std::isfinite(raw_delay)
+                                           ? std::clamp(raw_delay, 0.0, 1000000.0)
+                                           : 0.0;
+          idelay = static_cast<int>(std::llround(clamped_delay));
+        }
         p.indices.push_back(static_cast<int32_t>(lr_src));
         p.weights.push_back(static_cast<float>(w));
         p.lengths.push_back(static_cast<float>(std::max(0.0, dist)));
@@ -1691,6 +1708,7 @@ std::string MosaicConfigData::to_json_spec() const {
   j["surface_gid"] = surface_gid.str();
   j["region_mapping_gid"] = region_mapping_gid.str();
   j["conduction_speed"] = conduction_speed;
+  j["enable_delays"] = enable_delays;
   j["simulation_length_ms"] = simulation_length_ms;
   j["seed"] = seed;
   j["rng_kind"] = (rng_kind == tvb::ir::RngKind::NumPyMT19937) ? "MT19937" : "Philox4x32";
@@ -1705,6 +1723,9 @@ std::string MosaicConfigData::to_json_spec() const {
     js["is_surface"] = sn.is_surface;
     js["model_name"] = sn.model_name;
     js["model_params"] = sn.model_params;
+    if (!sn.regional_model_params.empty()) {
+      js["regional_model_params"] = sn.regional_model_params;
+    }
     js["integrator"] = integrator_to_string(sn.integrator);
     js["dt"] = sn.dt;
     js["noise_nsig"] = sn.noise_nsig;
@@ -1773,6 +1794,8 @@ MosaicConfigData MosaicConfigData::from_json_spec(const std::string& json_str) {
       m.region_mapping_gid = Uuid::from_string(j["region_mapping_gid"].get<std::string>());
     if (j.contains("conduction_speed") && j["conduction_speed"].is_number())
       m.conduction_speed = j["conduction_speed"].get<double>();
+    if (j.contains("enable_delays") && j["enable_delays"].is_boolean())
+      m.enable_delays = j["enable_delays"].get<bool>();
     if (j.contains("simulation_length_ms") && j["simulation_length_ms"].is_number())
       m.simulation_length_ms = j["simulation_length_ms"].get<double>();
     if (j.contains("seed") && j["seed"].is_number_unsigned())
@@ -1795,6 +1818,13 @@ MosaicConfigData MosaicConfigData::from_json_spec(const std::string& json_str) {
         if (js.contains("model_params") && js["model_params"].is_object()) {
           for (auto it = js["model_params"].begin(); it != js["model_params"].end(); ++it) {
             if (it.value().is_number()) sn.model_params[it.key()] = it.value().get<double>();
+          }
+        }
+        if (js.contains("regional_model_params") && js["regional_model_params"].is_object()) {
+          for (auto it = js["regional_model_params"].begin(); it != js["regional_model_params"].end(); ++it) {
+            if (it.value().is_array()) {
+              sn.regional_model_params[it.key()] = it.value().get<std::vector<double>>();
+            }
           }
         }
         sn.integrator = string_to_integrator(js.value("integrator", "Heun"));

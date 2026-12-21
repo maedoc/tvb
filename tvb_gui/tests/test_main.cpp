@@ -1979,11 +1979,11 @@ TVB_TEST(granular_from_scratch_pipeline) {
   tvb::workbench::WorkbenchSession wb;
   wb.bind_project(&dao, proj.id, &jm);
 
-  // 1. Verify exact registered tool count (34) and workflow count (7) + valid param specs
+  // 1. Verify exact registered tool count (39) and workflow count (9) + valid param specs
   const auto all_tools = wb.list_tools();
   const auto all_wfs = wb.list_workflows();
-  CHECK(all_tools.size() == 34u);
-  CHECK(all_wfs.size() == 7u);
+  CHECK(all_tools.size() == 39u);
+  CHECK(all_wfs.size() == 9u);
   for (const auto& t : all_tools) {
     for (const auto& p : t.params) {
       if (p.kind == tvb::workbench::ParamKind::Float ||
@@ -3546,6 +3546,189 @@ TVB_TEST(code_review_workflow_regressions) {
     CHECK(!dag.run_cell(c_diff_mix, false, false));
     CHECK(!dag.find_cell(c_diff_mix)->auto_run_when_ready);
     pump_dag();
+  }
+}
+
+TVB_TEST(notebook_gap_p0_p2_tools) {
+  const fs::path tmp = fresh_temp_dir("notebook_gap_p0_p2");
+  tvb_gui::dao::ProjectDao dao(tmp.string());
+  CHECK(dao.open());
+  auto proj = dao.ensure_default_project();
+  tvb_gui::app::JobManager jm;
+  tvb::workbench::WorkbenchSession wb;
+  wb.bind_project(&dao, proj.id, &jm);
+
+  // Verify all 5 new tools and 2 new workflows are registered
+  CHECK(wb.find_tool("fit.bayesian_posterior") != nullptr);
+  CHECK(wb.find_tool("model.custom_expr") != nullptr);
+  CHECK(wb.find_tool("dyn.prc_and_poincare") != nullptr);
+  CHECK(wb.find_tool("mosaic.apply_heterogeneity") != nullptr);
+  CHECK(wb.find_tool("surface.geodesic_coupling") != nullptr);
+  CHECK(wb.find_workflow("workflow.bayesian_posterior_fit") != nullptr);
+  CHECK(wb.find_workflow("workflow.heterogeneous_hierarchy_sim") != nullptr);
+
+  // 1. P0: fit.bayesian_posterior (Laplace & Pathfinder)
+  {
+    auto r_lap = wb.invoke_tool("fit.bayesian_posterior", {
+        {"model", "Generic2dOscillator"},
+        {"method", "Laplace"},
+        {"target_kind", "trajectory"},
+        {"param0_key", "model.a"},
+        {"param1_key", "coupling_scale"},
+        {"prior_sigma", 1.5},
+        {"n_draws", 40},
+        {"max_iters", 20},
+        {"n_nodes", 4},
+        {"n_steps", 40},
+        {"seed", 42},
+    });
+    if (!r_lap.ok) std::cerr << "  Laplace err: " << r_lap.error << "\n";
+    CHECK(r_lap.ok);
+    CHECK(!r_lap.scenes.empty());
+    CHECK(!r_lap.summary.empty());
+
+    auto r_pf = wb.invoke_tool("fit.bayesian_posterior", {
+        {"model", "Generic2dOscillator"},
+        {"method", "Pathfinder"},
+        {"target_kind", "trajectory"},
+        {"param0_key", "model.a"},
+        {"param1_key", "coupling_scale"},
+        {"prior_sigma", 1.5},
+        {"n_draws", 40},
+        {"n_chains", 2},
+        {"max_iters", 20},
+        {"n_nodes", 4},
+        {"n_steps", 40},
+        {"seed", 43},
+    });
+    if (!r_pf.ok) std::cerr << "  Pathfinder err: " << r_pf.error << "\n";
+    CHECK(r_pf.ok);
+    CHECK(!r_pf.scenes.empty());
+  }
+
+  // 2. P1: model.custom_expr + dyn.phase_plane_2d with slice_values
+  {
+    auto r_expr = wb.invoke_tool("model.custom_expr", {
+        {"model_name", "TestCustomFHN"},
+        {"state_vars", "V, W"},
+        {"parameters", "a=0.7, b=0.8, tau=12.5, I_ext=0.5"},
+        {"equations", "dV = V - (V*V*V)/3.0 - W + I_ext + c_0; dW = (V + a - b*W) / tau"},
+    });
+    if (!r_expr.ok) std::cerr << "  custom_expr err: " << r_expr.error << "\n";
+    CHECK(r_expr.ok);
+    CHECK(!r_expr.scenes.empty());
+
+    auto r_pp = wb.invoke_tool("dyn.phase_plane_2d", {
+        {"model", "TestCustomFHN"},
+        {"inherit_mosaic", false},
+        {"x_min", -2.5}, {"x_max", 2.5},
+        {"y_min", -2.0}, {"y_max", 2.0},
+        {"slice_values", {{"V", 0.0}, {"W", 0.0}}},
+    });
+    if (!r_pp.ok) std::cerr << "  custom_expr phase_plane err: " << r_pp.error << "\n";
+    CHECK(r_pp.ok);
+    CHECK(!r_pp.scenes.empty());
+  }
+
+  // 3. P1: dyn.prc_and_poincare on oscillatory SupHopf
+  {
+    auto r_prc = wb.invoke_tool("dyn.prc_and_poincare", {
+        {"model", "SupHopf"},
+        {"params", {{"a", 0.25}, {"omega", 1.0}}},
+        {"warmup_ms", 40.0},
+        {"n_phase", 64},
+    });
+    if (!r_prc.ok) std::cerr << "  prc err: " << r_prc.error << "\n";
+    CHECK(r_prc.ok);
+    CHECK(!r_prc.scenes.empty());
+  }
+
+  // 4. P1/P2: conn -> mosaic.configure (speed/delays) -> mosaic.apply_heterogeneity -> sim.run_mosaic -> kuramoto/complexity
+  {
+    auto r_conn = wb.invoke_tool("conn.synthetic", {{"n_regions", 8}, {"density", 0.4}, {"speed", 4.0}});
+    CHECK(r_conn.ok);
+    const std::string conn_gid = r_conn.payload.value("conn_gid", std::string());
+    CHECK(!conn_gid.empty());
+
+    auto r_m_nodelay = wb.invoke_tool("mosaic.configure", {
+        {"conn_gid", conn_gid},
+        {"model", "Generic2dOscillator"},
+        {"coupling", 0.12},
+        {"noise", 0.002},
+        {"conduction_speed", 3.5},
+        {"enable_delays", false},
+        {"length_ms", 80.0},
+    });
+    CHECK(r_m_nodelay.ok);
+    const std::string m0_gid = r_m_nodelay.payload.value("mosaic_gid", std::string());
+    auto m0 = dao.load_mosaic(m0_gid);
+    CHECK(m0.has_value());
+    if (m0) {
+      CHECK_NEAR(m0->conduction_speed, 3.5, 1e-6);
+      CHECK(!m0->enable_delays);
+    }
+
+    auto r_m_delay = wb.invoke_tool("mosaic.configure", {
+        {"mosaic_gid", m0_gid},
+        {"model", "Generic2dOscillator"},
+        {"conduction_speed", 3.5},
+        {"enable_delays", true},
+        {"length_ms", 80.0},
+    });
+    CHECK(r_m_delay.ok);
+    const std::string m1_gid = r_m_delay.payload.value("mosaic_gid", std::string());
+
+    auto r_het = wb.invoke_tool("mosaic.apply_heterogeneity", {
+        {"mosaic_gid", m1_gid},
+        {"subnet_idx", 0},
+        {"param_name", "I"},
+        {"gradient_source", "CorticalHierarchyProxy"},
+        {"use_model_default_base", true},
+        {"gradient_scale", 0.2},
+    });
+    if (!r_het.ok) std::cerr << "  heterogeneity err: " << r_het.error << "\n";
+    CHECK(r_het.ok);
+    CHECK(!r_het.scenes.empty());
+    const std::string m2_gid = r_het.payload.value("mosaic_gid", std::string());
+    auto m2 = dao.load_mosaic(m2_gid);
+    CHECK(m2.has_value());
+    if (m2 && !m2->subnets.empty()) {
+      const auto it = m2->subnets[0].regional_model_params.find("I");
+      CHECK(it != m2->subnets[0].regional_model_params.end());
+      if (it != m2->subnets[0].regional_model_params.end()) {
+        CHECK(it->second.size() == 8u);
+      }
+    }
+
+    auto r_sim = wb.invoke_tool("sim.run_mosaic", {{"mosaic_gid", m2_gid}, {"length_ms", 80.0}});
+    if (!r_sim.ok) std::cerr << "  het sim err: " << r_sim.error << "\n";
+    CHECK(r_sim.ok);
+    const std::string ts_gid = r_sim.payload.value("ts_gid", std::string());
+    CHECK(!ts_gid.empty());
+
+    auto r_kur = wb.invoke_tool("analyze.run", {{"kind", "kuramoto"}, {"ts_gid", ts_gid}});
+    if (!r_kur.ok) std::cerr << "  kuramoto err: " << r_kur.error << "\n";
+    CHECK(r_kur.ok);
+    CHECK(!r_kur.scenes.empty());
+    CHECK(!r_kur.created_gids.empty());
+
+    auto r_cplx = wb.invoke_tool("analyze.run", {{"kind", "complexity"}, {"ts_gid", ts_gid}});
+    if (!r_cplx.ok) std::cerr << "  complexity err: " << r_cplx.error << "\n";
+    CHECK(r_cplx.ok);
+    CHECK(!r_cplx.scenes.empty());
+    CHECK(!r_cplx.created_gids.empty());
+  }
+
+  // 5. P2: surface.geodesic_coupling (synthetic sphere fallback)
+  {
+    auto r_gd = wb.invoke_tool("surface.geodesic_coupling", {
+        {"max_distance_mm", 50.0},
+        {"kernel_kind", "MexicanHat"},
+    });
+    if (!r_gd.ok) std::cerr << "  geodesic err: " << r_gd.error << "\n";
+    CHECK(r_gd.ok);
+    CHECK(r_gd.scenes.size() >= 2u);
+    CHECK(r_gd.payload.value("n_reached", size_t{0}) > 0u);
   }
 }
 

@@ -17,6 +17,7 @@
 
 #include "../core/datatypes.hpp"
 #include "../core/resource_monitor.hpp"
+#include "../copilot/copilot_server.hpp"
 #include "../dao/project_dao.hpp"
 #include "../io/data_downloader.hpp"
 #include "../ui/command_palette.hpp"
@@ -226,11 +227,21 @@ class StudioApp {
   bool should_quit() const { return should_quit_; }
   bool is_quit_modal_open() const { return show_quit_modal_; }
 
+  // Called right after ImGui_ImplOpenGL3_RenderDrawData and before SDL_GL_SwapWindow
+  // so tvb-mcp can capture exact rendered OpenGL screenshots safely.
+  void capture_pending_gl_snapshot(int fb_w, int fb_h);
+
   // Triggered by main loop / headless self-test to switch programmatically.
   void set_workspace(ui::WorkspaceId ws);
 
  private:
+  struct PendingSnapshot {
+    std::shared_ptr<copilot::DeferredReply> deferred;
+    std::string output_path;
+  };
   AppContext ctx_;
+  copilot::CopilotServer copilot_;
+  std::optional<PendingSnapshot> pending_snapshot_;
   ui::CommandPalette cmd_palette_;
   bool show_help_modal_ = false;
   bool show_quit_modal_ = false;

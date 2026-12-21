@@ -14,7 +14,9 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include <tvb/bifurcation/prc_engine.hpp>
 #include <tvb/bifurcation/tvb_bifurcation.hpp>
+#include <tvb/models/expr_vm.hpp>
 #include <tvb/models/tvb_model_node_ad.hpp>
 #include <tvb/models/tvb_model_registry.hpp>
 
@@ -24,10 +26,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 const tvb_gui::ModelCatalogEntry* find_catalog_entry(const std::string& name) {
-  for (const auto& entry : tvb_gui::builtin_model_catalog()) {
-    if (entry.name == name) return &entry;
-  }
-  return nullptr;
+  return tvb_gui::find_model_catalog_entry(name);
 }
 
 tvb::ir::ad::NodeEvalContext build_node_ctx(const std::string& model_name,
@@ -458,11 +457,7 @@ nlohmann::json extract_resolved_params_json(const tvb::ir::ModelInfo& mi,
 }  // namespace
 
 std::vector<std::string> all_catalog_model_names() {
-  std::vector<std::string> names;
-  for (const auto& entry : tvb_gui::builtin_model_catalog()) {
-    names.push_back(entry.name);
-  }
-  return names;
+  return tvb_gui::all_model_catalog_names();
 }
 
 // ---------------------------------------------------------------------------
@@ -489,6 +484,7 @@ ToolSpec spec_phase_plane_2d() {
       {"y_var", "Y Variable", ParamKind::Int, "State variable index on Y axis", 1, 0, 10, true, {}, ""},
       {"grid_n", "Grid Resolution", ParamKind::Int, "Vector field samples per axis", 20, 8, 64, true, {}, ""},
       {"show_separatrices", "Saddle Separatrices", ParamKind::Bool, "Trace stable/unstable manifolds of saddles", true, 0, 1, false, {}, ""},
+      {"slice_values", "Fixed State Slice (>2D)", ParamKind::String, "Optional fixed coordinates for >2D models, e.g. z=0.1, y3=0.0", "", 0, 0, false, {}, ""},
   };
   return s;
 }
@@ -620,6 +616,33 @@ ToolResult run_phase_plane_2d(const WorkbenchContext& wb_ctx, const nlohmann::js
     if (req.contains("base_state") && req["base_state"].is_array()) {
       for (size_t i = 0; i < std::min(req["base_state"].size(), base_u.size()); ++i) {
         if (req["base_state"][i].is_number()) base_u[i] = req["base_state"][i].get<double>();
+      }
+    }
+    if (req.contains("slice_values") && req["slice_values"].is_string()) {
+      const std::string slice_str = req["slice_values"].get<std::string>();
+      std::stringstream ss(slice_str);
+      std::string tok;
+      while (std::getline(ss, tok, ',')) {
+        const auto eq = tok.find('=');
+        if (eq == std::string::npos) continue;
+        auto trim = [](std::string s) {
+          size_t a = s.find_first_not_of(" \t\r\n");
+          size_t b = s.find_last_not_of(" \t\r\n");
+          return (a == std::string::npos) ? std::string{} : s.substr(a, b - a + 1);
+        };
+        const std::string k = trim(tok.substr(0, eq));
+        const std::string v = trim(tok.substr(eq + 1));
+        if (k.empty() || v.empty()) continue;
+        try {
+          const double dv = std::stod(v);
+          for (size_t i = 0; i < mi->svar_names.size() && i < base_u.size(); ++i) {
+            if (mi->svar_names[i] == k) {
+              base_u[i] = dv;
+              break;
+            }
+          }
+        } catch (...) {
+        }
       }
     }
 
@@ -1531,6 +1554,477 @@ ToolResult run_continue_codim2(const WorkbenchContext& wb_ctx, const nlohmann::j
 
 ToolResult run_continue_codim2(const nlohmann::json& req) {
   return run_continue_codim2(WorkbenchContext{}, req);
+}
+
+// ---------------------------------------------------------------------------
+// P1-A: Custom Symbolic Neural Mass Model (ExprVm) & Limit-Cycle iPRC / Poincare
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string trim_copy_dyn(const std::string& s) {
+  const size_t a = s.find_first_not_of(" \t\r\n");
+  if (a == std::string::npos) return {};
+  const size_t b = s.find_last_not_of(" \t\r\n");
+  return s.substr(a, b - a + 1);
+}
+
+std::vector<std::string> split_trim_dyn(const std::string& s, char delim) {
+  std::vector<std::string> out;
+  std::stringstream ss(s);
+  std::string item;
+  while (std::getline(ss, item, delim)) {
+    std::string t = trim_copy_dyn(item);
+    if (!t.empty()) out.push_back(std::move(t));
+  }
+  return out;
+}
+
+}  // namespace
+
+ToolSpec spec_model_custom_expr() {
+  ToolSpec s;
+  s.id = "model.custom_expr";
+  s.title = "Custom Symbolic Model (ExprVm)";
+  s.category = "dynamics";
+  s.description =
+      "Compile and register a custom ODE neural mass model at runtime using TVB's "
+      "freestanding ExprVm bytecode/AD engine so it works in phase-plane, mosaic, and sweeps.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"model_name", "Model Name", ParamKind::String, "Unique name for the custom model", "CustomFitzHugh", 0, 0, false, {}, ""},
+      {"state_vars", "State Variables", ParamKind::String, "Comma-separated state variable names", "V, W", 0, 0, false, {}, ""},
+      {"parameters", "Parameters (name=val)", ParamKind::String, "Comma-separated parameter defaults", "a=0.7, b=0.8, tau=12.5, I_ext=0.5", 0, 0, false, {}, ""},
+      {"equations", "ODE Equations", ParamKind::String, "Semicolon-separated dVar = expr equations", "dV = V - (V*V*V)/3.0 - W + I_ext + c_0; dW = (V + a - b*W) / tau", 0, 0, false, {}, ""},
+      {"cvar_indices", "Coupling Var Indices", ParamKind::String, "Comma-separated coupling variable indices", "0", 0, 0, false, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_model_custom_expr(const WorkbenchContext&, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "model.custom_expr";
+  try {
+    tvb::models::CustomExprModelSpec spec;
+    spec.name = trim_copy_dyn(req.value("model_name", std::string("CustomFitzHugh")));
+    if (spec.name.empty()) throw std::invalid_argument("model_name must be non-empty");
+    spec.svar_names = split_trim_dyn(req.value("state_vars", std::string("V, W")), ',');
+    if (spec.svar_names.empty()) throw std::invalid_argument("state_vars must be non-empty");
+
+    const auto p_tokens = split_trim_dyn(
+        req.value("parameters", std::string("a=0.7, b=0.8, tau=12.5, I_ext=0.5")), ',');
+    for (const auto& pt : p_tokens) {
+      const auto eq = pt.find('=');
+      if (eq == std::string::npos) {
+        spec.parm_names.push_back(pt);
+        spec.default_params.push_back(0.0f);
+      } else {
+        spec.parm_names.push_back(trim_copy_dyn(pt.substr(0, eq)));
+        const float pv = std::stof(trim_copy_dyn(pt.substr(eq + 1)));
+        if (!std::isfinite(pv)) {
+          throw std::invalid_argument("Non-finite default value for parameter '" +
+                                      spec.parm_names.back() + "'");
+        }
+        spec.default_params.push_back(pv);
+      }
+    }
+
+    const std::string raw_eqs = req.value(
+        "equations",
+        std::string("dV = V - (V*V*V)/3.0 - W + I_ext + c_0; dW = (V + a - b*W) / tau"));
+    std::string norm_eqs = raw_eqs;
+    std::replace(norm_eqs.begin(), norm_eqs.end(), '\n', ';');
+    const auto eq_lines = split_trim_dyn(norm_eqs, ';');
+
+    spec.dfun_exprs.assign(spec.svar_names.size(), "0.0");
+    size_t pos_idx = 0;
+    bool uses_c0 = false;
+    for (const auto& line : eq_lines) {
+      if (line.find("c_0") != std::string::npos) uses_c0 = true;
+      if (line.rfind("let ", 0) == 0) {
+        const auto eq = line.find('=');
+        if (eq != std::string::npos) {
+          spec.intermediates.emplace_back(trim_copy_dyn(line.substr(4, eq - 4)),
+                                          trim_copy_dyn(line.substr(eq + 1)));
+        }
+        continue;
+      }
+      const auto eq = line.find('=');
+      if (eq != std::string::npos) {
+        const std::string lhs = trim_copy_dyn(line.substr(0, eq));
+        const std::string rhs = trim_copy_dyn(line.substr(eq + 1));
+        bool matched = false;
+        for (size_t i = 0; i < spec.svar_names.size(); ++i) {
+          if (lhs == ("d" + spec.svar_names[i]) || lhs == ("d" + spec.svar_names[i] + "/dt") ||
+              lhs == spec.svar_names[i]) {
+            spec.dfun_exprs[i] = rhs;
+            matched = true;
+            break;
+          }
+        }
+        if (!matched && pos_idx < spec.dfun_exprs.size()) {
+          spec.dfun_exprs[pos_idx++] = rhs;
+        }
+      } else if (pos_idx < spec.dfun_exprs.size()) {
+        spec.dfun_exprs[pos_idx++] = line;
+      }
+    }
+
+    for (const auto& ct : split_trim_dyn(req.value("cvar_indices", std::string("0")), ',')) {
+      const int idx = std::clamp(std::stoi(ct), 0, static_cast<int>(spec.svar_names.size()) - 1);
+      spec.cvar_indices.push_back(idx);
+    }
+    if (spec.cvar_indices.empty()) spec.cvar_indices = {0};
+    spec.stvar_indices = spec.cvar_indices;
+    if (uses_c0) {
+      spec.cvar_names = {"c_0"};
+      spec.n_cvar = 1;
+    } else {
+      spec.n_cvar = static_cast<int>(spec.cvar_indices.size());
+    }
+    spec.sv_range_lo.assign(spec.svar_names.size(), -2.5f);
+    spec.sv_range_hi.assign(spec.svar_names.size(), 2.5f);
+
+    auto& reg = tvb::ir::ModelRegistry::mutable_instance();
+    if (const auto* ex = reg.find_by_name(spec.name)) {
+      if (ex->id >= tvb::ir::kFirstDynamicCustomModelId) {
+        reg.unregister_custom_expr_model(ex->id);
+      } else {
+        throw std::invalid_argument("Cannot override built-in model '" + spec.name + "'");
+      }
+    }
+    const int model_id = reg.register_custom_expr_model(spec);
+
+    tvb_gui::ModelCatalogEntry cat;
+    cat.name = spec.name;
+    cat.model_id = model_id;
+    cat.n_modes = 1;
+    cat.svar_names = spec.svar_names;
+    cat.svar_lo.assign(spec.svar_names.size(), -2.5);
+    cat.svar_hi.assign(spec.svar_names.size(), 2.5);
+    cat.cvar_indices = spec.cvar_indices;
+    for (size_t i = 0; i < spec.parm_names.size(); ++i) {
+      const double dv = static_cast<double>(spec.default_params[i]);
+      const double span = std::max(1.0, std::fabs(dv) * 2.0);
+      cat.params.push_back({spec.parm_names[i], spec.parm_names[i], "Custom parameter", dv,
+                            dv - span, dv + span, span / 50.0});
+    }
+    tvb_gui::upsert_runtime_model_catalog_entry(std::move(cat));
+
+    // Integrate a short RK4 preview trajectory to confirm numerical stability & plot.
+    const tvb::ir::ModelInfo* mi = reg.find_by_id(model_id);
+    auto eval_ctx = tvb::ir::ad::NodeEvalContext::from_model_info(*mi);
+    for (size_t i = 0; i < spec.default_params.size() && i < eval_ctx.base_params.size(); ++i) {
+      eval_ctx.base_params[i] = static_cast<double>(spec.default_params[i]);
+    }
+    const int ndim = eval_ctx.ndim();
+    std::vector<double> x(static_cast<size_t>(ndim), 0.1);
+    std::vector<double> k1(ndim), k2(ndim), k3(ndim), k4(ndim), tmp(ndim);
+    const double dt = 0.05;
+    const int n_steps = 800;
+    std::vector<double> ts, xs, ys;
+    ts.reserve(n_steps);
+    xs.reserve(n_steps);
+    ys.reserve(n_steps);
+    for (int step = 0; step < n_steps; ++step) {
+      ts.push_back(step * dt);
+      xs.push_back(x[0]);
+      ys.push_back(ndim > 1 ? x[1] : 0.0);
+      tvb::ir::ad::eval_single_node_f(eval_ctx, x.data(), nullptr, k1.data());
+      for (int d = 0; d < ndim; ++d) tmp[d] = x[d] + 0.5 * dt * k1[d];
+      tvb::ir::ad::eval_single_node_f(eval_ctx, tmp.data(), nullptr, k2.data());
+      for (int d = 0; d < ndim; ++d) tmp[d] = x[d] + 0.5 * dt * k2[d];
+      tvb::ir::ad::eval_single_node_f(eval_ctx, tmp.data(), nullptr, k3.data());
+      for (int d = 0; d < ndim; ++d) tmp[d] = x[d] + dt * k3[d];
+      tvb::ir::ad::eval_single_node_f(eval_ctx, tmp.data(), nullptr, k4.data());
+      bool finite = true;
+      for (int d = 0; d < ndim; ++d) {
+        x[d] += (dt / 6.0) * (k1[d] + 2.0 * k2[d] + 2.0 * k3[d] + k4[d]);
+        if (!std::isfinite(x[d]) || std::fabs(x[d]) > 1e6) finite = false;
+      }
+      if (!finite) break;
+    }
+
+    Plot2DScene sc;
+    sc.id = "custom_expr_preview";
+    sc.title = spec.name + " Preview Trajectory";
+    sc.x_label = "t (ms)";
+    sc.y_label = spec.svar_names[0];
+    sc.x_min = 0.0;
+    sc.x_max = ts.empty() ? 1.0 : ts.back();
+    double ylo = -1.0, yhi = 1.0;
+    if (!xs.empty()) {
+      ylo = *std::min_element(xs.begin(), xs.end());
+      yhi = *std::max_element(xs.begin(), xs.end());
+      if (ndim > 1 && !ys.empty()) {
+        ylo = std::min(ylo, *std::min_element(ys.begin(), ys.end()));
+        yhi = std::max(yhi, *std::max_element(ys.begin(), ys.end()));
+      }
+    }
+    const double pad = std::max(0.1, 0.1 * (yhi - ylo));
+    sc.y_min = ylo - pad;
+    sc.y_max = yhi + pad;
+    sc.polylines.push_back({spec.svar_names[0], ts, xs, 0x22D3EEFFu, false, 2.0f});
+    if (ndim > 1) sc.polylines.push_back({spec.svar_names[1], ts, ys, 0xF59E0BFFu, false, 1.8f});
+
+    res.ok = true;
+    res.created_types = {"DynamicsRange"};
+    res.summary = "Registered ExprVm model '" + spec.name + "' (id=" + std::to_string(model_id) +
+                  ", " + std::to_string(spec.svar_names.size()) + " vars, " +
+                  std::to_string(spec.parm_names.size()) + " params)";
+    res.payload = {
+        {"model", spec.name},
+        {"model_id", model_id},
+        {"svar_names", spec.svar_names},
+        {"parm_names", spec.parm_names},
+        {"n_preview_steps", ts.size()},
+    };
+    res.scenes.push_back(std::move(sc));
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
+}
+
+ToolSpec spec_prc_and_poincare() {
+  ToolSpec s;
+  s.id = "dyn.prc_and_poincare";
+  s.title = "Limit-Cycle iPRC & Poincare Map";
+  s.category = "dynamics";
+  s.description =
+      "Integrate onto a periodic orbit, extract Poincare section crossings, and compute "
+      "the Malkin adjoint infinitesimal Phase Response Curve Z(phi) via exact Dual Jacobians.";
+  s.exec_mode = ToolExecMode::Interactive;
+  s.params = {
+      {"mosaic_gid", "Mosaic Network (optional)", ParamKind::DatatypeRef, "Optional MosaicNetwork to inherit model & params", "", 0, 0, false, {}, "MosaicNetwork"},
+      {"inherit_mosaic", "Inherit Mosaic", ParamKind::Bool, "Inherit model and parameters from bound Mosaic", true, 0, 1, false, {}, ""},
+      {"model", "Model", ParamKind::Enum, "TVB neural mass model name", "SupHopf", 0, 0, false, all_catalog_model_names(), ""},
+      {"param_name", "Parameter", ParamKind::ModelParam, "Optional bifurcation parameter override", "a", 0, 0, false, {}, ""},
+      {"param_value", "Parameter Value", ParamKind::Float, "Value of param_name (e.g. past Hopf bifurcation)", 0.25, -20.0, 20.0, true, {}, ""},
+      {"warmup_ms", "Warmup (ms)", ParamKind::Float, "Transient integration duration before orbit sampling", 80.0, 10.0, 1000.0, true, {}, ""},
+      {"n_phase", "PRC Phase Samples", ParamKind::Int, "Phase grid resolution on [0, 2pi)", 128, 32, 512, true, {}, ""},
+      {"poincare_var_idx", "Poincare Variable", ParamKind::Int, "State variable index defining the section", 0, 0, 10, true, {}, ""},
+  };
+  return s;
+}
+
+ToolResult run_prc_and_poincare(const WorkbenchContext& ctx_wb, const nlohmann::json& req) {
+  const auto t0 = Clock::now();
+  ToolResult res;
+  res.tool_id = "dyn.prc_and_poincare";
+  try {
+    std::string model_name = req.value("model", std::string("SupHopf"));
+    nlohmann::json params_obj = req.contains("params") && req["params"].is_object()
+                                    ? req["params"]
+                                    : nlohmann::json::object();
+    const std::string p_name = req.value("param_name", std::string{});
+    if (!p_name.empty() && req.contains("param_value") && req["param_value"].is_number()) {
+      params_obj[p_name] = req["param_value"].get<double>();
+    }
+    const tvb::ir::ModelInfo* mi = nullptr;
+    auto eval_ctx = build_node_ctx(model_name, params_obj, nlohmann::json::array(), &mi);
+    const int ndim = eval_ctx.ndim();
+    const int pvar = std::clamp(req.value("poincare_var_idx", 0), 0, ndim - 1);
+    const double warmup_ms = std::clamp(req.value("warmup_ms", 80.0), 10.0, 1000.0);
+    const int n_phase = std::clamp(req.value("n_phase", 128), 32, 512);
+
+    std::vector<double> x(static_cast<size_t>(ndim), 0.25);
+    if (const auto* cat = find_catalog_entry(model_name)) {
+      for (int d = 0; d < ndim && static_cast<size_t>(d) < cat->svar_lo.size(); ++d) {
+        x[d] = 0.5 * (cat->svar_lo[d] + cat->svar_hi[d]) + 0.2;
+      }
+    }
+    std::vector<double> k1(ndim), k2(ndim), k3(ndim), k4(ndim), tmp(ndim);
+    auto rk4_step = [&](double h) {
+      tvb::ir::ad::eval_single_node_f(eval_ctx, x.data(), nullptr, k1.data());
+      for (int d = 0; d < ndim; ++d) tmp[d] = x[d] + 0.5 * h * k1[d];
+      tvb::ir::ad::eval_single_node_f(eval_ctx, tmp.data(), nullptr, k2.data());
+      for (int d = 0; d < ndim; ++d) tmp[d] = x[d] + 0.5 * h * k2[d];
+      tvb::ir::ad::eval_single_node_f(eval_ctx, tmp.data(), nullptr, k3.data());
+      for (int d = 0; d < ndim; ++d) tmp[d] = x[d] + h * k3[d];
+      tvb::ir::ad::eval_single_node_f(eval_ctx, tmp.data(), nullptr, k4.data());
+      for (int d = 0; d < ndim; ++d) {
+        x[d] += (h / 6.0) * (k1[d] + 2.0 * k2[d] + 2.0 * k3[d] + k4[d]);
+      }
+    };
+
+    const double dt = 0.05;
+    const int n_warm = static_cast<int>(std::ceil(warmup_ms / dt));
+    for (int i = 0; i < n_warm; ++i) rk4_step(dt);
+
+    const int n_samp = 4000;
+    std::vector<double> traj(static_cast<size_t>(n_samp) * static_cast<size_t>(ndim), 0.0);
+    std::vector<double> ts(static_cast<size_t>(n_samp), 0.0);
+    double vsum = 0.0, vmin = 1e30, vmax = -1e30;
+    for (int i = 0; i < n_samp; ++i) {
+      ts[i] = i * dt;
+      for (int d = 0; d < ndim; ++d) traj[static_cast<size_t>(i) * ndim + d] = x[d];
+      vsum += x[pvar];
+      vmin = std::min(vmin, x[pvar]);
+      vmax = std::max(vmax, x[pvar]);
+      rk4_step(dt);
+    }
+    const double vmean = vsum / n_samp;
+    const double amp = vmax - vmin;
+
+    std::vector<int> cross_idx;
+    std::vector<double> cross_t;
+    std::vector<double> poincare_y;
+    for (int i = 1; i < n_samp; ++i) {
+      const double y0 = traj[static_cast<size_t>(i - 1) * ndim + pvar] - vmean;
+      const double y1 = traj[static_cast<size_t>(i) * ndim + pvar] - vmean;
+      if (y0 < 0.0 && y1 >= 0.0) {
+        const double frac = (y1 - y0 > 1e-12) ? (-y0 / (y1 - y0)) : 0.0;
+        cross_idx.push_back(i);
+        cross_t.push_back(ts[i - 1] + frac * dt);
+        if (ndim > 1) {
+          const int qvar = (pvar == 0) ? 1 : 0;
+          const double q0 = traj[static_cast<size_t>(i - 1) * ndim + qvar];
+          const double q1 = traj[static_cast<size_t>(i) * ndim + qvar];
+          poincare_y.push_back(q0 + frac * (q1 - q0));
+        }
+      }
+    }
+
+    (void)ctx_wb;
+    const bool is_oscillating = (amp > 1e-3 && cross_t.size() >= 2u);
+    if (!is_oscillating) {
+      Plot2DScene sc;
+      sc.id = "prc_equilibrium";
+      sc.title = model_name + " (Equilibrium Regime — No Limit Cycle)";
+      sc.x_label = "t (ms)";
+      sc.y_label = mi->svar_names[pvar];
+      std::vector<double> ys(n_samp);
+      for (int i = 0; i < n_samp; ++i) ys[i] = traj[static_cast<size_t>(i) * ndim + pvar];
+      sc.x_min = 0.0;
+      sc.x_max = ts.back();
+      sc.y_min = vmin - 0.1 * std::max(0.1, amp);
+      sc.y_max = vmax + 0.1 * std::max(0.1, amp);
+      sc.polylines.push_back({mi->svar_names[pvar], ts, ys, 0x94A3B8FFu, false, 1.8f});
+      res.ok = true;
+      res.summary = model_name + ": Equilibrium regime — no limit cycle detected (amp=" +
+                    std::to_string(amp) + "). Adjust parameter past Hopf/SNIC bifurcation.";
+      res.payload = {{"model", model_name}, {"is_oscillating", false}, {"amplitude", amp}};
+      res.scenes.push_back(std::move(sc));
+      res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+      return res;
+    }
+
+    const int i0 = cross_idx[cross_idx.size() - 2];
+    const int i1 = cross_idx[cross_idx.size() - 1];
+    const double period = cross_t.back() - cross_t[cross_t.size() - 2];
+    const int orbit_n = std::max(16, i1 - i0);
+    std::vector<double> orbit_flat(static_cast<size_t>(orbit_n) * static_cast<size_t>(ndim), 0.0);
+    for (int k = 0; k < orbit_n; ++k) {
+      const int src = std::min(i0 + k, n_samp - 1);
+      for (int d = 0; d < ndim; ++d) {
+        orbit_flat[static_cast<size_t>(k) * ndim + d] = traj[static_cast<size_t>(src) * ndim + d];
+      }
+    }
+
+    tvb::ir::bifurcation::PrcConfig pcfg;
+    pcfg.n_phase = n_phase;
+    pcfg.n_relax_cycles = 36;
+    const auto prc = tvb::ir::bifurcation::compute_adjoint_prc(eval_ctx, orbit_flat, orbit_n, period, pcfg);
+
+    // Scene 1: iPRC Z(phi)
+    Plot2DScene sc_prc;
+    sc_prc.id = "prc_curve";
+    sc_prc.title = model_name + " Malkin Adjoint iPRC Z(phi)";
+    sc_prc.x_label = "Phase phi (rad)";
+    sc_prc.y_label = "Z(phi)";
+    sc_prc.x_min = 0.0;
+    sc_prc.x_max = 6.283185307;
+    double zlo = 0.0, zhi = 0.0;
+    static const uint32_t kCols[] = {0x22D3EEFFu, 0xF59E0BFFu, 0x22C55EFFu, 0xEC4899FFu};
+    for (int d = 0; d < std::min(ndim, 4); ++d) {
+      std::vector<double> zd(static_cast<size_t>(prc.n_phase));
+      for (int k = 0; k < prc.n_phase; ++k) {
+        zd[k] = prc.Z[static_cast<size_t>(k) * ndim + d];
+        zlo = std::min(zlo, zd[k]);
+        zhi = std::max(zhi, zd[k]);
+      }
+      sc_prc.polylines.push_back({"Z_" + mi->svar_names[d], prc.phases, std::move(zd), kCols[d % 4], false, 2.0f});
+    }
+    const double zpad = std::max(0.1, 0.1 * (zhi - zlo));
+    sc_prc.y_min = zlo - zpad;
+    sc_prc.y_max = zhi + zpad;
+
+    // Scene 2: Limit-cycle waveform over one period
+    Plot2DScene sc_orb;
+    sc_orb.id = "limit_cycle_waveform";
+    sc_orb.title = model_name + " Limit Cycle (T=" + std::to_string(period).substr(0, 5) + " ms)";
+    sc_orb.x_label = "Phase phi (rad)";
+    sc_orb.y_label = "State";
+    sc_orb.x_min = 0.0;
+    sc_orb.x_max = 6.283185307;
+    double olo = 1e30, ohi = -1e30;
+    for (int d = 0; d < std::min(ndim, 4); ++d) {
+      std::vector<double> od(static_cast<size_t>(prc.n_phase));
+      for (int k = 0; k < prc.n_phase; ++k) {
+        od[k] = prc.orbit[static_cast<size_t>(k) * ndim + d];
+        olo = std::min(olo, od[k]);
+        ohi = std::max(ohi, od[k]);
+      }
+      sc_orb.polylines.push_back({mi->svar_names[d], prc.phases, std::move(od), kCols[d % 4], false, 2.0f});
+    }
+    const double opad = std::max(0.05, 0.1 * (ohi - olo));
+    sc_orb.y_min = olo - opad;
+    sc_orb.y_max = ohi + opad;
+
+    // Scene 3: Phase portrait + Poincare section crossings
+    Plot2DScene sc_pm;
+    sc_pm.id = "poincare_map";
+    sc_pm.title = model_name + " Orbit & Poincare Section";
+    const int qvar = (ndim > 1) ? ((pvar == 0) ? 1 : 0) : 0;
+    sc_pm.x_label = mi->svar_names[pvar];
+    sc_pm.y_label = mi->svar_names[qvar];
+    std::vector<double> ox(prc.n_phase), oy(prc.n_phase);
+    double ox0 = 1e30, ox1 = -1e30, oy0 = 1e30, oy1 = -1e30;
+    for (int k = 0; k < prc.n_phase; ++k) {
+      ox[k] = prc.orbit[static_cast<size_t>(k) * ndim + pvar];
+      oy[k] = prc.orbit[static_cast<size_t>(k) * ndim + qvar];
+      ox0 = std::min(ox0, ox[k]); ox1 = std::max(ox1, ox[k]);
+      oy0 = std::min(oy0, oy[k]); oy1 = std::max(oy1, oy[k]);
+    }
+    sc_pm.x_min = ox0 - 0.1 * std::max(0.1, ox1 - ox0);
+    sc_pm.x_max = ox1 + 0.1 * std::max(0.1, ox1 - ox0);
+    sc_pm.y_min = oy0 - 0.1 * std::max(0.1, oy1 - oy0);
+    sc_pm.y_max = oy1 + 0.1 * std::max(0.1, oy1 - oy0);
+    sc_pm.polylines.push_back({"Limit Cycle", ox, oy, 0x22D3EEFFu, false, 2.0f});
+    for (size_t k = 0; k < poincare_y.size(); ++k) {
+      sc_pm.markers.push_back({"P" + std::to_string(k + 1), "Poincare crossing", vmean, poincare_y[k],
+                               "diamond", 0xEF4444FFu, 7.0f, "poincare"});
+    }
+
+    const double freq_hz = 1000.0 / std::max(1e-6, period);
+    char sbuf[160];
+    std::snprintf(sbuf, sizeof(sbuf),
+                  "%s iPRC: T=%.2f ms (%.1f Hz), %zu Poincare crossings, drift=%.2e",
+                  model_name.c_str(), period, freq_hz, cross_t.size(), prc.max_cycle_drift);
+    res.ok = true;
+    res.summary = sbuf;
+    res.payload = {
+        {"model", model_name},
+        {"is_oscillating", true},
+        {"period_ms", period},
+        {"freq_hz", freq_hz},
+        {"omega", prc.omega},
+        {"n_crossings", cross_t.size()},
+        {"max_cycle_drift", prc.max_cycle_drift},
+    };
+    res.scenes.push_back(std::move(sc_prc));
+    res.scenes.push_back(std::move(sc_orb));
+    res.scenes.push_back(std::move(sc_pm));
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.error = e.what();
+  }
+  res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return res;
 }
 
 }  // namespace tvb::workbench

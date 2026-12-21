@@ -33,11 +33,13 @@ ToolResult run_data_load_tvb_dataset(const WorkbenchContext& ctx, const nlohmann
 ToolSpec spec_conn_synthetic();
 ToolSpec spec_conn_slice();
 ToolSpec spec_surface_synthetic();
+ToolSpec spec_surface_geodesic_coupling();
 ToolSpec spec_model_configure();
 
 ToolResult run_conn_synthetic(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_conn_slice(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_surface_synthetic(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_surface_geodesic_coupling(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_model_configure(const WorkbenchContext& ctx, const nlohmann::json& params);
 
 // Incremental Immutable Mosaic Assembly tools
@@ -45,11 +47,13 @@ ToolSpec spec_mosaic_add_subnetwork();
 ToolSpec spec_mosaic_add_projection();
 ToolSpec spec_mosaic_add_stimulus();
 ToolSpec spec_mosaic_add_monitor();
+ToolSpec spec_mosaic_apply_heterogeneity();
 
 ToolResult run_mosaic_add_subnetwork(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_mosaic_add_projection(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_mosaic_add_stimulus(const WorkbenchContext& ctx, const nlohmann::json& params);
 ToolResult run_mosaic_add_monitor(const WorkbenchContext& ctx, const nlohmann::json& params);
+ToolResult run_mosaic_apply_heterogeneity(const WorkbenchContext& ctx, const nlohmann::json& params);
 
 // Parameter Space & Feature Pipeline Spec tools
 ToolSpec spec_param_space();

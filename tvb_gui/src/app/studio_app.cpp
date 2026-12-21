@@ -7,15 +7,20 @@
 
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <SDL_opengl.h>
+#include <miniz.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 
 #include "../analyzers/native_analyzers.hpp"
+#include "../copilot/copilot_dispatch.hpp"
 #include "../io/importers.hpp"
 #include "../ui/queue_panel.hpp"
 #include "../ui/telemetry_hud.hpp"
@@ -562,6 +567,10 @@ bool StudioApp::init(const StudioInitOptions& opts, std::string* err) {
     const auto cells = ctx_.session.active_branch_cells();
     if (!cells.empty()) ctx_.focused_cell_id = cells.back()->id;
   }
+  if (ctx_.interactive_gui) {
+    std::string cerr;
+    copilot_.start(opts.storage_root, "gui", ctx_.session.session_id(), 0, nullptr, &cerr);
+  }
   std::fill(std::begin(dock_built_), std::end(dock_built_), false);
   return true;
 }
@@ -582,6 +591,11 @@ bool StudioApp::has_active_work() const {
 }
 
 void StudioApp::shutdown() {
+  if (pending_snapshot_ && pending_snapshot_->deferred) {
+    pending_snapshot_->deferred->send({{"ok", false}, {"error", "App shutting down."}});
+    pending_snapshot_.reset();
+  }
+  copilot_.stop();
   ctx_.jobs.cancel_all();
   ctx_.jobs.wait();
   ctx_.session.poll_async_completions();
@@ -750,6 +764,13 @@ void StudioApp::render_top_hud() {
   if (ctx_.tutorial.open) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.secondary.x, pal.secondary.y, pal.secondary.z, 0.35f));
   if (ImGui::SmallButton("MISSIONS")) ctx_.tutorial.open = !ctx_.tutorial.open;
   if (ctx_.tutorial.open) ImGui::PopStyleColor();
+
+  if (copilot_.is_running() && copilot_.client_recently_active(15.0)) {
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.35f));
+    ImGui::SmallButton("COPILOT");
+    ImGui::PopStyleColor();
+  }
 
   ImGui::SameLine();
   if (ctx_.show_telemetry_panel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.32f));
@@ -1148,7 +1169,149 @@ void StudioApp::request_quit() {
   }
 }
 
+void StudioApp::capture_pending_gl_snapshot(int fb_w, int fb_h) {
+  if (!pending_snapshot_ || !pending_snapshot_->deferred) return;
+  auto snap = std::move(*pending_snapshot_);
+  pending_snapshot_.reset();
+  if (fb_w <= 0 || fb_h <= 0) {
+    snap.deferred->send({{"ok", false}, {"error", "Invalid framebuffer dimensions."}});
+    return;
+  }
+  const size_t row_bytes = static_cast<size_t>(fb_w) * 4u;
+  std::vector<uint8_t> raw(row_bytes * static_cast<size_t>(fb_h));
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  glReadBuffer(GL_BACK);
+  glReadPixels(0, 0, fb_w, fb_h, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
+  // Flip vertically from OpenGL bottom-left to PNG top-left
+  std::vector<uint8_t> flipped(raw.size());
+  for (int y = 0; y < fb_h; ++y) {
+    std::memcpy(flipped.data() + static_cast<size_t>(y) * row_bytes,
+                raw.data() + static_cast<size_t>(fb_h - 1 - y) * row_bytes,
+                row_bytes);
+  }
+  size_t png_len = 0;
+  void* png_buf = tdefl_write_image_to_png_file_in_memory_ex(
+      flipped.data(), fb_w, fb_h, 4, &png_len, MZ_DEFAULT_LEVEL, MZ_FALSE);
+  if (!png_buf || png_len == 0) {
+    if (png_buf) mz_free(png_buf);
+    snap.deferred->send({{"ok", false}, {"error", "PNG encoding failed."}});
+    return;
+  }
+  std::string out_path = snap.output_path;
+  if (out_path.empty() && ctx_.dao) {
+    std::error_code ec;
+    const auto dir = std::filesystem::path(ctx_.dao->storage_root()) / "snapshots";
+    std::filesystem::create_directories(dir, ec);
+    const auto ts = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+    out_path = (dir / ("gui_" + std::to_string(ts) + ".png")).string();
+  }
+  if (!out_path.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(out_path).parent_path(), ec);
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    if (ofs) {
+      ofs.write(reinterpret_cast<const char*>(png_buf), static_cast<std::streamsize>(png_len));
+    }
+  }
+  const std::string b64 =
+      copilot::base64_encode(static_cast<const uint8_t*>(png_buf), png_len);
+  mz_free(png_buf);
+  snap.deferred->send({
+      {"ok", true},
+      {"result",
+       {
+           {"surface", "gui"},
+           {"path", out_path},
+           {"width", fb_w},
+           {"height", fb_h},
+           {"base64_png", b64},
+       }},
+  });
+}
+
 void StudioApp::render_frame() {
+  // Drain live MCP copilot RPCs safely on the GUI main thread.
+  if (copilot_.is_running()) {
+    copilot_.update_session_id(ctx_.session.session_id());
+    copilot::SurfaceCopilotHooks hooks;
+    hooks.surface = "gui";
+    hooks.storage_root = ctx_.dao ? ctx_.dao->storage_root() : "";
+    hooks.project_id = ctx_.active_project.id;
+    hooks.project_name = ctx_.active_project.name;
+    hooks.dao = ctx_.dao.get();
+    hooks.jobs = &ctx_.jobs;
+    hooks.wb = &ctx_.workbench;
+    hooks.session = &ctx_.session;
+    hooks.get_focused_cell_id = [this]() { return ctx_.focused_cell_id; };
+    hooks.get_active_workspace = [this]() -> std::string {
+      switch (ctx_.active_workspace) {
+        case ui::WorkspaceId::Data: return "data";
+        case ui::WorkspaceId::Mosaic: return "mosaic";
+        case ui::WorkspaceId::Sweep: return "sweep";
+        case ui::WorkspaceId::Sbi: return "sbi";
+        case ui::WorkspaceId::Analyze: return "analyze";
+        case ui::WorkspaceId::Viz: return "viz";
+      }
+      return "session";
+    };
+    hooks.on_project_dirty = [this]() { ctx_.refresh_project_state(); };
+    hooks.on_toast = [this](const std::string& m) { ctx_.toast(m); };
+    hooks.on_ui_focus = [this](const nlohmann::json& p) {
+      if (p.contains("focus_cell_id") && p["focus_cell_id"].is_string()) {
+        const std::string cid = p["focus_cell_id"].get<std::string>();
+        if (!cid.empty()) {
+          ctx_.focused_cell_id = cid;
+          ctx_.scroll_to_cell_id = cid;
+          if (p.contains("active_scene_idx") && p["active_scene_idx"].is_number_integer()) {
+            if (auto* cell = ctx_.session.find_cell_mut(cid)) {
+              const int max_idx = std::max(0, static_cast<int>(cell->scenes.size()) - 1);
+              cell->active_scene_idx = std::clamp(p["active_scene_idx"].get<int>(), 0, max_idx);
+            }
+          }
+        }
+      }
+      if (p.contains("workspace") && p["workspace"].is_string()) {
+        std::string ws = p["workspace"].get<std::string>();
+        std::transform(ws.begin(), ws.end(), ws.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ws == "session" || ws == "viz") set_workspace(ui::WorkspaceId::Viz);
+        else if (ws == "data") set_workspace(ui::WorkspaceId::Data);
+        else if (ws == "mosaic") set_workspace(ui::WorkspaceId::Mosaic);
+        else if (ws == "sweep") set_workspace(ui::WorkspaceId::Sweep);
+        else if (ws == "sbi") set_workspace(ui::WorkspaceId::Sbi);
+        else if (ws == "analyze") set_workspace(ui::WorkspaceId::Analyze);
+      }
+      if (p.contains("show_left_sidebar") && p["show_left_sidebar"].is_boolean()) {
+        ctx_.show_left_sidebar = p["show_left_sidebar"].get<bool>();
+      }
+      if (p.contains("show_right_sidebar") && p["show_right_sidebar"].is_boolean()) {
+        ctx_.show_right_sidebar = p["show_right_sidebar"].get<bool>();
+      }
+      if (p.contains("show_queue") && p["show_queue"].is_boolean()) {
+        ctx_.show_queue_panel = p["show_queue"].get<bool>();
+      }
+      if (p.value("quit", false)) {
+        should_quit_ = true;
+      }
+    };
+    hooks.on_capture_snapshot =
+        [this](const nlohmann::json& p,
+               const std::shared_ptr<copilot::DeferredReply>& def) -> std::optional<nlohmann::json> {
+      if (pending_snapshot_ && pending_snapshot_->deferred) {
+        pending_snapshot_->deferred->send({{"ok", false}, {"error", "Superseded by newer snapshot."}});
+      }
+      pending_snapshot_ = PendingSnapshot{def, p.value("output_path", std::string{})};
+      return std::nullopt;
+    };
+    copilot_.drain_on_main_thread(
+        [&hooks](const std::string& m, const nlohmann::json& p,
+                 const std::shared_ptr<copilot::DeferredReply>& def) {
+          return copilot::dispatch_copilot_rpc(hooks, m, p, def);
+        });
+  }
+
   // Poll queue progress notices -> floating toast stack + optional OS desktop alerts
   const auto notices = ctx_.jobs.poll_notices();
   for (const auto& n : notices) {

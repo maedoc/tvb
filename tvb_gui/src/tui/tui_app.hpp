@@ -20,6 +20,7 @@
 #include <ftxui/screen/box.hpp>
 
 #include "../app/job_manager.hpp"
+#include "../copilot/copilot_server.hpp"
 #include "../core/datatypes.hpp"
 #include "../core/resource_monitor.hpp"
 #include "../dao/project_dao.hpp"
@@ -358,6 +359,8 @@ class TuiApp {
 
   // Lightweight GID caches (avoids SQLite/HDF5 reads per frame)
   mutable BrainAssetCache brain_cache_;
+  copilot::CopilotServer copilot_;
+  bool copilot_quit_requested_ = false;
   mutable std::unordered_map<std::string, std::vector<ParamPickerEntry>> sweep_params_cache_;
 
   // Telemetry & polling state

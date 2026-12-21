@@ -660,6 +660,7 @@ int main(int argc, char** argv) {
     glClearColor(bg.x, bg.y, bg.z, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    app.capture_pending_gl_snapshot(dw, dh);
     SDL_GL_SwapWindow(window);
   }
 

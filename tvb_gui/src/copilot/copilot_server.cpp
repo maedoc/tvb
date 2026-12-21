@@ -611,6 +611,11 @@ void CopilotServer::handle_client_socket(int client_fd) {
 
   {
     std::lock_guard<std::mutex> lk(queue_mtx_);
+    if (!running_.load(std::memory_order_acquire)) {
+      const std::string bad = "{\"ok\":false,\"error\":\"Copilot server shutting down\"}\n";
+      send_all(client_fd, bad.data(), bad.size());
+      return;
+    }
     pending_queue_.push(PendingRequest{method, params, deferred});
   }
   if (on_wakeup_) {

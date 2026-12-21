@@ -123,6 +123,7 @@ struct HeadlessBackend {
     session.poll_async_completions();
 
     if (method == "copilot.ui_status" || method == "copilot.ping") {
+      const auto qs = jobs.queue_snapshot();
       return {
           {"ok", true},
           {"result",
@@ -136,7 +137,14 @@ struct HeadlessBackend {
                {"active_branch_id", session.active_branch_id()},
                {"stale_count", session.stale_count()},
                {"running_jobs", session.running_or_queued_count()},
-               {"queue", jobs.queue_snapshot_json()},
+               {"queue",
+                {
+                    {"has_active", qs.has_active},
+                    {"active_title", qs.active_title},
+                    {"active_status", qs.active_status},
+                    {"active_progress_01", qs.active_progress_01},
+                    {"queued_count", qs.queued.size()},
+                }},
            }},
       };
     }
@@ -189,7 +197,7 @@ struct HeadlessBackend {
               {"doc", p.doc},
           });
         }
-        out.push_back({{"name", m.name}, {"n_svar", m.state_vars.size()}, {"params", std::move(ps)}});
+        out.push_back({{"name", m.name}, {"n_svar", m.svar_names.size()}, {"params", std::move(ps)}});
       }
       return {{"ok", true}, {"result", out}};
     }
