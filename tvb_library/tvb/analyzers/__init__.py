@@ -28,7 +28,11 @@ from tvb.analyzers.metric_variance_global import compute_variance_global_metric
 from tvb.analyzers.metric_kuramoto_index import compute_kuramoto_index_metric
 from tvb.analyzers.metric_proxy_metastability import compute_proxy_metastability_metric
 from tvb.analyzers.metric_variance_of_node_variance import compute_variance_of_node_variance_metric
-from tvb.analyzers import complexity, control, fcd, fmri_balloon, phase_synchrony, spectral, waves
+from tvb.analyzers import complexity, control, fcd, fmri_balloon, gsp_evoked, phase_synchrony, spectral, waves
+from tvb.analyzers.gsp_evoked import (
+    compute_structural_decoupling_index,
+    extract_ccep_n1_latency,
+)
 from tvb.analyzers.complexity import (
     compute_fluidity,
     compute_lzc,
@@ -85,6 +89,7 @@ __all__ = [
     'control',
     'fcd',
     'fmri_balloon',
+    'gsp_evoked',
     'phase_synchrony',
     'spectral',
     'waves',
@@ -106,6 +111,7 @@ __all__ = [
     'compute_plv',
     'compute_proxy_metastability_metric',
     'compute_spectral_entropy',
+    'compute_structural_decoupling_index',
     'compute_sw_fcd',
     'compute_variance_global_metric',
     'compute_variance_of_node_variance_metric',
@@ -118,6 +124,7 @@ __all__ = [
     'time_reversal_asymmetry',
     'detrend_one_over_f',
     'fcd_ks_distance',
+    'extract_ccep_n1_latency',
     'local_kuramoto_order',
     'amplitude_turbulence',
     'information_cascade',

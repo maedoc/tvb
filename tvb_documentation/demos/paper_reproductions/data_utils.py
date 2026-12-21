@@ -31,6 +31,7 @@ import pathlib
 import re
 import shutil
 import struct
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -122,16 +123,35 @@ def cache_dir(subdir: str = "") -> pathlib.Path:
     return target
 
 
-def ensure_file(url: str, dest: pathlib.Path, timeout: int = 120) -> pathlib.Path:
-    """Download *url* to *dest* atomically with timeout if missing or empty."""
+def ensure_file(
+    url: str,
+    dest: pathlib.Path,
+    timeout: int = 120,
+    user_agent: str = "tvb-paper-reproductions/1.0",
+) -> pathlib.Path:
+    """Download *url* to *dest* atomically with ``curl`` fallback if blocked."""
     if dest.exists() and dest.stat().st_size > 0:
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "tvb-paper-reproductions/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as out:
-            shutil.copyfileobj(resp, out)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as out:
+                shutil.copyfileobj(resp, out)
+        except (urllib.error.HTTPError, urllib.error.URLError):
+            cmd = [
+                "curl",
+                "-fsSL",
+                "--max-time",
+                str(timeout),
+                "-A",
+                user_agent,
+                "-o",
+                str(tmp),
+                url,
+            ]
+            subprocess.run(cmd, check=True)
         tmp.replace(dest)
     except Exception:
         if tmp.exists():

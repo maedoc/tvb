@@ -22,6 +22,7 @@
 
 __all__ = [
     "data_utils",
+    "neuro_io",
     "lorenzi2025",
     "mindlin2026",
     "forrester2024",
@@ -62,4 +63,16 @@ __all__ = [
     "pascoa2023",
     "idesis2024",
     "momi2023",
+    "shafiei2020",
+    "preti2019",
+    "gao2020",
+    "van_blooijs2023",
+    "huang2026",
+    "hansen2022",
+    "lariviere2022",
+    "ito2020",
+    "zamani_esfahlani2022",
+    "shafiei2023",
+    "alamia2019",
+    "peters2020",
 ]
