@@ -1220,6 +1220,7 @@ def _lower_classic_simulator(
         "any_multirate": False,
         "classic_prehistory": _extract_classic_prehistory(sim),
         "preserve_modes_in_obs": True,
+        "cur_step": cur_step,
     }
 
 

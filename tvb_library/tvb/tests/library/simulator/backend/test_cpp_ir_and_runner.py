@@ -3292,3 +3292,141 @@ def test_stochastic_simulation_history_h5_round_trip(tmp_path):
         sim_ir_unsplit.integrator.noise.random_stream.get_state(),
         msg="Framework H5 final RNG state vs unsplit IR",
     )
+
+
+def test_reshape_nsig_for_broadcast_axis_precedence():
+    """_reshape_nsig_for_broadcast must preserve n_svar > n_nodes > n_modes precedence on equal dims."""
+    from tvb.simulator.backend.cpp import _ir_lowering_network as iln
+    from tvb.simulator.mosaic import simulator as msim
+
+    nsig_1d = np.array([0.0, 1.0], dtype=np.float32)
+    out_sn = iln._broadcast_nsig_array(nsig_1d, 2, 2, 1)
+    np.testing.assert_array_equal(out_sn[:, :, 0], np.array([[0.0, 0.0], [1.0, 1.0]], dtype=np.float32))
+
+    out_sm = iln._broadcast_nsig_array(nsig_1d, 2, 3, 2)
+    np.testing.assert_array_equal(out_sm[0], np.zeros((3, 2), dtype=np.float32))
+    np.testing.assert_array_equal(out_sm[1], np.ones((3, 2), dtype=np.float32))
+
+    out_nm = iln._broadcast_nsig_array(nsig_1d, 3, 2, 2)
+    np.testing.assert_array_equal(out_nm[:, 0, :], np.zeros((3, 2), dtype=np.float32))
+    np.testing.assert_array_equal(out_nm[:, 1, :], np.ones((3, 2), dtype=np.float32))
+
+    nsig_2d = np.array([[0.0, 1.0], [2.0, 3.0]], dtype=np.float32)
+    out_2d = iln._broadcast_nsig_array(nsig_2d, 2, 2, 2)
+    expected_2d = np.broadcast_to(nsig_2d[:, :, None], (2, 2, 2))
+    np.testing.assert_array_equal(out_2d, expected_2d)
+
+    # Public Mosaic Simulator with n_svar == n_nodes == 2 applies nsig=[0, 1] to svar W (not node 1)
+    m = models.Generic2dOscillator(variables_of_interest=("V", "W"))
+    sn = Subnetwork(
+        name="g2d",
+        model=m,
+        nnodes=2,
+        scheme=integrators.EulerStochastic(
+            dt=0.1,
+            noise=noise.Additive(nsig=np.array([0.0, 1.0]), noise_seed=7),
+        ),
+    )
+    sim = msim.Simulator(
+        nets=NetworkSet(subnets=[sn]),
+        monitors=[monitors.Raw()],
+        simulation_length=0.5,
+        backend="cpp",
+    ).configure()
+    sim_det = msim.Simulator(
+        nets=NetworkSet(
+            subnets=[
+                Subnetwork(
+                    name="g2d",
+                    model=models.Generic2dOscillator(variables_of_interest=("V", "W")),
+                    nnodes=2,
+                    scheme=integrators.EulerDeterministic(dt=0.1),
+                )
+            ]
+        ),
+        monitors=[monitors.Raw()],
+        simulation_length=0.5,
+        backend="cpp",
+    ).configure()
+    ic = np.full((2, 2, 1), 0.1, dtype=np.float64)
+    _, y_stoch = sim.run(initial_conditions=[ic.copy()])[0]
+    _, y_det = sim_det.run(initial_conditions=[ic.copy()])[0]
+    # At step 0, V has zero direct noise so both nodes match deterministic Euler identically
+    np.testing.assert_allclose(y_stoch[0, 0, :, 0], y_det[0, 0, :, 0], rtol=1e-6, atol=1e-6)
+    assert np.all(np.abs(y_stoch[0, 1, :, 0] - y_det[0, 1, :, 0]) > 1e-3)
+
+
+def test_export_classic_history_large_uint64_abs_step():
+    """export_classic_history must use overflow-free uint64 modulo matching set_initial_history."""
+    b = ir.MosaicBuilder()
+    b.add_region_subnet("r", "Linear", n_nodes=2, dt=0.1, integrator=ir.IntegratorKind.Heun)
+    b.connect_dense(
+        "p", 0, 0,
+        np.array([[0.0, 0.5], [0.5, 0.0]], dtype=np.float32),
+        np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32),
+        cv=1.0,
+    )
+    b.add_monitor_raw(period=0.1)
+    built = b.build()
+    runner = ir.IrRunner(built.compiled, built.plan)
+    n_hc = len(built.compiled.subnets[0].hist_cvars)
+    n_svar = built.compiled.subnets[0].n_svar
+    hist = np.arange(3 * n_hc * 2, dtype=np.float32).reshape(3, n_hc, 2, 1)
+    cur = np.zeros((n_svar, 2, 1), dtype=np.float32)
+
+    for abs_step in (5, 1 << 63, (1 << 63) + 1, (1 << 63) + 10):
+        runner.reset()
+        runner.set_initial_history(0, hist, cur, abs_step=abs_step, classic_circular=True)
+        out = runner.export_classic_history(0, 3)
+        np.testing.assert_array_equal(out, hist)
+
+
+def test_mosaic_builder_preserves_multicvar_same_model_channels():
+    """MosaicBuilder::connect_dense must wire all cvar slots for same-model multi-cvar projections."""
+    from tvb.datatypes import connectivity
+    from tvb.simulator import coupling, simulator
+
+    w = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32)
+    lengths = np.zeros((2, 2), dtype=np.float32)
+    conn = connectivity.Connectivity(
+        weights=w.astype(np.float64),
+        tract_lengths=lengths.astype(np.float64),
+        region_labels=np.array(["A", "B"]),
+        centres=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        speed=np.array([1.0]),
+    )
+    conn.configure()
+    init_st = np.array([[[0.1], [-0.2]], [[0.3], [-0.1]]], dtype=np.float64)
+    sim = simulator.Simulator(
+        model=models.SupHopf(),
+        connectivity=conn,
+        coupling=coupling.Linear(a=np.array([1.0]), b=np.array([0.0])),
+        integrator=integrators.HeunDeterministic(dt=0.05),
+        monitors=(monitors.Raw(),),
+        simulation_length=0.5,
+    ).configure()
+    sim.current_state[:] = init_st
+    sim.history.buffer[:] = init_st[None, :, :, :]
+    init_hist_f32 = sim.history.buffer.astype(np.float32).copy()
+    init_st_f32 = init_st.astype(np.float32).copy()
+
+    mb = ir.MosaicBuilder()
+    s0 = mb.add_region_subnet("sh", "SupHopf", 2, 0.05, integrator=ir.IntegratorKind.Heun)
+    mb.connect_dense(
+        "p", s0, s0, w.ravel(), lengths.ravel(), 1.0,
+        coupling=ir.CouplingKind.Linear, coupling_params=[1.0, 0.0],
+    )
+    mb.add_monitor_raw(0.0)
+    built = mb.build()
+    chans = [(list(c.src_cvars), c.tgt_cvar, c.tgt_state_cvar) for c in built.network.projections[0].channels]
+    assert chans == [([0], 0, 0), ([1], 1, 1)]
+    assert list(built.compiled.subnets[0].hist_cvars) == [0, 1]
+
+    r_mb = ir.IrRunner(built.compiled, built.plan)
+    r_mb.set_initial_history(0, init_hist_f32, init_st_f32, 0, hist_is_cvars_only=True, classic_circular=True)
+    r_mb.run(10)
+    sim.run(simulation_length=0.5)
+    np.testing.assert_allclose(np.asarray(r_mb.state(0)), sim.current_state, rtol=1e-5, atol=1e-5)
+
+
+

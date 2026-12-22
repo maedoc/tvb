@@ -1055,10 +1055,10 @@ class ParamLayout(ReprHTMLMixin):
             cv0 = float(np.asarray(fp.initial, dtype=np.float64).ravel()[0]) if fp.initial is not None else cvs[0]
             if mutate_net_spec:
                 projs_list = list(self.net_spec.projections)
-                for pi_t in target_pis:
+                for pi_t, cv_base in zip(target_pis, cvs):
                     pr_t = projs_list[pi_t]
                     pr_t.delay_interp = _ir.DelayInterp.CubicHermite
-                    pr_t.cv_min = _resolve_cv_min(fp, cv0, default_cv_min)
+                    pr_t.cv_min = _resolve_cv_min(fp, cv_base, default_cv_min)
                     projs_list[pi_t] = pr_t
                 self.net_spec.projections = projs_list
             return _ResolvedSlot(

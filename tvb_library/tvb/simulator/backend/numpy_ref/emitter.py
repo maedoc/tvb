@@ -1475,8 +1475,10 @@ def _emit_global_monitors_step(ctx: SimpleNamespace, need_post_aff: bool) -> Non
         sfx = "_post" if need_post_aff else ""
         c_names = ", ".join(f"c_{s['name']}{sfx}" for s in ctx.subs)
         lines.append(f"        c_obs = observe_coupling({c_names})")
+    cur_step = int(ctx.net.get("cur_step", 0))
+    step_var = f"(step + {cur_step})" if cur_step else "step"
     for m in ctx.mons:
-        m["step_var"] = "step"
+        m["step_var"] = step_var
         lines.extend(_emit_monitor_loop_lines(m, f"m{m['idx']}", "obs", "c_obs", "DT0", ctx.subs, ctx.net, "        "))
 
 

@@ -776,11 +776,11 @@ std::vector<float> IrRunner::export_classic_history(int si, int n_time) const {
     const uint64_t Hm1 = static_cast<uint64_t>(sn.H_cap - 1u);
     const float *ring = hist_rings_[s].data();
 
+    const uint64_t nt = static_cast<uint64_t>(n_time);
+    const uint64_t r_s = cur_s % nt;
     for (int d = 0; d < n_time; ++d) {
-      int64_t c_slot = (static_cast<int64_t>(cur_s) -
-                        static_cast<int64_t>(d)) %
-                       static_cast<int64_t>(n_time);
-      if (c_slot < 0) c_slot += static_cast<int64_t>(n_time);
+      const uint64_t r_d = static_cast<uint64_t>(d) % nt;
+      const uint64_t c_slot = (r_s >= r_d) ? (r_s - r_d) : (nt - (r_d - r_s));
       const uint32_t ring_slot = static_cast<uint32_t>(
           (cur_s - 1u - static_cast<uint64_t>(d)) & Hm1);
       float *t_dst = out.data() + static_cast<size_t>(c_slot) * t_stride;

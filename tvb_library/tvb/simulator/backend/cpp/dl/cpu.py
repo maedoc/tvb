@@ -604,10 +604,12 @@ def _op_hazard_nll(a, static, arena: np.ndarray, mf, out, dt: type) -> None:
     mode, acc, scale = mode_acc & 1, (mode_acc & O.ACC) != 0, dt(O.bits_f(sc_b))
     z = arena[oz : oz + B * T].reshape(B, T)
     obs_pair = arena[oobs : oobs + 2 * B].reshape(B, 2)
-    t_obs_i = np.round(obs_pair[:, 0]).astype(np.int64)
+    t_raw = obs_pair[:, 0]
+    finite_t = np.isfinite(t_raw)
+    t_obs_f = np.where(finite_t, np.rint(np.where(finite_t, t_raw, 0.0)), -1.0)
     censored = obs_pair[:, 1] > 0.5
-    valid_row = t_obs_i >= 0
-    t_end = np.clip(t_obs_i, 0, max(0, T - 1))[:, None]
+    valid_row = t_obs_f >= 0.0
+    t_end = np.clip(np.where(valid_row, t_obs_f, 0.0), 0.0, float(max(0, T - 1))).astype(np.int64)[:, None]
     t_idx = np.arange(T)[None, :]
     before_end = valid_row[:, None] & (t_idx < t_end)
     at_end = valid_row[:, None] & (t_idx == t_end)

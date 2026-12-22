@@ -361,22 +361,24 @@ def _check_classic_stimulus_hooks(stim) -> Optional[str]:
 
 def _reshape_nsig_for_broadcast(arr: np.ndarray, n_svar: int, n_nodes: int, n_modes: int) -> np.ndarray:
     if arr.ndim == 1:
-        shape_map = {
-            n_svar: (n_svar, 1, 1),
-            n_nodes: (1, n_nodes, 1),
-            n_modes: (1, 1, n_modes),
-        }
-        new_shape = shape_map.get(arr.shape[0])
-        return arr.reshape(new_shape) if new_shape is not None else arr
-    if arr.ndim == 2:
-        shape_map_2d = {
-            (n_svar, n_nodes): (n_svar, n_nodes, 1),
-            (n_svar, 1): (n_svar, 1, 1),
-            (1, n_nodes): (1, n_nodes, 1),
-            (n_nodes, n_modes): (1, n_nodes, n_modes),
-        }
-        new_shape = shape_map_2d.get(arr.shape)
-        return arr.reshape(new_shape) if new_shape is not None else arr
+        candidates = (
+            (n_svar, (n_svar, 1, 1)),
+            (n_nodes, (1, n_nodes, 1)),
+            (n_modes, (1, 1, n_modes)),
+        )
+        for length, new_shape in candidates:
+            if arr.shape[0] == length:
+                return arr.reshape(new_shape)
+    elif arr.ndim == 2:
+        candidates_2d = (
+            ((n_svar, n_nodes), (n_svar, n_nodes, 1)),
+            ((n_svar, 1), (n_svar, 1, 1)),
+            ((1, n_nodes), (1, n_nodes, 1)),
+            ((n_nodes, n_modes), (1, n_nodes, n_modes)),
+        )
+        for shape_key, new_shape in candidates_2d:
+            if arr.shape == shape_key:
+                return arr.reshape(new_shape)
     return arr
 
 

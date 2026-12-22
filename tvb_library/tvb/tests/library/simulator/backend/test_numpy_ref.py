@@ -1171,3 +1171,42 @@ def test_numpy_ref_compare_cpp_classic_respects_initial_conditions():
     np.testing.assert_array_equal(sim.current_state, orig_state)
     np.testing.assert_array_equal(sim.history.buffer, orig_hist)
 
+
+def test_numpy_ref_classic_multistep_ic_step_offset():
+    """Classic Simulator with multi-step initial_conditions (cur_step > 0) must preserve monitor step offset."""
+    conn = Connectivity(
+        weights=np.array([[0.0, 0.3, 0.7], [0.5, 0.0, 0.2], [0.1, 0.9, 0.0]]),
+        tract_lengths=np.array([[0.0, 1.0, 2.0], [1.0, 0.0, 3.0], [2.0, 3.0, 0.0]]),
+        speed=np.array([10.0]),
+        region_labels=np.array(["a", "b", "c"]),
+        centres=np.zeros((3, 3)),
+    )
+    conn.configure()
+    ic = np.ones((4, 2, 3, 1)) * np.arange(4)[:, None, None, None] * 0.1
+
+    def make_sim(backend):
+        return classic_sim.Simulator(
+            model=models.Generic2dOscillator(),
+            connectivity=conn,
+            coupling=classic_coupling.Linear(a=np.array([0.05])),
+            integrator=integrators.EulerDeterministic(dt=0.1),
+            monitors=(monitors.Raw(), monitors.TemporalAverage(period=0.2)),
+            initial_conditions=ic.copy(),
+            simulation_length=0.5,
+            backend=backend,
+        ).configure()
+
+    sim_py = make_sim("python")
+    assert sim_py.current_step == 3
+    outs_gen = run(sim_py)
+    outs_py = sim_py.run(simulation_length=0.5)
+    for (t_g, y_g), (t_p, y_p) in zip(outs_gen, outs_py):
+        np.testing.assert_allclose(t_g, t_p, rtol=1e-7, atol=1e-9)
+        assert y_g.shape == y_p[..., 0].shape
+        np.testing.assert_allclose(y_g, y_p[..., 0], rtol=1e-6, atol=1e-9)
+
+    if has_cpp():
+        rep = compare_cpp(make_sim("cpp"), isolated=False, also_python=True)
+        assert rep.passed, rep.summary()
+
+

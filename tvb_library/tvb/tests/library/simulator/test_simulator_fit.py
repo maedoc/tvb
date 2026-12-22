@@ -2536,3 +2536,62 @@ def test_linearized_larter_breakspear_qv_saturation_and_model_info_cvar():
         _build_c_lc_arrays(x_lb, info_lb, w_lb, lc_lb, [0], 1.0, 1.0, 0.0, p_arr=None)
 
 
+def test_fit_bare_cv_alias_cv_min_and_horizon_matches_projection_cv():
+    """Bare 'cv' alias must pass positive baseline projection cv to _resolve_cv_min like '<proj>.cv'."""
+    import warnings
+    from tvb.simulator import coupling, integrators, models, monitors
+    from tvb.simulator.fit import FitParameter, FitProblem, TrajectoryTarget
+    from tvb.simulator.simulator import Simulator
+
+    conn = connectivity.Connectivity(
+        weights=np.array([[0.0, 1.0, 0.5], [1.0, 0.0, 0.8], [0.5, 0.8, 0.0]]),
+        tract_lengths=np.array([[0.0, 10.0, 20.0], [10.0, 0.0, 15.0], [20.0, 15.0, 0.0]]),
+        speed=np.array([10.0]),
+        centres=np.zeros((3, 3)),
+        region_labels=np.array(["A", "B", "C"]),
+    )
+    conn.configure()
+    sim = Simulator(
+        model=models.Generic2dOscillator(),
+        connectivity=conn,
+        coupling=coupling.Linear(a=np.array([0.05])),
+        integrator=integrators.HeunDeterministic(dt=0.5),
+        monitors=(monitors.Raw(),),
+        simulation_length=10.0,
+    ).configure()
+    obs = np.zeros((10, 1, 3, 1))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        p_bare = FitProblem(
+            sim,
+            params=[
+                FitParameter("cv", initial=0.0, positive=True),
+                FitParameter("connectivity.lengths", bounds=(0.0, 50.0)),
+            ],
+            targets=[TrajectoryTarget(obs)],
+            n_steps=10,
+        )
+        p_proj = FitProblem(
+            sim,
+            params=[
+                FitParameter("connectivity.cv", initial=0.0, positive=True),
+                FitParameter("connectivity.lengths", bounds=(0.0, 50.0)),
+            ],
+            targets=[TrajectoryTarget(obs)],
+            n_steps=10,
+        )
+        assert p_bare.net_spec.projections[0].cv_min == pytest.approx(p_proj.net_spec.projections[0].cv_min)
+        assert p_bare.net_spec.subnets[0].min_horizon == p_proj.net_spec.subnets[0].min_horizon
+        assert p_bare.net_spec.projections[0].cv_min > 0.0
+
+        # Negative initial with explicit positive=True must not produce negative cv_min
+        p_neg = FitProblem(
+            sim,
+            params=[FitParameter("cv", initial=-1.0, positive=True)],
+            targets=[TrajectoryTarget(obs)],
+            n_steps=10,
+        )
+        assert p_neg.net_spec.projections[0].cv_min > 0.0
+
+
+

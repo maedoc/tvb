@@ -32,6 +32,7 @@ IndependentComponents datatype.
 
 """
 
+import warnings
 import numpy
 import tvb.datatypes.mode_decompositions as mode_decompositions
 from tvb.analyzers.ica_algorithm import fastica
@@ -79,6 +80,10 @@ def compute_ica_decomposition(time_series, n_components):
                " number of components to extract.")
         msg %= n_time, n_comp
         raise ValueError(msg)
+
+    if n_comp > n_node:
+        n_components = n_comp = n_node
+        warnings.warn('n_components is too large: it will be set to %s' % n_comp)
 
     # ICA operates on matrices, here we perform for all state variables and modes
     W = numpy.zeros((n_comp, n_comp, n_svar, n_mode))  # unmixing

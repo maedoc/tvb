@@ -1477,3 +1477,21 @@ def test_compute_prc_closed_physical_orbit_near_unit_period():
         assert prc_norm_open.invariant_error < 1e-6
         np.testing.assert_allclose(prc_norm_open.z_phase, z_exact, atol=1e-5, rtol=1e-5)
 
+
+def test_compute_prc_half_open_physical_orbit_near_unit_span():
+    """Half-open physical orbits [0, period) with t_span ~= 1.0 must close onto period instead of stretching."""
+    a_val = 0.5
+    r_amp = math.sqrt(a_val)
+    for period, n_pts in ((1.05, 21), (1.01, 101)):
+        omega_val = 2.0 * math.pi / period
+        sh = models.SupHopf(a=np.array([a_val]), omega=np.array([omega_val]))
+        t_open = np.linspace(0.0, period, n_pts, endpoint=False)
+        u_open = np.column_stack([r_amp * np.cos(omega_val * t_open), r_amp * np.sin(omega_val * t_open)])
+        prc_open = compute_prc(sh, (t_open, u_open, period), n_grid=65)
+        u_exact = np.column_stack([r_amp * np.cos(prc_open.phase), r_amp * np.sin(prc_open.phase)])
+        z_exact = np.column_stack([-np.sin(prc_open.phase) / r_amp, np.cos(prc_open.phase) / r_amp])
+        assert prc_open.invariant_error < 1e-6
+        np.testing.assert_allclose(prc_open.u, u_exact, atol=1e-3, rtol=1e-3)
+        np.testing.assert_allclose(prc_open.z_phase, z_exact, atol=1e-3, rtol=1e-3)
+
+

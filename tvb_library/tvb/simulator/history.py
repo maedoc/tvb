@@ -143,6 +143,7 @@ class BaseHistory(StaticAttr):
             # TODO refactor to backend
             initial_conditions = initial_conditions.reshape((-1, ) + initial_conditions.shape[-3:])
             sim.current_state = initial_conditions[-1].copy()
+            sim.integrator.bound_and_clamp(sim.current_state)
         else:
             sim.current_state = history[sim.current_step % sim.connectivity.horizon].copy()
         sim.log.info('initial state has shape %r' % (sim.current_state.shape, ))

@@ -129,3 +129,19 @@ def test_independent_components_compute_mixing_matrix_inverts_unmixing():
     numpy.testing.assert_allclose(A_got @ S_got.T, X_centered.T, rtol=1e-10, atol=1e-10)
 
 
+def test_analyzers_ica_clamps_n_components_to_n_node():
+    """compute_ica_decomposition must clamp n_components to n_node when n_node < n_components <= n_time."""
+    import pytest
+    from tvb.analyzers.ica import compute_ica_decomposition
+
+    rng = numpy.random.default_rng(0)
+    ts = time_series.TimeSeries(data=rng.standard_normal((20, 1, 3, 1)), sample_period=1.0)
+    with pytest.warns(UserWarning, match="n_components is too large"):
+        ic = compute_ica_decomposition(ts, n_components=5)
+    assert ic.n_components == 3
+    assert ic.unmixing_matrix.shape == (3, 3, 1, 1)
+    assert ic.prewhitening_matrix.shape == (3, 3, 1, 1)
+    assert ic.component_time_series.shape == (20, 3, 1, 1)
+
+
+

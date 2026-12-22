@@ -304,3 +304,68 @@ def test_history_surface_short_initial_conditions_padding():
     numpy.testing.assert_allclose(sim1.history.buffer[0], 1.5)
     assert not numpy.allclose(sim1.history.buffer[1:], 1.5)
 
+
+def test_history_surface_initial_conditions_bounded_and_clamped():
+    """Explicit surface initial_conditions must be bounded and clamped on sim.current_state."""
+    from tvb.datatypes.cortex import Cortex
+    from tvb.datatypes.region_mapping import RegionMapping
+    from tvb.datatypes.surfaces import CorticalSurface
+    from tvb.simulator.integrators import HeunDeterministic
+    from tvb.simulator.models.oscillator import Generic2dOscillator
+    from tvb.simulator.models.wong_wang import ReducedWongWang
+
+    conn = Connectivity(
+        weights=numpy.array([[0.0, 1.0], [1.0, 0.0]]),
+        tract_lengths=numpy.array([[0.0, 3.0], [3.0, 0.0]]),
+        region_labels=numpy.array(["A", "B"]),
+        centres=numpy.zeros((2, 3)),
+    )
+    conn.configure()
+    surf = CorticalSurface(
+        vertices=numpy.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        triangles=numpy.array([[0, 1, 2], [0, 1, 3]]),
+    )
+    surf.configure()
+    rm = RegionMapping(array_data=numpy.array([0, 0, 1, 1]), surface=surf, connectivity=conn)
+    rm.configure()
+    ctx = Cortex(region_mapping_data=rm, coupling_strength=numpy.array([0.0]))
+    ctx.configure()
+
+    # 1. Out-of-bounds short vertex IC and long (>= horizon) vertex IC, plus region-level IC
+    for ic in (
+        numpy.full((1, 1, 4, 1), -5.0),
+        numpy.full((5, 1, 4, 1), -5.0),
+        numpy.full((1, 1, 2, 1), -5.0),
+    ):
+        numpy.random.seed(0)
+        ic_orig = ic.copy()
+        sim = Simulator(
+            model=ReducedWongWang(),
+            connectivity=conn,
+            surface=ctx,
+            integrator=HeunDeterministic(dt=0.5),
+            monitors=(Raw(),),
+            initial_conditions=ic,
+            backend="python",
+        ).configure()
+        numpy.testing.assert_allclose(sim.current_state, 0.0)
+        numpy.testing.assert_array_equal(ic, ic_orig)
+
+    # 2. Clamped state variable must be applied to sim.current_state as well as history
+    sim_clamp = Simulator(
+        model=Generic2dOscillator(),
+        connectivity=conn,
+        surface=ctx,
+        integrator=HeunDeterministic(
+            dt=0.5,
+            clamped_state_variable_indices=numpy.array([0]),
+            clamped_state_variable_values=numpy.array([0.25]),
+        ),
+        monitors=(Raw(),),
+        initial_conditions=numpy.full((1, 2, 4, 1), 9.0),
+        backend="python",
+    ).configure()
+    numpy.testing.assert_allclose(sim_clamp.history.buffer[0, 0], 0.25)
+    numpy.testing.assert_allclose(sim_clamp.current_state[0], 0.25)
+
+

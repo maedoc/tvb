@@ -38,6 +38,14 @@ namespace tvb {
 
 namespace detail {
 
+static int checked_pair_space_out(size_t n_pairs_eff) {
+  if (n_pairs_eff > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw std::overflow_error(
+        "resolve_feature_layout: n_pairs_eff exceeds INT_MAX");
+  }
+  return static_cast<int>(n_pairs_eff);
+}
+
 FeatureLayout resolve_feature_layout(
     const std::string &name, int order, int n_sp_eff, size_t n_pairs_eff,
     size_t ns_eff, size_t ng, int max_welch_nfreq, int max_welch_nsel,
@@ -99,7 +107,7 @@ FeatureLayout resolve_feature_layout(
   } else if (canon == "spectral_coherence") {
     fl.n_components = max_welch_nsel;
     fl.n_freq = max_welch_nsel;
-    fl.n_space_out = static_cast<int>(n_pairs_eff);
+    fl.n_space_out = checked_pair_space_out(n_pairs_eff);
     fl.is_pair_feature = true;
     fl.per_win = checked_mul(
         static_cast<size_t>(max_welch_nsel),
@@ -109,7 +117,7 @@ FeatureLayout resolve_feature_layout(
   } else if (canon == "fc_tril" || canon == "fc_fisher_z" ||
              canon == "band_coherence") {
     fl.n_components = 1;
-    fl.n_space_out = static_cast<int>(n_pairs_eff);
+    fl.n_space_out = checked_pair_space_out(n_pairs_eff);
     fl.is_pair_feature = true;
     fl.per_win = checked_mul(ng, n_pairs_eff,
                              "resolve_feature_layout: pair feat per_win");

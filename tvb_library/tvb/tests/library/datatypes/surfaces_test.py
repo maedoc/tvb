@@ -259,3 +259,11 @@ class TestSurfaces(BaseTestCase):
         )
         numpy.testing.assert_allclose(s1.triangle_angles.sum(axis=1), numpy.pi)
         numpy.testing.assert_allclose(s2.vertex_normals, s1.vertex_normals)
+
+    def test_cortex_from_file_without_region_mapping_file(self):
+        pytest.importorskip("tvb_data")
+        dt = Cortex.from_file(region_mapping_file=None)
+        assert isinstance(dt, Cortex)
+        assert isinstance(dt.region_mapping_data, RegionMapping)
+        assert dt.region_mapping_data.surface.vertices.shape == (16384, 3)
+
