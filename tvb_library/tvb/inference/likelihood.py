@@ -509,8 +509,11 @@ def _rhat_basic(x: np.ndarray) -> float:
     n = x.shape[1]
     if n < 2:
         return float("nan")
-    within = float(np.mean(np.var(x, axis=1, ddof=1)))
-    between = float(n * np.var(np.mean(x, axis=1), ddof=1))
+    is_const = np.all(x == x[:, :1], axis=1)
+    cmeans = np.where(is_const, x[:, 0], np.mean(x, axis=1))
+    cvars = np.where(is_const, 0.0, np.var(x, axis=1, ddof=1))
+    within = float(np.mean(cvars))
+    between = float(n * np.var(cmeans, ddof=1))
     if not math.isfinite(within) or within <= 0.0:
         return float("nan")
     return math.sqrt((between / within + n - 1.0) / n)

@@ -195,6 +195,8 @@ class Cortex(HasTraits):
             result.region_mapping_data = region_mapping.RegionMapping.from_file(region_mapping_file)
 
         if source_file is not None:
+            if region_mapping_file is None:
+                result.region_mapping_data = region_mapping.RegionMapping()
             result.region_mapping_data.surface = surfaces.CorticalSurface.from_file(source_file)
 
         if local_connectivity_file is not None:

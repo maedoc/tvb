@@ -280,3 +280,20 @@ def test_mcmc_diagnostics_reject_unknown_backend_and_empty_dims():
             for fn in (rhat, ess_bulk, ess_tail):
                 with pytest.raises(ValueError):
                     fn(arr_bad, backend=backend)
+
+
+def test_rhat_constant_half_chains_return_nan_cpp_numpy_parity():
+    """Constant-per-half-chain (stuck) draws have zero exact within-chain variance and must yield NaN."""
+    backends = ["numpy"] + (["cpp"] if _has_cpp_infer() else [])
+    cases = [
+        np.stack([np.full((n, 1), -1.0), np.full((n, 1), 1.0)], axis=0)
+        for n in (12, 14, 16, 18, 100)
+    ] + [
+        np.concatenate([np.full((1, h, 1), -1.0), np.full((1, h, 1), 1.0)], axis=1)
+        for h in (6, 7, 8)
+    ]
+    for chains in cases:
+        for backend in backends:
+            val = rhat(chains, backend=backend)
+            assert np.all(np.isnan(val)), f"rhat(shape={chains.shape}, backend={backend}) returned {val}"
+

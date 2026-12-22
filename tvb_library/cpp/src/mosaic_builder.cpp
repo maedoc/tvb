@@ -453,19 +453,6 @@ size_t MosaicBuilder::connect_csr(const std::string &name, int src_subnet,
           ? tgt_mi->cvar_indices[0]
           : 0;
 
-  ChannelSpec ch;
-  if ((coupling == CouplingKind::SigmoidalJansenRit ||
-       coupling == CouplingKind::PreSigmoidalClassicDynamic ||
-       coupling == CouplingKind::PreSigmoidalMosaicDynamic) &&
-      src_mi != nullptr && src_mi->cvar_indices.size() >= 2u) {
-    ch.src_cvars = {src_mi->cvar_indices[0], src_mi->cvar_indices[1]};
-  } else {
-    ch.src_cvars = {src_cvar0};
-  }
-  ch.tgt_cvar = 0;
-  ch.target_scale = 1.0f;
-  ch.tgt_state_cvar = tgt_cvar0;
-
   ProjectionSpec proj;
   proj.name = name;
   proj.src_subnet = src_subnet;
@@ -479,7 +466,39 @@ size_t MosaicBuilder::connect_csr(const std::string &name, int src_subnet,
   proj.coupling_kind = coupling;
   proj.coupling_params = std::move(eff_cparams);
   proj.scale = scale;
-  proj.channels.push_back(std::move(ch));
+
+  const bool is_multi_src_cfun =
+      (coupling == CouplingKind::SigmoidalJansenRit ||
+       coupling == CouplingKind::PreSigmoidalClassicDynamic ||
+       coupling == CouplingKind::PreSigmoidalMosaicDynamic);
+  if (is_multi_src_cfun && src_mi != nullptr &&
+      src_mi->cvar_indices.size() >= 2u) {
+    ChannelSpec ch;
+    ch.src_cvars = {src_mi->cvar_indices[0], src_mi->cvar_indices[1]};
+    ch.tgt_cvar = 0;
+    ch.target_scale = 1.0f;
+    ch.tgt_state_cvar = tgt_cvar0;
+    proj.channels.push_back(std::move(ch));
+  } else if (!is_multi_src_cfun && src_mi != nullptr && tgt_mi != nullptr &&
+             src_mi->id == tgt_mi->id &&
+             src_mi->cvar_indices.size() == tgt_mi->cvar_indices.size() &&
+             tgt_mi->cvar_indices.size() > 1u) {
+    for (size_t ci = 0; ci < tgt_mi->cvar_indices.size(); ++ci) {
+      ChannelSpec ch;
+      ch.src_cvars = {src_mi->cvar_indices[ci]};
+      ch.tgt_cvar = static_cast<int>(ci);
+      ch.target_scale = 1.0f;
+      ch.tgt_state_cvar = tgt_mi->cvar_indices[ci];
+      proj.channels.push_back(std::move(ch));
+    }
+  } else {
+    ChannelSpec ch;
+    ch.src_cvars = {src_cvar0};
+    ch.tgt_cvar = 0;
+    ch.target_scale = 1.0f;
+    ch.tgt_state_cvar = tgt_cvar0;
+    proj.channels.push_back(std::move(ch));
+  }
 
   spec_.projections.push_back(std::move(proj));
   return spec_.projections.size() - 1u;

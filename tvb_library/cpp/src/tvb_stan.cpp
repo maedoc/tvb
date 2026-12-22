@@ -102,6 +102,17 @@ inline double rhat_basic(const std::vector<double> &x, int m, int n) {
   double within = 0.0;
   for (int c = 0; c < m; ++c) {
     const double *row = x.data() + static_cast<size_t>(c) * n;
+    bool is_const = true;
+    for (int t = 1; t < n; ++t) {
+      if (row[t] != row[0]) {
+        is_const = false;
+        break;
+      }
+    }
+    if (is_const) {
+      cmeans[static_cast<size_t>(c)] = row[0];
+      continue;
+    }
     double sum = 0.0;
     for (int t = 0; t < n; ++t) sum += row[t];
     const double mu = sum / static_cast<double>(n);

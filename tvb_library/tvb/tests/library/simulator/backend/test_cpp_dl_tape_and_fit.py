@@ -699,3 +699,25 @@ def test_dl_rl_lik_invalid_action_backward_matches_fd():
         np.testing.assert_allclose(vjp, fd, rtol=1e-5, atol=1e-6)
         np.testing.assert_allclose(cpp_vjp, fd, rtol=1e-5, atol=1e-5)
 
+
+def test_dl_hazard_nll_nonfinite_and_large_t_obs_matches_cpp():
+    """Non-finite t_obs in hazard_nll must contribute zero loss/grad and match C++, and huge finite t_obs must clamp safely."""
+    from tvb.simulator.backend.cpp.dl import cpu as dl_cpu
+
+    base = np.array([[0.5, -0.5, 1.0, 0.0]], dtype=np.float32)
+    for bad_t in (np.nan, np.inf, -np.inf, 1e20):
+        g = dl.Graph()
+        z = g.param("z", (1, 4), base)
+        g.seal()
+        obs = g.data("obs", (1, 2))
+        loss = g.reduce_sum(g.hazard_nll(z, obs, scale=1.0), axis=None)
+        g.backward(loss)
+        g.log_loss(loss)
+        tp = g.build([{"obs": np.array([[bad_t, 0.0]], dtype=np.float32)}], 1, final_out=z.grad, store_params=False)
+        r_np = dl_cpu.run_tape(tp, dtype=np.float32)["out"]
+        r_cpp = dl.run_tape(tp, device="cpu")["out"]
+        np.testing.assert_allclose(r_np, r_cpp, rtol=1e-6, atol=1e-6)
+        if not np.isfinite(bad_t):
+            np.testing.assert_array_equal(r_np, np.zeros_like(r_np))
+
+

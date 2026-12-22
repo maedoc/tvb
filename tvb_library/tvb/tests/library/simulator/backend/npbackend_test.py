@@ -170,6 +170,43 @@ class TestNpSim(BaseTestSim):
             np.testing.assert_allclose(y_np, y_ref[..., 0], rtol=1e-4, atol=1e-4)
             np.testing.assert_allclose(t_np, t_ref, rtol=1e-6, atol=1e-6)
 
+    def test_eulers_per_node_nsig_parity(self):
+        from tvb.simulator.models.infinite_theta import MontbrioPazoRoxin
+        from tvb.simulator.monitors import Raw
+        from tvb.simulator.simulator import Simulator
+
+        def _make_sim(nsig):
+            conn = Connectivity(
+                weights=np.zeros((3, 3)),
+                tract_lengths=np.zeros((3, 3)),
+                region_labels=np.array(["a", "b", "c"]),
+                centres=np.zeros((3, 3)),
+                speed=np.array([np.inf]),
+            )
+            ic = np.tile(np.array([[[[0.1]], [[-1.0]]]]), (1, 1, 3, 1))
+            integ = EulerStochastic(dt=0.01, noise=Additive(nsig=np.array(nsig, dtype=float), noise_seed=42))
+            sim = Simulator(
+                model=MontbrioPazoRoxin(),
+                connectivity=conn,
+                integrator=integ,
+                monitors=(Raw(),),
+                initial_conditions=ic,
+                simulation_length=0.05,
+                backend="python",
+            ).configure()
+            sim.integrator.noise.reset_random_stream()
+            return sim
+
+        for nsig in (
+            [0.0, 0.01, 0.02],
+            [[0.0, 0.01, 0.02], [0.0, 0.005, 0.015]],
+            [[[0.0], [0.01], [0.02]], [[0.0], [0.005], [0.015]]],
+        ):
+            ((t_ref, y_ref),) = _make_sim(nsig).run()
+            ((t_np, y_np),) = NpBackend().run_sim(_make_sim(nsig))
+            np.testing.assert_allclose(y_np, y_ref[..., 0], rtol=1e-4, atol=1e-5)
+            np.testing.assert_allclose(t_np, t_ref, rtol=1e-6, atol=1e-6)
+
 class TestNpCoupling(BaseTestCoupling):
 
     def _test_cfun(self, cfun):

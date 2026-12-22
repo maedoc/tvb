@@ -533,3 +533,48 @@ def test_session_cache_sigmoidal_jansen_rit_legacy_live_patch_squares_a():
 
     np.testing.assert_allclose(out_patched, out_fresh, rtol=1e-7, atol=1e-7)
 
+
+def test_session_cache_spatial_average_mask_invalidates_cache():
+    """Changing SpatialAverage.spatial_mask (or mutating it in place) must rebuild cached session."""
+    from tvb.simulator import monitors
+    from tvb.simulator.backend.cpp import CppBackend, session_cache
+    from tvb.simulator.integrators import EulerDeterministic
+    from tvb.simulator.models import Generic2dOscillator
+    from tvb.simulator.mosaic import NetworkSet, Subnetwork
+
+    session_cache.clear_session_cache()
+    model = Generic2dOscillator(a=np.array([0.0, 1.0, 2.0, 3.0]))
+    net = NetworkSet(
+        subnets=[Subnetwork(name="r", nnodes=4, model=model, scheme=EulerDeterministic(dt=1.0))]
+    )
+    backend = CppBackend()
+    x0 = np.array([[1.0, 2.0, 10.0, 20.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+
+    m1 = monitors.SpatialAverage(period=1.0, spatial_mask=np.array([0, 0, 1, 1]))
+    s1 = backend.get_session(net, monitors=[m1])
+    s1.reset()
+    s1.set_initial_state(0, x0)
+    _ = s1.run(1)[0]
+
+    # New monitor instance with different spatial_mask (same number of areas)
+    m2 = monitors.SpatialAverage(period=1.0, spatial_mask=np.array([0, 1, 0, 1]))
+    s2 = backend.get_session(net, monitors=[m2])
+    assert s2 is not s1
+    s2.reset()
+    s2.set_initial_state(0, x0)
+    _, d2_cached = s2.run(1)[0]
+
+    session_cache.clear_session_cache()
+    s2_fresh = backend.get_session(net, monitors=[m2])
+    s2_fresh.reset()
+    s2_fresh.set_initial_state(0, x0)
+    _, d2_fresh = s2_fresh.run(1)[0]
+    np.testing.assert_allclose(np.asarray(d2_cached), np.asarray(d2_fresh), rtol=1e-7, atol=1e-7)
+
+    # In-place mutation changing number of areas (2 -> 3)
+    m2.spatial_mask = np.array([0, 1, 2, 2])
+    s3 = backend.get_session(net, monitors=[m2])
+    assert s3 is not s2
+    assert s3.monitor_specs[0].spatial_rows == 3
+
+

@@ -250,8 +250,14 @@ class SweepResult:
                 f"feature {k!r} with shape {arr.shape}"
             )
         sub = arr[(slice(None),) * svar_axis + (svar,)]
-        if arr.ndim == mode_ndim and sub.shape[mode_axis] == 1:
+        has_mode_axis = arr.ndim == mode_ndim
+        if has_mode_axis and sub.shape[mode_axis] == 1:
             sub = np.squeeze(sub, axis=mode_axis)
+            has_mode_axis = False
+        if k in _WHOLE_NETWORK_MULTI_FEATURES:
+            node_axis = -2 if has_mode_axis else -1
+            if sub.shape[node_axis] == 1:
+                sub = np.squeeze(sub, axis=node_axis)
         return np.moveaxis(sub, *move_axes) if move_axes else sub
 
     @staticmethod
@@ -279,6 +285,14 @@ class SweepResult:
                 return None
             return np.moveaxis(arr, 1, 0) if (has_win and arr.ndim >= 4) else arr
         return cls._slice_online_layout(k, category, arr, svar, is_win)
+
+
+_WHOLE_NETWORK_MULTI_FEATURES = frozenset({
+    "fc_summary",
+    "fcd_summary",
+    "kuramoto_sync",
+    "kuramoto",
+})
 
 
 _ONLINE_FEATURE_LAYOUTS: dict = {

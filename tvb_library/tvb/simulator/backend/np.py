@@ -152,8 +152,8 @@ class NpBackend(MakoUtilMix):
         args = state, weights, yh, parmat
         if isinstance(sim.integrator, integrators.IntegratorStochastic):
             np.random.seed(sim.integrator.noise.noise_seed) 
-            if len(sim.integrator.noise.nsig.shape) > 1:
-                nsig = sim.integrator.noise.nsig[:,0] # no modes for now
+            if sim.integrator.noise.nsig.ndim == 3:
+                nsig = sim.integrator.noise.nsig[..., 0]  # no modes for now
             else:
                 nsig = sim.integrator.noise.nsig
             args = args + (nsig,)

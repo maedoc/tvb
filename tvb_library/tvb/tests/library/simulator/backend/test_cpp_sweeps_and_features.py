@@ -5259,3 +5259,95 @@ def test_dfungen_lc_cpp_expression_and_wgsl_complex_edge_cases():
     assert (pi_shadow, pi_tag) == ("p_param", "f")
 
 
+def test_sweep_result_features_online_whole_network_summary_shape_parity():
+    """Online SweepResult.features must drop the dummy singleton node axis on whole-network summaries."""
+    from tvb.simulator.backend import mosaic_common as mc
+    from tvb.simulator.backend.cpp import notebook as nb
+
+    conn = connectivity.Connectivity(
+        weights=np.array([[0.0, 1.0, 0.5, 0.0], [1.0, 0.0, 0.2, 0.3], [0.5, 0.2, 0.0, 1.0], [0.0, 0.3, 1.0, 0.0]]),
+        tract_lengths=np.array([[0.0, 10.0, 20.0, 30.0], [10.0, 0.0, 15.0, 25.0], [20.0, 15.0, 0.0, 12.0], [30.0, 25.0, 12.0, 0.0]]),
+        region_labels=np.array(["a", "b", "c", "d"]),
+        centres=np.zeros((4, 3)),
+        speed=np.array([4.0]),
+    )
+    conn.configure()
+    sim = ClassicSimulator(
+        model=models.Generic2dOscillator(variables_of_interest=["V", "W"]),
+        connectivity=conn,
+        coupling=coupling.Linear(a=np.array([0.05])),
+        integrator=integrators.EulerDeterministic(dt=1.0),
+        monitors=(monitors.TemporalAverage(period=1.0),),
+        simulation_length=128.0,
+    ).configure()
+    x0 = np.array([[0.1, -0.2, 0.3, -0.4], [0.5, 0.2, -0.1, 0.4]])[:, :, None]
+    feats = ["fc_summary", "fcd_summary", "kuramoto_sync"]
+    wins = [(0.0, 64.0), (64.0, 128.0)]
+    for fp in ({"fs": 1000.0}, {"fs": 1000.0, "windows_ms": wins}):
+        res = nb.sweep(
+            sim, features=feats, nstep=128, retain_traces=True, initial_states=[x0],
+            feature_params=fp, coupling_a=[0.01, 0.05, 0.1], device="cpu",
+        )
+        res_off = mc.SweepResult(
+            tavg=res.tavg, merged_tavg=res.merged_tavg, times=res.times,
+            sweep_values=res.sweep_values, param_keys=res.param_keys,
+        )
+        onl = res.features(feats, svar=0, **fp)
+        off = res_off.features(feats, svar=0, **fp)
+        for k in feats:
+            assert onl[k].shape == off[k].shape, (fp, k, onl[k].shape, off[k].shape)
+            np.testing.assert_allclose(onl[k], off[k], rtol=1e-6, atol=1e-6, equal_nan=True)
+
+    # Multi-mode (n_modes=3): squeeze dummy node axis while preserving mode axis
+    m_mm = models.ReducedSetFitzHughNagumo()
+    sim_mm = ClassicSimulator(
+        model=m_mm,
+        connectivity=conn,
+        coupling=coupling.Linear(a=np.array([0.05])),
+        integrator=integrators.EulerDeterministic(dt=0.5),
+        monitors=(monitors.TemporalAverage(period=0.5),),
+        simulation_length=32.0,
+    ).configure()
+    x0_mm = np.full((m_mm.nvar, 4, m_mm.number_of_modes), 0.1)
+    res_mm = nb.sweep(
+        sim_mm, features=["fc_summary", "kuramoto_sync"], nstep=64, retain_traces=True,
+        initial_states=[x0_mm], feature_params={"fs": 2000.0}, coupling_a=[0.01, 0.05], device="cpu",
+    )
+    onl_mm = res_mm.features(["fc_summary", "kuramoto_sync"], svar=0, fs=2000.0)
+    assert onl_mm["fc_summary"].shape == (5, 2, 3)
+    assert onl_mm["kuramoto_sync"].shape == (2, 2, 3)
+
+    # Node-indexed feature with n_nodes=1 must keep its real node axis
+    conn1 = connectivity.Connectivity(
+        weights=np.array([[0.0]]), tract_lengths=np.array([[0.0]]),
+        region_labels=np.array(["a"]), centres=np.zeros((1, 3)), speed=np.array([4.0]),
+    )
+    conn1.configure()
+    sim1 = ClassicSimulator(
+        model=models.Generic2dOscillator(variables_of_interest=["V", "W"]),
+        connectivity=conn1,
+        coupling=coupling.Linear(a=np.array([0.05])),
+        integrator=integrators.EulerDeterministic(dt=1.0),
+        monitors=(monitors.TemporalAverage(period=1.0),),
+        simulation_length=64.0,
+    ).configure()
+    res1 = nb.sweep(
+        sim1, features=["moments", "fc_summary"], nstep=64, retain_traces=True,
+        initial_states=[np.array([[0.1], [0.2]])[:, :, None]],
+        feature_params={"fs": 1000.0}, coupling_a=[0.01, 0.05], device="cpu",
+    )
+    onl1 = res1.features(["moments", "fc_summary"], svar=0, fs=1000.0)
+    assert onl1["moments"].shape == (5, 2, 1)
+    assert onl1["fc_summary"].shape == (5, 2)
+
+
+def test_resolve_feature_layout_rejects_n_pairs_overflow():
+    """resolve_feature_layout must reject n_pairs_eff > INT_MAX instead of narrowing to a negative int."""
+    ir = _cpp.ir
+    for name in ("fc_tril", "fc_fisher_z", "band_coherence", "spectral_coherence"):
+        with pytest.raises(OverflowError, match="INT_MAX"):
+            ir.resolve_feature_layout(name, 4, 1, 3_000_000_000, 1, 1, 0, 1, 0, 0, 0)
+
+
+
+
