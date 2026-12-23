@@ -573,3 +573,31 @@ def test_pyrates_live_two_subnet_mosaic_with_stimulus():
     assert set(pr_dict.keys()) == {"ctx", "sub"}
     np.testing.assert_allclose(pr_dict["ctx"][1:, :, :, 0], tvb_trajs["ctx"], rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(pr_dict["sub"][1:, :, :, 0], tvb_trajs["sub"], rtol=1e-5, atol=1e-6)
+
+
+def test_pyrates_export_wires_delayed_multicvar_partner_coupling_ports():
+    """Split partner nodes for delayed multi-cvar models must have all in_p*_c* coupling ports wired."""
+    conn = _make_connectivity(
+        np.array([[0.0, 1.0], [1.0, 0.0]]),
+        np.array([[0.0, 10.0], [10.0, 0.0]]),
+        speed=2.0,
+    )
+    for model_cls in (models.MontbrioPazoRoxin, models.GastSchmidtKnosche_SD, models.SupHopf):
+        sim = classic_sim.Simulator(
+            model=model_cls(),
+            connectivity=conn,
+            coupling=classic_coupling.Linear(a=np.array([0.5])),
+        ).configure()
+        exp = to_pyrates(sim)
+        doc = exp.yaml_doc
+        edges = doc[exp.circuit_name]["edges"]
+        targeted = {e[1] for e in edges}
+        for node_name, nt_name in doc[exp.circuit_name]["nodes"].items():
+            for op_name in doc[nt_name]["operators"]:
+                op = doc[op_name]
+                unwired = [
+                    v for v, val in op["variables"].items()
+                    if val == "input(0.0)" and f"{node_name}/{op_name}/{v}" not in targeted
+                ]
+                assert not unwired, f"{model_cls.__name__} {node_name}/{op_name} unwired: {unwired}"
+

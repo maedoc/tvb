@@ -425,3 +425,51 @@ def test_mosaic_subnetwork_intra_projection_node_space_when_n_rois_equals_nnodes
     assert NetworkSet._is_roi_source(type("_P", (), {"source": sn, "weights": w2})()) is False
 
 
+def test_mosaic_subnetwork_add_monitor_configures_local_eeg_and_obsnoise():
+    """Local EEG/Projection monitors added via Subnetwork.add_monitor must configure obsnoise and EEG reference vectors."""
+    from tvb.datatypes.sensors import SensorsEEG
+    from tvb.simulator.models import Generic2dOscillator
+    from tvb.simulator.monitors import EEG
+    from tvb.simulator.mosaic import NetworkSet, Simulator
+    from tvb.simulator import noise
+
+    sens = SensorsEEG(
+        labels=np.array(["E1", "E2"]),
+        locations=np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]),
+        orientations=np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]),
+    )
+    gain = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    ic = [np.linspace(0.1, 0.6, 6).reshape(2, 3, 1)]
+
+    # Case 1: default obsnoise (white)
+    eeg_noisy = EEG(
+        sensors=sens,
+        period=0.5,
+        reference="average",
+        obsnoise=noise.Additive(nsig=np.array([0.05]), random_stream=np.random.RandomState(7)),
+    )
+    eeg_noisy.gain = gain.copy()
+    sn_noisy = Subnetwork(name="s", model=Generic2dOscillator(), scheme=EulerDeterministic(dt=0.1), nnodes=3)
+    sn_noisy.add_monitor(eeg_noisy)
+    sim_noisy = Simulator(nets=NetworkSet(subnets=[sn_noisy]), monitors=[], simulation_length=1.0, backend="python")
+    sim_noisy.run(initial_conditions=ic)
+    assert sn_noisy.monitors[0].samples.shape[0] == 2
+    assert np.all(np.isfinite(sn_noisy.monitors[0].samples))
+
+    # Case 2: obsnoise=None matches global EEG with average reference
+    eeg_loc = EEG(sensors=sens, period=0.5, reference="average", obsnoise=None)
+    eeg_loc.gain = gain.copy()
+    sn_loc = Subnetwork(name="s", model=Generic2dOscillator(), scheme=EulerDeterministic(dt=0.1), nnodes=3)
+    sn_loc.add_monitor(eeg_loc)
+    sim_loc = Simulator(nets=NetworkSet(subnets=[sn_loc]), monitors=[], simulation_length=1.0, backend="python")
+    sim_loc.run(initial_conditions=ic)
+
+    eeg_glob = EEG(sensors=sens, period=0.5, reference="average", obsnoise=None)
+    eeg_glob.gain = gain.copy()
+    sn_glob = Subnetwork(name="s", model=Generic2dOscillator(), scheme=EulerDeterministic(dt=0.1), nnodes=3)
+    sim_glob = Simulator(nets=NetworkSet(subnets=[sn_glob]), monitors=[eeg_glob], simulation_length=1.0, backend="python")
+    (_, y_glob), = sim_glob.run(initial_conditions=ic)
+    np.testing.assert_allclose(sn_loc.monitors[0].samples, y_glob, rtol=1e-6, atol=1e-6)
+
+
+

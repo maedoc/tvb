@@ -2594,4 +2594,59 @@ def test_fit_bare_cv_alias_cv_min_and_horizon_matches_projection_cv():
         assert p_neg.net_spec.projections[0].cv_min > 0.0
 
 
+def test_fit_resolve_cv_min_respects_nudged_boundary_initial_and_bijector():
+    """_resolve_cv_min must stay <= nudged init_theta for boundary initial=0.0 and prefer fp.bijector over fp.bounds."""
+    import warnings
+    from tvb.simulator import coupling, integrators, models, monitors
+    from tvb.simulator.fit.params import FitParameter, ParamLayout, SigmoidBox, _lower_classic_sim_compat
+    from tvb.simulator.fit._ext import _cpp
+    from tvb.simulator.simulator import Simulator
+
+    conn = connectivity.Connectivity(
+        weights=np.array([[0.0, 1.0], [1.0, 0.0]]),
+        tract_lengths=np.array([[0.0, 20.0], [20.0, 0.0]]),
+        region_labels=np.array(["a", "b"]),
+        centres=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        speed=np.array([4.0]),
+    )
+    conn.configure()
+    sim = Simulator(
+        model=models.Generic2dOscillator(),
+        connectivity=conn,
+        coupling=coupling.Linear(a=np.array([0.2])),
+        integrator=integrators.EulerDeterministic(dt=0.5),
+        monitors=(monitors.Raw(),),
+    ).configure()
+
+    for fp in (
+        FitParameter("connectivity.cv", initial=0.0, bounds=(0.0, 10.0)),
+        FitParameter("connectivity.cv", initial=0.0, positive=True),
+    ):
+        net, mons, _ = _lower_classic_sim_compat(
+            sim,
+            simulation_length=10.0,
+            profile=_cpp.ir.ScientificProfile.ClassicCompat,
+            coupling_schedule=_cpp.ir.CouplingStageMode.OncePerStep,
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            lay = ParamLayout(net, mons, [fp])
+        init_theta = float(lay.unpack(lay.initial_z())["theta"][0])
+        assert float(net.projections[0].cv_min) <= init_theta, (fp, net.projections[0].cv_min, init_theta)
+
+    net_b, mons_b, _ = _lower_classic_sim_compat(
+        sim,
+        simulation_length=10.0,
+        profile=_cpp.ir.ScientificProfile.ClassicCompat,
+        coupling_schedule=_cpp.ir.CouplingStageMode.OncePerStep,
+    )
+    ParamLayout(
+        net_b,
+        mons_b,
+        [FitParameter("connectivity.cv", bounds=(2.0, 10.0), bijector=SigmoidBox(0.5, 10.0))],
+    )
+    assert float(net_b.projections[0].cv_min) == pytest.approx(0.5)
+
+
+
 

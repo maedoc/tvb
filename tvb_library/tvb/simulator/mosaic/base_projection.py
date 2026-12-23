@@ -73,7 +73,7 @@ from scipy import sparse as sp
 import tvb.basic.neotraits.api as t
 from tvb.basic.neotraits.ex import TraitFinalAttributeError
 
-from .coupling import Coupling, PreSigmoidal, SigmoidalJansenRit, from_classic_coupling
+from .coupling import Coupling, Kuramoto, PreSigmoidal, SigmoidalJansenRit, from_classic_coupling
 
 
 def _cfun_needs_target_state(cfun) -> bool:
@@ -796,7 +796,20 @@ class BaseProjection(t.HasTraits):
         # scaling factor.  For nonlinear post() (e.g., Sigmoidal), the
         # order matters: post(sum) * scale != post(scale * sum).
         if self.cfun is not None:
-            summed_input = self.cfun.post(summed_input)
+            if (
+                isinstance(self.cfun, Kuramoto)
+                and self.source_cvar.size == 1
+                and summed_input.shape[0] > 1
+            ):
+                summed_input = np.concatenate(
+                    [
+                        self.cfun.post(summed_input[k : k + 1])
+                        for k in range(summed_input.shape[0])
+                    ],
+                    axis=0,
+                )
+            else:
+                summed_input = self.cfun.post(summed_input)
 
         # Apply scaling factor after post()
         scaled_input = self.scale * summed_input

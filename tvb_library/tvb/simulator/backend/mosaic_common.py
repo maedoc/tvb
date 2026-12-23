@@ -192,7 +192,9 @@ class SweepResult:
             if onl_src is not None and isinstance(k, str) and k in onl_src:
                 arr = np.asarray(onl_src[k], dtype=np.float64)
                 if k == "spectrum_auc" and has_traces and (
-                    params.get("lo") is not None or params.get("hi") is not None
+                    params.get("lo") is not None
+                    or params.get("hi") is not None
+                    or params.get("band") is not None
                 ):
                     remaining.append(k)
                     continue
@@ -288,6 +290,7 @@ class SweepResult:
 
 
 _WHOLE_NETWORK_MULTI_FEATURES = frozenset({
+    "fc_sc_corr",
     "fc_summary",
     "fcd_summary",
     "kuramoto_sync",

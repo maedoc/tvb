@@ -584,3 +584,44 @@ def test_npe_numpy_backend_accepts_flow_block_aliases():
             )
             assert npe_cpp.is_trained
 
+
+def test_npe_classic_coupling_scale_matches_cpp_post_coupling():
+    """Classic coupling.scale in NumPy fallback must scale post-coupling output s * c(Wx), matching C++."""
+    from tvb.datatypes import connectivity
+    from tvb.inference import BoxUniform, FeaturePipeline, sample_prior_predictive
+    from tvb.simulator import coupling, integrators, models, monitors, simulator
+
+    conn = connectivity.Connectivity(
+        weights=np.array([[0.0, 1.0], [1.0, 0.0]]),
+        tract_lengths=np.array([[0.0, 10.0], [10.0, 0.0]]),
+        region_labels=np.array(["a", "b"]),
+        centres=np.zeros((2, 3)),
+    )
+    conn.configure()
+    ic = np.zeros((10, 2, 2, 1))
+    ic[:, 0, :, :] = 1.0
+    ic[:, 1, :, :] = 0.5
+    prior = BoxUniform([2.0], [2.000001], names=["coupling.scale"])
+    fp = FeaturePipeline(["mean", "std"])
+
+    for cfun in (
+        coupling.Linear(a=np.array([0.5]), b=np.array([2.0])),
+        coupling.Sigmoidal(cmin=np.array([0.0]), cmax=np.array([1.0]), midpoint=np.array([0.5]), sigma=np.array([0.2])),
+    ):
+        sim = simulator.Simulator(
+            model=models.Generic2dOscillator(),
+            connectivity=conn,
+            coupling=cfun,
+            integrator=integrators.HeunDeterministic(dt=0.5),
+            monitors=(monitors.Raw(period=0.5),),
+            initial_conditions=ic,
+            simulation_length=5.0,
+        ).configure()
+        res_np = sample_prior_predictive(sim, prior, feature_pipeline=fp, n_sims=1, seed=1, backend="numpy", device="cpu")
+        if _has_cpp_infer():
+            res_cpp = sample_prior_predictive(sim, prior, feature_pipeline=fp, n_sims=1, seed=1, backend="cpp", device="cpu")
+            np.testing.assert_allclose(res_np.features, res_cpp.features, rtol=1e-5, atol=1e-5)
+        else:
+            assert np.all(np.isfinite(res_np.features))
+
+

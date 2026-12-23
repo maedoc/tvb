@@ -658,7 +658,12 @@ def _extract_bold_hrf_kernel(mon, dt_fallback: Optional[float] = None) -> Tuple[
     hrf_arr = np.ascontiguousarray(g[::-1], dtype=np.float64)
     if dt_fallback is not None and dt_fallback > 0.0:
         interim_period = 1.0 / sample_rate
-        ii = max(1, int(round(interim_period / float(dt_fallback))))
+        ii = int(round(interim_period / float(dt_fallback)))
+        if ii < 1:
+            raise ValueError(
+                f"Bold monitor dt={float(dt_fallback)} ms yields _interim_istep={ii} "
+                f"for interim period {interim_period} ms; reduce dt below {2.0 * interim_period} ms."
+            )
     else:
         ii = 0
     return hrf_arr, ii

@@ -947,3 +947,50 @@ def test_neural_ode_activations_and_conditioning_parity(activation):
     ic = [np.linspace(-0.3, 0.4, n_sv * n_nodes).reshape(n_sv, n_nodes, 1)]
     rep = compare(sim, ic, also_cpp=False, also_python=False)
     assert rep.passed, f"activation={activation}:\n{rep.summary()}"
+
+
+def test_matlab_ref_presigmoidal_classic_masks_zero_weights_and_modes():
+    """matlab_ref PreSigmoidal(dynamic=True) must mask W ~= 0 and handle 3D multi-mode globalT cleanly."""
+    from tvb.datatypes import connectivity as tvb_conn
+    from tvb.simulator import coupling as classic_coupling, simulator as classic_sim
+    from tvb.simulator.backend import matlab_ref
+
+    w = np.array([[0.0, 0.8, 0.2], [0.4, 0.0, 0.5], [0.1, 0.6, 0.0]])
+    conn = tvb_conn.Connectivity(
+        weights=w,
+        tract_lengths=np.array([[0.0, 10.0, 20.0], [10.0, 0.0, 15.0], [20.0, 15.0, 0.0]]),
+        region_labels=np.array(["a", "b", "c"]),
+        centres=np.zeros((3, 3)),
+        speed=np.array([10.0]),
+    )
+    conn.configure()
+
+    for global_t in (True, False):
+        sim = classic_sim.Simulator(
+            model=models.JansenRit(),
+            connectivity=conn,
+            coupling=classic_coupling.PreSigmoidal(dynamic=True, globalT=global_t),
+            integrator=integrators.EulerDeterministic(dt=1.0),
+            monitors=(monitors.Raw(),),
+            simulation_length=1.0,
+        ).configure()
+        src = matlab_ref.emit(sim, n_steps=1).preview()
+        assert "mask_w = W_p0_classic_classic ~= 0;" in src
+        assert "x0 = x0 .* mask_w; x1 = x1 .* mask_w;" in src
+
+        # Multi-mode (mm=True) must slice mode axis and loop diag per mode slice
+        sim_mm = classic_sim.Simulator(
+            model=models.ReducedSetFitzHughNagumo(),
+            connectivity=conn,
+            coupling=classic_coupling.PreSigmoidal(dynamic=True, globalT=global_t),
+            integrator=integrators.EulerDeterministic(dt=1.0),
+            monitors=(monitors.Raw(),),
+            simulation_length=1.0,
+        ).configure()
+        src_mm = matlab_ref.emit(sim_mm, n_steps=1).preview()
+        assert "mask_w = W_p0_classic_classic ~= 0;" in src_mm
+        if global_t:
+            assert "thr = x1(:, 1, :);" in src_mm
+            assert "for d_i = 1:size(A, 3), out(:, d_i, 2) = mean(diag(A(:, :, d_i))); end" in src_mm
+            assert "mean(diag(A))" not in src_mm
+

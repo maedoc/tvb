@@ -5349,5 +5349,101 @@ def test_resolve_feature_layout_rejects_n_pairs_overflow():
             ir.resolve_feature_layout(name, 4, 1, 3_000_000_000, 1, 1, 0, 1, 0, 0, 0)
 
 
+def test_sweep_result_features_online_fc_sc_corr_shape_parity():
+    """Online SweepResult.features must drop the singleton node axis for fc_sc_corr like offline compute_features."""
+    from tvb.simulator.backend import mosaic_common as mc
+
+    rng = np.random.default_rng(0)
+    data = rng.standard_normal((2, 40, 1, 3, 1)).astype(np.float32)
+    times = np.arange(40, dtype=np.float64) * 1000.0
+    sc_tril = np.array([0.2, 0.5, -0.1])
+    wins = [(0.0, 20000.0), (20000.0, 40000.0)]
+
+    d_v2 = np.ascontiguousarray(np.transpose(data, (0, 2, 3, 4, 1)).reshape(2, 3, 1, 40))
+    fp = _cpp.ir.FeatureParams.from_options(dict(fs=1.0, sc_tril=sc_tril))
+    raw = _cpp.compute_features_v2(d_v2, ["fc_sc_corr"], params=fp, times_ms=times)["fc_sc_corr"]
+    onl_fc_sc = raw.reshape(2, 1, 1, 1)
+
+    fp_w = _cpp.ir.FeatureParams.from_options(dict(fs=1.0, sc_tril=sc_tril, windows_ms=wins))
+    raw_w = _cpp.compute_features_v2(d_v2, ["fc_sc_corr"], params=fp_w, times_ms=times)["fc_sc_corr"]
+    onl_fc_sc_w = raw_w.reshape(2, 2, 1, 1).transpose(1, 0, 2, 3)[:, :, None, :, :]
+
+    res_onl = mc.SweepResult(merged_tavg=data, times=times, online_features={"c": {"fc_sc_corr": onl_fc_sc}})
+    res_off = mc.SweepResult(merged_tavg=data, times=times, online_features=None)
+    a = res_onl.features(["fc_sc_corr"], svar=0, fs=1.0)["fc_sc_corr"]
+    b = res_off.features(["fc_sc_corr"], svar=0, fs=1.0, sc_tril=sc_tril)["fc_sc_corr"]
+    assert a.shape == b.shape == (2,)
+    np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-6)
+
+    res_onl_w = mc.SweepResult(
+        merged_tavg=data,
+        times=times,
+        online_features={"c": {"fc_sc_corr": onl_fc_sc_w}},
+        online_feature_windows=wins,
+    )
+    aw = res_onl_w.features(["fc_sc_corr"], svar=0, fs=1.0, windows_ms=wins)["fc_sc_corr"]
+    bw = res_off.features(["fc_sc_corr"], svar=0, fs=1.0, sc_tril=sc_tril, windows_ms=wins)["fc_sc_corr"]
+    assert aw.shape == bw.shape == (2, 2)
+    np.testing.assert_allclose(aw, bw, rtol=1e-6, atol=1e-6)
+
+    # Multi-mode (n_modes=3): squeeze dummy node axis while preserving mode axis
+    onl_mm = np.arange(6, dtype=np.float64).reshape(2, 1, 1, 3)
+    res_mm = mc.SweepResult(merged_tavg=data, times=times, online_features={"c": {"fc_sc_corr": onl_mm}})
+    assert res_mm.features(["fc_sc_corr"], svar=0, fs=1.0)["fc_sc_corr"].shape == (2, 3)
+
+
+def test_sweep_result_features_invalidates_cached_spectrum_auc_for_band():
+    """Passing band=(lo, hi) must invalidate cached online spectrum_auc just like lo=/hi=."""
+    from tvb.simulator.backend import mosaic_common as mc
+
+    rng = np.random.default_rng(0)
+    t = np.linspace(0.0, 2.55, 256)
+    sig = np.sin(2.0 * np.pi * 10.0 * t)[None, :, None, None, None] + 0.1 * rng.standard_normal((2, 256, 1, 3, 1))
+    res_no_cache = mc.SweepResult(merged_tavg=sig)
+    full_auc = res_no_cache.features(["spectrum_auc"], fs=100.0)["spectrum_auc"]
+    expected = res_no_cache.features(["spectrum_auc"], fs=100.0, band=(8.0, 12.0))["spectrum_auc"]
+    assert not np.allclose(expected, full_auc)
+
+    res_cached = mc.SweepResult(
+        merged_tavg=sig,
+        online_features={"net": {"spectrum_auc": full_auc[:, None, :, None]}},
+    )
+    got_band = res_cached.features(["spectrum_auc"], fs=100.0, band=(8.0, 12.0))["spectrum_auc"]
+    got_lohi = res_cached.features(["spectrum_auc"], fs=100.0, lo=8.0, hi=12.0)["spectrum_auc"]
+    np.testing.assert_allclose(got_band, expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(got_band, got_lohi, rtol=1e-12, atol=1e-12)
+
+
+def test_fc_sc_corr_constant_vectors_return_nan_cpp_numpy_parity():
+    """Constant FC or SC vectors (including 1-ulp rounding noise) must return NaN identically on C++ and Python."""
+    from tvb.simulator.backend.cpp import features as F
+
+    # T=2 strictly increasing signals -> exact FC is [1, 1, 1] (C++ had 1-ulp drift)
+    ts_t2 = np.array([[1.0, 2.0, 3.0], [2.0, 5.0, 10.0]])
+    for use_cpp in (False, True):
+        r = F.compute_features(ts_t2, ["fc_sc_corr"], sc_tril=[0.1, 0.9, 0.5], use_cpp=use_cpp)[0][1]
+        assert np.isnan(r), (use_cpp, r)
+
+    # Constant SC [0.3, 0.3, 0.3] -> C++ (sum * (1/3)) drifted off 0.3
+    ts_var = np.array([[0.0, 1.0, 2.0], [1.0, 3.0, 0.0], [2.0, 0.0, 1.0], [3.0, 2.0, 4.0]])
+    for use_cpp in (False, True):
+        r = F.compute_features(ts_var, ["fc_sc_corr"], sc_tril=[0.3, 0.3, 0.3], use_cpp=use_cpp)[0][1]
+        assert np.isnan(r), (use_cpp, r)
+
+    # T=10 affine signals -> Python corrcoef had 1-ulp drift
+    t = np.linspace(0.0, 1.0, 10)
+    ts_aff = np.column_stack([1.0 * t, 3.0 * t + 5.0, 7.0 * t - 2.0])
+    for use_cpp in (False, True):
+        r = F.compute_features(ts_aff, ["fc_sc_corr"], sc_tril=[0.1, 0.9, 0.5], use_cpp=use_cpp)[0][1]
+        assert np.isnan(r), (use_cpp, r)
+
+    # Non-constant tiny/huge finite SC vectors remain finite
+    assert np.isclose(F._fc_sc_corr_from_tril(np.array([1e-100, 2e-100, 3e-100]), [1e-100, 2e-100, 3e-100]), 1.0)
+    assert np.isclose(F._fc_sc_corr_from_tril(np.array([1e100, 2e100, 3e100]), [1e100, 2e100, 3e100]), 1.0)
+
+
+
+
+
 
 

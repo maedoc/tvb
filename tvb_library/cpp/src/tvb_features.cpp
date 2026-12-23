@@ -529,9 +529,9 @@ double fc_tril_sc_corr(int N, const double *fc_tril,
     mu_f += fc_tril[p];
     mu_s += sc_tril[p];
   }
-  const double inv_m = 1.0 / static_cast<double>(M);
-  mu_f *= inv_m;
-  mu_s *= inv_m;
+  const double m_d = static_cast<double>(M);
+  mu_f /= m_d;
+  mu_s /= m_d;
 
   double num = 0.0, ss_f = 0.0, ss_s = 0.0;
   for (size_t p = 0; p < M; ++p) {
@@ -541,7 +541,12 @@ double fc_tril_sc_corr(int N, const double *fc_tril,
     ss_f += df * df;
     ss_s += ds * ds;
   }
-  if (!(ss_f > 0.0 && ss_s > 0.0 && std::isfinite(ss_f) && std::isfinite(ss_s))) {
+  const double rel_f = 1e-14 * mu_f;
+  const double rel_s = 1e-14 * mu_s;
+  const double min_ss_f = m_d * rel_f * rel_f;
+  const double min_ss_s = m_d * rel_s * rel_s;
+  if (!(ss_f > 0.0 && ss_s > 0.0 && ss_f > min_ss_f && ss_s > min_ss_s &&
+        std::isfinite(ss_f) && std::isfinite(ss_s))) {
     return nan_v;
   }
   const double denom = std::sqrt(ss_f) * std::sqrt(ss_s);

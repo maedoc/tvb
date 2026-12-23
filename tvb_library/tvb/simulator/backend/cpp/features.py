@@ -697,13 +697,27 @@ def _fc_sc_corr_from_tril(tril, sc_tril):
         return np.nan
     if not (np.all(np.isfinite(tril)) and np.all(np.isfinite(sc))):
         return np.nan
-    df = tril - np.mean(tril)
-    ds = sc - np.mean(sc)
+    mu_f = float(np.mean(tril))
+    mu_s = float(np.mean(sc))
+    df = tril - mu_f
+    ds = sc - mu_s
     ssf = float(np.sum(df * df))
     sss = float(np.sum(ds * ds))
-    if not (ssf > 0.0 and sss > 0.0):
+    rel_f = 1e-14 * mu_f
+    rel_s = 1e-14 * mu_s
+    if not (
+        np.isfinite(ssf)
+        and np.isfinite(sss)
+        and ssf > 0.0
+        and sss > 0.0
+        and ssf > tril.size * rel_f * rel_f
+        and sss > sc.size * rel_s * rel_s
+    ):
         return np.nan
-    return float(np.clip(np.sum(df * ds) / np.sqrt(ssf * sss), -1.0, 1.0))
+    denom = float(np.sqrt(ssf)) * float(np.sqrt(sss))
+    if not (denom > 0.0 and np.isfinite(denom)):
+        return np.nan
+    return float(np.clip(np.sum(df * ds) / denom, -1.0, 1.0))
 
 
 def _fcd_summary_2d(mat_n_t, win_samples, step_samples):

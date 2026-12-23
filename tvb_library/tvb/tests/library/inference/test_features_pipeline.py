@@ -947,3 +947,27 @@ def test_features_pipeline_compile_mc_specs_rejects_negative_order():
                 fp.compile_mc_specs(mon_plan=cfg["monitor_plan"], monitor_registry=reg)
 
 
+def test_features_pipeline_empty_voi_indices_selects_all_vois_cpp_numpy_parity():
+    """Empty voi_indices=[] must select all VOIs on both numpy and cpp paths (including callable finiteness)."""
+    x = np.arange(16, dtype=np.float64).reshape(1, 2, 2, 4, 1)
+    p = FeaturePipeline(["mean"], voi_indices=[])
+    n_out = p.transform(x, fs=100.0, backend="numpy")
+    n_names = list(p.last_feature_names)
+    assert n_out.shape == (1, 8)
+    assert n_names == [f"mean_{i}" for i in range(8)]
+    if _has_cpp_infer():
+        c_out = p.transform(x, fs=100.0, backend="cpp")
+        c_names = list(p.last_feature_names)
+        assert c_out.shape == n_out.shape
+        assert c_names == n_names
+        np.testing.assert_allclose(n_out, c_out, rtol=1e-12, atol=1e-12)
+
+    x_nan = x.copy()
+    x_nan[0, 0, 0, 0, 0] = np.nan
+    pc = FeaturePipeline([lambda ts, **kw: np.array([np.nan])], voi_indices=[], nan_fill_value=-5.0)
+    assert np.isnan(pc.transform(x_nan, fs=100.0, backend="numpy")[0, 0])
+    if _has_cpp_infer():
+        assert np.isnan(pc.transform(x_nan, fs=100.0, backend="cpp")[0, 0])
+
+
+

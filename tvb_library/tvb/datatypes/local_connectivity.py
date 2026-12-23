@@ -132,6 +132,8 @@ class LocalConnectivity(HasTraits):
         Gather scientifically interesting summary information from an instance
         of this datatype.
         """
+        if self.matrix is None:
+            return narray_summary_info(None, ar_name='matrix-nonzero')
         _, _, v = scipy.sparse.find(self.matrix)
         return narray_summary_info(v, ar_name='matrix-nonzero')
 

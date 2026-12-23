@@ -1176,6 +1176,27 @@ class NPE(ReprHTMLMixin):
 # ---------------------------------------------------------------------------
 
 
+_SCALED_COUPLING_CLASSES: Dict[type, type] = {}
+
+
+def _attach_coupling_output_scale(cfun: Any, scale: float) -> None:
+    """Multiply post-coupling output ``cfun(...)`` by ``scale`` on per-sim clones."""
+    cls = type(cfun)
+    if not getattr(cfun, "_tvb_scale_wrapped", False):
+        wcls = _SCALED_COUPLING_CLASSES.get(cls)
+        if wcls is None:
+            class _ScaledCoupling(cls):
+                _tvb_scale_wrapped = True
+
+                def __call__(self, *args, **kwargs):
+                    return self._tvb_coupling_scale * super().__call__(*args, **kwargs)
+
+            _ScaledCoupling.__name__ = f"_Scaled{cls.__name__}"
+            wcls = _SCALED_COUPLING_CLASSES[cls] = _ScaledCoupling
+        cfun.__class__ = wcls
+    cfun._tvb_coupling_scale = float(scale)
+
+
 def _attach_obsnoise_gfun_scaling(obsnoise_obj: Any) -> None:
     """Scale ``obsnoise.generate`` by ``sqrt(2 * nsig)`` on per-sim clones."""
     if getattr(obsnoise_obj, "_tvb_gfun_wrapped", False):
@@ -1255,6 +1276,8 @@ def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndar
     )
     stim_scale_mult = 1.0
     stim_dirty = False
+    coupling_scale_mult = 1.0
+    coupling_dirty = False
 
     for pname, val in zip(param_names, vals):
         key = str(pname)
@@ -1351,8 +1374,8 @@ def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndar
         if key in ("coupling.scale", "connectivity.scale"):
             if getattr(sim, "connectivity", None) is None:
                 raise ValueError(f"Simulator has no connectivity for {key!r}.")
-            if hasattr(sim.connectivity, "weights") and sim.connectivity.weights is not None:
-                sim.connectivity.weights = np.asarray(sim.connectivity.weights, dtype=np.float64) * fval
+            coupling_scale_mult *= fval
+            coupling_dirty = True
             continue
 
         target_obj = None
@@ -1401,6 +1424,9 @@ def _apply_classic_overrides(sim: Any, param_names: Sequence[str], vals: np.ndar
             if arr.shape[0] == n_nodes or arr.ndim >= 1:
                 arr[...] = fval
                 setattr(target_obj, bname, arr)
+
+    if coupling_dirty and cfun is not None:
+        _attach_coupling_output_scale(cfun, coupling_scale_mult)
 
     if noise_dirty and noise_obj is not None and cur_nsig is not None:
         noise_obj.nsig = cur_nsig * (noise_scale_mult ** 2)

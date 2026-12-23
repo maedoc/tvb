@@ -816,8 +816,10 @@ def _emit_presigmoidal_classic_body(
     g0 = _build_proj_gather_expr(p, sc0, h_var, per_stage)
     g1 = _build_proj_gather_expr(p, sc1, h_var, per_stage)
     return [
-        f"    x0, x1 = {g0}, {g1}",
-        "    thr = x1[:, 0:1]" if cp["globalT"] else "    thr = x1",
+        f"    mask = {w_expr} != 0",
+        f"    x0 = np.where(mask, {g0}, 0.0)",
+        f"    x1 = np.where(mask, {g1}, 0.0)",
+        "    thr = x1[:, 0][None, ...]" if cp["globalT"] else "    thr = x1",
         f"    A = {cp['H']!r} * ({cp['Q']!r} + tanh({cp['G']!r} * ({cp['P']!r} * x0 - thr)))",
         f"    out[0] = ({w_expr} * A).sum(axis=0)",
         "    diag = np.diagonal(A, axis1=0, axis2=1).T",

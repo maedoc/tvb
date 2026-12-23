@@ -1210,3 +1210,47 @@ def test_numpy_ref_classic_multistep_ic_step_offset():
         assert rep.passed, rep.summary()
 
 
+def test_numpy_ref_presigmoidal_classic_dynamic_global_t_parity():
+    """Classic PreSigmoidal(dynamic=True, globalT=True/False) must match SparseHistory masking and thr axis."""
+    conn_sparse = Connectivity(
+        weights=np.array([[0.0, 1.0, 0.2], [0.5, 0.0, 0.7], [0.1, 0.3, 0.0]]),
+        tract_lengths=np.array([[0.0, 10.0, 20.0], [10.0, 0.0, 15.0], [20.0, 15.0, 0.0]]),
+        speed=np.array([4.0]),
+        region_labels=np.array(["a", "b", "c"]),
+        centres=np.zeros((3, 3)),
+    )
+    conn_sparse.configure()
+    conn_dense = Connectivity(
+        weights=np.array([[0.4, 1.0, 0.2], [0.5, 0.3, 0.7], [0.1, 0.3, 0.6]]),
+        tract_lengths=np.array([[0.0, 10.0, 20.0], [10.0, 0.0, 15.0], [20.0, 15.0, 0.0]]),
+        speed=np.array([4.0]),
+        region_labels=np.array(["a", "b", "c"]),
+        centres=np.zeros((3, 3)),
+    )
+    conn_dense.configure()
+
+    for conn in (conn_sparse, conn_dense):
+        for global_t in (False, True):
+            sim = classic_sim.Simulator(
+                model=models.JansenRit(),
+                connectivity=conn,
+                coupling=classic_coupling.PreSigmoidal(dynamic=True, globalT=global_t),
+                integrator=integrators.EulerDeterministic(dt=0.5),
+                monitors=[monitors.Raw()],
+                simulation_length=5.0,
+            ).configure()
+            ic = np.linspace(0.1, 1.5, sim.current_state.size).reshape(sim.current_state.shape)
+            sim.current_state = ic.copy()
+            sim.current_step = 0
+            sim.history.buffer[:] = ic[sim.model.cvar][None, ...]
+            py_t, py_d = sim.run()[0]
+
+            sim.current_state = ic.copy()
+            sim.current_step = 0
+            sim.history.buffer[:] = ic[sim.model.cvar][None, ...]
+            gen_t, gen_d = run(sim)[0]
+            np.testing.assert_allclose(gen_t, py_t, rtol=1e-7, atol=1e-9)
+            np.testing.assert_allclose(gen_d.reshape(py_d.shape), py_d, rtol=1e-6, atol=2e-6)
+
+
+

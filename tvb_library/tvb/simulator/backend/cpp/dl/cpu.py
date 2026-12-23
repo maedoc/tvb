@@ -316,22 +316,29 @@ def _op_rope(a, static, arena: np.ndarray, mf, out, dt: type) -> None:
     _write_or_acc(arena[oy : oy + B * T * H * D], out_arr.reshape(-1), acc)
 
 
+def _round_indices_checked(raw: np.ndarray, limit: int) -> tuple[np.ndarray, np.ndarray]:
+    """Round float-encoded indices to int64 after checking finiteness and ``[0, limit)``."""
+    rounded = np.rint(np.asarray(raw, dtype=np.float64))
+    valid = np.isfinite(rounded) & (rounded >= 0.0) & (rounded < float(limit))
+    return np.where(valid, rounded, 0.0).astype(np.int64), valid
+
+
 def _xfer_emb_gather(a, arena: np.ndarray, dt: type) -> None:
     _, src_a, src_idx, out_off, n_elems, table_V, dim_D, acc = a[:8]
-    idx = np.round(arena[src_idx : src_idx + n_elems]).astype(np.int64)
-    table = arena[src_a : src_a + table_V * dim_D].reshape(table_V, dim_D)
-    valid = (idx >= 0) & (idx < table_V)
-    safe_idx = np.clip(idx, 0, max(0, table_V - 1))
-    gathered = np.where(valid[:, None], table[safe_idx], dt(0.0))
+    idx, valid = _round_indices_checked(arena[src_idx : src_idx + n_elems], table_V)
+    if table_V > 0:
+        table = arena[src_a : src_a + table_V * dim_D].reshape(table_V, dim_D)
+        gathered = np.where(valid[:, None], table[idx], dt(0.0))
+    else:
+        gathered = np.zeros((n_elems, dim_D), dtype=dt)
     _write_or_acc(arena[out_off : out_off + n_elems * dim_D], gathered.reshape(-1), bool(acc))
 
 
 def _xfer_emb_scatter(a, arena: np.ndarray, dt: type) -> None:
     _, src_a, src_idx, out_off, n_elems, table_V, dim_D, acc = a[:8]
     dy = arena[src_a : src_a + n_elems * dim_D].reshape(n_elems, dim_D)
-    idx = np.round(arena[src_idx : src_idx + n_elems]).astype(np.int64)
+    idx, valid = _round_indices_checked(arena[src_idx : src_idx + n_elems], table_V)
     d_tab = np.zeros((table_V, dim_D), dtype=dt)
-    valid = (idx >= 0) & (idx < table_V)
     if np.any(valid):
         np.add.at(d_tab, idx[valid], dy[valid])
     _write_or_acc(arena[out_off : out_off + table_V * dim_D], d_tab.reshape(-1), bool(acc))
@@ -485,10 +492,14 @@ def _op_maxpool2d_2x2(a, static, arena: np.ndarray, mf, out, dt: type) -> None:
         dx = np.zeros((B_C, H_in, W_in), dtype=dt)
         if H_out > 0 and W_out > 0:
             dy = arena[oy : oy + B_C * H_out * W_out].reshape(B_C, H_out, W_out)
-            local_idx = np.round(arena[oidx : oidx + B_C * H_out * W_out]).astype(np.int64).reshape(B_C, H_out, W_out)
+            local_idx, valid_idx = _round_indices_checked(arena[oidx : oidx + B_C * H_out * W_out], 4)
+            local_idx = local_idx.reshape(B_C, H_out, W_out)
+            valid_idx = valid_idx.reshape(B_C, H_out, W_out)
             for dh in range(2):
                 for dw in range(2):
-                    dx[:, dh:He:2, dw:We:2] = np.where(local_idx == (dh * 2 + dw), dy, dt(0.0))
+                    dx[:, dh:He:2, dw:We:2] = np.where(
+                        valid_idx & (local_idx == (dh * 2 + dw)), dy, dt(0.0)
+                    )
         _write_or_acc(arena[ox : ox + B_C * H_in * W_in], dx.reshape(-1), acc)
         return
     raise ValueError(f"Unknown MAXPOOL2D_2X2 mode {mode}")
