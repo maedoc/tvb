@@ -466,19 +466,35 @@ def _lower_classic_sim_compat(
         sim.monitors = orig_monitors
 
 
+def _nudged_cv_initial(bij: Bijector, val: float) -> float:
+    """Mirror ``_coerce_theta_with_bijector`` inward nudging for boundary ``cv`` initials."""
+    if isinstance(bij, SigmoidBox) and bij.lo <= val <= bij.hi:
+        margin = 1e-3 * float(bij.hi - bij.lo)
+        if val <= bij.lo + 1e-12 or val >= bij.hi - 1e-12:
+            return float(np.clip(val, bij.lo + margin, bij.hi - margin))
+    elif isinstance(bij, (Softplus, SoftplusSigma)) and val >= bij.lo:
+        scale = float(bij.scale) if isinstance(bij, SoftplusSigma) else 1.0
+        if val <= bij.lo + 1e-12:
+            return float(max(val, bij.lo + 1e-3 * scale))
+    elif isinstance(bij, Log) and 0.0 <= val <= 1e-12:
+        return 1e-3
+    return val
+
+
 def _resolve_cv_min(fp: "FitParameter", cv0: float, default_cv_min: float) -> float:
     """Determine minimum conduction speed bound for delay buffer sizing."""
     if fp.cv_min is not None:
         return float(fp.cv_min)
-    if fp.bounds is not None and fp.bounds[0] > 0:
-        return float(fp.bounds[0])
-    if isinstance(fp.bijector, (SigmoidBox, Softplus, SoftplusSigma)) and fp.bijector.lo > 0:
-        return float(fp.bijector.lo)
+    bij = fp.resolve_bijector()
+    if isinstance(bij, (SigmoidBox, Softplus, SoftplusSigma)) and bij.lo > 0:
+        return float(bij.lo)
     cv_ref = cv0
     if fp.initial is not None:
         init_arr = np.asarray(fp.initial, dtype=np.float64).ravel()
-        if init_arr.size > 0 and float(init_arr[0]) > 0:
-            cv_ref = float(init_arr[0])
+        if init_arr.size > 0:
+            eff_init = _nudged_cv_initial(bij, float(init_arr[0]))
+            if eff_init > 0.0:
+                cv_ref = eff_init
     return float(min(default_cv_min, 0.25 * min(cv0, cv_ref)))
 
 

@@ -721,3 +721,43 @@ def test_dl_hazard_nll_nonfinite_and_large_t_obs_matches_cpp():
             np.testing.assert_array_equal(r_np, np.zeros_like(r_np))
 
 
+def test_dl_embedding_and_maxpool2d_nonfinite_indices_match_cpp():
+    """Non-finite and out-of-range float indices in embedding gather/scatter and maxpool2d backward must produce zeros without cast warnings."""
+    import warnings
+    from tvb.simulator.backend.cpp.dl import cpu as dl_cpu, ops as dl_ops
+
+    g = dl.Graph()
+    table = g.param("table", (3, 2), [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    g.seal()
+    idx = g.data("idx", (4,))
+    y = g.embedding(table, idx)
+    loss = g.reduce_sum(y)
+    g.backward(loss)
+    tp = g.build(
+        [{"idx": np.array([1.0, np.nan, np.inf, -np.inf], dtype=np.float32)}],
+        n_iter=1,
+        final_out=y,
+        store_params=False,
+    )
+    fo = tp.meta["final_out_off"]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        r_np = dl_cpu.run_tape(tp, dtype=np.float32)
+    assert not caught, [str(w.message) for w in caught]
+    r_cpp = dl.run_tape(tp, device="cpu")
+    np.testing.assert_allclose(r_np["out"][fo : fo + 8], r_cpp["out"][fo : fo + 8], rtol=1e-6, atol=1e-6)
+    expected_y = np.array([[3.0, 4.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+    np.testing.assert_array_equal(r_np["out"][fo : fo + 8].reshape(4, 2), expected_y)
+    expected_grad = np.array([[0.0, 0.0], [1.0, 1.0], [0.0, 0.0]], dtype=np.float32)
+    np.testing.assert_array_equal(r_np["arena"][table.grad.off : table.grad.off + 6].reshape(3, 2), expected_grad)
+
+    arena = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, np.nan, np.inf, -np.inf, 1e20], dtype=np.float32)
+    cmd = dl_ops.Cmd(dl_ops.PID_MAXPOOL2D_2X2, [1, 0, 4, 8, 1, 2, 2], 4)
+    with warnings.catch_warnings(record=True) as caught2:
+        warnings.simplefilter("always")
+        dl_cpu.run_cmds([cmd], np.zeros(1, np.float32), arena, np.zeros(1, np.float32), np.zeros(1, np.float32))
+    assert not caught2, [str(w.message) for w in caught2]
+    np.testing.assert_array_equal(arena[:4], np.zeros(4, dtype=np.float32))
+
+
+

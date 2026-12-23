@@ -283,3 +283,57 @@ class TestQuantitativeDiscrepancy:
 
         np.testing.assert_allclose(correct, [0.721, 0.620, 0.630, 0.730], atol=1e-3)
         np.testing.assert_allclose(buggy, [1.380, 1.100, 1.050, 1.336], atol=1e-3)
+
+
+def test_kuramoto_single_source_multi_target_cvar_matches_split_and_cpp():
+    """Kuramoto with source_cvar=[0] and target_cvar=[0, 1] must normalize by len(source_cvar), matching split projections and C++."""
+    from scipy import sparse as sp
+    from tvb.simulator import integrators, models, monitors, mosaic
+
+    w = sp.csr_matrix(np.array([[0.0, 0.5, 0.2], [0.3, 0.0, 0.4], [0.1, 0.6, 0.0]]))
+    p = mosaic.IntraProjection(
+        weights=w,
+        source_cvar=[0],
+        target_cvar=[0, 1],
+        scale=0.5,
+        cfun=mosaic.Kuramoto(a=np.array([1.3])),
+    )
+    p.set_model_for_cvar_resolution(models.Epileptor())
+    p.configure_buffer(6, 3, 1)
+    h = np.array([0.3, -0.7, 1.1], dtype=np.float32)
+    p._history_buffer[0, :, 0, :] = h[:, None]
+    x = np.arange(1, 19, dtype=np.float64).reshape(6, 3, 1) * 0.2
+    tgt = np.zeros((2, 3, 1))
+    p.apply(tgt, 0, n_modes=1, x_i=x)
+    exp0 = 0.5 * 1.3 * np.sum(w.toarray() * np.sin(h[None, :] - x[0].ravel()[:, None]), axis=1)
+    exp1 = 0.5 * 1.3 * np.sum(w.toarray() * np.sin(h[None, :] - x[3].ravel()[:, None]), axis=1)
+    np.testing.assert_allclose(tgt[0].ravel(), exp0, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(tgt[1].ravel(), exp1, rtol=1e-6, atol=1e-7)
+
+    def run_kura(tc_list, backend):
+        np.random.seed(1234)
+        m = models.Epileptor(Kvf=np.array([1.0]), Kf=np.array([1.0]), Ks=np.array([1.0]))
+        sn = mosaic.Subnetwork(name="A", model=m, scheme=integrators.EulerDeterministic(dt=0.1), nnodes=3)
+        sn.configure()
+        sn.add_monitor(monitors.Raw(period=0.1))
+        sn.projections = tuple(
+            mosaic.IntraProjection(
+                weights=w.copy(),
+                source_cvar=[0],
+                target_cvar=tc,
+                scale=0.5,
+                cfun=mosaic.Kuramoto(a=np.array([1.3])),
+            )
+            for tc in tc_list
+        )
+        sim = mosaic.MosaicSimulator(nets=mosaic.NetworkSet(subnets=(sn,)), simulation_length=1.0, backend=backend)
+        sim.configure()
+        sim.run()
+        return sim.nets.subnets[0].monitors[0].to_arrays()[1]
+
+    py_pair = run_kura([[0, 1]], "python")
+    py_split = run_kura([[0], [1]], "python")
+    np.testing.assert_allclose(py_pair, py_split, rtol=1e-6, atol=1e-6)
+    cpp_pair = run_kura([[0, 1]], "cpp")
+    np.testing.assert_allclose(py_pair, cpp_pair, rtol=1e-5, atol=1e-5)
+

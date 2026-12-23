@@ -53,12 +53,58 @@ from tvb.simulator.monitors import (
     Monitor,
     AfferentCoupling,
     AfferentCouplingTemporalAverage,
+    EEG,
     Projection,
     SpatialAverage,
 )
 
 from .recorder import Recorder
 from .stimulus import Stim
+
+
+def _configure_eeg_reference(monitor: EEG, gain_arr: np.ndarray) -> None:
+    """Populate ``EEG._ref_vec_mask`` and ``EEG._ref_vec`` for local/global mosaic monitors."""
+    sensors = getattr(monitor, "sensors", None)
+    n_sens_attr = int(getattr(sensors, "number_of_sensors", 0) or 0) if sensors is not None else 0
+    n_sensors = n_sens_attr or int(gain_arr.shape[0])
+    ref_vec = np.zeros((n_sensors,), dtype=np.float64)
+    ref = getattr(monitor, "reference", None)
+    if ref:
+        if str(ref).lower() != "average" and sensors is not None:
+            ref_vec[list(sensors.labels).index(ref)] = 1.0
+        else:
+            ref_vec[:] = 1.0 / n_sensors
+    ref_mask = np.isfinite(gain_arr).all(axis=1)
+    monitor._ref_vec_mask = ref_mask
+    monitor._ref_vec = ref_vec[ref_mask]
+
+
+def _configure_local_projection_monitor(monitor: Projection, eff_dt: float) -> None:
+    """Configure gain-dependent state, EEG reference vectors, and obsnoise for a local Projection monitor."""
+    if getattr(monitor, "sensors", None) is not None and not getattr(monitor, "_gain_is_explicit", False):
+        monitor.sensors.configure()
+    if getattr(monitor, "_period_in_steps", None) is None:
+        monitor._period_in_steps = max(1, int(monitor.istep))
+    try:
+        gain_mat = monitor.gain
+    except AttributeError:
+        gain_mat = getattr(monitor, "_gain", None)
+    if gain_mat is None and getattr(monitor, "projection", None) is not None:
+        gain_mat = monitor.projection.projection_data
+    if gain_mat is None:
+        return
+    gain_arr = np.asarray(gain_mat, dtype=np.float64)
+    n_sens = int(gain_arr.shape[0])
+    if getattr(monitor, "_state", None) is None:
+        monitor._state = np.zeros((n_sens, len(monitor.voi)), dtype=np.float64)
+    if isinstance(monitor, EEG):
+        _configure_eeg_reference(monitor, gain_arr)
+    obsnoise = getattr(monitor, "obsnoise", None)
+    if obsnoise is not None:
+        if getattr(obsnoise, "ntau", 0.0) > 0.0:
+            obsnoise.configure_coloured(dt=eff_dt, shape=(n_sens, len(monitor.voi)))
+        else:
+            obsnoise.configure_white(dt=eff_dt)
 
 
 def _configure_spatial_average_monitor(
@@ -406,16 +452,8 @@ class Subnetwork(t.HasTraits):
         elif getattr(monitor, "voi", None) is None or isinstance(monitor.voi, slice):
             monitor.voi = np.arange(max_voi, dtype=np.intp)
         if isinstance(monitor, Projection):
-            if getattr(monitor, "_period_in_steps", None) is None:
-                monitor._period_in_steps = int(monitor.istep)
-            if getattr(monitor, "_state", None) is None:
-                try:
-                    gain_arr = monitor.gain
-                except AttributeError:
-                    gain_arr = getattr(monitor, "_gain", None)
-                if gain_arr is not None:
-                    n_sens = int(np.asarray(gain_arr).shape[0])
-                    monitor._state = np.zeros((n_sens, len(monitor.voi)))
+            eff_dt = float(getattr(monitor, "dt", None) or self.scheme.dt)
+            _configure_local_projection_monitor(monitor, eff_dt)
         if hasattr(monitor, "_config_stock"):
             if hasattr(monitor, "compute_hrf") and monitor._interim_istep is None:
                 monitor.compute_hrf()

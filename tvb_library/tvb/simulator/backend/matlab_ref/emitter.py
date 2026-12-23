@@ -1722,16 +1722,21 @@ def _emit_proj_presig_classic(ctx: SimpleNamespace, p: Dict[str, Any], per_stage
     sc0, sc1 = p["src_cvars"][0], p["src_cvars"][1]
     g0 = _gather_call_expr(ctx, p, sc0, per_stage)
     g1 = _gather_call_expr(ctx, p, sc1, per_stage)
-    thr_line = "        thr = x1(:, 1);" if cp["globalT"] else "        thr = x1;"
+    if cp["globalT"]:
+        thr_line = "        thr = x1(:, 1, :);" if mm else "        thr = x1(:, 1);"
+    else:
+        thr_line = "        thr = x1;"
     lines.extend([
         f"        x0 = {g0}; x1 = {g1};",
+        f"        mask_w = W_{tag} ~= 0;",
+        "        x0 = x0 .* mask_w; x1 = x1 .* mask_w;",
         thr_line,
         f"        A = {fmt_matlab_num(cp['H'])} * ({fmt_matlab_num(cp['Q'])} + "
         f"tanh({fmt_matlab_num(cp['G'])} * ({fmt_matlab_num(cp['P'])} * x0 - thr)));",
     ])
     if mm:
         col2 = (
-            "        out(:, :, 2) = reshape(mean(diag(A)), 1, 1);"
+            "        for d_i = 1:size(A, 3), out(:, d_i, 2) = mean(diag(A(:, :, d_i))); end"
             if cp["globalT"]
             else "        for d_i = 1:size(A, 3), out(:, d_i, 2) = diag(A(:, :, d_i)); end"
         )

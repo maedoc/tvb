@@ -4801,3 +4801,23 @@ def test_compiled_wide_host_monitors_preserve_sweep_lanes():
             assert d_w4.shape[-1] == 4
             np.testing.assert_allclose(t_w4, t_w1, rtol=1e-6, atol=1e-6)
             np.testing.assert_allclose(d_w4[..., lane], d_w1[..., 0], rtol=1e-5, atol=1e-5)
+
+
+def test_monitors_lower_bold_rejects_dt_giving_zero_interim_istep():
+    """Unconfigured Bold lowering must reject dt >= 8.0 ms (interim_istep == 0) like Bold.compute_hrf."""
+    from tvb.simulator.backend.cpp import ir_adapters
+
+    sub = Subnetwork(
+        name="s0",
+        model=models.Generic2dOscillator(),
+        scheme=integrators.HeunDeterministic(dt=10.0),
+        nnodes=2,
+    ).configure()
+    ns = NetworkSet(subnets=[sub], projections=[]).configure()
+    bold = monitors.Bold(period=100.0, hrf_length=400.0)
+
+    with pytest.raises(ValueError, match="_interim_istep=0"):
+        ir_adapters.lower_mosaic_network(ns, monitors=[bold])
+    with pytest.raises(ValueError, match="_interim_istep=0"):
+        CppBackend().run_ir(ns, 20, monitors=[bold])
+

@@ -267,3 +267,9 @@ class TestSurfaces(BaseTestCase):
         assert isinstance(dt.region_mapping_data, RegionMapping)
         assert dt.region_mapping_data.surface.vertices.shape == (16384, 3)
 
+    def test_local_connectivity_summary_info_when_matrix_is_none(self):
+        lc = LocalConnectivity()
+        assert lc.summary_info() == {"matrix-nonzero is None": "True"}
+        assert "LocalConnectivity" in str(lc)
+
+

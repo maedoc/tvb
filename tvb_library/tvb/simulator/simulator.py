@@ -853,13 +853,14 @@ class Simulator(HasTraits):
 
     def _expand_surface_nsig(self) -> None:
         n_reg = self.connectivity.number_of_regions
+        rm = self.surface.region_mapping
         nsig_arr = self.integrator.noise.nsig
-        if nsig_arr.size == n_reg:
-            self.integrator.noise.nsig = nsig_arr[self.surface.region_mapping]
-        elif nsig_arr.size == self.model.nvar * n_reg:
-            self.integrator.noise.nsig = nsig_arr[self.model.state_variable_mask][:, self.surface.region_mapping]
-        elif nsig_arr.size == self.model.nintvar * n_reg:
-            self.integrator.noise.nsig = nsig_arr[:, self.surface.region_mapping]
+        if nsig_arr.shape == (n_reg,):
+            self.integrator.noise.nsig = nsig_arr[rm]
+        elif nsig_arr.shape == (self.model.nvar, n_reg):
+            self.integrator.noise.nsig = nsig_arr[self.model.state_variable_mask][:, rm]
+        elif nsig_arr.shape == (self.model.nintvar, n_reg):
+            self.integrator.noise.nsig = nsig_arr[:, rm]
 
     def _configure_integrator_noise(self):
         """

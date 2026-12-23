@@ -1912,6 +1912,10 @@ def _append_node_proj_edges(
 ) -> None:
     main_node = lay.main_node
     op_main, pend = lay.pending_edges
+    partners = [
+        (lay.svar_endpoint[ex_idx][0], lay.svar_endpoint[ex_idx][1])
+        for ex_idx in lay.extra_svs
+    ]
     for src_path_prelim, tgt_in_var, weight, delay_ms in pend:
         sparts = src_path_prelim.split("/")
         fn, fo, fsv = prelim_to_final[(sparts[0], sparts[2])]
@@ -1924,6 +1928,14 @@ def _append_node_proj_edges(
             None,
             edge_meta,
         ])
+        for pnode, p_op in partners:
+            if tgt_in_var in builder.yaml_doc[p_op]["variables"]:
+                builder.circuit_edges.append([
+                    f"{fn}/{fo}/{fsv}",
+                    f"{pnode}/{p_op}/{tgt_in_var}",
+                    None,
+                    dict(edge_meta),
+                ])
 
 
 def _resolve_projection_edges(builder: _ExportBuilder, subs: Sequence[Dict[str, Any]]) -> None:

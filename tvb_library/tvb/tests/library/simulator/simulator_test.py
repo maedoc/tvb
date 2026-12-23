@@ -402,3 +402,80 @@ class TestSimulator(BaseTestCase):
         if has_cpp:
             assert numpy.allclose(results["python"], results["cpp"], atol=1e-5, rtol=1e-5)
 
+    def test_surface_expand_nsig_matches_shape_not_size(self):
+        from tvb.simulator import models
+
+        conn = Connectivity(
+            weights=numpy.array([[0.0, 1.0], [1.0, 0.0]]),
+            tract_lengths=numpy.array([[0.0, 10.0], [10.0, 0.0]]),
+            centres=numpy.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]),
+            region_labels=numpy.array(["r0", "r1"]),
+        )
+        surf = CorticalSurface(
+            vertices=numpy.array([
+                [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+                [10.0, 0.0, 0.0], [11.0, 0.0, 0.0], [10.0, 1.0, 0.0],
+            ]),
+            triangles=numpy.array([[0, 1, 2], [3, 4, 5]]),
+        )
+        surf.configure()
+        rm = RegionMapping(
+            array_data=numpy.array([0, 0, 0, 1, 1, 1]),
+            connectivity=conn,
+            surface=surf,
+        )
+        ctx = Cortex(
+            region_mapping_data=rm,
+            local_connectivity=LocalConnectivity(surface=surf, cutoff=1.0),
+            coupling_strength=numpy.array([0.0]),
+        )
+
+        # (nvar, n_reg) = (1, 2) on 1-var Kuramoto must expand along axis 1 to (1, 6, 1)
+        sim_kur = simulator.Simulator(
+            connectivity=conn,
+            surface=ctx,
+            model=models.Kuramoto(),
+            integrator=integrators.HeunStochastic(
+                dt=0.5, noise=noise.Additive(nsig=numpy.array([[0.1, 0.5]]))
+            ),
+            monitors=(monitors.Raw(),),
+            simulation_length=1.0,
+            backend="python",
+        ).configure()
+        assert sim_kur.integrator.noise.nsig.shape == (1, 6, 1)
+        numpy.testing.assert_array_equal(
+            sim_kur.integrator.noise.nsig.ravel(), [0.1, 0.1, 0.1, 0.5, 0.5, 0.5]
+        )
+
+        # Non-canonical shapes (1, n_reg), (n_reg, 1), (nvar, 1, n_reg) must not mis-index or expand
+        for bad_shape in ((1, 2), (2, 1), (2, 1, 2)):
+            sim_bad = simulator.Simulator(
+                connectivity=conn,
+                surface=ctx,
+                model=models.Generic2dOscillator(),
+                integrator=integrators.HeunStochastic(
+                    dt=0.5, noise=noise.Additive(nsig=numpy.ones(bad_shape))
+                ),
+                monitors=(monitors.Raw(),),
+                simulation_length=1.0,
+                backend="python",
+            ).configure()
+            assert sim_bad.integrator.noise.nsig.shape == bad_shape
+
+        # (n_nodes,) = (6,) when n_nodes == nvar * n_reg (3 * 2 = 6) must not enter (nvar, n_reg)
+        nsig_nodes = numpy.arange(1, 7, dtype=float)
+        sim_lb = simulator.Simulator(
+            connectivity=conn,
+            surface=ctx,
+            model=models.LarterBreakspear(),
+            integrator=integrators.HeunStochastic(
+                dt=0.5, noise=noise.Additive(nsig=nsig_nodes)
+            ),
+            monitors=(monitors.Raw(),),
+            simulation_length=1.0,
+            backend="python",
+        ).configure()
+        assert sim_lb.integrator.noise.nsig.shape == (1, 6, 1)
+        numpy.testing.assert_array_equal(sim_lb.integrator.noise.nsig.ravel(), nsig_nodes)
+
+

@@ -839,7 +839,7 @@ class FeaturePipeline(ReprHTMLMixin):
 
                 ts_4d = ts_5d[i]  # (n_time, n_voi, n_space, n_modes)
                 vois = ent["voi_indices"]
-                if vois is not None:
+                if vois:
                     ts_4d = np.take(ts_4d, vois, axis=1)
                 if not np.all(np.isfinite(ts_4d)):
                     sim_traces_finite = False
@@ -998,7 +998,7 @@ class FeaturePipeline(ReprHTMLMixin):
                 if not py_slots_for_entry:
                     continue
                 ts_4d = np.asarray(ts_5d[i], dtype=np.float64)
-                if vois is not None:
+                if vois:
                     ts_4d = np.take(ts_4d, vois, axis=1)
                 t_ei = self._resolve_times_for_entry(ei, ent, i, tuple_times, times_ms)
                 pdict_ei = self._build_params_dict(fs_ei, times_ms=t_ei)
