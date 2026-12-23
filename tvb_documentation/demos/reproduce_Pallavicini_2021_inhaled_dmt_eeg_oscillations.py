@@ -30,7 +30,7 @@
 # | Aspect | Pallavicini et al. (2021) | This Demo |
 # |---|---|---|
 # | Empirical cohort | 35 participants, 24-ch BioSemi EO/EC/DMT EEG + psychometrics | Live Zenodo `3992359` `scales_results.csv` (cohort 5D-ASC) + paired `S32-EC.bdf` & `S32-DMT.bdf` (120 s each via `neuro_io.read_bdf`) |
-# | Artifact handling | ICA + visual rejection | Common-average reference + 1–40 Hz (PSD) / 2–40 Hz (LZC) filtering + 75th-percentile RMS 4 s epoch selection |
+# | Artifact handling | ICA + visual rejection | Common-average reference + unified 2–40 Hz bandpass + 75th-percentile RMS 4 s epoch mask + per-epoch Welch PSD averaging |
 # | TVB model | Empirical analysis only | Whole-brain `ZerlautAdaptationSecondOrder` (`connectivity_76.zip`) + 5-HT2A leak/adaptation modulation + 24-ch `monitors.EEG.from_region_gain` |
 # | Metrics | Band power, LZC, entropy, subjective correlations | Posterior band power, matched `detrend_one_over_f` (`3–40 Hz`), `compute_lzc`, `compute_spectral_entropy` (5 empirical posterior electrodes vs. 5 most posterior simulated spherical sensors) |
 
@@ -151,10 +151,10 @@ plt.show()
 
 # %% [markdown]
 # ## 3. Key Findings & Modeling Caveat
-# - Empirical `S32` inhaled DMT EEG exhibits a sharp posterior alpha collapse (`0.148 → 0.056`, **−62%**)
-#   alongside a prominent low-frequency delta surge (`0.41 → 0.62`, substantially driven by uncleaned `1–2 Hz` drift
-#   in `S32-DMT.bdf`, where `1 Hz` PSD sits ~12× above the EC alpha peak and slight `SpEnt` drop `0.756 → 0.744`),
-#   matched `3–40 Hz` `1/f` flattening (`-1.930 → -1.104`, **+0.826**), and higher 2–40 Hz LZC (`0.814 → 0.841`, **+0.027**).
+# - Empirical `S32` inhaled DMT EEG (unified `2–40 Hz` bandpass, 22 matched RMS-cleaned 4 s epochs, per-epoch
+#   Welch PSD averaging) exhibits a sharp posterior alpha collapse (`0.189 → 0.093`, **−51%**) alongside a
+#   low-frequency `2–4 Hz` delta surge (`0.256 → 0.514`), slight `SpEnt` drop (`0.756 → 0.744`), matched
+#   `3–40 Hz` `1/f` flattening (`-1.936 → -1.275`, **+0.661**), and higher `2–40 Hz` LZC (`0.814 → 0.841`, **+0.027**).
 # - TVB's `ZerlautAdaptationSecondOrder` 5-HT2A leak-blockade sweep (averaged across 5 matched posterior spherical
 #   sensors) reproduces the **qualitative direction** of `3–40 Hz` `1/f` flattening and LZC surge as the cortical network
 #   shifts from adapted low-activity fluctuations into high-entropy asynchronous dynamics (note `s` co-varies 5 parameters:

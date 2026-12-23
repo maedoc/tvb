@@ -147,32 +147,20 @@ def load_montemurro2024_dataset(
         return _synthetic_lemon(seed=seed)
 
 
-def _fit_aperiodic_excluding_alpha(
-    f_fit: np.ndarray,
-    psd_fit: np.ndarray,
-    excl_band: Tuple[float, float] = (7.0, 13.0),
-) -> Tuple[float, float, float]:
-    """Fit log10 PSD = intercept + slope*log10(f) excluding the broad alpha peak."""
-    log_f = np.log10(f_fit)
-    log_p = np.log10(np.maximum(psd_fit, 1e-18))
-    bg = (f_fit < excl_band[0]) | (f_fit > excl_band[1])
-    slope, intercept = np.polyfit(log_f[bg], log_p[bg], 1)
-    pred_bg = intercept + slope * log_f[bg]
-    ss_res = float(np.sum((log_p[bg] - pred_bg) ** 2))
-    ss_tot = max(float(np.sum((log_p[bg] - log_p[bg].mean()) ** 2)), 1e-12)
-    return float(slope), float(intercept), 1.0 - ss_res / ss_tot
-
-
 def analyze_aperiodic_and_alpha(
     data_ch_t: np.ndarray,
     sfreq: float,
     ch_names: Sequence[str],
     target_labels: Sequence[str] = POST_LABELS,
     *,
-    fit_range: Tuple[float, float] = (2.0, 40.0),
+    fit_range: Tuple[float, float] = (5.0, 40.0),
     alpha_band: Tuple[float, float] = (6.0, 14.0),
 ) -> Dict[str, object]:
-    """Extract Welch PSD, alpha-excluded 1/f exponent/offset/R², periodic spectrum, and IAPF."""
+    """Extract Welch PSD, alpha-excluded 1/f exponent/offset/R² via ``spectral.detrend_one_over_f``, and IAPF.
+
+    Uses ``fit_range=(5.0, 40.0)`` by default to avoid the high-pass/ICA flat shoulder
+    below 5 Hz in preprocessed LEMON spectra.
+    """
     lower = [str(c).strip().lower() for c in ch_names]
     wanted = {t.lower() for t in target_labels}
     idx = [i for i, name in enumerate(lower) if name in wanted]
@@ -181,12 +169,17 @@ def analyze_aperiodic_and_alpha(
     freqs, psd = spectral.compute_welch_psd(sub.T, fs=sfreq, nperseg=nperseg, axis=0)
     psd_mean = psd.mean(axis=1)
     _, slope_raw, _ = spectral.detrend_one_over_f(freqs, psd_mean, fit_range=fit_range)
-    mask = (freqs >= fit_range[0]) & (freqs <= fit_range[1]) & (freqs > 0.0)
-    f_fit = freqs[mask]
-    psd_fit = psd_mean[mask]
-    slope, intercept, r2 = _fit_aperiodic_excluding_alpha(f_fit, psd_fit)
-    det_log = np.log10(np.maximum(psd_fit, 1e-18)) - (intercept + slope * np.log10(f_fit))
-    periodic = 10.0 ** det_log
+    det_log, slope, intercept, info = spectral.detrend_one_over_f(
+        freqs,
+        psd_mean,
+        fit_range=fit_range,
+        exclude_bands=[(7.0, 13.0)],
+        peak_z=np.inf,
+        return_info=True,
+    )
+    f_fit = np.asarray(info["freqs"], dtype=np.float64)
+    periodic = np.asarray(info["periodic"], dtype=np.float64)
+    fit_line = 10.0 ** np.asarray(info["aperiodic_log10"], dtype=np.float64)
     iapf_raw = float(spectral.compute_peak_frequency(freqs, psd_mean, band=alpha_band))
     iapf_per = float(spectral.compute_peak_frequency(f_fit, periodic, band=alpha_band))
     return {
@@ -194,11 +187,11 @@ def analyze_aperiodic_and_alpha(
         "psd": psd_mean,
         "f_fit": f_fit,
         "periodic": periodic,
-        "fit_line": 10.0 ** (intercept + slope * np.log10(f_fit)),
+        "fit_line": fit_line,
         "exponent": float(-slope),
         "exponent_tvb_raw": float(-slope_raw),
         "offset": float(intercept),
-        "fit_r2": float(r2),
+        "fit_r2": float(info["r2"]),
         "iapf_raw": iapf_raw,
         "iapf_periodic": iapf_per,
         "n_channels": len(idx),
@@ -211,7 +204,8 @@ def summarize_lemon_groups(group_recs: Dict[str, List[Dict[str, object]]]) -> Di
     for grp, recs in group_recs.items():
         items = [analyze_aperiodic_and_alpha(r["data"], r["sfreq"], r["ch_names"]) for r in recs]
         f_fit = items[0]["f_fit"]
-        p_stack = np.stack([it["psd"][(it["freqs"] >= 2.0) & (it["freqs"] <= 40.0)] for it in items])
+        f_lo, f_hi = float(f_fit[0]), float(f_fit[-1])
+        p_stack = np.stack([it["psd"][(it["freqs"] >= f_lo) & (it["freqs"] <= f_hi)] for it in items])
         per_stack = np.stack([np.log10(it["periodic"]) for it in items])
         fit_stack = np.stack([it["fit_line"] for it in items])
         out[grp] = {
@@ -297,18 +291,18 @@ def plot_empirical_lemon(
             r["f_fit"], r["per_q50"], color=col, lw=2.0,
             label=f"{grp}: med IAPF={r['iapf_periodic'][1]:.2f} Hz",
         )
-    axes[0].set_xticks([2, 5, 10, 20, 40])
+    axes[0].set_xticks([5, 10, 20, 40])
     axes[0].xaxis.set_major_formatter(plt.ScalarFormatter())
     axes[0].xaxis.set_minor_formatter(plt.NullFormatter())
     axes[0].set_xlabel("Frequency (Hz)")
     axes[0].set_ylabel("PSD (median ± IQR)")
-    axes[0].set_title("Posterior PSD & α-Excluded 1/f Fit")
+    axes[0].set_title("Posterior PSD & α-Excluded 1/f Fit (5–40 Hz)")
     axes[0].legend(frameon=False, fontsize=7.4)
     axes[0].grid(alpha=0.3, which="both")
 
     axes[1].axvspan(8.0, 12.0, color="#ffb703", alpha=0.20)
     axes[1].axhline(0.0, color="k", ls=":", lw=0.9)
-    axes[1].set_xlim(2.0, 35.0)
+    axes[1].set_xlim(5.0, 35.0)
     axes[1].set_xlabel("Frequency (Hz)")
     axes[1].set_ylabel("Detrended log10 PSD")
     axes[1].set_title("Periodic Component (1/f Removed)")
@@ -371,7 +365,7 @@ def plot_tvb_aging_manifold(
     ax2 = axes[2].twinx()
     ax2.plot(cv_vals, cv_exp, "s--", color="#1d3557", lw=1.8, label="1/f χ")
     ax2.set_ylabel("1/f exponent χ", color="#1d3557")
-    ax2.set_ylim(1.0, 2.0)
+    ax2.set_ylim(min(1.0, float(np.min(cv_exp)) - 0.3), max(2.0, float(np.max(cv_exp)) + 0.3))
     ax2.ticklabel_format(axis="y", useOffset=False)
     ax2.tick_params(axis="y", labelcolor="#1d3557")
     h1, l1 = axes[2].get_legend_handles_labels()

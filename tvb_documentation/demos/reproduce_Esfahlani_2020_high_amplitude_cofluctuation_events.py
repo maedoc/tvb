@@ -163,8 +163,9 @@ bold_arr = np.asarray(bold_rww, dtype=np.float64)
 ts_rww = (bold_arr[:, 0, :, 0] if bold_arr.ndim == 4 else bold_arr)[60:]
 print(f"ReducedWongWang + BOLD elapsed: {sw_rww.elapsed:.2f} s | shape: {ts_rww.shape}")
 
-# (3) Stationary Linear (OU) null on identical modular SC (noise std = sqrt(2 * nsig) = 0.316;
-# z-scoring removes overall amplitude scale; gamma + a * lambda_max = -0.07 < 0 is stable).
+# (3) Stationary Linear (OU) null on identical modular SC (per-step noise std = sqrt(2 * nsig * dt) = 0.0775;
+# continuous diffusion rate sqrt(2 * nsig) = 0.316 s^-1/2; z-scoring removes overall amplitude scale;
+# gamma + a * lambda_max = -0.07 < 0 is stable).
 lin_sn = Subnetwork(
     name="ctx",
     model=models.Linear(gamma=np.array([-0.25])),

@@ -120,7 +120,7 @@ def _fovea_offsets(
 
 
 def _pos_floor(u: np.ndarray, dt: type) -> np.ndarray:
-    return dt(0.5) * (u + np.sqrt(u * u + dt(1.0e-6))) + dt(1.0e-3)
+    return dt(0.5) * (u + np.sqrt(u * u + dt(1.0e-6))) + dt(1.0e-6)
 
 
 def _pos_floor_grad(u: np.ndarray, dt: type) -> np.ndarray:
@@ -694,13 +694,13 @@ def _op_bold_step(a, static, arena: np.ndarray, mf, out, dt: type) -> None:
     if mode == 0:
         s_n = s + dt_step * (x - kappa * s - gamma_bw * (f_v - dt(1.0)))
         f_n = f_v + dt_step * s
-        y_bold = V0 * (k1 * (dt(1.0) - q_n) + k2 * (dt(1.0) - q_n / v_np) + k3 * (dt(1.0) - v_n))
+        y_bold = V0 * (k1 * (dt(1.0) - q_n) + k2 * (dt(1.0) - q_n / v_np) + k3 * (dt(1.0) - v_np))
         _write_or_acc(arena[os_out : os_out + 5 * N], np.stack([s_n, f_n, v_n, q_n, y_bold], axis=0).reshape(-1), acc)
         return
     d_out = arena[os_out : os_out + 5 * N].reshape(5, N)
     g_sn, g_fn, g_vn, g_qn, g_y = d_out[0], d_out[1], d_out[2], d_out[3], d_out[4]
     g_qn = g_qn + g_y * V0 * (-k1 - k2 / v_np)
-    g_vn = g_vn + g_y * V0 * (k2 * (q_n / (v_np * v_np)) * _pos_floor_grad(v_n, dt) - k3)
+    g_vn = g_vn + g_y * V0 * (k2 * (q_n / (v_np * v_np)) - k3) * _pos_floor_grad(v_n, dt)
     a_s, a_f = dt_step * g_sn, dt_step * g_fn
     a_v, a_q = dt_step * g_vn * inv_tau, dt_step * g_qn * inv_tau
     g_x = a_s

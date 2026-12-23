@@ -105,7 +105,7 @@ class ReducedWongWangExpr(models.Model):
         default=(
             ("x_e", "w * J_N * S + I_o + J_N * c_s"),
             ("u_e", "0.270 * x_e - 0.108"),
-            ("h_e", "where(abs(u_e) < 1e-4, 1.0 / 154.0, u_e / (1.0 - exp(-154.0 * u_e)))"),
+            ("h_e", "where(abs(u_e) < 1e-4, 1.0 / 154.0 + 0.5 * u_e, u_e / (1.0 - exp(-154.0 * u_e)))"),
         )
     )
     state_variable_dfuns = Final(
@@ -119,7 +119,7 @@ class ReducedWongWangExpr(models.Model):
         s = state_variables[0]
         c_s = coupling[0]
         u = 0.270 * (self.w * self.J_N * s + self.I_o + self.J_N * c_s) - 0.108
-        h = np.where(np.abs(u) < 1e-4, 1.0 / 154.0, u / (1.0 - np.exp(-154.0 * u)))
+        h = np.where(np.abs(u) < 1e-4, 1.0 / 154.0 + 0.5 * u, u / (1.0 - np.exp(-154.0 * u)))
         return np.array([-s / self.tau_s + (1.0 - s) * 0.641 * h])
 
 
@@ -157,8 +157,8 @@ class ReducedWongWangEIBExpr(models.Model):
             ("x_i", "0.7 * I_o + 0.15 * S_e + lamda * 0.15 * c_ffi - S_i"),
             ("y_e", "310.0 * x_e - 125.0"),
             ("y_i", "615.0 * x_i - 177.0"),
-            ("r_e", "where(abs(y_e) < 1e-4, 1.0 / 0.16, y_e / (1.0 - exp(-0.16 * y_e)))"),
-            ("r_i", "where(abs(y_i) < 1e-4, 1.0 / 0.087, y_i / (1.0 - exp(-0.087 * y_i)))"),
+            ("r_e", "where(abs(y_e) < 1e-4, 1.0 / 0.16 + 0.5 * y_e, y_e / (1.0 - exp(-0.16 * y_e)))"),
+            ("r_i", "where(abs(y_i) < 1e-4, 1.0 / 0.087 + 0.5 * y_i, y_i / (1.0 - exp(-0.087 * y_i)))"),
         )
     )
     state_variable_dfuns = Final(
@@ -176,8 +176,8 @@ class ReducedWongWangEIBExpr(models.Model):
         x_i = 0.7 * self.I_o + 0.15 * s_e + self.lamda * 0.15 * c_ffi - s_i
         y_e = 310.0 * x_e - 125.0
         y_i = 615.0 * x_i - 177.0
-        r_e = np.where(np.abs(y_e) < 1e-4, 1.0 / 0.16, y_e / (1.0 - np.exp(-0.16 * y_e)))
-        r_i = np.where(np.abs(y_i) < 1e-4, 1.0 / 0.087, y_i / (1.0 - np.exp(-0.087 * y_i)))
+        r_e = np.where(np.abs(y_e) < 1e-4, 1.0 / 0.16 + 0.5 * y_e, y_e / (1.0 - np.exp(-0.16 * y_e)))
+        r_i = np.where(np.abs(y_i) < 1e-4, 1.0 / 0.087 + 0.5 * y_i, y_i / (1.0 - np.exp(-0.087 * y_i)))
         return np.array([
             -s_e / 100.0 + (1.0 - s_e) * 0.000641 * r_e,
             -s_i / 10.0 + 0.001 * r_i,
@@ -1086,7 +1086,7 @@ def plot_fig4_connectivity_ei(res: Dict[str, object], data: Dict[str, object]) -
 
     ax_l = fig.add_subplot(gs[4, 0])
     im_l = ax_l.imshow(res["fcd_best"]["fcd_mat"], cmap="cividis")
-    ax_l.set_title("l. FCD Matrix (+FCD)", fontsize=9.8)
+    ax_l.set_title("l. FCD Matrix (18–20 TR downscaled)", fontsize=9.4)
     ax_l.set_xlabel("Time t2")
     ax_l.set_ylabel("Time t1")
     plt.colorbar(im_l, ax=ax_l, fraction=0.046)
@@ -1227,7 +1227,7 @@ def plot_fig5_multimodal_hopf(res: Dict[str, object], data: Dict[str, object]) -
     ax_c.axhline(0.0, color="#6b7280", ls=":", lw=0.8)
     ax_c.set_xlabel("Time [s] (TR = 0.8 s)")
     ax_c.set_ylabel(r"$\Delta$BOLD (mean-centered)")
-    ax_c.set_title("c. BOLD Signal Time Courses (mean-centered)", fontsize=10.5)
+    ax_c.set_title("c. BOLD Time Courses (18–20 TR, mean-centered)", fontsize=9.8)
     ax_c.legend(fontsize=8, loc="upper right")
     ax_c.grid(alpha=0.25)
 

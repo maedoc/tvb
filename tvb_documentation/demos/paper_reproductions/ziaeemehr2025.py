@@ -686,8 +686,10 @@ def plot_mpr_elife7_repro(suite: dict[str, Any], het: dict[str, Any]) -> plt.Fig
     ax_g = fig.add_subplot(gs[3, 1])
     ax_g.scatter(het["shrinkage"], np.abs(het["zscore"]), marker="d", s=55, color="#f5a623", edgecolor="k", lw=0.4, label=r"$\eta_g$ (analytic proxy)")
     ax_g.scatter([mpr["shrinkage"][0]], [abs(mpr["zscore"][0])], marker="^", s=105, color="#e64b35", edgecolor="k", lw=0.6, zorder=5, label=r"$G$ (Vulkan MPR)")
+    ax_g.axvline(0.0, color="#555555", ls="--", lw=1.0, zorder=1)
+    x_lo = min(0.0, float(mpr["shrinkage"][0]) - 0.08, float(np.min(het["shrinkage"])) - 0.05)
     z_top = max(5.0, float(np.abs(mpr["zscore"][0])) + 0.8, float(np.abs(het["zscore"]).max()) + 0.8)
-    ax_g.set(xlim=(0.0, 1.05), ylim=(0.0, z_top), xlabel="Shrinkage", ylabel="|Z-score|", title="G. Calibration diagnostics")
+    ax_g.set(xlim=(x_lo, 1.05), ylim=(0.0, z_top), xlabel="Shrinkage", ylabel="|Z-score|", title="G. Calibration diagnostics")
     ax_g.grid(alpha=0.3)
     ax_g.legend(fontsize=6.8, loc="upper left")
 

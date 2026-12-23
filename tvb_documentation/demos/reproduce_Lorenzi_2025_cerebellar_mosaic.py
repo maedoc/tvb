@@ -131,7 +131,7 @@ print(f"Open-loop backend: {open_res['backend']}")
 print("Open-loop sub-0 mean firing rates (Hz, vs. ~4 Hz paper drive):",
       {k: round(v, 3) for k, v in open_res["example_pop_means_hz"].items()})
 for k, v in open_res["mae_regional"].items():
-    print(f"  {k:8s} mean time-point-wise BOLD MAE = {v.mean():.4f}")
+    print(f"  {k:8s} FC r(sim,emp) = {open_res['fc_corr'][k].mean():+.4f} | per-region min-max MAE (secondary) = {v.mean():.4f}")
 fig_4 = lz.plot_fig4_open_loop(open_res)
 plt.show()
 
@@ -161,7 +161,7 @@ plt.show()
 # %% [markdown]
 # ## 6. Emergent Cerebellar Rhythms (Fig. 7 & Supp. Fig. 5)
 #
-# Welch PSDs are computed via `tvb.analyzers.spectral.compute_welch_psd` on the 250 Hz `TemporalAverage` traces of `GrC`, `GoC`, `MLI`, and `PC`. Following Lorenzi et al. (2025), $\alpha$ (`8–13 Hz`) and $\beta$ (`12–30 Hz`) overlap slightly on `12–13 Hz`.
+# Welch PSDs are computed via `tvb.analyzers.spectral.compute_welch_psd` on the 250 Hz `TemporalAverage` traces of `GrC`, `GoC`, `MLI`, and `PC`. Band power uses `np.trapezoid` over disjoint bands: $\delta$ (`0.4–4`), $\theta$ (`4–8`), $\alpha$ (`8–13`), $\beta$ (`13–30`), and $\gamma$ (`30–100 Hz`).
 #
 # > **Short-run spectral divergence (Fig. 7A–C):** Whereas the paper reports **theta-predominant** peaks (`3, 6, 11, 20, 64 Hz`) and clear regional heterogeneity, in this `0.315 Hz` demo run **Fig. 7A is beta-dominated**, **Fig. 7B is a smooth OU low-pass hump peaking near `~20–25 Hz`**, and **Fig. 7C is nearly uniform across all 27 cerebellar cortical regions**.
 

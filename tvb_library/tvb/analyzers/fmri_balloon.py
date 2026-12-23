@@ -148,6 +148,13 @@ class BalloonModel(HasTraits):
 
     The haemodynamic model parameters based on constants for a 1.5 T scanner.
 
+    .. note::
+        For new code, prefer :func:`apply_balloon_windkessel` (e.g.
+        ``preset="stephan2007_3t"``), which uses fractional ``V0=0.04`` and
+        Stephan (2007) rate constants ``kappa=0.65 s^-1, gamma=0.41 s^-1``
+        instead of the legacy :class:`BalloonModel` defaults (``V0=4.0``
+        percent, ``tau_f=1.44 s``).
+
     """
 
     # NOTE: a potential problem when the input is a TimeSeriesSurface.
@@ -317,7 +324,7 @@ class BalloonModel(HasTraits):
         # solve equations
         for step in range(1, t_int.shape[0]):
             state[step, :] = scheme(state[step - 1, :], self.balloon_dfun,
-                                    neural_activity[step, :], local_coupling, stimulus)
+                                    neural_activity[step - 1, :], local_coupling, stimulus)
             if numpy.isnan(state[step, :]).any():
                 self.log.warning("NaNs detected...")
 
@@ -363,9 +370,9 @@ class BalloonModel(HasTraits):
             Classical BOLD Model Coefficients [Obata2004]_
             Page 389 in [Stephan2007]_, Eq. (3)
             """
-            k1 = 7. * self.E0
-            k2 = 2. * self.E0
-            k3 = 1. - self.epsilon
+            k1 = 7.0 * float(self.E0)
+            k2 = 2.0
+            k3 = float(2.0 * float(self.E0) - 0.2)
         else:
             """
             Revised BOLD Model Coefficients.
@@ -414,14 +421,14 @@ class BalloonModel(HasTraits):
                 \frac{ds}{dt} &= x - \kappa\,s - \gamma \,(f-1) \\
                 \frac{df}{dt} &= s \\
                 \frac{dv}{dt} &= \frac{1}{\tau_o} \, (f - v^{1/\alpha})\\
-                \frac{dq}{dt} &= \frac{1}{\tau_o}(f \, \frac{1-(1-E_0)^{1/\alpha}}{E_0} - v^{&/\alpha} \frac{q}{v})\\
+                \frac{dq}{dt} &= \frac{1}{\tau_o}\left(f \, \frac{1-(1-E_0)^{1/f}}{E_0} - v^{1/\alpha} \frac{q}{v}\right)\\
                 \kappa &= \frac{1}{\tau_s}\\
                 \gamma &= \frac{1}{\tau_f}
         """
 
         s = state_variables[0, :]
-        f = state_variables[1, :]
-        v = state_variables[2, :]
+        f = numpy.maximum(state_variables[1, :], 1e-6)
+        v = numpy.maximum(state_variables[2, :], 1e-6)
         q = state_variables[3, :]
 
         x = neural_input[0, :]
@@ -652,6 +659,65 @@ def _bw_rk4_step(s, f, v, q, u, h, half_h, h6, kappa, gamma, inv_tau_o, inv_alph
     return s_new, f_new, v_new, q_new
 
 
+def _resample_bold_linear(times_ms, bold_3d, tr_ms):
+    t_end = float(times_ms[-1])
+    t_out = numpy.arange(0.0, t_end + 1e-9, float(tr_ms), dtype=numpy.float64)
+    if t_out.size == 0:
+        t_out = numpy.array([0.0], dtype=numpy.float64)
+    n_b, _, n_nodes = bold_3d.shape
+    out = numpy.empty((n_b, t_out.size, n_nodes), dtype=numpy.float64)
+    for b in range(n_b):
+        for n in range(n_nodes):
+            out[b, :, n] = numpy.interp(t_out, times_ms, bold_3d[b, :, n])
+    return t_out, out
+
+
+def _normalize_bw_input(neural_ts):
+    x = numpy.asarray(neural_ts, dtype=numpy.float64)
+    if x.ndim == 1:
+        return x[None, :, None], 1
+    if x.ndim == 2:
+        return x[None, :, :], 2
+    if x.ndim == 3:
+        return x, 3
+    raise ValueError(f"Expected 1-D, 2-D (time, nodes), or 3-D (batch, time, nodes) array, got shape {x.shape}.")
+
+
+def _warn_non_integer_tr(tr_f, dt_f):
+    import warnings
+    step = max(1, int(round(tr_f / dt_f)))
+    warnings.warn(
+        f"apply_balloon_windkessel: tr_ms={tr_f} is not an integer multiple of dt_ms={dt_f}; "
+        f"rounding stride to {step} samples (effective TR={step * dt_f} ms). "
+        "Pass resample=True to linearly interpolate onto the exact tr_ms grid.",
+        UserWarning,
+        stacklevel=3,
+    )
+
+
+def _downsample_or_resample_bold(times_ms, bold_3d, dt_f, tr_f, need_downsample, non_int_tr, resample):
+    if not need_downsample:
+        return times_ms, bold_3d
+    if non_int_tr and resample:
+        return _resample_bold_linear(times_ms, bold_3d, tr_f)
+    step = max(1, int(round(tr_f / dt_f)))
+    return times_ms[::step], bold_3d[:, ::step, :]
+
+
+def _plan_bw_tr(dt_f, tr_ms, resample):
+    tr_f = None if tr_ms is None else float(tr_ms)
+    need_downsample = tr_f is not None and tr_f > dt_f
+    non_int_tr = need_downsample and abs(tr_f / dt_f - round(tr_f / dt_f)) > 1e-3
+    if non_int_tr and not resample:
+        _warn_non_integer_tr(tr_f, dt_f)
+    cpp_tr = None if (non_int_tr and resample) else tr_ms
+    return tr_f, need_downsample, non_int_tr, cpp_tr
+
+
+def _squeeze_bw_output(bold_3d, orig_ndim):
+    return bold_3d[0] if orig_ndim < 3 else bold_3d
+
+
 def apply_balloon_windkessel(
     neural_ts,
     dt_ms: float,
@@ -674,6 +740,7 @@ def apply_balloon_windkessel(
     r0: float = None,
     readout: str = None,
     substeps: int = 1,
+    resample: bool = False,
 ):
     """Apply the Friston/Stephan Balloon-Windkessel model to a ``(T, N)`` or ``(B, T, N)`` neural trace.
 
@@ -695,38 +762,34 @@ def apply_balloon_windkessel(
         Decay/feedback **denominators** in seconds (mutually exclusive with ``kappa, gamma``).
     kappa, gamma : float, optional
         Decay/feedback **rates** in s^-1 (mutually exclusive with ``tau_s, tau_f``).
+    resample : bool, default=False
+        When ``True`` and ``tr_ms`` is not an integer multiple of ``dt_ms``,
+        linearly interpolate onto the exact ``tr_ms`` grid instead of striding
+        by ``round(tr_ms / dt_ms)``.
     """
     if integrator not in ("clamped_euler", "rk4"):
         raise ValueError(f"Unknown integrator {integrator!r}. Expected 'clamped_euler' or 'rk4'.")
-    x = numpy.asarray(neural_ts, dtype=numpy.float64)
-    orig_ndim = x.ndim
-    if orig_ndim == 1:
-        x_3d = x[None, :, None]
-    elif orig_ndim == 2:
-        x_3d = x[None, :, :]
-    elif orig_ndim == 3:
-        x_3d = x
-    else:
-        raise ValueError(f"Expected 1-D, 2-D (time, nodes), or 3-D (batch, time, nodes) array, got shape {x.shape}.")
-
+    x_3d, orig_ndim = _normalize_bw_input(neural_ts)
     cfg = _resolve_balloon_params(
         preset, tau_s, tau_f, kappa, gamma, tau_o, alpha, E0, V0, epsilon, TE, nu0, r0, readout
     )
-    n_t = x_3d.shape[1]
-    dt_s = float(dt_ms) * 1e-3
+    dt_f = float(dt_ms)
+    dt_s = dt_f * 1e-3
     req_sub = max(1, int(substeps))
     n_sub = max(req_sub, int(numpy.ceil(dt_s / 0.005))) if dt_s / req_sub > 0.01 else req_sub
-    h = dt_s / n_sub
 
-    cpp_res = _try_cpp_balloon(x_3d, dt_ms, tr_ms, drive_scale, cfg, n_sub, integrator)
+    tr_f, need_downsample, non_int_tr, cpp_tr = _plan_bw_tr(dt_f, tr_ms, resample)
+    cpp_res = _try_cpp_balloon(x_3d, dt_ms, cpp_tr, drive_scale, cfg, n_sub, integrator)
     if cpp_res is not None:
         times_ms, bold_3d = cpp_res
-        return times_ms, (bold_3d[0] if orig_ndim < 3 else bold_3d)
+        times_ms, bold_3d = _downsample_or_resample_bold(
+            times_ms, bold_3d, dt_f, tr_f, non_int_tr and resample, True, True
+        )
+        return times_ms, _squeeze_bw_output(bold_3d, orig_ndim)
 
-    bold_3d = _run_bw_numpy(x_3d, h, n_sub, drive_scale, cfg, integrator)
-    bold = bold_3d[0] if orig_ndim < 3 else bold_3d
-    times_ms = numpy.arange(n_t, dtype=numpy.float64) * float(dt_ms)
-    if tr_ms is not None and float(tr_ms) > float(dt_ms):
-        step = max(1, int(round(float(tr_ms) / float(dt_ms))))
-        return times_ms[::step], (bold[::step] if orig_ndim < 3 else bold[:, ::step, :])
-    return times_ms, bold
+    bold_3d = _run_bw_numpy(x_3d, dt_s / n_sub, n_sub, drive_scale, cfg, integrator)
+    times_ms = numpy.arange(x_3d.shape[1], dtype=numpy.float64) * dt_f
+    times_ms, bold_3d = _downsample_or_resample_bold(
+        times_ms, bold_3d, dt_f, tr_f, need_downsample, non_int_tr, resample
+    )
+    return times_ms, _squeeze_bw_output(bold_3d, orig_ndim)

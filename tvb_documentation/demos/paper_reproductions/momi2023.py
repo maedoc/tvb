@@ -54,7 +54,6 @@ JR_TMS_PARAMS: Dict[str, Tuple[float, float, float]] = {
     "r_sig": (0.56, 0.1, 2.0),
     "v0": (6.0, 1.0, 12.0),
     "p_base": (0.12, 0.0, 1.0),
-    "g_conn": (8.0, 0.0, 80.0),
     "t_cut": (1e6, 0.0, 1e7),
     "lesion_mask": (0.0, 0.0, 1.0),
 }
@@ -98,7 +97,7 @@ YEO_PROXY_NAMES = ("VISN", "SMN", "DAN", "ASN", "LIMN", "FPN", "DMN")
 
 
 def prepare_laplacian_sc(dk68: Dict[str, object]) -> np.ndarray:
-    """Build normalized graph Laplacian SC (Momi 2023 Methods: Re(eig) <= 0, one zero eig)."""
+    """Build normalized graph Laplacian SC (retained spectral diagnostic; ``build_tms_mosaic`` uses positive weights)."""
     w = np.array(dk68["weights_raw"], dtype=np.float64, copy=True)
     w = 0.5 * (w + w.T)
     np.fill_diagonal(w, 0.0)
@@ -204,7 +203,6 @@ def build_tms_mosaic(
     mask = np.zeros(n, dtype=np.float64) if lesion_mask is None else np.asarray(lesion_mask, dtype=np.float64)
     model = JansenRitTMSExpr(
         tau_i=np.array([tau_i]),
-        g_conn=np.array([g_conn]),
         p_base=np.array([p_base]),
         t_cut=np.array([t_cut_ms]),
         lesion_mask=mask.reshape(n, 1),
@@ -245,20 +243,39 @@ def run_tms_condition(
     g_conn: float = 12.0,
     t_cut_ms: float = 1e6,
     lesion_mask: np.ndarray | None = None,
+    stim_amp: float = 4.5,
     stim_onset_ms: float = 100.0,
     sim_len_ms: float = 400.0,
+    subtract_sham: bool = False,
 ) -> Dict[str, np.ndarray | float]:
-    """Execute one TMS-EEG simulation and compute source PSP, sensor EEG, LMFP, and PCIst."""
+    """Execute one TMS-EEG simulation and compute source PSP, sensor EEG, LMFP, and PCIst.
+
+    When ``subtract_sham=True`` (used for virtual dissections), subtracts a matched unstimulated
+    control with the identical ``t_cut_ms`` and ``lesion_mask`` to remove the static DC equilibrium
+    shift induced by severing recurrent incoming connections.
+    """
     ns = build_tms_mosaic(
         weights_pos, lengths_mm, efield_w,
-        tau_i=tau_i, g_conn=g_conn, t_cut_ms=t_cut_ms, lesion_mask=lesion_mask,
+        tau_i=tau_i, g_conn=g_conn, p_base=0.12, stim_amp=stim_amp,
+        t_cut_ms=t_cut_ms, lesion_mask=lesion_mask,
         stim_onset_ms=stim_onset_ms, sim_len_ms=sim_len_ms, dt=0.5, tavg_period=1.0,
     )
     sim = Simulator(nets=ns, simulation_length=sim_len_ms, backend="cpp").configure()
     sim.run(initial_conditions=[ic])
     t_ms, y = sim.local_results["ctx"][0]
-    v1, v2 = y[:, 0, :, 0].astype(np.float64), y[:, 1, :, 0].astype(np.float64)
-    psp = v1 - v2
+    psp = y[:, 0, :, 0].astype(np.float64) - y[:, 1, :, 0].astype(np.float64)
+    if subtract_sham and stim_amp != 0.0:
+        ns_sham = build_tms_mosaic(
+            weights_pos, lengths_mm, efield_w,
+            tau_i=tau_i, g_conn=g_conn, p_base=0.12, stim_amp=0.0,
+            t_cut_ms=t_cut_ms, lesion_mask=lesion_mask,
+            stim_onset_ms=stim_onset_ms, sim_len_ms=sim_len_ms, dt=0.5, tavg_period=1.0,
+        )
+        sim_sham = Simulator(nets=ns_sham, simulation_length=sim_len_ms, backend="cpp").configure()
+        sim_sham.run(initial_conditions=[ic])
+        _, y_sham = sim_sham.local_results["ctx"][0]
+        psp_sham = y_sham[:, 0, :, 0].astype(np.float64) - y_sham[:, 1, :, 0].astype(np.float64)
+        psp = psp - psp_sham
     # Baseline-center using pre-TMS window [-80, -5] ms
     t_rel = t_ms - stim_onset_ms
     base_mask = (t_rel >= -80.0) & (t_rel <= -5.0)
@@ -416,7 +433,7 @@ def plot_fig4_virtual_dissection(
     axes[2].set_xticks(x); axes[2].set_xticklabels([l.replace(" ", "\n") for l in order], fontsize=8)
     axes[2].set_ylabel("Normalized to Intact"); axes[2].set_title("C  Late GMFP & PCIst Relative to Intact", fontweight="bold", fontsize=9.5)
     axes[2].legend(fontsize=7.3, frameon=False, ncol=2, loc="upper center"); axes[2].grid(alpha=0.2, axis="y")
-    fig.suptitle("Momi et al. (2023) Fig. 4 — Virtual Dissection Perturbs Late GMFP (Post-Cut Baseline Shift) & PCIst", fontsize=11.0, fontweight="bold")
+    fig.suptitle("Momi et al. (2023) Fig. 4 — Virtual Dissection (Matched Sham-Subtracted) & Late TEP/PCIst", fontsize=11.0, fontweight="bold")
     fig.tight_layout()
     return fig
 

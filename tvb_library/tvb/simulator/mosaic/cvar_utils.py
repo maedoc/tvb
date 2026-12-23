@@ -266,7 +266,7 @@ def model_coupling_slot_count(model) -> int:
     """Return the number of incoming coupling slots consumed by *model*."""
     coupling_terms = getattr(model, "coupling_terms", None)
     if coupling_terms:
-        return min(len(model.cvar), len(coupling_terms))
+        return len(coupling_terms)
     return len(model.cvar)
 
 
@@ -279,8 +279,8 @@ def validate_target_cvar_indices(model, cvar_indices):
     cvar_indices : ndarray of int
         Must satisfy ``0 <= idx < n_slots`` for every element, where
         ``n_slots`` is the number of incoming coupling terms consumed by the
-        model (``min(len(model.cvar), len(model.coupling_terms))`` when
-        ``model.coupling_terms`` is defined, otherwise ``len(model.cvar)``).
+        model (``len(model.coupling_terms)`` when ``model.coupling_terms`` is
+        defined, otherwise ``len(model.cvar)``).
 
     Raises
     ------

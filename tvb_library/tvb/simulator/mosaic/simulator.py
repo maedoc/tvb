@@ -248,7 +248,7 @@ class Simulator(t.HasTraits):
                 for sn in self.nets.subnets
                 for rec in sn.monitors
             ):
-                return "cpp"
+                raise
             return "python"
         return "cpp"
 
@@ -290,6 +290,7 @@ class Simulator(t.HasTraits):
                     monitor.compute_hrf()
                 vois = getattr(monitor, "variables_of_interest", None)
                 n_mon_vois = len(vois) if vois is not None else total_vois
+                # NetworkSet.observe(flat=True) sums across modes to size 1.
                 monitor._config_stock(n_mon_vois, num_nodes, 1)
             elif isinstance(monitor, SpatialAverage):
                 _configure_spatial_average_monitor(
@@ -910,7 +911,7 @@ class Simulator(t.HasTraits):
                 continue
             mon_outputs = subnet_results.get(sn.name, ())
             for rec, (t_arr, d_arr) in zip(sn.monitors, mon_outputs):
-                t_arr = np.asarray(t_arr, dtype=np.float32)
+                t_arr = np.asarray(t_arr, dtype=np.float64)
                 d_arr = np.asarray(d_arr, dtype=np.float32)
                 n_emitted = int(t_arr.shape[0])
                 if n_emitted == 0:
@@ -927,6 +928,8 @@ class Simulator(t.HasTraits):
                     or rec.samples.shape[1:] != d_arr.shape[1:]
                 ):
                     rec._allocate_arrays(d_arr.shape[1:])
+                if rec.times.dtype != np.float64:
+                    rec.times = rec.times.astype(np.float64)
                 rec.times[:n_emitted] = t_arr
                 rec.samples[:n_emitted] = d_arr
                 rec._current_idx = n_emitted

@@ -114,43 +114,56 @@ def load_pallavicini_dataset(max_seconds: float = 120.0, seed: int = 42) -> Dict
         }
 
 
-def _select_clean_epochs(xf: np.ndarray, fs_hz: float, epoch_s: float = 4.0) -> np.ndarray:
+def _select_clean_epochs(
+    xf: np.ndarray,
+    fs_hz: float,
+    epoch_s: float = 4.0,
+    return_mask: bool = False,
+):
     ep_len = int(round(epoch_s * fs_hz))
     n_ep = xf.shape[1] // ep_len
     if n_ep < 2:
-        return xf[:, :, None].transpose(0, 2, 1)
+        eps = xf[:, :, None].transpose(0, 2, 1)
+        keep = np.ones(1, dtype=bool)
+        return (eps, keep) if return_mask else eps
     eps = xf[:, : n_ep * ep_len].reshape(xf.shape[0], n_ep, ep_len)
     rms = np.sqrt(np.mean(eps ** 2, axis=(0, 2)))
     keep = rms <= np.percentile(rms, 75)
-    return eps[:, keep, :]
+    return (eps[:, keep, :], keep) if return_mask else eps[:, keep, :]
 
 
 def analyze_dmt_eeg(rec: Dict[str, object], fit_range: Tuple[float, float] = (3.0, 40.0)) -> Dict[str, object]:
-    """Compute CAR, RMS-cleaned posterior PSD, ``1/f`` slope, bandpower, and LZC."""
+    """Compute CAR, unified 2–40 Hz RMS-cleaned per-epoch Welch PSD, ``1/f`` slope, bandpower, and LZC."""
     fs = float(rec["sfreq"])
     ch_names = list(rec["ch_names"])
     x = np.asarray(rec["data"], dtype=np.float64)
     x = x - x.mean(axis=0, keepdims=True)
-    sos_psd = signal.butter(4, [1.0, min(40.0, 0.45 * fs)], btype="bandpass", fs=fs, output="sos")
-    xf = signal.sosfiltfilt(sos_psd, x, axis=1)
-    eps = _select_clean_epochs(xf, fs)
-    x_clean = eps.reshape(xf.shape[0], -1)
+    # Single 2–40 Hz bandpass suppresses the 1 Hz drift spike in S32-DMT.bdf so
+    # relative bandpower and the clean-epoch RMS mask are unified across PSD, LZC, and SpEnt.
+    sos = signal.butter(4, [2.0, min(40.0, 0.45 * fs)], btype="bandpass", fs=fs, output="sos")
+    xf = signal.sosfiltfilt(sos, x, axis=1)
+    eps, keep_mask = _select_clean_epochs(xf, fs, epoch_s=4.0, return_mask=True)
 
     post_idx = [i for i, c in enumerate(ch_names) if c in POSTERIOR_CHS]
     if not post_idx:
         post_idx = list(range(len(ch_names)))
-    nperseg = min(int(round(4.0 * fs)), x_clean.shape[1])
-    freqs, psd = spectral.compute_welch_psd(x_clean.T, fs=fs, nperseg=nperseg, axis=0)
+    # Compute Welch PSD per 4 s epoch and average across kept epochs (no non-contiguous concat!).
+    ep_len = eps.shape[2]
+    nperseg = min(int(round(4.0 * fs)), ep_len)
+    psd_epochs = []
+    freqs = None
+    for ei in range(eps.shape[1]):
+        freqs, psd_e = spectral.compute_welch_psd(eps[:, ei, :].T, fs=fs, nperseg=nperseg, axis=0)
+        psd_epochs.append(psd_e)
+    psd = np.mean(psd_epochs, axis=0)
     psd_post = psd[:, post_idx].mean(axis=1)
     _, exp_all, _ = spectral.detrend_one_over_f(freqs, psd, fit_range=fit_range, axis=0)
     bp = spectral.compute_bandpower(freqs, psd_post, BANDS, relative=True)
 
-    sos_lzc = signal.butter(4, [2.0, min(40.0, 0.45 * fs)], btype="bandpass", fs=fs, output="sos")
-    eps_l = _select_clean_epochs(signal.sosfiltfilt(sos_lzc, x, axis=1), fs)
     step = max(1, int(round(fs / 100.0)))
-    n_ep_use = min(6, eps_l.shape[1])
-    lzcs = [float(complexity.compute_lzc(eps_l[ch, ei, ::step])) for ch in post_idx for ei in range(n_ep_use)]
-    spes = [float(complexity.compute_spectral_entropy(eps_l[ch, ei, ::step])) for ch in post_idx for ei in range(n_ep_use)]
+    n_ep_use = min(6, eps.shape[1])
+    lzcs = [float(complexity.compute_lzc(eps[ch, ei, ::step])) for ch in post_idx for ei in range(n_ep_use)]
+    spes = [float(complexity.compute_spectral_entropy(eps[ch, ei, ::step])) for ch in post_idx for ei in range(n_ep_use)]
     return {
         "freqs": freqs,
         "psd_post": psd_post,
@@ -158,7 +171,7 @@ def analyze_dmt_eeg(rec: Dict[str, object], fit_range: Tuple[float, float] = (3.
         "one_over_f_exp": float(np.nanmedian(exp_all)),
         "lzc": float(np.mean(lzcs)),
         "spectral_entropy": float(np.mean(spes)),
-        "n_epochs_kept": int(eps.shape[1]),
+        "n_epochs_kept": int(np.sum(keep_mask)),
     }
 
 
@@ -264,7 +277,7 @@ def _plot_emp_bands(ax, emp_ec: Dict[str, object], emp_dmt: Dict[str, object]) -
     ax.set_xticks(x)
     ax.set_xticklabels([k.capitalize() for k in BAND_ORDER], fontsize=8.5)
     ax.set_ylabel("Relative posterior power")
-    ax.set_title("Empirical Band Shift (Δ↑ incl. 1 Hz drift, α↓)", fontsize=9.3, fontweight="bold")
+    ax.set_title("Empirical Band Shift (2–40 Hz, per-epoch PSD)", fontsize=9.1, fontweight="bold")
     ax.legend(frameon=False, fontsize=8)
     ax.grid(axis="y", alpha=0.25)
 

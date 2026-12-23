@@ -41,7 +41,7 @@
 # |---|---|---|
 # | Connectome | AAL-90 (undirected, row-normalized Eq. 4) | TVB bundled `connectivity_68.zip` (symmetrized, row-normalized Eq. 4) |
 # | Simulation length | 660 s (60 s burn-in), 6 seeds/point | 50 s (10 s burn-in), 1 seed/point (`dt = 1 ms`) via `nb.sweep(..., device="cpu")` |
-# | Input noise scaling | `p(t) ~ N(2, 2)` in `Neuromod2020` (`dt = 1 ms`) | `p_sigma = 2.0`, discrete per-ms `d_y1 = 0.5 * (0.001 * A * a * p_sigma)^2 * dt` matching `dt = 1 ms` |
+# | Input noise scaling | `p(t) ~ N(2, 2)` in `Neuromod2020` (`dt = 1 ms`) | `p_sigma = 2.0`, continuous `d_y1 = 0.5 * (0.001 * A * a * p_sigma)^2` (exact match at `dt = 1 ms`, `√dt` scaling) |
 # | Parameter grids | Dense $(\alpha,\beta)$ and $(\alpha,r_0)$ grids | `4×4` $(\alpha,\beta)$ grid + `4×4` $(\alpha,r_0)$ grids at $\beta=0$ and $\beta=0.4$ |
 # | BOLD & sFC thresholding | 0.01–0.1 Hz Bessel, 500 FT surrogates + FDR | `apply_balloon_windkessel(..., preset="stephan2007_3t")`, 0.02–0.15 Hz Butterworth, positive-weighted sFC |
 # | Graph & FCD metrics | BCT Louvain (200 runs), 100 s Clarkson FCD | Greedy modularity $Q_w$, Dijkstra $E_w$, 12 s Clarkson FCD (`step=2 s`) |
@@ -49,7 +49,7 @@
 # %% [markdown]
 # ## 1. Connectome Loading & `CoronelJRModel` Parity Verification (Fig. 1)
 #
-# We load the symmetrized, row-normalized 68-region Desikan–Killiany connectome (matching Paper Eq. 4), explicitly construct `CoronelJRModel` (`ExprModel.from_equations`), attach it to a `Subnetwork` with `EulerStochastic` (`dt = 1.0 ms`, discrete per-ms `p_sigma = 2.0` mapped to TVB's `nsig = 0.5 * (0.001 * A * a * p_sigma)^2 * dt` convention), and verify C++ `ExprVm` single-step parity against NumPy `dfun`.
+# We load the symmetrized, row-normalized 68-region Desikan–Killiany connectome (matching Paper Eq. 4), explicitly construct `CoronelJRModel` (`ExprModel.from_equations`), attach it to a `Subnetwork` with `EulerStochastic` (`dt = 1.0 ms`, `p_sigma = 2.0` mapped to TVB's `nsig = 0.5 * (0.001 * A * a * p_sigma)^2` convention), and verify C++ `ExprVm` single-step parity against NumPy `dfun`.
 
 # %%
 import numpy as np
@@ -72,7 +72,7 @@ print(f"Sweep params sample: {list(nb.available_sweep_params(net_base))[:8]}")
 # %% [markdown]
 # ## 2. Cholinergic $(\alpha, \beta)$ Parameter Space (Figs. 2–3)
 #
-# Fixing noradrenergic filter gain at its default $r_0 = 0.56\text{ mV}^{-1}$, we sweep a `4 × 4` grid of excitatory gain $\alpha \in [0, 1]$ and inhibitory gain $\beta \in [0, 0.5]$ using `nb.sweep(..., device="cpu")`. We then compute weighted global efficiency $E_w$ (integration) and modularity $Q_w$ (segregation) on the positive BOLD sFC matrices. Note that at the extreme upper corner ($\alpha=1.0, \beta=0.5$), `v_pyr` approaches the upper sigmoid plateau ($\approx 19\text{ mV}$), so the hemodynamic drive becomes nearly constant and the shared initial Balloon–Windkessel transient dominates (`E_w ≈ 1, Q_w ≈ 0`).
+# Fixing noradrenergic filter gain at its default $r_0 = 0.56\text{ mV}^{-1}$, we sweep a `4 × 4` grid of excitatory gain $\alpha \in [0, 1]$ and inhibitory gain $\beta \in [0, 0.5]$ using `nb.sweep(..., device="cpu")`. We then compute weighted global efficiency $E_w$ (integration) and modularity $Q_w$ (segregation) on the positive BOLD sFC matrices. Note that across the high-excitation / low-inhibition boundary cells (`α = 1.0` column and `β = 0.0, α ≥ 0.33`, 6/16 cells), `v_pyr` saturates on the upper sigmoid plateau, driving the hemodynamic drive nearly constant so the shared Balloon–Windkessel transient yields `E_w ≈ 1.0, Q_w ≈ 0.0` (physiological runaway excitation boundary).
 
 # %%
 alpha_vals = np.linspace(0.0, 1.0, 4)

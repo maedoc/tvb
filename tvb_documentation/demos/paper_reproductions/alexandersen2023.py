@@ -231,9 +231,7 @@ def _run_stage_trials(
             h_gain=np.full(n, h_val),
             time_scale=np.full(n, ts_val),
         )
-        sch = integrators.HeunStochastic(
-            dt=dt, noise=noise.Additive(nsig=np.array([1e-5, 1e-5]), noise_seed=100 + ti * 13 + tr_i)
-        )
+        sch = integrators.HeunDeterministic(dt=dt)
         sub = mosaic.Subnetwork(name="ctx", model=model, nnodes=n, scheme=sch)
         sub.projections = [
             mosaic.intra(
@@ -422,7 +420,7 @@ def plot_paired_comparison(repro_path: str = OUT_FIG_PATH, repro_fig=None):
             "(Alexandersen et al., 2023, J R Soc Interface, CC-BY 4.0)"
         ),
         repro_title=(
-            "This TVB Reproduction (Budapest 83-Node, cv=1.3 m/s, raw W, ExprVm Hopf, 4×10 s)"
+            "This TVB Reproduction (Budapest 83-Node, cv=1.3 m/s, raw W, ExprVm Hopf, det. Heun, 4×10 s)"
         ),
         layout="vertical",
         figsize=(13.2, 11.4),

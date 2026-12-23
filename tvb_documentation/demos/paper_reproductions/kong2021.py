@@ -148,8 +148,9 @@ def build_pmfm_mosaic(
         w=np.asarray(params["w"], dtype=np.float64),
         I_o=np.asarray(params["I_o"], dtype=np.float64),
     )
-    # TVB EulerStochastic adds sqrt(2 * nsig * dt) * xi -> nsig = 0.5 * sigma^2
-    nsig = (0.5 * np.asarray(params["sigma"], dtype=np.float64) ** 2)[:, None]
+    # TVB integrates in ms; sigma is in s^(-1/2), so sqrt(2 * nsig * dt_ms) = sigma * sqrt(dt_ms / 1000)
+    # => nsig = 0.5 * sigma^2 / 1000.0
+    nsig = (0.5 * np.asarray(params["sigma"], dtype=np.float64) ** 2 / 1000.0)[:, None]
     sn = Subnetwork(
         name="ctx",
         model=rww,
@@ -185,7 +186,7 @@ def simulate_bold_and_fcd(
     _, y = sim.local_results["ctx"][0]
     s_ts = np.asarray(y[:, 0, :, 0], dtype=np.float64)
     _, bold = apply_balloon_windkessel(
-        s_ts, dt_ms=100.0, tr_ms=PMFM_CONSTANTS["tr_ms"], preset="stephan2007_3t"
+        s_ts, dt_ms=100.0, tr_ms=PMFM_CONSTANTS["tr_ms"], preset="stephan2007_3t", resample=True
     )
     bold_post = bold[burn_in_trs:]
     fc_mat = fcd.compute_fc(bold_post)
@@ -271,30 +272,17 @@ def simulate_ensemble_fc_fcd(
     }
 
 
-def _apply_kick_pulse(
-    dk68: Dict[str, object],
-    params: Dict[str, np.ndarray],
+def _apply_state_reset_kick(
     s_cur: np.ndarray,
     targets: np.ndarray,
-    G: float,
-    seed: int,
-    pulse_ms: float = 720.0,
+    s_max: float,
+    alpha: float = 0.8,
 ) -> np.ndarray:
-    """Apply a simplified 1-TR (720 ms) additive I_o ± 0.25 pulse.
-
-    Note: This is a demo-scale approximation of the Methods p. 13 kick protocol
-    (which resets S via 0.8 * (S_max - S)); it runs a fresh short Simulator call
-    and returns the post-pulse S vector.
-    """
-    p_kick = {k: np.array(v, copy=True) for k, v in params.items()}
-    s_mid = 0.5 * (float(s_cur.min()) + float(s_cur.max()))
+    """Apply Kong et al. (2021) Methods p. 13 state reset: ``S += 0.8 * (S_max - S)``."""
+    s_reset = np.array(s_cur, dtype=np.float64, copy=True)
     for r in targets:
-        p_kick["I_o"][r] += 0.25 if s_cur[r] <= s_mid else -0.25
-    net_k, _ = build_pmfm_mosaic(dk68, p_kick, G=G, seed=seed)
-    sim_k = Simulator(nets=net_k, simulation_length=float(pulse_ms), backend="cpp").configure()
-    sim_k.run(initial_conditions=[s_cur[None, :, None].astype(np.float32)])
-    _, yk = sim_k.local_results["ctx"][0]
-    return np.asarray(yk[-1, 0, :, 0], dtype=np.float64)
+        s_reset[r] = np.clip(s_reset[r] + alpha * (s_max - s_reset[r]), 0.0, 1.0)
+    return s_reset
 
 
 def run_causal_perturbation(
@@ -302,38 +290,50 @@ def run_causal_perturbation(
     params: Dict[str, np.ndarray],
     target_idx: Sequence[int],
     *,
-    G: float = 0.80,
+    G: float = 0.48,
     n_trials: int = 8,
     pre_ms: float = 20000.0,
     post_ms: float = 160000.0,
     seed_base: int = 100,
 ) -> np.ndarray:
-    """Apply a simplified 1-TR additive I_o ± 0.25 kick to ``target_idx``.
+    """Apply Kong et al. (2021) Methods p. 13 ``0.8 * (S_max - S)`` reset with matched CRN.
 
-    Demo-scale approximation of Kong et al. (2021) Methods p. 13; each trial
-    restarts a fresh ``Simulator`` after the 720 ms pulse (discarding the pulse
-    segment and resetting the Balloon hemodynamic state).
+    Baseline and perturbed branches fork symmetrically from the identical pre-kick
+    state ``s_fork`` and share the exact same post-kick noise seed (common random
+    numbers, CRN); both branches initialize the Balloon hemodynamic model and
+    delay history identically at the fork point.
     """
     n = dk68["weights"].shape[0]
     deltas = np.zeros(n_trials, dtype=np.float64)
     targets = np.asarray(list(target_idx), dtype=int)
     for k in range(n_trials):
-        seed = seed_base + k * 13
-        net, _ = build_pmfm_mosaic(dk68, params, G=G, seed=seed)
-        ic_low = np.full((1, n, 1), 0.12, dtype=np.float32)
-        sim_b = Simulator(nets=net, simulation_length=float(pre_ms + post_ms), backend="cpp").configure()
-        sim_b.run(initial_conditions=[ic_low])
+        seed_pre = seed_base + k * 13
+        seed_post = seed_pre + 1
+        net_pre, _ = build_pmfm_mosaic(dk68, params, G=G, seed=seed_pre)
+        ic_low = np.full((1, n, 1), 0.15, dtype=np.float32)
+        sim_pre = Simulator(nets=net_pre, simulation_length=float(pre_ms), backend="cpp").configure()
+        sim_pre.run(initial_conditions=[ic_low])
+        _, y_pre = sim_pre.local_results["ctx"][0]
+        s_pre = np.asarray(y_pre[:, 0, :, 0], dtype=np.float64)
+        s_fork = s_pre[-1]
+        s_max = float(np.max(s_pre))
+        s_after = _apply_state_reset_kick(s_fork, targets, s_max=s_max, alpha=0.8)
+
+        # Matched CRN post-kick branches sharing identical seed_post
+        net_b, _ = build_pmfm_mosaic(dk68, params, G=G, seed=seed_post)
+        sim_b = Simulator(nets=net_b, simulation_length=float(post_ms), backend="cpp").configure()
+        sim_b.run(initial_conditions=[s_fork[None, :, None].astype(np.float32)])
         _, yb = sim_b.local_results["ctx"][0]
         s_b = np.asarray(yb[:, 0, :, 0], dtype=np.float64)
-        idx_p = int(round(pre_ms / 100.0))
-        s_after = _apply_kick_pulse(dk68, params, s_b[idx_p], targets, G, seed + 1, pulse_ms=720.0)
-        net_p, _ = build_pmfm_mosaic(dk68, params, G=G, seed=seed + 2)
+
+        net_p, _ = build_pmfm_mosaic(dk68, params, G=G, seed=seed_post)
         sim_p = Simulator(nets=net_p, simulation_length=float(post_ms), backend="cpp").configure()
         sim_p.run(initial_conditions=[s_after[None, :, None].astype(np.float32)])
         _, yp = sim_p.local_results["ctx"][0]
         s_p = np.asarray(yp[:, 0, :, 0], dtype=np.float64)
-        _, b_base = apply_balloon_windkessel(s_b[idx_p:], dt_ms=100.0, tr_ms=720.0, preset="stephan2007_3t")
-        _, b_pert = apply_balloon_windkessel(s_p, dt_ms=100.0, tr_ms=720.0, preset="stephan2007_3t")
+
+        _, b_base = apply_balloon_windkessel(s_b, dt_ms=100.0, tr_ms=720.0, preset="stephan2007_3t", resample=True)
+        _, b_pert = apply_balloon_windkessel(s_p, dt_ms=100.0, tr_ms=720.0, preset="stephan2007_3t", resample=True)
         _, fv_b = fcd.compute_sw_fcd(b_base[20:], window_size=30, window_step=3, tr_s=0.72, band=(0.01, 0.08))
         _, fv_p = fcd.compute_sw_fcd(b_pert[20:], window_size=30, window_step=3, tr_s=0.72, band=(0.01, 0.08))
         deltas[k] = float(np.mean(fv_p) - np.mean(fv_b))

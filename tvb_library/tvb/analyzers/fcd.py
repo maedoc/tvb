@@ -62,6 +62,7 @@ def compute_fc(
     method: str = "pearson",
     return_upper: bool = False,
     fisher_z: bool = False,
+    shrinkage: float = 0.0,
     diag: float = 1.0,
 ) -> np.ndarray:
     """Compute the ``(N, N)`` Functional Connectivity matrix (or upper triangle) from ``(T, N)`` data.
@@ -76,12 +77,20 @@ def compute_fc(
         When True, return the 1-D strict upper-triangular vector.
     fisher_z : bool, default=False
         When True, apply Fisher ``arctanh`` transform to off-diagonal correlations.
+    shrinkage : float, default=0.0
+        Optional off-diagonal shrinkage factor in ``[0, 1)`` scaling correlations by
+        ``1 - shrinkage`` (matching C++ ``fc_tril_to_fisher_z``). Kept at ``0.0``
+        by default for backward compatibility; note that C++ ``fc_fisher_z``
+        defaults to ``0.05``.
     diag : float, default=1.0
         Value placed on the diagonal when ``return_upper=False``.
     """
     arr = np.asarray(bold_ts, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[0] < 2:
         raise ValueError("bold_ts must be a 2-D array of shape (T, N) with T >= 2.")
+    shrink = float(shrinkage)
+    if not (0.0 <= shrink < 1.0):
+        raise ValueError(f"shrinkage must be in [0, 1), got {shrinkage!r}.")
     if method == "spearman":
         arr = stats.rankdata(arr, axis=0)
     elif method != "pearson":
@@ -96,6 +105,8 @@ def compute_fc(
         corr = np.clip(unit.T @ unit, -1.0, 1.0)
         corr = np.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0)
         fc[np.ix_(valid, valid)] = corr
+    if shrink > 0.0:
+        fc *= (1.0 - shrink)
     if fisher_z:
         fc = np.arctanh(np.clip(fc, -1.0 + 1e-12, 1.0 - 1e-12))
     np.fill_diagonal(fc, float(diag))
@@ -137,14 +148,14 @@ def compute_sw_fcd(
     tr_s: float = None,
     band: Tuple[float, float] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute sliding-window FCD matrix and upper-triangular vector (``sw_fcd.cpp`` parity).
+    """Compute sliding-window FCD matrix and upper-triangular vector (C++ ``fcd_summary`` parity).
 
     Parameters
     ----------
     bold_ts : ndarray, shape (T, N)
         BOLD time series (samples × regions).
     window_size : int
-        Sliding-window length in samples (inclusive span ``window_size + 1`` when available).
+        Exact sliding-window length in samples (matching C++ ``fcd_summary``).
     window_step : int
         Step size between successive windows in samples.
     tr_s : float, optional
@@ -156,10 +167,9 @@ def compute_sw_fcd(
     if arr.ndim != 2:
         raise ValueError(f"Expected 2-D array (time, regions), got shape {arr.shape}.")
     t_max, _ = arr.shape
-    span = min(int(window_size), max(2, t_max - 1))
-    win_len = min(t_max, span + 1)
+    win_len = min(t_max, max(2, int(window_size)))
     step = max(1, int(window_step))
-    starts = np.arange(0, max(1, t_max - span), step, dtype=int)
+    starts = np.arange(0, max(1, t_max - win_len + 1), step, dtype=int)
     starts = starts[starts + win_len <= t_max]
     if starts.size == 0:
         starts = np.array([0], dtype=int)
@@ -279,7 +289,7 @@ def fcd_ks_distance(
 def _rww_transfer(x: float, a: float, b: float, d: float) -> float:
     u = a * x - b
     if abs(u) < 1e-6:
-        return 1.0 / d
+        return float(1.0 / d + 0.5 * u)
     return float(u / (1.0 - np.exp(-d * u)))
 
 
@@ -347,6 +357,23 @@ def _mean_exc_current(
     dt: float,
     sigma: float,
     backend_name: str,
+    *,
+    a_e: float = 310.0,
+    b_e: float = 125.0,
+    d_e: float = 0.16,
+    gamma_e: float = 0.000641,
+    tau_e: float = 100.0,
+    w_p: float = 1.4,
+    J_N: float = 0.15,
+    W_e: float = 1.0,
+    a_i: float = 615.0,
+    b_i: float = 177.0,
+    d_i: float = 0.087,
+    gamma_i: float = 0.001,
+    tau_i: float = 10.0,
+    W_i: float = 0.7,
+    I_o: float = 0.382,
+    lamda: float = 0.0,
 ) -> np.ndarray:
     from tvb.datatypes.connectivity import Connectivity
     from tvb.simulator import coupling, integrators, models, monitors, noise, simulator
@@ -363,6 +390,22 @@ def _mean_exc_current(
     mdl = models.ReducedWongWangExcInh(
         G=np.array([float(G)]),
         J_i=j_i.copy(),
+        a_e=np.array([float(a_e)]),
+        b_e=np.array([float(b_e)]),
+        d_e=np.array([float(d_e)]),
+        gamma_e=np.array([float(gamma_e)]),
+        tau_e=np.array([float(tau_e)]),
+        w_p=np.array([float(w_p)]),
+        J_N=np.array([float(J_N)]),
+        W_e=np.array([float(W_e)]),
+        a_i=np.array([float(a_i)]),
+        b_i=np.array([float(b_i)]),
+        d_i=np.array([float(d_i)]),
+        gamma_i=np.array([float(gamma_i)]),
+        tau_i=np.array([float(tau_i)]),
+        W_i=np.array([float(W_i)]),
+        I_o=np.array([float(I_o)]),
+        lamda=np.array([float(lamda)]),
     )
     integ = (
         integrators.EulerStochastic(
@@ -386,7 +429,7 @@ def _mean_exc_current(
     skip = int(0.8 * data.shape[0])
     s_e = data[skip:, 0, :, 0].mean(axis=0)
     s_i = data[skip:, 1, :, 0].mean(axis=0)
-    return 0.382 + 1.4 * 0.15 * s_e + float(G) * 0.15 * (weights @ s_e) - j_i * s_i
+    return W_e * I_o + w_p * J_N * s_e + float(G) * J_N * (weights @ s_e) - j_i * s_i
 
 
 def balance_fic(
@@ -398,10 +441,34 @@ def balance_fic(
     dt: float = 0.1,
     sigma: float = 1e-4,
     backend_name: str = "cpp",
+    *,
+    tol: float = 0.005,
+    a_e: float = 310.0,
+    b_e: float = 125.0,
+    d_e: float = 0.16,
+    gamma_e: float = 0.000641,
+    tau_e: float = 100.0,
+    w_p: float = 1.4,
+    J_N: float = 0.15,
+    W_e: float = 1.0,
+    a_i: float = 615.0,
+    b_i: float = 177.0,
+    d_i: float = 0.087,
+    gamma_i: float = 0.001,
+    tau_i: float = 10.0,
+    W_i: float = 0.7,
+    I_o: float = 0.382,
+    lamda: float = 0.0,
 ) -> np.ndarray:
     """Analytical Deco (2014) FIC followed by optional adaptive C++ refinement (``balance_fic.cpp``)."""
+    model_kwargs = dict(
+        a_e=a_e, b_e=b_e, d_e=d_e, gamma_e=gamma_e, tau_e=tau_e,
+        w_p=w_p, J_N=J_N, W_e=W_e,
+        a_i=a_i, b_i=b_i, d_i=d_i, gamma_i=gamma_i, tau_i=tau_i,
+        W_i=W_i, I_o=I_o, lamda=lamda,
+    )
     w = np.asarray(weights, dtype=np.float64)
-    j_i = balance_fic_analytical(w, G, target_current=target_current)
+    j_i = balance_fic_analytical(w, G, target_current=target_current, **model_kwargs)
     if refine_steps <= 0 or float(G) <= 0.0:
         return j_i
 
@@ -409,18 +476,21 @@ def balance_fic(
     best_err = np.inf
     prev_err = np.inf
     slow = 1.0
+    tol_val = float(tol)
     for step in range(int(refine_steps)):
-        i_e = _mean_exc_current(j_i, w, G, sim_ms=sim_ms, dt=dt, sigma=sigma, backend_name=backend_name)
+        i_e = _mean_exc_current(
+            j_i, w, G, sim_ms=sim_ms, dt=dt, sigma=sigma, backend_name=backend_name, **model_kwargs
+        )
         diff = i_e - target_current
         max_err = float(np.max(np.abs(diff)))
         if max_err < best_err:
             best_err = max_err
             best_j = j_i.copy()
-        if max_err <= 0.005:
+        if max_err <= tol_val:
             break
         if step > 0 and max_err > 2.0 * prev_err:
             slow *= 0.5
         prev_err = max_err
-        delta = np.sign(diff) * np.maximum(0.005, slow * np.abs(diff))
+        delta = np.where(np.abs(diff) > tol_val, slow * diff, 0.0)
         j_i = np.maximum(0.01, j_i + delta)
     return best_j

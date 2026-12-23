@@ -150,11 +150,16 @@ def build_breyton_net(
 
 
 def compute_cascade_profile(r_tn: np.ndarray) -> Tuple[np.ndarray, float]:
-    """Compute cascade profile mean(|z_i(t)|) and its AUC (Breyton Methods)."""
-    mu = np.mean(r_tn, axis=0, keepdims=True)
-    sd = np.std(r_tn, axis=0, keepdims=True) + 1e-8
-    z = (r_tn - mu) / sd
-    profile = np.mean(np.abs(z), axis=1)
+    """Compute cascade profile ``|z(mean_i(r_i(t)))|`` and its mean AUC (Breyton 2025 Fig. 3).
+
+    Averaging spatially across nodes *before* z-scoring and taking ``abs`` suppresses
+    incoherent noise (unlike ``mean_i(|z_i(t)|)``, which collapses to ``sqrt(2/pi) ≈ 0.798``
+    for stationary Gaussian noise). Matches ``paper.xml`` Fig. 3 (*"AUC of the z-scored
+    absolute mean signal"*; note Methods prose describes the per-node order).
+    """
+    m = np.mean(r_tn, axis=1)
+    z = (m - np.mean(m)) / (np.std(m) + 1e-8)
+    profile = np.abs(z)
     return profile, float(np.mean(profile))
 
 
@@ -289,12 +294,12 @@ def compute_spci_ratio(
     post = t_arr >= stim_onset
     lz_base = compute_binary_lzc(r_base[post], thresh=thresh)
     lz_stim = compute_binary_lzc(r_stim[post], thresh=thresh)
-    # Guard small-denominator inflation: raw LZ_stim / LZ_base blows up when baseline
-    # is near-silent (e.g., weak G=0.20 with LZ_base ≈ 0.03). Report raw ratio when
-    # LZ_base >= 0.05; otherwise use the bounded additive offset 1 + (LZ_stim - LZ_base).
+    # Consistent sPCI formula: report raw ratio LZ_stim / LZ_base ONLY when LZ_base >= 0.05;
+    # otherwise mask spci as NaN so incompatible additive offsets are never mixed on one curve.
     spci_raw = float(lz_stim / lz_base) if lz_base > 1e-3 else np.nan
     spci_guarded = bool(lz_base < 0.05)
-    spci = float(1.0 + (lz_stim - lz_base)) if spci_guarded else spci_raw
+    spci = np.nan if spci_guarded else spci_raw
+    spci_additive = float(1.0 + (lz_stim - lz_base))
     return {
         "t": t_arr,
         "r_base": r_base,
@@ -303,10 +308,39 @@ def compute_spci_ratio(
         "lz_stim": lz_stim,
         "spci": spci,
         "spci_raw": spci_raw,
+        "spci_additive": spci_additive,
         "spci_guarded": spci_guarded,
         "stim_onset": stim_onset,
         "stim_node": stim_node,
     }
+
+
+def compute_spci_ratio_multiseed(
+    sc: Dict[str, object],
+    g: float,
+    seeds: Sequence[int] = (42, 43, 44),
+    **kwargs,
+) -> Dict[str, object]:
+    """Average ``compute_spci_ratio`` across multiple matched seeds (returns first trace for carpets)."""
+    runs = [compute_spci_ratio(sc, g=g, seed=int(s), **kwargs) for s in seeds]
+    lz_b = float(np.mean([r["lz_base"] for r in runs]))
+    lz_s = float(np.mean([r["lz_stim"] for r in runs]))
+    spci_raw = float(lz_s / lz_b) if lz_b > 1e-3 else np.nan
+    spci_guarded = bool(lz_b < 0.05)
+    valid_spcis = [r["spci"] for r in runs if np.isfinite(r["spci"])]
+    spci = np.nan if spci_guarded else (float(np.mean(valid_spcis)) if valid_spcis else spci_raw)
+    out = dict(runs[0])
+    out.update({
+        "lz_base": lz_b,
+        "lz_stim": lz_s,
+        "spci": spci,
+        "spci_raw": spci_raw,
+        "spci_additive": float(1.0 + (lz_s - lz_b)),
+        "spci_guarded": spci_guarded,
+        "spci_sem": float(np.std(valid_spcis) / np.sqrt(len(valid_spcis))) if len(valid_spcis) > 1 else 0.0,
+        "n_seeds": len(seeds),
+    })
+    return out
 
 
 def run_synthetic_state_classification(
@@ -376,10 +410,10 @@ def plot_fig2_regimes(
         axes[1, ci].fill_between(t, 0.0, prof, color="#1f77b4", alpha=0.2)
         axes[1, ci].set_title(f"Cascades AUC = {auc:.3f}", fontsize=8.5)
         axes[1, ci].set_xlabel("Model time (a.u.)")
-        axes[1, ci].set_ylim(0.0, 1.6)
+        axes[1, ci].set_ylim(0.0, max(2.2, float(np.max(prof)) * 1.12))
         axes[1, ci].grid(alpha=0.2)
         if ci == 0:
-            axes[1, ci].set_ylabel(r"$\langle |z_i(t)| \rangle$")
+            axes[1, ci].set_ylabel(r"$|z(\langle r_i(t) \rangle)|$")
     fig.subplots_adjust(left=0.06, right=0.92, top=0.86, bottom=0.11, wspace=0.18, hspace=0.22)
     cax = fig.add_axes([0.935, 0.42, 0.015, 0.42])
     fig.colorbar(im, cax=cax, label="Firing rate r")
@@ -399,7 +433,8 @@ def plot_fig2s1_perturbation(spci_runs: Sequence[Tuple[str, Dict[str, object]]])
             extent=[float(t[0]), float(t[-1]), 0, diff.shape[1]],
         )
         axes[0, ci].axvline(res["stim_onset"], color="#00ffff", ls="--", lw=1.2)
-        axes[0, ci].set_title(f"{label}\nsPCI = {res['spci']:.2f}", fontsize=9.5, fontweight="bold")
+        spci_lbl = f"sPCI = {res['spci']:.2f}" if np.isfinite(res["spci"]) else "sPCI masked (LZ₀<0.05)"
+        axes[0, ci].set_title(f"{label}\n{spci_lbl}", fontsize=9.5, fontweight="bold")
         axes[0, ci].set_xticks([])
         axes[1, ci].imshow(
             diff.T, aspect="auto", origin="lower", cmap="RdBu_r", vmin=-1.5, vmax=1.5,
@@ -435,10 +470,19 @@ def plot_fig3_parameter_space(
     for ax, (key, title, cmap) in zip(axes.ravel(), specs):
         if key == "spci":
             gx, sy = spci_1d
-            ax.plot(gx, sy, "o-", color="#d62728", lw=2.0, ms=6)
+            valid = np.isfinite(sy)
+            if np.any(valid):
+                ax.plot(gx[valid], sy[valid], "o-", color="#d62728", lw=2.0, ms=6, label="LZ_stim / LZ_base")
+            if np.any(~valid):
+                ax.plot(
+                    gx[~valid], np.ones(int(np.sum(~valid))), "o",
+                    mfc="none", mec="#666666", mew=1.8, ms=7,
+                    label="Masked (LZ_base < 0.05)",
+                )
             ax.axhline(1.0, color="#666", ls="--", lw=0.9)
             ax.set_xlabel("Global coupling G")
             ax.set_ylabel("sPCI = LZ_stim / LZ_base")
+            ax.legend(frameon=False, fontsize=7.5, loc="best")
             ax.grid(alpha=0.25)
         else:
             im = ax.imshow(grids[key], origin="lower", aspect="auto", cmap=cmap, extent=extent)

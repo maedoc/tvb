@@ -146,7 +146,7 @@ plt.show()
 # %% [markdown]
 # ## 8. Supplemental Experiments (Supp. Figs. S1, S2, S4, S6, S8)
 #
-# - **S1 & S8 (partial relaxation)**: With `10–12 s` windows ($\ll \tau_j \approx 78\text{ s}$ at `LR = 3.5`), both uniform extreme targets (`ρ = 5.0, 6.88 Hz` in S1) and heterogeneous targets ($\rho_i$ in S8) show monotonic ordering but only partial relaxation toward the target lines.
+# - **S1 & S8 (partial relaxation)**: With `10 s` windows ($\ll \tau_j \approx 78\text{ s}$ at `LR = 3.5`), uniform extreme targets (`ρ = 5.0, 6.88 Hz` in S1) show monotonic ordering with partial relaxation. For heterogeneous targets ($\rho_i$ in S8), we use faster `LR = 35` over `20 s` (`G = 2.0`, $\sigma = 0.003$) so `J_gaba` converges across `ρ_i > 3.5 Hz` without Jensen-inequality bias in the reconstructed time-averaged rates.
 # - **S4 (positive-mean OU dynamic gain)**: Both **HDMF (`LR = 35`)** and **Static DMF** are driven by the **exact same positive-mean OU neuromodulatory gain trajectory** ($w_{\text{gain,mean}} = 0.25$, $\tau_{wg} = 1\text{ s}$, $\sigma_{wg} = 0.004$, stationary std $\approx 0.089$), staying smoothly inside $(0, 1)$ without hitting the `0.0` floor.
 
 # %%

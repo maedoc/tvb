@@ -107,19 +107,76 @@ def compute_wiring_distance(gm: np.ndarray, n_comp: int = 3) -> np.ndarray:
     return np.linalg.norm(g[:, None, :] - g[None, :, :], axis=-1)
 
 
+def threshold_sc_sparsity(sc: np.ndarray, sparsity: float = 0.90) -> np.ndarray:
+    """Apply symmetric row-wise sparsity thresholding (BrainSpace convention)."""
+    x = np.asarray(sc, dtype=np.float64)
+    thr = np.quantile(x, sparsity, axis=1, keepdims=True)
+    kept = np.where(x >= thr, x, 0.0)
+    return 0.5 * (kept + kept.T)
+
+
+def rebalance_fic_for_wp(
+    w_base: np.ndarray,
+    g_cpl: float,
+    wp_vec: np.ndarray,
+    *,
+    target_current: float = 0.3772258064,
+    w_p_ref: float = 1.4,
+    a_e: float = 310.0,
+    b_e: float = 125.0,
+    d_e: float = 0.16,
+    gamma_e: float = 0.000641,
+    tau_e: float = 100.0,
+    J_N: float = 0.15,
+    a_i: float = 615.0,
+    b_i: float = 177.0,
+    d_i: float = 0.087,
+    gamma_i: float = 0.001,
+    tau_i: float = 10.0,
+    W_i: float = 0.7,
+    I_o: float = 0.382,
+    lamda: float = 0.0,
+) -> np.ndarray:
+    """Exact analytical FIC rebalance for a heterogeneous per-node ``w_p`` vector."""
+    from scipy import optimize
+    from tvb.analyzers.fcd import _rww_transfer, balance_fic_analytical
+
+    j_ref = balance_fic_analytical(w_base, g_cpl, target_current=target_current, w_p=w_p_ref)
+    r_e = _rww_transfer(target_current, a_e, b_e, d_e)
+    gt_e = gamma_e * tau_e * r_e
+    s_e = gt_e / (1.0 + gt_e)
+    in_deg = np.asarray(w_base, dtype=np.float64).sum(axis=1)
+    j_out = np.empty_like(j_ref)
+    for k, deg_k in enumerate(in_deg):
+        c_lr = float(g_cpl) * J_N * s_e * float(deg_k)
+
+        def _f_si(si: float) -> float:
+            i_i = W_i * I_o + J_N * s_e - si + lamda * c_lr
+            return si - gamma_i * tau_i * _rww_transfer(i_i, a_i, b_i, d_i)
+
+        s_i = float(optimize.brentq(_f_si, 1e-6, 5.0))
+        j_out[k] = max(0.01, j_ref[k] + (float(wp_vec[k]) - w_p_ref) * J_N * s_e / s_i)
+    return j_out
+
+
 def compute_subcortical_weighted_manifold(
     sc_sctx: np.ndarray,
     gm: np.ndarray,
     n_comp: int = 3,
 ) -> np.ndarray:
-    """Exact ``WeightedMan.m`` subcortical-weighted manifold score per subcortical ROI."""
+    """Exact ``WeightedMan.m`` subcortical-weighted manifold score per subcortical ROI.
+
+    Selects non-zero SC edges via ``w != 0.0`` (preventing accidental cancellation when
+    signed gradient components sum to zero), then collapses the ``n_comp`` weighted
+    manifold axes into a single scalar summary via ``.mean()``.
+    """
     n_sctx = sc_sctx.shape[1]
     scores = np.full(n_sctx, np.nan, dtype=np.float64)
     g = gm[:, :n_comp]
     for s_idx in range(n_sctx):
         w = sc_sctx[:, s_idx]
         weighted = g * w[:, None]
-        nz = np.abs(np.mean(weighted, axis=1)) > 0.0
+        nz = w != 0.0
         if np.any(nz):
             scores[s_idx] = float(np.mean(weighted[nz], axis=0).mean())
     return scores

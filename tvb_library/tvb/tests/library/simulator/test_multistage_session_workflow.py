@@ -441,7 +441,7 @@ def test_exprvm_custom_model_metal_parity_and_diagnostic_events():
 
     expr_compiler.clear_custom_expr_cache()
     try:
-        ic = [np.full((1, 2, 3, 1), 0.25, dtype=np.float64)]
+        ic = [np.full((2, 3, 1), 0.25, dtype=np.float64)]
         cpu_res = ir_adapters.run_ir_sweep_result(
             net,
             nstep=8,

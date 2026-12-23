@@ -180,18 +180,21 @@ fn main(
   for (var tid: u32 = gid.x; tid < total; tid += step_g) {
     let row: u32 = tid % B_batch;
     let vs: u32 = tid / B_batch;
+    let s: u32 = vs % n_sensors;
     let v: u32 = vs / n_sensors;
     var val: fp64 = mf_fp64(stmp_off + (vs * B_stride + row) * 2u);
     if (has_ref) {
-      var ref_val: fp64 = FP64_ZERO;
-      for (var k: u32 = 0u; k < n_sensors; k += 1u) {
-        if (static_words[fin_mask_off + k] != 0u) {
-          let rv: f32 = st_f32(ref_vec_off + k);
-          let sv: fp64 = mf_fp64(stmp_off + ((v * n_sensors + k) * B_stride + row) * 2u);
-          ref_val = fp64_fma(fp64_from_float(rv), sv, ref_val);
+      if (static_words[fin_mask_off + s] != 0u) {
+        var ref_val: fp64 = FP64_ZERO;
+        for (var k: u32 = 0u; k < n_sensors; k += 1u) {
+          if (static_words[fin_mask_off + k] != 0u) {
+            let rv: f32 = st_f32(ref_vec_off + k);
+            let sv: fp64 = mf_fp64(stmp_off + ((v * n_sensors + k) * B_stride + row) * 2u);
+            ref_val = fp64_fma(fp64_from_float(rv), sv, ref_val);
+          }
         }
+        val = fp64_sub(val, ref_val);
       }
-      val = fp64_sub(val, ref_val);
     }
     mon_emit_elem(mi, emit_idx, vs, n_vs, row, B_stride, fp64_to_float(val));
   }

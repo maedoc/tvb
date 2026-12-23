@@ -304,9 +304,20 @@ def plot_eeg_and_pareto(
     axes[0].legend(fontsize=8.5)
 
     axes[1].scatter(obj_ctrl[:, 0], obj_ctrl[:, 1], s=14, color="#a0aec0", alpha=0.45, label="Prior draws")
-    axes[1].scatter(obj_ctrl[pareto_mask, 0], obj_ctrl[pareto_mask, 1], s=36, color="#d69e2e", edgecolor="k", lw=0.5, label="Pareto front")
-    axes[1].scatter(obj_ctrl[so_idx, 0], obj_ctrl[so_idx, 1], s=90, color="#c53030", marker="*", label="Single-obj. best")
-    axes[1].set_title("Single- vs. Multi-Objective Trade-off")
+    pm_shape = obj_ctrl[pareto_mask, 2]
+    sc_p = axes[1].scatter(
+        obj_ctrl[pareto_mask, 0],
+        obj_ctrl[pareto_mask, 1],
+        s=32 + 18 * (pm_shape / max(float(np.max(pm_shape)) if pm_shape.size else 1.0, 1e-6)),
+        c=pm_shape,
+        cmap="viridis_r",
+        edgecolor="k",
+        lw=0.5,
+        label="3D Pareto front",
+    )
+    plt.colorbar(sc_p, ax=axes[1], fraction=0.046, pad=0.03, label="Shape loss")
+    axes[1].scatter(obj_ctrl[so_idx, 0], obj_ctrl[so_idx, 1], s=95, color="#c53030", marker="*", zorder=5, label="Single-obj. best")
+    axes[1].set_title("3D Pareto front (color = shape loss)")
     axes[1].set_xlabel(r"PSD loss ($1 - r$)")
     axes[1].set_ylabel("Peak frequency error (Hz)")
     axes[1].legend(fontsize=8)

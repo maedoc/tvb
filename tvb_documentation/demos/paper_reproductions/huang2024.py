@@ -334,7 +334,9 @@ def analyze_simulated_gradients(
     records: List[Dict[str, object]] = []
     for i in range(n_depth):
         ts = bold_all[i, :, 0, :, 0]
-        fc = np.corrcoef(ts.T)
+        # Match empirical preprocessing: linear detrend, GSR, and [0.01, 0.1] Hz bandpass.
+        ts_f = _preprocess_parcel_ts(ts, tr_s=BOLD_TR_S) if ts.shape[0] > 21 else detrend(ts.astype(np.float64), axis=0)
+        fc = np.corrcoef(ts_f.T)
         m = _compute_gradient_metrics(fc, g1_ref=g1_ref)
         if g1_ref is None:
             g1_ref = np.asarray(m["g1"], dtype=np.float64)
@@ -446,7 +448,7 @@ def plot_tvb_core_matrix_sweep(
     ax.plot(depth_grid, sim_res["matrix_fc"], "s-", color="#dc2626", linewidth=2.0, label="Matrix / transmodal |FC|")
     ax.set_xlabel("Propofol matrix-disruption depth")
     ax.set_ylabel("Mean within-pole |FC|")
-    ax.set_title("Core Preservation vs. Matrix Collapse")
+    ax.set_title("Within-Pole |FC| (Preprocessed BOLD)")
     ax.legend(frameon=False, fontsize=8)
     ax.grid(alpha=0.25)
 

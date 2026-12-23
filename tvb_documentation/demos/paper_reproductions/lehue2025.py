@@ -55,19 +55,20 @@ CACHE_DIR = pathlib.Path.home() / ".cache" / "tvb_paper_reproductions" / "lehue2
 STAGES = ("W", "N1", "N2", "N3")
 STAGE_COLORS = {"W": "#e06c88", "N1": "#f0b44b", "N2": "#66b27e", "N3": "#5b79b8"}
 
-NOISE_DIFFUSION_D = 5e-5
+NOISE_DIFFUSION_D = 0.002  # upstream D = 0.002 s^{1/2} inside sigmoid S(...)
 TR_SECONDS = 2.0
 BOLD_PRESET = "stephan2007_3t"
 BOLD_DRIVE_SCALE = 0.5
 BAND_HZ = (0.01, 0.1)
-BASE_G = 0.45
-BASE_AE = 5.5
-SWEEP_GRID_N = 8
-SWEEP_DURATION_MS = 180000.0
-MODALITY_DURATION_MS = 180000.0
+BASE_G = 0.16   # upstream whole_sweep_both_maps.py:30
+BASE_AE = 7.68  # upstream whole_sweep_both_maps.py:31
+SWEEP_DT_MS = 0.2
+SWEEP_GRID_N = 10
+SWEEP_DURATION_MS = 200000.0
+MODALITY_DURATION_MS = 200000.0
 MODALITY_SEEDS = (12, 24, 36)
-G_BOUNDS = (0.05, 3.0)
-AE_BOUNDS = (2.0, 10.0)
+G_BOUNDS = (0.02, 2.0)
+AE_BOUNDS = (2.0, 12.0)
 
 
 def _ensure_file(rel_path: str, local_name: str) -> pathlib.Path:
@@ -133,23 +134,27 @@ def load_lehue2025_dataset() -> Dict[str, object]:
 _WCP_CLS = None
 
 
-def get_wilson_cowan_plastic_cls():
-    """Build (and cache) the exact 3-var plastic Wilson–Cowan ``ExprModel`` class."""
+def get_wilson_cowan_plastic_cls(dt_ms: float = SWEEP_DT_MS):
+    """Build (and cache) the exact plastic Wilson–Cowan ``ExprModel`` class with noise inside ``S(...)``."""
     global _WCP_CLS
-    if _WCP_CLS is not None:
-        return _WCP_CLS
-    _WCP_CLS = models.ExprModel.from_equations(
-        name="WilsonCowanPlasticMap",
-        state_vars=("E", "I", "a_ie"),
+    key = round(float(dt_ms), 6)
+    if _WCP_CLS is None or not isinstance(_WCP_CLS, dict):
+        _WCP_CLS = {}
+    if key in _WCP_CLS:
+        return _WCP_CLS[key]
+    cls = models.ExprModel.from_equations(
+        name=f"WilsonCowanPlasticMap_dt{int(round(dt_ms * 1000))}",
+        state_vars=("E", "I", "a_ie", "eta"),
         params={
             "c_ee": 3.5, "c_ei": 3.75, "c_ii": 0.0,
-            "tau_e": 10.0, "tau_i": 20.0, "tau_ip": 1500.0,
+            "tau_e": 10.0, "tau_i": 20.0, "tau_ip": 2000.0, "tau_eta": float(dt_ms),
             "r_e": 0.5, "r_i": 0.5, "P": 0.4, "Q": 0.0,
             "a_e": BASE_AE, "a_i": 4.0, "mu": 1.0, "rho_e": 0.18, "g_node": BASE_G,
         },
         intermediates=[
-            # Exact Lehue et al. (2025) convention: plastic a_ie acts I->E, c_ei=3.75 acts E->I
-            ("x_e", "c_ee*E - a_ie*I + g_node*c_coup + P - mu"),
+            # Exact Lehue et al. (2025) convention: plastic a_ie acts I->E, c_ei=3.75 acts E->I,
+            # and white-noise state eta (tau_eta=dt) enters inside sigmoid S(...).
+            ("x_e", "c_ee*E - a_ie*I + g_node*c_coup + P + eta - mu"),
             ("x_i", "c_ei*E - c_ii*I + Q - mu"),
             ("s_e", "1.0 / (1.0 + exp(-clip(a_e * x_e, -50.0, 50.0)))"),
             ("s_i", "1.0 / (1.0 + exp(-clip(a_i * x_i, -50.0, 50.0)))"),
@@ -158,33 +163,41 @@ def get_wilson_cowan_plastic_cls():
             "E": "(-E + (1.0 - r_e*E)*s_e) / tau_e",
             "I": "(-I + (1.0 - r_i*I)*s_i) / tau_i",
             "a_ie": "I * (E - rho_e) / tau_ip",
+            "eta": "-eta / tau_eta",
         },
         cvar=(0,),
         coupling_terms=("c_coup",),
-        ranges={"E": (0.0, 1.0), "I": (0.0, 1.0), "a_ie": (0.0, 20.0)},
-        boundaries={"E": (0.0, 1.0), "I": (0.0, 1.0), "a_ie": (0.0, 25.0)},
+        ranges={"E": (0.0, 1.0), "I": (0.0, 1.0), "a_ie": (0.0, 20.0), "eta": (-2.0, 2.0)},
+        boundaries={"E": (0.0, 1.0), "I": (0.0, 1.0), "a_ie": (0.0, 25.0), "eta": (-5.0, 5.0)},
         voi=("E",),
-        doc="Wilson–Cowan with homeostatic inhibitory plasticity (netwWilsonCowanPlastic.py).",
+        doc="Wilson–Cowan with homeostatic inhibitory plasticity & noise inside S (netwWilsonCowanPlastic.py).",
     )
-    return _WCP_CLS
+    _WCP_CLS[key] = cls
+    return cls
+
+
+def _nsig_eta_for_dt(dt_ms: float, d_s: float = NOISE_DIFFUSION_D) -> float:
+    """Convert upstream ``D`` (s^1/2) inside ``S(...)`` to TVB ``Additive`` ``nsig`` at step ``dt_ms``."""
+    return 500.0 * (float(d_s) ** 2) / (float(dt_ms) ** 2)
 
 
 def build_wc_network(
     sc: np.ndarray,
     g_node: np.ndarray | float = BASE_G,
     a_e: np.ndarray | float = BASE_AE,
-    dt: float = 1.0,
+    dt: float = SWEEP_DT_MS,
     sigma_d: float = NOISE_DIFFUSION_D,
 ) -> NetworkSet:
     """Build 90-node ``WilsonCowanPlasticMap`` mosaic network."""
     n = sc.shape[0]
     g_arr = np.broadcast_to(np.asarray(g_node, dtype=np.float64), (n,)).copy()
     ae_arr = np.broadcast_to(np.asarray(a_e, dtype=np.float64), (n,)).copy()
-    cls = get_wilson_cowan_plastic_cls()
+    cls = get_wilson_cowan_plastic_cls(dt_ms=dt)
     model = cls(a_e=ae_arr, g_node=g_arr)
+    nsig_eta = _nsig_eta_for_dt(dt, sigma_d)
     scheme = integrators.EulerStochastic(
         dt=dt,
-        noise=noise.Additive(nsig=np.array([sigma_d, 0.0, 0.0])),
+        noise=noise.Additive(nsig=np.array([0.0, 0.0, 0.0, nsig_eta])),
     )
     sn = Subnetwork(name="wc", nnodes=n, model=model, scheme=scheme)
     sn.projections = [
@@ -194,11 +207,12 @@ def build_wc_network(
 
 
 def default_initial_state(n_nodes: int) -> np.ndarray:
-    """Initial condition array ``(3, n_nodes, 1)`` for ``(E, I, a_ie)``."""
-    ic = np.zeros((3, n_nodes, 1), dtype=np.float64)
-    ic[0] = 0.18
-    ic[1] = 0.15
+    """Initial condition array ``(4, n_nodes, 1)`` for ``(E, I, a_ie, eta)``."""
+    ic = np.zeros((4, n_nodes, 1), dtype=np.float64)
+    ic[0] = 0.10
+    ic[1] = 0.10
     ic[2] = 2.5
+    ic[3] = 0.0
     return ic
 
 
@@ -324,13 +338,13 @@ def _run_single_modality_sweep(
     mon = [monitors.TemporalAverage(period=20.0)]
     pgrid = {"dg": dg_vals, "da": da_vals}
     t0 = time.perf_counter()
-    res_v = sweep(net, int(duration_ms), params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="vulkan:0", seed=42)
-    t_vul = time.perf_counter() - t0
-    t_cpu = float("nan")
+    res_v = sweep(net, int(duration_ms), params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="cpu-openmp", seed=42)
+    t_cpu = time.perf_counter() - t0
+    t_vul = float("nan")
     if benchmark_cpu:
         t0 = time.perf_counter()
-        sweep(net, int(duration_ms), params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="cpu-openmp", seed=42)
-        t_cpu = time.perf_counter() - t0
+        sweep(net, int(duration_ms), params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="vulkan:0", seed=42)
+        t_vul = time.perf_counter() - t0
     if res_v.grid_shape is None:
         raise RuntimeError("Expected sweep(grid=True) to propagate grid_shape.")
     sq = np.asarray(res_v.squeezed())
@@ -340,7 +354,7 @@ def _run_single_modality_sweep(
         **scored,
         "t_vulkan": t_vul,
         "t_cpu": t_cpu,
-        "device_used": str(getattr(res_v, "device_used", "vulkan:0")),
+        "device_used": str(getattr(res_v, "device_used", "cpu-openmp")),
         "had_non_finite": bool(np.any(getattr(res_v, "had_non_finite", False))),
         "grid_shape": tuple(int(v) for v in res_v.grid_shape),
     }
@@ -352,25 +366,25 @@ def run_vulkan_2d_sweeps(
     grid_n: int = SWEEP_GRID_N,
     duration_ms: float = SWEEP_DURATION_MS,
 ) -> Dict[str, object]:
-    """Run independent per-modality ``(ΔG·ACh, Δa_e·NA)`` 2D BOLD Vulkan sweeps."""
+    """Run independent per-modality ``(ΔG·ACh, Δa_e·NA)`` 2D BOLD sweeps (default ``cpu-openmp``)."""
     sc = dataset["sc"]
     n = sc.shape[0]
     if net is None:
         net = build_wc_network(sc)
     ic = default_initial_state(n)
-    dg_vals = np.linspace(-0.2, 0.4, grid_n, dtype=np.float64)
-    da_vals = np.linspace(-0.3, 0.3, grid_n, dtype=np.float64)
+    dg_vals = np.linspace(-0.1, 0.28, grid_n, dtype=np.float64)
+    da_vals = np.linspace(-0.2, 0.18, grid_n, dtype=np.float64)
     ones = np.ones(n, dtype=np.float64)
 
-    # Warmup shader cache once
+    # Warmup shader cache once for optional Vulkan timing comparison
     sweep(
         net, 200, params={"dg": dg_vals[:2]},
         derived={"wc.g_node": lambda p: np.clip(BASE_G + np.asarray(p["dg"])[:, None] * ones[None, :], G_BOUNDS[0], G_BOUNDS[1])},
-        grid=False, initial_states=[ic], monitors=[monitors.TemporalAverage(period=20.0)], device="vulkan:0", seed=42,
+        grid=False, initial_states=[ic], monitors=[monitors.TemporalAverage(period=20.0)], device="cpu-openmp", seed=42,
     )
 
     specs = (
-        ("homo", ones, ones, True),
+        ("homo", ones, ones, False),
         ("map", dataset["ach_map"], dataset["na_map"], False),
         ("shuf", dataset["ach_shuf"], dataset["na_shuf"], False),
     )
@@ -404,7 +418,7 @@ def _simulate_map_condition(
     duration_ms: float = MODALITY_DURATION_MS,
     seed: int = 12,
 ) -> np.ndarray:
-    net = build_wc_network(sc, g_node=g_vec, a_e=a_e_vec, dt=1.0)
+    net = build_wc_network(sc, g_node=g_vec, a_e=a_e_vec, dt=SWEEP_DT_MS)
     ic = default_initial_state(sc.shape[0])
     sim = Simulator(
         nets=net,
@@ -499,6 +513,8 @@ def run_modality_comparison(
 
 
 def _timing_label(t_vul: float, t_cpu: float) -> str:
+    if not np.isfinite(t_vul):
+        return f"CPU {t_cpu:.2f}s"
     if not np.isfinite(t_cpu):
         return f"{t_vul:.2f}s"
     if t_vul <= t_cpu:

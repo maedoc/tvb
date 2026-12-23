@@ -40,7 +40,7 @@
 # |---|---|---|
 # | Cohort data | Worldwide ENIGMA-Epilepsy meta-analysis | Live `MICA-MNI/ENIGMA` CSVs (`allepi`, `gge`, `tlemtsl`, `tlemtsr`: 68 CT + 14 SubVol; note positive `d_icv` in `Lamyg`/`Ramyg` in TLE) |
 # | Connectome | HCP normative cortico-subcortical SC/FC | Exact live `strucMatrix_with_sctx.csv` & `funcMatrix_with_sctx.csv` `(82, 82)` (`lengths=0` instantaneous in Epileptor) |
-# | Graph analysis | Hub vulnerability & epicenter likelihood | `tvb.analyzers.graph` (`betweenness_bin`, `efficiency_bin`) + local `_sequential_targeted_deletion_fixed` workaround (fixes `BC==0` tie-picking bug in stock analyzer) |
+# | Graph analysis | Hub vulnerability & epicenter likelihood | `tvb.analyzers.graph` (`betweenness_bin`, `efficiency_bin`, `sequential_targeted_deletion` with binarized BC adjacency and removed-node masking) |
 # | Generative model | Static structural-genetic associations | TVB `Epileptor2D` whole-brain propagation (`4000 ms`, `period=10 ms`), matched `nb.sweep` over `Ks`, and virtual resection |
 
 # %% [markdown]

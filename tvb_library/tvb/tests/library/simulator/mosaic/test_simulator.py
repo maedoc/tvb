@@ -1021,7 +1021,7 @@ class TestSimulator(BaseMosaicTest):
                 monitors=(monitors.Raw(),),
                 simulation_length=2.0,
             ).configure()
-            assert nb.default_width(sim_cl) >= 1
+            assert nb.default_width(2, sim_cl) >= 1
 
             # 3. Whole-subnet + per-node override ordering & typo Unknown parameter vs Structural
             nets_ov = NetworkSet(subnets=[

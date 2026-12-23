@@ -30,8 +30,8 @@
 # with exact paper parameters $\bar{\eta} = -5.0$, $\Delta = 1.0$, $J = 15.0$, $\tau = 1.0$.
 #
 # ## Spatiotemporal Complexity & Fluidity Metrics (Paper Eqs. 5–15)
-# - **Coactivation cascades (AUC)**: Mean absolute value across nodes of the per-region z-scored firing rate, averaged across time.
-# - **Fluidity**: $\mathrm{Var}[\mathrm{UpperTri}(\mathrm{dFC} - B)]$ where $B_{ij} = 1$ removes overlapping sliding windows (cross-checked against `tvb.analyzers.complexity.compute_fluidity`).
+# - **Coactivation cascades (AUC)**: Mean of $|z(\langle r_i(t) \rangle)|$ (spatial mean across regions, then z-scored and rectified), matching Breyton et al. (2025) Fig. 3 caption.
+# - **Fluidity**: $\mathrm{Var}[\mathrm{UpperTri}(\mathrm{dFC} - B)]$ where $B_{ij} = 1$ removes overlapping sliding windows (cross-checked against `tvb.analyzers.complexity.compute_fluidity`, which defaults to `exclude_overlap=True`).
 # - **Global Activation Potential (GAP)**: $\mathrm{GAP} = \max_t \left|\frac{d\,\mathrm{RSS}(t)}{dt}\right|$ with $\mathrm{RSS}(t) = \sqrt{\sum_i z_i(t)^2}$, computed on z-scored **membrane potential $V_i(t)$** (matching Breyton et al., 2025).
 # - **Lempel–Ziv complexity ($\mathrm{LZ}_L$)**: Normalized Kaspar–Schuster LZ76 complexity on firing rates binarized at $r > 0.7$ via `tvb.analyzers.complexity.compute_lzc(..., binarize="mean")`.
 # - **Functional repertoire**: Count of unique binarized network activation patterns across time.
@@ -104,8 +104,8 @@ print(f"NetworkSet subnets: {[s.name for s in net_base.subnets]} | sweep params:
 # We sweep an `8 × 5` grid of global coupling $G \in [0.20, 0.72]$ and membrane-potential noise $\sigma_V \in [0.04, 0.16]$ (`30,000` steps at `dt = 0.005`, `monitor_period = 30`, discarding the first `100` samples as transient). We evaluate all spontaneous metrics from the paper (with `GAP` computed on membrane potential `V`) and inspect characteristic regimes matching **Fig. 2**.
 #
 # > **Demo-scale metric caveats**:
-# > - **Cascades AUC (`≈ 0.80`)**: Because each region is z-scored independently before taking $\langle |z_i(t)| \rangle$, stationary Gaussian noise yields $\mathbb{E}[|Z|] = \sqrt{2/\pi} \approx 0.798$. This compresses Panel B into a narrow band (`~[0.73, 0.84]`) where weak noise-dominated coupling (`G = 0.20`) can score slightly above strong coupling (`G = 0.72`).
-# > - **Fluidity (`Var(dFC)`)**: Non-overlapping `Fluidity` is nearly flat (`~0.0004–0.0007`) across this compact `(G, σ_V)` grid, whereas TVB's `compute_fluidity` reports a larger value (`~0.013`) because it includes overlapping window pairs (`k = 1` vs non-overlapping `k = offset`).
+# > - **Cascades AUC**: Averaging spatially across nodes *before* z-scoring and rectifying (`|z(mean_i(r_i(t)))|`) suppresses incoherent noise and restores sensitivity to synchronized coactivation excursions relative to per-node `mean(|z_i|)`.
+# > - **Fluidity (`Var(dFC)`)**: Non-overlapping `Fluidity` agrees with TVB's `compute_fluidity` (which defaults to `exclude_overlap=True`) across this compact `(G, σ_V)` grid.
 # > - **Sustained oscillations**: In this short single-seed run, both `G = 0.50` and `G = 0.72` lock rapidly into sustained high-rate oscillations rather than lingering in intermittent cascades.
 
 # %%
@@ -171,18 +171,19 @@ plt.show()
 #
 # We apply a brief single-pulse current (`mosaic.single_pulse_stim`) to cortical region 10 (`V` variable) and compare post-stimulus Lempel–Ziv complexity against an identical-seed unstimulated baseline (`sPCI = LZ_stim / LZ_baseline`).
 #
-# > **Small-denominator guard note**: At weak coupling (`G = 0.20`), baseline activity is nearly silent (`LZ_base ≈ 0.03`), so the raw ratio `LZ_stim / LZ_base` inflates artificially (`~1.78`). When `LZ_base < 0.05`, `compute_spci_ratio` reports the bounded offset `1 + (LZ_stim - LZ_base)` while printing the raw ratio for transparency. Across the active range (`G = 0.35–0.72`), this single-seed demo yields a nearly flat `sPCI ≈ 1.00–1.06` rather than the paper's multi-trial (140 trials/node) inverted-U peak.
+# > **Consistent sPCI formula**: At weak coupling (`G = 0.20`), baseline activity is nearly silent (`LZ_base < 0.05`), so the ratio `LZ_stim / LZ_base` is undefined/inflated. Rather than mixing an incompatible additive formula into the same curve, `compute_spci_ratio` masks points with `LZ_base < 0.05` as `NaN` (plotted with hollow markers) and prints the raw ratio and additive diagnostic separately. Each point is averaged over **3 matched seeds** (`42, 43, 44`).
 
 # %%
 g_spci = np.array([0.20, 0.35, 0.50, 0.58, 0.72])
 spci_out = [
-    br.compute_spci_ratio(sc, g=float(gv), nsig_r=0.015, nsig_v=0.10, stim_node=10, stim_amp=2.5)
+    br.compute_spci_ratio_multiseed(sc, g=float(gv), seeds=(42, 43, 44), nsig_r=0.015, nsig_v=0.10, stim_node=10, stim_amp=2.5)
     for gv in g_spci
 ]
 spci_vals = np.array([r["spci"] for r in spci_out], dtype=np.float64)
 for gv, res in zip(g_spci, spci_out):
-    guard = f" [low-baseline guard; raw={res['spci_raw']:.3f}]" if res["spci_guarded"] else ""
-    print(f"G={gv:.2f}: LZ_base={res['lz_base']:.3f} | LZ_stim={res['lz_stim']:.3f} | sPCI={res['spci']:.3f}{guard}")
+    guard = f" [MASKED LZ_base<0.05; raw={res['spci_raw']:.3f}, add={res['spci_additive']:.3f}]" if res["spci_guarded"] else ""
+    sp_str = f"{res['spci']:.3f}" if np.isfinite(res["spci"]) else "NaN"
+    print(f"G={gv:.2f}: LZ_base={res['lz_base']:.3f} | LZ_stim={res['lz_stim']:.3f} | sPCI={sp_str} (±{res['spci_sem']:.3f}){guard}")
 
 fig_2s1 = br.plot_fig2s1_perturbation([
     (f"Weak (G={g_spci[0]:.2f})", spci_out[0]),

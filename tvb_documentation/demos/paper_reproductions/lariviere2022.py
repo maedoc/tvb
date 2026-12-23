@@ -153,31 +153,6 @@ def build_enigma82_connectivity(sc: np.ndarray, labels: Sequence[str]) -> Connec
     return conn
 
 
-def _sequential_targeted_deletion_fixed(weights: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Run targeted hub deletion while masking already-removed nodes (fixes BC==0 tie bug)."""
-    nor = weights.shape[0]
-    n_steps = nor - 1
-    glob_eff = np.zeros((n_steps, 3), dtype=np.float64)
-    lcc = np.zeros((n_steps, 3), dtype=np.float64)
-    mats = [weights.copy(), (weights > 0.0).astype(np.float64), weights.copy()]
-    alive = [np.ones(nor, dtype=bool) for _ in range(3)]
-    for idx in range(n_steps):
-        scores = [
-            mats[0].sum(axis=1) + mats[0].sum(axis=0),
-            mats[1].sum(axis=1) + mats[1].sum(axis=0),
-            np.asarray(graph.betweenness_bin(mats[2]), dtype=np.float64),
-        ]
-        for col in range(3):
-            sc_vec = np.where(alive[col], scores[col], -np.inf)
-            target = int(np.argmax(sc_vec))
-            alive[col][target] = False
-            mats[col][target, :] = 0.0
-            mats[col][:, target] = 0.0
-            glob_eff[idx, col] = float(graph.efficiency_bin(mats[col]))
-            lcc[idx, col] = float(graph.get_components_sizes(mats[col]))
-    return glob_eff, lcc
-
-
 def compute_graph_metrics(conn: Connectivity, density: float = 0.20) -> Dict[str, np.ndarray]:
     """Compute hubness and targeted-deletion robustness via ``tvb.analyzers.graph``."""
     w = np.asarray(conn.weights, dtype=np.float64).copy()
@@ -189,8 +164,9 @@ def compute_graph_metrics(conn: Connectivity, density: float = 0.20) -> Dict[str
     bc = np.asarray(graph.betweenness_bin(adj), dtype=np.float64)
     eff_glob = float(graph.efficiency_bin(adj))
     eff_loc = np.asarray(graph.efficiency_bin(adj, compute_local_efficiency=True), dtype=np.float64).ravel()
-    # Masked targeted deletion (avoids re-picking already-removed node when BC == 0)
-    glob_eff_curve, lcc_curve = _sequential_targeted_deletion_fixed(w)
+    # Delegate directly to fixed tvb.analyzers.graph.sequential_targeted_deletion
+    # (binarizes BC adjacency and masks already-removed nodes).
+    _, _, _, glob_eff_curve, lcc_curve = graph.sequential_targeted_deletion(conn, conn.number_of_regions)
     cost = np.where(w > 0.0, 1.0 / np.maximum(w, 1e-6), 0.0)
     sp_dist = shortest_path(cost, directed=False)
     return {

@@ -30,6 +30,7 @@ This module defines the common imports and abstract base class for model definit
 """
 import abc
 import sys
+import warnings
 import numpy
 import typing
 from tvb.basic.neotraits.api import HasTraits
@@ -111,7 +112,7 @@ class Model(HasTraits):
             try:
                 # ...the boundaries correspond to model's state variables,
                 self.state_variables.index(sv)
-            except IndexError:
+            except ValueError:
                 raise ValueError("Non-existent state variable in bounds %s!" % str(sv_bounds))
             infs = [-numpy.inf, numpy.inf]
             minmax = [numpy.finfo("double").min, numpy.finfo("double").max]
@@ -131,8 +132,12 @@ class Model(HasTraits):
         if isinstance(self.state_variable_boundaries, dict):
             self._setup_sv_boundaries()
         elif self.state_variable_boundaries is not None:
+            bad_boundaries = self.state_variable_boundaries
             self.state_variable_boundaries = None
-            Warning("Non dict model state variable boundaries ignored!: %s" % str(self.state_variable_boundaries))
+            warnings.warn(
+                "Non dict model state variable boundaries ignored!: %s"
+                % str(bad_boundaries)
+            )
         self.state_variable_mask = numpy.array([True] * self.nvar)
         if self.non_integrated_variables is not None:
             for var in self.non_integrated_variables:

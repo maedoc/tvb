@@ -29,7 +29,7 @@
 # |---|---|---|
 # | **Large-scale cortical BNM** | 379-region Glasser HCP RWW with LRE/FFI + FIC | Stock `models.ReducedWongWangExcInh` (`lamda` FFI + joint `derived` `J_i(G)`) |
 # | **Connectome** | HCP 650-subject SC/FC & g-factor (GDPR-restricted on EBRAINS) | TVB **`connectivity_76.zip`** template (Deco-scaled to `max = 0.2`, transparent proxy) |
-# | **2AFC decision circuit** | Murray–Jaramillo–Wang (2017) 2-module PFC/PPC (`τ_S = 60 ms`, `40 Hz` threshold) | **`models.ExprModel.from_equations`** (`Competing2AFCExpr`, `τ_S = 60 ms`, `40 Hz`, parity-verified) |
+# | **2AFC decision circuit** | Murray–Jaramillo–Wang (2017) 2-module PFC/PPC (`τ_S = 60 ms`, `30 Hz` correctness / `40 Hz` readout) | **`models.ExprModel.from_equations`** (`Competing2AFCExpr`, `τ_S = 60 ms`, `30 Hz`, parity-verified, `LSI` normalized to `MW_noise_SD`) |
 # | **Multiscale coupling** | Custom C/Python loop coupling PFC/PPC nodes to DM | Native TVB **`mosaic`** (`Subnetwork`, `inter`, local monitors for `ctx` & `dm`) |
 # | **Large-scale parameter sweep** | HPC cluster E/I sweeps | **Single 48-run `8×6 × 30 s` Vulkan sweep (`grid=True`, `derived=`) vs. `cpu-openmp`** |
 # | **Fig. 5 DM landscape** | Accuracy (%) & integration time vs. amp (`[-0.01, +0.01] nA`) & corr | `400` trials/px × `8000 ms` horizon, undecided trials counted as misses |
@@ -108,9 +108,9 @@ print(
 )
 
 # %% [markdown]
-# ## 4. Frontoparietal 2AFC Landscapes (`τ_S = 60 ms`, `40 Hz`, `8 s`) & Multiscale `mosaic` Run
+# ## 4. Frontoparietal 2AFC Landscapes (`τ_S = 60 ms`, `30 Hz`, `8 s`) & Multiscale `mosaic` Run
 #
-# Using `tau_s = 60 ms` (`2-node-model.py:145`), the paper's `40 Hz` decision threshold, an `8000 ms` horizon, and explicit non-decision accounting (undecided trials counted as misses with `RT = 8 s`), we reproduce Fig. 5a–d. Next, we couple the active cortical network (`G = 3.0, λ = 0.0`) into `Competing2AFCExpr` via TVB `mosaic.inter` (note: `target_cvar="S_A1"` routes into the shared coupling slot `c_pfc` feeding **both** `I_A1` and `I_B1`) and explicitly report the single-trial outcome.
+# Using `tau_s = 60 ms` (`2-node-model.py:145`), the upstream `30 Hz` correctness threshold (`2-node-model.py:373`), an `8000 ms` horizon, and explicit non-decision accounting (undecided trials counted as misses with `RT = 8 s`), we reproduce Fig. 5a–d (with `contrast = 3.2%` in the correlation sweep to match the `80–100%` Fig. 5c dynamic range). Next, we couple the active cortical network (`G = 3.0, λ = 0.0`) into `Competing2AFCExpr` via TVB `mosaic.inter`, normalizing `LSI` to `MW_noise_SD = 0.007347` and mixing `0.5 * LSI_norm + 0.5 * local noise` matching `2-node-model.py:299-303`.
 
 # %%
 f5_res = s23.run_fig5_input_landscape()

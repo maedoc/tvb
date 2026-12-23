@@ -83,10 +83,11 @@ PredictiveCodingAlpha = ExprModel.from_equations(
     state_vars=["y", "e"],
     params={"tau": 16.0, "damp": 0.40, "k_fb": 1.25, "drive": 0.0},
     equations={
-        "y": "(-damp * y + e + c_1 + drive) / tau",
-        "e": "(-damp * e - k_fb * y + c_0) / tau",
+        "y": "(-damp * y + e + c_y + drive) / tau",
+        "e": "(-damp * e - k_fb * y + c_e) / tau",
     },
     cvar=[0, 1],
+    coupling_terms=("c_e", "c_y"),
     voi=["y"],
 )
 
@@ -121,8 +122,8 @@ def run_pc_chain(g_fw: float, g_bw: float, sim_ms: float = 6000.0, burn_ms: floa
         ),
         nnodes=n_levels,
     )
-    # Note mosaic cvar binding: target_cvar="y" binds to c_0 (entering de/dt) and
-    # target_cvar="e" binds to c_1 (entering dy/dt), preserving the Markdown ODEs.
+    # Explicit coupling_terms=("c_e", "c_y"): slot 0 (c_e) enters de/dt and slot 1 (c_y) enters dy/dt,
+    # matching the intended predictive-coding equations without emitting swap warnings.
     sn.projections = [
         intra(sn, "y", "y", weights=w_fw, lengths=lengths_mm, cv=1.0, coupling=Linear(a=g_fw)),
         intra(sn, "y", "e", weights=w_bw, lengths=lengths_mm, cv=1.0, coupling=Linear(a=g_bw)),

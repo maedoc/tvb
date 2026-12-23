@@ -691,9 +691,9 @@ def test_local_bw_facade_populates_recorder_in_one_native_pass(cpp, monkeypatch)
     assert sim.run(initial_conditions=[_bw_initial()]) == []
     assert calls == [13]
     times, samples = net.subnets[0].monitors[0].to_arrays()
-    assert times.dtype == np.float32 and samples.dtype == np.float32
+    assert times.dtype == np.float64 and samples.dtype == np.float32
     expected = _bw_oracle(n_updates=13)
-    np.testing.assert_array_equal(times, expected[0].astype(np.float32))
+    np.testing.assert_array_equal(times, expected[0].astype(np.float64))
     assert samples.shape == (len(times), 1, 3, 1)
     np.testing.assert_allclose(samples[:, 0, :, 0], expected[2], rtol=1e-7, atol=1e-10)
 

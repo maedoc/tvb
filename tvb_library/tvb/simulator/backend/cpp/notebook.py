@@ -569,12 +569,21 @@ def _trim_stream_by_times(times, data, t_cut: float):
     return t_arr[keep], d_arr[:, keep, ...]
 
 
-def _trim_dict_by_mask(d, keep: np.ndarray) -> None:
+def _trim_dict_by_mask(d, keep: np.ndarray, *, label: str = "stream") -> None:
     if not isinstance(d, dict):
         return
     for k, v in list(d.items()):
-        if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
+        if not isinstance(v, np.ndarray) or v.ndim < 2:
+            continue
+        if v.shape[1] == keep.size:
             d[k] = v[:, keep, ...]
+        else:
+            warnings.warn(
+                f"burn_in trimming skipped {label}[{k!r}]: time axis length "
+                f"{v.shape[1]} does not match reference grid ({keep.size}).",
+                UserWarning,
+                stacklevel=3,
+            )
 
 
 def _trim_raw_streams(res: SweepResult, t_cut: float) -> None:
@@ -621,7 +630,7 @@ def _trim_bold_stream(res: SweepResult, t_cut: float, fallback_keep: Optional[np
     bt = getattr(res, "bold_times", None)
     if bt is None or np.asarray(bt).size == 0:
         if fallback_keep is not None:
-            _trim_dict_by_mask(bold_map, fallback_keep)
+            _trim_dict_by_mask(bold_map, fallback_keep, label="bold")
         return
     bt_arr = np.asarray(bt, dtype=np.float64)
     keep_b = bt_arr >= t_cut
@@ -635,7 +644,7 @@ def _trim_bold_stream(res: SweepResult, t_cut: float, fallback_keep: Optional[np
             stacklevel=3,
         )
     res.bold_times = bt_arr[keep_b]
-    _trim_dict_by_mask(bold_map, keep_b)
+    _trim_dict_by_mask(bold_map, keep_b, label="bold")
 
 
 def _trim_monitor_outputs_list(res: SweepResult, t_cut: float) -> None:
@@ -652,45 +661,97 @@ def _trim_monitor_outputs_list(res: SweepResult, t_cut: float) -> None:
     res.monitor_outputs = trimmed_mons
 
 
-def _trim_primary_streams(res: SweepResult, t_cut: float) -> Optional[np.ndarray]:
+def _has_nonempty_secondary_stream(res: SweepResult) -> bool:
+    bt = getattr(res, "bold_times", None)
+    if bt is not None and np.asarray(bt).size > 0:
+        return True
+    rt_map = getattr(res, "raw_times_by_subnet", None)
+    if isinstance(rt_map, dict) and any(np.asarray(v).size > 0 for v in rt_map.values()):
+        return True
+    bw_g = getattr(res, "bw_global", None)
+    if isinstance(bw_g, tuple) and len(bw_g) == 2 and np.asarray(bw_g[0]).size > 0:
+        return True
+    bw_l = getattr(res, "bw_local", None)
+    if isinstance(bw_l, dict) and any(isinstance(p, tuple) and len(p) == 2 and np.asarray(p[0]).size > 0 for p in bw_l.values()):
+        return True
+    mon_outs = getattr(res, "monitor_outputs", None)
+    return bool(mon_outs and any(isinstance(e, (tuple, list)) and len(e) == 2 and np.asarray(e[0]).size > 0 for e in mon_outs))
+
+
+def _trim_primary_streams(res: SweepResult, t_cut: float) -> tuple[Optional[np.ndarray], Optional[tuple[int, float]]]:
     if res.times is None or res.times.size == 0:
-        return None
+        return None, None
     t_arr = np.asarray(res.times, dtype=np.float64)
     keep = t_arr >= t_cut
     if np.all(keep):
-        return None
-    if not np.any(keep):
-        warnings.warn(
-            f"burn_in cutoff ({t_cut:.4g} ms) trimmed all {t_arr.size} samples "
-            f"(stream ends at {t_arr[-1]:.4g} ms); returning empty traces.",
-            UserWarning,
-            stacklevel=3,
-        )
+        return None, None
+    empty_info = (int(t_arr.size), float(t_arr[-1])) if not np.any(keep) else None
     res.times = t_arr[keep]
     if res.merged_tavg is not None and res.merged_tavg.shape[1] == keep.size:
         res.merged_tavg = res.merged_tavg[:, keep, ...]
-    _trim_dict_by_mask(res.tavg, keep)
-    _trim_dict_by_mask(getattr(res, "ctavg", None), keep)
-    _trim_dict_by_mask(getattr(res, "projection_traces", None), keep)
+    _trim_dict_by_mask(res.tavg, keep, label="tavg")
+    _trim_dict_by_mask(getattr(res, "ctavg", None), keep, label="ctavg")
+    _trim_dict_by_mask(getattr(res, "projection_traces", None), keep, label="projection_traces")
     for attr in ("eeg", "meg", "seeg"):
         v = getattr(res, attr, None)
         if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
             setattr(res, attr, v[:, keep, ...])
-    return keep
+    return keep, empty_info
 
 
-def _trim_sweep_burn_in(res: SweepResult, *, burn_in_steps: int, burn_in_ms: Optional[float], dt_ms: float) -> None:
+def _extract_feature_burn_in_ms(feature_params) -> Optional[float]:
+    if feature_params is None:
+        return None
+    if isinstance(feature_params, Mapping):
+        val = feature_params.get("burn_in_ms")
+        return float(val) if val is not None else None
+    val = getattr(feature_params, "burn_in_ms", None)
+    return float(val) if val is not None else None
+
+
+def _handle_stale_online_features(res: SweepResult, eff_ms: float, features_burn_in_ms: Optional[float]) -> None:
+    online = getattr(res, "online_features", None)
+    if not online:
+        return
+    if features_burn_in_ms is not None and abs(float(features_burn_in_ms) - eff_ms) <= 1e-6:
+        return
+    warnings.warn(
+        f"burn_in cutoff ({eff_ms:.4g} ms) invalidated precomputed online_features "
+        "without matching burn_in_ms; clearing res.online_features.",
+        UserWarning,
+        stacklevel=3,
+    )
+    res.online_features = None
+
+
+def _trim_sweep_burn_in(
+    res: SweepResult,
+    *,
+    burn_in_steps: int,
+    burn_in_ms: Optional[float],
+    dt_ms: float,
+    features_burn_in_ms: Optional[float] = None,
+) -> None:
+    """Trim sweep traces using an absolute ``burn_in_ms`` cutoff relative to ``t = 0``."""
     eff_ms = float(burn_in_ms) if burn_in_ms is not None else float(burn_in_steps) * float(dt_ms)
     if eff_ms <= 0.0:
         return
-    base_times = res.times if (res.times is not None and res.times.size > 0) else getattr(res, "bold_times", None)
-    if base_times is None or np.asarray(base_times).size == 0:
-        return
-    t_cut = float(np.asarray(base_times, dtype=np.float64)[0]) + eff_ms - 1e-9
-    fallback_keep = _trim_primary_streams(res, t_cut)
+    # Anchor cutoff to absolute t = 0 (matching features.py burn_in_ms convention).
+    t_cut = eff_ms - 1e-9
+    fallback_keep, empty_primary = _trim_primary_streams(res, t_cut)
     _trim_bold_stream(res, t_cut, fallback_keep)
     _trim_raw_and_bw_streams(res, t_cut)
     _trim_monitor_outputs_list(res, t_cut)
+    if empty_primary is not None:
+        n_orig, t_end = empty_primary
+        scope = "primary stream" if _has_nonempty_secondary_stream(res) else "traces"
+        warnings.warn(
+            f"burn_in cutoff ({t_cut:.4g} ms) trimmed all {n_orig} samples "
+            f"(stream ends at {t_end:.4g} ms); returning empty {scope}.",
+            UserWarning,
+            stacklevel=3,
+        )
+    _handle_stale_online_features(res, eff_ms, features_burn_in_ms)
 
 
 def _sweep_classic_simulator(
@@ -808,7 +869,7 @@ def _sweep_classic_simulator(
             tw0 = time.perf_counter()
             wk = dict(ir_kw)
             wk["nstep"] = min(2, int(nstep)) if nstep is not None else 2
-            wk["n_steps"] = 2 if nstep is None else None
+            wk["n_steps"] = None
             wk["simulation_length"] = None
             wk["param_grid"] = {k: v[:1] for k, v in param_map.items()}
             wk["n_sweep"] = 1 if not param_map else None
@@ -900,7 +961,13 @@ def _sweep_classic_simulator(
     res.n_completed = int(raw_n_comp) if raw_n_comp is not None else n_sw
     if proj_mons and bool(retain_traces):
         _project_sweep_traces(res, proj_mons, dt_cl)
-    _trim_sweep_burn_in(res, burn_in_steps=burn_in_steps, burn_in_ms=burn_in_ms, dt_ms=dt_cl)
+    _trim_sweep_burn_in(
+        res,
+        burn_in_steps=burn_in_steps,
+        burn_in_ms=burn_in_ms,
+        dt_ms=dt_cl,
+        features_burn_in_ms=_extract_feature_burn_in_ms(feature_params),
+    )
     return res
 
 
@@ -988,6 +1055,12 @@ def _cross_initial_states_with_grid(
         )
     n_existing = _resolve_existing_sweep_len(param_map, n_sweep_override, eff_noise_seeds)
     if not grid:
+        if int(n_ic) == 1:
+            squeezed = [
+                (np.asarray(arr)[0] if (arr is not None and np.asarray(arr).ndim == 4) else arr)
+                for arr in ic_seq
+            ]
+            return squeezed, param_map, n_sweep_override, eff_noise_seeds, grid_shape, grid_axes
         if n_existing != int(n_ic):
             raise ValueError(
                 f"4-D initial_states batch size ({n_ic}) does not match sweep length ({n_existing}) "
@@ -1008,6 +1081,26 @@ def _check_burn_in_conflict(existing: float, eff_ms: float, label: str) -> None:
         )
 
 
+def _clone_feature_params_with_burn_in(feature_params, eff_ms: float):
+    """Clone a FeatureParams-like object without relying on pickle/copy.copy."""
+    cls = type(feature_params)
+    if cls.__name__ == "FeatureParams":
+        fp_copy = cls()
+        for name in dir(feature_params):
+            if name.startswith("_"):
+                continue
+            val = getattr(feature_params, name)
+            if callable(val):
+                continue
+            setattr(fp_copy, name, val)
+        fp_copy.burn_in_ms = eff_ms
+        return fp_copy
+    import copy as _copy
+    fp_copy = _copy.copy(feature_params)
+    fp_copy.burn_in_ms = eff_ms
+    return fp_copy
+
+
 def _propagate_burn_in_to_feature_params(features, feature_params, burn_in_steps: int, burn_in_ms: Optional[float], dt_ms: float):
     if not features:
         return feature_params
@@ -1021,13 +1114,13 @@ def _propagate_burn_in_to_feature_params(features, feature_params, burn_in_steps
             _check_burn_in_conflict(float(feature_params["burn_in_ms"]), eff_ms, "feature_params['burn_in_ms']")
         return {**feature_params, "burn_in_ms": eff_ms}
     if hasattr(feature_params, "burn_in_ms"):
-        existing = float(getattr(feature_params, "burn_in_ms") or 0.0)
-        if existing > 0.0:
-            _check_burn_in_conflict(existing, eff_ms, "feature_params.burn_in_ms")
-        import copy as _copy
-        fp_copy = _copy.copy(feature_params)
-        fp_copy.burn_in_ms = eff_ms
-        return fp_copy
+        raw_existing = getattr(feature_params, "burn_in_ms")
+        is_cpp_fp = type(feature_params).__name__ == "FeatureParams"
+        if raw_existing is not None:
+            existing = float(raw_existing)
+            if not (is_cpp_fp and existing == 0.0):
+                _check_burn_in_conflict(existing, eff_ms, "feature_params.burn_in_ms")
+        return _clone_feature_params_with_burn_in(feature_params, eff_ms)
     return feature_params
 
 
@@ -1432,7 +1525,13 @@ def sweep(
             _dt_ms = float(min(sn.scheme.dt for sn in network_set.subnets))
             if proj_mons and bool(retain_traces):
                 _project_sweep_traces(res_ir, proj_mons, _dt_ms)
-            _trim_sweep_burn_in(res_ir, burn_in_steps=burn_in_steps, burn_in_ms=burn_in_ms, dt_ms=_dt_ms)
+            _trim_sweep_burn_in(
+                res_ir,
+                burn_in_steps=burn_in_steps,
+                burn_in_ms=burn_in_ms,
+                dt_ms=_dt_ms,
+                features_burn_in_ms=_extract_feature_burn_in_ms(feature_params),
+            )
             _validate_and_attach_labels(res_ir, labels)
             _apply_post_checks(res_ir, check_bounds=check_bounds, stop_conditions=stop_conditions)
         return res_ir
@@ -1489,12 +1588,14 @@ def sweep(
         w_params = {k: v[:1] for k, v in param_map.items()}
         try:
             CppBackend().sweep(network_set, w_params, **wk)
-        except Exception:
-            if is_auto_dev and eff_device != "cpu":
+        except Exception as gpu_exc:
+            if is_auto_dev and eff_device != "cpu" and _is_gpu_unsupported_error(gpu_exc):
                 eff_device = "cpu"
                 sweep_kwargs["device"] = "cpu"
                 if eff_rng_mode is None:
                     sweep_kwargs.pop("rng_mode", None)
+            else:
+                raise
         warmup_seconds = time.perf_counter() - tw0
 
     try:
@@ -1523,7 +1624,13 @@ def sweep(
     if isinstance(res_ms, SweepResult):
         res_ms.warmup_seconds = float(warmup_seconds)
         _dt_ms = float(min(sn.scheme.dt for sn in network_set.subnets))
-        _trim_sweep_burn_in(res_ms, burn_in_steps=burn_in_steps, burn_in_ms=burn_in_ms, dt_ms=_dt_ms)
+        _trim_sweep_burn_in(
+            res_ms,
+            burn_in_steps=burn_in_steps,
+            burn_in_ms=burn_in_ms,
+            dt_ms=_dt_ms,
+            features_burn_in_ms=_extract_feature_burn_in_ms(feature_params),
+        )
         _validate_and_attach_labels(res_ms, labels)
         _apply_post_checks(res_ms, check_bounds=check_bounds, stop_conditions=stop_conditions)
     return res_ms
@@ -1583,6 +1690,15 @@ def _pair_single_ic(sh, st, n_pairs: int):
     st_a = np.asarray(st, dtype=np.float32)
     if sh_a.shape != st_a.shape:
         raise ValueError(f"Mismatched IC shapes: sham={sh_a.shape}, stim={st_a.shape}.")
+    if sh_a.ndim == 4:
+        if sh_a.shape[0] != n_pairs:
+            raise ValueError(
+                f"4-D sham_ic/stim_ic batch size ({sh_a.shape[0]}) must match number of pairs ({n_pairs})."
+            )
+        out = np.empty((2 * n_pairs, *sh_a.shape[1:]), dtype=np.float32)
+        out[0::2] = sh_a
+        out[1::2] = st_a
+        return out
     return np.tile(np.stack([sh_a, st_a], axis=0), (n_pairs, 1, 1, 1))
 
 
@@ -1637,8 +1753,14 @@ def paired_sweep(
         eff_seeds = np.array([int(42 if seed is None else seed)], dtype=np.int64)
     n_pairs = int(eff_seeds.size)
     row_seeds = np.repeat(eff_seeds, 2).tolist()
+    user_ics = sweep_kwargs.pop("initial_states", None)
+    if user_ics is not None and (sham_ic is not None or stim_ic is not None):
+        raise ValueError(
+            "paired_sweep() received both initial_states and sham_ic/stim_ic; pass only one."
+        )
     paired_params = _build_paired_params(stim_params, sham_params, n_pairs)
     paired_ics = _build_paired_ics(target, sham_ic, stim_ic, n_pairs)
+    eff_ics = paired_ics if paired_ics is not None else user_ics
     if not paired_params and paired_ics is None:
         raise ValueError("paired_sweep() requires stim_params=/sham_params= and/or stim_ic=/sham_ic=.")
     res = sweep(
@@ -1646,7 +1768,7 @@ def paired_sweep(
         nstep=nstep,
         simulation_length=simulation_length,
         params=paired_params or None,
-        initial_states=paired_ics,
+        initial_states=eff_ics,
         noise_seeds=row_seeds,
         shared_noise=True,
         **sweep_kwargs,

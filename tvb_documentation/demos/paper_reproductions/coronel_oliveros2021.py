@@ -167,11 +167,11 @@ def build_coronel_net(
         r0=np.array([r0]),
         variables_of_interest=("x1", "x2", "x3"),
     )
-    # Discrete per-1 ms-step Euler-Maruyama matching Eq. (5) p(t) ~ N(mu=2, sigma=p_sigma) s^-1:
-    # Step increment is 0.001 * dt * A * a * p_sigma * N(0,1); TVB Additive uses sqrt(2 * nsig * dt) * N(0,1)
-    # => nsig_y1 = 0.5 * (0.001 * A * a * p_sigma)^2 * dt
+    # Continuous-time Euler-Maruyama matching Eq. (5) p(t) ~ N(mu=2, sigma=p_sigma) s^-1 at dt=1 ms:
+    # TVB Additive injects sqrt(2 * nsig * dt) * N(0,1), so nsig_y1 = 0.5 * step_sigma^2
+    # gives dt-invariant sqrt(dt) noise scaling (exact match at dt = 1.0 ms).
     step_sigma = 0.001 * JR_PARAMS["A"] * JR_PARAMS["a"] * p_sigma
-    d_y1 = 0.5 * (step_sigma ** 2) * dt
+    d_y1 = 0.5 * (step_sigma ** 2)
     nsig = np.zeros((8, 1, 1), dtype=np.float64)
     nsig[3, 0, 0] = d_y1
     sn = Subnetwork(
@@ -273,7 +273,7 @@ def _best_community_for_node(
         mask_c = comm == c_int
         gain = float(np.sum(row_i[mask_c])) - sum_row_ci
         deg_diff = k[node] * (sum_k_ci - float(np.sum(k[mask_c]))) / total_w
-        delta_q = (gain + deg_diff) / total_w
+        delta_q = 2.0 * (gain + deg_diff) / total_w
         if delta_q > best_gain + 1e-7:
             best_gain = delta_q
             best_c = c_int

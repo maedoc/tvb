@@ -38,7 +38,7 @@ DEFAULT_PARAMS: Dict[str, float] = {
     "taus": 200.0,
     "lamm": 0.1,
     "lama": 0.01,
-    "lamh": 1e-5,
+    "lamh": 1e-6,  # Matches upstream DefaultValues.txt / ompsimulator.py.
     "nax": 10,
     "nol": 5,
     "fixedel_std": 5.0,
@@ -133,16 +133,21 @@ def _generate_epoch_spikes(
 
 def _advance_omp_exact_state(
     dt: float,
-    a1: float,
-    a2: float,
+    a_g: float,
+    b_g: float,
     mprom: np.ndarray,
     tau_ol: np.ndarray,
     dmrate: float,
     cfg: Dict[str, float],
 ) -> Tuple[float, float, np.ndarray, np.ndarray, float]:
-    """Exact closed-form update for OL alpha transient, promoter, delay, and rate."""
+    """Exact critically damped Jordan-block update for OL alpha transient, promoter, delay, and rate.
+
+    Uses ``G(t) = (q_a / tau_g^2) * t * exp(-t / tau_g)`` (critically damped ``tau_r = tau_d = tau_g``)
+    with state ``a_g = G(t)``, ``b_g = dG/dt + G/tau_g`` so ``a_g(t+dt) = e1 * (a_g + dt * b_g)``,
+    ``b_g(t+dt) = e1 * b_g``.
+    """
     if dt <= 0.0:
-        return a1, a2, mprom, tau_ol, dmrate
+        return a_g, b_g, mprom, tau_ol, dmrate
     nol = int(cfg["nol"])
     otmin = cfg["taumin"] / nol
     otmax = cfg["taumax"] / nol
@@ -151,13 +156,12 @@ def _advance_omp_exact_state(
     taug = cfg["taug"]
     lama = cfg["lama"]
     e1 = float(np.exp(-dt / taug))
-    e2 = e1 * e1
     em = float(np.exp(-lama * dt))
     fd = np.clip((otmax - tau_ol) / span, 0.0, 1.0)
     fm = np.clip((tau_ol - otmin) / span, 0.0, 1.0)
     dm_new = dmrate * float(np.exp(dt * cfg["lamh"] * (otnom - float(np.mean(tau_ol)))))
     tau_new = np.clip(tau_ol + dmrate * dt * fd - mprom * (1.0 - em) * fm, otmin, otmax)
-    return a1 * e1, a2 * e2, mprom * em, tau_new, max(1e-9, dm_new)
+    return e1 * (a_g + dt * b_g), e1 * b_g, mprom * em, tau_new, max(1e-9, dm_new)
 
 
 def _step_ol_chain(
@@ -169,17 +173,16 @@ def _step_ol_chain(
 ) -> None:
     nol = int(cfg["nol"])
     otnom = cfg["taunom"] / nol
-    c_jump = 2.0 * cfg["qa"] / cfg["taug"]
+    c_jump = cfg["qa"] / (cfg["taug"] * cfg["taug"])
     for ol in range(nol):
-        a1, a2, t_prev = 0.0, 0.0, 0.0
+        a_g, b_g, t_prev = 0.0, 0.0, 0.0
         mp, to, dr = mprom[ol], tau_ol[ol], float(dmrate[ol])
         next_spikes: List[Tuple[float, int]] = []
         for tsp, ax in spikes:
-            a1, a2, mp, to, dr = _advance_omp_exact_state(tsp - t_prev, a1, a2, mp, to, dr, cfg)
+            a_g, b_g, mp, to, dr = _advance_omp_exact_state(tsp - t_prev, a_g, b_g, mp, to, dr, cfg)
             t_prev = tsp
-            g_val = a1 - a2
-            a1 += c_jump
-            a2 += c_jump
+            g_val = a_g
+            b_g += c_jump
             mp[ax] += cfg["lamm"] * g_val
             next_spikes.append((tsp + float(to[ax]) - otnom, ax))
         mprom[ol], tau_ol[ol], dmrate[ol] = mp, to, dr
@@ -315,10 +318,12 @@ def run_tvb_kuramoto_omp_epochs(
 ) -> Dict[str, np.ndarray]:
     """Evaluate TVB ``Kuramoto`` synchronization as OMP updates ``Connectivity.tract_lengths``.
 
-    ``init_mode="lag_phi"`` initializes phases with each axon's arrival-delay offset
-    (physically interpretable as common-source arrival mismatch); ``init_mode="random"``
-    uses identical random initial phases across all epochs for an unconfounded steady-state
-    comparison (``r_end``).
+    ``init_mode="lag_phi"`` initializes phases with delay-scaled phase dispersion
+    ``-omega * (delays - mean(delays))`` (note: under ``symmetric_delays=True``,
+    this provides dispersed initial conditions rather than exact pairwise
+    arrival-phase cancellation); ``init_mode="random"`` uses identical random
+    initial phases across all epochs for an unconfounded steady-state comparison
+    (``r_end``).
     """
     if epoch_indices is None:
         epoch_indices = np.linspace(0, omp_delays_ms.shape[0] - 1, 7, dtype=int)

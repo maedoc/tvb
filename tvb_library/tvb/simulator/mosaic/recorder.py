@@ -88,7 +88,7 @@ class Recorder(t.HasTraits):
     ----------
     monitor : Monitor
         The TVB monitor whose output is accumulated.
-    times : ndarray of float32 or None
+    times : ndarray of float64 or None
         Recorded simulation times, shape ``(num_samples,)``.  ``None`` until
         the first sample is received.
     samples : ndarray of float32 or None
@@ -143,7 +143,7 @@ class Recorder(t.HasTraits):
         if len(sample_shape) == 4 and sample_shape[0] == 1:
             sample_shape = sample_shape[1:]
         self.samples = np.zeros((self.num_samples,) + sample_shape, dtype=np.float32)
-        self.times = np.zeros(self.num_samples, dtype=np.float32)
+        self.times = np.zeros(self.num_samples, dtype=np.float64)
 
     def record(self, step, state):
         """Offer a simulation step to the monitor and store any emitted sample.
@@ -196,14 +196,14 @@ class Recorder(t.HasTraits):
 
         Returns
         -------
-        times : ndarray of float32, shape (n,)
+        times : ndarray of float64, shape (n,)
             Simulation times at which samples were recorded.
         samples : ndarray of float32, shape (n, ...)
             Corresponding state samples from the monitor.
         """
         if self.times is None or self.samples is None:
             return (
-                np.zeros(0, dtype=np.float32),
+                np.zeros(0, dtype=np.float64),
                 np.zeros((0,) + (self._empty_sample_shape or ()), dtype=np.float32),
             )
         return self.times[: self._current_idx], self.samples[: self._current_idx]

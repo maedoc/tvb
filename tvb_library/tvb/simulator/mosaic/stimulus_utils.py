@@ -255,6 +255,30 @@ def constant_stim(
     )
 
 
+def _make_pulse_train_temporal(onset: float, period: float, width: float, amp: float, *, inclusive_onset: bool = False):
+    """Build a PulseTrain temporal equation, optionally firing inclusively on ``t == onset``."""
+    from tvb.datatypes import equations as eqs
+
+    if not inclusive_onset:
+        temporal = eqs.PulseTrain()
+    else:
+        class _InclusivePulseTrain(eqs.PulseTrain):
+            def evaluate(self, var):
+                t_arr = np.asarray(var, dtype=np.float64)
+                on = float(self.parameters["onset"])
+                per = float(self.parameters["T"])
+                tau = float(self.parameters["tau"])
+                a = float(self.parameters["amp"])
+                return np.where((t_arr >= on) & (np.mod(t_arr - on, per) < tau), a, 0.0)
+
+        temporal = _InclusivePulseTrain()
+    temporal.parameters["onset"] = float(onset)
+    temporal.parameters["T"] = float(period)
+    temporal.parameters["tau"] = float(width)
+    temporal.parameters["amp"] = float(amp)
+    return temporal
+
+
 def pulse_stim(
     subnet,
     amplitude=None,
@@ -275,10 +299,9 @@ def pulse_stim(
     scale=None,
     target_kind="coupling_slot",
     target_svar=None,
+    inclusive_onset: bool = False,
 ):
     """Create a pulse-train stimulus in one call."""
-    from tvb.datatypes import equations as eqs
-
     eff_amp = amplitude if amp is None else amp
     eff_period = period if T is None else T
     eff_width = pulse_width
@@ -290,11 +313,13 @@ def pulse_stim(
         raise TypeError(
             "pulse_stim() requires amplitude/amp, onset, period/T, and pulse_width/width/tau"
         )
-    temporal = eqs.PulseTrain()
-    temporal.parameters["onset"] = float(onset)
-    temporal.parameters["T"] = float(eff_period)
-    temporal.parameters["tau"] = float(eff_width)
-    temporal.parameters["amp"] = float(eff_amp)
+    temporal = _make_pulse_train_temporal(
+        onset=float(onset),
+        period=float(eff_period),
+        width=float(eff_width),
+        amp=float(eff_amp),
+        inclusive_onset=bool(inclusive_onset),
+    )
     return _build_region_stim(
         subnet,
         temporal,
@@ -327,10 +352,9 @@ def single_pulse_stim(
     scale=None,
     target_kind="coupling_slot",
     target_svar=None,
+    inclusive_onset: bool = False,
 ):
     """Create a single non-repeating rectangular pulse stimulus (TMS / evoked pulse)."""
-    from tvb.datatypes import equations as eqs
-
     eff_amp = amplitude if amp is None else amp
     eff_width = width if tau is None else tau
     if eff_amp is None or eff_width is None:
@@ -339,11 +363,13 @@ def single_pulse_stim(
         float(simulation_length) * 10.0 if simulation_length is not None else 1e9,
         float(onset) + float(eff_width) * 10.0 + 1e6,
     )
-    temporal = eqs.PulseTrain()
-    temporal.parameters["onset"] = float(onset)
-    temporal.parameters["T"] = float(eff_period)
-    temporal.parameters["tau"] = float(eff_width)
-    temporal.parameters["amp"] = float(eff_amp)
+    temporal = _make_pulse_train_temporal(
+        onset=float(onset),
+        period=float(eff_period),
+        width=float(eff_width),
+        amp=float(eff_amp),
+        inclusive_onset=bool(inclusive_onset),
+    )
     return _build_region_stim(
         subnet,
         temporal,
@@ -464,13 +490,23 @@ def sinusoid_stim(
     )
 
 
-def efield_param_grid(base_value, efield_map, alphas, *, gain: float = 1.0, include_sham: bool = True):
+def efield_param_grid(
+    base_value,
+    efield_map,
+    alphas,
+    *,
+    gain: float = 1.0,
+    include_sham: bool = True,
+    dedupe_sham: bool = True,
+    dtype=np.float32,
+):
     """Build ``(param_array, labels)`` for spatial E-field montage/dose sweeps."""
     if not efield_map:
         raise ValueError("efield_map must contain at least one montage.")
-    first_vec = np.asarray(next(iter(efield_map.values())), dtype=np.float32).ravel()
+    out_dtype = np.dtype(dtype)
+    first_vec = np.asarray(next(iter(efield_map.values())), dtype=out_dtype).ravel()
     n_nodes = int(first_vec.size)
-    base_arr = np.broadcast_to(np.asarray(base_value, dtype=np.float32), (n_nodes,)).copy()
+    base_arr = np.broadcast_to(np.asarray(base_value, dtype=out_dtype), (n_nodes,)).copy()
     rows = []
     labels = []
     if include_sham:
@@ -478,12 +514,14 @@ def efield_param_grid(base_value, efield_map, alphas, *, gain: float = 1.0, incl
         labels.append("Sham")
     gain_f = float(gain)
     for montage, raw_vec in efield_map.items():
-        vec = np.asarray(raw_vec, dtype=np.float32).ravel()
+        vec = np.asarray(raw_vec, dtype=out_dtype).ravel()
         if vec.size != n_nodes:
             raise ValueError(f"E-field vector for {montage!r} has length {vec.size}, expected {n_nodes}.")
         dose_seq = alphas[montage] if isinstance(alphas, dict) else alphas
         for alpha in dose_seq:
             a_f = float(alpha)
+            if include_sham and dedupe_sham and a_f == 0.0:
+                continue
             rows.append(base_arr + (gain_f * a_f) * vec)
             labels.append(f"{montage} ({a_f:.2f})")
-    return np.stack(rows, axis=0).astype(np.float32), labels
+    return np.stack(rows, axis=0).astype(out_dtype), labels

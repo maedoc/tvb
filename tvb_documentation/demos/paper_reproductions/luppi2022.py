@@ -135,10 +135,15 @@ def load_healthy_dk68() -> Dict[str, object]:
 def make_gaba_proxy_maps(sc: Dict[str, object], seed: int = 2022) -> Dict[str, np.ndarray]:
     """Build smooth cortical GABA-A proxy map in [0, 1], scrambled, and uniform nulls."""
     centres = np.asarray(sc["centres"], dtype=np.float64)
-    # Smooth anterior-posterior + dorsoventral gradient approximating cortical BZR density
-    y_norm = (centres[:, 1] - centres[:, 1].min()) / (np.ptp(centres[:, 1]) + 1e-12)
+    # TVB connectivity_68.zip uses a PLS coordinate frame:
+    #   axis 0: Anterior-Posterior (l_frontalpole=27.1 -> l_lateraloccipital=177.3)
+    #   axis 1: Right-Left         (r_middletemporal=54.7 -> l_middletemporal=158.2)
+    #   axis 2: Inferior-Superior  (l_entorhinal=2.8 -> r_caudalmiddlefrontal=75.3)
+    # Smooth anterior-posterior (1 - x_norm peaks anteriorly) + dorsoventral gradient
+    # approximating cortical BZR density.
+    ap_norm = (centres[:, 0] - centres[:, 0].min()) / (np.ptp(centres[:, 0]) + 1e-12)
     z_norm = (centres[:, 2] - centres[:, 2].min()) / (np.ptp(centres[:, 2]) + 1e-12)
-    raw = 0.65 * (1.0 - y_norm) + 0.35 * z_norm
+    raw = 0.65 * (1.0 - ap_norm) + 0.35 * z_norm
     raw_z = (raw - raw.mean()) / (raw.std() + 1e-12)
     d_true = (raw_z - raw_z.min()) / (np.ptp(raw_z) + 1e-12)
     # Autocorrelation-preserving null via distance-weighted smoothing of a random field
@@ -320,7 +325,8 @@ def solve_dmf_fixed_point(
     g: float,
     j_fic: np.ndarray,
     s_init: float = 0.16,
-    n_warmup: int = 1500,
+    n_warmup: int = 3000,
+    dt_step: float = 0.25,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Solve per-node deterministic DMF fixed point ``(S_e*, S_i*)`` for connectome *w*."""
     p = DMF_TABLE3
@@ -338,8 +344,10 @@ def solve_dmf_fixed_point(
     si_w = np.full(n, s_init, dtype=np.float64)
     for _ in range(n_warmup):
         dse, dsi = _rhs(se_w, si_w)
-        se_w = np.clip(se_w + dse, 0.0, 1.0)
-        si_w = np.clip(si_w + dsi, 0.0, 1.0)
+        se_w = np.clip(se_w + dt_step * dse, 0.0, 1.0)
+        si_w = np.clip(si_w + dt_step * dsi, 0.0, 1.0)
+        if max(float(np.max(np.abs(dse))), float(np.max(np.abs(dsi)))) < 1e-8:
+            break
 
     def _resid(z: np.ndarray) -> np.ndarray:
         dse, dsi = _rhs(z[:n], z[n:])

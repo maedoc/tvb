@@ -258,7 +258,7 @@ def make_zerlaut_network(
     subnet = Subnetwork(
         name="ctx",
         model=model,
-        scheme=integrators.EulerStochastic(
+        scheme=integrators.HeunStochastic(
             dt=dt_ms,
             noise=integrators.noise.Additive(nsig=nsig, noise_seed=seed),
         ),
@@ -280,9 +280,9 @@ def make_zerlaut_network(
 
 
 def default_initial_conditions(n_nodes: int) -> np.ndarray:
-    """Return initial state matching parameter_M_Berlin_new.py (W_e = 50 pA)."""
-    ic = np.zeros((8, n_nodes, 1), dtype=np.float32)
-    ic[5, :, 0] = 50.0
+    """Return initial state matching parameter_M_Berlin_new.py (W_e = 100 pA)."""
+    ic = np.zeros((8, n_nodes, 1), dtype=np.float64)
+    ic[5, :, 0] = 100.0
     return ic
 
 
@@ -485,59 +485,106 @@ def _run_post_stage(
     return (t_r, e_r) if return_time else e_r
 
 
+def _run_pci_trial(
+    w_norm: np.ndarray,
+    lengths_mm: np.ndarray,
+    cfg: Dict[str, object],
+    stim_nodes: List[int],
+    *,
+    stim_delta_khz: float = 0.002,
+    pre_ms: float = 1600.0,
+    base_window_ms: float = 400.0,
+    resp_ms: float = 600.0,
+    dt_ms: float = 0.25,
+    monitor_period_ms: float = 4.0,
+    seed: int = 42,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Run one evoked trial returning ``(t_pos_ms, e_pre_hz, e_stim_hz)`` using true spontaneous baseline."""
+    n = w_norm.shape[0]
+    model_b = build_zerlaut_model(
+        b_e=float(cfg["b_e"]),
+        tau_i=float(cfg["tau_i"]),
+        tau_e=float(cfg["tau_e"]),
+        iext=float(cfg["iext"]),
+    )
+    model_b.variables_of_interest = tuple(models.ZerlautAdaptationSecondOrder.state_variables)
+    nets_b = make_zerlaut_network(
+        w_norm, lengths_mm, model_b, dt_ms=dt_ms, monitor_period_ms=monitor_period_ms, seed=seed
+    )
+    sim_b = Simulator(nets=nets_b, simulation_length=pre_ms, backend="cpp").configure()
+    sim_b.run(initial_conditions=[default_initial_conditions(n)])
+    t_b, y_b = sim_b.local_results["ctx"][0]
+    e_pre = np.asarray(y_b[t_b >= (pre_ms - base_window_ms), 0, :, 0], dtype=np.float64) * 1e3
+
+    # Preserve float64 precision across the two-stage handoff for small covariance variables C_*.
+    ic_stim = np.asarray(y_b[-1], dtype=np.float64).copy()
+    ic_stim[0, stim_nodes, 0] += float(stim_delta_khz)
+    t_pos, e_stim = _run_post_stage(
+        w_norm, lengths_mm, cfg, ic_stim, resp_ms, dt_ms, monitor_period_ms, seed + 1, return_time=True
+    )
+    return t_pos, e_pre, e_stim
+
+
 def run_pci_protocol(
     w_norm: np.ndarray,
     lengths_mm: np.ndarray,
     stim_nodes: Optional[List[int]] = None,
     *,
     stim_delta_khz: float = 0.002,
-    n_seeds: int = 3,
+    n_seeds: int = 16,
     seed: int = 42,
-    noise_floor_hz: float = 0.005,
+    pfp_threshold_hz: float = 150.0,
 ) -> Dict[str, Dict[str, object]]:
-    """Compute paired stim-minus-sham evoked response and PCI-st across all molecular states."""
+    """Compute trial-averaged evoked response and PCI-st against true spontaneous pre-stimulus baseline."""
     nodes = stim_nodes if stim_nodes is not None else [2, 3, 36, 37]
-    n_nodes = w_norm.shape[0]
     results: Dict[str, Dict[str, object]] = {}
     for s_idx, name in enumerate(STATE_ORDER):
         cfg = STATE_CONFIGS[name]
-        trials = []
-        t_pos = np.array([])
+        bases, resps = [], []
+        n_pfp = 0
+        t_pos = np.array([], dtype=np.float64)
         for k in range(n_seeds):
-            t_pos, diff_hz = _run_two_stage_pulse(
+            t_k, e_pre, e_stim = _run_pci_trial(
                 w_norm,
                 lengths_mm,
                 cfg,
                 nodes,
                 stim_delta_khz=stim_delta_khz,
-                seed=seed + 10 * s_idx + k,
+                seed=seed + 100 * s_idx + 2 * k,
             )
-            trials.append(diff_hz)
-        ev_pos = np.mean(np.stack(trials, axis=0), axis=0)
-        # Prepend matched-duration pre-stimulus baseline (0 + fixed measurement floor for well-defined SVD SNR).
-        n_base = 150
+            if (
+                not np.isfinite(e_pre).all()
+                or not np.isfinite(e_stim).all()
+                or float(np.max(e_pre)) > pfp_threshold_hz
+                or float(np.max(e_stim)) > pfp_threshold_hz
+            ):
+                n_pfp += 1
+                continue
+            t_pos = t_k
+            bases.append(e_pre)
+            resps.append(e_stim)
+        if not bases:
+            raise RuntimeError(f"All {n_seeds} PCI trials hit PFP (>{pfp_threshold_hz} Hz) for state '{name}'.")
+        base_avg = np.mean(np.stack(bases, axis=0), axis=0)
+        resp_avg = np.mean(np.stack(resps, axis=0), axis=0)
         dt_mon = float(np.median(np.diff(t_pos)))
-        rng = np.random.default_rng(seed + 100 * s_idx)
-        ev_mean = np.vstack([np.zeros((n_base, n_nodes)), ev_pos]) + rng.normal(
-            0.0, noise_floor_hz, size=(n_base + ev_pos.shape[0], n_nodes)
+        ev_mean = np.vstack([base_avg, resp_avg])
+        t_rel = np.concatenate(
+            [np.arange(-base_avg.shape[0], 0, dtype=np.float64) * dt_mon, t_pos]
         )
-        t_rel = np.concatenate([np.arange(-n_base, 0, dtype=np.float64) * dt_mon, t_pos])
         base_mask = t_rel < 0.0
         resp_mask = (t_rel >= 0.0) & (t_rel <= 500.0)
         ev_cent = (ev_mean - ev_mean[base_mask].mean(axis=0, keepdims=True)).T
-        try:
-            pci_st = float(
-                complexity.compute_pcist(
-                    ev_cent,
-                    base_mask=base_mask,
-                    resp_mask=resp_mask,
-                    max_var=0.99,
-                    min_snr=1.1,
-                    k=1.2,
-                )
+        pci_st = float(
+            complexity.compute_pcist(
+                ev_cent,
+                base_mask=base_mask,
+                resp_mask=resp_mask,
+                max_var=0.99,
+                min_snr=1.1,
+                k=1.2,
             )
-        except Exception:
-            pci_st = 0.0
+        )
         ev_resp_lzc = float(
             np.mean(complexity.compute_lzc(ev_cent[:, resp_mask], binarize="median", axis=1))
         )
@@ -551,6 +598,8 @@ def run_pci_protocol(
             "resp_rms": float(np.sqrt(np.mean(ev_cent[:, resp_mask] ** 2))),
             "pci_st": pci_st,
             "evoked_lzc": ev_resp_lzc,
+            "n_valid": len(bases),
+            "n_pfp": n_pfp,
         }
     return results
 
@@ -674,7 +723,7 @@ def plot_sc_fc_and_pci(
     axes[1, 0].axvline(0.0, color="#1a202c", ls="--", lw=1.0, label="Pulse onset")
     axes[1, 0].set_xlabel("Time relative to pulse (ms)")
     axes[1, 0].set_ylabel("Evoked RMS deviation (Hz)")
-    axes[1, 0].set_title("Paired Stim−Sham Evoked Response")
+    axes[1, 0].set_title("Trial-Avg Evoked Response (vs. Spont. Baseline)")
     axes[1, 0].legend(fontsize=8)
 
     # (1, 1) PCI-st & evoked LZC

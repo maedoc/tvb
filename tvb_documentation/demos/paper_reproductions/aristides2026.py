@@ -220,7 +220,10 @@ def compute_pac_modulation_index(
         return 0.0, centers, np.full(n_bins, 1.0 / n_bins)
     means = np.zeros(n_bins, dtype=np.float64)
     for idx in range(n_bins):
-        mask = (phase >= edges[idx]) & (phase < edges[idx + 1])
+        if idx == n_bins - 1:
+            mask = (phase >= edges[idx]) & (phase <= edges[idx + 1])
+        else:
+            mask = (phase >= edges[idx]) & (phase < edges[idx + 1])
         means[idx] = float(np.mean(amp[mask])) if np.any(mask) else 0.0
     total = float(np.sum(means))
     if total <= 1e-12:
@@ -356,19 +359,19 @@ def plot_single_column_multifrequency(
     ax.plot(t_w, vp1_tvb[mask], color="#5F0EFF", lw=1.6, label=r"TVB $v_{P_1}$")
     rm = (ref_scipy["t_s"] >= t_w[0]) & (ref_scipy["t_s"] <= t_w[-1])
     ax.plot(ref_scipy["t_s"][rm], ref_scipy["v_p1"][rm], color="#1e293b", ls="--", lw=1.0, label="SciPy ref")
-    ax.set_title(r"Slow Column $v_{P_1}$ (alpha/theta/delta)")
+    ax.set_title(r"Slow Column $v_{P_1}$ (alpha/theta/delta)", pad=22)
     ax.set_xlabel("Time (s)")
     ax.set_ylabel("Potential (mV)")
-    ax.legend(frameon=False, fontsize=8, ncol=2, loc="upper right", bbox_to_anchor=(1.0, 1.15))
+    ax.legend(frameon=False, fontsize=8, ncol=2, loc="lower center", bbox_to_anchor=(0.5, 1.00))
     ax.grid(alpha=0.25)
 
     ax = axes[0, 1]
     ax.plot(t_w, vp2_tvb[mask], color="#FF470E", lw=1.4, label=r"TVB $v_{P_2}$")
     ax.plot(ref_scipy["t_s"][rm], ref_scipy["v_p2"][rm], color="#1e293b", ls="--", lw=0.9, label="SciPy ref")
-    ax.set_title(r"Fast Column $v_{P_2}$ (1:5 locked to $v_{P_1}$)")
+    ax.set_title(r"Fast Column $v_{P_2}$ (1:5 locked to $v_{P_1}$)", pad=22)
     ax.set_xlabel("Time (s)")
     ax.set_ylabel("Potential (mV)")
-    ax.legend(frameon=False, fontsize=8, ncol=2, loc="upper right", bbox_to_anchor=(1.0, 1.15))
+    ax.legend(frameon=False, fontsize=8, ncol=2, loc="lower center", bbox_to_anchor=(0.5, 1.00))
     ax.grid(alpha=0.25)
 
     ax = axes[1, 0]

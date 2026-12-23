@@ -582,10 +582,11 @@ class Kuramoto(Model):
         derivative = numpy.empty((1,) + theta.shape)
 
         # phase update
-        derivative[0] = self.omega + I
+        omega = self._promote_spatial_param(self.omega, state_variables)
+        derivative[0] = omega + I
 
         # all this pi makeh me have great hungary, can has sum NaN?
-        return derivative
+        return self._check_dfun_shape(state_variables, derivative)
 
 
 class SupHopf(Model):

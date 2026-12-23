@@ -47,7 +47,7 @@
 # | Connectome | 68-region `QL_20120814` (Zenodo `15035287`) | Exact same 68-region `QL_20120814` connectome |
 # | Molecular states | Wake, NREM ($b_e$), propofol ($\tau_i$), ketamine ($\tau_e$, 3.75 ms w/ adjusted drive) | Wake, NREM ($b_e=120$), propofol ($\tau_i=7.5, b_e=40$), ketamine ($\tau_e=3.75, b_e=5$) |
 # | Phase diagrams | Fine 2D grids (`b_thresh_tau_i.npy`, `b_thresh_tau_e.npy`) | C++ `nb.sweep` grids overlaid with Zenodo precomputed $b_{\mathrm{crit}}$ curves |
-# | Perturbational complexity | PCI (`pci_v2.py`, 40 trials, `StimuliRegion`) | Paired stim-minus-sham (matched OU noise stream) + `complexity.compute_pcist` & `compute_lzc` (2 seeds/state) |
+# | Perturbational complexity | PCI (`pci_v2.py`, 40 trials, `StimuliRegion`) | Trial-averaged evoked response (`n=16`, PFP-filtered, true pre-stim spontaneous baseline) + `complexity.compute_pcist` & `compute_lzc` |
 
 # %% [markdown]
 # ## 1. Load the Zenodo `QL_20120814` Connectome & Precomputed Bifurcation Curves
@@ -128,7 +128,7 @@ nsig_ou[7, :] = 1.0
 ctx_sn = Subnetwork(
     name="ctx",
     model=wake_model,
-    scheme=integrators.EulerStochastic(
+    scheme=integrators.HeunStochastic(
         dt=0.25, noise=integrators.noise.Additive(nsig=nsig_ou, noise_seed=42)
     ),
     nnodes=n_nodes,
@@ -196,11 +196,11 @@ plt.show()
 # propofol, and ketamine, alongside mean Welch PSDs (`spectral.compute_welch_psd`) and SC–FC coupling.
 
 # %%
-pci_results = s25.run_pci_protocol(w_norm, lengths_mm, stim_nodes=[2, 3, 36, 37], n_seeds=2, seed=42)
+pci_results = s25.run_pci_protocol(w_norm, lengths_mm, stim_nodes=[2, 3, 36, 37], n_seeds=16, seed=42)
 for name in s25.STATE_ORDER:
     pr = pci_results[name]
     print(
-        f"  {name:9s} | base_RMS={pr['base_rms']:.4f} | resp_RMS={pr['resp_rms']:.4f} "
+        f"  {name:9s} | n={pr['n_valid']:2d} (pfp={pr['n_pfp']}) | base_RMS={pr['base_rms']:.3f} | resp_RMS={pr['resp_rms']:.3f} "
         f"| PCI-st={pr['pci_st']:6.2f} | evoked LZC={pr['evoked_lzc']:.3f}"
     )
 
@@ -216,8 +216,6 @@ plt.show()
 # - In the short `2.0 s` post-burn-in bifurcation sweeps, CV rises sharply near the precomputed $b_{\mathrm{crit}}$
 #   boundary, but drops back down in the upper-right quadrant (`tau_i >= 6.8 ms, b_e >= 60 pA`) due to quiescent
 #   DOWN-state trapping / cycle periods exceeding `2.0 s`.
-# - Paired **stim-minus-sham** perturbation (matched OU noise stream) cleanly removes spontaneous slow-wave variance
-#   from the pre-stimulus baseline. Note that in humans, anesthetic ketamine typically preserves *high* PCI (dissociated
-#   dreaming) unlike propofol/NREM; in this minimal model, shortening `tau_e` alone still induces slow waves spontaneously
-#   while preserving a larger paired evoked complexity than propofol, and a `+2 Hz` kick during NREM can phase-shift a
-#   global UP wave relative to sham.
+# - Trial-averaged (`n=16`, PFP-filtered) evoked responses referenced to the **true spontaneous pre-stimulus baseline**
+#   (matching Comolatti et al., 2019, without zero-padding or arbitrary measurement-noise floors) correctly yield high
+#   `PCI-st` in AI Wakefulness and strongly reduced `PCI-st` in NREM, Propofol, and Ketamine (exact values printed above).

@@ -59,14 +59,14 @@ class TestConnectivity(BaseTestCase):
         assert conn.orientations.shape == (74, 3)
         assert conn.region_labels.shape == (74,)
         assert conn.areas is None
-        assert conn.undirected == 0
+        assert conn.undirected == 1
         assert conn.speed == numpy.array([3.0])
         assert conn.cortical is None
         assert conn.hemispheres is None
         assert conn.idelays is None
         assert conn.delays.shape == (74, 74,)
         assert conn.number_of_regions == 74
-        assert conn.number_of_connections == 75
+        assert conn.number_of_connections == 148
 
     def test_connectivity_default(self):
         """

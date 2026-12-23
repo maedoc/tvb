@@ -1153,7 +1153,9 @@ class PreSigmoidal(Coupling):
     where ``x_0 = x_j[0]`` and ``x_1 = x_j[1]``.
 
     When ``globalT=1``, the second state variable is averaged across all
-    source nodes to form a single global threshold.
+    active incoming CSR edges (edge-averaged mean, matching the C++
+    ``sim_projection_helpers.hpp`` implementation; not deduplicated by unique
+    source node) to form a single global threshold.
 
     Parameters
     ----------
@@ -1334,7 +1336,8 @@ class PreSigmoidal(Coupling):
             # x_j shape: (2, nnz, modes)
             # x_j[0] = afferent signal, x_j[1] = dynamic threshold
             if self.globalT:
-                # Global threshold: average x_j[1] across all source nodes
+                # Global threshold: CSR edge-averaged mean of x_j[1] across active edges
+                # (matches C++ sim_projection_helpers.hpp; not deduplicated by source node).
                 threshold = x_j[1].mean(axis=0, keepdims=True)
             else:
                 threshold = x_j[1]

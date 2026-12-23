@@ -1108,9 +1108,11 @@ struct WelchPsdCache {
   size_t T = 0u;
   size_t C = 0u;
   size_t nperseg = 0u;
+  size_t nfft = 0u;
   size_t step = 0u;
   size_t n_seg = 0u;
   size_t n_freqs = 0u;
+  bool detrend_mean = true;
   double base_norm = 0.0;
   std::vector<double> win;
   std::vector<double> freqs;
@@ -1120,7 +1122,8 @@ struct WelchPsdCache {
 
 WelchPsdCache welch_psd_forward_cache(const double *y, size_t T, size_t C,
                                       size_t nperseg, size_t noverlap,
-                                      double fs) {
+                                      double fs, bool detrend_mean = true,
+                                      size_t req_nfft = 0u) {
   if (T == 0u || C == 0u || nperseg == 0u || nperseg > T ||
       noverlap >= nperseg || !(fs > 0.0 && std::isfinite(fs))) {
     throw std::invalid_argument("welch_psd_vjp: invalid window/step/fs");
@@ -1129,9 +1132,12 @@ WelchPsdCache welch_psd_forward_cache(const double *y, size_t T, size_t C,
   cache.T = T;
   cache.C = C;
   cache.nperseg = nperseg;
+  const size_t eff_nfft = (req_nfft > nperseg) ? req_nfft : nperseg;
+  cache.nfft = eff_nfft;
   cache.step = nperseg - noverlap;
   cache.n_seg = (T - nperseg) / cache.step + 1u;
-  cache.n_freqs = nperseg / 2u + 1u;
+  cache.n_freqs = eff_nfft / 2u + 1u;
+  cache.detrend_mean = detrend_mean;
 
   cache.win.resize(nperseg);
   constexpr double kPi = 3.1415926535897932384626433832795;
@@ -1149,26 +1155,32 @@ WelchPsdCache welch_psd_forward_cache(const double *y, size_t T, size_t C,
   cache.freqs.resize(cache.n_freqs);
   for (size_t f = 0u; f < cache.n_freqs; ++f) {
     cache.freqs[f] =
-        static_cast<double>(f) * fs / static_cast<double>(nperseg);
+        static_cast<double>(f) * fs / static_cast<double>(eff_nfft);
   }
   cache.psd.assign(cache.n_freqs * C, 0.0);
   cache.all_spec.resize(C * cache.n_seg * cache.n_freqs);
 
-  std::vector<double> seg(nperseg);
+  std::vector<double> seg(eff_nfft, 0.0);
   std::vector<std::complex<double>> spec;
   for (size_t c = 0u; c < C; ++c) {
     for (size_t s = 0u; s < cache.n_seg; ++s) {
       const size_t t0 = s * cache.step;
-      for (size_t n = 0u; n < nperseg; ++n) {
-        seg[n] = y[(t0 + n) * C + c] * cache.win[n];
+      double seg_mean = 0.0;
+      if (cache.detrend_mean) {
+        for (size_t n = 0u; n < nperseg; ++n) seg_mean += y[(t0 + n) * C + c];
+        seg_mean /= static_cast<double>(nperseg);
       }
-      tvb::fit::feat::detail::rfft_forward(seg.data(), nperseg, spec);
+      for (size_t n = 0u; n < nperseg; ++n) {
+        seg[n] = (y[(t0 + n) * C + c] - seg_mean) * cache.win[n];
+      }
+      for (size_t n = nperseg; n < eff_nfft; ++n) seg[n] = 0.0;
+      tvb::fit::feat::detail::rfft_forward(seg.data(), eff_nfft, spec);
       std::complex<double> *dst =
           cache.all_spec.data() + (c * cache.n_seg + s) * cache.n_freqs;
       for (size_t f = 0u; f < cache.n_freqs; ++f) {
         dst[f] = spec[f];
         const double one_sided =
-            (f == 0u || (f + 1u == cache.n_freqs && (nperseg % 2u) == 0u))
+            (f == 0u || (f + 1u == cache.n_freqs && (eff_nfft % 2u) == 0u))
                 ? 1.0
                 : 2.0;
         const double mag2 =
@@ -1184,7 +1196,8 @@ std::vector<double> welch_psd_backward(const WelchPsdCache &cache,
                                        const double *grad_psd) {
   std::vector<double> grad_input(cache.T * cache.C, 0.0);
   if (grad_psd == nullptr) return grad_input;
-  std::vector<double> seg_grad(cache.nperseg);
+  const size_t eff_nfft = (cache.nfft > cache.nperseg) ? cache.nfft : cache.nperseg;
+  std::vector<double> seg_grad(eff_nfft);
   std::vector<std::complex<double>> gspec(cache.n_freqs);
   for (size_t c = 0u; c < cache.C; ++c) {
     for (size_t s = 0u; s < cache.n_seg; ++s) {
@@ -1193,7 +1206,7 @@ std::vector<double> welch_psd_backward(const WelchPsdCache &cache,
           cache.all_spec.data() + (c * cache.n_seg + s) * cache.n_freqs;
       for (size_t f = 0u; f < cache.n_freqs; ++f) {
         const double one_sided =
-            (f == 0u || (f + 1u == cache.n_freqs && (cache.nperseg % 2u) == 0u))
+            (f == 0u || (f + 1u == cache.n_freqs && (eff_nfft % 2u) == 0u))
                 ? 1.0
                 : 2.0;
         const double w =
@@ -1201,10 +1214,18 @@ std::vector<double> welch_psd_backward(const WelchPsdCache &cache,
         gspec[f] = w * spec[f];
       }
       std::fill(seg_grad.begin(), seg_grad.end(), 0.0);
-      tvb::fit::feat::detail::rfft_backward(gspec.data(), cache.nperseg,
+      tvb::fit::feat::detail::rfft_backward(gspec.data(), eff_nfft,
                                             seg_grad.data());
+      double g_mean = 0.0;
+      if (cache.detrend_mean) {
+        for (size_t n = 0u; n < cache.nperseg; ++n) {
+          g_mean += seg_grad[n] * cache.win[n];
+        }
+        g_mean /= static_cast<double>(cache.nperseg);
+      }
       for (size_t n = 0u; n < cache.nperseg; ++n) {
-        grad_input[(t0 + n) * cache.C + c] += seg_grad[n] * cache.win[n];
+        grad_input[(t0 + n) * cache.C + c] +=
+            seg_grad[n] * cache.win[n] - g_mean;
       }
     }
   }
@@ -1215,10 +1236,12 @@ struct CoherenceCache {
   size_t T = 0u;
   size_t C = 0u;
   size_t nperseg = 0u;
+  size_t nfft = 0u;
   size_t step = 0u;
   size_t n_seg = 0u;
   size_t n_freqs = 0u;
   size_t n_pairs = 0u;
+  bool detrend_mean = true;
   double eps = 1e-12;
   std::vector<double> win;
   std::vector<double> freqs;
@@ -1231,7 +1254,9 @@ struct CoherenceCache {
 CoherenceCache spectral_coherence_forward_cache(const double *y, size_t T,
                                                 size_t C, size_t nperseg,
                                                 size_t noverlap, double fs,
-                                                double eps) {
+                                                double eps,
+                                                bool detrend_mean = true,
+                                                size_t req_nfft = 0u) {
   if (T == 0u || C < 2u || nperseg == 0u || nperseg > T ||
       noverlap >= nperseg || !(fs > 0.0 && std::isfinite(fs)) ||
       !(eps > 0.0 && std::isfinite(eps))) {
@@ -1241,11 +1266,14 @@ CoherenceCache spectral_coherence_forward_cache(const double *y, size_t T,
   cache.T = T;
   cache.C = C;
   cache.nperseg = nperseg;
+  const size_t eff_nfft = (req_nfft > nperseg) ? req_nfft : nperseg;
+  cache.nfft = eff_nfft;
   cache.step = nperseg - noverlap;
   cache.n_seg = (T - nperseg) / cache.step + 1u;
-  cache.n_freqs = nperseg / 2u + 1u;
+  cache.n_freqs = eff_nfft / 2u + 1u;
   cache.n_pairs = tvb::fit::feat::detail::checked_pair_count(
       C, "spectral_coherence_vjp");
+  cache.detrend_mean = detrend_mean;
   cache.eps = eps;
 
   cache.win.resize(nperseg);
@@ -1262,20 +1290,26 @@ CoherenceCache spectral_coherence_forward_cache(const double *y, size_t T,
   cache.freqs.resize(F);
   for (size_t f = 0u; f < F; ++f) {
     cache.freqs[f] =
-        static_cast<double>(f) * fs / static_cast<double>(nperseg);
+        static_cast<double>(f) * fs / static_cast<double>(eff_nfft);
   }
   cache.coherence.assign(F * M, 0.0);
   cache.all_spec.resize(cache.n_seg * C * F);
   cache.pxx.assign(C * F, 0.0);
-  std::vector<double> seg(nperseg);
+  std::vector<double> seg(eff_nfft, 0.0);
   std::vector<std::complex<double>> spec;
   for (size_t s = 0u; s < cache.n_seg; ++s) {
     const size_t t0 = s * cache.step;
     for (size_t c = 0u; c < C; ++c) {
-      for (size_t n = 0u; n < nperseg; ++n) {
-        seg[n] = y[(t0 + n) * C + c] * cache.win[n];
+      double seg_mean = 0.0;
+      if (cache.detrend_mean) {
+        for (size_t n = 0u; n < nperseg; ++n) seg_mean += y[(t0 + n) * C + c];
+        seg_mean /= static_cast<double>(nperseg);
       }
-      tvb::fit::feat::detail::rfft_forward(seg.data(), nperseg, spec);
+      for (size_t n = 0u; n < nperseg; ++n) {
+        seg[n] = (y[(t0 + n) * C + c] - seg_mean) * cache.win[n];
+      }
+      for (size_t n = nperseg; n < eff_nfft; ++n) seg[n] = 0.0;
+      tvb::fit::feat::detail::rfft_forward(seg.data(), eff_nfft, spec);
       for (size_t f = 0u; f < F; ++f) {
         cache.all_spec[(s * C + c) * F + f] = spec[f];
         cache.pxx[c * F + f] +=
@@ -1341,7 +1375,8 @@ std::vector<double> spectral_coherence_backward(const CoherenceCache &cache,
     }
   }
   std::vector<std::complex<double>> g_spec(C * F);
-  std::vector<double> seg_grad(cache.nperseg);
+  const size_t eff_nfft = (cache.nfft > cache.nperseg) ? cache.nfft : cache.nperseg;
+  std::vector<double> seg_grad(eff_nfft);
   for (size_t s = 0u; s < cache.n_seg; ++s) {
     const size_t t0 = s * cache.step;
     for (size_t c = 0u; c < C; ++c) {
@@ -1366,9 +1401,16 @@ std::vector<double> spectral_coherence_backward(const CoherenceCache &cache,
     for (size_t c = 0u; c < C; ++c) {
       std::fill(seg_grad.begin(), seg_grad.end(), 0.0);
       tvb::fit::feat::detail::rfft_backward(g_spec.data() + c * F,
-                                            cache.nperseg, seg_grad.data());
+                                            eff_nfft, seg_grad.data());
+      double g_mean = 0.0;
+      if (cache.detrend_mean) {
+        for (size_t n = 0u; n < cache.nperseg; ++n) {
+          g_mean += seg_grad[n] * cache.win[n];
+        }
+        g_mean /= static_cast<double>(cache.nperseg);
+      }
       for (size_t n = 0u; n < cache.nperseg; ++n) {
-        grad_input[(t0 + n) * C + c] += seg_grad[n] * cache.win[n];
+        grad_input[(t0 + n) * C + c] += seg_grad[n] * cache.win[n] - g_mean;
       }
     }
   }
@@ -1606,8 +1648,10 @@ FeatureVjp2dResult vjp_welch_family_2d(
       tvb::ir::resolve_welch_window(T_clamped, opt.nperseg, opt.noverlap);
   const size_t eff_np = static_cast<size_t>(eff_np_i);
   const size_t eff_nov = static_cast<size_t>(eff_nov_i);
+  const size_t req_nfft = (opt.nfft > 0) ? static_cast<size_t>(opt.nfft) : 0u;
   const WelchPsdCache fwd =
-      welch_psd_forward_cache(y, T, C, eff_np, eff_nov, fs);
+      welch_psd_forward_cache(y, T, C, eff_np, eff_nov, fs, opt.detrend_mean,
+                              req_nfft);
 
   if (feature == "psd_raw") {
     return vjp_psd_raw_2d(fwd, opt, grad_feat, grad_feat_len);
@@ -1635,9 +1679,11 @@ FeatureVjp2dResult vjp_coherence_2d(
       tvb::ir::resolve_welch_window(T_clamped, opt.nperseg, opt.noverlap);
   const size_t eff_np = static_cast<size_t>(eff_np_i);
   const size_t eff_nov = static_cast<size_t>(eff_nov_i);
+  const size_t req_nfft = (opt.nfft > 0) ? static_cast<size_t>(opt.nfft) : 0u;
 
   const CoherenceCache fwd =
-      spectral_coherence_forward_cache(y, T, C, eff_np, eff_nov, fs, eps);
+      spectral_coherence_forward_cache(y, T, C, eff_np, eff_nov, fs, eps,
+                                       opt.detrend_mean, req_nfft);
   const std::vector<size_t> sel_bins =
       select_spectral_bins(fwd.freqs, opt, /*welch_rules=*/true);
   const size_t F_sel = sel_bins.size();
@@ -2393,8 +2439,10 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
         tvb::ir::resolve_welch_window(T_clamped, opt.nperseg, opt.noverlap);
     const size_t eff_np = static_cast<size_t>(eff_np_i);
     const size_t eff_nov = static_cast<size_t>(eff_nov_i);
+    const size_t req_nfft = (opt.nfft > 0) ? static_cast<size_t>(opt.nfft) : 0u;
     auto fwd = std::make_shared<WelchPsdCache>(
-        welch_psd_forward_cache(y, T, C, eff_np, eff_nov, fs));
+        welch_psd_forward_cache(y, T, C, eff_np, eff_nov, fs,
+                                opt.detrend_mean, req_nfft));
 
     if (feature == "psd_raw") {
       FeatureOptions raw_opt = opt;
@@ -2563,8 +2611,10 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
         tvb::ir::resolve_welch_window(T_clamped, opt.nperseg, opt.noverlap);
     const size_t eff_np = static_cast<size_t>(eff_np_i);
     const size_t eff_nov = static_cast<size_t>(eff_nov_i);
+    const size_t req_nfft = (opt.nfft > 0) ? static_cast<size_t>(opt.nfft) : 0u;
     auto fwd = std::make_shared<CoherenceCache>(
-        spectral_coherence_forward_cache(y, T, C, eff_np, eff_nov, fs, eps));
+        spectral_coherence_forward_cache(y, T, C, eff_np, eff_nov, fs, eps,
+                                         opt.detrend_mean, req_nfft));
     auto sel_bins = std::make_shared<std::vector<size_t>>(
         select_spectral_bins(fwd->freqs, opt, /*welch_rules=*/true));
     const size_t F_sel = sel_bins->size();

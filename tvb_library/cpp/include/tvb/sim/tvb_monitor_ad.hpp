@@ -68,25 +68,32 @@ inline BwStateAd<Scalar> bw_derivative_ad(const BwStateAd<Scalar> &x,
   };
 }
 
-/// @brief Differentiable 10 ms RK4 Balloon-Windkessel step + Stephan (2007) BOLD readout.
+/// @brief Differentiable 10 ms RK4 Balloon-Windkessel step + BOLD readout (`Stephan2007` or `Obata2004`).
 /// @tparam Scalar Differentiable scalar type (`double` or `Dual<double, K>`).
 /// @param state In/out hemodynamic state updated over 10 ms.
 /// @param p Parameter array of length 10 matching `tvb::balloon_windkessel::Parameters`.
 /// @param drive_per_s2 Held neural drive input (`s^-2`).
 /// @param substeps Number of RK4 substeps dividing 10 ms.
 /// @param bold_sum In/out BOLD signal accumulator incremented across substeps.
+/// @param readout BOLD readout model (`Readout::Stephan2007` or `Readout::Obata2004`).
 template <typename Scalar>
-inline void bw_advance_10ms_ad(BwStateAd<Scalar> &state, const Scalar *p,
-                               const Scalar &drive_per_s2, int substeps,
-                               Scalar &bold_sum) {
+inline void bw_advance_10ms_ad(
+    BwStateAd<Scalar> &state, const Scalar *p, const Scalar &drive_per_s2,
+    int substeps, Scalar &bold_sum,
+    ::tvb::balloon_windkessel::Readout readout =
+        ::tvb::balloon_windkessel::Readout::Stephan2007) {
   using ::tvb::ad::tvb_ad_log1p;
   const double h = 0.010 / static_cast<double>(substeps);
   const Scalar outflow_exponent = Scalar(1.0) / p[3];
   const Scalar log_unextracted = tvb_ad_log1p(-p[4]);
   const Scalar extraction_echo = p[4] * p[8];
-  const Scalar k1 = Scalar(4.3) * p[6] * extraction_echo;
-  const Scalar k2 = p[5] * p[7] * extraction_echo;
-  const Scalar k3 = Scalar(1.0) - p[5];
+  const bool obata =
+      (readout == ::tvb::balloon_windkessel::Readout::Obata2004);
+  const Scalar k1 =
+      obata ? (Scalar(7.0) * p[4]) : (Scalar(4.3) * p[6] * extraction_echo);
+  const Scalar k2 = obata ? Scalar(2.0) : (p[5] * p[7] * extraction_echo);
+  const Scalar k3 =
+      obata ? (Scalar(2.0) * p[4] - Scalar(0.2)) : (Scalar(1.0) - p[5]);
 
   auto shift = [&](const BwStateAd<Scalar> &x, double dt_s,
                    const BwStateAd<Scalar> &s) -> BwStateAd<Scalar> {

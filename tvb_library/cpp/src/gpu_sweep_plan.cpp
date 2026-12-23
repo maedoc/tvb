@@ -32,6 +32,7 @@
 #include "tvb/sim/tvb_sweep_types.hpp"
 #include "tvb/sim/tvb_gpu_sweep_plan.hpp"
 #include "tvb/core/thread_pool.hpp"
+#include "sim_projection_helpers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -47,26 +48,6 @@
 #include <vector>
 
 namespace tvb::ir::gpu_sweep {
-
-namespace {
-
-/// @brief Round a non-negative delay in steps to the nearest integer using
-///        round-half-to-even (banker's rounding), clamping non-finite or
-///        non-positive inputs to `0u`.
-/// @param raw_d Raw delay expressed in simulation steps.
-/// @return Rounded integer delay step count.
-inline uint32_t round_delay_steps_nearest(double raw_d) {
-  if (!std::isfinite(raw_d) || raw_d <= 0.0) return 0u;
-  const double fl = std::floor(raw_d);
-  const double frac = raw_d - fl;
-  // Tie-break exact .5 halves toward the nearest even integer.
-  const double rounded =
-      (frac > 0.5 || (frac == 0.5 && std::fmod(fl, 2.0) != 0.0)) ? (fl + 1.0)
-                                                                 : fl;
-  return static_cast<uint32_t>(rounded);
-}
-
-}  // namespace
 
 // ---------------------------------------------------------------------------
 // DL Tape & Feature Code / Equation Block Helpers
@@ -2249,18 +2230,9 @@ void populate_projection_sim_arena(const CompiledNetwork &net,
       uint32_t d = static_cast<uint32_t>(p.idelays[nz]);
       if (!p.lengths.empty() && cv_val > 0.0f && src.dt > 0.0) {
         // Recompute integer delay steps from tract length and per-row conduction velocity, rounding half-to-even.
-        const double dm = static_cast<double>(p.lengths[nz]) /
-                          (static_cast<double>(cv_val) * src.dt);
-        if (!std::isfinite(dm) || dm < 0.0 ||
-            dm >= static_cast<double>(kMaxHorizon)) {
-          throw std::invalid_argument(
-              "populate_sim_proj: computed delay out of supported range");
-        }
-        d = round_delay_steps_nearest(dm);
-        if (h_cap == 0u || d > max_delay) {
-          throw std::invalid_argument(
-              "populate_sim_proj: computed delay exceeds ring buffer max_delay");
-        }
+        d = proj_detail::round_delay_steps_nearest(
+            static_cast<double>(p.lengths[nz]), static_cast<double>(cv_val),
+            src.dt, max_delay, h_cap);
       }
       sim_dst[pl.idelays_w_off + static_cast<uint32_t>(nz) * B_stride + b] = d;
     }
@@ -2985,7 +2957,8 @@ struct SweepTapeRecorder {
     pc.u1 = static_cast<uint32_t>(step0 >> 32);
     pc.u2 = c0_base;
     pc.u3 = (write_mid_xi ? 1u : 0u) | (noise_active ? 2u : 0u);
-    const double t0_ms = static_cast<double>(step0) * sn.dt;
+    const double t0_ms =
+        static_cast<double>((step0 > 0u) ? (step0 - 1u) : 0u) * sn.dt;
     write_f64_words(&pc.f0, t0_ms);
     const uint32_t wg_x =
         (total / 64u) + (((total & 63u) != 0u) ? 1u : 0u);
@@ -3207,11 +3180,11 @@ struct SweepTapeRecorder {
     }
   }
 
-  /// @brief Record coupling-slot stimulus dispatches for subnet `s` at step `t_abs_cur`.
+  /// @brief Record coupling-slot stimulus dispatches for subnet `s`.
   /// @param s Subnet index.
-  /// @param t_abs_cur Current global step index.
-  /// @param stim_step_cur Current discrete stimulus step index.
-  void record_coupling_stimuli(size_t s, uint64_t t_abs_cur,
+  /// @param sub_step_cur Current 0-based subnet step index (used when `continuous_time`).
+  /// @param stim_step_cur Current 0-based discrete stimulus step index.
+  void record_coupling_stimuli(size_t s, uint64_t sub_step_cur,
                                uint64_t stim_step_cur) {
     const CompiledSubnet &sn = net.subnets[s];
     const SubnetLayout &sl = ap.subnets[s];
@@ -3224,8 +3197,7 @@ struct SweepTapeRecorder {
       if (st.target != StimTarget::CouplingSlot || st.target_indices.empty()) {
         continue;
       }
-      const uint64_t idx =
-          (st.continuous_time ? t_abs_cur : stim_step_cur) + 1u;
+      const uint64_t idx = st.continuous_time ? sub_step_cur : stim_step_cur;
       PushConstants pc{};
       pc.idx0 = sl.stim_start_idx + static_cast<uint32_t>(st_i);
       pc.u0 = static_cast<uint32_t>(idx & 0xFFFFFFFFull);
@@ -3529,7 +3501,7 @@ struct SweepTapeRecorder {
     }
     const uint64_t t1 = t_abs_cur + 1u;
     for (size_t s = 0; s < n_sn; ++s) {
-      record_coupling_stimuli(s, t_abs_cur, stim_step_cur);
+      record_coupling_stimuli(s, subnet_steps[s], stim_step_cur);
       if (pre.has_pre_step_afferent_mon) {
         record_copy_coupling(s, false);
         compute_barrier();
@@ -3543,7 +3515,7 @@ struct SweepTapeRecorder {
         if (sl.noise_active) {
           record_noise(s, sub_local, 0u);
         }
-        const double base_t = static_cast<double>(sub_local) * sn.dt;
+        const double base_t = static_cast<double>(subnet_steps[s]) * sn.dt;
         switch (sn.integrator) {
           case IntegratorKind::Euler:
           case IntegratorKind::EulerStochastic: {
@@ -3628,7 +3600,7 @@ struct SweepTapeRecorder {
 
     bool need_p1a_barrier = false;
     for (size_t s = 0; s < n_sn; ++s) {
-      record_coupling_stimuli(s, t_abs_cur, stim_step_cur);
+      record_coupling_stimuli(s, subnet_steps[s], stim_step_cur);
       const CompiledSubnet &sn = net.subnets[s];
       const SubnetLayout &sl = ap.subnets[s];
       if (sl.has_sd_stim) {
@@ -3657,7 +3629,7 @@ struct SweepTapeRecorder {
                 ? 1u
                 : 0u;
       }
-      dispatch_model(s, 0u, static_cast<double>(t1) * net.subnets[s].dt);
+      dispatch_model(s, 0u, static_cast<double>(t_abs_cur) * net.subnets[s].dt);
     }
     if (n_sn > 0u) compute_barrier();
 
@@ -3684,7 +3656,7 @@ struct SweepTapeRecorder {
 
     bool need_p2a_barrier = false;
     for (size_t s = 0; s < n_sn; ++s) {
-      record_coupling_stimuli(s, t_abs_cur, stim_step_cur);
+      record_coupling_stimuli(s, subnet_steps[s], stim_step_cur);
       const CompiledSubnet &sn = net.subnets[s];
       if ((sn.integrator == IntegratorKind::Heun ||
            sn.integrator == IntegratorKind::HeunStochastic) &&
@@ -3700,7 +3672,7 @@ struct SweepTapeRecorder {
       const CompiledSubnet &sn = net.subnets[s];
       if (sn.integrator == IntegratorKind::Heun ||
           sn.integrator == IntegratorKind::HeunStochastic) {
-        dispatch_model(s, 1u, (static_cast<double>(t1) + 1.0) * sn.dt);
+        dispatch_model(s, 1u, (static_cast<double>(t_abs_cur) + 1.0) * sn.dt);
         any_heun_model = true;
       }
     }
@@ -4112,7 +4084,9 @@ struct SweepTapeRecorder {
   /// @param bw_endpoints Per-monitor Balloon-Windkessel endpoint counters.
   /// @param proj_philox_step Per-monitor projection Philox counters.
   /// @param emit_cursor Per-monitor output emission cursors.
-  void record_step_monitors(uint64_t t_abs_cur, std::vector<uint64_t> &m_steps,
+  void record_step_monitors(uint64_t t_abs_cur, uint64_t stim_step_cur,
+                            const std::vector<uint64_t> &subnet_steps,
+                            std::vector<uint64_t> &m_steps,
                             std::vector<int> &accum_cnt,
                             std::vector<int> &bw_drive_cnt,
                             std::vector<int> &bw_endpoints,
@@ -4120,12 +4094,38 @@ struct SweepTapeRecorder {
                             std::vector<int> &emit_cursor) {
     if (plan.monitors.empty()) return;
     if (pre.has_post_step_afferent_mon) {
-      for (size_t s = 0; s < net.subnets.size(); ++s) {
-        record_zero_coupling(s, true);
+      bool any_c_stim = false;
+      for (const CompiledSubnet &sn : net.subnets) {
+        for (const CompiledStim &st : sn.stimuli) {
+          if (st.target == StimTarget::CouplingSlot &&
+              !st.target_indices.empty()) {
+            any_c_stim = true;
+            break;
+          }
+        }
+        if (any_c_stim) break;
       }
-      if (!net.subnets.empty()) compute_barrier();
-      for (size_t pi = 0; pi < net.projections.size(); ++pi) {
-        record_apply_projection(pi, t_abs_cur + 1u, false, true);
+      if (any_c_stim) {
+        for (size_t s = 0; s < net.subnets.size(); ++s) {
+          record_zero_coupling(s, false);
+        }
+        if (!net.subnets.empty()) compute_barrier();
+        for (size_t pi = 0; pi < net.projections.size(); ++pi) {
+          record_apply_projection(pi, t_abs_cur + 1u, false, false);
+        }
+        for (size_t s = 0; s < net.subnets.size(); ++s) {
+          record_coupling_stimuli(s, subnet_steps[s], stim_step_cur + 1u);
+          record_copy_coupling(s, true);
+        }
+        if (!net.subnets.empty()) compute_barrier();
+      } else {
+        for (size_t s = 0; s < net.subnets.size(); ++s) {
+          record_zero_coupling(s, true);
+        }
+        if (!net.subnets.empty()) compute_barrier();
+        for (size_t pi = 0; pi < net.projections.size(); ++pi) {
+          record_apply_projection(pi, t_abs_cur + 1u, false, true);
+        }
       }
     }
 
@@ -4344,9 +4344,10 @@ struct SweepTapeRecorder {
       if (!net.subnets.empty()) compute_barrier();
       advance_skipped_point_mons(t_abs + 1u, mon_m_step);
       if (mon_mode == TwoStepMonMode::ModeA_SkipMid) {
-        record_step_monitors(t_abs + 1u, mon_m_step, mon_accum_cnt,
-                             mon_bw_drive_cnt, mon_bw_endpoints,
-                             mon_proj_philox_step, mon_emit_cursor);
+        record_step_monitors(t_abs + 1u, t_abs + 1u, subnet_steps, mon_m_step,
+                             mon_accum_cnt, mon_bw_drive_cnt,
+                             mon_bw_endpoints, mon_proj_philox_step,
+                             mon_emit_cursor);
       } else {
         record_step_monitors_mode_b(t_abs, mon_m_step, mon_accum_cnt,
                                     mon_bw_drive_cnt, mon_bw_endpoints,
@@ -4367,9 +4368,9 @@ struct SweepTapeRecorder {
         subnet_steps[s] += 1u;
       }
       if (!net.subnets.empty()) compute_barrier();
-      record_step_monitors(t_sub, mon_m_step, mon_accum_cnt, mon_bw_drive_cnt,
-                           mon_bw_endpoints, mon_proj_philox_step,
-                           mon_emit_cursor);
+      record_step_monitors(t_sub, t_sub, subnet_steps, mon_m_step,
+                           mon_accum_cnt, mon_bw_drive_cnt, mon_bw_endpoints,
+                           mon_proj_philox_step, mon_emit_cursor);
     }
   }
 
@@ -4408,9 +4409,9 @@ struct SweepTapeRecorder {
     } else {
       record_step_per_stage(t_abs, stim_step, subnet_steps);
     }
-    record_step_monitors(t_abs, mon_m_step, mon_accum_cnt, mon_bw_drive_cnt,
-                         mon_bw_endpoints, mon_proj_philox_step,
-                         mon_emit_cursor);
+    record_step_monitors(t_abs, stim_step, subnet_steps, mon_m_step,
+                         mon_accum_cnt, mon_bw_drive_cnt, mon_bw_endpoints,
+                         mon_proj_philox_step, mon_emit_cursor);
   }
 
   /// @brief Record initialization, the chunked time-integration loop, monitor tail flush, and feature finalization.

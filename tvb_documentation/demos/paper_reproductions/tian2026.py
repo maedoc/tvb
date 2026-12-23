@@ -522,7 +522,7 @@ def run_core_protocols() -> Dict[str, Dict[str, np.ndarray]]:
         "cTB-TUS-80s": dict(onset_s=10.0, period_ms=250.0, stim_mode=0.0, dur_s=80.0, post_s=300.0, prf_hz=5.0, pulse_w_s=0.020, q_mod=0.3, amp_u=au),
         "iTB-TMS-200s": dict(onset_s=10.0, period_ms=250.0, stim_mode=1.0, dur_s=200.0, post_s=250.0, prf_hz=5.0, n_burst=3.0, pulse_w_s=0.0005, ipi_s=0.020, amp_m=40.0, itbs_on_s=2.0, itbs_off_s=8.0),
         "rTMS-1Hz-600s": dict(onset_s=10.0, period_ms=500.0, stim_mode=1.0, dur_s=600.0, post_s=150.0, prf_hz=1.0, n_burst=1.0, pulse_w_s=0.0005, ipi_s=1.0, amp_m=40.0),
-        "rTMS-20Hz-30s": dict(onset_s=10.0, period_ms=250.0, stim_mode=1.0, dur_s=30.0, post_s=250.0, prf_hz=20.0, n_burst=1.0, pulse_w_s=0.0005, ipi_s=0.05, amp_m=40.0),
+        "rTMS-20Hz-30s": dict(onset_s=10.0, period_ms=250.0, stim_mode=1.0, dur_s=30.0, post_s=250.0, prf_hz=20.0, n_burst=1.0, pulse_w_s=0.0005, ipi_s=0.05, amp_m=40.0, dt_ms=0.05),
         "2Hz-TUS": dict(onset_s=10.0, period_ms=250.0, stim_mode=0.0, dur_s=80.0, post_s=300.0, prf_hz=2.0, pulse_w_s=0.050, q_mod=0.3, amp_u=au),
         "5Hz(cTB)-TUS": dict(onset_s=10.0, period_ms=250.0, stim_mode=0.0, dur_s=80.0, post_s=300.0, prf_hz=5.0, pulse_w_s=0.020, q_mod=0.3, amp_u=au),
         "10Hz-TUS": dict(onset_s=10.0, period_ms=250.0, stim_mode=0.0, dur_s=80.0, post_s=300.0, prf_hz=10.0, pulse_w_s=0.010, q_mod=0.3, amp_u=au),

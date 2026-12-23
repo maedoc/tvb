@@ -1906,11 +1906,12 @@ void IrRunner::apply_coupling_stimuli(size_t s, uint64_t t_abs_cur,
                               uint64_t stim_step_cur) {
     const CompiledSubnet &sn = net_->subnets[s];
     if (sn.stimuli.empty()) return;
+    const uint64_t sub_step_cur =
+        (sn.K > 1u) ? (t_abs_cur / static_cast<uint64_t>(sn.K)) : t_abs_cur;
     float *c_dst = coupling_[s].data();
     for (const CompiledStim &st : sn.stimuli) {
       if (st.target != StimTarget::CouplingSlot) continue;
-      const uint64_t idx =
-          (st.continuous_time ? t_abs_cur : stim_step_cur) + 1u;
+      const uint64_t idx = st.continuous_time ? sub_step_cur : stim_step_cur;
       float amp = 0.0f;
       if (!eval_stim_amp(st, idx, amp)) continue;
       for (int cv : st.target_indices) {
@@ -2003,7 +2004,7 @@ void IrRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_local_st
 
     const bool comp_f32 = sn.effective_compensated_f32;
     float *comp = comp_f32 ? state_comps_[s].data() : nullptr;
-    const double t0_ms = static_cast<double>(subnet_local_step) * sn.dt;
+    const double t0_ms = static_cast<double>(subnet_steps_[s]) * sn.dt;
 
     switch (sn.integrator) {
       case IntegratorKind::Euler:
@@ -2150,7 +2151,7 @@ void IrRunner::step_per_stage() {
         nz = noise_buf_[s].data();
       }
 
-      eval_dfun(s, dx, x, static_cast<double>(t1) * sn.dt);
+      eval_dfun(s, dx, x, static_cast<double>(t_abs_) * sn.dt);
       const bool comp_f32 = sn.effective_compensated_f32;
       const float *comp = comp_f32 ? state_comps_[s].data() : nullptr;
       runner_detail::run_stage1_predictor(sn, n, node_modes, comp_f32,
@@ -2183,7 +2184,7 @@ void IrRunner::step_per_stage() {
 
       if (sn.integrator == IntegratorKind::Heun ||
           sn.integrator == IntegratorKind::HeunStochastic) {
-        eval_dfun(s, dxi, xi, (static_cast<double>(t1) + 1.0) * sn.dt);
+        eval_dfun(s, dxi, xi, static_cast<double>(t_abs_ + 1u) * sn.dt);
         runner_detail::run_heun_corrector(sn, n, node_modes, comp_f32,
                                           sn.dt_f32, x, comp, dx, dxi, sd, nz);
         apply_constraints(s, x);
@@ -2458,6 +2459,30 @@ void IrRunner::step_monitors() {
         }
         for (const CompiledProjection &p : net_->projections) {
           apply_projection(p, t_abs_ + 1u, /*stage2=*/false, &post_coupling_);
+        }
+        for (size_t s = 0; s < post_coupling_.size(); ++s) {
+          const CompiledSubnet &sn = net_->subnets[s];
+          if (sn.stimuli.empty()) continue;
+          float *c_dst = post_coupling_[s].data();
+          for (const CompiledStim &st : sn.stimuli) {
+            if (st.target != StimTarget::CouplingSlot) continue;
+            const uint64_t idx =
+                st.continuous_time ? subnet_steps_[s] : (stim_step_ + 1u);
+            float amp = 0.0f;
+            if (!eval_stim_amp(st, idx, amp)) continue;
+            for (int cv : st.target_indices) {
+              float *cv_base = c_dst + static_cast<size_t>(cv) *
+                                           static_cast<size_t>(sn.n_nodes) *
+                                           static_cast<size_t>(sn.n_modes);
+              for (int j = 0; j < sn.n_nodes; ++j) {
+                const float add =
+                    st.spatial_weights[static_cast<size_t>(j)] * amp;
+                float *row = cv_base + static_cast<size_t>(j) *
+                                           static_cast<size_t>(sn.n_modes);
+                for (int m = 0; m < sn.n_modes; ++m) row[m] += add;
+              }
+            }
+          }
         }
       }
 

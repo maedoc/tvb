@@ -105,10 +105,10 @@ w_rand = lp.make_weight_preserving_random(w_healthy, seed=11)
 w_latt = lp.make_weight_preserving_lattice(w_healthy)
 j_fic_true = lp.compute_fic_for_weights(w_healthy, g_true)
 
-dt_l, n_steps_l, m_per_l = 2.0, 60000, 10  # 120 s at dt=2 ms, sampled every 20 ms
-_, fcd_awake_t = lp.run_fcd_ensemble(w_healthy, g_true, 0.02, gaba_maps["true"], j_fic_true, seeds=[501, 502, 503], n_steps=n_steps_l, dt=dt_l, m_period=m_per_l, win_tr=12, step_tr=2)
-_, fcd_prop_t = lp.run_fcd_ensemble(w_healthy, g_true, 0.52, gaba_maps["true"], j_fic_true, seeds=[601, 602, 603], n_steps=n_steps_l, dt=dt_l, m_period=m_per_l, win_tr=12, step_tr=2)
-_, fcd_doc_t = lp.run_fcd_ensemble(w_doc, g_true, 0.02, gaba_maps["true"], j_fic_true, seeds=[701, 702, 703], n_steps=n_steps_l, dt=dt_l, m_period=m_per_l, win_tr=12, step_tr=2)
+dt_l, n_steps_l, m_per_l = 2.0, 90000, 10  # 180 s (90 TRs) at dt=2 ms, sampled every 20 ms
+_, fcd_awake_t = lp.run_fcd_ensemble(w_healthy, g_true, 0.02, gaba_maps["true"], j_fic_true, seeds=[501, 502, 503, 504, 505], n_steps=n_steps_l, dt=dt_l, m_period=m_per_l, win_tr=12, step_tr=2)
+_, fcd_prop_t = lp.run_fcd_ensemble(w_healthy, g_true, 0.52, gaba_maps["true"], j_fic_true, seeds=[601, 602, 603, 604, 605], n_steps=n_steps_l, dt=dt_l, m_period=m_per_l, win_tr=12, step_tr=2)
+_, fcd_doc_t = lp.run_fcd_ensemble(w_doc, g_true, 0.02, gaba_maps["true"], j_fic_true, seeds=[701, 702, 703, 704, 705], n_steps=n_steps_l, dt=dt_l, m_period=m_per_l, win_tr=12, step_tr=2)
 ref_awake = np.concatenate(fcd_awake_t)
 ref_prop = np.concatenate(fcd_prop_t)
 ref_doc = np.concatenate(fcd_doc_t)
@@ -147,7 +147,7 @@ ks_si_prop = np.array([
 si_opt = float(si_vals[int(np.argmin(ks_si_prop))])
 print(f"s_I sweep KS vs Propofol: {dict(zip(np.round(si_vals, 2), np.round(ks_si_prop, 3)))} -> s_I*={si_opt:.2f}")
 
-eval_seeds = [101, 102, 103, 104]
+eval_seeds = list(range(101, 111))  # 10-seed ensemble
 _, v_aw = lp.run_fcd_ensemble(w_healthy, g_opt, 0.02, gaba_maps["true"], j_fic_opt, seeds=eval_seeds, n_steps=n_steps_l, dt=dt_l, m_period=m_per_l, win_tr=12, step_tr=2)
 _, v_pr = lp.run_fcd_ensemble(w_healthy, g_opt, si_opt, gaba_maps["true"], j_fic_opt, seeds=eval_seeds, n_steps=n_steps_l, dt=dt_l, m_period=m_per_l, win_tr=12, step_tr=2)
 _, v_sc = lp.run_fcd_ensemble(w_healthy, g_opt, si_opt, gaba_maps["scrambled"], j_fic_opt, seeds=eval_seeds, n_steps=n_steps_l, dt=dt_l, m_period=m_per_l, win_tr=12, step_tr=2)
@@ -170,7 +170,9 @@ plt.show()
 # %% [markdown]
 # ## 5. Connectome Replacement Analysis & Jacobian Eigenspectra (Figs. 4, 6 & S6)
 #
-# Keeping the healthy calibrated parameters ($G^*, J_n^{\mathrm{FIC}}, s_I = 0$) fixed, we replace the healthy connectome with (i) the **Virtual DOC** connectome, (ii) a **weight-preserving random** connectome, and (iii) a **weight-preserving regular lattice**, evaluating $\Delta\mathrm{KS} = \mathrm{KS}_{\mathrm{unconscious}} - \mathrm{KS}_{\mathrm{awake}}$ against both DOC-like (Fig. 4) and Propofol-like (Fig. 6) targets. Negative $\Delta\mathrm{KS}$ means the perturbed connectome is more compatible with unconscious dynamics than conscious dynamics. For Supp Fig. 6, each connectome's $2N\times 2N$ DMF Jacobian is linearized around its own solved deterministic fixed point $(S_e^*, S_i^*)$, and the slow (excitatory) eigenvalue branch is compared against the healthy spectrum.
+# Keeping the healthy calibrated parameters ($G^*, J_n^{\mathrm{FIC}}, s_I = 0$) fixed, we replace the healthy connectome with (i) the **Virtual DOC** connectome, (ii) a **weight-preserving random** connectome, and (iii) a **weight-preserving regular lattice**, evaluating $\Delta\mathrm{KS} = \mathrm{KS}_{\mathrm{unconscious}} - \mathrm{KS}_{\mathrm{awake}}$ against both DOC-like (Fig. 4) and Propofol-like (Fig. 6) targets. Negative $\Delta\mathrm{KS}$ means the perturbed connectome is more compatible with unconscious dynamics than conscious dynamics. For Supp Fig. 6, each connectome's $2N\times 2N$ DMF Jacobian is linearized around its own solved deterministic fixed point $(S_e^*, S_i^*)$ (damped Euler `dt_step=0.25` + `hybr` root polish), and the slow (excitatory) eigenvalue branch is compared against the healthy spectrum.
+#
+# > **Proxy limitation (Fig. 6)**: With the corrected bilaterally symmetric A–P proxy GABA-A map (`centres[:, 0]`) and a 10-seed × 90-TR synthetic ensemble, **Fig. 4** cleanly recovers `Virtual DOC` below `Healthy`, `Random`, and `Lattice` ($\Delta\mathrm{KS} \approx -0.125$ vs. $+0.028$ / $-0.042$ / $+0.040$), whereas **Fig. 6** cross-generalization to the synthetic Propofol target stays positive across all four connectomes ($\Delta\mathrm{KS} \approx +0.14\text{ to }+0.16$), reflecting the proxy target/PET map gap relative to empirical Ontario/Cambridge cohorts.
 
 # %%
 conn_dict = {"healthy": w_healthy, "doc": w_doc, "random": w_rand, "lattice": w_latt}

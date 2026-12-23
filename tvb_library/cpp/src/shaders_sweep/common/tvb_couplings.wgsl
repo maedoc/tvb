@@ -27,7 +27,7 @@ fn eval_cfun_pre(cfun_id: i32, v0: f32, v1: f32, xi: f32,
     return fp64_to_float(fp64_add(p4, fp64_div(fp64_sub(p5, p4),
                                                fp64_add(FP64_ONE, fp64_exp(arg)))));
   }
-  if (cfun_id == 7 || cfun_id == 9) {  // PreSigmoidal static (7) or MosaicDynamic (9)
+  if (cfun_id == 7 || cfun_id == 9 || cfun_id == 10) {  // PreSigmoidal static (7), MosaicDynamic (9), or ClassicDynamic (10)
     let p0: fp64 = fp64_from_float(sim_f32(cfp_off + 0u * B_stride + row));
     let p1: fp64 = fp64_from_float(sim_f32(cfp_off + 1u * B_stride + row));
     let p2: fp64 = fp64_from_float(sim_f32(cfp_off + 2u * B_stride + row));

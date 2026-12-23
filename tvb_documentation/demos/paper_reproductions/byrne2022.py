@@ -285,7 +285,7 @@ def run_fig6_ei_simulation(sim_len_ms: float = 1000.0, dt: float = 0.02) -> Dict
         model=model,
         scheme=integrators.RungeKutta4thOrderDeterministic(dt=dt),
         nnodes=1,
-        monitors=[monitors.TemporalAverage(period=0.2)],
+        monitors=[monitors.SubSample(period=0.2)],
     )
     sim = Simulator(nets=NetworkSet(subnets=[sn]).configure(), simulation_length=sim_len_ms, backend="cpp").configure()
     ic = np.zeros((12, 1, 1), dtype=np.float32)
@@ -386,7 +386,7 @@ def plot_fig5_bifurcations(res: Dict[str, object]) -> plt.Figure:
         axes[0].plot(kv[osc], res["r_max"][osc], color="#16a34a", lw=1.8)
     axes[0].set_title(r"A  1D Hopf Bifurcation ($\eta_0 = 1, \gamma = 0.5$)", fontweight="bold")
     axes[0].set_xlabel(r"Gap-junction coupling $\kappa_v$")
-    axes[0].set_ylabel(r"Firing rate $R$ ($\mathrm{ms}^{-1}$)")
+    axes[0].set_ylabel("Firing rate $R$ ($\\mathrm{ms}^{-1}$)\n[Fig. 5a: $\\approx 13\\times$ rescaled]")
     axes[0].legend(frameon=False, fontsize=8.5)
     axes[0].grid(alpha=0.2)
 

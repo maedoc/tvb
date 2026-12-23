@@ -289,6 +289,7 @@ class NetworkSet(t.HasTraits):
         """Configure an InterProjection buffer in ROI space or node space as appropriate."""
         if self._is_roi_source(p) and p.source and p.source.model:
             p._ensure_mode_map()
+            p._resolve_pending_cvars()
             BaseProjection.configure(p)
             p.configure_buffer(
                 p.source.model.nvar,
@@ -415,6 +416,21 @@ class NetworkSet(t.HasTraits):
         """Return ``{subnet_name: [(slot, cvar_state_idx, state_name, coupling_term_name), ...]}``."""
         return {sn.name: sn.available_coupling_slots() for sn in self.subnets}
 
+    def _validate_disjoint_node_indices(self) -> None:
+        """Validate that subnetworks carrying ``node_indices`` do not overlap."""
+        seen_indices: set[int] = set()
+        for sn in self.subnets:
+            if sn.node_indices is None:
+                continue
+            sn_idx = [int(i) for i in sn.node_indices]
+            overlap = seen_indices.intersection(sn_idx)
+            if overlap:
+                raise ValueError(
+                    f"Subnetwork '{sn.name}' node_indices must be disjoint from earlier "
+                    f"subnetworks; overlap at indices {sorted(overlap)}."
+                )
+            seen_indices.update(sn_idx)
+
     def configure(self):
         """Configure all inter-subnetwork projections within the network set."""
         self._rebuild_states()
@@ -538,6 +554,7 @@ class NetworkSet(t.HasTraits):
                 # All subnets carry node_indices and share the same VOI count:
                 # place each subnet's observations at its original connectome
                 # positions rather than concatenating.
+                self._validate_disjoint_node_indices()
                 n_vois = len(self.subnets[0].model.variables_of_interest)
                 total_nodes = (
                     max(
@@ -1334,8 +1351,8 @@ class NetworkSet(t.HasTraits):
             overlap = seen_indices.intersection(int(i) for i in sn.node_indices)
             if overlap:
                 raise ValueError(
-                    f"Subnetwork '{sn.name}' node_indices overlap with earlier subnetworks "
-                    f"at indices {sorted(overlap)}."
+                    f"Subnetwork '{sn.name}' node_indices must be disjoint from earlier "
+                    f"subnetworks; overlap at indices {sorted(overlap)}."
                 )
             conn_labels = getattr(connectivity, "region_labels", None)
             if getattr(sn, "region_labels", None) is None and conn_labels is not None:

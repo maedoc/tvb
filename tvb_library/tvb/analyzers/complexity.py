@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import math
+import warnings
 from typing import Optional, Union
 
 import numpy as np
@@ -80,7 +82,10 @@ def compute_lzc(
     """Compute exact bit-level Kaspar-Schuster (1987) LZ76 complexity.
 
     Uses ``_cpp.kaspar_schuster_lz76`` when available, falling back to a fast
-    exact ``bytes.find`` implementation. Constant signals return ``0.0``.
+    exact ``bytes.find`` implementation. Constant signals return ``0.0``
+    (note: the raw ``_cpp.kaspar_schuster_lz76`` binding implements the unguarded
+    Kaspar-Schuster recurrence whose raw phrase count is always ``>= 1``, so it
+    returns ``log2(n) / n`` on constant arrays).
     """
     arr = np.asarray(sig, dtype=np.float64)
     if arr.ndim == 0:
@@ -261,28 +266,121 @@ def compute_spectral_entropy(
     return float(ent) if arr.ndim == 1 else ent
 
 
+def _is_fcd_like(arr: np.ndarray) -> bool:
+    if arr.ndim != 2 or arr.shape[0] != arr.shape[1] or arr.shape[0] < 2:
+        return False
+    if not bool(np.all(np.isfinite(arr))):
+        return False
+    if not bool(np.all((arr >= -1.0 - 1e-6) & (arr <= 1.0 + 1e-6))):
+        return False
+    if not bool(np.allclose(arr, arr.T, atol=1e-6)):
+        return False
+    return bool(np.allclose(np.diag(arr), 1.0, atol=1e-6))
+
+
+def _fluidity_offset(
+    exclude_overlap: bool,
+    window_size: int,
+    window_step: int,
+    offset: Optional[int],
+) -> int:
+    if not exclude_overlap:
+        return 1
+    if offset is not None:
+        return max(1, int(offset))
+    return math.ceil(max(1, int(window_size)) / max(1, int(window_step))) + 1
+
+
+def _extract_fluidity_values(
+    arr: np.ndarray,
+    *,
+    window_size: int,
+    window_step: int,
+    exclude_overlap: bool,
+    is_fcd: Optional[bool],
+    offset: Optional[int],
+) -> Optional[np.ndarray]:
+    if is_fcd is True:
+        if arr.shape[0] != arr.shape[1] or arr.shape[0] < 2:
+            raise ValueError(f"Expected square FCD matrix (W, W) with W >= 2, got {arr.shape}.")
+        if not _is_fcd_like(arr):
+            warnings.warn(
+                "Input marked is_fcd=True does not look like a correlation FCD matrix "
+                "(expected finite symmetric values in [-1, 1] with unit diagonal).",
+                UserWarning,
+                stacklevel=3,
+            )
+        treat_as_fcd = True
+    elif is_fcd is False:
+        treat_as_fcd = False
+    else:
+        treat_as_fcd = _is_fcd_like(arr)
+
+    if treat_as_fcd:
+        k = max(1, int(offset)) if (exclude_overlap and offset is not None) else 1
+        fcd_mat = arr
+    else:
+        fcd_mat, _ = compute_sw_fcd(arr, window_size=window_size, window_step=window_step)
+        k = _fluidity_offset(exclude_overlap, window_size, window_step, offset)
+
+    if fcd_mat.shape[0] <= k:
+        warnings.warn(
+            f"FCD matrix size ({fcd_mat.shape[0]}) leaves no pairs for upper-triangle "
+            f"offset k={k}; returning NaN.",
+            UserWarning,
+            stacklevel=3,
+        )
+        return None
+    return fcd_mat[np.triu_indices(fcd_mat.shape[0], k=k)]
+
+
 def compute_fluidity(
     fcd_or_ts: np.ndarray,
     *,
     window_size: int = 30,
     window_step: int = 2,
+    exclude_overlap: bool = True,
+    is_fcd: Optional[bool] = None,
+    offset: Optional[int] = None,
 ) -> float:
     """Compute resting-state fluidity (Breyton et al. 2025) as FCD off-diagonal variance.
 
     Accepts a 1-D vector of upper-triangular FCD values, a square ``(W, W)`` FCD
     matrix, or a ``(T, N)`` BOLD time series.
+
+    Parameters
+    ----------
+    exclude_overlap : bool, default=True
+        For ``(T, N)`` time-series inputs, exclude overlapping sliding-window pairs
+        using diagonal offset ``k = ceil(window_size / window_step) + 1`` (per
+        Breyton et al. 2025). Set ``False`` for legacy ``k = 1`` behavior.
+    is_fcd : bool, optional
+        Disambiguate square ``(T == N)`` 2-D inputs. When ``None`` (default), a
+        square array is treated as an FCD matrix only if it is finite, symmetric,
+        bounded in ``[-1, 1]``, and has unit diagonal.
+    offset : int, optional
+        Explicit upper-triangle diagonal offset ``k`` (overrides the automatic
+        non-overlapping offset on time-series inputs, and enables stripping
+        overlapping diagonals on precomputed square FCD matrices).
     """
     arr = np.asarray(fcd_or_ts, dtype=np.float64)
     if arr.ndim == 1:
         vals = arr
-    elif arr.ndim == 2 and arr.shape[0] == arr.shape[1] and arr.shape[0] >= 2:
-        vals = arr[np.triu_indices(arr.shape[0], k=1)]
+        if vals.size == 0:
+            return 0.0
     elif arr.ndim == 2:
-        _, vals = compute_sw_fcd(arr, window_size=window_size, window_step=window_step)
+        vals = _extract_fluidity_values(
+            arr,
+            window_size=window_size,
+            window_step=window_step,
+            exclude_overlap=exclude_overlap,
+            is_fcd=is_fcd,
+            offset=offset,
+        )
+        if vals is None or vals.size == 0:
+            return float("nan")
     else:
         raise ValueError(f"Expected 1-D FCD vector, square FCD matrix, or (T, N) time series, got {arr.shape}.")
-    if vals.size == 0:
-        return 0.0
     return float(np.var(vals))
 
 

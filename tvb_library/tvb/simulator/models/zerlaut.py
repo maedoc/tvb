@@ -51,7 +51,12 @@ def _get_fluct_regime_vars_numpy(
     )
     T_V_numerator = (fe * (U_e * tau_e) ** 2 + fi * (U_i * tau_i) ** 2)
     T_V_denominator = (fe * (U_e * tau_e) ** 2 / (tau_e + T_m) + fi * (U_i * tau_i) ** 2 / (tau_i + T_m))
-    T_V = T_V_numerator / T_V_denominator
+    T_V_nonzero = T_V_denominator != 0.0
+    T_V = numpy.where(
+        T_V_nonzero,
+        T_V_numerator / numpy.where(T_V_nonzero, T_V_denominator, 1.0),
+        1.0,
+    )
     return mu_V, sigma_V, T_V
 
 
@@ -389,7 +394,11 @@ class ZerlautAdaptationFirstOrder(Model):
         default=numpy.array([1.]),
         domain=Range(lo=0., hi=2., step=0.01),
         doc="""Scaling of the remote input for the inhibitory population with
-        respect to the excitatory population.""")
+        respect to the excitatory population.
+
+        Note: Unused in ``ZerlautAdaptationFirstOrder.dfun`` (retained for
+        parameter compatibility with ``ZerlautAdaptationSecondOrder``; see
+        BUG-V1-16).""")
 
     # Used for phase-plane axis ranges and to bound random initial() conditions.
     state_variable_range = Final(
@@ -465,6 +474,10 @@ class ZerlautAdaptationFirstOrder(Model):
         lc_I = local_coupling * I
 
         # external firing rate
+        # Note (BUG-V1-16): ZerlautAdaptationFirstOrder clips Fe_ext * K_ext_e < 0
+        # *before* adding external_input_ex_ex / external_input_in_ex (matching
+        # tvb_handwritten_dfuns.inc), whereas ZerlautAdaptationSecondOrder clips
+        # *after* adding them. S_i is unused in ZerlautAdaptationFirstOrder.
         Fe_ext = c_0 + lc_E + self.weight_noise * ou_drift
         index_bad_input = numpy.where( Fe_ext*self.K_ext_e  < 0)
         Fe_ext[index_bad_input] = 0.0
@@ -815,6 +828,9 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
         lc_I = local_coupling * I
 
         # external firing rate for the different population
+        # Note (BUG-V1-16): ZerlautAdaptationSecondOrder applies S_i and clips
+        # negative external inputs *after* adding external_input_ex_ex / in_ex,
+        # unlike ZerlautAdaptationFirstOrder (which ignores S_i and clips before).
         E_input_excitatory = c_0 + lc_E + self.external_input_ex_ex + self.weight_noise * ou_drift
         index_bad_input = numpy.where( E_input_excitatory < 0)
         E_input_excitatory[index_bad_input] = 0.0

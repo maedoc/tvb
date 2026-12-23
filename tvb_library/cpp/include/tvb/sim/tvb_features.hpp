@@ -88,7 +88,7 @@ struct FeatureParams {
   int stft_win_samples = 64;                       ///< STFT Hann window length in samples (`>= 2`).
   int stft_hop_samples = 32;                       ///< STFT hop length in samples (`>= 1`).
   double stft_f_max_hz = 60.0;                     ///< Maximum STFT frequency bin retained in Hz (`> 0`).
-  double fc_shrinkage = 0.05;                      ///< Shrinkage applied prior to Fisher-z transform (`[0, 1)`).
+  double fc_shrinkage = 0.05;                      ///< Shrinkage applied prior to Fisher-z transform (`[0, 1)`). Default `0.05` differs intentionally from `tvb.analyzers.fcd.compute_fc` (`shrinkage=0.0`).
   int welch_nperseg = 256;                         ///< Requested Welch segment length in samples (`>= 1`).
   int welch_noverlap = -1;                         ///< Welch segment overlap (`-1` selects 50% overlap).
   bool welch_log = false;                          ///< Apply `log(psd + 1e-12)` to `welch_psd` outputs.
@@ -221,7 +221,7 @@ struct OnlineFeatureAccum {
 
   int n_voi = 0;            ///< Number of observed variables of interest.
   int n_node = 0;           ///< Number of spatial nodes/channels.
-  double dt_sample = 1.0;   ///< Sample interval in ms used by trapezoidal `auc_trapz`.
+  double dt_sample = 1.0;   ///< Sample interval in seconds (`1 / fs`) used by trapezoidal `auc_trapz`.
   uint64_t n = 0;           ///< Number of samples accumulated so far.
   bool has_prev = false;    ///< True after at least one sample has been observed.
 
@@ -243,7 +243,7 @@ struct OnlineFeatureAccum {
   /// @brief Reset and size internal buffers for `(n_voi_, n_node_, W)` series with strong exception safety.
   /// @param n_voi_ Number of VOIs (`>= 0`).
   /// @param n_node_ Number of spatial nodes (`>= 0`).
-  /// @param dt_sample_ Sampling period in ms for `auc_trapz`.
+  /// @param dt_sample_ Sampling period in seconds (`1 / fs`) for `auc_trapz`.
   /// @throws std::invalid_argument If dimensions are negative.
   /// @throws std::overflow_error If total element count overflows `size_t` or `vector::max_size()`.
   void reset(int n_voi_, int n_node_, double dt_sample_ = 1.0) {
@@ -393,8 +393,10 @@ struct OnlineFeatureAccum {
         p_stx[w] += t_idx * x;
 
         const double px = p_prev[w];
+        const double pxs = (px == 0.0) ? 0.0 : px;
+        const double xs = (x == 0.0) ? 0.0 : x;
         p_zc[w] +=
-            static_cast<double>(std::signbit(px) != std::signbit(x));
+            static_cast<double>(std::signbit(pxs) != std::signbit(xs));
         p_trapz[w] += (px + x) * half_dt;
         p_prev[w] = x;
         if (!std::isfinite(p_M2[w]) || !std::isfinite(p_M3[w]) ||
@@ -1228,7 +1230,9 @@ struct WelchPlan {
   int nperseg = 0;
   int noverlap = 0;
   int step = 0;
+  int nfft = 0;
   int n_freq = 0;
+  bool detrend_mean = true;
   double fs = 1.0;
   double scale = 1.0;
   std::vector<double> freqs;
@@ -1239,7 +1243,7 @@ struct WelchPlan {
   ArbitraryRealDftPlan dft;
 
   void init(int n_time, double fs_, int req_nperseg = 256,
-            int req_noverlap = -1);
+            int req_noverlap = -1, int req_nfft = -1);
   void compute_series(const double *series, int n_time, double *psd_out);
   std::vector<int> selected_freq_indices(bool has_band, double lo,
                                          double hi) const;
@@ -1267,12 +1271,13 @@ struct WelchPsdResult {
 /// @param fs Sampling frequency in Hz.
 /// @param req_nperseg Segment length per FFT window.
 /// @param req_noverlap Overlap sample count (`-1` selects 50% overlap).
+/// @param req_nfft Optional zero-padded FFT length (`<= nperseg` uses `nperseg`).
 /// @return `WelchPsdResult` with frequency grid and PSD array `(n_series, n_freq)`.
 /// @throws std::invalid_argument If dimensions or segment parameters are invalid.
 template <typename T>
 WelchPsdResult compute_welch_psd(const T *ts, int n_series, int n_time,
                                  double fs = 1.0, int req_nperseg = 256,
-                                 int req_noverlap = -1) {
+                                 int req_noverlap = -1, int req_nfft = -1) {
   if (n_series < 0 || n_time < 0) {
     throw std::invalid_argument("compute_welch_psd: negative dimensions");
   }
@@ -1281,7 +1286,7 @@ WelchPsdResult compute_welch_psd(const T *ts, int n_series, int n_time,
     return res;
   }
   detail::WelchPlan plan;
-  plan.init(n_time, fs, req_nperseg, req_noverlap);
+  plan.init(n_time, fs, req_nperseg, req_noverlap, req_nfft);
   res.n_freq = plan.n_freq;
   res.freqs = plan.freqs;
   res.psd.assign(static_cast<size_t>(n_series) *
@@ -1554,6 +1559,7 @@ struct BatchFeaturePlan {
   std::vector<std::vector<int>> win_indices;
   std::vector<std::vector<double>> win_times;
 
+  int max_welch_nfft = 0;
   int max_welch_nfreq = 0;
   int max_welch_nsel = 0;
   std::vector<double> master_welch_freqs;

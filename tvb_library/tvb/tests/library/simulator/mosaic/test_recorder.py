@@ -240,7 +240,7 @@ class TestRecorder(BaseMosaicTest):
         assert recorder.shape is None
 
         times, samples = recorder.to_arrays()
-        assert times.shape == (0,) and times.dtype == np.float32
+        assert times.shape == (0,) and times.dtype == np.float64
         assert samples.shape == (0,) and samples.dtype == np.float32
         assert recorder.times is None
         assert recorder.samples is None
@@ -274,7 +274,7 @@ class TestRecorder(BaseMosaicTest):
         )
 
         # Create simulator
-        sim = Simulator(nets=nets)
+        sim = Simulator(nets=nets, backend="python")
         sim.configure()
         return sim
 

@@ -176,6 +176,7 @@ ic_base = np.zeros((2, n_nodes, 1), dtype=np.float32)
 ic_pert = ic_base.copy()
 ic_pert[0, stim_idx, 0] = eps
 
+seeds_spont = [42, 43, 44, 45, 46]
 spont_traces = []
 resp_curves = {}
 fdt_eq_wake = None
@@ -187,10 +188,11 @@ for lbl, c_mat, f_vec in cond_specs:
         burn_in_ms=20.0,
         monitor_period_ms=0.5,
         initial_states=[ic_base],
-        seeds=[42],
+        seeds=seeds_spont,
         device="cpu",
     )
-    spont_traces.append(np.asarray(sw_spont.tavg["ctx"][0, :, 0, :, 0], dtype=np.float64))
+    sp_arr = np.asarray(sw_spont.tavg["ctx"][:, :, 0, :, 0], dtype=np.float64)  # (n_seeds, T, N)
+    spont_traces.append(sp_arr)
 
     sw_b = nb.sweep(
         net,
@@ -212,7 +214,10 @@ for lbl, c_mat, f_vec in cond_specs:
     )
     tb = np.asarray(sw_b.tavg["ctx"][0, :, 0, :, 0], dtype=np.float64)
     tp = np.asarray(sw_p.tavg["ctx"][0, :, 0, :, 0], dtype=np.float64)
-    r_self, fdt_eq = bb26.compute_simulated_fdt_response(tb, tp, eps=eps, stim_idx=stim_idx, sigma=0.05)
+    r_self, fdt_eq = bb26.compute_simulated_fdt_response(
+        tb, tp, eps=eps, stim_idx=stim_idx, sigma=0.05,
+        dt_s=0.05, spont_trace=sp_arr, spont_dt_s=0.5,
+    )
     resp_curves[lbl] = r_self
     if lbl == "Wake":
         fdt_eq_wake = fdt_eq
@@ -227,7 +232,7 @@ tra_stats = bb26.analyze_simulated_trajectories(
     lag=2,
 )
 for lbl, st in tra_stats.items():
-    print(f"{lbl:10s} | TRA (INSIDEOUT)={st['tra']:.6f} | std(x)={st['std']:.4f}")
+    print(f"{lbl:20s} | TRA (5-seed)={st['tra']:.6f}±{st['tra_sem']:.6f} | std(x)={st['std']:.4f}")
 
 t_resp = np.arange(len(next(iter(resp_curves.values())))) * 0.05
 fig_pert = bb26.plot_perturbation_and_tra(t_resp, resp_curves, tra_stats, fdt_eq_curve=fdt_eq_wake)

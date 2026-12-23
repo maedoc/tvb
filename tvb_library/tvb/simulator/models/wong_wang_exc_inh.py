@@ -615,42 +615,55 @@ class DecoBalancedExcInh(ReducedWongWangExcInh):
 
         c_0 = coupling[0, :]
 
+        def _p(val):
+            return self._promote_spatial_param(val, state_variables)
+
         # if applicable
         lc_0 = local_coupling * S_e
 
-        coupling = self.G * self.J_N * (c_0 + lc_0)
+        G, J_N, lamda = _p(self.G), _p(self.J_N), _p(self.lamda)
+        W_e, W_i, I_o, I_ext = _p(self.W_e), _p(self.W_i), _p(self.I_o), _p(self.I_ext)
+        w_p, J_i, M_i = _p(self.w_p), _p(self.J_i), _p(self.M_i)
+        a_e, b_e, d_e, tau_e, gamma_e = (
+            _p(self.a_e), _p(self.b_e), _p(self.d_e), _p(self.tau_e), _p(self.gamma_e)
+        )
+        a_i, b_i, d_i, tau_i, gamma_i = (
+            _p(self.a_i), _p(self.b_i), _p(self.d_i), _p(self.tau_i), _p(self.gamma_i)
+        )
 
-        J_N_S_e = self.J_N * S_e
+        coupling = G * J_N * (c_0 + lc_0)
 
-        inh = self.J_i * S_i
+        J_N_S_e = J_N * S_e
 
-        I_e = self.W_e * self.I_o + self.w_p * J_N_S_e + coupling - inh + self.I_ext
+        inh = J_i * S_i
 
-        x_e = (self.a_e * I_e - self.b_e) * self.M_i
-        du_e = self.d_e * x_e
+        I_e = W_e * I_o + w_p * J_N_S_e + coupling - inh + I_ext
+
+        x_e = (a_e * I_e - b_e) * M_i
+        du_e = d_e * x_e
         H_e = numpy.where(
             numpy.abs(du_e) < 1e-5,
-            1.0 / self.d_e + 0.5 * x_e,
+            1.0 / d_e + 0.5 * x_e,
             x_e / (1.0 - numpy.exp(-numpy.where(numpy.abs(du_e) < 1e-5, 1.0, du_e))),
         )
 
-        dS_e = -(S_e / self.tau_e) + (1.0 - S_e) * H_e * self.gamma_e
+        dS_e = -(S_e / tau_e) + (1.0 - S_e) * H_e * gamma_e
 
-        I_i = self.W_i * self.I_o + J_N_S_e - S_i + self.lamda * coupling
+        I_i = W_i * I_o + J_N_S_e - S_i + lamda * coupling
 
-        x_i = (self.a_i * I_i - self.b_i) * self.M_i
-        du_i = self.d_i * x_i
+        x_i = (a_i * I_i - b_i) * M_i
+        du_i = d_i * x_i
         H_i = numpy.where(
             numpy.abs(du_i) < 1e-5,
-            1.0 / self.d_i + 0.5 * x_i,
+            1.0 / d_i + 0.5 * x_i,
             x_i / (1.0 - numpy.exp(-numpy.where(numpy.abs(du_i) < 1e-5, 1.0, du_i))),
         )
 
-        dS_i = -(S_i / self.tau_i) + H_i * self.gamma_i
+        dS_i = -(S_i / tau_i) + H_i * gamma_i
 
         derivative = numpy.array([dS_e, dS_i])
 
-        return derivative
+        return self._check_dfun_shape(state_variables, derivative)
 
     def dfun(self, x, c, local_coupling=0.0, **kwargs):
         r"""
@@ -658,6 +671,8 @@ class DecoBalancedExcInh(ReducedWongWangExcInh):
         Dynamical consequences of regional heterogeneity in the brain’s
         transcriptional landscape
         """
+        if x.ndim == 3 and x.shape[2] > 1:
+            return self._numpy_dfun(x, c, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_deco_bei)
         if nb_dfun is None:
             return self._numpy_dfun(x, c, local_coupling)

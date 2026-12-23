@@ -161,8 +161,8 @@ plt.show()
 # %% [markdown]
 # ## 3. State-Dependent Conductance-Gain Curve & Spontaneous Oscillation Spectrum
 #
-# Note that the 1st-order `TC–RE` relaxation oscillation in `sleep_spindle` peaks at **~5.9 Hz (theta)**,
-# driven by slow `RE` adaptation (`tau_w = 100 ms`), rather than the physiological **10–15 Hz human sleep
+# Note that the 1st-order `TC–RE` mean-field reduction shifts the spontaneous bursting peak into **theta (~5.86 Hz)**,
+# driven by slow `RE` adaptation (`tau_w = 100 ms`), with a secondary harmonic in the physiological **10–15 Hz human sleep
 # spindle band** (shaded gray for comparison). Because the 1st-order mean-field omits explicit T-type
 # calcium (`I_T`) bursting, the `gain` curve measures conductance-dependent divisive gain rather than
 # true `I_T` burst-vs-tonic amplification.

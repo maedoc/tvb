@@ -257,6 +257,8 @@ class Subnetwork(t.HasTraits):
         return (
             self.surface_region_mapping is not None
             and self.n_rois > 0
+            and self.n_rois != self.nnodes
+            and proj.weights is not None
             and proj.weights.shape == (self.n_rois, self.n_rois)
         )
 
@@ -658,10 +660,11 @@ class Subnetwork(t.HasTraits):
         """
         # Calculate internal coupling first, passing the current step
         internal_c = self.cfun(step, x)
-        # Apply stimuli owned by this subnetwork
+        # Apply stimuli owned by this subnetwork (0-based step index for parity with C++/Vulkan/Classic)
+        step_0 = max(0, int(step) - 1)
         svar_stim_offsets = []
         for stim in self.stimuli:
-            stim_coupling = stim.get_coupling(step)
+            stim_coupling = stim.get_coupling(step_0)
             t_kind = getattr(stim, "target_kind", "coupling_slot") or "coupling_slot"
             if t_kind == "state_derivative":
                 t_svar = getattr(stim, "target_svar", None)

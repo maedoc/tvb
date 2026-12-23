@@ -242,6 +242,12 @@ def plot_responsiveness_and_spindle_psd(
     axes[1].set_xlabel("Frequency (Hz)")
     axes[1].set_ylabel("TC Firing-Rate PSD (Hz²/Hz)")
     axes[1].set_title("Spontaneous Thalamic Oscillation Spectrum (vs. Spindle Band)")
+    axes[1].text(
+        0.98, 0.06,
+        "1st-order MF shifts bursting peak\ninto theta (5.86 Hz) with a secondary\nharmonic in the 10–15 Hz spindle band.",
+        transform=axes[1].transAxes, ha="right", va="bottom", fontsize=7.5,
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor="#cccccc", alpha=0.9),
+    )
     axes[1].legend(fontsize=8.5)
     fig.tight_layout()
     return fig

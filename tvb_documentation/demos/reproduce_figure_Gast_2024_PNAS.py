@@ -364,11 +364,12 @@ def simulate_snn_single(N=800, p=0.25, Delta=0.5, kappa=10.0, I_step=(31.0, 53.0
     for i in range(n):
         idx = np.flatnonzero(v >= V_SPIKE)
         nsp = idx.size
+        v_mean = float(v.mean())
         if nsp:
             S += w * M_T[idx].sum(axis=0)
             v[idx] = V_RESET
         S *= dec_s
-        u += dt_u * (b * (float(v.mean()) - vr) - u) + dt * kappa * (nsp / (N * dt))
+        u += dt_u * (b * (v_mean - vr) - u) + dt * kappa * (nsp / (N * dt))
         I_cur = hi if i_lo < i < i_hi else lo
         v += dt_C * (k * (v - vr) * (v - thrs) - u + I_cur + g * S * (Er - v))
         acc += nsp * inv_Ndt
@@ -410,6 +411,8 @@ def simulate_snn_two(Nrs=800, Nfs=800, p=0.25, Drs=0.5, Dfs=2.0, kappa_rs=10.0,
     for i in range(n):
         ir = np.flatnonzero(v_r >= V_SPIKE); nr = ir.size
         if_ = np.flatnonzero(v_f >= V_SPIKE); nf = if_.size
+        v_r_mean = float(v_r.mean())
+        v_f_mean = float(v_f.mean())
         if nr:
             S_ee += w_ee * M_ee_T[ir].sum(axis=0)
             S_ie += w_ie * M_ie_T[ir].sum(axis=0)
@@ -419,8 +422,8 @@ def simulate_snn_two(Nrs=800, Nfs=800, p=0.25, Drs=0.5, Dfs=2.0, kappa_rs=10.0,
             S_ii += w_ii * M_ii_T[if_].sum(axis=0)
             v_f[if_] = V_RESET
         S_ee *= dec_r; S_ei *= dec_f; S_ie *= dec_r; S_ii *= dec_f
-        u_r += dt * ((b * (float(v_r.mean()) - vr) - u_r) / tau_ur + kappa_rs * (nr / (Nrs * dt)))
-        u_f += dt * (b0 * (float(v_f.mean()) - vr0) - u_f) / tau_u0
+        u_r += dt * ((b * (v_r_mean - vr) - u_r) / tau_ur + kappa_rs * (nr / (Nrs * dt)))
+        u_f += dt * (b0 * (v_f_mean - vr0) - u_f) / tau_u0
         I_fs = hi if i_lo < i < i_hi else lo
         v_r += dt_C * (k * (v_r - vr) * (v_r - thr_rs) - u_r + I_rs
                        + S_ee * (E_AMPA - v_r) + S_ei * (E_GABA - v_r))
@@ -460,9 +463,9 @@ def simulate_snn_two(Nrs=800, Nfs=800, p=0.25, Drs=0.5, Dfs=2.0, kappa_rs=10.0,
 # numerically and are omitted from the legend to avoid showing unplotted markers.
 
 # %%
-def _is_unstable_focus(ev):
+def _is_unstable_focus(ev, re_tol: float = 1e-6, im_tol: float = 1e-6):
     """True iff an unstable eigenvalue itself is complex (not a saddle with stable complex pair)."""
-    return any(np.real(e) >= 0.0 and abs(np.imag(e)) > 1e-9 for e in ev)
+    return any(np.real(e) > re_tol and abs(np.imag(e)) > im_tol for e in ev)
 
 
 def _r_of_v_single(v, Delta, P=RS):
@@ -674,6 +677,11 @@ def diagram_two(Dfs, kappa_rs, Is, Ds):
             has_fold[i, j] = hf
             has_hopf[i, j] = hh
             Z[i, j] = 1 if hf else (2 if hh else 0)
+    # Remove isolated 1-2 pixel numerical slivers along vertical scan discontinuities
+    from scipy.ndimage import median_filter
+    has_hopf_clean = median_filter(has_hopf.astype(np.uint8), size=(1, 3)).astype(bool) & has_hopf
+    has_hopf = has_hopf_clean
+    Z = np.where(has_fold, 1, np.where(has_hopf, 2, 0))
     return Z, has_fold, has_hopf
 
 
@@ -803,8 +811,8 @@ print(
 )
 
 # %%
-Is_t = np.linspace(10, 70, 61)
-Ds_t = np.linspace(0.0, 2.0, 41)
+Is_t = np.linspace(10, 70, 121)
+Ds_t = np.linspace(0.0, 2.0, 61)
 _two_args = [(2.0, 10.0), (2.0, 100.0), (0.2, 10.0), (0.2, 100.0)]
 
 

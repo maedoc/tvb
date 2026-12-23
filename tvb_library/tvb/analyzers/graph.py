@@ -42,7 +42,9 @@ def betweenness_bin(A):
     the network that contain a given node. Nodes with high values of 
     betweenness centrality participate in a large number of shortest paths.
     
-    :param A: binary (directed/undirected) connection matrix (array)
+    :param A: (directed/undirected) connection matrix (array); binarized
+              internally as ``(A > 0.0).astype(float)`` to match
+              :func:`efficiency_bin` and :func:`get_components_sizes`.
             
     :returns: BC: a vector representing node between centrality vector.
 
@@ -60,14 +62,14 @@ def betweenness_bin(A):
     **Author:**        Paula Sanz Leon
     
     """
-    
-    n   = len(A)
+    G = (numpy.asarray(A) > 0.0).astype(float)
+    n   = len(G)
     I   = numpy.eye(n)        # logical ID matrix                                        
     d   = 1                   # path length
-    number_of_paths_d         = A.copy()           # number of paths of length |d|
-    number_of_shortest_paths_d= A.copy()           # number of shortest paths of length |d|
-    number_of_shortest_paths  = A.copy()           # number of shortest paths of any length
-    length_of_shortest_paths  = A.copy()           # length of shortest paths
+    number_of_paths_d         = G.copy()           # number of paths of length |d|
+    number_of_shortest_paths_d= G.copy()           # number of shortest paths of length |d|
+    number_of_shortest_paths  = G.copy()           # number of shortest paths of any length
+    length_of_shortest_paths  = G.copy()           # length of shortest paths
         
     number_of_shortest_paths[numpy.where(I)] = 1
     length_of_shortest_paths[numpy.where(I)] = 1
@@ -75,7 +77,7 @@ def betweenness_bin(A):
     #compute the number of shortest paths and their lengths
     while numpy.any(number_of_shortest_paths_d):
         d += 1
-        number_of_paths_d          = numpy.dot(number_of_paths_d, A)
+        number_of_paths_d          = numpy.dot(number_of_paths_d, G)
         number_of_shortest_paths_d = number_of_paths_d * (length_of_shortest_paths == 0)
         number_of_shortest_paths  += number_of_shortest_paths_d
         length_of_shortest_paths   = length_of_shortest_paths + d * (number_of_shortest_paths_d != 0)
@@ -89,7 +91,7 @@ def betweenness_bin(A):
     
     #calculate dependency
     for d in range(diam, 1, -1):
-        temp = (numpy.dot(((length_of_shortest_paths == d) * (1 + dependency) / number_of_shortest_paths), A.T)
+        temp = (numpy.dot(((length_of_shortest_paths == d) * (1 + dependency) / number_of_shortest_paths), G.T)
                 * ((length_of_shortest_paths == (d - 1)) * number_of_shortest_paths))
                 #temp: dependencies on vertices |d-1| from source
         dependency += temp
@@ -257,20 +259,28 @@ def sequential_random_deletion(white_matter, random_sequence, nor):
                   a connectivity DataType that has a 'weights' attribute.
                   
     :param random_sequence: int array; a sequence of random integer numbers indicating which
-                     the nodes will be deleted at each step.
+                     the nodes will be deleted at each step (length must be ``<= nor - 2``).
     :param nor:      number of nodes of the original connectivity matrix.
                      
     :returns:
-        - Node strength     (number_of_nodes, number_of_nodes -2)
-        - Node degree       (number_of_nodes, number_of_nodes -2)
-        - Global efficiency (number_of_nodes, )
-        - Size of the largest component (number_of_nodes, )
+        - Node strength     (number_of_nodes, number_of_nodes - 2)
+        - Node degree       (number_of_nodes, number_of_nodes - 2)
+        - Global efficiency (number_of_nodes - 2, )
+        - Size of the largest component (number_of_nodes - 2, )
+
+    .. note::
+        Degree and strength follow the legacy ``in + out`` (row sum + column sum)
+        convention, which counts each undirected edge twice on symmetric matrices.
 
     **References:**    Alstott et al. (2009).
 
     **Author:**        Paula Sanz Leon
     
     """
+    if len(random_sequence) > max(0, nor - 2):
+        raise ValueError(
+            f"random_sequence length ({len(random_sequence)}) exceeds nor - 2 ({nor - 2})."
+        )
 
     node_strength = numpy.zeros((nor, nor - 2))
     node_degree   = numpy.zeros((nor, nor - 2))
@@ -326,11 +336,17 @@ def sequential_targeted_deletion(white_matter, nor):
     :param nor: number of nodes of the original connectivity matrix.
                      
     :returns:
-        - Node strength          (number_of_nodes, number_of_nodes -2) array
-        - Node degree            (number_of_nodes, number_of_nodes -2) array
-        - Betweenness centrality (number_of_nodes, number_of_nodes -2) array
-        - Global efficiency      (number_of_nodes, 3) array
-        - Size of the largest component (number_of_nodes, 3) array
+        - Node strength          (number_of_nodes, number_of_nodes - 2) array
+        - Node degree            (number_of_nodes, number_of_nodes - 2) array
+        - Betweenness centrality (number_of_nodes, number_of_nodes - 2) array
+        - Global efficiency      (number_of_nodes - 2, 3) array
+        - Size of the largest component (number_of_nodes - 2, 3) array
+
+    .. note::
+        Degree and strength follow the legacy ``in + out`` (row sum + column sum)
+        convention, which counts each undirected edge twice on symmetric matrices.
+        Betweenness centrality is evaluated on the binarized adjacency matrix
+        ``(weights > 0.0).astype(float)``.
     
     
     **See also:**  sequential_random_deletion, localized_area_deletion
@@ -347,9 +363,8 @@ def sequential_targeted_deletion(white_matter, nor):
     global_efficiency = numpy.zeros((nor - 2, 3))
     largest_component = numpy.zeros((nor - 2, 3))
     temp_strength = white_matter.weights.copy()
-    temp_degree   = white_matter.weights.copy()
-    temp_bc       = white_matter.weights.copy()
-    temp_degree[temp_degree > 0.0] = 1.0
+    temp_degree   = (white_matter.weights > 0.0).astype(float)
+    temp_bc       = (white_matter.weights > 0.0).astype(float)
     removed_strength = numpy.zeros(nor, dtype=bool)
     removed_degree = numpy.zeros(nor, dtype=bool)
     removed_bc = numpy.zeros(nor, dtype=bool)

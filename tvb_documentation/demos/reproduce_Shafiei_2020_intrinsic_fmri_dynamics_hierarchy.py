@@ -170,29 +170,40 @@ def _sweep_rww(beta: float, seed: int = 42):
     )
     r_fcs = np.zeros(len(g_vals), dtype=np.float64)
     ac_list = []
+    sat_fracs = np.zeros(len(g_vals), dtype=np.float64)
     for k in range(len(g_vals)):
         s_ts = np.asarray(sw.tavg["ctx"][k, :, 0, :, 0], dtype=np.float64)
-        ac_list.append(shafiei2020.compute_lag_ac(s_ts, lag=7))
+        ac_k = shafiei2020.compute_lag_ac(s_ts, lag=7)
+        ac_list.append(ac_k)
+        sat_fracs[k] = float(np.mean(ac_k > 0.95))
         fc_s = fcd.compute_fc(s_ts)
         r_fcs[k] = float(pearsonr(fc_s[iu], fc[iu]).statistic)
-    # Use G = 1.0 (index 3) — non-saturated balanced regime
-    s_ref = np.asarray(sw.tavg["ctx"][3, :, 0, :, 0], dtype=np.float64)
-    return ac_list, r_fcs, s_ref
+    # Dynamically select the highest r(FC_sim, FC_emp) coupling among non-saturated regimes
+    non_sat = np.flatnonzero(sat_fracs < 0.25)
+    candidates = non_sat if non_sat.size > 0 else np.arange(len(g_vals))
+    best_idx = int(candidates[np.argmax(r_fcs[candidates])])
+    s_ref = np.asarray(sw.tavg["ctx"][best_idx, :, 0, :, 0], dtype=np.float64)
+    return ac_list, r_fcs, s_ref, best_idx
 
-ac_homo_list, r_fc_homo, s_homo_ref = _sweep_rww(beta=0.0, seed=42)
-ac_grad_list, r_fc_grad, s_grad_ref = _sweep_rww(beta=0.12, seed=42)
+ac_homo_list, r_fc_homo, s_homo_ref, best_homo_idx = _sweep_rww(beta=0.0, seed=42)
+ac_grad_list, r_fc_grad, s_grad_ref, best_grad_idx = _sweep_rww(beta=0.12, seed=42)
+best_idx = best_grad_idx
 
 # Pass synaptic gating S through Balloon-Windkessel HRF (tvb_legacy_bw preset) at HCP TR = 720 ms
-_, bold_grad = fmri_balloon.apply_balloon_windkessel(s_grad_ref, dt_ms=100.0, tr_ms=720.0, preset="tvb_legacy_bw")
+_, bold_grad = fmri_balloon.apply_balloon_windkessel(
+    s_grad_ref, dt_ms=100.0, tr_ms=720.0, preset="tvb_legacy_bw", resample=True
+)
 ac1_bold_grad = shafiei2020.compute_lag_ac(np.asarray(bold_grad[20:], dtype=np.float64), lag=1)
 
 print(
-    f"RWW Homo (G={g_vals[3]:.2f}): S_mean={s_homo_ref.mean():.3f} | "
-    f"r(AC_0.7s, myelin)={pearsonr(ac_homo_list[3], myelin).statistic:+.3f}"
+    f"RWW Homo (best G={g_vals[best_idx]:.2f}): S_mean={s_homo_ref.mean():.3f} | "
+    f"r_FC={r_fc_homo[best_idx]:+.3f} | "
+    f"r(AC_0.7s, myelin)={pearsonr(ac_homo_list[best_idx], myelin).statistic:+.3f}"
 )
 print(
-    f"RWW Graded (G={g_vals[3]:.2f}): S_mean={s_grad_ref.mean():.3f} | "
-    f"r(AC_S_0.7s, myelin)={pearsonr(ac_grad_list[3], myelin).statistic:+.3f} | "
+    f"RWW Graded (best G={g_vals[best_idx]:.2f}): S_mean={s_grad_ref.mean():.3f} | "
+    f"r_FC={r_fc_grad[best_idx]:+.3f} | "
+    f"r(AC_S_0.7s, myelin)={pearsonr(ac_grad_list[best_idx], myelin).statistic:+.3f} | "
     f"r(AC_BOLD_0.72s, myelin)={pearsonr(ac1_bold_grad, myelin).statistic:+.3f} | "
     f"BOLD AC1=[{ac1_bold_grad.min():.2f}, {ac1_bold_grad.max():.2f}]"
 )
@@ -200,8 +211,9 @@ print(
 fig_3 = shafiei2020.plot_fig3_tvb_vs_empirical(
     myelin, pca["pc1"],
     ana_homo_ac1, ana_grad_ac1,
-    ac_homo_list[3], ac_grad_list[3],
+    ac_homo_list[best_idx], ac_grad_list[best_idx],
     g_vals, r_fc_grad, r_fc_ana_grad,
     rww_grad_bold_ac1=ac1_bold_grad,
+    selected_g=float(g_vals[best_idx]),
 )
 plt.show()

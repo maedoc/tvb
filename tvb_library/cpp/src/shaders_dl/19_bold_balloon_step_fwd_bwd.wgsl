@@ -9,7 +9,7 @@
 // In mode 1: ostate_in = (x, s, f, v, q), ostate_out = d_state_out, od_state_in = d_state_in.
 
 fn pos_floor(u: f32) -> f32 {
-  return 0.5 * (u + sqrt(u * u + 1.0e-6)) + 1.0e-3;
+  return 0.5 * (u + sqrt(u * u + 1.0e-6)) + 1.0e-6;
 }
 
 fn pos_floor_grad(u: f32) -> f32 {
@@ -77,7 +77,7 @@ fn main(
       let s_n = s + dt * ds_dt;
       let f_n = f + dt * df_dt;
       let q_n = q + dt * dq_dt;
-      let y_bold = V0 * (k1 * (1.0 - q_n) + k2 * (1.0 - q_n / v_np) + k3 * (1.0 - v_n));
+      let y_bold = V0 * (k1 * (1.0 - q_n) + k2 * (1.0 - q_n / v_np) + k3 * (1.0 - v_np));
 
       W_acc(ostate_out + 0u * N + i, s_n, acc);
       W_acc(ostate_out + 1u * N + i, f_n, acc);
@@ -96,7 +96,7 @@ fn main(
       let d_vnp = pos_floor_grad(v_n);
 
       g_qn += g_y * V0 * (-k1 - k2 / v_np);
-      g_vn += g_y * V0 * (k2 * (q_n / (v_np * v_np)) * d_vnp - k3);
+      g_vn += g_y * V0 * (k2 * (q_n / (v_np * v_np)) - k3) * d_vnp;
 
       var g_s = g_sn;
       var g_f = g_fn;

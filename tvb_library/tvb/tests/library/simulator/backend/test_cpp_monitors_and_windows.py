@@ -661,12 +661,13 @@ def _proj_oracle(period, nstep, reference=None):
     means = _proj_post_step(np.arange(1, len(ends) * period + 1)).reshape(-1, period, 2, 3, 1).mean(axis=1)
     # The model observes W,V; the monitor selects rows 1,0 (V,W).
     projected = np.einsum("tvrm,sr->tvsm", means, _PROJ_GAIN)
+    # A named but unusable channel ("a") stays masked at zero (BUG-V1-11).
     projected[:, :, 2] = 0.0
     if reference == "average":
         projected -= projected.sum(axis=2, keepdims=True) / 4
     elif reference == "b":
         projected -= projected[:, :, 1:2].copy()
-    # A named but unusable channel ("a") contributes zero, not another row.
+    projected[:, :, 2] = 0.0
     return (ends - period / 2) * _PROJ_DT, projected
 
 
@@ -2142,7 +2143,8 @@ def test_recorder_strict_restore_continues_legacy_ctavg(cpp, period, midpoint):
     if period > 1:
         ctavg_st = runner.export_monitor_window_state(1)
         assert int(ctavg_st.m_step) == 3 and int(ctavg_st.accum_count) == 3 % period
-        np.testing.assert_array_equal(ctavg_st.accum, 3 * source_dt * spatial)
+        # 0-based CouplingSlot (BUG-V1-09): slow ticks evaluate at t = 0.5, 1.5, 2.5 * source_dt -> sum 2.5.
+        np.testing.assert_array_equal(ctavg_st.accum, 2.5 * source_dt * spatial)
 
     _, tail = be.compile(net).resume(snap, stop - split, subnet_monitors=requested)
     _, whole = be.compile(net).run(stop, initial_states=_REC_INITIAL, subnet_monitors=requested)
@@ -2154,7 +2156,7 @@ def test_recorder_strict_restore_continues_legacy_ctavg(cpp, period, midpoint):
     closes = np.arange(4, 7, period)
     times, values = tail[slow.name][1]
     np.testing.assert_array_equal(times, (closes - (period / 2 if midpoint else 0)) * source_dt)
-    mean_coupling = (closes - (period - 1) / 2)[:, None] * source_dt * spatial
+    mean_coupling = (closes - period / 2)[:, None] * source_dt * spatial
     np.testing.assert_array_equal(values, mean_coupling[:, None, :, None])
 
 
@@ -2182,7 +2184,7 @@ def test_facade_recorder_windows_replace_buffers_and_collect_in_one_pass(cpp, mo
     for i, sn in enumerate(net.subnets):
         streams = [rec.to_arrays() for rec in sn.monitors]
         _rec_assert_streams(streams, _rec_oracle(i, 11))
-        assert all(times.dtype == np.float32 for times, _ in streams)
+        assert all(times.dtype == np.float64 for times, _ in streams)
         expected_sample_shapes[sn.name] = [data.shape[1:] for _, data in streams]
     sim.simulation_length = _REC_DT
     assert sim.run(initial_conditions=list(_REC_INITIAL)) == []
@@ -2192,7 +2194,7 @@ def test_facade_recorder_windows_replace_buffers_and_collect_in_one_pass(cpp, mo
             assert rec._current_idx == 0 and rec.times is None and rec.samples is None
             assert rec.shape is None
             empty_t, empty_d = rec.to_arrays()
-            assert empty_t.shape == (0,) and empty_t.dtype == np.float32
+            assert empty_t.shape == (0,) and empty_t.dtype == np.float64
             assert empty_d.shape == (0,) + sample_shape and empty_d.dtype == np.float32
             assert rec.times is None and rec.samples is None and rec.shape is None
 

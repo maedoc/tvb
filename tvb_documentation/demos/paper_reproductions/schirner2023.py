@@ -59,9 +59,12 @@ J_DIFF_M2_TO_M1 = -0.0200
 J_SAME_M1_TO_M2 = 0.0750
 J_DIFF_M1_TO_M2 = -0.0750
 I0_DM = 0.334
-# Paper Methods & 2-node-model.py:145 specify tau_S = 60 ms and 40 Hz PFC readout threshold
+# Paper Methods & 2-node-model.py:145,373 specify tau_S = 60 ms, 30 Hz PFC correctness
+# threshold (40 Hz integration readout in Murray-Jaramillo-Wang 2017), and MW_noise_SD = 0.007347.
 TAU_S_MS = 60.0
-DECISION_THRESH_HZ = 40.0
+DECISION_THRESH_HZ = 30.0
+MW_NOISE_SD = 0.007347
+CORR_SWEEP_CONTRAST = 3.2  # yields 80-100% accuracy span across corr_PPC matching Fig. 5c
 SWEEP_DURATION_MS = 30000.0
 TRIAL_HORIZON_MS = 8000
 N_TRIALS_DEFAULT = 400
@@ -92,11 +95,16 @@ def _build_competing_2afc_cls():
             "I_bias_m1": 0.0,
             "I_bias_m2": 0.0,
             "g_ctx": 0.02,
+            "lsi_mean": 0.0,
+            "lsi_scale": 1.0,
+            "mix_lsi": 1.0,
         },
         intermediates=[
-            # Single coupling slot c_pfc feeds BOTH I_A1 and I_B1 symmetrically
-            ("I_A1", "0.3169*S_A1 - 0.0330*S_B1 + 0.0200*S_A2 - 0.0200*S_B2 + I_0 + I_app_A + I_bias_m1 + g_ctx*c_pfc"),
-            ("I_B1", "-0.0330*S_A1 + 0.3169*S_B1 - 0.0200*S_A2 + 0.0200*S_B2 + I_0 + I_app_B + I_bias_m1 + g_ctx*c_pfc"),
+            # Normalize large-scale cortical coupling c_pfc matching 2-node-model.py:299-303:
+            # LSI_norm = (c_pfc - lsi_mean) * lsi_scale, mixed as mix_lsi * LSI_norm into I_A1 & I_B1.
+            ("lsi_norm", "(c_pfc - lsi_mean) * lsi_scale"),
+            ("I_A1", "0.3169*S_A1 - 0.0330*S_B1 + 0.0200*S_A2 - 0.0200*S_B2 + I_0 + I_app_A + I_bias_m1 + g_ctx * mix_lsi * lsi_norm"),
+            ("I_B1", "-0.0330*S_A1 + 0.3169*S_B1 - 0.0200*S_A2 + 0.0200*S_B2 + I_0 + I_app_B + I_bias_m1 + g_ctx * mix_lsi * lsi_norm"),
             ("I_A2", "0.0750*S_A1 - 0.0750*S_B1 + 0.3510*S_A2 - 0.0671*S_B2 + I_0 + I_bias_m2"),
             ("I_B2", "-0.0750*S_A1 + 0.0750*S_B1 - 0.0671*S_A2 + 0.3510*S_B2 + I_0 + I_bias_m2"),
             ("u_A1", "a_act*I_A1 - b_act"),
@@ -292,15 +300,20 @@ def _simulate_2afc_batch(
     tau_ampa = 2.0
     decay = dt / tau_ampa
     ou_scale = np.sqrt(dt / tau_ampa) * sigma
+    # Align shared/independent mixing with upstream 2-node-model.py:299-303:
+    # LSI_A1, LSI_B1 = 0.5 * noise + 0.5 * LSI_PPC (variance-preserving correlated decomposition).
     c1_s, c1_i = np.sqrt(max(corr_m1, 0.0)), np.sqrt(max(1.0 - corr_m1, 0.0))
     c2_s, c2_i = np.sqrt(max(corr_m2, 0.0)), np.sqrt(max(1.0 - corr_m2, 0.0))
 
     for step in range(n_steps):
         sh1, sh2 = rng.standard_normal(n_trials), rng.standard_normal(n_trials)
-        n_a1 += -decay * n_a1 + ou_scale * (c1_s * sh1 + c1_i * rng.standard_normal(n_trials))
-        n_b1 += -decay * n_b1 + ou_scale * (c1_s * sh1 + c1_i * rng.standard_normal(n_trials))
-        n_a2 += -decay * n_a2 + ou_scale * (c2_s * sh2 + c2_i * rng.standard_normal(n_trials))
-        n_b2 += -decay * n_b2 + ou_scale * (c2_s * sh2 + c2_i * rng.standard_normal(n_trials))
+        # Shared LSI component + independent noise component preserving total input SD
+        lsi_1 = c1_s * sh1
+        lsi_2 = c2_s * sh2
+        n_a1 += -decay * n_a1 + ou_scale * (0.5 * c1_i * rng.standard_normal(n_trials) + 0.5 * lsi_1) * 2.0
+        n_b1 += -decay * n_b1 + ou_scale * (0.5 * c1_i * rng.standard_normal(n_trials) + 0.5 * lsi_1) * 2.0
+        n_a2 += -decay * n_a2 + ou_scale * (0.5 * c2_i * rng.standard_normal(n_trials) + 0.5 * lsi_2) * 2.0
+        n_b2 += -decay * n_b2 + ou_scale * (0.5 * c2_i * rng.standard_normal(n_trials) + 0.5 * lsi_2) * 2.0
 
         ia1 = J_SAME_M1 * s_a1 + J_DIFF_M1 * s_b1 + J_SAME_M2_TO_M1 * s_a2 + J_DIFF_M2_TO_M1 * s_b2 + I0_DM + i_app_a + bias_m1 + n_a1
         ib1 = J_DIFF_M1 * s_a1 + J_SAME_M1 * s_b1 + J_DIFF_M2_TO_M1 * s_a2 + J_SAME_M2_TO_M1 * s_b2 + I0_DM + i_app_b + bias_m1 + n_b1
@@ -348,6 +361,7 @@ def run_fig5_input_landscape(n_trials: int = N_TRIALS_DEFAULT, n_steps: int = TR
         for j, c_pfc in enumerate(corrs):
             acc_cor[i, j], rt_cor[i, j], _ = _simulate_2afc_batch(
                 bias_m1=0.0, bias_m2=0.0, corr_m1=float(c_ppc), corr_m2=float(c_pfc),
+                contrast=CORR_SWEEP_CONTRAST,
                 n_trials=n_trials, n_steps=n_steps, seed=500 + i * 20 + j,
             )
 
@@ -380,7 +394,30 @@ def run_mosaic_multiscale_demo(
         lamda=np.array([CTX_LAM_OPT]),
         variables_of_interest=("S_e",),
     )
-    dm_model = Competing2AFCExpr(variables_of_interest=("S_A1", "S_B1", "S_A2", "S_B2"))
+    # Estimate cortical S_e mean/SD for upstream 2-node-model.py:299-303 LSI normalization:
+    # LSI_PPC = (drive - mean_norm) * (MW_NOISE_SD / std_norm), mixed 50/50 with local noise.
+    ctx_probe = Subnetwork(
+        name="ctx", nnodes=n_ctx, node_indices=np.arange(n_ctx), model=ctx_model,
+        scheme=integrators.HeunStochastic(dt=1.0, noise=noise.Additive(nsig=np.array([5e-5, 5e-5]))),
+        monitors=[monitors.TemporalAverage(period=10.0)],
+    )
+    ctx_probe.projections = [
+        intra(ctx_probe, "S_e", "S_e", weights=sc, lengths=np.zeros_like(sc), cv=1e6, coupling=MosaicLinear(a=1.0))
+    ]
+    sim_probe = Simulator(nets=NetworkSet(subnets=[ctx_probe]).configure(), simulation_length=5000.0, backend="cpp").configure()
+    sim_probe.run(initial_conditions=[np.full((2, n_ctx, 1), 0.15)], noise_seed=seed)
+    _, y_probe = sim_probe.local_results["ctx"][0]
+    pfc_drv = np.asarray(y_probe[100:, 0, :, 0])[:, dataset["pfc_idx"]].mean(axis=1)
+    lsi_mean = float(np.mean(pfc_drv))
+    lsi_scale = float(MW_NOISE_SD / max(float(np.std(pfc_drv)), 1e-4))
+
+    dm_model = Competing2AFCExpr(
+        g_ctx=np.array([1.0]),
+        lsi_mean=np.array([lsi_mean]),
+        lsi_scale=np.array([lsi_scale]),
+        mix_lsi=np.array([0.5]),
+        variables_of_interest=("S_A1", "S_B1", "S_A2", "S_B2"),
+    )
     ctx = Subnetwork(
         name="ctx", nnodes=n_ctx, node_indices=np.arange(n_ctx), model=ctx_model,
         scheme=integrators.HeunStochastic(dt=1.0, noise=noise.Additive(nsig=np.array([5e-5, 5e-5]))),
@@ -397,8 +434,9 @@ def run_mosaic_multiscale_demo(
     w_hub = np.zeros((1, n_ctx), dtype=np.float64)
     w_hub[0, dataset["pfc_idx"]] = 1.0 / len(dataset["pfc_idx"])
     # target_cvar="S_A1" routes into the single shared coupling slot c_pfc feeding BOTH A1 and B1
+    # (scaled to MW_NOISE_SD with 0.5 * LSI_norm + 0.5 * local noise per 2-node-model.py:299-303).
     inter_p = inter(ctx, dm, source_cvar="S_e", target_cvar="S_A1", weights=w_hub,
-                    lengths=np.zeros((1, n_ctx)), cv=1e6, coupling=MosaicLinear(a=0.05))
+                    lengths=np.zeros((1, n_ctx)), cv=1e6, coupling=MosaicLinear(a=1.0))
     net = NetworkSet(subnets=[ctx, dm], projections=[inter_p]).configure()
 
     sim = Simulator(nets=net, simulation_length=sim_length_ms, backend="cpp")

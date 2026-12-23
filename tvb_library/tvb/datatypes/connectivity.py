@@ -290,6 +290,13 @@ class Connectivity(HasTraits):
         result = numpy.where(self.weights > 0, 1, result)
         return result
 
+    def _get_optional_attr(self, name):
+        """Return trait attribute value or ``None`` if unassigned."""
+        try:
+            return getattr(self, name)
+        except TraitAttributeError:
+            return None
+
     def configure(self):
         """
         Invoke the compute methods for computable attributes that haven't been
@@ -300,11 +307,14 @@ class Connectivity(HasTraits):
         # NOTE: In numpy 1.8 there is a function called count_zeros
         self.number_of_connections = int(self.weights.nonzero()[0].shape[0])
 
-        if self.tract_lengths is None or self.tract_lengths.size == 0:
+        tract_lengths = self._get_optional_attr("tract_lengths")
+        if tract_lengths is None or tract_lengths.size == 0:
             self.compute_tract_lengths()
-        if self.region_labels is None or self.region_labels.size == 0:
+        region_labels = self._get_optional_attr("region_labels")
+        if region_labels is None or region_labels.size == 0:
             self.compute_region_labels()
-        if self.hemispheres is None or self.hemispheres.size == 0:
+        hemispheres = self._get_optional_attr("hemispheres")
+        if hemispheres is None or hemispheres.size == 0:
             self.try_compute_hemispheres()
 
         # This can not go into compute, as it is too complex reference
@@ -314,7 +324,7 @@ class Connectivity(HasTraits):
         #      simulator non-functional. Inn the longer run it'll probably be
         #      necessary for delays to never be stored but always calculated
         #      from tract-lengths and speed...
-        if self.speed is None:
+        if self._get_optional_attr("speed") is None:
             self.log.warning("Connectivity.speed attribute not initialized properly, setting it to 3.0...")
             self.speed = numpy.array([3.0])
 
@@ -495,6 +505,9 @@ class Connectivity(HasTraits):
             base[mask] = dists[mask]
         if in_place:
             self.tract_lengths = base
+            speed = self._get_optional_attr("speed")
+            if speed is not None and numpy.size(speed) > 0 and numpy.all(numpy.asarray(speed) > 0.0):
+                self.delays = self.tract_lengths / speed
         return base
 
     def compute_region_labels(self):
@@ -664,12 +677,13 @@ class Connectivity(HasTraits):
         Depending on the centres it could be a box or a ring.
         """
 
-        self.weights, self.tract_lengths = self.motif_chain_directed(number_of_regions=number_of_regions,
-                                                                     max_radius=max_radius,
-                                                                     return_type=True)
+        weights, lengths = self.motif_chain_directed(number_of_regions=number_of_regions,
+                                                     max_radius=max_radius,
+                                                     return_type=True)
 
-        self.weights[0, -1] = 1.0
-        self.tract_lengths[0, -1] = max_radius
+        # maximum() symmetrizes all cycle edges for n >= 3 without doubling n == 2.
+        self.weights = numpy.maximum(weights, weights.T)
+        self.tract_lengths = numpy.maximum(lengths, lengths.T)
         self.number_of_regions = number_of_regions
         self.create_region_labels(mode='numeric')
 

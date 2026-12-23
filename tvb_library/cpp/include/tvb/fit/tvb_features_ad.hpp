@@ -951,11 +951,13 @@ struct SpectralResult {
 /// @param noverlap Segment overlap (`< nperseg`).
 /// @param fs Positive finite sampling rate in Hz.
 /// @param grad_psd Optional upstream gradient `(n_freqs, C)`, or `nullptr`.
+/// @param detrend_mean Subtract per-segment mean before Hann windowing (`detrend='constant'`).
 /// @return Welch frequencies, PSD, and input gradient `(T, C)`.
 /// @throws std::invalid_argument If shape, windowing, or sampling rate is invalid.
 inline SpectralResult welch_psd_vjp(const double *y, size_t T, size_t C,
                                     size_t nperseg, size_t noverlap, double fs,
-                                    const double *grad_psd = nullptr) {
+                                    const double *grad_psd = nullptr,
+                                    bool detrend_mean = true) {
   if (T == 0u || C == 0u || nperseg == 0u || nperseg > T ||
       noverlap >= nperseg || !(fs > 0.0 && std::isfinite(fs))) {
     throw std::invalid_argument("welch_psd_vjp: invalid window/step/fs");
@@ -991,8 +993,13 @@ inline SpectralResult welch_psd_vjp(const double *y, size_t T, size_t C,
   for (size_t c = 0u; c < C; ++c) {
     for (size_t s = 0u; s < n_seg; ++s) {
       const size_t t0 = s * step;
+      double seg_mean = 0.0;
+      if (detrend_mean) {
+        for (size_t n = 0u; n < nperseg; ++n) seg_mean += y[(t0 + n) * C + c];
+        seg_mean /= static_cast<double>(nperseg);
+      }
       for (size_t n = 0u; n < nperseg; ++n) {
-        seg[n] = y[(t0 + n) * C + c] * win[n];
+        seg[n] = (y[(t0 + n) * C + c] - seg_mean) * win[n];
       }
       detail::rfft_forward(seg.data(), nperseg, spec);
       for (size_t f = 0u; f < n_freqs; ++f) {
@@ -1012,8 +1019,13 @@ inline SpectralResult welch_psd_vjp(const double *y, size_t T, size_t C,
         }
         std::fill(seg_grad.begin(), seg_grad.end(), 0.0);
         detail::rfft_backward(gspec.data(), nperseg, seg_grad.data());
+        double g_mean = 0.0;
+        if (detrend_mean) {
+          for (size_t n = 0u; n < nperseg; ++n) g_mean += seg_grad[n] * win[n];
+          g_mean /= static_cast<double>(nperseg);
+        }
         for (size_t n = 0u; n < nperseg; ++n) {
-          res.grad_input[(t0 + n) * C + c] += seg_grad[n] * win[n];
+          res.grad_input[(t0 + n) * C + c] += seg_grad[n] * win[n] - g_mean;
         }
       }
     }
@@ -1030,17 +1042,19 @@ inline SpectralResult welch_psd_vjp(const double *y, size_t T, size_t C,
 /// @param fs Positive finite sampling rate in Hz.
 /// @param temp Positive finite softmax temperature over PSD bins.
 /// @param grad_fpeak Optional upstream gradient of length `C`, or `nullptr`.
+/// @param detrend_mean Subtract per-segment mean before Hann windowing (`detrend='constant'`).
 /// @return Per-channel peak frequencies `C` and input gradient `(T, C)`.
 /// @throws std::invalid_argument If `temp` or Welch parameters are invalid.
 inline FeatureVjpResult soft_peak_freq_vjp(const double *y, size_t T, size_t C,
                                            size_t nperseg, size_t noverlap,
                                            double fs, double temp = 1.0,
-                                           const double *grad_fpeak = nullptr) {
+                                           const double *grad_fpeak = nullptr,
+                                           bool detrend_mean = true) {
   if (!(temp > 0.0 && std::isfinite(temp))) {
     throw std::invalid_argument("soft_peak_freq_vjp: finite temp > 0 required");
   }
   const SpectralResult fwd =
-      welch_psd_vjp(y, T, C, nperseg, noverlap, fs, nullptr);
+      welch_psd_vjp(y, T, C, nperseg, noverlap, fs, nullptr, detrend_mean);
   const size_t F = fwd.n_freqs;
   FeatureVjpResult out;
   out.features.assign(C, 0.0);
@@ -1071,7 +1085,7 @@ inline FeatureVjpResult soft_peak_freq_vjp(const double *y, size_t T, size_t C,
   }
   if (grad_fpeak != nullptr) {
     out.grad_input = welch_psd_vjp(y, T, C, nperseg, noverlap, fs,
-                                   grad_psd.data()).grad_input;
+                                   grad_psd.data(), detrend_mean).grad_input;
   } else {
     out.grad_input.assign(T * C, 0.0);
   }
@@ -1096,12 +1110,14 @@ struct CoherenceResult {
 /// @param fs Positive finite sampling rate in Hz.
 /// @param grad_coh Optional upstream gradient `(n_freqs, n_pairs)`, or `nullptr`.
 /// @param eps Positive finite denominator stabilizer.
+/// @param detrend_mean Subtract per-segment mean before Hann windowing (`detrend='constant'`).
 /// @return Frequencies, pairwise coherence, and input gradient `(T, C)`.
 /// @throws std::invalid_argument If parameters are invalid.
 /// @throws std::overflow_error If channel pair count overflows `size_t`.
 inline CoherenceResult spectral_coherence_vjp(
     const double *y, size_t T, size_t C, size_t nperseg, size_t noverlap,
-    double fs, const double *grad_coh = nullptr, double eps = 1e-12) {
+    double fs, const double *grad_coh = nullptr, double eps = 1e-12,
+    bool detrend_mean = true) {
   if (T == 0u || C < 2u || nperseg == 0u || nperseg > T ||
       noverlap >= nperseg || !(fs > 0.0 && std::isfinite(fs)) ||
       !(eps > 0.0 && std::isfinite(eps))) {
@@ -1140,8 +1156,13 @@ inline CoherenceResult spectral_coherence_vjp(
   for (size_t s = 0u; s < n_seg; ++s) {
     const size_t t0 = s * step;
     for (size_t c = 0u; c < C; ++c) {
+      double seg_mean = 0.0;
+      if (detrend_mean) {
+        for (size_t n = 0u; n < nperseg; ++n) seg_mean += y[(t0 + n) * C + c];
+        seg_mean /= static_cast<double>(nperseg);
+      }
       for (size_t n = 0u; n < nperseg; ++n) {
-        seg[n] = y[(t0 + n) * C + c] * win[n];
+        seg[n] = (y[(t0 + n) * C + c] - seg_mean) * win[n];
       }
       detail::rfft_forward(seg.data(), nperseg, spec);
       for (size_t f = 0u; f < F; ++f) {
@@ -1221,8 +1242,13 @@ inline CoherenceResult spectral_coherence_vjp(
       for (size_t c = 0u; c < C; ++c) {
         std::fill(seg_grad.begin(), seg_grad.end(), 0.0);
         detail::rfft_backward(g_spec.data() + c * F, nperseg, seg_grad.data());
+        double g_mean = 0.0;
+        if (detrend_mean) {
+          for (size_t n = 0u; n < nperseg; ++n) g_mean += seg_grad[n] * win[n];
+          g_mean /= static_cast<double>(nperseg);
+        }
         for (size_t n = 0u; n < nperseg; ++n) {
-          res.grad_input[(t0 + n) * C + c] += seg_grad[n] * win[n];
+          res.grad_input[(t0 + n) * C + c] += seg_grad[n] * win[n] - g_mean;
         }
       }
     }

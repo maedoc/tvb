@@ -465,7 +465,7 @@ def _plot_sweep_landscapes(fig: plt.Figure, gs, sweep_res: Dict[str, object]) ->
     vk_vmin = min(float(sweep_res["vulkan_grids"][k]["lr_fc_map"].min()) for k in ("EDR_cont", "EDR_LR"))
     vk_vmax = max(float(sweep_res["vulkan_grids"][k]["lr_fc_map"].max()) for k in ("EDR_cont", "EDR_LR"))
     im_last = None
-    ax_last = None
+    axes_bc = []
     for col, key in enumerate(["EDR_cont", "EDR_LR"], start=1):
         ax = fig.add_subplot(gs[0, col])
         ginfo = sweep_res["vulkan_grids"][key]
@@ -482,9 +482,14 @@ def _plot_sweep_landscapes(fig: plt.Figure, gs, sweep_res: Dict[str, object]) ->
         ax.scatter([ginfo["best_a"]], [ginfo["best_g"]], marker="*", s=80, color="lime", edgecolor="black", lw=0.5, label=f"best r={ginfo['best_lr_fc']:.2f}")
         ax.set(title=f"Vulkan LR-FC: {key}", xlabel="Bifurcation param a", ylabel="Coupling G" if col == 1 else "")
         ax.legend(fontsize=6.0, loc="lower left", frameon=True, facecolor="black", labelcolor="white", framealpha=0.55)
-        ax_last = ax
-    cb = fig.colorbar(im_last, ax=ax_last, fraction=0.046, pad=0.03)
-    cb.set_label("LR-FC r (shared)", fontsize=7.5)
+        axes_bc.append(ax)
+    # Place shared colorbar horizontally below Panels B-C to avoid colliding with Panel D y-ticks.
+    pos_b = axes_bc[0].get_position()
+    pos_c = axes_bc[1].get_position()
+    cax = fig.add_axes([pos_b.x0, pos_b.y0 - 0.085, pos_c.x1 - pos_b.x0, 0.016])
+    cb = fig.colorbar(im_last, cax=cax, orientation="horizontal")
+    cb.set_label("LR-FC r (shared)", fontsize=7.5, labelpad=2)
+    cb.ax.tick_params(labelsize=7.0)
 
 
 def plot_vohryzek_results(
@@ -492,7 +497,7 @@ def plot_vohryzek_results(
 ) -> plt.Figure:
     """Plot 2x4 summary figure for Vohryzek et al. (2025) reproduction."""
     fig = plt.figure(figsize=(15.6, 7.9))
-    gs = fig.add_gridspec(2, 4, hspace=0.44, wspace=0.48, left=0.06, right=0.97, top=0.89, bottom=0.11)
+    gs = fig.add_gridspec(2, 4, hspace=0.54, wspace=0.52, left=0.06, right=0.97, top=0.89, bottom=0.10)
     colors = {
         "EDR_cont": "#1f77b4",
         "EDR_bin": "#6baed6",

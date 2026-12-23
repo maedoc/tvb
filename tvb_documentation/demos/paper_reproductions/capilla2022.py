@@ -172,7 +172,8 @@ def build_meg_helmet_gain(
     sensors = center[None, :] + np.column_stack([sx, sy, sz])
     disp = sensors[:, None, :] - conn_centres[None, :, :]
     dist = np.maximum(np.linalg.norm(disp, axis=-1), 10.0)
-    # Scalar unipolar 1/r^2 spatial smoother (not a signed dipolar tangential MEG leadfield)
+    # Scalar unipolar 1/r^2 spatial smoother (not a signed dipolar tangential MEG leadfield);
+    # in-phase positive-only mixing acts as a spatial low-pass filter, biasing sensor peaks downward.
     gain = 1.0 / (dist ** 2)
     gain = gain / np.maximum(gain.sum(axis=1, keepdims=True), 1e-12)
     return gain, sensors
@@ -305,7 +306,8 @@ def plot_tvb_natural_freq_reproduction(
     axes[1, 1].hist(meg_peaks, bins=12, alpha=0.45, color="#2a9d8f", label="MEG sensor peaks")
     axes[1, 1].set_xlabel("Peak frequency (Hz)")
     axes[1, 1].set_ylabel("Count")
-    axes[1, 1].set_title("Emp. vs. Source vs. MEG (1/r² → 2–3.5 Hz)")
+    meg_lo, meg_hi = float(np.percentile(meg_peaks, 10)), float(np.percentile(meg_peaks, 90))
+    axes[1, 1].set_title(f"Emp. vs. Source vs. MEG (1/r² → {meg_lo:.1f}–{meg_hi:.1f} Hz)")
     axes[1, 1].legend(frameon=False, fontsize=8.5)
     axes[1, 1].grid(axis="y", alpha=0.3)
 

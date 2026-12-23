@@ -94,8 +94,11 @@ print(
 # Using the fitted **`G_opt`** across all variants (`Aβ + τ`, `Aβ only`, `τ only`, `Homogeneous`) and `5` independent seeds (`mean ± SD`), we evaluate `phFCD` KS distance across **HC**, **MCI**, and **AD**.
 #
 # **Results disclosure**:
-# - In **AD**, `Aβ + τ` uniquely achieves the lowest `phFCD` KS distance (`0.060±0.017`, ahead of `τ only: 0.372±0.036`, `Homogeneous: 0.725±0.056`, and `Aβ only: 0.869±0.069`), matching Patow et al. (2023) Fig. 2F.
-# - In **HC** and **MCI**, however, **`τ only`** achieves the lowest KS (`HC: 0.108±0.035` vs. `Aβ + τ: 0.188±0.099`; `MCI: 0.212±0.041` vs. `Homogeneous: 0.309±0.099` and `Aβ + τ: 0.395±0.087`). Moreover, removing `τ`'s opposing shift in **MCI** leaves **`Aβ only` (`0.753±0.086`) 3.55× worse than `τ only` (`0.212±0.041`)**, opposite to Patow et al. (2023) Fig. 2E. Inspect the `± SD` bars alongside the printed means.
+# - Using `Additive.from_sigma(0.02)` (`nsig = 2e-4`, matching fluctuation scale to `|a0| = 0.08`), `dt_ms = 20.0` (dividing `tr_ms = 720.0` evenly with zero TR rounding), and fitting `G_opt` on the `Aβ + τ` HC model:
+# - In **AD**, `Aβ + τ` uniquely achieves the lowest `phFCD` KS distance and highest FC fit (`0.179±0.066, r=0.95`, ahead of `τ only: 0.216±0.101, r=0.67`, `Aβ only: 0.230±0.010, r=0.45`, and `Homogeneous: 0.235±0.024, r=0.53`), matching Patow et al. (2023) Fig. 2F.
+# - In **MCI**, `Aβ + τ` (`0.131±0.030, r=0.89`) beats both `Homogeneous` (`0.141±0.047, r=0.73`) and `Aβ only` (`0.209±0.018, r=0.73`), while `τ only` (`0.082±0.038, r=0.88`) edges slightly lower in KS.
+# - In **HC**, all four variants sit close together (`τ only: 0.169±0.043` vs. `Aβ + τ: 0.196±0.034`, `Homogeneous: 0.232±0.050`, `Aβ only: 0.261±0.056`, `r = 0.73–0.88`) within ~1 SD.
+# - Inspect the `± SD` bars alongside the printed means. Proxy differences vs. `DMF_AD.py` (which uses a biophysically grounded Deco 2014 DMF on constant ADNI HC SC with `M_k^{E,I}` gains rather than `SupHopf` + exponential tau edge disconnection `W_eff`) explain residual HC/MCI differences.
 #
 # The paired figure below places CC-BY **Fig. 2** of Patow et al. (2023) beside our TVB reproduction.
 
@@ -117,6 +120,6 @@ plt.show()
 
 # %% [markdown]
 # ## Key Takeaways & Caveats
-# - **Stage-dependent ablation ordering**: On this synthetic Braak-staged `SupHopf` proxy, `Aβ + τ` uniquely wins **AD** (`0.060±0.017`), with `τ only` (`0.372±0.036`) decisively beating `Aβ only` (`0.869±0.069`), matching Patow et al. (2023) Fig. 2F. In contrast, **`τ only` is lowest in HC (`0.108±0.035`) and MCI (`0.212±0.041`)**, and `Aβ only` (`0.753±0.086`) is `3.55×` worse than `τ only` in MCI.
-# - **Modality-matched fitting & forward BOLD**: Fitting `G_opt` on raw neural FC (`FitProblem`) removes the Balloon–Windkessel modality mismatch and directly feeds `G_opt` into all stage ablations evaluated with `stephan2007_3t` BOLD and `phFCD`.
-# - **Proxy limitations**: Template connectome (`76` ROIs), synthetic protein maps, tau-mediated edge disconnection `W_eff` (added proxy not in the paper), and absence of spatially shuffled null controls explain why MCI and HC deviate from the empirical ADNI results.
+# - **Stage-dependent ablation ordering**: On this synthetic Braak-staged `SupHopf` proxy (`Additive.from_sigma(0.02)`, `dt_ms=20.0`, `G_opt` fit on `Aβ + τ` HC), `Aβ + τ` uniquely wins **AD** (`0.179±0.066, r=0.95`), beats `Homogeneous` and `Aβ only` in **MCI** (`0.131±0.030, r=0.89`), and tracks **HC** tightly (`0.196±0.034, r=0.83`), with `τ only` slightly lower in HC/MCI KS (`0.169`/`0.082`).
+# - **Modality-matched fitting & forward BOLD**: Fitting `G_opt` on raw `Aβ + τ` HC neural FC (`FitProblem`) removes the Balloon–Windkessel modality mismatch and directly feeds `G_opt` into all stage ablations evaluated with exact `TR = 720 ms` (`dt_ms = 20 ms`, zero rounding) `stephan2007_3t` BOLD and `phFCD`.
+# - **Proxy differences vs. `DMF_AD.py`**: Substituting stochastic `SupHopf` + exponential tau disconnection `W_eff` for the paper's `DMF_AD.py` (Deco 2014 dynamic mean-field with `M_k^{E,I}` gains on constant HC SC), plus synthetic protein maps and no shuffled null controls, accounts for residual HC/MCI differences.

@@ -60,16 +60,19 @@ fn zjf_div(a: ZJet2F, b: ZJet2F) -> ZJet2F {
 }
 
 fn zjf_sqrt(a: ZJet2F) -> ZJet2F {
-  let sv: f32 = sqrt(a.v);
-  let d1: f32 = 0.5 / sv;
-  let d2: f32 = -d1 / (2.0 * a.v);
+  let nonpos: bool = a.v <= 0.0;
+  let safe_v: f32 = select(a.v, 1.0, nonpos);
+  let s_safe: f32 = sqrt(safe_v);
+  let sv: f32 = select(s_safe, 0.0, nonpos);
+  let d1: f32 = select(0.5 / s_safe, 0.0, nonpos);
+  let d2: f32 = select(-d1 / (2.0 * safe_v), 0.0, nonpos);
   return ZJet2F(
     sv,
-    d1 * a.de,
-    d1 * a.di,
-    d1 * a.hee + d2 * a.de * a.de,
-    d1 * a.hei + d2 * a.de * a.di,
-    d1 * a.hii + d2 * a.di * a.di
+    select(d1 * a.de, 0.0, nonpos),
+    select(d1 * a.di, 0.0, nonpos),
+    select(d1 * a.hee + d2 * a.de * a.de, 0.0, nonpos),
+    select(d1 * a.hei + d2 * a.de * a.di, 0.0, nonpos),
+    select(d1 * a.hii + d2 * a.di * a.di, 0.0, nonpos)
   );
 }
 
@@ -90,15 +93,17 @@ fn erfc_fast_f32(x: f32) -> f32 {
 fn zjf_erfc(u: ZJet2F) -> ZJet2F {
   let val: f32 = erfc_fast_f32(u.v);
   let u2: f32 = u.v * u.v;
-  let d1: f32 = select(-1.1283791670955126 * exp(-u2), 0.0, u2 > 80.0);
-  let d2: f32 = -2.0 * u.v * d1;
+  let big: bool = u2 > 80.0;
+  let safe_u2: f32 = select(u2, 0.0, big);
+  let d1: f32 = select(-1.1283791670955126 * exp(-safe_u2), 0.0, big);
+  let d2: f32 = select(-2.0 * u.v * d1, 0.0, big);
   return ZJet2F(
     val,
-    d1 * u.de,
-    d1 * u.di,
-    d1 * u.hee + d2 * u.de * u.de,
-    d1 * u.hei + d2 * u.de * u.di,
-    d1 * u.hii + d2 * u.di * u.di
+    select(d1 * u.de, 0.0, big),
+    select(d1 * u.di, 0.0, big),
+    select(d1 * u.hee + d2 * u.de * u.de, 0.0, big),
+    select(d1 * u.hei + d2 * u.de * u.di, 0.0, big),
+    select(d1 * u.hii + d2 * u.di * u.di, 0.0, big)
   );
 }
 
@@ -241,31 +246,37 @@ fn zj_div(a: ZJet2, b: ZJet2) -> ZJet2 {
 }
 
 fn zj_sqrt(a: ZJet2) -> ZJet2 {
-  let sv: fp64 = fp64_sqrt(a.v);
-  let d1: fp64 = fp64_div(FP64_HALF, sv);
-  let d2: fp64 = fp64_neg(fp64_div(d1, fp64_mul(FP64_TWO, a.v)));
+  let nonpos: bool = fp64_le(a.v, FP64_ZERO);
+  let safe_v: fp64 = select(a.v, FP64_ONE, nonpos);
+  let s_safe: fp64 = fp64_sqrt(safe_v);
+  let sv: fp64 = select(s_safe, FP64_ZERO, nonpos);
+  let d1: fp64 = select(fp64_div(FP64_HALF, s_safe), FP64_ZERO, nonpos);
+  let d2: fp64 = select(fp64_neg(fp64_div(d1, fp64_mul(FP64_TWO, safe_v))), FP64_ZERO, nonpos);
   var r: ZJet2;
   r.v = sv;
-  r.de = fp64_mul(d1, a.de);
-  r.di = fp64_mul(d1, a.di);
-  r.hee = fp64_add(fp64_mul(d1, a.hee), fp64_mul(d2, fp64_sq(a.de)));
-  r.hei = fp64_add(fp64_mul(d1, a.hei), fp64_mul(d2, fp64_mul(a.de, a.di)));
-  r.hii = fp64_add(fp64_mul(d1, a.hii), fp64_mul(d2, fp64_sq(a.di)));
+  r.de = select(fp64_mul(d1, a.de), FP64_ZERO, nonpos);
+  r.di = select(fp64_mul(d1, a.di), FP64_ZERO, nonpos);
+  r.hee = select(fp64_add(fp64_mul(d1, a.hee), fp64_mul(d2, fp64_sq(a.de))), FP64_ZERO, nonpos);
+  r.hei = select(fp64_add(fp64_mul(d1, a.hei), fp64_mul(d2, fp64_mul(a.de, a.di))), FP64_ZERO, nonpos);
+  r.hii = select(fp64_add(fp64_mul(d1, a.hii), fp64_mul(d2, fp64_sq(a.di))), FP64_ZERO, nonpos);
   return r;
 }
 
 fn zj_erfc(u: ZJet2) -> ZJet2 {
   let val: fp64 = fp64_erfc(u.v);
+  let u2: fp64 = fp64_sq(u.v);
+  let big: bool = fp64_gt(u2, vec2<f32>(700.0, 0.0));
+  let safe_u2: fp64 = select(u2, FP64_ZERO, big);
   let two_over_sqrt_pi: fp64 = fp64_mul(FP64_TWO, FP64_INV_SQRT_PI);
-  let d1: fp64 = fp64_neg(fp64_mul(two_over_sqrt_pi, fp64_exp(fp64_neg(fp64_sq(u.v)))));
-  let d2: fp64 = fp64_mul(fp64_neg(fp64_mul(FP64_TWO, u.v)), d1);
+  let d1: fp64 = select(fp64_neg(fp64_mul(two_over_sqrt_pi, fp64_exp(fp64_neg(safe_u2)))), FP64_ZERO, big);
+  let d2: fp64 = select(fp64_mul(fp64_neg(fp64_mul(FP64_TWO, u.v)), d1), FP64_ZERO, big);
   var r: ZJet2;
   r.v = val;
-  r.de = fp64_mul(d1, u.de);
-  r.di = fp64_mul(d1, u.di);
-  r.hee = fp64_add(fp64_mul(d1, u.hee), fp64_mul(d2, fp64_sq(u.de)));
-  r.hei = fp64_add(fp64_mul(d1, u.hei), fp64_mul(d2, fp64_mul(u.de, u.di)));
-  r.hii = fp64_add(fp64_mul(d1, u.hii), fp64_mul(d2, fp64_sq(u.di)));
+  r.de = select(fp64_mul(d1, u.de), FP64_ZERO, big);
+  r.di = select(fp64_mul(d1, u.di), FP64_ZERO, big);
+  r.hee = select(fp64_add(fp64_mul(d1, u.hee), fp64_mul(d2, fp64_sq(u.de))), FP64_ZERO, big);
+  r.hei = select(fp64_add(fp64_mul(d1, u.hei), fp64_mul(d2, fp64_mul(u.de, u.di))), FP64_ZERO, big);
+  r.hii = select(fp64_add(fp64_mul(d1, u.hii), fp64_mul(d2, fp64_sq(u.di))), FP64_ZERO, big);
   return r;
 }
 

@@ -42,7 +42,7 @@
 # | Empirical data | HCP resting-state MEG `hctsa` (6,880 features) + 18 PET receptors + 27 microstructural maps (Schaefer-100/400) | Live cached Schaefer-100 `avg_hctsafeat_schaefer100.npy`, `receptor_data_scale100.csv`, `all_microsc_schaefer100.npy` |
 # | Connectome | Schaefer-100 / 400 cortical parcels | TVB bundled `connectivity_68.zip` (DK-68) with **within-hemisphere MNI centroid matching** (`Schaefer_100_centres.txt`, mean distance ≈ 11 mm) |
 # | Dynamics features | Full `hctsa` library + spatial-autocorrelation-preserving spin nulls | TVB `analyzers.spectral` (`compute_welch_psd`, `detrend_one_over_f`, `compute_bandpower`, `compute_peak_frequency`) & `analyzers.complexity` (`compute_spectral_entropy`, `compute_lzc` at 100 Hz) |
-# | Forward model | HCP individual MEG source reconstruction (LCMV) | `monitors.MEG.from_region_gain` (32-sensor Biot-Savart `1/r³` radial-dipole helmet proxy) + `TemporalAverage` |
+# | Forward model | HCP individual MEG source reconstruction (LCMV) | `monitors.MEG.from_region_gain` (32-sensor Biot-Savart `1/r³` tangential-dipole helmet proxy) + `TemporalAverage` |
 
 # %% [markdown]
 # ## 1. Empirical Resting-State MEG `hctsa` vs. PET Receptor & Micro-Architecture Maps (Figs. 1–4)

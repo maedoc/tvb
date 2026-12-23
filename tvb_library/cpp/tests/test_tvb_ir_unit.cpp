@@ -2014,13 +2014,13 @@ TEST(m3a_monitors_afferent_eeg_bold_and_bw) {
     //   raw sensor 0 = 1*2 + 2*5 = 12
     //   raw sensor 1 = 3*2 + 4*5 = 26
     //   raw sensor 2 = 0*2 + 5*5 = 25 (NaN entry zeroed; finite_row_mask[2] = 0)
-    //   ref_val = 0.5*12 + 0.5*26 = 19 (sensor 2 excluded from ref_vec dot!)
-    //   out = {12 - 19, 26 - 19, 25 - 19} = {-7, 7, 6}
+    //   ref_val = 0.5*12 + 0.5*26 = 19 (sensor 2 excluded from ref_vec dot and subtraction!)
+    //   out = {12 - 19, 26 - 19, 25} = {-7, 7, 25}
     CHECK(outs[0].n_emit == 1);
     CHECK(outs[0].n_space == 3);
     CHECK_NEAR(outs[0].data[0], -7.0f, 1e-6);
     CHECK_NEAR(outs[0].data[1], 7.0f, 1e-6);
-    CHECK_NEAR(outs[0].data[2], 6.0f, 1e-6);
+    CHECK_NEAR(outs[0].data[2], 25.0f, 1e-6);
 
     // Also verify usable_sensors = {1, 1, 0} zeroes the entire unusable row.
     {
@@ -2033,7 +2033,7 @@ TEST(m3a_monitors_afferent_eeg_bold_and_bw) {
       CHECK(out_u[0].n_emit == 1);
       CHECK_NEAR(out_u[0].data[0], -7.0f, 1e-6);
       CHECK_NEAR(out_u[0].data[1], 7.0f, 1e-6);
-      CHECK_NEAR(out_u[0].data[2], -19.0f, 1e-6);
+      CHECK_NEAR(out_u[0].data[2], 0.0f, 1e-6);
     }
 
     // With obsnoise: finite and differs from noiseless EEG.

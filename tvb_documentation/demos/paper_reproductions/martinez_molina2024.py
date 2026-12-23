@@ -274,12 +274,14 @@ def compute_empirical_turbulence(
             phases = bandpass_hilbert_phase(ts, tr_s=tr_s)
             r_locals = []
             for l_idx, kern in enumerate(kernels):
-                r_loc = local_kuramoto_order(phases, kern)
+                r_loc = local_kuramoto_order(phases, kern, zero_diagonal=True)
                 r_locals.append(r_loc)
                 turb_mat[s_idx, l_idx] = float(np.std(r_loc))
                 rloc_means[s_idx, l_idx] = float(np.mean(r_loc))
             # Match lam_ref across empirical & simulated TVB information_cascade (same-scale autocorr)
-            ic_lags = information_cascade(phases, dist_mm, lags=(1, 2, 3), lam=lam_ref, is_phase=True)
+            ic_lags = information_cascade(
+                phases, dist_mm, lags=(1, 2, 3), lam=lam_ref, zero_diagonal=True, is_phase=True
+            )
             autocorr_vals[s_idx] = float(np.mean(ic_lags))
             cascade_vals[s_idx] = compute_cross_scale_cascade(r_locals, lags=(1, 2, 3))
             fc_sum += compute_fc(ts)
@@ -326,6 +328,7 @@ def score_hopf_g_sweep(
 ) -> Dict[str, object]:
     """Score simulated ``SupHopf`` traces on amplitude turbulence, cascade, and FC-distance fit."""
     kern = np.exp(-float(lam_ref) * dist_sub)
+    np.fill_diagonal(kern, 0.0)
     turb = np.zeros(len(g_values), dtype=np.float64)
     sync_mean = np.zeros(len(g_values), dtype=np.float64)
     cascade = np.zeros(len(g_values), dtype=np.float64)
@@ -335,8 +338,10 @@ def score_hopf_g_sweep(
         ts = np.asarray(traces_x[idx], dtype=np.float64)
         phases = bandpass_hilbert_phase(ts, tr_s=tr_s)
         turb[idx] = amplitude_turbulence(phases, kern, is_phase=True)
-        sync_mean[idx] = float(np.mean(local_kuramoto_order(phases, kern)))
-        cascade[idx] = float(np.mean(information_cascade(phases, dist_sub, lags=(1, 2, 3), lam=lam_ref, is_phase=True)))
+        sync_mean[idx] = float(np.mean(local_kuramoto_order(phases, kern, zero_diagonal=True)))
+        cascade[idx] = float(
+            np.mean(information_cascade(phases, dist_sub, lags=(1, 2, 3), lam=lam_ref, zero_diagonal=True, is_phase=True))
+        )
         fc_sim = compute_fc(ts)
         centers, curve = compute_fc_distance_curve(fc_sim, dist_sub)
         fc_curves.append(curve)

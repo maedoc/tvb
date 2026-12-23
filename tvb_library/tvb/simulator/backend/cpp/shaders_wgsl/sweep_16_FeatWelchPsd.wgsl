@@ -173,12 +173,28 @@ fn main(
 
           for (var seg: u32 = 0u; seg < n_seg; seg += 1u) {
             let off0: u32 = seg * step;
+            // Per-segment constant mean detrending matching CPU WelchPlan (detrend_mean = true).
+            var sum_p: fp64 = FP64_ZERO;
+            for (var i: u32 = ltid; i < M; i += 64u) {
+              sum_p = fp64_add(sum_p, fp64_from_float(mf_f32(ts_off + off0 + i)));
+            }
+            s_re[ltid] = sum_p;
+            workgroupBarrier();
+            for (var stride: u32 = 32u; stride > 0u; stride >>= 1u) {
+              if (ltid < stride) {
+                s_re[ltid] = fp64_add(s_re[ltid], s_re[ltid + stride]);
+              }
+              workgroupBarrier();
+            }
+            let seg_mean: fp64 = fp64_div(s_re[0], fp64_from_int(i32(M)));
+            workgroupBarrier();
+
             if (is_pow2) {
               for (var i: u32 = ltid; i < L; i += 64u) {
                 let br: u32 = bit_reverse_u(i, log_n);
                 var val: fp64 = FP64_ZERO;
                 if (i < M) {
-                  let xv: fp64 = fp64_from_float(mf_f32(ts_off + off0 + i));
+                  let xv: fp64 = fp64_sub(fp64_from_float(mf_f32(ts_off + off0 + i)), seg_mean);
                   val = fp64_mul(xv, st_fp64(hann_off + i * 2u));
                 }
                 s_re[br] = val;
@@ -197,7 +213,7 @@ fn main(
                 var ar: fp64 = FP64_ZERO;
                 var ai: fp64 = FP64_ZERO;
                 if (i < M) {
-                  let xv: fp64 = fp64_from_float(mf_f32(ts_off + off0 + i));
+                  let xv: fp64 = fp64_sub(fp64_from_float(mf_f32(ts_off + off0 + i)), seg_mean);
                   let wv: fp64 = fp64_mul(xv, st_fp64(hann_off + i * 2u));
                   ar = fp64_mul(wv, st_fp64(chirp_re_off + i * 2u));
                   ai = fp64_mul(wv, st_fp64(chirp_im_off + i * 2u));

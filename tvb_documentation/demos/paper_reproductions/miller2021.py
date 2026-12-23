@@ -220,15 +220,24 @@ def _fetch_real_miller2021() -> Dict[str, object]:
         stim_destrieux.append(d_lbl)
     ep_stack = np.stack(all_ep, axis=0)
     tgt_i = _pick_target_contact(ep_stack, t_ms, ch_names, stim_indices)
+    tgt_name = ch_names[tgt_i]
+    # Explicit channel-name alignment lookup against electrodes.tsv instead of assuming matching order.
+    if tgt_name in name_to_idx:
+        elec_i = name_to_idx[tgt_name]
+    else:
+        raise ValueError(
+            f"BrainVision target channel {tgt_name!r} not found in electrodes.tsv "
+            f"(available count={len(elecs)})"
+        )
     return {
         "ccep_matrix": ep_stack[:, tgt_i, :],
         "times_ms": t_ms,
         "stim_sites": stim_names,
         "stim_mni": np.stack(stim_mni, axis=0),
         "stim_destrieux": stim_destrieux,
-        "target_name": ch_names[tgt_i],
-        "target_mni": elecs[tgt_i]["xyz"],
-        "target_destrieux": str(elecs[tgt_i].get("label", "n/a")).strip(),
+        "target_name": tgt_name,
+        "target_mni": elecs[elec_i]["xyz"],
+        "target_destrieux": str(elecs[elec_i].get("label", "n/a")).strip(),
         "n_electrodes_total": len(elecs),
         "bytes_downloaded": total_bytes,
         "is_synthetic": False,

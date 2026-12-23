@@ -50,9 +50,14 @@ def sampen(y, m=2, r=None, qse=False, taus=1, info=False,
     Currently, the implementation is lazy and expects or coerces scale factors
     to integer values.
 
-    With qse=True (default) the probability p is normalized for the value
-    of r, giving the quadratic sample entropy, such that results from different
-    values of r can be meaningfully compared (ref 2).
+    With qse=False (default), standard sample entropy ``-log(p)`` is returned.
+    With qse=True, the probability p is normalized by ``2 * r``, giving the
+    quadratic sample entropy such that results from different values of r can
+    be meaningfully compared (ref 2).
+
+    When template match count ``c1 == 0``, ``p`` and ``e`` are returned as
+    ``numpy.nan`` without raising a divide-by-zero warning. When ``c1 > 0`` and
+    ``c2 == 0``, ``p`` is ``0.0`` and ``e`` is ``numpy.inf``.
 
     ref 1: Costa, M., Goldberger, A. L., and Peng C.-K. (2002) Multiscale Entropy
             Analysis of Complex Physiologic Time Series. Phys Rev Lett 89 (6).
@@ -68,8 +73,13 @@ def sampen(y, m=2, r=None, qse=False, taus=1, info=False,
     """
 
     # if multiple scales given, run on each
-    if type(taus) in (list, numpy.ndarray):
-        return numpy.array([sampen(y, m=m, r=r, qse=qse, taus=int(tau)) for tau in taus])
+    if isinstance(taus, (list, tuple, numpy.ndarray)):
+        results = [
+            sampen(y, m=m, r=r, qse=qse, taus=int(tau), info=info,
+                   tile=tile, na=na, abs=abs, log=log, r_=r_)
+            for tau in taus
+        ]
+        return results if info else numpy.array(results)
 
     # helper function to reformat arrays for matching
     subseq = lambda y, n: y[tile(r_[0:n], (y.size - n + 1, 1)) + r_[0:y.size - n + 1][:, na]]
@@ -99,8 +109,15 @@ def sampen(y, m=2, r=None, qse=False, taus=1, info=False,
     if c2 < 5:
         print("m+1 template match count is low, %d < 5" % c2)
 
-    p = c2 * 1.0 / c1
-    e = -log(p / (2 * r) if qse else p)
+    if c1 == 0:
+        p = numpy.nan
+        e = numpy.nan
+    elif c2 == 0:
+        p = 0.0
+        e = numpy.inf
+    else:
+        p = c2 * 1.0 / c1
+        e = -log(p / (2 * r) if qse else p)
 
     if info:
         return e, p, c2, c1

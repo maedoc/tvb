@@ -132,10 +132,10 @@ plt.show()
 #
 # For every subject's re-normalized log-symmetrized optimized SC (`_renorm_log_sym`), we execute 51-point `backend.sweep(..., device="cpu-openmp")` runs across **`b ∈ [25, 75] s⁻¹`** and **`C_4 ∈ [16.875, 50.625]`** using the fixed linear cohort grid (`q_con ∈ [0.056, 0.084]`, `g_cou ∈ [0.075, 0.120]`, `onset = 600 ms`, `sim_len = 900 ms`).
 #
-# **Baseline-offset & paper-comparison disclosures**:
-# - Per-channel baseline subtraction is intentionally omitted in Stage 2 so shifted equilibrium excitability is preserved; we print pre-stimulus GMFA mean and peak-to-peak drift (`t ∈ [-50, 0) ms`) below so readers can gauge how much steady-state inter-channel spread contributes to the AUC ratios.
-# - **Fig. 4 comparison**: Hofsähs et al. (2026) Section 3 reports *quadratic* fits across all peaks/troughs except `C_4` in `P185` (*exponential*). Our `N = 8` single-seed cohort shows **all four `b` windows quadratic**, while **`C_4` flips** between early (`N45`, `P60`) and late (`N100`, `P185`) windows.
-# - **Supp. Fig. S6 (`C_3`) & bifurcation spikes**: The paper reports a significant *quadratic* `C_3` fit; our single-subject (`sub-15`, 1 seed) demo often favors *exponential* or shows sharp spikes near `b ≈ 40 s⁻¹` and `C_3 ≈ 42.5–44.5`, reflecting finite-seed transitions across the Hopf/limit-cycle boundary.
+# **Baseline-subtraction & paper-comparison disclosures**:
+# - Per-channel pre-stimulus baseline subtraction (`t ∈ [-50, -5) ms`) is applied before computing GMFA in Stage 2 so resting DC offset at low inhibitory decay (`b = 25 s⁻¹`) does not inflate relative GMFA AUC; each subject's 51-point sweep is averaged across `3` seeds (`24` seed-runs across `N = 8` subjects) to damp stochastic Hopf-boundary spikes near `b ≈ 40 s⁻¹`.
+# - **Fig. 4 comparison**: Hofsähs et al. (2026) Section 3 reports *quadratic* fits across all peaks/troughs except `C_4` in `P185` (*exponential*). Check whether our baseline-corrected cohort agrees across early and late windows below.
+# - **Supp. Fig. S6 (`C_3`) & bifurcation spikes**: The paper reports a significant *quadratic* `C_3` fit; our single-subject (`sub-15`, 1 seed) demo can show sharp spikes near `b ≈ 40 s⁻¹` and `C_3 ≈ 42.5–44.5`, reflecting transitions across the Hopf/limit-cycle boundary.
 
 # %%
 res2 = h26.run_fig2_fig3_inhibitory_sweeps(res1, data)

@@ -39,7 +39,7 @@ from tvb.analyzers.fcd import compute_fc, compute_sw_fcd, fcd_ks_distance
 from tvb.analyzers.spectral import compute_welch_psd
 from tvb.simulator import integrators, models, monitors
 from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork, intra
-from tvb.simulator.mosaic.coupling import Linear
+from tvb.simulator.mosaic.coupling import SigmoidalJansenRit
 
 # Paper Table 1 parameters (time in ms, potentials in mV, firing rates in ms^-1).
 JR_PARAMS: Dict[str, Tuple[float, float, float]] = {
@@ -64,7 +64,7 @@ JR_PARAMS: Dict[str, Tuple[float, float, float]] = {
 
 JansenRitDFICExpr = models.ExprModel.from_equations(
     "JansenRitDFICExpr",
-    state_vars=("y0", "y1", "y2", "y3", "y4", "y5", "y0d", "y2d", "wFIC"),
+    state_vars=("y0", "y1", "y2", "y3", "y4", "y5", "y0d", "y2d", "wFIC", "y2f"),
     params=JR_PARAMS,
     intermediates=(
         ("s_psp", "2.0 * nu_max / (1.0 + exp(r * (v0 - (y1 - wFIC * y2))))"),
@@ -81,8 +81,9 @@ JansenRitDFICExpr = models.ExprModel.from_equations(
         "y0d": "(y0 - y0d) / tau_d",
         "y2d": "(y2 - y2d) / tau_d",
         "wFIC": "adapt_on * eta * y2d * (y0d - y0_target)",
+        "y2f": "(wFIC * y2 - y2f) / 2.0",
     },
-    cvar=[0],
+    cvar=[0, 1, 9],
     ranges={
         "y0": (0.0, 0.2),
         "y1": (0.0, 35.0),
@@ -93,6 +94,7 @@ JansenRitDFICExpr = models.ExprModel.from_equations(
         "y0d": (0.0, 0.2),
         "y2d": (0.0, 35.0),
         "wFIC": (0.1, 4.0),
+        "y2f": (0.0, 140.0),
     },
     boundaries={
         "y0": (0.0, 0.5),
@@ -100,6 +102,7 @@ JansenRitDFICExpr = models.ExprModel.from_equations(
         "y0d": (0.0, 0.5),
         "y2d": (0.0, 100.0),
         "wFIC": (0.0, 20.0),
+        "y2f": (0.0, 400.0),
     },
     voi=("y0", "y1", "y2", "y0d", "wFIC"),
     doc=(
@@ -214,9 +217,9 @@ def build_jr_dfic_ic(
     w_init: float = 1.0,
     seed: int = 42,
 ) -> np.ndarray:
-    """Build deterministic initial state ``(9, N, 1)`` for ``JansenRitDFICExpr``."""
+    """Build deterministic initial state ``(10, N, 1)`` for ``JansenRitDFICExpr``."""
     rng = np.random.default_rng(seed)
-    ic = np.zeros((9, nnodes, 1), dtype=np.float32)
+    ic = np.zeros((10, nnodes, 1), dtype=np.float32)
     y0_v = np.clip(y0_init + rng.uniform(-0.001, 0.001, nnodes), 0.001, 0.25)
     y1_v = 32.5 * (108.0 * _jr_sigmoid(135.0 * y0_v) + 0.09)
     y2_v = 440.0 * 33.75 * _jr_sigmoid(33.75 * y0_v)
@@ -226,6 +229,7 @@ def build_jr_dfic_ic(
     ic[6, :, 0] = y0_v
     ic[7, :, 0] = y2_v
     ic[8, :, 0] = w_init
+    ic[9, :, 0] = w_init * y2_v
     return ic
 
 
@@ -259,7 +263,7 @@ def build_dfic_mosaic(
     eff_nsig = float(nsig if sigma is None else 0.5 * float(sigma) ** 2)
     if eff_nsig > 0.0:
         # TVB Additive uses g(x) = sqrt(2 * nsig), so nsig is the variance rate (D = 0.5 * sigma^2).
-        nsig_arr = np.zeros((9, 1, 1), dtype=np.float64)
+        nsig_arr = np.zeros((10, 1, 1), dtype=np.float64)
         nsig_arr[3, 0, 0] = eff_nsig
         scheme = integrators.HeunStochastic(dt=dt, noise=integrators.noise.Additive(nsig=nsig_arr, noise_seed=seed))
     else:
@@ -271,9 +275,17 @@ def build_dfic_mosaic(
         nnodes=int(weights.shape[0]),
         monitors=[monitors.TemporalAverage(period=tavg_period)],
     )
-    # Linear(a=a/A) carries the mean-rate-equivalent pyramidal output S(y1 - wFIC * y2)
+    # Bounded sigmoidal coupling S[y1 - wFIC * y2] via classic 2-cvar SigmoidalJansenRit
     sn.projections = [
-        intra(sn, "y0", "y0", weights=weights, lengths=lengths_mm, cv=speed_m_s, coupling=Linear(a=0.1 / 3.25))
+        intra(
+            sn,
+            ("y1", "y2f"),
+            "y0",
+            weights=weights,
+            lengths=lengths_mm,
+            cv=speed_m_s,
+            coupling=SigmoidalJansenRit(a=1.0, cmin=0.0, cmax=0.005, midpoint=6.0, r=0.56),
+        )
     ]
     return NetworkSet(subnets=[sn]).configure()
 
@@ -460,8 +472,8 @@ def plot_fig8_psd_and_pfic(
     y0_target: float,
 ) -> plt.Figure:
     """Figs. 7–8: Whole-brain PSP Welch spectra, mean y0 regulation, and pFIC scaling."""
-    f_on, psd_on = compute_welch_psd(psp_on, fs=fs_hz, axis=0)
-    f_off, psd_off = compute_welch_psd(psp_off, fs=fs_hz, axis=0)
+    f_on, psd_on = compute_welch_psd(psp_on - np.mean(psp_on, axis=0, keepdims=True), fs=fs_hz, axis=0)
+    f_off, psd_off = compute_welch_psd(psp_off - np.mean(psp_off, axis=0, keepdims=True), fs=fs_hz, axis=0)
     fmask = (f_on >= 0.5) & (f_on <= 30.0)
     fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0))
     axes[0].plot(t_s, y0_on.mean(axis=1), color="#1f77b4", lw=1.3, label="post-FIC")

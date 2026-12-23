@@ -133,8 +133,9 @@ plt.show()
 # We sweep the **hyperdirect (`MMC → STN`)** and **pallidosubthalamic (`GPe → STN`)** coupling scales
 # around the fitted Parkinsonian operating point, then run closed-loop cortical (`MMC`) stimulation
 # phase-locked to ongoing beta-band (14–26 Hz) activity sensed in `STN` across 8 target phases $\phi^*$
-# (wrapped cleanly to `360°`). Note that `filtfilt` + endpoint `hilbert` is a non-causal proxy updated
-# every `5 ms` (~36° at 20 Hz beta).
+# (wrapped cleanly to `360°`) using a **causal** 2nd-order IIR biquad bandpass resonator (`14–26 Hz`)
+# with instantaneous derivative phase estimation and perturbative `stim_amp = 0.20` (avoiding the
+# nonlinear overdrive seen at `stim_amp = 1.0` where all phases amplify).
 
 # %%
 euler_base = w22._simulate_cbgt_euler_with_stim(params, t_end_s=4.0, target_phase=None, seed=42)
@@ -153,7 +154,7 @@ print(
     f"{pw_res['beta_pow'].max() / (pw_res['beta_pow'].min() + 1e-18):.2f}x"
 )
 
-pl_res = w22.run_phase_locked_stim_sweep(params, n_phases=8, stim_amp=1.0, seed=42)
+pl_res = w22.run_phase_locked_stim_sweep(params, n_phases=8, stim_amp=0.20, seed=42)
 pct_delta = (pl_res["rel_beta"] - 1.0) * 100.0
 best_i = int(np.argmin(pct_delta))
 worst_i = int(np.argmax(pct_delta))

@@ -1235,7 +1235,9 @@ CompiledProjection compile_projection(
             pout.coupling_params.begin());
   if (pin.coupling_kind == CouplingKind::Kuramoto &&
       pin.coupling_params.size() == 1u) {
-    pout.coupling_params[1] = 1.0f / static_cast<float>(n_csr_cols);
+    // Classic TVB Kuramoto inv_N defaults to 1 / n_src_cvars (not 1 / n_csr_cols).
+    pout.coupling_params[1] =
+        1.0f / static_cast<float>(std::max<size_t>(1u, pin.channels.size()));
   }
 
   const size_t mm_len = detail::checked_mul(
@@ -1281,11 +1283,12 @@ CompiledProjection compile_projection(
           "compile_network: channel target_scale must be finite");
     }
     int resolved_tgt_state = ch.tgt_state_cvar;
-    if (resolved_tgt_state < 0) {
-      resolved_tgt_state = 0;
-    } else if (resolved_tgt_state >= tgt.n_svar) {
+    if (resolved_tgt_state < -1 || resolved_tgt_state >= tgt.n_svar) {
       throw std::out_of_range(
           "compile_network: channel tgt_state_cvar out of range");
+    }
+    if (resolved_tgt_state < 0) {
+      resolved_tgt_state = 0;  // Default sentinel -1 maps to state variable 0.
     }
     for (int scv : ch.src_cvars) {
       if (scv < 0 || scv >= src.n_svar) {

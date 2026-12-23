@@ -904,8 +904,16 @@ def plot_waves_bold_and_spectrum(
         if wl_mm.min() - 1e-6 <= target_wl <= wl_mm.max() + 1e-6:
             m_pos = int(np.argmin(np.abs(wl_mm - target_wl))) + 2
             ax_pow.axvline(m_pos, ls="--", lw=0.8, color="0.45")
-            y_txt = 0.24 if idx_m % 2 == 0 else 0.14
-            ax_pow.text(m_pos - 2, y_txt, f"~{wl_mm[m_pos - 2]:.0f} mm", rotation=90, va="top", ha="right", fontsize=6.5)
+            ax_pow.text(
+                m_pos - 2,
+                0.96,
+                f"~{wl_mm[m_pos - 2]:.0f} mm",
+                transform=ax_pow.get_xaxis_transform(),
+                rotation=90,
+                va="top",
+                ha="right",
+                fontsize=6.5,
+            )
     ax_pow.set(xlabel="Mode", ylabel="Normalized power", title="Wavelength spectrum", ylim=(1e-5, 0.45))
     ax_pow.grid(alpha=0.25)
 

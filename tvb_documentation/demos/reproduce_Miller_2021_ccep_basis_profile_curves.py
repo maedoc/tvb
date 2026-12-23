@@ -129,11 +129,12 @@ def _sim_tgt_trace(src_idx: int, amp: float) -> tuple:
         connectivity=conn,
         weight=w,
     )
+    # Subcritical damped Jansen-Rit working point yielding N1/N2 BPCs rather than growing 10 Hz ringing.
     mdl = models.JansenRit(
         A=np.array([3.25]),
         B=np.array([22.0]),
-        a=np.array([0.10]),
-        b=np.array([0.05]),
+        a=np.array([0.15]),
+        b=np.array([0.08]),
         v0=np.array([6.0]),
         mu=np.array([0.22]),
         variables_of_interest=("y1", "y2"),
@@ -142,7 +143,7 @@ def _sim_tgt_trace(src_idx: int, amp: float) -> tuple:
     sim = simulator.Simulator(
         model=mdl,
         connectivity=conn,
-        coupling=coupling.SigmoidalJansenRit(a=np.array([15.0])),
+        coupling=coupling.SigmoidalJansenRit(a=np.array([10.0])),
         integrator=integrators.HeunDeterministic(dt=dt),
         monitors=(mon,),
         stimulus=stimulus,

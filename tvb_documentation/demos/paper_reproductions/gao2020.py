@@ -219,16 +219,35 @@ def fit_population_knees(
 
 def _parcel_hierarchy_score(label: str, ap_coord: float) -> float:
     low = label.lower()
-    if any(k in low for k in ("peric", "cunea", "lingu", "locc", "postcentral", "precentral", "transv")):
+    if any(k in low for k in (
+        "pericalcarine", "cuneus", "lingual", "lateraloccipital",
+        "postcentral", "precentral", "transversetemporal",
+    )):
         base = 0.0
-    elif any(k in low for k in ("precun", "spar", "ipar", "supr", "paracentral", "isth")):
+    elif any(k in low for k in (
+        "precuneus", "superiorparietal", "inferiorparietal",
+        "supramarginal", "paracentral", "isthmuscingulate",
+    )):
         base = 0.35
-    elif any(k in low for k in ("mtemp", "stemp", "itemp", "fusif", "bank")):
+    elif any(k in low for k in (
+        "middletemporal", "superiortemporal", "inferiortemporal",
+        "fusiform", "bankssts",
+    )):
         base = 0.55
-    elif any(k in low for k in ("entor", "parah", "tpol", "insul", "orbi", "fpol")):
+    elif any(k in low for k in (
+        "caudalanteriorcingulate", "caudalmiddlefrontal",
+        "parsopercularis", "parsorbitalis", "parstriangularis",
+        "posteriorcingulate", "rostralanteriorcingulate",
+        "rostralmiddlefrontal", "superiorfrontal",
+    )):
+        base = 0.65
+    elif any(k in low for k in (
+        "entorhinal", "parahippocampal", "temporalpole", "insula",
+        "lateralorbitofrontal", "medialorbitofrontal", "frontalpole",
+    )):
         base = 0.90
     else:
-        base = 0.65
+        raise ValueError(f"Unmatched DK-68 region label in _parcel_hierarchy_score: {label!r}")
     # TVB connectivity_68.zip stores Anterior->Posterior along centres[:, 0] (frontal~40, occipital~173).
     ap_norm = np.clip((180.0 - ap_coord) / 150.0, 0.0, 1.0)
     return 0.65 * base + 0.35 * float(ap_norm)
@@ -236,6 +255,7 @@ def _parcel_hierarchy_score(label: str, ap_coord: float) -> float:
 
 def build_dk68_hierarchy_proxy(labels: np.ndarray, centres: np.ndarray) -> np.ndarray:
     """Return normalized ``[0, 1]`` sensory-to-transmodal hierarchy score on DK-68."""
+    assert len(labels) == 68, f"Expected 68 DK-68 labels, got {len(labels)}"
     raw = np.array(
         [_parcel_hierarchy_score(str(lab), float(centres[i, 0])) for i, lab in enumerate(labels)],
         dtype=np.float64,

@@ -38,9 +38,9 @@
 # |---|---|---|
 # | Mean-field model | TVB-AdEx 2nd-order (EBRAINS showcase) | Native TVB C++ `models.ZerlautAdaptationSecondOrder` |
 # | Connectome | 68-region human DTI | Bundled TVB `connectivity_76.zip` + 62-ch average-ref EEG leadfield |
-# | Integrator / coupling | `dt = 0.1 ms` | `dt = 0.25 ms` (spont/evoked), `G = 0.008` (PFP-free working point) |
+# | Integrator / coupling | `dt = 0.1 ms` | `dt = 0.25 ms` (spont/evoked), `G = 0.040` (PFP-free with full-horizon IC) |
 # | Perturbation | Square-wave firing-rate input (`0.01, 0.1, 1.0 Hz`, 50 ms) | `PulseTrain` ($\tau=8\;\text{ms}$) on `dE/dt`: `0.00015, 0.00025, 0.00035 kHz/ms` (`~1.2, 2.0, 2.8 Hz` integrated jump) at `rPMCDL` |
-# | Complexity | Casali (2013) `PCI` (`40` trials; `20` for PCI) | `tvb.analyzers.complexity.compute_pcist` (Comolatti et al., 2019), `8` trials (mid) / `4` trials (low, high) |
+# | Complexity | Casali (2013) `PCI` (`40` trials; `20` for PCI) | `tvb.analyzers.complexity.compute_pcist` (Comolatti et al., 2019), `12` trials per condition (summed 62-ch EEG gain) |
 # | Reference figure | Frontiers Fig. 7 (CC-BY 4.0) | Paired comparison with `Goldman_2023_ref_fig.jpg` |
 
 # %% [markdown]
@@ -155,7 +155,7 @@ plt.show()
 # - **Comolatti (2019) `PCIst`**: computed via `tvb.analyzers.complexity.compute_pcist` on both trial-averaged and single-trial average-referenced 62-channel EEG. Any trial exceeding `150 Hz` is counted and excluded from averaging.
 
 # %%
-pert = g23.run_perturbation_and_pcist(env, n_trials=8, coupling_a=g23.DEFAULT_COUPLING_A)
+pert = g23.run_perturbation_and_pcist(env, n_trials=12, coupling_a=g23.DEFAULT_COUPLING_A)
 for be in pert["b_values"]:
     n_ign = int(np.isfinite(pert["ign_maps"][be]).sum())
     med_mid = float(np.median(pert["pci_results"]["mid"][be]))
@@ -189,6 +189,6 @@ plt.show()
 
 # %% [markdown]
 # ## Key Takeaways
-# - **PFP-free working point (`G = 0.008`)**: Reducing global coupling slightly from `0.010` to `0.008` and using `0.00015 / 0.00025 / 0.00035 kHz/ms` pulses keeps spontaneous and evoked `rPMCDL` responses in the physiological range with zero (or explicitly excluded and reported) `193 Hz` PFP explosions.
-# - **Single-parameter sleep–wake transition**: Increasing $b_e$ from `0` to `60 pA` shifts firing from steady AI wakefulness to Up–Down slow waves with the exact `1–3 Hz` PSD power ratio printed above and modest PLI increase (`FC` remains weak at `G = 0.008` on `connectivity_76.zip` compared to Goldman et al.'s `connectivity_68` setup).
-# - **Perturbational complexity & inverted ignition count**: Trial-averaged and single-trial median `PCIst` values (computed with `tvb.analyzers.complexity.compute_pcist` across `n=8` mid-amplitude and `n=4` low/high trials) are reported explicitly per condition above. Notably, at `G = 0.008` on `connectivity_76.zip`, the matched-seed `|ΔE| > 0.01 Hz` **ignition count is inverted relative to Goldman et al. (2023) Fig. 7B–C**: **`Wake` recruits only `1/76 ROIs`** (the stimulated `rPMCDL` node itself) versus **`SWS` `18/76 ROIs`** (`b_e = 20: 25/76`, `b_e = 40: 24/76`), because weak coupling limits sustained Wake propagation while SWS Up-state phase shifts produce sparse supra-threshold differences even as Wake `PCIst` remains highest (`18.04`).
+# - **PFP-free working point (`G = 0.040` with full-horizon IC)**: Broadcasting initial conditions across the full delay horizon (`history.n_time`, avoiding random `[0, 250 Hz]` buffer fill) and aggregating surface EEG gain via `.sum(axis=1)` yields `0` PFP escapes across all `b_e ∈ {0, 20, 40, 60} pA`.
+# - **Single-parameter sleep–wake transition**: Increasing $b_e$ from `0` to `60 pA` shifts firing from steady AI wakefulness to Up–Down slow waves with the exact `1–3 Hz` PSD power ratio printed above.
+# - **Evoked wave propagation & `PCIst`**: Trial-averaged (`n = 12`) and single-trial median `PCIst` values and ignited ROI counts are printed above; raising `G` from `0.008` to `0.040` increases Wake recruitment dramatically (`1/76 → ~24/76 ROIs`), while `b_e > 0` spontaneous Up-state phase shifts can still inflate sparse supra-threshold difference counts relative to Wake.

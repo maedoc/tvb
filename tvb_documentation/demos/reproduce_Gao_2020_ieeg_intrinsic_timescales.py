@@ -94,12 +94,15 @@ z_model = models.ZerlautAdaptationSecondOrder(
     tau_i=np.full(n_nodes, 5.0),
     variables_of_interest=("E",),
 )
+# Drive only ou_drift (index 7) with stochastic noise; never inject white noise into variances C_ee, C_ei, C_ii
+NSIG_OU_ONLY = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1e-3], dtype=np.float64)
+
 ctx_sn = Subnetwork(
     name="ctx",
     model=z_model,
     scheme=integrators.EulerStochastic(
         dt=0.5,
-        noise=integrators.noise.Additive(nsig=np.array([1e-3]), noise_seed=42),
+        noise=integrators.noise.Additive(nsig=NSIG_OU_ONLY, noise_seed=42),
     ),
     nnodes=n_nodes,
     monitors=[monitors.TemporalAverage(period=2.0)],
@@ -161,7 +164,7 @@ for i, dt_slope in enumerate(sweep_slopes):
         model=m_i,
         scheme=integrators.EulerStochastic(
             dt=0.5,
-            noise=integrators.noise.Additive(nsig=np.array([1e-3]), noise_seed=42 + i),
+            noise=integrators.noise.Additive(nsig=NSIG_OU_ONLY, noise_seed=42 + i),
         ),
         nnodes=n_nodes,
         monitors=[monitors.TemporalAverage(period=2.0)],

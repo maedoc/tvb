@@ -443,7 +443,7 @@ def _simulate_cbgt_euler_with_stim(
     a_ms[3, 0] *= hd_scale
     a_ms[3, 2] *= ps_scale
     a_s = a_ms * 1000.0
-    lag = np.ceil(np.asarray(params["d_ms"], dtype=np.float64) * 1e-3 / dt_s).astype(int)
+    lag = np.round(np.asarray(params["d_ms"], dtype=np.float64) * 1e-3 / dt_s).astype(int)
     t_s = [np.asarray(ti) * 1e-3 for ti in params["t_ms"]]
     g_s = [np.asarray(gi) * 1000.0 for gi in params["g_ms"]]
     rz_ext = np.asarray(params["rz_ext"], dtype=np.float64)
@@ -461,16 +461,30 @@ def _simulate_cbgt_euler_with_stim(
     dt_ms = dt_s * 1000.0
     nsig_w = c_gain * (50.0 * noise_scale)
     dw_noise = rng.standard_normal((buf + nt, 6)) * (1000.0 * np.sqrt(2.0 * nsig_w * dt_ms))
-    b_filt, a_filt = butter(3, [14.0 / 500.0, 26.0 / 500.0], btype="band")
+    # Causal 2nd-order IIR biquad bandpass resonator (14-26 Hz) stepped sample-by-sample at 2 kHz
+    # with derivative-based instantaneous phase (replaces non-causal filtfilt + endpoint hilbert).
+    sos_bp = butter(2, [14.0 / (0.5 / dt_s), 26.0 / (0.5 / dt_s)], btype="band", output="sos")
+    zf_bp = np.zeros((sos_bp.shape[0], 2), dtype=np.float64)
+    y_bp_prev = 0.0
+    y_bp_prev2 = 0.0
+    omega_beta = 2.0 * np.pi * 20.0
     stim_mmc = 0.0
-    upd_steps = max(1, int(0.005 / dt_s))  # update phase estimate every 5 ms (~36° at 20 Hz beta)
-    hist_steps = int(0.300 / dt_s)
+    warmup_steps = int(0.300 / dt_s)
 
     for k in range(buf, buf + nt - 1):
-        if target_phase is not None and k > buf + hist_steps and (k - buf) % upd_steps == 0:
-            stn_win = x[12, k - hist_steps : k : 2]
-            phase_now = float(np.angle(hilbert(filtfilt(b_filt, a_filt, stn_win - stn_win.mean())))[-1])
-            stim_mmc = (stim_amp * 1000.0) * float(np.cos(np.angle(np.exp(1j * (phase_now - target_phase)))))
+        val_bp = x[12, k]
+        for s_i in range(sos_bp.shape[0]):
+            b0, b1, b2, _, a1, a2 = sos_bp[s_i]
+            v_bp = val_bp - a1 * zf_bp[s_i, 0] - a2 * zf_bp[s_i, 1]
+            val_bp = b0 * v_bp + b1 * zf_bp[s_i, 0] + b2 * zf_bp[s_i, 1]
+            zf_bp[s_i, 1] = zf_bp[s_i, 0]
+            zf_bp[s_i, 0] = v_bp
+        if target_phase is not None and k > buf + warmup_steps:
+            dy_bp = (val_bp - y_bp_prev2) / (2.0 * dt_s)
+            phase_now = float(np.arctan2(-dy_bp / omega_beta, val_bp))
+            stim_mmc = (stim_amp * 1000.0) * float(np.cos(phase_now - target_phase))
+        y_bp_prev2 = y_bp_prev
+        y_bp_prev = val_bp
         u = _cbgt_extrinsic_drive(x, k, a_s, lag, rz_ext, eff)
         x[:, k + 1] = x[:, k] + dt_s * _cbgt_rhs(x[:, k], u, stim_mmc, t_s, g_s, rz_int, x0s)
         # Inject noise into velocity slots matching mosaic (MMC mp/dp + all BG/THAL w slots)
@@ -581,6 +595,14 @@ def plot_pathway_and_stim_results(
     axes[0].set_title("HD × PS Sweep (log10 STN beta)")
     axes[0].set_xlabel("Hyperdirect (MMC→STN) scale")
     axes[0].set_ylabel("Pallidosubthalamic (GPe→STN) scale")
+    hd_pct = float((pw["beta_pow"][len(pw["ps_vals"]) // 2, -1] / max(pw["beta_pow"][len(pw["ps_vals"]) // 2, 0], 1e-18) - 1.0) * 100.0)
+    ps_ratio = float(pw["beta_pow"][-1, len(pw["hd_vals"]) // 2] / max(pw["beta_pow"][0, len(pw["hd_vals"]) // 2], 1e-18))
+    axes[0].text(
+        0.03, 0.04,
+        f"Δ across HD: {hd_pct:+.1f}%\nPS ratio: {ps_ratio:.1f}×",
+        transform=axes[0].transAxes, fontsize=7.5, color="white",
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="black", alpha=0.55),
+    )
     fig.colorbar(im, ax=axes[0], shrink=0.85)
 
     ph_deg = np.rad2deg(pl["phases"])

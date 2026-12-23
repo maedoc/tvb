@@ -89,7 +89,7 @@ plt.show()
 #
 # We call `by.run_fig5_bifurcation_analysis()`, which runs `backend.sweep` across 19 values of $\kappa_v \in [0.2, 2.0]$ to trace the limit-cycle min/max envelope above the supercritical Hopf bifurcation ($\kappa_v \approx 1.0$), alongside exact 4×4 Jacobian eigenvalue stability (fixed points solved globally via the exact quartic in $V$) and two-parameter $(\kappa_v, \eta_0)$ Hopf loci for $\gamma \in \{0.3, 0.5, 0.7\}$.
 #
-# > **Scale note vs. paired Fig. 5a**: Our steady-state firing rate ($R_{\mathrm{fp}} \approx 0.022\text{ ms}^{-1}$, LC max $\approx 0.204\text{ ms}^{-1}$) is consistent with the synaptic trace $U \approx 0.022$ in Fig. 3 (Eqs. 3–4 with $\tau = 15$ ms), whereas printed Fig. 5a in Byrne et al. (2022) displays values $\approx 13\times$ larger ($R_{\mathrm{fp}} \approx 0.28$, LC max $\approx 2.7$), reflecting a firing-rate unit/$\tau$ rescaling in that panel.
+# > **Scale note vs. paired Fig. 5a**: Our steady-state firing rate ($R_{\mathrm{fp}} = 0.0222\text{ ms}^{-1}$, LC max $\approx 0.204\text{ ms}^{-1}$) matches Eqs. (3–4) directly with $\tau = 15$ ms and is consistent with the synaptic trace $U \approx 0.022$ in Fig. 3 (dimensionless $\tau R_{\mathrm{fp}} = 0.332$, $\tau R_{\max} \approx 3.06$). Printed Fig. 5a in Byrne et al. (2022) displays $R_{\mathrm{fp}} \approx 0.27$ and LC max $\approx 2.7$ ($\approx 13\times$ larger), matching the dimensionless $\tau R$ scale rather than raw $\text{ms}^{-1}$.
 
 # %%
 bif_res = by.run_fig5_bifurcation_analysis()
@@ -107,7 +107,7 @@ plt.show()
 # %% [markdown]
 # ## 4. Excitatory–Inhibitory Bursting Dynamics (Fig. 6)
 #
-# We wire the exact 12D `ByrneEIPopExpr` model into a TVB `mosaic.Subnetwork` and simulate `1000 ms` with the C++ `ExprVm` backend (`dt = 0.02 ms`, `TemporalAverage` period `0.2 ms`). Note the slow-modulated high-frequency bursts in $(R_E, V_E, R_I, V_I)$, coupled peaks in $|Z_E|, |Z_I|$, and high-resolution Welch PSD (`nperseg = 2048`, $\Delta f \approx 2.4$ Hz). Because `TemporalAverage(0.2 ms)` averages 10 RK4 steps across each narrow spike, the peak rate (`R_E ≈ 3.9`, `V_E ∈ [-7.5, 8.0]`) is smoothed relative to an unaveraged RK4 trace (`R_E ≈ 8.5`) and the paper's Fig. 6 (`R_E ≈ 6.97`, `V_E ∈ [-10.5, 10.7]`).
+# We wire the exact 12D `ByrneEIPopExpr` model into a TVB `mosaic.Subnetwork` and simulate `1000 ms` with the C++ `ExprVm` backend (`dt = 0.02 ms`, `SubSample` period `0.2 ms` — avoiding the 10-step boxcar peak clipping of `TemporalAverage`). Note the slow-modulated high-frequency bursts in $(R_E, V_E, R_I, V_I)$, coupled peaks in $|Z_E|, |Z_I|$, and high-resolution Welch PSD (`nperseg = 2048`, $\Delta f \approx 2.4$ Hz).
 
 # %%
 ei_res = by.run_fig6_ei_simulation(sim_len_ms=1000.0, dt=0.02)

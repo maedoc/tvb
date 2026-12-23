@@ -34,6 +34,7 @@ from __future__ import annotations
 import copy
 import math
 import sys
+import warnings
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -580,6 +581,19 @@ class FeaturePipeline(ReprHTMLMixin):
             keys.append(entry_idx)
         return keys
 
+    @staticmethod
+    def _lookup_fs_source(
+        source: Optional[Union[float, Mapping[Any, float]]],
+        keys: List[Any],
+        allow_sole: bool,
+    ) -> Optional[float]:
+        if source is None:
+            return None
+        if isinstance(source, Mapping):
+            val = _lookup_map_key(source, keys, allow_sole=allow_sole)
+            return None if val is None else float(val)
+        return float(source)
+
     def _resolve_fs_for_entry(
         self,
         entry_idx: int,
@@ -589,24 +603,17 @@ class FeaturePipeline(ReprHTMLMixin):
         mkey = ent["monitor"]
         keys = self._entry_lookup_keys(entry_idx, ent)
         allow_sole = mkey is None and len(self._entries) == 1
-        if explicit_fs is not None:
-            if isinstance(explicit_fs, Mapping):
-                val = _lookup_map_key(explicit_fs, keys, allow_sole=allow_sole)
-                if val is not None:
-                    return float(val)
-            else:
-                return float(explicit_fs)
-        if self.fs is not None:
-            if isinstance(self.fs, Mapping):
-                val = _lookup_map_key(self.fs, keys, allow_sole=allow_sole)
-                if val is not None:
-                    return float(val)
-            else:
-                return float(self.fs)
-        if self.monitor_fs:
-            val = _lookup_map_key(self.monitor_fs, keys, allow_sole=allow_sole)
+        for src in (explicit_fs, self.fs, self.monitor_fs or None):
+            val = self._lookup_fs_source(src, keys, allow_sole)
             if val is not None:
-                return float(val)
+                return val
+        warnings.warn(
+            f"FeaturePipeline._resolve_fs_for_entry: no sampling rate found for entry "
+            f"{entry_idx} (monitor={mkey!r}); falling back to default fs=1000.0 Hz. "
+            "Pass fs=... explicitly or populate monitor_fs to silence this warning.",
+            UserWarning,
+            stacklevel=2,
+        )
         return 1000.0
 
     def _resolve_times_for_entry(

@@ -1309,7 +1309,7 @@ def test_group3_from_pipeline_advanced_and_serialization():
         pipe_uw, x_uw[0], times=times_ms, trace_shape=ts_obs.shape
     )
     assert len(tgts_uw_tr) == len(tgts_uw_fl) == 6
-    assert tgts_uw_fl[0].target_value.shape[0] < tgts_uw_fl[1].target_value.shape[0]
+    assert tgts_uw_fl[0].target_value.shape[0] == tgts_uw_fl[1].target_value.shape[0]
     for ft_t, ft_f in zip(tgts_uw_tr, tgts_uw_fl):
         assert np.all(np.isfinite(ft_f.target_value))
         np.testing.assert_allclose(ft_t.target_value, ft_f.target_value, rtol=2e-5, atol=2e-5)

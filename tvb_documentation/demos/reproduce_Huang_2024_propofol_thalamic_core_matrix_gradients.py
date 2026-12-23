@@ -147,15 +147,11 @@ for sd in seeds:
 print(f"nb.sweep elapsed ({len(seeds)} seeds): {elapsed_tot:.2f} s | BOLD shape: {bold_runs[0].shape}")
 
 # %% [markdown]
-# ## 3. Simulated Core Preservation vs. Matrix-Gradient Collapse
+# ## 3. Simulated Within-Pole `|FC|` & Gradient Collapse (Preprocessed BOLD)
 #
 # As matrix-weighted inhibitory gain rises and recurrent matrix coupling weakens within the stable regime
-# (`depth ∈ [0, 0.6]`), we average FC/gradient metrics across 2 noise seeds on the deterministic anatomical Core
-# (`pericalcarine`, `cuneus`, `lingual`, ...) versus Matrix (`precuneus`, `posteriorcingulate`, `superiorfrontal`, ...)
-# axis. Gradient segregation (`0.084 → ~0.01–0.03`) and `r(G1, awake)` (`1.000 → ~0.07–0.18`) collapse sharply,
-# while post-burn-in steady-state within-pole `|FC|` stays near `0.09–0.11` for both poles in this short `110`-TR window.
-# On the empirical single-subject `ds003171` runs, raw unpreprocessed `restlight` shows an elevated `EV1=0.411` and
-# expanded `span` relative to `restawake`.
+# (`depth ∈ [0, 0.6]`), simulated BOLD is linearly detrended, global-signal regressed, and `[0.01, 0.1] Hz`
+# bandpass-filtered to match the empirical `ds003171` pipeline before averaging FC/gradient metrics across 2 noise seeds.
 
 # %%
 sim_res = h24.analyze_simulated_gradients_multiseed(bold_runs, matrix_w)

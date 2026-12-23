@@ -40,7 +40,7 @@
 # | Compute backend | JUSUF HPC cluster (MPI + Python) | **Single RTX 4090 via TVB Vulkan (`device="vulkan:0"`)** |
 # | Model | TVB-AdEx 2nd-order (`Zerlaut`) | Native `models.ZerlautAdaptationSecondOrder` |
 # | Baseline / duration | `E_L = -64 mV`, `dt = 0.1 ms`, `sim_len = 5.0 s`, `burn_in = 2.0 s` | `E_L,e = -63 / E_L,i = -65 mV`, grid `dt = 0.5 ms` (`sim_len = 2.5 s`, `burn_in = 0.5 s`); traces `dt = 0.2 ms` |
-# | Swept grids | 5D hypercube (`S, b_e, T, E_L,e, E_L,i`) | Two **32×32 = 1,024-point** 2D slices: `(b_e, G)` and coupled `(ν_ext, b_e)` |
+# | Swept grids | 5D hypercube (`S, b_e, T, E_L,e, E_L,i`) | Two **32×32 = 1,024-point** 2D slices: `(b_e, G)` at `ν_ext = 0.55 Hz`, `G ∈ [0, 0.80]` and coupled `(ν_ext, b_e)` |
 # | PFP detection | `max(ν_e) > 175 Hz` across any node/time | Exact same `max(ν_e) >= 175 Hz` online feature (`features=("mean", "std", "max")`) |
 # | Colorbar scale | `Mean SD ν_e ∈ [0, 4] Hz` (Fig. 3) | Matched `vmin = 0, vmax = 4.0 Hz` |
 # | Reference figure | Neuroinformatics Fig. 3 (CC-BY 4.0) | Paired comparison with `Aquilue_2024_ref_fig.jpg` (axes differ from Fig. 3) |
@@ -48,7 +48,7 @@
 # %% [markdown]
 # ## 1. Connectome Loading & Inspection
 #
-# We load TVB's 68-region human connectome (`connectivity_68.zip`), symmetrize and zero the diagonal, and normalize weights by the maximum row sum (matching our `ZerlautAdaptationSecondOrder` coupling scale `G ∈ [0, 0.024]`).
+# We load TVB's 68-region human connectome (`connectivity_68.zip`), symmetrize and zero the diagonal, and normalize weights by the maximum row sum (matching our `ZerlautAdaptationSecondOrder` coupling scale `G ∈ [0, 0.80]`).
 
 # %%
 import pathlib

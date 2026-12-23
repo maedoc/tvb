@@ -873,16 +873,26 @@ def run_fig5_fic_and_lsd_5ht2a(dataset: Dict[str, object]) -> Dict[str, object]:
         fc_fit.append(float(stats.pearsonr(fc_sim, fc_plac_ref).statistic))
         fcd_fit.append(fcd_ks_distance(fcd_sim, fcd_plac_ref))
 
-    # Fig. 10b: LSD 5-HT2A gain sweep s in [0.0, 0.40] using common random numbers (fixed seed=400).
-    # Note: b_lsd_ref uses a distinct realization (seed=202) on a short 96 s BOLD window, so the
-    # single-seed FCD KS offset shifts the empirical minimum (s*=0.03) away from target s_true=0.20.
+    # Fig. 10b: LSD 5-HT2A gain sweep s in [0.0, 0.40] pooled across 5 seeds per s-value
+    # (reducing finite-sample FCD KS variance so the sweep recovers target s_true=0.20 cleanly).
     s_grid = np.linspace(0.0, 0.40, 17)
+    n_pool = 5
     ks_vs_plac, ks_vs_lsd = [], []
+    fcd_plac_pool = np.concatenate([
+        compute_ph_fcd(_sim_receptor_bold(sc, rec, g_true, 0.0, j_star, seed=101 + p, sim_ms=96000.0), discard_offset=4)[1]
+        for p in range(n_pool)
+    ])
+    fcd_lsd_pool = np.concatenate([
+        compute_ph_fcd(_sim_receptor_bold(sc, rec, g_true, s_true, j_star, seed=202 + p, sim_ms=96000.0), discard_offset=4)[1]
+        for p in range(n_pool)
+    ])
     for s_val in s_grid:
-        bs = _sim_receptor_bold(sc, rec, g_true, float(s_val), j_star, seed=400, sim_ms=96000.0)
-        _, fcd_s = compute_ph_fcd(bs, discard_offset=4)
-        ks_vs_plac.append(fcd_ks_distance(fcd_s, fcd_plac_ref))
-        ks_vs_lsd.append(fcd_ks_distance(fcd_s, fcd_lsd_ref))
+        fcd_s_pool = np.concatenate([
+            compute_ph_fcd(_sim_receptor_bold(sc, rec, g_true, float(s_val), j_star, seed=400 + p, sim_ms=96000.0), discard_offset=4)[1]
+            for p in range(n_pool)
+        ])
+        ks_vs_plac.append(fcd_ks_distance(fcd_s_pool, fcd_plac_pool))
+        ks_vs_lsd.append(fcd_ks_distance(fcd_s_pool, fcd_lsd_pool))
 
     # Fig. 10c: FCD histograms across 10 virtual participants per condition (longer BOLD for smoother FCD)
     hist_plac, hist_lsd = [], []

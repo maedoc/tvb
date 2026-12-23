@@ -117,7 +117,7 @@ jr_model = models.JansenRit(
     variables_of_interest=("y1", "y2"),
 )
 nsig = np.zeros((6, n_nodes), dtype=np.float64)
-nsig[4, :] = 0.030
+nsig[4, :] = 0.030  # Diffusion D = nsig; TVB noise amplitude g = sqrt(2 * nsig) ≈ 0.245.
 cortex = Subnetwork(
     name="ctx",
     model=jr_model,

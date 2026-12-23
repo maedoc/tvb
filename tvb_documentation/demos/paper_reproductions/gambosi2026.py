@@ -805,14 +805,18 @@ def decompose_periodic_aperiodic(
     """Two-pass fixed-aperiodic ``1/f`` decomposition (FOOOF-equivalent, pure NumPy)."""
     log_f = np.log10(np.maximum(freqs, 1e-6))
     log_p = np.log10(np.clip(psd_lin, 1e-24, None))
-    # Pass 1: robust initial line fit
+    # Pass 1: robust initial line fit (constrained to non-positive 1/f slope: coef[1] >= 0)
     design = np.column_stack([np.ones_like(log_f), -log_f])
     coef1, *_ = np.linalg.lstsq(design, log_p, rcond=None)
+    if coef1[1] < 0.0:
+        coef1 = np.array([float(np.mean(log_p)), 0.0], dtype=np.float64)
     resid1 = log_p - design @ coef1
     std1 = float(np.std(resid1)) + 1e-12
     keep = resid1 < 1.2 * std1
     if int(keep.sum()) >= 10:
         coef, *_ = np.linalg.lstsq(design[keep], log_p[keep], rcond=None)
+        if coef[1] < 0.0:
+            coef = np.array([float(np.mean(log_p[keep])), 0.0], dtype=np.float64)
     else:
         coef = coef1
     ap_log = design @ coef
@@ -935,7 +939,7 @@ def _run_condition(
 
 def run_gambosi2026_study(
     conn: Dict[str, object] | None = None,
-    n_trials: int = 6,
+    n_trials: int = 9,
     sim_length_ms: float = 3000.0,
     transient_ms: float = 500.0,
     base_seed: int = 42,
@@ -1308,6 +1312,7 @@ def _plot_severity_panel(
         cis.append(1.96 * se)
     xs = np.asarray(DOPA_LEVELS, dtype=np.float64)
     ax.axhline(0.0, color="#666666", lw=0.8, ls="--")
+    ax.axhspan(-10.0, 10.0, color="#e2e8f0", alpha=0.28, zorder=0)
     ax.errorbar(xs, means, yerr=cis, color=col, marker="o", ms=5.5, lw=1.8, capsize=3.5)
     ax.set_yscale("symlog", linthresh=10.0)
     hi_all = max(m + c for m, c in zip(means, cis))
@@ -1315,11 +1320,12 @@ def _plot_severity_panel(
     y_lo = min(-15.0, lo_all * 1.4)
     y_hi = max(80.0, hi_all * 2.2)
     ax.set_ylim(y_lo, y_hi)
-    cand_ticks = [0, 10, 50, 100, 1000, 10000]
+    cand_ticks = [-100, -50, -10, 0, 10, 50, 100, 1000, 10000]
     ticks = [t for t in cand_ticks if y_lo <= t <= y_hi]
     if ticks:
         ax.set_yticks(ticks)
         ax.set_yticklabels([f"{t:d}" for t in ticks], fontsize=7.6)
+    ax.text(0.02, 0.03, "shaded: linear [−10, +10]%", transform=ax.transAxes, fontsize=6.2, color="#475569", va="bottom")
     for j, (m, ci, pv) in enumerate(zip(means, cis, p_adj_row)):
         star = p_to_stars(float(pv)) if abs(m) >= 5.0 else ""
         if star:

@@ -814,6 +814,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
                 std::optional<double> t_stop, std::optional<double> lo,
                 std::optional<double> hi, nb::object freq_mask_bool,
                 nb::object freq_mask_indices, int nperseg, int noverlap,
+                int nfft,
                 bool log_psd, double log_eps, double soft_peak_temp,
                 bool detrend_mean, std::optional<std::string> taper,
                 bool normalize, int order, bool fisher, double surrogates_temp,
@@ -840,6 +841,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
               }
               tmp.nperseg = nperseg;
               tmp.noverlap = noverlap;
+              tmp.nfft = nfft;
               tmp.log_psd = log_psd;
               tmp.log_eps = log_eps;
               tmp.soft_peak_temp = soft_peak_temp;
@@ -884,6 +886,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
             nb::arg("freq_mask_indices") = nb::none(),
             nb::arg("nperseg") = kDefaultWelchNperseg,
             nb::arg("noverlap") = kDefaultWelchNoverlap,
+            nb::arg("nfft") = -1,
             nb::arg("log_psd") = kDefaultWelchLog,
             nb::arg("log_eps") = kDefaultLogEps,
             nb::arg("soft_peak_temp") = kDefaultSoftPeakTemp,
@@ -935,6 +938,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
             })
         .def_rw("nperseg", &FeatureOptions::nperseg)
         .def_rw("noverlap", &FeatureOptions::noverlap)
+        .def_rw("nfft", &FeatureOptions::nfft)
         .def_rw("log_psd", &FeatureOptions::log_psd)
         .def_rw("log_eps", &FeatureOptions::log_eps)
         .def_rw("soft_peak_temp", &FeatureOptions::soft_peak_temp)

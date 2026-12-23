@@ -24,6 +24,7 @@ from typing import Dict, List, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.signal import butter, detrend, filtfilt
 from tvb.analyzers.complexity import compute_fluidity
 from tvb.analyzers.fcd import compute_fc, compute_sw_fcd
 
@@ -172,6 +173,21 @@ def load_huang2026_data() -> Dict[str, object]:
     }
 
 
+def preprocess_bold_ts(ts: np.ndarray, tr_s: float = BOLD_TR_S) -> np.ndarray:
+    """Linearly detrend, regress global signal, and bandpass-filter (0.01-0.1 Hz) to match XCP-D."""
+    out = detrend(np.asarray(ts, dtype=np.float64), axis=0)
+    gs = out.mean(axis=1, keepdims=True)
+    gs_std = max(float(gs.std()), 1e-12)
+    gs = (gs - gs.mean()) / gs_std
+    denom = max(float((gs ** 2).sum()), 1e-12)
+    out = out - (out.T @ gs).T / denom * gs
+    nyq = 0.5 / tr_s
+    if out.shape[0] > 21:
+        b, a = butter(3, [0.01 / nyq, min(0.1 / nyq, 0.95)], btype="band")
+        out = filtfilt(b, a, out, axis=0)
+    return out
+
+
 def summarize_empirical_states(
     emp: Dict[str, object],
     window_size: int = 60,
@@ -181,12 +197,14 @@ def summarize_empirical_states(
     ts = emp["ts_runs"]
     lor = int(emp["lor_tr_task2"])
     ror = int(emp["ror_tr_task3"] or 673)
+    # Isolate steady deep-sedation segment (ESC >= ~2.0 ug/mL), excluding descending washout ramp.
+    deep_end = min(ror, 200)
     esc = emp["esc_runs"]
     specs = [
         ("Wake (rest1)", ts["rest1"], float(np.mean(esc["rest1"]))),
         ("Pre-LOR (task2)", ts["task2"][:lor], float(np.mean(esc["task2"][:lor]))),
         ("Post-LOR (task2)", ts["task2"][lor:], float(np.mean(esc["task2"][lor:]))),
-        ("Deep (task3)", ts["task3"][:ror], float(np.mean(esc["task3"][:ror]))),
+        ("Deep (task3 steady)", ts["task3"][:deep_end], float(np.mean(esc["task3"][:deep_end]))),
         ("Post-ROR (task3)", ts["task3"][ror:], float(np.mean(esc["task3"][ror:]))),
         ("Recovery (rest2)", ts["rest2"], float(np.mean(esc["rest2"]))),
     ]
@@ -314,7 +332,7 @@ def plot_tvb_propofol_sweep(
     h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
     ax.legend(h1 + h2, l1 + l2, loc="best", frameon=False, fontsize=8)
-    ax.set_title("Simulated FC Attenuation & FCD Divergence")
+    ax.set_title("Simulated Mean |FC| & FCD Divergence")
     ax.grid(alpha=0.25)
 
     ax = axes[1, 0]

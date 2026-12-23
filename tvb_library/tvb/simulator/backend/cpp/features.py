@@ -336,20 +336,21 @@ def _entropy_of_bins(idxs):
 # ------------------------------------------------------------------ #
 # frequency-domain  (scipy welch)
 # ------------------------------------------------------------------ #
-def _spec(c, fs, nperseg=256, noverlap=-1):
+def _spec(c, fs, nperseg=256, noverlap=-1, nfft=None):
     from scipy import signal
     from ..feature_schema import resolve_welch_window
     c_clean, bad = _sanitize_series(c)
     eff_np, eff_nov = resolve_welch_window(c.shape[-1], nperseg, noverlap)
+    eff_nfft = max(eff_np, int(nfft)) if nfft is not None and int(nfft) > 0 else eff_np
     if c_clean.size == 0:
-        freqs = np.arange(eff_np // 2 + 1, dtype=np.float64) * (float(fs) / float(eff_np))
+        freqs = np.arange(eff_nfft // 2 + 1, dtype=np.float64) * (float(fs) / float(eff_nfft))
         psd = np.empty(c_clean.shape[:-1] + (freqs.shape[0],), dtype=np.float64)
     elif eff_np == 1:
-        freqs = np.array([0.0], dtype=np.float64)
-        psd = np.mean(c_clean * c_clean, axis=-1, keepdims=True) / float(fs)
+        freqs = np.arange(eff_nfft // 2 + 1, dtype=np.float64) * (float(fs) / float(eff_nfft))
+        psd = np.zeros(c_clean.shape[:-1] + (freqs.shape[0],), dtype=np.float64)
     else:
         freqs, psd = signal.welch(
-            c_clean, fs=fs, nperseg=eff_np, noverlap=eff_nov, detrend=False
+            c_clean, fs=fs, nperseg=eff_np, noverlap=eff_nov, nfft=eff_nfft, detrend="constant"
         )
     if bad is not None:
         psd = np.array(psd, dtype=np.float64, copy=True)
@@ -357,7 +358,7 @@ def _spec(c, fs, nperseg=256, noverlap=-1):
     return freqs, psd  # psd: (leading..., n_freq)
 
 
-def _compute_welch_coherence_2d(mat_n_t, fs, nperseg, noverlap, sel):
+def _compute_welch_coherence_2d(mat_n_t, fs, nperseg, noverlap, sel, nfft=None):
     """Compute Welch magnitude-squared coherence matching C++ ``compute_welch_coherence_group``."""
     N, T_w = mat_n_t.shape
     n_pairs = N * (N - 1) // 2 if N >= 2 else 0
@@ -367,6 +368,7 @@ def _compute_welch_coherence_2d(mat_n_t, fs, nperseg, noverlap, sel):
         return out
     from ..feature_schema import resolve_welch_window
     eff_np, eff_nov = resolve_welch_window(T_w, nperseg, noverlap)
+    eff_nfft = max(eff_np, int(nfft)) if nfft is not None and int(nfft) > 0 else eff_np
     step = max(1, eff_np - eff_nov)
     n_seg = (T_w - eff_np) // step + 1
     if n_seg < 1:
@@ -381,8 +383,9 @@ def _compute_welch_coherence_2d(mat_n_t, fs, nperseg, noverlap, sel):
     specs = np.empty((n_seg, N, n_sel), dtype=np.complex128)
     for s_idx in range(n_seg):
         t0 = s_idx * step
-        seg = mat_n_t[:, t0 : t0 + eff_np] * win[None, :]
-        specs[s_idx] = np.fft.rfft(seg, axis=1)[:, sel_arr]
+        seg_raw = mat_n_t[:, t0 : t0 + eff_np]
+        seg = (seg_raw - np.mean(seg_raw, axis=1, keepdims=True)) * win[None, :]
+        specs[s_idx] = np.fft.rfft(seg, n=eff_nfft, axis=1)[:, sel_arr]
     pxx = np.sum(specs.real ** 2 + specs.imag ** 2, axis=0)
     idx_i, idx_j = np.tril_indices(N, -1)
     pxy = np.sum(specs[:, idx_i, :] * np.conj(specs[:, idx_j, :]), axis=0)
@@ -1263,7 +1266,8 @@ def _eval_spectral_block(k: str, blk, opts: dict):
     if T_w == 0:
         return _empty_spectral_val(k, n_o, n_sp_eff, n_m, opts["order"])
     eff_np, eff_nov = resolve_welch_window(T_w, opts["welch_np"], opts["welch_nov"])
-    freqs_w, psd_w = _spec(blk, opts["fs"], nperseg=eff_np, noverlap=eff_nov)
+    eff_nfft = max(eff_np, int(opts.get("max_welch_nfft", 0)))
+    freqs_w, psd_w = _spec(blk, opts["fs"], nperseg=eff_np, noverlap=eff_nov, nfft=eff_nfft)
     bmask = select_freq_band_mask(freqs_w, opts["lo"], opts["hi"])
     sel = np.nonzero(bmask)[0] if bmask is not None else np.arange(freqs_w.shape[0])
     if k == "spectrum_stats":
@@ -1296,14 +1300,17 @@ def _eval_coherence_block(k: str, blk, opts: dict):
         shape = (0, n_o, n_pairs, n_m) if k == "spectral_coherence" else (n_o, n_pairs, n_m)
         return np.full(shape, np.nan)
     eff_np, eff_nov = resolve_welch_window(T_w, opts["welch_np"], opts["welch_nov"])
-    freqs_c = np.arange(eff_np // 2 + 1, dtype=np.float64) * (opts["fs"] / float(eff_np))
+    eff_nfft = max(eff_np, int(opts.get("max_welch_nfft", 0)))
+    freqs_c = np.arange(eff_nfft // 2 + 1, dtype=np.float64) * (opts["fs"] / float(eff_nfft))
     bmask = select_freq_band_mask(freqs_c, opts["lo"], opts["hi"])
     sel = np.nonzero(bmask)[0] if bmask is not None else np.arange(freqs_c.shape[0])
     shape = (len(sel), n_o, n_pairs, n_m) if k == "spectral_coherence" else (n_o, n_pairs, n_m)
     val = np.full(shape, np.nan, dtype=np.float64)
     for o in range(n_o):
         for m in range(n_m):
-            coh_sp = _compute_welch_coherence_2d(blk[o, :, m, :], opts["fs"], eff_np, eff_nov, sel)
+            coh_sp = _compute_welch_coherence_2d(
+                blk[o, :, m, :], opts["fs"], eff_np, eff_nov, sel, nfft=eff_nfft
+            )
             if k == "spectral_coherence":
                 val[:, o, :, m] = coh_sp
             elif coh_sp.shape[0] > 0:
@@ -1353,7 +1360,8 @@ def _eval_psd_raw_blocks(blocks, opts: dict):
             freqs_saved = np.empty(0, dtype=np.float64) if freqs_saved is None else freqs_saved
         else:
             eff_np, eff_nov = resolve_welch_window(T_w, opts["welch_np"], opts["welch_nov"])
-            freqs_w, val = _spec(blk, opts["fs"], nperseg=eff_np, noverlap=eff_nov)
+            eff_nfft = max(eff_np, int(opts.get("max_welch_nfft", 0)))
+            freqs_w, val = _spec(blk, opts["fs"], nperseg=eff_np, noverlap=eff_nov, nfft=eff_nfft)
             if freqs_saved is None or freqs_w.shape[0] > freqs_saved.shape[0]:
                 freqs_saved = freqs_w
         win_raw.append(val)
@@ -1419,6 +1427,15 @@ def _compute_features_py(ts, features, **params):
 
     blocks, has_windows = _apply_window_and_spatial_reduction_4d(arr_4d, params.get("times_ms", None), params)
     opts = _extract_ext_opts(params, lo, hi)
+    if blocks:
+        from ..feature_schema import resolve_welch_window
+        max_nfft = 0
+        for blk, _ in blocks:
+            if blk.shape[-1] > 0:
+                eff_np = resolve_welch_window(blk.shape[-1], opts["welch_np"], opts["welch_nov"])[0]
+                if eff_np > max_nfft:
+                    max_nfft = eff_np
+        opts["max_welch_nfft"] = max_nfft
     sc_tril = opts["sc_tril"]
     if sc_tril is not None and len(sc_tril) > 0 and "fc_sc_corr" in feat_list:
         n_sp_eff = blocks[0][0].shape[1]

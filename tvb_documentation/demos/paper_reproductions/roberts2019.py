@@ -192,20 +192,20 @@ def compute_sync_metrics(
 
 
 def _window_lag_xcorr(a: np.ndarray, b: np.ndarray, max_lag: int) -> np.ndarray:
+    """Compute overlap-normalized lagged cross-correlation (avoids ``(n-|lag|)/n`` attenuation)."""
     a0 = a - a.mean()
     b0 = b - b.mean()
-    denom = float(np.linalg.norm(a0) * np.linalg.norm(b0))
-    if denom < 1e-12:
-        return np.zeros(2 * max_lag + 1, dtype=np.float64)
-    out = np.empty(2 * max_lag + 1, dtype=np.float64)
+    out = np.zeros(2 * max_lag + 1, dtype=np.float64)
     n = len(a0)
     for idx, lag in enumerate(range(-max_lag, max_lag + 1)):
         if lag < 0:
-            out[idx] = float(np.dot(a0[: n + lag], b0[-lag:]) / denom)
+            a_sl, b_sl = a0[: n + lag], b0[-lag:]
         elif lag > 0:
-            out[idx] = float(np.dot(a0[lag:], b0[: n - lag]) / denom)
+            a_sl, b_sl = a0[lag:], b0[: n - lag]
         else:
-            out[idx] = float(np.dot(a0, b0) / denom)
+            a_sl, b_sl = a0, b0
+        denom = float(np.linalg.norm(a_sl) * np.linalg.norm(b_sl))
+        out[idx] = float(np.dot(a_sl, b_sl) / denom) if denom >= 1e-12 else 0.0
     return out
 
 

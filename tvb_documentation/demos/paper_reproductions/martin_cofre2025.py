@@ -71,7 +71,7 @@ DEFAULT_COUPLING_A = 0.15
 PFP_THRESHOLD_HZ = 150.0
 PULSE_NODE = 5
 PULSE_ONSET_MS = 2400.0
-PULSE_AMP_KHZ = 0.0005
+PULSE_AMP_KHZ = 0.00025  # matches upstream 5HT2a_evoked_single_parameter.ipynb
 PULSE_WIDTH_MS = 50.0
 SIM_DURATION_MS = 4000.0
 SIM_DT_MS = 0.25
@@ -575,7 +575,7 @@ def run_state_and_receptor_comparison(dataset: Dict[str, object]) -> Dict[str, o
         ("Shuffled", 5.0, *m_sh),
         ("Homogeneous", 5.0, *m_ho),
     ]
-    seeds = (11, 22, 33, 44, 55)
+    seeds = tuple(11 * (k + 1) for k in range(15))
     out = {
         name: _run_condition_seeds(dataset, b_e, gle, ele, gli, eli, seeds)
         for name, b_e, gle, ele, gli, eli in specs

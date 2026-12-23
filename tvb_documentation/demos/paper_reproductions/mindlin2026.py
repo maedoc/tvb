@@ -46,10 +46,13 @@ from tvb.simulator.mosaic.coupling import Linear
 AAL_FIT_SLOPE = -0.92416023
 AAL_FIT_INTERCEPT = 12.42424635
 BW_STEPHAN = BALLOON_PRESETS["stephan2007_3t"]
-BW_E0, BW_TE, BW_V0 = 0.4, 0.04, 0.04
-BW_K1 = 4.3 * 40.3 * BW_E0 * BW_TE
-BW_K2 = 25.0 * BW_E0 * BW_TE
-BW_K3 = 1.0
+BW_E0 = float(BW_STEPHAN["E0"])
+BW_TE = float(BW_STEPHAN["TE"])
+BW_V0 = float(BW_STEPHAN["V0"])
+BW_EPS = float(BW_STEPHAN["epsilon"])
+BW_K1 = 4.3 * float(BW_STEPHAN["nu0"]) * BW_E0 * BW_TE
+BW_K2 = BW_EPS * float(BW_STEPHAN["r0"]) * BW_E0 * BW_TE
+BW_K3 = 1.0 - BW_EPS  # Stephan 2007 3T: epsilon=0.5 => k3=0.5
 
 
 def tau_decay_from_lr(
@@ -171,8 +174,8 @@ class HomeostaticDMFExpr(models.Model):
             "bw_f": "0.001 * bw_s",
             "bw_v": "(0.001 / 0.98) * (bw_f - pow(fv, 1.0 / 0.32))",
             "bw_q": (
-                "(0.001 / 0.98) * (ff * (1.0 - pow(1.0 - 0.4, 1.0 / ff)) / 0.4 "
-                "- pow(fv, 1.0 / 0.32 - 1.0) * bw_q)"
+                f"(0.001 / {float(BW_STEPHAN['tau_o'])}) * (ff * (1.0 - pow(1.0 - {BW_E0}, 1.0 / ff)) / {BW_E0} "
+                f"- pow(fv, 1.0 / {float(BW_STEPHAN['alpha'])} - 1.0) * bw_q)"
             ),
         }
     )
@@ -205,9 +208,9 @@ class HomeostaticDMFExpr(models.Model):
         dbw_s = 0.001 * (0.5 * z_nvc - self.bw_kappa * bw_s - self.bw_gamma * (bw_f - 1.0))
         dbw_f = 0.001 * bw_s
         dbw_v = (0.001 / 0.98) * (bw_f - np.power(fv, 1.0 / 0.32))
-        dbw_q = (0.001 / 0.98) * (
-            ff * (1.0 - np.power(1.0 - 0.4, 1.0 / ff)) / 0.4
-            - np.power(fv, 1.0 / 0.32 - 1.0) * bw_q
+        dbw_q = (0.001 / float(BW_STEPHAN["tau_o"])) * (
+            ff * (1.0 - np.power(1.0 - BW_E0, 1.0 / ff)) / BW_E0
+            - np.power(fv, 1.0 / float(BW_STEPHAN["alpha"]) - 1.0) * bw_q
         )
         return np.array([ds_e, ds_i, dj_g, dwg, dbw_s, dbw_f, dbw_v, dbw_q])
 
@@ -646,10 +649,18 @@ def run_supplemental_experiments(data: Dict[str, np.ndarray]) -> Dict[str, objec
     w68 = 0.2 * (w68 / w68.max())
     lrs68, taus68 = np.logspace(0.0, 2.0, 10), np.logspace(3.0, 5.5, 10)
     mm68, _ = _sweep_grid_mismatch(w68, lrs68, taus68, np.array([1.0, 3.0, 5.0]))
-    # S8: heterogeneous target rates rho_i
+    # S8: heterogeneous target rates rho_i (use faster LR=35 and 20 s horizon with lower noise to reduce Jensen bias in reconstructed tavg rates)
     rng = np.random.default_rng(12)
     rho_vec = np.clip(3.44 + rng.normal(0.0, 0.8, size=sc.shape[0]), 1.5, 6.0)
-    s8 = run_hdmf_once(sc, g_val=2.5, lr=3.5, obj_rate=rho_vec, sim_len_ms=12000.0, dt=0.4, tavg_period=40.0)
+    s8_ns = build_hdmf_mosaic(sc, g_val=2.0, lr=35.0, obj_rate=rho_vec, with_decay=True, dt=0.4, tavg_period=40.0, seed=42)
+    s8_ns.subnets[0].scheme = _hdmf_scheme(dt=0.4, sigma=0.003, seed=42)
+    s8_sim = Simulator(nets=s8_ns, simulation_length=20000.0, backend="cpp").configure()
+    j_init_s8 = 0.75 * 2.0 * sc.sum(axis=1) + 1.0
+    s8_sim.run(initial_conditions=[_make_ic(sc.shape[0], j_init=j_init_s8, seed=42)], random_state=42)
+    t_s8, y_s8 = s8_sim.local_results["ctx"][0]
+    se_s8, si_s8, jg_s8, bwv_s8, bwq_s8, wgd_s8 = [y_s8[:, k, :, 0] for k in range(6)]
+    re_s8, ri_s8 = firing_rates_from_states(se_s8, si_s8, jg_s8, sc, 2.0, 0.0, 0.0)
+    s8 = {"t_ms": t_s8, "r_e": re_s8, "r_i": ri_s8, "j_g": jg_s8, "wgain_dyn": wgd_s8, "bold": bold_from_vq(bwv_s8, bwq_s8), "backend": s8_sim.backend}
     return {"s1": s1, "s2_with": s2_with, "s2_no": s2_no, "s4": s4, "s4_sta": s4_sta,
             "lrs68": lrs68, "taus68": taus68, "mm68": mm68, "rho_vec": rho_vec, "s8": s8}
 
@@ -989,7 +1000,7 @@ def plot_supplemental_figs(supp: Dict[str, object]) -> plt.Figure:
     ax.set_xscale("log"); ax.set_yscale("log")
     ax.set_xlim(supp["lrs68"].min(), supp["lrs68"].max()); ax.set_ylim(supp["taus68"].min(), supp["taus68"].max())
     ax.set_title("S6  DK-68 Calibration"); ax.set_xlabel("LR"); ax.set_ylabel("Decay")
-    ax.legend(fontsize=6.8, frameon=True, loc="lower left")
+    ax.legend(fontsize=6.8, frameon=True, facecolor="white", framealpha=0.95, loc="upper left", bbox_to_anchor=(0.0, -0.22), ncol=2)
     fig.colorbar(im, ax=ax)
 
     ax = axes[1, 1]

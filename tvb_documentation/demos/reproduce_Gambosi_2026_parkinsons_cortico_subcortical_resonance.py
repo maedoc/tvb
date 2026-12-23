@@ -164,15 +164,15 @@ print(f"  PD     (0.8) STN-M1 Beta PLV = {c8_probe['plv'][0, 4]:.3f}, STN std = 
 # %% [markdown]
 # ## 4. Full Dopamine-Depletion Sweep & Virtual Loop Ablations
 #
-# We now run `n_trials = 6` independent-seed stochastic trials (`2500 ms`, `500 ms` transient discarded) across `dopa_depl ∈ {0.0, 0.1, 0.2, 0.4, 0.8}` plus the virtual structural loop ablations (`All Cortical→BG/CB`, `SNr→Thal`, `DCN→Thal`).
+# We now run `n_trials = 9` independent-seed stochastic trials (`2500 ms`, `500 ms` transient discarded) across `dopa_depl ∈ {0.0, 0.1, 0.2, 0.4, 0.8}` plus the virtual structural loop ablations (`All Cortical→BG/CB`, `SNr→Thal`, `DCN→Thal`).
 
 # %%
 t0_study = time.perf_counter()
-study = g26.run_gambosi2026_study(conn=conn, n_trials=6, sim_length_ms=2500.0, transient_ms=500.0)
+study = g26.run_gambosi2026_study(conn=conn, n_trials=9, sim_length_ms=2500.0, transient_ms=500.0)
 elapsed_s = time.perf_counter() - t0_study
 summary = g26.summarize_metrics(study)
 
-print(f"Full study wall time: {elapsed_s:.2f} s (48 trials × 2.5 s in C++ ExprVm)")
+print(f"Full study wall time: {elapsed_s:.2f} s (72 trials × 2.5 s in C++ ExprVm)")
 print("PD (0.8) vs. Physio (0.0) % Beta change:",
       {k: f"{v:+.1f}%" for k, v in summary["beta_pct_change_pd_vs_physio"].items()})
 print("STN-M1 Beta PLV:", {k: round(v, 3) for k, v in summary["stn_m1_beta_plv"].items()})
@@ -189,7 +189,7 @@ plt.show()
 # %% [markdown]
 # ## Figure 2 — Main Result 1: Brain-Wide Beta Hypersynchrony & Multi-Band Dysregulation
 #
-# **Adapted from Gambosi et al.'s `analyse.py`** (differences disclosed: `fmin = 0.5` vs. `1.0 Hz`, `n_freqs = 120` vs. `240`, FFT Gaussian-envelope Morlet PSD approximation, pure-NumPy 2-pass linear `1/f` fit replacing `FOOOF`, `n = 6` vs. `9` trials, `2.5 s` vs. `3.5 s`, and **no 3σ outlier removal**). Global Benjamini–Hochberg FDR-corrected Mann–Whitney U tests across all `24` group×band comparisons (`p_min = 2 / C(12, 6) = 0.0022`) quantify multi-band dysregulation.
+# **Adapted from Gambosi et al.'s `analyse.py`** (differences disclosed: `fmin = 0.5` vs. `1.0 Hz`, `n_freqs = 120` vs. `240`, FFT Gaussian-envelope Morlet PSD approximation, pure-NumPy 2-pass linear `1/f` fit with non-positive slope constraint replacing `FOOOF`, `n = 9` trials matching paper, `2.5 s` vs. `3.5 s`, and **no 3σ outlier removal**). Global Benjamini–Hochberg FDR-corrected Mann–Whitney U tests across all `24` group×band comparisons (`p_min = 2 / C(18, 9) = 0.000041`, so all `*/**/***/****` thresholds are attainable).
 #
 # > **Spectral structure note:** Because the retuned mean-field closed loop approaches a limit cycle, PD (`0.8`) periodic PSDs show a sharp fundamental at **`~11.5–12 Hz`** with **`~24, ~36, ~48 Hz` harmonics**, driving large relative gains and near-saturation `STN–M1` PLV; Physio (`0.0`) Motor Cortex and Cerebellum also carry a baseline **`~28–30 Hz`** bump.
 

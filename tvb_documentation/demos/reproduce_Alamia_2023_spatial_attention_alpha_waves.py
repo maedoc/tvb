@@ -89,10 +89,11 @@ BilateralPC = ExprModel.from_equations(
     state_vars=["y", "e"],
     params={"tau": 14.0, "damp": 0.40, "k_fb": 1.05, "drive": 0.0},
     equations={
-        "y": "(-damp * y + e + c_1 + drive) / tau",
-        "e": "(-damp * e - k_fb * y + c_0) / tau",
+        "y": "(-damp * y + e + c_y + drive) / tau",
+        "e": "(-damp * e - k_fb * y + c_e) / tau",
     },
     cvar=[0, 1],
+    coupling_terms=("c_e", "c_y"),
     voi=["y"],
 )
 
@@ -145,8 +146,8 @@ def run_bilateral_attention(
     lh_fw, lh_bw = g_base * (1.0 + b), g_base * (1.0 - b)
     rh_fw, rh_bw = g_base * (1.0 - b), g_base * (1.0 + b)
 
-    # In mosaic ExprModel cvar ordering: target_cvar="y" binds to c_0 (entering e),
-    # and target_cvar="e" binds to c_1 (entering y), preserving the Markdown equations.
+    # Explicit coupling_terms=("c_e", "c_y"): slot 0 (c_e) enters de/dt and slot 1 (c_y) enters dy/dt,
+    # matching the intended predictive-coding equations without emitting swap warnings.
     lh.projections = [
         intra(lh, "y", "y", weights=w_fw, lengths=d_intra, cv=1.0, coupling=Linear(a=lh_fw)),
         intra(lh, "y", "e", weights=w_bw, lengths=d_intra, cv=1.0, coupling=Linear(a=lh_bw)),

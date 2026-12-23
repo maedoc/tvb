@@ -4129,6 +4129,11 @@ LaplaceResult run_laplace(
       res.lp[i] = lp_all[idx];
       res.lp_approx[i] = lp_approx_all[idx];
     }
+    if (M > 0u) {
+      res.psis_weights.assign(M, 1.0 / static_cast<double>(M));
+    } else {
+      res.psis_weights.clear();
+    }
     res.psis_resampled = true;
   } else {
     res.draws = std::move(draws_all);

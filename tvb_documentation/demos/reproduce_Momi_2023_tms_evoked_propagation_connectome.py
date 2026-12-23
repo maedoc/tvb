@@ -77,7 +77,7 @@ print(
 # We verify single-step C++ `ExprVm` parity of `JansenRitTMSExpr` against its synthesized NumPy `dfun`, simulate a 400 ms window (`-100` to `+300 ms` around a 5 ms single-pulse TMS stimulus delivered to left M1 via `mosaic.single_pulse_stim`), and inspect sensor-space butterfly waveforms, scalp topographies, Yeo proxy network propagation, and `PCIst` / `LZC`.
 
 # %%
-tms_model = mm.JansenRitTMSExpr(tau_i=np.array([20.0]), g_conn=np.array([12.0]))
+tms_model = mm.JansenRitTMSExpr(tau_i=np.array([20.0]))
 ic_p = mm.make_tms_ic(2, seed=0)
 diff = data_utils.verify_exprvm_parity(tms_model, ic_p, np.zeros((1, 2, 1)))
 print(f"JansenRitTMSExpr nvar={tms_model._nvar} | ExprVm max|Δ|={diff:.2e}")
@@ -86,6 +86,7 @@ ic_full = mm.make_tms_ic(68, seed=42)
 intact = mm.run_tms_condition(
     w_pos, dk68["lengths_mm"], efield_w, leadfield, ic_full,
     tau_i=20.0, g_conn=12.0, t_cut_ms=1e6, stim_onset_ms=100.0, sim_len_ms=400.0,
+    subtract_sham=True,
 )
 print(f"Intact TMS-EEG — PCIst={intact['pcist']:.3f} | mean LZC={intact['lzc']:.3f} | EEG shape={intact['eeg'].shape}")
 fig_23 = mm.plot_fig2_3_tep_overview(intact, yeo_nets, elec)
@@ -94,9 +95,7 @@ plt.show()
 # %% [markdown]
 # ## 3. Virtual Dissection Experiment: 20 ms vs 50 ms vs 100 ms Lesions (Fig. 4)
 #
-# We identify the maximally activated recurrent hubs from the intact TEP (`> mean + 1.2 SD` over `0–300 ms`, plus left M1), then re-run the exact same delayed C++ simulation while gating off incoming recurrent connections to those hubs at **+20 ms**, **+50 ms**, and **+100 ms** post-TMS.
-#
-# > **Important finding in this short deterministic proxy**: Rather than suppressing late GMFP as in Momi et al. (2023) Fig. 4, severing recurrent input here introduces a post-cut DC baseline offset (visible at `150–300 ms`) relative to the pre-TMS baseline, so late GMFP AUC *increases* `1.08–1.18×` across all three cuts and `Lesion 50 ms` raises `PCIst` (`3.968` vs Intact `3.888`). Replicating strict late TEP suppression requires pre-equilibrated states and subject-fitted parameters rather than illustrative forward settings.
+# We identify the maximally activated recurrent hubs from the intact TEP (`> mean + 1.2 SD` over `0–300 ms`, plus left M1), then re-run the exact same delayed C++ simulation while gating off incoming recurrent connections to those hubs at **+20 ms**, **+50 ms**, and **+100 ms** post-TMS. Each condition subtracts a matched unstimulated control (`psp_lesion_stim - psp_lesion_sham`) with identical `t_cut_ms` and `lesion_mask` to isolate the evoked TMS response from the static equilibrium shift induced by severing recurrent excitation.
 
 # %%
 hub_mask = mm.identify_target_hubs(intact["psp"], intact["t_rel_ms"], target_idx=m1_idx)
@@ -107,7 +106,7 @@ for lbl, t_rel_cut in (("Lesion 20 ms", 20.0), ("Lesion 50 ms", 50.0), ("Lesion 
     res_c = mm.run_tms_condition(
         w_pos, dk68["lengths_mm"], efield_w, leadfield, ic_full,
         tau_i=20.0, g_conn=12.0, t_cut_ms=100.0 + t_rel_cut, lesion_mask=hub_mask,
-        stim_onset_ms=100.0, sim_len_ms=400.0,
+        stim_onset_ms=100.0, sim_len_ms=400.0, subtract_sham=True,
     )
     conds[lbl] = res_c
     late_m = (res_c["t_rel_ms"] >= 50.0) & (res_c["t_rel_ms"] <= 200.0)

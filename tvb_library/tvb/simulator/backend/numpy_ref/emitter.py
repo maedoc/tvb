@@ -1340,7 +1340,7 @@ def _emit_coupling_block(
         lines.append(f"{indent}c_{sn}{suffix} = " + (" + ".join(terms) if terms else f"np.zeros({c_shape})"))
         if not suffix:
             for st in s["stimuli"]:
-                st_val = f"{st['fn']}(step * DT0)" + ("[:, None]" if mm else "")
+                st_val = f"{st['fn']}((step - 1) * DT0)" + ("[:, None]" if mm else "")
                 lines.extend(f"{indent}c_{sn}[{slot}] += {st_val}" for slot in st["target_slots"])
 
 

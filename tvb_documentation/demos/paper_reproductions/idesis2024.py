@@ -382,7 +382,7 @@ def plot_fig1_gec_fit(sc: np.ndarray, gec: np.ndarray, errs: np.ndarray, fc_emp:
     axes[3].scatter(fc_emp[iu], fc_sim[iu], s=6, alpha=0.35, color="#2ca02c")
     axes[3].set_xlabel("Empirical HC FC"); axes[3].set_ylabel("GEC Hopf Sim FC")
     axes[3].set_title(f"D  HC FC Fit (r={r_val:.3f})", fontweight="bold", fontsize=9.5); axes[3].grid(alpha=0.2)
-    fig.suptitle("Idesis et al. (2024) Fig. 1 — Healthy Generative Effective Connectivity Fitting (Eq. 5)", fontsize=11.5, fontweight="bold")
+    fig.suptitle("Idesis et al. (2024) Fig. 1 — Healthy GEC Fitting (noiseless synthetic inverse-check)", fontsize=11.0, fontweight="bold")
     fig.tight_layout()
     return fig
 
@@ -423,7 +423,7 @@ def plot_fig2_3_predictions(eval_res: Dict[str, object]) -> plt.Figure:
     axes[1, 2].scatter(ent, eval_res["r_full"], color="#17becf", s=36, edgecolors="#222", lw=0.4)
     axes[1, 2].set_xlabel("FC Entropy H (Eq. 7)"); axes[1, 2].set_ylabel("Full model r")
     axes[1, 2].set_title(f"F  Accuracy vs FC Entropy (r={np.corrcoef(ent, eval_res['r_full'])[0,1]:.2f})", fontweight="bold", fontsize=9.5); axes[1, 2].grid(alpha=0.2)
-    fig.suptitle("Idesis et al. (2024) Figs. 2–3 — Individual Patient FC Prediction & Structural Determinants", fontsize=11.5, fontweight="bold")
+    fig.suptitle("Idesis et al. (2024) Figs. 2–3 — Patient FC Prediction (noiseless synthetic inverse-check)", fontsize=11.0, fontweight="bold")
     fig.tight_layout()
     return fig
 
@@ -452,6 +452,6 @@ def plot_fig4_model_comparisons(eval_res: Dict[str, object]) -> plt.Figure:
     axes[1].set_ylim(0.0, ymax)
     axes[1].set_title("B  Direct vs Indirect Edge Accuracy (Fig. 4D)", fontweight="bold")
     axes[1].legend(frameon=False, fontsize=8.5, ncol=2, loc="upper center"); axes[1].grid(alpha=0.2, axis="y")
-    fig.suptitle("Idesis et al. (2024) Fig. 4 — Value of GEC and Patient-Specific Disconnection Masks", fontsize=11.5, fontweight="bold")
+    fig.suptitle("Idesis et al. (2024) Fig. 4 — Model Comparison (noiseless synthetic inverse-check; r≈0.996)", fontsize=11.0, fontweight="bold")
     fig.tight_layout()
     return fig

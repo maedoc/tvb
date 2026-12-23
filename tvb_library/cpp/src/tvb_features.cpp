@@ -961,7 +961,7 @@ void StftPlan::compute_series(const double *series, int n_time, double *out_base
 
 /// @brief Initialize a Welch periodogram PSD plan for the given signal length and segment parameters.
 void WelchPlan::init(int n_time, double fs_, int req_nperseg,
-                     int req_noverlap) {
+                     int req_noverlap, int req_nfft) {
   if (n_time <= 0) {
     throw std::invalid_argument("WelchPlan: n_time must be > 0");
   }
@@ -975,10 +975,11 @@ void WelchPlan::init(int n_time, double fs_, int req_nperseg,
   noverlap = eff_win.second;
   step = nperseg - noverlap;
   if (step < 1) step = 1;
-  n_freq = nperseg / 2 + 1;
+  nfft = (req_nfft > nperseg) ? req_nfft : nperseg;
+  n_freq = nfft / 2 + 1;
 
   freqs.resize(static_cast<size_t>(n_freq));
-  const double df = fs / static_cast<double>(nperseg);
+  const double df = fs / static_cast<double>(nfft);
   for (int k = 0; k < n_freq; ++k) {
     freqs[static_cast<size_t>(k)] = static_cast<double>(k) * df;
   }
@@ -999,34 +1000,43 @@ void WelchPlan::init(int n_time, double fs_, int req_nperseg,
   }
   scale = 1.0 / (fs * sum_w2);
 
-  seg_buf.resize(static_cast<size_t>(nperseg));
+  seg_buf.assign(static_cast<size_t>(nfft), 0.0);
   spec_re.resize(static_cast<size_t>(n_freq));
   spec_im.resize(static_cast<size_t>(n_freq));
-  dft.init(nperseg);
+  dft.init(nfft);
 }
 
 /// @brief Compute Welch PSD estimate for a single 1D time series.
 void WelchPlan::compute_series(const double *series, int n_time,
                                double *psd_out) {
   std::fill(psd_out, psd_out + n_freq, 0.0);
+  const int eff_nfft = (nfft > 0) ? nfft : nperseg;
   int n_seg = 0;
   for (int start = 0; start + nperseg <= n_time; start += step) {
+    double seg_mean = 0.0;
+    if (detrend_mean) {
+      for (int j = 0; j < nperseg; ++j) seg_mean += series[start + j];
+      seg_mean /= static_cast<double>(nperseg);
+    }
     for (int j = 0; j < nperseg; ++j) {
       seg_buf[static_cast<size_t>(j)] =
-          series[start + j] * win[static_cast<size_t>(j)];
+          (series[start + j] - seg_mean) * win[static_cast<size_t>(j)];
+    }
+    if (eff_nfft > nperseg) {
+      std::fill(seg_buf.begin() + nperseg, seg_buf.end(), 0.0);
     }
     dft.rfft(seg_buf.data(), spec_re.data(), spec_im.data());
 
     psd_out[0] +=
         (spec_re[0] * spec_re[0] + spec_im[0] * spec_im[0]) * scale;
     const int last_two_sided =
-        ((nperseg & 1) == 0) ? (n_freq - 1) : n_freq;
+        ((eff_nfft & 1) == 0) ? (n_freq - 1) : n_freq;
     for (int k = 1; k < last_two_sided; ++k) {
       const double re = spec_re[static_cast<size_t>(k)];
       const double im = spec_im[static_cast<size_t>(k)];
       psd_out[k] += (re * re + im * im) * (2.0 * scale);
     }
-    if ((nperseg & 1) == 0 && n_freq > 1) {
+    if ((eff_nfft & 1) == 0 && n_freq > 1) {
       const int last = n_freq - 1;
       const double re = spec_re[static_cast<size_t>(last)];
       const double im = spec_im[static_cast<size_t>(last)];
@@ -1094,14 +1104,23 @@ void compute_welch_coherence_group(const double *node_traces, int n_space,
   std::vector<double> pxy_re(np_nf, 0.0);
   std::vector<double> pxy_im(np_nf, 0.0);
 
+  const int eff_nfft = (wp.nfft > 0) ? wp.nfft : wp.nperseg;
   for (int s = 0; s < n_seg; ++s) {
     const int t0 = s * wp.step;
     for (int c = 0; c < n_space; ++c) {
       const double *src =
           node_traces + static_cast<size_t>(c) * static_cast<size_t>(n_time) + t0;
+      double seg_mean = 0.0;
+      if (wp.detrend_mean) {
+        for (int j = 0; j < wp.nperseg; ++j) seg_mean += src[j];
+        seg_mean /= static_cast<double>(wp.nperseg);
+      }
       for (int j = 0; j < wp.nperseg; ++j) {
         wp.seg_buf[static_cast<size_t>(j)] =
-            src[j] * wp.win[static_cast<size_t>(j)];
+            (src[j] - seg_mean) * wp.win[static_cast<size_t>(j)];
+      }
+      if (eff_nfft > wp.nperseg) {
+        std::fill(wp.seg_buf.begin() + wp.nperseg, wp.seg_buf.end(), 0.0);
       }
       wp.dft.rfft(wp.seg_buf.data(), wp.spec_re.data(), wp.spec_im.data());
       double *s_re = seg_re.data() + static_cast<size_t>(c) * nf_sel;
@@ -1254,7 +1273,9 @@ void compute_fcd_summary_group(const double *node_traces, int n_space,
       v[p] = d;
       ss += d * d;
     }
-    if (!(ss > 1e-30) || !std::isfinite(ss)) return;
+    const double floor_ss =
+        static_cast<double>(n_pairs) * std::max(1e-30, 1e-26 * mu * mu);
+    if (!(ss > floor_ss) || !std::isfinite(ss)) return;
     fc_inv_norm[static_cast<size_t>(wk)] = 1.0 / std::sqrt(ss);
   }
 
@@ -1482,12 +1503,27 @@ void init_spectral_and_stft_plans(const FeatureParams &params,
                                   BatchFeaturePlan &plan) {
   plan.win_welch_sel.resize(static_cast<size_t>(plan.n_win));
   if (plan.need_welch) {
+    // First pass: find the maximum effective segment length across all windows
+    // so shorter windows are zero-padded to the shared master FFT grid
+    // (preserving per-window Hann energy U while aligning every frequency bin).
+    for (int w = 0; w < plan.n_win; ++w) {
+      const int T_w =
+          static_cast<int>(plan.win_indices[static_cast<size_t>(w)].size());
+      if (T_w <= 0) continue;
+      const int eff_np =
+          resolve_welch_window(T_w, params.welch_nperseg, params.welch_noverlap)
+              .first;
+      if (eff_np > plan.max_welch_nfft) {
+        plan.max_welch_nfft = eff_np;
+      }
+    }
     for (int w = 0; w < plan.n_win; ++w) {
       const int T_w =
           static_cast<int>(plan.win_indices[static_cast<size_t>(w)].size());
       if (T_w <= 0) continue;
       WelchPlan wp;
-      wp.init(T_w, params.fs, params.welch_nperseg, params.welch_noverlap);
+      wp.init(T_w, params.fs, params.welch_nperseg, params.welch_noverlap,
+              plan.max_welch_nfft);
       if (wp.n_freq > plan.max_welch_nfreq) {
         plan.max_welch_nfreq = wp.n_freq;
         plan.master_welch_freqs = wp.freqs;
@@ -1621,7 +1657,9 @@ void compute_window_tier1_moments(const double *wptr, size_t ns_eff, int T_w,
       sab += std::fabs(x);
       ssq += x * x;
       stx += static_cast<double>(t) * x;
-      if (std::signbit(px) != std::signbit(x)) zc += 1.0;
+      const double pxs = (px == 0.0) ? 0.0 : px;
+      const double xs = (x == 0.0) ? 0.0 : x;
+      if (std::signbit(pxs) != std::signbit(xs)) zc += 1.0;
       trapz += (px + x) * half_dt;
       px = x;
     }
@@ -1719,10 +1757,12 @@ void compute_window_welch_coherence(const double *wptr, int n_outer,
                                     size_t ng, size_t n_pairs_eff,
                                     const FeatureParams &params,
                                     const std::vector<int> &sel_w,
+                                    int req_nfft,
                                     std::vector<double> &group_traces,
                                     std::vector<double> &all_coh_grp) {
   WelchPlan coh_wp;
-  coh_wp.init(T_w, params.fs, params.welch_nperseg, params.welch_noverlap);
+  coh_wp.init(T_w, params.fs, params.welch_nperseg, params.welch_noverlap,
+              req_nfft);
   const size_t n_sel_w = sel_w.size();
   const size_t grp_coh_elems = checked_mul(
       n_sel_w, n_pairs_eff, "compute_batch_features_nd: grp_coh_elems");
@@ -2111,11 +2151,12 @@ void write_welch_feature_output(const std::string &name,
   if (nf <= 0 || ns_eff == 0u) return;
 
   if (name == "psd_raw") {
+    const int copy_nf = std::min(nf, max_welch_nfreq);
     for (size_t s = 0; s < ns_eff; ++s) {
       const double *p = welch_res.psd.data() + s * static_cast<size_t>(nf);
       if (!check_psd_row_finite(p, nf)) continue;
       std::memcpy(w_out + s * static_cast<size_t>(max_welch_nfreq), p,
-                  static_cast<size_t>(nf) * sizeof(double));
+                  static_cast<size_t>(copy_nf) * sizeof(double));
     }
   } else if (name == "welch_psd" || name == "spectral_centroid" ||
              name == "soft_peak_freq") {
@@ -2346,7 +2387,7 @@ void compute_window_features(BatchFeaturePlan &plan, int w, const double *wptr,
   if (plan.need_welch_psd && plan.ns_eff > 0u) {
     welch_res = compute_welch_psd(wptr, static_cast<int>(plan.ns_eff), T_w,
                                   params.fs, params.welch_nperseg,
-                                  params.welch_noverlap);
+                                  params.welch_noverlap, plan.max_welch_nfft);
   }
 
   const auto &sel_w = plan.win_welch_sel[static_cast<size_t>(w)];
@@ -2355,7 +2396,8 @@ void compute_window_features(BatchFeaturePlan &plan, int w, const double *wptr,
       !sel_w.empty()) {
     compute_window_welch_coherence(wptr, plan.n_outer, plan.n_sp_eff,
                                    plan.n_modes, T_w, plan.ng, plan.n_pairs_eff,
-                                   params, sel_w, group_traces, all_coh_grp);
+                                   params, sel_w, plan.max_welch_nfft,
+                                   group_traces, all_coh_grp);
   }
 
   ArbitraryRealDftPlan kura_plan;

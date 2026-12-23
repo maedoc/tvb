@@ -80,6 +80,7 @@ fn main(
   let out_exp: fp64 = fp64_div(FP64_ONE, p_alp);
   let log_unex: fp64 = fp64_log1p(fp64_neg(p_e0));
   let ex_echo: fp64 = fp64_mul(p_e0, p_te);
+  // GPU Balloon-Windkessel uses the Stephan2007 readout (Obata2004 is not exposed).
   let k1: fp64 = fp64_mul(vec2<f32>(4.30000019, -1.90734863e-7), fp64_mul(p_f0, ex_echo));
   let k2: fp64 = fp64_mul(p_ir, fp64_mul(p_r0, ex_echo));
   let k3: fp64 = fp64_sub(FP64_ONE, p_ir);

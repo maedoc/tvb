@@ -179,6 +179,9 @@ def evaluate_wave_metrics(
     turb = float(waves.amplitude_turbulence(phases, ker, is_phase=True))
     casc = waves.information_cascade(phases, tract_lengths, lags=cascade_lags, lam=lam, is_phase=True)
     # Spectral distance between simulated and empirical shapes is computed in caller
+    phi = np.asarray(cpca["p1_phase_delay_rad"], dtype=np.float64)
+    circ_r = float(np.abs(np.mean(np.exp(1j * phi))))
+    circ_std = float(np.sqrt(-2.0 * np.log(max(circ_r, 1e-12))))
     return {
         "cpca": cpca,
         "lko_mean": float(np.mean(lko)),
@@ -188,13 +191,17 @@ def evaluate_wave_metrics(
         "cascade_lags": np.asarray(cascade_lags, dtype=np.int64),
         "top3_frac": float(cpca["var_ratio"][:3].sum()),
         "top3_of_10": float(cpca["var_ratio_top10"][:3].sum()),
-        "phase_spread_rad": float(np.std(cpca["p1_phase_delay_rad"])),
+        "phase_spread_rad": circ_std,
         "phases": phases,
     }
 
 
 def extract_lag_projection(ts_t_n: np.ndarray, max_lag: int = 4) -> np.ndarray:
-    """Estimate mean signed centroid lag per node weighted by ``|cross-correlation|``."""
+    """Estimate mean signed centroid lag per node weighted by ``|cross-correlation|``.
+
+    Note: weighting by ``|xc|`` (unsigned magnitude) treats anti-correlated lag
+    peaks identically to positively correlated peaks.
+    """
     x = np.asarray(ts_t_n, dtype=np.float64)
     x = (x - x.mean(axis=0, keepdims=True)) / np.maximum(x.std(axis=0, keepdims=True), 1e-12)
     n_t, n_reg = x.shape
@@ -317,7 +324,7 @@ def plot_tvb_cpca_and_waves(
     c_lags = np.asarray(best_metrics.get("cascade_lags", np.arange(1, len(casc) + 1)))
     axes[0, 2].plot(c_lags, casc, "o-", color="#e76f51", lw=2.2, ms=7)
     axes[0, 2].set_xlabel("Propagation lag (TR)")
-    axes[0, 2].set_ylabel("Information cascade (|corr|)")
+    axes[0, 2].set_ylabel(r"Same-scale $R_\lambda$ autocorr (signed)")
     axes[0, 2].set_title(
         f"Cascade | LKO={best_metrics['lko_mean']:.2f} | Turb={best_metrics['turbulence']:.3f}"
     )
@@ -325,7 +332,7 @@ def plot_tvb_cpca_and_waves(
     axes[0, 2].grid(alpha=0.3)
 
     for ax, grid, title, cmap in [
-        (axes[1, 0], top3_grid, "Top-3 CPCA Variance Fraction", "magma"),
+        (axes[1, 0], top3_grid, "Top-3 share of Top-10 (%)", "magma"),
         (axes[1, 1], turb_grid, "Amplitude Turbulence (R_std)", "viridis"),
         (axes[1, 2], spread_grid, "cPC1 Phase-Delay Spread (rad)", "plasma"),
     ]:

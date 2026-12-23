@@ -79,6 +79,8 @@ struct FeatureOptions {
   int nperseg = tvb::ir::kDefaultWelchNperseg;
   /// Welch segment overlap length.
   int noverlap = tvb::ir::kDefaultWelchNoverlap;
+  /// Optional zero-padded FFT length (`<= nperseg` uses `nperseg`).
+  int nfft = -1;
   /// Return `log(psd + log_eps)` when `true`.
   bool log_psd = tvb::ir::kDefaultWelchLog;
   /// Numerical floor for log-PSD evaluation.

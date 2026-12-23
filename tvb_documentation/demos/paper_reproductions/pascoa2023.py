@@ -320,16 +320,24 @@ def compute_bold_and_fc(r_e_tn: np.ndarray, dt_tavg_ms: float) -> Tuple[np.ndarr
 
 
 def fit_exp_decay(dists: np.ndarray, delta_cei_pct: np.ndarray) -> Tuple[np.ndarray, float]:
-    """Fit ``a * exp(-b * d)`` to ``|ΔcEI(%)|`` vs Euclidean distance and return curve & R²."""
-    y = np.abs(delta_cei_pct)
+    """Fit ``a * exp(-b * d)`` to signed ``ΔcEI(%)`` vs Euclidean distance and return curve & signed R²."""
+    y = np.asarray(delta_cei_pct, dtype=np.float64)
+    p0_a = float(y[np.argmin(dists)]) if y.size else 0.0
     try:
-        popt, _ = optimize.curve_fit(lambda d, a, b: a * np.exp(-b * d), dists, y, p0=[max(float(y.max()), 1.0), 0.03], maxfev=4000)
+        popt, _ = optimize.curve_fit(
+            lambda d, a, b: a * np.exp(-b * d),
+            dists,
+            y,
+            p0=[p0_a, 0.03],
+            bounds=([-np.inf, 0.0], [np.inf, 1.0]),
+            maxfev=4000,
+        )
         pred = popt[0] * np.exp(-popt[1] * dists)
-    except RuntimeError:
+    except (RuntimeError, ValueError):
         pred = np.full_like(y, float(np.mean(y)))
     ss_res = float(np.sum((y - pred) ** 2))
     ss_tot = float(np.sum((y - np.mean(y)) ** 2)) + 1e-12
-    return -pred, float(1.0 - ss_res / ss_tot)
+    return pred, float(1.0 - ss_res / ss_tot)
 
 
 def plot_fig2_sweep(
@@ -454,13 +462,24 @@ def plot_fig5_6_excitability(
     idx_l_m1, idx_r_m1 = labs.index("l_precentral"), labs.index("r_precentral")
     idx_l_s1, idx_r_s1 = labs.index("l_postcentral"), labs.index("r_postcentral")
     idx_l_mt, idx_r_mt = labs.index("l_middletemporal"), labs.index("r_middletemporal")
-    asym = [float(((r["c_ei_t2"][idx_r_m1] / r["c_ei_t2"][idx_l_m1]) / (r["c_ei_t0"][idx_r_m1] / r["c_ei_t0"][idx_l_m1]) - 1.0) * 100.0) for r in lesion_results]
+    asym, asym_masked = [], []
+    for r in lesion_results:
+        if int(r["idx"]) in (idx_l_m1, idx_r_m1):
+            # Mask l_precentral/r_precentral asymmetry when that motor ROI itself is lesioned
+            asym.append(0.0)
+            asym_masked.append(True)
+        else:
+            asym.append(float(((r["c_ei_t2"][idx_r_m1] / r["c_ei_t2"][idx_l_m1]) / (r["c_ei_t0"][idx_r_m1] / r["c_ei_t0"][idx_l_m1]) - 1.0) * 100.0))
+            asym_masked.append(False)
     mt_vals = [float(0.5 * (r["delta_cei_pct"][idx_l_mt] + r["delta_cei_pct"][idx_r_mt])) for r in lesion_results]
     s1_vals = [float(0.5 * (r["delta_cei_pct"][idx_l_s1] + r["delta_cei_pct"][idx_r_s1])) for r in lesion_results]
     x = np.arange(len(lesion_results)); w = 0.25
     axes[2].bar(x - w, mt_vals, w, label="Mid-temporal Δc_EI", color="#9467bd")
     axes[2].bar(x, s1_vals, w, label="Postcentral Δc_EI", color="#17becf")
     axes[2].bar(x + w, asym, w, label="Motor R/L asym (Eq. 10)", color="#e377c2")
+    for xi, is_m in zip(x, asym_masked):
+        if is_m:
+            axes[2].text(xi + w, 0.3, "N/A\n(M1 les.)", ha="center", va="bottom", fontsize=6.0, color="#6b21a8")
     axes[2].axhline(0, color="#111", lw=0.7)
     axes[2].set_xticks(x); axes[2].set_xticklabels([r["name"].replace("_", "\n") for r in lesion_results], fontsize=7.5)
     axes[2].set_ylabel("Change (%)"); axes[2].set_title("C  Stroke Side-Effect Biomarkers", fontweight="bold", fontsize=9.5)

@@ -3761,9 +3761,16 @@ def _resolve_mosaic_stim_target(st, sn, model_info):
         raise ValueError(f"Stimulus for subnetwork {sn.name!r} must have a non-empty 1D target_cvar array; got shape {target_slots.shape}.")
     if target_slots.dtype.kind not in "iu":
         raise ValueError(f"Stimulus for subnetwork {sn.name!r} has non-integer target_cvar {target_slots.tolist()}.")
+    from tvb.simulator.mosaic.cvar_utils import model_coupling_slot_count
+
     target_indices = [int(i) for i in target_slots]
-    if any(i < 0 or i >= int(model_info.n_cvar) for i in target_indices):
-        raise ValueError(f"Stimulus for subnetwork {sn.name!r} has target slots {target_indices} outside [0, {int(model_info.n_cvar) - 1}].")
+    n_slots = (
+        int(model_coupling_slot_count(sn.model))
+        if getattr(sn, "model", None) is not None
+        else int(model_info.n_cvar)
+    )
+    if any(i < 0 or i >= n_slots for i in target_indices):
+        raise ValueError(f"Stimulus for subnetwork {sn.name!r} has target slots {target_indices} outside [0, {n_slots - 1}].")
     return ir.StimTarget.CouplingSlot, target_indices
 
 
@@ -3854,6 +3861,15 @@ def _channel_target_scale(tsc: Optional[np.ndarray], ch_i: int) -> float:
     return float(tsc[0]) if tsc.size == 1 else 1.0
 
 
+def _resolve_tgt_state_cvar(tgt_model_cvar: np.ndarray, tgt: int) -> int:
+    if tgt < 0 or tgt >= tgt_model_cvar.size:
+        raise ValueError(
+            f"Projection target coupling slot {tgt} is outside valid range "
+            f"[0, {max(0, int(tgt_model_cvar.size) - 1)}]."
+        )
+    return int(tgt_model_cvar[tgt])
+
+
 def _mosaic_proj_channels(p, src_cvars_list, tgt_cvars_list, tgt_model, coupling_kind) -> List[ir.ChannelSpec]:
     is_collapsing = coupling_kind in (
         ir.CouplingKind.SigmoidalJansenRit, ir.CouplingKind.PreSigmoidalMosaicDynamic, ir.CouplingKind.PreSigmoidalClassicDynamic,
@@ -3862,7 +3878,7 @@ def _mosaic_proj_channels(p, src_cvars_list, tgt_cvars_list, tgt_model, coupling
     tsc = _target_scales_raw(p)
     if len(tgt_cvars_list) == 1:
         tgt = tgt_cvars_list[0]
-        tgt_sv = int(tgt_model_cvar[tgt]) if tgt < tgt_model_cvar.size else 0
+        tgt_sv = _resolve_tgt_state_cvar(tgt_model_cvar, tgt)
         ts = _channel_target_scale(tsc, 0)
         if is_collapsing or len(src_cvars_list) == 1:
             return [ir.ChannelSpec(list(src_cvars_list), tgt, ts, tgt_sv)]
@@ -3870,7 +3886,7 @@ def _mosaic_proj_channels(p, src_cvars_list, tgt_cvars_list, tgt_model, coupling
     channels: List[ir.ChannelSpec] = []
     for ch_i, tgt in enumerate(tgt_cvars_list):
         srcs = list(src_cvars_list) if (is_collapsing or len(src_cvars_list) == 1) else [src_cvars_list[ch_i]]
-        tgt_sv = int(tgt_model_cvar[tgt]) if tgt < tgt_model_cvar.size else 0
+        tgt_sv = _resolve_tgt_state_cvar(tgt_model_cvar, tgt)
         channels.append(ir.ChannelSpec(srcs, tgt, _channel_target_scale(tsc, ch_i), tgt_sv))
     return channels
 
@@ -3950,6 +3966,7 @@ def _get_packed_mosaic_proj_csr(p):
         if cached is not None and cached[0] == sig:
             return cached[1]
     weights_csr = p.weights.tocsr().copy().astype(np.float32)
+    weights_csr.sum_duplicates()
     nz_mask = weights_csr.data.astype(bool)
     weights_csr.eliminate_zeros()
     idelays = _mosaic_proj_idelays(p, weights_csr, nz_mask)

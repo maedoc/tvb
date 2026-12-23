@@ -139,9 +139,10 @@ plt.show()
 # - **Full-hemisphere `m_intra_all` caveat**: Because `hcp_84_connectome.npz` (`84` ROIs vs `N_n = 88` in Hashemi et al.)
 #   omits ROI labels, `m_intra_all` masks all intra-hemispheric connections rather than limbic-only tracts, and `(α, β)`
 #   are omitted from the 4D inference setup.
-# - **Corrected seizure propagation direction & `NPE` vs. `PF`/`Laplace` accuracy**: Switching from `healthy_to_focus.a`
-#   (quiescent cortex `x0 = -2.5`) to **`focus_to_healthy.a`** with propagation-zone cortex (`x0 = -2.05`) produces genuine
-#   healthy-node recruitment and improves the sloppy Hessian eigenvalue by two orders of magnitude. While **`Pathfinder`
-#   (`mean = [0.352, -1.481]`) and `Laplace` (`mode = [0.378, -1.480]`) cover `True = [0.28, -1.48]` cleanly**, the
-#   single-pass `NPE` MAF fit **splits into two narrow vertical streaks (`med = [0.563, -1.425]`) missing truth on both
-#   parameters** in Panel A (even though Panel C's focus `std` PPC band `[0.993, 1.011]` looks tight due to focus saturation).
+# - **Corrected seizure propagation direction & `focus_to_healthy.a` double-scaling fix**: Switching from
+#   `healthy_to_focus.a` (quiescent cortex `x0 = -2.5`) to **`focus_to_healthy.a`** with propagation-zone cortex
+#   (`x0 = -2.05`) produces genuine healthy-node recruitment and improves the sloppy Hessian eigenvalue by two orders
+#   of magnitude. Setting `scale=1.0` with `coupling=Difference(a=scale)` on `focus -> healthy` prevents sweep/fit/SBI
+#   overrides of `focus_to_healthy.a` from double-multiplying by a baked-in `scale=0.28` (which previously shrunk
+#   the NPE prior bank's effective coupling range to `[0.014, 0.168]` and pushed `obs` at `a=0.28` out of distribution),
+#   while explicit `fs=2000.0` is passed to `FeaturePipeline` as defense-in-depth.

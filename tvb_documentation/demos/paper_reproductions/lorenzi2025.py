@@ -58,7 +58,7 @@ BANDS = {
     "delta": (0.4, 4.0),
     "theta": (4.0, 8.0),
     "alpha": (8.0, 13.0),
-    "beta": (12.0, 30.0),
+    "beta": (13.0, 30.0),
     "gamma": (30.0, 100.0),
 }
 BAND_COLORS = {
@@ -188,8 +188,9 @@ def _build_crbl_model(ext_mossy_khz: float = 4.0e-3) -> models.CerebellarMF:
     )
 
 
-def _crbl_scheme(dt: float = 0.1, sigma_ou: float = 1.0, seed: int = 42) -> integrators.HeunStochastic:
+def _crbl_scheme(dt: float = 0.1, sigma_ou: float = 0.02, seed: int = 42) -> integrators.HeunStochastic:
     # CerebellarMF multiplies the OU state internally by weight_noise (4e-3).
+    # sigma_ou=0.02 yields stationary std ~0.102 Hz (~32% of 0.315 Hz mossy drive, ~0.1% clamped, ~1.00x mean).
     nsig = np.array([0.0, 0.0, 0.0, 0.0, 0.5 * (sigma_ou ** 2)])[:, None, None]
     return integrators.HeunStochastic(
         dt=dt,
@@ -215,13 +216,30 @@ def _make_bold_matrix(emp_bold: np.ndarray, idx: np.ndarray) -> np.ndarray:
 
 
 def _gmm(x: np.ndarray) -> np.ndarray:
-    """Min-max normalize array to [0, 1]."""
+    """Global min-max normalize array to [0, 1] (kept for backward compatibility)."""
     lo, hi = float(np.min(x)), float(np.max(x))
     return (x - lo) / (hi - lo + 1e-12)
 
 
+def _rmm(x: np.ndarray) -> np.ndarray:
+    """Per-region min-max normalize (T, N) BOLD array to [0, 1]."""
+    lo = np.min(x, axis=0, keepdims=True)
+    hi = np.max(x, axis=0, keepdims=True)
+    return (x - lo) / (hi - lo + 1e-12)
+
+
+def _fc_upper_corr(fc_a: np.ndarray, fc_b: np.ndarray) -> float:
+    """Pearson correlation between upper triangles of two FC matrices."""
+    iu = np.triu_indices(fc_a.shape[0], k=1)
+    a, b = fc_a[iu], fc_b[iu]
+    if np.std(a) < 1e-12 or np.std(b) < 1e-12:
+        return 0.0
+    r = float(np.corrcoef(a, b)[0, 1])
+    return 0.0 if not np.isfinite(r) else r
+
+
 def _bold_timepoint_mae(emp_norm: np.ndarray, sim_norm: np.ndarray) -> np.ndarray:
-    """Regional time-point-wise BOLD MAE (Lorenzi et al. 2025, Methods p. 15)."""
+    """Regional time-point-wise BOLD MAE (secondary diagnostic for stochastic runs)."""
     return np.mean(np.abs(emp_norm - sim_norm), axis=0)
 
 
@@ -359,6 +377,7 @@ def run_open_loop_study(
     subjects: Dict[str, Dict[str, np.ndarray]] = dataset["subjects"]
     models_list = ("crbl_mf", "ww", "wc", "go")
     mae_reg: Dict[str, List[np.ndarray]] = {m: [] for m in models_list}
+    fc_corr: Dict[str, List[float]] = {m: [] for m in models_list}
     sim_fcs: Dict[str, List[np.ndarray]] = {m: [] for m in models_list}
     emp_fcs: List[np.ndarray] = []
     example_rates = None
@@ -381,10 +400,11 @@ def run_open_loop_study(
             b_arr = y_bold[:, 0, :, 0]
             b_cut = b_arr.shape[0] // 3
             n_pts = b_arr.shape[0] - b_cut
-            emp_norm = _gmm(sub["emp_bold"][b_cut : b_cut + n_pts, CRBL_CTX_INDICES])
+            emp_norm = _rmm(sub["emp_bold"][b_cut : b_cut + n_pts, CRBL_CTX_INDICES])
             sim_fc = _sim_bold_to_fc(b_arr)
             sim_fcs[mname].append(sim_fc)
-            mae_reg[mname].append(_bold_timepoint_mae(emp_norm, _gmm(b_arr[b_cut:])))
+            fc_corr[mname].append(_fc_upper_corr(emp_fc, sim_fc))
+            mae_reg[mname].append(_bold_timepoint_mae(emp_norm, _rmm(b_arr[b_cut:])))
             if mname == "crbl_mf" and idx == 0:
                 t_burn = min(250, len(t_tavg) // 4)
                 example_t = t_tavg[t_burn:] / 1000.0
@@ -399,6 +419,7 @@ def run_open_loop_study(
         "subject_ids": sids,
         "labels_27": subjects[sids[0]]["labels_27"],
         "mae_regional": {m: np.array(v) for m, v in mae_reg.items()},
+        "fc_corr": {m: np.array(v) for m, v in fc_corr.items()},
         "sim_fc_mean": {m: np.mean(v, axis=0) for m, v in sim_fcs.items()},
         "emp_fc_mean": np.mean(emp_fcs, axis=0),
         "example_t_s": example_t,
@@ -504,11 +525,11 @@ def run_closed_loop_study(
         b_crbl_dcn = sim_c.local_results["cereb_dcn"][1][1][:, 0, :, 0]
         b_cut = b_crbl_c.shape[0] // 3
         n_pts = b_crbl_c.shape[0] - b_cut
-        emp_norm = _gmm(sub["emp_bold"][b_cut : b_cut + n_pts])
+        emp_norm = _rmm(sub["emp_bold"][b_cut : b_cut + n_pts])
         sim_c_norm = np.zeros_like(emp_norm)
-        sim_c_norm[:, CRBL_CTX_INDICES] = _gmm(b_crbl_c[b_cut:])
-        sim_c_norm[:, CEREB_DCN_INDICES] = _gmm(b_crbl_dcn[b_cut:])
-        sim_t_norm = _gmm(b_wb_arr[b_cut:])
+        sim_c_norm[:, CRBL_CTX_INDICES] = _rmm(b_crbl_c[b_cut:])
+        sim_c_norm[:, CEREB_DCN_INDICES] = _rmm(b_crbl_dcn[b_cut:])
+        sim_t_norm = _rmm(b_wb_arr[b_cut:])
 
         res["crbl_cmf"].append(_bold_timepoint_mae(emp_norm[:, CRBL_CTX_INDICES], sim_c_norm[:, CRBL_CTX_INDICES]))
         res["crbl_tvb"].append(_bold_timepoint_mae(emp_norm[:, CRBL_CTX_INDICES], sim_t_norm[:, CRBL_CTX_INDICES]))
@@ -801,10 +822,10 @@ def plot_fig7_rhythms(closed_res: Dict[str, object], fs_hz: float = 250.0) -> pl
         fmask = (freqs >= lo) & (freqs < hi)
         if not np.any(fmask):
             continue
-        # Mean PSD across bins avoids trapezoidal edge-bin width bias on narrow bands
-        b_mean = psd_norm[fmask].mean(axis=0)
-        auc[:, bi] = b_mean.mean(axis=1)
-        reg_band[:, bi] = b_mean.mean(axis=0)
+        # Integrated band power across non-overlapping frequency bands (np.trapezoid)
+        b_int = np.trapezoid(psd_norm[fmask], freqs[fmask], axis=0)
+        auc[:, bi] = b_int.mean(axis=1)
+        reg_band[:, bi] = b_int.mean(axis=0)
 
     fig = plt.figure(figsize=(12, 7.8))
     gs = fig.add_gridspec(2, 2, height_ratios=[1.05, 1.1], hspace=0.48, wspace=0.3)
@@ -815,7 +836,7 @@ def plot_fig7_rhythms(closed_res: Dict[str, object], fs_hz: float = 250.0) -> pl
     for bi, bname in enumerate(band_names):
         ax_a.bar(x + (bi - 2) * w, auc[:, bi], width=w, color=BAND_COLORS[bname], edgecolor="#666", lw=0.4, label=bname)
     ax_a.set_xticks(x); ax_a.set_xticklabels(pops)
-    ax_a.set_ylabel("Mean normalized PSD"); ax_a.set_title("A  Population band power", fontweight="bold", pad=22)
+    ax_a.set_ylabel("Integrated norm. PSD (a.u.·Hz)"); ax_a.set_title("A  Population band power", fontweight="bold", pad=22)
     ax_a.set_ylim(0.0, max(float(auc.max()) * 1.18, 0.1))
     ax_a.legend(frameon=False, fontsize=7.5, ncol=5, loc="lower center", bbox_to_anchor=(0.5, 1.00))
 

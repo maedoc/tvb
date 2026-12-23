@@ -230,8 +230,18 @@ def fetch_brainvision_window(
         markers = _parse_vmrk(vmrk_path.read_text(encoding="utf-8", errors="replace"))
     except (urllib.error.URLError, subprocess.CalledProcessError, OSError):
         markers = []
+    orient = str(meta.get("data_orientation", "MULTIPLEXED")).upper()
+    if orient != "MULTIPLEXED":
+        raise ValueError(
+            f"fetch_brainvision_window only supports DataOrientation=MULTIPLEXED, got {orient!r}"
+        )
     dtype_map = {"INT_16": np.dtype("<i2"), "INT_32": np.dtype("<i4"), "IEEE_FLOAT_32": np.dtype("<f4")}
-    dt = dtype_map.get(str(meta["bin_fmt"]), np.dtype("<i2"))
+    bin_fmt = str(meta["bin_fmt"])
+    if bin_fmt not in dtype_map:
+        raise ValueError(
+            f"Unsupported BrainVision BinaryFormat {bin_fmt!r}; expected one of {sorted(dtype_map)}"
+        )
+    dt = dtype_map[bin_fmt]
     n_chan = int(meta["n_chan"])
     sfreq = float(meta["sfreq"])
     s0 = max(0, int(round(start_s * sfreq)))

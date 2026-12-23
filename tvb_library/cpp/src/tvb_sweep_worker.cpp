@@ -782,10 +782,10 @@ class SweepWorkerState {
           for (size_t s = 0; s < n_sn; ++s) {
             run_subnet_heun_fused(s, /*n_sub=*/2, store_mid_xi);
           }
-          step_monitors(t_abs, base_row, active_lanes, result,
+          step_monitors(t_abs, stim_step, base_row, active_lanes, result,
                         /*read_from_xi=*/true);
-          step_monitors(t_abs + 1u, base_row, active_lanes, result,
-                        /*read_from_xi=*/false);
+          step_monitors(t_abs + 1u, stim_step + 1u, base_row, active_lanes,
+                        result, /*read_from_xi=*/false);
         } else {
           for (int sub = 0; sub < 2; ++sub) {
             const uint64_t t_sub = t_abs + static_cast<uint64_t>(sub);
@@ -809,7 +809,7 @@ class SweepWorkerState {
                 push_state_to_ring(s, slot);
               }
             }
-            step_monitors(t_sub, base_row, active_lanes, result,
+            step_monitors(t_sub, s_sub, base_row, active_lanes, result,
                           /*read_from_xi=*/false);
           }
         }
@@ -836,7 +836,7 @@ class SweepWorkerState {
       } else {
         step_per_stage(t_abs, stim_step);
       }
-      step_monitors(t_abs, base_row, active_lanes, result,
+      step_monitors(t_abs, stim_step, base_row, active_lanes, result,
                     /*read_from_xi=*/false);
       ++t_abs;
       ++stim_step;
@@ -1172,25 +1172,24 @@ class SweepWorkerState {
           copy_lane_values_padded<W>(ov.values.data(), base_row, active_lanes,
                                      pw.cv_w.data());
         }
+        const uint32_t h_cap =
+            pre_.eff_H_cap.empty()
+                ? src.H_cap
+                : pre_.eff_H_cap[static_cast<size_t>(p.src_subnet)];
+        const uint32_t max_delay = (h_cap > 0u) ? (h_cap - 1u) : 0u;
         const size_t n_edges = p.lengths.size();
-        const double inv_dt = 1.0 / src.dt;
         for (size_t e = 0; e < n_edges; ++e) {
           const double len = static_cast<double>(p.lengths[e]);
+          const uint32_t d_fallback =
+              (e < p.idelays.size()) ? static_cast<uint32_t>(p.idelays[e]) : 0u;
           uint32_t *dst_d = pw.idelays_w.data() + e * static_cast<size_t>(W);
           for (int l = 0; l < W; ++l) {
-            const double raw_d =
-                len / static_cast<double>(pw.cv_w[static_cast<size_t>(l)]) *
-                inv_dt;
-            if (raw_d > 0.0) {
-              const double fl = std::floor(raw_d);
-              const double frac = raw_d - fl;
-              const double rounded =
-                  (frac > 0.5 || (frac == 0.5 && std::fmod(fl, 2.0) != 0.0))
-                      ? (fl + 1.0)
-                      : fl;
-              dst_d[l] = static_cast<uint32_t>(rounded);
+            const double cv_l = static_cast<double>(pw.cv_w[static_cast<size_t>(l)]);
+            if (cv_l > 0.0 && src.dt > 0.0) {
+              dst_d[l] = proj_detail::round_delay_steps_nearest(
+                  len, cv_l, src.dt, max_delay, h_cap);
             } else {
-              dst_d[l] = 0u;
+              dst_d[l] = d_fallback;
             }
           }
         }
@@ -1944,19 +1943,19 @@ class SweepWorkerState {
     return amp_out != 0.0f;
   }
 
-  void apply_coupling_stimuli(size_t s, uint64_t t_abs_cur,
-                              uint64_t stim_step_cur) {
+  void apply_coupling_stimuli(size_t s, uint64_t sub_step_cur,
+                              uint64_t stim_step_cur,
+                              float *c_dst_override = nullptr) {
     const CompiledSubnet &sn = net_.subnets[s];
     if (sn.stimuli.empty()) return;
     SubnetWork &sw = subnets_[s];
-    float *c_dst = sw.c.data();
+    float *c_dst = (c_dst_override != nullptr) ? c_dst_override : sw.c.data();
     const size_t nmw = static_cast<size_t>(sn.n_nodes) *
                        static_cast<size_t>(sn.n_modes) * static_cast<size_t>(W);
     for (size_t st_i = 0; st_i < sn.stimuli.size(); ++st_i) {
       const CompiledStim &st = sn.stimuli[st_i];
       if (st.target != StimTarget::CouplingSlot) continue;
-      const uint64_t idx =
-          (st.continuous_time ? t_abs_cur : stim_step_cur) + 1u;
+      const uint64_t idx = st.continuous_time ? sub_step_cur : stim_step_cur;
       float amp = 0.0f;
       if (!eval_stim_amp(st, idx, amp)) continue;
       const float *sc = sw.stim_scale.data() + st_i * static_cast<size_t>(W);
@@ -2182,7 +2181,7 @@ class SweepWorkerState {
           }
           const float *nz_cur = (sub == 0) ? nz0 : nz1;
           const double t0_ms =
-              static_cast<double>(sw.subnet_step + 1u + static_cast<uint64_t>(sub)) * sn.dt;
+              static_cast<double>(sw.subnet_step + static_cast<uint64_t>(sub)) * sn.dt;
           prog.eval_one_node_simd<W>(dx1_loc, x_loc, (n_cv > 0) ? c_loc : nullptr, n_cv, reg, t0_ms);
           if (nz_cur != nullptr) {
             for (int sv = 0; sv < n_sv; ++sv) {
@@ -2793,12 +2792,15 @@ class SweepWorkerState {
         dst_w[l] = tap_w[l];
         continue;
       }
+      const uint32_t max_delay = (ctx.src_H_cap > 0u) ? (ctx.src_H_cap - 1u) : 0u;
       dst_w[l] = proj_detail::sample_delay_interp_f32(
-          ctx.p.delay_interp, len, cv_l, ctx.src.dt, [&](uint32_t dc) {
+          ctx.p.delay_interp, len, cv_l, ctx.src.dt,
+          [&](uint32_t dc) {
             float tap_w[W];
             read_src_w(ctx, src_node, m, raw_sv, hslot, dc, tap_w);
             return tap_w[l];
-          });
+          },
+          max_delay);
     }
   }
 
@@ -3427,7 +3429,7 @@ class SweepWorkerState {
 
     const bool comp_f32 = sn.effective_compensated_f32;
     float *comp = comp_f32 ? sw.x_comp.data() : nullptr;
-    const double t0_ms = static_cast<double>(subnet_local_step) * sn.dt;
+    const double t0_ms = static_cast<double>(sw.subnet_step) * sn.dt;
 
     switch (sn.integrator) {
       case IntegratorKind::Euler:
@@ -3523,7 +3525,7 @@ class SweepWorkerState {
     }
     const uint64_t t1 = t_abs_cur + 1u;
     for (size_t s = 0; s < n_sn; ++s) {
-      apply_coupling_stimuli(s, t_abs_cur, stim_step_cur);
+      apply_coupling_stimuli(s, subnets_[s].subnet_step, stim_step_cur);
       if (pre_.has_pre_step_afferent_mon) {
         std::copy(subnets_[s].c.begin(), subnets_[s].c.end(),
                   subnets_[s].pre_step_c.begin());
@@ -3572,7 +3574,7 @@ class SweepWorkerState {
       apply_projection(pi, t_abs_cur, /*stage2=*/false, /*write_post_c=*/false);
     }
     for (size_t s = 0; s < n_sn; ++s) {
-      apply_coupling_stimuli(s, t_abs_cur, stim_step_cur);
+      apply_coupling_stimuli(s, subnets_[s].subnet_step, stim_step_cur);
       if (pre_.has_pre_step_afferent_mon) {
         std::copy(subnets_[s].c.begin(), subnets_[s].c.end(),
                   subnets_[s].pre_step_c.begin());
@@ -3598,7 +3600,7 @@ class SweepWorkerState {
         nz = sw.noise_buf.data();
       }
 
-      eval_dfun(s, dx, x, static_cast<double>(t1) * sn.dt);
+      eval_dfun(s, dx, x, static_cast<double>(t_abs_cur) * sn.dt);
       const bool comp_f32 = sn.effective_compensated_f32;
       const float *comp = comp_f32 ? sw.x_comp.data() : nullptr;
       sweep_run_stage1_predictor(sn, n, nmw, comp_f32, sn.dt_f32, x, comp, xi,
@@ -3614,7 +3616,7 @@ class SweepWorkerState {
       apply_projection(pi, t_abs_cur, /*stage2=*/true, /*write_post_c=*/false);
     }
     for (size_t s = 0; s < n_sn; ++s) {
-      apply_coupling_stimuli(s, t_abs_cur, stim_step_cur);
+      apply_coupling_stimuli(s, subnets_[s].subnet_step, stim_step_cur);
       const CompiledSubnet &sn = net_.subnets[s];
       SubnetWork &sw = subnets_[s];
       const size_t nmw = static_cast<size_t>(sn.n_nodes) *
@@ -3633,7 +3635,7 @@ class SweepWorkerState {
 
       if (sn.integrator == IntegratorKind::Heun ||
           sn.integrator == IntegratorKind::HeunStochastic) {
-        eval_dfun(s, dxi, xi, (static_cast<double>(t1) + 1.0) * sn.dt);
+        eval_dfun(s, dxi, xi, static_cast<double>(t_abs_cur + 1u) * sn.dt);
         sweep_run_heun_corrector(sn, n, nmw, comp_f32, sn.dt_f32, x, comp, dx,
                                  dxi, sd, nz);
         apply_constraints(s, x);
@@ -3904,8 +3906,9 @@ class SweepWorkerState {
     }
   }
 
-  void step_monitors(uint64_t t_abs_cur, size_t base_row, int active_lanes,
-                     SweepResult &result, bool read_from_xi = false) {
+  void step_monitors(uint64_t t_abs_cur, uint64_t stim_step_cur,
+                     size_t base_row, int active_lanes, SweepResult &result,
+                     bool read_from_xi = false) {
     if (plan_.monitors.empty()) return;
 
     if (pre_.has_post_step_afferent_mon) {
@@ -3915,6 +3918,10 @@ class SweepWorkerState {
       for (size_t pi = 0; pi < net_.projections.size(); ++pi) {
         apply_projection(pi, t_abs_cur + 1u, /*stage2=*/false,
                          /*write_post_c=*/true);
+      }
+      for (size_t s = 0; s < net_.subnets.size(); ++s) {
+        apply_coupling_stimuli(s, subnets_[s].subnet_step, stim_step_cur + 1u,
+                               subnets_[s].post_c.data());
       }
     }
 

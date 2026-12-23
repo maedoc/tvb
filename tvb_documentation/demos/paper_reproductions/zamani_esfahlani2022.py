@@ -254,6 +254,8 @@ def _relax_rww_fixed_point(
     model: models.ReducedWongWangExcInh,
     sc_w: np.ndarray,
     n_iter: int = 2500,
+    dt_step: float = 0.05,
+    tol: float = 1e-7,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Find the balanced steady state ``(S_e, S_i)`` via damped Euler relaxation."""
     n = sc_w.shape[0]
@@ -265,8 +267,10 @@ def _relax_rww_fixed_point(
         dx = model.dfun(x, c)
         if dx.shape != (2, n, 1):
             raise ValueError(f"Expected dfun shape (2, {n}, 1), got {dx.shape}; reshape per-node params to (N, 1).")
-        se = np.clip(se + dx[0, :, 0], 1e-5, 0.999)
-        si = np.clip(si + dx[1, :, 0], 1e-5, 0.999)
+        se = np.clip(se + dt_step * dx[0, :, 0], 1e-5, 0.999)
+        si = np.clip(si + dt_step * dx[1, :, 0], 1e-5, 0.999)
+        if float(np.max(np.abs(dx[:, :, 0]))) < tol:
+            break
     return se, si
 
 

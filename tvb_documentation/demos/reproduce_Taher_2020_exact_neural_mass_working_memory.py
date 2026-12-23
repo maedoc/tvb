@@ -103,7 +103,7 @@ plt.show()
 # %% [markdown]
 # ## 4. Two-Item Memory Juggling (Fig. 5)
 #
-# Shared inhibition forces two facilitated items to alternate in **anti-phase**, either driven by periodic nonspecific readout pulses ($I_B = 1.2$) or spontaneously via self-sustained population bursts ($I_B = 1.532$). For **B** (`spontaneous`), using a slightly longer second-item loading pulse ($\Delta T_2 = 0.60$ s vs. `0.35 s` in the text) places the trajectory cleanly inside the symmetric anti-phase juggling basin (with `0.35 s`, Item 2 dominates and suppresses Item 1 after $t \approx 2.1$ s). Panel **A** (`periodic`) shows weaker/more irregular Item 1 reactivations after `t = 3.0 s` than the idealized reference raster.
+# Shared inhibition forces two facilitated items to alternate in **anti-phase**, either driven by periodic nonspecific readout pulses ($I_B = 1.2$; `0.15 s` pulse duration + `0.40 s` inter-pulse interval = `0.55 s` onset-to-onset period per Taher et al. p. 14, with `t ∈ [2.4, 3.0] s` reserved for Item 2 cueing) or spontaneously via self-sustained population bursts ($I_B = 1.532$). For **B** (`spontaneous`), using a slightly longer second-item loading pulse ($\Delta T_2 = 0.60$ s vs. `0.35 s` in the text) places the trajectory cleanly inside the symmetric anti-phase juggling basin (with `0.35 s`, Item 2 dominates and suppresses Item 1 after $t \approx 2.1$ s). Panel **A** (`periodic`) shows weaker/more irregular Item 1 reactivations after `t = 3.0 s` than the idealized reference raster because of this skipped readout window near the bifurcation boundary.
 
 # %%
 jug = th.simulate_fig5_juggling(dt=0.0002)

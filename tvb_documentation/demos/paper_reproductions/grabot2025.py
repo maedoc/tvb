@@ -212,15 +212,27 @@ def build_wave_mode_weights(mode: str, n_rings: int = 16) -> Tuple[np.ndarray, n
 
 
 def _fill_ring_edges(w: np.ndarray, offset: int, i: int, n_rings: int, mode: str) -> None:
+    """Populate directed eccentricity ring edges.
+
+    Note: ``TRAV_OUT`` leaves ring ``0`` (fovea) and ``TRAV_IN`` leaves ring
+    ``n_rings - 1`` (periphery) as open noise-driven source boundaries.
+    ``STANDING`` uses reflecting boundary weight ``1.0`` at both ends so every
+    ring has unit row-sum.
+    """
     if mode == "TRAV_OUT" and i > 0:
         w[offset + i, offset + i - 1] = 1.0
     elif mode == "TRAV_IN" and i < n_rings - 1:
         w[offset + i, offset + i + 1] = 1.0
     elif mode == "STANDING":
-        if i > 0:
-            w[offset + i, offset + i - 1] = 0.5
-        if i < n_rings - 1:
-            w[offset + i, offset + i + 1] = 0.5
+        if i == 0 and n_rings > 1:
+            w[offset + i, offset + i + 1] = 1.0
+        elif i == n_rings - 1 and n_rings > 1:
+            w[offset + i, offset + i - 1] = 1.0
+        else:
+            if i > 0:
+                w[offset + i, offset + i - 1] = 0.5
+            if i < n_rings - 1:
+                w[offset + i, offset + i + 1] = 0.5
 
 
 def complex_sensor_vector(sensor_ts: np.ndarray, times_s: np.ndarray, freq_hz: float = 5.0) -> np.ndarray:
@@ -256,12 +268,13 @@ def measure_source_wave_direction(
 ) -> Dict[str, float]:
     """Compute adjacent-ring circular phase gradient along left-hemisphere V1 eccentricity rings.
 
-    Computes local ``Δφ(i+1 - i)`` directly between neighboring rings to avoid the
-    ``k_neighbors=8`` phase-wrapping inversion in ``waves.detect_phase_waves``:
-    ``TRAV_OUT`` (fovea -> periphery) has ``Δφ < 0`` and ``v_x > 0``; ``TRAV_IN`` has ``Δφ > 0``
-    and ``v_x < 0``.
+    Computes local ``Δφ(i+1 - i)`` directly between neighboring rings along the
+    1D eccentricity chain (``waves.detect_phase_waves`` now also supports 1D chains
+    using ``min(2, n_nodes - 1)`` neighbors): ``TRAV_OUT`` (fovea -> periphery)
+    has ``Δφ < 0`` and ``v_x > 0``; ``TRAV_IN`` has ``Δφ > 0`` and ``v_x < 0``.
     """
-    phases = np.angle(signal.hilbert(src_ring_ts, axis=0))
+    centered = src_ring_ts - np.mean(src_ring_ts, axis=0, keepdims=True)
+    phases = np.angle(signal.hilbert(centered, axis=0))
     dphi = np.angle(np.exp(1j * np.diff(phases, axis=1)))
     dphi_med = float(np.angle(np.mean(np.exp(1j * dphi))))
     coh = float(np.abs(np.mean(np.exp(1j * dphi))))

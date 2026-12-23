@@ -143,23 +143,30 @@ plt.show()
 # We construct `DmtHopfPK` via `models.ExprModel.from_equations`, verify Python vs. C++ `ExprVm`
 # numerical parity, and run **4-seed averaged** matched unperturbed vs. weakly forced (`f_amp = 0.01`, matching
 # upstream `analysis_perturbations.py`) trajectories for **DMT** ($\Delta a = 0.022, \beta = 284\text{ s}$) and
-# **Placebo** ($\Delta a = 0.007, \beta = 588\text{ s}$) using upstream `template_sim.py`'s **uniform**
-# `a(t) = 0.07 - Δa · pk(t)` (`r_5ht2a = 1.0`), extracting $\Delta\chi_{\max}$ inside the bolus window `[180, 900] s`.
-# (For comparison, `df_susceptibility_delta_peak.csv` is now filtered strictly to `F_ext == 0.01`.)
+# **Placebo** ($\Delta a = 0.007, \beta = 588\text{ s}$) using **5-HT2A PET-weighted** bifurcation shifts
+# $a_i(t) = 0.07 - \Delta a \cdot r_i^{\mathrm{5\text{-}HT}_{2A}} \cdot \mathrm{pk}(t)$.
+#
+# > **Normalization note (vs. unnormalized RMS & bundled CSV)**: Under supercritical $a_0 = +0.07$,
+# > lowering $a_i(t)$ shrinks the limit-cycle radius $\sqrt{a}$, so unnormalized $\mathrm{RMS}(x_{\mathrm{pert}} - x_{\mathrm{base}})$
+# > is mechanically smaller in DMT than PCB across all 90 regions (negative $\Delta\chi_{\max}$, `r = -0.967` with 5-HT2A).
+# > Normalizing by baseline amplitude $\chi_{\mathrm{rel},i}(t) = \mathrm{RMS}(x_{\mathrm{pert}} - x_{\mathrm{base}}) / \mathrm{RMS}(x_{\mathrm{base}})$
+# > removes the shrinking-radius confound and recovers **positive $\Delta\chi_{\mathrm{rel},\max}$ across all 90 regions**.
+# > Note also that the bundled upstream `df_susceptibility_delta_peak.csv` (Panel 4, `+0.56` to `+1.26`) reports a
+# > nonzero value even at `F_ext = 0.0`, reflecting a different upstream susceptibility definition/unmatched seeds.
 
 # %%
 # Verify Python dfun vs C++ ExprVm parity
-r_uniform = np.ones(n_nodes, dtype=np.float64)
-m_check = p25.build_dmt_hopf_pk_model(omega, r_uniform, a_0=0.07, delta_a=0.022, beta_s=284.0, t_onset_s=180.0, f_amp=0.01)
+r_5ht2a = np.asarray(pet_bel, dtype=np.float64)
+m_check = p25.build_dmt_hopf_pk_model(omega, r_5ht2a, a_0=0.07, delta_a=0.022, beta_s=284.0, t_onset_s=180.0, f_amp=0.01)
 x0_chk = np.vstack([np.full((1, n_nodes), 0.1), np.full((1, n_nodes), -0.05), np.full((1, n_nodes), 200.0)])[:, :, None]
 diff_vm = data_utils.verify_exprvm_parity(m_check, x0_chk, np.zeros((2, n_nodes, 1)), rtol=1e-4, atol=1e-5)
 print(f"DmtHopfPK ExprVm parity max |diff| = {diff_vm:.3e}")
 
 
 def run_pk_sim(delta_a: float, beta_s: float, f_amp: float, seed: int = 42, sim_len_ms: float = 1400000.0):
-    """Run one time-varying pharmacokinetic Hopf simulation in TVB C++ mosaic (uniform a(t) per upstream)."""
+    """Run one time-varying pharmacokinetic Hopf simulation in TVB C++ mosaic (5-HT2A weighted a_i(t))."""
     mdl = p25.build_dmt_hopf_pk_model(
-        omega, r_uniform, a_0=0.07, delta_a=delta_a, beta_s=beta_s, t_onset_s=180.0, f_amp=f_amp, f_stim_hz=0.04,
+        omega, r_5ht2a, a_0=0.07, delta_a=delta_a, beta_s=beta_s, t_onset_s=180.0, f_amp=f_amp, f_stim_hz=0.04,
     )
     sn = Subnetwork(
         name="ctx",
@@ -193,8 +200,8 @@ for sd in seeds_pk:
     _, x_dmt_f = run_pk_sim(delta_a=0.022, beta_s=284.0, f_amp=0.01, seed=sd)
     _, x_pcb_0 = run_pk_sim(delta_a=0.007, beta_s=588.0, f_amp=0.0, seed=sd)
     _, x_pcb_f = run_pk_sim(delta_a=0.007, beta_s=588.0, f_amp=0.01, seed=sd)
-    t_win, cd_i = p25.compute_windowed_susceptibility(x_dmt_f, x_dmt_0, t_s)
-    _, cp_i = p25.compute_windowed_susceptibility(x_pcb_f, x_pcb_0, t_s)
+    t_win, cd_i = p25.compute_windowed_susceptibility(x_dmt_f, x_dmt_0, t_s, normalize_by_baseline=True)
+    _, cp_i = p25.compute_windowed_susceptibility(x_pcb_f, x_pcb_0, t_s, normalize_by_baseline=True)
     chis_dmt.append(cd_i)
     chis_pcb.append(cp_i)
 
@@ -204,11 +211,15 @@ bolus_mask = (t_win >= 180.0) & (t_win <= 900.0)
 delta_peak = np.max((chi_dmt - chi_pcb)[bolus_mask], axis=0)
 pet_corrs = p25.correlate_with_pet_maps(delta_peak, data)
 
-a_dmt_traj = 0.07 - 0.022 * p25.pk_bolus_envelope(t_s, 180.0, 284.0)
-a_pcb_traj = 0.07 - 0.007 * p25.pk_bolus_envelope(t_s, 180.0, 588.0)
-print(f"Bolus peak mean χ (4 seeds, F_ext=0.01) — DMT: {chi_dmt[bolus_mask].mean(axis=1).max():.4f} | PCB: {chi_pcb[bolus_mask].mean(axis=1).max():.4f}")
+r_mean = float(np.mean(r_5ht2a))
+a_dmt_traj = 0.07 - 0.022 * r_mean * p25.pk_bolus_envelope(t_s, 180.0, 284.0)
+a_pcb_traj = 0.07 - 0.007 * r_mean * p25.pk_bolus_envelope(t_s, 180.0, 588.0)
+print(
+    f"Bolus peak mean χ_rel (4 seeds, F_ext=0.01) — DMT: {chi_dmt[bolus_mask].mean(axis=1).max():.4f} | "
+    f"PCB: {chi_pcb[bolus_mask].mean(axis=1).max():.4f} | Δχ_rel,max range: [{delta_peak.min():+.4f}, {delta_peak.max():+.4f}]"
+)
 for lbl, (r_val, p_val) in pet_corrs.items():
-    print(f"  Δχ_max vs. {lbl:20s}: r = {r_val:+.3f} (p = {p_val:.2e})")
+    print(f"  Δχ_rel,max vs. {lbl:20s}: r = {r_val:+.3f} (p = {p_val:.2e})")
 
 fig_pk = p25.plot_transient_destabilization(t_s, a_dmt_traj, a_pcb_traj, t_win, chi_dmt, chi_pcb, delta_peak, pet_corrs, data)
 plt.show()

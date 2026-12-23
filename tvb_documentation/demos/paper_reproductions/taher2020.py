@@ -286,7 +286,8 @@ def simulate_fig5_juggling(dt: float = 0.0002) -> Dict[str, Dict[str, np.ndarray
     """Fig. 5: Two-item juggling via periodic readout (A) and self-sustained PBs (B)."""
     t_s = np.arange(-0.2, 5.0, dt, dtype=np.float64)
     ds = max(1, int(round(0.002 / dt)))
-    # Case A: I_B=1.2 with periodic nonspecific pulses
+    # Case A: I_B=1.2 with periodic nonspecific pulses (paper text: 150 ms duration at
+    # 400 ms inter-pulse intervals => 0.55 s onset-to-onset period; 2.4-3.0 s reserved for item-2 cue).
     ib_a = np.full_like(t_s, 1.2)
     i1_a = np.where((t_s >= 0.0) & (t_s <= 0.35), 0.2, 0.0)
     i2_a = np.where((t_s >= 2.65) & (t_s <= 3.00), 0.2, 0.0)

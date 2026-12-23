@@ -327,12 +327,31 @@ def analyze_simulated_trajectories(
     labels: Sequence[str],
     lag: int = 1,
 ) -> Dict[str, Dict[str, float]]:
-    """Compute INSIDEOUT time-reversal asymmetry across simulated TVB state trajectories."""
+    """Compute INSIDEOUT time-reversal asymmetry across simulated TVB state trajectories.
+
+    Accepts either 3D ``(n_cond, T, N)`` or 4D ``(n_cond, n_seeds, T, N)`` arrays;
+    when multiple seeds are provided, reports mean and SEM across seeds.
+    """
     out: Dict[str, Dict[str, float]] = {}
+    arr = np.asarray(traces_x, dtype=np.float64)
     for idx, lbl in enumerate(labels):
-        ts = np.asarray(traces_x[idx], dtype=np.float64)
-        tra = time_reversal_asymmetry(ts, lag=lag)
-        out[lbl] = {"tra": float(tra), "std": float(np.std(ts))}
+        if arr.ndim == 4:
+            tras = np.array(
+                [time_reversal_asymmetry(arr[idx, si], lag=lag) for si in range(arr.shape[1])],
+                dtype=np.float64,
+            )
+            stds = np.array([np.std(arr[idx, si]) for si in range(arr.shape[1])], dtype=np.float64)
+            n_s = len(tras)
+            out[lbl] = {
+                "tra": float(np.mean(tras)),
+                "tra_sem": float(np.std(tras) / np.sqrt(n_s)) if n_s > 1 else 0.0,
+                "std": float(np.mean(stds)),
+                "n_seeds": float(n_s),
+            }
+        else:
+            ts = arr[idx]
+            tra = time_reversal_asymmetry(ts, lag=lag)
+            out[lbl] = {"tra": float(tra), "tra_sem": 0.0, "std": float(np.std(ts)), "n_seeds": 1.0}
     return out
 
 
@@ -342,18 +361,50 @@ def compute_simulated_fdt_response(
     eps: float,
     stim_idx: int,
     sigma: float,
+    dt_s: float = 0.05,
+    spont_trace: np.ndarray | None = None,
+    spont_dt_s: float | None = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Compare simulated impulse response ``R(t)`` to equilibrium FDT prediction ``-dC/dt / D``."""
+    """Compare simulated impulse response ``R(t)`` to equilibrium FDT prediction ``-dC/dt / D``.
+
+    When stationary ``spont_trace`` (shape ``(T, N)`` or ``(n_seeds, T, N)``) is supplied,
+    autocorrelation is computed from it (averaged across seeds) rather than from the
+    short zero-IC ring-up ``base_trace``.
+    """
     resp = (np.asarray(pert_trace) - np.asarray(base_trace)) / float(eps)
     r_self = resp[:, stim_idx]
+    n_t = len(r_self)
+    t_resp = np.arange(n_t, dtype=np.float64) * float(dt_s)
+    t_max = t_resp[-1] if n_t else 0.0
+    d_const = max(0.5 * (float(sigma) ** 2), 1e-12)
+
+    if spont_trace is not None:
+        sp = np.asarray(spont_trace, dtype=np.float64)
+        ac_dt = float(dt_s if spont_dt_s is None else spont_dt_s)
+        if sp.ndim == 2:
+            sp = sp[None, :, :]
+        max_lag_sp = min(int(round(t_max / ac_dt)) + 1, sp.shape[1] // 2)
+        ac_seeds = []
+        for si in range(sp.shape[0]):
+            s_c = sp[si, :, stim_idx] - sp[si, :, stim_idx].mean()
+            ac_s = np.array(
+                [np.mean(s_c[: len(s_c) - k] * s_c[k:]) for k in range(max_lag_sp)],
+                dtype=np.float64,
+            )
+            ac_seeds.append(ac_s)
+        ac = np.mean(ac_seeds, axis=0)
+        fdt_eq = -np.gradient(ac, ac_dt) / d_const
+        fdt_eq_norm = fdt_eq / max(abs(fdt_eq[0]), 1e-12) if len(fdt_eq) else fdt_eq
+        t_sp = np.arange(len(fdt_eq_norm), dtype=np.float64) * ac_dt
+        fdt_interp = np.interp(t_resp, t_sp, fdt_eq_norm) if len(t_sp) else np.zeros_like(t_resp)
+        return r_self, fdt_interp
+
     ts = np.asarray(base_trace, dtype=np.float64)
     ts_c = ts[:, stim_idx] - ts[:, stim_idx].mean()
-    n_t = len(r_self)
     max_lag = min(n_t, len(ts_c) // 2)
     ac = np.array([np.mean(ts_c[: len(ts_c) - k] * ts_c[k:]) for k in range(max_lag)], dtype=np.float64)
-    # Discrete derivative scaled by diffusion constant D = sigma^2 / 2
-    d_const = max(0.5 * (float(sigma) ** 2), 1e-12)
-    fdt_eq = -np.gradient(ac) / d_const
+    # Derivative with explicit sample spacing dt_s scaled by diffusion constant D = sigma^2 / 2
+    fdt_eq = -np.gradient(ac, float(dt_s)) / d_const
     fdt_eq_norm = fdt_eq / max(abs(fdt_eq[0]), 1e-12) if len(fdt_eq) else fdt_eq
     return r_self[:max_lag], fdt_eq_norm
 
@@ -408,8 +459,15 @@ def plot_wake_vs_n3_thermodynamics(
     axes[1].bar(xw + 0.5 * bw, hopf_sym, bw, yerr=sym_sem, capsize=3, color=colors[2], alpha=0.65, label="Sym. $C_{\\mathrm{eff}}$ Null (het. $\\omega$)")
     axes[1].set_xticks(xw, ["Wake", "N3 Sleep"])
     axes[1].set_ylabel("Hopf EPR $\\Phi$ (a.u./s)")
-    axes[1].set_title("Hopf EPR (Excess $\\Delta\\Phi$: W>N3)")
-    axes[1].legend(frameon=False, fontsize=7.5)
+    axes[1].set_title("Total Hopf EPR (ω-dominated)")
+    axes[1].set_ylim(0.0, max(hopf_full) * 1.38)
+    axes[1].legend(frameon=False, fontsize=7.5, loc="upper left")
+    exc_w = float(np.mean(thermo["W"]["epr_asym_excess"]))
+    exc_n = float(np.mean(thermo["N3"]["epr_asym_excess"]))
+    axes[1].text(
+        0.04, 0.74, f"Excess ΔΦ:\nW={exc_w:+.3f}, N3={exc_n:+.3f} (n.s.)",
+        transform=axes[1].transAxes, ha="left", va="top", fontsize=6.7, color="#333333",
+    )
 
     iv_w = pub_metrics["W"]["I_var_tot_RMS"]
     iv_n = pub_metrics["N3"]["I_var_tot_RMS"]
@@ -432,7 +490,7 @@ def plot_wake_vs_n3_thermodynamics(
     axes[3].plot(taus, null_c, color=colors[2], ls="--", lw=1.5, label="Sym. C_eff Null (het. ω)")
     axes[3].set_xlabel("Lag $\\tau$ (s)")
     axes[3].set_ylabel("$\\|V_{\\mathrm{FDT}}(\\tau)\\|_F / \\sqrt{2N}$")
-    axes[3].set_title("Analytical FDT Violation Curve")
+    axes[3].set_title("Analytical FDT Violation (ω-dominated)")
     axes[3].legend(frameon=False, fontsize=7.5)
     return fig
 
@@ -458,9 +516,15 @@ def plot_perturbation_and_tra(
 
     lbls = list(tra_stats.keys())
     vals = [tra_stats[k]["tra"] for k in lbls]
+    sems = [tra_stats[k].get("tra_sem", 0.0) for k in lbls]
+    n_s = int(round(max(tra_stats[k].get("n_seeds", 1.0) for k in lbls)))
     cols = [palette.get(k, "#1b9e77") for k in lbls]
-    axes[1].bar(np.arange(len(lbls)), vals, color=cols, alpha=0.88)
+    axes[1].bar(
+        np.arange(len(lbls)), vals, yerr=sems if n_s > 1 else None,
+        capsize=4 if n_s > 1 else 0, color=cols, alpha=0.88,
+    )
     axes[1].set_xticks(np.arange(len(lbls)), lbls)
     axes[1].set_ylabel("Time-Reversal Asymmetry (INSIDEOUT)")
-    axes[1].set_title("Single-Seed TRA (~5 slow cycles; high var.)")
+    title_tra = f"{n_s}-Seed Mean TRA (INSIDEOUT, ±SEM; ω-dom.)" if n_s > 1 else "Single-Seed TRA (ω-dominated)"
+    axes[1].set_title(title_tra)
     return fig

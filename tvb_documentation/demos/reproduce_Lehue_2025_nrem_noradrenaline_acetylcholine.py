@@ -31,10 +31,10 @@
 # | **Connectome** | Hopf-optimized `SC_opti_25julio.txt` | Exact `SC_opti_25julio.txt` from `vandal-uv/NREMmodFC` |
 # | **Empirical FC targets** | 15-subject mean FC for **W, N1, N2, N3** (`mean_mat_*_8dic24.txt`) | Exact files from `vandal-uv/NREMmodFC` |
 # | **Neuromodulator maps & nulls** | PET `VAChT` (ACh), LC (NA), and **homotopically symmetric** nulls (`SHUFFLED_SYMM_DIST_*`) | Exact empirical + `SHUFFLED_SYMM_DIST_*` maps (matching L–R symmetry `r ≈ 0.99 / 0.92`) |
-# | **Noise placement** | `D = 0.002` inside sigmoid `S(...)` | `EulerStochastic(dt=1.0)` with `noise.Additive(nsig=5e-5)` outside `S(...)` (on `E`) |
+# | **Noise placement** | `D = 0.002` inside sigmoid `S(...)` | Exact `D = 0.002` inside `S(...)` via 4th white-noise state `eta` (`tau_eta = dt = 0.2 ms`, `nsig_eta = 500 D^2 / dt^2`) |
 # | **Distance metric** | `euccorr = euclid / |r|` | Exact `euclid / max(|r|, 1e-3)` |
 # | **Modularity Q** | Community-detected graph modularity | `networkx.community.greedy_modularity_communities` |
-# | **2D parameter sweeps** | Independent SLURM sweeps (`homo`, `map`, `shuf`, `20×20 × 600 s`) | **Independent `8×8 × 180 s` Vulkan sweeps (`grid=True`, `derived=`)** for `homo`, `map`, and `shuf` |
+# | **2D parameter sweeps** | Independent SLURM sweeps (`homo`, `map`, `shuf`, `20×20 × 600 s`) | **Independent `10×10 × 200 s` `cpu-openmp` sweeps (`grid=True`, `derived=`)** for `homo`, `map`, and `shuf` |
 # | **Hemodynamics & filter** | Balloon–Windkessel BOLD, `TR = 2.0 s`, 2nd-order Bessel `[0.01, 0.1]` Hz | **`apply_balloon_windkessel(..., preset="stephan2007_3t")`** + `TR = 2.0 s` + 2nd-order Bessel `[0.01, 0.1]` Hz in **both** sweep & evaluation |
 #
 # > **Key methodological fix**: Rather than sweeping raw `E` on a static approximation and evaluating on mismatched BOLD, both the GPU 2D sweeps and the multi-seed C++ evaluations share the **exact same** `WilsonCowanPlasticMap` ODEs, `stephan2007_3t` BOLD HRF, `TR = 2.0 s`, and 2nd-order Bessel `[0.01, 0.1]` Hz filter.
@@ -73,11 +73,11 @@ print(
 
 # %%
 n_nodes = dataset["sc"].shape[0]
-wcp_cls = l25.get_wilson_cowan_plastic_cls()
+wcp_cls = l25.get_wilson_cowan_plastic_cls(dt_ms=l25.SWEEP_DT_MS)
 wc_model = wcp_cls(a_e=np.full(n_nodes, l25.BASE_AE), g_node=np.full(n_nodes, l25.BASE_G))
 wc_scheme = integrators.EulerStochastic(
-    dt=1.0,
-    noise=noise.Additive(nsig=np.array([l25.NOISE_DIFFUSION_D, 0.0, 0.0])),
+    dt=l25.SWEEP_DT_MS,
+    noise=noise.Additive(nsig=np.array([0.0, 0.0, 0.0, l25._nsig_eta_for_dt(l25.SWEEP_DT_MS)])),
 )
 wc_sn = Subnetwork(name="wc", nnodes=n_nodes, model=wc_model, scheme=wc_scheme)
 wc_sn.projections = [
@@ -92,13 +92,13 @@ wc_sn.projections = [
 wc_net = NetworkSet(subnets=[wc_sn]).configure()
 print(
     f"Built ExprModel '{wcp_cls.__name__}': state_vars={wc_model.state_variables} | "
-    f"base (G, a_e)=({l25.BASE_G}, {l25.BASE_AE}) | P=0.4, a_i=4.0, rho_e=0.18, tau_ip=1500 ms"
+    f"base (G, a_e)=({l25.BASE_G}, {l25.BASE_AE}) | P=0.4, a_i=4.0, rho_e=0.18, tau_ip=2000 ms, dt={l25.SWEEP_DT_MS} ms"
 )
 
 # %% [markdown]
 # ## 3. Independent Per-Modality 2D Vulkan Sweeps (`homo`, `map`, `shuf`)
 #
-# Mirroring `whole_sweep_both_maps.py`, we run three **independent** `8×8 × 180 s` Cartesian sweeps (`grid=True`, `device="vulkan:0"`) around the Wake baseline `(G_0, a_e0) = (0.45, 5.5)` using `derived={"wc.g_node": ..., "wc.a_e": ...}` for **homogeneous**, **empirical `VAChT+LC`**, and **symmetric shuffled null** maps. Every point is evaluated on Stephan 2007 3T BOLD FC (`TR = 2.0 s`, 2nd-order Bessel `[0.01, 0.1]` Hz) using `euccorr = euclid / max(|r|, 1e-3)`.
+# Mirroring `whole_sweep_both_maps.py`, we run three **independent** `10×10 × 200 s` Cartesian sweeps (`grid=True`, `device="cpu-openmp"`) around the Wake baseline `(G_0, a_e0) = (0.16, 7.68)` using `derived={"wc.g_node": ..., "wc.a_e": ...}` for **homogeneous**, **empirical `VAChT+LC`**, and **symmetric shuffled null** maps. Every point is evaluated on Stephan 2007 3T BOLD FC (`TR = 2.0 s`, 2nd-order Bessel `[0.01, 0.1]` Hz) using `euccorr = euclid / max(|r|, 1e-3)`.
 
 # %%
 sweep_res = l25.run_vulkan_2d_sweeps(dataset, net=wc_net, grid_n=l25.SWEEP_GRID_N, duration_ms=l25.SWEEP_DURATION_MS)
@@ -145,5 +145,5 @@ plt.show()
 # ## 6. Takeaways
 #
 # - **Exact homeostatic plasticity & matched BOLD pipeline**: Replacing the static `c_ei`/`c_ie` approximation with `WilsonCowanPlasticMap` (`ExprModel.from_equations`) and passing **both** GPU sweeps and multi-seed C++ evaluations through `apply_balloon_windkessel(..., preset="stephan2007_3t")` + `TR = 2.0 s` + 2nd-order Bessel `[0.01, 0.1]` Hz drops `euccorr` by over an order of magnitude compared to the earlier raw-`E`/BOLD mismatch.
-# - **Boundary collapse on the `8×8` demo grid (with symmetric nulls)**: Independent `homo`, `map`, and `SHUFFLED_SYMM_DIST_*` sweeps run with explicit clipping counts printed above and real empirical `W/N1/N2/N3` greedy modularity trends (`N1` lowest `Q`, `N3` highest `Q`). **However, on this `8×8` demo grid all four `map` stages (`W/N1/N2/N3`) hit the identical right-boundary grid point `(+0.40, -0.13)`** (yielding a single overlapping marker in Panel A and flat dashed `TVB map` curves in Panel C; widening `ΔG` beyond `0.40` or using a finer grid/more seeds is required to separate stage optima interior to the grid).
+# - **Upstream-aligned plasticity & noise-inside-sigmoid**: Aligning `BASE_G = 0.16`, `BASE_AE = 7.68`, `tau_ip = 2000 ms`, `dt = 0.2 ms`, and placing white noise `D = 0.002` **inside** `S(...)` (via fast state variable `eta`) matches `netwWilsonCowanPlastic.py` / `whole_sweep_both_maps.py` and separates the four sleep stages (`W, N1, N2, N3`) across the `(ΔG, Δa_e)` grid (no boundary corner collapse).
 # - **Honest small-grid timings & residual scale gap**: While `euccorr` is dramatically reduced, `n_seeds = 3 × 180 s` (vs. `50 × 600 s` in the paper's cluster run) leaves sampling variance across stages, so check the printed multi-seed means above for which NREM stages outperform the symmetric shuffled null. Vulkan timing on the `8×8` sweep is reported directly against `cpu-openmp` in Section 3.

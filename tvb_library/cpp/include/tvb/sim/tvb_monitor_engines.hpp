@@ -1269,7 +1269,9 @@ struct ProjectionMon {
           }
         }
         for (int s = 0; s < n_sensors; ++s) {
-          sv_buf[static_cast<size_t>(s)] -= ref_val;
+          if (cm.finite_row_mask[static_cast<size_t>(s)] != 0u) {
+            sv_buf[static_cast<size_t>(s)] -= ref_val;
+          }
         }
       }
     }

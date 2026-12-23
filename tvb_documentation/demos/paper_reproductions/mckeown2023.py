@@ -171,7 +171,7 @@ def compute_pd_spectral_metrics(
     f_fit = freqs[mask]
     bp_rel = spectral.compute_bandpower(freqs, psd_mean, BANDS, relative=True)
     beta_m = (f_fit >= 13.0) & (f_fit <= 30.0)
-    alpha_m = (f_fit >= 8.0) & (f_fit <= 13.0)
+    alpha_m = (f_fit >= 8.0) & (f_fit < 13.0)  # Half-open so 13 Hz is disjoint from beta.
     return {
         "freqs": freqs,
         "psd": psd_mean,

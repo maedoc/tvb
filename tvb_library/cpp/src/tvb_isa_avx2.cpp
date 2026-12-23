@@ -209,19 +209,34 @@ void expr_eval_reg_tile(const tvb_expr_instr_pod *__restrict instrs,
         break;
       }
       case 8: { // Exp
-        #pragma omp simd
-        for (int l = 0; l < TileW; ++l) dst[l] = fast_exp_f32(a[l]);
+        if (!strict_ieee) {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = fast_exp_f32(a[l]);
+        } else {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = std::exp(a[l]);
+        }
         break;
       }
       case 9: { // Log
-        #pragma omp simd
-        for (int l = 0; l < TileW; ++l) dst[l] = fast_log_f32(a[l]);
+        if (!strict_ieee) {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = fast_log_f32(a[l]);
+        } else {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = std::log(a[l]);
+        }
         break;
       }
       case 10: { // Log10
-        constexpr float kInvLn10 = 0.43429448190325182f;
-        #pragma omp simd
-        for (int l = 0; l < TileW; ++l) dst[l] = fast_log_f32(a[l]) * kInvLn10;
+        if (!strict_ieee) {
+          constexpr float kInvLn10 = 0.43429448190325182f;
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = fast_log_f32(a[l]) * kInvLn10;
+        } else {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = std::log10(a[l]);
+        }
         break;
       }
       case 11: { // Log1p
@@ -260,13 +275,23 @@ void expr_eval_reg_tile(const tvb_expr_instr_pod *__restrict instrs,
         break;
       }
       case 15: { // Sin
-        #pragma omp simd
-        for (int l = 0; l < TileW; ++l) dst[l] = fast_sin_f32(a[l]);
+        if (!strict_ieee) {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = fast_sin_f32(a[l]);
+        } else {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = std::sin(a[l]);
+        }
         break;
       }
       case 16: { // Cos
-        #pragma omp simd
-        for (int l = 0; l < TileW; ++l) dst[l] = fast_cos_f32(a[l]);
+        if (!strict_ieee) {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = fast_cos_f32(a[l]);
+        } else {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = std::cos(a[l]);
+        }
         break;
       }
       case 17: { // Tan
@@ -280,8 +305,13 @@ void expr_eval_reg_tile(const tvb_expr_instr_pod *__restrict instrs,
         break;
       }
       case 18: { // Tanh
-        #pragma omp simd
-        for (int l = 0; l < TileW; ++l) dst[l] = fast_tanh_f32(a[l]);
+        if (!strict_ieee) {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = fast_tanh_f32(a[l]);
+        } else {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = std::tanh(a[l]);
+        }
         break;
       }
       case 19: { // Sinh
@@ -348,13 +378,23 @@ void expr_eval_reg_tile(const tvb_expr_instr_pod *__restrict instrs,
         break;
       }
       case 28: { // Erf
-        #pragma omp simd
-        for (int l = 0; l < TileW; ++l) dst[l] = erf_fast_f32(a[l]);
+        if (!strict_ieee) {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = erf_fast_f32(a[l]);
+        } else {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = std::erf(a[l]);
+        }
         break;
       }
       case 29: { // Erfc
-        #pragma omp simd
-        for (int l = 0; l < TileW; ++l) dst[l] = erfc_fast_f32(a[l]);
+        if (!strict_ieee) {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = erfc_fast_f32(a[l]);
+        } else {
+          #pragma omp simd
+          for (int l = 0; l < TileW; ++l) dst[l] = std::erfc(a[l]);
+        }
         break;
       }
       case 30: { // Isnan
@@ -677,6 +717,25 @@ int expr_vm_eval_simd_w(const tvb_expr_vm_desc *desc, float *dx, const float *x,
   if (desc == nullptr || desc->instrs == nullptr || desc->out_regs == nullptr) {
     return 0;
   }
+  // Phase-order invariant: Const (0) and Parm (3) must precede parm_end, all
+  // opcodes past parm_end must be valid [1..55] excluding Const/Parm, and
+  // Tier 2b [parm_end, body_start) must exclude Time (54) / TimeMod (55).
+  const int parm_end_chk = desc->n_const_instrs + desc->n_parm_instrs;
+  if (desc->n_const_instrs < 0 || desc->n_parm_instrs < 0 ||
+      parm_end_chk > desc->n_instrs) {
+    return 0;
+  }
+  for (int idx = parm_end_chk; idx < desc->n_instrs; ++idx) {
+    const uint8_t op = desc->instrs[idx].op;
+    if (op == 0 || op == 3 || op > 55) return 0;
+  }
+  const int tier2b_end_chk = (desc->n_parm_compute_end > parm_end_chk)
+                                 ? std::min(desc->n_parm_compute_end, desc->n_instrs)
+                                 : parm_end_chk;
+  for (int idx = parm_end_chk; idx < tier2b_end_chk; ++idx) {
+    const uint8_t op = desc->instrs[idx].op;
+    if (op == 54 || op == 55) return 0;
+  }
   if (n_node <= 0 || n_modes <= 0) return 1;
   const int stride = (W == 1) ? 16 : W;
   const size_t stride_s = static_cast<size_t>(stride);
@@ -738,6 +797,7 @@ int expr_vm_eval_simd_w(const tvb_expr_vm_desc *desc, float *dx, const float *x,
         }
       }
       if (body_start > parm_end) {
+        // Tier 2b hoists pure Const+Parm ops (is_tier2b_op excludes Time/TimeMod), so t_ms = 0.0 is unused.
         expr_eval_reg_tile<W>(desc->instrs, reg, parm_end, body_start, W,
                               desc->strict_ieee, 0.0);
       }

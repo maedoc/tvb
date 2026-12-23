@@ -298,8 +298,8 @@ def test_sweep_multigrid_burn_in_and_sjr_warning():
         ns, simulation_length=4000.0, burn_in_ms=2000.0, monitors=mon_list, device="cpu", **{"ctx.a": np.array([-0.05])}
     )
     assert res.tavg["ctx"].shape[1] == 20
-    assert res.bold["ctx"].shape[1] == 2
-    assert res.bold_times is not None and res.bold_times[0] > 2000.0
+    assert res.bold["ctx"].shape[1] == 3
+    assert res.bold_times is not None and res.bold_times[0] >= 2000.0
 
     # SigmoidalJansenRitLegacy RuntimeWarning (Decision D2: warn, do NOT raise)
     jr_sn = Subnetwork(

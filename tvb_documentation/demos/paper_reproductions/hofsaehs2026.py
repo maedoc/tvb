@@ -696,7 +696,7 @@ def _sweep_subject_param(
     seed: int,
     nsig_y4: float = 0.00025,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Run one 51-point ``backend.sweep`` with 600 ms pre-stim settling (no per-channel baseline subtraction)."""
+    """Run one 51-point ``backend.sweep`` with 600 ms pre-stim settling and [-50, -5) ms baseline subtraction."""
     sim = _build_mosaic_sim(
         w_opt, data["tract_lengths"], data["stim_weights"],
         q_con=q_con, g_cou=g_cou, sim_len=SWEEP_SIM_LEN_MS, onset=SWEEP_ONSET_MS,
@@ -708,6 +708,9 @@ def _sweep_subject_param(
     )
     v_all = np.asarray(sw.tavg["ctx"], dtype=np.float64)[:, SWEEP_SLICE, 0, :, 0]  # (51, 350, 200)
     eeg_all = np.einsum("btr,cr->btc", v_all, DEFAULT_LF_SCALE * np.asarray(data["leadfield"]))
+    # Subtract per-channel pre-stimulus baseline ([-50, -5) ms -> indices 0:45) so resting DC
+    # offset at low inhibitory decay (e.g. b=25 s^-1) does not inflate relative GMFA AUC.
+    eeg_all = eeg_all - eeg_all[:, :45, :].mean(axis=1, keepdims=True)
     gmfa_all = compute_gmfa(eeg_all)
     return gmfa_all, eeg_all
 
@@ -732,12 +735,21 @@ def run_fig2_fig3_inhibitory_sweeps(
         sidx = sub["sub_idx"]
         q_s = float(qs[i])
         g_s = float(gs[i])
-        gb, eb = _sweep_subject_param(
-            sub["w_opt_norm"], data, "ctx.b", b_vals_ms, q_s, g_s, seed=100 + sidx, nsig_y4=0.00025
-        )
-        gc, ec = _sweep_subject_param(
-            sub["w_opt_norm"], data, "ctx.C4", c4_vals, q_s, g_s, seed=200 + sidx, nsig_y4=0.00025
-        )
+        # Average 3 seeds per subject to damp stochastic Hopf-boundary spikes near b ~ 40 s^-1.
+        b_seeds = [100 + sidx + 1000 * k for k in range(3)]
+        c4_seeds = [200 + sidx + 1000 * k for k in range(3)]
+        gb_sum, eb_sum = None, None
+        for sd in b_seeds:
+            g_i, e_i = _sweep_subject_param(sub["w_opt_norm"], data, "ctx.b", b_vals_ms, q_s, g_s, seed=sd, nsig_y4=0.00025)
+            gb_sum = g_i if gb_sum is None else gb_sum + g_i
+            eb_sum = e_i if eb_sum is None else eb_sum + e_i
+        gb, eb = gb_sum / len(b_seeds), eb_sum / len(b_seeds)
+        gc_sum, ec_sum = None, None
+        for sd in c4_seeds:
+            g_i, e_i = _sweep_subject_param(sub["w_opt_norm"], data, "ctx.C4", c4_vals, q_s, g_s, seed=sd, nsig_y4=0.00025)
+            gc_sum = g_i if gc_sum is None else gc_sum + g_i
+            ec_sum = e_i if ec_sum is None else ec_sum + e_i
+        gc, ec = gc_sum / len(c4_seeds), ec_sum / len(c4_seeds)
         gmfa_b_all[i] = gb
         gmfa_c4_all[i] = gc
         if sidx == 7 or (ex_b_eeg is None and i == 0):

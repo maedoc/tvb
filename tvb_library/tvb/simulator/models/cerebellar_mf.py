@@ -35,11 +35,15 @@ References
 
 State variables
 ---------------
-GrC   : Granule cell firing rate [Hz]
-GoC   : Golgi cell firing rate [Hz]
-MLI   : Molecular layer interneuron firing rate [Hz]
-PC    : Purkinje cell firing rate [Hz]
+GrC   : Granule cell firing rate [kHz] (transfer functions operate in kHz = ms^-1)
+GoC   : Golgi cell firing rate [kHz]
+MLI   : Molecular layer interneuron firing rate [kHz]
+PC    : Purkinje cell firing rate [kHz]
 noise : Ornstein-Uhlenbeck noise process
+
+Note: For backward compatibility with ``parallel_crbl_params.py`` and
+``test_cerebellar_mf_production_defaults``, ``state_variable_range`` stores
+legacy mHz-scale constants (``500, 5000, 15000, 38000``).
 """
 
 import numpy
@@ -283,7 +287,9 @@ class CerebellarMF(Model):
         label=":math:`K_{mossy\\to GoC}`",
         default=numpy.array([35.0]),
         domain=Range(lo=15.0, hi=55.0, step=10.0),
-        doc="Mossy→GoC convergence [-]")
+        doc="Mossy→GoC convergence [-]. Note (BUG-V1-20): also reused as the "
+            "GoC→GrC inhibitory convergence ``Ki`` in ``TF_excitatory_grc`` "
+            "across Python and C++ backends.")
 
     K_grc_goc = NArray(
         label=":math:`K_{GrC\\to GoC}`",
@@ -576,7 +582,12 @@ class CerebellarMF(Model):
         doc="""Expected dynamic range for each state variable.
         Used for bounding random initial conditions.
         Values match Lorenzi et al. 2023 monolithic model production parameters
-        (parallel_crbl_params.py) — firing rates in kHz scale.""")
+        (parallel_crbl_params.py). Note (BUG-V3-35): the transfer functions
+        consume firing rates in **kHz** (``ms^-1``, consistent with
+        ``g_L / C_m`` in ``nS / pF = kHz`` and ``tau`` in ``ms``), while these
+        default bounds retain the legacy **mHz-scale** constants
+        (``500, 5000, 15000, 38000``) for backward compatibility with
+        ``test_cerebellar_mf_production_defaults``.""")
 
     state_variable_boundaries = Final(
         label="State Variable boundaries [lo, hi]",
@@ -695,7 +706,16 @@ class CerebellarMF(Model):
     # Per-population TF wrappers
     # -----------------------------------------------------------------------
 
+    @staticmethod
+    def _align_bool_flag(flag, ref):
+        """Align a per-node boolean parameter array to match ``ref``'s shape."""
+        arr = numpy.asarray(flag, dtype=bool)
+        if arr.ndim == 1 and numpy.ndim(ref) == 2 and arr.shape[0] == ref.shape[0]:
+            return arr.reshape(-1, 1)
+        return arr
+
     def TF_excitatory_grc(self, fe_ext, fi, fe, fi_ext, W=0):
+        # BUG-V1-20: K_mossy_goc is reused as GoC->GrC Ki (matching C++ kernel).
         return self._TF(fe_ext, fi, fe, fi_ext, W,
                         self.P_grc, self.Q_mf_grc, self.Q_goc_grc,
                         self.tau_mf_grc, self.tau_goc_grc,
@@ -707,7 +727,8 @@ class CerebellarMF(Model):
         # When use_legacy_goc_e_e=True, pass E_i for both Ee and Ei,
         # replicating the bug in parallel_crbl.py:583 / parallel_crbl_multimf_ww.py:820.
         # This makes GoC excitatory drive hyperpolarizing (toward -80 mV).
-        ee = self.E_i if bool(self.use_legacy_goc_e_e[0]) else self.E_e
+        legacy_ee = self._align_bool_flag(self.use_legacy_goc_e_e, fe)
+        ee = numpy.where(legacy_ee, self.E_i, self.E_e)
         return self._TF_goc(fe, fi, fe_ext, fi_ext, W,
                             self.P_goc, self.Q_grc_goc, self.Q_goc_goc,
                             self.tau_grc_goc, self.tau_goc_goc,
@@ -788,7 +809,8 @@ class CerebellarMF(Model):
         Fe_ext_tod1 = c_mossy * fm * self.mf_to_grc + self.weight_noise * noise
         Fe_ext_tod2 = c_mossy * fm * self.mf_to_goc + c_parallel * fp * self.pf_to_goc + self.weight_noise * noise
 
-        noise_mli_pc = (self.weight_noise * noise) if bool(self.add_noise_mli_pc[0]) else 0.0
+        add_nz = self._align_bool_flag(self.add_noise_mli_pc, noise)
+        noise_mli_pc = numpy.where(add_nz, self.weight_noise * noise, 0.0)
         Fe_ext_tod3 = c_parallel * fp * self.pf_to_mli + noise_mli_pc
         Fe_ext_tod4 = c_parallel * fp * self.pf_to_pc + noise_mli_pc
 

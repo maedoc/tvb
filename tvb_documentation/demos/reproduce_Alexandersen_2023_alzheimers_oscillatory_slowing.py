@@ -42,7 +42,7 @@
 # | Conduction speed (`cv`) | `130 cm/s` (`LengthFibers33.csv` ÷ 10) | `1.3 mm/ms` (native mm) — **exact match** |
 # | Coupling matrix & `γ` | Raw `W`, `γ = 0.0` | Raw `W`, no edge decay — **exact match** |
 # | Natural frequencies `ω` | `N(10, 1) Hz` drawn **per trial** | `N(10, 1) Hz` drawn **per trial** — **exact match** |
-# | Trials / Integrator | `10` trials × `11 s` (`jitcdde`, adaptive) | `4` trials × `11 s` (`1 s` burn-in, C++ `ExprVm` `HeunStochastic`, `dt = 1 ms`) |
+# | Trials / Integrator | `10` trials × `11 s` (`jitcdde`, adaptive) | `4` trials × `11 s` (`1 s` burn-in, C++ `ExprVm` `HeunDeterministic`, `dt = 1 ms`) |
 # | Bifurcation check | Local Hopf stability | `tvb.simulator.bifurcation.continue_equilibria` on stock `models.SupHopf` |
 
 # %% [markdown]
@@ -117,6 +117,6 @@ plt.show()
 
 # %% [markdown]
 # ## Key Takeaways & Caveats
-# - **Emergent slowing without hardcoded drift**: With exact author parameters (`cv = 1.3 mm/ms`, `d = -10⁻⁵ ms⁻¹`, `c_s = 10⁻³ ms⁻¹`, `h = 5×10⁻³ ms⁻¹`, raw `W`, `γ = 0`) and per-trial `ω_k / 2π ~ N(10, 1) Hz`, peak alpha frequency shows the subtle early rise and late slowing (`9.62 ± 0.09 Hz → 9.99 Hz → ~8.95 Hz (t=28) → 9.22 ± 0.20 Hz (t=35)`), while alpha power transitions from transient hyperactivity to late hypoactivity.
+# - **Emergent slowing without hardcoded drift**: With exact author parameters (`cv = 1.3 mm/ms`, `d = -10⁻⁵ ms⁻¹`, `c_s = 10⁻³ ms⁻¹`, `h = 5×10⁻³ ms⁻¹`, raw `W`, `γ = 0`), deterministic `HeunDeterministic` integration (matching upstream noise-free `jitcdde`), and per-trial `ω_k / 2π ~ N(10, 1) Hz`, peak alpha frequency shows the subtle early rise and monotonic late slowing (`9.42 ± 0.10 Hz → 9.78 Hz → 8.51 ± 0.16 Hz`) with no spurious noise-driven rebound, while alpha power transitions from transient hyperactivity (`0.245 → 0.366`) to late hypoactivity (`0.0007`).
 # - **Numerical & backend parity**: `AlexandersenHopfExpr` compiles cleanly to `ExprVm` matching the NumPy reference derivative, and `tvb.simulator.bifurcation.continue_equilibria` verifies the stock `SupHopf` transition.
 # - **Demo-scale note**: This notebook runs `4` trials × `11 s` (`1 s` burn-in, `dt = 1 ms`) via `backend.sweep(..., device="auto")` (which dispatches to `cpp-vulkan` when a Vulkan GPU is present) rather than `10` adaptive `jitcdde` trials.

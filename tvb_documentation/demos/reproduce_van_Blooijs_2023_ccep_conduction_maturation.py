@@ -106,7 +106,7 @@ stim_weights[stim_idx] = 1.0
 eqn_t = PulseTrain(parameters={"T": 2000.0, "tau": 2.0, "amp": 1.5, "onset": 600.0})
 stim = StimuliRegion(temporal=eqn_t, connectivity=conn, weight=stim_weights)
 
-speeds = np.array([1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0], dtype=np.float64)
+speeds = np.array([1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0], dtype=np.float64)
 sim_med_n1 = np.zeros(speeds.size, dtype=np.float64)
 sim_q25 = np.zeros(speeds.size, dtype=np.float64)
 sim_q75 = np.zeros(speeds.size, dtype=np.float64)
@@ -123,17 +123,18 @@ dist_lat_by_speed = {}
 for i, spd in enumerate(speeds):
     conn.speed = np.array([spd])
     conn.configure()
+    # Subcritical balanced Jansen-Rit (A*a=0.4875, B*b=1.76) yielding a damped biphasic N1/N2 CCEP.
     jr = models.JansenRit(
-        mu=np.array([0.08]),
-        a=np.array([0.25]),
-        b=np.array([0.12]),
+        mu=np.array([0.22]),
+        a=np.array([0.15]),
+        b=np.array([0.08]),
         A=np.array([3.25]),
         B=np.array([22.0]),
     )
     sim = simulator.Simulator(
         model=jr,
         connectivity=conn,
-        coupling=coupling.SigmoidalJansenRit(a=np.array([2.0])),
+        coupling=coupling.SigmoidalJansenRit(a=np.array([10.0])),
         integrator=integrators.HeunDeterministic(dt=0.5),
         monitors=(monitors.TemporalAverage(period=1.0),),
         stimulus=stim,

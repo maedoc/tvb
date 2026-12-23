@@ -258,16 +258,17 @@ def analyze_2d_context_sweep(
     iu = np.triu_indices(n_nodes, k=1)
 
     b_bp, a_bp = butter(3, [0.01 / (0.5 / tr_s), min(0.1 / (0.5 / tr_s), 0.95)], btype="band")
-    _, fcd_base = compute_sw_fcd(bold_all[0, :, 0, :, 0], window_size=24, window_step=2)
+    ts_base_f = filtfilt(b_bp, a_bp, detrend(bold_all[0, :, 0, :, 0], axis=0), axis=0)
+    _, fcd_base = compute_sw_fcd(ts_base_f, window_size=24, window_step=2)
     for i in range(ns):
         for j in range(nc):
             idx = i * nc + j
             ts = bold_all[idx, :, 0, :, 0]
             ts_f = filtfilt(b_bp, a_bp, detrend(ts, axis=0), axis=0)
-            fc = compute_fc(ts)
-            _, fcd_v = compute_sw_fcd(ts, window_size=24, window_step=2)
+            fc = compute_fc(ts_f)
+            _, fcd_v = compute_sw_fcd(ts_f, window_size=24, window_step=2)
             fcd_ks[i, j] = float(fcd_ks_distance(fcd_base, fcd_v))
-            meta[i, j] = _run_metastability(ts, tr_s)
+            meta[i, j] = _run_metastability(ts_f, tr_s)
             lzc_vals = [float(compute_lzc(ts_f[:, r])) for r in range(n_nodes)]
             lzc_mat[i, j] = float(np.mean(lzc_vals))
             mean_fc[i, j] = float(np.mean(np.abs(fc[iu])))

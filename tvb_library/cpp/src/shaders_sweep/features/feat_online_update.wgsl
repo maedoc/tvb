@@ -155,7 +155,9 @@ fn main(
       }
       sabs = fp64_add(sabs, fp64_abs(x));
       stx = fp64_fma(n0, x, stx);
-      if (fp64_signbit(px) != fp64_signbit(x)) {
+      let px_zc: fp64 = select(px, FP64_ZERO, fp64_eq(px, FP64_ZERO));
+      let x_zc: fp64 = select(x, FP64_ZERO, fp64_eq(x, FP64_ZERO));
+      if (fp64_signbit(px_zc) != fp64_signbit(x_zc)) {
         zc = fp64_add(zc, FP64_ONE);
       }
       trapz = fp64_fma(fp64_add(px, x), half_dt, trapz);

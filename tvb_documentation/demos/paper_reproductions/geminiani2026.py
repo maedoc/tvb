@@ -1215,7 +1215,7 @@ def plot_fig2_cortical_coherence_popa2013(results: Dict[str, object]) -> plt.Fig
     for name, ls, lw, zo, lbl in (
         ("Control", "-", 2.0, 4, "Sim. Control"),
         ("CerebOFF", "-", 1.9, 3, "Sim. CerebOFF"),
-        ("TVB-only", ":", 2.5, 5, "Sim. TVB-only (= CerebOFF)"),
+        ("TVB-only", ":", 2.5, 5, "Sim. TVB-only (no CN→Thal ≡ CerebOFF)"),
     ):
         c = conds[name]
         f = c["f_coh"]
@@ -1251,13 +1251,19 @@ def plot_fig2_cortical_coherence_popa2013(results: Dict[str, object]) -> plt.Fig
     w = 0.25
     ax.bar(x - w, emp_diff, w, color="#333333", label="Popa 2013 (Ctrl - Musc)")
     ax.bar(x, sim_diff, w, color=COND_COLORS["Control"], label="cMF-Engine (Ctrl - OFF)")
-    ax.bar(x + w, tvb_diff, w, color=COND_COLORS["TVB-only"], label="TVB-only (TVB - OFF)")
+    ax.bar(x + w, tvb_diff, w, color=COND_COLORS["TVB-only"], label="TVB-only − OFF (=0 by construction)")
     ax.axhline(0.0, color="k", lw=0.8)
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
     ax.set_ylabel("Coherence Gain (ON - OFF)")
     ax.set_title("B. Cerebellar Contribution to M1-S1 Coherence", fontsize=10.5, fontweight="bold")
-    ax.legend(fontsize=7.8, loc="upper left")
+    ax.text(
+        0.98, 0.96,
+        f"Gain vs Popa 2013:\nθ: {sim_diff[0]:.4f} vs {emp_diff[0]:.3f}\nγ: {sim_diff[1]:.4f} vs {emp_diff[1]:.3f}\n(w_cn_thal=0.062; ≥0.14 saturates thal.)",
+        transform=ax.transAxes, ha="right", va="top", fontsize=6.8,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="white", edgecolor="#cccccc", alpha=0.9),
+    )
+    ax.legend(fontsize=7.3, loc="upper left")
     ax.grid(axis="y", alpha=0.25)
 
     _plot_split_coh_matrix(axes[1, 0], conds["Control"]["mat_theta"], conds["CerebOFF"]["mat_theta"],
@@ -1441,13 +1447,19 @@ def plot_fig4_mos_to_cn_drives_cortical_coherence(results: Dict[str, object]) ->
     ax = axes[1, 1]
     xs: List[float] = []
     ys: List[float] = []
+    is_mos: List[bool] = []
     for c in LESION_ORDER:
         cx = [float(t["csd_gamma"]) for t in conds[c]["trials"]]
         cy = [float(t["coh_gamma_popa"]) for t in conds[c]["trials"]]
         ax.scatter(cx, cy, s=64, color=COND_COLORS[c], edgecolor="k", lw=0.6, alpha=0.88, label=c)
         xs.extend(cx)
         ys.extend(cy)
+        is_mos.extend([c == "MOStoCN"] * len(cx))
     r_val, p_val = stats.pearsonr(xs, ys)
+    rho_val, rho_p = stats.spearmanr(xs, ys)
+    mask_no_mos = ~np.asarray(is_mos, dtype=bool)
+    xs_arr, ys_arr = np.asarray(xs), np.asarray(ys)
+    r_nom, p_nom = stats.pearsonr(xs_arr[mask_no_mos], ys_arr[mask_no_mos])
     slope, intercept = np.polyfit(xs, ys, 1)
     xline = np.linspace(min(xs), max(xs), 50)
     ax.plot(xline, slope * xline + intercept, "r--", lw=1.8, alpha=0.85)
@@ -1455,7 +1467,11 @@ def plot_fig4_mos_to_cn_drives_cortical_coherence(results: Dict[str, object]) ->
     ax.set_ylim(min(ys) - 0.002, max(ys) + 0.002)
     ax.set_xlabel("MOS-CN Gamma CSD (25-47 Hz)")
     ax.set_ylabel("M1-S1 Gamma Coherence (25-47 Hz)")
-    ax.set_title(f"D. Mechanistic Link Across Lesions (r={r_val:.2f}, p={p_val:.2e}, n={len(xs)})", fontsize=10.2, fontweight="bold")
+    ax.set_title(
+        f"D. Mechanistic Link (r={r_val:.2f}, ρ={rho_val:.2f}, p={p_val:.2e}, n={len(xs)})\n"
+        f"Leave-MOStoCN-out: r={r_nom:.2f}, p={p_nom:.2e}",
+        fontsize=9.2, fontweight="bold",
+    )
     ax.legend(fontsize=7.2, ncol=2, loc="upper left", framealpha=0.92)
     ax.grid(alpha=0.25)
 

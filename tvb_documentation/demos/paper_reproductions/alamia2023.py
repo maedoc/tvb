@@ -191,7 +191,13 @@ def compute_2dfft_fw_bw_db(
     win_s: float = 1.0,
     alpha_band: Tuple[float, float] = (8.0, 12.0),
 ) -> Dict[str, float | np.ndarray]:
-    """Compute windowed 2D-FFT FW, BW, and log-ratio (dB) power relative to shuffled null."""
+    """Compute windowed 2D-FFT FW, BW, and log-ratio (dB) power relative to shuffled null.
+
+    Averages linear ``p_fw`` and ``p_bw`` across windows before computing
+    ``10 * log10(p_fw / p_bw)`` (contrast with ``alamia2019.compute_windowed_2dfft_lr``,
+    which averages per-window dB ratios; by Jensen's inequality the two orders
+    can differ slightly on noisy spectra).
+    """
     x = np.asarray(arr_ch_t, dtype=np.float64)
     n_ch, n_t = x.shape
     win_n = min(int(round(win_s * fs_hz)), n_t)
@@ -227,10 +233,11 @@ def compute_2dfft_fw_bw_db(
 def _adjacent_phase_wave_stats(
     phases_t_ch: np.ndarray, fs_hz: float, spacing_mm: float = 35.0
 ) -> Tuple[float, float, float]:
-    """Compute circular adjacent-channel phase lag, coherence, and speed (mm/s).
+    """Compute adjacent-channel circular phase lag, coherence, and speed (mm/s).
 
-    Avoids the ``k_neighbors=8`` phase-wrapping blow-up on short 1D chains in
-    ``waves.detect_phase_waves``: positive speed denotes Oz -> Fz (forward) waves.
+    Computes local differences directly along the 1D chain (note that
+    ``waves.detect_phase_waves`` now also handles 1D chains using
+    ``min(2, n_nodes - 1)`` neighbors): positive speed denotes Oz -> Fz (forward) waves.
     """
     dphi = np.angle(np.exp(1j * np.diff(phases_t_ch, axis=1)))
     dphi_med = float(np.angle(np.mean(np.exp(1j * dphi))))

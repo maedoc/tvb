@@ -29,6 +29,7 @@
 ///        custom neural mass models. Zero Python / nanobind / LLVM / JIT deps.
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1160,6 +1161,14 @@ class ExprProgram {
       }
     }
     if (n_parm_compute_end_ > parm_end) {
+      // Tier 2b hoists pure Const+Parm ops (is_tier2b_op excludes Time/TimeMod), so t_ms = 0.0 is unused.
+#ifndef NDEBUG
+      for (int idx = parm_end; idx < n_parm_compute_end_; ++idx) {
+        const Op op = instrs_[static_cast<size_t>(idx)].op;
+        assert(op != Op::Time && op != Op::TimeMod &&
+               "Tier 2b block must not contain Time or TimeMod");
+      }
+#endif
       eval_reg_tile<W>(reg, parm_end, n_parm_compute_end_, W, 0.0);
     }
   }
@@ -1170,7 +1179,9 @@ class ExprProgram {
                           const float *__restrict x_node,
                           const float *__restrict c_node,
                           int n_cvar, float *__restrict reg,
-                          double t_ms = 0.0) const noexcept {
+                          double t_ms = 0.0,
+                          const float *__restrict lc_node = nullptr,
+                          int n_lc = 0) const noexcept {
     constexpr size_t lw_s = static_cast<size_t>(W);
     const int body_start =
         (n_parm_compute_end_ > n_const_instrs_ + n_parm_instrs_)
@@ -1185,14 +1196,26 @@ class ExprProgram {
           const float *__restrict src = x_node + static_cast<size_t>(ins.a) * lw_s;
           #pragma omp simd
           for (int l = 0; l < W; ++l) dst[l] = src[l];
-        } else if (ins.op == Op::Cvar && c_node != nullptr &&
-                   static_cast<int>(ins.a) < n_cvar) {
-          const float *__restrict src = c_node + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < W; ++l) dst[l] = src[l];
+        } else if (ins.op == Op::Cvar) {
+          if (c_node != nullptr && static_cast<int>(ins.a) < n_cvar) {
+            const float *__restrict src = c_node + static_cast<size_t>(ins.a) * lw_s;
+            #pragma omp simd
+            for (int l = 0; l < W; ++l) dst[l] = src[l];
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < W; ++l) dst[l] = 0.0f;
+          }
         } else {
-          #pragma omp simd
-          for (int l = 0; l < W; ++l) dst[l] = 0.0f;
+          assert(lc_node != nullptr &&
+                 "eval_one_node_simd: Op::Lc encountered with lc_node == nullptr");
+          if (lc_node != nullptr && static_cast<int>(ins.a) < n_lc) {
+            const float *__restrict src = lc_node + static_cast<size_t>(ins.a) * lw_s;
+            #pragma omp simd
+            for (int l = 0; l < W; ++l) dst[l] = src[l];
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < W; ++l) dst[l] = 0.0f;
+          }
         }
         ++idx;
         continue;
@@ -1250,22 +1273,37 @@ class ExprProgram {
         }
         case Op::Exp: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_exp_f32(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_exp_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::exp(a[l]);
+          }
           break;
         }
         case Op::Log: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_log_f32(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_log_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::log(a[l]);
+          }
           break;
         }
         case Op::Log10: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          constexpr float kInvLn10 = 0.43429448190325182f;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) {
-            dst[l] = detail::fast_log_f32(a[l]) * kInvLn10;
+          if (!detail::expr_vm_strict_ieee()) {
+            constexpr float kInvLn10 = 0.43429448190325182f;
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) {
+              dst[l] = detail::fast_log_f32(a[l]) * kInvLn10;
+            }
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::log10(a[l]);
           }
           break;
         }
@@ -1310,14 +1348,24 @@ class ExprProgram {
         }
         case Op::Sin: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_sin_f32(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_sin_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::sin(a[l]);
+          }
           break;
         }
         case Op::Cos: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_cos_f32(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_cos_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::cos(a[l]);
+          }
           break;
         }
         case Op::Tan: {
@@ -1333,8 +1381,13 @@ class ExprProgram {
         }
         case Op::Tanh: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_tanh_f32(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::fast_tanh_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::tanh(a[l]);
+          }
           break;
         }
         case Op::Sinh: {
@@ -1413,14 +1466,24 @@ class ExprProgram {
         }
         case Op::Erf: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = detail::erf_fast_f32(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::erf_fast_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::erf(a[l]);
+          }
           break;
         }
         case Op::Erfc: {
           const float *__restrict a = reg + static_cast<size_t>(ins.a) * lw_s;
-          #pragma omp simd
-          for (int l = 0; l < active_w; ++l) dst[l] = detail::erfc_fast_f32(a[l]);
+          if (!detail::expr_vm_strict_ieee()) {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = detail::erfc_fast_f32(a[l]);
+          } else {
+            #pragma omp simd
+            for (int l = 0; l < active_w; ++l) dst[l] = std::erfc(a[l]);
+          }
           break;
         }
         case Op::Isnan: {
@@ -1993,6 +2056,14 @@ class ExprProgram {
         }
       }
       if (body_start > parm_end) {
+        // Tier 2b hoists pure Const+Parm ops (is_tier2b_op excludes Time/TimeMod), so t_ms = 0.0 is unused.
+#ifndef NDEBUG
+        for (int idx = parm_end; idx < body_start; ++idx) {
+          const Op op = instrs_[static_cast<size_t>(idx)].op;
+          assert(op != Op::Time && op != Op::TimeMod &&
+                 "Tier 2b block must not contain Time or TimeMod");
+        }
+#endif
         eval_reg_tile<FixedW>(reg, parm_end, body_start, lw, 0.0);
       }
 

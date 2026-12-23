@@ -121,7 +121,7 @@ def make_jr_network(cv_m_s: float = 10.0) -> NetworkSet:
         variables_of_interest=("y1", "y2"),
     )
     nsig = np.zeros((6, n_nodes), dtype=np.float64)
-    nsig[4, :] = 0.025
+    nsig[4, :] = 0.025  # Diffusion D = nsig; TVB noise amplitude g = sqrt(2 * nsig) ≈ 0.224.
     sn = Subnetwork(
         name="ctx",
         model=jr,

@@ -148,7 +148,7 @@ def compute_gim(
     vals = []
     try:
         x = np.linalg.solve(re_reg, im)
-        tr_vals = np.einsum("fij,fij->f", x, x) / float(2 * n_ch)
+        tr_vals = -np.einsum("fij,fji->f", x, x) / float(2 * n_ch)
         finite = tr_vals[np.isfinite(tr_vals)]
         if finite.size:
             vals.extend(np.maximum(0.0, finite).tolist())
@@ -245,7 +245,9 @@ def _bandpass_hilbert_1d(
     fs: float,
     band: Tuple[float, float],
     order: int,
-) -> np.ndarray:
+    *,
+    allow_short: bool = False,
+) -> Optional[np.ndarray]:
     arr = np.asarray(sig, dtype=np.float64).ravel()
     arr = arr - np.mean(arr)
     lo, hi = float(band[0]), float(band[1])
@@ -254,16 +256,29 @@ def _bandpass_hilbert_1d(
         raise ValueError(f"Invalid band ({lo}, {hi}) for Nyquist {nyq} Hz.")
     b, a = butter(int(order), [lo / nyq, hi / nyq], btype="band")
     padlen = 3 * max(len(a), len(b))
-    if arr.size > padlen:
-        arr = filtfilt(b, a, arr)
-    else:
-        warnings.warn(
-            f"Signal length ({arr.size}) <= filtfilt padlen ({padlen}); "
-            f"skipping bandpass filter for band=({lo}, {hi}).",
-            UserWarning,
-            stacklevel=3,
+    if arr.size <= padlen:
+        if allow_short:
+            return None
+        raise ValueError(
+            f"Signal length ({arr.size}) <= filtfilt padlen ({padlen}) for band=({lo}, {hi}); "
+            "provide a longer signal or pass allow_short=True to return NaN."
         )
-    return hilbert(arr)
+    return hilbert(filtfilt(b, a, arr))
+
+
+def _nan_pac_result(nb: int, n_s: int) -> Dict[str, Any]:
+    edges = np.linspace(-np.pi, np.pi, nb + 1)
+    out: Dict[str, Any] = {
+        "mi": float("nan"),
+        "bin_centers": 0.5 * (edges[:-1] + edges[1:]),
+        "amp_dist": np.full(nb, np.nan, dtype=np.float64),
+    }
+    if n_s > 0:
+        out["null_mean"] = float("nan")
+        out["null_std"] = float("nan")
+        out["null_p"] = float("nan")
+        out["zscore"] = float("nan")
+    return out
 
 
 def _tort_mi_from_bins(
@@ -297,19 +312,28 @@ def compute_pac_mi(
     seed: Optional[int] = None,
     order: int = 3,
     trim: int = 0,
+    allow_short: bool = False,
 ) -> Dict[str, Any]:
     """Compute Tort et al. (2010) KL-divergence PAC Modulation Index.
 
     Optionally evaluates circular-shift surrogates (``n_surrogates > 0``) to
     return ``null_mean``, ``null_std``, ``null_p``, and ``zscore``.
+    Raises ``ValueError`` when signal length ``<= filtfilt padlen`` unless
+    ``allow_short=True``, in which case ``np.nan`` metrics are returned instead
+    of silently skipping the bandpass filter.
     """
     if float(fs) <= 0.0:
         raise ValueError(f"fs must be positive, got {fs!r}.")
     nb = int(n_bins)
     if nb < 2:
         raise ValueError(f"n_bins must be >= 2, got {n_bins}.")
-    phase = np.angle(_bandpass_hilbert_1d(v_phase, fs, phase_band, order))
-    amp = np.abs(_bandpass_hilbert_1d(v_amp, fs, amp_band, order))
+    n_s = int(n_surrogates)
+    phase_sig = _bandpass_hilbert_1d(v_phase, fs, phase_band, order, allow_short=allow_short)
+    amp_sig = _bandpass_hilbert_1d(v_amp, fs, amp_band, order, allow_short=allow_short)
+    if phase_sig is None or amp_sig is None:
+        return _nan_pac_result(nb, n_s)
+    phase = np.angle(phase_sig)
+    amp = np.abs(amp_sig)
     if phase.size != amp.size:
         raise ValueError(f"v_phase length {phase.size} != v_amp length {amp.size}.")
     if trim > 0:
@@ -333,7 +357,6 @@ def compute_pac_mi(
         "bin_centers": 0.5 * (edges[:-1] + edges[1:]),
         "amp_dist": amp_dist,
     }
-    n_s = int(n_surrogates)
     if n_s > 0:
         shifted = circular_shift_surrogates(amp, n_surrogates=n_s, seed=seed)
         null_mis = np.array(

@@ -134,16 +134,12 @@ bold_all = np.asarray(sweep_res.bold["ctx"], dtype=np.float64)
 print(f"nb.sweep elapsed: {sweep_res.elapsed_seconds:.2f} s | BOLD shape: {bold_all.shape}")
 
 # %% [markdown]
-# ## 3. Simulated FC Attenuation, FCD Fluidity Collapse & KS Divergence
+# ## 3. Simulated FC, FCD Fluidity & KS Divergence (Matched XCP-D Preprocessing)
 #
-# As `J_i(ESC)` climbs across `sub-02`'s empirical `LOR` threshold (`1.43 μg/mL`), post-burn-in steady-state
-# simulated `mean|FC|` shifts modestly upward (`0.081 → 0.108`, echoing the empirical `0.184 → 0.193` shift, though
-# simulated BOLD is un-GSR'd and lower-amplitude in this short `225`-TR window), while `FCD_med` rises
-# (`0.064 → 0.162`), `FCD fluidity` declines monotonically (`0.0575 → 0.0454`) across matched `24 s` (`30`-TR)
-# SW-FCD windows, and `FCD KS` divergence vs. wake climbs (`0.000 → 0.680`).
-# Note that in the single-subject empirical trace (`sub-02`), `Deep (task3)` is sliced strictly **pre-ROR**
-# (`task3[:673]`, `T = 673` TRs) and therefore does *not* pool post-ROR recovery TRs; instead, it spans a steep
-# descending propofol washout ramp (`2.67 → 0.95 μg/mL`) during `task-imagery`, giving high finite-sample fluidity.
+# Simulated BOLD time series are linearly detrended, global-signal regressed, and bandpass-filtered (`[0.01, 0.1] Hz`,
+# matching empirical XCP-D preprocessing) prior to computing `FC`, `SW-FCD`, and `FCD fluidity` across matched `24 s`
+# (`30`-TR) windows. In the empirical single-subject trace (`sub-02`), `Deep (task3 steady)` is trimmed to the steady
+# high-sedation window (`task3[:200]`, mean `ESC ≈ 2.42 μg/mL`, excluding the descending washout ramp `200..673`).
 
 # %%
 iu = np.triu_indices(n_nodes, k=1)
@@ -154,7 +150,7 @@ fcd_ks = np.zeros(esc_grid.size, dtype=np.float64)
 fc_wake, fc_deep, fcd_wake = None, None, None
 
 for i, esc in enumerate(esc_grid):
-    ts = bold_all[i, :, 0, :, 0]
+    ts = h26.preprocess_bold_ts(bold_all[i, :, 0, :, 0], tr_s=h26.BOLD_TR_S)
     fc_i = compute_fc(ts)
     _, fcd_v = compute_sw_fcd(ts, window_size=30, window_step=5)
     if i == 0:

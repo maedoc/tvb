@@ -253,7 +253,7 @@ def build_lb_simulator(
     seed: int = 42,
     dt: float = 0.2,
     period: float = 2.0,
-    nsig_v: float = 1e-5,
+    nsig_v: float = 1e-7,
 ) -> simulator.Simulator:
     """Build a configured ``LarterBreakspear`` simulator with optional silencing & ``PulseTrain``."""
     conn = data["conn"]
@@ -386,7 +386,7 @@ def _eval_evoked_site(
     base_list: list[np.ndarray],
     skip: int = 100,
     base_len: int = 100,
-    diff_thr: float = 0.02,
+    diff_thr: float = 0.015,
 ) -> tuple[float, float, float, int, np.ndarray, np.ndarray]:
     """Compute Casali PCI, active fraction, Comolatti PCIst, n_comp, and mean±SD |ΔQ_V|."""
     ev_list = [_run_qv_proxy(data, mnodes, gk_manip, snode, stim_amp, sd)[1] for sd in seeds]

@@ -133,7 +133,13 @@ def compute_windowed_2dfft_lr(
     win_s: float = 1.0,
     alpha_band: Tuple[float, float] = (8.0, 12.0),
 ) -> Dict[str, object]:
-    """Average 2D-FFT log-ratio spectra over overlapping ``win_s`` segments."""
+    """Average 2D-FFT log-ratio spectra over overlapping ``win_s`` segments.
+
+    Computes ``10 * log10(p_fw / p_bw)`` **per window** before averaging in dB
+    (contrast with ``alamia2023.compute_2dfft_fw_bw_db``, which averages linear
+    power across windows before taking ``10 * log10``; by Jensen's inequality
+    the two orders can differ slightly on noisy spectra).
+    """
     win_n = min(int(round(win_s * fs_hz)), arr_ch_t.shape[1])
     step = max(1, win_n // 2)
     curves: List[np.ndarray] = []
@@ -200,7 +206,8 @@ def measure_phase_wave_direction(
 ) -> Dict[str, object]:
     """Filter into alpha band and compute adjacent-channel circular phase-gradient speed (mm/s).
 
-    Using adjacent pairs avoids ``k_neighbors=8`` phase-wrapping blow-up along a 7-electrode chain.
+    Computes local differences along the 7-electrode chain (``waves.detect_phase_waves``
+    now also handles 1D chains using ``min(2, n_nodes - 1)`` neighbors).
     Positive ``adj_vel_mm_s`` indicates forward (``Oz -> Fz``) propagation.
     """
     sos = signal.butter(3, [band[0], band[1]], btype="bandpass", fs=fs_hz, output="sos")

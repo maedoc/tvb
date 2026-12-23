@@ -684,7 +684,8 @@ void NetworkSession::patch_live_runner_params() {
     pout.n_coupling_params_spec = pin.coupling_params.size();
     if (pin.coupling_kind == CouplingKind::Kuramoto &&
         pin.coupling_params.size() == 1u) {
-      pout.coupling_params[1] = 1.0f / static_cast<float>(pout.n_csr_cols);
+      pout.coupling_params[1] =
+          1.0f / static_cast<float>(std::max<size_t>(1u, pin.channels.size()));
     }
     if (pin.weights.size() == pout.weights.size()) {
       pout.weights = pin.weights;

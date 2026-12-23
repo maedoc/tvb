@@ -258,7 +258,7 @@ def interpolate_eirs_cfg(
 
 
 def simulate_exact_eirs_delayed(
-    cfg: Dict[str, dict], t_end_s: float = 8.0, dt_s: float = 0.0005, seed: int = 42
+    cfg: Dict[str, dict], t_end_s: float = 20.0, dt_s: float = 0.0005, seed: int = 42
 ) -> Dict[str, np.ndarray]:
     """Integrate the exact 31-dendrite delayed EIRS-BG ODEs parsed from ``.conf``."""
     rng = np.random.default_rng(seed)
@@ -286,6 +286,9 @@ def simulate_exact_eirs_delayed(
     v, dv = nu * q0_src, np.zeros_like(q0_src)
     is_stim = src == 10
     s_mean, s_std = cfg["pops"][10]["mean"], cfg["pops"][10]["std"]
+    # Scale white-noise stimulus amplitude as 1/sqrt(dt_s) (referenced to dt_ref=0.5 ms) so
+    # integrated variance dt_s^2 * Var(stim) scales linearly with dt_s (Euler-Maruyama consistency).
+    s_std_eff = s_std * np.sqrt(0.0005 / dt_s)
     nsteps = int(t_end_s / dt_s)
     stride = 4
     rec = np.zeros((nsteps // stride, 9), dtype=np.float64)
@@ -293,7 +296,7 @@ def simulate_exact_eirs_delayed(
     for t in range(nsteps):
         q_del = q_hist[(ptr - lag) % buf, np.minimum(src, 9)].copy()
         if np.any(is_stim):
-            q_del[is_stim] = s_mean + s_std * rng.standard_normal()
+            q_del[is_stim] = s_mean + s_std_eff * rng.standard_normal()
         inp = np.where(wave, phi, q_del)
         ddphi = gam * gam * (q_del - phi) - 2.0 * gam * dphi
         phi += dt_s * dphi * wave
@@ -406,10 +409,11 @@ def _bandpass(x: np.ndarray, fs_hz: float, band: Tuple[float, float]) -> np.ndar
     return filtfilt(b, a, x - np.mean(x))
 
 
-def compute_zero_one_k(x: np.ndarray, fs_hz: float, seed: int = 42, n_c: int = 24) -> float:
+def compute_zero_one_k(x: np.ndarray, fs_hz: float, seed: int = 42, n_c: int = 64) -> float:
     """Modified Gottwald–Melbourne 0–1 chaos test ``K`` on 1–13 Hz filtered activity."""
     sig = _bandpass(np.asarray(x, dtype=np.float64), fs_hz, (1.0, 13.0))
-    step = max(1, int(round(fs_hz / 80.0)))  # 80 Hz downsampling doubles lag count vs 40 Hz
+    # 40 Hz downsampling (~3x Nyquist of 13 Hz) avoids oversampling collapse (80 Hz suppressed even white noise to K~0.27)
+    step = max(1, int(round(fs_hz / 40.0)))
     xs = sig[::step]
     xs = (xs - xs.mean()) / (xs.std() + 1e-12)
     n = xs.size
@@ -495,7 +499,7 @@ def sweep_state_transition(
     cfg_end: Dict[str, dict],
     fracs: np.ndarray,
     *,
-    t_end_s: float = 10.0,
+    t_end_s: float = 20.0,
     dt_s: float = 0.0005,
     seed: int = 42,
 ) -> Dict[str, np.ndarray]:
@@ -555,13 +559,13 @@ def plot_criticality_vs_cfc(
     """Compare simulated wake→anesthesia/seizure CFC vs. K-statistic against Fig. 8 data."""
     fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.5), constrained_layout=True)
 
-    # Row 0: Our simulated EIRS-BG sweeps (10 s runs; surrogate-corrected lagged MI)
+    # Row 0: Our simulated EIRS-BG sweeps (20 s runs; surrogate-corrected lagged MI)
     axes[0, 0].scatter(sw_anes["k_stat"], sw_anes["t2c_cfc"], c="#dc2626", s=55, alpha=0.85, label="Wake→Anesthesia")
     axes[0, 0].scatter(sw_seiz["k_stat"], sw_seiz["t2c_cfc"], c="#2563eb", marker="^", s=55, alpha=0.85, label="Wake→Seizure")
     axes[0, 0].scatter(sw_anes["k_stat"][0], sw_anes["t2c_cfc"][0], c="#16a34a", marker="*", s=160, zorder=5, label="Wake")
     axes[0, 0].axhline(0.0, color="#64748b", ls="--", lw=0.8)
-    axes[0, 0].set_title("Simulated (10 s, surr.-corr.): Thalamocortical MI\n(bins=4 minus 30-shift null, 1–13→52–104 Hz)", fontsize=9.5)
-    axes[0, 0].set_xlabel("0–1 Chaos K-statistic (10 s window, 80 Hz)")
+    axes[0, 0].set_title("Simulated (20 s, surr.-corr.): Thalamocortical MI\n(bins=4 minus 30-shift null, 1–13→52–104 Hz)", fontsize=9.5)
+    axes[0, 0].set_xlabel("0–1 Chaos K-statistic (20 s window, 40 Hz)")
     axes[0, 0].set_ylabel("Δ Lagged MI (obs − null, nats)")
     axes[0, 0].legend(fontsize=8)
     axes[0, 0].grid(alpha=0.25)
@@ -570,8 +574,8 @@ def plot_criticality_vs_cfc(
     axes[0, 1].scatter(sw_seiz["k_stat"], sw_seiz["c2t_cfc"], c="#2563eb", marker="^", s=55, alpha=0.85)
     axes[0, 1].scatter(sw_anes["k_stat"][0], sw_anes["c2t_cfc"][0], c="#16a34a", marker="*", s=160, zorder=5)
     axes[0, 1].axhline(0.0, color="#64748b", ls="--", lw=0.8)
-    axes[0, 1].set_title("Simulated (10 s, surr.-corr.): Corticothalamic MI\n(bins=4 minus 30-shift null, 1–13→52–104 Hz)", fontsize=9.5)
-    axes[0, 1].set_xlabel("0–1 Chaos K-statistic (10 s window, 80 Hz)")
+    axes[0, 1].set_title("Simulated (20 s, surr.-corr.): Corticothalamic MI\n(bins=4 minus 30-shift null, 1–13→52–104 Hz)", fontsize=9.5)
+    axes[0, 1].set_xlabel("0–1 Chaos K-statistic (20 s window, 40 Hz)")
     axes[0, 1].set_ylabel("Δ Lagged MI (obs − null, nats)")
     axes[0, 1].grid(alpha=0.25)
 

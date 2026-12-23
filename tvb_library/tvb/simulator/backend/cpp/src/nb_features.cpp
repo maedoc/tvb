@@ -607,7 +607,7 @@ nb::tuple apply_balloon_windkessel_batch_impl(
   const int req_sub = std::max(1, substeps);
   constexpr int kMaxSubsteps = 100000;
   int n_sub = req_sub;
-  if (use_euler && (dt_s / static_cast<double>(req_sub) > 0.01)) {
+  if (dt_s / static_cast<double>(req_sub) > 0.01) {
     const double needed = std::ceil(dt_s / 0.005);
     if (!std::isfinite(needed) || needed > static_cast<double>(kMaxSubsteps)) {
       throw std::invalid_argument(

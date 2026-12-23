@@ -32,6 +32,7 @@ Surface relates DataTypes.
 .. moduleauthor:: Marmaduke Woodman <marmaduke.woodman@univ-amu.fr>
 
 """
+import warnings
 import numpy
 import scipy.sparse
 from io import BytesIO
@@ -477,7 +478,7 @@ class Surface(HasTraits):
 
         def _angle(a, b):
             """ Angle between normalized vectors. <a|b> = cos(alpha)"""
-            return numpy.arccos(numpy.sum(a * b, axis=1, keepdims=True))
+            return numpy.arccos(numpy.clip(numpy.sum(a * b, axis=1, keepdims=True), -1.0, 1.0))
 
         edges = self._normalized_edge_vectors()
         a0 = _angle(edges[:, 1, :], edges[:, 2, :])
@@ -641,7 +642,7 @@ class Surface(HasTraits):
         assert fv.shape[0] == self.vertices.shape[0]
         assert hasattr(self, 'geodesic_distance_matrix')
 
-        lbo = numpy.zeros_like(fv)
+        lbo = numpy.zeros(fv.shape, dtype=numpy.float64)
         gd = self.geodesic_distance_matrix
         for w in range(len(self.vertices)):
             mesh_sum = 0.0
@@ -649,7 +650,7 @@ class Surface(HasTraits):
                 face_sum = 0.0
                 for p in self.triangles[t]:
                     face_sum += exp(-gd[w, p] ** 2 / (4 * h)) * (fv[p] - fv[w])
-                face_sum *= self.triangle_areas[t] / 3.0
+                face_sum *= float(numpy.asarray(self.triangle_areas[t]).item()) / 3.0
                 mesh_sum += face_sum
             lbo[w] = mesh_sum / (4.0 * pi * h ** 2)
 
@@ -720,7 +721,43 @@ class Surface(HasTraits):
         result_cls = namedtuple("EigenmodesResult", ["evals", "evecs", "wavelengths_mm", "mass"])
         return result_cls(evals=evals, evecs=evecs, wavelengths_mm=wavelengths, mass=mass)
 
-    def _select_hemisphere_component(self, labels, n_comp, want_lh, rm_arr, connectivity):
+    @staticmethod
+    def _coerce_lh_sign(axis, lh_sign):
+        """Return +1 / -1 sign for left hemisphere along ``axis``."""
+        if lh_sign is not None:
+            return 1 if float(lh_sign) >= 0.0 else -1
+        return -1 if axis == 0 else 1
+
+    def _resolve_lr_axis_and_sign(self, labels, n_comp, lr_axis=None, lh_sign=None):
+        """Determine (axis, lh_sign) for geometric hemisphere selection."""
+        if lr_axis is not None:
+            axis = int(lr_axis)
+            if axis not in (0, 1, 2):
+                raise ValueError(f"lr_axis must be 0, 1, or 2; got {lr_axis!r}.")
+            return axis, self._coerce_lh_sign(axis, lh_sign)
+
+        means = numpy.array(
+            [self.vertices[labels == c].mean(axis=0) for c in range(n_comp)],
+            dtype=numpy.float64,
+        )
+        spans = means.max(axis=0) - means.min(axis=0)
+        dom_axis = int(numpy.argmax(spans))
+        use_dom = dom_axis != 1 and spans[dom_axis] > 2.0 * spans[1]
+        axis = dom_axis if use_dom else 1
+        msg = (
+            f"Surface.extract_hemisphere has no region_mapping/connectivity metadata; "
+            f"auto-detected dominant separation axis {axis} (span={spans[axis]:.2f} vs "
+            f"y-span={spans[1]:.2f}). Pass lr_axis/lh_sign to override."
+            if use_dom
+            else "Surface.extract_hemisphere has no region_mapping/connectivity metadata; "
+            "falling back to TVB PLS convention (y > 0 = LH). Pass lr_axis/lh_sign to override."
+        )
+        warnings.warn(msg, UserWarning, stacklevel=3)
+        return axis, self._coerce_lh_sign(axis, lh_sign)
+
+    def _select_hemisphere_component(
+        self, labels, n_comp, want_lh, rm_arr, connectivity, *, lr_axis=None, lh_sign=None
+    ):
         if rm_arr is not None and connectivity is not None:
             prefix = "l" if want_lh else "r"
             lbls = getattr(connectivity, "region_labels", None)
@@ -735,10 +772,14 @@ class Surface(HasTraits):
                 ]
                 if matches:
                     return matches[0]
-        mean_y = [float(self.vertices[labels == c, 1].mean()) for c in range(n_comp)]
-        return int(numpy.argmax(mean_y) if want_lh else numpy.argmin(mean_y))
+        axis, sign = self._resolve_lr_axis_and_sign(labels, n_comp, lr_axis=lr_axis, lh_sign=lh_sign)
+        comp_means = [float(self.vertices[labels == c, axis].mean()) for c in range(n_comp)]
+        pick_max = want_lh if sign > 0 else not want_lh
+        return int(numpy.argmax(comp_means) if pick_max else numpy.argmin(comp_means))
 
-    def extract_hemisphere(self, side="lh", *, region_mapping=None, connectivity=None):
+    def extract_hemisphere(
+        self, side="lh", *, region_mapping=None, connectivity=None, lr_axis=None, lh_sign=None
+    ):
         """Extract one hemisphere sub-mesh as a new surface instance.
 
         Parameters
@@ -749,6 +790,13 @@ class Surface(HasTraits):
             Optional vertex-to-region mapping sliced to match the sub-mesh.
         connectivity : Connectivity, optional
             Optional connectivity used to verify hemisphere labels (``'l*'`` / ``'r*'``).
+        lr_axis : {0, 1, 2}, optional
+            Coordinate axis separating left/right hemispheres when metadata are absent.
+            Defaults to dominant separation axis (with a warning) or TVB PLS axis ``1``.
+        lh_sign : float, optional
+            Sign of the left hemisphere relative to the right along ``lr_axis``
+            (positive means larger coordinate is LH; negative means smaller is LH).
+            Defaults to ``-1`` for ``lr_axis=0`` (RAS) and ``+1`` for ``lr_axis=1`` (PLS).
 
         Returns
         -------
@@ -780,7 +828,9 @@ class Surface(HasTraits):
         rm_arr = None
         if region_mapping is not None:
             rm_arr = numpy.asarray(getattr(region_mapping, "array_data", region_mapping), dtype=numpy.int32)
-        comp = self._select_hemisphere_component(labels, n_comp, want_lh, rm_arr, connectivity)
+        comp = self._select_hemisphere_component(
+            labels, n_comp, want_lh, rm_arr, connectivity, lr_axis=lr_axis, lh_sign=lh_sign
+        )
         mask = labels == comp
         v_idx = numpy.nonzero(mask)[0]
         remap = numpy.full(n, -1, dtype=numpy.int32)

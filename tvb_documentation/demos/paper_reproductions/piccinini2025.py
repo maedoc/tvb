@@ -246,8 +246,17 @@ def compute_windowed_susceptibility(
     t_s: np.ndarray,
     win_s: float = 120.0,
     step_s: float = 30.0,
+    normalize_by_baseline: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute time-resolved regional reactivity ``chi_i(t) = RMS(x_pert - x_base)``."""
+    """Compute time-resolved regional reactivity ``chi_i(t)``.
+
+    When ``normalize_by_baseline=True`` (default), returns the amplitude-normalized
+    relative susceptibility ``RMS(x_pert - x_base) / RMS(x_base)``. Because lowering
+    the supercritical Hopf bifurcation parameter ``a(t)`` shrinks the limit-cycle
+    radius ``sqrt(a)``, unnormalized ``RMS(x_pert - x_base)`` is mechanically smaller
+    in DMT than PCB (yielding negative ``Delta chi_max`` across all 90 regions),
+    whereas normalizing by ``RMS(x_base)`` isolates relative destabilization.
+    """
     diff = x_pert - x_base
     centers: List[float] = []
     chi_rows: List[np.ndarray] = []
@@ -257,7 +266,12 @@ def compute_windowed_susceptibility(
         mask = (t_s >= t_cur - 0.5 * win_s) & (t_s < t_cur + 0.5 * win_s)
         if np.any(mask):
             centers.append(t_cur)
-            chi_rows.append(np.sqrt(np.mean(diff[mask] ** 2, axis=0)))
+            rms_diff = np.sqrt(np.mean(diff[mask] ** 2, axis=0))
+            if normalize_by_baseline:
+                rms_base = np.sqrt(np.mean(x_base[mask] ** 2, axis=0))
+                chi_rows.append(rms_diff / np.maximum(rms_base, 1e-6))
+            else:
+                chi_rows.append(rms_diff)
         t_cur += step_s
     return np.array(centers, dtype=np.float64), np.vstack(chi_rows)
 
@@ -329,20 +343,20 @@ def plot_transient_destabilization(
 ) -> plt.Figure:
     """Plot Figs. 3–5: PK trajectories, reactivity ``chi(t)``, and 5-HT2A alignment."""
     fig, axes = plt.subplots(2, 2, figsize=(12.5, 7.6))
-    axes[0, 0].plot(t_s, a_dmt, lw=2.0, color="crimson", label="DMT uniform (Δa=0.022, β=284 s)")
-    axes[0, 0].plot(t_s, a_pcb, lw=2.0, color="steelblue", ls="--", label="PCB uniform (Δa=0.007, β=588 s)")
+    axes[0, 0].plot(t_s, a_dmt, lw=2.0, color="crimson", label="DMT mean a(t) (Δa=0.022, β=284 s)")
+    axes[0, 0].plot(t_s, a_pcb, lw=2.0, color="steelblue", ls="--", label="PCB mean a(t) (Δa=0.007, β=588 s)")
     axes[0, 0].axhline(0.0, color="0.35", lw=0.9, ls=":")
     axes[0, 0].set_xlabel("Time (s)")
-    axes[0, 0].set_ylabel("Uniform bifurcation a(t)")
+    axes[0, 0].set_ylabel("Mean bifurcation a(t) (5-HT2A weighted)")
     axes[0, 0].set_title("Pharmacokinetic Bifurcation Trajectory (Fig. 3)")
     axes[0, 0].legend(fontsize=8)
 
-    axes[0, 1].plot(t_win, chi_dmt.mean(axis=1), "o-", lw=1.8, color="crimson", label="DMT χ(t)")
-    axes[0, 1].plot(t_win, chi_pcb.mean(axis=1), "s--", lw=1.8, color="steelblue", label="PCB χ(t)")
+    axes[0, 1].plot(t_win, chi_dmt.mean(axis=1), "o-", lw=1.8, color="crimson", label="DMT χ_rel(t)")
+    axes[0, 1].plot(t_win, chi_pcb.mean(axis=1), "s--", lw=1.8, color="steelblue", label="PCB χ_rel(t)")
     axes[0, 1].axvspan(180.0, 900.0, color="gold", alpha=0.12, label="Bolus window")
     axes[0, 1].set_xlabel("Window Center (s)")
-    axes[0, 1].set_ylabel("Whole-brain reactivity χ(t)")
-    axes[0, 1].set_title("Transient Reactivity (4-seed, F_ext=0.01)")
+    axes[0, 1].set_ylabel("Relative reactivity χ_rel = RMS(Δx)/RMS(x₀)")
+    axes[0, 1].set_title("Transient Relative Reactivity (4-seed, F_ext=0.01)")
     axes[0, 1].legend(fontsize=8)
 
     pet_bel = np.asarray(data["pet_beliveau"], dtype=np.float64)
@@ -351,9 +365,10 @@ def plot_transient_destabilization(
     m, b = np.polyfit(pet_bel, delta_peak, 1)
     xs = np.linspace(0.0, 1.0, 50)
     axes[1, 0].plot(xs, m * xs + b, "k--", lw=1.3)
+    axes[1, 0].axhline(0.0, color="0.5", lw=0.8, ls=":")
     axes[1, 0].set_xlabel("5-HT2A PET density (Beliveau, norm.)")
-    axes[1, 0].set_ylabel(r"Peak $\Delta\chi$ (DMT − PCB)")
-    axes[1, 0].set_title(rf"Simulated $\Delta\chi_{{\max}}$ vs. 5-HT2A (r={r_bel:.3f}, p={p_bel:.2e})")
+    axes[1, 0].set_ylabel(r"Peak $\Delta\chi_{\mathrm{rel}}$ (DMT − PCB)")
+    axes[1, 0].set_title(rf"Simulated $\Delta\chi_{{\mathrm{{rel}},\max}}$ vs. 5-HT2A (r={r_bel:+.3f}, p={p_bel:.2e})")
 
     emp_pk = data["emp_delta_peak"]
     axes[1, 1].scatter(emp_pk["receptor_5ht2a"], emp_pk["delta_peak_mean"], s=55, color="teal")

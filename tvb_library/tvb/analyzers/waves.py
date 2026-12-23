@@ -20,7 +20,12 @@ def _ensure_phases(phases_or_amp: np.ndarray, is_phase: bool) -> np.ndarray:
     return np.angle(signal.hilbert(centered, axis=0))
 
 
-def local_kuramoto_order(phases: np.ndarray, kernel_mat: np.ndarray) -> np.ndarray:
+def local_kuramoto_order(
+    phases: np.ndarray,
+    kernel_mat: np.ndarray,
+    *,
+    zero_diagonal: bool = False,
+) -> np.ndarray:
     """Compute local Kuramoto order parameter ``R_lambda(t, i)`` using spatial kernel ``kernel_mat``.
 
     Parameters
@@ -29,9 +34,16 @@ def local_kuramoto_order(phases: np.ndarray, kernel_mat: np.ndarray) -> np.ndarr
         Instantaneous phases in radians.
     kernel_mat : ndarray, shape ``(N, N)``
         Non-negative spatial weighting kernel (rows are normalized automatically).
+    zero_diagonal : bool, default=False
+        When ``True``, zero out the diagonal of a copy of ``kernel_mat`` before
+        row normalization so self-coupling does not inflate ``R_lambda`` at high
+        spatial decay rates.
     """
     phi = np.asarray(phases, dtype=np.float64)
     k = np.asarray(kernel_mat, dtype=np.float64)
+    if zero_diagonal:
+        k = k.copy()
+        np.fill_diagonal(k, 0.0)
     row_sums = k.sum(axis=1, keepdims=True)
     k_norm = k / np.where(row_sums > 1e-12, row_sums, 1.0)
     z = np.exp(1j * phi)
@@ -214,22 +226,21 @@ def _estimate_spatial_grad(
     if k_eff == 0:
         return grad
     dists = np.linalg.norm(coords[:, None, :] - coords[None, :, :], axis=-1)
-    abs_dphi_samples = [] if dim == 1 else None
+    abs_dphi_samples = []
     for i in range(n_nodes):
         nbrs = np.argsort(dists[i])[1 : k_eff + 1]
         pinv_dx, w = _weighted_pinv_and_weights(
             coords[nbrs] - coords[i], dists[i, nbrs], distance_weighted
         )
         dphi = _wrap_angle(phi[:, nbrs] - phi[:, i : i + 1])
-        if abs_dphi_samples is not None:
-            abs_dphi_samples.append(np.abs(dphi))
+        abs_dphi_samples.append(np.abs(dphi))
         rhs = dphi if w is None else (dphi * w[None, :])
         grad[:, i, :] = rhs @ pinv_dx.T
     if abs_dphi_samples:
         med_edge = float(np.median(np.concatenate(abs_dphi_samples, axis=1)))
         if med_edge > 0.5 * np.pi:
             warnings.warn(
-                f"detect_phase_waves: 1D chain median |dphi|={med_edge:.3f} rad exceeds pi/2 "
+                f"detect_phase_waves: {dim}D median |dphi|={med_edge:.3f} rad exceeds pi/2 "
                 "across chosen neighbors; phase wrapping/aliasing may corrupt velocity.",
                 UserWarning,
                 stacklevel=3,
@@ -245,6 +256,12 @@ def _detect_waves_adj(
     edge_threshold: Optional[float] = None,
     weight_edges: bool = False,
 ) -> Dict[str, np.ndarray | float]:
+    """Graph edge-flow wave summary.
+
+    ``wave_speed`` is reported in dimensionless edge-units per second
+    (``mean(|dphi/dt|) / mean(|dphi_edge|)``). When ``weight_edges=True``, both
+    ``wave_coherence`` and the mean edge phase gradient are weighted by ``|w|``.
+    """
     dphi_dt = _wrap_angle(np.diff(phi, axis=0)) / float(dt_s)
     mean_omega = np.mean(dphi_dt, axis=0)
     w = np.asarray(adj, dtype=np.float64)
@@ -290,7 +307,9 @@ def detect_phase_waves(
 
     Accepts either node coordinates ``(N, D)`` (with ``D in (1, 2, 3)``) for kNN
     spatial phase-gradient optical flow, or a square adjacency matrix ``(N, N)``
-    for graph edge-flow summary. Pass ``is_adjacency=True/False`` to disambiguate
+    for graph edge-flow summary (whose ``wave_speed`` is in dimensionless
+    edge-units/s rather than physical coordinate units/s). Pass
+    ``is_adjacency=True/False`` to disambiguate
     when ``N in (2, 3)``. For ``D == 1``, the returned dict also includes
     ``signed_speed`` (median of ``velocity[..., 0]``).
     """

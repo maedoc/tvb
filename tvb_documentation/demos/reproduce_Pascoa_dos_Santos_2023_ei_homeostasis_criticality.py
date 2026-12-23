@@ -104,7 +104,7 @@ sw_res = nb.sweep(
     grid=True, initial_states=[ps.make_wc_ic(w_sc, 4.07, 0.20, c_ei_init)],
     n_workers=3, monitor_period=20,
 )
-# Reshape sweep outputs over (C, rho) — sweep iterates outer=rho, inner=C
+# Reshape sweep outputs over (C, rho) — sweep iterates outer=C, inner=rho
 sync_g = np.zeros((len(rho_vals), len(c_vals)))
 meta_g = np.zeros_like(sync_g)
 kappa_g = np.zeros_like(sync_g)

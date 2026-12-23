@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include "tvb/core/compensated_math.hpp"
@@ -22,8 +24,41 @@ namespace tvb::ir::proj_detail {
 // Ring-buffer slot resolution & fractional delay interpolation weights
 // ---------------------------------------------------------------------------
 
-inline uint32_t clamp_nonneg_tap(int64_t d_tap) {
-  return (d_tap > 0) ? static_cast<uint32_t>(d_tap) : 0u;
+inline uint32_t clamp_nonneg_tap(int64_t d_tap,
+                                  uint32_t max_delay = std::numeric_limits<uint32_t>::max()) {
+  if (d_tap <= 0) return 0u;
+  const uint64_t u = static_cast<uint64_t>(d_tap);
+  return (u < static_cast<uint64_t>(max_delay)) ? static_cast<uint32_t>(u)
+                                                : max_delay;
+}
+
+/// @brief Compute nearest-even rounded integer delay steps from tract length,
+///        conduction velocity, and source dt with range and ring-buffer bounds
+///        validation (shared across CPU and GPU staging for parity).
+inline uint32_t round_delay_steps_nearest(double len, double cv, double dt,
+                                          uint32_t max_delay,
+                                          uint32_t h_cap = 1u) {
+  const double dm = len / (cv * dt);
+  if (!std::isfinite(dm) || dm < 0.0 ||
+      dm >= static_cast<double>(kMaxHorizon)) {
+    throw std::invalid_argument(
+        "round_delay_steps_nearest: computed delay out of supported range");
+  }
+  uint32_t d = 0u;
+  if (dm > 0.0) {
+    const double fl = std::floor(dm);
+    const double frac = dm - fl;
+    // Tie-break exact .5 halves toward the nearest even integer.
+    const double rounded =
+        (frac > 0.5 || (frac == 0.5 && std::fmod(fl, 2.0) != 0.0)) ? (fl + 1.0)
+                                                                   : fl;
+    d = static_cast<uint32_t>(rounded);
+  }
+  if (h_cap == 0u || d > max_delay) {
+    throw std::invalid_argument(
+        "round_delay_steps_nearest: computed delay exceeds ring buffer max_delay");
+  }
+  return d;
 }
 
 inline uint32_t resolve_ring_slot_noninterp(ScientificProfile profile,
@@ -69,21 +104,26 @@ struct DelayTapWeights {
   int count = 1;
 };
 
-inline DelayTapWeights compute_delay_tap_weights(DelayInterp interp,
-                                                 double tau) {
+/// @note For `tau < 1.0`, `CubicHermite` clamps `k0 - 1` to `0`, duplicating
+///       `taps[0]` and `taps[1]` (producing a C1 kink at `tau = 1.0`); upper
+///       taps are similarly clamped to `max_delay` (`H_cap - 1u`).
+inline DelayTapWeights compute_delay_tap_weights(
+    DelayInterp interp, double tau,
+    uint32_t max_delay = std::numeric_limits<uint32_t>::max()) {
   DelayTapWeights w;
   w.k0 = static_cast<int64_t>(std::floor(tau));
   w.a = tau - static_cast<double>(w.k0);
   if (interp == DelayInterp::Nearest) {
     w.count = 1;
-    w.taps[0] = clamp_nonneg_tap(static_cast<int64_t>(std::llround(tau)));
+    w.taps[0] =
+        clamp_nonneg_tap(static_cast<int64_t>(std::llround(tau)), max_delay);
     w.weights[0] = 1.0;
     return w;
   }
   if (interp == DelayInterp::Linear) {
     w.count = 2;
-    w.taps[0] = clamp_nonneg_tap(w.k0);
-    w.taps[1] = clamp_nonneg_tap(w.k0 + 1);
+    w.taps[0] = clamp_nonneg_tap(w.k0, max_delay);
+    w.taps[1] = clamp_nonneg_tap(w.k0 + 1, max_delay);
     w.weights[0] = 1.0 - w.a;
     w.weights[1] = w.a;
     return w;
@@ -92,10 +132,10 @@ inline DelayTapWeights compute_delay_tap_weights(DelayInterp interp,
   const double a2 = w.a * w.a;
   const double a3 = a2 * w.a;
   w.count = 4;
-  w.taps[0] = clamp_nonneg_tap(w.k0 - 1);
-  w.taps[1] = clamp_nonneg_tap(w.k0);
-  w.taps[2] = clamp_nonneg_tap(w.k0 + 1);
-  w.taps[3] = clamp_nonneg_tap(w.k0 + 2);
+  w.taps[0] = clamp_nonneg_tap(w.k0 - 1, max_delay);
+  w.taps[1] = clamp_nonneg_tap(w.k0, max_delay);
+  w.taps[2] = clamp_nonneg_tap(w.k0 + 1, max_delay);
+  w.taps[3] = clamp_nonneg_tap(w.k0 + 2, max_delay);
   w.weights[0] = -0.5 * w.a + a2 - 0.5 * a3;
   w.weights[1] = 1.0 - 2.5 * a2 + 1.5 * a3;
   w.weights[2] = 0.5 * w.a + 2.0 * a2 - 1.5 * a3;
@@ -118,10 +158,11 @@ inline double compute_delay_interp_dtau(DelayInterp interp, double a,
 }
 
 template <typename TapFn>
-inline float sample_delay_interp_f32(DelayInterp interp, double length,
-                                     double cv, double dt, TapFn &&tap) {
+inline float sample_delay_interp_f32(
+    DelayInterp interp, double length, double cv, double dt, TapFn &&tap,
+    uint32_t max_delay = std::numeric_limits<uint32_t>::max()) {
   const double tau = length / (cv * dt);
-  const DelayTapWeights w = compute_delay_tap_weights(interp, tau);
+  const DelayTapWeights w = compute_delay_tap_weights(interp, tau, max_delay);
   if (w.count == 2) {
     const float v0 = tap(w.taps[0]);
     const float v1 = tap(w.taps[1]);
@@ -139,10 +180,11 @@ inline float sample_delay_interp_f32(DelayInterp interp, double length,
 }
 
 template <typename TapFn>
-inline double sample_delay_interp_f64(DelayInterp interp, double length,
-                                      double cv, double dt, TapFn &&tap) {
+inline double sample_delay_interp_f64(
+    DelayInterp interp, double length, double cv, double dt, TapFn &&tap,
+    uint32_t max_delay = std::numeric_limits<uint32_t>::max()) {
   const double tau = length / (cv * dt);
-  const DelayTapWeights w = compute_delay_tap_weights(interp, tau);
+  const DelayTapWeights w = compute_delay_tap_weights(interp, tau, max_delay);
   if (w.count == 2) {
     const double v0 = tap(w.taps[0]);
     const double v1 = tap(w.taps[1]);
@@ -330,10 +372,12 @@ struct ScalarSourceReader {
       return read_val(src_node, m, raw_sv, hslot,
                       static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]));
     }
+    const uint32_t max_delay = (src.H_cap > 0u) ? (src.H_cap - 1u) : 0u;
     return sample_delay_interp_f32(
         p.delay_interp, static_cast<double>(p.lengths[static_cast<size_t>(nz)]),
         static_cast<double>(p.cv), src.dt,
-        [&](uint32_t dc) { return read_val(src_node, m, raw_sv, hslot, dc); });
+        [&](uint32_t dc) { return read_val(src_node, m, raw_sv, hslot, dc); },
+        max_delay);
   }
 };
 

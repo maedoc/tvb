@@ -161,6 +161,7 @@ print(f"DK-68 converged p_FIC: min={pfic_wb.min():.3f}, mean={pfic_wb.mean():.3f
 # Freeze p_FIC_i for stochastic post-FIC vs uniform p_FIC=1 for no-FIC
 ic_post = ic_wb.copy()
 ic_post[8, :, 0] = pfic_wb.astype(np.float32)
+ic_post[9, :, 0] = (pfic_wb * ic_wb[2, :, 0]).astype(np.float32)
 ns_post = st.build_dfic_mosaic(
     w_dk, dk68["lengths_mm"], mu=0.09, G=g_wb, y0_target=target_wb,
     adapt_on=0.0, dt=1.0, nsig=1e-6, tavg_period=4.0, seed=7,
@@ -197,8 +198,9 @@ plt.show()
 
 # %%
 dt_tavg_ms = float(np.median(np.diff(t_wb_ms)))
-_, bold_on = apply_balloon_windkessel(np.abs(psp_on), dt_ms=dt_tavg_ms, tr_ms=720.0, preset="stephan2007_3t")
-_, bold_off = apply_balloon_windkessel(np.abs(psp_off), dt_ms=dt_tavg_ms, tr_ms=720.0, preset="stephan2007_3t")
+# Pass non-negative excitatory pyramidal output y0 (not |PSP|) to Balloon-Windkessel
+_, bold_on = apply_balloon_windkessel(y_post[:, 0, :, 0], dt_ms=dt_tavg_ms, tr_ms=720.0, preset="stephan2007_3t")
+_, bold_off = apply_balloon_windkessel(y_nofic[:, 0, :, 0], dt_ms=dt_tavg_ms, tr_ms=720.0, preset="stephan2007_3t")
 fc_on, fc_off = compute_fc(bold_on[5:]), compute_fc(bold_off[5:])
 fcd_on, _ = compute_sw_fcd(bold_on[5:], window_size=12, window_step=1, tr_s=0.72)
 fcd_off, _ = compute_sw_fcd(bold_off[5:], window_size=12, window_step=1, tr_s=0.72)

@@ -90,6 +90,26 @@ def _decode_int24_le(raw: bytes) -> np.ndarray:
     return vals.astype(np.float64)
 
 
+def _choose_canonical_nsamp(
+    labels: List[str],
+    n_samp: np.ndarray,
+    cand: List[int],
+) -> int:
+    """Choose the modal sample count among candidates (tie-break: EEG-like labels, highest rate)."""
+    eeg_prefixes = ("EEG", "FP", "AF", "F", "C", "T", "P", "O", "A", "M", "E")
+    groups: Dict[int, List[str]] = {}
+    for ci in cand:
+        rate = int(n_samp[ci])
+        groups.setdefault(rate, []).append(labels[ci])
+
+    def _score(item: Tuple[int, List[str]]) -> Tuple[int, int, int]:
+        rate, grp_labels = item
+        eeg_hits = sum(1 for lab in grp_labels if lab.strip().upper().startswith(eeg_prefixes))
+        return (len(grp_labels), eeg_hits, rate)
+
+    return max(groups.items(), key=_score)[0]
+
+
 def _select_edf_channels(
     labels: List[str],
     n_samp: np.ndarray,
@@ -103,7 +123,7 @@ def _select_edf_channels(
         cand = [i for i, lab in enumerate(labels) if not lab.upper().startswith(is_non_data)]
     if not cand:
         raise ValueError("No matching data channels found in EDF/BDF header")
-    n_ch0 = int(n_samp[cand[0]])
+    n_ch0 = _choose_canonical_nsamp(labels, n_samp, cand)
     keep_idx: List[int] = []
     skipped: List[str] = []
     for ci in cand:
@@ -162,6 +182,7 @@ def _parse_vhdr(text: str) -> Dict[str, object]:
     n_chan = 0
     samp_us = 1000.0
     bin_fmt = "INT_16"
+    data_orientation = "MULTIPLEXED"
     data_file = ""
     marker_file = ""
     ch_names: List[str] = []
@@ -174,6 +195,8 @@ def _parse_vhdr(text: str) -> Dict[str, object]:
             samp_us = float(s.split("=", 1)[1])
         elif s.startswith("BinaryFormat="):
             bin_fmt = s.split("=", 1)[1].strip()
+        elif s.startswith("DataOrientation="):
+            data_orientation = s.split("=", 1)[1].strip().upper()
         elif s.startswith("DataFile="):
             data_file = s.split("=", 1)[1].strip()
         elif s.startswith("MarkerFile="):
@@ -189,6 +212,7 @@ def _parse_vhdr(text: str) -> Dict[str, object]:
         "n_chan": n_chan,
         "sfreq": 1e6 / samp_us,
         "bin_fmt": bin_fmt,
+        "data_orientation": data_orientation,
         "data_file": data_file,
         "marker_file": marker_file,
         "ch_names": ch_names,
@@ -224,6 +248,28 @@ def _resolve_companion(base_path: pathlib.Path, name: str, suffix: str) -> pathl
     return base_path.with_suffix(suffix)
 
 
+def _read_bv_slice(
+    mm: np.memmap,
+    n_chan: int,
+    n_total: int,
+    s0: int,
+    s1: int,
+    orientation: str,
+) -> np.ndarray:
+    """Slice ``(n_chan, s1 - s0)`` from a BrainVision memmap by orientation."""
+    n_keep = max(0, s1 - s0)
+    if orientation == "MULTIPLEXED":
+        seg = np.asarray(mm[s0 * n_chan : s1 * n_chan], dtype=np.float64)
+        return seg.reshape((n_keep, n_chan)).T.copy()
+    if orientation == "VECTORIZED":
+        arr = np.empty((n_chan, n_keep), dtype=np.float64)
+        for ch in range(n_chan):
+            base = ch * n_total
+            arr[ch] = mm[base + s0 : base + s1]
+        return arr
+    raise ValueError(f"Unsupported BrainVision DataOrientation: {orientation!r}")
+
+
 def read_brainvision(
     vhdr_path: Union[str, pathlib.Path],
     start_s: float = 0.0,
@@ -239,6 +285,9 @@ def read_brainvision(
     bin_fmt = str(meta["bin_fmt"])
     if bin_fmt not in dtype_map:
         raise ValueError(f"Unsupported BrainVision BinaryFormat: {bin_fmt!r}")
+    orientation = str(meta.get("data_orientation", "MULTIPLEXED")).upper()
+    if orientation not in ("MULTIPLEXED", "VECTORIZED"):
+        raise ValueError(f"Unsupported BrainVision DataOrientation: {orientation!r}")
     dt = dtype_map[bin_fmt]
     n_chan = int(meta["n_chan"])
     if n_chan <= 0:
@@ -250,8 +299,7 @@ def read_brainvision(
     n_total = mm.size // n_chan
     s0 = max(0, int(round(start_s * sfreq)))
     s1 = n_total if duration_s is None else min(n_total, s0 + max(1, int(round(duration_s * sfreq))))
-    seg = np.asarray(mm[s0 * n_chan : s1 * n_chan], dtype=np.float64)
-    arr = seg.reshape((max(0, s1 - s0), n_chan)).T.copy()
+    arr = _read_bv_slice(mm, n_chan, n_total, s0, s1, orientation)
     res = meta["res"]
     if isinstance(res, np.ndarray) and res.size == n_chan:
         arr = arr * res[:, np.newaxis]
@@ -296,6 +344,42 @@ def _decode_h5_eeg_data(data_obj) -> object:
     return np.asarray(data_obj, dtype=np.float64)
 
 
+_HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
+
+
+def _is_hdf5_file(path: pathlib.Path) -> bool:
+    """Return ``True`` if ``path`` begins with the HDF5 file signature."""
+    with open(path, "rb") as fh:
+        return fh.read(len(_HDF5_MAGIC)) == _HDF5_MAGIC
+
+
+def _decode_h5_label_item(hf, item: object, h5py_mod) -> str:
+    """Decode one HDF5 channel-label element (object ref, bytes, str, or char array)."""
+    if isinstance(item, h5py_mod.Reference):
+        return str(_decode_h5_eeg_data(hf[item]))
+    if isinstance(item, (bytes, np.bytes_, str)):
+        return _decode_scalar_str(item)
+    return str(item)
+
+
+def _extract_h5_chan_names(hf, root, nbchan: int, h5py_mod) -> List[str]:
+    """Read channel labels from HDF5 ``chanlocs/labels`` when present."""
+    default = [f"Ch{i}" for i in range(max(0, nbchan))]
+    if "chanlocs" not in root:
+        return default
+    chanlocs = root["chanlocs"]
+    if not hasattr(chanlocs, "keys") or "labels" not in chanlocs:
+        return default
+    labels_ds = chanlocs["labels"]
+    if labels_ds.dtype.kind in ("O", "S", "U"):
+        raw_items = np.asarray(labels_ds).ravel()
+        names = [_decode_h5_label_item(hf, item, h5py_mod) for item in raw_items]
+        return names if len(names) == nbchan else default
+    if nbchan == 1 and labels_ds.dtype.kind in ("u", "i"):
+        return [str(_decode_h5_eeg_data(labels_ds))]
+    return default
+
+
 def _extract_h5_eeg_meta(set_path: pathlib.Path) -> Dict[str, object]:
     try:
         import h5py
@@ -310,17 +394,24 @@ def _extract_h5_eeg_meta(set_path: pathlib.Path) -> Dict[str, object]:
         pnts = int(np.asarray(root["pnts"]).ravel()[0])
         trials = int(np.asarray(root["trials"]).ravel()[0]) if "trials" in root else 1
         data_field = _decode_h5_eeg_data(root["data"])
+        # MATLAB v7.3 / HDF5 stores numeric arrays with reversed axes:
+        # (pnts, nbchan) or (trials, pnts, nbchan) -> transpose to (nbchan, pnts[, trials]).
+        if isinstance(data_field, np.ndarray) and data_field.ndim >= 2:
+            data_field = np.transpose(data_field)
+        ch_names = _extract_h5_chan_names(hf, root, nbchan, h5py)
     return {
         "srate": srate,
         "nbchan": nbchan,
         "pnts": pnts,
         "trials": trials,
         "data": data_field,
-        "ch_names": [f"Ch{i}" for i in range(nbchan)],
+        "ch_names": ch_names,
     }
 
 
 def _extract_mat_eeg_meta(set_path: pathlib.Path) -> Dict[str, object]:
+    if _is_hdf5_file(set_path):
+        return _extract_h5_eeg_meta(set_path)
     try:
         mat = loadmat(set_path, squeeze_me=True, struct_as_record=False)
         eeg = mat["EEG"] if "EEG" in mat else mat
@@ -334,7 +425,7 @@ def _extract_mat_eeg_meta(set_path: pathlib.Path) -> Dict[str, object]:
             "data": get("data", None),
             "ch_names": _extract_chan_names(get("chanlocs", ()), nbchan),
         }
-    except NotImplementedError:
+    except (NotImplementedError, ValueError):
         return _extract_h5_eeg_meta(set_path)
 
 

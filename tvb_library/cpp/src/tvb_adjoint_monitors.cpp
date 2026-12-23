@@ -291,7 +291,7 @@ static void step_bw_monitor_backward(
       }
       D8 bsum1(pre.bold_sum);
       mon_ad::bw_advance_10ms_ad<D8>(st1, p1.data(), drv1, BwMon::kSubsteps,
-                                     bsum1);
+                                     bsum1, bp.readout);
       auto accum_lane = [&](int lane) -> double {
         return g_s * st1.signal.dot[lane] + g_f * st1.inflow.dot[lane] +
                g_v * st1.volume.dot[lane] + g_q * st1.deoxy.dot[lane] +
@@ -316,7 +316,7 @@ static void step_bw_monitor_backward(
         }
         D8 bsum2(pre.bold_sum);
         mon_ad::bw_advance_10ms_ad<D8>(st2, p2.data(), drv2, BwMon::kSubsteps,
-                                       bsum2);
+                                       bsum2, bp.readout);
         for (int k = 3; k < 10; ++k) {
           const int lane = k - 3;
           grad_bw_params[static_cast<size_t>(k)] +=
@@ -363,7 +363,11 @@ static void step_projection_monitor_backward(
           double *sv =
               adj_mon_sample_buf.data() + static_cast<size_t>(v) * n_sensors;
           double sum_g = 0.0;
-          for (int s = 0; s < n_sensors; ++s) sum_g += sv[s];
+          for (int s = 0; s < n_sensors; ++s) {
+            if (cm.finite_row_mask[static_cast<size_t>(s)] != 0u) {
+              sum_g += sv[s];
+            }
+          }
           for (int s = 0; s < n_sensors; ++s) {
             if (cm.finite_row_mask[static_cast<size_t>(s)] != 0u) {
               sv[s] -=
@@ -827,6 +831,30 @@ void AdjointRunner::step_monitors_forward(uint64_t t1, StepRecord *rec,
     }
     for (const CompiledProjection &p : work_net_.projections) {
       apply_projection(p, t1, /*stage2=*/false, &post_coupling_);
+    }
+    for (size_t s = 0; s < post_coupling_.size(); ++s) {
+      const CompiledSubnet &sn = work_net_.subnets[s];
+      if (sn.stimuli.empty()) continue;
+      float *c_dst = post_coupling_[s].data();
+      for (const CompiledStim &st : sn.stimuli) {
+        if (st.target != StimTarget::CouplingSlot) continue;
+        const uint64_t idx =
+            st.continuous_time ? subnet_steps_[s] : (stim_step_ + 1u);
+        float amp = 0.0f;
+        if (!eval_stim_amp(st, idx, amp)) continue;
+        for (int cv : st.target_indices) {
+          float *cv_base = c_dst + static_cast<size_t>(cv) *
+                                       static_cast<size_t>(sn.n_nodes) *
+                                       static_cast<size_t>(sn.n_modes);
+          for (int j = 0; j < sn.n_nodes; ++j) {
+            const float add =
+                st.spatial_weights[static_cast<size_t>(j)] * amp;
+            float *row = cv_base + static_cast<size_t>(j) *
+                                       static_cast<size_t>(sn.n_modes);
+            for (int m = 0; m < sn.n_modes; ++m) row[m] += add;
+          }
+        }
+      }
     }
   }
   const bool post_burn =

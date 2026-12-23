@@ -151,16 +151,16 @@ def _simulate_suphopf_stage(
         coupling=coupling.Linear(a=np.array([g_val])),
         integrator=integrators.HeunStochastic(
             dt=1.0,
-            noise=noise.Additive(nsig=np.array([0.02, 0.02]), noise_seed=seed),
+            noise=noise.Additive.from_sigma(np.array([0.02, 0.02]), noise_seed=seed),
         ),
-        monitors=(monitors.TemporalAverage(period=100.0),),
+        monitors=(monitors.TemporalAverage(period=20.0),),
         initial_conditions=ic,
     )
     sim.configure()
     _, y = sim.run(simulation_length=sim_len_ms)[0]
     x_ts = np.asarray(y[:, 0, :, 0], dtype=np.float64)
-    neural_fc = fcd.compute_fc(x_ts[min(150, len(x_ts) // 5) :])
-    bold, fc, fcd_mat = _compute_bold_and_metrics(x_ts, dt_ms=100.0, tr_ms=TR_MS)
+    neural_fc = fcd.compute_fc(x_ts[min(750, len(x_ts) // 5) :])
+    bold, fc, fcd_mat = _compute_bold_and_metrics(x_ts, dt_ms=20.0, tr_ms=TR_MS)
     return neural_fc, bold, fc, fcd_mat
 
 
@@ -216,9 +216,9 @@ def run_vulkan_2d_grid_sweep(data: dict, targets: dict) -> dict:
         connectivity=sc,
         coupling=coupling.Linear(a=np.array([TRUE_PARAMS["G"]])),
         integrator=integrators.HeunStochastic(
-            dt=1.0, noise=noise.Additive(nsig=np.array([0.02, 0.02]), noise_seed=42)
+            dt=1.0, noise=noise.Additive.from_sigma(np.array([0.02, 0.02]), noise_seed=42)
         ),
-        monitors=(monitors.TemporalAverage(period=100.0),),
+        monitors=(monitors.TemporalAverage(period=20.0),),
     )
     sim.configure()
     rng = np.random.default_rng(7)
@@ -244,7 +244,7 @@ def run_vulkan_2d_grid_sweep(data: dict, targets: dict) -> dict:
     fc_map = np.zeros((n_g, n_a), dtype=np.float64)
     ks_map = np.zeros((n_g, n_a), dtype=np.float64)
     for m in range(n_g * n_a):
-        _, fc_m, fcd_m = _compute_bold_and_metrics(traces[m], dt_ms=100.0, tr_ms=TR_MS)
+        _, fc_m, fcd_m = _compute_bold_and_metrics(traces[m], dt_ms=20.0, tr_ms=TR_MS)
         i, j = divmod(m, n_a)
         fc_map[i, j] = _fc_pearson(fc_m, hc_fc)
         ks_map[i, j] = _fcd_ks_distance(fcd_m, hc_fcd)
@@ -296,10 +296,11 @@ def _evaluate_model_variant(
 
 
 def build_g_fit_problem(data: dict, targets: dict) -> FitProblem:
-    """Build a modality-matched neural-FC ``FitProblem`` to optimize global coupling ``G``."""
+    """Build a modality-matched neural-FC ``FitProblem`` on the ``Aβ+τ`` HC model to optimize ``G``."""
     n_reg = data["n_regions"]
+    hc_target = targets["stages"]["HC"]
     sc = connectivity.Connectivity(
-        weights=data["weights_norm"],
+        weights=hc_target["w_eff"],
         tract_lengths=data["lengths"],
         centres=data["centres"],
         region_labels=data["labels"],
@@ -309,18 +310,18 @@ def build_g_fit_problem(data: dict, targets: dict) -> FitProblem:
     rng = np.random.default_rng(100)
     ic = rng.normal(0.0, 0.08, size=(1, 2, n_reg, 1))
     sim = simulator.Simulator(
-        model=models.SupHopf(a=np.full(n_reg, TRUE_PARAMS["a0"]), omega=np.full(n_reg, OMEGA_RS_RAD_MS)),
+        model=models.SupHopf(a=hc_target["a_true"], omega=np.full(n_reg, OMEGA_RS_RAD_MS)),
         connectivity=sc,
         coupling=coupling.Linear(a=np.array([0.35])),
         integrator=integrators.HeunStochastic(
-            dt=1.0, noise=noise.Additive(nsig=np.array([0.02, 0.02]), noise_seed=100)
+            dt=1.0, noise=noise.Additive.from_sigma(np.array([0.02, 0.02]), noise_seed=100)
         ),
-        monitors=(monitors.TemporalAverage(period=100.0),),
+        monitors=(monitors.TemporalAverage(period=20.0),),
         initial_conditions=ic,
     )
     sim.configure()
-    # Compare raw neural FC against HC neural FC (same modality, no Balloon mismatch)
-    target = FCPearsonTarget(target_fc=targets["stages"]["HC"]["neural_fc"], burn_in=150)
+    # Compare raw neural FC against Aβ+τ HC neural FC (same modality, no Balloon mismatch)
+    target = FCPearsonTarget(target_fc=hc_target["neural_fc"], burn_in=750)
     return FitProblem(
         sim,
         targets=[target],
@@ -331,7 +332,7 @@ def build_g_fit_problem(data: dict, targets: dict) -> FitProblem:
 
 
 def fit_and_ablate_stages(data: dict, targets: dict, n_seeds: int = 5) -> dict:
-    """Fit ``G_opt`` on HC neural FC and feed ``G_opt`` directly into the stage ablations."""
+    """Fit ``G_opt`` on ``Aβ+τ`` HC neural FC and feed ``G_opt`` directly into the stage ablations."""
     problem = build_g_fit_problem(data, targets)
     res_fit = ScipyOptimizer(method="L-BFGS-B", maxiter=12).run(problem)
     g_opt = float(np.asarray(res_fit.params["coupling.a"]).ravel()[0])

@@ -125,7 +125,7 @@ def _sim_jr_eeg(b_ms: float, B_mv: float, amp: float) -> tuple:
     sim = simulator.Simulator(
         model=mdl,
         connectivity=conn,
-        coupling=coupling.SigmoidalJansenRit(a=np.array([12.0])),
+        coupling=coupling.SigmoidalJansenRit(a=np.array([4.0])),
         integrator=integrators.HeunDeterministic(dt=dt),
         monitors=(mon,),
         stimulus=stimulus,

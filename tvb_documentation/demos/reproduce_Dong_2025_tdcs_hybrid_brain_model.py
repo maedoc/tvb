@@ -173,7 +173,7 @@ def run_three_epoch(alpha_dur: float, seed: int = 42):
     io_epochs = [(i0_base, 85000.0), (i0_base + alpha_dur * v_f3, 60000.0), (i0_base, 60000.0)]
     cur_ic = np.full((1, n_nodes, 1), 0.1, dtype=np.float32)
     segs = []
-    for io_val, dur_ms in io_epochs:
+    for ep_idx, (io_val, dur_ms) in enumerate(io_epochs):
         m = models.ReducedWongWang(
             a=np.array([0.27]), b=np.array([0.108]), d=np.array([154.0]),
             gamma=np.array([0.641]), tau_s=np.array([100.0]), w=np.array([w_self]),
@@ -182,7 +182,11 @@ def run_three_epoch(alpha_dur: float, seed: int = 42):
         sn = Subnetwork(
             name="ctx", model=m,
             scheme=integrators.EulerStochastic(
-                dt=1.0, noise=integrators.noise.Additive(nsig=np.array([noise_var_tvb]), noise_seed=seed),
+                dt=1.0,
+                noise=integrators.noise.Additive(
+                    nsig=np.array([noise_var_tvb]),
+                    noise_seed=seed + ep_idx * 1009,
+                ),
             ),
             nnodes=n_nodes, monitors=[monitors.TemporalAverage(period=40.0)],
         )

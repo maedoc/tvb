@@ -95,6 +95,7 @@ def run_jr_eeg(b_rate: float, sim_ms: float = 8000.0, burn_ms: float = 2000.0, s
         scheme=integrators.HeunStochastic(
             dt=0.5,
             # Index 4 = y4 (derivative of excitatory PSP y1), equivalent to noisy external drive p(t).
+            # Diffusion D = nsig; TVB noise amplitude g = sqrt(2 * nsig) ≈ 0.245.
             noise=integrators.noise.Additive(nsig=np.array([[0.0], [0.0], [0.0], [0.0], [0.03], [0.0]]), noise_seed=seed),
         ),
         nnodes=n_reg,
@@ -137,10 +138,10 @@ plt.show()
 #   upper-hemisphere 61-channel EEG montage, slowing inhibitory decay `b` across `0.060 → 0.050 → 0.045 → 0.040 ms⁻¹`
 #   monotonically slows the spectral peak (`7.50 → 6.91 → 5.51 → 4.83 Hz`), suppresses relative alpha
 #   (`0.42 → 0.28 → 0.16 → 0.12`), elevates relative theta (`0.31 → 0.51 → 0.58 → 0.62`), and steepens the
-#   matched `3–40 Hz` `1/f` exponent (`-1.82 → -2.25 → -2.54 → -2.51`).
+#   matched `3–40 Hz` positive `1/f` exponent `χ = -slope` (`1.82 → 2.25 → 2.54 → 2.51`).
 # - The simulated peak shift from `0.060 → 0.050 ms⁻¹` (`−0.59 Hz`) closely tracks single-subject `sub-01`'s empirical
 #   shift (`9.25 → 8.81 Hz`, `−0.44 Hz`), while the baseline peak sits ~1.75 Hz lower than `sub-01` (one subject from
 #   a 71-adult cohort).
 # - In raw uncleaned single-subject `sub-01` SD EEG (no ICA muscle-artifact removal), elevated high-frequency beta/gamma
-#   EMG power flattens the empirical `3–40 Hz` `1/f` exponent (`-1.83 → -1.43`) and nudges LZC upward
-#   (`0.775 → 0.807`), whereas pure synaptic slowing steepens the simulated `1/f` slope and reduces LZC (`0.705 → 0.548`).
+#   EMG power flattens the empirical `3–40 Hz` `1/f` exponent `χ = -slope` (`1.83 → 1.43`) and nudges LZC upward
+#   (`0.775 → 0.807`), whereas pure synaptic slowing steepens the simulated `1/f` exponent and reduces LZC (`0.705 → 0.548`).

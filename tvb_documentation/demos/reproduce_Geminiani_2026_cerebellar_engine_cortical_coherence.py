@@ -129,7 +129,7 @@ plt.show()
 # %% [markdown]
 # ## 6. Figure 2 — Cerebellar Modulation of Cortical `M1–S1` Coherence
 #
-# Silencing cerebellar nuclei output to thalamus (`CerebOFF`, analogous to **muscimol** inactivation in Popa et al., 2013) modestly reduces simulated `M1–S1` theta (`6–12 Hz`) and gamma (`25–47 Hz`) coherence relative to `Control`. `TVB-only` (dotted black overlay) is mathematically identical to `CerebOFF`. Both pathway matrices **(c, d)** share `vmax = 1.0` and matched bands (`6–12 Hz` theta, `25–47 Hz` gamma); note that `S1-Thal ↔ CN` retains moderate theta coherence even in `CerebOFF` via shared peripheral whisking drive.
+# Silencing cerebellar nuclei output to thalamus (`CerebOFF`, analogous to **muscimol** inactivation in Popa et al., 2013) modestly reduces simulated `M1–S1` theta (`6–12 Hz`) and gamma (`25–47 Hz`) coherence relative to `Control`. `TVB-only` (dotted black overlay) runs the exact same cortico-thalamic subnetwork with `w_cn_thal = 0`, so `TVB-only − CerebOFF = 0` identically by construction. We keep `w_cn_thal = 0.062` below thalamic saturation (testing `w_cn_thal ≥ 0.14` saturates the thalamic nodes and inverts `Δθ`). Both pathway matrices **(c, d)** share `vmax = 1.0` and matched bands (`6–12 Hz` theta, `25–47 Hz` gamma); note that `S1-Thal ↔ CN` retains moderate theta coherence even in `CerebOFF` via shared peripheral whisking drive.
 
 # %%
 fig2 = g.plot_fig2_cortical_coherence_popa2013(results)
@@ -149,7 +149,7 @@ plt.show()
 # %% [markdown]
 # ## 8. Figure 4 — Main Result 2: Direct `MF → CN` (`MOStoCN`) Drives Fast Cortical Coherence
 #
-# Severing the direct mossy-fiber-to-nuclei pathway (`MOStoCN`) collapses **all three** physically wired `MF → CN` transmission metrics: gamma CSD (`|P_xy|`), gamma `PLV` (via `tvb.analyzers.phase_synchrony.compute_plv`), and `TE` (both raw and `TE · (1 − r)`). Note that in Panel **(c)**, `MOStoCN` drops **theta** coherence (`-37%`, below `CerebOFF`) more strongly than **gamma** (`-11%`), and `CerebOFF` theta exhibits a wide standard deviation at `n_seeds = 2`. Panel **(d)** displays the exact Pearson correlation `(r, p, n = 12)` across lesions; although statistically significant here (`p < 0.05`), note that it is strongly driven by a **binary cluster** (`MOStoCN` vs. the other 5 conditions), so larger `n_seeds ≥ 4` is recommended on HPC.
+# Severing the direct mossy-fiber-to-nuclei pathway (`MOStoCN`) collapses **all three** physically wired `MF → CN` transmission metrics: gamma CSD (`|P_xy|`), gamma `PLV` (via `tvb.analyzers.phase_synchrony.compute_plv`), and `TE` (both raw and `TE · (1 − r)`). Note that in Panel **(c)**, `MOStoCN` drops **theta** coherence (`-37%`, below `CerebOFF`) more strongly than **gamma** (`-11%`), and `CerebOFF` theta exhibits a wide standard deviation at `n_seeds = 2`. Panel **(d)** reports Pearson `r`, Spearman `ρ`, and leave-`MOStoCN`-out sensitivity across lesions; note that the pooled linear trend is strongly influenced by `MOStoCN` outlier leverage, so larger `n_seeds ≥ 4` is recommended on HPC.
 
 # %%
 fig4 = g.plot_fig4_mos_to_cn_drives_cortical_coherence(results)

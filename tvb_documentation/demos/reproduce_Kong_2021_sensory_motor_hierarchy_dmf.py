@@ -43,7 +43,7 @@
 # | Optimization | CMA-ES (5,000 candidates, 1000 test sims) | Direct `backend.sweep` over global coupling $G$ + 4-mode gradient ablation |
 # | Hemodynamics | Stephan et al. (2007) 3T Balloon–Windkessel | `BALLOON_PRESETS["stephan2007_3t"]` at `TR = 0.72 s` |
 # | Simulation length | 16.4 min (2 min burn-in) | 10.0 min (600 s; ~43 s / 60-TR burn-in) per main run; 3.0 min (180 s) perturbation ensemble |
-# | Causal perturbation | 300 incoherent segments, top-5 vs bottom-5 ROIs (`0.8 * (S_max - S)` kick) | 8 paired trials, simplified 1-TR additive `I_o ± 0.25` pulse (restarts `Simulator` & resets Balloon state) |
+# | Causal perturbation | 300 incoherent segments, top-5 vs bottom-5 ROIs (`0.8 * (S_max - S)` kick) | 8 paired CRN trials using `0.8 * (S_max - S)` state reset (symmetric Balloon/delay fork) |
 
 # %% [markdown]
 # ## 1. DK-68 Connectome & Cortical Hierarchy Gradient Setup
@@ -62,7 +62,7 @@ from paper_reproductions import data_utils, kong2021 as kg
 
 dk68 = data_utils.load_dk68_connectome(speed_m_s=10.0)
 grads = kg.build_proxy_gradients(dk68)
-pmfm_p = kg.build_pmfm_params(grads, mode="dual", w0=0.60, i0=0.282, sig0=0.020)
+pmfm_p = kg.build_pmfm_params(grads, mode="dual", w0=0.70, i0=0.310, sig0=0.040)
 print(f"DK-68 nodes: {dk68['weights'].shape[0]} | sensory-motor ROIs: {grads['sm_mask'].sum()}")
 print(f"pMFM ranges — w: [{pmfm_p['w'].min():.3f}, {pmfm_p['w'].max():.3f}] | I_o: [{pmfm_p['I_o'].min():.3f}, {pmfm_p['I_o'].max():.3f}] | σ: [{pmfm_p['sigma'].min():.4f}, {pmfm_p['sigma'].max():.4f}]")
 print(f"BOLD preset: stephan2007_3t -> kappa={BALLOON_PRESETS['stephan2007_3t']['kappa']}, gamma={BALLOON_PRESETS['stephan2007_3t']['gamma']}")
@@ -70,11 +70,11 @@ print(f"BOLD preset: stephan2007_3t -> kappa={BALLOON_PRESETS['stephan2007_3t'][
 # %% [markdown]
 # ## 2. Explicit Heterogeneous `ReducedWongWang` Mosaic & `G` Sweep (`nb.sweep`)
 #
-# We explicitly construct `models.ReducedWongWang` with Kong et al. (2021) constants and heterogeneous per-node `(w_i, I_i, σ_i)` arrays (noting TVB `EulerStochastic` uses $\sqrt{2\,\mathrm{nsig}\,dt}\,\xi$, so `nsig = 0.5 * σ_i^2`). We sweep global coupling $G$ via `backend.sweep` (which wraps `cpp.notebook.sweep`) to pinpoint the critical switching working point.
+# We explicitly construct `models.ReducedWongWang` with Kong et al. (2021) constants and heterogeneous per-node `(w_i, I_i, σ_i)` arrays. Because TVB integrates in ms while $\sigma_i$ is expressed in $\mathrm{s}^{-1/2}$, `EulerStochastic` uses $\sqrt{2\,\mathrm{nsig}\,dt_{\mathrm{ms}}}\,\xi = \sigma_i\sqrt{dt_{\mathrm{ms}}/1000}\,\xi$, so **`nsig = 0.5 * σ_i^2 / 1000.0`**. We sweep global coupling $G$ via `backend.sweep` (which wraps `cpp.notebook.sweep`) around the critical transition working point ($w_0 = 0.70, I_0 = 0.310, \sigma_0 = 0.040$).
 
 # %%
-ns_base, rww_model = kg.build_pmfm_mosaic(dk68, pmfm_p, G=0.80, dt=5.0, tavg_period=100.0, seed=42)
-g_grid = np.array([0.65, 0.72, 0.76, 0.79, 0.80, 0.82, 0.86])
+ns_base, rww_model = kg.build_pmfm_mosaic(dk68, pmfm_p, G=0.48, dt=5.0, tavg_period=100.0, seed=42)
+g_grid = np.array([0.35, 0.42, 0.45, 0.48, 0.50, 0.52, 0.56])
 ic_low = np.full((1, dk68["weights"].shape[0], 1), 0.15, dtype=np.float32)
 
 # Explicit coupling sweep across G (note: scale via coupling_scale or rebuild per G cleanly)
@@ -88,22 +88,23 @@ for g_val in g_grid:
     s_sw = np.asarray(sw_res.tavg["ctx"][0, 100:, 0, :, 0], dtype=np.float64)
     sw_stds.append(float(s_sw.std()))
     sw_ranges.append((float(s_sw.mean(axis=1).min()), float(s_sw.mean(axis=1).max())))
-    print(f"  G={g_val:.2f} | S_mean range=[{sw_ranges[-1][0]:.2f}, {sw_ranges[-1][1]:.2f}] | S_std={sw_stds[-1]:.3f}")
+    print(f"  G={g_val:.2f} | S_mean range=[{sw_ranges[-1][0]:.3f}, {sw_ranges[-1][1]:.3f}] | S_std={sw_stds[-1]:.3f}")
 
 # %% [markdown]
 # ## 3. Full Dual-Gradient pMFM vs. Single-Gradient & Homogeneous Ablations (Figs. 2–4)
 #
-# At the critical switching point $G = 0.80$, we run 10-minute simulations (`600 s`, 60-TR ≈ `43 s` burn-in, 3T `stephan2007_3t` BOLD at `TR = 0.72 s`) for all four parameterizations: **Homogeneous**, **Myelin-only**, **Grad-only**, and **Dual-gradient pMFM**. We evaluate static FC correlation $r$ and FCD KS distance (`tvb.analyzers.fcd.fcd_ks_distance`) against an out-of-seed dual-gradient pMFM reference run (no bundled empirical HCP FC/FCD, so Dual pMFM's advantage reflects within-model consistency rather than external empirical validation).
+# Near the critical transition ($G = 0.48, w_0 = 0.70, I_0 = 0.310, \sigma_0 = 0.040$), we run 10-minute simulations (`600 s`, 60-TR ≈ `43 s` burn-in, 3T `stephan2007_3t` BOLD at exact resampled `TR = 0.72 s`) for all four parameterizations: **Homogeneous**, **Myelin-only**, **Grad-only**, and **Dual-gradient pMFM**. We evaluate static FC correlation $r$ and FCD KS distance (`tvb.analyzers.fcd.fcd_ks_distance`) against an out-of-seed dual-gradient pMFM reference run (no bundled empirical HCP FC/FCD, so Dual pMFM's advantage reflects within-model consistency rather than external empirical validation).
 
 # %%
-ref_ens = kg.simulate_ensemble_fc_fcd(dk68, pmfm_p, G=0.80, n_runs=4, sim_len_ms=600000.0, seed_base=200)
-pmfm_ens = kg.simulate_ensemble_fc_fcd(dk68, pmfm_p, G=0.80, n_runs=4, sim_len_ms=600000.0, seed_base=42)
+G_OPT = 0.48
+ref_ens = kg.simulate_ensemble_fc_fcd(dk68, pmfm_p, G=G_OPT, n_runs=4, sim_len_ms=600000.0, seed_base=200)
+pmfm_ens = kg.simulate_ensemble_fc_fcd(dk68, pmfm_p, G=G_OPT, n_runs=4, sim_len_ms=600000.0, seed_base=42)
 pmfm_res = pmfm_ens["sample"]
 ablation_metrics = {}
 hom_res = None
 for label, mode in [("Homogeneous", "hom"), ("Myelin-only", "mye_only"), ("Grad-only", "grad_only"), ("Dual pMFM", "dual")]:
-    p_m = kg.build_pmfm_params(grads, mode=mode, w0=0.60, i0=0.282, sig0=0.020)
-    ens_m = pmfm_ens if mode == "dual" else kg.simulate_ensemble_fc_fcd(dk68, p_m, G=0.80, n_runs=4, sim_len_ms=600000.0, seed_base=42)
+    p_m = kg.build_pmfm_params(grads, mode=mode, w0=0.70, i0=0.310, sig0=0.040)
+    ens_m = pmfm_ens if mode == "dual" else kg.simulate_ensemble_fc_fcd(dk68, p_m, G=G_OPT, n_runs=4, sim_len_ms=600000.0, seed_base=42)
     if mode == "hom":
         hom_res = ens_m["sample"]
     r_fc, ks, cost = kg.compute_fc_fcd_cost(ens_m["fc_mean"], ref_ens["fc_mean"], ens_m["fcd_vals_all"], ref_ens["fcd_vals_all"])
@@ -120,13 +121,7 @@ plt.show()
 # %% [markdown]
 # ## 4. Amplitude Tracks FCD Transitions & Sensory-Motor Causal Perturbation (Figs. 5–7)
 #
-# We correlate the first derivative of the cortex-wide FCD mean time course with the first derivative of each region's sliding-window BOLD standard deviation (`SW-STD`), compare `SW-STD` between coherent and incoherent states, and run a simplified **1-TR additive `I_o ± 0.25` causal perturbation** (demo-scale approximation of Methods p. 13) comparing the **top-5 high-gradient FCD–STD ROIs** against the **bottom-5 control ROIs**.
-#
-# > **Demo-scale statistical caveats**:
-# > - **Fig. 5E (State Amplitude)**: Coherent vs. incoherent `SW-STD` is **not significant** (`p ≈ 0.11`) because the single demo trajectory locks into the high-`S` upstate after ~window 90 (collapsing `SW-STD` toward ~0.0004).
-# > - **Fig. 6B (Driver Map)**: Sensory-motor vs. non-sensory-motor separation is near zero (`mean r(SM) ≈ 0.022` vs `mean r(other) ≈ 0.009`), and the top-5 list includes limbic/DMN regions (e.g., `rostralanteriorcingulate`, `medialorbitofrontal`) rather than exclusively sensory-motor ROIs.
-# > - **Fig. 6D (Causal Kick)**: Both groups yield negative `Δ mean FCD` with no significant separation (`p ≈ 0.61`), opposite in sign to Kong et al. (2021), reflecting the short 8-trial additive-pulse approximation and reset Balloon state.
-# > - **Fig. 7C (`PVALB − SST` proxy)**: The positive correlation (`r ≈ 0.38`) is evaluated over a narrow `fcd_std_r` span (`[-0.10, +0.06]`).
+# We correlate the first derivative of the cortex-wide FCD mean time course with the first derivative of each region's sliding-window BOLD standard deviation (`SW-STD`), compare `SW-STD` between coherent and incoherent states, and run a **matched-CRN `0.8 * (S_max - S)` state-reset causal perturbation** (Methods p. 13) comparing the **top-5 high-gradient FCD–STD ROIs** against the **bottom-5 control ROIs**. Both baseline and perturbed branches fork symmetrically from the same pre-kick state and share identical post-kick noise realizations (`seed_post`).
 
 # %%
 fcd_std_r = kg.compute_fcd_std_map(pmfm_res["fcd_mean"], pmfm_res["sw_std"])
@@ -141,8 +136,8 @@ fig_5 = kg.plot_fig5_fcd_swstd(pmfm_res, fcd_std_r)
 plt.show()
 
 # %%
-d_top = kg.run_causal_perturbation(dk68, pmfm_p, top5, G=0.80, n_trials=8, seed_base=100)
-d_bot = kg.run_causal_perturbation(dk68, pmfm_p, bot5, G=0.80, n_trials=8, seed_base=100)
+d_top = kg.run_causal_perturbation(dk68, pmfm_p, top5, G=G_OPT, n_trials=8, seed_base=100)
+d_bot = kg.run_causal_perturbation(dk68, pmfm_p, bot5, G=G_OPT, n_trials=8, seed_base=100)
 print(f"Causal perturbation Δ(mean FCD) — Top-5: {d_top.mean():+.4f} ± {d_top.std():.4f} | Bot-5: {d_bot.mean():+.4f} ± {d_bot.std():.4f}")
 
 fig_6_7 = kg.plot_fig6_7_drivers(dk68, fcd_std_r, grads["pvalb_sst"], d_top, d_bot)

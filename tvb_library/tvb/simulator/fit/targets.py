@@ -356,6 +356,7 @@ def _build_feature_options(
         freq_mask_indices=freq_mask_indices,
         nperseg=(int(opt["welch_nperseg"]) if opt.get("welch_nperseg") is not None else 256),
         noverlap=(int(opt["welch_noverlap"]) if opt.get("welch_noverlap") is not None else -1),
+        nfft=(int(opt["nfft"]) if opt.get("nfft") is not None else -1),
         log_psd=(bool(opt["welch_log"]) if opt.get("welch_log") is not None else False),
         log_eps=(float(opt["log_eps"]) if opt.get("log_eps") is not None else 1e-12),
         soft_peak_temp=(
@@ -952,8 +953,29 @@ class FeatureTarget(BaseTarget):
                         and fn in _SPATIAL_FEATURES
                         and (len(v_list_tr) > 1 or len(m_list_tr) > 1)
                     )
+                    max_welch_nfft = 0
+                    if (
+                        len(win_specs) > 1
+                        and fn in ("welch_psd", "psd_raw", "spectral_centroid", "soft_peak_freq", "spectral_coherence", "band_coherence")
+                    ):
+                        for w0_p, w1_p in win_specs:
+                            if t_arr_m is not None:
+                                m_p = np.ones(arr_mon_nd.shape[0], dtype=bool)
+                                if w0_p is not None:
+                                    m_p &= t_arr_m >= float(w0_p)
+                                if w1_p is not None:
+                                    m_p &= t_arr_m < float(w1_p)
+                                T_p = int(np.sum(m_p))
+                            else:
+                                T_p = int(arr_mon_nd.shape[0])
+                            if T_p > 0:
+                                eff_p, _ = resolve_welch_window(T_p, pipeline.welch_nperseg, pipeline.welch_noverlap)
+                                if eff_p > max_welch_nfft:
+                                    max_welch_nfft = eff_p
                     for w0, w1 in win_specs:
                         opt_d = _make_base_opts(fn, eff_fs, w0, w1)
+                        if max_welch_nfft > 0:
+                            opt_d["nfft"] = max_welch_nfft
                         if fan_vm:
                             for v_i in v_list_tr:
                                 for m_i in m_list_tr:
@@ -1053,13 +1075,20 @@ class FeatureTarget(BaseTarget):
                 # Determine per-window output shape matching FeaturePipeline.transform layout
                 n_f_per_win: Optional[List[int]] = None
                 if fn in ("welch_psd", "psd_raw", "spectral_coherence"):
+                    max_welch_nfft = 0
+                    for T_w in win_lengths:
+                        if T_w > 0:
+                            eff_np_w, _ = resolve_welch_window(T_w, pipeline.welch_nperseg, pipeline.welch_noverlap)
+                            if eff_np_w > max_welch_nfft:
+                                max_welch_nfft = eff_np_w
                     n_f_per_win = []
                     for T_w in win_lengths:
                         if T_w <= 0:
                             n_f_per_win.append(0)
                             continue
                         eff_np, _ = resolve_welch_window(T_w, pipeline.welch_nperseg, pipeline.welch_noverlap)
-                        freqs_w = np.arange(eff_np // 2 + 1, dtype=np.float64) * (fs_for_grid / float(eff_np))
+                        eff_nfft = max(eff_np, max_welch_nfft) if len(win_specs) > 1 else eff_np
+                        freqs_w = np.arange(eff_nfft // 2 + 1, dtype=np.float64) * (fs_for_grid / float(eff_nfft))
                         if fn == "psd_raw":
                             n_f_per_win.append(int(freqs_w.shape[0]))
                         else:
@@ -1107,6 +1136,18 @@ class FeatureTarget(BaseTarget):
                 for wi, (w0, w1) in enumerate(win_specs):
                     w_slice = chunk[wi * per_win_size : (wi + 1) * per_win_size].reshape(per_win_shape)
                     opt_d = _make_base_opts(fn, eff_fs, w0, w1)
+                    if (
+                        len(win_specs) > 1
+                        and fn in ("welch_psd", "psd_raw", "spectral_centroid", "soft_peak_freq", "spectral_coherence", "band_coherence")
+                    ):
+                        max_nfft_fl = 0
+                        for T_w_fl in win_lengths:
+                            if T_w_fl > 0:
+                                eff_fl, _ = resolve_welch_window(T_w_fl, pipeline.welch_nperseg, pipeline.welch_noverlap)
+                                if eff_fl > max_nfft_fl:
+                                    max_nfft_fl = eff_fl
+                        if max_nfft_fl > 0:
+                            opt_d["nfft"] = max_nfft_fl
                     if is_spatial:
                         vm_pairs = (
                             [(vp, v_indices[vp], mi) for vp in range(V_eff) for mi in range(M_eff)]

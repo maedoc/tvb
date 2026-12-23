@@ -33,6 +33,7 @@ can install ``nibabel``.
 from __future__ import annotations
 
 import gzip
+import math
 import pathlib
 import struct
 from typing import Dict, Tuple, Union
@@ -109,7 +110,10 @@ def _read_nifti1_header(raw: bytes) -> Dict[str, object]:
     dims = struct.unpack_from(f"{endian}8h", raw, 40)
     datatype = int(struct.unpack_from(f"{endian}h", raw, 70)[0])
     pixdim = tuple(float(p) for p in struct.unpack_from(f"{endian}8f", raw, 76))
-    vox_offset = int(struct.unpack_from(f"{endian}f", raw, 108)[0])
+    vox_offset_f = float(struct.unpack_from(f"{endian}f", raw, 108)[0])
+    if not math.isfinite(vox_offset_f) or vox_offset_f < 0.0:
+        raise ValueError(f"Invalid NIfTI-1 vox_offset: {vox_offset_f!r}")
+    vox_offset = int(vox_offset_f)
     scl_slope, scl_inter = struct.unpack_from(f"{endian}ff", raw, 112)
     qform_code, sform_code = struct.unpack_from(f"{endian}hh", raw, 252)
     return {

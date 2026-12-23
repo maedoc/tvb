@@ -156,7 +156,7 @@ def load_region_eeg_gain(n_regions: int = 76) -> np.ndarray:
     for r in range(n_regions):
         mask = rm == r
         if np.any(mask):
-            gain_reg[:, r] = gain_surf[:, mask].mean(axis=1)
+            gain_reg[:, r] = gain_surf[:, mask].sum(axis=1)
     return gain_reg
 
 
@@ -180,7 +180,9 @@ def simulate_eeg_bold_csf_from_tavg(
     b_d, a_d = butter(3, [0.2 / (0.5 * fs_tavg), 4.0 / (0.5 * fs_tavg)], btype="band")
     step = max(1, int(round(tr_ms / dt_tavg_ms)))
     dt_s = tr_ms / 1000.0
-    tau_v_s = 1.8
+    # Phenomenological venous-outflow kernel lag (tau_v_s=0.6 s gives ~1.2 s mean delay
+    # on top of the Balloon-Windkessel timing; smaller than 1.8 s to reduce +3.6 s shift).
+    tau_v_s = 0.6
     # Trim causal venous-outflow startup transient (~5 * tau_v_s) before z-scoring and xcorr.
     trim = int(round(5.0 * tau_v_s / dt_s))
     e_globs = [np.asarray(tavg_data[i, :, 0, :, 0], dtype=np.float64).mean(axis=1) for i in range(len(b_grid))]

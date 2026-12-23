@@ -158,11 +158,19 @@ def build_linear_ei_jacobian(
     ei_gain: np.ndarray,
     tau_s: float = 0.1,
 ) -> np.ndarray:
-    """Build a 1-variable scalar leaky gain Jacobian (higher ``ei_gain`` = weaker damping)."""
+    """Build a near-critical leaky gain Jacobian (higher ``ei_gain`` = weaker damping).
+
+    Scales ``sc`` by its spectral radius ``lambda_max`` and uses moderate diagonal
+    damping contrast (``0.08``) so off-diagonal network coupling contributes
+    meaningfully to Lyapunov regional variance relative to the ``SC = 0`` null.
+    """
     n = sc.shape[0]
     row_sum = np.maximum(sc.sum(axis=1), 1e-12)
     sc_norm = sc / row_sum[:, None]
-    diag_decay = -(1.0 - 0.35 * np.clip(ei_gain, -1.5, 1.5)) / max(tau_s, 1e-3)
+    eig_max = float(np.max(np.real(np.linalg.eigvals(sc_norm)))) if np.any(sc_norm > 0.0) else 0.0
+    if eig_max > 1e-12:
+        sc_norm = sc_norm / eig_max
+    diag_decay = -(1.0 - 0.08 * np.clip(ei_gain, -1.5, 1.5)) / max(tau_s, 1e-3)
     jac = np.diag(diag_decay) + (g_cpl / max(tau_s, 1e-3)) * sc_norm
     max_re = float(np.max(np.real(np.linalg.eigvals(jac))))
     if max_re >= -0.05:

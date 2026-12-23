@@ -22,7 +22,7 @@ from tvb.simulator.backend.cpp import notebook as nb
 
 from paper_reproductions.data_utils import compose_paired_figure
 
-DEFAULT_COUPLING_A = 0.008  # PFP-free working point across b_e = 0..60 pA on connectivity_76.zip
+DEFAULT_COUPLING_A = 0.040  # PFP-free working point with full-horizon IC across b_e = 0..60 pA on connectivity_76.zip
 PFP_THRESHOLD_HZ = 150.0
 
 
@@ -47,7 +47,7 @@ def load_connectome_and_eeg() -> Dict[str, object]:
     for r in range(n_reg):
         mask = rm == r
         if mask.any():
-            gain_reg[:, r] = gain_surf[:, mask].mean(axis=1)
+            gain_reg[:, r] = gain_surf[:, mask].sum(axis=1)
 
     labels_l = [str(x).lower() for x in conn.region_labels]
     pmc_cands = [i for i, lbl in enumerate(labels_l) if lbl == "rpmcdl"]
@@ -116,7 +116,7 @@ def run_working_point_sweep(
     if b_vals is None:
         b_vals = np.array([0.0, 20.0, 40.0, 60.0], dtype=np.float64)
     if g_vals is None:
-        g_vals = np.linspace(0.004, 0.014, 6, dtype=np.float64)
+        g_vals = np.linspace(0.01, 0.12, 6, dtype=np.float64)
     mod = build_adex_model(b_e=0.0)
     nsig = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
     sim = simulator.Simulator(
@@ -175,9 +175,11 @@ def run_spontaneous_wake_vs_sleep(
                 dt=0.25, noise=noise.Additive(nsig=nsig, noise_seed=42 + int(be))
             ),
             monitors=(monitors.TemporalAverage(period=2.0),),
-            initial_conditions=np.zeros((1, 8, n_reg, 1)),
             backend="cpp",
         )
+        sim.configure()
+        h = sim.history.n_time
+        sim.initial_conditions = np.zeros((h, 8, n_reg, 1), dtype=np.float64)
         sim.configure()
         [(t, y)] = sim.run(simulation_length=14_000.0)
         keep = t >= 2_000.0
@@ -255,9 +257,11 @@ def _simulate_evoked_trial(
         ),
         stimulus=stim,
         monitors=(monitors.TemporalAverage(period=4.0),),
-        initial_conditions=ic,
         backend="cpp",
     )
+    sim.configure()
+    h = sim.history.n_time
+    sim.initial_conditions = np.broadcast_to(ic, (h, 8, n_reg, 1)).copy()
     sim.configure()
     [(t, y_tavg)] = sim.run(simulation_length=1_550.0)
     keep = t >= 400.0
@@ -338,7 +342,7 @@ def _eval_evoked_cell(
 
 def run_perturbation_and_pcist(
     env: Dict[str, object],
-    n_trials: int = 8,
+    n_trials: int = 12,
     coupling_a: float = DEFAULT_COUPLING_A,
 ) -> Dict[str, object]:
     """Run PulseTrain rPMCDL stimulation across b_e = [0, 20, 40, 60] pA with Comolatti PCIst."""
@@ -352,7 +356,7 @@ def run_perturbation_and_pcist(
     onset_ms = 600.0
 
     for label, amp in amps.items():
-        n_tr = n_trials if label == "mid" else max(4, n_trials // 2)
+        n_tr = n_trials if label == "mid" else max(8, n_trials)
         for be in b_values:
             cell = _eval_evoked_cell(env, be, amp, n_tr, coupling_a, onset_ms, collect_mid=(label == "mid"))
             pci_avg[label][be] = float(cell["pci_avg"])
@@ -367,7 +371,7 @@ def run_perturbation_and_pcist(
         "amps": amps,
         "onset_ms": onset_ms,
         "n_trials_mid": n_trials,
-        "n_trials_side": max(4, n_trials // 2),
+        "n_trials_side": max(8, n_trials),
         "coupling_a": coupling_a,
         "pci_results": pci_results,
         "pci_avg": pci_avg,

@@ -75,7 +75,9 @@ TVB_DK68_LABELS: Tuple[str, ...] = (
     "l_transversetemporal", "l_insula",
 )
 
-DESTRIEUX_TO_DK68: Dict[str, str] = {
+# Partial Destrieux -> DK68 parcel mapping (17 parcels per hemisphere; not all
+# 74 FreeSurfer Destrieux labels are represented here). See BUG-V3-17.
+_DESTRIEUX_TO_DK68_LH: Dict[str, str] = {
     "lh_g_temporal_inf": "l_inferiortemporal",
     "lh_s_temporal_inf": "l_inferiortemporal",
     "lh_g_temporal_middle": "l_middletemporal",
@@ -93,6 +95,10 @@ DESTRIEUX_TO_DK68: Dict[str, str] = {
     "lh_g_pariet_inf-angular": "l_inferiorparietal",
     "lh_g_postcentral": "l_postcentral",
     "lh_g&s_subcentral": "l_postcentral",
+}
+DESTRIEUX_TO_DK68: Dict[str, str] = {
+    **_DESTRIEUX_TO_DK68_LH,
+    **{k.replace("lh_", "rh_", 1): v.replace("l_", "r_", 1) for k, v in _DESTRIEUX_TO_DK68_LH.items()},
 }
 
 

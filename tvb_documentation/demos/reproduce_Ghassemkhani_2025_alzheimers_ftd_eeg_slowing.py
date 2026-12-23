@@ -125,7 +125,7 @@ jr_model = models.JansenRit(
     variables_of_interest=("y1", "y2"),
 )
 nsig = np.zeros((6, n_nodes), dtype=np.float64)
-nsig[4, :] = 0.030
+nsig[4, :] = 0.030  # Diffusion D = nsig; TVB noise amplitude g = sqrt(2 * nsig) ≈ 0.245.
 cortex = Subnetwork(
     name="ctx",
     model=jr_model,
@@ -151,6 +151,10 @@ nets = NetworkSet(subnets=[cortex]).configure()
 # %% [markdown]
 # ## 3. Posterior-AD vs. Frontal-FTD Synaptic Slowing Sweep (`nb.sweep`)
 #
+# Using a small-sample `n=3`/group subset from OpenNeuro `ds004504` (high inter-subject variance;
+# raw uncleaned recordings may retain EMG/muscle power affecting empirical FTD > HC LZC/HFD ordering),
+# we apply a 40 Hz zero-phase anti-aliasing low-pass before 100 Hz decimation and compute
+# Higuchi FD via `tvb.analyzers.complexity.compute_higuchi_fd`.
 # We sweep slowing severity $s \in [0.00, 0.15, 0.30, 0.45, 0.60]$ for both posterior-biased AD
 # and anterior-biased FTD gradients in a single vectorized `nb.sweep` call (`monitor_period_ms = 4.0`
 # ⇒ `fs = 250 Hz`), projecting cortical pyramidal PSPs (`y1 - y2`) through `eeg_mon.gain.T`.

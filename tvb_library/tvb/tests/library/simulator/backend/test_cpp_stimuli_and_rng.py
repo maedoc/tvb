@@ -460,7 +460,7 @@ def test_multi_dt_stimulus_master_grid_parity():
     # Uncoupled: subnet B's ctavg on node 2 equals the exact sinusoid sampled on
     # the master dt0=0.1 grid (not stretched by 2x onto B's own dt=0.2 grid).
     uncoupled = CppBackend().run_network(build_net(with_proj=False), NSTEP)
-    t_master = np.arange(1, NSTEP + 1, dtype=np.float64) * 0.1
+    t_master = np.arange(0, NSTEP, dtype=np.float64) * 0.1
     expected_stim = 1.3 * np.sin(2.0 * np.pi * 3.0 * t_master)
     np.testing.assert_allclose(
         uncoupled[1][2][:, 0, 2, 0], expected_stim, rtol=1e-4, atol=1e-5,

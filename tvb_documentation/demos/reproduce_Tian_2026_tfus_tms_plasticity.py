@@ -93,7 +93,7 @@ plt.show()
 # %% [markdown]
 # ## 4. Core TUS & TMS Protocols (Figs. 2b–e, 3e, Supp. Figs. S2 & S3)
 #
-# We run all 11 core protocols in parallel via the compiled C++ `Simulator` backend (`run_core_protocols()`), each preceded by a `5 s` unstimulated warm-up that hands off settled fast states while resetting slow plasticity states. Missing Fung & Robinson (2014) TUS bars are hatched `N/A` consistently across panels `b, c, e`, and panel `d` annotates expected empirical signs (`−, +, −, +`).
+# We run all 11 core protocols in parallel via the compiled C++ `Simulator` backend (`run_core_protocols()`), each preceded by a `5 s` unstimulated warm-up that hands off settled fast states while resetting slow plasticity states. `rTMS-20Hz-30s` uses `dt = 0.05 ms` (10 RK4 steps per `0.5 ms` pulse) so peak Ca²⁺ is cleanly resolved alongside Wave-1's 0-based `t_ms` clock fix (note: deterministic mean-field `rTMS-20Hz-30s` still sits just below LTP breakeven at `-0.6%` vs empirical `+`, down from `-3.5%` at `dt = 0.1 ms`). Missing Fung & Robinson (2014) TUS bars are hatched `N/A` consistently across panels `b, c, e`, and panel `d` annotates expected empirical signs (`−, +, −, +`).
 
 # %%
 protos = tn.run_core_protocols()

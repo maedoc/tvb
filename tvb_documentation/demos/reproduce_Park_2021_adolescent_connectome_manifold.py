@@ -66,9 +66,8 @@ sc_emp = np.asarray(data["sc"], dtype=np.float64)
 sc_sctx = np.asarray(data["sc_sctx"], dtype=np.float64)
 gm_ind = np.asarray(data["gm_ind"], dtype=np.float64)
 
-# Apply row-wise top-10% thresholding (BrainSpace sparsity=0.90 convention) before normalized-angle affinity.
-sc_thr = np.quantile(sc_emp, 0.90, axis=1, keepdims=True)
-sc_sp90 = 0.5 * (np.where(sc_emp >= sc_thr, sc_emp, 0.0) + np.where(sc_emp >= sc_thr, sc_emp, 0.0).T)
+# Apply matching row-wise top-10% thresholding (BrainSpace sparsity=0.90) before normalized-angle affinity.
+sc_sp90 = pk.threshold_sc_sparsity(sc_emp, sparsity=0.90)
 dm_emb, dm_lam = pk.compute_diffusion_map(sc_sp90, n_components=5, alpha=0.5, t_diff=0.5)
 dm_aligned = pk.procrustes_align(dm_emb, gm_ind)
 ecc_emp = pk.compute_manifold_eccentricity(gm_ind, n_comp=3)
@@ -101,7 +100,8 @@ plt.show()
 
 # %%
 sc_mature = pk.build_maturation_sc(sc_emp, ecc_dm0, wd_mat, stage=1.0, strength=0.9)
-dm_mat, _ = pk.compute_diffusion_map(sc_mature, n_components=5, alpha=0.5, t_diff=0.5)
+sc_mature_sp90 = pk.threshold_sc_sparsity(sc_mature, sparsity=0.90)
+dm_mat, _ = pk.compute_diffusion_map(sc_mature_sp90, n_components=5, alpha=0.5, t_diff=0.5)
 ecc_dm1 = pk.compute_manifold_eccentricity(dm_mat, gm_ref=dm_emb, n_comp=3)
 delta_ecc_struct = ecc_dm1 - ecc_dm0
 lo_s, hi_s = pk.compute_quartile_means(delta_ecc_struct, ecc_dm0)
@@ -138,6 +138,11 @@ wp_sweep = np.array(
     [np.clip(1.40 + 0.12 * s * trans_z, 1.20, 1.60) for s in stages_bold],
     dtype=np.float64,
 )
+# Rebalance analytical FIC J_i per stage to match each heterogeneous w_p profile
+ji_sweep = np.array(
+    [pk.rebalance_fic_for_wp(w_base, g_cpl, wp_sweep[idx]) for idx in range(len(stages_bold))],
+    dtype=np.float64,
+)
 
 rww = models.ReducedWongWangExcInh(G=np.array([g_cpl]), J_i=ji_base)
 ctx_sn = Subnetwork(
@@ -161,9 +166,10 @@ sweep_res = nb.sweep(
     burn_in_ms=20000.0,
     monitor="bold",
     bold_period=800.0,
+    grid=False,
     seed=42,
     device="cpu",
-    **{"ctx.w_p": wp_sweep},
+    **{"ctx.w_p": wp_sweep, "ctx.J_i": ji_sweep},
 )
 bold_all = np.asarray(sweep_res.bold["ctx"], dtype=np.float64)
 

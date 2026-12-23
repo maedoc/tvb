@@ -378,15 +378,62 @@ class BaseProjection(t.HasTraits):
         if self.weights is not None:
             self._finalize_weights_and_delays()
 
+    @staticmethod
+    def _validate_positive_scalar(value, label: str) -> None:
+        if value is None:
+            return
+        val_f = float(value)
+        if not np.isfinite(val_f) or val_f <= 0.0:
+            raise ValueError(f"{label} must be finite and > 0, got {value!r}")
+
+    @classmethod
+    def _validate_delay_params(cls, cv, dt, lengths_csr=None, *, require_cv_dt: bool = False) -> None:
+        """Validate conduction velocity, time step, and optional tract lengths."""
+        if lengths_csr is not None and lengths_csr.nnz > 0 and lengths_csr.data.size > 0:
+            data = np.asarray(lengths_csr.data, dtype=np.float64)
+            if not np.all(np.isfinite(data)) or np.any(data < 0.0):
+                raise ValueError("Projection lengths must be finite and >= 0.")
+        if require_cv_dt and (cv is None or dt is None):
+            raise ValueError(
+                "cv and dt must be provided if lengths are non-zero and non-empty."
+            )
+        cls._validate_positive_scalar(cv, "Conduction velocity cv")
+        cls._validate_positive_scalar(dt, "Time step dt")
+
+    @staticmethod
+    def _add_col0_structural_zeros(mat: sp.csr_matrix, eps_val: float) -> sp.csr_matrix:
+        """Ensure every row has a col-0 entry without perturbing existing col-0 values."""
+        r, c = mat.shape
+        if r == 0 or c == 0:
+            return mat.copy()
+        row_nnz = np.diff(mat.indptr)
+        has_col0 = np.zeros(r, dtype=bool)
+        nonempty = row_nnz > 0
+        if np.any(nonempty):
+            has_col0[nonempty] = mat.indices[mat.indptr[:-1][nonempty]] == 0
+        missing_rows = np.flatnonzero(~has_col0)
+        if missing_rows.size == 0:
+            return mat.copy()
+        eps_matrix = sp.csr_matrix(
+            (
+                np.full(missing_rows.size, eps_val, dtype=mat.dtype),
+                (missing_rows, np.zeros(missing_rows.size, dtype=int)),
+            ),
+            shape=(r, c),
+            dtype=mat.dtype,
+        )
+        out = mat + eps_matrix
+        out.sort_indices()
+        return out
+
     def _compute_idelays(self, lengths_csr: sp.csr_matrix, has_nonzero_lengths: bool) -> np.ndarray:
+        self._validate_delay_params(
+            self.cv, self.dt, lengths_csr, require_cv_dt=has_nonzero_lengths
+        )
         if self.cv is not None and self.dt is not None and lengths_csr.nnz > 0:
             if lengths_csr.data.size > 0:
                 return np.round(lengths_csr.data / self.cv / self.dt).astype(np.int_)
             return np.zeros(self.weights.nnz, dtype=np.int_)
-        if has_nonzero_lengths:
-            raise ValueError(
-                "cv and dt must be provided if lengths are non-zero and non-empty."
-            )
         return np.zeros(self.weights.nnz, dtype=np.int_)
 
     def _snapshot_finalized(self):
@@ -474,22 +521,14 @@ class BaseProjection(t.HasTraits):
         l_base.sort_indices()
 
         has_nonzero_lengths = bool(np.any(l_base.data != 0))
-        r, c = w_base.shape
         eps_val = 2 * np.finfo(w_base.dtype).eps
-        eps_data = np.full(r, eps_val, dtype=w_base.dtype)
-        row_indices = np.arange(r)
-        col_indices = np.zeros(r, dtype=int)
-        eps_matrix = sp.csr_matrix(
-            (eps_data, (row_indices, col_indices)),
-            shape=(r, c),
-            dtype=w_base.dtype,
-        )
-        w_harm = w_base + eps_matrix
+        w_harm = self._add_col0_structural_zeros(w_base, eps_val)
         w_harm.sort_indices()
 
-        # Apply epsilon to lengths only if lengths are not all zero, to maintain sparsity if L=0
+        # Insert structural col-0 entries in lengths without perturbing existing col-0 values.
         if has_nonzero_lengths:
-            l_harm = l_base + eps_matrix
+            l_harm = self._add_col0_structural_zeros(l_base, eps_val)
+            l_harm.data[l_harm.data == eps_val] = 0
             l_harm.sort_indices()
         elif w_harm.nnz > 0 and l_base.nnz == 0:
             l_harm = sp.csr_matrix(
@@ -624,15 +663,11 @@ class BaseProjection(t.HasTraits):
             New integration time step (if provided).
         """
         if cv is not None:
-            cv_f = float(cv)
-            if not np.isfinite(cv_f) or cv_f <= 0.0:
-                raise ValueError(f"Conduction velocity cv must be finite and > 0, got {cv!r}")
-            self.cv = cv_f
+            self._validate_delay_params(cv, None)
+            self.cv = float(cv)
         if dt is not None:
-            dt_f = float(dt)
-            if not np.isfinite(dt_f) or dt_f <= 0.0:
-                raise ValueError(f"Time step dt must be finite and > 0, got {dt!r}")
-            self.dt = dt_f
+            self._validate_delay_params(None, dt)
+            self.dt = float(dt)
         has_nonzero_lengths = (
             self.lengths is not None
             and self.lengths.nnz > 0
@@ -640,18 +675,14 @@ class BaseProjection(t.HasTraits):
             and bool(np.any(self.lengths.data != 0))
         )
         if has_nonzero_lengths:
-            if self.cv is None or self.dt is None:
-                raise ValueError(
-                    "cv and dt must be provided if lengths are non-zero and non-empty."
-                )
-            if not np.isfinite(float(self.cv)) or float(self.cv) <= 0.0:
-                raise ValueError(f"cv must be finite and > 0, got {self.cv!r}")
-            if not np.isfinite(float(self.dt)) or float(self.dt) <= 0.0:
-                raise ValueError(f"dt must be finite and > 0, got {self.dt!r}")
+            self._validate_delay_params(
+                self.cv, self.dt, self.lengths, require_cv_dt=True
+            )
             self.idelays = np.round(
                 self.lengths.data / self.cv / self.dt
             ).astype(np.int_)
         else:
+            self._validate_delay_params(self.cv, self.dt, self.lengths)
             self.idelays = np.zeros(self.weights.nnz, dtype=np.int_)
         self.max_delay = int(np.max(self.idelays)) if self.idelays.size > 0 else 0
         new_horizon = max(1, self.max_delay + 1)

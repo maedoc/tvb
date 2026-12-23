@@ -113,7 +113,7 @@ def compute_eeg_summary(
         "freqs": freqs,
         "psd_mean": psd_mean,
         "peak_hz": peak_hz,
-        "one_over_f_exp": float(np.nanmedian(exp_all)),
+        "one_over_f_exp": float(-np.nanmedian(exp_all)),  # Positive exponent χ = -slope.
         "bandpower": {k: float(v) for k, v in bp.items()},
         "lzc": float(np.mean(lzcs)),
         "spectral_entropy": float(np.mean(spes)),
@@ -169,7 +169,7 @@ def plot_xiang_comparison(
     _plot_psd_panel(axes[1], sim_ns, sim_sd, "TVB JansenRit EEG PSD", f"NS (b={b_vals[0]:.3f})", f"SD (b={b_vals[1]:.3f})")
     _plot_bandpower_panel(axes[2], emp_ns, emp_sd, sim_ns, sim_sd)
     _plot_sweep_panel(axes[3], b_vals, sweep_res, emp_ns, emp_sd)
-    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    fig.tight_layout(rect=(0, 0, 1, 0.88))
     return fig
 
 
@@ -202,8 +202,9 @@ def _plot_bandpower_panel(ax, emp_ns, emp_sd, sim_ns, sim_sd) -> None:
     ax.set_xticks(x)
     ax.set_xticklabels([k.capitalize() for k in BAND_NAMES])
     ax.set_ylabel("Relative band power")
-    ax.set_title("Band-Power Redistribution", fontsize=10, fontweight="bold")
-    ax.legend(frameon=False, fontsize=7.5, ncol=2)
+    ax.set_ylim(0.0, max(max(max(ys) for ys, _, _ in vals) * 1.24, 0.1))
+    ax.set_title("Band-Power Redistribution", fontsize=10, fontweight="bold", pad=32)
+    ax.legend(frameon=False, fontsize=7.5, ncol=2, loc="lower center", bbox_to_anchor=(0.5, 1.00))
     ax.grid(axis="y", alpha=0.25)
 
 

@@ -37,7 +37,7 @@
 # |---|---|---|
 # | Brain states & parameters | 3 `.conf` files (`wake`, `anesthesia`, `seizure`) | **Exact parsed `.conf` files** from Figshare `24777081` |
 # | TVB model | `nftsim` C++ neural field (`Nodes=1`) | **20-ODE `EIRSBG` via `ExprModel.from_equations`** + `nb.sweep` + exact 31-dendrite delayed check |
-# | Criticality metrics | LLE + modified 0–1 chaos test $K$-statistic | 0–1 chaos test $K$ (10 s window, 80 Hz downsampling; shorter than long `nftsim` runs) |
+# | Criticality metrics | LLE + modified 0–1 chaos test $K$-statistic | 0–1 chaos test $K$ (20 s window, 40 Hz downsampling; `n_c=64`) |
 # | CFC information transfer | Signed/normalized transfer entropy (1–13 → 52–104 Hz) | Surrogate-corrected lagged MI (`bins=4` minus 30-shift null, nats; separate scale from Ref. Fig. 8) |
 # | Reference benchmark | Published Fig. 8 sweeps (51 steps each) | Direct comparison against downloaded `figure_8_data.mat` |
 
@@ -64,7 +64,7 @@ print(f"figure_8_data keys: {sorted(ds['fig8'].keys())}")
 
 state_sims = {}
 for name in ("wake", "anesthesia", "seizure"):
-    sim_res = t24.simulate_exact_eirs_delayed(ds[name], t_end_s=10.0, dt_s=0.0005, seed=42)
+    sim_res = t24.simulate_exact_eirs_delayed(ds[name], t_end_s=20.0, dt_s=0.0005, seed=42)
     state_sims[name] = sim_res
     ve = sim_res["v_pop"][sim_res["t_s"] >= 1.5, 0]
     vs = sim_res["v_pop"][sim_res["t_s"] >= 1.5, 3]
@@ -136,8 +136,8 @@ print(f"  V_e mean range across (theta_e, stim_mean): [{tr_cpp[:, :, 0].mean(axi
 
 # %%
 fracs = np.linspace(0.0, 1.0, 11)
-sw_anes = t24.sweep_state_transition(ds["wake"], ds["anesthesia"], fracs, t_end_s=10.0, seed=42)
-sw_seiz = t24.sweep_state_transition(ds["wake"], ds["seizure"], fracs, t_end_s=10.0, seed=42)
+sw_anes = t24.sweep_state_transition(ds["wake"], ds["anesthesia"], fracs, t_end_s=20.0, seed=42)
+sw_seiz = t24.sweep_state_transition(ds["wake"], ds["seizure"], fracs, t_end_s=20.0, seed=42)
 
 print(
     f"Wake→Anesthesia: K {sw_anes['k_stat'][0]:.3f}→{sw_anes['k_stat'][-1]:.3f} | "

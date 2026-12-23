@@ -121,15 +121,16 @@ struct Z1TfOutF {
 
 TVB_HW_INLINE ZJet2F zjf_sqrt(const ZJet2F &a) noexcept {
   const float sv = fast_sqrt_pos_f32(a.v);
-  const float d1 = 0.5f / sv;
-  const float d2 = -d1 / (2.0f * a.v);
+  const bool pos = (a.v > 0.0f);
+  const float d1 = pos ? (0.5f / sv) : 0.0f;
+  const float d2 = pos ? (-d1 / (2.0f * a.v)) : 0.0f;
   return ZJet2F{
       sv,
-      d1 * a.de,
-      d1 * a.di,
-      d1 * a.hee + d2 * a.de * a.de,
-      d1 * a.hei + d2 * a.de * a.di,
-      d1 * a.hii + d2 * a.di * a.di};
+      pos ? (d1 * a.de) : 0.0f,
+      pos ? (d1 * a.di) : 0.0f,
+      pos ? (d1 * a.hee + d2 * a.de * a.de) : 0.0f,
+      pos ? (d1 * a.hei + d2 * a.de * a.di) : 0.0f,
+      pos ? (d1 * a.hii + d2 * a.di * a.di) : 0.0f};
 }
 TVB_HW_INLINE ZJet2F zjf_erfc(const ZJet2F &u) noexcept {
   const bool is_nan = !(u.v == u.v);
@@ -227,9 +228,14 @@ TVB_HW_INLINE Z2TfOutF z2_TF_jet_f32(
   Vth = zjf_add(Vth, zjf_scale(zjf_mul(S, T), P9));
   Vth = zjf_scale(Vth, 1000.0f);
 
+  const ZJet2F diff = zjf_sub(Vth, muV);
+  const bool zero_sig = (sigV.v <= 0.0f);
   const ZJet2F arg =
-      zjf_div(zjf_sub(Vth, muV), zjf_scale(sigV, 1.4142135623730951f));
-  return Z2TfOutF{zjf_div(zjf_erfc(arg), zjf_scale(tV, 2.0f)), muV.v};
+      zero_sig ? zjf_const(0.0f)
+               : zjf_div(diff, zjf_scale(sigV, 1.4142135623730951f));
+  const float sat = (diff.v > 0.0f) ? 0.0f : ((diff.v < 0.0f) ? 2.0f : 1.0f);
+  const ZJet2F erfc_v = zero_sig ? zjf_const(sat) : zjf_erfc(arg);
+  return Z2TfOutF{zjf_div(erfc_v, zjf_scale(tV, 2.0f)), muV.v};
 }
 
 // ---- Analytical 2nd-order Taylor jet in double (strict IEEE / ds64 tier) ----
@@ -276,28 +282,31 @@ TVB_HW_INLINE ZJet2D zjd_div(const ZJet2D &a, const ZJet2D &b) noexcept {
 }
 TVB_HW_INLINE ZJet2D zjd_sqrt(const ZJet2D &a) noexcept {
   const double sv = std::sqrt(a.v);
-  const double d1 = 0.5 / sv;
-  const double d2 = -d1 / (2.0 * a.v);
+  const bool pos = (a.v > 0.0);
+  const double d1 = pos ? (0.5 / sv) : 0.0;
+  const double d2 = pos ? (-d1 / (2.0 * a.v)) : 0.0;
   return ZJet2D{
       sv,
-      d1 * a.de,
-      d1 * a.di,
-      d1 * a.hee + d2 * a.de * a.de,
-      d1 * a.hei + d2 * a.de * a.di,
-      d1 * a.hii + d2 * a.di * a.di};
+      pos ? (d1 * a.de) : 0.0,
+      pos ? (d1 * a.di) : 0.0,
+      pos ? (d1 * a.hee + d2 * a.de * a.de) : 0.0,
+      pos ? (d1 * a.hei + d2 * a.de * a.di) : 0.0,
+      pos ? (d1 * a.hii + d2 * a.di * a.di) : 0.0};
 }
 TVB_HW_INLINE ZJet2D zjd_erfc(const ZJet2D &u) noexcept {
   const double val = std::erfc(u.v);
   const double u2 = u.v * u.v;
-  const double d1 = (u2 > 700.0) ? 0.0 : (-1.1283791670955126 * std::exp(-u2));
-  const double d2 = -2.0 * u.v * d1;
+  // Guard against 0 * ±inf/NaN = NaN in the saturated tail.
+  const bool big = (u2 > 700.0);
+  const double d1 = big ? 0.0 : (-1.1283791670955126 * std::exp(-u2));
+  const double d2 = big ? 0.0 : (-2.0 * u.v * d1);
   return ZJet2D{
       val,
-      d1 * u.de,
-      d1 * u.di,
-      d1 * u.hee + d2 * u.de * u.de,
-      d1 * u.hei + d2 * u.de * u.di,
-      d1 * u.hii + d2 * u.di * u.di};
+      big ? 0.0 : (d1 * u.de),
+      big ? 0.0 : (d1 * u.di),
+      big ? 0.0 : (d1 * u.hee + d2 * u.de * u.de),
+      big ? 0.0 : (d1 * u.hei + d2 * u.de * u.di),
+      big ? 0.0 : (d1 * u.hii + d2 * u.di * u.di)};
 }
 
 TVB_HW_INLINE ZJet2D z2_TF_jet_f64(
@@ -357,8 +366,13 @@ TVB_HW_INLINE ZJet2D z2_TF_jet_f64(
   Vth = zjd_add(Vth, zjd_scale(zjd_mul(S, T), P[9]));
   Vth = zjd_scale(Vth, 1000.0);
 
+  const ZJet2D diff = zjd_sub(Vth, muV);
+  if (sigV.v == 0.0) {
+    const double sat = (diff.v > 0.0) ? 0.0 : ((diff.v < 0.0) ? 2.0 : 1.0);
+    return zjd_div(zjd_const(sat), zjd_scale(tV, 2.0));
+  }
   const ZJet2D arg =
-      zjd_div(zjd_sub(Vth, muV), zjd_scale(sigV, 1.4142135623730951));
+      zjd_div(diff, zjd_scale(sigV, 1.4142135623730951));
   return zjd_div(zjd_erfc(arg), zjd_scale(tV, 2.0));
 }
 
@@ -486,6 +500,8 @@ TVB_HW_NOINLINE static void dfun_zerlaut1(
       const float E = E0[i], I = I0[i], We = We0[i], Wi = Wi0[i], ou = ou0[i];
       const float lc_E = (lcE != nullptr) ? lcE[i] : 0.0f;
       const float lc_I = (lcI != nullptr) ? lcI[i] : 0.0f;
+      // Note (BUG-V1-16): Z1 intentionally clips Fe_ext * Ke *before* adding
+      // external_input_ex_ex/in_ex (matching zerlaut.py); Z2 clips *after*.
       float Fe_ext = c0[i] + lc_E + wn * ou;
       Fe_ext = (Fe_ext * Ke < 0.0f) ? 0.0f : Fe_ext;
       const float Fi_ext = lc_I;
@@ -537,6 +553,7 @@ TVB_HW_NOINLINE static void dfun_zerlaut1(
            Wi = (double)Wi0[i], ou = (double)ou0[i];
     double lc_E = (lcE != nullptr) ? (double)lcE[i] : 0.0;
     double lc_I = (lcI != nullptr) ? (double)lcI[i] : 0.0;
+    // Note (BUG-V1-16): Z1 clips Fe_ext * Ke *before* adding exex/inex; Z2 clips *after*.
     double Fe_ext = (double)c0[i] + lc_E + wn * ou;
     if (Fe_ext * Ke < 0.0) Fe_ext = 0.0;
     double Fi_ext = lc_I;
@@ -607,6 +624,7 @@ TVB_HW_NOINLINE static void dfun_zerlaut2(
       const float c0_v = c0[i];
       const float lc_E = (lcE != nullptr) ? lcE[i] : 0.0f;
       const float lc_I = (lcI != nullptr) ? lcI[i] : 0.0f;
+      // Note (BUG-V1-16): Z2 clips E_in_ex/I_in_ex *after* adding exex/inex (unlike Z1).
       float E_in_ex = c0_v + lc_E + exex + wn * ou;
       E_in_ex = (E_in_ex < 0.0f) ? 0.0f : E_in_ex;
       float I_in_ex = Si * c0_v + lc_E + inex + wn * ou;
@@ -687,6 +705,7 @@ TVB_HW_NOINLINE static void dfun_zerlaut2(
     double c0_v = (double)c0[i];
     double lc_E = (lcE != nullptr) ? (double)lcE[i] : 0.0;
     double lc_I = (lcI != nullptr) ? (double)lcI[i] : 0.0;
+    // Note (BUG-V1-16): Z2 clips E_in_ex/I_in_ex *after* adding exex/inex (unlike Z1).
     double E_in_ex = c0_v + lc_E + exex + wn * ou;
     if (E_in_ex < 0.0) E_in_ex = 0.0;
     double I_in_ex = Si * c0_v + lc_E + inex + wn * ou;
@@ -1483,9 +1502,22 @@ TVB_HW_INLINE S z_TF_ad(
                  Fe_ext, Fi_ext, wad, E_L, muV, sigV, tV);
   const S TvN = tV * gL / Cm;
   const S Vth = z_threshold_ad(muV, sigV, TvN, P) * S(1000.0);
-  return tvb::ad::tvb_ad_erfc((Vth - muV) /
-                              (S(1.4142135623730951) * sigV)) /
-         (S(2.0) * tV);
+  const S diff = Vth - muV;
+  const double sig_p = static_cast<double>(tvb::ad::tvb_primal(sigV));
+  if (sig_p <= 0.0) {
+    // Zero-variance limit: avoid 0/0 or 0 * ±inf/NaN in tvb_ad_erfc.
+    const double d_p = static_cast<double>(tvb::ad::tvb_primal(diff));
+    const double sat = (d_p > 0.0) ? 0.0 : ((d_p < 0.0) ? 2.0 : 1.0);
+    return S(sat) / (S(2.0) * tV);
+  }
+  const S arg = diff / (S(1.4142135623730951) * sigV);
+  const double arg_p = static_cast<double>(tvb::ad::tvb_primal(arg));
+  if (arg_p * arg_p > 700.0) {
+    // Saturated erfc tail: zero derivatives instead of 0 * ±inf/NaN.
+    const double sat = (arg_p > 0.0) ? 0.0 : 2.0;
+    return S(sat) / (S(2.0) * tV);
+  }
+  return tvb::ad::tvb_ad_erfc(arg) / (S(2.0) * tV);
 }
 
 template <typename Scalar>

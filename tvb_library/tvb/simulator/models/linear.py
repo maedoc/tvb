@@ -81,5 +81,6 @@ class Linear(Model):
         """
         x, = state
         c, = coupling
-        dx = self.gamma * x + c + local_coupling * x
-        return numpy.array([dx])
+        gamma = self._promote_spatial_param(self.gamma, state)
+        dx = gamma * x + c + local_coupling * x
+        return self._check_dfun_shape(state, numpy.array([dx]))

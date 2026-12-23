@@ -106,7 +106,7 @@ def run_high_density_vulkan_grids(
     if sim is None or x0 is None:
         sim, x0 = build_base_simulator(dt=0.5, period_ms=5.0)
     b_vals = np.linspace(0.0, 120.0, n_axis)
-    g_vals = np.linspace(0.0, 0.024, n_axis)
+    g_vals = np.linspace(0.0, 0.80, n_axis)
     nu_vals = np.linspace(0.06e-3, 0.68e-3, n_axis)
 
     # Warm up shader cache separately so both timed sweeps reflect steady-state throughput.
@@ -118,6 +118,9 @@ def run_high_density_vulkan_grids(
     )
 
     t0 = time.perf_counter()
+    sim.model.external_input_ex_ex = np.array([0.55e-3])
+    sim.model.external_input_in_ex = np.array([0.55e-3])
+    sim.configure()
     res_bg = nb.sweep(
         sim,
         simulation_length=sim_len_ms,
@@ -135,6 +138,9 @@ def run_high_density_vulkan_grids(
     dt_bg = time.perf_counter() - t0
     m_bg, s_bg, mx_bg = _grid_stats_hz(res_bg)
     reg_bg = classify_regimes(m_bg, s_bg, mx_bg)
+    sim.model.external_input_ex_ex = np.array([0.315e-3])
+    sim.model.external_input_in_ex = np.array([0.315e-3])
+    sim.configure()
 
     t1 = time.perf_counter()
     res_nb = nb.sweep(
@@ -176,9 +182,9 @@ def run_representative_traces() -> Dict[str, Dict[str, np.ndarray]]:
     """Simulate representative trajectories for all 4 regimes (coupled external_input_ex_ex & in_ex)."""
     specs = {
         "Sparse / Low Drive": (110.0, 0.002, 0.06e-3),
-        "AI (Wake)": (0.0, 0.004, 0.315e-3),
-        "Up-Down (SWS)": (60.0, 0.004, 0.315e-3),
-        "Locked / High (PFP)": (0.0, 0.020, 0.55e-3),
+        "AI (Wake)": (0.0, 0.050, 0.315e-3),
+        "Up-Down (SWS)": (60.0, 0.050, 0.315e-3),
+        "Locked / High (PFP)": (0.0, 0.600, 0.55e-3),
     }
     out: Dict[str, Dict[str, np.ndarray]] = {}
     for idx, (label, (be, g_val, nu_ext)) in enumerate(specs.items()):
@@ -190,8 +196,11 @@ def run_representative_traces() -> Dict[str, Dict[str, np.ndarray]]:
         sim.model.variables_of_interest = ("E", "I")
         sim.coupling.a = np.array([g_val])
         sim.integrator.noise.noise_seed = 2024 + idx
-        sim.initial_conditions = x0[None, ...].astype(np.float64)
         sim.monitors = (monitors.TemporalAverage(period=2.0),)
+        sim.configure()
+        # Fill full delay horizon (avoid Classic Simulator replacing len=1 IC with random [0, 250 Hz]).
+        h = sim.history.n_time
+        sim.initial_conditions = np.broadcast_to(x0[None, ...].astype(np.float64), (h, 8, sim.connectivity.number_of_regions, 1)).copy()
         sim.configure()
         [(t, y)] = sim.run(simulation_length=3_000.0)
         keep = t >= 600.0

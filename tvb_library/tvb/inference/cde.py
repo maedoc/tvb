@@ -1411,11 +1411,18 @@ class _NumpyNSF:
         b_q = h_k * d_k - dy * m
         c_q = -s_k * dy
         disc = np.maximum(b_q * b_q - 4.0 * a * c_q, 0.0)
-        denom = -b_q - np.sqrt(disc)
+        sqrt_disc = np.sqrt(disc)
+        # Two-branch Citardauq formula matching tvb_cde.hpp rqs_inverse_scalar.
+        pos_b = b_q >= 0.0
+        denom_neg = np.where(pos_b, -b_q - sqrt_disc, -1.0)
+        xi_pos = np.where(denom_neg == 0.0, 0.0, (2.0 * c_q) / denom_neg)
+        two_a = np.where(~pos_b, 2.0 * a, 1.0)
+        xi_neg = np.where(two_a == 0.0, 0.0, (-b_q + sqrt_disc) / two_a)
+        xi_raw = np.where(pos_b, xi_pos, xi_neg)
         xi = np.where(
             np.isclose(dy, 0.0, rtol=0.0, atol=0.0),
             0.0,
-            np.clip((2.0 * c_q) / np.where(denom < -1e-30, denom, -1e-30), 0.0, 1.0),
+            np.clip(xi_raw, 0.0, 1.0),
         )
         p_in = x_k + xi * w_k
         return np.where(inside, p_in, z_d)

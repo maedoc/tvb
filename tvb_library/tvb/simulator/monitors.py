@@ -192,6 +192,10 @@ class BalloonWindkessel(Monitor):
     relaxation rate 25 s⁻¹, echo time 0.04 s and resting blood volume fraction
     0.04. Note: unlike Stephan (2007) multiplicative rates (κ=0.65 s⁻¹,
     γ=0.41 s⁻¹), this legacy nominal struct divides by 0.65 and 0.41.
+    Python/IR ``BalloonWindkessel`` uses the built-in Stephan (2007) BOLD
+    readout (``k1 = 7*E0`` / ``k2 = 2`` / ``k3 = 2*E0 - 0.2`` with ``h = 0.005`` s,
+    two RK4 substeps per 10 ms window) and does not expose a ``readout`` switch
+    (setting ``Obata2004`` directly in C++ yields a different readout scale).
     Scalar overrides matching the C++ parameter names (e.g. ``transit_time_s``)
     may be set as attributes or passed when constructing the monitor;
     per-region parameter lowering is not yet supported.

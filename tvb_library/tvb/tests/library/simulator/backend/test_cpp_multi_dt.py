@@ -1743,6 +1743,7 @@ def test_heterogeneous_multidt_ctavg_offtick_drive():
             target_node=0,
             target_cvar=0,
             simulation_length=2.0,
+            inclusive_onset=True,
         )
         sn_slow.stimuli = [stim]
         sn_slow.configure()
@@ -1772,7 +1773,7 @@ def test_heterogeneous_multidt_ctavg_offtick_drive():
         nstep=13, chunk_size=2, initial_states=ic_rev, width=1,
     )
 
-    expected_c = np.array([0.5, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0], dtype=np.float32)
+    expected_c = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32)
     np.testing.assert_allclose(sw_hom.ctavg["slow"][0, :, 0, 0, 0], expected_c, atol=1e-5)
     np.testing.assert_allclose(sw_het.ctavg["slow"][0, :, 0, 0, 0], expected_c, atol=1e-5)
     np.testing.assert_allclose(sw_rev.ctavg["slow"][0, :, 0, 0, 0], expected_c, atol=1e-5)
@@ -1789,8 +1790,8 @@ def test_heterogeneous_multidt_ctavg_offtick_drive():
         ns_het, {"slow.A": np.array([3.25], dtype=np.float32)},
         nstep=2, chunk_size=2, initial_states=ic_het, width=1,
     )
-    np.testing.assert_allclose(sw_hom2.ctavg["slow"][0, :, 0, 0, 0], [0.5], atol=1e-5)
-    np.testing.assert_allclose(sw_het2.ctavg["slow"][0, :, 0, 0, 0], [0.5], atol=1e-5)
+    np.testing.assert_allclose(sw_hom2.ctavg["slow"][0, :, 0, 0, 0], [1.0], atol=1e-5)
+    np.testing.assert_allclose(sw_het2.ctavg["slow"][0, :, 0, 0, 0], [1.0], atol=1e-5)
 
     # Case 3: width=4 heterogeneous sweep parity
     a_vals = np.array([3.25, 3.3, 3.35, 3.4], dtype=np.float32)
@@ -1920,6 +1921,7 @@ def test_single_run_heterogeneous_master_clock_afferents(width):
                 target_node=0,
                 target_cvar=0,
                 simulation_length=2.0,
+                inclusive_onset=True,
             )
         ]
         slow.configure()
@@ -1929,7 +1931,7 @@ def test_single_run_heterogeneous_master_clock_afferents(width):
         slow_idx = 0 if reverse_order else 1
         return ns, x0, slow_idx
 
-    expected_13 = np.array([0.5, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0], dtype=np.float32)
+    expected_13 = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32)
     expected_ts_13 = np.array([0.15, 0.35, 0.55, 0.75, 0.95, 1.15, 1.3], dtype=np.float64)
 
     # 1. compile().run() normal and reversed subnet order
@@ -1948,9 +1950,9 @@ def test_single_run_heterogeneous_master_clock_afferents(width):
         ts2, _, ctavg2 = cc.run(2, chunk_size=2, initial_states=x0)[s_idx]
         np.testing.assert_allclose(ts2, [0.15], atol=1e-6)
         if width == 1:
-            np.testing.assert_allclose(ctavg2[:, 0, 0, 0], [0.5], atol=1e-6)
+            np.testing.assert_allclose(ctavg2[:, 0, 0, 0], [1.0], atol=1e-6)
         else:
-            np.testing.assert_allclose(ctavg2[:, 0, 0, 0], [0.5], atol=1e-6)
+            np.testing.assert_allclose(ctavg2[:, 0, 0, 0], [1.0], atol=1e-6)
 
     # 2. run_network() matches compile().run() (width == 1)
     if width == 1:

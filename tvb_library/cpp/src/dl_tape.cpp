@@ -204,9 +204,9 @@ inline float softplus_f32(float x) noexcept {
 
 /// @brief Smooth positive floor used by `PID_BOLD_STEP` to keep flow/volume > 0.
 /// @param u Raw hemodynamic state value.
-/// @return `0.5 * (u + sqrt(u^2 + 1e-6)) + 1e-3`.
+/// @return `0.5 * (u + sqrt(u^2 + 1e-6)) + 1e-6`.
 inline float pos_floor_f32(float u) noexcept {
-  return 0.5f * (u + std::sqrt(u * u + 1.0e-6f)) + 1.0e-3f;
+  return 0.5f * (u + std::sqrt(u * u + 1.0e-6f)) + 1.0e-6f;
 }
 
 /// @brief Derivative of @ref pos_floor_f32 with respect to @p u.
@@ -1933,7 +1933,7 @@ void exec_pid_bold_step(const uint32_t *a, std::vector<float> &arena) {
       const float s_n = s + dt_step * ds_dt;
       const float f_n = f_v + dt_step * df_dt;
       const float y_bold =
-          V0 * (k1 * (1.0f - q_n) + k2 * (1.0f - q_n / v_np) + k3 * (1.0f - v_n));
+          V0 * (k1 * (1.0f - q_n) + k2 * (1.0f - q_n / v_np) + k3 * (1.0f - v_np));
       write_or_acc(arena.data(), os_out + 0u * N + i, s_n, acc);
       write_or_acc(arena.data(), os_out + 1u * N + i, f_n, acc);
       write_or_acc(arena.data(), os_out + 2u * N + i, v_n, acc);
@@ -1949,7 +1949,7 @@ void exec_pid_bold_step(const uint32_t *a, std::vector<float> &arena) {
 
       const float d_vnp = pos_floor_grad_f32(v_n);
       g_qn += g_y * V0 * (-k1 - k2 / v_np);
-      g_vn += g_y * V0 * (k2 * (q_n / (v_np * v_np)) * d_vnp - k3);
+      g_vn += g_y * V0 * (k2 * (q_n / (v_np * v_np)) - k3) * d_vnp;
 
       const float a_s = dt_step * g_sn;
       const float a_f = dt_step * g_fn;

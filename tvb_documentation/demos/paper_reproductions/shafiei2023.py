@@ -227,7 +227,12 @@ def map_schaefer100_to_dk68(
 
 
 def build_meg_leadfield(centres_mm: np.ndarray, n_sensors: int = 32) -> np.ndarray:
-    """Construct a Biot-Savart ``1/r^3`` radial-dipole MEG leadfield proxy on a helmet shell."""
+    """Construct a Biot-Savart ``1/r^3`` tangential-dipole MEG leadfield proxy on a helmet shell.
+
+    In a spherical conductor, radial dipoles produce identically zero external radial
+    magnetic field (``s_norm · (r × (s - r)) ≡ 0``). Each cortical dipole is therefore
+    projected onto a unit tangential orientation ``t = (radial × ref) / ||radial × ref||``.
+    """
     pts = np.asarray(centres_mm, dtype=np.float64)
     center = pts.mean(axis=0)
     rel = pts - center
@@ -241,8 +246,14 @@ def build_meg_leadfield(centres_mm: np.ndarray, n_sensors: int = 32) -> np.ndarr
     s_norm = s_pos / np.linalg.norm(s_pos, axis=1, keepdims=True)
     diff = s_pos[:, None, :] - rel[None, :, :]
     dist = np.linalg.norm(diff, axis=2) + 12.0
-    # Cortical-surface radial dipole orientation (unit vector outward from brain center)
-    dipole = rel / np.maximum(np.linalg.norm(rel, axis=1, keepdims=True), 1e-6)
+    radial = rel / np.maximum(np.linalg.norm(rel, axis=1, keepdims=True), 1e-6)
+    # Tangential cortical dipole orientation perpendicular to the radial normal
+    ref = np.zeros_like(radial)
+    use_y = np.abs(radial[:, 2]) > 0.9
+    ref[~use_y, 2] = 1.0
+    ref[use_y, 1] = 1.0
+    dipole = np.cross(radial, ref)
+    dipole = dipole / np.maximum(np.linalg.norm(dipole, axis=1, keepdims=True), 1e-6)
     cross = np.cross(dipole[None, :, :], diff)
     gain = np.sum(cross * s_norm[:, None, :], axis=2) / (dist ** 3)
     return gain / np.maximum(np.std(gain), 1e-12)

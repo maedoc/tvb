@@ -329,7 +329,7 @@ def plot_gh_criticality(
     if np.any(ref_data["ref_ctrl_s2"] > 0):
         ax_r.plot(ref_data["ref_t"], ref_data["ref_ctrl_s2"], color="#c53030", ls=":", lw=1.6, label="S2 (published ctrl)")
     axes[0].axvline(gh_tpl["tc"], color="#718096", ls="--", lw=1.2)
-    axes[0].set_title(rf"Template GH Transition ($T_c$ = {gh_tpl['tc']:.3f})")
+    axes[0].set_title(rf"Single Template GH (400 steps; $T_c$ = {gh_tpl['tc']:.3f})")
     axes[0].set_xlabel("Activation threshold T")
     axes[0].set_ylabel("Largest cluster S1")
     ax_r.set_ylabel("2nd-largest cluster S2", color="#c53030")
@@ -341,7 +341,7 @@ def plot_gh_criticality(
     axes[1].plot(t, ctrl_coh["S2_mean"], color="#2b6cb0", lw=2.0, label="Controls t1 (con_3)")
     axes[1].plot(t, pat_3mo_coh["S2_mean"], color="#c53030", lw=2.0, ls="--", label="Stroke 3 mo (pat_3)")
     axes[1].plot(t, pat_12mo_coh["S2_mean"], color="#38a169", lw=2.0, ls="-.", label="Stroke 1 yr (pat_1)")
-    axes[1].set_title(f"Paired Cohort S2 Shift (n = {n_pat} paired)")
+    axes[1].set_title(f"Paired Cohort S2 (n={n_pat}, 400 steps vs N=24/2000)")
     axes[1].set_xlabel("Activation threshold T")
     axes[1].set_ylabel("Mean S2 cluster size")
     axes[1].legend(fontsize=8)
@@ -357,8 +357,8 @@ def plot_gh_criticality(
     axes[2].set_ylabel("Mean S2 cluster size")
 
     fig.suptitle(
-        "Rocha et al. (2022) — Greenberg–Hastings Criticality & Stroke Recovery",
-        fontsize=12,
+        "Rocha et al. (2022) — Greenberg–Hastings Criticality (Template/n=6, 400 steps vs. Published N=24, 2000 steps)",
+        fontsize=11.5,
         fontweight="bold",
     )
     return fig

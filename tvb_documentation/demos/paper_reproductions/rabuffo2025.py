@@ -200,6 +200,15 @@ def make_ion_exchange_mf_model(
     A smooth ``tanh`` transition of width ``1.5 mV`` around ``V_star`` replaces the
     piecewise branch so the RHS compiles cleanly to C++ ``ExprVm`` and remains
     differentiable across ``V_star``.
+
+    Note on curvature rescaling:
+        ``fit_cubic_nullcline_parabolas(0.1, 0.0, 0.0)`` yields
+        ``R_minus = 0.3898, R_plus = -0.8772``; the default parameters
+        ``r_minus = 0.039, r_plus = -0.088`` apply an intentional **0.1×**
+        stiffness rescaling so that ``dt = 0.02–0.05 ms`` RK4 integration
+        preserves clear quiescent-to-bursting separation around ``eta_bar = -100``
+        (true unscaled curvatures push ``K_bath = 15.5 mM`` into depolarization block
+        at ``V ∈ [-12.8, +14.5] mV`` even at ``dt = 0.002 ms``).
     """
     p = TABLE1_PARAMS
     cls = models.ExprModel.from_equations(
@@ -474,8 +483,8 @@ def plot_fig6_network_propagation(
     ax_m.set_ylim(0.0, max_bar * 1.26)
     ax_m.set_xticks(x); ax_m.set_xticklabels(NODE_LABELS)
     ax_m.set_ylabel("V peak-to-peak (mV)")
-    ax_m.set_title("Burst Recruitment by Node", fontweight="bold", fontsize=9.5, pad=16)
-    ax_m.legend(frameon=False, fontsize=8, ncol=2, loc="lower center", bbox_to_anchor=(0.5, 1.00))
+    ax_m.set_title("Burst Recruitment by Node", fontweight="bold", fontsize=9.5, pad=22)
+    ax_m.legend(frameon=False, fontsize=8, ncol=2, loc="lower center", bbox_to_anchor=(0.5, 1.01))
     ax_m.grid(axis="y", alpha=0.2)
 
     palette = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b"]
@@ -488,17 +497,20 @@ def plot_fig6_network_propagation(
             tag = f"{lbl} (15.5 mM)" if i == 3 else f"{lbl} (5.5 mM)"
             ax_v.plot(res["t_ms"], res["V"][:, i] + i * v_offset, color=palette[i], lw=lw, label=tag)
             ax_k.plot(res["t_ms"], res["K_ext"][:, i], color=palette[i], lw=lw)
-        ax_v.set_title(title, fontweight="bold", fontsize=10, pad=18 if col == 0 else 6)
+        ax_v.set_title(title, fontweight="bold", fontsize=10, pad=30 if col == 0 else 8)
         ax_v.set_ylabel(r"$\bar{V}$ (mV, offset)")
         ax_v.set_yticks([i * v_offset - 50.0 for i in range(6)])
         ax_v.set_yticklabels(NODE_LABELS, fontsize=8)
         ax_v.grid(alpha=0.2)
         if col == 0:
-            ax_v.legend(frameon=False, fontsize=6.8, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.00))
+            ax_v.legend(
+                frameon=False, fontsize=6.8, ncol=3,
+                loc="lower center", bbox_to_anchor=(0.5, 1.01),
+            )
         ax_k.set_xlabel("Time (ms)")
         ax_k.set_ylabel(r"$[K^+]_{\mathrm{ext}}$ (mM)")
         ax_k.grid(alpha=0.2)
 
     fig.suptitle("Rabuffo et al. (eLife 104249) Fig. 6 — Propagation of Pathological Bursts from Node D", fontsize=11.5, fontweight="bold")
-    fig.subplots_adjust(left=0.06, right=0.97, top=0.84, bottom=0.09, wspace=0.28, hspace=0.46)
+    fig.subplots_adjust(left=0.06, right=0.97, top=0.80, bottom=0.09, wspace=0.28, hspace=0.46)
     return fig

@@ -269,6 +269,7 @@ def plot_fig3_tvb_vs_empirical(
     r_fc_rww: np.ndarray,
     r_fc_ana_ref: float,
     rww_grad_bold_ac1: np.ndarray | None = None,
+    selected_g: float | None = None,
 ) -> plt.Figure:
     """Compare homogeneous vs. myelin-graded analytical and ReducedWongWang TVB models."""
     fig, axes = plt.subplots(2, 2, figsize=(12.6, 8.6), constrained_layout=True)
@@ -286,11 +287,14 @@ def plot_fig3_tvb_vs_empirical(
     axes[0, 1].scatter(myelin, rww_grad_ac1, s=16, alpha=0.72, color="#e76f51", label="Myelin-graded (β=0.12)")
     axes[0, 1].set_xlabel("T1w/T2w cortical myelin")
     axes[0, 1].set_ylabel("Simulated RWW AC (S, τ=0.70 s)")
-    axes[0, 1].set_title("(b) TVB ReducedWongWang AC vs. Myelin (nsig=1e-5)")
+    g_tag = f", G={selected_g:.2f}" if selected_g is not None else ""
+    axes[0, 1].set_title(f"(b) TVB ReducedWongWang AC vs. Myelin (nsig=1e-5{g_tag})")
     axes[0, 1].legend(frameon=False, fontsize=8.5)
 
     # (c) Coupling G-sweep FC correlation
     axes[1, 0].plot(g_vals, r_fc_rww, "o-", color="#e76f51", linewidth=2.0, label="RWW neural S FC")
+    if selected_g is not None:
+        axes[1, 0].axvline(selected_g, color="#e76f51", linestyle=":", linewidth=1.3, label=f"Selected G={selected_g:.2f}")
     axes[1, 0].axhline(r_fc_ana_ref, color="#3b6fb6", linestyle="--", linewidth=1.6, label=f"Analytical graded FC (r={r_fc_ana_ref:+.3f})")
     axes[1, 0].set_xlabel("Global coupling G")
     axes[1, 0].set_ylabel("r(FC_sim, FC_emp)")

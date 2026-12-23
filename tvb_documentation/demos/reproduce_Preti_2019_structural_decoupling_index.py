@@ -106,7 +106,7 @@ print(
 # **Important apples-to-apples controls**:
 # - Cell 2 uses the **normalized** Laplacian $L_{\mathrm{norm}} = I - D^{-1/2} W D^{-1/2}$ ($r \approx +0.29$), whereas TVB's `Difference` coupling implements the **unnormalized** Laplacian $L_{\mathrm{unnorm}} = D - W$. Because empirical $\log_2(\mathrm{SDI})$ correlates strongly with raw degree ($r = -0.772$), the exact linear `L_unnorm` baseline ($J = aI - g L_{\mathrm{unnorm}}$) already matches or exceeds the homogeneous `SupHopf` correlation ($r = +0.607$ vs. $+0.573$).
 # - Scaling `nsig` by $(0.4 + 1.4\,y_{\mathrm{norm}})^2$ introduces a **20.25× noise-variance ratio** along MNI $y$ (which already correlates $r = +0.460$ with empirical $\log_2(\mathrm{SDI})$); we compare directly against the linear `L_unnorm` baseline with that same diagonal $Q = \operatorname{diag}\!\big((0.4 + 1.4\,y_{\mathrm{norm}})^2\big)$.
-# - Empirical `X_RS` has a much steeper harmonic decay (per-subject cutoffs `k = 1–29`, mean `11.1`) than un-filtered `SupHopf` state `x` (`k ≈ 99–108`, no Balloon-Windkessel HRF or bandpass filter).
+# - Empirical `X_RS` (0.01–0.10 Hz bandpass-filtered HCP BOLD) has a much steeper harmonic decay (per-subject cutoffs `k = 1–29`, mean `11.1`) than broadband unfiltered `SupHopf` state `x` (`k ≈ 99–108`, coarse `dt = 50 ms`, no Balloon-Windkessel HRF or bandpass filter).
 
 # %%
 sc_norm = sc / max(float(np.linalg.norm(sc, 2)), 1e-12)

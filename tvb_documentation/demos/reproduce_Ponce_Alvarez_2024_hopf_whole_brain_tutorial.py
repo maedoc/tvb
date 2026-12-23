@@ -189,7 +189,7 @@ plt.show()
 # ## 5. FC Landscape, Directed GEC Fitting & Stage 1 Analyzers (Fig. 5+)
 #
 # Finally, we map the analytical FC fit landscape across $(g / \|C\|_2, a_0)$ against a synthetic directed target (unstable parameter cells are masked as `NaN`/grey), fit directed **Generalized Effective Connectivity (GEC)** via iterative Lyapunov gradient updates, and demonstrate `tvb.analyzers.control.time_reversal_asymmetry`, `tvb.analyzers.fcd.compute_sw_fcd`, and `tvb.analyzers.waves.local_kuramoto_order`.
-# Note that `TRA(SC) ≈ TRA(GEC) ≈ 0.00293` (identical to 5 decimals) because the fitted GEC adds only a sparse cross-hemisphere asymmetry driven by the same shared noise realization (`seed = 42`) over a short 110 s post-burn-in window, so finite-sample fluctuations dominate the global scalar asymmetry.
+# Note that `TRA(SC) ≈ TRA(GEC) ≈ 0.00293` (identical to 5 decimals) because the fitted GEC adds only a sparse cross-hemisphere asymmetry driven by the same shared noise realization (`seed = 42`) over a short 110 s post-burn-in window, so finite-sample fluctuations dominate the global scalar asymmetry. All simulated metrics are evaluated broadband on raw `SupHopf` state variables (no BOLD/HRF bandpass filtering).
 
 # %%
 # Construct synthetic directed target connectome

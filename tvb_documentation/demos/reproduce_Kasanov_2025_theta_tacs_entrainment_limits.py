@@ -101,9 +101,10 @@ plt.show()
 # that on resonance (6 Hz), **online entrainment already reaches `PLV ≈ 0.99` at `amp = 0.0005`**.
 # Therefore, the critical biophysical limit is **offline persistence**, not failure of online
 # phase-locking: we run TVB's native C++ **`nb.sweep`** across subcritical Hopf bifurcation values
-# $a \in [-0.010, -0.001]\,\mathrm{ms}^{-1}$ and read `sw_relax.times` directly (`dt = 1.0 ms` raw
-# step, NOT the ignored `monitor_period_ms = 5.0`), showing that driven theta envelopes collapse in
-# **`~68–210 ms`** once stimulation ends.
+# $a \in [-0.010, -0.001]\,\mathrm{ms}^{-1}$ starting from small linear radius $r_0 = 0.005$
+# ($r_0^2 = 2.5\times 10^{-5} \ll |a|$) and read `sw_relax.times` directly (`dt = 1.0 ms` raw step),
+# confirming linear exponential relaxation $\tau = 1/|a| \approx 100\text{–}1000\,\mathrm{ms}$ once
+# stimulation ends.
 
 # %%
 freqs_hz = np.linspace(4.0, 8.0, 17)
@@ -152,8 +153,7 @@ sw_relax = nb.sweep(
     simulation_length=1500.0,
     burn_in_ms=0.0,
     monitor="raw",
-    monitor_period_ms=5.0,
-    initial_states=[np.array([0.12, 0.0], dtype=np.float64).reshape(1, 2, 1, 1)],
+    initial_states=[np.array([0.005, 0.0], dtype=np.float64).reshape(1, 2, 1, 1)],
     seed=42,
     device="cpu",
     **{"theta.a": relax_a},
@@ -178,12 +178,13 @@ print(
 )
 
 # %% [markdown]
-# ## 3. Coupled Fronto-Parietal `SupHopf` + `Sinusoid` (`0.006` kHz) & `EEG.from_region_gain`
+# ## 3. Standalone Phenomenological Extension: Coupled Fronto-Parietal Cross-Band Adaptation (Panels C–D)
 #
-# We apply a realistic dipolar `Fpz–CPz` 6 Hz `Sinusoid` drive across 3 stimulation strengths
+# As a standalone NumPy phenomenological extension (bypassing TVB's `Simulator` to include a slow
+# cross-band adaptation state `adapt`, while evaluating TVB `Sinusoid` and `monitors.EEG.from_region_gain.gain`),
+# we apply a dipolar `Fpz–CPz` 6 Hz `Sinusoid` drive across 3 stimulation strengths
 # (`sham = 0.0`, `weak = 0.0005`, `strong = 0.0012`) to a 6-node fronto-parietal circuit
-# (3 frontal theta hubs + 3 posterior alpha hubs) integrated with matching Python Euler steps
-# (using `Sinusoid.evaluate` and `monitors.EEG.from_region_gain.gain`).
+# (3 frontal theta hubs + 3 posterior alpha hubs).
 
 # %%
 n_nodes = 6

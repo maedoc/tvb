@@ -335,7 +335,7 @@ def run_qif_sim(dk68: Dict[str, object], sim_len_ms: float = 30000.0, **kwargs) 
     bw = BALLOON_PRESETS["stephan2007_3t"]
     rho, v0, te = bw["E0"], 0.02, bw["TE"]
     k1 = 4.3 * bw["nu0"] * rho * te
-    k2 = bw["r0"] * rho * te
+    k2 = bw["epsilon"] * bw["r0"] * rho * te
     k3 = 1.0 - bw["epsilon"]  # Stephan 2007 3T: epsilon=0.5 => k3=0.5
     bold = v0 * (k1 * (1.0 - bw_q) + k2 * (1.0 - bw_q / np.maximum(bw_v, 1e-3)) + k3 * (1.0 - bw_v))
     return {"t_s": t_ms / 1000.0, "R_e": r_e, "V_e": v_e, "Z_e": z_e, "bold": bold, "backend": sim.backend}
@@ -346,8 +346,8 @@ def _bandpass(ts_tn: np.ndarray, fs: float, lo: float, hi: float) -> np.ndarray:
     hi_c = min(hi, nyq * 0.98)
     if lo >= hi_c:
         return ts_tn - ts_tn.mean(axis=0, keepdims=True)
-    b, a = signal.butter(3, [lo / nyq, hi_c / nyq], btype="band")
-    return signal.filtfilt(b, a, ts_tn, axis=0)
+    sos = signal.butter(3, [lo / nyq, hi_c / nyq], btype="band", output="sos")
+    return signal.sosfiltfilt(sos, ts_tn, axis=0)
 
 
 def compute_gim_fc(ts_tn: np.ndarray, fs: float, lo: float, hi: float) -> np.ndarray:

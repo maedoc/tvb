@@ -24,6 +24,7 @@ from typing import Dict, List, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy import signal
 from tvb.analyzers import complexity, spectral
 from tvb.datatypes.connectivity import Connectivity
 from tvb.datatypes.sensors import SensorsEEG
@@ -164,24 +165,8 @@ def _channel_indices(ch_names: Sequence[str], targets: Sequence[str]) -> List[in
 
 
 def compute_higuchi_fd(x: np.ndarray, k_max: int = 8) -> float:
-    """Compute Higuchi fractal dimension (FD) of a 1D signal (paper's primary metric)."""
-    sig = np.asarray(x, dtype=np.float64)
-    n = sig.size
-    lk = np.zeros(k_max, dtype=np.float64)
-    for k in range(1, k_max + 1):
-        lm = []
-        for m in range(k):
-            idx = np.arange(m, n, k)
-            if idx.size < 2:
-                continue
-            norm = (n - 1) / (float(idx.size - 1) * k)
-            lm.append(float(np.sum(np.abs(np.diff(sig[idx]))) * norm / k))
-        lk[k - 1] = float(np.mean(lm)) if lm else np.nan
-    ok = np.isfinite(lk) & (lk > 0.0)
-    if np.sum(ok) < 2:
-        return float("nan")
-    ks = np.arange(1, k_max + 1, dtype=np.float64)[ok]
-    return float(-np.polyfit(np.log(ks), np.log(lk[ok]), 1)[0])
+    """Delegate Higuchi fractal dimension (FD) computation to ``tvb.analyzers.complexity``."""
+    return float(complexity.compute_higuchi_fd(np.asarray(x, dtype=np.float64), k_max=k_max))
 
 
 def compute_region_metrics(
@@ -202,10 +187,16 @@ def compute_region_metrics(
     peak_f = float(spectral.compute_peak_frequency(freqs, psd_mean, band=peak_band))
     _, slope, intercept = spectral.detrend_one_over_f(freqs, psd_mean, fit_range=(2.0, 40.0))
     bp = spectral.compute_bandpower(freqs, psd_mean, BANDS, relative=True)
+    # Apply zero-phase anti-aliasing low-pass before decimation to ~100 Hz.
     step = max(1, int(round(sfreq / 100.0)))
-    segs = [sub[ci, ::step][:lzc_max_samples] for ci in range(sub.shape[0])]
+    sub_aa = sub
+    if step > 1 and sub.shape[1] > 18:
+        cutoff = min(40.0, 0.45 * (sfreq / step))
+        sos = signal.butter(4, cutoff, btype="lowpass", fs=sfreq, output="sos")
+        sub_aa = signal.sosfiltfilt(sos, sub, axis=1)
+    segs = [sub_aa[ci, ::step][:lzc_max_samples] for ci in range(sub_aa.shape[0])]
     lzc_vals = [float(complexity.compute_lzc(s)) for s in segs]
-    hfd_vals = [compute_higuchi_fd(s, k_max=8) for s in segs]
+    hfd_vals = [float(complexity.compute_higuchi_fd(s, k_max=8)) for s in segs]
     return {
         "freqs": freqs,
         "psd": psd_mean,

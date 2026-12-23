@@ -127,7 +127,7 @@ def run_jr_meg(scale_vec: np.ndarray, sim_ms: float = 9000.0, burn_ms: float = 1
     sn.projections = [
         intra(
             sn,
-            "y1",
+            ["y1", "y2"],
             "y1",
             weights=weights,
             lengths=lengths,

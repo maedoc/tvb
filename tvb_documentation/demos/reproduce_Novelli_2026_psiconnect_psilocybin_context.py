@@ -148,9 +148,9 @@ print(f"nb.sweep elapsed: {sweep_res.elapsed_seconds:.2f} s | BOLD shape: {bold_
 # We evaluate `fcd_ks_distance` (relative to baseline `s_5HT2A = 0, ΔI_o = 0`), TVB's
 # `compute_proxy_metastability_metric` (variance of regional BOLD variances — spatial heterogeneity, not Kuramoto SD),
 # mean regional `compute_lzc`, and mean `|FC|` across all 16 points (single-seed `seed=42`).
-# Note: in this fixed-coupling (`G = 1.2`) `ReducedWongWangExcInh` regime, pushing global excitatory gain `w_p`
-# upward can shift the network toward stronger coupling (modest/negative `LZc` slope and higher `|FC|`), opposite to
-# the canonical entropic-brain psychedelic signature; the printed matrix documents the exact direction honestly.
+# Note: in this fixed-coupling (`G = 1.2`) `ReducedWongWangExcInh` regime (all metrics evaluated consistently on
+# `0.01–0.10 Hz` bandpass-filtered BOLD `ts_f`), pushing `w_p` upward lowers `Mean |FC|` (`~0.228 → 0.188–0.205`
+# along `s_5HT2A = 0 → 1`) and `Metastability` (`0.0123 → 0.0068`) while `LZc` stays nearly flat (`0.535–0.568`).
 
 # %%
 metrics = n26.analyze_2d_context_sweep(bold_all, s_grid, ctx_grid, tr_s=1.0)

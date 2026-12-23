@@ -191,8 +191,9 @@ def run_mpr_homogeneous_sbi(
     period = 5.0
     burn_in_ms = 50.0
     feature_names = ["mean", "std", "skewness", "kurtosis", "average_power", "fc_summary"]
-    fp = FeaturePipeline(feature_names, voi_indices=[0], burn_in_ms=burn_in_ms)
-    fp_fc = FeaturePipeline(["fc_summary"], voi_indices=[0], burn_in_ms=burn_in_ms)
+    fs_hz = 1000.0 / period
+    fp = FeaturePipeline(feature_names, voi_indices=[0], burn_in_ms=burn_in_ms, fs=fs_hz)
+    fp_fc = FeaturePipeline(["fc_summary"], voi_indices=[0], burn_in_ms=burn_in_ms, fs=fs_hz)
     mon = [monitors.TemporalAverage(period=period)]
 
     n_requested = n_train + n_cal
@@ -308,13 +309,16 @@ def _build_epileptor_2subnet(
     )
     sch = integrators.HeunDeterministic(dt=0.05)
     cpl = coupling.Difference(a=np.array([1.0]))
+    cpl_hf = coupling.Difference(a=np.array([scale]))
     sn_f = mosaic.Subnetwork(name="focus", model=mf, nnodes=1, scheme=sch)
     sn_h = mosaic.Subnetwork(name="healthy", model=mh, nnodes=len(h_idx), scheme=sch)
     sn_h.projections = [
         mosaic.intra(sn_h, 0, 0, weights=w_hh, cv=1.0, dt=0.05, scale=scale, coupling=cpl)
     ]
     p_fh = mosaic.inter(sn_h, sn_f, 0, 0, weights=w_fh, cv=1.0, dt=0.05, scale=scale, coupling=cpl)
-    p_hf = mosaic.inter(sn_f, sn_h, 0, 0, weights=w_hf, cv=1.0, dt=0.05, scale=scale, coupling=cpl)
+    # Put the swept gain strictly in coupling.a (scale=1.0) so sweep/fit/SBI overrides of
+    # "focus_to_healthy.a" do NOT double-multiply by a baked-in projection scale=0.28.
+    p_hf = mosaic.inter(sn_f, sn_h, 0, 0, weights=w_hf, cv=1.0, dt=0.05, scale=1.0, coupling=cpl_hf)
     return mosaic.NetworkSet(subnets=[sn_f, sn_h], projections=[p_fh, p_hf]).configure()
 
 
@@ -334,7 +338,12 @@ def run_epileptor_sbi_vs_fit(
     param_names = ["focus_to_healthy.a", "focus.x0"]
     prior = BoxUniform([0.05, -2.4], [0.60, -1.1])
     burn_in_ms = 100.0
-    fp = FeaturePipeline(["mean", "std", "max", "skewness", "kurtosis"], voi_indices=[0], burn_in_ms=burn_in_ms)
+    fp = FeaturePipeline(
+        ["mean", "std", "max", "skewness", "kurtosis"],
+        voi_indices=[0],
+        burn_in_ms=burn_in_ms,
+        fs=2000.0,
+    )
     n_requested = n_train + 200
     t0 = time.perf_counter()
     bank = sample_prior_predictive(
@@ -491,7 +500,10 @@ def plot_mpr_fig4_repro(mpr: dict[str, Any]) -> plt.Figure:
     ax_fcd = fig.add_subplot(gs[3, 1])
     im_fcd = _split_matrix(ax_fcd, mpr["fcd_obs"], mpr["fcd_pred"], "FCD (obs/pred)", "", vmin=0.0, vmax=0.5)
     plt.colorbar(im_fcd, ax=ax_fcd, fraction=0.046, pad=0.04)
-    fig.suptitle(f"Hashemi et al. (2024) Fig. 4 — MPR Ridges ({mpr['device_name']}, dt={mpr['dt']} ms)", fontsize=11.5)
+    fig.suptitle(
+        f"Hashemi et al. (2024) Fig. 4 — MPR 550 ms Neural-Rate Proxy ({mpr['device_name']}, dt={mpr['dt']} ms)",
+        fontsize=11.0,
+    )
     fig.subplots_adjust(left=0.06, right=0.97, top=0.92, bottom=0.08)
     return fig
 

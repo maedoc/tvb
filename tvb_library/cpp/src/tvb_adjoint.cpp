@@ -2359,11 +2359,12 @@ void AdjointRunner::apply_coupling_stimuli(size_t s, uint64_t t_abs_cur,
                               uint64_t stim_step_cur) {
     const CompiledSubnet &sn = work_net_.subnets[s];
     if (sn.stimuli.empty()) return;
+    const uint64_t sub_step_cur =
+        (sn.K > 1u) ? (t_abs_cur / static_cast<uint64_t>(sn.K)) : t_abs_cur;
     float *c_dst = coupling_[s].data();
     for (const CompiledStim &st : sn.stimuli) {
       if (st.target != StimTarget::CouplingSlot) continue;
-      const uint64_t idx =
-          (st.continuous_time ? t_abs_cur : stim_step_cur) + 1u;
+      const uint64_t idx = st.continuous_time ? sub_step_cur : stim_step_cur;
       float amp = 0.0f;
       if (!eval_stim_amp(st, idx, amp)) continue;
       for (int cv : st.target_indices) {
@@ -2422,8 +2423,9 @@ void AdjointRunner::accumulate_coupling_stimuli_vjp(size_t s, uint64_t t_abs_cur
     for (size_t st_i = 0u; st_i < sn.stimuli.size(); ++st_i) {
       const CompiledStim &st = sn.stimuli[st_i];
       if (st.target != StimTarget::CouplingSlot) continue;
-      const uint64_t idx =
-          (st.continuous_time ? t_abs_cur : stim_step_cur) + 1u;
+      const uint64_t sub_step_cur =
+          (sn.K > 1u) ? (t_abs_cur / static_cast<uint64_t>(sn.K)) : t_abs_cur;
+      const uint64_t idx = st.continuous_time ? sub_step_cur : stim_step_cur;
       float amp = 0.0f;
       if (!eval_stim_amp(st, idx, amp)) continue;
       const CompiledStim &base_st = base_sn.stimuli[st_i];
@@ -2586,7 +2588,7 @@ void AdjointRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_loc
       }
     };
 
-    const double t0_ms = static_cast<double>(subnet_local_step) * sn.dt;
+    const double t0_ms = static_cast<double>(subnet_steps_[s]) * sn.dt;
     switch (sn.integrator) {
       case IntegratorKind::Euler:
       case IntegratorKind::EulerStochastic: {
@@ -2878,7 +2880,7 @@ void AdjointRunner::step_forward(StepRecord *rec, bool record_outputs) {
           }
         }
         {
-          ScopedAdjointEvalTime ts(static_cast<double>(t1) * sn.dt);
+          ScopedAdjointEvalTime ts(static_cast<double>(t_abs_) * sn.dt);
           eval_dfun(s, dx, x,
                     coupling_[s].empty() ? nullptr : coupling_[s].data());
         }
@@ -2917,7 +2919,7 @@ void AdjointRunner::step_forward(StepRecord *rec, bool record_outputs) {
         if (sn.integrator == IntegratorKind::Heun ||
             sn.integrator == IntegratorKind::HeunStochastic) {
           {
-            ScopedAdjointEvalTime ts((static_cast<double>(t1) + 1.0) * sn.dt);
+            ScopedAdjointEvalTime ts((static_cast<double>(t_abs_) + 1.0) * sn.dt);
             eval_dfun(s, dxi, xi,
                       coupling_[s].empty() ? nullptr : coupling_[s].data());
           }
@@ -2969,8 +2971,14 @@ void AdjointRunner::reverse_one_tick(
     }
     step_monitors_backward(rec, monitor_cotangents);
 
-    // 1b. Pull back post_step AfferentCoupling projections BEFORE undoing ring/states.
+    // 1b. Pull back post_step AfferentCoupling stimuli & projections BEFORE undoing ring/states.
     if (has_post_step_afferent_mon_) {
+      for (size_t s = 0; s < n_sn; ++s) {
+        accumulate_coupling_stimuli_vjp(
+            s, rec.t_abs + 1u, rec.stim_step + 1u,
+            adj_post_coupling_[s].empty() ? nullptr
+                                          : adj_post_coupling_[s].data());
+      }
       for (size_t p_idx = work_net_.projections.size(); p_idx-- > 0;) {
         apply_projection_vjp(p_idx, work_net_.projections[p_idx], rec.t_abs + 1u,
                              /*stage2=*/false, adj_post_coupling_, adj_states_);

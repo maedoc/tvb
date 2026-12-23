@@ -18,7 +18,15 @@
 # program.  If not, see <http://www.gnu.org/licenses/>.
 #
 #
-"""Graph Signal Processing (SDI) and evoked CCEP/TEP latency analyzers."""
+"""Graph Signal Processing (SDI) and evoked CCEP/TEP latency analyzers.
+
+.. note::
+    When evaluating Lempel-Ziv complexity on evoked responses, prefer
+    :func:`tvb.analyzers.complexity.compute_lzc` (which returns ``0.0`` for
+    constant signals); the raw C++ binding ``_cpp.kaspar_schuster_lz76``
+    returns the unguarded Kaspar-Schuster recurrence count ``>= 1`` normalized
+    by ``log2(n) / n``.
+"""
 
 from __future__ import annotations
 
@@ -133,8 +141,10 @@ def extract_ccep_n1_latency(
         raise ValueError("baseline_window_ms and n1_window_ms must overlap times_ms")
     base = arr[:, b_mask, :]
     mu = np.mean(base, axis=1, keepdims=True)
-    sd = np.maximum(np.std(base, axis=1, keepdims=True), 1e-12)
-    z = (arr - mu) / sd
+    raw_sd = np.std(base, axis=1, keepdims=True)
+    flat_base = raw_sd <= 1e-9
+    sd = np.where(flat_base, 1.0, raw_sd)
+    z = np.where(flat_base, 0.0, (arr - mu) / sd)
     z_n1 = z[:, n1_mask, :]
     score = _select_polarity_signal(z_n1, polarity)
     idx = np.argmax(score, axis=1)
@@ -142,9 +152,9 @@ def extract_ccep_n1_latency(
     latency = t_n1[idx]
     b_idx = np.arange(arr.shape[0])[:, None]
     c_idx = np.arange(arr.shape[2])[None, :]
-    peak_z = z_n1[b_idx, idx, c_idx]
+    peak_z = np.where(flat_base[:, 0, :], 0.0, z_n1[b_idx, idx, c_idx])
     peak_amp = (arr[:, n1_mask, :] - mu)[b_idx, idx, c_idx]
-    responders = score[b_idx, idx, c_idx] >= float(min_zscore)
+    responders = (score[b_idx, idx, c_idx] >= float(min_zscore)) & (~flat_base[:, 0, :])
     latency = np.where(responders, latency, np.nan)
     if squeeze:
         return {

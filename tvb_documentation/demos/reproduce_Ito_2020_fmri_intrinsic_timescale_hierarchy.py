@@ -40,7 +40,7 @@
 # | Empirical targets | Discovery + replication resting $\tau$ (`n = 176` each), myelin, Margulies grad | Exact live files (median across subjects avoids outlier `4.26e5` in replication) |
 # | Structural connectome | Not bundled in `hierarchy2020` | Live CC-BY Glasser-360 `SC_avg56.mat` (`gpreti/GSP_StructuralDecouplingIndex`; note `r(tau_disc, SC_deg) = -0.478`) |
 # | Grayordinate alignment | Glasser-360 parcel labels | Rank-order match of `Timescales_v1.csv` to `mean(tau_disc)` (`r = 0.9999`, `max |z_diff| = 0.16`) |
-# | TVB model | Empirical task-vs-rest analysis | 3-param `Linear` Lyapunov fit + impulse-response analysis + `ReducedWongWang` linearized check (neural ms vs BOLD s) |
+# | TVB model | Empirical task-vs-rest analysis | 3-param `Linear` Lyapunov fit + impulse-response analysis + `ReducedWongWang` linearized check (neural ms-scale vs empirical BOLD s-scale `τ_disc`) |
 
 # %% [markdown]
 # ## 1. Load Live Glasser-360 Empirical Data & Spatial Null Statistics
