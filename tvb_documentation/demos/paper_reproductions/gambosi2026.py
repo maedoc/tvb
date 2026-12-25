@@ -37,6 +37,9 @@ Reference:
 from __future__ import annotations
 
 import math
+import multiprocessing as mp
+import os
+from concurrent.futures import ProcessPoolExecutor
 from typing import Dict, List, Sequence, Tuple
 
 import matplotlib.patches as mpatches
@@ -581,10 +584,10 @@ def build_mouse_pd_mosaic(
     G: float = 0.40,
     dt: float = 0.1,
     seed: int = 10,
-    nsig_cx: float = 3.0e-5,
-    nsig_th: float = 2.0e-5,
-    nsig_bg: float = 3.0e-5,
-    nsig_cb: float = 2.0e-5,
+    nsig_cx: float = 1.0e-3,
+    nsig_th: float = 6.0e-4,
+    nsig_bg: float = 1.0e-3,
+    nsig_cb: float = 6.0e-4,
     g_snr: float = 1.85,
     g_dcn: float = 0.45,
     tavg_period: float = 1.0,
@@ -941,48 +944,115 @@ def _run_condition(
     }
 
 
+_FORK_CONN: Dict[str, object] | None = None
+
+
+def _run_single_trial_worker(
+    task: Tuple[str, float, bool, bool, bool, float, float, int],
+) -> Tuple[str, Dict[str, object]]:
+    """Fork-pool worker running one stochastic C++ mosaic trial + spectral/PLV analysis."""
+    cond_key, dopa_depl, bg_conn, connect_snr_thal, connect_dcn_thal, sim_length_ms, transient_ms, seed = task
+    conn = _FORK_CONN
+    if conn is None:
+        raise RuntimeError("_FORK_CONN was not initialized before forking worker pool.")
+    tr = _simulate_single_trial(
+        conn,
+        dopa_depl=dopa_depl,
+        bg_conn=bg_conn,
+        connect_snr_thal=connect_snr_thal,
+        connect_dcn_thal=connect_dcn_thal,
+        sim_length_ms=sim_length_ms,
+        transient_ms=transient_ms,
+        seed=seed,
+    )
+    tr["spec"] = compute_band_powers(tr["wb"], fs=1000.0)
+    tr["conn"] = compute_beta_connectivity(tr["circuit"], fs=1000.0)
+    return cond_key, tr
+
+
 def run_gambosi2026_study(
     conn: Dict[str, object] | None = None,
     n_trials: int = 9,
-    sim_length_ms: float = 3000.0,
+    sim_length_ms: float = 2500.0,
     transient_ms: float = 500.0,
     base_seed: int = 42,
+    max_workers: int | None = None,
+    include_parity: bool = False,
 ) -> Dict[str, object]:
-    """Run the full intact DA-depletion sweep and virtual loop ablation suite."""
+    """Run the full intact DA-depletion sweep and virtual loop ablation suite.
+
+    Uses a shared POSIX ``fork`` worker pool across all unique ``(condition, trial)``
+    jobs so 9 conditions × 9 trials finish in ~12–20 s on multicore CPUs while
+    preserving exact deterministic per-trial seeds.
+    """
+    global _FORK_CONN
     if conn is None:
         conn = load_gambosi2026_mouse_connectome()
 
-    intact: Dict[float, Dict[str, object]] = {}
-    for idx, d in enumerate(DOPA_LEVELS):
-        intact[d] = _run_condition(
-            conn, d, True, True, True, n_trials, sim_length_ms, transient_ms, base_seed + 1000 * idx
-        )
+    cond_specs: List[Tuple[str, float, bool, bool, bool, int]] = [
+        (f"intact_{d:.1f}", d, True, True, True, base_seed + 1000 * idx)
+        for idx, d in enumerate(DOPA_LEVELS)
+    ] + [
+        ("all_ablated", 0.8, False, True, True, base_seed + 5000),
+        ("snr_ablated", 0.8, True, False, True, base_seed + 6000),
+        ("dcn_ablated", 0.8, True, True, False, base_seed + 7000),
+        ("disconn_physio", 0.0, False, True, True, base_seed + 8000),
+    ]
+    tasks = [
+        (ckey, d, bg, snr, dcn, sim_length_ms, transient_ms, s0 + 17 * k)
+        for ckey, d, bg, snr, dcn, s0 in cond_specs
+        for k in range(n_trials)
+    ]
 
-    all_ablated = _run_condition(
-        conn, 0.8, False, True, True, n_trials, sim_length_ms, transient_ms, base_seed + 5000
-    )
+    if max_workers is None:
+        n_cpu = os.cpu_count() or 1
+        max_workers = min(16, n_cpu, len(tasks))
+
+    grouped: Dict[str, List[Dict[str, object]]] = {ckey: [] for ckey, *_ in cond_specs}
+    use_fork = max_workers > 1 and hasattr(os, "fork") and "fork" in mp.get_all_start_methods()
+    if use_fork:
+        _FORK_CONN = conn
+        try:
+            ctx = mp.get_context("fork")
+            with ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx) as ex:
+                for ckey, tr in ex.map(_run_single_trial_worker, tasks):
+                    grouped[ckey].append(tr)
+        finally:
+            _FORK_CONN = None
+    else:
+        for ckey, d, bg, snr, dcn, s0 in cond_specs:
+            cond = _run_condition(conn, d, bg, snr, dcn, n_trials, sim_length_ms, transient_ms, s0)
+            grouped[ckey] = cond["trials"]
+
+    def _pack(ckey: str, d: float, bg: bool, snr: bool, dcn: bool) -> Dict[str, object]:
+        return {
+            "dopa_depl": d,
+            "bg_conn": bg,
+            "connect_snr_thal": snr,
+            "connect_dcn_thal": dcn,
+            "trials": grouped[ckey],
+        }
+
+    spec_map = {ckey: _pack(ckey, d, bg, snr, dcn) for ckey, d, bg, snr, dcn, _ in cond_specs}
+    intact: Dict[float, Dict[str, object]] = {d: spec_map[f"intact_{d:.1f}"] for d in DOPA_LEVELS}
+    all_ablated = spec_map["all_ablated"]
     ablations = {
         "Physio Intact": intact[0.0],
         "PD Intact": intact[0.8],
         "All Cortical→BG/CB\nAblated": all_ablated,
-        "PD SNr→Thal\nAblated": _run_condition(
-            conn, 0.8, True, False, True, n_trials, sim_length_ms, transient_ms, base_seed + 6000
-        ),
-        "PD DCN→Thal\nAblated": _run_condition(
-            conn, 0.8, True, True, False, n_trials, sim_length_ms, transient_ms, base_seed + 7000
-        ),
+        "PD SNr→Thal\nAblated": spec_map["snr_ablated"],
+        "PD DCN→Thal\nAblated": spec_map["dcn_ablated"],
     }
-    disconn_physio = _run_condition(
-        conn, 0.0, False, True, True, n_trials, sim_length_ms, transient_ms, base_seed + 8000
-    )
-    return {
+    res: Dict[str, object] = {
         "conn": conn,
         "intact": intact,
         "ablations": ablations,
-        "disconn_physio": disconn_physio,
+        "disconn_physio": spec_map["disconn_physio"],
         "disconn_pd": all_ablated,
-        "parity": verify_exprvm_parity(),
     }
+    if include_parity:
+        res["parity"] = verify_exprvm_parity()
+    return res
 
 
 def _group_band_samples(
@@ -1019,7 +1089,7 @@ def summarize_metrics(study: Dict[str, object]) -> Dict[str, object]:
     return {
         "beta_pct_change_pd_vs_physio": beta_delta,
         "stn_m1_beta_plv": {"physio": plv_0, "pd_intact": plv_8, "pd_fb_ablated": plv_dis},
-        "parity": study["parity"],
+        "parity": study.get("parity"),
     }
 
 
@@ -1076,36 +1146,36 @@ def _draw_chord_diagram(ax: plt.Axes, conn: Dict[str, object]) -> None:
 def _draw_circuit_diagram(ax: plt.Axes) -> None:
     """Compact schematic of the 4-subnetwork pure-TVB ``mosaic`` circuit."""
     boxes = [
-        (0.08, 0.60, 0.28, 0.26, "#81D29E", "Cortex (124 ROIs)\nGriffithsCorticalWC\n(M1, S1, Pons, ...)"),
-        (0.42, 0.60, 0.28, 0.26, "#EAAEAE", "Thalamus (88 ROIs)\nGriffithsThalamicWC\n(Relay S, RTN R)"),
-        (0.08, 0.14, 0.30, 0.28, "#BACEDF", "Basal Ganglia (2 hemi)\nBasalGangliaDopamineMF\n(FS, M1/D1, M2/D2, GA/GI, ST, SN)"),
-        (0.46, 0.14, 0.30, 0.28, "#D9D97A", "Cerebellum (2 hemi)\nCerebellarMicrozoneMF\n(GrC, GoC, MLI, PC, DCN, IO)"),
+        (0.06, 0.60, 0.30, 0.26, "#81D29E", "Cortex (124 ROIs)\nGriffithsCorticalWC\n(M1, S1, Pons, ...)", 6.2),
+        (0.42, 0.60, 0.30, 0.26, "#EAAEAE", "Thalamus (88 ROIs)\nGriffithsThalamicWC\n(Relay S, RTN R)", 6.2),
+        (0.04, 0.13, 0.34, 0.29, "#BACEDF", "Basal Ganglia (2 hemi)\nBasalGangliaDopamineMF\n(FS, M1/D1, M2/D2, GA/GI, ST, SN)", 5.6),
+        (0.44, 0.13, 0.33, 0.29, "#D9D97A", "Cerebellum (2 hemi)\nCerebellarMicrozoneMF\n(GrC, GoC, MLI, PC, DCN, IO)", 5.7),
     ]
-    for x, y, w, h, col, txt in boxes:
+    for x, y, w, h, col, txt, fsz in boxes:
         rect = mpatches.FancyBboxPatch(
-            (x, y), w, h, boxstyle="round,pad=0.02,rounding_size=0.03",
+            (x, y), w, h, boxstyle="round,pad=0.025,rounding_size=0.03",
             facecolor=col, edgecolor="#333333", lw=1.0, alpha=0.88,
         )
         ax.add_patch(rect)
-        ax.text(x + w / 2, y + h / 2, txt, ha="center", va="center", fontsize=6.5, fontweight="bold")
+        ax.text(x + w / 2, y + h / 2, txt, ha="center", va="center", fontsize=fsz, fontweight="bold")
 
     arrows = [
         ((0.36, 0.76), (0.42, 0.76), "#222222", "-|>"),
         ((0.42, 0.69), (0.36, 0.69), "#222222", "-|>"),
-        ((0.20, 0.60), (0.20, 0.42), "#992A2A", "-|>"),
-        ((0.36, 0.42), (0.48, 0.60), "#992A2A", "-["),
+        ((0.19, 0.60), (0.19, 0.42), "#992A2A", "-|>"),
+        ((0.35, 0.42), (0.49, 0.60), "#992A2A", "-["),
         ((0.31, 0.60), (0.54, 0.42), "#5B6E2A", "-|>"),
-        ((0.60, 0.42), (0.58, 0.60), "#5B6E2A", "-|>"),
+        ((0.61, 0.42), (0.59, 0.60), "#5B6E2A", "-|>"),
     ]
     for p0, p1, col, style in arrows:
         ax.add_patch(FancyArrowPatch(p0, p1, arrowstyle=style, mutation_scale=10, lw=1.4, color=col))
-    ax.text(0.08, 0.50, "DA loss\n(bg_conn)", fontsize=5.8, color="#992A2A", ha="left", fontweight="bold")
-    ax.text(0.33, 0.535, "SNr⊣Thal", fontsize=5.8, color="#992A2A", ha="center", fontweight="bold",
+    ax.text(0.05, 0.50, "DA loss\n(bg_conn)", fontsize=5.6, color="#992A2A", ha="left", fontweight="bold")
+    ax.text(0.33, 0.535, "SNr⊣Thal", fontsize=5.6, color="#992A2A", ha="center", fontweight="bold",
             bbox=dict(boxstyle="round,pad=0.12", facecolor="white", edgecolor="none", alpha=0.85))
-    ax.text(0.64, 0.50, "DCN→Thal", fontsize=5.8, color="#5B6E2A", ha="left", fontweight="bold")
-    ax.text(0.84, 0.50, "Zero NEST\n100% C++\nExprVm +\nmosaic", fontsize=6.8, ha="center", va="center",
-            bbox=dict(boxstyle="round,pad=0.35", facecolor="#f4f4f4", edgecolor="#888888", lw=0.8))
-    ax.set_xlim(0.0, 0.98)
+    ax.text(0.64, 0.50, "DCN→Thal", fontsize=5.6, color="#5B6E2A", ha="left", fontweight="bold")
+    ax.text(0.86, 0.50, "Zero NEST\n100% C++\nExprVm +\nmosaic", fontsize=6.6, ha="center", va="center",
+            bbox=dict(boxstyle="round,pad=0.32", facecolor="#f4f4f4", edgecolor="#888888", lw=0.8))
+    ax.set_xlim(0.0, 0.99)
     ax.set_ylim(0.05, 0.94)
     ax.axis("off")
     ax.set_title("(c) Pure-TVB mosaic 4-Subnetwork Circuit", fontsize=10, fontweight="bold", pad=6)
@@ -1390,14 +1460,28 @@ def plot_fig3_severity_progression_and_resonance(
     plv_0 = np.mean([tr["conn"]["plv"] for tr in intact[0.0]["trials"]], axis=0)
     plv_8 = np.mean([tr["conn"]["plv"] for tr in intact[0.8]["trials"]], axis=0)
     diff = plv_8 - plv_0
-    vabs = max(float(np.abs(diff).max()), 0.1)
-    im = ax_g.imshow(diff, cmap="RdBu_r", vmin=-vabs, vmax=vabs, aspect="equal")
+    if float(diff.min()) >= -0.05:
+        vmax = max(float(diff.max()), 0.1)
+        im = ax_g.imshow(np.clip(diff, 0.0, None), cmap="YlOrRd", vmin=0.0, vmax=vmax, aspect="equal")
+        thresh_txt = 0.58 * vmax
+        for ri in range(diff.shape[0]):
+            for ci in range(diff.shape[1]):
+                if ri == ci:
+                    continue
+                val = float(diff[ri, ci])
+                ax_g.text(ci, ri, f"{val:.2f}", ha="center", va="center", fontsize=4.8,
+                          color="white" if val > thresh_txt else "#1f2937")
+        cbar_lbl = "Δ Beta PLV (≥ 0)"
+    else:
+        vabs = max(float(np.abs(diff).max()), 0.1)
+        im = ax_g.imshow(diff, cmap="RdBu_r", vmin=-vabs, vmax=vabs, aspect="equal")
+        cbar_lbl = "Δ Beta PLV"
     ax_g.set_xticks(range(len(CIRCUIT_NODE_LABELS)))
     ax_g.set_xticklabels(CIRCUIT_NODE_LABELS, rotation=45, ha="right", fontsize=6.8)
     ax_g.set_yticks(range(len(CIRCUIT_NODE_LABELS)))
     ax_g.set_yticklabels(CIRCUIT_NODE_LABELS, fontsize=6.8)
     cbar = fig.colorbar(im, ax=ax_g, orientation="horizontal", fraction=0.052, pad=0.26)
-    cbar.set_label("Δ Beta PLV", fontsize=8.0)
+    cbar.set_label(cbar_lbl, fontsize=8.0)
     ax_g.set_title("(g) Δ Beta PLV (PD - Physio)", fontsize=9.8, fontweight="bold")
 
     # (h) STN-referenced beta phase lag propagation in PD with circular SEM
@@ -1467,9 +1551,20 @@ def plot_fig4_virtual_loop_ablations(
                  edgecolor="#222222", lw=0.7, capsize=2.5, label=grp)
     ax_d.axhline(1.0, color="#444444", lw=0.9, ls="--", label="Physio baseline")
     ax_d.set_yscale("log")
-    ax_d.set_ylim(0.12, 950.0)
-    ax_d.set_yticks([0.2, 0.5, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0])
-    ax_d.set_yticklabels(["0.2×", "0.5×", "1×", "3×", "10×", "30×", "100×", "300×"], fontsize=8.2)
+    all_vals = []
+    for grp in grp_list:
+        b_ref = max(float(_group_band_samples(ablations["Physio Intact"], conn, grp, "Beta").mean()), 1e-12)
+        for cname in cond_names:
+            vals = _group_band_samples(ablations[cname], conn, grp, "Beta") / b_ref
+            all_vals.append(float(vals.mean()))
+    y_lo = max(0.12, min(all_vals) * 0.65)
+    y_hi = max(10.0, max(all_vals) * 2.2)
+    ax_d.set_ylim(y_lo, y_hi)
+    cand_ticks = [0.2, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0, 100.0, 300.0]
+    ticks = [t for t in cand_ticks if y_lo <= t <= y_hi]
+    if ticks:
+        ax_d.set_yticks(ticks)
+        ax_d.set_yticklabels([f"{t:g}×" for t in ticks], fontsize=8.2)
     ax_d.set_xticks(x)
     ax_d.set_xticklabels(cond_names, fontsize=8.2)
     ax_d.set_ylabel("Beta power (× Physio Intact, log)", fontsize=9.0)

@@ -393,77 +393,176 @@ def _fit_calibration_ridge(lrs: np.ndarray, taus: np.ndarray, mean_mm: np.ndarra
     return lr_opt, use, float(slope), float(intercept)
 
 
+def _run_sweep_cpu_or_gpu(
+    ns: NetworkSet,
+    nstep: int,
+    *,
+    params: Dict[str, np.ndarray] | None = None,
+    seeds: Sequence[int] | None = None,
+    ic0: np.ndarray,
+    monitor_period: int,
+    n_workers: int = 16,
+    device: str = "cpu",
+    grid: bool = False,
+):
+    """Run ``backend.sweep`` with automatic CPU fallback if ``vulkan:0`` is unavailable."""
+    kwargs = dict(
+        grid=grid,
+        initial_states=[ic0],
+        monitor_period=monitor_period,
+    )
+    if params is not None:
+        kwargs["params"] = params
+    if seeds is not None:
+        kwargs["seeds"] = list(seeds)
+    if device != "cpu":
+        try:
+            return backend.sweep(ns, nstep, device=device, **kwargs)
+        except Exception as exc:  # pragma: no cover - hardware fallback
+            warnings.warn(f"backend.sweep on {device} failed ({exc}); falling back to cpu.", RuntimeWarning)
+    return backend.sweep(ns, nstep, device="cpu", n_workers=n_workers, **kwargs)
+
+
+def _extract_rates_from_sweep(
+    arr: np.ndarray,
+    sc: np.ndarray,
+    g_vals: np.ndarray | float,
+    j_override: np.ndarray | None = None,
+    wgain: float | np.ndarray = 0.0,
+    d_rec: np.ndarray | float = 0.0,
+    use_dyn_gain: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Recover ``(r_e, r_i, j_g)`` arrays of shape ``(B, T, N)`` from sweep ``tavg['ctx']``."""
+    n_batch = arr.shape[0]
+    g_arr = np.broadcast_to(np.asarray(g_vals, dtype=np.float64), (n_batch,))
+    wg_arr = np.broadcast_to(np.asarray(wgain, dtype=np.float64), (n_batch,)) if not use_dyn_gain else None
+    r_es = np.empty((n_batch, arr.shape[1], arr.shape[3]), dtype=np.float64)
+    r_is = np.empty_like(r_es)
+    j_gs = np.asarray(arr[:, :, 2, :, 0], dtype=np.float64)
+    for i in range(n_batch):
+        s_e = np.asarray(arr[i, :, 0, :, 0], dtype=np.float64)
+        s_i = np.asarray(arr[i, :, 1, :, 0], dtype=np.float64)
+        j_eff = j_gs[i] if j_override is None else np.broadcast_to(j_override[i], s_e.shape)
+        wg_eff = np.asarray(arr[i, :, 5, :, 0], dtype=np.float64) if use_dyn_gain else float(wg_arr[i])
+        r_es[i], r_is[i] = firing_rates_from_states(s_e, s_i, j_eff, sc, float(g_arr[i]), wg_eff, d_rec)
+    return r_es, r_is, j_gs
+
+
 def _sweep_grid_mismatch(sc: np.ndarray, lrs: np.ndarray, taus: np.ndarray, gs: np.ndarray, target: float = 3.44) -> Tuple[np.ndarray, np.ndarray]:
-    """Evaluate % firing rate mismatch across (tau, lr) averaged over G using backend.sweep."""
+    """Evaluate % firing rate mismatch across (tau, lr) averaged over G in one batched sweep."""
     ns_base = build_hdmf_mosaic(sc, g_val=2.0, lr=10.0, tau_j=1000.0, obj_rate=target, dt=0.5, tavg_period=100.0)
     nstep = 16000  # 8000 ms
-    stack = np.empty((len(gs), len(taus), len(lrs)))
-    for gi, g_val in enumerate(gs):
-        j_init = 0.75 * float(g_val) * sc.sum(axis=1) + 1.0
-        ic0 = _make_ic(sc.shape[0], j_init=j_init, seed=7)
-        sw = backend.sweep(
-            ns_base,
-            nstep,
-            params={"model.G": np.array([g_val]), "model.lr_j": lrs, "model.tau_j": taus},
-            grid=True,
-            initial_states=[ic0],
-            n_workers=4,
-            device="cpu",
-        )
-        arr = sw.tavg["ctx"][:, -20:, :, :, 0]
-        s_e, s_i, j_g = arr[:, :, 0, :], arr[:, :, 1, :], arr[:, :, 2, :]
-        r_e, _ = firing_rates_from_states(s_e, s_i, j_g, sc, float(g_val))
-        mm = 100.0 * (r_e.mean(axis=(1, 2)) - target) / target
-        stack[gi] = mm.reshape(len(lrs), len(taus)).T
+    ic0 = _make_ic(sc.shape[0], j_init=0.75 * 2.0 * sc.sum(axis=1) + 1.0, seed=7)
+    sw = _run_sweep_cpu_or_gpu(
+        ns_base,
+        nstep,
+        params={"model.G": gs, "model.lr_j": lrs, "model.tau_j": taus},
+        grid=True,
+        ic0=ic0,
+        monitor_period=200,
+        n_workers=16,
+        device="vulkan:0",
+    )
+    arr = sw.tavg["ctx"][:, -20:, :, :, 0]
+    n_g, n_l, n_t = len(gs), len(lrs), len(taus)
+    stack = np.empty((n_g, n_t, n_l), dtype=np.float64)
+    # Query exact parameter values per run from sw.params if present, else standard Cartesian order (last varies fastest)
+    run_gs = np.asarray(sw.params["model.G"], dtype=np.float64) if (hasattr(sw, "params") and "model.G" in sw.params) else np.repeat(gs, n_l * n_t)
+    run_lrs = np.asarray(sw.params["model.lr_j"], dtype=np.float64) if (hasattr(sw, "params") and "model.lr_j" in sw.params) else np.tile(np.repeat(lrs, n_t), n_g)
+    run_taus = np.asarray(sw.params["model.tau_j"], dtype=np.float64) if (hasattr(sw, "params") and "model.tau_j" in sw.params) else np.tile(taus, n_g * n_l)
+    g_map = {round(float(v), 8): i for i, v in enumerate(gs)}
+    l_map = {round(float(v), 8): i for i, v in enumerate(lrs)}
+    t_map = {round(float(v), 8): i for i, v in enumerate(taus)}
+    for r_i in range(arr.shape[0]):
+        gi = g_map[round(float(run_gs[r_i]), 8)]
+        li = l_map[round(float(run_lrs[r_i]), 8)]
+        ti = t_map[round(float(run_taus[r_i]), 8)]
+        s_e, s_i, j_g = arr[r_i, :, 0, :], arr[r_i, :, 1, :], arr[r_i, :, 2, :]
+        r_e, _ = firing_rates_from_states(s_e, s_i, j_g, sc, float(gs[gi]))
+        stack[gi, ti, li] = 100.0 * (r_e.mean() - target) / target
     return stack.mean(axis=0), stack.std(axis=0)
 
 
 def run_fig1_and_fig2(data: Dict[str, np.ndarray]) -> Dict[str, object]:
-    """Compute data for Fig. 1C and Fig. 2A-D."""
+    """Compute data for Fig. 1C and Fig. 2A-D (batched via ``backend.sweep``)."""
     sc = data["sc"]
-    ex = run_hdmf_once(sc, g_val=2.55, lr=3.5, sim_len_ms=22000.0, dt=0.2, tavg_period=20.0)
+    n = sc.shape[0]
+    row_sum = sc.sum(axis=1)
+    ex = run_hdmf_once(sc, g_val=2.55, lr=3.5, sim_len_ms=22000.0, dt=0.4, tavg_period=20.0)
     lrs = np.logspace(0.0, 2.0, 14)
     taus = np.logspace(3.0, 5.5, 14)
     gs_cal = np.array([0.5, 2.0, 4.0, 6.5])
     mean_mm, std_mm = _sweep_grid_mismatch(sc, lrs, taus, gs_cal, target=3.44)
 
     gs = np.linspace(0.0, 8.0, 13)
-    lr_fig2d = 35.0  # tau_decay ~ 9.3 s matches the 10 s demo horizon (vs. 78 s at LR=3.5)
-    mm_dyn, mm_sta, mm_mix, corrs, mses = [], [], [], [], []
-    for g_val in gs:
-        r_d = run_hdmf_once(sc, g_val=float(g_val), lr=lr_fig2d, sim_len_ms=12000.0, dt=0.4, tavg_period=50.0)
-        tail = (len(r_d["t_ms"]) * 2) // 3
-        j_dyn_mean = r_d["j_g"][tail:].mean(axis=0)
-        j_stat = 0.75 * g_val * sc.sum(axis=1) + 1.0
-        r_s = run_hdmf_once(sc, g_val=float(g_val), with_plasticity=False, sim_len_ms=10000.0, dt=0.4, tavg_period=50.0)
-        r_m = run_hdmf_once(sc, g_val=float(g_val), with_plasticity=False, j_static_override=j_dyn_mean, sim_len_ms=10000.0, dt=0.4, tavg_period=50.0)
-        tail_sm = len(r_s["t_ms"]) // 2
-        mm_dyn.append(100.0 * (r_d["r_e"][tail:].mean() - 3.44) / 3.44)
-        mm_sta.append(100.0 * (r_s["r_e"][tail_sm:].mean() - 3.44) / 3.44)
-        mm_mix.append(100.0 * (r_m["r_e"][tail_sm:].mean() - 3.44) / 3.44)
-        corrs.append(float(np.corrcoef(j_stat, j_dyn_mean)[0, 1]) if g_val > 0 else float("nan"))
-        mses.append(float(np.mean((j_stat - j_dyn_mean) ** 2)))
+    lr_fig2d = 35.0  # tau_decay ~ 9.3 s matches the 12 s demo horizon (vs. 78 s at LR=3.5)
+    tj_2d = float(tau_decay_from_lr(lr_fig2d))
+    ic_2d = _make_ic(n, j_init=0.75 * 4.0 * row_sum + 1.0, seed=42)
+
+    ns_dyn = build_hdmf_mosaic(sc, g_val=2.0, lr=lr_fig2d, tau_j=tj_2d, dt=0.4, tavg_period=50.0)
+    sw_d = _run_sweep_cpu_or_gpu(
+        ns_dyn, 30000, params={"model.G": gs}, ic0=ic_2d, monitor_period=125, n_workers=13, device="cpu",
+    )
+    re_d, _, jg_d = _extract_rates_from_sweep(sw_d.tavg["ctx"], sc, gs)
+    tail_d = (re_d.shape[1] * 2) // 3
+    j_dyn_means = jg_d[:, tail_d:, :].mean(axis=1)  # (13, N)
+    j_stats = 0.75 * gs[:, None] * row_sum[None, :] + 1.0
+
+    ns_sta = build_hdmf_mosaic(sc, g_val=2.0, with_plasticity=False, dt=0.4, tavg_period=50.0)
+    sw_s = _run_sweep_cpu_or_gpu(
+        ns_sta, 25000, params={"model.G": gs, "model.J_static": j_stats}, ic0=ic_2d, monitor_period=125, n_workers=13, device="cpu",
+    )
+    re_s, _, _ = _extract_rates_from_sweep(sw_s.tavg["ctx"], sc, gs, j_override=j_stats)
+
+    sw_m = _run_sweep_cpu_or_gpu(
+        ns_sta, 25000, params={"model.G": gs, "model.J_static": j_dyn_means}, ic0=ic_2d, monitor_period=125, n_workers=13, device="cpu",
+    )
+    re_m, _, _ = _extract_rates_from_sweep(sw_m.tavg["ctx"], sc, gs, j_override=j_dyn_means)
+
+    tail_sm = re_s.shape[1] // 2
+    mm_dyn = 100.0 * (re_d[:, tail_d:, :].mean(axis=(1, 2)) - 3.44) / 3.44
+    mm_sta = 100.0 * (re_s[:, tail_sm:, :].mean(axis=(1, 2)) - 3.44) / 3.44
+    mm_mix = 100.0 * (re_m[:, tail_sm:, :].mean(axis=(1, 2)) - 3.44) / 3.44
+    corrs = np.array([
+        float(np.corrcoef(j_stats[i], j_dyn_means[i])[0, 1]) if gs[i] > 0 else float("nan")
+        for i in range(len(gs))
+    ])
+    mses = np.mean((j_stats - j_dyn_means) ** 2, axis=1)
 
     return {
         "fig1": ex, "lrs": lrs, "taus": taus, "mean_mm": mean_mm, "std_mm": std_mm,
-        "gs": gs, "lr_fig2d": lr_fig2d, "mm_dyn": np.array(mm_dyn), "mm_sta": np.array(mm_sta),
-        "mm_mix": np.array(mm_mix), "corrs": np.array(corrs), "mses": np.array(mses),
+        "gs": gs, "lr_fig2d": lr_fig2d, "mm_dyn": mm_dyn, "mm_sta": mm_sta,
+        "mm_mix": mm_mix, "corrs": corrs, "mses": mses,
     }
 
 
 def run_fig3_neuromod(data: Dict[str, np.ndarray]) -> Dict[str, object]:
-    """Fig. 3B-C & Supp. Fig. S3: 5-HT2A gain sweep for DMF, HDMF, and Mixed."""
+    """Fig. 3B-C & Supp. Fig. S3: 5-HT2A gain sweep for DMF, HDMF, and Mixed (batched)."""
     sc, rec = data["sc"], data["receptor_5ht2a"]
+    n = sc.shape[0]
+    row_sum = sc.sum(axis=1)
     gains = [0.00, 0.10, 0.20, 0.50, 0.98]
-    dmf_rates, hdmf_rates, mix_rates = {}, {}, {}
-    for wg in gains:
-        r_d = run_hdmf_once(sc, g_val=2.11, alpha=0.75, with_plasticity=False, wgain=wg, d_rec=rec, sim_len_ms=8000.0, dt=0.4, tavg_period=40.0)
-        r_h = run_hdmf_once(sc, g_val=2.55, lr=3.5, wgain=wg, d_rec=rec, sim_len_ms=10000.0, dt=0.4, tavg_period=40.0)
-        j_bar = r_h["j_g"][len(r_h["t_ms"]) // 2 :].mean(axis=0)
-        r_m = run_hdmf_once(sc, g_val=2.55, with_plasticity=False, j_static_override=j_bar, wgain=wg, d_rec=rec, sim_len_ms=8000.0, dt=0.4, tavg_period=40.0)
-        dmf_rates[wg] = r_d["r_e"][len(r_d["t_ms"]) // 2 :].mean(axis=0)
-        hdmf_rates[wg] = r_h["r_e"][len(r_h["t_ms"]) // 2 :].mean(axis=0)
-        mix_rates[wg] = r_m["r_e"][len(r_m["t_ms"]) // 2 :].mean(axis=0)
+    gains_arr = np.asarray(gains, dtype=np.float64)
+
+    ic_d = _make_ic(n, j_init=0.75 * 2.11 * row_sum + 1.0, seed=42)
+    ns_d = build_hdmf_mosaic(sc, g_val=2.11, alpha=0.75, with_plasticity=False, d_rec=rec, dt=0.5, tavg_period=40.0)
+    sw_d = _run_sweep_cpu_or_gpu(ns_d, 16000, params={"model.wgain": gains_arr}, ic0=ic_d, monitor_period=80, n_workers=5, device="cpu")
+    j_d_arr = np.broadcast_to((0.75 * 2.11 * row_sum + 1.0)[None, :], (len(gains), n))
+    re_d, _, _ = _extract_rates_from_sweep(sw_d.tavg["ctx"], sc, 2.11, j_override=j_d_arr, wgain=gains_arr, d_rec=rec)
+
+    ic_h = _make_ic(n, j_init=0.75 * 2.55 * row_sum + 1.0, seed=42)
+    ns_h = build_hdmf_mosaic(sc, g_val=2.55, lr=3.5, d_rec=rec, dt=0.5, tavg_period=40.0)
+    sw_h = _run_sweep_cpu_or_gpu(ns_h, 20000, params={"model.wgain": gains_arr}, ic0=ic_h, monitor_period=80, n_workers=5, device="cpu")
+    re_h, _, jg_h = _extract_rates_from_sweep(sw_h.tavg["ctx"], sc, 2.55, wgain=gains_arr, d_rec=rec)
+    j_bars = jg_h[:, re_h.shape[1] // 2 :, :].mean(axis=1)
+
+    ns_m = build_hdmf_mosaic(sc, g_val=2.55, with_plasticity=False, d_rec=rec, dt=0.5, tavg_period=40.0)
+    sw_m = _run_sweep_cpu_or_gpu(ns_m, 16000, params={"model.wgain": gains_arr, "model.J_static": j_bars}, ic0=ic_h, monitor_period=80, n_workers=5, device="cpu")
+    re_m, _, _ = _extract_rates_from_sweep(sw_m.tavg["ctx"], sc, 2.55, j_override=j_bars, wgain=gains_arr, d_rec=rec)
+
+    dmf_rates = {wg: re_d[i, re_d.shape[1] // 2 :].mean(axis=0) for i, wg in enumerate(gains)}
+    hdmf_rates = {wg: re_h[i, re_h.shape[1] // 2 :].mean(axis=0) for i, wg in enumerate(gains)}
+    mix_rates = {wg: re_m[i, re_m.shape[1] // 2 :].mean(axis=0) for i, wg in enumerate(gains)}
     return {"gains": gains, "rec": rec, "dmf": dmf_rates, "hdmf": hdmf_rates, "mix": mix_rates}
 
 
@@ -477,26 +576,48 @@ def _peak_freq_power(ts_tn: np.ndarray, fs: float = 50.0, max_hz: float = 20.0) 
 
 
 def run_fig4_slow_waves(data: Dict[str, np.ndarray]) -> Dict[str, object]:
-    """Fig. 4A-F: Slow-wave emergence across LR at G=3.55 and (G, LR) grid."""
+    """Fig. 4A-F: Slow-wave emergence across LR at G=3.55 and batched (G, LR) grid."""
     sc = data["sc"]
-    traces = {}
-    for lr in (3.0, 40.0, 1500.0):
-        traces[lr] = run_hdmf_once(sc, g_val=3.55, lr=lr, sim_len_ms=40000.0, dt=0.4, tavg_period=20.0)
+    n = sc.shape[0]
+    row_sum = sc.sum(axis=1)
+    lr_traces = np.array([3.0, 40.0, 1500.0], dtype=np.float64)
+    tau_traces = tau_decay_from_lr(lr_traces)
+    ic_tr = _make_ic(n, j_init=0.75 * 3.55 * row_sum + 1.0, seed=42)
+    ns_tr = build_hdmf_mosaic(sc, g_val=3.55, lr=40.0, dt=0.5, tavg_period=20.0)
+    sw_tr = _run_sweep_cpu_or_gpu(
+        ns_tr, 80000, params={"model.lr_j": lr_traces, "model.tau_j": tau_traces},
+        ic0=ic_tr, monitor_period=40, n_workers=3, device="cpu",
+    )
+    re_tr, ri_tr, jg_tr = _extract_rates_from_sweep(sw_tr.tavg["ctx"], sc, 3.55)
+    t_tr_ms = np.arange(re_tr.shape[1], dtype=np.float64) * 20.0
+    traces = {
+        float(lr): {"t_ms": t_tr_ms, "r_e": re_tr[i], "r_i": ri_tr[i], "j_g": jg_tr[i]}
+        for i, lr in enumerate(lr_traces)
+    }
+
     gs = np.linspace(0.5, 8.0, 8)
     lrs = np.logspace(0.0, 3.6, 8)
+    g_flat = np.repeat(gs, len(lrs))
+    lr_flat = np.tile(lrs, len(gs))
+    tau_flat = tau_decay_from_lr(lr_flat)
+    ns_g = build_hdmf_mosaic(sc, g_val=3.55, lr=10.0, dt=0.5, tavg_period=20.0)
+    sw_g = _run_sweep_cpu_or_gpu(
+        ns_g, 20000, params={"model.G": g_flat, "model.lr_j": lr_flat, "model.tau_j": tau_flat},
+        ic0=ic_tr, monitor_period=40, n_workers=16, device="cpu",
+    )
+    re_g, _, _ = _extract_rates_from_sweep(sw_g.tavg["ctx"], sc, g_flat)
     pf = np.zeros((len(lrs), len(gs)))
     lp = np.zeros_like(pf)
     vf = np.zeros_like(pf)
     vp = np.zeros_like(pf)
-    for li, lr in enumerate(lrs):
-        for gi, g_val in enumerate(gs):
-            r = run_hdmf_once(sc, g_val=float(g_val), lr=float(lr), sim_len_ms=10000.0, dt=0.5, tavg_period=20.0)
-            tail = r["r_e"][len(r["t_ms"]) // 3 :]
-            f_pk, p_pk = _peak_freq_power(tail, fs=50.0, max_hz=15.0)
-            pf[li, gi] = f_pk.mean()
-            lp[li, gi] = np.log10(np.maximum(p_pk.mean(), 1e-8))
-            vf[li, gi] = f_pk.var()
-            vp[li, gi] = p_pk.var()
+    t_start = re_g.shape[1] // 3
+    for idx in range(len(gs) * len(lrs)):
+        gi, li = divmod(idx, len(lrs))
+        f_pk, p_pk = _peak_freq_power(re_g[idx, t_start:], fs=50.0, max_hz=15.0)
+        pf[li, gi] = f_pk.mean()
+        lp[li, gi] = np.log10(np.maximum(p_pk.mean(), 1e-8))
+        vf[li, gi] = f_pk.var()
+        vp[li, gi] = p_pk.var()
     return {"traces": traces, "gs": gs, "lrs": lrs, "pf": pf, "lp": lp, "vf": vf, "vp": vp}
 
 
@@ -519,38 +640,59 @@ def _select_nodes(sc: np.ndarray, k: int, mode: str, seed: int = 0) -> np.ndarra
 
 
 def run_fig5_heterogeneity(data: Dict[str, np.ndarray]) -> Dict[str, object]:
-    """Fig. 5A-D: Chimeric-like coexistence under heterogeneous regional LR."""
+    """Fig. 5A-D: Chimeric-like coexistence under heterogeneous regional LR (batched)."""
     sc = data["sc"]
     n = sc.shape[0]
-    sw_base = run_hdmf_once(sc, g_val=3.55, lr=100.0, sim_len_ms=10000.0, dt=0.4, tavg_period=20.0)
-    as_base = run_hdmf_once(sc, g_val=3.55, lr=1500.0, sim_len_ms=10000.0, dt=0.4, tavg_period=20.0)
-    f_sw, p_sw = _peak_freq_power(sw_base["r_e"][200:], fs=50.0)
-    f_as, p_as = _peak_freq_power(as_base["r_e"][200:], fs=50.0)
+    row_sum = sc.sum(axis=1)
+    ic_5 = _make_ic(n, j_init=0.75 * 3.55 * row_sum + 1.0, seed=42)
+
+    sel_ex = _select_nodes(sc, 9, "STR")
+    lr_ex = np.full(n, 100.0); lr_ex[sel_ex] = 1500.0
+    lr_base = np.vstack([np.full(n, 100.0), np.full(n, 1500.0), lr_ex])
+    tj_base = tau_decay_from_lr(lr_base)
+    ns_b = build_hdmf_mosaic(sc, g_val=3.55, lr=100.0, dt=0.4, tavg_period=20.0)
+    sw_b = _run_sweep_cpu_or_gpu(
+        ns_b, 25000, params={"model.lr_j": lr_base, "model.tau_j": tj_base},
+        ic0=ic_5, monitor_period=50, n_workers=3, device="cpu",
+    )
+    re_b, _, _ = _extract_rates_from_sweep(sw_b.tavg["ctx"], sc, 3.55)
+    t_b_ms = np.arange(re_b.shape[1], dtype=np.float64) * 20.0
+    sw_base = {"t_ms": t_b_ms, "r_e": re_b[0]}
+    as_base = {"t_ms": t_b_ms, "r_e": re_b[1]}
+    f_sw, p_sw = _peak_freq_power(re_b[0, 200:], fs=50.0)
+    f_as, p_as = _peak_freq_power(re_b[1, 200:], fs=50.0)
+    f_ex, p_ex = _peak_freq_power(re_b[2, 200:], fs=50.0)
     mu_sw, mu_as = float(f_sw.mean()), float(f_as.mean())
     denom = max(abs(mu_as - mu_sw), 1e-3)
 
-    # Example B: 9 STR nodes set to high LR inside SW background
-    sel_ex = _select_nodes(sc, 9, "STR")
-    lr_ex = np.full(n, 100.0); lr_ex[sel_ex] = 1500.0
-    ex_run = run_hdmf_once(sc, g_val=3.55, lr=lr_ex, sim_len_ms=10000.0, dt=0.4, tavg_period=20.0)
-    f_ex, p_ex = _peak_freq_power(ex_run["r_e"][200:], fs=50.0)
-
     ks = [9, 10, 66, 81]
-    rti_a2s, rti_s2a = {}, {}
+    lr_rows, meta = [], []
     for mode in ("STR", "S-CORE", "RANDOM"):
-        rti_a2s[mode], rti_s2a[mode] = [], []
         for k in ks:
             idx = _select_nodes(sc, k, mode, seed=k)
             lr1 = np.full(n, 1500.0); lr1[idx] = 100.0
-            r1 = run_hdmf_once(sc, g_val=3.55, lr=lr1, sim_len_ms=8000.0, dt=0.5, tavg_period=20.0)
-            f1, _ = _peak_freq_power(r1["r_e"][160:], fs=50.0)
-            rti_a2s[mode].append((np.clip(2.0 * (f1[idx] - mu_sw) / denom - 1.0, -1.0, 1.0),
-                                  np.clip(2.0 * (f1[np.setdiff1d(np.arange(n), idx)] - mu_sw) / denom - 1.0, -1.0, 1.0)))
+            lr_rows.append(lr1); meta.append(("a2s", mode, idx))
             lr2 = np.full(n, 100.0); lr2[idx] = 1500.0
-            r2 = run_hdmf_once(sc, g_val=3.55, lr=lr2, sim_len_ms=8000.0, dt=0.5, tavg_period=20.0)
-            f2, _ = _peak_freq_power(r2["r_e"][160:], fs=50.0)
-            rti_s2a[mode].append((np.clip(2.0 * (f2[idx] - mu_sw) / denom - 1.0, -1.0, 1.0),
-                                  np.clip(2.0 * (f2[np.setdiff1d(np.arange(n), idx)] - mu_sw) / denom - 1.0, -1.0, 1.0)))
+            lr_rows.append(lr2); meta.append(("s2a", mode, idx))
+    lr_mat = np.asarray(lr_rows, dtype=np.float64)
+    tj_mat = tau_decay_from_lr(lr_mat)
+    ns_r = build_hdmf_mosaic(sc, g_val=3.55, lr=100.0, dt=0.5, tavg_period=20.0)
+    sw_r = _run_sweep_cpu_or_gpu(
+        ns_r, 16000, params={"model.lr_j": lr_mat, "model.tau_j": tj_mat},
+        ic0=ic_5, monitor_period=40, n_workers=16, device="cpu",
+    )
+    re_r, _, _ = _extract_rates_from_sweep(sw_r.tavg["ctx"], sc, 3.55)
+
+    rti_a2s: Dict[str, List[Tuple[np.ndarray, np.ndarray]]] = {m: [] for m in ("STR", "S-CORE", "RANDOM")}
+    rti_s2a: Dict[str, List[Tuple[np.ndarray, np.ndarray]]] = {m: [] for m in ("STR", "S-CORE", "RANDOM")}
+    for i, (direction, mode, idx) in enumerate(meta):
+        f_i, _ = _peak_freq_power(re_r[i, 160:], fs=50.0)
+        comp = np.setdiff1d(np.arange(n), idx)
+        pair = (
+            np.clip(2.0 * (f_i[idx] - mu_sw) / denom - 1.0, -1.0, 1.0),
+            np.clip(2.0 * (f_i[comp] - mu_sw) / denom - 1.0, -1.0, 1.0),
+        )
+        (rti_a2s if direction == "a2s" else rti_s2a)[mode].append(pair)
     return {
         "sw_base": sw_base, "as_base": as_base,
         "f_sw": f_sw, "p_sw": p_sw, "f_as": f_as, "p_as": p_as,
@@ -559,32 +701,70 @@ def run_fig5_heterogeneity(data: Dict[str, np.ndarray]) -> Dict[str, object]:
     }
 
 
-def _eval_fc_fcd(bold_raw: np.ndarray, emp_fc: np.ndarray, emp_fcd: np.ndarray) -> Tuple[float, float, np.ndarray, np.ndarray]:
-    b_filt = filter_bold_bandpass(bold_raw[8:], tr_s=2.0)
+def _eval_fc_fcd(
+    bold_raw: np.ndarray,
+    emp_fc: np.ndarray,
+    emp_fcd: np.ndarray,
+    *,
+    burn_trs: int = 10,
+    win: int = 30,
+) -> Tuple[float, float, np.ndarray, np.ndarray]:
+    b_filt = filter_bold_bandpass(bold_raw[burn_trs:], tr_s=2.0)
     fc = fcd_analyzer.compute_fc(b_filt, method="pearson", diag=0.0)
     fc = np.nan_to_num(fc, nan=0.0)
     iu = np.triu_indices(fc.shape[0], k=1)
     r_fc = float(stats.pearsonr(fc[iu], emp_fc[iu]).statistic) if np.std(fc[iu]) > 0 else 0.0
-    fcd_v = compute_fcd_vec(b_filt, win=12, overlap=11)
+    fcd_v = compute_fcd_vec(b_filt, win=win, overlap=win - 1)
     ks = float(stats.ks_2samp(fcd_v, emp_fcd).statistic) if len(fcd_v) > 2 else 1.0
     return r_fc, ks, fc, fcd_v
 
 
-def _sweep_fmri_grid(sc: np.ndarray, emp_fc: np.ndarray, emp_fcd: np.ndarray, is_hdmf: bool):
+def _sweep_fmri_grid(
+    sc: np.ndarray,
+    emp_fc: np.ndarray,
+    emp_fcd: np.ndarray,
+    is_hdmf: bool,
+    *,
+    sim_len_ms: float = 150000.0,
+    burn_trs: int = 10,
+    win: int = 30,
+    device: str = "vulkan:0",
+):
     gs = np.linspace(0.5, 3.5, 6)
     sec = np.logspace(-0.2, 2.5, 6) if is_hdmf else np.linspace(0.2, 1.0, 6)
+    row_sum = sc.sum(axis=1)
+    g_flat = np.repeat(gs, len(sec))
+    s_flat = np.tile(sec, len(gs))
+    nstep = int(round(sim_len_ms / 1.0))
+    if is_hdmf:
+        ns = build_hdmf_mosaic(sc, g_val=1.1, lr=0.8, dt=1.0, tavg_period=2000.0)
+        ic = _make_ic(sc.shape[0], j_init=0.75 * 1.1 * row_sum + 1.0, seed=0)
+        sw = _run_sweep_cpu_or_gpu(
+            ns, nstep,
+            params={"model.G": g_flat, "model.lr_j": s_flat, "model.tau_j": tau_decay_from_lr(s_flat)},
+            ic0=ic, monitor_period=2000, n_workers=16, device=device,
+        )
+    else:
+        ns = build_hdmf_mosaic(sc, g_val=1.0, alpha=0.7, with_plasticity=False, dt=1.0, tavg_period=2000.0)
+        ic = _make_ic(sc.shape[0], j_init=0.7 * 1.0 * row_sum + 1.0, seed=0)
+        jstat = s_flat[:, None] * g_flat[:, None] * row_sum[None, :] + 1.0
+        sw = _run_sweep_cpu_or_gpu(
+            ns, nstep,
+            params={"model.G": g_flat, "model.J_static": jstat},
+            ic0=ic, monitor_period=2000, n_workers=16, device=device,
+        )
+    arr = sw.tavg["ctx"]
+    re_all, _, _ = _extract_rates_from_sweep(arr, sc, g_flat)
     fc_mat = np.zeros((len(sec), len(gs)))
     ks_mat = np.zeros_like(fc_mat)
     pf_mat = np.zeros_like(fc_mat)
-    for si, sval in enumerate(sec):
-        for gi, gv in enumerate(gs):
-            kw = dict(g_val=float(gv), lr=float(sval)) if is_hdmf else dict(g_val=float(gv), alpha=float(sval), with_plasticity=False)
-            # 56 s at TR=2.0 s gives 28 TRs -> 20 post-burn-in TRs (>= 18 so bandpass runs consistently).
-            r = run_hdmf_once(sc, sim_len_ms=56000.0, dt=1.0, tavg_period=2000.0, **kw)
-            r_fc, ks, _, _ = _eval_fc_fcd(r["bold"], emp_fc, emp_fcd)
-            fc_mat[si, gi], ks_mat[si, gi] = r_fc, ks
-            f_pk, _ = _peak_freq_power(r["r_e"][8:], fs=0.5, max_hz=0.25)
-            pf_mat[si, gi] = f_pk.mean()
+    for idx in range(len(gs) * len(sec)):
+        gi, si = divmod(idx, len(sec))
+        bold = bold_from_vq(np.asarray(arr[idx, :, 3, :, 0], dtype=np.float64), np.asarray(arr[idx, :, 4, :, 0], dtype=np.float64))
+        r_fc, ks, _, _ = _eval_fc_fcd(bold, emp_fc, emp_fcd, burn_trs=burn_trs, win=win)
+        fc_mat[si, gi], ks_mat[si, gi] = r_fc, ks
+        f_pk, _ = _peak_freq_power(re_all[idx, burn_trs:], fs=0.5, max_hz=0.25)
+        pf_mat[si, gi] = f_pk.mean()
     return gs, sec, fc_mat, ks_mat, pf_mat
 
 
@@ -605,19 +785,32 @@ def _overlap_curves(fc_m: np.ndarray, ks_m: np.ndarray) -> Tuple[np.ndarray, np.
 
 
 def run_fig6_fmri_fit(data: Dict[str, np.ndarray]) -> Dict[str, object]:
-    """Fig. 6A-F & Supp. Fig. S7: FC/FCD fitting against empirical AAL-90 cohort."""
+    """Fig. 6A-F & Supp. Fig. S7: Batched ``150 s`` FC/FCD fit (``130 s`` post-burn-in, ``win=30`` TR = 60 s)."""
     sc, emp_fc, emp_fcd = data["sc"], data["emp_fc"], data["emp_fcd_vec"]
-    g_h, lr_h, fc_h, ks_h, pf_h = _sweep_fmri_grid(sc, emp_fc, emp_fcd, True)
-    g_d, al_d, fc_d, ks_d, _ = _sweep_fmri_grid(sc, emp_fc, emp_fcd, False)
+    row_sum = sc.sum(axis=1)
+    sim_len_ms, burn_trs, win = 150000.0, 10, 30
+    device = "vulkan:0"
+    g_h, lr_h, fc_h, ks_h, pf_h = _sweep_fmri_grid(sc, emp_fc, emp_fcd, True, sim_len_ms=sim_len_ms, burn_trs=burn_trs, win=win, device=device)
+    g_d, al_d, fc_d, ks_d, _ = _sweep_fmri_grid(sc, emp_fc, emp_fcd, False, sim_len_ms=sim_len_ms, burn_trs=burn_trs, win=win, device=device)
+
     seeds = list(range(10))
+    nstep = int(round(sim_len_ms / 1.0))
+    ns_d = build_hdmf_mosaic(sc, g_val=1.0, alpha=0.7, with_plasticity=False, dt=1.0, tavg_period=2000.0)
+    ic_d = _make_ic(sc.shape[0], j_init=0.7 * 1.0 * row_sum + 1.0, seed=0)
+    sw_d = _run_sweep_cpu_or_gpu(ns_d, nstep, seeds=seeds, ic0=ic_d, monitor_period=2000, n_workers=10, device=device)
+
+    ns_h = build_hdmf_mosaic(sc, g_val=1.1, lr=0.8, dt=1.0, tavg_period=2000.0)
+    ic_h = _make_ic(sc.shape[0], j_init=0.75 * 1.1 * row_sum + 1.0, seed=0)
+    sw_h = _run_sweep_cpu_or_gpu(ns_h, nstep, seeds=seeds, ic0=ic_h, monitor_period=2000, n_workers=10, device=device)
+
     seed_fc_d, seed_ks_d, seed_fc_h, seed_ks_h = [], [], [], []
     pooled_fcd_d, pooled_fcd_h = [], []
     last_fc_d = last_fc_h = None
-    for sd in seeds:
-        rd = run_hdmf_once(sc, g_val=1.0, alpha=0.7, with_plasticity=False, sim_len_ms=72000.0, dt=1.0, tavg_period=2000.0, seed=sd)
-        rh = run_hdmf_once(sc, g_val=1.1, lr=0.8, sim_len_ms=72000.0, dt=1.0, tavg_period=2000.0, seed=sd)
-        rfd, ksd, fcd_mat, fcd_vd = _eval_fc_fcd(rd["bold"], emp_fc, emp_fcd)
-        rfh, ksh, fch_mat, fcd_vh = _eval_fc_fcd(rh["bold"], emp_fc, emp_fcd)
+    for i in range(len(seeds)):
+        bd = bold_from_vq(np.asarray(sw_d.tavg["ctx"][i, :, 3, :, 0], dtype=np.float64), np.asarray(sw_d.tavg["ctx"][i, :, 4, :, 0], dtype=np.float64))
+        bh = bold_from_vq(np.asarray(sw_h.tavg["ctx"][i, :, 3, :, 0], dtype=np.float64), np.asarray(sw_h.tavg["ctx"][i, :, 4, :, 0], dtype=np.float64))
+        rfd, ksd, fcd_mat, fcd_vd = _eval_fc_fcd(bd, emp_fc, emp_fcd, burn_trs=burn_trs, win=win)
+        rfh, ksh, fch_mat, fcd_vh = _eval_fc_fcd(bh, emp_fc, emp_fcd, burn_trs=burn_trs, win=win)
         seed_fc_d.append(rfd); seed_ks_d.append(ksd)
         seed_fc_h.append(rfh); seed_ks_h.append(ksh)
         pooled_fcd_d.append(fcd_vd); pooled_fcd_h.append(fcd_vh)
@@ -630,27 +823,49 @@ def run_fig6_fmri_fit(data: Dict[str, np.ndarray]) -> Dict[str, object]:
         "seed_fc_h": np.array(seed_fc_h), "seed_ks_h": np.array(seed_ks_h),
         "dmf_fc": last_fc_d, "hdmf_fc": last_fc_h,
         "dmf_fcd": np.concatenate(pooled_fcd_d), "hdmf_fcd": np.concatenate(pooled_fcd_h),
+        "sim_len_s": sim_len_ms / 1000.0, "win_trs": win,
     }
 
 
 def run_supplemental_experiments(data: Dict[str, np.ndarray]) -> Dict[str, object]:
-    """Supp. Figs. S1, S2, S4, S6, S8."""
+    """Supp. Figs. S1, S2, S4, S6, S8 (batched via ``backend.sweep``)."""
     sc = data["sc"]
-    # S1: alternative target rates (LR=35, 20 s horizon, with_decay=True; exhibits oscillatory tracking & decay-balance lag)
-    s1 = {rho: run_hdmf_once(sc, g_val=2.5, lr=35.0, obj_rate=rho, sim_len_ms=20000.0, dt=0.4, tavg_period=40.0)
-          for rho in (1.5, 5.0, 6.88)}
-    # S2: with vs without decay (20 s horizon at LR=3.5)
-    s2_with = run_hdmf_once(sc, g_val=2.5, lr=3.5, with_decay=True, sim_len_ms=20000.0, dt=0.4, tavg_period=40.0)
-    s2_no = run_hdmf_once(sc, g_val=2.5, lr=3.5, with_decay=False, sim_len_ms=20000.0, dt=0.4, tavg_period=40.0)
-    # S4: positive-mean OU dynamic gain comparing HDMF vs Static DMF under the same trajectory
-    s4 = run_hdmf_once(
+    n = sc.shape[0]
+    row_sum = sc.sum(axis=1)
+    # S1: alternative target rates (LR=35, 20 s horizon, with_decay=True; batched)
+    rhos_s1 = np.array([1.5, 5.0, 6.88], dtype=np.float64)
+    ic_s1 = _make_ic(n, j_init=0.75 * 2.5 * row_sum + 1.0, seed=42)
+    ns_s1 = build_hdmf_mosaic(sc, g_val=2.5, lr=35.0, dt=0.5, tavg_period=40.0)
+    sw_s1 = _run_sweep_cpu_or_gpu(ns_s1, 40000, params={"model.obj_rate": rhos_s1}, ic0=ic_s1, monitor_period=80, n_workers=3, device="cpu")
+    re_s1, _, _ = _extract_rates_from_sweep(sw_s1.tavg["ctx"], sc, 2.5)
+    t_s1 = np.arange(re_s1.shape[1], dtype=np.float64) * 40.0
+    s1 = {float(rho): {"t_ms": t_s1, "r_e": re_s1[i]} for i, rho in enumerate(rhos_s1)}
+
+    # S2: with vs without decay (20 s horizon at LR=3.5; batched)
+    ns_s2 = build_hdmf_mosaic(sc, g_val=2.5, lr=3.5, dt=0.5, tavg_period=40.0)
+    sw_s2 = _run_sweep_cpu_or_gpu(ns_s2, 40000, params={"model.with_decay": np.array([1.0, 0.0])}, ic0=ic_s1, monitor_period=80, n_workers=2, device="cpu")
+    re_s2, _, _ = _extract_rates_from_sweep(sw_s2.tavg["ctx"], sc, 2.5)
+    t_s2 = np.arange(re_s2.shape[1], dtype=np.float64) * 40.0
+    s2_with = {"t_ms": t_s2, "r_e": re_s2[0]}
+    s2_no = {"t_ms": t_s2, "r_e": re_s2[1]}
+
+    # S4: independent per-node OU dynamic gain comparing HDMF vs Static DMF (same seed; batched)
+    ic_s4 = _make_ic(n, j_init=0.75 * 2.55 * row_sum + 1.0, seed=42, wg_init=0.25)
+    ns_s4 = build_hdmf_mosaic(
         sc, g_val=2.55, lr=35.0, d_rec=data["receptor_5ht2a"],
-        use_dyn_gain=True, wg_mean=0.25, sigma_wg=0.004, sim_len_ms=16000.0, dt=0.4, tavg_period=40.0, seed=42,
+        use_dyn_gain=True, wg_mean=0.25, sigma_wg=0.004, dt=0.5, tavg_period=40.0, seed=42,
     )
-    s4_sta = run_hdmf_once(
-        sc, g_val=2.55, with_plasticity=False, d_rec=data["receptor_5ht2a"],
-        use_dyn_gain=True, wg_mean=0.25, sigma_wg=0.004, sim_len_ms=16000.0, dt=0.4, tavg_period=40.0, seed=42,
+    sw_s4 = _run_sweep_cpu_or_gpu(
+        ns_s4, 32000, params={"model.with_plasticity": np.array([1.0, 0.0])},
+        ic0=ic_s4, monitor_period=80, n_workers=2, device="cpu",
     )
+    j_s4_arr = np.broadcast_to((0.75 * 2.55 * row_sum + 1.0)[None, :], (2, n))
+    re_s4_h, _, _ = _extract_rates_from_sweep(sw_s4.tavg["ctx"][:1], sc, 2.55, d_rec=data["receptor_5ht2a"], use_dyn_gain=True)
+    re_s4_s, _, _ = _extract_rates_from_sweep(sw_s4.tavg["ctx"][1:2], sc, 2.55, j_override=j_s4_arr[:1], d_rec=data["receptor_5ht2a"], use_dyn_gain=True)
+    t_s4 = np.arange(re_s4_h.shape[1], dtype=np.float64) * 40.0
+    wg_s4 = np.asarray(sw_s4.tavg["ctx"][0, :, 5, :, 0], dtype=np.float64)
+    s4 = {"t_ms": t_s4, "r_e": re_s4_h[0], "wgain_dyn": wg_s4}
+    s4_sta = {"t_ms": t_s4, "r_e": re_s4_s[0], "wgain_dyn": np.asarray(sw_s4.tavg["ctx"][1, :, 5, :, 0], dtype=np.float64)}
     # S6: alternative 68-region connectome calibration
     conn68 = Connectivity.from_file("connectivity_68.zip"); conn68.configure()
     w68 = np.array(conn68.weights, dtype=np.float64); np.fill_diagonal(w68, 0.0)
@@ -970,7 +1185,9 @@ def plot_fig6f_fcd_hist(res: Dict[str, object]) -> plt.Figure:
     ax.hist(res["dmf_fcd"], bins=bins, density=True, alpha=0.55, color="#1b9e77", label=f"DMF (KS={ks_d:.3f})")
     ax.hist(res["hdmf_fcd"], bins=bins, density=True, alpha=0.55, color="#e6ab02", label=f"HDMF (KS={ks_h:.3f})")
     ax.set_xlabel("FCD Values"); ax.set_ylabel("Density")
-    ax.set_title("Mindlin et al. (2026) Fig. 6F — Pooled FCD Distributions (Short-TR Demo)", fontweight="bold")
+    sim_s = res.get("sim_len_s", 120.0)
+    win_trs = res.get("win_trs", 30)
+    ax.set_title(f"Mindlin et al. (2026) Fig. 6F — Pooled FCD ({sim_s:.0f} s, win={win_trs} TR = {win_trs*2} s)", fontweight="bold")
     ax.legend(frameon=False, loc="upper left"); fig.tight_layout()
     return fig
 
@@ -997,11 +1214,15 @@ def plot_supplemental_figs(supp: Dict[str, object]) -> plt.Figure:
     ax.plot(t4, supp["s4_sta"]["r_e"].mean(axis=1), color="#1b9e77", lw=1.0, ls="--", label="Static DMF (same OU)")
     ax.axhline(3.44, ls=":", color="#444")
     ax2 = ax.twinx()
-    ax2.plot(t4, supp["s4"]["wgain_dyn"].mean(axis=1), color="#d95f02", lw=0.9, alpha=0.8, label=r"$w_{\mathrm{gain}}(t)$ OU")
-    ax2.set_ylabel(r"$w_{\mathrm{gain}}(t)$", color="#d95f02", fontsize=8)
-    ax.set_title("S4  Dynamic OU Neuromodulation"); ax.set_xlabel("Time (s)")
+    wg_s4 = supp["s4"]["wgain_dyn"]
+    wg_mean = wg_s4.mean(axis=1)
+    wg_sd = wg_s4.std(axis=1)
+    ax2.fill_between(t4, wg_mean - wg_sd, wg_mean + wg_sd, color="#d95f02", alpha=0.14, label=f"per-node ±1 SD ({wg_s4.std():.3f})")
+    ax2.plot(t4, wg_mean, color="#d95f02", lw=1.0, alpha=0.9, label=f"90-node mean (std={wg_mean.std():.4f})")
+    ax2.set_ylabel(r"Per-node OU $w_{\mathrm{gain}}(t)$", color="#d95f02", fontsize=7.8)
+    ax.set_title("S4  Per-Node OU Neuromodulation"); ax.set_xlabel("Time (s)")
     h1, l1 = ax.get_legend_handles_labels(); h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=2, fontsize=6.5, frameon=True, facecolor="white", framealpha=0.95)
+    ax.legend(h1 + h2, l1 + l2, loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=2, fontsize=6.2, frameon=True, facecolor="white", framealpha=0.95)
 
     ax = axes[1, 0]
     im = ax.pcolormesh(supp["lrs68"], supp["taus68"], supp["mm68"], cmap="seismic", vmin=-100, vmax=100, shading="auto")

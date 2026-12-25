@@ -295,7 +295,7 @@ def run_fig1_parity_and_bold(dataset: Dict[str, object]) -> Dict[str, object]:
             initial_conditions=ic_379.copy(), backend=bk, scientific_profile="classic_compat",
         ).configure()
         t0 = time.perf_counter()
-        (t_arr, d_arr), = sim.run(simulation_length=10000.0)
+        (t_arr, d_arr), = sim.run(simulation_length=5000.0)
         rww_det[bk] = (t_arr, d_arr[:, 0, :40, 0], time.perf_counter() - t0)
     err_379 = float(np.max(np.abs(rww_det["python"][1] - rww_det["cpp"][1])))
 
@@ -312,7 +312,7 @@ def run_fig1_parity_and_bold(dataset: Dict[str, object]) -> Dict[str, object]:
             monitors=(monitors.Bold(period=2000.0),),
             initial_conditions=ic_68.copy(), backend=bk, scientific_profile="classic_compat",
         ).configure()
-        (tb, db), = sim.run(simulation_length=60000.0)
+        (tb, db), = sim.run(simulation_length=30000.0)
         bold_hrf[bk] = (tb / 1000.0, db[:, 0, :24, 0])
     err_bold = float(np.max(np.abs(bold_hrf["python"][1] - bold_hrf["cpp"][1])))
 
@@ -344,7 +344,7 @@ def run_fig1_parity_and_bold(dataset: Dict[str, object]) -> Dict[str, object]:
         )
         sn_st.projections = [intra(sn_st, "S_e", 0, weights=dataset["sc_68"],
                                    lengths=np.zeros((n68, n68)), cv=1e6, coupling=MosaicLinear(a=1.0))]
-        ms_st = MosaicSimulator(nets=NetworkSet(subnets=[sn_st]).configure(), simulation_length=60000.0, backend=bk)
+        ms_st = MosaicSimulator(nets=NetworkSet(subnets=[sn_st]).configure(), simulation_length=30000.0, backend=bk)
         ms_st.run(initial_conditions=[np.full((2, n68, 1), 0.08)])
         ts = np.asarray(sn_st.monitors[0].times, dtype=np.float64) / 1000.0
         ds = np.asarray(sn_st.monitors[0].samples, dtype=np.float64)[:, 0, :20, 0]
@@ -490,12 +490,12 @@ def run_fig2_benchmarks_and_scaling(dataset: Dict[str, object]) -> Dict[str, obj
                   np.full((2, 1, n68, 1), 0.1))
 
     cases = [
-        ("RWW\n(379 ROIs, 5s, dt=0.1)", models.ReducedWongWang(), conn_379, monitors.TemporalAverage(period=10.0),
-         5000.0, 0.1, np.full((2, 1, 379, 1), 0.1), 6.3),
-        ("Zerlaut-1\n(379 ROIs, 2s, dt=0.1)", models.ZerlautAdaptationFirstOrder(), conn_379,
-         monitors.TemporalAverage(period=10.0), 2000.0, 0.1, np.zeros((2, 5, 379, 1)), 20.8),
-        ("RWW+BOLD\n(68 ROIs, 30s, dt=0.2)", models.ReducedWongWang(), conn_68,
-         monitors.Bold(period=2000.0), 30000.0, 0.2, np.full((2, 1, n68, 1), 0.1), 56.9),
+        ("RWW\n(379 ROIs, 1.5s, dt=0.1)", models.ReducedWongWang(), conn_379, monitors.TemporalAverage(period=10.0),
+         1500.0, 0.1, np.full((2, 1, 379, 1), 0.1), 6.3),
+        ("Zerlaut-1\n(379 ROIs, 0.8s, dt=0.1)", models.ZerlautAdaptationFirstOrder(), conn_379,
+         monitors.TemporalAverage(period=10.0), 800.0, 0.1, np.zeros((2, 5, 379, 1)), 20.8),
+        ("RWW+BOLD\n(68 ROIs, 10s, dt=0.2)", models.ReducedWongWang(), conn_68,
+         monitors.Bold(period=2000.0), 10000.0, 0.2, np.full((2, 1, n68, 1), 0.1), 56.9),
     ]
     rows = []
     for label, mdl, conn, mon, sim_ms, dt, ic, paper_x in cases:
@@ -506,16 +506,16 @@ def run_fig2_benchmarks_and_scaling(dataset: Dict[str, object]) -> Dict[str, obj
                      "paper_speedup": paper_x})
 
     # O(N^2) scaling across parcellation sizes
-    sizes = [68, 140, 220, 300, 379]
+    sizes = [68, 160, 260, 379]
     n_py, n_cpp = [], []
     for sz in sizes:
         sc = dataset["sc_379"][:sz, :sz]
         c_sz = _make_conn(sc)
         ic_sz = np.full((2, 1, sz, 1), 0.1)
         n_py.append(_time_sim(models.ReducedWongWang(), c_sz, monitors.TemporalAverage(period=10.0),
-                              2000.0, 0.2, "python", ic_sz))
+                              600.0, 0.2, "python", ic_sz))
         n_cpp.append(_time_sim(models.ReducedWongWang(), c_sz, monitors.TemporalAverage(period=10.0),
-                               2000.0, 0.2, "cpp", ic_sz))
+                               600.0, 0.2, "cpp", ic_sz))
 
     return {
         "rows": rows,
@@ -616,7 +616,7 @@ def run_fig3_zerlaut_adex(dataset: Dict[str, object]) -> Dict[str, object]:
             monitors=(monitors.TemporalAverage(period=10.0),),
             initial_conditions=ic_z.copy(), backend=bk, scientific_profile="classic_compat",
         ).configure()
-        (tz, dz), = sim.run(simulation_length=3000.0)
+        (tz, dz), = sim.run(simulation_length=1500.0)
         z_whole[bk] = (tz, dz[:, 0, ::6, 0])
     err_z = float(np.max(np.abs(z_whole["python"][1] - z_whole["cpp"][1])))
 
@@ -669,7 +669,7 @@ def plot_fig3_zerlaut_adex(res: Dict[str, object]) -> plt.Figure:
         ttl = (f"A. Zerlaut-1 379-ROI {lbl}" if col == 0
                else f"B. Zerlaut-1 379-ROI {lbl} (max|diff|={res['err_z']:.2e})")
         ax.set_title(ttl, fontsize=10.0, fontweight="bold")
-        ax.set_xlabel("Time (ms) — 3s tonic demo (paper uses 10s)")
+        ax.set_xlabel("Time (ms) — 1.5s tonic demo (paper uses 10s)")
         ax.set_ylabel("E firing rate (kHz; 1 kHz = 1000 Hz)")
         ax.grid(alpha=0.25)
 
@@ -853,56 +853,103 @@ def run_fig5_fic_and_lsd_5ht2a(dataset: Dict[str, object]) -> Dict[str, object]:
     ee_rates = np.array([_rww_ei_max_rate(sc, g, np.ones(n)) for g in g_fic])
     fic_rates = np.array([_rww_ei_max_rate(sc, g, balance_fic_analytical(sc, g)) for g in g_fic])
 
-    # Self-consistent reference Placebo (G*=1.8, s=0) and LSD (G*=1.8, s*=0.20) proxies
+    # Parallel OpenMP batch sweep for all Fig. 10 BOLD runs (96 s @ dt=1.0 ms)
     g_true, s_true = 1.8, 0.20
-    j_star = balance_fic_analytical(sc, g_true)
-    b_plac_ref = _sim_receptor_bold(sc, rec, g_true, 0.0, j_star, seed=101, sim_ms=96000.0)
-    b_lsd_ref = _sim_receptor_bold(sc, rec, g_true, s_true, j_star, seed=202, sim_ms=96000.0)
-    fc_plac_ref = compute_fc(b_plac_ref)[tril]
-    _, fcd_plac_ref = compute_ph_fcd(b_plac_ref, discard_offset=4)
-    _, fcd_lsd_ref = compute_ph_fcd(b_lsd_ref, discard_offset=4)
-
-    # Fig. 10a: Placebo fitting across G in [0.2, 2.5] using common random numbers (fixed seed=300)
     g_fit = np.linspace(0.2, 2.5, 13)
-    fc_fit, fcd_fit = [], []
-    for g in g_fit:
-        jg = balance_fic_analytical(sc, float(g))
-        bg = _sim_receptor_bold(sc, rec, float(g), 0.0, jg, seed=300, sim_ms=96000.0)
-        fc_sim = compute_fc(bg)[tril]
-        _, fcd_sim = compute_ph_fcd(bg, discard_offset=4)
-        fc_fit.append(float(stats.pearsonr(fc_sim, fc_plac_ref).statistic))
-        fcd_fit.append(fcd_ks_distance(fcd_sim, fcd_plac_ref))
-
-    # Fig. 10b: LSD 5-HT2A gain sweep s in [0.0, 0.40] pooled across 5 seeds per s-value
-    # (reducing finite-sample FCD KS variance so the sweep recovers target s_true=0.20 cleanly).
     s_grid = np.linspace(0.0, 0.40, 17)
     n_pool = 5
-    ks_vs_plac, ks_vs_lsd = [], []
-    fcd_plac_pool = np.concatenate([
-        compute_ph_fcd(_sim_receptor_bold(sc, rec, g_true, 0.0, j_star, seed=101 + p, sim_ms=96000.0), discard_offset=4)[1]
-        for p in range(n_pool)
-    ])
-    fcd_lsd_pool = np.concatenate([
-        compute_ph_fcd(_sim_receptor_bold(sc, rec, g_true, s_true, j_star, seed=202 + p, sim_ms=96000.0), discard_offset=4)[1]
-        for p in range(n_pool)
-    ])
+    n_subj = 10
+    j_star = balance_fic_analytical(sc, g_true)
+    j_fit = np.stack([balance_fic_analytical(sc, float(g)) for g in g_fit], axis=0)
+
+    # Build one unified (G, s_gain, J_i, seed) batch executed via backend.sweep(cpu-openmp)
+    g_list: List[float] = []
+    s_list: List[float] = []
+    j_list: List[np.ndarray] = []
+    seed_list: List[int] = []
+
+    # 0..n_pool-1: Placebo reference pool; n_pool..2*n_pool-1: LSD reference pool
+    off_plac_ref = 0
+    for p in range(n_pool):
+        g_list.append(g_true); s_list.append(0.0); j_list.append(j_star); seed_list.append(101 + p)
+    off_lsd_ref = len(g_list)
+    for p in range(n_pool):
+        g_list.append(g_true); s_list.append(s_true); j_list.append(j_star); seed_list.append(202 + p)
+    # Placebo G* sweep (multi-seed pool matching Panel C to eliminate single-seed FCD KS spike!)
+    off_g_fit = len(g_list)
+    for g_val, jg in zip(g_fit, j_fit):
+        for p in range(n_pool):
+            g_list.append(float(g_val)); s_list.append(0.0); j_list.append(jg); seed_list.append(300 + p)
+    # LSD s* sweep (multi-seed pool)
+    off_s_fit = len(g_list)
     for s_val in s_grid:
-        fcd_s_pool = np.concatenate([
-            compute_ph_fcd(_sim_receptor_bold(sc, rec, g_true, float(s_val), j_star, seed=400 + p, sim_ms=96000.0), discard_offset=4)[1]
-            for p in range(n_pool)
-        ])
+        for p in range(n_pool):
+            g_list.append(g_true); s_list.append(float(s_val)); j_list.append(j_star); seed_list.append(400 + p)
+    # Virtual participants (10 Placebo + 10 LSD)
+    off_hist_plac = len(g_list)
+    for p in range(n_subj):
+        g_list.append(g_true); s_list.append(0.0); j_list.append(j_star); seed_list.append(500 + p)
+    off_hist_lsd = len(g_list)
+    for p in range(n_subj):
+        g_list.append(g_true); s_list.append(s_true); j_list.append(j_star); seed_list.append(600 + p)
+
+    mdl_sw = ReceptorModulatedBEIExpr(
+        G=np.array([g_true]), J_i=j_star.copy(), s_gain=np.array([0.0]), receptor=rec.copy()
+    )
+    nsig = np.array([0.5 * (0.01) ** 2, 0.5 * (0.01) ** 2])
+    sn_sw = Subnetwork(
+        name="bei", model=mdl_sw,
+        scheme=integrators.EulerStochastic(dt=1.0, noise=noise.Additive(nsig=nsig)),
+        nnodes=n,
+    )
+    sn_sw.projections = [intra(sn_sw, "S_e", 0, weights=sc, lengths=np.zeros((n, n)),
+                               cv=1e6, coupling=MosaicLinear(a=1.0))]
+    ns_sw = NetworkSet(subnets=[sn_sw]).configure()
+    from tvb.simulator.backend import cpp as _cpp_mod
+    sw_dev = "cpu-openmp"
+    for _d in _cpp_mod.available_sweep_devices():
+        if getattr(_d, "id", "").startswith("vulkan:") and getattr(_d, "is_hardware_gpu", False):
+            sw_dev = str(_d.id)
+            break
+    sw_all = backend.sweep(
+        ns_sw, 96000,
+        params={
+            "bei.G": np.asarray(g_list, dtype=np.float64),
+            "bei.s_gain": np.asarray(s_list, dtype=np.float64),
+            "bei.J_i": np.stack(j_list, axis=0),
+        },
+        grid=False,
+        noise_seeds=seed_list,
+        monitors=[monitors.Bold(period=1500.0, variables_of_interest=np.array([0]))],
+        initial_states=[np.full((2, n, 1), 0.10)],
+        device=sw_dev,
+    )
+    bold_all = np.asarray(sw_all.bold["bei"], dtype=np.float64)[:, 8:, 0, :, 0]  # (B, T, N)
+
+    fcd_plac_pool = np.concatenate([compute_ph_fcd(bold_all[off_plac_ref + p], discard_offset=4)[1] for p in range(n_pool)])
+    fcd_lsd_pool = np.concatenate([compute_ph_fcd(bold_all[off_lsd_ref + p], discard_offset=4)[1] for p in range(n_pool)])
+    fc_plac_ref_mat = np.mean([compute_fc(bold_all[off_plac_ref + p])[tril] for p in range(n_pool)], axis=0)
+
+    # Fig. 10a: Placebo fitting across G in [0.2, 2.5] pooled across n_pool=5 seeds
+    fc_fit, fcd_fit = [], []
+    for gi in range(len(g_fit)):
+        base = off_g_fit + gi * n_pool
+        fcd_g_pool = np.concatenate([compute_ph_fcd(bold_all[base + p], discard_offset=4)[1] for p in range(n_pool)])
+        fc_g_mean = np.mean([compute_fc(bold_all[base + p])[tril] for p in range(n_pool)], axis=0)
+        fc_fit.append(float(stats.pearsonr(fc_g_mean, fc_plac_ref_mat).statistic))
+        fcd_fit.append(fcd_ks_distance(fcd_g_pool, fcd_plac_pool))
+
+    # Fig. 10b: LSD 5-HT2A gain sweep s in [0.0, 0.40] pooled across n_pool=5 seeds
+    ks_vs_plac, ks_vs_lsd = [], []
+    for si in range(len(s_grid)):
+        base = off_s_fit + si * n_pool
+        fcd_s_pool = np.concatenate([compute_ph_fcd(bold_all[base + p], discard_offset=4)[1] for p in range(n_pool)])
         ks_vs_plac.append(fcd_ks_distance(fcd_s_pool, fcd_plac_pool))
         ks_vs_lsd.append(fcd_ks_distance(fcd_s_pool, fcd_lsd_pool))
 
-    # Fig. 10c: FCD histograms across 10 virtual participants per condition (longer BOLD for smoother FCD)
-    hist_plac, hist_lsd = [], []
-    for p in range(10):
-        _, fp = compute_ph_fcd(_sim_receptor_bold(sc, rec, g_true, 0.0, j_star, seed=500 + p, sim_ms=96000.0),
-                               discard_offset=4)
-        _, fl = compute_ph_fcd(_sim_receptor_bold(sc, rec, g_true, s_true, j_star, seed=600 + p, sim_ms=96000.0),
-                               discard_offset=4)
-        hist_plac.append(fp)
-        hist_lsd.append(fl)
+    # Fig. 10c: FCD histograms across 10 virtual participants per condition
+    hist_plac = [compute_ph_fcd(bold_all[off_hist_plac + p], discard_offset=4)[1] for p in range(n_subj)]
+    hist_lsd = [compute_ph_fcd(bold_all[off_hist_lsd + p], discard_offset=4)[1] for p in range(n_subj)]
 
     return {
         "g_fic": g_fic, "ee_rates": ee_rates, "fic_rates": fic_rates,
@@ -920,8 +967,8 @@ def plot_fig5_fic_and_lsd_5ht2a(res: Dict[str, object]) -> plt.Figure:
     ax = axes[0, 0]
     ax.plot(res["g_fic"], res["fic_rates"], color="#1f77b4", lw=2.2, label="FIC (balance_fic_analytical)")
     ax.plot(res["g_fic"], res["ee_rates"], color="#ff7f0e", lw=2.2, label="E-E (fixed J_i=1)")
-    ax.axvline(1.47, color="#9ca3af", ls=":", lw=1.1, label="Paper ref G=1.47")
-    ax.axvline(4.45, color="#4b5563", ls=":", lw=1.1, label="Paper ref G=4.45")
+    ax.axvline(1.47, color="#9ca3af", ls=":", lw=1.1, label="Axis reference tick G=1.47")
+    ax.axvline(4.45, color="#4b5563", ls=":", lw=1.1, label="Axis reference tick G=4.45")
     ax.set_xlabel("Global Coupling (G)")
     ax.set_ylabel("Maximum Excitatory Rate (Hz)")
     ax.set_title("A. Feedback Inhibition Control Landscape (Fig. 9)", fontsize=10.5, fontweight="bold")
@@ -939,7 +986,8 @@ def plot_fig5_fic_and_lsd_5ht2a(res: Dict[str, object]) -> plt.Figure:
     ax.set_xlabel("Global Coupling (G)")
     ax.set_ylabel("FCD KS Distance", color="#2ca02c")
     ax_r.set_ylabel("FC Pearson r", color="#d62728")
-    ax.set_title(f"B. Placebo Fitting (Recov. G*={g_rec:.2f} vs. Target {res['g_true']:.1f})", fontsize=10.2, fontweight="bold", pad=42)
+    ax.set_title(f"B. Placebo fit — proxy G*={res['g_true']:.1f} (paper Fig. 10 opt. ~(0.2, 0.045)); Recov. {g_rec:.2f}",
+                 fontsize=9.4, fontweight="bold", pad=42)
     h0, l0 = ax.get_legend_handles_labels()
     h1, l1 = ax_r.get_legend_handles_labels()
     ax.legend(h0 + h1, l0 + l1, fontsize=7.0, ncol=2, loc="lower center", bbox_to_anchor=(0.5, 1.01), frameon=False)
@@ -955,7 +1003,8 @@ def plot_fig5_fic_and_lsd_5ht2a(res: Dict[str, object]) -> plt.Figure:
     ax.axvline(s_rec, color="#d62728", ls="--", lw=1.1, alpha=0.8, label=f"Recov. s*={s_rec:.2f}")
     ax.set_xlabel("Excitatory 5-HT2A Gain Scaling (s)")
     ax.set_ylabel("FCD KS Distance")
-    ax.set_title(f"C. LSD 5-HT2A Sweep (Recov. s*={s_rec:.2f} vs. Target {res['s_true']:.2f})", fontsize=10.2, fontweight="bold")
+    ax.set_title(f"C. LSD sweep — proxy s*={res['s_true']:.2f} (paper Fig. 10 opt. ~(0.2, 0.045)); Recov. {s_rec:.2f}",
+                 fontsize=9.4, fontweight="bold")
     ax.legend(fontsize=7.6)
     ax.grid(alpha=0.25)
 
@@ -964,11 +1013,18 @@ def plot_fig5_fic_and_lsd_5ht2a(res: Dict[str, object]) -> plt.Figure:
     ax.hist(res["fcd_lsd_all"], bins=36, density=True, alpha=0.55, color="#d62728", label="LSD 5-HT2A (n=10)")
     ax.set_xlabel("FCD Values (Upper Triangle)")
     ax.set_ylabel("Density")
-    ax.set_title("D. Simulated Placebo vs. LSD FCD Distributions (Fig. 10c)", fontsize=10.5, fontweight="bold")
+    ax.set_title("D. Placebo vs. LSD FCD — synthetic proxy n=10 (paper n=15; opt. ~(0.2, 0.045))",
+                 fontsize=9.4, fontweight="bold")
     ax.legend(fontsize=8.0)
     ax.grid(alpha=0.25)
 
     fig.suptitle("Martín et al. (2026) — Figures 9 & 10: FIC Control & 5-HT2A Gain Modulation (Proxy Data)",
                  fontsize=12.5, fontweight="bold")
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.text(
+        0.5, 0.012,
+        "Fig. 10 (panels B–D) is a synthetic self-consistent proxy at (G*=1.8, s*=0.20, n=10); the paper's Fig. 10 caption reports "
+        "the empirical optimum ~(G, s) = (0.2, 0.045) with n = 15 participants (empirical LSD fMRI/PET maps are not bundled).",
+        ha="center", fontsize=8.0, style="italic", color="#4b5563",
+    )
+    fig.tight_layout(rect=(0, 0.04, 1, 0.95))
     return fig

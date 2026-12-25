@@ -353,13 +353,30 @@ def align_svd_to_template(
     }
 
 
+def _draw_head_outline(ax: plt.Axes, elec: np.ndarray) -> None:
+    """Draw a lightweight 2D head circle and nose triangle around scalp sensors."""
+    r_head = float(np.max(np.hypot(elec[:, 0], elec[:, 1]))) * 1.12
+    ang = np.linspace(0.0, 2.0 * np.pi, 180)
+    ax.plot(r_head * np.cos(ang), r_head * np.sin(ang), color="#333333", lw=1.2, zorder=1)
+    # Nose triangle at anterior (+y)
+    nose_x = [-0.14 * r_head, 0.0, 0.14 * r_head]
+    nose_y = [0.99 * r_head, 1.13 * r_head, 0.99 * r_head]
+    ax.plot(nose_x, nose_y, color="#333333", lw=1.2, zorder=1)
+    # Subtle ear arcs
+    ear_t = np.linspace(-np.pi / 2, np.pi / 2, 40)
+    for sgn in (-1.0, 1.0):
+        ax.plot(sgn * (r_head + 0.07 * r_head * np.cos(ear_t)), 0.16 * r_head * np.sin(ear_t), color="#333333", lw=1.0, zorder=1)
+    ax.set_xlim(-1.22 * r_head, 1.22 * r_head)
+    ax.set_ylim(-1.18 * r_head, 1.22 * r_head)
+
+
 def plot_fig2_3_tep_overview(intact: Dict[str, object], yeo_nets: Dict[str, List[int]], elec: np.ndarray) -> plt.Figure:
     """Figs. 2–3: Sensor-space TMS-EEG butterfly plot, scalp topographies, and 7-network source traces."""
     t_rel = intact["t_rel_ms"]
     eeg = intact["eeg"]
     psp = intact["psp"]
-    fig = plt.figure(figsize=(13.6, 7.0))
-    gs = fig.add_gridspec(2, 4, hspace=0.45, wspace=0.30)
+    fig = plt.figure(figsize=(13.6, 7.2))
+    gs = fig.add_gridspec(2, 4, hspace=0.45, wspace=0.32)
 
     ax_bf = fig.add_subplot(gs[0, :2])
     ax_bf.plot(t_rel, eeg, lw=0.7, alpha=0.65)
@@ -373,7 +390,8 @@ def plot_fig2_3_tep_overview(intact: Dict[str, object], yeo_nets: Dict[str, List
         ax_t = fig.add_subplot(gs[0, 2 + col])
         ti = int(np.argmin(np.abs(t_rel - t_snap)))
         vmax = max(float(np.max(np.abs(eeg[ti]))), 1e-6)
-        sc = ax_t.scatter(elec[:, 0], elec[:, 1], c=eeg[ti], cmap="RdBu_r", vmin=-vmax, vmax=vmax, s=68, edgecolors="#222", lw=0.4)
+        _draw_head_outline(ax_t, elec)
+        sc = ax_t.scatter(elec[:, 0], elec[:, 1], c=eeg[ti], cmap="RdBu_r", vmin=-vmax, vmax=vmax, s=64, edgecolors="#222", lw=0.4, zorder=3)
         ax_t.set_aspect("equal"); ax_t.axis("off")
         ax_t.set_title(f"{topo_letters[col]}  Scalp Topo ({t_snap:.0f} ms)", fontweight="bold", fontsize=9.5)
         fig.colorbar(sc, ax=ax_t, shrink=0.75)
@@ -383,19 +401,22 @@ def plot_fig2_3_tep_overview(intact: Dict[str, object], yeo_nets: Dict[str, List
         idxs = yeo_nets[name]
         if idxs:
             trace = np.mean(np.abs(psp[:, idxs]), axis=1)
-            ax_n.plot(t_rel, trace, lw=1.5, label=name)
+            ax_n.plot(t_rel, np.maximum(trace, 1e-4), lw=1.5, label=f"{name} (n={len(idxs)})")
     ax_n.axvline(0.0, color="#d62728", ls="--", lw=1.0)
-    ax_n.set_xlabel("Time post-TMS (ms)"); ax_n.set_ylabel("Mean |PSP| (mV)")
-    ax_n.set_title("D  Source-Space Propagation Across 7 Yeo Proxy Networks", fontweight="bold", fontsize=9.5)
-    ax_n.legend(ncol=4, fontsize=7.5, frameon=False); ax_n.grid(alpha=0.2)
+    ax_n.set_yscale("log")
+    ax_n.set_ylim(1e-3, 15.0)
+    ax_n.set_xlabel("Time post-TMS (ms)"); ax_n.set_ylabel("Mean |PSP| (mV, log scale)")
+    ax_n.set_title("D  Source-Space Propagation Across 7 Yeo Proxy Networks (DK-68)", fontweight="bold", fontsize=9.5)
+    ax_n.legend(ncol=4, fontsize=7.3, frameon=False); ax_n.grid(alpha=0.2, which="both")
 
     ax_bar = fig.add_subplot(gs[1, 3])
     resp = intact["resp_mask"]
     aucs = [float(np.mean(np.sum(np.abs(psp[resp][:, yeo_nets[nm]]), axis=0))) if yeo_nets[nm] else 0.0 for nm in YEO_PROXY_NAMES]
     ax_bar.barh(list(YEO_PROXY_NAMES)[::-1], aucs[::-1], color="#1f77b4", alpha=0.85)
-    ax_bar.set_xlabel("Response AUC"); ax_bar.set_title("E  Network Activity", fontweight="bold", fontsize=9.5)
-    ax_bar.grid(alpha=0.2, axis="x")
-    fig.suptitle("Momi et al. (2023) Figs. 2–3 — Simulated Sensor & Source TMS-Evoked Potentials (Left M1)", fontsize=11.5, fontweight="bold")
+    ax_bar.set_xscale("log")
+    ax_bar.set_xlabel("Response AUC (log scale)"); ax_bar.set_title("E  Network Activity", fontweight="bold", fontsize=9.5)
+    ax_bar.grid(alpha=0.2, axis="x", which="both")
+    fig.suptitle("Momi et al. (2023) Figs. 2–3 — Simulated Sensor & Source TMS-Evoked Potentials (Left M1, DK-68)", fontsize=11.3, fontweight="bold")
     return fig
 
 
@@ -448,35 +469,53 @@ def plot_fig5_tau_i_svd(
     tau_vals: np.ndarray,
     svd_list: Sequence[Dict[str, object]],
     elec: np.ndarray,
+    tmpl_idx: int | None = None,
 ) -> plt.Figure:
     """Fig. 5: SVD eigenmodes 1 & 2 and their correlation with inhibitory time constant tau_i."""
-    mid = svd_list[len(svd_list) // 2]
+    if tmpl_idx is None:
+        tmpl_idx = int(np.argmin(np.abs(np.asarray(tau_vals) - 20.0)))
+    mid = svd_list[tmpl_idx]
+    tau_mid = float(tau_vals[tmpl_idx])
     amp1 = np.array([float(s["amp1"]) for s in svd_list])
     amp2 = np.array([float(s["amp2"]) for s in svd_list])
     r1 = float(stats.pearsonr(tau_vals, amp1).statistic)
     r2 = float(stats.pearsonr(tau_vals, amp2).statistic)
 
-    fig, axes = plt.subplots(1, 4, figsize=(14.4, 3.6))
+    fig, axes = plt.subplots(1, 4, figsize=(14.6, 3.8))
     for k, (ax, col, name) in enumerate(((axes[0], "#ff7f0e", "Mode 1"), (axes[1], "#1f77b4", "Mode 2"))):
         u = mid["u"][:, k]
         vmax = max(float(np.max(np.abs(u))), 1e-6)
-        sc = ax.scatter(elec[:, 0], elec[:, 1], c=u, cmap="RdBu_r", vmin=-vmax, vmax=vmax, s=62, edgecolors="#222", lw=0.35)
+        _draw_head_outline(ax, elec)
+        sc = ax.scatter(elec[:, 0], elec[:, 1], c=u, cmap="RdBu_r", vmin=-vmax, vmax=vmax, s=58, edgecolors="#222", lw=0.35, zorder=3)
         ax.set_aspect("equal"); ax.axis("off")
         prefix = "A  " if k == 0 else "B  "
-        ax.set_title(f"{prefix}{name} Topo ({mid['var_exp'][k]*100:.1f}% var)", fontweight="bold", fontsize=9.2)
+        ax.set_title(f"{prefix}{name} Topo (τi={tau_mid:.0f} ms, {mid['var_exp'][k]*100:.1f}%)", fontweight="bold", fontsize=8.8)
         fig.colorbar(sc, ax=ax, shrink=0.78)
 
     axes[2].plot(mid["t_win"], mid["s"][0] * mid["vt"][0], color="#ff7f0e", lw=1.8, label=f"Mode 1 ({mid['lat1_ms']:.0f} ms)")
     axes[2].plot(mid["t_win"], mid["s"][1] * mid["vt"][1], color="#1f77b4", lw=1.8, label=f"Mode 2 ({mid['lat2_ms']:.0f} ms)")
     axes[2].set_xlabel("Time post-TMS (ms)"); axes[2].set_ylabel("Temporal loading")
-    axes[2].set_title("C  SVD Temporal Eigenmodes", fontweight="bold", fontsize=9.2)
+    axes[2].set_title(f"C  Temporal Modes (τi={tau_mid:.0f} ms)", fontweight="bold", fontsize=9.0)
     axes[2].legend(fontsize=7.5, frameon=False); axes[2].grid(alpha=0.2)
 
-    axes[3].plot(tau_vals, amp1 / max(amp1.max(), 1e-12), "o-", color="#ff7f0e", lw=1.6, label=f"Mode 1 (r={r1:.2f})")
-    axes[3].plot(tau_vals, amp2 / max(amp2.max(), 1e-12), "s-", color="#1f77b4", lw=1.6, label=f"Mode 2 (r={r2:.2f})")
+    a1n = amp1 / max(amp1.max(), 1e-12)
+    a2n = amp2 / max(amp2.max(), 1e-12)
+    axes[3].plot(tau_vals, a1n, "o-", color="#ff7f0e", lw=1.6, label=f"Mode 1 (r={r1:.2f})")
+    axes[3].plot(tau_vals, a2n, "s-", color="#1f77b4", lw=1.6, label=f"Mode 2 (r={r2:.2f})")
+    axes[3].axvline(tau_mid, color="#555555", ls=":", lw=1.0, alpha=0.8)
+    # Annotate resonant Mode-2 spike near tau_i = 23 ms if present
+    spike_idx = int(np.argmax(a2n))
+    if abs(float(tau_vals[spike_idx]) - tau_mid) >= 1.0:
+        axes[3].annotate(
+            f"spike\n({tau_vals[spike_idx]:.0f} ms)",
+            xy=(float(tau_vals[spike_idx]), float(a2n[spike_idx])),
+            xytext=(float(tau_vals[spike_idx]) + 1.5, float(a2n[spike_idx]) - 0.16),
+            fontsize=6.8, color="#1f77b4",
+            arrowprops=dict(arrowstyle="->", color="#1f77b4", lw=0.9),
+        )
     axes[3].set_xlabel(r"Inhibitory $\tau_i$ (ms)"); axes[3].set_ylabel("Peak amplitude (norm.)")
     axes[3].set_title(r"D  Eigenmode Amplitude vs $\tau_i$", fontweight="bold", fontsize=9.2)
-    axes[3].legend(fontsize=7.5, frameon=False); axes[3].grid(alpha=0.2)
+    axes[3].legend(fontsize=7.5, frameon=False, loc="center right"); axes[3].grid(alpha=0.2)
     fig.suptitle("Momi et al. (2023) Fig. 5 — Inhibitory Synaptic Time Constant Modulates Early vs Late TEPs", fontsize=11.5, fontweight="bold")
     fig.tight_layout()
     return fig

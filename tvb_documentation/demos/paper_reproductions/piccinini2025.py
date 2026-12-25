@@ -24,6 +24,7 @@ from typing import Dict, List, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.io import loadmat
+from scipy.signal import butter, filtfilt
 from scipy.stats import pearsonr
 from tvb.analyzers.fcd import compute_fc, compute_sw_fcd, fcd_ks_distance
 from tvb.simulator import models
@@ -211,19 +212,31 @@ def score_static_sweep(
     a_grid: np.ndarray,
     fc_emp: np.ndarray,
     fcd_emp_vec: np.ndarray,
+    *,
+    tr_s: float = 2.0,
+    band: Tuple[float, float] = (0.01, 0.08),
 ) -> Dict[str, np.ndarray]:
-    """Score static ``(G, a)`` ``SupHopf`` sweep by FC correlation and FCD KS distance."""
+    """Score static ``(G, a)`` ``SupHopf`` sweep by bandpass-filtered FC r and FCD KS distance.
+
+    Applies a 2nd-order zero-phase Butterworth bandpass ``band`` (matching upstream
+    ``template_sim.py`` ``filter_band=(0.01, 0.08)``) at ``fs = 1 / tr_s`` before computing
+    static FC, and passes ``tr_s`` and ``band`` to ``compute_sw_fcd``.
+    """
     n_g, n_a = len(g_grid), len(a_grid)
     n_nodes = fc_emp.shape[0]
     iu = np.triu_indices(n_nodes, k=1)
+    nyq = 0.5 / float(tr_s)
+    b, a_filt = butter(2, [band[0] / nyq, band[1] / nyq], btype="band")
     fc_r = np.zeros((n_g, n_a), dtype=np.float64)
     fcd_ks = np.zeros((n_g, n_a), dtype=np.float64)
     for idx in range(n_g * n_a):
         ig, ia = divmod(idx, n_a)
         x_2d = np.asarray(traces[idx, :, 0, :, 0], dtype=np.float64)
-        fc_sim = compute_fc(x_2d)
+        x_det = x_2d - np.mean(x_2d, axis=0, keepdims=True)
+        x_filt = filtfilt(b, a_filt, x_det, axis=0) if x_det.shape[0] >= 18 else x_det
+        fc_sim = compute_fc(x_filt)
         fc_r[ig, ia] = float(pearsonr(fc_sim[iu], fc_emp[iu]).statistic)
-        _, fcd_v = compute_sw_fcd(x_2d, window_size=30, window_step=4)
+        _, fcd_v = compute_sw_fcd(x_2d, window_size=30, window_step=4, tr_s=tr_s, band=band)
         fcd_ks[ig, ia] = float(fcd_ks_distance(fcd_v, fcd_emp_vec)) if fcd_v.size else np.nan
     return {"fc_r": fc_r, "fcd_ks": fcd_ks}
 
@@ -331,25 +344,30 @@ def plot_transient_destabilization(
     *,
     bolus_start_s: float = 420.0,
     bolus_end_s: float = 1080.0,
-    f_stim_hz: float = 0.10,
+    f_stim_hz: float = 0.04,
+    a_0: float = 0.07,
+    chi_null: np.ndarray | None = None,
+    n_seeds: int = 6,
 ) -> plt.Figure:
-    """Plot Figs. 3–5: PK trajectories, reactivity ``chi(t)``, and 5-HT2A alignment."""
-    fig, axes = plt.subplots(2, 2, figsize=(12.5, 7.6))
-    axes[0, 0].plot(t_s, a_dmt, lw=2.0, color="crimson", label="DMT mean a(t) (Δa=0.022, β=284 s)")
-    axes[0, 0].plot(t_s, a_pcb, lw=2.0, color="steelblue", ls="--", label="PCB mean a(t) (Δa=0.007, β=588 s)")
+    """Plot Figs. 3–5: PK trajectories, envelope reactivity ``chi(t)``, and 5-HT2A alignment."""
+    fig, axes = plt.subplots(2, 2, figsize=(12.6, 7.8))
+    axes[0, 0].plot(t_s, a_dmt, lw=2.0, color="crimson", label="DMT mean a(t) (Δa=0.0223, β=284 s)")
+    axes[0, 0].plot(t_s, a_pcb, lw=2.0, color="steelblue", ls="--", label="PCB mean a(t) (Δa=0.0068, β=588 s)")
     axes[0, 0].axhline(0.0, color="0.35", lw=0.9, ls=":")
     axes[0, 0].set_xlabel("Time (s)")
     axes[0, 0].set_ylabel("Mean bifurcation a(t) (5-HT2A weighted)")
-    axes[0, 0].set_title("Pharmacokinetic Bifurcation Trajectory (Fig. 3)")
+    axes[0, 0].set_title(f"PK Bifurcation Trajectory (Fig. 3, supercritical a₀={a_0:+.2f})")
     axes[0, 0].legend(fontsize=8)
 
-    axes[0, 1].plot(t_win, chi_dmt.mean(axis=1), "o-", lw=1.8, color="crimson", label="DMT χ_rel(t)")
-    axes[0, 1].plot(t_win, chi_pcb.mean(axis=1), "s--", lw=1.8, color="steelblue", label="PCB χ_rel(t)")
+    axes[0, 1].plot(t_win, chi_dmt.mean(axis=1), "o-", lw=1.8, color="crimson", label="DMT χ_env,rel(t)")
+    axes[0, 1].plot(t_win, chi_pcb.mean(axis=1), "s--", lw=1.8, color="steelblue", label="PCB χ_env,rel(t)")
+    if chi_null is not None:
+        axes[0, 1].plot(t_win, chi_null.mean(axis=1), ":", lw=1.5, color="0.4", label="No-drug null (Δa=0)")
     axes[0, 1].axvspan(bolus_start_s, bolus_end_s, color="gold", alpha=0.14, label="Full post-onset bolus")
     axes[0, 1].set_xlabel("Window Center (s)")
-    axes[0, 1].set_ylabel("Relative reactivity χ_rel = RMS(Δx)/RMS(x₀)")
-    axes[0, 1].set_title(f"Transient Relative Reactivity (4-seed, F_ext=0.01, f={f_stim_hz:.2f} Hz)")
-    axes[0, 1].legend(fontsize=8)
+    axes[0, 1].set_ylabel("Relative envelope reactivity RMS(Δr)/RMS(r₀)")
+    axes[0, 1].set_title(f"Envelope Reactivity ({n_seeds}-seed, a₀={a_0:+.2f}, F_ext=0.01, f={f_stim_hz:.2f} Hz)")
+    axes[0, 1].legend(fontsize=7.6)
 
     pet_bel = np.asarray(data["pet_beliveau"], dtype=np.float64)
     r_bel, p_bel = pet_corrs["Beliveau (CIMBI-36)"]
@@ -359,8 +377,8 @@ def plot_transient_destabilization(
     axes[1, 0].plot(xs, m * xs + b, "k--", lw=1.3)
     axes[1, 0].axhline(0.0, color="0.5", lw=0.8, ls=":")
     axes[1, 0].set_xlabel("5-HT2A PET density (Beliveau, norm.)")
-    axes[1, 0].set_ylabel(r"Peak $\Delta\chi_{\mathrm{rel}}$ (DMT − PCB)")
-    axes[1, 0].set_title(rf"Simulated $\Delta\chi_{{\mathrm{{rel}},\max}}$ vs. 5-HT2A (r={r_bel:+.3f}, p={p_bel:.2e})")
+    axes[1, 0].set_ylabel(r"Peak $\Delta\chi_{\mathrm{env,rel}}$ (DMT − PCB)")
+    axes[1, 0].set_title(rf"Simulated $\Delta\chi_{{\mathrm{{env,rel}},\max}}$ vs. 5-HT2A (r={r_bel:+.3f}, p={p_bel:.2e})")
 
     emp_pk = data["emp_delta_peak"]
     axes[1, 1].scatter(emp_pk["receptor_5ht2a"], emp_pk["delta_peak_mean"], s=55, color="teal")

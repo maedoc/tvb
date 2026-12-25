@@ -70,6 +70,7 @@ print(
     f"TMS target: {labels[m1_idx]} (idx={m1_idx}) | active E-field nodes: {int(np.sum(efield_w > 0))} | "
     f"lead-field shape: {leadfield.shape}"
 )
+print("Yeo proxy counts:", {k: len(v) for k, v in yeo_nets.items()})
 
 # %% [markdown]
 # ## 2. Declarative `JansenRitTMSExpr` Parity Check & Intact TMS-EEG Run (Figs. 2–3)
@@ -97,7 +98,7 @@ plt.show()
 #
 # We identify the maximally activated recurrent hubs from the intact TEP (`> mean + 1.2 SD` over `0–300 ms`, plus left M1), then re-run the exact same delayed C++ simulation while gating off incoming recurrent connections to those hubs at **+20 ms**, **+50 ms**, and **+100 ms** post-TMS. Each condition subtracts a matched unstimulated control (`psp_lesion_stim - psp_lesion_sham`) with identical `t_cut_ms` and `lesion_mask` to isolate the evoked TMS response from the static equilibrium shift induced by severing recurrent excitation.
 #
-# > **Scope / direction-of-effect caveat (Fig. 4 Panel C):** In Momi et al. (2023) Fig. 4 (fitted HCP-400 Schaefer-200 Laplacian connectome), early virtual lesions (20 ms, 50 ms) *reduce* the late (~100 ms) TEP component. Under this un-fitted DK-68 positive-SC proxy (severing incoming links to 3 hubs), **all three virtual lesions instead *increase* Late GMFP AUC (`50–200 ms`; `1.19× / 1.16× / 1.08×` Intact) and `PCIst` (`1.11× / 1.03× / 1.05×` Intact)** due to altered phase/damping dynamics rather than reproducing empirical early-lesion suppression.
+# > **Scope / direction-of-effect caveat (Fig. 4 Panel C):** In Momi et al. (2023) Fig. 4 (fitted HCP-400 Schaefer-200 Laplacian connectome), early virtual lesions (20 ms, 50 ms) *reduce* the late (~100 ms) TEP component. Under this un-fitted DK-68 positive-SC proxy (severing incoming links to 3 hubs), **all three virtual lesions instead *increase* Late GMFP AUC (`50–200 ms`; `1.19× / 1.16× / 1.08×` Intact) and `PCIst` (`1.11× / 1.03× / 1.05×` Intact)** due to altered phase/damping dynamics rather than reproducing empirical early-lesion suppression. As a cross-check, we also evaluate the cached **HCP-400 Schaefer-200** connectome + real 62-channel BEM leadfield + SimNIBS L-M1 weights (`g_conn = 25.0`), where `PCIst` more than doubles and all three virtual lesions *reduce* Late GMFP AUC (`0.92× / 0.89× / 0.85×`). (DK-68 is retained for the main plots because it carries anatomical region labels for the 7 Yeo proxy networks and 3D scalp sensor coordinates.)
 
 # %%
 hub_mask = mm.identify_target_hubs(intact["psp"], intact["t_rel_ms"], target_idx=m1_idx)
@@ -124,10 +125,38 @@ for lbl, t_rel_cut in (("Lesion 20 ms", 20.0), ("Lesion 50 ms", 50.0), ("Lesion 
 fig_4 = mm.plot_fig4_virtual_dissection(conds, target_idx=m1_idx)
 plt.show()
 
+# Cross-check virtual lesions on the cached HCP-400 Schaefer-200 connectome + BEM 62-ch leadfield + SimNIBS L-M1 weights
+s200 = data_utils.load_hofsaehs2026_dataset()
+s200_ic = mm.make_tms_ic(int(s200["n_regions"]), seed=42)
+s200_m1 = int(np.argmax(s200["stim_weights"]))
+s200_intact = mm.run_tms_condition(
+    s200["sc_norm"], s200["tract_lengths"], s200["stim_weights"], s200["leadfield"], s200_ic,
+    tau_i=20.0, g_conn=25.0, stim_onset_ms=100.0, sim_len_ms=400.0, subtract_sham=True,
+)
+s200_hubs = mm.identify_target_hubs(s200_intact["psp"], s200_intact["t_rel_ms"], target_idx=s200_m1)
+s200_late0 = (s200_intact["t_rel_ms"] >= 50.0) & (s200_intact["t_rel_ms"] <= 200.0)
+s200_iauc = float(np.sum(np.sqrt(np.mean(s200_intact["eeg"][s200_late0] ** 2, axis=1))))
+print(
+    f"\nHCP-400 Schaefer-200 cross-check (g_conn=25.0, hubs={int(s200_hubs.sum())}): "
+    f"Intact PCIst={s200_intact['pcist']:.3f} | Late GMFP AUC={s200_iauc:.1f}"
+)
+for lbl, t_rel_cut in (("Lesion 20 ms", 20.0), ("Lesion 50 ms", 50.0), ("Lesion 100 ms", 100.0)):
+    r_s = mm.run_tms_condition(
+        s200["sc_norm"], s200["tract_lengths"], s200["stim_weights"], s200["leadfield"], s200_ic,
+        tau_i=20.0, g_conn=25.0, t_cut_ms=100.0 + t_rel_cut, lesion_mask=s200_hubs,
+        stim_onset_ms=100.0, sim_len_ms=400.0, subtract_sham=True,
+    )
+    lm = (r_s["t_rel_ms"] >= 50.0) & (r_s["t_rel_ms"] <= 200.0)
+    auc_s = float(np.sum(np.sqrt(np.mean(r_s["eeg"][lm] ** 2, axis=1))))
+    print(
+        f"  {lbl:>13s}: PCIst={r_s['pcist']:.3f} ({r_s['pcist'] / s200_intact['pcist']:.2f}×) | "
+        f"Late GMFP AUC={auc_s:.1f} ({auc_s / s200_iauc:.2f}×)"
+    )
+
 # %% [markdown]
 # ## 4. Inhibitory Synaptic Time Constant `τ_i` Sweep & SVD Eigenmodes (Fig. 5)
 #
-# Using `tvb.simulator.backend.sweep`, we sweep the inhibitory synaptic time constant `τ_i ∈ {14, 17, 20, 23, 26, 30} ms` with matched sham subtraction (`stim_amp=0.0`), project each run into 64-channel EEG space, compute its SVD eigenmodes, and align modes via Hungarian matching (`scipy.optimize.linear_sum_assignment`) against the `τ_i = 20 ms` sweep template. Note the transient Mode 2 amplitude spike near `τ_i = 23 ms` (`2.0%` variance explained, `s[:3]` printed dynamically below).
+# Using `tvb.simulator.backend.sweep`, we sweep the inhibitory synaptic time constant `τ_i ∈ {14, 17, 20, 23, 26, 30} ms` with matched sham subtraction (`stim_amp=0.0`), project each run into 64-channel EEG space, compute its SVD eigenmodes, and align modes via Hungarian matching (`scipy.optimize.linear_sum_assignment`) against the `τ_i = 20 ms` sweep template (`tmpl_idx = 2`). Panels A–C plot the representative `τ_i = 20 ms` eigenmodes, and Panel D annotates the transient Mode 2 resonant spike near `τ_i = 23 ms`.
 
 # %%
 tau_vals = np.array([14.0, 17.0, 20.0, 23.0, 26.0, 30.0])
@@ -171,5 +200,5 @@ for k, tau_v in enumerate(tau_vals):
         f"s[:3]={np.round(svd_k['s'][:3], 1).tolist()}"
     )
 
-fig_5 = mm.plot_fig5_tau_i_svd(tau_vals, svd_list, elec)
+fig_5 = mm.plot_fig5_tau_i_svd(tau_vals, svd_list, elec, tmpl_idx=tmpl_idx)
 plt.show()

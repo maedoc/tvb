@@ -25,7 +25,7 @@ from typing import Dict, List, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy import signal
-from tvb.analyzers.complexity import compute_pcist
+from tvb.analyzers.complexity import compute_lzc, compute_pcist
 
 from . import data_utils, neuro_io
 
@@ -225,16 +225,39 @@ def compute_tep_metrics(
     times_ms: np.ndarray,
     stim_ms: float = 0.0,
     resp_start_ms: float = 20.0,
+    *,
+    null_correction: bool = False,
 ) -> Dict[str, object]:
-    """Compute GFP and TVB native ``compute_pcist`` for a ``(n_ch, n_time)`` TEP."""
+    """Compute GFP, TVB ``compute_pcist`` (unadjusted + null-corrected), and ``compute_lzc``."""
     t_rel = np.asarray(times_ms, dtype=np.float64) - float(stim_ms)
     base_mask = (t_rel >= -300.0) & (t_rel <= -20.0)
     resp_mask = (t_rel >= float(resp_start_ms)) & (t_rel <= 350.0)
     base_mu = np.mean(evoked[:, base_mask], axis=1, keepdims=True)
     centered = evoked - base_mu
     gfp = np.std(centered, axis=0)
-    pcist = float(compute_pcist(centered, base_mask, resp_mask, max_var=0.99, min_snr=1.1, k=1.2, time_axis=1))
-    return {"pcist": pcist, "gfp": gfp, "evoked": centered, "t_rel": t_rel}
+    pcist_raw = float(
+        compute_pcist(
+            centered, base_mask, resp_mask,
+            max_var=0.99, min_snr=1.1, k=1.2, time_axis=1, null_correction=False,
+        )
+    )
+    pcist_adj = float(
+        compute_pcist(
+            centered, base_mask, resp_mask,
+            max_var=0.99, min_snr=1.1, k=1.2, time_axis=1, null_correction=True,
+        )
+    )
+    pcist = pcist_adj if null_correction else pcist_raw
+    lzc = float(np.mean(compute_lzc(centered[:, resp_mask], binarize="hilbert", normalize=True, axis=1)))
+    return {
+        "pcist": pcist,
+        "pcist_raw": pcist_raw,
+        "pcist_adj": pcist_adj,
+        "lzc": lzc,
+        "gfp": gfp,
+        "evoked": centered,
+        "t_rel": t_rel,
+    }
 
 
 def build_spherical_eeg_gain(centres: np.ndarray, n_sensors: int = 64) -> np.ndarray:
@@ -328,16 +351,17 @@ def plot_bajwa2025_results(
     ax = axes[1, 1]
     b_vals = [float(s["b_ms"]) * 1000.0 for s in sim_states]
     pcis = [float(s["pcist"]) for s in sim_states]
-    ax.plot(b_vals, pcis, "o-", color="#2f855a", lw=2.2, ms=7, label="TVB Jansen-Rit PCIst")
+    pci_errs = [float(s.get("pcist_std", 0.0)) for s in sim_states]
+    ax.errorbar(b_vals, pcis, yerr=pci_errs, fmt="o-", color="#2f855a", lw=2.2, ms=7, capsize=3, label="TVB Jansen-Rit PCIst (raw)")
     ax.invert_xaxis()
-    ymax = max(max(pcis), 1.0) * 1.28
+    ymax = max(max(p + e for p, e in zip(pcis, pci_errs)), 1.0) * 1.28
     ax.set_ylim(0.0, ymax)
-    # Keep raw clean-epoch empirical PCIst values and artifact-rejection disclosure inside the callout box.
+    # Keep raw clean-epoch empirical PCIst and LZc values inside the callout box.
     raw_note = (
         "OpenNeuro slice (no AutoReject/ICA;\n"
         "epochs with |z|>25 rejected):\n"
-        f"  Emp Awake PCIst = {emp_aw['pcist']:.2f}\n"
-        f"  Emp Propofol PCIst = {emp_sd['pcist']:.2f}"
+        f"  Emp Awake: PCIst={emp_aw['pcist']:.2f} (adj {emp_aw['pcist_adj']:.2f}), LZc={emp_aw['lzc']:.2f}\n"
+        f"  Emp Prop.: PCIst={emp_sd['pcist']:.2f} (adj {emp_sd['pcist_adj']:.2f}), LZc={emp_sd['lzc']:.2f}"
     )
     ax.text(
         0.97,
@@ -351,7 +375,7 @@ def plot_bajwa2025_results(
     )
     ax.set_title("PCIst Collapse Under GABA_A Prolongation")
     ax.set_xlabel("Inhibitory decay rate b (s⁻¹; awake → propofol)")
-    ax.set_ylabel("PCIst (tvb.analyzers.complexity.compute_pcist)")
+    ax.set_ylabel("PCIst (null_correction=False)")
     ax.legend(loc="upper right", fontsize=8.2)
     for axis in axes.ravel():
         axis.grid(alpha=0.25)

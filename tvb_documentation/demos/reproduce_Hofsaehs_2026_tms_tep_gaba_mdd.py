@@ -39,7 +39,7 @@
 # - **Auxiliary state (`dv_psp/dt = y4 - y5`) & ms units**: TVB integrates in milliseconds (`a = 0.10 ms⁻¹ = 100 s⁻¹`, `b = 0.05 ms⁻¹ = 50 s⁻¹`), while plots display `s⁻¹`.
 # - **Table S1 defaults**: `q_con = 0.068`, `g_cou = 0.095`, `speed = 2.5 m/s`, `stim_amp = 7.5`, `stim_tau = 10.0 ms`, `dt = 0.25 ms`.
 # - **Stage-1 optimization scale & target alignment**: We run **`N = 8` subjects × `12` deterministic AdamW steps (`lr = 0.02`)** with `sim_len = 410 ms`, `onset = 160 ms`, `burn_in = 110 ms`, applying a dipole-unit leadfield scale `STAGE1_EMPIRICAL_LF_GAIN = 7.5` (Stage 1 only; Stage 2 reports scale-invariant relative `%` GMFA changes) and using **baseline-matched** `TrajectoryTarget(..., baseline_window=(0, 50))` and `GMFATarget(..., baseline_window=(0, 50), weight=0.5)` plus `FitParameter("ctx.intra.weights", initial=1.0, weight_mode="multiplicative")`. Hofsähs et al. (2026) ran `N = 20` subjects × `100` stochastic repetitions (`PCC = 0.633`).
-# - **Stage-2 sweep design disclosure**: Stage-2 sweeps transform each subject's fitted raw sparse SC via `_renorm_log_sym(w_raw)` and place the cohort on a **sub-Hopf excitable linear grid** (`q_con ∈ [0.010, 0.022]`, `g_cou ∈ [0.005, 0.011]`; Fig. 5 uses the midpoint `q_con = 0.016, g_cou = 0.008`) rather than carrying over Stage-1 fitted `q_con` and `stim_scale`, keeping the default `(b = 50 s⁻¹, C4 = 33.75)` state damped below the spontaneous limit-cycle ridge (note: the earlier `q_con ∈ [0.056, 0.084], g_cou ∈ [0.075, 0.120]` grid placed default above the Hopf ridge and inverted both curves). Per-channel pre-stimulus baseline subtraction (`[-50, -5) ms`) is applied consistently across Fig. 1 G–J, Figs. 2–4, and Supp. Figs. S3/S6 before computing GMFA AUC ratios. Plotted regression curves are clipped at `≥ 0%`.
+# - **Stage-2 sweep design disclosure**: Stage-2 sweeps transform each subject's fitted raw sparse SC via `_renorm_log_sym(w_raw)` and place the cohort on a **sub-Hopf excitable linear grid** (`q_con ∈ [0.010, 0.022]`, `g_cou ∈ [0.005, 0.011]`; both **Fig. 1 G–J** and **Fig. 5** use the midpoint `q_con = 0.016, g_cou = 0.008`) rather than carrying over Stage-1 fitted `q_con` and `stim_scale`, keeping the default `(b = 50 s⁻¹, C4 = 33.75)` state damped below the spontaneous limit-cycle ridge (note: the earlier `q_con ∈ [0.056, 0.084], g_cou ∈ [0.075, 0.120]` grid placed default above the Hopf ridge and inverted both curves). Per-channel pre-stimulus baseline subtraction (`[-50, -5) ms`) is applied consistently across Fig. 1 G–J, Figs. 2–4, and Supp. Figs. S3/S6 before computing GMFA AUC ratios. Plotted regression curves are clipped at `≥ 0%`.
 
 # %% [markdown]
 # ## 1. Data Loading & Empirical Cohort Inspection
@@ -135,7 +135,7 @@ plt.show()
 # **Baseline-subtraction & paper-comparison disclosures**:
 # - Per-channel pre-stimulus baseline subtraction (`t ∈ [-50, -5) ms`) is applied consistently before computing GMFA in Fig. 1 G–J, Stage 2 (Figs. 2–4), and Fig. 5 (Supp. S3/S6) so resting DC offset at low inhibitory decay (`b = 25 s⁻¹`) does not inflate relative GMFA AUC; each subject's 51-point sweep is averaged across `3` seeds (`24` seed-runs across `N = 8` subjects) to damp stochastic Hopf-boundary spikes near `b ≈ 40 s⁻¹`.
 # - **Fig. 4 comparison**: Hofsähs et al. (2026) Section 3 reports *quadratic* fits across all peaks/troughs except `C_4` in `P185` (*exponential*). Check whether our baseline-corrected cohort agrees across early and late windows below.
-# - **Supp. Fig. S6 (`C_3`) & bifurcation spikes**: The paper reports a significant *quadratic* `C_3` fit; our single-subject (`sub-15`, 1 seed) demo can show sharp spikes near `b ≈ 40 s⁻¹` and `C_3 ≈ 42.5–44.5`, reflecting transitions across the Hopf/limit-cycle boundary.
+# - **Supp. Fig. S6 (`C_3`) & bifurcation spikes**: The paper reports a significant *quadratic* `C_3` fit; our single-subject (`sub-15`) demo averages `3` seeds across both `C_3` (Supp. S6) and the 2D `(b, C_4)` grid (Supp. S3) to damp stochastic Hopf-boundary spikes while keeping runtime fast.
 
 # %%
 res2 = h26.run_fig2_fig3_inhibitory_sweeps(res1, data)
@@ -181,7 +181,7 @@ plt.show()
 res5 = h26.run_fig5_supplementary_mechanisms(res1, data)
 r3 = res5["reg_c3"]
 print(
-    f"Supplementary (sub-15, 1 seed) — C3 best fit: {r3['kind']} |r|={r3['r']:.3f} "
+    f"Supplementary (sub-15, {res5.get('n_seeds', 1)} seeds) — C3 best fit: {r3['kind']} |r|={r3['r']:.3f} "
     f"{h26.describe_regression_shape(r3)}, {h26._fmt_p_sci(r3['p'])} | "
     f"2D (b, C4) grid range: [{res5['rel_2d'].min():.1f}%, {res5['rel_2d'].max():.1f}%]"
 )
@@ -190,9 +190,9 @@ plt.show()
 
 # %% [markdown]
 # ## 5. Key Takeaways & Limitations
-# - **Sub-Hopf working point restores the GABA–TEP paradox**: Shifting Stage-2 `(q_con, g_cou)` to `[0.010, 0.022] × [0.005, 0.011]` keeps default `(b = 50 s⁻¹, C4 = 33.75)` on a damped sub-Hopf baseline (pre-stim GMFA mean `0.05–0.06 µV`, drift `0.05 µV`, vs. the prior `0.29–0.33 µV` spontaneous limit cycle). Consequently:
+# - **Sub-Hopf working point restores the GABA–TEP paradox**: Both **Fig. 1 G–J** (midpoint `q_con = 0.016, g_cou = 0.008`) and **Stage-2** (`[0.010, 0.022] × [0.005, 0.011]`) now share the same damped sub-Hopf baseline (pre-stim GMFA mean `0.05–0.06 µV`, drift `0.05 µV`, vs. the prior spontaneous limit cycle). Consequently:
 #   - **Fig. 2 (`b`)** recovers a **convex U-shaped Quadratic** (`|r| = 0.768, p = 5.19e-10`; `[25, 50, 75] = [167.8%, 100.0%, 130.2%]`), matching Hofsähs et al. (2026) Fig. 2A's convex U-shape (`b = 26 → 125.73%`).
-#   - **Fig. 3 (`C4`)** rises substantially with reduced inhibition (peak `~187%` near `C4 ≈ 21.6`) and plateaus near `~99–100%` above default (`[16.9, 33.8, 50.6] = [105.4%, 100.0%, 98.7%]`; `Quadratic |r| = 0.773, p = 3.26e-10`), though extreme `C4 = 16.9` drops back toward default rather than following the paper's monotonic decaying exponential (`131.25%` at `19.575`).
+#   - **Fig. 3 (`C4`)** rises substantially with reduced inhibition (peak `~187%` near `C4 ≈ 21.6`) and plateaus near `~99–100%` above default (`[16.9, 33.8, 50.6] = [105.4%, 100.0%, 98.7%]`; `Quadratic |r| = 0.773 (decaying convex), p = 3.26e-10`), though extreme `C4 = 16.9` drops back toward default rather than following the paper's monotonic decaying exponential (`131.25%` at `19.575`).
 #   - **Fig. 4 (peak windows)**: Late peaks **`N100`** (`b` `max = 221.6%`, `C4` `max = 185.8%`) and **`P185`** (`b` `max = 232.4%`, `C4` `max = 235.2%`) both elevate at low `b` and low `C4` (Quadratic `|r| = 0.64–0.81`). Earlier peaks differ modestly from the paper: **`N45`** (`b` Quadratic `|r| = 0.97`, `C4` Exponential `|r| = 0.84` vs. paper quadratic) and **`P60`** (`b` `|r| = 0.95`, `C4` `|r| = 0.77`) are attenuated at high `b` and extreme low `C4`.
-#   - **Supp. Fig. 5C–D (`sub-15`, 1 seed)**: `C3` follows a decaying Quadratic (`|r| = 0.672, p = 5.39e-07`), and the 2D `(b, C4)` grid spans `[57.8%, 259.0%]`.
+#   - **Supp. Fig. 5C–D (`sub-15`, 3 seeds)**: Averaged across 3 seeds, `C3` follows a **U-shaped Quadratic** (`|r| = 0.796, p = 3.26e-11`, minimum near `C3 ≈ 42`, matching cell 10 stdout), and the 2D `(b, C4)` grid spans `[78.0%, 232.5%]`.
 # - **Scope & remaining approximations**: Stage-1 uses `N = 8 × 12` deterministic AdamW steps with `STAGE1_EMPIRICAL_LF_GAIN = 7.5` (`PCC = 0.328` vs. paper `N = 20 × 100` stochastic reps, `PCC = 0.633`); Stage-2 uses `_renorm_log_sym(w_raw)` and a fixed linear sub-Hopf `(q_con, g_cou)` grid rather than carrying over fitted per-subject `q_con` and `stim_scale`; plotted regression curves are clipped at `≥ 0%`.

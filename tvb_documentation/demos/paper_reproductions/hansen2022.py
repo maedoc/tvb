@@ -160,13 +160,14 @@ def build_linear_ei_jacobian(
 ) -> np.ndarray:
     """Build a near-critical leaky gain Jacobian (higher ``ei_gain`` = weaker damping).
 
-    Scales ``sc`` by its spectral radius ``lambda_max`` and uses moderate diagonal
-    damping contrast (``0.08``) so off-diagonal network coupling contributes
-    meaningfully to Lyapunov regional variance relative to the ``SC = 0`` null.
+    Scales ``sc`` purely by its spectral radius ``lambda_max`` (preserving hub-degree
+    heterogeneity, matching Section 2) and uses moderate diagonal damping contrast
+    (``0.08``) so off-diagonal network coupling contributes meaningfully to Lyapunov
+    regional variance relative to the ``SC = 0`` and node-permuted SC nulls.
     """
     n = sc.shape[0]
-    row_sum = np.maximum(sc.sum(axis=1), 1e-12)
-    sc_norm = sc / row_sum[:, None]
+    sc_norm = sc.copy().astype(np.float64)
+    np.fill_diagonal(sc_norm, 0.0)
     eig_max = float(np.max(np.real(np.linalg.eigvals(sc_norm)))) if np.any(sc_norm > 0.0) else 0.0
     if eig_max > 1e-12:
         sc_norm = sc_norm / eig_max
@@ -176,6 +177,154 @@ def build_linear_ei_jacobian(
     if max_re >= -0.05:
         jac -= (max_re + 0.2) * np.eye(n)
     return jac
+
+
+def _ols_r2(x_mat: np.ndarray, y: np.ndarray) -> float:
+    """Compute ordinary least-squares R² with intercept."""
+    if x_mat.shape[1] == 0:
+        return 0.0
+    x_des = np.column_stack([np.ones(len(y), dtype=np.float64), x_mat])
+    coef, *_ = np.linalg.lstsq(x_des, y, rcond=None)
+    ss_res = float(np.sum((y - x_des @ coef) ** 2))
+    ss_tot = float(np.sum((y - float(np.mean(y))) ** 2))
+    return float(1.0 - ss_res / max(ss_tot, 1e-12))
+
+
+def compute_group_dominance_analysis(
+    blocks: Dict[str, np.ndarray],
+    target: np.ndarray,
+) -> Tuple[Dict[str, float], float]:
+    """Exact total (general) dominance R² decomposition across predictor blocks.
+
+    Averages each block's marginal ΔR² across all subset sizes, matching the
+    multivariate dominance analysis framework of Hansen et al. (2022).
+    """
+    from itertools import combinations
+
+    names = list(blocks.keys())
+    k = len(names)
+    y = zscore_1d(target)
+    r2_cache: Dict[Tuple[int, ...], float] = {}
+    for r in range(k + 1):
+        for comb in combinations(range(k), r):
+            x_sub = np.column_stack([blocks[names[i]] for i in comb]) if comb else np.zeros((len(y), 0))
+            r2_cache[comb] = _ols_r2(x_sub, y)
+    dom: Dict[str, float] = {}
+    for i, nm in enumerate(names):
+        others = [j for j in range(k) if j != i]
+        level_means: List[float] = []
+        for s in range(k):
+            diffs = [
+                r2_cache[tuple(sorted(comb + (i,)))] - r2_cache[comb]
+                for comb in combinations(others, s)
+            ]
+            level_means.append(float(np.mean(diffs)))
+        dom[nm] = float(np.mean(level_means))
+    return dom, float(r2_cache[tuple(range(k))])
+
+
+def compute_receptor_burden_correlations(
+    receptors: np.ndarray,
+    burden: np.ndarray,
+    n_perm: int = 1000,
+    seed: int = 42,
+) -> Tuple[List[str], np.ndarray, np.ndarray]:
+    """Correlate all 18 cached PET receptor maps with mean |CT| burden + BH-FDR p-values."""
+    y = np.asarray(burden, dtype=np.float64)
+    n_rec = receptors.shape[1]
+    labels = list(RECEPTOR_LABELS[:n_rec])
+    r_vals = np.array([float(np.corrcoef(receptors[:, k], y)[0, 1]) for k in range(n_rec)], dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    p_raw = np.empty(n_rec, dtype=np.float64)
+    for k in range(n_rec):
+        rk = zscore_1d(receptors[:, k])
+        cnt = 0
+        for _ in range(n_perm):
+            rp = float(np.corrcoef(rk, y[rng.permutation(len(y))])[0, 1])
+            if abs(rp) >= abs(r_vals[k]):
+                cnt += 1
+        p_raw[k] = float((cnt + 1) / (n_perm + 1))
+    # Benjamini-Hochberg FDR
+    order = np.argsort(p_raw)
+    ranked = p_raw[order]
+    adj = np.empty(n_rec, dtype=np.float64)
+    prev = 1.0
+    for i in range(n_rec - 1, -1, -1):
+        prev = min(prev, ranked[i] * n_rec / float(i + 1))
+        adj[i] = prev
+    p_fdr = np.empty(n_rec, dtype=np.float64)
+    p_fdr[order] = np.clip(adj, 0.0, 1.0)
+    idx_sort = np.argsort(-np.abs(r_vals))
+    return [labels[i] for i in idx_sort], r_vals[idx_sort], p_fdr[idx_sort]
+
+
+def plot_dominance_and_receptors(
+    disorders: List[str],
+    dom_burden: Dict[str, float],
+    r2_burden: float,
+    dom_per_disorder: List[Dict[str, float]],
+    rec_labels_sorted: List[str],
+    rec_r_sorted: np.ndarray,
+    rec_fdr_sorted: np.ndarray,
+) -> plt.Figure:
+    """Plot multivariate dominance analysis and all 18 PET receptor correlations."""
+    fig, axes = plt.subplots(1, 3, figsize=(15.4, 4.9), constrained_layout=True)
+    fig.suptitle(
+        "Hansen et al. (2022) — Multivariate Dominance Analysis & 18 PET Receptor Vulnerability Maps",
+        fontsize=11.6,
+        fontweight="bold",
+    )
+
+    # Panel A: Dominance decomposition of cross-disorder mean |CT| burden
+    b_names = list(dom_burden.keys())
+    b_vals = [dom_burden[k] for k in b_names]
+    b_cols = ["#0f766e", "#2563eb", "#dc2626", "#d97706"][: len(b_names)]
+    axes[0].bar(np.arange(len(b_names)), b_vals, color=b_cols, edgecolor="#1f2937", lw=0.7)
+    for i, v in enumerate(b_vals):
+        axes[0].text(i, v + 0.008, f"{100.0 * v / max(r2_burden, 1e-9):.1f}%", ha="center", va="bottom", fontsize=8.0, fontweight="bold")
+    axes[0].set_xticks(np.arange(len(b_names)))
+    axes[0].set_xticklabels(b_names, rotation=18, ha="right", fontsize=8.0)
+    axes[0].set_ylabel("General dominance R²")
+    axes[0].set_ylim(0.0, max(b_vals) * 1.28)
+    axes[0].set_title(f"Mean |CT| Burden Dominance (Total R² = {r2_burden:.3f})")
+    axes[0].grid(axis="y", alpha=0.25)
+
+    # Panel B: Per-disorder stacked dominance (Local Biol / MEG Bands / SC Strength)
+    stack_keys = list(dom_per_disorder[0].keys())
+    stack_cols = ["#0f766e", "#2563eb", "#dc2626"]
+    y_pos = np.arange(len(disorders))
+    left = np.zeros(len(disorders), dtype=np.float64)
+    for sk, scol in zip(stack_keys, stack_cols):
+        vals = np.array([max(0.0, d[sk]) for d in dom_per_disorder], dtype=np.float64)
+        axes[1].barh(y_pos, vals, left=left, color=scol, alpha=0.88, label=sk)
+        left += vals
+    axes[1].set_yticks(y_pos)
+    axes[1].set_yticklabels(disorders, fontsize=7.5)
+    axes[1].set_xlim(0.0, max(float(left.max()) * 1.08, 0.92))
+    axes[1].set_xlabel("Explained variance (dominance R²)")
+    axes[1].set_title("Per-Disorder Dominance (Biol. vs. MEG vs. SC)")
+    axes[1].legend(frameon=True, facecolor="white", edgecolor="none", framealpha=0.88, fontsize=7.2, loc="upper center", bbox_to_anchor=(0.5, 1.0), ncol=3)
+    axes[1].set_ylim(-0.7, len(disorders) + 0.65)
+    axes[1].grid(axis="x", alpha=0.25)
+
+    # Panel C: All 18 cached PET receptor maps correlated with mean |CT| burden
+    yp = np.arange(len(rec_labels_sorted))[::-1]
+    cols_r = ["#b91c1c" if r > 0 else "#1d4ed8" for r in rec_r_sorted]
+    axes[2].barh(yp, rec_r_sorted, color=cols_r, alpha=0.86, height=0.72)
+    axes[2].axvline(0.0, color="#334155", lw=0.8)
+    for yi, rv, pf in zip(yp, rec_r_sorted, rec_fdr_sorted):
+        if pf < 0.05:
+            star = "**" if pf < 0.01 else "*"
+            ha = "left" if rv >= 0 else "right"
+            off = 0.015 if rv >= 0 else -0.015
+            axes[2].text(rv + off, yi, star, va="center", ha=ha, fontsize=8.5, fontweight="bold")
+    axes[2].set_yticks(yp)
+    axes[2].set_yticklabels(rec_labels_sorted, fontsize=7.6)
+    axes[2].set_xlim(-0.52, 0.52)
+    axes[2].set_xlabel("Pearson r vs. mean |ENIGMA CT| (* FDR<0.05)")
+    axes[2].set_title("18 PET Receptor Maps (receptors.csv)")
+    axes[2].grid(axis="x", alpha=0.25)
+    return fig
 
 
 def plot_empirical_vulnerability(
@@ -241,29 +390,30 @@ def plot_empirical_vulnerability(
 
 
 def plot_tvb_vulnerability_links(
-    disorders: List[str],
     sc_emp: np.ndarray,
     fc_emp: np.ndarray,
     fc_sim: np.ndarray,
     node_ei: np.ndarray,
     node_load_sim: np.ndarray,
     emp_ct_burden: np.ndarray,
-    sim_dis_corr: np.ndarray,
-    emp_dis_corr: np.ndarray,
     lyap_node_var: np.ndarray,
-    r_dis_perm_mean: float | None = None,
-    r_dis_perm_std: float | None = None,
+    rec_mean_load: np.ndarray,
+    r_var_perm_mean: float | None = None,
+    r_var_perm_std: float | None = None,
+    r_var_p: float | None = None,
+    r_rec_perm_mean: float | None = None,
+    r_rec_perm_std: float | None = None,
+    r_rec_p: float | None = None,
 ) -> plt.Figure:
-    """Plot TVB RWW + Lyapunov E/I hub-load links to cross-disorder vulnerability."""
+    """Plot TVB RWW + non-circular Lyapunov E/I & receptor propagation vs. vulnerability."""
     iu = np.triu_indices(sc_emp.shape[0], k=1)
     r_fc = float(np.corrcoef(fc_emp[iu], fc_sim[iu])[0, 1])
-    iu_d = np.triu_indices(len(disorders), k=1)
-    r_dis = float(np.corrcoef(emp_dis_corr[iu_d], sim_dis_corr[iu_d])[0, 1])
+    sc_deg = sc_emp.sum(axis=1)
 
     fig, axes = plt.subplots(2, 2, figsize=(12.8, 8.6))
     fig.suptitle(
-        "TVB ReducedWongWangExcInh + Lyapunov E/I Heterogeneity vs. Cross-Disorder Vulnerability",
-        fontsize=12,
+        "TVB ReducedWongWangExcInh + Spectral-Norm Lyapunov E/I & Receptor Propagation (No ct_z Injected)",
+        fontsize=11.6,
         fontweight="bold",
     )
 
@@ -275,7 +425,6 @@ def plot_tvb_vulnerability_links(
     ax.grid(alpha=0.25)
 
     ax = axes[0, 1]
-    sc_deg = sc_emp.sum(axis=1)
     sc_plot = ax.scatter(node_ei, node_load_sim, c=sc_deg, cmap="plasma", s=42, edgecolor="white", linewidth=0.4)
     ax.set_xlabel("Empirical receptor E/I ratio (z-score)")
     ax.set_ylabel("TVB simulated regional ΔFC hub load")
@@ -284,24 +433,34 @@ def plot_tvb_vulnerability_links(
     ax.grid(alpha=0.25)
 
     ax = axes[1, 0]
-    ax.scatter(lyap_node_var, emp_ct_burden, s=36, color="#2563eb", alpha=0.8)
+    ax.scatter(lyap_node_var, emp_ct_burden, c=sc_deg, cmap="viridis", s=38, alpha=0.88, edgecolor="white", linewidth=0.35)
     r_var = float(np.corrcoef(lyap_node_var, emp_ct_burden)[0, 1])
-    ax.set_xlabel("Lyapunov analytical regional variance")
+    ax.set_xlabel("Lyapunov analytical regional variance (spectral-norm SC)")
     ax.set_ylabel("Mean |ENIGMA CT abnormality|")
-    ax.set_title(f"Analytical Network Load vs. Vulnerability (r = {r_var:+.3f})")
+    if r_var_perm_mean is not None:
+        sd_txt = f"±{r_var_perm_std:.2f}" if r_var_perm_std is not None else ""
+        p_txt = f", p={r_var_p:.3f}" if r_var_p is not None else ""
+        ax.set_title(f"Analytical Variance vs. |CT| (r={r_var:+.3f}; perm={r_var_perm_mean:+.2f}{sd_txt}{p_txt})", fontsize=9.5)
+    else:
+        ax.set_title(f"Analytical Network Load vs. |CT| (r = {r_var:+.3f})")
     ax.grid(alpha=0.25)
 
     ax = axes[1, 1]
-    ax.scatter(emp_dis_corr[iu_d], sim_dis_corr[iu_d], s=32, color="#dc2626", alpha=0.75, label=f"True HCP SC (r = {r_dis:.3f})")
-    ax.set_xlabel("Empirical cross-disorder CT corr")
-    ax.set_ylabel("Simulated ΔFC profile corr (ct_z injected)")
-    if r_dis_perm_mean is not None:
-        sd_txt = f"±{r_dis_perm_std:.2f}" if r_dis_perm_std is not None else ""
-        ax.set_title(f"Structural Propagation Test (r={r_dis:.2f}; perm SC={r_dis_perm_mean:.2f}{sd_txt})", fontsize=9.8)
-        ax.plot([], [], " ", label=f"Node-perm SC null: r={r_dis_perm_mean:.2f}{sd_txt}")
-        ax.legend(frameon=False, fontsize=7.5, loc="best")
+    sc_p2 = ax.scatter(rec_mean_load, emp_ct_burden, c=sc_deg, cmap="plasma", s=40, alpha=0.88, edgecolor="white", linewidth=0.35)
+    r_rec = float(np.corrcoef(rec_mean_load, emp_ct_burden)[0, 1])
+    # Trend line
+    slope, intercept = np.polyfit(rec_mean_load, emp_ct_burden, 1)
+    xs = np.linspace(rec_mean_load.min(), rec_mean_load.max(), 100)
+    ax.plot(xs, slope * xs + intercept, color="#1f2937", lw=1.4, ls="--", alpha=0.75)
+    ax.set_xlabel("Independent 18-receptor Lyapunov mean |ΔFC| load")
+    ax.set_ylabel("Mean |ENIGMA CT abnormality|")
+    if r_rec_perm_mean is not None:
+        sd_txt = f"±{r_rec_perm_std:.2f}" if r_rec_perm_std is not None else ""
+        p_txt = f", p={r_rec_p:.3f}" if r_rec_p is not None else ""
+        ax.set_title(f"Receptor Propagation vs. |CT| (r={r_rec:+.3f}; perm={r_rec_perm_mean:+.2f}{sd_txt}{p_txt})", fontsize=9.5)
     else:
-        ax.set_title(f"Structural Propagation Test — ct_z injected (r = {r_dis:.3f})", fontsize=10.0)
+        ax.set_title(f"Independent Receptor Propagation vs. |CT| (r = {r_rec:+.3f})")
+    fig.colorbar(sc_p2, ax=ax, label="HCP SC strength")
     ax.grid(alpha=0.25)
 
     fig.tight_layout(rect=(0, 0, 1, 0.94))

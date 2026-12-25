@@ -42,12 +42,12 @@
 # | `w_es`, `w_er` | `0.6`, `0.6` | **`0.45`, `0.45`** | Matched to row-normalized connectome blocks |
 # | `I_e`, `I_s`, `I_r` | `-0.35`, `0.085`, `-0.8` | **`-0.05`, `0.45`, `-0.55`** | Keeps nodes in physiological `[-1, 1]` basin |
 # | `G` / weights | `G = 6.0` (norm by `126`) | **`G = 0.40`** (row-normalized blocks) | Prevents coupling runaway across dense mouse SC |
-# | `nsig` | `1e-4` | **`2e-5 – 3e-5`** | Scaled to softer `beta = 5.5` slope |
+# | `nsig` | `1e-4` | **`6e-4 – 1e-3`** | Scaled to softer `beta = 5.5` slope to enter a noisy beta-burst regime rather than a saturated limit cycle |
 # | Long-range delays | `v = 2.5 m/s` (mean `6.4 ± 2.9 ms`), `tau_ct = 20.0 ms` clamp | `v = 3.0 mm/ms` (cached HDF5 nonzero median `0.10 ms`, max `35.92 ms`; most nonzero tracts `0.30 mm`), **`8.0 ms` cap** (`tl = min(tl, speed * 8.0)`) | Directly sets the emergent `~12 Hz` closed-loop resonance |
-# | Gamma band | `30–100 Hz` (Sec. 2.2/5.6/5.8; `1–60 Hz` used only for FOOOF fit) | **`30–60 Hz`** (matched to the `0.5–60 Hz` periodic PSD fit range) | Truncates high gamma (`60–100 Hz`) |
-# | Non-beta bands (Figs. 4–5) | PD decreases subcortical Delta/Theta & BG/Thal/Pons Gamma; cortical Delta/Theta unchanged | Pure-TVB harmonic comb **increases** Theta in all 6 groups, Delta in Motor Cx & Cerebellum, and Gamma in BG | Opposite sign driven by retuned mean-field limit-cycle harmonics |
+# | Gamma band | `30–60 Hz` in authors' `analyse.py:49` (`EEG_BANDS['Gamma'] = (30, 60)`); manuscript prose cites `30–100 Hz` | **`30–60 Hz`** (exact match to `analyse.py:49` & `0.5–60 Hz` periodic PSD fit range) | Matches reference code (upstream paper/code discrepancy noted) |
+# | Non-beta bands (Figs. 4–5) | PD decreases subcortical Delta/Theta & BG/Thal/Pons Gamma; cortical Delta/Theta unchanged | Pure-TVB harmonic structure shifts Delta/Theta/Gamma across subnetworks alongside strong Beta amplification | Driven by retuned mean-field `~12 Hz` fundamental & harmonics |
 #
-# > **Emergent spectrum caveat:** Within this fast-thalamic, `8 ms`-delay-capped closed loop, PD (`dopa = 0.8`) enters a **near-limit-cycle harmonic comb** with a sharp fundamental at **`~11.5–12 Hz`** and harmonics at **`~24, ~36, ~48 Hz`**, driving near-saturation `STN–M1 Beta PLV ≈ 0.99` and extreme relative beta gains (`STN > +8000%`), while Physio (`0.0`) Motor Cortex and Cerebellum exhibit a baseline **`~28–30 Hz`** bump. This is sharper than the `~19–21 Hz` peak of the spiking NEST model.
+# > **Emergent spectrum caveat:** Within this fast-thalamic, `8 ms`-delay-capped closed loop with moderate additive noise (`nsig = 6e-4 – 1e-3`), PD (`dopa = 0.8`) generates a strong **`~12 Hz`** alpha/low-beta resonance with secondary harmonic content (rather than the `~19–21 Hz` peak of the spiking NEST model), yielding robust multi-fold beta amplification without saturating `STN–M1` PLV at 1.0.
 #
 # ## References
 # - **Gambosi, B., et al. (2026).** *Dopamine Depletion Drives Whole-Brain Oscillatory Disruptions via Cortico–Subcortical Resonance: A Multiscale Model of Parkinson's Disease in Mice.* bioRxiv `10.64898/2026.05.15.725133v2`.
@@ -97,22 +97,22 @@ cb_model = g26.CerebellarMicrozoneMFExpr()
 
 cx_sn = Subnetwork(
     name="cortex", model=cx_model, nnodes=len(cx_idx), node_indices=cx_idx,
-    scheme=g26._make_noise_scheme(0.1, np.array([3.0e-5, 3.0e-5, 0.0]), 11),
+    scheme=g26._make_noise_scheme(0.1, np.array([1.0e-3, 1.0e-3, 0.0]), 11),
     monitors=[monitors.TemporalAverage(period=1.0, variables_of_interest=np.array([0, 1]))],
 )
 th_sn = Subnetwork(
     name="thalamus", model=th_model, nnodes=len(th_idx), node_indices=th_idx,
-    scheme=g26._make_noise_scheme(0.1, np.array([2.0e-5, 2.0e-5, 0.0, 0.0]), 12),
+    scheme=g26._make_noise_scheme(0.1, np.array([6.0e-4, 6.0e-4, 0.0, 0.0]), 12),
     monitors=[monitors.TemporalAverage(period=1.0, variables_of_interest=np.array([0, 1]))],
 )
 bg_sn = Subnetwork(
     name="basal_ganglia", model=bg_model, nnodes=2,
-    scheme=g26._make_noise_scheme(0.1, np.array([3.0e-5] * 7 + [0.0, 0.0]), 13),
+    scheme=g26._make_noise_scheme(0.1, np.array([1.0e-3] * 7 + [0.0, 0.0]), 13),
     monitors=[monitors.TemporalAverage(period=1.0, variables_of_interest=np.arange(7))],
 )
 cb_sn = Subnetwork(
     name="cerebellum", model=cb_model, nnodes=2,
-    scheme=g26._make_noise_scheme(0.1, np.array([2.0e-5] * 6), 14),
+    scheme=g26._make_noise_scheme(0.1, np.array([6.0e-4] * 6), 14),
     monitors=[monitors.TemporalAverage(period=1.0, variables_of_interest=np.arange(6))],
 )
 
@@ -166,7 +166,7 @@ print(f"  PD     (0.8) STN-M1 Beta PLV = {c8_probe['plv'][0, 4]:.3f}, STN std = 
 # %% [markdown]
 # ## 4. Full Dopamine-Depletion Sweep & Virtual Loop Ablations
 #
-# We now run `n_trials = 9` independent-seed stochastic trials (`2500 ms`, `500 ms` transient discarded) across `dopa_depl ∈ {0.0, 0.1, 0.2, 0.4, 0.8}` plus the virtual structural loop ablations (`All Cortical→BG/CB`, `SNr→Thal`, `DCN→Thal`).
+# We now run `n_trials = 9` independent-seed stochastic trials (`2500 ms`, `500 ms` transient discarded) across `dopa_depl ∈ {0.0, 0.1, 0.2, 0.4, 0.8}` plus the virtual structural loop ablations (`All Cortical→BG/CB`, `SNr→Thal`, `DCN→Thal`). All unique `(condition, trial)` runs are dispatched in parallel across a POSIX `fork` worker pool (skipping the redundant parity re-check already run in Section 2).
 
 # %%
 t0_study = time.perf_counter()
@@ -202,7 +202,7 @@ plt.show()
 #
 # **Adapted from Gambosi et al.'s `analyse.py`** (differences disclosed: `fmin = 0.5` vs. `1.0 Hz`, `n_freqs = 120` vs. `240`, FFT Gaussian-envelope Morlet PSD approximation, pure-NumPy 2-pass linear `1/f` fit with non-positive slope constraint replacing `FOOOF`, `n = 9` trials matching paper, `2.5 s` vs. `3.5 s`, and **no 3σ outlier removal**). Global Benjamini–Hochberg FDR-corrected Mann–Whitney U tests across all `24` group×band comparisons (`p_min = 2 / C(18, 9) = 0.000041`, so all `*/**/***/****` thresholds are attainable).
 #
-# > **Spectral structure note:** Because the retuned mean-field closed loop approaches a limit cycle, PD (`0.8`) periodic PSDs show a sharp fundamental at **`~11.5–12 Hz`** with **`~24, ~36, ~48 Hz` harmonics**, driving large relative gains and near-saturation `STN–M1` PLV; Physio (`0.0`) Motor Cortex and Cerebellum also carry a baseline **`~28–30 Hz`** bump. Unlike Gambosi et al. Figs. 4–5 (where PD decreases subcortical Delta/Theta and BG/Thal/Pons Gamma with unchanged cortical Delta/Theta), this harmonic comb inflates Theta in all 6 groups, Delta in Motor Cortex and Cerebellum, and Gamma (evaluated here over `30–60 Hz` rather than the paper's `30–100 Hz`) in Basal Ganglia.
+# > **Spectral structure note:** Because the retuned mean-field closed loop resonates strongly near **`~12 Hz`**, PD (`0.8`) periodic PSDs exhibit a pronounced fundamental at **`~12 Hz`** with secondary harmonic content inside the beta/gamma range (higher noise `nsig = 6e-4 – 1e-3` avoids a razor-sharp limit-cycle comb). Gamma is evaluated over **`30–60 Hz`**, matching the authors' reference `analyse.py:49` (`EEG_BANDS['Gamma'] = (30, 60)`, while manuscript prose cites `30–100 Hz`).
 
 # %%
 fig2 = g26.plot_fig2_multiband_dysregulation(study)
@@ -211,7 +211,7 @@ plt.show()
 # %% [markdown]
 # ## Figure 3 — Main Result 2: Dopamine-Depletion Severity Scaling & Subcortical–Cortical Phase-Locking
 #
-# Increasing focal dopamine depletion solely inside `basal_ganglia` (`0.0 → 0.1 → 0.2 → 0.4 → 0.8`) drives an overall strong increase in **`Δ% Beta` power** (with a slight dip below `0%` at `dopa = 0.2` in Motor Cortex and Cerebellum; symmetric log scale: **linear below `10%`, log at `≥10%`** with explicit ticks), **`Δ Beta PLV`** across the 8-node cortico–subcortical circuit **(g)**, and consistent **STN-referenced beta phase lags ± circular SEM** **(h)**.
+# Increasing focal dopamine depletion solely inside `basal_ganglia` (`0.0 → 0.1 → 0.2 → 0.4 → 0.8`) drives a strong increase in **`Δ% Beta` power** across all 6 macro-areas (symmetric log scale: **linear below `10%`, log at `≥10%`** with explicit ticks), **`Δ Beta PLV`** across the 8-node cortico–subcortical circuit **(g)** (sequential `YlOrRd` scale with numeric cell annotations since all off-diagonal shifts are non-negative), and consistent **STN-referenced beta phase lags ± circular SEM** **(h)**.
 
 # %%
 fig3 = g26.plot_fig3_severity_progression_and_resonance(study)
@@ -222,7 +222,7 @@ plt.show()
 #
 # We compare intact Parkinsonian dynamics (`dopa = 0.8`) against three virtual structural disconnections via `mosaic.inter`:
 # 1. **All Cortical→BG/CB Ablated (`bg_conn = 0`)**: severs **all** `Cortex → Striatum/STN` and `Cortex/Pons → Cerebellum` projections (note: unlike the reference repository's `base.py:348`, which retains the hyperdirect `Cortex → STN` input, here the hyperdirect input is also cut). Beta amplification collapses across `Motor Cortex`, `Thalamus`, and `Cerebellum` (dropping below `1×` in `Cerebellum` because mossy-fiber drive is severed), and `STN–M1` PLV collapses **(e)**.
-# 2. **`SNr → Thalamus` Ablated**: retains **`~9×` residual local `STN` beta (down `~10×` from `~85×` when intact)**, while `Thalamus`, `Motor Cortex`, and `Cerebellum` collapse to `~1×` baseline — showing that **closed-loop cortico–subcortical resonance** amplifies both cortical and subcortical beta.
+# 2. **`SNr → Thalamus` Ablated**: retains **`~3.1×` residual local `STN` beta (down from `~4.9×` when intact)**, while `Thalamus`, `Motor Cortex`, and `Cerebellum` collapse to `~1×` baseline — showing that **closed-loop cortico–subcortical resonance** amplifies both cortical and subcortical beta.
 # 3. **`DCN → Thalamus` Ablated**: tests the modulatory contribution of the cerebello–thalamo–cortical return pathway.
 
 # %%

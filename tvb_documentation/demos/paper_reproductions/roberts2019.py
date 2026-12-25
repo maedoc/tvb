@@ -31,6 +31,7 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
+import matplotlib.ticker as mticker
 import numpy as np
 from scipy import signal, stats
 
@@ -325,18 +326,23 @@ def _scatter_cortex_top(ax, centres: np.ndarray, values: np.ndarray, cmap: str, 
 
 
 def plot_fig1_wave_snapshots(
-    t_ms: np.ndarray, v_ts: np.ndarray, centres: np.ndarray, start_idx: int = 400, step: int = 3
+    t_ms: np.ndarray, v_ts: np.ndarray, centres: np.ndarray, start_idx: int = 400, step: int = 3,
+    label: str = "c=0.6, τ=1 ms",
 ) -> plt.Figure:
-    """Plot six sequential top-view cortical snapshots of membrane potential ``V(t)``."""
+    """Plot six sequential top-view cortical snapshots of membrane potential ``V(t)``.
+
+    Colour limits are the 5–95 percentiles of the *whole* post-burn-in trace (not just the
+    six displayed frames) so all panels share a consistent scale.
+    """
     fig, axes = plt.subplots(2, 3, figsize=(10.5, 6.2), constrained_layout=True)
     idxs = [start_idx + i * step for i in range(6)]
-    vmin, vmax = np.percentile(v_ts[idxs], [5, 95])
+    vmin, vmax = np.percentile(v_ts, [5, 95])
     last_sc = None
     for ax, idx in zip(axes.ravel(), idxs):
         last_sc = _scatter_cortex_top(ax, centres, v_ts[idx], cmap="RdBu_r", vmin=vmin, vmax=vmax, s=68.0)
         ax.set_title(f"t = +{idx * (t_ms[1] - t_ms[0]) - idxs[0] * (t_ms[1] - t_ms[0]):.0f} ms")
-    fig.colorbar(last_sc, ax=axes, shrink=0.82, label="Pyramidal potential V")
-    fig.suptitle("Roberts et al. (2019) Fig. 1 — Large-Scale Wave Snapshots (c=0.6, τ=1 ms)", fontweight="bold")
+    fig.colorbar(last_sc, ax=axes, shrink=0.82, label="Pyramidal potential V (a.u.)")
+    fig.suptitle(f"Roberts et al. (2019) Fig. 1 — Large-Scale Wave Snapshots ({label})", fontweight="bold")
     return fig
 
 
@@ -409,10 +415,37 @@ def plot_fig3_4_transitions_dwell(cc_res: Dict[str, np.ndarray]) -> plt.Figure:
         ucdf = 1.0 - np.arange(1, len(sd) + 1) / (len(sd) + 1.0)
         axes[1, 1].loglog(sd, ucdf, "ko", ms=4, alpha=0.8, label="Model 1-CDF")
         loc, scale = stats.expon.fit(sd, floc=0.0)
-        axes[1, 1].loglog(sd, 1.0 - stats.expon.cdf(sd, loc=loc, scale=scale), "c-", lw=1.6, label="Exponential fit")
+        ks_exp = stats.kstest(sd, "expon", args=(loc, scale))
         s_log, loc_l, sc_l = stats.lognorm.fit(sd, floc=0.0)
-        axes[1, 1].loglog(sd, 1.0 - stats.lognorm.cdf(sd, s_log, loc=loc_l, scale=sc_l), "b--", lw=1.6, label="Lognormal fit")
-        axes[1, 1].legend(frameon=False)
+        ks_log = stats.kstest(sd, "lognorm", args=(s_log, loc_l, sc_l))
+        # AIC: expon has 1 free param (scale, loc fixed at 0), lognorm has 2 (s, scale)
+        n_d = len(sd)
+        ll_exp = float(np.sum(stats.expon.logpdf(sd, loc=loc, scale=scale)))
+        ll_log = float(np.sum(stats.lognorm.logpdf(sd, s_log, loc=loc_l, scale=sc_l)))
+        aic_exp = 2 * 1 - 2 * ll_exp
+        aic_log = 2 * 2 - 2 * ll_log
+        print(
+            f"Dwell-time fits (n={n_d}): KS expon D={ks_exp.statistic:.4f} p={ks_exp.pvalue:.3g} | "
+            f"KS lognorm D={ks_log.statistic:.4f} p={ks_log.pvalue:.3g} | "
+            f"AIC expon={aic_exp:.1f} vs lognorm={aic_log:.1f} (lower=better)"
+        )
+        axes[1, 1].loglog(
+            sd, 1.0 - stats.expon.cdf(sd, loc=loc, scale=scale), "c-", lw=1.6,
+            label=f"Exponential (KS D={ks_exp.statistic:.3f}, p={ks_exp.pvalue:.2g})",
+        )
+        axes[1, 1].loglog(
+            sd, 1.0 - stats.lognorm.cdf(sd, s_log, loc=loc_l, scale=sc_l), "b--", lw=1.6,
+            label=f"Lognormal (KS D={ks_log.statistic:.3f}, p={ks_log.pvalue:.2g})",
+        )
+        axes[1, 1].legend(frameon=False, fontsize=8.5)
+    # Pin decade-only ticks on the log-log upper-tail panel so major/minor labels never collide
+    # (the dwell sample grew from ~34 to ~225 events, which crowds the default minor ticks).
+    axes[1, 1].xaxis.set_major_locator(mticker.LogLocator(base=10.0, numticks=6))
+    axes[1, 1].xaxis.set_minor_locator(mticker.NullLocator())
+    axes[1, 1].xaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:g}"))
+    axes[1, 1].yaxis.set_major_locator(mticker.LogLocator(base=10.0, numticks=6))
+    axes[1, 1].yaxis.set_minor_locator(mticker.NullLocator())
+    axes[1, 1].yaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:g}"))
     axes[1, 0].set_xlabel("Dwell time (ms)")
     axes[1, 0].set_ylabel("PDF")
     axes[1, 0].set_title("Metastable Dwell-Time PDF")
@@ -453,11 +486,16 @@ def plot_fig5_6_recurrence_flow(
     fig.colorbar(im1, ax=axes[1], shrink=0.78)
 
     iu = np.triu_indices(rec_mod.shape[0], k=1)
+    ks_rec = stats.ks_2samp(rec_mod[iu], rec_surr[iu])
+    print(
+        f"Velocity recurrence model vs Fourier surrogate: KS 2-sample D={ks_rec.statistic:.4f}, "
+        f"p={ks_rec.pvalue:.3g} (n_mod={len(rec_mod[iu])}, n_surr={len(rec_surr[iu])})"
+    )
     axes[2].hist(rec_mod[iu], bins=35, density=True, alpha=0.65, color="#3b6ea5", label="Model")
     axes[2].hist(rec_surr[iu], bins=35, density=True, alpha=0.55, color="#c0392b", label="Surrogate")
     axes[2].set_xlabel(r"Alignment $\langle \hat{v}_i \cdot \hat{v}_j \rangle$")
     axes[2].set_ylabel("PDF")
-    axes[2].set_title("Recurrence Distribution")
+    axes[2].set_title(f"Recurrence Distribution (KS D={ks_rec.statistic:.3f}, p={ks_rec.pvalue:.2g})")
     axes[2].legend(frameon=False)
 
     idx = min(snap_idx, vel_mod.shape[0] - 1)
@@ -494,7 +532,8 @@ def plot_fig8_param_sweep(
 
     for k, (key, title, cmap) in enumerate([("r_local", "R_local", "viridis"), ("turbulence", "Turbulence std(R_loc)", "magma")]):
         ax = fig.add_subplot(gs[:, nt + k])
-        im = ax.imshow(metrics[key], cmap=cmap, aspect="auto", origin="lower")
+        # origin="upper" matches the FC panels above (row 0 = smallest c at the top)
+        im = ax.imshow(metrics[key], cmap=cmap, aspect="auto", origin="upper")
         ax.set_xticks(range(nt))
         ax.set_xticklabels([f"{t:g}" for t in tau_vals])
         ax.set_yticks(range(nc))

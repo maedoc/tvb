@@ -25,10 +25,86 @@ from typing import Dict, List, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy import stats
 from scipy.signal import butter, sosfiltfilt
 from tvb.analyzers.spectral import compute_bandpower, compute_welch_psd
+from tvb.simulator import models
 
 from . import data_utils, neuro_io
+
+# ---------------------------------------------------------------------------
+# Custom ExprVm models for Kasanov et al. (2025) entrainment & adaptation
+# ---------------------------------------------------------------------------
+
+SupHopfDriveExpr = models.ExprModel.from_equations(
+    "SupHopfDriveExpr",
+    state_vars=("x", "y", "clk"),
+    params={
+        "a": (0.008, -0.1, 0.1),
+        "omega": (2.0 * np.pi * 0.006, 0.0, 0.5),
+        "amp_drive": (0.0, 0.0, 0.1),
+        "w_drive": (2.0 * np.pi * 0.006, 0.0, 0.5),
+        "stim_on": (2000.0, 0.0, 1e6),
+        "stim_off": (1e6, 0.0, 1e7),
+    },
+    coupling_terms=("c_x",),
+    intermediates=(
+        ("r2", "x * x + y * y"),
+        ("gate", "0.5 * (1.0 + tanh((clk - stim_on) * 2.0)) * 0.5 * (1.0 - tanh((clk - stim_off) * 2.0))"),
+        ("drive", "amp_drive * gate * sin(w_drive * clk)"),
+    ),
+    equations={
+        "x": "(a - r2) * x - omega * y + c_x + drive",
+        "y": "(a - r2) * y + omega * x",
+        "clk": "1.0",
+    },
+    cvar=[0],
+    ranges={"x": (-2.0, 2.0), "y": (-2.0, 2.0), "clk": (0.0, 1e5)},
+    voi=("x", "y"),
+    doc="6 Hz SupHopf oscillator with smooth time-gated sinusoidal tACS drive (Kasanov et al. 2025).",
+)
+
+SupHopfAdaptExpr = models.ExprModel.from_equations(
+    "SupHopfAdaptExpr",
+    state_vars=("x", "y", "s_pow", "adapt", "clk"),
+    params={
+        "a": (0.0028, -0.1, 0.1),
+        "omega": (2.0 * np.pi * 0.006, 0.0, 0.5),
+        "dip": (1.0, -2.0, 2.0),
+        "is_post": (0.0, 0.0, 1.0),
+        "amp_drive": (0.0, 0.0, 0.1),
+        "w_drive": (2.0 * np.pi * 0.006, 0.0, 0.5),
+        "stim_on": (2000.0, 0.0, 1e6),
+        "stim_off": (6000.0, 0.0, 1e7),
+        "tau_adapt": (4000.0, 100.0, 20000.0),
+        "k_adapt": (0.08, 0.0, 2.0),
+        "g_adapt": (0.0065, 0.0, 0.1),
+        "p_thresh": (0.0075, 0.0, 0.2),
+    },
+    coupling_terms=("c_x", "c_y", "c_pow"),
+    intermediates=(
+        ("r2", "x * x + y * y"),
+        ("gate", "0.5 * (1.0 + tanh((clk - stim_on) * 2.0)) * 0.5 * (1.0 - tanh((clk - stim_off) * 2.0))"),
+        ("drive", "dip * amp_drive * gate * sin(w_drive * clk)"),
+        ("dp", "c_pow - p_thresh"),
+        ("f_excess", "0.5 * (dp + sqrt(dp * dp + 1e-10))"),
+        ("a_eff", "a - is_post * g_adapt * tanh(1.2 * adapt)"),
+    ),
+    equations={
+        "x": "(a_eff - r2) * x - omega * y + c_x + drive",
+        "y": "(a_eff - r2) * y + omega * x + c_y",
+        "s_pow": "(r2 - s_pow) * 0.1",
+        "adapt": "is_post * (-adapt / tau_adapt + k_adapt * f_excess)",
+        "clk": "1.0",
+    },
+    cvar=[0, 1, 2],
+    ranges={"x": (-2.0, 2.0), "y": (-2.0, 2.0), "s_pow": (0.0, 2.0), "adapt": (0.0, 5.0), "clk": (0.0, 1e5)},
+    voi=("x", "y"),
+    doc=(
+        "Fronto-parietal SupHopf circuit with phenomenological slow inhibitory cross-band "
+        "adaptation driven by frontal theta power (Kasanov et al. 2025)."
+    ),
+)
 
 CACHE_SUBDIR = "kasanov2025"
 DATASET_ID = "ds005034"
@@ -144,9 +220,25 @@ def _synthetic_rest_eeg(seed: int = 42) -> Dict[str, object]:
     return out
 
 
+def _parse_events_tsv(tsv_path) -> Dict[str, float]:
+    """Extract ``eyec`` and ``eyeo`` event onset times (seconds) from a BIDS events.tsv."""
+    events: Dict[str, float] = {}
+    with open(tsv_path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        for row in reader:
+            val = (row.get("value") or row.get("trial_type") or "").strip().lower()
+            onset_str = (row.get("onset") or "").strip()
+            if val in ("eyec", "eyeo") and onset_str:
+                try:
+                    events[val] = float(onset_str)
+                except ValueError:
+                    pass
+    return events
+
+
 def load_kasanov2025_rest_eeg(
     subject_id: str = "sub-04",
-    max_seconds: float = 150.0,
+    max_seconds: float = 155.0,
     seed: int = 42,
 ) -> Dict[str, object]:
     """Download paired sham/verum resting-state EEG from OpenNeuro ``ds005034``."""
@@ -155,11 +247,16 @@ def load_kasanov2025_rest_eeg(
             "subject_id": subject_id,
             "is_synthetic": False,
             "source": f"openneuro:{DATASET_ID}/{subject_id}",
+            "events": {},
         }
         for ses in ("sham", "verum"):
+            ev_path = None
             for ext in ("events.tsv", "channels.tsv", "eeg.json"):
                 rel = f"{subject_id}/ses-{ses}/eeg/{subject_id}_ses-{ses}_task-rest_{ext}"
-                neuro_io.fetch_openneuro_s3_file(DATASET_ID, rel, subdir=CACHE_SUBDIR, timeout=60)
+                p = neuro_io.fetch_openneuro_s3_file(DATASET_ID, rel, subdir=CACHE_SUBDIR, timeout=60)
+                if ext == "events.tsv":
+                    ev_path = p
+            out["events"][ses] = _parse_events_tsv(ev_path) if ev_path is not None else {}
             rel_set = f"{subject_id}/ses-{ses}/eeg/{subject_id}_ses-{ses}_task-rest_eeg.set"
             set_path = neuro_io.fetch_openneuro_s3_file(
                 DATASET_ID, rel_set, subdir=CACHE_SUBDIR, timeout=180
@@ -231,14 +328,48 @@ def compute_beh_delta_summary(
     return mean, sem
 
 
+def holm_bonferroni(pvals: Sequence[float]) -> np.ndarray:
+    """Apply Holm-Bonferroni step-down family-wise error correction."""
+    p = np.asarray(pvals, dtype=np.float64)
+    m = len(p)
+    order = np.argsort(p)
+    adj = np.empty(m, dtype=np.float64)
+    running_max = 0.0
+    for rank, idx in enumerate(order):
+        val = min(1.0, float(p[idx]) * (m - rank))
+        running_max = max(running_max, val)
+        adj[idx] = running_max
+    return adj
+
+
+def compute_beh_paired_stats(
+    sham: np.ndarray,
+    verum: np.ndarray,
+) -> Dict[str, np.ndarray]:
+    """Compute condition-wise paired t-tests (verum - sham) with Holm correction."""
+    diff = verum - sham
+    n_c = diff.shape[1]
+    t_vals = np.zeros(n_c, dtype=np.float64)
+    p_raw = np.ones(n_c, dtype=np.float64)
+    for ci in range(n_c):
+        d = diff[:, ci]
+        d = d[np.isfinite(d)]
+        if d.size >= 3 and np.std(d, ddof=1) > 1e-12:
+            res = stats.ttest_rel(verum[np.isfinite(diff[:, ci]), ci], sham[np.isfinite(diff[:, ci]), ci])
+            t_vals[ci] = float(res.statistic)
+            p_raw[ci] = float(res.pvalue)
+    return {"t": t_vals, "p_raw": p_raw, "p_holm": holm_bonferroni(p_raw)}
+
+
 def plot_empirical_kasanov(
     beh: Dict[str, object],
     psd_sham: Dict[str, object],
     psd_verum: Dict[str, object],
     subject_id: str,
 ) -> plt.Figure:
-    """Plot empirical resting PSD, bandpower ratios, and behavioral WM null effect."""
-    fig, axes = plt.subplots(2, 2, figsize=(13.0, 9.0))
+    """Plot empirical resting PSD, bandpower ratios, and behavioral WM null effect (Acc, d', RT)."""
+    fig = plt.figure(figsize=(14.2, 8.6))
+    gs = fig.add_gridspec(2, 6, hspace=0.40, wspace=0.58)
     tag = " [synthetic]" if beh.get("is_synthetic") or subject_id == "synthetic" else ""
     fig.suptitle(
         f"Kasanov et al. (2025) — Single-Subject Resting EEG ({subject_id}, all-ch avg; no CSD/ICA/ROIs){tag}\n"
@@ -247,7 +378,7 @@ def plot_empirical_kasanov(
         fontweight="bold",
     )
 
-    ax = axes[0, 0]
+    ax = fig.add_subplot(gs[0, :3])
     fr = np.asarray(psd_sham["freqs"])
     p_s = np.asarray(psd_sham["psd"])
     p_v = np.asarray(psd_verum["psd"])
@@ -258,10 +389,10 @@ def plot_empirical_kasanov(
     ax.axvline(6.0, color="#2a9d8f", ls="--", lw=1.2, label="tACS 6 Hz")
     ax.set_xlabel("Frequency (Hz)")
     ax.set_ylabel("PSD (µV²/Hz)")
-    ax.set_title(f"Resting-State EC PSD ({subject_id}, ds005034; single subj)")
-    ax.legend(fontsize=7.5, loc="upper right")
+    ax.set_title(f"A  Resting-State EC PSD ({subject_id}, ds005034; trimmed pre-eyeo)", fontsize=9.8, fontweight="bold")
+    ax.legend(fontsize=7.3, loc="upper right")
 
-    ax = axes[0, 1]
+    ax = fig.add_subplot(gs[0, 3:])
     bands = list(EEG_BANDS.keys())
     s_abs = [psd_sham["bp_abs"][b] for b in bands]
     v_abs = [psd_verum["bp_abs"][b] for b in bands]
@@ -273,28 +404,40 @@ def plot_empirical_kasanov(
         ax.text(i, max(sv, vv) * 1.04, f"{pct:+.1f}%", ha="center", fontsize=8.5, fontweight="bold")
     ax.set_xticks(xb)
     ax.set_xticklabels([b.capitalize() for b in bands])
-    ax.set_ylim(0.0, max(s_abs + v_abs) * 1.16)
+    ax.set_ylim(0.0, max(s_abs + v_abs) * 1.18)
     ax.set_ylabel("Absolute bandpower (µV²)")
-    ax.set_title("Verum vs. Sham Resting Bandpower")
+    ax.set_title("B  Verum vs. Sham Resting Bandpower", fontsize=9.8, fontweight="bold")
     ax.legend(fontsize=8)
 
     conds = [c.replace("_", "\n") for c in beh["conditions"]]
     xc = np.arange(len(conds))
-    for ax_i, metric, ylabel, title in [
-        (axes[1, 0], "accuracy", "Δ Accuracy (verum − sham, %)", f"WM Accuracy Effect (n={beh['n_subjects']})"),
-        (axes[1, 1], "dprime", "Δ Sensitivity d' (verum − sham)", f"WM Sensitivity d' Effect (n={beh['n_subjects']})"),
-    ]:
+    panels = [
+        (fig.add_subplot(gs[1, 0:2]), "accuracy", "Δ Accuracy (verum − sham, %)", f"C  WM Accuracy (n={beh['n_subjects']})"),
+        (fig.add_subplot(gs[1, 2:4]), "dprime", "Δ Sensitivity d' (verum − sham)", f"D  WM d' (n={beh['n_subjects']})"),
+        (fig.add_subplot(gs[1, 4:6]), "RT", "Δ RT (verum − sham, s)", f"E  WM Reaction Time (n={beh['n_subjects']})"),
+    ]
+    for ax_i, metric, ylabel, title in panels:
         sham_m, verum_m = beh[metric]
         mu, se = compute_beh_delta_summary(sham_m, verum_m)
+        pstat = compute_beh_paired_stats(sham_m, verum_m)
         cols = ["#e63946" if v < 0 else "#2a9d8f" for v in mu]
         ax_i.bar(xc, mu, yerr=se, color=cols, capsize=3, alpha=0.88)
         ax_i.axhline(0.0, color="k", lw=0.9)
         ax_i.set_xticks(xc)
-        ax_i.set_xticklabels(conds, fontsize=8)
-        ax_i.set_ylabel(ylabel)
-        ax_i.set_title(title)
+        ax_i.set_xticklabels(conds, fontsize=7.0)
+        ax_i.set_ylabel(ylabel, fontsize=8.8)
+        p_min = float(np.min(pstat["p_holm"]))
+        p_raw_min = float(np.min(pstat["p_raw"]))
+        ax_i.set_title(f"{title}\nmin p_raw={p_raw_min:.3f}, p_Holm={p_min:.3f}", fontsize=8.9, fontweight="bold")
+        y_lo, y_hi = ax_i.get_ylim()
+        span = max(y_hi - y_lo, 1e-6)
+        ax_i.set_ylim(y_lo - 0.08 * span, y_hi + 0.14 * span)
+        for ci, (mv, sv, ph) in enumerate(zip(mu, se, pstat["p_holm"])):
+            if ph < 0.05:
+                y_pos = mv + sv + 0.03 * span if mv >= 0 else mv - sv - 0.06 * span
+                ax_i.text(ci, y_pos, "*", ha="center", va="bottom" if mv >= 0 else "top", fontsize=11, fontweight="bold")
 
-    fig.tight_layout(rect=[0, 0, 1, 0.955])
+    fig.subplots_adjust(left=0.06, right=0.98, top=0.89, bottom=0.08)
     return fig
 
 
@@ -317,8 +460,8 @@ def plot_tvb_tacs_limits(
     """Plot TVB SupHopf Arnold tongue, relaxation limit, and off-target alpha suppression."""
     fig, axes = plt.subplots(2, 2, figsize=(13.0, 9.0))
     fig.suptitle(
-        "TVB SupHopf + Sinusoid (0.006 kHz) — 6 Hz tACS Entrainment Limits & Alpha Suppression",
-        fontsize=12.0,
+        "TVB ExprModel + mosaic (Heun dt=0.5 ms) — 6 Hz tACS Entrainment Limits & Alpha Suppression",
+        fontsize=11.8,
         fontweight="bold",
     )
 
@@ -337,27 +480,39 @@ def plot_tvb_tacs_limits(
     ax.axhline(strong_amp, color="#e63946", ls=":", lw=1.8, label=f"Strong ({strong_amp:.4f})")
     ax.set_xlabel("tACS frequency (Hz)")
     ax.set_ylabel("Drive amplitude A (TVB units)")
-    ax.set_title("6 Hz SupHopf Arnold Tongue (PLV≈0.99 @ 0.0005)")
+    ax.set_title("A  6 Hz SupHopf Arnold Tongue (ExprModel, Heun dt=0.5 ms)")
     ax.legend(fontsize=7.3, loc="lower left", frameon=True, facecolor="black", framealpha=0.45, labelcolor="white")
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="PLV")
 
     ax = axes[0, 1]
-    ax.plot(relax_a, relax_tau_ms, "o-", color="#1d3557", lw=2.0, ms=6)
-    ax.axvline(0.0, color="#e63946", ls="--", lw=1.1, label="Hopf bifurcation (a=0)")
+    a_dense = np.linspace(float(relax_a.min()), float(relax_a.max()), 120)
+    tau_theory = 1.0 / np.abs(a_dense)
+    ax.plot(a_dense, tau_theory, "--", color="#e63946", lw=1.8, label=r"Theory $\tau = 1/|a|$")
+    ax.plot(relax_a, relax_tau_ms, "o-", color="#1d3557", lw=2.0, ms=6, label="TVB nb.sweep (simulated)")
+    ax.axvline(0.0, color="#666666", ls=":", lw=1.1, label="Hopf bifurcation (a=0)")
     ax.set_xlabel("Hopf bifurcation parameter a (ms⁻¹)")
     ax.set_ylabel("Post-stimulus envelope decay τ (ms)")
-    ax.set_title("Rapid Post-Stimulus Relaxation (nb.sweep, Heun dt=0.5 ms)")
+    ax.set_title("B  Rapid Post-Stimulus Relaxation (nb.sweep, Heun dt=0.5 ms)")
     ax.legend(fontsize=8)
 
     ax = axes[1, 0]
     x = np.arange(len(labels))
-    ax.bar(x - 0.18, post_theta_pct, 0.35, color="#2a9d8f", label="Theta (4–8 Hz) Δ%")
-    ax.bar(x + 0.18, post_alpha_pct, 0.35, color="#e63946", label="Alpha (8–13 Hz) Δ%")
+    b1 = ax.bar(x - 0.18, post_theta_pct, 0.35, color="#2a9d8f", label="Theta (4–8 Hz) Δ%")
+    b2 = ax.bar(x + 0.18, post_alpha_pct, 0.35, color="#e63946", label="Alpha (8–13 Hz) Δ%")
     ax.axhline(0.0, color="k", lw=0.8)
+    y_lo, y_hi = ax.get_ylim()
+    pad = max(y_hi - y_lo, 5.0) * 0.14
+    ax.set_ylim(min(y_lo, -2.0) - pad, max(y_hi, 2.0) + pad)
+    for bars in (b1, b2):
+        for rect in bars:
+            h = rect.get_height()
+            va = "bottom" if h >= 0 else "top"
+            off = 0.12 * pad if h >= 0 else -0.12 * pad
+            ax.text(rect.get_x() + rect.get_width() / 2.0, h + off, f"{h:+.1f}%", ha="center", va=va, fontsize=7.6, fontweight="bold")
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
     ax.set_ylabel("Post-tACS power change vs. sham (%)")
-    ax.set_title("Weak Theta Aftereffect & Off-Target Alpha Suppression")
+    ax.set_title("C  Weak Theta Aftereffect & Off-Target Alpha Suppression")
     ax.legend(fontsize=8)
 
     ax = axes[1, 1]
@@ -370,7 +525,7 @@ def plot_tvb_tacs_limits(
     ax.axvspan(8.0, 13.0, color="#f4a261", alpha=0.25)
     ax.set_xlabel("Frequency (Hz)")
     ax.set_ylabel("Sensor EEG PSD (a.u., narrowband)")
-    ax.set_title("Simulated Post-tACS EEG Spectrum (EEG.from_region_gain)")
+    ax.set_title("D  Simulated Post-tACS EEG Spectrum (nperseg=2000, 0.5 Hz bins)")
     ax.legend(fontsize=7.8)
 
     fig.tight_layout(rect=[0, 0, 1, 0.955])

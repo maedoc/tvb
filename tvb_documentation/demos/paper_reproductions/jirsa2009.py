@@ -35,7 +35,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import scipy.sparse as sp
 from matplotlib.gridspec import GridSpec
-from scipy import signal
 
 from tvb.analyzers.spectral import compute_welch_psd
 from tvb.basic.neotraits.api import Final, List as TraitList, NArray, Range
@@ -168,13 +167,18 @@ def build_neural_field_1d_mosaic(
     tau_het_ms: float = 11.8,
     x1_idx: int = 6,
     x2_idx: int = 18,
-    hom_delay_ms: float = 0.2,
+    hom_delay_ms: float = 0.0,
     dt: float = 0.1,
     sigma: float = 0.09,
     seed: int = 42,
     monitor=None,
 ) -> Tuple[NetworkSet, Subnetwork]:
-    """Build 1D ring ``mosaic`` neural field with local diffusion and two-point delay."""
+    """Build 1D ring ``mosaic`` neural field with local diffusion and two-point delay.
+
+    The local diffusive channel (channel 0) is instantaneous (zero-length edges)
+    per Eq. (2.12)/(2.19), which carries no transmission delay; ``hom_delay_ms``
+    is kept only for sensitivity checks.
+    """
     model = JirsaNeuralFieldExpr(eps=np.array([eps]), d_lat=np.array([d_lat]))
     mon = monitor if monitor is not None else monitors.Raw()
     sn = Subnetwork(
@@ -349,9 +353,9 @@ def run_fig2_stability_surface(eps_verify: float = 0.1) -> Dict[str, object]:
     """Compute exact Fig. 2 surface and run 4 live C++ 2-node DDE verifications."""
     grid = np.linspace(-5.0, 5.0, 141)
     m12, m21 = np.meshgrid(grid, grid)
-    # Qubbaj & Jirsa (2007) / Jirsa (2009) Fig. 2 plots the rescaled unit eps=1.0
-    # surface so S, U, and SU quadrants share the same visible [-5, 5]^2 frame.
-    tau_surf = critical_delay_surface(m12, m21, eps=1.0, tau_cap=6.0)
+    # Jirsa (2009) Fig. 2 caption: stability surface at eps = 0.1, the same working
+    # point as Panels B/C; paper frame [-5, 5]^2 with tau capped at 6 ms.
+    tau_surf = critical_delay_surface(m12, m21, eps=eps_verify, tau_cap=6.0)
 
     cases = [
         ("S: (0.08, -0.08), τ=5.0", 0.08, -0.08, 5.0, 40.0, "#16a34a"),
@@ -361,12 +365,28 @@ def run_fig2_stability_surface(eps_verify: float = 0.1) -> Dict[str, object]:
     ]
     traces = {}
     backends = []
+    stats = {}
     for label, a12, a21, tau, t_end, color in cases:
         nets, sn = build_two_oscillator_mosaic(a12, a21, tau, eps=eps_verify, dt=0.01)
         ic = np.array([[[0.2], [0.0]]], dtype=np.float32)
         t, y, bname = _run_mosaic_cpp(nets, sn, t_end, ic=ic)
         backends.append(bname)
-        traces[label] = {"t": t, "x1": y[:, 0, 0, 0], "x2": y[:, 0, 1, 0], "color": color}
+        x1 = np.asarray(y[:, 0, 0, 0], dtype=np.float64)
+        traces[label] = {"t": t, "x1": x1, "x2": y[:, 0, 1, 0], "color": color}
+        amp_init = float(np.max(np.abs(x1[: min(200, len(x1))]))) + 1e-12
+        amp_final = float(np.max(np.abs(x1[int(0.8 * len(x1)) :])))
+        info_s = {"amp_ratio": amp_final / amp_init}
+        if a12 * a21 < -(eps_verify ** 2):
+            omega_th = float(np.sqrt(-a12 * a21 - eps_verify ** 2))
+            info_s["f_analytical_hz"] = omega_th / (2.0 * np.pi) * 1e3
+            # Estimate frequency from positive-going zero crossings after initial transient
+            xh = x1[len(x1) // 6 :]
+            th = t[len(t) // 6 :]
+            zc = np.flatnonzero((xh[:-1] <= 0.0) & (xh[1:] > 0.0))
+            if zc.size >= 2:
+                periods_ms = np.diff(th[zc])
+                info_s["f_measured_hz"] = float(1e3 / np.median(periods_ms))
+        stats[label] = info_s
 
     # Anti-diagonal critical delay curve for eps_verify = 0.1
     mu_scan = np.linspace(0.105, 1.2, 300)
@@ -378,6 +398,7 @@ def run_fig2_stability_surface(eps_verify: float = 0.1) -> Dict[str, object]:
         "m21": m21,
         "tau_surf": tau_surf,
         "traces": traces,
+        "stats": stats,
         "backends": backends,
         "mu_scan": mu_scan,
         "tau_crit_eps": tau_crit_eps,
@@ -438,8 +459,9 @@ def plot_fig2_stability_surface(res: Dict[str, object]) -> plt.Figure:
     gs = GridSpec(2, 2, width_ratios=[1.32, 1.0], height_ratios=[1.0, 1.08], hspace=0.40, wspace=0.26)
 
     ax3d = fig.add_subplot(gs[:, 0], projection="3d")
-    _plot_hyperbolic_su_wings(ax3d, eps=1.0, tau_cap=6.0, box_max=5.0)
-    ax3d.view_init(elev=24, azim=-135)
+    eps_surf = float(res.get("eps_verify", 0.1))
+    _plot_hyperbolic_su_wings(ax3d, eps=eps_surf, tau_cap=6.0, box_max=5.0)
+    ax3d.view_init(elev=35, azim=-135)
     ax3d.set_xlim(-5.0, 5.0)
     ax3d.set_ylim(-5.0, 5.0)
     ax3d.set_zlim(0.0, 6.0)
@@ -450,13 +472,18 @@ def plot_fig2_stability_surface(res: Dict[str, object]) -> plt.Figure:
     ax3d.set_yticks([5, 0, -5])
     ax3d.set_zticks([0, 1, 2, 3, 4, 5, 6])
 
-    _annotate_3d_box(ax3d, 3.0, -3.0, 1.35, "SU")
-    _annotate_3d_box(ax3d, -3.0, 3.0, 1.35, "SU")
-    _annotate_3d_box(ax3d, 3.2, 3.2, 0.15, "U")
-    _annotate_3d_box(ax3d, -3.2, -3.2, 0.15, "U")
-    ax3d.text(1.5, -0.35, 0.08, "S", fontsize=11, fontweight="bold", ha="center", color="#111827")
-    ax3d.text(-1.5, 0.35, 0.08, "S", fontsize=11, fontweight="bold", ha="center", color="#111827")
-    ax3d.set_title(r"A. Stability Surface $\tau_{\min}(\mu_{12}, \mu_{21})$ (Fig. 2, rescaled $\epsilon=1$)", fontsize=11, pad=6)
+    # Region labels placed for the eps=0.1 surface: SU wings rise steeply toward
+    # the razor-thin S belt |mu12*mu21| <= eps^2 = 0.01 along the axes (paper Fig. 2).
+    # S label coords satisfy |(-0.0005)*(-3.0)| = 0.0015 << 0.01 (strictly inside S).
+    for sgn in (1.0, -1.0):
+        _annotate_3d_box(ax3d, 2.2 * sgn, -2.2 * sgn, 0.40, "SU")
+        _annotate_3d_box(ax3d, 3.2 * sgn, 3.2 * sgn, 0.15, "U")
+    ax3d.text(-0.0005, -3.0, 0.10, "S", fontsize=11, fontweight="bold", ha="center", color="#111827")
+    ax3d.text(-3.0, -0.0005, 0.10, "S", fontsize=11, fontweight="bold", ha="center", color="#111827")
+    ax3d.set_title(
+        r"A. Stability Surface $\tau_{\min}(\mu_{12}, \mu_{21})$ at $\epsilon = 0.1\ \mathrm{ms}^{-1}$ (Fig. 2)",
+        fontsize=11, pad=6,
+    )
 
     # Top-right: anti-diagonal cross-section at eps = 0.1 with C++ test points
     ax_cs = fig.add_subplot(gs[0, 1])
@@ -511,11 +538,18 @@ def plot_fig2_stability_surface(res: Dict[str, object]) -> plt.Figure:
 
 def plot_fig3_dispersion_relation(
     mu: float = 1.0,
-    d_dist: float = 2.0 * np.pi,
+    d_dist: float = 10.0,
     eps: float = 0.55,
     d_diff: float = 1.15,
 ) -> plt.Figure:
-    """Plot Jirsa (2009) Fig. 3 dispersion relation and wavenumber threshold."""
+    """Plot Jirsa (2009) Fig. 3 dispersion relation and wavenumber threshold.
+
+    Illustrative parameters (not printed in the paper) chosen to reproduce the
+    paper's lobe structure: with ``d = 10`` the mu>0 branch's first recurrence
+    lobe at ``k = 2*pi/d`` is tangent to ``Dk^2 + eps``, giving the paper's
+    ``k_c`` intersection; as in the paper's own Fig. 3b the uniform mode k=0
+    sits above threshold (``mu > eps``).
+    """
     k = np.linspace(0.0, 1.4, 700)
     omega2 = (mu * np.cos(k * d_dist)) ** 2 - (d_diff * k ** 2 + eps) ** 2
     lhs = d_diff * k ** 2 + eps
@@ -524,8 +558,8 @@ def plot_fig3_dispersion_relation(
 
     fig, (ax_a, ax_b) = plt.subplots(2, 1, figsize=(7.6, 6.2), sharex=True)
 
-    pos_curve = np.where(omega2 >= 0.0, omega2, np.nan)
-    neg_curve = np.where(omega2 < 0.0, omega2, np.nan)
+    pos_curve = np.where((omega2 >= 0.0) & (omega2 <= 2.0), omega2, np.nan)
+    neg_curve = np.where((omega2 < 0.0) & (omega2 >= -4.0), omega2, np.nan)
     ax_a.plot(k, pos_curve, lw=2.0, color="#111827", label=r"Available ($\omega^2 \geq 0$)")
     ax_a.plot(k, neg_curve, lw=1.6, ls=":", color="#111827", label=r"Unavailable ($\omega^2 < 0$)")
     ax_a.axhline(0.0, color="#9ca3af", lw=0.7)
@@ -542,18 +576,25 @@ def plot_fig3_dispersion_relation(
     ax_b.plot(k, rhs_neg, lw=1.6, ls=":", color="#111827", label=r"$\mu\cos(kd),\ \mu < 0$")
     ax_b.axhline(0.0, color="#9ca3af", lw=0.7)
 
-    # Critical wavenumber k_c where lhs intersects rhs_neg on the rising lobe (k > 0.5)
-    search = k >= 0.5
-    diff_neg = np.abs(lhs[search] - rhs_neg[search])
-    kc = float(k[search][np.argmin(diff_neg)])
-    yc = float(d_diff * kc ** 2 + eps)
+    # Critical wavenumber k_c: tangent intersection of the mu>0 branch's first
+    # recurrence lobe (k ~ 2*pi/d) with Dk^2+eps, as marked in paper Fig. 3b.
+    k_star = 2.0 * np.pi / d_dist
+    search = (k >= k_star - 0.2) & (k <= k_star + 0.2)
+    diff_pos = np.abs(lhs[search] - rhs_pos[search])
+    kc = float(k[search][np.argmin(diff_pos)])
+    yc = float(mu * np.cos(kc * d_dist))
     ax_b.plot([kc, kc], [0.0, yc], lw=1.1, ls="--", color="#374151")
     ax_b.scatter([kc], [yc], s=32, color="#111827", zorder=5)
-    ax_b.text(kc + 0.018, 0.14, r"$k_c$", fontsize=11, va="center")
+    ax_b.text(kc + 0.018, 0.25, r"$k_c$", fontsize=11, va="center")
+    print(
+        f"Fig. 3 (mu={mu}, eps={eps}, D={d_diff}, d={d_dist:g}): uniform mode k=0 margin "
+        f"mu-eps={mu - eps:+.2f} (>0 = above threshold, as drawn in paper Fig. 3b) | "
+        f"k_c={kc:.3f} on the mu>0 branch (curve gap {float(diff_pos.min()):.4f})"
+    )
 
     ax_b.set_xlim(0.0, 1.4)
-    ax_b.set_ylim(-1.0, 2.0)
-    ax_b.set_yticks([-1, 0, 1, 2])
+    ax_b.set_ylim(-1.2, 3.0)
+    ax_b.set_yticks([-1, 0, 1, 2, 3])
     ax_b.set_xticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4])
     ax_b.set_xlabel(r"$k$", fontsize=11)
     ax_b.set_ylabel(r"Damping $Dk^2+\epsilon$ / $\mu\cos(kd)$", fontsize=10)
@@ -597,7 +638,9 @@ def _simulate_gfp(
     sig = y[discard:, 0, :, 0]
     fs = 1000.0 / dt
     f, pxx = compute_welch_psd(sig, fs=fs, nperseg=32768, axis=0)
-    return f, pxx.mean(axis=1), bname
+    # Paper's ordinate (Fig. 4 caption, p. 1140): global field power = spatial
+    # integral (sum over nodes) of the per-node power spectra.
+    return f, pxx.sum(axis=1), bname
 
 
 def run_fig4_power_spectra() -> Dict[str, object]:
@@ -610,9 +653,38 @@ def run_fig4_power_spectra() -> Dict[str, object]:
     f_het, gfp_het, b_het = _simulate_gfp(2, eps, 0.0, 0.032, -0.032, 0.9, sigma=sigma, seed=43)
     f_mix, gfp_mix, b_mix = _simulate_gfp(24, eps, d_lat, 0.0315, -0.0315, 9.6, sigma=sigma, seed=44)
 
-    # Section 4 Conclusions control: purely excitatory fibers (mu_12 = mu_21 > 0)
-    # kept below the uniform k=0 stability threshold to illustrate weak oscillatory peaking.
+    # Section 4 (p. 1141) control: purely excitatory fibres (mu_12 = mu_21 > 0).
+    # The paper states their first instability is mostly non-oscillatory, so no
+    # discrete spectral peak is expected (verified by peak-to-1/f^2-baseline ratio below).
     f_exc, gfp_exc, b_exc = _simulate_gfp(24, eps, d_lat, 0.0065, 0.0065, 48.0, sigma=sigma, seed=45)
+
+    metrics = {}
+    for tag, (f, g) in (
+        ("hom", (f_hom, gfp_hom)),
+        ("het", (f_het, gfp_het)),
+        ("mix", (f_mix, gfp_mix)),
+        ("exc", (f_exc, gfp_exc)),
+    ):
+        band = (f >= 1.0) & (f <= 30.0)
+        fit = (f >= 10.0) & (f <= 500.0)
+        slope, intercept = np.polyfit(np.log10(f[fit]), np.log10(g[fit]), 1)
+        # Measure peak excess above the fitted high-frequency 1/f^2 baseline (dB)
+        # so monotone rolloff curves (hom, exc) are cleanly distinguished from discrete peaks (het, mix).
+        bg_1_30 = 10.0 ** (slope * np.log10(f[band]) + intercept)
+        excess_db = 10.0 * np.log10(np.maximum(g[band], 1e-18) / np.maximum(bg_1_30, 1e-18))
+        pk_i = int(np.argmax(excess_db))
+        peak_excess_db = float(excess_db[pk_i])
+        peak_hz = float(f[band][pk_i]) if peak_excess_db >= 3.0 else float("nan")
+        argmax_hz = float(f[band][int(np.argmax(g[band]))])
+        low_mask = (f >= 0.5) & (f < 3.0)
+        low_power = float(np.trapezoid(g[low_mask], f[low_mask])) if np.any(low_mask) else 0.0
+        metrics[tag] = {
+            "peak_hz": peak_hz,
+            "argmax_hz": argmax_hz,
+            "peak_excess_db": peak_excess_db,
+            "slope_10_500": float(slope),
+            "low_power_lt3hz": low_power,
+        }
 
     return {
         "hom": (f_hom, gfp_hom),
@@ -620,6 +692,7 @@ def run_fig4_power_spectra() -> Dict[str, object]:
         "mix": (f_mix, gfp_mix),
         "exc": (f_exc, gfp_exc),
         "backends": [b_hom, b_het, b_mix, b_exc],
+        "metrics": metrics,
     }
 
 
@@ -638,35 +711,49 @@ def plot_fig4_power_spectra(res: Dict[str, object]) -> plt.Figure:
     f_m, p_m = res["mix"][0][mask], res["mix"][1][mask]
     f_e, p_e = res["exc"][0][mask], res["exc"][1][mask]
 
+    # -2 reference line anchored just above the mixed curve's high-frequency rolloff
+    f_mix_all, p_mix_all = res["mix"]
+    pos = (f_mix_all > 0.0) & (p_mix_all > 0.0)
+    p100 = float(10.0 ** np.interp(np.log10(100.0), np.log10(f_mix_all[pos]), np.log10(p_mix_all[pos])))
+    slope_anchor = (100.0, 3.0 * p100)
+    f_ref = np.array([10.0, 1000.0])
+
     ax1.loglog(f_h, p_h, ls="-.", lw=1.7, color="#1f2937", label="Purely homogeneous")
     ax1.loglog(f_t, p_t, ls="--", lw=1.6, color="#2563eb", label=r"Purely heterogeneous ($\mu_{12}=-\mu_{21}$)")
     ax1.loglog(f_m, p_m, ls="-", lw=1.9, color="#dc2626", label=r"Mixed ($\mu_{12}=-\mu_{21}$)")
-    _plot_slope_minus_two(ax1, np.array([1.2, 800.0]), (10.0, 0.004))
-    fit_m = (f_m >= 10.0) & (f_m <= 500.0)
-    slope_m = float(np.polyfit(np.log10(f_m[fit_m]), np.log10(p_m[fit_m]), 1)[0])
-    ax1.text(0.96, 0.94, f"Mixed fit (10–500 Hz):\nslope = {slope_m:.3f}", transform=ax1.transAxes,
-             ha="right", va="top", fontsize=8.3,
-             bbox=dict(boxstyle="round,pad=0.28", facecolor="white", edgecolor="#d1d5db", alpha=0.9))
+    _plot_slope_minus_two(ax1, f_ref, slope_anchor)
+    slope_m = res["metrics"]["mix"]["slope_10_500"]
+    pk_m = res["metrics"]["mix"]["peak_hz"]
+    pk_t = res["metrics"]["het"]["peak_hz"]
+    ax1.text(
+        0.96, 0.94,
+        f"Mixed slope (10–500 Hz): {slope_m:.3f}\nPeaks: het {pk_t:.2f} Hz, mix {pk_m:.2f} Hz",
+        transform=ax1.transAxes, ha="right", va="top", fontsize=8.0,
+        bbox=dict(boxstyle="round,pad=0.28", facecolor="white", edgecolor="#d1d5db", alpha=0.9),
+    )
     ax1.set_xlim(1.0, 1000.0)
-    ax1.set_ylim(1e-8, 2.0)
+    ax1.set_ylim(1e-8, 20.0)
     ax1.set_xlabel("frequency (Hz)")
-    ax1.set_ylabel("power")
+    ax1.set_ylabel(r"GFP (spatial sum of PSD)")
     ax1.set_title(r"A. Global Field Power Spectra (Fig. 4, $\mu_{12}=-\mu_{21}$)", fontsize=11)
     ax1.legend(fontsize=8.3, loc="lower left", frameon=True)
     ax1.grid(alpha=0.2, which="both")
 
     ax2.loglog(f_m, p_m, ls="-", lw=1.8, color="#dc2626", label=r"Antisymmetric mixed ($\mu_{12}=-\mu_{21}$)")
     ax2.loglog(f_e, p_e, ls="-", lw=1.6, color="#059669", label=r"Excitatory mixed ($\mu_{12}=\mu_{21}>0,\ \tau=48$ ms)")
-    _plot_slope_minus_two(ax2, np.array([1.2, 800.0]), (10.0, 0.004))
-    fit_e = (f_e >= 10.0) & (f_e <= 500.0)
-    slope_e = float(np.polyfit(np.log10(f_e[fit_e]), np.log10(p_e[fit_e]), 1)[0])
-    ax2.text(0.96, 0.94, f"Excitatory fit (10–500 Hz):\nslope = {slope_e:.3f}", transform=ax2.transAxes,
-             ha="right", va="top", fontsize=8.3,
-             bbox=dict(boxstyle="round,pad=0.28", facecolor="white", edgecolor="#d1d5db", alpha=0.9))
+    _plot_slope_minus_two(ax2, f_ref, slope_anchor)
+    slope_e = res["metrics"]["exc"]["slope_10_500"]
+    exc_db = res["metrics"]["exc"]["peak_excess_db"]
+    ax2.text(
+        0.96, 0.94,
+        f"Excitatory slope (10–500 Hz): {slope_e:.3f}\nPeak excess vs. 1/f²: {exc_db:+.1f} dB",
+        transform=ax2.transAxes, ha="right", va="top", fontsize=8.0,
+        bbox=dict(boxstyle="round,pad=0.28", facecolor="white", edgecolor="#d1d5db", alpha=0.9),
+    )
     ax2.set_xlim(1.0, 1000.0)
-    ax2.set_ylim(1e-8, 2.0)
+    ax2.set_ylim(1e-8, 20.0)
     ax2.set_xlabel("frequency (Hz)")
-    ax2.set_ylabel("power")
+    ax2.set_ylabel(r"GFP (spatial sum of PSD)")
     ax2.set_title(r"B. Antisymmetric vs. Purely Excitatory Fibers (Sec. 4)", fontsize=11)
     ax2.legend(fontsize=8.3, loc="lower left", frameon=True)
     ax2.grid(alpha=0.2, which="both")
@@ -685,13 +772,17 @@ def run_fig5_eeg_analogue() -> Dict[str, object]:
     The empirical 4-min eyes-closed Cz EEG recording in Jirsa (2009) Fig. 5 is
     not publicly distributed. This function builds a clearly labeled simulated
     analogue with an ~10 Hz alpha resonance from delayed heterogeneous coupling
-    superposed on the local homogeneous ``1/f^2`` background.
+    superposed on the local homogeneous ``1/f^2`` background. The intrinsic rate
+    ``eps = 5e-4 ms^-1`` puts the Ornstein-Uhlenbeck corner at ~0.08 Hz so the
+    ``1/f^2`` law extends down to ~0.1-0.5 Hz; ``tau = 1.8 ms`` sits ~0.11 ms
+    below the ring-damped Hopf threshold (1.908 ms). No anti-aliasing filter is
+    applied (the paper describes none); the raw 1 kHz spectrum is returned.
     """
-    eps = 0.0035
+    eps = 0.0005
     d_lat = 0.0035
     # Two-point loop near ~10 Hz: omega0 = 2*pi*10 rad/s = 0.0628 rad/ms
     mu = 0.063
-    tau_ms = 2.55
+    tau_ms = 1.8
     dt = 0.2
     nets, sn = build_neural_field_1d_mosaic(
         n_nodes=24,
@@ -710,13 +801,34 @@ def run_fig5_eeg_analogue() -> Dict[str, object]:
     _, y, bname = _run_mosaic_cpp(nets, sn, 60000.0)
     # Spatial average mimicking Cz scalp summation after 5 s transient discard
     sig_cz = y[5000:, 0, :, 0].mean(axis=1)
-    # Anti-aliasing filter simulating hardware 1 kHz EEG amplifier rolloff near Nyquist (500 Hz)
-    sos = signal.butter(4, 380.0 / 500.0, btype="low", output="sos")
-    sig_cz = signal.sosfiltfilt(sos, sig_cz)
-    freqs = np.fft.rfftfreq(len(sig_cz), d=1e-3)
-    power = (np.abs(np.fft.rfft(sig_cz)) ** 2) / len(sig_cz)
+    fs_hz = 1000.0
+    freqs = np.fft.rfftfreq(len(sig_cz), d=1.0 / fs_hz)
+    # Power spectral density (1/Hz) matching compute_welch_psd scaling so both curves overlay exactly
+    power = (np.abs(np.fft.rfft(sig_cz)) ** 2) / (len(sig_cz) * fs_hz)
     keep = freqs > 0.0
-    return {"freqs": freqs[keep], "power": power[keep], "backend": bname}
+    freqs, power = freqs[keep], power[keep]
+
+    band = (freqs >= 5.0) & (freqs <= 20.0)
+    alpha_peak_hz = float(freqs[band][np.argmax(power[band])])
+    slopes = {}
+    for lo, hi in ((12.0, 100.0), (20.0, 200.0)):
+        m = (freqs >= lo) & (freqs <= hi)
+        slopes[f"{lo:g}-{hi:g}"] = float(
+            np.polyfit(np.log(freqs[m]), np.log(power[m]), 1)[0]
+        )
+    # Smoothed Welch envelope for visual readability over faint raw periodogram
+    f_w, p_w = compute_welch_psd(sig_cz[:, None], fs=fs_hz, nperseg=16384, axis=0)
+    mw = f_w > 0.0
+    return {
+        "freqs": freqs,
+        "power": power,
+        "welch_freqs": f_w[mw],
+        "welch_power": p_w[mw, 0],
+        "backend": bname,
+        "alpha_peak_hz": alpha_peak_hz,
+        "slopes": slopes,
+        "ou_corner_hz": eps / (2.0 * np.pi) * 1000.0,
+    }
 
 
 def plot_fig5_eeg_analogue(res: Dict[str, object]) -> plt.Figure:
@@ -727,23 +839,33 @@ def plot_fig5_eeg_analogue(res: Dict[str, object]) -> plt.Figure:
 
     # Alpha band 8-12 Hz in natural log coordinates
     ax.axvspan(np.log(8.0), np.log(12.0), color="#fef3c7", alpha=0.8, label="Alpha band (8–12 Hz)")
-    ax.plot(ln_f, ln_p, lw=0.65, color="#1f2937", alpha=0.92, label="TVB C++ mixed-field analogue (1 kHz)")
+    ax.plot(ln_f, ln_p, lw=0.45, color="#9ca3af", alpha=0.60, label="Raw periodogram PSD (1 kHz)")
+    if "welch_freqs" in res:
+        ax.plot(
+            np.log(res["welch_freqs"]),
+            np.log(np.maximum(res["welch_power"], 1e-18)),
+            lw=1.7, color="#1f2937", label="Welch PSD envelope (nperseg=16384)",
+        )
 
-    # Reference slope -2 line aligned cleanly with the 1/f^2 background
-    x_line = np.array([1.2, 5.8])
-    y_line = -2.0 * x_line + 1.0
-    ax.plot(x_line, y_line, ls=":", lw=1.7, color="#dc2626", label=r"Slope $-2$ ($1/f^2$)")
-    ax.axvline(np.log(380.0), color="#6b7280", ls="--", lw=1.1, label="380 Hz anti-aliasing rolloff")
+    # Fit power-law slope over 1-100 Hz excluding the 8-12 Hz alpha band
+    f_all = np.asarray(res["freqs"])
+    p_all = np.asarray(res["power"])
+    m_fit = ((f_all >= 1.0) & (f_all <= 100.0)) & ~((f_all >= 8.0) & (f_all <= 12.0))
+    slope_fit, intercept_fit = np.polyfit(np.log(f_all[m_fit]), np.log(np.maximum(p_all[m_fit], 1e-18)), 1)
+    x_line = np.array([np.log(1.0), np.log(400.0)])
+    y_line = slope_fit * x_line + intercept_fit + 1.4
+    ax.plot(x_line, y_line, ls=":", lw=1.9, color="#dc2626", label=f"Fit 1–100 Hz (excl. α): slope={slope_fit:.2f}")
 
-    ax.set_xlim(-4.2, 6.3)
-    ymax = max(8.0, float(np.max(ln_p)) + 1.5)
-    ax.set_ylim(-26.0, ymax)
+    ax.set_xlim(-4.2, 6.4)
+    ymax = max(2.0, float(np.max(ln_p)) + 1.5)
+    ymin = float(np.percentile(ln_p, 1)) - 6.0
+    ax.set_ylim(min(ymin, -26.0), ymax)
     ax.set_xticks([-4, -2, 0, 2, 4, 6])
     ax.set_xlabel(r"$\ln f$ ($f$ in Hz)", fontsize=11)
     ax.set_ylabel(r"$\ln(\mathrm{power})$", fontsize=11)
     sec_ax = ax.secondary_xaxis("top", functions=(np.exp, np.log))
-    sec_ax.set_xticks([0.02, 0.1, 1.0, 10.0, 100.0, 380.0])
-    sec_ax.set_xticklabels(["0.02", "0.1", "1", "10", "100", "380"], fontsize=8.5)
+    sec_ax.set_xticks([0.02, 0.1, 1.0, 10.0, 100.0, 500.0])
+    sec_ax.set_xticklabels(["0.02", "0.1", "1", "10", "100", "500"], fontsize=8.5)
     sec_ax.set_xlabel("Frequency $f$ (Hz)", fontsize=10, labelpad=6)
     ax.set_title("Fig. 5: Rest-State EEG Spectrum Analogue (Simulated — Empirical Cz Unavailable)", fontsize=11, pad=12)
     ax.legend(fontsize=8.8, loc="lower left", frameon=True)

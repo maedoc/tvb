@@ -29,7 +29,10 @@ Reference:
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+import multiprocessing as mp
+import os
+from concurrent.futures import ProcessPoolExecutor
+from typing import Callable, Dict, List, Sequence, Tuple, TypeVar
 
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
@@ -57,8 +60,8 @@ LEFT_CRUS_II_POS = 4  # index inside 27-region cerebellar cortex ordering
 BANDS = {
     "delta": (0.4, 4.0),
     "theta": (4.0, 8.0),
-    "alpha": (8.0, 13.0),
-    "beta": (13.0, 30.0),
+    "alpha": (8.0, 12.0),
+    "beta": (12.0, 30.0),
     "gamma": (30.0, 100.0),
 }
 BAND_COLORS = {
@@ -68,11 +71,76 @@ BAND_COLORS = {
     "beta": "#e9c6df",
     "gamma": "#f7e38c",
 }
+PAPER_PEAKS_HZ = {
+    "delta": 3.0,
+    "theta": 6.0,
+    "alpha": 11.0,
+    "beta": 20.0,
+    "gamma": 64.0,
+}
+PSD_PEAK_THRESHOLD = 0.4
 C_CMF = "#e3c51b"
 C_TVB = "#6aa1c8"
-# Intra-cerebellar parallel-fiber coupling gain in kHz units (GrC ~ 4.5e-5 kHz -> 10 * GrC ~ 4.5e-4 kHz,
-# matching the 0.315e-3 kHz mossy-fiber drive scale rather than 0.0025 which was 2520x weaker).
+# Paper Results p. 3: "activated by 4 Hz random activity on mossy fibres" (kHz units).
+EXT_MOSSY_KHZ = 4.0e-3
+# Intra-cerebellar parallel-fiber coupling gain in kHz units. At 4.0 Hz mossy drive
+# (GrC ~ 0.10 Hz, GoC ~ 1.57 Hz, PC std ~ 0.92 Hz), a=10.0 yields positive Left/Right<->Vermis
+# FC (+0.156 vs. empirical +0.175), whereas the starved 0.315 Hz drive flipped it to -0.189.
 INTRA_CRBL_GAIN = 10.0
+# PC -> DCN inhibitory coupling gain on CerebellarMF PC rates (kHz).
+# At a=-0.25, median |G*J_N*c_inh|/(W_e*I_o) ~ 0.0045 (weak modulation).
+# Scaling 10x to a=-2.5 yields median ratio ~ 0.045 (no DCN saturation; 2.7x higher DCN BOLD std
+# and higher DCN FC correlation than -0.25), whereas a=-25.0 suppresses/collapses DCN BOLD.
+PC_DCN_GAIN = -2.5
+# Verified integration step: dt=0.2 ms matches dt=0.1 ms (crbl_bold_corr=0.9991, dcn_bold_corr=0.9998,
+# pop_rel_err=0.0424) while min SC delay 6.202/3.0=2.067 ms retains 10.34 steps (avoid dt=0.5 ms!).
+DEFAULT_DT_MS = 0.2
+ACTIVITY_BURN_FRAC = 1.0 / 3.0
+BOLD_BURN_FRAC = 1.0 / 3.0
+# Homologous Left-Right pairs & Left/Right-Vermis pairs inside the 27-region SUIT ordering.
+HOMOLOGOUS_LR_PAIRS = [(k, 17 + k) for k in range(10)]
+LR_VERMIS_PAIRS = [
+    (2, 10), (4, 11), (5, 12), (6, 13), (7, 14), (8, 15), (9, 16),
+    (19, 10), (21, 11), (22, 12), (23, 13), (24, 14), (25, 15), (26, 16),
+]
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+_WORKER_CTX: Dict[str, object] = {}
+
+
+def _parallel_map(fn: Callable[[_T], _R], tasks: Sequence[_T], max_workers: int | None = None) -> List[_R]:
+    """Run *fn* over *tasks* using a fork pool (fallback to sequential if unavailable)."""
+    n_tasks = len(tasks)
+    if n_tasks <= 1:
+        return [fn(t) for t in tasks]
+    n_workers = min(16, os.cpu_count() or 4) if max_workers is None else max(1, int(max_workers))
+    n_workers = min(n_workers, n_tasks)
+    if n_workers <= 1:
+        return [fn(t) for t in tasks]
+    try:
+        ctx = mp.get_context("fork")
+    except ValueError:
+        return [fn(t) for t in tasks]
+    # Keep single OpenMP thread per forked worker to avoid core oversubscription.
+    prev_omp = os.environ.get("OMP_NUM_THREADS")
+    prev_blas = os.environ.get("OPENBLAS_NUM_THREADS")
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    try:
+        with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
+            return list(ex.map(fn, tasks))
+    except (OSError, PermissionError):
+        return [fn(t) for t in tasks]
+    finally:
+        if prev_omp is None:
+            os.environ.pop("OMP_NUM_THREADS", None)
+        else:
+            os.environ["OMP_NUM_THREADS"] = prev_omp
+        if prev_blas is None:
+            os.environ.pop("OPENBLAS_NUM_THREADS", None)
+        else:
+            os.environ["OPENBLAS_NUM_THREADS"] = prev_blas
 
 
 class DecoWongWangDualChannelExpr(models.Model):
@@ -186,7 +254,7 @@ def _ww_initial_state(nnodes: int) -> np.ndarray:
     return np.repeat(base[:, None, None], nnodes, axis=1)
 
 
-def _build_crbl_model(ext_mossy_khz: float = 4.0e-3) -> models.CerebellarMF:
+def _build_crbl_model(ext_mossy_khz: float = EXT_MOSSY_KHZ) -> models.CerebellarMF:
     return models.CerebellarMF(
         external_input_ex_ex=np.array([ext_mossy_khz]),
         external_input_in_ex=np.array([ext_mossy_khz]),
@@ -195,9 +263,9 @@ def _build_crbl_model(ext_mossy_khz: float = 4.0e-3) -> models.CerebellarMF:
     )
 
 
-def _crbl_scheme(dt: float = 0.1, sigma_ou: float = 0.02, seed: int = 42) -> integrators.HeunStochastic:
+def _crbl_scheme(dt: float = DEFAULT_DT_MS, sigma_ou: float = 0.02, seed: int = 42) -> integrators.HeunStochastic:
     # CerebellarMF multiplies the OU state internally by weight_noise (4e-3).
-    # sigma_ou=0.02 yields stationary std ~0.102 Hz (~32% of 0.315 Hz mossy drive, ~0.1% clamped, ~1.00x mean).
+    # sigma_ou=0.02 yields stationary std ~0.102 Hz (~2.6% of 4.0 Hz mossy drive; ~32% of 0.315 Hz).
     nsig = np.array([0.0, 0.0, 0.0, 0.0, 0.5 * (sigma_ou ** 2)])[:, None, None]
     return integrators.HeunStochastic(
         dt=dt,
@@ -207,7 +275,7 @@ def _crbl_scheme(dt: float = 0.1, sigma_ou: float = 0.02, seed: int = 42) -> int
     )
 
 
-def _ww_scheme(dt: float = 0.1, sigma: float = 0.001, seed: int = 42) -> integrators.HeunStochastic:
+def _ww_scheme(dt: float = DEFAULT_DT_MS, sigma: float = 0.001, seed: int = 42) -> integrators.HeunStochastic:
     nsig = np.array([0.5 * (sigma ** 2)])
     return integrators.HeunStochastic(
         dt=dt,
@@ -235,6 +303,13 @@ def _rmm(x: np.ndarray) -> np.ndarray:
     return (x - lo) / (hi - lo + 1e-12)
 
 
+def _zscore_cols(x: np.ndarray) -> np.ndarray:
+    """Per-region demean + unit-std z-score (T, N) BOLD array (removes scanner DC offset)."""
+    mu = np.mean(x, axis=0, keepdims=True)
+    sd = np.std(x, axis=0, keepdims=True)
+    return (x - mu) / np.where(sd > 1e-12, sd, 1.0)
+
+
 def _fc_upper_corr(fc_a: np.ndarray, fc_b: np.ndarray) -> float:
     """Pearson correlation between upper triangles of two FC matrices."""
     iu = np.triu_indices(fc_a.shape[0], k=1)
@@ -245,34 +320,75 @@ def _fc_upper_corr(fc_a: np.ndarray, fc_b: np.ndarray) -> float:
     return 0.0 if not np.isfinite(r) else r
 
 
-def _bold_timepoint_mae(emp_norm: np.ndarray, sim_norm: np.ndarray) -> np.ndarray:
-    """Regional time-point-wise BOLD MAE (secondary diagnostic for stochastic runs)."""
-    return np.mean(np.abs(emp_norm - sim_norm), axis=0)
+def _bold_timepoint_mae(emp_scaled: np.ndarray, sim_scaled: np.ndarray) -> np.ndarray:
+    """Regional time-point-wise BOLD MAE on scale-matched (z-scored or normalized) series."""
+    return np.mean(np.abs(emp_scaled - sim_scaled), axis=0)
 
 
-def _sim_bold_to_fc(bold_ts: np.ndarray, discard_frac: float = 1.0 / 3.0) -> np.ndarray:
+def _sim_bold_to_fc(bold_ts: np.ndarray, discard_frac: float = BOLD_BURN_FRAC) -> np.ndarray:
     t_cut = int(len(bold_ts) * discard_frac)
     data = bold_ts[t_cut:]
     return compute_fc(data, method="pearson", diag=0.0)
+
+
+def pc_dcn_pathway_strength(
+    dataset: Dict[str, object],
+    pc_mean_khz: float,
+    G: float = 2.0,
+    J_N: float = 0.15,
+    pc_a: float = PC_DCN_GAIN,
+    W_e: float = 1.0,
+    I_o: float = 0.382,
+) -> Dict[str, float]:
+    """Compute incoming DCN row-sum inhibitory strength |G*J_N*c_inh_pc| / (W_e*I_o)."""
+    ratios: List[np.ndarray] = []
+    subjects: Dict[str, Dict[str, np.ndarray]] = dataset["subjects"]
+    for sid in dataset["subject_ids"]:
+        w_c2d = subjects[sid]["weights_126"][np.ix_(DCN_INDICES, CRBL_CTX_INDICES)]
+        c_inh = np.abs(pc_a * (w_c2d @ np.full(len(CRBL_CTX_INDICES), pc_mean_khz)))
+        ratios.append((G * J_N * c_inh) / (W_e * I_o))
+    arr = np.concatenate(ratios)
+    return {
+        "min": float(arr.min()),
+        "median": float(np.median(arr)),
+        "max": float(arr.max()),
+        "we_io": float(W_e * I_o),
+        "pc_a": float(pc_a),
+    }
+
+
+def cerebellar_fc_stripes(fc: np.ndarray) -> Dict[str, float]:
+    """Summarize mean off-diagonal, homologous L-R, and L/R-Vermis cerebellar FC."""
+    iu = np.triu_indices(fc.shape[0], k=1)
+    off = fc[iu]
+    return {
+        "mean_off": float(np.mean(off)),
+        "frac_neg": float(np.mean(off < 0.0)),
+        "min": float(np.min(off)),
+        "max": float(np.max(off)),
+        "hom_lr": float(np.mean([fc[i, j] for i, j in HOMOLOGOUS_LR_PAIRS])),
+        "lr_vermis": float(np.mean([fc[i, j] for i, j in LR_VERMIS_PAIRS])),
+    }
 
 
 def build_open_loop_mosaic(
     weights_27: np.ndarray,
     lengths_27: np.ndarray,
     model_name: str = "crbl_mf",
-    dt: float = 0.1,
+    dt: float = DEFAULT_DT_MS,
     tavg_period: float = 4.0,
     seed: int = 42,
+    ext_mossy_khz: float = EXT_MOSSY_KHZ,
+    intra_crbl_gain: float = INTRA_CRBL_GAIN,
 ) -> Tuple[NetworkSet, List[np.ndarray]]:
     """Build 27-node open-loop cerebellar mosaic for CRBL MF, WW, WC, or GO."""
     mons = [monitors.TemporalAverage(period=tavg_period), monitors.Bold(period=720.0)]
     if model_name == "crbl_mf":
-        # 0.315e-3 kHz = 0.315 Hz baseline mossy-fiber input
-        model = _build_crbl_model(ext_mossy_khz=0.315e-3)
+        model = _build_crbl_model(ext_mossy_khz=ext_mossy_khz)
         sn = Subnetwork(name="crbl", model=model, scheme=_crbl_scheme(dt=dt, seed=seed), nnodes=27, monitors=mons)
         # Integer target channel 1 = CerebellarMF "parallel" coupling term (state index 0 = GrC)
         sn.projections = [
-            intra(sn, 0, 1, weights=weights_27, lengths=lengths_27, cv=3.0, coupling=Linear(a=INTRA_CRBL_GAIN))
+            intra(sn, 0, 1, weights=weights_27, lengths=lengths_27, cv=3.0, coupling=Linear(a=intra_crbl_gain))
         ]
         return NetworkSet(subnets=[sn]).configure(), [_crbl_initial_state(27)]
 
@@ -294,9 +410,12 @@ def build_open_loop_mosaic(
 def build_closed_loop_cmf_mosaic(
     weights_126: np.ndarray,
     lengths_126: np.ndarray,
-    dt: float = 0.1,
+    dt: float = DEFAULT_DT_MS,
     tavg_period: float = 4.0,
     seed: int = 100,
+    ext_mossy_khz: float = EXT_MOSSY_KHZ,
+    intra_crbl_gain: float = INTRA_CRBL_GAIN,
+    pc_dcn_gain: float = PC_DCN_GAIN,
 ) -> Tuple[NetworkSet, List[np.ndarray]]:
     """Build 126-node closed-loop cMF-TVB mosaic (27 CerebellarMF + 99 WW/DCN)."""
     crbl_idx = CRBL_CTX_INDICES
@@ -304,10 +423,10 @@ def build_closed_loop_cmf_mosaic(
     mons_crbl = [monitors.TemporalAverage(period=tavg_period), monitors.Bold(period=720.0)]
     mons_cdcn = [monitors.TemporalAverage(period=tavg_period), monitors.Bold(period=720.0)]
 
-    # 0.315e-3 kHz = 0.315 Hz baseline mossy-fiber input; distinct noise seeds per subnet
+    # 4.0e-3 kHz = 4.0 Hz baseline mossy-fiber input (Lorenzi et al. 2025, Results p. 3).
     crbl = Subnetwork(
         name="crbl_ctx",
-        model=_build_crbl_model(ext_mossy_khz=0.315e-3),
+        model=_build_crbl_model(ext_mossy_khz=ext_mossy_khz),
         scheme=_crbl_scheme(dt=dt, seed=seed),
         nnodes=len(crbl_idx),
         node_indices=crbl_idx,
@@ -335,7 +454,7 @@ def build_closed_loop_cmf_mosaic(
     #   CerebellarMF:      0="mossy",  1="parallel"; source state 0=GrC, 3=PC
     #   DecoWongWangDual:  0="c_exc",  1="c_inh_pc"; source state 0=S_e
     crbl.projections = [
-        intra(crbl, 0, 1, weights=w_cc, lengths=l_cc, cv=3.0, coupling=Linear(a=INTRA_CRBL_GAIN))
+        intra(crbl, 0, 1, weights=w_cc, lengths=l_cc, cv=3.0, coupling=Linear(a=intra_crbl_gain))
     ]
     # Effective excitatory gain: G_eff = G * a = 2.0 * 0.25 = 0.50
     cereb_dcn.projections = [
@@ -344,9 +463,9 @@ def build_closed_loop_cmf_mosaic(
     p_d2c = inter(
         cereb_dcn, crbl, 0, 0, weights=w_d2c, lengths=l_d2c, cv=3.0, coupling=Linear(a=0.02)
     )
-    # Purkinje-cell outputs (state index 3) inhibit DCN via channel 1 ("c_inh_pc"); G_eff = 2.0 * (-0.25) = -0.50
+    # Purkinje-cell outputs (state index 3, kHz) inhibit DCN via channel 1 ("c_inh_pc").
     p_c2d = inter(
-        crbl, cereb_dcn, 3, 1, weights=w_c2d, lengths=l_c2d, cv=3.0, coupling=Linear(a=-0.25)
+        crbl, cereb_dcn, 3, 1, weights=w_c2d, lengths=l_c2d, cv=3.0, coupling=Linear(a=pc_dcn_gain)
     )
     ns = NetworkSet(subnets=[crbl, cereb_dcn], projections=[p_d2c, p_c2d]).configure()
     return ns, [_crbl_initial_state(len(crbl_idx)), _ww_initial_state(len(cdcn_idx))]
@@ -355,7 +474,7 @@ def build_closed_loop_cmf_mosaic(
 def build_homogeneous_tvb_mosaic(
     weights_126: np.ndarray,
     lengths_126: np.ndarray,
-    dt: float = 0.1,
+    dt: float = DEFAULT_DT_MS,
     seed: int = 200,
 ) -> Tuple[NetworkSet, List[np.ndarray]]:
     """Build 126-node homogeneous Wong-Wang TVB control mosaic."""
@@ -375,60 +494,120 @@ def build_homogeneous_tvb_mosaic(
     return NetworkSet(subnets=[wb]).configure(), [_ww_initial_state(126)]
 
 
+def _open_loop_worker(task: Tuple[int, str]) -> Dict[str, object]:
+    idx, mname = task
+    ctx = _WORKER_CTX
+    sid = ctx["sids"][idx]  # type: ignore[index]
+    sub = ctx["subjects"][sid]  # type: ignore[index]
+    sim_len_ms = float(ctx["sim_len_ms"])  # type: ignore[arg-type]
+    dt = float(ctx["dt"])  # type: ignore[arg-type]
+    ext_mossy_khz = float(ctx["ext_mossy_khz"])  # type: ignore[arg-type]
+    intra_crbl_gain = float(ctx["intra_crbl_gain"])  # type: ignore[arg-type]
+
+    emp_fc = _make_bold_matrix(sub["emp_bold"], CRBL_CTX_INDICES)
+    ns, ics = build_open_loop_mosaic(
+        sub["weights_27"],
+        sub["lengths_27"],
+        model_name=mname,
+        dt=dt,
+        seed=42 + idx,
+        ext_mossy_khz=ext_mossy_khz,
+        intra_crbl_gain=intra_crbl_gain,
+    )
+    sim = Simulator(nets=ns, simulation_length=sim_len_ms, backend="cpp").configure()
+    sim.run(initial_conditions=ics)
+    t_tavg, y_tavg = sim.local_results["crbl"][0]
+    _, y_bold = sim.local_results["crbl"][1]
+    b_arr = y_bold[:, 0, :, 0]
+    b_cut = int(b_arr.shape[0] * BOLD_BURN_FRAC)
+    n_pts = b_arr.shape[0] - b_cut
+    emp_seg = sub["emp_bold"][b_cut : b_cut + n_pts, CRBL_CTX_INDICES]
+    sim_seg = b_arr[b_cut:]
+    sim_fc = _sim_bold_to_fc(b_arr)
+
+    out: Dict[str, object] = {
+        "idx": idx,
+        "mname": mname,
+        "backend": sim.backend,
+        "emp_fc": emp_fc,
+        "sim_fc": sim_fc,
+        "fc_corr": _fc_upper_corr(emp_fc, sim_fc),
+        "mae_z": _bold_timepoint_mae(_zscore_cols(emp_seg), _zscore_cols(sim_seg)),
+        "mae_norm": _bold_timepoint_mae(_rmm(emp_seg), _rmm(sim_seg)),
+    }
+    if mname == "crbl_mf" and idx == 0:
+        t_burn = int(len(t_tavg) * ACTIVITY_BURN_FRAC)
+        out["example_t_s"] = t_tavg[t_burn:] / 1000.0
+        out["example_rates_hz"] = y_tavg[t_burn:, :, LEFT_CRUS_II_POS, 0] * 1000.0
+        out["example_pop_means_hz"] = {
+            p: float(np.mean(y_tavg[t_burn:, pi, :, 0]) * 1000.0)
+            for pi, p in enumerate(("GrC", "GoC", "MLI", "PC"))
+        }
+    return out
+
+
 def run_open_loop_study(
     dataset: Dict[str, object],
     sim_len_ms: float = 57600.0,
+    dt: float = DEFAULT_DT_MS,
+    ext_mossy_khz: float = EXT_MOSSY_KHZ,
+    intra_crbl_gain: float = INTRA_CRBL_GAIN,
+    max_workers: int | None = None,
 ) -> Dict[str, object]:
-    """Run 27-node open-loop comparison (CRBL MF vs WW, WC, GO) across subjects."""
+    """Run 27-node open-loop comparison (CRBL MF vs WW, WC, GO) in parallel across subjects."""
     sids: List[str] = dataset["subject_ids"]
     subjects: Dict[str, Dict[str, np.ndarray]] = dataset["subjects"]
     models_list = ("crbl_mf", "ww", "wc", "go")
-    mae_reg: Dict[str, List[np.ndarray]] = {m: [] for m in models_list}
+    tasks = [(idx, mname) for idx in range(len(sids)) for mname in models_list]
+
+    _WORKER_CTX.clear()
+    _WORKER_CTX.update({
+        "sids": sids,
+        "subjects": subjects,
+        "sim_len_ms": sim_len_ms,
+        "dt": dt,
+        "ext_mossy_khz": ext_mossy_khz,
+        "intra_crbl_gain": intra_crbl_gain,
+    })
+    try:
+        rows = _parallel_map(_open_loop_worker, tasks, max_workers=max_workers)
+    finally:
+        _WORKER_CTX.clear()
+
+    mae_z: Dict[str, List[np.ndarray]] = {m: [] for m in models_list}
+    mae_norm: Dict[str, List[np.ndarray]] = {m: [] for m in models_list}
     fc_corr: Dict[str, List[float]] = {m: [] for m in models_list}
     sim_fcs: Dict[str, List[np.ndarray]] = {m: [] for m in models_list}
-    emp_fcs: List[np.ndarray] = []
+    emp_fcs: Dict[int, np.ndarray] = {}
     example_rates = None
     example_t = None
+    open_pop_means_hz: Dict[str, float] = {}
     backend_used = None
 
-    for idx, sid in enumerate(sids):
-        sub = subjects[sid]
-        emp_fc = _make_bold_matrix(sub["emp_bold"], CRBL_CTX_INDICES)
-        emp_fcs.append(emp_fc)
-        for mname in models_list:
-            ns, ics = build_open_loop_mosaic(
-                sub["weights_27"], sub["lengths_27"], model_name=mname, seed=42 + idx
-            )
-            sim = Simulator(nets=ns, simulation_length=sim_len_ms, backend="cpp").configure()
-            sim.run(initial_conditions=ics)
-            backend_used = sim.backend
-            t_tavg, y_tavg = sim.local_results["crbl"][0]
-            _, y_bold = sim.local_results["crbl"][1]
-            b_arr = y_bold[:, 0, :, 0]
-            b_cut = b_arr.shape[0] // 3
-            n_pts = b_arr.shape[0] - b_cut
-            emp_norm = _rmm(sub["emp_bold"][b_cut : b_cut + n_pts, CRBL_CTX_INDICES])
-            sim_fc = _sim_bold_to_fc(b_arr)
-            sim_fcs[mname].append(sim_fc)
-            fc_corr[mname].append(_fc_upper_corr(emp_fc, sim_fc))
-            mae_reg[mname].append(_bold_timepoint_mae(emp_norm, _rmm(b_arr[b_cut:])))
-            if mname == "crbl_mf" and idx == 0:
-                t_burn = min(250, len(t_tavg) // 4)
-                example_t = t_tavg[t_burn:] / 1000.0
-                example_rates = y_tavg[t_burn:, :, LEFT_CRUS_II_POS, 0] * 1000.0
-                open_pop_means_hz = {
-                    p: float(np.mean(y_tavg[t_burn:, pi, :, 0]) * 1000.0)
-                    for pi, p in enumerate(("GrC", "GoC", "MLI", "PC"))
-                }
+    for r in sorted(rows, key=lambda d: (d["idx"], models_list.index(d["mname"]))):  # type: ignore[arg-type,index]
+        m = str(r["mname"])
+        backend_used = r["backend"]
+        emp_fcs[int(r["idx"])] = r["emp_fc"]  # type: ignore[arg-type,assignment]
+        sim_fcs[m].append(r["sim_fc"])  # type: ignore[arg-type]
+        fc_corr[m].append(float(r["fc_corr"]))  # type: ignore[arg-type]
+        mae_z[m].append(r["mae_z"])  # type: ignore[arg-type]
+        mae_norm[m].append(r["mae_norm"])  # type: ignore[arg-type]
+        if "example_t_s" in r:
+            example_t = r["example_t_s"]
+            example_rates = r["example_rates_hz"]
+            open_pop_means_hz = r["example_pop_means_hz"]  # type: ignore[assignment]
 
     return {
         "backend": backend_used,
+        "dt_ms": dt,
+        "ext_mossy_khz": ext_mossy_khz,
         "subject_ids": sids,
         "labels_27": subjects[sids[0]]["labels_27"],
-        "mae_regional": {m: np.array(v) for m, v in mae_reg.items()},
+        "mae_regional": {m: np.array(v) for m, v in mae_z.items()},
+        "mae_norm": {m: np.array(v) for m, v in mae_norm.items()},
         "fc_corr": {m: np.array(v) for m, v in fc_corr.items()},
         "sim_fc_mean": {m: np.mean(v, axis=0) for m, v in sim_fcs.items()},
-        "emp_fc_mean": np.mean(emp_fcs, axis=0),
+        "emp_fc_mean": np.mean([emp_fcs[i] for i in range(len(sids))], axis=0),
         "example_t_s": example_t,
         "example_rates_hz": example_rates,
         "example_pop_means_hz": open_pop_means_hz,
@@ -440,17 +619,27 @@ def _bold_coherence_matrix(
     fs: float = 1.0 / 0.72,
     nperseg: int | None = None,
 ) -> Tuple[np.ndarray, int]:
-    """Compute pairwise Welch magnitude-squared coherence using an explicit shared ``nperseg``."""
-    n = ts.shape[1]
-    coh = np.eye(n, dtype=np.float64)
+    """Vectorized rFFT Welch magnitude-squared coherence matching ``scipy.signal.coherence``."""
+    t_len, n = ts.shape
     # Require >= 3 segments (nperseg <= len(ts) // 3) so coherence is never identically 1.0.
-    default_nper = max(4, min(128, len(ts) // 3))
-    nper = int(default_nper if nperseg is None else min(nperseg, len(ts)))
-    for i in range(n):
-        for j in range(i + 1, n):
-            _, cxy = signal.coherence(ts[:, i], ts[:, j], fs=fs, nperseg=nper, noverlap=nper // 2)
-            val = float(np.nanmean(cxy))
-            coh[i, j] = coh[j, i] = val
+    default_nper = max(4, min(128, t_len // 3))
+    nper = int(default_nper if nperseg is None else min(nperseg, t_len))
+    step = max(1, nper - nper // 2)
+    n_seg = 1 + (t_len - nper) // step
+    idx = np.arange(nper)[None, :] + (np.arange(n_seg) * step)[:, None]
+    win = signal.windows.hann(nper, sym=False)
+    segs = ts[idx, :]
+    segs = segs - segs.mean(axis=1, keepdims=True)
+    segs = segs * win[None, :, None]
+    X = np.fft.rfft(segs, axis=1)  # (n_seg, n_freq, n)
+    pxx = np.mean(np.abs(X) ** 2, axis=0)  # (n_freq, n)
+    pxy = np.einsum("sfi,sfj->fij", X, np.conj(X)) / float(n_seg)
+    denom = pxx[:, :, None] * pxx[:, None, :]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cxy = (np.abs(pxy) ** 2) / denom
+        coh = np.nanmean(cxy, axis=0)
+    coh = np.where(np.isfinite(coh), np.clip(coh, 0.0, 1.0), 0.0)
+    np.fill_diagonal(coh, 1.0)
     return coh, nper
 
 
@@ -481,23 +670,97 @@ def _extract_closed_loop_fcs(sim: Simulator) -> Tuple[np.ndarray, np.ndarray, np
     return fc_crbl, fc_dcn, fc_wb, b_crbl[:, 0, :, 0]
 
 
+def _closed_loop_worker(task: Tuple[int, str]) -> Dict[str, object]:
+    idx, kind = task
+    ctx = _WORKER_CTX
+    sid = ctx["sids"][idx]  # type: ignore[index]
+    sub = ctx["subjects"][sid]  # type: ignore[index]
+    sim_len_ms = float(ctx["sim_len_ms"])  # type: ignore[arg-type]
+    dt = float(ctx["dt"])  # type: ignore[arg-type]
+    ext_mossy_khz = float(ctx["ext_mossy_khz"])  # type: ignore[arg-type]
+    intra_crbl_gain = float(ctx["intra_crbl_gain"])  # type: ignore[arg-type]
+    pc_dcn_gain = float(ctx["pc_dcn_gain"])  # type: ignore[arg-type]
+
+    if kind == "cmf":
+        ns_c, ics_c = build_closed_loop_cmf_mosaic(
+            sub["weights_126"],
+            sub["lengths_126"],
+            dt=dt,
+            seed=100 + idx,
+            ext_mossy_khz=ext_mossy_khz,
+            intra_crbl_gain=intra_crbl_gain,
+            pc_dcn_gain=pc_dcn_gain,
+        )
+        sim_c = Simulator(nets=ns_c, simulation_length=sim_len_ms, backend="cpp").configure()
+        sim_c.run(initial_conditions=ics_c)
+        t_c, y_c = sim_c.local_results["crbl_ctx"][0]
+        _, b_crbl = sim_c.local_results["crbl_ctx"][1]
+        _, b_cdcn = sim_c.local_results["cereb_dcn"][1]
+        b_crbl_arr = b_crbl[:, 0, :, 0]
+        b_cdcn_arr = b_cdcn[:, 0, :, 0]
+        t_cut = int(len(t_c) * ACTIVITY_BURN_FRAC)
+        out: Dict[str, object] = {
+            "idx": idx,
+            "kind": kind,
+            "backend": sim_c.backend,
+            "b_crbl": b_crbl_arr,
+            "b_cdcn": b_cdcn_arr,
+            "rates_250hz": y_c[t_cut:, :, :, 0] * 1000.0,
+        }
+        if idx == 0:
+            out["example_t_s"] = t_c[t_cut:] / 1000.0
+            out["example_rates_hz"] = y_c[t_cut:, :, LEFT_CRUS_II_POS, 0] * 1000.0
+        return out
+
+    ns_t, ics_t = build_homogeneous_tvb_mosaic(
+        sub["weights_126"], sub["lengths_126"], dt=dt, seed=200 + idx
+    )
+    sim_t = Simulator(nets=ns_t, simulation_length=sim_len_ms, backend="cpp").configure()
+    sim_t.run(initial_conditions=ics_t)
+    _, b_wb_t = sim_t.local_results["whole_brain"][0]
+    return {
+        "idx": idx,
+        "kind": kind,
+        "backend": sim_t.backend,
+        "b_wb": b_wb_t[:, 0, :, 0],
+    }
+
+
 def run_closed_loop_study(
     dataset: Dict[str, object],
     sim_len_ms: float = 57600.0,
+    dt: float = DEFAULT_DT_MS,
+    ext_mossy_khz: float = EXT_MOSSY_KHZ,
+    intra_crbl_gain: float = INTRA_CRBL_GAIN,
+    pc_dcn_gain: float = PC_DCN_GAIN,
+    max_workers: int | None = None,
 ) -> Dict[str, object]:
-    """Run 126-node closed-loop cMF-TVB vs homogeneous TVB across subjects."""
+    """Run 126-node closed-loop cMF-TVB vs homogeneous TVB in parallel across subjects."""
     sids: List[str] = dataset["subject_ids"]
     subjects: Dict[str, Dict[str, np.ndarray]] = dataset["subjects"]
-    res = {
-        "crbl_cmf": [], "crbl_tvb": [],
-        "dcn_cmf": [], "dcn_tvb": [],
-        "wb_cmf": [], "wb_tvb": [],
-    }
-    fc_corr = {
-        "crbl_cmf": [], "crbl_tvb": [],
-        "dcn_cmf": [], "dcn_tvb": [],
-        "wb_cmf": [], "wb_tvb": [],
-    }
+    tasks = [(idx, kind) for idx in range(len(sids)) for kind in ("cmf", "tvb")]
+
+    _WORKER_CTX.clear()
+    _WORKER_CTX.update({
+        "sids": sids,
+        "subjects": subjects,
+        "sim_len_ms": sim_len_ms,
+        "dt": dt,
+        "ext_mossy_khz": ext_mossy_khz,
+        "intra_crbl_gain": intra_crbl_gain,
+        "pc_dcn_gain": pc_dcn_gain,
+    })
+    try:
+        raw_rows = _parallel_map(_closed_loop_worker, tasks, max_workers=max_workers)
+    finally:
+        _WORKER_CTX.clear()
+
+    cmf_by_idx = {int(r["idx"]): r for r in raw_rows if r["kind"] == "cmf"}
+    tvb_by_idx = {int(r["idx"]): r for r in raw_rows if r["kind"] == "tvb"}
+
+    res_z = {k: [] for k in ("crbl_cmf", "crbl_tvb", "dcn_cmf", "dcn_tvb", "wb_cmf", "wb_tvb")}
+    res_norm = {k: [] for k in ("crbl_cmf", "crbl_tvb", "dcn_cmf", "dcn_tvb", "wb_cmf", "wb_tvb")}
+    fc_corr = {k: [] for k in ("crbl_cmf", "crbl_tvb", "dcn_cmf", "dcn_tvb", "wb_cmf", "wb_tvb")}
     fc_crbl_cmf, fc_crbl_tvb, emp_fc_crbl_list = [], [], []
     coh_cmf, coh_tvb = [], []
     emp_coh_means, emp_full_coh_means, cmf_coh_means, tvb_coh_means = [], [], [], []
@@ -510,53 +773,57 @@ def run_closed_loop_study(
 
     for idx, sid in enumerate(sids):
         sub = subjects[sid]
+        rc = cmf_by_idx[idx]
+        rt = tvb_by_idx[idx]
+        backend_used = rc["backend"]
+
         emp_wb = _make_bold_matrix(sub["emp_bold"], np.arange(126))
         emp_crbl = emp_wb[np.ix_(CRBL_CTX_INDICES, CRBL_CTX_INDICES)]
+        emp_dcn = emp_wb[np.ix_(DCN_INDICES, DCN_INDICES)]
         emp_fc_crbl_list.append(emp_crbl)
 
-        ns_c, ics_c = build_closed_loop_cmf_mosaic(sub["weights_126"], sub["lengths_126"], seed=100 + idx)
-        sim_c = Simulator(nets=ns_c, simulation_length=sim_len_ms, backend="cpp").configure()
-        sim_c.run(initial_conditions=ics_c)
-        backend_used = sim_c.backend
-        t_c, y_c = sim_c.local_results["crbl_ctx"][0]
-        fc_crbl_c, _, _, b_crbl_c = _extract_closed_loop_fcs(sim_c)
-        t_cut = len(t_c) // 3
-        rates_250hz.append(y_c[t_cut:, :, :, 0] * 1000.0)
+        b_crbl_c = rc["b_crbl"]  # type: ignore[assignment]
+        b_cdcn_c = rc["b_cdcn"]  # type: ignore[assignment]
+        b_wb_arr = rt["b_wb"]  # type: ignore[assignment]
+        rates_250hz.append(rc["rates_250hz"])
         if idx == 0:
-            t_burn = min(250, len(t_c) // 4)
-            example_t = t_c[t_burn:] / 1000.0
-            example_rates = y_c[t_burn:, :, LEFT_CRUS_II_POS, 0] * 1000.0
+            example_t = rc["example_t_s"]
+            example_rates = rc["example_rates_hz"]
 
-        ns_t, ics_t = build_homogeneous_tvb_mosaic(sub["weights_126"], sub["lengths_126"], seed=200 + idx)
-        sim_t = Simulator(nets=ns_t, simulation_length=sim_len_ms, backend="cpp").configure()
-        sim_t.run(initial_conditions=ics_t)
-        _, b_wb_t = sim_t.local_results["whole_brain"][0]
-        b_wb_arr = b_wb_t[:, 0, :, 0]
-        fc_wb_t = _sim_bold_to_fc(b_wb_arr)
-        fc_crbl_t = fc_wb_t[np.ix_(CRBL_CTX_INDICES, CRBL_CTX_INDICES)]
-
-        b_crbl_dcn = sim_c.local_results["cereb_dcn"][1][1][:, 0, :, 0]
-        b_cut = b_crbl_c.shape[0] // 3
-        n_pts = b_crbl_c.shape[0] - b_cut
-        emp_norm = _rmm(sub["emp_bold"][b_cut : b_cut + n_pts])
-        sim_c_norm = np.zeros_like(emp_norm)
-        sim_c_norm[:, CRBL_CTX_INDICES] = _rmm(b_crbl_c[b_cut:])
-        sim_c_norm[:, CEREB_DCN_INDICES] = _rmm(b_crbl_dcn[b_cut:])
-        sim_t_norm = _rmm(b_wb_arr[b_cut:])
-
-        res["crbl_cmf"].append(_bold_timepoint_mae(emp_norm[:, CRBL_CTX_INDICES], sim_c_norm[:, CRBL_CTX_INDICES]))
-        res["crbl_tvb"].append(_bold_timepoint_mae(emp_norm[:, CRBL_CTX_INDICES], sim_t_norm[:, CRBL_CTX_INDICES]))
-        res["dcn_cmf"].append(_bold_timepoint_mae(emp_norm[:, DCN_INDICES], sim_c_norm[:, DCN_INDICES]))
-        res["dcn_tvb"].append(_bold_timepoint_mae(emp_norm[:, DCN_INDICES], sim_t_norm[:, DCN_INDICES]))
-        res["wb_cmf"].append(_bold_timepoint_mae(emp_norm, sim_c_norm))
-        res["wb_tvb"].append(_bold_timepoint_mae(emp_norm, sim_t_norm))
         wb_c_full = np.zeros((b_crbl_c.shape[0], 126), dtype=np.float64)
         wb_c_full[:, CRBL_CTX_INDICES] = b_crbl_c
-        wb_c_full[:, CEREB_DCN_INDICES] = b_crbl_dcn
+        wb_c_full[:, CEREB_DCN_INDICES] = b_cdcn_c
+
         fc_wb_c = _sim_bold_to_fc(wb_c_full)
+        fc_crbl_c = fc_wb_c[np.ix_(CRBL_CTX_INDICES, CRBL_CTX_INDICES)]
         fc_dcn_c = fc_wb_c[np.ix_(DCN_INDICES, DCN_INDICES)]
+
+        fc_wb_t = _sim_bold_to_fc(b_wb_arr)
+        fc_crbl_t = fc_wb_t[np.ix_(CRBL_CTX_INDICES, CRBL_CTX_INDICES)]
         fc_dcn_t = fc_wb_t[np.ix_(DCN_INDICES, DCN_INDICES)]
-        emp_dcn = emp_wb[np.ix_(DCN_INDICES, DCN_INDICES)]
+
+        b_cut = int(b_crbl_c.shape[0] * BOLD_BURN_FRAC)
+        n_pts = b_crbl_c.shape[0] - b_cut
+        emp_seg = sub["emp_bold"][b_cut : b_cut + n_pts]
+        sim_c_seg = wb_c_full[b_cut:]
+        sim_t_seg = b_wb_arr[b_cut:]
+
+        emp_z, sim_c_z, sim_t_z = _zscore_cols(emp_seg), _zscore_cols(sim_c_seg), _zscore_cols(sim_t_seg)
+        res_z["crbl_cmf"].append(_bold_timepoint_mae(emp_z[:, CRBL_CTX_INDICES], sim_c_z[:, CRBL_CTX_INDICES]))
+        res_z["crbl_tvb"].append(_bold_timepoint_mae(emp_z[:, CRBL_CTX_INDICES], sim_t_z[:, CRBL_CTX_INDICES]))
+        res_z["dcn_cmf"].append(_bold_timepoint_mae(emp_z[:, DCN_INDICES], sim_c_z[:, DCN_INDICES]))
+        res_z["dcn_tvb"].append(_bold_timepoint_mae(emp_z[:, DCN_INDICES], sim_t_z[:, DCN_INDICES]))
+        res_z["wb_cmf"].append(_bold_timepoint_mae(emp_z, sim_c_z))
+        res_z["wb_tvb"].append(_bold_timepoint_mae(emp_z, sim_t_z))
+
+        emp_n, sim_c_n, sim_t_n = _rmm(emp_seg), _rmm(sim_c_seg), _rmm(sim_t_seg)
+        res_norm["crbl_cmf"].append(_bold_timepoint_mae(emp_n[:, CRBL_CTX_INDICES], sim_c_n[:, CRBL_CTX_INDICES]))
+        res_norm["crbl_tvb"].append(_bold_timepoint_mae(emp_n[:, CRBL_CTX_INDICES], sim_t_n[:, CRBL_CTX_INDICES]))
+        res_norm["dcn_cmf"].append(_bold_timepoint_mae(emp_n[:, DCN_INDICES], sim_c_n[:, DCN_INDICES]))
+        res_norm["dcn_tvb"].append(_bold_timepoint_mae(emp_n[:, DCN_INDICES], sim_t_n[:, DCN_INDICES]))
+        res_norm["wb_cmf"].append(_bold_timepoint_mae(emp_n, sim_c_n))
+        res_norm["wb_tvb"].append(_bold_timepoint_mae(emp_n, sim_t_n))
+
         fc_corr["crbl_cmf"].append(_fc_upper_corr(emp_crbl, fc_crbl_c))
         fc_corr["crbl_tvb"].append(_fc_upper_corr(emp_crbl, fc_crbl_t))
         fc_corr["dcn_cmf"].append(_fc_upper_corr(emp_dcn, fc_dcn_c))
@@ -599,19 +866,36 @@ def run_closed_loop_study(
         p: float(np.mean(rates_arr[:, :, pi, :]))
         for pi, p in enumerate(("GrC", "GoC", "MLI", "PC"))
     }
+    pop_stds_hz = {
+        p: float(np.std(rates_arr[:, :, pi, :]))
+        for pi, p in enumerate(("GrC", "GoC", "MLI", "PC"))
+    }
+    emp_fc_mean = np.mean(emp_fc_crbl_list, axis=0)
+    cmf_fc_mean = np.mean(fc_crbl_cmf, axis=0)
+    tvb_fc_mean = np.mean(fc_crbl_tvb, axis=0)
     return {
         "backend": backend_used,
+        "dt_ms": dt,
+        "ext_mossy_khz": ext_mossy_khz,
+        "pc_dcn_gain": pc_dcn_gain,
         "subject_ids": sids,
         "labels_27": subjects[sids[0]]["labels_27"],
         "weights_33": subjects[sids[0]]["weights_126"][np.ix_(np.arange(93, 126), np.arange(93, 126))],
         "labels_33": subjects[sids[0]]["labels_126"][93:126],
-        "mae": {k: np.array(v) for k, v in res.items()},
+        "mae": {k: np.array(v) for k, v in res_z.items()},
+        "mae_norm": {k: np.array(v) for k, v in res_norm.items()},
         "fc_corr": {k: np.array(v) for k, v in fc_corr.items()},
-        "emp_fc_crbl_mean": np.mean(emp_fc_crbl_list, axis=0),
-        "cmf_fc_crbl_mean": np.mean(fc_crbl_cmf, axis=0),
-        "tvb_fc_crbl_mean": np.mean(fc_crbl_tvb, axis=0),
+        "emp_fc_crbl_mean": emp_fc_mean,
+        "cmf_fc_crbl_mean": cmf_fc_mean,
+        "tvb_fc_crbl_mean": tvb_fc_mean,
+        "fc_stripes": {
+            "emp": cerebellar_fc_stripes(emp_fc_mean),
+            "cmf": cerebellar_fc_stripes(cmf_fc_mean),
+            "tvb": cerebellar_fc_stripes(tvb_fc_mean),
+        },
         "rates_250hz": rates_arr,
         "pop_means_hz": pop_means_hz,
+        "pop_stds_hz": pop_stds_hz,
         "example_t_s": example_t,
         "example_rates_hz": example_rates,
         "coherence_cmf": coh_cmf,
@@ -628,7 +912,14 @@ def run_closed_loop_study(
     }
 
 
-def _draw_cerebellar_lobule_map(ax: plt.Axes, values: np.ndarray, labels: Sequence[str], title: str) -> None:
+def _draw_cerebellar_lobule_map(
+    ax: plt.Axes,
+    values: np.ndarray,
+    labels: Sequence[str],
+    title: str,
+    vmin: float | None = None,
+    vmax: float | None = None,
+):
     """Render 27-region SUIT cerebellar cortex MAE as Left / Vermis / Right flat grid."""
     grid = np.full((10, 3), np.nan)
     row_names = ["I–IV", "V", "VI", "Crus I", "Crus II", "VIIb", "VIIIa", "VIIIb", "IX", "X"]
@@ -643,13 +934,28 @@ def _draw_cerebellar_lobule_map(ax: plt.Axes, values: np.ndarray, labels: Sequen
         row_lookup = {"I_IV": 0, "V": 1, "VI": 2, "CrusI": 3, "CrusII": 4, "VIIb": 5, "VIIIa": 6, "VIIIb": 7, "IX": 8, "X": 9}
         if key in row_lookup:
             grid[row_lookup[key], col] = values[idx]
-    im = ax.imshow(grid, cmap="viridis", vmin=0.0, vmax=1.00, aspect="auto")
+    finite = grid[np.isfinite(grid)]
+    lo = float(np.min(finite)) if (vmin is None and finite.size) else float(0.0 if vmin is None else vmin)
+    hi = float(np.max(finite)) if (vmax is None and finite.size) else float(1.0 if vmax is None else vmax)
+    if hi - lo < 1e-6:
+        hi = lo + 1e-3
+    im = ax.imshow(grid, cmap="viridis", vmin=lo, vmax=hi, aspect="auto")
     ax.set_xticks([0, 1, 2])
     ax.set_xticklabels(["Left", "Vermis", "Right"], fontsize=8)
     ax.set_yticks(range(10))
     ax.set_yticklabels(row_names, fontsize=7)
     ax.set_title(title, fontsize=10, fontweight="bold")
     return im
+
+
+def _tight_shared_range(arrays: Sequence[np.ndarray], pad_frac: float = 0.05) -> Tuple[float, float]:
+    vals = np.concatenate([np.asarray(a, dtype=np.float64).ravel() for a in arrays])
+    vals = vals[np.isfinite(vals)]
+    if vals.size == 0:
+        return 0.0, 1.0
+    lo, hi = float(vals.min()), float(vals.max())
+    span = max(hi - lo, 0.01)
+    return lo - pad_frac * span, hi + pad_frac * span
 
 
 def _draw_chord_edges(
@@ -659,20 +965,30 @@ def _draw_chord_edges(
     ys: np.ndarray,
     dcn_local: set[int],
 ) -> None:
-    """Draw quadratic Bezier edges for the 33-node cerebellar chord diagram."""
+    """Draw quadratic Bezier edges for the 33-node cerebellar chord diagram.
+
+    TVB Connectivity stores ``weights_33[target_i, source_j]``:
+      - ``i in dcn_local`` and ``j not in dcn_local`` => PC->DCN inhibitory (green, max 0.205)
+      - all other edges (PF ctx->ctx, DCN->ctx, DCN->DCN) => excitatory (red)
+    """
     n = len(xs)
     w_max = float(np.max(weights_33)) + 1e-12
     t = np.linspace(0, 1, 30)
+    edges = []
     for i in range(n):
         for j in range(n):
             if i == j or weights_33[i, j] <= 0:
                 continue
-            strength = np.clip(weights_33[i, j] / w_max, 0.05, 1.0)
-            color = "#2ca02c" if (i in dcn_local) and (j not in dcn_local) else "#d62728"
-            mid_x, mid_y = 0.25 * (xs[i] + xs[j]), 0.25 * (ys[i] + ys[j])
-            bx = (1 - t) ** 2 * xs[j] + 2 * (1 - t) * t * mid_x + t ** 2 * xs[i]
-            by = (1 - t) ** 2 * ys[j] + 2 * (1 - t) * t * mid_y + t ** 2 * ys[i]
-            ax.plot(bx, by, color=color, alpha=0.15 + 0.55 * strength, lw=0.6 + 1.8 * strength)
+            edges.append((float(weights_33[i, j]), i, j))
+    # Draw weakest first so strong PC->DCN (green) and PF (red) arcs stay visible.
+    for w_val, i, j in sorted(edges, key=lambda e: e[0]):
+        strength = np.clip(w_val / w_max, 0.05, 1.0)
+        is_pc_to_dcn = (i in dcn_local) and (j not in dcn_local)
+        color = "#2ca02c" if is_pc_to_dcn else "#d62728"
+        mid_x, mid_y = 0.25 * (xs[i] + xs[j]), 0.25 * (ys[i] + ys[j])
+        bx = (1 - t) ** 2 * xs[j] + 2 * (1 - t) * t * mid_x + t ** 2 * xs[i]
+        by = (1 - t) ** 2 * ys[j] + 2 * (1 - t) * t * mid_y + t ** 2 * ys[i]
+        ax.plot(bx, by, color=color, alpha=0.20 + 0.58 * strength, lw=0.6 + 1.8 * strength)
 
 
 def plot_fig2b_cerebellar_chord(weights_33: np.ndarray, labels_33: Sequence[str]) -> plt.Figure:
@@ -785,19 +1101,22 @@ def plot_fig4_open_loop(open_res: Dict[str, object]) -> plt.Figure:
                     "Lorenzi et al. (2025) Fig. 4 — Open-Loop Multi-Node CRBL MF")
 
     names = [("crbl_mf", "CRBL MF"), ("ww", "WW"), ("wc", "WC"), ("go", "GO")]
+    map_vals = [open_res["mae_regional"][k].mean(axis=0) for k, _ in names]
+    vmin, vmax = _tight_shared_range(map_vals)
     im = None
-    for col, (key, title) in enumerate(names):
+    for col, ((key, title), vals) in enumerate(zip(names, map_vals)):
         ax = fig.add_subplot(gs[1, col])
-        im = _draw_cerebellar_lobule_map(ax, open_res["mae_regional"][key].mean(axis=0), open_res["labels_27"], title)
+        im = _draw_cerebellar_lobule_map(ax, vals, open_res["labels_27"], title, vmin=vmin, vmax=vmax)
     fig.text(0.04, 0.59, "B.", fontsize=11, fontweight="bold")
     cax = fig.add_axes([0.92, 0.37, 0.015, 0.22])
-    fig.colorbar(im, cax=cax, label="MAE")
+    fig.colorbar(im, cax=cax, label="z-scored BOLD MAE")
 
     ax_l = fig.add_subplot(gs[2, :3])
     ax_b = fig.add_subplot(gs[2, 3])
     colors = {"crbl_mf": C_CMF, "ww": C_TVB, "wc": "#70ad47", "go": "#ed7d31"}
     labels = {"crbl_mf": "CRBL MF", "ww": "WW", "wc": "WC", "go": "GO"}
-    _plot_subject_mae_and_box(ax_l, ax_b, open_res["mae_regional"], colors, labels, "C  Subject-by-subject Cerebellar MAE")
+    _plot_subject_mae_and_box(ax_l, ax_b, open_res["mae_regional"], colors, labels, "C  Subject-by-subject Cerebellar z-scored BOLD MAE")
+    ax_l.set_ylabel("z-scored MAE", fontsize=9)
     return fig
 
 
@@ -808,12 +1127,15 @@ def plot_fig5_closed_loop_crbl(closed_res: Dict[str, object]) -> plt.Figure:
     _plot_rate_grid(fig, gs[0, :], closed_res["example_t_s"], closed_res["example_rates_hz"],
                     "Lorenzi et al. (2025) Fig. 5 — Closed-Loop cMF-TVB (Cerebellar Cortex)")
 
+    v_cmf = closed_res["mae"]["crbl_cmf"].mean(axis=0)
+    v_tvb = closed_res["mae"]["crbl_tvb"].mean(axis=0)
+    vmin, vmax = _tight_shared_range([v_cmf, v_tvb])
     ax_m1 = fig.add_subplot(gs[1, 1])
-    im1 = _draw_cerebellar_lobule_map(ax_m1, closed_res["mae"]["crbl_cmf"].mean(axis=0), closed_res["labels_27"], "B  cMF-TVB")
+    im1 = _draw_cerebellar_lobule_map(ax_m1, v_cmf, closed_res["labels_27"], "B  cMF-TVB", vmin=vmin, vmax=vmax)
     ax_m2 = fig.add_subplot(gs[1, 2])
-    _draw_cerebellar_lobule_map(ax_m2, closed_res["mae"]["crbl_tvb"].mean(axis=0), closed_res["labels_27"], "TVB (WW)")
+    _draw_cerebellar_lobule_map(ax_m2, v_tvb, closed_res["labels_27"], "TVB (WW)", vmin=vmin, vmax=vmax)
     cax = fig.add_axes([0.76, 0.37, 0.015, 0.22])
-    fig.colorbar(im1, cax=cax, label="MAE")
+    fig.colorbar(im1, cax=cax, label="z-scored BOLD MAE")
 
     ax_l = fig.add_subplot(gs[2, :3])
     ax_b = fig.add_subplot(gs[2, 3])
@@ -822,13 +1144,14 @@ def plot_fig5_closed_loop_crbl(closed_res: Dict[str, object]) -> plt.Figure:
         {"cmf": closed_res["mae"]["crbl_cmf"], "tvb": closed_res["mae"]["crbl_tvb"]},
         {"cmf": C_CMF, "tvb": C_TVB},
         {"cmf": "cMF-TVB", "tvb": "TVB (WW)"},
-        "C  Cerebellar Cortex MAE",
+        "C  Cerebellar Cortex z-scored BOLD MAE",
     )
+    ax_l.set_ylabel("z-scored MAE", fontsize=9)
     return fig
 
 
 def plot_fig6_dcn_and_wholebrain(closed_res: Dict[str, object]) -> plt.Figure:
-    """Fig. 6: Deep cerebellar nuclei (A) and whole-brain 126-region (B) MAE."""
+    """Fig. 6: Deep cerebellar nuclei (A) and whole-brain 126-region (B) z-scored BOLD MAE."""
     fig, axes = plt.subplots(2, 2, figsize=(10.5, 6.8), gridspec_kw={"width_ratios": [3.2, 1.0]})
     _plot_subject_mae_and_box(
         axes[0, 0], axes[0, 1],
@@ -836,40 +1159,87 @@ def plot_fig6_dcn_and_wholebrain(closed_res: Dict[str, object]) -> plt.Figure:
         {"cmf": C_CMF, "tvb": C_TVB}, {"cmf": "cMF-TVB", "tvb": "TVB (WW)"},
         "A  Deep Cerebellar Nuclei (6 regions)",
     )
+    axes[0, 0].set_ylabel("z-scored MAE", fontsize=9)
     _plot_subject_mae_and_box(
         axes[1, 0], axes[1, 1],
         {"cmf": closed_res["mae"]["wb_cmf"], "tvb": closed_res["mae"]["wb_tvb"]},
         {"cmf": C_CMF, "tvb": C_TVB}, {"cmf": "cMF-TVB", "tvb": "TVB (WW)"},
         "B  Whole Brain (126 regions)",
     )
-    fig.suptitle("Lorenzi et al. (2025) Fig. 6 — DCN and Whole-Brain MAE", fontsize=12, fontweight="bold")
+    axes[1, 0].set_ylabel("z-scored MAE", fontsize=9)
+    fig.suptitle("Lorenzi et al. (2025) Fig. 6 — DCN and Whole-Brain z-scored BOLD MAE", fontsize=12, fontweight="bold")
     fig.tight_layout()
     return fig
 
 
-def plot_fig7_rhythms(closed_res: Dict[str, object], fs_hz: float = 250.0) -> plt.Figure:
-    """Fig. 7 (A-C) emergent rhythms + Supp. Fig. 5 full PSD spectra."""
+def compute_fig7_metrics(closed_res: Dict[str, object], fs_hz: float = 250.0) -> Dict[str, object]:
+    """Compute Welch PSD, per-band frequency-normalized AUCnorm shares, and PSD>=0.4 peaks."""
     rates = closed_res["rates_250hz"]  # (n_subj, n_t, 4, 27)
-    n_t = rates.shape[1]
-    nper = min(1024, n_t)
+    nper = min(1024, rates.shape[1])
     freqs, psd = compute_welch_psd(rates, fs=fs_hz, nperseg=nper, axis=1)
-    # psd: (n_subj, n_freq, 4, 27), normalize per pop/region
     psd_mean = psd.mean(axis=0)  # (n_freq, 4, 27)
     psd_norm = psd_mean / (psd_mean.max(axis=0, keepdims=True) + 1e-12)
 
     band_names = list(BANDS.keys())
-    pops = ("GrC", "GoC", "MLI", "PC")
-    auc = np.zeros((4, len(band_names)))
+    auc_norm = np.zeros((4, len(band_names)))
     reg_band = np.zeros((27, len(band_names)))
+    n_freq_band: Dict[str, int] = {}
     for bi, bname in enumerate(band_names):
         lo, hi = BANDS[bname]
         fmask = (freqs >= lo) & (freqs < hi)
-        if not np.any(fmask):
+        nf = int(np.sum(fmask))
+        n_freq_band[bname] = nf
+        if nf == 0:
             continue
-        # Integrated band power across non-overlapping frequency bands (np.trapezoid)
-        b_int = np.trapezoid(psd_norm[fmask], freqs[fmask], axis=0)
-        auc[:, bi] = b_int.mean(axis=1)
+        # Paper-faithful AUCnorm = AUC / n_freq_in_band (removes unequal-bandwidth gamma inflation).
+        b_int = np.trapezoid(psd_norm[fmask], freqs[fmask], axis=0) / float(nf)
+        auc_norm[:, bi] = b_int.mean(axis=1)
         reg_band[:, bi] = b_int.mean(axis=0)
+
+    pop_pct = 100.0 * auc_norm / (auc_norm.sum(axis=1, keepdims=True) + 1e-12)
+    reg_pct = 100.0 * reg_band / (reg_band.sum(axis=1, keepdims=True) + 1e-12)
+
+    mean_psd_all = psd_norm.mean(axis=(1, 2))
+    band_peaks: Dict[str, Dict[str, object]] = {}
+    for bname, (lo, hi) in BANDS.items():
+        fmask = (freqs >= lo) & (freqs < hi)
+        if not np.any(fmask):
+            band_peaks[bname] = {"hz": np.nan, "psd": 0.0, "reported": False, "paper_hz": PAPER_PEAKS_HZ[bname]}
+            continue
+        sub_f = freqs[fmask]
+        sub_p = mean_psd_all[fmask]
+        kmax = int(np.argmax(sub_p))
+        p_val = float(sub_p[kmax])
+        band_peaks[bname] = {
+            "hz": float(sub_f[kmax]),
+            "psd": p_val,
+            "reported": bool(p_val >= PSD_PEAK_THRESHOLD),
+            "paper_hz": PAPER_PEAKS_HZ[bname],
+        }
+    return {
+        "freqs": freqs,
+        "df_hz": float(freqs[1] - freqs[0]) if len(freqs) > 1 else np.nan,
+        "psd_norm": psd_norm,
+        "mean_psd_all": mean_psd_all,
+        "band_names": band_names,
+        "n_freq_band": n_freq_band,
+        "auc_norm": auc_norm,
+        "pop_pct": pop_pct,
+        "reg_pct": reg_pct,
+        "band_peaks": band_peaks,
+    }
+
+
+def plot_fig7_rhythms(closed_res: Dict[str, object], fs_hz: float = 250.0) -> plt.Figure:
+    """Fig. 7 (A-C) emergent rhythms using frequency-normalized AUCnorm and PSD>=0.4 threshold."""
+    m = compute_fig7_metrics(closed_res, fs_hz=fs_hz)
+    freqs = m["freqs"]  # type: ignore[assignment]
+    band_names = m["band_names"]  # type: ignore[assignment]
+    pop_pct = m["pop_pct"]  # type: ignore[assignment]
+    reg_pct = m["reg_pct"]  # type: ignore[assignment]
+    mean_psd_all = m["mean_psd_all"]  # type: ignore[assignment]
+    band_peaks = m["band_peaks"]  # type: ignore[assignment]
+    pops = ("GrC", "GoC", "MLI", "PC")
 
     fig = plt.figure(figsize=(12, 7.8))
     gs = fig.add_gridspec(2, 2, height_ratios=[1.05, 1.1], hspace=0.48, wspace=0.3)
@@ -878,23 +1248,44 @@ def plot_fig7_rhythms(closed_res: Dict[str, object], fs_hz: float = 250.0) -> pl
     x = np.arange(4)
     w = 0.16
     for bi, bname in enumerate(band_names):
-        ax_a.bar(x + (bi - 2) * w, auc[:, bi], width=w, color=BAND_COLORS[bname], edgecolor="#666", lw=0.4, label=bname)
+        ax_a.bar(x + (bi - 2) * w, pop_pct[:, bi], width=w, color=BAND_COLORS[bname], edgecolor="#666", lw=0.4, label=bname)
     ax_a.set_xticks(x); ax_a.set_xticklabels(pops)
-    ax_a.set_ylabel("Integrated norm. PSD (a.u.·Hz)"); ax_a.set_title("A  Population band power", fontweight="bold", pad=22)
-    ax_a.set_ylim(0.0, max(float(auc.max()) * 1.18, 0.1))
+    ax_a.set_ylabel("AUCnorm share (%)")
+    ax_a.set_title("A  Population band power (AUCnorm)", fontweight="bold", pad=22)
+    ax_a.set_ylim(0.0, max(float(pop_pct.max()) * 1.20, 10.0))
     ax_a.legend(frameon=False, fontsize=7.5, ncol=5, loc="lower center", bbox_to_anchor=(0.5, 1.00))
 
     ax_b = fig.add_subplot(gs[0, 1])
-    mean_psd_all = psd_norm.mean(axis=(1, 2))
     ax_b.plot(freqs, mean_psd_all, color="#222222", lw=1.2)
+    ax_b.axhline(PSD_PEAK_THRESHOLD, color="#b91c1c", ls="--", lw=0.9, alpha=0.8, label=f"Threshold PSD={PSD_PEAK_THRESHOLD}")
+    y_top = max(float(mean_psd_all.max()) * 1.28, 0.9)
+    label_offsets = {
+        "delta": (0.0, 0.13),
+        "theta": (7.5, 0.11),
+        "alpha": (8.5, 0.07),
+        "beta": (7.0, 0.06),
+        "gamma": (4.0, 0.07),
+    }
+    for bname in band_names:
+        pk = band_peaks[bname]  # type: ignore[index]
+        if pk["reported"]:
+            ax_b.scatter([pk["hz"]], [pk["psd"]], color=BAND_COLORS[bname], edgecolors="#222", s=40, zorder=5)
+            dx, dy = label_offsets.get(bname, (3.0, 0.07))
+            ax_b.annotate(
+                f"{bname}: {pk['hz']:.1f} Hz",
+                xy=(pk["hz"], pk["psd"]),
+                xytext=(pk["hz"] + dx, min(y_top - 0.07, pk["psd"] + dy)),
+                fontsize=6.8,
+                arrowprops={"arrowstyle": "-", "lw": 0.6, "color": "#555"},
+            )
     ax_b.set_xlim(0, 100)
+    ax_b.set_ylim(0, y_top)
     ax_b.set_xlabel("Frequency [Hz]"); ax_b.set_ylabel("Normalized PSD")
-    ax_b.set_title("B  Cerebellar network spectrum", fontweight="bold")
+    ax_b.set_title("B  Cerebellar network spectrum (band argmax, PSD≥0.4)", fontweight="bold")
+    ax_b.legend(frameon=False, fontsize=7.2, loc="upper right")
     ax_b.grid(alpha=0.25)
 
     ax_c = fig.add_subplot(gs[1, :])
-    reg_sum = reg_band.sum(axis=1, keepdims=True) + 1e-12
-    reg_pct = 100.0 * reg_band / reg_sum
     rx = np.arange(27)
     bottom = np.zeros(27)
     for bi, bname in enumerate(band_names):
@@ -902,8 +1293,8 @@ def plot_fig7_rhythms(closed_res: Dict[str, object], fs_hz: float = 250.0) -> pl
         bottom += reg_pct[:, bi]
     ax_c.set_xticks(rx)
     ax_c.set_xticklabels([str(l).replace("_", " ") for l in closed_res["labels_27"]], rotation=75, fontsize=7)
-    ax_c.set_ylim(0, 100); ax_c.set_ylabel("Relative band weight (%)")
-    ax_c.set_title("C  Band weights across all 27 cerebellar cortical regions", fontweight="bold")
+    ax_c.set_ylim(0, 100); ax_c.set_ylabel("AUCnorm band share (%)")
+    ax_c.set_title("C  AUCnorm band weights across all 27 cerebellar cortical regions", fontweight="bold")
     ax_c.legend(loc="center left", bbox_to_anchor=(1.01, 0.5), frameon=False, fontsize=8)
     fig.suptitle("Lorenzi et al. (2025) Fig. 7 — Emergent Cerebellar Rhythms", fontsize=12, fontweight="bold")
     return fig

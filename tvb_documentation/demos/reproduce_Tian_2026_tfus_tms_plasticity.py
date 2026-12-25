@@ -23,7 +23,7 @@
 # ## Scientific Motivation
 # Continuous theta-burst TMS (`cTB-TMS`) induces LTD at `40 s` and flips to LTP at `80 s`, whereas energy-matched continuous theta-burst TUS (`cTB-TUS`) produces robust LTP at both `40 s` and `80 s`. Tian et al. explain both modalities in a single **4-population corticothalamic circuit** (`e`, `i`, `s`, `r`) with **calcium-dependent synaptic plasticity (CaDP)** and **BCM metaplasticity**.
 #
-# > **BCM Metaplasticity Intuition (`cTB-TMS-40s → 80s` flip)**: Brief `cTB-TMS-40s` holds dendritic $[\mathrm{Ca}^{2+}]$ predominantly inside the intermediate LTD band ($\theta_d = 0.20\ \mu\text{M} < [\mathrm{Ca}^{2+}] < \theta_p = 0.336\ \mu\text{M}$), pulling $\tilde{\nu}_{ee}$ downward. Extending to `80 s` drives cumulative NMDA conductance / calcium excursions above $\theta_p$, flipping $\Delta\nu_{ee}$ from LTD (`-8.57%`) to LTP (`+11.65%`).
+# > **BCM Metaplasticity Intuition (`cTB-TMS-40s → 80s` flip)**: Brief `cTB-TMS-40s` holds dendritic $[\mathrm{Ca}^{2+}]$ predominantly inside the intermediate LTD band ($\theta_d = 0.20\ \mu\text{M} < [\mathrm{Ca}^{2+}] < \theta_p = 0.336\ \mu\text{M}$), pulling $\tilde{\nu}_{ee}$ downward. Extending to `80 s` drives cumulative NMDA conductance / calcium excursions above $\theta_p$, flipping $\Delta\nu_{ee}$ from LTD (`-5.19%`) to LTP (`+8.55%`).
 #
 # ## TVB `ExprVm` & `mosaic` Architecture
 # - **`CaDPCorticothalamicPopExpr`**: Custom C++ `ExprVm` model (`default_compensated_f32=True`, `accum_mode="auto"` enabling Kahan/Neumaier compensated float32) in natural `mV / μM / mV·s` units with **29 state variables** per population, using `double`-backed `t` and `time_mod(period_ms, onset_ms)` opcodes for exact sub-millisecond TMS/TUS pulse timing.
@@ -32,7 +32,7 @@
 #
 # > **Paper Table S1 Typos & Validation Disclosures**:
 # > - **Table S1 typographical discrepancies**: Compared to the reference code, Table S1 lists mismatched magnitudes/signs for $z$ (`z_rate = 0.01 s⁻¹`), $B_0$ (`0.030`), $x_2, y_2$ (`40.0 μM⁻¹`), $\nu_{0,ee}$ (`1.200 mV·s`), and **$\nu_{0,sr}$** (listed as positive `+1.2 mM` in Table S1 even though $r \to s$ is inhibitory with $\nu_{\max,sr} = -10$; `POP_SPECS` correctly uses `-1.222`).
-# > - **`rTMS-20Hz-30s` sign discrepancy**: Empirical literature and Tian et al. Fig. 2d report LTP for `rTMS-20Hz-30s`. Under this deterministic mean-field parameter set (with 0-based `t_ms` clock fix and `dt = 0.05 ms`), `rTMS-20Hz-30s` remains mild LTD at `post_s = 250 s` (`-0.60%`, improved from `-3.5%` at pre-fix `dt = 0.1 ms`), sitting just below LTP breakeven.
+# > - **`rTMS-20Hz-30s` sign discrepancy**: Empirical literature and Tian et al. Fig. 2d report LTP for `rTMS-20Hz-30s`. Under this deterministic mean-field parameter set (with 0-based `t_ms` clock fix, `dt = 0.05 ms`, and exact `sim.snapshot()["states"]` 3-phase handoff), `rTMS-20Hz-30s` remains mild LTD at `post_s = 250 s` (`-2.73%`), sitting just below LTP breakeven.
 # > - **Fig. 4 horizon note**: Fig. 4 parameter sweeps use `post_s = 200 s` (vs. `post_s = 300 s` in Fig. 2e), shifting the default `5 Hz, 80 s, 10% DC` condition from `+31.2%` to `+27.7%`.
 
 # %% [markdown]
@@ -93,10 +93,10 @@ plt.show()
 # %% [markdown]
 # ## 4. Core TUS & TMS Protocols (Figs. 2b–e, 3e, Supp. Figs. S2 & S3)
 #
-# We run all 11 core protocols in parallel via the compiled C++ `Simulator` backend (`run_core_protocols()`), each preceded by a `5 s` unstimulated warm-up that hands off settled fast states while resetting slow plasticity states. `rTMS-20Hz-30s` uses `dt = 0.05 ms` (10 RK4 steps per `0.5 ms` pulse) so peak Ca²⁺ is cleanly resolved alongside Wave-1's 0-based `t_ms` clock fix (note: deterministic mean-field `rTMS-20Hz-30s` still sits just below LTP breakeven at `-0.60%` vs empirical `+`, improved from `-3.5%` at `dt = 0.1 ms`), and `30Hz-TUS` uses commensurate `dt = 1/30 ms` (`1000` steps/period, `100` steps/pulse, `60` steps/`500 Hz` carrier cycle) to eliminate discrete-step aliasing. In panel `e`, `30Hz-TUS` (`+2.45%`, no empirical data) substitutes for the paper's `20Hz-TFUS` prediction bar (`~+9.5%` in Tian et al. Fig. 2e; our Fig. 4c evaluates `20 Hz` at `+23.9%`). Missing Fung & Robinson (2014) TUS bars are hatched `N/A` consistently across panels `b, c, e`, and panel `d` annotates expected empirical signs (`−, +, −, +`).
+# We run all 11 core protocols in parallel via the compiled C++ `Simulator` backend (`run_suite_parallel()`, single LPT-scheduled fork pool), each preceded by a `5 s` unstimulated warm-up that hands off settled fast states while resetting slow plasticity states. Using exact 29-state `sim.snapshot()["states"]` split-phase handoff (replacing smoothed `TemporalAverage` midpoints), unstimulated pre-/post-stimulation intervals integrate at `dt = 1.0 ms`, while stimulation plus a `2 s` cooldown tail run at full resolution. `rTMS-20Hz-30s` uses `dt = 0.05 ms` (10 RK4 steps per `0.5 ms` pulse) so peak Ca²⁺ is cleanly resolved alongside Wave-1's 0-based `t_ms` clock fix (note: deterministic mean-field `rTMS-20Hz-30s` still sits just below LTP breakeven at `-2.73%` vs empirical `+`), and `30Hz-TUS` uses commensurate `dt = 1/30 ms` (`1000` steps/period, `100` steps/pulse, `60` steps/`500 Hz` carrier cycle) to eliminate discrete-step aliasing. In panel `e`, the paper's Fig. 2e model-prediction bar is **30 Hz** (the 2, 5, and 10 Hz bars are empirical from Zeng et al. 2024; the caption states "The 30 Hz result is a model prediction, as no corresponding experimental data are available"), so this demo's `30Hz-TUS` (`+7.55%`, no empirical data) directly matches that prediction bar; our Fig. 4c separately evaluates `20 Hz` at `+23.9%`. Note also that the 10 Hz TUS quantitative dip is under-reproduced: the model gives `+30.07%` vs. the empirical `+21%` (Zeng 2024), i.e. the model's 10 Hz response is only weakly reduced relative to 5 Hz (`+31.24%`), whereas the paper reports a clearer PRF-dependent weakening away from 5 Hz; the 2 Hz dip (`+6.16%` vs. empirical `+18%`) is strongly reproduced. Missing Fung & Robinson (2014) TUS bars are hatched `N/A` consistently across panels `b, c, e`, and panel `d` annotates expected empirical signs (`−, +, −, +`).
 
 # %%
-protos = tn.run_core_protocols()
+protos, s2_protos, sweeps = tn.run_suite_parallel()
 for name, d in protos.items():
     print(f"  {name:16s} | Δν_ee = {d['pct_change']:+7.2f}% | post = {int(d['post_s'])}s | backend = {d['backend']}")
 fig_2 = tn.plot_fig2_bars(protos)
@@ -105,7 +105,6 @@ plt.show()
 fig_3e = tn.plot_fig3e_mechanistic(protos)
 plt.show()
 
-s2_protos = tn.run_supp_s2_highres()
 fig_s2 = tn.plot_supp_s2_zoom(s2_protos)
 plt.show()
 
@@ -115,11 +114,10 @@ plt.show()
 # %% [markdown]
 # ## 5. Five TUS Parameter Sweep Predictions (Fig. 4a–e, `post = 200 s`)
 #
-# - **Panel `a` (Amplitude)**: Matches paper Fig. 4a by placing the red star at the model's default $A_u = 10.72$, the **purple star at the Zeng et al. (2024) empirical effect (`+39%` at $A_u = 10.72$)**, and a small triangle at the high-amplitude LTD minimum ($A_u = 80$).
-# - **Panel `c` (PRF dip at `30 Hz` & rebound at `50 Hz`)**: Using commensurate `dt = 1/30 ms` for `PRF = 30 Hz` (eliminating `dt = 0.1 ms` step aliasing, where `t_prf/dt = 333.33`) yields a *deeper* dip (`+1.3%` at `1/30 ms` and `+1.9%` at `1/15 ms`, vs. `+6.7%` aliased at `0.1 ms`; neighbors `20 Hz = +23.9%`, `50 Hz = +16.6%`). This confirms the `30 Hz` dip is a genuine deterministic carrier-beating effect (`pw = 3.333 ms = 5/3` cycles of the `500 Hz` carrier, shifting phase by `2π/3` across consecutive pulses). At `50 Hz` and `10%` duty cycle, `pw = 2 ms` is exactly 1 cycle of the `500 Hz` carrier, violating the paper's `N ≫ 1` cycle-averaging assumption (Eq. 23).
-# - **Sparser Fig. 4c/d sweep grids vs. paper**: Panel `c` omits `15, 25, 35, 40, 45 Hz` (so the paper's `25/45 Hz` double-dip structure is not resolved), and panel `d` omits `1%` and `30%` DC and drops to `~-0.3%` at `2% DC` (vs. `~+30%` flat, `p = 0.30` n.s. linear fit omitted in paper Fig. 4d).
+# - **Panel `a` (Amplitude)**: Matches paper Fig. 4a by placing the red star at the model's default $A_u = 10.72$, the **purple star at the Zeng et al. (2024) empirical effect (`+39%` at $A_u = 10.72$)**, and a small triangle at the high-amplitude LTD minimum ($A_u = 80$), displayed on a **log-scale x-axis** so the low-amplitude LTP peak is clearly resolved.
+# - **Panel `c` (PRF dip at `30 Hz` & rebound at `50 Hz`)**: Using commensurate `dt = 1/30 ms` for `PRF = 30 Hz` (eliminating `dt = 0.1 ms` step aliasing, where `t_prf/dt = 333.33`) yields a strong dip (`+5.33%` at `1/30 ms`, vs. `+4.22%` at `1/15 ms` and `+4.25%` aliased at `0.1 ms`; neighbors `20 Hz = +23.86%`, `50 Hz = +20.34%`). This confirms the `30 Hz` dip is a genuine deterministic carrier-beating effect (`pw = 3.333 ms = 5/3` cycles of the `500 Hz` carrier, shifting phase by `2π/3` across consecutive pulses). At `50 Hz` and `10%` duty cycle, `pw = 2 ms` is exactly 1 cycle of the `500 Hz` carrier, violating the paper's `N ≫ 1` cycle-averaging assumption (Eq. 23).
+# - **Sparser Fig. 4c/d sweep grids vs. paper**: Panel `c` omits `15, 25, 35, 40, 45 Hz` (so the paper's `25/45 Hz` double-dip structure is not resolved), and panel `d` omits `1%` and `30%` DC and drops to `~-0.2%` (`-0.22%`) at `2% DC`. In panel `e` (8 s fixed ON-energy), the significant duty-cycle regression is attributed to **paper Fig. 4e**, which is fitted starting from `5%` duty cycle and reports `p = 2.5e-4 < 0.001`; accordingly, the dashed fit in our panel `e` is restricted to `DC ≥ 5%` (the `2%` point is excluded, 8 of 9 points fitted), matching the paper. The paper's Fig. 4d reports no linear fit.
 
 # %%
-sweeps = tn.run_fig4_tus_sweeps()
 fig_4 = tn.plot_fig4_sweeps(sweeps)
 plt.show()

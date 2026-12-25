@@ -94,8 +94,11 @@ def load_omp_defaults(synthetic: bool = False) -> Dict[str, object]:
 def omp_release_coeffs(taur: float, taud: float, qa: float = 1.0) -> Tuple[float, float, float]:
     """Return second-order two-exponential OL transient coefficients ``(aic, bic, cic)``.
 
-    Note: unused helper corresponding to the paper's Eqs. (7)–(8)/(19)–(20) difference-of-exponentials
-    form; ``_advance_omp_exact_state`` below instead integrates a critically damped alpha kernel.
+    Used by ``_advance_omp_exact_state`` and ``_step_ol_chain`` for the exact
+    difference-of-exponentials kernel of Pajevic et al. (2023), Eqs. (7)–(8)/(19)–(20):
+    with ``taur = tau_g / 2`` and ``taud = tau_g``, ``b_rate = bic = 1 / tau_g`` and
+    ``a_rate = aic - bic = 2 / tau_g`` yield ``G(t) = (2 q_a / tau_g) exp(-t/tau_g) (1 - exp(-t/tau_g))``
+    (peak at ``tau_g ln 2``, unit-normalized integral ``q_a``).
     """
     tausum = taud + taur
     aic = tausum / (taud * taur)
@@ -137,37 +140,42 @@ def _generate_epoch_spikes(
 
 def _advance_omp_exact_state(
     dt: float,
-    a_g: float,
-    b_g: float,
+    u_slow: float,
+    u_fast: float,
     mprom: np.ndarray,
     tau_ol: np.ndarray,
     dmrate: float,
     cfg: Dict[str, float],
 ) -> Tuple[float, float, np.ndarray, np.ndarray, float]:
-    """Exact critically damped Jordan-block update for OL alpha transient, promoter, delay, and rate.
+    """Exact two-exponential propagator for OL transient, promoter, delay, and rate.
 
-    Substitution disclosure vs. eLife 12:e81982 Eqs. (7)–(8)/(19)–(20): uses a critically damped
-    alpha kernel ``G(t) = (q_a / tau_g^2) * t * exp(-t / tau_g)`` (``tau_r = tau_d = tau_g``)
-    instead of the paper's difference-of-exponentials kernel ``R(t) = (2/tau_G) e^{-t/tau_G}(1-e^{-t/tau_G})``
-    (``a = 2/tau_G, b = 1/tau_G, q_s = 2/tau_G^2``). State: ``a_g = G(t)``, ``b_g = dG/dt + G/tau_g``
-    so ``a_g(t+dt) = e1 * (a_g + dt * b_g)``, ``b_g(t+dt) = e1 * b_g``.
+    Implements the difference-of-exponentials kernel of Pajevic et al. (2023),
+    eLife 12:e81982 Eqs. (7)–(8)/(19)–(20):
+    ``G(t) = (2 q_a / tau_g) exp(-t / tau_g) (1 - exp(-t / tau_g))``
+    using decay rates ``b_rate = bic = 1 / tau_g`` and ``a_rate = aic - bic = 2 / tau_g``
+    obtained from ``omp_release_coeffs(0.5 * tau_g, tau_g, q_a)`` (peak at ``tau_g ln 2``,
+    integral ``q_a``).
     """
     if dt <= 0.0:
-        return a_g, b_g, mprom, tau_ol, dmrate
+        return u_slow, u_fast, mprom, tau_ol, dmrate
     nol = int(cfg["nol"])
     otmin = cfg["taumin"] / nol
     otmax = cfg["taumax"] / nol
     otnom = cfg["taunom"] / nol
     span = otmax - otmin
     taug = cfg["taug"]
+    aic, bic, _ = omp_release_coeffs(0.5 * taug, taug, cfg["qa"])
+    b_rate = bic
+    a_rate = aic - bic
     lama = cfg["lama"]
-    e1 = float(np.exp(-dt / taug))
+    e_slow = float(np.exp(-b_rate * dt))
+    e_fast = float(np.exp(-a_rate * dt))
     em = float(np.exp(-lama * dt))
     fd = np.clip((otmax - tau_ol) / span, 0.0, 1.0)
     fm = np.clip((tau_ol - otmin) / span, 0.0, 1.0)
     dm_new = dmrate * float(np.exp(dt * cfg["lamh"] * (otnom - float(np.mean(tau_ol)))))
     tau_new = np.clip(tau_ol + dmrate * dt * fd - mprom * (1.0 - em) * fm, otmin, otmax)
-    return e1 * (a_g + dt * b_g), e1 * b_g, mprom * em, tau_new, max(1e-9, dm_new)
+    return u_slow * e_slow, u_fast * e_fast, mprom * em, tau_new, max(1e-9, dm_new)
 
 
 def _step_ol_chain(
@@ -182,27 +190,35 @@ def _step_ol_chain(
 ) -> None:
     nol = int(cfg["nol"])
     otnom = cfg["taunom"] / nol
-    c_jump = cfg["qa"] / (cfg["taug"] * cfg["taug"])
-    a_g_arr, b_g_arr = (
+    aic, bic, _ = omp_release_coeffs(0.5 * cfg["taug"], cfg["taug"], cfg["qa"])
+    b_rate = bic
+    a_rate = aic - bic
+    amp_g = cfg["qa"] * (a_rate * b_rate) / (a_rate - b_rate)
+    u_slow_arr, u_fast_arr = (
         (np.zeros(nol, dtype=np.float64), np.zeros(nol, dtype=np.float64))
         if ol_state is None
         else ol_state
     )
     for ol in range(nol):
-        a_g, b_g, t_prev = float(a_g_arr[ol]), float(b_g_arr[ol]), 0.0
+        u_slow, u_fast, t_prev = float(u_slow_arr[ol]), float(u_fast_arr[ol]), 0.0
         mp, to, dr = mprom[ol], tau_ol[ol], float(dmrate[ol])
         next_spikes: List[Tuple[float, int]] = []
         for tsp, ax in spikes:
             if tsp > t_prev:
-                a_g, b_g, mp, to, dr = _advance_omp_exact_state(tsp - t_prev, a_g, b_g, mp, to, dr, cfg)
+                u_slow, u_fast, mp, to, dr = _advance_omp_exact_state(
+                    tsp - t_prev, u_slow, u_fast, mp, to, dr, cfg
+                )
                 t_prev = tsp
-            g_val = a_g
-            b_g += c_jump
+            g_val = amp_g * (u_slow - u_fast)
+            u_slow += 1.0
+            u_fast += 1.0
             mp[ax] += cfg["lamm"] * g_val
             next_spikes.append((tsp + float(to[ax]) - otnom, ax))
         if t_ep_ms is not None and t_ep_ms > t_prev:
-            a_g, b_g, mp, to, dr = _advance_omp_exact_state(t_ep_ms - t_prev, a_g, b_g, mp, to, dr, cfg)
-        a_g_arr[ol], b_g_arr[ol] = a_g, b_g
+            u_slow, u_fast, mp, to, dr = _advance_omp_exact_state(
+                t_ep_ms - t_prev, u_slow, u_fast, mp, to, dr, cfg
+            )
+        u_slow_arr[ol], u_fast_arr[ol] = u_slow, u_fast
         mprom[ol], tau_ol[ol], dmrate[ol] = mp, to, dr
         next_spikes.sort(key=lambda pair: pair[0])
         spikes = next_spikes
@@ -265,6 +281,45 @@ def run_omp_experiment(
         "spread_uncorr": spread_uncorr,
         "fixedel_ms": fixedel,
         "uncorr_mask": uncorr,
+    }
+
+
+def run_omp_mixed_ensemble(
+    *,
+    n_seeds: int = 5,
+    base_seed: int = 42,
+    n_epochs: int = 36,
+    epoch_s: float = 10.0,
+    taug: float = 30.0,
+    jitter: float = 1.0,
+    override: Dict[str, float] | None = None,
+) -> Dict[str, np.ndarray]:
+    """Average the Fig. 4 mixed-bundle (5 correlated + 5 uncorrelated) selective-sync curves."""
+    corr_curves = []
+    uncorr_curves = []
+    epochs = None
+    for idx in range(int(n_seeds)):
+        res = run_omp_experiment(
+            n_epochs=n_epochs,
+            epoch_s=epoch_s,
+            taug=taug,
+            jitter=jitter,
+            mixed=True,
+            seed=base_seed + idx,
+            override=override,
+        )
+        epochs = res["epochs"]
+        corr_curves.append(res["spread_corr"])
+        uncorr_curves.append(res["spread_uncorr"])
+    c_arr = np.asarray(corr_curves, dtype=np.float64)
+    u_arr = np.asarray(uncorr_curves, dtype=np.float64)
+    return {
+        "epochs": epochs,
+        "n_seeds": np.array([int(n_seeds)], dtype=np.int32),
+        "spread_corr": c_arr.mean(axis=0),
+        "spread_corr_std": c_arr.std(axis=0),
+        "spread_uncorr": u_arr.mean(axis=0),
+        "spread_uncorr_std": u_arr.std(axis=0),
     }
 
 
@@ -417,9 +472,19 @@ def plot_omp_sync_and_selective(
     axes[1].grid(alpha=0.25)
 
     em = mixed_res["epochs"]
-    axes[2].plot(em, mixed_res["spread_corr"], "o-", color="#16a34a", lw=1.5, label="Correlated (n=5)")
-    axes[2].plot(em, mixed_res["spread_uncorr"], "s--", color="#dc2626", lw=1.4, label="Uncorrelated (n=5)")
-    axes[2].set_title("cf. Fig. 4: Selective Synchronization (Mixed)", fontsize=10.2)
+    n_s = int(mixed_res["n_seeds"][0]) if "n_seeds" in mixed_res else 1
+    c_mu, u_mu = mixed_res["spread_corr"], mixed_res["spread_uncorr"]
+    axes[2].plot(em, c_mu, "o-", color="#16a34a", lw=1.5, markersize=3.5, label=f"Correlated (n=5)")
+    axes[2].plot(em, u_mu, "s--", color="#dc2626", lw=1.4, markersize=3.2, label=f"Uncorrelated (n=5)")
+    if "spread_corr_std" in mixed_res:
+        c_sd = mixed_res["spread_corr_std"]
+        u_sd = mixed_res["spread_uncorr_std"]
+        axes[2].fill_between(em, np.maximum(0.0, c_mu - c_sd), c_mu + c_sd, color="#16a34a", alpha=0.18)
+        axes[2].fill_between(em, np.maximum(0.0, u_mu - u_sd), u_mu + u_sd, color="#dc2626", alpha=0.16)
+    axes[2].set_title(
+        f"cf. Fig. 4: Selective Sync (Mixed, n={n_s} seeds)" if n_s > 1 else "cf. Fig. 4: Selective Synchronization (Mixed)",
+        fontsize=10.0,
+    )
     axes[2].set_xlabel("Plasticity Epoch")
     axes[2].set_ylabel(r"$\sigma_\tau$ (ms)")
     axes[2].legend(fontsize=8)
@@ -444,7 +509,7 @@ def plot_omp_sweep_and_tvb(
     for r in range(sw["spread_ratio"].shape[0]):
         for c in range(sw["spread_ratio"].shape[1]):
             val = float(sw["spread_ratio"][r, c])
-            txt_c = "white" if val < 0.45 else "#0f172a"
+            txt_c = "#0f172a" if val < 0.45 else "white"
             axes[0].text(c, r, f"{val:.2f}", ha="center", va="center", fontsize=8, color=txt_c)
     axes[0].set_xticks(range(len(sw["jitter_vals"])))
     axes[0].set_xticklabels([f"{v:.0f}" for v in sw["jitter_vals"]])

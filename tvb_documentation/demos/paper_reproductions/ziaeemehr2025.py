@@ -177,7 +177,7 @@ def make_model_configs(data: dict[str, Any]) -> list[dict[str, Any]]:
         {
             "name": "MPR",
             "net": _build_mosaic_network(
-                mpr, w_max, dt=0.02, scale=1.4, nsig=[0.001, 0.001]
+                mpr, w_max, dt=0.02, scale=1.4, nsig=[0.0, 0.015], diffusive=True
             ),
             "dt": 0.02,
             "n_steps": 40000,  # 800 ms (750 ms post-burn-in; 200x shorter than 150 s eLife BOLD)
@@ -205,9 +205,9 @@ def make_model_configs(data: dict[str, Any]) -> list[dict[str, Any]]:
                 epi2d, w_norm, dt=0.05, nsig=1e-4, diffusive=True
             ),
             "dt": 0.05,
-            "n_steps": 4000,  # 200 ms (180 ms post-burn-in)
+            "n_steps": 8000,  # 400 ms (360 ms post-burn-in)
             "period": 0.5,
-            "burn_in_ms": 20.0,
+            "burn_in_ms": 40.0,
             "params": ["coupling_scale", "m.x0"],
             "prior": BoxUniform([0.0, -2.6], [0.5, -1.4]),
             "features": ["mean", "std", "max", "fc_summary"],
@@ -223,7 +223,10 @@ def _time_bank(
     cfg: dict[str, Any], n_sims: int, device: str, seed: int = 0
 ) -> tuple[float, int, float]:
     fp = FeaturePipeline(
-        cfg["features"], voi_indices=[0], burn_in_ms=cfg["burn_in_ms"]
+        cfg["features"],
+        voi_indices=[0],
+        burn_in_ms=cfg["burn_in_ms"],
+        fs=1000.0 / float(cfg["period"]),
     )
     t0 = time.perf_counter()
     bank = sample_prior_predictive(
@@ -242,7 +245,7 @@ def _time_bank(
 
 
 def run_vulkan_benchmarks(
-    data: dict[str, Any], batch_sizes: tuple[int, ...] = (128, 512, 2048)
+    data: dict[str, Any], batch_sizes: tuple[int, ...] = (64, 128, 512)
 ) -> dict[str, Any]:
     """Benchmark hardware Vulkan GPU vs CPU OpenMP across MPR, RWW, Epileptor2D."""
     dev_id, dev_name = detect_vulkan_device()
@@ -337,25 +340,34 @@ def _train_and_eval_model(
     patience: int = 6,
     validation_fraction: float = 0.15,
     seed: int = 42,
+    shared_bank: Any = None,
+    shared_t_sim: float = 0.0,
 ) -> dict[str, Any]:
     """Generate Vulkan prior-predictive bank, fit NPE, infer & calibrate."""
-    fp = FeaturePipeline(
-        cfg["features"], voi_indices=[0], burn_in_ms=cfg["burn_in_ms"]
-    )
     n_requested = n_train + n_cal
-    t0 = time.perf_counter()
-    bank = sample_prior_predictive(
-        cfg["net"],
-        cfg["prior"],
-        param_names=cfg["params"],
-        feature_pipeline=fp,
-        n_sims=n_requested,
-        seed=seed,
-        n_steps=cfg["n_steps"],
-        device=device,
-        monitors=[monitors.TemporalAverage(period=cfg["period"])],
-    )
-    t_sim = time.perf_counter() - t0
+    if shared_bank is not None:
+        bank = shared_bank
+        t_sim = float(shared_t_sim)
+    else:
+        fp = FeaturePipeline(
+            cfg["features"],
+            voi_indices=[0],
+            burn_in_ms=cfg["burn_in_ms"],
+            fs=1000.0 / float(cfg["period"]),
+        )
+        t0 = time.perf_counter()
+        bank = sample_prior_predictive(
+            cfg["net"],
+            cfg["prior"],
+            param_names=cfg["params"],
+            feature_pipeline=fp,
+            n_sims=n_requested,
+            seed=seed,
+            n_steps=cfg["n_steps"],
+            device=device,
+            monitors=[monitors.TemporalAverage(period=cfg["period"])],
+        )
+        t_sim = time.perf_counter() - t0
     valid = int(bank.n_valid)
     proj = cfg.get("feature_projector")
     feats_all = proj(bank.features) if proj is not None else bank.features
@@ -426,6 +438,7 @@ def _train_and_eval_model(
         "n_steps": cfg["n_steps"],
         "period": cfg["period"],
         "burn_in_ms": cfg["burn_in_ms"],
+        "_bank": bank,
     }
 
 
@@ -483,6 +496,10 @@ def run_vbi_suite(
         res["fcd_pred"] = _compute_fcd(ts_pred, win=win, step=step)
         results[cfg["name"]] = res
 
+    mpr_bank = results["MPR"].pop("_bank")
+    mpr_t_sim = results["MPR"]["t_sim"]
+    for _k in ("RWW", "Epileptor2D"):
+        results[_k].pop("_bank", None)
     mpr_nsf = _train_and_eval_model(
         cfgs[0],
         targets["MPR"],
@@ -493,7 +510,10 @@ def run_vbi_suite(
         epochs=epochs,
         ensemble_size=ensemble_size,
         seed=43,
+        shared_bank=mpr_bank,
+        shared_t_sim=mpr_t_sim,
     )
+    mpr_nsf.pop("_bank", None)
     results["MPR_NSF"] = mpr_nsf
     return {"device_id": dev_id, "device_name": dev_name, "models": results}
 
@@ -502,13 +522,15 @@ def run_mpr_heterogeneous_demo(
     data: dict[str, Any],
     n_groups: int = 12,
     n_train: int = 1800,
+    n_steps: int = 20000,
     epochs: int = 45,
     ensemble_size: int = 3,
+    chunk_size: int = 600,
 ) -> dict[str, Any]:
-    """Infer heterogeneous group-level excitability eta_g on HCP-84 (analytic proxy)."""
+    """Infer 12-group heterogeneous excitability eta_g on HCP-84 via real Vulkan MPR runs."""
     dev_id, _ = detect_vulkan_device()
     rng = np.random.default_rng(2025)
-    weights = data["weights"]
+    weights = data["weights_max"]
     n_nodes = data["n_nodes"]
     group_size = n_nodes // n_groups
     group_ids = np.clip(np.arange(n_nodes) // group_size, 0, n_groups - 1)
@@ -518,38 +540,93 @@ def run_mpr_heterogeneous_demo(
         -3.6,
     )
 
-    def _group_forward(eta_g: np.ndarray, g_scale: float, noise_scale: float = 0.015) -> np.ndarray:
-        eta_n = eta_g[group_ids]
-        deg = weights.sum(axis=1)
-        x = eta_n + g_scale * (weights @ np.tanh(0.4 * (eta_n + 4.8))) + 0.15 * deg
-        r = 0.05 + 0.55 / (1.0 + np.exp(-2.2 * (x + 4.65)))
-        r_g = np.array([r[group_ids == g].mean() for g in range(n_groups)])
-        return r_g + rng.normal(0.0, noise_scale, size=n_groups)
+    g_true = 1.2
+    period = 5.0
+    burn_idx = 10  # 50 ms at period=5 ms (400 ms total at dt=0.02, n_steps=20000)
+    mpr_base = models.MontbrioPazoRoxin(
+        eta=np.full(n_nodes, -4.6),
+        J=np.array([14.5]),
+        Delta=np.array([0.7]),
+        cr=np.array([1.0]),
+        cv=np.array([0.0]),
+    )
+    net = _build_mosaic_network(
+        mpr_base, weights, dt=0.02, scale=g_true, nsig=[0.0, 0.015], diffusive=True
+    )
 
-    g_true = 0.55
+    def _extract_group_feats(ts_btn: np.ndarray) -> np.ndarray:
+        """Compute (B, 3*n_groups) group-averaged mean, log-std, log-power features."""
+        r_post = ts_btn[:, burn_idx:, :]  # (B, T, N)
+        m_n = np.mean(r_post, axis=1)
+        s_n = np.std(r_post, axis=1)
+        p_n = np.mean(r_post * r_post, axis=1)
+        m_g = np.stack([m_n[:, group_ids == g].mean(axis=1) for g in range(n_groups)], axis=1)
+        s_g = np.stack([s_n[:, group_ids == g].mean(axis=1) for g in range(n_groups)], axis=1)
+        p_g = np.stack([p_n[:, group_ids == g].mean(axis=1) for g in range(n_groups)], axis=1)
+        return np.concatenate(
+            [
+                np.log10(np.maximum(m_g, 1e-6)),
+                np.log10(np.maximum(s_g, 1e-6)),
+                np.log10(np.maximum(p_g, 1e-8)),
+            ],
+            axis=1,
+        )
+
     prior = BoxUniform([-6.0] * n_groups, [-3.5] * n_groups)
-    theta_all = prior.sample(n_train + 200, rng=rng)
-    x_all = np.stack([_group_forward(th, g_true) for th in theta_all], axis=0)
+    n_total = n_train + 200
+    theta_all = np.asarray(prior.sample(n_total, rng=rng), dtype=np.float64)
+    feat_chunks: list[np.ndarray] = []
+    valid_chunks: list[np.ndarray] = []
+    t0 = time.perf_counter()
+    for start in range(0, n_total, chunk_size):
+        end = min(start + chunk_size, n_total)
+        eta_nodes = theta_all[start:end][:, group_ids]
+        sw = sweep(
+            net,
+            n_steps,
+            params={"m.eta": eta_nodes},
+            grid=False,
+            device=dev_id,
+            monitors=[monitors.TemporalAverage(period=period)],
+            seed=42 + start,
+        )
+        raw_r = np.asarray(sw.squeezed(), dtype=np.float64)[:, :, 0, :]  # (B, T, N)
+        ok = np.all(np.isfinite(raw_r), axis=(1, 2)) & (np.max(np.abs(raw_r), axis=(1, 2)) < 50.0)
+        valid_chunks.append(ok)
+        raw_safe = np.where(np.isfinite(raw_r), raw_r, 0.0)
+        feat_chunks.append(_extract_group_feats(raw_safe))
+    t_sim = time.perf_counter() - t0
+
+    valid_mask = np.concatenate(valid_chunks, axis=0)
+    theta_ok = theta_all[valid_mask]
+    x_ok = np.concatenate(feat_chunks, axis=0)[valid_mask]
+    n_tr = min(n_train, int(0.9 * len(theta_ok)))
+    invalid_rate = float(1.0 - np.mean(valid_mask))
+
+    t1 = time.perf_counter()
     npe = NPE(estimator="MAF", ensemble_size=ensemble_size, prior=prior)
-    npe.fit(theta_all[:n_train], x_all[:n_train], n_epochs=epochs, batch_size=128, seed=7)
-    x_obs = _group_forward(eta_true_g, g_true, noise_scale=0.01)
+    npe.fit(theta_ok[:n_tr], x_ok[:n_tr], n_epochs=epochs, batch_size=128, seed=7)
+    t_train = time.perf_counter() - t1
+
+    obs_sw = sweep(
+        net,
+        n_steps,
+        params={"m.eta": eta_true_g[group_ids][None, :]},
+        grid=False,
+        device=dev_id,
+        monitors=[monitors.TemporalAverage(period=period)],
+        seed=999,
+    )
+    ts_vk_full = np.asarray(obs_sw.squeezed(), dtype=np.float64)[:, :, 0, :]
+    x_obs = _extract_group_feats(ts_vk_full)[0]
+    ts_vk = ts_vk_full[0, burn_idx:, :]
+
     post = infer_posterior(npe, x_obs, n_samples=2500, seed=7)
     shrink, zsc = shrinkage_zscore(
         post.samples[None, :, :],
         eta_true_g[None, :],
         np.asarray(prior.std, dtype=np.float64),
     )
-
-    mpr = models.MontbrioPazoRoxin(
-        eta=eta_true_g[group_ids], J=np.array([14.5]), Delta=np.array([0.7]),
-        cr=np.array([1.0]), cv=np.array([0.0]),
-    )
-    net = _build_mosaic_network(mpr, weights, dt=0.02, scale=g_true, nsig=[0.001, 0.001])
-    res_vk = sweep(
-        net, 10000, coupling_scale=np.array([g_true]), device=dev_id,
-        monitors=[monitors.TemporalAverage(period=5.0)], seed=42,
-    )
-    ts_vk = np.asarray(res_vk.squeezed(), dtype=np.float64)[0, :, 0, :]
     return {
         "eta_true": eta_true_g,
         "samples": np.asarray(post.samples, dtype=np.float64),
@@ -559,6 +636,11 @@ def run_mpr_heterogeneous_demo(
         "ts_vk": ts_vk,
         "fc_vk": _compute_fc(ts_vk),
         "device_id": dev_id,
+        "n_valid": int(valid_mask.sum()),
+        "n_requested": int(n_total),
+        "invalid_rate": invalid_rate,
+        "t_sim": float(t_sim),
+        "t_train": float(t_train),
     }
 
 
@@ -600,10 +682,11 @@ def plot_vulkan_benchmarks(bench: dict[str, Any]) -> plt.Figure:
         axes[0].plot(ns, [r["sps_vk"] for r in sub], "o-", color=colors[name], lw=2, label=f"{name} ({bench['device_id']})")
         axes[0].plot(ns, [r["sps_cpu"] for r in sub], "s--", color=colors[name], alpha=0.55, label=f"{name} (cpu-openmp)")
         axes[1].plot(ns, [r["speedup"] for r in sub], "o-", color=colors[name], lw=2, label=name)
+    all_ns = sorted({int(r["n_sims"]) for r in rows})
     for ax in axes:
         ax.set_xscale("log")
-        ax.xaxis.set_major_locator(mticker.FixedLocator([128, 512, 2048]))
-        ax.xaxis.set_major_formatter(mticker.FixedFormatter(["128", "512", "2048"]))
+        ax.xaxis.set_major_locator(mticker.FixedLocator(all_ns))
+        ax.xaxis.set_major_formatter(mticker.FixedFormatter([str(v) for v in all_ns]))
         ax.xaxis.set_minor_locator(mticker.NullLocator())
         ax.grid(alpha=0.3, which="both")
     axes[0].set(yscale="log", xlabel="Simulation bank size (N_sims)", ylabel="Throughput (sims / s)",
@@ -734,7 +817,7 @@ def plot_mpr_elife7_repro(suite: dict[str, Any], het: dict[str, Any]) -> plt.Fig
     ax_f.set(xlim=(0.05, 3.0), xlabel=r"$G$", ylabel="Density", title="F. Global coupling G (Vulkan)")
 
     ax_g = fig.add_subplot(gs[3, 1])
-    ax_g.scatter(het["shrinkage"], np.abs(het["zscore"]), marker="d", s=55, color="#f5a623", edgecolor="k", lw=0.4, label=r"$\eta_g$ (analytic proxy)")
+    ax_g.scatter(het["shrinkage"], np.abs(het["zscore"]), marker="d", s=55, color="#f5a623", edgecolor="k", lw=0.4, label=r"$\eta_g$ (Vulkan 12-grp MPR)")
     ax_g.scatter([mpr["shrinkage"][0]], [abs(mpr["zscore"][0])], marker="^", s=105, color="#e64b35", edgecolor="k", lw=0.6, zorder=5, label=r"$G$ (Vulkan MPR)")
     ax_g.axvline(0.0, color="#555555", ls="--", lw=1.0, zorder=1)
     x_lo = min(0.0, float(mpr["shrinkage"][0]) - 0.08, float(np.min(het["shrinkage"])) - 0.05)
@@ -765,7 +848,7 @@ def plot_mpr_elife7_repro(suite: dict[str, Any], het: dict[str, Any]) -> plt.Fig
         yticks=range(n_g),
         yticklabels=het["group_labels"],
         xlabel=r"Excitability $\eta$",
-        title="E. Group posteriors (proxy; dotted blue = prior)",
+        title="E. Group posteriors (Vulkan MPR; dotted blue = prior)",
     )
     ax_e.tick_params(axis="y", labelsize=7.5)
     fig.subplots_adjust(left=0.07, right=0.96, top=0.93, bottom=0.08)

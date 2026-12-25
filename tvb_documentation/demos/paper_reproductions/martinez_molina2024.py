@@ -27,7 +27,12 @@ import numpy as np
 from scipy import signal
 from scipy.io import loadmat
 from tvb.analyzers.fcd import compute_fc
-from tvb.analyzers.waves import amplitude_turbulence, information_cascade, local_kuramoto_order
+from tvb.analyzers.waves import (
+    amplitude_turbulence,
+    cross_scale_information_cascade,
+    information_cascade,
+    local_kuramoto_order,
+)
 
 from .data_utils import cache_dir, ensure_file
 
@@ -238,42 +243,16 @@ def compute_fc_distance_curve(
     return centers, curve
 
 
-def compute_cross_scale_cascade(
-    r_locals: Sequence[np.ndarray],
-    lags: Sequence[int] = (1, 2, 3),
-) -> float:
-    """True Deco & Kringelbach (2020) cross-scale info cascade across adjacent ``lam`` values.
-
-    Computes mean Pearson correlation between ``R_{lam_k}(t)`` and ``R_{lam_{k+1}}(t + lag)``
-    averaged across adjacent spatial scales and lags. Note that TVB's
-    ``analyzers.waves.information_cascade`` instead computes same-scale temporal autocorrelation.
-    """
-    corrs: List[float] = []
-    for k in range(len(r_locals) - 1):
-        a_all = r_locals[k] - r_locals[k].mean(axis=0, keepdims=True)
-        b_all = r_locals[k + 1] - r_locals[k + 1].mean(axis=0, keepdims=True)
-        for lag in lags:
-            a = a_all[:-lag]
-            b = b_all[lag:]
-            na = np.linalg.norm(a, axis=0)
-            nb = np.linalg.norm(b, axis=0)
-            valid = (na > 1e-12) & (nb > 1e-12)
-            if np.any(valid):
-                c = np.sum(a[:, valid] * b[:, valid], axis=0) / (na[valid] * nb[valid])
-                corrs.append(float(np.mean(np.clip(c, -1.0, 1.0))))
-    return float(np.mean(corrs)) if corrs else 0.0
-
-
 def compute_empirical_turbulence(
     data: Dict[str, object],
     lambdas: Sequence[float] = (0.27, 0.21, 0.15, 0.09, 0.06, 0.03),
     lam_ref: float = 0.09,
 ) -> Dict[str, object]:
-    """Evaluate TVB ``amplitude_turbulence``, same-scale autocorr, and cross-scale cascade."""
+    """Evaluate TVB ``amplitude_turbulence``, same-scale autocorr, and ``cross_scale_information_cascade``."""
     dist_mm = data["dist_mm"]
     tr_s = float(data["tr_s"])
     lam_arr = np.asarray(lambdas, dtype=np.float64)
-    kernels = [np.exp(-float(lam) * dist_mm) for lam in lam_arr]
+    lam_tuple = tuple(float(x) for x in lam_arr)
     results: Dict[str, Dict[str, object]] = {}
     iu_full = np.triu_indices(dist_mm.shape[0], k=1)
     shared_edges = np.linspace(0.0, float(np.percentile(dist_mm[iu_full], 98)), 21)
@@ -285,10 +264,10 @@ def compute_empirical_turbulence(
         fc_z_sum = np.zeros((dist_mm.shape[0], dist_mm.shape[0]), dtype=np.float64)
         for s_idx, ts in enumerate(ts_list):
             phases = bandpass_hilbert_phase(ts, tr_s=tr_s)
-            r_locals = []
-            for l_idx, kern in enumerate(kernels):
-                r_loc = local_kuramoto_order(phases, kern, zero_diagonal=True)
-                r_locals.append(r_loc)
+            cs_res = cross_scale_information_cascade(
+                phases, dist_mm, lambdas=lam_tuple, lags=(1, 2, 3), zero_diagonal=True, is_phase=True
+            )
+            for l_idx, r_loc in enumerate(cs_res["r_local"]):
                 turb_mat[s_idx, l_idx] = float(np.std(r_loc))
                 rloc_means[s_idx, l_idx] = float(np.mean(r_loc))
             # Match lam_ref across empirical & simulated TVB information_cascade (same-scale autocorr)
@@ -296,7 +275,7 @@ def compute_empirical_turbulence(
                 phases, dist_mm, lags=(1, 2, 3), lam=lam_ref, zero_diagonal=True, is_phase=True
             )
             autocorr_vals[s_idx] = float(np.mean(ic_lags))
-            cascade_vals[s_idx] = compute_cross_scale_cascade(r_locals, lags=(1, 2, 3))
+            cascade_vals[s_idx] = float(cs_res["cascade_mean"])
             fc_z_sum += np.arctanh(np.clip(compute_fc(ts), -0.999999, 0.999999))
         fc_mean = np.tanh(fc_z_sum / max(len(ts_list), 1))
         np.fill_diagonal(fc_mean, 1.0)
@@ -338,44 +317,111 @@ def score_hopf_g_sweep(
     g_values: np.ndarray,
     dist_sub: np.ndarray,
     emp_groups: Dict[str, Dict[str, object]],
+    *,
+    fc_ref_sub: np.ndarray | None = None,
+    lambdas: Sequence[float] = (0.27, 0.21, 0.15, 0.09, 0.06, 0.03),
     lam_ref: float = 0.09,
     tr_s: float = 2.0,
+    n_seeds: int = 1,
 ) -> Dict[str, object]:
-    """Score simulated ``SupHopf`` traces on amplitude turbulence, cascade, and FC-distance fit."""
+    """Score simulated ``SupHopf`` traces on turbulence, cross-scale cascade, and aligned FC fit."""
     kern = np.exp(-float(lam_ref) * dist_sub)
     np.fill_diagonal(kern, 0.0)
-    turb = np.zeros(len(g_values), dtype=np.float64)
-    sync_mean = np.zeros(len(g_values), dtype=np.float64)
-    cascade = np.zeros(len(g_values), dtype=np.float64)
+    lam_tuple = tuple(float(x) for x in lambdas)
+    lam_idx = int(np.argmin(np.abs(np.asarray(lam_tuple) - float(lam_ref))))
+    n_g = len(g_values)
+    turb = np.zeros(n_g, dtype=np.float64)
+    turb_sem = np.zeros(n_g, dtype=np.float64)
+    sync_mean = np.zeros(n_g, dtype=np.float64)
+    cascade = np.zeros(n_g, dtype=np.float64)
+    cascade_sem = np.zeros(n_g, dtype=np.float64)
+    autocorr = np.zeros(n_g, dtype=np.float64)
     fc_curves: List[np.ndarray] = []
     centers = None
     first_emp = next(iter(emp_groups.values()), {})
     shared_edges = first_emp.get("fc_dist_edges")
-    for idx in range(len(g_values)):
-        ts = np.asarray(traces_x[idx], dtype=np.float64)
-        phases = bandpass_hilbert_phase(ts, tr_s=tr_s)
-        turb[idx] = amplitude_turbulence(phases, kern, is_phase=True)
-        sync_mean[idx] = float(np.mean(local_kuramoto_order(phases, kern, zero_diagonal=True)))
-        cascade[idx] = float(
-            np.mean(information_cascade(phases, dist_sub, lags=(1, 2, 3), lam=lam_ref, zero_diagonal=True, is_phase=True))
-        )
-        fc_sim = compute_fc(ts)
+
+    for idx in range(n_g):
+        if n_seeds > 1 and traces_x.shape[0] == n_g * n_seeds:
+            seed_traces = traces_x[idx * n_seeds : (idx + 1) * n_seeds]
+        elif traces_x.ndim == 4:
+            seed_traces = traces_x[idx]
+        else:
+            seed_traces = traces_x[idx : idx + 1]
+        t_vals, s_vals, c_vals, a_vals = [], [], [], []
+        fc_z_sum = None
+        for ts_raw in seed_traces:
+            ts = np.asarray(ts_raw, dtype=np.float64)
+            phases = bandpass_hilbert_phase(ts, tr_s=tr_s)
+            t_vals.append(amplitude_turbulence(phases, kern, is_phase=True))
+            s_vals.append(float(np.mean(local_kuramoto_order(phases, kern, zero_diagonal=True))))
+            cs_res = cross_scale_information_cascade(
+                phases, dist_sub, lambdas=lam_tuple, lags=(1, 2, 3), zero_diagonal=True, is_phase=True
+            )
+            c_vals.append(float(cs_res["cascade_mean"]))
+            a_vals.append(
+                float(np.mean(information_cascade(phases, dist_sub, lags=(1, 2, 3), lam=lam_ref, zero_diagonal=True, is_phase=True)))
+            )
+            fc_s = np.clip(compute_fc(ts), -0.999999, 0.999999)
+            fc_z_sum = np.arctanh(fc_s) if fc_z_sum is None else fc_z_sum + np.arctanh(fc_s)
+        k_s = len(t_vals)
+        turb[idx] = float(np.mean(t_vals))
+        turb_sem[idx] = float(np.std(t_vals, ddof=1) / np.sqrt(k_s)) if k_s > 1 else 0.0
+        sync_mean[idx] = float(np.mean(s_vals))
+        cascade[idx] = float(np.mean(c_vals))
+        cascade_sem[idx] = float(np.std(c_vals, ddof=1) / np.sqrt(k_s)) if k_s > 1 else 0.0
+        autocorr[idx] = float(np.mean(a_vals))
+        fc_sim = np.tanh(fc_z_sum / max(k_s, 1))
+        np.fill_diagonal(fc_sim, 1.0)
         centers, curve = compute_fc_distance_curve(fc_sim, dist_sub, edges=shared_edges)
         fc_curves.append(curve)
+
     fc_curve_arr = np.stack(fc_curves, axis=0)
+    # Aligned HCP-400 FC-distance reference curve (avoids fitting misaligned OpenNeuro curves)
+    ref_fc_curve = None
+    best_ref_idx: int | None = None
+    ref_rmse = np.full(n_g, np.nan, dtype=np.float64)
+    has_valid_ref = False
+    if fc_ref_sub is not None:
+        _, cand_ref_curve = compute_fc_distance_curve(fc_ref_sub, dist_sub, edges=shared_edges)
+        if np.any(np.isfinite(cand_ref_curve)):
+            rmse_vals = []
+            for i in range(n_g):
+                diff2 = (fc_curve_arr[i] - cand_ref_curve) ** 2
+                rmse_vals.append(float(np.sqrt(np.nanmean(diff2))) if np.any(np.isfinite(diff2)) else float("nan"))
+            ref_rmse = np.array(rmse_vals, dtype=np.float64)
+            if np.any(np.isfinite(ref_rmse)):
+                ref_fc_curve = cand_ref_curve
+                best_ref_idx = int(np.nanargmin(ref_rmse))
+                has_valid_ref = True
+
+    # Match group working points to empirical turbulence (and aligned hcp400 FC-distance fit for HC)
     best_g: Dict[str, Tuple[int, float]] = {}
     for gname, info in emp_groups.items():
-        emp_c = info["fc_dist_curve"]
-        errs = np.array([float(np.sqrt(np.nanmean((fc_curve_arr[i] - emp_c) ** 2))) for i in range(len(g_values))])
-        bi = int(np.argmin(errs))
+        emp_turb = float(np.asarray(info["turb_mat"], dtype=np.float64)[:, lam_idx].mean())
+        turb_err = np.abs(turb - emp_turb) / max(float(np.ptp(turb)), 1e-6)
+        if has_valid_ref and gname == "HC":
+            ref_span = float(np.nanmax(ref_rmse) - np.nanmin(ref_rmse))
+            fc_err = ref_rmse / max(ref_span, 1e-6)
+            combined_err = 0.5 * turb_err + 0.5 * fc_err
+            bi = int(np.nanargmin(combined_err)) if np.any(np.isfinite(combined_err)) else int(np.argmin(turb_err))
+        else:
+            bi = int(np.argmin(turb_err))
         best_g[gname] = (bi, float(g_values[bi]))
+
     return {
         "g_values": g_values,
         "turb": turb,
+        "turb_sem": turb_sem,
         "sync_mean": sync_mean,
         "cascade": cascade,
+        "cascade_sem": cascade_sem,
+        "autocorr": autocorr,
         "fc_dist_centers": centers,
         "fc_dist_curves": fc_curve_arr,
+        "ref_fc_curve": ref_fc_curve,
+        "ref_rmse": ref_rmse,
+        "best_ref": (best_ref_idx, float(g_values[best_ref_idx])) if best_ref_idx is not None else (None, float("nan")),
         "best_g": best_g,
     }
 
@@ -385,17 +431,31 @@ def compute_perturbation_reactivity(
     pert_traces: np.ndarray,
     eps: float,
     labels: Sequence[str],
+    *,
+    hub_indices: np.ndarray | None = None,
 ) -> Dict[str, Dict[str, object]]:
-    """Compute whole-brain perturbation reactivity norm ``||x_pert - x_base|| / eps``."""
+    """Compute whole-brain reactivity and non-hub recruitment ratio under sustained forcing."""
     out: Dict[str, Dict[str, object]] = {}
+    n_nodes = base_traces.shape[-1]
+    non_hub = np.setdiff1d(np.arange(n_nodes), hub_indices) if hub_indices is not None else None
     for idx, lbl in enumerate(labels):
-        diff = (np.asarray(pert_traces[idx]) - np.asarray(base_traces[idx])) / float(eps)
-        curve = np.sqrt(np.mean(diff ** 2, axis=1))
-        out[lbl] = {
+        diff = np.asarray(pert_traces[idx]) - np.asarray(base_traces[idx])
+        curve = np.sqrt(np.mean((diff / float(eps)) ** 2, axis=1))
+        entry: Dict[str, object] = {
             "curve": curve,
             "mean_reactivity": float(np.mean(curve)),
             "peak_reactivity": float(np.max(curve)),
         }
+        if hub_indices is not None and non_hub is not None and non_hub.size > 0:
+            hub_rms = np.sqrt(np.mean(diff[:, hub_indices] ** 2, axis=1))
+            nh_rms = np.sqrt(np.mean(diff[:, non_hub] ** 2, axis=1))
+            spread = nh_rms / np.maximum(hub_rms, 1e-9)
+            entry["hub_rms"] = float(np.mean(hub_rms))
+            entry["nonhub_rms"] = float(np.mean(nh_rms))
+            entry["spread_curve"] = spread
+            entry["mean_spread_ratio"] = float(np.mean(spread))
+            entry["peak_spread_ratio"] = float(np.max(spread))
+        out[lbl] = entry
     return out
 
 
@@ -446,49 +506,54 @@ def plot_hopf_sweep_and_reactivity(
     reactivity: Dict[str, Dict[str, object]],
     dt_out_s: float = 2.0,
 ) -> plt.Figure:
-    """Plot ``SupHopf`` G-sweep turbulence/cascade curves, FC fit, and perturbation reactivity."""
-    fig, axes = plt.subplots(1, 3, figsize=(12.8, 3.8), constrained_layout=True)
+    """Plot ``SupHopf`` G-sweep turbulence/cross-scale cascade, aligned FC fit, and sustained forcing."""
+    fig, axes = plt.subplots(1, 3, figsize=(13.2, 3.9), constrained_layout=True)
     gv = sw_scores["g_values"]
-    l1 = axes[0].plot(gv, sw_scores["turb"], "-o", color="#d95f02", lw=2.0, label="Turbulence std($R_\\lambda$)")
+    l1 = axes[0].plot(gv, sw_scores["turb"], "-o", color="#d95f02", lw=2.0, ms=4.0, label="Turbulence std($R_\\lambda$)")
+    if "turb_sem" in sw_scores:
+        axes[0].fill_between(gv, sw_scores["turb"] - sw_scores["turb_sem"], sw_scores["turb"] + sw_scores["turb_sem"], color="#d95f02", alpha=0.14)
     axes[0].set_xlabel("Global coupling $G$")
     axes[0].set_ylabel("Amplitude turbulence", color="#d95f02")
     ax0_r = axes[0].twinx()
-    l2 = ax0_r.plot(gv, sw_scores["cascade"], "--s", color="#1b9e77", lw=1.7, label=r"$R_\lambda$ autocorr.")
-    ax0_r.set_ylabel(r"$R_\lambda$ temp. autocorr. ($\lambda=0.09$)", color="#1b9e77")
+    l2 = ax0_r.plot(gv, sw_scores["cascade"], "--s", color="#1b9e77", lw=1.7, ms=3.8, label="Cross-scale cascade")
+    if "cascade_sem" in sw_scores:
+        ax0_r.fill_between(gv, sw_scores["cascade"] - sw_scores["cascade_sem"], sw_scores["cascade"] + sw_scores["cascade_sem"], color="#1b9e77", alpha=0.14)
+    ax0_r.set_ylabel("Cross-scale info cascade (lags 1–3)", color="#1b9e77")
     lines = l1 + l2
-    axes[0].legend(lines, [ln.get_label() for ln in lines], frameon=False, fontsize=7.5, loc="best")
-    axes[0].set_title("TVB SupHopf $G$-Sweep Dynamics")
+    axes[0].legend(lines, [ln.get_label() for ln in lines], frameon=False, fontsize=7.4, loc="best")
+    axes[0].set_title("TVB SupHopf $G$-Sweep (Matched Metric)")
 
-    bi_hc, g_hc = sw_scores["best_g"]["HC"]
-    bi_t1, g_t1 = sw_scores["best_g"]["TBI_3mo"]
     c = sw_scores["fc_dist_centers"]
-    axes[1].plot(emp["groups"]["HC"]["fc_dist_centers"], emp["groups"]["HC"]["fc_dist_curve"], color="#1b9e77", lw=2.0, label="HC emp")
-    axes[1].plot(emp["groups"]["TBI_3mo"]["fc_dist_centers"], emp["groups"]["TBI_3mo"]["fc_dist_curve"], color="#d95f02", lw=2.0, label="TBI 3mo emp")
-    if bi_hc == bi_t1:
-        axes[1].plot(
-            c,
-            sw_scores["fc_dist_curves"][bi_hc],
-            ls="--",
-            color="#2d3748",
-            lw=1.8,
-            label=f"Sim G={g_hc:.2f} (shared best)",
-        )
-    else:
-        axes[1].plot(c, sw_scores["fc_dist_curves"][bi_hc], "--", color="#1b9e77", lw=1.6, label=f"Sim HC G={g_hc:.2f}")
-        axes[1].plot(c, sw_scores["fc_dist_curves"][bi_t1], ":", color="#d95f02", lw=1.9, label=f"Sim TBI G={g_t1:.2f}")
+    if sw_scores.get("ref_fc_curve") is not None:
+        axes[1].plot(c, sw_scores["ref_fc_curve"], color="#1d4ed8", lw=2.2, label="Aligned HCP-400 FC")
+    axes[1].plot(emp["groups"]["HC"]["fc_dist_centers"], emp["groups"]["HC"]["fc_dist_curve"], color="#1b9e77", lw=1.3, alpha=0.45, ls=":", label="HC OpenNeuro (explor.)")
+    bi_ref, g_ref = sw_scores.get("best_ref", sw_scores["best_g"]["HC"])
+    bi_hc, g_hc = sw_scores["best_g"]["HC"]
+    if bi_ref is not None:
+        axes[1].plot(c, sw_scores["fc_dist_curves"][bi_ref], "--", color="#dc2626", lw=1.9, label=f"Sim G={g_ref:.2f} (best HCP fit)")
+    if bi_hc != bi_ref:
+        axes[1].plot(c, sw_scores["fc_dist_curves"][bi_hc], "-.", color="#1b9e77", lw=1.5, label=f"Sim G={g_hc:.2f} (HC turb+FC)")
     axes[1].set_xlabel("Euclidean distance (mm)")
     axes[1].set_ylabel("Mean FC")
-    axes[1].set_title("Empirical vs TVB SupHopf FC Decay")
-    axes[1].legend(frameon=False, fontsize=7.5)
+    axes[1].set_title("Aligned HCP-400 vs. TVB SupHopf FC")
+    axes[1].legend(frameon=False, fontsize=7.2)
 
     pal = {"HC": "#1b9e77", "TBI_3mo": "#d95f02", "TBI_6mo": "#7570b3", "TBI_12mo": "#e7298a"}
     fallback_colors = plt.cm.viridis(np.linspace(0.15, 0.88, max(len(reactivity), 1)))
+    has_spread = all("spread_curve" in info for info in reactivity.values())
     for idx, (lbl, info) in enumerate(reactivity.items()):
-        t_axis = np.arange(len(info["curve"])) * float(dt_out_s)
+        y_arr = info["spread_curve"] if has_spread else info["curve"]
+        t_axis = np.arange(len(y_arr)) * float(dt_out_s)
         col = pal.get(lbl, fallback_colors[idx])
-        axes[2].plot(t_axis, info["curve"], lw=2.0, color=col, label=f"{lbl} (mean={info['mean_reactivity']:.3f})")
-    axes[2].set_xlabel("Time post-perturbation (s)")
-    axes[2].set_ylabel("Reactivity $\\|\\Delta x(t)\\| / \\varepsilon$")
-    axes[2].set_title("In Silico Perturbation Reactivity")
-    axes[2].legend(frameon=False, fontsize=7.5)
+        val = info["mean_spread_ratio"] if has_spread else info["mean_reactivity"]
+        axes[2].plot(t_axis, y_arr, lw=2.0, color=col, label=f"{lbl} (mean={val:.3f})")
+    axes[2].set_xlabel("Time during sustained forcing (s)")
+    axes[2].set_ylabel(r"Recruited ratio $\|\Delta x_{\mathrm{nonhub}}\| / \|\Delta x_{\mathrm{hub}}\|$" if has_spread else r"Reactivity $\|\Delta x(t)\| / \varepsilon$")
+    axes[2].set_title("Sustained Hub-Forcing Recruitment" if has_spread else "In Silico Perturbation Reactivity")
+    if has_spread:
+        ymax = max(float(np.max(info["spread_curve"])) for info in reactivity.values())
+        axes[2].set_ylim(0.0, ymax * 1.32)
+        axes[2].legend(frameon=False, fontsize=6.9, ncol=2, loc="upper center")
+    else:
+        axes[2].legend(frameon=False, fontsize=7.3)
     return fig

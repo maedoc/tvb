@@ -43,8 +43,8 @@
 # |---|---|---|
 # | Cohort | Univ. of Michigan 3T Philips propofol fMRI (`n = 27` rest + `n = 27` music, `TR = 1.4 s`; replications: HCP `n = 1,009`, UCLA `n = 116`, Michigan `TR = 0.8 s`, `n = 26` / `ds006623`) | Public CC0 proxy cohort: Western Univ. OpenNeuro `ds003171`, single-subject `sub-02CB` (`TR = 2.0 s`, raw unpreprocessed `restawake`, `restlight`, `restdeep`; no motion/slice-timing/skull-strip; `restlight` exhibits global co-fluctuation with elevated `EV1=0.411`) |
 # | Parcellation & Reader | Schaefer-400 + 467 overlapping thalamic core/matrix voxels | `tvb.io.read_nifti1` (`sform` with `qform` fallback) → ~502 aligned coarse 3D parcels (`mean > p60` intensity mask) |
-# | Gradient & Core–Matrix Map | Diffusion map embedding (`90%` sparsity, cosine affinity, `α = 0.5`, `t = 0`, Procrustes to HCP-217; max–min `G1` range, `13.3%` drop) + thalamocortical `GCC` + `CALB1 − PVALB` (Muller et al., 2020) | Raw FC leading eigenvector via `np.linalg.eigh` (`p95 − p5` span; no diffusion embedding or `GCC`) + all `1,787` unmasked nonzero `calb_minus_pvalb.nii` voxels quantile-mapped onto a deterministic anatomical DK-68 unimodal (Core) → transmodal (Matrix) hierarchy |
-# | Mechanistic Model | Empirical gradient/CPB analysis | TVB `ReducedWongWangExcInh` + heterogeneous `(J_i, w_p)` `nb.sweep` (`depth ∈ [0, 0.6]`, below hypersynchrony bifurcation) + `Bold` |
+# | Gradient & Core–Matrix Map | Diffusion map embedding (`90%` sparsity, cosine affinity, `α = 0.5`, `t = 0`, Procrustes to HCP-217; max–min `G1` range, `13.3%` drop) + thalamocortical `GCC` + `CALB1 − PVALB` (Muller et al., 2020) | Normalized diffusion map embedding (`90%` row sparsity, cosine affinity, `α = 0.5`, `t = 0`, `p95 − p5` span; no Procrustes/`GCC`) + all `1,787` unmasked nonzero `calb_minus_pvalb.nii` voxels quantile-mapped onto a deterministic anatomical DK-68 unimodal (Core) → transmodal (Matrix) hierarchy |
+# | Mechanistic Model | Empirical gradient/CPB analysis | TVB `ReducedWongWangExcInh` (`w_max = 0.2`, `G = 3.0`, canonical Deco/FastDMF scaling) + heterogeneous `(J_i, w_p)` `nb.sweep` (`depth ∈ [0, 0.6]`) + `Bold` |
 
 # %% [markdown]
 # ## 1. Empirical FC Gradient Contraction (`ds003171`) & `CALB1 − PVALB` Map
@@ -85,26 +85,27 @@ plt.show()
 # %% [markdown]
 # ## 2. Visible TVB `ReducedWongWangExcInh` Heterogeneous Core–Matrix Sweep
 #
-# Using `connectivity_68.zip` (zero-diagonal, max-normalized), we solve `balance_fic_analytical` at `G = 2.0`,
+# Using `connectivity_68.zip` (zero-diagonal, canonical Deco/FastDMF `w_max = 0.2` scaling), we solve `balance_fic_analytical` at `G = 3.0`
+# (yielding realistic `mean J_i ≈ 1.40` rather than over-inhibiting at `w_max = 1.0`),
 # map the empirical `CALB1 − PVALB` quantiles onto a deterministic anatomical unimodal → transmodal DK-68 hierarchy
 # (`matrix_w ∈ [0, 1]`, with V1/A1/S1/M1 assigned to Core ≈ 0 and prefrontal/PCC/precuneus/IPL/MTG to Matrix ≈ 1),
 # and sweep both `ctx.J_i` and `ctx.w_p` across 6 propofol disruption depths via `nb.sweep` (`dt = 2.0 ms`,
 # `640 s` = `301` post-burn-in TRs at `bold_period = 2000 ms`, matching `ds003171`'s `TR = 2.0 s`, Fisher-z
-# ensemble-averaged across `4` noise seeds to lower the matched-bandwidth white-noise `|FC|` floor from `0.149`
-# at `110 TRs` down to `~0.045`).
+# ensemble-averaged across `4` noise seeds to lower the matched-bandwidth white-noise `|FC|` floor to `~0.045`).
 
 # %%
 conn = Connectivity.from_file("connectivity_68.zip")
 conn.configure()
 w = conn.weights.copy()
 np.fill_diagonal(w, 0.0)
-w = w / np.maximum(float(w.max()), 1e-12)
+w = 0.2 * w / np.maximum(float(w.max()), 1e-12)
 lengths = 0.5 * (conn.tract_lengths + conn.tract_lengths.T)
 np.fill_diagonal(lengths, 0.0)
 n_nodes = conn.number_of_regions
 
-g_cpl = 2.0
+g_cpl = 3.0
 ji_base = balance_fic_analytical(w, G=g_cpl)
+print(f"FIC balance at G={g_cpl:.1f} (w_max=0.2): mean J_i={ji_base.mean():.3f}, max J_i={ji_base.max():.3f}")
 matrix_w = h24.compute_matrix_weights(w, emp["cpb_voxels"], region_labels=conn.region_labels)
 core_names = [str(conn.region_labels[i]) for i in np.argsort(matrix_w)[:6]]
 mat_names = [str(conn.region_labels[i]) for i in np.argsort(matrix_w)[-6:]]
@@ -153,11 +154,11 @@ print(f"nb.sweep elapsed ({len(seeds)} seeds): {elapsed_tot:.2f} s | BOLD shape:
 #
 # As matrix-weighted inhibitory gain rises and recurrent matrix coupling weakens within the stable regime
 # (`depth ∈ [0, 0.6]`), simulated BOLD is linearly detrended, global-signal regressed, and `[0.01, 0.1] Hz`
-# bandpass-filtered to match the empirical `ds003171` pipeline. We Fisher-z average FC across `4` noise seeds
-# (`301` TRs each) **before** taking `|FC|` and report excess `|FC|` above the matched-bandwidth Gaussian white-noise
-# surrogate floor (`~0.045`). Because this cortex-only proxy raises `J_i` without explicit thalamic matrix relays,
-# `ens r(FC, SC)` strengthens (`~0.52 → 0.64`) and excess matrix `|FC|` edges upward modestly (`~0.014 → 0.038`),
-# disclosed here as a biophysical gap relative to empirical propofol matrix-thalamic disruption.
+# bandpass-filtered to match the empirical `ds003171` pipeline. We compute FC with `tvb.analyzers.fcd.compute_fc`,
+# Fisher-z average across `4` noise seeds (`301` TRs each) **before** taking `|FC|`, and report excess `|FC|` above the
+# matched-bandwidth Gaussian white-noise surrogate floor (`~0.045`). With canonical Deco/FastDMF scaling (`w_max = 0.2`,
+# `G = 3.0`), selective matrix disruption lowers transmodal matrix `|FC|`, pole segregation, `r(G1, awake)`, and `r(FC, SC)`
+# while preserving unimodal core `|FC|`, matching the manuscript's directional prediction (still a cortex-only proxy without explicit thalamic relays).
 
 # %%
 sim_res = h24.analyze_simulated_gradients_multiseed(bold_runs, matrix_w)

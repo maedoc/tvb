@@ -256,8 +256,8 @@ def simulate_ensemble_fc_fcd(
     win_step: int = 5,
     seed_base: int = 42,
 ) -> Dict[str, object]:
-    """Run an ensemble of simulations and average FC & pool FCD PDF (Methods p. 13)."""
-    fcs, fv_list = [], []
+    """Run an ensemble of simulations and average FC, FCD-STD map, & pool FCD PDF (Methods p. 13)."""
+    fcs, fv_list, fcd_std_list = [], [], []
     last_res = None
     for k in range(n_runs):
         res = simulate_bold_and_fcd(
@@ -266,6 +266,7 @@ def simulate_ensemble_fc_fcd(
         )
         fcs.append(res["fc"])
         fv_list.append(res["fcd_vals"])
+        fcd_std_list.append(compute_fcd_std_map(res["fcd_mean"], res["sw_std"]))
         last_res = res
     fc_arr = np.asarray(fcs, dtype=np.float64)
     fc_mean = np.tanh(np.arctanh(np.clip(fc_arr, -0.999999, 0.999999)).mean(axis=0))
@@ -273,6 +274,7 @@ def simulate_ensemble_fc_fcd(
     return {
         "fc_mean": fc_mean,
         "fcd_vals_all": np.concatenate(fv_list),
+        "fcd_std_r_mean": np.mean(fcd_std_list, axis=0),
         "sample": last_res,
     }
 
@@ -308,10 +310,15 @@ def _hold_state_reset_1tr(
     *,
     G: float,
     seed_hold: int,
-    n_steps: int = 72,
-    dt_ms: float = 10.0,
+    n_steps: int = 144,
+    dt_ms: float = 5.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Advance matched CRN baseline & target-clamped perturbed branches for 1 TR (72 × 10 ms = 720 ms)."""
+    """Advance matched-CRN baseline & target-clamped branches for 1 TR (144 × 5 ms = 720 ms).
+
+    Uses an explicit substepped clamp loop at the same ``dt_ms = 5.0`` as ``build_pmfm_mosaic``
+    so target ROIs stay pinned to ``s_after[targets]`` while both branches share identical
+    per-step Wiener draws ``z`` before handing off to the C++ ``Simulator`` for free evolution.
+    """
     w_sc = np.asarray(dk68["weights"], dtype=np.float64)
     w_vec = np.asarray(params["w"], dtype=np.float64)
     io_vec = np.asarray(params["I_o"], dtype=np.float64)
@@ -342,8 +349,9 @@ def _hold_state_reset_1tr(
         s_p[targets] = s_after[targets]
         tr_b[k] = s_b
         tr_p[k] = s_p
-    # Subsample 10 ms trace to 100 ms to match TemporalAverage(period=100.0)
-    return tr_b[::10], tr_p[::10]
+    # Subsample 5 ms trace every 20 steps (100 ms) to match TemporalAverage(period=100.0)
+    stride = max(1, int(round(100.0 / dt_ms)))
+    return tr_b[::stride], tr_p[::stride]
 
 
 def run_causal_perturbation(
@@ -553,10 +561,10 @@ def plot_fig6_7_drivers(
     axes[1].plot(xs, np.polyval(coef, xs), color="#c0392b", lw=1.8)
     axes[1].set_xlabel("PVALB − SST proxy (z-score)")
     axes[1].set_ylabel("FCD-STD correlation")
-    axes[1].set_title(f"Fig. 7C — Gene Axis (r={r_gene:.2f}, p={p_gene:.2g})")
+    axes[1].set_title(f"Fig. 7C — Synthetic Gene Proxy (r={r_gene:.2f}, p={p_gene:.2g})")
 
     _, p_pert = stats.ttest_ind(d_top, d_bot, equal_var=False)
-    axes[2].boxplot([d_bot, d_top], tick_labels=["Bottom-5\n(Control)", "Top-5\n(emp. FCD-STD)"], patch_artist=True)
+    axes[2].boxplot([d_bot, d_top], tick_labels=["Bottom-5\n(Control)", "Top-5\n(ens. FCD-STD)"], patch_artist=True)
     axes[2].axhline(0.0, color="k", ls="--", lw=1.0, alpha=0.6)
     axes[2].set_ylabel("Δ Mean FCD (Perturbed − Baseline)")
     axes[2].set_title(f"Fig. 6D — Causal Kick (p={p_pert:.2g})")

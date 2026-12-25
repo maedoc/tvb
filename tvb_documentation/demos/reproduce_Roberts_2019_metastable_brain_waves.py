@@ -43,11 +43,11 @@
 # |---|---|---|
 # | Connectome | 513-node probabilistic tractography | TVB bundled `connectivity_96.zip` (96 nodes, exact 48/48 L/R split, non-degenerate centres) |
 # | Model | Conductance-based BTF (2003) | TVB `models.LarterBreakspear` + exact `HyperbolicTangent` `Q_V` coupling |
-# | Simulation length | 50 s deterministic | 6.0 s baseline (1.0 s burn-in), 3.0 s sweep/surrogate runs |
+# | Simulation length | 50 s deterministic | 30.0 s baseline (1.0 s burn-in), 15.0 s sweep runs, 3.0 s surrogate runs |
 # | Wave velocity estimator | CNEM meshless gradient (3D) | kNN least-squares phase gradient via `tvb.analyzers.waves.detect_phase_waves` |
 # | Empirical targets | 75-subject fMRI FC & MEG HMM dwell times | Not bundled; compares model against FFT phase-randomized & structural surrogates |
 # | Spatial scale effect | 513 nodes → median speed ~26 m/s | 96 nodes (coarser spacing) → slower median speed (~2–3 m/s), lognormal tail preserved |
-# | Dynamical regime at `c=0.6, τ=1 ms` | Coherent traveling waves; random network fully syncs (`R_local = R_global = 1`) | Weakly coherent regime (`dir coh ≈ 0.12`, `mean\|FC\| ≈ 0.07`, flat `R_local` randomization) |
+# | Dynamical regime at `c=0.6, τ=1 ms` | Coherent traveling waves; random network fully syncs (`R_local = R_global = 1`) | Weakly coherent regime (`dir coh ≈ 0.12`, `mean\|FC\| ≈ 0.065`, flat `R_local` randomization); coherent at `τ=6 ms` (`R_local ≈ 0.83`, `mean|FC| ≈ 0.27`) |
 
 # %% [markdown]
 # ## 1. Connectome Loading & Hemisphere Partition
@@ -80,7 +80,7 @@ print(
 # %% [markdown]
 # ## 2. Explicit `LarterBreakspear` Model, `HyperbolicTangent` Coupling & `NetworkSet` Setup
 #
-# We explicitly construct `models.LarterBreakspear` with the paper's canonical strong coupling ($c = 0.6$) and short uniform delay ($\tau = 1\text{ ms}$, represented as `lengths = 10 mm` at `cv = 10 m/s`), attach `HyperbolicTangent(a=0.5, b=1.0, midpoint=0.0, sigma=0.65)` to implement $Q_V(V)$ exactly, and run a 6.0 s deterministic simulation (`HeunDeterministic`, `dt = 0.2 ms`, `TemporalAverage` at `1 kHz`).
+# We explicitly construct `models.LarterBreakspear` with the paper's canonical strong coupling ($c = 0.6$) and short uniform delay ($\tau = 1\text{ ms}$, represented as `lengths = 10 mm` at `cv = 10 m/s`), attach `HyperbolicTangent(a=0.5, b=1.0, midpoint=0.0, sigma=0.65)` to implement $Q_V(V)$ exactly, and run a 30.0 s deterministic simulation (`HeunDeterministic`, `dt = 0.2 ms`, `TemporalAverage` at `1 kHz`). The longer 30 s baseline (29 s post-burn-in) provides enough metastable dwell samples for meaningful Figs. 3–4 distribution statistics, unlike a 6 s run (~35 samples).
 
 # %%
 lb_model = models.LarterBreakspear(
@@ -103,7 +103,7 @@ ctx_sn.projections = [
 ]
 lb_net = NetworkSet(subnets=[ctx_sn]).configure()
 ic_0 = rb.make_initial_state(w_96.shape[0], seed=42)
-sim_base = Simulator(nets=lb_net, simulation_length=6000.0, backend="cpp").configure()
+sim_base = Simulator(nets=lb_net, simulation_length=30000.0, backend="cpp").configure()
 sim_base.run(initial_conditions=[ic_0])
 t_ms_all, y_all = sim_base.local_results["ctx"][0]
 keep = t_ms_all >= 1000.0
@@ -120,7 +120,7 @@ print(
 #
 # Using `tvb.analyzers.waves.detect_phase_waves`, `local_kuramoto_order`, and `amplitude_turbulence`, we quantify the emergent spatiotemporal wave patterns, propagation speeds, and cortical midline-to-lateral speed gradient.
 #
-# > **Demo-scale regime note**: At `c = 0.6, τ = 1 ms` on the coarser 96-node connectome (`conn96`), the deterministic baseline operates in a **weakly coherent / turbulent regime** (`dir coh ≈ 0.12`, `mean|FC| ≈ 0.07`, `source/sink score ≈ +0.02`) rather than the coherent sweeping wave fronts seen on Roberts et al.'s 513-node connectome, so single-frame snapshots appear fragmented.
+# > **Demo-scale regime note**: At `c = 0.6, τ = 1 ms` on the coarser 96-node connectome (`conn96`), the deterministic baseline operates in a **weakly coherent / turbulent regime** (`R_local = 0.633`, `mean|FC| = 0.065`, `dir coh = 0.122`, `source/sink score = +0.016`) rather than the coherent sweeping wave fronts seen on Roberts et al.'s 513-node connectome, so single-frame snapshots appear fragmented. The `τ = 6 ms` contrast below (`R_local = 0.825`, `mean|FC| = 0.273`) shows the interpretable coherent wave fronts.
 
 # %%
 wave_res = waves.detect_phase_waves(phases, centres, dt_s=0.001)
@@ -144,10 +144,28 @@ fig_2 = rb.plot_fig2_wave_speeds(wave_res, centres)
 plt.show()
 
 # %% [markdown]
+# ## 3b. Higher-Coherence Working Point `c = 0.6, τ = 6 ms` (Explicit Contrast)
+#
+# The paper's Fig. 1 coherent traveling-wave fronts emerge at longer delays. As an explicit contrast to the weakly coherent `τ = 1 ms` baseline above (not a replacement), we also run `c = 0.6, τ = 6 ms` (`lengths = 60 mm` at `cv = 10 m/s`) and report its synchrony / FC together with snapshots, so the coherent wave fronts are visible as in the paper.
+
+# %%
+out_tau6 = rb.run_lb_simulation(conn, c=0.6, tau_ms=6.0, sim_len_ms=10000.0, burn_in_ms=1000.0, seed=42)
+sync_tau6 = rb.compute_sync_metrics(out_tau6["phases"], centres, radius_mm=25.0)
+fc_tau6 = np.corrcoef(out_tau6["V"].T)
+iu6 = np.triu_indices(fc_tau6.shape[0], k=1)
+print(
+    f"tau=6 ms contrast: R_local={sync_tau6['r_local']:.3f} | R_global={sync_tau6['r_global']:.3f} "
+    f"| Turbulence={sync_tau6['turbulence']:.3f} | mean|FC|={np.mean(np.abs(fc_tau6[iu6])):.3f} "
+    f"(vs tau=1 ms baseline: R_local={sync_base['r_local']:.3f}, mean|FC|={np.mean(np.abs(fc_base[iu_base])):.3f})"
+)
+fig_1b = rb.plot_fig1_wave_snapshots(out_tau6["t_ms"], out_tau6["V"], centres, start_idx=500, step=3, label="c=0.6, τ=6 ms")
+plt.show()
+
+# %% [markdown]
 # ## 4. Metastable Transitions, Dwell Times & Flow Recurrence (Figs. 3–6)
 #
 # We evaluate the sliding-window interhemispheric cross-correlation $C(t, l)$ between left and right intrahemispheric order parameters (`100 ms` window, `90%` overlap), extract transition instants from peaks in $1/\mathrm{Var}_l[C(t, l)]$, and compare velocity-field recurrence against a per-node phase-randomized Fourier surrogate.
-# Because this demo integrates only 5 s post-burn-in, only ~34 transitions are captured (producing a sparse dwell-time histogram with occasional long-tail outliers near ~500 ms). Likewise, in the weakly coherent `conn96` regime at `c = 0.6, τ = 1 ms`, the model velocity recurrence matrix and alignment distribution closely resemble the Fourier surrogate.
+# Because this demo integrates 29 s post-burn-in, the detector captures a large sample of metastable transitions, so the dwell-time histogram and the exponential/lognormal upper-tail fits — now quantified with KS statistics and AIC, printed to stdout and annotated on the figure — are statistically meaningful. Likewise, in the weakly coherent `conn96` regime at `c = 0.6, τ = 1 ms`, the model-vs-surrogate velocity recurrence difference is quantified with a two-sample KS test.
 
 # %%
 cc_res = rb.compute_interhemispheric_cc(
@@ -169,7 +187,7 @@ plt.show()
 # ## 5. Coupling Strength × Delay Regime Sweep (Fig. 8)
 #
 # We sweep coupling $c \in \{0.1, 0.3, 0.6\}$ and uniform delay $\tau \in \{1, 3, 6\}\text{ ms}$ using `backend.sweep` across `c` for each delay, inspecting FC matrix structure alongside `R_local` and amplitude turbulence.
-# Note that `c = 0.6, τ = 1 ms` yields weak overall FC (`mean|FC| ≈ 0.07`, visually near-blank), whereas longer delay (`c = 0.6, τ = 6 ms`) produces pronounced checkerboard cluster correlations.
+# Note that `c = 0.6, τ = 1 ms` yields weak overall FC (baseline `mean|FC| = 0.065`, sweep `R_local = 0.635`, visually near-blank), whereas longer delay (`c = 0.6, τ = 6 ms`) produces pronounced cluster correlations (sweep `R_local = 0.824`, contrast run `mean|FC| = 0.273`).
 
 # %%
 c_vals = [0.1, 0.3, 0.6]
@@ -203,7 +221,7 @@ plt.show()
 #
 # Following Roberts et al. (2019) Fig. 10, we test whether waves require the spatial embedding of the human connectome by comparing (i) **progressive edge randomization** (0–100%) and (ii) **pure exponential weight–distance networks** with varying decay slope.
 #
-# > **Key takeaway vs. paper**: On `conn96` at `c = 0.6, τ = 1 ms`, progressive edge randomization stays **nearly flat** (`R_local: ~0.64 → 0.61`, `R_global: ~0.49 → 0.46`, `Turbulence: ~0.24`), whereas the paper's 513-node randomized network fully synchronizes (`R_local = R_global = 1`). In contrast, the pure exponential distance-rule sweep (right panel) cleanly transitions to global synchrony as spatial decay flattens.
+# > **Key takeaway vs. paper**: On `conn96` at `c = 0.6, τ = 1 ms`, progressive edge randomization stays **nearly flat** (`R_local: 0.635 → 0.605`, `R_global: 0.487 → 0.464`), whereas the paper's 513-node randomized network fully synchronizes (`R_local = R_global = 1`). In contrast, the pure exponential distance-rule sweep (right panel) cleanly transitions to global synchrony (`R_local → 1.000`, `R_global → 1.000`) as spatial decay flattens.
 
 # %%
 fracs = np.array([0.0, 0.15, 0.30, 0.60, 1.0])

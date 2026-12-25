@@ -29,10 +29,10 @@ from __future__ import annotations
 
 import pathlib
 import time
-import urllib.request
 import warnings
 from typing import Dict, Tuple
 
+from matplotlib.colors import LogNorm
 import networkx as nx
 import numpy as np
 from scipy.signal import bessel, sosfiltfilt
@@ -49,10 +49,11 @@ from tvb.simulator.mosaic import (
     intra,
 )
 
+from . import data_utils
 from .data_utils import compose_paired_figure
 
 REPO_RAW = "https://raw.githubusercontent.com/vandal-uv/NREMmodFC/main"
-CACHE_DIR = pathlib.Path.home() / ".cache" / "tvb_paper_reproductions" / "lehue2025"
+CACHE_DIR = data_utils.cache_dir("lehue2025")
 STAGES = ("W", "N1", "N2", "N3")
 STAGE_COLORS = {"W": "#e06c88", "N1": "#f0b44b", "N2": "#66b27e", "N3": "#5b79b8"}
 
@@ -64,12 +65,12 @@ BAND_HZ = (0.01, 0.1)
 BASE_G = 0.16   # upstream whole_sweep_both_maps.py:30
 BASE_AE = 7.68  # upstream whole_sweep_both_maps.py:31
 SWEEP_DT_MS = 0.2
-SWEEP_GRID_N = 10
+SWEEP_GRID_N = 6
 RHO_E_TARGET = 0.18  # paper Eq. (3) p. 17 & upstream whole_sweep_both_maps.py:72 / run_many_seeds.py:81 (overrides netwWilsonCowanPlastic.py:32 default 0.14)
 TAU_IP_STAGES_MS = ((50.0, 30000.0), (1000.0, 20000.0))  # fast-to-slow pre-equilibration (scaled from 600 s each)
 TAU_IP_PROD_MS = 2000.0  # upstream netwWilsonCowanPlastic.py:33 tau_ip = 2 s
-SWEEP_DURATION_MS = 200000.0
-MODALITY_DURATION_MS = 200000.0
+SWEEP_DURATION_MS = 100000.0
+MODALITY_DURATION_MS = 100000.0
 MODALITY_SEEDS = (12, 24, 36)
 G_BOUNDS = (0.02, 2.0)
 AE_BOUNDS = (2.0, 12.0)
@@ -80,16 +81,7 @@ def _ensure_file(rel_path: str, local_name: str) -> pathlib.Path:
     if repo_file.exists():
         return repo_file
     cached = CACHE_DIR / "downloads" / local_name
-    if cached.exists():
-        return cached
-    cached.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(
-        f"{REPO_RAW}/{rel_path}",
-        headers={"User-Agent": "tvb-paper-reproductions"},
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        cached.write_bytes(resp.read())
-    return cached
+    return data_utils.ensure_file(f"{REPO_RAW}/{rel_path}", cached, timeout=30.0)
 
 
 def load_lehue2025_dataset() -> Dict[str, object]:
@@ -181,7 +173,12 @@ def get_wilson_cowan_plastic_cls(dt_ms: float = SWEEP_DT_MS, tau_ip_ms: float = 
 
 
 def _nsig_eta_for_dt(dt_ms: float, d_s: float = NOISE_DIFFUSION_D) -> float:
-    """Convert upstream ``D`` (s^1/2) inside ``S(...)`` to TVB ``Additive`` ``nsig`` at step ``dt_ms``."""
+    """Convert upstream ``D`` (s^1/2) inside ``S(...)`` to TVB ``Additive`` ``nsig`` at step ``dt_ms``.
+
+    Verified against upstream ``netwWilsonCowanPlastic.py:56-57,80-81`` where ``sqdtD = D / sqrt(dt_s)``
+    with ``dt_s = dt_ms / 1000``; for ``tau_eta = dt_ms``, ``EulerStochastic`` gives
+    ``Var(eta) = 2 * nsig * dt_ms = D^2 / dt_s``, i.e. ``nsig = 500 * D^2 / dt_ms^2``.
+    """
     return 500.0 * (float(d_s) ** 2) / (float(dt_ms) ** 2)
 
 
@@ -377,13 +374,13 @@ def _run_single_modality_sweep(
     pgrid = {"dg": dg_vals, "da": da_vals}
     n_steps = int(round(duration_ms / SWEEP_DT_MS))
     t0 = time.perf_counter()
-    res_v = sweep(net, n_steps=n_steps, params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="cpu-openmp", seed=42)
-    t_cpu = time.perf_counter() - t0
-    t_vul = float("nan")
+    res_v = sweep(net, n_steps=n_steps, params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="vulkan:0", seed=42)
+    t_vul = time.perf_counter() - t0
+    t_cpu = float("nan")
     if benchmark_cpu:
         t0 = time.perf_counter()
-        sweep(net, n_steps=n_steps, params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="vulkan:0", seed=42)
-        t_vul = time.perf_counter() - t0
+        sweep(net, n_steps=n_steps, params=pgrid, derived=derived, grid=True, initial_states=[ic], monitors=mon, device="cpu-openmp", seed=42)
+        t_cpu = time.perf_counter() - t0
     if res_v.grid_shape is None:
         raise RuntimeError("Expected sweep(grid=True) to propagate grid_shape.")
     sq = np.asarray(res_v.squeezed())
@@ -411,15 +408,16 @@ def run_vulkan_2d_sweeps(
     if net is None:
         net = build_wc_network(sc)
     ic = equilibrate_initial_state(sc, g_node=BASE_G, a_e=BASE_AE, dt=SWEEP_DT_MS, seed=42)
-    dg_vals = np.linspace(-0.1, 0.28, grid_n, dtype=np.float64)
-    da_vals = np.linspace(-0.2, 0.18, grid_n, dtype=np.float64)
+    # Expand past the old +0.28 corner so N3 separates into the non-saturated integ~0.35-0.60 regime.
+    dg_vals = np.linspace(-0.08, 0.45, grid_n, dtype=np.float64)
+    da_vals = np.linspace(-0.25, 0.15, grid_n, dtype=np.float64)
     ones = np.ones(n, dtype=np.float64)
 
-    # Warmup shader cache once for optional Vulkan timing comparison
+    # Warmup shader cache once for Vulkan timing comparison
     sweep(
         net, simulation_length=200.0, params={"dg": dg_vals[:2]},
         derived={"wc.g_node": lambda p: np.clip(BASE_G + np.asarray(p["dg"])[:, None] * ones[None, :], G_BOUNDS[0], G_BOUNDS[1])},
-        grid=False, initial_states=[ic], monitors=[monitors.TemporalAverage(period=20.0)], device="cpu-openmp", seed=42,
+        grid=False, initial_states=[ic], monitors=[monitors.TemporalAverage(period=20.0)], device="vulkan:0", seed=42,
     )
 
     specs = (
@@ -527,7 +525,7 @@ def run_modality_comparison(
     duration_ms: float = MODALITY_DURATION_MS,
     seeds: Tuple[int, ...] = MODALITY_SEEDS,
 ) -> Dict[str, object]:
-    """Evaluate each modality at its own independent 2D sweep optimum across seeds."""
+    """Evaluate each modality at its own independent 2D sweep optimum across seeds (batched GPU)."""
     sc = dataset["sc"]
     n = sc.shape[0]
     ones = np.ones(n, dtype=np.float64)
@@ -537,22 +535,83 @@ def run_modality_comparison(
         ("shuf", dataset["ach_shuf"], dataset["na_shuf"], sweep_res["opt_shuf"]),
     )
     results: Dict[str, dict] = {mod: {} for mod, _, _, _ in map_specs}
-    emp_metrics = {}
+    emp_metrics = {
+        st: dict(zip(("integ", "mod"), compute_integration_modularity(dataset["emp_fc"][st])))
+        for st in STAGES
+    }
+
+    # Pack all 12 (stage, modality) optima into one batched Vulkan sweep over `seeds`.
+    g_list, ae_list, meta = [], [], []
     for st in STAGES:
-        emp_i, emp_q = compute_integration_modularity(dataset["emp_fc"][st])
-        emp_metrics[st] = {"integ": emp_i, "mod": emp_q}
         for mod, ach_v, na_v, opt_dict in map_specs:
-            results[mod][st] = _eval_modality_stage_seeds(
-                sc, dataset["emp_fc"][st],
-                dg=opt_dict[st]["dg"], da=opt_dict[st]["da"],
-                ach_vec=ach_v, na_vec=na_v,
-                duration_ms=duration_ms, seeds=seeds,
-                ic_init=sweep_res.get("ic_base"),
-            )
+            dg = float(opt_dict[st]["dg"])
+            da = float(opt_dict[st]["da"])
+            raw_g = BASE_G + dg * ach_v
+            raw_ae = BASE_AE + da * na_v
+            g_vec = np.clip(raw_g, G_BOUNDS[0], G_BOUNDS[1])
+            ae_vec = np.clip(raw_ae, AE_BOUNDS[0], AE_BOUNDS[1])
+            n_clip_g = int(np.sum((raw_g < G_BOUNDS[0]) | (raw_g > G_BOUNDS[1])))
+            n_clip_ae = int(np.sum((raw_ae < AE_BOUNDS[0]) | (raw_ae > AE_BOUNDS[1])))
+            g_list.append(g_vec)
+            ae_list.append(ae_vec)
+            meta.append((st, mod, dg, da, n_clip_g, n_clip_ae))
+
+    net = build_wc_network(sc, g_node=BASE_G, a_e=BASE_AE, dt=SWEEP_DT_MS, tau_ip_ms=TAU_IP_PROD_MS)
+    ic_eq = sweep_res.get("ic_base")
+    if ic_eq is None:
+        ic_eq = equilibrate_initial_state(sc, g_node=BASE_G, a_e=BASE_AE, dt=SWEEP_DT_MS, seed=seeds[0])
+    n_steps = int(round(duration_ms / SWEEP_DT_MS))
+    iu = np.triu_indices(n, k=1)
+    n_cfg = len(meta)
+    n_seeds = len(seeds)
+    # Use a single call over all 12 configs per seed so we have full shape control (n_cfg, T, n_nodes).
+    e_by_seed = []
+    for sd in seeds:
+        res_s = sweep(
+            net,
+            n_steps=n_steps,
+            params={"wc.g_node": np.stack(g_list, axis=0), "wc.a_e": np.stack(ae_list, axis=0)},
+            grid=False,
+            initial_states=[ic_eq],
+            monitors=[monitors.TemporalAverage(period=20.0)],
+            device="vulkan:0",
+            seed=int(sd),
+        )
+        sq = np.asarray(res_s.squeezed())
+        e_by_seed.append(sq[:, :, 0, :] if sq.ndim == 4 else sq)
+
+    for ci, (st, mod, dg, da, n_clip_g, n_clip_ae) in enumerate(meta):
+        emp_fc = dataset["emp_fc"][st]
+        dists, corrs, integs, mods = [], [], [], []
+        fc_sample = None
+        for si in range(n_seeds):
+            fc = compute_bold_fc(e_by_seed[si][ci], dt_ms=20.0, burn_frac=0.25)
+            integ, mod_q = compute_integration_modularity(fc)
+            dists.append(fc_distance(fc, emp_fc))
+            corrs.append(float(pearsonr(fc[iu], emp_fc[iu])[0]) if np.std(fc[iu]) > 1e-8 else 0.0)
+            integs.append(integ)
+            mods.append(mod_q)
+            if fc_sample is None:
+                fc_sample = fc
+        results[mod][st] = {
+            "dist": float(np.mean(dists)),
+            "dist_sd": float(np.std(dists)),
+            "corr": float(np.mean(corrs)),
+            "corr_sd": float(np.std(corrs)),
+            "integ": float(np.mean(integs)),
+            "integ_sd": float(np.std(integs)),
+            "mod": float(np.mean(mods)),
+            "mod_sd": float(np.std(mods)),
+            "fc": fc_sample,
+            "dg": dg,
+            "da": da,
+            "n_clip_g": n_clip_g,
+            "n_clip_ae": n_clip_ae,
+        }
     return {
         "modalities": results,
         "emp_metrics": emp_metrics,
-        "n_seeds": len(seeds),
+        "n_seeds": n_seeds,
         "duration_s": duration_ms / 1000.0,
     }
 
@@ -600,15 +659,20 @@ def plot_lehue2025_main(dataset: Dict[str, object], sweep_res: Dict[str, object]
 
     fig, axes = plt.subplots(2, 2, figsize=(13.2, 9.4), constrained_layout=True)
 
-    # Panel A: Empirical-map 2D (ΔG·VAChT, Δa_e·LC) BOLD euccorr landscape
+    # Panel A: Empirical-map 2D (ΔG·VAChT, Δa_e·LC) BOLD euccorr landscape (LogNorm to reveal basin)
     ax = axes[0, 0]
     dg, da = sweep_res["dg_vals"], sweep_res["da_vals"]
+    d_map = np.asarray(sweep_res["dist_maps"]["N3"], dtype=np.float64)
+    pos_vals = d_map[np.isfinite(d_map) & (d_map > 0.0)]
+    vmin_log = max(float(pos_vals.min()) if pos_vals.size else 1.0, 1.0)
+    vmax_log = max(float(pos_vals.max()) if pos_vals.size else 100.0, vmin_log * 1.1)
     im = ax.imshow(
-        sweep_res["dist_maps"]["N3"].T,
+        np.clip(d_map, vmin_log, vmax_log).T,
         origin="lower",
         aspect="auto",
         extent=[dg[0], dg[-1], da[0], da[-1]],
         cmap="viridis_r",
+        norm=LogNorm(vmin=vmin_log, vmax=vmax_log),
     )
     pad_x = 0.08 * (dg[-1] - dg[0])
     pad_y = 0.10 * (da[-1] - da[0])
@@ -622,7 +686,7 @@ def plot_lehue2025_main(dataset: Dict[str, object], sweep_res: Dict[str, object]
         f"A. {sweep_res['device_used']} {sweep_res['grid_shape'][0]}×{sweep_res['grid_shape'][1]} BOLD sweep "
         f"({_timing_label(sweep_res['t_vulkan'], sweep_res['t_cpu'])})",
     )
-    fig.colorbar(im, ax=ax, label="N3 BOLD FC euccorr")
+    fig.colorbar(im, ax=ax, label="N3 BOLD FC euccorr (log scale)")
 
     # Panel B: Modality goodness-of-fit (independent sweeps, multi-seed error bars)
     ax = axes[0, 1]
@@ -714,19 +778,27 @@ def plot_lehue2025_paired_comparison(sweep_res: Dict[str, object], mod_res: Dict
 
     x = np.arange(len(STAGES))
     w = 0.26
+    all_dists = [
+        float(mod_res["modalities"][m][st]["dist"])
+        for m in ("homo", "map", "shuf")
+        for st in STAGES
+    ]
+    ymin_log = max(1.0, min(all_dists) * 0.5)
     for mi, (mod, lbl, col) in enumerate((("homo", "homo", "#8c8c8c"), ("map", "map", "#2b83e8"), ("shuf", "shuf_symm", "#d9822b"))):
         vals = np.asarray([mod_res["modalities"][mod][st]["dist"] for st in STAGES], dtype=np.float64)
         errs = np.asarray([mod_res["modalities"][mod][st]["dist_sd"] for st in STAGES], dtype=np.float64)
-        # Clamp lower error bars at 0 because euccorr distance is non-negative.
-        yerr = np.vstack([np.minimum(vals, errs), errs])
+        # Clamp lower error bars strictly above ymin_log so log-scale bars never collapse.
+        lo_err = np.minimum(np.maximum(vals - ymin_log * 1.1, 0.0), errs)
+        yerr = np.vstack([lo_err, errs])
         ax_b.bar(x + (mi - 1) * w, vals, yerr=yerr, width=w, color=col, label=lbl, alpha=0.9, capsize=2.5)
-    ax_b.set_ylim(bottom=0.0)
+    ax_b.set_yscale("log")
+    ax_b.set_ylim(bottom=ymin_log)
     ax_b.set_xticks(x)
     ax_b.set_xticklabels(STAGES)
-    ax_b.set_ylabel("euccorr distance to empirical FC")
+    ax_b.set_ylabel("euccorr distance to empirical FC (log)")
     ax_b.set_title(f"TVB distance across modalities (n={mod_res['n_seeds']} seeds)", loc="left", fontsize=9.5)
     ax_b.legend(frameon=False, ncol=3, fontsize=8.5)
-    ax_b.grid(axis="y", alpha=0.25)
+    ax_b.grid(axis="y", which="both", alpha=0.25)
 
     fig = compose_paired_figure(
         ref_path,

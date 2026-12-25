@@ -198,28 +198,38 @@ def evaluate_wave_metrics(
     }
 
 
-def extract_lag_projection(ts_t_n: np.ndarray, max_lag: int = 4) -> np.ndarray:
-    """Estimate mean signed centroid lag per node weighted by ``|cross-correlation|``.
+def extract_lag_projection(ts_t_n: np.ndarray, max_lag: int = 6) -> np.ndarray:
+    """Estimate mean signed lag-covariance peak per node (parabolic sub-TR interpolation).
 
-    Note: weighting by ``|xc|`` (unsigned magnitude) treats anti-correlated lag
-    peaks identically to positively correlated peaks.
+    Follows Bolt et al. (2022) / Mitra et al. (2014) lag projections: for every
+    ordered pair ``(i, j)``, locate the argmax of the **signed** cross-covariance
+    over ``[-max_lag, +max_lag]`` TRs, refine the peak lag with a 3-point
+    parabolic fit, zero the diagonal, and average across target nodes.
     """
     x = np.asarray(ts_t_n, dtype=np.float64)
     x = (x - x.mean(axis=0, keepdims=True)) / np.maximum(x.std(axis=0, keepdims=True), 1e-12)
     n_t, n_reg = x.shape
-    lag_num = np.zeros((n_reg, n_reg), dtype=np.float64)
-    lag_den = np.zeros((n_reg, n_reg), dtype=np.float64)
-    for lag in range(-max_lag, max_lag + 1):
+    lags = np.arange(-max_lag, max_lag + 1, dtype=np.int64)
+    xc_stack = np.zeros((len(lags), n_reg, n_reg), dtype=np.float64)
+    for k, lag in enumerate(lags):
         if lag == 0:
-            continue
-        if lag > 0:
-            xc = (x[:-lag].T @ x[lag:]) / max(n_t - lag, 1)
+            xc_stack[k] = (x.T @ x) / max(n_t, 1)
+        elif lag > 0:
+            xc_stack[k] = (x[:-lag].T @ x[lag:]) / max(n_t - lag, 1)
         else:
-            xc = (x[-lag:].T @ x[:lag]) / max(n_t + lag, 1)
-        w = np.abs(xc)
-        lag_num += lag * w
-        lag_den += w
-    td = lag_num / np.maximum(lag_den, 1e-12)
+            xc_stack[k] = (x[-lag:].T @ x[:lag]) / max(n_t + lag, 1)
+    k_max = np.argmax(xc_stack, axis=0)
+    td = lags[k_max].astype(np.float64)
+    ii, jj = np.indices((n_reg, n_reg))
+    interior = (k_max > 0) & (k_max < len(lags) - 1)
+    km = k_max[interior]
+    ym = xc_stack[km - 1, ii[interior], jj[interior]]
+    y0 = xc_stack[km, ii[interior], jj[interior]]
+    yp = xc_stack[km + 1, ii[interior], jj[interior]]
+    denom = ym - 2.0 * y0 + yp
+    delta = np.where(np.abs(denom) > 1e-12, 0.5 * (ym - yp) / denom, 0.0)
+    td[interior] = lags[km] + np.clip(delta, -0.5, 0.5)
+    np.fill_diagonal(td, 0.0)
     return np.mean(td, axis=1)
 
 
@@ -312,14 +322,22 @@ def plot_tvb_cpca_and_waves(
     axes[0, 0].set_ylabel("Share of top-10 (%)")
     r_scree = float(np.corrcoef(emp_n, sim_n)[0, 1])
     axes[0, 0].set_title(f"CPCA Scree Match (r = {r_scree:.2f})")
-    axes[0, 0].legend(frameon=False, fontsize=8.5)
+    axes[0, 0].text(
+        0.97, 0.72,
+        f"Top-3 (%):\nEmp: {emp_n[0]:.1f}, {emp_n[1]:.1f}, {emp_n[2]:.1f}\n"
+        f"TVB: {sim_n[0]:.1f}, {sim_n[1]:.1f}, {sim_n[2]:.1f}",
+        transform=axes[0, 0].transAxes, ha="right", va="top", fontsize=7.8,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="white", edgecolor="#cbd5e1", alpha=0.9),
+    )
+    axes[0, 0].legend(frameon=False, fontsize=8.5, loc="upper right")
     axes[0, 0].grid(axis="y", alpha=0.3)
 
     axes[0, 1].scatter(lag_proj, p1_delay, s=34, color="#2a9d8f", alpha=0.85, edgecolors="k", linewidths=0.3)
     r_cl, p_cl = circular_linear_corr(p1_delay, lag_proj)
-    axes[0, 1].set_xlabel("Mean signed centroid lag (TR)")
+    axes[0, 1].set_xlabel("Mean signed lag-covariance peak (TR)")
     axes[0, 1].set_ylabel("cPC1 relative phase delay (rad)")
-    axes[0, 1].set_title(rf"cPC1 Phase vs. Lag ($r_{{cl}}$={r_cl:.2f}, p={p_cl:.3f})")
+    p_str = "p<1e-3" if p_cl < 1e-3 else f"p={p_cl:.3f}"
+    axes[0, 1].set_title(rf"cPC1 Phase vs. Lag ($r_{{cl}}$={r_cl:.2f}, {p_str})")
     axes[0, 1].grid(alpha=0.3)
 
     casc = np.asarray(best_metrics["cascade"], dtype=np.float64)
@@ -333,20 +351,22 @@ def plot_tvb_cpca_and_waves(
     axes[0, 2].set_xticks(c_lags)
     axes[0, 2].grid(alpha=0.3)
 
-    for ax, grid, title, cmap in [
+    for panel_i, (ax, grid, title, cmap) in enumerate([
         (axes[1, 0], top3_grid * 100.0, "Top-3 share of Top-10 (%)", "magma"),
         (axes[1, 1], turb_grid, "Amplitude Turbulence (R_std)", "viridis"),
         (axes[1, 2], spread_grid, "cPC1 Phase-Delay Spread (rad)", "plasma"),
-    ]:
+    ]):
         im = ax.imshow(grid, origin="lower", aspect="auto", cmap=cmap)
         ax.set_xticks(np.arange(len(cv_vals)))
         ax.set_xticklabels([f"{c:.0f}" for c in cv_vals])
         ax.set_yticks(np.arange(len(g_vals)))
         ax.set_yticklabels([f"{g:.2g}" for g in g_vals])
-        ax.plot(best_idx[1], best_idx[0], "*", color="cyan", ms=12, markeredgecolor="k", label="Selected (G, cv)")
+        ax.plot(best_idx[1], best_idx[0], "*", color="cyan", ms=13, markeredgecolor="k", label=f"★ G={g_vals[best_idx[0]]:.2g}, cv={cv_vals[best_idx[1]]:.0f}")
         ax.set_xlabel("Conduction speed cv (mm/s)")
         ax.set_ylabel("Global coupling G")
-        ax.set_title(f"{title} (★=selected)")
+        ax.set_title(title)
+        if panel_i == 0:
+            ax.legend(loc="lower right", fontsize=7.6, frameon=True, facecolor="white", framealpha=0.88)
         fig.colorbar(im, ax=ax, shrink=0.82)
 
     fig.tight_layout()

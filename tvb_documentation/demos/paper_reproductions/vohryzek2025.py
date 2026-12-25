@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+import pathlib
 import time
 from typing import Dict, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
+import scipy.io
 from scipy.signal import hilbert
-from scipy.stats import ks_2samp, pearsonr
+from scipy.stats import pearsonr
+from tvb.analyzers import fcd as tvb_fcd
 from tvb.datatypes.connectivity import Connectivity
 from tvb.simulator import coupling, integrators, models, monitors, noise, simulator
 from tvb.simulator.backend import cpp as _cpp
@@ -85,23 +88,74 @@ def _build_lr_ablation(
 
 
 def build_edr_and_lr_connectomes(
-    lam_edr: float = 0.12, lam_edr_lr: float = 0.162, th_dis: float = 40.0, lr_frac: float = 0.04
+    lam_edr: float = 0.12,
+    lam_edr_lr: float = 0.162,
+    th_dis: float = 40.0,
+    lr_frac: float = 0.04,
+    prefer_glasser_lh: bool = True,
 ) -> Dict[str, object]:
-    """Build pure EDR, empirical EDR+LR, and LR specificity ablation connectomes."""
-    conn = Connectivity.from_file("connectivity_68.zip")
-    conn.speed = np.array([4.0])
-    conn.configure()
+    """Build pure EDR, empirical EDR+LR, and LR specificity ablation connectomes.
 
-    n = conn.number_of_regions
-    sc_raw = _norm_connectome(conn.weights.copy())
-    centres = conn.centres.astype(np.float64)
-    d_euc = np.linalg.norm(centres[:, None, :] - centres[None, :, :], axis=-1)
+    When the cached Glasser-360 HCP dataset (``preti2019`` cache) is present and
+    ``prefer_glasser_lh=True``, builds the exact **180-region left-hemisphere Glasser**
+    parcellation and empirical HCP rs-fMRI BOLD FC target (no target-SC leakage).
+    Otherwise falls back to bundled TVB ``connectivity_68.zip`` with a slow 0.05 Hz
+    ``SupHopf`` synthetic target.
+    """
+    preti_dir = pathlib.Path.home() / ".cache/tvb_paper_reproductions/preti2019"
+    use_emp = (
+        prefer_glasser_lh
+        and (preti_dir / "SC_avg56.mat").exists()
+        and (preti_dir / "X_RS_10subjects.mat").exists()
+        and (preti_dir / "Glasser360_2mm_codebook.mat").exists()
+    )
+    if use_emp:
+        sc360 = np.asarray(scipy.io.loadmat(preti_dir / "SC_avg56.mat")["SC_avg56"], dtype=np.float64)
+        x_rs = np.asarray(scipy.io.loadmat(preti_dir / "X_RS_10subjects.mat")["X_RS"], dtype=np.float64)
+        cb = scipy.io.loadmat(preti_dir / "Glasser360_2mm_codebook.mat")["codeBook"]
+        coords = np.vstack([np.asarray(c, dtype=np.float64).ravel() for c in cb["center"][0, 0].ravel()])
+        lh = slice(0, 180)
+        sc_raw = _norm_connectome(sc360[lh, lh])
+        centres = coords[lh].astype(np.float64)
+        n = 180
+        labels = np.array([f"L{i:03d}" for i in range(n)])
+        d_euc = np.linalg.norm(centres[:, None, :] - centres[None, :, :], axis=-1)
+        conn = Connectivity(
+            weights=sc_raw.astype(np.float64),
+            tract_lengths=d_euc.astype(np.float64),
+            region_labels=labels,
+            centres=centres,
+            speed=np.array([4000.0]),  # 4 m/s in mm/s (seconds time unit for 0.05 Hz SupHopf)
+        )
+        conn.configure()
+        ts_emp_0 = x_rs[lh, :, 0].T
+        fc_emp = np.mean([tvb_fcd.compute_fc(x_rs[lh, :, s].T, diag=0.0) for s in range(x_rs.shape[2])], axis=0)
+        _, fcd_tri_list = [], []
+        for s in range(min(4, x_rs.shape[2])):
+            _, tri = tvb_fcd.compute_sw_fcd(x_rs[lh, :, s].T, window_size=30, window_step=5)
+            fcd_tri_list.append(tri)
+        fcd_emp_tri = np.concatenate(fcd_tri_list)
+        dyn_emp = _dynamic_metrics(ts_emp_0, d_euc)
+        source_label = "glasser180_lh_hcp_empirical"
+    else:
+        conn = Connectivity.from_file("connectivity_68.zip")
+        conn.speed = np.array([4000.0])
+        conn.configure()
+        n = conn.number_of_regions
+        sc_raw = _norm_connectome(conn.weights.copy())
+        centres = conn.centres.astype(np.float64)
+        d_euc = np.linalg.norm(centres[:, None, :] - centres[None, :, :], axis=-1)
+        fc_emp = None
+        fcd_emp_tri = None
+        dyn_emp = None
+        source_label = "connectivity_68_synthetic_0.05Hz"
+
     rng = np.random.default_rng(2025)
 
     # Pure EDR continuous (lambda = 0.12 mm^-1, Vohryzek et al. 2025).
     edr_cont = _norm_connectome(np.exp(-lam_edr * d_euc))
 
-    # Parcel-level binary EDR proxy (sampled on 68 region centroids, not fsLR_32k vertices).
+    # Parcel-level binary EDR proxy sampled on region centroids.
     p_bin = np.exp(-lam_edr * d_euc)
     np.fill_diagonal(p_bin, 0.0)
     p_bin /= max(float(p_bin.max()), 1e-8)
@@ -134,6 +188,10 @@ def build_edr_and_lr_connectomes(
     return {
         "conn_base": conn,
         "sc_emp": sc_raw,
+        "fc_emp": fc_emp,
+        "fcd_emp_tri": fcd_emp_tri,
+        "dyn_emp": dyn_emp,
+        "source": source_label,
         "d_euc": d_euc,
         "th_dis": th_dis,
         "lr_edges": lr_edges,
@@ -160,32 +218,24 @@ def _make_conn(base: Connectivity, weights: np.ndarray, lengths: np.ndarray | No
         tract_lengths=tl.astype(np.float64),
         region_labels=base.region_labels.copy(),
         centres=base.centres.copy(),
-        speed=np.array([4.0]),
+        speed=np.array([4000.0]),  # mm/s for seconds-unit slow 0.05 Hz SupHopf
     )
     c.configure()
     return c
 
 
 def _fc_matrix(ts: np.ndarray) -> np.ndarray:
-    fc = np.corrcoef(ts.T)
-    fc = np.nan_to_num(fc, nan=0.0)
-    np.fill_diagonal(fc, 0.0)
-    return fc
+    """Compute zero-diagonal Pearson FC via ``tvb.analyzers.fcd.compute_fc``."""
+    fc = np.asarray(tvb_fcd.compute_fc(ts, diag=0.0), dtype=np.float64)
+    return np.nan_to_num(fc, nan=0.0)
 
 
-def _compute_fcd(ts: np.ndarray, win: int = 24, step: int = 4) -> np.ndarray:
-    """Sliding-window dynamic functional connectivity (FCD) matrix."""
-    n_t, n_r = ts.shape
-    iu = np.triu_indices(n_r, k=1)
-    vecs = []
-    for s in range(0, n_t - win + 1, step):
-        fc = _fc_matrix(ts[s : s + win])
-        vecs.append(fc[iu])
-    arr = np.asarray(vecs)
-    if len(arr) < 3:
-        return np.eye(max(len(arr), 1))
-    fcd = np.corrcoef(arr)
-    return np.nan_to_num(fcd, nan=0.0)
+def _compute_fcd_tri(ts: np.ndarray, win: int = 30, step: int = 5) -> np.ndarray:
+    """Compute upper-triangular sliding-window FCD via ``tvb.analyzers.fcd.compute_sw_fcd``."""
+    if ts.shape[0] <= win + step:
+        return np.zeros(1, dtype=np.float64)
+    _, fcd_tri = tvb_fcd.compute_sw_fcd(ts, window_size=win, window_step=step)
+    return np.nan_to_num(np.asarray(fcd_tri, dtype=np.float64), nan=0.0)
 
 
 def _dynamic_metrics(ts: np.ndarray, d_euc: np.ndarray) -> Dict[str, object]:
@@ -210,26 +260,26 @@ def _dynamic_metrics(ts: np.ndarray, d_euc: np.ndarray) -> Dict[str, object]:
 
 
 def _run_suphopf_sim(
-    conn: Connectivity, g_val: float, a_val: float, length_ms: float = 60_000.0, seed: int = 101
+    conn: Connectivity, g_val: float, a_val: float, length_s: float = 240.0, seed: int = 101
 ) -> np.ndarray:
-    """Run stochastic SupHopf simulation (omega=0.02 rad/ms = 3.18 Hz) on C++ backend."""
+    """Run slow BOLD-like stochastic SupHopf (f=0.05 Hz, seconds units) on C++ backend."""
     rng = np.random.default_rng(seed)
-    ic = rng.uniform(-0.08, 0.08, size=(1, 2, conn.number_of_regions, 1))
-    mod = models.SupHopf(a=np.array([a_val]), omega=np.array([0.02]))
+    ic = rng.uniform(-0.06, 0.06, size=(1, 2, conn.number_of_regions, 1))
+    mod = models.SupHopf(a=np.array([a_val]), omega=np.array([2.0 * np.pi * 0.05]))
     sim = simulator.Simulator(
         model=mod,
         connectivity=conn,
         coupling=coupling.Linear(a=np.array([g_val])),
         integrator=integrators.HeunStochastic(
-            dt=1.0, noise=noise.Additive(nsig=np.array([0.012, 0.012]), noise_seed=seed)
+            dt=0.02, noise=noise.Additive(nsig=np.array([0.02, 0.02]), noise_seed=seed)
         ),
-        monitors=(monitors.TemporalAverage(period=50.0),),
+        monitors=(monitors.TemporalAverage(period=0.72),),
         initial_conditions=ic,
         backend="cpp",
     )
     sim.configure()
-    [(_, y)] = sim.run(simulation_length=length_ms)
-    return y[120:, 0, :, 0]  # drop first 6 s transient
+    [(_, y)] = sim.run(simulation_length=length_s)
+    return y[28:, 0, :, 0]  # drop first ~20 s transient
 
 
 def _eval_prior_multiseed(
@@ -242,22 +292,47 @@ def _eval_prior_multiseed(
     fcd_gt_tri: np.ndarray,
     seeds: Tuple[int, ...],
     use_euc_lengths: bool = False,
+    g_val: float = 0.65,
+    a_val: float = 0.05,
+    dev_id: str = "cpu-openmp",
 ) -> Dict[str, object]:
-    """Evaluate a connectome prior across multiple noise seeds at fixed (G=0.30, a=-0.02)."""
+    """Evaluate a connectome prior across multiple noise seeds via Vulkan/CPU ``nb.sweep``."""
     c = _make_conn(base, w, lengths=d_euc if use_euc_lengths else None)
+    x0 = np.full((2, base.number_of_regions, 1), 0.05, dtype=np.float32)
+    mod = models.SupHopf(a=np.array([a_val]), omega=np.array([2.0 * np.pi * 0.05]))
+    sim = simulator.Simulator(
+        model=mod,
+        connectivity=c,
+        coupling=coupling.Linear(a=np.array([g_val])),
+        integrator=integrators.HeunStochastic(dt=0.02, noise=noise.Additive(nsig=np.array([0.02, 0.02]))),
+        monitors=(monitors.TemporalAverage(period=0.72),),
+    )
+    sim.configure()
+    res = nb.sweep(
+        sim,
+        simulation_length=240.0,
+        initial_states=[x0],
+        device=dev_id,
+        monitor_period_ms=0.72,
+        burn_in_ms=20.0,
+        retain_traces=True,
+        warmup=False,
+        seeds=list(seeds),
+        **{"coupling.a": np.array([g_val])},
+    )
+    traces = np.asarray(res.squeezed(), dtype=np.float64)
     fc_rs, lr_rs, ks_vals, metas, turbs, profiles = [], [], [], [], [], []
     fc_z_sum = np.zeros_like(fc_gt)
     turb_lams = None
-    for sd in seeds:
-        ts = _run_suphopf_sim(c, g_val=0.30, a_val=-0.02, length_ms=60_000.0, seed=sd)
+    for si in range(traces.shape[0]):
+        ts = traces[si, :, 0, :]
         fc = _fc_matrix(ts)
         fc_z_sum += np.arctanh(np.clip(fc, -0.999999, 0.999999))
-        fcd = _compute_fcd(ts)
-        fcd_tri = fcd[np.triu_indices(fcd.shape[0], k=1)]
+        fcd_tri = _compute_fcd_tri(ts)
         dyn = _dynamic_metrics(ts, d_euc)
         fc_rs.append(float(pearsonr(fc[iu], fc_gt[iu]).statistic))
         lr_rs.append(float(pearsonr(fc[iu][lr_iu], fc_gt[iu][lr_iu]).statistic))
-        ks_vals.append(float(ks_2samp(fcd_gt_tri, fcd_tri).statistic))
+        ks_vals.append(float(tvb_fcd.fcd_ks_distance(fcd_gt_tri, fcd_tri)))
         metas.append(float(dyn["metastability"]))
         turbs.append(float(dyn["turb_mean"]))
         profiles.append(dyn["turb_profile"])
@@ -299,95 +374,57 @@ def _compute_lr_fc_grid(
     return grid
 
 
-def run_vulkan_suphopf_sweeps(setup: Dict[str, object], n_seeds: int = 3) -> Dict[str, object]:
-    """Run Vulkan SupHopf (G, a) LR-FC landscape sweeps for EDR_cont vs EDR_LR + 3-seed evaluation."""
-    dev_id, dev_name = detect_vulkan_device()
+def evaluate_target_and_priors(
+    setup: Dict[str, object],
+    vulkan_grids: Dict[str, Dict[str, object]],
+    *,
+    dev_id: str,
+    dev_name: str,
+    vulkan_total_s: float,
+    vulkan_points: int,
+    fc_gt: np.ndarray,
+    fcd_gt_tri: np.ndarray,
+    dyn_gt: Dict[str, object],
+    n_seeds: int = 3,
+    fixed_g: float = 0.65,
+    fixed_a: float = 0.05,
+) -> Dict[str, object]:
+    """Evaluate all 6 connectome priors (multi-seed) at fixed working point ``(G, a)``."""
     base = setup["conn_base"]
     d_euc = setup["d_euc"]
     n = setup["n_regions"]
     iu = np.triu_indices(n, k=1)
     lr_iu = d_euc[iu] > setup["th_dis"]
-
-    # Ground-truth empirical-SC proxy dynamics (independent seed; neural proxy at 3.18 Hz, no BOLD).
-    gt_conn = _make_conn(base, setup["sc_emp"])
-    ts_gt = _run_suphopf_sim(gt_conn, g_val=0.30, a_val=-0.02, length_ms=80_000.0, seed=999)
-    fc_gt = _fc_matrix(ts_gt)
-    fc_gt_lr = fc_gt[iu][lr_iu]
-    fcd_gt = _compute_fcd(ts_gt)
-    fcd_gt_tri = fcd_gt[np.triu_indices(fcd_gt.shape[0], k=1)]
-    dyn_gt = _dynamic_metrics(ts_gt, d_euc)
-
-    g_vals = np.linspace(0.05, 0.45, 10)
-    a_vals = np.linspace(-0.20, 0.08, 8)
-    sweep_keys = ("EDR_cont", "EDR_LR")
-    vulkan_grids: Dict[str, Dict[str, object]] = {}
-    t_total = 0.0
-    dev_used = dev_id
-
-    x0 = np.full((2, n, 1), 0.05, dtype=np.float32)
-    for k_idx, key in enumerate(sweep_keys):
-        c = _make_conn(base, setup["priors"][key], lengths=d_euc)
-        mod = models.SupHopf(a=np.array([-0.02]), omega=np.array([0.02]))
-        sim = simulator.Simulator(
-            model=mod,
-            connectivity=c,
-            coupling=coupling.Linear(a=np.array([0.2])),
-            integrator=integrators.HeunStochastic(
-                dt=1.0, noise=noise.Additive(nsig=np.array([0.012, 0.012]))
-            ),
-            monitors=(monitors.TemporalAverage(period=50.0),),
-        )
-        sim.configure()
-        t0 = time.perf_counter()
-        res = nb.sweep(
-            sim,
-            simulation_length=12_000.0,
-            initial_states=[x0],
-            grid=True,
-            device=dev_id,
-            monitor_period_ms=50.0,
-            burn_in_ms=1_500.0,
-            retain_traces=True,
-            warmup=(k_idx == 0),
-            seeds=[2025 + k_idx],
-            **{"coupling.a": g_vals, "model.a": a_vals},
-        )
-        dt_s = time.perf_counter() - t0
-        t_total += dt_s
-        dev_used = str(res.device_used)
-        traces = np.asarray(res.squeezed(), dtype=np.float64)
-        lr_fc_map = _compute_lr_fc_grid(traces, len(g_vals), len(a_vals), iu, lr_iu, fc_gt_lr)
-        best_gi, best_ai = np.unravel_index(int(np.argmax(lr_fc_map)), lr_fc_map.shape)
-        vulkan_grids[key] = {
-            "lr_fc_map": lr_fc_map,
-            "best_g": float(g_vals[best_gi]),
-            "best_a": float(a_vals[best_ai]),
-            "best_lr_fc": float(lr_fc_map[best_gi, best_ai]),
-            "elapsed_s": dt_s,
-            "g_vals": g_vals,
-            "a_vals": a_vals,
-        }
-
-    # Evaluate detailed metrics across all 6 priors (n_seeds) at fixed (G=0.30, a=-0.02),
-    # using identical Euclidean centroid distances across all 6 priors to avoid confounding topology with DTI tract lengths.
     summary: Dict[str, Dict[str, object]] = {}
     for idx, (key, w) in enumerate(setup["priors"].items()):
         seeds = tuple(200 + idx * 10 + s for s in range(n_seeds))
         summary[key] = _eval_prior_multiseed(
-            base, w, d_euc, iu, lr_iu, fc_gt, fcd_gt_tri, seeds, use_euc_lengths=True
+            base, w, d_euc, iu, lr_iu, fc_gt, fcd_gt_tri, seeds,
+            use_euc_lengths=True, g_val=fixed_g, a_val=fixed_a, dev_id=dev_id,
         )
-
     return {
-        "device_used": dev_used,
+        "device_used": dev_id,
         "device_name": dev_name,
-        "vulkan_total_s": t_total,
-        "vulkan_points": len(sweep_keys) * len(g_vals) * len(a_vals),
+        "vulkan_total_s": vulkan_total_s,
+        "vulkan_points": vulkan_points,
         "vulkan_grids": vulkan_grids,
         "fc_gt": fc_gt,
+        "fcd_gt_tri": fcd_gt_tri,
         "dyn_gt": dyn_gt,
         "summary": summary,
         "n_seeds": n_seeds,
+        "fixed_g": fixed_g,
+        "fixed_a": fixed_a,
     }
+
+
+def prepare_target_fc(setup: Dict[str, object]) -> Tuple[np.ndarray, np.ndarray, Dict[str, object]]:
+    """Return empirical HCP target FC/FCD/dynamics when cached, else slow 0.05 Hz SupHopf proxy."""
+    if setup.get("fc_emp") is not None:
+        return setup["fc_emp"], setup["fcd_emp_tri"], setup["dyn_emp"]
+    gt_conn = _make_conn(setup["conn_base"], setup["sc_emp"])
+    ts_gt = _run_suphopf_sim(gt_conn, g_val=0.65, a_val=0.05, length_s=240.0, seed=999)
+    return _fc_matrix(ts_gt), _compute_fcd_tri(ts_gt), _dynamic_metrics(ts_gt, setup["d_euc"])
 
 
 def _graph_laplacian_modes(w: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -463,14 +500,19 @@ def run_wave_manifold_analysis(
 
 
 def _plot_sweep_landscapes(fig: plt.Figure, gs, sweep_res: Dict[str, object]) -> None:
-    """Plot diagnostic Vulkan LR-FC (G, a) landscapes with a single shared colorbar."""
+    """Plot diagnostic Vulkan LR-FC (G, a) landscapes with margin padding & shared colorbar."""
     vk_vmin = min(float(sweep_res["vulkan_grids"][k]["lr_fc_map"].min()) for k in ("EDR_cont", "EDR_LR"))
     vk_vmax = max(float(sweep_res["vulkan_grids"][k]["lr_fc_map"].max()) for k in ("EDR_cont", "EDR_LR"))
+    fg = float(sweep_res.get("fixed_g", 0.65))
+    fa = float(sweep_res.get("fixed_a", 0.05))
     im_last = None
     axes_bc = []
     for col, key in enumerate(["EDR_cont", "EDR_LR"], start=1):
         ax = fig.add_subplot(gs[0, col])
         ginfo = sweep_res["vulkan_grids"][key]
+        av, gv = ginfo["a_vals"], ginfo["g_vals"]
+        da = 0.5 * float(np.median(np.diff(av)))
+        dg = 0.5 * float(np.median(np.diff(gv)))
         im_last = ax.imshow(
             ginfo["lr_fc_map"],
             origin="lower",
@@ -478,14 +520,15 @@ def _plot_sweep_landscapes(fig: plt.Figure, gs, sweep_res: Dict[str, object]) ->
             cmap="viridis",
             vmin=vk_vmin,
             vmax=vk_vmax,
-            extent=[ginfo["a_vals"][0], ginfo["a_vals"][-1], ginfo["g_vals"][0], ginfo["g_vals"][-1]],
+            extent=[av[0] - da, av[-1] + da, gv[0] - dg, gv[-1] + dg],
         )
-        ax.scatter([-0.02], [0.30], marker="o", s=38, facecolor="none", edgecolor="white", lw=1.4, clip_on=False, zorder=5, label="fixed (0.30, -0.02)")
-        ax.scatter([ginfo["best_a"]], [ginfo["best_g"]], marker="*", s=80, color="lime", edgecolor="black", lw=0.5, clip_on=False, zorder=6, label=f"best r={ginfo['best_lr_fc']:.2f}")
+        ax.set_xlim(av[0] - 1.4 * da, av[-1] + 1.4 * da)
+        ax.set_ylim(gv[0] - 1.4 * dg, gv[-1] + 1.4 * dg)
+        ax.scatter([fa], [fg], marker="o", s=38, facecolor="none", edgecolor="white", lw=1.4, zorder=5, label=f"fixed ({fg:.2f}, {fa:.2f})")
+        ax.scatter([ginfo["best_a"]], [ginfo["best_g"]], marker="*", s=100, color="lime", edgecolor="black", lw=0.6, zorder=6, label=f"best r={ginfo['best_lr_fc']:.2f}")
         ax.set(title=f"Vulkan LR-FC: {key}", xlabel="Bifurcation param a", ylabel="Coupling G" if col == 1 else "")
         ax.legend(fontsize=6.0, loc="lower left", frameon=True, facecolor="black", labelcolor="white", framealpha=0.55)
         axes_bc.append(ax)
-    # Place shared colorbar horizontally below Panels B-C to avoid colliding with Panel D y-ticks.
     pos_b = axes_bc[0].get_position()
     pos_c = axes_bc[1].get_position()
     cax = fig.add_axes([pos_b.x0, pos_b.y0 - 0.085, pos_c.x1 - pos_b.x0, 0.016])
@@ -562,13 +605,14 @@ def plot_vohryzek_results(
     ax_tb.legend(fontsize=6.0, frameon=False, ncol=2)
     ax_tb.grid(alpha=0.25)
 
-    # Panel G: Low-dimensional LR-FC reconstruction (P_k FC_gt P_k) for all 6 priors.
+    # Panel G: Low-dimensional LR-FC reconstruction (P_k FC_emp P_k) for all 6 priors.
     ax_m = fig.add_subplot(gs[1, 2])
     ng = man_res["n_grid"]
     for k in names:
         ls, lw, zo, _ = lstyles[k]
         ax_m.plot(ng, man_res["fc_lr_recon"][k], ls=ls, lw=lw, zorder=zo, color=colors[k], label=k)
-    ax_m.set(xlabel="Number of eigenmodes", ylabel="LR-FC recon r", title=r"Low-dim $P_k\,\mathrm{FC}_{\mathrm{gt}}\,P_k$")
+    fc_lbl = r"\mathrm{FC}_{\mathrm{emp}}" if "empirical" in str(setup.get("source", "")) else r"\mathrm{FC}_{\mathrm{gt}}"
+    ax_m.set(xlabel="Number of eigenmodes", ylabel="LR-FC recon r", title=rf"Low-dim $P_k\,{fc_lbl}\,P_k$")
     ax_m.legend(fontsize=6.0, frameon=False, loc="lower right", ncol=2)
     ax_m.grid(alpha=0.25)
 
@@ -584,12 +628,13 @@ def plot_vohryzek_results(
     )
     ax_w.set_xticks(range(len(names)))
     ax_w.set_xticklabels(names, rotation=28, ha="right", fontsize=7.0)
-    ax_w.set(ylabel="Wave LR-FC r (vs SupHopf)", title=f"ExprVm wave (r_s=3, {sweep_res['n_seeds']} seeds)")
+    ax_w.set(ylabel="Wave LR-FC r (vs target FC)", title=f"ExprVm wave (r_s=3, {sweep_res['n_seeds']} seeds)")
     ax_w.grid(axis="y", alpha=0.25)
 
+    tgt_tag = "Empirical HCP" if "empirical" in str(setup.get("source", "")) else "0.05 Hz SupHopf"
     fig.suptitle(
-        f"Vohryzek et al. (2025) Reproduction — {sweep_res['device_name']} ({sweep_res['device_used']}, "
-        f"{sweep_res['vulkan_points']} pts in {sweep_res['vulkan_total_s']:.1f} s)",
+        f"Vohryzek et al. (2025) — {tgt_tag} ({setup['n_regions']} regions) | "
+        f"{sweep_res['device_name']} ({sweep_res['vulkan_points']} pts in {sweep_res['vulkan_total_s']:.1f} s)",
         fontsize=11,
         y=0.98,
     )

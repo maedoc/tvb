@@ -248,6 +248,32 @@ def compute_pac_modulation_index(
     return mi, centers, dist
 
 
+CFC_BANDS_SEC32: Dict[str, Tuple[float, float]] = {
+    "delta": (2.0, 4.0),
+    "theta": (4.0, 8.0),
+    "alpha": (8.0, 13.0),
+}
+GAMMA_BAND_SEC32: Tuple[float, float] = (30.0, 100.0)
+
+
+def compute_band_pac_mi(
+    v_slow: np.ndarray,
+    v_fast: np.ndarray,
+    fs_hz: float,
+    *,
+    gamma_band: Tuple[float, float] = GAMMA_BAND_SEC32,
+    n_bins: int = 18,
+) -> Dict[str, float]:
+    """Compute separate delta(2–4), theta(4–8), alpha(8–13) vs. gamma(30–100 Hz) Tort KL MIs (Sec. 3.2)."""
+    out: Dict[str, float] = {}
+    for name, sband in CFC_BANDS_SEC32.items():
+        mi, _, _ = compute_pac_modulation_index(
+            v_slow, v_fast, fs_hz, slow_band=sband, fast_band=gamma_band, n_bins=n_bins
+        )
+        out[name] = float(mi)
+    return out
+
+
 def compute_pac_surrogate_threshold(
     v_slow: np.ndarray,
     v_fast: np.ndarray,
@@ -335,6 +361,9 @@ def summarize_sweep_grid(
     a_p2 = np.zeros((n1, n4), dtype=np.float64)
     pac_mi = np.zeros((n1, n4), dtype=np.float64)
     pac_thresh = np.zeros((n1, n4), dtype=np.float64)
+    mi_delta = np.zeros((n1, n4), dtype=np.float64)
+    mi_theta = np.zeros((n1, n4), dtype=np.float64)
+    mi_alpha = np.zeros((n1, n4), dtype=np.float64)
     regime = np.zeros((n1, n4), dtype=np.int32)
     nperseg = min(2048, max(256, arr.shape[1] // 2))
 
@@ -349,13 +378,18 @@ def summarize_sweep_grid(
             fp1 = float(spectral.compute_peak_frequency(fr1, ps1, band=(0.5, 25.0)))
             # Search gamma band (30-90 Hz) so slow P1 feedthrough harmonics (~20-25 Hz) do not mask PING gamma.
             fp2 = float(spectral.compute_peak_frequency(fr2, ps2, band=(30.0, 90.0)))
-            f_p1[i, j] = fp1
-            f_p2[i, j] = fp2
+            # Mask low-amplitude fixed-point pixels (< 0.25 mV SD) so spurious noise peaks are hidden.
+            f_p1[i, j] = fp1 if a_p1[i, j] >= 0.25 else np.nan
+            f_p2[i, j] = fp2 if a_p2[i, j] >= 0.25 else np.nan
             if a_p1[i, j] >= 0.25 and a_p2[i, j] >= 0.25:
                 pac_mi[i, j], _, _ = compute_pac_modulation_index(vp1, vp2, fs_hz)
                 _, pac_thresh[i, j] = compute_pac_surrogate_threshold(
                     vp1, vp2, fs_hz, n_surr=30, seed=42 + idx
                 )
+                bmi = compute_band_pac_mi(vp1, vp2, fs_hz)
+                mi_delta[i, j] = bmi["delta"]
+                mi_theta[i, j] = bmi["theta"]
+                mi_alpha[i, j] = bmi["alpha"]
             regime[i, j] = classify_cfc_regime(
                 fp1, fp2, a_p1[i, j], a_p2[i, j],
                 pac_mi=pac_mi[i, j], pac_thresh=pac_thresh[i, j],
@@ -369,6 +403,9 @@ def summarize_sweep_grid(
         "amp_p2": a_p2,
         "pac_mi": pac_mi,
         "pac_thresh": pac_thresh,
+        "mi_delta": mi_delta,
+        "mi_theta": mi_theta,
+        "mi_alpha": mi_alpha,
         "regime": regime,
     }
 
@@ -447,13 +484,15 @@ def plot_parameter_space_maps(summary: Dict[str, np.ndarray]) -> plt.Figure:
     fig, axes = plt.subplots(2, 2, figsize=(11.2, 8.2))
 
     panels = [
-        (axes[0, 0], summary["f_p1"], r"$v_{P_1}$ Slow Peak Freq (Hz)", "viridis", (0, 20)),
-        (axes[0, 1], summary["f_p2"], r"$v_{P_2}$ Gamma Peak Freq (Hz)", "plasma", (30, 75)),
-        (axes[1, 0], summary["pac_mi"], "PAC Modulation Index (KL)", "magma", (0, max(0.05, float(summary["pac_mi"].max())))),
+        (axes[0, 0], summary["f_p1"], r"$v_{P_1}$ Slow Peak Freq (Hz, amp $\geq$ 0.25 mV)", "viridis", (0, 20)),
+        (axes[0, 1], summary["f_p2"], r"$v_{P_2}$ Gamma Peak Freq (Hz, amp $\geq$ 0.25 mV)", "plasma", (30, 75)),
+        (axes[1, 0], summary["pac_mi"], "PAC Modulation Index (1–14 vs. 30–80 Hz)", "magma", (0, max(0.05, float(summary["pac_mi"].max())))),
     ]
-    for ax, mat, title, cmap, clim in panels:
-        im = ax.imshow(mat, origin="lower", aspect="auto", extent=extent, cmap=cmap, vmin=clim[0], vmax=clim[1])
-        ax.set_title(title)
+    for ax, mat, title, cmap_name, clim in panels:
+        cmap_obj = plt.get_cmap(cmap_name).copy()
+        cmap_obj.set_bad("#e2e8f0")
+        im = ax.imshow(mat, origin="lower", aspect="auto", extent=extent, cmap=cmap_obj, vmin=clim[0], vmax=clim[1])
+        ax.set_title(title, fontsize=10.0)
         ax.set_xlabel(r"$p_4$ drive to $P_2$ (Hz)")
         ax.set_ylabel(r"$p_1$ drive to $P_1$ (Hz)")
         fig.colorbar(im, ax=ax, shrink=0.88)
@@ -474,8 +513,36 @@ def plot_parameter_space_maps(summary: Dict[str, np.ndarray]) -> plt.Figure:
         framealpha=0.92,
     )
 
-    fig.suptitle("LaNMM Parameter-Space Sweep via TVB C++ nb.sweep", y=1.01)
+    fig.suptitle(f"LaNMM {len(p1)}×{len(p4)} Parameter-Space Sweep via TVB C++ nb.sweep", y=1.01)
     fig.tight_layout(rect=[0.0, 0.04, 1.0, 0.99])
+    return fig
+
+
+def plot_band_pac_maps(summary: Dict[str, np.ndarray]) -> plt.Figure:
+    """Plot paper Sec. 3.2 separate delta/theta/alpha vs. gamma (30–100 Hz) PAC MI maps."""
+    p1 = summary["p1_vals"]
+    p4 = summary["p4_vals"]
+    extent = [float(p4[0]), float(p4[-1]), float(p1[0]), float(p1[-1])]
+    vmax = max(
+        0.05,
+        float(summary["mi_delta"].max()),
+        float(summary["mi_theta"].max()),
+        float(summary["mi_alpha"].max()),
+    )
+    fig, axes = plt.subplots(1, 3, figsize=(13.2, 3.8))
+    specs = [
+        ("mi_delta", r"$\delta$ (2–4 Hz) vs. $\gamma$ (30–100 Hz)"),
+        ("mi_theta", r"$\theta$ (4–8 Hz) vs. $\gamma$ (30–100 Hz)"),
+        ("mi_alpha", r"$\alpha$ (8–13 Hz) vs. $\gamma$ (30–100 Hz)"),
+    ]
+    for ax, (key, title) in zip(axes, specs):
+        im = ax.imshow(summary[key], origin="lower", aspect="auto", extent=extent, cmap="magma", vmin=0.0, vmax=vmax)
+        ax.set_title(title, fontsize=10.0)
+        ax.set_xlabel(r"$p_4$ drive to $P_2$ (Hz)")
+        ax.set_ylabel(r"$p_1$ drive to $P_1$ (Hz)")
+        fig.colorbar(im, ax=ax, shrink=0.86, label="Tort KL MI")
+    fig.suptitle(r"de Palma Aristides et al. (2026) Sec. 3.2 — Band-Specific $\delta/\theta/\alpha$–$\gamma$ PAC MI", y=1.02)
+    fig.tight_layout()
     return fig
 
 

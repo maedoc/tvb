@@ -33,6 +33,7 @@ import time
 from typing import Dict, List, Sequence, Tuple
 
 import matplotlib.patches as mpatches
+import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy.sparse as sp
@@ -55,9 +56,11 @@ from tvb.simulator.backend.cpp import _cpp
 from tvb.simulator.fit import (
     AdaBeliefOptimizer,
     AdamWOptimizer,
+    CustomTarget,
     FeatureTarget,
     FitParameter,
     FitProblem,
+    PSDPearsonTarget,
     RMSPropOptimizer,
     SigmoidBox,
     Softplus,
@@ -645,8 +648,9 @@ def plot_fig2_global_rww(res: Dict[str, object], data: Dict[str, object]) -> plt
 
     ax_e = fig.add_subplot(gs[2, 0])
     im_e = ax_e.imshow(_split_fc_matrix(data["emp_fc"], res["fc_best"]), cmap="cividis", vmin=0.0, vmax=0.9)
-    ax_e.text(0.76, 0.88, "Target", transform=ax_e.transAxes, fontsize=7.5, color="white", ha="center", fontweight="bold")
-    ax_e.text(0.22, 0.10, "Est.", transform=ax_e.transAxes, fontsize=7.5, color="white", ha="center", fontweight="bold")
+    _fc_halo = [pe.withStroke(linewidth=2.2, foreground="#111827")]
+    ax_e.text(0.76, 0.88, "Target", transform=ax_e.transAxes, fontsize=7.5, color="white", ha="center", fontweight="bold", path_effects=_fc_halo)
+    ax_e.text(0.22, 0.10, "Est.", transform=ax_e.transAxes, fontsize=7.5, color="white", ha="center", fontweight="bold", path_effects=_fc_halo)
     ax_e.set_xlabel("Region")
     ax_e.set_ylabel("Region")
     ax_e.set_title(rf"e. $\rho_P = {res['rho_fc']:.2f}$ (upper: target, lower: est.)", fontsize=9.8)
@@ -693,15 +697,124 @@ def _make_jr_net(sc: np.ndarray, lengths: np.ndarray, a_val, b_val, seed: int = 
     return NetworkSet(subnets=[sn]).configure()
 
 
+def _cauchy_psd_template(freqs: np.ndarray, peak_freqs: np.ndarray, gamma: float = 1.0) -> np.ndarray:
+    """Return per-ROI unit-peak Cauchy PSD templates of shape ``(n_freq, n_roi)``."""
+    f = np.asarray(freqs, dtype=np.float64)[:, None]
+    f0 = np.asarray(peak_freqs, dtype=np.float64)[None, :]
+    return 1.0 / (1.0 + ((f - f0) / max(float(gamma), 1e-6)) ** 2)
+
+
+def _welch_spectral_centroid(ts_2d: np.ndarray, fs: float, lo: float, hi: float, nperseg: int = 200) -> np.ndarray:
+    """Compute per-ROI Welch spectral centroid inside ``[lo, hi]`` Hz from ``(T, N)``."""
+    y = np.asarray(ts_2d, dtype=np.float64)
+    n_seg = min(int(nperseg), y.shape[0])
+    f_ax, pxx = signal.welch(y - y.mean(axis=0, keepdims=True), fs=fs, nperseg=n_seg, axis=0)
+    band = (f_ax >= lo) & (f_ax <= hi)
+    denom = np.maximum(np.sum(pxx[band], axis=0), 1e-12)
+    return np.sum(f_ax[band, None] * pxx[band], axis=0) / denom
+
+
+def _welch_psd_pearson_r(ts_2d: np.ndarray, target_f: np.ndarray, fs: float, lo: float, hi: float, nperseg: int, gamma: float = 1.0) -> float:
+    """Compute mean per-ROI Welch-PSD Pearson r against Cauchy templates (Eq. 12)."""
+    y = np.asarray(ts_2d, dtype=np.float64)
+    n_seg = min(int(nperseg), y.shape[0])
+    f_ax, pxx = signal.welch(y - y.mean(axis=0, keepdims=True), fs=fs, nperseg=n_seg, axis=0)
+    band = (f_ax >= lo) & (f_ax <= hi)
+    sim_p = pxx[band]
+    tpl = _cauchy_psd_template(f_ax[band], target_f, gamma=gamma)
+    xc = sim_p - sim_p.mean(axis=0, keepdims=True)
+    yc = tpl - tpl.mean(axis=0, keepdims=True)
+    sx = np.maximum(np.sqrt(np.sum(xc * xc, axis=0)), 1e-12)
+    sy = np.maximum(np.sqrt(np.sum(yc * yc, axis=0)), 1e-12)
+    return float(np.mean(np.sum(xc * yc, axis=0) / (sx * sy)))
+
+
+def _make_bipolar_cauchy_psd_pearson_target(
+    target_f: np.ndarray,
+    *,
+    fs: float = 100.0,
+    lo: float = 4.0,
+    hi: float = 16.0,
+    gamma: float = 1.0,
+    nperseg: int = 200,
+    monitor_idx: int = 0,
+    weight: float = 1.0,
+) -> CustomTarget:
+    """Eq. (12) Cauchy-PSD Pearson loss on Jansen-Rit bipolar EEG/MEG proxy ``y1 - y2``.
+
+    Mirrors ``tvb.simulator.fit.targets.PSDPearsonTarget`` (which currently accepts only
+    a single integer ``voi``), scattering the adjoint gradient to ``+y1`` and ``-y2``.
+    """
+    tf = np.asarray(target_f, dtype=np.float64).ravel()
+    fs_f = float(fs)
+
+    def _fn(y: np.ndarray) -> Tuple[float, np.ndarray]:
+        arr = np.asarray(y, dtype=np.float64)
+        ts = arr[:, 1, :, 0] - arr[:, 2, :, 0]  # (T, N) bipolar EEG/MEG dipole
+        n_t, n_roi = ts.shape
+        n_seg = min(int(nperseg), n_t)
+        step = max(1, n_seg - n_seg // 2)
+        starts = [0] if n_seg == n_t else list(range(0, n_t - n_seg + 1, step))
+        win = np.hanning(n_seg) if n_seg > 1 else np.ones(1, dtype=np.float64)
+        sc = 1.0 / max(fs_f * float(np.sum(win * win)), 1e-30)
+        n_win = len(starts)
+        is_even = (n_seg % 2) == 0
+        onesided = np.full(n_seg // 2 + 1, 2.0, dtype=np.float64)
+        onesided[0] = 1.0
+        if is_even and onesided.size > 1:
+            onesided[-1] = 1.0
+
+        ffts = []
+        psd = np.zeros((n_seg // 2 + 1, n_roi), dtype=np.float64)
+        for s0 in starts:
+            seg_c = ts[s0 : s0 + n_seg] - np.mean(ts[s0 : s0 + n_seg], axis=0, keepdims=True)
+            xf = np.fft.rfft(seg_c * win[:, None], axis=0)
+            ffts.append(xf)
+            psd += (xf.real * xf.real + xf.imag * xf.imag) * (sc * onesided[:, None])
+        psd *= 1.0 / float(n_win)
+
+        freqs = np.fft.rfftfreq(n_seg, d=1.0 / fs_f)
+        fmask = (freqs >= float(lo)) & (freqs <= float(hi))
+        sel = psd[fmask, :]
+        tpl = _cauchy_psd_template(freqs[fmask], tf, gamma=gamma)
+        xc = sel - np.mean(sel, axis=0, keepdims=True)
+        yc = tpl - np.mean(tpl, axis=0, keepdims=True)
+        sx = np.maximum(np.sqrt(np.sum(xc * xc, axis=0)), 1e-12)
+        sy = np.maximum(np.sqrt(np.sum(yc * yc, axis=0)), 1e-12)
+        r = np.sum(xc * yc, axis=0) / (sx * sy)
+        loss = float(1.0 - np.mean(r))
+        d_sel = (-1.0 / float(n_roi)) * ((yc / (sx * sy)[None, :]) - (r / (sx * sx))[None, :] * xc)
+
+        d_psd = np.zeros_like(psd)
+        d_psd[fmask, :] = d_sel
+        w_bin = d_psd * ((sc / float(n_win)) * onesided[:, None])
+
+        d_ts = np.zeros_like(ts)
+        for s0, xf in zip(starts, ffts):
+            g_spec = w_bin * xf
+            g_spec[0, :] *= 2.0
+            if is_even and g_spec.shape[0] > 1:
+                g_spec[-1, :] *= 2.0
+            g_seg = np.fft.irfft(g_spec, n=n_seg, axis=0) * float(n_seg) * win[:, None]
+            d_ts[s0 : s0 + n_seg] += g_seg - np.mean(g_seg, axis=0, keepdims=True)
+
+        grad = np.zeros_like(arr)
+        grad[:, 1, :, 0] = d_ts
+        grad[:, 2, :, 0] = -d_ts
+        return loss, grad
+
+    _fn.__name__ = "bipolar_cauchy_psd_pearson"
+    return CustomTarget(fn=_fn, monitor_idx=monitor_idx, weight=weight)
+
+
 def _sweep_jr_freq_map(
     sc: np.ndarray, lengths: np.ndarray, ic_jr: np.ndarray,
     lo: float, hi: float, grid_n: int, seed: int = 7,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Sweep global Jansen-Rit ``(a, b)`` and compute mean regional spectral centroid [4, 16] Hz.
+    """Sweep global Jansen-Rit ``(a, b)`` and compute mean bipolar ``y1 - y2`` spectral centroid [4, 16] Hz.
 
     Uses ``2600 ms`` with ``600 ms`` burn-in (``2000 ms`` post-transient at ``fs = 100 Hz``,
-    ``nperseg = 200``) to match ``run_fig3_regional_jr``'s ``spectral_centroid`` target metric
-    and avoid the ``~3.1 Hz`` startup-transient artifact from zero burn-in.
+    ``nperseg = 200``, ``df = 0.50 Hz``), aligned identically with ``run_fig3_regional_jr``.
     """
     a_vals = np.linspace(lo, hi, grid_n)
     b_vals = np.linspace(lo, hi, grid_n)
@@ -722,24 +835,17 @@ def _sweep_jr_freq_map(
     for idx in range(tavg_all.shape[0]):
         ai = int(np.argmin(np.abs(a_vals - a_seq[idx])))
         bi = int(np.argmin(np.abs(b_vals - b_seq[idx])))
-        y_sub = tavg_all[idx, burn_idx:, 1, :, 0]
-        f_ax, pxx = signal.welch(
-            y_sub - y_sub.mean(axis=0, keepdims=True),
-            fs=100.0,
-            nperseg=min(200, len(y_sub)),
-            axis=0,
-        )
-        band = (f_ax >= 4.0) & (f_ax <= 16.0)
-        denom = np.maximum(np.sum(pxx[band], axis=0), 1e-12)
-        freq_map[bi, ai] = float(np.mean(np.sum(f_ax[band, None] * pxx[band], axis=0) / denom))
+        y_sub = tavg_all[idx, burn_idx:, 1, :, 0] - tavg_all[idx, burn_idx:, 2, :, 0]
+        freq_map[bi, ai] = float(np.mean(_welch_spectral_centroid(y_sub, fs=100.0, lo=4.0, hi=16.0, nperseg=200)))
     return a_vals, b_vals, freq_map
 
 
 def run_fig3_regional_jr(data: Dict[str, object], grid_n: int = 12, n_runs: int = 2, zoom_grid_n: int = 16) -> Dict[str, object]:
     """Run DK-84 regional Jansen-Rit MEG frequency-gradient optimization (N_theta=168).
 
-    Uses ``FeatureTarget('spectral_centroid')`` MSE as a fast differentiable surrogate
-    for the Cauchy-PSD Pearson loss (Eq. 12 of Pille et al., 2026).
+    Uses the Eq. (12) Cauchy-PSD Pearson correlation loss on the bipolar EEG/MEG proxy
+    ``y1 - y2`` (via ``CustomTarget``, mirroring ``PSDPearsonTarget``) with ``n_steps=2600``
+    and ``burn_in_steps=600`` (200 post-burn-in samples, ``df = 0.50 Hz``).
     """
     sc, lengths = data["sc"], data["lengths"]
     n_nodes = sc.shape[0]
@@ -755,21 +861,23 @@ def run_fig3_regional_jr(data: Dict[str, object], grid_n: int = 12, n_runs: int 
     a_runs = np.zeros((n_runs, n_nodes), dtype=np.float64)
     b_runs = np.zeros((n_runs, n_nodes), dtype=np.float64)
     peak_runs = np.zeros((n_runs, n_nodes), dtype=np.float64)
+    psd_r_runs = np.zeros(n_runs, dtype=np.float64)
 
     for r_i in range(n_runs):
         nets = _make_jr_net(sc, lengths, 0.068, 0.068, seed=100 + r_i)
         prob = FitProblem(
             nets,
             targets=[
-                FeatureTarget("spectral_centroid", target_f, voi=1, loss="mse",
-                              options={"fs": 100.0, "welch_nperseg": 200, "lo": 4.0, "hi": 16.0}),
+                _make_bipolar_cauchy_psd_pearson_target(
+                    target_f, fs=100.0, lo=4.0, hi=16.0, gamma=1.0, nperseg=200,
+                ),
             ],
             params=[
                 FitParameter("jr.a", per_node=True, bounds=(0.035, 0.13)),
                 FitParameter("jr.b", per_node=True, bounds=(0.035, 0.13)),
             ],
             monitors=[monitors.SubSample(period=10.0)],
-            n_steps=2200,
+            n_steps=2600,
             burn_in_steps=600,
             initial_states=[ic_jr],
             seed=100 + r_i,
@@ -777,7 +885,10 @@ def run_fig3_regional_jr(data: Dict[str, object], grid_n: int = 12, n_runs: int 
         res_opt = AdamWOptimizer(lr=0.14, max_grad_norm=5.0).run(prob, n_steps=12)
         a_runs[r_i] = np.asarray(res_opt.params["jr.a"], dtype=np.float64).ravel()
         b_runs[r_i] = np.asarray(res_opt.params["jr.b"], dtype=np.float64).ravel()
-        peak_runs[r_i] = np.asarray(prob.targets[0].extract(res_opt.outputs[0][1]), dtype=np.float64).ravel()
+        y_out = np.asarray(res_opt.outputs[0][1], dtype=np.float64)
+        bip = y_out[:, 1, :, 0] - y_out[:, 2, :, 0]
+        peak_runs[r_i] = _welch_spectral_centroid(bip, fs=100.0, lo=4.0, hi=16.0, nperseg=200)
+        psd_r_runs[r_i] = _welch_psd_pearson_r(bip, target_f, fs=100.0, lo=4.0, hi=16.0, nperseg=200, gamma=1.0)
 
     a_mean, a_std = a_runs.mean(axis=0), a_runs.std(axis=0)
     b_mean, b_std = b_runs.mean(axis=0), b_runs.std(axis=0)
@@ -805,6 +916,7 @@ def run_fig3_regional_jr(data: Dict[str, object], grid_n: int = 12, n_runs: int 
         "rs_freq": rs_freq,
         "mae_freq": mae_freq,
         "rmse_freq": rmse_freq,
+        "psd_r_mean": float(psd_r_runs.mean()),
         "rs_a_med": float(np.median(pw_a)) if pw_a else 1.0,
         "rs_b_med": float(np.median(pw_b)) if pw_b else 1.0,
     }
@@ -1102,8 +1214,9 @@ def plot_fig4_connectivity_ei(res: Dict[str, object], data: Dict[str, object]) -
         _plot_full_directed_matrix(fig.add_subplot(gs[r_idx, 1]), info["w_ffi"], tf)
         ax_fc = fig.add_subplot(gs[r_idx, 2])
         im_fc = ax_fc.imshow(_split_fc_matrix(data["emp_fc"], info["fc"]), cmap="cividis", vmin=0.0, vmax=0.9)
-        ax_fc.text(0.76, 0.87, "Tgt", transform=ax_fc.transAxes, fontsize=7.0, color="white", ha="center", fontweight="bold")
-        ax_fc.text(0.22, 0.10, "Est", transform=ax_fc.transAxes, fontsize=7.0, color="white", ha="center", fontweight="bold")
+        _fc_halo4 = [pe.withStroke(linewidth=2.0, foreground="#111827")]
+        ax_fc.text(0.76, 0.87, "Tgt", transform=ax_fc.transAxes, fontsize=7.0, color="white", ha="center", fontweight="bold", path_effects=_fc_halo4)
+        ax_fc.text(0.22, 0.10, "Est", transform=ax_fc.transAxes, fontsize=7.0, color="white", ha="center", fontweight="bold", path_effects=_fc_halo4)
         ax_fc.set_title(tc, fontsize=9.5)
         ax_fc.set_xticks([])
         ax_fc.set_yticks([])
@@ -1169,12 +1282,16 @@ def run_fig5_multimodal_hopf(data: Dict[str, object]) -> Dict[str, object]:
     omega_lo = 2.0 * np.pi * 4.0 / 1000.0
     omega_hi = 2.0 * np.pi * 16.0 / 1000.0
 
+    f_tpl = np.linspace(4.5, 14.5, 101)
+    cauchy_tpl = _cauchy_psd_template(f_tpl, target_f, gamma=1.0)
     prob = FitProblem(
         _make_hopf_net(sc, lengths, omega_init, g_val=0.045, seed=77),
         targets=[
             FeatureTarget("fc_tril", emp_fc[tril], monitor_idx=0, voi=0, loss="pearson", weight=1.0),
-            FeatureTarget("spectral_centroid", target_f, monitor_idx=1, voi=0, loss="mse", weight=0.25,
-                          options={"fs": 100.0, "welch_nperseg": 256, "lo": 4.5, "hi": 14.5}),
+            PSDPearsonTarget(
+                cauchy_tpl, target_freqs=f_tpl, fs=100.0, lo=4.5, hi=14.5,
+                nperseg=256, monitor_idx=1, voi=0, weight=0.25,
+            ),
         ],
         params=[
             FitParameter("sh.a", per_node=True, bounds=(-0.30, 0.25)),
@@ -1194,7 +1311,8 @@ def run_fig5_multimodal_hopf(data: Dict[str, object]) -> Dict[str, object]:
     fc_opt = _compute_fc(bold_ts)
     rho_fc = _safe_pearson(fc_opt[tril], emp_fc[tril])
 
-    peak_est = np.asarray(prob.targets[1].extract(res_opt.outputs[1][1]), dtype=np.float64).ravel()
+    peak_est = _welch_spectral_centroid(neural_ts, fs=100.0, lo=4.5, hi=14.5, nperseg=256)
+    psd_r_mean = _welch_psd_pearson_r(neural_ts, target_f, fs=100.0, lo=4.5, hi=14.5, nperseg=256, gamma=1.0)
     rho_f = _safe_pearson(peak_est, target_f)
     rs_f = float(stats.spearmanr(peak_est, target_f).statistic)
     omega_final_hz = np.asarray(res_opt.params["sh.omega"], dtype=np.float64).ravel() * 1000.0 / (2.0 * np.pi)
@@ -1209,6 +1327,7 @@ def run_fig5_multimodal_hopf(data: Dict[str, object]) -> Dict[str, object]:
         "rho_fc": rho_fc,
         "peak_est": peak_est,
         "target_f": target_f,
+        "psd_r_mean": psd_r_mean,
         "rho_f": rho_f,
         "rs_f": rs_f,
         "domega_mae_hz": domega_mae_hz,
@@ -1258,8 +1377,9 @@ def plot_fig5_multimodal_hopf(res: Dict[str, object], data: Dict[str, object]) -
 
     ax_d = fig.add_subplot(gs[1, 3:])
     im_d = ax_d.imshow(_split_fc_matrix(data["emp_fc"], res["fc_opt"]), cmap="cividis", vmin=0.0, vmax=0.9)
-    ax_d.text(0.76, 0.88, "Target", transform=ax_d.transAxes, fontsize=7.5, color="white", ha="center", fontweight="bold")
-    ax_d.text(0.22, 0.10, "Est.", transform=ax_d.transAxes, fontsize=7.5, color="white", ha="center", fontweight="bold")
+    _fc_halo5 = [pe.withStroke(linewidth=2.2, foreground="#111827")]
+    ax_d.text(0.76, 0.88, "Target", transform=ax_d.transAxes, fontsize=7.5, color="white", ha="center", fontweight="bold", path_effects=_fc_halo5)
+    ax_d.text(0.22, 0.10, "Est.", transform=ax_d.transAxes, fontsize=7.5, color="white", ha="center", fontweight="bold", path_effects=_fc_halo5)
     ax_d.set_xlabel("Region")
     ax_d.set_ylabel("Region")
     ax_d.set_title(rf"d. FC: $\rho_P = {res['rho_fc']:.3f}$ (upper: target, lower: est.)", fontsize=9.2)
@@ -1579,7 +1699,7 @@ def run_fig7_stability_and_delay_ad(data: Dict[str, object]) -> Dict[str, object
         initial_states=[x0_3],
     )
     cv_hist = []
-    res_cv = AdamWOptimizer(lr=0.18).run(
+    res_cv = AdamWOptimizer(lr=0.11, total_steps=25).run(
         prob_cv, n_steps=25, callback=lambda _i, _l, z_c: cv_hist.append(float(np.asarray(prob_cv.params_dict(z_c)["conduction_speed"]).ravel()[0]))
     )
     cv_hist_arr = np.asarray(cv_hist, dtype=np.float64)

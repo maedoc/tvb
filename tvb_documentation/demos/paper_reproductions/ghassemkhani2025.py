@@ -54,7 +54,13 @@ TEN20_BRAINSTORM = (
 )
 ANT_LABELS = ("Fp1", "Fp2", "F3", "F4", "F7", "F8", "Fz")
 POST_LABELS = ("T5", "P3", "Pz", "P4", "T6", "O1", "O2")
-BANDS = {"delta": (1.0, 4.0), "theta": (4.0, 8.0), "alpha": (8.0, 13.0), "beta": (13.0, 30.0)}
+BANDS = {
+    "delta": (1.0, 4.0),
+    "theta": (4.0, 8.0),
+    "alpha": (8.0, 13.0),
+    "beta": (13.0, 30.0),
+    "gamma": (30.0, 45.0),
+}
 
 
 def _group_counts(rows: Sequence[Dict[str, str]]) -> Dict[str, int]:
@@ -201,13 +207,16 @@ def compute_region_metrics(
     segs = [sub_aa[ci, ::step][:lzc_max_samples] for ci in range(sub_aa.shape[0])]
     lzc_vals = [float(complexity.compute_lzc(s)) for s in segs]
     hfd_vals = [float(complexity.compute_higuchi_fd(s, k_max=8)) for s in segs]
+    bp_clean = {k: float(v) for k, v in bp.items()}
+    slowing_ratio = (bp_clean["delta"] + bp_clean["theta"]) / max(bp_clean["alpha"] + bp_clean["beta"], 1e-12)
     return {
         "freqs": freqs,
         "psd": psd_mean,
         "peak_f_hz": peak_f,
         "exponent": float(-slope),
         "offset": float(intercept),
-        "bandpower": {k: float(v) for k, v in bp.items()},
+        "bandpower": bp_clean,
+        "slowing_ratio": float(slowing_ratio),
         "lzc": float(np.mean(lzc_vals)),
         "hfd": float(np.nanmean(hfd_vals)),
     }
@@ -234,6 +243,8 @@ def summarize_group_cohorts(
                 "psd_q75": np.percentile(p_stack, 75.0, axis=0),
                 "items": items,
                 "slow": np.percentile([it["bandpower"]["delta"] + it["bandpower"]["theta"] for it in items], [25, 50, 75]),
+                "slowing_ratio": np.percentile([it["slowing_ratio"] for it in items], [25, 50, 75]),
+                "gamma": np.percentile([it["bandpower"]["gamma"] for it in items], [25, 50, 75]),
                 "peak_f_hz": float(np.median([it["peak_f_hz"] for it in items])),
                 "exponent": float(np.median([it["exponent"] for it in items])),
                 "lzc": np.percentile([it["lzc"] for it in items], [25, 50, 75]),
@@ -399,6 +410,12 @@ def plot_tvb_rostrocaudal_dissociation(
     ad_ant_pf: np.ndarray,
     ftd_post_pf: np.ndarray,
     ftd_ant_pf: np.ndarray,
+    *,
+    ad_post_sem: np.ndarray | None = None,
+    ad_ant_sem: np.ndarray | None = None,
+    ftd_post_sem: np.ndarray | None = None,
+    ftd_ant_sem: np.ndarray | None = None,
+    n_seeds: int = 1,
 ) -> plt.Figure:
     """Plot TVB JansenRit posterior-AD vs. frontal-FTD slowing and double dissociation."""
     groups = ("HC", "AD_post", "FTD_ant")
@@ -438,13 +455,20 @@ def plot_tvb_rostrocaudal_dissociation(
         groups,
         colors,
     )
-    axes[1, 1].plot(severities, ad_post_pf, "o-", color="#e63946", lw=2.0, label="AD_post → Post ch")
-    axes[1, 1].plot(severities, ad_ant_pf, "o--", color="#e63946", lw=1.4, alpha=0.7, label="AD_post → Ant ch")
-    axes[1, 1].plot(severities, ftd_ant_pf, "s-", color="#2a9d8f", lw=2.0, label="FTD_ant → Ant ch")
-    axes[1, 1].plot(severities, ftd_post_pf, "s--", color="#2a9d8f", lw=1.4, alpha=0.7, label="FTD_ant → Post ch")
+    traj_specs = (
+        (ad_post_pf, ad_post_sem, "o-", "#e63946", 2.0, 1.0, "AD_post → Post ch"),
+        (ad_ant_pf, ad_ant_sem, "o--", "#e63946", 1.4, 0.72, "AD_post → Ant ch"),
+        (ftd_ant_pf, ftd_ant_sem, "s-", "#2a9d8f", 2.0, 1.0, "FTD_ant → Ant ch"),
+        (ftd_post_pf, ftd_post_sem, "s--", "#2a9d8f", 1.4, 0.72, "FTD_ant → Post ch"),
+    )
+    for mu, sem, fmt, col, lw, alp, lbl in traj_specs:
+        axes[1, 1].plot(severities, mu, fmt, color=col, lw=lw, alpha=alp, label=lbl)
+        if sem is not None:
+            axes[1, 1].fill_between(severities, mu - sem, mu + sem, color=col, alpha=0.14)
     axes[1, 1].set_xlabel("Synaptic slowing severity s")
     axes[1, 1].set_ylabel("Peak frequency (Hz)")
-    axes[1, 1].set_title("Rostrocaudal Slowing Trajectory")
+    title_suffix = f" (mean ± SEM, {n_seeds} seeds)" if n_seeds > 1 else ""
+    axes[1, 1].set_title(f"Rostrocaudal Slowing Trajectory{title_suffix}", fontsize=10.5)
     axes[1, 1].legend(frameon=False, fontsize=8.0)
     axes[1, 1].grid(alpha=0.3)
     fig.tight_layout()

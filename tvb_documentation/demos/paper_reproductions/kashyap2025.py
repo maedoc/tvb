@@ -168,9 +168,9 @@ def _hemisphere_masks(region_labels: Sequence[str]) -> Tuple[np.ndarray, np.ndar
 
 
 def preprocess_runs(data: Dict[str, object]) -> Dict[str, List[Dict[str, object]]]:
-    """Bandpass-filter (0.008–0.12 Hz), z-score, and differentiate BOLD ROI time series."""
+    """Bandpass-filter (0.008–0.1 Hz, paper Methods), z-score, and spectrally differentiate BOLD ROI series."""
     tr = float(data["tr"])
-    sos = signal.butter(3, [0.008, 0.12], btype="bandpass", fs=1.0 / tr, output="sos")
+    sos = signal.butter(3, [0.008, 0.1], btype="bandpass", fs=1.0 / tr, output="sos")
     out: Dict[str, List[Dict[str, object]]] = {}
     for task, items in data["scans"].items():
         task_runs = []
@@ -179,7 +179,9 @@ def preprocess_runs(data: Dict[str, object]) -> Dict[str, List[Dict[str, object]
             xf = signal.sosfiltfilt(sos, raw - raw.mean(axis=0, keepdims=True), axis=0)
             std = np.maximum(xf.std(axis=0, keepdims=True), 1e-8)
             x = np.clip(xf / std, -3.0, 3.0)
-            dx = estimate_time_derivatives(x, dt=tr, order=4)
+            # Paper "Handling artifacts, noise, and physiological processes": spectral derivative
+            # (fastest option) with the bandpass upper edge as FFT cutoff.
+            dx = estimate_time_derivatives(x, dt=tr, method="spectral", cutoff_freq=0.1)
             task_runs.append({"sid": item["sid"], "x": x, "dx": dx, "events": item["events"]})
         out[task] = task_runs
     return out
@@ -349,28 +351,40 @@ def run_fig1_network_ode_decomposition(
 
 
 def _plot_edge_functions(ax: plt.Axes, xi_p3: Sequence[np.ndarray], masks: Tuple[np.ndarray, np.ndarray, np.ndarray]) -> None:
+    """Fig. 1D-style derivative plot: individual edge functions (subsample) + median per category."""
     intra_m, contra_m, inter_m = masks
     xs = np.linspace(-2.0, 2.0, 120)
     pow_x = np.stack([xs ** p for p in range(1, 4)], axis=1)  # (120, 3)
+    rng = np.random.RandomState(42)
 
-    def _mean_curve(mask: np.ndarray) -> np.ndarray:
-        coeffs = np.array([float(np.mean(w[mask])) for w in xi_p3])
-        return pow_x @ coeffs
+    def _curves(mask: np.ndarray, n_sub: int = 200) -> np.ndarray:
+        idx = np.where(mask)
+        sel = rng.choice(len(idx[0]), size=min(n_sub, len(idx[0])), replace=False)
+        coeffs = np.stack([w[idx][sel] for w in xi_p3], axis=1)  # (n_sel, 3)
+        return pow_x @ coeffs.T  # (120, n_sel)
 
-    y_intra = _mean_curve(intra_m)
-    y_inter = _mean_curve(inter_m)
+    def _median_curve(mask: np.ndarray) -> np.ndarray:
+        idx = np.where(mask)
+        coeffs = np.stack([w[idx] for w in xi_p3], axis=1)  # (n_edges, 3)
+        return pow_x @ np.median(coeffs, axis=0)
+
+    y_intra = _median_curve(intra_m)
+    y_inter = _median_curve(inter_m)
     ax.plot(xs, -0.21 * xs, color="#111827", lw=2.0, ls="--", label="Diagonal (-λx)")
-    ax.plot(xs, _mean_curve(contra_m), color="#1d4ed8", lw=2.2, label="Contralateral")
-    ax.plot(xs, y_intra, color="#059669", lw=2.0, label="Intrahemispheric")
-    ax.plot(xs, y_inter, color="#dc2626", lw=2.0, label="Interhem. (non-contra)")
+    ax.plot(xs, _curves(contra_m), color="#1d4ed8", lw=0.5, alpha=0.10)
+    ax.plot(xs, _curves(intra_m), color="#059669", lw=0.5, alpha=0.06)
+    ax.plot(xs, _curves(inter_m), color="#dc2626", lw=0.5, alpha=0.06)
+    ax.plot(xs, _median_curve(contra_m), color="#1d4ed8", lw=2.2, label="Contralateral (median)")
+    ax.plot(xs, y_intra, color="#059669", lw=2.0, label="Intrahemispheric (median)")
+    ax.plot(xs, y_inter, color="#dc2626", lw=2.0, label="Interhem. (median)")
     ax.axhline(0.0, color="#9ca3af", lw=0.7)
     ax.set_xlabel(r"Neighbor Activity $x_k$ [z]")
-    ax.set_ylabel(r"Mean Edge Function $E(x_k)$")
-    ax.set_title("c. Learned Edge Polynomials (p=3, Fig. 1D)", fontsize=10.0)
+    ax.set_ylabel(r"Edge Function $E(x_k)$")
+    ax.set_title("c. Learned Edge Polynomials (p=3, Fig. 1D; thin = individual edges)", fontsize=9.6)
     ax.legend(fontsize=7.3, loc="upper left", frameon=True)
     ax.grid(alpha=0.25)
 
-    # Zoom inset so flat intrahemispheric / non-contra interhemispheric curves are readable
+    # Zoom inset so flat intrahemispheric / non-contra interhemispheric medians are readable
     ax_in = ax.inset_axes([0.56, 0.56, 0.41, 0.39])
     ax_in.plot(xs, y_intra, color="#059669", lw=1.7)
     ax_in.plot(xs, y_inter, color="#dc2626", lw=1.7)
@@ -508,20 +522,50 @@ def run_fig2_hyperparameter_pareto_and_hrf(
     x_te = np.concatenate([r["x"][4:-4] for r in rest_te], axis=0)
     dx_te = np.concatenate([r["dx"][4:-4] for r in rest_te], axis=0)
 
-    alphas = [40.0, 120.0, 350.0, 900.0, 2200.0]
-    lams = [0.08, 0.14, 0.21, 0.30, 0.40]
-    pareto_sc = np.zeros((len(lams), len(alphas)))
-    pareto_dyn = np.zeros((len(lams), len(alphas)))
+    # Paper Fig. 5A: "models are varied using different sparsity thresholds, as well as
+    # varying the diagonal constraint lambda" (lambda varied -0.06 to -0.4 in magnitude).
+    thrs = [0.0, 0.005, 0.01, 0.02, 0.04]
+    lams = [0.06, 0.10, 0.14, 0.21, 0.30, 0.40]
+    pareto_sc = np.zeros((len(lams), len(thrs)))
+    pareto_dyn = np.zeros((len(lams), len(thrs)))
+    pareto_adj = np.zeros((len(lams), len(thrs)))
+    n_te = x_te.shape[0]
     for li, lam in enumerate(lams):
-        for ai, alpha in enumerate(alphas):
-            xi = fit_constrained_sindy(rest_tr, lam=lam, order=1, alpha=alpha)
+        for ti, thr in enumerate(thrs):
+            xi = fit_constrained_sindy(rest_tr, lam=lam, order=1, alpha=120.0, threshold=thr)
             pred = eval_sindy_rhs(x_te, xi, lam=lam)
-            pareto_sc[li, ai] = _safe_pearson(xi[0][intra_m], sc[intra_m])
-            pareto_dyn[li, ai] = float(np.median(_roi_deriv_corrs(pred, dx_te)))
+            pareto_sc[li, ti] = _safe_pearson(xi[0][intra_m], sc[intra_m])
+            pareto_dyn[li, ti] = float(np.median(_roi_deriv_corrs(pred, dx_te)))
+            # sklearn-style adjusted R^2 per target ROI, k = nonzero coefficients after thresholding
+            ss_res = np.sum((dx_te - pred) ** 2, axis=0)
+            ss_tot = np.maximum(np.sum((dx_te - dx_te.mean(axis=0)) ** 2, axis=0), 1e-12)
+            r2 = 1.0 - ss_res / ss_tot
+            k = (np.abs(xi[0]) > 0.0).sum(axis=1)
+            dof = n_te - k - 1
+            adj = np.where(dof > 0, 1.0 - (1.0 - r2) * (n_te - 1) / np.maximum(dof, 1), -1.0)
+            pareto_adj[li, ti] = float(np.median(adj))
 
-    # Order sweep p=1..5
+    # Paper Methods "Optimization and hyperparameters" selection: adjusted R^2 > 0.1 AND
+    # first-order EC-SC correlation > 0.4. At N = 6 no grid point may satisfy both; then
+    # fall back honestly to the max EC-SC among adjusted-R^2-feasible points.
+    crit_adj = pareto_adj > 0.1
+    crit_ecsc = pareto_sc > 0.4
+    sel_mask = crit_adj & crit_ecsc
+    if sel_mask.any():
+        cand = [tuple(p) for p in np.argwhere(sel_mask)]
+        sel_li, sel_ti = max(cand, key=lambda p: pareto_dyn[p[0], p[1]])
+        sel_note = "paper criteria (adj. R2 > 0.1 and EC-SC r > 0.4)"
+    elif crit_adj.any():
+        cand = [tuple(p) for p in np.argwhere(crit_adj)]
+        sel_li, sel_ti = max(cand, key=lambda p: pareto_sc[p[0], p[1]])
+        sel_note = "max EC-SC among adj. R2 > 0.1 (no point reaches EC-SC r > 0.4 at N=6)"
+    else:
+        sel_li, sel_ti = np.unravel_index(np.argmax(pareto_adj), pareto_adj.shape)
+        sel_note = "max adj. R2 (no point meets the paper criteria at N=6)"
+
+    # Order sweep p=1..7 (paper: "up to the maximum order of seven")
     ord_sc, ord_dyn = [], []
-    for p_ord in range(1, 6):
+    for p_ord in range(1, 8):
         xi_o = fit_constrained_sindy(rest_tr, lam=0.21, order=p_ord, alpha=120.0)
         ord_sc.append(_safe_pearson(xi_o[0][intra_m], sc[intra_m]))
         ord_dyn.append(float(np.median(_roi_deriv_corrs(eval_sindy_rhs(x_te, xi_o, lam=0.21), dx_te))))
@@ -541,9 +585,18 @@ def run_fig2_hyperparameter_pareto_and_hrf(
 
     return {
         "lams": lams,
-        "alphas": alphas,
+        "thrs": thrs,
         "pareto_sc": pareto_sc,
         "pareto_dyn": pareto_dyn,
+        "pareto_adj": pareto_adj,
+        "sel_li": int(sel_li),
+        "sel_ti": int(sel_ti),
+        "sel_note": sel_note,
+        "sel_lam": float(lams[sel_li]),
+        "sel_thr": float(thrs[sel_ti]),
+        "sel_ecsc": float(pareto_sc[sel_li, sel_ti]),
+        "sel_dyn": float(pareto_dyn[sel_li, sel_ti]),
+        "sel_adj": float(pareto_adj[sel_li, sel_ti]),
         "ord_sc": np.asarray(ord_sc),
         "ord_dyn": np.asarray(ord_dyn),
         "t_hrf": t_hrf,
@@ -562,14 +615,34 @@ def plot_fig2_hyperparameter_pareto_and_hrf(res: Dict[str, object]) -> plt.Figur
     for li, lam in enumerate(res["lams"]):
         col = cmap(li / max(len(res["lams"]) - 1, 1))
         axes[0, 0].plot(res["pareto_sc"][li], res["pareto_dyn"][li], "o-", color=col, lw=1.8, ms=6, label=rf"$\lambda={lam:.2f}$")
-    axes[0, 0].scatter([res["pareto_sc"][2, 1]], [res["pareto_dyn"][2, 1]], s=140, facecolors="none", edgecolors="#ec4899", lw=2.2, zorder=6, label="Selected")
+    axes[0, 0].scatter(
+        [res["pareto_sc"][res["sel_li"], res["sel_ti"]]], [res["pareto_dyn"][res["sel_li"], res["sel_ti"]]],
+        s=150, facecolors="none", edgecolors="#ec4899", lw=2.2, zorder=6, label="Selected",
+    )
+    sc_all = np.asarray(res["pareto_sc"], dtype=np.float64)
+    sc_min, sc_max = float(np.min(sc_all)), float(np.max(sc_all))
+    sc_pad = max(0.015 * max(sc_max - sc_min, 1e-3), 0.01)
+    if sc_max >= 0.39:
+        axes[0, 0].axvline(0.4, color="#ec4899", ls=":", lw=1.1, alpha=0.7)
+        axes[0, 0].text(0.403, axes[0, 0].get_ylim()[0] + 0.005, "EC-SC > 0.4", fontsize=6.8, color="#ec4899", rotation=90, va="bottom")
+    else:
+        axes[0, 0].set_xlim(sc_min - sc_pad, sc_max + sc_pad)
+        axes[0, 0].annotate(
+            "Paper criterion:\nEC–SC > 0.4 →\n(off-scale)",
+            xy=(0.985, 0.96), xycoords="axes fraction",
+            ha="right", va="top", fontsize=6.9, color="#be185d",
+            bbox=dict(boxstyle="round,pad=0.25", fc="#fdf2f8", ec="#ec4899", lw=0.8, alpha=0.92),
+        )
     axes[0, 0].set_xlabel(r"Intrahemispheric $p^1$ EC–SC Correlation")
     axes[0, 0].set_ylabel("Held-Out Median ROI Deriv r")
-    axes[0, 0].set_title("a. Pareto Trade-Off (EC vs. Dynamics, Fig. 5A)", fontsize=10.4)
-    axes[0, 0].legend(fontsize=7.6, loc="lower left", ncol=2)
+    axes[0, 0].set_title(
+        f"a. Pareto: threshold × λ (Fig. 5A)\nSelected: λ={res['sel_lam']:.2f}, thr={res['sel_thr']:.3f}",
+        fontsize=9.4,
+    )
+    axes[0, 0].legend(fontsize=7.2, loc="lower right", ncol=2)
     axes[0, 0].grid(alpha=0.25)
 
-    orders = np.arange(1, 6)
+    orders = np.arange(1, 8)
     axes[0, 1].plot(orders, res["ord_dyn"], "o-", color="#1d4ed8", lw=2.0, ms=6, label="Dynamics r (left)")
     axes[0, 1].set_xlabel("Polynomial Order p")
     axes[0, 1].set_ylabel("Held-Out Median ROI Deriv r", color="#1d4ed8")
@@ -581,7 +654,7 @@ def plot_fig2_hyperparameter_pareto_and_hrf(res: Dict[str, object]) -> plt.Figur
     h_b1, l_b1 = ax_t.get_legend_handles_labels()
     axes[0, 1].legend(h_b0 + h_b1, l_b0 + l_b1, fontsize=7.8, loc="center left")
     axes[0, 1].set_xticks(orders)
-    axes[0, 1].set_title("b. Effect of Polynomial Order (Fig. 5B)", fontsize=10.4)
+    axes[0, 1].set_title("b. Effect of Polynomial Order p=1–7 (Fig. 5B)\n(finite-sample N=4 trend may invert the paper's)", fontsize=9.2)
     axes[0, 1].grid(alpha=0.25)
 
     # Overlay Gaussian stimulus pulse used in _simulate_impulse_hrf
@@ -649,6 +722,7 @@ def _collect_loso_trials(
     """Compute LOSO-separated trial trajectories for Unsep, RestBL, TaskBL, and ACM."""
     n_sub = len(runs[task_name])
     rts: List[float] = []
+    subs: List[int] = []
     buckets: Dict[str, List[np.ndarray]] = {k: [] for k in ("unsep", "rest_bl", "task_bl", "acm")}
     d_rest_all: List[np.ndarray] = []
     d_task_all: List[np.ndarray] = []
@@ -666,8 +740,9 @@ def _collect_loso_trials(
             if parsed is None:
                 continue
             rt, sl = parsed
-            xw, dxw = run["x"][sl], run["dx"][sl]
             rts.append(rt)
+            subs.append(ho_i)
+            xw, dxw = run["x"][sl], run["dx"][sl]
             buckets["unsep"].append(xw)
             buckets["rest_bl"].append(_integrate_trial_sep(xw, dxw - nr[sl], tr))
             buckets["task_bl"].append(_integrate_trial_sep(xw, dxw - nt[sl], tr))
@@ -679,6 +754,7 @@ def _collect_loso_trials(
 
     return {
         "rts": np.asarray(rts),
+        "subs": np.asarray(subs, dtype=np.int64),
         "arrays": {k: np.stack(v, axis=0) for k, v in buckets.items()},
         "d_rest": np.stack(d_rest_all, axis=0),
         "d_task": np.stack(d_task_all, axis=0),
@@ -721,12 +797,14 @@ def run_fig3_rest_task_separation_and_rt(
     # Peak ROI time-resolved correlation for WM (selected strictly from unseparated signal)
     c_unsep_2d = wm_unsep_r.reshape(7, -1)
     c_acm_2d = _spatiotemporal_abs_r(wm["arrays"]["acm"], wm["rts"]).reshape(7, -1)
+    c_task_bl_t = _spatiotemporal_abs_r(wm["arrays"]["task_bl"], wm["rts"]).reshape(7, -1)[:, int(np.argmax(c_unsep_2d.max(axis=0)))]
+    c_rest_bl_t = _spatiotemporal_abs_r(wm["arrays"]["rest_bl"], wm["rts"]).reshape(7, -1)[:, int(np.argmax(c_unsep_2d.max(axis=0)))]
     peak_roi = int(np.argmax(c_unsep_2d.max(axis=0)))
 
     # Generalized (c1, c2) sweep on WM (Fig. 2D), evaluated on fixed unseparated top-15 indices
     base_max = float(wm_top["unsep"].mean())
-    c1_vals = np.linspace(-0.5, 2.0, 11)
-    c2_vals = np.linspace(-2.0, 1.0, 13)
+    c1_vals = np.linspace(-1.0, 3.0, 11)
+    c2_vals = np.linspace(-3.0, 1.0, 13)
     delta_grid = np.zeros((len(c1_vals), len(c2_vals)))
     for i, c1 in enumerate(c1_vals):
         for j, c2 in enumerate(c2_vals):
@@ -735,6 +813,30 @@ def run_fig3_rest_task_separation_and_rt(
             inc[:, 1:, :] = np.cumsum(0.5 * (dx_s[:, :-1, :] + dx_s[:, 1:, :]) * float(data["tr"]), axis=1)
             xs = wm["x0"] + inc
             delta_grid[i, j] = float(_spatiotemporal_abs_r(xs, wm["rts"])[wm_idx].mean() - base_max)
+
+    # Compact brain-behaviour decoding analog (Paper Figs. 3B/C): LOSO ridge prediction of RT
+    # from trial windows (Unseparated vs ACM). The paper uses scikit-learn Elastic Net; sklearn
+    # is unavailable in this environment, so closed-form ridge is used and disclosed.
+    def _loso_ridge_r(arr: np.ndarray, rts: np.ndarray, subs: np.ndarray, alpha: float = 50.0) -> float:
+        flat = arr.reshape(len(rts), -1)
+        pred = np.full(len(rts), np.nan)
+        for s in np.unique(subs):
+            te = subs == s
+            tr_ = ~te
+            mu = flat[tr_].mean(axis=0, keepdims=True)
+            sd = np.maximum(flat[tr_].std(axis=0, keepdims=True), 1e-8)
+            z_tr = (flat[tr_] - mu) / sd
+            z_te = (flat[te] - mu) / sd
+            w = np.linalg.solve(z_tr.T @ z_tr + alpha * np.eye(z_tr.shape[1]), z_tr.T @ (rts[tr_] - rts[tr_].mean()))
+            pred[te] = z_te @ w + rts[tr_].mean()
+        return float(_safe_pearson(pred[~np.isnan(pred)], rts[~np.isnan(pred)]))
+
+    enet_r = {
+        "wm": {"unsep": _loso_ridge_r(wm["arrays"]["unsep"], wm["rts"], wm["subs"]),
+               "acm": _loso_ridge_r(wm["arrays"]["acm"], wm["rts"], wm["subs"])},
+        "ss": {"unsep": _loso_ridge_r(ss["arrays"]["unsep"], ss["rts"], ss["subs"]),
+               "acm": _loso_ridge_r(ss["arrays"]["acm"], ss["rts"], ss["subs"])},
+    }
 
     return {
         "cross_mat": cross_mat,
@@ -746,10 +848,13 @@ def run_fig3_rest_task_separation_and_rt(
         "peak_label": data["region_labels"][peak_roi],
         "t_win": np.arange(7) * float(data["tr"]),
         "c_unsep_t": c_unsep_2d[:, peak_roi],
+        "c_task_bl_t": c_task_bl_t,
+        "c_rest_bl_t": c_rest_bl_t,
         "c_acm_t": c_acm_2d[:, peak_roi],
         "c1_vals": c1_vals,
         "c2_vals": c2_vals,
         "delta_grid": delta_grid,
+        "enet_r": enet_r,
     }
 
 
@@ -771,13 +876,15 @@ def plot_fig3_rest_task_separation_and_rt(res: Dict[str, object]) -> plt.Figure:
     axes[0, 0].set_title("a. Cross-Condition ODE Specificity (Fig. 7B)", fontsize=10.3)
     plt.colorbar(im0, ax=axes[0, 0], fraction=0.046, label="Median ROI r")
 
-    # Panel b: Time-resolved |r| with RT on peak WM ROI
+    # Panel b: Time-resolved |r| with RT on peak WM ROI (Unsep, TaskBL, RestBL, ACM — Fig. 2B)
     axes[0, 1].plot(res["t_win"], res["c_unsep_t"], "o--", color="#6b7280", lw=1.8, label="Unseparated")
-    axes[0, 1].plot(res["t_win"], res["c_acm_t"], "s-", color="#7c3aed", lw=2.2, label="ACM (Rest − Task)")
+    axes[0, 1].plot(res["t_win"], res["c_task_bl_t"], "^-", color="#0ea5e9", lw=1.6, label="TaskBL (0, +1)")
+    axes[0, 1].plot(res["t_win"], res["c_rest_bl_t"], "v-", color="#10b981", lw=1.6, label="RestBL (1, 0)")
+    axes[0, 1].plot(res["t_win"], res["c_acm_t"], "s-", color="#7c3aed", lw=2.2, label="ACM (1, -1)")
     axes[0, 1].set_xlabel("Time from Stimulus Onset [s]")
     axes[0, 1].set_ylabel(r"$|r(\mathrm{BOLD}, \mathrm{RT})|$")
     axes[0, 1].set_title(f"b. Peak WM ROI RT Profile ({res['peak_label']}, Fig. 2B)", fontsize=10.3)
-    axes[0, 1].legend(fontsize=8.2, loc="upper right")
+    axes[0, 1].legend(fontsize=7.6, loc="upper right")
     axes[0, 1].grid(alpha=0.25)
 
     # Panel c: Top-15 |r| boxplot across separation frameworks (WM & StopSignal)
@@ -809,9 +916,12 @@ def plot_fig3_rest_task_separation_and_rt(res: Dict[str, object]) -> plt.Figure:
 
     # Panel d: (c1, c2) sweep on WM (Fig. 2D) — Task BL is (c1=0, c2=+1) per Eq. 7
     ext = [res["c2_vals"][0], res["c2_vals"][-1], res["c1_vals"][0], res["c1_vals"][-1]]
-    vmax_d = max(float(np.max(np.abs(res["delta_grid"]))), 0.06)
+    vmax_d = max(float(np.max(np.abs(res["delta_grid"]))), 0.005)
     im3 = axes[1, 1].imshow(res["delta_grid"], origin="lower", extent=ext, aspect="auto", cmap="PuOr_r", vmin=-vmax_d, vmax=vmax_d)
-    axes[1, 1].plot([-2.0, 0.5], [2.0, -0.5], color="#111827", ls="--", lw=1.3, alpha=0.85, label="ACM diagonal (c1+c2=0)")
+    c2_mesh, c1_mesh = np.meshgrid(res["c2_vals"], res["c1_vals"])
+    levels = np.linspace(-vmax_d * 0.75, vmax_d * 0.75, 7)
+    axes[1, 1].contour(c2_mesh, c1_mesh, res["delta_grid"], levels=levels, colors="#1f2937", linewidths=0.45, alpha=0.45)
+    axes[1, 1].plot([-3.0, 1.0], [3.0, -1.0], color="#111827", ls="--", lw=1.3, alpha=0.85, label="ACM diagonal (c1+c2=0)")
     axes[1, 1].scatter([0.0, 1.0, -1.0], [1.0, 0.0, 1.0], c=["#10b981", "#3b82f6", "#7c3aed"], s=75, edgecolor="white", zorder=5)
     halo = [pe.withStroke(linewidth=2.4, foreground="#111827")]
     axes[1, 1].text(0.06, 1.06, "Rest (1, 0)", color="white", fontsize=8.0, fontweight="bold", path_effects=halo)
@@ -821,7 +931,7 @@ def plot_fig3_rest_task_separation_and_rt(res: Dict[str, object]) -> plt.Figure:
     axes[1, 1].set_ylim(res["c1_vals"][0], res["c1_vals"][-1])
     axes[1, 1].set_xlabel(r"$c_2$ (Task weight)")
     axes[1, 1].set_ylabel(r"$c_1$ (Rest weight)")
-    axes[1, 1].set_title(r"d. $\Delta$ Fixed Top-15 RT |r| Sweep (WM, Fig. 2D)", fontsize=10.0)
+    axes[1, 1].set_title(r"d. $\Delta$ Fixed Top-15 RT |r| Sweep (WM, Fig. 2D; paper grid)", fontsize=9.2)
     axes[1, 1].legend(fontsize=7.6, loc="lower left", framealpha=0.85)
     plt.colorbar(im3, ax=axes[1, 1], fraction=0.046, label=r"$\Delta |r|$ vs. Unsep")
 

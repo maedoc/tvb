@@ -31,11 +31,11 @@
 # $$\dot{\tau}_i = r\, f_d(\tau_i) - \lambda_A M_i\, f_m(\tau_i), \qquad
 # \dot{r} = r\,\lambda_H(\bar{\tau}_{\text{nom}} - \langle\tau\rangle).$$
 #
-# > **Kernel Substitution Disclosure**: Paper Eqs. (7)–(8) and (19)–(20) define the OL transient as a
-# > difference of two exponentials $R(t) = (2/\tau_G) e^{-t/\tau_G}(1 - e^{-t/\tau_G})$ ($a_g = 2/\tau_G,
-# > b_g = 1/\tau_G, c_g = 2/\tau_G^2$, peak at $\tau_G \ln 2$). This demo instead integrates a **critically
-# > damped alpha kernel** $G(t) = (q_a/\tau_g^2)\,t\,e^{-t/\tau_g}$ ($a_g = b_g = 1/\tau_g$, peak at $\tau_g$)
-# > for a compact Jordan-block exact propagator (leaving helper `omp_release_coeffs()` unused).
+# > **OL Transient Kernel**: Paper Eqs. (7)–(8) and (19)–(20) define the OL transient as a
+# > difference of two exponentials $G(t) = (2 q_a/\tau_G) e^{-t/\tau_G}(1 - e^{-t/\tau_G})$
+# > ($a_g = 2/\tau_G, b_g = 1/\tau_G$, peak at $\tau_G \ln 2$, integral $q_a$). `_advance_omp_exact_state`
+# > integrates this exact two-exponential kernel analytically using the decay rates returned by
+# > `omp_release_coeffs(0.5 * tau_g, tau_g, q_a)`.
 # >
 # > **TVB Architectural Note (Fixed-Delay Ring Buffer)**: Stock TVB `Simulator` compiles axonal
 # > conduction delays into a fixed integer-step history ring buffer (`Connectivity.tract_lengths / speed / dt`)
@@ -46,9 +46,9 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Pajevic et al. (2023) | This Demo |
 # |---|---|---|
-# | Plasticity equations | `omp1` passive OL-feedback ODEs (two-exp kernel, Eqs. 7–8/19–20) | **Clean-room Python `omp1` implementation** matching `DefaultValues.txt` (critically damped alpha kernel substitution; see note above) |
+# | Plasticity equations | `omp1` passive OL-feedback ODEs (two-exp kernel, Eqs. 7–8/19–20) | **Clean-room Python `omp1` implementation** matching `DefaultValues.txt` (exact two-exponential propagator via `omp_release_coeffs()`) |
 # | Delay convergence | Correlated bundle (*eLife* Fig. 3, `nax=10, nol=5`) | 36 epochs × 10 s showing $\sigma_\tau$ collapse (`cf. Fig. 3`) |
-# | Selective sync | Mixed correlated/uncorrelated bundle (*eLife* Fig. 4) | 5 correlated + 5 uncorrelated axons (`cf. Fig. 4`) |
+# | Selective sync | Mixed correlated/uncorrelated bundle (*eLife* Fig. 4) | 5 correlated + 5 uncorrelated axons, mean ± SD over `n_seeds=5` (`cf. Fig. 4`) |
 # | Robustness sweep | $\tau_g$ × jitter sweep (cf. *eLife* Fig. 3E) | Custom 4×4 $\tau_g \times \sigma_{\text{jit}}$ ratio heatmap |
 # | Network synchrony | Spike-train arrival spread $\sigma_\tau$ | **TVB `Kuramoto`** + epoch-updated `Connectivity.tract_lengths` + `metric_kuramoto_index` |
 
@@ -57,7 +57,7 @@
 #
 # We load the published default parameters from `pajevic/OMPmodel` (`DefaultValues.txt`), then simulate
 # (a) 10 correlated axons myelinated by 5 chained OLs (`taug=30 ms`, `jitter=1 ms`), and
-# (b) a mixed bundle of 5 correlated + 5 uncorrelated axons demonstrating selective delay alignment.
+# (b) a mixed bundle of 5 correlated + 5 uncorrelated axons (averaged over `n_seeds=5`) demonstrating selective delay alignment.
 
 # %%
 import matplotlib.pyplot as plt
@@ -84,8 +84,8 @@ print(
 corr_res = p23.run_omp_experiment(
     n_epochs=36, epoch_s=10.0, taug=active_cfg["taug"], jitter=1.0, mixed=False, seed=42, override=active_cfg
 )
-mixed_res = p23.run_omp_experiment(
-    n_epochs=36, epoch_s=10.0, taug=active_cfg["taug"], jitter=1.0, mixed=True, seed=42, override=active_cfg
+mixed_res = p23.run_omp_mixed_ensemble(
+    n_seeds=5, base_seed=42, n_epochs=36, epoch_s=10.0, taug=active_cfg["taug"], jitter=1.0, override=active_cfg
 )
 
 print(
@@ -95,8 +95,11 @@ print(
     "transient undershoot below taunom=50 ms gradually recovering under lamh homeostasis)"
 )
 print(
-    f"cf. Fig. 4 (mixed 5+5, single seed): corr σ_τ {mixed_res['spread_corr'][0]:.2f} → {mixed_res['spread_corr'][-1]:.2f} ms "
-    f"| uncorr σ_τ {mixed_res['spread_uncorr'][0]:.2f} → {mixed_res['spread_uncorr'][-1]:.2f} ms"
+    f"cf. Fig. 4 (mixed 5+5, mean±SD over n=5 seeds): "
+    f"corr σ_τ {mixed_res['spread_corr'][0]:.2f}±{mixed_res['spread_corr_std'][0]:.2f} → "
+    f"{mixed_res['spread_corr'][-1]:.2f}±{mixed_res['spread_corr_std'][-1]:.2f} ms | "
+    f"uncorr σ_τ {mixed_res['spread_uncorr'][0]:.2f}±{mixed_res['spread_uncorr_std'][0]:.2f} → "
+    f"{mixed_res['spread_uncorr'][-1]:.2f}±{mixed_res['spread_uncorr_std'][-1]:.2f} ms"
 )
 fig_1 = p23.plot_omp_sync_and_selective(corr_res, mixed_res)
 plt.show()

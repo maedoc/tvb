@@ -141,7 +141,8 @@ def sgm_spectrum(
         fi_f = 1.0 / (tau_i * s + 1.0) ** 2
         h_tot = 1.0 if macro_only else _local_htotal(s, fe, fi_f, tau_e, tau_i, gee, gei, gii)
         mat = h_tot * np.linalg.inv(s * eye_n + (1.0 / tau_c) * fe * lap)
-        psd[fi] = float(np.mean(np.linalg.norm(mat, axis=1)) ** 2)
+        # Standard Frobenius spectral power: mean over nodes of sum_j |H_{ij}(s)|^2
+        psd[fi] = float(np.mean(np.sum(np.abs(mat) ** 2, axis=1)))
     return psd
 
 
@@ -252,29 +253,43 @@ def compute_speed_stability_grid(
 
 
 def build_sgm_local_expr_model():
-    """Build a 4-state damped E/I neural-mass ExprModel mirroring SGM (in ms units)."""
+    """Build exact 3rd-order macroscopic SGM ODE + coupled E/I ExprModel (in ms units).
+
+    Implements ``(tau_e d/dt + 1)^2 dx_e/dt = -(x_e - alpha * c_0) / tau_c - g_ee*x_e - g_ei*x_i``
+    together with a damped inhibitory loop ``(x_i, v_i)``. Setting
+    ``g_ee = g_ei = g_ii = 0`` reduces **exactly** to the 3rd-order macroscopic
+    SGM ODE (Verma et al. 2023 Eqs. 1–4, matching ``simulate_dynamic_tracking``).
+    """
     return ExprModel.from_equations(
         name="SgmEI",
-        state_vars=["xe", "ve", "xi", "vi"],
+        state_vars=["xe", "ve", "ae", "xi", "vi"],
         params={
             "tau_e": 15.0,
             "tau_i": 20.0,
-            "g_ee": 0.35,
-            "g_ei": 0.65,
-            "g_ii": 0.35,
+            "tau_c": 12.0,
+            "g_ee": 0.0,
+            "g_ei": 0.0,
+            "g_ii": 0.0,
             "alpha": 0.5,
             "c_drive": 0.0,
         },
         equations={
             "xe": "ve",
-            "ve": "(-2.0 * tau_e * ve - xe - g_ee * xe - g_ei * xi + alpha * c_0 + c_drive) / (tau_e * tau_e)",
+            "ve": "ae",
+            "ae": "(-(xe - alpha * c_0) / tau_c - g_ee * xe - g_ei * xi + c_drive - 2.0 * tau_e * ae - ve) / (tau_e * tau_e)",
             "xi": "vi",
             "vi": "(-2.0 * tau_i * vi - xi + g_ei * xe - g_ii * xi) / (tau_i * tau_i)",
         },
         cvar=[0],
         voi=["xe", "xi"],
-        ranges={"xe": [-1.0, 1.0], "ve": [-0.2, 0.2], "xi": [-1.0, 1.0], "vi": [-0.2, 0.2]},
-        doc="Linearized second-order SGM E/I node matching tau_e, tau_i, g_ee, alpha in ms.",
+        ranges={
+            "xe": [-1.0, 1.0],
+            "ve": [-0.2, 0.2],
+            "ae": [-0.05, 0.05],
+            "xi": [-1.0, 1.0],
+            "vi": [-0.2, 0.2],
+        },
+        doc="Exact 3rd-order macroscopic SGM ODE with optional coupled E/I feedback (ms units).",
     )
 
 
@@ -284,12 +299,14 @@ def tvb_jacobian_stability_map(
     alpha_vals: np.ndarray,
     *,
     tau_i_s: float = 0.020,
+    tau_c_s: float = 0.012,
     g_ee: float = 0.0,
     g_ei: float = 0.0,
     g_ii: float = 0.0,
 ) -> np.ndarray:
     """Compute max Re(lambda) (1/s) using TVB ``LinearizedMoments.network_jacobian``.
 
+    Uses the 5-state exact 3rd-order macroscopic SGM ODE (zero-delay limit).
     Defaults ``g_ee=g_ei=g_ii=0.0`` match the macroscopic SGM dispersion relation
     whose dominant real pole crosses ``0`` at ``alpha_c = 1 / mu_dom``.
     """
@@ -297,7 +314,7 @@ def tvb_jacobian_stability_map(
     model = model_cls()
     model.configure()
     n = adj.shape[0]
-    x_star = np.zeros((4, n, 1), dtype=np.float64)
+    x_star = np.zeros((5, n, 1), dtype=np.float64)
     out = np.zeros((len(tau_e_s_vals), len(alpha_vals)), dtype=np.float64)
     for i, te_s in enumerate(tau_e_s_vals):
         for j, al in enumerate(alpha_vals):
@@ -310,6 +327,7 @@ def tvb_jacobian_stability_map(
                 param_overrides={
                     "tau_e": float(te_s) * 1e3,
                     "tau_i": float(tau_i_s) * 1e3,
+                    "tau_c": float(tau_c_s) * 1e3,
                     "g_ee": float(g_ee),
                     "g_ei": float(g_ei),
                     "g_ii": float(g_ii),
@@ -323,27 +341,28 @@ def tvb_jacobian_stability_map(
 
 
 def compute_trace_metrics(traces: np.ndarray, fs_hz: float) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute peak frequency (Hz) and post-transient log10 envelope growth ratio."""
-    n_runs = traces.shape[0]
+    """Compute node-averaged peak frequency (Hz) and log10 RMS envelope growth ratio.
+
+    Uses spatial RMS and node-averaged Welch PSD (rather than the spatial mean)
+    so zero-mean anti-phase alpha eigenmodes (~9.5–10.2 Hz) are preserved.
+    """
+    n_runs, n_t, _ = traces.shape
     peak_f = np.zeros(n_runs, dtype=np.float64)
     growth = np.zeros(n_runs, dtype=np.float64)
-    n_t = traces.shape[1]
-    # Compare early post-IC response (t ~ 20–300 ms) vs late tail so damped modes show negative growth
     i0 = max(1, int(0.02 * n_t))
     i1 = max(i0 + 4, int(0.25 * n_t))
     i2 = max(i1 + 4, int(0.55 * n_t))
     for idx in range(n_runs):
-        sig = traces[idx].mean(axis=1)
-        sig = sig - sig.mean()
-        w1 = sig[i0:i1]
-        w2 = sig[i2:]
-        rms1 = float(np.sqrt(np.mean(w1 ** 2)) + 1e-12)
-        rms2 = float(np.sqrt(np.mean(w2 ** 2)) + 1e-12)
+        mat = np.clip(traces[idx], -1e6, 1e6)
+        rms1 = float(np.sqrt(np.mean(mat[i0:i1] ** 2)) + 1e-12)
+        rms2 = float(np.sqrt(np.mean(mat[i2:] ** 2)) + 1e-12)
         growth[idx] = float(np.log10(np.clip(rms2 / rms1, 1e-4, 1e4)))
-        nperseg = min(512, max(128, len(sig) // 2))
-        freqs, psd = welch(np.clip(sig, -1e6, 1e6), fs=fs_hz, nperseg=nperseg)
+        seg = mat[i0:] - mat[i0:].mean(axis=0, keepdims=True)
+        nperseg = min(512, max(128, seg.shape[0] // 2))
+        freqs, psd = welch(seg, fs=fs_hz, nperseg=nperseg, axis=0)
+        psd_mean = psd.mean(axis=1)
         mask = (freqs >= 2.0) & (freqs <= 45.0)
-        peak_f[idx] = float(freqs[mask][int(np.argmax(psd[mask]))]) if np.any(mask) else 0.0
+        peak_f[idx] = float(freqs[mask][int(np.argmax(psd_mean[mask]))]) if np.any(mask) else 0.0
     return peak_f, growth
 
 
@@ -407,7 +426,12 @@ def plot_poles_and_phase(
     ext_te = [alpha_vals[0], alpha_vals[-1], tau_e_vals[0] * 1e3, tau_e_vals[-1] * 1e3]
     im1 = axes[0, 1].imshow(max_re_te, origin="lower", aspect="auto", extent=ext_te, cmap="RdBu_r", vmin=-30, vmax=30)
     axes[0, 1].contour(alpha_vals, tau_e_vals * 1e3, max_re_te, levels=[0.0], colors="k", linewidths=1.8)
-    axes[0, 1].set_title(r"Stability Boundary: $(\alpha, \tau_e)$ — max Re($s$)")
+    # Overlay emergent pole frequency (Hz) from freq_te to distinguish 0 Hz DC vs. oscillatory regions
+    cs_f = axes[0, 1].contour(
+        alpha_vals, tau_e_vals * 1e3, freq_te, levels=[2.0, 5.0, 8.0], colors="white", linestyles="--", linewidths=1.0
+    )
+    axes[0, 1].clabel(cs_f, inline=True, fmt="%.0f Hz", fontsize=7.8, colors="white")
+    axes[0, 1].set_title(r"Stability & Pole Freq: $(\alpha, \tau_e)$ — $\mu_{\mathrm{dom}}$")
     axes[0, 1].set_xlabel(r"Macroscopic gain $\alpha$")
     axes[0, 1].set_ylabel(r"$\tau_e$ (ms)")
     fig.colorbar(im1, ax=axes[0, 1], fraction=0.046)
@@ -415,7 +439,7 @@ def plot_poles_and_phase(
     ext_sp = [alpha_vals[0], alpha_vals[-1], speed_vals[0], speed_vals[-1]]
     im2 = axes[1, 0].imshow(max_re_spd, origin="lower", aspect="auto", extent=ext_sp, cmap="RdBu_r", vmin=-30, vmax=30)
     axes[1, 0].contour(alpha_vals, speed_vals, max_re_spd, levels=[0.0], colors="k", linewidths=1.8)
-    axes[1, 0].set_title(r"Delay Stability: $(\alpha, v)$ — Real-Pole (0 Hz) Boundary")
+    axes[1, 0].set_title(r"Delay Stability: $(\alpha, v)$ — $\mu_{\mathrm{dom}}$ Real-Pole (0 Hz)")
     axes[1, 0].set_xlabel(r"Macroscopic gain $\alpha$")
     axes[1, 0].set_ylabel("Conduction speed $v$ (m/s)")
     fig.colorbar(im2, ax=axes[1, 0], fraction=0.046)
@@ -429,7 +453,7 @@ def plot_poles_and_phase(
         colors="k",
         linewidths=1.8,
     )
-    axes[1, 1].set_title(r"TVB LinearizedMoments.network_jacobian max Re($\lambda$)")
+    axes[1, 1].set_title(r"TVB 3rd-Order Jacobian (Zero-Delay Limit) max Re($\lambda$)")
     axes[1, 1].set_xlabel(r"Macroscopic gain $\alpha$")
     axes[1, 1].set_ylabel(r"$\tau_e$ (ms)")
     fig.colorbar(im3, ax=axes[1, 1], fraction=0.046)
@@ -483,12 +507,13 @@ def plot_spectrum_and_sweep(
     )
 
     ax_r = axes[2].twinx()
-    axes[2].plot(t_dyn, x_dyn, color="#1a202c", lw=0.9, label="Mode activity $x(t)$")
-    ax_r.plot(t_dyn, alpha_dyn, color="#c53030", lw=1.8, ls="--", label=r"$\alpha(t)$")
-    axes[2].set_title(r"Dynamic DC Saturation Across $\alpha_c \approx 1.01$ (Real Pole)")
+    l1, = axes[2].plot(t_dyn, x_dyn, color="#1a202c", lw=0.9, label="Mode activity $x(t)$")
+    l2, = ax_r.plot(t_dyn, alpha_dyn, color="#c53030", lw=1.8, ls="--", label=r"Gain $\alpha(t)$")
+    axes[2].set_title(r"Dynamic DC Saturation Across $\alpha_c \approx 1.01$ ($\mu_{\mathrm{dom}}$)")
     axes[2].set_xlabel("Time (s)")
     axes[2].set_ylabel("Mode amplitude")
     ax_r.set_ylabel(r"Gain $\alpha(t)$", color="#c53030")
+    axes[2].legend([l1, l2], [l1.get_label(), l2.get_label()], fontsize=8, loc="upper left", frameon=True)
 
     fig.suptitle(
         "Verma et al. (2023) — Emergent Alpha, Time-Domain Sweep & Dynamic Tracking",

@@ -23,7 +23,8 @@ from typing import Dict, List, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy.io
-from scipy.signal import butter, filtfilt, hilbert
+from scipy.signal import butter, filtfilt, find_peaks, hilbert
+from scipy.spatial import cKDTree
 from tvb.analyzers import complexity, spectral
 from tvb.simulator.models.expr_model import ExprModel
 
@@ -229,45 +230,56 @@ def active_connection_ids(cfg: Dict[str, dict]) -> List[int]:
 
 
 def interpolate_eirs_cfg(
-    cfg_a: Dict[str, dict], cfg_b: Dict[str, dict], frac: float
+    cfg_a: Dict[str, dict], cfg_b: Dict[str, dict], frac: float, mode: str = "geometric"
 ) -> Dict[str, dict]:
-    """Linearly interpolate all numeric EIRS-BG parameters between two states."""
+    """Interpolate all numeric EIRS-BG parameters between two states.
+
+    Uses Eq. (8) geometric interpolation ``P0 * (P1 / P0) ** frac`` by default for
+    same-sign nonzero parameters (falling back to linear for zero or sign-changing
+    values), or pure linear interpolation when ``mode='linear'``.
+    """
     f = float(frac)
     g = 1.0 - f
+
+    def _lerp(a: float, b: float) -> float:
+        if mode == "geometric" and a != 0.0 and b != 0.0 and (a > 0.0) == (b > 0.0):
+            return float(a * ((b / a) ** f))
+        return float(g * a + f * b)
+
     pops = {}
     for pid in cfg_a["pops"]:
         if pid <= 9:
             pops[pid] = {
                 "name": cfg_a["pops"][pid]["name"],
                 **{
-                    k: g * cfg_a["pops"][pid][k] + f * cfg_b["pops"][pid][k]
+                    k: _lerp(cfg_a["pops"][pid][k], cfg_b["pops"][pid][k])
                     for k in ("theta", "sigma", "qmax", "q0")
                 },
             }
         else:
             pops[pid] = {
                 "name": "Stimulus",
-                "mean": g * cfg_a["pops"][pid]["mean"] + f * cfg_b["pops"][pid]["mean"],
-                "std": g * cfg_a["pops"][pid]["std"] + f * cfg_b["pops"][pid]["std"],
+                "mean": _lerp(cfg_a["pops"][pid]["mean"], cfg_b["pops"][pid]["mean"]),
+                "std": _lerp(cfg_a["pops"][pid]["std"], cfg_b["pops"][pid]["std"]),
             }
     dends = {
         c: {
-            "alpha": g * cfg_a["dends"][c]["alpha"] + f * cfg_b["dends"][c]["alpha"],
-            "beta": g * cfg_a["dends"][c]["beta"] + f * cfg_b["dends"][c]["beta"],
+            "alpha": _lerp(cfg_a["dends"][c]["alpha"], cfg_b["dends"][c]["alpha"]),
+            "beta": _lerp(cfg_a["dends"][c]["beta"], cfg_b["dends"][c]["beta"]),
             "scaled": bool(cfg_a["dends"][c].get("scaled", False)),
-            "hsyn": g * cfg_a["dends"][c].get("hsyn", 0.0) + f * cfg_b["dends"][c].get("hsyn", 0.0),
+            "hsyn": _lerp(cfg_a["dends"][c].get("hsyn", 0.0), cfg_b["dends"][c].get("hsyn", 0.0)),
         }
         for c in cfg_a["dends"]
     }
     props = {
         c: {
             "kind": cfg_a["props"][c]["kind"],
-            "tau": g * cfg_a["props"][c]["tau"] + f * cfg_b["props"][c]["tau"],
-            "gamma": g * cfg_a["props"][c]["gamma"] + f * cfg_b["props"][c]["gamma"],
+            "tau": _lerp(cfg_a["props"][c]["tau"], cfg_b["props"][c]["tau"]),
+            "gamma": _lerp(cfg_a["props"][c]["gamma"], cfg_b["props"][c]["gamma"]),
         }
         for c in cfg_a["props"]
     }
-    nus = {c: g * cfg_a["nus"][c] + f * cfg_b["nus"][c] for c in cfg_a["nus"]}
+    nus = {c: _lerp(cfg_a["nus"][c], cfg_b["nus"][c]) for c in cfg_a["nus"]}
     return {"conns": cfg_a["conns"], "pops": pops, "dends": dends, "props": props, "nus": nus}
 
 
@@ -283,16 +295,20 @@ def simulate_exact_eirs_delayed(
     dt_s: float = 0.0005,
     seed: int = 42,
     scale_hsyn: bool = False,
+    noise_scale: float = 1.0,
 ) -> Dict[str, np.ndarray]:
     """Integrate the 31-dendrite delayed EIRS-BG ODEs parsed from ``.conf``.
 
     Notes:
-    - Records signed dendritic sum ``sum(V_dend)`` per population (paper defines LFP as
-      ``sum(|V_dend|)``).
+    - Records both signed dendritic sum ``v_pop = sum(V_dend)`` (used in firing-rate
+      equations) and unsigned LFP proxy ``lfp_pop = sum(|V_dend|)`` (paper LFP definition).
     - ``scale_hsyn=True`` applies Eqs. (4)–(5) peak normalization ``hsyn / eta(alpha, beta)``.
       Default is ``False`` because in this standalone Euler solver uniform ``31.5 / eta``
       attenuates ``GPe→TRN`` (conn. 12) to ``0.16–0.28×``, driving ``TRN`` high and silencing
       ``Relay`` / ``Excitatory`` across all three states (see demo Cell 1).
+    - ``noise_scale`` scales the white-noise stimulus std (``1.0`` = exact ``.conf`` std at
+      ``dt_ref=0.5 ms``; ``sqrt(0.0001/0.0005)≈0.447`` matches ``.conf`` ``Deltat=0.0001``
+      step-noise scaling; ``0.30`` probes the low-noise near-critical regime).
     """
     rng = np.random.default_rng(seed)
     active = active_connection_ids(cfg)
@@ -321,10 +337,11 @@ def simulate_exact_eirs_delayed(
     s_mean, s_std = cfg["pops"][10]["mean"], cfg["pops"][10]["std"]
     # Scale white-noise stimulus amplitude as 1/sqrt(dt_s) (referenced to dt_ref=0.5 ms) so
     # integrated variance dt_s^2 * Var(stim) scales linearly with dt_s (Euler-Maruyama consistency).
-    s_std_eff = s_std * np.sqrt(0.0005 / dt_s)
+    s_std_eff = s_std * float(noise_scale) * np.sqrt(0.0005 / dt_s)
     nsteps = int(t_end_s / dt_s)
     stride = 4
     rec = np.zeros((nsteps // stride, 9), dtype=np.float64)
+    rec_abs = np.zeros((nsteps // stride, 9), dtype=np.float64)
     ptr = 0
     for t in range(nsteps):
         q_del = q_hist[(ptr - lag) % buf, np.minimum(src, 9)].copy()
@@ -343,9 +360,17 @@ def simulate_exact_eirs_delayed(
         ptr = (ptr + 1) % buf
         q_hist[ptr, 1:] = qp
         if t % stride == 0:
+            va = np.zeros(9, dtype=np.float64)
+            np.add.at(va, dst, np.abs(v))
             rec[t // stride] = vp
+            rec_abs[t // stride] = va
     fs_hz = 1.0 / (dt_s * stride)
-    return {"t_s": np.arange(rec.shape[0]) / fs_hz, "v_pop": rec, "fs_hz": np.array([fs_hz])}
+    return {
+        "t_s": np.arange(rec.shape[0]) / fs_hz,
+        "v_pop": rec,
+        "lfp_pop": rec_abs,
+        "fs_hz": np.array([fs_hz]),
+    }
 
 
 def extract_effective_tvb_params(cfg: Dict[str, dict], scale_hsyn: bool = False) -> Dict[str, float]:
@@ -450,37 +475,197 @@ def _bandpass(x: np.ndarray, fs_hz: float, band: Tuple[float, float]) -> np.ndar
     return filtfilt(b, a, x - np.mean(x))
 
 
-def compute_zero_one_k(x: np.ndarray, fs_hz: float, seed: int = 42, n_c: int = 64) -> float:
-    """Simplified Gottwald–Melbourne 0–1 chaos test ``K`` on 1–13 Hz filtered activity.
+def compute_zero_one_k(
+    x: np.ndarray,
+    fs_hz: float,
+    seed: int = 42,
+    n_c: int = 100,
+    sigma: float = 0.5,
+    prom_frac: float = 0.10,
+    method: str = "eq14",
+) -> float:
+    """Modified Gottwald–Melbourne / Dawes–Freeland 0–1 chaos test ``K`` on 1–13 Hz activity.
 
-    Uses 40 Hz uniform downsampling instead of the paper's local-extrema (>10% prominence)
-    discretization and omits the Dawes–Freeland ``sigma * eta_n`` (``sigma=0.5``) noise term
-    from Eq. (14).
+    By default (``method='eq14'``), follows Toker et al. (2024) Eq. (14):
+    - Discretizes the 1–13 Hz bandpass-filtered signal by retaining local maxima and minima
+      with prominence > ``prom_frac`` (10%) of max amplitude.
+    - Adds uniform noise ``sigma * eta_n`` (``sigma=0.5``, ``eta_n ~ U[-0.5, 0.5]``) to ``M_c(n)``.
+    - Uses the median correlation across ``n_c=100`` random frequencies ``c in (pi/5, 4pi/5)``.
     """
-    sig = _bandpass(np.asarray(x, dtype=np.float64), fs_hz, (1.0, 13.0))
-    # 40 Hz downsampling (~3x Nyquist of 13 Hz) avoids oversampling collapse (80 Hz suppressed even white noise to K~0.27)
-    step = max(1, int(round(fs_hz / 40.0)))
-    xs = sig[::step]
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.size < 30 or not np.all(np.isfinite(arr)):
+        return float("nan")
+    sig = _bandpass(arr, fs_hz, (1.0, 13.0))
+    if not np.all(np.isfinite(sig)):
+        return float("nan")
+    if method == "eq14":
+        amp = float(np.max(np.abs(sig)))
+        if not np.isfinite(amp):
+            return float("nan")
+        if amp < 1e-12:
+            return 0.0
+        prom = prom_frac * amp
+        p_max, _ = find_peaks(sig, prominence=prom)
+        p_min, _ = find_peaks(-sig, prominence=prom)
+        ext = np.sort(np.concatenate([p_max, p_min]))
+        if ext.size < 30:
+            return 0.0
+        xs = sig[ext]
+        sig_eff = float(sigma)
+    else:
+        step = max(1, int(round(fs_hz / 40.0)))
+        xs = sig[::step]
+        sig_eff = 0.0
     xs = (xs - xs.mean()) / (xs.std() + 1e-12)
     n = xs.size
-    if n < 40:
+    if n < 30:
         return float("nan")
     rng = np.random.default_rng(seed)
     cs = rng.uniform(np.pi / 5.0, 4.0 * np.pi / 5.0, size=n_c)
     t_idx = np.arange(n, dtype=np.float64)
-    n_cut = max(10, n // 10)
+    n_cut = max(5, n // 10)
     lags = np.arange(1, n_cut + 1, dtype=np.float64)
+    eta = rng.uniform(-0.5, 0.5, size=(n_c, n_cut)) if sig_eff > 0.0 else None
     ks = []
-    for c in cs:
+    for ci, c in enumerate(cs):
         p = np.cumsum(xs * np.cos(t_idx * c))
         q = np.cumsum(xs * np.sin(t_idx * c))
         msd = np.array(
             [np.mean((p[j:] - p[:-j]) ** 2 + (q[j:] - q[:-j]) ** 2) for j in range(1, n_cut + 1)]
         )
+        if eta is not None:
+            msd = msd + sig_eff * eta[ci]
         r = np.corrcoef(lags, msd)[0, 1]
         if np.isfinite(r):
             ks.append(r)
     return float(np.median(ks)) if ks else float("nan")
+
+
+def compute_rosenstein_lle(
+    x: np.ndarray, fs_hz: float, emb_dim: int = 5, lag_ms: float = 25.0, max_step: int = 40
+) -> float:
+    """Finite-time Rosenstein largest Lyapunov exponent estimate (s⁻¹) on 1–13 Hz activity."""
+    sig = _bandpass(np.asarray(x, dtype=np.float64), fs_hz, (1.0, 13.0))
+    step = max(1, int(round(fs_hz / 80.0)))
+    xs = sig[::step]
+    fs_d = fs_hz / step
+    xs = (xs - xs.mean()) / (xs.std() + 1e-12)
+    tau = max(1, int(round(lag_ms * 1e-3 * fs_d)))
+    n_vec = xs.size - (emb_dim - 1) * tau - max_step
+    if n_vec < 60:
+        return float("nan")
+    # Build delay-embedded phase space (cap length for fast deterministic execution)
+    stride = max(1, n_vec // 400)
+    idx_base = np.arange(0, n_vec, stride)
+    mat = np.column_stack([xs[idx_base + k * tau] for k in range(emb_dim)])
+    tree = cKDTree(mat)
+    # Exclude temporally close neighbors (Theiler window ~ 0.25 s)
+    theiler = max(2, int(round(0.25 * fs_d / stride)))
+    k_q = min(mat.shape[0], 2 * theiler + 4)
+    _, nn_idx = tree.query(mat, k=k_q)
+    divs = np.zeros(max_step, dtype=np.float64)
+    counts = np.zeros(max_step, dtype=np.float64)
+    for i in range(mat.shape[0]):
+        j_cand = nn_idx[i]
+        far = j_cand[np.abs(j_cand - i) > theiler]
+        if far.size == 0:
+            continue
+        j = int(far[0])
+        ti = idx_base[i]
+        tj = idx_base[j]
+        for s in range(1, max_step):
+            a = xs[ti + s : ti + s + emb_dim * tau : tau]
+            b = xs[tj + s : tj + s + emb_dim * tau : tau]
+            dist = float(np.linalg.norm(a - b))
+            if dist > 1e-10:
+                divs[s] += np.log(dist)
+                counts[s] += 1.0
+    valid = (np.arange(max_step) >= 1) & (counts > 10)
+    if valid.sum() < 6:
+        return float("nan")
+    t_ax = np.arange(max_step, dtype=np.float64)[valid] / fs_d
+    y_ax = divs[valid] / counts[valid]
+    fit_n = min(12, t_ax.size)
+    slope = np.polyfit(t_ax[:fit_n], y_ax[:fit_n], 1)[0]
+    return float(slope)
+
+
+def compute_symbolic_te(
+    src_ts: np.ndarray,
+    dst_ts: np.ndarray,
+    fs_hz: float,
+    lag_ms: float = 20.0,
+    order: int = 3,
+    tau_s: int = 3,
+    n_surr: int = 20,
+    seed: int = 42,
+) -> float:
+    """Surrogate-corrected symbolic (ordinal-pattern) CFC transfer entropy (bits).
+
+    Computes ``TE(src 1–13 Hz phase → dst 52–104 Hz gamma amplitude)`` minus mean
+    circular-shift surrogate TE to reduce finite-sample and harmonic bias.
+    """
+    src_arr = np.asarray(src_ts, dtype=np.float64)
+    dst_arr = np.asarray(dst_ts, dtype=np.float64)
+    if (
+        src_arr.size == 0
+        or dst_arr.size == 0
+        or not np.all(np.isfinite(src_arr))
+        or not np.all(np.isfinite(dst_arr))
+    ):
+        return float("nan")
+    s_filt = _bandpass(src_arr, fs_hz, (1.0, 13.0))
+    d_filt = _bandpass(dst_arr, fs_hz, (52.0, 104.0))
+    if not np.all(np.isfinite(s_filt)) or not np.all(np.isfinite(d_filt)):
+        return float("nan")
+    s = np.cos(np.angle(hilbert(s_filt)))
+    d = np.abs(hilbert(d_filt))
+    if not np.all(np.isfinite(s)) or not np.all(np.isfinite(d)):
+        return float("nan")
+    step = max(1, int(round(fs_hz / 100.0)))
+    s = s[::step]
+    d = d[::step]
+    lag = max(1, int(round(lag_ms * 1e-3 * (fs_hz / step))))
+
+    def _encode(arr: np.ndarray) -> np.ndarray:
+        n_enc = arr.size - (order - 1) * tau_s
+        idx = np.arange(n_enc)[:, None] + np.arange(order)[None, :] * tau_s
+        w = arr[idx]
+        # Base-2 pairwise order signature (6 unique permutations for order=3)
+        return (
+            (w[:, 0] > w[:, 1]).astype(np.int32) * 4
+            + (w[:, 0] > w[:, 2]).astype(np.int32) * 2
+            + (w[:, 1] > w[:, 2]).astype(np.int32)
+        )
+
+    if s.size <= lag + order * tau_s + 40:
+        return float("nan")
+    sx = _encode(s)
+    dy = _encode(d)
+    n = min(sx.size, dy.size) - lag
+    if n < 50:
+        return float("nan")
+    x_past = sx[:n]
+    y_past = dy[:n]
+    y_next = dy[lag : lag + n]
+
+    def _h_cond(a: np.ndarray, b: np.ndarray) -> float:
+        k = int(b.max()) + 1
+        ja = a * k + b
+        pa = np.bincount(b, minlength=k) / n
+        pab = np.bincount(ja) / n
+        nz = pab > 0
+        b_idx = np.arange(pab.size) % k
+        return float(np.sum(pab[nz] * np.log2(pa[b_idx[nz]] / pab[nz])))
+
+    h_y_yp = _h_cond(y_next, y_past)
+    te_raw = h_y_yp - _h_cond(y_next, y_past * 8 + x_past)
+    if n_surr <= 0:
+        return float(te_raw)
+    rng = np.random.default_rng(seed)
+    shifts = rng.integers(max(10, n // 10), max(11, n - n // 10), size=n_surr)
+    nulls = [h_y_yp - _h_cond(y_next, y_past * 8 + np.roll(x_past, int(sh))) for sh in shifts]
+    return float(te_raw - np.mean(nulls))
 
 
 def _binned_mutual_info(a: np.ndarray, b: np.ndarray, bins: int = 8) -> float:
@@ -529,10 +714,13 @@ def compute_cfc_transfer(
 def evaluate_state_metrics(
     v_e: np.ndarray, v_s: np.ndarray, fs_hz: float, seed: int = 42
 ) -> Dict[str, float]:
-    """Compute K-statistic, surrogate-corrected CFC MI, spectral entropy, and peak freq."""
+    """Compute Eq. (14) K-statistic, Rosenstein LLE, symbolic TE, PAC MI, spectral entropy, peak freq."""
     f, psd = spectral.compute_welch_psd(v_e - np.mean(v_e), fs_hz, nperseg=min(1024, v_e.size))
     return {
-        "k_stat": compute_zero_one_k(v_e, fs_hz, seed=seed),
+        "k_stat": compute_zero_one_k(v_e, fs_hz, seed=seed, n_c=100, sigma=0.5, method="eq14"),
+        "lle": compute_rosenstein_lle(v_e, fs_hz),
+        "t2c_te": compute_symbolic_te(v_s, v_e, fs_hz, seed=seed),
+        "c2t_te": compute_symbolic_te(v_e, v_s, fs_hz, seed=seed + 17),
         "t2c_cfc": compute_cfc_transfer(v_s, v_e, fs_hz, seed=seed),
         "c2t_cfc": compute_cfc_transfer(v_e, v_s, fs_hz, seed=seed + 17),
         "spec_ent": float(complexity.compute_spectral_entropy(v_e - np.mean(v_e), axis=0)),
@@ -548,19 +736,25 @@ def sweep_state_transition(
     t_end_s: float = 20.0,
     dt_s: float = 0.0005,
     seed: int = 42,
+    interp_mode: str = "geometric",
+    use_abs_lfp: bool = True,
+    noise_scale: float = 1.0,
 ) -> Dict[str, np.ndarray]:
-    """Run delayed EIRS-BG interpolation sweep over wake → anesthesia/seizure transitions."""
+    """Run delayed EIRS-BG Eq. (8) interpolation sweep over wake → anesthesia/seizure transitions."""
     n = len(fracs)
-    keys = ("k_stat", "t2c_cfc", "c2t_cfc", "spec_ent", "peak_hz", "ve_std")
+    keys = ("k_stat", "lle", "t2c_te", "c2t_te", "t2c_cfc", "c2t_cfc", "spec_ent", "peak_hz", "ve_std")
     out = {k: np.zeros(n, dtype=np.float64) for k in keys}
     for i, fr in enumerate(fracs):
-        cfg = interpolate_eirs_cfg(cfg_start, cfg_end, float(fr))
-        sim1 = simulate_exact_eirs_delayed(cfg, t_end_s=t_end_s, dt_s=dt_s, seed=seed + i)
+        cfg = interpolate_eirs_cfg(cfg_start, cfg_end, float(fr), mode=interp_mode)
+        sim1 = simulate_exact_eirs_delayed(
+            cfg, t_end_s=t_end_s, dt_s=dt_s, seed=seed + i, noise_scale=noise_scale
+        )
         fs = float(sim1["fs_hz"][0])
         keep = sim1["t_s"] >= 1.5
-        ve1, vs1 = sim1["v_pop"][keep, 0], sim1["v_pop"][keep, 3]
+        arr = sim1["lfp_pop"] if use_abs_lfp else sim1["v_pop"]
+        ve1, vs1 = arr[keep, 0], arr[keep, 3]
         m = evaluate_state_metrics(ve1, vs1, fs, seed=seed + i)
-        for k in ("k_stat", "t2c_cfc", "c2t_cfc", "spec_ent", "peak_hz"):
+        for k in ("k_stat", "lle", "t2c_te", "c2t_te", "t2c_cfc", "c2t_cfc", "spec_ent", "peak_hz"):
             out[k][i] = m[k]
         out["ve_std"][i] = float(np.std(ve1))
     out["frac"] = np.asarray(fracs, dtype=np.float64)
@@ -601,47 +795,76 @@ def plot_criticality_vs_cfc(
     sw_anes: Dict[str, np.ndarray],
     sw_seiz: Dict[str, np.ndarray],
     fig8_ref: Dict[str, np.ndarray],
+    sw_anes_low: Dict[str, np.ndarray] | None = None,
+    sw_seiz_low: Dict[str, np.ndarray] | None = None,
 ) -> plt.Figure:
-    """Compare simulated wake→anesthesia/seizure CFC vs. K-statistic against Fig. 8 data."""
-    fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.5), constrained_layout=True)
+    """Compare simulated wake→anesthesia/seizure CFC vs. Eq. (14) K & LLE against Fig. 8 data."""
+    fig, axes = plt.subplots(2, 3, figsize=(15.0, 7.6), constrained_layout=True)
 
-    # Row 0: Our simulated EIRS-BG sweeps (20 s runs; surrogate-corrected lagged MI)
-    axes[0, 0].scatter(sw_anes["k_stat"], sw_anes["t2c_cfc"], c="#dc2626", s=55, alpha=0.85, label="Wake→Anesthesia")
-    axes[0, 0].scatter(sw_seiz["k_stat"], sw_seiz["t2c_cfc"], c="#2563eb", marker="^", s=55, alpha=0.85, label="Wake→Seizure")
-    axes[0, 0].scatter(sw_anes["k_stat"][0], sw_anes["t2c_cfc"][0], c="#16a34a", marker="*", s=160, zorder=5, label="Wake")
+    # Row 0: Our simulated EIRS-BG sweeps (Eq. 8 geom. interp., sum(|V_dend|), Eq. 14 K, symbolic TE, LLE)
+    a_use = sw_anes_low if sw_anes_low is not None else sw_anes
+    s_use = sw_seiz_low if sw_seiz_low is not None else sw_seiz
+    n_tag = "0.3× σ" if sw_anes_low is not None else "1.0× σ"
+
+    axes[0, 0].scatter(a_use["k_stat"], a_use["t2c_te"], c="#dc2626", s=55, alpha=0.85, label=f"Anesthesia ({n_tag})")
+    axes[0, 0].scatter(s_use["k_stat"], s_use["t2c_te"], c="#2563eb", marker="^", s=55, alpha=0.85, label=f"Seizure ({n_tag})")
+    axes[0, 0].scatter(a_use["k_stat"][0], a_use["t2c_te"][0], c="#16a34a", marker="*", s=165, zorder=5, label="Wake")
+    axes[0, 0].axvline(0.5, color="#16a34a", ls=":", lw=0.9, alpha=0.6)
     axes[0, 0].axhline(0.0, color="#64748b", ls="--", lw=0.8)
-    axes[0, 0].set_title("Simulated (20 s, surr.-corr.): Thalamocortical PAC MI\n(phase 1–13→amp 52–104 Hz, bins=4 − 30-shift null)", fontsize=9.2)
-    axes[0, 0].set_xlabel("0–1 Chaos K-statistic (20 s window, 40 Hz)")
-    axes[0, 0].set_ylabel("Δ Lagged MI (obs − null, nats)")
-    axes[0, 0].legend(fontsize=8)
+    axes[0, 0].set_title(f"Sim (Eq. 14 K, {n_tag}): T→C Symbolic TE\n(sum(|V_dend|), 1–13→52–104 Hz)", fontsize=9.2)
+    axes[0, 0].set_xlabel("Eq. (14) 0–1 Chaos K (extrema + σ=0.5)")
+    axes[0, 0].set_ylabel("Δ Symbolic TE (bits)")
+    axes[0, 0].legend(fontsize=7.6)
     axes[0, 0].grid(alpha=0.25)
 
-    axes[0, 1].scatter(sw_anes["k_stat"], sw_anes["c2t_cfc"], c="#dc2626", s=55, alpha=0.85)
-    axes[0, 1].scatter(sw_seiz["k_stat"], sw_seiz["c2t_cfc"], c="#2563eb", marker="^", s=55, alpha=0.85)
-    axes[0, 1].scatter(sw_anes["k_stat"][0], sw_anes["c2t_cfc"][0], c="#16a34a", marker="*", s=160, zorder=5)
+    axes[0, 1].scatter(a_use["k_stat"], a_use["c2t_te"], c="#dc2626", s=55, alpha=0.85)
+    axes[0, 1].scatter(s_use["k_stat"], s_use["c2t_te"], c="#2563eb", marker="^", s=55, alpha=0.85)
+    axes[0, 1].scatter(a_use["k_stat"][0], a_use["c2t_te"][0], c="#16a34a", marker="*", s=165, zorder=5)
+    axes[0, 1].axvline(0.5, color="#16a34a", ls=":", lw=0.9, alpha=0.6)
     axes[0, 1].axhline(0.0, color="#64748b", ls="--", lw=0.8)
-    axes[0, 1].set_title("Simulated (20 s, surr.-corr.): Corticothalamic PAC MI\n(phase 1–13→amp 52–104 Hz, bins=4 − 30-shift null)", fontsize=9.2)
-    axes[0, 1].set_xlabel("0–1 Chaos K-statistic (20 s window, 40 Hz)")
-    axes[0, 1].set_ylabel("Δ Lagged MI (obs − null, nats)")
+    axes[0, 1].set_title(f"Sim (Eq. 14 K, {n_tag}): C→T Symbolic TE\n(sum(|V_dend|), 1–13→52–104 Hz)", fontsize=9.2)
+    axes[0, 1].set_xlabel("Eq. (14) 0–1 Chaos K (extrema + σ=0.5)")
+    axes[0, 1].set_ylabel("Δ Symbolic TE (bits)")
     axes[0, 1].grid(alpha=0.25)
 
-    # Row 1: Published figure_8_data.mat reference (nftsim; normalized transfer entropy)
+    axes[0, 2].scatter(a_use["lle"], a_use["t2c_te"], c="#dc2626", s=55, alpha=0.85, label="Anesthesia")
+    axes[0, 2].scatter(s_use["lle"], s_use["t2c_te"], c="#2563eb", marker="^", s=55, alpha=0.85, label="Seizure")
+    axes[0, 2].scatter(a_use["lle"][0], a_use["t2c_te"][0], c="#16a34a", marker="*", s=165, zorder=5, label="Wake")
+    axes[0, 2].axvline(0.0, color="#334155", ls=":", lw=0.9)
+    axes[0, 2].axhline(0.0, color="#64748b", ls="--", lw=0.8)
+    axes[0, 2].set_title(f"Sim (Rosenstein LLE, {n_tag}): T→C TE\n(full-noise K shown in stdout)", fontsize=9.2)
+    axes[0, 2].set_xlabel("Est. Largest Lyapunov Exp. (s⁻¹)")
+    axes[0, 2].set_ylabel("Δ Symbolic TE (bits)")
+    axes[0, 2].grid(alpha=0.25)
+
+    # Row 1: Published figure_8_data.mat reference (nftsim; normalized transfer entropy & LLE)
     axes[1, 0].scatter(fig8_ref["simulated_anesthesia_k"], fig8_ref["simulated_anesthesia_thal_to_cort"], c="#dc2626", s=40, alpha=0.75, label="Anesthesia")
     axes[1, 0].scatter(fig8_ref["simulated_seizure_k"], fig8_ref["simulated_seizure_thal_to_cort"], c="#2563eb", marker="^", s=40, alpha=0.75, label="Seizure")
-    axes[1, 0].scatter(fig8_ref["simulated_anesthesia_k"][0], fig8_ref["simulated_anesthesia_thal_to_cort"][0], c="#16a34a", marker="*", s=160, zorder=5, label="Wake")
-    axes[1, 0].set_title("Published Fig. 8 Ref. (nftsim): Thalamocortical TE\n(signed/normalized scale; separate from MI above)", fontsize=9.5)
-    axes[1, 0].set_xlabel("Ref. K-statistic (long nftsim run)")
+    axes[1, 0].scatter(fig8_ref["simulated_anesthesia_k"][0], fig8_ref["simulated_anesthesia_thal_to_cort"][0], c="#16a34a", marker="*", s=165, zorder=5, label="Wake")
+    axes[1, 0].axvline(0.5, color="#16a34a", ls=":", lw=0.9, alpha=0.6)
+    axes[1, 0].set_title("Published Fig. 8 Ref. (nftsim): T→C TE\n(signed/normalized scale)", fontsize=9.2)
+    axes[1, 0].set_xlabel("Ref. K-statistic (nftsim)")
     axes[1, 0].set_ylabel("Ref. normalized TE (signed)")
-    axes[1, 0].legend(fontsize=8)
+    axes[1, 0].legend(fontsize=7.6)
     axes[1, 0].grid(alpha=0.25)
 
     axes[1, 1].scatter(fig8_ref["simulated_anesthesia_k"], fig8_ref["simulated_anesthesia_cort_to_thal"], c="#dc2626", s=40, alpha=0.75)
     axes[1, 1].scatter(fig8_ref["simulated_seizure_k"], fig8_ref["simulated_seizure_cort_to_thal"], c="#2563eb", marker="^", s=40, alpha=0.75)
-    axes[1, 1].scatter(fig8_ref["simulated_anesthesia_k"][0], fig8_ref["simulated_anesthesia_cort_to_thal"][0], c="#16a34a", marker="*", s=160, zorder=5)
-    axes[1, 1].set_title("Published Fig. 8 Ref. (nftsim): Corticothalamic TE\n(signed/normalized scale; separate from MI above)", fontsize=9.5)
-    axes[1, 1].set_xlabel("Ref. K-statistic (long nftsim run)")
+    axes[1, 1].scatter(fig8_ref["simulated_anesthesia_k"][0], fig8_ref["simulated_anesthesia_cort_to_thal"][0], c="#16a34a", marker="*", s=165, zorder=5)
+    axes[1, 1].axvline(0.5, color="#16a34a", ls=":", lw=0.9, alpha=0.6)
+    axes[1, 1].set_title("Published Fig. 8 Ref. (nftsim): C→T TE\n(signed/normalized scale)", fontsize=9.2)
+    axes[1, 1].set_xlabel("Ref. K-statistic (nftsim)")
     axes[1, 1].set_ylabel("Ref. normalized TE (signed)")
     axes[1, 1].grid(alpha=0.25)
 
-    fig.suptitle("Toker et al. (2024) — Edge-of-Chaos Criticality & CFC Transfer (Distinct Demo vs. Ref. Scales)", fontsize=11.5)
+    axes[1, 2].scatter(fig8_ref["simulated_anesthesia_lyap"], fig8_ref["simulated_anesthesia_thal_to_cort"], c="#dc2626", s=40, alpha=0.75)
+    axes[1, 2].scatter(fig8_ref["simulated_seizure_lyap"], fig8_ref["simulated_seizure_thal_to_cort"], c="#2563eb", marker="^", s=40, alpha=0.75)
+    axes[1, 2].scatter(fig8_ref["simulated_anesthesia_lyap"][0], fig8_ref["simulated_anesthesia_thal_to_cort"][0], c="#16a34a", marker="*", s=165, zorder=5)
+    axes[1, 2].axvline(0.0, color="#334155", ls=":", lw=0.9)
+    axes[1, 2].set_title("Published Fig. 8 Ref. (nftsim): LLE vs T→C TE\n(signed/normalized scale)", fontsize=9.2)
+    axes[1, 2].set_xlabel("Ref. Largest Lyapunov Exp.")
+    axes[1, 2].set_ylabel("Ref. normalized TE (signed)")
+    axes[1, 2].grid(alpha=0.25)
+
+    fig.suptitle("Toker et al. (2024) — Edge-of-Chaos Criticality (Eq. 14 K & LLE) vs. CFC Transfer", fontsize=11.5)
     return fig

@@ -30,6 +30,7 @@ from typing import Dict, List, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.signal import butter, detrend, filtfilt
+from tvb.analyzers.fcd import compute_fc
 from tvb.io import read_nifti1
 
 from . import data_utils, neuro_io
@@ -106,20 +107,70 @@ def _preprocess_parcel_ts(ts: np.ndarray, tr_s: float = BOLD_TR_S) -> np.ndarray
     return filtfilt(b, a, out, axis=0)
 
 
+def _diffusion_map_embedding(
+    fc: np.ndarray,
+    *,
+    sparsity: float = 0.90,
+    alpha: float = 0.5,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute normalized diffusion map embedding (t=0, row-wise sparsity, cosine affinity).
+
+    Matches Huang et al. (2024) Methods (BrainSpace defaults: 90% row sparsity, cosine
+    affinity, anisotropic normalization ``alpha=0.5``, diffusion time ``t=0``).
+    Returns ``(evals_desc, g_vecs)`` with trivial constant mode excluded.
+    """
+    n = fc.shape[0]
+    mat = np.nan_to_num(np.asarray(fc, dtype=np.float64).copy(), nan=0.0)
+    # Row-wise thresholding keeping top (1 - sparsity) fraction of entries per row
+    k_keep = max(2, int(np.floor((1.0 - sparsity) * n)))
+    thr = np.partition(mat, -k_keep, axis=1)[:, -k_keep : -k_keep + 1]
+    sp_mat = np.where((mat >= thr) & (mat > 0.0), mat, 0.0)
+    # Cosine affinity shifted to [0, 1] (non-negative kernel for diffusion operator)
+    norms = np.linalg.norm(sp_mat, axis=1, keepdims=True)
+    unit = np.divide(sp_mat, np.maximum(norms, 1e-12), out=np.zeros_like(sp_mat), where=norms > 1e-12)
+    aff = 0.5 * (1.0 + np.clip(unit @ unit.T, -1.0, 1.0))
+    aff = 0.5 * (aff + aff.T)
+    np.fill_diagonal(aff, 0.0)
+    # Fallback to non-negative correlation affinity if sparse matrix collapses
+    if float(aff.sum()) <= 1e-12:
+        aff = np.clip(mat, 0.0, None)
+        np.fill_diagonal(aff, 0.0)
+    # Coifman-Lafon anisotropic normalization: K_alpha = D^-alpha K D^-alpha
+    d = np.maximum(aff.sum(axis=1), 1e-12)
+    d_neg_a = d ** (-alpha)
+    k_a = aff * (d_neg_a[:, None] * d_neg_a[None, :])
+    # Symmetrized Markov operator: S = D_a^-1/2 K_a D_a^-1/2
+    d_a = np.maximum(k_a.sum(axis=1), 1e-12)
+    d_a_inv_sqrt = d_a ** (-0.5)
+    s_mat = k_a * (d_a_inv_sqrt[:, None] * d_a_inv_sqrt[None, :])
+    s_mat = 0.5 * (s_mat + s_mat.T)
+    evals, evecs = np.linalg.eigh(s_mat)
+    # Sort descending and drop the trivial stationary eigenvector (index 0, lambda ~ 1)
+    idx_desc = np.argsort(evals)[::-1]
+    evals_d = np.maximum(evals[idx_desc[1:]], 0.0)
+    evecs_d = evecs[:, idx_desc[1:]] * d_a_inv_sqrt[:, None]
+    # Re-normalize eigenvectors to unit L2 norm for consistent sign/correlation comparisons
+    v_norms = np.maximum(np.linalg.norm(evecs_d, axis=0, keepdims=True), 1e-12)
+    evecs_d = evecs_d / v_norms
+    return evals_d, evecs_d
+
+
 def _compute_gradient_metrics(
     fc: np.ndarray,
     g1_ref: np.ndarray | None = None,
 ) -> Dict[str, object]:
-    """Compute principal FC eigenvector gradient metrics and pole segregation."""
+    """Compute diffusion-map principal gradient metrics and pole segregation."""
     fc_c = np.nan_to_num(fc.copy(), nan=0.0)
     np.fill_diagonal(fc_c, 0.0)
-    evals, evecs = np.linalg.eigh(fc_c)
-    g1 = evecs[:, -1].copy()
+    evals, evecs = _diffusion_map_embedding(fc_c, sparsity=0.90, alpha=0.5)
+    g1 = evecs[:, 0].copy()
     ref = g1 if g1_ref is None else g1_ref
-    if float(np.corrcoef(g1, ref)[0, 1]) < 0.0:
+    if np.std(g1) > 1e-12 and np.std(ref) > 1e-12 and float(np.corrcoef(g1, ref)[0, 1]) < 0.0:
         g1 = -g1
-    ev1 = max(float(evals[-1]), 0.0)
+    ev1 = max(float(evals[0]), 0.0)
     ev_pos_sum = max(float(np.sum(np.maximum(evals, 0.0))), 1e-12)
+    # Diffusion coordinates at t=0 use lambda / (1 - lambda) or sqrt(lambda) scaling;
+    # keep sqrt(lambda) on unit-norm eigenvectors to stay strictly bounded for plotting.
     g1_scaled = g1 * np.sqrt(ev1)
     lo = ref <= float(np.percentile(ref, 33.3))
     hi = ref >= float(np.percentile(ref, 66.7))
@@ -128,6 +179,7 @@ def _compute_gradient_metrics(
     intra_mean = 0.5 * (float(intra_lo.mean()) + float(intra_hi.mean()))
     inter_mean = float(fc_c[np.ix_(lo, hi)].mean())
     iu = np.triu_indices(fc_c.shape[0], k=1)
+    r_awake = float(np.corrcoef(g1, ref)[0, 1]) if (np.std(g1) > 1e-12 and np.std(ref) > 1e-12) else 0.0
     return {
         "fc": fc_c,
         "g1": g1,
@@ -135,10 +187,10 @@ def _compute_gradient_metrics(
         "ev1": ev1,
         "ev1_frac": ev1 / ev_pos_sum,
         "span_scaled": float(np.percentile(g1_scaled, 95) - np.percentile(g1_scaled, 5)),
-        "r_g1_awake": float(np.corrcoef(g1, ref)[0, 1]),
+        "r_g1_awake": r_awake,
         "segregation": intra_mean - inter_mean,
         "mean_abs_fc": float(np.mean(np.abs(fc_c[iu]))),
-        "top_evals": np.maximum(evals[-12:][::-1], 0.0),
+        "top_evals": np.maximum(evals[:12], 0.0),
     }
 
 
@@ -216,7 +268,7 @@ def load_huang2024_data() -> Dict[str, object]:
     for state in STATES:
         ts = _extract_state_rois(vols[state], blocks)
         ts_f = _preprocess_parcel_ts(ts, tr_s=tr_s)
-        fc = np.corrcoef(ts_f.T)
+        fc = compute_fc(ts_f, diag=0.0)
         m = _compute_gradient_metrics(fc, g1_ref=g1_ref)
         if g1_ref is None:
             g1_ref = np.asarray(m["g1"], dtype=np.float64)
@@ -321,8 +373,7 @@ def compute_matched_white_noise_floor(
     for _ in range(max(n_seeds, 1)):
         raw_wn = rng.standard_normal((n_tr, n_nodes))
         wn = _preprocess_parcel_ts(raw_wn, tr_s=tr_s) if n_tr > 21 else detrend(raw_wn, axis=0)
-        wfc = np.corrcoef(wn.T)
-        np.fill_diagonal(wfc, 0.0)
+        wfc = compute_fc(wn, diag=0.0)
         wn_z += np.arctanh(np.clip(wfc, -0.999, 0.999))
     wn_ens = np.tanh(wn_z / max(n_seeds, 1))
     return float(np.mean(np.abs(wn_ens[iu])))
@@ -348,8 +399,7 @@ def analyze_simulated_gradients_multiseed(
         for i in range(n_depth):
             ts = bold_all[i, :, 0, :, 0]
             ts_f = _preprocess_parcel_ts(ts, tr_s=BOLD_TR_S) if ts.shape[0] > 21 else detrend(ts.astype(np.float64), axis=0)
-            fc = np.nan_to_num(np.corrcoef(ts_f.T), nan=0.0)
-            np.fill_diagonal(fc, 0.0)
+            fc = compute_fc(ts_f, diag=0.0)
             fcs_z[i] += np.arctanh(np.clip(fc, -0.999, 0.999))
     fcs_ens = np.tanh(fcs_z / max(n_seeds, 1))
 
@@ -399,7 +449,7 @@ def analyze_simulated_gradients(
         ts = bold_all[i, :, 0, :, 0]
         # Match empirical preprocessing: linear detrend, GSR, and [0.01, 0.1] Hz bandpass.
         ts_f = _preprocess_parcel_ts(ts, tr_s=BOLD_TR_S) if ts.shape[0] > 21 else detrend(ts.astype(np.float64), axis=0)
-        fc = np.corrcoef(ts_f.T)
+        fc = compute_fc(ts_f, diag=0.0)
         m = _compute_gradient_metrics(fc, g1_ref=g1_ref)
         if g1_ref is None:
             g1_ref = np.asarray(m["g1"], dtype=np.float64)
@@ -436,12 +486,23 @@ def plot_empirical_huang2024(emp: Dict[str, object]) -> plt.Figure:
     ax = axes[0, 0]
     order = np.argsort(np.asarray(sm["restawake"]["g1"], dtype=np.float64))
     colors = {"restawake": "#0f766e", "restlight": "#d97706", "restdeep": "#991b1b"}
+    x_idx = np.arange(order.size, dtype=np.float64)
+    bin_w = max(8, min(20, order.size // 12))
     for st in states:
         g = np.asarray(sm[st]["g1_scaled"], dtype=np.float64)[order]
-        ax.plot(g, color=colors[st], alpha=0.85, linewidth=1.2, label=f"{STATE_LABELS[st]} (span={sm[st]['span_scaled']:.2f})")
+        lbl = f"{STATE_LABELS[st]} (span={sm[st]['span_scaled']:.2f})"
+        if st == "restawake":
+            ax.plot(x_idx, g, color=colors[st], alpha=0.95, linewidth=2.0, label=lbl, zorder=4)
+        else:
+            ax.scatter(x_idx, g, s=8, alpha=0.28, color=colors[st], linewidths=0, zorder=2)
+            # Binned mean curve to reveal flattened slope without vertical zig-zags
+            edges = np.arange(0, order.size, bin_w)
+            bx = np.array([x_idx[e : e + bin_w].mean() for e in edges])
+            by = np.array([g[e : e + bin_w].mean() for e in edges])
+            ax.plot(bx, by, color=colors[st], linewidth=2.1, alpha=0.95, label=lbl, zorder=3)
     ax.set_xlabel("Parcels sorted by Awake G1")
-    ax.set_ylabel("Scaled G1 loading")
-    ax.set_title("Principal FC Gradient Across Sedation")
+    ax.set_ylabel("Scaled diffusion G1 loading")
+    ax.set_title("Principal Diffusion Gradient Across Sedation")
     ax.legend(frameon=False, fontsize=8)
     ax.grid(alpha=0.25)
 

@@ -42,7 +42,7 @@
 # |---|---|---|
 # | Connectome | HCP 84-region DK (cortical + subcortical) | TVB bundled `connectivity_68.zip` (symmetrized, row-sum scaled to `24.0` so the downstate→upstate transition aligns with $G \approx 0.56$ at true $\sigma = 0.036$) |
 # | Node model | Montbrió–Pazó–Roxin ($\bar{\eta}=-5, \Delta=1, J=15$, $\sigma \in [0.022, 0.056]$) | `ExprModel.from_equations` matching Eqs. (2)–(4) with stability bounds (`r ∈ [0, 6]`, `V ∈ [-15, 15]`) and TVB `noise.Additive(nsig = 0.5 * σ²)` on `(r, V)` (disclosed: `paper.xml` does not specify `V`-only vs. `(r, V)` noise) |
-# | Parameter sweep | Dense $(G, \sigma)$ grid, 140 trials/node for sPCI | 8×5 $(G, \sigma)$ grid via `nb.sweep(..., device="cpu")` + 6-point `sPCI` slice (3 seeds) |
+# | Parameter sweep | Dense $(G, \sigma)$ grid, 140 trials/node for sPCI | 8×5 $(G, \sigma)$ grid via `nb.sweep(..., device="cpu")` + 7-point `sPCI` slice (5 seeds) |
 # | Empirical validation | 15 subjects TMS-EEG + resting EEG (Sarasso et al., 2015) | **Not bundled**; synthetic multi-seed drug-like regime comparison illustrates Figs. 4–5 linear separability |
 
 # %% [markdown]
@@ -108,7 +108,7 @@ print(f"NetworkSet subnets: {[s.name for s in net_base.subnets]} | sweep params:
 #
 # > **Demo-scale metric caveats**:
 # > - **Cascades AUC**: Averaging spatially across nodes *before* z-scoring and rectifying (`|z(mean_i(r_i(t)))|`) suppresses incoherent noise and restores sensitivity to synchronized coactivation excursions relative to per-node `mean(|z_i|)`.
-# > - **Fluidity (`Var(dFC)`)**: Non-overlapping `Fluidity` agrees with TVB's `compute_fluidity` (which defaults to `exclude_overlap=True`) and reaches a maximum on the `σ = 0.036` slice at `G = 0.57` (`0.0009` vs. `0.0008` at `G = 0.69`).
+# > - **Fluidity (`Var(dFC)`)**: `compute_regime_metrics` delegates directly to TVB's `tvb.analyzers.complexity.compute_fluidity` (which defaults to `exclude_overlap=True`). On a single seed, `Fluidity` can fluctuate near the transition `G = 0.51–0.69`; averaging the `(G, σ)` grid over **3 seeds** stabilizes the transition maps in Figs. 3B–F.
 # > - **Noise placement**: `paper.xml` does not specify whether additive white noise enters `V` only or both `(r, V)`; applying equal `σ` to `(r, V)` enables spontaneous down→up excursions near `G = 0.52–0.57` at the paper's `σ = 0.036`.
 
 # %%
@@ -119,28 +119,33 @@ ic0 = br.make_downstate_ic(w.shape[0])
 n_steps, m_period, burn_in = 42000, 30, 450
 dt = 0.005
 
-sw = nb.sweep(
-    net_base,
-    n_steps,
-    params={"ctx.intra.a": g_vals, "ctx.noise_scale": noise_scales},
-    grid=True,
-    initial_states=[ic0],
-    monitor_period=m_period,
-    device="cpu",
-)
-# sw.tavg["ctx"] has shape (len(g_vals) * len(sig_vals), T, 2, N, 1) with voi = ("r", "V")
-traces = np.asarray(sw.tavg["ctx"][:, burn_in:, 0, :, 0], dtype=np.float64)
-v_traces = np.asarray(sw.tavg["ctx"][:, burn_in:, 1, :, 0], dtype=np.float64)
-t_arr = (np.arange(traces.shape[1], dtype=np.float64) + burn_in) * (dt * m_period)
-
+grid_seeds = (42, 43, 44)
 keys = ("cascades_auc", "gap", "lzc", "repertoire", "fluidity_var", "fluidity_tvb")
 grids = {k: np.zeros((len(sig_vals), len(g_vals)), dtype=np.float64) for k in keys}
-for idx in range(len(g_vals) * len(sig_vals)):
-    gi = idx // len(sig_vals)
-    si = idx % len(sig_vals)
-    m = br.compute_regime_metrics(traces[idx], v_tn=v_traces[idx], dt_sample=dt * m_period)
-    for k in keys:
-        grids[k][si, gi] = m[k]
+for sd in grid_seeds:
+    sw_s = nb.sweep(
+        net_base,
+        n_steps,
+        params={"ctx.intra.a": g_vals, "ctx.noise_scale": noise_scales},
+        grid=True,
+        initial_states=[ic0],
+        monitor_period=m_period,
+        seed=sd,
+        n_workers=4,
+        device="cpu",
+    )
+    if sd == grid_seeds[0]:
+        traces = np.asarray(sw_s.tavg["ctx"][:, burn_in:, 0, :, 0], dtype=np.float64)
+        v_traces = np.asarray(sw_s.tavg["ctx"][:, burn_in:, 1, :, 0], dtype=np.float64)
+        t_arr = (np.arange(traces.shape[1], dtype=np.float64) + burn_in) * (dt * m_period)
+    r_sd = np.asarray(sw_s.tavg["ctx"][:, burn_in:, 0, :, 0], dtype=np.float64)
+    v_sd = np.asarray(sw_s.tavg["ctx"][:, burn_in:, 1, :, 0], dtype=np.float64)
+    for idx in range(len(g_vals) * len(sig_vals)):
+        gi = idx // len(sig_vals)
+        si = idx % len(sig_vals)
+        m = br.compute_regime_metrics(r_sd[idx], v_tn=v_sd[idx], dt_sample=dt * m_period)
+        for k in keys:
+            grids[k][si, gi] += m[k] / len(grid_seeds)
 
 mid_s = 2  # sigma = 0.036 (nsig = 6.48e-4)
 print(f"Grid finite: {bool(np.all(np.isfinite(traces)))} | shape: {traces.shape}")
@@ -175,19 +180,24 @@ plt.show()
 #
 # We apply a brief single-pulse current (`mosaic.single_pulse_stim`) to cortical region 10 (`V` variable) and compare post-stimulus Lempel–Ziv complexity against an identical-seed unstimulated baseline (`sPCI = LZ_stim / LZ_baseline`).
 #
-# > **Consistent sPCI formula**: At weak coupling (`G = 0.27–0.48`) and saturated upstate (`G = 0.65`), baseline activity is nearly constant (`LZ_base < 0.05`), so the ratio `LZ_stim / LZ_base` is undefined/inflated. `compute_spci_ratio` delivers the pulse **after burn-in (`stim_onset = 80.0`, `resp_window = 40.0`, `sim_len = 140.0`)** and masks points with `LZ_base < 0.05` as `NaN` (plotted with hollow markers) while printing the ratio-of-means (`raw`) and additive diagnostic separately. Each point is averaged over **3 matched seeds** (`42, 43, 44`).
+# > **Consistent sPCI formula**: At weak coupling (`G = 0.27–0.48`) and saturated upstate (`G = 0.65`), baseline activity is nearly constant (`LZ_base < 0.05`), so the ratio `LZ_stim / LZ_base` is undefined/inflated. `compute_spci_ratio` delivers the pulse **after burn-in (`stim_onset = 80.0`, `resp_window = 40.0`, `sim_len = 140.0`)** and masks points with `LZ_base < 0.05` as `NaN` (plotted with hollow markers). Each point runs **5 matched seeds** (`42–46`); when only a subset survives `LZ_base >= 0.05`, `LZ_base`, `LZ_stim`, and `sPCI` are all averaged over that **same valid seed subset** and `n_valid/n_seeds` is reported explicitly (with all-seed averages shown separately when they differ).
 
 # %%
-g_spci = np.array([0.27, 0.48, 0.54, 0.56, 0.58, 0.65])
+g_spci = np.array([0.27, 0.48, 0.54, 0.56, 0.58, 0.60, 0.65])
 spci_out = [
     br.compute_spci_ratio_multiseed(
-        sc, g=float(gv), seeds=(42, 43, 44), nsig_r=nsig_base, nsig_v=nsig_base, stim_node=10, stim_amp=2.5
+        sc, g=float(gv), seeds=(42, 43, 44, 45, 46), nsig_r=nsig_base, nsig_v=nsig_base, stim_node=10, stim_amp=2.5
     )
     for gv in g_spci
 ]
 spci_vals = np.array([r["spci"] for r in spci_out], dtype=np.float64)
 for gv, res in zip(g_spci, spci_out):
-    guard = f" [MASKED LZ_base<0.05; raw={res['spci_raw']:.3f}, add={res['spci_additive']:.3f}]" if res["spci_guarded"] else f" [ratio-of-means={res['spci_raw']:.3f}]"
+    nv, ns = res["n_valid"], res["n_seeds"]
+    if res["spci_guarded"]:
+        guard = f" [MASKED n_valid={nv}/{ns}; all-seed LZ_base={res['lz_base_all']:.3f}, add={res['spci_additive']:.3f}]"
+    else:
+        sub_note = f" (all-seed LZ_base={res['lz_base_all']:.3f})" if nv < ns else ""
+        guard = f" [n_valid={nv}/{ns}, ratio-of-valid-means={res['spci_raw']:.3f}{sub_note}]"
     sp_str = f"{res['spci']:.3f}" if np.isfinite(res["spci"]) else "NaN"
     print(f"G={gv:.2f}: LZ_base={res['lz_base']:.3f} | LZ_stim={res['lz_stim']:.3f} | sPCI={sp_str} (±{res['spci_sem']:.3f}){guard}")
 

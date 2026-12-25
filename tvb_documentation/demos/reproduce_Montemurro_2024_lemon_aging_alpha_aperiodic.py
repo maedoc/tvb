@@ -40,8 +40,9 @@
 # | Aspect | Montemurro et al. (2024) | This Demo |
 # |---|---|---|
 # | Cohort | LEMON (`N=179` young & older adults) | Full `META_File_IDs_...csv` age counts + **3-subj/group EC mini-cohort** (`Young`: `sub-010003,17,22`, `Older`: `sub-010002,04,06`; first 60 s) |
-# | Spectral parameterization | `specparam` / `FOOOF` aperiodic + IAPF | Alpha-excluded (`7–13 Hz` masked) log-log `1/f` fit (`R²` reported) compared with raw `spectral.detrend_one_over_f` (`5–40 Hz`, avoiding `<5 Hz` high-pass/ICA flat shoulder) |
-# | Mechanistic TVB extension | Empirical aging & education analysis | Whole-brain `JansenRit` (DK-68, baseline `b=0.062` vs. default `0.05`) 2D `(b, B)` sweep + `cv` control (`a=0.45` weak coupling disclosed) |
+# | Spectral parameterization | `specparam` / `FOOOF` aperiodic + IAPF | **Alpha + beta masked (`7–13, 13–28 Hz`) + `peak_z=1.0`** `spectral.detrend_one_over_f` (`5–40 Hz`, plus `3–40 Hz` range check) |
+# | Mechanistic TVB extension | Empirical aging & education analysis | Whole-brain `JansenRit` (DK-68, baseline `b=0.062`) 2D `(b, B)` sweep (`3–15 Hz` IAPF band) + weak (`a=0.45`) vs. **strong (`a=10.0`)** `cv` control |
+# | Education covariate | Headline aging moderator | Parsed & printed per participant (full `META_LEMON.csv` education counts + mini-cohort age–education confound explicitly disclosed) |
 # | Note on individual variability | Group-level IAPF slows with age | 3-subj/group medians ± IQRs dampen single-subject exceptions (still illustrative, not inferential) |
 
 # %% [markdown]
@@ -68,20 +69,32 @@ from paper_reproductions import montemurro2024 as m24
 
 ds = m24.load_montemurro2024_dataset(max_seconds=60.0, seed=42)
 emp_sum = m24.summarize_lemon_groups(ds["groups"])
-print(f"Synthetic fallback: {ds['is_synthetic']} | META summary: {ds['meta_summary']}")
+print(
+    f"Synthetic fallback: {ds['is_synthetic']} | Full META: "
+    f"Young={ds['meta_summary']['young']}, Older={ds['meta_summary']['older']} (total={ds['meta_summary']['total']})"
+)
+if ds["meta_summary"].get("older_edu"):
+    print(f"  Full META Older Education: {ds['meta_summary']['older_edu']}")
+    print(f"  Full META Young Education: {ds['meta_summary']['young_edu']}")
 for label in ("Young", "Older"):
     s = emp_sum[label]
     print(
-        f"  {label:5s} (n={s['n']}): α-excl 1/f χ={s['exponent'][1]:.2f} "
+        f"  {label:5s} (n={s['n']}): αβ-masked 1/f χ(5-40)={s['exponent'][1]:.2f} "
         f"[{s['exponent'][0]:.2f}, {s['exponent'][2]:.2f}] (R²={s['fit_r2']:.2f}) | "
-        f"off={s['offset'][1]:.2f} | med IAPF_per={s['iapf_periodic'][1]:.2f} Hz "
-        f"[{s['iapf_periodic'][0]:.2f}, {s['iapf_periodic'][2]:.2f}]"
+        f"χ(3-40)={s['exponent_3_40'][1]:.2f} (R²={s['fit_r2_3_40']:.2f}) | "
+        f"med IAPF_per={s['iapf_periodic'][1]:.2f} Hz [{s['iapf_periodic'][0]:.2f}, {s['iapf_periodic'][2]:.2f}]"
     )
     for rec, it in zip(ds["groups"][label], s["items"]):
         print(
-            f"      {rec['sid']}: χ_excl={it['exponent']:.2f} (vs raw_tvb={it['exponent_tvb_raw']:.2f}), "
-            f"R²={it['fit_r2']:.2f}, IAPF_per={it['iapf_periodic']:.2f} Hz"
+            f"      {rec['sid']} | Age={rec['age']} | Edu={rec['education']} | Sex={rec.get('gender','n/a')} | "
+            f"χ_5-40={it['exponent']:.2f} (raw={it['exponent_tvb_raw']:.2f}, R²={it['fit_r2']:.2f}) | "
+            f"χ_3-40={it['exponent_3_40']:.2f} (R²={it['fit_r2_3_40']:.2f}) | IAPF_per={it['iapf_periodic']:.2f} Hz"
         )
+print(
+    "  NOTE (confound disclosure): In this 6-subject mini-cohort, Education is 100% confounded "
+    "with Age (3/3 Young = Gymnasium, 3/3 Older = Realschule) and Sex (3/3 Older = female); "
+    "independent moderation tests require the full LEMON cohort (Older includes Gymnasium & Realschule)."
+)
 
 fig_emp = m24.plot_empirical_lemon(emp_sum, ds["meta_summary"], is_synthetic=bool(ds["is_synthetic"]))
 plt.show()
@@ -111,7 +124,7 @@ eeg_mon = monitors.EEG.from_region_gain(
 )
 
 
-def make_jr_network(cv_m_s: float = 10.0) -> NetworkSet:
+def make_jr_network(cv_m_s: float = 10.0, coupling_a: float = 0.45) -> NetworkSet:
     jr = models.JansenRit(
         A=np.full(n_nodes, 3.25),
         B=np.full(n_nodes, 22.0),
@@ -139,7 +152,7 @@ def make_jr_network(cv_m_s: float = 10.0) -> NetworkSet:
             weights=w_sc,
             lengths=lengths_mm,
             cv=cv_m_s,
-            coupling=SigmoidalJansenRit(a=0.45),
+            coupling=SigmoidalJansenRit(a=coupling_a),
         )
     ]
     return NetworkSet(subnets=[sn]).configure()
@@ -169,7 +182,9 @@ iapf_grid = np.zeros_like(exp_grid)
 for i in range(len(b_vals)):
     for j in range(len(B_vals)):
         k = i * len(B_vals) + j
-        m = m24.analyze_aperiodic_and_alpha(eeg_g[k].T, fs_sim, ch_1020, m24.POST_LABELS, alpha_band=(5.0, 15.0))
+        m = m24.analyze_aperiodic_and_alpha(
+            eeg_g[k].T, fs_sim, ch_1020, m24.POST_LABELS, alpha_band=(3.0, 15.0)
+        )
         exp_grid[i, j] = m["exponent"]
         iapf_grid[i, j] = m["iapf_raw"]
 
@@ -181,34 +196,50 @@ print(
 )
 
 # %% [markdown]
-# ## 3. Conduction-Velocity Control Sweep (Axonal Delay vs. Local Synaptic Balance)
+# ## 3. Conduction-Velocity Control Sweep (Weak `a=0.45` vs. Strong `a=10.0` Coupling)
 #
-# Varying long-range axonal conduction velocity $v \in [2, 4, 7, 10, 14]\,\mathrm{m/s}$ checks
-# whether macroscopic delay prolongation shifts IAPF or `1/f χ`. **Important caveat:** because this
-# sweep runs with weak inter-regional coupling (`SigmoidalJansenRit(a=0.45)` on max-normalized DK-68
-# weights, `mean |Δy| ≈ 0.02` vs `std ≈ 6.30`), delay invariance holds *in this weakly coupled
-# regime* rather than universally across strongly coupled cortical networks. (Baseline `b = 0.062`
-# is used rather than TVB default `0.05 ms^-1` to place baseline oscillations in the alpha band.)
+# Varying long-range axonal conduction velocity $v \in [2, 4, 7, 10, 14]\,\mathrm{m/s}$ under
+# **both** weak coupling (`SigmoidalJansenRit(a=0.45)`) and strong coupling (`a=10.0`) shows
+# that both regimes exhibit weak delay sensitivity here: weak coupling is essentially invariant
+# (`IAPF = 9.05 Hz`, `χ = 1.96–1.97`), while strong coupling produces only modest shifts
+# (`IAPF: 9.09 -> 9.07 Hz`, Δ = `0.02 Hz`; `χ: 1.90 -> 1.96`, Δ = `0.06`).
 
 # %%
 cv_vals = np.array([2.0, 4.0, 7.0, 10.0, 14.0], dtype=np.float64)
 cv_iapf = np.zeros(len(cv_vals), dtype=np.float64)
 cv_exp = np.zeros(len(cv_vals), dtype=np.float64)
+cv_iapf_strong = np.zeros(len(cv_vals), dtype=np.float64)
+cv_exp_strong = np.zeros(len(cv_vals), dtype=np.float64)
 for idx, cv in enumerate(cv_vals):
-    sw_cv = nb.sweep(
-        make_jr_network(cv_m_s=float(cv)),
+    sw_w = nb.sweep(
+        make_jr_network(cv_m_s=float(cv), coupling_a=0.45),
         simulation_length=10000.0,
         burn_in_ms=2000.0,
         monitor_period_ms=4.0,
         seeds=[42],
         device="cpu",
     )
-    sc = np.asarray(sw_cv.tavg["ctx"], dtype=np.float64)
-    ec = (sc[0, :, 0, :, 0] - sc[0, :, 1, :, 0]) @ eeg_mon.gain.T
-    mc = m24.analyze_aperiodic_and_alpha(ec.T, fs_sim, ch_1020, m24.POST_LABELS, alpha_band=(5.0, 15.0))
-    cv_iapf[idx] = mc["iapf_raw"]
-    cv_exp[idx] = mc["exponent"]
-    print(f"  cv={cv:4.1f} m/s -> IAPF={cv_iapf[idx]:.2f} Hz | 1/f χ={cv_exp[idx]:.2f}")
+    sw_s = nb.sweep(
+        make_jr_network(cv_m_s=float(cv), coupling_a=10.0),
+        simulation_length=10000.0,
+        burn_in_ms=2000.0,
+        monitor_period_ms=4.0,
+        seeds=[42],
+        device="cpu",
+    )
+    ec_w = (np.asarray(sw_w.tavg["ctx"], dtype=np.float64)[0, :, 0, :, 0] - np.asarray(sw_w.tavg["ctx"], dtype=np.float64)[0, :, 1, :, 0]) @ eeg_mon.gain.T
+    ec_s = (np.asarray(sw_s.tavg["ctx"], dtype=np.float64)[0, :, 0, :, 0] - np.asarray(sw_s.tavg["ctx"], dtype=np.float64)[0, :, 1, :, 0]) @ eeg_mon.gain.T
+    mc_w = m24.analyze_aperiodic_and_alpha(ec_w.T, fs_sim, ch_1020, m24.POST_LABELS, alpha_band=(3.0, 15.0))
+    mc_s = m24.analyze_aperiodic_and_alpha(ec_s.T, fs_sim, ch_1020, m24.POST_LABELS, alpha_band=(3.0, 15.0))
+    cv_iapf[idx], cv_exp[idx] = mc_w["iapf_raw"], mc_w["exponent"]
+    cv_iapf_strong[idx], cv_exp_strong[idx] = mc_s["iapf_raw"], mc_s["exponent"]
+    print(
+        f"  cv={cv:4.1f} m/s | weak(a=0.45): IAPF={cv_iapf[idx]:.2f} Hz, χ={cv_exp[idx]:.2f} "
+        f"| strong(a=10.0): IAPF={cv_iapf_strong[idx]:.2f} Hz, χ={cv_exp_strong[idx]:.2f}"
+    )
 
-fig_tvb = m24.plot_tvb_aging_manifold(b_vals, B_vals, exp_grid, iapf_grid, cv_vals, cv_iapf, cv_exp)
+fig_tvb = m24.plot_tvb_aging_manifold(
+    b_vals, B_vals, exp_grid, iapf_grid, cv_vals, cv_iapf, cv_exp,
+    cv_iapf_strong=cv_iapf_strong, cv_exp_strong=cv_exp_strong,
+)
 plt.show()

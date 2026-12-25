@@ -23,7 +23,7 @@
 #
 # **Open Data Citation**: Because raw Human Connectome Project (HCP) scans are under restricted access, this demo streams and Desikan–Killiany (84-region; Desikan et al., 2006) parcellates open-access **OpenNeuro `ds002790` (AOMIC-PIOP2)** fMRI data (Snoek et al., 2021), paired with the normative DK-84 structural connectome (EBRAINS DOI: [10.25493/7T29-SSP](https://doi.org/10.25493/7T29-SSP)).
 #
-# > **Data-Scale & Preprocessing Caveat**: Kashyap et al. (2025) trained group ODEs on `N = 447` Rest and `N = 1,013–1,032` Task HCP scans sampled at `TR = 0.72 s` and differentiated with spectral derivatives. Here we run the same native TVB workflow on a compact **6-subject** OpenNeuro subset (`sub-0001`–`sub-0006` × Rest, WM, Stop-Signal) at **`TR = 2.0 s`**, bandpass-filtered `[0.008, 0.12] Hz`, z-scored and clipped to `[-3, 3]`, and differentiated via `estimate_time_derivatives(..., order=4)`. Paper Methods approximate the SPM HRF decay as **`-0.22`** and paper Fig. 5A (p. 14) itself selects **`-0.21`** (matching this demo's grid choice `0.21` from `[0.08, 0.14, 0.21, 0.30, 0.40]`). **Paper Figs. 3–4** (large-cohort HCP localization maps) are omitted due to `N = 6`.
+# > **Data-Scale & Preprocessing Caveat**: Kashyap et al. (2025) trained group ODEs on `N = 447` Rest and `N = 1,013–1,032` Task HCP scans sampled at `TR = 0.72 s` and differentiated with **spectral derivatives** (Methods, "Handling artifacts, noise, and physiological processes"). Here we run the same native TVB workflow on a compact **6-subject** OpenNeuro subset (`sub-0001`–`sub-0006` × Rest, WM, Stop-Signal) at **`TR = 2.0 s`**, bandpass-filtered to the paper's **`[0.008, 0.1] Hz`** (Methods, "Functional imaging data processing"), z-scored and clipped to `[-3, 3]`, and differentiated with the paper's primary method, `estimate_time_derivatives(..., method="spectral", cutoff_freq=0.1)`. Paper Methods approximate the SPM HRF decay as **`-0.22`** and paper Fig. 5A (p. 14) itself selects **`-0.21`** (matching this demo's `λ = 0.21` inside the paper's `λ ∈ [0.06, 0.40]` grid). **Paper Figs. 3–4** quantitative results are only partially reproduced at `N = 6`: the large-cohort HCP localization maps (Fig. 3A), the Elastic Net single-trial RT prediction (Figs. 3B/C; here: LOSO **ridge** analog, sklearn unavailable), and the 5-task classification/decoding accuracies (Figs. 4C/D: 0.42 unseparated vs. 0.66 ACM, p < 0.00001) are omitted or reduced to a 2-task analog (WM vs. Stop-Signal, chance = 0.5).
 #
 # ## Additional References
 # - Brunton, S. L., Proctor, J. L., & Kutz, J. N. (2016). *PNAS*, 113(15), 3932–3937.
@@ -34,7 +34,7 @@
 # %% [markdown]
 # ## 1. Load & Inspect OpenNeuro `ds002790` + DK-84 Structural Connectome
 #
-# We load the 6-subject resting-state, working-memory, and stop-signal time series, compute 4th-order finite-difference derivatives with `tvb.simulator.fit.estimate_time_derivatives`, and inspect shapes and value ranges.
+# We load the 6-subject resting-state, working-memory, and stop-signal time series, bandpass them to the paper's `[0.008, 0.1] Hz`, and compute the paper's **spectral derivatives** with `tvb.simulator.fit.estimate_time_derivatives(..., method="spectral", cutoff_freq=0.1)`, then inspect shapes and value ranges.
 
 # %%
 import numpy as np
@@ -112,17 +112,25 @@ plt.show()
 # %% [markdown]
 # ## 4. Pareto Trade-Off & Emergent HRF Impulse Responses in TVB C++ (Paper Fig. 5A–D)
 #
-# Sweeping ridge penalty `α` and decay `λ` maps the trade-off between anatomical plausibility (`EC–SC`) and held-out derivative accuracy. Panel **(b)** uses a fixed right y-axis `[0.15, 0.25]` so the small `+0.015` `EC–SC` variation is not visually exaggerated. Panels **(c–d)** inject a Gaussian impulse into `SindyBoldNetworkExpr` inside TVB's C++ simulator.
+# Following paper Fig. 5A ("models are varied using different sparsity thresholds, as well as varying the diagonal constraint lambda"), panel **(a)** sweeps the SINDy **sparsity threshold** × decay `λ ∈ [0.06, 0.40]` (paper grid) and places the "Selected" marker with the paper's own criteria (Methods: adjusted `R² > 0.1` **and** first-order EC–SC `r > 0.4`); at `N = 6` the fallback actually used is printed below. Panel **(b)** extends the polynomial-order sweep to the paper's maximum **`p = 7`**. Panels **(c–d)** inject a Gaussian impulse into `SindyBoldNetworkExpr` inside TVB's C++ simulator; panel (d) uses `λ = 0.21` (paper Fig. 5D uses `-0.22`).
 
 # %%
 res2 = k25.run_fig2_hyperparameter_pareto_and_hrf(data, runs)
+print(f"Fig. 5A grid: λ={res2['lams']}, sparsity thresholds={res2['thrs']}")
+print(
+    f"Selected: λ={res2['sel_lam']:.2f}, threshold={res2['sel_thr']:.3f} | "
+    f"adj. R²={res2['sel_adj']:.3f}, EC-SC r={res2['sel_ecsc']:.3f}, dynamics r={res2['sel_dyn']:.3f}"
+)
+print(f"Selection rule applied: {res2['sel_note']}")
+print(f"Order sweep dynamics r (p=1..7): {np.round(res2['ord_dyn'], 3).tolist()}")
+print(f"Order sweep intra EC-SC r (p=1..7): {np.round(res2['ord_sc'], 3).tolist()}")
 fig2 = k25.plot_fig2_hyperparameter_pareto_and_hrf(res2)
 plt.show()
 
 # %% [markdown]
 # ## 5. Cross-Condition Specificity & Single-Trial RT Separation (Paper Figs. 2B–D & 7B)
 #
-# Separate ODEs trained on Rest, WM, and Stop-Signal (`α = 120.0` diagonal-free standardized across all analyses, including LOSO trials) are cross-evaluated on held-out scans (Fig. 7B). Under strict leave-one-subject-out (LOSO) evaluation, both the peak ROI (Panel b) and the top-15 `(t, roi)` indices (Panel c) are selected strictly from the **unseparated** signal to prevent double-dipping.
+# Separate ODEs trained on Rest, WM, and Stop-Signal (`α = 120.0` diagonal-free standardized across all analyses, including LOSO trials) are cross-evaluated on held-out scans (Fig. 7B). Under strict leave-one-subject-out (LOSO) evaluation, both the peak ROI (Panel b) and the top-15 `(t, roi)` indices (Panel c) are selected strictly from the **unseparated** signal to prevent double-dipping. Panel (b) now shows all four frameworks (Unseparated, TaskBL, RestBL, ACM) as in paper Fig. 2B, and panel (d) uses the paper's full sweep grid (`c1 ∈ [-1, 3]`, `c2 ∈ [-3, 1]`, Fig. 2D). A compact LOSO **ridge** RT-prediction analog (paper used Elastic Net, Figs. 3B/C) is printed below; the 5-task classification/decoding results (Fig. 4C/D) are omitted, and Stop-Signal (AOMIC-PIOP2) is a surrogate for the paper's EM/REL/GB tasks, so Fig. 7B-style cross-task conclusions are indicative only.
 
 # %%
 res3 = k25.run_fig3_rest_task_separation_and_rt(data, runs)
@@ -141,10 +149,20 @@ print(
     f"ACM={res3['ss_top']['acm'].mean():.3f}"
 )
 print(
-    f"Cross-condition matrix diagonal vs row max: "
-    f"Rest={res3['cross_mat'][0,0]:.3f}/{res3['cross_mat'][0].max():.3f}, "
-    f"WM={res3['cross_mat'][1,1]:.3f}/{res3['cross_mat'][1].max():.3f}, "
-    f"StopSig={res3['cross_mat'][2,2]:.3f}/{res3['cross_mat'][2].max():.3f}"
+    f"Cross-condition matrix (rows=train Rest/WM/StopSig, cols=eval):\n{np.round(res3['cross_mat'], 3)}"
+)
+print(
+    f"LOSO ridge RT prediction r (paper Elastic Net analog, Figs. 3B/C): "
+    f"WM Unsep={res3['enet_r']['wm']['unsep']:.3f}, WM ACM={res3['enet_r']['wm']['acm']:.3f}, "
+    f"SS Unsep={res3['enet_r']['ss']['unsep']:.3f}, SS ACM={res3['enet_r']['ss']['acm']:.3f}"
+)
+_wm_base = res3["wm_top"]["unsep"].mean()
+print(
+    f"Fig. 2D operating-point Δ|r| vs. Unsep (WM top-15): "
+    f"Rest(1,0)={res3['wm_top']['rest_bl'].mean() - _wm_base:+.4f}, "
+    f"Task(0,+1)={res3['wm_top']['task_bl'].mean() - _wm_base:+.4f}, "
+    f"ACM(1,-1)={res3['wm_top']['acm'].mean() - _wm_base:+.4f} | "
+    f"grid range=[{res3['delta_grid'].min():+.4f}, {res3['delta_grid'].max():+.4f}]"
 )
 fig3 = k25.plot_fig3_rest_task_separation_and_rt(res3)
 plt.show()
@@ -172,7 +190,8 @@ plt.show()
 
 # %% [markdown]
 # ## Key Takeaways
-# - **Derivative `r` improves, but cubic `R²` is negative at `N = 4`**: moving from a scalar-gain fixed-SC BNM to constrained SINDy (`SindyBoldNetworkExpr`) raises held-out **Pearson `r`**, yet **`SINDy (p = 3)` yields negative out-of-sample `R²`** (exact value printed in Section 3) because cubic `x³` terms overshoot spikes at `|x| ∈ [2, 3]`, whereas linear `SINDy (p = 1)` avoids that overshoot.
-# - **Emergent HRFs & finite-sample limits**: `λ ≈ 0.21 s⁻¹` (paper Methods: `-0.22`) yields smooth decaying impulse responses without a multi-state post-stimulus undershoot; polynomial orders `p ≥ 3` overfit at `N = 4` training subjects.
-# - **Honest finite-cohort separation (harmonized diagonal-free `α = 120.0`, full Eq. 7 `-λx`)**: excluding self-coupling columns before the ridge solve improves held-out `R²`/`r`, and including `-λx` in `d_rest`/`d_task` keeps `(c1, c2)` evaluation faithful to Eq. (7) (canceling on ACM `c1 + c2 = 0`). At `N = 6`, `ACM` does **not** beat `Unsep` in either `WM` (`0.276 < 0.290`) or `SS` (`0.052 < 0.080`), reversing Paper Fig. 2C; in the cross-condition matrix (`Rest=0.350/0.350, WM=0.312/0.312, StopSig=0.262/0.367`), `StopSig` beats `WM` **column-wise** on held-out `StopSig` (`0.262 > 0.257`), while the `StopSig`-trained ODE scores `0.367` on `Rest`. Evaluating on fixed unseparated top-15 indices removes double-dipping.
-# - **`NeuralODE` bonus (matched `xi_p1[0]` coupling)**: slightly improves held-out derivative `r` (`0.462` vs. `0.455`) and `R²` (`0.146` vs. `0.110`) relative to `SINDy (p = 1)`, while whole-brain FC `r` is slightly **lower** (`0.638` vs. `0.691`); `tanh` saturation + MSE training also causes pronounced derivative amplitude shrinkage (`std_ratio = 0.52x`).
+# - **Paper-matched preprocessing**: bandpass `[0.008, 0.1] Hz` + spectral derivative (`cutoff_freq=0.1`; derivative std `0.271 z/s` on sub-0001, printed in Section 1) now match paper Methods "Functional imaging data processing" and "Handling artifacts, noise, and physiological processes".
+# - **Derivative `r` improves, but cubic `R²` is negative at `N = 4`**: moving from a scalar-gain fixed-SC BNM to constrained SINDy (`SindyBoldNetworkExpr`) raises held-out **Pearson `r`** (`0.426` for p=1 vs. `0.007` fixed-SC), yet **`SINDy (p = 3)` yields negative out-of-sample `R²`** (`-0.238` held-out; `-0.310` on the sub-0005 window) because cubic `x³` terms overshoot spikes at `|x| ∈ [2, 3]`, whereas linear `SINDy (p = 1)` avoids that overshoot (`R² = 0.087`).
+# - **Fig. 5A hyperparameters, honestly selected**: sweeping the paper's **sparsity threshold × λ ∈ [0.06, 0.40]** with the paper's criteria (adj. `R² > 0.1` and EC–SC `r > 0.4`), **no grid point reaches EC–SC `r > 0.4` at `N = 6`**; the marker therefore selects `λ = 0.10`, threshold `0.010` as max EC–SC (`0.135`) among adj.-`R² > 0.1` points (adj. `R² = 0.116`, dynamics `r = 0.474`). Order sweep `p = 1..7` (paper maximum): held-out dynamics `r` decreases monotonically (`0.426 → 0.124`), **opposite to the paper's Fig. 5B trend** — a disclosed finite-sample effect at `N = 4` training subjects. `λ ≈ 0.21` (paper Methods: `-0.22`) still yields smooth decaying impulse responses without a multi-state post-stimulus undershoot.
+# - **Honest finite-cohort separation (harmonized diagonal-free `α = 120.0`, full Eq. 7 `-λx`)**: at `N = 6`, `ACM` does **not** beat `Unsep` in either `WM` (`0.256 < 0.294`) or `SS` (`0.063 < 0.078`), reversing Paper Fig. 2C. In the cross-condition matrix (rows=train Rest/WM/StopSig × cols=eval), only **Rest** is self-specific (`0.318` diagonal = row max), while the StopSig-trained ODE generalizes best to held-out **Rest** (`0.332`); StopSig is a surrogate task (AOMIC-PIOP2), so Fig. 7B-style conclusions are indicative only. The compact LOSO ridge RT-decoding analog (paper Figs. 3B/C use Elastic Net) gives `WM: 0.264 (Unsep) vs. 0.095 (ACM)` and `SS: -0.092 vs. -0.128` — i.e., separation does **not** improve single-trial RT decoding at this scale. The 5-task classification/decoding metrics (Fig. 4C/D) remain omitted.
+# - **`NeuralODE` bonus (matched `xi_p1[0]` coupling)**: slightly improves held-out derivative `r` (`0.433` vs. `0.426`) and `R²` (`0.113` vs. `0.087`) relative to `SINDy (p = 1)`, while whole-brain FC `r` is slightly **higher** (`0.625` vs. `0.615`); `tanh` saturation + MSE training still causes pronounced derivative amplitude shrinkage (`std_ratio = 0.59x`).

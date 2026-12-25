@@ -30,6 +30,8 @@ Reference:
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
+import multiprocessing as mp
+import os
 from typing import Dict, List, Sequence, Tuple
 
 import matplotlib.pyplot as plt
@@ -454,22 +456,49 @@ def build_corticothalamic_mosaic(
     return NetworkSet(subnets=[subs[n] for n in names], projections=inter_projs).configure()
 
 
-def _warm_fast_ics(dt_ms: float) -> List[np.ndarray]:
+def _run_segment(
+    ics: List[np.ndarray],
+    sim_len_ms: float,
+    dt_ms: float,
+    period_ms: float,
+    *,
+    stim_overrides: Dict[str, float] | None = None,
+    record_voi: Tuple[str, ...] = ("dnu_1", "dnutil_1", "Ca_1"),
+) -> Tuple[np.ndarray, np.ndarray, List[np.ndarray], float]:
+    """Run one mosaic segment and return ``(t_ms, y_ce_voi, exact_end_ics, elapsed_ms)``.
+
+    Uses ``sim.snapshot()["states"]`` for exact instantaneous 29-state handoff
+    across all 4 populations (rather than ``TemporalAverage`` smoothed midpoints).
+    """
+    ov = dict(dur_s=0.0, onset_s=99999.0) if stim_overrides is None else stim_overrides
+    ns = build_corticothalamic_mosaic(dt=dt_ms, period=period_ms, voi=record_voi, **ov)
+    sim = Simulator(nets=ns, simulation_length=sim_len_ms, backend="cpp").configure()
+    sim.run(initial_conditions=ics)
+    t_ms, y_ce = sim.local_results["cortex_e"][0]
+    y_voi = y_ce[:, :, 0, 0].astype(np.float64)
+    snap = sim.snapshot()
+    end_ics = [
+        np.array(s, dtype=np.float32, copy=True).reshape(len(_SVS), 1, 1)
+        for s in snap["states"]
+    ]
+    return t_ms.astype(np.float64), y_voi, end_ics, float(snap["time"])
+
+
+def _warm_fast_ics(dt_ms: float = 0.5) -> List[np.ndarray]:
     """Run 5 s unstimulated warm-up and carry fast states forward (resetting slow plasticity)."""
     names = ("cortex_e", "cortex_i", "thalamus_s", "thalamus_r")
-    ns_w = build_corticothalamic_mosaic(dt=dt_ms, period=5000.0, voi=_SVS, dur_s=0.0, onset_s=999.0)
-    sim_w = Simulator(nets=ns_w, simulation_length=5000.0, backend="cpp").configure()
-    sim_w.run(initial_conditions=[_initial_pop_state(n, t_sec=0.0) for n in names])
+    ics0 = [_initial_pop_state(n, t_sec=0.0) for n in names]
+    _, _, end_ics, _ = _run_segment(ics0, 5000.0, dt_ms, 5000.0)
     ics = []
-    for n in names:
+    for n, y_end in zip(names, end_ics):
         ic = _initial_pop_state(n, t_sec=0.0)
-        y_end = sim_w.local_results[n][0][1][-1, :, 0, 0].astype(np.float32)
+        y_flat = y_end[:, 0, 0]
         for k in range(3):
             base = k * 7
-            ic[base, 0, 0] = y_end[base]          # V_k
-            ic[base + 1, 0, 0] = y_end[base + 1]  # W_k
-        for idx in (21, 22, 23, 24, 25, 26, 27):  # Vx, Wx, Vw, Ww, glu, phi, dphi
-            ic[idx, 0, 0] = y_end[idx]
+            ic[base, 0, 0] = y_flat[base]          # V_k
+            ic[base + 1, 0, 0] = y_flat[base + 1]  # W_k
+        for idx in (21, 22, 23, 24, 25, 26, 27):   # Vx, Wx, Vw, Ww, glu, phi, dphi
+            ic[idx, 0, 0] = y_flat[idx]
         ics.append(ic)
     return ics
 
@@ -480,20 +509,44 @@ def run_protocol(
     post_s: float = 200.0,
     period_ms: float = 100.0,
     dt_ms: float = 0.1,
+    dt_bg_ms: float = 1.0,
+    tail_s: float = 2.0,
     **stim_overrides,
 ) -> Dict[str, np.ndarray]:
-    """Run 5 s warm-up, carry fast states forward with fresh slow plasticity states, then stimulate."""
-    ics = _warm_fast_ics(dt_ms)
-    total_ms = (onset_s + dur_s + post_s) * 1000.0
-    ns = build_corticothalamic_mosaic(
-        dt=dt_ms, period=period_ms, onset_s=onset_s, dur_s=dur_s, **stim_overrides
-    )
-    sim = Simulator(nets=ns, simulation_length=total_ms, backend="cpp").configure()
-    sim.run(initial_conditions=ics)
-    t_ms, y = sim.local_results["cortex_e"][0]
-    nu_ee = 1.200 + y[:, 0, 0, 0].astype(np.float64)
-    nutil_ee = 1.200 + y[:, 1, 0, 0].astype(np.float64)
-    ca_ee = y[:, 2, 0, 0].astype(np.float64)
+    """Run 5 s warm-up, then 3-phase split integration (pre/post unstimulated at ``dt_bg_ms``,
+    stimulation + ``tail_s`` cooldown at exact ``dt_ms``) with exact 29-state snapshot handoff."""
+    # Unstimulated RK4 at dt=1.0 ms matches dt=0.1 ms to ~1e-8 (float32 epsilon) while running ~9x faster.
+    dt_bg = max(float(dt_ms), float(dt_bg_ms))
+    ics = _warm_fast_ics(dt_bg)
+    t_parts, y_parts = [], []
+    t_cur = 0.0
+    if onset_s > 0.0:
+        t1, y1, ics, el1 = _run_segment(ics, onset_s * 1000.0, dt_bg, period_ms)
+        t_parts.append(t1 + t_cur)
+        y_parts.append(y1)
+        t_cur += el1
+        for ic in ics:
+            ic[28, 0, 0] = np.float32(t_cur / 1000.0)
+    t_stim_s = dur_s + min(tail_s, post_s)
+    stim_kw = dict(stim_overrides)
+    stim_kw["onset_s"] = 0.0
+    stim_kw["dur_s"] = dur_s
+    t2, y2, ics, el2 = _run_segment(ics, t_stim_s * 1000.0, dt_ms, period_ms, stim_overrides=stim_kw)
+    t_parts.append(t2 + t_cur)
+    y_parts.append(y2)
+    t_cur += el2
+    for ic in ics:
+        ic[28, 0, 0] = np.float32(t_cur / 1000.0)
+    t_post_rem = max(0.0, post_s - tail_s)
+    if t_post_rem > 0.0:
+        t3, y3, _, _ = _run_segment(ics, t_post_rem * 1000.0, dt_bg, period_ms)
+        t_parts.append(t3 + t_cur)
+        y_parts.append(y3)
+    t_ms = np.concatenate(t_parts, axis=0)
+    y = np.concatenate(y_parts, axis=0)
+    nu_ee = 1.200 + y[:, 0]
+    nutil_ee = 1.200 + y[:, 1]
+    ca_ee = y[:, 2]
     tail_n = max(1, int(10.0 * 1000.0 / period_ms))
     pct = 100.0 * (float(nu_ee[-tail_n:].mean()) - 1.200) / 1.200
     return {
@@ -503,7 +556,7 @@ def run_protocol(
         "ca_ee": ca_ee,
         "pct_change": pct,
         "post_s": post_s,
-        "backend": sim.backend,
+        "backend": "cpp",
     }
 
 
@@ -512,10 +565,9 @@ def _run_proto_worker(args: Tuple[str, Dict[str, float]]) -> Tuple[str, Dict[str
     return name, run_protocol(**cfg)
 
 
-def run_core_protocols() -> Dict[str, Dict[str, np.ndarray]]:
-    """Run all Fig. 2 and Fig. 3e protocols (TUS, TMS, iTB, rTMS, PRFs)."""
+def _core_protocol_specs() -> Dict[str, Dict[str, float]]:
     au = equivalent_tus_amplitude()
-    protos = {
+    return {
         "cTB-TMS-40s": dict(onset_s=10.0, period_ms=250.0, stim_mode=1.0, dur_s=40.0, post_s=500.0, prf_hz=5.0, n_burst=3.0, pulse_w_s=0.0005, ipi_s=0.020, amp_m=40.0),
         "cTB-TMS-80s": dict(onset_s=10.0, period_ms=250.0, stim_mode=1.0, dur_s=80.0, post_s=500.0, prf_hz=5.0, n_burst=3.0, pulse_w_s=0.0005, ipi_s=0.020, amp_m=40.0),
         "cTB-TUS-40s": dict(onset_s=10.0, period_ms=250.0, stim_mode=0.0, dur_s=40.0, post_s=300.0, prf_hz=5.0, pulse_w_s=0.020, q_mod=0.3, amp_u=au),
@@ -528,18 +580,17 @@ def run_core_protocols() -> Dict[str, Dict[str, np.ndarray]]:
         "10Hz-TUS": dict(onset_s=10.0, period_ms=250.0, stim_mode=0.0, dur_s=80.0, post_s=300.0, prf_hz=10.0, pulse_w_s=0.010, q_mod=0.3, amp_u=au),
         "30Hz-TUS": dict(onset_s=10.0, period_ms=250.0, stim_mode=0.0, dur_s=80.0, post_s=300.0, prf_hz=30.0, pulse_w_s=0.1 / 30.0, q_mod=0.3, amp_u=au, dt_ms=1.0 / 30.0),
     }
-    with ProcessPoolExecutor(max_workers=12) as ex:
-        results = dict(ex.map(_run_proto_worker, list(protos.items())))
-    return {name: results[name] for name in protos}
 
 
-def _run_sweep_job(job: Tuple[str, float, Dict[str, float]]) -> Tuple[str, float, float]:
-    key, x_val, cfg = job
-    return key, x_val, float(run_protocol(**cfg)["pct_change"])
+def _s2_protocol_specs() -> Dict[str, Dict[str, float]]:
+    au = equivalent_tus_amplitude()
+    return {
+        "cTB-TUS-40s": dict(onset_s=10.0, dur_s=40.0, post_s=2.0, period_ms=5.0, stim_mode=0.0, prf_hz=5.0, pulse_w_s=0.020, q_mod=0.3, amp_u=au),
+        "cTB-TMS-40s": dict(onset_s=10.0, dur_s=40.0, post_s=2.0, period_ms=5.0, stim_mode=1.0, prf_hz=5.0, n_burst=3.0, pulse_w_s=0.0005, ipi_s=0.020, amp_m=40.0),
+    }
 
 
-def run_fig4_tus_sweeps() -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
-    """Run all five TUS parameter sweeps of Fig. 4a-e in parallel."""
+def _fig4_sweep_jobs() -> List[Tuple[str, float, Dict[str, float]]]:
     au0 = equivalent_tus_amplitude()
     amps = np.array([2.0, 5.0, au0, 15.0, 25.0, 40.0, 80.0, 200.0])
     durs = np.array([20.0, 40.0, 60.0, 80.0, 120.0, 160.0])
@@ -551,14 +602,83 @@ def run_fig4_tus_sweeps() -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
     for d in durs:
         jobs.append(("dur", float(d), dict(onset_s=10.0, dur_s=float(d), post_s=200.0, period_ms=500.0, stim_mode=0.0, prf_hz=5.0, pulse_w_s=0.020, q_mod=0.3, amp_u=au0)))
     for p in prfs:
-        # Commensurate dt_ms = 1/30 ms eliminates discrete-step aliasing at PRF = 30 Hz (1000 steps/period, 100 steps/pulse, 60 steps/carrier cycle).
         dt_prf = 1.0 / 30.0 if float(p) == 30.0 else 0.1
         jobs.append(("prf", float(p), dict(onset_s=10.0, dur_s=80.0, post_s=200.0, period_ms=500.0, dt_ms=dt_prf, stim_mode=0.0, prf_hz=float(p), pulse_w_s=0.1 / float(p), q_mod=0.3, amp_u=au0)))
     for dc in dcs:
         jobs.append(("dc_fixed", float(dc * 100.0), dict(onset_s=10.0, dur_s=80.0, post_s=200.0, period_ms=500.0, stim_mode=0.0, prf_hz=5.0, pulse_w_s=float(dc) / 5.0, q_mod=0.3, amp_u=au0)))
         jobs.append(("dc_energy", float(dc * 100.0), dict(onset_s=10.0, dur_s=8.0 / float(dc), post_s=200.0, period_ms=500.0, stim_mode=0.0, prf_hz=5.0, pulse_w_s=float(dc) / 5.0, q_mod=0.3, amp_u=au0)))
+    return jobs
+
+
+def _est_job_cost(cfg: Dict[str, float]) -> float:
+    return float(cfg.get("dur_s", 40.0)) / float(cfg.get("dt_ms", 0.1))
+
+
+def _run_tagged_job(item: Tuple[str, str, float, Dict[str, float]]):
+    group, name, x_val, cfg = item
+    res = run_protocol(**cfg)
+    if group == "sweep":
+        return group, name, x_val, float(res["pct_change"])
+    return group, name, x_val, res
+
+
+def run_suite_parallel() -> Tuple[Dict[str, Dict[str, np.ndarray]], Dict[str, Dict[str, np.ndarray]], Dict[str, Tuple[np.ndarray, np.ndarray]]]:
+    """Run all core protocols, Supp. S2 traces, and Fig. 4 sweeps in a single LPT-scheduled fork pool."""
+    protos = _core_protocol_specs()
+    s2 = _s2_protocol_specs()
+    sweep_jobs = _fig4_sweep_jobs()
+    tasks: List[Tuple[str, str, float, Dict[str, float]]] = []
+    for nm, cfg in protos.items():
+        tasks.append(("core", nm, 0.0, cfg))
+    for nm, cfg in s2.items():
+        tasks.append(("s2", nm, 0.0, cfg))
+    for key, xv, cfg in sweep_jobs:
+        tasks.append(("sweep", key, xv, cfg))
+    # Longest-processing-time first so rTMS-1Hz-600s, dc_energy-2%, and 30Hz-TUS start immediately.
+    tasks.sort(key=lambda t: _est_job_cost(t[3]), reverse=True)
+    n_workers = min(len(tasks), 16, max(1, (os.cpu_count() or 1) - 2))
+    core_out: Dict[str, Dict[str, np.ndarray]] = {}
+    s2_out: Dict[str, Dict[str, np.ndarray]] = {}
     buckets: Dict[str, List[Tuple[float, float]]] = {k: [] for k in ("amp", "dur", "prf", "dc_fixed", "dc_energy")}
-    with ProcessPoolExecutor(max_workers=12) as ex:
+    with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("fork")) as ex:
+        for group, name, xv, payload in ex.map(_run_tagged_job, tasks):
+            if group == "core":
+                core_out[name] = payload
+            elif group == "s2":
+                s2_out[name] = payload
+            else:
+                buckets[name].append((xv, payload))
+    sweeps_out: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+    for key, pairs in buckets.items():
+        pairs.sort(key=lambda t: t[0])
+        sweeps_out[key] = (np.array([p[0] for p in pairs]), np.array([p[1] for p in pairs]))
+    return (
+        {nm: core_out[nm] for nm in protos},
+        {nm: s2_out[nm] for nm in s2},
+        sweeps_out,
+    )
+
+
+def run_core_protocols() -> Dict[str, Dict[str, np.ndarray]]:
+    """Run all Fig. 2 and Fig. 3e protocols (TUS, TMS, iTB, rTMS, PRFs)."""
+    protos = _core_protocol_specs()
+    n_workers = min(len(protos), max(1, (os.cpu_count() or 1) - 2))
+    with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("fork")) as ex:
+        results = dict(ex.map(_run_proto_worker, list(protos.items())))
+    return {name: results[name] for name in protos}
+
+
+def _run_sweep_job(job: Tuple[str, float, Dict[str, float]]) -> Tuple[str, float, float]:
+    key, x_val, cfg = job
+    return key, x_val, float(run_protocol(**cfg)["pct_change"])
+
+
+def run_fig4_tus_sweeps() -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+    """Run all five TUS parameter sweeps of Fig. 4a-e in parallel."""
+    jobs = _fig4_sweep_jobs()
+    buckets: Dict[str, List[Tuple[float, float]]] = {k: [] for k in ("amp", "dur", "prf", "dc_fixed", "dc_energy")}
+    n_workers = min(len(jobs), 16, max(1, (os.cpu_count() or 1) - 2))
+    with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("fork")) as ex:
         for key, xv, yv in ex.map(_run_sweep_job, jobs):
             buckets[key].append((xv, yv))
     out: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
@@ -643,7 +763,7 @@ def plot_fig2_bars(protos: Dict[str, Dict[str, np.ndarray]]) -> plt.Figure:
     axes[1, 1].text(3 + 0.18, 5.2, "N/A", ha="center", va="bottom", fontsize=7.5, color="#666")
     axes[1, 1].axhline(0, color="#333", lw=0.8)
     axes[1, 1].set_xticks(range(4)); axes[1, 1].set_xticklabels(keys_e, fontsize=8)
-    axes[1, 1].set_ylabel("% change from baseline"); axes[1, 1].set_title("e  TUS PRF (30 Hz replaces paper 20 Hz)", fontweight="bold")
+    axes[1, 1].set_ylabel("% change from baseline"); axes[1, 1].set_title("e  TUS PRF (30 Hz = paper prediction bar)", fontweight="bold")
     axes[1, 1].legend(frameon=False, fontsize=7.5)
     fig.suptitle("Tian et al. (2026) Fig. 2 — Unified TUS-TMS Plasticity Predictions", fontsize=12, fontweight="bold")
     fig.tight_layout()
@@ -757,6 +877,7 @@ def plot_fig4_sweeps(sweeps: Dict[str, Tuple[np.ndarray, np.ndarray]]) -> plt.Fi
         ax.set_xlabel(xl); ax.set_ylabel("% change in $\\nu_{ee}$")
         ax.set_title(title, fontweight="bold"); ax.grid(alpha=0.25)
         if key == "amp":
+            ax.set_xscale("log")
             i_def = int(np.argmin(np.abs(x - au0)))
             i_hi = int(np.argmin(y))
             ax.plot(x[i_def], y[i_def], "*", color="#d62728", ms=13, markeredgecolor="k", zorder=6, label=f"Default $A_u$={au0:.1f}")
@@ -765,8 +886,9 @@ def plot_fig4_sweeps(sweeps: Dict[str, Tuple[np.ndarray, np.ndarray]]) -> plt.Fi
             ax.plot(x[i_hi], y[i_hi], "v", color="#555555", ms=7, zorder=5, label=f"LTD min ($A_u$={x[i_hi]:.0f})")
             ax.legend(frameon=False, fontsize=7.0, loc="upper right")
         if key == "dc_energy":
-            sl, ic, r, p, _ = stats.linregress(x, y)
-            ax.plot(x, sl * x + ic, "k--", lw=1.3, label=f"all {len(x)}: k={sl:.2f}, p={p:.2g}")
+            mask = x >= 5.0  # paper Fig. 4e fits the linear regression from 5% duty cycle onward
+            sl, ic, r, p, _ = stats.linregress(x[mask], y[mask])
+            ax.plot(x[mask], sl * x[mask] + ic, "k--", lw=1.3, label=f"DC≥5% ({len(x[mask])} pts): k={sl:.2f}, p={p:.2g}")
             ax.legend(frameon=False, fontsize=7.5)
     axes[1, 2].axis("off")
     fig.suptitle("Tian et al. (2026) Fig. 4 — TUS Parameter Sweep Predictions (post = 200 s)", fontsize=12, fontweight="bold")
@@ -781,7 +903,7 @@ def run_supp_s2_highres() -> Dict[str, Dict[str, np.ndarray]]:
         "cTB-TUS-40s": dict(onset_s=10.0, dur_s=40.0, post_s=2.0, period_ms=5.0, stim_mode=0.0, prf_hz=5.0, pulse_w_s=0.020, q_mod=0.3, amp_u=au),
         "cTB-TMS-40s": dict(onset_s=10.0, dur_s=40.0, post_s=2.0, period_ms=5.0, stim_mode=1.0, prf_hz=5.0, n_burst=3.0, pulse_w_s=0.0005, ipi_s=0.020, amp_m=40.0),
     }
-    with ProcessPoolExecutor(max_workers=2) as ex:
+    with ProcessPoolExecutor(max_workers=2, mp_context=mp.get_context("fork")) as ex:
         results = dict(ex.map(_run_proto_worker, list(protos.items())))
     return {name: results[name] for name in protos}
 

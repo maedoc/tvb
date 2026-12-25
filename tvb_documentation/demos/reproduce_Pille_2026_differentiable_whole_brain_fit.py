@@ -32,7 +32,7 @@
 # | Custom multi-channel models (`ReducedWongWangEIB`) | `models.Model` subclass with `state_variable_dfuns` (`ExprVm`) |
 # | Global / Regional / Connectivity parameters | `FitParameter(path)` / `per_node=True` / `weight_mode="multiplicative"` |
 # | Constraints (`BoundedParameter`, `PositiveParameter`) | `SigmoidBox`, `Softplus`, `Log`, `Simplex`, `Identity` |
-# | Losses ($\mathcal{L}_{\text{FC}}^{\rho_P}$, $\mathcal{L}_{\text{FC}}^{\text{RMSE}}$, $\mathcal{L}_{\text{FCD}}$, $\mathcal{L}_{\text{S}}^{\rho_P}$) | `FeatureTarget(..., loss="pearson" / "rmse" / "mse")` |
+# | Losses ($\mathcal{L}_{\text{FC}}^{\rho_P}$, $\mathcal{L}_{\text{FC}}^{\text{RMSE}}$, $\mathcal{L}_{\text{FCD}}$, $\mathcal{L}_{\text{S}}^{\rho_P}$) | `FeatureTarget(..., loss="pearson" / "rmse" / "mse")`, `PSDPearsonTarget`, `CustomTarget` |
 # | Optimizers (`Adam`, `AdaBelief`, `RMSProp`) | `AdamWOptimizer`, `AdaBeliefOptimizer`, `RMSPropOptimizer`, `ScipyOptimizer` |
 # | Parallel exploration (`GridAxis`, Sobol, random) | `backend.sweep(..., grid=True/False, device="cpu")` + `sample_parameter_space` |
 # | Stability (`adiabatic_scan`, Benettin $\lambda_{\max}$) | `fit.adiabatic_scan`, `fit.maximum_lyapunov_exponent` |
@@ -47,9 +47,9 @@
 # | Experiment | Paper (`TVB-Optim` GPU) | This CPU Demo | Surrogate / Discrepancy Disclosure |
 # |---|---|---|---|
 # | Fig. 2 Global RWW ($N_\theta = 2$) | $T_{\text{sim}} = 10$ min (`600 s`), $c = 1$ m/s, $\mathcal{N}(0, 0.01)$ (Table 1) | $T_{\text{sim}} = 18$ s (`dt = 4 ms`, `4,500` steps, `900` burn-in), `14×14` grid, `4` starts × `6` steps | Zero axonal delay (matching author `RWW.ipynb`, not Table 1's $c=1$ m/s); noise $\sigma = 0.003$ vs. Table 1 $\mathcal{N}(0, 0.01)$; `fcd_wasserstein` MSE quantiles aligned between sweep & `FitProblem` |
-# | Fig. 3 Regional JR ($N_\theta = 168$) | Long MEG window, Cauchy-PSD Pearson loss (Eq. 12) | `2.2` s (`dt = 1 ms`, `2,200` steps, `600` burn-in), `2` runs × `12` steps | `spectral_centroid` MSE surrogate for Eq. 12 Cauchy-PSD Pearson loss; `SubSample(10 ms)` used consistently |
+# | Fig. 3 Regional JR ($N_\theta = 168$) | Long MEG window, Cauchy-PSD Pearson loss (Eq. 12) | `2.6` s (`dt = 1 ms`, `2,600` steps, `600` burn-in, `df = 0.50 Hz`), `2` runs × `12` steps | Eq. (12) Cauchy-PSD Pearson loss on bipolar EEG/MEG proxy `y1 - y2` via `CustomTarget` (since `PSDPearsonTarget` accepts a single integer `voi`); `SubSample(10 ms)` aligned with sweep grid |
 # | Fig. 4 EI-Tuning vs. AdaBelief ($N_\theta = 14{,}028$) | Long BOLD window (`10 min`), $c = 3$ m/s (Table 1), Eq. 2 writes $4$ Hz | `12.96` s (`dt = 4 ms`, `3,240` steps, `720` burn-in), `2` reps × `8` steps | Zero axonal delay (vs. Table 1 $c = 3$ m/s); shared `x0 = 0.001` initial state; targets gating variable $S_e^* = 0.25$ ($\approx 5.20$ Hz steady-state $r_e$), matching `EI_Tuning.ipynb` rather than Eq. 2's $4$ Hz ($S_e^* = 0.204$) |
-# | Fig. 5 Multimodal Hopf ($N_\theta = 169$) | Long BOLD + MEG, `Difference` + $c = 3$ m/s (Table 1), Eq. 12 | `22` s (`dt = 2 ms`, `11,000` steps, `3,500` burn-in), `10` RMSProp steps | Zero-delay `Difference(a=G)` (matching `Hopf_Pareto_ParallelOpt.ipynb`, not Table 1's $c=3$ m/s); $\omega_i$ initialized at `target_f` (disclosed); `spectral_centroid` MSE surrogate for Eq. 12 |
+# | Fig. 5 Multimodal Hopf ($N_\theta = 169$) | Long BOLD + MEG, `Difference` + $c = 3$ m/s (Table 1), Eq. 12 | `22` s (`dt = 2 ms`, `11,000` steps, `3,500` burn-in), `10` RMSProp steps | Zero-delay `Difference(a=G)` (matching `Hopf_Pareto_ParallelOpt.ipynb`, not Table 1's $c=3$ m/s); $\omega_i$ initialized at `target_f` (disclosed); native `PSDPearsonTarget` with Cauchy PSD templates (Eq. 12) |
 # | Fig. 6 Benchmarks & AD scaling | Multi-backend GPU/CPU | DK-84 `80` ms (`dt = 0.1 ms`, `σ = 10⁻⁴`), `N_θ ∈ {1, 84, 7056, 14028}` | `JR (Linear)` + `JR (Sigm.)` separated; theoretical forward-mode line |
 #
 # ### Key Numerical & Parameterization Notes
@@ -182,14 +182,14 @@ plt.show()
 # ## 4. Regional Parameters ($N_\theta = 168$): MEG Peak-Frequency Gradient (Paper Fig. 3a–d)
 #
 # Optimizing region-specific synaptic rate parameters $(a_i, b_i)$ across all 84 regions of the delayed `JansenRit` network (`cv = 3.0 mm/ms`, `SigmoidalJansenRit` coupling) reproduces the posterior-to-anterior frequency hierarchy while exposing the positively correlated $(a, b)$ degeneracy manifold.
-# - **Surrogate loss disclosure**: To keep gradients smooth and fast on short `2.2 s` windows, we minimize `FeatureTarget("spectral_centroid")` MSE rather than the Cauchy-PSD Pearson correlation ($\mathcal{L}_S^{\rho_P}$, Eq. 12).
+# - **Eq. (12) bipolar Cauchy-PSD Pearson loss**: Optimizes `1 - mean_i r(PSD_i, Cauchy(f_i))` on the Jansen–Rit bipolar EEG/MEG proxy `y1 - y2` via `CustomTarget` (matching `tvb.simulator.fit.targets.PSDPearsonTarget`, which currently supports only a single integer `voi`) over `n_steps = 2600` (`200` post-burn-in samples, `df = 0.50 Hz`, aligned identically with the `(a, b)` sweep grid).
 # - **Fine zoomed landscape**: Panel `d` runs a dedicated `16×16` grid inside $[0.04, 0.10]^2$ to resolve the degeneracy ridge cleanly, and panel `b` reports both Spearman $r_S$ and affine calibration error (`MAE`, `RMSE`) alongside the flattening at `7–9 Hz`.
 
 # %%
 res_fig3 = p26.run_fig3_regional_jr(data)
 print(
-    f"Peak-freq: r_S={res_fig3['rs_freq']:.3f}, MAE={res_fig3['mae_freq']:.2f} Hz, "
-    f"RMSE={res_fig3['rmse_freq']:.2f} Hz | "
+    f"Peak-freq (y1-y2): r_S={res_fig3['rs_freq']:.3f}, MAE={res_fig3['mae_freq']:.2f} Hz, "
+    f"RMSE={res_fig3['rmse_freq']:.2f} Hz | Cauchy-PSD r={res_fig3['psd_r_mean']:.3f} | "
     f"run 1 vs 2 r_S: a={res_fig3['rs_a_med']:.3f}, b={res_fig3['rs_b_med']:.3f}"
 )
 fig3 = p26.plot_fig3_regional_jr(res_fig3, data)
@@ -220,12 +220,13 @@ plt.show()
 # Using `RMSPropOptimizer`, we jointly fit regional bifurcation parameters $a_i$ (`84`), natural frequencies $\omega_i$ (`84`, bounded via `SigmoidBox`), and global diffusive `Difference(a=G)` coupling strength $G$ (`1`) to slow BOLD FC and fast neural peak-frequency gradients simultaneously.
 # - **Delay discrepancy disclosure**: Zero axonal delay matches `tvboptim`'s `Hopf_Pareto_ParallelOpt.ipynb` (`DenseGraph`, no delays), whereas paper Table 1 specifies $c = 3$ m/s (at $150$ mm tract lengths, `50 ms` lags scramble `10 Hz` alpha phase sync and lengthen BPTT).
 # - **$\omega_i$ initialization disclosure**: Following `Hopf_Pareto_ParallelOpt.ipynb`, $\omega_i$ is initialized **at** the per-region target frequency `target_f` (so step-0 peak-frequency correlation is $\rho_P = 1.000$), with `lr_multipliers={"sh.omega": 0.15}`. The reported metrics quantify how well frequency alignment is *preserved* (and track $|\Delta\omega|$ drift in Hz) under competing BOLD FC coupling — not recovery from scratch.
-# - **Surrogate loss & BOLD transient**: Uses `spectral_centroid` MSE in place of Eq. 12 Cauchy-PSD Pearson loss. Panel `c` plots per-ROI mean-centered $\Delta$BOLD to remove the `7 s` hemodynamic startup offset.
+# - **Native Eq. (12) loss & BOLD transient**: Uses native `PSDPearsonTarget` against Cauchy-peaked PSD templates centered on `target_f` (matching Eq. 12 directly). Panel `c` plots per-ROI mean-centered $\Delta$BOLD to remove the `7 s` hemodynamic startup offset.
 
 # %%
 res_fig5 = p26.run_fig5_multimodal_hopf(data)
 print(
     f"N_theta={res_fig5['n_params']} | BOLD FC rho_P={res_fig5['rho_fc']:.3f} | "
+    f"Cauchy-PSD r={res_fig5['psd_r_mean']:.3f} | "
     f"Peak-freq rho_P: 1.000 (init) -> {res_fig5['rho_f']:.3f} (r_S={res_fig5['rs_f']:.3f}) | "
     f"omega drift MAE={res_fig5['domega_mae_hz']:.3f} Hz"
 )
@@ -254,7 +255,7 @@ plt.show()
 # Concluding with the Methods utilities (pp. 7, 14–15) plus a key capability beyond discrete-history JAX indexing:
 # - **Adiabatic scan & Benettin $\lambda_{\max}$** across the `SupHopf` bifurcation (a tiny `σ = 0.005` floor during the scan eliminates fixed-point dead-lag so forward and backward branches match cleanly without fake hysteresis; $\lambda_{\max}$ uses the deterministic oscillator).
 # - **Sobol QMC vs. random sampling** via `sample_parameter_space`.
-# - **Continuous `CubicHermite` conduction-velocity optimization** (`FitParameter("conduction_speed")` with full-waveform `TrajectoryTarget`), resolving the non-differentiable delay-history limitation noted in Pille et al. (2026) Discussion (p. 8). With `AdamWOptimizer(lr=0.18, restore_best=True)`, the trajectory crosses the target $v_c = 3.00$ mm/ms around iteration 10 (best iterate marked by a red star) before slightly overshooting without learning-rate decay; both best and final iterates are reported explicitly.
+# - **Continuous `CubicHermite` conduction-velocity optimization** (`FitParameter("conduction_speed")` with full-waveform `TrajectoryTarget`), resolving the non-differentiable delay-history limitation noted in Pille et al. (2026) Discussion (p. 8). With `AdamWOptimizer(lr=0.11, total_steps=25, restore_best=True)`, the learning rate decays smoothly to minimize overshoot past $v_c = 3.00$ mm/ms; both best and final iterates are reported explicitly.
 
 # %%
 res_fig7 = p26.run_fig7_stability_and_delay_ad(data)

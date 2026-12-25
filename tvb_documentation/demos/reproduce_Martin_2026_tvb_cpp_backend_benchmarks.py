@@ -72,7 +72,7 @@ bw_sn = Subnetwork(
     model=models.ReducedWongWang(),
     scheme=integrators.EulerDeterministic(dt=0.5),
     nnodes=data["n_68"],
-    monitors=[monitors.BalloonWindkessel(period=2000.0, drive_baseline=0.0, drive_scale=0.5)],
+    monitors=[monitors.BalloonWindkessel(period=2000.0, variables_of_interest=np.array([0]), drive_baseline=0.0, drive_scale=0.5)],
 )
 bw_sn.projections = [intra(bw_sn, "S", "S", weights=data["sc_68"], lengths=np.zeros((data["n_68"], data["n_68"])), cv=1e6, coupling=MosaicLinear(a=1.8))]
 bw_net = NetworkSet(subnets=[bw_sn]).configure()
@@ -80,7 +80,7 @@ bw_net = NetworkSet(subnets=[bw_sn]).configure()
 parity = m26.verify_custom_models_parity()
 for name, err in parity.items():
     print(f"Custom ExprVm C++ vs Python parity — {name}: max|diff|={err:.2e}")
-print(f"Configured NetworkSet subnets: {[s.name for s in bw_net.subnets]} | monitors: {[type(m).__name__ for m in bw_sn.monitors]}")
+print(f"Configured NetworkSet subnets: {[s.name for s in bw_net.subnets]} | monitors: {[type(r.monitor).__name__ for r in bw_sn.monitors]}")
 
 # %% [markdown]
 # ## 3. Figures 4 & 5 — Deterministic & Stochastic Parity + BOLD (HRF & Balloon-Windkessel)
@@ -88,6 +88,8 @@ print(f"Configured NetworkSet subnets: {[s.name for s in bw_net.subnets]} | moni
 # With identical initial conditions, native `tvb_library` C++ (`scientific_profile="classic_compat"`) matches `TVB-Python` closely across 379-ROI `ReducedWongWang`, 68-ROI HRF `monitors.Bold` (**raw un-demeaned HRF output**), and stochastic BEI. Panel D times our native C++ `monitors.BalloonWindkessel` kernel (reference: Paper **Table 4** reports 68-ROI Balloon–Windkessel timing `FAST_TVB 10.89 s` vs. `TVB C++ 4.26 s`, `2.6×`).
 #
 # > **Noise amplitude discrepancy vs. Paper Fig. 5 caption**: Paper Fig. 5's caption prints `σ = 1e-5`, whereas `tvb-root-cpp` passes `nsig = 1e-5` which under TVB's `Additive` convention yields $\sigma = \sqrt{2\,\text{nsig}} \approx 4.47\times 10^{-3}$ — **`447×` larger** than `σ = 1e-5`! We match `tvb-root-cpp`'s `nsig = 1e-5` so fluctuations are visibly comparable.
+#
+# > **Horizon note (Paper Fig. 5)**: the paper uses a **10 s** direct TVB-vs-C++ BEI run and a **200 s** BOLD run; this demo uses **30 s** for both the HRF BOLD / stochastic BEI parity runs (and **60 s** for the C++ Balloon-Windkessel timing in panel D; **5 s** for 379-ROI RWW parity).
 
 # %%
 res_fig1 = m26.run_fig1_parity_and_bold(data)
@@ -104,7 +106,7 @@ plt.show()
 #
 # We benchmark native `tvb_library` C++ against `TVB-Python` on Tables 1–3 workload families, fit empirical log-log scaling slopes vs. the $\mathcal{O}(N^2)$ reference (note: at `2 s, dt = 0.2 ms`, per-step dispatch vs. memory-bandwidth overhead shifts the empirical slopes away from ideal quadratic; exact slopes are printed dynamically below), and sweep `cpu-openmp` vs. `vulkan` (`backend.sweep`).
 #
-# > **Benchmark comparability caveat**: Shorter deterministic demo horizons (`2–30 s`) and local hardware produce total sweep wall times ~`20,000×` shorter than Paper Fig. 8's `~11.5 min` dispatch regime.
+# > **Benchmark comparability caveat**: Shorter demo horizons (**0.8–10 s** benchmarks; **60 s** C++ Balloon-Windkessel timing) versus the paper's **10 s** (Tables 1/2), **2 min** BOLD (Fig. 4), and **200 s** (Fig. 5) horizons, plus local hardware, produce total sweep wall times ~`20,000×` shorter than Paper Fig. 8's `~11.5 min` dispatch regime.
 
 # %%
 res_fig2 = m26.run_fig2_benchmarks_and_scaling(data)
@@ -168,7 +170,9 @@ plt.show()
 #
 # Using `tvb.analyzers.fcd` (`balance_fic_analytical`, `compute_fc`, `compute_ph_fcd`, `fcd_ks_distance`) and `ReceptorModulatedBEIExpr` on `Human_66.npz`:
 # - **Panel A (Fig. 9)**: Analytical FIC clamps maximum excitatory firing rate near `~3 Hz` up to high coupling $G$, preventing `E–E` runaway.
-# - **Panels B–D (Fig. 10)**: Two-stage Placebo fitting ($G^*$) and LSD `5-HT2A` gain sweep ($s^*$). Panel B uses common random numbers (`seed = 300` vs. Placebo `seed = 101`, recovering $G^* = 1.92$ vs. target `1.80`). Panel C pools **`n_pool = 5` realizations per $s$-value** (`seeds 400–404` vs. pooled `101–105` Placebo and `202–206` LSD references across `96 s` BOLD windows), reducing finite-sample FCD KS variance so the minimum recovers **`s* = 0.23` vs. target `0.20`** (`KS ≈ 0.08` at `s = 0.20`, `≈ 0.06` at `s = 0.23`). Panel D shows `n = 10` virtual participants per condition (paper Fig. 10c uses `n = 15`).
+# - **Panels B–D (Fig. 10)**: Two-stage Placebo fitting ($G^*$) and LSD `5-HT2A` gain sweep ($s^*$), executed in parallel via `backend.sweep` (preferring hardware Vulkan GPU with `cpu-openmp` fallback) across `96 s` BOLD windows. **Both** Panel B (`G*`, `seeds 300–304`) and Panel C (`s*`, `seeds 400–404`) pool **`n_pool = 5` realizations per parameter value** against pooled `101–105` Placebo and `202–206` LSD references. Note that the non-monotonic bump near `G = 2.12` in Panel B persists even at `n_pool = 10` (a real phase-FCD re-entry effect of analytical FIC on `Human_66.npz`). Panel D shows `n = 10` virtual participants per condition.
+#
+# > **Fig. 10 proxy disclosure**: Panels B–D are a **synthetic self-consistent proxy** at $(G^* = 1.8,\; s^* = 0.20,\; n = 10)$ — the recovered $(G^*, s^*) \approx (2.50, 0.15)$ (with $G^* = 2.50$ sitting at the upper edge of the coupling sweep) are proxy-relative. The paper's **Fig. 10 caption reports the empirical optimum at $\approx (G, s) = (0.2, 0.045)$ with $n = 15$ participants**; those empirical LSD fMRI/PET optimum coordinates are not reproduced here because the empirical maps are not bundled.
 
 # %%
 j_check = balance_fic_analytical(data["sc_66"], 1.8)

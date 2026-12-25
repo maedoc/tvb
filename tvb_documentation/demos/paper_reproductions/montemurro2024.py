@@ -61,15 +61,22 @@ TEN20_LABELS = (
 )
 
 
-def _summarize_meta_ages(rows: Sequence[Dict[str, str]]) -> Dict[str, int]:
+def _summarize_meta_ages(rows: Sequence[Dict[str, str]]) -> Dict[str, object]:
     young, older = 0, 0
+    y_edu: Dict[str, int] = {}
+    o_edu: Dict[str, int] = {}
     for row in rows:
         age = str(row.get("Age", "")).strip()
+        edu = str(row.get("Education", "")).strip() or "n/a"
+        if edu == "Gymansium":
+            edu = "Gymnasium"
         if age in ("20-25", "25-30", "30-35", "35-40"):
             young += 1
+            y_edu[edu] = y_edu.get(edu, 0) + 1
         elif age in ("55-60", "60-65", "65-70", "70-75", "75-80"):
             older += 1
-    return {"young": young, "older": older, "total": len(rows)}
+            o_edu[edu] = o_edu.get(edu, 0) + 1
+    return {"young": young, "older": older, "total": len(rows), "young_edu": y_edu, "older_edu": o_edu}
 
 
 def _synthetic_lemon(seed: int = 42) -> Dict[str, object]:
@@ -98,7 +105,7 @@ def _synthetic_lemon(seed: int = 42) -> Dict[str, object]:
             groups[label].append({"sid": sid, "data": data, "sfreq": fs, "ch_names": list(POST_LABELS), "age": age, "education": "n/a"})
     return {
         "groups": groups,
-        "meta_summary": {"young": 153, "older": 74, "total": 227},
+        "meta_summary": {"young": 153, "older": 74, "total": 227, "young_edu": {}, "older_edu": {}},
         "is_synthetic": True,
     }
 
@@ -132,6 +139,7 @@ def load_montemurro2024_dataset(
                 "ch_names": list(rec["ch_names"]),
                 "age": str(meta.get("Age", "n/a")),
                 "education": str(meta.get("Education", "n/a")),
+                "gender": str(meta.get("Gender_ 1=female_2=male", "n/a")),
             })
         return {
             "groups": groups,
@@ -154,12 +162,16 @@ def analyze_aperiodic_and_alpha(
     target_labels: Sequence[str] = POST_LABELS,
     *,
     fit_range: Tuple[float, float] = (5.0, 40.0),
-    alpha_band: Tuple[float, float] = (6.0, 14.0),
+    alpha_band: Tuple[float, float] = (3.0, 15.0),
+    exclude_bands: Sequence[Tuple[float, float]] | None = ((7.0, 13.0), (13.0, 28.0)),
+    peak_z: float = 1.0,
 ) -> Dict[str, object]:
-    """Extract Welch PSD, alpha-excluded 1/f exponent/offset/R² via ``spectral.detrend_one_over_f``, and IAPF.
+    """Extract Welch PSD, peak/beta-masked 1/f exponent/offset/R² via ``spectral.detrend_one_over_f``, and IAPF.
 
-    Uses ``fit_range=(5.0, 40.0)`` by default to avoid the high-pass/ICA flat shoulder
-    below 5 Hz in preprocessed LEMON spectra.
+    Uses ``fit_range=(5.0, 40.0)``, ``exclude_bands=((7.0, 13.0), (13.0, 28.0))``, and
+    iterative peak masking ``peak_z=1.0`` by default so neither alpha nor the Older-group
+    beta bump (15–25 Hz) biases the aperiodic ``1/f`` slope. Also reports a ``(3.0, 40.0) Hz``
+    range sensitivity fit.
     """
     lower = [str(c).strip().lower() for c in ch_names]
     wanted = {t.lower() for t in target_labels}
@@ -169,12 +181,20 @@ def analyze_aperiodic_and_alpha(
     freqs, psd = spectral.compute_welch_psd(sub.T, fs=sfreq, nperseg=nperseg, axis=0)
     psd_mean = psd.mean(axis=1)
     _, slope_raw, _ = spectral.detrend_one_over_f(freqs, psd_mean, fit_range=fit_range)
-    det_log, slope, intercept, info = spectral.detrend_one_over_f(
+    _, slope, intercept, info = spectral.detrend_one_over_f(
         freqs,
         psd_mean,
         fit_range=fit_range,
-        exclude_bands=[(7.0, 13.0)],
-        peak_z=np.inf,
+        exclude_bands=list(exclude_bands) if exclude_bands else None,
+        peak_z=peak_z,
+        return_info=True,
+    )
+    _, slope_wide, _, info_wide = spectral.detrend_one_over_f(
+        freqs,
+        psd_mean,
+        fit_range=(3.0, 40.0),
+        exclude_bands=list(exclude_bands) if exclude_bands else None,
+        peak_z=peak_z,
         return_info=True,
     )
     f_fit = np.asarray(info["freqs"], dtype=np.float64)
@@ -190,6 +210,8 @@ def analyze_aperiodic_and_alpha(
         "fit_line": fit_line,
         "exponent": float(-slope),
         "exponent_tvb_raw": float(-slope_raw),
+        "exponent_3_40": float(-slope_wide),
+        "fit_r2_3_40": float(info_wide["r2"]),
         "offset": float(intercept),
         "fit_r2": float(info["r2"]),
         "iapf_raw": iapf_raw,
@@ -218,8 +240,10 @@ def summarize_lemon_groups(group_recs: Dict[str, List[Dict[str, object]]]) -> Di
             "fit_q50": np.median(fit_stack, axis=0),
             "per_q50": np.median(per_stack, axis=0),
             "exponent": np.percentile([it["exponent"] for it in items], [25, 50, 75]),
+            "exponent_3_40": np.percentile([it["exponent_3_40"] for it in items], [25, 50, 75]),
             "offset": np.percentile([it["offset"] for it in items], [25, 50, 75]),
             "fit_r2": float(np.median([it["fit_r2"] for it in items])),
+            "fit_r2_3_40": float(np.median([it["fit_r2_3_40"] for it in items])),
             "iapf_periodic": np.percentile([it["iapf_periodic"] for it in items], [25, 50, 75]),
         }
     return out
@@ -296,7 +320,7 @@ def plot_empirical_lemon(
     axes[0].xaxis.set_minor_formatter(plt.NullFormatter())
     axes[0].set_xlabel("Frequency (Hz)")
     axes[0].set_ylabel("PSD (median ± IQR)")
-    axes[0].set_title("Posterior PSD & α-Excluded 1/f Fit (5–40 Hz)")
+    axes[0].set_title("Posterior PSD & α/β-Masked 1/f Fit (5–40 Hz)")
     axes[0].legend(frameon=False, fontsize=7.4)
     axes[0].grid(alpha=0.3, which="both")
 
@@ -335,9 +359,11 @@ def plot_tvb_aging_manifold(
     cv_vals: np.ndarray,
     cv_iapf: np.ndarray,
     cv_exp: np.ndarray,
+    cv_iapf_strong: np.ndarray | None = None,
+    cv_exp_strong: np.ndarray | None = None,
 ) -> plt.Figure:
-    """Plot 2D JansenRit (b, B) 1/f exponent + IAPF maps and conduction-velocity control."""
-    fig, axes = plt.subplots(1, 3, figsize=(14.4, 4.3))
+    """Plot 2D JansenRit (b, B) 1/f exponent + IAPF maps and weak vs strong-coupling cv control."""
+    fig, axes = plt.subplots(1, 3, figsize=(14.8, 4.4))
     fig.suptitle(
         "TVB JansenRit (DK-68 + 10-20 EEG) — Aging 1/f Flattening & Alpha Slowing Manifold",
         fontsize=11.5,
@@ -364,25 +390,31 @@ def plot_tvb_aging_manifold(
     axes[1].set_yticks(b_vals)
     axes[1].set_xlabel("Inhibitory gain B (mV)  [↓ B ⇒ ↑ E/I]")
     axes[1].set_ylabel("Inhibitory rate b (ms⁻¹)")
-    axes[1].set_title("Posterior Peak Freq. IAPF (Hz)")
+    axes[1].set_title("Peak Freq. IAPF (Hz, 3–15 Hz band)")
     fig.colorbar(im1, ax=axes[1], shrink=0.85)
 
-    axes[2].plot(cv_vals, cv_iapf, "o-", color="#e63946", lw=2.0, label="IAPF (Hz)")
+    axes[2].plot(cv_vals, cv_iapf, "o-", color="#e63946", lw=2.0, label="IAPF (a=0.45)")
+    if cv_iapf_strong is not None:
+        axes[2].plot(cv_vals, cv_iapf_strong, "^-", color="#d97706", lw=2.0, label="IAPF (a=10.0)")
     axes[2].set_xlabel("Axonal conduction velocity v (m/s)")
     axes[2].set_ylabel("IAPF (Hz)", color="#e63946")
-    axes[2].set_ylim(5.0, 11.5)
+    y_all_iapf = np.concatenate([cv_iapf, cv_iapf_strong]) if cv_iapf_strong is not None else cv_iapf
+    axes[2].set_ylim(min(3.5, float(y_all_iapf.min()) - 0.8), max(12.0, float(y_all_iapf.max()) + 1.0))
     axes[2].ticklabel_format(axis="y", useOffset=False)
     axes[2].tick_params(axis="y", labelcolor="#e63946")
     ax2 = axes[2].twinx()
-    ax2.plot(cv_vals, cv_exp, "s--", color="#1d3557", lw=1.8, label="1/f χ")
+    ax2.plot(cv_vals, cv_exp, "s--", color="#1d3557", lw=1.7, label="χ (a=0.45)")
+    if cv_exp_strong is not None:
+        ax2.plot(cv_vals, cv_exp_strong, "d--", color="#0ea5e9", lw=1.7, label="χ (a=10.0)")
     ax2.set_ylabel("1/f exponent χ", color="#1d3557")
-    ax2.set_ylim(min(1.0, float(np.min(cv_exp)) - 0.3), max(2.0, float(np.max(cv_exp)) + 0.3))
+    y_all_exp = np.concatenate([cv_exp, cv_exp_strong]) if cv_exp_strong is not None else cv_exp
+    ax2.set_ylim(min(0.8, float(y_all_exp.min()) - 0.3), max(2.6, float(y_all_exp.max()) + 0.4))
     ax2.ticklabel_format(axis="y", useOffset=False)
     ax2.tick_params(axis="y", labelcolor="#1d3557")
     h1, l1 = axes[2].get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
-    axes[2].legend(h1 + h2, l1 + l2, loc="upper right", frameon=False, fontsize=8.0)
-    axes[2].set_title("Velocity Invariance (Weak a=0.45)")
+    axes[2].legend(h1 + h2, l1 + l2, loc="best", frameon=True, framealpha=0.85, fontsize=6.8)
+    axes[2].set_title("Conduction Velocity: Weak vs Strong")
     axes[2].grid(alpha=0.3)
     fig.tight_layout()
     return fig

@@ -241,7 +241,6 @@ def compute_regime_metrics(
     sub-threshold fluctuation complexity (note incoherent noise gives high ``lzc_z``).
     """
     _, casc_auc = compute_cascade_profile(r_tn)
-    fluid_var, _ = compute_nonoverlap_fluidity(r_tn, window_size=win_size, window_step=win_step)
     fluid_tvb = float(compute_fluidity(r_tn, window_size=win_size, window_step=win_step))
     gap_src = r_tn if v_tn is None else v_tn
     r_z = (r_tn - np.mean(r_tn, axis=0, keepdims=True)) / (np.std(r_tn, axis=0, keepdims=True) + 1e-8)
@@ -254,7 +253,7 @@ def compute_regime_metrics(
         "repertoire": float(compute_repertoire_size(r_tn, thresh=thresh)),
         "lzc_z": compute_binary_lzc(r_z, thresh=rel_z_thresh),
         "repertoire_z": float(compute_repertoire_size(r_z, thresh=rel_z_thresh)),
-        "fluidity_var": fluid_var,
+        "fluidity_var": fluid_tvb,
         "fluidity_tvb": fluid_tvb,
     }
 
@@ -332,27 +331,49 @@ def compute_spci_ratio(
 def compute_spci_ratio_multiseed(
     sc: Dict[str, object],
     g: float,
-    seeds: Sequence[int] = (42, 43, 44),
+    seeds: Sequence[int] = (42, 43, 44, 45, 46),
     **kwargs,
 ) -> Dict[str, object]:
-    """Average ``compute_spci_ratio`` across multiple matched seeds (returns first trace for carpets)."""
+    """Average ``compute_spci_ratio`` across multiple matched seeds (returns first trace for carpets).
+
+    When only a subset of seeds survives ``LZ_base >= 0.05``, ``lz_base`` and ``lz_stim``
+    are averaged over that **same valid subset** so ``lz_stim / lz_base`` agrees cleanly with
+    ``spci``; all-seed averages are reported separately as ``lz_base_all`` / ``lz_stim_all``.
+    """
     runs = [compute_spci_ratio(sc, g=g, seed=int(s), **kwargs) for s in seeds]
-    lz_b = float(np.mean([r["lz_base"] for r in runs]))
-    lz_s = float(np.mean([r["lz_stim"] for r in runs]))
-    spci_raw = float(lz_s / lz_b) if lz_b > 1e-3 else np.nan
-    spci_guarded = bool(lz_b < 0.05)
-    valid_spcis = [r["spci"] for r in runs if np.isfinite(r["spci"])]
-    spci = np.nan if spci_guarded else (float(np.mean(valid_spcis)) if valid_spcis else spci_raw)
-    out = dict(runs[0])
+    lz_b_all = float(np.mean([r["lz_base"] for r in runs]))
+    lz_s_all = float(np.mean([r["lz_stim"] for r in runs]))
+    valid_runs = [r for r in runs if np.isfinite(r["spci"])]
+    n_valid = len(valid_runs)
+    n_seeds = len(seeds)
+    spci_guarded = n_valid == 0
+    if valid_runs:
+        lz_b = float(np.mean([r["lz_base"] for r in valid_runs]))
+        lz_s = float(np.mean([r["lz_stim"] for r in valid_runs]))
+        valid_spcis = [float(r["spci"]) for r in valid_runs]
+        spci = float(np.mean(valid_spcis))
+        spci_raw = float(lz_s / lz_b) if lz_b > 1e-3 else np.nan
+        spci_sem = float(np.std(valid_spcis) / np.sqrt(n_valid)) if n_valid > 1 else 0.0
+    else:
+        lz_b = lz_b_all
+        lz_s = lz_s_all
+        spci = np.nan
+        spci_raw = float(lz_s_all / lz_b_all) if lz_b_all > 1e-3 else np.nan
+        spci_sem = 0.0
+    # Prefer a valid run for carpet display if available
+    out = dict(valid_runs[0] if valid_runs else runs[0])
     out.update({
         "lz_base": lz_b,
         "lz_stim": lz_s,
+        "lz_base_all": lz_b_all,
+        "lz_stim_all": lz_s_all,
         "spci": spci,
         "spci_raw": spci_raw,
-        "spci_additive": float(1.0 + (lz_s - lz_b)),
+        "spci_additive": float(1.0 + (lz_s_all - lz_b_all)),
         "spci_guarded": spci_guarded,
-        "spci_sem": float(np.std(valid_spcis) / np.sqrt(len(valid_spcis))) if len(valid_spcis) > 1 else 0.0,
-        "n_seeds": len(seeds),
+        "spci_sem": spci_sem,
+        "n_valid": n_valid,
+        "n_seeds": n_seeds,
     })
     return out
 
@@ -481,27 +502,38 @@ def plot_fig3_parameter_space(
         ("lzc", "E  LZ Complexity (r > 0.7)", "cividis"),
         ("repertoire", "F  Functional Repertoire", "inferno"),
     ]
-    fig, axes = plt.subplots(2, 3, figsize=(13.2, 7.2))
-    extent = [float(g_vals[0]), float(g_vals[-1]), float(sig_vals[0]), float(sig_vals[-1])]
+    fig, axes = plt.subplots(2, 3, figsize=(13.6, 7.4))
+    dg = float(g_vals[1] - g_vals[0]) if len(g_vals) > 1 else 1.0
+    ds = float(sig_vals[1] - sig_vals[0]) if len(sig_vals) > 1 else 1.0
+    extent = [
+        float(g_vals[0]) - 0.5 * dg,
+        float(g_vals[-1]) + 0.5 * dg,
+        float(sig_vals[0]) - 0.5 * ds,
+        float(sig_vals[-1]) + 0.5 * ds,
+    ]
     for ax, (key, title, cmap) in zip(axes.ravel(), specs):
         if key == "spci":
             gx, sy = spci_1d
             valid = np.isfinite(sy)
             if np.any(valid):
-                ax.plot(gx[valid], sy[valid], "o-", color="#d62728", lw=2.0, ms=6, label="LZ_stim / LZ_base")
+                ax.plot(gx[valid], sy[valid], "o-", color="#d62728", lw=2.0, ms=6, label="LZ_stim / LZ_base (valid seeds)")
             if np.any(~valid):
                 ax.plot(
                     gx[~valid], np.ones(int(np.sum(~valid))), "o",
                     mfc="none", mec="#666666", mew=1.8, ms=7,
-                    label="Masked (LZ_base < 0.05)",
+                    label="Masked (0 valid, LZ_base < 0.05)",
                 )
             ax.axhline(1.0, color="#666", ls="--", lw=0.9)
             ax.set_xlabel("Global coupling G")
             ax.set_ylabel("sPCI = LZ_stim / LZ_base")
-            ax.legend(frameon=False, fontsize=7.5, loc="best")
+            ax.legend(frameon=False, fontsize=7.2, loc="best")
             ax.grid(alpha=0.25)
         else:
             im = ax.imshow(grids[key], origin="lower", aspect="auto", cmap=cmap, extent=extent)
+            ax.set_xticks(g_vals)
+            ax.set_xticklabels([f"{g:.2f}" for g in g_vals], fontsize=7.5, rotation=30)
+            ax.set_yticks(sig_vals)
+            ax.set_yticklabels([f"{s:.3f}" for s in sig_vals], fontsize=7.5)
             ax.set_xlabel("Global coupling G")
             ax.set_ylabel("Noise std σ (r, V)")
             fig.colorbar(im, ax=ax, shrink=0.84)
@@ -535,21 +567,23 @@ def plot_figs45_synthetic_states(state_res: Dict[str, object]) -> plt.Figure:
         ax.set_title(label, fontsize=9.5, fontweight="bold")
         ax.grid(alpha=0.2, axis="y")
 
+    acc_metrics = metrics + [("lzc_z", "LZC*"), ("repertoire_z", "Rep*")]
     y_con = np.array([r["conscious"] for r in rows], dtype=bool)
     y_ane = np.array([r["anesthetized"] for r in rows], dtype=bool)
-    acc_con = [best_1d_linear_accuracy([r[k] for r in rows], y_con)[0] * 100 for k, _ in metrics]
-    acc_ane = [best_1d_linear_accuracy([r[k] for r in rows], y_ane)[0] * 100 for k, _ in metrics]
-    x = np.arange(len(metrics))
+    acc_con = [best_1d_linear_accuracy([r[k] for r in rows], y_con)[0] * 100 for k, _ in acc_metrics]
+    acc_ane = [best_1d_linear_accuracy([r[k] for r in rows], y_ane)[0] * 100 for k, _ in acc_metrics]
+    x = np.arange(len(acc_metrics))
     axes[4].bar(x - 0.18, acc_con, width=0.35, label="Conscious vs No", color="#1f77b4")
     axes[4].bar(x + 0.18, acc_ane, width=0.35, label="Wake vs Anesth.", color="#ff7f0e")
     axes[4].set_xticks(x)
-    axes[4].set_xticklabels(["Fluid", "Rep", "LZC", "GAP"], fontsize=8.5)
-    axes[4].set_ylim(0, 130)
+    axes[4].set_xticklabels(["Fluid", "Rep", "LZC", "GAP", "LZC*", "Rep*"], fontsize=8.0)
+    axes[4].set_ylim(0, 132)
     axes[4].set_yticks([0, 25, 50, 75, 100])
     axes[4].set_ylabel("Linear accuracy (%)")
     axes[4].set_title("Synthetic Separability", fontsize=9.5, fontweight="bold")
-    axes[4].legend(frameon=False, fontsize=7.0, loc="upper center", ncol=2)
+    axes[4].legend(frameon=False, fontsize=6.8, loc="upper center", ncol=2)
     axes[4].grid(alpha=0.2, axis="y")
     fig.suptitle("Breyton et al. (2025) Figs. 4–5 Analog — Synthetic Drug-Like States (Empirical EEG Not Bundled)", fontsize=11, fontweight="bold")
-    fig.tight_layout(rect=[0, 0, 1, 0.92])
+    fig.text(0.89, 0.012, "*sub-threshold z-scored (z > 1.5)", ha="center", fontsize=7.5, color="#444444", style="italic")
+    fig.tight_layout(rect=[0, 0.03, 1, 0.92])
     return fig

@@ -203,8 +203,10 @@ def extract_eeg_and_bold(
     v_pyr = p["C2"] * x1 - p["C4"] * x2 + p["C"] * alpha * z_in
     arg = np.clip(r0 * (p["v0"] - v_pyr), -40.0, 40.0)
     zeta = p["e0"] / (1.0 + np.exp(arg))
+    # Paper Eqs. (8)-(9) use resting oxygen extraction E0 = 0.4, giving k1=2.7726, k2=0.2, k3=0.5
+    # (the stephan2007_3t preset alone would resolve to E0=0.34 -> k1=2.3567, k2=0.17, k3=0.5).
     bw_out = apply_balloon_windkessel(
-        zeta, dt_ms=dt_sample_ms, tr_ms=tr_ms, preset="stephan2007_3t"
+        zeta, dt_ms=dt_sample_ms, tr_ms=tr_ms, preset="stephan2007_3t", E0=0.4
     )
     bold = np.asarray(bw_out[1] if isinstance(bw_out, tuple) else bw_out, dtype=np.float64)
     cut_e = min(int(round(burn_s * 1000.0 / dt_sample_ms)), max(0, v_pyr.shape[0] // 4))
@@ -215,15 +217,21 @@ def extract_eeg_and_bold(
 def compute_pos_sfc(
     bold_tn: np.ndarray,
     fs_hz: float = 1.0,
-    band: Tuple[float, float] = (0.02, 0.15),
+    band: Tuple[float, float] = (0.02, 0.10),
     flatline_std: float = 1e-4,
 ) -> np.ndarray:
-    """Bandpass BOLD and return positive-weighted static FC matrix (diagonal & flatlines zeroed)."""
+    """Bandpass BOLD and return positive-weighted static FC matrix (diagonal & flatlines zeroed).
+
+    The band upper edge (0.10 Hz) and 3rd-order **Bessel** filter match the paper's Methods;
+    the paper's 0.01 Hz lower edge and FT-surrogate/FDR thresholding require the paper's 660 s
+    simulations and are out of this demo's budget (40 s post-burn-in trace), so positive
+    clipping is kept and disclosed in the demo scope table.
+    """
     flatline = np.std(bold_tn, axis=0) < flatline_std
     nyq = 0.5 * fs_hz
     lo, hi = max(0.01, band[0]), min(band[1], 0.48 * fs_hz)
     if lo < hi and bold_tn.shape[0] > 18:
-        b, a = signal.butter(3, [lo / nyq, hi / nyq], btype="band")
+        b, a = signal.bessel(3, [lo / nyq, hi / nyq], btype="band")
         sig = signal.filtfilt(b, a, bold_tn - bold_tn.mean(axis=0, keepdims=True), axis=0)
     else:
         sig = bold_tn - bold_tn.mean(axis=0, keepdims=True)
@@ -324,8 +332,13 @@ def compute_eeg_sync_and_snr(eeg_tn: np.ndarray, fs_hz: float = 100.0) -> Tuple[
         f_pk = float(f_sub[pk_i])
         peak_freqs.append(f_pk)
         sig_m = np.abs(f_sub - f_pk) <= 1.0
+        # Eq. (11): exclude the 2nd-5th harmonics (±1 Hz around k * f_pk) from the noise band
+        harm_m = np.zeros_like(sig_m)
+        for k in range(2, 6):
+            harm_m |= np.abs(f_sub - k * f_pk) <= 1.0
+        noi_m = ~sig_m & ~harm_m
         p_sig = float(np.sum(p_sub[sig_m, ch]))
-        p_noi = float(np.sum(p_sub[~sig_m, ch]))
+        p_noi = float(np.sum(p_sub[noi_m, ch]))
         if p_sig > 1e-18 and p_noi > 1e-18:
             snrs.append(10.0 * np.log10(p_sig / p_noi))
     f_med = float(np.median(peak_freqs))
@@ -411,6 +424,23 @@ def analyze_sweep_batch(
     return out
 
 
+def _centre_extent(x_vals: np.ndarray, y_vals: np.ndarray) -> list:
+    """Centre-aware ``imshow`` extent: pixel CENTRES land on the data values, not pixel edges."""
+    x = np.asarray(x_vals, dtype=np.float64)
+    y = np.asarray(y_vals, dtype=np.float64)
+    dx = float(np.mean(np.diff(x))) if len(x) > 1 else 1.0
+    dy = float(np.mean(np.diff(y))) if len(y) > 1 else 1.0
+    return [float(x[0] - dx / 2.0), float(x[-1] + dx / 2.0), float(y[0] - dy / 2.0), float(y[-1] + dy / 2.0)]
+
+
+def _set_param_ticks(ax, x_vals: np.ndarray, y_vals: np.ndarray) -> None:
+    """Place categorical ticks exactly at the sampled parameter values."""
+    ax.set_xticks(np.asarray(x_vals, dtype=np.float64))
+    ax.set_xticklabels([f"{v:g}" for v in x_vals], fontsize=8)
+    ax.set_yticks(np.asarray(y_vals, dtype=np.float64))
+    ax.set_yticklabels([f"{v:g}" for v in y_vals], fontsize=8)
+
+
 def plot_fig2_alpha_beta(
     alpha_vals: np.ndarray,
     beta_vals: np.ndarray,
@@ -419,15 +449,17 @@ def plot_fig2_alpha_beta(
 ) -> plt.Figure:
     """Fig. 2: E_w and Q_w across (alpha, beta) plus 1D slices."""
     fig, axes = plt.subplots(2, 2, figsize=(11.6, 7.2))
-    extent = [float(alpha_vals[0]), float(alpha_vals[-1]), float(beta_vals[0]), float(beta_vals[-1])]
+    extent = _centre_extent(alpha_vals, beta_vals)
     im0 = axes[0, 0].imshow(eff_2d, origin="lower", aspect="auto", cmap="viridis", extent=extent)
     axes[0, 0].set_title(r"A  Global Efficiency $E_w$ (Integration)", fontweight="bold")
     axes[0, 0].set_xlabel("Excitatory gain α"); axes[0, 0].set_ylabel("Inhibitory gain β")
+    _set_param_ticks(axes[0, 0], alpha_vals, beta_vals)
     fig.colorbar(im0, ax=axes[0, 0], shrink=0.84)
 
     im1 = axes[0, 1].imshow(mod_2d, origin="lower", aspect="auto", cmap="magma", extent=extent)
     axes[0, 1].set_title(r"B  Modularity $Q_w$ (Segregation)", fontweight="bold")
     axes[0, 1].set_xlabel("Excitatory gain α"); axes[0, 1].set_ylabel("Inhibitory gain β")
+    _set_param_ticks(axes[0, 1], alpha_vals, beta_vals)
     fig.colorbar(im1, ax=axes[0, 1], shrink=0.84)
 
     bi = int(np.argmin(np.abs(beta_vals - 0.25)))
@@ -475,7 +507,7 @@ def plot_figs45_alpha_r0(
     res_b04: Dict[str, np.ndarray],
 ) -> plt.Figure:
     """Figs. 4–5: (alpha, r0) maps comparing beta=0 vs beta=0.4 for BOLD and EEG metrics."""
-    extent = [float(alpha_vals[0]), float(alpha_vals[-1]), float(r0_vals[0]), float(r0_vals[-1])]
+    extent = _centre_extent(alpha_vals, r0_vals)
     shape = (len(r0_vals), len(alpha_vals))
     panels = [
         (res_b0["eff"], r"$E_w$ (β = 0.0)", "viridis"),
@@ -490,6 +522,7 @@ def plot_figs45_alpha_r0(
         im = ax.imshow(arr.reshape(shape), origin="lower", aspect="auto", cmap=cmap, extent=extent)
         ax.set_title(title, fontsize=9.8, fontweight="bold")
         ax.set_xlabel("Excitatory gain α"); ax.set_ylabel("Filter gain r₀ (mV⁻¹)")
+        _set_param_ticks(ax, alpha_vals, r0_vals)
         fig.colorbar(im, ax=ax, shrink=0.84)
     fig.suptitle("Coronel-Oliveros et al. (2021) Figs. 4–5 — Inhibitory Gain Enables NA Integration", fontsize=12, fontweight="bold")
     fig.tight_layout(rect=[0, 0, 1, 0.94])
@@ -503,7 +536,7 @@ def plot_figs67_fcd(
     example_fcds: Sequence[Tuple[str, np.ndarray]],
 ) -> plt.Figure:
     """Figs. 6–7: Clarkson FCD examples, multistability var(FCD), and speed d_typ."""
-    extent = [float(alpha_vals[0]), float(alpha_vals[-1]), float(r0_vals[0]), float(r0_vals[-1])]
+    extent = _centre_extent(alpha_vals, r0_vals)
     shape = (len(r0_vals), len(alpha_vals))
     fig, axes = plt.subplots(2, 3, figsize=(13.2, 6.9))
     for ci, (lbl, fcd_m) in enumerate(example_fcds[:3]):
@@ -515,11 +548,13 @@ def plot_figs67_fcd(
     im_v = axes[1, 0].imshow(res_b04["var_fcd"].reshape(shape), origin="lower", aspect="auto", cmap="viridis", extent=extent)
     axes[1, 0].set_title("A  Multistability var(FCD) (β = 0.4)", fontweight="bold")
     axes[1, 0].set_xlabel("Excitatory gain α"); axes[1, 0].set_ylabel("Filter gain r₀")
+    _set_param_ticks(axes[1, 0], alpha_vals, r0_vals)
     fig.colorbar(im_v, ax=axes[1, 0], shrink=0.82)
 
     im_d = axes[1, 1].imshow(res_b04["d_typ"].reshape(shape), origin="lower", aspect="auto", cmap="magma", extent=extent)
     axes[1, 1].set_title("B  Typical FCD Speed d_typ (β = 0.4)", fontweight="bold")
     axes[1, 1].set_xlabel("Excitatory gain α"); axes[1, 1].set_ylabel("Filter gain r₀")
+    _set_param_ticks(axes[1, 1], alpha_vals, r0_vals)
     fig.colorbar(im_d, ax=axes[1, 1], shrink=0.82)
 
     ri = len(r0_vals) - 1

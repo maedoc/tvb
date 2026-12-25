@@ -40,8 +40,8 @@
 # |---|---|---|
 # | Equations & constants | 10-ODE Table 1 / `dsb-lab/LaNMM/main/lanmm.py` (`C_7 = C_{PV->P2} = 550` healthy baseline; `C_7 = 300` in Fig. 10b early-AD; `C_2 = 33.7`) | **Exact 10-ODE `ExprModel.from_equations`**, verified vs. `solve_ivp`, using healthy baseline **`C6 = 550.0`** (with `C6 = 300.0` early-AD / upstream `lanmm.py` comparison printed); keeps upstream `C1 = 33.75` vs. Table 1 `33.7` (`0.15%`) |
 # | Baseline dynamics | Fig. 4 (`p1 = 200`, `p4 = 90` Hz; `f_P2 ≈ 40 Hz`) | Single-column C++ `mosaic` run + SciPy parity check + Welch PSD & PAC |
-# | Parameter space | AUTO-07p + Lyapunov sweep (Fig. 5, 2D map Fig. 7, time series Fig. 8; `p4 > 250 Hz`, Fig. 8 `p4 = 307 Hz`) | Fast 16×16 TVB C++ `nb.sweep(..., grid=True)` over `p1 ∈ [60, 320]`, `p4 ∈ [20, 340]` Hz |
-# | CFC quantification | Separate `δ(2–4), θ(4–8), α(8–13)` vs. `γ(30–100 Hz)` MI | `analyzers.spectral` + single broadband Tort KL Modulation Index (`1–14 Hz` vs. `30–80 Hz`) regime map |
+# | Parameter space | AUTO-07p + Lyapunov sweep (Fig. 5, 2D map Fig. 7, time series Fig. 8; `p4 > 250 Hz`, Fig. 8 `p4 = 307 Hz`) | High-resolution 48×48 TVB C++ `nb.sweep(..., grid=True)` (2,304 runs) over `p1 ∈ [60, 320]`, `p4 ∈ [20, 340]` Hz with low-amplitude peak masking |
+# | CFC quantification | Separate `δ(2–4), θ(4–8), α(8–13)` vs. `γ(30–100 Hz)` MI | `analyzers.spectral` + broadband Tort KL MI (`1–14` vs. `30–80 Hz`) regime map **plus** separate `δ/θ/α` vs. `γ (30–100 Hz)` MI maps (Sec. 3.2) |
 # | Cortical extension | Single laminar column (cortical motif) | Optional DK-68 coupled `LaNMM` network (`connectivity_68.zip`) |
 
 # %% [markdown]
@@ -95,11 +95,16 @@ _, psd_p2 = spectral.compute_welch_psd(vp2_tvb - vp2_tvb.mean(), 1000.0, nperseg
 fp1_base = float(spectral.compute_peak_frequency(f_ref, psd_p1, band=(1.0, 25.0)))
 fp2_base = float(spectral.compute_peak_frequency(f_ref, psd_p2, band=(20.0, 85.0)))
 pac_base = a26.compute_pac_modulation_index(vp1_tvb, vp2_tvb, fs_hz=1000.0)
+pac_bands = a26.compute_band_pac_mi(vp1_tvb, vp2_tvb, fs_hz=1000.0)
 surr_mean, surr_max = a26.compute_pac_surrogate_threshold(vp1_tvb, vp2_tvb, fs_hz=1000.0, n_surr=50, seed=42)
 print(
     f"Baseline C6=550 (healthy Table 1 / Fig. 4; p1=200, p4=90 Hz): f_P1 = {fp1_base:.2f} Hz | f_P2 = {fp2_base:.2f} Hz "
     f"(ratio={fp2_base / max(fp1_base, 1e-6):.2f}x) | "
     f"PAC MI (1–14 vs. 30–80 Hz) = {pac_base[0]:.4f} (50-shift null: mean={surr_mean:.4f}, max={surr_max:.4f})"
+)
+print(
+    f"Sec. 3.2 band-specific MI vs. γ(30–100 Hz): "
+    f"δ(2–4)={pac_bands['delta']:.4f} | θ(4–8)={pac_bands['theta']:.4f} | α(8–13)={pac_bands['alpha']:.4f}"
 )
 # Also print early-AD / upstream lanmm.py comparison (Paper Fig. 10b: C_PV->P2 = 300)
 ref_ad = a26.solve_reference_scipy(p1_hz=200.0, p4_hz=90.0, u0=u0, t_end_s=8.0, fs_hz=1000.0, c6_override=300.0)
@@ -115,16 +120,16 @@ plt.show()
 # %% [markdown]
 # ## 2. 2D `(p1, p4)` Parameter Sweep & Cross-Frequency Regime Map (Figs. 5, 7; Fig. 8 time series)
 #
-# We run a 16×16 `nb.sweep(..., grid=True)` directly in the compiled C++ kernel across external drives
+# We run a **48×48** `nb.sweep(..., grid=True)` (2,304 runs) directly in the compiled C++ kernel across external drives
 # $p_1 \in [60, 320]\text{ Hz}$ and $p_4 \in [20, 340]\text{ Hz}$ (covering Paper Fig. 7–8's $\varphi_{e2} > 250\text{ Hz}$ domain, e.g. $307\text{ Hz}$ in Fig. 8), measuring $f_{P_2}$ in the gamma band
-# `(30, 90) Hz` (to avoid slow $P_1$ feedthrough harmonics near `20–25 Hz`) and classifying delta–gamma,
-# theta–gamma, and alpha–gamma coupling regimes only where a single broadband Tort KL Modulation Index (`1–14 Hz` vs. `30–80 Hz`, rather than the paper Sec. 3.2 separate `δ/θ/α` vs. `30–100 Hz` bands) exceeds the
-# 30-shift circular surrogate maximum. (Note: on strictly periodic low-frequency `p1 ≈ 60–90 Hz`
-# regimes over a `4 s` window, circular shifts preserve strong harmonic alignment and raise the null ceiling.)
+# `(30, 90) Hz` (to avoid slow $P_1$ feedthrough harmonics near `20–25 Hz`), masking low-amplitude fixed-point
+# pixels (`SD < 0.25 mV`, shown in gray) to eliminate spurious peak-frequency outliers, and classifying delta–gamma,
+# theta–gamma, and alpha–gamma coupling regimes where broadband Tort KL Modulation Index (`1–14 Hz` vs. `30–80 Hz`) exceeds the
+# 30-shift circular surrogate maximum. We also compute the paper Sec. 3.2 separate `δ(2–4)`, `θ(4–8)`, and `α(8–13)` vs. `γ(30–100 Hz)` MI maps.
 
 # %%
-p1_vals = np.linspace(60.0, 320.0, 16)
-p4_vals = np.linspace(20.0, 340.0, 16)
+p1_vals = np.linspace(60.0, 320.0, 48)
+p4_vals = np.linspace(20.0, 340.0, 48)
 sw_sn = Subnetwork(
     name="col",
     model=a26.build_lanmm_expr_model(p1_hz=200.0, p4_hz=90.0, ext_scale=0.0),
@@ -148,9 +153,15 @@ traces = np.asarray(sw_res.tavg["col"], dtype=np.float64)
 fs_sw = 1000.0 / float(np.median(np.diff(sw_res.times)))
 summary = a26.summarize_sweep_grid(traces, p1_vals, p4_vals, fs_hz=fs_sw)
 counts = {lab: int(np.sum(summary["regime"] == idx)) for idx, lab in enumerate(a26.REGIME_LABELS)}
-print(f"nb.sweep (256 runs) elapsed: {sw_res.elapsed:.2f} s | traces shape: {traces.shape} | fs={fs_sw:.1f} Hz")
-print(f"CFC regime counts: {counts} | max PAC MI = {summary['pac_mi'].max():.4f}")
+print(f"nb.sweep ({len(p1_vals) * len(p4_vals)} runs) elapsed: {sw_res.elapsed:.2f} s | traces shape: {traces.shape} | fs={fs_sw:.1f} Hz")
+print(f"CFC regime counts: {counts} | max PAC MI (broadband) = {summary['pac_mi'].max():.4f}")
+print(
+    f"Sec. 3.2 max band MI vs. γ(30–100 Hz): "
+    f"δ={summary['mi_delta'].max():.4f} | θ={summary['mi_theta'].max():.4f} | α={summary['mi_alpha'].max():.4f}"
+)
 fig_2 = a26.plot_parameter_space_maps(summary)
+plt.show()
+fig_2b = a26.plot_band_pac_maps(summary)
 plt.show()
 
 # %% [markdown]

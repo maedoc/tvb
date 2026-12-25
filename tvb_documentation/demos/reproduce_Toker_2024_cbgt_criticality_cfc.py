@@ -37,10 +37,10 @@
 # |---|---|---|
 # | Brain states & parameters | 3 `.conf` files (`wake`, `anesthesia`, `seizure`) | **Exact parsed `.conf` files** from Figshare `24777081` |
 # | TVB model | `nftsim` C++ neural field (`Nodes=1`) | **20-ODE `EIRSBG` via `ExprModel.from_equations`** + `nb.sweep` + exact 31-dendrite delayed check |
-# | Criticality metrics | LLE + Eq. (14) 0–1 test ($\sigma=0.5$ noise, extrema $>10\%$ prom.) | Simplified 0–1 test $K$ (20 s, 40 Hz downsampling, no $\sigma\eta_n$; `n_c=64`) |
-# | LFP & interpolation | $\sum|V_{\text{dend}}|$; Eq. (8) geometric $P_0(P_1/P_0)^D$ | Signed $\sum V_{\text{dend}}$ (`v_pop`); linear interpolation |
-# | Dendrite peak norm. | Eqs. (4)–(5) `Scaled` $H/\eta(\alpha,\beta)$, $H=31.5\text{ s}^{-1}$ | Parsed & selectable (`scale_hsyn=False` default; `True` collapses all 3 states to fixed pts — see Cell 1) |
-# | CFC information transfer | Signed/normalized transfer entropy (1–13 → 52–104 Hz) | Surrogate-corrected lagged PAC MI (`1–13 Hz` phase → `52–104 Hz` gamma amp; `bins=4` minus 30-shift null, nats; separate scale from Ref. Fig. 8) |
+# | Criticality metrics | LLE + Eq. (14) 0–1 test ($\sigma=0.5$ noise, extrema $>10\%$ prom.) | **Eq. (14) 0–1 test $K$** (extrema $>10\%$ prom., $\sigma=0.5\eta_n$, `n_c=100`) + **Rosenstein LLE** |
+# | LFP & interpolation | $\sum|V_{\text{dend}}|$; Eq. (8) geometric $P_0(P_1/P_0)^D$ | Both **$\sum|V_{\text{dend}}|$ (`lfp_pop`)** & signed `v_pop`; **Eq. (8) geometric interpolation** |
+# | Dendrite peak norm. | Eqs. (4)–(5) `Scaled` $H/\eta(\alpha,\beta)$, $H=31.5\text{ s}^{-1}$ | Parsed & audited (`scale_hsyn=False` default; uniform `31.5/η` collapses all 3 states to fixed pts — see Cell 1) |
+# | CFC information transfer | Signed/normalized transfer entropy (1–13 → 52–104 Hz) | **Surrogate-corrected symbolic/rank TE** (bits) + lagged PAC MI (`bins=4` minus 30-shift null) |
 # | Reference benchmark | Published Fig. 8 sweeps (51 steps each) | Direct comparison against downloaded `figure_8_data.mat` |
 
 # %% [markdown]
@@ -53,7 +53,6 @@
 # %%
 import matplotlib.pyplot as plt
 import numpy as np
-from tvb.analyzers import spectral
 from tvb.simulator import integrators, monitors
 from tvb.simulator.backend.cpp import notebook as nb
 from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork
@@ -68,9 +67,13 @@ state_sims = {}
 for name in ("wake", "anesthesia", "seizure"):
     sim_res = t24.simulate_exact_eirs_delayed(ds[name], t_end_s=20.0, dt_s=0.0005, seed=42)
     state_sims[name] = sim_res
-    ve = sim_res["v_pop"][sim_res["t_s"] >= 1.5, 0]
-    vs = sim_res["v_pop"][sim_res["t_s"] >= 1.5, 3]
-    m = t24.evaluate_state_metrics(ve, vs, float(sim_res["fs_hz"][0]), seed=42)
+    keep = sim_res["t_s"] >= 1.5
+    ve = sim_res["v_pop"][keep, 0]
+    lfp_e = sim_res["lfp_pop"][keep, 0]
+    lfp_s = sim_res["lfp_pop"][keep, 3]
+    fs = float(sim_res["fs_hz"][0])
+    m = t24.evaluate_state_metrics(lfp_e, lfp_s, fs, seed=42)
+    k_signed = t24.compute_zero_one_k(ve, fs, seed=42, method="eq14")
     hs = [
         ds[name]["dends"][c]["hsyn"] / t24.dendrite_eta(ds[name]["dends"][c]["alpha"], ds[name]["dends"][c]["beta"])
         for c in t24.active_connection_ids(ds[name])
@@ -79,9 +82,10 @@ for name in ("wake", "anesthesia", "seizure"):
     sim_sc = t24.simulate_exact_eirs_delayed(ds[name], t_end_s=5.0, dt_s=0.0005, seed=42, scale_hsyn=True)
     ve_sc = sim_sc["v_pop"][sim_sc["t_s"] >= 1.5, 0]
     print(
-        f"  {name:10s}: std(V_e)={ve.std():.4f} | peak={m['peak_hz']:.1f} Hz "
-        f"| K={m['k_stat']:.3f} | T→C ΔMI={m['t2c_cfc']:+.4f} | SpecEnt={m['spec_ent']:.3f} "
-        f"| H/η∈[{min(hs):.3f},{max(hs):.3f}] (scaled std={ve_sc.std():.5f})"
+        f"  {name:10s}: std(V_e)={ve.std():.4f} std(LFP)={lfp_e.std():.4f} | pk={m['peak_hz']:.1f} Hz "
+        f"| K14(abs)={m['k_stat']:.3f} K14(sgn)={k_signed:.3f} | LLE={m['lle']:+.2f}/s "
+        f"| T→C TE={m['t2c_te']:+.4f} C→T TE={m['c2t_te']:+.4f} "
+        f"| H/η∈[{min(hs):.2f},{max(hs):.2f}] (sc std={ve_sc.std():.5f})"
     )
 
 fig_1 = t24.plot_state_waveforms_and_psd(state_sims)
@@ -143,32 +147,54 @@ print(f"TVB C++ nb.sweep (48 runs) elapsed: {sw_cpp.elapsed:.2f} s | traces shap
 print(f"  V_e mean range across (theta_e, stim_mean): [{tr_cpp[:, :, 0].mean(axis=1).min():.5f}, {tr_cpp[:, :, 0].mean(axis=1).max():.5f}]")
 
 # %% [markdown]
-# ## 3. Wake → Anesthesia & Wake → Seizure Criticality vs. CFC (Fig. 8 Comparison)
+# ## 3. Wake → Anesthesia & Wake → Seizure Criticality vs. CFC (Eq. 8 + Eq. 14 + Fig. 8 Comparison)
 #
-# Next we linearly interpolate all 31 active connections and 9 population thresholds between
-# `wake` → `anesthesia` and `wake` → `seizure`, computing the modified 0–1 chaos test $K$-statistic
-# and bidirectional lagged cross-frequency **phase–amplitude** MI (`1–13 Hz` phase → `52–104 Hz`
-# gamma amplitude), plotted directly alongside Toker et al.'s published `figure_8_data.mat` reference curves.
+# Next we **geometrically interpolate** (Eq. 8: $P = P_0 (P_1/P_0)^D$) all 31 active connections and
+# 9 population thresholds between `wake` → `anesthesia` and `wake` → `seizure`, computing the
+# **Eq. (14) 0–1 chaos test** $K$ (extrema $>10\%$ prominence + Dawes–Freeland $\sigma=0.5$ noise),
+# finite-time **Rosenstein LLE**, and bidirectional **surrogate-corrected symbolic transfer entropy**
+# (`1–13 Hz` phase → `52–104 Hz` gamma amplitude) on the unsigned LFP proxy $\sum|V_{\text{dend}}|$.
 #
-# > **Stochastic `K` scale & outlier note**: On these short 20 s runs with exact Figshare `.conf` white-noise
-# > stimulus `s_std`, `compute_zero_one_k` (40 Hz downsampling) places `Wake` near `K ≈ 0.914`, `Anesthesia`
-# > near `K ≈ 0.978`, and early `Wake → Seizure` transition points on the chaotic branch (`K ≈ 0.99`) —
-# > well above published `nftsim` `Wake K ≈ 0.50` — because finite-length stochastic drive pushes the 0–1 test
-# > toward `1`. We keep the unmodified `.conf` parameters rather than retuning them away from Figshare `24777081`.
-# > Note also that `Seizure` retains elevated `C → T` PAC ΔMI (`+0.1635`) from sharp periodic harmonics.
+# > **Noise regime note**: Because the 0–1 chaos test targets predominantly deterministic/low-noise
+# > trajectories (Toker et al., 2024, Materials & Methods), we report **both** the exact full `.conf`
+# > white-noise sweep (`1.0× σ`, where finite-length stochasticity drives Wake `K ≈ 0.99`) and a
+# > low-noise sweep (`0.3× σ`), which cleanly populates the near-critical zone (`Wake K ≈ 0.6`) and
+# > matches the published `figure_8_data.mat` divergence (`Wake K14 ≈ 0.35`, `Anesthesia K14 → 0.91`, `Seizure K14 → -0.05`).
 
 # %%
-fracs = np.linspace(0.0, 1.0, 11)
-sw_anes = t24.sweep_state_transition(ds["wake"], ds["anesthesia"], fracs, t_end_s=20.0, seed=42)
-sw_seiz = t24.sweep_state_transition(ds["wake"], ds["seizure"], fracs, t_end_s=20.0, seed=42)
+fracs = np.linspace(0.0, 1.0, 6)
+sw_anes = t24.sweep_state_transition(
+    ds["wake"], ds["anesthesia"], fracs, t_end_s=20.0, seed=42, interp_mode="geometric", use_abs_lfp=True, noise_scale=1.0
+)
+sw_seiz = t24.sweep_state_transition(
+    ds["wake"], ds["seizure"], fracs, t_end_s=20.0, seed=42, interp_mode="geometric", use_abs_lfp=True, noise_scale=1.0
+)
+sw_anes_low = t24.sweep_state_transition(
+    ds["wake"], ds["anesthesia"], fracs, t_end_s=20.0, seed=42, interp_mode="geometric", use_abs_lfp=True, noise_scale=0.30
+)
+sw_seiz_low = t24.sweep_state_transition(
+    ds["wake"], ds["seizure"], fracs, t_end_s=20.0, seed=42, interp_mode="geometric", use_abs_lfp=True, noise_scale=0.30
+)
 
 print(
-    f"Wake→Anesthesia: K {sw_anes['k_stat'][0]:.3f}→{sw_anes['k_stat'][-1]:.3f} | "
-    f"T→C ΔMI {sw_anes['t2c_cfc'][0]:+.4f}→{sw_anes['t2c_cfc'][-1]:+.4f}"
+    f"Full noise (1.0× σ) Wake→Anes: K14 {sw_anes['k_stat'][0]:.3f}→{sw_anes['k_stat'][-1]:.3f} | "
+    f"LLE {sw_anes['lle'][0]:+.2f}→{sw_anes['lle'][-1]:+.2f}/s | "
+    f"T→C TE {sw_anes['t2c_te'][0]:+.4f}→{sw_anes['t2c_te'][-1]:+.4f}"
 )
 print(
-    f"Wake→Seizure   : K {sw_seiz['k_stat'][0]:.3f}→{sw_seiz['k_stat'][-1]:.3f} | "
-    f"T→C ΔMI {sw_seiz['t2c_cfc'][0]:+.4f}→{sw_seiz['t2c_cfc'][-1]:+.4f}"
+    f"Full noise (1.0× σ) Wake→Seiz: K14 {sw_seiz['k_stat'][0]:.3f}→{sw_seiz['k_stat'][-1]:.3f} | "
+    f"LLE {sw_seiz['lle'][0]:+.2f}→{sw_seiz['lle'][-1]:+.2f}/s | "
+    f"T→C TE {sw_seiz['t2c_te'][0]:+.4f}→{sw_seiz['t2c_te'][-1]:+.4f}"
 )
-fig_2 = t24.plot_criticality_vs_cfc(sw_anes, sw_seiz, ds["fig8"])
+print(
+    f"Low noise  (0.3× σ) Wake→Anes: K14 {sw_anes_low['k_stat'][0]:.3f}→{sw_anes_low['k_stat'][-1]:.3f} | "
+    f"LLE {sw_anes_low['lle'][0]:+.2f}→{sw_anes_low['lle'][-1]:+.2f}/s | "
+    f"T→C TE {sw_anes_low['t2c_te'][0]:+.4f}→{sw_anes_low['t2c_te'][-1]:+.4f}"
+)
+print(
+    f"Low noise  (0.3× σ) Wake→Seiz: K14 {sw_seiz_low['k_stat'][0]:.3f}→{sw_seiz_low['k_stat'][-1]:.3f} | "
+    f"LLE {sw_seiz_low['lle'][0]:+.2f}→{sw_seiz_low['lle'][-1]:+.2f}/s | "
+    f"T→C TE {sw_seiz_low['t2c_te'][0]:+.4f}→{sw_seiz_low['t2c_te'][-1]:+.4f}"
+)
+fig_2 = t24.plot_criticality_vs_cfc(sw_anes, sw_seiz, ds["fig8"], sw_anes_low=sw_anes_low, sw_seiz_low=sw_seiz_low)
 plt.show()

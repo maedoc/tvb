@@ -175,6 +175,7 @@ def _pcist_select_components(
     t_resp: np.ndarray,
     max_var: float,
     min_snr: float,
+    null_correction: bool = True,
 ) -> np.ndarray:
     tiny = np.finfo(np.float64).tiny
     raw_scale = float(np.max(np.abs(sig_tc)))
@@ -201,9 +202,12 @@ def _pcist_select_components(
         rms_resp / np.where(rms_base > tiny, rms_base, 1.0),
         np.where(rms_resp > tiny, np.inf, 0.0),
     )
-    eff_min_snr = float(min_snr) * _pcist_null_snr_floor(
-        centered, t_base, t_resp, max_var=float(max_var)
-    )
+    if null_correction:
+        eff_min_snr = float(min_snr) * _pcist_null_snr_floor(
+            centered, t_base, t_resp, max_var=float(max_var)
+        )
+    else:
+        eff_min_snr = float(min_snr)
     return proj[snr > eff_min_snr]
 
 
@@ -282,6 +286,7 @@ def compute_pcist(
     n_steps: int = 40,
     *,
     time_axis: Optional[int] = None,
+    null_correction: bool = True,
 ) -> float:
     """Compute vectorized Comolatti et al. (2019) state-transition ``PCIst``.
 
@@ -292,6 +297,12 @@ def compute_pcist(
         unless disambiguated via ``time_axis`` (recommended for square arrays).
     base_mask, resp_mask : bool ndarray of length ``T``
         Boolean masks selecting baseline and response time samples.
+    null_correction : bool, default=True
+        When ``True`` (default), scales ``min_snr`` by the adaptive
+        Geyer-IAT / Marchenko-Pastur null floor to suppress false positives on
+        pure noise and AR(1) epochs. Set ``False`` to apply the unadjusted
+        Comolatti et al. (2019) ``min_snr`` threshold directly on short
+        autocorrelated TMS-EEG epochs.
     """
     arr = np.asarray(evoked, dtype=np.float64)
     b_mask = np.asarray(base_mask, dtype=bool)
@@ -319,7 +330,9 @@ def compute_pcist(
     t_resp = np.flatnonzero(r_mask)
     if t_base.size < 4 or t_resp.size < 4:
         return 0.0
-    comps = _pcist_select_components(sig_tc, t_base, t_resp, max_var, min_snr)
+    comps = _pcist_select_components(
+        sig_tc, t_base, t_resp, max_var, min_snr, null_correction=bool(null_correction)
+    )
     if comps.shape[0] == 0:
         return 0.0
     return float(

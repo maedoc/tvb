@@ -482,8 +482,8 @@ def plot_fig8_psd_and_pfic(
     fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0))
     y_on_m = y0_on.mean(axis=1)
     y_off_m = y0_off.mean(axis=1)
-    axes[0].plot(t_s, y_on_m, color="#1f77b4", lw=1.3, label="post-FIC")
-    axes[0].plot(t_s, y_off_m, color="#111827", ls="--", lw=1.1, label="no-FIC")
+    axes[0].plot(t_s, y_on_m, color="#1f77b4", lw=0.9, alpha=0.9, label="post-FIC")
+    axes[0].plot(t_s, y_off_m, color="#111827", ls="--", lw=0.9, alpha=0.85, label="no-FIC")
     axes[0].axhline(y0_target, color="#d62728", ls=":", lw=1.1, label=r"$y_0^{\mathrm{target}}$")
     y_hi = float(max(y_on_m.max(), y_off_m.max(), y0_target))
     axes[0].set_ylim(0.0, y_hi * 1.24)
@@ -500,6 +500,11 @@ def plot_fig8_psd_and_pfic(
     axes[1].legend(fontsize=7.5, frameon=False); axes[1].grid(alpha=0.2)
 
     axes[2].scatter(indegree, pfic, c=pfic, cmap="plasma", s=34, edgecolors="#222", lw=0.3)
+    r_d = float(np.corrcoef(indegree, pfic)[0, 1]) if np.std(pfic) > 1e-8 else 0.0
+    axes[2].text(
+        0.04, 0.94, f"r = {r_d:+.2f}", transform=axes[2].transAxes, va="top", fontsize=8.5,
+        bbox={"boxstyle": "round,pad=0.22", "facecolor": "white", "alpha": 0.88},
+    )
     axes[2].set_xlabel("Node in-degree"); axes[2].set_ylabel(r"Learned $p_{\mathrm{FIC},i}$")
     axes[2].set_title("C  DK-68 Heterogeneous $p_{\\mathrm{FIC}}$ Map", fontweight="bold")
     axes[2].grid(alpha=0.2)
@@ -522,15 +527,15 @@ def plot_fig12_15_fc_poincare(
     """Figs. 12 & 15: BOLD FC/FCD comparison and Poincaré recurrence regime switching."""
     fig, axes = plt.subplots(2, 2, figsize=(11.4, 8.2))
     im0 = axes[0, 0].imshow(fc_on, cmap="RdBu_r", vmin=-1.0, vmax=1.0)
-    axes[0, 0].set_title("A  Post-FIC BOLD FC (GSR)", fontweight="bold")
+    axes[0, 0].set_title("A  Post-FIC BOLD FC (180 s, GSR)", fontweight="bold")
     fig.colorbar(im0, ax=axes[0, 0], shrink=0.82)
 
     iu_on = fcd_on[np.triu_indices(fcd_on.shape[0], k=1)]
     iu_off = fcd_off[np.triu_indices(fcd_off.shape[0], k=1)]
     if iu_on.size > 0:
-        axes[0, 1].hist(iu_on, bins=24, range=(-1, 1), density=True, alpha=0.65, color="#1f77b4", label="post-FIC")
+        axes[0, 1].hist(iu_on, bins=28, range=(-1, 1), density=True, alpha=0.65, color="#1f77b4", label="post-FIC")
     if iu_off.size > 0:
-        axes[0, 1].hist(iu_off, bins=24, range=(-1, 1), density=True, alpha=0.55, color="#d62728", label="no-FIC")
+        axes[0, 1].hist(iu_off, bins=28, range=(-1, 1), density=True, alpha=0.55, color="#d62728", label="no-FIC")
     axes[0, 1].set_xlabel("FCD correlation"); axes[0, 1].set_ylabel("Density")
     axes[0, 1].set_title("B  BOLD FCD Distributions", fontweight="bold")
     axes[0, 1].legend(frameon=False, fontsize=8); axes[0, 1].grid(alpha=0.2)

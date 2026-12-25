@@ -27,7 +27,7 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import TwoSlopeNorm
 import numpy as np
 from scipy.io import loadmat
-from scipy.stats import pearsonr
+from scipy.stats import pearsonr, spearmanr
 
 from . import data_utils
 
@@ -180,15 +180,43 @@ def compute_lag1_ac(ts_tn: np.ndarray) -> np.ndarray:
     return compute_lag_ac(ts_tn, lag=1)
 
 
+def compute_dist_surrogate_p(
+    x: np.ndarray, y: np.ndarray, dist: np.ndarray, n_perm: int = 200, seed: int = 42
+) -> Tuple[float, float]:
+    """Compute Spearman ``r_s`` and a fast geodesic-distance-stratified null p-value.
+
+    Permutes parcels within 5 equal-count distance-to-centroid strata (approximating
+    spatial autocorrelation control without requiring cortical-surface spheres).
+    """
+    r_obs = float(spearmanr(x, y).statistic)
+    rng = np.random.default_rng(seed)
+    # Use distance to parcel 0 (or mean geodesic embedding) to form spatial strata
+    n = x.size
+    d_ref = np.linalg.svd(dist - dist.mean(axis=0, keepdims=True), full_matrices=False)[0][:, 0]
+    order = np.argsort(d_ref)
+    n_bins = min(5, max(2, n // 40))
+    bins = np.array_split(order, n_bins)
+    null_ge = 0
+    for _ in range(n_perm):
+        xp = x.copy()
+        for b in bins:
+            xp[b] = rng.permutation(x[b])
+        if abs(float(spearmanr(xp, y).statistic)) >= abs(r_obs):
+            null_ge += 1
+    p_val = float((null_ge + 1) / (n_perm + 1))
+    return r_obs, p_val
+
+
 def plot_fig1_empirical_gradients(
     pca: Dict[str, np.ndarray],
     myelin: np.ndarray,
     sc_str: np.ndarray,
     fc_str: np.ndarray,
     systems: List[str],
+    dist: np.ndarray | None = None,
 ) -> plt.Figure:
-    """Plot empirical hctsa PCA scree, network hierarchy, and myelin/FC correlations."""
-    fig, axes = plt.subplots(2, 2, figsize=(12.6, 8.6), constrained_layout=True)
+    """Plot empirical hctsa PCA scree, network hierarchy, PC1 & PC2 vs. myelin, and FC strength."""
+    fig, axes = plt.subplots(2, 3, figsize=(15.4, 8.2), constrained_layout=True)
 
     ve = pca["var_exp"][:10] * 100.0
     axes[0, 0].bar(range(1, len(ve) + 1), ve, color="#3b6fb6", alpha=0.85)
@@ -208,28 +236,58 @@ def plot_fig1_empirical_gradients(
         patch.set_facecolor(SYSTEM_COLORS[name])
         patch.set_alpha(0.78)
     axes[0, 1].set_xticks(range(1, len(SYSTEM_ORDER) + 1))
-    axes[0, 1].set_xticklabels(SYSTEM_ORDER, rotation=28, fontsize=8.5)
+    axes[0, 1].set_xticklabels(SYSTEM_ORDER, rotation=28, fontsize=8.0)
     axes[0, 1].set_ylabel("PC1 score (oriented vs. −myelin)")
     axes[0, 1].set_title("(b) Intrinsic Dynamics PC1 by Network")
 
+    grouped2 = [pca["pc2"][sys_arr == name] for name in SYSTEM_ORDER]
+    bp2 = axes[0, 2].boxplot(
+        grouped2,
+        patch_artist=True,
+        showfliers=False,
+        medianprops={"color": "#111111", "linewidth": 1.4},
+    )
+    for patch, name in zip(bp2["boxes"], SYSTEM_ORDER):
+        patch.set_facecolor(SYSTEM_COLORS[name])
+        patch.set_alpha(0.78)
+    axes[0, 2].set_xticks(range(1, len(SYSTEM_ORDER) + 1))
+    axes[0, 2].set_xticklabels(SYSTEM_ORDER, rotation=28, fontsize=8.0)
+    axes[0, 2].set_ylabel("PC2 score (dynamic-range axis)")
+    axes[0, 2].set_title("(c) Intrinsic Dynamics PC2 by Network")
+
     r_my = float(pearsonr(myelin, pca["pc1"]).statistic)
-    axes[1, 0].scatter(myelin, pca["pc1"], s=18, alpha=0.68, color="#2a9d8f")
+    rs_my = float(spearmanr(myelin, pca["pc1"]).statistic)
+    axes[1, 0].scatter(myelin, pca["pc1"], s=16, alpha=0.68, color="#2a9d8f")
     m1, b1 = np.polyfit(myelin, pca["pc1"], 1)
     xs1 = np.linspace(float(myelin.min()), float(myelin.max()), 100)
     axes[1, 0].plot(xs1, m1 * xs1 + b1, color="#1f2937", linestyle="--", linewidth=1.6)
     axes[1, 0].set_xlabel("T1w/T2w cortical myelin")
     axes[1, 0].set_ylabel("PC1 score")
-    axes[1, 0].set_title(f"(c) PC1 vs. Myelin (r={r_my:+.3f})")
+    axes[1, 0].set_title(f"(d) PC1 vs. Myelin (r={r_my:+.3f}, r_s={rs_my:+.3f})")
+
+    r_my2 = float(pearsonr(myelin, pca["pc2"]).statistic)
+    if dist is not None:
+        rs_my2, p_my2 = compute_dist_surrogate_p(myelin, pca["pc2"], dist, n_perm=200, seed=42)
+        p_tag = f", p_geo={p_my2:.3f}"
+    else:
+        rs_my2 = float(spearmanr(myelin, pca["pc2"]).statistic)
+        p_tag = ""
+    axes[1, 1].scatter(myelin, pca["pc2"], s=16, alpha=0.68, color="#8172B2")
+    m2p, b2p = np.polyfit(myelin, pca["pc2"], 1)
+    axes[1, 1].plot(xs1, m2p * xs1 + b2p, color="#1f2937", linestyle="--", linewidth=1.6)
+    axes[1, 1].set_xlabel("T1w/T2w cortical myelin")
+    axes[1, 1].set_ylabel("PC2 score")
+    axes[1, 1].set_title(f"(e) PC2 vs. Myelin (r={r_my2:+.3f}, r_s={rs_my2:+.3f}{p_tag})")
 
     r_fc = float(pearsonr(fc_str, pca["pc1"]).statistic)
     r_sc = float(pearsonr(sc_str, pca["pc1"]).statistic)
-    axes[1, 1].scatter(fc_str, pca["pc1"], s=18, alpha=0.68, color="#e76f51")
+    axes[1, 2].scatter(fc_str, pca["pc1"], s=16, alpha=0.68, color="#e76f51")
     m2, b2 = np.polyfit(fc_str, pca["pc1"], 1)
     xs2 = np.linspace(float(fc_str.min()), float(fc_str.max()), 100)
-    axes[1, 1].plot(xs2, m2 * xs2 + b2, color="#1f2937", linestyle="--", linewidth=1.6)
-    axes[1, 1].set_xlabel("Empirical FC node strength")
-    axes[1, 1].set_ylabel("PC1 score")
-    axes[1, 1].set_title(f"(d) PC1 vs. FC Strength (r={r_fc:+.3f}; SC r={r_sc:+.3f})")
+    axes[1, 2].plot(xs2, m2 * xs2 + b2, color="#1f2937", linestyle="--", linewidth=1.6)
+    axes[1, 2].set_xlabel("Empirical FC node strength")
+    axes[1, 2].set_ylabel("PC1 score")
+    axes[1, 2].set_title(f"(f) PC1 vs. FC Strength (r={r_fc:+.3f}; SC r={r_sc:+.3f})")
     return fig
 
 
@@ -264,17 +322,22 @@ def plot_fig3_tvb_vs_empirical(
     emp_pc1: np.ndarray,
     ana_homo_ac1: np.ndarray,
     ana_grad_ac1: np.ndarray,
-    rww_homo_ac1: np.ndarray,
-    rww_grad_ac1: np.ndarray,
+    rww_homo_ac_fast: np.ndarray,
+    rww_grad_ac_fast: np.ndarray,
     g_vals: np.ndarray,
-    r_fc_rww: np.ndarray,
+    r_fc_rww_mean: np.ndarray,
+    r_fc_rww_sd: np.ndarray,
     r_fc_ana_ref: float,
+    rww_grad_ac_07s: np.ndarray | None = None,
     rww_grad_bold_ac1: np.ndarray | None = None,
+    r_ac_fast_grad: np.ndarray | None = None,
+    r_ac_fast_grad_sd: np.ndarray | None = None,
     selected_g: float | None = None,
     selected_g_homo: float | None = None,
+    selected_g_grad_ac: float | None = None,
 ) -> plt.Figure:
     """Compare homogeneous vs. myelin-graded analytical and ReducedWongWang TVB models."""
-    fig, axes = plt.subplots(2, 2, figsize=(12.6, 8.6), constrained_layout=True)
+    fig, axes = plt.subplots(2, 2, figsize=(13.0, 8.6), constrained_layout=True)
 
     # (a) Analytical Lyapunov AC1 vs. myelin
     axes[0, 0].scatter(myelin, ana_homo_ac1, s=16, alpha=0.55, color="#94a3b8", label="Homogeneous (β=0)")
@@ -284,35 +347,52 @@ def plot_fig3_tvb_vs_empirical(
     axes[0, 0].set_title("(a) Linearized AC vs. Myelin (winsorized mz)")
     axes[0, 0].legend(frameon=False, fontsize=8.5)
 
-    # (b) TVB ReducedWongWang AC vs. myelin at matched τ ≈ 0.70 s
-    axes[0, 1].scatter(myelin, rww_homo_ac1, s=16, alpha=0.55, color="#94a3b8", label="Homogeneous (β=0)")
-    axes[0, 1].scatter(myelin, rww_grad_ac1, s=16, alpha=0.72, color="#e76f51", label="Myelin-graded (β=0.12)")
+    # (b) TVB ReducedWongWang neural S AC at biophysical lag τ = 0.10 s (= tau_s)
+    axes[0, 1].scatter(myelin, rww_homo_ac_fast, s=16, alpha=0.55, color="#94a3b8", label="Homogeneous (β=0)")
+    axes[0, 1].scatter(myelin, rww_grad_ac_fast, s=16, alpha=0.72, color="#e76f51", label="Myelin-graded (β=0.12)")
+    r_sub_h = float(pearsonr(rww_homo_ac_fast, -myelin).statistic)
+    r_sub_g = float(pearsonr(rww_grad_ac_fast, -myelin).statistic)
+    g_g_lbl = selected_g_grad_ac if selected_g_grad_ac is not None else selected_g
+    g_tag = f"G_h={selected_g_homo:.2f}, G_g={g_g_lbl:.2f}" if (g_g_lbl is not None and selected_g_homo is not None) else ""
     axes[0, 1].set_xlabel("T1w/T2w cortical myelin")
-    axes[0, 1].set_ylabel("Simulated RWW AC (S, τ=0.70 s)")
-    if selected_g is not None and selected_g_homo is not None:
-        g_tag = f", G_h={selected_g_homo:.2f}, G_g={selected_g:.2f}"
-    elif selected_g is not None:
-        g_tag = f", G={selected_g:.2f}"
-    else:
-        g_tag = ""
-    axes[0, 1].set_title(f"(b) TVB ReducedWongWang AC vs. Myelin (nsig=1e-4{g_tag})")
+    axes[0, 1].set_ylabel("Simulated RWW AC (S, τ=0.10 s)")
+    axes[0, 1].set_title(f"(b) Biophysical Lag τ=0.10 s ({g_tag}; r_g={r_sub_g:+.2f}, r_h={r_sub_h:+.2f})")
     axes[0, 1].legend(frameon=False, fontsize=8.5)
 
-    # (c) Coupling G-sweep FC correlation
-    axes[1, 0].plot(g_vals, r_fc_rww, "o-", color="#e76f51", linewidth=2.0, label="RWW neural S FC")
+    # (c) Coupling G-sweep FC correlation vs. AC(0.10 s) myelin hierarchy (mean ± SD, 3 seeds)
+    axes[1, 0].errorbar(
+        g_vals, r_fc_rww_mean, yerr=r_fc_rww_sd, fmt="o-", color="#e76f51",
+        lw=2.0, capsize=3, label="r(FC_S, FC_emp) ± SD",
+    )
     if selected_g is not None:
-        axes[1, 0].axvline(selected_g, color="#e76f51", linestyle=":", linewidth=1.3, label=f"Selected G={selected_g:.2f}")
-    axes[1, 0].axhline(r_fc_ana_ref, color="#3b6fb6", linestyle="--", linewidth=1.6, label=f"Analytical graded FC (r={r_fc_ana_ref:+.3f})")
+        axes[1, 0].axvline(selected_g, color="#e76f51", linestyle=":", linewidth=1.3, label=f"Best FC G={selected_g:.2f}")
+    axes[1, 0].axhline(r_fc_ana_ref, color="#3b6fb6", linestyle="--", linewidth=1.5, label=f"Ana graded FC ({r_fc_ana_ref:+.3f})")
     axes[1, 0].set_xlabel("Global coupling G")
-    axes[1, 0].set_ylabel("r(FC_sim, FC_emp)")
-    axes[1, 0].set_title("(c) SC–FC Fit Across Global Coupling G")
-    axes[1, 0].legend(frameon=False, fontsize=8.5)
+    axes[1, 0].set_ylabel("r(FC_sim, FC_emp)", color="#e76f51")
+    axes[1, 0].tick_params(axis="y", labelcolor="#e76f51")
+    if r_ac_fast_grad is not None:
+        ax_r = axes[1, 0].twinx()
+        ax_r.errorbar(
+            g_vals, r_ac_fast_grad, yerr=r_ac_fast_grad_sd, fmt="s--", color="#2a9d8f",
+            lw=1.7, capsize=2.5, label="r(AC_0.1s, −Myelin) ± SD",
+        )
+        ax_r.set_ylabel("r(AC_0.1s, −Myelin)", color="#2a9d8f")
+        ax_r.tick_params(axis="y", labelcolor="#2a9d8f")
+        h1, l1 = axes[1, 0].get_legend_handles_labels()
+        h2, l2 = ax_r.get_legend_handles_labels()
+        axes[1, 0].legend(h1 + h2, l1 + l2, loc="upper left", bbox_to_anchor=(0.01, 0.72), frameon=True, framealpha=0.90, fontsize=7.0)
+    else:
+        axes[1, 0].legend(frameon=False, fontsize=8.0)
+    axes[1, 0].set_title("(c) Criticality Tradeoff: SC–FC Fit vs. Hierarchy")
 
-    # (d) Summary alignment bars at matched τ ≈ 0.70–0.72 s (including BOLD)
-    labels = ["Ana\nHomo", "Ana\nGraded", "RWW S\nHomo", "RWW S\nGraded"]
-    preds = [ana_homo_ac1, ana_grad_ac1, rww_homo_ac1, rww_grad_ac1]
+    # (d) Summary alignment bars across biophysical (0.10 s) and BOLD (0.72 s) lags
+    labels = ["Ana\nHomo", "Ana\nGraded", "RWW S(0.1s)\nHomo", "RWW S(0.1s)\nGraded"]
+    preds = [ana_homo_ac1, ana_grad_ac1, rww_homo_ac_fast, rww_grad_ac_fast]
+    if rww_grad_ac_07s is not None:
+        labels.append("RWW S(0.7s)\nGraded")
+        preds.append(rww_grad_ac_07s)
     if rww_grad_bold_ac1 is not None:
-        labels.append("RWW BOLD\nGraded")
+        labels.append("RWW BOLD\n(0.72s)")
         preds.append(rww_grad_bold_ac1)
     r_pc1 = [float(pearsonr(p, emp_pc1).statistic) for p in preds]
     r_my = [float(pearsonr(p, -myelin).statistic) for p in preds]
@@ -322,9 +402,9 @@ def plot_fig3_tvb_vs_empirical(
     axes[1, 1].bar(x + w / 2, r_pc1, w, color="#8172B2", label="r(AC, Emp PC1)")
     axes[1, 1].axhline(0.0, color="#1f2937", linewidth=0.9)
     axes[1, 1].set_xticks(x)
-    axes[1, 1].set_xticklabels(labels, fontsize=8.5)
+    axes[1, 1].set_xticklabels(labels, fontsize=7.8)
     axes[1, 1].set_ylim(-0.6, 1.08)
     axes[1, 1].set_ylabel("Pearson r")
-    axes[1, 1].set_title("(d) Matched τ≈0.72 s Alignment (incl. BOLD)")
-    axes[1, 1].legend(frameon=False, fontsize=8.5)
+    axes[1, 1].set_title("(d) Gradient Alignment: Biophysical vs. BOLD Lags")
+    axes[1, 1].legend(frameon=False, fontsize=8.2)
     return fig

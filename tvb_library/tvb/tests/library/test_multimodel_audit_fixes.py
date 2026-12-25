@@ -515,3 +515,28 @@ def test_stage5_surgical_regressions():
     # Templates (m=1): [1e308], [-1e308], [1e308]; only (0, 2) has finite diff (< +inf).
     c1, c2 = info._count_template_matches_chebyshev(np.array([1e308, -1e308, 1e308, -1e308]), 1, np.inf)
     assert c1 == 1 and c2 == 1
+
+
+def test_pcist_null_correction_flag():
+    """Verify compute_pcist keeps default null_correction=True and supports unadjusted Comolatti mode."""
+    from tvb.analyzers import complexity
+
+    rng = np.random.default_rng(7)
+    n_c, n_t = 32, 160
+    base = np.zeros(n_t, dtype=bool)
+    base[:70] = True
+    resp = np.zeros(n_t, dtype=bool)
+    resp[70:] = True
+    # Autocorrelated background + moderate rank-4 evoked burst
+    raw = rng.normal(0.0, 0.2, (n_c, n_t))
+    sig = np.empty_like(raw)
+    sig[:, 0] = raw[:, 0]
+    for t in range(1, n_t):
+        sig[:, t] = 0.85 * sig[:, t - 1] + raw[:, t]
+    t_rel = np.linspace(0.0, 1.0, int(resp.sum()))
+    for k in range(4):
+        sig[k * 3 : (k + 1) * 3, resp] += 1.2 * np.sin(2.0 * np.pi * (k + 1.5) * t_rel)
+    p_corr = complexity.compute_pcist(sig, base, resp, time_axis=1)
+    p_raw = complexity.compute_pcist(sig, base, resp, time_axis=1, null_correction=False)
+    assert np.isfinite(p_corr) and np.isfinite(p_raw)
+    assert p_raw >= p_corr and p_raw > 0.0

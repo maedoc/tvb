@@ -325,6 +325,8 @@ def _fit_quad_reg(x: np.ndarray, y: np.ndarray) -> Dict[str, object]:
         "r": r_val,
         "p": p_val,
         "coeff2": float(coeffs[0]),
+        "coeff1": float(coeffs[1]),
+        "x_range": (float(x.min()), float(x.max())),
     }
 
 
@@ -368,7 +370,20 @@ def describe_regression_shape(reg: Dict[str, object]) -> str:
     kind = str(reg.get("kind", ""))
     yhat = np.asarray(reg.get("yhat", []), dtype=np.float64)
     if kind == "Quadratic":
-        return "(U-shaped)" if float(reg.get("coeff2", 0.0)) >= 0.0 else "(inverted-U)"
+        c2 = float(reg.get("coeff2", 0.0))
+        c1 = float(reg.get("coeff1", 0.0))
+        x_lo, x_hi = reg.get("x_range", (0.0, 1.0))
+        if abs(c2) > 1e-18:
+            xv = -c1 / (2.0 * c2)
+            span = max(x_hi - x_lo, 1e-12)
+            # Only label U-shaped / inverted-U when the vertex sits clearly inside the sweep domain
+            if (x_lo + 0.12 * span) < xv < (x_hi - 0.12 * span):
+                return "(U-shaped)" if c2 >= 0.0 else "(inverted-U)"
+        if yhat.size >= 2:
+            if c2 >= 0.0:
+                return "(decaying convex)" if yhat[-1] < yhat[0] else "(rising convex)"
+            return "(decaying concave)" if yhat[-1] < yhat[0] else "(rising concave)"
+        return "(U-shaped)" if c2 >= 0.0 else "(inverted-U)"
     if yhat.size >= 2:
         return "(decaying)" if yhat[-1] < yhat[0] else "(rising)"
     return "(flat)"
@@ -522,14 +537,18 @@ def run_fig1_workflow_and_optimization(
     subjects = [_optimize_single_subject(data, idx, n_steps=n_steps, lr=lr) for idx in subject_indices]
     elapsed = time.perf_counter() - t0
 
-    # Example sub-15 (index 14) low / default / high b waveforms for Fig. 1H–I
+    # Example sub-15 (index 14) low / default / high b waveforms for Fig. 1G–J
+    # Use the same sub-Hopf midpoint (q_con=0.016, g_cou=0.008) as Stage-2/Fig. 5
+    # so Fig. 1 waveforms share the same damped baseline regime as Figs. 2–5.
     ex_sub = next((s for s in subjects if s["sub_idx"] == 14), subjects[0])
+    q_mid = 0.5 * (STAGE2_Q_RANGE[0] + STAGE2_Q_RANGE[1])
+    g_mid = 0.5 * (STAGE2_G_RANGE[0] + STAGE2_G_RANGE[1])
     sim_ex = _build_mosaic_sim(
         ex_sub["w_opt_norm"],
         data["tract_lengths"],
         data["stim_weights"],
-        q_con=DEFAULT_Q_CON,
-        g_cou=DEFAULT_G_COU,
+        q_con=q_mid,
+        g_cou=g_mid,
         sim_len=SWEEP_SIM_LEN_MS,
         onset=SWEEP_ONSET_MS,
         stochastic=True,
@@ -572,9 +591,9 @@ def _draw_jr_schematic(ax: plt.Axes) -> None:
     ax.annotate("", xy=(0.21, 0.58), xytext=(0.55, 0.79), arrowprops={**kw_exc, "connectionstyle": "arc3,rad=0.28"})
     ax.annotate("", xy=(0.54, 0.22), xytext=(0.28, 0.39), arrowprops={**kw_exc, "connectionstyle": "arc3,rad=0.20"})
     ax.annotate("", xy=(0.21, 0.42), xytext=(0.55, 0.17), arrowprops={**kw_inh, "connectionstyle": "arc3,rad=-0.28"})
-    ax.text(0.38, 0.66, "$C_1$ (+)", fontsize=8.0, color="#25546c", fontweight="bold", ha="right")
+    ax.text(0.42, 0.675, "$C_1$ (+)", fontsize=8.0, color="#25546c", fontweight="bold", ha="left")
     ax.text(0.28, 0.87, "$C_2$ (+), $a$", fontsize=8.2, color="#25546c", fontweight="bold")
-    ax.text(0.38, 0.31, "$C_3$ (+)", fontsize=8.0, color="#25546c", fontweight="bold", ha="right")
+    ax.text(0.42, 0.295, "$C_3$ (+)", fontsize=8.0, color="#25546c", fontweight="bold", ha="left")
     ax.text(0.24, 0.08, "$C_4$ (−), $b$  [altered]", fontsize=8.2, color="#8c3668", fontweight="bold")
     ax.annotate("$q_{sti}$ (TMS)\n+ $q_{cou}$", xy=(0.80, 0.80), xytext=(0.95, 0.98),
                 fontsize=7.3, ha="right", va="top", color="#111827",
@@ -660,9 +679,9 @@ def plot_fig1_workflow(res1: Dict[str, object], data: Dict[str, object]) -> plt.
     eegs = res1["example_eeg_b"]
     y_lim = (-float(np.abs(eegs).max()) * 1.12, float(np.abs(eegs).max()) * 1.12)
     specs = [
-        (0, CMAP_TRACE_BLUE, "G. Low $b$ (25 s$^{-1}$)"),
-        (1, CMAP_TRACE_PURPLE, "H. Default $b$ (50 s$^{-1}$)"),
-        (2, CMAP_TRACE_MAGENTA, "I. High $b$ (75 s$^{-1}$)"),
+        (0, CMAP_TRACE_BLUE, "G. Low $b$ (25 s$^{-1}$, sub-Hopf)"),
+        (1, CMAP_TRACE_PURPLE, "H. Default $b$ (50 s$^{-1}$, sub-Hopf)"),
+        (2, CMAP_TRACE_MAGENTA, "I. High $b$ (75 s$^{-1}$, sub-Hopf)"),
     ]
     for col_i, cmap_i, title_i in specs:
         ax_i = fig.add_subplot(gs[2, col_i])
@@ -985,29 +1004,46 @@ def run_fig5_supplementary_mechanisms(
     b0, b1 = int(SWEEP_ONSET_MS) - 50, int(SWEEP_ONSET_MS) - 5
     w0, w1 = int(SWEEP_ONSET_MS) + GMFA_WINDOW_MS[0], int(SWEEP_ONSET_MS) + GMFA_WINDOW_MS[1]
 
-    # Supp. Fig. S6: C3 (PC -> IIN) 51-point sweep (baseline-subtracted over [-50, -5) ms)
+    # Supp. Fig. S6: C3 (PC -> IIN) 51-point sweep averaged over 3 seeds (baseline-subtracted over [-50, -5) ms)
     c3_vals = np.round(np.arange(0.50, 1.501, 0.02), 5) * DEFAULT_C3
-    sw_c3 = backend.sweep(sim, SWEEP_STEPS, params={"ctx.C3": c3_vals}, device="cpu-openmp", initial_states=[x0], seed=15)
-    v_c3_all = np.asarray(sw_c3.tavg["ctx"], dtype=np.float64)
-    t_c3 = v_c3_all[:, w0:w1, 0, :, 0] - v_c3_all[:, b0:b1, 0, :, 0].mean(axis=1, keepdims=True)
     lf_m = DEFAULT_LF_SCALE * np.asarray(data["leadfield"])
-    eeg_c3_w = np.einsum("btr,cr->btc", t_c3, lf_m)
-    auc_c3 = compute_gmfa(eeg_c3_w).sum(axis=-1)
-    rel_c3 = 100.0 * auc_c3 / max(float(auc_c3[25]), 1e-12)
+    seeds = (15, 1015, 2015)
+    rel_c3_sum = np.zeros(len(c3_vals), dtype=np.float64)
+    for sd in seeds:
+        sim_sd = _build_mosaic_sim(
+            ex["w_opt_norm"], data["tract_lengths"], data["stim_weights"],
+            q_con=q_mid, g_cou=g_mid, sim_len=SWEEP_SIM_LEN_MS, onset=SWEEP_ONSET_MS,
+            stochastic=True, nsig_y4=0.00025, seed=sd,
+        )
+        sw_c3 = backend.sweep(sim_sd, SWEEP_STEPS, params={"ctx.C3": c3_vals}, device="cpu-openmp", initial_states=[x0], seed=sd)
+        v_c3_all = np.asarray(sw_c3.tavg["ctx"], dtype=np.float64)
+        t_c3 = v_c3_all[:, w0:w1, 0, :, 0] - v_c3_all[:, b0:b1, 0, :, 0].mean(axis=1, keepdims=True)
+        eeg_c3_w = np.einsum("btr,cr->btc", t_c3, lf_m)
+        auc_c3 = compute_gmfa(eeg_c3_w).sum(axis=-1)
+        rel_c3_sum += 100.0 * auc_c3 / max(float(auc_c3[25]), 1e-12)
+    rel_c3 = rel_c3_sum / len(seeds)
 
-    # Supp. Fig. S3: 15×15 simultaneous (b, C4) grid sweep (baseline-subtracted over [-50, -5) ms)
+    # Supp. Fig. S3: 15×15 simultaneous (b, C4) grid sweep averaged over 3 seeds (baseline-subtracted over [-50, -5) ms)
     fac2d = np.linspace(0.50, 1.50, 15)
     b_grid_ms = fac2d * DEFAULT_b
     c4_grid = fac2d * DEFAULT_C4
-    sw_2d = backend.sweep(
-        sim, SWEEP_STEPS, params={"ctx.b": b_grid_ms, "ctx.C4": c4_grid},
-        grid=True, device="cpu-openmp", initial_states=[x0], seed=15,
-    )
-    v_2d_all = np.asarray(sw_2d.tavg["ctx"], dtype=np.float64)
-    t_2d = v_2d_all[:, w0:w1, 0, :, 0] - v_2d_all[:, b0:b1, 0, :, 0].mean(axis=1, keepdims=True)
-    eeg_2d_w = np.einsum("btr,cr->btc", t_2d, lf_m)
-    auc_2d = compute_gmfa(eeg_2d_w).sum(axis=-1).reshape(15, 15)
-    rel_2d = 100.0 * auc_2d / max(float(auc_2d[7, 7]), 1e-12)
+    rel_2d_sum = np.zeros((15, 15), dtype=np.float64)
+    for sd in seeds:
+        sim_sd = _build_mosaic_sim(
+            ex["w_opt_norm"], data["tract_lengths"], data["stim_weights"],
+            q_con=q_mid, g_cou=g_mid, sim_len=SWEEP_SIM_LEN_MS, onset=SWEEP_ONSET_MS,
+            stochastic=True, nsig_y4=0.00025, seed=sd,
+        )
+        sw_2d = backend.sweep(
+            sim_sd, SWEEP_STEPS, params={"ctx.b": b_grid_ms, "ctx.C4": c4_grid},
+            grid=True, device="cpu-openmp", initial_states=[x0], seed=sd,
+        )
+        v_2d_all = np.asarray(sw_2d.tavg["ctx"], dtype=np.float64)
+        t_2d = v_2d_all[:, w0:w1, 0, :, 0] - v_2d_all[:, b0:b1, 0, :, 0].mean(axis=1, keepdims=True)
+        eeg_2d_w = np.einsum("btr,cr->btc", t_2d, lf_m)
+        auc_2d = compute_gmfa(eeg_2d_w).sum(axis=-1).reshape(15, 15)
+        rel_2d_sum += 100.0 * auc_2d / max(float(auc_2d[7, 7]), 1e-12)
+    rel_2d = rel_2d_sum / len(seeds)
 
     return {
         "c3_vals": c3_vals,
@@ -1016,6 +1052,7 @@ def run_fig5_supplementary_mechanisms(
         "b_grid_s": fac2d * 50.0,
         "c4_grid": c4_grid,
         "rel_2d": rel_2d,
+        "n_seeds": len(seeds),
     }
 
 
@@ -1029,7 +1066,7 @@ def plot_fig5_supplementary_mechanisms(res5: Dict[str, object]) -> plt.Figure:
     for b_s, col in ((25.0, COL_BLUE), (50.0, COL_PURPLE), (75.0, COL_MAGENTA)):
         h_t = DEFAULT_B * b_s * t_s * np.exp(-b_s * t_s)
         ax_a.plot(t_s * 1000.0, h_t, color=col, lw=2.2, label=f"$b$={int(b_s)} s$^{{-1}}$ (peak={1000/b_s:.0f} ms)")
-    ax_a.set_xlabel("Time (ms)"); ax_a.set_ylabel("IPSP $h_\\iota(t)$ (mV)")
+    ax_a.set_xlabel("Time (ms)"); ax_a.set_ylabel("IPSP $h_\\iota(t)$ (mV/s)")
     ax_a.set_title("A. Inhibitory Response Kernel (Supp. S2A)", fontsize=10.2, fontweight="bold")
     ax_a.legend(fontsize=8.0, frameon=True); ax_a.grid(alpha=0.25)
 
@@ -1055,7 +1092,8 @@ def plot_fig5_supplementary_mechanisms(res5: Dict[str, object]) -> plt.Figure:
     y_top3 = max(float(np.max(rc3)), float(np.max(yhat3)), 120.0)
     ax_c.set_ylim(0.0, y_top3 * 1.28)
     ax_c.set_xlabel("$C_3$ (PC $\\to$ IIN synapses)"); ax_c.set_ylabel("GMFA (% of default)")
-    ax_c.set_title("C. Effect of $C_3$ Alteration (Supp. S6, sub-15, 1 seed)", fontsize=9.8, fontweight="bold")
+    n_sd = int(res5.get("n_seeds", 1))
+    ax_c.set_title(f"C. Effect of $C_3$ Alteration (Supp. S6, sub-15, {n_sd} seeds)", fontsize=9.6, fontweight="bold")
     ax_c.legend(fontsize=7.6, frameon=True, loc="upper left"); ax_c.grid(alpha=0.25)
 
     # D: 2D (b, C4) interaction heatmap (Supp. Fig. S3) — true unclipped vmax
@@ -1069,7 +1107,7 @@ def plot_fig5_supplementary_mechanisms(res5: Dict[str, object]) -> plt.Figure:
     )
     ax_d.scatter([DEFAULT_C4], [50.0], color="#22d3ee", edgecolor="black", s=65, zorder=5, label="Default (50, 33.75)")
     ax_d.set_xlabel("$C_4$ (IIN $\\to$ PC synapses)"); ax_d.set_ylabel("$b$ (s$^{-1}$)")
-    ax_d.set_title(f"D. Simultaneous $(b, C_4)$ Grid (sub-15, 1 seed; peak={vmax:.1f}%)", fontsize=9.5, fontweight="bold")
+    ax_d.set_title(f"D. Simultaneous $(b, C_4)$ Grid (sub-15, {n_sd} seeds; peak={vmax:.1f}%)", fontsize=9.3, fontweight="bold")
     ax_d.legend(fontsize=7.8, loc="upper right", frameon=True)
     plt.colorbar(im, ax=ax_d, fraction=0.046, pad=0.03, label="GMFA (% of default)")
 

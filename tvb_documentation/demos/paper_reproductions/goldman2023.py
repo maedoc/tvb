@@ -21,19 +21,24 @@ from tvb.simulator import coupling, integrators, models, monitors, noise, simula
 from tvb.simulator.backend.cpp import notebook as nb
 
 from paper_reproductions.data_utils import compose_paired_figure
+from paper_reproductions.gaglioti2024 import compute_casali_pci
+from paper_reproductions.sacha2025 import P_E_DEFAULT, P_I_DEFAULT
 
-DEFAULT_COUPLING_A = 0.040  # PFP-free working point with full-horizon IC across b_e = 0..60 pA on connectivity_76.zip
+DEFAULT_COUPLING_A = 0.080  # PFP-free col-sum norm working point with Sacha P_e/P_i and E_L_e=-64 mV
+DEFAULT_E_L_E = -64.0
 PFP_THRESHOLD_HZ = 150.0
 
 
 def load_connectome_and_eeg() -> Dict[str, object]:
-    """Load bundled TVB connectivity_76.zip and region-aggregated 62-channel EEG leadfield."""
+    """Load bundled TVB connectivity_76.zip (col-sum norm) and 62-channel EEG leadfield."""
     conn = Connectivity.from_file("connectivity_76.zip")
-    conn.weights = 0.5 * (conn.weights + conn.weights.T)
-    np.fill_diagonal(conn.weights, 0.0)
-    conn.weights /= float(conn.weights.sum(axis=1).max())
+    w = 0.5 * (conn.weights + conn.weights.T)
+    np.fill_diagonal(w, 0.0)
+    col_sums = w.sum(axis=0, keepdims=True)
+    conn.weights = np.divide(w, col_sums, out=np.zeros_like(w), where=col_sums > 0)
     conn.speed = np.array([4.0])
     conn.configure()
+    conn.set_idelays(0.25)
 
     td = os.path.dirname(tvb_data.__file__)
     rm_path = os.path.join(td, "regionMapping", "regionMapping_16k_76.txt")
@@ -68,8 +73,8 @@ def load_connectome_and_eeg() -> Dict[str, object]:
     }
 
 
-def build_adex_model(b_e: float, e_l_e: float = -63.0) -> models.ZerlautAdaptationSecondOrder:
-    """Instantiate TVB ZerlautAdaptationSecondOrder with Goldman et al. (2023) parameters."""
+def build_adex_model(b_e: float, e_l_e: float = DEFAULT_E_L_E) -> models.ZerlautAdaptationSecondOrder:
+    """Instantiate TVB ZerlautAdaptationSecondOrder with explicit ``P_e``/``P_i`` from ``parameter_M_Berlin_new.py``."""
     return models.ZerlautAdaptationSecondOrder(
         E_L_e=np.array([e_l_e]),
         E_L_i=np.array([-65.0]),
@@ -88,6 +93,8 @@ def build_adex_model(b_e: float, e_l_e: float = -63.0) -> models.ZerlautAdaptati
         K_ext_i=np.array([0]),
         weight_noise=np.array([1e-4]),
         tau_OU=np.array([5.0]),
+        P_e=P_E_DEFAULT.copy(),
+        P_i=P_I_DEFAULT.copy(),
     )
 
 
@@ -109,14 +116,14 @@ def run_working_point_sweep(
     env: Dict[str, object],
     b_vals: np.ndarray | None = None,
     g_vals: np.ndarray | None = None,
-    device: str = "vulkan:0",
+    device: str = "cpu-openmp",
 ) -> Dict[str, object]:
     """Quick 2D ``(b_e, G)`` working-point sweep confirming PFP-free regime via ``nb.sweep``."""
     conn = env["conn"]
     if b_vals is None:
         b_vals = np.array([0.0, 20.0, 40.0, 60.0], dtype=np.float64)
     if g_vals is None:
-        g_vals = np.linspace(0.01, 0.12, 6, dtype=np.float64)
+        g_vals = np.linspace(0.04, 0.18, 8, dtype=np.float64)
     mod = build_adex_model(b_e=0.0)
     nsig = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
     sim = simulator.Simulator(
@@ -163,6 +170,9 @@ def run_spontaneous_wake_vs_sleep(
     fc_stats: Dict[float, Dict[str, object]] = {}
     d_iu = env["d_mat"][np.triu_indices(n_reg, k=1)]
 
+    # Recompute idelays for dt=0.25 ms because an earlier dt=0.5 ms sweep mutates conn.horizon.
+    conn.set_idelays(0.25)
+    h_len = int(conn.horizon)
     for be in b_values:
         mod = build_adex_model(b_e=be)
         mod.variables_of_interest = ("E", "I", "W_e")
@@ -174,13 +184,10 @@ def run_spontaneous_wake_vs_sleep(
             integrator=integrators.HeunStochastic(
                 dt=0.25, noise=noise.Additive(nsig=nsig, noise_seed=42 + int(be))
             ),
+            initial_conditions=np.zeros((h_len, 8, n_reg, 1), dtype=np.float64),
             monitors=(monitors.TemporalAverage(period=2.0),),
             backend="cpp",
-        )
-        sim.configure()
-        h = sim.history.n_time
-        sim.initial_conditions = np.zeros((h, 8, n_reg, 1), dtype=np.float64)
-        sim.configure()
+        ).configure()
         [(t, y)] = sim.run(simulation_length=14_000.0)
         keep = t >= 2_000.0
         t_s = (t[keep] - 2_000.0) * 1e-3
@@ -248,6 +255,9 @@ def _simulate_evoked_trial(
     ic[0, 5, :, 0] = rng.uniform(0.0, 20.0 if b_e > 0 else 0.5, size=n_reg)
     ic[0, 7, :, 0] = rng.normal(0.0, 0.25, size=n_reg)
 
+    # Recompute idelays for dt=0.25 ms because an earlier dt=0.5 ms sweep mutates conn.horizon.
+    conn.set_idelays(0.25)
+    h_len = int(conn.horizon)
     sim = simulator.Simulator(
         model=mod,
         connectivity=conn,
@@ -256,13 +266,10 @@ def _simulate_evoked_trial(
             dt=0.25, noise=noise.Additive(nsig=nsig, noise_seed=seed)
         ),
         stimulus=stim,
+        initial_conditions=np.broadcast_to(ic, (h_len, 8, n_reg, 1)).copy(),
         monitors=(monitors.TemporalAverage(period=4.0),),
         backend="cpp",
-    )
-    sim.configure()
-    h = sim.history.n_time
-    sim.initial_conditions = np.broadcast_to(ic, (h, 8, n_reg, 1)).copy()
-    sim.configure()
+    ).configure()
     [(t, y_tavg)] = sim.run(simulation_length=1_550.0)
     keep = t >= 400.0
     t_ms = t[keep] - 400.0  # stim onset at 600 ms
@@ -319,10 +326,26 @@ def _eval_evoked_cell(
     resp_mask = (t_ms >= onset_ms) & (t_ms <= onset_ms + 450.0)
 
     eeg_stack = np.stack([tr["eeg"] for tr in valid], axis=0)
-    pci_avg = tvb_comp.compute_pcist(eeg_stack.mean(axis=0), base_mask, resp_mask, n_steps=24)
-    pci_list = [tvb_comp.compute_pcist(tr["eeg"], base_mask, resp_mask, n_steps=24) for tr in valid]
+    eeg_mean = eeg_stack.mean(axis=0)
+    # Use unadjusted Comolatti (2019) min_snr=1.1 (null_correction=False) on short TMS-EEG epochs,
+    # and record the adaptive null-floor value alongside Casali (2013) PCI for comparison.
+    pci_avg = tvb_comp.compute_pcist(eeg_mean, base_mask, resp_mask, n_steps=24, null_correction=False)
+    pci_adj_avg = tvb_comp.compute_pcist(eeg_mean, base_mask, resp_mask, n_steps=24, null_correction=True)
+    pci_list = [tvb_comp.compute_pcist(tr["eeg"], base_mask, resp_mask, n_steps=24, null_correction=False) for tr in valid]
+    base_sd = np.maximum(np.std(eeg_mean[base_mask], axis=0, keepdims=True), 1e-6)
+    base_mu = np.mean(eeg_mean[base_mask], axis=0, keepdims=True)
+    bin_resp = (np.abs(eeg_mean[resp_mask] - base_mu) / base_sd > 3.0).astype(np.uint8)
+    casali_pci, casali_p1 = compute_casali_pci(bin_resp)
 
-    out: Dict[str, object] = {"pci_avg": pci_avg, "pci_list": pci_list, "n_pfp": n_pfp, "n_total": n_tr}
+    out: Dict[str, object] = {
+        "pci_avg": pci_avg,
+        "pci_adj_avg": pci_adj_avg,
+        "pci_list": pci_list,
+        "casali_pci": float(casali_pci),
+        "casali_p1": float(casali_p1),
+        "n_pfp": n_pfp,
+        "n_total": n_tr,
+    }
     if collect_mid:
         e_stack = np.stack([tr["E"] for tr in valid], axis=0)
         unstim = [
@@ -354,16 +377,20 @@ def run_perturbation_and_pcist(
     amps = {"low": 0.00015, "mid": 0.00025, "high": 0.00035}
     pci_results: Dict[str, Dict[float, List[float]]] = {k: {} for k in amps}
     pci_avg: Dict[str, Dict[float, float]] = {k: {} for k in amps}
+    pci_adj_avg: Dict[str, Dict[float, float]] = {k: {} for k in amps}
+    casali_pci: Dict[str, Dict[float, float]] = {k: {} for k in amps}
     pfp_counts: Dict[str, Dict[float, Tuple[int, int]]] = {k: {} for k in amps}
     evoked_stats: Dict[float, Dict[str, np.ndarray]] = {}
     ign_maps: Dict[float, np.ndarray] = {}
     onset_ms = 600.0
 
     for label, amp in amps.items():
-        n_tr = n_trials if label == "mid" else max(8, n_trials)
+        n_tr = n_trials if label == "mid" else max(6, n_trials)
         for be in b_values:
             cell = _eval_evoked_cell(env, be, amp, n_tr, coupling_a, onset_ms, collect_mid=(label == "mid"))
             pci_avg[label][be] = float(cell["pci_avg"])
+            pci_adj_avg[label][be] = float(cell["pci_adj_avg"])
+            casali_pci[label][be] = float(cell["casali_pci"])
             pci_results[label][be] = list(cell["pci_list"])
             pfp_counts[label][be] = (int(cell["n_pfp"]), int(cell["n_total"]))
             if label == "mid":
@@ -375,10 +402,12 @@ def run_perturbation_and_pcist(
         "amps": amps,
         "onset_ms": onset_ms,
         "n_trials_mid": n_trials,
-        "n_trials_side": max(8, n_trials),
+        "n_trials_side": max(6, n_trials),
         "coupling_a": coupling_a,
         "pci_results": pci_results,
         "pci_avg": pci_avg,
+        "pci_adj_avg": pci_adj_avg,
+        "casali_pci": casali_pci,
         "pfp_counts": pfp_counts,
         "evoked_stats": evoked_stats,
         "ign_maps": ign_maps,
@@ -506,11 +535,22 @@ def plot_evoked_and_pcist(env: Dict[str, object], pert: Dict[str, object]) -> pl
         data_list = [pert["pci_results"][key][be] for be in pert["b_values"]]
         ax.boxplot(data_list, tick_labels=[f"{int(b)}" for b in pert["b_values"]])
         avg_pts = [pert["pci_avg"][key][be] for be in pert["b_values"]]
-        ax.plot(np.arange(1, len(avg_pts) + 1), avg_pts, "D-", color="#d62728", ms=4.5, lw=1.2, label="Trial-avg PCIst")
+        ax.plot(np.arange(1, len(avg_pts) + 1), avg_pts, "D-", color="#d62728", ms=4.5, lw=1.2, label="Trial-avg PCIst (raw)")
+        y_hi = max(max(max(vals) for vals in data_list), max(avg_pts), 1.0)
+        ax.set_ylim(bottom=0.0, top=y_hi * 1.24)
+        if "casali_pci" in pert:
+            ax_c = ax.twinx()
+            c_pts = [pert["casali_pci"][key][be] for be in pert["b_values"]]
+            ax_c.plot(np.arange(1, len(c_pts) + 1), c_pts, "s--", color="#2b6cb0", ms=4.0, lw=1.2, label="Casali PCI")
+            ax_c.set_ylim(0.0, max(max(c_pts), 0.1) * 1.38)
+            if col_i == 2:
+                ax_c.set_ylabel("Casali PCI", color="#2b6cb0", fontsize=8)
+            if col_i == 0:
+                l1, lb1 = ax.get_legend_handles_labels()
+                l2, lb2 = ax_c.get_legend_handles_labels()
+                ax.legend(l1 + l2, lb1 + lb2, fontsize=6.5, frameon=True, framealpha=0.9, loc="upper right", ncol=2)
         n_tr = pert["n_trials_mid"] if key == "mid" else pert["n_trials_side"]
-        ax.set(xlabel="Adaptation $b_e$ (pA)", ylabel="Comolatti PCIst", title=f"Amp = {amp_val:.5f} kHz/ms (n={n_tr})")
-        if col_i == 0:
-            ax.legend(fontsize=7.0, frameon=False)
+        ax.set(xlabel="Adaptation $b_e$ (pA)", ylabel="Comolatti PCIst (raw)", title=f"Amp = {amp_val:.5f} kHz/ms (n={n_tr})")
         ax.grid(axis="y", alpha=0.25)
 
     fig.suptitle(
@@ -562,9 +602,19 @@ def plot_paired_comparison(
     data_list = [pert["pci_results"]["mid"][be] for be in pert["b_values"]]
     ax_pci.boxplot(data_list, tick_labels=[f"{int(b)}" for b in pert["b_values"]])
     avg_pts = [pert["pci_avg"]["mid"][be] for be in pert["b_values"]]
-    ax_pci.plot(np.arange(1, len(avg_pts) + 1), avg_pts, "D-", color="#d62728", ms=4.5, lw=1.2, label="Trial-avg PCIst")
-    ax_pci.set(xlabel="Adaptation $b_e$ (pA)", ylabel="Comolatti PCIst", title="PCIst vs. adaptation ($b_e$)")
-    ax_pci.legend(fontsize=7.0, frameon=False)
+    ax_pci.plot(np.arange(1, len(avg_pts) + 1), avg_pts, "D-", color="#d62728", ms=4.5, lw=1.2, label="Trial-avg PCIst (raw)")
+    if "casali_pci" in pert:
+        ax_c = ax_pci.twinx()
+        c_pts = [pert["casali_pci"]["mid"][be] for be in pert["b_values"]]
+        ax_c.plot(np.arange(1, len(c_pts) + 1), c_pts, "s--", color="#2b6cb0", ms=4.0, lw=1.2, label="Casali PCI")
+        ax_c.set_ylim(0.0, max(max(c_pts), 0.1) * 1.3)
+        ax_c.set_ylabel("Casali PCI", color="#2b6cb0", fontsize=8)
+        l1, lb1 = ax_pci.get_legend_handles_labels()
+        l2, lb2 = ax_c.get_legend_handles_labels()
+        ax_pci.legend(l1 + l2, lb1 + lb2, fontsize=6.6, frameon=True, framealpha=0.88, loc="upper right")
+    else:
+        ax_pci.legend(fontsize=7.0, frameon=False)
+    ax_pci.set(xlabel="Adaptation $b_e$ (pA)", ylabel="Comolatti PCIst (raw)", title="PCIst & Casali PCI vs. $b_e$")
     ax_pci.grid(axis="y", alpha=0.25)
 
     paired = compose_paired_figure(
