@@ -99,7 +99,7 @@ class LaplacePrior(BasePrior):
     param: str
     loc: Union[float, np.ndarray] = 0.0
     scale: Union[float, np.ndarray] = 1.0
-    eps: float = 1e-6
+    eps: float = 1e-12
     weight: float = 1.0
 
     def __post_init__(self):

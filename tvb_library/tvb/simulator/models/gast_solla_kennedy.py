@@ -381,36 +381,37 @@ class GastSollaKennedy(Model):
         r, v, u, s, r_i, v_i, u_i, s_i = state_variables
 
         # [State_variables, nodes]
-        C = self.C
-        k = self.k
-        v_r = self.v_r
-        v_theta = self.v_theta
-        b = self.b
-        tau_u = self.tau_u
-        tau_s = self.tau_s
-        kappa = self.kappa
-        Delta = self.Delta
-        I = self.I
+        p = self._promote_spatial_param
+        C = p(self.C, state_variables)
+        k = p(self.k, state_variables)
+        v_r = p(self.v_r, state_variables)
+        v_theta = p(self.v_theta, state_variables)
+        b = p(self.b, state_variables)
+        tau_u = p(self.tau_u, state_variables)
+        tau_s = p(self.tau_s, state_variables)
+        kappa = p(self.kappa, state_variables)
+        Delta = p(self.Delta, state_variables)
+        I = p(self.I, state_variables)
 
-        C_i = self.C_i
-        k_i = self.k_i
-        v_r_i = self.v_r_i
-        v_theta_i = self.v_theta_i
-        b_i = self.b_i
-        tau_u_i = self.tau_u_i
-        tau_s_i = self.tau_s_i
-        kappa_i = self.kappa_i
-        Delta_i = self.Delta_i
-        I_i = self.I_i
+        C_i = p(self.C_i, state_variables)
+        k_i = p(self.k_i, state_variables)
+        v_r_i = p(self.v_r_i, state_variables)
+        v_theta_i = p(self.v_theta_i, state_variables)
+        b_i = p(self.b_i, state_variables)
+        tau_u_i = p(self.tau_u_i, state_variables)
+        tau_s_i = p(self.tau_s_i, state_variables)
+        kappa_i = p(self.kappa_i, state_variables)
+        Delta_i = p(self.Delta_i, state_variables)
+        I_i = p(self.I_i, state_variables)
 
-        J_rr = self.J_rr
-        J_rf = self.J_rf
-        J_fr = self.J_fr
-        J_ff = self.J_ff
-        E_AMPA = self.E_AMPA
-        E_GABA = self.E_GABA
-        cr = self.cr
-        cv = self.cv
+        J_rr = p(self.J_rr, state_variables)
+        J_rf = p(self.J_rf, state_variables)
+        J_fr = p(self.J_fr, state_variables)
+        J_ff = p(self.J_ff, state_variables)
+        E_AMPA = p(self.E_AMPA, state_variables)
+        E_GABA = p(self.E_GABA, state_variables)
+        cr = p(self.cr, state_variables)
+        cv = p(self.cv, state_variables)
 
         # Internal synaptic activations, pre-scaled by the coupling strengths.
         s_ee = s * J_rr          # AMPA onto the RS population (from its own rate)

@@ -38,6 +38,66 @@ import warnings
 import numpy
 
 
+def _count_template_matches_chebyshev(y_arr, m_val, r_val, abs_fn=numpy.abs):
+    """Count strict ``||x_i - x_j||_inf < r`` template pairs for dims ``m`` and ``m+1``."""
+    n_tpl = y_arr.size - m_val
+    if not (r_val > 0.0) or numpy.isnan(r_val) or n_tpl < 2:
+        return 0, 0
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    y1 = sliding_window_view(y_arr[:-1], m_val)
+    fin1 = numpy.all(numpy.isfinite(y1), axis=1)
+    if numpy.all(fin1):
+        orig_idx = None
+        sub1 = y1
+    else:
+        orig_idx = numpy.flatnonzero(fin1)
+        sub1 = y1[orig_idx]
+    if sub1.shape[0] < 2:
+        return 0, 0
+    if numpy.isposinf(r_val):
+        last = y_arr[m_val:] if orig_idx is None else y_arr[orig_idx + m_val]
+        if numpy.all(numpy.abs(sub1) < 1e300) and numpy.all(
+            (~numpy.isfinite(last)) | (numpy.abs(last) < 1e300)
+        ):
+            c1 = sub1.shape[0] * (sub1.shape[0] - 1) // 2
+            n_fin_last = int(numpy.count_nonzero(numpy.isfinite(last)))
+            c2 = n_fin_last * (n_fin_last - 1) // 2
+            return int(c1), int(c2)
+        c1 = 0
+        c2 = 0
+        with numpy.errstate(over="ignore", invalid="ignore"):
+            for i in range(sub1.shape[0] - 1):
+                d1 = numpy.max(abs_fn(sub1[i + 1 :] - sub1[i]), axis=1)
+                m1 = d1 < r_val
+                if not numpy.any(m1):
+                    continue
+                c1 += int(numpy.count_nonzero(m1))
+                li = last[i]
+                if numpy.isfinite(li):
+                    c2 += int(numpy.count_nonzero(abs_fn(last[i + 1 :][m1] - li) < r_val))
+        return c1, c2
+    from scipy.spatial import cKDTree
+
+    # cKDTree.query_pairs uses <= r; filter strictly < r for exact parity.
+    pairs = cKDTree(sub1).query_pairs(r=float(r_val), p=numpy.inf, output_type="ndarray")
+    if pairs.shape[0] == 0:
+        return 0, 0
+    pi, pj = pairs[:, 0], pairs[:, 1]
+    d1 = numpy.max(abs_fn(sub1[pi] - sub1[pj]), axis=1)
+    keep1 = d1 < r_val
+    c1 = int(numpy.count_nonzero(keep1))
+    if c1 == 0:
+        return 0, 0
+    if orig_idx is None:
+        gi, gj = pi[keep1], pj[keep1]
+    else:
+        gi, gj = orig_idx[pi[keep1]], orig_idx[pj[keep1]]
+    with numpy.errstate(invalid="ignore"):
+        c2 = int(numpy.count_nonzero(abs_fn(y_arr[gi + m_val] - y_arr[gj + m_val]) < r_val))
+    return c1, c2
+
+
 def sampen(y, m=2, r=None, qse=False, taus=1, info=False,
            tile=numpy.tile, na=numpy.newaxis, abs=numpy.abs,
            log=numpy.log, r_=numpy.r_):
@@ -92,9 +152,6 @@ def sampen(y, m=2, r=None, qse=False, taus=1, info=False,
     if taus < 1:
         raise ValueError(f"Scale factor taus must be >= 1, got {taus}.")
 
-    # helper function to reformat arrays for matching
-    subseq = lambda y, n: y[tile(r_[0:n], (y.size - n + 1, 1)) + r_[0:y.size - n + 1][:, na]]
-
     # default value of r (computed on uncoarsened signal per Costa et al. 2002)
     if r is None:
         r = 0.15 * y.std()
@@ -108,18 +165,7 @@ def sampen(y, m=2, r=None, qse=False, taus=1, info=False,
             f"Coarsened signal length ({y.size}) must be > m + 1 ({m + 1})."
         )
 
-    # compute embedding of signal dims m, m+1 over the same N - m templates
-    Y1 = subseq(y[:-1], m)
-    Y2 = subseq(y, m + 1)
-    c1 = 0
-    c2 = 0
-
-    # check for matches
-    for i in range(Y1.shape[0] - 1):
-        c1 += (abs(tile(Y1[i], (Y1.shape[0] - i - 1, 1)) - Y1[i + 1:]) < r).all(axis=1).sum()
-
-    for i in range(Y2.shape[0] - 1):
-        c2 += (abs(tile(Y2[i], (Y2.shape[0] - i - 1, 1)) - Y2[i + 1:]) < r).all(axis=1).sum()
+    c1, c2 = _count_template_matches_chebyshev(y, m, float(r), abs_fn=abs)
 
     # ref 2, last paragraph of methods, warn inaccurate estimate
     if c2 < 5:

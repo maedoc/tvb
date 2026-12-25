@@ -21,7 +21,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import struct
 import sys
 import time
 from typing import Any
@@ -184,6 +186,16 @@ def resolve_dl_device(device: str | None = "auto") -> str:
     )
 
 
+def _cmds_digest(cmds) -> bytes:
+    h = hashlib.blake2b(digest_size=16)
+    pack_hdr = struct.Struct("<QQ").pack
+    for c in cmds:
+        h.update(pack_hdr(int(c.pid), int(c.total)))
+        h.update(struct.pack(f"<{len(c.args)}Q", *(int(a) & 0xFFFFFFFF for a in c.args)))
+        h.update(b"\x01" if getattr(c, "patch", None) is not None else b"\x00")
+    return h.digest()
+
+
 def tape_arrays(
     tape,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int, int, int]:
@@ -191,10 +203,24 @@ def tape_arrays(
     sim_total = max(1, int(tape.sim_total))
     mf_total = max(1, int(tape.mf_total))
     out_total = max(1, int(tape.out_total))
+    has_patch = any(getattr(c, "patch", None) is not None for c in tape.pre) or any(
+        getattr(c, "patch", None) is not None for c in tape.iter_cmds
+    ) or any(getattr(c, "patch", None) is not None for c in tape.post)
+    expanded_cmds = tape.expand() if has_patch else None
+    if expanded_cmds is not None:
+        cmds_sig: Any = ("exp", len(expanded_cmds), _cmds_digest(expanded_cmds))
+    else:
+        cmds_sig = (
+            "raw",
+            len(tape.pre),
+            _cmds_digest(tape.pre),
+            len(tape.iter_cmds),
+            _cmds_digest(tape.iter_cmds),
+            len(tape.post),
+            _cmds_digest(tape.post),
+        )
     key = (
-        len(tape.pre),
-        len(tape.iter_cmds),
-        len(tape.post),
+        cmds_sig,
         int(tape.n_iter),
         sim_total,
         mf_total,
@@ -207,7 +233,7 @@ def tape_arrays(
     except TypeError:
         can_cache = False
     if cached is None or cached[0] != key:
-        cmds = tape.expand()
+        cmds = expanded_cmds if expanded_cmds is not None else tape.expand()
         meta, pc = O.pack_cmds(cmds)
         cached = (
             key,

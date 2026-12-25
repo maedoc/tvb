@@ -385,20 +385,28 @@ void bw_eval_batch_clamped_euler(
   std::vector<double> f_buf(n_nodes, 1.0);
   std::vector<double> v_buf(n_nodes, 1.0);
   std::vector<double> q_buf(n_nodes, 1.0);
+  std::vector<uint8_t> valid_buf(n_nodes, 1u);
   double *__restrict s_arr = s_buf.data();
   double *__restrict f_arr = f_buf.data();
   double *__restrict v_arr = v_buf.data();
   double *__restrict q_arr = q_buf.data();
+  uint8_t *__restrict valid_arr = valid_buf.data();
   size_t out_t = 0u;
   for (size_t t = 0u; t < n_t; ++t) {
     const T *__restrict x_row = x_ptr + t * n_nodes;
     for (size_t j = 0u; j < n_nodes; ++j) {
+      if (!valid_arr[j]) continue;
       const double u =
           drive_scale * (static_cast<double>(x_row[j]) - drive_baseline);
+      if (!std::isfinite(u)) {
+        valid_arr[j] = 0u;
+        continue;
+      }
       double s = s_arr[j];
       double f = f_arr[j];
       double v = v_arr[j];
       double q = q_arr[j];
+      bool valid = true;
       for (int sub = 0; sub < n_sub; ++sub) {
         const double v_pow = std::exp(inv_alpha * std::log(v));
         const double ds = u - inv_tau_s * s - inv_tau_f * (f - 1.0);
@@ -408,15 +416,21 @@ void bw_eval_batch_clamped_euler(
         const double dq = inv_tau_o * (out_o2 - v_pow * (q / v));
         s += h * ds;
         f += h * df;
+        v += h * dv;
+        q += h * dq;
+        if (!std::isfinite(s) || !std::isfinite(f) ||
+            !std::isfinite(v) || !std::isfinite(q)) {
+          valid = false;
+          break;
+        }
         if (f < 1e-3) f = 1e-3;
         else if (f > 50.0) f = 50.0;
-        v += h * dv;
         if (v < 1e-3) v = 1e-3;
         else if (v > 50.0) v = 50.0;
-        q += h * dq;
         if (q < 0.0) q = 0.0;
         else if (q > 50.0) q = 50.0;
       }
+      valid_arr[j] = valid ? 1u : 0u;
       s_arr[j] = s;
       f_arr[j] = f;
       v_arr[j] = v;
@@ -428,7 +442,9 @@ void bw_eval_batch_clamped_euler(
         const double v = v_arr[j];
         const double q = q_arr[j];
         out_row[j] =
-            v0 * (k1 * (1.0 - q) + k2 * (1.0 - q / v) + k3 * (1.0 - v));
+            valid_arr[j]
+                ? v0 * (k1 * (1.0 - q) + k2 * (1.0 - q / v) + k3 * (1.0 - v))
+                : std::numeric_limits<double>::quiet_NaN();
       }
       ++out_t;
     }

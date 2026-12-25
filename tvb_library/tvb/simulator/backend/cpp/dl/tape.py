@@ -799,7 +799,7 @@ class Graph:
                 self._e(
                     O.PID_FOVEA_POLAR,
                     [1 | O.ACC, img_ref[0], gaze_ref[0], dy.off, self._g(gaze).off, B, C, H_img, W_img, n_rr, fbits(r_max), fbits(alpha_r)],
-                    B * 2,
+                    min(B * 2, 65535) * 64,
                 )
             if img.rg:
                 self._e(
@@ -813,31 +813,38 @@ class Graph:
 
     # ---- neuro / cognitive heads (PR #820) -------------------------------
     def _bwd_conn_kl(
-        self, mu: T, lv: T, y: T, mu_ref: list[int], lv_ref: list[int],
+        self, mu: T, lv: T, mu0: T, lv0: T, y: T, mu_ref: list[int], lv_ref: list[int],
         mu0_ref: list[int], lv0_ref: list[int], n: int, scale: float,
     ) -> None:
-        if not (mu.rg or lv.rg):
-            return
-        odmu = self._g(mu).off if mu.rg else self._alloc(n)
-        odlv = self._g(lv).off if lv.rg else self._alloc(n)
-        self._e(
-            O.PID_CONN_KL,
-            [1 | O.ACC, mu_ref[0], lv_ref[0], mu0_ref[0], lv0_ref[0], y.grad.off, odmu, odlv, n, fbits(scale)],
-            n,
-        )
+        if mu.rg or lv.rg:
+            odmu = self._g(mu).off if mu.rg else self._alloc(n)
+            odlv = self._g(lv).off if lv.rg else self._alloc(n)
+            self._e(
+                O.PID_CONN_KL,
+                [1 | O.ACC, mu_ref[0], lv_ref[0], mu0_ref[0], lv0_ref[0], y.grad.off, odmu, odlv, n, fbits(scale)],
+                n,
+            )
+        if mu0.rg or lv0.rg:
+            odmu0 = self._g(mu0).off if mu0.rg else self._alloc(n)
+            odlv0 = self._g(lv0).off if lv0.rg else self._alloc(n)
+            self._e(
+                O.PID_CONN_KL,
+                [2 | O.ACC, mu_ref[0], lv_ref[0], mu0_ref[0], lv0_ref[0], y.grad.off, odmu0, odlv0, n, fbits(scale)],
+                n,
+            )
 
     def conn_kl(self, mu: T, lv: T, mu0: T, lv0: T, scale: float = 1.0, name: str = "") -> T:
         n = mu.size
         if lv.size != n or mu0.size != n or lv0.size != n:
             raise ValueError("conn_kl inputs must all have matching element counts")
-        needs_bwd = mu.rg or lv.rg
+        needs_bwd = mu.rg or lv.rg or mu0.rg or lv0.rg
         y = self.tensor(mu.shape, name, needs_bwd)
         self._e(O.PID_CONN_KL, [0, mu.off, lv.off, mu0.off, lv0.off, y.off, 0, 0, n, fbits(scale)], n)
         mu_ref = self._save_for_bwd(mu) if needs_bwd else [mu.off]
         lv_ref = self._save_for_bwd(lv) if needs_bwd else [lv.off]
         mu0_ref = self._save_for_bwd(mu0) if needs_bwd else [mu0.off]
         lv0_ref = self._save_for_bwd(lv0) if needs_bwd else [lv0.off]
-        self.nodes.append((y, lambda: self._bwd_conn_kl(mu, lv, y, mu_ref, lv_ref, mu0_ref, lv0_ref, n, scale)))
+        self.nodes.append((y, lambda: self._bwd_conn_kl(mu, lv, mu0, lv0, y, mu_ref, lv_ref, mu0_ref, lv0_ref, n, scale)))
         return y
 
     def hazard_nll(self, z: T, obs: T, scale: float = 1.0, name: str = "") -> T:

@@ -712,7 +712,9 @@ def _op_fovea_polar(a, static, arena: np.ndarray, mf, out, dt: type) -> None:
 
 def _op_conn_kl(a, static, arena: np.ndarray, mf, out, dt: type) -> None:
     mode_acc, omu, olv, omu0, olv0, oout_or_odout, odmu, odlv, n, sc_b = a[:10]
-    mode, acc, scale = mode_acc & 1, (mode_acc & O.ACC) != 0, dt(O.bits_f(sc_b))
+    mode, acc, scale = mode_acc & 3, (mode_acc & O.ACC) != 0, dt(O.bits_f(sc_b))
+    if mode not in (0, 1, 2):
+        raise ValueError(f"Unknown CONN_KL mode {mode}")
     mu, lv = arena[omu : omu + n], arena[olv : olv + n]
     mu0 = arena[omu0 : omu0 + n] if omu0 != O.NO_BIAS else np.zeros(n, dtype=dt)
     lv0 = arena[olv0 : olv0 + n] if olv0 != O.NO_BIAS else np.zeros(n, dtype=dt)
@@ -735,18 +737,39 @@ def _op_conn_kl(a, static, arena: np.ndarray, mf, out, dt: type) -> None:
         _write_or_acc(arena[oout_or_odout : oout_or_odout + n], kl, acc)
         return
     w = scale * _dout_or_ones(arena, oout_or_odout, n, dt)
-    if odmu != O.NO_BIAS:
-        with np.errstate(over="ignore", invalid="ignore"):
-            dmu = mu - mu0
-            g_mu = np.where(
+    if mode == 1:
+        if odmu != O.NO_BIAS:
+            with np.errstate(over="ignore", invalid="ignore"):
+                dmu = mu - mu0
+                g_mu = np.where(
+                    (dmu == dt(0.0)) & np.isfinite(lv0) & np.isfinite(w),
+                    dt(0.0),
+                    w * dmu * np.exp(-lv0),
+                )
+                _write_or_acc(arena[odmu : odmu + n], g_mu, acc)
+        if odlv != O.NO_BIAS:
+            with np.errstate(over="ignore", invalid="ignore"):
+                _write_or_acc(arena[odlv : odlv + n], w * dt(0.5) * np.expm1(d), acc)
+        return
+    # mode == 2: prior gradients dKL/dmu0 and dKL/dlv0
+    with np.errstate(over="ignore", invalid="ignore"):
+        dmu = mu - mu0
+        inv_v0 = np.exp(-lv0)
+        if odmu != O.NO_BIAS:
+            g_mu0 = np.where(
                 (dmu == dt(0.0)) & np.isfinite(lv0) & np.isfinite(w),
                 dt(0.0),
-                w * dmu * np.exp(-lv0),
+                -(w * dmu * inv_v0),
             )
-            _write_or_acc(arena[odmu : odmu + n], g_mu, acc)
-    if odlv != O.NO_BIAS:
-        with np.errstate(over="ignore", invalid="ignore"):
-            _write_or_acc(arena[odlv : odlv + n], w * 0.5 * np.expm1(d), acc)
+            _write_or_acc(arena[odmu : odmu + n], g_mu0, acc)
+        if odlv != O.NO_BIAS:
+            dmu_sq_term = np.where(
+                (dmu == dt(0.0)) & np.isfinite(lv0),
+                dt(0.0),
+                (dmu * dmu) * inv_v0,
+            )
+            g_lv0 = -dt(0.5) * w * (np.expm1(d) + dmu_sq_term)
+            _write_or_acc(arena[odlv : odlv + n], g_lv0, acc)
 
 
 def _op_hazard_nll(a, static, arena: np.ndarray, mf, out, dt: type) -> None:

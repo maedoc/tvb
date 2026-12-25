@@ -739,7 +739,7 @@ class Connectivity(HasTraits):
         The nodes positions are distributed on a sphere.
         See: http://mathworld.wolfram.com/SphericalCoordinates.html
 
-        If flat is true, then theta=0.0, the nodes are lying inside a circle.
+        If flat is true, then phi=pi/2 (z=0.0), the nodes are lying inside a circle.
 
         r    : radial
         theta: azimuthal
@@ -759,7 +759,7 @@ class Connectivity(HasTraits):
             cosphi = numpy.random.uniform(low=-1.0, high=1.0, size=number_of_regions)
 
         phi = numpy.arccos(cosphi)
-        r = max_radius * pow(u, 1 / 3.0)
+        r = max_radius * pow(u, 1 / 2.0 if flat else 1 / 3.0)
 
         # To Cartesian coordinates
         x = r * numpy.sin(phi) * numpy.cos(theta)
@@ -792,11 +792,11 @@ class Connectivity(HasTraits):
 
         # Tangent vector with respect to max_radius
         tx = -numpy.sin(u)
-        ty = -numpy.cos(u)
+        ty = numpy.cos(u)
         tz = 0
 
         # Tangent vector with respect to min_radius
-        sx = -numpy.cos(u) * (-numpy.sin(v))
+        sx = -numpy.cos(u) * numpy.sin(v)
         sy = numpy.sin(u) * (-numpy.sin(v))
         sz = numpy.cos(v)
 

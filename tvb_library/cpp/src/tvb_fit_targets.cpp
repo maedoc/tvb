@@ -1619,11 +1619,15 @@ FeatureVjp2dResult vjp_soft_peak_freq_2d(
     for (size_t k = 1u; k < F_sel; ++k) {
       max_p = std::max(max_p, fwd.psd[sel_bins[k] * C + c]);
     }
+    const double log_floor =
+        std::max(max_p * 1e-12, std::numeric_limits<double>::min());
+    const double log_max = std::log(std::max(max_p, 0.0) + log_floor);
     double denom = 0.0;
     double fp = 0.0;
     for (size_t k = 0u; k < F_sel; ++k) {
       const size_t sk = sel_bins[k];
-      const double w = std::exp((fwd.psd[sk * C + c] - max_p) / temp);
+      const double pk = std::max(fwd.psd[sk * C + c], 0.0);
+      const double w = std::exp((std::log(pk + log_floor) - log_max) / temp);
       denom += w;
       fp += w * fwd.freqs[sk];
     }
@@ -1633,9 +1637,12 @@ FeatureVjp2dResult vjp_soft_peak_freq_2d(
       const double g_over_temp = gf[c] / temp;
       for (size_t k = 0u; k < F_sel; ++k) {
         const size_t dk = sel_bins[k];
-        const double prob =
-            std::exp((fwd.psd[dk * C + c] - max_p) / temp) / denom;
-        g_full[dk * C + c] += g_over_temp * prob * (fwd.freqs[dk] - fp);
+        const double raw_p = fwd.psd[dk * C + c];
+        if (raw_p < 0.0) continue;
+        const double p_eff = raw_p + log_floor;
+        const double prob = std::exp((std::log(p_eff) - log_max) / temp) / denom;
+        g_full[dk * C + c] +=
+            g_over_temp * (prob / p_eff) * (fwd.freqs[dk] - fp);
       }
     }
   }
@@ -2569,40 +2576,50 @@ bool try_cached_feature_eval_2d(const std::string &feature, const double *y,
     }
     out.feat_shape = {C};
     out.features.assign(C, 0.0);
-    auto max_ps = std::make_shared<std::vector<double>>(C, 0.0);
+    auto log_floors = std::make_shared<std::vector<double>>(C, 0.0);
+    auto log_maxs = std::make_shared<std::vector<double>>(C, 0.0);
     auto denoms = std::make_shared<std::vector<double>>(C, 0.0);
     for (size_t c = 0u; c < C; ++c) {
       double max_p = fwd->psd[(*sel_bins)[0] * C + c];
       for (size_t k = 1u; k < F_sel; ++k) {
         max_p = std::max(max_p, fwd->psd[(*sel_bins)[k] * C + c]);
       }
+      const double log_floor =
+          std::max(max_p * 1e-12, std::numeric_limits<double>::min());
+      const double log_max = std::log(std::max(max_p, 0.0) + log_floor);
       double denom = 0.0, fp = 0.0;
       for (size_t k = 0u; k < F_sel; ++k) {
         const size_t sk = (*sel_bins)[k];
-        const double w = std::exp((fwd->psd[sk * C + c] - max_p) / temp);
+        const double pk = std::max(fwd->psd[sk * C + c], 0.0);
+        const double w = std::exp((std::log(pk + log_floor) - log_max) / temp);
         denom += w;
         fp += w * fwd->freqs[sk];
       }
-      (*max_ps)[c] = max_p;
+      (*log_floors)[c] = log_floor;
+      (*log_maxs)[c] = log_max;
       (*denoms)[c] = denom;
       out.features[c] = fp / denom;
     }
     if (need_grad) {
       auto feats_copy = out.features;
-      out.pullback = [T, C, fwd, sel_bins, temp, max_ps, denoms,
+      out.pullback = [T, C, fwd, sel_bins, temp, log_floors, log_maxs, denoms,
                       feats_copy](const double *gf, size_t gf_len) {
         const double *g = checked_grad_ptr("soft_peak_freq", gf, gf_len, C);
         if (g == nullptr) return std::vector<double>(T * C, 0.0);
         std::vector<double> g_full(fwd->n_freqs * C, 0.0);
         for (size_t c = 0u; c < C; ++c) {
           const double g_over_temp = g[c] / temp;
+          const double log_floor = (*log_floors)[c];
+          const double log_max = (*log_maxs)[c];
           for (size_t k = 0u; k < sel_bins->size(); ++k) {
             const size_t dk = (*sel_bins)[k];
+            const double raw_p = fwd->psd[dk * C + c];
+            if (raw_p < 0.0) continue;
+            const double p_eff = raw_p + log_floor;
             const double prob =
-                std::exp((fwd->psd[dk * C + c] - (*max_ps)[c]) / temp) /
-                (*denoms)[c];
+                std::exp((std::log(p_eff) - log_max) / temp) / (*denoms)[c];
             g_full[dk * C + c] +=
-                g_over_temp * prob * (fwd->freqs[dk] - feats_copy[c]);
+                g_over_temp * (prob / p_eff) * (fwd->freqs[dk] - feats_copy[c]);
           }
         }
         return welch_psd_backward(*fwd, g_full.data());

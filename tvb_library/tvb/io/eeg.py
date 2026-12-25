@@ -64,6 +64,11 @@ def _parse_edf_bdf_header(fh) -> Dict[str, object]:
     dig_max = np.array([float(x or 32767.0) for x in _fields(8)], dtype=np.float64)
     _fields(80)  # prefiltering
     n_samp = np.array([int(x or 0) for x in _fields(8)], dtype=np.int64)
+    if np.any(n_samp <= 0):
+        bad = [(labels[i], int(n_samp[i])) for i in range(len(n_samp)) if n_samp[i] <= 0]
+        raise ValueError(
+            f"EDF/BDF header has non-positive samples-per-record for channel(s): {bad}"
+        )
     _fields(32)  # reserved
     reserved = fixed[192:236].decode("latin1").strip()
     scale = (phys_max - phys_min) / np.where(dig_max == dig_min, 1.0, dig_max - dig_min)
@@ -167,6 +172,11 @@ def read_edf_bdf(
         bps = 3 if is_bdf else 2
         n_samp: np.ndarray = hdr["n_samp"]  # type: ignore[assignment]
         labels: List[str] = hdr["labels"]  # type: ignore[assignment]
+        if np.any(n_samp <= 0):
+            bad = [(labels[i], int(n_samp[i])) for i in range(len(n_samp)) if n_samp[i] <= 0]
+            raise ValueError(
+                f"EDF/BDF header has non-positive samples-per-record for channel(s): {bad}"
+            )
         keep_idx, n_ch0 = _select_edf_channels(labels, n_samp, channels)
         reserved = str(hdr.get("reserved", "")).upper()
         if reserved.startswith(("EDF+D", "BDF+D")):
@@ -177,6 +187,10 @@ def read_edf_bdf(
                 stacklevel=2,
             )
         rec_bytes = int(np.sum(n_samp)) * bps
+        if rec_bytes <= 0:
+            raise ValueError(
+                f"EDF/BDF data record byte size must be strictly positive, got {rec_bytes}"
+            )
         rec_dur = float(hdr["rec_dur"])
         if not np.isfinite(rec_dur) or rec_dur <= 0.0:
             raise ValueError(f"EDF/BDF data record duration must be positive and finite, got {rec_dur}")
@@ -192,7 +206,7 @@ def read_edf_bdf(
         else:
             raw_all = fh.read(rec_bytes * n_rec) if n_rec > 0 else fh.read()
 
-    actual_rec = len(raw_all) // max(1, rec_bytes)
+    actual_rec = len(raw_all) // rec_bytes
     out = np.zeros((len(keep_idx), actual_rec * n_ch0), dtype=np.float64)
     scale: np.ndarray = hdr["scale"]  # type: ignore[assignment]
     offset: np.ndarray = hdr["offset"]  # type: ignore[assignment]

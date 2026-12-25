@@ -894,13 +894,15 @@ static inline double crbl_threshold(double muV, double sigmaV, double TvN,
 static inline double crbl_firing_rate(double muV, double sigmaV, double TvN,
                                       double Vthre, double Gl, double Cm,
                                       double alpha) {
+  const double diff = Vthre - muV;
+  if (std::isnan(diff)) {
+    return diff;
+  }
   if (TvN <= 0.0) {
     return 0.0;
   }
-  const double diff = Vthre - muV;
   if (sigmaV <= 0.0) {
-    const double sat =
-        std::isnan(diff) ? diff : ((diff > 0.0) ? 0.0 : ((diff < 0.0) ? 2.0 : 1.0));
+    const double sat = (diff > 0.0) ? 0.0 : ((diff < 0.0) ? 2.0 : 1.0);
     return sat * (0.5 / TvN) * (Gl / Cm) * alpha;
   }
   return 0.5 / TvN * Gl / Cm *
@@ -968,13 +970,15 @@ TVB_HW_INLINE float crbl_TF_2d_f32(
   const float S = (sigma_V - 4.0f) * (1.0f / 6.0f);
   const float T = T_V - 0.5f;
   const float Vth = (P0 + P1 * V + P2 * S + P3 * T + P4 * fast_log_f32(muGn)) * 1000.0f;
+  const float diff = Vth - mu_V;
+  if (std::isnan(diff)) {
+    return diff;
+  }
   const bool zero_tv = (T_V <= 0.0f);
   const bool zero_sig = (sigma_V <= 0.0f);
   const float safe_tv = zero_tv ? 1.0f : T_V;
   const float safe_sig = zero_sig ? 1.0f : sigma_V;
-  const float diff = Vth - mu_V;
-  const float sat =
-      std::isnan(diff) ? diff : ((diff > 0.0f) ? 0.0f : ((diff < 0.0f) ? 2.0f : 1.0f));
+  const float sat = (diff > 0.0f) ? 0.0f : ((diff < 0.0f) ? 2.0f : 1.0f);
   const float erfc_v =
       zero_sig ? sat : erfc_fast_f32(diff / (1.4142135623730951f * safe_sig));
   return zero_tv ? 0.0f : ((0.5f / safe_tv) * (Gl / Cm) * erfc_v * alpha);
@@ -1023,13 +1027,15 @@ TVB_HW_INLINE float crbl_TF_3d_f32(
   const float S = (sigma_V - 4.0f) * (1.0f / 6.0f);
   const float T = T_V - 0.5f;
   const float Vth = (P0 + P1 * V + P2 * S + P3 * T + P4 * fast_log_f32(muGn)) * 1000.0f;
+  const float diff = Vth - mu_V;
+  if (std::isnan(diff)) {
+    return diff;
+  }
   const bool zero_tv = (T_V <= 0.0f);
   const bool zero_sig = (sigma_V <= 0.0f);
   const float safe_tv = zero_tv ? 1.0f : T_V;
   const float safe_sig = zero_sig ? 1.0f : sigma_V;
-  const float diff = Vth - mu_V;
-  const float sat =
-      std::isnan(diff) ? diff : ((diff > 0.0f) ? 0.0f : ((diff < 0.0f) ? 2.0f : 1.0f));
+  const float sat = (diff > 0.0f) ? 0.0f : ((diff < 0.0f) ? 2.0f : 1.0f);
   const float erfc_v =
       zero_sig ? sat : erfc_fast_f32(diff / (1.4142135623730951f * safe_sig));
   return zero_tv ? 0.0f : ((0.5f / safe_tv) * (Gl / Cm) * erfc_v * alpha);

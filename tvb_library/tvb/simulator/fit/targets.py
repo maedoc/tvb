@@ -435,7 +435,7 @@ class TrajectoryTarget(BaseTarget):
     delta: float = 1.0
     w_env: float = 1.0
     w_phase: float = 1.0
-    eps: float = 1e-6
+    eps: float = 1e-12
     voi: Optional[int] = None
     mode: Optional[int] = None
     baseline_window: Optional[Tuple[int, int]] = None
@@ -1548,6 +1548,11 @@ def ECTarget(
                 f"ECTarget: burn_in_samples={b} >= simulated length T={arr.shape[0]}."
             )
         sub = arr[b:] if b > 0 else arr
+        if sub.shape[0] <= k:
+            raise ValueError(
+                f"ECTarget: effective length T - burn_in_samples={sub.shape[0]} "
+                f"(T={arr.shape[0]}, burn_in_samples={b}) must be > lag={k}."
+            )
         if sub.ndim == 4:
             ts = sub[:, 0 if voi is None else int(voi), :, int(mode)]
         elif sub.ndim == 3:
@@ -1555,7 +1560,7 @@ def ECTarget(
         else:
             ts = sub
         c = ts - ts.mean(axis=0, keepdims=True)
-        n_lag = max(1, c.shape[0] - k)
+        n_lag = c.shape[0] - k
         ec = (c[:-k].T @ c[k:]) / float(n_lag)
         diff = ec - emp
         loss = float(np.mean(diff * diff))

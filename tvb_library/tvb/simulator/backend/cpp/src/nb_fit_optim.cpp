@@ -202,7 +202,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
           }
           return nb::make_tuple(res.loss, vec_to_f64_shaped(res.grad, sh));
         },
-        nb::arg("y"), nb::arg("target"), nb::arg("eps") = 1e-6);
+        nb::arg("y"), nb::arg("target"), nb::arg("eps") = 1e-12);
 
     fit.def(
         "loss_huber_vjp",
@@ -238,7 +238,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
           }
           return nb::make_tuple(res.loss, vec_to_f64_shaped(res.grad, sh));
         },
-        nb::arg("y"), nb::arg("target"), nb::arg("eps") = 1e-6);
+        nb::arg("y"), nb::arg("target"), nb::arg("eps") = 1e-12);
 
     fit.def(
         "loss_pearson_corr_vjp",
@@ -256,7 +256,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
           }
           return nb::make_tuple(res.loss, vec_to_f64_shaped(res.grad, sh));
         },
-        nb::arg("y"), nb::arg("target"), nb::arg("eps") = 1e-6);
+        nb::arg("y"), nb::arg("target"), nb::arg("eps") = 1e-12);
 
     fit.def(
         "loss_cosine_distance_vjp",
@@ -294,7 +294,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
           return nb::make_tuple(res.loss, vec_to_f64_shaped(res.grad, sh));
         },
         nb::arg("y"), nb::arg("target"), nb::arg("w_env") = 1.0,
-        nb::arg("w_phase") = 1.0, nb::arg("eps") = 1e-6);
+        nb::arg("w_phase") = 1.0, nb::arg("eps") = 1e-12);
 
     // Features + Pullback
     fit.def(
@@ -316,7 +316,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
           return nb::make_tuple(vec_to_f64_shaped(res.features, {size_t{5}, C}),
                                 g_out);
         },
-        nb::arg("y"), nb::arg("grad_feat") = nb::none(), nb::arg("eps") = 1e-6);
+        nb::arg("y"), nb::arg("grad_feat") = nb::none(), nb::arg("eps") = 1e-12);
 
     fit.def(
         "smooth_surrogates_vjp",
@@ -340,7 +340,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
                                 g_out);
         },
         nb::arg("y"), nb::arg("grad_feat") = nb::none(), nb::arg("temp") = 0.05,
-        nb::arg("huber_delta") = 1.0, nb::arg("eps") = 1e-6);
+        nb::arg("huber_delta") = 1.0, nb::arg("eps") = 1e-12);
 
     fit.def(
         "welch_psd_vjp",
@@ -442,7 +442,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
         },
         nb::arg("y"), nb::arg("grad_fc") = nb::none(),
         nb::arg("fisher_z") = false, nb::arg("shrinkage") = 0.0,
-        nb::arg("eps") = 1e-6);
+        nb::arg("eps") = 1e-12);
 
     fit.def(
         "fc_eigenspectrum_vjp",
@@ -462,7 +462,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
               gf.empty() ? nb::none() : vec_to_f64_shaped(res.grad_input, sh);
           return nb::make_tuple(vec_to_f64_shaped(res.features, {C}), g_out);
         },
-        nb::arg("y"), nb::arg("grad_evals") = nb::none(), nb::arg("eps") = 1e-6);
+        nb::arg("y"), nb::arg("grad_evals") = nb::none(), nb::arg("eps") = 1e-12);
 
     fit.def(
         "fcd_wasserstein_loss_vjp",
@@ -488,7 +488,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
         },
         nb::arg("y"), nb::arg("window_len"), nb::arg("window_step"),
         nb::arg("target_fcd"), nb::arg("p_order") = 2,
-        nb::arg("eps") = 1e-6);
+        nb::arg("eps") = 1e-12);
 
     fit.def(
         "kuramoto_sync_vjp",
@@ -515,7 +515,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
                                 g_out);
         },
         nb::arg("y"), nb::arg("grad_mean_r") = nb::none(),
-        nb::arg("grad_std_r") = nb::none(), nb::arg("eps") = 1e-6);
+        nb::arg("grad_std_r") = nb::none(), nb::arg("eps") = 1e-12);
 
     // Bijectors
     nb::enum_<BijectorKind>(fit, "BijectorKind")
@@ -583,7 +583,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
           return nb::make_tuple(r.nll, vec_to_f64_shaped(r.grad, {x.size()}));
         },
         nb::arg("x"), nb::arg("mu"), nb::arg("scale"),
-        nb::arg("eps") = 1e-6);
+        nb::arg("eps") = 1e-12);
 
     fit.def(
         "graph_laplacian_prior_nll_grad",
@@ -1059,7 +1059,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
             nb::arg("weights") = nb::none(),
             nb::arg("weights_shape") = nb::none(), nb::arg("delta") = 1.0,
             nb::arg("w_env") = 1.0, nb::arg("w_phase") = 1.0,
-            nb::arg("eps") = 1e-6, nb::arg("voi") = nb::none(),
+            nb::arg("eps") = 1e-12, nb::arg("voi") = nb::none(),
             nb::arg("mode") = nb::none(),
             nb::arg("baseline_window") = nb::none())
         .def_prop_rw(
@@ -1802,7 +1802,10 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
         .def_ro("history_loss", &CppAdamWRunResult::history_loss)
         .def_ro("history_grad_norm", &CppAdamWRunResult::history_grad_norm)
         .def_ro("n_iter", &CppAdamWRunResult::n_iter)
-        .def_ro("success", &CppAdamWRunResult::success);
+        .def_ro("success", &CppAdamWRunResult::success)
+        .def_ro("best_iter", &CppAdamWRunResult::best_iter)
+        .def_ro("restored_best", &CppAdamWRunResult::restored_best)
+        .def_ro("final_loss", &CppAdamWRunResult::final_loss);
 
 
   }

@@ -164,7 +164,7 @@ PriorGradResult gaussian_prior_nll_grad(const double *x,
 PriorGradResult laplace_prior_nll_grad(const double *x,
                                               const double *mu,
                                               const double *scale, size_t n,
-                                              double eps = 1e-6);
+                                              double eps = 1e-12);
 
 /// @brief Evaluate quadratic graph-Laplacian smoothness prior `0.5 * alpha * x^T L x`.
 /// @param x Parameter vector `[n]`.
@@ -624,6 +624,12 @@ struct CppAdamWRunResult {
   int n_iter = 0;
   /// `true` iff final loss is finite.
   bool success = false;
+  /// 0-based iteration index achieving best loss (`n_iter` if post-step; `-1` if none).
+  int best_iter = -1;
+  /// `true` iff `restore_best` restored an earlier iterate strictly better than `final_loss`.
+  bool restored_best = false;
+  /// Post-step negative log-posterior loss before any best-iterate restoration.
+  double final_loss = std::numeric_limits<double>::infinity();
 };
 
 /// @brief Run AdamW optimization directly on a @ref tvb::fit::bayes::PosteriorModel (maximizing `log_prob`).
@@ -662,6 +668,7 @@ inline CppAdamWRunResult run_adamw_on_model(
   CppAdamWRunResult res;
   double best_loss = std::numeric_limits<double>::infinity();
   std::vector<double> best_z = cur_z;
+  int best_iter = -1;
   bool took_step = false;
   double last_loss = std::numeric_limits<double>::infinity();
 
@@ -686,6 +693,7 @@ inline CppAdamWRunResult run_adamw_on_model(
     if (loss < best_loss) {
       best_loss = loss;
       best_z = cur_z;
+      best_iter = step_i;
     }
     if (res.history_loss.size() >= 2u) {
       const double prev_l = res.history_loss[res.history_loss.size() - 2u];
@@ -714,12 +722,20 @@ inline CppAdamWRunResult run_adamw_on_model(
       if (loss_post < best_loss) {
         best_loss = loss_post;
         best_z = cur_z;
+        best_iter = static_cast<int>(res.history_loss.size());
       }
+    } else {
+      last_loss = std::numeric_limits<double>::infinity();
     }
   }
 
-  res.z_opt = (cfg.restore_best && std::isfinite(best_loss)) ? best_z : cur_z;
-  res.loss = (cfg.restore_best && std::isfinite(best_loss)) ? best_loss : last_loss;
+  const bool has_best = (std::isfinite(best_loss) && best_iter >= 0);
+  res.restored_best =
+      (cfg.restore_best && has_best && last_loss > best_loss);
+  res.z_opt = (cfg.restore_best && has_best) ? best_z : cur_z;
+  res.loss = (cfg.restore_best && has_best) ? best_loss : last_loss;
+  res.final_loss = last_loss;
+  res.best_iter = best_iter;
   res.n_iter = static_cast<int>(res.history_loss.size());
   res.success = std::isfinite(res.loss);
   return res;

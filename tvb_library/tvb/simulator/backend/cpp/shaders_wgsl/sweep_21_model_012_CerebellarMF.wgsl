@@ -12,15 +12,15 @@ fn crbl_threshold(muV: fp64, sigV: fp64, TvN: fp64, muGn: fp64, P: array<fp64, 5
 
 fn crbl_firing_rate(muV: fp64, sigV: fp64, TvN: fp64, Vthre: fp64,
                     Gl: fp64, Cm: fp64, alpha: fp64) -> fp64 {
+  let diff: fp64 = fp64_sub(Vthre, muV);
+  if (fp64_isnan(diff)) {
+    return diff;
+  }
   if (fp64_le(TvN, FP64_ZERO)) {
     return FP64_ZERO;
   }
-  let diff: fp64 = fp64_sub(Vthre, muV);
   let pre: fp64 = fp64_mul(fp64_div(FP64_HALF, TvN), fp64_div(Gl, Cm));
   if (fp64_le(sigV, FP64_ZERO)) {
-    if (fp64_isnan(diff)) {
-      return diff;
-    }
     let sat: fp64 = select(select(FP64_ONE, FP64_TWO, fp64_lt(diff, FP64_ZERO)),
                            FP64_ZERO, fp64_gt(diff, FP64_ZERO));
     return fp64_mul(fp64_mul(pre, sat), alpha);

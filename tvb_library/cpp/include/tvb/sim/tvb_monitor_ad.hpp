@@ -185,24 +185,29 @@ struct MonitorStepRecord {
 /// @param s 0-based sensor index.
 /// @param v 0-based observed VOI index.
 /// @return Noise scale factor `sqrt(2 * nsig)` (or `1.0` if `nsig` is empty).
+///         For 1D `nsig`, `n_voi` is checked before `n_sensors` to match NumPy broadcasting.
+/// @throws std::invalid_argument If `nsig` size is non-empty and incompatible with `(n_voi, n_sensors)`.
 inline double projection_obsnoise_sigma(const CompiledMonitor &cm, int s, int v) {
   const auto &nsig = cm.obsnoise.nsig;
   const size_t nsig_sz = nsig.size();
   const size_t out_elems =
       static_cast<size_t>(cm.n_voi) * static_cast<size_t>(cm.n_sensors);
-  if (nsig_sz == 1u) {
+  if (nsig_sz == 0u) {
+    return 1.0;
+  } else if (nsig_sz == 1u) {
     return std::sqrt(2.0 * static_cast<double>(nsig[0]));
-  } else if (nsig_sz == static_cast<size_t>(cm.n_sensors)) {
-    return std::sqrt(2.0 * static_cast<double>(nsig[static_cast<size_t>(s)]));
   } else if (nsig_sz == static_cast<size_t>(cm.n_voi)) {
     return std::sqrt(2.0 * static_cast<double>(nsig[static_cast<size_t>(v)]));
+  } else if (nsig_sz == static_cast<size_t>(cm.n_sensors)) {
+    return std::sqrt(2.0 * static_cast<double>(nsig[static_cast<size_t>(s)]));
   } else if (nsig_sz == out_elems) {
     const size_t idx_vs =
         static_cast<size_t>(v) * static_cast<size_t>(cm.n_sensors) +
         static_cast<size_t>(s);
     return std::sqrt(2.0 * static_cast<double>(nsig[idx_vs]));
   }
-  return 1.0;
+  throw std::invalid_argument(
+      "projection_obsnoise_sigma: obsnoise nsig size incompatible with (n_voi, n_sensors)");
 }
 
 // ---------------------------------------------------------------------------

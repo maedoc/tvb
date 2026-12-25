@@ -127,17 +127,40 @@ def _hash_equation_spec(
     coupling_terms_list: Sequence[str],
     constants_map: Mapping[str, float],
     helpers_list: Sequence[Tuple[str, str, str]],
+    *,
+    boundaries: Optional[Mapping[str, np.ndarray]] = None,
+    observables: Optional[Mapping[str, str]] = None,
+    stvar_list: Optional[Sequence[int]] = None,
+    number_of_modes: int = 1,
+    non_integrated_variables: Optional[Sequence[str]] = None,
+    default_compensated_f32: bool = False,
 ) -> str:
     """Compute a short deterministic content hash for ``auto_hash_name=True``."""
+    bounds_payload = (
+        {
+            str(k): [None if v is None else float(v) for v in pair]
+            for k, pair in sorted(boundaries.items())
+        }
+        if boundaries is not None
+        else None
+    )
     payload = {
         "sv": list(state_vars),
         "p": list(parm_names),
         "eq": {k: eq_map[k] for k in state_vars},
         "inter": [[k, v] for k, v in inter_list],
         "cvar": list(cvar_list),
+        "stvar": list(stvar_list) if stvar_list is not None else list(cvar_list),
         "cterms": list(coupling_terms_list),
         "consts": {str(k): float(v) for k, v in sorted(constants_map.items())},
         "helpers": [[str(a), str(b), str(c)] for a, b, c in helpers_list],
+        "boundaries": bounds_payload,
+        "obs": {str(k): str(v) for k, v in sorted((observables or {}).items())},
+        "n_modes": int(number_of_modes),
+        "non_int": (
+            list(non_integrated_variables) if non_integrated_variables else None
+        ),
+        "comp_f32": bool(default_compensated_f32),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:10]
@@ -439,6 +462,16 @@ class ExprModel(Model):
             digest = _hash_equation_spec(
                 sv_list, parm_names, eq_map, inter_tuple,
                 cvar_arr.tolist(), cterms_tuple, consts_dict, helpers_tuple,
+                boundaries=sv_bounds,
+                observables=obs_dict,
+                stvar_list=stvar_arr.tolist(),
+                number_of_modes=number_of_modes,
+                non_integrated_variables=(
+                    tuple(str(v) for v in non_integrated_variables)
+                    if non_integrated_variables
+                    else None
+                ),
+                default_compensated_f32=default_compensated_f32,
             )
             class_name = f"{class_name}_{digest}"
 

@@ -90,15 +90,19 @@ def compute_lzc(
     Kaspar-Schuster recurrence whose raw phrase count is always ``>= 1``, so it
     returns ``log2(n) / n`` on constant arrays).
     """
+    if binarize not in ("median", "mean", "hilbert"):
+        raise ValueError(f"Unknown binarize mode {binarize!r}. Expected 'median', 'mean', or 'hilbert'.")
     arr = np.asarray(sig, dtype=np.float64)
     if arr.ndim == 0:
         return float("nan") if not np.isfinite(arr) else 0.0
     cpp_fn = _get_cpp_lz76()
     if arr.ndim == 1:
-        if not np.all(np.isfinite(arr)):
+        if arr.size < 2 or not np.all(np.isfinite(arr)):
             return float("nan")
         return _lzc_1d(_binarize_1d(arr, binarize), normalize, cpp_fn)
     moved = np.moveaxis(arr, axis, 0)
+    if moved.shape[0] < 2:
+        return np.full(moved.shape[1:], np.nan, dtype=np.float64)
     flat = moved.reshape(moved.shape[0], -1)
     out = np.empty(flat.shape[1], dtype=np.float64)
     for col in range(flat.shape[1]):
@@ -331,6 +335,10 @@ def compute_spectral_entropy(
     arr = np.asarray(sig, dtype=np.float64)
     if arr.ndim == 0:
         return float("nan") if not np.isfinite(arr) else 0.0
+    if arr.shape[axis] == 0:
+        if arr.ndim == 1:
+            return float("nan")
+        return np.full(np.delete(arr.shape, axis), np.nan, dtype=np.float64)
     nonfinite = ~np.all(np.isfinite(arr), axis=axis)
     arr_safe = np.where(np.isfinite(arr), arr, 0.0) if np.any(nonfinite) else arr
     scale = np.max(np.abs(arr_safe), axis=axis, keepdims=True)

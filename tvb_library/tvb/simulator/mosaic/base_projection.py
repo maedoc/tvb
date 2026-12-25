@@ -483,14 +483,14 @@ class BaseProjection(t.HasTraits):
 
         if w_unchanged and l_unchanged and cv_dt_unchanged and idelays_unchanged:
             self.max_delay = int(np.max(self.idelays)) if self.idelays.size > 0 else 0
-            self._horizon = max(1, int(self.max_delay) + 1)
+            self._sync_history_buffer(max(1, int(self.max_delay) + 1))
             return
 
         if w_unchanged and l_unchanged and not cv_dt_unchanged:
             has_nonzero_lengths = bool(np.any(self.lengths.data != 0))
             self.idelays = self._compute_idelays(self.lengths, has_nonzero_lengths)
             self.max_delay = int(np.max(self.idelays)) if self.idelays.size > 0 else 0
-            self._horizon = max(1, int(self.max_delay) + 1)
+            self._sync_history_buffer(max(1, int(self.max_delay) + 1))
             self._snapshot_finalized()
             return
 
@@ -578,7 +578,7 @@ class BaseProjection(t.HasTraits):
         self.lengths = l_harm
         self.idelays = self._compute_idelays(self.lengths, has_nonzero_lengths)
         self.max_delay = int(np.max(self.idelays)) if self.idelays.size > 0 else 0
-        self._horizon = max(1, int(self.max_delay) + 1)
+        self._sync_history_buffer(max(1, int(self.max_delay) + 1))
         self._csr_initialized = True
         self._snapshot_finalized()
 
@@ -655,8 +655,17 @@ class BaseProjection(t.HasTraits):
                 f"target_cvar length ({len(self.target_cvar)})."
             )
 
-        self._horizon = max(1, int(self.max_delay) + 1)
+        self._sync_history_buffer(max(1, int(self.max_delay) + 1))
         return self
+
+    def _sync_history_buffer(self, new_horizon: int) -> None:
+        buf = getattr(self, "_history_buffer", None)
+        if buf is not None and buf.shape[-1] < new_horizon:
+            n_vars, n_nodes, n_modes, _ = buf.shape
+            self._history_buffer = np.zeros(
+                (n_vars, n_nodes, n_modes, new_horizon), dtype=buf.dtype
+            )
+        self._horizon = new_horizon
 
     def reset(self, cv=None, dt=None):
         """Update conduction velocity and/or dt and recompute integer delays.

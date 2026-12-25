@@ -130,6 +130,9 @@ def _run_cpp_adamw(
         history_grad_norm=[float(v) for v in rres.history_grad_norm],
         outputs=final_ev.outputs,
         elapsed_seconds=time.perf_counter() - t0,
+        best_iter=int(rres.best_iter),
+        restored_best=bool(rres.restored_best),
+        final_loss=float(rres.final_loss),
     )
 
 
@@ -330,6 +333,7 @@ class AdamWOptimizer(ReprHTMLMixin):
 
         best_loss = float("inf")
         best_z = init_z.copy()
+        best_iter = -1
         history_loss: List[float] = []
         history_gnorm: List[float] = []
         last_ev = None
@@ -345,6 +349,7 @@ class AdamWOptimizer(ReprHTMLMixin):
                 best_loss = float(ev.loss)
                 best_z = z_cur.copy()
                 best_ev = ev
+                best_iter = step_i
             if callback is not None:
                 callback(step_i, float(ev.loss), z_cur)
 
@@ -389,9 +394,16 @@ class AdamWOptimizer(ReprHTMLMixin):
                 best_loss = float(post_ev.loss)
                 best_z = z_post.copy()
                 best_ev = post_ev
+                best_iter = len(history_loss)
         else:
             post_ev = last_ev
 
+        restored = bool(
+            self.restore_best
+            and best_ev is not None
+            and best_iter >= 0
+            and (not np.isfinite(post_ev.loss) or post_ev.loss > best_ev.loss)
+        )
         if self.restore_best and best_ev is not None:
             z_final = best_z
             final_ev = best_ev
@@ -413,6 +425,9 @@ class AdamWOptimizer(ReprHTMLMixin):
             history_grad_norm=history_gnorm,
             outputs=final_ev.outputs,
             elapsed_seconds=elapsed,
+            best_iter=int(best_iter),
+            restored_best=restored,
+            final_loss=float(post_ev.loss),
         )
 
     def _tvb_visual_block_(self):
@@ -862,7 +877,12 @@ def _finalize_adaptive_run(
             best_iter = len(history_loss)
     else:
         post_ev = last_ev
-    restored = bool(restore_best and best_ev is not None and best_iter >= 0 and post_ev.loss > best_ev.loss)
+    restored = bool(
+        restore_best
+        and best_ev is not None
+        and best_iter >= 0
+        and (not np.isfinite(post_ev.loss) or post_ev.loss > best_ev.loss)
+    )
     z_final, final_ev = (best_z, best_ev) if (restore_best and best_ev is not None) else (z_cur, post_ev)
     return FitResult(
         params=problem.params_dict(z_final),

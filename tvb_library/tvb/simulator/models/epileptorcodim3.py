@@ -51,9 +51,19 @@ def _param_for_state(param, ref):
 
 def _epileptor_codim3_resting_xs(mu1, mu2, N):
     """Compute the resting-state equilibrium x_s for Cardano branch N in {1, 2, 3}."""
-    sqrt_disc = numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0j)
-    q1 = (mu1 / 2.0 + sqrt_disc) ** (1.0 / 3.0)
-    q2 = (mu1 / 2.0 - sqrt_disc) ** (1.0 / 3.0)
+    half_mu1 = 0.5 * mu1
+    disc = half_mu1**2 - mu2**3 / 27.0
+    disc_nonneg = disc >= 0.0
+    safe_disc_pos = numpy.where(disc_nonneg, disc, 0.0)
+    safe_disc_neg = numpy.where(disc_nonneg, 0.0, disc)
+    sd_real = numpy.sqrt(safe_disc_pos)
+    q1_real = numpy.cbrt(half_mu1 + sd_real)
+    q2_real = numpy.cbrt(half_mu1 - sd_real)
+    sd_imag = numpy.sqrt(safe_disc_neg + 0j)
+    q1_imag = (half_mu1 + sd_imag) ** (1.0 / 3.0)
+    q2_imag = (half_mu1 - sd_imag) ** (1.0 / 3.0)
+    q1 = numpy.where(disc_nonneg, q1_real + 0j, q1_imag)
+    q2 = numpy.where(disc_nonneg, q2_real + 0j, q2_imag)
     half_sum = -0.5 * (q1.real + q2.real)
     sqrt3_half_imag_diff = (0.5 * numpy.sqrt(3.0)) * (q1.imag - q2.imag)
     n_branch = numpy.asarray(N)
@@ -213,10 +223,18 @@ class EpileptorCodim3(Model):
             ("mu2", "R * (E0 * cos_z + F0 * sin_z)"),
             ("mu1", "-R * (E1 * cos_z + F1 * sin_z)"),
             ("nu", "R * (E2 * cos_z + F2 * sin_z)"),
+            ("half_mu1", "mu1 / 2.0"),
             ("disc", "mu1**2 / 4.0 - mu2**3 / 27.0"),
             ("sqrt_disc", "(disc + 0j) ** 0.5"),
-            ("q1", "(mu1 / 2.0 + sqrt_disc) ** (1.0 / 3.0)"),
-            ("q2", "(mu1 / 2.0 - sqrt_disc) ** (1.0 / 3.0)"),
+            ("sd_real", "math.sqrt(disc) if disc >= 0.0 else 0.0"),
+            (
+                "q1",
+                "math.cbrt(half_mu1 + sd_real) if disc >= 0.0 else (half_mu1 + sqrt_disc) ** (1.0 / 3.0)",
+            ),
+            (
+                "q2",
+                "math.cbrt(half_mu1 - sd_real) if disc >= 0.0 else (half_mu1 - sqrt_disc) ** (1.0 / 3.0)",
+            ),
             (
                 "xs",
                 "(q1 + q2).real if N == 1 else ("
@@ -459,25 +477,26 @@ def get_numba_dfun_epileptorcodim3():
         nu = R[0] * (E2[0] * numpy.cos(z) + F2[0] * numpy.sin(z))
 
         # Computes x_s, which is the solution to x_s^3 - mu2*x_s - mu1 = 0
+        half_mu1 = 0.5 * mu1
+        disc = half_mu1**2 - mu2**3 / 27.0
+        if disc >= 0.0:
+            sd_real = numpy.sqrt(disc)
+            v1 = half_mu1 + sd_real
+            v2 = half_mu1 - sd_real
+            q1 = (abs(v1) ** (1.0 / 3.0) if v1 >= 0.0 else -(abs(v1) ** (1.0 / 3.0))) + 0j
+            q2 = (abs(v2) ** (1.0 / 3.0) if v2 >= 0.0 else -(abs(v2) ** (1.0 / 3.0))) + 0j
+        else:
+            sqrt_disc = numpy.sqrt(disc + 0j)
+            q1 = (half_mu1 + sqrt_disc) ** (1.0 / 3.0)
+            q2 = (half_mu1 - sqrt_disc) ** (1.0 / 3.0)
         if N[0] == 1:
-            xs = (mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
-                1.0 / 3.0
-            ) + (mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
-                1.0 / 3.0
-            )
+            xs = (q1 + q2).real
         elif N[0] == 2:
-            xs = -1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0)
+            xs = -0.5 * (q1.real + q2.real) - 0.5 * (3.0 ** 0.5) * (q1.imag - q2.imag)
         elif N[0] == 3:
-            xs = -1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0)
-        xs = xs.real
+            xs = -0.5 * (q1.real + q2.real) + 0.5 * (3.0 ** 0.5) * (q1.imag - q2.imag)
+        else:
+            xs = 0.0
 
         derivative[0] = -y
         derivative[1] = x**3 - mu2 * x - mu1 - y * (nu + b[0] * x + x**2)
@@ -702,10 +721,18 @@ class EpileptorCodim3SlowMod(Model):
             ("mu2", "R * (E0 * cos_z + F0 * sin_z)"),
             ("mu1", "-R * (E1 * cos_z + F1 * sin_z)"),
             ("nu", "R * (E2 * cos_z + F2 * sin_z)"),
+            ("half_mu1", "mu1 / 2.0"),
             ("disc", "mu1**2 / 4.0 - mu2**3 / 27.0"),
             ("sqrt_disc", "(disc + 0j) ** 0.5"),
-            ("q1", "(mu1 / 2.0 + sqrt_disc) ** (1.0 / 3.0)"),
-            ("q2", "(mu1 / 2.0 - sqrt_disc) ** (1.0 / 3.0)"),
+            ("sd_real", "math.sqrt(disc) if disc >= 0.0 else 0.0"),
+            (
+                "q1",
+                "math.cbrt(half_mu1 + sd_real) if disc >= 0.0 else (half_mu1 + sqrt_disc) ** (1.0 / 3.0)",
+            ),
+            (
+                "q2",
+                "math.cbrt(half_mu1 - sd_real) if disc >= 0.0 else (half_mu1 - sqrt_disc) ** (1.0 / 3.0)",
+            ),
             (
                 "xs",
                 "(q1 + q2).real if N == 1 else ("
@@ -743,7 +770,7 @@ class EpileptorCodim3SlowMod(Model):
     variables_of_interest = List(
         of=str,
         label="Variables watched by Monitors",
-        choices=("x", "y", "z"),
+        choices=("x", "y", "z", "uA", "uB"),
         default=("x", "z"),
         doc="Quantities available to monitor.",
     )
@@ -1067,25 +1094,26 @@ def get_numba_dfun_epileptorcodim3_slowmod():
         nu = R[0] * (E[2] * numpy.cos(z) + F[2] * numpy.sin(z))
 
         # Computes x_s, which is the solution to x_s^3 - mu2*x_s - mu1 = 0
+        half_mu1 = 0.5 * mu1
+        disc = half_mu1**2 - mu2**3 / 27.0
+        if disc >= 0.0:
+            sd_real = numpy.sqrt(disc)
+            v1 = half_mu1 + sd_real
+            v2 = half_mu1 - sd_real
+            q1 = (abs(v1) ** (1.0 / 3.0) if v1 >= 0.0 else -(abs(v1) ** (1.0 / 3.0))) + 0j
+            q2 = (abs(v2) ** (1.0 / 3.0) if v2 >= 0.0 else -(abs(v2) ** (1.0 / 3.0))) + 0j
+        else:
+            sqrt_disc = numpy.sqrt(disc + 0j)
+            q1 = (half_mu1 + sqrt_disc) ** (1.0 / 3.0)
+            q2 = (half_mu1 - sqrt_disc) ** (1.0 / 3.0)
         if N[0] == 1:
-            xs = (mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
-                1.0 / 3.0
-            ) + (mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)) ** (
-                1.0 / 3.0
-            )
+            xs = (q1 + q2).real
         elif N[0] == 2:
-            xs = -1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0)
+            xs = -0.5 * (q1.real + q2.real) - 0.5 * (3.0 ** 0.5) * (q1.imag - q2.imag)
         elif N[0] == 3:
-            xs = -1.0 / 2.0 * (1.0 + 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 + numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0) - 1.0 / 2.0 * (1.0 - 1j * 3 ** (1.0 / 2.0)) * (
-                mu1 / 2.0 - numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0 * 1j)
-            ) ** (1.0 / 3.0)
-        xs = xs.real
+            xs = -0.5 * (q1.real + q2.real) + 0.5 * (3.0 ** 0.5) * (q1.imag - q2.imag)
+        else:
+            xs = 0.0
 
         derivative[0] = -y
         derivative[1] = x**3 - mu2 * x - mu1 - y * (nu + b[0] * x + x**2)

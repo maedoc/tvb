@@ -103,7 +103,7 @@ def compute_fc(
         arr = stats.rankdata(arr, axis=0)
     elif method != "pearson":
         raise ValueError(f"Unknown FC method {method!r}. Expected 'pearson' or 'spearman'.")
-    fc = np.zeros((n_reg, n_reg), dtype=np.float64)
+    fc = np.full((n_reg, n_reg), np.nan, dtype=np.float64)
     fin_cols = ~nonfinite
     if np.any(fin_cols):
         sub = arr[:, fin_cols]
@@ -118,7 +118,6 @@ def compute_fc(
         if valid_idx.size >= 2:
             unit = c_sub[:, col_valid] / norms[col_valid]
             corr = np.clip(unit.T @ unit, -1.0, 1.0)
-            corr = np.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0)
             fc[np.ix_(valid_idx, valid_idx)] = corr
     if shrink > 0.0:
         fc *= (1.0 - shrink)
@@ -160,8 +159,8 @@ def _window_fc_tril_vecs(arr: np.ndarray, starts: np.ndarray, win_len: int) -> n
         u_blk = unit[i0:i1]
         corrs = np.matmul(u_blk, np.swapaxes(u_blk, 1, 2))
         blk = np.clip(corrs[:, r_idx, c_idx], -1.0, 1.0)
-        nf_blk = win_nonfinite[i0:i1]
-        pair_bad = nf_blk[:, r_idx] | nf_blk[:, c_idx]
+        v_blk = valid[i0:i1, :, 0]
+        pair_bad = (~v_blk[:, r_idx]) | (~v_blk[:, c_idx])
         if np.any(pair_bad):
             blk = np.where(pair_bad, np.nan, blk)
         vecs[i0:i1] = blk
@@ -194,20 +193,17 @@ def compute_sw_fcd(
     arr = _maybe_bandpass(np.asarray(bold_ts, dtype=np.float64), tr_s, band)
     if arr.ndim != 2:
         raise ValueError(f"Expected 2-D array (time, regions), got shape {arr.shape}.")
-    t_max, _ = arr.shape
-    win_len = min(t_max, max(2, int(window_size)))
-    step = max(1, int(window_step))
-    starts = np.arange(0, max(1, t_max - win_len + 1), step, dtype=int)
-    starts = starts[starts + win_len <= t_max]
-    if starts.size == 0:
-        starts = np.array([0], dtype=int)
-        win_len = t_max
+    t_max, n_reg = arr.shape
+    win_len = int(window_size)
+    step = int(window_step)
+    if n_reg < 3 or win_len < 2 or step < 1 or t_max < win_len:
+        return np.full((1, 1), np.nan, dtype=np.float64), np.empty(0, dtype=np.float64)
+    starts = np.arange(0, t_max - win_len + 1, step, dtype=int)
+    if starts.size < 2:
+        return np.full((starts.size, starts.size), np.nan, dtype=np.float64), np.empty(0, dtype=np.float64)
     vecs = _window_fc_tril_vecs(arr, starts, win_len)
     n_win = vecs.shape[0]
     vec_nonfinite = ~np.all(np.isfinite(vecs), axis=1)
-    if n_win < 2:
-        mat = np.full((n_win, n_win), np.nan if (n_win == 1 and vec_nonfinite[0]) else 1.0, dtype=np.float64)
-        return mat, np.empty(0, dtype=np.float64)
     safe_vecs = np.where(vec_nonfinite[:, None], 0.0, vecs)
     s_max = np.max(np.abs(safe_vecs), axis=1, keepdims=True)
     scaled = np.where(s_max > 0.0, safe_vecs / np.where(s_max > 0.0, s_max, 1.0), 0.0)
@@ -221,6 +217,12 @@ def compute_sw_fcd(
     if np.any(vec_nonfinite):
         fcd[vec_nonfinite, :] = np.nan
         fcd[:, vec_nonfinite] = np.nan
+    const_win = (~vec_nonfinite) & (~valid[:, 0])
+    if np.any(const_win):
+        fcd[const_win, :] = np.nan
+        fcd[:, const_win] = np.nan
+        idx_c = np.flatnonzero(const_win)
+        fcd[idx_c, idx_c] = 1.0
     return fcd, fcd[np.triu_indices(n_win, k=1)]
 
 

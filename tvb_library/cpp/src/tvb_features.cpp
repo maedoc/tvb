@@ -24,6 +24,7 @@
 /// @brief Implementation of TVB C++ time-series, spectral (Welch/STFT/coherence),
 ///        connectivity (FC/FCD/Kuramoto), and batched pipeline feature extraction.
 
+#include "tvb/core/tvb_linalg.hpp"
 #include "tvb/sim/tvb_features.hpp"
 
 #include <algorithm>
@@ -237,6 +238,16 @@ void validate_feature_params(const FeatureParams &params, int n_space) {
   if (!std::isfinite(params.soft_peak_temp) || params.soft_peak_temp <= 0.0) {
     throw std::invalid_argument(
         "FeatureParams: soft_peak_temp must be finite and > 0");
+  }
+  if (params.has_band) {
+    if (!std::isfinite(params.lo) || !std::isfinite(params.hi)) {
+      throw std::invalid_argument(
+          "FeatureParams: band lo/hi must be finite when has_band is true");
+    }
+    if (params.lo > params.hi) {
+      throw std::invalid_argument(
+          "FeatureParams: band lo must be <= hi when has_band is true");
+    }
   }
   const int sr_raw = static_cast<int>(params.spatial_reduction);
   if (sr_raw < 0 || sr_raw > 3) {
@@ -1298,7 +1309,33 @@ void compute_fc_tril_slice(const double *node_traces, int n_space, int stride_t,
   }
 
   constexpr size_t kMaxBufferedElems = size_t{16u} * 1024u * 1024u;
-  if (N <= kMaxBufferedElems / T) {
+  constexpr size_t kTileN = 128u;
+  std::vector<double> Cblk(kTileN * kTileN, 0.0);
+
+  auto scatter_cblk = [&](size_t i0, size_t mi, size_t j0, size_t nj) {
+    if (i0 == j0) {
+      for (size_t li = 1u; li < mi; ++li) {
+        const size_t gi = i0 + li;
+        const size_t base_p = gi * (gi - 1u) / 2u + j0;
+        const double *crow = Cblk.data() + li * nj;
+        for (size_t lj = 0u; lj < li; ++lj) {
+          C_tril[base_p + lj] = crow[lj];
+        }
+      }
+    } else {
+      for (size_t li = 0u; li < mi; ++li) {
+        const size_t gi = i0 + li;
+        const size_t base_p = gi * (gi - 1u) / 2u + j0;
+        const double *crow = Cblk.data() + li * nj;
+        for (size_t lj = 0u; lj < nj; ++lj) {
+          C_tril[base_p + lj] = crow[lj];
+        }
+      }
+    }
+  };
+
+  if (N <= kMaxBufferedElems / T &&
+      T <= static_cast<size_t>(std::numeric_limits<int>::max())) {
     std::vector<double> Z(N * T, 0.0);
     for (size_t i = 0; i < N; ++i) {
       if (is_const[i]) continue;
@@ -1316,49 +1353,69 @@ void compute_fc_tril_slice(const double *node_traces, int n_space, int stride_t,
       }
       M2[i] = m2;
     }
-    size_t p = 0u;
-    for (size_t i = 1; i < N; ++i) {
-      const double *zi = Z.data() + i * T;
-      const bool ci = is_const[i] != 0u;
-      for (size_t j = 0; j < i; ++j, ++p) {
-        if (ci || is_const[j]) continue;
-        const double *zj = Z.data() + j * T;
-        double acc = 0.0;
-        for (size_t dt = 0; dt < T; ++dt) acc += zi[dt] * zj[dt];
-        C_tril[p] = acc;
+    const int k_dim = static_cast<int>(T);
+    for (size_t i0 = 0; i0 < N; i0 += kTileN) {
+      const size_t mi = std::min(kTileN, N - i0);
+      for (size_t j0 = 0; j0 <= i0; j0 += kTileN) {
+        const size_t nj = std::min(kTileN, N - j0);
+        tvb::cde::linalg::gemm_nt<double>(
+            static_cast<int>(mi), static_cast<int>(nj), k_dim,
+            Z.data() + i0 * T, k_dim, Z.data() + j0 * T, k_dim, Cblk.data(),
+            static_cast<int>(nj), 1.0, 0.0);
+        scatter_cblk(i0, mi, j0, nj);
       }
     }
   } else {
-    for (size_t i = 0; i < N; ++i) {
-      if (is_const[i]) continue;
-      const double *row = node_traces + i * static_cast<size_t>(stride_t) +
-                          static_cast<size_t>(start_t);
-      const double mx = row_max_abs[i];
-      const double m = mu_s[i];
-      const double dm = dev_max[i];
-      double m2 = 0.0;
-      for (size_t dt = 0; dt < T; ++dt) {
-        const double v = (row[dt] / mx - m) / dm;
-        m2 += v * v;
-      }
-      M2[i] = m2;
-    }
-    size_t p = 0u;
-    for (size_t i = 1; i < N; ++i) {
-      const double *ri = node_traces + i * static_cast<size_t>(stride_t) +
-                         static_cast<size_t>(start_t);
-      const bool ci = is_const[i] != 0u;
-      const double mxi = row_max_abs[i], mi = mu_s[i], dmi = dev_max[i];
-      for (size_t j = 0; j < i; ++j, ++p) {
-        if (ci || is_const[j]) continue;
-        const double *rj = node_traces + j * static_cast<size_t>(stride_t) +
-                           static_cast<size_t>(start_t);
-        const double mxj = row_max_abs[j], mj = mu_s[j], dmj = dev_max[j];
-        double acc = 0.0;
-        for (size_t dt = 0; dt < T; ++dt) {
-          acc += ((ri[dt] / mxi - mi) / dmi) * ((rj[dt] / mxj - mj) / dmj);
+    // Tiled time-and-row BLAS path avoids recomputing row normalization inside
+    // an O(N^2 * T) scalar inner loop, eliminating the N*T > 16M perf cliff.
+    constexpr size_t kTileT = 4096u;
+    std::vector<double> Zi(kTileN * std::min(T, kTileT), 0.0);
+    std::vector<double> Zj(kTileN * std::min(T, kTileT), 0.0);
+
+    auto fill_norm_tile = [&](size_t r0, size_t mr, size_t t0, size_t tlen,
+                              double *dst, bool accum_m2) {
+      for (size_t lr = 0; lr < mr; ++lr) {
+        const size_t gi = r0 + lr;
+        double *zrow = dst + lr * tlen;
+        if (is_const[gi]) {
+          std::fill(zrow, zrow + tlen, 0.0);
+          continue;
         }
-        C_tril[p] = acc;
+        const double *row = node_traces + gi * static_cast<size_t>(stride_t) +
+                            static_cast<size_t>(start_t) + t0;
+        const double mx = row_max_abs[gi];
+        const double m = mu_s[gi];
+        const double dm = dev_max[gi];
+        double m2_part = 0.0;
+        for (size_t dt = 0; dt < tlen; ++dt) {
+          const double v = (row[dt] / mx - m) / dm;
+          zrow[dt] = v;
+          m2_part += v * v;
+        }
+        if (accum_m2) M2[gi] += m2_part;
+      }
+    };
+
+    for (size_t i0 = 0; i0 < N; i0 += kTileN) {
+      const size_t mi = std::min(kTileN, N - i0);
+      for (size_t j0 = 0; j0 <= i0; j0 += kTileN) {
+        const size_t nj = std::min(kTileN, N - j0);
+        const bool diag = (i0 == j0);
+        for (size_t t0 = 0; t0 < T; t0 += kTileT) {
+          const size_t tlen = std::min(kTileT, T - t0);
+          const int k_dim = static_cast<int>(tlen);
+          fill_norm_tile(i0, mi, t0, tlen, Zi.data(), diag);
+          const double *b_ptr = Zi.data();
+          if (!diag) {
+            fill_norm_tile(j0, nj, t0, tlen, Zj.data(), false);
+            b_ptr = Zj.data();
+          }
+          tvb::cde::linalg::gemm_nt<double>(
+              static_cast<int>(mi), static_cast<int>(nj), k_dim, Zi.data(),
+              k_dim, b_ptr, k_dim, Cblk.data(), static_cast<int>(nj), 1.0,
+              (t0 == 0u) ? 0.0 : 1.0);
+        }
+        scatter_cblk(i0, mi, j0, nj);
       }
     }
   }
@@ -1392,18 +1449,23 @@ void compute_fcd_summary_group(const double *node_traces, int n_space,
   if (n_pairs < 2u) return;
 
   std::vector<double> fc_vecs(static_cast<size_t>(n_win) * n_pairs);
-  std::vector<double> fc_inv_norm(static_cast<size_t>(n_win), 0.0);
   const double inv_p = 1.0 / static_cast<double>(n_pairs);
+  int n_valid = 0;
 
   for (int wk = 0; wk < n_win; ++wk) {
-    double *v = fc_vecs.data() + static_cast<size_t>(wk) * n_pairs;
+    double *v = fc_vecs.data() + static_cast<size_t>(n_valid) * n_pairs;
     compute_fc_tril_slice(node_traces, n_space, n_time, wk * step_samples,
                           win_samples, v);
     double mu = 0.0;
+    bool ok = true;
     for (size_t p = 0; p < n_pairs; ++p) {
-      if (!std::isfinite(v[p])) return;
+      if (!std::isfinite(v[p])) {
+        ok = false;
+        break;
+      }
       mu += v[p];
     }
+    if (!ok) continue;
     mu *= inv_p;
     double ss = 0.0;
     for (size_t p = 0; p < n_pairs; ++p) {
@@ -1413,25 +1475,47 @@ void compute_fcd_summary_group(const double *node_traces, int n_space,
     }
     const double floor_ss =
         static_cast<double>(n_pairs) * std::max(1e-30, 1e-26 * mu * mu);
-    if (!(ss > floor_ss) || !std::isfinite(ss)) return;
-    fc_inv_norm[static_cast<size_t>(wk)] = 1.0 / std::sqrt(ss);
+    if (!(ss > floor_ss) || !std::isfinite(ss)) continue;
+    const double inv_norm = 1.0 / std::sqrt(ss);
+    for (size_t p = 0; p < n_pairs; ++p) v[p] *= inv_norm;
+    ++n_valid;
+  }
+
+  if (n_valid < 2) return;
+  if (n_pairs > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw std::overflow_error(
+        "compute_fcd_summary_group: n_pairs exceeds INT_MAX");
   }
 
   const size_t n_fcd =
-      static_cast<size_t>(n_win) * static_cast<size_t>(n_win - 1) / 2u;
+      static_cast<size_t>(n_valid) * static_cast<size_t>(n_valid - 1) / 2u;
   std::vector<double> fcd_vals;
   fcd_vals.reserve(n_fcd);
-  for (int a = 1; a < n_win; ++a) {
-    const double *va = fc_vecs.data() + static_cast<size_t>(a) * n_pairs;
-    const double inv_a = fc_inv_norm[static_cast<size_t>(a)];
-    for (int b = 0; b < a; ++b) {
-      const double *vb = fc_vecs.data() + static_cast<size_t>(b) * n_pairs;
-      double dot = 0.0;
-      for (size_t p = 0; p < n_pairs; ++p) dot += va[p] * vb[p];
-      double r = dot * inv_a * fc_inv_norm[static_cast<size_t>(b)];
-      if (r > 1.0) r = 1.0;
-      if (r < -1.0) r = -1.0;
-      fcd_vals.push_back(r);
+
+  constexpr int kFcdTile = 256;
+  const int tile_dim = std::min(kFcdTile, n_valid);
+  std::vector<double> corr_blk(
+      static_cast<size_t>(tile_dim) * static_cast<size_t>(tile_dim), 0.0);
+  const int k_dim = static_cast<int>(n_pairs);
+  for (int a0 = 0; a0 < n_valid; a0 += kFcdTile) {
+    const int ma = std::min(kFcdTile, n_valid - a0);
+    const double *ua = fc_vecs.data() + static_cast<size_t>(a0) * n_pairs;
+    for (int b0 = 0; b0 <= a0; b0 += kFcdTile) {
+      const int nb = std::min(kFcdTile, n_valid - b0);
+      const double *ub = fc_vecs.data() + static_cast<size_t>(b0) * n_pairs;
+      tvb::cde::linalg::gemm_nt<double>(ma, nb, k_dim, ua, k_dim, ub, k_dim,
+                                        corr_blk.data(), nb, 1.0, 0.0);
+      const bool diag = (a0 == b0);
+      for (int la = (diag ? 1 : 0); la < ma; ++la) {
+        const int lb_end = diag ? la : nb;
+        const double *crow = corr_blk.data() + static_cast<size_t>(la) * nb;
+        for (int lb = 0; lb < lb_end; ++lb) {
+          double r = crow[lb];
+          if (r > 1.0) r = 1.0;
+          if (r < -1.0) r = -1.0;
+          fcd_vals.push_back(r);
+        }
+      }
     }
   }
 
@@ -1444,15 +1528,48 @@ void compute_fcd_summary_group(const double *node_traces, int n_space,
     var += dv * dv;
   }
   var /= static_cast<double>(fcd_vals.size());
-  std::sort(fcd_vals.begin(), fcd_vals.end());
 
-  const int nf_int = static_cast<int>(fcd_vals.size());
+  const size_t nf_sz = fcd_vals.size();
+  double p25 = nan_v, p50 = nan_v, p75 = nan_v;
+  if (nf_sz <= 16u) {
+    std::sort(fcd_vals.begin(), fcd_vals.end());
+    const int nf_int = static_cast<int>(nf_sz);
+    p25 = sorted_percentile_linear(fcd_vals.data(), nf_int, 25.0);
+    p50 = sorted_median(fcd_vals.data(), nf_int);
+    p75 = sorted_percentile_linear(fcd_vals.data(), nf_int, 75.0);
+  } else {
+    auto nth_q = [&](size_t start, double p, size_t &next_start) -> double {
+      const double idx = (p / 100.0) * static_cast<double>(nf_sz - 1u);
+      const size_t lo = static_cast<size_t>(std::floor(idx));
+      const size_t hi = static_cast<size_t>(std::ceil(idx));
+      const double frac = idx - static_cast<double>(lo);
+      std::nth_element(fcd_vals.begin() + static_cast<std::ptrdiff_t>(start),
+                       fcd_vals.begin() + static_cast<std::ptrdiff_t>(lo),
+                       fcd_vals.end());
+      const double vlo = fcd_vals[lo];
+      if (hi == lo) {
+        next_start = lo + 1u;
+        return vlo;
+      }
+      auto hi_it = std::min_element(
+          fcd_vals.begin() + static_cast<std::ptrdiff_t>(lo + 1u),
+          fcd_vals.end());
+      std::iter_swap(fcd_vals.begin() + static_cast<std::ptrdiff_t>(hi), hi_it);
+      next_start = hi + 1u;
+      return vlo * (1.0 - frac) + fcd_vals[hi] * frac;
+    };
+    size_t next_start = 0u;
+    p25 = nth_q(next_start, 25.0, next_start);
+    p50 = nth_q(next_start, 50.0, next_start);
+    p75 = nth_q(next_start, 75.0, next_start);
+  }
+
   const double floor_v = std::max(1e-30, 1e-26 * mean * mean);
   out_5[0] = mean;
   out_5[1] = (var > floor_v) ? std::sqrt(var) : 0.0;
-  out_5[2] = sorted_percentile_linear(fcd_vals.data(), nf_int, 25.0);
-  out_5[3] = sorted_median(fcd_vals.data(), nf_int);
-  out_5[4] = sorted_percentile_linear(fcd_vals.data(), nf_int, 75.0);
+  out_5[2] = p25;
+  out_5[3] = p50;
+  out_5[4] = p75;
 }
 
 /// @brief Compute Kuramoto order-parameter mean and variance via Hilbert analytic phase.
@@ -1770,6 +1887,7 @@ struct WindowTier1Scratch {
   static constexpr uint16_t kNfAbs = 128u;
   static constexpr uint16_t kNfTx = 256u;
   std::vector<double> mean, M2, M3, M4, min, max, abs, sq, tx, zc, trapz;
+  std::vector<double> scale, dev_scale, mu_s, scaled_sq, sM2, sM3, sM4;
   std::vector<uint16_t> nf;
 };
 
@@ -1792,38 +1910,37 @@ void compute_window_tier1_moments(const double *wptr, size_t ns_eff, int T_w,
   sc.tx.assign(ns_eff, 0.0);
   sc.zc.assign(ns_eff, 0.0);
   sc.trapz.assign(ns_eff, 0.0);
+  sc.scale.assign(ns_eff, 0.0);
+  sc.dev_scale.assign(ns_eff, 0.0);
+  sc.mu_s.assign(ns_eff, 0.0);
+  sc.scaled_sq.assign(ns_eff, 0.0);
+  sc.sM2.assign(ns_eff, 0.0);
+  sc.sM3.assign(ns_eff, 0.0);
+  sc.sM4.assign(ns_eff, 0.0);
   sc.nf.assign(ns_eff, 0u);
+  const double inv_n = 1.0 / static_cast<double>(T_w);
   for (size_t si = 0; si < ns_eff; ++si) {
     const double *row = wptr + si * static_cast<size_t>(T_w);
     const double x0 = row[0];
-    const double x0_sq = x0 * x0;
-    const double x0_abs = std::fabs(x0);
     uint16_t nf =
         !std::isfinite(x0) ? WindowTier1Scratch::kNfInput : uint16_t{0};
-    if (!std::isfinite(x0_sq)) nf |= WindowTier1Scratch::kNfSsq;
-    if (!std::isfinite(x0_abs)) nf |= WindowTier1Scratch::kNfAbs;
-    double mu = x0, m2 = 0.0, m3 = 0.0, m4 = 0.0;
-    double mn = x0, mx = x0, sab = x0_abs, ssq = x0_sq;
+    double mn = x0, mx = x0, sab = std::fabs(x0);
+    double max_abs = std::fabs(x0);
+    bool all_eq = true;
     double stx = 0.0, zc = 0.0, trapz = 0.0, px = x0;
     int8_t prev_nz = (x0 > 0.0) ? int8_t{1} : ((x0 < 0.0) ? int8_t{-1} : int8_t{0});
     for (int t = 1; t < T_w; ++t) {
       const double x = row[t];
-      if (!std::isfinite(x)) nf |= WindowTier1Scratch::kNfInput;
-      const double n0 = static_cast<double>(t);
-      const double n1 = static_cast<double>(t + 1);
-      const double delta = x - mu;
-      const double delta_n = delta / n1;
-      const double delta_n2 = delta_n * delta_n;
-      const double term1 = delta * delta_n * n0;
-      mu += delta_n;
-      m4 += term1 * delta_n2 * (n1 * n1 - 3.0 * n1 + 3.0) +
-            6.0 * delta_n2 * m2 - 4.0 * delta_n * m3;
-      m3 += term1 * delta_n * (n1 - 2.0) - 3.0 * delta_n * m2;
-      m2 += term1;
+      if (!std::isfinite(x)) {
+        nf |= WindowTier1Scratch::kNfInput;
+        continue;
+      }
+      if (x != x0) all_eq = false;
+      const double ax = std::fabs(x);
+      if (ax > max_abs) max_abs = ax;
       if (x < mn) mn = x;
       if (x > mx) mx = x;
-      sab += std::fabs(x);
-      ssq += x * x;
+      sab += ax;
       stx += static_cast<double>(t) * x;
       const int8_t sgn = (x > 0.0) ? int8_t{1} : ((x < 0.0) ? int8_t{-1} : int8_t{0});
       if (sgn != 0) {
@@ -1833,17 +1950,53 @@ void compute_window_tier1_moments(const double *wptr, size_t ns_eff, int T_w,
       trapz += (px + x) * half_dt;
       px = x;
     }
-    if (!std::isfinite(mu)) {
-      nf |= (WindowTier1Scratch::kNfMean | WindowTier1Scratch::kNfM2 |
-             WindowTier1Scratch::kNfM3 | WindowTier1Scratch::kNfM4);
-    }
     if (!std::isfinite(sab)) nf |= WindowTier1Scratch::kNfAbs;
-    if (!std::isfinite(ssq)) nf |= WindowTier1Scratch::kNfSsq;
     if (!std::isfinite(stx)) nf |= WindowTier1Scratch::kNfTx;
-    if (!std::isfinite(m2)) nf |= WindowTier1Scratch::kNfM2;
-    if (!std::isfinite(m3)) nf |= WindowTier1Scratch::kNfM3;
-    if (!std::isfinite(m4)) nf |= WindowTier1Scratch::kNfM4;
     if (!std::isfinite(trapz)) nf |= WindowTier1Scratch::kNfTrapz;
+
+    double mu = 0.0, mu_s = 0.0, ssq = 0.0, scaled_sq = 0.0;
+    double d_max = 0.0, sm2 = 0.0, sm3 = 0.0, sm4 = 0.0;
+    double m2 = 0.0, m3 = 0.0, m4 = 0.0;
+    if ((nf & WindowTier1Scratch::kNfInput) == 0u && max_abs > 0.0) {
+      for (int t = 0; t < T_w; ++t) {
+        const double xs = row[t] / max_abs;
+        mu_s += xs;
+        scaled_sq += xs * xs;
+      }
+      mu_s *= inv_n;
+      mu = mu_s * max_abs;
+      ssq = (scaled_sq * max_abs) * max_abs;
+      if (!std::isfinite(mu)) {
+        nf |= (WindowTier1Scratch::kNfMean | WindowTier1Scratch::kNfM2 |
+               WindowTier1Scratch::kNfM3 | WindowTier1Scratch::kNfM4);
+      }
+      if (!std::isfinite(ssq)) nf |= WindowTier1Scratch::kNfSsq;
+      if (!all_eq) {
+        for (int t = 0; t < T_w; ++t) {
+          const double d = std::fabs(row[t] / max_abs - mu_s);
+          if (d > d_max) d_max = d;
+        }
+        if (d_max > 0.0 && std::isfinite(d_max)) {
+          for (int t = 0; t < T_w; ++t) {
+            const double u = (row[t] / max_abs - mu_s) / d_max;
+            const double u2 = u * u;
+            sm2 += u2;
+            sm3 += u2 * u;
+            sm4 += u2 * u2;
+          }
+          const double sd = max_abs * d_max;
+          m2 = (sm2 * sd) * sd;
+          m3 = ((sm3 * sd) * sd) * sd;
+          m4 = (((sm4 * sd) * sd) * sd) * sd;
+          if (!std::isfinite(m2)) nf |= WindowTier1Scratch::kNfM2;
+          if (!std::isfinite(m3)) nf |= WindowTier1Scratch::kNfM3;
+          if (!std::isfinite(m4)) nf |= WindowTier1Scratch::kNfM4;
+        } else {
+          d_max = 0.0;
+        }
+      }
+    }
+
     sc.nf[si] = nf;
     sc.mean[si] = mu;
     sc.M2[si] = m2;
@@ -1856,6 +2009,13 @@ void compute_window_tier1_moments(const double *wptr, size_t ns_eff, int T_w,
     sc.tx[si] = stx;
     sc.zc[si] = zc;
     sc.trapz[si] = trapz;
+    sc.scale[si] = max_abs;
+    sc.dev_scale[si] = d_max;
+    sc.mu_s[si] = mu_s;
+    sc.scaled_sq[si] = scaled_sq;
+    sc.sM2[si] = sm2;
+    sc.sM3[si] = sm3;
+    sc.sM4[si] = sm4;
   }
 }
 
@@ -1976,27 +2136,56 @@ void write_tier1_moments_output(const std::string &name,
                                 const FeatureParams &params, double *w_out) {
   constexpr double kSciPyRes = 1e-15;
   if (name == "temporal_moments") {
+    // Preserve pinned kEps2 = 1e-12 (eps = 1e-6) parity with features.py:299
+    // and tvb_features_ad.hpp:715, while using scaled moments when sd > 1.0
+    // so extreme-magnitude signals (1e100..1e200) never overflow to NaN.
     constexpr double kEps2 = 1e-12;
+    constexpr double kEps = 1e-6;
     for (size_t i = 0; i < ns_eff; ++i) {
       const uint16_t nf = sc.nf[i];
       const bool bad_x = (nf & WindowTier1Scratch::kNfInput) != 0u;
       const bool bad_mean = bad_x || ((nf & WindowTier1Scratch::kNfMean) != 0u);
       const bool bad_ssq = bad_x || ((nf & WindowTier1Scratch::kNfSsq) != 0u);
-      const bool bad_m2 = bad_mean || ((nf & WindowTier1Scratch::kNfM2) != 0u);
-      const bool bad_m3 = bad_m2 || ((nf & WindowTier1Scratch::kNfM3) != 0u);
-      const bool bad_m4 = bad_m2 || ((nf & WindowTier1Scratch::kNfM4) != 0u);
-      if (!bad_mean) w_out[i] = sc.mean[i];
-      if (!bad_m2) {
-        const double m2 = sc.M2[i] * inv_n;
-        const double v_reg = m2 + kEps2;
-        const double sig = std::sqrt(v_reg);
-        w_out[ns_eff + i] = sig;
-        if (!bad_m3) w_out[2 * ns_eff + i] = (sc.M3[i] * inv_n) / (v_reg * sig);
-        if (!bad_m4) {
-          w_out[3 * ns_eff + i] = (sc.M4[i] * inv_n) / (v_reg * v_reg) - 3.0;
+      if (!bad_mean) {
+        w_out[i] = sc.mean[i];
+        const double sd = sc.scale[i] * sc.dev_scale[i];
+        if (sd > 1.0 && std::isfinite(sd)) {
+          const double v_s = sc.sM2[i] * inv_n;
+          const double eps_rat = kEps / sd;
+          const double v_reg_s = v_s + eps_rat * eps_rat;
+          const double sig_s = std::sqrt(v_reg_s);
+          const double sig = sd * sig_s;
+          if (std::isfinite(sig)) w_out[ns_eff + i] = sig;
+          w_out[2 * ns_eff + i] = (sc.sM3[i] * inv_n) / (v_reg_s * sig_s);
+          w_out[3 * ns_eff + i] =
+              (sc.sM4[i] * inv_n) / (v_reg_s * v_reg_s) - 3.0;
+        } else {
+          const bool bad_m2 = (nf & WindowTier1Scratch::kNfM2) != 0u;
+          const bool bad_m3 = bad_m2 || ((nf & WindowTier1Scratch::kNfM3) != 0u);
+          const bool bad_m4 = bad_m2 || ((nf & WindowTier1Scratch::kNfM4) != 0u);
+          if (!bad_m2) {
+            const double m2 = sc.M2[i] * inv_n;
+            const double v_reg = m2 + kEps2;
+            const double sig = std::sqrt(v_reg);
+            w_out[ns_eff + i] = sig;
+            if (!bad_m3) {
+              w_out[2 * ns_eff + i] = (sc.M3[i] * inv_n) / (v_reg * sig);
+            }
+            if (!bad_m4) {
+              w_out[3 * ns_eff + i] =
+                  (sc.M4[i] * inv_n) / (v_reg * v_reg) - 3.0;
+            }
+          }
         }
       }
-      if (!bad_ssq) w_out[4 * ns_eff + i] = std::log(sc.sq[i] * inv_n + kEps2);
+      if (!bad_x) {
+        if (!bad_ssq) {
+          w_out[4 * ns_eff + i] = std::log(sc.sq[i] * inv_n + kEps2);
+        } else if (sc.scaled_sq[i] > 0.0 && sc.scale[i] > 0.0) {
+          w_out[4 * ns_eff + i] =
+              std::log(sc.scaled_sq[i] * inv_n) + 2.0 * std::log(sc.scale[i]);
+        }
+      }
     }
   } else if (name == "moments") {
     for (size_t i = 0; i < ns_eff; ++i) {
@@ -2015,25 +2204,31 @@ void write_tier1_moments_output(const std::string &name,
     }
   } else if (name == "skewness" && T_w > 1) {
     for (size_t i = 0; i < ns_eff; ++i) {
-      if ((sc.nf[i] & (WindowTier1Scratch::kNfInput | WindowTier1Scratch::kNfMean |
-                       WindowTier1Scratch::kNfM2 | WindowTier1Scratch::kNfM3)) !=
-          0u) {
+      if ((sc.nf[i] &
+           (WindowTier1Scratch::kNfInput | WindowTier1Scratch::kNfMean)) != 0u) {
         continue;
       }
-      const double m2 = sc.M2[i] * inv_n;
-      const double thr = kSciPyRes * sc.mean[i];
-      if (m2 > thr * thr) w_out[i] = (sc.M3[i] * inv_n) / (m2 * std::sqrt(m2));
+      const double d_max = sc.dev_scale[i];
+      const double sm2 = sc.sM2[i] * inv_n;
+      if (!(d_max > 0.0) || !(sm2 > 0.0)) continue;
+      const double sd_s = d_max * std::sqrt(sm2);
+      if (sd_s > kSciPyRes * std::fabs(sc.mu_s[i])) {
+        w_out[i] = (sc.sM3[i] * inv_n) / (sm2 * std::sqrt(sm2));
+      }
     }
   } else if (name == "kurtosis" && T_w > 1) {
     for (size_t i = 0; i < ns_eff; ++i) {
-      if ((sc.nf[i] & (WindowTier1Scratch::kNfInput | WindowTier1Scratch::kNfMean |
-                       WindowTier1Scratch::kNfM2 | WindowTier1Scratch::kNfM4)) !=
-          0u) {
+      if ((sc.nf[i] &
+           (WindowTier1Scratch::kNfInput | WindowTier1Scratch::kNfMean)) != 0u) {
         continue;
       }
-      const double m2 = sc.M2[i] * inv_n;
-      const double thr = kSciPyRes * sc.mean[i];
-      if (m2 > thr * thr) w_out[i] = (sc.M4[i] * inv_n) / (m2 * m2) - 3.0;
+      const double d_max = sc.dev_scale[i];
+      const double sm2 = sc.sM2[i] * inv_n;
+      if (!(d_max > 0.0) || !(sm2 > 0.0)) continue;
+      const double sd_s = d_max * std::sqrt(sm2);
+      if (sd_s > kSciPyRes * std::fabs(sc.mu_s[i])) {
+        w_out[i] = (sc.sM4[i] * inv_n) / (sm2 * sm2) - 3.0;
+      }
     }
   }
 }
@@ -2052,9 +2247,10 @@ void write_tier1_stats_output(const std::string &name,
       if ((sc.nf[i] & kBadM2) == 0u) w_out[i] = sc.M2[i] * inv_n;
   } else if (name == "std") {
     for (size_t i = 0; i < ns_eff; ++i) {
-      if ((sc.nf[i] & kBadM2) == 0u) {
-        const double v = sc.M2[i] * inv_n;
-        w_out[i] = std::sqrt(v > 0.0 ? v : 0.0);
+      if ((sc.nf[i] & kBadMean) == 0u) {
+        const double v = sc.scale[i] * sc.dev_scale[i] *
+                         std::sqrt(std::max(0.0, sc.sM2[i] * inv_n));
+        if (std::isfinite(v)) w_out[i] = v;
       }
     }
   } else if (name == "min") {
@@ -2065,12 +2261,12 @@ void write_tier1_stats_output(const std::string &name,
       if ((sc.nf[i] & WindowTier1Scratch::kNfInput) == 0u) w_out[i] = sc.max[i];
   } else if (name == "burstiness") {
     for (size_t i = 0; i < ns_eff; ++i) {
-      if ((sc.nf[i] & kBadM2) == 0u) {
-        const double mu = sc.mean[i];
-        const double v = sc.M2[i] * inv_n;
-        const double sig = std::sqrt(v > 0.0 ? v : 0.0);
-        const double den = mu + sig;
-        w_out[i] = (den == 0.0) ? 0.0 : (sig - mu) / den;
+      if ((sc.nf[i] & kBadMean) == 0u) {
+        const double mu_s = sc.mu_s[i];
+        const double sig_s = sc.dev_scale[i] *
+                             std::sqrt(std::max(0.0, sc.sM2[i] * inv_n));
+        const double den = mu_s + sig_s;
+        w_out[i] = (den == 0.0) ? 0.0 : (sig_s - mu_s) / den;
       }
     }
   }
@@ -2087,8 +2283,13 @@ void write_tier1_energy_output(const std::string &name,
       WindowTier1Scratch::kNfInput | WindowTier1Scratch::kNfAbs |
       WindowTier1Scratch::kNfTx;
   if (name == "rms") {
-    for (size_t i = 0; i < ns_eff; ++i)
-      if ((sc.nf[i] & kBadSsq) == 0u) w_out[i] = std::sqrt(sc.sq[i] * inv_n);
+    for (size_t i = 0; i < ns_eff; ++i) {
+      if ((sc.nf[i] & WindowTier1Scratch::kNfInput) == 0u) {
+        const double v = sc.scale[i] *
+                         std::sqrt(std::max(0.0, sc.scaled_sq[i] * inv_n));
+        if (std::isfinite(v)) w_out[i] = v;
+      }
+    }
   } else if (name == "abs_energy") {
     for (size_t i = 0; i < ns_eff; ++i)
       if ((sc.nf[i] & kBadSsq) == 0u) w_out[i] = sc.sq[i];
@@ -2096,10 +2297,15 @@ void write_tier1_energy_output(const std::string &name,
     for (size_t i = 0; i < ns_eff; ++i)
       if ((sc.nf[i] & kBadSsq) == 0u) w_out[i] = sc.sq[i] * inv_n;
   } else if (name == "log_power") {
-    for (size_t i = 0; i < ns_eff; ++i)
+    for (size_t i = 0; i < ns_eff; ++i) {
       if ((sc.nf[i] & kBadSsq) == 0u) {
         w_out[i] = std::log(sc.sq[i] * inv_n + 1e-12);
+      } else if ((sc.nf[i] & WindowTier1Scratch::kNfInput) == 0u &&
+                 sc.scaled_sq[i] > 0.0 && sc.scale[i] > 0.0) {
+        w_out[i] =
+            std::log(sc.scaled_sq[i] * inv_n) + 2.0 * std::log(sc.scale[i]);
       }
+    }
   } else if (name == "auc_trapz") {
     for (size_t i = 0; i < ns_eff; ++i)
       if ((sc.nf[i] & kBadTrapz) == 0u) w_out[i] = sc.trapz[i];
@@ -2258,6 +2464,8 @@ void write_welch_band_selected(const std::string &name,
     for (size_t s = 0; s < ns_eff; ++s) {
       const double *p = welch_res.psd.data() + s * static_cast<size_t>(nf);
       if (!check_psd_row_finite(p, nf)) continue;
+      double max_full_p = 0.0;
+      for (int k = 0; k < nf; ++k) max_full_p = std::max(max_full_p, p[k]);
       double total = 0.0, fsum = 0.0;
       for (int k : sel_w) {
         const double pk = p[static_cast<size_t>(k)];
@@ -2265,7 +2473,9 @@ void write_welch_band_selected(const std::string &name,
         fsum += welch_res.freqs[static_cast<size_t>(k)] * pk;
       }
       if (!std::isfinite(total) || !std::isfinite(fsum)) continue;
-      const double val = (total == 0.0) ? 0.0 : (fsum / total);
+      // Guard zero-power and FFT-rounding-leakage-only flat bands relative to full-spectrum peak.
+      const double flat_floor = max_full_p * 1e-24;
+      const double val = (total <= flat_floor) ? 0.0 : (fsum / total);
       if (std::isfinite(val)) w_out[s] = val;
     }
   } else if (name == "soft_peak_freq") {
@@ -2276,10 +2486,17 @@ void write_welch_band_selected(const std::string &name,
       for (size_t ci = 1; ci < sel_w.size(); ++ci) {
         max_p = std::max(max_p, p[static_cast<size_t>(sel_w[ci])]);
       }
+      // Normalize in log-power space with a peak-relative floor so micro-scale
+      // spectra (e.g., 1e-8..1.0 sines at temp=1.0) stay scale-invariant and
+      // never collapse to the band midpoint.
+      const double log_floor =
+          std::max(max_p * 1e-12, std::numeric_limits<double>::min());
+      const double log_max = std::log(std::max(max_p, 0.0) + log_floor);
       double w_sum = 0.0, f_sum = 0.0;
       for (int k : sel_w) {
-        const double wk = std::exp((p[static_cast<size_t>(k)] - max_p) /
-                                   params.soft_peak_temp);
+        const double pk = std::max(p[static_cast<size_t>(k)], 0.0);
+        const double lp = std::log(pk + log_floor);
+        const double wk = std::exp((lp - log_max) / params.soft_peak_temp);
         w_sum += wk;
         f_sum += wk * welch_res.freqs[static_cast<size_t>(k)];
       }
@@ -2289,16 +2506,18 @@ void write_welch_band_selected(const std::string &name,
 }
 
 void write_welch_spectrum_stats_output(const WelchPsdResult &welch_res,
+                                       const std::vector<int> &sel_w,
                                        size_t ns_eff, double *w_out) {
+  if (sel_w.empty()) return;
   const int nf = welch_res.n_freq;
   for (size_t s = 0; s < ns_eff; ++s) {
     const double *p = welch_res.psd.data() + s * static_cast<size_t>(nf);
     if (!check_psd_row_finite(p, nf)) continue;
     double total = 0.0, fsum = 0.0;
-    int peak_k = 0;
-    double peak_v = p[0];
-    for (int k = 0; k < nf; ++k) {
-      const double pk = p[k];
+    int peak_k = sel_w[0];
+    double peak_v = p[static_cast<size_t>(peak_k)];
+    for (int k : sel_w) {
+      const double pk = p[static_cast<size_t>(k)];
       total += pk;
       fsum += welch_res.freqs[static_cast<size_t>(k)] * pk;
       if (pk > peak_v) {
@@ -2317,16 +2536,19 @@ void write_welch_spectrum_stats_output(const WelchPsdResult &welch_res,
 }
 
 void write_welch_spectrum_moments_output(const WelchPsdResult &welch_res,
+                                         const std::vector<int> &sel_w,
                                          size_t ns_eff, int order,
                                          double *w_out) {
+  if (sel_w.empty()) return;
   const int nf = welch_res.n_freq;
-  std::vector<double> fpow(static_cast<size_t>(nf), 1.0);
+  const size_t n_sel = sel_w.size();
+  std::vector<double> fpow(n_sel, 1.0);
   std::vector<double> mom_tmp(static_cast<size_t>(order + 1), quiet_nan());
   for (size_t s = 0; s < ns_eff; ++s) {
     const double *p = welch_res.psd.data() + s * static_cast<size_t>(nf);
     if (!check_psd_row_finite(p, nf)) continue;
     double total = 0.0;
-    for (int k = 0; k < nf; ++k) total += p[k];
+    for (int k : sel_w) total += p[static_cast<size_t>(k)];
     if (!std::isfinite(total)) continue;
     mom_tmp[0] = total;
     const double denom = (total == 0.0) ? 1.0 : total;
@@ -2334,9 +2556,10 @@ void write_welch_spectrum_moments_output(const WelchPsdResult &welch_res,
     bool moms_ok = true;
     for (int m = 1; m <= order; ++m) {
       double acc = 0.0;
-      for (int k = 0; k < nf; ++k) {
-        fpow[static_cast<size_t>(k)] *= welch_res.freqs[static_cast<size_t>(k)];
-        acc += fpow[static_cast<size_t>(k)] * p[k];
+      for (size_t ci = 0; ci < n_sel; ++ci) {
+        const size_t k = static_cast<size_t>(sel_w[ci]);
+        fpow[ci] *= welch_res.freqs[k];
+        acc += fpow[ci] * p[k];
       }
       const double val = acc / denom;
       if (!std::isfinite(val)) {
@@ -2373,23 +2596,31 @@ void write_welch_feature_output(const std::string &name,
              name == "soft_peak_freq") {
     write_welch_band_selected(name, welch_res, sel_w, ns_eff, params, w_out);
   } else if (name == "spectrum_stats") {
-    write_welch_spectrum_stats_output(welch_res, ns_eff, w_out);
+    write_welch_spectrum_stats_output(welch_res, sel_w, ns_eff, w_out);
   } else if (name == "spectrum_auc") {
+    if (params.has_band &&
+        (!std::isfinite(params.lo) || !std::isfinite(params.hi) ||
+         params.lo > params.hi)) {
+      return;
+    }
     for (size_t s = 0; s < ns_eff; ++s) {
       const double *p = welch_res.psd.data() + s * static_cast<size_t>(nf);
       if (!check_psd_row_finite(p, nf)) continue;
       double total = 0.0;
+      size_t n_matched = 0u;
       for (int k = 0; k < nf; ++k) {
         const double fk = welch_res.freqs[static_cast<size_t>(k)];
         if (!params.has_band ||
             (fk >= params.lo - 1e-12 && fk <= params.hi + 1e-12)) {
           total += p[k];
+          ++n_matched;
         }
       }
-      if (std::isfinite(total)) w_out[s] = total;
+      if (n_matched > 0u && std::isfinite(total)) w_out[s] = total;
     }
   } else if (name == "spectrum_moments") {
-    write_welch_spectrum_moments_output(welch_res, ns_eff, params.order, w_out);
+    write_welch_spectrum_moments_output(welch_res, sel_w, ns_eff, params.order,
+                                        w_out);
   }
 }
 

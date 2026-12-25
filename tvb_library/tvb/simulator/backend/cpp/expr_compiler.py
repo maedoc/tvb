@@ -595,7 +595,7 @@ class _ExprNormalizer(ast.NodeVisitor):
                 f"log({ref} + sqrt(({ref} - 1.0) * ({ref} + 1.0))))"
             )
         if fname in ("atanh", "arctanh"):
-            return f"(0.5 * log((1.0 + {ref}) / (1.0 - {ref})))"
+            return f"(0.5 * (log1p({ref}) - log1p(-({ref}))))"
         raise ValueError(f"unsupported function {fname!r}")
 
     def visit_Call(self, node: ast.Call) -> str:
@@ -872,7 +872,15 @@ def _build_custom_expr_spec(model, svar_names, parm_names, cvars, cvar_indices, 
     blo, bhi = _extract_bounds_lists(model, svar_names)
     nonint = set(getattr(model, "non_integrated_variables", None) or ())
     sv_mask = [0 if sv in nonint else 1 for sv in svar_names]
-    disc_mask = [0] * len(parm_names)
+    raw_disc = getattr(model, "discrete_param_mask", None)
+    if raw_disc is None:
+        disc_mask = [0] * len(parm_names)
+    else:
+        disc_mask = [int(v) for v in raw_disc]
+        if len(disc_mask) != len(parm_names):
+            raise ValueError(
+                f"{name}: discrete_param_mask length {len(disc_mask)} != {len(parm_names)} parameters"
+            )
 
     return _cpp.ir.CustomExprModelSpec(
         name=name,
@@ -900,25 +908,71 @@ def _build_custom_expr_spec(model, svar_names, parm_names, cvars, cvar_indices, 
     )
 
 
+def _f32_list_equal(a, b) -> bool:
+    if len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        xf = float(np.float32(x))
+        yf = float(np.float32(y))
+        if math.isnan(xf) and math.isnan(yf):
+            continue
+        if xf != yf:
+            return False
+    return True
+
+
+def _observables_signature(model) -> tuple:
+    obs_raw = getattr(model, "observables", None)
+    if not obs_raw:
+        return ()
+    return tuple(sorted((str(k), str(v)) for k, v in dict(obs_raw).items()))
+
+
 def _lookup_cached_expr_model(
-    model_name: str, sig: str, cvar_indices: List[int], stvar_indices: List[int]
+    model_name: str,
+    sig: str,
+    cvar_indices: List[int],
+    stvar_indices: List[int],
+    *,
+    sv_bound_lo: Optional[List[float]] = None,
+    sv_bound_hi: Optional[List[float]] = None,
+    state_variable_mask: Optional[List[int]] = None,
+    discrete_param_mask: Optional[List[int]] = None,
+    default_compensated_f32: Optional[bool] = None,
+    n_modes: Optional[int] = None,
+    observables_sig: Optional[tuple] = None,
 ):
     cached = _CACHE.get(model_name)
     if cached is None:
         return None
-    cached_sig, cached_id = cached
+    cached_sig, cached_id = cached[0], cached[1]
+    cached_obs_sig = cached[2] if len(cached) > 2 else None
     if cached_sig != sig:
         raise ValueError(
             f"{model_name}: a dfun kernel for this class name exists but was "
             f"generated from different equations (dfun fingerprint "
             f"{sig} != {cached_sig}); rename the class or clear cache"
         )
+    if observables_sig is not None and cached_obs_sig is not None and cached_obs_sig != observables_sig:
+        raise ValueError(f"{model_name}: observables changed for cached model")
     mi = _cpp.ir.find_model_by_id(cached_id)
     if mi is None:
         _CACHE.pop(model_name, None)
         return None
     if list(mi.cvar_indices) != cvar_indices or list(mi.stvar_indices) != stvar_indices:
         raise ValueError(f"{model_name}: coupling indices changed for cached model")
+    if sv_bound_lo is not None and not _f32_list_equal(mi.sv_bound_lo, sv_bound_lo):
+        raise ValueError(f"{model_name}: state_variable_boundaries (lo) changed for cached model")
+    if sv_bound_hi is not None and not _f32_list_equal(mi.sv_bound_hi, sv_bound_hi):
+        raise ValueError(f"{model_name}: state_variable_boundaries (hi) changed for cached model")
+    if state_variable_mask is not None and [int(v) for v in mi.state_variable_mask] != [int(v) for v in state_variable_mask]:
+        raise ValueError(f"{model_name}: non_integrated_variables/state_variable_mask changed for cached model")
+    if discrete_param_mask is not None and [int(v) for v in mi.discrete_param_mask] != [int(v) for v in discrete_param_mask]:
+        raise ValueError(f"{model_name}: discrete_param_mask changed for cached model")
+    if default_compensated_f32 is not None and bool(mi.default_compensated_f32) != bool(default_compensated_f32):
+        raise ValueError(f"{model_name}: default_compensated_f32 changed for cached model")
+    if n_modes is not None and int(mi.n_modes) != int(n_modes):
+        raise ValueError(f"{model_name}: number_of_modes changed for cached model")
     return mi
 
 
@@ -944,8 +998,33 @@ def ensure_custom_expr_model(model):
     cvars, cvar_indices, stvar_indices = _extract_coupling_meta(model, len(svar_names))
     sig = dfungen.model_dfun_signature(model)
 
+    blo, bhi = _extract_bounds_lists(model, svar_names)
+    nonint = set(getattr(model, "non_integrated_variables", None) or ())
+    sv_mask = [0 if sv in nonint else 1 for sv in svar_names]
+    raw_disc = getattr(model, "discrete_param_mask", None)
+    disc_mask = (
+        [int(v) for v in raw_disc]
+        if raw_disc is not None
+        else [0] * len(parm_names)
+    )
+    comp_f32 = bool(getattr(model, "default_compensated_f32", False))
+    n_modes = int(getattr(model, "number_of_modes", 1) or 1)
+    obs_sig = _observables_signature(model)
+
     with _LOCK:
-        mi = _lookup_cached_expr_model(model_name, sig, cvar_indices, stvar_indices)
+        mi = _lookup_cached_expr_model(
+            model_name,
+            sig,
+            cvar_indices,
+            stvar_indices,
+            sv_bound_lo=blo,
+            sv_bound_hi=bhi,
+            state_variable_mask=sv_mask,
+            discrete_param_mask=disc_mask,
+            default_compensated_f32=comp_f32,
+            n_modes=n_modes,
+            observables_sig=obs_sig,
+        )
         if mi is not None:
             return mi
 
@@ -958,7 +1037,7 @@ def ensure_custom_expr_model(model):
             raise ValueError(
                 f"{model_name}: failed to register ExprVm model: {exc}"
             ) from exc
-        _CACHE[model_name] = (sig, mid)
+        _CACHE[model_name] = (sig, mid, obs_sig)
         mi = _cpp.ir.find_model_by_id(mid)
         if mi is None:
             raise RuntimeError(

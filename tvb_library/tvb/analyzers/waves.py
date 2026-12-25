@@ -285,9 +285,14 @@ def _detect_waves_adj(
     ``wave_coherence`` and ``mean_grad`` are evaluated over unique upper-triangle
     edges ``(i < j)`` so opposite edge orientations do not cancel ``sin(dphi)``.
     """
-    dphi_dt = _wrap_angle(np.diff(phi, axis=0)) / float(dt_s)
+    dt_f = float(dt_s)
+    if not np.isfinite(dt_f) or dt_f <= 0.0:
+        raise ValueError(f"dt_s must be finite and > 0, got {dt_s!r}.")
+    dphi_dt = _wrap_angle(np.diff(phi, axis=0)) / dt_f
     mean_omega = np.mean(dphi_dt, axis=0)
     w = np.asarray(adj, dtype=np.float64)
+    if not np.all(np.isfinite(w)):
+        raise ValueError("Adjacency matrix contains non-finite (NaN or Inf) entries.")
     thr = 0.0 if edge_threshold is None else float(edge_threshold)
     mask = w > thr
     if not np.any(mask):
@@ -398,7 +403,10 @@ def detect_phase_waves(
             "Pass is_adjacency=True if passing an adjacency matrix."
         )
 
-    dphi_dt = _wrap_angle(np.diff(phi, axis=0)) / float(dt_s)
+    dt_f = float(dt_s)
+    if not np.isfinite(dt_f) or dt_f <= 0.0:
+        raise ValueError(f"dt_s must be finite and > 0, got {dt_s!r}.")
+    dphi_dt = _wrap_angle(np.diff(phi, axis=0)) / dt_f
     rel = ca - np.mean(ca, axis=0, keepdims=True)
     rel_max = float(np.max(np.abs(rel))) if rel.size else 0.0
     if np.isfinite(rel_max) and rel_max > 0.0:
@@ -409,17 +417,32 @@ def detect_phase_waves(
             phi[:-1], ca_norm, k_neighbors=k_neighbors, distance_weighted=distance_weighted
         )
         g_norm2_n = np.sum(grad_norm * grad_norm, axis=-1, keepdims=True)
-        safe = g_norm2_n > 1e-12
+        bad_vel = np.isnan(g_norm2_n) | np.isnan(dphi_dt[:, :, None])
+        safe = (g_norm2_n > 1e-12) & (~bad_vel)
         # Optical flow phase velocity: v = -(dphi/dt) * grad(phi) / |grad(phi)|^2
-        vel_norm = np.where(safe, -(dphi_dt[:, :, None] * grad_norm) / np.where(safe, g_norm2_n, 1.0), 0.0)
+        vel_norm = np.where(
+            bad_vel,
+            np.nan,
+            np.where(safe, -(dphi_dt[:, :, None] * grad_norm) / np.where(safe, g_norm2_n, 1.0), 0.0),
+        )
         with np.errstate(over="ignore", invalid="ignore"):
             vel = (vel_norm * unit_scale) * rel_max
             speed_norm = np.linalg.norm(vel_norm, axis=-1)
             speed = (speed_norm * unit_scale) * rel_max
-        speed_pos = speed_norm[:, :, None] > 1e-12
-        unit_v = np.where(speed_pos, vel_norm / np.where(speed_pos, speed_norm[:, :, None], 1.0), 0.0)
+        bad_speed = np.isnan(speed_norm[:, :, None]) | np.any(np.isnan(vel_norm), axis=-1, keepdims=True)
+        speed_pos = (speed_norm[:, :, None] > 1e-12) & (~bad_speed)
+        unit_v = np.where(
+            bad_speed,
+            np.nan,
+            np.where(speed_pos, vel_norm / np.where(speed_pos, speed_norm[:, :, None], 1.0), 0.0),
+        )
         r_norm_n = np.linalg.norm(ca_norm, axis=-1, keepdims=True)
         rel_u = ca_norm / np.where(r_norm_n > 1e-12, r_norm_n, 1.0)
+    elif np.any(np.isnan(phi)):
+        vel = np.full((dphi_dt.shape[0], ca.shape[0], ca.shape[1]), np.nan, dtype=np.float64)
+        speed = np.full((dphi_dt.shape[0], ca.shape[0]), np.nan, dtype=np.float64)
+        unit_v = np.full_like(vel, np.nan)
+        rel_u = np.zeros_like(rel)
     else:
         vel = np.zeros((dphi_dt.shape[0], ca.shape[0], ca.shape[1]), dtype=np.float64)
         speed = np.zeros((dphi_dt.shape[0], ca.shape[0]), dtype=np.float64)

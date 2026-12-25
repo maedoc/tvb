@@ -232,7 +232,8 @@ fn main(
     let win_bad_off: u32 = rg_base + win_bad_rel;
     let fcd_vals_off: u32 = rg_base + fcd_vals_rel;
 
-    // 1. Verify entire trace [0..w_len) is finite and all sliding windows succeeded
+    // 1. Verify entire trace [0..w_len) is finite and compact valid windows
+    // (skipping individual constant/degenerate windows to match CPU/Python).
     if (ltid == 0u) {
       atomicStore(&s_bad_atomic, 0u);
     }
@@ -247,35 +248,50 @@ fn main(
         atomicOr(&s_bad_atomic, 1u);
       }
     }
-    for (var wk: u32 = ltid; wk < n_fcd_win; wk += 64u) {
-      if (mf_words[win_bad_off + wk] != 0u) {
+    workgroupBarrier();
+    if (ltid == 0u) {
+      var nv: u32 = 0u;
+      for (var wk: u32 = 0u; wk < n_fcd_win; wk += 1u) {
+        if (mf_words[win_bad_off + wk] == 0u) {
+          mf_words[win_bad_off + nv] = wk;
+          nv += 1u;
+        }
+      }
+      if (nv < 2u) {
         atomicOr(&s_bad_atomic, 1u);
+      } else {
+        atomicStore(&s_bad_atomic, (atomicLoad(&s_bad_atomic) & 1u) | (nv << 1u));
       }
     }
     workgroupBarrier();
     if (ltid == 0u) {
       wg_bad = atomicLoad(&s_bad_atomic);
     }
-    let any_bad: u32 = workgroupUniformLoad(&wg_bad);
-    if (any_bad != 0u) {
+    let bad_and_nv: u32 = workgroupUniformLoad(&wg_bad);
+    let any_bad: u32 = bad_and_nv & 1u;
+    let n_valid_win: u32 = bad_and_nv >> 1u;
+    if (any_bad != 0u || n_valid_win < 2u) {
       if (ltid < 5u) {
         out_store_fp64(out_fcd_off + ((row * 5u + ltid) * n_groups + g) * 2u, nan_v);
       }
       workgroupBarrier();
       continue;
     }
+    let n_valid_pairs: u32 = n_valid_win * (n_valid_win - 1u) / 2u;
 
-    // 2. Compute FCD lower-triangle Pearson correlations across window pairs (a > b)
+    // 2. Compute FCD lower-triangle Pearson correlations across valid window pairs (a > b)
     if (ltid == 0u) {
       atomicStore(&s_bad_atomic, 0u);
     }
     workgroupBarrier();
 
-    if (n_fcd_pairs >= 32u) {
-      for (var q: u32 = ltid; q < n_fcd_pairs; q += 64u) {
+    if (n_valid_pairs >= 32u) {
+      for (var q: u32 = ltid; q < n_valid_pairs; q += 64u) {
         let ab: vec2<u32> = pair_to_ij(q);
-        let ua_off: u32 = rg_base + ab.x * n_pairs * 2u;
-        let ub_off: u32 = rg_base + ab.y * n_pairs * 2u;
+        let wa: u32 = mf_words[win_bad_off + ab.x];
+        let wb: u32 = mf_words[win_bad_off + ab.y];
+        let ua_off: u32 = rg_base + wa * n_pairs * 2u;
+        let ub_off: u32 = rg_base + wb * n_pairs * 2u;
         var dot: fp64 = FP64_ZERO;
         for (var p: u32 = 0u; p < n_pairs; p += 1u) {
           dot = fp64_fma(mf_fp64(ua_off + p * 2u), mf_fp64(ub_off + p * 2u), dot);
@@ -295,10 +311,12 @@ fn main(
       }
       workgroupBarrier();
     } else {
-      for (var q: u32 = 0u; q < n_fcd_pairs; q += 1u) {
+      for (var q: u32 = 0u; q < n_valid_pairs; q += 1u) {
         let ab: vec2<u32> = pair_to_ij(q);
-        let ua_off: u32 = rg_base + ab.x * n_pairs * 2u;
-        let ub_off: u32 = rg_base + ab.y * n_pairs * 2u;
+        let wa: u32 = mf_words[win_bad_off + ab.x];
+        let wb: u32 = mf_words[win_bad_off + ab.y];
+        let ua_off: u32 = rg_base + wa * n_pairs * 2u;
+        let ub_off: u32 = rg_base + wb * n_pairs * 2u;
         var dot_loc: fp64 = FP64_ZERO;
         for (var p: u32 = ltid; p < n_pairs; p += 64u) {
           dot_loc = fp64_fma(mf_fp64(ua_off + p * 2u), mf_fp64(ub_off + p * 2u), dot_loc);
@@ -338,9 +356,9 @@ fn main(
     }
 
     // 3. Mean & population std of FCD values
-    let n_fcd_pairs_f: fp64 = fp64_from_int(i32(n_fcd_pairs));
+    let n_fcd_pairs_f: fp64 = fp64_from_int(i32(n_valid_pairs));
     var s1: fp64 = FP64_ZERO;
-    for (var q: u32 = ltid; q < n_fcd_pairs; q += 64u) {
+    for (var q: u32 = ltid; q < n_valid_pairs; q += 64u) {
       s1 = fp64_add(s1, mf_fp64(fcd_vals_off + q * 2u));
     }
     wg_mu[ltid] = s1;
@@ -350,7 +368,7 @@ fn main(
     workgroupBarrier();
 
     var s2: fp64 = FP64_ZERO;
-    for (var q: u32 = ltid; q < n_fcd_pairs; q += 64u) {
+    for (var q: u32 = ltid; q < n_valid_pairs; q += 64u) {
       let dv: fp64 = fp64_sub(mf_fp64(fcd_vals_off + q * 2u), mean_v);
       s2 = fp64_fma(dv, dv, s2);
     }
@@ -366,10 +384,10 @@ fn main(
       if (fp64_gt(var_v, floor_v)) {
         std_v = fp64_sqrt(var_v);
       }
-      heapsort_fp64(fcd_vals_off, n_fcd_pairs);
-      let q25: fp64 = sorted_pct(fcd_vals_off, n_fcd_pairs, vec2<f32>(0.25, 0.0));
-      let med: fp64 = sorted_median(fcd_vals_off, n_fcd_pairs);
-      let q75: fp64 = sorted_pct(fcd_vals_off, n_fcd_pairs, vec2<f32>(0.75, 0.0));
+      heapsort_fp64(fcd_vals_off, n_valid_pairs);
+      let q25: fp64 = sorted_pct(fcd_vals_off, n_valid_pairs, vec2<f32>(0.25, 0.0));
+      let med: fp64 = sorted_median(fcd_vals_off, n_valid_pairs);
+      let q75: fp64 = sorted_pct(fcd_vals_off, n_valid_pairs, vec2<f32>(0.75, 0.0));
 
       out_store_fp64(out_fcd_off + ((row * 5u + 0u) * n_groups + g) * 2u, mean_v);
       out_store_fp64(out_fcd_off + ((row * 5u + 1u) * n_groups + g) * 2u, std_v);

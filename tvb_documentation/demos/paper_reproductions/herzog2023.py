@@ -266,7 +266,11 @@ def bold_fc_and_fcd(
     fcd_window: int = FCD_WINDOW_TRS,
     fcd_step: int = FCD_STEP_TRS,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Convert firing rates to BOLD via ``apply_balloon_windkessel`` + Stage 1 FC/FCD."""
+    """Convert firing rates to BOLD via ``apply_balloon_windkessel`` + Stage 1 FC/FCD.
+
+    Trims ``min(10, T // 5)`` leading TRs to discard the Balloon-Windkessel HRF
+    startup transient (leaving ``110 TRs`` from a ``120 TR`` post-burn-in input).
+    """
     _, bold_ts = apply_balloon_windkessel(
         rates_hz,
         dt_ms=dt_ms,

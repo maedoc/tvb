@@ -1730,6 +1730,10 @@
           "R * (E2 * cos_z + F2 * sin_z)"
         ],
         [
+          "half_mu1",
+          "mu1 / 2.0"
+        ],
+        [
           "disc",
           "mu1**2 / 4.0 - mu2**3 / 27.0"
         ],
@@ -1738,12 +1742,16 @@
           "(disc + 0j) ** 0.5"
         ],
         [
+          "sd_real",
+          "math.sqrt(disc) if disc >= 0.0 else 0.0"
+        ],
+        [
           "q1",
-          "(mu1 / 2.0 + sqrt_disc) ** (1.0 / 3.0)"
+          "math.cbrt(half_mu1 + sd_real) if disc >= 0.0 else (half_mu1 + sqrt_disc) ** (1.0 / 3.0)"
         ],
         [
           "q2",
-          "(mu1 / 2.0 - sqrt_disc) ** (1.0 / 3.0)"
+          "math.cbrt(half_mu1 - sd_real) if disc >= 0.0 else (half_mu1 - sqrt_disc) ** (1.0 / 3.0)"
         ],
         [
           "xs",
@@ -1774,7 +1782,7 @@
       "is_complex_double": true,
       "is_handwritten": false,
       "is_inner_double": false,
-      "kernel_def_fingerprint": "db0542f3a12a82cb6e326e90633e4667cc77bc74291e3ce3f7d948b27f9e6ac3",
+      "kernel_def_fingerprint": "9d6165b65e1773273f7142dd593c67d959a299dfcf7c655870030f17c98c585e",
       "lc_sources": [],
       "n_cvar": 1,
       "n_lc_channels": 0,
@@ -1800,7 +1808,7 @@
       ],
       "precision": "complex",
       "safe_name": "EpileptorCodim3",
-      "signature": "db0542f3a12a82cb6e326e90633e4667cc77bc74291e3ce3f7d948b27f9e6ac3",
+      "signature": "9d6165b65e1773273f7142dd593c67d959a299dfcf7c655870030f17c98c585e",
       "state_variable_dfuns": {
         "x": "-y",
         "y": "x**3 - mu2 * x - mu1 - y * (nu + b * x + x**2)",
@@ -2001,6 +2009,10 @@
           "R * (E2 * cos_z + F2 * sin_z)"
         ],
         [
+          "half_mu1",
+          "mu1 / 2.0"
+        ],
+        [
           "disc",
           "mu1**2 / 4.0 - mu2**3 / 27.0"
         ],
@@ -2009,12 +2021,16 @@
           "(disc + 0j) ** 0.5"
         ],
         [
+          "sd_real",
+          "math.sqrt(disc) if disc >= 0.0 else 0.0"
+        ],
+        [
           "q1",
-          "(mu1 / 2.0 + sqrt_disc) ** (1.0 / 3.0)"
+          "math.cbrt(half_mu1 + sd_real) if disc >= 0.0 else (half_mu1 + sqrt_disc) ** (1.0 / 3.0)"
         ],
         [
           "q2",
-          "(mu1 / 2.0 - sqrt_disc) ** (1.0 / 3.0)"
+          "math.cbrt(half_mu1 - sd_real) if disc >= 0.0 else (half_mu1 - sqrt_disc) ** (1.0 / 3.0)"
         ],
         [
           "xs",
@@ -2053,7 +2069,7 @@
       "is_complex_double": true,
       "is_handwritten": false,
       "is_inner_double": false,
-      "kernel_def_fingerprint": "f7198d59427de0ae89bb6c6b45385eda73d52a68bb7cbd575d6ce9c629fe7dab",
+      "kernel_def_fingerprint": "c42b568370dd9fcacada377d98c841f4cb009e04aff33773b3a162b4e3559899",
       "lc_sources": [],
       "n_cvar": 1,
       "n_lc_channels": 0,
@@ -2087,7 +2103,7 @@
       ],
       "precision": "complex",
       "safe_name": "EpileptorCodim3SlowMod",
-      "signature": "f7198d59427de0ae89bb6c6b45385eda73d52a68bb7cbd575d6ce9c629fe7dab",
+      "signature": "c42b568370dd9fcacada377d98c841f4cb009e04aff33773b3a162b4e3559899",
       "state_variable_dfuns": {
         "uA": "cA",
         "uB": "cB",

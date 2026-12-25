@@ -409,44 +409,63 @@ class Epileptor(Model):
         y = state_variables
         ydot = numpy.empty_like(state_variables)
 
-        Iext = self.Iext + local_coupling * y[0]
+        p = self._promote_spatial_param
+        x0 = p(self.x0, y)
+        Iext_p = p(self.Iext, y)
+        Iext2 = p(self.Iext2, y)
+        a = p(self.a, y)
+        b = p(self.b, y)
+        slope = p(self.slope, y)
+        tt = p(self.tt, y)
+        Kvf = p(self.Kvf, y)
+        c = p(self.c, y)
+        d = p(self.d, y)
+        r = p(self.r, y)
+        Ks = p(self.Ks, y)
+        Kf = p(self.Kf, y)
+        aa = p(self.aa, y)
+        bb = p(self.bb, y)
+        tau = p(self.tau, y)
+        modification = p(self.modification, y)
+
+        Iext = Iext_p + local_coupling * y[0]
         c_pop1 = coupling[0, :]
         c_pop2 = coupling[1, :]
 
         # population 1
-        if_ydot0 = -self.a * y[0] ** 2 + self.b * y[0]
-        else_ydot0 = self.slope - y[3] + 0.6 * (y[2] - 4.0) ** 2
-        ydot[0] = self.tt * (
+        if_ydot0 = -a * y[0] ** 2 + b * y[0]
+        else_ydot0 = slope - y[3] + 0.6 * (y[2] - 4.0) ** 2
+        ydot[0] = tt * (
             y[1]
             - y[2]
             + Iext
-            + self.Kvf * c_pop1
+            + Kvf * c_pop1
             + where(y[0] < 0.0, if_ydot0, else_ydot0) * y[0]
         )
-        ydot[1] = self.tt * (self.c - self.d * y[0] ** 2 - y[1])
+        ydot[1] = tt * (c - d * y[0] ** 2 - y[1])
 
         # energy
-        h = _epileptor_energy_h(y[0], y[2], self.x0, self.modification, where=where)
-        ydot[2] = self.tt * (self.r * (h - y[2] + self.Ks * c_pop1))
+        h = _epileptor_energy_h(y[0], y[2], x0, modification, where=where)
+        ydot[2] = tt * (r * (h - y[2] + Ks * c_pop1))
 
         # population 2
-        ydot[3] = self.tt * (
+        ydot[3] = tt * (
             -y[4]
             + y[3]
             - y[3] ** 3
-            + self.Iext2
-            + self.bb * y[5]
+            + Iext2
+            + bb * y[5]
             - 0.3 * (y[2] - 3.5)
-            + self.Kf * c_pop2
+            + Kf * c_pop2
         )
         if_ydot4 = 0
-        else_ydot4 = self.aa * (y[3] + 0.25)
-        ydot[4] = self.tt * (
-            (-y[4] + where(y[3] < -0.25, if_ydot4, else_ydot4)) / self.tau
+        else_ydot4 = aa * (y[3] + 0.25)
+        ydot[4] = tt * (
+            (-y[4] + where(y[3] < -0.25, if_ydot4, else_ydot4)) / tau
         )
 
         # filter
-        ydot[5] = self.tt * (-0.01 * (y[5] - 0.1 * y[0]))
+        ydot[5] = tt * (-0.01 * (y[5] - 0.1 * y[0]))
 
         return ydot
 
@@ -702,25 +721,39 @@ class Epileptor2D(Model):
         y = state_variables
         ydot = numpy.empty_like(state_variables)
 
-        Iext = self.Iext + local_coupling * y[0]
+        p = self._promote_spatial_param
+        x0 = p(self.x0, y)
+        Iext_p = p(self.Iext, y)
+        a = p(self.a, y)
+        b = p(self.b, y)
+        slope = p(self.slope, y)
+        c = p(self.c, y)
+        d = p(self.d, y)
+        r = p(self.r, y)
+        Kvf = p(self.Kvf, y)
+        Ks = p(self.Ks, y)
+        tt = p(self.tt, y)
+        modification = p(self.modification, y)
+
+        Iext = Iext_p + local_coupling * y[0]
         c_pop = coupling[0, :]
 
         # population 1
-        if_ydot0 = self.a * y[0] ** 2 + (self.d - self.b) * y[0]
-        else_ydot0 = -self.slope - 0.6 * (y[1] - 4.0) ** 2 + self.d * y[0]
+        if_ydot0 = a * y[0] ** 2 + (d - b) * y[0]
+        else_ydot0 = -slope - 0.6 * (y[1] - 4.0) ** 2 + d * y[0]
 
-        ydot[0] = self.tt * (
-            self.c
+        ydot[0] = tt * (
+            c
             - y[1]
             + Iext
-            + self.Kvf * c_pop
+            + Kvf * c_pop
             - (where(y[0] < 0.0, if_ydot0, else_ydot0)) * y[0]
         )
 
         # energy
-        h = _epileptor_energy_h(y[0], y[1], self.x0, self.modification, where=where)
+        h = _epileptor_energy_h(y[0], y[1], x0, modification, where=where)
 
-        ydot[1] = self.tt * (self.r * (h - y[1] + self.Ks * c_pop))
+        ydot[1] = tt * (r * (h - y[1] + Ks * c_pop))
 
         return ydot
 

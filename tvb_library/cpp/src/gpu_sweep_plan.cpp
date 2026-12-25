@@ -771,12 +771,15 @@ void pack_monitor_proj_aux(const CompiledMonitor &cm,
       nsig_off = append_f32_words(sw, cm.obsnoise.nsig);
       if (nsig_sz == 1u) {
         nsig_mode = 4u;
-      } else if (nsig_sz == static_cast<size_t>(cm.n_sensors)) {
-        nsig_mode = 1u;
       } else if (nsig_sz == static_cast<size_t>(cm.n_voi)) {
         nsig_mode = 2u;
+      } else if (nsig_sz == static_cast<size_t>(cm.n_sensors)) {
+        nsig_mode = 1u;
       } else if (nsig_sz == vs_elems) {
         nsig_mode = 3u;
+      } else {
+        throw std::invalid_argument(
+            "gpu_sweep_plan: obsnoise nsig size incompatible with (n_voi, n_sensors)");
       }
     }
     if (cm.obsnoise.kind == NoiseKind::Multiplicative) {

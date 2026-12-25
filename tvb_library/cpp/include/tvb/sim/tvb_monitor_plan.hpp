@@ -670,8 +670,9 @@ inline std::shared_ptr<const MonitorPlan> plan_monitors(
               static_cast<size_t>(cm.n_sensors),
               "plan_monitors: obsnoise n_voi*n_sensors");
           const size_t nsig_sz = ms.obsnoise.nsig.size();
-          // Note: when n_sensors == n_voi, 1D nsig uses sensor-first precedence
-          // (checked before n_voi in ProjectionMon and gpu_sweep_plan).
+          // Note: when n_sensors == n_voi, 1D nsig uses n_voi-first precedence
+          // (checked before n_sensors in ProjectionMon, projection_obsnoise_sigma,
+          // gpu_sweep_plan, and _ir_lowering_monitors.py).
           if (nsig_sz != 0u && nsig_sz != 1u &&
               nsig_sz != static_cast<size_t>(cm.n_sensors) &&
               nsig_sz != static_cast<size_t>(cm.n_voi) &&

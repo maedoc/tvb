@@ -408,7 +408,7 @@ inline LossVjpResult loss_mse_vjp(const double *y, const double *target,
 /// @return Loss value and gradient `d(loss)/d(y)`.
 /// @throws std::invalid_argument If `T * C == 0` or `eps` is not finite and positive.
 inline LossVjpResult loss_l1_vjp(const double *y, const double *target,
-                                 size_t T, size_t C, double eps = 1e-6) {
+                                 size_t T, size_t C, double eps = 1e-12) {
   const size_t n = T * C;
   if (n == 0u || !(eps > 0.0 && std::isfinite(eps))) {
     throw std::invalid_argument("loss_l1_vjp: invalid shape or eps");
@@ -476,7 +476,7 @@ inline LossVjpResult loss_huber_vjp(const double *y, const double *target,
 /// @throws std::invalid_argument If `T < 2`, `C == 0`, or `eps` is invalid.
 inline LossVjpResult loss_zscore_mse_vjp(const double *y, const double *target,
                                          size_t T, size_t C,
-                                         double eps = 1e-6) {
+                                         double eps = 1e-12) {
   if (T < 2u || C == 0u || !(eps > 0.0 && std::isfinite(eps))) {
     throw std::invalid_argument(
         "loss_zscore_mse_vjp: requires T >= 2, C >= 1, finite eps > 0");
@@ -545,7 +545,7 @@ inline LossVjpResult loss_zscore_mse_vjp(const double *y, const double *target,
 /// @throws std::invalid_argument If `T < 2`, `C == 0`, or `eps` is invalid.
 inline LossVjpResult loss_pearson_corr_vjp(const double *y,
                                            const double *target, size_t T,
-                                           size_t C, double eps = 1e-6) {
+                                           size_t C, double eps = 1e-12) {
   if (T < 2u || C == 0u || !(eps > 0.0 && std::isfinite(eps))) {
     throw std::invalid_argument(
         "loss_pearson_corr_vjp: requires T >= 2, C >= 1, finite eps > 0");
@@ -639,7 +639,7 @@ inline LossVjpResult loss_envelope_phase_vjp(const double *y,
                                              const double *target, size_t T,
                                              size_t C, double w_env = 1.0,
                                              double w_phase = 1.0,
-                                             double eps = 1e-6) {
+                                             double eps = 1e-12) {
   if (T < 2u || C == 0u || !(eps > 0.0 && std::isfinite(eps)) ||
       !std::isfinite(w_env) || !std::isfinite(w_phase)) {
     throw std::invalid_argument("loss_envelope_phase_vjp: invalid arguments");
@@ -715,7 +715,7 @@ struct FeatureVjpResult {
 inline FeatureVjpResult temporal_moments_vjp(const double *y, size_t T,
                                                size_t C,
                                                const double *grad_feat = nullptr,
-                                               double eps = 1e-6) {
+                                               double eps = 1e-12) {
   if (T == 0u || C == 0u || !(eps > 0.0 && std::isfinite(eps))) {
     throw std::invalid_argument("temporal_moments_vjp: invalid arguments");
   }
@@ -807,7 +807,7 @@ inline FeatureVjpResult temporal_moments_vjp(const double *y, size_t T,
 /// @throws std::invalid_argument If arguments are out of domain.
 inline FeatureVjpResult smooth_surrogates_vjp(
     const double *y, size_t T, size_t C, const double *grad_feat = nullptr,
-    double temp = 0.05, double huber_delta = 1.0, double eps = 1e-6) {
+    double temp = 0.05, double huber_delta = 1.0, double eps = 1e-12) {
   if (T == 0u || C == 0u || !(temp > 0.0 && std::isfinite(temp)) ||
       !(huber_delta > 0.0 && std::isfinite(huber_delta)) ||
       !(eps > 0.0 && std::isfinite(eps))) {
@@ -1273,7 +1273,7 @@ inline CoherenceResult spectral_coherence_vjp(
 /// @throws std::overflow_error If pair count overflows `size_t`.
 inline FeatureVjpResult fc_corrcoef_tril_vjp(
     const double *y, size_t T, size_t C, const double *grad_fc = nullptr,
-    bool fisher_z = false, double shrinkage = 0.0, double eps = 1e-6) {
+    bool fisher_z = false, double shrinkage = 0.0, double eps = 1e-12) {
   if (T < 2u || C < 2u || !std::isfinite(shrinkage) || shrinkage < 0.0 ||
       shrinkage >= 1.0 || !(eps > 0.0 && std::isfinite(eps))) {
     throw std::invalid_argument("fc_corrcoef_tril_vjp: invalid arguments");
@@ -1320,7 +1320,7 @@ inline FeatureVjpResult fc_corrcoef_tril_vjp(
 /// @throws std::overflow_error If pair count overflows `size_t`.
 inline FeatureVjpResult fc_eigenspectrum_vjp(
     const double *y, size_t T, size_t C, const double *grad_evals = nullptr,
-    double eps = 1e-6) {
+    double eps = 1e-12) {
   if (T < 2u || C < 2u || !(eps > 0.0 && std::isfinite(eps))) {
     throw std::invalid_argument(
         "fc_eigenspectrum_vjp: requires T>=2, C>=2, finite eps > 0");
@@ -1468,7 +1468,7 @@ inline void fcd_compute_backward(const double *y, size_t C, size_t window_len,
 inline std::vector<double> fcd_wasserstein_extract(const double *y, size_t T,
                                                    size_t C, size_t window_len,
                                                    size_t window_step,
-                                                   double eps = 1e-6) {
+                                                   double eps = 1e-12) {
   detail::FcdForwardCache cache = detail::fcd_compute_forward(
       y, T, C, window_len, window_step, eps, "fcd_wasserstein_extract");
   std::vector<double> sorted_fcd = std::move(cache.fcd_vals);
@@ -1491,7 +1491,7 @@ inline std::vector<double> fcd_wasserstein_extract(const double *y, size_t T,
 inline LossVjpResult fcd_wasserstein_loss_vjp(
     const double *y, size_t T, size_t C, size_t window_len, size_t window_step,
     const double *target_fcd, size_t target_len, int p_order = 2,
-    double eps = 1e-6) {
+    double eps = 1e-12) {
   if (target_len == 0u || target_fcd == nullptr ||
       (p_order != 1 && p_order != 2)) {
     throw std::invalid_argument(
@@ -1578,7 +1578,7 @@ inline LossVjpResult fcd_wasserstein_loss_vjp(
 inline FeatureVjpResult kuramoto_sync_vjp(const double *y, size_t T, size_t C,
                                             double grad_mean_r = 0.0,
                                             double grad_std_r = 0.0,
-                                            double eps = 1e-6) {
+                                            double eps = 1e-12) {
   if (T < 2u || C == 0u || !(eps > 0.0 && std::isfinite(eps)) ||
       !std::isfinite(grad_mean_r) || !std::isfinite(grad_std_r)) {
     throw std::invalid_argument(

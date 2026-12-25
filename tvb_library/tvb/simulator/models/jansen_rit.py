@@ -694,54 +694,73 @@ class ZetterbergJansen(Model):
         #       terms considered as extrinsic input (P, Q, U) (long range coupling) (local coupling)
         #       and noise.
 
+        p = self._promote_spatial_param
+        Heke = p(self.Heke, state_variables)
+        Hiki = p(self.Hiki, state_variables)
+        ke_2 = p(self.ke_2, state_variables)
+        ki_2 = p(self.ki_2, state_variables)
+        keke = p(self.keke, state_variables)
+        kiki = p(self.kiki, state_variables)
+        gamma_1 = p(self.gamma_1, state_variables)
+        gamma_1T = p(self.gamma_1T, state_variables)
+        gamma_2 = p(self.gamma_2, state_variables)
+        gamma_2T = p(self.gamma_2T, state_variables)
+        gamma_3 = p(self.gamma_3, state_variables)
+        gamma_3T = p(self.gamma_3T, state_variables)
+        gamma_4 = p(self.gamma_4, state_variables)
+        gamma_5 = p(self.gamma_5, state_variables)
+        U = p(self.U, state_variables)
+        P = p(self.P, state_variables)
+        Q = p(self.Q, state_variables)
+
         coupled_input = self.sigma_fun(coupling[0, :] + local_coupling * v6)
 
         # exc input to the excitatory interneurons
         derivative[0] = y1
         derivative[1] = (
-            self.Heke
+            Heke
             * (
-                self.gamma_1 * self.sigma_fun(v2 - v3)
-                + self.gamma_1T * (self.U + coupled_input)
+                gamma_1 * self.sigma_fun(v2 - v3)
+                + gamma_1T * (U + coupled_input)
             )
-            - self.ke_2 * y1
-            - self.keke * v1
+            - ke_2 * y1
+            - keke * v1
         )
         # exc input to the pyramidal cells
         derivative[2] = y2
         derivative[3] = (
-            self.Heke
+            Heke
             * (
-                self.gamma_2 * self.sigma_fun(v1)
-                + self.gamma_2T * (self.P + coupled_input)
+                gamma_2 * self.sigma_fun(v1)
+                + gamma_2T * (P + coupled_input)
             )
-            - self.ke_2 * y2
-            - self.keke * v2
+            - ke_2 * y2
+            - keke * v2
         )
         # inh input to the pyramidal cells
         derivative[4] = y3
         derivative[5] = (
-            self.Hiki * (self.gamma_4 * self.sigma_fun(v4 - v5))
-            - self.ki_2 * y3
-            - self.kiki * v3
+            Hiki * (gamma_4 * self.sigma_fun(v4 - v5))
+            - ki_2 * y3
+            - kiki * v3
         )
         derivative[6] = y4
         # exc input to the inhibitory interneurons
         derivative[7] = (
-            self.Heke
+            Heke
             * (
-                self.gamma_3 * self.sigma_fun(v2 - v3)
-                + self.gamma_3T * (self.Q + coupled_input)
+                gamma_3 * self.sigma_fun(v2 - v3)
+                + gamma_3T * (Q + coupled_input)
             )
-            - self.ke_2 * y4
-            - self.keke * v4
+            - ke_2 * y4
+            - keke * v4
         )
         derivative[8] = y5
         # inh input to the inhibitory interneurons
         derivative[9] = (
-            self.Hiki * (self.gamma_5 * self.sigma_fun(v4 - v5))
-            - self.ki_2 * y5
-            - self.kiki * v5
+            Hiki * (gamma_5 * self.sigma_fun(v4 - v5))
+            - ki_2 * y5
+            - kiki * v5
         )
         # aux variables (the sum gathering the postsynaptic inh & exc potentials)
         # pyramidal cells
@@ -760,9 +779,14 @@ class ZetterbergJansen(Model):
         # HACKERY: Hackery for exponential s that blow up.
         # Set to inf, so the result will be effectively zero.
         magic_exp_number = 709
-        temp = self.rho_1 * (self.rho_2 - sv)
+        sv_arr = numpy.asarray(sv)
+        ref = sv_arr[numpy.newaxis, ...] if sv_arr.ndim == 2 else sv_arr
+        rho_1 = self._promote_spatial_param(self.rho_1, ref)
+        rho_2 = self._promote_spatial_param(self.rho_2, ref)
+        e0 = self._promote_spatial_param(self.e0, ref)
+        temp = rho_1 * (rho_2 - sv_arr)
         temp = numpy.where(temp > magic_exp_number, numpy.inf, temp)
-        sigma_v = (2 * self.e0) / (1 + numpy.exp(temp))
+        sigma_v = (2 * e0) / (1 + numpy.exp(temp))
         return sigma_v
 
     def update_derived_parameters(self):

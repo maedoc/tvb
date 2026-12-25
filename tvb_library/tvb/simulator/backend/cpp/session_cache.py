@@ -98,6 +98,10 @@ def _hash_object(val: Any, seen: set) -> Any:
         return ("cycle", type(val).__qualname__, None)
     seen.add(oid)
     try:
+        if isinstance(val, np.random.RandomState):
+            return ("random_state", _hash_value(val.get_state(), seen))
+        if isinstance(val, np.random.Generator):
+            return ("generator_state", _hash_value(val.bit_generator.state, seen))
         t_names = getattr(type(val), "declarative_attrs", None)
         if t_names is not None:
             attrs = []
@@ -109,6 +113,8 @@ def _hash_object(val: Any, seen: set) -> Any:
                 if callable(aval):
                     continue
                 attrs.append((ks, _hash_value(aval, seen)))
+            if hasattr(val, "_eta"):
+                attrs.append(("_eta", _hash_value(getattr(val, "_eta"), seen)))
             return ("traits", type(val).__qualname__, tuple(attrs))
         obj_dict = getattr(val, "__dict__", None)
         if obj_dict is not None:
@@ -405,6 +411,15 @@ def _monitors_signature(monitors: Sequence[Any]) -> Tuple[Any, ...]:
                 m,
                 (
                     "variables_of_interest",
+                    "voi",
+                    "istep",
+                    "dt",
+                    "_period_in_steps",
+                    "_interim_istep",
+                    "hemodynamic_response_function",
+                    "_stock_sample_rate",
+                    "no_regions",
+                    "default_mask",
                     "gain",
                     "spatial_mean",
                     "spatial_mask",

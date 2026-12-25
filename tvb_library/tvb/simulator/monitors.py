@@ -106,8 +106,15 @@ class Monitor(HasTraits):
     def _config_dt(self, dt):
         self.dt = dt
         ratio = self.period / self.dt
-        self.istep = ReferenceBackend.iround(ratio)
-        if abs(ratio - self.istep) > 1e-6:
+        raw_istep = ReferenceBackend.iround(ratio)
+        self.istep = max(1, raw_istep)
+        if raw_istep < 1:
+            self.log.warning(
+                "%s period (%g ms) is smaller than dt (%g ms); "
+                "clamping istep from %d to 1 (effective period %g ms).",
+                type(self).__name__, self.period, self.dt, raw_istep, self.istep * self.dt,
+            )
+        elif abs(ratio - self.istep) > 1e-6:
             self.log.warning(
                 "%s period (%g ms) is not an integer multiple of dt (%g ms); "
                 "rounding istep from %.6g to %d (effective period %.6g ms).",

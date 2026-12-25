@@ -1601,10 +1601,11 @@ void exec_pid_fovea_polar(const uint32_t *a, std::vector<float> &arena) {
   }
 }
 
-/// @brief Execute `PID_CONN_KL`: elementwise diagonal Gaussian KL forward (`mode=0`) and `dmu`/`dlv` VJP (`mode=1`).
-/// @param a Push-constant words `[mode|ACC, omu, olv, omu0, olv0, oout_or_odout, odmu, odlv, n, bits(scale)]`.
+/// @brief Execute `PID_CONN_KL`: elementwise diagonal Gaussian KL forward (`mode=0`), `dmu`/`dlv` VJP (`mode=1`), and `dmu0`/`dlv0` VJP (`mode=2`).
+/// @param a Push-constant words `[mode|ACC, omu, olv, omu0, olv0, oout_or_odout, odmu_or_odmu0, odlv_or_odlv0, n, bits(scale)]`.
 /// @param arena Shared float32 `sim` arena buffer.
 /// @throws std::out_of_range If any active buffer slice exceeds @p arena.
+/// @throws std::invalid_argument If `(a[0] & 3u)` is not `0`, `1`, or `2`.
 void exec_pid_conn_kl(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t mode_acc = a[0];
   const uint32_t omu = a[1];
@@ -1616,8 +1617,11 @@ void exec_pid_conn_kl(const uint32_t *a, std::vector<float> &arena) {
   const uint32_t odlv = a[7];
   const uint32_t n = a[8];
   const float scale = bits_f(a[9]);
-  const uint32_t mode = mode_acc & 1u;
+  const uint32_t mode = mode_acc & 3u;
   const bool acc = (mode_acc & ACC) != 0u;
+  if (mode > 2u) {
+    throw std::invalid_argument("Unknown CONN_KL mode");
+  }
   if (n == 0u) return;
 
   check_range(omu, n, arena.size(), "PID_CONN_KL mu");
@@ -1641,7 +1645,7 @@ void exec_pid_conn_kl(const uint32_t *a, std::vector<float> &arena) {
       const float kl = scale * 0.5f * (expm1_minus_x_f32(d) + dmu_sq_term);
       write_or_acc(arena.data(), oout_or_odout + i, kl, acc);
     }
-  } else {
+  } else if (mode == 1u) {
     if (oout_or_odout != NO_BIAS) {
       check_range(oout_or_odout, n, arena.size(), "PID_CONN_KL dout");
     }
@@ -1665,6 +1669,37 @@ void exec_pid_conn_kl(const uint32_t *a, std::vector<float> &arena) {
       if (odlv != NO_BIAS) {
         write_or_acc(arena.data(), odlv + i,
                      w * 0.5f * std::expm1(lv - lv0), acc);
+      }
+    }
+  } else {
+    if (oout_or_odout != NO_BIAS) {
+      check_range(oout_or_odout, n, arena.size(), "PID_CONN_KL dout");
+    }
+    if (odmu != NO_BIAS) check_range(odmu, n, arena.size(), "PID_CONN_KL dmu0");
+    if (odlv != NO_BIAS) check_range(odlv, n, arena.size(), "PID_CONN_KL dlv0");
+    for (uint32_t i = 0u; i < n; ++i) {
+      const float mu = arena[omu + i];
+      const float lv = arena[olv + i];
+      const float mu0 = (omu0 != NO_BIAS) ? arena[omu0 + i] : 0.0f;
+      const float lv0 = (olv0 != NO_BIAS) ? arena[olv0 + i] : 0.0f;
+      const float dout = (oout_or_odout != NO_BIAS) ? arena[oout_or_odout + i] : 1.0f;
+      const float w = scale * dout;
+      const float dmu = mu - mu0;
+      const float inv_v0 = std::exp(-lv0);
+      if (odmu != NO_BIAS) {
+        const float grad_mu0 =
+            (dmu == 0.0f && std::isfinite(lv0) && std::isfinite(w))
+                ? 0.0f
+                : -(w * dmu * inv_v0);
+        write_or_acc(arena.data(), odmu + i, grad_mu0, acc);
+      }
+      if (odlv != NO_BIAS) {
+        const float dmu_sq_term =
+            (dmu == 0.0f && std::isfinite(lv0))
+                ? 0.0f
+                : (dmu * dmu * inv_v0);
+        write_or_acc(arena.data(), odlv + i,
+                     -0.5f * w * (std::expm1(lv - lv0) + dmu_sq_term), acc);
       }
     }
   }
@@ -3438,10 +3473,15 @@ DlTensor DlGraph::fovea_polar(const DlTensor &img, const DlTensor &gaze,
           img_ref, gaze_ref](DlGraph &g) {
         const DlTensor dy = y.grad();
         if (gaze.rg()) {
+          // One 64-thread workgroup per (b, coord) up to WebGPU maxComputeWorkgroupsPerDimension.
+          const uint32_t dgaze_tot = checked_u32(
+              std::min<uint64_t>(static_cast<uint64_t>(B) * 2ull, 65535ull) *
+                  64ull,
+              "fovea_polar dgaze");
           g.emit_(PID_FOVEA_POLAR,
                   {1u | ACC, *img_ref, *gaze_ref, dy.off(), g.g_(gaze).off(), B,
                    C, H_img, W_img, n_rr, fbits(r_max), fbits(alpha_r)},
-                  checked_u32(static_cast<uint64_t>(B) * 2ull, "fovea_polar dgaze"));
+                  dgaze_tot);
         }
         if (img.rg()) {
           g.emit_(PID_FOVEA_POLAR,
@@ -3453,7 +3493,7 @@ DlTensor DlGraph::fovea_polar(const DlTensor &img, const DlTensor &gaze,
   return y;
 }
 
-/// @brief Emit scaled elementwise diagonal Gaussian KL divergence and register `dmu` / `dlv` VJPs.
+/// @brief Emit scaled elementwise diagonal Gaussian KL divergence and register `dmu`/`dlv`/`dmu0`/`dlv0` VJPs.
 DlTensor DlGraph::conn_kl(const DlTensor &mu, const DlTensor &lv,
                           const DlTensor &mu0, const DlTensor &lv0, float scale,
                           const std::string &name) {
@@ -3461,7 +3501,7 @@ DlTensor DlGraph::conn_kl(const DlTensor &mu, const DlTensor &lv,
   if (lv.size() != n || mu0.size() != n || lv0.size() != n) {
     throw std::invalid_argument("conn_kl inputs must have matching sizes");
   }
-  const bool rg = mu.rg() || lv.rg();
+  const bool rg = mu.rg() || lv.rg() || mu0.rg() || lv0.rg();
   DlTensor y = tensor(mu.shape(), name, rg);
   emit_(PID_CONN_KL,
         {0u, mu.off(), lv.off(), mu0.off(), lv0.off(), y.off(), 0u, 0u, n,
@@ -3473,7 +3513,8 @@ DlTensor DlGraph::conn_kl(const DlTensor &mu, const DlTensor &lv,
   auto lv0_ref = rg ? save_for_bwd_(lv0) : std::make_shared<uint32_t>(lv0.off());
 
   nodes_.emplace_back(
-      y, [mu, lv, y, n, scale, mu_ref, lv_ref, mu0_ref, lv0_ref](DlGraph &g) {
+      y, [mu, lv, mu0, lv0, y, n, scale, mu_ref, lv_ref, mu0_ref,
+          lv0_ref](DlGraph &g) {
         if (mu.rg() || lv.rg()) {
           // 20-op GPU ABI invariant: allocate writable scratch when a branch lacks grad.
           const uint32_t odmu = mu.rg() ? g.g_(mu).off() : g.alloc_(n);
@@ -3481,6 +3522,14 @@ DlTensor DlGraph::conn_kl(const DlTensor &mu, const DlTensor &lv,
           g.emit_(PID_CONN_KL,
                   {1u | ACC, *mu_ref, *lv_ref, *mu0_ref, *lv0_ref,
                    y.grad().off(), odmu, odlv, n, fbits(scale)},
+                  n);
+        }
+        if (mu0.rg() || lv0.rg()) {
+          const uint32_t odmu0 = mu0.rg() ? g.g_(mu0).off() : g.alloc_(n);
+          const uint32_t odlv0 = lv0.rg() ? g.g_(lv0).off() : g.alloc_(n);
+          g.emit_(PID_CONN_KL,
+                  {2u | ACC, *mu_ref, *lv_ref, *mu0_ref, *lv0_ref,
+                   y.grad().off(), odmu0, odlv0, n, fbits(scale)},
                   n);
         }
       });
@@ -4078,8 +4127,9 @@ inline bool collect_cmd_sim_refs(const Cmd &cmd, bool in_post, size_t cmd_idx,
       return false;
     }
     case PID_CONN_KL: {
-      const uint32_t mode = a[0] & 1u, n = a[8];
+      const uint32_t mode = a[0] & 3u, n = a[8];
       const bool acc = (a[0] & ACC) != 0u;
+      if (mode > 2u) return false;
       if (n == 0u) return true;
       bool ok = add_sim_ref(refs, in_post, cmd_idx, 1u, a[1], n, true, false,
                             false) &&

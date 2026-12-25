@@ -473,46 +473,77 @@ class ZerlautAdaptationFirstOrder(Model):
         lc_E = local_coupling * E
         lc_I = local_coupling * I
 
+        p = self._promote_spatial_param
+        weight_noise = p(self.weight_noise, state_variables)
+        K_ext_e = p(self.K_ext_e, state_variables)
+        K_ext_i = p(self.K_ext_i, state_variables)
+        external_input_ex_ex = p(self.external_input_ex_ex, state_variables)
+        external_input_ex_in = p(self.external_input_ex_in, state_variables)
+        external_input_in_ex = p(self.external_input_in_ex, state_variables)
+        external_input_in_in = p(self.external_input_in_in, state_variables)
+        T = p(self.T, state_variables)
+        Q_e = p(self.Q_e, state_variables)
+        tau_e = p(self.tau_e, state_variables)
+        E_e = p(self.E_e, state_variables)
+        Q_i = p(self.Q_i, state_variables)
+        tau_i = p(self.tau_i, state_variables)
+        E_i = p(self.E_i, state_variables)
+        g_L = p(self.g_L, state_variables)
+        C_m = p(self.C_m, state_variables)
+        E_L_e = p(self.E_L_e, state_variables)
+        E_L_i = p(self.E_L_i, state_variables)
+        N_tot = p(self.N_tot, state_variables)
+        p_connect_e = p(self.p_connect_e, state_variables)
+        p_connect_i = p(self.p_connect_i, state_variables)
+        g = p(self.g, state_variables)
+        tau_w_e = p(self.tau_w_e, state_variables)
+        b_e = p(self.b_e, state_variables)
+        a_e = p(self.a_e, state_variables)
+        tau_w_i = p(self.tau_w_i, state_variables)
+        b_i = p(self.b_i, state_variables)
+        a_i = p(self.a_i, state_variables)
+        tau_OU = p(self.tau_OU, state_variables)
+
         # external firing rate
         # Note (BUG-V1-16): ZerlautAdaptationFirstOrder clips Fe_ext * K_ext_e < 0
         # *before* adding external_input_ex_ex / external_input_in_ex (matching
         # tvb_handwritten_dfuns.inc), whereas ZerlautAdaptationSecondOrder clips
         # *after* adding them. S_i is unused in ZerlautAdaptationFirstOrder.
-        Fe_ext = c_0 + lc_E + self.weight_noise * ou_drift
-        index_bad_input = numpy.where( Fe_ext*self.K_ext_e  < 0)
+        Fe_ext = c_0 + lc_E + weight_noise * ou_drift
+        index_bad_input = numpy.where( Fe_ext*K_ext_e  < 0)
         Fe_ext[index_bad_input] = 0.0
 
         Fi_ext = lc_I
 
         # Excitatory firing rate derivation
         derivative[0] = (self.TF_excitatory(
-            E, I, Fe_ext + self.external_input_ex_ex,
-                  Fi_ext + self.external_input_ex_in,
-            W_e) - E) / self.T
+            E, I, Fe_ext + external_input_ex_ex,
+                  Fi_ext + external_input_ex_in,
+            W_e) - E) / T
         # Inhibitory firing rate derivation
         derivative[1] = (self.TF_inhibitory(
-            E, I, Fe_ext + self.external_input_in_ex,
-                  Fi_ext + self.external_input_in_in,
-            W_i) - I) / self.T
+            E, I, Fe_ext + external_input_in_ex,
+                  Fi_ext + external_input_in_in,
+            W_i) - I) / T
         # Adaptation excitatory
         mu_V, sigma_V, T_V = self.get_fluct_regime_vars(
-            E, I, Fe_ext + self.external_input_ex_ex,
-                  Fi_ext + self.external_input_ex_in,
-            W_e, self.Q_e, self.tau_e, self.E_e,
-            self.Q_i, self.tau_i, self.E_i,
-            self.g_L, self.C_m, self.E_L_e, self.N_tot,self.p_connect_e,
-            self.p_connect_i, self.g, self.K_ext_e, self.K_ext_i)
-        derivative[2] = -W_e / self.tau_w_e + self.b_e * E + self.a_e * (mu_V - self.E_L_e) / self.tau_w_e
+            E, I, Fe_ext + external_input_ex_ex,
+                  Fi_ext + external_input_ex_in,
+            W_e, Q_e, tau_e, E_e,
+            Q_i, tau_i, E_i,
+            g_L, C_m, E_L_e, N_tot, p_connect_e,
+            p_connect_i, g, K_ext_e, K_ext_i)
+        derivative[2] = -W_e / tau_w_e + b_e * E + a_e * (mu_V - E_L_e) / tau_w_e
         # Adaptation inhibitory
         mu_V, sigma_V, T_V = self.get_fluct_regime_vars(
-            E, I, Fe_ext + self.external_input_in_ex,
-                  Fi_ext + self.external_input_in_in,
-            W_i, self.Q_e, self.tau_e, self.E_e,
-            self.Q_i, self.tau_i, self.E_i,
-            self.g_L, self.C_m, self.E_L_i, self.N_tot,self.p_connect_e,
-            self.p_connect_i, self.g, self.K_ext_e, self.K_ext_i)
-        derivative[3] = -W_i / self.tau_w_i + self.b_i * I + self.a_i * (mu_V - self.E_L_i) / self.tau_w_i
-        derivative[4] = -ou_drift/self.tau_OU
+            E, I, Fe_ext + external_input_in_ex,
+                  Fi_ext + external_input_in_in,
+            W_i, Q_e, tau_e, E_e,
+            Q_i, tau_i, E_i,
+            g_L, C_m, E_L_i, N_tot, p_connect_e,
+            p_connect_i, g, K_ext_e, K_ext_i)
+        derivative[3] = -W_i / tau_w_i + b_i * I + a_i * (mu_V - E_L_i) / tau_w_i
+        derivative[4] = -ou_drift/tau_OU
 
         return derivative
 
@@ -555,12 +586,19 @@ class ZerlautAdaptationFirstOrder(Model):
         :param g_L: optional leak conductance override (defaults to ``self.g_L``)
         :return: result of transfer function
         """
-        eff_gL = self.g_L if g_L is None else g_L
-        mu_V, sigma_V, T_V = self.get_fluct_regime_vars(fe, fi, fe_ext, fi_ext, W, self.Q_e, self.tau_e, self.E_e,
-                                                        self.Q_i, self.tau_i, self.E_i,
-                                                        eff_gL, self.C_m, E_L, self.N_tot,
-                                                        self.p_connect_e, self.p_connect_i, self.g, self.K_ext_e, self.K_ext_i)
-        V_thre = self.threshold_func(mu_V, sigma_V, T_V * eff_gL / self.C_m,
+        fe_arr = numpy.asarray(fe)
+        ref = fe_arr[numpy.newaxis, ...] if fe_arr.ndim == 2 else fe_arr
+        p = self._promote_spatial_param
+        eff_gL = p(self.g_L if g_L is None else g_L, ref)
+        C_m = p(self.C_m, ref)
+        mu_V, sigma_V, T_V = self.get_fluct_regime_vars(
+            fe, fi, fe_ext, fi_ext, W,
+            p(self.Q_e, ref), p(self.tau_e, ref), p(self.E_e, ref),
+            p(self.Q_i, ref), p(self.tau_i, ref), p(self.E_i, ref),
+            eff_gL, C_m, p(E_L, ref), p(self.N_tot, ref),
+            p(self.p_connect_e, ref), p(self.p_connect_i, ref),
+            p(self.g, ref), p(self.K_ext_e, ref), p(self.K_ext_i, ref))
+        V_thre = self.threshold_func(mu_V, sigma_V, T_V * eff_gL / C_m,
                                      P[0], P[1], P[2], P[3], P[4], P[5], P[6], P[7], P[8], P[9])
         V_thre *= 1e3  # the threshold need to be in mv and not in Volt
         f_out = self.estimate_firing_rate(mu_V, sigma_V, T_V, V_thre)
@@ -725,17 +763,31 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
         domain=Range(lo=0.0, hi=100.0, step=0.1),
         doc="""Optional inhibitory leak conductance [nS]; values <= 0.05 inherit ``g_L``.""")
 
-    def _effective_g_L_e(self):
-        return numpy.where(self.g_L_e > 0.05, self.g_L_e, self.g_L)
+    def _effective_g_L_e(self, state_variables=None):
+        g_L_e = self.g_L_e
+        g_L = self.g_L
+        if state_variables is not None:
+            g_L_e = self._promote_spatial_param(g_L_e, state_variables)
+            g_L = self._promote_spatial_param(g_L, state_variables)
+        return numpy.where(g_L_e > 0.05, g_L_e, g_L)
 
-    def _effective_g_L_i(self):
-        return numpy.where(self.g_L_i > 0.05, self.g_L_i, self.g_L)
+    def _effective_g_L_i(self, state_variables=None):
+        g_L_i = self.g_L_i
+        g_L = self.g_L
+        if state_variables is not None:
+            g_L_i = self._promote_spatial_param(g_L_i, state_variables)
+            g_L = self._promote_spatial_param(g_L, state_variables)
+        return numpy.where(g_L_i > 0.05, g_L_i, g_L)
 
     def TF_excitatory(self, fe, fi, fe_ext, fi_ext, W):
-        return self.TF(fe, fi, fe_ext, fi_ext, W, self.P_e, self.E_L_e, g_L=self._effective_g_L_e())
+        fe_arr = numpy.asarray(fe)
+        ref = fe_arr[numpy.newaxis, ...] if fe_arr.ndim == 2 else None
+        return self.TF(fe, fi, fe_ext, fi_ext, W, self.P_e, self.E_L_e, g_L=self._effective_g_L_e(ref))
 
     def TF_inhibitory(self, fe, fi, fe_ext, fi_ext, W):
-        return self.TF(fe, fi, fe_ext, fi_ext, W, self.P_i, self.E_L_i, g_L=self._effective_g_L_i())
+        fe_arr = numpy.asarray(fe)
+        ref = fe_arr[numpy.newaxis, ...] if fe_arr.ndim == 2 else None
+        return self.TF(fe, fi, fe_ext, fi_ext, W, self.P_i, self.E_L_i, g_L=self._effective_g_L_i(ref))
 
     #  Used for phase-plane axis ranges and to bound random initial() conditions.
     state_variable_range = Final(
@@ -826,8 +878,38 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
             \textrm{given OU is the Ornstein-Uhlenbeck process}.
         """
         # number of neurons
-        N_e = self.N_tot * (1 - self.g)
-        N_i = self.N_tot * self.g
+        p = self._promote_spatial_param
+        N_tot = p(self.N_tot, state_variables)
+        g = p(self.g, state_variables)
+        S_i = p(self.S_i, state_variables)
+        weight_noise = p(self.weight_noise, state_variables)
+        external_input_ex_ex = p(self.external_input_ex_ex, state_variables)
+        external_input_in_ex = p(self.external_input_in_ex, state_variables)
+        external_input_ex_in = p(self.external_input_ex_in, state_variables)
+        external_input_in_in = p(self.external_input_in_in, state_variables)
+        T = p(self.T, state_variables)
+        Q_e = p(self.Q_e, state_variables)
+        tau_e = p(self.tau_e, state_variables)
+        E_e = p(self.E_e, state_variables)
+        Q_i = p(self.Q_i, state_variables)
+        tau_i = p(self.tau_i, state_variables)
+        E_i = p(self.E_i, state_variables)
+        C_m = p(self.C_m, state_variables)
+        E_L_e = p(self.E_L_e, state_variables)
+        E_L_i = p(self.E_L_i, state_variables)
+        p_connect_e = p(self.p_connect_e, state_variables)
+        p_connect_i = p(self.p_connect_i, state_variables)
+        K_ext_e = p(self.K_ext_e, state_variables)
+        K_ext_i = p(self.K_ext_i, state_variables)
+        tau_w_e = p(self.tau_w_e, state_variables)
+        b_e = p(self.b_e, state_variables)
+        a_e = p(self.a_e, state_variables)
+        tau_w_i = p(self.tau_w_i, state_variables)
+        b_i = p(self.b_i, state_variables)
+        a_i = p(self.a_i, state_variables)
+        tau_OU = p(self.tau_OU, state_variables)
+        N_e = N_tot * (1 - g)
+        N_i = N_tot * g
         # state variable
         E = state_variables[0, :]
         I = state_variables[1, :]
@@ -850,16 +932,16 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
         # Note (BUG-V1-16): ZerlautAdaptationSecondOrder applies S_i and clips
         # negative external inputs *after* adding external_input_ex_ex / in_ex,
         # unlike ZerlautAdaptationFirstOrder (which ignores S_i and clips before).
-        E_input_excitatory = c_0 + lc_E + self.external_input_ex_ex + self.weight_noise * ou_drift
+        E_input_excitatory = c_0 + lc_E + external_input_ex_ex + weight_noise * ou_drift
         index_bad_input = numpy.where( E_input_excitatory < 0)
         E_input_excitatory[index_bad_input] = 0.0
 
-        E_input_inhibitory = self.S_i * c_0 + lc_E + self.external_input_in_ex + self.weight_noise * ou_drift
+        E_input_inhibitory = S_i * c_0 + lc_E + external_input_in_ex + weight_noise * ou_drift
         index_bad_input = numpy.where( E_input_inhibitory < 0)
         E_input_inhibitory[index_bad_input] = 0.0
 
-        I_input_excitatory = lc_I + self.external_input_ex_in
-        I_input_inhibitory = lc_I + self.external_input_in_in
+        I_input_excitatory = lc_I + external_input_ex_in
+        I_input_inhibitory = lc_I + external_input_in_in
 
         # Transfer function of excitatory and inhibitory neurons
         _TF_e = self.TF_excitatory(E, I, E_input_excitatory, I_input_excitatory, W_e)
@@ -918,24 +1000,24 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
                          + .5 * C_ei * _diff2_fe_fi(self.TF_excitatory, E, I, E_input_excitatory, I_input_excitatory, W_e)
                          + .5 * C_ei * _diff2_fi_fe(self.TF_excitatory, E, I, E_input_excitatory, I_input_excitatory, W_e)
                          + .5 * C_ii * _diff2_fi_fi_e(E, I, E_input_excitatory, I_input_excitatory, W_e)
-                         ) / self.T
+                         ) / T
         # Inhibitory firing rate derivation
         derivative[1] = (_TF_i - I
                          + .5 * C_ee * _diff2_fe_fe_i(E, I, E_input_inhibitory, I_input_inhibitory, W_i)
                          + .5 * C_ei * _diff2_fe_fi(self.TF_inhibitory, E, I, E_input_inhibitory, I_input_inhibitory, W_i)
                          + .5 * C_ei * _diff2_fi_fe(self.TF_inhibitory, E, I, E_input_inhibitory, I_input_inhibitory, W_i)
                          + .5 * C_ii * _diff2_fi_fi_i(E, I, E_input_inhibitory, I_input_inhibitory, W_i)
-                         ) / self.T
+                         ) / T
         # Covariance excitatory-excitatory derivation
         n_e_pos = N_e > 0.0
         safe_n_e = numpy.where(n_e_pos, N_e, 1.0)
-        shot_e = numpy.where(n_e_pos, _TF_e * (1. / self.T - _TF_e) / safe_n_e, 0.0)
+        shot_e = numpy.where(n_e_pos, _TF_e * (1. / T - _TF_e) / safe_n_e, 0.0)
         derivative[2] = (shot_e
                          + (_TF_e - E) ** 2
                          + 2. * C_ee * _diff_fe_TF_e
                          + 2. * C_ei * _diff_fi_TF_e
                          - 2. * C_ee
-                         ) / self.T
+                         ) / T
         # Covariance excitatory-inhibitory or inhibitory-excitatory derivation
         derivative[3] = ((_TF_e - E) * (_TF_i - I)
                          + C_ee * _diff_fe_TF_i
@@ -943,39 +1025,39 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
                          + C_ei * _diff_fi_TF_i
                          + C_ii * _diff_fi_TF_e
                          - 2. * C_ei
-                         ) / self.T
+                         ) / T
         # Covariance inhibitory-inhibitory derivation
         n_i_pos = N_i > 0.0
         safe_n_i = numpy.where(n_i_pos, N_i, 1.0)
-        shot_i = numpy.where(n_i_pos, _TF_i * (1. / self.T - _TF_i) / safe_n_i, 0.0)
+        shot_i = numpy.where(n_i_pos, _TF_i * (1. / T - _TF_i) / safe_n_i, 0.0)
         derivative[4] = (shot_i
                          + (_TF_i - I) ** 2
                          + 2. * C_ii * _diff_fi_TF_i
                          + 2. * C_ei * _diff_fe_TF_i
                          - 2. * C_ii
-                         ) / self.T
+                         ) / T
 
         # Adaptation excitatory
         mu_V, sigma_V, T_V = self.get_fluct_regime_vars(
             E, I,
             E_input_excitatory,
             I_input_excitatory,
-            W_e, self.Q_e, self.tau_e, self.E_e,
-            self.Q_i, self.tau_i, self.E_i,
-            self._effective_g_L_e(), self.C_m, self.E_L_e, self.N_tot,
-            self.p_connect_e, self.p_connect_i, self.g, self.K_ext_e, self.K_ext_i)
-        derivative[5] = -W_e / self.tau_w_e + self.b_e * E + self.a_e * (mu_V - self.E_L_e) / self.tau_w_e
+            W_e, Q_e, tau_e, E_e,
+            Q_i, tau_i, E_i,
+            self._effective_g_L_e(state_variables), C_m, E_L_e, N_tot,
+            p_connect_e, p_connect_i, g, K_ext_e, K_ext_i)
+        derivative[5] = -W_e / tau_w_e + b_e * E + a_e * (mu_V - E_L_e) / tau_w_e
 
         # Adaptation inhibitory
         mu_V, sigma_V, T_V = self.get_fluct_regime_vars(
             E, I,
             E_input_inhibitory,
             I_input_inhibitory,
-            W_i, self.Q_e, self.tau_e, self.E_e,
-            self.Q_i, self.tau_i, self.E_i,
-            self._effective_g_L_i(), self.C_m, self.E_L_i, self.N_tot,
-            self.p_connect_e, self.p_connect_i, self.g, self.K_ext_e, self.K_ext_i)
-        derivative[6] = -W_i / self.tau_w_i + self.b_i * I + self.a_i * (mu_V - self.E_L_i) / self.tau_w_i
+            W_i, Q_e, tau_e, E_e,
+            Q_i, tau_i, E_i,
+            self._effective_g_L_i(state_variables), C_m, E_L_i, N_tot,
+            p_connect_e, p_connect_i, g, K_ext_e, K_ext_i)
+        derivative[6] = -W_i / tau_w_i + b_i * I + a_i * (mu_V - E_L_i) / tau_w_i
 
-        derivative[7] = -ou_drift/self.tau_OU
+        derivative[7] = -ou_drift/tau_OU
         return derivative

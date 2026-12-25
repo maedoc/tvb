@@ -380,72 +380,103 @@ class EpileptorRestingState(Model):
         y = state_variables
         ydot = numpy.empty_like(state_variables)
 
+        p = self._promote_spatial_param
+        x0 = p(self.x0, y)
+        Iext_p = p(self.Iext, y)
+        Iext2 = p(self.Iext2, y)
+        a = p(self.a, y)
+        b = p(self.b, y)
+        slope = p(self.slope, y)
+        tt = p(self.tt, y)
+        Kvf = p(self.Kvf, y)
+        c = p(self.c, y)
+        d = p(self.d, y)
+        r = p(self.r, y)
+        Ks = p(self.Ks, y)
+        Kf = p(self.Kf, y)
+        aa = p(self.aa, y)
+        bb = p(self.bb, y)
+        tau = p(self.tau, y)
+        modification = p(self.modification, y)
+        tau_rs = p(self.tau_rs, y)
+        I_rs = p(self.I_rs, y)
+        a_rs = p(self.a_rs, y)
+        b_rs = p(self.b_rs, y)
+        d_rs = p(self.d_rs, y)
+        e_rs = p(self.e_rs, y)
+        f_rs = p(self.f_rs, y)
+        beta_rs = p(self.beta_rs, y)
+        alpha_rs = p(self.alpha_rs, y)
+        gamma_rs = p(self.gamma_rs, y)
+        K_rs = p(self.K_rs, y)
+        p_out = p(self.p, y)
+
         # long-range coupling
         c_pop1 = coupling[0]
         c_pop2 = coupling[1]
         c_pop3 = coupling[2]
 
         # short-range (local) coupling
-        Iext = self.Iext + local_coupling * y[0]
+        Iext = Iext_p + local_coupling * y[0]
         lc_1 = local_coupling * y[6]
 
         # Epileptor's equations:
         # population 1
-        if_ydot0 = -self.a * y[0] ** 2 + self.b * y[0]
-        else_ydot0 = self.slope - y[3] + 0.6 * (y[2] - 4.0) ** 2
-        ydot[0] = self.tt * (
+        if_ydot0 = -a * y[0] ** 2 + b * y[0]
+        else_ydot0 = slope - y[3] + 0.6 * (y[2] - 4.0) ** 2
+        ydot[0] = tt * (
             y[1]
             - y[2]
             + Iext
-            + self.Kvf * c_pop1
+            + Kvf * c_pop1
             + where(y[0] < 0.0, if_ydot0, else_ydot0) * y[0]
         )
-        ydot[1] = self.tt * (self.c - self.d * y[0] ** 2 - y[1])
+        ydot[1] = tt * (c - d * y[0] ** 2 - y[1])
 
         # energy
-        h = _epileptor_energy_h(y[0], y[2], self.x0, self.modification, where=where)
-        ydot[2] = self.tt * (self.r * (h - y[2] + self.Ks * c_pop1))
+        h = _epileptor_energy_h(y[0], y[2], x0, modification, where=where)
+        ydot[2] = tt * (r * (h - y[2] + Ks * c_pop1))
 
         # population 2
-        ydot[3] = self.tt * (
+        ydot[3] = tt * (
             -y[4]
             + y[3]
             - y[3] ** 3
-            + self.Iext2
-            + self.bb * y[5]
+            + Iext2
+            + bb * y[5]
             - 0.3 * (y[2] - 3.5)
-            + self.Kf * c_pop2
+            + Kf * c_pop2
         )
         if_ydot4 = 0
-        else_ydot4 = self.aa * (y[3] + 0.25)
-        ydot[4] = self.tt * (
-            (-y[4] + where(y[3] < -0.25, if_ydot4, else_ydot4)) / self.tau
+        else_ydot4 = aa * (y[3] + 0.25)
+        ydot[4] = tt * (
+            (-y[4] + where(y[3] < -0.25, if_ydot4, else_ydot4)) / tau
         )
 
         # filter
-        ydot[5] = self.tt * (-0.01 * (y[5] - 0.1 * y[0]))  # 0.01 = \gamma
+        ydot[5] = tt * (-0.01 * (y[5] - 0.1 * y[0]))  # 0.01 = \gamma
 
         # G2D's equations:
         ydot[6] = (
-            self.d_rs
-            * self.tau_rs
+            d_rs
+            * tau_rs
             * (
-                self.alpha_rs * y[7]
-                - self.f_rs * y[6] ** 3
-                + self.e_rs * y[6] ** 2
-                + self.gamma_rs * self.I_rs
-                + self.gamma_rs * self.K_rs * c_pop3
+                alpha_rs * y[7]
+                - f_rs * y[6] ** 3
+                + e_rs * y[6] ** 2
+                + gamma_rs * I_rs
+                + gamma_rs * K_rs * c_pop3
                 + lc_1
             )
         )
         ydot[7] = (
-            self.d_rs
-            * (self.a_rs + self.b_rs * y[6] - self.beta_rs * y[7])
-            / self.tau_rs
+            d_rs
+            * (a_rs + b_rs * y[6] - beta_rs * y[7])
+            / tau_rs
         )
 
         # output: LFP
-        self.output = self.p * (-y[0] + y[3]) + (1 - self.p) * y[6]
+        self.output = p_out * (-y[0] + y[3]) + (1 - p_out) * y[6]
 
         return ydot
 

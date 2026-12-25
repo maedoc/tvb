@@ -372,7 +372,10 @@ def calc_entropy(c, bins=20):
 def _entropy_of_bins(idxs):
     vals, counts = np.unique(idxs, return_counts=True)
     p = counts / counts.sum()
-    return -np.sum(p * np.log(p + 1e-15))
+    h = -float(np.sum(p * np.log(p + 1e-15)))
+    if not np.isfinite(h):
+        return np.nan
+    return h if h > 0.0 else 0.0
 
 
 # ------------------------------------------------------------------ #
@@ -472,33 +475,56 @@ def _psd_raw_from_spec(freqs, psd):
     return np.concatenate([frow, psd], axis=0)
 
 
-def _spectrum_stats_from_spec(freqs, psd):
+def _resolve_spec_band(freqs, lo, hi):
+    if lo is None and hi is None:
+        return freqs, np.arange(freqs.shape[0]), True
+    if lo is None or hi is None:
+        return freqs, np.arange(freqs.shape[0]), True
+    lo_f, hi_f = float(lo), float(hi)
+    if not (np.isfinite(lo_f) and np.isfinite(hi_f)) or lo_f > hi_f:
+        return freqs, np.empty(0, dtype=np.intp), False
+    from ..feature_schema import select_freq_band_mask
+    m = select_freq_band_mask(freqs, lo_f, hi_f)
+    sel = np.nonzero(m)[0] if m is not None else np.arange(freqs.shape[0])
+    return freqs, sel, sel.size > 0
+
+
+def _spectrum_stats_from_spec(freqs, psd, lo=None, hi=None):
     # weighted mean frequency, dominant freq, total power
     psd_clean, bad = _sanitize_series(psd)
-    total = np.nansum(psd_clean, axis=-1)
-    fmean = np.nansum(freqs * psd_clean, axis=-1) / np.where(total == 0, 1, total)
-    fpeak = freqs[np.argmax(psd_clean, axis=-1)]
+    freqs, sel, ok = _resolve_spec_band(freqs, lo, hi)
+    if not ok:
+        return np.full((3,) + psd_clean.shape[:-1], np.nan, dtype=np.float64)
+    p_s = psd_clean[..., sel]
+    f_s = freqs[sel]
+    total = np.nansum(p_s, axis=-1)
+    fmean = np.nansum(f_s * p_s, axis=-1) / np.where(total == 0, 1, total)
+    fpeak = f_s[np.argmax(p_s, axis=-1)]
     res = np.stack([fmean, fpeak.astype(np.float64), total], axis=0)
     return _mask_nonfinite(res, bad, component_axis=0)
 
 
 def _spectrum_auc_from_spec(freqs, psd, lo=None, hi=None):
     psd_clean, bad = _sanitize_series(psd)
-    if lo is not None and hi is not None:
-        m = (freqs >= lo - 1e-12) & (freqs <= hi + 1e-12)
-        res = np.nansum(psd_clean[..., m], axis=-1)
-    else:
-        res = np.nansum(psd_clean, axis=-1)
+    freqs, sel, ok = _resolve_spec_band(freqs, lo, hi)
+    if not ok:
+        return np.full(psd_clean.shape[:-1], np.nan, dtype=np.float64)
+    res = np.nansum(psd_clean[..., sel], axis=-1)
     return _mask_nonfinite(res, bad)
 
 
-def _spectrum_moments_from_spec(freqs, psd, order=4):
+def _spectrum_moments_from_spec(freqs, psd, order=4, lo=None, hi=None):
     psd_clean, bad = _sanitize_series(psd)
-    total = np.nansum(psd_clean, axis=-1, keepdims=True)
+    freqs, sel, ok = _resolve_spec_band(freqs, lo, hi)
+    if not ok:
+        return np.full((int(order) + 1,) + psd_clean.shape[:-1], np.nan, dtype=np.float64)
+    p_s = psd_clean[..., sel]
+    f_s = freqs[sel]
+    total = np.nansum(p_s, axis=-1, keepdims=True)
     denom = np.where(total == 0, 1.0, total)
     moments = [total[..., 0]]
     for k in range(1, int(order) + 1):
-        moments.append(np.nansum((freqs ** k) * psd_clean, axis=-1) / denom[..., 0])
+        moments.append(np.nansum((f_s ** k) * p_s, axis=-1) / denom[..., 0])
     res = np.stack(moments, axis=0)
     return _mask_nonfinite(res, bad, component_axis=0)
 
@@ -511,8 +537,10 @@ def psd_raw(ts, fs=1.0, indices=None):
     return _psd_raw_from_spec(freqs, psd)
 
 
-def spectrum_stats(ts, fs=1.0, indices=None):
-    return _spec_apply(_spectrum_stats_from_spec, ts, fs, indices)
+def spectrum_stats(ts, fs=1.0, indices=None, lo=None, hi=None):
+    return _spec_apply(
+        lambda freqs, psd: _spectrum_stats_from_spec(freqs, psd, lo=lo, hi=hi),
+        ts, fs, indices)
 
 
 def spectrum_auc(ts, fs=1.0, indices=None, lo=None, hi=None):
@@ -521,9 +549,9 @@ def spectrum_auc(ts, fs=1.0, indices=None, lo=None, hi=None):
         ts, fs, indices)
 
 
-def spectrum_moments(ts, fs=1.0, indices=None, order=4):
+def spectrum_moments(ts, fs=1.0, indices=None, order=4, lo=None, hi=None):
     return _spec_apply(
-        lambda freqs, psd: _spectrum_moments_from_spec(freqs, psd, order=order),
+        lambda freqs, psd: _spectrum_moments_from_spec(freqs, psd, order=order, lo=lo, hi=hi),
         ts, fs, indices)
 
 
@@ -825,17 +853,19 @@ def _fcd_summary_2d(mat_n_t, win_samples, step_samples):
         s = k * step_samples
         v = _fc_tril_matrix_2d(mat_n_t[:, s : s + win_samples])
         if not np.all(np.isfinite(v)):
-            return np.full(5, np.nan, dtype=np.float64)
+            continue
         mu_v = float(np.mean(v))
         dv = v - mu_v
         ss = float(np.sum(dv * dv))
         floor_ss = float(dv.size) * max(1e-30, 1e-26 * mu_v * mu_v)
         if not (ss > floor_ss and np.isfinite(ss)):
-            return np.full(5, np.nan, dtype=np.float64)
+            continue
         fc_vecs.append(dv / np.sqrt(ss))
+    if len(fc_vecs) < 2:
+        return np.full(5, np.nan, dtype=np.float64)
     fc_mat = np.stack(fc_vecs, axis=0)
     corr_mat = np.clip(fc_mat @ fc_mat.T, -1.0, 1.0)
-    li, lj = np.tril_indices(n_win, k=-1)
+    li, lj = np.tril_indices(len(fc_vecs), k=-1)
     vals = corr_mat[li, lj]
     mean_v = float(np.mean(vals))
     var_v = float(np.var(vals, ddof=0))
@@ -1265,10 +1295,10 @@ def _eval_cached_spectral(k: str, spec_cache, lo, hi, order: int):
     if k == "psd_raw":
         return _psd_raw_from_spec(freqs, psd)
     if k == "spectrum_stats":
-        return _spectrum_stats_from_spec(freqs, psd)
+        return _spectrum_stats_from_spec(freqs, psd, lo=lo, hi=hi)
     if k == "spectrum_auc":
         return _spectrum_auc_from_spec(freqs, psd, lo=lo, hi=hi)
-    return _spectrum_moments_from_spec(freqs, psd, order=order)
+    return _spectrum_moments_from_spec(freqs, psd, order=order, lo=lo, hi=hi)
 
 
 def _extract_ext_opts(params, lo, hi) -> dict:
@@ -1394,11 +1424,11 @@ def _eval_spectral_block(k: str, blk, opts: dict):
     bmask = select_freq_band_mask(freqs_w, opts["lo"], opts["hi"])
     sel = np.nonzero(bmask)[0] if bmask is not None else np.arange(freqs_w.shape[0])
     if k == "spectrum_stats":
-        return _spectrum_stats_from_spec(freqs_w, psd_w)
+        return _spectrum_stats_from_spec(freqs_w, psd_w, lo=opts["lo"], hi=opts["hi"])
     if k == "spectrum_auc":
         return _spectrum_auc_from_spec(freqs_w, psd_w, lo=opts["lo"], hi=opts["hi"])
     if k == "spectrum_moments":
-        return _spectrum_moments_from_spec(freqs_w, psd_w, order=opts["order"])
+        return _spectrum_moments_from_spec(freqs_w, psd_w, order=opts["order"], lo=opts["lo"], hi=opts["hi"])
     if k == "welch_psd":
         p_s = np.log(psd_w[..., sel] + 1e-12) if opts["welch_log"] else psd_w[..., sel]
         return np.moveaxis(p_s, -1, 0)
@@ -1407,12 +1437,24 @@ def _eval_spectral_block(k: str, blk, opts: dict):
     psd_clean, bad = _sanitize_series(psd_w)
     p_s, f_s = psd_clean[..., sel], freqs_w[sel]
     if k == "spectral_centroid":
+        max_full_p = np.max(psd_clean, axis=-1)
+        flat_floor = max_full_p * 1e-24
         tot = np.sum(p_s, axis=-1)
-        pos_tot = tot > 0.0
-        res = np.where(pos_tot, np.sum(f_s * p_s, axis=-1) / np.where(pos_tot, tot, 1.0), 0.0)
+        fsum = np.sum(f_s * p_s, axis=-1)
+        above_floor = tot > flat_floor
+        res = np.where(above_floor, fsum / np.where(above_floor, tot, 1.0), 0.0)
         return _mask_nonfinite(res, bad)
-    w_s = np.exp((p_s - np.max(p_s, axis=-1, keepdims=True)) / opts["soft_peak_temp"])
-    return _mask_nonfinite(np.sum(w_s * f_s, axis=-1) / np.sum(w_s, axis=-1), bad)
+    max_p = np.max(p_s, axis=-1, keepdims=True)
+    log_floor = np.maximum(max_p * 1e-12, sys.float_info.min)
+    p_pos = np.maximum(p_s, 0.0)
+    log_p = np.log(p_pos + log_floor)
+    log_max = np.log(np.maximum(max_p, 0.0) + log_floor)
+    w_s = np.exp((log_p - log_max) / opts["soft_peak_temp"])
+    w_sum = np.sum(w_s, axis=-1)
+    f_sum = np.sum(w_s * f_s, axis=-1)
+    pos_w = (w_sum > 0.0) & np.isfinite(f_sum)
+    res = np.where(pos_w, f_sum / np.where(pos_w, w_sum, 1.0), np.nan)
+    return _mask_nonfinite(res, bad)
 
 
 def _eval_coherence_block(k: str, blk, opts: dict):

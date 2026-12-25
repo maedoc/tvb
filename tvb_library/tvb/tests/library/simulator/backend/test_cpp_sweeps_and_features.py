@@ -857,20 +857,22 @@ def test_sweep_times_match_run_network(dt_val, exact_grid):
     cpp = CppBackend()
 
     cp_single = cpp.run_network(build(0.8), nstep)
-    cp_sw = cpp.sweep(build(), {"A.tau": taus}, nstep=nstep)
+    cp_sw = cpp.sweep(build(), {"A.tau": taus}, nstep=nstep, monitor="raw")
     cp_rs = cpp.run_sweep(
         build(), taus, nstep=nstep,
         sweep_descriptor=[{"type": "model", "subnet": "A", "param": "tau"}],
     )
     expected_times = np.arange(1, nstep + 1, dtype=np.float64) * float(np.float32(dt_val))
+    expected_tavg_times = expected_times - 0.5 * float(np.float32(dt_val))
 
-    np.testing.assert_array_equal(cp_sw.times, cp_single[0][0])
-    np.testing.assert_array_equal(cp_rs[0][0][0], cp_single[0][0])
-    assert cp_sw.times[0] == pytest.approx(dt_val, rel=1e-6)
+    np.testing.assert_array_equal(cp_sw.raw_times, cp_single[0][0])
+    np.testing.assert_allclose(cp_rs[0][0][0], expected_tavg_times, rtol=1e-6, atol=1e-7)
+    assert cp_sw.raw_times[0] == pytest.approx(dt_val, rel=1e-6)
     if exact_grid:
-        np.testing.assert_array_equal(cp_sw.times, expected_times)
+        np.testing.assert_array_equal(cp_sw.raw_times, expected_times)
+        np.testing.assert_array_equal(cp_rs[0][0][0], expected_tavg_times)
     else:
-        np.testing.assert_allclose(cp_sw.times, expected_times, rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(cp_sw.raw_times, expected_times, rtol=1e-6, atol=1e-7)
 
 
 _ONLINE_FEATURES = [
@@ -3641,7 +3643,7 @@ def test_sweep_result_raw_times_metadata():
     sw_raw = be.sweep(
         ns, pgrid, nstep=13, chunk_size=6, monitor="raw", initial_states=ics, width=1
     )
-    np.testing.assert_allclose(sw_raw.times, [0.35, 0.95, 1.3], atol=1e-5)
+    np.testing.assert_allclose(sw_raw.times, [0.3, 0.9, 1.25], atol=1e-5)
     assert sw_raw.raw_times is not None
     assert len(sw_raw.raw_times) == 13
     np.testing.assert_allclose(
@@ -3653,7 +3655,7 @@ def test_sweep_result_raw_times_metadata():
         ns, pgrid, nstep=13, chunk_size=6, monitor="subsample", monitor_period=2,
         initial_states=ics, width=1,
     )
-    np.testing.assert_allclose(sw_sub.times, [0.35, 0.95, 1.3], atol=1e-5)
+    np.testing.assert_allclose(sw_sub.times, [0.3, 0.9, 1.25], atol=1e-5)
     assert sw_sub.raw_times is not None
     assert len(sw_sub.raw_times) == 6
     np.testing.assert_allclose(

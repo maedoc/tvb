@@ -532,35 +532,68 @@ class LarterBreakspear(Model):
         V, W, Z = state_variables
         derivative = numpy.empty_like(state_variables)
         c_0 = coupling[0, :]
+        p = self._promote_spatial_param
+        TCa = p(self.TCa, state_variables)
+        d_Ca = p(self.d_Ca, state_variables)
+        TNa = p(self.TNa, state_variables)
+        d_Na = p(self.d_Na, state_variables)
+        TK = p(self.TK, state_variables)
+        d_K = p(self.d_K, state_variables)
+        QV_max = p(self.QV_max, state_variables)
+        VT = p(self.VT, state_variables)
+        d_V = p(self.d_V, state_variables)
+        QZ_max = p(self.QZ_max, state_variables)
+        ZT = p(self.ZT, state_variables)
+        d_Z = p(self.d_Z, state_variables)
+        t_scale = p(self.t_scale, state_variables)
+        gCa = p(self.gCa, state_variables)
+        C = p(self.C, state_variables)
+        rNMDA = p(self.rNMDA, state_variables)
+        aee = p(self.aee, state_variables)
+        VCa = p(self.VCa, state_variables)
+        gK = p(self.gK, state_variables)
+        VK = p(self.VK, state_variables)
+        gL = p(self.gL, state_variables)
+        VL = p(self.VL, state_variables)
+        gNa = p(self.gNa, state_variables)
+        VNa = p(self.VNa, state_variables)
+        aie = p(self.aie, state_variables)
+        ane = p(self.ane, state_variables)
+        Iext = p(self.Iext, state_variables)
+        phi = p(self.phi, state_variables)
+        tau_K = p(self.tau_K, state_variables)
+        b = p(self.b, state_variables)
+        ani = p(self.ani, state_variables)
+        aei = p(self.aei, state_variables)
         # relationship between membrane voltage and channel conductance
-        m_Ca = 0.5 * (1 + numpy.tanh((V - self.TCa) / self.d_Ca))
-        m_Na = 0.5 * (1 + numpy.tanh((V - self.TNa) / self.d_Na))
-        m_K = 0.5 * (1 + numpy.tanh((V - self.TK) / self.d_K))
+        m_Ca = 0.5 * (1 + numpy.tanh((V - TCa) / d_Ca))
+        m_Na = 0.5 * (1 + numpy.tanh((V - TNa) / d_Na))
+        m_K = 0.5 * (1 + numpy.tanh((V - TK) / d_K))
         # voltage to firing rate
-        QV = 0.5 * self.QV_max * (1 + numpy.tanh((V - self.VT) / self.d_V))
-        QZ = 0.5 * self.QZ_max * (1 + numpy.tanh((Z - self.ZT) / self.d_Z))
+        QV = 0.5 * QV_max * (1 + numpy.tanh((V - VT) / d_V))
+        QZ = 0.5 * QZ_max * (1 + numpy.tanh((Z - ZT) / d_Z))
         lc_0 = local_coupling * QV
-        derivative[0] = self.t_scale * (
+        derivative[0] = t_scale * (
             -(
-                self.gCa
-                + (1.0 - self.C) * (self.rNMDA * self.aee) * (QV + lc_0)
-                + self.C * self.rNMDA * self.aee * c_0
+                gCa
+                + (1.0 - C) * (rNMDA * aee) * (QV + lc_0)
+                + C * rNMDA * aee * c_0
             )
             * m_Ca
-            * (V - self.VCa)
-            - self.gK * W * (V - self.VK)
-            - self.gL * (V - self.VL)
+            * (V - VCa)
+            - gK * W * (V - VK)
+            - gL * (V - VL)
             - (
-                self.gNa * m_Na
-                + (1.0 - self.C) * self.aee * (QV + lc_0)
-                + self.C * self.aee * c_0
+                gNa * m_Na
+                + (1.0 - C) * aee * (QV + lc_0)
+                + C * aee * c_0
             )
-            * (V - self.VNa)
-            - self.aie * Z * QZ
-            + self.ane * self.Iext
+            * (V - VNa)
+            - aie * Z * QZ
+            + ane * Iext
         )
-        derivative[1] = self.t_scale * self.phi * (m_K - W) / self.tau_K
+        derivative[1] = t_scale * phi * (m_K - W) / tau_K
         derivative[2] = (
-            self.t_scale * self.b * (self.ani * self.Iext + self.aei * V * QV)
+            t_scale * b * (ani * Iext + aei * V * QV)
         )
         return derivative

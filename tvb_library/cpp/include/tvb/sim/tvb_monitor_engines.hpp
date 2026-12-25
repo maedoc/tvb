@@ -1297,6 +1297,13 @@ struct ProjectionMon {
 
       const auto &nsig = cm.obsnoise.nsig;
       const size_t nsig_sz = nsig.size();
+      if (nsig_sz != 0u && nsig_sz != 1u &&
+          nsig_sz != static_cast<size_t>(n_voi) &&
+          nsig_sz != static_cast<size_t>(n_sensors) &&
+          nsig_sz != out_elems) {
+        throw std::invalid_argument(
+            "ProjectionMon: obsnoise nsig size incompatible with (n_voi, n_sensors)");
+      }
       const bool is_mul = (cm.obsnoise.kind == NoiseKind::Multiplicative);
 
       for (int s = 0; s < n_sensors; ++s) {
@@ -1321,12 +1328,12 @@ struct ProjectionMon {
           double g = 1.0;
           if (nsig_sz == 1u) {
             g = std::sqrt(2.0 * std::max(0.0, static_cast<double>(nsig[0])));
-          } else if (nsig_sz == static_cast<size_t>(n_sensors)) {
-            g = std::sqrt(
-                2.0 * std::max(0.0, static_cast<double>(nsig[static_cast<size_t>(s)])));
           } else if (nsig_sz == static_cast<size_t>(n_voi)) {
             g = std::sqrt(
                 2.0 * std::max(0.0, static_cast<double>(nsig[static_cast<size_t>(v)])));
+          } else if (nsig_sz == static_cast<size_t>(n_sensors)) {
+            g = std::sqrt(
+                2.0 * std::max(0.0, static_cast<double>(nsig[static_cast<size_t>(s)])));
           } else if (nsig_sz == out_elems) {
             g = std::sqrt(2.0 * std::max(0.0, static_cast<double>(nsig[idx_vs])));
           }

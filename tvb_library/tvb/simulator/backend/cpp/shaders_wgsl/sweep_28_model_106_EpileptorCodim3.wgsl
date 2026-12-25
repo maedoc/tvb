@@ -51,10 +51,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let v_mu2: fp64_complex = c_mul(v_R, c_add(c_mul(v_E0, v_cos_z), c_mul(v_F0, v_sin_z)));
     let v_mu1: fp64_complex = c_mul(c_neg(v_R), c_add(c_mul(v_E1, v_cos_z), c_mul(v_F1, v_sin_z)));
     let v_nu: fp64_complex = c_mul(v_R, c_add(c_mul(v_E2, v_cos_z), c_mul(v_F2, v_sin_z)));
+    let v_half_mu1: fp64_complex = c_div(v_mu1, c_real_only(vec2<f32>(2.0, 0.0)));
     let v_disc: fp64_complex = c_sub(c_div(tvb_sq_c(v_mu1), c_real_only(vec2<f32>(4.0, 0.0))), c_div(tvb_cb_c(v_mu2), c_real_only(vec2<f32>(27.0, 0.0))));
     let v_sqrt_disc: fp64_complex = c_sqrt(c_add(v_disc, c_make(vec2<f32>(0.0, 0.0), vec2<f32>(0.0, 0.0))));
-    let v_q1: fp64_complex = c_pow_real(c_add(c_div(v_mu1, c_real_only(vec2<f32>(2.0, 0.0))), v_sqrt_disc), fp64_div(vec2<f32>(1.0, 0.0), vec2<f32>(3.0, 0.0)));
-    let v_q2: fp64_complex = c_pow_real(c_sub(c_div(v_mu1, c_real_only(vec2<f32>(2.0, 0.0))), v_sqrt_disc), fp64_div(vec2<f32>(1.0, 0.0), vec2<f32>(3.0, 0.0)));
+    let v_sd_real: fp64_complex = c_sel_cd(fp64_ge(c_real_val_c(v_disc), vec2<f32>(0.0, 0.0)), c_sqrt(v_disc), vec2<f32>(0.0, 0.0));
+    let v_q1: fp64_complex = c_sel_cc(fp64_ge(c_real_val_c(v_disc), vec2<f32>(0.0, 0.0)), c_cbrt(c_add(v_half_mu1, v_sd_real)), c_pow_real(c_add(v_half_mu1, v_sqrt_disc), fp64_div(vec2<f32>(1.0, 0.0), vec2<f32>(3.0, 0.0))));
+    let v_q2: fp64_complex = c_sel_cc(fp64_ge(c_real_val_c(v_disc), vec2<f32>(0.0, 0.0)), c_cbrt(c_sub(v_half_mu1, v_sd_real)), c_pow_real(c_sub(v_half_mu1, v_sqrt_disc), fp64_div(vec2<f32>(1.0, 0.0), vec2<f32>(3.0, 0.0))));
     let v_xs: fp64_complex = c_real_only(fp64_sel(fp64_eq(c_real_val_c(v_N), vec2<f32>(1.0, 0.0)), c_real_val_c(c_add(v_q1, v_q2)), fp64_sel(fp64_eq(c_real_val_c(v_N), vec2<f32>(2.0, 0.0)), fp64_sub(fp64_mul(fp64_neg(vec2<f32>(0.5, 0.0)), fp64_add(c_real_val_c(v_q1), c_real_val_c(v_q2))), fp64_mul(vec2<f32>(0.866025388, 1.55436251e-08), fp64_sub(c_imag_val_c(v_q1), c_imag_val_c(v_q2)))), fp64_add(fp64_mul(fp64_neg(vec2<f32>(0.5, 0.0)), fp64_add(c_real_val_c(v_q1), c_real_val_c(v_q2))), fp64_mul(vec2<f32>(0.866025388, 1.55436251e-08), fp64_sub(c_imag_val_c(v_q1), c_imag_val_c(v_q2)))))));
     let v_dist: fp64_complex = c_sqrt(c_add(tvb_sq_c(c_sub(v_x, v_xs)), tvb_sq_c(v_y)));
     sim_store_f32(dx_base + 0u * stride_sv + nb, fp64_to_float(c_real_val_c(c_neg(v_y))));

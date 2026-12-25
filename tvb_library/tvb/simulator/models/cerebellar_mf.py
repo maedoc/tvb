@@ -706,18 +706,15 @@ class CerebellarMF(Model):
             muV, sV, TvN, Vthre, Gl, Cm, alpha
         )
         diff = Vthre_a - muV_a
-        zero_tv = TvN_a <= 0.0
-        zero_sig = (~zero_tv) & (sV_a <= 0.0)
-        safe_tv = numpy.where(zero_tv, 1.0, TvN_a)
-        safe_sig = numpy.where(zero_tv | zero_sig, 1.0, sV_a)
+        is_nan = numpy.isnan(diff)
+        zero_tv = (~is_nan) & (TvN_a <= 0.0)
+        zero_sig = (~is_nan) & (~zero_tv) & (sV_a <= 0.0)
+        safe_tv = numpy.where(is_nan | zero_tv, 1.0, TvN_a)
+        safe_sig = numpy.where(is_nan | zero_tv | zero_sig, 1.0, sV_a)
         rate = 0.5 / safe_tv * Gl_a / Cm_a * _erfc(diff / (numpy.sqrt(2.0) * safe_sig)) * alpha_a
-        sat = numpy.where(
-            numpy.isnan(diff),
-            numpy.nan,
-            numpy.where(diff > 0.0, 0.0, numpy.where(diff < 0.0, 2.0, 1.0)),
-        )
+        sat = numpy.where(diff > 0.0, 0.0, numpy.where(diff < 0.0, 2.0, 1.0))
         step_rate = sat * (0.5 / safe_tv) * (Gl_a / Cm_a) * alpha_a
-        out = numpy.where(zero_tv, 0.0, numpy.where(zero_sig, step_rate, rate))
+        out = numpy.where(is_nan, numpy.nan, numpy.where(zero_tv, 0.0, numpy.where(zero_sig, step_rate, rate)))
         if (
             numpy.ndim(muV) == 0 and numpy.ndim(sV) == 0 and numpy.ndim(TvN) == 0
             and numpy.ndim(Vthre) == 0 and numpy.ndim(Gl) == 0 and numpy.ndim(Cm) == 0
@@ -752,7 +749,12 @@ class CerebellarMF(Model):
         # replicating the bug in parallel_crbl.py:583 / parallel_crbl_multimf_ww.py:820.
         # This makes GoC excitatory drive hyperpolarizing (toward -80 mV).
         legacy_ee = self._align_bool_flag(self.use_legacy_goc_e_e, fe)
-        ee = numpy.where(legacy_ee, self.E_i, self.E_e)
+        ref = fe[numpy.newaxis, ...] if numpy.ndim(fe) == 2 else numpy.asarray(fe)
+        ee = numpy.where(
+            legacy_ee,
+            self._promote_spatial_param(self.E_i, ref),
+            self._promote_spatial_param(self.E_e, ref),
+        )
         return self._TF_goc(fe, fi, fe_ext, fi_ext, W,
                             self.P_goc, self.Q_grc_goc, self.Q_goc_goc,
                             self.tau_grc_goc, self.tau_goc_goc,
@@ -780,29 +782,33 @@ class CerebellarMF(Model):
 
     def _TF(self, Fe, Fi, Fe_ext, Fi_ext, W, P, Q_e, Q_i,
             tau_e, tau_i, E_e, E_i, g_L, C_m, E_L, Ke, Ki, alpha):
+        ref = Fe[numpy.newaxis, ...] if numpy.ndim(Fe) == 2 else numpy.asarray(Fe)
+        p = self._promote_spatial_param
         mu_V, sigma_V, T_V, muGn = self._get_fluct_regime_vars(
             Fe, Fi, Fe_ext, Fi_ext, W,
-            Q_e, tau_e, E_e, Q_i, tau_i, E_i,
-            g_L, C_m, E_L, Ke, Ki)
+            p(Q_e, ref), p(tau_e, ref), p(E_e, ref), p(Q_i, ref), p(tau_i, ref), p(E_i, ref),
+            p(g_L, ref), p(C_m, ref), p(E_L, ref), p(Ke, ref), p(Ki, ref))
         V_thre = self._threshold_func(mu_V, sigma_V, T_V, muGn,
                                       P[0], P[1], P[2], P[3], P[4])
         V_thre *= 1.0e3
         return self._estimate_firing_rate(mu_V, sigma_V, T_V, V_thre,
-                                          g_L, C_m, alpha)
+                                          p(g_L, ref), p(C_m, ref), p(alpha, ref))
 
     def _TF_goc(self, Fe, Fi, Fe_ext, Fi_ext, W, P,
                 Qe_gr, Qi, Te_gr, Ti, Ee, Ei, Gl, Cm, El,
                 Ke_grc, Ki, Ke_ext, Qe_ext, Te_ext, alpha, Ki_ext=0.0):
+        ref = Fe[numpy.newaxis, ...] if numpy.ndim(Fe) == 2 else numpy.asarray(Fe)
+        p = self._promote_spatial_param
         mu_V, sigma_V, T_V, muGn = self._get_fluct_regime_vars_goc(
             Fe, Fi, Fe_ext, W,
-            Qe_gr, Te_gr, Ee, Qi, Ti, Ei,
-            Gl, Cm, El, Ke_grc, Ki,
-            Ke_ext, Qe_ext, Te_ext, Ki_ext)
+            p(Qe_gr, ref), p(Te_gr, ref), p(Ee, ref), p(Qi, ref), p(Ti, ref), p(Ei, ref),
+            p(Gl, ref), p(Cm, ref), p(El, ref), p(Ke_grc, ref), p(Ki, ref),
+            p(Ke_ext, ref), p(Qe_ext, ref), p(Te_ext, ref), p(Ki_ext, ref))
         V_thre = self._threshold_func(mu_V, sigma_V, T_V, muGn,
                                       P[0], P[1], P[2], P[3], P[4])
         V_thre *= 1.0e3
         return self._estimate_firing_rate(mu_V, sigma_V, T_V, V_thre,
-                                          Gl, Cm, alpha)
+                                          p(Gl, ref), p(Cm, ref), p(alpha, ref))
 
     # -----------------------------------------------------------------------
     # Main dfun
@@ -827,53 +833,69 @@ class CerebellarMF(Model):
         # In the multi-model (parallel_crbl_multimf_ww.py), c_mossy/c_parallel
         # arrive separately and all fractions are 1.0.
         # The frac_* and sub-fraction parameters allow matching either model.
-        fm = self.frac_mossy
-        fp = self.frac_parallel
+        p = self._promote_spatial_param
+        fm = p(self.frac_mossy, state_variables)
+        fp = p(self.frac_parallel, state_variables)
+        mf_to_grc = p(self.mf_to_grc, state_variables)
+        mf_to_goc = p(self.mf_to_goc, state_variables)
+        pf_to_goc = p(self.pf_to_goc, state_variables)
+        pf_to_mli = p(self.pf_to_mli, state_variables)
+        pf_to_pc = p(self.pf_to_pc, state_variables)
+        weight_noise = p(self.weight_noise, state_variables)
+        K_mossy_grc = p(self.K_mossy_grc, state_variables)
+        K_mossy_goc = p(self.K_mossy_goc, state_variables)
+        K_grc_mli = p(self.K_grc_mli, state_variables)
+        K_grc_pc = p(self.K_grc_pc, state_variables)
+        external_input_ex_ex = p(self.external_input_ex_ex, state_variables)
+        external_input_ex_in = p(self.external_input_ex_in, state_variables)
+        external_input_in_ex = p(self.external_input_in_ex, state_variables)
+        T = p(self.T, state_variables)
+        tau_OU = p(self.tau_OU, state_variables)
 
-        Fe_ext_tod1 = c_mossy * fm * self.mf_to_grc + self.weight_noise * noise
-        Fe_ext_tod2 = c_mossy * fm * self.mf_to_goc + c_parallel * fp * self.pf_to_goc + self.weight_noise * noise
+        Fe_ext_tod1 = c_mossy * fm * mf_to_grc + weight_noise * noise
+        Fe_ext_tod2 = c_mossy * fm * mf_to_goc + c_parallel * fp * pf_to_goc + weight_noise * noise
 
         add_nz = self._align_bool_flag(self.add_noise_mli_pc, noise)
-        noise_mli_pc = numpy.where(add_nz, self.weight_noise * noise, 0.0)
-        Fe_ext_tod3 = c_parallel * fp * self.pf_to_mli + noise_mli_pc
-        Fe_ext_tod4 = c_parallel * fp * self.pf_to_pc + noise_mli_pc
+        noise_mli_pc = numpy.where(add_nz, weight_noise * noise, 0.0)
+        Fe_ext_tod3 = c_parallel * fp * pf_to_mli + noise_mli_pc
+        Fe_ext_tod4 = c_parallel * fp * pf_to_pc + noise_mli_pc
 
         # Clamp negative inputs (matching monolithic behaviour)
-        idx = numpy.where(Fe_ext_tod1 * self.K_mossy_grc < 0)
+        idx = numpy.where(Fe_ext_tod1 * K_mossy_grc < 0)
         Fe_ext_tod1[idx] = 0.0
-        idx = numpy.where(Fe_ext_tod2 * self.K_mossy_goc < 0)
+        idx = numpy.where(Fe_ext_tod2 * K_mossy_goc < 0)
         Fe_ext_tod2[idx] = 0.0
-        idx = numpy.where(Fe_ext_tod3 * self.K_grc_mli < 0)
+        idx = numpy.where(Fe_ext_tod3 * K_grc_mli < 0)
         Fe_ext_tod3[idx] = 0.0
-        idx = numpy.where(Fe_ext_tod4 * self.K_grc_pc < 0)
+        idx = numpy.where(Fe_ext_tod4 * K_grc_pc < 0)
         Fe_ext_tod4[idx] = 0.0
 
         Fi_ext = 0.0
 
         # GrC — external_input_ex_ex drives GrC (mossy input)
         derivative[0] = (self.TF_excitatory_grc(
-            Fe_ext_tod1 + self.external_input_ex_ex,
+            Fe_ext_tod1 + external_input_ex_ex,
             d2, 0.0,
-            Fi_ext + self.external_input_ex_in, 0.0) - d1) / self.T
+            Fi_ext + external_input_ex_in, 0.0) - d1) / T
 
         # GoC — external_input_in_ex drives GoC (matches monolithic param name)
         derivative[1] = (self.TF_inhibitory_goc(
             d1, d2,
-            Fe_ext_tod2 + self.external_input_in_ex,
-            Fi_ext, 0.0) - d2) / self.T
+            Fe_ext_tod2 + external_input_in_ex,
+            Fi_ext, 0.0) - d2) / T
 
         # MLI
         derivative[2] = (self.TF_inhibitory_mli(
             d1, d3,
-            Fe_ext_tod3, Fi_ext, 0.0) - d3) / self.T
+            Fe_ext_tod3, Fi_ext, 0.0) - d3) / T
 
         # PC
         derivative[3] = (self.TF_inhibitory_pc(
             d1, d3,
-            Fe_ext_tod4, Fi_ext, 0.0) - d4) / self.T
+            Fe_ext_tod4, Fi_ext, 0.0) - d4) / T
 
         # OU noise
-        derivative[4] = -noise / self.tau_OU
+        derivative[4] = -noise / tau_OU
 
         return derivative
 

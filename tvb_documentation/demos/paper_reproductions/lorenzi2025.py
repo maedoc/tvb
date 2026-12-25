@@ -130,8 +130,8 @@ class DecoWongWangDualChannelExpr(models.Model):
             ("I_i", "W_i * I_o + J_N * S_e - S_i + lam * G * J_N * c_tot"),
             ("x_e", "a_e * I_e - b_e"),
             ("x_i", "a_i * I_i - b_i"),
-            ("r_e", "where(abs(x_e) < 1e-6, 1.0 / d_e, x_e / (1.0 - exp(-d_e * x_e)))"),
-            ("r_i", "where(abs(x_i) < 1e-6, 1.0 / d_i, x_i / (1.0 - exp(-d_i * x_i)))"),
+            ("r_e", "where(abs(d_e * x_e) < 1e-5, 1.0 / d_e + 0.5 * x_e, x_e / (1.0 - exp(-d_e * x_e)))"),
+            ("r_i", "where(abs(d_i * x_i) < 1e-5, 1.0 / d_i + 0.5 * x_i, x_i / (1.0 - exp(-d_i * x_i)))"),
         )
     )
     state_variable_dfuns = Final(
@@ -156,10 +156,14 @@ class DecoWongWangDualChannelExpr(models.Model):
         x_e = self.a_e * I_e - self.b_e
         x_i = self.a_i * I_i - self.b_i
         r_e = np.where(
-            np.abs(x_e) < 1e-6, 1.0 / self.d_e, x_e / (1.0 - np.exp(-self.d_e * x_e))
+            np.abs(self.d_e * x_e) < 1e-5,
+            1.0 / self.d_e + 0.5 * x_e,
+            x_e / (1.0 - np.exp(-self.d_e * x_e)),
         )
         r_i = np.where(
-            np.abs(x_i) < 1e-6, 1.0 / self.d_i, x_i / (1.0 - np.exp(-self.d_i * x_i))
+            np.abs(self.d_i * x_i) < 1e-5,
+            1.0 / self.d_i + 0.5 * x_i,
+            x_i / (1.0 - np.exp(-self.d_i * x_i)),
         )
         dS_e = -S_e / self.tau_e + (1.0 - S_e) * self.gamma_e * r_e
         dS_i = -S_i / self.tau_i + self.gamma_i * r_i

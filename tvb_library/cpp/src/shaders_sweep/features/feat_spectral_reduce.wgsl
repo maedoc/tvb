@@ -115,63 +115,108 @@ fn main(
         continue;
       }
 
+      let bad_band: bool = has_band &&
+                           (!fp64_isfinite(band_lo) || !fp64_isfinite(band_hi) ||
+                            fp64_gt(band_lo, band_hi));
+      if (bad_band) {
+        if (fc == 22u) {
+          for (var c: u32 = 0u; c < 3u; c += 1u) {
+            out_store_fp64(out_off + ((row * 3u + c) * n_series + e) * 2u, nan_v);
+          }
+        } else if (fc == 23u) {
+          out_store_fp64(out_off + (row * n_series + e) * 2u, nan_v);
+        } else {
+          let nc: u32 = param0 + 1u;
+          for (var c: u32 = 0u; c < nc; c += 1u) {
+            out_store_fp64(out_off + ((row * nc + c) * n_series + e) * 2u, nan_v);
+          }
+        }
+        continue;
+      }
+
       if (fc == 23u) {  // spectrum_auc
         var sum_p: fp64 = FP64_ZERO;
+        var matched: u32 = 0u;
         for (var k: u32 = 0u; k < n_freq; k += 1u) {
           let fk: fp64 = st_fp64(freqs_off + k * 2u);
           if (!has_band || (fp64_ge(fk, band_lo_tol) && fp64_le(fk, band_hi_tol))) {
             sum_p = fp64_add(sum_p, mf_fp64(sp_off + k * 2u));
+            matched += 1u;
           }
         }
-        out_store_fp64(out_off + (row * n_series + e) * 2u, sum_p);
+        out_store_fp64(out_off + (row * n_series + e) * 2u,
+                       select(nan_v, sum_p, matched > 0u));
       } else if (fc == 22u) {  // spectrum_stats: [fmean, fpeak, total]
         var total_p: fp64 = FP64_ZERO;
         var fp_sum: fp64 = FP64_ZERO;
-        var best_p: fp64 = mf_fp64(sp_off);
-        var fpeak: fp64 = st_fp64(freqs_off);
+        var best_p: fp64 = FP64_ZERO;
+        var fpeak: fp64 = FP64_ZERO;
+        var matched: u32 = 0u;
         for (var k: u32 = 0u; k < n_freq; k += 1u) {
-          let pk: fp64 = mf_fp64(sp_off + k * 2u);
           let fk: fp64 = st_fp64(freqs_off + k * 2u);
-          total_p = fp64_add(total_p, pk);
-          fp_sum = fp64_fma(fk, pk, fp_sum);
-          if (k > 0u && fp64_gt(pk, best_p)) {
-            best_p = pk;
-            fpeak = fk;
+          if (!has_band || (fp64_ge(fk, band_lo_tol) && fp64_le(fk, band_hi_tol))) {
+            let pk: fp64 = mf_fp64(sp_off + k * 2u);
+            total_p = fp64_add(total_p, pk);
+            fp_sum = fp64_fma(fk, pk, fp_sum);
+            if (matched == 0u || fp64_gt(pk, best_p)) {
+              best_p = pk;
+              fpeak = fk;
+            }
+            matched += 1u;
           }
         }
-        var fmean: fp64 = FP64_ZERO;
-        if (!fp64_eq(total_p, FP64_ZERO)) {
-          fmean = fp64_div(fp_sum, total_p);
+        if (matched == 0u) {
+          for (var c: u32 = 0u; c < 3u; c += 1u) {
+            out_store_fp64(out_off + ((row * 3u + c) * n_series + e) * 2u, nan_v);
+          }
+        } else {
+          var fmean: fp64 = FP64_ZERO;
+          if (!fp64_eq(total_p, FP64_ZERO)) {
+            fmean = fp64_div(fp_sum, total_p);
+          }
+          out_store_fp64(out_off + ((row * 3u + 0u) * n_series + e) * 2u, fmean);
+          out_store_fp64(out_off + ((row * 3u + 1u) * n_series + e) * 2u, fpeak);
+          out_store_fp64(out_off + ((row * 3u + 2u) * n_series + e) * 2u, total_p);
         }
-        out_store_fp64(out_off + ((row * 3u + 0u) * n_series + e) * 2u, fmean);
-        out_store_fp64(out_off + ((row * 3u + 1u) * n_series + e) * 2u, fpeak);
-        out_store_fp64(out_off + ((row * 3u + 2u) * n_series + e) * 2u, total_p);
       } else {  // 24: spectrum_moments
         let ord: u32 = param0;
         let nc: u32 = ord + 1u;
         var total_p: fp64 = FP64_ZERO;
+        var matched: u32 = 0u;
         for (var k: u32 = 0u; k < n_freq; k += 1u) {
-          total_p = fp64_add(total_p, mf_fp64(sp_off + k * 2u));
+          let fk: fp64 = st_fp64(freqs_off + k * 2u);
+          if (!has_band || (fp64_ge(fk, band_lo_tol) && fp64_le(fk, band_hi_tol))) {
+            total_p = fp64_add(total_p, mf_fp64(sp_off + k * 2u));
+            matched += 1u;
+          }
         }
-        out_store_fp64(out_off + ((row * nc + 0u) * n_series + e) * 2u, total_p);
-        let zero_tot: bool = fp64_eq(total_p, FP64_ZERO);
-        for (var m: u32 = 1u; m <= ord; m += 1u) {
-          if (zero_tot) {
-            out_store_fp64(out_off + ((row * nc + m) * n_series + e) * 2u, FP64_ZERO);
-            continue;
+        if (matched == 0u) {
+          for (var c: u32 = 0u; c < nc; c += 1u) {
+            out_store_fp64(out_off + ((row * nc + c) * n_series + e) * 2u, nan_v);
           }
-          var m_acc: fp64 = FP64_ZERO;
-          for (var k: u32 = 0u; k < n_freq; k += 1u) {
-            let fk: fp64 = st_fp64(freqs_off + k * 2u);
-            let pk: fp64 = mf_fp64(sp_off + k * 2u);
-            var fpow: fp64 = FP64_ONE;
-            for (var p: u32 = 0u; p < m; p += 1u) {
-              fpow = fp64_mul(fpow, fk);
+        } else {
+          out_store_fp64(out_off + ((row * nc + 0u) * n_series + e) * 2u, total_p);
+          let zero_tot: bool = fp64_eq(total_p, FP64_ZERO);
+          for (var m: u32 = 1u; m <= ord; m += 1u) {
+            if (zero_tot) {
+              out_store_fp64(out_off + ((row * nc + m) * n_series + e) * 2u, FP64_ZERO);
+              continue;
             }
-            m_acc = fp64_fma(fpow, pk, m_acc);
+            var m_acc: fp64 = FP64_ZERO;
+            for (var k: u32 = 0u; k < n_freq; k += 1u) {
+              let fk: fp64 = st_fp64(freqs_off + k * 2u);
+              if (!has_band || (fp64_ge(fk, band_lo_tol) && fp64_le(fk, band_hi_tol))) {
+                let pk: fp64 = mf_fp64(sp_off + k * 2u);
+                var fpow: fp64 = FP64_ONE;
+                for (var p: u32 = 0u; p < m; p += 1u) {
+                  fpow = fp64_mul(fpow, fk);
+                }
+                m_acc = fp64_fma(fpow, pk, m_acc);
+              }
+            }
+            out_store_fp64(out_off + ((row * nc + m) * n_series + e) * 2u,
+                           fp64_div(m_acc, total_p));
           }
-          out_store_fp64(out_off + ((row * nc + m) * n_series + e) * 2u,
-                         fp64_div(m_acc, total_p));
         }
       }
     }

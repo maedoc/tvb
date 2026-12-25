@@ -535,6 +535,8 @@ def _resolve_balloon_params(
             raise ValueError(f"Balloon-Windkessel {p_name} must be finite and > 0, got {p_val}.")
     if float(cfg["V0"]) >= 1.0:
         raise ValueError(f"Balloon-Windkessel V0 must be in (0, 1), got {cfg['V0']}.")
+    if float(cfg["alpha"]) > 1.0:
+        raise ValueError(f"Balloon-Windkessel alpha must be in (0, 1], got {cfg['alpha']}.")
     k1, k2, k3 = _compute_readout_coeffs(cfg)
     cfg["k1"], cfg["k2"], cfg["k3"] = float(k1), float(k2), float(k3)
     return cfg
@@ -618,8 +620,11 @@ def _run_bw_numpy(x_3d, h, n_sub, drive_scale, cfg, integrator):
     half_h = 0.5 * h
     h6 = h / 6.0
 
+    valid = numpy.ones((n_b, n_nodes), dtype=bool)
     for t_idx in range(n_t):
         u = float(drive_scale) * x_3d[:, t_idx, :]
+        if not use_rk4:
+            valid &= numpy.isfinite(u)
         for _ in range(n_sub):
             if use_rk4:
                 s, f, v, q = _bw_rk4_step(
@@ -627,43 +632,78 @@ def _run_bw_numpy(x_3d, h, n_sub, drive_scale, cfg, integrator):
                     kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex,
                 )
             else:
-                ds, df, dv, dq = _bw_deriv(
-                    s, f, v, q, u, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex
+                with numpy.errstate(over="ignore", invalid="ignore"):
+                    ds, df, dv, dq = _bw_deriv(
+                        s, f, v, q, u, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex
+                    )
+                    s_n = s + h * ds
+                    f_n = f + h * df
+                    v_n = v + h * dv
+                    q_n = q + h * dq
+                valid &= (
+                    numpy.isfinite(s_n)
+                    & numpy.isfinite(f_n)
+                    & numpy.isfinite(v_n)
+                    & numpy.isfinite(q_n)
                 )
-                s = s + h * ds
-                f = _clamp_inplace(f + h * df, 1e-3, 50.0)
-                v = _clamp_inplace(v + h * dv, 1e-3, 50.0)
-                q = _clamp_inplace(q + h * dq, 0.0, 50.0)
+                s = numpy.where(valid, s_n, numpy.nan)
+                f = numpy.where(valid, _clamp_inplace(f_n, 1e-3, 50.0), numpy.nan)
+                v = numpy.where(valid, _clamp_inplace(v_n, 1e-3, 50.0), numpy.nan)
+                q = numpy.where(valid, _clamp_inplace(q_n, 0.0, 50.0), numpy.nan)
         bold[:, t_idx, :] = v0 * (k1 * (1.0 - q) + k2 * (1.0 - q / v) + k3 * (1.0 - v))
     return bold
 
 
+def _bw_valid_state(s, f, v, q):
+    return (
+        numpy.isfinite(s)
+        & numpy.isfinite(f) & (f > 0.0)
+        & numpy.isfinite(v) & (v > 0.0)
+        & numpy.isfinite(q) & (q > 0.0)
+    )
+
+
 def _bw_rk4_step(s, f, v, q, u, h, half_h, h6, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex):
-    """Single clamped RK4 substep for the Balloon-Windkessel ODEs."""
-    k1s, k1f, k1v, k1q = _bw_deriv(s, f, v, q, u, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex)
-    f2 = _clamp_inplace(f + half_h * k1f, 1e-3, 50.0)
-    v2 = _clamp_inplace(v + half_h * k1v, 1e-3, 50.0)
-    q2 = _clamp_inplace(q + half_h * k1q, 0.0, 50.0)
-    k2s, k2f, k2v, k2q = _bw_deriv(
-        s + half_h * k1s, f2, v2, q2, u, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex
+    """Single unclamped RK4 substep matching C++ ``bw_eval_batch_rk4``.
+
+    Elements leaving the positive domain (``f, v, q <= 0`` or non-finite state)
+    become ``NaN`` rather than being silently clipped.
+    """
+    valid = _bw_valid_state(s, f, v, q) & numpy.isfinite(u)
+
+    def _safe_deriv(ss, ff, vv, qq, mask):
+        s_in = numpy.where(mask, ss, 0.0)
+        f_in = numpy.where(mask, ff, 1.0)
+        v_in = numpy.where(mask, vv, 1.0)
+        q_in = numpy.where(mask, qq, 1.0)
+        u_in = numpy.where(mask, u, 0.0)
+        return _bw_deriv(
+            s_in, f_in, v_in, q_in, u_in,
+            kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex,
+        )
+
+    with numpy.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        k1s, k1f, k1v, k1q = _safe_deriv(s, f, v, q, valid)
+        s2, f2, v2, q2 = s + half_h * k1s, f + half_h * k1f, v + half_h * k1v, q + half_h * k1q
+        valid = valid & _bw_valid_state(s2, f2, v2, q2)
+        k2s, k2f, k2v, k2q = _safe_deriv(s2, f2, v2, q2, valid)
+        s3, f3, v3, q3 = s + half_h * k2s, f + half_h * k2f, v + half_h * k2v, q + half_h * k2q
+        valid = valid & _bw_valid_state(s3, f3, v3, q3)
+        k3s, k3f, k3v, k3q = _safe_deriv(s3, f3, v3, q3, valid)
+        s4, f4, v4, q4 = s + h * k3s, f + h * k3f, v + h * k3v, q + h * k3q
+        valid = valid & _bw_valid_state(s4, f4, v4, q4)
+        k4s, k4f, k4v, k4q = _safe_deriv(s4, f4, v4, q4, valid)
+        s_new = s + h6 * (k1s + 2.0 * (k2s + k3s) + k4s)
+        f_new = f + h6 * (k1f + 2.0 * (k2f + k3f) + k4f)
+        v_new = v + h6 * (k1v + 2.0 * (k2v + k3v) + k4v)
+        q_new = q + h6 * (k1q + 2.0 * (k2q + k3q) + k4q)
+        valid = valid & _bw_valid_state(s_new, f_new, v_new, q_new)
+    return (
+        numpy.where(valid, s_new, numpy.nan),
+        numpy.where(valid, f_new, numpy.nan),
+        numpy.where(valid, v_new, numpy.nan),
+        numpy.where(valid, q_new, numpy.nan),
     )
-    f3 = _clamp_inplace(f + half_h * k2f, 1e-3, 50.0)
-    v3 = _clamp_inplace(v + half_h * k2v, 1e-3, 50.0)
-    q3 = _clamp_inplace(q + half_h * k2q, 0.0, 50.0)
-    k3s, k3f, k3v, k3q = _bw_deriv(
-        s + half_h * k2s, f3, v3, q3, u, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex
-    )
-    f4 = _clamp_inplace(f + h * k3f, 1e-3, 50.0)
-    v4 = _clamp_inplace(v + h * k3v, 1e-3, 50.0)
-    q4 = _clamp_inplace(q + h * k3q, 0.0, 50.0)
-    k4s, k4f, k4v, k4q = _bw_deriv(
-        s + h * k3s, f4, v4, q4, u, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex
-    )
-    s_new = s + h6 * (k1s + 2.0 * (k2s + k3s) + k4s)
-    f_new = _clamp_inplace(f + h6 * (k1f + 2.0 * (k2f + k3f) + k4f), 1e-3, 50.0)
-    v_new = _clamp_inplace(v + h6 * (k1v + 2.0 * (k2v + k3v) + k4v), 1e-3, 50.0)
-    q_new = _clamp_inplace(q + h6 * (k1q + 2.0 * (k2q + k3q) + k4q), 0.0, 50.0)
-    return s_new, f_new, v_new, q_new
 
 
 def _resample_bold_linear(times_ms, bold_3d, tr_ms):
@@ -772,8 +812,9 @@ def apply_balloon_windkessel(
         Stephan (2007) define **multiplicative rates** ``kappa=0.65 s^-1``
         (``tau_s~1.538 s``) and ``gamma=0.41 s^-1`` (``tau_f~2.439 s``).
     integrator : {"clamped_euler", "rk4"}, default="clamped_euler"
-        Time-stepping scheme. Both clamp ``f, v`` to ``[1e-3, 50.0]`` and ``q``
-        to ``[0.0, 50.0]`` to prevent overflow/NaN.
+        Time-stepping scheme. ``"clamped_euler"`` clamps ``f, v`` to ``[1e-3, 50.0]``
+        and ``q`` to ``[0.0, 50.0]``; ``"rk4"`` is unclamped (matching C++
+        ``bw_eval_batch_rk4``) and returns ``NaN`` if states leave the positive domain.
     tau_s, tau_f : float, optional
         Decay/feedback **denominators** in seconds (mutually exclusive with ``kappa, gamma``).
     kappa, gamma : float, optional

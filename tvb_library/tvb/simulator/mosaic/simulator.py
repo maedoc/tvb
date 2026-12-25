@@ -286,8 +286,23 @@ class Simulator(t.HasTraits):
             num_nodes = sum([sn.nnodes for sn in self.nets.subnets])
         for monitor in self.monitors:
             if hasattr(monitor, "_config_stock"):
-                if hasattr(monitor, "compute_hrf") and monitor._interim_istep is None:
-                    monitor.compute_hrf()
+                if hasattr(monitor, "compute_hrf"):
+                    needs_hrf = monitor._interim_istep is None
+                    if not needs_hrf and getattr(monitor, "dt", None) is not None:
+                        dt_val = float(monitor.dt)
+                        if dt_val > 0.0:
+                            sr = float(getattr(monitor, "_stock_sample_rate", 2.0 ** -2))
+                            exp_istep = max(1, int(round((1.0 / sr) / dt_val)))
+                            exp_period = float(exp_istep) * dt_val
+                            needs_hrf = (
+                                int(monitor._interim_istep) != exp_istep
+                                or getattr(monitor, "_interim_period", None) != exp_period
+                            )
+                            if not needs_hrf and getattr(monitor, "hrf_length", None) is not None:
+                                exp_steps = int(np.ceil((1.0 / exp_period) * float(monitor.hrf_length)))
+                                needs_hrf = getattr(monitor, "_stock_steps", None) != exp_steps
+                    if needs_hrf:
+                        monitor.compute_hrf()
                 vois = getattr(monitor, "variables_of_interest", None)
                 n_mon_vois = len(vois) if vois is not None else total_vois
                 # NetworkSet.observe(flat=True) sums across modes to size 1.

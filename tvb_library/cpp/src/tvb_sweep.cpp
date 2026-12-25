@@ -789,6 +789,21 @@ static void plan_sweep_features(
     }
 
     if (pre.has_welch) {
+      // First pass: find the maximum effective segment length across all
+      // windows so shorter windows are zero-padded to the shared master FFT
+      // grid, matching init_spectral_and_stft_plans in tvb_features.cpp.
+      int max_welch_nfft = 0;
+      for (int wi = 0; wi < pre.n_windows; ++wi) {
+        const int T_w = win_counts[static_cast<size_t>(wi)];
+        if (T_w <= 0) continue;
+        const int eff_np = tvb::detail::resolve_welch_window(
+                               T_w, cfg.feature_params.welch_nperseg,
+                               cfg.feature_params.welch_noverlap)
+                               .first;
+        if (eff_np > max_welch_nfft) {
+          max_welch_nfft = eff_np;
+        }
+      }
       int max_nf = 0;
       int max_nsel = 0;
       std::vector<double> freqs_w;
@@ -797,7 +812,7 @@ static void plan_sweep_features(
         if (T_w > 0) {
           tvb::detail::WelchPlan wp;
           wp.init(T_w, cfg.feature_params.fs, cfg.feature_params.welch_nperseg,
-                  cfg.feature_params.welch_noverlap);
+                  cfg.feature_params.welch_noverlap, max_welch_nfft);
           if (wp.n_freq > max_nf) {
             max_nf = wp.n_freq;
             freqs_w = wp.freqs;

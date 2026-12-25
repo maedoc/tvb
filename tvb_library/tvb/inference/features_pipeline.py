@@ -603,7 +603,7 @@ class FeaturePipeline(ReprHTMLMixin):
         mkey = ent["monitor"]
         keys = self._entry_lookup_keys(entry_idx, ent)
         allow_sole = mkey is None and len(self._entries) == 1
-        for src in (explicit_fs, self.fs, self.monitor_fs or None):
+        for src in (explicit_fs, self.fs):
             val = self._lookup_fs_source(src, keys, allow_sole)
             if val is not None:
                 return val
@@ -615,6 +615,9 @@ class FeaturePipeline(ReprHTMLMixin):
                 inferred = float(infer_fs_hz_from_times_ms(t_1d, default_fs=np.nan))
                 if np.isfinite(inferred) and inferred > 0.0:
                     return inferred
+        mon_val = self._lookup_fs_source(self.monitor_fs or None, keys, allow_sole)
+        if mon_val is not None:
+            return mon_val
         warnings.warn(
             f"FeaturePipeline._resolve_fs_for_entry: no sampling rate found for entry "
             f"{entry_idx} (monitor={mkey!r}); falling back to default fs=1000.0 Hz. "
@@ -1365,7 +1368,15 @@ class FeaturePipeline(ReprHTMLMixin):
                 )
             )
         if resolved_mon_fs:
-            self.monitor_fs.update(resolved_mon_fs)
+            for k, v in resolved_mon_fs.items():
+                if k in self.monitor_fs:
+                    continue
+                if isinstance(k, int) and str(k) in self.monitor_fs:
+                    self.monitor_fs[k] = float(self.monitor_fs[str(k)])
+                elif isinstance(k, str) and k.isdigit() and int(k) in self.monitor_fs:
+                    self.monitor_fs[k] = float(self.monitor_fs[int(k)])
+                else:
+                    self.monitor_fs[k] = v
         return specs
 
     @staticmethod

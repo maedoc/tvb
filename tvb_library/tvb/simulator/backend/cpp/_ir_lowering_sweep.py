@@ -1882,7 +1882,8 @@ def _lower_single_mosaic_legacy_sweep_mon(
         mon_obj, profile=prof_enum, scope=scope, subnet_idx=si_idx, mode_reduction=mon_mode_red,
         dt_fallback=(dt0 if use_mc else dt_fb), rng_mode=eff_rng_mode, subnet_hint=sn_hint,
     )
-    spec.mosaic_legacy_timestamps = True
+    if spec.sample_mode == ir.SampleMode.Point:
+        spec.mosaic_legacy_timestamps = True
     if use_mc:
         spec.use_master_clock = True
     tail_kinds = (ir.MonitorKind.TemporalAverage, ir.MonitorKind.AfferentCouplingTemporalAverage)

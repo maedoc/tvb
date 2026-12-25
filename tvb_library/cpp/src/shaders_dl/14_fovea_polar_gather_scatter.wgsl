@@ -62,9 +62,13 @@ fn img_sample_zero(base: u32, iy: i32, ix: i32, H_img: u32, W_img: u32) -> f32 {
   return 0.0;
 }
 
+var<workgroup> wg_sum: array<f32, 64>;
+
 @compute @workgroup_size(64, 1, 1)
 fn main(
   @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(workgroup_id) wgid: vec3<u32>,
+  @builtin(local_invocation_index) lid: u32,
   @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
   let mode_acc = pc.v0.x;
@@ -138,18 +142,25 @@ fn main(
   }
 
   if (mode == 1u) {
-    // d_gaze: total = B * 2u (zero atomics)
-    for (var tid: u32 = gid.x; tid < total; tid += step_g) {
+    // d_gaze: cooperative 64-thread workgroup reduction per (b, coord) with zero atomics.
+    // Works for both legacy total = B * 2u and parallel total = min(B * 2u, 65535u) * 64u.
+    let B = pc.v1.y;
+    let n_out = B * 2u;
+    let n_km = n_rings * n_rays;
+    for (var tid: u32 = wgid.x; tid < n_out; tid += nwg.x) {
       let b = tid >> 1u;
       let coord = tid & 1u;
       let dscale = select(w_scale, h_scale, coord != 0u);
       let gx = S(ogaze + b * 2u);
       let gy = S(ogaze + b * 2u + 1u);
 
-      var sum_g: f32 = 0.0;
-      for (var k: u32 = 0u; k < n_rings; k += 1u) {
-        let r_k = fovea_radius(k, n_rings, r_max, alpha_r);
-        for (var m: u32 = 0u; m < n_rays; m += 1u) {
+      var local_sum: f32 = 0.0;
+      if (n_km >= 64u) {
+        // Parallelize across polar samples (k, m) and reuse trig/bilinear weights across C.
+        for (var km: u32 = lid; km < n_km; km += 64u) {
+          let k = km / n_rays;
+          let m = km - k * n_rays;
+          let r_k = fovea_radius(k, n_rings, r_max, alpha_r);
           let d = fovea_dir(m, n_rays, two_pi);
           let sx = gx + r_k * d.x;
           let sy = gy + r_k * d.y;
@@ -164,7 +175,6 @@ fn main(
             let iy1 = iy0 + 1;
             let wx = px - fx;
             let wy = py - fy;
-
             for (var c: u32 = 0u; c < C; c += 1u) {
               let plane = oimg + (b * C + c) * H_img * W_img;
               let v00 = img_sample_zero(plane, iy0, ix0, H_img, W_img);
@@ -177,12 +187,66 @@ fn main(
                 coord != 0u
               );
               let dout = S(oout + ((b * C + c) * n_rings + k) * n_rays + m);
-              sum_g += dout * d_p * dscale;
+              local_sum += dout * d_p * dscale;
             }
           }
         }
+      } else {
+        // Small polar grid: parallelize across flattened (c, k, m) to saturate workgroup.
+        let n_kmc = n_km * C;
+        for (var idx: u32 = lid; idx < n_kmc; idx += 64u) {
+          let m = idx % n_rays;
+          let t1 = idx / n_rays;
+          let k = t1 % n_rings;
+          let c = t1 / n_rings;
+          let r_k = fovea_radius(k, n_rings, r_max, alpha_r);
+          let d = fovea_dir(m, n_rays, two_pi);
+          let sx = gx + r_k * d.x;
+          let sy = gy + r_k * d.y;
+          let px = (sx + 1.0) * w_scale;
+          let py = (sy + 1.0) * h_scale;
+          if (px > -1.0 && px < fw && py > -1.0 && py < fh) {
+            let fx = floor(px);
+            let fy = floor(py);
+            let ix0 = i32(fx);
+            let iy0 = i32(fy);
+            let ix1 = ix0 + 1;
+            let iy1 = iy0 + 1;
+            let wx = px - fx;
+            let wy = py - fy;
+            let plane = oimg + (b * C + c) * H_img * W_img;
+            let v00 = img_sample_zero(plane, iy0, ix0, H_img, W_img);
+            let v01 = img_sample_zero(plane, iy0, ix1, H_img, W_img);
+            let v10 = img_sample_zero(plane, iy1, ix0, H_img, W_img);
+            let v11 = img_sample_zero(plane, iy1, ix1, H_img, W_img);
+            let d_p = select(
+              (1.0 - wy) * (v01 - v00) + wy * (v11 - v10),
+              (1.0 - wx) * (v10 - v00) + wx * (v11 - v01),
+              coord != 0u
+            );
+            let dout = S(oout + ((b * C + c) * n_rings + k) * n_rays + m);
+            local_sum += dout * d_p * dscale;
+          }
+        }
       }
-      W_acc(odest + tid, sum_g, acc);
+
+      wg_sum[lid] = local_sum;
+      workgroupBarrier();
+      var stride: u32 = 32u;
+      loop {
+        if (stride == 0u) {
+          break;
+        }
+        if (lid < stride) {
+          wg_sum[lid] += wg_sum[lid + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+      }
+      if (lid == 0u) {
+        W_acc(odest + tid, wg_sum[0], acc);
+      }
+      workgroupBarrier();
     }
     return;
   }

@@ -125,8 +125,8 @@ struct FeatureOptions {
   int fcd_p_order = 2;
 
   // Regularization & feature loss tuning
-  /// Per-feature numerical epsilon override (`1e-12` vs `1e-6` default).
-  std::optional<double> eps;  // per-feature default when unset (1e-12 vs 1e-6)
+  /// Per-feature numerical epsilon override (`1e-12` default).
+  std::optional<double> eps;  // per-feature default when unset (1e-12)
   /// Huber loss transition delta.
   double loss_delta = 1.0;
   /// Loss kernel epsilon override.
@@ -184,7 +184,7 @@ struct TrajectoryTargetSpec {
   /// Phase weight for `LossKind::EnvelopePhase`.
   double w_phase = 1.0;
   /// Numerical smoothing epsilon.
-  double eps = 1e-6;
+  double eps = 1e-12;
   /// Optional variable-of-interest slice index.
   std::optional<int64_t> voi;
   /// Optional mode slice index.

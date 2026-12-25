@@ -264,10 +264,14 @@ def test_epileptor_codim3_origin_guard_and_arc_derived():
     mu2 = p[0, 1] * (p[0, 7] * np.cos(z0) + p[0, 10] * np.sin(z0))
     mu1 = -p[0, 1] * (p[0, 8] * np.cos(z0) + p[0, 11] * np.sin(z0))
     disc = mu1 * mu1 / 4.0 - mu2 * mu2 * mu2 / 27.0
-    sq = np.sqrt(disc + 0j)
-    q1 = (mu1 / 2.0 + sq) ** (1.0 / 3.0)
-    q2 = (mu1 / 2.0 - sq) ** (1.0 / 3.0)
-    xs = float(np.real(q1 + q2))  # N=1
+    if disc >= 0.0:
+        sd = float(np.sqrt(disc))
+        xs = float(np.cbrt(mu1 / 2.0 + sd) + np.cbrt(mu1 / 2.0 - sd))  # N=1
+    else:
+        sq = np.sqrt(disc + 0j)
+        q1 = (mu1 / 2.0 + sq) ** (1.0 / 3.0)
+        q2 = (mu1 / 2.0 - sq) ** (1.0 / 3.0)
+        xs = float(np.real(q1 + q2))  # N=1
     x[0, 0, 0] = xs
     x[1, 0, 0] = 0.0
     res = ir.eval_model_jacobian("EpileptorCodim3", x, c, p, wrt="both", dtype="float64")

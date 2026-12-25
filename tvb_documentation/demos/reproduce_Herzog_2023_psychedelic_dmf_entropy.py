@@ -37,7 +37,7 @@
 # | **Entropy estimator** | Gamma differential entropy (MLE) | Exact Gamma differential entropy (moment-matched) |
 # | **Parameter sweep** | MATLAB Bayesian optimization | **`20-pt × 120 s` Vulkan sweep with joint `derived={"dmf.J_i": ...}` vs. `cpu-openmp`** |
 #
-# > **Scale & pooling notes**: We average `4` distinct C++ `noise_seed`s × `300 s` per condition (sampled at `10 ms` after `20%` burn-in, leaving `120 TRs` for `[0.01, 0.1]` Hz filtering and `30 TR` FCD windows matching the empirical pipeline) vs. 1000 × 510 s in the paper's cluster run. We pool only the upper triangle of each empirical FCD matrix (excluding diagonal `1.0`s), which is statistically cleaner than the MATLAB script's full flattened `this_fcd(:)`. Note also that TVB integrates in `ms` (`tau_e = 100 ms`), so `nsig = 5e-5` yields `sqrt(2 D dt_ms) = 0.01` per 1 ms step matching `fastdmf`; in seconds-unit Euler–Maruyama `0.01 * sqrt(0.001)` would be `31.6×` smaller.
+# > **Scale & pooling notes**: We average `4` distinct C++ `noise_seed`s × `300 s` per condition (sampled at `10 ms` after `20%` neural burn-in = `120 TRs`, then trimming `10 TRs` of Balloon-Windkessel HRF startup transient to leave `110 TRs` for `[0.01, 0.1]` Hz filtering and `30 TR` FCD windows matching the empirical pipeline) vs. 1000 × 510 s in the paper's cluster run. We pool only the upper triangle of each empirical FCD matrix (excluding diagonal `1.0`s), which is statistically cleaner than the MATLAB script's full flattened `this_fcd(:)`. Note also that TVB integrates in `ms` (`tau_e = 100 ms`), so `nsig = 5e-5` yields `sqrt(2 D dt_ms) = 0.01` per 1 ms step matching `fastdmf`; in seconds-unit Euler–Maruyama `0.01 * sqrt(0.001)` would be `31.6×` smaller.
 
 # %% [markdown]
 # ## 1. Connectome, 5-HT2A Receptor Map & AAL-90 Alignment Inspection
@@ -118,7 +118,7 @@ print(
 # %% [markdown]
 # ## 4. Regional Differential Entropy & 5-HT2A vs. Shuffled Null (`G = 2.4, w_gain = 0.024`)
 #
-# Using Herzog et al. (2023) Fig. 2/3 parameters (`G = 2.4`, `w_gain = 0.024` from `fitting_dmf_to_rest_lsd.m:389-392`), we run `4` distinct C++ `noise_seed`s × `300 s` per condition (**Baseline**, **empirical 5-HT2A gain**, and **shuffled 5-HT2A null**). Each `240 s` post-burn-in segment (`120 TRs` at `TR = 2 s`) spans multiple cycles of `flp = 0.01 Hz` and matches the empirical `30-TR` FCD window size (`compute_sw_fcd` + `fcd_ks_distance`).
+# Using Herzog et al. (2023) Fig. 2/3 parameters (`G = 2.4`, `w_gain = 0.024` from `fitting_dmf_to_rest_lsd.m:389-392`), we run `4` distinct C++ `noise_seed`s × `300 s` per condition (**Baseline**, **empirical 5-HT2A gain**, and **shuffled 5-HT2A null**). Each `240 s` post-burn-in segment (`120 TRs` at `TR = 2 s`, `110 TRs` after trimming `10 TRs` of Balloon HRF startup transient) spans multiple cycles of `flp = 0.01 Hz` and matches the empirical `30-TR` FCD window size (`compute_sw_fcd` + `fcd_ks_distance`).
 
 # %%
 exp_res = h23.run_5ht2a_entropy_experiment(

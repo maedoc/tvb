@@ -361,9 +361,16 @@ def compute_cbgt_spectral_summary(
     ts_pair.configure()
     spec = node_coherence.calculate_cross_coherence(ts_pair, nfft=512)
     coh_12 = np.asarray(spec.array_data[:, 0, 1, 0, 0], dtype=np.float64)
-    cf = np.asarray(spec.frequency, dtype=np.float64) * 1000.0
+    # node_coherence.calculate_cross_coherence already returns the frequency axis in Hz.
+    cf = np.asarray(spec.frequency, dtype=np.float64)
     cmask = (cf >= 13.0) & (cf <= 30.0)
-    beta_coh = float(np.mean(coh_12[cmask])) if np.any(cmask) else 0.0
+    if not np.any(cmask):
+        raise ValueError(
+            f"Beta mask 13-30 Hz matched no coherence bins "
+            f"(frequency axis {cf.min():.6g}-{cf.max():.6g} Hz, {cf.size} bins); "
+            "refusing to report a hard-coded 0.0 beta coherence."
+        )
+    beta_coh = float(np.mean(coh_12[cmask]))
     return {
         "freqs": freqs,
         "psd_stn": psd_stn,

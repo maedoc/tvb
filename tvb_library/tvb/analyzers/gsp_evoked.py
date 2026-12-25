@@ -78,6 +78,8 @@ def compute_structural_decoupling_index(
         raise ValueError("timeseries must be a 2D array")
     sc_sym = 0.5 * (np.maximum(sc, 0.0) + np.maximum(sc.T, 0.0))
     np.fill_diagonal(sc_sym, 0.0)
+    if isinstance(time_axis, (bool, np.bool_)) or not isinstance(time_axis, (int, np.integer)) or time_axis not in (0, 1):
+        raise ValueError(f"time_axis must be 0 or 1, got {time_axis!r}.")
     x_nt = ts.T if time_axis == 0 else ts
     if x_nt.shape[0] != sc_sym.shape[0]:
         raise ValueError(
@@ -155,7 +157,13 @@ def compute_structural_decoupling_index(
     x_high = eigvecs[:, cut:] @ coeffs[cut:, :]
     low_norm_w = np.linalg.norm(x_low, axis=1)
     high_norm_w = np.linalg.norm(x_high, axis=1)
-    sdi = high_norm_w / np.maximum(low_norm_w, 1e-12)
+    isolated = sc_sym.sum(axis=1) <= 0.0
+    low_pos = low_norm_w > 1e-12
+    sdi = np.where(
+        isolated & (~low_pos),
+        np.nan,
+        high_norm_w / np.maximum(low_norm_w, 1e-12),
+    )
     low_norm = low_norm_w * x_scale
     high_norm = high_norm_w * x_scale
     with np.errstate(over="ignore", invalid="ignore"):

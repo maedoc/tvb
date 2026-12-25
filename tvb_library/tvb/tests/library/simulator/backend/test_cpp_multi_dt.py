@@ -1628,7 +1628,7 @@ def test_multidt_sweep_dividing_tails_afferent_and_mismatched_grids():
             ns, {"fast.gamma": np.array([-0.1, -0.2], dtype=np.float32)},
             nstep=13, chunk_size=6, initial_states=x0, width=1,
         )
-        np.testing.assert_allclose(sw.times, [0.35, 0.95, 1.30], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(sw.times, [0.3, 0.9, 1.25], rtol=1e-5, atol=1e-5)
         assert sw.tavg["fast"].shape == (2, 3, 1, 1, 1)
         assert sw.tavg["slow"].shape == (2, 3, 1, 1, 1)
         # First 6 master ticks: [1.0, 1.0, 0.85, 0.85, 0.85, 0.7225] -> mean = 0.87875

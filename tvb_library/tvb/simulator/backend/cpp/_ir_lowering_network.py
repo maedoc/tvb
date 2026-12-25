@@ -3823,16 +3823,24 @@ def _lower_mosaic_single_stim(st, sn, model_info, n_nodes: int, dt0: float, nste
     stim_target, target_indices = _resolve_mosaic_stim_target(st, sn, model_info)
     temporal_eq_obj = getattr(pat, "temporal", None)
     if _is_stock_analytic_temporal_equation(temporal_eq_obj):
+        eq_err = _validate_classic_equation_params(
+            temporal_eq_obj,
+            label=f"Mosaic stimulus {sn.name!r}.temporal",
+        )
+        if eq_err is not None:
+            raise NotImplementedError(eq_err)
         return ir.StimSpec(
             target=stim_target, target_indices=target_indices,
             spatial_weights=spatial, discrete_temporal=np.zeros(0, dtype=np.float32),
             continuous_time=False, use_analytic_temporal=True,
             temporal_eq=_lower_equation(temporal_eq_obj), stim_dt=dt0, stim_t0=0.0,
         )
-    if nstep is not None:
+    if nstep is not None and int(nstep) > 0:
         total_steps = int(nstep)
     elif getattr(st, "time", None) is not None and len(st.time) > 0:
         total_steps = max(0, len(st.time) - 1)
+    elif nstep is not None:
+        total_steps = max(0, int(nstep))
     else:
         raise ValueError("nstep must be provided to lower mosaic stimuli without preconfigured time.")
     t_grid = np.arange(0, total_steps + 1, dtype=np.float64) * dt0
@@ -3996,18 +4004,38 @@ def _needs_cvar_resolve(raw_cvar) -> bool:
     return isinstance(raw_cvar, (list, tuple, np.ndarray)) and any(isinstance(v, (str, np.str_)) for v in np.atleast_1d(raw_cvar))
 
 
+def _data_is_readonly(obj) -> bool:
+    if isinstance(obj, np.ndarray):
+        return not obj.flags.writeable
+    data = getattr(obj, "data", None)
+    if isinstance(data, np.ndarray):
+        if data.flags.writeable:
+            return False
+    elif isinstance(data, memoryview):
+        if not data.readonly:
+            return False
+    else:
+        return False
+    for attr in ("indices", "indptr", "row", "col"):
+        arr = getattr(obj, attr, None)
+        if isinstance(arr, np.ndarray) and arr.flags.writeable:
+            return False
+        if isinstance(arr, memoryview) and not arr.readonly:
+            return False
+    return True
+
+
 def _mosaic_proj_csr_sig(p) -> Optional[tuple]:
     w = getattr(p, "weights", None)
     if w is None:
         return None
     l_obj = getattr(p, "lengths", None)
     d_obj = getattr(p, "idelays", None)
-    w_data = getattr(w, "data", None)
-    if w_data is None or w_data.flags.writeable:
+    if not _data_is_readonly(w):
         return None
-    if l_obj is not None and hasattr(l_obj, "data") and l_obj.data.flags.writeable:
+    if l_obj is not None and not _data_is_readonly(l_obj):
         return None
-    if d_obj is not None and hasattr(d_obj, "data") and d_obj.data.flags.writeable:
+    if d_obj is not None and not _data_is_readonly(d_obj):
         return None
     return (
         id(w), tuple(w.shape), str(w.dtype),

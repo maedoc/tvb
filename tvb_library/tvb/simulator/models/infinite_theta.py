@@ -184,14 +184,15 @@ class MontbrioPazoRoxin(Model):
         r, V = state_variables
 
         # [State_variables, nodes]
-        I = self.I
-        Delta = self.Delta
-        Gamma = self.Gamma
-        eta = self.eta
-        tau = self.tau
-        J = self.J
-        cr = self.cr
-        cv = self.cv
+        p = self._promote_spatial_param
+        I = p(self.I, state_variables)
+        Delta = p(self.Delta, state_variables)
+        Gamma = p(self.Gamma, state_variables)
+        eta = p(self.eta, state_variables)
+        tau = p(self.tau, state_variables)
+        J = p(self.J, state_variables)
+        cr = p(self.cr, state_variables)
+        cv = p(self.cv, state_variables)
 
         Coupling_Term_r = coupling[
             0, :
@@ -350,11 +351,12 @@ class CoombesByrne(Model):
         r, V, g, q = state_variables
 
         # [State_variables, nodes]
-        Delta = self.Delta
-        k = self.k
-        v_syn = self.v_syn
-        eta = self.eta
-        alpha = self.alpha
+        p = self._promote_spatial_param
+        Delta = p(self.Delta, state_variables)
+        k = p(self.k, state_variables)
+        v_syn = p(self.v_syn, state_variables)
+        eta = p(self.eta, state_variables)
+        alpha = p(self.alpha, state_variables)
 
         Coupling_Term_r = coupling[
             0, :
@@ -489,10 +491,11 @@ class CoombesByrne2D(Model):
         r, V = state_variables
 
         # [State_variables, nodes]
-        Delta = self.Delta
-        k = self.k
-        v_syn = self.v_syn
-        eta = self.eta
+        p = self._promote_spatial_param
+        Delta = p(self.Delta, state_variables)
+        k = p(self.k, state_variables)
+        v_syn = p(self.v_syn, state_variables)
+        eta = p(self.eta, state_variables)
 
         Coupling_Term_r = coupling[
             0, :
@@ -670,16 +673,16 @@ class GastSchmidtKnosche_SD(Model):
         r, V, A, B = state_variables
 
         # [State_variables, nodes]
-        I = self.I
-        Delta = self.Delta
-        eta = self.eta
-        J = self.J
-        alpha = self.alpha
-        cr = self.cr
-        cv = self.cv
-        alpha = self.alpha
-        tau_A = self.tau_A
-        tau = self.tau
+        p = self._promote_spatial_param
+        I = p(self.I, state_variables)
+        Delta = p(self.Delta, state_variables)
+        eta = p(self.eta, state_variables)
+        J = p(self.J, state_variables)
+        alpha = p(self.alpha, state_variables)
+        cr = p(self.cr, state_variables)
+        cv = p(self.cv, state_variables)
+        tau_A = p(self.tau_A, state_variables)
+        tau = p(self.tau, state_variables)
 
         Coupling_Term_r = coupling[
             0, :
@@ -863,16 +866,16 @@ class GastSchmidtKnosche_SF(Model):
         r, V, A, B = state_variables
 
         # [State_variables, nodes]
-        I = self.I
-        Delta = self.Delta
-        eta = self.eta
-        J = self.J
-        alpha = self.alpha
-        cr = self.cr
-        cv = self.cv
-        alpha = self.alpha
-        tau_A = self.tau_A
-        tau = self.tau
+        p = self._promote_spatial_param
+        I = p(self.I, state_variables)
+        Delta = p(self.Delta, state_variables)
+        eta = p(self.eta, state_variables)
+        J = p(self.J, state_variables)
+        alpha = p(self.alpha, state_variables)
+        cr = p(self.cr, state_variables)
+        cv = p(self.cv, state_variables)
+        tau_A = p(self.tau_A, state_variables)
+        tau = p(self.tau, state_variables)
 
         Coupling_Term_r = coupling[
             0, :
@@ -1106,20 +1109,21 @@ class DumontGutkin(Model):
         r_e, V_e, s_ee, s_ei, r_i, V_i, s_ie, s_ii = state_variables
 
         # [State_variables, nodes]
-        Delta_e = self.Delta_e
-        Delta_i = self.Delta_i
-        tau_e = self.tau_e
-        tau_i = self.tau_i
-        tau_s = self.tau_s
-        eta_e = self.eta_e
-        eta_i = self.eta_i
-        J_ee = self.J_ee
-        J_ii = self.J_ii
-        J_ei = self.J_ei
-        J_ie = self.J_ie
-        I_e = self.I_e
-        I_i = self.I_i
-        Gamma = self.Gamma
+        p = self._promote_spatial_param
+        Delta_e = p(self.Delta_e, state_variables)
+        Delta_i = p(self.Delta_i, state_variables)
+        tau_e = p(self.tau_e, state_variables)
+        tau_i = p(self.tau_i, state_variables)
+        tau_s = p(self.tau_s, state_variables)
+        eta_e = p(self.eta_e, state_variables)
+        eta_i = p(self.eta_i, state_variables)
+        J_ee = p(self.J_ee, state_variables)
+        J_ii = p(self.J_ii, state_variables)
+        J_ei = p(self.J_ei, state_variables)
+        J_ie = p(self.J_ie, state_variables)
+        I_e = p(self.I_e, state_variables)
+        I_i = p(self.I_i, state_variables)
+        Gamma = p(self.Gamma, state_variables)
 
         Coupling_Term = coupling[
             0, :
