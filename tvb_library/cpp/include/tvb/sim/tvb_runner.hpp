@@ -212,6 +212,11 @@ class IrRunner {
   /// @throws std::invalid_argument On size mismatch or non-finite values.
   void set_ou_eta(int si, const double *data, size_t len);
 
+  /// @brief Re-initialize subnetwork @p si PRNG and OU `eta` buffer from its compiled noise spec.
+  /// @param si 0-based subnetwork index.
+  /// @throws std::out_of_range If @p si is out of range.
+  void refresh_subnet_noise(int si);
+
   /// @brief Reset all subnetworks, history rings, RNGs, and monitors to t=0 initial conditions.
   void reset();
 

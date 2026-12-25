@@ -80,6 +80,8 @@ class _CacheEntry:
     expected_revision: int
     session: Any
     binding_keys: frozenset = frozenset()
+    noise_snapshot: Dict[int, Any] = dataclasses.field(default_factory=dict)
+    rng_mode: str = "numpy"
 
 
 _RO_ARRAY_HASH_CACHE: Dict[Tuple[int, Tuple[int, ...], str], str] = {}
@@ -313,28 +315,115 @@ def _projection_struct_and_params(
     )
 
 
+def _extract_patchable_noise_entry(noise: Any) -> Tuple[Any, Optional[Tuple[int, Any, Optional[np.ndarray]]]]:
+    """Return ``(structural_noise_extra, live_noise_entry_or_none)`` for *noise*."""
+    if noise is None:
+        return None, None
+    raw_seed = getattr(noise, "noise_seed", 42)
+    if isinstance(raw_seed, (bool, np.bool_)):
+        return ("non_uint64_seed", raw_seed), None
+    try:
+        seed_val = int(raw_seed)
+    except (TypeError, ValueError):
+        return ("non_uint64_seed", repr(raw_seed)), None
+    if seed_val < 0 or seed_val >= (1 << 64):
+        return ("non_uint64_seed", seed_val), None
+
+    noise_rs = getattr(noise, "random_stream", None)
+    mt_entry: Any = None
+    rs_kind: Any = None
+    if noise_rs is not None:
+        if hasattr(noise_rs, "get_state"):
+            try:
+                st = noise_rs.get_state()
+            except Exception:
+                return ("rs_err", repr(noise_rs)), None
+            if (
+                isinstance(st, tuple)
+                and len(st) == 5
+                and st[0] == "MT19937"
+            ):
+                key_u32 = np.ascontiguousarray(st[1], dtype=np.uint32)
+                mt_entry = (key_u32.tobytes(), int(st[2]), int(st[3]), float(st[4]))
+                rs_kind = "MT19937"
+            else:
+                return ("non_mt_rs", _hash_value(st)), None
+        else:
+            return ("rs_no_state", repr(noise_rs)), None
+
+    try:
+        ntau_arr = np.asarray(getattr(noise, "ntau", 0.0), dtype=np.float64).ravel()
+        ntau = float(ntau_arr[0]) if ntau_arr.size == 1 else float("nan")
+    except (TypeError, ValueError):
+        return ("bad_ntau", repr(getattr(noise, "ntau", None))), None
+    eta_arr: Optional[np.ndarray] = None
+    if np.isfinite(ntau) and ntau > 0.0 and getattr(noise, "_eta", None) is not None:
+        cand = np.ascontiguousarray(getattr(noise, "_eta"), dtype=np.float64).ravel()
+        if not np.all(np.isfinite(cand)):
+            return ("nonfinite_eta", _hash_value(cand)), None
+        eta_arr = cand.copy()
+    return ("live", rs_kind), (seed_val, mt_entry, eta_arr)
+
+
+def _noise_snapshot_digest(noise_snapshot: Dict[int, Any]) -> Tuple[Any, ...]:
+    items = []
+    for si in sorted(noise_snapshot):
+        entry = noise_snapshot[si]
+        if entry is None:
+            items.append((si, None))
+            continue
+        seed_val, mt_entry, eta_arr = entry
+        eta_sig = None if eta_arr is None else (eta_arr.shape, eta_arr.tobytes())
+        items.append((si, seed_val, mt_entry, eta_sig))
+    return tuple(items)
+
+
+def _build_mt_state_from_entry(mt_entry: Any) -> Any:
+    if mt_entry is None:
+        return None
+    key_bytes, pos, has_gauss, cached_gauss = mt_entry
+    st = _cpp.ir.NumPyMT19937State()
+    st.key = np.frombuffer(key_bytes, dtype=np.uint32).copy().tolist()
+    st.pos = int(pos)
+    st.has_gauss = int(has_gauss)
+    st.cached_gauss = float(cached_gauss)
+    return st
+
+
 def _subnet_struct_and_params(
     sn: Any,
     proj_canonical: Dict[int, str],
     snapshot: Dict[str, np.ndarray],
+    noise_snapshot: Optional[Dict[int, Any]] = None,
+    subnet_idx: int = 0,
 ) -> Tuple[Any, ...]:
     """Capture structural fingerprint and live-patchable parameters of a subnetwork."""
     sn_name = str(getattr(sn, "name", ""))
     nnodes = int(getattr(sn, "nnodes", 0))
     scheme = getattr(sn, "scheme", None)
     noise = getattr(scheme, "noise", None)
-    noise_rs = getattr(noise, "random_stream", None)
-    noise_rs_sig = None
-    if noise_rs is not None and hasattr(noise_rs, "get_state"):
-        try:
-            noise_rs_sig = _hash_value(noise_rs.get_state())
-        except Exception:
-            noise_rs_sig = repr(noise_rs)
-    noise_sig = (
-        type(noise).__name__,
-        _obj_attrs_digest(noise, ("nsig", "ntau", "b", "tau", "noise_seed", "_eta")),
-        noise_rs_sig,
-    )
+    if noise_snapshot is None:
+        noise_rs = getattr(noise, "random_stream", None)
+        noise_rs_sig = None
+        if noise_rs is not None and hasattr(noise_rs, "get_state"):
+            try:
+                noise_rs_sig = _hash_value(noise_rs.get_state())
+            except Exception:
+                noise_rs_sig = repr(noise_rs)
+        noise_sig: Any = (
+            type(noise).__name__,
+            _obj_attrs_digest(noise, ("nsig", "ntau", "b", "tau", "noise_seed", "_eta")),
+            noise_rs_sig,
+        )
+    else:
+        noise_extra, live_noise = _extract_patchable_noise_entry(noise)
+        if live_noise is not None:
+            noise_snapshot[int(subnet_idx)] = live_noise
+        noise_sig = (
+            type(noise).__name__,
+            _obj_attrs_digest(noise, ("nsig", "ntau", "b", "tau")),
+            noise_extra,
+        )
     intra_projs = tuple(
         _projection_struct_and_params(
             p, proj_canonical.get(id(p), f"{sn_name}.intra"), snapshot
@@ -379,6 +468,7 @@ def _subnet_struct_and_params(
 def _network_structural_and_params(
     network_set: Any,
     proj_registry: Optional[Sequence[Any]] = None,
+    noise_snapshot: Optional[Dict[int, Any]] = None,
 ) -> Tuple[Tuple[Any, ...], Dict[str, np.ndarray]]:
     """Compute structural topology tuple and live-patchable parameter snapshot."""
     snapshot: Dict[str, np.ndarray] = {}
@@ -390,7 +480,12 @@ def _network_structural_and_params(
     subnets = getattr(network_set, "subnets", ())
     projs = getattr(network_set, "projections", ())
     struct_sig = (
-        tuple(_subnet_struct_and_params(sn, proj_canonical, snapshot) for sn in subnets),
+        tuple(
+            _subnet_struct_and_params(
+                sn, proj_canonical, snapshot, noise_snapshot=noise_snapshot, subnet_idx=idx
+            )
+            for idx, sn in enumerate(subnets)
+        ),
         tuple(
             _projection_struct_and_params(
                 p, proj_canonical.get(id(p), str(getattr(p, "name", ""))), snapshot
@@ -477,11 +572,39 @@ def _changed_patch_keys(
     return changed
 
 
+def _changed_noise_subnets(old_noise: Dict[int, Any], new_noise: Dict[int, Any]) -> Optional[list]:
+    """Return subnet indices whose live-patchable noise state changed, or None if keys differ."""
+    if set(old_noise) != set(new_noise):
+        return None
+    changed = []
+    for si, new_entry in sorted(new_noise.items()):
+        old_entry = old_noise[si]
+        if old_entry is None and new_entry is None:
+            continue
+        if old_entry is None or new_entry is None:
+            return None
+        old_seed, old_mt, old_eta = old_entry
+        new_seed, new_mt, new_eta = new_entry
+        eta_eq = (
+            (old_eta is None and new_eta is None)
+            or (
+                old_eta is not None
+                and new_eta is not None
+                and old_eta.shape == new_eta.shape
+                and np.array_equal(old_eta, new_eta)
+            )
+        )
+        if old_seed != new_seed or old_mt != new_mt or not eta_eq:
+            changed.append(si)
+    return changed
+
+
 def _try_live_patch_entry(
     entry: _CacheEntry,
     structural_sig: Tuple[Any, ...],
     full_sig: Tuple[Any, ...],
     param_snapshot: Dict[str, np.ndarray],
+    noise_snapshot: Optional[Dict[int, Any]] = None,
 ) -> Optional[Any]:
     """Reuse or in-place patch *entry* when compatible; return None on rebuild."""
     sess = entry.session
@@ -498,15 +621,31 @@ def _try_live_patch_entry(
     changed = _changed_patch_keys(entry.param_snapshot, param_snapshot, binding_keys)
     if changed is None:
         return None
+    eff_noise = {} if noise_snapshot is None else noise_snapshot
+    changed_noise = _changed_noise_subnets(entry.noise_snapshot, eff_noise)
+    if changed_noise is None:
+        return None
     for k in changed:
         arr = param_snapshot[k]
         if arr.size == 1:
             sess.set_param(k, float(arr[0]))
         else:
             sess.set_param_vec(k, arr)
+    if changed_noise:
+        if not hasattr(sess, "set_subnet_noise_state"):
+            return None
+        for si in changed_noise:
+            seed_val, mt_entry, eta_arr = eff_noise[si]
+            mt_obj = (
+                _build_mt_state_from_entry(mt_entry)
+                if entry.rng_mode == "numpy"
+                else None
+            )
+            sess.set_subnet_noise_state(si, int(seed_val), mt_obj, eta_arr)
     sess.ensure_compiled()
     entry.full_sig = full_sig
     entry.param_snapshot = param_snapshot
+    entry.noise_snapshot = eff_noise
     entry.expected_revision = int(sess.revision)
     return sess
 
@@ -538,11 +677,14 @@ class _SessionCacheStore:
         structural_sig: Tuple[Any, ...],
         full_sig: Tuple[Any, ...],
         param_snapshot: Dict[str, np.ndarray],
+        noise_snapshot: Dict[int, Any],
     ) -> Optional[Any]:
         entry = self._entries.get(network_set)
         if entry is None:
             return None
-        sess = _try_live_patch_entry(entry, structural_sig, full_sig, param_snapshot)
+        sess = _try_live_patch_entry(
+            entry, structural_sig, full_sig, param_snapshot, noise_snapshot=noise_snapshot
+        )
         if sess is not None:
             self._touch_lru_locked(network_set)
         return sess
@@ -572,8 +714,9 @@ class _SessionCacheStore:
         ir = _cpp.ir
         eff_profile = ir.ScientificProfile.MosaicLegacy if profile is None else profile
         proj_reg = _build_projection_registry(network_set)
+        noise_snapshot: Dict[int, Any] = {}
         net_struct, param_snapshot = _network_structural_and_params(
-            network_set, proj_registry=proj_reg
+            network_set, proj_registry=proj_reg, noise_snapshot=noise_snapshot
         )
         structural_sig = (
             net_struct,
@@ -581,11 +724,15 @@ class _SessionCacheStore:
             str(eff_profile),
             str(rng_mode),
         )
-        full_sig = (structural_sig, _snapshot_digest(param_snapshot))
+        full_sig = (
+            structural_sig,
+            _snapshot_digest(param_snapshot),
+            _noise_snapshot_digest(noise_snapshot),
+        )
 
         with self._lock:
             reused = self._lookup_or_patch_locked(
-                network_set, structural_sig, full_sig, param_snapshot
+                network_set, structural_sig, full_sig, param_snapshot, noise_snapshot
             )
             if reused is not None:
                 return reused
@@ -600,7 +747,7 @@ class _SessionCacheStore:
         session = ir.NetworkSession(net_spec, mon_specs)
         with self._lock:
             reused = self._lookup_or_patch_locked(
-                network_set, structural_sig, full_sig, param_snapshot
+                network_set, structural_sig, full_sig, param_snapshot, noise_snapshot
             )
             if reused is not None:
                 return reused
@@ -611,6 +758,8 @@ class _SessionCacheStore:
                 param_snapshot=param_snapshot,
                 expected_revision=int(session.revision),
                 session=session,
+                noise_snapshot=noise_snapshot,
+                rng_mode=str(rng_mode),
             )
             return session
 

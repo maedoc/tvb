@@ -571,6 +571,14 @@ void IrRunner::set_ou_eta(int si, const double *data, size_t len) {
     noise_rt_[s].dirty = false;
   }
 
+/// @brief Re-initialize subnetwork @p si PRNG and OU `eta` buffer from its compiled noise spec.
+void IrRunner::refresh_subnet_noise(int si) {
+    BusyGuard guard(busy_);
+    require_not_terminal_error("refresh_subnet_noise");
+    check_subnet_idx(si, "refresh_subnet_noise");
+    init_noise_runtime(static_cast<size_t>(si));
+  }
+
 /// @brief Reset all subnetworks, PRNG streams, history rings, and monitors to `t = 0`.
 void IrRunner::reset() {
     BusyGuard guard(busy_);

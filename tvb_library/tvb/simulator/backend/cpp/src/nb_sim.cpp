@@ -1437,6 +1437,27 @@ void bind_sim(nanobind::module_ &m_ir) {
             self.set_initial_state(subnet_idx, to_float_vec(x0));
           },
           nb::arg("subnet_idx"), nb::arg("x0"))
+      .def(
+          "set_subnet_noise_state",
+          [](NetworkSession &self, int subnet_idx, uint64_t seed,
+             nb::object mt_state, nb::object init_eta) {
+            tvb::NumPyMT19937State mt_val{};
+            const tvb::NumPyMT19937State *mt_ptr = nullptr;
+            if (!mt_state.is_none()) {
+              mt_val = nb::cast<tvb::NumPyMT19937State>(mt_state);
+              mt_ptr = &mt_val;
+            }
+            std::vector<double> eta_buf;
+            if (!init_eta.is_none()) {
+              eta_buf = to_double_vec(init_eta);
+            }
+            self.set_subnet_noise_state(
+                subnet_idx, seed, mt_ptr,
+                tvb::Span<const double>(eta_buf.data(), eta_buf.size()));
+          },
+          nb::arg("subnet_idx"), nb::arg("seed"),
+          nb::arg("mt_state") = nb::none(),
+          nb::arg("init_eta") = nb::none())
       .def("reset", &NetworkSession::reset)
       .def(
           "run",

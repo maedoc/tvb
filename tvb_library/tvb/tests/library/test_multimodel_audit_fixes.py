@@ -540,3 +540,155 @@ def test_pcist_null_correction_flag():
     p_raw = complexity.compute_pcist(sig, base, resp, time_axis=1, null_correction=False)
     assert np.isfinite(p_corr) and np.isfinite(p_raw)
     assert p_raw >= p_corr and p_raw > 0.0
+
+
+def test_session_cache_live_mt_and_ou_eta_patching():
+    """Verify live NetworkSession MT19937 + colored OU eta patching avoids rebuilds and matches bit-for-bit."""
+    from tvb.simulator import noise as tvb_noise
+    from tvb.simulator.backend.cpp import _cpp, ir_adapters
+
+    session_cache.clear_session_cache()
+    try:
+        for ntau, set_explicit_eta in ((0.0, False), (5.0, False), (5.0, True)):
+            m = models.SupHopf(a=np.array([-0.05]), omega=np.array([0.04]))
+            nz = tvb_noise.Additive(nsig=np.array([0.05, 0.05]), ntau=ntau, noise_seed=11)
+            nz.random_stream = np.random.RandomState(11)
+            if set_explicit_eta:
+                nz._eta = np.full((2, 4, 1), 0.25, dtype=np.float64)
+            sn = Subnetwork(
+                name="h",
+                model=m,
+                scheme=integrators.HeunStochastic(dt=1.0, noise=nz),
+                nnodes=4,
+                monitors=[monitors.TemporalAverage(period=2.0)],
+            ).configure()
+            net = NetworkSet(subnets=[sn]).configure()
+            mons = [monitors.TemporalAverage(period=2.0)]
+
+            sess1 = session_cache.get_or_create_session(net, monitors=mons, rng_mode="numpy")
+            assert sess1.compile_count == 1
+            rev1 = int(sess1.revision)
+
+            # Advance RandomState and (optionally) mutate seed & colored OU _eta
+            _ = nz.random_stream.normal(size=17)
+            nz.noise_seed = 23
+            if set_explicit_eta:
+                nz._eta = np.linspace(-0.5, 0.5, 8, dtype=np.float64).reshape(2, 4, 1)
+
+            sess2 = session_cache.get_or_create_session(net, monitors=mons, rng_mode="numpy")
+            assert sess2 is sess1
+            assert sess2.compile_count == 1
+            assert int(sess2.revision) == rev1 + 1
+
+            # Bit-exact parity against a brand-new NetworkSession
+            net_spec, mon_specs = ir_adapters.lower_mosaic_network(net, monitors=mons, rng_mode="numpy")
+            fresh = _cpp.ir.NetworkSession(net_spec, mon_specs)
+            out_patched = sess2.run(16)
+            out_fresh = fresh.run(16)
+            assert len(out_patched) == len(out_fresh) == 1
+            np.testing.assert_array_equal(out_patched[0][1], out_fresh[0][1])
+
+            if set_explicit_eta:
+                # Changing only _eta (same seed and MT19937 state) must not trigger ndarray truthiness error
+                rev2 = int(sess2.revision)
+                nz._eta = np.linspace(0.5, -0.5, 8, dtype=np.float64).reshape(2, 4, 1)
+                sess3 = session_cache.get_or_create_session(net, monitors=mons, rng_mode="numpy")
+                assert sess3 is sess1
+                assert sess3.compile_count == 1
+                assert int(sess3.revision) == rev2 + 1
+                net_spec3, mon_specs3 = ir_adapters.lower_mosaic_network(net, monitors=mons, rng_mode="numpy")
+                fresh3 = _cpp.ir.NetworkSession(net_spec3, mon_specs3)
+                sess3.reset()
+                out_patched3 = sess3.run(16)
+                out_fresh3 = fresh3.run(16)
+                np.testing.assert_array_equal(out_patched3[0][1], out_fresh3[0][1])
+            session_cache.clear_session_cache()
+    finally:
+        session_cache.clear_session_cache()
+
+
+def test_psd_pearson_target_multi_voi_linear_combo():
+    """Verify PSDPearsonTarget supports multi-VOI linear combinations (e.g. y1 - y2) with exact VJP."""
+    from tvb.simulator.fit.targets import PSDPearsonTarget
+
+    rng = np.random.default_rng(123)
+    T, V, N, M = 120, 4, 3, 1
+    fs = 100.0
+    t = np.arange(T, dtype=np.float64) / fs
+    y = rng.normal(0.0, 0.05, (T, V, N, M))
+    y[:, 1, :, 0] += np.sin(2.0 * np.pi * 10.0 * t)[:, None]
+    y[:, 2, :, 0] += 0.4 * np.sin(2.0 * np.pi * 6.0 * t)[:, None]
+
+    freqs = np.fft.rfftfreq(120, 1.0 / fs)
+    fmask = (freqs >= 4.0) & (freqs <= 16.0)
+    f_band = freqs[fmask]
+    tpl = np.column_stack([1.0 / (1.0 + ((f_band - f0) / 1.5) ** 2) for f0 in (8.0, 10.0, 12.0)])
+
+    tgt_bip = PSDPearsonTarget(
+        tpl, target_freqs=f_band, fs=fs, lo=4.0, hi=16.0, nperseg=120, voi=(1, 2), voi_weights=(1.0, -1.0)
+    )
+    loss_bip, grad_bip = tgt_bip.loss_and_cotangent(t, y)
+
+    y_diff = y[:, 1:2, :, :] - y[:, 2:3, :, :]
+    tgt_ref = PSDPearsonTarget(tpl, target_freqs=f_band, fs=fs, lo=4.0, hi=16.0, nperseg=120, voi=0)
+    loss_ref, grad_ref = tgt_ref.loss_and_cotangent(t, y_diff)
+
+    np.testing.assert_allclose(loss_bip, loss_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(grad_bip[:, 1, :, 0], grad_ref[:, 0, :, 0], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(grad_bip[:, 2, :, 0], -grad_ref[:, 0, :, 0], rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(grad_bip[:, 0, :, 0], 0.0)
+    np.testing.assert_array_equal(grad_bip[:, 3, :, 0], 0.0)
+
+    # Central finite-difference check on sampled entries
+    eps = 1e-6
+    for idx in ((5, 1, 0, 0), (17, 2, 1, 0), (43, 1, 2, 0)):
+        yp, ym = y.copy(), y.copy()
+        yp[idx] += eps
+        ym[idx] -= eps
+        lp, _ = tgt_bip.loss_and_cotangent(t, yp, compute_grad=False)
+        lm, _ = tgt_bip.loss_and_cotangent(t, ym, compute_grad=False)
+        fd = (lp - lm) / (2.0 * eps)
+        np.testing.assert_allclose(grad_bip[idx], fd, rtol=1e-4, atol=1e-5)
+
+    with pytest.raises(ValueError, match="integers"):
+        PSDPearsonTarget(tpl, fs=fs, voi=(True, 2))
+    with pytest.raises(ValueError, match="voi_weights"):
+        PSDPearsonTarget(tpl, fs=fs, voi=(1, 2), voi_weights=(1.0,))
+    with pytest.raises(ValueError, match="out of bounds"):
+        PSDPearsonTarget(tpl, fs=fs, voi=(1, 9)).loss_and_cotangent(t, y)
+
+
+def test_sweep_duplicate_seeds_rejected_and_noise_seeds_lockstep():
+    """Verify duplicate seeds= fails fast pointing to noise_seeds=, while noise_seeds= runs 1:1."""
+    from tvb.simulator import noise as tvb_noise
+    from tvb.simulator.backend.cpp import notebook as nb
+
+    m = models.SupHopf(a=np.array([-0.05]), omega=np.array([0.04]))
+    nz = tvb_noise.Additive(nsig=np.array([0.05, 0.05]), noise_seed=42)
+    sn = Subnetwork(
+        name="ctx",
+        model=m,
+        scheme=integrators.HeunStochastic(dt=1.0, noise=nz),
+        nnodes=3,
+        monitors=[monitors.TemporalAverage(period=2.0)],
+    ).configure()
+    net = NetworkSet(subnets=[sn]).configure()
+
+    with pytest.raises(ValueError, match="noise_seeds="):
+        nb.sweep(
+            net, 10, params={"ctx.a": np.array([-0.1, -0.05, 0.0])}, seeds=[42, 42, 1], grid=False, device="cpu"
+        )
+
+    res = nb.sweep(
+        net,
+        20,
+        params={"ctx.a": np.array([-0.05, -0.05, -0.05])},
+        noise_seeds=[42, 42, 1],
+        grid=False,
+        monitor_period=2,
+        device="vulkan:0",
+    )
+    arr = np.asarray(res.tavg["ctx"])
+    assert arr.shape[0] == 3
+    np.testing.assert_allclose(arr[0], arr[1], rtol=1e-6, atol=1e-6)
+    assert not np.allclose(arr[0], arr[2])

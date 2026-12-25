@@ -742,69 +742,27 @@ def _make_bipolar_cauchy_psd_pearson_target(
 ) -> CustomTarget:
     """Eq. (12) Cauchy-PSD Pearson loss on Jansen-Rit bipolar EEG/MEG proxy ``y1 - y2``.
 
-    Mirrors ``tvb.simulator.fit.targets.PSDPearsonTarget`` (which currently accepts only
-    a single integer ``voi``), scattering the adjoint gradient to ``+y1`` and ``-y2``.
+    Uses native ``PSDPearsonTarget(..., voi=(1, 2), voi_weights=(1.0, -1.0))`` with
+    exact linear-combination adjoint VJP scattering to ``+y1`` and ``-y2``.
     """
     tf = np.asarray(target_f, dtype=np.float64).ravel()
     fs_f = float(fs)
-
-    def _fn(y: np.ndarray) -> Tuple[float, np.ndarray]:
-        arr = np.asarray(y, dtype=np.float64)
-        ts = arr[:, 1, :, 0] - arr[:, 2, :, 0]  # (T, N) bipolar EEG/MEG dipole
-        n_t, n_roi = ts.shape
-        n_seg = min(int(nperseg), n_t)
-        step = max(1, n_seg - n_seg // 2)
-        starts = [0] if n_seg == n_t else list(range(0, n_t - n_seg + 1, step))
-        win = np.hanning(n_seg) if n_seg > 1 else np.ones(1, dtype=np.float64)
-        sc = 1.0 / max(fs_f * float(np.sum(win * win)), 1e-30)
-        n_win = len(starts)
-        is_even = (n_seg % 2) == 0
-        onesided = np.full(n_seg // 2 + 1, 2.0, dtype=np.float64)
-        onesided[0] = 1.0
-        if is_even and onesided.size > 1:
-            onesided[-1] = 1.0
-
-        ffts = []
-        psd = np.zeros((n_seg // 2 + 1, n_roi), dtype=np.float64)
-        for s0 in starts:
-            seg_c = ts[s0 : s0 + n_seg] - np.mean(ts[s0 : s0 + n_seg], axis=0, keepdims=True)
-            xf = np.fft.rfft(seg_c * win[:, None], axis=0)
-            ffts.append(xf)
-            psd += (xf.real * xf.real + xf.imag * xf.imag) * (sc * onesided[:, None])
-        psd *= 1.0 / float(n_win)
-
-        freqs = np.fft.rfftfreq(n_seg, d=1.0 / fs_f)
-        fmask = (freqs >= float(lo)) & (freqs <= float(hi))
-        sel = psd[fmask, :]
-        tpl = _cauchy_psd_template(freqs[fmask], tf, gamma=gamma)
-        xc = sel - np.mean(sel, axis=0, keepdims=True)
-        yc = tpl - np.mean(tpl, axis=0, keepdims=True)
-        sx = np.maximum(np.sqrt(np.sum(xc * xc, axis=0)), 1e-12)
-        sy = np.maximum(np.sqrt(np.sum(yc * yc, axis=0)), 1e-12)
-        r = np.sum(xc * yc, axis=0) / (sx * sy)
-        loss = float(1.0 - np.mean(r))
-        d_sel = (-1.0 / float(n_roi)) * ((yc / (sx * sy)[None, :]) - (r / (sx * sx))[None, :] * xc)
-
-        d_psd = np.zeros_like(psd)
-        d_psd[fmask, :] = d_sel
-        w_bin = d_psd * ((sc / float(n_win)) * onesided[:, None])
-
-        d_ts = np.zeros_like(ts)
-        for s0, xf in zip(starts, ffts):
-            g_spec = w_bin * xf
-            g_spec[0, :] *= 2.0
-            if is_even and g_spec.shape[0] > 1:
-                g_spec[-1, :] *= 2.0
-            g_seg = np.fft.irfft(g_spec, n=n_seg, axis=0) * float(n_seg) * win[:, None]
-            d_ts[s0 : s0 + n_seg] += g_seg - np.mean(g_seg, axis=0, keepdims=True)
-
-        grad = np.zeros_like(arr)
-        grad[:, 1, :, 0] = d_ts
-        grad[:, 2, :, 0] = -d_ts
-        return loss, grad
-
-    _fn.__name__ = "bipolar_cauchy_psd_pearson"
-    return CustomTarget(fn=_fn, monitor_idx=monitor_idx, weight=weight)
+    freqs = np.fft.rfftfreq(int(nperseg), d=1.0 / fs_f)
+    fmask = (freqs >= float(lo)) & (freqs <= float(hi))
+    f_band = freqs[fmask]
+    tpl = _cauchy_psd_template(f_band, tf, gamma=gamma)
+    return PSDPearsonTarget(
+        tpl,
+        target_freqs=f_band,
+        fs=fs_f,
+        lo=float(lo),
+        hi=float(hi),
+        nperseg=int(nperseg),
+        monitor_idx=monitor_idx,
+        weight=weight,
+        voi=(1, 2),
+        voi_weights=(1.0, -1.0),
+    )
 
 
 def _sweep_jr_freq_map(
@@ -844,7 +802,7 @@ def run_fig3_regional_jr(data: Dict[str, object], grid_n: int = 12, n_runs: int 
     """Run DK-84 regional Jansen-Rit MEG frequency-gradient optimization (N_theta=168).
 
     Uses the Eq. (12) Cauchy-PSD Pearson correlation loss on the bipolar EEG/MEG proxy
-    ``y1 - y2`` (via ``CustomTarget``, mirroring ``PSDPearsonTarget``) with ``n_steps=2600``
+    ``y1 - y2`` (via native ``PSDPearsonTarget(..., voi=(1, 2), voi_weights=(1.0, -1.0))``) with ``n_steps=2600``
     and ``burn_in_steps=600`` (200 post-burn-in samples, ``df = 0.50 Hz``).
     """
     sc, lengths = data["sc"], data["lengths"]

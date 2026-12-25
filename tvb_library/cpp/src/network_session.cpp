@@ -763,6 +763,74 @@ void NetworkSession::set_initial_state(int subnet_idx,
   runner_->set_initial_state(subnet_idx, x0.data(), x0.size());
 }
 
+/// @brief Live-patch seed, NumPy MT19937 state, and/or colored OU `init_eta` without recompiling.
+void NetworkSession::set_subnet_noise_state(int subnet_idx,
+                                            uint64_t seed,
+                                            const tvb::NumPyMT19937State *mt_state,
+                                            tvb::Span<const double> init_eta) {
+  ensure_compiled();
+  if (subnet_idx < 0 ||
+      static_cast<size_t>(subnet_idx) >= spec_.subnets.size() ||
+      static_cast<size_t>(subnet_idx) >= compiled_work_->subnets.size()) {
+    throw std::out_of_range(
+        "NetworkSession::set_subnet_noise_state: subnet_idx out of range");
+  }
+  if (mt_state != nullptr && !detail::is_valid_mt_state(*mt_state)) {
+    throw std::invalid_argument(
+        "NetworkSession::set_subnet_noise_state: invalid NumPyMT19937State");
+  }
+  const size_t s = static_cast<size_t>(subnet_idx);
+  SubnetSpec &ssn = spec_.subnets[s];
+  CompiledSubnet &csn = compiled_work_->subnets[s];
+  const size_t int_state_sz = static_cast<size_t>(csn.n_int_svar) *
+                              static_cast<size_t>(csn.n_nodes) *
+                              static_cast<size_t>(csn.n_modes);
+  if (!init_eta.empty()) {
+    if (csn.noise.ntau <= 0.0) {
+      throw std::invalid_argument(
+          "NetworkSession::set_subnet_noise_state: init_eta requires colored noise (ntau > 0)");
+    }
+    if (init_eta.size() != int_state_sz) {
+      throw std::invalid_argument(
+          "NetworkSession::set_subnet_noise_state: init_eta size mismatch");
+    }
+    if (init_eta.data() == nullptr) {
+      throw std::invalid_argument(
+          "NetworkSession::set_subnet_noise_state: init_eta data must not be null");
+    }
+    for (double e : init_eta) {
+      if (!std::isfinite(e)) {
+        throw std::invalid_argument(
+            "NetworkSession::set_subnet_noise_state: init_eta entries must be finite");
+      }
+    }
+  }
+  ssn.noise.seed = seed;
+  csn.noise.seed = seed;
+  if (mt_state != nullptr) {
+    ssn.noise.has_mt_state = true;
+    ssn.noise.mt_state = *mt_state;
+    csn.noise.has_mt_state = true;
+    csn.noise.mt_state = *mt_state;
+  } else {
+    ssn.noise.has_mt_state = false;
+    ssn.noise.mt_state = tvb::NumPyMT19937State{};
+    csn.noise.has_mt_state = false;
+    csn.noise.mt_state = tvb::NumPyMT19937State{};
+  }
+  if (!init_eta.empty()) {
+    ssn.noise.init_eta.assign(init_eta.begin(), init_eta.end());
+    csn.noise.init_eta.assign(init_eta.begin(), init_eta.end());
+  } else {
+    ssn.noise.init_eta.clear();
+    csn.noise.init_eta.clear();
+  }
+  runner_->refresh_subnet_noise(subnet_idx);
+  adj_cache_.reset();
+  adj_realloc_fn_ = nullptr;
+  ++revision_;
+}
+
 /// @brief Reset the live @ref IrRunner to `t = 0`.
 void NetworkSession::reset() {
   ensure_compiled();

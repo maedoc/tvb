@@ -1721,6 +1721,43 @@ def _align_psd_target(
     return tgt
 
 
+def _normalize_voi_combination(
+    voi: Optional[Union[int, Sequence[int]]],
+    voi_weights: Optional[Sequence[float]],
+    fn_name: str,
+) -> Tuple[Tuple[Optional[int], ...], Tuple[float, ...]]:
+    if voi is None:
+        voi_tuple: Tuple[Optional[int], ...] = (None,)
+    elif isinstance(voi, (bool, np.bool_)):
+        raise ValueError(f"{fn_name}: voi cannot be bool, got {voi!r}.")
+    elif isinstance(voi, (int, np.integer)):
+        voi_tuple = (int(voi),)
+    elif isinstance(voi, Sequence) and not isinstance(voi, (str, bytes)):
+        items = list(voi)
+        if not items:
+            raise ValueError(f"{fn_name}: voi sequence must be non-empty.")
+        parsed = []
+        for v in items:
+            if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)):
+                raise ValueError(f"{fn_name}: voi entries must be integers, got {v!r}.")
+            parsed.append(int(v))
+        voi_tuple = tuple(parsed)
+    else:
+        raise ValueError(f"{fn_name}: unsupported voi={voi!r}.")
+
+    if voi_weights is None:
+        return voi_tuple, (1.0,) * len(voi_tuple)
+    w_arr = np.asarray(voi_weights, dtype=np.float64)
+    if w_arr.ndim != 1 or w_arr.size != len(voi_tuple):
+        raise ValueError(
+            f"{fn_name}: voi_weights must be a 1-D sequence of length {len(voi_tuple)}, "
+            f"got shape {w_arr.shape}."
+        )
+    if not np.all(np.isfinite(w_arr)):
+        raise ValueError(f"{fn_name}: voi_weights must contain only finite values.")
+    return voi_tuple, tuple(float(w) for w in w_arr)
+
+
 def PSDPearsonTarget(
     target_psd: np.ndarray,
     *,
@@ -1734,7 +1771,8 @@ def PSDPearsonTarget(
     log_eps: float = 1e-12,
     monitor_idx: int = 0,
     weight: float = 1.0,
-    voi: Optional[int] = 0,
+    voi: Optional[Union[int, Sequence[int]]] = 0,
+    voi_weights: Optional[Sequence[float]] = None,
     mode: int = 0,
     burn_in: int = 0,
     burn_in_samples: Optional[int] = None,
@@ -1746,7 +1784,14 @@ def PSDPearsonTarget(
     ``target_psd`` may be 1D ``(n_freq,)`` (shared template) or 2D ``(n_freq, n_roi)``.
     When ``target_freqs`` is supplied, linearly interpolates ``target_psd`` onto the
     simulated Welch frequency grid inside ``[lo, hi]``.
+
+    Pass a sequence of VOI indices in ``voi`` together with matching ``voi_weights``
+    to score a linear combination of state variables (e.g. bipolar EEG/MEG dipole
+    ``voi=(1, 2), voi_weights=(1.0, -1.0)`` for ``y1 - y2``) with exact adjoint VJP.
     """
+    voi_tuple, weights_tuple = _normalize_voi_combination(
+        voi, voi_weights, "PSDPearsonTarget"
+    )
     tgt = np.asarray(target_psd, dtype=np.float64)
     if tgt.ndim not in (1, 2) or tgt.size == 0 or not np.all(np.isfinite(tgt)):
         raise ValueError("PSDPearsonTarget requires a finite 1D or 2D target_psd array.")
@@ -1780,7 +1825,21 @@ def PSDPearsonTarget(
                 f"PSDPearsonTarget: burn_in_samples={b} >= simulated length T={arr.shape[0]}."
             )
         sub = arr[b:] if b > 0 else arr
-        ts = _extract_2d_slice(sub, voi, mode)
+        if sub.ndim in (3, 4):
+            n_voi = int(sub.shape[1])
+            for v_k in voi_tuple:
+                v_eff = 0 if v_k is None else int(v_k)
+                if v_eff < -n_voi or v_eff >= n_voi:
+                    raise ValueError(
+                        f"PSDPearsonTarget: voi index {v_k} out of bounds for axis size {n_voi}."
+                    )
+        if len(voi_tuple) == 1 and weights_tuple[0] == 1.0:
+            ts = _extract_2d_slice(sub, voi_tuple[0], mode)
+        else:
+            ts = np.zeros_like(_extract_2d_slice(sub, voi_tuple[0], mode), dtype=np.float64)
+            for v_k, w_k in zip(voi_tuple, weights_tuple):
+                if w_k != 0.0:
+                    ts = ts + w_k * _extract_2d_slice(sub, v_k, mode)
         n_t, _ = ts.shape
         if nperseg is not None and n_t < int(nperseg) and not warned_flags[0]:
             warned_flags[0] = True
@@ -1846,7 +1905,13 @@ def PSDPearsonTarget(
             g_seg = np.fft.irfft(g_spec, n=n_seg, axis=0) * float(n_seg) * win[:, None]
             d_ts[s0 : s0 + n_seg] += g_seg - np.mean(g_seg, axis=0, keepdims=True)
 
-        g_sub = _scatter_2d_grad(d_ts, sub.shape, voi, mode)
+        if len(voi_tuple) == 1 and weights_tuple[0] == 1.0:
+            g_sub = _scatter_2d_grad(d_ts, sub.shape, voi_tuple[0], mode)
+        else:
+            g_sub = np.zeros(sub.shape, dtype=np.float64)
+            for v_k, w_k in zip(voi_tuple, weights_tuple):
+                if w_k != 0.0:
+                    g_sub += w_k * _scatter_2d_grad(d_ts, sub.shape, v_k, mode)
         if b > 0:
             g_full = np.zeros_like(arr)
             g_full[b:] = g_sub

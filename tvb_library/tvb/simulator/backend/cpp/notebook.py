@@ -379,6 +379,13 @@ def _resolve_seed_axis(seeds, n_seeds, seed, noise_seeds):
         if not raw:
             raise ValueError("'seeds=' must be non-empty.")
         vals = [_validate_uint64_seed(s, "seeds") for s in raw]
+        if len(set(vals)) != len(vals):
+            raise ValueError(
+                "Duplicate seed values in 'seeds=' are not allowed ('seeds=' defines a "
+                "replicate axis crossed with every parameter row). To assign one seed per "
+                "sweep row in 1:1 lockstep with swept parameters (allowing repeated seeds), "
+                "pass 'noise_seeds=' instead."
+            )
         return np.asarray(vals, dtype=np.uint64), True
     if n_seeds is not None:
         if isinstance(n_seeds, (bool, np.bool_)) or not isinstance(n_seeds, (int, np.integer)):
@@ -1405,6 +1412,16 @@ def sweep(
         (or ``msim.rng_mode`` for a ``mosaic.Simulator``).
     seed : int, optional
         Base random seed for stochastic sweeps.
+    seeds : sequence of int, optional
+        Unique replicate seeds crossed against every parameter row (trailing
+        fastest-varying axis of length ``len(seeds)``). Duplicate values raise
+        ``ValueError``; use ``noise_seeds=`` for 1:1 per-row seeds.
+    n_seeds : int, optional
+        Convenience replicate axis ``range(seed, seed + n_seeds)`` crossed
+        against every parameter row.
+    noise_seeds : sequence of int, optional
+        Explicit 1:1 per-row seed vector matching the sweep length (allows
+        repeated seeds without Cartesian expansion).
     shared_noise : bool, default=False
         If True, share the same noise realization across sweep members.
     retain_traces : bool, default=True

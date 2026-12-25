@@ -245,6 +245,17 @@ class NetworkSession {
   void set_initial_state(int subnet_idx, const std::vector<float> &x0) {
     set_initial_state(subnet_idx, tvb::Span<const float>(x0));
   }
+  /// @brief Live-patch seed, NumPy MT19937 state, and/or colored OU `init_eta` for subnetwork @p subnet_idx without recompiling.
+  /// @param subnet_idx 0-based subnetwork index.
+  /// @param seed Replacement base noise seed.
+  /// @param mt_state Optional validated NumPy MT19937 state (null clears `has_mt_state`).
+  /// @param init_eta Optional colored OU initial `eta` vector (empty clears `init_eta`).
+  /// @throws std::out_of_range If @p subnet_idx is out of range.
+  /// @throws std::invalid_argument If @p mt_state is invalid or @p init_eta size/finiteness mismatches.
+  void set_subnet_noise_state(int subnet_idx,
+                              uint64_t seed,
+                              const tvb::NumPyMT19937State *mt_state,
+                              tvb::Span<const double> init_eta);
   /// @brief Reset runner state, history, and monitors to initial conditions.
   void reset();
   /// @brief Advance simulation by @p n_steps master ticks and drain monitor outputs.
