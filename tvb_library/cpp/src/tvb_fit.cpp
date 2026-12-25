@@ -125,12 +125,13 @@ void bijector_forward_vec(const double *z, const BijectorSpec *specs,
         break;
       }
       case BijectorKind::SigmoidBox: {
-        if (!std::isfinite(b.lo) || !std::isfinite(b.hi) || !(b.hi > b.lo)) {
+        const double span = b.hi - b.lo;
+        if (!std::isfinite(b.lo) || !std::isfinite(b.hi) ||
+            !std::isfinite(span) || !(span > 0.0)) {
           throw std::invalid_argument(
-              "bijector_forward: SigmoidBox requires finite lo < hi");
+              "bijector_forward: SigmoidBox requires finite lo < hi and finite span");
         }
         const double s = sigmoid_stable(zi);
-        const double span = b.hi - b.lo;
         theta_out[i] = b.lo + span * s;
         if (dtheta_dz_out) dtheta_dz_out[i] = span * s * (1.0 - s);
         break;
@@ -460,15 +461,29 @@ PriorGradResult regularized_horseshoe_collapsed_nll_grad(
   }
   PriorGradResult res;
   res.grad.assign(n, 0.0);
-  const double inv_2tau2 = 1.0 / (2.0 * tau * tau);
-  const double inv_c2 = 1.0 / (c_slab * c_slab);
+  constexpr double kLog2 = 0.69314718055994530941723212145818;
+  const double log_tau = std::log(tau);
   double nll = 0.0;
   for (size_t i = 0u; i < n; ++i) {
     const double xi = x[i];
-    const double u = xi * xi * inv_2tau2;
-    nll += alpha * std::log1p(u) + 0.5 * xi * xi * inv_c2;
-    res.grad[i] =
-        alpha * (2.0 * xi * inv_2tau2) / (1.0 + u) + xi * inv_c2;
+    const double abs_x = std::fabs(xi);
+    if (alpha > 0.0 && abs_x > 0.0) {
+      if (abs_x <= tau) {
+        const double r = xi / tau;
+        const double u = 0.5 * r * r;
+        nll += alpha * std::log1p(u);
+        res.grad[i] += alpha * ((r / tau) / (1.0 + u));
+      } else {
+        const double s = tau / abs_x;
+        const double two_s2 = 2.0 * s * s;
+        nll += alpha * (2.0 * (std::log(abs_x) - log_tau) - kLog2 +
+                        std::log1p(two_s2));
+        res.grad[i] += alpha * ((2.0 / xi) / (1.0 + two_s2));
+      }
+    }
+    const double rc = xi / c_slab;
+    nll += 0.5 * rc * rc;
+    res.grad[i] += rc / c_slab;
   }
   res.nll = nll;
   return res;
@@ -490,7 +505,7 @@ HorseshoeJointResult regularized_horseshoe_joint_nll_grad(
   res.grad_delta_w.assign(n, 0.0);
   res.grad_log_lambda.assign(n, 0.0);
 
-  const double eps2 = eps_scale * eps_scale;
+  const double log_eps2 = 2.0 * std::log(eps_scale);
   const double b = 2.0 * log_c;
   double nll = 0.0;
 
@@ -509,20 +524,21 @@ HorseshoeJointResult regularized_horseshoe_joint_nll_grad(
     const double log_prec =
         m_ab + std::log(std::exp(neg_a_shift) + std::exp(neg_b_shift));
     const double log_var_raw = -log_prec;
-    const double var_raw =
-        (log_var_raw < -740.0) ? 0.0 : std::exp(log_var_raw);
-    const double var_eff = var_raw + eps2;
-    const double inv_var = 1.0 / var_eff;
+    const double diff_ve = log_var_raw - log_eps2;
+    const double log_var_eff =
+        std::max(log_var_raw, log_eps2) + std::log1p(std::exp(-std::abs(diff_ve)));
+    const double inv_sqrt_var_eff = std::exp(-0.5 * log_var_eff);
+    const double w_scaled = w * inv_sqrt_var_eff;
+    const double w2_inv_var = w_scaled * w_scaled;
 
     // -log p(w | tau, lam, c; eps_scale)
-    nll += 0.5 * std::log(var_eff) + 0.5 * w * w * inv_var;
-    res.grad_delta_w[e] = w * inv_var;
+    nll += 0.5 * log_var_eff + 0.5 * w2_inv_var;
+    res.grad_delta_w[e] = w_scaled * inv_sqrt_var_eff;
 
-    const double d_nll_d_var =
-        0.5 * (inv_var - w * w * inv_var * inv_var);
+    const double ratio = sigmoid_stable(diff_ve);
     const double sig_a = sigmoid_stable(b - a);
     const double sig_b = 1.0 - sig_a;
-    const double d_common = 2.0 * d_nll_d_var * var_raw;
+    const double d_common = (1.0 - w2_inv_var) * ratio;
     res.grad_log_lambda[e] += d_common * sig_a;
     res.grad_log_tau += d_common * sig_a;
     res.grad_log_c += d_common * sig_b;
@@ -543,10 +559,13 @@ HorseshoeJointResult regularized_horseshoe_joint_nll_grad(
   // Inv-Gamma prior on c^2 ~ InvGamma(slab_df/2, slab_df*slab_scale^2/2) with Jacobian c^2:
   //   slab_df * log_c + 0.5 * slab_df * slab_scale^2 * exp(-2 * log_c)
   const double num = slab_df * slab_scale * slab_scale;
-  const double neg2c = std::clamp(-2.0 * log_c, -700.0, 700.0);
+  const double raw_neg2c = -2.0 * log_c;
+  const double neg2c = std::clamp(raw_neg2c, -700.0, 700.0);
   const double inv_c2 = std::exp(neg2c);
   nll += slab_df * log_c + 0.5 * num * inv_c2;
-  res.grad_log_c += slab_df - num * inv_c2;
+  res.grad_log_c += (raw_neg2c > -700.0 && raw_neg2c < 700.0)
+                        ? (slab_df - num * inv_c2)
+                        : slab_df;
 
   res.nll = nll;
   return res;
@@ -1155,6 +1174,20 @@ void CppAdamW::unfreeze(const std::vector<size_t> &indices) {
     }
   }
 
+void CppAdamW::set_lr_multipliers(std::vector<double> lr_multipliers) {
+    if (!lr_multipliers.empty() && lr_multipliers.size() != z_.size()) {
+      throw std::invalid_argument(
+          "CppAdamW::set_lr_multipliers: size mismatch");
+    }
+    for (double m : lr_multipliers) {
+      if (!(std::isfinite(m) && m >= 0.0)) {
+        throw std::invalid_argument(
+            "CppAdamW::set_lr_multipliers: multipliers must be finite and >= 0");
+      }
+    }
+    lr_multipliers_ = std::move(lr_multipliers);
+  }
+
 std::pair<double, double> CppAdamW::step_raw(const double *grad, size_t len) {
     const size_t n = z_.size();
     if (len != n || (n > 0u && grad == nullptr)) {
@@ -1190,6 +1223,9 @@ std::pair<double, double> CppAdamW::step_raw(const double *grad, size_t len) {
 
     for (size_t i = 0u; i < n; ++i) {
       if (frozen_[i] != 0u) continue;
+      const double mult_i = lr_multipliers_.empty() ? 1.0 : lr_multipliers_[i];
+      if (mult_i == 0.0) continue;
+      const double eff_lr = lr_t * mult_i;
       const uint64_t pi_step = ++param_steps_[i];
       const double bc1 =
           1.0 - std::pow(beta1_, static_cast<double>(pi_step));
@@ -1201,9 +1237,9 @@ std::pair<double, double> CppAdamW::step_raw(const double *grad, size_t len) {
       const double m_hat = m_[i] / bc1;
       const double v_hat = v_[i] / bc2;
       if (weight_decay_ > 0.0) {
-        z_[i] *= (1.0 - lr_t * weight_decay_);
+        z_[i] *= (1.0 - eff_lr * weight_decay_);
       }
-      z_[i] -= lr_t * m_hat / (std::sqrt(v_hat) + eps_);
+      z_[i] -= eff_lr * m_hat / (std::sqrt(v_hat) + eps_);
     }
     return {grad_norm, lr_t};
   }

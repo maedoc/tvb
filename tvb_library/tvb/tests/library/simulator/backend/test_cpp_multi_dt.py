@@ -2157,7 +2157,7 @@ def test_multi_dt_stft_tokens_uses_per_subnet_fs_retained_and_rerun():
         np.array([[[0.1], [0.2]], [[-0.1], [0.0]]], dtype=np.float32),
         np.array([[[0.2], [0.1]], [[0.0], [0.1]]], dtype=np.float32),
     ]
-    fp = {"stft_win_samples": 16, "stft_hop_samples": 8, "stft_f_max_hz": 0.15}
+    fp = {"stft_win_samples": 16, "stft_hop_samples": 8, "stft_f_max_hz": 150.0}
     pgrid = {"slow.a": np.array([-2.0, -1.8], dtype=np.float32)}
 
     r_t = ir_adapters.run_ir_sweep_result(
@@ -2186,10 +2186,10 @@ def test_multi_dt_stft_tokens_uses_per_subnet_fs_retained_and_rerun():
     assert r_f.online_features["slow"]["stft_tokens"].shape == (2, 7, 10)
     for si in range(2):
         ref_fast = dict(
-            feat_mod.compute_features(r_t.raw["fast"][si], ["stft_tokens"], fs=2.0, **fp)
+            feat_mod.compute_features(r_t.raw["fast"][si], ["stft_tokens"], fs=2000.0, **fp)
         )["stft_tokens"]
         ref_slow = dict(
-            feat_mod.compute_features(r_t.raw["slow"][si], ["stft_tokens"], fs=0.5, **fp)
+            feat_mod.compute_features(r_t.raw["slow"][si], ["stft_tokens"], fs=500.0, **fp)
         )["stft_tokens"]
         np.testing.assert_allclose(
             r_t.online_features["fast"]["stft_tokens"][si], ref_fast, rtol=1e-5, atol=1e-5

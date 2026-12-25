@@ -241,8 +241,9 @@ def plot_empirical_kasanov(
     fig, axes = plt.subplots(2, 2, figsize=(13.0, 9.0))
     tag = " [synthetic]" if beh.get("is_synthetic") or subject_id == "synthetic" else ""
     fig.suptitle(
-        f"Kasanov et al. (2025) — Empirical 6 Hz tACS Null Theta & Alpha Suppression{tag}",
-        fontsize=12.0,
+        f"Kasanov et al. (2025) — Single-Subject Resting EEG ({subject_id}, all-ch avg; no CSD/ICA/ROIs){tag}\n"
+        "Paper n=25: rest null (θ p=.285, α p=.466); WM-delay suppression (α p=.002, β p=.015)",
+        fontsize=11.0,
         fontweight="bold",
     )
 
@@ -345,7 +346,7 @@ def plot_tvb_tacs_limits(
     ax.axvline(0.0, color="#e63946", ls="--", lw=1.1, label="Hopf bifurcation (a=0)")
     ax.set_xlabel("Hopf bifurcation parameter a (ms⁻¹)")
     ax.set_ylabel("Post-stimulus envelope decay τ (ms)")
-    ax.set_title("Rapid Post-Stimulus Relaxation (nb.sweep, dt=1 ms)")
+    ax.set_title("Rapid Post-Stimulus Relaxation (nb.sweep, Heun dt=0.5 ms)")
     ax.legend(fontsize=8)
 
     ax = axes[1, 0]

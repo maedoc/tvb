@@ -55,7 +55,7 @@ def coupling(cX, weights, state, di):
 
 % for cvar, cterm in zip(sim.model.cvar, sim.model.coupling_terms):
             x_i = state[${cvar}, 0, i]
-	    x_j = state[${cvar}, di[i, j], j]
+            x_j = state[${cvar}, di[i, j], j]
             cX[${loop.index}, i] += wij * ${sim.coupling.pre_expr}
 % endfor
 

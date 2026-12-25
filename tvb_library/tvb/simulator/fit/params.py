@@ -162,8 +162,9 @@ class SigmoidBox(Bijector):
     eps: float = 1e-7
 
     def __post_init__(self):
-        if not (np.isfinite(self.lo) and np.isfinite(self.hi) and self.hi > self.lo):
-            raise ValueError(f"SigmoidBox requires finite hi > lo, got ({self.lo}, {self.hi})")
+        span = float(self.hi - self.lo)
+        if not (np.isfinite(self.lo) and np.isfinite(self.hi) and np.isfinite(span) and span > 0.0):
+            raise ValueError(f"SigmoidBox requires finite hi > lo with finite span, got ({self.lo}, {self.hi})")
 
     def to_cpp_spec(self, n: int) -> List[Any]:
         return [
@@ -173,13 +174,17 @@ class SigmoidBox(Bijector):
 
     def forward_and_jac(self, z: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         zf = np.asarray(z, dtype=np.float64)
+        span = float(self.hi - self.lo)
+        if not (np.isfinite(self.lo) and np.isfinite(self.hi) and np.isfinite(span) and span > 0.0):
+            raise ValueError(f"SigmoidBox requires finite hi > lo with finite span, got ({self.lo}, {self.hi})")
         with np.errstate(over="ignore", under="ignore"):
             s = np.where(zf >= 0.0, 1.0 / (1.0 + np.exp(-zf)), np.exp(zf) / (1.0 + np.exp(zf)))
-        span = float(self.hi - self.lo)
         return self.lo + span * s, span * s * (1.0 - s)
 
     def inverse(self, theta: np.ndarray) -> np.ndarray:
         span = float(self.hi - self.lo)
+        if not (np.isfinite(self.lo) and np.isfinite(self.hi) and np.isfinite(span) and span > 0.0):
+            raise ValueError(f"SigmoidBox requires finite hi > lo with finite span, got ({self.lo}, {self.hi})")
         u = np.clip((np.asarray(theta, dtype=np.float64) - self.lo) / span, self.eps, 1.0 - self.eps)
         return np.log(u / (1.0 - u))
 
@@ -515,7 +520,7 @@ class FitParameter(ReprHTMLMixin):
 
     path: str
     initial: Optional[Union[float, np.ndarray]] = None
-    bounds: Optional[Tuple[float, float]] = None
+    bounds: Optional[Tuple[Optional[float], Optional[float]]] = None
     positive: bool = False
     bijector: Optional[Bijector] = None
     weight_mode: str = "additive"  # 'additive' (W0 + delta), 'multiplicative'/'scale' (W0 * theta), 'log_scale' (W0 * exp(delta)), 'direct'
@@ -544,7 +549,17 @@ class FitParameter(ReprHTMLMixin):
         if self.bijector is not None:
             return self.bijector
         if self.bounds is not None:
-            return SigmoidBox(float(self.bounds[0]), float(self.bounds[1]))
+            lo, hi = self.bounds
+            if lo is None and hi is None:
+                return Identity()
+            if hi is None:
+                return Softplus(lo=float(lo))
+            if lo is None:
+                raise ValueError(
+                    f"Half-bounded upper-only bounds ({lo!r}, {hi!r}) for {self.path!r} "
+                    "are not supported; pass an explicit bijector."
+                )
+            return SigmoidBox(float(lo), float(hi))
         if self.positive:
             return Softplus()
         return Identity()

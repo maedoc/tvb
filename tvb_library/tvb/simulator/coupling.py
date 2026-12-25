@@ -78,11 +78,14 @@ following:
 
 """
 
+import threading
 import numpy
 
 from tvb.basic.neotraits.api import HasTraits, NArray, Attr, Range
 from .history import SparseHistory
 from .common import simple_gen_astr
+
+_SPARSE_SRC_CTX = threading.local()
 
 
 class Coupling(HasTraits):
@@ -164,13 +167,59 @@ class SparseCoupling(Coupling):
         assert x_i.shape == (h.n_cvar, h.n_nnzw, h.n_mode)
         #                              ^ to (rows)
 
-        pre = self.pre(x_i, x_j)
+        prev_ctx = getattr(_SPARSE_SRC_CTX, "info", None)
+        _SPARSE_SRC_CTX.info = (h.nnz_col_el_idx, int(h.n_node))
+        try:
+            pre = self.pre(x_i, x_j)
+        finally:
+            if prev_ctx is None:
+                if hasattr(_SPARSE_SRC_CTX, "info"):
+                    del _SPARSE_SRC_CTX.info
+            else:
+                _SPARSE_SRC_CTX.info = prev_ctx
         assert pre.shape == (h.n_cvar, h.n_nnzw, h.n_mode)
 
         weights_col = h.nnz_weights.reshape((h.n_nnzw, 1))
         lri, nzr = self._lri(h.nnz_row_el_idx)
         sum[:, nzr] = numpy.add.reduceat(weights_col * pre, lri, axis=1)
         return self.post(sum)
+
+
+def _shape_coupling_param(param, x, *, name="param", node_axis=1):
+    arr = numpy.asarray(param)
+    if x.ndim == 3 and arr.ndim == 1 and arr.size > 1:
+        n_nodes, n_modes = x.shape[node_axis], x.shape[2]
+        if arr.shape[0] == n_nodes:
+            if n_modes == n_nodes:
+                node_shape = f"({n_nodes}, 1, 1)" if node_axis == 0 else f"(1, {n_nodes}, 1)"
+                raise ValueError(
+                    f"Ambiguous 1D coupling parameter {name!r} of shape {arr.shape} "
+                    f"when n_nodes == n_modes == {n_nodes}; pass shape {node_shape} "
+                    f"for per-node or (1, 1, {n_modes}) for per-mode."
+                )
+            shape = [1, 1, 1]
+            shape[node_axis] = n_nodes
+            return arr.reshape(tuple(shape))
+    return arr
+
+
+def _shape_coupling_param_src(param, x, *, name="param"):
+    src_ctx = getattr(_SPARSE_SRC_CTX, "info", None)
+    if src_ctx is not None and x.ndim == 3:
+        col_idx, n_src = src_ctx
+        arr = numpy.asarray(param)
+        if arr.ndim == 1 and arr.size > 1:
+            n_modes = x.shape[2]
+            if arr.shape[0] == n_src:
+                if n_modes == n_src:
+                    raise ValueError(
+                        f"Ambiguous 1D coupling parameter {name!r} of shape {arr.shape} "
+                        f"when n_src_nodes == n_modes == {n_src}; pass shape (1, {n_src}, 1) "
+                        f"for per-node or (1, 1, {n_modes}) for per-mode."
+                    )
+                return arr[col_idx].reshape(1, -1, 1)
+            return arr
+    return _shape_coupling_param(param, x, name=name)
 
 
 class Linear(SparseCoupling):
@@ -200,7 +249,9 @@ class Linear(SparseCoupling):
     post_expr = 'a * gx + b'
 
     def post(self, gx):
-        return self.a * gx + self.b
+        a = _shape_coupling_param(self.a, gx, name="a")
+        b = _shape_coupling_param(self.b, gx, name="b")
+        return a * gx + b
 
     def __str__(self):
         return simple_gen_astr(self, 'a b')
@@ -224,7 +275,7 @@ class Scaling(SparseCoupling):
     )
 
     def post(self, gx):
-        return self.a * gx
+        return _shape_coupling_param(self.a, gx, name="a") * gx
 
     def __str__(self):
         return simple_gen_astr(self, 'a')
@@ -267,7 +318,11 @@ class HyperbolicTangent(SparseCoupling):
         doc="Standard deviation of the coupling")
 
     def pre(self, x_i, x_j):
-        return self.a * (1 +  numpy.tanh((self.b * x_j - self.midpoint) / self.sigma))
+        a = _shape_coupling_param_src(self.a, x_j, name="a")
+        b = _shape_coupling_param_src(self.b, x_j, name="b")
+        midpoint = _shape_coupling_param_src(self.midpoint, x_j, name="midpoint")
+        sigma = _shape_coupling_param_src(self.sigma, x_j, name="sigma")
+        return a * (1 + numpy.tanh((b * x_j - midpoint) / sigma))
 
     def __str__(self):
         return simple_gen_astr(self, 'a b midpoint sigma')
@@ -325,7 +380,12 @@ class Sigmoidal(Coupling):
         return simple_gen_astr(self, 'cmin cmax midpoint a sigma')
 
     def post(self, gx):
-        return self.cmin + ((self.cmax - self.cmin) / (1.0 + numpy.exp(-self.a *((gx - self.midpoint) / self.sigma))))
+        cmin = _shape_coupling_param(self.cmin, gx, name="cmin", node_axis=0)
+        cmax = _shape_coupling_param(self.cmax, gx, name="cmax", node_axis=0)
+        a = _shape_coupling_param(self.a, gx, name="a", node_axis=0)
+        midpoint = _shape_coupling_param(self.midpoint, gx, name="midpoint", node_axis=0)
+        sigma = _shape_coupling_param(self.sigma, gx, name="sigma", node_axis=0)
+        return cmin + ((cmax - cmin) / (1.0 + numpy.exp(-a * ((gx - midpoint) / sigma))))
 
 
 class SigmoidalJansenRit(Coupling):
@@ -337,6 +397,10 @@ class SigmoidalJansenRit(Coupling):
         c_{min} + (c_{max} - c_{min}) / (1.0 + \exp(-r(x-midpoint)/\sigma))
 
     Assumes that x has have two state variables.
+
+    1-D parameters in ``pre`` (``cmin``, ``cmax``, ``midpoint``, ``r``) are
+    interpreted per source node (axis 1 of ``x_j[:, 0] - x_j[:, 1]``), whereas
+    1-D ``a`` in ``post`` is interpreted per target node (axis 0 of ``gx``).
 
     """
 
@@ -374,12 +438,17 @@ class SigmoidalJansenRit(Coupling):
         return simple_gen_astr(self, 'cmin cmax midpoint a r')
 
     def pre(self, x_i, x_j):
-        pre = self.cmin + \
-              (self.cmax - self.cmin) / (1.0 + numpy.exp(self.r * (self.midpoint - (x_j[:, 0] - x_j[:, 1]))))
+        diff = x_j[:, 0] - x_j[:, 1]
+        ref = diff if diff.ndim == 3 else x_j
+        cmin = _shape_coupling_param(self.cmin, ref, name="cmin")
+        cmax = _shape_coupling_param(self.cmax, ref, name="cmax")
+        midpoint = _shape_coupling_param(self.midpoint, ref, name="midpoint")
+        r = _shape_coupling_param(self.r, ref, name="r")
+        pre = cmin + (cmax - cmin) / (1.0 + numpy.exp(r * (midpoint - diff)))
         return pre[:, numpy.newaxis]
 
     def post(self, gx):
-        return self.a * gx
+        return _shape_coupling_param(self.a, gx, name="a", node_axis=0) * gx
 
 
 class PreSigmoidal(Coupling):
@@ -457,12 +526,12 @@ class PreSigmoidal(Coupling):
         A_j = self.H * (self.Q + numpy.tanh(self.G * _))
         if self.dynamic:
             c_0 = (g_ij[:,0] * A_j[:,0]).sum(axis=0)
-            c_1 = numpy.diag(A_j[:,0,:,0])[:, na].copy()
+            c_1 = numpy.diagonal(A_j[:, 0], axis1=0, axis2=1).T.copy()
             if self.globalT:
-                c_1[:] = c_1.mean()
+                c_1[:] = c_1.mean(axis=0, keepdims=True)
             return numpy.array([c_0, c_1])
         else: # static threshold
-            return (g_ij.transpose((2, 1, 0, 3)) * A_j).sum(axis=0)
+            return (g_ij * A_j).sum(axis=2).transpose((1, 0, 2))
 
 
 class Difference(SparseCoupling):
@@ -489,7 +558,7 @@ class Difference(SparseCoupling):
         return x_j - x_i
 
     def post(self, gx):
-        return self.a * gx
+        return _shape_coupling_param(self.a, gx, name="a") * gx
 
 
 class Kuramoto(SparseCoupling):
@@ -513,4 +582,4 @@ class Kuramoto(SparseCoupling):
         return numpy.sin(x_j - x_i)
 
     def post(self, gx):
-        return self.a / gx.shape[0] * gx
+        return _shape_coupling_param(self.a, gx, name="a") / gx.shape[0] * gx

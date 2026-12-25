@@ -45,6 +45,9 @@ fn main(
   let has_band: bool = (ubo.feat_cfg.w != 0u);
   let band_lo: fp64 = f64_bits_to_fp64(vec2<u32>(ubo.band_bits.x, ubo.band_bits.y));
   let band_hi: fp64 = f64_bits_to_fp64(vec2<u32>(ubo.band_bits.z, ubo.band_bits.w));
+  let band_eps: fp64 = vec2<f32>(9.999999960041972e-13, 3.995802577688237e-21);
+  let band_lo_tol: fp64 = fp64_sub(band_lo, band_eps);
+  let band_hi_tol: fp64 = fp64_add(band_hi, band_eps);
   let total_ser: u32 = n_series * B_batch;
   let step_g: u32 = nwg.x * 64u;
 
@@ -116,7 +119,7 @@ fn main(
         var sum_p: fp64 = FP64_ZERO;
         for (var k: u32 = 0u; k < n_freq; k += 1u) {
           let fk: fp64 = st_fp64(freqs_off + k * 2u);
-          if (!has_band || (fp64_ge(fk, band_lo) && fp64_le(fk, band_hi))) {
+          if (!has_band || (fp64_ge(fk, band_lo_tol) && fp64_le(fk, band_hi_tol))) {
             sum_p = fp64_add(sum_p, mf_fp64(sp_off + k * 2u));
           }
         }

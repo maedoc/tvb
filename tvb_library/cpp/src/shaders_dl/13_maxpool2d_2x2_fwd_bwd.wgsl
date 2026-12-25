@@ -52,17 +52,24 @@ fn main(
 
       var best_v = v0;
       var best_k: u32 = 0u;
-      if (v1 > best_v) {
+      var best_nan: bool = dl_isnan(v0);
+      let v1_nan = dl_isnan(v1);
+      if (v1_nan || (!best_nan && v1 > best_v)) {
         best_v = v1;
         best_k = 1u;
+        best_nan = v1_nan;
       }
-      if (v2 > best_v) {
+      let v2_nan = dl_isnan(v2);
+      if (v2_nan || (!best_nan && v2 > best_v)) {
         best_v = v2;
         best_k = 2u;
+        best_nan = v2_nan;
       }
-      if (v3 > best_v) {
+      let v3_nan = dl_isnan(v3);
+      if (v3_nan || (!best_nan && v3 > best_v)) {
         best_v = v3;
         best_k = 3u;
+        best_nan = v3_nan;
       }
 
       W_acc(oy + tid, best_v, acc);
@@ -83,8 +90,14 @@ fn main(
     if (oh < H_out && ow < W_out) {
       let out_idx = (bc * H_out + oh) * W_out + ow;
       let local_k = (hi & 1u) * 2u + (wi & 1u);
-      if (u32(round(S(oidx + out_idx))) == local_k) {
-        dv = S(oy + out_idx);
+      let idx_raw = S(oidx + out_idx);
+      if (dl_isfinite(idx_raw)) {
+        let idx_r = round(idx_raw);
+        if (idx_r >= 0.0 && idx_r < 4.0) {
+          if (u32(idx_r) == local_k) {
+            dv = S(oy + out_idx);
+          }
+        }
       }
     }
     W_acc(ox + tid, dv, acc);

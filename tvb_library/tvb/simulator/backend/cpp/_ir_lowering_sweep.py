@@ -2245,9 +2245,55 @@ class _SweepUnpackAccum:
     bold_times: Optional[np.ndarray] = None
     bw_global: Optional[Tuple[np.ndarray, np.ndarray]] = None
     bw_local: Dict[str, Tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    projection_traces: Dict[str, np.ndarray] = field(default_factory=dict)
+    projection_times: Dict[str, np.ndarray] = field(default_factory=dict)
+    eeg: Optional[np.ndarray] = None
+    meg: Optional[np.ndarray] = None
+    seeg: Optional[np.ndarray] = None
     times: Optional[np.ndarray] = None
     times_is_master: bool = False
     global_trace: Optional[np.ndarray] = None
+
+
+def _proj_mon_base_key(mon) -> Optional[str]:
+    from tvb.simulator import monitors as tvb_mon
+
+    if isinstance(mon, ir.MonitorSpec):
+        k = getattr(mon, "kind", None)
+        if k in (ir.MonitorKind.EEG, ir.MonitorKind.MEG, ir.MonitorKind.iEEG, ir.MonitorKind.Projection):
+            return {
+                ir.MonitorKind.EEG: "eeg",
+                ir.MonitorKind.MEG: "meg",
+                ir.MonitorKind.iEEG: "ieeg",
+                ir.MonitorKind.Projection: "projection",
+            }[k]
+        return None
+    if isinstance(mon, tvb_mon.Projection):
+        if isinstance(mon, tvb_mon.EEG):
+            return "eeg"
+        if isinstance(mon, tvb_mon.MEG):
+            return "meg"
+        if isinstance(mon, tvb_mon.iEEG):
+            return "ieeg"
+        return type(mon).__name__.lower()
+    return None
+
+
+def _store_proj_sweep_trace(acc: _SweepUnpackAccum, base_key: str, t_np: np.ndarray, d_np: np.ndarray) -> None:
+    key = base_key
+    if key in acc.projection_traces:
+        n = 1
+        while f"{base_key}_{n}" in acc.projection_traces:
+            n += 1
+        key = f"{base_key}_{n}"
+    acc.projection_traces[key] = d_np
+    acc.projection_times[key] = t_np
+    if base_key == "eeg" and acc.eeg is None:
+        acc.eeg = d_np
+    elif base_key == "meg" and acc.meg is None:
+        acc.meg = d_np
+    elif base_key == "ieeg" and acc.seeg is None:
+        acc.seeg = d_np
 
 
 def _unpack_default_auto_raw_outputs(
@@ -2353,6 +2399,11 @@ def _process_tagged_monitor_output(
         else:
             acc.bw_global = (t_np, d_np)
         return
+    proj_key = _proj_mon_base_key(mon)
+    if proj_key is not None:
+        if eff_retain_traces:
+            _store_proj_sweep_trace(acc, proj_key, t_np, d_np)
+        return
     is_bold, is_raw = _is_bold_mon(mon), _is_raw_mon(mon)
     use_mc_mon = isinstance(mon, ir.MonitorSpec) and bool(getattr(mon, "use_master_clock", False))
     t_np, d_np, aligned_to_master = _resolve_sweep_stream_with_zoh(
@@ -2381,8 +2432,7 @@ def _unpack_sweep_monitor_outputs(
             mon_outputs, subnets_in, dt0, nstep, prof_enum, master_grid_zoh,
             eff_retain_traces, initial_states, n_sweep_eff, mode_red_eff,
         )
-        return acc.tavg, acc.ctavg, acc.raw_out, acc.raw_times_map, acc.bold_out, acc.bold_times, acc.bw_global, acc.bw_local, acc.times, acc.global_trace
-
+        return acc
     acc = _SweepUnpackAccum()
     init_cache: Dict[int, np.ndarray] = {}
     target_emit_ticks_by_cat, has_tail_by_cat = _compute_zoh_target_emit_ticks(tagged_mons, subnets_in, dt0)
@@ -2393,9 +2443,11 @@ def _unpack_sweep_monitor_outputs(
             target_emit_ticks_by_cat, has_tail_by_cat, initial_states, n_sweep_eff,
             mode_red_eff, init_cache, master_grid_zoh, eff_retain_traces, stream_times_by_cat,
         )
+    if acc.times is None and acc.projection_times:
+        acc.times = next(iter(acc.projection_times.values()))
     if master_grid_zoh and eff_retain_traces:
         _check_aligned_stream_times(stream_times_by_cat)
-    return acc.tavg, acc.ctavg, acc.raw_out, acc.raw_times_map, acc.bold_out, acc.bold_times, acc.bw_global, acc.bw_local, acc.times, acc.global_trace
+    return acc
 
 
 def _scatter_merged_tavg(tavg: Dict[str, np.ndarray], subnets_in, idx_map: Dict[str, np.ndarray]) -> np.ndarray:
@@ -2522,11 +2574,13 @@ def _resolve_feat_key(
     fmi: int, is_default_auto_raw: bool, subnets_in, tagged_mons, feat_map: dict
 ) -> str:
     if is_default_auto_raw and 0 <= fmi < len(subnets_in):
-        return subnets_in[fmi].name
+        base = subnets_in[fmi].name
+        return base if base not in feat_map else f"{base}:monitor_{fmi}"
     if 0 <= fmi < len(tagged_mons):
         _, is_local_f, si_f, _ = tagged_mons[fmi]
         if is_local_f or len(subnets_in) == 1:
-            return subnets_in[si_f].name
+            base = subnets_in[si_f].name
+            return base if base not in feat_map else f"{base}:monitor_{fmi}"
         return "global" if "global" not in feat_map else f"monitor_{fmi}"
     return f"monitor_{fmi}"
 
@@ -2684,9 +2738,12 @@ def _prepare_sweep_feature_config(
     }
     eff_fp = _lower_feature_params(feature_params)
     min_dt_samp = min(mon_dt_samps.values()) if mon_dt_samps else dt0
-    explicit_fs = isinstance(feature_params, ir.FeatureParams) or (isinstance(feature_params, Mapping) and "fs" in feature_params)
+    explicit_fs = (
+        (isinstance(feature_params, Mapping) and "fs" in feature_params)
+        or (isinstance(feature_params, ir.FeatureParams) and bool(getattr(feature_params, "fs_explicit", False)))
+    )
     if not explicit_fs and min_dt_samp > 0.0:
-        eff_fp.fs = 1.0 / float(min_dt_samp)
+        eff_fp.fs = 1000.0 / float(min_dt_samp)
     return eff_fmis, mon_dt_samps, min_dt_samp, eff_fp
 
 
@@ -2834,10 +2891,13 @@ def run_ir_sweep_result(
     mode_red_eff = ir.ModeReduction.Preserve if prof_enum == ir.ScientificProfile.ClassicCompat else ir.ModeReduction.Sum
     mon_outputs = _unpack_ir_monitor_outputs(ir_res)
 
-    tavg, ctavg, raw_out, raw_times_map, bold_out, bold_times, bw_global, bw_local, times, global_trace = _unpack_sweep_monitor_outputs(
+    mon_acc = _unpack_sweep_monitor_outputs(
         is_default_auto_raw, tagged_mons, mon_outputs, subnets_in, dt0, nstep, prof_enum,
         master_grid_zoh, eff_retain_traces, initial_states, int(ir_res.n_sweep), mode_red_eff,
     )
+    tavg, ctavg, raw_out, raw_times_map = mon_acc.tavg, mon_acc.ctavg, mon_acc.raw_out, mon_acc.raw_times_map
+    bold_out, bold_times, bw_global, bw_local = mon_acc.bold_out, mon_acc.bold_times, mon_acc.bw_global, mon_acc.bw_local
+    times, global_trace = mon_acc.times, mon_acc.global_trace
     merged = _merge_sweep_tavg_traces(tavg, global_trace, subnets_in, same_dt, node_indices, merge) if (eff_retain_traces and merge is not False) else None
     merge_reason = None if merged is not None else _explain_merge_unavailable(tavg, global_trace, subnets_in, same_dt, merge)
 
@@ -2876,7 +2936,14 @@ def run_ir_sweep_result(
         device_used=dev_used,
         gpu_hybrid_feature_readback=bool(getattr(ir_res, "gpu_hybrid_feature_readback", False)),
         online_feature_windows=_extract_online_feature_windows(eff_fp),
+        eeg=mon_acc.eeg,
+        meg=mon_acc.meg,
+        seeg=mon_acc.seeg,
+        projection_traces=(mon_acc.projection_traces or None),
+        projection_times=(mon_acc.projection_times or None),
         merge_unavailable_reason=merge_reason,
         n_completed=n_completed_eff,
+        shared_noise=bool(shared_noise),
+        row_seeds=(np.asarray(row_seeds, dtype=np.uint64) if row_seeds is not None else None),
     )
 

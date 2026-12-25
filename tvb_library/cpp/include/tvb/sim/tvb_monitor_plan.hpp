@@ -157,6 +157,8 @@ struct CompiledMonitor {
   bool classic_truncate_period = false;                ///< Truncate `period / clock_dt` instead of round-half-even.
   bool mosaic_legacy_timestamps = false;               ///< Quantize timestamps via `float64(float32(clock_dt))`.
   bool flush_partial_tail = false;                     ///< Emit trailing partial `WindowAvgMon` window on finalize.
+  bool anti_alias = false;                             ///< `SubSample`: apply single-pole EMA (`tau = period / (2*pi)`) before decimating.
+  double aa_alpha = 0.0;                               ///< EMA smoothing factor `-expm1(-2*pi / istep)` when `anti_alias && istep > 1`.
 
   int n_sensors = 0;                                   ///< Output sensor count (`Projection`/`EEG`/`MEG`/`iEEG`).
   std::vector<float> gain;                             ///< Sanitized gain matrix `(n_sensors, src_n_nodes)`.
@@ -343,6 +345,7 @@ inline std::shared_ptr<const MonitorPlan> plan_monitors(
     cm.classic_truncate_period = ms.classic_truncate_period;
     cm.mosaic_legacy_timestamps = ms.mosaic_legacy_timestamps;
     cm.flush_partial_tail = ms.flush_partial_tail;
+    cm.anti_alias = (ms.kind == MonitorKind::SubSample) && ms.anti_alias;
 
     if (ms.scope == MonitorScope::Local) {
       if (ms.subnet_idx < 0 || ms.subnet_idx >= n_sn) {
@@ -483,6 +486,12 @@ inline std::shared_ptr<const MonitorPlan> plan_monitors(
       }
       cm.istep = detail::iround_positive(ms.period / cm.clock_dt,
                                          "plan_monitors: period/dt");
+    }
+    if (cm.kind == MonitorKind::SubSample && cm.anti_alias && cm.istep > 1) {
+      constexpr double kTwoPi = 6.28318530717958647692;
+      cm.aa_alpha = -std::expm1(-kTwoPi / static_cast<double>(cm.istep));
+    } else {
+      cm.aa_alpha = 0.0;
     }
 
     // Validate voi_indices (single VOI selection applied once during observation).
@@ -661,6 +670,8 @@ inline std::shared_ptr<const MonitorPlan> plan_monitors(
               static_cast<size_t>(cm.n_sensors),
               "plan_monitors: obsnoise n_voi*n_sensors");
           const size_t nsig_sz = ms.obsnoise.nsig.size();
+          // Note: when n_sensors == n_voi, 1D nsig uses sensor-first precedence
+          // (checked before n_voi in ProjectionMon and gpu_sweep_plan).
           if (nsig_sz != 0u && nsig_sz != 1u &&
               nsig_sz != static_cast<size_t>(cm.n_sensors) &&
               nsig_sz != static_cast<size_t>(cm.n_voi) &&
@@ -834,6 +845,7 @@ inline std::shared_ptr<const MonitorPlan> plan_monitors(
     h.update_u32(cm.classic_truncate_period ? 1u : 0u);
     h.update_u32(cm.mosaic_legacy_timestamps ? 1u : 0u);
     h.update_u32(cm.flush_partial_tail ? 1u : 0u);
+    h.update_u32(cm.anti_alias ? 1u : 0u);
 
     h.update_i32(cm.n_sensors);
     h.update_u64(static_cast<uint64_t>(cm.gain.size()));

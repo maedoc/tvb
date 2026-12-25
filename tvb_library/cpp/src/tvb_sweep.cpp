@@ -565,7 +565,8 @@ static void compute_fastpath_eligibility(const CompiledNetwork &net,
            sn.n_svar > 0 && sn.n_svar <= 5 && sn.n_cvar > 0 && sn.n_cvar <= 2) ||
           (sn.model_id == 11 && sn.n_svar == 8 && sn.n_cvar == 1)));
     const bool is_expr_target =
-        (sn.expr_program != nullptr && sn.n_svar > 0 && sn.n_cvar >= 0);
+        (sn.expr_program != nullptr && sn.n_svar > 0 && sn.n_cvar >= 0 &&
+         sn.expr_program->n_lc() == 0 && sn.n_lc_channels == 0);
     const bool heun_ok = (sn.integrator == IntegratorKind::Heun) ||
                          (sn.integrator == IntegratorKind::HeunStochastic &&
                           sn.noise.kind != NoiseKind::Multiplicative);

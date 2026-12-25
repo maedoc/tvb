@@ -191,20 +191,27 @@ def simulate_eeg_bold_csf_from_tavg(
     for i, b_val in enumerate(b_grid):
         e_nt = np.asarray(tavg_data[i, :, 0, :, 0], dtype=np.float64)
         eeg = e_nt @ gain_reg.T
-        eeg_f = filtfilt(b_d, a_d, eeg - eeg.mean(axis=0, keepdims=True), axis=0)
+        # Temporal demean followed by true spatial common-average reference (CAR across 62 channels)
+        eeg_c = eeg - eeg.mean(axis=0, keepdims=True)
+        eeg_car = eeg_c - eeg_c.mean(axis=1, keepdims=True)
+        eeg_f = filtfilt(b_d, a_d, eeg_car, axis=0)
         raw_env = np.mean(np.abs(hilbert(eeg_f, axis=0)), axis=1)
         n_bins = raw_env.size // step
         delta_env = raw_env[: n_bins * step].reshape(n_bins, step).mean(axis=1)
         e_glob = e_globs[i]
+        # Simplified proxy: drive Balloon-Windkessel solely from global mean firing rate (not regional BW average).
         # Single shared scale across all b_e preserves firing-rate amplitude modulation before BW.
         e_drv = (e_glob - float(e_glob.mean())) / ref_std * 0.25
         _, bold_raw = apply_balloon_windkessel(e_drv[:, None], dt_ms=dt_tavg_ms, tr_ms=tr_ms, preset="stephan2007_3t")
-        bold = np.asarray(bold_raw, dtype=np.float64).ravel()
-        bold_s = bold[trim:]
+        bold_full = np.asarray(bold_raw, dtype=np.float64).ravel()
+        bold_z_full = (bold_full - float(bold_full.mean())) / max(float(bold_full.std()), 1e-12)
+        csf_raw_full = np.maximum(0.0, -np.gradient(bold_z_full, dt_s))
+        csf_full = _venous_outflow_delay(csf_raw_full, dt_s=dt_s, tau_s=tau_v_s)
+        # Slice [trim:] after causal venous-outflow convolution to remove startup zero-ramp.
+        bold_s = bold_full[trim:]
         delta_s = delta_env[trim:]
+        csf = csf_full[trim:]
         bold_z = (bold_s - float(bold_s.mean())) / max(float(bold_s.std()), 1e-12)
-        csf_raw = np.maximum(0.0, -np.gradient(bold_z, dt_s))
-        csf = _venous_outflow_delay(csf_raw, dt_s=dt_s, tau_s=tau_v_s)
         n_min = min(delta_s.size, bold_z.size, csf.size)
         lags, cc_bc = lagged_corr(bold_z[:n_min], csf[:n_min], max_lag=50)
         _, cc_db = lagged_corr(delta_s[:n_min], bold_z[:n_min], max_lag=50)

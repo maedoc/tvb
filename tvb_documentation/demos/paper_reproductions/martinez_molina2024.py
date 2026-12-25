@@ -82,7 +82,10 @@ def diagnose_schaefer400_alignment(
     n = fc_ref.shape[0]
     half = n // 2
     iu = np.triu_indices(n, k=1)
-    fc_emp = np.mean([compute_fc(ts) for ts in hc_ts_list], axis=0)
+    fc_emp = np.tanh(
+        np.mean([np.arctanh(np.clip(compute_fc(ts), -0.999999, 0.999999)) for ts in hc_ts_list], axis=0)
+    )
+    np.fill_diagonal(fc_emp, 1.0)
     emp_homo = float(np.mean([fc_emp[i, i + half] for i in range(half)]))
     ref_homo = float(np.mean([fc_ref[i, i + half] for i in range(half)]))
     emp_glob = float(fc_emp[iu].mean())
@@ -213,17 +216,25 @@ def compute_fc_distance_curve(
     fc: np.ndarray,
     dist_mm: np.ndarray,
     n_bins: int = 20,
+    max_dist: float | None = None,
+    edges: np.ndarray | None = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Compute binned mean FC vs Euclidean distance (matching empirical ``corrfcn``)."""
     iu = np.triu_indices(fc.shape[0], k=1)
     d_vals = dist_mm[iu]
     f_vals = fc[iu]
-    edges = np.linspace(0.0, float(np.percentile(d_vals, 98)), n_bins + 1)
+    if edges is None:
+        d_max = float(np.percentile(d_vals, 98)) if max_dist is None else float(max_dist)
+        edges = np.linspace(0.0, d_max, n_bins + 1)
+    else:
+        edges = np.asarray(edges, dtype=np.float64)
+        n_bins = len(edges) - 1
     centers = 0.5 * (edges[:-1] + edges[1:])
-    curve = np.zeros(n_bins, dtype=np.float64)
+    curve = np.full(n_bins, np.nan, dtype=np.float64)
     for i in range(n_bins):
         m = (d_vals >= edges[i]) & (d_vals < edges[i + 1])
-        curve[i] = float(np.mean(f_vals[m])) if np.any(m) else 0.0
+        if np.any(m):
+            curve[i] = float(np.mean(f_vals[m]))
     return centers, curve
 
 
@@ -264,12 +275,14 @@ def compute_empirical_turbulence(
     lam_arr = np.asarray(lambdas, dtype=np.float64)
     kernels = [np.exp(-float(lam) * dist_mm) for lam in lam_arr]
     results: Dict[str, Dict[str, object]] = {}
+    iu_full = np.triu_indices(dist_mm.shape[0], k=1)
+    shared_edges = np.linspace(0.0, float(np.percentile(dist_mm[iu_full], 98)), 21)
     for gname, ts_list in data["groups"].items():
         turb_mat = np.zeros((len(ts_list), len(lam_arr)), dtype=np.float64)
         rloc_means = np.zeros((len(ts_list), len(lam_arr)), dtype=np.float64)
         autocorr_vals = np.zeros(len(ts_list), dtype=np.float64)
         cascade_vals = np.zeros(len(ts_list), dtype=np.float64)
-        fc_sum = np.zeros((dist_mm.shape[0], dist_mm.shape[0]), dtype=np.float64)
+        fc_z_sum = np.zeros((dist_mm.shape[0], dist_mm.shape[0]), dtype=np.float64)
         for s_idx, ts in enumerate(ts_list):
             phases = bandpass_hilbert_phase(ts, tr_s=tr_s)
             r_locals = []
@@ -284,15 +297,17 @@ def compute_empirical_turbulence(
             )
             autocorr_vals[s_idx] = float(np.mean(ic_lags))
             cascade_vals[s_idx] = compute_cross_scale_cascade(r_locals, lags=(1, 2, 3))
-            fc_sum += compute_fc(ts)
-        fc_mean = fc_sum / max(len(ts_list), 1)
-        centers, fc_curve = compute_fc_distance_curve(fc_mean, dist_mm)
+            fc_z_sum += np.arctanh(np.clip(compute_fc(ts), -0.999999, 0.999999))
+        fc_mean = np.tanh(fc_z_sum / max(len(ts_list), 1))
+        np.fill_diagonal(fc_mean, 1.0)
+        centers, fc_curve = compute_fc_distance_curve(fc_mean, dist_mm, edges=shared_edges)
         results[gname] = {
             "turb_mat": turb_mat,
             "rloc_means": rloc_means,
             "autocorr": autocorr_vals,
             "cascade": cascade_vals,
             "fc_mean": fc_mean,
+            "fc_dist_edges": shared_edges,
             "fc_dist_centers": centers,
             "fc_dist_curve": fc_curve,
             "f_diff": compute_peak_frequencies(ts_list, tr_s=tr_s),
@@ -334,6 +349,8 @@ def score_hopf_g_sweep(
     cascade = np.zeros(len(g_values), dtype=np.float64)
     fc_curves: List[np.ndarray] = []
     centers = None
+    first_emp = next(iter(emp_groups.values()), {})
+    shared_edges = first_emp.get("fc_dist_edges")
     for idx in range(len(g_values)):
         ts = np.asarray(traces_x[idx], dtype=np.float64)
         phases = bandpass_hilbert_phase(ts, tr_s=tr_s)
@@ -343,13 +360,13 @@ def score_hopf_g_sweep(
             np.mean(information_cascade(phases, dist_sub, lags=(1, 2, 3), lam=lam_ref, zero_diagonal=True, is_phase=True))
         )
         fc_sim = compute_fc(ts)
-        centers, curve = compute_fc_distance_curve(fc_sim, dist_sub)
+        centers, curve = compute_fc_distance_curve(fc_sim, dist_sub, edges=shared_edges)
         fc_curves.append(curve)
     fc_curve_arr = np.stack(fc_curves, axis=0)
     best_g: Dict[str, Tuple[int, float]] = {}
     for gname, info in emp_groups.items():
         emp_c = info["fc_dist_curve"]
-        errs = np.array([float(np.sqrt(np.mean((fc_curve_arr[i] - emp_c) ** 2))) for i in range(len(g_values))])
+        errs = np.array([float(np.sqrt(np.nanmean((fc_curve_arr[i] - emp_c) ** 2))) for i in range(len(g_values))])
         bi = int(np.argmin(errs))
         best_g[gname] = (bi, float(g_values[bi]))
     return {
@@ -432,19 +449,21 @@ def plot_hopf_sweep_and_reactivity(
     """Plot ``SupHopf`` G-sweep turbulence/cascade curves, FC fit, and perturbation reactivity."""
     fig, axes = plt.subplots(1, 3, figsize=(12.8, 3.8), constrained_layout=True)
     gv = sw_scores["g_values"]
-    axes[0].plot(gv, sw_scores["turb"], "-o", color="#d95f02", lw=2.0, label="Turbulence std($R_\\lambda$)")
+    l1 = axes[0].plot(gv, sw_scores["turb"], "-o", color="#d95f02", lw=2.0, label="Turbulence std($R_\\lambda$)")
     axes[0].set_xlabel("Global coupling $G$")
     axes[0].set_ylabel("Amplitude turbulence", color="#d95f02")
     ax0_r = axes[0].twinx()
-    ax0_r.plot(gv, sw_scores["cascade"], "--s", color="#1b9e77", lw=1.7, label=r"$R_\lambda$ autocorr.")
+    l2 = ax0_r.plot(gv, sw_scores["cascade"], "--s", color="#1b9e77", lw=1.7, label=r"$R_\lambda$ autocorr.")
     ax0_r.set_ylabel(r"$R_\lambda$ temp. autocorr. ($\lambda=0.09$)", color="#1b9e77")
+    lines = l1 + l2
+    axes[0].legend(lines, [ln.get_label() for ln in lines], frameon=False, fontsize=7.5, loc="best")
     axes[0].set_title("TVB SupHopf $G$-Sweep Dynamics")
 
     bi_hc, g_hc = sw_scores["best_g"]["HC"]
     bi_t1, g_t1 = sw_scores["best_g"]["TBI_3mo"]
     c = sw_scores["fc_dist_centers"]
-    axes[1].plot(c, emp["groups"]["HC"]["fc_dist_curve"], color="#1b9e77", lw=2.0, label="HC emp")
-    axes[1].plot(c, emp["groups"]["TBI_3mo"]["fc_dist_curve"], color="#d95f02", lw=2.0, label="TBI 3mo emp")
+    axes[1].plot(emp["groups"]["HC"]["fc_dist_centers"], emp["groups"]["HC"]["fc_dist_curve"], color="#1b9e77", lw=2.0, label="HC emp")
+    axes[1].plot(emp["groups"]["TBI_3mo"]["fc_dist_centers"], emp["groups"]["TBI_3mo"]["fc_dist_curve"], color="#d95f02", lw=2.0, label="TBI 3mo emp")
     if bi_hc == bi_t1:
         axes[1].plot(
             c,
@@ -467,7 +486,7 @@ def plot_hopf_sweep_and_reactivity(
     for idx, (lbl, info) in enumerate(reactivity.items()):
         t_axis = np.arange(len(info["curve"])) * float(dt_out_s)
         col = pal.get(lbl, fallback_colors[idx])
-        axes[2].plot(t_axis, info["curve"], lw=2.0, color=col, label=f"{lbl} (mean={info['mean_reactivity']:.2f})")
+        axes[2].plot(t_axis, info["curve"], lw=2.0, color=col, label=f"{lbl} (mean={info['mean_reactivity']:.3f})")
     axes[2].set_xlabel("Time post-perturbation (s)")
     axes[2].set_ylabel("Reactivity $\\|\\Delta x(t)\\| / \\varepsilon$")
     axes[2].set_title("In Silico Perturbation Reactivity")

@@ -137,7 +137,7 @@ def _preprocess_window(win: Dict[str, object], target_sfreq: float = TARGET_SFRE
     decim = max(1, int(round(sfreq / target_sfreq)))
     ds = filt[:, ::decim]
     ds_sfreq = sfreq / decim
-    ds_pulses = [p // decim for p in pulses]
+    ds_pulses = [int(round(p / decim)) for p in pulses]
     return _epoch_and_average(ds, ds_pulses, ds_sfreq)
 
 
@@ -147,6 +147,7 @@ def _epoch_and_average(
     sfreq: float,
     tmin_s: float = -0.35,
     tmax_s: float = 0.45,
+    reject_z: float = 25.0,
 ) -> Tuple[np.ndarray, np.ndarray, int]:
     i_pre = int(round(abs(tmin_s) * sfreq))
     i_post = int(round(tmax_s * sfreq))
@@ -154,14 +155,27 @@ def _epoch_and_average(
     valid = [data[:, p - i_pre : p + i_post] for p in pulses if p - i_pre >= 0 and p + i_post <= n_t]
     if not valid:
         raise RuntimeError("No full TMS epochs fit inside the fetched window")
-    epochs = np.stack(valid, axis=0)
     t_ms = (np.arange(-i_pre, i_post, dtype=np.float64) / sfreq) * 1000.0
     base_mask = (t_ms >= -350.0) & (t_ms <= -25.0)
-    epochs = epochs - np.mean(epochs[:, :, base_mask], axis=2, keepdims=True)
+    # Reject epochs carrying extreme non-TMS rail/EMG/blink transients (> reject_z), keeping at least 1
+    centered_eps = [ep - np.mean(ep[:, base_mask], axis=1, keepdims=True) for ep in valid]
+    clean_eps = []
+    for ep in centered_eps:
+        ep_sd = np.maximum(np.std(ep[:, base_mask], axis=1, keepdims=True), 1e-6)
+        if float(np.max(np.abs(ep / ep_sd))) <= reject_z:
+            clean_eps.append(ep)
+    if clean_eps:
+        epochs = np.stack(clean_eps, axis=0)
+    else:
+        epochs = np.stack(centered_eps, axis=0)
     evoked = np.mean(epochs, axis=0)
+    # Standardize and re-center on the exact compute_tep_metrics baseline window BEFORE clipping to [-15, 15]
     base_sd = np.maximum(np.std(evoked[:, base_mask], axis=1, keepdims=True), 1e-6)
-    evoked_z = np.clip(evoked / base_sd, -15.0, 15.0)
-    return evoked_z, t_ms, len(valid)
+    evoked_z = evoked / base_sd
+    tep_base_mask = (t_ms >= -300.0) & (t_ms <= -20.0)
+    evoked_z = evoked_z - np.mean(evoked_z[:, tep_base_mask], axis=1, keepdims=True)
+    evoked_z = np.clip(evoked_z, -15.0, 15.0)
+    return evoked_z, t_ms, int(epochs.shape[0])
 
 
 def _count_participants() -> int:
@@ -206,11 +220,16 @@ def load_bajwa2025_dataset(seed: int = 42, synthetic: bool = False) -> Dict[str,
         return _synthetic_bajwa2025_dataset(seed=seed)
 
 
-def compute_tep_metrics(evoked: np.ndarray, times_ms: np.ndarray, stim_ms: float = 0.0) -> Dict[str, object]:
+def compute_tep_metrics(
+    evoked: np.ndarray,
+    times_ms: np.ndarray,
+    stim_ms: float = 0.0,
+    resp_start_ms: float = 20.0,
+) -> Dict[str, object]:
     """Compute GFP and TVB native ``compute_pcist`` for a ``(n_ch, n_time)`` TEP."""
     t_rel = np.asarray(times_ms, dtype=np.float64) - float(stim_ms)
     base_mask = (t_rel >= -300.0) & (t_rel <= -20.0)
-    resp_mask = (t_rel >= 20.0) & (t_rel <= 350.0)
+    resp_mask = (t_rel >= float(resp_start_ms)) & (t_rel <= 350.0)
     base_mu = np.mean(evoked[:, base_mask], axis=1, keepdims=True)
     centered = evoked - base_mu
     gfp = np.std(centered, axis=0)
@@ -313,13 +332,12 @@ def plot_bajwa2025_results(
     ax.invert_xaxis()
     ymax = max(max(pcis), 1.0) * 1.28
     ax.set_ylim(0.0, ymax)
-    # Keep raw 3-pulse empirical PCIst values and artifact disclosure together inside the callout box.
+    # Keep raw clean-epoch empirical PCIst values and artifact-rejection disclosure inside the callout box.
     raw_note = (
-        "Raw 3-pulse slice (no ICA/SOUND):\n"
+        "OpenNeuro slice (no AutoReject/ICA;\n"
+        "epochs with |z|>25 rejected):\n"
         f"  Emp Awake PCIst = {emp_aw['pcist']:.2f}\n"
-        f"  Emp Propofol PCIst = {emp_sd['pcist']:.2f}*\n"
-        "*inflated by ±15.3 z transient\n"
-        "  at +80..+120 ms (non-TMS artifact)"
+        f"  Emp Propofol PCIst = {emp_sd['pcist']:.2f}"
     )
     ax.text(
         0.97,

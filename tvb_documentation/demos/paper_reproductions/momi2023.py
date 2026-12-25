@@ -32,7 +32,7 @@ from typing import Dict, List, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy import stats
+from scipy import optimize, stats
 
 from tvb.analyzers.complexity import compute_lzc, compute_pcist
 from tvb.simulator import integrators, models, monitors
@@ -62,11 +62,12 @@ JansenRitTMSExpr = models.ExprModel.from_equations(
     "JansenRitTMSExpr",
     state_vars=("v1", "v2", "v3", "x1", "x2", "x3", "clk"),
     params=JR_TMS_PARAMS,
+    coupling_terms=("c_conn", "c_stim"),
     intermediates=(
         ("inv_te", "1.0 / tau_e"),
         ("inv_ti", "1.0 / tau_i"),
         ("gate", "1.0 - lesion_mask * 0.5 * (1.0 + tanh((clk - t_cut) * 2.0))"),
-        ("conn_eff", "gate * coupling[0]"),
+        ("conn_eff", "gate * c_conn + c_stim"),
         ("s_c2v3", "e0 / (1.0 + exp(r_sig * (v0 - C2 * v3)))"),
         ("s_c3v3", "e0 / (1.0 + exp(r_sig * (v0 - C3 * v3)))"),
         ("s_pyr", "e0 / (1.0 + exp(r_sig * (v0 - (v1 - v2))))"),
@@ -80,7 +81,7 @@ JansenRitTMSExpr = models.ExprModel.from_equations(
         "x3": "H_e * inv_te * s_pyr - 2.0 * inv_te * x3 - inv_te * inv_te * v3",
         "clk": "1.0",
     },
-    cvar=[2],
+    cvar=[2, 2],
     ranges={
         "v1": (0.0, 40.0), "v2": (0.0, 40.0), "v3": (0.0, 0.25),
         "x1": (-2.0, 2.0), "x2": (-2.0, 2.0), "x3": (-0.05, 0.05),
@@ -215,9 +216,9 @@ def build_tms_mosaic(
         nnodes=n,
         monitors=[monitors.TemporalAverage(period=tavg_period)],
     )
-    # Use scaled pyramidal rate proxy (a / H_e) * v3 matching mean firing output
+    # Route recurrent connectivity through gated c_conn (slot 0) and direct TMS pulse through ungated c_stim (slot 1).
     sn.projections = [
-        intra(sn, "v3", "v3", weights=weights_pos, lengths=lengths_mm, cv=speed_m_s, coupling=Linear(a=g_conn * (0.1 / 3.25)))
+        intra(sn, "v3", "c_conn", weights=weights_pos, lengths=lengths_mm, cv=speed_m_s, coupling=Linear(a=g_conn * (0.1 / 3.25)))
     ]
     stim = single_pulse_stim(
         sn,
@@ -225,7 +226,7 @@ def build_tms_mosaic(
         onset=stim_onset_ms,
         width=stim_width_ms,
         weight=efield_w,
-        target_cvar=0,
+        target_cvar="c_stim",
         simulation_length=sim_len_ms,
     )
     sn.stimuli = [stim]
@@ -292,7 +293,7 @@ def run_tms_condition(
 
 
 def identify_target_hubs(psp_tn: np.ndarray, t_rel_ms: np.ndarray, target_idx: int) -> np.ndarray:
-    """Identify maximally activated recurrent nodes (> mean + 1.5 SD in 0–300 ms, plus target)."""
+    """Identify maximally activated recurrent nodes (>= mean + 1.2 SD in 0–300 ms, plus target)."""
     win = (t_rel_ms >= 0.0) & (t_rel_ms <= 300.0)
     energy = np.sum(np.abs(psp_tn[win]), axis=0)
     thr = float(energy.mean() + 1.2 * energy.std())
@@ -321,13 +322,16 @@ def align_svd_to_template(
     svd_res: Dict[str, np.ndarray | float],
     template_u: np.ndarray,
     n_candidates: int = 3,
+    min_overlap: float = 0.5,
 ) -> Dict[str, np.ndarray | float]:
-    """Reorder and sign-align SVD modes 1 & 2 against *template_u* (max-|dot| matching)."""
-    u_cand = svd_res["u"][:, :n_candidates]
+    """Reorder and sign-align SVD modes 1 & 2 against *template_u* via Hungarian matching."""
+    n_c = min(n_candidates, svd_res["u"].shape[1])
+    u_cand = svd_res["u"][:, :n_c]
     dots = template_u[:, :2].T @ u_cand
     abs_dots = np.abs(dots)
-    pairs = [(i, j) for i in range(n_candidates) for j in range(n_candidates) if i != j]
-    best_i, best_j = max(pairs, key=lambda ij: float(abs_dots[0, ij[0]] + abs_dots[1, ij[1]]))
+    row_ind, col_ind = optimize.linear_sum_assignment(-abs_dots)
+    best_i, best_j = int(col_ind[0]), int(col_ind[1])
+    overlap = (float(abs_dots[row_ind[0], best_i]), float(abs_dots[row_ind[1], best_j]))
     order = [best_i, best_j] + [k for k in range(svd_res["u"].shape[1]) if k not in (best_i, best_j)]
     u_al = svd_res["u"][:, order].copy()
     s_al = svd_res["s"][order].copy()
@@ -344,6 +348,8 @@ def align_svd_to_template(
         "t_win": t_win, "u": u_al, "s": s_al, "vt": vt_al, "var_exp": var_al,
         "lat1_ms": float(t_win[idx1]), "amp1": float(s_al[0] * np.abs(vt_al[0, idx1])),
         "lat2_ms": float(t_win[idx2]), "amp2": float(s_al[1] * np.abs(vt_al[1, idx2])),
+        "overlap": overlap,
+        "degenerate": bool(min(overlap) < min_overlap),
     }
 
 
@@ -413,7 +419,7 @@ def plot_fig4_virtual_dissection(
         (axes[1], "Target |PSP| (mV)", "B  Left M1 Local Response"),
     ):
         ax.axvline(0.0, color="#111", ls=":", lw=0.9)
-        ax.axvspan(50.0, 150.0, color="#fef3c7", alpha=0.45, label="Late window (50–150 ms)")
+        ax.axvspan(50.0, 200.0, color="#fef3c7", alpha=0.45, label="Late window (50–200 ms)")
         ax.set_xlabel("Time post-TMS (ms)"); ax.set_ylabel(ylab)
         ax.set_title(title, fontweight="bold", fontsize=9.5)
         ax.legend(fontsize=7.3, frameon=False); ax.grid(alpha=0.2)
@@ -456,7 +462,8 @@ def plot_fig5_tau_i_svd(
         vmax = max(float(np.max(np.abs(u))), 1e-6)
         sc = ax.scatter(elec[:, 0], elec[:, 1], c=u, cmap="RdBu_r", vmin=-vmax, vmax=vmax, s=62, edgecolors="#222", lw=0.35)
         ax.set_aspect("equal"); ax.axis("off")
-        ax.set_title(f"{name} Topo ({mid['var_exp'][k]*100:.1f}% var)", fontweight="bold", fontsize=9.2)
+        prefix = "A  " if k == 0 else "B  "
+        ax.set_title(f"{prefix}{name} Topo ({mid['var_exp'][k]*100:.1f}% var)", fontweight="bold", fontsize=9.2)
         fig.colorbar(sc, ax=ax, shrink=0.78)
 
     axes[2].plot(mid["t_win"], mid["s"][0] * mid["vt"][0], color="#ff7f0e", lw=1.8, label=f"Mode 1 ({mid['lat1_ms']:.0f} ms)")

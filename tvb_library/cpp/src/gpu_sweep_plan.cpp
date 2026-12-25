@@ -335,8 +335,9 @@ void pack_subnet_noise_static(const CompiledSubnet &sn,
   // Precompute Ornstein-Uhlenbeck decay factors for coloured noise or sqrt(dt) for white noise.
   if (sl.coloured) {
     sl.E = std::exp(-sn.dt / sn.noise.ntau);
-    sl.sqrt_1_E2 = std::sqrt(std::max(0.0, 1.0 - sl.E * sl.E));
-    sl.dt_sqrt_lambda = sn.dt * std::sqrt(1.0 / sn.noise.ntau);
+    sl.sqrt_1_E2 =
+        std::sqrt(std::max(0.0, -std::expm1(-2.0 * sn.dt / sn.noise.ntau)));
+    sl.dt_sqrt_lambda = sn.dt * std::sqrt(0.5 / sn.noise.ntau);
   } else {
     sl.sqrt_dt = std::sqrt(sn.dt);
   }
@@ -689,7 +690,9 @@ void compute_fastpath_and_first_touch(
     // shaders) without nsig/scale overrides.
     const bool is_expr_fused = (sn.expr_program != nullptr &&
                                 sn.n_svar > 0 && sn.n_svar <= 32 &&
-                                sn.n_cvar >= 0 && sn.n_cvar <= 16);
+                                sn.n_cvar >= 0 && sn.n_cvar <= 16 &&
+                                sn.expr_program->n_lc() == 0 &&
+                                sn.n_lc_channels == 0);
     const bool vk_noise_ok =
         !sl.noise_active ||
         (sn.noise.kind == NoiseKind::Additive &&
@@ -929,13 +932,21 @@ void pack_monitor_static(const CompiledNetwork &net, const MonitorPlan &plan,
   write_f64_words(&sw[mo + 26u], cm.bw_drive_scale);
   write_f64_words(&sw[mo + 28u], cm.hrf_k1_v0);
   sw[mo + 30u] = ml.bwp_off;
-  // Words [31..38] hold obs-noise OU fp64 constants here, or word [31] is overwritten by bw_pois_off for BW monitors.
-  if (obs_on) {
+  // Words [31..38] hold obs-noise OU fp64 constants (projection), anti-alias
+  // flag + alpha (SubSample point monitor), or bw_pois_off (word [31], BW).
+  const bool aa_on = ml.is_point && cm.kind == MonitorKind::SubSample &&
+                     cm.anti_alias && cm.istep > 1;
+  if (aa_on) {
+    sw[mo + 31u] = 1u;
+    write_f64_words(&sw[mo + 32u], cm.aa_alpha);
+  } else if (obs_on) {
     const bool obs_col = (cm.obsnoise.ntau > 0.0);
     const double E = obs_col ? std::exp(-cm.clock_dt / cm.obsnoise.ntau) : 0.0;
-    const double s1e2 = obs_col ? std::sqrt(std::max(0.0, 1.0 - E * E)) : 0.0;
+    const double s1e2 =
+        obs_col ? std::sqrt(std::max(0.0, -std::expm1(-2.0 * cm.clock_dt / cm.obsnoise.ntau)))
+                : 0.0;
     const double dtsl =
-        obs_col ? (cm.clock_dt * std::sqrt(1.0 / cm.obsnoise.ntau)) : 0.0;
+        obs_col ? (cm.clock_dt * std::sqrt(0.5 / cm.obsnoise.ntau)) : 0.0;
     const double sqdt = obs_col ? 0.0 : std::sqrt(cm.clock_dt);
     write_f64_words(&sw[mo + 31u], E);
     write_f64_words(&sw[mo + 33u], s1e2);
@@ -1429,6 +1440,9 @@ void estimate_mf_and_out_words(const MonitorPlan &plan, const SweepConfig &cfg,
       const size_t vs =
           static_cast<size_t>(cm.n_voi) * static_cast<size_t>(cm.n_sensors);
       ap.mf_words_per_lane += vs * 6u + 630u + (ml.has_obs_scale_ov ? 1u : 0u);
+    } else if (ml.is_point && cm.kind == MonitorKind::SubSample &&
+               cm.anti_alias && cm.istep > 1) {
+      ap.mf_words_per_lane += ml.n_elem * 2u;
     }
     if (cfg.retain_traces) {
       ap.out_words_per_row +=
@@ -1756,6 +1770,10 @@ void layout_mf_monitor(const CompiledMonitor &cm,
     if (ml.has_obs_scale_ov) {
       ml.proj_obs_scale_off = alloc_lane(1u);
     }
+  } else if (ml.is_point && cm.kind == MonitorKind::SubSample &&
+             cm.anti_alias && cm.istep > 1) {
+    ml.mf_state_off = alloc_lane(checked_mul_sz(
+        static_cast<size_t>(ml.n_elem), 2u, "MonFeatArena point_aa"));
   } else {
     ml.mf_state_off = 0xFFFFFFFFu;
   }
@@ -3549,17 +3567,17 @@ struct SweepTapeRecorder {
             record_local_coupling(s, false);
             dispatch_model(s, 0u, base_t);
             compute_barrier();
-            record_integrate_op(s, 4u, false, false);
+            record_integrate_op(s, 4u, false, has_sd);
 
             record_local_coupling(s, true);
             dispatch_model(s, 2u, base_t + 0.5 * sn.dt);
             compute_barrier();
-            record_integrate_op(s, 5u, false, false);
+            record_integrate_op(s, 5u, false, has_sd);
 
             record_local_coupling(s, true);
             dispatch_model(s, 3u, base_t + 0.5 * sn.dt);
             compute_barrier();
-            record_integrate_op(s, 6u, false, false);
+            record_integrate_op(s, 6u, false, has_sd);
 
             record_local_coupling(s, true);
             dispatch_model(s, 4u, base_t + sn.dt);
@@ -3781,8 +3799,11 @@ struct SweepTapeRecorder {
         continue;
       }
       if (ml.is_point) {
+        const bool aa_active =
+            (cm.kind == MonitorKind::SubSample && cm.anti_alias &&
+             cm.istep > 1);
         const uint64_t next_ms = m_steps[mi] + 1u;
-        if (cm.istep > 1 &&
+        if (!aa_active && cm.istep > 1 &&
             (next_ms % static_cast<uint64_t>(cm.istep)) != 0u) {
           continue;
         }
@@ -3833,17 +3854,25 @@ struct SweepTapeRecorder {
     const MonLayout &ml = ap.mons[mi];
     if (ml.is_point) {
       ++m_steps[mi];
-      if (cm.istep <= 1 ||
-          (m_steps[mi] % static_cast<uint64_t>(cm.istep)) == 0u) {
+      const bool aa_active =
+          (cm.kind == MonitorKind::SubSample && cm.anti_alias && cm.istep > 1);
+      const bool do_emit =
+          (cm.istep <= 1 ||
+           (m_steps[mi] % static_cast<uint64_t>(cm.istep)) == 0u);
+      if (aa_active || do_emit) {
         const int e_idx = emit_cursor[mi];
         PushConstants pc{};
         pc.idx0 = static_cast<uint32_t>(mi);
         pc.idx1 = static_cast<uint32_t>(e_idx);
+        pc.u0 = do_emit ? 1u : 0u;
+        pc.u1 = (m_steps[mi] == 1u) ? 1u : 0u;
         dispatch_core(8u, pc,
                       checked_mul_u32(ml.n_elem, B_batch, "mon_point tot"));
         compute_barrier();
-        record_feat_online_if_in_window(mi, e_idx);
-        emit_cursor[mi] += 1;
+        if (do_emit) {
+          record_feat_online_if_in_window(mi, e_idx);
+          emit_cursor[mi] += 1;
+        }
       }
     } else if (ml.is_window_avg) {
       ++m_steps[mi];
@@ -4141,30 +4170,76 @@ struct SweepTapeRecorder {
     }
   }
 
-  /// @brief Flush partial trailing samples for `WindowAverage` monitors configured with `flush_partial_tail`.
+  /// @brief Flush partial trailing samples for `WindowAverage` and projection monitors configured with `flush_partial_tail`.
   /// @param accum_cnt Remaining accumulated sample counts per monitor.
+  /// @param proj_philox_step Per-monitor projection Philox counters.
   /// @param emit_cursor Per-monitor output emission cursors incremented on flush.
   void record_finalize_monitors(const std::vector<int> &accum_cnt,
+                                std::vector<uint64_t> &proj_philox_step,
                                 std::vector<int> &emit_cursor) {
     for (size_t mi = 0; mi < plan.monitors.size(); ++mi) {
       const CompiledMonitor &cm = plan.monitors[mi];
       const MonLayout &ml = ap.mons[mi];
-      if (!cm.flush_partial_tail || !ml.is_window_avg ||
-          cm.sample_mode != SampleMode::WindowAverage || accum_cnt[mi] <= 0) {
+      if (!cm.flush_partial_tail ||
+          cm.sample_mode == SampleMode::ClassicZeroInitWindow ||
+          accum_cnt[mi] <= 0) {
         continue;
       }
-      const int e_idx = emit_cursor[mi];
-      PushConstants pc{};
-      pc.idx0 = static_cast<uint32_t>(mi);
-      pc.idx1 = static_cast<uint32_t>(e_idx);
-      pc.u0 = 1u;
-      pc.u1 = static_cast<uint32_t>(accum_cnt[mi]);
-      pc.u2 = 2u;
-      dispatch_core(9u, pc,
-                    checked_mul_u32(ml.n_elem, B_batch, "finalize win_avg"));
-      compute_barrier();
-      record_feat_online_if_in_window(mi, e_idx);
-      emit_cursor[mi] += 1;
+      if (ml.is_window_avg && cm.sample_mode == SampleMode::WindowAverage) {
+        const int e_idx = emit_cursor[mi];
+        PushConstants pc{};
+        pc.idx0 = static_cast<uint32_t>(mi);
+        pc.idx1 = static_cast<uint32_t>(e_idx);
+        pc.u0 = 1u;
+        pc.u1 = static_cast<uint32_t>(accum_cnt[mi]);
+        pc.u2 = 2u;
+        dispatch_core(9u, pc,
+                      checked_mul_u32(ml.n_elem, B_batch, "finalize win_avg"));
+        compute_barrier();
+        record_feat_online_if_in_window(mi, e_idx);
+        emit_cursor[mi] += 1;
+      } else if (ml.is_proj) {
+        const uint32_t n_vs = checked_mul_u32(
+            static_cast<size_t>(std::max(0, cm.n_voi)),
+            static_cast<size_t>(std::max(0, cm.n_sensors)),
+            "finalize mon_proj n_vs");
+        const uint32_t proj_tot =
+            checked_mul_u32(n_vs, B_batch, "finalize mon_proj tot");
+        const int e_idx = emit_cursor[mi];
+        PushConstants p1{};
+        p1.idx0 = static_cast<uint32_t>(mi);
+        p1.u0 = 1u;
+        p1.u1 = static_cast<uint32_t>(accum_cnt[mi]);
+        dispatch_core(12u, p1, proj_tot);
+        compute_barrier();
+
+        if (cm.obsnoise.kind != NoiseKind::None &&
+            ml.eff_obs_rng != RngKind::None && n_vs > 0u) {
+          PushConstants p3{};
+          p3.idx0 = static_cast<uint32_t>(mi);
+          p3.idx2 =
+              static_cast<uint32_t>(proj_philox_step[mi] & 0xFFFFFFFFull);
+          p3.idx3 = static_cast<uint32_t>(proj_philox_step[mi] >> 32);
+          p3.u0 = 3u;
+          p3.u2 = ml.proj_obs_scale_off;
+          const uint32_t obs_threads =
+              (ml.eff_obs_rng == RngKind::NumPyMT19937) ? B_batch : proj_tot;
+          dispatch_core(12u, p3, obs_threads);
+          compute_barrier();
+          if (ml.eff_obs_rng == RngKind::Philox4x32) {
+            proj_philox_step[mi] += 1u;
+          }
+        }
+
+        PushConstants p2{};
+        p2.idx0 = static_cast<uint32_t>(mi);
+        p2.idx1 = static_cast<uint32_t>(e_idx);
+        p2.u0 = 2u;
+        dispatch_core(12u, p2, proj_tot);
+        compute_barrier();
+        record_feat_online_if_in_window(mi, e_idx);
+        emit_cursor[mi] += 1;
+      }
     }
   }
 
@@ -4457,7 +4532,7 @@ struct SweepTapeRecorder {
       }
     }
 
-    record_finalize_monitors(mon_accum_cnt, mon_emit_cursor);
+    record_finalize_monitors(mon_accum_cnt, mon_proj_philox_step, mon_emit_cursor);
     record_feature_finalize();
     flush_chunk();
   }

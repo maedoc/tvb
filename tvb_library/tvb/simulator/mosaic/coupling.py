@@ -65,9 +65,27 @@ unchanged.
 
 """
 
+import contextlib
+import threading
 import numpy as np
 import warnings
 import tvb.basic.neotraits.api as t
+
+_SPARSE_SRC_CTX = threading.local()
+
+
+@contextlib.contextmanager
+def _sparse_src_context(col_idx, n_src: int):
+    prev_ctx = getattr(_SPARSE_SRC_CTX, "info", None)
+    _SPARSE_SRC_CTX.info = (col_idx, int(n_src))
+    try:
+        yield
+    finally:
+        if prev_ctx is None:
+            if hasattr(_SPARSE_SRC_CTX, "info"):
+                del _SPARSE_SRC_CTX.info
+        else:
+            _SPARSE_SRC_CTX.info = prev_ctx
 
 
 class Coupling(t.HasTraits):
@@ -193,6 +211,40 @@ class Coupling(t.HasTraits):
         )
 
 
+def _shape_coupling_param(param, x, *, name="param"):
+    arr = np.asarray(param)
+    if x.ndim == 3 and arr.ndim == 1 and arr.size > 1:
+        n_nodes, n_modes = x.shape[1], x.shape[2]
+        if arr.shape[0] == n_nodes:
+            if n_modes == n_nodes:
+                raise ValueError(
+                    f"Ambiguous 1D coupling parameter {name!r} of shape {arr.shape} "
+                    f"when n_nodes == n_modes == {n_nodes}; pass shape (1, {n_nodes}, 1) "
+                    f"for per-node or (1, 1, {n_modes}) for per-mode."
+                )
+            return arr.reshape(1, n_nodes, 1)
+    return arr
+
+
+def _shape_coupling_param_src(param, x, *, name="param"):
+    src_ctx = getattr(_SPARSE_SRC_CTX, "info", None)
+    if src_ctx is not None and x.ndim == 3:
+        col_idx, n_src = src_ctx
+        arr = np.asarray(param)
+        if arr.ndim == 1 and arr.size > 1:
+            n_modes = x.shape[2]
+            if arr.shape[0] == n_src:
+                if n_modes == n_src:
+                    raise ValueError(
+                        f"Ambiguous 1D coupling parameter {name!r} of shape {arr.shape} "
+                        f"when n_src_nodes == n_modes == {n_src}; pass shape (1, {n_src}, 1) "
+                        f"for per-node or (1, 1, {n_modes}) for per-mode."
+                    )
+                return arr[col_idx].reshape(1, -1, 1)
+            return arr
+    return _shape_coupling_param(param, x, name=name)
+
+
 class Linear(Coupling):
     """Linear coupling function: a * x + b.
 
@@ -277,7 +329,9 @@ class Linear(Coupling):
         ndarray
             Transformed activity: a * x + b.
         """
-        return self.a * x + self.b
+        a = _shape_coupling_param(self.a, x, name="a")
+        b = _shape_coupling_param(self.b, x, name="b")
+        return a * x + b
 
 
 class Scaling(Coupling):
@@ -356,7 +410,8 @@ class Scaling(Coupling):
         ndarray
             Scaled activity: a * x.
         """
-        return self.a * x
+        a = _shape_coupling_param(self.a, x, name="a")
+        return a * x
 
 
 class Sigmoidal(Coupling):
@@ -482,9 +537,14 @@ class Sigmoidal(Coupling):
         ndarray
             Transformed activity: cmin + (cmax-cmin) / (1 + exp(-a*(x-midpoint)/sigma)).
         """
-        return self.cmin + (
-            (self.cmax - self.cmin)
-            / (1.0 + np.exp(-self.a * ((x - self.midpoint) / self.sigma)))
+        cmin = _shape_coupling_param(self.cmin, x, name="cmin")
+        cmax = _shape_coupling_param(self.cmax, x, name="cmax")
+        a = _shape_coupling_param(self.a, x, name="a")
+        midpoint = _shape_coupling_param(self.midpoint, x, name="midpoint")
+        sigma = _shape_coupling_param(self.sigma, x, name="sigma")
+        return cmin + (
+            (cmax - cmin)
+            / (1.0 + np.exp(-a * ((x - midpoint) / sigma)))
         )
 
 
@@ -623,7 +683,8 @@ class Kuramoto(Coupling):
         it ensures the coupling strength is correctly distributed.
         """
         N = gx.shape[0]
-        return self.a / N * gx
+        a = _shape_coupling_param(self.a, gx, name="a")
+        return a / N * gx
 
 
 class Difference(Coupling):
@@ -734,7 +795,8 @@ class Difference(Coupling):
         ndarray
             Transformed activity: a[:, None] * gx.
         """
-        return self.a * gx
+        a = _shape_coupling_param(self.a, gx, name="a")
+        return a * gx
 
 
 class HyperbolicTangent(Coupling):
@@ -855,8 +917,12 @@ class HyperbolicTangent(Coupling):
         ndarray
             Transformed activity: a * (1 + tanh((b*x - midpoint) / sigma)).
         """
-        return self.a * (
-            1.0 + np.tanh((self.b * x - self.midpoint) / self.sigma)
+        a = _shape_coupling_param_src(self.a, x, name="a")
+        b = _shape_coupling_param_src(self.b, x, name="b")
+        midpoint = _shape_coupling_param_src(self.midpoint, x, name="midpoint")
+        sigma = _shape_coupling_param_src(self.sigma, x, name="sigma")
+        return a * (
+            1.0 + np.tanh((b * x - midpoint) / sigma)
         )
 
     def post(self, x, mode=0):
@@ -1294,21 +1360,16 @@ class PreSigmoidal(Coupling):
         (i.e. shape ``(2, nnz, modes)``), we compute
         ``P * x_j[0] - x_j[1]`` before applying tanh.
 
-        When ``dynamic=1`` but the data shape disagrees, a warning
-        is emitted and we fall back to the static formula so the
-        simulation can continue, but the results will NOT match classic
-        TVB.
+        When ``dynamic=True`` and ``x_j`` does not have leading dimension 2,
+        raises ``ValueError``.
         """
         if not self.dynamic:
             return False
         shape_matches = getattr(x_j, 'ndim', 0) >= 1 and x_j.shape[0] == 2
         if not shape_matches:
-            warnings.warn(
-                f"{type(self).__name__}: dynamic is {self.dynamic} but input has "
-                f"shape {getattr(x_j, 'shape', '?')} (leading dim != 2). "
-                f"Falling back to static single-cvar formula. "
-                f"Results will NOT match classic TVB.",
-                RuntimeWarning, stacklevel=2,
+            raise ValueError(
+                f"{type(self).__name__}(dynamic=True) requires 2 source coupling variables "
+                f"(leading dim == 2), got shape {getattr(x_j, 'shape', '?')}."
             )
         return shape_matches
 

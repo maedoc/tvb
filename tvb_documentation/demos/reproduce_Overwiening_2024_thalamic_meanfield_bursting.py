@@ -42,14 +42,15 @@
 # and cholinergic/sleep membrane sets. Wiring `TC` and `RE` as two separate `mosaic.Subnetwork`s linked
 # by `inter(TC→RE)`, `inter(RE→TC)`, and `intra(RE→RE)` reproduces the exact circuit topology cleanly.
 # *(Note: we use the dimensionally consistent `tau_i * U_i` term inside `tau_V` rather than the `Qi * Ui`
-# typo in line 39 of upstream `MF_script.py`.)*
+# typo in line 41 of upstream `MF_script.py`, and include `/tau_w` in the `w` ODE matching `MF_script.py:80`,
+# whereas paper Eqs. 2 & 7 omit `/tau_w`.)*
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Overwiening et al. (2024) | This Demo |
 # |---|---|---|
 # | Spiking validation (Fig. 2) | Brian2 AdEx TC–RE spiking network | Mean-field `ExprModel` verified against Python `dfun` (`ExprVm` parity) |
 # | Transfer-function order | 2nd-order moments (`nu, w, c_ee, c_ei, c_ii`) | 1st-order adaptive (`nu, w`) inside 2-population TVB `mosaic` (captures `w` adaptation, not explicit `I_T` burst current) |
-# | States & protocols | Awake ACh, sleep control rebound, 10–15 Hz spindles | Awake (+pulse), sleep control (**hyperpolarization-release step**), sleep-like **theta (~5.9 Hz)** oscillation (vs. 10–15 Hz spindle band) |
+# | States & protocols | Awake ACh, sleep control rebound (Table 1 lists TC `b=200 pA`), 10–15 Hz spindles | Awake (+pulse), sleep control (TC `b=20 pA` matching `cell_library.py:76`, **hyperpolarization-release step**), `cell_library.py` `thalamus_oscillations` sleep-like **theta (~5.9 Hz)** oscillation (vs. 10–15 Hz spindle band) |
 # | Extra check | — | Confirms stock `ZerlautAdaptationSecondOrder` availability |
 
 # %% [markdown]
@@ -162,8 +163,8 @@ plt.show()
 # ## 3. State-Dependent Conductance-Gain Curve & Spontaneous Oscillation Spectrum
 #
 # Note that the 1st-order `TC–RE` mean-field reduction shifts the spontaneous bursting peak into **theta (~5.86 Hz)**,
-# driven by slow `RE` adaptation (`tau_w = 100 ms`), with a secondary harmonic in the physiological **10–15 Hz human sleep
-# spindle band** (shaded gray for comparison). Because the 1st-order mean-field omits explicit T-type
+# driven by slow `RE` adaptation (`tau_w = 100 ms`), with a dominant **16.6 Hz 3× harmonic just above** the physiological
+# **10–15 Hz human sleep spindle band** (shaded gray for comparison; a weaker 10.7 Hz 2× peak sits inside the band). Because the 1st-order mean-field omits explicit T-type
 # calcium (`I_T`) bursting, the `gain` curve measures conductance-dependent divisive gain rather than
 # true `I_T` burst-vs-tonic amplification.
 

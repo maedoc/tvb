@@ -423,8 +423,8 @@ def _emit_subnet_ou_setup(ctx: SimpleNamespace, s: Dict[str, Any], nz: Dict[str,
     lines, data_expr, mm, sn = ctx.lines, ctx._data_expr, ctx.mm, s["name"]
     lines.append(
         f"    E_{sn} = exp(-{fmt_matlab_num(s['dt'])} / {fmt_matlab_num(nz['ntau'])}); "
-        f"s1e2_{sn} = sqrt(max(0.0, 1.0 - E_{sn}^2)); "
-        f"dsl_{sn} = {fmt_matlab_num(s['dt'])} * sqrt(1.0 / {fmt_matlab_num(nz['ntau'])});"
+        f"s1e2_{sn} = sqrt(max(0.0, -expm1(-2.0 * {fmt_matlab_num(s['dt'])} / {fmt_matlab_num(nz['ntau'])}))); "
+        f"dsl_{sn} = {fmt_matlab_num(s['dt'])} * sqrt(0.5 / {fmt_matlab_num(nz['ntau'])});"
     )
     if not ctx.numpy_rng:
         lines.append(f"    eta_{sn} = randn({sh_args});")
@@ -582,6 +582,10 @@ def _emit_mon_buf_default(
     if m["kind"] == "TemporalAverage":
         acc_dims = f"{nn_m}, {nm_eff}, {nv_eff}" if nm_eff else f"{nn_m}, {nv_eff}"
         lines.append(f"    {pfx}_acc = zeros({acc_dims});")
+    elif m["kind"] == "SubSample" and m.get("anti_alias") and m["istep"] > 1:
+        aa_alpha = float(-np.expm1(-2.0 * np.pi / float(m["istep"])))
+        aa_dims = f"{nn_m}, {nm_eff}, {nv_eff}" if nm_eff else f"{nn_m}, {nv_eff}"
+        lines.append(f"    {pfx}_aa_init = false; {pfx}_aa = zeros({aa_dims}); {pfx}_aa_alpha = {aa_alpha!r};")
     m["y_dims"] = y_dims
 
 
@@ -698,13 +702,13 @@ def _emit_subnet_stimuli_add(
     sn = s["name"]
     for st in s["stimuli"]:
         if len(s["cvar"]) == 1 and st["target_slots"] == [0] and not mm:
-            lines.append(f"{indent}c_{sn} = c_{sn} + {st['fn']}(step * DT0);")
+            lines.append(f"{indent}c_{sn} = c_{sn} + {st['fn']}((step - 1) * DT0);")
         elif mm:
             for slot in st["target_slots"]:
-                lines.append(f"{indent}c_{sn}(:, :, {slot + 1}) = c_{sn}(:, :, {slot + 1}) + {st['fn']}(step * DT0);")
+                lines.append(f"{indent}c_{sn}(:, :, {slot + 1}) = c_{sn}(:, :, {slot + 1}) + {st['fn']}((step - 1) * DT0);")
         else:
             for slot in st["target_slots"]:
-                lines.append(f"{indent}c_{sn}(:, {slot + 1}) = c_{sn}(:, {slot + 1}) + {st['fn']}(step * DT0);")
+                lines.append(f"{indent}c_{sn}(:, {slot + 1}) = c_{sn}(:, {slot + 1}) + {st['fn']}((step - 1) * DT0);")
 
 
 def _emit_coupling_block(
@@ -1022,6 +1026,14 @@ def _mon_step_raw(mc: _MonStepCtx) -> None:
 
 def _mon_step_subsample(mc: _MonStepCtx) -> None:
     istep = mc.m["istep"]
+    if mc.m.get("anti_alias") and istep > 1:
+        mc.lines.extend([
+            f"{mc.ind}if ~{mc.pfx}_aa_init, {mc.pfx}_aa = {mc.o_sel}; {mc.pfx}_aa_init = true; "
+            f"else, {mc.pfx}_aa = (1.0 - {mc.pfx}_aa_alpha) * {mc.pfx}_aa + {mc.pfx}_aa_alpha * {mc.o_sel}; end",
+            f"{mc.ind}if mod({mc.step_var}, {istep}) == 0, {mc.pfx}_k = {mc.pfx}_k + 1; "
+            f"{mc.pfx}_t({mc.pfx}_k) = {mc.step_var} * {mc.dt_expr}; {mc.store_y(f'{mc.pfx}_aa')} end",
+        ])
+        return
     mc.lines.append(
         f"{mc.ind}if mod({mc.step_var}, {istep}) == 0, {mc.pfx}_k = {mc.pfx}_k + 1; "
         f"{mc.pfx}_t({mc.pfx}_k) = {mc.step_var} * {mc.dt_expr}; {mc.store_y(mc.o_sel)} end"
@@ -1596,7 +1608,9 @@ def _emit_subnet_dfun(ctx: SimpleNamespace, s: Dict[str, Any]) -> None:
     helper_names = {hn for hn, _, _ in s["helpers"]}
     for hn, hargs, hbody in s["helpers"]:
         arg_list = [a.strip() for a in hargs.split(",") if a.strip()]
-        mh_body, nw, _ = py_expr_to_matlab(hbody, scalar_names=scalar_names, helper_names=helper_names)
+        mh_body, nw, _ = py_expr_to_matlab(
+            hbody, scalar_names=scalar_names - set(arg_list), helper_names=helper_names
+        )
         ctx.uses_where = ctx.uses_where or nw
         lines.append(f"        function out_h = {hn}({', '.join(arg_list)}), out_h = {mh_body}; end")
     for ik, iv in s["intermediates"]:
@@ -1604,6 +1618,8 @@ def _emit_subnet_dfun(ctx: SimpleNamespace, s: Dict[str, Any]) -> None:
         ctx.uses_where = ctx.uses_where or nw
         if not u_arr and ik not in s["svars"]:
             scalar_names.add(ik)
+        elif u_arr:
+            scalar_names.discard(ik)
         lines.append(f"        {ik} = {mi_expr};")
     _emit_dfun_return(ctx, s, scalar_names, helper_names)
     lines.append(_END_INDENT)
@@ -1722,29 +1738,45 @@ def _emit_proj_presig_classic(ctx: SimpleNamespace, p: Dict[str, Any], per_stage
     sc0, sc1 = p["src_cvars"][0], p["src_cvars"][1]
     g0 = _gather_call_expr(ctx, p, sc0, per_stage)
     g1 = _gather_call_expr(ctx, p, sc1, per_stage)
-    thr_line = "        thr = x1(:, 1);" if cp["globalT"] else "        thr = x1;"
+    if mm:
+        mask_lines = [
+            f"        w_nz = (W_{tag} ~= 0);",
+            f"        x0 = {g0}; x1 = {g1};",
+            "        w_nz3 = repmat(w_nz, [1, 1, size(x0, 3)]);",
+            "        x0(~w_nz3) = 0; x1(~w_nz3) = 0;",
+        ]
+        thr_line = "        thr = permute(x1(:, 1, :), [2, 1, 3]);" if cp["globalT"] else "        thr = x1;"
+    else:
+        mask_lines = [
+            f"        w_nz = (W_{tag} ~= 0);",
+            f"        x0 = {g0}; x1 = {g1};",
+            "        x0(~w_nz) = 0; x1(~w_nz) = 0;",
+        ]
+        thr_line = "        thr = x1(:, 1).';" if cp["globalT"] else "        thr = x1;"
+    lines.extend(mask_lines)
     lines.extend([
-        f"        x0 = {g0}; x1 = {g1};",
         thr_line,
         f"        A = {fmt_matlab_num(cp['H'])} * ({fmt_matlab_num(cp['Q'])} + "
         f"tanh({fmt_matlab_num(cp['G'])} * ({fmt_matlab_num(cp['P'])} * x0 - thr)));",
     ])
     if mm:
         col2 = (
-            "        out(:, :, 2) = reshape(mean(diag(A)), 1, 1);"
+            "        d_tmp = zeros(size(A, 1), size(A, 3)); "
+            "for d_i = 1:size(A, 3), d_tmp(:, d_i) = diag(A(:, :, d_i)); end; "
+            "out(:, :, 2) = repmat(mean(d_tmp, 1), size(A, 1), 1);"
             if cp["globalT"]
             else "        for d_i = 1:size(A, 3), out(:, d_i, 2) = diag(A(:, :, d_i)); end"
         )
         lines.extend([
             f"        out = zeros({nt_w}, {nmt}, {n_tc});",
-            f"        out(:, :, 1) = reshape(sum(W_{tag} .* A, 2), {nt_w}, {nmt});",
+            f"        out(:, :, 1) = reshape(sum(W_{tag} .* A, 1), {nt_w}, {nmt});",
             col2,
         ])
     else:
         col2 = "        out(:, 2) = mean(diag_A);" if cp["globalT"] else "        out(:, 2) = diag_A;"
         lines.extend([
             f"        out = zeros({nt_w}, {n_tc});",
-            f"        out(:, 1) = sum(W_{tag} .* A, 2);",
+            f"        out(:, 1) = sum(W_{tag} .* A, 1).';",
             "        diag_A = diag(A);",
             col2,
         ])
@@ -2037,20 +2069,22 @@ def _integrator_opt_signature(ctx: SimpleNamespace) -> Tuple[str, List[str]]:
 def _emit_rk4_step(ctx: SimpleNamespace, sig_tail: str, defaults: List[str], sd_t: str) -> None:
     if "rk4" not in ctx.used_integs:
         return
-    block = ["", f"function y = rk4_step(f, x, c, dt{sig_tail})", *defaults, _K1_STMT]
+    sd_k = " + sd" if ctx.has_sd else ""
+    k1_stmt = "    k1 = f(x, c) + sd;" if ctx.has_sd else _K1_STMT
+    block = ["", f"function y = rk4_step(f, x, c, dt{sig_tail})", *defaults, k1_stmt]
     if ctx.has_clip:
         block.extend([
-            "    x2 = x + 0.5 * dt * k1; if ~isempty(clip), x2 = clip(x2); end; k2 = f(x2, c);",
-            "    x3 = x + 0.5 * dt * k2; if ~isempty(clip), x3 = clip(x3); end; k3 = f(x3, c);",
-            "    x4 = x + dt * k3;       if ~isempty(clip), x4 = clip(x4); end; k4 = f(x4, c);",
+            f"    x2 = x + 0.5 * dt * k1; if ~isempty(clip), x2 = clip(x2); end; k2 = f(x2, c){sd_k};",
+            f"    x3 = x + 0.5 * dt * k2; if ~isempty(clip), x3 = clip(x3); end; k3 = f(x3, c){sd_k};",
+            f"    x4 = x + dt * k3;       if ~isempty(clip), x4 = clip(x4); end; k4 = f(x4, c){sd_k};",
         ])
     else:
         block.extend([
-            "    k2 = f(x + 0.5 * dt * k1, c);",
-            "    k3 = f(x + 0.5 * dt * k2, c);",
-            "    k4 = f(x + dt * k3, c);",
+            f"    k2 = f(x + 0.5 * dt * k1, c){sd_k};",
+            f"    k3 = f(x + 0.5 * dt * k2, c){sd_k};",
+            f"    k4 = f(x + dt * k3, c){sd_k};",
         ])
-    block.append(f"    y = x + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4){sd_t};")
+    block.append("    y = x + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);")
     if ctx.has_clip:
         block.append(_CLIP_Y_STMT)
     block.append("end")

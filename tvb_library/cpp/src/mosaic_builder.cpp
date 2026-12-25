@@ -31,6 +31,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "sim_projection_helpers.hpp"
 #include "tvb/models/tvb_equations.hpp"
 #include "tvb/models/tvb_model_configure.hpp"
 #include "tvb/models/tvb_model_registry.hpp"
@@ -422,15 +423,10 @@ size_t MosaicBuilder::connect_csr(const std::string &name, int src_subnet,
         throw std::invalid_argument(
             "MosaicBuilder::connect_csr: lengths must be finite and >= 0");
       }
-      if (cv > 0.0f) {
-        const double raw_d = std::floor(
-            static_cast<double>(lv) / (static_cast<double>(cv) * src.dt) + 0.5);
-        if (!std::isfinite(raw_d) || raw_d < 0.0 ||
-            raw_d >= static_cast<double>(kMaxHorizon)) {
-          throw std::invalid_argument(
-              "MosaicBuilder::connect_csr: computed idelay out of range");
-        }
-        idelays[e] = static_cast<int32_t>(raw_d);
+      if (cv > 0.0f && src.dt > 0.0) {
+        idelays[e] = static_cast<int32_t>(proj_detail::round_delay_steps_nearest(
+            static_cast<double>(lv), static_cast<double>(cv), src.dt,
+            kMaxHorizon - 1u, 1u));
       }
     }
   }
@@ -498,8 +494,10 @@ void MosaicBuilder::connect_surface_local(int subnet_idx,
                                           double cutoff_mm, double sigma_mm,
                                           float amplitude, CouplingKind coupling,
                                           int local_order) {
-  (void)coupling;
-  (void)local_order;
+  if (coupling != CouplingKind::Linear) {
+    throw std::invalid_argument(
+        "MosaicBuilder::connect_surface_local: only CouplingKind::Linear is supported");
+  }
   if (subnet_idx < 0 ||
       static_cast<size_t>(subnet_idx) >= spec_.subnets.size()) {
     throw std::out_of_range(
@@ -517,9 +515,9 @@ void MosaicBuilder::connect_surface_local(int subnet_idx,
     throw std::invalid_argument(
         "MosaicBuilder::connect_surface_local: amplitude must be finite");
   }
-  if (local_order < 1) {
+  if (local_order != 1) {
     throw std::invalid_argument(
-        "MosaicBuilder::connect_surface_local: local_order must be >= 1");
+        "MosaicBuilder::connect_surface_local: only local_order == 1 is supported");
   }
 
   SubnetSpec &sn = spec_.subnets[static_cast<size_t>(subnet_idx)];

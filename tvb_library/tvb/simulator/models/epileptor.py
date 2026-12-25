@@ -486,6 +486,8 @@ class Epileptor(Model):
                 a_{2}(x_{2} + 0.25) & \text{if } x_{2} \geq -0.25
                 \end{cases}
         """
+        if x.ndim != 3 or x.shape[2] > 1:
+            return self._numpy_dfun(x, c, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_epileptor)
         if nb_dfun is None:
             return self._numpy_dfun(x, c, local_coupling)
@@ -742,6 +744,8 @@ class Epileptor2D(Model):
             \end{cases}
         """
 
+        if x.ndim != 3 or x.shape[2] > 1:
+            return self._numpy_dfun(x, c, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_epileptor2d)
         if nb_dfun is None:
             return self._numpy_dfun(x, c, local_coupling)

@@ -89,6 +89,8 @@ print("Thalamus VOIs:", list(thalamus.model.variables_of_interest))
 # ## 3. Running with `TemporalAverage` and `Bold` monitors
 #
 # `Simulator` automatically configures each subnetwork's noise stream, initializes the `Bold` HRF kernel, and executes with default `backend="auto"`.
+#
+# We pass explicit small physiological `initial_conditions` around zero (instead of sampling uniformly from `JansenRit.state_variable_range`, where `y1 ∈ [-500, 500]` mV produces a large non-physiological transient). Because the linear HRF `Bold` monitor integrates `JansenRit`'s resting `y1 ≈ +20 mV` excitatory PSP DC baseline, we also inspect baseline-centered BOLD fluctuations (`ΔBOLD`) in Section 5.
 
 # %%
 nets = NetworkSet(
@@ -103,15 +105,25 @@ sim = Simulator(
 )
 print("Selected backend:", sim.backend)
 
-(t_tavg, y_tavg), (t_bold, y_bold) = sim.run(random_state=42)
+ic_rng = np.random.default_rng(42)
+ic_cortex = ic_rng.normal(0.0, 1e-2, size=(cortex.model.nvar, cortex.nnodes, 1))
+ic_thalamus = ic_rng.normal(0.0, 1e-2, size=(thalamus.model.nvar, thalamus.nnodes, 1))
+
+(t_tavg, y_tavg), (t_bold, y_bold) = sim.run(
+    initial_conditions=[ic_cortex, ic_thalamus],
+    random_state=42,
+)
 
 print(f"TemporalAverage -> t: {t_tavg.shape}, y: {y_tavg.shape}")
 print(f"BOLD            -> t: {t_bold.shape}, y: {y_bold.shape}")
 
-for label, arr in [("TemporalAverage", y_tavg), ("BOLD", y_bold)]:
+for label, arr in [("TemporalAverage", y_tavg), ("BOLD (raw)", y_bold)]:
     n_nan, n_inf = int(np.isnan(arr).sum()), int(np.isinf(arr).sum())
     print(f"{label:16s} NaN={n_nan} Inf={n_inf} range=[{arr.min():.4f}, {arr.max():.4f}]")
     assert n_nan == 0 and n_inf == 0
+bold_ctx_raw = y_bold[:, :len(cortex.model.variables_of_interest), :cortex.nnodes, 0]
+bold_y1_mean = float(bold_ctx_raw[:, 1, :].mean())
+print(f"Cortex y1 raw BOLD mean={bold_y1_mean:.2f} (reflects linear HRF convolution of ~+20 mV resting y1 PSP DC offset)")
 
 # %% [markdown]
 # ## 4. Neural time series
@@ -144,33 +156,37 @@ plt.show()
 
 # %% [markdown]
 # ## 5. Simulated BOLD signal
+#
+# Because the linear HRF kernel convolves the uncentered `y1 ≈ +20 mV` resting DC baseline, we subtract each node's temporal mean to display zero-centered hemodynamic fluctuations (`ΔBOLD`).
 
 # %%
 bold_ctx = y_bold[:, :n_ctx_vois, :cortex.nnodes, 0]
 bold_thal = y_bold[:, n_ctx_vois:, cortex.nnodes:, 0]
+bold_ctx_c = bold_ctx - bold_ctx.mean(axis=0, keepdims=True)
+bold_thal_c = bold_thal - bold_thal.mean(axis=0, keepdims=True)
 
 fig, axes = plt.subplots(2, 1, figsize=(11, 5.5), sharex=True)
 
 axes[0].plot(
-    t_bold / 1000.0, bold_ctx[:, 1, :].mean(axis=1),
-    "o-", linewidth=1.5, markersize=4, color="steelblue", label="Cortex BOLD (y₁)",
+    t_bold / 1000.0, bold_ctx_c[:, 1, :].mean(axis=1),
+    "o-", linewidth=1.5, markersize=4, color="steelblue", label="Cortex ΔBOLD (y₁, mean-centered)",
 )
-axes[0].set_ylabel("BOLD (a.u.)")
-axes[0].set_title("Cortex BOLD — JansenRit y₁ (mean over 38 nodes)")
+axes[0].set_ylabel("ΔBOLD (a.u.)")
+axes[0].set_title("Cortex ΔBOLD — JansenRit y₁ (mean over 38 nodes, DC removed)")
 axes[0].legend(loc="upper right")
 axes[0].grid(alpha=0.3)
 
 axes[1].plot(
-    t_bold / 1000.0, bold_thal[:, 0, :].mean(axis=1),
-    "o-", linewidth=1.5, markersize=4, color="firebrick", label="Thalamus BOLD (V)",
+    t_bold / 1000.0, bold_thal_c[:, 0, :].mean(axis=1),
+    "o-", linewidth=1.5, markersize=4, color="firebrick", label="Thalamus ΔBOLD (V, mean-centered)",
 )
-axes[1].set_ylabel("BOLD (a.u.)")
+axes[1].set_ylabel("ΔBOLD (a.u.)")
 axes[1].set_xlabel("Time (s)")
-axes[1].set_title("Thalamus BOLD — Generic2dOscillator V (mean over 38 nodes)")
+axes[1].set_title("Thalamus ΔBOLD — Generic2dOscillator V (mean over 38 nodes, DC removed)")
 axes[1].legend(loc="upper right")
 axes[1].grid(alpha=0.3)
 
-fig.suptitle("Simulated HRF-convolved BOLD signal (TR = 2 s)", fontsize=13)
+fig.suptitle("Simulated mean-centered HRF-convolved BOLD signal (TR = 2 s)", fontsize=13)
 fig.tight_layout()
 plt.show()
 
@@ -205,7 +221,7 @@ plt.show()
 # ## Summary
 #
 # - Configured independent `HeunStochastic` integrators with additive noise across a bidirectional `JansenRit` $\leftrightarrow$ `Generic2dOscillator` mosaic network using `inter()`.
-# - Recorded simultaneous 10 ms `TemporalAverage` neural activity and 2 s HRF-convolved `Bold` responses via `Simulator` (`backend="auto"`), confirming bounded finite outputs and inter-node stochastic variability.
+# - Recorded simultaneous 10 ms `TemporalAverage` neural activity (initialized near zero with small physiological perturbations instead of `[-500, 500]` mV uniform sampling) and 2 s HRF-convolved `Bold` responses via `Simulator` (`backend="auto"`), reporting finite neural traces and mean-centered `ΔBOLD` fluctuations (removing the DC offset induced by linear HRF convolution of `JansenRit`'s `~+20 mV` resting `y1` baseline).
 #
 # **Companion notebooks**
 #

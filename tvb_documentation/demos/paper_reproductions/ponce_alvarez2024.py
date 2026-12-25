@@ -102,17 +102,18 @@ def delayed_linear_statistics(
     c_blk = np.block([[c_mat, z_zero], [z_zero, c_mat]])
     d_blk = np.block([[delays_s, z_zero], [z_zero, delays_s]])
     eye = np.eye(2 * n, dtype=np.complex128)
-    df = float(freqs_hz[1] - freqs_hz[0]) if len(freqs_hz) > 1 else 1.0
     q_scale = float(sigma) ** 2
     psd_x = np.empty((len(freqs_hz), n), dtype=np.float64)
-    cov_xx = np.zeros((n, n), dtype=np.float64)
+    psi_x_all = np.empty((len(freqs_hz), n, n), dtype=np.float64)
     for idx, f in enumerate(freqs_hz):
         om = 2.0 * np.pi * float(f)
         m_mat = b_mat + float(g) * c_blk * np.exp(1j * om * d_blk) + 1j * om * eye
         u_inv = np.linalg.inv(m_mat)
         psi_f = q_scale * (u_inv @ u_inv.conj().T)
-        psd_x[idx] = np.real(np.diag(psi_f)[:n])
-        cov_xx += 2.0 * df * np.real(psi_f[:n, :n])
+        psi_re = np.real(psi_f[:n, :n])
+        psd_x[idx] = np.diag(psi_re)
+        psi_x_all[idx] = psi_re
+    cov_xx = 2.0 * np.trapezoid(psi_x_all, freqs_hz, axis=0)
     return {"cov_xx": cov_xx, "psd_x": psd_x, "freqs_hz": freqs_hz}
 
 
@@ -288,10 +289,25 @@ def _single_node_trace(a: float, omega: float, sigma: float, t_max: float = 12.0
     x = np.zeros(n_t)
     y = np.zeros(n_t)
     x[0], y[0] = 0.85, 0.0
+
+    def _drift(xv: float, yv: float) -> Tuple[float, float]:
+        r2 = xv * xv + yv * yv
+        return (a - r2) * xv - omega * yv, (a - r2) * yv + omega * xv
+
+    sqrt_dt = np.sqrt(dt)
     for k in range(n_t - 1):
-        r2 = x[k] ** 2 + y[k] ** 2
-        x[k + 1] = x[k] + dt * ((a - r2) * x[k] - omega * y[k]) + sigma * np.sqrt(dt) * rng.standard_normal()
-        y[k + 1] = y[k] + dt * ((a - r2) * y[k] + omega * x[k]) + sigma * np.sqrt(dt) * rng.standard_normal()
+        xk, yk = float(x[k]), float(y[k])
+        k1x, k1y = _drift(xk, yk)
+        k2x, k2y = _drift(xk + 0.5 * dt * k1x, yk + 0.5 * dt * k1y)
+        k3x, k3y = _drift(xk + 0.5 * dt * k2x, yk + 0.5 * dt * k2y)
+        k4x, k4y = _drift(xk + dt * k3x, yk + dt * k3y)
+        dx = (dt / 6.0) * (k1x + 2.0 * k2x + 2.0 * k3x + k4x)
+        dy = (dt / 6.0) * (k1y + 2.0 * k2y + 2.0 * k3y + k4y)
+        if sigma > 0.0:
+            dx += sigma * sqrt_dt * rng.standard_normal()
+            dy += sigma * sqrt_dt * rng.standard_normal()
+        x[k + 1] = xk + dx
+        y[k + 1] = yk + dy
     return t, x, y
 
 
@@ -347,10 +363,19 @@ def plot_fig2_stability(stab: Dict[str, np.ndarray]) -> plt.Figure:
     axes[0].set_ylabel(r"Mean bifurcation $a_0$ (s$^{-1}$)")
     axes[0].set_title("Fig. 2A — Stability (Blue: a<0, Lt Blue: some a>0, Grey: unstable)")
 
-    axes[1].plot(stab["a0"], pos_frac[:, -1], "o-", color="#2c3e50", lw=2.0)
+    a0_vals = stab["a0"]
+    stable_hi = max_re[:, -1] < 0.0
+    axes[1].plot(a0_vals, pos_frac[:, -1], "o-", color="#2c3e50", lw=2.0, label=r"Fraction $a_j > 0$")
+    if np.any(stable_hi) and not np.all(stable_hi):
+        # Last stable a_0 at highest coupling g / ||C||_2 marks the origin stability boundary
+        last_ok = int(np.flatnonzero(stable_hi)[-1])
+        a_crit = 0.5 * (float(a0_vals[last_ok]) + float(a0_vals[min(last_ok + 1, len(a0_vals) - 1)]))
+        axes[1].axvline(a_crit, color="#c0392b", ls="--", lw=1.4, label=rf"Stability boundary ($a_0 \approx {a_crit:.2f}$)")
+        axes[1].axvspan(float(a0_vals[0]), a_crit, color="#9ecae1", alpha=0.25, label="Origin stable")
     axes[1].set_xlabel(r"Mean bifurcation $a_0$ (s$^{-1}$)")
     axes[1].set_ylabel(r"Fraction with $a_j > 0$")
-    axes[1].set_title("Fig. 2B — Network-Stabilized Positive Nodes")
+    axes[1].set_title(r"Fig. 2B — Positive-$a_j$ Fraction & Stability Boundary")
+    axes[1].legend(frameon=False, fontsize=7.5, loc="upper left")
     axes[1].grid(alpha=0.25)
     fig.suptitle("Ponce-Alvarez & Deco (2024) Fig. 2 — Linear Stability of the Origin", fontweight="bold")
     return fig
@@ -371,15 +396,20 @@ def plot_fig3_linear_vs_sim(
 ) -> plt.Figure:
     """Plot Fig. 3 comparison: covariance, lagged autocovariance, PSDs, and accuracy vs Re(λ)."""
     fig, axes = plt.subplots(1, 4, figsize=(15.5, 3.6), constrained_layout=True)
-    x_v, y_v = cov_lin.ravel(), cov_sim.ravel()
-    r2 = float(np.corrcoef(x_v, y_v)[0, 1] ** 2)
+    iu_c = np.triu_indices(cov_lin.shape[0], k=1)
+    d_lin, d_sim = np.diag(cov_lin), np.diag(cov_sim)
+    o_lin, o_sim = cov_lin[iu_c], cov_sim[iu_c]
+    r2_diag = float(np.corrcoef(d_lin, d_sim)[0, 1] ** 2)
+    r2_off = float(np.corrcoef(o_lin, o_sim)[0, 1] ** 2)
     rel_e = float(np.linalg.norm(cov_sim - cov_lin) / np.linalg.norm(cov_lin))
-    axes[0].scatter(x_v, y_v, s=8, alpha=0.35, color="#2980b9")
-    lim = max(abs(x_v).max(), abs(y_v).max())
+    axes[0].scatter(o_lin, o_sim, s=8, alpha=0.45, color="#2980b9", label=f"Off-diag (R²={r2_off:.3f})")
+    axes[0].scatter(d_lin, d_sim, s=16, alpha=0.85, color="#e74c3c", label=f"Diag var (R²={r2_diag:.3f})")
+    lim = max(abs(cov_lin).max(), abs(cov_sim).max())
     axes[0].plot([-lim, lim], [-lim, lim], "k--", lw=1.2)
     axes[0].set_xlabel("Linear cov")
     axes[0].set_ylabel("Simulated cov")
-    axes[0].set_title(f"Fig. 3A — R²={r2:.3f}, E={rel_e:.3f}")
+    axes[0].set_title(f"Fig. 3A — off R²={r2_off:.3f}, diag={r2_diag:.3f}\nE={rel_e:.3f}")
+    axes[0].legend(frameon=False, fontsize=7, loc="upper left")
 
     axes[1].plot(lags_s, ac_sim, "k-", lw=1.8, label="Sim")
     axes[1].plot(lags_s, ac_lin, "r--", lw=1.8, label="Lyapunov")
@@ -396,10 +426,10 @@ def plot_fig3_linear_vs_sim(
     axes[2].set_title("Fig. 3D — Node PSDs (dashed: linear)")
 
     ax_t = axes[3].twinx()
-    l1 = axes[3].plot(acc_re, acc_r2, "o-", color="#1f77b4", lw=1.8, label="R²")
+    l1 = axes[3].plot(acc_re, acc_r2, "o-", color="#1f77b4", lw=1.8, label="Off-diag R²")
     l2 = ax_t.plot(acc_re, acc_err, "s--", color="#d62728", lw=1.6, label="Error E")
     axes[3].set_xlabel(r"Leading $\mathrm{Re}(\lambda_{\max})$ (s$^{-1}$)")
-    axes[3].set_ylabel("R²", color="#1f77b4")
+    axes[3].set_ylabel("Off-diag R²", color="#1f77b4")
     ax_t.set_ylabel("Frobenius error E", color="#d62728")
     axes[3].set_title("Fig. 3F — Accuracy vs. Stability")
     lines = l1 + l2
@@ -431,14 +461,19 @@ def plot_fig4_delayed(
     axes[1].set_ylabel("PSD")
     axes[1].set_title("Fig. 4A — Delayed PSDs (dashed: Eq. 27)")
 
-    x_v, y_v = cov_lin.ravel(), cov_sim.ravel()
-    r2 = float(np.corrcoef(x_v, y_v)[0, 1] ** 2)
-    axes[2].scatter(x_v, y_v, s=8, alpha=0.35, color="#c0392b")
-    lim = max(abs(x_v).max(), abs(y_v).max())
+    iu_c = np.triu_indices(cov_lin.shape[0], k=1)
+    d_lin, d_sim = np.diag(cov_lin), np.diag(cov_sim)
+    o_lin, o_sim = cov_lin[iu_c], cov_sim[iu_c]
+    r2_diag = float(np.corrcoef(d_lin, d_sim)[0, 1] ** 2)
+    r2_off = float(np.corrcoef(o_lin, o_sim)[0, 1] ** 2)
+    axes[2].scatter(o_lin, o_sim, s=8, alpha=0.45, color="#c0392b", label=f"Off-diag (R²={r2_off:.3f})")
+    axes[2].scatter(d_lin, d_sim, s=16, alpha=0.85, color="#2c3e50", label=f"Diag var (R²={r2_diag:.3f})")
+    lim = max(abs(cov_lin).max(), abs(cov_sim).max())
     axes[2].plot([-lim, lim], [-lim, lim], "k--", lw=1.2)
     axes[2].set_xlabel("Delayed linear cov (Eq. 28)")
     axes[2].set_ylabel("TVB delayed SupHopf cov")
-    axes[2].set_title(f"Fig. 4B — Delayed Cov R² = {r2:.3f}")
+    axes[2].set_title(f"Fig. 4B — off R²={r2_off:.3f}, diag={r2_diag:.3f}")
+    axes[2].legend(frameon=False, fontsize=7, loc="upper left")
     fig.suptitle("Ponce-Alvarez & Deco (2024) Fig. 4 — Delay-Coupled Linear Approximation", fontweight="bold")
     return fig
 

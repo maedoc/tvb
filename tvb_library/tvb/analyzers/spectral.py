@@ -34,16 +34,29 @@ def compute_welch_psd(
 
 
 def _parabolic_peak_1d(freqs: np.ndarray, vals: np.ndarray) -> float:
+    if not np.all(np.isfinite(vals)):
+        return float("nan")
     idx = int(np.argmax(vals))
     if idx == 0 or idx == vals.size - 1:
         return float(freqs[idx])
     y0, y1, y2 = float(vals[idx - 1]), float(vals[idx]), float(vals[idx + 1])
-    denom = y0 - 2.0 * y1 + y2
-    if abs(denom) < 1e-18:
+    x0 = float(freqs[idx - 1] - freqs[idx])
+    x2 = float(freqs[idx + 1] - freqs[idx])
+    scale = max(abs(y0), abs(y1), abs(y2), 0.0)
+    if scale == 0.0 or x0 >= 0.0 or x2 <= 0.0:
         return float(freqs[idx])
-    delta = float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5))
-    df = float(freqs[idx + 1] - freqs[idx]) if delta >= 0 else float(freqs[idx] - freqs[idx - 1])
-    return float(freqs[idx] + delta * df)
+    s0 = (y0 - y1) / x0
+    s2 = (y2 - y1) / x2
+    span = x2 - x0
+    a = (s2 - s0) / span
+    if a >= 0.0 or abs(a * x0 * x2) <= 1e-12 * scale:
+        return float(freqs[idx])
+    b = (s0 * x2 - s2 * x0) / span
+    x_star = -0.5 * b / a
+    if not np.isfinite(x_star):
+        return float(freqs[idx])
+    x_star = float(np.clip(x_star, 0.5 * x0, 0.5 * x2))
+    return float(freqs[idx] + x_star)
 
 
 def compute_peak_frequency(
@@ -54,7 +67,10 @@ def compute_peak_frequency(
     interpolate: str = "parabolic",
     axis: int = 0,
 ) -> Union[float, np.ndarray]:
-    """Estimate dominant spectral peak frequency in Hz with optional parabolic interpolation."""
+    """Estimate dominant spectral peak frequency in Hz with optional parabolic interpolation.
+
+    Returns ``np.nan`` for any channel whose in-band PSD contains non-finite values.
+    """
     f = np.asarray(freqs, dtype=np.float64).ravel()
     p = np.asarray(psd, dtype=np.float64)
     if band is not None:
@@ -66,8 +82,12 @@ def compute_peak_frequency(
     f_sub = f[mask]
     p_sub = np.compress(mask, p, axis=axis)
     if interpolate == "none":
-        idx = np.argmax(p_sub, axis=axis)
-        return float(f_sub[idx]) if p.ndim == 1 else f_sub[idx]
+        bad = ~np.all(np.isfinite(p_sub), axis=axis)
+        safe_p = np.where(np.isfinite(p_sub), p_sub, -np.inf)
+        idx = np.argmax(safe_p, axis=axis)
+        if p.ndim == 1:
+            return float("nan") if bool(bad) else float(f_sub[idx])
+        return np.where(bad, np.nan, f_sub[idx]).astype(np.float64)
     if interpolate != "parabolic":
         raise ValueError(f"Unknown interpolate mode {interpolate!r}. Expected 'parabolic' or 'none'.")
     if p.ndim == 1:
@@ -96,16 +116,28 @@ def compute_bandpower(
     """Integrate PSD power inside each named ``(lo, hi)`` frequency band in Hz."""
     f = np.asarray(freqs, dtype=np.float64).ravel()
     p = np.asarray(psd, dtype=np.float64)
+    if f.size >= 2 and np.any(np.diff(f) < 0.0):
+        order = np.argsort(f, kind="mergesort")
+        f = f[order]
+        p = np.take(p, order, axis=axis)
     total = _trapz(p, f, axis=axis) if relative else None
     out: Dict[str, Union[float, np.ndarray]] = {}
     for name, (lo, hi) in bands.items():
         mask = (f >= float(lo)) & (f <= float(hi))
         if np.count_nonzero(mask) < 2:
-            val = 0.0 if p.ndim == 1 else np.zeros(np.delete(p.shape, axis), dtype=np.float64)
+            if relative and total is not None:
+                total_arr = np.asarray(total, dtype=np.float64)
+                val = np.where(~np.isfinite(total_arr), np.nan, 0.0)
+            else:
+                val = 0.0 if p.ndim == 1 else np.zeros(np.delete(p.shape, axis), dtype=np.float64)
         else:
             val = _trapz(np.compress(mask, p, axis=axis), f[mask], axis=axis)
             if relative and total is not None:
-                val = np.where(np.asarray(total) > 1e-30, val / np.where(np.asarray(total) > 1e-30, total, 1.0), 0.0)
+                total_arr = np.asarray(total, dtype=np.float64)
+                bad_total = ~np.isfinite(total_arr)
+                zero_total = np.isfinite(total_arr) & (total_arr <= 0.0)
+                safe_total = np.where(bad_total | zero_total, 1.0, total_arr)
+                val = np.where(bad_total, np.nan, np.where(zero_total, 0.0, val / safe_total))
         out[str(name)] = float(val) if p.ndim == 1 else val
     return out
 
@@ -138,7 +170,7 @@ def _fit_one_over_f_1d(
     r_base = resid1[eff_base]
     mad = float(np.median(np.abs(r_base - np.median(r_base))))
     scale = max(1.4826 * mad, float(np.std(r_base)) * 0.25, 1e-12)
-    keep = eff_base & (resid1 <= (float(peak_z) * scale))
+    keep = eff_base & (np.abs(resid1) <= (float(peak_z) * scale))
     if np.count_nonzero(keep) >= 3:
         slope2, intercept2 = np.linalg.lstsq(design[keep], log_p[keep], rcond=None)[0]
     else:
@@ -185,8 +217,10 @@ def detrend_one_over_f(
     if np.count_nonzero(base_mask) < 3:
         raise ValueError("Need at least 3 unexcluded frequency bins for 1/f detrending.")
     log_f = np.log10(f_fit)
-    p_sub = np.maximum(np.compress(mask, p, axis=axis), 1e-30)
-    log_p = np.log10(p_sub)
+    p_sub = np.compress(mask, p, axis=axis)
+    pos_fin = np.isfinite(p_sub) & (p_sub > 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_p = np.where(pos_fin, np.log10(np.where(pos_fin, p_sub, 1.0)), np.nan)
     if p.ndim == 1:
         resid, slope, intercept, r2 = _fit_one_over_f_1d(log_f, log_p, peak_z, base_mask)
         if not return_info:
@@ -204,9 +238,15 @@ def detrend_one_over_f(
     intercepts = np.empty(flat.shape[1], dtype=np.float64)
     r2s = np.empty(flat.shape[1], dtype=np.float64)
     for col in range(flat.shape[1]):
-        resid_flat[:, col], slopes[col], intercepts[col], r2s[col] = _fit_one_over_f_1d(
-            log_f, flat[:, col], peak_z, base_mask
-        )
+        try:
+            resid_flat[:, col], slopes[col], intercepts[col], r2s[col] = _fit_one_over_f_1d(
+                log_f, flat[:, col], peak_z, base_mask
+            )
+        except ValueError:
+            resid_flat[:, col] = np.nan
+            slopes[col] = np.nan
+            intercepts[col] = np.nan
+            r2s[col] = np.nan
     resid = np.moveaxis(resid_flat.reshape(moved.shape), 0, axis)
     slopes_out = slopes.reshape(moved.shape[1:])
     intercepts_out = intercepts.reshape(moved.shape[1:])

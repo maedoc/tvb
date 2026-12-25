@@ -7,13 +7,14 @@ Uses heterogeneous ``models.SupHopf``, optional tau-scaled SC disconnection prox
 a 2D Vulkan grid sweep (``grid=True, device="vulkan:0"``),
 ``apply_balloon_windkessel(..., preset="stephan2007_3t")`` BOLD synthesis,
 ``tvb.analyzers.fcd`` (``compute_fc``, ``compute_ph_fcd``, ``fcd_ks_distance``),
-and ``tvb.simulator.fit`` neural-FC ``G_opt`` optimization fed directly into the
+and ``tvb.simulator.fit`` isolate-pruned neural-FC MSE ``G_opt`` optimization fed directly into the
 HC/MCI/AD stage ablations.
 """
 
 from __future__ import annotations
 
 import os
+import pathlib
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
@@ -30,7 +31,7 @@ from tvb.simulator import (
     noise,
     simulator,
 )
-from tvb.simulator.fit import FCPearsonTarget, FitParameter, FitProblem, ScipyOptimizer
+from tvb.simulator.fit import CustomTarget, FitParameter, FitProblem, ScipyOptimizer
 from paper_reproductions.data_utils import compose_paired_figure
 
 # Resting-state fMRI Hopf carrier frequency: 0.05 Hz in rad/ms (~3.14e-4 rad/ms)
@@ -43,7 +44,11 @@ REF_FIG_CANDIDATES = (
     "figures/Patow_2023_ref_fig.jpg",
     "tvb_documentation/demos/figures/Patow_2023_ref_fig.jpg",
 )
-OUT_FIG_PATH = "tvb_documentation/demos/figures/reproduce_Patow_2023_alzheimers_abeta_tau.png"
+OUT_FIG_PATH = str(
+    pathlib.Path(__file__).resolve().parents[1]
+    / "figures"
+    / "reproduce_Patow_2023_alzheimers_abeta_tau.png"
+)
 
 
 def _upper_tri(mat: np.ndarray, k: int = 1) -> np.ndarray:
@@ -286,7 +291,7 @@ def _evaluate_model_variant(
         ks_vals.append(_fcd_ks_distance(fcd_mat, targets["stages"][stage]["fcd"]))
         fc_last, fcd_last = fc, fcd_mat
     return {
-        "fc_r": float(np.mean(fc_rs)),
+        "fc_r": float(np.tanh(np.arctanh(np.clip(fc_rs, -0.999999, 0.999999)).mean())),
         "fc_r_std": float(np.std(fc_rs)),
         "fcd_ks": float(np.mean(ks_vals)),
         "fcd_ks_std": float(np.std(ks_vals)),
@@ -295,44 +300,92 @@ def _evaluate_model_variant(
     }
 
 
+def _prune_isolated_nodes(data: dict) -> np.ndarray:
+    """Return indices of connected nodes (dropping zero-row-sum isolates such as ``rCC``/``lCC``)."""
+    return np.where(np.asarray(data["weights_norm"], dtype=np.float64).sum(axis=1) >= 1e-12)[0]
+
+
 def build_g_fit_problem(data: dict, targets: dict) -> FitProblem:
-    """Build a modality-matched neural-FC ``FitProblem`` on the ``Aβ+τ`` HC model to optimize ``G``."""
-    n_reg = data["n_regions"]
+    """Build a modality-matched, isolate-pruned neural-FC ``FitProblem`` on the ``Aβ+τ`` HC model.
+
+    Drops zero-row-sum isolated nodes (``rCC``, ``lCC`` in ``connectivity_76``) whose
+    spurious near-zero correlations otherwise inflate ``neural_fc`` off-diagonal variance
+    ~55×, uses a held-out PRNG seed (``200`` vs target generation ``100``), and fits a
+    differentiable upper-triangle FC-MSE ``CustomTarget`` (since identical-frequency
+    ``SupHopf`` ``Pearson r`` saturates near ``0.999``).
+    """
     hc_target = targets["stages"]["HC"]
+    keep_idx = _prune_isolated_nodes(data)
+    n_reg = int(keep_idx.size)
+    w_eff = np.asarray(hc_target["w_eff"], dtype=np.float64)[np.ix_(keep_idx, keep_idx)]
+    lengths = np.asarray(data["lengths"], dtype=np.float64)[np.ix_(keep_idx, keep_idx)]
+    centres = np.asarray(data["centres"], dtype=np.float64)[keep_idx]
+    labels = np.asarray(data["labels"])[keep_idx]
+    a_vec = np.asarray(hc_target["a_true"], dtype=np.float64)[keep_idx]
     sc = connectivity.Connectivity(
-        weights=hc_target["w_eff"],
-        tract_lengths=data["lengths"],
-        centres=data["centres"],
-        region_labels=data["labels"],
+        weights=w_eff,
+        tract_lengths=lengths,
+        centres=centres,
+        region_labels=labels,
         speed=np.array([10.0]),
     )
     sc.configure()
-    rng = np.random.default_rng(100)
+    # Held-out seed (200) independent of generate_synthetic_cohort_targets (100)
+    rng = np.random.default_rng(200)
     ic = rng.normal(0.0, 0.08, size=(1, 2, n_reg, 1))
     sim = simulator.Simulator(
-        model=models.SupHopf(a=hc_target["a_true"], omega=np.full(n_reg, OMEGA_RS_RAD_MS)),
+        model=models.SupHopf(a=a_vec, omega=np.full(n_reg, OMEGA_RS_RAD_MS)),
         connectivity=sc,
         coupling=coupling.Linear(a=np.array([0.35])),
         integrator=integrators.HeunStochastic(
-            dt=1.0, noise=noise.Additive.from_sigma(np.array([0.02, 0.02]), noise_seed=100)
+            dt=1.0, noise=noise.Additive.from_sigma(np.array([0.02, 0.02]), noise_seed=200)
         ),
         monitors=(monitors.TemporalAverage(period=20.0),),
         initial_conditions=ic,
     )
     sim.configure()
-    # Compare raw neural FC against Aβ+τ HC neural FC (same modality, no Balloon mismatch)
-    target = FCPearsonTarget(target_fc=hc_target["neural_fc"], burn_in=750)
+    tgt_fc = np.asarray(hc_target["neural_fc"], dtype=np.float64)[np.ix_(keep_idx, keep_idx)]
+    iu = np.triu_indices(n_reg, k=1)
+    tgt_vec = tgt_fc[iu]
+    burn_in = 750
+
+    def _fc_mse_loss(y: np.ndarray):
+        x = np.asarray(y[burn_in:, 0, :, 0], dtype=np.float64)
+        xc = x - x.mean(axis=0, keepdims=True)
+        sd = np.sqrt(np.maximum(np.sum(xc * xc, axis=0), 1e-18))
+        xn = xc / sd
+        fc = xn.T @ xn
+        diff = fc[iu] - tgt_vec
+        loss = float(np.mean(diff * diff))
+        g_fc = np.zeros_like(fc)
+        g_fc[iu] = (2.0 / float(diff.size)) * diff
+        g_fc = g_fc + g_fc.T
+        g_xn = xn @ g_fc
+        dot = np.sum(g_xn * xn, axis=0, keepdims=True)
+        g_xc = (g_xn - xn * dot) / sd
+        g_x = g_xc - g_xc.mean(axis=0, keepdims=True)
+        g_full = np.zeros_like(y, dtype=np.float64)
+        g_full[burn_in:, 0, :, 0] = g_x
+        return loss, g_full
+
+    _fc_mse_loss.__name__ = "pruned_neural_fc_mse"
+    target = CustomTarget(fn=_fc_mse_loss, monitor_idx=0)
     return FitProblem(
         sim,
         targets=[target],
         params=[FitParameter("coupling.a", initial=0.35, bounds=(0.15, 0.70))],
         simulation_length=90000.0,
-        seed=100,
+        seed=200,
     )
 
 
 def fit_and_ablate_stages(data: dict, targets: dict, n_seeds: int = 5) -> dict:
-    """Fit ``G_opt`` on ``Aβ+τ`` HC neural FC and feed ``G_opt`` directly into the stage ablations."""
+    """Fit ``G_opt`` on isolate-pruned ``Aβ+τ`` HC neural FC and feed ``G_opt`` into stage ablations.
+
+    Note: because the synthetic AD target is generated from ``Aβ+τ``, ablating ``Aβ`` in the
+    ``τ only`` variant drives mean ``a_i`` to ``-0.13`` with ~25% ``W_eff`` SC loss, making
+    ``τ only`` worst in AD (unlike Patow et al. 2023 Fig. 2F where empirical ``τ`` ties ``Aβ+τ``).
+    """
     problem = build_g_fit_problem(data, targets)
     res_fit = ScipyOptimizer(method="L-BFGS-B", maxiter=12).run(problem)
     g_opt = float(np.asarray(res_fit.params["coupling.a"]).ravel()[0])
@@ -340,7 +393,7 @@ def fit_and_ablate_stages(data: dict, targets: dict, n_seeds: int = 5) -> dict:
         "g_opt": g_opt,
         "loss": float(res_fit.loss),
         "n_iter": int(res_fit.n_iter),
-        "method": "tvb.simulator.fit.FitProblem + ScipyOptimizer (L-BFGS-B, neural FC)",
+        "method": "tvb.simulator.fit.FitProblem + ScipyOptimizer (L-BFGS-B, pruned-74 neural FC MSE)",
     }
 
     variants = {
@@ -382,12 +435,12 @@ def _plot_ks_landscape(ax, sweep_res: dict) -> None:
     )
     badge = f"{sweep_res['device_used']} (Philox): {sweep_res['gpu_s']:.2f}s ({sweep_res['n_runs']}×120s)"
     ax.text(
-        1.0, 1.02, badge, transform=ax.transAxes, ha="right", va="bottom", fontsize=7.0,
-        color="white", bbox=dict(boxstyle="round,pad=0.22", fc="#0f172a", alpha=0.88),
+        1.0, 1.06, badge, transform=ax.transAxes, ha="right", va="bottom", fontsize=7.0,
+        color="white", bbox=dict(boxstyle="round,pad=0.24", fc="#0f172a", alpha=0.88),
     )
     ax.set_xlabel("Bifurcation offset $a_0$")
     ax.set_ylabel("Global coupling $G$")
-    ax.set_title("A. 2D Sweep (phFCD KS)", fontsize=10, fontweight="bold", loc="left", pad=12)
+    ax.set_title("A. 2D Sweep (phFCD KS)", fontsize=10, fontweight="bold", loc="left", pad=18)
     ax.legend(fontsize=7.5, loc="lower right")
 
 

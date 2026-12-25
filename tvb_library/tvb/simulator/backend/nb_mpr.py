@@ -53,15 +53,15 @@ class NbMPRBackend(MakoUtilMix):
         if modname is not None:
             return self.eval_module(source, name, modname)
         else:
-            return self.eval_source(source, name)
+            return self.eval_source(source, name, print_source=print_source)
 
-    def eval_source(self, source, name):
+    def eval_source(self, source, name, print_source=False):
         globals_ = {}
         try:
             exec(source, globals_)
         except Exception as exc:
             if not print_source:
-                print(self._insert_line_numbers(source))
+                print(self.insert_line_numbers(source))
             raise exc
         fns = [globals_[n] for n in name.split(',')]
         return fns[0] if len(fns)==1 else fns

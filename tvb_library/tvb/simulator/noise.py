@@ -169,9 +169,9 @@ class Noise(HasTraits):
         #      using numpy's normal() instead.
         self.dt = dt
         self._E = numpy.exp(-self.dt / self.ntau)
-        self._sqrt_1_E2 = numpy.sqrt((1.0 - self._E ** 2))
+        self._sqrt_1_E2 = numpy.sqrt(numpy.maximum(0.0, -numpy.expm1(-2.0 * self.dt / self.ntau)))
         self._eta = self.random_stream.normal(size=shape)
-        self._dt_sqrt_lambda = self.dt * numpy.sqrt(1.0 / self.ntau)
+        self._dt_sqrt_lambda = self.dt * numpy.sqrt(0.5 / self.ntau)
         self.log.info(
             'Colored noise configured with dt={} E={} sqrt_1_E2={} eta={} & dt_sqrt_lambda={}'.format(self.dt, self._E,
                                                                                                       self._sqrt_1_E2,

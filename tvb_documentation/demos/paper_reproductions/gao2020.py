@@ -28,7 +28,7 @@ import matplotlib.pyplot as plt
 from matplotlib.ticker import NullFormatter, ScalarFormatter
 import numpy as np
 from scipy.optimize import curve_fit
-from scipy.stats import pearsonr
+from scipy.stats import pearsonr, spearmanr
 
 from . import data_utils
 
@@ -341,10 +341,11 @@ def plot_fig3_microarchitecture(emp_features: Dict[str, np.ndarray]) -> plt.Figu
     for ax, xval, xlabel, title, color in specs:
         ax.scatter(xval, emp_features["logtau"], s=24, alpha=0.72, color=color, edgecolors="white", linewidths=0.3)
         xs, ys, r_val, p_val = _ols_line(xval, emp_features["logtau"])
+        rho_val = float(spearmanr(xval, emp_features["logtau"]).statistic)
         ax.plot(xs, ys, color="#1f2937", linewidth=1.8, linestyle="--")
         ax.set_xlabel(xlabel)
         ax.set_ylabel(r"$\log_{10}(\tau\;[\mathrm{ms}])$")
-        ax.set_title(f"{title}  (r={r_val:+.3f}, OLS p={p_val:.1e}*)")
+        ax.set_title(f"{title}  (r={r_val:+.3f}, ρ={rho_val:+.3f}, p={p_val:.1e}*)")
     fig.suptitle("*Parametric OLS p-values (no spin-null correction)", fontsize=9, y=0.01, color="#555555")
     return fig
 
@@ -365,16 +366,19 @@ def plot_tvb_vs_empirical(
     f_mask = (freqs >= 1.5) & (freqs <= 80.0)
     fm = freqs[f_mask]
 
-    # (a) Representative unimodal (fast) vs. transmodal (slow) simulated PSDs + Lorentzian fits
-    i_fast = int(np.argmin(h_proxy))
-    i_slow = int(np.argmax(h_proxy))
-    for idx, lab, col in (
-        (i_fast, f"Unimodal (τ={fits_sim['tau_ms'][i_fast]:.1f} ms)", "#3b6fb6"),
-        (i_slow, f"Transmodal (τ={fits_sim['tau_ms'][i_slow]:.1f} ms)", "#c44e52"),
+    # (a) Quintile-averaged unimodal (fast) vs. transmodal (slow) simulated PSDs + Lorentzian fits
+    q_lo, q_hi = np.quantile(h_proxy, [0.2, 0.8])
+    m_fast = h_proxy <= q_lo
+    m_slow = h_proxy >= q_hi
+    for mask, grp_lab, col in (
+        (m_fast, "Unimodal Q1", "#3b6fb6"),
+        (m_slow, "Transmodal Q5", "#c44e52"),
     ):
-        axes[0, 0].loglog(fm, psd_sim[f_mask, idx], color=col, alpha=0.55, linewidth=1.2)
-        fit_y = 10.0 ** lorentzian_log10(fm, *fits_sim["popts"][idx])
-        axes[0, 0].loglog(fm, fit_y, color=col, linestyle="--", linewidth=1.8, label=lab)
+        mean_psd = np.mean(psd_sim[:, mask], axis=1)
+        tau_q, _, _, _, popt_q = fit_lorentzian_knee(freqs, mean_psd, fmin=1.5, fmax=80.0)
+        axes[0, 0].loglog(fm, mean_psd[f_mask], color=col, alpha=0.55, linewidth=1.2)
+        fit_y = 10.0 ** lorentzian_log10(fm, *popt_q)
+        axes[0, 0].loglog(fm, fit_y, color=col, linestyle="--", linewidth=1.8, label=f"{grp_lab} (τ={tau_q:.1f} ms)")
     axes[0, 0].set_xticks([2, 5, 10, 20, 50])
     axes[0, 0].xaxis.set_major_formatter(ScalarFormatter())
     axes[0, 0].xaxis.set_minor_formatter(NullFormatter())
@@ -385,11 +389,12 @@ def plot_tvb_vs_empirical(
 
     # (b) Simulated log10(tau) vs. cortical hierarchy proxy
     xs, ys, r_val, p_val = _ols_line(h_proxy, fits_sim["log_tau_ms"])
+    rho_val = float(spearmanr(h_proxy, fits_sim["log_tau_ms"]).statistic)
     axes[0, 1].scatter(h_proxy, fits_sim["log_tau_ms"], s=28, alpha=0.8, color="#2a9d8f", edgecolors="white", linewidths=0.3)
     axes[0, 1].plot(xs, ys, color="#1f2937", linestyle="--", linewidth=1.8)
     axes[0, 1].set_xlabel("DK-68 Hierarchy Proxy (0=Unimodal → 1=Transmodal)")
     axes[0, 1].set_ylabel(r"Simulated $\log_{10}(\tau\;[\mathrm{ms}])$")
-    axes[0, 1].set_title(f"(b) TVB Timescale Hierarchy (r={r_val:+.3f}, p={p_val:.1e})")
+    axes[0, 1].set_title(f"(b) TVB Timescale Hierarchy (r={r_val:+.3f}, ρ={rho_val:+.3f}, p={p_val:.1e})")
 
     # (c) Parameter sweep over population time-constant slope ΔT
     ax_c = axes[1, 0]
@@ -406,7 +411,10 @@ def plot_tvb_vs_empirical(
     ax_c2.tick_params(axis="y", labelcolor="#c44e52")
     h1, l1 = ax_c.get_legend_handles_labels()
     h2, l2 = ax_c2.get_legend_handles_labels()
-    ax_c.legend(h1 + h2, l1 + l2, frameon=False, fontsize=7.0, loc="lower right")
+    ax_c.legend(
+        h1 + h2, l1 + l2, frameon=True, facecolor="white", framealpha=0.88,
+        edgecolor="none", fontsize=6.6, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 0.065),
+    )
     ax_c.set_title("(c) Graded vs. Homogeneous Time Constants")
 
     # (d) Distribution comparison: empirical Glasser-180 vs. simulated DK-68

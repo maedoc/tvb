@@ -214,7 +214,65 @@ def _plain_equation(eq: Any, var_name: str = "t") -> Tuple[str, Dict[str, float]
     from tvb.datatypes import equations as tvb_eq
 
     if type(eq).evaluate is not tvb_eq.Equation.evaluate:
-        raise NotImplementedError(f"Equation {type(eq).__name__} overrides evaluate()")
+        cls_name = type(eq).__name__
+        if cls_name in ("_InclusivePulseTrain", "InclusivePulseTrain") and isinstance(eq, tvb_eq.PulseTrain):
+            params = {k: float(np.asarray(v, dtype=float).ravel()[0]) for k, v in eq.parameters.items()}
+            return _translate_expr(
+                "where((var >= onset) & (((var - onset) % T) < tau), amp, 0.0)",
+                rename={"var": var_name},
+            ), params
+        if cls_name in ("_BurstTemporal", "BurstTemporal"):
+            import inspect
+
+            raw_params = dict(getattr(eq, "parameters", None) or {})
+            if {"onset", "tau", "isi", "amp", "n_pulses"}.issubset(raw_params):
+                onset = float(np.asarray(raw_params["onset"], dtype=float).ravel()[0])
+                tau = float(np.asarray(raw_params["tau"], dtype=float).ravel()[0])
+                isi = float(np.asarray(raw_params["isi"], dtype=float).ravel()[0])
+                amp = float(np.asarray(raw_params["amp"], dtype=float).ravel()[0])
+                n_pulses = int(np.asarray(raw_params["n_pulses"]).ravel()[0])
+            else:
+                nonlocals = inspect.getclosurevars(type(eq).evaluate).nonlocals
+                req = ("onset", "eff_width", "isi", "eff_amp", "n_pulses")
+                if not all(k in nonlocals for k in req):
+                    raise NotImplementedError(f"Equation {cls_name} overrides evaluate()")
+                onset = float(nonlocals["onset"])
+                tau = float(nonlocals["eff_width"])
+                isi = float(nonlocals["isi"])
+                amp = float(nonlocals["eff_amp"])
+                n_pulses = int(nonlocals["n_pulses"])
+            if n_pulses <= 0:
+                raise ValueError(f"BurstTemporal n_pulses must be positive, got {n_pulses}")
+            clauses = []
+            for k in range(n_pulses):
+                t0_s = "onset" if k == 0 else f"(onset + {k} * isi)"
+                clauses.append(f"((var >= {t0_s}) & (var < ({t0_s} + tau)))")
+            expr = f"where({' | '.join(clauses)}, amp, 0.0)"
+            params = {"onset": onset, "tau": tau, "isi": isi, "amp": amp}
+            return _translate_expr(expr, rename={"var": var_name}), params
+        if cls_name == "FirstOrderVolterra":
+            params = {k: float(np.asarray(v, dtype=float).ravel()[0]) for k, v in eq.parameters.items()}
+            tau_s = float(params["tau_s"])
+            tau_f = float(params["tau_f"])
+            if not (np.isfinite(tau_s) and np.isfinite(tau_f) and tau_s > 0.0 and tau_f > 0.0):
+                return _translate_expr("0.0 * var", rename={"var": var_name}), params
+            disc = 1.0 / tau_f - 1.0 / (4.0 * tau_s * tau_s)
+            if abs(disc) < 1e-24 or (disc > 0.0 and np.sqrt(disc) < 1e-12):
+                body = "(1.0 / 3.0) * exp(-0.5 * (v_s / tau_s)) * v_s"
+            elif disc < 0.0:
+                beta = float(np.sqrt(-disc))
+                half_inv = 0.5 / tau_s
+                params = {**params, "_beta": beta, "_b_pos": beta - half_inv, "_b_neg": -beta - half_inv}
+                body = "(1.0 / (6.0 * _beta)) * (exp(_b_pos * v_s) - exp(_b_neg * v_s))"
+            else:
+                params = {**params, "_omega": float(np.sqrt(disc))}
+                body = "(1.0 / 3.0) * exp(-0.5 * (v_s / tau_s)) * (sin(_omega * v_s) / _omega)"
+            body = body.replace("v_s", "where(var < 1e308, var, 0.0)")
+            return _translate_expr(
+                f"where(var == var, where(var >= 1e308, 0.0, where(var >= 0.0, {body}, 0.0)), var)",
+                rename={"var": var_name},
+            ), params
+        raise NotImplementedError(f"Equation {cls_name} overrides evaluate()")
     params = {k: float(np.asarray(v, dtype=float).ravel()[0]) for k, v in eq.parameters.items()}
     return _translate_expr(eq.equation, rename={"var": var_name}), params
 

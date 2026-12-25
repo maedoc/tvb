@@ -326,14 +326,21 @@ def plot_tvb_pd_dissociation(
         fontsize=11.4,
         fontweight="bold",
     )
-    extent = [float(mu_vals[0]), float(mu_vals[-1]), float(b_vals[0]), float(b_vals[-1])]
+    dmu = float(mu_vals[1] - mu_vals[0]) if len(mu_vals) > 1 else 1.0
+    db = float(b_vals[1] - b_vals[0]) if len(b_vals) > 1 else 1.0
+    extent = [
+        float(mu_vals[0]) - 0.5 * dmu,
+        float(mu_vals[-1]) + 0.5 * dmu,
+        float(b_vals[0]) - 0.5 * db,
+        float(b_vals[-1]) + 0.5 * db,
+    ]
     for ax, grid, cmap, title in [
         (axes[0, 0], exp_grid, "viridis", "Simulated 1/f Exponent χ (2–40 Hz)"),
         (axes[0, 1], beta_grid, "magma", "Simulated Raw Relative Beta (13–30 Hz)"),
         (axes[1, 0], per_beta_grid, "coolwarm", "Simulated Periodic Beta (log10, 1/f removed)"),
     ]:
         im = ax.imshow(grid, origin="lower", aspect="auto", extent=extent, cmap=cmap)
-        ax.set_xlabel("Acute DA drive μ (mV)")
+        ax.set_xlabel("Acute DA drive μ (ms⁻¹)")
         ax.set_ylabel("Chronic inh. rate b (ms⁻¹)")
         ax.set_title(title)
         fig.colorbar(im, ax=ax, shrink=0.85)
@@ -341,7 +348,7 @@ def plot_tvb_pd_dissociation(
     ax = axes[1, 1]
     for bi, col, tag in ((0, "#e63946", "PD-slow"), (2, "#1d3557", "HC")):
         ax.plot(mu_vals, exp_grid[bi], "s-", color=col, lw=2.0, label=f"χ | {tag} b={b_vals[bi]:.3f}")
-    ax.set_xlabel("Acute DA drive μ (mV)")
+    ax.set_xlabel("Acute DA drive μ (ms⁻¹)")
     ax.set_ylabel("1/f exponent χ")
     ax2 = ax.twinx()
     ax2.plot(mu_vals, peak_f_grid[0], "^--", color="#e63946", lw=1.6, alpha=0.8, label="peak_f | b=0.040")

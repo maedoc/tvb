@@ -39,6 +39,16 @@ from .base import Model, _numba_param_1d, _resolve_optional_numba
 from tvb.basic.neotraits.api import NArray, List, Range, Final
 
 
+def _param_for_state(param, ref):
+    """Broadcast scalar, ``(N,)``, or ``(N, 1)`` parameter array to match ``ref`` shape."""
+    arr = numpy.asarray(param)
+    if arr.ndim == 0 or arr.size == 1:
+        return arr.reshape(())
+    if arr.ndim == 1 and ref.ndim >= 2 and arr.shape[0] == ref.shape[0]:
+        return arr.reshape((arr.shape[0],) + (1,) * (ref.ndim - 1))
+    return arr
+
+
 def _epileptor_codim3_resting_xs(mu1, mu2, N):
     """Compute the resting-state equilibrium x_s for Cardano branch N in {1, 2, 3}."""
     sqrt_disc = numpy.sqrt(mu1**2 / 4.0 - mu2**3 / 27.0 + 0j)
@@ -278,8 +288,16 @@ class EpileptorCodim3(Model):
                 F &= ((A \times B) \times A)/\|(A \times B) \times A\|
         """
 
-        A = numpy.array([self.mu2_start[0], -self.mu1_start[0], self.nu_start[0]])
-        B = numpy.array([self.mu2_stop[0], -self.mu1_stop[0], self.nu_stop[0]])
+        A = numpy.array([
+            float(numpy.asarray(self.mu2_start).ravel()[0]),
+            -float(numpy.asarray(self.mu1_start).ravel()[0]),
+            float(numpy.asarray(self.nu_start).ravel()[0]),
+        ])
+        B = numpy.array([
+            float(numpy.asarray(self.mu2_stop).ravel()[0]),
+            -float(numpy.asarray(self.mu1_stop).ravel()[0]),
+            float(numpy.asarray(self.nu_stop).ravel()[0]),
+        ])
 
         self.E = A / numpy.linalg.norm(A)
         self.F = numpy.cross(numpy.cross(A, B), A)
@@ -297,21 +315,28 @@ class EpileptorCodim3(Model):
         y = state_variables[1, :]
         z = state_variables[2, :]
 
+        r_p = _param_for_state(self.R, x)
+        b_p = _param_for_state(self.b, x)
+        c_p = _param_for_state(self.c, x)
+        dstar_p = _param_for_state(self.dstar, x)
+        mod_p = _param_for_state(self.modification, x)
+        ks_p = _param_for_state(self.Ks, x)
+        n_p = _param_for_state(self.N, x)
+
         # Computes the values of mu2,mu1 and nu given the great arc (E,F,R) and the value of the slow variable z
-        mu2 = self.R * (self.E[0] * numpy.cos(z) + self.F[0] * numpy.sin(z))
-        mu1 = -self.R * (self.E[1] * numpy.cos(z) + self.F[1] * numpy.sin(z))
-        nu = self.R * (self.E[2] * numpy.cos(z) + self.F[2] * numpy.sin(z))
+        mu2 = r_p * (self.E0 * numpy.cos(z) + self.F0 * numpy.sin(z))
+        mu1 = -r_p * (self.E1 * numpy.cos(z) + self.F1 * numpy.sin(z))
+        nu = r_p * (self.E2 * numpy.cos(z) + self.F2 * numpy.sin(z))
 
         # Computes x_s, which is the solution to x_s^3 - mu2*x_s - mu1 = 0
-        xs = _epileptor_codim3_resting_xs(mu1, mu2, self.N)
+        xs = _epileptor_codim3_resting_xs(mu1, mu2, n_p)
 
-        xdot = -y
-        ydot = x**3 - mu2 * x - mu1 - y * (nu + self.b * x + x**2)
-        zdot = _epileptor_codim3_zdot(
-            x, y, z, xs, self.c, self.dstar, self.modification, self.Ks, coupling[0, :]
+        derivative = numpy.empty_like(state_variables)
+        derivative[0] = -y
+        derivative[1] = x**3 - mu2 * x - mu1 - y * (nu + b_p * x + x**2)
+        derivative[2] = _epileptor_codim3_zdot(
+            x, y, z, xs, c_p, dstar_p, mod_p, ks_p, coupling[0, :]
         )
-
-        derivative = numpy.array([xdot, ydot, zdot])
         return derivative
 
     def dfun(self, state_variables, coupling, local_coupling=0.0):
@@ -348,6 +373,8 @@ class EpileptorCodim3(Model):
         And taking the branch which corresponds to the resting state.
         If :math:`x_s` is complex, we take the real part.
         """
+        if state_variables.ndim != 3 or state_variables.shape[2] > 1:
+            return self._numpy_dfun(state_variables, coupling, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_epileptorcodim3)
         if nb_dfun is None:
             return self._numpy_dfun(state_variables, coupling, local_coupling)
@@ -356,12 +383,12 @@ class EpileptorCodim3(Model):
         derivative = nb_dfun(
             state_variables_,
             coupling_,
-            _numba_param_1d(self.E[0]),
-            _numba_param_1d(self.E[1]),
-            _numba_param_1d(self.E[2]),
-            _numba_param_1d(self.F[0]),
-            _numba_param_1d(self.F[1]),
-            _numba_param_1d(self.F[2]),
+            _numba_param_1d(self.E0),
+            _numba_param_1d(self.E1),
+            _numba_param_1d(self.E2),
+            _numba_param_1d(self.F0),
+            _numba_param_1d(self.F1),
+            _numba_param_1d(self.F2),
             _numba_param_1d(self.b),
             _numba_param_1d(self.R),
             _numba_param_1d(self.c),
@@ -756,10 +783,26 @@ class EpileptorCodim3SlowMod(Model):
                 M &= ((Bin \times Bend) \times Bin)/\|(Bin \times Bend) \times Bin\|
         """
 
-        Ain = numpy.array([self.mu2_Ain[0], -self.mu1_Ain[0], self.nu_Ain[0]])
-        Bin = numpy.array([self.mu2_Bin[0], -self.mu1_Bin[0], self.nu_Bin[0]])
-        Aend = numpy.array([self.mu2_Aend[0], -self.mu1_Aend[0], self.nu_Aend[0]])
-        Bend = numpy.array([self.mu2_Bend[0], -self.mu1_Bend[0], self.nu_Bend[0]])
+        Ain = numpy.array([
+            float(numpy.asarray(self.mu2_Ain).ravel()[0]),
+            -float(numpy.asarray(self.mu1_Ain).ravel()[0]),
+            float(numpy.asarray(self.nu_Ain).ravel()[0]),
+        ])
+        Bin = numpy.array([
+            float(numpy.asarray(self.mu2_Bin).ravel()[0]),
+            -float(numpy.asarray(self.mu1_Bin).ravel()[0]),
+            float(numpy.asarray(self.nu_Bin).ravel()[0]),
+        ])
+        Aend = numpy.array([
+            float(numpy.asarray(self.mu2_Aend).ravel()[0]),
+            -float(numpy.asarray(self.mu1_Aend).ravel()[0]),
+            float(numpy.asarray(self.nu_Aend).ravel()[0]),
+        ])
+        Bend = numpy.array([
+            float(numpy.asarray(self.mu2_Bend).ravel()[0]),
+            -float(numpy.asarray(self.mu1_Bend).ravel()[0]),
+            float(numpy.asarray(self.nu_Bend).ravel()[0]),
+        ])
 
         self.G = Ain / numpy.linalg.norm(Ain)
         self.H = numpy.cross(numpy.cross(Ain, Aend), Ain)
@@ -789,42 +832,48 @@ class EpileptorCodim3SlowMod(Model):
         uA = state_variables[3, :]
         uB = state_variables[4, :]
 
-        A = self.R * (self.G * numpy.cos(uA) + self.H * numpy.sin(uA))
-        B = self.R * (self.L * numpy.cos(uB) + self.M * numpy.sin(uB))
+        r_p = _param_for_state(self.R, x)
+        r_vec = r_p[..., numpy.newaxis] if numpy.ndim(r_p) > 0 else r_p
+        b_p = _param_for_state(self.b, x)
+        c_p = _param_for_state(self.c, x)
+        cA_p = _param_for_state(self.cA, uA)
+        cB_p = _param_for_state(self.cB, uB)
+        dstar_p = _param_for_state(self.dstar, x)
+        mod_p = _param_for_state(self.modification, x)
+        ks_p = _param_for_state(self.Ks, x)
+        n_p = _param_for_state(self.N, x)
 
-        E = A / (numpy.linalg.norm(A, axis=1)).reshape(-1, 1)
-        C = numpy.cross(A, B)
+        A = r_vec * (
+            self.G * numpy.cos(uA)[..., numpy.newaxis]
+            + self.H * numpy.sin(uA)[..., numpy.newaxis]
+        )
+        B = r_vec * (
+            self.L * numpy.cos(uB)[..., numpy.newaxis]
+            + self.M * numpy.sin(uB)[..., numpy.newaxis]
+        )
+
+        E = A / numpy.linalg.norm(A, axis=-1, keepdims=True)
         F = numpy.cross(numpy.cross(A, B), A)
-        F = F / (numpy.linalg.norm(F, axis=1)).reshape(-1, 1)
+        F = F / numpy.linalg.norm(F, axis=-1, keepdims=True)
 
         # Computes the values of mu2,mu1 and nu given the great arc (E,F,R) and the value of the slow variable z
-        mu2 = self.R * (
-            numpy.array([E[:, 0]]).T * numpy.cos(z)
-            + numpy.array([F[:, 0]]).T * numpy.sin(z)
-        )
-        mu1 = -self.R * (
-            numpy.array([E[:, 1]]).T * numpy.cos(z)
-            + numpy.array([F[:, 1]]).T * numpy.sin(z)
-        )
-        nu = self.R * (
-            numpy.array([E[:, 2]]).T * numpy.cos(z)
-            + numpy.array([F[:, 2]]).T * numpy.sin(z)
-        )
+        mu2 = r_p * (E[..., 0] * numpy.cos(z) + F[..., 0] * numpy.sin(z))
+        mu1 = -r_p * (E[..., 1] * numpy.cos(z) + F[..., 1] * numpy.sin(z))
+        nu = r_p * (E[..., 2] * numpy.cos(z) + F[..., 2] * numpy.sin(z))
 
         # Computes x_s, which is the solution to x_s^3 - mu2*x_s - mu1 = 0
-        xs = _epileptor_codim3_resting_xs(mu1, mu2, self.N)
+        xs = _epileptor_codim3_resting_xs(mu1, mu2, n_p)
 
         # global coupling: To be implemented
 
-        xdot = -y
-        ydot = x**3 - mu2 * x - mu1 - y * (nu + self.b * x + x**2)
-        zdot = _epileptor_codim3_zdot(
-            x, y, z, xs, self.c, self.dstar, self.modification, self.Ks, coupling[0, :]
+        derivative = numpy.empty_like(state_variables)
+        derivative[0] = -y
+        derivative[1] = x**3 - mu2 * x - mu1 - y * (nu + b_p * x + x**2)
+        derivative[2] = _epileptor_codim3_zdot(
+            x, y, z, xs, c_p, dstar_p, mod_p, ks_p, coupling[0, :]
         )
-        uAdot = numpy.full_like(uA, self.cA)
-        uBdot = numpy.full_like(uB, self.cB)
-
-        derivative = numpy.array([xdot, ydot, zdot, uAdot, uBdot])
+        derivative[3] = cA_p
+        derivative[4] = cB_p
         return derivative
 
     def dfun(self, state_variables, coupling, local_coupling=0.0):
@@ -879,6 +928,8 @@ class EpileptorCodim3SlowMod(Model):
         If :math:`x_s` is complex, we take the real part.
 
         """
+        if state_variables.ndim != 3 or state_variables.shape[2] > 1:
+            return self._numpy_dfun(state_variables, coupling, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_epileptorcodim3_slowmod)
         if nb_dfun is None:
             return self._numpy_dfun(state_variables, coupling, local_coupling)

@@ -78,7 +78,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let v_Coupling_Term_x_rs: f32 = sim_f32(c_base + 2u * stride_sv + nb);
     sim_store_f32(dx_base + 0u * stride_sv + nb, ((v_tt) * (((((((((v_y1) - (v_z))) + (v_Iext))) + (((v_Kvf) * (v_Coupling_Term_x1))))) + (((select(((((v_slope) - (v_x2))) + (((0.6000000238418579) * (tvb_sq_f(((v_z) - (4.0))))))), (((((-(v_a))) * (tvb_sq_f(v_x1)))) + (((v_b) * (v_x1)))), ((v_x1) < (0.0)))) * (v_x1)))))));
     sim_store_f32(dx_base + 1u * stride_sv + nb, ((v_tt) * (((((v_c) - (((v_d) * (tvb_sq_f(v_x1)))))) - (v_y1)))));
-    sim_store_f32(dx_base + 2u * stride_sv + nb, ((v_tt) * (((v_r) * (((((((((4.0) * (((v_x1) - (v_x0))))) + (select(0.0, ((-0.10000000149011612) * (tvb_p7_f(v_z))), ((v_z) < (0.0)))))) - (v_z))) + (((v_Ks) * (v_Coupling_Term_x1)))))))));
+    sim_store_f32(dx_base + 2u * stride_sv + nb, ((v_tt) * (((v_r) * (((((select(((((4.0) * (((v_x1) - (v_x0))))) + (select(0.0, ((-0.10000000149011612) * (tvb_p7_f(v_z))), ((v_z) < (0.0))))), ((v_x0) + (tvb_div_one_plus_exp_f(3.0, (((-(((v_x1) + (0.5))))) / (0.10000000149011612))))), ((v_modification) > (0.5)))) - (v_z))) + (((v_Ks) * (v_Coupling_Term_x1)))))))));
     sim_store_f32(dx_base + 3u * stride_sv + nb, ((v_tt) * ((((((((((((((-(v_y2))) + (v_x2))) - (tvb_cb_f(v_x2)))) + (v_Iext2))) + (((v_bb) * (v_g))))) - (((0.30000001192092896) * (((v_z) - (3.5))))))) + (((v_Kf) * (v_Coupling_Term_x2)))))));
     sim_store_f32(dx_base + 4u * stride_sv + nb, ((v_tt) * ((((((-(v_y2))) + (select(((v_aa) * (((v_x2) + (0.25)))), 0.0, ((v_x2) < (-0.25)))))) / (v_tau)))));
     sim_store_f32(dx_base + 5u * stride_sv + nb, ((v_tt) * (((-0.009999999776482582) * (((v_g) - (((0.10000000149011612) * (v_x1)))))))));

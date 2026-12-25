@@ -121,16 +121,17 @@ struct Z1TfOutF {
 
 TVB_HW_INLINE ZJet2F zjf_sqrt(const ZJet2F &a) noexcept {
   const float sv = fast_sqrt_pos_f32(a.v);
-  const bool pos = (a.v > 0.0f);
-  const float d1 = pos ? (0.5f / sv) : 0.0f;
-  const float d2 = pos ? (-d1 / (2.0f * a.v)) : 0.0f;
+  // Guard d1/d2 below 1e-25f so d2 = -0.25 / a.v^(3/2) cannot overflow float32.
+  const bool deriv_ok = (a.v > 1.0e-25f);
+  const float d1 = deriv_ok ? (0.5f / sv) : 0.0f;
+  const float d2 = deriv_ok ? (-d1 / (2.0f * a.v)) : 0.0f;
   return ZJet2F{
       sv,
-      pos ? (d1 * a.de) : 0.0f,
-      pos ? (d1 * a.di) : 0.0f,
-      pos ? (d1 * a.hee + d2 * a.de * a.de) : 0.0f,
-      pos ? (d1 * a.hei + d2 * a.de * a.di) : 0.0f,
-      pos ? (d1 * a.hii + d2 * a.di * a.di) : 0.0f};
+      deriv_ok ? (d1 * a.de) : 0.0f,
+      deriv_ok ? (d1 * a.di) : 0.0f,
+      deriv_ok ? (d1 * a.hee + d2 * a.de * a.de) : 0.0f,
+      deriv_ok ? (d1 * a.hei + d2 * a.de * a.di) : 0.0f,
+      deriv_ok ? (d1 * a.hii + d2 * a.di * a.di) : 0.0f};
 }
 TVB_HW_INLINE ZJet2F zjf_erfc(const ZJet2F &u) noexcept {
   const bool is_nan = !(u.v == u.v);
@@ -174,6 +175,10 @@ TVB_HW_INLINE Z2TfOutF z2_TF_jet_f32(
     float Fe0, float Fi0, float Fe_ext, float Fi_ext, float wad, float E_L,
     float P0, float P1, float P2, float P3, float P4,
     float P5, float P6, float P7, float P8, float P9) noexcept {
+  // Intentional upstream TVB-AdEx compatibility scaling (R456-BUG-V2-51):
+  // matches zerlaut.py (`2*df*1e3`, `(df*1e3)^2`) and upstream
+  // tvb_model_reference/src/Zerlaut.py:719-740, Zerlaut_gK_gNa.py:764-785,
+  // Zerlaut_trial.py:742-763, which all Zerlaut2 demos/tests calibrate against.
   constexpr float kInvQ = 1.0e-3f;
   constexpr float kEps = 1.0e-6f;
   const ZJet2F Fe{Fe0, kInvQ, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -233,7 +238,10 @@ TVB_HW_INLINE Z2TfOutF z2_TF_jet_f32(
   const ZJet2F arg =
       zero_sig ? zjf_const(0.0f)
                : zjf_div(diff, zjf_scale(sigV, 1.4142135623730951f));
-  const float sat = (diff.v > 0.0f) ? 0.0f : ((diff.v < 0.0f) ? 2.0f : 1.0f);
+  const float sat =
+      std::isnan(diff.v)
+          ? diff.v
+          : ((diff.v > 0.0f) ? 0.0f : ((diff.v < 0.0f) ? 2.0f : 1.0f));
   const ZJet2F erfc_v = zero_sig ? zjf_const(sat) : zjf_erfc(arg);
   return Z2TfOutF{zjf_div(erfc_v, zjf_scale(tV, 2.0f)), muV.v};
 }
@@ -282,16 +290,17 @@ TVB_HW_INLINE ZJet2D zjd_div(const ZJet2D &a, const ZJet2D &b) noexcept {
 }
 TVB_HW_INLINE ZJet2D zjd_sqrt(const ZJet2D &a) noexcept {
   const double sv = std::sqrt(a.v);
-  const bool pos = (a.v > 0.0);
-  const double d1 = pos ? (0.5 / sv) : 0.0;
-  const double d2 = pos ? (-d1 / (2.0 * a.v)) : 0.0;
+  // Guard d1/d2 below 1e-200 so d2 = -0.25 / a.v^(3/2) cannot overflow double.
+  const bool deriv_ok = (a.v > 1.0e-200);
+  const double d1 = deriv_ok ? (0.5 / sv) : 0.0;
+  const double d2 = deriv_ok ? (-d1 / (2.0 * a.v)) : 0.0;
   return ZJet2D{
       sv,
-      pos ? (d1 * a.de) : 0.0,
-      pos ? (d1 * a.di) : 0.0,
-      pos ? (d1 * a.hee + d2 * a.de * a.de) : 0.0,
-      pos ? (d1 * a.hei + d2 * a.de * a.di) : 0.0,
-      pos ? (d1 * a.hii + d2 * a.di * a.di) : 0.0};
+      deriv_ok ? (d1 * a.de) : 0.0,
+      deriv_ok ? (d1 * a.di) : 0.0,
+      deriv_ok ? (d1 * a.hee + d2 * a.de * a.de) : 0.0,
+      deriv_ok ? (d1 * a.hei + d2 * a.de * a.di) : 0.0,
+      deriv_ok ? (d1 * a.hii + d2 * a.di * a.di) : 0.0};
 }
 TVB_HW_INLINE ZJet2D zjd_erfc(const ZJet2D &u) noexcept {
   const double val = std::erfc(u.v);
@@ -314,6 +323,10 @@ TVB_HW_INLINE ZJet2D z2_TF_jet_f64(
     double Ei, double ke_fac, double ki_fac, double Ke, double Ki,
     double Fe0, double Fi0, double Fe_ext, double Fi_ext, double wad, double E_L,
     const double P[10], double &muV0_out) noexcept {
+  // Intentional upstream TVB-AdEx compatibility scaling (R456-BUG-V2-51):
+  // matches zerlaut.py (`2*df*1e3`, `(df*1e3)^2`) and upstream
+  // tvb_model_reference/src/Zerlaut.py:719-740, Zerlaut_gK_gNa.py:764-785,
+  // Zerlaut_trial.py:742-763, which all Zerlaut2 demos/tests calibrate against.
   constexpr double kInvQ = 1.0e-3;
   constexpr double kEps = 1.0e-6;
   const ZJet2D Fe{Fe0, kInvQ, 0.0, 0.0, 0.0, 0.0};
@@ -367,8 +380,11 @@ TVB_HW_INLINE ZJet2D z2_TF_jet_f64(
   Vth = zjd_scale(Vth, 1000.0);
 
   const ZJet2D diff = zjd_sub(Vth, muV);
-  if (sigV.v == 0.0) {
-    const double sat = (diff.v > 0.0) ? 0.0 : ((diff.v < 0.0) ? 2.0 : 1.0);
+  if (sigV.v <= 0.0) {
+    const double sat =
+        std::isnan(diff.v)
+            ? diff.v
+            : ((diff.v > 0.0) ? 0.0 : ((diff.v < 0.0) ? 2.0 : 1.0));
     return zjd_div(zjd_const(sat), zjd_scale(tV, 2.0));
   }
   const ZJet2D arg =
@@ -409,9 +425,14 @@ TVB_HW_INLINE Z1TfOutF z_TF_fast_f32(
       (P0 + P1 * V + P2 * S + P3 * T + P4 * V * V + P5 * S * S +
        P6 * T * T + P7 * V * S + P8 * V * T + P9 * S * T) *
       1000.0f;
-  return Z1TfOutF{
-      erfc_fast_f32((Vth - muV) / (1.4142135623730951f * sigV)) / (2.0f * tV),
-      muV};
+  const float diff = Vth - muV;
+  const bool zero_sig = (sigV <= 0.0f);
+  const float safe_sig = zero_sig ? 1.0f : sigV;
+  const float sat =
+      std::isnan(diff) ? diff : ((diff > 0.0f) ? 0.0f : ((diff < 0.0f) ? 2.0f : 1.0f));
+  const float erfc_v =
+      zero_sig ? sat : erfc_fast_f32(diff / (1.4142135623730951f * safe_sig));
+  return Z1TfOutF{erfc_v / (2.0f * tV), muV};
 }
 
 // ---- Zerlaut transfer-function pipeline (scalar double, per-lane) ----
@@ -460,7 +481,13 @@ TVB_HW_INLINE double z_TF(double gL, double Cm, double Qe, double te,
               Fe_ext, Fi_ext, wad, E_L, muV, sigV, tV);
   double TvN = tV * gL / Cm;
   double Vth = z_threshold(muV, sigV, TvN, P) * 1000.0;  // V -> mV
-  return std::erfc((Vth - muV) / (1.4142135623730951 * sigV)) / (2.0 * tV);
+  const double diff = Vth - muV;
+  if (sigV <= 0.0) {
+    const double sat =
+        std::isnan(diff) ? diff : ((diff > 0.0) ? 0.0 : ((diff < 0.0) ? 2.0 : 1.0));
+    return sat / (2.0 * tV);
+  }
+  return std::erfc(diff / (1.4142135623730951 * sigV)) / (2.0 * tV);
 }
 
 // ZerlautAdaptationFirstOrder (model_id 10): svars (E,I,W_e,W_i,ou_drift)
@@ -656,14 +683,16 @@ TVB_HW_NOINLINE static void dfun_zerlaut2(
       dI0[i] = (ji.v - I + 0.5f * Cee * ji.hee + Cei * ji.hei +
                 0.5f * Cii * ji.hii) *
                inv_T;
-      dCee0[i] = (je.v * (inv_T - je.v) / Ne + (je.v - E) * (je.v - E) +
+      const float shot_e = (Ne > 0.0f) ? (je.v * (inv_T - je.v) / Ne) : 0.0f;
+      const float shot_i = (Ni > 0.0f) ? (ji.v * (inv_T - ji.v) / Ni) : 0.0f;
+      dCee0[i] = (shot_e + (je.v - E) * (je.v - E) +
                   2.0f * Cee * je.de + 2.0f * Cei * je.di - 2.0f * Cee) *
                  inv_T;
       // Matches zerlaut.py derivative[3] (upstream tvb-root#800).
       dCei0[i] = ((je.v - E) * (ji.v - I) + Cee * ji.de + Cei * je.de +
                   Cei * ji.di + Cii * je.di - 2.0f * Cei) *
                  inv_T;
-      dCii0[i] = (ji.v * (inv_T - ji.v) / Ni + (ji.v - I) * (ji.v - I) +
+      dCii0[i] = (shot_i + (ji.v - I) * (ji.v - I) +
                   2.0f * Cii * ji.di + 2.0f * Cei * ji.de - 2.0f * Cii) *
                  inv_T;
       dWe0[i] = -We / tw_e + be * E + ae * (muV_e - ELe) / tw_e;
@@ -728,15 +757,17 @@ TVB_HW_NOINLINE static void dfun_zerlaut2(
     dI0[i] = (float)((ji.v - I + 0.5 * Cee * ji.hee + Cei * ji.hei +
                       0.5 * Cii * ji.hii) *
                      inv_T);
+    const double shot_e = (Ne > 0.0) ? (je.v * (inv_T - je.v) / Ne) : 0.0;
+    const double shot_i = (Ni > 0.0) ? (ji.v * (inv_T - ji.v) / Ni) : 0.0;
     dCee0[i] =
-        (float)((je.v * (inv_T - je.v) / Ne + (je.v - E) * (je.v - E) +
+        (float)((shot_e + (je.v - E) * (je.v - E) +
                  2.0 * Cee * je.de + 2.0 * Cei * je.di - 2.0 * Cee) *
                 inv_T);
     dCei0[i] = (float)(((je.v - E) * (ji.v - I) + Cee * ji.de + Cei * je.de +
                         Cei * ji.di + Cii * je.di - 2.0 * Cei) *
                        inv_T);
     dCii0[i] =
-        (float)((ji.v * (inv_T - ji.v) / Ni + (ji.v - I) * (ji.v - I) +
+        (float)((shot_i + (ji.v - I) * (ji.v - I) +
                  2.0 * Cii * ji.di + 2.0 * Cei * ji.de - 2.0 * Cii) *
                 inv_T);
     dWe0[i] = (float)(-We / tw_e + be * E + ae * (muV_e - ELe) / tw_e);
@@ -863,8 +894,17 @@ static inline double crbl_threshold(double muV, double sigmaV, double TvN,
 static inline double crbl_firing_rate(double muV, double sigmaV, double TvN,
                                       double Vthre, double Gl, double Cm,
                                       double alpha) {
+  if (TvN <= 0.0) {
+    return 0.0;
+  }
+  const double diff = Vthre - muV;
+  if (sigmaV <= 0.0) {
+    const double sat =
+        std::isnan(diff) ? diff : ((diff > 0.0) ? 0.0 : ((diff < 0.0) ? 2.0 : 1.0));
+    return sat * (0.5 / TvN) * (Gl / Cm) * alpha;
+  }
   return 0.5 / TvN * Gl / Cm *
-         std::erfc((Vthre - muV) / (1.4142135623730951 * sigmaV)) * alpha;
+         std::erfc(diff / (1.4142135623730951 * sigmaV)) * alpha;
 }
 
 static inline double crbl_TF_2d(double Fe, double Fi, double Fe_ext,
@@ -922,14 +962,22 @@ TVB_HW_INLINE float crbl_TF_2d_f32(
                         Ki * fi * Ui * Ui * tau_i * tau_i) *
                        kE2;
   const float sd = sigma_V + 1.0e-20f;
-  const float Tv = 0.5f * Tv_num / (sd * sd);
+  const float Tv = (0.5f * Tv_num / sd) / sd;
   const float T_V = Tv * Gl / Cm;
   const float V = (mu_V + 60.0f) * 0.1f;
   const float S = (sigma_V - 4.0f) * (1.0f / 6.0f);
   const float T = T_V - 0.5f;
   const float Vth = (P0 + P1 * V + P2 * S + P3 * T + P4 * fast_log_f32(muGn)) * 1000.0f;
-  return (0.5f / T_V) * (Gl / Cm) *
-         erfc_fast_f32((Vth - mu_V) / (1.4142135623730951f * sigma_V)) * alpha;
+  const bool zero_tv = (T_V <= 0.0f);
+  const bool zero_sig = (sigma_V <= 0.0f);
+  const float safe_tv = zero_tv ? 1.0f : T_V;
+  const float safe_sig = zero_sig ? 1.0f : sigma_V;
+  const float diff = Vth - mu_V;
+  const float sat =
+      std::isnan(diff) ? diff : ((diff > 0.0f) ? 0.0f : ((diff < 0.0f) ? 2.0f : 1.0f));
+  const float erfc_v =
+      zero_sig ? sat : erfc_fast_f32(diff / (1.4142135623730951f * safe_sig));
+  return zero_tv ? 0.0f : ((0.5f / safe_tv) * (Gl / Cm) * erfc_v * alpha);
 }
 
 TVB_HW_INLINE float crbl_TF_3d_f32(
@@ -969,14 +1017,22 @@ TVB_HW_INLINE float crbl_TF_3d_f32(
                         Ki * fi * Ui * Ui * Ti * Ti) *
                        kE2;
   const float sd = sigma_V + 1.0e-20f;
-  const float Tv = 0.5f * Tv_num / (sd * sd);
+  const float Tv = (0.5f * Tv_num / sd) / sd;
   const float T_V = Tv * Gl / Cm;
   const float V = (mu_V + 60.0f) * 0.1f;
   const float S = (sigma_V - 4.0f) * (1.0f / 6.0f);
   const float T = T_V - 0.5f;
   const float Vth = (P0 + P1 * V + P2 * S + P3 * T + P4 * fast_log_f32(muGn)) * 1000.0f;
-  return (0.5f / T_V) * (Gl / Cm) *
-         erfc_fast_f32((Vth - mu_V) / (1.4142135623730951f * sigma_V)) * alpha;
+  const bool zero_tv = (T_V <= 0.0f);
+  const bool zero_sig = (sigma_V <= 0.0f);
+  const float safe_tv = zero_tv ? 1.0f : T_V;
+  const float safe_sig = zero_sig ? 1.0f : sigma_V;
+  const float diff = Vth - mu_V;
+  const float sat =
+      std::isnan(diff) ? diff : ((diff > 0.0f) ? 0.0f : ((diff < 0.0f) ? 2.0f : 1.0f));
+  const float erfc_v =
+      zero_sig ? sat : erfc_fast_f32(diff / (1.4142135623730951f * safe_sig));
+  return zero_tv ? 0.0f : ((0.5f / safe_tv) * (Gl / Cm) * erfc_v * alpha);
 }
 
 template <int W>
@@ -1491,6 +1547,20 @@ TVB_HW_INLINE S z_threshold_ad(const S &muV, const S &sigV, const S &TvN,
 }
 
 template <typename S>
+TVB_HW_INLINE S z_make_nan_ad(double nan_v) noexcept {
+  if constexpr (tvb::ad::DualTraits<S>::is_dual) {
+    using T = typename S::value_type;
+    const T nv = z_make_nan_ad<T>(nan_v);
+    S r;
+    r.val = nv;
+    for (int k = 0; k < S::width; ++k) r.dot[k] = nv;
+    return r;
+  } else {
+    return static_cast<S>(nan_v);
+  }
+}
+
+template <typename S>
 TVB_HW_INLINE S z_TF_ad(
     const S &gL, const S &Cm, const S &Qe, const S &te, const S &Ee,
     const S &Qi, const S &ti, const S &Ei, const S &Nt, const S &pce,
@@ -1507,6 +1577,9 @@ TVB_HW_INLINE S z_TF_ad(
   if (sig_p <= 0.0) {
     // Zero-variance limit: avoid 0/0 or 0 * ±inf/NaN in tvb_ad_erfc.
     const double d_p = static_cast<double>(tvb::ad::tvb_primal(diff));
+    if (std::isnan(d_p)) {
+      return z_make_nan_ad<S>(d_p);
+    }
     const double sat = (d_p > 0.0) ? 0.0 : ((d_p < 0.0) ? 2.0 : 1.0);
     return S(sat) / (S(2.0) * tV);
   }
@@ -1646,7 +1719,10 @@ static inline void dfun_zerlaut2_ad(
   const Inner E_in_in = lc_I + exin;
   const Inner I_in_in = lc_I + inin;
 
-  // Match Zerlaut2 unit convention: derivatives of z_TF are divided by q = 1e3.
+  // Intentional upstream TVB-AdEx compatibility scaling (R456-BUG-V2-51):
+  // derivatives of z_TF are divided by q = 1e3, matching zerlaut.py and
+  // upstream tvb_model_reference/src/Zerlaut.py:719-740,
+  // Zerlaut_gK_gNa.py:764-785, Zerlaut_trial.py:742-763.
   const Inner inv_q = Inner(1.0e-3);
   D2 fe_d, fi_d;
   fe_d.val.val = E;
@@ -1697,8 +1773,16 @@ static inline void dfun_zerlaut2_ad(
       (_TF_i - I + Inner(0.5) * Cee * d2fefe_i + Inner(0.5) * Cei * d2fefi_i +
        Inner(0.5) * Cei * d2fife_i + Inner(0.5) * Cii * d2fifi_i) /
       T);
+  const Inner shot_e =
+      (static_cast<double>(tvb::ad::tvb_primal(Ne)) > 0.0)
+          ? (_TF_e * (Inner(1.0) / T - _TF_e) / Ne)
+          : Inner(0.0);
+  const Inner shot_i =
+      (static_cast<double>(tvb::ad::tvb_primal(Ni)) > 0.0)
+          ? (_TF_i * (Inner(1.0) / T - _TF_i) / Ni)
+          : Inner(0.0);
   dx[(size_t)2 * (size_t)n_node * sw + nb] = tvb::ad::tvb_cast_scalar<Scalar>(
-      (_TF_e * (Inner(1.0) / T - _TF_e) / Ne + (_TF_e - E) * (_TF_e - E) +
+      (shot_e + (_TF_e - E) * (_TF_e - E) +
        Inner(2.0) * Cee * dfe_TF_e + Inner(2.0) * Cei * dfi_TF_e -
        Inner(2.0) * Cee) /
       T);
@@ -1707,7 +1791,7 @@ static inline void dfun_zerlaut2_ad(
        Cei * dfi_TF_i + Cii * dfi_TF_e - Inner(2.0) * Cei) /
       T);
   dx[(size_t)4 * (size_t)n_node * sw + nb] = tvb::ad::tvb_cast_scalar<Scalar>(
-      (_TF_i * (Inner(1.0) / T - _TF_i) / Ni + (_TF_i - I) * (_TF_i - I) +
+      (shot_i + (_TF_i - I) * (_TF_i - I) +
        Inner(2.0) * Cii * dfi_TF_i + Inner(2.0) * Cei * dfe_TF_i -
        Inner(2.0) * Cii) /
       T);
@@ -1747,8 +1831,7 @@ TVB_HW_INLINE void crbl_fluct_2d_ad(
       Ke * fe * Ue * Ue * tau_e * tau_e * S(kE * kE) +
       Ki * fi * Ui * Ui * tau_i * tau_i * S(kE * kE);
   const S sv_eps = sigma_V + S(1.0e-20);
-  const S Tv_den = sv_eps * sv_eps;
-  const S Tv = S(0.5) * Tv_num / Tv_den;
+  const S Tv = ((S(0.5) * Tv_num) / sv_eps) / sv_eps;
   mu_V_out = mu_V;
   sigma_V_out = sigma_V;
   T_V_out = Tv * Gl / Cm;
@@ -1792,7 +1875,7 @@ TVB_HW_INLINE void crbl_fluct_3d_ad(
       Ke_ext * fe_m * Ue_m * Ue_m * Te_ext * Te_ext * S(kE * kE) +
       Ki * fi * Ui * Ui * Ti * Ti * S(kE * kE);
   const S sv_eps = sigma_V + S(1.0e-20);
-  const S Tv = S(0.5) * Tv_num / (sv_eps * sv_eps);
+  const S Tv = ((S(0.5) * Tv_num) / sv_eps) / sv_eps;
   mu_V_out = mu_V;
   sigma_V_out = sigma_V;
   T_V_out = Tv * Gl / Cm;
@@ -1813,9 +1896,22 @@ template <typename S>
 TVB_HW_INLINE S crbl_firing_rate_ad(const S &muV, const S &sigmaV, const S &TvN,
                                     const S &Vthre, const S &Gl, const S &Cm,
                                     const S &alpha) {
+  const S diff = Vthre - muV;
+  const double d_p = static_cast<double>(tvb::ad::tvb_primal(diff));
+  if (std::isnan(d_p)) {
+    return z_make_nan_ad<S>(d_p);
+  }
+  const double tv_p = static_cast<double>(tvb::ad::tvb_primal(TvN));
+  if (tv_p <= 0.0) {
+    return S(0.0);
+  }
+  const double sig_p = static_cast<double>(tvb::ad::tvb_primal(sigmaV));
+  if (sig_p <= 0.0) {
+    const double sat = (d_p > 0.0) ? 0.0 : ((d_p < 0.0) ? 2.0 : 1.0);
+    return S(sat) * (S(0.5) / TvN) * (Gl / Cm) * alpha;
+  }
   return S(0.5) / TvN * Gl / Cm *
-         tvb::ad::tvb_ad_erfc((Vthre - muV) /
-                              (S(1.4142135623730951) * sigmaV)) *
+         tvb::ad::tvb_ad_erfc(diff / (S(1.4142135623730951) * sigmaV)) *
          alpha;
 }
 

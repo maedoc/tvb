@@ -115,6 +115,10 @@ struct InitialHistoryOverride {
   uint64_t abs_step = 0u;
   /// Initial global stimulus step counter.
   uint64_t stim_step_init = 0u;
+  /// True if this single-slice override mirrors `initial_states` (keeps its slot differentiable wrt `initial_states`).
+  bool treat_as_init_state = false;
+  /// True if monitors should keep phase 0 instead of advancing from `abs_step`.
+  bool reset_monitors_at_zero = false;
 };
 
 /// @brief Pre-run Revolve schedule and memory footprint estimate returned by `AdjointRunner::estimate_memory_bytes`.

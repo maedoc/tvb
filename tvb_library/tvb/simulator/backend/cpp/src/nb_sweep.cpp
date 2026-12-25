@@ -714,10 +714,12 @@ void bind_sweep(nanobind::module_ &m_ir) {
         res["device_name"] = resolved.device.name;
         return res;
       },
-      nb::arg("device"), nb::arg("static_words"), nb::arg("sim_init_words"),
-      nb::arg("mf_init_words"), nb::arg("cmd_meta"), nb::arg("pc_words"),
-      nb::arg("sim_total_words"), nb::arg("mf_total_words"),
-      nb::arg("out_total_words"), nb::arg("flags_total_words") = 16u);
+      nb::arg("device"), nb::arg("static_words").noconvert(),
+      nb::arg("sim_init_words").noconvert(),
+      nb::arg("mf_init_words").noconvert(), nb::arg("cmd_meta").noconvert(),
+      nb::arg("pc_words").noconvert(), nb::arg("sim_total_words"),
+      nb::arg("mf_total_words"), nb::arg("out_total_words"),
+      nb::arg("flags_total_words") = 16u);
 
 
 #ifdef __EMSCRIPTEN__

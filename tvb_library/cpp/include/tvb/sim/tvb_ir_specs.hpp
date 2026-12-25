@@ -604,6 +604,7 @@ struct MonitorSpec {
   bool mosaic_legacy_timestamps = false; ///< Quantize timestamps using `float64(float32(dt))`.
   bool flush_partial_tail = false;       ///< Flush trailing partial `WindowAvgMon` window at run/group end.
   bool use_master_clock = false;         ///< Local monitors: observe on master clock `dt0` (`cadence_K = 1`).
+  bool anti_alias = false;               ///< `SubSample`: apply causal single-pole EMA (`tau = period / (2*pi)`) before decimating.
   std::vector<float> gain;          ///< Row-major `(n_sensors, n_src_nodes)` for `Projection`/`EEG`/`MEG`/`iEEG`.
   int n_sensors = 0;                ///< Output sensor count for projection monitors.
   std::vector<float> ref_vec;       ///< EEG reference subtraction weights of length `n_sensors`.

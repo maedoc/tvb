@@ -291,6 +291,7 @@ def analyze_cohort_thermo(
             th_sym = compute_langevin_thermo(jac_sym, sig_2n, tau_arr)
             eprs_sym.append(th_sym["epr"])
             curves_sym.append(th_sym["fdt_curve"])
+            # Match OU damping gamma=0.02 to the companion SupHopf linear stability parameter a=-0.02
             jac_ou = build_ou_jacobian(ceff_all[s], gamma=0.02)
             th_ou = compute_langevin_thermo(jac_ou, sig_all[s], (0.0, 2.0))
             eprs_ou.append(th_ou["epr"])
@@ -364,18 +365,23 @@ def compute_simulated_fdt_response(
     dt_s: float = 0.05,
     spont_trace: np.ndarray | None = None,
     spont_dt_s: float | None = None,
+    t_resp: np.ndarray | None = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Compare simulated impulse response ``R(t)`` to equilibrium FDT prediction ``-dC/dt / D``.
 
     When stationary ``spont_trace`` (shape ``(T, N)`` or ``(n_seeds, T, N)``) is supplied,
     autocorrelation is computed from it (averaged across seeds) rather than from the
-    short zero-IC ring-up ``base_trace``.
+    short zero-IC ring-up ``base_trace``. Pass ``t_resp`` (e.g., ``np.r_[0.0, sw.times]``)
+    when ``base_trace``/``pert_trace`` carry explicit monitor timestamps.
     """
     resp = (np.asarray(pert_trace) - np.asarray(base_trace)) / float(eps)
     r_self = resp[:, stim_idx]
     n_t = len(r_self)
-    t_resp = np.arange(n_t, dtype=np.float64) * float(dt_s)
-    t_max = t_resp[-1] if n_t else 0.0
+    if t_resp is None:
+        t_eval = np.arange(n_t, dtype=np.float64) * float(dt_s)
+    else:
+        t_eval = np.asarray(t_resp, dtype=np.float64)
+    t_max = float(t_eval[-1]) if n_t else 0.0
     d_const = max(0.5 * (float(sigma) ** 2), 1e-12)
 
     if spont_trace is not None:
@@ -396,7 +402,7 @@ def compute_simulated_fdt_response(
         fdt_eq = -np.gradient(ac, ac_dt) / d_const
         fdt_eq_norm = fdt_eq / max(abs(fdt_eq[0]), 1e-12) if len(fdt_eq) else fdt_eq
         t_sp = np.arange(len(fdt_eq_norm), dtype=np.float64) * ac_dt
-        fdt_interp = np.interp(t_resp, t_sp, fdt_eq_norm) if len(t_sp) else np.zeros_like(t_resp)
+        fdt_interp = np.interp(t_eval, t_sp, fdt_eq_norm) if len(t_sp) else np.zeros_like(t_eval)
         return r_self, fdt_interp
 
     ts = np.asarray(base_trace, dtype=np.float64)
@@ -435,6 +441,7 @@ def plot_gec_decomposition(c_wake: np.ndarray, c_n3: np.ndarray) -> plt.Figure:
 def plot_wake_vs_n3_thermodynamics(
     thermo: Dict[str, Dict[str, object]],
     pub_metrics: Dict[str, Dict[str, np.ndarray]],
+    p_ou: float | None = None,
 ) -> plt.Figure:
     """Plot OU EPR (directed C_eff), Hopf EPR (+het. omega), published iV-FDT, and FDT violation."""
     fig, axes = plt.subplots(1, 4, figsize=(16.2, 3.8), constrained_layout=True)
@@ -446,7 +453,8 @@ def plot_wake_vs_n3_thermodynamics(
         axes[0].bar(i, float(np.mean(vals)), yerr=float(np.std(vals) / np.sqrt(len(vals))), color=colors[i], alpha=0.85, capsize=4)
     axes[0].set_xticks(np.arange(3), ["Wake", "N3 Sleep", "Sym. Eq.\nNull"])
     axes[0].set_ylabel("OU EPR $\\Phi_{\\mathrm{OU}}$ (a.u./s)")
-    axes[0].set_title("Directed $C_{\\mathrm{eff}}$ EPR (Wake > N3)")
+    ou_tag = f"n.s., p={p_ou:.2f}" if p_ou is not None else "n.s."
+    axes[0].set_title(f"Directed $C_{{\\mathrm{{eff}}}}$ EPR ({ou_tag})")
 
     # Panel 2: Full Hopf EPR vs Sym. C_eff Null (het. omega) — explains N3 elevation from wider f_diff
     xw = np.arange(2)
@@ -507,7 +515,7 @@ def plot_perturbation_and_tra(
     for lbl, curve in resp_curves.items():
         axes[0].plot(t_resp[: len(curve)], curve, lw=2.0, color=palette.get(lbl, "#1b9e77"), label=lbl)
     if fdt_eq_curve is not None:
-        axes[0].plot(t_resp[: len(fdt_eq_curve)], fdt_eq_curve, lw=1.6, ls="--", color="#111827", label=r"Eq. FDT $-\dot{C}/D$ (Wake)")
+        axes[0].plot(t_resp[: len(fdt_eq_curve)], fdt_eq_curve, lw=1.6, ls="--", color="#111827", label=r"Eq. FDT $-\dot{C}/D$ (Wake, norm.)")
     axes[0].axhline(0.0, color="k", lw=0.7, ls=":")
     axes[0].set_xlabel("Time post-pulse $\\tau$ (s)")
     axes[0].set_ylabel("Linear response $R_{ii}(\\tau)$")

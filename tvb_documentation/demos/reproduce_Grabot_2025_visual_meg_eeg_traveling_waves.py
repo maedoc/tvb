@@ -36,7 +36,7 @@
 # | Cortical geometry | Subject-specific retinotopic V1–V3 pRF surfaces | TVB bundled `cortex_16384.zip` bilateral `lV1` + `rV1` patch (32 eccentricity-ordered vertices; ~184 mm surface arc span vs. 9.2 mm Horton–Hoyt `cort_eccen_mm`, uniform 12 mm coupling lengths) |
 # | Wave generator | Analytic retinotopic sinusoids (`TRAV_OUT`, `TRAV_IN`, `STANDING`) | TVB `ExprModel.from_equations` (5 Hz Hopf-like oscillators) with delayed directed `intra` projections |
 # | Forward operators | Subject MEG (mag+grad) + EEG BEM leadfields | Simultaneous TVB `monitors.EEG.from_region_gain` (62-ch) + `monitors.MEG.from_region_gain` (248-ch; dimensionless scaled leadfield `std ≈ 2.4e-6`) |
-# | Evaluation metric | Complex cross-condition $R^2$ & frequency specificity (Figs. 4–5) | Identical complex $R^2$ confusion matrix + discriminability index $D = \overline{R^2_{\mathrm{diag}}} - \overline{R^2_{\mathrm{off}}}$ + adjacent-ring circular phase-gradient speed (`Δφ`, `mm/s`) |
+# | Evaluation metric | Complex cross-condition $R^2$ & frequency specificity (Figs. 4–5) | Identical mean-centered complex Pearson $R^2$ (`numpy.corrcoef` equivalent) confusion matrix + discriminability index $D = \overline{R^2_{\mathrm{diag}}} - \overline{R^2_{\mathrm{off}}}$ + adjacent-ring circular phase-gradient speed (`Δφ`, `mm/s`, guarded for `|Δφ| < 0.05 rad`) |
 
 # %% [markdown]
 # ## 1. Empirical V1 Wave Model-Comparison Data (Zenodo `13968952`)
@@ -149,9 +149,14 @@ for s_idx, seed_val in enumerate(seeds_cm):
         pc_s[mode] = np.concatenate([ce / np.linalg.norm(ce), cm / np.linalg.norm(cm)])
         if s_idx == 0:
             pw = gr.measure_source_wave_direction(src_ts[:, :n_rings], dt_s=0.01, ecc_mm=patch["ecc_mm"][:n_rings])
+            v_str = (
+                f"{pw['velocity_x']:+.1f} mm/s (ecc scale; paper stim 100 mm/s)"
+                if np.isfinite(pw["velocity_x"])
+                else "n/a (standing, |Δφ| < 0.05 rad)"
+            )
             print(
                 f"  {mode:8s} (seed {seed_val}): Δφ={pw['dphi_rad']:+.3f} rad/ring, "
-                f"coh={pw['coherence']:.2f}, v_x={pw['velocity_x']:+.1f} mm/s (ecc scale)"
+                f"coh={pw['coherence']:.2f}, v_x={v_str}"
             )
     sim_eeg_mats.append(gr.compute_confusion_matrix(pe_s))
     sim_meg_mats.append(gr.compute_confusion_matrix(pm_s))
@@ -169,20 +174,30 @@ print(
 # %% [markdown]
 # ## 3. Conduction-Velocity Sweep: When Do MEG and EEG Disambiguate Wave Topologies?
 #
-# Sweeping axonal conduction velocity (`cv = 0.4–1.6 m/s`) modulates the cortical phase gradient across V1 eccentricity rings. Because this single-seed idealized V1 patch has minimal sensor noise, simulated discriminability (`D ≈ 0.39–0.87`) is substantially higher than empirical `n = 19` MEG/EEG (`D ≈ 0.06–0.08`) and varies non-monotonically with `cv` due to phase-wrap interference along the folded calcarine strip.
+# Sweeping axonal conduction velocity (`cv = 0.4–1.6 m/s`) modulates the cortical phase gradient across V1 eccentricity rings. Averaging `EEG-62`, `MEG-248`, and `Combined` (at `cv = 0.6 m/s`) over the identical 3-seed set `seeds_cm = (42, 43, 44)` and `3000 ms` (`1000 ms` burn-in) window keeps Panel 4 apples-to-apples; because this idealized V1 patch has minimal sensor noise, simulated discriminability (`D ≈ 0.40–0.55`) remains substantially higher than empirical `n = 19` MEG/EEG (`D ≈ 0.06–0.11`) and varies non-monotonically with `cv` due to phase-wrap interference along the folded calcarine strip. Note that `TRAV_OUT`/`TRAV_IN` speeds (`8.8–11.2 mm/s` on the `9.2 mm` Horton–Hoyt `ecc_mm` scale, corresponding to `~176–224 mm/s` on the `184 mm` physical ring arc) are reported alongside the paper's `0.1 m/s = 100 mm/s` stimulus speed.
 
 # %%
 cvs = np.array([0.4, 0.6, 0.9, 1.2, 1.6], dtype=np.float64)
 disc_eeg = np.zeros(len(cvs))
 disc_meg = np.zeros(len(cvs))
 for idx, cv_val in enumerate(cvs):
-    pe_i, pm_i = {}, {}
-    for mode in gr.WAVE_MODES:
-        t_s, eeg_ts, meg_ts, _ = run_v1_wave(mode, cv_m_s=float(cv_val), sim_ms=2600.0, burn_ms=800.0, seed=42 + idx)
-        pe_i[mode] = gr.complex_sensor_vector(eeg_ts, t_s, freq_hz=5.0)
-        pm_i[mode] = gr.complex_sensor_vector(meg_ts, t_s, freq_hz=5.0)
-    disc_eeg[idx] = gr.discriminability_index(gr.compute_confusion_matrix(pe_i))
-    disc_meg[idx] = gr.discriminability_index(gr.compute_confusion_matrix(pm_i))
+    if np.isclose(cv_val, 0.6):
+        disc_eeg[idx] = gr.discriminability_index(sim_eeg_mat)
+        disc_meg[idx] = gr.discriminability_index(sim_meg_mat)
+    else:
+        eeg_mats_i, meg_mats_i = [], []
+        for seed_val in seeds_cm:
+            pe_i, pm_i = {}, {}
+            for mode in gr.WAVE_MODES:
+                t_s, eeg_ts, meg_ts, _ = run_v1_wave(
+                    mode, cv_m_s=float(cv_val), sim_ms=3000.0, burn_ms=1000.0, seed=seed_val
+                )
+                pe_i[mode] = gr.complex_sensor_vector(eeg_ts, t_s, freq_hz=5.0)
+                pm_i[mode] = gr.complex_sensor_vector(meg_ts, t_s, freq_hz=5.0)
+            eeg_mats_i.append(gr.compute_confusion_matrix(pe_i))
+            meg_mats_i.append(gr.compute_confusion_matrix(pm_i))
+        disc_eeg[idx] = gr.discriminability_index(np.mean(eeg_mats_i, axis=0))
+        disc_meg[idx] = gr.discriminability_index(np.mean(meg_mats_i, axis=0))
     print(f"  cv={cv_val:.1f} m/s -> D_EEG={disc_eeg[idx]:+.3f}, D_MEG={disc_meg[idx]:+.3f}")
 
 fig_tvb = gr.plot_tvb_dual_meeg(

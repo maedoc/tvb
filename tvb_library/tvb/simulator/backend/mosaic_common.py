@@ -95,6 +95,9 @@ class SweepResult:
     stop_triggered: Optional[np.ndarray] = None
     labels: Optional[list] = None
     n_completed: Optional[int] = None
+    shared_noise: Optional[bool] = None
+    row_seeds: Optional[np.ndarray] = None
+    projection_times: Optional[dict] = None
 
     def grid_view(self, data, *, svar: Optional[int] = None, subnet: Optional[str] = None):
         """Reshape a flat sweep array or feature name to ``(*grid_shape, ...)``."""
@@ -130,6 +133,11 @@ class SweepResult:
     @staticmethod
     def _find_axis_index(ax_name: str, ax_vals, target) -> int:
         vals_arr = np.asarray(ax_vals)
+        if isinstance(target, (bool, np.bool_)) and vals_arr.dtype.kind != "b":
+            raise TypeError(
+                f"Boolean coordinate {target!r} cannot index non-boolean axis {ax_name!r} "
+                f"(dtype={vals_arr.dtype})."
+            )
         if vals_arr.dtype.kind in ("i", "u") and isinstance(target, (int, np.integer)):
             hits = np.flatnonzero(vals_arr == int(target))
         else:
@@ -160,14 +168,20 @@ class SweepResult:
         return arr[self.labels.index(label)]
 
     def sel(self, data=None, *, label: Optional[str] = None, **coords):
-        """Select a row by ``label`` or slice a ``grid=True`` result by axis values."""
+        """Select a row by ``label`` or slice a ``grid=True`` / multi-seed result by axis values."""
         arr = self._default_sel_array(data)
         if label is not None:
             return self._select_by_label(arr, label, coords)
         if not coords:
             raise ValueError("sel() requires label= or at least one axis coordinate.")
         if self.grid_shape is None or not self.grid_axes:
-            raise ValueError("sel(**coords) requires a result produced with grid=True.")
+            raise ValueError("sel(**coords) requires a result produced with grid=True or seeds=.")
+        if len(self.grid_axes) != len(self.grid_shape):
+            raise ValueError(
+                f"Inconsistent SweepResult grid metadata: len(grid_axes)={len(self.grid_axes)} "
+                f"!= len(grid_shape)={len(self.grid_shape)} (axes={list(self.grid_axes.keys())}, "
+                f"shape={self.grid_shape})."
+            )
         indexer = [slice(None)] * len(self.grid_shape)
         for ax_idx, (ax_name, ax_vals) in enumerate(self.grid_axes.items()):
             if ax_name in coords:
@@ -328,7 +342,7 @@ class SweepResult:
         idx = list(self.labels) if (self.labels is not None and len(self.labels) == n) else range(n)
         return pd.DataFrame(data, index=idx)
 
-    def features(self, feature_names, svar=0, subnet=None, fs=1.0, **params):
+    def features(self, feature_names, svar=0, subnet=None, fs=None, **params):
         """Compute data-features over the per-sweep time series.
 
         Returns a dict ``{feature: ndarray}`` computed over the time axis of
@@ -425,6 +439,14 @@ class SweepResult:
                 "but retain_traces=False. Pass retain_traces=True or request "
                 "supported online GPU/CPU streaming features."
             )
+
+        if fs is None:
+            t_ref = self.times if self.times is not None else params.get("times_ms")
+            if t_ref is not None:
+                from tvb.simulator.backend.feature_schema import infer_fs_hz_from_times_ms
+                fs = infer_fs_hz_from_times_ms(t_ref, default_fs=1.0)
+            else:
+                fs = 1.0
 
         from tvb.simulator.backend.cpp import features as _feat
         ts = self.ts(svar=svar, subnet=subnet)   # (sweep, node, time)

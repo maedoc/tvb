@@ -417,12 +417,20 @@ class NetworkSet(t.HasTraits):
         return {sn.name: sn.available_coupling_slots() for sn in self.subnets}
 
     def _validate_disjoint_node_indices(self) -> None:
-        """Validate that subnetworks carrying ``node_indices`` do not overlap."""
+        """Validate that subnetworks carrying ``node_indices`` are non-negative, unique, and disjoint."""
         seen_indices: set[int] = set()
         for sn in self.subnets:
             if sn.node_indices is None:
                 continue
             sn_idx = [int(i) for i in sn.node_indices]
+            if any(i < 0 for i in sn_idx):
+                raise ValueError(
+                    f"Subnetwork '{sn.name}' node_indices must be non-negative."
+                )
+            if len(set(sn_idx)) != len(sn_idx):
+                raise ValueError(
+                    f"Subnetwork '{sn.name}' node_indices contains duplicate indices."
+                )
             overlap = seen_indices.intersection(sn_idx)
             if overlap:
                 raise ValueError(
@@ -567,8 +575,20 @@ class NetworkSet(t.HasTraits):
                 result = np.zeros((n_vois, total_nodes, total_modes))
                 for sn, ob in zip(self.subnets, obs):
                     result[:, sn.node_indices, :] = ob
+            elif len({ob.shape[0] for ob in obs}) == 1:
+                # Unmerged with identical VOI counts: concatenate nodes only
+                # (matching numpy_ref, C++ backend, and _reassemble_monitor_outputs).
+                n_vois = obs[0].shape[0]
+                total_nodes = sum(ob.shape[1] for ob in obs)
+                result = np.zeros((n_vois, total_nodes, total_modes))
+                node_offset = 0
+                for ob in obs:
+                    n_nodes = ob.shape[1]
+                    n_modes = ob.shape[2]
+                    result[:, node_offset : node_offset + n_nodes, :n_modes] = ob
+                    node_offset += n_nodes
             else:
-                # Legacy path: stack VOIs and concatenate nodes in subnetwork order.
+                # Heterogeneous VOI counts: stack VOIs and concatenate nodes in subnetwork order.
                 total_vois = sum(
                     [len(sn.model.variables_of_interest) for sn in self.subnets]
                 )
@@ -694,7 +714,7 @@ class NetworkSet(t.HasTraits):
 
         return aff
 
-    def step(self, step, xs: States) -> States:
+    def step(self, step, xs: States, *, coupling: Optional[States] = None) -> States:
         """Advance the entire network by one integration time step.
 
         Computes inter-subnetwork coupling via ``cfun``, delegates integration
@@ -710,6 +730,9 @@ class NetworkSet(t.HasTraits):
         xs : States
             Named tuple of current state arrays, one per subnetwork.
             Each array has shape ``(nvar, nnodes, modes)``.
+        coupling : States, optional
+            Precomputed output of ``self.cfun(step, xs)`` to avoid evaluating
+            inter-projections twice in the same step.
 
         Returns
         -------
@@ -717,7 +740,7 @@ class NetworkSet(t.HasTraits):
             Named tuple of next-step state arrays with the same structure
             as ``xs``.
         """
-        cs = self.cfun(step, xs)
+        cs = self.cfun(step, xs) if coupling is None else coupling
         nxs = self.zero_states()
         for sn, nx, x, c in zip(self.subnets, nxs, xs, cs):
             nx[:] = sn.step(step, x, c)

@@ -43,8 +43,8 @@
 # |---|---|---|
 # | Empirical Data | Simultaneous fast fMRI + EEG + fourth-ventricle CSF | Figshare `9992054` `sleepdata.mat` (176 sleep, 45 wake epochs, 200 ms) |
 # | Neural Model | Conceptual neurovascular–CSF coupling hypothesis | TVB `ZerlautAdaptationSecondOrder` on `connectivity_76.zip` (`b_e` sweep) |
-# | EEG Delta | Scalp EEG 0.2–4 Hz Hilbert envelope | 62-ch surface leadfield projection → 0.2–4 Hz Hilbert envelope |
-# | Hemodynamics & CSF | Fast EPI BOLD + fourth-ventricle inflow | `apply_balloon_windkessel(..., preset="stephan2007_3t", tr_ms=200.0)` → lagged `max(0, −dBOLD/dt)` (shared global drive scale across `b_e`) |
+# | EEG Delta | Scalp EEG 0.2–4 Hz Hilbert envelope | 62-ch surface leadfield → temporal demean + spatial CAR → 0.2–4 Hz Hilbert envelope |
+# | Hemodynamics & CSF | Fast EPI BOLD + fourth-ventricle inflow | Global-mean proxy: `apply_balloon_windkessel(e_glob, preset="stephan2007_3t", tr_ms=200.0)` → lagged `max(0, −dBOLD/dt)` (shared global drive scale across `b_e`) |
 
 # %% [markdown]
 # ## 1. Empirical Coupled EEG–BOLD–CSF Oscillations (`sleepdata.mat`)
@@ -146,10 +146,10 @@ print(f"nb.sweep elapsed: {sweep_res.elapsed_seconds:.2f} s | tavg shape: {tavg_
 # %% [markdown]
 # ## 3. EEG Delta Envelope → Balloon–Windkessel BOLD → CSF Inflow Lag Comparison
 #
-# In this `100 s` `Zerlaut` sweep with shared global drive scale and `preset="stephan2007_3t"`,
-# `E_std` peaks at `b_e = 20 pA` (`0.00027`, driving a 4.6× `BW BOLD std` peak at `0.00105` vs. `0.00023` at `b_e = 0 pA`),
-# `min r(BOLD, CSF)` reaches `-0.67` to `-0.84` near `0.0..+0.4 s` (closer to empirical `-2.2 s` than the legacy preset),
-# and `max r(δ, BOLD)` ranges across `0.11–0.15`. Note the lag convention: `lagged_corr(x, y)` evaluates
+# In this `100 s` `Zerlaut` sweep with shared global drive scale (simplified global-mean BW proxy) and `preset="stephan2007_3t"`,
+# `E_std` peaks at `b_e = 20 pA` (`0.00027`, driving a 4.7× `BW BOLD std` peak at `0.00107` vs. `0.00023` at `b_e = 0 pA`),
+# `min r(BOLD, CSF)` reaches `-0.61` to `-0.73` near `-1.2` to `-1.0 s` (closer to empirical `-2.2 s` than the legacy preset),
+# and `max r(δ, BOLD)` ranges across `0.10–0.16` after temporal demeaning + spatial CAR. Note the lag convention: `lagged_corr(x, y)` evaluates
 # `corr(x(t), y(t + lag))`, so a negative trough lag means CSF inflow leads the BOLD minimum.
 
 # %%

@@ -34,7 +34,7 @@
 # |---|---|---|
 # | Parcellation / SC | Glasser360 LH (`fsLR_32k`) + HCP DTI | Bundled bilateral TVB `connectivity_68.zip` (parcel-level `EDR_bin` on 68 centroids) |
 # | Target dynamics | Empirical HCP 3T resting & task fMRI ($N=255$) | Synthetic `SupHopf` ($\omega = 0.02\;\text{rad/ms} = \mathbf{3.18\;\text{Hz}}$, no BOLD) |
-# | Tract lengths | Empirical DTI lengths | Empirical lengths for `Short_only`; Euclidean fallback `d_euc` for synthetic/rewired edges |
+# | Tract lengths | Empirical DTI lengths | Identical Euclidean distances `d_euc` across all 6 priors (unconfounded vs. target DTI lengths) |
 # | Ablations | Distance-matched rewired / random LR | Greedy distance-matched `Rewired_LR`, `Random_LR`, `Short_only` (3 seeds, fixed $G=0.30, a=-0.02$) |
 # | Whole-brain sweep | Offline MATLAB/CPU | **Vulkan GPU (`nb.sweep(..., retain_traces=True, seeds=...)`)** diagnostic **LR-FC** landscapes |
 # | Low-dim manifold | Time-series projection onto modes | Two-sided matrix projection $P_k\,\mathrm{FC}_{\mathrm{gt}}\,P_k$ |
@@ -123,9 +123,9 @@ plt.show()
 #   with the top-4% empirical long-range edges ($d > 40\;\text{mm}$, weight-scaled by `0.65`) raises LR-FC far above
 #   `EDR_cont`, parcel-level `EDR_bin`, `Rewired_LR`, and `Random_LR` across 3 noise seeds. Note the target-SC overlap:
 #   these empirical LR edge weights originate from the same `connectivity_68.zip` SC used to generate `ts_gt`.
-# - **Why `Short_only` ranks 2nd on LR-FC and 1st on whole-brain FC**: Even with zero edges $d > 40\;\text{mm}$,
-#   `Short_only` preserves **exact** empirical local SC weights (unlike the isotropic exponential decay in `EDR_LR`),
-#   allowing multi-hop paths inside local cortex to recover substantial long-range correlation structure.
+# - **Why `Short_only` remains competitive even with matched Euclidean delays**: Even with zero edges $d > 40\;\text{mm}$
+#   and identical `d_euc` delay matrices across all six priors, `Short_only` preserves **exact** empirical local SC weights
+#   (unlike the isotropic exponential decay in `EDR_LR`), allowing multi-hop local paths to capture correlation structure.
 # - **Synthetic dynamics & model choices**: `SupHopf` uses $\omega = 0.02\;\text{rad/ms} = 3.18\;\text{Hz}$ (not slow
 #   `~0.05 Hz` BOLD); wave LR-FC is evaluated against the `SupHopf` synthetic FC (not empirical fMRI); `r_s = 3.0`
 #   transparently maps dimensionless graph Laplacian eigenvalues into `DampedWaveModeExpr`; and low-dim manifold curves

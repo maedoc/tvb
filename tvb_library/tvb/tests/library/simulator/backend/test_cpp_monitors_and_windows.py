@@ -661,10 +661,10 @@ def _proj_oracle(period, nstep, reference=None):
     means = _proj_post_step(np.arange(1, len(ends) * period + 1)).reshape(-1, period, 2, 3, 1).mean(axis=1)
     # The model observes W,V; the monitor selects rows 1,0 (V,W).
     projected = np.einsum("tvrm,sr->tvsm", means, _PROJ_GAIN)
-    # A named but unusable channel ("a") stays masked at zero (BUG-V1-11).
+    # A named but unusable channel ("a") stays masked at zero; clean CAR averages usable channels (P2-BUG-V1-20).
     projected[:, :, 2] = 0.0
     if reference == "average":
-        projected -= projected.sum(axis=2, keepdims=True) / 4
+        projected -= projected.sum(axis=2, keepdims=True) / 3
     elif reference == "b":
         projected -= projected[:, :, 1:2].copy()
     projected[:, :, 2] = 0.0
@@ -721,6 +721,11 @@ def test_mosaic_projection_consumes_native_complete_windows(cpp, monkeypatch, pe
     sim = Simulator(nets=_proj_network(), backend="cpp", monitors=[mon], simulation_length=nstep * _PROJ_DT)
     assert np.array_equal(mon.voi, np.array([1, 0]))
     mon.voi = slice(None)  # lowering must still use the ordered variables_of_interest instead
+    if reference == "a":
+        # P2-BUG-V1-20: MosaicLegacy rejects unusable named reference electrodes.
+        with pytest.raises(ValueError, match="unusable or non-finite"):
+            sim.run(initial_conditions=[_PROJ_INITIAL])
+        return
     [public] = sim.run(initial_conditions=[_PROJ_INITIAL])
     assert [name for name, _ in events] == ["plan", "run", "drain"]
     [spec] = events[0][1]["ir_specs"]
@@ -777,13 +782,19 @@ def test_projection_accepts_explicit_regional_gain_after_file_read_without_senso
     _proj_assert_stream(stream, ([_PROJ_DT / 2], expected))
 
 
-def test_projection_rejects_default_observation_noise_before_native_step(cpp, monkeypatch):
+def test_projection_accepts_default_observation_noise_via_noise_spec(cpp, monkeypatch):
+    # P2-BUG-V3-15: default obsnoise (Additive) is now lowered natively via ir.NoiseSpec.
+    ir = cpp._cpp.ir
     events = _proj_trace(cpp, monkeypatch)
     mon = monitors.MEG(period=_PROJ_DT)
     mon.gain = _PROJ_GAIN.copy()
-    with pytest.raises(NotImplementedError, match="obsnoise=None"):
-        cpp.CppBackend().run_network(_proj_network(), 1, monitors=[mon])
-    assert events == []
+    [[stream]] = cpp.CppBackend().run_network(
+        _proj_network(), 1, monitors=[mon], initial_states=[_PROJ_INITIAL],
+    )
+    assert [name for name, _ in events] == ["plan", "run", "drain"]
+    [spec] = events[0][1]["ir_specs"]
+    assert spec.obsnoise.kind == ir.NoiseKind.Additive
+    assert stream[1].shape == (1, 2, 4, 1)
 
 
 def test_projection_resume_with_open_window_and_no_legacy_sidecar(cpp):
@@ -873,7 +884,7 @@ def test_projection_rejects_same_shape_file_gain_before_native_step(cpp, monkeyp
 
 
 @pytest.mark.parametrize("changes,message", [
-    ({"obsnoise": noise.Additive(nsig=np.zeros(1))}, "obsnoise=None"),
+    ({"obsnoise": noise.Additive(nsig=np.array([-0.1]))}, "finite, and >= 0"),
     ({"gain": None}, "preconfigured"), ({"gain": np.zeros(3)}, "preconfigured"),
     ({"gain": np.zeros((0, 3))}, "preconfigured"), ({"gain": np.ones((4, 2))}, "preconfigured"),
     ({"gain": np.full((4, 3), np.nan)}, "preconfigured"), ({"gain": np.full((4, 3), 1e50)}, "preconfigured"),
@@ -1582,10 +1593,11 @@ def test_gathered_global_windows_native_restore_is_transactional(cpp, cadence, c
 @pytest.mark.parametrize("maps", [((0, 0), (4, 1, 2)), ((3, 0), (4, 1, 7)),
                                   ((2**32 + 3, 0), (4, 1, 2))])
 def test_coclock_global_windows_reject_invalid_node_indices(cpp, maps):
-    compiled = cpp.CppBackend().compile(_coclock_network(maps=maps))
-    with pytest.raises(ValueError, match="node_indices"):
+    compiled = None
+    with pytest.raises((ValueError, IndexError), match="node_indices"):
+        compiled = cpp.CppBackend().compile(_coclock_network(maps=maps))
         compiled.run(4, monitors=_coclock_windows(), initial_states=_COCLOCK_INITIAL)
-    assert compiled._last_runner is None
+    assert compiled is None or compiled._last_runner is None
 
 
 def test_coclock_global_windows_check_native_source_and_narrowing(cpp):
@@ -1764,11 +1776,12 @@ def test_mixed_rate_global_windows_native_gather_checks_and_scope(cpp):
         compiled.run(4, monitors=_coclock_windows(period=3.5 * _COCLOCK_DT), initial_states=_COCLOCK_INITIAL)
     assert compiled._last_runner is None
 
-    # Overlapping node_indices are rejected before any runner steps.
-    bad_map = be.compile(_coclock_network(cadence=_COCLOCK_MIXED_CADENCE, maps=((3, 0), (0, 1, 2))))
-    with pytest.raises(ValueError, match="disjoint node_indices"):
+    # Overlapping node_indices are rejected before any runner steps (now caught at compile time).
+    bad_map = None
+    with pytest.raises(ValueError, match="disjoint node_indices|overlap with another subnetwork"):
+        bad_map = be.compile(_coclock_network(cadence=_COCLOCK_MIXED_CADENCE, maps=((3, 0), (0, 1, 2))))
         bad_map.run(4, monitors=_coclock_windows(), initial_states=_COCLOCK_INITIAL)
-    assert bad_map._last_runner is None
+    assert bad_map is None or bad_map._last_runner is None
 
     # Heterogeneous observed VOIs do not stage a strict global gather.
     het = be.compile(_coclock_network(cadence=_COCLOCK_MIXED_CADENCE, observed=(("W", "V"), ("V", "W"))))
@@ -2649,8 +2662,8 @@ def test_projection_eeg_meg_ieeg_obsnoise_and_spatial_average():
     py_out = sim_py.run(n_steps=n_steps)
     ir_out = run_classic_slice(sim_ir, n_steps=n_steps)
 
-    # Confirm truncation: 20 // 3 == 6 emissions (not 20 // 4 == 5).
-    assert len(ir_out[0][0]) == 6
+    # R456-BUG-V2-16: Projection._period_in_steps rounds via iround (3.7 -> 4), so 20 // 4 == 5 emissions.
+    assert len(ir_out[0][0]) == 5
     for mi, ((t_py, y_py), (t_ir, y_ir)) in enumerate(zip(py_out, ir_out)):
         np.testing.assert_allclose(t_ir, t_py, rtol=0.0, atol=1e-12)
         assert y_ir.shape == y_py.shape

@@ -265,10 +265,10 @@ inline const std::vector<EquationInfo> &list_equations() {
 //       params[1] = a_2       (default 13.0)
 //       params[2] = l         (default 1.0)
 //       params[3] = c         (default 0.4)
-//       params[4] = gamma_a_1 (placeholder; computed via std::tgamma(a_1) matching TVB)
-//       params[5] = gamma_a_2 (placeholder; computed via std::tgamma(a_2) matching TVB)
-//       y = (l * x)^(a_1 - 1) * exp(-l * x) / Gamma(a_1)
-//         - c * (l * x)^(a_2 - 1) * exp(-l * x) / Gamma(a_2)
+//       params[4] = gamma_a_1 (placeholder; computed via std::lgamma(a_1) matching TVB)
+//       params[5] = gamma_a_2 (placeholder; computed via std::lgamma(a_2) matching TVB)
+//       y = l * (l * x)^(a_1 - 1) * exp(-l * x) / Gamma(a_1)
+//         - c * l * (l * x)^(a_2 - 1) * exp(-l * x) / Gamma(a_2)
 // ============================================================================
 
 /// @brief Evaluate @p eq pointwise at scalar @p x in float64 precision.
@@ -453,10 +453,11 @@ inline double eval_equation(const EquationSpec &eq, double x) {
         return 0.0;
       }
       const double log_lx = std::log(lx);
+      const double log_l = std::log(l);
       const double term1 =
-          std::exp((a1 - 1.0) * log_lx - lx - std::lgamma(a1));
+          std::exp((a1 - 1.0) * log_lx - lx - std::lgamma(a1) + log_l);
       const double term2 =
-          std::exp((a2 - 1.0) * log_lx - lx - std::lgamma(a2));
+          std::exp((a2 - 1.0) * log_lx - lx - std::lgamma(a2) + log_l);
       return term1 - c * term2;
     }
   }
@@ -675,8 +676,11 @@ inline Scalar eval_equation_ad(const EquationSpec &eq, const Scalar &x) {
           return wrap_const(0.0);
         }
         const Inner log_lx = tvb_ad_log(lx);
-        const Inner t1 = tvb_ad_exp((a1 - 1.0) * log_lx - lx - std::lgamma(a1));
-        const Inner t2 = tvb_ad_exp((a2 - 1.0) * log_lx - lx - std::lgamma(a2));
+        const double log_l = std::log(l);
+        const Inner t1 =
+            tvb_ad_exp((a1 - 1.0) * log_lx - lx - std::lgamma(a1) + log_l);
+        const Inner t2 =
+            tvb_ad_exp((a2 - 1.0) * log_lx - lx - std::lgamma(a2) + log_l);
         return tvb_cast_scalar<Scalar>(t1 - c * t2);
       }
     }

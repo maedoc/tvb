@@ -2000,10 +2000,9 @@ def test_heun_clamps_scalar_nsig_second_cvar_stim_and_non_identity_mode_map():
     )
 
     np.testing.assert_allclose(t_mm_cpp, t_mm_py, rtol=1e-6, atol=1e-6)
-    # Python NetworkSet.observe places src VOIs in [:2, :2, 0] and tgt VOIs in [2:4, 2:4, 0];
-    # C++ gathers both 2-VOI subnets into (T, 2, 4, 1) with summed modes.
+    # Both Python NetworkSet.observe and C++ gather identical-VOI subnets into (T, 2, 4, 1).
     np.testing.assert_allclose(y_mm_cpp[:, :, :2, 0], y_mm_py[:, :2, :2, 0], rtol=3e-3, atol=1e-3)
-    np.testing.assert_allclose(y_mm_cpp[:, :, 2:, 0], y_mm_py[:, 2:4, 2:4, 0], rtol=3e-3, atol=1e-3)
+    np.testing.assert_allclose(y_mm_cpp[:, :, 2:, 0], y_mm_py[:, :, 2:, 0], rtol=3e-3, atol=1e-3)
     assert float(np.max(np.abs(y_mm_cpp - y_mm_id))) > 1e-4
 
 

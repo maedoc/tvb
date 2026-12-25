@@ -53,13 +53,19 @@ def _compute_weights_and_fractions(data):
     mu = data.mean(axis=0)
     sigma = data.std(axis=0)
 
-    a = (data - mu) / sigma
+    nonzero = sigma > 0.0
+    safe_sigma = numpy.where(nonzero, sigma, 1.0)
+    a = numpy.where(nonzero, (data - mu) / safe_sigma, 0.0)
     U, s, Vh = numpy.linalg.svd(a, full_matrices=False)
     Wt = Vh
     s = s ** 2
 
     vars = s / len(s)
-    fracs = vars / vars.sum()
+    var_sum = vars.sum()
+    if var_sum > 0.0:
+        fracs = vars / var_sum
+    else:
+        fracs = numpy.zeros_like(vars)
 
     return fracs, Wt
 

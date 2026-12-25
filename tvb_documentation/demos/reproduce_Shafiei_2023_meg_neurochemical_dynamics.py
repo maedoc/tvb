@@ -34,7 +34,7 @@
 #
 # and project cortical pyramidal activity $(y_1 - y_2)$ through `monitors.MEG.from_region_gain` (32 tangential helmet sensors) and `monitors.TemporalAverage` (region-level LFPs).
 #
-# **TVB Unit Conversions**: $a = 0.1\,\mathrm{ms}^{-1}$ ($100\,\mathrm{s}^{-1}$), $b_0 = 0.05\,\mathrm{ms}^{-1}$ ($50\,\mathrm{s}^{-1}$), $A = 3.25\,\mathrm{mV}$, $B_0 = 22.0\,\mathrm{mV}$, `dt = 1.0 ms`, monitor period `5.0 ms` ($f_s = 200\,\mathrm{Hz}$).
+# **TVB Unit Conversions**: Unscaled Jansen–Rit parameters are $a = 0.1\,\mathrm{ms}^{-1}$ ($100\,\mathrm{s}^{-1}$), $b_0 = 0.05\,\mathrm{ms}^{-1}$ ($50\,\mathrm{s}^{-1}$), $A = 3.25\,\mathrm{mV}$, $B_0 = 22.0\,\mathrm{mV}$ (`dt = 1.0 ms`, monitor period `5.0 ms`, $f_s = 200\,\mathrm{Hz}$). In `run_jansen_rit_meg` below, all four are uniformly time-rescaled by $s_0 = 1.65$ ($a = 0.165\,\mathrm{ms}^{-1}$, $b_0 = 0.0825\,\mathrm{ms}^{-1}$, $A = 5.3625\,\mathrm{mV}$, $B_0 = 36.3\,\mathrm{mV}$; preserving $A/a$ and $B_0/b_0$) to shift baseline oscillations from $\sim 5.8\,\mathrm{Hz}$ to $\sim 9.4\,\mathrm{Hz}$ alpha.
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Shafiei et al. (2023) | This Demo |
@@ -43,6 +43,7 @@
 # | Connectome | Schaefer-100 / 400 cortical parcels | TVB bundled `connectivity_68.zip` (DK-68) with **within-hemisphere MNI centroid matching** (`Schaefer_100_centres.txt`, mean distance ≈ 11 mm) |
 # | Dynamics features | Full `hctsa` library + spatial-autocorrelation-preserving spin nulls | TVB `analyzers.spectral` (`compute_welch_psd`, `detrend_one_over_f`, `compute_bandpower`, `compute_peak_frequency`) & `analyzers.complexity` (`compute_spectral_entropy`, `compute_lzc` at 100 Hz) |
 # | Forward model | HCP individual MEG source reconstruction (LCMV) | `monitors.MEG.from_region_gain` (32-sensor Biot-Savart `1/r³` tangential-dipole helmet proxy) + `TemporalAverage` |
+# | Jansen–Rit time scale | Empirical MEG analysis (no NMM) | Uniform `s_0 = 1.65` rescaling of `(A, B_0, a, b_0)` (preserving `A/a`, `B_0/b_0`) to center baseline oscillations near `~9.4 Hz` alpha |
 
 # %% [markdown]
 # ## 1. Empirical Resting-State MEG `hctsa` vs. PET Receptor & Micro-Architecture Maps (Figs. 1–4)

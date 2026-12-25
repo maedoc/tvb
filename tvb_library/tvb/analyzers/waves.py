@@ -45,7 +45,8 @@ def local_kuramoto_order(
         k = k.copy()
         np.fill_diagonal(k, 0.0)
     row_sums = k.sum(axis=1, keepdims=True)
-    k_norm = k / np.where(row_sums > 1e-12, row_sums, 1.0)
+    safe_row_sums = np.where((row_sums > 0.0) & np.isfinite(row_sums), row_sums, 1.0)
+    k_norm = k / safe_row_sums
     z = np.exp(1j * phi)
     return np.abs(z @ k_norm.T)
 
@@ -54,11 +55,12 @@ def amplitude_turbulence(
     phases_or_amp: np.ndarray,
     kernel_mat: np.ndarray,
     *,
+    zero_diagonal: bool = False,
     is_phase: bool = True,
 ) -> float:
     """Compute Deco & Kringelbach (2020) amplitude turbulence ``std(R_lambda)``."""
     phi = _ensure_phases(phases_or_amp, is_phase=is_phase)
-    r_local = local_kuramoto_order(phi, kernel_mat)
+    r_local = local_kuramoto_order(phi, kernel_mat, zero_diagonal=zero_diagonal)
     return float(np.std(r_local))
 
 
@@ -165,7 +167,13 @@ def circular_linear_corr(
     ang = ang[finite]
     lin = lin[finite]
     n = ang.size
-    if n < 4 or float(np.std(lin)) < 1e-12:
+    if n < 4:
+        return 0.0, 1.0
+    lin_scale = float(np.max(np.abs(lin)))
+    if not np.isfinite(lin_scale) or lin_scale <= 0.0:
+        return 0.0, 1.0
+    lin_norm = lin / lin_scale
+    if float(np.std(lin_norm)) < 1e-12:
         return 0.0, 1.0
     cos_a = np.cos(ang)
     sin_a = np.sin(ang)
@@ -175,10 +183,10 @@ def circular_linear_corr(
         return 0.0, 1.0
     if not cos_ok or not sin_ok:
         active = cos_a if cos_ok else sin_a
-        r1 = abs(float(np.corrcoef(lin, active)[0, 1]))
+        r1 = abs(float(np.corrcoef(lin_norm, active)[0, 1]))
         return r1, float(stats.chi2.sf(float(n) * r1 * r1, df=1))
-    r_xc = float(np.corrcoef(lin, cos_a)[0, 1])
-    r_xs = float(np.corrcoef(lin, sin_a)[0, 1])
+    r_xc = float(np.corrcoef(lin_norm, cos_a)[0, 1])
+    r_xs = float(np.corrcoef(lin_norm, sin_a)[0, 1])
     r_cs = float(np.corrcoef(cos_a, sin_a)[0, 1])
     denom = 1.0 - r_cs * r_cs
     if denom < 1e-12:
@@ -228,9 +236,20 @@ def _estimate_spatial_grad(
     dists = np.linalg.norm(coords[:, None, :] - coords[None, :, :], axis=-1)
     abs_dphi_samples = []
     for i in range(n_nodes):
-        nbrs = np.argsort(dists[i])[1 : k_eff + 1]
+        d_row = dists[i]
+        row_scale = float(np.max(d_row))
+        if not np.isfinite(row_scale) or row_scale <= 0.0:
+            continue
+        dist_tol = 1e-12 * row_scale
+        cand = np.argsort(d_row, kind="mergesort")
+        nbrs = np.array(
+            [j for j in cand if j != i and d_row[j] > dist_tol][:k_eff],
+            dtype=np.intp,
+        )
+        if nbrs.size == 0:
+            continue
         pinv_dx, w = _weighted_pinv_and_weights(
-            coords[nbrs] - coords[i], dists[i, nbrs], distance_weighted
+            coords[nbrs] - coords[i], d_row[nbrs], distance_weighted
         )
         dphi = _wrap_angle(phi[:, nbrs] - phi[:, i : i + 1])
         abs_dphi_samples.append(np.abs(dphi))
@@ -255,12 +274,16 @@ def _detect_waves_adj(
     *,
     edge_threshold: Optional[float] = None,
     weight_edges: bool = False,
+    directed: Optional[bool] = None,
 ) -> Dict[str, np.ndarray | float]:
     """Graph edge-flow wave summary.
 
     ``wave_speed`` is reported in dimensionless edge-units per second
     (``mean(|dphi/dt|) / mean(|dphi_edge|)``). When ``weight_edges=True``, both
     ``wave_coherence`` and the mean edge phase gradient are weighted by ``|w|``.
+    For symmetric undirected adjacency matrices (auto-detected when ``directed=None``),
+    ``wave_coherence`` and ``mean_grad`` are evaluated over unique upper-triangle
+    edges ``(i < j)`` so opposite edge orientations do not cancel ``sin(dphi)``.
     """
     dphi_dt = _wrap_angle(np.diff(phi, axis=0)) / float(dt_s)
     mean_omega = np.mean(dphi_dt, axis=0)
@@ -269,20 +292,58 @@ def _detect_waves_adj(
     mask = w > thr
     if not np.any(mask):
         return {"mean_omega": mean_omega, "wave_coherence": 0.0, "wave_speed": 0.0, "edge_flow": np.zeros_like(w)}
+    w_scale = float(np.max(np.abs(w))) if w.size else 0.0
+    is_sym = bool(np.allclose(w, w.T, rtol=1e-10, atol=1e-12 * w_scale))
+    use_undirected = (not bool(directed)) if directed is not None else is_sym
     rows, cols = np.nonzero(mask)
     edge_dphi = _wrap_angle(phi[:, cols] - phi[:, rows])
     flow_mat = np.zeros_like(w)
     if weight_edges:
-        ew = w[rows, cols]
-        ew_abs = np.abs(ew)
-        ew_sum = max(float(np.sum(ew_abs)), 1e-12)
-        flow_mat[rows, cols] = ew * np.mean(np.sin(edge_dphi), axis=0)
-        coh = float(np.abs(np.sum(np.mean(np.exp(1j * edge_dphi), axis=0) * ew_abs) / ew_sum))
-        mean_grad = float(np.sum(np.mean(np.abs(edge_dphi), axis=0) * ew_abs) / ew_sum)
+        flow_mat[rows, cols] = w[rows, cols] * np.mean(np.sin(edge_dphi), axis=0)
     else:
         flow_mat[rows, cols] = np.mean(np.sin(edge_dphi), axis=0)
-        coh = float(np.abs(np.mean(np.exp(1j * edge_dphi))))
-        mean_grad = float(np.mean(np.abs(edge_dphi)))
+    if use_undirected:
+        if directed is None and is_sym:
+            warnings.warn(
+                "detect_phase_waves: symmetric adjacency detected; computing wave_coherence "
+                "over upper-triangle edges (i < j) to avoid opposite-edge cancellation. "
+                "Note that this coherence depends on node ordering; pass directed=True to "
+                "use all directed entries.",
+                UserWarning,
+                stacklevel=3,
+            )
+        elif directed is False and not is_sym:
+            warnings.warn(
+                "detect_phase_waves: directed=False passed with asymmetric adjacency; "
+                "symmetrizing edge mask over upper triangle (i < j). Pass directed=True to "
+                "preserve directed edges.",
+                UserWarning,
+                stacklevel=3,
+            )
+        coh_mask = np.triu(mask | mask.T, k=1)
+        if not np.any(coh_mask):
+            return {"mean_omega": mean_omega, "wave_coherence": 0.0, "wave_speed": 0.0, "edge_flow": flow_mat}
+        c_rows, c_cols = np.nonzero(coh_mask)
+        coh_dphi = _wrap_angle(phi[:, c_cols] - phi[:, c_rows])
+    else:
+        c_rows, c_cols = rows, cols
+        coh_dphi = edge_dphi
+    if weight_edges:
+        if use_undirected:
+            m_ij = mask[c_rows, c_cols]
+            m_ji = mask[c_cols, c_rows]
+            ew_abs = (
+                np.where(m_ij, np.abs(w[c_rows, c_cols]), 0.0)
+                + np.where(m_ji, np.abs(w[c_cols, c_rows]), 0.0)
+            ) / (m_ij.astype(np.float64) + m_ji.astype(np.float64))
+        else:
+            ew_abs = np.abs(w[c_rows, c_cols])
+        ew_sum = max(float(np.sum(ew_abs)), np.finfo(np.float64).tiny)
+        coh = float(np.abs(np.sum(np.mean(np.exp(1j * coh_dphi), axis=0) * ew_abs) / ew_sum))
+        mean_grad = float(np.sum(np.mean(np.abs(coh_dphi), axis=0) * ew_abs) / ew_sum)
+    else:
+        coh = float(np.abs(np.mean(np.exp(1j * coh_dphi))))
+        mean_grad = float(np.mean(np.abs(coh_dphi)))
     speed = float(np.mean(np.abs(dphi_dt)) / max(mean_grad, 1e-12))
     return {
         "mean_omega": mean_omega,
@@ -302,6 +363,7 @@ def detect_phase_waves(
     distance_weighted: bool = True,
     edge_threshold: Optional[float] = None,
     weight_edges: bool = False,
+    directed: Optional[bool] = None,
 ) -> Dict[str, np.ndarray | float]:
     """Estimate traveling-wave velocity, direction coherence, and source/sink divergence.
 
@@ -326,7 +388,7 @@ def detect_phase_waves(
         if ca.ndim != 2 or ca.shape[0] != ca.shape[1] or ca.shape[0] != phi.shape[1]:
             raise ValueError(f"Adjacency matrix shape {ca.shape} incompatible with N={phi.shape[1]}.")
         return _detect_waves_adj(
-            phi, ca, dt_s, edge_threshold=edge_threshold, weight_edges=weight_edges
+            phi, ca, dt_s, edge_threshold=edge_threshold, weight_edges=weight_edges, directed=directed
         )
     if ca.ndim != 2 or ca.shape[0] != phi.shape[1]:
         raise ValueError(f"coords_or_adj shape {ca.shape} incompatible with N={phi.shape[1]}.")
@@ -337,20 +399,34 @@ def detect_phase_waves(
         )
 
     dphi_dt = _wrap_angle(np.diff(phi, axis=0)) / float(dt_s)
-    grad = _estimate_spatial_grad(
-        phi[:-1], ca, k_neighbors=k_neighbors, distance_weighted=distance_weighted
-    )
-    g_norm2 = np.sum(grad * grad, axis=-1, keepdims=True)
-    safe = g_norm2 > 1e-12
-    # Optical flow phase velocity: v = -(dphi/dt) * grad(phi) / |grad(phi)|^2
-    vel = np.where(safe, -(dphi_dt[:, :, None] * grad) / np.where(safe, g_norm2, 1.0), 0.0)
-    speed = np.linalg.norm(vel, axis=-1)
-    unit_v = np.where(speed[:, :, None] > 1e-12, vel / np.where(speed[:, :, None] > 1e-12, speed[:, :, None], 1.0), 0.0)
+    rel = ca - np.mean(ca, axis=0, keepdims=True)
+    rel_max = float(np.max(np.abs(rel))) if rel.size else 0.0
+    if np.isfinite(rel_max) and rel_max > 0.0:
+        rel_scaled = rel / rel_max
+        unit_scale = float(np.max(np.linalg.norm(rel_scaled, axis=-1)))
+        ca_norm = rel_scaled / unit_scale
+        grad_norm = _estimate_spatial_grad(
+            phi[:-1], ca_norm, k_neighbors=k_neighbors, distance_weighted=distance_weighted
+        )
+        g_norm2_n = np.sum(grad_norm * grad_norm, axis=-1, keepdims=True)
+        safe = g_norm2_n > 1e-12
+        # Optical flow phase velocity: v = -(dphi/dt) * grad(phi) / |grad(phi)|^2
+        vel_norm = np.where(safe, -(dphi_dt[:, :, None] * grad_norm) / np.where(safe, g_norm2_n, 1.0), 0.0)
+        with np.errstate(over="ignore", invalid="ignore"):
+            vel = (vel_norm * unit_scale) * rel_max
+            speed_norm = np.linalg.norm(vel_norm, axis=-1)
+            speed = (speed_norm * unit_scale) * rel_max
+        speed_pos = speed_norm[:, :, None] > 1e-12
+        unit_v = np.where(speed_pos, vel_norm / np.where(speed_pos, speed_norm[:, :, None], 1.0), 0.0)
+        r_norm_n = np.linalg.norm(ca_norm, axis=-1, keepdims=True)
+        rel_u = ca_norm / np.where(r_norm_n > 1e-12, r_norm_n, 1.0)
+    else:
+        vel = np.zeros((dphi_dt.shape[0], ca.shape[0], ca.shape[1]), dtype=np.float64)
+        speed = np.zeros((dphi_dt.shape[0], ca.shape[0]), dtype=np.float64)
+        unit_v = np.zeros_like(vel)
+        rel_u = np.zeros_like(rel)
     direction_coherence = float(np.mean(np.linalg.norm(np.mean(unit_v, axis=1), axis=-1)))
     # Simple divergence proxy: outward projection of unit velocity from centroid.
-    rel = ca - np.mean(ca, axis=0, keepdims=True)
-    r_norm = np.linalg.norm(rel, axis=-1, keepdims=True)
-    rel_u = rel / np.where(r_norm > 1e-12, r_norm, 1.0)
     source_sink = float(np.mean(np.sum(unit_v * rel_u[None, :, :], axis=-1)))
     result: Dict[str, np.ndarray | float] = {
         "velocity": vel,

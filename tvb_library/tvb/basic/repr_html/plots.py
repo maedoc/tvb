@@ -313,7 +313,15 @@ def _normalize_heatmap_grid(grid, finite, scale: str, cmap: str):
     import numpy as np
 
     if finite.size == 0:
-        return np.zeros_like(grid), 0.0, 0.0, cmap, "all NaN"
+        has_true_nan = bool(np.isnan(grid).any())
+        has_inf = bool(np.isinf(grid).any())
+        if has_true_nan and has_inf:
+            tag = "all NaN/Inf"
+        elif has_inf:
+            tag = "all Inf"
+        else:
+            tag = "all NaN"
+        return np.zeros_like(grid), 0.0, 0.0, cmap, tag
     vmin = float(finite.min())
     vmax = float(finite.max())
     if vmin < 0.0:
@@ -365,18 +373,20 @@ def matrix_heatmap_html(
         return None
 
     h, w = grid.shape
-    nan_mask = ~np.isfinite(grid)
-    finite = grid[~nan_mask]
-    has_nan = bool(nan_mask.any())
+    nonfinite_mask = ~np.isfinite(grid)
+    finite = grid[~nonfinite_mask]
+    has_nonfinite = bool(nonfinite_mask.any())
+    has_true_nan = bool(np.isnan(grid).any())
+    has_inf = bool(np.isinf(grid).any())
 
     norm, vmin, vmax, eff_cmap, scale_tag = _normalize_heatmap_grid(grid, finite, scale, cmap)
 
     lut = _get_lut(eff_cmap)
-    idx = np.clip(np.round(np.where(nan_mask, 0.0, norm) * 255.0), 0, 255).astype(np.uint8)
+    idx = np.clip(np.round(np.where(nonfinite_mask, 0.0, norm) * 255.0), 0, 255).astype(np.uint8)
     rgb = lut[idx]
-    if has_nan:
+    if has_nonfinite:
         rgb = rgb.copy()
-        rgb[nan_mask] = _NAN_RGB
+        rgb[nonfinite_mask] = _NAN_RGB
 
     b64 = _encode_rgb_png_b64(rgb)
     disp_w, disp_h = _heatmap_display_dims(h, w, display_size)
@@ -386,8 +396,10 @@ def matrix_heatmap_html(
     meta_parts = [shape_txt]
     if scale_tag != "linear":
         meta_parts.append(scale_tag)
-    if has_nan:
+    if has_true_nan and finite.size > 0:
         meta_parts.append("NaN")
+    if has_inf and finite.size > 0:
+        meta_parts.append("Inf")
 
     max_lbl = _fmt_tick(vmax) + (f" {unit}" if unit else "")
     min_lbl = _fmt_tick(vmin)

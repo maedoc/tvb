@@ -297,7 +297,8 @@ def test_public_noncommensurate_projection_period(route, monkeypatch):
             _run(route, [_eeg(3.5 * DT)], 12, monkeypatch)
         return
     [(times, data)] = _run(route, [_eeg(3.5 * DT)], 12, monkeypatch)
-    time_steps = np.array([1.5, 4.5, 7.5, 10.5])
+    # R456-BUG-V2-16: Projection._period_in_steps rounds via iround (3.5 -> 4).
+    time_steps = np.array([2.0, 6.0, 10.0])
     value_steps = time_steps + 0.5
     np.testing.assert_array_equal(times, time_steps * DT)
     expected = _reduce("EEG", _trajectory(value_steps), reference=True)

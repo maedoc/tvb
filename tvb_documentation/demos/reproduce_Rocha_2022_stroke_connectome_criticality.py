@@ -91,9 +91,15 @@ print(
     f"max S2 = {gh_tpl['S2'].max():.2f}"
 )
 print(
-    f"Cohort mean T_c: Controls={ctrl_coh['tc_vals'].mean():.4f} | "
-    f"Stroke 3mo(pat_3)={pat_3mo_coh['tc_vals'].mean():.4f} | "
-    f"Stroke 1yr(pat_1)={pat_12mo_coh['tc_vals'].mean():.4f}"
+    f"Cohort T_c from argmax(S2_mean): Controls={ctrl_coh['tc_s2_mean']:.4f} | "
+    f"Stroke 3mo(pat_3)={pat_3mo_coh['tc_s2_mean']:.4f} | "
+    f"Stroke 1yr(pat_1)={pat_12mo_coh['tc_s2_mean']:.4f}"
+)
+print(
+    f"Cohort per-subject mean T_c (T=0 boundary hits): "
+    f"Controls={ctrl_coh['tc_vals'].mean():.4f} (n0={ctrl_coh['n_tc_zero']}, interior={ctrl_coh['tc_interior_mean']:.4f}) | "
+    f"Stroke 3mo={pat_3mo_coh['tc_vals'].mean():.4f} (n0={pat_3mo_coh['n_tc_zero']}, interior={pat_3mo_coh['tc_interior_mean']:.4f}) | "
+    f"Stroke 1yr={pat_12mo_coh['tc_vals'].mean():.4f} (n0={pat_12mo_coh['n_tc_zero']}, interior={pat_12mo_coh['tc_interior_mean']:.4f})"
 )
 print(
     f"Published Source_Data T_c: Controls={data['ref_t'][int(np.argmax(data['ref_ctrl_s2']))]:.4f} | "
@@ -195,9 +201,11 @@ plt.show()
 # - Timepoint verification against `Source_Data/README.txt` confirms **`pat_3` = 3 months (`t1`, `n=54`)**
 #   and **`pat_1` = 1 year (`t2`, `n=59`)**; selecting **paired longitudinal patients** (from the 34 IDs
 #   present at both timepoints) removes inter-subject lesion confounding.
-# - The multi-trial Greenberg–Hastings automaton (`4 × 800` template, `2 × 400` cohort) reproduces the
-#   sharp `S1` drop and `S2` susceptibility peak of `Source_Data.zip`, with stroke moving from 3 mo toward
-#   controls by 1 yr.
+# - The multi-trial Greenberg–Hastings automaton (`4 × 800` template, `2 × 400` cohort; adapted from `DYN.f90` with uniform
+#   `{-1, 0, +1}` init and strict `input_sum > thr`) reproduces the sharp `S1` drop and `S2` susceptibility peak of
+#   `Source_Data.zip`. Reporting `T_c` from **`argmax(S2_mean)`** captures the cohort peak shift from `3 mo` toward controls
+#   by `1 yr` (exact values printed above), whereas naive per-subject mean `T_c` is pulled down by `T_c = 0.0` boundary hits on
+#   disconnected stroke SCs (`n0` counts and interior-only means also printed above).
 # - Raw Rocha et al. (2022) SCs are **row-stochastic (`rowsum = 1.0000`)**, which renders homogeneous
 #   `ReducedWongWang` `<S>` algebraically lesion-invariant; rescaling by relative preserved binary degree
 #   restores lesion-sensitive critical coupling shifts (`3 mo` requires higher `G` than `1 yr` and controls)

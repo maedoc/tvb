@@ -246,7 +246,7 @@ print(f"Parameter dim: L2={prob_l2.dim} (edges) vs Horseshoe joint={prob_hs.dim}
 # `8` untouched edges (`off_mask`) compared to the `GaussianPrior` baseline.
 
 # %%
-res_hs = ScipyOptimizer("L-BFGS-B", maxiter=180).run(prob_hs)
+res_hs = ScipyOptimizer("L-BFGS-B", maxiter=300).run(prob_hs)
 dw_hs = res_hs.params["ctx.intra.weights"]
 
 print("True active deltas [1, 7] :", DELTA_TRUE[[1, 7]])

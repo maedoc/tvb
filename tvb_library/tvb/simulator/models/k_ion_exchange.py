@@ -245,10 +245,13 @@ class KIonEx(Model):
              '1.0/(1.0+exp((Cnk-V)/DCnk))'),
             ('h_gate',    'n',
              '1.1 - 1.0 / (1.0 + exp(-8.0 * (n - 0.4)))'),
+            ('pos_log_ratio', 'a, b',
+             'log(where(a < 1.0e-6, where((a - a) == 0.0, 1.0e-6, a), a))'
+             ' - log(where(b < 1.0e-6, where((b - b) == 0.0, 1.0e-6, b), b))'),
             ('I_K_form',  'V, n, K_o, K_i',
-             '(g_Kl+g_K*n)*(V - 26.64*(log(K_o)-log(K_i)))'),
+             '(g_Kl+g_K*n)*(V - 26.64*pos_log_ratio(K_o, K_i))'),
             ('I_Na_form', 'V, Na_o, Na_i, n',
-             '(g_Nal+g_Na*m_inf(V)*h_gate(n))*(V - 26.64*(log(Na_o)-log(Na_i)))'),
+             '(g_Nal+g_Na*m_inf(V)*h_gate(n))*(V - 26.64*pos_log_ratio(Na_o, Na_i))'),
             ('I_Cl_form', 'V',
              'g_Cl*(V + 26.64*log(Cl_o0/Cl_i0))'),
             ('I_pump_form', 'Na_i, K_o',
@@ -465,6 +468,8 @@ class KIonEx(Model):
         return derivative
 
     def dfun(self, x, c, local_coupling=0.0):
+        if x.ndim != 3 or x.shape[2] > 1:
+            return self._numpy_dfun(x, c, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_kionex)
         if nb_dfun is None:
             return self._numpy_dfun(x, c, local_coupling)

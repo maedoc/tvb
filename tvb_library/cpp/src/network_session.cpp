@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "sim_projection_helpers.hpp"
 #include "tvb/models/tvb_model_registry.hpp"
 #include "tvb/sim/tvb_compiled_network.hpp"
 #include "tvb/sim/tvb_runner.hpp"
@@ -439,18 +440,13 @@ void NetworkSession::set_param(const std::string &path, float value) {
           int32_t max_d = 0;
           if (value > 0.0f && src_sn.dt > 0.0) {
             for (size_t nz = 0; nz < pr.lengths.size(); ++nz) {
-              const double raw_d = std::floor(
-                  static_cast<double>(pr.lengths[nz]) /
-                      (static_cast<double>(value) * src_sn.dt) +
-                  0.5);
-              if (!std::isfinite(raw_d) || raw_d < 0.0 ||
-                  raw_d >= static_cast<double>(kMaxHorizon)) {
-                throw std::invalid_argument(
-                    "NetworkSession::set_param: computed idelay out of range");
+              const uint32_t d = proj_detail::round_delay_steps_nearest(
+                  static_cast<double>(pr.lengths[nz]),
+                  static_cast<double>(value), src_sn.dt, kMaxHorizon - 1u, 1u);
+              next_idelays[nz] = static_cast<int32_t>(d);
+              if (static_cast<int32_t>(d) > max_d) {
+                max_d = static_cast<int32_t>(d);
               }
-              const int32_t d = static_cast<int32_t>(raw_d);
-              next_idelays[nz] = d;
-              if (d > max_d) max_d = d;
             }
           }
           if (static_cast<int64_t>(max_d) + 2 >= static_cast<int64_t>(h_cap)) {

@@ -54,6 +54,7 @@ from tvb.inference.cde import (
     MAFEstimator,
     MDNEstimator,
     NSFEstimator,
+    _as_real_float64,
     _logsumexp,
     _parse_train_kwargs,
     _resolve_backend,
@@ -145,7 +146,7 @@ class Standardizer(ReprHTMLMixin):
         self,
         data: Optional[np.ndarray] = None,
         *,
-        axis: Union[int, Tuple[int, ...]] = 0,
+        axis: Optional[Union[int, Tuple[int, ...]]] = 0,
         mean: Optional[np.ndarray] = None,
         std: Optional[np.ndarray] = None,
         eps: float = 1e-8,
@@ -157,9 +158,43 @@ class Standardizer(ReprHTMLMixin):
             self.std = np.where(s > self.eps, s, 1.0)
         elif data is not None:
             arr = np.asarray(data, dtype=np.float64)
-            self.mean = np.mean(arr, axis=axis)
-            s = np.std(arr, axis=axis)
-            self.std = np.where(s > self.eps, s, 1.0)
+            if axis is None:
+                finite = np.isfinite(arr)
+                if not np.any(finite):
+                    raise ValueError("Standardizer: all values contain non-finite values.")
+                vals = arr[finite]
+                self.mean = np.mean(vals)
+                s = np.std(vals)
+                self.std = np.where(s > self.eps, s, 1.0)
+            elif arr.ndim >= 2:
+                ax_raw = (axis,) if isinstance(axis, int) else tuple(axis)
+                ax_t = tuple(a + arr.ndim if a < 0 else a for a in ax_raw)
+                if 0 in ax_t:
+                    row_ok = np.all(np.isfinite(arr), axis=tuple(range(1, arr.ndim)))
+                    if not np.any(row_ok):
+                        raise ValueError("Standardizer: all rows contain non-finite values.")
+                    arr = arr[row_ok]
+                    self.mean = np.mean(arr, axis=axis)
+                    s = np.std(arr, axis=axis)
+                else:
+                    arr_f = np.where(np.isfinite(arr), arr, np.nan)
+                    if not np.all(np.any(np.isfinite(arr_f), axis=axis)):
+                        raise ValueError("Standardizer: at least one slice contains only non-finite values.")
+                    self.mean = np.nanmean(arr_f, axis=axis)
+                    s = np.nanstd(arr_f, axis=axis)
+                self.std = np.where(s > self.eps, s, 1.0)
+            elif arr.ndim == 1:
+                row_ok = np.isfinite(arr)
+                if not np.any(row_ok):
+                    raise ValueError("Standardizer: all rows contain non-finite values.")
+                arr = arr[row_ok]
+                self.mean = np.mean(arr, axis=axis)
+                s = np.std(arr, axis=axis)
+                self.std = np.where(s > self.eps, s, 1.0)
+            else:
+                self.mean = np.mean(arr, axis=axis)
+                s = np.std(arr, axis=axis)
+                self.std = np.where(s > self.eps, s, 1.0)
         else:
             raise ValueError("Provide either `data` or both `mean` and `std` to Standardizer.")
 
@@ -270,6 +305,50 @@ def _reconstruct_prior_from_cpp(cpp_prior: Any) -> Any:
     return ProductPrior(margs, names=names)
 
 
+_COMMON_FIT_KWARGS = frozenset({
+    "seed",
+    "epochs",
+    "n_epochs",
+    "n_iter",
+    "batch_size",
+    "learning_rate",
+    "lr",
+    "weight_decay",
+    "clip_norm",
+    "validation_fraction",
+    "val_frac",
+    "eval_every",
+    "patience",
+})
+
+_ESTIMATOR_KNOWN_KEYS: Dict[str, set[str]] = {
+    # Note: diag_floor and log_diag_limit are forwarded to MDNEstimator on backend="numpy";
+    # C++ infer.EstimatorParams (nb_sbi.cpp) does not yet expose them and uses its defaults.
+    "MDN": {
+        "n_components", "hidden_dims", "hidden_units", "n_hidden_layers",
+        "diag_floor", "log_diag_limit", "backend",
+    },
+    "MAF": {
+        "n_blocks", "n_flows", "flow_blocks",
+        "hidden_dims", "hidden_units", "n_hidden_layers",
+        "context_units", "alpha_limit", "permute", "backend",
+    },
+    "NSF": {
+        "n_blocks", "n_flows", "flow_blocks",
+        "hidden_dims", "hidden_units", "n_hidden_layers",
+        "context_units", "n_bins", "tail_bound", "permute", "backend",
+    },
+    "AttnMAF": {
+        "n_blocks", "n_flows", "flow_blocks",
+        "hidden_dims", "hidden_units", "n_hidden_layers",
+        "alpha_limit", "permute",
+        "d_model", "n_heads", "ffn_mult", "attn_type",
+        "enc_n_blocks", "enc_blocks", "seq_len", "n_tokens", "token_dim",
+        "attn_bias", "backend",
+    },
+}
+
+
 class NPE(ReprHTMLMixin):
     """
     Neural Posterior Estimation with unconstrained prior bijection, input/output
@@ -306,6 +385,7 @@ class NPE(ReprHTMLMixin):
 
         merged_kw: Dict[str, Any] = dict(estimator_kwargs or {})
         merged_kw.update(extra_estimator_kwargs)
+        self._validate_estimator_kwargs(merged_kw, _ESTIMATOR_KNOWN_KEYS[self.estimator_kind])
         self.estimator_kwargs = merged_kw
 
         self._cpp_post: Any = None
@@ -324,7 +404,7 @@ class NPE(ReprHTMLMixin):
         self._attn_bias: Optional[np.ndarray] = (
             None
             if merged_kw.get("attn_bias") is None
-            else np.asarray(merged_kw["attn_bias"], dtype=np.float64).copy()
+            else _as_real_float64(merged_kw["attn_bias"], "attn_bias").copy()
         )
 
     @property
@@ -412,6 +492,9 @@ class NPE(ReprHTMLMixin):
             valid = sorted(known_keys)
             hints = []
             for k in unknown:
+                if k in _COMMON_FIT_KWARGS:
+                    hints.append(f"{k!r} (did you mean passing {k!r} to npe.fit(...)?)")
+                    continue
                 close = difflib.get_close_matches(k, valid, n=2, cutoff=0.5)
                 hints.append(
                     f"{k!r} (did you mean {', '.join(repr(c) for c in close)}?)"
@@ -454,18 +537,18 @@ class NPE(ReprHTMLMixin):
             "ffn_mult",
             "attn_type",
         )
-        known_keys = set(direct_keys) | {
-            "n_flows",
-            "flow_blocks",
-            "enc_n_blocks",
-            "enc_blocks",
-            "seq_len",
-            "n_tokens",
-            "token_dim",
-            "attn_bias",
-            "backend",
-        }
+        known_keys = _ESTIMATOR_KNOWN_KEYS[self.estimator_kind]
         self._validate_estimator_kwargs(kw, known_keys)
+        if self.estimator_kind == "MDN":
+            ignored_mdn = [k for k in ("diag_floor", "log_diag_limit") if kw.get(k) is not None]
+            if ignored_mdn:
+                warnings.warn(
+                    f"NPE C++ backend EstimatorParams does not expose MDN parameter(s) "
+                    f"{ignored_mdn!r}; C++ defaults will be used. Pass backend='numpy' "
+                    f"or use MDNEstimator directly to customize them.",
+                    UserWarning,
+                    stacklevel=3,
+                )
         for k in direct_keys:
             if k in kw and kw[k] is not None:
                 v = kw[k]
@@ -550,17 +633,32 @@ class NPE(ReprHTMLMixin):
             x_in = x
 
         self.prior = prior
-        th = np.asarray(theta, dtype=np.float64)
+        th = _as_real_float64(theta, "theta")
         if th.ndim != 2:
             raise ValueError(f"theta must be 2D (N, D), got shape {th.shape}.")
-        if not np.all(np.isfinite(th)):
-            raise ValueError("theta contains NaN or Inf values.")
 
         x_arr, fdim, sl, td = self._infer_x_shape_for_fit(x_in)
         if th.shape[0] != x_arr.shape[0]:
             raise ValueError(
                 f"Sample count mismatch: theta has {th.shape[0]} rows, x has {x_arr.shape[0]} rows."
             )
+
+        finite_th = np.all(np.isfinite(th), axis=1)
+        finite_x = np.all(np.isfinite(x_arr), axis=tuple(range(1, x_arr.ndim)))
+        keep = finite_th & finite_x
+        if hasattr(prior, "in_support") and np.any(keep):
+            in_supp = np.zeros(th.shape[0], dtype=bool)
+            in_supp[keep] = np.asarray(
+                prior.in_support(th[keep], strict=True), dtype=bool
+            ).ravel()
+            keep = keep & in_supp
+        if not np.any(keep):
+            raise ValueError(
+                "NPE.fit: no finite strictly-in-support training rows remain."
+            )
+        if not np.all(keep):
+            th = np.ascontiguousarray(th[keep], dtype=np.float64)
+            x_arr = np.ascontiguousarray(x_arr[keep], dtype=np.float64)
 
         self._param_dim = int(th.shape[1])
         self._feature_dim = int(fdim)
@@ -571,7 +669,7 @@ class NPE(ReprHTMLMixin):
 
         eff_bias = attn_bias if attn_bias is not None else self._attn_bias
         if eff_bias is not None:
-            self._attn_bias = np.asarray(eff_bias, dtype=np.float64).copy()
+            self._attn_bias = _as_real_float64(eff_bias, "attn_bias").copy()
 
         cfg = _parse_train_kwargs(config=config, verbose=self.verbose, **train_kwargs)
 
@@ -612,6 +710,13 @@ class NPE(ReprHTMLMixin):
                 )
             self._cpp_post = post
             self._estimators = []
+            self._n_train = int(post.n_train)
+            self._loss_histories = [
+                np.asarray(h, dtype=np.float64) for h in post.loss_histories
+            ]
+            self._val_loss_histories = [
+                np.asarray(h, dtype=np.float64) for h in post.val_loss_histories
+            ]
             if not hasattr(prior, "sample"):
                 self.prior = _reconstruct_prior_from_cpp(post.prior)
             self._is_trained = True
@@ -659,7 +764,7 @@ class NPE(ReprHTMLMixin):
             raise RuntimeError("NPE: posterior is not trained. Call .fit() first.")
 
     def _prepare_x_obs_sample(self, x_obs: Any) -> Tuple[np.ndarray, bool]:
-        arr = np.asarray(x_obs, dtype=np.float64)
+        arr = _as_real_float64(x_obs, "x_obs")
         if not np.all(np.isfinite(arr)):
             raise ValueError("x_obs contains NaN or Inf values.")
         if self._is_token_mode:
@@ -689,7 +794,7 @@ class NPE(ReprHTMLMixin):
         raise ValueError(f"Expected 1D or 2D x_obs, got shape {arr.shape}.")
 
     def _prepare_x_obs_eval(self, x_obs: Any, n_rows: int) -> Tuple[np.ndarray, bool]:
-        arr = np.asarray(x_obs, dtype=np.float64)
+        arr = _as_real_float64(x_obs, "x_obs")
         if not np.all(np.isfinite(arr)):
             raise ValueError("x_obs contains NaN or Inf values.")
         if self._is_token_mode:
@@ -739,8 +844,8 @@ class NPE(ReprHTMLMixin):
         actual_seed = int(rng.integers(0, 2**31 - 1)) if rng is not None else int(seed)
 
         if self.backend == "cpp" and self._cpp_post is not None:
-            arr = None if x_obs is None else np.ascontiguousarray(x_obs, dtype=np.float64)
-            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
+            arr = None if x_obs is None else np.ascontiguousarray(_as_real_float64(x_obs, "x_obs"), dtype=np.float64)
+            ab = None if attn_bias is None else np.ascontiguousarray(_as_real_float64(attn_bias, "attn_bias"), dtype=np.float64)
             return np.asarray(
                 self._cpp_post.sample(arr, n_samp, actual_seed, attn_bias=ab),
                 dtype=np.float64,
@@ -791,7 +896,7 @@ class NPE(ReprHTMLMixin):
     ) -> np.ndarray:
         self._check_attn_bias_supported(attn_bias)
         self._check_trained()
-        th = np.asarray(theta, dtype=np.float64)
+        th = _as_real_float64(theta, "theta")
         if th.ndim == 1:
             th = th[None, :]
         elif th.ndim != 2:
@@ -800,11 +905,17 @@ class NPE(ReprHTMLMixin):
             raise ValueError(f"Expected theta dim {self._param_dim}, got {th.shape[1]}.")
 
         if self.backend == "cpp" and self._cpp_post is not None:
-            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
+            x_arr = None
+            if x_obs is not None:
+                x_chk = _as_real_float64(x_obs, "x_obs")
+                if not np.all(np.isfinite(x_chk)):
+                    raise ValueError("x_obs contains NaN or Inf values.")
+                x_arr = np.ascontiguousarray(x_chk, dtype=np.float64)
+            ab = None if attn_bias is None else np.ascontiguousarray(_as_real_float64(attn_bias, "attn_bias"), dtype=np.float64)
             return np.asarray(
                 self._cpp_post.log_prob(
                     np.ascontiguousarray(th, dtype=np.float64),
-                    None if x_obs is None else np.ascontiguousarray(x_obs, dtype=np.float64),
+                    x_arr,
                     attn_bias=ab,
                 ),
                 dtype=np.float64,
@@ -840,7 +951,7 @@ class NPE(ReprHTMLMixin):
     ) -> np.ndarray:
         self._check_attn_bias_supported(attn_bias)
         self._check_trained()
-        th = np.asarray(theta, dtype=np.float64)
+        th = _as_real_float64(theta, "theta")
         single = th.ndim == 1
         if single:
             th = th[None, :]
@@ -861,11 +972,17 @@ class NPE(ReprHTMLMixin):
             return grad[0] if single else grad
 
         if self.backend == "cpp" and self._cpp_post is not None:
-            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
+            x_arr = None
+            if x_obs is not None:
+                x_chk = _as_real_float64(x_obs, "x_obs")
+                if not np.all(np.isfinite(x_chk)):
+                    raise ValueError("x_obs contains NaN or Inf values.")
+                x_arr = np.ascontiguousarray(x_chk, dtype=np.float64)
+            ab = None if attn_bias is None else np.ascontiguousarray(_as_real_float64(attn_bias, "attn_bias"), dtype=np.float64)
             grad = np.asarray(
                 self._cpp_post.grad_log_prob(
                     np.ascontiguousarray(th, dtype=np.float64),
-                    None if x_obs is None else np.ascontiguousarray(x_obs, dtype=np.float64),
+                    x_arr,
                     attn_bias=ab,
                 ),
                 dtype=np.float64,
@@ -911,8 +1028,14 @@ class NPE(ReprHTMLMixin):
         self._check_trained()
         if theta_samples is None:
             th = self.sample(x_obs, n_samples=n_samples, seed=seed, attn_bias=attn_bias)
+            if th.ndim == 3:
+                if th.shape[0] != 1:
+                    raise ValueError(
+                        f"active_subspace expects a single observation x_obs, got batched samples with shape {th.shape}."
+                    )
+                th = th[0]
         else:
-            th = np.asarray(theta_samples, dtype=np.float64)
+            th = _as_real_float64(theta_samples, "theta_samples")
             if th.ndim == 1:
                 th = th[None, :]
 
@@ -923,9 +1046,15 @@ class NPE(ReprHTMLMixin):
         th = np.ascontiguousarray(th[in_supp], dtype=np.float64)
 
         if self.backend == "cpp" and self._cpp_post is not None:
-            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
+            x_arr = None
+            if x_obs is not None:
+                x_chk = _as_real_float64(x_obs, "x_obs")
+                if not np.all(np.isfinite(x_chk)):
+                    raise ValueError("x_obs contains NaN or Inf values.")
+                x_arr = np.ascontiguousarray(x_chk, dtype=np.float64)
+            ab = None if attn_bias is None else np.ascontiguousarray(_as_real_float64(attn_bias, "attn_bias"), dtype=np.float64)
             evals, evecs = self._cpp_post.active_subspace(
-                None if x_obs is None else np.ascontiguousarray(x_obs, dtype=np.float64),
+                x_arr,
                 th,
                 attn_bias=ab,
             )
@@ -1717,6 +1846,7 @@ def _sample_prior_predictive_python(
     simulation_length: Optional[float],
     monitors: Any,
     nan_fill_value: Optional[float] = None,
+    simulator_output: str = "auto",
 ) -> SimulationBank:
     from tvb.simulator.mosaic.network import NetworkSet
     from tvb.simulator.mosaic.simulator import Simulator as MosaicSimulator
@@ -1974,7 +2104,33 @@ def _sample_prior_predictive_python(
                     val_c[i] = False
                 raw_res.append(out_arr)
             # Detect whether callable returned raw traces (>= 2D time series) or precomputed features (1D vector).
-            if raw_res[0].ndim == 1 and feature_pipeline.has_only_callables() is False and raw_res[0].shape[0] > 16:
+            if raw_res[0].ndim == 1:
+                if simulator_output == "trace":
+                    is_1d_trace = True
+                elif simulator_output == "features":
+                    is_1d_trace = False
+                else:
+                    is_1d_trace = (
+                        feature_pipeline.has_only_callables() is False
+                        and raw_res[0].shape[0] > 16
+                    )
+                    if feature_pipeline.has_only_callables() is False and chunk_idx == 0:
+                        warnings.warn(
+                            f"Callable returned 1D output of length {raw_res[0].shape[0]}; "
+                            f"simulator_output='auto' inferred "
+                            f"{'trace' if is_1d_trace else 'features'} using length > 16. "
+                            "Pass simulator_output='trace' or 'features' explicitly to avoid ambiguity.",
+                            UserWarning,
+                            stacklevel=3,
+                        )
+            else:
+                if simulator_output == "features" and raw_res[0].ndim >= 2:
+                    raise ValueError(
+                        f"simulator_output='features' expects 1D feature vectors from callable simulator, "
+                        f"got array of shape {raw_res[0].shape} (ndim={raw_res[0].ndim})."
+                    )
+                is_1d_trace = False
+            if is_1d_trace:
                 tr_stack = np.stack([r[:, None, None, None] for r in raw_res], axis=0)
                 feat_c = feature_pipeline.transform(
                     tr_stack,
@@ -2269,6 +2425,7 @@ def sample_prior_predictive(
     device: Optional[str] = None,
     warn_invalid_rate: float = 0.05,
     min_valid: Optional[int] = None,
+    simulator_output: str = "auto",
 ) -> SimulationBank:
     """
     Generate a prior-predictive :class:`SimulationBank` from a prior and TVB simulator.
@@ -2284,6 +2441,11 @@ def sample_prior_predictive(
     extraction with ``retain_traces=False``) when supported and falls back to
     bounded-chunk Python simulation otherwise.
     """
+    eff_sim_out = str(simulator_output).strip().lower()
+    if eff_sim_out not in ("auto", "trace", "features"):
+        raise ValueError(
+            f"simulator_output must be 'auto', 'trace', or 'features', got {simulator_output!r}."
+        )
     eff_backend = _resolve_backend(backend)
     eff_device = None if device is None else (str(device).strip() or None)
     pnames = list(param_names) if param_names is not None else list(getattr(prior, "names", []))
@@ -2393,6 +2555,7 @@ def sample_prior_predictive(
         simulation_length=simulation_length,
         monitors=monitors,
         nan_fill_value=eff_fill,
+        simulator_output=eff_sim_out,
     )
     return _validate_and_warn_bank(
         bank, warn_invalid_rate=warn_invalid_rate, min_valid=min_valid

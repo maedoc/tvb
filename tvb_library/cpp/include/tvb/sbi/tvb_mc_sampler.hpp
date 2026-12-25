@@ -1064,8 +1064,8 @@ class MonteCarloSweepRunner {
             const auto &fo = slot_fvec[fi];
             const int64_t d_f =
                 mc_detail::feature_output_slice_dim(fo, sp.voi_indices);
-            if (fo.is_stft_tokens && out.stft_token_shape.second == 0 &&
-                fo.n_tokens > 0 && d_f > 0) {
+            if (fo.is_stft_tokens && fo.n_windows <= 1 &&
+                out.stft_token_shape.second == 0 && fo.n_tokens > 0 && d_f > 0) {
               const int64_t denom =
                   static_cast<int64_t>(std::max(1, fo.n_windows)) *
                   static_cast<int64_t>(std::max(1, fo.n_tokens));

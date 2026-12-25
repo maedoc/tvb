@@ -58,9 +58,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let v_cc: f32 = ((((v_G) * (v_J_N))) * (v_Coupling_Term));
     let v_jnSe: f32 = ((v_J_N) * (v_S_e));
     let v_x_e: f32 = ((((v_a_e) * (((((((((((v_w_p) * (v_jnSe))) - (((v_J_i) * (v_S_i))))) + (((v_W_e) * (v_I_o))))) + (v_cc))) + (v_I_ext))))) - (v_b_e));
-    let v_H_e: f32 = ((v_x_e) / ((-tvb_expm1_f((((-(v_d_e))) * (v_x_e))))));
+    let v_H_e: f32 = select(((v_x_e) / ((-tvb_expm1_f((((-(v_d_e))) * (v_x_e)))))), ((((1.0) / (v_d_e))) + (((0.5) * (v_x_e)))), ((abs(((v_d_e) * (v_x_e)))) < (9.999999747378752e-06)));
     let v_x_i: f32 = ((((v_a_i) * (((((((v_jnSe) - (v_S_i))) + (((v_W_i) * (v_I_o))))) + (((v_lamda) * (v_cc))))))) - (v_b_i));
-    let v_H_i: f32 = ((v_x_i) / ((-tvb_expm1_f((((-(v_d_i))) * (v_x_i))))));
+    let v_H_i: f32 = select(((v_x_i) / ((-tvb_expm1_f((((-(v_d_i))) * (v_x_i)))))), ((((1.0) / (v_d_i))) + (((0.5) * (v_x_i)))), ((abs(((v_d_i) * (v_x_i)))) < (9.999999747378752e-06)));
     sim_store_f32(dx_base + 0u * stride_sv + nb, (((-(((v_S_e) / (v_tau_e))))) + (((((((1.0) - (v_S_e))) * (v_H_e))) * (v_gamma_e)))));
     sim_store_f32(dx_base + 1u * stride_sv + nb, (((-(((v_S_i) / (v_tau_i))))) + (((v_H_i) * (v_gamma_i)))));
   }

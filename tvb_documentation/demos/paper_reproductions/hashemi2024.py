@@ -167,7 +167,7 @@ def _build_mpr_net(
             cv=1.0,
             dt=dt,
             scale=scale,
-            coupling=coupling.Linear(),
+            coupling=coupling.Difference(),
         )
     ]
     return mosaic.NetworkSet(subnets=[sn]).configure()
@@ -177,42 +177,69 @@ def run_mpr_homogeneous_sbi(
     data: dict[str, Any],
     n_train: int = 3600,
     n_cal: int = 400,
-    n_steps: int = 30000,
+    n_steps: int = 100000,
     epochs: int = 90,
 ) -> dict[str, Any]:
-    """Infer 4D (G, J, eta, Delta) via stable dt=0.02 Vulkan MPR sweep & show Fig. 4 ridges."""
+    """Infer 4D (G, J, eta, Delta) via compact 15-feature Vulkan MPR sweep & show Fig. 4 ridges."""
     dev_id, dev_name = detect_vulkan_device()
-    dt = 0.02  # cuts invalid_rate from 28.9% (dt=0.1) to ~1.5%!
-    net = _build_mpr_net(data["weights_max"], scale=1.2, dt=dt, nsig=[0.002, 0.002])
+    dt = 0.02  # 100,000 steps = 2000 ms (1800 ms post-burn-in)
+    nsig_v = 0.015  # Paper Eq. (2): sigma^2 = 2 * nsig_v = 0.03 (sigma = 0.173) injected ONLY into v_dot
+    net = _build_mpr_net(data["weights_max"], scale=1.2, dt=dt, nsig=[0.0, nsig_v])
     params = ["coupling_scale", "mpr.J", "mpr.eta", "mpr.Delta"]
     # Demo-scaled 4D prior vs paper (G:[0,1], J:[1,30], eta:[-6,-3.5], Delta:[0.1,2]).
     prior = BoxUniform([0.05, 8.0, -5.8, 0.25], [2.5, 22.0, -3.7, 1.6])
     theta_target = np.array([1.20, 14.5, -4.6, 0.70])
-    period = 5.0
-    burn_in_ms = 50.0
-    feature_names = ["mean", "std", "skewness", "kurtosis", "average_power", "fc_summary"]
+    period = 10.0
+    burn_in_ms = 200.0
+    # Compact global mean/std spatio-temporal features (10) + unreduced 84x84 fc_summary (5)
+    # = 15 features total (vs 425 raw node-wise features). fc_summary MUST run without
+    # spatial_reduction="mean_std" (otherwise effective_spatial_count=2 collapses FC to a 2x2
+    # corr(mean_t, std_t) with three dead zero columns).
+    st_feature_names = ["mean", "std", "skewness", "kurtosis", "average_power"]
+    feature_names = st_feature_names + ["fc_summary"]
     fs_hz = 1000.0 / period
-    fp = FeaturePipeline(feature_names, voi_indices=[0], burn_in_ms=burn_in_ms, fs=fs_hz)
+    fp_st = FeaturePipeline(
+        st_feature_names, voi_indices=[0], burn_in_ms=burn_in_ms, fs=fs_hz, spatial_reduction="mean_std"
+    )
     fp_fc = FeaturePipeline(["fc_summary"], voi_indices=[0], burn_in_ms=burn_in_ms, fs=fs_hz)
     mon = [monitors.TemporalAverage(period=period)]
 
     n_requested = n_train + n_cal
     t0 = time.perf_counter()
-    bank = sample_prior_predictive(
-        net, prior, param_names=params, feature_pipeline=fp,
-        n_sims=n_requested, seed=10, n_steps=n_steps, device=dev_id, monitors=mon,
+    bank_st = sample_prior_predictive(
+        net, prior, param_names=params, feature_pipeline=fp_st,
+        n_sims=n_requested, seed=10, noise_seed=1337, n_steps=n_steps,
+        device=dev_id, monitors=mon, discard_invalid=False,
+    )
+    bank_fc = sample_prior_predictive(
+        net, prior, param_names=params, feature_pipeline=fp_fc,
+        n_sims=n_requested, seed=10, noise_seed=1337, n_steps=n_steps,
+        device=dev_id, monitors=mon, discard_invalid=False,
     )
     t_sim = time.perf_counter() - t0
 
-    # Derive and verify exact fc_summary slice width from FeaturePipeline.
+    if not np.allclose(bank_st.theta, bank_fc.theta, atol=1e-6, rtol=1e-6):
+        raise RuntimeError("Mismatch between spatio-temporal and FC prior draws.")
     n_fc_cols = 5
-    probe_fc = fp_fc.transform(np.zeros((1, 20, 1, data["n_nodes"], 1)))
-    if probe_fc.shape[-1] != n_fc_cols:
-        raise ValueError(f"Expected fc_summary width {n_fc_cols}, got {probe_fc.shape[-1]}")
+    if bank_fc.features.shape[-1] != n_fc_cols:
+        raise ValueError(f"Expected fc_summary width {n_fc_cols}, got {bank_fc.features.shape[-1]}")
 
-    n_tr = min(n_train, int(0.85 * int(bank.n_valid)))
-    th_tr, x_tr = bank.theta[:n_tr], bank.features[:n_tr]
-    th_cal, x_cal = bank.theta[n_tr:], bank.features[n_tr:]
+    valid_mask = np.asarray(bank_st.valid_mask, dtype=bool) & np.asarray(bank_fc.valid_mask, dtype=bool)
+    all_theta = np.asarray(bank_st.theta, dtype=np.float32)[valid_mask]
+    all_features = np.concatenate(
+        [
+            np.asarray(bank_st.features, dtype=np.float32)[valid_mask],
+            np.asarray(bank_fc.features, dtype=np.float32)[valid_mask],
+        ],
+        axis=1,
+    )
+    n_valid = int(np.sum(valid_mask))
+    valid_rate = float(n_valid) / max(n_requested, 1)
+    invalid_rate = 1.0 - valid_rate
+
+    n_tr = min(n_train, int(0.85 * n_valid))
+    th_tr, x_tr = all_theta[:n_tr], all_features[:n_tr]
+    th_cal, x_cal = all_theta[n_tr:], all_features[n_tr:]
     dists = np.linalg.norm(
         (th_cal - theta_target[None, :]) / (prior.std[None, :] + 1e-8), axis=1
     )
@@ -271,14 +298,17 @@ def run_mpr_homogeneous_sbi(
         "ts_pred": ts_pred,
         "dt": dt,
         "period": period,
+        "nsig": [0.0, nsig_v],
+        "post_ms": int(round(n_steps * dt - burn_in_ms)),
+        "n_features": int(x_tr.shape[1]),
         "fc_obs": _compute_fc(ts_obs),
         "fc_pred": _compute_fc(ts_pred),
         "fcd_obs": _compute_fcd(ts_obs, win=win, step=step),
         "fcd_pred": _compute_fcd(ts_pred, win=win, step=step),
         "n_requested": n_requested,
-        "n_valid": int(bank.n_valid),
-        "valid_rate": float(bank.valid_rate),
-        "invalid_rate": float(bank.invalid_rate),
+        "n_valid": n_valid,
+        "valid_rate": valid_rate,
+        "invalid_rate": invalid_rate,
         "n_train_actual": int(n_tr),
         "t_sim": t_sim,
     }
@@ -484,16 +514,17 @@ def plot_mpr_fig4_repro(mpr: dict[str, Any]) -> plt.Figure:
             ax2.set(xticks=[], yticks=[])
 
     t = np.arange(mpr["ts_obs"].shape[0]) * mpr["period"]
+    post_ms = int(mpr.get("post_ms", round(mpr["ts_obs"].shape[0] * mpr["period"])))
     ax_tr = fig.add_subplot(gs[1, 0])
     for r in range(3):
         sig = mpr["ts_obs"][:, r * 20]
         ax_tr.plot(t, sig - sig.mean() + r * 0.04, color="#2ca02c", lw=0.9)
-    ax_tr.set(title="Observed (550 ms)", ylabel="r [a.u.]", yticks=[], xticks=[])
+    ax_tr.set(title=f"Observed ({post_ms} ms)", ylabel="r [a.u.]", yticks=[], xticks=[])
     ax_pr = fig.add_subplot(gs[2, 0])
     for r in range(3):
         sig = mpr["ts_pred"][:, r * 20]
         ax_pr.plot(t, sig - sig.mean() + r * 0.04, color="#d62728", lw=0.9)
-    ax_pr.set(title="Predicted (550 ms)", ylabel="r [a.u.]", yticks=[], xlabel="t [ms]")
+    ax_pr.set(title=f"Predicted ({post_ms} ms)", ylabel="r [a.u.]", yticks=[], xlabel="t [ms]")
     ax_fc = fig.add_subplot(gs[3, 0])
     im_fc = _split_matrix(ax_fc, mpr["fc_obs"], mpr["fc_pred"], "FC (obs/pred)", "", vmin=-0.15, vmax=0.45)
     plt.colorbar(im_fc, ax=ax_fc, fraction=0.046, pad=0.04)
@@ -501,7 +532,7 @@ def plot_mpr_fig4_repro(mpr: dict[str, Any]) -> plt.Figure:
     im_fcd = _split_matrix(ax_fcd, mpr["fcd_obs"], mpr["fcd_pred"], "FCD (obs/pred)", "", vmin=0.0, vmax=0.5)
     plt.colorbar(im_fcd, ax=ax_fcd, fraction=0.046, pad=0.04)
     fig.suptitle(
-        f"Hashemi et al. (2024) Fig. 4 — MPR 550 ms Neural-Rate Proxy ({mpr['device_name']}, dt={mpr['dt']} ms)",
+        f"Hashemi et al. (2024) Fig. 4 — MPR {post_ms} ms ({mpr.get('n_features', 15)} feat., {mpr['device_name']}, dt={mpr['dt']} ms)",
         fontsize=11.0,
     )
     fig.subplots_adjust(left=0.06, right=0.97, top=0.92, bottom=0.08)

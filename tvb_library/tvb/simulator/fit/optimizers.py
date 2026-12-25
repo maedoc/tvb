@@ -140,6 +140,8 @@ def _run_cpp_lbfgs(
     maxit: int,
     t0: float,
 ) -> Optional[FitResult]:
+    if maxit <= 0:
+        return None
     cpp_bundle = _try_cpp_z_posterior(problem, init_z)
     if cpp_bundle is None:
         return None
@@ -470,16 +472,54 @@ class ScipyOptimizer(ReprHTMLMixin):
         t0 = time.perf_counter()
         init_z = _resolve_init_z(problem, z0)
         maxit = int(n_steps) if n_steps is not None else self.maxiter
+        if maxit < 0:
+            raise ValueError(f"n_steps must be >= 0, got {maxit}")
         history_loss: List[float] = []
         history_gnorm: List[float] = []
         cb_iter = 0
 
-        if self.method == "least_squares":
-            frozen = set(getattr(problem, "frozen_indices", ()))
-            active = np.array([i for i in range(init_z.size) if i not in frozen], dtype=np.intp)
-            if active.size == 0:
+        frozen = set(getattr(problem, "frozen_indices", ()))
+        active = np.array([i for i in range(init_z.size) if i not in frozen], dtype=np.intp)
+        if active.size == 0:
+            if self.method == "least_squares":
                 raise ValueError("All parameters are frozen; nothing to optimize")
+            ev0 = problem.evaluate(init_z, compute_grad=False)
+            history_loss.append(float(ev0.loss))
+            return FitResult(
+                params=problem.params_dict(init_z),
+                theta=ev0.theta,
+                z=init_z.copy(),
+                loss=ev0.loss,
+                data_loss=ev0.data_loss,
+                prior_loss=ev0.prior_loss,
+                success=True,
+                n_iter=0,
+                message="All parameters frozen",
+                history_loss=history_loss,
+                history_grad_norm=[0.0],
+                outputs=ev0.outputs,
+                elapsed_seconds=time.perf_counter() - t0,
+            )
 
+        if maxit == 0:
+            ev0 = problem.evaluate(init_z, compute_grad=False)
+            return FitResult(
+                params=problem.params_dict(init_z),
+                theta=ev0.theta,
+                z=init_z.copy(),
+                loss=ev0.loss,
+                data_loss=ev0.data_loss,
+                prior_loss=ev0.prior_loss,
+                success=False,
+                n_iter=0,
+                message="n_steps=0",
+                history_loss=[float(ev0.loss)] if np.isfinite(ev0.loss) else [],
+                history_grad_norm=[],
+                outputs=ev0.outputs,
+                elapsed_seconds=time.perf_counter() - t0,
+            )
+
+        if self.method == "least_squares":
             if residual_fn is None and getattr(problem, "priors", ()):
                 raise ValueError(
                     "ScipyOptimizer('least_squares') does not include priors without explicit "
@@ -598,6 +638,10 @@ class ScipyOptimizer(ReprHTMLMixin):
                     raise ValueError(
                         f"ScipyOptimizer('least_squares') requires TrajectoryTarget with loss='mse', got {tgt.loss!r}"
                     )
+                if not np.isfinite(float(tgt.weight)) or float(tgt.weight) < 0.0:
+                    raise ValueError(
+                        f"least_squares requires finite non-negative target weights, got {tgt.weight!r}"
+                    )
 
                 def _res(z_sub):
                     nonlocal cb_iter
@@ -659,27 +703,6 @@ class ScipyOptimizer(ReprHTMLMixin):
                 history_loss=history_loss,
                 history_grad_norm=history_gnorm,
                 outputs=ev.outputs,
-                elapsed_seconds=time.perf_counter() - t0,
-            )
-
-        frozen = set(getattr(problem, "frozen_indices", ()))
-        active = np.array([i for i in range(init_z.size) if i not in frozen], dtype=np.intp)
-        if active.size == 0:
-            ev0 = problem.evaluate(init_z, compute_grad=False)
-            history_loss.append(float(ev0.loss))
-            return FitResult(
-                params=problem.params_dict(init_z),
-                theta=ev0.theta,
-                z=init_z.copy(),
-                loss=ev0.loss,
-                data_loss=ev0.data_loss,
-                prior_loss=ev0.prior_loss,
-                success=True,
-                n_iter=0,
-                message="All parameters frozen",
-                history_loss=history_loss,
-                history_grad_norm=[0.0],
-                outputs=ev0.outputs,
                 elapsed_seconds=time.perf_counter() - t0,
             )
 
@@ -911,7 +934,11 @@ def _run_adaptive_loop(
 
         frozen = set(getattr(problem, "frozen_indices", ()))
         if _should_early_stop(history_loss, tol, ev.grad_z, frozen):
-            history_gnorm.append(0.0)
+            g_chk = np.asarray(ev.grad_z, dtype=np.float64)
+            if frozen:
+                g_chk = g_chk.copy()
+                g_chk[list(frozen)] = 0.0
+            history_gnorm.append(float(np.linalg.norm(g_chk)))
             break
 
         g_eff, gnorm = _clip_and_mask_grad(ev.grad_z, frozen, max_grad_norm)

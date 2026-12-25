@@ -31,17 +31,62 @@ fn main(
     for (var r: u32 = gid.x; r < total; r += step_g) {
       let b = r * cols;
       let valid_cols = select(cols, min((r % sq) + 1u, cols), causal);
-      var mx: f32 = sc * S(ox_or_oy + b);
-      for (var c: u32 = 1u; c < valid_cols; c += 1u) {
-        mx = max(mx, sc * S(ox_or_oy + b + c));
+      if (valid_cols == 0u) {
+        for (var c: u32 = 0u; c < cols; c += 1u) {
+          W(oy_or_ody + b + c, 0.0);
+        }
+        continue;
       }
-      var s: f32 = 0.0;
+      var mx: f32 = F(0xFF800000u);
+      var has_nan = false;
       for (var c: u32 = 0u; c < valid_cols; c += 1u) {
-        s += exp(sc * S(ox_or_oy + b + c) - mx);
+        let v = sc * S(ox_or_oy + b + c);
+        if (dl_isnan(v)) {
+          mx = v;
+          has_nan = true;
+          break;
+        }
+        if (v > mx) {
+          mx = v;
+        }
       }
-      let inv_s = 1.0 / s;
-      for (var c: u32 = 0u; c < valid_cols; c += 1u) {
-        W(oy_or_ody + b + c, exp(sc * S(ox_or_oy + b + c) - mx) * inv_s);
+      if (has_nan) {
+        for (var c: u32 = 0u; c < valid_cols; c += 1u) {
+          W(oy_or_ody + b + c, mx);
+        }
+      } else if (dl_is_neginf(mx)) {
+        let uni = 1.0 / f32(valid_cols);
+        for (var c: u32 = 0u; c < valid_cols; c += 1u) {
+          W(oy_or_ody + b + c, uni);
+        }
+      } else if (dl_is_posinf(mx)) {
+        var n_inf: u32 = 0u;
+        for (var c: u32 = 0u; c < valid_cols; c += 1u) {
+          if (dl_is_posinf(sc * S(ox_or_oy + b + c))) {
+            n_inf += 1u;
+          }
+        }
+        let w = 1.0 / f32(max(1u, n_inf));
+        for (var c: u32 = 0u; c < valid_cols; c += 1u) {
+          let is_pinf = dl_is_posinf(sc * S(ox_or_oy + b + c));
+          W(oy_or_ody + b + c, select(0.0, w, is_pinf));
+        }
+      } else {
+        var s: f32 = 0.0;
+        for (var c: u32 = 0u; c < valid_cols; c += 1u) {
+          s += exp(sc * S(ox_or_oy + b + c) - mx);
+        }
+        if (!(s > 0.0) || !dl_isfinite(s)) {
+          let uni = 1.0 / f32(valid_cols);
+          for (var c: u32 = 0u; c < valid_cols; c += 1u) {
+            W(oy_or_ody + b + c, uni);
+          }
+        } else {
+          let inv_s = 1.0 / s;
+          for (var c: u32 = 0u; c < valid_cols; c += 1u) {
+            W(oy_or_ody + b + c, exp(sc * S(ox_or_oy + b + c) - mx) * inv_s);
+          }
+        }
       }
       for (var c: u32 = valid_cols; c < cols; c += 1u) {
         W(oy_or_ody + b + c, 0.0);

@@ -33,8 +33,8 @@
 # where three distinct **molecular parameters** push the network from asynchronous-irregular (AI)
 # wakefulness into synchronized UP–DOWN slow-wave oscillations:
 # - **NREM sleep (low ACh)**: elevated spike-frequency adaptation $b_e = 5 \to 120\text{ pA}$.
-# - **Propofol (GABA$_A$ agonist)**: prolonged inhibitory synaptic decay $\tau_i = 5.0 \to 7.5\text{ ms}$ (with $b_e = 40\text{ pA}$, within `parameter_M_Berlin_new.py` background range).
-# - **Ketamine (NMDA antagonist)**: shortened excitatory synaptic decay $\tau_e = 5.0 \to 3.75\text{ ms}$ (at $b_e = 5\text{ pA}$).
+# - **Propofol (GABA$_A$ agonist)**: prolonged inhibitory synaptic decay $\tau_i = 5.0 \to 7.0\text{ ms}$ (with $b_e = 30\text{ pA}$, matching paper Figs. 4b/5b/6a).
+# - **Ketamine (NMDA antagonist)**: shortened excitatory synaptic decay $\tau_e = 5.0 \to 3.75\text{ ms}$ (with $b_e = 30\text{ pA}$, matching paper Figs. 4b/5b/6a).
 #
 # **TVB Unit Conversions**: Rates are in kHz (`E * 1e3` gives Hz), time constants and `dt` are in ms,
 # tract lengths are in mm with conduction velocity `cv = 4.0` m/s (= mm/ms), and `QL_20120814`
@@ -45,9 +45,9 @@
 # |---|---|---|
 # | Single-cell → mean-field fit | Brian2/NEST AdEx spiking networks | Pre-fitted `P_e`, `P_i` coefficients from `parameter_M_Berlin_new.py` |
 # | Connectome | 68-region `QL_20120814` (Zenodo `15035287`) | Exact same 68-region `QL_20120814` connectome |
-# | Molecular states | Wake, NREM ($b_e$), propofol ($\tau_i$), ketamine ($\tau_e$, 3.75 ms w/ adjusted drive) | Wake, NREM ($b_e=120$), propofol ($\tau_i=7.5, b_e=40$), ketamine ($\tau_e=3.75, b_e=5$) |
+# | Molecular states | Wake, NREM ($b_e=120$), propofol ($\tau_i=7.0, b_e=30$), ketamine ($\tau_e=3.75, b_e=30$) | Exact same parameters (Figs. 4b/5b/6a) |
 # | Phase diagrams | Fine 2D grids (`b_thresh_tau_i.npy`, `b_thresh_tau_e.npy`) | C++ `nb.sweep` grids overlaid with Zenodo precomputed $b_{\mathrm{crit}}$ curves |
-# | Perturbational complexity | PCI (`pci_v2.py`, 40 trials, `StimuliRegion`) | Trial-averaged evoked response (`n=16`, PFP-filtered, true pre-stim spontaneous baseline) + `complexity.compute_pcist` & `compute_lzc` |
+# | Perturbational complexity | PCI (`pci_v2.py`, 40 trials, `StimuliRegion`) | Trial-averaged evoked response (`n=24`, `amp=0.0015 kHz/ms`, `width=40 ms`, PFP- & truncation-checked, plus matched `amp=0` sham control) + null-calibrated `complexity.compute_pcist` & `compute_lzc` |
 
 # %% [markdown]
 # ## 1. Load the Zenodo `QL_20120814` Connectome & Precomputed Bifurcation Curves
@@ -137,18 +137,18 @@ ctx_sn = Subnetwork(
 ctx_sn.projections = [
     intra(ctx_sn, "E", "E", weights=w_norm, lengths=lengths_mm, cv=4.0, coupling=Linear(a=np.array([0.3])))
 ]
-sim_wake = Simulator(nets=NetworkSet(subnets=[ctx_sn]).configure(), simulation_length=6000.0, backend="cpp").configure()
+sim_wake = Simulator(nets=NetworkSet(subnets=[ctx_sn]).configure(), simulation_length=7200.0, backend="cpp").configure()
 sim_wake.run(initial_conditions=[s25.default_initial_conditions(n_nodes)])
 t_w, y_w = sim_wake.local_results["ctx"][0]
-e_wake_hz = np.asarray(y_w[t_w >= 1000.0, 0, :, 0], dtype=np.float64) * 1e3
+e_wake_hz = np.asarray(y_w[t_w >= 2200.0, 0, :, 0], dtype=np.float64) * 1e3
 print(f"Explicit wake run backend: {sim_wake.backend} | shape: {e_wake_hz.shape} | mean rate: {e_wake_hz.mean():.2f} Hz")
 
-# Run all 4 molecular conditions with matched seed & duration (reuse explicit wake trace for reporting)
+# Run all 4 molecular conditions (2.2 s burn-in clears the ~1.5 s W_e=100 pA startup silence)
 state_results = {}
 for idx, name in enumerate(s25.STATE_ORDER):
     sr = s25.simulate_molecular_state(
         w_norm, w_raw, lengths_mm, s25.STATE_CONFIGS[name],
-        sim_ms=6000.0, burn_in_ms=1000.0, dt_ms=0.25, monitor_period_ms=5.0, seed=42 + idx,
+        sim_ms=7200.0, burn_in_ms=2200.0, dt_ms=0.25, monitor_period_ms=5.0, seed=42 + idx,
     )
     state_results[name] = sr
     print(
@@ -176,10 +176,10 @@ tau_i_grid = np.linspace(3.5, 7.5, 6)
 tau_e_grid = np.linspace(3.6, 6.2, 6)
 
 sweep_i = s25.run_bifurcation_sweep(
-    w_norm, lengths_mm, b_grid, tau_i_grid, sweep_param="tau_i", sim_ms=2500.0, burn_in_ms=500.0, seed=42
+    w_norm, lengths_mm, b_grid, tau_i_grid, sweep_param="tau_i", sim_ms=4200.0, burn_in_ms=2200.0, seed=42
 )
 sweep_e = s25.run_bifurcation_sweep(
-    w_norm, lengths_mm, b_grid, tau_e_grid, sweep_param="tau_e", sim_ms=2500.0, burn_in_ms=500.0, seed=42
+    w_norm, lengths_mm, b_grid, tau_e_grid, sweep_param="tau_e", sim_ms=4200.0, burn_in_ms=2200.0, seed=42
 )
 print(
     f"Sweep (b_e x tau_i): CV range [{sweep_i['slow_wave_cv'].min():.2f}, {sweep_i['slow_wave_cv'].max():.2f}] | "
@@ -191,31 +191,59 @@ plt.show()
 # %% [markdown]
 # ## 4. Structure–Function Coupling, PSD & Evoked PCI-st (Figs. 5–6)
 #
-# Finally, we deliver a focal excitatory pulse to four cortical nodes and measure the evoked
-# whole-brain complexity with `tvb.analyzers.complexity.compute_pcist` across wake, NREM,
-# propofol, and ketamine, alongside mean Welch PSDs (`spectral.compute_welch_psd`) and SC–FC coupling.
+# Finally, we deliver a continuous focal excitatory pulse (`mosaic.pulse_stim`, `amp=0.0015 kHz/ms`,
+# `width=40 ms`, preserving the full 68-node delay ring buffer with randomized `W_e` IC and
+# `pre_ms_k = 2400 + 36*(k%8)` ms staggered on exact multiples of `monitor_period_ms=4.0 ms` with
+# `sim_len` padded by `+4.0 ms`) to four cortical nodes across `n=24` trials, alongside a matched
+# zero-stimulus sham control (`stim_amp=0.0`). We measure evoked complexity with null-calibrated
+# `tvb.analyzers.complexity.compute_pcist` (which collapses spontaneous/sham noise to `0.00`) and
+# `compute_lzc`, together with mean Welch PSDs (`spectral.compute_welch_psd`) and SC–FC coupling.
 
 # %%
-pci_results = s25.run_pci_protocol(w_norm, lengths_mm, stim_nodes=[2, 3, 36, 37], n_seeds=16, seed=42)
+pci_results = s25.run_pci_protocol(
+    w_norm, lengths_mm, stim_nodes=[2, 3, 36, 37],
+    stim_amp_khz_per_ms=0.0015, pulse_width_ms=40.0, n_seeds=24, seed=42,
+)
+sham_results = s25.run_pci_protocol(
+    w_norm, lengths_mm, stim_nodes=[2, 3, 36, 37],
+    stim_amp_khz_per_ms=0.0, pulse_width_ms=40.0, n_seeds=24, seed=42,
+)
+print("Evoked (amp=0.0015 kHz/ms, width=40 ms, n=24):")
 for name in s25.STATE_ORDER:
     pr = pci_results[name]
     print(
-        f"  {name:9s} | n={pr['n_valid']:2d} (pfp={pr['n_pfp']}) | base_RMS={pr['base_rms']:.3f} | resp_RMS={pr['resp_rms']:.3f} "
+        f"  {name:9s} | n={pr['n_valid']:2d} (pfp={pr['n_pfp']}, trunc={pr['n_trunc']}) | "
+        f"base_RMS={pr['base_rms']:.3f} | resp_RMS={pr['resp_rms']:.3f} "
         f"| PCI-st={pr['pci_st']:6.2f} | evoked LZC={pr['evoked_lzc']:.3f}"
     )
+print("Sham control (amp=0.0, n=24):")
+for name in s25.STATE_ORDER:
+    sr = sham_results[name]
+    print(
+        f"  {name:9s} | n={sr['n_valid']:2d} (pfp={sr['n_pfp']}, trunc={sr['n_trunc']}) | "
+        f"base_RMS={sr['base_rms']:.3f} | resp_RMS={sr['resp_rms']:.3f} "
+        f"| PCI-st={sr['pci_st']:6.2f} | evoked LZC={sr['evoked_lzc']:.3f}"
+    )
+assert sham_results["wake"]["pci_st"] < pci_results["wake"]["pci_st"], "Wake evoked PCI-st must exceed sham."
+assert all(pci_results[k]["n_trunc"] == 0 and sham_results[k]["n_trunc"] == 0 for k in s25.STATE_ORDER)
 
-fig_summary = s25.plot_sc_fc_and_pci(state_results, pci_results)
+fig_summary = s25.plot_sc_fc_and_pci(state_results, pci_results, sham_results=sham_results)
 plt.show()
 
 # %% [markdown]
 # ## Key Takeaways
 # - Stock `models.ZerlautAdaptationSecondOrder` (with `a_e = a_i = 0.0 nS` matching Zenodo `parameter_M_Berlin_new.py`)
-#   reproduces the central finding of Sacha et al. (2025) on `QL_20120814`: adaptation $b_e$, GABA$_A$ decay $\tau_i$,
-#   and excitatory decay $\tau_e$ all drive the transition from steady AI wakefulness to slow-wave UP–DOWN dynamics.
+#   reproduces the central finding of Sacha et al. (2025) on `QL_20120814`: matching Figs. 4b/5b/6a (`b_e = 30 pA` for both
+#   Propofol `τ_i = 7.0 ms` and Ketamine `τ_e = 3.75 ms`, `b_e = 120 pA` for NREM), all three molecular shifts drive steady AI
+#   wakefulness (`CV = 0.01`, `LZC = 0.71`) into slow-wave UP–DOWN dynamics (`CV = 0.81–1.50`, `LZC = 0.15–0.34`).
 #   (In `QL_20120814`, low-degree nodes `30` `middletemporal_L` and `64` `temporalpole_L` form faint dark raster bands.)
-# - In the short `2.0 s` post-burn-in bifurcation sweeps, CV rises sharply near the precomputed $b_{\mathrm{crit}}$
-#   boundary, but drops back down in the upper-right quadrant (`tau_i >= 6.8 ms, b_e >= 60 pA`) due to quiescent
-#   DOWN-state trapping / cycle periods exceeding `2.0 s`.
-# - Trial-averaged (`n=16`, PFP-filtered) evoked responses referenced to the **true spontaneous pre-stimulus baseline**
-#   (matching Comolatti et al., 2019, without zero-padding or arbitrary measurement-noise floors) correctly yield high
-#   `PCI-st` in AI Wakefulness and strongly reduced `PCI-st` in NREM, Propofol, and Ketamine (exact values printed above).
+# - Using `burn_in_ms = 2200.0` (`sim_ms = 4200.0`, `2.0 s` post-burn-in window) in both bifurcation sweeps removes the
+#   `W_e = 100 pA` startup-silence artifact (previously inflating `CV` to `3.26` at `τ_e = 3.6 ms, b_e = 0`). High-CV bands
+#   at `τ_e = 3.6 ms, b_e ≥ 20` reflect near-silent DOWN-state trapping (`mean ≈ 0.01 Hz`) and `τ_i ≥ 6.8 ms` cycles exceeding `2.0 s`.
+# - **Disclosed Fig. 5b / Fig. 6a demo-scale caveats**: Single-seed `5 s` raw firing-rate FC (no Balloon-Windkessel BOLD)
+#   yields `SC–FC` ordering `ketamine (+0.587) > nrem (+0.524) > propofol (+0.374) > wake (+0.318)`, differing from paper
+#   Fig. 5b BOLD FC (`Propofol & NREM >> Wake ~ Ketamine`). In the `n=24` `PCI-st` protocol (`amp=0.0015 kHz/ms`,
+#   `width=40 ms`, `trunc=0` on all conditions, PFP counts separated from truncation), **null-calibrated `compute_pcist`
+#   collapses the matched `amp=0.0` sham control to `0.00` in every state**. Under real stimulation, **Wake** shows a clear
+#   evoked deflection above baseline (`resp_RMS = 0.190` vs `base_RMS = 0.094`, `2.0×`) yielding `PCI-st = 8.19` (`>> sham 0.00`),
+#   while **Propofol** collapses to `2.05` and **NREM** (`pfp=1`) and **Ketamine** collapse to `0.00` (exact values printed above).

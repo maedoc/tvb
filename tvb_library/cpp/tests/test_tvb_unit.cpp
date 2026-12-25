@@ -711,23 +711,23 @@ TEST(numpy_mt19937_golden_state_ou_and_philox_subnet) {
     const double dt = 0.5;
     const double ntau = 10.0;
     const double E = std::exp(-dt / ntau);
-    const double sqrt_1_E2 = std::sqrt(1.0 - E * E);
-    const double dt_sqrt_lambda = dt * std::sqrt(1.0 / ntau);
+    const double sqrt_1_E2 = std::sqrt(std::max(0.0, -std::expm1(-2.0 * dt / ntau)));
+    const double dt_sqrt_lambda = dt * std::sqrt(0.5 / ntau);
     CHECK_NEAR(E, 0x1.e7078b0a726a6p-1, 1e-15);
-    CHECK_NEAR(sqrt_1_E2, 0x1.3be350f5bc224p-2, 1e-15);
-    CHECK_NEAR(dt_sqrt_lambda, 0x1.43d136248490fp-3, 1e-15);
+    CHECK_NEAR(sqrt_1_E2, 0x1.3be350f5bc226p-2, 1e-15);
+    CHECK_NEAR(dt_sqrt_lambda, 0x1.c9f25c5bfedd9p-4, 1e-15);
 
     tvb::NumPyMT19937 mt(42u);
     double eta[6] = {};
     mt.fill_normals_f64(eta, 6);
 
     const double expected_steps[3][6] = {
-        {0x1.36c06f7b0a4a8p-3, 0x1.1093e641c604cp-6, 0x1.3136c0319dd12p-4,
-         0x1.05aa01d528189p-2, -0x1.d9aaf30affeb0p-5, -0x1.da9245844b34dp-5},
-        {0x1.3fc4320372dcap-3, -0x1.3d6c8265b0915p-4, -0x1.b246888d71ccbp-7,
-         0x1.b9a30788d5f53p-3, -0x1.aba1c4eded8d7p-4, -0x1.45dcc5e6a3345p-5},
-        {0x1.aaeec74b0725ap-4, -0x1.240cd12fa4bbap-3, 0x1.e25b095b8146ep-5,
-         0x1.8d8b69c3b678bp-3, -0x1.8948f116409ecp-4, -0x1.b7a0dddb5fab3p-4},
+        {0x1.b7782216fb53fp-4, 0x1.817bae1faa392p-7, 0x1.afa339660b343p-5,
+         0x1.720c8512795ecp-3, -0x1.4eef06800331dp-5, -0x1.4f929848d1928p-5},
+        {0x1.c437cc6abfdd6p-4, -0x1.c0e7b6e4c348cp-5, -0x1.331444374337bp-7,
+         0x1.3848ce6f481a5p-3, -0x1.2e61a504ad38bp-4, -0x1.ccd6c9e3c3c56p-6},
+        {0x1.2de3143a7eacep-4, -0x1.9d056b1ad4c6cp-4, 0x1.5513b14830a76p-5,
+         0x1.191b41a11342fp-3, -0x1.16182d3896470p-4, -0x1.36dd3d0686ce5p-4},
     };
     double draw[6] = {};
     for (int step = 0; step < 3; ++step) {
@@ -2437,6 +2437,34 @@ TEST(compensated_add_f32_large_cancellation_and_flush) {
                                  -std::numeric_limits<float>::infinity());
   CHECK(std::isnan(s_inf));
   CHECK(c_inf == 0.0f);
+
+  // P3-BUG-V1-07: large cancellation/re-association near FLT_MAX and non-finite propagation.
+  {
+    float s = 3e38f, c = -2e38f;
+    tvb::math::compensated_add_f32(s, c, 1e38f);
+    CHECK(std::isfinite(s) && std::isfinite(c));
+    CHECK_NEAR(static_cast<double>(s) + static_cast<double>(c), 2e38, 1e32);
+
+    float s2 = std::numeric_limits<float>::max(), c2 = -1e38f;
+    tvb::math::compensated_add_f32(s2, c2, 1e38f);
+    CHECK(std::isfinite(s2) && std::isfinite(c2));
+    CHECK_NEAR(static_cast<double>(s2) + static_cast<double>(c2),
+               static_cast<double>(std::numeric_limits<float>::max()), 1e32);
+
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    float s3 = 1.0f, c3 = pinf;
+    tvb::math::compensated_add_f32(s3, c3, -pinf);
+    CHECK(std::isnan(s3));
+
+    float s4 = 1.0f, c4 = -pinf;
+    tvb::math::compensated_add_f32(s4, c4, pinf);
+    CHECK(std::isnan(s4));
+
+    float s5 = 3e38f, c5 = qnan;
+    tvb::math::compensated_add_f32(s5, c5, 1e38f);
+    CHECK(std::isnan(s5));
+  }
 }
 
 TEST(dual_pow_inf_atan2_and_hypot_edge_cases) {

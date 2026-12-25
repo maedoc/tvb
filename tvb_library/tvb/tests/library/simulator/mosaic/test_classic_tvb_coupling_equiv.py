@@ -939,6 +939,7 @@ class TestPreSigmoidalEquivalence:
         theta is a scalar (not derived from a second state variable).
         """
         mosaic = MosaicPreSigmoidal(
+            dynamic=False,
             H=np.array([1.0]),
             Q=np.array([0.0]),
             G=np.array([2.0]),

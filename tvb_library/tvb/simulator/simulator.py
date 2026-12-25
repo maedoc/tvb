@@ -908,20 +908,45 @@ class Simulator(HasTraits):
 
         nsig = self.integrator.noise.nsig
         self.log.debug("Given noise shape is %s", nsig.shape)
-        if nsig.shape in (good_nsig_shape, (1,)):
+        nvar = int(self.model.nvar)
+        nintvar = int(self.model.nintvar)
+        nn = int(self.number_of_nodes)
+        if nsig.shape in (good_nsig_shape, (1,), (nintvar, 1, 1), (1, nn, 1)):
             return
-        shape_transforms = {
-            (self.model.nvar,): lambda a: a[self.model.state_variable_mask].reshape((self.model.nintvar, 1, 1)),
-            (self.model.nintvar,): lambda a: a.reshape((self.model.nintvar, 1, 1)),
-            (self.number_of_nodes,): lambda a: a.reshape((1, self.number_of_nodes, 1)),
-            (self.model.nvar, self.number_of_nodes): lambda a: a[self.model.state_variable_mask].reshape((self.model.nintvar, self.number_of_nodes, 1)),
-            (self.model.nintvar, self.number_of_nodes): lambda a: a.reshape((self.model.nintvar, self.number_of_nodes, 1)),
-        }
-        transform = shape_transforms.get(nsig.shape)
-        if transform is not None:
-            nsig = transform(nsig)
+        if nsig.ndim == 1:
+            if nsig.shape[0] == nvar or nsig.shape[0] == nintvar:
+                if nn == nsig.shape[0] and nn > 1:
+                    raise ValueError(
+                        f"Ambiguous 1D noise.nsig shape {nsig.shape} when n_nodes == "
+                        f"nvar/nintvar == {nn}; pass shape ({nintvar}, 1, 1) for per-variable "
+                        f"or (1, {nn}, 1) for per-node."
+                    )
+                if nsig.shape[0] == nvar:
+                    nsig = nsig[self.model.state_variable_mask].reshape((nintvar, 1, 1))
+                else:
+                    nsig = nsig.reshape((nintvar, 1, 1))
+            elif nsig.shape[0] == nn:
+                nsig = nsig.reshape((1, nn, 1))
+            else:
+                raise ValueError(
+                    f"Bad Simulator.integrator.noise.nsig shape: {nsig.shape} "
+                    f"for model (nvar={nvar}, nintvar={nintvar}) and n_nodes={nn}."
+                )
+        elif nsig.shape == (nvar, 1):
+            nsig = nsig[self.model.state_variable_mask].reshape((nintvar, 1, 1))
+        elif nsig.shape == (nintvar, 1):
+            nsig = nsig.reshape((nintvar, 1, 1))
+        elif nsig.shape == (nvar, nn):
+            nsig = nsig[self.model.state_variable_mask].reshape((nintvar, nn, 1))
+        elif nsig.shape == (nintvar, nn):
+            nsig = nsig.reshape((nintvar, nn, 1))
+        elif nsig.shape == (1, nn):
+            nsig = nsig.reshape((1, nn, 1))
         else:
-            self.log.error("Bad Simulator.integrator.noise.nsig shape: %s" % str(nsig.shape))
+            raise ValueError(
+                f"Bad Simulator.integrator.noise.nsig shape: {nsig.shape} "
+                f"for expected {good_nsig_shape}."
+            )
 
         self.log.debug("Corrected noise shape is %s", nsig.shape)
         self.integrator.noise.nsig = nsig

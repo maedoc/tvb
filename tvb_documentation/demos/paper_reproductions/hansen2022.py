@@ -251,6 +251,8 @@ def plot_tvb_vulnerability_links(
     sim_dis_corr: np.ndarray,
     emp_dis_corr: np.ndarray,
     lyap_node_var: np.ndarray,
+    r_dis_perm_mean: float | None = None,
+    r_dis_perm_std: float | None = None,
 ) -> plt.Figure:
     """Plot TVB RWW + Lyapunov E/I hub-load links to cross-disorder vulnerability."""
     iu = np.triu_indices(sc_emp.shape[0], k=1)
@@ -290,10 +292,16 @@ def plot_tvb_vulnerability_links(
     ax.grid(alpha=0.25)
 
     ax = axes[1, 1]
-    ax.scatter(emp_dis_corr[iu_d], sim_dis_corr[iu_d], s=32, color="#dc2626", alpha=0.75)
+    ax.scatter(emp_dis_corr[iu_d], sim_dis_corr[iu_d], s=32, color="#dc2626", alpha=0.75, label=f"True HCP SC (r = {r_dis:.3f})")
     ax.set_xlabel("Empirical cross-disorder CT corr")
-    ax.set_ylabel("Simulated ΔFC profile corr (Lyapunov)")
-    ax.set_title(f"Cross-Disorder Similarity Coupling (r = {r_dis:.3f})")
+    ax.set_ylabel("Simulated ΔFC profile corr (ct_z injected)")
+    if r_dis_perm_mean is not None:
+        sd_txt = f"±{r_dis_perm_std:.2f}" if r_dis_perm_std is not None else ""
+        ax.set_title(f"Structural Propagation Test (r={r_dis:.2f}; perm SC={r_dis_perm_mean:.2f}{sd_txt})", fontsize=9.8)
+        ax.plot([], [], " ", label=f"Node-perm SC null: r={r_dis_perm_mean:.2f}{sd_txt}")
+        ax.legend(frameon=False, fontsize=7.5, loc="best")
+    else:
+        ax.set_title(f"Structural Propagation Test — ct_z injected (r = {r_dis:.3f})", fontsize=10.0)
     ax.grid(alpha=0.25)
 
     fig.tight_layout(rect=(0, 0, 1, 0.94))

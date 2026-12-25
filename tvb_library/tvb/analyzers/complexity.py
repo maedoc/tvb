@@ -49,7 +49,10 @@ def _binarize_1d(x: np.ndarray, binarize: str) -> np.ndarray:
         return (x > thr).astype(np.uint8)
     if binarize == "hilbert":
         env = np.abs(signal.hilbert(x - np.mean(x)))
-        return (env > float(np.mean(env))).astype(np.uint8)
+        mean_env = float(np.mean(env))
+        if float(np.ptp(env)) <= 1e-8 * max(mean_env, np.finfo(np.float64).tiny):
+            return np.zeros(x.shape, dtype=np.uint8)
+        return (env > mean_env).astype(np.uint8)
     raise ValueError(f"Unknown binarize mode {binarize!r}. Expected 'median', 'mean', or 'hilbert'.")
 
 
@@ -89,16 +92,77 @@ def compute_lzc(
     """
     arr = np.asarray(sig, dtype=np.float64)
     if arr.ndim == 0:
-        return 0.0
+        return float("nan") if not np.isfinite(arr) else 0.0
     cpp_fn = _get_cpp_lz76()
     if arr.ndim == 1:
+        if not np.all(np.isfinite(arr)):
+            return float("nan")
         return _lzc_1d(_binarize_1d(arr, binarize), normalize, cpp_fn)
     moved = np.moveaxis(arr, axis, 0)
     flat = moved.reshape(moved.shape[0], -1)
     out = np.empty(flat.shape[1], dtype=np.float64)
     for col in range(flat.shape[1]):
-        out[col] = _lzc_1d(_binarize_1d(flat[:, col], binarize), normalize, cpp_fn)
+        x_col = flat[:, col]
+        if not np.all(np.isfinite(x_col)):
+            out[col] = np.nan
+        else:
+            out[col] = _lzc_1d(_binarize_1d(x_col, binarize), normalize, cpp_fn)
     return out.reshape(moved.shape[1:])
+
+
+def _pcist_null_snr_floor(
+    centered: np.ndarray,
+    t_base: np.ndarray,
+    t_resp: np.ndarray,
+    max_var: float = 0.99,
+) -> float:
+    """Estimate null SNR upper bound correcting Wishart, AR(1), and bandlimited bias.
+
+    Combines Geyer initial-positive-sequence integrated autocorrelation time
+    (which distinguishes oscillatory bandlimited EEG whose ACF crosses zero
+    from persistent AR(1) drift) with Marchenko-Pastur-debiased effective
+    spatial rank and the ``max_var``-subspace reverse baseline-SVD ratio.
+    """
+    tiny = np.finfo(np.float64).tiny
+    xb = centered[:, t_base]
+    n_c = centered.shape[0]
+    n_b, n_r = int(t_base.size), int(t_resp.size)
+    ub, sb, _ = np.linalg.svd(xb, full_matrices=False)
+    vb = sb * sb
+    sum_vb = float(np.sum(vb))
+    if sum_vb <= tiny:
+        return 1.0
+    consec = bool(n_b > 2 and np.all(np.diff(t_base) == 1))
+    tau = 1.0
+    if consec:
+        den = float(np.sum(xb * xb)) / float(n_b)
+        if den > tiny:
+            max_lag = min(n_b // 2, 32)
+            bias = 2.25 / float(n_b)
+            for lag in range(1, max_lag + 1):
+                cov_k = float(np.sum(xb[:, :-lag] * xb[:, lag:])) / float(n_b - lag)
+                rho_k = cov_k / den + bias
+                if rho_k <= 0.0:
+                    break
+                tau += 2.0 * min(rho_k, 0.97)
+    n_eff_r = max(1.5, float(n_r) / tau)
+    n_eff_b = max(1.5, float(n_b) / tau)
+    pr_c = (sum_vb * sum_vb) / max(float(np.sum(vb * vb)), tiny)
+    denom_pr = 1.0 - pr_c / n_eff_b
+    c_eff = float(n_c) if denom_pr <= 1e-6 else min(float(n_c), pr_c / denom_pr)
+    mp_r = 1.0 + math.sqrt(c_eff / n_eff_r)
+    mp_b = 1.0 + math.sqrt(c_eff / n_eff_b)
+    cumb = np.cumsum(vb) / sum_vb
+    n_kb = min(int(np.searchsorted(cumb, float(max_var))) + 1, ub.shape[1])
+    pb = ub[:, :n_kb].T @ centered
+    rb_b = np.sqrt(np.mean(pb[:, t_base] ** 2, axis=1))
+    rb_r = np.sqrt(np.mean(pb[:, t_resp] ** 2, axis=1))
+    rev_snr = np.where(rb_r > tiny, rb_b / np.where(rb_r > tiny, rb_r, 1.0), 1.0)
+    rev_max = float(np.max(rev_snr)) if rev_snr.size else 1.0
+    cc = math.sqrt((1.0 + 1.0 / n_eff_b) / max(1.0 - 1.0 / n_eff_b, 0.25))
+    chi_denom = max(0.28, 1.0 - math.sqrt(2.2 / n_eff_b))
+    mp_floor = (mp_r * cc) / chi_denom
+    return max(1.0, rev_max * max(1.0, mp_r / mp_b), mp_floor)
 
 
 def _pcist_select_components(
@@ -108,18 +172,35 @@ def _pcist_select_components(
     max_var: float,
     min_snr: float,
 ) -> np.ndarray:
-    centered = sig_tc - sig_tc[:, t_base].mean(axis=1, keepdims=True)
+    tiny = np.finfo(np.float64).tiny
+    raw_scale = float(np.max(np.abs(sig_tc)))
+    if raw_scale <= tiny:
+        return np.zeros((0, sig_tc.shape[1]), dtype=np.float64)
+    scaled = sig_tc / raw_scale
+    centered = scaled - scaled[:, t_base].mean(axis=1, keepdims=True)
+    scale = float(np.max(np.abs(centered)))
+    if scale <= tiny:
+        return np.zeros((0, sig_tc.shape[1]), dtype=np.float64)
+    centered = centered / scale
     u_mat, s_vals, _ = np.linalg.svd(centered[:, t_resp], full_matrices=False)
     var = s_vals * s_vals
     total_var = float(np.sum(var))
-    if total_var <= 1e-18:
+    if total_var <= tiny:
         return np.zeros((0, sig_tc.shape[1]), dtype=np.float64)
     cum = np.cumsum(var) / total_var
     n_keep = min(int(np.searchsorted(cum, float(max_var))) + 1, u_mat.shape[1])
     proj = u_mat[:, :n_keep].T @ centered
-    rms_base = np.sqrt(np.mean(proj[:, t_base] ** 2, axis=1) + 1e-18)
-    rms_resp = np.sqrt(np.mean(proj[:, t_resp] ** 2, axis=1) + 1e-18)
-    return proj[(rms_resp / rms_base) > float(min_snr)]
+    rms_base = np.sqrt(np.mean(proj[:, t_base] ** 2, axis=1))
+    rms_resp = np.sqrt(np.mean(proj[:, t_resp] ** 2, axis=1))
+    snr = np.where(
+        rms_base > tiny,
+        rms_resp / np.where(rms_base > tiny, rms_base, 1.0),
+        np.where(rms_resp > tiny, np.inf, 0.0),
+    )
+    eff_min_snr = float(min_snr) * _pcist_null_snr_floor(
+        centered, t_base, t_resp, max_var=float(max_var)
+    )
+    return proj[snr > eff_min_snr]
 
 
 def _uniform_searchsorted_left(
@@ -175,7 +256,9 @@ def _pcist_component_delta(
     sr = comp[t_resp]
     span_b = float(np.ptp(sb)) if sb.size else 0.0
     span_r = float(np.ptp(sr)) if sr.size else 0.0
-    max_d = max(span_b, span_r, 1e-12)
+    max_d = max(span_b, span_r)
+    if max_d <= np.finfo(np.float64).tiny:
+        return 0.0
     n_e = max(8, int(n_steps))
     eps_grid = np.linspace(0.0, max_d, n_e)
     inv_step = float(n_e - 1) / max_d
@@ -226,6 +309,8 @@ def compute_pcist(
         raise ValueError(
             f"No axis of evoked shape {arr.shape} matches mask length {b_mask.size}."
         )
+    if not np.all(np.isfinite(sig_tc)):
+        return float("nan")
     t_base = np.flatnonzero(b_mask)
     t_resp = np.flatnonzero(r_mask)
     if t_base.size < 4 or t_resp.size < 4:
@@ -245,8 +330,13 @@ def compute_spectral_entropy(
     """Compute normalized Shannon spectral entropy in ``[0, 1]``."""
     arr = np.asarray(sig, dtype=np.float64)
     if arr.ndim == 0:
-        return 0.0
-    centered = arr - np.mean(arr, axis=axis, keepdims=True)
+        return float("nan") if not np.isfinite(arr) else 0.0
+    nonfinite = ~np.all(np.isfinite(arr), axis=axis)
+    arr_safe = np.where(np.isfinite(arr), arr, 0.0) if np.any(nonfinite) else arr
+    scale = np.max(np.abs(arr_safe), axis=axis, keepdims=True)
+    arr_scaled = arr_safe / np.where(scale > 0.0, scale, 1.0)
+    centered = arr_scaled - np.mean(arr_scaled, axis=axis, keepdims=True)
+    raw_pwr = np.sum(arr_scaled ** 2, axis=axis, keepdims=True)
     spec = np.fft.rfft(centered, axis=axis)
     psd = np.abs(spec) ** 2
     # Drop DC bin when non-trivial spectrum exists.
@@ -256,13 +346,17 @@ def compute_spectral_entropy(
         psd = psd[tuple(sl)]
     n_bins = psd.shape[axis]
     if n_bins < 2:
-        return 0.0 if arr.ndim == 1 else np.zeros(np.delete(arr.shape, axis), dtype=np.float64)
+        out = np.where(nonfinite, np.nan, 0.0)
+        return float(out) if arr.ndim == 1 else out
     total = np.sum(psd, axis=axis, keepdims=True)
-    p = np.where(total > 1e-30, psd / np.where(total > 1e-30, total, 1.0), 0.0)
+    pwr_floor = np.maximum(np.finfo(np.float64).tiny, 1e-24 * raw_pwr)
+    has_power = total > pwr_floor
+    p = np.where(has_power, psd / np.where(has_power, total, 1.0), 0.0)
     with np.errstate(divide="ignore", invalid="ignore"):
         terms = np.where(p > 0.0, -p * np.log2(p), 0.0)
     ent = np.sum(terms, axis=axis) / np.log2(float(n_bins))
-    ent = np.clip(np.nan_to_num(ent, nan=0.0), 0.0, 1.0)
+    zero_pwr = ~np.squeeze(has_power, axis=axis)
+    ent = np.where(nonfinite, np.nan, np.where(zero_pwr, 0.0, np.clip(ent, 0.0, 1.0)))
     return float(ent) if arr.ndim == 1 else ent
 
 
@@ -398,8 +492,13 @@ def _higuchi_length_for_k(flat: np.ndarray, n_t: int, k: int) -> np.ndarray:
     return acc / float(max(count, 1))
 
 
-def _higuchi_log_slope(log_x: np.ndarray, l_k: np.ndarray) -> np.ndarray:
-    valid = l_k > 1e-30
+def _higuchi_log_slope(
+    log_x: np.ndarray,
+    l_k: np.ndarray,
+    col_scale: np.ndarray,
+) -> np.ndarray:
+    floor = np.maximum(np.finfo(np.float64).tiny, 1e-12 * col_scale)[None, :]
+    valid = np.isfinite(l_k) & (l_k > floor)
     all_valid = np.all(valid, axis=0)
     out = np.zeros(l_k.shape[1], dtype=np.float64)
     if np.any(all_valid):
@@ -428,20 +527,30 @@ def compute_higuchi_fd(
 ) -> Union[float, np.ndarray]:
     """Compute vectorized Higuchi (1988) fractal dimension along ``axis``.
 
-    Returns ``0.0`` (or zeros) for constant or too-short (``T < 4``) signals.
+    Returns ``0.0`` (or zeros) for constant or too-short (``T < 4``) finite signals,
+    and ``np.nan`` for channels containing non-finite values.
     """
     arr = np.asarray(sig, dtype=np.float64)
     if arr.ndim == 0:
-        return 0.0
+        return float("nan") if not np.isfinite(arr) else 0.0
     moved = np.moveaxis(arr, axis, 0)
     n_t = moved.shape[0]
+    nonfinite = ~np.all(np.isfinite(moved), axis=0)
     if n_t < 4:
-        return 0.0 if arr.ndim == 1 else np.zeros(moved.shape[1:], dtype=np.float64)
+        out = np.where(nonfinite, np.nan, 0.0)
+        return float(out) if arr.ndim == 1 else out
     k_hi = min(max(2, int(k_max)), n_t - 1)
     flat = moved.reshape(n_t, -1)
-    l_k = np.stack([_higuchi_length_for_k(flat, n_t, k) for k in range(1, k_hi + 1)], axis=0)
+    nf_flat = nonfinite.ravel()
+    safe_flat = np.where(nf_flat[None, :], 0.0, flat)
+    col_scale = np.max(np.abs(safe_flat), axis=0)
+    scaled_flat = safe_flat / np.where(col_scale > 0.0, col_scale, 1.0)[None, :]
+    l_k = np.stack([_higuchi_length_for_k(scaled_flat, n_t, k) for k in range(1, k_hi + 1)], axis=0)
     log_x = np.log(1.0 / np.arange(1, k_hi + 1, dtype=np.float64))
-    fd = _higuchi_log_slope(log_x, l_k)
+    unit_scale = np.where(col_scale > 0.0, 1.0, 0.0)
+    fd = _higuchi_log_slope(log_x, l_k, unit_scale)
+    if np.any(nf_flat):
+        fd[nf_flat] = np.nan
     return float(fd[0]) if arr.ndim == 1 else fd.reshape(moved.shape[1:])
 
 

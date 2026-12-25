@@ -441,6 +441,14 @@ def _lower_obsnoise(
         return spec
     if isinstance(obsnoise, ir.NoiseSpec):
         return obsnoise
+    from tvb.simulator import noise as tvb_noise
+
+    if isinstance(obsnoise, tvb_noise.Noise) and type(obsnoise).generate is not tvb_noise.Noise.generate:
+        raise NotImplementedError(
+            f"Custom obsnoise subclass {type(obsnoise).__name__} overrides generate(), "
+            "which is not supported by native TVB C++ IR; pass obsnoise=None or a standard "
+            "Additive/Multiplicative instance."
+        )
     if rng_mode not in ("numpy", "philox"):
         raise ValueError(f"Unsupported rng_mode {rng_mode!r}; expected 'numpy' or 'philox'.")
 
@@ -627,7 +635,7 @@ def _extract_eeg_ref_vec(
     if profile is None:
         profile = ir.ScientificProfile.ClassicCompat
     is_mosaic_legacy = profile == ir.ScientificProfile.MosaicLegacy
-    use_legacy_ref = (profile == ir.ScientificProfile.ClassicCompat) or is_mosaic_legacy
+    use_legacy_ref = profile == ir.ScientificProfile.ClassicCompat
     valid_usable = None if use_legacy_ref else _compute_valid_usable_sensors(mon, n_sensors, gain)
 
     ref_name = getattr(mon, "reference", None)
@@ -650,17 +658,19 @@ def _extract_bold_hrf_kernel(mon, dt_fallback: Optional[float] = None) -> Tuple[
     # Fallback when Bold has not had compute_hrf() run yet (e.g. mosaic lowering).
     sample_rate = float(getattr(mon, "_stock_sample_rate", 2.0 ** -2))
     hrf_length = float(mon.hrf_length)
-    stock_steps = int(math.ceil(sample_rate * hrf_length))
+    if dt_fallback is not None and dt_fallback > 0.0:
+        nominal_interim_period = 1.0 / sample_rate
+        ii = max(1, int(round(nominal_interim_period / float(dt_fallback))))
+        eff_sample_rate = 1.0 / (float(ii) * float(dt_fallback))
+    else:
+        ii = 0
+        eff_sample_rate = sample_rate
+    stock_steps = int(math.ceil(eff_sample_rate * hrf_length))
     stock_time_max = hrf_length / 1000.0
     stock_time_step = stock_time_max / float(stock_steps)
     stock_time = np.arange(stock_steps, dtype=np.float64) * stock_time_step
     g = np.asarray(mon.hrf_kernel.evaluate(stock_time), dtype=np.float64).ravel()
     hrf_arr = np.ascontiguousarray(g[::-1], dtype=np.float64)
-    if dt_fallback is not None and dt_fallback > 0.0:
-        interim_period = 1.0 / sample_rate
-        ii = max(1, int(round(interim_period / float(dt_fallback))))
-    else:
-        ii = 0
     return hrf_arr, ii
 
 
@@ -916,6 +926,7 @@ def _lower_point_monitor(mon, spec: ir.MonitorSpec, is_classic: bool, is_mosaic_
         spec.kind = ir.MonitorKind.SubSample
         spec.period = _effective_periodic_period(mon, sim)
         spec.voi_indices = _monitor_voi_indices(mon)
+        spec.anti_alias = bool(getattr(mon, "anti_alias", False))
     else:
         spec.kind = ir.MonitorKind.Raw
         spec.period = float(getattr(mon, "period", 0.0) or 0.0)

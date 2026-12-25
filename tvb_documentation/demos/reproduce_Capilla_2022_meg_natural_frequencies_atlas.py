@@ -33,15 +33,16 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Capilla et al. (2022) | This Demo |
 # |---|---|---|
-# | Empirical atlas | OMEGA resting-state MEG (`NaturalFreq.nii`, 128 subj, 10 mm grid) | **Exact live NIfTI-1 files** parsed via pure Python `struct` (no `nibabel`) + `aal_voxel_label_10mm.mat` (40 reduced AAL ROIs) |
+# | Empirical atlas | OMEGA resting-state MEG (`NaturalFreq.nii`, 128 subj, 10 mm grid) | **Exact live NIfTI-1 files** parsed via `tvb.io.read_nifti1` (no `nibabel`) + `aal_voxel_label_10mm.mat` (40 reduced AAL ROIs) |
+# | ROI aggregation | k-means spectral-pattern representative voxel per AAL ROI (Sec. 2.7, Table 1) | Voxel median per reduced AAL mask (differs from Table 1, e.g., SFG med ~23.5 vs. 5.6 Hz; Temporal pole sup ~9.8 vs. 23.2 Hz) |
 # | Manuscript figures | Published NeuroImage figs | **Not copied** — empirical projections plotted directly from `NaturalFreq.nii` + 95% CIs |
 # | Generative TVB model | Empirical k-means spectral atlas | Explicit 76-region TVB `models.JansenRit` (prescribed time-rescaling check) + `monitors.MEG.from_region_gain` (unipolar `1/r²` spatial smoother) |
 # | Spectral metrics | Peak natural frequencies + 95% CI | `tvb.analyzers.spectral.{compute_welch_psd, compute_peak_frequency}` on cortical sources & MEG sensors |
 
 # %% [markdown]
-# ## 1. Empirical OMEGA MEG Natural-Frequency Atlas (Pure-Python NIfTI-1 Reader)
+# ## 1. Empirical OMEGA MEG Natural-Frequency Atlas (`tvb.io.read_nifti1` Reader)
 #
-# We download `NaturalFreq.nii`, `NaturalFreq_Low95CI.nii`, `NaturalFreq_High95CI.nii`, `voxels_inside_10mm.nii`, and `aal_voxel_label_10mm.mat` from the MIT-licensed repository, parse the NIfTI-1 volumes with `struct` (matching `data_utils._read_nifti1_header_and_data`), and aggregate voxel medians across all 40 reduced AAL cortical regions.
+# We download `NaturalFreq.nii`, `NaturalFreq_Low95CI.nii`, `NaturalFreq_High95CI.nii`, `voxels_inside_10mm.nii`, and `aal_voxel_label_10mm.mat` from the MIT-licensed repository, parse the NIfTI-1 volumes via `tvb.io.read_nifti1` (no `nibabel`), and aggregate voxel medians across all 40 reduced AAL cortical regions (rather than Sec. 2.7's k-means representative-voxel rule, as noted in the Scope table).
 
 # %%
 import os
@@ -80,7 +81,7 @@ plt.show()
 # %% [markdown]
 # ## 2. Homogeneous vs. Time-Constant-Graded `JansenRit` + `monitors.MEG.from_region_gain`
 #
-# We rotate TVB's `connectivity_76` centres `(PA, RL, IS)` into MNI `(LR, PA, IS)` order (`x_mni = -y_tvb, y_mni = x_tvb, z_mni = z_tvb`), map the 40 reduced AAL ROI natural frequencies (note: `aal_voxel_label_10mm.mat` merges L+R homologues, and the wide frontal CI reflects bimodal delta/beta clustering across subjects), and build a 48-sensor spherical-cap unipolar `1/r²` spatial smoother. Because $(a_i, b_i, A_i, B_i)$ are scaled directly by $f_i^{\mathrm{atlas}}/f_{\mathrm{ref}}$, the high correlation ($r \approx 0.99$) is a **prescribed time-rescaling consistency check** verifying whether inter-regional coupling preserves local resonances—not an out-of-sample prediction.
+# We rotate TVB's `connectivity_76` centres `(PA, RL, IS)` into MNI `(LR, PA, IS)` order (`x_mni = -y_tvb, y_mni = x_tvb, z_mni = z_tvb`), map the 40 reduced AAL ROI natural frequencies (note: `aal_voxel_label_10mm.mat` merges L+R homologues, and the wide frontal CI reflects within-parcel spatial confluence of medial delta (~2 Hz) and lateral beta (~25 Hz) frequencies per Sec. 3.2), and build a 48-sensor spherical-cap unipolar `1/r²` spatial smoother. Because $(a_i, b_i, A_i, B_i)$ are scaled directly by $f_i^{\mathrm{atlas}}/f_{\mathrm{ref}}$, the high correlation ($r \approx 0.99$) is a **prescribed time-rescaling consistency check** verifying whether inter-regional coupling preserves local resonances—not an out-of-sample prediction.
 
 # %%
 conn = Connectivity.from_file()
@@ -112,13 +113,17 @@ def run_jr_meg(scale_vec: np.ndarray, sim_ms: float = 9000.0, burn_ms: float = 1
         p_max=np.full(n_reg, 0.32),
         variables_of_interest=("y1", "y2"),
     )
+    # Scale additive noise variance nsig (diffusion D) proportionally to s_i so noise amplitude
+    # sqrt(2 * D * dt) scales as sqrt(s_i), keeping low/alpha oscillators near f_i ≈ 10.2 * s_i Hz.
+    nsig = np.zeros((6, n_reg, 1), dtype=np.float64)
+    nsig[4, :, 0] = 0.001 * scale_vec
     sn = Subnetwork(
         name="ctx",
         model=model,
         scheme=integrators.EulerStochastic(
             dt=0.25,
             noise=integrators.noise.Additive(
-                nsig=np.array([[0.0], [0.0], [0.0], [0.0], [0.004], [0.0]]),
+                nsig=nsig,
                 noise_seed=seed,
             ),
         ),
@@ -161,10 +166,17 @@ mae_grad = float(np.mean(np.abs(grad_peaks - target_f)))
 
 print(f"Homogeneous JansenRit (uniform)       -> r={r_hom:+.3f} | MAE={mae_hom:.2f} Hz | std={hom_peaks.std():.2f} Hz")
 print(f"Graded JansenRit (prescribed scaling) -> r={r_grad:+.3f} | MAE={mae_grad:.2f} Hz | range=[{grad_peaks.min():.1f}, {grad_peaks.max():.1f}] Hz")
+n_meg = len(meg_peaks)
+f_delta = float(np.mean(meg_peaks < 4.0))
+f_theta = float(np.mean((meg_peaks >= 4.0) & (meg_peaks < 8.0)))
+f_alpha = float(np.mean((meg_peaks >= 8.0) & (meg_peaks < 13.0)))
+f_beta = float(np.mean(meg_peaks >= 13.0))
 print(
     f"MEG 48-sensor peaks (unipolar 1/r²)   -> median={np.median(meg_peaks):.1f} Hz | "
-    f"range=[{meg_peaks.min():.1f}, {meg_peaks.max():.1f}] Hz "
-    "(in-phase scalar mixing is dominated by slow high-amplitude frontal delta nodes)"
+    f"range=[{meg_peaks.min():.1f}, {meg_peaks.max():.1f}] Hz | "
+    f"bands (n={n_meg}): delta(<4)={f_delta:.0%}, theta(4–8)={f_theta:.0%}, "
+    f"alpha(8–13)={f_alpha:.0%}, beta(>=13)={f_beta:.0%} "
+    "(unipolar 1/r² pools occipital alpha and lateral frontal beta rather than pure delta dominance)"
 )
 
 fig_tvb = cp.plot_tvb_natural_freq_reproduction(

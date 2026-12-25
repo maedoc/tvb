@@ -11,6 +11,7 @@ leadfield via ``monitors.iEEG`` / distance-weighted gain, and RTX 4090 Vulkan sw
 from __future__ import annotations
 
 import os
+import pathlib
 import time
 import numpy as np
 import matplotlib.pyplot as plt
@@ -35,7 +36,11 @@ REF_FIG_CANDIDATES = (
     "figures/Dollomaja_2025_ref_fig.jpg",
     "tvb_documentation/demos/figures/Dollomaja_2025_ref_fig.jpg",
 )
-OUT_FIG_PATH = "tvb_documentation/demos/figures/reproduce_Dollomaja_2025_virtual_epilepsy_cohort.png"
+OUT_FIG_PATH = str(
+    pathlib.Path(__file__).resolve().parents[1]
+    / "figures"
+    / "reproduce_Dollomaja_2025_virtual_epilepsy_cohort.png"
+)
 
 
 def load_template_vep_connectome() -> dict:
@@ -376,7 +381,9 @@ def _detect_seeg_onset_offset(t: np.ndarray, seeg: np.ndarray, ez_ch: np.ndarray
     active = np.where(env_sm > thr)[0]
     if len(active) <= 5:
         return None, None
-    return float(t[skip + active[0]]), float(t[skip + active[-1]])
+    t_on = float(t[skip + active[0]])
+    t_off = None if active[-1] >= len(env_sm) - 5 else float(t[skip + active[-1]])
+    return t_on, t_off
 
 
 def _precision_recall_f1(pred_mask: np.ndarray, true_mask: np.ndarray) -> tuple:
@@ -501,7 +508,10 @@ def _plot_connectome_panel(ax, data: dict, res_pt: dict) -> None:
     ax.set_title("A. Virtual Patient Network & Bipolar SEEG Power", fontsize=10, fontweight="bold")
     ax.set_xlabel("X (mm)")
     ax.set_ylabel("Y (mm)")
-    ax.legend(fontsize=7.3, loc="lower left", frameon=True, markerscale=0.72)
+    ax.legend(
+        fontsize=7.1, loc="upper center", bbox_to_anchor=(0.5, -0.17),
+        ncol=2, frameon=True, markerscale=0.72,
+    )
     ax.set_aspect("equal", adjustable="datalim")
 
 
@@ -523,9 +533,19 @@ def _plot_seeg_panel(ax, res_pt: dict) -> None:
     # Detect seizure onset/offset using 2–40 Hz Hilbert envelope across EZ SEEG contacts
     ez_ch = np.where(res_pt["ch_groups"] == "EZ")[0]
     t_on, t_off = _detect_seeg_onset_offset(t, seeg, ez_ch)
-    if t_on is not None and t_off is not None:
-        ax.axvline(min(t[-1] - 0.10, t_on), color="#dc2626", ls="--", lw=1.1, alpha=0.85, label="Onset / offset")
+    if t_on is not None:
+        ax.axvline(
+            min(t[-1] - 0.10, t_on), color="#dc2626", ls="--", lw=1.1, alpha=0.85,
+            label="Onset" if t_off is None else "Onset / offset",
+        )
+    if t_off is not None:
         ax.axvline(min(t[-1] - 0.05, t_off), color="#dc2626", ls="--", lw=1.1, alpha=0.85)
+    elif t_on is not None:
+        ax.text(
+            0.99, 0.03, f"Offset >{t[-1]:.1f} s (censored)", transform=ax.transAxes,
+            ha="right", va="bottom", fontsize=7.0, color="#991b1b",
+            bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="#fca5a5", alpha=0.88),
+        )
     ax.set_xlim(t[0], t[-1])
     ax.set_xlabel("Time (s)")
     ax.set_title(f"B. Bipolar SEEG — {res_pt['name']} (6D Epileptor, 12 s)", fontsize=9.8, fontweight="bold")
@@ -586,7 +606,7 @@ def _plot_cohort_panel(ax, cohort_res: dict) -> None:
 def plot_main_figure(data: dict, res_pt: dict, sweep_res: dict, cohort_res: dict, save_path: str = OUT_FIG_PATH):
     """Assemble and save the 4-panel Dollomaja et al. (2025) reproduction figure."""
     fig = plt.figure(figsize=(13.5, 9.2))
-    gs = GridSpec(2, 2, figure=fig, hspace=0.33, wspace=0.28)
+    gs = GridSpec(2, 2, figure=fig, hspace=0.45, wspace=0.28)
     _plot_connectome_panel(fig.add_subplot(gs[0, 0]), data, res_pt)
     _plot_seeg_panel(fig.add_subplot(gs[0, 1]), res_pt)
     _plot_sweep_panel(fig.add_subplot(gs[1, 0]), sweep_res)

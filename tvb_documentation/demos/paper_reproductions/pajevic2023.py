@@ -92,7 +92,11 @@ def load_omp_defaults(synthetic: bool = False) -> Dict[str, object]:
 
 
 def omp_release_coeffs(taur: float, taud: float, qa: float = 1.0) -> Tuple[float, float, float]:
-    """Return second-order OL transient coefficients ``(aic, bic, cic)``."""
+    """Return second-order two-exponential OL transient coefficients ``(aic, bic, cic)``.
+
+    Note: unused helper corresponding to the paper's Eqs. (7)–(8)/(19)–(20) difference-of-exponentials
+    form; ``_advance_omp_exact_state`` below instead integrates a critically damped alpha kernel.
+    """
     tausum = taud + taur
     aic = tausum / (taud * taur)
     bic = 1.0 / taud
@@ -142,9 +146,11 @@ def _advance_omp_exact_state(
 ) -> Tuple[float, float, np.ndarray, np.ndarray, float]:
     """Exact critically damped Jordan-block update for OL alpha transient, promoter, delay, and rate.
 
-    Uses ``G(t) = (q_a / tau_g^2) * t * exp(-t / tau_g)`` (critically damped ``tau_r = tau_d = tau_g``)
-    with state ``a_g = G(t)``, ``b_g = dG/dt + G/tau_g`` so ``a_g(t+dt) = e1 * (a_g + dt * b_g)``,
-    ``b_g(t+dt) = e1 * b_g``.
+    Substitution disclosure vs. eLife 12:e81982 Eqs. (7)–(8)/(19)–(20): uses a critically damped
+    alpha kernel ``G(t) = (q_a / tau_g^2) * t * exp(-t / tau_g)`` (``tau_r = tau_d = tau_g``)
+    instead of the paper's difference-of-exponentials kernel ``R(t) = (2/tau_G) e^{-t/tau_G}(1-e^{-t/tau_G})``
+    (``a = 2/tau_G, b = 1/tau_G, q_s = 2/tau_G^2``). State: ``a_g = G(t)``, ``b_g = dG/dt + G/tau_g``
+    so ``a_g(t+dt) = e1 * (a_g + dt * b_g)``, ``b_g(t+dt) = e1 * b_g``.
     """
     if dt <= 0.0:
         return a_g, b_g, mprom, tau_ol, dmrate
@@ -170,21 +176,33 @@ def _step_ol_chain(
     tau_ol: np.ndarray,
     dmrate: np.ndarray,
     cfg: Dict[str, float],
+    *,
+    ol_state: Tuple[np.ndarray, np.ndarray] | None = None,
+    t_ep_ms: float | None = None,
 ) -> None:
     nol = int(cfg["nol"])
     otnom = cfg["taunom"] / nol
     c_jump = cfg["qa"] / (cfg["taug"] * cfg["taug"])
+    a_g_arr, b_g_arr = (
+        (np.zeros(nol, dtype=np.float64), np.zeros(nol, dtype=np.float64))
+        if ol_state is None
+        else ol_state
+    )
     for ol in range(nol):
-        a_g, b_g, t_prev = 0.0, 0.0, 0.0
+        a_g, b_g, t_prev = float(a_g_arr[ol]), float(b_g_arr[ol]), 0.0
         mp, to, dr = mprom[ol], tau_ol[ol], float(dmrate[ol])
         next_spikes: List[Tuple[float, int]] = []
         for tsp, ax in spikes:
-            a_g, b_g, mp, to, dr = _advance_omp_exact_state(tsp - t_prev, a_g, b_g, mp, to, dr, cfg)
-            t_prev = tsp
+            if tsp > t_prev:
+                a_g, b_g, mp, to, dr = _advance_omp_exact_state(tsp - t_prev, a_g, b_g, mp, to, dr, cfg)
+                t_prev = tsp
             g_val = a_g
             b_g += c_jump
             mp[ax] += cfg["lamm"] * g_val
             next_spikes.append((tsp + float(to[ax]) - otnom, ax))
+        if t_ep_ms is not None and t_ep_ms > t_prev:
+            a_g, b_g, mp, to, dr = _advance_omp_exact_state(t_ep_ms - t_prev, a_g, b_g, mp, to, dr, cfg)
+        a_g_arr[ol], b_g_arr[ol] = a_g, b_g
         mprom[ol], tau_ol[ol], dmrate[ol] = mp, to, dr
         next_spikes.sort(key=lambda pair: pair[0])
         spikes = next_spikes
@@ -231,11 +249,12 @@ def run_omp_experiment(
 
     _record(0)
     t_ep_ms = epoch_s * 1000.0
+    ol_state = (np.zeros(nol, dtype=np.float64), np.zeros(nol, dtype=np.float64))
     for ep in range(1, n_epochs + 1):
         raw_spikes = _generate_epoch_spikes(nax, t_ep_ms, cfg["taus"], cfg["jitter"], rng, uncorr if mixed else None)
         # Apply fixed axonal delay offsets at entry to the first oligodendrocyte.
         spikes = sorted(((tsp + float(fixedel[ax]), ax) for tsp, ax in raw_spikes), key=lambda p: p[0])
-        _step_ol_chain(spikes, mprom, tau_ol, dmrate, cfg)
+        _step_ol_chain(spikes, mprom, tau_ol, dmrate, cfg, ol_state=ol_state, t_ep_ms=t_ep_ms)
         _record(ep)
 
     return {
@@ -252,7 +271,7 @@ def run_omp_experiment(
 def sweep_omp_robustness(
     taug_vals: np.ndarray, jitter_vals: np.ndarray, seed: int = 42
 ) -> Dict[str, np.ndarray]:
-    """Compact Fig. 4 robustness sweep over OL time constant ``taug`` and spike ``jitter``."""
+    """Compact custom tau_g x jitter robustness sweep (cf. eLife Fig. 3E)."""
     ratio = np.zeros((len(taug_vals), len(jitter_vals)), dtype=np.float64)
     for i, tg in enumerate(taug_vals):
         for j, jit in enumerate(jitter_vals):
@@ -380,12 +399,12 @@ def run_tvb_kuramoto_omp_epochs(
 def plot_omp_sync_and_selective(
     corr_res: Dict[str, np.ndarray], mixed_res: Dict[str, np.ndarray]
 ) -> plt.Figure:
-    """Plot OMP delay convergence (Fig. 2) and selective correlated-bundle sync (Fig. 3)."""
+    """Plot OMP delay convergence (cf. eLife Fig. 3) and selective correlated-bundle sync (cf. Fig. 4)."""
     fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0), constrained_layout=True)
     ep = corr_res["epochs"]
     for ax_i in range(corr_res["delays_ms"].shape[1]):
         axes[0].plot(ep, corr_res["delays_ms"][:, ax_i], lw=1.0, alpha=0.85)
-    axes[0].set_title("Fig. 2: Axonal Delays Converge (10 Correlated)")
+    axes[0].set_title("cf. Fig. 3: Axonal Delays Converge (10 Correlated)", fontsize=10.2)
     axes[0].set_xlabel("Plasticity Epoch")
     axes[0].set_ylabel(r"Total Delay $\tau_i$ (ms)")
     axes[0].grid(alpha=0.25)
@@ -400,7 +419,7 @@ def plot_omp_sync_and_selective(
     em = mixed_res["epochs"]
     axes[2].plot(em, mixed_res["spread_corr"], "o-", color="#16a34a", lw=1.5, label="Correlated (n=5)")
     axes[2].plot(em, mixed_res["spread_uncorr"], "s--", color="#dc2626", lw=1.4, label="Uncorrelated (n=5)")
-    axes[2].set_title("Fig. 3: Selective Synchronization (Mixed)")
+    axes[2].set_title("cf. Fig. 4: Selective Synchronization (Mixed)", fontsize=10.2)
     axes[2].set_xlabel("Plasticity Epoch")
     axes[2].set_ylabel(r"$\sigma_\tau$ (ms)")
     axes[2].legend(fontsize=8)
@@ -412,7 +431,7 @@ def plot_omp_sync_and_selective(
 def plot_omp_sweep_and_tvb(
     sw: Dict[str, np.ndarray], tvb_res: Dict[str, np.ndarray]
 ) -> plt.Figure:
-    """Plot OMP robustness sweep (Fig. 4) and coupled TVB ``Kuramoto`` synchronization."""
+    """Plot custom OMP tau_g x jitter sweep (cf. Fig. 3E) and coupled TVB ``Kuramoto`` synchronization."""
     fig, axes = plt.subplots(1, 3, figsize=(14.2, 4.1))
     im = axes[0].imshow(
         sw["spread_ratio"],
@@ -433,7 +452,7 @@ def plot_omp_sweep_and_tvb(
     axes[0].set_yticklabels([f"{v:.0f}" for v in sw["taug_vals"]])
     axes[0].set_xlabel("Spike Jitter (ms)")
     axes[0].set_ylabel(r"OL Transient $\tau_g$ (ms)")
-    axes[0].set_title(r"Fig. 4: Final / Initial $\sigma_\tau$ Ratio")
+    axes[0].set_title(r"Custom $\tau_g \times$ Jitter Ratio (cf. Fig. 3E)", fontsize=9.8)
     fig.colorbar(im, ax=axes[0], shrink=0.85, pad=0.03, label=r"Final / initial $\sigma_\tau$ ratio")
 
     ep = tvb_res["epoch_indices"]

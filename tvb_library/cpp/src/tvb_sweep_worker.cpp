@@ -264,14 +264,27 @@ inline void sweep_identity_assign_range(size_t beg, size_t end, float *dst,
 inline void sweep_rk4_predict_stage(const CompiledSubnet &sn, size_t n,
                                     size_t nmw, bool comp_f32, float step_dt,
                                     const float *x, const float *comp,
-                                    const float *k_in, float *xi) {
+                                    const float *k_in, const float *sd,
+                                    float *xi) {
   sweep_for_int_ranges(
       sn, n, nmw,
       [&](size_t beg, size_t end) {
         if (comp_f32) {
+          if (sd != nullptr) {
+            for (size_t k = beg; k < end; ++k) {
+              xi[k] = tvb::math::compensated_value_f32(x[k], comp[k]) +
+                      step_dt * (k_in[k] + sd[k]);
+            }
+          } else {
+            for (size_t k = beg; k < end; ++k) {
+              xi[k] = tvb::math::compensated_value_f32(x[k], comp[k]) +
+                      step_dt * k_in[k];
+            }
+          }
+        } else if (sd != nullptr) {
+#pragma omp simd
           for (size_t k = beg; k < end; ++k) {
-            xi[k] = tvb::math::compensated_value_f32(x[k], comp[k]) +
-                    step_dt * k_in[k];
+            xi[k] = x[k] + step_dt * (k_in[k] + sd[k]);
           }
         } else {
 #pragma omp simd
@@ -561,8 +574,9 @@ class SweepWorkerState {
         }
         if (sn.noise.ntau > 0.0) {
           sw.E = std::exp(-sn.dt / sn.noise.ntau);
-          sw.sqrt_1_E2 = std::sqrt(std::max(0.0, 1.0 - sw.E * sw.E));
-          sw.dt_sqrt_lambda = sn.dt * std::sqrt(1.0 / sn.noise.ntau);
+          sw.sqrt_1_E2 = std::sqrt(
+              std::max(0.0, -std::expm1(-2.0 * sn.dt / sn.noise.ntau)));
+          sw.dt_sqrt_lambda = sn.dt * std::sqrt(0.5 / sn.noise.ntau);
           const size_t int_elems = detail::checked_mul(
               static_cast<size_t>(sn.n_int_svar), node_modes,
               "SweepWorkerState: int_elems");
@@ -2024,7 +2038,10 @@ class SweepWorkerState {
         continue;
       }
       if (const auto *pm0 = std::get_if<PointMon>(&mon_engines_[mi][0])) {
-        if (cm.istep > 1 &&
+        const bool aa_active =
+            (cm.kind == MonitorKind::SubSample && cm.anti_alias &&
+             cm.istep > 1);
+        if (!aa_active && cm.istep > 1 &&
             ((pm0->m_step + 1u) % static_cast<uint64_t>(cm.istep)) != 0u) {
           continue;
         }
@@ -3458,15 +3475,15 @@ class SweepWorkerState {
         float *k4 = sw.rk_k4.data();
 
         eval_dfun(s, dx, x, t0_ms);
-        sweep_rk4_predict_stage(sn, n, nmw, comp_f32, dt2, x, comp, dx, xi);
+        sweep_rk4_predict_stage(sn, n, nmw, comp_f32, dt2, x, comp, dx, sd, xi);
         apply_constraints(s, xi);
 
         eval_dfun(s, k2, xi, t0_ms + 0.5 * sn.dt);
-        sweep_rk4_predict_stage(sn, n, nmw, comp_f32, dt2, x, comp, k2, xi);
+        sweep_rk4_predict_stage(sn, n, nmw, comp_f32, dt2, x, comp, k2, sd, xi);
         apply_constraints(s, xi);
 
         eval_dfun(s, k3, xi, t0_ms + 0.5 * sn.dt);
-        sweep_rk4_predict_stage(sn, n, nmw, comp_f32, dt, x, comp, k3, xi);
+        sweep_rk4_predict_stage(sn, n, nmw, comp_f32, dt, x, comp, k3, sd, xi);
         apply_constraints(s, xi);
 
         eval_dfun(s, k4, xi, t0_ms + sn.dt);
@@ -3934,9 +3951,12 @@ class SweepWorkerState {
         continue;
       }
 
-      // Skip observation for PointMon on non-emitting ticks.
+      // Skip observation for PointMon on non-emitting ticks (unless anti-aliasing is active).
       if (const auto *pm0 = std::get_if<PointMon>(&mon_engines_[mi][0])) {
-        if (cm.istep > 1 &&
+        const bool aa_active =
+            (cm.kind == MonitorKind::SubSample && cm.anti_alias &&
+             cm.istep > 1);
+        if (!aa_active && cm.istep > 1 &&
             ((pm0->m_step + 1u) % static_cast<uint64_t>(cm.istep)) != 0u) {
           for (int l = 0; l < active_lanes; ++l) {
             tmp_drain_.times.clear();

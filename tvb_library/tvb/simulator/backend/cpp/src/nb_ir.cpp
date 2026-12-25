@@ -98,7 +98,7 @@ NB_MODULE(_cpp, m) {
           return tvb::isa_dot_probe_dispatch(a.data(), b.data(),
                                              static_cast<int>(a.shape(0)));
         },
-        nb::arg("a"), nb::arg("b"));
+        nb::arg("a").noconvert(), nb::arg("b").noconvert());
   m.def("generic_model_table", &tvb::generic_model_table);
   m.def("balloon_windkessel_nominal_params",
         &tvb::balloon_windkessel_nominal_params);

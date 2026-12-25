@@ -229,13 +229,14 @@ def generate_synthetic_cohort(
     epi_pool = np.linspace(0, n - 1, n_pat, dtype=int)
     severities = np.linspace(0.25, 0.92, n_pat)
     rng.shuffle(severities)
+    iu = np.triu_indices(n, k=1)
     patients = []
     for pi in range(n_pat):
         sdc = _make_focal_sdc_mask(sc_base, centres, int(epi_pool[pi]), radius_mm=float(rng.uniform(22.0, 48.0)), severity=float(severities[pi]), rng=rng)
         c_p = c_true * sdc * np.clip(1.0 + rng.normal(0.0, 0.07, (n, n)), 0.5, 1.5)
         fc_p, fs_p = analytical_hopf_fc_fs(c_p, omega, g=g)
-        # Disconnected edges at >1% disconnection (Paper Methods)
-        total_disc = int(np.sum(((1.0 - sdc) > 0.01) & nz))
+        # Undirected disconnected edges at >1% disconnection (Paper Methods)
+        total_disc = int(np.sum(((1.0 - sdc[iu]) > 0.01) & nz[iu]))
         patients.append({
             "sdc": sdc, "fc_emp": fc_p, "fs_emp": fs_p,
             "total_disc": total_disc, "epi_idx": int(epi_pool[pi]),
@@ -259,16 +260,31 @@ def define_dan_dmn_indices(labels: Sequence[object]) -> Tuple[List[int], List[in
 
 
 def compute_stroke_fc_markers(fc: np.ndarray, dan: Sequence[int], dmn: Sequence[int]) -> Dict[str, float]:
-    """Compute intra-hemispheric DAN–DMN FC, homotopic inter-hemispheric FC, and modularity Q."""
+    """Compute intra-hemispheric DAN–DMN FC, homotopic inter-hemispheric FC, and 3-group modularity Q.
+
+    DAN and DMN indices are split by hemisphere (DK-68 orders right ``0..half-1`` and left
+    ``half..n-1`` homotopically) so ``dan_dmn`` averages strictly within-hemisphere pairs.
+    Modularity ``Q`` uses a 3-group partition (``other=0``, ``DAN=1``, ``DMN=2``).
+    """
     n = fc.shape[0]
     half = n // 2
-    intra_dan_dmn = float(np.mean(fc[np.ix_(dan, dmn)]))
+    dan_r = [i for i in dan if i < half]
+    dan_l = [i for i in dan if i >= half]
+    dmn_r = [i for i in dmn if i < half]
+    dmn_l = [i for i in dmn if i >= half]
+    blocks = []
+    if dan_r and dmn_r:
+        blocks.append(fc[np.ix_(dan_r, dmn_r)].ravel())
+    if dan_l and dmn_l:
+        blocks.append(fc[np.ix_(dan_l, dmn_l)].ravel())
+    intra_dan_dmn = float(np.mean(np.concatenate(blocks))) if blocks else float(np.mean(fc[np.ix_(dan, dmn)]))
     # DK-68 orders right 0..33 and left 34..67 homotopically
     homotopic = float(np.mean([fc[i, i + half] for i in range(half)]))
     w = np.clip(np.abs(fc.copy()), 0.0, 1.0); np.fill_diagonal(w, 0.0)
     deg = w.sum(axis=1); m2 = float(deg.sum())
+    # 3-group partition: non-DAN/DMN nodes=0, DAN=1, DMN=2
     grp = np.zeros(n, dtype=np.int32)
-    grp[dan] = 1; grp[dmn] = 2
+    grp[list(dan)] = 1; grp[list(dmn)] = 2
     same = (grp[:, None] == grp[None, :]).astype(np.float64)
     mod_q = float(np.sum((w - np.outer(deg, deg) / max(m2, 1e-12)) * same) / max(m2, 1e-12))
     return {"dan_dmn": intra_dan_dmn, "homotopic": homotopic, "modularity": mod_q}
@@ -382,7 +398,7 @@ def plot_fig1_gec_fit(sc: np.ndarray, gec: np.ndarray, errs: np.ndarray, fc_emp:
     axes[3].scatter(fc_emp[iu], fc_sim[iu], s=6, alpha=0.35, color="#2ca02c")
     axes[3].set_xlabel("Empirical HC FC"); axes[3].set_ylabel("GEC Hopf Sim FC")
     axes[3].set_title(f"D  HC FC Fit (r={r_val:.3f})", fontweight="bold", fontsize=9.5); axes[3].grid(alpha=0.2)
-    fig.suptitle("Idesis et al. (2024) Fig. 1 — Healthy GEC Fitting (noiseless synthetic inverse-check)", fontsize=11.0, fontweight="bold")
+    fig.suptitle("Idesis et al. (2024) Fig. 1 — Healthy GEC Fitting (synthetic inverse-check; no patient obs. noise)", fontsize=11.0, fontweight="bold")
     fig.tight_layout()
     return fig
 
@@ -423,7 +439,7 @@ def plot_fig2_3_predictions(eval_res: Dict[str, object]) -> plt.Figure:
     axes[1, 2].scatter(ent, eval_res["r_full"], color="#17becf", s=36, edgecolors="#222", lw=0.4)
     axes[1, 2].set_xlabel("FC Entropy H (Eq. 7)"); axes[1, 2].set_ylabel("Full model r")
     axes[1, 2].set_title(f"F  Accuracy vs FC Entropy (r={np.corrcoef(ent, eval_res['r_full'])[0,1]:.2f})", fontweight="bold", fontsize=9.5); axes[1, 2].grid(alpha=0.2)
-    fig.suptitle("Idesis et al. (2024) Figs. 2–3 — Patient FC Prediction (noiseless synthetic inverse-check)", fontsize=11.0, fontweight="bold")
+    fig.suptitle("Idesis et al. (2024) Figs. 2–3 — Patient FC Prediction (synthetic inverse-check; no patient obs. noise)", fontsize=11.0, fontweight="bold")
     fig.tight_layout()
     return fig
 
@@ -452,6 +468,6 @@ def plot_fig4_model_comparisons(eval_res: Dict[str, object]) -> plt.Figure:
     axes[1].set_ylim(0.0, ymax)
     axes[1].set_title("B  Direct vs Indirect Edge Accuracy (Fig. 4D)", fontweight="bold")
     axes[1].legend(frameon=False, fontsize=8.5, ncol=2, loc="upper center"); axes[1].grid(alpha=0.2, axis="y")
-    fig.suptitle("Idesis et al. (2024) Fig. 4 — Model Comparison (noiseless synthetic inverse-check; r≈0.996)", fontsize=11.0, fontweight="bold")
+    fig.suptitle("Idesis et al. (2024) Fig. 4 — Model Comparison (synthetic inverse-check, no patient obs. noise; r≈0.996)", fontsize=11.0, fontweight="bold")
     fig.tight_layout()
     return fig

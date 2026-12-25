@@ -43,8 +43,8 @@ def betweenness_bin(A):
     betweenness centrality participate in a large number of shortest paths.
     
     :param A: (directed/undirected) connection matrix (array); binarized
-              internally as ``(A > 0.0).astype(float)`` to match
-              :func:`efficiency_bin` and :func:`get_components_sizes`.
+              internally as ``((A != 0.0) & numpy.isfinite(A)).astype(float)``
+              to match :func:`efficiency_bin` and :func:`get_components_sizes`.
             
     :returns: BC: a vector representing node between centrality vector.
 
@@ -62,7 +62,8 @@ def betweenness_bin(A):
     **Author:**        Paula Sanz Leon
     
     """
-    G = (numpy.asarray(A) > 0.0).astype(float)
+    arr = numpy.asarray(A, dtype=float)
+    G = ((arr != 0.0) & numpy.isfinite(arr)).astype(float)
     n   = len(G)
     I   = numpy.eye(n)        # logical ID matrix                                        
     d   = 1                   # path length
@@ -150,21 +151,24 @@ def efficiency_bin(A, compute_local_efficiency=False):
 
     """
     
-    # Binarize without modifying the original matrix (in case A is weighted)
-    G = A.copy()
-    G[G > 0] = 1.0 
+    # Binarize without modifying the original matrix (in case A is weighted or signed)
+    arr = numpy.asarray(A, dtype=float)
+    G = ((arr != 0.0) & numpy.isfinite(arr)).astype(float)
+    numpy.fill_diagonal(G, 0.0)
 
     number_of_nodes = G.shape[0]     
     if compute_local_efficiency:
         E = numpy.zeros((number_of_nodes,1))  
         k = G.sum(axis=1)   # degree
         for u in range(number_of_nodes):
-            indices = (G[u, :] > 0)
+            indices = (G[u, :] != 0.0)
             if k[u] >= 2:   # degree must be at least two
                 e = distance_inv(G[numpy.ix_(indices,indices)])
                 E[u,:] = e.sum() / (k[u] ** 2 - k[u])     # local efficiency
         return E
     else:
+        if number_of_nodes < 2:
+            return 0.0
         e = distance_inv(G)
         E = e.sum() / (number_of_nodes ** 2 - number_of_nodes)
         
@@ -176,24 +180,31 @@ def distance_inv(G):
     """
     Compute the inverse shortest path lengths of G.
 
-    :param G: binary undirected connection matrix
+    :param G: binary undirected connection matrix (nonzero finite entries treated as edges;
+              self-loops ignored)
     :returns: D: matrix of inverse distances
     """
-    L = numpy.zeros(G.shape)
-    D = numpy.eye(G.shape[0])
+    arr = numpy.asarray(G, dtype=float)
+    G_bin = ((arr != 0.0) & numpy.isfinite(arr)).astype(float)
+    n_nodes = G_bin.shape[0]
+    if n_nodes == 0:
+        return numpy.zeros((0, 0), dtype=float)
+    numpy.fill_diagonal(G_bin, 0.0)
+    L = numpy.zeros(G_bin.shape)
+    D = numpy.eye(n_nodes)
     n = 1
-    nPATH = G.copy()                     # n-path matrix
+    nPATH = G_bin.copy()                 # n-path reachability matrix
     L[nPATH != 0] = 1.                   # shortest n-path matrix
 
     while L.sum() != 0:
         D += n * L
         n += 1
-        nPATH = numpy.dot(nPATH, G)
+        nPATH = (numpy.dot(nPATH, G_bin) > 0).astype(float)
         L = (nPATH > 0) * (D == 0)
 
     D[D == 0] = numpy.inf
     D = 1 / D                                # invert distance
-    D = D - numpy.eye(G.shape[0])
+    D = D - numpy.eye(n_nodes)
     return D
 
 
@@ -226,19 +237,15 @@ def get_components_sizes(A):
     # and check that is undirected. 
 
     # Check if it is square
-    A = numpy.asarray(A)
+    A = numpy.asarray(A, dtype=float)
     if A.ndim != 2 or A.shape[0] != A.shape[1]:
         raise ValueError('The input matrix is not square')
     if A.shape[0] == 0:
         return 0
 
-    # Binarize without modifying the original matrix (in case A is weighted)
-    temp_A = numpy.array(A, dtype=float, copy=True)
-    temp_A[temp_A > 0] = 1.0
-
-    # Set diagonal elements to one
-    if numpy.diag(A).sum() != A.shape[0]:
-        numpy.fill_diagonal(temp_A, 1.0)
+    # Binarize without modifying the original matrix (in case A is weighted or signed)
+    temp_A = ((A != 0.0) & numpy.isfinite(A)).astype(float)
+    numpy.fill_diagonal(temp_A, 1.0)
 
     # Build a NetworkX graph and return the size of the largest connected component.
     components = networkx.connected_components(networkx.from_numpy_array(temp_A))
@@ -271,6 +278,10 @@ def sequential_random_deletion(white_matter, random_sequence, nor):
     .. note::
         Degree and strength follow the legacy ``in + out`` (row sum + column sum)
         convention, which counts each undirected edge twice on symmetric matrices.
+        Index ``i`` of ``global_efficiency`` and ``largest_component`` reports
+        post-deletion metrics **after removing ``i + 1`` nodes** (index ``0`` is
+        not the intact graph), evaluated on the unthresholded
+        ``white_matter.weights`` matrix (binarized internally as nonzero finite).
 
     **References:**    Alstott et al. (2009).
 
@@ -286,9 +297,8 @@ def sequential_random_deletion(white_matter, random_sequence, nor):
     node_degree   = numpy.zeros((nor, nor - 2))
     global_efficieny = numpy.zeros(nor - 2)
     largest_component = numpy.zeros(nor - 2)
-    temp_strength = white_matter.weights.copy()
-    temp_degree   = white_matter.weights.copy()
-    temp_degree[temp_degree > 0.0] = 1.0
+    temp_strength = numpy.asarray(white_matter.weights, dtype=float).copy()
+    temp_degree   = ((temp_strength != 0.0) & numpy.isfinite(temp_strength)).astype(float)
 
     for i, idx in enumerate(random_sequence):
             # delete rows
@@ -345,8 +355,14 @@ def sequential_targeted_deletion(white_matter, nor):
     .. note::
         Degree and strength follow the legacy ``in + out`` (row sum + column sum)
         convention, which counts each undirected edge twice on symmetric matrices.
-        Betweenness centrality is evaluated on the binarized adjacency matrix
-        ``(weights > 0.0).astype(float)``.
+        Degree, betweenness centrality, efficiency, and LCC binarize the
+        unthresholded ``white_matter.weights`` matrix internally as
+        ``((weights != 0.0) & numpy.isfinite(weights)).astype(float)``.
+        Index ``idx`` (``0 .. nor - 3``) of ``global_efficiency`` and
+        ``largest_component`` stores post-deletion metrics **after removing
+        ``idx + 1`` nodes** (index ``0`` is 1 node removed, not the intact graph).
+        Callers comparing against a thresholded matrix should pass that matrix
+        as ``white_matter.weights`` and plot against ``np.arange(1, nor - 1)``.
     
     
     **See also:**  sequential_random_deletion, localized_area_deletion
@@ -362,9 +378,9 @@ def sequential_targeted_deletion(white_matter, nor):
     node_betweenness_centrality = numpy.zeros((nor, nor - 2))
     global_efficiency = numpy.zeros((nor - 2, 3))
     largest_component = numpy.zeros((nor - 2, 3))
-    temp_strength = white_matter.weights.copy()
-    temp_degree   = (white_matter.weights > 0.0).astype(float)
-    temp_bc       = (white_matter.weights > 0.0).astype(float)
+    temp_strength = numpy.asarray(white_matter.weights, dtype=float).copy()
+    temp_degree   = ((temp_strength != 0.0) & numpy.isfinite(temp_strength)).astype(float)
+    temp_bc       = temp_degree.copy()
     removed_strength = numpy.zeros(nor, dtype=bool)
     removed_degree = numpy.zeros(nor, dtype=bool)
     removed_bc = numpy.zeros(nor, dtype=bool)

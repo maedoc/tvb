@@ -34,7 +34,7 @@
 #
 # In TVB's `JansenRit` cortical column model (`models.JansenRit`), the local postsynaptic potential difference
 # $\mathrm{LFP}(t) = y_1(t) - y_2(t)$ generates an evoked biphasic N1/N2 waveform after a brief `PulseTrain` stimulus.
-# Varying a single myelination parameter — `connectivity.speed` $v \in [1.5, 12.0]\ \mathrm{m/s}$ — reproduces the
+# Varying a single myelination parameter — `connectivity.speed` $v \in [1.5, 16.0]\ \mathrm{m/s}$ — reproduces the
 # developmental halving of long-range N1 latency while keeping tract lengths and local synaptic dynamics fixed.
 #
 # **TVB Unit Conversion**: Time is in ms, tract lengths are in mm, and `speed` is in m/s ($\equiv$ mm/ms).
@@ -43,9 +43,9 @@
 # | Aspect | van Blooijs et al. (2023) | This Demo |
 # |---|---|---|
 # | Cohort | 74 UMCU RESPect ECoG patients (4–51 yr) | All 74 subjects from `ds004080` `ccepData_V1.mat` (40,092 N1 pairs) |
-# | Distance metric | Subject-specific DWI tract lengths (mm) | Illustrative fixed $L_{\mathrm{eff}} = 60\ \mathrm{mm}$, $\tau_{\mathrm{syn}} = 10\ \mathrm{ms}$ proxy (clipped at 5 ms floor → 12 m/s cap) for empirical speed; full DK-68 `tract_lengths` in TVB |
-# | Model | Linear/quadratic latency-vs-distance fits | TVB `JansenRit` + `PulseTrain` + `TemporalAverage` LFP (`y1 - y2`) + `extract_ccep_n1_latency` |
-# | Speed range | ~1.5–3 m/s (childhood) to ~3–6 m/s (adult) | Sweep `connectivity.speed` across 1.5–12.0 m/s |
+# | Distance metric | Subject-specific DWI tract lengths (mm) | Illustrative fixed $L_{\mathrm{eff}} = 60\ \mathrm{mm}$, $\tau_{\mathrm{syn}} = 10\ \mathrm{ms}$ proxy (clipped at 5 ms floor → 12 m/s) for empirical speed proxy; TVB mapping aligns model $\tau_{\mathrm{syn}}$ to `10 ms` over `1.5–16.0 m/s` |
+# | Model | Linear/quadratic latency-vs-distance fits | TVB `JansenRit` + `PulseTrain` + `TemporalAverage` LFP (`y1 - y2`) + `extract_ccep_n1_latency(..., polarity="neg")` |
+# | Speed range | ~1.5–3 m/s (childhood) to ~3–6 m/s (adult) | Sweep `connectivity.speed` across 1.5–16.0 m/s |
 
 # %% [markdown]
 # ## 1. Empirical CCEP N1 Latency Maturation (`ds004080`)
@@ -85,10 +85,10 @@ plt.show()
 # ## 2. Visible TVB `JansenRit` + `PulseTrain` Setup & Conduction Speed Sweep
 #
 # We construct a delayed 68-region cortical connectome (`connectivity_68.zip`, zero-diagonal row-normalized)
-# with TVB's `JansenRit` mass model tuned to fast cortical PSP rise/decay rates (`a = 0.25`, `b = 0.12 ms⁻¹`)
-# so local synaptic integration sits in the human early CCEP N1 range. A single 2 ms `PulseTrain` impulse is
-# delivered to node 0 (`r_lateralorbitofrontal`), and we sweep `connectivity.speed` from `1.5` to `6.0 m/s`,
-# extracting baseline-z-scored N1 peak latencies using `tvb.analyzers.extract_ccep_n1_latency`.
+# with TVB's `JansenRit` mass model tuned to subcritical cortical PSP rates (`a = 0.15`, `b = 0.08 ms⁻¹`, `A = 3.25`, `B = 22.0`)
+# yielding a damped biphasic N1/N2 waveform. A single 2 ms `PulseTrain` impulse is
+# delivered to node 0 (`r_lateralorbitofrontal`), and we sweep `connectivity.speed` from `1.5` to `16.0 m/s`,
+# extracting negative N1 trough latencies using `tvb.analyzers.extract_ccep_n1_latency(..., polarity="neg")`.
 
 # %%
 conn = Connectivity.from_file("connectivity_68.zip")
@@ -149,6 +149,7 @@ for i, spd in enumerate(speeds):
         baseline_window_ms=(-100.0, -5.0),
         n1_window_ms=(9.0, 100.0),
         min_zscore=5.0,
+        polarity="neg",
     )
     lat = res["latency_ms"]
     # Keep direct structurally connected targets (length > 0 mm) so indirect 2-hop relays do not appear at x = 0 mm.

@@ -59,7 +59,7 @@ default_methods = [
     (integrators.HeunDeterministic, 2 * default_base_dt),
     (integrators.Dop853, default_var_order_dt),
     (integrators.Dopri5, default_var_order_dt),
-    (integrators.RungeKutta4thOrderDeterministic, 4 * default_base_dt),
+    (integrators.RungeKutta4thOrderDeterministic, 5 * default_base_dt),
     (integrators.VODE, default_var_order_dt),
 ]
 
@@ -146,34 +146,38 @@ class CompareIntegrators(HasTraits):
         clear_output()
         plt.figure(figsize=self.fig_size)
         plt.rcParams[FONT_SIZE] = "10"
-        for i, (method, dt) in enumerate(self.methods):
-            np.random.seed(42)
-            sim = simulator.Simulator(
-                connectivity=self.conn,
-                model=self.model,
-                coupling=self.coupling,
-                integrator=method(dt=dt),
-                monitors=self.monitors,
-                simulation_length=sim_length,
-            ).configure()
-            (t, raw), = sim.run()
+        rng_state = np.random.get_state()
+        try:
+            for i, (method, dt) in enumerate(self.methods):
+                np.random.seed(42)
+                sim = simulator.Simulator(
+                    connectivity=self.conn,
+                    model=self.model,
+                    coupling=self.coupling,
+                    integrator=method(dt=dt),
+                    monitors=self.monitors,
+                    simulation_length=sim_length,
+                ).configure()
+                (t, raw), = sim.run()
 
-            if i == 0:
-                euler_raw = raw
-            else:
-                if raw.shape[0] != euler_raw.shape[0]:
-                    continue
-                raw = abs(raw - euler_raw) / euler_raw.ptp() * 100.0
+                if i == 0:
+                    euler_raw = raw
+                else:
+                    if raw.shape[0] != euler_raw.shape[0]:
+                        continue
+                    raw = abs(raw - euler_raw) / np.ptp(euler_raw) * 100.0
 
-            plt.subplot(3, 2, i + 1)
-            plt.autoscale(True)
-            plt.plot(t, raw[:, 0, :, 0], 'k', alpha=0.1)
-            if i > 0:
-                plt.ylabel('% diff')
-                plt.plot(t, raw[:, 0, :, 0].mean(axis=1), 'k', linewidth=3)
-            plt.title(method.__name__, wrap=True)
-            plt.subplots_adjust(left=0.1, bottom=0.1, right=0.9, top=0.9, wspace=0.4, hspace=0.4)
-            plt.grid(True)
+                plt.subplot(3, 2, i + 1)
+                plt.autoscale(True)
+                plt.plot(t, raw[:, 0, :, 0], 'k', alpha=0.1)
+                if i > 0:
+                    plt.ylabel('% diff')
+                    plt.plot(t, raw[:, 0, :, 0].mean(axis=1), 'k', linewidth=3)
+                plt.title(method.__name__, wrap=True)
+                plt.subplots_adjust(left=0.1, bottom=0.1, right=0.9, top=0.9, wspace=0.4, hspace=0.4)
+                plt.grid(True)
+        finally:
+            np.random.set_state(rng_state)
 
     def compare_pairwise(self, sim_length=200.0):
         """ Compare Integrators Simulation Pairwise. """
@@ -202,7 +206,7 @@ class CompareIntegrators(HasTraits):
             if i == j:
                 plt.plot(t, raw_i[:, 0, :, 0], 'k', alpha=0.1)
             else:
-                plt.semilogy(t, (abs(raw_i - raw_j) / raw_i.ptp())[:, 0, :, 0], 'k', alpha=0.1)
+                plt.semilogy(t, (abs(raw_i - raw_j) / np.ptp(raw_i))[:, 0, :, 0], 'k', alpha=0.1)
                 plt.ylim(np.exp(np.r_[-30, 0]))
 
         plt.tight_layout()
@@ -214,20 +218,24 @@ class CompareIntegrators(HasTraits):
         dts = [float(10 ** e) for e in np.r_[-2:0:10j]]
 
         raws = []
-        for i, dt in enumerate(dts):
-            np.random.seed(42)
-            sim = simulator.Simulator(
-                connectivity=self.conn,
-                model=self.model,
-                coupling=self.coupling,
-                integrator=integrators.VODE(dt=dt),
-                monitors=(monitors.TemporalAverage(period=1.0),),
-                simulation_length=sim_length,
-            ).configure()
-            (t, raw), = sim.run()
-            t = t[:1000]
-            raw = raw[:1000]
-            raws.append(raw)
+        rng_state = np.random.get_state()
+        try:
+            for i, dt in enumerate(dts):
+                np.random.seed(42)
+                sim = simulator.Simulator(
+                    connectivity=self.conn,
+                    model=self.model,
+                    coupling=self.coupling,
+                    integrator=integrators.VODE(dt=dt),
+                    monitors=(monitors.TemporalAverage(period=1.0),),
+                    simulation_length=sim_length,
+                ).configure()
+                (t, raw), = sim.run()
+                t = t[:1000]
+                raw = raw[:1000]
+                raws.append(raw)
+        finally:
+            np.random.set_state(rng_state)
 
         plt.figure(figsize=self.fig_size)
         plt.rcParams[FONT_SIZE] = "10"
@@ -238,23 +246,27 @@ class CompareIntegrators(HasTraits):
             if i == 0:
                 dat = raws[i]
             else:
-                dat = np.log10((abs(raws[i] - raws[0]) / raws[0].ptp()))
+                dat = np.log10((abs(raws[i] - raws[0]) / np.ptp(raws[0])))
             plt.plot(t, dat[:, 0, :, 0], 'k', alpha=0.1)
 
     def get_simulation_data_for_integrators(self, sim_length):
         raws, names = [], []
-        for i, (method, dt) in enumerate(self.methods):
-            np.random.seed(42)
-            sim = simulator.Simulator(
-                connectivity=self.conn,
-                model=self.model,
-                coupling=self.coupling,
-                integrator=method(dt=dt),
-                monitors=self.monitors,
-                simulation_length=sim_length,
-            ).configure()
-            (t, raw), = sim.run()
-            raws.append(raw)
-            names.append(method.__name__)
+        rng_state = np.random.get_state()
+        try:
+            for i, (method, dt) in enumerate(self.methods):
+                np.random.seed(42)
+                sim = simulator.Simulator(
+                    connectivity=self.conn,
+                    model=self.model,
+                    coupling=self.coupling,
+                    integrator=method(dt=dt),
+                    monitors=self.monitors,
+                    simulation_length=sim_length,
+                ).configure()
+                (t, raw), = sim.run()
+                raws.append(raw)
+                names.append(method.__name__)
+        finally:
+            np.random.set_state(rng_state)
 
         return raws, names, t

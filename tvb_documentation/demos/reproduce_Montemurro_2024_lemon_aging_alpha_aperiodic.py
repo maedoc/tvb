@@ -40,7 +40,7 @@
 # | Aspect | Montemurro et al. (2024) | This Demo |
 # |---|---|---|
 # | Cohort | LEMON (`N=179` young & older adults) | Full `META_File_IDs_...csv` age counts + **3-subj/group EC mini-cohort** (`Young`: `sub-010003,17,22`, `Older`: `sub-010002,04,06`; first 60 s) |
-# | Spectral parameterization | `specparam` / `FOOOF` aperiodic + IAPF | Alpha-excluded (`7–13 Hz` masked) log-log `1/f` fit (`R²` reported) compared with raw `spectral.detrend_one_over_f` (`2–40 Hz`) |
+# | Spectral parameterization | `specparam` / `FOOOF` aperiodic + IAPF | Alpha-excluded (`7–13 Hz` masked) log-log `1/f` fit (`R²` reported) compared with raw `spectral.detrend_one_over_f` (`5–40 Hz`, avoiding `<5 Hz` high-pass/ICA flat shoulder) |
 # | Mechanistic TVB extension | Empirical aging & education analysis | Whole-brain `JansenRit` (DK-68, baseline `b=0.062` vs. default `0.05`) 2D `(b, B)` sweep + `cv` control (`a=0.45` weak coupling disclosed) |
 # | Note on individual variability | Group-level IAPF slows with age | 3-subj/group medians ± IQRs dampen single-subject exceptions (still illustrative, not inferential) |
 

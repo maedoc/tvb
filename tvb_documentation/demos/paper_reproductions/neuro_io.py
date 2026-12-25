@@ -230,22 +230,41 @@ def fetch_brainvision_window(
         markers = _parse_vmrk(vmrk_path.read_text(encoding="utf-8", errors="replace"))
     except (urllib.error.URLError, subprocess.CalledProcessError, OSError):
         markers = []
+    data_format = str(meta.get("data_format", "BINARY")).upper()
+    if data_format != "BINARY":
+        raise ValueError(
+            f"Unsupported BrainVision DataFormat {data_format!r}; only 'BINARY' is supported"
+        )
     orient = str(meta.get("data_orientation", "MULTIPLEXED")).upper()
     if orient != "MULTIPLEXED":
         raise ValueError(
             f"fetch_brainvision_window only supports DataOrientation=MULTIPLEXED, got {orient!r}"
         )
     dtype_map = {"INT_16": np.dtype("<i2"), "INT_32": np.dtype("<i4"), "IEEE_FLOAT_32": np.dtype("<f4")}
-    bin_fmt = str(meta["bin_fmt"])
+    bin_fmt = str(meta["bin_fmt"]).upper()
     if bin_fmt not in dtype_map:
         raise ValueError(
             f"Unsupported BrainVision BinaryFormat {bin_fmt!r}; expected one of {sorted(dtype_map)}"
         )
     dt = dtype_map[bin_fmt]
     n_chan = int(meta["n_chan"])
+    if n_chan <= 0:
+        raise ValueError(f"BrainVision NumberOfChannels must be positive, got {n_chan}")
     sfreq = float(meta["sfreq"])
+    if not np.isfinite(sfreq) or sfreq <= 0.0:
+        raise ValueError(f"BrainVision sampling rate must be positive, got {sfreq}")
+    if duration_s < 0.0:
+        raise ValueError(f"BrainVision duration_s must be non-negative, got {duration_s}")
     s0 = max(0, int(round(start_s * sfreq)))
-    n_samp = max(1, int(round(duration_s * sfreq)))
+    n_samp = max(0, int(round(duration_s * sfreq)))
+    if n_samp == 0:
+        return {
+            "data": np.empty((n_chan, 0), dtype=np.float64),
+            "sfreq": sfreq,
+            "ch_names": list(meta["ch_names"]),
+            "markers": markers,
+            "start_sample": s0,
+        }
     frame_bytes = n_chan * dt.itemsize
     raw = fetch_http_range(
         f"{base_url_no_ext}.eeg",

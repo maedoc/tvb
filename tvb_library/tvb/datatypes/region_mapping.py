@@ -65,19 +65,22 @@ class RegionMapping(HasTraits):
     @staticmethod
     def _aggregate_regions(flat, rm, n_reg, agg):
         out = numpy.zeros((flat.shape[0], n_reg), dtype=numpy.float64)
+        valid = (rm >= 0) & (rm < n_reg)
         if agg in ("sum", "mean"):
-            numpy.add.at(out, (slice(None), rm), flat)
-            if agg == "mean":
-                counts = numpy.bincount(rm, minlength=n_reg).astype(numpy.float64)
-                safe = counts > 0
-                out[:, safe] /= counts[None, safe]
+            if numpy.any(valid):
+                rm_v = rm[valid]
+                numpy.add.at(out, (slice(None), rm_v), flat[:, valid])
+                if agg == "mean":
+                    counts = numpy.bincount(rm_v, minlength=n_reg).astype(numpy.float64)
+                    safe = counts > 0
+                    out[:, safe] /= counts[None, safe]
             return out
         fn_map = {"median": numpy.median, "max": numpy.max, "min": numpy.min}
         if agg not in fn_map:
             raise ValueError(f"Unknown agg {agg!r}. Expected 'mean', 'sum', 'median', 'max', or 'min'.")
         fn = fn_map[agg]
         for r in range(n_reg):
-            sel = rm == r
+            sel = valid & (rm == r)
             if numpy.any(sel):
                 out[:, r] = fn(flat[:, sel], axis=1)
         return out
@@ -106,16 +109,61 @@ class RegionMapping(HasTraits):
             )
         conn = getattr(self, "connectivity", None)
         n_reg = int(n_regions) if n_regions is not None else (
-            int(conn.number_of_regions) if conn is not None else int(rm.max()) + 1
+            int(conn.number_of_regions) if conn is not None else (max(0, int(rm.max()) + 1) if rm.size else 0)
         )
         out = self._aggregate_regions(moved.reshape(-1, rm.size), rm, n_reg, agg)
         return numpy.moveaxis(out.reshape(moved.shape[:-1] + (n_reg,)), -1, axis)
 
-    def broadcast(self, region_data, *, axis=-1):
+    def broadcast(self, region_data, *, axis=-1, fill_value=None):
         """Broadcast region-wise array data back to vertex space along ``axis``."""
         rm = numpy.asarray(self.array_data, dtype=numpy.int64).ravel()
         arr = numpy.asarray(region_data)
-        return numpy.take(arr, rm, axis=axis)
+        n_reg = arr.shape[axis]
+        if n_reg == 0:
+            out_dtype = arr.dtype
+            if fill_value is None:
+                if out_dtype.kind in ("f", "c"):
+                    fv = numpy.nan
+                elif out_dtype.kind in ("i", "u"):
+                    out_dtype = numpy.float64
+                    fv = numpy.nan
+                elif out_dtype.kind == "b":
+                    fv = False
+                else:
+                    fv = None
+            else:
+                fv = fill_value
+                if out_dtype.kind in ("i", "u", "b"):
+                    fv_arr = numpy.asarray(fv)
+                    if not numpy.can_cast(fv_arr.dtype, out_dtype, casting="safe"):
+                        out_dtype = numpy.result_type(out_dtype, fv_arr)
+            axis_norm = axis % arr.ndim if arr.ndim > 0 else 0
+            out_shape = arr.shape[:axis_norm] + (rm.size,) + arr.shape[axis_norm + 1 :]
+            return numpy.full(out_shape, fv, dtype=out_dtype)
+        valid = (rm >= 0) & (rm < n_reg)
+        if numpy.all(valid):
+            return numpy.take(arr, rm, axis=axis)
+        safe_rm = numpy.where(valid, rm, 0)
+        out = numpy.take(arr, safe_rm, axis=axis)
+        if fill_value is None:
+            if out.dtype.kind in ("f", "c"):
+                fv = numpy.nan
+            elif out.dtype.kind in ("i", "u"):
+                out = out.astype(numpy.float64)
+                fv = numpy.nan
+            elif out.dtype.kind == "b":
+                fv = False
+            else:
+                fv = None
+        else:
+            fv = fill_value
+            if out.dtype.kind in ("i", "u", "b"):
+                fv_arr = numpy.asarray(fv)
+                if not numpy.can_cast(fv_arr.dtype, out.dtype, casting="safe"):
+                    out = out.astype(numpy.result_type(out.dtype, fv_arr))
+        out_moved = numpy.moveaxis(out, axis, -1).copy()
+        out_moved[..., ~valid] = fv
+        return numpy.moveaxis(out_moved, -1, axis)
 
 
 class RegionVolumeMapping(HasTraits):

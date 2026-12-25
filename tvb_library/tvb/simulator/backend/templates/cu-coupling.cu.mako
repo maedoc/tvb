@@ -46,7 +46,7 @@ __device__ void coupling(
 
 	for (unsigned int j=0; j < n_node; j++)
 	{
-		const float wij = weights[j*n_node + id];
+		const float wij = weights[id*n_node + j];
 		if (wij == 0.0f)
 			continue;
 

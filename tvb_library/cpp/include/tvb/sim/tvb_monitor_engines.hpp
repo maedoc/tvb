@@ -63,17 +63,24 @@ inline double point_timestamp(const CompiledMonitor &cm, uint64_t step) {
   return static_cast<double>(step) * dt + cm.t0_offset;
 }
 
-inline double window_midpoint_timestamp(const CompiledMonitor &cm,
-                                        uint64_t step) {
+inline double window_midpoint_timestamp_for_count(const CompiledMonitor &cm,
+                                                  uint64_t step,
+                                                  uint64_t count) {
   if (cm.mosaic_legacy_timestamps) {
     return (static_cast<double>(step) -
-            0.5 * static_cast<double>(cm.istep - 1)) *
+            0.5 * (static_cast<double>(count) - 1.0)) *
                static_cast<double>(static_cast<float>(cm.clock_dt)) +
            cm.t0_offset;
   }
-  return (static_cast<double>(step) - 0.5 * static_cast<double>(cm.istep)) *
+  return (static_cast<double>(step) - 0.5 * static_cast<double>(count)) *
              cm.clock_dt +
          cm.t0_offset;
+}
+
+inline double window_midpoint_timestamp(const CompiledMonitor &cm,
+                                        uint64_t step) {
+  return window_midpoint_timestamp_for_count(
+      cm, step, static_cast<uint64_t>(cm.istep));
 }
 
 inline int steps_to_next_modulo_emit(uint64_t next_tick_1based, int istep) {
@@ -231,8 +238,13 @@ struct BinReader {
 /// @brief Pointwise sampling monitor engine (`Raw`, `SubSample`, `AfferentCoupling`, point averages).
 /// Input `sample` shape: `(cm.n_voi, cm.n_space, cm.n_out_modes)`.
 struct PointMon {
-  uint64_t m_step = 0u; ///< Total monitor ticks processed.
-  int istep_ = 1;       ///< Cached emission cadence in monitor ticks.
+  uint64_t m_step = 0u;         ///< Total monitor ticks processed.
+  int istep_ = 1;               ///< Cached emission cadence in monitor ticks.
+  bool anti_alias_ = false;     ///< True when causal single-pole EMA is active (`SubSample && anti_alias && istep > 1`).
+  bool aa_init = false;         ///< True after the first tick initializes @ref aa_state.
+  double aa_alpha_ = 0.0;       ///< Cached EMA smoothing factor `-expm1(-2*pi / istep)`.
+  std::vector<double> aa_state; ///< Running EMA filter state of length `sample_elems`.
+  std::vector<float> emit_buf;  ///< Reusable float32 emission scratch buffer (not serialized).
 
   /// @brief Compute steps remaining until next emission using cached @ref istep_.
   /// @param next_tick_1based 1-based next tick (`0` uses `m_step + 1`).
@@ -262,7 +274,10 @@ struct PointMon {
   void record(const CompiledMonitor &cm, const float *sample,
               DrainOutput &out) {
     ++m_step;
-    if (cm.istep > 1 && (m_step % static_cast<uint64_t>(cm.istep)) != 0u) {
+    const bool aa_active = anti_alias_ && (cm.istep > 1);
+    const bool do_emit =
+        !(cm.istep > 1 && (m_step % static_cast<uint64_t>(cm.istep)) != 0u);
+    if (!aa_active && !do_emit) {
       return;
     }
     const size_t sample_elems =
@@ -270,6 +285,35 @@ struct PointMon {
         static_cast<size_t>(cm.n_out_modes);
     if (sample_elems > 0u && sample == nullptr) {
       throw std::invalid_argument("PointMon::record: sample must not be null");
+    }
+    if (aa_active) {
+      if (aa_state.size() != sample_elems) {
+        aa_state.assign(sample_elems, 0.0);
+        aa_init = false;
+      }
+      if (!aa_init) {
+        for (size_t k = 0; k < sample_elems; ++k) {
+          aa_state[k] = static_cast<double>(sample[k]);
+        }
+        aa_init = true;
+      } else {
+        const double alpha = aa_alpha_;
+        const double one_minus_alpha = 1.0 - alpha;
+        for (size_t k = 0; k < sample_elems; ++k) {
+          aa_state[k] =
+              one_minus_alpha * aa_state[k] + alpha * static_cast<double>(sample[k]);
+        }
+      }
+      if (!do_emit) {
+        return;
+      }
+      emit_buf.resize(sample_elems);
+      for (size_t k = 0; k < sample_elems; ++k) {
+        emit_buf[k] = static_cast<float>(aa_state[k]);
+      }
+      const double ts = mon_detail::point_timestamp(cm, m_step);
+      mon_detail::append_emission(out, ts, emit_buf.data(), sample_elems);
+      return;
     }
     const double ts = mon_detail::point_timestamp(cm, m_step);
     mon_detail::append_emission(out, ts, sample, sample_elems);
@@ -459,14 +503,8 @@ struct WindowAvgMon {
     for (size_t k = 0; k < sample_elems; ++k) {
       emit_buf[k] = static_cast<float>(accum[k] * inv);
     }
-    const double dt_eff =
-        cm.mosaic_legacy_timestamps
-            ? static_cast<double>(static_cast<float>(cm.clock_dt))
-            : cm.clock_dt;
-    const double ts = (static_cast<double>(m_step) -
-                       0.5 * static_cast<double>(accum_count - 1)) *
-                          dt_eff +
-                      cm.t0_offset;
+    const double ts = mon_detail::window_midpoint_timestamp_for_count(
+        cm, m_step, static_cast<uint64_t>(accum_count));
     // Non-destructive partial-tail emit: preserve accum and accum_count so
     // snapshot() / restore_full() retain exact open-window state.
     mon_detail::append_emission(out, ts, emit_buf.data(), sample_elems);
@@ -1182,35 +1220,79 @@ struct ProjectionMon {
             : (accum_count == cm.istep);
     if (!ready) return;
 
-    // 2. Average accumulated gain @ x over istep steps.
-    sample_buf.resize(out_elems);
-    const double inv_istep = 1.0 / static_cast<double>(cm.istep);
-    for (size_t k = 0; k < out_elems; ++k) {
-      sample_buf[k] = accum[k] * inv_istep;
+    emit_averaged_sample(cm, cm.istep, /*non_destructive=*/false, out);
+  }
+
+  /// @brief Non-destructively emit a partial trailing projection window when `flush_partial_tail` is enabled.
+  /// @param cm Compiled monitor configuration.
+  /// @param out Output drain buffer receiving the flushed tail sample.
+  void finalize(const CompiledMonitor &cm, DrainOutput &out) {
+    if (!cm.flush_partial_tail ||
+        cm.sample_mode == SampleMode::ClassicZeroInitWindow ||
+        accum_count <= 0) {
+      return;
     }
-    std::fill(accum.begin(), accum.end(), 0.0);
-    accum_count = 0;
+    emit_averaged_sample(cm, accum_count, /*non_destructive=*/true, out);
+  }
+
+ private:
+  void emit_averaged_sample(const CompiledMonitor &cm, int denom,
+                            bool non_destructive, DrainOutput &out) {
+    const int n_voi = cm.n_voi;
+    const int n_sensors = cm.n_sensors;
+    const size_t out_elems =
+        static_cast<size_t>(n_voi) * static_cast<size_t>(n_sensors);
+
+    // 2. Average accumulated gain @ x over denom steps.
+    sample_buf.resize(out_elems);
+    const double inv_denom = 1.0 / static_cast<double>(denom);
+    for (size_t k = 0; k < out_elems; ++k) {
+      sample_buf[k] = accum[k] * inv_denom;
+    }
+    if (!non_destructive) {
+      std::fill(accum.begin(), accum.end(), 0.0);
+      accum_count = 0;
+    }
 
     // 3. Optional observation noise (Additive / Multiplicative + optional OU).
     //    Draws in (n_sensors, n_voi) C-order matching TVB Projection.sample.
     if (has_obsnoise && cm.obsnoise.kind != NoiseKind::None &&
         obs_rng_kind != RngKind::None && out_elems > 0u) {
       noise_z_buf.resize(out_elems);
+      tvb::NumPyMT19937 mt_local{42u};
+      std::vector<double> ou_eta_local;
+      tvb::NumPyMT19937 *mt_ptr = &mt_rng;
+      std::vector<double> *eta_ptr = &ou_eta;
+      uint64_t p_step = philox_step;
+      if (non_destructive) {
+        if (obs_rng_kind == RngKind::NumPyMT19937) {
+          mt_local.set_state(mt_rng.get_state());
+          mt_ptr = &mt_local;
+        }
+        if (cm.obsnoise.ntau > 0.0) {
+          ou_eta_local = ou_eta;
+          eta_ptr = &ou_eta_local;
+        }
+      }
       if (obs_rng_kind == RngKind::NumPyMT19937) {
-        mt_rng.fill_normals_f64(noise_z_buf.data(), out_elems);
+        mt_ptr->fill_normals_f64(noise_z_buf.data(), out_elems);
       } else if (obs_rng_kind == RngKind::Philox4x32) {
         mon_detail::fill_philox_normals_f64(
-            noise_z_buf.data(), out_elems, philox_key, philox_step,
+            noise_z_buf.data(), out_elems, philox_key, p_step,
             0x80000000u | cm.monitor_idx);
-        ++philox_step;
+        if (!non_destructive) {
+          ++philox_step;
+        }
       }
 
       const bool coloured = (cm.obsnoise.ntau > 0.0);
       const double E = coloured ? std::exp(-cm.clock_dt / cm.obsnoise.ntau) : 0.0;
       const double sqrt_1_E2 =
-          coloured ? std::sqrt(std::max(0.0, 1.0 - E * E)) : 0.0;
+          coloured
+              ? std::sqrt(std::max(0.0, -std::expm1(-2.0 * cm.clock_dt / cm.obsnoise.ntau)))
+              : 0.0;
       const double dt_sqrt_lambda =
-          coloured ? (cm.clock_dt * std::sqrt(1.0 / cm.obsnoise.ntau)) : 0.0;
+          coloured ? (cm.clock_dt * std::sqrt(0.5 / cm.obsnoise.ntau)) : 0.0;
       const double sqrt_dt = coloured ? 0.0 : std::sqrt(cm.clock_dt);
 
       const auto &nsig = cm.obsnoise.nsig;
@@ -1229,8 +1311,8 @@ struct ProjectionMon {
           double raw_nz = 0.0;
           if (coloured) {
             const double eta =
-                ou_eta[idx_sv] * E + sqrt_1_E2 * noise_z_buf[idx_sv];
-            ou_eta[idx_sv] = eta;
+                (*eta_ptr)[idx_sv] * E + sqrt_1_E2 * noise_z_buf[idx_sv];
+            (*eta_ptr)[idx_sv] = eta;
             raw_nz = dt_sqrt_lambda * eta;
           } else {
             raw_nz = sqrt_dt * noise_z_buf[idx_sv];
@@ -1238,13 +1320,15 @@ struct ProjectionMon {
 
           double g = 1.0;
           if (nsig_sz == 1u) {
-            g = std::sqrt(2.0 * static_cast<double>(nsig[0]));
+            g = std::sqrt(2.0 * std::max(0.0, static_cast<double>(nsig[0])));
           } else if (nsig_sz == static_cast<size_t>(n_sensors)) {
-            g = std::sqrt(2.0 * static_cast<double>(nsig[static_cast<size_t>(s)]));
+            g = std::sqrt(
+                2.0 * std::max(0.0, static_cast<double>(nsig[static_cast<size_t>(s)])));
           } else if (nsig_sz == static_cast<size_t>(n_voi)) {
-            g = std::sqrt(2.0 * static_cast<double>(nsig[static_cast<size_t>(v)]));
+            g = std::sqrt(
+                2.0 * std::max(0.0, static_cast<double>(nsig[static_cast<size_t>(v)])));
           } else if (nsig_sz == out_elems) {
-            g = std::sqrt(2.0 * static_cast<double>(nsig[idx_vs]));
+            g = std::sqrt(2.0 * std::max(0.0, static_cast<double>(nsig[idx_vs])));
           }
 
           if (is_mul) {
@@ -1281,7 +1365,11 @@ struct ProjectionMon {
     for (size_t k = 0; k < out_elems; ++k) {
       emit_buf[k] = static_cast<float>(sample_buf[k]);
     }
-    const double ts = mon_detail::window_midpoint_timestamp(cm, m_step);
+    const double ts =
+        non_destructive
+            ? mon_detail::window_midpoint_timestamp_for_count(
+                  cm, m_step, static_cast<uint64_t>(denom))
+            : mon_detail::window_midpoint_timestamp(cm, m_step);
     mon_detail::append_emission(out, ts, emit_buf.data(), out_elems);
   }
 };
@@ -1311,6 +1399,17 @@ inline constexpr uint32_t kMonitorEngineTagProjection = 4u;
 inline PointMon make_point_mon(const CompiledMonitor &cm) {
   PointMon eng;
   eng.istep_ = (cm.istep > 0) ? cm.istep : 1;
+  eng.anti_alias_ = (cm.kind == MonitorKind::SubSample) && cm.anti_alias &&
+                    (eng.istep_ > 1);
+  eng.aa_init = false;
+  eng.aa_alpha_ = eng.anti_alias_ ? cm.aa_alpha : 0.0;
+  if (eng.anti_alias_) {
+    const size_t sample_elems =
+        static_cast<size_t>(cm.n_voi) * static_cast<size_t>(cm.n_space) *
+        static_cast<size_t>(cm.n_out_modes);
+    eng.aa_state.assign(sample_elems, 0.0);
+    eng.emit_buf.resize(sample_elems);
+  }
   return eng;
 }
 
@@ -1575,6 +1674,8 @@ inline void finalize_monitor_engine(MonitorEngine &eng,
                                     DrainOutput &out) {
   if (auto *wm = std::get_if<WindowAvgMon>(&eng)) {
     wm->finalize(cm, out);
+  } else if (auto *pm = std::get_if<ProjectionMon>(&eng)) {
+    pm->finalize(cm, out);
   }
 }
 
@@ -1594,6 +1695,10 @@ inline void serialize_monitor_engine(const MonitorEngine &eng,
         using T = std::decay_t<decltype(m)>;
         if constexpr (std::is_same_v<T, PointMon>) {
           w.push_u64(m.m_step);
+          if (m.anti_alias_) {
+            w.push_u32(m.aa_init ? 1u : 0u);
+            w.push_f64_vec(m.aa_state);
+          }
         } else if constexpr (std::is_same_v<T, WindowAvgMon>) {
           w.push_u64(m.m_step);
           w.push_i32(static_cast<int32_t>(m.accum_count));
@@ -1665,6 +1770,20 @@ inline MonitorEngine deserialize_monitor_engine(const CompiledMonitor &cm,
         using T = std::decay_t<decltype(m)>;
         if constexpr (std::is_same_v<T, PointMon>) {
           m.m_step = r.read_u64("PointMon.m_step");
+          if (m.anti_alias_) {
+            const uint32_t init_flag = r.read_u32("PointMon.aa_init");
+            if (init_flag > 1u) {
+              throw std::invalid_argument(
+                  "deserialize_monitor_engine: invalid PointMon aa_init flag");
+            }
+            auto st = r.read_f64_vec("PointMon.aa_state");
+            if (st.size() != m.aa_state.size()) {
+              throw std::invalid_argument(
+                  "deserialize_monitor_engine: PointMon aa_state size mismatch");
+            }
+            m.aa_init = (init_flag != 0u);
+            m.aa_state = std::move(st);
+          }
         } else if constexpr (std::is_same_v<T, WindowAvgMon>) {
           const uint64_t step = r.read_u64("WindowAvgMon.m_step");
           const int32_t cnt = r.read_i32("WindowAvgMon.accum_count");
@@ -1865,7 +1984,11 @@ inline size_t monitor_engine_snapshot_bytes(const MonitorEngine &eng,
       [&](const auto &m) -> size_t {
         using T = std::decay_t<decltype(m)>;
         if constexpr (std::is_same_v<T, PointMon>) {
-          return sizeof(uint32_t) + sizeof(uint64_t);
+          size_t sz = sizeof(uint32_t) + sizeof(uint64_t);
+          if (m.anti_alias_) {
+            sz += sizeof(uint8_t) + m.aa_state.size() * sizeof(double);
+          }
+          return sz;
         } else if constexpr (std::is_same_v<T, WindowAvgMon>) {
           return sizeof(uint32_t) + sizeof(uint64_t) + sizeof(int32_t) +
                  m.accum.size() * sizeof(double) +
@@ -1917,6 +2040,11 @@ inline void snapshot_monitor_engine_inplace(const MonitorEngine &eng,
         using T = std::decay_t<decltype(m)>;
         if constexpr (std::is_same_v<T, PointMon>) {
           put(&m.m_step, sizeof(m.m_step));
+          if (m.anti_alias_) {
+            const uint8_t init_b = m.aa_init ? 1u : 0u;
+            put(&init_b, sizeof(init_b));
+            put(m.aa_state.data(), m.aa_state.size() * sizeof(double));
+          }
         } else if constexpr (std::is_same_v<T, WindowAvgMon>) {
           const int32_t cnt = static_cast<int32_t>(m.accum_count);
           put(&m.m_step, sizeof(m.m_step));
@@ -1990,6 +2118,12 @@ inline void restore_monitor_engine_inplace(MonitorEngine &eng,
         using T = std::decay_t<decltype(m)>;
         if constexpr (std::is_same_v<T, PointMon>) {
           get(&m.m_step, sizeof(m.m_step));
+          if (m.anti_alias_) {
+            uint8_t init_b = 0u;
+            get(&init_b, sizeof(init_b));
+            m.aa_init = (init_b != 0u);
+            get(m.aa_state.data(), m.aa_state.size() * sizeof(double));
+          }
         } else if constexpr (std::is_same_v<T, WindowAvgMon>) {
           int32_t cnt = 0;
           get(&m.m_step, sizeof(m.m_step));

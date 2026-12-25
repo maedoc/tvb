@@ -317,7 +317,7 @@ def _lower_derived_matrices(
         if dn in mat_names:
             derived_mats.append((dn, val.reshape(n_modes, n_modes)))
         else:
-            derived_vecs.append((dn, val.ravel()))
+            derived_vecs.append((dn, val if val.ndim == 2 else val.ravel()))
     derived_ops = [tuple(op) for op in raw_ops]
     return derived_vecs, derived_mats, derived_ops
 
@@ -536,7 +536,40 @@ def _lower_mosaic_stimulus(st: Any, sub: Dict[str, Any], idx: int) -> Dict[str, 
     n_regions = int(spatial.size)
     truncated = n_regions > sub["n"]
     spatial = spatial[: sub["n"]]
+    target_kind = str(getattr(st, "target_kind", "coupling_slot"))
+    if target_kind == "state_derivative":
+        raw_svar = getattr(st, "target_svar", None)
+        if raw_svar is None:
+            raise ValueError("Mosaic stimulus with target_kind='state_derivative' requires target_svar")
+        stvars = [int(i) for i in np.atleast_1d(raw_svar)]
+        if not stvars or any(i < 0 or i >= len(sub["svars"]) for i in stvars):
+            raise ValueError(
+                f"Mosaic stimulus target_svar={stvars!r} out of range for model {sub['model']} "
+                f"with {len(sub['svars'])} state variable(s)"
+            )
+        return {
+            "fn": f"stim_{sub['name']}_{idx}",
+            "equation": type(st.stimulus.temporal).__name__,
+            "expr": expr,
+            "params": params,
+            "spatial": spatial,
+            "truncated": truncated,
+            "n_regions": n_regions,
+            "scale": float(st.projection_scale),
+            "target_kind": "state_derivative",
+            "stvars": stvars,
+        }
+    if target_kind != "coupling_slot":
+        raise ValueError(
+            f"Unsupported mosaic stimulus target_kind={target_kind!r}; "
+            "expected 'coupling_slot' or 'state_derivative'"
+        )
     targets = [int(i) for i in np.atleast_1d(st.target_cvar)]
+    if not targets or any(i < 0 or i >= len(sub["coupling_terms"]) for i in targets):
+        raise ValueError(
+            f"Mosaic stimulus target_cvar={targets!r} out of range for model {sub['model']} "
+            f"with {len(sub['coupling_terms'])} coupling term(s)"
+        )
     return {
         "fn": f"stim_{sub['name']}_{idx}",
         "equation": type(st.stimulus.temporal).__name__,
@@ -546,6 +579,7 @@ def _lower_mosaic_stimulus(st: Any, sub: Dict[str, Any], idx: int) -> Dict[str, 
         "truncated": truncated,
         "n_regions": n_regions,
         "scale": float(st.projection_scale),
+        "target_kind": "coupling_slot",
         "target_slots": targets,
         "target_names": [sub["coupling_terms"][i] for i in targets],
     }
@@ -594,7 +628,12 @@ def _lower_presigmoidal_coupling(cfun: Any, n_src_cvar: int, is_classic: bool) -
         "G": _coupling_scalar(cfun, "G", 60.0),
         "P": _coupling_scalar(cfun, "P", 1.0),
     }
-    if dynamic and n_src_cvar >= 2:
+    if dynamic:
+        if n_src_cvar < 2:
+            raise ValueError(
+                f"PreSigmoidal(dynamic=True) requires at least 2 source coupling variables "
+                f"(cvar), got {n_src_cvar}."
+            )
         return {
             "kind": "PreSigmoidalClassicDynamic" if is_classic else "PreSigmoidalDynamic",
             "params": {**base_params, "globalT": bool(getattr(cfun, "globalT", False))},
@@ -761,6 +800,13 @@ def _lower_projection(
 ) -> Dict[str, Any]:
     src_cvars = [int(i) for i in np.atleast_1d(p.source_cvar)]
     tgt_cvars = [int(i) for i in np.atleast_1d(p.target_cvar)]
+    n_tgt_slots = len(tgt["coupling_terms"])
+    invalid_tgt = [tc for tc in tgt_cvars if tc < 0 or tc >= n_tgt_slots]
+    if invalid_tgt:
+        raise ValueError(
+            f"Invalid target cvar indices {invalid_tgt} for target '{tgt['name']}'. "
+            f"Model has {n_tgt_slots} coupling term(s) (slots 0-{max(0, n_tgt_slots - 1)})."
+        )
     tgt_state_cvars = [tgt["cvar"][tc] for tc in tgt_cvars]
     cfun = _lower_coupling(getattr(p, "cfun", None), len(src_cvars), is_classic=False)
 
@@ -825,13 +871,29 @@ def _extract_monitor_voi_sel(
     return sel
 
 
-def _lower_bw_monitor(mon: Any, dt_clock: float, base: Dict[str, Any]) -> Dict[str, Any]:
+def _lower_bw_monitor(
+    mon: Any, dt_clock: float, base: Dict[str, Any], n_src_voi: int = 1, n_src_modes: int = 1
+) -> Dict[str, Any]:
+    if int(n_src_modes) != 1:
+        raise NotImplementedError("BalloonWindkessel requires one source mode")
+    if mon.period is None:
+        raise ValueError("BalloonWindkessel monitor requires an explicit period.")
+    if mon.drive_baseline is None or mon.drive_scale is None:
+        raise ValueError("BalloonWindkessel monitor requires explicit drive_baseline and drive_scale.")
     istep = int(mon._output_ticks(dt_clock))
     effective_dt = float(np.float32(float(dt_clock)))
     bw_drive_steps = int(round(10.0 / effective_dt))
     bw_bold_steps = istep // bw_drive_steps
     voi_raw = getattr(mon, "variables_of_interest", None)
-    voi_idx = 0 if voi_raw is None or len(np.atleast_1d(voi_raw)) == 0 else int(np.atleast_1d(voi_raw)[0])
+    if voi_raw is None or (isinstance(voi_raw, slice) and voi_raw == slice(None)):
+        if n_src_voi != 1:
+            raise ValueError("BalloonWindkessel requires exactly one valid observed VOI index")
+        voi_idx = 0
+    else:
+        sel = [int(i) for i in np.atleast_1d(voi_raw)]
+        if len(sel) != 1 or sel[0] < 0 or sel[0] >= n_src_voi:
+            raise ValueError("BalloonWindkessel requires exactly one valid observed VOI index")
+        voi_idx = sel[0]
     bw_params = {
         k: float(dflt if getattr(mon, k, None) is None else getattr(mon, k))
         for k, dflt in _BW_PARAM_DEFAULTS
@@ -928,7 +990,17 @@ def _resolve_eeg_ref_vec(mon: Any, sensors: Any, n_sensors: int) -> Optional[np.
         return None
     raw_rv = getattr(mon, "_ref_vec", None)
     if raw_rv is not None:
-        return np.asarray(raw_rv, dtype=np.float64).ravel()
+        rv = np.asarray(raw_rv, dtype=np.float64).ravel()
+        if rv.size == n_sensors:
+            return rv
+        rmask = getattr(mon, "_ref_vec_mask", None)
+        if rmask is not None:
+            mb = np.asarray(rmask, dtype=bool).ravel()
+            if mb.size == n_sensors and int(mb.sum()) == rv.size:
+                full_rv = np.zeros(n_sensors, dtype=np.float64)
+                full_rv[mb] = rv
+                return full_rv
+        raise ValueError(f"EEG _ref_vec length ({rv.size}) incompatible with n_sensors ({n_sensors}).")
     ref = getattr(mon, "reference", None)
     if ref == "average":
         return np.full(n_sensors, 1.0 / n_sensors, dtype=np.float64)
@@ -962,7 +1034,7 @@ def _lower_projection_monitor(
     voi_sel = None
     if voi_raw is not None and not isinstance(voi_raw, slice) and len(np.atleast_1d(voi_raw)) > 0:
         voi_sel = [int(i) for i in np.atleast_1d(voi_raw)]
-    istep = max(1, int(float(mon.period) / dt_clock)) if is_classic else max(1, _iround(float(mon.period) / dt_clock))
+    istep = max(1, _iround(float(mon.period) / dt_clock))
     return {
         **base,
         "kind": kind,
@@ -993,6 +1065,7 @@ def _lower_simple_monitor(
         return {
             **base, "kind": "SubSample", "period": float(mon.period),
             "istep": max(1, _iround(float(mon.period) / dt_clock)), "voi_sel": voi_sel,
+            "anti_alias": bool(getattr(mon, "anti_alias", False)),
         }
     if isinstance(mon, tvb_mon.TemporalAverage):
         return {
@@ -1028,7 +1101,11 @@ def _lower_monitor(
     voi_sel = _extract_monitor_voi_sel(mon, is_classic, scope, n_vois_src)
 
     if isinstance(mon, tvb_mon.BalloonWindkessel):
-        return _lower_bw_monitor(mon, dt_clock, base)
+        if scope == "local" or is_classic:
+            n_src_modes = int(subs[subnet_idx]["n_modes"])
+        else:
+            n_src_modes = 1 if all(int(s["n_modes"]) == 1 for s in subs) else max(int(s["n_modes"]) for s in subs)
+        return _lower_bw_monitor(mon, dt_clock, base, n_src_voi=n_vois_src, n_src_modes=n_src_modes)
     if isinstance(mon, tvb_mon.ProgressLogger):
         raise NotImplementedError(
             "ProgressLogger is a console-only monitor with no output stream; remove it from the "
@@ -1237,11 +1314,35 @@ def _check_schedule(subs: List[Dict[str, Any]], sched: str) -> None:
 def _lower_mosaic_subnets(nets: Any, dt0: float, rng_mode: str) -> List[Dict[str, Any]]:
     subs: List[Dict[str, Any]] = []
     used_names: Set[str] = set()
+    seen_global_nodes: Set[int] = set()
     for i, sn in enumerate(nets.subnets):
         lc_mat = sn.local_connectivity.effective_matrix if getattr(sn, "local_connectivity", None) is not None else None
         rm = getattr(sn, "surface_region_mapping", None)
         n_rois = int(getattr(sn, "n_rois", 0) or 0)
-        ni = None if sn.node_indices is None else [int(x) for x in sn.node_indices]
+        ni_raw = getattr(sn, "node_indices", None)
+        if ni_raw is None:
+            ni = None
+        else:
+            arr_ni = np.asarray(ni_raw)
+            if arr_ni.ndim != 1 or arr_ni.size != int(sn.nnodes) or arr_ni.dtype.kind not in "iu":
+                raise ValueError(
+                    f"Subnetwork '{getattr(sn, 'name', '')}' node_indices must be a 1-D integer array of length {int(sn.nnodes)}."
+                )
+            ni = [int(x) for x in arr_ni.tolist()]
+            if any(x < 0 for x in ni):
+                raise ValueError(
+                    f"Subnetwork '{getattr(sn, 'name', '')}' node_indices contains negative index."
+                )
+            if len(set(ni)) != len(ni):
+                raise ValueError(
+                    f"Subnetwork '{getattr(sn, 'name', '')}' node_indices contains duplicate indices."
+                )
+            overlap = seen_global_nodes.intersection(ni)
+            if overlap:
+                raise ValueError(
+                    f"Subnetwork '{getattr(sn, 'name', '')}' node_indices overlap with another subnetwork: {sorted(overlap)}."
+                )
+            seen_global_nodes.update(ni)
         safe_name = _sanitize_subnet_name(sn.name, used_names)
         s = _lower_model_and_integ(
             idx=i, name=safe_name, orig_name=sn.name, model=sn.model, integ=sn.scheme, n_nodes=int(sn.nnodes),
@@ -1250,7 +1351,11 @@ def _lower_mosaic_subnets(nets: Any, dt0: float, rng_mode: str) -> List[Dict[str
             classic_broadcast=False,
         )
         for k, st in enumerate(getattr(sn, "stimuli", None) or ()):
-            s["stimuli"].append(_lower_mosaic_stimulus(st, s, k))
+            st_ir = _lower_mosaic_stimulus(st, s, k)
+            if st_ir.get("target_kind") == "state_derivative":
+                s["state_stimuli"].append(st_ir)
+            else:
+                s["stimuli"].append(st_ir)
         subs.append(s)
     return subs
 

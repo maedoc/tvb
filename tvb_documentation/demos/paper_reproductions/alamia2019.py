@@ -24,7 +24,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy import signal
 from scipy.io import loadmat
-from tvb.analyzers import spectral, waves
+from tvb.analyzers import spectral
 
 from . import data_utils
 
@@ -206,8 +206,8 @@ def measure_phase_wave_direction(
 ) -> Dict[str, object]:
     """Filter into alpha band and compute adjacent-channel circular phase-gradient speed (mm/s).
 
-    Computes local differences along the 7-electrode chain (``waves.detect_phase_waves``
-    now also handles 1D chains using ``min(2, n_nodes - 1)`` neighbors).
+    Computes local differences directly along the 7-electrode chain (without calling
+    ``tvb.analyzers.waves.detect_phase_waves``).
     Positive ``adj_vel_mm_s`` indicates forward (``Oz -> Fz``) propagation.
     """
     sos = signal.butter(3, [band[0], band[1]], btype="bandpass", fs=fs_hz, output="sos")
@@ -307,7 +307,7 @@ def plot_tvb_wave_reversal(
     """Plot backward (rest) vs. forward (visual echo) wave reversal in TVB predictive-coding chain."""
     fig, axes = plt.subplots(2, 2, figsize=(12.6, 8.2))
     fig.suptitle(
-        "TVB Hierarchical Predictive-Coding Chain — Alpha Traveling-Wave Reversal",
+        "TVB 2-ODE Surrogate Chain — Alpha Traveling-Wave Reversal",
         fontsize=12,
         fontweight="bold",
     )

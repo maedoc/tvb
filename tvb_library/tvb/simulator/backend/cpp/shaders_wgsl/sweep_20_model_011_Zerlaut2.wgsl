@@ -61,18 +61,19 @@ fn zjf_div(a: ZJet2F, b: ZJet2F) -> ZJet2F {
 
 fn zjf_sqrt(a: ZJet2F) -> ZJet2F {
   let nonpos: bool = a.v <= 0.0;
-  let safe_v: f32 = select(a.v, 1.0, nonpos);
-  let s_safe: f32 = sqrt(safe_v);
+  let no_deriv: bool = a.v <= 1.0e-25;
+  let safe_v: f32 = select(a.v, 1.0, no_deriv);
+  let s_safe: f32 = sqrt(select(a.v, 1.0, nonpos));
   let sv: f32 = select(s_safe, 0.0, nonpos);
-  let d1: f32 = select(0.5 / s_safe, 0.0, nonpos);
-  let d2: f32 = select(-d1 / (2.0 * safe_v), 0.0, nonpos);
+  let d1: f32 = select(0.5 / sqrt(safe_v), 0.0, no_deriv);
+  let d2: f32 = select(-d1 / (2.0 * safe_v), 0.0, no_deriv);
   return ZJet2F(
     sv,
-    select(d1 * a.de, 0.0, nonpos),
-    select(d1 * a.di, 0.0, nonpos),
-    select(d1 * a.hee + d2 * a.de * a.de, 0.0, nonpos),
-    select(d1 * a.hei + d2 * a.de * a.di, 0.0, nonpos),
-    select(d1 * a.hii + d2 * a.di * a.di, 0.0, nonpos)
+    select(d1 * a.de, 0.0, no_deriv),
+    select(d1 * a.di, 0.0, no_deriv),
+    select(d1 * a.hee + d2 * a.de * a.de, 0.0, no_deriv),
+    select(d1 * a.hei + d2 * a.de * a.di, 0.0, no_deriv),
+    select(d1 * a.hii + d2 * a.di * a.di, 0.0, no_deriv)
   );
 }
 
@@ -112,6 +113,10 @@ fn z2_TF_jet_f32(
     Nt: f32, pce: f32, pci: f32, g: f32, Ke: f32, Ki: f32,
     Fe0: f32, Fi0: f32, Fe_ext: f32, Fi_ext: f32, wad: f32, E_L: f32,
     P: array<f32, 10>, muV0_out: ptr<function, f32>) -> ZJet2F {
+  // Intentional upstream TVB-AdEx compatibility scaling (R456-BUG-V2-51):
+  // matches zerlaut.py (`2*df*1e3`, `(df*1e3)^2`) and upstream
+  // tvb_model_reference/src/Zerlaut.py:719-740, Zerlaut_gK_gNa.py:764-785,
+  // Zerlaut_trial.py:742-763, which all Zerlaut2 demos/tests calibrate against.
   let inv_q: f32 = 1.0e-3;
   let Fe: ZJet2F = ZJet2F(Fe0, inv_q, 0.0, 0.0, 0.0, 0.0);
   let Fi: ZJet2F = ZJet2F(Fi0, 0.0, inv_q, 0.0, 0.0, 0.0);
@@ -169,7 +174,15 @@ fn z2_TF_jet_f32(
   Vth = zjf_add(Vth, zjf_scale(zjf_mul(S, T), P[9]));
   Vth = zjf_scale(Vth, 1000.0);
 
-  let arg: ZJet2F = zjf_div(zjf_sub(Vth, muV), zjf_scale(sigV, 1.4142135623730951));
+  let diff: ZJet2F = zjf_sub(Vth, muV);
+  if (sigV.v <= 0.0) {
+    if (f32_isnan(diff.v)) {
+      return zjf_const(diff.v);
+    }
+    let sat: f32 = select(select(1.0, 2.0, diff.v < 0.0), 0.0, diff.v > 0.0);
+    return zjf_div(zjf_const(sat), zjf_scale(tV, 2.0));
+  }
+  let arg: ZJet2F = zjf_div(diff, zjf_scale(sigV, 1.4142135623730951));
   return zjf_div(zjf_erfc(arg), zjf_scale(tV, 2.0));
 }
 
@@ -247,18 +260,19 @@ fn zj_div(a: ZJet2, b: ZJet2) -> ZJet2 {
 
 fn zj_sqrt(a: ZJet2) -> ZJet2 {
   let nonpos: bool = fp64_le(a.v, FP64_ZERO);
-  let safe_v: fp64 = select(a.v, FP64_ONE, nonpos);
-  let s_safe: fp64 = fp64_sqrt(safe_v);
+  let no_deriv: bool = fp64_le(a.v, vec2<f32>(1.0e-25, 0.0));
+  let safe_v: fp64 = select(a.v, FP64_ONE, no_deriv);
+  let s_safe: fp64 = fp64_sqrt(select(a.v, FP64_ONE, nonpos));
   let sv: fp64 = select(s_safe, FP64_ZERO, nonpos);
-  let d1: fp64 = select(fp64_div(FP64_HALF, s_safe), FP64_ZERO, nonpos);
-  let d2: fp64 = select(fp64_neg(fp64_div(d1, fp64_mul(FP64_TWO, safe_v))), FP64_ZERO, nonpos);
+  let d1: fp64 = select(fp64_div(FP64_HALF, fp64_sqrt(safe_v)), FP64_ZERO, no_deriv);
+  let d2: fp64 = select(fp64_neg(fp64_div(d1, fp64_mul(FP64_TWO, safe_v))), FP64_ZERO, no_deriv);
   var r: ZJet2;
   r.v = sv;
-  r.de = select(fp64_mul(d1, a.de), FP64_ZERO, nonpos);
-  r.di = select(fp64_mul(d1, a.di), FP64_ZERO, nonpos);
-  r.hee = select(fp64_add(fp64_mul(d1, a.hee), fp64_mul(d2, fp64_sq(a.de))), FP64_ZERO, nonpos);
-  r.hei = select(fp64_add(fp64_mul(d1, a.hei), fp64_mul(d2, fp64_mul(a.de, a.di))), FP64_ZERO, nonpos);
-  r.hii = select(fp64_add(fp64_mul(d1, a.hii), fp64_mul(d2, fp64_sq(a.di))), FP64_ZERO, nonpos);
+  r.de = select(fp64_mul(d1, a.de), FP64_ZERO, no_deriv);
+  r.di = select(fp64_mul(d1, a.di), FP64_ZERO, no_deriv);
+  r.hee = select(fp64_add(fp64_mul(d1, a.hee), fp64_mul(d2, fp64_sq(a.de))), FP64_ZERO, no_deriv);
+  r.hei = select(fp64_add(fp64_mul(d1, a.hei), fp64_mul(d2, fp64_mul(a.de, a.di))), FP64_ZERO, no_deriv);
+  r.hii = select(fp64_add(fp64_mul(d1, a.hii), fp64_mul(d2, fp64_sq(a.di))), FP64_ZERO, no_deriv);
   return r;
 }
 
@@ -285,6 +299,10 @@ fn z2_TF_jet(
     Nt: fp64, pce: fp64, pci: fp64, g: fp64, Ke: fp64, Ki: fp64,
     Fe0: fp64, Fi0: fp64, Fe_ext: fp64, Fi_ext: fp64, wad: fp64, E_L: fp64,
     P: array<fp64, 10>, muV0_out: ptr<function, fp64>) -> ZJet2 {
+  // Intentional upstream TVB-AdEx compatibility scaling (R456-BUG-V2-51):
+  // matches zerlaut.py (`2*df*1e3`, `(df*1e3)^2`) and upstream
+  // tvb_model_reference/src/Zerlaut.py:719-740, Zerlaut_gK_gNa.py:764-785,
+  // Zerlaut_trial.py:742-763, which all Zerlaut2 demos/tests calibrate against.
   let inv_q: fp64 = vec2<f32>(0.00100000005, -4.74974504e-11);
   var Fe: ZJet2 = zj_const(Fe0);
   Fe.de = inv_q;
@@ -348,7 +366,16 @@ fn z2_TF_jet(
   Vth = zj_add(Vth, zj_mul(zj_const(P[9]), zj_mul(S, T)));
   Vth = zj_mul(Vth, zj_const(vec2<f32>(1000.0, 0.0)));
 
-  let arg: ZJet2 = zj_div(zj_sub(Vth, muV), zj_mul(zj_const(FP64_SQRT2), sigV));
+  let diff: ZJet2 = zj_sub(Vth, muV);
+  if (fp64_le(sigV.v, FP64_ZERO)) {
+    if (fp64_isnan(diff.v)) {
+      return zj_const(diff.v);
+    }
+    let sat: fp64 = select(select(FP64_ONE, FP64_TWO, fp64_lt(diff.v, FP64_ZERO)),
+                           FP64_ZERO, fp64_gt(diff.v, FP64_ZERO));
+    return zj_div(zj_const(sat), zj_mul(zj_const(FP64_TWO), tV));
+  }
+  let arg: ZJet2 = zj_div(diff, zj_mul(zj_const(FP64_SQRT2), sigV));
   return zj_div(zj_erfc(arg), zj_mul(zj_const(FP64_TWO), tV));
 }
 
@@ -463,11 +490,19 @@ fn main(
       let invT_f: f32 = 1.0 / T_f;
       let dE_f: f32 = ((te_jf.v - E_f) + 0.5 * Cee_f * te_jf.hee + Cei_f * te_jf.hei + 0.5 * Cii_f * te_jf.hii) * invT_f;
       let dI_f: f32 = ((ti_jf.v - I_f) + 0.5 * Cee_f * ti_jf.hee + Cei_f * ti_jf.hei + 0.5 * Cii_f * ti_jf.hii) * invT_f;
-      let dCee_f: f32 = (te_jf.v * (invT_f - te_jf.v) / Ne_f + (te_jf.v - E_f) * (te_jf.v - E_f) +
+      var shot_e_f: f32 = 0.0;
+      if (Ne_f > 0.0) {
+        shot_e_f = te_jf.v * (invT_f - te_jf.v) / Ne_f;
+      }
+      var shot_i_f: f32 = 0.0;
+      if (Ni_f > 0.0) {
+        shot_i_f = ti_jf.v * (invT_f - ti_jf.v) / Ni_f;
+      }
+      let dCee_f: f32 = (shot_e_f + (te_jf.v - E_f) * (te_jf.v - E_f) +
                          2.0 * Cee_f * te_jf.de + 2.0 * Cei_f * te_jf.di - 2.0 * Cee_f) * invT_f;
       let dCei_f: f32 = ((te_jf.v - E_f) * (ti_jf.v - I_f) + Cee_f * ti_jf.de + Cei_f * te_jf.de +
                          Cei_f * ti_jf.di + Cii_f * te_jf.di - 2.0 * Cei_f) * invT_f;
-      let dCii_f: f32 = (ti_jf.v * (invT_f - ti_jf.v) / Ni_f + (ti_jf.v - I_f) * (ti_jf.v - I_f) +
+      let dCii_f: f32 = (shot_i_f + (ti_jf.v - I_f) * (ti_jf.v - I_f) +
                          2.0 * Cii_f * ti_jf.di + 2.0 * Cei_f * ti_jf.de - 2.0 * Cii_f) * invT_f;
       let dWe_f: f32 = -We_f / tw_e_f + be_f * E_f + ae_f * (muV_e_f - ELe_f) / tw_e_f;
       let dWi_f: f32 = -Wi_f / tw_i_f + bi_f * I_f + ai_f * (muV_i_f - ELi_f) / tw_i_f;
@@ -603,7 +638,15 @@ fn main(
     dI = fp64_div(dI, T);
 
     let invT: fp64 = fp64_div(FP64_ONE, T);
-    var dCee: fp64 = fp64_add(fp64_div(fp64_mul(te_j.v, fp64_sub(invT, te_j.v)), Ne),
+    var shot_e: fp64 = FP64_ZERO;
+    if (fp64_gt(Ne, FP64_ZERO)) {
+      shot_e = fp64_div(fp64_mul(te_j.v, fp64_sub(invT, te_j.v)), Ne);
+    }
+    var shot_i: fp64 = FP64_ZERO;
+    if (fp64_gt(Ni, FP64_ZERO)) {
+      shot_i = fp64_div(fp64_mul(ti_j.v, fp64_sub(invT, ti_j.v)), Ni);
+    }
+    var dCee: fp64 = fp64_add(shot_e,
                               fp64_add(fp64_sq(fp64_sub(te_j.v, E)),
                                        fp64_sub(fp64_add(fp64_mul(FP64_TWO, fp64_mul(Cee, te_j.de)),
                                                          fp64_mul(FP64_TWO, fp64_mul(Cei, te_j.di))),
@@ -618,7 +661,7 @@ fn main(
                                                                   fp64_mul(FP64_TWO, Cei))))));
     dCei = fp64_div(dCei, T);
 
-    var dCii: fp64 = fp64_add(fp64_div(fp64_mul(ti_j.v, fp64_sub(invT, ti_j.v)), Ni),
+    var dCii: fp64 = fp64_add(shot_i,
                               fp64_add(fp64_sq(fp64_sub(ti_j.v, I)),
                                        fp64_sub(fp64_add(fp64_mul(FP64_TWO, fp64_mul(Cii, ti_j.di)),
                                                          fp64_mul(FP64_TWO, fp64_mul(Cei, ti_j.de))),

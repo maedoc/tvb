@@ -57,7 +57,7 @@ _SAFE_UNARYOPS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
 def _to_json_value(obj: Any) -> Any:
     """Recursively convert NumPy arrays and scalars into plain JSON-safe objects."""
     if isinstance(obj, np.ndarray):
-        return obj.tolist()
+        return _to_json_value(obj.tolist())
     if isinstance(obj, (np.floating,)):
         val = float(obj)
         return val if np.isfinite(val) else None

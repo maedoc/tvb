@@ -71,7 +71,7 @@ DEFAULT_COUPLING_A = 0.15
 PFP_THRESHOLD_HZ = 150.0
 PULSE_NODE = 5
 PULSE_ONSET_MS = 2400.0
-PULSE_AMP_KHZ = 0.00025  # matches upstream 5HT2a_evoked_single_parameter.ipynb
+PULSE_AMP_KHZ = 0.002  # 2x upstream max (0.001 kHz) so evoked response clears null-calibrated PCIst floor (PFP=0/15)
 PULSE_WIDTH_MS = 50.0
 SIM_DURATION_MS = 4000.0
 SIM_DT_MS = 0.25
@@ -434,7 +434,7 @@ def run_vulkan_state_sweep(
                 continue
             fr_grid[i, j] = float(np.mean(sig) * 1000.0)
             lzc_grid[i, j] = float(
-                np.mean(tvb_comp.compute_lzc(sig[:, ::4], binarize="median", normalize=True, axis=0))
+                np.mean(tvb_comp.compute_lzc(sig, binarize="median", normalize=True, axis=0))
             )
 
     return {
@@ -467,6 +467,7 @@ def _simulate_condition(
     duration_ms: float = SIM_DURATION_MS,
     seed: int = 42,
     pulse_node: int | None = PULSE_NODE,
+    pulse_amp_khz: float | None = None,
     coupling_a: float = DEFAULT_COUPLING_A,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Simulate one condition with seeded C++ noise and ``EEG.from_region_gain``."""
@@ -481,6 +482,7 @@ def _simulate_condition(
         dt=SIM_DT_MS,
         coupling_a=coupling_a,
         pulse_node=pulse_node,
+        pulse_amp_khz=PULSE_AMP_KHZ if pulse_amp_khz is None else pulse_amp_khz,
     )
     eeg_mon = _make_eeg_monitor(dataset["leadfield"], period=5.0)
     tavg_mon = monitors.TemporalAverage(period=5.0)
@@ -664,7 +666,7 @@ def plot_martin2025_main(sweep_res: Dict[str, object], comp_res: Dict[str, objec
     ax.set_xticks(x)
     ax.set_xticklabels(names, rotation=18)
     ax.set_ylabel("Trial-avg PCIst (Comolatti et al. 2019)")
-    ax.set_title(f"D. Perturbational complexity (node={PULSE_NODE}, {PULSE_AMP_KHZ:.4f} kHz)")
+    ax.set_title(f"D. Perturbational complexity (node={PULSE_NODE}, {PULSE_AMP_KHZ:.5f} kHz)")
     ax.grid(axis="y", alpha=0.25)
     for bar, val in zip(bars, pci_m):
         ax.text(bar.get_x() + bar.get_width() / 2, val + max(pci_m) * 0.025, f"{val:.2f}", ha="center", va="bottom", fontsize=7.5)

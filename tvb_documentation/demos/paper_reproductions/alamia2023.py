@@ -191,12 +191,14 @@ def compute_2dfft_fw_bw_db(
     win_s: float = 1.0,
     alpha_band: Tuple[float, float] = (8.0, 12.0),
 ) -> Dict[str, float | np.ndarray]:
-    """Compute windowed 2D-FFT FW, BW, and log-ratio (dB) power relative to shuffled null.
+    """Compute windowed 2D-FFT FW/BW power log-ratio (dB; no shuffled null).
 
-    Averages linear ``p_fw`` and ``p_bw`` across windows before computing
-    ``10 * log10(p_fw / p_bw)`` (contrast with ``alamia2019.compute_windowed_2dfft_lr``,
-    which averages per-window dB ratios; by Jensen's inequality the two orders
-    can differ slightly on noisy spectra).
+    Uses ``win_s = 1.0 s`` (50% overlap; 1 Hz frequency resolution across 8–12 Hz)
+    rather than the paper Methods' 500-ms window (250-ms overlap) and shuffled-null
+    ``FW_ss / BW_ss`` normalization. Averages linear ``p_fw`` and ``p_bw`` across
+    windows before computing ``10 * log10(p_fw / p_bw)`` (contrast with
+    ``alamia2019.compute_windowed_2dfft_lr``, which averages per-window dB ratios;
+    by Jensen's inequality the two orders can differ slightly on noisy spectra).
     """
     x = np.asarray(arr_ch_t, dtype=np.float64)
     n_ch, n_t = x.shape
@@ -303,8 +305,8 @@ def plot_empirical_attention(
     axes[0].axhline(0.0, color="k", ls="--", lw=0.8)
     axes[0].set_xlabel("Electrode line (1–5 Contra | 6 Mid | 7–11 Ipsi)")
     axes[0].set_ylabel("Centered wave power (dB)")
-    axes[0].set_title("Bilateral Alpha Profile")
-    axes[0].legend(frameon=False, fontsize=8.0)
+    axes[0].set_title("Bilateral Alpha Profile", pad=38)
+    axes[0].legend(frameon=False, fontsize=7.8, loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2)
     axes[0].grid(alpha=0.3)
 
     x = np.array([0.0, 1.0])
@@ -396,7 +398,7 @@ def plot_tvb_bilateral_attention(
     axes[1, 1].axhline(0.0, color="k", ls=":", lw=1.0)
     axes[1, 1].set_xlabel("Spatial attention cue bias (+ = Attend Right)")
     axes[1, 1].set_ylabel("Alpha (8–12 Hz) FW/BW (dB, + = Oz→Fz)")
-    axes[1, 1].set_title("Cue-Gating Crossover (single seed)")
+    axes[1, 1].set_title("Cue-Gating Crossover (3-seed mean)")
     axes[1, 1].legend(frameon=False, fontsize=8.5)
     axes[1, 1].grid(alpha=0.3)
 

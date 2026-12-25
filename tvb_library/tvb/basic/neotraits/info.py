@@ -30,6 +30,7 @@ Functions that inform a user about the state of a traited class or object.
 Some of these functions are here so that they won't clutter the core trait implementation.
 """
 
+import html
 import uuid
 import numpy
 import typing
@@ -37,8 +38,8 @@ import typing
 try:
     from docutils.core import publish_parts
 except ImportError:
-    def publish_parts(param1, _param2):
-        return param1
+    def publish_parts(param1, _param2=None, **_kwargs):
+        return {'html_body': '<pre>{}</pre>'.format(html.escape(str(param1), quote=True))}
 
 
 def auto_docstring(cls):
@@ -154,7 +155,7 @@ def trait_object_str(self):
     cls = type(self)
     summary = self.summary_info()
     result = ['{} ('.format(cls.__name__)]
-    maxlenk = max(len(k) for k in summary)
+    maxlenk = max((len(k) for k in summary), default=0)
 
     for k in sorted(summary):
         result.append('  {:.<{}} {}'.format(k + ' ', maxlenk, summary[k]))
@@ -173,7 +174,7 @@ def trait_object_repr_html(self):
 
     result = [
         '<table>',
-        '<thead><h3>{}</h3></thead>'.format(cls.__name__),
+        '<thead><h3>{}</h3></thead>'.format(html.escape(cls.__name__, quote=True)),
         '<tbody>',
         '<tr><td colspan="2"><p>{}</p></td></tr>'.format(prepare_html(subtitle)) if subtitle is not None else "",
         '<tr><th></th><th style="text-align:left;width:80%">value</th></tr>',
@@ -183,7 +184,12 @@ def trait_object_repr_html(self):
 
     for k in sorted(summary):
         row_fmt = '<tr><td>{}</td><td style="text-align:left;"><pre>{}</pre></td></tr>'
-        result.append(row_fmt.format(k, summary[k]))
+        result.append(
+            row_fmt.format(
+                html.escape(str(k), quote=True),
+                html.escape(str(summary[k]), quote=True),
+            )
+        )
 
     result += ['</tbody></table>']
 
@@ -214,11 +220,11 @@ def prepare_html(doc):
     try:
         html_id = uuid.uuid1()
 
-        html = convert_rst_to_html(doc)
+        html_out = convert_rst_to_html(doc)
 
-        html = html.replace('div class="document"', f'div class="document" id="{html_id}"', 1)
-        html += fr'<script>MathJax.Hub.Queue(["Typeset", MathJax.Hub, "{html_id}"]);</script>'
+        html_out = html_out.replace('div class="document"', f'div class="document" id="{html_id}"', 1)
+        html_out += fr'<script>MathJax.Hub.Queue(["Typeset", MathJax.Hub, "{html_id}"]);</script>'
 
     except Exception:
-        html = str(doc)
-    return html
+        html_out = html.escape(str(doc), quote=True)
+    return html_out

@@ -136,8 +136,9 @@ sgm_cls = v23.build_sgm_local_expr_model()
 sgm_model = sgm_cls(
     tau_e=np.array([15.0]),
     tau_i=np.array([20.0]),
-    g_ee=np.array([0.35]),
-    g_ei=np.array([0.65]),
+    g_ee=np.array([0.0]),
+    g_ei=np.array([0.0]),
+    g_ii=np.array([0.0]),
     alpha=np.array([0.50]),
     c_drive=np.array([0.0]),
 )
@@ -171,8 +172,8 @@ sw_main = nb.sweep(
 )
 traces_main = np.asarray(sw_main.tavg["ctx"][:, :, 0, :, 0], dtype=np.float64)
 peak_f, growth = v23.compute_trace_metrics(traces_main, fs_hz=250.0)
-growth_mat = growth.reshape(len(tau_e_sw), len(alpha_sw))
-peak_mat = peak_f.reshape(len(tau_e_sw), len(alpha_sw))
+growth_mat = growth.reshape(len(alpha_sw), len(tau_e_sw)).T
+peak_mat = peak_f.reshape(len(alpha_sw), len(tau_e_sw)).T
 
 # Companion sensitivity sweep over (tau_i, g_ee) at alpha = 0.50
 sw_local = nb.sweep(
@@ -221,7 +222,8 @@ plt.show()
 # - At the default macroscopic parameters, the vertical boundary at $\alpha \approx 1/\mu_{\mathrm{dom}} \approx 1.01$
 #   reflects a **real-pole (DC / saddle-node) instability**, while complex oscillatory eigenmodes stay damped
 #   in the left-half plane; higher delay or lower $\tau_C$ shifts the oscillatory pair closer to criticality.
-# - Time-domain C++ `nb.sweep` trajectories over $(\alpha, \tau_e)$ share the exact same unified E/I
-#   parameters (`g_ee = 0.35, g_ei = 0.65, tau_i = 20 ms`) as `tvb_jacobian_stability_map` over 2500 ms
-#   runs (`burn_in = 200 ms`, post-transient envelope growth ratio), cleanly separating damped ($\alpha < \alpha_c$,
-#   negative growth) from supercritical ($\alpha > \alpha_c$, positive growth) regimes.
+# - Time-domain C++ `nb.sweep` trajectories over $(\alpha, \tau_e)$ share the exact same macroscopic E/I
+#   parameters (`g_ee = 0.0, g_ei = 0.0, g_ii = 0.0, tau_i = 20 ms`) as `tvb_jacobian_stability_map` over
+#   1600 ms runs (`burn_in = 0 ms`, post-transient envelope growth ratio), cleanly separating damped
+#   ($\alpha < \alpha_c \approx 1.01$, negative growth) from supercritical ($\alpha > \alpha_c$, positive growth)
+#   regimes. (Note: in the companion `(tau_i, g_ee)` sensitivity sweep, `tau_i` decouples when `g_ei = 0.0`.)

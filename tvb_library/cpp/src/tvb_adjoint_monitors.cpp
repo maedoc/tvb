@@ -51,10 +51,41 @@ using ObserveSampleFn =
     std::function<void(const CompiledMonitor &, std::vector<float> &)>;
 
 static void step_point_monitor_backward(
-    size_t mi, const CompiledMonitor &cm, int emit_idx, bool has_cotan,
-    size_t s_elems, const std::vector<std::vector<float>> &monitor_cotangents,
-    std::vector<double> &adj_mon_sample_buf,
+    size_t mi, const CompiledMonitor &cm,
+    const mon_ad::MonitorStepRecord &mrec, bool has_cotan, size_t s_elems,
+    const std::vector<std::vector<float>> &monitor_cotangents,
+    mon_ad::MonitorAdjointState &mad, std::vector<double> &adj_mon_sample_buf,
     const ScatterSampleVjpFn &scatter_vjp) {
+  const int emit_idx = mrec.emit_idx;
+  if (cm.kind == MonitorKind::SubSample && cm.anti_alias && cm.istep > 1) {
+    if (mad.adj_point_aa.size() != s_elems) {
+      mad.adj_point_aa.assign(s_elems, 0.0);
+    }
+    if (emit_idx >= 0 && has_cotan) {
+      const float *src = monitor_cotangents[mi].data() +
+                         static_cast<size_t>(emit_idx) * s_elems;
+      for (size_t k = 0; k < s_elems; ++k) {
+        mad.adj_point_aa[k] += static_cast<double>(src[k]);
+      }
+    }
+    adj_mon_sample_buf.resize(s_elems);
+    const bool was_init = (mrec.pre_count != 0);
+    if (!was_init) {
+      for (size_t k = 0; k < s_elems; ++k) {
+        adj_mon_sample_buf[k] = mad.adj_point_aa[k];
+        mad.adj_point_aa[k] = 0.0;
+      }
+    } else {
+      const double alpha = cm.aa_alpha;
+      const double one_minus_alpha = 1.0 - alpha;
+      for (size_t k = 0; k < s_elems; ++k) {
+        adj_mon_sample_buf[k] = alpha * mad.adj_point_aa[k];
+        mad.adj_point_aa[k] *= one_minus_alpha;
+      }
+    }
+    scatter_vjp(cm, adj_mon_sample_buf.data());
+    return;
+  }
   if (emit_idx < 0 || !has_cotan) return;
   adj_mon_sample_buf.resize(s_elems);
   const float *src =
@@ -874,7 +905,9 @@ void AdjointRunner::step_monitors_forward(uint64_t t1, StepRecord *rec,
 
     const int prev_emit = mon_outputs_[mi].n_emit;
     if (const auto *pm = std::get_if<PointMon>(&mon_engines_[mi])) {
-      if (cm.istep > 1 &&
+      const bool aa_active =
+          (cm.kind == MonitorKind::SubSample && cm.anti_alias && cm.istep > 1);
+      if (!aa_active && cm.istep > 1 &&
           ((pm->m_step + 1u) % static_cast<uint64_t>(cm.istep)) != 0u) {
         record_monitor_engine(mon_engines_[mi], cm, nullptr, mon_outputs_[mi]);
       } else {
@@ -968,9 +1001,9 @@ void AdjointRunner::step_monitors_backward(
 
     switch (mad.kind_tag) {
       case 0:
-        step_point_monitor_backward(mi, cm, mrec.emit_idx, has_cotan, s_elems,
-                                    monitor_cotangents, adj_mon_sample_buf_,
-                                    scatter_vjp);
+        step_point_monitor_backward(mi, cm, mrec, has_cotan, s_elems,
+                                    monitor_cotangents, mad,
+                                    adj_mon_sample_buf_, scatter_vjp);
         break;
       case 1:
         step_window_avg_monitor_backward(

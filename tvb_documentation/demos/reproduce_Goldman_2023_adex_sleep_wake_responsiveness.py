@@ -28,9 +28,9 @@
 # rate covariances $(C_{ee}, C_{ei}, C_{ii})$, spike-frequency adaptation $(W_e, W_i)$, and Ornstein–Uhlenbeck noise:
 #
 # $$T\dot{\nu}_\mu = (\mathcal{F}_\mu - \nu_\mu) + \frac{1}{2}c_{\lambda\eta}\frac{\partial^2\mathcal{F}_\mu}{\partial\nu_\lambda\partial\nu_\eta}, \qquad
-# \dot{W}_e = -\frac{W_e}{\tau_{w,e}} + b_e \nu_e$$
+# \dot{W}_e = -\frac{W_e}{\tau_{w,e}} + \frac{a_e}{\tau_{w,e}}(\mu_V - E_{L,e}) + b_e \nu_e$$
 #
-# Tuning spike-triggered adaptation **$b_e = 0\;\text{pA}$** produces asynchronous-irregular (AI) wakefulness,
+# (with $a_e = 0$ here, matching Goldman et al., 2023). Tuning spike-triggered adaptation **$b_e = 0\;\text{pA}$** produces asynchronous-irregular (AI) wakefulness,
 # while **$b_e = 60\;\text{pA}$** yields synchronized Up–Down slow-wave sleep (SWS).
 #
 # ## Paper vs. TVB Demo Comparison
@@ -38,9 +38,11 @@
 # |---|---|---|
 # | Mean-field model | TVB-AdEx 2nd-order (EBRAINS showcase) | Native TVB C++ `models.ZerlautAdaptationSecondOrder` |
 # | Connectome | 68-region human DTI | Bundled TVB `connectivity_76.zip` + 62-ch average-ref EEG leadfield |
-# | Integrator / coupling | `dt = 0.1 ms` | `dt = 0.25 ms` (spont/evoked), `G = 0.040` (PFP-free with full-horizon IC) |
+# | Integrator / coupling | `dt = 0.1 ms`, Eq. 12 `S = 0.5, C_jj = 1` | `dt = 0.25 ms` (spont/evoked), `G = 0.040` (row-max norm, `diag = 0`, PFP-free with full-horizon IC) |
+# | Spontaneous FC (Fig. 4) | Hemispheric blocks; `FC_II > FC_EE` (`t=-8.5, p=2.8e-17`) | **Not reproduced at `G = 0.040`**: near-zero uncorrelated FC (`FC_EE ≈ FC_II ≈ 0.00`, `PLI ≈ 0.06–0.07`) |
 # | Perturbation | Square-wave firing-rate input (`0.01, 0.1, 1.0 Hz`, 50 ms) | `PulseTrain` ($\tau=8\;\text{ms}$) on `dE/dt`: `0.00015, 0.00025, 0.00035 kHz/ms` (`~1.2, 2.0, 2.8 Hz` integrated jump) at `rPMCDL` |
-# | Complexity | Casali (2013) `PCI` (`40` trials; `20` for PCI) | `tvb.analyzers.complexity.compute_pcist` (Comolatti et al., 2019), `12` trials per condition (summed 62-ch EEG gain) |
+# | Ignition propagation (Fig. 7B–C) | Widespread Wake propagation vs. restricted SWS | **Local-only (`1/76` ROIs at `rPMCDL`) across all `b_e`**: Wake off-site `|ΔE| ≤ 0.044 Hz` stays below `4 * pre_stim_sd` (even up to `G = 0.15`, `|ΔE| ≤ 0.081 Hz`) |
+# | Complexity (Fig. 7D–F) | Casali (2013) `PCI` peaks at intermediate `b_e = 40 pA` (`40` trials) | `tvb.analyzers.complexity.compute_pcist` (Comolatti et al., 2019; debiased null-SNR floor), `12` trials: **not reproduced** — single-trial medians are `0.00`, trial-avg `PCIst` (mid) rises `0.00, 0.00, 0.00, 2.42` (`b_e = 0, 20, 40, 60 pA`) |
 # | Reference figure | Frontiers Fig. 7 (CC-BY 4.0) | Paired comparison with `Goldman_2023_ref_fig.jpg` |
 
 # %% [markdown]
@@ -116,7 +118,7 @@ print(
 # %% [markdown]
 # ## 3. Working-Point Sweep (`nb.sweep`) — Checking for Paroxysmal Fixed Points
 #
-# Higher global coupling (`G = 0.010`) allows some `b_e = 0` or stimulated `b_e = 60` trajectories on `connectivity_76.zip` to escape into the ~193 Hz paroxysmal fixed point (PFP). A quick `nb.sweep(..., device="vulkan:0", features=("mean", "std", "max"))` verifies that `G = 0.008` remains PFP-free (`max(ν_e) < 150 Hz`) across `b_e ∈ {0, 20, 40, 60} pA`.
+# Without full-horizon IC fill, trajectories on `connectivity_76.zip` can escape into the ~193 Hz paroxysmal fixed point (PFP); even lower global coupling (e.g., `G = 0.010`) relies on proper history initialization to stay clean. A quick `nb.sweep(..., device="vulkan:0", features=("mean", "std", "max"))` with full-horizon IC verifies `0/4` PFP cells (`max(ν_e) < 150 Hz`) across `G ∈ [0.010, 0.120]` and `b_e ∈ {0, 20, 40, 60} pA`, and we retain `G = 0.040` as a conservative PFP-free working point.
 
 # %%
 wp = g23.run_working_point_sweep(env, device="vulkan:0")
@@ -131,7 +133,7 @@ for j, g_val in enumerate(wp["g_vals"]):
 # %% [markdown]
 # ## 4. Spontaneous Wakefulness ($b_e = 0$ pA) vs. Slow-Wave Sleep ($b_e = 60$ pA)
 #
-# We run 14 s simulations (2 s burn-in discarded) at `G = 0.008` and compute Welch PSD (`1–3 Hz` power ratio `P_60 / P_0`), E–E and I–I zero-lag Pearson FC, and Hilbert Phase-Lag Index (PLI). Note that evoked trials initialize `W_e ~ U(0, 20 pA)` for `b_e > 0` (`U(0, 0.5)` for `b_e = 0`) with a 600 ms burn-in relative to `τ_w,e = 500 ms` to desynchronize initial phases across trials.
+# We run 14 s simulations (2 s burn-in discarded) at `G = 0.040` and compute Welch PSD (`1–3 Hz` power ratio `P_60 / P_0`), E–E and I–I zero-lag Pearson FC, and Hilbert Phase-Lag Index (PLI). Note that evoked trials initialize `W_e ~ U(0, 20 pA)` for `b_e > 0` (`U(0, 0.5)` for `b_e = 0`) with a 600 ms burn-in relative to `τ_w,e = 500 ms` to desynchronize initial phases across trials.
 
 # %%
 spont = g23.run_spontaneous_wake_vs_sleep(env, coupling_a=g23.DEFAULT_COUPLING_A)
@@ -151,7 +153,7 @@ plt.show()
 # ## 5. Cortical Perturbation (`PulseTrain`), Matched-Seed Ignition & Comolatti `PCIst`
 #
 # Using PFP-safe stimulation amplitudes (`0.00015, 0.00025, 0.00035 kHz/ms`, `~1.2, 2.0, 2.8 Hz` integrated jumps), we compute:
-# - **Matched-seed ignition latency**: first crossing of `|E_evoked - E_unstim| > 0.01 Hz` against an unstimulated simulation sharing the exact same noise seed, suppressing false triggers on spontaneous SWS Up states.
+# - **Matched-seed ignition latency**: first crossing of `|E_evoked - E_unstim| > max(4 * pre_stim_sd, 0.05 Hz)` against an unstimulated simulation sharing the exact same noise seed (using each ROI's pre-stim baseline SD from `E_unstim`, preventing false triggers from spontaneous SWS Up–Down phase drift).
 # - **Comolatti (2019) `PCIst`**: computed via `tvb.analyzers.complexity.compute_pcist` on both trial-averaged and single-trial average-referenced 62-channel EEG. Any trial exceeding `150 Hz` is counted and excluded from averaging.
 
 # %%
@@ -191,4 +193,4 @@ plt.show()
 # ## Key Takeaways
 # - **PFP-free working point (`G = 0.040` with full-horizon IC)**: Broadcasting initial conditions across the full delay horizon (`history.n_time`, avoiding random `[0, 250 Hz]` buffer fill) and aggregating surface EEG gain via `.sum(axis=1)` yields `0` PFP escapes across all `b_e ∈ {0, 20, 40, 60} pA`.
 # - **Single-parameter sleep–wake transition**: Increasing $b_e$ from `0` to `60 pA` shifts firing from steady AI wakefulness to Up–Down slow waves with the exact `1–3 Hz` PSD power ratio printed above.
-# - **Evoked wave propagation & `PCIst`**: Trial-averaged (`n = 12`) and single-trial median `PCIst` values and ignited ROI counts are printed above; raising `G` from `0.008` to `0.040` increases Wake recruitment dramatically (`1/76 → ~24/76 ROIs`), while `b_e > 0` spontaneous Up-state phase shifts can still inflate sparse supra-threshold difference counts relative to Wake.
+# - **Evoked wave propagation & `PCIst` (limitations)**: Trial-averaged (`n = 12`) and single-trial median `PCIst` values and ignited ROI counts are printed above. Using baseline-normalized `max(4 * pre_stim_sd, 0.05 Hz)` thresholding eliminates the spurious SWS Up–Down phase-drift triggers seen at fixed `0.01 Hz`, leaving only local `rPMCDL` ignition (`1/76` ROIs across all `b_e`, unlike Fig. 7B–C's widespread Wake propagation). Note that at `G = 0.040` (row-max norm, `diag = 0`), spontaneous FC is also flat noise (`~0.00`, missing Fig. 4 hemispheric blocks and `FC_II > FC_EE`). Under the autocorrelation- and rank-debiased `compute_pcist` null-SNR floor, single-trial medians collapse to `0.00` across all `b_e` and amplitudes, while trial-averaged `PCIst` stays `0.00` at low amplitude (`0.00015 kHz/ms`) and steps up only in the high-adaptation SWS states (`mid`: `0.00, 0.00, 0.00, 2.42`; `high`: `0.00, 0.00, 2.38, 2.39`), failing to reproduce the paper's intermediate `b_e = 40 pA` peak.

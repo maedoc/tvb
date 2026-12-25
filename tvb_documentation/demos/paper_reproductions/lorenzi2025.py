@@ -70,6 +70,9 @@ BAND_COLORS = {
 }
 C_CMF = "#e3c51b"
 C_TVB = "#6aa1c8"
+# Intra-cerebellar parallel-fiber coupling gain in kHz units (GrC ~ 4.5e-5 kHz -> 10 * GrC ~ 4.5e-4 kHz,
+# matching the 0.315e-3 kHz mossy-fiber drive scale rather than 0.0025 which was 2520x weaker).
+INTRA_CRBL_GAIN = 10.0
 
 
 class DecoWongWangDualChannelExpr(models.Model):
@@ -265,7 +268,7 @@ def build_open_loop_mosaic(
         sn = Subnetwork(name="crbl", model=model, scheme=_crbl_scheme(dt=dt, seed=seed), nnodes=27, monitors=mons)
         # Integer target channel 1 = CerebellarMF "parallel" coupling term (state index 0 = GrC)
         sn.projections = [
-            intra(sn, 0, 1, weights=weights_27, lengths=lengths_27, cv=3.0, coupling=Linear(a=0.0025))
+            intra(sn, 0, 1, weights=weights_27, lengths=lengths_27, cv=3.0, coupling=Linear(a=INTRA_CRBL_GAIN))
         ]
         return NetworkSet(subnets=[sn]).configure(), [_crbl_initial_state(27)]
 
@@ -328,7 +331,7 @@ def build_closed_loop_cmf_mosaic(
     #   CerebellarMF:      0="mossy",  1="parallel"; source state 0=GrC, 3=PC
     #   DecoWongWangDual:  0="c_exc",  1="c_inh_pc"; source state 0=S_e
     crbl.projections = [
-        intra(crbl, 0, 1, weights=w_cc, lengths=l_cc, cv=3.0, coupling=Linear(a=0.0025))
+        intra(crbl, 0, 1, weights=w_cc, lengths=l_cc, cv=3.0, coupling=Linear(a=INTRA_CRBL_GAIN))
     ]
     # Effective excitatory gain: G_eff = G * a = 2.0 * 0.25 = 0.50
     cereb_dcn.projections = [
@@ -370,7 +373,7 @@ def build_homogeneous_tvb_mosaic(
 
 def run_open_loop_study(
     dataset: Dict[str, object],
-    sim_len_ms: float = 36000.0,
+    sim_len_ms: float = 57600.0,
 ) -> Dict[str, object]:
     """Run 27-node open-loop comparison (CRBL MF vs WW, WC, GO) across subjects."""
     sids: List[str] = dataset["subject_ids"]
@@ -476,7 +479,7 @@ def _extract_closed_loop_fcs(sim: Simulator) -> Tuple[np.ndarray, np.ndarray, np
 
 def run_closed_loop_study(
     dataset: Dict[str, object],
-    sim_len_ms: float = 36000.0,
+    sim_len_ms: float = 57600.0,
 ) -> Dict[str, object]:
     """Run 126-node closed-loop cMF-TVB vs homogeneous TVB across subjects."""
     sids: List[str] = dataset["subject_ids"]
@@ -486,11 +489,17 @@ def run_closed_loop_study(
         "dcn_cmf": [], "dcn_tvb": [],
         "wb_cmf": [], "wb_tvb": [],
     }
+    fc_corr = {
+        "crbl_cmf": [], "crbl_tvb": [],
+        "dcn_cmf": [], "dcn_tvb": [],
+        "wb_cmf": [], "wb_tvb": [],
+    }
     fc_crbl_cmf, fc_crbl_tvb, emp_fc_crbl_list = [], [], []
     coh_cmf, coh_tvb = [], []
-    emp_coh_means, cmf_coh_means, tvb_coh_means = [], [], []
+    emp_coh_means, emp_full_coh_means, cmf_coh_means, tvb_coh_means = [], [], [], []
     coh_nperseg = 0
     sim_n_trs = 0
+    emp_n_windows = 0
     rates_250hz = []
     example_t, example_rates = None, None
     backend_used = None
@@ -537,17 +546,45 @@ def run_closed_loop_study(
         res["dcn_tvb"].append(_bold_timepoint_mae(emp_norm[:, DCN_INDICES], sim_t_norm[:, DCN_INDICES]))
         res["wb_cmf"].append(_bold_timepoint_mae(emp_norm, sim_c_norm))
         res["wb_tvb"].append(_bold_timepoint_mae(emp_norm, sim_t_norm))
+        wb_c_full = np.zeros((b_crbl_c.shape[0], 126), dtype=np.float64)
+        wb_c_full[:, CRBL_CTX_INDICES] = b_crbl_c
+        wb_c_full[:, CEREB_DCN_INDICES] = b_crbl_dcn
+        fc_wb_c = _sim_bold_to_fc(wb_c_full)
+        fc_dcn_c = fc_wb_c[np.ix_(DCN_INDICES, DCN_INDICES)]
+        fc_dcn_t = fc_wb_t[np.ix_(DCN_INDICES, DCN_INDICES)]
+        emp_dcn = emp_wb[np.ix_(DCN_INDICES, DCN_INDICES)]
+        fc_corr["crbl_cmf"].append(_fc_upper_corr(emp_crbl, fc_crbl_c))
+        fc_corr["crbl_tvb"].append(_fc_upper_corr(emp_crbl, fc_crbl_t))
+        fc_corr["dcn_cmf"].append(_fc_upper_corr(emp_dcn, fc_dcn_c))
+        fc_corr["dcn_tvb"].append(_fc_upper_corr(emp_dcn, fc_dcn_t))
+        fc_corr["wb_cmf"].append(_fc_upper_corr(emp_wb, fc_wb_c))
+        fc_corr["wb_tvb"].append(_fc_upper_corr(emp_wb, fc_wb_t))
         fc_crbl_cmf.append(fc_crbl_c)
         fc_crbl_tvb.append(fc_crbl_t)
 
-        # Match nperseg across empirical and simulated BOLD coherence to avoid single-segment degeneracy (= 1.0).
+        # Match both nperseg and series length (via averaged non-overlapping sim_n_trs-TR empirical windows)
+        # so empirical and simulated Welch MSC share the same finite-DOF null bias.
         sim_n_trs = int(n_pts)
         coh_nperseg = max(4, min(128, sim_n_trs // 3))
-        emp_coh, _ = _bold_coherence_matrix(sub["emp_bold"][:, CRBL_CTX_INDICES], nperseg=coh_nperseg)
+        emp_ts = sub["emp_bold"][:, CRBL_CTX_INDICES]
+        emp_full_coh, _ = _bold_coherence_matrix(emp_ts, nperseg=coh_nperseg)
+        n_win = emp_ts.shape[0] // sim_n_trs
+        emp_n_windows = int(max(1, n_win))
+        if n_win >= 1:
+            emp_coh = np.mean(
+                [
+                    _bold_coherence_matrix(emp_ts[w * sim_n_trs : (w + 1) * sim_n_trs], nperseg=coh_nperseg)[0]
+                    for w in range(n_win)
+                ],
+                axis=0,
+            )
+        else:
+            emp_coh = emp_full_coh
         cmf_coh_m, _ = _bold_coherence_matrix(b_crbl_c[b_cut:], nperseg=coh_nperseg)
         tvb_coh_m, _ = _bold_coherence_matrix(b_wb_arr[b_cut:, CRBL_CTX_INDICES], nperseg=coh_nperseg)
         iu = np.triu_indices(emp_coh.shape[0], k=1)
         emp_coh_means.append(float(np.mean(emp_coh[iu])))
+        emp_full_coh_means.append(float(np.mean(emp_full_coh[iu])))
         cmf_coh_means.append(float(np.mean(cmf_coh_m[iu])))
         tvb_coh_means.append(float(np.mean(tvb_coh_m[iu])))
         coh_cmf.append(_coherence_metrics(emp_coh, cmf_coh_m))
@@ -565,6 +602,7 @@ def run_closed_loop_study(
         "weights_33": subjects[sids[0]]["weights_126"][np.ix_(np.arange(93, 126), np.arange(93, 126))],
         "labels_33": subjects[sids[0]]["labels_126"][93:126],
         "mae": {k: np.array(v) for k, v in res.items()},
+        "fc_corr": {k: np.array(v) for k, v in fc_corr.items()},
         "emp_fc_crbl_mean": np.mean(emp_fc_crbl_list, axis=0),
         "cmf_fc_crbl_mean": np.mean(fc_crbl_cmf, axis=0),
         "tvb_fc_crbl_mean": np.mean(fc_crbl_tvb, axis=0),
@@ -577,7 +615,9 @@ def run_closed_loop_study(
         "coherence_meta": {
             "nperseg": int(coh_nperseg),
             "sim_n_trs": int(sim_n_trs),
+            "emp_n_windows": int(emp_n_windows),
             "emp_mean": float(np.mean(emp_coh_means)),
+            "emp_full_mean": float(np.mean(emp_full_coh_means)),
             "cmf_mean": float(np.mean(cmf_coh_means)),
             "tvb_mean": float(np.mean(tvb_coh_means)),
         },
@@ -930,9 +970,17 @@ def summarize_table3_coherence(closed_res: Dict[str, object]) -> str:
     meta = closed_res.get("coherence_meta", {})
     lines = []
     if meta:
+        emp_win = meta.get("emp_n_windows", 1)
+        emp_full = meta.get("emp_full_mean")
+        full_note = f", full-1200TR emp={emp_full:.4f}" if emp_full is not None else ""
         lines.append(
-            f"Shared nperseg={meta['nperseg']} (sim post-burn-in TRs={meta['sim_n_trs']}) | "
-            f"mean off-diag coh: emp={meta['emp_mean']:.4f}, cMF-TVB={meta['cmf_mean']:.4f}, TVB={meta['tvb_mean']:.4f}"
+            f"Shared nperseg={meta['nperseg']} on matched {meta['sim_n_trs']}-TR windows (emp avg of {emp_win} windows) | "
+            f"mean off-diag MSC: emp_matched={meta['emp_mean']:.4f}{full_note}, "
+            f"cMF-TVB={meta['cmf_mean']:.4f}, TVB={meta['tvb_mean']:.4f}"
+        )
+        lines.append(
+            "Note: short 54-TR Welch windows (nperseg=18, noverlap=9) carry substantial finite-DOF MSC null bias "
+            "(~0.21-0.23 for white noise vs. ~0.009 at 1200 TRs); matching empirical window length equates this bias."
         )
     lines.append("Metric      | cMF-TVB mean | TVB mean     | p-value (paired t)")
     lines.append("-" * 64)

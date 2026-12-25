@@ -400,10 +400,23 @@ def test_fit_problem_and_shooting_gradients_and_freeze_unfreeze():
     )
     assert not np.allclose(res_frozen.z[len(m.weights) :], z_pert[len(m.weights) :])
 
-    # ShootingProblem with NeuralODE weights
+    # ShootingProblem with NeuralODE weights (zero-delay network per R456-BUG-V3-03)
+    conn_nd = _tiny_connectivity(n_regions=3, speed=np.inf, dt=0.2)
+    conn_nd.tract_lengths = np.zeros_like(conn_nd.tract_lengths)
+    conn_nd.configure()
+    sim_nd = simulator.Simulator(
+        model=m,
+        connectivity=conn_nd,
+        coupling=coupling.Linear(a=np.array([0.25])),
+        integrator=integrators.HeunDeterministic(dt=0.2),
+        monitors=(monitors.Raw(),),
+        initial_conditions=ic[:1].copy(),
+        backend="cpp",
+    ).configure()
+    (_, y_true_nd), = sim_nd.run(simulation_length=4.0)
     sprob = ShootingProblem(
-        sim,
-        target_data=y_true,
+        sim_nd,
+        target_data=y_true_nd,
         params=[FitParameter("classic.weights"), FitParameter("classic.tau", bounds=(0.5, 4.0))],
         n_windows=2,
         continuity_weight=1.0,

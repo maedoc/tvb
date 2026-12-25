@@ -201,7 +201,16 @@ class StimuliRegion(SpatioTemporalPattern):
         """
         Wrap weight List into a Numpy array, as it is requested by the simulator.
         """
-        return numpy.array(self.weight)[:, numpy.newaxis]
+        arr = numpy.array(self.weight)
+        if arr.ndim == 0:
+            return arr.reshape((1, 1))
+        if arr.ndim == 1:
+            return arr[:, numpy.newaxis]
+        if arr.ndim == 2 and 1 in arr.shape:
+            return arr.reshape((-1, 1))
+        raise ValueError(
+            f"StimuliRegion.weight must be 1D or a singleton 2D vector (N, 1)/(1, N), got shape {arr.shape}."
+        )
 
     def configure_space(self, region_mapping=None):
         """

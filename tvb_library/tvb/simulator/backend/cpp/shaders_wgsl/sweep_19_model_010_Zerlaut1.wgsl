@@ -60,7 +60,16 @@ fn z1_TF(
   Vth_v = fp64_add(Vth_v, fp64_add(fp64_mul(P[4], fp64_sq(V)), fp64_add(fp64_mul(P[5], fp64_sq(S)), fp64_mul(P[6], fp64_sq(T)))));
   Vth_v = fp64_add(Vth_v, fp64_add(fp64_mul(P[7], fp64_mul(V, S)), fp64_add(fp64_mul(P[8], fp64_mul(V, T)), fp64_mul(P[9], fp64_mul(S, T)))));
   let Vth: fp64 = fp64_mul(Vth_v, vec2<f32>(1000.0, 0.0));
-  let arg: fp64 = fp64_div(fp64_sub(Vth, muV), fp64_mul(FP64_SQRT2, sigV));
+  let diff: fp64 = fp64_sub(Vth, muV);
+  if (fp64_le(sigV, FP64_ZERO)) {
+    if (fp64_isnan(diff)) {
+      return diff;
+    }
+    let sat: fp64 = select(select(FP64_ONE, FP64_TWO, fp64_lt(diff, FP64_ZERO)),
+                           FP64_ZERO, fp64_gt(diff, FP64_ZERO));
+    return fp64_div(sat, fp64_mul(FP64_TWO, tV));
+  }
+  let arg: fp64 = fp64_div(diff, fp64_mul(FP64_SQRT2, sigV));
   return fp64_div(fp64_erfc(arg), fp64_mul(FP64_TWO, tV));
 }
 

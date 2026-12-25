@@ -87,7 +87,7 @@ w_mat, lengths_mm, _ = pe.build_motor_cortico_subcortical_connectome()
 n_rois = w_mat.shape[0]
 omega_rad_ms = 2.0 * np.pi * 10.0 * 1e-3
 dt_ms = 1.0
-sim_len_ms = 2600.0
+sim_len_ms = 8600.0  # Full 1400 ms pre-TMS + 7200 ms post-TMS (> 7 tau, no zero-pad truncation)
 
 conn = Connectivity(
     weights=w_mat,
@@ -178,15 +178,14 @@ print(f"No-TMS paired null max |Δpower|: {np.abs(null_dpow).max():.2e} (exact z
 
 pre_alpha, paired_dpow = run_paired_tms_ensemble(a_val=-0.001, amp=0.085, n_trials=96, seed0=100)
 
-# Transform signed paired Δpower through 3T canonical Balloon-Windkessel HRF (stephan2007_3t)
-pad_tail = np.zeros((paired_dpow.shape[0], 6000, n_rois), dtype=np.float64)
-drive_all = np.concatenate([paired_dpow, pad_tail], axis=1)
-bold_traces = np.zeros((drive_all.shape[0], 43, n_rois), dtype=np.float64)
-for ti in range(drive_all.shape[0]):
+# Transform full continuous signed paired Δpower through 3T canonical Balloon-Windkessel HRF (stephan2007_3t)
+bold_list = []
+for ti in range(paired_dpow.shape[0]):
     b_t, b_y = apply_balloon_windkessel(
-        drive_all[ti], dt_ms=dt_ms, tr_ms=200.0, drive_scale=40.0, preset="stephan2007_3t"
+        paired_dpow[ti], dt_ms=dt_ms, tr_ms=200.0, drive_scale=40.0, preset="stephan2007_3t"
     )
-    bold_traces[ti] = b_y
+    bold_list.append(b_y)
+bold_traces = np.stack(bold_list, axis=0)
 
 # Signed evoked ΔBOLD averaged across the 3T HRF peak window [2.0, 5.5] s post-TMS
 bold_t_s = (b_t - 1400.0) / 1000.0
@@ -206,7 +205,7 @@ print(
 # %% [markdown]
 # ## 3. Bifurcation-Proximity Sweep Demonstrating Causal Gating Near Criticality
 #
-# Sweeping the Hopf bifurcation parameter $a \in [-0.008, +0.006]\,\mathrm{ms}^{-1}$ with matched `(TMS, no-TMS)` pairs isolates genuine nonlinear state-dependent gating that peaks right near the bifurcation boundary ($a \approx -0.001\,\mathrm{ms}^{-1}$) and turns negative in the rigid supercritical regime.
+# Sweeping the Hopf bifurcation parameter $a \in [-0.008, +0.006]\,\mathrm{ms}^{-1}$ with matched `(TMS, no-TMS)` pairs isolates genuine nonlinear state-dependent gating that peaks right near the bifurcation boundary ($a \approx -0.001\,\mathrm{ms}^{-1}$) and decays near zero in the rigid supercritical regime (whole-network mean `+0.0003` at `a = +0.006 ms^-1`; subcortical mean `-0.0028` and `rThal` `-0.0990` turn negative).
 
 # %%
 sweep_a = np.array([-0.008, -0.004, -0.001, 0.002, 0.006])

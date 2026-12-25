@@ -74,7 +74,11 @@ def hinton_diagram(connectivity_weights, num, max_weight=None):
     height, width = connectivity_weights.shape
 
     if not max_weight:
-        max_weight = 2 ** numpy.ceil(numpy.log(numpy.max(numpy.abs(connectivity_weights))) / numpy.log(2))
+        max_abs = float(numpy.max(numpy.abs(connectivity_weights))) if connectivity_weights.size else 0.0
+        if max_abs == 0.0:
+            max_weight = 1.0
+        else:
+            max_weight = 2 ** numpy.ceil(numpy.log(max_abs) / numpy.log(2))
 
     # pyplot.fill(numpy.array([0,width,width,0]),numpy.array([0,0,height+0.5,height+0.5]),'gray')
     pyplot.axis('equal')
@@ -269,13 +273,13 @@ def show_me_the_colours():
     """
     Create a plot of matplotlibs built-in "named" colours...
     """
-    colours = matplotlib.colors.cnames.keys()
+    colours = list(matplotlib.colors.cnames.keys())
     number_of_colors = len(colours)
     colours_fig = pyplot.figure(num="Built-in colours")
     rows = int(numpy.ceil(numpy.sqrt(number_of_colors)))
-    columns = int(numpy.floor(numpy.sqrt(number_of_colors)))
+    columns = int(numpy.ceil(number_of_colors / rows))
     for k in range(number_of_colors):
-        ax = colours_fig.add_subplot(rows, columns, k)
+        ax = colours_fig.add_subplot(rows, columns, k + 1)
         ax.set_yticklabels([])
         ax.set_xticklabels([])
         ax.set_facecolor(colours[k])
@@ -322,7 +326,7 @@ def plot_3d_centres(xyz):
 
     fig = pyplot.figure(1)
     fig.clf()
-    ax = Axes3D(fig)
+    ax = fig.add_subplot(111, projection='3d')
     ax.plot(xyz[:, 0], xyz[:, 1], xyz[:, 2], 'o', alpha=0.6)
     ax.set_xlim([min(xyz[:, 0]), max(xyz[:, 0])])
     ax.set_ylim([min(xyz[:, 1]), max(xyz[:, 1])])
@@ -386,6 +390,8 @@ def plot_tri_matrix(mat, figure=None, num='plot_part_of_this_matrix', size=None,
     ax_im = fig.add_subplot(1, 1, 1)
 
     N = mat.shape[0]
+    if mat.ndim != 2 or mat.shape[0] != mat.shape[1] or N < 2:
+        raise ValueError(f"plot_tri_matrix requires a square matrix with N >= 2, got shape {mat.shape}.")
     idx = numpy.arange(N)
 
     if colourbar:
@@ -428,7 +434,8 @@ def plot_tri_matrix(mat, figure=None, num='plot_part_of_this_matrix', size=None,
     if node_labels is not None:
         for i in range(0, mat_copy.shape[0]):
             if i < (mat_copy.shape[0] - 1):
-                ax.text(i - 0.3, i, node_labels[i], rotation=x_tick_rot)
+                ax.text(i, i - 0.1, node_labels[i], rotation=x_tick_rot,
+                        horizontalalignment='center', verticalalignment='bottom')
             if i > 0:
                 ax.text(-1, i + 0.3, node_labels[i],
                         horizontalalignment='right')
@@ -458,26 +465,40 @@ def plot_tri_matrix(mat, figure=None, num='plot_part_of_this_matrix', size=None,
         # Set the ticks - if 0 is in the interval of values, set that, as well
         # as the min, max values:
         if min_val < 0:
-            ticks = [color_min, min_val, 0, max_val, color_max]
+            raw_ticks = [color_min, min_val, 0.0, max_val, color_max]
         # set the min, mid and  max values:
         else:
-            ticks = [color_min, min_val, (color_max - color_min) / 2., max_val, color_max]
+            raw_ticks = [color_min, min_val, (color_min + color_max) / 2., max_val, color_max]
+
+        span = float(color_max - color_min)
+        if not numpy.isfinite(span) or span <= 0.0:
+            ticks = [float(color_min)]
+            boundaries = None
+        else:
+            min_gap = 0.06 * span
+            candidates = sorted(
+                float(t) for t in raw_ticks
+                if numpy.isfinite(t) and (color_min <= t <= color_max)
+            )
+            ticks = [float(color_min)]
+            for t in candidates:
+                if (t - ticks[-1]) >= min_gap and (color_max - t) >= min_gap:
+                    ticks.append(t)
+            if (color_max - ticks[-1]) > 0.0:
+                ticks.append(float(color_max))
+            boundaries = numpy.linspace(color_min, color_max, 256)
 
         # colourbar:
         if IMPORTED_MPL_TOOLKITS:
             cb = fig.colorbar(im, cax=ax_cb, orientation='horizontal',
-                              cmap=cmap,
-                              norm=im.norm,
-                              boundaries=numpy.linspace(color_min, color_max, 256),
+                              boundaries=boundaries,
                               ticks=ticks,
                               format='%.2f')
 
         else:
             # the colourbar will be wider than the matrix
             cb = fig.colorbar(im, orientation='horizontal',
-                              cmap=cmap,
-                              norm=im.norm,
-                              boundaries=numpy.linspace(color_min, color_max, 256),
+                              boundaries=boundaries,
                               ticks=ticks,
                               format='%.2f')
 
@@ -594,7 +615,7 @@ def plot_fast_kde(x, y, kern_nx=None, kern_ny=None, gridsize=(500, 500),
     # ---- Make the gaussian kernel -------------------------------------------
 
     # First, determine how big the kernel needs to be
-    std_devs = numpy.diag(numpy.sqrt(cov))
+    std_devs = numpy.sqrt(numpy.maximum(numpy.diag(cov), 0.0))
 
     if kern_nx is None or kern_ny is None:
         kern_nx, kern_ny = numpy.round(scotts_factor * 2 * numpy.pi * std_devs)
@@ -602,6 +623,8 @@ def plot_fast_kde(x, y, kern_nx=None, kern_ny=None, gridsize=(500, 500),
     else:
         kern_nx = numpy.round(kern_nx / dx)
         kern_ny = numpy.round(kern_ny / dy)
+    kern_nx = max(1, int(kern_nx))
+    kern_ny = max(1, int(kern_ny))
 
     # Determine the bandwidth to use for the gaussian kernel
     inv_cov = numpy.linalg.inv(cov * scotts_factor ** 2)
@@ -636,7 +659,8 @@ def plot_fast_kde(x, y, kern_nx=None, kern_ny=None, gridsize=(500, 500),
     # ---- Produce pdf                        --------------------------------
 
     if pdf:
-        norm_factor, _ = sp.integrate.nquad(grid, [[xmin, xmax], [ymin, ymax]])
+        _trapz = numpy.trapezoid if hasattr(numpy, "trapezoid") else getattr(numpy, "trapz")
+        norm_factor = _trapz(_trapz(grid, dx=dy, axis=0), dx=dx, axis=0)
 
     # Normalize the result
     grid /= norm_factor

@@ -195,13 +195,16 @@ fn eval_equation_static(eq_kind: u32, params_off: u32, x: fp64) -> fp64 {
       return FP64_ZERO;
     }
     let log_u: fp64 = fp64_log(u);
+    let log_l: fp64 = select(FP64_ZERO, fp64_log(p2), is_mix);
     let n_terms: u32 = select(1u, 2u, is_mix);
     var terms: array<fp64, 2>;
     terms[0] = FP64_ZERO;
     terms[1] = FP64_ZERO;
     for (var ti: u32 = 0u; ti < n_terms; ti += 1u) {
       let av: fp64 = a_arr[ti];
-      let ex: fp64 = fp64_sub(fp64_sub(fp64_mul(fp64_sub(av, FP64_ONE), log_u), u), fp64_lgamma(av));
+      let ex: fp64 = fp64_add(
+          fp64_sub(fp64_sub(fp64_mul(fp64_sub(av, FP64_ONE), log_u), u), fp64_lgamma(av)),
+          log_l);
       terms[ti] = fp64_exp(ex);
     }
     if (!is_mix) {

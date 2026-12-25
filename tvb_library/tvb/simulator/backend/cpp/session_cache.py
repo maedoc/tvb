@@ -129,7 +129,7 @@ def _hash_ndarray(val: np.ndarray, seen: Optional[set]) -> Any:
         active = set() if seen is None else seen
         return ("nd_obj", val.shape, "object", tuple(_hash_value(x, active) for x in val.flat))
     dtype_s = str(val.dtype)
-    if not val.flags.writeable and val.flags.c_contiguous:
+    if not val.flags.writeable and val.flags.c_contiguous and val.base is None:
         cache_key = (id(val), val.shape, dtype_s)
         with _RO_ARRAY_HASH_LOCK:
             cached_digest = _RO_ARRAY_HASH_CACHE.get(cache_key)
@@ -160,7 +160,7 @@ def _hash_mapping(val: Mapping[Any, Any], seen: Optional[set]) -> Any:
 def _hash_value(val: Any, _seen: Optional[set] = None) -> Any:
     """Return a hashable canonical digest for numeric, sparse, or container values."""
     if val is None or isinstance(val, (bool, int, float, str)):
-        return ("scalar", val)
+        return ("scalar", type(val).__qualname__, val)
     if isinstance(val, (bytes, bytearray)):
         return ("bytes", hashlib.sha256(bytes(val)).hexdigest())
     if isinstance(val, np.generic):
@@ -203,7 +203,7 @@ def _as_patchable_f32(val: Any, nnodes: Optional[int]) -> Optional[np.ndarray]:
         return None
     if raw.dtype.kind not in ("i", "u", "f"):
         return None
-    f32 = np.ascontiguousarray(raw, dtype=np.float32).ravel()
+    f32 = np.array(raw, dtype=np.float32, copy=True, order="C").ravel()
     valid_len = f32.size == 1 or (nnodes is not None and f32.size == nnodes)
     if not valid_len or not bool(np.all(np.isfinite(f32))):
         return None
@@ -223,7 +223,7 @@ def _model_struct_and_params(
     t_names = getattr(type(model), "declarative_attrs", ())
     params_sig = []
     for k in sorted(t_names):
-        if k.startswith("_"):
+        if k.startswith("_") or k in ("gid", "title"):
             continue
         val = getattr(model, k, None)
         if callable(val):
@@ -260,7 +260,7 @@ def _cfun_struct_and_params(
     t_names = getattr(type(cfun), "declarative_attrs", ())
     attrs_sig = []
     for k in sorted(t_names):
-        if k.startswith("_"):
+        if k.startswith("_") or k in ("gid", "title"):
             continue
         val = getattr(cfun, k, None)
         if callable(val):
@@ -317,9 +317,17 @@ def _subnet_struct_and_params(
     nnodes = int(getattr(sn, "nnodes", 0))
     scheme = getattr(sn, "scheme", None)
     noise = getattr(scheme, "noise", None)
+    noise_rs = getattr(noise, "random_stream", None)
+    noise_rs_sig = None
+    if noise_rs is not None and hasattr(noise_rs, "get_state"):
+        try:
+            noise_rs_sig = _hash_value(noise_rs.get_state())
+        except Exception:
+            noise_rs_sig = repr(noise_rs)
     noise_sig = (
         type(noise).__name__,
-        _obj_attrs_digest(noise, ("nsig", "ntau", "b", "tau")),
+        _obj_attrs_digest(noise, ("nsig", "ntau", "b", "tau", "noise_seed", "_eta")),
+        noise_rs_sig,
     )
     intra_projs = tuple(
         _projection_struct_and_params(
@@ -333,8 +341,31 @@ def _subnet_struct_and_params(
         _model_struct_and_params(sn_name, nnodes, getattr(sn, "model", None), snapshot),
         type(scheme).__name__,
         float(getattr(scheme, "dt", 0.0)),
+        _obj_attrs_digest(
+            scheme,
+            (
+                "state_variable_boundaries",
+                "bounded_state_variable_indices",
+                "clamped_state_variable_values",
+                "clamped_state_variable_indices",
+                "_integration_state_variable_boundaries",
+                "_clamped_integration_state_variable_indices",
+                "_clamped_integration_state_variable_values",
+            ),
+        ),
         noise_sig,
-        _obj_attrs_digest(sn, ("node_indices", "region_mapping", "local_connectivity", "stimuli")),
+        _obj_attrs_digest(
+            sn,
+            (
+                "accum_mode",
+                "node_indices",
+                "surface_region_mapping",
+                "n_rois",
+                "n_vertices",
+                "local_connectivity",
+                "stimuli",
+            ),
+        ),
         intra_projs,
     )
 
@@ -369,25 +400,41 @@ def _monitors_signature(monitors: Sequence[Any]) -> Tuple[Any, ...]:
     return tuple(
         (
             type(m).__name__,
-            float(getattr(m, "period", 0.0)),
+            None if getattr(m, "period", None) is None else float(m.period),
             _obj_attrs_digest(
                 m,
                 (
                     "variables_of_interest",
                     "gain",
                     "spatial_mean",
+                    "spatial_mask",
+                    "region_mapping",
                     "hrf_kernel",
+                    "hrf_length",
                     "obsnoise",
-                    "tau_s",
-                    "tau_f",
-                    "tau_o",
-                    "alpha",
-                    "E0",
-                    "V0",
+                    "drive_baseline",
+                    "drive_scale",
+                    "signal_decay_s",
+                    "flow_feedback_s2",
+                    "transit_time_s",
+                    "grubb_exponent",
+                    "resting_extraction",
+                    "intravascular_ratio",
+                    "frequency_offset_hz",
+                    "relaxation_rate_per_s",
+                    "echo_time_s",
+                    "resting_blood_volume",
                     "reference",
+                    "_ref_vec",
+                    "_ref_vec_mask",
+                    "projection",
+                    "anti_alias",
                 ),
             ),
-            _obj_attrs_digest(getattr(m, "sensors", None), ("usable", "labels")),
+            _obj_attrs_digest(
+                getattr(m, "sensors", None),
+                ("usable", "labels", "locations", "orientations"),
+            ),
         )
         for m in monitors
     )
@@ -555,6 +602,7 @@ class _SessionCacheStore:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._lru.clear()
 
 
 _GLOBAL_SESSION_CACHE = _SessionCacheStore()

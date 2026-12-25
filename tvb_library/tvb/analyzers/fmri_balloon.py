@@ -379,9 +379,16 @@ class BalloonModel(HasTraits):
             Generalized BOLD signal model.
             Page 400 in [Stephan2007]_, Eq. (12)
             """
-            k1 = 4.3 * self.nu_0 * self.E0 * self.TE
-            k2 = self.epsilon * self.r_0 * self.E0 * self.TE
-            k3 = 1 - self.epsilon
+            eps = self.epsilon
+            if isinstance(eps, numpy.ndarray) and eps.size == 1:
+                eps = float(eps.item())
+            k1 = float(4.3 * float(self.nu_0) * float(self.E0) * float(self.TE))
+            k2 = eps * float(self.r_0) * float(self.E0) * float(self.TE)
+            k3 = 1.0 - eps
+            if numpy.ndim(k2) == 0:
+                k2 = float(k2)
+            if numpy.ndim(k3) == 0:
+                k3 = float(k3)
 
         return k1, k2, k3
 
@@ -576,7 +583,7 @@ def _try_cpp_balloon(x_3d, dt_ms, tr_ms, drive_scale, cfg, n_sub, integrator):
 def _bw_deriv(s, f, v, q, u, kappa, gamma, inv_tau_o, inv_alpha, e0, inv_e0, log_unex):
     """Compute Balloon-Windkessel state derivatives with safe clamping on f, v."""
     v_pow = numpy.exp(inv_alpha * numpy.log(v))
-    out_o2 = f * (1.0 - numpy.exp(log_unex / f)) * inv_e0
+    out_o2 = f * (-numpy.expm1(log_unex / f)) * inv_e0
     ds = u - kappa * s - gamma * (f - 1.0)
     df = s
     dv = inv_tau_o * (f - v_pow)
@@ -705,7 +712,16 @@ def _downsample_or_resample_bold(times_ms, bold_3d, dt_f, tr_f, need_downsample,
 
 
 def _plan_bw_tr(dt_f, tr_ms, resample):
+    if not math.isfinite(dt_f) or dt_f <= 0.0:
+        raise ValueError(f"dt_ms must be finite and > 0, got {dt_f!r}.")
     tr_f = None if tr_ms is None else float(tr_ms)
+    if tr_f is not None:
+        if not math.isfinite(tr_f) or tr_f <= 0.0:
+            raise ValueError(f"tr_ms must be finite and > 0, got {tr_ms!r}.")
+        if tr_f < dt_f:
+            raise ValueError(
+                f"tr_ms ({tr_f}) must be >= dt_ms ({dt_f}); upsampling below input dt_ms is not supported."
+            )
     need_downsample = tr_f is not None and tr_f > dt_f
     non_int_tr = need_downsample and abs(tr_f / dt_f - round(tr_f / dt_f)) > 1e-3
     if non_int_tr and not resample:

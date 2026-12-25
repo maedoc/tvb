@@ -42,7 +42,7 @@ struct NutsConfig {
   int num_samples = 1000;
   /// Thinning interval for saved draws (`>= 1`).
   int thin = 1;
-  /// Retain thinned warmup draws in output when `true`.
+  /// Retain all unthinned warmup draws in output when `true`.
   bool save_warmup = false;
   /// Euclidean metric parameterization (`UnitE`, `DiagE`, or `DenseE`).
   MetricKind metric = MetricKind::DenseE;

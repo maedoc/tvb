@@ -152,7 +152,8 @@ class PowerSpectraInteractive(HasTraits):
     def configure(self):
         """ Separate configure cause traits be busted... """
         LOG.debug("time_series shape: %s" % str(self.time_series.data.shape))
-        self.data = self.time_series.data[:, :, :self.first_n, :]
+        ch_slice = slice(None) if (self.first_n is None or self.first_n < 0) else slice(self.first_n)
+        self.data = self.time_series.data[:, :, ch_slice, :]
         self.period = 1 / self.time_series.sample_rate
         self.period_unit = "s"
         self.max_freq = 0.5 / self.period
@@ -163,7 +164,7 @@ class PowerSpectraInteractive(HasTraits):
         self.time = numpy.arange(self.tpts) * self.period
         self.labels = ["channel_%0.3d" % k for k in range(self.nsrs)]
 
-    def show(self):
+    def show(self, block=None, **kwargs):
         """ Generate the interactive power-spectra figure. """
         # Make sure everything is configured
         self.configure()
@@ -340,13 +341,13 @@ class PowerSpectraInteractive(HasTraits):
 
         # Calculate the FFT
         result = numpy.fft.fft(time_series, axis=0)
-        nfreq = numpy.ceil(len(result) / 2)  # use ceil to avoid dimensions mismatch
+        nfreq = len(result) // 2
 
-        self.frequency = numpy.arange(0, self.max_freq, self.freq_step)
-        LOG.debug("frequency shape: %s" % str(self.frequency.shape))
-
-        self.spectra = numpy.mean(numpy.abs(result[1:int(nfreq) + 1]) ** 2, axis=-1)
+        self.spectra = numpy.mean(numpy.abs(result[1:nfreq + 1]) ** 2, axis=-1)
         LOG.debug("spectra shape: %s" % str(self.spectra.shape))
+
+        self.frequency = numpy.arange(1, len(self.spectra) + 1, dtype=float) * self.freq_step
+        LOG.debug("frequency shape: %s" % str(self.frequency.shape))
 
         self.spectra_norm = (self.spectra / numpy.sum(self.spectra, axis=0))
         LOG.debug("spectra_norm shape: %s" % str(self.spectra_norm.shape))

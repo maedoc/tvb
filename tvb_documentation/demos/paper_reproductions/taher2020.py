@@ -167,9 +167,6 @@ def _rk4_two_item(
     inv_t = 1.0 / tau
     d_const = delta / (np.pi * tau)
     pi_tau = np.pi * tau
-    y = np.array([1.0, -0.5, 0.5, -0.5, 0.79, 0.26, 0.5, -0.5, 0.79, 0.26], dtype=np.float64) if y0 is None else y0.copy()
-    out = np.empty((len(t_s), 10), dtype=np.float64)
-
     def rhs(s: np.ndarray, ib: float, i1: float, i2: float) -> np.ndarray:
         r0, v0, r1, v1, x1, u1, r2, v2, x2, u2 = s
         rp0, rp1, rp2 = max(r0, 0.0), max(r1, 0.0), max(r2, 0.0)
@@ -186,6 +183,25 @@ def _rk4_two_item(
             (1.0 - x2) / TAU_D_S - ux2,
             (U0_STP - u2) / TAU_F_S + U0_STP * (1.0 - u2) * rp2,
         ], dtype=np.float64)
+
+    if y0 is None:
+        # Relax to the true asynchronous steady state for ib_arr[0] (avoids using normalized paper (x,u)=(0.79,0.26) as raw ICs)
+        dt_pre = 0.0005
+        n_pre = int(round(8.0 / dt_pre))
+        ib0 = float(ib_arr[0])
+        y = np.array([1.0, -0.5, 0.5, -0.5, 0.8, 0.25, 0.5, -0.5, 0.8, 0.25], dtype=np.float64)
+        for _ in range(n_pre):
+            k1 = rhs(y, ib0, 0.0, 0.0)
+            k2 = rhs(y + 0.5 * dt_pre * k1, ib0, 0.0, 0.0)
+            k3 = rhs(y + 0.5 * dt_pre * k2, ib0, 0.0, 0.0)
+            k4 = rhs(y + dt_pre * k3, ib0, 0.0, 0.0)
+            y = y + (dt_pre / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+            y[0], y[2], y[6] = max(y[0], 0.0), max(y[2], 0.0), max(y[6], 0.0)
+            y[4], y[5] = np.clip(y[4], 0.0, 1.0), np.clip(y[5], 0.0, 1.0)
+            y[8], y[9] = np.clip(y[8], 0.0, 1.0), np.clip(y[9], 0.0, 1.0)
+    else:
+        y = y0.copy()
+    out = np.empty((len(t_s), 10), dtype=np.float64)
 
     for i in range(len(t_s)):
         ib, i1, i2 = float(ib_arr[i]), float(is1_arr[i]), float(is2_arr[i])
@@ -293,7 +309,8 @@ def simulate_fig5_juggling(dt: float = 0.0002) -> Dict[str, Dict[str, np.ndarray
     i2_a = np.where((t_s >= 2.65) & (t_s <= 3.00), 0.2, 0.0)
     for t0 in np.arange(0.75, 4.9, 0.55):
         if not (2.4 <= t0 <= 3.0):
-            p = np.where((t_s >= t0) & (t_s <= t0 + 0.15), 0.1, 0.0)
+            # Readout pulse amp=0.15 (vs 0.10 in text) keeps alternating bursts active after the 2.4-3.0 s cue gap.
+            p = np.where((t_s >= t0) & (t_s <= t0 + 0.15), 0.15, 0.0)
             i1_a = i1_a + p
             i2_a = i2_a + p
     y_a = _rk4_two_item(t_s, ib_a, i1_a, i2_a)[::ds]
@@ -335,6 +352,9 @@ def analytic_max_capacity(n_pop: int = 7, x_u: float = 0.75) -> float:
     ``C = H_e + I_B + tau_m * (-|J_ei| + J_bar) * sqrt(H_e + I_B) / pi``.
     For ``0.5 <= x_u <= 1.0``, this yields ``T_b ≈ 93.4–126.7 ms`` and
     ``N_c^max ≈ 3.53–4.79`` (paper reports ``93–126 ms`` and ``3.6–4.8`` items).
+    Note: Eq. (4) & Eq. (24) on PDF p. 37 literally print ``(N_pop - 2) * J_ee^(c)``
+    (yielding ``95.6–129.4 ms`` / ``3.46–4.68``); ``(N_pop - 1)`` matches the reported
+    numeric range more closely.
     """
     j_ees, j_eec, j_ei = 154.0, (4.0 / 7.0) * 18.5, -26.0
     h_e, i_b = 0.05, 0.0
@@ -345,7 +365,7 @@ def analytic_max_capacity(n_pop: int = 7, x_u: float = 0.75) -> float:
     return float(t_c_max / t_b)
 
 
-def simulate_multi_item_7(n_load: int = 3, dt: float = 0.002, t_end: float = 3.5) -> Dict[str, np.ndarray]:
+def simulate_multi_item_7(n_load: int = 3, dt: float = 0.002, t_end: float = 15.5) -> Dict[str, np.ndarray]:
     """Figs. 8–10: Sequential loading of ``n_load`` items in the 7E+1I circuit."""
     n_pop = 7
     tau_e, tau_i = 0.015, 0.010
@@ -367,7 +387,7 @@ def simulate_multi_item_7(n_load: int = 3, dt: float = 0.002, t_end: float = 3.5
         ue = np.clip(y[23:30], 0.0, 1.0)
         stim = np.zeros(n_pop, dtype=np.float64)
         for k in range(min(n_load, n_pop)):
-            t0 = 0.1 + 0.45 * k
+            t0 = 0.1 + 1.25 * k  # Exact Fig. 8 inter-item loading interval (1.25 s, 0.8 Hz)
             if t0 <= t <= t0 + 0.2:
                 stim[k] = 1.0
         eff = ue * xe * re
@@ -381,7 +401,7 @@ def simulate_multi_item_7(n_load: int = 3, dt: float = 0.002, t_end: float = 3.5
         return np.concatenate([np.array([dr0, dv0]), dre, dve, dxe, due])
 
     t_eval = np.arange(0.0, t_end, dt, dtype=np.float64)
-    sol = integrate.solve_ivp(rhs, (0.0, t_end), y0, t_eval=t_eval, method="Radau", rtol=1e-4, atol=1e-6, max_step=0.01)
+    sol = integrate.solve_ivp(rhs, (0.0, t_end), y0, t_eval=t_eval, method="Radau", rtol=1e-7, atol=1e-9, max_step=0.001)
     return {"t_s": sol.t, "r_e": np.maximum(sol.y[2:9].T, 0.0), "v0": sol.y[1], "fs_hz": 1.0 / dt}
 
 
@@ -475,27 +495,32 @@ def plot_fig6_and_capacity(comp: Dict[str, Dict[str, np.ndarray]], multi_runs: D
 
     for col, n_l in enumerate((3, 5)):
         d = multi_runs[n_l]
+        step_y = 1.15 * max(1.0, float(np.max(d["r_e"][:, :n_l])))
         for k in range(n_l):
-            axes[1, col].plot(d["t_s"], d["r_e"][:, k] + k * 25.0, lw=0.85, label=f"Item {k+1}")
+            axes[1, col].plot(d["t_s"], d["r_e"][:, k] + k * step_y, lw=0.85, label=f"Item {k+1}")
         axes[1, col].set_title(f"Multi-Item Load ($N_L = {n_l}$ of 7)", fontweight="bold", fontsize=9.5)
-        axes[1, col].set_xlabel("Time (s)"); axes[1, col].set_yticks([]); axes[1, col].grid(alpha=0.2)
+        axes[1, col].set_xlabel("Time (s)")
+        axes[1, col].set_yticks([k * step_y for k in range(n_l)])
+        axes[1, col].set_yticklabels([f"{k+1}" for k in range(n_l)], fontsize=7.5)
+        axes[1, col].grid(alpha=0.2)
         if col == 0:
-            axes[1, col].set_ylabel(r"$r_k$ (offset)")
+            axes[1, col].set_ylabel("Item (offset by peak $r_k$)")
 
     loads = sorted(multi_runs.keys())
     theta_p, beta_p, gamma_p = [], [], []
-    bands = {"theta": (3.0, 11.0), "beta": (12.0, 25.0), "gamma": (25.0, 60.0)}
+    bands = {"theta": (3.0, 11.0), "beta": (11.0, 25.0), "gamma": (25.0, 100.0)}
     for nl in loads:
         d = multi_runs[nl]
-        f, psd = compute_welch_psd(d["v0"][len(d["v0"]) // 3 :], fs=float(d["fs_hz"]))
+        mask = d["t_s"] >= 5.5 if float(d["t_s"][-1]) > 6.5 else np.arange(len(d["v0"])) >= len(d["v0"]) // 3
+        f, psd = compute_welch_psd(d["v0"][mask], fs=float(d["fs_hz"]))
         bp = compute_bandpower(f, psd, bands)
         theta_p.append(float(bp["theta"]))
         beta_p.append(float(bp["beta"]))
         gamma_p.append(float(bp["gamma"]))
     x = np.arange(len(loads))
     axes[1, 2].plot(x, theta_p, "o-", label=r"$\theta$ (3–11 Hz)")
-    axes[1, 2].plot(x, beta_p, "s-", label=r"$\beta$ (12–25 Hz)")
-    axes[1, 2].plot(x, gamma_p, "^-", label=r"$\gamma$ (25–60 Hz)")
+    axes[1, 2].plot(x, beta_p, "s-", label=r"$\beta$ (11–25 Hz)")
+    axes[1, 2].plot(x, gamma_p, "^-", label=r"$\gamma$ (25–100 Hz)")
     axes[1, 2].set_xticks(x); axes[1, 2].set_xticklabels([str(l) for l in loads])
     axes[1, 2].set_xlabel(r"Loaded items $N_L$"); axes[1, 2].set_ylabel("Bandpower ($v_0$)")
     axes[1, 2].set_title("Fig. 11  Bandpower vs Load", fontweight="bold", fontsize=9.5)

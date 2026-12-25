@@ -252,16 +252,16 @@ def plot_inputs(data: Dict[str, object]) -> plt.Figure:
     idx = np.arange(len(v_f3))
     axes[2].plot(idx, v_f3, lw=1.4, label="F3a-Fp2c (2/68 nonzero)")
     axes[2].plot(idx, v_f4, lw=1.4, alpha=0.85, label="F4a-Fp1c (2/68 nonzero)")
-    axes[2].annotate("F3 (+)", xy=(25, v_f3[25]), xytext=(12, v_f3[25] + 0.008), fontsize=7.5, color="#1f77b4")
-    axes[2].annotate("Fp2 (−)", xy=(44, v_f3[44]), xytext=(36, v_f3[44] - 0.014), fontsize=7.5, color="#1f77b4")
-    axes[2].annotate("F4 (+)", xy=(59, v_f4[59]), xytext=(48, v_f4[59] + 0.008), fontsize=7.5, color="#ff7f0e")
-    axes[2].annotate("Fp1 (−)", xy=(10, v_f4[10]), xytext=(3, v_f4[10] - 0.014), fontsize=7.5, color="#ff7f0e")
+    axes[2].annotate("F3 (+)", xy=(25, v_f3[25]), xytext=(25, v_f3[25] + 0.008), ha="center", fontsize=7.5, color="#1f77b4")
+    axes[2].annotate("Fp2 (−)", xy=(44, v_f3[44]), xytext=(44, v_f3[44] - 0.015), ha="center", fontsize=7.5, color="#1f77b4")
+    axes[2].annotate("F4 (+)", xy=(59, v_f4[59]), xytext=(59, v_f4[59] + 0.008), ha="center", fontsize=7.5, color="#ff7f0e")
+    axes[2].annotate("Fp1 (−)", xy=(10, v_f4[10]), xytext=(10, v_f4[10] - 0.015), ha="center", fontsize=7.5, color="#ff7f0e")
     axes[2].axhline(0.0, color="0.4", lw=0.8, ls="--")
-    axes[2].set_ylim(min(v_f3.min(), v_f4.min()) - 0.025, max(v_f3.max(), v_f4.max()) + 0.025)
-    axes[2].set_title("SimNIBS Normal E-Field (FreeSurfer DK-68)")
+    axes[2].set_ylim(min(v_f3.min(), v_f4.min()) - 0.028, max(v_f3.max(), v_f4.max()) + 0.028)
+    axes[2].set_title("SimNIBS Normal E-Field (FreeSurfer DK-68)", pad=22)
     axes[2].set_xlabel("DK-68 FreeSurfer Region Index (lh 0–33, rh 34–67)")
     axes[2].set_ylabel("E_normal (arb. / V/m scaled)")
-    axes[2].legend(fontsize=8)
+    axes[2].legend(fontsize=7.3, loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2, frameon=False)
     fig.tight_layout()
     return fig
 
@@ -311,14 +311,24 @@ def plot_montage_results(
     d_f3 = f3_hi["s_mean"] - sham["s_mean"]
     d_f4 = f4_hi["s_mean"] - sham["s_mean"]
     sc_prop_f3 = sc @ v_f3
-    axes[1, 2].scatter(v_f3, d_f3, s=22, alpha=0.8, label=f"Direct E (r={pearsonr(v_f3, d_f3).statistic:.2f})")
+    pos_mask = v_f3 > 0.0
+    neg_mask = v_f3 < 0.0
+    rest_mask = ~(pos_mask | neg_mask)
+    ds_pos = float(np.mean(d_f3[pos_mask])) if np.any(pos_mask) else 0.0
+    ds_neg = float(np.mean(d_f3[neg_mask])) if np.any(neg_mask) else 0.0
+    ds_rest = float(np.mean(d_f3[rest_mask])) if np.any(rest_mask) else 0.0
+    r_sc = float(pearsonr(sc_prop_f3, d_f3).statistic) if np.std(sc_prop_f3) > 1e-12 and np.std(d_f3) > 1e-12 else 0.0
+    axes[1, 2].scatter(v_f3, d_f3, s=22, alpha=0.8, label=f"Direct E (2/68 nz; ΔS +{ds_pos:.3f}/{ds_neg:.3f}, rest {ds_rest:.4f})")
     axes[1, 2].scatter(sc_prop_f3 / max(np.std(sc_prop_f3), 1e-9) * np.std(v_f3), d_f3, s=22, alpha=0.65,
-                       marker="^", label=f"SC·E (norm., r={pearsonr(sc_prop_f3, d_f3).statistic:.2f})")
+                       marker="^", label=f"SC·E (norm., r={r_sc:.2f})")
     axes[1, 2].axhline(0.0, color="0.5", lw=0.7, ls="--")
+    y_lo, y_hi = float(np.min(d_f3)), float(np.max(d_f3))
+    y_pad = max(0.01, 0.12 * (y_hi - y_lo))
+    axes[1, 2].set_ylim(y_lo - y_pad, y_hi + 0.34 * max(y_hi - y_lo, 0.05))
     axes[1, 2].set_xlabel("Normal E-field / normalized SC·E")
     axes[1, 2].set_ylabel("Δ mean S (tDCS − Sham)")
     axes[1, 2].set_title(f"Focal & Network Spread (F3a-Fp2c; F4 Δmax={np.abs(d_f4).max():.3f})", fontsize=9.5)
-    axes[1, 2].legend(fontsize=8)
+    axes[1, 2].legend(fontsize=7.2, loc="upper left", frameon=True, framealpha=0.92)
     fig.tight_layout()
     return fig
 

@@ -39,6 +39,7 @@ import io
 import json
 import math
 import sys
+import warnings
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, Union
 
 import numpy as np
@@ -599,7 +600,10 @@ def _run_adam_fit(
         train_idx = perm_all
 
     n_train = train_idx.size
-    batch_size = max(1, min(int(cfg["batch_size"]), n_train))
+    batch_size_raw = int(cfg["batch_size"])
+    if batch_size_raw <= 0:
+        raise ValueError(f"CDE::fit: batch_size must be >= 1, got {batch_size_raw!r}.")
+    batch_size = min(batch_size_raw, n_train)
     n_epochs = int(cfg["n_epochs"])
     if n_epochs <= 0:
         raise ValueError(f"CDE::fit: n_epochs must be > 0, got {n_epochs!r}.")
@@ -675,7 +679,16 @@ def _run_adam_fit(
             epoch_loss += loss_val * b_idx.size
             n_seen += b_idx.size
 
-        train_nll = epoch_loss / max(1, n_seen)
+        if n_seen == 0:
+            warnings.warn(
+                f"CDE::fit: all batches in epoch {epoch + 1} produced non-finite loss or gradients; "
+                "recording NaN train NLL and stopping early.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            loss_hist.append(math.nan)
+            break
+        train_nll = epoch_loss / n_seen
         loss_hist.append(float(train_nll))
 
         if n_val > 0 and ((epoch + 1) % eval_every == 0 or epoch == n_epochs - 1):
@@ -1584,6 +1597,16 @@ class _NumpyNSF:
         return obj
 
 
+def _as_real_float64(value: Any, name: str) -> np.ndarray:
+    """Validate real numeric input before casting to ``float64`` (no silent complex truncation)."""
+    arr = np.asarray(value)
+    if arr.dtype.kind not in ("f", "i", "u"):
+        raise ValueError(
+            f"{name}: expected real numeric array or sequence, got dtype {arr.dtype}."
+        )
+    return arr.astype(np.float64, copy=False)
+
+
 def _normalize_attn_bias(
     attn_bias: Optional[np.ndarray], seq_len: int, n_heads: int, attn_type: str
 ) -> Optional[np.ndarray]:
@@ -1591,7 +1614,7 @@ def _normalize_attn_bias(
         return None
     if attn_type == "linear":
         raise ValueError("attn_bias is only supported when attn_type='softmax', not 'linear'.")
-    arr = np.asarray(attn_bias, dtype=np.float64)
+    arr = _as_real_float64(attn_bias, "attn_bias")
     if arr.ndim == 2:
         if arr.shape != (seq_len, seq_len):
             raise ValueError(
@@ -2178,7 +2201,7 @@ class ConditionalDensityEstimator(ReprHTMLMixin, abc.ABC):
         return np.asarray(self._impl.val_loss_history, dtype=np.float64)
 
     def _validate_theta(self, theta: Any) -> np.ndarray:
-        arr = np.asarray(theta, dtype=np.float64)
+        arr = _as_real_float64(theta, "theta")
         if arr.ndim == 1:
             if arr.shape[0] != self.param_dim:
                 raise ValueError(
@@ -2197,7 +2220,7 @@ class ConditionalDensityEstimator(ReprHTMLMixin, abc.ABC):
         return np.ascontiguousarray(arr)
 
     def _validate_x_fit(self, x: Any, n_rows: int) -> np.ndarray:
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _as_real_float64(x, "x")
         if arr.ndim != 2 or arr.shape != (n_rows, self.feature_dim):
             raise ValueError(
                 f"Expected x shape ({n_rows}, {self.feature_dim}), got {arr.shape}."
@@ -2207,7 +2230,7 @@ class ConditionalDensityEstimator(ReprHTMLMixin, abc.ABC):
         return np.ascontiguousarray(arr)
 
     def _prepare_x_eval(self, x: Any, n_rows: int) -> Tuple[np.ndarray, bool]:
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _as_real_float64(x, "x")
         if not np.all(np.isfinite(arr)):
             raise ValueError("x contains NaN or Inf values.")
         if arr.ndim == 1:
@@ -2231,7 +2254,7 @@ class ConditionalDensityEstimator(ReprHTMLMixin, abc.ABC):
         raise ValueError(f"x must be 1D or 2D, got shape {arr.shape}.")
 
     def _prepare_x_sample(self, x: Any) -> Tuple[np.ndarray, bool]:
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _as_real_float64(x, "x")
         if not np.all(np.isfinite(arr)):
             raise ValueError("x contains NaN or Inf values.")
         if arr.ndim == 1:
@@ -2295,7 +2318,7 @@ class ConditionalDensityEstimator(ReprHTMLMixin, abc.ABC):
         th = self._validate_theta(theta)
         xe, is_single = self._prepare_x_eval(x, th.shape[0])
         if self.backend == "cpp":
-            x_pass = np.asarray(x, dtype=np.float64) if is_single and np.asarray(x).ndim == 1 else xe
+            x_pass = xe[0] if is_single and np.asarray(x).ndim == 1 else xe
             out = self._impl.log_prob(th, x_pass)
         else:
             out = self._impl.log_prob(th, xe)
@@ -2313,7 +2336,7 @@ class ConditionalDensityEstimator(ReprHTMLMixin, abc.ABC):
         th = self._validate_theta(theta)
         xe, is_single = self._prepare_x_eval(x, th.shape[0])
         if self.backend == "cpp":
-            x_pass = np.asarray(x, dtype=np.float64) if is_single and np.asarray(x).ndim == 1 else xe
+            x_pass = xe[0] if is_single and np.asarray(x).ndim == 1 else xe
             out = self._impl.grad_log_prob_theta(th, x_pass)
         else:
             out = self._impl.grad_log_prob_theta(th, xe)
@@ -2440,7 +2463,16 @@ class MDNEstimator(ConditionalDensityEstimator):
     ) -> None:
         super().__init__(param_dim, feature_dim, backend=backend)
         hdims = _resolve_hidden_dims(hidden_dims, hidden_units, n_hidden_layers)
-        self.n_components = int(n_components)
+        n_comp = int(n_components)
+        if not (1 <= self.param_dim <= 65536):
+            raise ValueError(f"MdnEstimator: param_dim must be in [1, 65536], got {self.param_dim}.")
+        if not (0 <= self.feature_dim <= 65536):
+            raise ValueError(f"MdnEstimator: feature_dim must be in [0, 65536], got {self.feature_dim}.")
+        if not (1 <= n_comp <= 65536):
+            raise ValueError(f"MdnEstimator: n_components must be in [1, 65536], got {n_comp}.")
+        if not hdims or any(not (1 <= int(h) <= 65536) for h in hdims):
+            raise ValueError(f"MdnEstimator: hidden_dims entries must be in [1, 65536], got {hdims!r}.")
+        self.n_components = n_comp
         self.hidden_dims = hdims
         self.diag_floor = float(diag_floor)
         self.log_diag_limit = float(log_diag_limit)
@@ -2493,10 +2525,23 @@ class MAFEstimator(ConditionalDensityEstimator):
         else:
             ctx_u = int(context_units)
         perm_str = _normalize_permute(permute)
+        alpha_lim = float(alpha_limit)
+        if not (1 <= self.param_dim <= 65536):
+            raise ValueError(f"MafEstimator: param_dim must be in [1, 65536], got {self.param_dim}.")
+        if not (0 <= self.feature_dim <= 65536):
+            raise ValueError(f"MafEstimator: feature_dim must be in [0, 65536], got {self.feature_dim}.")
+        if not (1 <= blocks <= 65536):
+            raise ValueError(f"MafEstimator: n_blocks must be in [1, 65536], got {blocks}.")
+        if not (0 <= ctx_u <= 65536):
+            raise ValueError(f"MafEstimator: context_units must be in [0, 65536], got {ctx_u}.")
+        if not hdims or any(not (1 <= int(h) <= 65536) for h in hdims):
+            raise ValueError(f"MafEstimator: hidden_dims entries must be in [1, 65536], got {hdims!r}.")
+        if not math.isfinite(alpha_lim) or alpha_lim <= 0.0:
+            raise ValueError(f"MafEstimator: alpha_limit must be finite and > 0, got {alpha_limit!r}.")
         self.n_blocks = blocks
         self.hidden_dims = hdims
         self.context_units = ctx_u
-        self.alpha_limit = float(alpha_limit)
+        self.alpha_limit = alpha_lim
         self.permute = perm_str
 
         if self.backend == "cpp":
@@ -2551,11 +2596,27 @@ class NSFEstimator(ConditionalDensityEstimator):
         else:
             ctx_u = int(context_units)
         perm_str = _normalize_permute(permute)
+        nbins = int(n_bins)
+        tbound = float(tail_bound)
+        if not (1 <= self.param_dim <= 65536):
+            raise ValueError(f"NsfEstimator: param_dim must be in [1, 65536], got {self.param_dim}.")
+        if not (0 <= self.feature_dim <= 65536):
+            raise ValueError(f"NsfEstimator: feature_dim must be in [0, 65536], got {self.feature_dim}.")
+        if not (1 <= blocks <= 65536):
+            raise ValueError(f"NsfEstimator: n_blocks must be in [1, 65536], got {blocks}.")
+        if not (0 <= ctx_u <= 65536):
+            raise ValueError(f"NsfEstimator: context_units must be in [0, 65536], got {ctx_u}.")
+        if not hdims or any(not (1 <= int(h) <= 65536) for h in hdims):
+            raise ValueError(f"NsfEstimator: hidden_dims entries must be in [1, 65536], got {hdims!r}.")
+        if not (2 <= nbins <= 65536):
+            raise ValueError(f"NsfEstimator: n_bins must be in [2, 65536], got {nbins}.")
+        if not math.isfinite(tbound) or tbound <= 0.0:
+            raise ValueError(f"NsfEstimator: tail_bound must be finite and > 0, got {tail_bound!r}.")
         self.n_blocks = blocks
         self.hidden_dims = hdims
         self.context_units = ctx_u
-        self.n_bins = int(n_bins)
-        self.tail_bound = float(tail_bound)
+        self.n_bins = nbins
+        self.tail_bound = tbound
         self.permute = perm_str
 
         if self.backend == "cpp":
@@ -2632,7 +2693,25 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
         self.attn_type = _normalize_attn_type(attn_type)
         self.alpha_limit = float(alpha_limit)
         self.permute = _normalize_permute(permute)
-        self.attn_bias = None if attn_bias is None else np.asarray(attn_bias, dtype=np.float64).copy()
+        if not (1 <= self.param_dim <= 65536):
+            raise ValueError(f"AttnMAFEstimator: param_dim must be in [1, 65536], got {self.param_dim}.")
+        if not (1 <= self.d_model <= 65536):
+            raise ValueError(f"AttnMAFEstimator: d_model must be in [1, 65536], got {self.d_model}.")
+        if not (1 <= self.n_heads <= 65536) or self.d_model % self.n_heads != 0:
+            raise ValueError(
+                f"AttnMAFEstimator: n_heads must be in [1, 65536] and divide d_model ({self.d_model}), got {self.n_heads}."
+            )
+        if not (0 <= self.enc_blocks <= 65536):
+            raise ValueError(f"AttnMAFEstimator: enc_blocks must be in [0, 65536], got {self.enc_blocks}.")
+        if not (1 <= self.ffn_mult <= 65536):
+            raise ValueError(f"AttnMAFEstimator: ffn_mult must be in [1, 65536], got {self.ffn_mult}.")
+        if not (1 <= self.flow_blocks <= 65536):
+            raise ValueError(f"AttnMAFEstimator: flow_blocks must be in [1, 65536], got {self.flow_blocks}.")
+        if not hdims or any(not (1 <= int(h) <= 65536) for h in hdims):
+            raise ValueError(f"AttnMAFEstimator: hidden_dims entries must be in [1, 65536], got {hdims!r}.")
+        if not math.isfinite(self.alpha_limit) or self.alpha_limit <= 0.0:
+            raise ValueError(f"AttnMAFEstimator: alpha_limit must be finite and > 0, got {alpha_limit!r}.")
+        self.attn_bias = None if attn_bias is None else _as_real_float64(attn_bias, "attn_bias").copy()
 
         self._build_impl()
 
@@ -2651,7 +2730,7 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
                 permute=self.permute,
             )
             if self.attn_bias is not None:
-                kwargs["attn_bias"] = np.ascontiguousarray(self.attn_bias, dtype=np.float64)
+                kwargs["attn_bias"] = np.ascontiguousarray(_as_real_float64(self.attn_bias, "attn_bias"))
             self._impl = cpp_cde.AttnMAFEstimator(
                 self.param_dim, self.seq_len, self.token_dim, **kwargs
             )
@@ -2673,7 +2752,7 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
             )
 
     def _validate_x_fit(self, x: Any, n_rows: int) -> np.ndarray:
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _as_real_float64(x, "x")
         if arr.ndim == 2 and arr.shape == (n_rows, self.seq_len * self.token_dim):
             arr = arr.reshape(n_rows, self.seq_len, self.token_dim)
         elif arr.ndim != 3 or arr.shape != (n_rows, self.seq_len, self.token_dim):
@@ -2686,7 +2765,7 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
         return np.ascontiguousarray(arr)
 
     def _prepare_x_eval(self, x: Any, n_rows: int) -> Tuple[np.ndarray, bool]:
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _as_real_float64(x, "x")
         if not np.all(np.isfinite(arr)):
             raise ValueError("x contains NaN or Inf values.")
         if arr.ndim == 1:
@@ -2716,7 +2795,7 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
         )
 
     def _prepare_x_sample(self, x: Any) -> Tuple[np.ndarray, bool]:
-        arr = np.asarray(x, dtype=np.float64)
+        arr = _as_real_float64(x, "x")
         if not np.all(np.isfinite(arr)):
             raise ValueError("x contains NaN or Inf values.")
         if arr.ndim == 1 and arr.shape[0] == self.feature_dim:
@@ -2744,14 +2823,14 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
         th = self._validate_theta(theta)
         xf = self._validate_x_fit(x, th.shape[0])
         cfg = _parse_train_kwargs(config=config, **train_kwargs)
+        ab = None if attn_bias is None else np.ascontiguousarray(_as_real_float64(attn_bias, "attn_bias"))
         if self.backend == "cpp":
             cpp_cde = _get_cpp_cde()
-            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
             self._impl.fit(th, xf, _to_cpp_train_config(cpp_cde, cfg), attn_bias=ab)
         else:
-            self._impl.fit(th, xf, cfg, attn_bias=attn_bias)
-        if attn_bias is not None:
-            self.attn_bias = np.asarray(attn_bias, dtype=np.float64).copy()
+            self._impl.fit(th, xf, cfg, attn_bias=ab)
+        if ab is not None:
+            self.attn_bias = ab.copy()
         return self
 
     def log_prob(
@@ -2764,12 +2843,12 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
             raise RuntimeError("AttnMAFEstimator: estimator is not trained.")
         th = self._validate_theta(theta)
         xe, _ = self._prepare_x_eval(x, th.shape[0])
+        ab = None if attn_bias is None else np.ascontiguousarray(_as_real_float64(attn_bias, "attn_bias"))
         if self.backend == "cpp":
-            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
             return np.asarray(
                 self._impl.log_prob(th, xe, attn_bias=ab), dtype=np.float64
             )
-        return np.asarray(self._impl.log_prob(th, xe, attn_bias=attn_bias), dtype=np.float64)
+        return np.asarray(self._impl.log_prob(th, xe, attn_bias=ab), dtype=np.float64)
 
     def grad_log_prob_theta(
         self,
@@ -2781,14 +2860,14 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
             raise RuntimeError("AttnMAFEstimator: estimator is not trained.")
         th = self._validate_theta(theta)
         xe, _ = self._prepare_x_eval(x, th.shape[0])
+        ab = None if attn_bias is None else np.ascontiguousarray(_as_real_float64(attn_bias, "attn_bias"))
         if self.backend == "cpp":
-            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
             return np.asarray(
                 self._impl.grad_log_prob_theta(th, xe, attn_bias=ab),
                 dtype=np.float64,
             )
         return np.asarray(
-            self._impl.grad_log_prob_theta(th, xe, attn_bias=attn_bias), dtype=np.float64
+            self._impl.grad_log_prob_theta(th, xe, attn_bias=ab), dtype=np.float64
         )
 
     def sample(
@@ -2807,14 +2886,14 @@ class AttnMAFEstimator(ConditionalDensityEstimator):
             raise ValueError(f"n_samples must be positive, got {n_samples}.")
         actual_seed = int(rng.integers(0, 2**31 - 1)) if rng is not None else int(seed)
         xs, is_single = self._prepare_x_sample(x)
+        ab = None if attn_bias is None else np.ascontiguousarray(_as_real_float64(attn_bias, "attn_bias"))
         if self.backend == "cpp":
             x_pass = xs[0] if is_single else xs
-            ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
             return np.asarray(
                 self._impl.sample(x_pass, n_samp, actual_seed, attn_bias=ab),
                 dtype=np.float64,
             )
-        out = self._impl.sample_batch(xs, n_samp, actual_seed, attn_bias=attn_bias)
+        out = self._impl.sample_batch(xs, n_samp, actual_seed, attn_bias=ab)
         return np.asarray(out[0] if is_single else out, dtype=np.float64)
 
 

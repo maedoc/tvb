@@ -465,7 +465,7 @@ def run_fig2_global_rww(data: Dict[str, object], grid_n: int = 14, n_runs: int =
     for _ in range(n_runs):
         z0 = prob.z_from_params({"rww.intra.a": float(rng.uniform(0.04, 0.68)), "rww.w": float(rng.uniform(0.04, 0.68))})
         res_r = AdamWOptimizer(lr=0.06, max_grad_norm=5.0).run(prob, z0, n_steps=6)
-        rand_losses.append(float(np.min(res_r.history_loss)))
+        rand_losses.append(min(float(np.min(res_r.history_loss)), float(res_r.loss)))
     t_rand = time.perf_counter() - t_rand0
 
     t_guid0 = time.perf_counter()
@@ -554,11 +554,23 @@ def _plot_loss_kde(ax: plt.Axes, groups: Sequence[Tuple[str, np.ndarray, str]]) 
     ax.grid(alpha=0.25)
 
 
+def _grid_extent(x_vals: np.ndarray, y_vals: np.ndarray) -> List[float]:
+    """Return half-bin-padded ``imshow`` extent so pixel centers sit on grid coordinates."""
+    dx = float(x_vals[1] - x_vals[0]) if len(x_vals) > 1 else 1.0
+    dy = float(y_vals[1] - y_vals[0]) if len(y_vals) > 1 else 1.0
+    return [
+        float(x_vals[0]) - 0.5 * dx,
+        float(x_vals[-1]) + 0.5 * dx,
+        float(y_vals[0]) - 0.5 * dy,
+        float(y_vals[-1]) + 0.5 * dy,
+    ]
+
+
 def plot_fig2_global_rww(res: Dict[str, object], data: Dict[str, object]) -> plt.Figure:
     """Plot Pille et al. (2026) Fig. 2a–g reproduction."""
     fig = plt.figure(figsize=(13.6, 9.2))
     gs = GridSpec(3, 3, height_ratios=[1.0, 0.85, 1.0], hspace=0.42, wspace=0.34)
-    ext = [res["g_vals"][0], res["g_vals"][-1], res["w_vals"][0], res["w_vals"][-1]]
+    ext = _grid_extent(res["g_vals"], res["w_vals"])
 
     ax_a = fig.add_subplot(gs[0, 0])
     im_a = ax_a.imshow(res["fc_loss_grid"], origin="lower", extent=ext, aspect="auto", cmap="cividis_r")
@@ -671,7 +683,7 @@ def _make_jr_net(sc: np.ndarray, lengths: np.ndarray, a_val, b_val, seed: int = 
     )
     sn.projections = [
         intra(
-            sn, ["y1", "y2"], ["y1", "y2"],
+            sn, ["y1", "y2"], 0,
             weights=sp.csr_matrix(sc),
             lengths=sp.csr_matrix(lengths),
             cv=3.0,
@@ -685,12 +697,17 @@ def _sweep_jr_freq_map(
     sc: np.ndarray, lengths: np.ndarray, ic_jr: np.ndarray,
     lo: float, hi: float, grid_n: int, seed: int = 7,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Sweep global Jansen-Rit ``(a, b)`` and compute mean regional peak frequency."""
+    """Sweep global Jansen-Rit ``(a, b)`` and compute mean regional spectral centroid [4, 16] Hz.
+
+    Uses ``2600 ms`` with ``600 ms`` burn-in (``2000 ms`` post-transient at ``fs = 100 Hz``,
+    ``nperseg = 200``) to match ``run_fig3_regional_jr``'s ``spectral_centroid`` target metric
+    and avoid the ``~3.1 Hz`` startup-transient artifact from zero burn-in.
+    """
     a_vals = np.linspace(lo, hi, grid_n)
     b_vals = np.linspace(lo, hi, grid_n)
     sw = backend.sweep(
         _make_jr_net(sc, lengths, 0.068, 0.068, seed=seed),
-        1000,
+        2600,
         params={"jr.a": a_vals, "jr.b": b_vals},
         grid=True,
         monitors=[monitors.SubSample(period=10.0)],
@@ -701,13 +718,20 @@ def _sweep_jr_freq_map(
     tavg_all = np.asarray(sw.raw["jr"], dtype=np.float64)
     a_seq = _sweep_col(sw, "jr.a")
     b_seq = _sweep_col(sw, "jr.b")
+    burn_idx = 60  # 600 ms at SubSample period = 10 ms
     for idx in range(tavg_all.shape[0]):
         ai = int(np.argmin(np.abs(a_vals - a_seq[idx])))
         bi = int(np.argmin(np.abs(b_vals - b_seq[idx])))
-        y_sub = tavg_all[idx, :, 1, :, 0]
-        f_ax, pxx = signal.welch(y_sub - y_sub.mean(axis=0, keepdims=True), fs=100.0, nperseg=min(64, len(y_sub)), axis=0)
-        band = (f_ax >= 2.0) & (f_ax <= 20.0)
-        freq_map[bi, ai] = float(np.mean(f_ax[band][np.argmax(pxx[band], axis=0)]))
+        y_sub = tavg_all[idx, burn_idx:, 1, :, 0]
+        f_ax, pxx = signal.welch(
+            y_sub - y_sub.mean(axis=0, keepdims=True),
+            fs=100.0,
+            nperseg=min(200, len(y_sub)),
+            axis=0,
+        )
+        band = (f_ax >= 4.0) & (f_ax <= 16.0)
+        denom = np.maximum(np.sum(pxx[band], axis=0), 1e-12)
+        freq_map[bi, ai] = float(np.mean(np.sum(f_ax[band, None] * pxx[band], axis=0) / denom))
     return a_vals, b_vals, freq_map
 
 
@@ -794,12 +818,12 @@ def plot_fig3_regional_jr(res: Dict[str, object], data: Dict[str, object]) -> pl
     ax_a1 = fig.add_subplot(gs[0, 0])
     _plot_axial_glass_brain(
         ax_a1, data, res["est_f"], cmap="cividis_r", vmin=6.5, vmax=11.5,
-        title="a. Estimated Peak Freq [Hz]", cbar_label="Hz",
+        title="a. Estimated Centroid Freq [Hz]", cbar_label="Hz",
     )
     ax_a2 = fig.add_subplot(gs[0, 1])
     _plot_axial_glass_brain(
         ax_a2, data, res["target_f"], cmap="cividis_r", vmin=6.5, vmax=11.5,
-        title="Target Peak Freq [Hz]", cbar_label="Hz",
+        title="Target Freq [Hz]", cbar_label="Hz",
     )
 
     ax_b = fig.add_subplot(gs[0, 2])
@@ -811,11 +835,11 @@ def plot_fig3_regional_jr(res: Dict[str, object], data: Dict[str, object]) -> pl
     ax_b.set_ylim(lo, hi)
     ax_b.set_xlabel("Target Frequency [Hz]")
     ax_b.set_ylabel("Estimated Frequency [Hz]")
-    ax_b.set_title("b. 84-Region Peak Frequency Fit", fontsize=10.5)
+    ax_b.set_title("b. 84-Region Centroid Frequency Fit", fontsize=10.5)
     ax_b.legend(fontsize=7.6, loc="upper left")
     ax_b.grid(alpha=0.25)
 
-    ext = [res["a_vals"][0], res["a_vals"][-1], res["b_vals"][0], res["b_vals"][-1]]
+    ext = _grid_extent(res["a_vals"], res["b_vals"])
     ax_c = fig.add_subplot(gs[1, 0])
     im_c = ax_c.imshow(res["freq_map"], origin="lower", extent=ext, aspect="auto", cmap="cividis")
     ax_c.errorbar(res["a_mean"], res["b_mean"], xerr=res["a_std"], yerr=res["b_std"],
@@ -825,9 +849,9 @@ def plot_fig3_regional_jr(res: Dict[str, object], data: Dict[str, object]) -> pl
     ax_c.set_xlabel(r"$a\ [\mathrm{ms}^{-1}]$")
     ax_c.set_ylabel(r"$b\ [\mathrm{ms}^{-1}]$")
     ax_c.set_title("c. Full $(a, b)$ Landscape", fontsize=10.5)
-    plt.colorbar(im_c, ax=ax_c, fraction=0.046, label="Peak Freq [Hz]")
+    plt.colorbar(im_c, ax=ax_c, fraction=0.046, label="Centroid Freq [Hz]")
 
-    ext_z = [res["a_zoom"][0], res["a_zoom"][-1], res["b_zoom"][0], res["b_zoom"][-1]]
+    ext_z = _grid_extent(res["a_zoom"], res["b_zoom"])
     ax_d = fig.add_subplot(gs[1, 1:])
     im_d = ax_d.imshow(res["freq_map_zoom"], origin="lower", extent=ext_z, aspect="auto", cmap="cividis")
     ax_d.errorbar(res["a_mean"], res["b_mean"], xerr=res["a_std"], yerr=res["b_std"],
@@ -841,7 +865,7 @@ def plot_fig3_regional_jr(res: Dict[str, object], data: Dict[str, object]) -> pl
         rf"d. Zoomed Degeneracy Manifold ({pair_lbl} $r_S$: $a={res['rs_a_med']:.2f}$, $b={res['rs_b_med']:.2f}$)",
         fontsize=10.5,
     )
-    plt.colorbar(im_d, ax=ax_d, fraction=0.03, label="Peak Freq [Hz]")
+    plt.colorbar(im_d, ax=ax_d, fraction=0.03, label="Centroid Freq [Hz]")
 
     return fig
 
@@ -867,6 +891,7 @@ def _make_rww_eib_net(
         ),
         nnodes=n_nodes,
     )
+    # Zero axonal delay (matching demo runtime budget); paper Table 1 specifies c = 3 m/s.
     sn.projections = [
         intra(sn, "S_e", 0, weights=sp.csr_matrix(w_lre), coupling=Linear(a=np.array([1.0]))),
         intra(sn, "S_e", 1, weights=sp.csr_matrix(w_ffi), coupling=Linear(a=np.array([1.0]))),
@@ -1086,7 +1111,7 @@ def plot_fig4_connectivity_ei(res: Dict[str, object], data: Dict[str, object]) -
 
     ax_l = fig.add_subplot(gs[4, 0])
     im_l = ax_l.imshow(res["fcd_best"]["fcd_mat"], cmap="cividis")
-    ax_l.set_title("l. FCD Matrix (18–20 TR downscaled)", fontsize=9.4)
+    ax_l.set_title("l. FCD Matrix (14 TR, win=6, 9 windows)", fontsize=9.4)
     ax_l.set_xlabel("Time t2")
     ax_l.set_ylabel("Time t1")
     plt.colorbar(im_l, ax=ax_l, fraction=0.046)

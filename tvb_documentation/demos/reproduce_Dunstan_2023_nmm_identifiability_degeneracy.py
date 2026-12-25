@@ -23,19 +23,20 @@
 # **Data Repository**: [domdunstan/NerualMassModellingToolbox](https://github.com/domdunstan/NerualMassModellingToolbox) (MIT).
 #
 # ## Scientific Concept
-# Fitting biophysically grounded cortical neural mass models (Jansen–Rit family, with pyramidal membrane potential
-# proxy $V_{\mathrm{pyr}}(t) = y_1(t) - y_2(t)$) to resting-state EEG often
-# suffers from **parameter degeneracy and sloppy directions**: distinct vectors $(A, B, a, b)$ can generate
+# Fitting biophysically grounded cortical neural mass models (e.g., the 10-ODE Liley model in Dunstan et al.,
+# which extends the Jansen–Rit family with synaptic reversal potentials) to resting-state EEG often
+# suffers from **parameter degeneracy and sloppy directions**: distinct parameter vectors can generate
 # nearly identical power spectra. Dunstan et al. (2023) demonstrate how **multi-objective optimization** across
-# complementary spectral and waveform features exposes trade-offs hidden by single-objective scalar losses and
+# complementary spectral and waveform/network features exposes trade-offs hidden by single-objective scalar losses and
 # separates healthy **Control** EEG from **Focal Epilepsy (FE)** EEG.
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Dunstan et al. (2023) | This Demo |
 # |---|---|---|
 # | Empirical EEG | `Control_EEG_data.mat` & `FE_EEG_data.mat` (`20 × 5120`, 256 Hz) | **Exact same `.mat` files** (< 1 MB each) |
-# | Neural mass model | Jansen–Rit / Wendling cortical column | **Stock `models.JansenRit`** (`y1 - y2` pyramidal potential) |
-# | Single- vs. multi-objective | GA / NSGA-II (MATLAB/MEX) | **TVB `FitProblem` + `PSDPearsonTarget`** & C++ **`nb.sweep` Pareto front** |
+# | Neural mass model | **10-ODE Liley NMM** (Table 1, 22 params, reversal potentials $h_e^{\mathrm{eq}}, h_i^{\mathrm{eq}}$, `dt = 0.0125 ms`) | **Stock 6-ODE `models.JansenRit` surrogate** (`y1 - y2` proxy; no Liley model in stock TVB) |
+# | Optimization objectives | PSD + **weighted horizontal visibility graph (wHVG)** via **Jensen–Shannon divergence (JSD, Eq. 11)** | PSD shape (`1 - r`), peak-frequency error, and **spectral entropy + kurtosis** |
+# | Single- vs. multi-objective | GA / NSGA-II (`gamultiobj`, MATLAB/MEX) | **TVB `FitProblem` + `PSDPearsonTarget`** & C++ **`nb.sweep` Pareto front** |
 # | Identifiability & regimes | Recovered ensembles + `Eigenvalues.m` | **TVB native `NPE` posterior ridges** + `LinearizedMoments.network_jacobian` |
 
 # %% [markdown]
@@ -69,8 +70,9 @@ print(
 #
 # First we declare a differentiable single-objective **`FitProblem`** with **`PSDPearsonTarget`** against
 # the empirical Control PSD to evaluate point-loss sensitivity. Then we run a fast C++ **`nb.sweep`** over
-# **1536 prior draws** of `(A, B, a, b)` to compare single-objective best loss against the multi-objective
-# Pareto frontier (`PSD shape`, `peak frequency`, `spectral entropy + kurtosis`).
+# **4096 prior draws** of `(A, B, a, b)` to compare single-objective best loss against the multi-objective
+# Pareto frontier (`PSD shape`, `peak frequency`, `spectral entropy + kurtosis` — used here as a lightweight
+# proxy in place of the paper's wHVG + JSD objective, Eq. 11).
 
 # %%
 jr_model = models.JansenRit(
@@ -129,9 +131,9 @@ z0 = np.array([3.25, 22.0, 0.10, 0.05], dtype=np.float64)
 eval0 = fit_prob.evaluate(z0)
 print(f"FitProblem (PSDPearsonTarget, voi=1 y1-only, 750>=512 samples) baseline loss={float(eval0.loss):.4f}")
 
-# Global nonlinear exploration over 1536 prior draws via C++ nb.sweep
+# Global nonlinear exploration over 4096 prior draws via C++ nb.sweep
 rng = np.random.default_rng(42)
-n_draws = 1536
+n_draws = 4096
 theta = rng.uniform(d23.PRIOR_LOW, d23.PRIOR_HIGH, size=(n_draws, 4))
 ic_jr = np.zeros((6, 1, 1), dtype=np.float32)
 
@@ -179,7 +181,8 @@ plt.show()
 # %% [markdown]
 # ## 3. Parameter Non-Identifiability & Degeneracy Ridges via TVB Native `NPE`
 #
-# Training TVB's native C++ **`tvb.inference.npe.NPE`** density estimator on the 1536 simulated
+# Training TVB's native C++ **`tvb.inference.npe.NPE`** (regularized Neural Spline Flow, `NSF`, with
+# `validation_fraction=0.15`, `weight_decay=1e-2`, `patience=6`, `n_epochs=35`) on the 4096 simulated
 # `(theta, summary_features)` pairs reveals full 4D posteriors for **both** Control (`10.0 Hz`) and
 # Focal Epilepsy (`8.5 Hz`) EEG, exposing posterior marginal spread and the strongest pairwise trade-off
 # (reported directly from `corr_ctrl` and `corr_fe`, rather than assuming a steep ridge).
@@ -190,11 +193,15 @@ npe_res = d23.fit_npe_for_conditions(
     feats_sim,
     np.asarray(ctrl_feat["feature_vec"]),
     np.asarray(fe_feat["feature_vec"]),
-    n_epochs=80,
+    estimator="NSF",
+    n_epochs=35,
+    validation_fraction=0.15,
+    weight_decay=1e-2,
+    patience=6,
     n_posterior=800,
     seed=42,
 )
-print(f"NPE backend: {npe_res['backend']} | valid sims: {npe_res['n_valid']}/{n_draws}")
+print(f"NPE ({npe_res['estimator']}) backend: {npe_res['backend']} | valid sims: {npe_res['n_valid']}/{n_draws}")
 for i, name in enumerate(d23.PARAM_NAMES):
     mc, sd_c = float(npe_res["samp_ctrl"][:, i].mean()), float(npe_res["samp_ctrl"][:, i].std())
     mf, sd_f = float(npe_res["samp_fe"][:, i].mean()), float(npe_res["samp_fe"][:, i].std())
@@ -217,7 +224,8 @@ plt.show()
 # %% [markdown]
 # ## Key Takeaways
 # - Real `Control_EEG_data.mat` (`10.0 Hz` alpha peak) and `FE_EEG_data.mat` (`8.5 Hz` slowed alpha peak)
-#   are contrasted via stock TVB `models.JansenRit` (`v0 = 6.0 mV`, `y1 - y2` EEG proxy) and a single-state
+#   are contrasted using stock 6-ODE TVB `models.JansenRit` (`v0 = 6.0 mV`, `y1 - y2` EEG proxy) as a
+#   simplified surrogate for Dunstan et al.'s 10-ODE Liley NMM (22 parameters), plus a single-state
 #   `FitProblem` (`PSDPearsonTarget`, `voi = 1` excitatory PSP baseline).
 # - Multi-objective Pareto screening separates distinct solutions trading off spectral shape (`1 - r`) against
 #   peak-frequency accuracy and waveform statistics, with all Pareto points evaluated via multi-seed

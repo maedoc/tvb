@@ -41,7 +41,7 @@
 # | Aspect | Páscoa dos Santos et al. (2023) | This Demo |
 # |---|---|---|
 # | Connectome | 78-region cortical AAL (mean delay 4 ms) | Bundled TVB `connectivity_68.zip` (DK-68, scaled to mean strength 1.0, mean delay 4 ms) |
-# | $\tau_{\mathrm{homeo}}$ | 2500 ms (500 min eq. + 30 min rec.) | 40 ms deterministic eq. (10 s; same fixed point per Sec. 2.3 / S2 Fig) + 16 s stochastic rec. (variance `σ²=0.01`, TVB `nsig=0.005`) |
+# | $\tau_{\mathrm{homeo}}$ & Noise | 2500 ms (500 min eq. + 30 min rec.); $\xi_i(t)$ **inside** $F[\cdots]$ (Eq. 1) | 40 ms deterministic eq. (10 s T0, 20 s T2; same fixed point per Sec. 2.3 / S2 Fig) + 16 s stochastic rec. (TVB `Additive` `nsig=0.005`, `σ²=0.01`, applied **outside** $F(\cdot)$ on $r_E, r_I$) |
 # | Parameter grid (Fig. 2) | $25 \times 26 \times 16$ | $3 \times 3$ `(C, rho)` grid via `nb.sweep` |
 # | BOLD FC & graph metrics | 30 min bandpass BOLD, full SW (`C/C_rand / (L/L_rand)`) | 16 s detrended + GSR BOLD FC (removes common hemodynamic ramp), clustering-ratio SW proxy (`C/C_rand`) |
 # | Lesion cohort | All 78 single-node lesions | 3 representative paper lesions (`r_superiorfrontal`, `l_precentral`, `l_parahippocampal`) |
@@ -143,7 +143,9 @@ plt.show()
 # %% [markdown]
 # ## 4. Three-Stage Stroke Protocol: Pre-Lesion (T0), Acute (T1), Chronic (T2) (Figs. 3–6)
 #
-# For each of the 3 example lesions (`r_superiorfrontal`, `l_precentral`, `l_parahippocampal`), we zero all incoming/outgoing tracts of the node, measure **T1 (acute)** with frozen `c_EI(T0)`, re-enable E–I homeostasis to converge `c_EI(T2)`, and measure **T2 (chronic)** FC recovery, graph metrics, criticality, and side-effect biomarkers.
+# For each of the 3 example lesions (`r_superiorfrontal`, `l_precentral`, `l_parahippocampal`), we zero all incoming/outgoing tracts of the node, measure **T1 (acute)** with frozen `c_EI(T0)`, re-enable E–I homeostasis (`20 s` deterministic eq. at `tau_homeo = 40 ms`) to adapt `c_EI(T2)`, and measure **T2 (chronic)** FC, graph metrics, criticality, and side-effect biomarkers.
+#
+# > **Demo-scale caveats**: Because `T0`/`T2` equilibration runs deterministically (`noise_std = 0`) while `T1`/`T2` recordings are short `16 s` (~22 TR) stochastic windows (and the completely severed lesion node keeps adapting toward `rE = 0`), finite-sample detrended+GSR BOLD `‖ΔFC‖` need not improve monotonically from `T1` to `T2` across all 3 lesions (unlike the paper's 30-min recordings). In Fig. 5A, exponential decay fits are bounded to cortical scale `b ≤ 0.15 mm⁻¹` and omitted when `R² < 0.20`.
 
 # %%
 lesion_results = []
@@ -156,7 +158,7 @@ for name in ps.EXAMPLE_LESIONS:
     )
     t2_eq = ps.simulate_stage(
         w_les, dk68["lengths_mm"], C=4.07, rho=0.20, speed_m_s=speed_4ms,
-        c_ei_init=c_ei_t0, adapt_on=1.0, sim_len_ms=10000.0, tau_homeo=40.0,
+        c_ei_init=c_ei_t0, adapt_on=1.0, sim_len_ms=20000.0, tau_homeo=40.0,
         noise_std=0.0, tavg_period=10.0, seed=202,
     )
     c_ei_t2 = t2_eq["cEI"][-100:].mean(axis=0)

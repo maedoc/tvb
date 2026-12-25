@@ -85,7 +85,11 @@ m = ch.HeterogeneousDecoBalloonExpr(
 )
 x0_parity = ch._make_ic(np.full(1, 0.25)).astype(np.float64)
 diff = data_utils.verify_exprvm_parity(ch.HeterogeneousDecoBalloonExpr(), x0_parity, np.zeros((1, 1)))
-print(f"HeterogeneousDecoBalloonExpr C++ ExprVm parity verified (max |Δ| = {diff:.2e})")
+# Multi-node 1D (68,) parameter shape check against (6, 68, 1) state slices
+x0_68 = ch._make_ic(np.full(sc.shape[0], 0.25)).astype(np.float64)
+d_68_1d = m.dfun(x0_68, np.zeros((1, sc.shape[0], 1)))
+assert d_68_1d.shape == x0_68.shape and np.all(np.isfinite(d_68_1d))
+print(f"HeterogeneousDecoBalloonExpr C++ ExprVm parity verified (max |Δ| = {diff:.2e}; 68-node 1D param shape={d_68_1d.shape})")
 
 # Explicit 68-node mosaic wiring preview with transposed SC weights
 sn_preview = Subnetwork(
@@ -107,7 +111,7 @@ print(
 # ## 3. Live TVB C++ Verification, 68-Trial `backend.sweep` EC & Native BPTT Recovery (Figs. 3, 5 & Supp. S7–S8, S13)
 #
 # - `run_optimal_tvb_verification` launches all 68 CCEP trials via `backend.sweep(..., params={"model.stim_target": np.arange(68)}, device="cpu")` and runs a `420 s` (`60 s` burn-in) stochastic resting-state run using `tvb.analyzers.fcd.compute_fc`.
-# - `run_tvb_bptt_recovery_demo` recovers heterogeneous regional $w_i$ on a 12-node cortical subnetwork via `FitProblem` + `TrajectoryTarget` + `AdamWOptimizer` through the C++ `ExprVm` adjoint.
+# - `run_tvb_bptt_recovery_demo` recovers heterogeneous regional $w_i$ on a 12-node cortical subnetwork (`stim_onset_ms = 10.0 ms` inside the `80 ms` window) via `FitProblem` + `TrajectoryTarget` + `AdamWOptimizer` through the C++ `ExprVm` adjoint.
 # - **FC mean offset note**: Fig. 5 panel `D` shows elevated mean FC (`~0.56` vs. empirical `0.29`), inherited directly from the authors' released checkpoint `opt_idx=13` (`0.552`).
 
 # %%

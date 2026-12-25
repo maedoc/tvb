@@ -47,7 +47,8 @@
 # | Aspect | Ghassemkhani et al. (2025) | This Demo |
 # |---|---|---|
 # | Cohort | Full `ds004504` (`n=36` AD, `23` FTD, `29` HC) | Full `participants.tsv` summary + **3-subj/group mini-cohort** (HC: `sub-038,39,40`; AD: `sub-003,5,6`; FTD: `sub-067,69,70`; first 60 s) |
-# | Spectral & complexity metrics | Relative bandpower, fractal dimension, LRTC/DFA | TVB `spectral.*`, matched `10 s` `complexity.compute_lzc`, and **Higuchi FD** (LRTC/DFA omitted for 60 s window) |
+# | Spectral & complexity metrics | Relative bandpower (`δ–γ`, incl. `30–45 Hz`), HFD (`kmax=126` on 1 s @ 500 Hz dataset 1; `kmax=32` @ 128 Hz dataset 2), LRTC/DFA | TVB `spectral.*` (`δ–β`; `gamma 30–45 Hz` omitted), matched `10 s` @ `100 Hz` `complexity.compute_lzc`, and **Higuchi FD (`k_max = 8`)** (LRTC/DFA omitted for 60 s window) |
+# | Scalp montage | 19-ch 10–20 (`POST`: `T5, P3, Pz, P4, T6, O1, O2`) | Exact same 19-ch 10–20 (`ANT` 7 ch + `POST` 7 ch including `T5, T6`) |
 # | Mechanistic TVB extension | Empirical cohort analysis | Whole-brain `JansenRit` (DK-68, `b0=0.062`) posterior-AD vs. frontal-FTD synaptic slowing via `nb.sweep` + `monitors.EEG.from_region_gain` |
 # | Statistical scope | Group-level rostrocaudal dissociation | 3-subj/group medians ± IQRs dampen single-subject outliers (still illustrative, not inferential) |
 
@@ -152,7 +153,8 @@ nets = NetworkSet(subnets=[cortex]).configure()
 # ## 3. Posterior-AD vs. Frontal-FTD Synaptic Slowing Sweep (`nb.sweep`)
 #
 # Using a small-sample `n=3`/group subset from OpenNeuro `ds004504` (high inter-subject variance;
-# raw uncleaned recordings may retain EMG/muscle power affecting empirical FTD > HC LZC/HFD ordering),
+# ASR + ICLabel preprocessed derivatives, which may still retain residual EMG/muscle power affecting
+# empirical FTD > HC LZC/HFD ordering),
 # we apply a 40 Hz zero-phase anti-aliasing low-pass before 100 Hz decimation and compute
 # Higuchi FD via `tvb.analyzers.complexity.compute_higuchi_fd`.
 # We sweep slowing severity $s \in [0.00, 0.15, 0.30, 0.45, 0.60]$ for both posterior-biased AD
@@ -164,11 +166,12 @@ w_post = 0.5 * (1.0 - ap_axis)
 w_ant = 0.5 * (1.0 + ap_axis)
 severities = np.array([0.00, 0.15, 0.30, 0.45, 0.60], dtype=np.float64)
 
-b_list, B_list = [], []
-for sev in severities:
+b_list = [np.full(n_nodes, b0, dtype=np.float64)]
+B_list = [np.full(n_nodes, B0, dtype=np.float64)]
+for sev in severities[1:]:
     b_list.append(b0 * (1.0 - sev * w_post))
     B_list.append(B0 * (1.0 + 0.35 * sev * w_post))
-for sev in severities:
+for sev in severities[1:]:
     b_list.append(b0 * (1.0 - sev * w_ant))
     B_list.append(B0 * (1.0 + 0.35 * sev * w_ant))
 
@@ -182,25 +185,27 @@ sw = nb.sweep(
     **{"ctx.b": np.array(b_list), "ctx.B": np.array(B_list)},
 )
 src = np.asarray(sw.tavg["ctx"], dtype=np.float64)
-eeg_all = (src[:, :, 0, :, 0] - src[:, :, 1, :, 0]) @ eeg_mon.gain.T  # (10, T, 19)
+eeg_all = (src[:, :, 0, :, 0] - src[:, :, 1, :, 0]) @ eeg_mon.gain.T  # (9, T, 19)
 fs_sim = 250.0
 print(f"nb.sweep elapsed: {sw.elapsed_seconds:.2f} s | simulated EEG shape: {eeg_all.shape}")
 
 n_s = len(severities)
+ad_idx = [0, 1, 2, 3, 4]
+ftd_idx = [0, 5, 6, 7, 8]
 ad_post_pf = np.zeros(n_s)
 ad_ant_pf = np.zeros(n_s)
 ftd_post_pf = np.zeros(n_s)
 ftd_ant_pf = np.zeros(n_s)
 for i in range(n_s):
-    ad_ant_pf[i] = g25.compute_region_metrics(eeg_all[i].T, fs_sim, ch_1020, g25.ANT_LABELS, peak_band=(3.0, 14.0))["peak_f_hz"]
-    ad_post_pf[i] = g25.compute_region_metrics(eeg_all[i].T, fs_sim, ch_1020, g25.POST_LABELS, peak_band=(3.0, 14.0))["peak_f_hz"]
-    ftd_ant_pf[i] = g25.compute_region_metrics(eeg_all[n_s + i].T, fs_sim, ch_1020, g25.ANT_LABELS, peak_band=(3.0, 14.0))["peak_f_hz"]
-    ftd_post_pf[i] = g25.compute_region_metrics(eeg_all[n_s + i].T, fs_sim, ch_1020, g25.POST_LABELS, peak_band=(3.0, 14.0))["peak_f_hz"]
+    ad_ant_pf[i] = g25.compute_region_metrics(eeg_all[ad_idx[i]].T, fs_sim, ch_1020, g25.ANT_LABELS, peak_band=(3.0, 14.0))["peak_f_hz"]
+    ad_post_pf[i] = g25.compute_region_metrics(eeg_all[ad_idx[i]].T, fs_sim, ch_1020, g25.POST_LABELS, peak_band=(3.0, 14.0))["peak_f_hz"]
+    ftd_ant_pf[i] = g25.compute_region_metrics(eeg_all[ftd_idx[i]].T, fs_sim, ch_1020, g25.ANT_LABELS, peak_band=(3.0, 14.0))["peak_f_hz"]
+    ftd_post_pf[i] = g25.compute_region_metrics(eeg_all[ftd_idx[i]].T, fs_sim, ch_1020, g25.POST_LABELS, peak_band=(3.0, 14.0))["peak_f_hz"]
 
 sim_records = {
     "HC": {"data": eeg_all[0].T, "sfreq": fs_sim, "ch_names": ch_1020},
-    "AD_post": {"data": eeg_all[n_s - 1].T, "sfreq": fs_sim, "ch_names": ch_1020},
-    "FTD_ant": {"data": eeg_all[2 * n_s - 1].T, "sfreq": fs_sim, "ch_names": ch_1020},
+    "AD_post": {"data": eeg_all[ad_idx[-1]].T, "sfreq": fs_sim, "ch_names": ch_1020},
+    "FTD_ant": {"data": eeg_all[ftd_idx[-1]].T, "sfreq": fs_sim, "ch_names": ch_1020},
 }
 sim_summary = g25.summarize_group_regions(sim_records, peak_band=(3.0, 14.0))
 for grp in ("HC", "AD_post", "FTD_ant"):

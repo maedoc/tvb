@@ -40,7 +40,7 @@
 # | Connectome | Group-consensus DK-68 (Cambridge DWI) | TVB bundled `connectivity_68.zip` (symmetrized, max-scaled to 0.2) |
 # | GABA-A receptor map | `[11C]flumazenil` PET BZR atlas (NRU) | **Not bundled**; smooth cortical proxy gradient in `[0, 1]` + autocorrelation-matched scrambled & uniform nulls |
 # | Empirical fMRI targets | Ontario propofol (`n=16`, 250 TRs) & Cambridge DOC (`n=21`, 155 TRs) | **Not bundled**; synthetic held-out-seed targets (awake `s_I=0.02`, propofol `s_I=0.52`, virtual DOC connectome) for in-silico recovery & cross-generalization |
-# | Simulation length / ensemble | ~5–8 min/run, `n=100` runs/condition | `120 s` (`60` TRs at `TR=2 s`, `dt=2 ms`), `n=4` seeds/condition via `nb.sweep(..., device="cpu")` |
+# | Simulation length / ensemble | ~5–8 min/run, `n=100` runs/condition | `180 s` (`90` TRs at `TR=2 s`, `dt=2 ms`), `n=10` eval seeds (`n=5` target, `n=2` sweep) via `nb.sweep(..., device="cpu")` |
 # | Hemodynamics & FCD | Balloon–Windkessel, 0.008–0.09 Hz, 30-TR windows | `apply_balloon_windkessel(..., preset="stephan2007_3t")`, 0.01–0.09 Hz, 12-TR windows (`step=2`) |
 
 # %% [markdown]
@@ -128,7 +128,7 @@ print(f"G calibration KS vs Awake: {dict(zip(np.round(g_vals, 2), np.round(ks_g,
 # %% [markdown]
 # ## 4. GABA-A Inhibitory Gain Modulation & Map Specificity (Figs. 2–3)
 #
-# At the calibrated $G^*$, we sweep $s_I \in [0.0, 1.0]$ against the Propofol-like target FCD, then run `4`-seed ensembles comparing `s_I_awake = 0.02` vs. optimal `s_I_prop` (Fig. 2b) and **True vs. Scrambled vs. Uniform** GABA-A maps (Fig. 3). Because this demo uses short 60-TR synthetic ensembles (`n=4` seeds), expect sampling noise between the fitted `s_I*` and the synthetic truth (`0.52`), and close KS distances across the true, scrambled, and uniform maps.
+# At the calibrated $G^*$, we sweep $s_I \in [0.0, 1.0]$ against the Propofol-like target FCD, then run `10`-seed ensembles comparing `s_I_awake = 0.02` vs. optimal `s_I_prop` (Fig. 2b) and **True vs. Scrambled vs. Uniform** GABA-A maps (Fig. 3). Because this demo uses short 90-TR synthetic ensembles (`n=10` seeds) with smooth cortical A–P proxy maps rather than empirical `[11C]flumazenil` PET, expect sampling noise between the fitted `s_I*` and the synthetic truth (`0.52`), and note that these smooth proxy maps do **not** separate `True` from `Scrambled`/`Uniform` nulls (their median KS distances can remain close or inverted).
 
 # %%
 si_vals = np.array([0.0, 0.25, 0.50, 0.75, 1.0])

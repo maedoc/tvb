@@ -140,10 +140,16 @@ def _sample_batch_for_cal(
 def _central_coverage_from_ranks_numpy(
     ranks_arr: np.ndarray, n_samples_i: int, lvls: np.ndarray
 ) -> np.ndarray:
+    valid = ranks_arr >= 0
+    n_valid = np.sum(valid, axis=0)
+    safe_n_valid = np.where(n_valid > 0, n_valid, 1)
     q = (ranks_arr.astype(np.float64) + 0.5) / float(n_samples_i + 1)
     cov = np.empty((lvls.size, ranks_arr.shape[1]), dtype=np.float64)
     for li, alpha in enumerate(lvls):
-        cov[li] = np.mean(np.abs(q - 0.5) <= 0.5 * float(alpha), axis=0)
+        hits = valid & (np.abs(q - 0.5) <= 0.5 * float(alpha))
+        cov[li] = np.where(
+            n_valid > 0, np.sum(hits, axis=0, dtype=np.float64) / safe_n_valid, np.nan
+        )
     return cov
 
 
@@ -157,8 +163,11 @@ def _hpd_coverage_from_samples_numpy(
 ) -> np.ndarray:
     n_cal = th.shape[0]
     inside_counts = np.zeros(lvls.size, dtype=np.float64)
+    valid_count = 0
     for i in range(n_cal):
         xi = None if x_arr is None else x_arr[i]
+        if np.any(np.isnan(th[i])) or (xi is not None and np.any(np.isnan(xi))):
+            continue
         si = samples[i]
         if isinstance(npe, NPE):
             lp_s = np.asarray(npe.log_prob(si, xi, attn_bias=attn_bias), dtype=np.float64)
@@ -166,11 +175,45 @@ def _hpd_coverage_from_samples_numpy(
         else:
             lp_s = np.asarray(npe.log_prob(si, xi), dtype=np.float64)
             lp_t = float(npe.log_prob(th[i : i + 1], xi)[0])
+        if lp_s.size == 0 or np.isnan(lp_t) or np.any(np.isnan(lp_s)):
+            continue
+        valid_count += 1
         for li, alpha in enumerate(lvls):
             thresh = float(np.quantile(lp_s, 1.0 - float(alpha)))
             if lp_t >= thresh:
                 inside_counts[li] += 1.0
-    return inside_counts / float(n_cal)
+    if valid_count == 0:
+        return np.full(lvls.size, np.nan, dtype=np.float64)
+    return inside_counts / float(valid_count)
+
+
+def _validate_levels(levels: Sequence[float], raw_levels: Any = None) -> np.ndarray:
+    lvls = np.asarray(levels, dtype=np.float64)
+    if (
+        lvls.ndim != 1
+        or lvls.size == 0
+        or not bool(np.all(np.isfinite(lvls) & (lvls > 0.0) & (lvls < 1.0)))
+    ):
+        shown = levels if raw_levels is None else raw_levels
+        raise ValueError(
+            f"levels must be finite and contain values strictly in (0, 1), got {shown!r}."
+        )
+    return lvls
+
+
+def _sbc_ranks_with_ties(
+    samples: np.ndarray, th: np.ndarray, seed: int
+) -> np.ndarray:
+    invalid = np.isnan(th) | np.any(np.isnan(samples), axis=1)
+    lt = np.sum(samples < th[:, None, :], axis=1).astype(np.int64)
+    eq = np.where(invalid, 0, np.sum(samples == th[:, None, :], axis=1).astype(np.int64))
+    if np.any(eq > 0):
+        rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
+        rows, cols = np.nonzero(eq > 0)
+        for ri, ci in zip(rows.tolist(), cols.tolist()):
+            lt[ri, ci] += int(rng.integers(0, int(eq[ri, ci]) + 1))
+    lt[invalid] = -1
+    return lt
 
 
 def _shrinkage_zscore_numpy(
@@ -178,8 +221,8 @@ def _shrinkage_zscore_numpy(
 ) -> Tuple[np.ndarray, np.ndarray]:
     mean = np.mean(samp, axis=1)
     std = np.std(samp, axis=1, ddof=0)
-    safe_pstd = np.where(pstd > 0.0, pstd, 1.0)
-    safe_std = np.where(std > 1e-12, std, 1e-12)
+    safe_pstd = np.where(~np.isfinite(pstd), np.nan, np.where(pstd > 0.0, pstd, 1.0))
+    safe_std = np.where(std > 1e-30, std, 1e-30)
     shrinkage = 1.0 - (std / safe_pstd[None, :]) ** 2
     zscore = (mean - th) / safe_std
     return shrinkage, zscore
@@ -246,7 +289,7 @@ def sbc_ranks(
     samples = _sample_batch_for_cal(
         npe, x_prep, n_samp, actual_seed, th.shape[0], th.shape[1], attn_bias
     )
-    return np.sum(samples < th[:, None, :], axis=1).astype(np.int64)
+    return _sbc_ranks_with_ties(samples, th, actual_seed)
 
 
 def central_coverage(
@@ -263,12 +306,14 @@ def central_coverage(
     Returns shape ``(len(levels), D)``.
     """
     arr = np.asarray(ranks_or_samples)
-    lvls = np.asarray(levels, dtype=np.float64)
-    if lvls.ndim != 1 or lvls.size == 0 or np.any((lvls <= 0.0) | (lvls >= 1.0)):
-        raise ValueError(f"levels must contain values strictly in (0, 1), got {levels!r}.")
+    lvls = _validate_levels(levels)
 
     cpp_infer = _get_cpp_infer()
     if np.ndim(n_samples_or_theta_true) == 0:
+        if arr.dtype.kind not in ("i", "u"):
+            raise ValueError(
+                f"ranks must have an integer dtype, got {arr.dtype}."
+            )
         ranks = np.asarray(arr, dtype=np.int64)
         n_samp = int(n_samples_or_theta_true)
         if ranks.ndim != 2 or ranks.shape[0] <= 0 or ranks.shape[1] <= 0:
@@ -277,6 +322,10 @@ def central_coverage(
             )
         if n_samp <= 0:
             raise ValueError(f"n_samples must be positive, got {n_samp}.")
+        if np.any((ranks < -1) | (ranks > n_samp)):
+            raise ValueError(
+                f"ranks must lie in [-1, {n_samp}]."
+            )
         if cpp_infer is not None:
             return np.asarray(
                 cpp_infer.central_coverage(
@@ -311,7 +360,7 @@ def central_coverage(
             ),
             dtype=np.float64,
         )
-    ranks = np.sum(samples < th[:, None, :], axis=1)
+    ranks = _sbc_ranks_with_ties(samples, th, 0x43454E54434F5631)
     return _central_coverage_from_ranks_numpy(ranks, samples.shape[1], lvls)
 
 
@@ -338,7 +387,7 @@ def hpd_coverage(
     """
     # Support both Step-4 signature (..., levels, n_samples=200, seed=0, n_threads=0)
     # and tvbl/infer.py signature (..., n_samples, rng, levels=(0.5, 0.9)).
-    if isinstance(levels_or_n_samples, (int, np.integer)):
+    if isinstance(levels_or_n_samples, (int, np.integer)) and not isinstance(levels_or_n_samples, (bool, np.bool_)):
         eff_n_samples = int(levels_or_n_samples)
         if isinstance(n_samples_or_rng, np.random.Generator):
             eff_rng = n_samples_or_rng
@@ -347,13 +396,17 @@ def hpd_coverage(
             eff_rng = rng
             eff_seed = int(n_samples_or_rng)
         eff_levels = (0.5, 0.9) if levels is None else levels
-        if not isinstance(seed_or_levels, (int, np.integer)) and levels is None:
+        if not (isinstance(seed_or_levels, (int, np.integer)) and not isinstance(seed_or_levels, (bool, np.bool_))) and levels is None:
             eff_levels = seed_or_levels
     else:
         eff_levels = levels_or_n_samples if levels is None else levels
         eff_n_samples = int(n_samples_or_rng)
         eff_rng = rng
-        eff_seed = int(seed_or_levels) if isinstance(seed_or_levels, (int, np.integer)) else 0
+        eff_seed = (
+            int(seed_or_levels)
+            if isinstance(seed_or_levels, (int, np.integer)) and not isinstance(seed_or_levels, (bool, np.bool_))
+            else 0
+        )
 
     if n_posterior_samples is not None:
         eff_n_samples = int(n_posterior_samples)
@@ -363,9 +416,7 @@ def hpd_coverage(
         eff_seed = int(seed)
     actual_seed = _extract_seed(eff_seed, eff_rng)
 
-    lvls = np.asarray(eff_levels, dtype=np.float64)
-    if lvls.ndim != 1 or lvls.size == 0 or np.any((lvls <= 0.0) | (lvls >= 1.0)):
-        raise ValueError(f"levels must contain values strictly in (0, 1), got {eff_levels!r}.")
+    lvls = _validate_levels(eff_levels, raw_levels=eff_levels)
 
     b_req = _resolve_backend(backend)
     npe = _ensure_npe(posterior, backend=b_req)
@@ -498,7 +549,8 @@ def posterior_contraction(
     bounds = _extract_prior_bounds(prior, dim)
     if bounds is not None:
         lo, hi = bounds
-        out["oob_fraction"] = np.mean((samp < lo) | (samp > hi), axis=-2)
+        oob = np.mean((samp < lo) | (samp > hi), axis=-2)
+        out["oob_fraction"] = np.where(np.all(np.isfinite(samp), axis=-2), oob, np.nan)
     return out
 
 
@@ -543,7 +595,11 @@ def ks_uniformity_pvalues(
     d = u.shape[1]
     pvals = np.empty(d, dtype=np.float64)
     for j in range(d):
-        res = stats.kstest(u[:, j], "uniform")
+        valid = np.isfinite(r[:, j]) & (r[:, j] >= 0.0)
+        if not np.any(valid):
+            pvals[j] = np.nan
+            continue
+        res = stats.kstest(u[valid, j], "uniform")
         pvals[j] = float(res.pvalue)
     return pvals
 
@@ -573,13 +629,11 @@ def evaluate_calibration(
         raise ValueError(
             f"theta_cal must be non-empty 2D (N_cal, D), got {th.shape}."
         )
-    lvls = np.asarray(levels, dtype=np.float64)
+    lvls = _validate_levels(levels)
     n_cal, dim = th.shape
     n_samp = int(n_posterior_samples)
     if n_samp <= 0:
         raise ValueError(f"n_posterior_samples must be positive, got {n_samp}.")
-    if lvls.ndim != 1 or lvls.size == 0 or np.any((lvls <= 0.0) | (lvls >= 1.0)):
-        raise ValueError(f"levels must contain values strictly in (0, 1), got {levels!r}.")
 
     if isinstance(posterior, AmortizedPosterior) and posterior.param_names:
         pnames = list(posterior.param_names)
@@ -588,12 +642,13 @@ def evaluate_calibration(
     else:
         pnames = [f"theta_{d}" for d in range(dim)]
 
-    prior_std = np.broadcast_to(
-        np.asarray(eff_prior.std, dtype=np.float64)
-        if eff_prior is not None and hasattr(eff_prior, "std")
-        else np.std(th, axis=0, ddof=0),
-        (dim,),
-    )
+    if eff_prior is not None and hasattr(eff_prior, "std"):
+        raw_pstd = eff_prior.std() if callable(eff_prior.std) else eff_prior.std
+        prior_std = np.broadcast_to(np.asarray(raw_pstd, dtype=np.float64), (dim,))
+    elif n_cal < 2:
+        prior_std = np.full(dim, np.nan, dtype=np.float64)
+    else:
+        prior_std = np.broadcast_to(np.std(th, axis=0, ddof=0), (dim,))
     x_prep = _prepare_cal_x(npe, x_cal, n_cal)
 
     cpp_infer = _get_cpp_infer()
@@ -606,13 +661,14 @@ def evaluate_calibration(
         and npe._cpp_post is not None
     ):
         ab = None if attn_bias is None else np.ascontiguousarray(attn_bias, dtype=np.float64)
+        cpp_pstd = np.where(np.isfinite(prior_std), prior_std, 0.0)
         core = cpp_infer.evaluate_calibration_core(
             npe._cpp_post,
             np.ascontiguousarray(th, dtype=np.float64),
             x_prep,
             levels=np.ascontiguousarray(lvls, dtype=np.float64),
             n_samples=n_samp,
-            prior_std=np.ascontiguousarray(prior_std, dtype=np.float64),
+            prior_std=np.ascontiguousarray(cpp_pstd, dtype=np.float64),
             seed=int(seed),
             n_threads=int(n_threads),
             attn_bias=ab,
@@ -622,6 +678,9 @@ def evaluate_calibration(
         hc = np.asarray(core["hpd_coverage"], dtype=np.float64)
         sh = np.asarray(core["shrinkage"], dtype=np.float64)
         zs = np.asarray(core["zscore"], dtype=np.float64)
+        if not np.all(np.isfinite(prior_std)):
+            sh = sh.copy()
+            sh[:, ~np.isfinite(prior_std)] = np.nan
     else:
         if x_prep is not None and x_prep.shape[0] != n_cal:
             raise ValueError(
@@ -630,7 +689,7 @@ def evaluate_calibration(
         cal_samples = _sample_batch_for_cal(
             npe, x_prep, n_samp, int(seed), n_cal, dim, attn_bias
         )
-        ranks = np.sum(cal_samples < th[:, None, :], axis=1).astype(np.int64)
+        ranks = _sbc_ranks_with_ties(cal_samples, th, int(seed))
         cc = _central_coverage_from_ranks_numpy(ranks, n_samp, lvls)
         hc = _hpd_coverage_from_samples_numpy(
             npe, th, x_prep, cal_samples, lvls, attn_bias
@@ -674,30 +733,50 @@ def sbc_histogram(
     Imports ``matplotlib`` lazily only when ``ax`` is supplied or ``plot=True``.
     Returns ``(counts, (ci_low, ci_high))``.
     """
-    r = np.asarray(ranks, dtype=np.int64)
-    if r.ndim not in (1, 2):
-        raise ValueError(f"ranks must be 1D or 2D, got {r.shape}.")
+    r_raw = np.asarray(ranks)
+    if r_raw.dtype.kind not in ("i", "u"):
+        raise ValueError(f"ranks must have an integer dtype, got {r_raw.dtype}.")
+    r = np.asarray(r_raw, dtype=np.int64)
+    if r.ndim not in (1, 2) or r.size == 0:
+        raise ValueError(f"ranks must be non-empty 1D or 2D, got {r.shape}.")
+    valid_mask = r >= 0
     s = n_posterior_samples if n_posterior_samples is not None else n_samples
     if s is None:
-        s = int(np.max(r))
-    s = max(1, int(s))
+        s = int(np.max(r[valid_mask])) if np.any(valid_mask) else 0
+    s = int(s)
+    if s < 1:
+        raise ValueError(f"n_samples must be >= 1, got {s}.")
+    if np.any((r < -1) | (r > s)):
+        raise ValueError(f"ranks must lie in [-1, {s}] (with -1 denoting invalid/NaN rows).")
     nb = int(n_bins)
     if nb <= 0:
         raise ValueError(f"n_bins must be positive, got {n_bins}.")
 
     edges = np.linspace(0.0, float(s) + 1e-9, nb + 1)
     if r.ndim == 1:
-        counts, _ = np.histogram(r.astype(np.float64), bins=edges)
-        n_cal = r.shape[0]
+        rv = r[valid_mask]
+        n_cal = int(rv.size)
+        if n_cal > 0:
+            counts, _ = np.histogram(rv.astype(np.float64), bins=edges)
+        else:
+            counts = np.zeros(nb, dtype=np.int64)
+        n_valid_cols = np.array([n_cal], dtype=np.int64)
     else:
-        n_cal, dim = r.shape
+        _, dim = r.shape
         counts = np.zeros((nb, dim), dtype=np.int64)
+        n_valid_cols = np.sum(valid_mask, axis=0)
         for d in range(dim):
-            c_d, _ = np.histogram(r[:, d].astype(np.float64), bins=edges)
-            counts[:, d] = c_d
+            rv_d = r[valid_mask[:, d], d]
+            if rv_d.size > 0:
+                c_d, _ = np.histogram(rv_d.astype(np.float64), bins=edges)
+                counts[:, d] = c_d
+        n_cal = int(np.max(n_valid_cols)) if n_valid_cols.size > 0 else 0
 
-    ci_low, ci_high = stats.binom.ppf([0.005, 0.995], n_cal, 1.0 / float(nb))
-    band = (float(ci_low), float(ci_high))
+    if n_cal > 0:
+        ci_low, ci_high = stats.binom.ppf([0.005, 0.995], n_cal, 1.0 / float(nb))
+        band = (float(ci_low), float(ci_high))
+    else:
+        band = (0.0, 0.0)
 
     if ax is not None or plot:
         import matplotlib.pyplot as plt
@@ -714,7 +793,7 @@ def sbc_histogram(
         c2 = counts[:, None] if counts.ndim == 1 else counts
         for d, cur_ax in enumerate(axes_list[: c2.shape[1]]):
             cur_ax.axhspan(band[0], band[1], color="0.85", alpha=0.8, label="99% binomial CI")
-            cur_ax.axhline(float(n_cal) / float(nb), color="0.4", linestyle="--", lw=1.0)
+            cur_ax.axhline(float(n_valid_cols[d]) / float(nb), color="0.4", linestyle="--", lw=1.0)
             cur_ax.bar(centers, c2[:, d], width=widths, color=color, alpha=0.85, edgecolor="k", lw=0.4)
             cur_ax.set_xlim(0.0, 1.0)
             cur_ax.set_xlabel("Normalized SBC rank")

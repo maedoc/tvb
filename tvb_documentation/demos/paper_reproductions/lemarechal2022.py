@@ -174,8 +174,9 @@ def build_heterogeneous_tract_lengths(
 ) -> np.ndarray:
     """Inject empirical F-TRACT ``(stim, rec)`` delays into TVB ``tract_lengths[target, source]``.
 
-    Note: ``2,089 / 4,624`` (``45.2%``) directed DK-68 pairs carry valid F-TRACT adult delays;
-    the remaining ``54.8%`` retain the baseline homogeneous DK-68 tract lengths (at ``speed_ref``).
+    Note: ``1,990 / 4,556`` (``43.7%``) directed off-diagonal DK-68 pairs carry valid F-TRACT
+    adult delays in ``(0.5, 80.0)`` ms; the remaining ``56.3%`` retain the baseline homogeneous
+    DK-68 tract lengths (at ``speed_ref``).
     """
     eff = np.asarray(lengths_mm, dtype=np.float64).copy()
     # F-TRACT stores rows=stimulated, cols=recorded; TVB indexes weights/lengths[target, source].
@@ -193,24 +194,27 @@ def summarize_ftract_atlas(ds: Dict[str, object]) -> Dict[str, float]:
     d_ch = np.asarray(ds["child_delay_ms"], dtype=np.float64)
     labels = list(ds["dk_labels"])
     ins_idx = [i for i, l in enumerate(labels) if "insula" in l.lower()]
-    valid_ad = d_ad[np.isfinite(d_ad) & (d_ad > 0)]
-    valid_v = v_ad[np.isfinite(v_ad) & (v_ad > 0)]
-    valid_ch = d_ch[np.isfinite(d_ch) & (d_ch > 0)]
+    off_diag = ~np.eye(d_ad.shape[0], dtype=bool)
+    valid_ad = d_ad[np.isfinite(d_ad) & (d_ad > 0) & off_diag]
+    valid_v = v_ad[np.isfinite(v_ad) & (v_ad > 0) & off_diag]
+    valid_ch = d_ch[np.isfinite(d_ch) & (d_ch > 0) & off_diag]
+    injected_mask = np.isfinite(d_ad) & (d_ad > 0.5) & (d_ad < 80.0) & off_diag
+    n_injected = int(np.sum(injected_mask))
     ins_mask = np.zeros_like(d_ad, dtype=bool)
     ins_mask[ins_idx, :] = True
     ins_mask[:, ins_idx] = True
     np.fill_diagonal(ins_mask, False)
     ins_vals = d_ad[ins_mask]
     ins_valid = ins_vals[np.isfinite(ins_vals) & (ins_vals > 0)]
-    n_pairs = float(d_ad.shape[0] * d_ad.shape[1])
+    n_pairs = float(d_ad.shape[0] * (d_ad.shape[0] - 1))
     return {
         "adult_median_delay_ms": float(np.median(valid_ad)),
         "adult_frac_gt20ms": float(np.mean(valid_ad > 20.0)),
         "adult_median_velocity_ms": float(np.median(valid_v)),
         "insula_median_delay_ms": float(np.median(ins_valid)) if ins_valid.size else float("nan"),
         "child_median_delay_ms": float(np.median(valid_ch)),
-        "n_valid_pairs": float(valid_ad.size),
-        "coverage_pct": 100.0 * float(valid_ad.size) / max(n_pairs, 1.0),
+        "n_valid_pairs": float(n_injected),
+        "coverage_pct": 100.0 * float(n_injected) / max(n_pairs, 1.0),
     }
 
 
@@ -253,7 +257,7 @@ def plot_lemarechal2022_results(
     ok = np.isfinite(dist) & np.isfinite(delay) & (dist > 0) & (delay > 0) & (delay < 50)
     ax.scatter(dist[ok], delay[ok], s=10, alpha=0.30, color="#4a5568", label="F-TRACT pairs")
     xs = np.linspace(0, float(np.nanpercentile(dist[ok], 98)), 100)
-    ax.plot(xs, xs / stats["adult_median_velocity_ms"], color="#c53030", lw=2.0, label=f"Homogeneous v={stats['adult_median_velocity_ms']:.2f} m/s")
+    ax.plot(xs, xs / stats["adult_median_velocity_ms"], color="#c53030", lw=2.0, label=f"Emp. median v={stats['adult_median_velocity_ms']:.2f} m/s")
     ax.set_title("Conduction Delay vs. Fiber Length")
     ax.set_xlabel("Fiber length (mm)")
     ax.set_ylabel("Axonal delay (ms)")
@@ -279,7 +283,7 @@ def plot_lemarechal2022_results(
     ax.plot(lim, lim, "k--", lw=1.0, alpha=0.6)
     ax.set_xlim(lim)
     ax.set_ylim(lim)
-    ax.set_title("TVB JR N1 Latency (JR ~25–30 ms offset)")
+    ax.set_title("TVB Damped JR N1 Latency (~15–20 ms offset)")
     ax.set_xlabel("Empirical F-TRACT peak latency (ms)")
     ax.set_ylabel("Simulated N1 latency (ms)")
     ax.legend(fontsize=8.0)

@@ -6,6 +6,27 @@
 // pc.v2 = (n, scale_bits, 0, 0).
 // mode = mode_acc & 1u (0=fwd, 1=bwd), acc = (mode_acc & 256u) != 0u.
 
+fn kl_expm1(d: f32) -> f32 {
+  if (abs(d) < 0.25) {
+    return d * (1.0 + d * (0.5 + d * (1.0 / 6.0 + d * (1.0 / 24.0 +
+           d * (1.0 / 120.0 + d * (1.0 / 720.0 + d * (1.0 / 5040.0 +
+           d * (1.0 / 40320.0))))))));
+  }
+  if (d <= -20.0) {
+    return -1.0;
+  }
+  return exp(d) - 1.0;
+}
+
+fn kl_expm1_minus_x(d: f32) -> f32 {
+  if (abs(d) < 0.25) {
+    return d * d * (0.5 + d * (1.0 / 6.0 + d * (1.0 / 24.0 +
+           d * (1.0 / 120.0 + d * (1.0 / 720.0 + d * (1.0 / 5040.0 +
+           d * (1.0 / 40320.0)))))));
+  }
+  return exp(d) - 1.0 - d;
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn main(
   @builtin(global_invocation_id) gid: vec3<u32>,
@@ -33,9 +54,10 @@ fn main(
       let mu0 = select(S(omu0 + i), 0.0, omu0 == 0xFFFFFFFFu);
       let lv0 = select(S(olv0 + i), 0.0, olv0 == 0xFFFFFFFFu);
       let dmu = mu - mu0;
-      let var_ratio = exp(clamp(lv - lv0, -60.0, 60.0));
-      let inv_v0 = exp(clamp(-lv0, -60.0, 60.0));
-      let kl = 0.5 * (var_ratio + dmu * dmu * inv_v0 - 1.0 + lv0 - lv);
+      let d = lv - lv0;
+      let inv_v0 = exp(-lv0);
+      let dmu_sq_term = select(dmu * dmu * inv_v0, 0.0, dmu == 0.0 && dl_isfinite(lv0));
+      let kl = 0.5 * (kl_expm1_minus_x(d) + dmu_sq_term);
       W_acc(oout_or_odout + i, sc * kl, acc);
     }
     return;
@@ -49,12 +71,15 @@ fn main(
     let dout = select(S(oout_or_odout + i), 1.0, oout_or_odout == 0xFFFFFFFFu);
     let w = dout * sc;
     if (odmu != 0xFFFFFFFFu) {
-      let inv_v0 = exp(clamp(-lv0, -60.0, 60.0));
-      W_acc(odmu + i, w * (mu - mu0) * inv_v0, acc);
+      let dmu = mu - mu0;
+      let inv_v0 = exp(-lv0);
+      let grad_mu = select(w * dmu * inv_v0, 0.0,
+                           dmu == 0.0 && dl_isfinite(lv0) && dl_isfinite(w));
+      W_acc(odmu + i, grad_mu, acc);
     }
     if (odlv != 0xFFFFFFFFu) {
-      let var_ratio = exp(clamp(lv - lv0, -60.0, 60.0));
-      W_acc(odlv + i, 0.5 * w * (var_ratio - 1.0), acc);
+      let d = lv - lv0;
+      W_acc(odlv + i, 0.5 * w * kl_expm1(d), acc);
     }
   }
 }

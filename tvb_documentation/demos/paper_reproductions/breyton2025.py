@@ -49,7 +49,7 @@ PAPER_PARAMS = {
     "tau": 1.0,
     "I_ext": 0.0,
     "bin_thresh": 0.7,
-    "row_scale": 10.0,
+    "row_scale": 24.0,
 }
 
 
@@ -80,8 +80,8 @@ def build_breyton_mpr_model_cls():
 BreytonMPRModel = build_breyton_mpr_model_cls()
 
 
-def load_symmetric_dk68(speed_m_s: float = 4.0, row_scale: float = 10.0) -> Dict[str, object]:
-    """Load TVB DK-68 connectome symmetrized and row-scaled for Breyton's G axis."""
+def load_symmetric_dk68(speed_m_s: float = 4.0, row_scale: float = 24.0) -> Dict[str, object]:
+    """Load TVB DK-68 connectome symmetrized and row-scaled to align G≈0.56 with paper transition."""
     base = load_dk68_connectome(speed_m_s=speed_m_s)
     w_raw = np.asarray(base["weights_raw"], dtype=np.float64)
     w_sym = 0.5 * (w_raw + w_raw.T)
@@ -112,14 +112,19 @@ def make_downstate_ic(n_nodes: int = 68, r0: float = 0.1, v0: float = -2.0) -> n
 def build_breyton_net(
     sc: Dict[str, object],
     g: float = 0.55,
-    nsig_r: float = 0.015,
-    nsig_v: float = 0.10,
+    nsig_r: float = 0.5 * (0.036 ** 2),
+    nsig_v: float = 0.5 * (0.036 ** 2),
     dt: float = 0.005,
     seed: int = 42,
     stimuli: Sequence[object] = (),
     monitor_period: float = 0.15,
 ) -> NetworkSet:
-    """Build 68-node ``mosaic`` NetworkSet for Breyton et al. (2025)."""
+    """Build 68-node ``mosaic`` NetworkSet for Breyton et al. (2025).
+
+    TVB ``noise.Additive`` uses diffusion ``g(x) = sqrt(2 * nsig)`` so a target
+    Wiener noise standard deviation ``sigma`` requires ``nsig = 0.5 * sigma**2``
+    (default ``sigma = 0.036 -> nsig = 6.48e-4``).
+    """
     w = np.asarray(sc["weights"], dtype=np.float64)
     lengths = np.asarray(sc["lengths_mm"], dtype=np.float64)
     speed = float(sc["speed_m_s"])
@@ -224,16 +229,22 @@ def compute_regime_metrics(
     thresh: float = 0.7,
     win_size: int = 30,
     win_step: int = 10,
+    rel_z_thresh: float = 1.5,
 ) -> Dict[str, float]:
     """Bundle all spontaneous-activity complexity metrics for one (G, sigma) run.
 
     GAP is computed on membrane potential ``v_tn`` (matching Breyton et al., 2025);
-    falls back to ``r_tn`` only if ``v_tn`` is omitted.
+    falls back to ``r_tn`` only if ``v_tn`` is omitted. Fixed-threshold ``lzc`` and
+    ``repertoire`` use ``r > thresh`` consistently across regimes (yielding ``0`` and
+    ``1`` for sub-threshold Propofol/Xenon); ``lzc_z`` and ``repertoire_z`` apply a
+    consistent per-node baseline-relative threshold ``z > rel_z_thresh`` to inspect
+    sub-threshold fluctuation complexity (note incoherent noise gives high ``lzc_z``).
     """
     _, casc_auc = compute_cascade_profile(r_tn)
     fluid_var, _ = compute_nonoverlap_fluidity(r_tn, window_size=win_size, window_step=win_step)
     fluid_tvb = float(compute_fluidity(r_tn, window_size=win_size, window_step=win_step))
     gap_src = r_tn if v_tn is None else v_tn
+    r_z = (r_tn - np.mean(r_tn, axis=0, keepdims=True)) / (np.std(r_tn, axis=0, keepdims=True) + 1e-8)
     return {
         "mean_r": float(np.mean(r_tn)),
         "frac_up": float(np.mean(r_tn > thresh)),
@@ -241,6 +252,8 @@ def compute_regime_metrics(
         "gap": compute_gap(gap_src, dt_sample=dt_sample),
         "lzc": compute_binary_lzc(r_tn, thresh=thresh),
         "repertoire": float(compute_repertoire_size(r_tn, thresh=thresh)),
+        "lzc_z": compute_binary_lzc(r_z, thresh=rel_z_thresh),
+        "repertoire_z": float(compute_repertoire_size(r_z, thresh=rel_z_thresh)),
         "fluidity_var": fluid_var,
         "fluidity_tvb": fluid_tvb,
     }
@@ -249,13 +262,14 @@ def compute_regime_metrics(
 def compute_spci_ratio(
     sc: Dict[str, object],
     g: float,
-    nsig_r: float = 0.015,
-    nsig_v: float = 0.10,
+    nsig_r: float = 0.5 * (0.036 ** 2),
+    nsig_v: float = 0.5 * (0.036 ** 2),
     stim_node: int = 10,
     stim_amp: float = 4.0,
-    stim_onset: float = 40.0,
+    stim_onset: float = 80.0,
     stim_dur: float = 1.0,
     sim_len: float = 140.0,
+    resp_window: float = 40.0,
     dt: float = 0.005,
     seed: int = 42,
     sample_stride: int = 30,
@@ -291,7 +305,7 @@ def compute_spci_ratio(
     n_min = min(len(t_braw), len(r_base), len(r_stim))
     r_base, r_stim, t_arr = r_base[:n_min], r_stim[:n_min], t_arr[:n_min]
 
-    post = t_arr >= stim_onset
+    post = (t_arr >= stim_onset) & (t_arr <= stim_onset + resp_window)
     lz_base = compute_binary_lzc(r_base[post], thresh=thresh)
     lz_stim = compute_binary_lzc(r_stim[post], thresh=thresh)
     # Consistent sPCI formula: report raw ratio LZ_stim / LZ_base ONLY when LZ_base >= 0.05;
@@ -346,16 +360,18 @@ def compute_spci_ratio_multiseed(
 def run_synthetic_state_classification(
     sc: Dict[str, object],
     dt: float = 0.005,
-    n_steps: int = 24000,
+    n_steps: int = 36000,
+    burn_in_samples: int = 450,
     monitor_period: int = 30,
     n_seeds: int = 4,
 ) -> Dict[str, object]:
     """Compare simulated drug-like dynamical states and linear separability (Figs. 4-5 analog)."""
+    # Pass nsig = 0.5 * sigma**2 so TVB Additive (sqrt(2 * nsig)) applies true paper-range sigma.
     states = [
-        ("Wake (fluid)", 0.54, 0.015, 0.10, True, False),
-        ("Ketamine-like", 0.50, 0.025, 0.14, True, True),
-        ("Propofol-like", 0.24, 0.010, 0.07, False, True),
-        ("Xenon-like", 0.20, 0.008, 0.05, False, True),
+        ("Wake (fluid)", 0.55, 0.5 * (0.036 ** 2), 0.5 * (0.036 ** 2), True, False),
+        ("Ketamine-like", 0.53, 0.5 * (0.056 ** 2), 0.5 * (0.056 ** 2), True, True),
+        ("Propofol-like", 0.35, 0.5 * (0.028 ** 2), 0.5 * (0.028 ** 2), False, True),
+        ("Xenon-like", 0.27, 0.5 * (0.022 ** 2), 0.5 * (0.022 ** 2), False, True),
     ]
     ic = make_downstate_ic(int(np.asarray(sc["weights"]).shape[0]))
     rows: List[Dict[str, object]] = []
@@ -365,8 +381,8 @@ def run_synthetic_state_classification(
         sw = nb.sweep(
             net, n_steps, seeds=seeds, initial_states=[ic], monitor_period=monitor_period, device="cpu"
         )
-        r_traces = np.asarray(sw.tavg["ctx"][:, 100:, 0, :, 0], dtype=np.float64)
-        v_traces = np.asarray(sw.tavg["ctx"][:, 100:, 1, :, 0], dtype=np.float64)
+        r_traces = np.asarray(sw.tavg["ctx"][:, burn_in_samples:, 0, :, 0], dtype=np.float64)
+        v_traces = np.asarray(sw.tavg["ctx"][:, burn_in_samples:, 1, :, 0], dtype=np.float64)
         for si in range(n_seeds):
             m = compute_regime_metrics(r_traces[si], v_tn=v_traces[si], dt_sample=dt * monitor_period)
             m.update({"state": label, "g": g_val, "conscious": conscious, "anesthetized": anesthetized})
@@ -487,7 +503,7 @@ def plot_fig3_parameter_space(
         else:
             im = ax.imshow(grids[key], origin="lower", aspect="auto", cmap=cmap, extent=extent)
             ax.set_xlabel("Global coupling G")
-            ax.set_ylabel("Noise scale σ_V")
+            ax.set_ylabel("Noise std σ (r, V)")
             fig.colorbar(im, ax=ax, shrink=0.84)
         ax.set_title(title, fontsize=9.8, fontweight="bold")
     fig.suptitle("Breyton et al. (2025) Fig. 3 — Complexity & Fluidity Across (G, σ)", fontsize=12, fontweight="bold")

@@ -195,6 +195,7 @@ def plot_fig1_harmonic_psd(
     sim_psd: np.ndarray,
     cut_emp: float,
     cut_sim: float,
+    g_best: float | None = None,
 ) -> plt.Figure:
     """Plot structural Laplacian spectrum and graph-harmonic BOLD power decay."""
     fig, axes = plt.subplots(1, 2, figsize=(11.8, 4.2), constrained_layout=True)
@@ -209,7 +210,8 @@ def plot_fig1_harmonic_psd(
     axes[0].legend(frameon=False, fontsize=9)
 
     axes[1].semilogy(modes, np.maximum(emp_psd, 1e-8), color="#3b6fb6", linewidth=1.6, label="Empirical rs-fMRI (n=10)")
-    axes[1].semilogy(modes, np.maximum(ana_psd, 1e-8), color="#1f2937", linestyle="--", linewidth=1.6, label="Analytical diffusive")
+    ana_lbl = f"Analytical diffusive (G={g_best:.1f})" if g_best is not None else "Analytical diffusive"
+    axes[1].semilogy(modes, np.maximum(ana_psd, 1e-8), color="#1f2937", linestyle="--", linewidth=1.6, label=ana_lbl)
     sim_n = sim_psd / max(float(np.sum(sim_psd)), 1e-12)
     axes[1].semilogy(modes, np.maximum(sim_n, 1e-8), color="#e76f51", alpha=0.85, linewidth=1.3, label="TVB SupHopf")
     axes[1].axvline(cut_emp, color="#3b6fb6", linestyle="--", linewidth=1.0)
@@ -293,7 +295,7 @@ def plot_fig3_coupling_sweep(
     ax.set_xlabel("Diffusive coupling strength G (L_norm)")
     ax.set_ylabel(r"$r(\mathrm{SDI}_{\mathrm{emp}}, \mathrm{SDI}_{\mathrm{model}})$", color="#3b6fb6")
     ax.set_title("(a) L_norm Sweep vs. Matched L_unnorm Baselines")
-    ax.legend(frameon=False, fontsize=7.5, loc="lower right")
+    ax.legend(frameon=False, fontsize=7.5, loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2)
     ax2 = ax.twinx()
     ax2.semilogx(sweep_ana["g_grid"], sweep_ana["cuts"], "s--", color="#94a3b8", alpha=0.8)
     ax2.set_ylabel("Half-energy cutoff mode k (L_norm)", color="#64748b")

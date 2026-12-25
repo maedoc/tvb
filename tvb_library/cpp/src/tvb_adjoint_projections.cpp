@@ -186,10 +186,12 @@ struct ProjVjpContext {
           src_node, m, raw_sv, hslot,
           static_cast<uint32_t>(p.idelays[static_cast<size_t>(nz)]));
     }
+    const uint32_t max_delay = (src.H_cap > 0u) ? (src.H_cap - 1u) : 0u;
     return proj_detail::sample_delay_interp_f64(
         p.delay_interp, static_cast<double>(p.lengths[static_cast<size_t>(nz)]),
         static_cast<double>(p.cv), src.dt,
-        [&](uint32_t dc) { return read_src_val(src_node, m, raw_sv, hslot, dc); });
+        [&](uint32_t dc) { return read_src_val(src_node, m, raw_sv, hslot, dc); },
+        max_delay);
   }
 
   void push_src_edge_adj(int src_node, int m, int raw_sv, int hslot, int nz,
@@ -204,8 +206,9 @@ struct ProjVjpContext {
     const double tau =
         static_cast<double>(p.lengths[static_cast<size_t>(nz)]) /
         (static_cast<double>(p.cv) * src.dt);
+    const uint32_t max_delay = (src.H_cap > 0u) ? (src.H_cap - 1u) : 0u;
     const proj_detail::DelayTapWeights w =
-        proj_detail::compute_delay_tap_weights(p.delay_interp, tau);
+        proj_detail::compute_delay_tap_weights(p.delay_interp, tau, max_delay);
     for (int t = 0; t < w.count; ++t) {
       push_src_val_adj(src_node, m, raw_sv, hslot, w.taps[static_cast<size_t>(t)],
                        g * w.weights[static_cast<size_t>(t)]);

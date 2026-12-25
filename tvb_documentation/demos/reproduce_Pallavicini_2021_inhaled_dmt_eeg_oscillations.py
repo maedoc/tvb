@@ -30,9 +30,9 @@
 # | Aspect | Pallavicini et al. (2021) | This Demo |
 # |---|---|---|
 # | Empirical cohort | 35 participants, 24-ch BioSemi EO/EC/DMT EEG + psychometrics | Live Zenodo `3992359` `scales_results.csv` (cohort 5D-ASC) + paired `S32-EC.bdf` & `S32-DMT.bdf` (120 s each via `neuro_io.read_bdf`) |
-# | Artifact handling | ICA + visual rejection | Common-average reference + unified 2–40 Hz bandpass + 75th-percentile RMS 4 s epoch mask + per-epoch Welch PSD averaging |
+# | Artifact handling | ICA + visual rejection | Common-average reference + unified 3–40 Hz bandpass + 75th-percentile RMS 4 s epoch mask + per-epoch Welch PSD averaging |
 # | TVB model | Empirical analysis only | Whole-brain `ZerlautAdaptationSecondOrder` (`connectivity_76.zip`) + 5-HT2A leak/adaptation modulation + 24-ch `monitors.EEG.from_region_gain` |
-# | Metrics | Band power, LZC, entropy, subjective correlations | Posterior band power, matched `detrend_one_over_f` (`3–40 Hz`), `compute_lzc`, `compute_spectral_entropy` (5 empirical posterior electrodes vs. 5 most posterior simulated spherical sensors) |
+# | Metrics | Band power (`δ 1–4, θ 4–8, α 8–12, β 12–30, γ 30–40 Hz` per bioRxiv preprint), LZC, entropy, subjective correlations | Posterior band power (`α 8–12, β 12–30 Hz`; `*Delta` reflects residual `3–4 Hz` post `3–40 Hz` bandpass), matched `detrend_one_over_f` (`3–40 Hz`), `100 Hz`-matched `compute_lzc`, `compute_spectral_entropy` (5 empirical posterior electrodes vs. 5 most posterior simulated spherical sensors) |
 
 # %% [markdown]
 # ## 1. Empirical Paired Inhaled-DMT EEG (`S32`: EC vs. DMT) & Psychometric Context
@@ -151,15 +151,15 @@ plt.show()
 
 # %% [markdown]
 # ## 3. Key Findings & Modeling Caveat
-# - Empirical `S32` inhaled DMT EEG (unified `2–40 Hz` bandpass, 22 matched RMS-cleaned 4 s epochs, per-epoch
-#   Welch PSD averaging) exhibits a sharp posterior alpha collapse (`0.189 → 0.093`, **−51%**) alongside a
-#   low-frequency `2–4 Hz` delta surge (`0.256 → 0.514`), slight `SpEnt` drop (`0.756 → 0.744`), matched
-#   `3–40 Hz` `1/f` flattening (`-1.936 → -1.275`, **+0.661**), and higher `2–40 Hz` LZC (`0.814 → 0.841`, **+0.027**).
+# - Empirical `S32` inhaled DMT EEG (unified `3–40 Hz` bandpass aligned with the `1/f` fit range, 22 matched
+#   RMS-cleaned 4 s epochs, per-epoch Welch PSD averaging) suppresses the `0.6/2.1 Hz` blink/drift skirt while preserving
+#   posterior alpha collapse (`8–12 Hz`: `0.192 → 0.132`, **−31%**), residual `3–4 Hz` delta increase (`0.114 → 0.197`),
+#   5-posterior-channel `3–40 Hz` `1/f` log-log slope flattening (`-1.808 → -1.399`, **+0.409**), and higher `100 Hz`-matched LZC (`0.858 → 0.905`, **+0.047**).
 # - TVB's `ZerlautAdaptationSecondOrder` 5-HT2A leak-blockade sweep (averaged across 5 matched posterior spherical
 #   sensors) reproduces the **qualitative direction** of `3–40 Hz` `1/f` flattening and LZC surge as the cortical network
 #   shifts from adapted low-activity fluctuations into high-entropy asynchronous dynamics (note `s` co-varies 5 parameters:
 #   `b_e`, `ext`, `E_L_e`, `E_L_i`, `g_L`, overshooting empirical magnitudes).
 # - **Caveat**: Single-population firing-rate readout in `ZerlautAdaptationSecondOrder` lacks an isolated narrowband
-#   posterior alpha generator (unlike a corticothalamic or Jansen–Rit loop). Consequently, **delta, alpha, and beta
-#   relative power all invert** relative to uncleaned `S32-DMT` (`delta ↓`, `alpha ↑`, `beta ↑`, and `SpEnt ↑`), even
-#   as `1/f` flattening and LZC match the empirical DMT direction.
+#   posterior alpha generator (unlike a corticothalamic or Jansen–Rit loop). Consequently, **delta decreases (`0.27 → 0.02`),
+#   beta surges (`0.12 → 0.60`), and `SpEnt` rises (`0.67 → 0.83`, with a slight dip to `0.66` at `s = 0.25`)** (while `alpha` varies non-monotonically across `0.12 → 0.10 → 0.19 → 0.26 → 0.20` at `100 Hz` resampling via `resample_poly(x, 2, 5)`), even
+#   as `1/f` flattening (`-2.48 → -0.98`) and `100 Hz`-matched LZC (`0.56 → 0.92`) match the empirical DMT direction (note: minor run-to-run variation arises from stochastic `ZerlautAdaptationSecondOrder` noise).

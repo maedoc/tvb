@@ -7,7 +7,7 @@ import warnings
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
-from scipy.signal import butter, filtfilt, hilbert
+from scipy.signal import butter, filtfilt, hilbert, sosfiltfilt
 
 from tvb.analyzers.surrogates import circular_shift_surrogates
 
@@ -25,7 +25,11 @@ def _analytic_phase(
         arr = arr[:, None]
     if axis != 0:
         arr = np.moveaxis(arr, axis, 0)
-    arr = arr - np.mean(arr, axis=0, keepdims=True)
+    tiny = np.finfo(np.float64).tiny
+    raw_scale = np.max(np.abs(arr), axis=0, keepdims=True)
+    centered = arr - np.mean(arr, axis=0, keepdims=True)
+    dead = np.max(np.abs(centered), axis=0) <= 1e-12 * np.maximum(raw_scale[0], tiny)
+    arr = centered
     if band is not None:
         if fs is None or fs <= 0.0:
             raise ValueError("fs > 0 is required when band=(lo, hi) is specified.")
@@ -33,10 +37,21 @@ def _analytic_phase(
         nyq = 0.5 * float(fs)
         if not (0.0 < lo < hi < nyq):
             raise ValueError(f"Invalid band ({lo}, {hi}) for Nyquist {nyq} Hz.")
-        b, a = butter(int(order), [lo / nyq, hi / nyq], btype="band")
-        if arr.shape[0] > 3 * max(len(a), len(b)):
-            arr = filtfilt(b, a, arr, axis=0)
-    return np.angle(hilbert(arr, axis=0))
+        sos = butter(int(order), [lo / nyq, hi / nyq], btype="band", output="sos")
+        ntaps = 2 * sos.shape[0] + 1 - min(int((sos[:, 2] == 0).sum()), int((sos[:, 5] == 0).sum()))
+        padlen = 3 * ntaps
+        if arr.shape[0] <= padlen:
+            raise ValueError(
+                f"Signal length ({arr.shape[0]}) <= sosfiltfilt padlen ({padlen}) "
+                f"for band=({lo}, {hi}); provide a longer signal."
+            )
+        arr = sosfiltfilt(sos, arr, axis=0)
+        bp_scale = np.max(np.abs(arr), axis=0)
+        dead = dead | (bp_scale <= 1e-12 * np.maximum(raw_scale[0], tiny))
+    phase = np.angle(hilbert(arr, axis=0))
+    if np.any(dead):
+        phase[:, dead] = np.nan
+    return phase
 
 
 def compute_plv(
@@ -182,6 +197,11 @@ def compute_gim_matrix(
     n_t, n_ch = arr.shape
     if n_ch < 2 or n_t < 8:
         return np.zeros((n_ch, n_ch), dtype=np.float64)
+    arr_scale = float(np.max(np.abs(arr)))
+    if arr_scale == 0.0:
+        return np.zeros((n_ch, n_ch), dtype=np.float64)
+    if np.isfinite(arr_scale):
+        arr = arr / arr_scale
     seg = max(8, min(n_t, int(round(float(epoch_s) * float(fs)))))
     noverlap = int(round(seg * float(np.clip(overlap, 0.0, 0.95))))
     freqs, csd = _epoched_csd(arr, fs, seg, noverlap, eps=eps)
@@ -195,7 +215,7 @@ def compute_gim_matrix(
     im = mats.imag
     diag = np.maximum(np.diagonal(re, axis1=1, axis2=2), 0.0)
     denom = diag[:, :, None] * diag[:, None, :] - re * re
-    scale = np.maximum(diag[:, :, None] * diag[:, None, :], 1e-30)
+    scale = np.maximum(diag[:, :, None] * diag[:, None, :], np.finfo(np.float64).tiny)
     safe = denom > (eps * scale)
     gim_f = np.zeros_like(re)
     np.divide(im * im, denom, out=gim_f, where=safe)

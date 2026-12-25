@@ -22,7 +22,7 @@ from typing import Dict, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.io import loadmat
-from scipy.signal import butter, filtfilt, hilbert, spectrogram
+from scipy.signal import butter, hilbert, sosfiltfilt, spectrogram
 from tvb.analyzers import (
     metric_kuramoto_index,
     metric_proxy_metastability,
@@ -132,9 +132,10 @@ def _extract_peak_band_phases(
     hi = min(0.92 * nyq, max(lo + 0.5, float(peak_glob) + 1.0))
     if x_arr.shape[0] < 32 or lo >= hi:
         return np.arctan2(y_arr, x_arr)
-    b, a = butter(3, [lo / nyq, hi / nyq], btype="band")
+    sos = butter(3, [lo / nyq, hi / nyq], btype="band", output="sos")
     try:
-        x_filt = filtfilt(b, a, x_arr, axis=0)
+        x_dm = x_arr - np.mean(x_arr, axis=0, keepdims=True)
+        x_filt = sosfiltfilt(sos, x_dm, axis=0)
         return np.angle(hilbert(x_filt, axis=0))
     except ValueError:
         return np.arctan2(y_arr, x_arr)
@@ -203,8 +204,8 @@ def extract_band_mom_envelope(
     nyq = 0.5 * fs_hz
     envelopes: Dict[str, np.ndarray] = {}
     for name, (lo, hi) in bands.items():
-        b, a = butter(3, [lo / nyq, min(hi, 0.92 * nyq) / nyq], btype="band")
-        envelopes[name] = np.abs(hilbert(filtfilt(b, a, glob)))
+        sos = butter(3, [lo / nyq, min(hi, 0.92 * nyq) / nyq], btype="band", output="sos")
+        envelopes[name] = np.abs(hilbert(sosfiltfilt(sos, glob)))
     return envelopes
 
 
@@ -239,13 +240,16 @@ def plot_parameter_space_comparison(
     _draw_heatmap(axes[1, 1], data["ref_sync"], ext_ref, "Ref Synchrony", "viridis", 0, 1, fig)
     _draw_heatmap(axes[1, 2], data["ref_meta"], ext_ref, "Ref Metastability", "magma", 0, meta_vmax, fig)
 
-    # Align y-axis limits across paired TVB vs. published reference rows for direct comparison.
-    y_lo = min(ext_tvb[2], ext_ref[2])
-    y_hi = max(ext_tvb[3], ext_ref[3])
-    for ax in axes.ravel():
-        ax.set_ylim(y_lo, y_hi)
+    # Keep each row on its native log10(K) extent to avoid blank bands across mismatched grids.
+    for col in range(3):
+        axes[0, col].set_ylim(ext_tvb[2], ext_tvb[3])
+        axes[1, col].set_ylim(ext_ref[2], ext_ref[3])
 
-    fig.suptitle("Cabral et al. (2022) — Spacetime Connectome (K, MD) Parameter Space", y=1.01)
+    fig.suptitle(
+        "Cabral et al. (2022) — Spacetime Connectome (K, MD) Parameter Space "
+        f"(TVB log10 K ∈ [{ext_tvb[2]:.2f}, {ext_tvb[3]:.2f}] vs. Ref [{ext_ref[2]:.1f}, {ext_ref[3]:.1f}])",
+        y=1.01,
+    )
     fig.tight_layout()
     return fig
 

@@ -88,6 +88,7 @@ class FourierSpectrum(HasTraits):
         """ compute dependent fields like amplitude """
         self.compute_amplitude()
         self.compute_phase()
+        self.compute_power()
         self.compute_average_power()
         self.compute_normalised_average_power()
 
@@ -148,8 +149,14 @@ class FourierSpectrum(HasTraits):
 
     def compute_normalised_average_power(self):
         """ Normalised-average-power of the complex Fourier spectrum."""
-        self.normalised_average_power = (self.average_power /
-                                         numpy.sum(self.average_power, axis=0))
+        denom = numpy.sum(self.average_power, axis=0, keepdims=True)
+        out = numpy.zeros_like(self.average_power, dtype=float)
+        if numpy.any(numpy.isnan(denom)):
+            out = numpy.broadcast_to(
+                numpy.where(numpy.isnan(denom), numpy.nan, 0.0), out.shape
+            ).copy()
+        numpy.divide(self.average_power, denom, out=out, where=denom > 0)
+        self.normalised_average_power = out
 
 
 class WaveletCoefficients(HasTraits):
@@ -310,6 +317,7 @@ class ComplexCoherenceSpectrum(HasTraits):
 
     windowing_function = Attr(
         field_type=str,
+        required=False,
         label="Windowing function",
         doc="""The windowing function applied to each time segment prior to
                 application of the FFT.""")
@@ -355,7 +363,13 @@ class ComplexCoherenceSpectrum(HasTraits):
     def frequency(self):
         """ Frequencies represented in the Complex Coherence Spectrum."""
         if self._frequency is None:
-            self._frequency = numpy.arange(self.freq_step,
-                                           self.max_freq + self.freq_step,
-                                           self.freq_step)
+            if (
+                self.array_data is not None
+                and self.array_data.ndim >= 3
+                and self.array_data.shape[2] > 0
+            ):
+                nfreq = int(self.array_data.shape[2])
+            else:
+                nfreq = int(numpy.floor(self.max_freq / self.freq_step + 1e-12)) + 1
+            self._frequency = numpy.arange(nfreq, dtype=float) * self.freq_step
         return self._frequency

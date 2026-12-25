@@ -22,11 +22,13 @@
 # DOI: [10.7554/eLife.61277](https://doi.org/10.7554/eLife.61277) | License: **CC-BY 4.0**.
 #
 # ## Empirical Data & Mathematical Formulation
-# Human resting-state intracranial EEG power spectra from the **MNI Open iEEG Atlas** (1,722 bipolar channels, 106 patients, 38 cortical regions; Frauscher et al., 2018) are parameterized with a Lorentzian aperiodic model:
+# Human resting-state intracranial EEG power spectra from the **MNI Open iEEG Atlas** (1,722 finite `tau > 0` bipolar channels in `df_human.csv`; note the published eLife text reports 1,772 channels across 106 patients and 38 cortical regions; Frauscher et al., 2018) are parameterized with a Lorentzian aperiodic model:
 #
-# $$L(f) = b - \log_{10}\!\big(k + f^{\chi}\big), \qquad f_{\mathrm{knee}} = k^{1/\chi}, \qquad \tau = \frac{1}{2\pi f_{\mathrm{knee}}}.$$
+# $$L(f) = b - \log_{10}\!\big(k + f^{\chi}\big), \qquad f_{\mathrm{knee}} \approx k^{1/\chi}, \qquad \tau = \frac{1}{2\pi f_{\mathrm{knee}}},$$
 #
-# Across the cortical hierarchy, intrinsic neuronal timescales $\tau$ increase from unimodal sensory/motor cortex to transmodal association cortex, correlating **negatively** with `T1w/T2w` myelination proxy and **negatively** with Burt et al. gene-expression `gPC1` (where positive `gPC1` marks visual/sensory cortex such as `V1..V4` and negative `gPC1` marks limbic/association cortex).
+# where $f_{\mathrm{knee}} = k^{1/\chi}$ is exact for $\chi = 2$ and approximate otherwise.
+#
+# Across the cortical hierarchy, intrinsic neuronal timescales $\tau$ increase from unimodal sensory/motor cortex to transmodal association cortex, correlating **negatively** with `T1w/T2w` myelination proxy and **negatively** with Burt et al. gene-expression `gPC1` (where positive `gPC1` marks visual/sensory cortex such as `V1..V4` and negative `gPC1` marks limbic/association cortex). The paper reports Spearman rank correlations (`ρ = -0.47` for `T1w/T2w`, `ρ = -0.60` for `gPC1`); we report both Spearman `ρ` and Pearson `r` below.
 #
 # To model this gradient mechanistically in TVB, we simulate a 68-region cortical network (`ZerlautAdaptationSecondOrder`) whose local mean-field relaxation time constant $T_i$ varies linearly along a sensory-to-transmodal hierarchy proxy $h_i \in [0, 1]$:
 #
@@ -35,7 +37,8 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Gao et al. (2020) | This Demo |
 # |---|---|---|
-# | Empirical iEEG | MNI Open iEEG Atlas (1,722 channels) + Glasser-180 features | **Exact live CSV tables** (`df_human.csv` in s, `df_human_features.csv` in ms) from `rdgao/field-echos` |
+# | Empirical iEEG | MNI Open iEEG Atlas (text: 1,772 channels) + Glasser-180 features | **Exact live CSV tables** (`df_human.csv`: 1,722 finite rows in s; `df_human_features.csv` in ms) from `rdgao/field-echos` |
+# | Spectral & stats | Median Welch (1 s Hamming, 0.5 s overlap) + FOOOF peak removal; Spearman `ρ` (`-0.47`, `-0.60`) | Mean Welch PSD without FOOOF Gaussian peak removal; reports **both** Spearman `ρ` and Pearson `r` |
 # | Microarchitecture | T1w/T2w, gene PC1, laminar thickness, receptor maps | Live empirical `T1T2` and `gPC1` correlations on Glasser-180 |
 # | Forward signal | Bipolar clinical SEEG contacts | Parcel-level LFP proxy (`monitors.TemporalAverage`, 500 Hz) on DK-68 (no clinical montage bundled) |
 # | Mechanistic model | Synaptic/NMDA/GABA timescale discussion | Explicit TVB `ZerlautAdaptationSecondOrder` + `ΔT` gradient sweep |
@@ -43,12 +46,12 @@
 # %% [markdown]
 # ## 1. Empirical MNI Open iEEG Atlas Topography & Microarchitecture (Figs. 2–3)
 #
-# We download and parse `df_human.csv` (1,722 channels; `tau` stored in **seconds**, converted to ms) and `df_human_features.csv` (180 Glasser parcels; `tau` stored in **ms**), caching locally in `cache_dir("gao2020")`. Note that empirical lobe-level medians are relatively flat (~13.4–16.9 ms) because the hierarchy varies mainly *within* lobes rather than between lobe averages, and OLS `p`-values below do not apply spatial-autocorrelation-preserving spin nulls (unlike Gao et al., 2020).
+# We download and parse `df_human.csv` (1,722 finite `tau > 0` channels vs. 1,772 cited in the published eLife text; `tau` stored in **seconds**, converted to ms) and `df_human_features.csv` (180 Glasser parcels; `tau` stored in **ms**), caching locally in `cache_dir("gao2020")`. Note that empirical lobe-level medians are relatively flat (~13.4–16.9 ms) because the hierarchy varies mainly *within* lobes rather than between lobe averages, and OLS `p`-values below do not apply spatial-autocorrelation-preserving spin nulls (unlike Gao et al., 2020).
 
 # %%
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy.stats import pearsonr
+from scipy.stats import pearsonr, spearmanr
 from tvb.analyzers import spectral
 from tvb.simulator import integrators, models, monitors
 from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork, intra
@@ -68,8 +71,10 @@ print(
     f"(median {np.median(emp_features['tau_ms']):.1f} ms)"
 )
 print(
-    f"r(log10 tau, T1w/T2w) = {pearsonr(emp_features['logtau'], emp_features['t1t2']).statistic:+.3f} | "
-    f"r(log10 tau, gPC1) = {pearsonr(emp_features['logtau'], emp_features['gpc1']).statistic:+.3f}"
+    f"T1w/T2w: r={pearsonr(emp_features['logtau'], emp_features['t1t2']).statistic:+.3f}, "
+    f"rho={spearmanr(emp_features['logtau'], emp_features['t1t2']).statistic:+.3f} | "
+    f"gPC1: r={pearsonr(emp_features['logtau'], emp_features['gpc1']).statistic:+.3f}, "
+    f"rho={spearmanr(emp_features['logtau'], emp_features['gpc1']).statistic:+.3f}"
 )
 
 fig_2 = gao2020.plot_fig2_empirical_ieeg(emp_human)
@@ -132,13 +137,14 @@ _, slope_1f, _ = spectral.detrend_one_over_f(freqs, psd_sim, fit_range=(15.0, 80
 fits_sim = gao2020.fit_population_knees(freqs, psd_sim, fmin=1.5, fmax=80.0)
 
 r_hier = float(pearsonr(h_proxy, fits_sim["log_tau_ms"]).statistic)
+rho_hier = float(spearmanr(h_proxy, fits_sim["log_tau_ms"]).statistic)
 print(
     f"Simulated tau range: {fits_sim['tau_ms'].min():.1f}–{fits_sim['tau_ms'].max():.1f} ms | "
     f"median Lorentzian R²: {np.median(fits_sim['r2']):.3f} | "
     f"median exponent chi: {np.median(fits_sim['chi']):.2f} | "
     f"high-freq 1/f slope: {np.median(slope_1f):.2f}"
 )
-print(f"Hierarchy correlation r(h, log10 tau_sim) = {r_hier:+.3f}")
+print(f"Hierarchy correlation: r={r_hier:+.3f}, Spearman rho={rho_hier:+.3f}")
 
 # %% [markdown]
 # ## 3. Homogeneous vs. Graded Time-Constant Sweep & Empirical Comparison

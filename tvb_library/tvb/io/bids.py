@@ -46,21 +46,34 @@ def read_bids_tsv(
     are converted to ``None``.
     """
     text = pathlib.Path(path).read_text(encoding="utf-8-sig")
-    reader = csv.DictReader(io.StringIO(text), delimiter="\t")
-    rows: List[Dict[str, Optional[str]]] = []
-    for line_no, raw_row in enumerate(reader, start=2):
-        if None in raw_row:
+    reader = csv.reader(io.StringIO(text), delimiter="\t", quoting=csv.QUOTE_NONE)
+    header = next(reader, None)
+    if header is None:
+        return []
+    seen_hdr: Dict[str, int] = {}
+    for col_i, col in enumerate(header):
+        if col in seen_hdr:
             raise ValueError(
-                f"BIDS TSV {path} line {line_no} has extra column(s) beyond header "
-                f"{reader.fieldnames!r}: {raw_row[None]!r}"
+                f"BIDS TSV {path} has duplicate header column {col!r} "
+                f"at indices {seen_hdr[col]} and {col_i}"
+            )
+        seen_hdr[col] = col_i
+    rows: List[Dict[str, Optional[str]]] = []
+    for line_no, values in enumerate(reader, start=2):
+        if not values:
+            continue
+        if len(values) != len(header):
+            raise ValueError(
+                f"BIDS TSV {path} line {line_no} has {len(values)} column(s); "
+                f"expected {len(header)} matching header {header!r}: {values!r}"
             )
         if na_as_none:
-            row = {
-                k: (None if v is None or v.strip().lower() == "n/a" else v)
-                for k, v in raw_row.items()
+            row: Dict[str, Optional[str]] = {
+                k: (None if v.strip().lower() == "n/a" else v)
+                for k, v in zip(header, values)
             }
         else:
-            row = dict(raw_row)
+            row = dict(zip(header, values))
         rows.append(row)
     return rows
 
@@ -68,7 +81,12 @@ def read_bids_tsv(
 def read_bids_json(path: Union[str, pathlib.Path]) -> Dict[str, Any]:
     """Read a UTF-8 (BOM-safe) BIDS ``.json`` sidecar file."""
     text = pathlib.Path(path).read_text(encoding="utf-8-sig")
-    return json.loads(text)
+    obj = json.loads(text)
+    if not isinstance(obj, dict):
+        raise ValueError(
+            f"BIDS JSON sidecar {path} must be a JSON object (dict), got {type(obj).__name__}"
+        )
+    return obj
 
 
 __all__ = ["read_bids_tsv", "read_bids_json"]

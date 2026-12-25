@@ -26,7 +26,7 @@
 #
 */
 
-<%namespace name="cu" file="cu-defs.mako" />
+<%namespace name="cu" file="cu-defs.cu.mako" />
 
 __global__ void ${kernel_name}(
 <%block name="kernel_args"/>

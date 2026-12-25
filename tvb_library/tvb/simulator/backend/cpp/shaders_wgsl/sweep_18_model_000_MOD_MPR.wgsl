@@ -167,12 +167,10 @@ fn main(
     return;
   }
 
-  let has_lc: u32 = sn_desc(s, 15u);
   var x_base: u32 = 0u;
   var dx_base: u32 = 0u;
   dfun_stage_offsets(s, stage, &x_base, &dx_base);
   let c_base: u32 = sn_desc(s, 52u);
-  let lc_base: u32 = sn_desc(s, 58u);
 
   for (var tid: u32 = gid.x; tid < total; tid += step_g) {
     let nm: u32 = tid / B_batch;
@@ -199,11 +197,6 @@ fn main(
     var c_1: f32 = 0.0;
     if (n_cvar >= 2u) {
       c_1 = sim_f32(c_base + 1u * stride_sv + nb);
-    }
-    if (has_lc != 0u) {
-      let lc0: f32 = sim_f32(lc_base + nb);
-      c_0 += lc0;
-      c_1 += lc0;
     }
 
     var dr: f32 = 0.0;

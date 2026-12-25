@@ -190,12 +190,17 @@ def fit_constrained_sindy(
     *,
     lam: float = 0.21,
     order: int = 3,
-    alpha: float = 350.0,
+    alpha: float = 120.0,
     sc: Optional[np.ndarray] = None,
     sc_prior: float = 0.0,
     threshold: float = 0.0,
 ) -> List[np.ndarray]:
-    """Identify polynomial network ODE matrices with fixed decay ``-lam`` (Eq. 4–6)."""
+    """Identify polynomial network ODE matrices with fixed decay ``-lam`` (Eq. 4–6).
+
+    Excludes each ROI's self-coupling columns (``j == i`` across all polynomial orders
+    ``p = 1..order``) *before* solving the ridge normal equations via the exact Schur
+    complement, avoiding post-hoc zeroing bias on off-diagonal weights.
+    """
     x_cat = np.concatenate([r["x"][4:-4] for r in runs], axis=0)
     dx_cat = np.concatenate([r["dx"][4:-4] for r in runs], axis=0)
     n_r = x_cat.shape[1]
@@ -205,7 +210,13 @@ def fit_constrained_sindy(
     rhs = theta.T @ y_tgt
     if sc is not None and sc_prior > 0.0:
         rhs[:n_r, :] += float(sc_prior) * (0.15 * np.asarray(sc, dtype=np.float64).T)
-    w_all = np.linalg.solve(gram, rhs)
+    g_inv = np.linalg.inv(gram)
+    w_un = g_inv @ rhs
+    w_all = np.zeros_like(w_un)
+    for i in range(n_r):
+        drop = [p * n_r + i for p in range(order)]
+        c_dd = g_inv[np.ix_(drop, drop)]
+        w_all[:, i] = w_un[:, i] - g_inv[:, drop] @ np.linalg.solve(c_dd, w_un[drop, i])
 
     xi_list = []
     for p in range(order):
@@ -278,9 +289,9 @@ def run_fig1_network_ode_decomposition(
     g_sc = _fit_fixed_sc_baseline(sc, rest_tr, lam=0.21)
     pred_sc_te = -0.21 * x_te + g_sc * (x_te @ sc.T)
 
-    xi_p1 = fit_constrained_sindy(rest_tr, lam=0.21, order=1, alpha=350.0)
-    xi_p3 = fit_constrained_sindy(rest_tr, lam=0.21, order=3, alpha=350.0)
-    xi_p5 = fit_constrained_sindy(rest_tr, lam=0.21, order=5, alpha=350.0)
+    xi_p1 = fit_constrained_sindy(rest_tr, lam=0.21, order=1, alpha=120.0)
+    xi_p3 = fit_constrained_sindy(rest_tr, lam=0.21, order=3, alpha=120.0)
+    xi_p5 = fit_constrained_sindy(rest_tr, lam=0.21, order=5, alpha=120.0)
 
     pred_p1 = eval_sindy_rhs(x_te, xi_p1, lam=0.21)
     pred_p3 = eval_sindy_rhs(x_te, xi_p3, lam=0.21)
@@ -404,7 +415,7 @@ def plot_fig1_network_ode_decomposition(res: Dict[str, object], data: Dict[str, 
     ax_b.set_xticks(orders)
     ax_b.set_xticklabels([f"p^{k}" for k in orders])
     ax_b.set_ylabel("Correlation to DTI SC")
-    ax_b.set_title("b. Unbiased EC–SC (p=1–5, α=350, Fig. 1C)", fontsize=9.5)
+    ax_b.set_title("b. Unbiased EC–SC (p=1–5, α=120, Fig. 1C)", fontsize=9.5)
     ax_b.legend(fontsize=7.8, loc="upper right")
     ax_b.grid(alpha=0.25, axis="y")
 
@@ -511,7 +522,7 @@ def run_fig2_hyperparameter_pareto_and_hrf(
     # Order sweep p=1..5
     ord_sc, ord_dyn = [], []
     for p_ord in range(1, 6):
-        xi_o = fit_constrained_sindy(rest_tr, lam=0.21, order=p_ord, alpha=350.0)
+        xi_o = fit_constrained_sindy(rest_tr, lam=0.21, order=p_ord, alpha=120.0)
         ord_sc.append(_safe_pearson(xi_o[0][intra_m], sc[intra_m]))
         ord_dyn.append(float(np.median(_roi_deriv_corrs(eval_sindy_rhs(x_te, xi_o, lam=0.21), dx_te))))
 
@@ -521,10 +532,10 @@ def run_fig2_hyperparameter_pareto_and_hrf(
     t_hrf = np.arange(1, 351) * 0.1
     hrf_by_lam = {}
     for lam in lams:
-        xi_l = fit_constrained_sindy(rest_tr, lam=lam, order=3, alpha=350.0)
+        xi_l = fit_constrained_sindy(rest_tr, lam=lam, order=3, alpha=120.0)
         hrf_by_lam[lam] = _simulate_impulse_hrf(xi_l, lam=lam, roi_idx=thal_idx, n_steps=350, dt=0.1)
 
-    xi_21 = fit_constrained_sindy(rest_tr, lam=0.21, order=3, alpha=350.0)
+    xi_21 = fit_constrained_sindy(rest_tr, lam=0.21, order=3, alpha=120.0)
     sample_rois = list(range(0, sc.shape[0], 3))
     hrf_rois = np.stack([_simulate_impulse_hrf(xi_21, lam=0.21, roi_idx=ri, n_steps=350, dt=0.1) for ri in sample_rois], axis=0)
 
@@ -551,7 +562,7 @@ def plot_fig2_hyperparameter_pareto_and_hrf(res: Dict[str, object]) -> plt.Figur
     for li, lam in enumerate(res["lams"]):
         col = cmap(li / max(len(res["lams"]) - 1, 1))
         axes[0, 0].plot(res["pareto_sc"][li], res["pareto_dyn"][li], "o-", color=col, lw=1.8, ms=6, label=rf"$\lambda={lam:.2f}$")
-    axes[0, 0].scatter([res["pareto_sc"][2, 2]], [res["pareto_dyn"][2, 2]], s=140, facecolors="none", edgecolors="#ec4899", lw=2.2, zorder=6, label="Selected")
+    axes[0, 0].scatter([res["pareto_sc"][2, 1]], [res["pareto_dyn"][2, 1]], s=140, facecolors="none", edgecolors="#ec4899", lw=2.2, zorder=6, label="Selected")
     axes[0, 0].set_xlabel(r"Intrahemispheric $p^1$ EC–SC Correlation")
     axes[0, 0].set_ylabel("Held-Out Median ROI Deriv r")
     axes[0, 0].set_title("a. Pareto Trade-Off (EC vs. Dynamics, Fig. 5A)", fontsize=10.4)
@@ -645,11 +656,11 @@ def _collect_loso_trials(
     x0_all: List[np.ndarray] = []
 
     for ho_i in range(n_sub):
-        xi_r = fit_constrained_sindy([r for k, r in enumerate(runs["restingstate"]) if k != ho_i], lam=0.21, order=3, alpha=350.0)
-        xi_t = fit_constrained_sindy([r for k, r in enumerate(runs[task_name]) if k != ho_i], lam=0.21, order=3, alpha=350.0)
+        xi_r = fit_constrained_sindy([r for k, r in enumerate(runs["restingstate"]) if k != ho_i], lam=0.21, order=3, alpha=120.0)
+        xi_t = fit_constrained_sindy([r for k, r in enumerate(runs[task_name]) if k != ho_i], lam=0.21, order=3, alpha=120.0)
         run = runs[task_name][ho_i]
-        nr = eval_sindy_network(run["x"], xi_r)
-        nt = eval_sindy_network(run["x"], xi_t)
+        nr = eval_sindy_rhs(run["x"], xi_r, lam=0.21)
+        nt = eval_sindy_rhs(run["x"], xi_t, lam=0.21)
         for ev in run["events"]:
             parsed = _trial_onset_slice(ev, task_name, run["x"].shape[0], tr, win_trs)
             if parsed is None:
@@ -689,7 +700,7 @@ def run_fig3_rest_task_separation_and_rt(
     conds = ("restingstate", "workingmemory", "stopsignal")
     cross_mat = np.zeros((3, 3), dtype=np.float64)
     for ti, t_tr in enumerate(conds):
-        xi_m = fit_constrained_sindy(runs[t_tr][:4], lam=0.21, order=3, alpha=350.0)
+        xi_m = fit_constrained_sindy(runs[t_tr][:4], lam=0.21, order=3, alpha=120.0)
         for ej, t_ev in enumerate(conds):
             x_ev = np.concatenate([r["x"][4:-4] for r in runs[t_ev][4:]], axis=0)
             dx_ev = np.concatenate([r["dx"][4:-4] for r in runs[t_ev][4:]], axis=0)
@@ -1010,10 +1021,10 @@ def plot_fig4_neural_ode_bonus(res: Dict[str, object], res1: Dict[str, object]) 
     axes[1, 0].text(4.0, res["fc_r_s2"] + 0.022, f"FC={res['fc_r_s2']:.2f}", ha="center", fontsize=7.6, color="#92400e", fontweight="bold")
     axes[1, 0].set_xticks(x_pos)
     axes[1, 0].set_xticklabels(labels, fontsize=8.2)
-    axes[1, 0].set_ylim(0.0, max(max(deriv_meds), res1["fc_sim_r"], res["fc_r_s2"]) + 0.11)
+    axes[1, 0].set_ylim(0.0, max(max(deriv_meds), res1["fc_sim_r"], res["fc_r_s2"]) + 0.22)
     axes[1, 0].set_ylabel("Held-Out Correlation (Pearson r)")
     axes[1, 0].set_title("c. Held-Out Deriv r & WB Sim FC r (sub-0005/0006)", fontsize=9.8)
-    axes[1, 0].legend(fontsize=7.6, loc="upper left")
+    axes[1, 0].legend(fontsize=7.6, loc="upper center", ncol=2)
     axes[1, 0].grid(alpha=0.25, axis="y")
 
     # Panel d: Held-out sample ROI derivative trajectory (median ROI)

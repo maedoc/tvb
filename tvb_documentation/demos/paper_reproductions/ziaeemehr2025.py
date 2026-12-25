@@ -8,8 +8,8 @@ Paper:
     models. eLife 14:RP106194. DOI: 10.7554/eLife.106194.
     Repo: https://github.com/ins-amu/vbi (OA CC-BY 4.0).
 
-Source note: The cached eLife article.xml returned an anti-bot HTML challenge;
-scientific details were cross-checked against joss_paper.md and eLife Fig. 7.
+Source note: Cross-checked against cached VoR ``oa_fulltext.xml`` (PMC12700528,
+CC-BY 4.0) and eLife Fig. 7 (``Ziaeemehr_2025_ref_fig.jpg``).
 """
 
 from __future__ import annotations
@@ -113,10 +113,52 @@ def _build_mosaic_network(
     return mosaic.NetworkSet(subnets=[sn]).configure()
 
 
+def _compact_mpr_features(x_raw: np.ndarray, sc_deg: np.ndarray) -> np.ndarray:
+    """Compress raw 341-D MPR features into 19 log-scaled coupling-informative summaries.
+
+    Raw ``["mean", "std", "average_power", "fc_summary", "fc_eigenspectrum"]`` yields
+    ``4*84 + 5 = 341`` dimensions dominated by high-``eta`` amplitude swings, starving
+    ``G`` identifiability on ``<= 3000`` draws. Log-scaling cross-regional dispersion
+    and correlating regional mean/std with the known structural degree ``sc_deg``
+    isolates global coupling ``G`` cleanly alongside the 5 FC summaries and top-5
+    FC eigenvalues.
+    """
+    n = int(sc_deg.shape[0])
+    arr = np.atleast_2d(np.asarray(x_raw, dtype=np.float64))
+    m = arr[:, :n]
+    s = arr[:, n : 2 * n]
+    p = arr[:, 2 * n : 3 * n]
+    fc_sum = arr[:, 3 * n : 3 * n + 5]
+    fc_eig = np.sort(arr[:, 3 * n + 5 :], axis=1)[:, -5:][:, ::-1]
+    deg_c = sc_deg - sc_deg.mean()
+    deg_norm = float(np.linalg.norm(deg_c)) + 1e-12
+    m_c = m - m.mean(axis=1, keepdims=True)
+    m_std = m_c.std(axis=1)
+    corr_m_deg = (m_c @ deg_c) / (np.linalg.norm(m_c, axis=1) * deg_norm + 1e-12)
+    s_c = s - s.mean(axis=1, keepdims=True)
+    corr_s_deg = (s_c @ deg_c) / (np.linalg.norm(s_c, axis=1) * deg_norm + 1e-12)
+    m_mean = m.mean(axis=1)
+    s_mean = s.mean(axis=1)
+    p_mean = p.mean(axis=1)
+    log_feats = np.column_stack([
+        np.log10(np.maximum(m_mean, 1e-6)),
+        np.log10(np.maximum(m_std, 1e-6)),
+        np.log10(np.maximum(m_std / np.maximum(np.abs(m_mean), 1e-6), 1e-6)),
+        np.log10(np.maximum(s_mean, 1e-6)),
+        np.log10(np.maximum(s.std(axis=1), 1e-6)),
+        np.log10(np.maximum(p_mean, 1e-8)),
+        np.log10(np.maximum(p.std(axis=1), 1e-8)),
+        corr_m_deg,
+        corr_s_deg,
+    ])
+    return np.concatenate([log_feats, fc_sum, np.log1p(np.maximum(fc_eig, 0.0))], axis=1)
+
+
 def make_model_configs(data: dict[str, Any]) -> list[dict[str, Any]]:
     """Build benchmark configs for MPR (dt=0.02 for stability), RWW, and Epileptor2D."""
     w_norm = data["weights"]
     w_max = data["weights_max"]
+    sc_deg_max = w_max.sum(axis=1)
     mpr = models.MontbrioPazoRoxin(
         eta=np.array([-4.6]),
         J=np.array([14.5]),
@@ -144,6 +186,7 @@ def make_model_configs(data: dict[str, Any]) -> list[dict[str, Any]]:
             "params": ["coupling_scale", "m.eta"],
             "prior": BoxUniform([0.05, -6.0], [3.0, -3.5]),
             "features": ["mean", "std", "average_power", "fc_summary", "fc_eigenspectrum"],
+            "feature_projector": lambda x, _d=sc_deg_max: _compact_mpr_features(x, _d),
         },
         {
             "name": "RWW",
@@ -207,7 +250,12 @@ def run_vulkan_benchmarks(
     rows: list[dict[str, Any]] = []
     for cfg in cfgs:
         if dev_id.startswith("vulkan"):
-            _time_bank({**cfg, "n_steps": 200}, 8, dev_id, seed=99)
+            _time_bank(
+                {**cfg, "n_steps": 200, "burn_in_ms": 0.0, "period": min(cfg["period"], cfg["dt"] * 20.0)},
+                8,
+                dev_id,
+                seed=99,
+            )
         for n_sims in batch_sizes:
             t_vk, n_ok, inv_rate = _time_bank(cfg, n_sims, dev_id, seed=0)
             t_cpu, _, _ = _time_bank(cfg, n_sims, "cpu-openmp", seed=0)
@@ -309,9 +357,11 @@ def _train_and_eval_model(
     )
     t_sim = time.perf_counter() - t0
     valid = int(bank.n_valid)
+    proj = cfg.get("feature_projector")
+    feats_all = proj(bank.features) if proj is not None else bank.features
     n_tr = min(n_train, int(0.8 * valid))
-    th_tr, x_tr = bank.theta[:n_tr], bank.features[:n_tr]
-    th_cal, x_cal = bank.theta[n_tr:], bank.features[n_tr:]
+    th_tr, x_tr = bank.theta[:n_tr], feats_all[:n_tr]
+    th_cal, x_cal = bank.theta[n_tr:], feats_all[n_tr:]
 
     t1 = time.perf_counter()
     npe = NPE(estimator=estimator, ensemble_size=ensemble_size, prior=cfg["prior"])

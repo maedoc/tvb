@@ -399,8 +399,10 @@ class PhasePlaneInteractive(HasTraits):
         pos_shp = [0.825, 0.1, 0.125, 0.025]
         sax = self.ipp_fig.add_axes(pos_shp, facecolor=AXCOLOUR)
 
+        nsig0 = float(self.integrator.noise.nsig[0])
+        valinit = float(numpy.log10(max(nsig0, 1e-9)))
         self.noise_slider = widgets.Slider(sax, "Log Noise", -9.0, 1.0,
-                                           valinit=self.integrator.noise.nsig[0])
+                                           valinit=valinit)
         self.noise_slider.on_changed(self.update_noise)
 
     def add_reset_param_button(self):
@@ -459,8 +461,15 @@ class PhasePlaneInteractive(HasTraits):
                                                 color=BUTTONCOLOUR,
                                                 hovercolor=HOVERCOLOUR)
 
+        rs = self.integrator.noise.random_stream
+        init_rng_state = rs.get_state() if (rs is not None and hasattr(rs, "get_state")) else None
+
         def reset_seed(event):
-            self.integrator.noise.trait["random_stream"].reset()
+            cur_rs = self.integrator.noise.random_stream
+            if init_rng_state is not None and cur_rs is not None and hasattr(cur_rs, "set_state"):
+                cur_rs.set_state(init_rng_state)
+            else:
+                self.integrator.noise.reset_random_stream()
 
         self.reset_seed_button.on_clicked(reset_seed)
 
@@ -719,7 +728,7 @@ class PhasePlaneInteractive(HasTraits):
 
         # import pdb; pdb.set_trace()
         # Plot a discrete representation of the vector field
-        if numpy.all(self.U[:, :, self.mode] + self.V[:, :, self.mode] == 0):
+        if numpy.all((self.U[:, :, self.mode] == 0) & (self.V[:, :, self.mode] == 0)):
             self.pp_ax.set(title=model_name + " mode " + str(self.mode) + ": NO MOTION IN THIS PLANE")
             X, Y = numpy.meshgrid(self.X, self.Y)
             self.pp_quivers = self.pp_ax.scatter(X, Y, s=8, marker=".", c="k")

@@ -85,7 +85,7 @@ print(f"  {'Multi-pred OLS (5-fold CV)':16s}: global r={ols_rg:.4f} | median loc
 # %% [markdown]
 # ## 3. Generative TVB Benchmarks: `Linear` Lyapunov & FIC-Balanced `ReducedWongWangExcInh`
 #
-# First we sweep global coupling $G$ in TVB's analytical `Linear` Lyapunov model (`tvb.analyzers.control.lyapunov_lagged_fc`). Then we explicitly instantiate `models.ReducedWongWangExcInh` with analytical feedback inhibition control (`tvb.analyzers.fcd.balance_fic_analytical`) at $G = 1.0$, relax to its balanced steady state, and compute its exact linearized FC.
+# First we sweep global coupling $G$ in TVB's analytical `Linear` Lyapunov model (`tvb.analyzers.control.lyapunov_lagged_fc`). Then we explicitly instantiate `models.ReducedWongWangExcInh` with analytical feedback inhibition control (`tvb.analyzers.fcd.balance_fic_analytical`) at $G = 0.8$, relax to its balanced steady state, and compute its exact linearized FC.
 
 # %%
 g_grid = np.array([0.20, 0.35, 0.50, 0.65, 0.80, 0.90])

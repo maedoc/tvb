@@ -53,7 +53,7 @@
 # | Jacobian (Fig. 4B) | Delayed 14D/node ($e^{-\lambda T_{ij}}$, non-shunted) | **Zero-delay ($T_{ij}=0$), shunted** 14D/node via Kronecker block-diag (`k_ext=0.2`, supercritical `max Re(μ) ≈ +11.47 s⁻¹`) |
 # | Eigenmode accumulation (Fig. 4A) | `nonlinfit` coefficients | OLS linear-combination weights |
 # | Empirical targets | HCP 8-band MEG MIM + BOLD FC | **Not bundled** in `NFESOLVE`; self-consistent detrended/bandpassed BOLD FC used in Fig. 4 |
-# | Fig. 10 `JansenRit` | Ref. [35] parameters, empirical MEG FC | `mu=0.22, a=0.0042, nsig=1e-4` (16 s / 14 s post-burn-in vs 25 s / 20 s QIF; no empirical MEG FC) |
+# | Fig. 10 `JansenRit` | Ref. [35] parameters, empirical MEG FC | `mu=0.22`, classic `SigmoidalJansenRit(a=10.0)` on `y1-y2`, `nsig=1e-4` (16 s / 14 s post-burn-in vs 25 s / 20 s QIF; no empirical MEG FC) |
 
 # %% [markdown]
 # ## 1. Connectome Loading & Spectral Inspection (Fig. 2)
@@ -66,7 +66,7 @@ import matplotlib.pyplot as plt
 from scipy import signal
 from tvb.simulator import backend, integrators, models, monitors
 from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork, intra
-from tvb.simulator.mosaic.coupling import Linear
+from tvb.simulator.mosaic.coupling import Linear, SigmoidalJansenRit
 from tvb.analyzers.phase_synchrony import compute_gim_matrix, compute_plv
 from paper_reproductions import data_utils, forrester2024 as fr
 
@@ -207,7 +207,7 @@ plt.show()
 # %% [markdown]
 # ## 6. Benchmark Against TVB's Phenomenological `JansenRit` Model (Fig. 10)
 #
-# We explicitly construct TVB's built-in `JansenRit` model (`mu=0.22`, `a=0.0042`, `nsig=1e-4` on `y3, y4`, illustrative demo parameters rather than verified Ref. [35] values) on the identical 68-node delayed connectome (`16 s` total / `14 s` post-burn-in, `HeunStochastic`, `dt = 0.5 ms`, `250 Hz` `TemporalAverage`) and compare epoch-averaged GIM FC patterns against `NextGenQIFGapExpr` (`25 s` / `20 s` post-burn-in) across $\delta$, $\alpha$, low-$\beta$, and mid-$\gamma$ bands (empirical MEG FC is not bundled).
+# We explicitly construct TVB's built-in `JansenRit` model (`mu=0.22`, classic `SigmoidalJansenRit(a=10.0)` coupling on `y1 - y2`, `nsig=1e-4` on `y3, y4`, illustrative demo parameters rather than verified Ref. [35] values) on the identical 68-node delayed connectome (`16 s` total / `14 s` post-burn-in, `HeunStochastic`, `dt = 0.5 ms`, `250 Hz` `TemporalAverage`) and compare epoch-averaged GIM FC patterns against `NextGenQIFGapExpr` (`25 s` / `20 s` post-burn-in) across $\delta$, $\alpha$, low-$\beta$, and mid-$\gamma$ bands (empirical MEG FC is not bundled).
 
 # %%
 nsig_jr = np.array([0.0, 0.0, 0.0, 1e-4, 1e-4, 0.0])[:, None, None]
@@ -219,7 +219,7 @@ jr_sn = Subnetwork(
     monitors=[monitors.TemporalAverage(period=4.0)],
 )
 jr_sn.projections = [
-    intra(jr_sn, "y1", "y1", weights=w_dk, lengths=dk68["lengths_mm"], cv=dk68["speed_m_s"], coupling=Linear(a=0.0042))
+    intra(jr_sn, ["y1", "y2"], "y1", weights=w_dk, lengths=dk68["lengths_mm"], cv=dk68["speed_m_s"], coupling=SigmoidalJansenRit(a=10.0))
 ]
 jr_sim = Simulator(nets=NetworkSet(subnets=[jr_sn]).configure(), simulation_length=16000.0, backend="cpp").configure()
 ic_jr = np.zeros((6, w_dk.shape[0], 1), dtype=np.float32)

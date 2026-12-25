@@ -30,10 +30,10 @@
 # |---|---|---|
 # | **Neural mass model** | Second-order AdEx mean-field (Zerlaut et al. 2018; Goldman et al. 2023) | Stock `models.ZerlautAdaptationSecondOrder` (separate `g_L_e` / `g_L_i`; values `<= 0.05` fall back to shared `g_L`) |
 # | **Connectome & coupling** | DK68 column-sum norm × `a = 0.30` (`simconfig.py:275`) | DK68 zero-diagonal column-sum norm × `a = 0.15` (keeps all 48 swept states PFP-free; `0.30` triggers 41/48 PFPs under stock `Zerlaut2`) |
-# | **5-HT2A receptor map** | Beliveau et al. (2017) PET, negative z-scores clamped to `0` (`receptors.py:39`) | Exact same zero-clamped `5HT2a_reordered.txt` normalization (mean `0.272`) |
+# | **5-HT2A receptor map** | Beliveau et al. (2017) PET, negative z-scores clamped to `0` (`receptors.py:39`) | Exact same zero-clamped `5HT2a_reordered.txt` normalization (mean `0.271`) |
 # | **Modulation mechanism** | Dual E/I K+ leak blockade (`ΔE_L,e=1.8, ΔE_L,i=0.6 mV` in `heterogeneity`/`evoked`; `1.2/1.0 mV` in `asynch`) | Exact dual E/I conductance conversion (`apply_5ht2a_dual_modulation`, `ΔE_L,e=1.8, ΔE_L,i=0.6 mV`) |
 # | **Integrators / duration** | `dt = 0.1 ms`, `5–8 s`, `15` seeds | `dt = 0.25 ms`, `4.0 s`, `15` seeds |
-# | **Perturbation** | `stimregion=5`, `50 ms`, `[0.25–1.0]e-3 kHz` | `pulse_node=5`, `50 ms`, `0.00025 kHz` (`t = 2400 ms`) |
+# | **Perturbation** | `stimregion=5`, `50 ms`, `[0.25–1.0]e-3 kHz` (`0.5e-3 kHz` selected for main PCI) | `pulse_node=5`, `50 ms`, `0.002 kHz` (`t = 2400 ms`; 2× upstream max to clear null-calibrated `PCIst` floor, `PFP=0/15`) |
 # | **Complexity metrics** | Shuffle-normalized Kaspar–Schuster LZ76 & Casali `PCI` | Stage 1 `tvb.analyzers.complexity.{compute_lzc, compute_spectral_entropy, compute_pcist}` (trial-averaged EEG) |
 #
 # ## Biophysical Mechanism
@@ -44,7 +44,7 @@
 # %% [markdown]
 # ## 1. Connectome, Zero-Clamped 5-HT2A PET Map & Leadfield Loading
 #
-# We load the authors' exact DK68 connectome (zeroing the diagonal and applying column-sum normalization), zero-clamp the z-scored Beliveau et al. (2017) 5-HT2A receptor map (matching `tvbsim/receptors.py:39`, mean density `0.272`), and build the 32-channel radial-dipole spherical leadfield proxy.
+# We load the authors' exact DK68 connectome (zeroing the diagonal and applying column-sum normalization), zero-clamp the z-scored Beliveau et al. (2017) 5-HT2A receptor map (matching `tvbsim/receptors.py:39`, mean density `0.271`), and build the 32-channel radial-dipole spherical leadfield proxy.
 
 # %%
 import pathlib
@@ -118,7 +118,7 @@ print(
 # %% [markdown]
 # ## 4. Spontaneous EEG Complexity (`LZ76`, Spectral Entropy) & Trial-Averaged `PCIst`
 #
-# We simulate all five conditions (`Slow-wave`, `Wake`, `5-HT2A`, `Shuffled`, `Homogeneous`) across `15` distinct C++ `noise_seed`s × `4000 ms` (`dt = 0.25 ms`). All complexity metrics use Stage 1 **`tvb.analyzers.complexity`**: exact C++ Kaspar–Schuster **`compute_lzc`**, normalized **`compute_spectral_entropy`**, and **`compute_pcist`** evaluated on the **trial-averaged** evoked EEG (matching Comolatti et al., 2019; pulse node `5`, width `50 ms`, amplitude `0.00025 kHz` matching upstream `5HT2a_evoked_single_parameter.ipynb`).
+# We simulate all five conditions (`Slow-wave`, `Wake`, `5-HT2A`, `Shuffled`, `Homogeneous`) across `15` distinct C++ `noise_seed`s × `4000 ms` (`dt = 0.25 ms`). All complexity metrics use Stage 1 **`tvb.analyzers.complexity`**: exact C++ Kaspar–Schuster **`compute_lzc`**, normalized **`compute_spectral_entropy`**, and null-calibrated **`compute_pcist`** evaluated on the **trial-averaged** evoked EEG (matching Comolatti et al., 2019; pulse node `5`, width `50 ms`, amplitude `0.002 kHz` — 2× the upstream `[0.25–1.0]e-3 kHz` range so evoked propagation clears the null SNR floor without triggering PFP).
 
 # %%
 comp_res = m25.run_state_and_receptor_comparison(dataset)

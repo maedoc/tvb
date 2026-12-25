@@ -162,14 +162,18 @@ class Surface(HasTraits):
         return cls._read(reader)
 
     def set_scaled_vertices(self, new_vertices):
-        # The vertex values can be too small to be seen with the viewers or widgets, thus we scale them a bit
-        vertices_mean = numpy.mean(new_vertices)
-        if vertices_mean < 0.1:
-            new_vertices = new_vertices * 1000
-        elif vertices_mean < 1:
-            new_vertices = new_vertices * 100
-        elif vertices_mean < 10:
-            new_vertices = new_vertices * 10
+        # The vertex values can be too small to be seen with the viewers or widgets, thus we scale them a bit.
+        # Use a translation- and sign-invariant magnitude metric so origin-centered mm meshes are not inflated.
+        arr = numpy.asarray(new_vertices)
+        if arr.size > 0:
+            centered = arr - numpy.mean(arr, axis=0, keepdims=True)
+            extent = float(numpy.mean(numpy.abs(centered)))
+            if 0.0 < extent < 0.1:
+                new_vertices = new_vertices * 1000
+            elif 0.0 < extent < 1:
+                new_vertices = new_vertices * 100
+            elif 0.0 < extent < 10:
+                new_vertices = new_vertices * 10
         self.vertices = new_vertices
 
     def configure(self):
@@ -373,13 +377,10 @@ class Surface(HasTraits):
         tri_v = self.vertices[self.triangles[:, 2], :] - self.vertices[self.triangles[:, 0], :]
 
         tri_norm = numpy.cross(tri_u, tri_v)
-
-        try:
-            self.triangle_normals = tri_norm / numpy.sqrt(numpy.sum(tri_norm ** 2, axis=1))[:, numpy.newaxis]
-        except FloatingPointError:
-            # TODO: NaN generation would stop execution, however for normals this case could maybe be
-            # handled in a better way.
-            self.triangle_normals = tri_norm
+        norms = numpy.sqrt(numpy.sum(tri_norm ** 2, axis=1, keepdims=True))
+        tri_normals = numpy.zeros_like(tri_norm, dtype=numpy.float64)
+        numpy.divide(tri_norm, norms, out=tri_normals, where=norms > 0.0)
+        self.triangle_normals = tri_normals
         self.log.debug("triangle_normals")
         self.log.debug(narray_describe(self.triangle_normals))
 
@@ -388,25 +389,42 @@ class Surface(HasTraits):
         Estimates vertex normals, based on triangle normals weighted by the
         angle they subtend at each vertex...
         """
-        vert_norms = numpy.zeros((self.number_of_vertices, 3))
+        vert_norms = numpy.zeros((self.number_of_vertices, 3), dtype=numpy.float64)
         bad_normal_count = 0
+        tri_angles_all = self.triangle_angles
         for k in range(self.number_of_vertices):
-            try:
-                tri_list = list(self.vertex_triangles[k])
-                angle_mask = self.triangles[tri_list, :] == k
-                angles = self.triangle_angles[tri_list, :]
-                angles = angles[angle_mask][:, numpy.newaxis]
-                angle_scaling = angles / numpy.sum(angles, axis=0)
-                vert_norms[k, :] = numpy.mean(angle_scaling * self.triangle_normals[tri_list, :], axis=0)
-                # Scale by angle subtended.
-                vert_norms[k, :] = vert_norms[k, :] / numpy.sqrt(numpy.sum(vert_norms[k, :] ** 2, axis=0))
-                # Normalise to unit vectors.
-            except (ValueError, FloatingPointError):
-                # If normals are bad, default to position vector
-                # A nicer solution would be to detect degenerate triangles and ignore their
-                # contribution to the vertex normal
-                vert_norms[k, :] = self.vertices[k] / numpy.sqrt(self.vertices[k].dot(self.vertices[k]))
+            tri_list = list(self.vertex_triangles[k])
+            vn = None
+            if tri_list:
+                tri_idx = numpy.asarray(tri_list, dtype=numpy.int64)
+                angle_mask = self.triangles[tri_idx, :] == k
+                angle_vals = numpy.where(angle_mask, tri_angles_all[tri_idx, :], 0.0).sum(axis=1)
+                tri_norms = self.triangle_normals[tri_idx, :]
+                valid = (
+                    numpy.isfinite(angle_vals)
+                    & (angle_vals > 0.0)
+                    & numpy.all(numpy.isfinite(tri_norms), axis=1)
+                    & (numpy.sum(tri_norms ** 2, axis=1) > 0.0)
+                )
+                if numpy.any(valid):
+                    w = angle_vals[valid]
+                    w_sum = float(numpy.sum(w))
+                    if w_sum > 0.0 and numpy.isfinite(w_sum):
+                        cand = numpy.sum((w / w_sum)[:, numpy.newaxis] * tri_norms[valid], axis=0)
+                        cand_norm = float(numpy.sqrt(numpy.sum(cand ** 2)))
+                        if cand_norm > 0.0 and numpy.isfinite(cand_norm):
+                            vn = cand / cand_norm
+            if vn is None:
+                # If incident triangles are degenerate/absent or cancel, fall back to unit position vector
+                pos = self.vertices[k]
+                pos_norm = float(numpy.sqrt(numpy.dot(pos, pos)))
+                if pos_norm > 0.0 and numpy.isfinite(pos_norm):
+                    vert_norms[k, :] = pos / pos_norm
+                else:
+                    vert_norms[k, :] = 0.0
                 bad_normal_count += 1
+            else:
+                vert_norms[k, :] = vn
         if bad_normal_count:
             self.log.warning(" %d vertices have bad normals" % bad_normal_count)
         self.vertex_normals = vert_norms
@@ -463,13 +481,15 @@ class Surface(HasTraits):
 
     def _normalized_edge_vectors(self):
         """ for triangle abc computes the normalized vector edges b-a c-a c-b """
-        tri_verts = self.vertices[self.triangles]
+        tri_verts = self.vertices[self.triangles].astype(numpy.float64, copy=True)
         tri_verts[:, 2, :] -= tri_verts[:, 0, :]
         tri_verts[:, 1, :] -= tri_verts[:, 0, :]
         tri_verts[:, 0, :] = tri_verts[:, 2, :] - tri_verts[:, 1, :]
-        # normalize
-        tri_verts /= numpy.sqrt(numpy.sum(tri_verts ** 2, axis=2, keepdims=True))
-        return tri_verts
+        # normalize safely; leave zero-length edges as NaN without divide-by-zero warnings
+        norms = numpy.sqrt(numpy.sum(tri_verts ** 2, axis=2, keepdims=True))
+        out = numpy.full_like(tri_verts, numpy.nan, dtype=numpy.float64)
+        numpy.divide(tri_verts, norms, out=out, where=norms > 0.0)
+        return out
 
     def _find_triangle_angles(self):
         """
@@ -656,6 +676,66 @@ class Surface(HasTraits):
 
         return lbo
 
+    def _cotangent_lbo_scaled(self, clamp=50.0):
+        """Assemble cotangent stiffness and unit-coordinate lumped mass with coordinate scale."""
+        import scipy.sparse as sp
+
+        verts = numpy.asarray(self.vertices, dtype=numpy.float64)
+        tris = numpy.asarray(self.triangles, dtype=numpy.int64)
+        v_centered = verts - numpy.mean(verts, axis=0, keepdims=True) if verts.shape[0] else verts
+        raw_scale = float(numpy.max(numpy.abs(v_centered))) if v_centered.size else 0.0
+        scale = raw_scale if (raw_scale > 0.0 and numpy.isfinite(raw_scale)) else 1.0
+        verts_u = v_centered / scale
+
+        v0 = verts_u[tris[:, 0]]
+        v1 = verts_u[tris[:, 1]]
+        v2 = verts_u[tris[:, 2]]
+        e0, e1, e2 = v2 - v1, v0 - v2, v1 - v0
+
+        area_u = 0.5 * numpy.linalg.norm(numpy.cross(e2, -e1), axis=1)
+        area_safe = numpy.maximum(area_u, 1e-12)
+        lim = float(clamp)
+        c0_raw = numpy.sum(-e1 * e2, axis=1) / (2.0 * area_safe)
+        c1_raw = numpy.sum(-e2 * e0, axis=1) / (2.0 * area_safe)
+        c2_raw = numpy.sum(-e0 * e1, axis=1) / (2.0 * area_safe)
+        clamped_mask = (numpy.abs(c0_raw) > lim) | (numpy.abs(c1_raw) > lim) | (numpy.abs(c2_raw) > lim)
+        c0 = numpy.clip(c0_raw, -lim, lim)
+        c1 = numpy.clip(c1_raw, -lim, lim)
+        c2 = numpy.clip(c2_raw, -lim, lim)
+        if numpy.any(clamped_mask):
+            # Independent [-lim, lim] clipping breaks the cotangent identity and can yield
+            # negative stiffness eigenvalues; zero negative cotangents on clamped triangles
+            # so each clamped triangle stiffness matrix stays PSD.
+            c0 = numpy.where(clamped_mask, numpy.maximum(c0, 0.0), c0)
+            c1 = numpy.where(clamped_mask, numpy.maximum(c1, 0.0), c1)
+            c2 = numpy.where(clamped_mask, numpy.maximum(c2, 0.0), c2)
+            warnings.warn(
+                f"Surface.cotangent_lbo clamped {int(numpy.sum(clamped_mask))}/{tris.shape[0]} "
+                f"sliver triangle(s) to non-negative weights (clamp={lim}) to preserve PSD.",
+                UserWarning,
+                stacklevel=3,
+            )
+        c0 *= 0.5
+        c1 *= 0.5
+        c2 *= 0.5
+
+        i0, i1, i2 = tris[:, 0], tris[:, 1], tris[:, 2]
+        rows = numpy.concatenate([i1, i2, i2, i0, i0, i1, i0, i1, i2])
+        cols = numpy.concatenate([i2, i1, i0, i2, i1, i0, i0, i1, i2])
+        vals = numpy.concatenate([-c0, -c0, -c1, -c1, -c2, -c2, c1 + c2, c0 + c2, c0 + c1])
+        n = verts_u.shape[0]
+        stiffness = sp.csr_matrix((vals, (rows, cols)), shape=(n, n)).tocsc()
+
+        mass_diag_u = numpy.zeros(n, dtype=numpy.float64)
+        a3 = area_safe / 3.0
+        numpy.add.at(mass_diag_u, i0, a3)
+        numpy.add.at(mass_diag_u, i1, a3)
+        numpy.add.at(mass_diag_u, i2, a3)
+        mass_u_max = float(numpy.max(mass_diag_u)) if mass_diag_u.size else 0.0
+        mass_u_floor = max(1e-12 * mass_u_max, numpy.finfo(numpy.float64).tiny) if mass_u_max > 0.0 else 1e-12
+        mass_u = sp.diags(numpy.maximum(mass_diag_u, mass_u_floor), format="csc")
+        return stiffness, mass_u, scale
+
     def cotangent_lbo(self, clamp=50.0):
         """Assemble sparse FEM cotangent Laplace-Beltrami stiffness and lumped mass matrices.
 
@@ -663,36 +743,8 @@ class Surface(HasTraits):
         shape ``(V, V)`` using O(V) memory (suitable for ``cortex_16384`` and
         larger meshes without allocating a dense geodesic distance matrix).
         """
-        import scipy.sparse as sp
-
-        verts = numpy.asarray(self.vertices, dtype=numpy.float64)
-        tris = numpy.asarray(self.triangles, dtype=numpy.int64)
-        v0 = verts[tris[:, 0]]
-        v1 = verts[tris[:, 1]]
-        v2 = verts[tris[:, 2]]
-        e0, e1, e2 = v2 - v1, v0 - v2, v1 - v0
-
-        area = 0.5 * numpy.linalg.norm(numpy.cross(e2, -e1), axis=1)
-        area_safe = numpy.maximum(area, 1e-10)
-        lim = float(clamp)
-        c0 = 0.5 * numpy.clip(numpy.sum(-e1 * e2, axis=1) / (2.0 * area_safe), -lim, lim)
-        c1 = 0.5 * numpy.clip(numpy.sum(-e2 * e0, axis=1) / (2.0 * area_safe), -lim, lim)
-        c2 = 0.5 * numpy.clip(numpy.sum(-e0 * e1, axis=1) / (2.0 * area_safe), -lim, lim)
-
-        i0, i1, i2 = tris[:, 0], tris[:, 1], tris[:, 2]
-        rows = numpy.concatenate([i1, i2, i2, i0, i0, i1, i0, i1, i2])
-        cols = numpy.concatenate([i2, i1, i0, i2, i1, i0, i0, i1, i2])
-        vals = numpy.concatenate([-c0, -c0, -c1, -c1, -c2, -c2, c1 + c2, c0 + c2, c0 + c1])
-        n = verts.shape[0]
-        stiffness = sp.csr_matrix((vals, (rows, cols)), shape=(n, n)).tocsc()
-
-        mass_diag = numpy.zeros(n, dtype=numpy.float64)
-        a3 = area_safe / 3.0
-        numpy.add.at(mass_diag, i0, a3)
-        numpy.add.at(mass_diag, i1, a3)
-        numpy.add.at(mass_diag, i2, a3)
-        mass = sp.diags(numpy.maximum(mass_diag, 1e-8), format="csc")
-        return stiffness, mass
+        stiffness, mass_u, scale = self._cotangent_lbo_scaled(clamp=clamp)
+        return stiffness, mass_u * (scale * scale)
 
     def eigenmodes(self, n_modes=50, method="cotangent", mass_normalized=True, clamp=50.0):
         """Compute the smallest Laplace-Beltrami geometric eigenmodes of the surface.
@@ -704,20 +756,28 @@ class Surface(HasTraits):
 
         if method != "cotangent":
             raise ValueError(f"Unknown eigenmodes method {method!r}. Expected 'cotangent'.")
-        stiffness, mass = self.cotangent_lbo(clamp=clamp)
+        stiffness, mass_u, scale = self._cotangent_lbo_scaled(clamp=clamp)
         n = stiffness.shape[0]
         if n < 3:
             raise ValueError(f"Surface.eigenmodes requires at least 3 vertices, got {n}.")
         k = max(1, min(int(n_modes), n - 2))
-        evals, evecs = spla.eigsh(stiffness, k=k, M=mass, sigma=-1e-4, which="LM")
-        order = numpy.argsort(evals.real)
-        evals = numpy.maximum(evals[order].real, 0.0)
-        evecs = evecs[:, order].real
+        evals_u, evecs_u = spla.eigsh(stiffness, k=k, M=mass_u, sigma=-1e-4, which="LM")
+        order = numpy.argsort(evals_u.real)
+        evals_u = numpy.maximum(evals_u[order].real, 0.0)
+        evecs_u = evecs_u[:, order].real
         if mass_normalized:
-            m_diag = mass.diagonal()
-            norms = numpy.sqrt(numpy.maximum(numpy.sum((evecs * evecs) * m_diag[:, None], axis=0), 1e-18))
-            evecs = evecs / norms[None, :]
-        wavelengths = numpy.where(evals > 1e-12, 2.0 * numpy.pi / numpy.sqrt(numpy.maximum(evals, 1e-12)), numpy.inf)
+            mu_diag = mass_u.diagonal()
+            norms_u = numpy.sqrt(numpy.maximum(numpy.sum((evecs_u * evecs_u) * mu_diag[:, None], axis=0), 1e-18))
+            evecs = (evecs_u / norms_u[None, :]) / scale
+        else:
+            evecs = evecs_u
+        evals = evals_u / (scale * scale)
+        mass = mass_u * (scale * scale)
+        wavelengths = numpy.where(
+            evals_u > 1e-12,
+            (2.0 * numpy.pi / numpy.sqrt(numpy.maximum(evals_u, 1e-12))) * scale,
+            numpy.inf,
+        )
         result_cls = namedtuple("EigenmodesResult", ["evals", "evecs", "wavelengths_mm", "mass"])
         return result_cls(evals=evals, evecs=evecs, wavelengths_mm=wavelengths, mass=mass)
 
@@ -725,7 +785,10 @@ class Surface(HasTraits):
     def _coerce_lh_sign(axis, lh_sign):
         """Return +1 / -1 sign for left hemisphere along ``axis``."""
         if lh_sign is not None:
-            return 1 if float(lh_sign) >= 0.0 else -1
+            val = float(lh_sign)
+            if not numpy.isfinite(val) or val == 0.0:
+                raise ValueError(f"lh_sign must be non-zero and finite; got {lh_sign!r}.")
+            return 1 if val > 0.0 else -1
         return -1 if axis == 0 else 1
 
     def _resolve_lr_axis_and_sign(self, labels, n_comp, lr_axis=None, lh_sign=None):
@@ -771,7 +834,14 @@ class Surface(HasTraits):
                     ) and numpy.any(rm_arr[labels == c] >= 0)
                 ]
                 if matches:
-                    return matches[0]
+                    if len(matches) > 1:
+                        warnings.warn(
+                            f"Surface.extract_hemisphere found {len(matches)} matching connected components "
+                            f"for side={'lh' if want_lh else 'rh'}; selecting the largest component.",
+                            UserWarning,
+                            stacklevel=3,
+                        )
+                    return max(matches, key=lambda c: int(numpy.sum(labels == c)))
         axis, sign = self._resolve_lr_axis_and_sign(labels, n_comp, lr_axis=lr_axis, lh_sign=lh_sign)
         comp_means = [float(self.vertices[labels == c, axis].mean()) for c in range(n_comp)]
         pick_max = want_lh if sign > 0 else not want_lh

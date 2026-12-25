@@ -53,15 +53,6 @@ def _norm_01(arr: np.ndarray) -> np.ndarray:
     return (arr - lo) / max(hi - lo, 1e-12)
 
 
-def _parse_grid_csv(raw: bytes) -> Dict[str, np.ndarray]:
-    rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8", "replace"))))
-    beta = np.array([float(r["beta"]) for r in rows], dtype=np.float64)
-    scale = np.array([float(r["scale"]) for r in rows], dtype=np.float64)
-    frob = np.array([float(r["Frob"]) for r in rows], dtype=np.float64)
-    cond = np.array([str(r["condition"]) for r in rows], dtype=object)
-    return {"beta": beta, "scale": scale, "frob": frob, "condition": cond}
-
-
 def _parse_delta_peak_csv(raw: bytes, f_ext_target: float = 0.01) -> Dict[str, object]:
     """Aggregate bundled ``df_susceptibility_delta_peak.csv`` by RSN at ``F_ext == f_ext_target``."""
     sums: Dict[str, List[float]] = {}
@@ -111,7 +102,6 @@ def _make_synthetic_piccinini2025() -> Dict[str, object]:
         "pet_savli": np.clip(r_base + 0.05 * rng.standard_normal(n), 0.0, 1.0),
         "pet_talbot": np.clip(r_base + 0.08 * rng.standard_normal(n), 0.0, 1.0),
         "rsn_member": np.eye(n, 6, dtype=np.uint8),
-        "emp_grid": {"beta": np.array([284.0, 588.0]), "scale": np.array([159.0, 66.0]), "frob": np.array([0.15, 0.16]), "condition": np.array(["DMT", "PCB"])},
         "emp_delta_peak": {"net_names": list(RSN_NAMES), "delta_peak_mean": np.linspace(1.0, 2.0, 6), "receptor_5ht2a": np.linspace(0.2, 0.8, 6)},
     }
 
@@ -128,7 +118,6 @@ def load_piccinini2025_dataset() -> Dict[str, object]:
             pet_bel = _from_aal_to_deco(_read_csv_vector(zf.read(f"{PICCININI_ROOT}/5HT2a_cimbi_hc29_beliveau.csv"))[:90])
             pet_sav = _from_aal_to_deco(_read_csv_vector(zf.read(f"{PICCININI_ROOT}/5HT2a_alt_hc19_savli.csv"))[:90])
             pet_tal = _from_aal_to_deco(_read_csv_vector(zf.read(f"{PICCININI_ROOT}/5HT2a_mdl_hc3_talbot.csv"))[:90])
-            emp_grid = _parse_grid_csv(zf.read(f"{PICCININI_ROOT}/simulated_data.csv"))
             emp_peak = _parse_delta_peak_csv(zf.read(f"{PICCININI_ROOT}/df_susceptibility_delta_peak.csv"))
         sc = np.asarray(sc_mat["SC"], dtype=np.float64)
         np.fill_diagonal(sc, 0.0)
@@ -149,7 +138,6 @@ def load_piccinini2025_dataset() -> Dict[str, object]:
             "pet_savli": _norm_01(pet_sav),
             "pet_talbot": _norm_01(pet_tal),
             "rsn_member": np.asarray(mem["rsn_member"], dtype=np.uint8),
-            "emp_grid": emp_grid,
             "emp_delta_peak": emp_peak,
         }
     except Exception as exc:  # pragma: no cover - network fallback
@@ -340,6 +328,10 @@ def plot_transient_destabilization(
     delta_peak: np.ndarray,
     pet_corrs: Dict[str, Tuple[float, float]],
     data: Dict[str, object],
+    *,
+    bolus_start_s: float = 420.0,
+    bolus_end_s: float = 1080.0,
+    f_stim_hz: float = 0.10,
 ) -> plt.Figure:
     """Plot Figs. 3–5: PK trajectories, reactivity ``chi(t)``, and 5-HT2A alignment."""
     fig, axes = plt.subplots(2, 2, figsize=(12.5, 7.6))
@@ -353,10 +345,10 @@ def plot_transient_destabilization(
 
     axes[0, 1].plot(t_win, chi_dmt.mean(axis=1), "o-", lw=1.8, color="crimson", label="DMT χ_rel(t)")
     axes[0, 1].plot(t_win, chi_pcb.mean(axis=1), "s--", lw=1.8, color="steelblue", label="PCB χ_rel(t)")
-    axes[0, 1].axvspan(180.0, 900.0, color="gold", alpha=0.12, label="Bolus window")
+    axes[0, 1].axvspan(bolus_start_s, bolus_end_s, color="gold", alpha=0.14, label="Full post-onset bolus")
     axes[0, 1].set_xlabel("Window Center (s)")
     axes[0, 1].set_ylabel("Relative reactivity χ_rel = RMS(Δx)/RMS(x₀)")
-    axes[0, 1].set_title("Transient Relative Reactivity (4-seed, F_ext=0.01)")
+    axes[0, 1].set_title(f"Transient Relative Reactivity (4-seed, F_ext=0.01, f={f_stim_hz:.2f} Hz)")
     axes[0, 1].legend(fontsize=8)
 
     pet_bel = np.asarray(data["pet_beliveau"], dtype=np.float64)

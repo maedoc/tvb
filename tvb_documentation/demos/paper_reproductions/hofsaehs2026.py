@@ -63,6 +63,8 @@ DEFAULT_DT = 0.25       # ms
 DEFAULT_STIM_AMP = 7.5
 DEFAULT_STIM_TAU = 10.0
 DEFAULT_LF_SCALE = 0.0005
+STAGE2_Q_RANGE = (0.010, 0.022)  # sub-Hopf excitable Stage-2 cohort grid (below Hopf ridge)
+STAGE2_G_RANGE = (0.005, 0.011)
 # Stage-1 dipole-unit gain applied ONLY when comparing simulated EEG (µV) against
 # empirical only_high_trial.mat during SC optimization. Stage-2 GMFA sweeps report
 # scale-invariant relative (%) changes against each subject's default simulation.
@@ -540,6 +542,7 @@ def run_fig1_workflow_and_optimization(
     )
     v_ex = np.asarray(sw_ex.tavg["ctx"], dtype=np.float64)[:, SWEEP_SLICE, 0, :, 0]
     eeg_ex = np.einsum("btr,cr->btc", v_ex, DEFAULT_LF_SCALE * np.asarray(data["leadfield"]))
+    eeg_ex = eeg_ex - eeg_ex[:, :45, :].mean(axis=1, keepdims=True)
     return {
         "subjects": subjects,
         "example_sub": ex_sub,
@@ -727,8 +730,8 @@ def run_fig2_fig3_inhibitory_sweeps(
     gmfa_b_all = np.zeros((n_sub, 51, 350), dtype=np.float64)
     gmfa_c4_all = np.zeros((n_sub, 51, 350), dtype=np.float64)
     ex_b_eeg, ex_b_gmfa, ex_c4_eeg, ex_c4_gmfa = None, None, None, None
-    qs = np.linspace(0.056, 0.084, n_sub)
-    gs = np.linspace(0.075, 0.120, n_sub)
+    qs = np.linspace(STAGE2_Q_RANGE[0], STAGE2_Q_RANGE[1], n_sub)
+    gs = np.linspace(STAGE2_G_RANGE[0], STAGE2_G_RANGE[1], n_sub)
 
     t0 = time.perf_counter()
     for i, sub in enumerate(res1["subjects"]):
@@ -842,8 +845,11 @@ def _plot_fig2_or_3(res2: Dict[str, object], *, is_b: bool) -> plt.Figure:
     ax_a.plot(x, mean, color="#4b5563", lw=2.0, zorder=3, label="GMFA mean")
     _fill_gradient_band(ax_a, x, mean, std, label="GMFA standard deviation")
     fit_lbl = f"{reg['kind']} Fit\n|r|={reg['r']:.2f}, {_fmt_p(reg['p'])}"
-    ax_a.plot(x, reg["yhat"], color="#111827", ls="--", lw=2.6, zorder=4, label=fit_lbl)
+    yhat_plot = np.maximum(reg["yhat"], 0.0)
+    ax_a.plot(x, yhat_plot, color="#111827", ls="--", lw=2.6, zorder=4, label=fit_lbl)
     ax_a.set_xlim(float(x[0]), float(x[-1]))
+    y_hi = max(float(np.max(mean + std)), float(np.max(yhat_plot)), 120.0)
+    ax_a.set_ylim(0.0, y_hi * 1.12)
     ax_a.set_xlabel(spec["xlabel"], fontsize=11.5)
     ax_a.set_ylabel("GMFA (% of default)", fontsize=11.5)
     ax_a.set_title(spec["a_title"], fontsize=11.2, fontweight="bold")
@@ -919,12 +925,13 @@ def _plot_peak_panel(
     ax.plot(xv, mv, color="#4b5563", lw=1.6, zorder=3)
     _fill_gradient_band(ax, xv, mv, sv, label="±1 SD" if show_base_legend else "")
     lbl = f"{rg['kind']} Fit\n|r|={rg['r']:.2f}, {_fmt_p(rg['p'])}"
-    ax.plot(xv, rg["yhat"], color="#111827", ls="--", lw=2.0, zorder=4, label=lbl)
+    yhat_plot = np.maximum(rg["yhat"], 0.0)
+    ax.plot(xv, yhat_plot, color="#111827", ls="--", lw=2.0, zorder=4, label=lbl)
     ax.set_xlim(float(xv[0]), float(xv[-1]))
-    y_lo = min(float(np.min(mv - sv)), float(np.min(rg["yhat"])), 95.0)
-    y_hi = max(float(np.max(mv + sv)), float(np.max(rg["yhat"])), 105.0)
+    y_lo = max(0.0, min(float(np.min(mv - sv)), float(np.min(yhat_plot)), 95.0))
+    y_hi = max(float(np.max(mv + sv)), float(np.max(yhat_plot)), 105.0)
     pad = max(0.08 * (y_hi - y_lo), 4.0)
-    ax.set_ylim(y_lo - pad, y_hi + pad)
+    ax.set_ylim(max(0.0, y_lo - pad), y_hi + pad)
     ax.set_title(title, fontsize=9.8, fontweight="bold")
     if ylabel:
         ax.set_ylabel(ylabel, fontsize=9.0)
@@ -967,24 +974,28 @@ def run_fig5_supplementary_mechanisms(
 ) -> Dict[str, object]:
     """Compute Supplementary S2 (kernel/sigmoid), S6 (C3 sweep), and S3 (2D b×C4 grid)."""
     ex = res1["example_sub"]
+    q_mid = 0.5 * (STAGE2_Q_RANGE[0] + STAGE2_Q_RANGE[1])
+    g_mid = 0.5 * (STAGE2_G_RANGE[0] + STAGE2_G_RANGE[1])
     sim = _build_mosaic_sim(
         ex["w_opt_norm"], data["tract_lengths"], data["stim_weights"],
-        q_con=DEFAULT_Q_CON, g_cou=DEFAULT_G_COU, sim_len=SWEEP_SIM_LEN_MS, onset=SWEEP_ONSET_MS,
+        q_con=q_mid, g_cou=g_mid, sim_len=SWEEP_SIM_LEN_MS, onset=SWEEP_ONSET_MS,
         stochastic=True, nsig_y4=0.00025, seed=15,
     )
     x0 = _default_x0(200)
+    b0, b1 = int(SWEEP_ONSET_MS) - 50, int(SWEEP_ONSET_MS) - 5
     w0, w1 = int(SWEEP_ONSET_MS) + GMFA_WINDOW_MS[0], int(SWEEP_ONSET_MS) + GMFA_WINDOW_MS[1]
 
-    # Supp. Fig. S6: C3 (PC -> IIN) 51-point sweep
+    # Supp. Fig. S6: C3 (PC -> IIN) 51-point sweep (baseline-subtracted over [-50, -5) ms)
     c3_vals = np.round(np.arange(0.50, 1.501, 0.02), 5) * DEFAULT_C3
     sw_c3 = backend.sweep(sim, SWEEP_STEPS, params={"ctx.C3": c3_vals}, device="cpu-openmp", initial_states=[x0], seed=15)
-    t_c3 = np.asarray(sw_c3.tavg["ctx"], dtype=np.float64)[:, w0:w1, 0, :, 0]
+    v_c3_all = np.asarray(sw_c3.tavg["ctx"], dtype=np.float64)
+    t_c3 = v_c3_all[:, w0:w1, 0, :, 0] - v_c3_all[:, b0:b1, 0, :, 0].mean(axis=1, keepdims=True)
     lf_m = DEFAULT_LF_SCALE * np.asarray(data["leadfield"])
     eeg_c3_w = np.einsum("btr,cr->btc", t_c3, lf_m)
     auc_c3 = compute_gmfa(eeg_c3_w).sum(axis=-1)
     rel_c3 = 100.0 * auc_c3 / max(float(auc_c3[25]), 1e-12)
 
-    # Supp. Fig. S3: 15×15 simultaneous (b, C4) grid sweep
+    # Supp. Fig. S3: 15×15 simultaneous (b, C4) grid sweep (baseline-subtracted over [-50, -5) ms)
     fac2d = np.linspace(0.50, 1.50, 15)
     b_grid_ms = fac2d * DEFAULT_b
     c4_grid = fac2d * DEFAULT_C4
@@ -992,7 +1003,8 @@ def run_fig5_supplementary_mechanisms(
         sim, SWEEP_STEPS, params={"ctx.b": b_grid_ms, "ctx.C4": c4_grid},
         grid=True, device="cpu-openmp", initial_states=[x0], seed=15,
     )
-    t_2d = np.asarray(sw_2d.tavg["ctx"], dtype=np.float64)[:, w0:w1, 0, :, 0]
+    v_2d_all = np.asarray(sw_2d.tavg["ctx"], dtype=np.float64)
+    t_2d = v_2d_all[:, w0:w1, 0, :, 0] - v_2d_all[:, b0:b1, 0, :, 0].mean(axis=1, keepdims=True)
     eeg_2d_w = np.einsum("btr,cr->btc", t_2d, lf_m)
     auc_2d = compute_gmfa(eeg_2d_w).sum(axis=-1).reshape(15, 15)
     rel_2d = 100.0 * auc_2d / max(float(auc_2d[7, 7]), 1e-12)
@@ -1037,11 +1049,14 @@ def plot_fig5_supplementary_mechanisms(res5: Dict[str, object]) -> plt.Figure:
     c3, rc3, reg3 = res5["c3_vals"], res5["rel_c3"], res5["reg_c3"]
     ax_c.axhline(100.0, color="#6b7280", ls=":", lw=1.4, label="Default (100%)")
     ax_c.plot(c3, rc3, color=COL_BLUE, lw=2.0, label="Simulated GMFA")
-    ax_c.plot(c3, reg3["yhat"], color="#111827", ls="--", lw=2.0, label=f"{reg3['kind']} Fit (|r|={reg3['r']:.2f}, {_fmt_p(reg3['p'])})")
+    yhat3 = np.maximum(reg3["yhat"], 0.0)
+    ax_c.plot(c3, yhat3, color="#111827", ls="--", lw=2.0, label=f"{reg3['kind']} Fit (|r|={reg3['r']:.2f}, {_fmt_p(reg3['p'])})")
     ax_c.set_xlim(float(c3[0]), float(c3[-1]))
+    y_top3 = max(float(np.max(rc3)), float(np.max(yhat3)), 120.0)
+    ax_c.set_ylim(0.0, y_top3 * 1.28)
     ax_c.set_xlabel("$C_3$ (PC $\\to$ IIN synapses)"); ax_c.set_ylabel("GMFA (% of default)")
     ax_c.set_title("C. Effect of $C_3$ Alteration (Supp. S6, sub-15, 1 seed)", fontsize=9.8, fontweight="bold")
-    ax_c.legend(fontsize=7.8, frameon=True, loc="upper right"); ax_c.grid(alpha=0.25)
+    ax_c.legend(fontsize=7.6, frameon=True, loc="upper left"); ax_c.grid(alpha=0.25)
 
     # D: 2D (b, C4) interaction heatmap (Supp. Fig. S3) — true unclipped vmax
     ax_d = axes[1, 1]

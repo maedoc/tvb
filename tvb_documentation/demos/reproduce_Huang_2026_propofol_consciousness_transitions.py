@@ -45,15 +45,17 @@
 # | Cohort | 26 healthy volunteers under propofol | Representative `sub-02` (`ds006623`, CC0) + cohort `LOR_ROR_Timing.csv` |
 # | Parcellation | Multi-atlas XCP-D (Schaefer-156/256, etc.) | Empirical Schaefer-155 (1 `n/a` limbic parcel dropped); TVB DK-68 |
 # | Repetition Time | 0.8 s (`pixdim[4]` verified in NIfTI header) | `TR = 0.8 s` (`monitors.Bold` / `bold_period = 800.0 ms`) |
-# | Mechanistic Model | Empirical resource descriptor | TVB `ReducedWongWangExcInh` + `balance_fic_analytical` + `nb.sweep` over `J_i(ESC)` |
+# | Mechanistic Model | Empirical resource descriptor (Technical Validation: no-GSR GLM `>0.008 Hz` & ISD on 456 ROIs) | GSR FCD/fluidity analysis + single-seed TVB `ReducedWongWangExcInh` + `balance_fic_analytical` + `nb.sweep` over `J_i(ESC)` (illustrative extension) |
 
 # %% [markdown]
 # ## 1. Empirical Propofol Trajectory, FC, FCD & Fluidity (`ds006623`)
 #
 # We load `sub-02`'s XCP-D denoised Schaefer-156 time series (GSR + bandpass) for `rest1` (wake),
-# `task2` (induction split at `LOR`), `task3` (deep pre-`ROR` vs. post-`ROR` washout), and `rest2` (recovery),
+# `task2` (mental-imagery run `task-imagery`, induction split at `LOR`), `task3` (`task-imagery`, deep pre-`ROR` vs. post-`ROR` washout), and `rest2` (recovery),
 # alongside `LOR_ROR_Timing.csv` and `sub-02_allrun_ESC.1D`.
 # Both empirical and simulated SW-FCD use matched `window_size = 30` TRs (`24 s` at `TR = 0.8 s`, `window_step = 5` TRs = `4 s`).
+# To avoid finite-sample `mean|FC|` / fluidity inflation from comparing `Deep` (`200` TRs) against longer runs (`770–1597` TRs),
+# empirical `mean|FC|`, `FCD_med`, and `fluidity` are averaged across overlapping `200`-TR sliding windows (step `50` TRs).
 
 # %%
 import matplotlib.pyplot as plt
@@ -77,7 +79,7 @@ print(f"Source: {emp['source']} | TR = {emp['tr_s']} s | Dropped NaN parcels: {e
 print(f"sub-02 hysteresis: LOR at TR={emp['lor_tr_task2']} (ESC={lor_esc:.2f} μg/mL) vs ROR at TR={emp['ror_tr_task3']} (ESC={ror_esc:.2f} μg/mL)")
 for st in states:
     print(
-        f"  {st['label']:18s} | ESC={st['esc_mean']:.2f} | T={st['n_tr']:4d} | "
+        f"  {st['label']:18s} | ESC={st['esc_mean']:.2f} | T={st['n_tr']:4d} (w={st['n_match_windows']:2d}×{st['match_trs']}) | "
         f"mean|FC|={st['mean_abs_fc']:.3f} | FCD_med={st['fcd_med']:.3f} | fluidity={st['fluidity']:.4f}"
     )
 
@@ -88,8 +90,8 @@ plt.show()
 # ## 2. Visible TVB `ReducedWongWangExcInh` + FIC Propofol `ESC` Sweep
 #
 # Using `connectivity_68.zip` (zero-diagonal, max-normalized), we solve analytical feedback inhibition control
-# (`balance_fic_analytical`) at global coupling `G = 1.8` and sweep `ctx.J_i` across 7 empirical propofol
-# effect-site concentrations spanning `0.0 → 2.86 μg/mL` via `nb.sweep` (`bold_period = 800.0 ms`, `nsig = 3e-4`, `seed = 42`).
+# (`balance_fic_analytical`) at global coupling `G = 0.8` and sweep `ctx.J_i` across 7 empirical propofol
+# effect-site concentrations spanning `0.0 → 2.86 μg/mL` (`k_inh = 0.25`) via `nb.sweep` (`bold_period = 800.0 ms`, `nsig = 1e-4`, `seed = 42`).
 
 # %%
 conn = Connectivity.from_file("connectivity_68.zip")
@@ -101,7 +103,7 @@ lengths = 0.5 * (conn.tract_lengths + conn.tract_lengths.T)
 np.fill_diagonal(lengths, 0.0)
 n_nodes = conn.number_of_regions
 
-g_cpl = 1.8
+g_cpl = 0.8
 ji_base = balance_fic_analytical(w, G=g_cpl)
 rww = models.ReducedWongWangExcInh(G=np.array([g_cpl]), J_i=ji_base)
 ctx_sn = Subnetwork(
@@ -109,7 +111,7 @@ ctx_sn = Subnetwork(
     model=rww,
     scheme=integrators.EulerStochastic(
         dt=1.0,
-        noise=integrators.noise.Additive(nsig=np.array([3e-4, 3e-4]), noise_seed=42),
+        noise=integrators.noise.Additive(nsig=np.array([1e-4, 1e-4]), noise_seed=42),
     ),
     nnodes=n_nodes,
     monitors=[monitors.TemporalAverage(period=100.0)],
@@ -118,7 +120,7 @@ ctx_sn.projections = [intra(ctx_sn, "S_e", "S_e", weights=w, lengths=lengths, cv
 nets = NetworkSet(subnets=[ctx_sn]).configure()
 
 esc_grid = np.array([0.0, 0.45, 0.95, 1.43, 1.90, 2.35, 2.86], dtype=np.float64)
-k_inh = 0.15
+k_inh = 0.25
 ji_sweep = np.array([ji_base * (1.0 + k_inh * esc) for esc in esc_grid], dtype=np.float64)
 sweep_res = nb.sweep(
     nets,
@@ -136,10 +138,14 @@ print(f"nb.sweep elapsed: {sweep_res.elapsed_seconds:.2f} s | BOLD shape: {bold_
 # %% [markdown]
 # ## 3. Simulated FC, FCD Fluidity & KS Divergence (Matched XCP-D Preprocessing)
 #
-# Simulated BOLD time series are linearly detrended, global-signal regressed, and bandpass-filtered (`[0.01, 0.1] Hz`,
-# matching empirical XCP-D preprocessing) prior to computing `FC`, `SW-FCD`, and `FCD fluidity` across matched `24 s`
-# (`30`-TR) windows. In the empirical single-subject trace (`sub-02`), `Deep (task3 steady)` is trimmed to the steady
-# high-sedation window (`task3[:200]`, mean `ESC ≈ 2.42 μg/mL`, excluding the descending washout ramp `200..673`).
+# Simulated BOLD time series are linearly detrended, global-signal regressed, and bandpass-filtered (`[0.008, 0.1] Hz`, 2nd-order Butterworth,
+# matching `xcp_d_with_GSR_bandpass_output`) prior to computing `FC`, `SW-FCD`, and `FCD fluidity` across matched `24 s`
+# (`30`-TR) windows. Note that Huang et al. (2026) validate `ds006623` via **no-GSR** GLM (`>0.008 Hz`) and ISD (`456` ROIs),
+# whereas this demo evaluates GSR FCD/fluidity (including `task-imagery` runs `task2`/`task3`, not pure rest). In the empirical single-subject trace (`sub-02`), `Deep (task3 steady)` is trimmed to the steady
+# high-sedation window (`task3[:200]`, mean `ESC ≈ 2.42 μg/mL`, excluding the descending washout ramp `200..673`),
+# and all other empirical states are window-matched to `200` TRs to eliminate finite-sample `mean|FC|` / fluidity bias.
+# Matching XCP-D global-signal regression compresses both empirical and single-seed simulated FCD fluidity into a narrow range,
+# while simulated `FCD_med` sits well below empirical values (exact values printed below).
 
 # %%
 iu = np.triu_indices(n_nodes, k=1)

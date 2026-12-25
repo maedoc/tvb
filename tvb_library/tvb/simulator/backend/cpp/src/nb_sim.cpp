@@ -430,7 +430,7 @@ void bind_sim(nanobind::module_ &m_ir) {
              double hrf_k1_v0, nb::object roi_mapping, int n_rois,
              nb::object bw_params, double bw_drive_baseline,
              double bw_drive_scale, bool flush_partial_tail,
-             bool use_master_clock) {
+             bool use_master_clock, bool anti_alias) {
             MonitorSpec tmp;
             tmp.kind = kind;
             tmp.scope = scope;
@@ -448,6 +448,7 @@ void bind_sim(nanobind::module_ &m_ir) {
             tmp.mosaic_legacy_timestamps = mosaic_legacy_timestamps;
             tmp.flush_partial_tail = flush_partial_tail;
             tmp.use_master_clock = use_master_clock;
+            tmp.anti_alias = anti_alias;
             tmp.gain = to_float_vec(gain);
             tmp.n_sensors = n_sensors;
             tmp.ref_vec = to_float_vec(ref_vec);
@@ -485,7 +486,8 @@ void bind_sim(nanobind::module_ &m_ir) {
           nb::arg("n_rois") = 0, nb::arg("bw_params") = nb::none(),
           nb::arg("bw_drive_baseline") = 0.0, nb::arg("bw_drive_scale") = 1.0,
           nb::arg("flush_partial_tail") = false,
-          nb::arg("use_master_clock") = false)
+          nb::arg("use_master_clock") = false,
+          nb::arg("anti_alias") = false)
       .def_rw("kind", &MonitorSpec::kind)
       .def_rw("scope", &MonitorSpec::scope)
       .def_rw("subnet_idx", &MonitorSpec::subnet_idx)
@@ -511,6 +513,7 @@ void bind_sim(nanobind::module_ &m_ir) {
               &MonitorSpec::mosaic_legacy_timestamps)
       .def_rw("flush_partial_tail", &MonitorSpec::flush_partial_tail)
       .def_rw("use_master_clock", &MonitorSpec::use_master_clock)
+      .def_rw("anti_alias", &MonitorSpec::anti_alias)
       .def_prop_rw(
           "gain", [](const MonitorSpec &ms) { return ms.gain; },
           [](MonitorSpec &ms, nb::handle v) { ms.gain = to_float_vec(v); })
@@ -659,6 +662,8 @@ void bind_sim(nanobind::module_ &m_ir) {
       .def_ro("t0_offset", &CompiledMonitor::t0_offset)
       .def_ro("post_step", &CompiledMonitor::post_step)
       .def_ro("flush_partial_tail", &CompiledMonitor::flush_partial_tail)
+      .def_ro("anti_alias", &CompiledMonitor::anti_alias)
+      .def_ro("aa_alpha", &CompiledMonitor::aa_alpha)
       .def_ro("n_sensors", &CompiledMonitor::n_sensors)
       .def_ro("interim_istep", &CompiledMonitor::interim_istep)
       .def_ro("n_rois", &CompiledMonitor::n_rois)

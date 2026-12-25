@@ -205,9 +205,9 @@ def summarize_lemon_groups(group_recs: Dict[str, List[Dict[str, object]]]) -> Di
         items = [analyze_aperiodic_and_alpha(r["data"], r["sfreq"], r["ch_names"]) for r in recs]
         f_fit = items[0]["f_fit"]
         f_lo, f_hi = float(f_fit[0]), float(f_fit[-1])
-        p_stack = np.stack([it["psd"][(it["freqs"] >= f_lo) & (it["freqs"] <= f_hi)] for it in items])
-        per_stack = np.stack([np.log10(it["periodic"]) for it in items])
-        fit_stack = np.stack([it["fit_line"] for it in items])
+        p_stack = np.stack([np.interp(f_fit, it["freqs"], it["psd"]) for it in items])
+        per_stack = np.stack([np.log10(np.maximum(np.interp(f_fit, it["f_fit"], it["periodic"]), 1e-30)) for it in items])
+        fit_stack = np.stack([np.interp(f_fit, it["f_fit"], it["fit_line"]) for it in items])
         out[grp] = {
             "n": len(items),
             "items": items,
@@ -343,14 +343,25 @@ def plot_tvb_aging_manifold(
         fontsize=11.5,
         fontweight="bold",
     )
-    extent = [float(B_vals[0]), float(B_vals[-1]), float(b_vals[0]), float(b_vals[-1])]
+    dB = float(np.median(np.diff(B_vals))) if len(B_vals) > 1 else 1.0
+    db = float(np.median(np.diff(b_vals))) if len(b_vals) > 1 else 1.0
+    extent = [
+        float(B_vals[0]) - 0.5 * dB,
+        float(B_vals[-1]) + 0.5 * dB,
+        float(b_vals[0]) - 0.5 * db,
+        float(b_vals[-1]) + 0.5 * db,
+    ]
     im0 = axes[0].imshow(exp_grid, origin="lower", aspect="auto", extent=extent, cmap="viridis")
+    axes[0].set_xticks(B_vals)
+    axes[0].set_yticks(b_vals)
     axes[0].set_xlabel("Inhibitory gain B (mV)  [↓ B ⇒ ↑ E/I]")
     axes[0].set_ylabel("Inhibitory rate b (ms⁻¹)  [↓ b ⇒ slower IPSP]")
     axes[0].set_title("Aperiodic 1/f Exponent χ")
     fig.colorbar(im0, ax=axes[0], shrink=0.85)
 
     im1 = axes[1].imshow(iapf_grid, origin="lower", aspect="auto", extent=extent, cmap="magma")
+    axes[1].set_xticks(B_vals)
+    axes[1].set_yticks(b_vals)
     axes[1].set_xlabel("Inhibitory gain B (mV)  [↓ B ⇒ ↑ E/I]")
     axes[1].set_ylabel("Inhibitory rate b (ms⁻¹)")
     axes[1].set_title("Posterior Peak Freq. IAPF (Hz)")

@@ -453,16 +453,40 @@ class WilsonCowan(Model):
         lc_0 = local_coupling * E
         lc_1 = local_coupling * I
 
-        x_e = self.alpha_e * (self.c_ee * E - self.c_ei * I + self.P  - self.theta_e +  c_0 + lc_0 + lc_1)
-        x_i = self.alpha_i * (self.c_ie * E - self.c_ii * I + self.Q  - self.theta_i + lc_0 + lc_1)
+        p = self._promote_spatial_param
+        alpha_e = p(self.alpha_e, state_variables)
+        alpha_i = p(self.alpha_i, state_variables)
+        c_ee = p(self.c_ee, state_variables)
+        c_ei = p(self.c_ei, state_variables)
+        c_ie = p(self.c_ie, state_variables)
+        c_ii = p(self.c_ii, state_variables)
+        P = p(self.P, state_variables)
+        Q = p(self.Q, state_variables)
+        theta_e = p(self.theta_e, state_variables)
+        theta_i = p(self.theta_i, state_variables)
+        a_e = p(self.a_e, state_variables)
+        b_e = p(self.b_e, state_variables)
+        c_e = p(self.c_e, state_variables)
+        a_i = p(self.a_i, state_variables)
+        b_i = p(self.b_i, state_variables)
+        c_i = p(self.c_i, state_variables)
+        k_e = p(self.k_e, state_variables)
+        r_e = p(self.r_e, state_variables)
+        k_i = p(self.k_i, state_variables)
+        r_i = p(self.r_i, state_variables)
+        tau_e = p(self.tau_e, state_variables)
+        tau_i = p(self.tau_i, state_variables)
 
-        s_e = _wilson_cowan_sigmoid(x_e, self.a_e, self.b_e, self.c_e, self.shift_sigmoid)
-        s_i = _wilson_cowan_sigmoid(x_i, self.a_i, self.b_i, self.c_i, self.shift_sigmoid)
+        x_e = alpha_e * (c_ee * E - c_ei * I + P - theta_e + c_0 + lc_0 + lc_1)
+        x_i = alpha_i * (c_ie * E - c_ii * I + Q - theta_i + lc_0 + lc_1)
 
-        derivative[0] = (-E + (self.k_e - self.r_e * E) * s_e) / self.tau_e
-        derivative[1] = (-I + (self.k_i - self.r_i * I) * s_i) / self.tau_i
+        s_e = _wilson_cowan_sigmoid(x_e, a_e, b_e, c_e, self.shift_sigmoid)
+        s_i = _wilson_cowan_sigmoid(x_i, a_i, b_i, c_i, self.shift_sigmoid)
 
-        return derivative
+        derivative[0] = (-E + (k_e - r_e * E) * s_e) / tau_e
+        derivative[1] = (-I + (k_i - r_i * I) * s_i) / tau_i
+
+        return self._check_dfun_shape(state_variables, derivative)
 
     def dfun(self, state_variables, coupling, local_coupling=0.0):
         r"""
@@ -472,6 +496,8 @@ class WilsonCowan(Model):
             \phi(x) &= \frac{c}{1-exp(-a (x-b))}
 
         """
+        if state_variables.ndim != 3 or state_variables.shape[2] > 1:
+            return self._numpy_dfun(state_variables, coupling, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_wilson_cowan)
         if nb_dfun is None:
             return self._numpy_dfun(state_variables, coupling, local_coupling)

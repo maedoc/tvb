@@ -672,7 +672,7 @@ sel = numpy.isclose(couplings, grid[best])
 rep = int(numpy.argmin(numpy.abs(match[sel] - match_mean[best])))
 fc_best = fc_all[sel][rep]
 
-fig, axes = plt.subplots(1, 3, figsize=(15, 4.2))
+fig, axes = plt.subplots(1, 3, figsize=(16.5, 4.4))
 axes[0].errorbar(grid, match_mean, yerr=match_std, fmt="o-", color="k", capsize=3)
 axes[0].axvline(grid[best], color="crimson", ls="--", lw=1)
 axes[0].set_xscale("log")
@@ -690,7 +690,7 @@ for ax in axes[1:]:
 axes[1].set_ylabel("source region")
 fig.colorbar(im0, ax=axes[1], fraction=0.046, pad=0.04, label="Pearson r")
 fig.colorbar(im1, ax=axes[2], fraction=0.046, pad=0.04, label="normalised weight")
-plt.tight_layout()
+plt.tight_layout(w_pad=2.8)
 plt.show()
 
 # %% [markdown]
@@ -731,22 +731,22 @@ plt.show()
 # * **Weak coupling: no imprint.** For `a <= 14` the match is near zero: the
 #   rate fluctuations are essentially independent per region, so the FC
 #   carries no SC structure even though the population is active.
-# * **Moderate coupling: the best regime.** The match is best at a moderate
-#   `a` and stays high over a window; at larger `a` the FC saturates towards
-#   global synchrony and the match decays again. Beyond the scan the
+# * **Stronger coupling: monotonic rise up to the cutoff.** Over the swept grid
+#   `corr(FC, SC)` increases monotonically to its boundary maximum at `a = 90`
+#   (no turnover appears below the cutoff); beyond that scan limit the
 #   mean-field equations can become numerically unstable, so the grid stops
-#   before that.
+#   before entering that regime.
 # * **The right noise window.** At the best coupling, very weak noise leaves
 #   the match at zero (fluctuations too weak to couple the regions), an
 #   intermediate value gives a positive match, and stronger noise drops again
 #   (the white noise overrides the recurrent structure).
 #
-# So the answer to the question is: **yes - a moderate global coupling
-# produces a rate-based FC that partially matches the SC, but only in an
-# active, partially synchronized regime and only for the right amount of
-# noise.** The agreement is modest (the SC explains only a small fraction of
-# the FC variance), and it is a statement about the model's regimes, not an
-# empirical claim about resting-state fMRI.
+# So the answer to the question is: **yes - stronger global coupling up to the
+# stability cutoff (`a = 90`) produces a rate-based FC that partially matches
+# the SC, but only in an active, partially synchronized regime and only for the
+# right amount of noise.** The agreement is modest (the SC explains only a small
+# fraction of the FC variance), and it is a statement about the model's regimes,
+# not an empirical claim about resting-state fMRI.
 
 # %% [markdown]
 # ## Summary
@@ -772,8 +772,9 @@ plt.show()
 # * A sweep over the global coupling with the C++ backend
 #   (`tvb.simulator.backend.sweep`, 76 regions, weak white noise, three independent
 #   noise realisations per value) shows that the SC imprint on the rate-based
-#   FC appears only at moderate coupling and the right noise level - the
-#   agreement requires an active, partially synchronized regime.
+#   FC rises monotonically across the swept coupling range up to the stability
+#   cutoff (`a = 90`) and depends on the right noise level - the agreement
+#   requires an active, partially synchronized regime.
 #
 # ### Limitations and next steps
 #

@@ -8,7 +8,7 @@ Reference repo: ``https://github.com/BrainModes/fast-slow``.
 Assembles a TVB ``mosaic`` multiscale network coupling:
 1. A cortical large-scale BNM (stock ``models.ReducedWongWangExcInh`` with
    Deco-scaled ``connectivity_76.zip`` and joint ``derived`` FIC
-   ``J_i(G) = 1.0 + G * strength``), and
+   ``balance_fic_analytical(sc, G, lamda)``), and
 2. A competing 2AFC Murray–Jaramillo–Wang (2017) frontoparietal decision-making
    circuit built with ``models.ExprModel.from_equations``
    (``Competing2AFCExpr``, ``default_compensated_f32=True``, ``tau_s = 60 ms``).
@@ -34,6 +34,7 @@ import numpy as np
 from scipy.stats import pearsonr
 
 from tvb.analyzers import compute_fc
+from tvb.analyzers.fcd import balance_fic_analytical
 from tvb.datatypes import connectivity
 from tvb.simulator import integrators, models, monitors, noise
 from tvb.simulator.backend import sweep
@@ -64,13 +65,13 @@ I0_DM = 0.334
 TAU_S_MS = 60.0
 DECISION_THRESH_HZ = 30.0
 MW_NOISE_SD = 0.007347
+AMP_SWEEP_CONTRAST = 2.4   # ~74% accuracy at (0,0) matching Fig. 5a purple/magenta center
 CORR_SWEEP_CONTRAST = 3.2  # yields 80-100% accuracy span across corr_PPC matching Fig. 5c
 SWEEP_DURATION_MS = 30000.0
 TRIAL_HORIZON_MS = 8000
 N_TRIALS_DEFAULT = 400
-CTX_G_OPT = 3.0
-CTX_LAM_OPT = 0.0
-FIC_ALPHA = 1.0
+CTX_G_OPT = 0.86
+CTX_LAM_OPT = 0.40
 
 
 def _ww_expr(u: str) -> str:
@@ -165,8 +166,12 @@ def load_schirner2023_dataset() -> Dict[str, object]:
     sc = sc / max(np.max(sc), 1e-8) * 0.2
     strength = sc.sum(axis=1)
     labels = [str(x) for x in conn.region_labels]
-    pfc_idx = [i for i, nm in enumerate(labels) if any(k in nm.upper() for k in ("PFC", "F1", "F2", "F3", "OF"))][:6]
-    ppc_idx = [i for i, nm in enumerate(labels) if any(k in nm.upper() for k in ("PC", "IP", "SP", "P1", "P2"))][:6]
+    label_to_idx = {nm: i for i, nm in enumerate(labels)}
+    # Explicit bilateral matched frontoparietal hubs (avoids RH-only [:6] slice and PCI/PCM/PCS cingulate matches)
+    pfc_hubs = ("rPFCCL", "rPFCDL", "rPFCM", "lPFCCL", "lPFCDL", "lPFCM")
+    ppc_hubs = ("rPCIP", "rIP", "lPCIP", "lIP")
+    pfc_idx = [label_to_idx[nm] for nm in pfc_hubs if nm in label_to_idx]
+    ppc_idx = [label_to_idx[nm] for nm in ppc_hubs if nm in label_to_idx]
     pfc_idx = pfc_idx or list(range(6))
     ppc_idx = ppc_idx or list(range(12, 18))
     return {
@@ -186,9 +191,10 @@ def build_ctx_network(
     strength: np.ndarray,
     lam_val: float = CTX_LAM_OPT,
 ) -> NetworkSet:
-    """Build 76-node ``ReducedWongWangExcInh`` with ``G``-dependent FIC ``J_i(G)``."""
+    """Build 76-node ``ReducedWongWangExcInh`` with ``(G, lamda)``-dependent FIC ``J_i(G, lamda)``."""
+    del strength
     n = sc.shape[0]
-    j_i = 1.0 + FIC_ALPHA * float(g_val) * strength
+    j_i = balance_fic_analytical(sc, float(g_val), lamda=float(lam_val))
     model = models.ReducedWongWangExcInh(
         G=np.array([float(g_val)]),
         J_i=j_i,
@@ -208,7 +214,7 @@ def run_vulkan_ei_sweep(
     net: NetworkSet | None = None,
     duration_ms: float = SWEEP_DURATION_MS,
 ) -> Dict[str, object]:
-    """Run single 48-run ``(G, lamda)`` 30 s Vulkan sweep with joint ``derived`` ``J_i(G)``."""
+    """Run single 48-run ``(G, lamda)`` 30 s Vulkan sweep with joint ``derived`` ``J_i(G, lamda)``."""
     sc = dataset["sc"]
     strength = dataset["strength"]
     g_vals = np.linspace(0.5, 3.0, 8, dtype=np.float64)
@@ -216,7 +222,19 @@ def run_vulkan_ei_sweep(
     if net is None:
         net = build_ctx_network(sc, g_val=CTX_G_OPT, strength=strength, lam_val=CTX_LAM_OPT)
 
-    derived = {"ctx.J_i": lambda p: 1.0 + FIC_ALPHA * np.asarray(p["ctx.G"])[:, None] * strength[None, :]}
+    def _fic_table(p):
+        gs = np.asarray(p["ctx.G"], dtype=np.float64)
+        ls = (
+            np.asarray(p["ctx.lamda"], dtype=np.float64)
+            if "ctx.lamda" in p
+            else np.full_like(gs, CTX_LAM_OPT)
+        )
+        return np.stack(
+            [balance_fic_analytical(sc, float(g), lamda=float(l)) for g, l in zip(gs, ls)],
+            axis=0,
+        )
+
+    derived = {"ctx.J_i": _fic_table}
     mon = [monitors.TemporalAverage(period=10.0)]
     sweep(net, 200, params={"ctx.G": g_vals[:2]}, derived=derived, grid=False, monitors=mon, device="vulkan:0", seed=42)
 
@@ -336,13 +354,13 @@ def _simulate_2afc_batch(
             break
 
     undec = ~decided
-    # Undecided trials never crossed the 40 Hz threshold -> counted as misses with RT = horizon
+    # Undecided trials never crossed the 30 Hz threshold -> counted as misses with RT = horizon
     dec_t[undec] = n_steps * dt / 1000.0
     return float(100.0 * dec_win.mean()), float(np.nanmean(dec_t)), float(100.0 * undec.mean())
 
 
 def run_fig5_input_landscape(n_trials: int = N_TRIALS_DEFAULT, n_steps: int = TRIAL_HORIZON_MS) -> Dict[str, object]:
-    """Reproduce Fig. 5a–d with ``tau_s=60 ms``, ``40 Hz`` threshold, 8 s horizon."""
+    """Reproduce Fig. 5a–d with ``tau_s=60 ms``, ``30 Hz`` threshold, 8 s horizon."""
     amps = np.linspace(-0.01, 0.01, 13)
     corrs = np.linspace(0.0, 1.0, 11)
     acc_amp = np.zeros((len(amps), len(amps)))
@@ -352,6 +370,7 @@ def run_fig5_input_landscape(n_trials: int = N_TRIALS_DEFAULT, n_steps: int = TR
         for j, a_pfc in enumerate(amps):
             acc_amp[i, j], rt_amp[i, j], undec_amp[i, j] = _simulate_2afc_batch(
                 bias_m1=float(a_ppc), bias_m2=float(a_pfc),
+                contrast=AMP_SWEEP_CONTRAST,
                 n_trials=n_trials, n_steps=n_steps, seed=100 + i * 20 + j,
             )
 
@@ -390,7 +409,7 @@ def run_mosaic_multiscale_demo(
     n_ctx = sc.shape[0]
     ctx_model = models.ReducedWongWangExcInh(
         G=np.array([CTX_G_OPT]),
-        J_i=1.0 + FIC_ALPHA * CTX_G_OPT * dataset["strength"],
+        J_i=balance_fic_analytical(sc, float(CTX_G_OPT), lamda=float(CTX_LAM_OPT)),
         lamda=np.array([CTX_LAM_OPT]),
         variables_of_interest=("S_e",),
     )
@@ -407,9 +426,9 @@ def run_mosaic_multiscale_demo(
     sim_probe = Simulator(nets=NetworkSet(subnets=[ctx_probe]).configure(), simulation_length=5000.0, backend="cpp").configure()
     sim_probe.run(initial_conditions=[np.full((2, n_ctx, 1), 0.15)], noise_seed=seed)
     _, y_probe = sim_probe.local_results["ctx"][0]
-    pfc_drv = np.asarray(y_probe[100:, 0, :, 0])[:, dataset["pfc_idx"]].mean(axis=1)
-    lsi_mean = float(np.mean(pfc_drv))
-    lsi_scale = float(MW_NOISE_SD / max(float(np.std(pfc_drv)), 1e-4))
+    ppc_drv = np.asarray(y_probe[100:, 0, :, 0])[:, dataset["ppc_idx"]].mean(axis=1)
+    lsi_mean = float(np.mean(ppc_drv))
+    lsi_scale = float(MW_NOISE_SD / max(float(np.std(ppc_drv)), 1e-4))
 
     dm_model = Competing2AFCExpr(
         g_ctx=np.array([1.0]),
@@ -426,16 +445,20 @@ def run_mosaic_multiscale_demo(
     ctx.projections = [
         intra(ctx, "S_e", "S_e", weights=sc, lengths=np.zeros_like(sc), cv=1e6, coupling=MosaicLinear(a=1.0))
     ]
+    # Match local noise SD = 0.5 * MW_NOISE_SD (= 0.003674) under TVB Additive convention:
+    # increment SD = sqrt(2 * nsig * dt) => nsig = 0.5 * (0.5 * MW_NOISE_SD)^2 for dt = 1.0 ms.
+    # (Applied directly on gating variables S as white noise; OU current noise is used in _simulate_2afc_batch.)
+    dm_nsig = 0.5 * (0.5 * MW_NOISE_SD) ** 2
     dm = Subnetwork(
         name="dm", nnodes=1, node_indices=np.array([0]), model=dm_model,
-        scheme=integrators.EulerStochastic(dt=1.0, noise=noise.Additive(nsig=np.array([1e-5, 1e-5, 1e-5, 1e-5]))),
+        scheme=integrators.EulerStochastic(dt=1.0, noise=noise.Additive(nsig=np.full(4, dm_nsig))),
         monitors=[monitors.TemporalAverage(period=10.0)],
     )
-    w_hub = np.zeros((1, n_ctx), dtype=np.float64)
-    w_hub[0, dataset["pfc_idx"]] = 1.0 / len(dataset["pfc_idx"])
-    # target_cvar="S_A1" routes into the single shared coupling slot c_pfc feeding BOTH A1 and B1
-    # (scaled to MW_NOISE_SD with 0.5 * LSI_norm + 0.5 * local noise per 2-node-model.py:299-303).
-    inter_p = inter(ctx, dm, source_cvar="S_e", target_cvar="S_A1", weights=w_hub,
+    w_ppc = np.zeros((1, n_ctx), dtype=np.float64)
+    w_ppc[0, dataset["ppc_idx"]] = 1.0 / len(dataset["ppc_idx"])
+    # Route bilateral PPC hubs into Module 1 (M1 = PPC sensory input); target_cvar="S_A1" feeds
+    # the shared coupling slot (named c_pfc in Competing2AFCExpr) into both I_A1 and I_B1.
+    inter_p = inter(ctx, dm, source_cvar="S_e", target_cvar="S_A1", weights=w_ppc,
                     lengths=np.zeros((1, n_ctx)), cv=1e6, coupling=MosaicLinear(a=1.0))
     net = NetworkSet(subnets=[ctx, dm], projections=[inter_p]).configure()
 
@@ -515,7 +538,7 @@ def plot_schirner2023_main(ei_res: Dict[str, object], f5_res: Dict[str, object],
     ax = axes[1, 0]
     g, lam = ei_res["g_vals"], ei_res["lam_vals"]
     im3 = ax.imshow(ei_res["sc_fc_r"].T, origin="lower", aspect="auto", extent=[g[0], g[-1], lam[0], lam[-1]], cmap="viridis")
-    ax.set_xlabel("Global coupling G  [joint derived $J_i(G)$]")
+    ax.set_xlabel("Global coupling G  [joint derived $J_i(G, \\lambda)$]")
     ax.set_ylabel("Feedforward inhibition λ")
     ax.set_title(
         f"C. {ei_res['device_used']} {ei_res['duration_s']:.0f}s SC–FC r "

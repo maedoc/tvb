@@ -72,6 +72,7 @@ enum class SpatialReduction : int32_t {
 /// @brief Configuration parameters controlling spectral, FC/FCD, peak, and windowing feature extraction.
 struct FeatureParams {
   double fs = 1.0;                                 ///< Sampling frequency in Hz (`> 0` for spectral/STFT features).
+  bool fs_explicit = false;                        ///< True when `fs` was explicitly specified by the caller.
   int bins = 20;                                   ///< Histogram bin count for Shannon `entropy`.
   int order = 4;                                   ///< Maximum moment order (`0..4` for `moments`, `0..64` for `spectrum_moments`).
   bool has_band = false;                           ///< True when `[lo, hi]` frequency band selection is active.
@@ -225,6 +226,16 @@ struct OnlineFeatureAccum {
   uint64_t n = 0;           ///< Number of samples accumulated so far.
   bool has_prev = false;    ///< True after at least one sample has been observed.
 
+  static constexpr uint16_t kNfInput = 1u;  ///< Non-finite input sample (poisons all outputs).
+  static constexpr uint16_t kNfSsq = 2u;    ///< Non-finite `sum_sq`.
+  static constexpr uint16_t kNfM2 = 4u;     ///< Non-finite `M2`.
+  static constexpr uint16_t kNfM3 = 8u;     ///< Non-finite `M3`.
+  static constexpr uint16_t kNfM4 = 16u;    ///< Non-finite `M4`.
+  static constexpr uint16_t kNfTrapz = 32u; ///< Non-finite `sum_trapz`.
+  static constexpr uint16_t kNfMean = 64u;  ///< Non-finite running `mean`.
+  static constexpr uint16_t kNfAbs = 128u;  ///< Non-finite `sum_abs`.
+  static constexpr uint16_t kNfTx = 256u;   ///< Non-finite `sum_t_x`.
+
   // Struct-of-Arrays sized (n_voi * n_node * W) with W innermost for SIMD.
   std::vector<double> mean;            ///< Running mean `(n_voi * n_node * W)`.
   std::vector<double> M2;              ///< Running 2nd central moment sum `(n_voi * n_node * W)`.
@@ -238,7 +249,8 @@ struct OnlineFeatureAccum {
   std::vector<double> prev_x;          ///< Previous sample value `(n_voi * n_node * W)`.
   std::vector<double> zero_crossings;  ///< Sign-change count `(n_voi * n_node * W)`.
   std::vector<double> sum_trapz;       ///< Trapezoidal integral accumulator `(n_voi * n_node * W)`.
-  std::vector<uint8_t> nonfinite;      ///< Per-series non-finite poison flags `(n_voi * n_node * W)`.
+  std::vector<int8_t> prev_nz_sign;    ///< Last nonzero sample sign (`-1`, `0`, `+1`) for symmetric `zero_crossing`.
+  std::vector<uint16_t> nonfinite;     ///< Per-series bitmask (`kNf*`) of non-finite moments `(n_voi * n_node * W)`.
 
   /// @brief Reset and size internal buffers for `(n_voi_, n_node_, W)` series with strong exception safety.
   /// @param n_voi_ Number of VOIs (`>= 0`).
@@ -263,7 +275,8 @@ struct OnlineFeatureAccum {
           "OnlineFeatureAccum::reset: n_voi * n_node * W size_t overflow");
     }
     const size_t total = n_sn * sw;
-    if (total > mean.max_size() || total > nonfinite.max_size()) {
+    if (total > mean.max_size() || total > nonfinite.max_size() ||
+        total > prev_nz_sign.max_size()) {
       throw std::overflow_error(
           "OnlineFeatureAccum::reset: requested allocation exceeds vector::max_size");
     }
@@ -287,7 +300,8 @@ struct OnlineFeatureAccum {
     tmp.prev_x.assign(total, 0.0);
     tmp.zero_crossings.assign(total, 0.0);
     tmp.sum_trapz.assign(total, 0.0);
-    tmp.nonfinite.assign(total, 0);
+    tmp.prev_nz_sign.assign(total, int8_t{0});
+    tmp.nonfinite.assign(total, 0u);
     *this = std::move(tmp);
   }
 
@@ -320,19 +334,24 @@ struct OnlineFeatureAccum {
         double *p_sabs = sum_abs.data() + base;
         double *p_ssq = sum_sq.data() + base;
         double *p_prev = prev_x.data() + base;
-        uint8_t *p_nf = nonfinite.data() + base;
+        int8_t *p_prev_nz = prev_nz_sign.data() + base;
+        uint16_t *p_nf = nonfinite.data() + base;
 #pragma omp simd
         for (int w = 0; w < W; ++w) {
           const double x = static_cast<double>(xr[w]);
           const double x2 = x * x;
-          p_nf[w] =
-              static_cast<uint8_t>(!std::isfinite(x) || !std::isfinite(x2));
+          const double ax = std::fabs(x);
+          uint16_t nf = !std::isfinite(x) ? kNfInput : uint16_t{0};
+          if (!std::isfinite(x2)) nf |= kNfSsq;
+          if (!std::isfinite(ax)) nf |= kNfAbs;
+          p_nf[w] = nf;
           p_mean[w] = x;
           p_min[w] = x;
           p_max[w] = x;
-          p_sabs[w] = std::fabs(x);
+          p_sabs[w] = ax;
           p_ssq[w] = x2;
           p_prev[w] = x;
+          p_prev_nz[w] = (x > 0.0) ? int8_t{1} : ((x < 0.0) ? int8_t{-1} : int8_t{0});
         }
       }
       has_prev = true;
@@ -363,13 +382,15 @@ struct OnlineFeatureAccum {
       double *p_prev = prev_x.data() + base;
       double *p_zc = zero_crossings.data() + base;
       double *p_trapz = sum_trapz.data() + base;
-      uint8_t *p_nf = nonfinite.data() + base;
+      int8_t *p_prev_nz = prev_nz_sign.data() + base;
+      uint16_t *p_nf = nonfinite.data() + base;
 
 #pragma omp simd
       for (int w = 0; w < W; ++w) {
         const double x = static_cast<double>(xr[w]);
+        uint16_t nf = p_nf[w];
         if (!std::isfinite(x)) {
-          p_nf[w] = 1;
+          nf |= kNfInput;
         }
         // Pébay / Chan-Golub-LeVeque online central moments (orders 1..4)
         const double mu = p_mean[w];
@@ -393,16 +414,25 @@ struct OnlineFeatureAccum {
         p_stx[w] += t_idx * x;
 
         const double px = p_prev[w];
-        const double pxs = (px == 0.0) ? 0.0 : px;
-        const double xs = (x == 0.0) ? 0.0 : x;
-        p_zc[w] +=
-            static_cast<double>(std::signbit(pxs) != std::signbit(xs));
+        const int8_t sgn =
+            (x > 0.0) ? int8_t{1} : ((x < 0.0) ? int8_t{-1} : int8_t{0});
+        if (sgn != 0) {
+          if (p_prev_nz[w] != 0 && p_prev_nz[w] != sgn) {
+            p_zc[w] += 1.0;
+          }
+          p_prev_nz[w] = sgn;
+        }
         p_trapz[w] += (px + x) * half_dt;
         p_prev[w] = x;
-        if (!std::isfinite(p_M2[w]) || !std::isfinite(p_M3[w]) ||
-            !std::isfinite(p_M4[w]) || !std::isfinite(p_ssq[w])) {
-          p_nf[w] = 1;
-        }
+        if (!std::isfinite(p_mean[w])) nf |= (kNfMean | kNfM2 | kNfM3 | kNfM4);
+        if (!std::isfinite(p_sabs[w])) nf |= kNfAbs;
+        if (!std::isfinite(p_ssq[w])) nf |= kNfSsq;
+        if (!std::isfinite(p_stx[w])) nf |= kNfTx;
+        if (!std::isfinite(p_M2[w])) nf |= kNfM2;
+        if (!std::isfinite(p_M3[w])) nf |= kNfM3;
+        if (!std::isfinite(p_M4[w])) nf |= kNfM4;
+        if (!std::isfinite(p_trapz[w])) nf |= kNfTrapz;
+        p_nf[w] = nf;
       }
     }
     n += 1;
@@ -463,21 +493,30 @@ struct OnlineFeatureAccum {
       const double inv_n = 1.0 / static_cast<double>(n);
       constexpr double kEps2 = 1e-12;
       for (size_t idx = 0; idx < total; ++idx) {
-        if (nonfinite[idx]) {
-          for (int k = 0; k < 5; ++k) out[static_cast<size_t>(k) * total + idx] = nan_v;
-          continue;
+        const uint16_t nf = nonfinite[idx];
+        const bool bad_x = (nf & kNfInput) != 0u;
+        const bool bad_mean = bad_x || ((nf & kNfMean) != 0u);
+        const bool bad_ssq = bad_x || ((nf & kNfSsq) != 0u);
+        const bool bad_m2 = bad_mean || ((nf & kNfM2) != 0u);
+        const bool bad_m3 = bad_m2 || ((nf & kNfM3) != 0u);
+        const bool bad_m4 = bad_m2 || ((nf & kNfM4) != 0u);
+        out[idx] = bad_mean ? nan_v : mean[idx];
+        if (bad_m2) {
+          out[total + idx] = nan_v;
+          out[2 * total + idx] = nan_v;
+          out[3 * total + idx] = nan_v;
+        } else {
+          const double m2 = M2[idx] * inv_n;
+          const double v_reg = m2 + kEps2;
+          const double sig = std::sqrt(v_reg);
+          out[total + idx] = sig;
+          out[2 * total + idx] =
+              bad_m3 ? nan_v : ((M3[idx] * inv_n) / (v_reg * sig));
+          out[3 * total + idx] =
+              bad_m4 ? nan_v : ((M4[idx] * inv_n) / (v_reg * v_reg) - 3.0);
         }
-        const double m2 = M2[idx] * inv_n;
-        const double m3 = M3[idx] * inv_n;
-        const double m4 = M4[idx] * inv_n;
-        const double v_reg = m2 + kEps2;
-        const double sig = std::sqrt(v_reg);
-        const double pwr = sum_sq[idx] * inv_n;
-        out[idx] = mean[idx];
-        out[total + idx] = sig;
-        out[2 * total + idx] = m3 / (v_reg * sig);
-        out[3 * total + idx] = m4 / (v_reg * v_reg) - 3.0;
-        out[4 * total + idx] = std::log(pwr + kEps2);
+        out[4 * total + idx] =
+            bad_ssq ? nan_v : std::log(sum_sq[idx] * inv_n + kEps2);
       }
       return;
     }
@@ -493,15 +532,21 @@ struct OnlineFeatureAccum {
       }
       const double inv_n = 1.0 / static_cast<double>(n);
       for (size_t idx = 0; idx < total; ++idx) {
-        if (nonfinite[idx]) {
+        const uint16_t nf = nonfinite[idx];
+        const bool bad_x = (nf & kNfInput) != 0u;
+        const bool bad_mean = bad_x || ((nf & kNfMean) != 0u);
+        const bool bad_m2 = bad_mean || ((nf & kNfM2) != 0u);
+        const bool bad_m3 = bad_m2 || ((nf & kNfM3) != 0u);
+        const bool bad_m4 = bad_m2 || ((nf & kNfM4) != 0u);
+        if (bad_mean) {
           for (int k = 0; k < n_comp; ++k) out[static_cast<size_t>(k) * total + idx] = nan_v;
           continue;
         }
         out[idx] = 1.0;
         if (order >= 1) out[total + idx] = 0.0;
-        if (order >= 2) out[2 * total + idx] = M2[idx] * inv_n;
-        if (order >= 3) out[3 * total + idx] = M3[idx] * inv_n;
-        if (order >= 4) out[4 * total + idx] = M4[idx] * inv_n;
+        if (order >= 2) out[2 * total + idx] = bad_m2 ? nan_v : (M2[idx] * inv_n);
+        if (order >= 3) out[3 * total + idx] = bad_m3 ? nan_v : (M3[idx] * inv_n);
+        if (order >= 4) out[4 * total + idx] = bad_m4 ? nan_v : (M4[idx] * inv_n);
       }
       return;
     }
@@ -516,13 +561,15 @@ struct OnlineFeatureAccum {
 
     if (name == "mean" || name == "auc") {
       for (size_t i = 0; i < total; ++i)
-        out[i] = nonfinite[i] ? nan_v : mean[i];
+        out[i] = ((nonfinite[i] & (kNfInput | kNfMean)) != 0u) ? nan_v : mean[i];
     } else if (name == "var") {
       for (size_t i = 0; i < total; ++i)
-        out[i] = nonfinite[i] ? nan_v : (M2[i] * inv_n);
+        out[i] = ((nonfinite[i] & (kNfInput | kNfMean | kNfM2)) != 0u)
+                     ? nan_v
+                     : (M2[i] * inv_n);
     } else if (name == "std") {
       for (size_t i = 0; i < total; ++i) {
-        if (nonfinite[i]) {
+        if ((nonfinite[i] & (kNfInput | kNfMean | kNfM2)) != 0u) {
           out[i] = nan_v;
         } else {
           const double v = M2[i] * inv_n;
@@ -531,31 +578,39 @@ struct OnlineFeatureAccum {
       }
     } else if (name == "min") {
       for (size_t i = 0; i < total; ++i)
-        out[i] = nonfinite[i] ? nan_v : min_v[i];
+        out[i] = ((nonfinite[i] & kNfInput) != 0u) ? nan_v : min_v[i];
     } else if (name == "max") {
       for (size_t i = 0; i < total; ++i)
-        out[i] = nonfinite[i] ? nan_v : max_v[i];
+        out[i] = ((nonfinite[i] & kNfInput) != 0u) ? nan_v : max_v[i];
     } else if (name == "rms") {
       for (size_t i = 0; i < total; ++i)
-        out[i] = nonfinite[i] ? nan_v : std::sqrt(sum_sq[i] * inv_n);
+        out[i] = ((nonfinite[i] & (kNfInput | kNfSsq)) != 0u)
+                     ? nan_v
+                     : std::sqrt(sum_sq[i] * inv_n);
     } else if (name == "abs_energy") {
       for (size_t i = 0; i < total; ++i)
-        out[i] = nonfinite[i] ? nan_v : sum_sq[i];
+        out[i] = ((nonfinite[i] & (kNfInput | kNfSsq)) != 0u) ? nan_v : sum_sq[i];
     } else if (name == "average_power") {
       for (size_t i = 0; i < total; ++i)
-        out[i] = nonfinite[i] ? nan_v : (sum_sq[i] * inv_n);
+        out[i] = ((nonfinite[i] & (kNfInput | kNfSsq)) != 0u)
+                     ? nan_v
+                     : (sum_sq[i] * inv_n);
     } else if (name == "log_power") {
       for (size_t i = 0; i < total; ++i)
-        out[i] = nonfinite[i] ? nan_v : std::log(sum_sq[i] * inv_n + 1e-12);
+        out[i] = ((nonfinite[i] & (kNfInput | kNfSsq)) != 0u)
+                     ? nan_v
+                     : std::log(sum_sq[i] * inv_n + 1e-12);
     } else if (name == "auc_trapz") {
       for (size_t i = 0; i < total; ++i)
-        out[i] = nonfinite[i] ? nan_v : sum_trapz[i];
+        out[i] = ((nonfinite[i] & (kNfInput | kNfTrapz)) != 0u)
+                     ? nan_v
+                     : sum_trapz[i];
     } else if (name == "zero_crossing") {
       for (size_t i = 0; i < total; ++i)
-        out[i] = nonfinite[i] ? nan_v : zero_crossings[i];
+        out[i] = ((nonfinite[i] & kNfInput) != 0u) ? nan_v : zero_crossings[i];
     } else if (name == "burstiness") {
       for (size_t i = 0; i < total; ++i) {
-        if (nonfinite[i]) {
+        if ((nonfinite[i] & (kNfInput | kNfMean | kNfM2)) != 0u) {
           out[i] = nan_v;
           continue;
         }
@@ -567,7 +622,8 @@ struct OnlineFeatureAccum {
       }
     } else if (name == "skewness") {
       for (size_t i = 0; i < total; ++i) {
-        if (nonfinite[i] || n <= 1) {
+        if ((nonfinite[i] & (kNfInput | kNfMean | kNfM2 | kNfM3)) != 0u ||
+            n <= 1) {
           out[i] = nan_v;
           continue;
         }
@@ -578,7 +634,8 @@ struct OnlineFeatureAccum {
       }
     } else if (name == "kurtosis") {
       for (size_t i = 0; i < total; ++i) {
-        if (nonfinite[i] || n <= 1) {
+        if ((nonfinite[i] & (kNfInput | kNfMean | kNfM2 | kNfM4)) != 0u ||
+            n <= 1) {
           out[i] = nan_v;
           continue;
         }
@@ -589,7 +646,7 @@ struct OnlineFeatureAccum {
       }
     } else if (name == "centroid" || name == "temporal_centroid") {
       for (size_t i = 0; i < total; ++i) {
-        if (nonfinite[i]) {
+        if ((nonfinite[i] & (kNfInput | kNfAbs | kNfTx)) != 0u) {
           out[i] = nan_v;
           continue;
         }
@@ -1861,6 +1918,32 @@ inline void apply_nan_fill_row(float *out_row, int64_t feature_dim,
       out_row[c] = nan_fill_value;
     }
   }
+}
+
+inline double infer_fs_hz_from_times_ms_vec(const double *times, size_t n_times,
+                                            double default_fs = 1.0) {
+  if (times == nullptr || n_times < 2u) {
+    return default_fs;
+  }
+  std::vector<double> dts;
+  dts.reserve(n_times - 1u);
+  for (size_t i = 0u; i + 1u < n_times; ++i) {
+    const double d = times[i + 1u] - times[i];
+    if (std::isfinite(d) && d > 0.0) {
+      dts.push_back(d);
+    }
+  }
+  if (dts.empty()) {
+    return default_fs;
+  }
+  std::sort(dts.begin(), dts.end());
+  const size_t n = dts.size();
+  const double med_dt =
+      ((n % 2u) == 1u) ? dts[n / 2u] : 0.5 * (dts[n / 2u - 1u] + dts[n / 2u]);
+  if (std::isfinite(med_dt) && med_dt > 0.0) {
+    return 1000.0 / med_dt;
+  }
+  return default_fs;
 }
 
 std::vector<BatchFeatureOutput> compute_pipeline_entry_row(

@@ -791,6 +791,7 @@ def test_unsupported_model_flag_modes_rejected():
             lambda: EpileptorRestingState(modification=np.array([False])),
         ),
     ]
+    ers_outputs = {}
     for label, make_model in cases:
         def _build():
             m = make_model()
@@ -806,6 +807,13 @@ def test_unsupported_model_flag_modes_rejected():
         np.testing.assert_allclose(
             cp_out[0][1], py_out[0][1], rtol=1e-3, atol=1e-4, err_msg=label
         )
+        if label.startswith("EpileptorRestingState("):
+            ers_outputs[label] = np.asarray(cp_out[0][1], dtype=np.float64)
+    # P3-BUG-V3-03: EpileptorRestingState.modification must affect dynamics.
+    assert np.max(np.abs(
+        ers_outputs["EpileptorRestingState(modification=True)"]
+        - ers_outputs["EpileptorRestingState(modification=False)"]
+    )) > 1e-6
 
 
 def test_kuramoto_cfun_inv_N_lowering():
@@ -950,7 +958,14 @@ class TestPythonFeatureSemantics:
             feat.compute_feature(ts, "kurtosis", use_cpp=False),
             stats.kurtosis(ts, axis=0, fisher=True, bias=True),
         )
-        zc_ref = np.sum(np.signbit(ts[:-1]) != np.signbit(ts[1:]), axis=0).astype(np.float64)
+        # P2-BUG-V1-09: symmetric zero_crossing treats exact +/-0.0 as neutral.
+        s = np.where(ts > 0.0, 1, np.where(ts < 0.0, -1, 0))
+        zc_ref = np.array([
+            sum(
+                1 for prev, cur in zip(nz[:-1], nz[1:]) if prev != cur
+            )
+            for nz in ([v for v in s[:, j] if v != 0] for j in range(ts.shape[1]))
+        ], dtype=np.float64)
         assert np.allclose(feat.compute_feature(ts, "zero_crossing", use_cpp=False), zc_ref)
 
         ent_ref = np.array([_ref_entropy(ts[:, i], bins=20) for i in range(5)])
@@ -1014,7 +1029,7 @@ class TestPythonFeatureSemantics:
         def fake_cpp(flat, req_names, fs=1.0, bins=20, order=4, lo=None, hi=None):
             called["shape"] = flat.shape
             called["names"] = list(req_names)
-            freqs, psd = signal.welch(flat, fs=fs, nperseg=min(256, flat.shape[1]), detrend=False)
+            freqs, psd = signal.welch(flat, fs=fs, nperseg=min(256, flat.shape[1]), detrend="constant")
             return {
                 "mean": py_res["mean"].ravel(),
                 "moments": py_res["moments"].reshape(5, -1),
@@ -3684,7 +3699,9 @@ def test_sweep_unseeded_projection_obsnoise_and_sweepconfig_has_seed():
         initial_states=ic, rng_mode="numpy", seed=None, width=1,
     )
     np.testing.assert_allclose(out_sw.monitor_outputs[0][1][0], out_ir[0][1], rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(out_swr.merged_tavg[0], out_ir[0][1], rtol=1e-6, atol=1e-6)
+    # P2-BUG-V3-14: Projection monitor traces are stored in projection_traces (not merged_tavg).
+    assert out_swr.merged_tavg is None
+    np.testing.assert_allclose(out_swr.projection_traces["projection"][0], out_ir[0][1], rtol=1e-6, atol=1e-6)
 
     # SweepConfig.has_seed ergonomics
     cfg_default = ir.SweepConfig(n_sweep=1, n_steps=6)
@@ -4007,7 +4024,9 @@ def test_step2_monitor_obsnoise_scale_override():
         shared_noise=True,
         width=4,
     )
-    data = r_obs.merged_tavg
+    # P2-BUG-V3-14: Projection monitor traces are stored in projection_traces (not merged_tavg).
+    assert r_obs.merged_tavg is None
+    data = r_obs.projection_traces["projection"]
     assert data.shape[0] == 3
     np.testing.assert_allclose(data[0], 0.0, atol=1e-7)
     assert np.max(np.abs(data[1])) > 1e-2
@@ -4024,8 +4043,10 @@ def test_step2_monitor_obsnoise_scale_override():
         shared_noise=False,
         width=4,
     )
-    np.testing.assert_allclose(r_obs_ind.merged_tavg[0], 0.0, atol=1e-7)
-    assert np.max(np.abs(r_obs_ind.merged_tavg[2] - 2.5 * r_obs_ind.merged_tavg[1])) > 1e-2
+    assert r_obs_ind.merged_tavg is None
+    data_ind = r_obs_ind.projection_traces["projection"]
+    np.testing.assert_allclose(data_ind[0], 0.0, atol=1e-7)
+    assert np.max(np.abs(data_ind[2] - 2.5 * data_ind[1])) > 1e-2
 
     with pytest.raises(ValueError):
         ir_adapters.run_ir_sweep_result(
@@ -4313,7 +4334,7 @@ def test_multi_dt_spectral_coherence_and_online_feature_parity():
             "burn_in_ms": 10.0,
         }
         if has_band:
-            fp_kw.update({"lo": 0.05, "hi": 0.4})
+            fp_kw.update({"lo": 50.0, "hi": 400.0})
 
         # 1) Verify CppBackend.sweep (master_clock_local=True) accepts all new _ONLINE_FEATURE_NAMES
         cb_keep = CppBackend().sweep(
@@ -4378,7 +4399,7 @@ def test_multi_dt_spectral_coherence_and_online_feature_parity():
             seed=99,
             width=4,
         )
-        for sname, fs_true in [("fast", 2.0), ("slow", 1.0)]:
+        for sname, fs_true in [("fast", 2000.0), ("slow", 1000.0)]:
             onl_k = r_keep.online_features[sname]
             onl_d = r_drop.online_features[sname]
             tr = np.asarray(r_keep.raw[sname], dtype=np.float64)
@@ -4589,7 +4610,7 @@ def test_sweep_multi_dt_windowed_spectrum_stats_and_moments_parity():
         feat.compute_features(
             res2.raw["slow"][0].astype(np.float64),
             ["spectrum_stats"],
-            fs=1.0,
+            fs=1000.0,
             windows_ms=wins2,
             times_ms=res2.raw_times_by_subnet["slow"],
         )
@@ -4614,7 +4635,7 @@ def test_sweep_multi_dt_windowed_spectrum_stats_and_moments_parity():
         feat.compute_features(
             res3.raw["slow"][0].astype(np.float64),
             ["spectrum_stats", "spectrum_moments"],
-            fs=1.0,
+            fs=1000.0,
             windows_ms=wins3,
             times_ms=res3.raw_times_by_subnet["slow"],
         )

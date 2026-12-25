@@ -128,7 +128,14 @@ inline DelayTapWeights compute_delay_tap_weights(
     w.weights[1] = w.a;
     return w;
   }
-  // CubicHermite (Catmull-Rom 4-point stencil)
+  // CubicHermite (Catmull-Rom 4-point stencil): clamp tau to [0, max_delay]
+  // before floor/frac to match WGSL projection shaders.
+  const double tau_c =
+      (!std::isfinite(tau) || tau < 0.0)
+          ? 0.0
+          : std::min(tau, static_cast<double>(max_delay));
+  w.k0 = static_cast<int64_t>(std::floor(tau_c));
+  w.a = tau_c - static_cast<double>(w.k0);
   const double a2 = w.a * w.a;
   const double a3 = a2 * w.a;
   w.count = 4;

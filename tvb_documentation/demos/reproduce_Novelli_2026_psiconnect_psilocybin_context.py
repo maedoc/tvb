@@ -41,18 +41,18 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Novelli et al. (2026) | This Demo |
 # |---|---|---|
-# | Dataset | Full multimodal PsiConnect (fMRI + EEG + scales) | Compact CC0 TSVs (`ASC-11`/`EDI`/`MEQ-30` + `sub-PC001` confounds, `< 13 MB`) |
+# | Dataset | Full multimodal PsiConnect (fMRI + EEG + scales; `n = 65` enrolled, `62` complete MRI) | Compact CC0 TSVs (`ASC-11` [7/11 dims shown]/`EDI`/`MEQ-30` + `sub-PC001` confounds, `< 13 MB`) |
 # | Contexts | Rest, meditation, music, movie (`ses-01` vs `ses-02`) | Empirical `meditation`/`music`/`movie` confounds + 2D sensory-drive axis |
 # | 5-HT2A Map | External PET density map | Coarse anterior/associative anatomical proxy on TVB DK-68 (downweights `precentral`/`postcentral` motor cortex; *not* an empirical PET map) |
-# | Mechanistic Model | Empirical resource descriptor | TVB `ReducedWongWangExcInh` 2D `nb.sweep` (`Bold`, FCD KS, `compute_proxy_metastability_metric` = variance of node variances [spatial heterogeneity proxy, *not* Kuramoto order-parameter SD], `LZc`) |
+# | Mechanistic Model | Empirical resource descriptor (`TR = 0.91 s`) | TVB `ReducedWongWangExcInh` 2D `nb.sweep` (`Bold` `TR = 1.0 s` vs. empirical `0.91 s`, FCD KS, `compute_proxy_metastability_metric` = variance of node variances [spatial heterogeneity proxy, *not* Kuramoto order-parameter SD], `LZc`) |
 
 # %% [markdown]
 # ## 1. Empirical Cohort Phenotypes & Context × Session Global-Signal `LZc` (`ds006110`)
 #
-# We fetch the compact CC0 phenotype tables (`n = 65` demographics, `ses-01` vs `ses-02` `ASC-11`, `EDI`)
+# We fetch the compact CC0 phenotype tables (`n = 65` enrolled in `demographics.tsv`; `62` complete MRI cohort analyzed in the paper; `ses-01` vs `ses-02` `ASC-11`, plotting 7 of 11 dims, `EDI`)
 # and `sub-PC001` fMRIPrep confound time series across `meditation`, `music`, and `movie` runs.
 # Note the severe head-motion confound across `ses-02` contexts (`FD_med` rises `0.115 → 0.148 → 0.210 mm`, with
-# `52.3%` of TRs exceeding `FD > 0.2 mm` in `movie`), so we report both raw and `FD`-regressed global-signal `LZc`
+# `52.4%` of TRs exceeding `FD > 0.2 mm` in `movie`), so we report both raw and `FD`-regressed global-signal `LZc`
 # alongside `n = 1` caveats rather than making a causal claim.
 
 # %%
@@ -86,7 +86,7 @@ plt.show()
 #
 # Using `connectivity_68.zip` (zero-diagonal, max-normalized), we build the 16-point Cartesian product of
 # `s_5HT2A ∈ [0.0, 0.33, 0.67, 1.0]` and `ΔI_o ∈ [0.0, 0.02, 0.04, 0.06]` and run `nb.sweep` with
-# `bold_period = 1000 ms`, `seed = 42`.
+# `bold_period = 1000 ms` (`tr_s = 1.0 s`, vs. empirical fMRI `TR = 910 ms` / `0.91 s` in Methods), `seed = 42`.
 
 # %%
 conn = Connectivity.from_file("connectivity_68.zip")

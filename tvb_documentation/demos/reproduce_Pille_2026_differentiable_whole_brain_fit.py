@@ -42,13 +42,13 @@
 #
 # ## Paper vs. Demo Scale Comparison & Substitutions
 #
-# To keep every cell runnable on a single CPU in `< 90 s` total, this notebook uses shortened horizons and fewer optimization steps while running the exact same C++ `ExprVm`/BPTT code paths:
+# To keep every cell runnable on a single CPU in `~3.5–4 min` total (`222.56 s` measured), this notebook uses shortened horizons and fewer optimization steps while running the exact same C++ `ExprVm`/BPTT code paths:
 #
 # | Experiment | Paper (`TVB-Optim` GPU) | This CPU Demo | Surrogate / Discrepancy Disclosure |
 # |---|---|---|---|
-# | Fig. 2 Global RWW ($N_\theta = 2$) | $T_{\text{sim}} \approx 180$ s, $c = 1$ m/s (Table 1) | $T_{\text{sim}} = 18$ s (`dt = 4 ms`, `4,500` steps, `900` burn-in), `14×14` grid, `4` starts × `6` steps | Zero axonal delay (matching author `RWW.ipynb`, not Table 1's $c=1$ m/s); `fcd_wasserstein` MSE quantiles aligned between sweep & `FitProblem` |
+# | Fig. 2 Global RWW ($N_\theta = 2$) | $T_{\text{sim}} = 10$ min (`600 s`), $c = 1$ m/s, $\mathcal{N}(0, 0.01)$ (Table 1) | $T_{\text{sim}} = 18$ s (`dt = 4 ms`, `4,500` steps, `900` burn-in), `14×14` grid, `4` starts × `6` steps | Zero axonal delay (matching author `RWW.ipynb`, not Table 1's $c=1$ m/s); noise $\sigma = 0.003$ vs. Table 1 $\mathcal{N}(0, 0.01)$; `fcd_wasserstein` MSE quantiles aligned between sweep & `FitProblem` |
 # | Fig. 3 Regional JR ($N_\theta = 168$) | Long MEG window, Cauchy-PSD Pearson loss (Eq. 12) | `2.2` s (`dt = 1 ms`, `2,200` steps, `600` burn-in), `2` runs × `12` steps | `spectral_centroid` MSE surrogate for Eq. 12 Cauchy-PSD Pearson loss; `SubSample(10 ms)` used consistently |
-# | Fig. 4 EI-Tuning vs. AdaBelief ($N_\theta = 14{,}028$) | Long BOLD window, Eq. 2 writes $4$ Hz | `12.96` s (`dt = 4 ms`, `3,240` steps, `720` burn-in), `2` reps × `8` steps | Shared `x0 = 0.001` initial state; targets gating variable $S_e^* = 0.25$ ($\approx 5.20$ Hz steady-state $r_e$), matching `EI_Tuning.ipynb` rather than Eq. 2's $4$ Hz ($S_e^* = 0.204$) |
+# | Fig. 4 EI-Tuning vs. AdaBelief ($N_\theta = 14{,}028$) | Long BOLD window (`10 min`), $c = 3$ m/s (Table 1), Eq. 2 writes $4$ Hz | `12.96` s (`dt = 4 ms`, `3,240` steps, `720` burn-in), `2` reps × `8` steps | Zero axonal delay (vs. Table 1 $c = 3$ m/s); shared `x0 = 0.001` initial state; targets gating variable $S_e^* = 0.25$ ($\approx 5.20$ Hz steady-state $r_e$), matching `EI_Tuning.ipynb` rather than Eq. 2's $4$ Hz ($S_e^* = 0.204$) |
 # | Fig. 5 Multimodal Hopf ($N_\theta = 169$) | Long BOLD + MEG, `Difference` + $c = 3$ m/s (Table 1), Eq. 12 | `22` s (`dt = 2 ms`, `11,000` steps, `3,500` burn-in), `10` RMSProp steps | Zero-delay `Difference(a=G)` (matching `Hopf_Pareto_ParallelOpt.ipynb`, not Table 1's $c=3$ m/s); $\omega_i$ initialized at `target_f` (disclosed); `spectral_centroid` MSE surrogate for Eq. 12 |
 # | Fig. 6 Benchmarks & AD scaling | Multi-backend GPU/CPU | DK-84 `80` ms (`dt = 0.1 ms`, `σ = 10⁻⁴`), `N_θ ∈ {1, 84, 7056, 14028}` | `JR (Linear)` + `JR (Sigm.)` separated; theoretical forward-mode line |
 #
@@ -236,7 +236,7 @@ plt.show()
 # ## 7. Computational Performance & $O(1)$ Reverse-Mode AD Scaling (Paper Fig. 6a–f)
 #
 # We benchmark TVB's compiled C++ backend against Python `ReferenceBackend` across 11 model/coupling configurations on the DK-84 network (with and without axonal delays), measure parallel sweep scaling, and verify near-constant reverse-mode C++ BPTT cost from `1` to `14,028` free parameters.
-# - **Why is delayed `JR (Sigm.)` an outlier (`~1.3–1.6×`)?** While un-delayed `SigmoidalJansenRit` achieves `~10×` speedup and `JR (Linear)` gets `~4–12×`, the delayed `SigmoidalJansenRit` coupling evaluates an `exp()` nonlinearity per directed edge across the large delay ring buffer, making C++ and NumPy/vectorized Python closer in wall time on this short `80 ms` benchmark.
+# - **Why is delayed `JR (Sigm.)` an outlier (`~1.5×`)?** While un-delayed `JR (Sigm.)` achieves `~5.6×` speedup and `JR (Linear)` gets `~2.0×` (see panel `c`), the delayed `SigmoidalJansenRit` coupling evaluates an `exp()` nonlinearity per directed edge across the large delay ring buffer, making C++ and NumPy/vectorized Python closer in wall time on this short `80 ms` benchmark.
 
 # %%
 res_fig6 = p26.run_fig6_performance_benchmarks(data)

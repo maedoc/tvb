@@ -38,8 +38,25 @@ fn F(u: u32) -> f32 {
 
 const GELU_C: f32 = 0.7978845608028654;
 
+// IEEE-754 bit-level float32 classifiers (avoids naga lowering `x != x` to OpFOrdNotEqual).
+fn dl_isnan(x: f32) -> bool {
+  return (bitcast<u32>(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+fn dl_isfinite(x: f32) -> bool {
+  return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+fn dl_is_posinf(x: f32) -> bool {
+  return bitcast<u32>(x) == 0x7F800000u;
+}
+
+fn dl_is_neginf(x: f32) -> bool {
+  return bitcast<u32>(x) == 0xFF800000u;
+}
+
 fn gelu_f(x: f32) -> f32 {
-  if (x != x) {
+  if (dl_isnan(x)) {
     return x;
   }
   let u = clamp(GELU_C * (x + 0.044715 * x * x * x), -15.0, 15.0);
@@ -47,8 +64,14 @@ fn gelu_f(x: f32) -> f32 {
 }
 
 fn gelu_grad(x: f32) -> f32 {
-  if (x != x) {
+  if (dl_isnan(x)) {
     return x;
+  }
+  if (x > 10.0) {
+    return 1.0;
+  }
+  if (x < -10.0) {
+    return 0.0;
   }
   let u = clamp(GELU_C * (x + 0.044715 * x * x * x), -15.0, 15.0);
   let t = tanh(u);
@@ -56,14 +79,25 @@ fn gelu_grad(x: f32) -> f32 {
 }
 
 fn sig_f(x: f32) -> f32 {
-  if (x != x) {
+  if (dl_isnan(x)) {
     return x;
   }
-  return 1.0 / (1.0 + exp(-clamp(x, -60.0, 60.0)));
+  if (x >= 0.0) {
+    if (x > 88.0) {
+      return 1.0;
+    }
+    let z = exp(-x);
+    return 1.0 / (1.0 + z);
+  }
+  if (x < -104.0) {
+    return 0.0;
+  }
+  let z = exp(x);
+  return z / (1.0 + z);
 }
 
 fn softplus_f(x: f32) -> f32 {
-  if (x != x) {
+  if (dl_isnan(x)) {
     return x;
   }
   if (x > 20.0) {

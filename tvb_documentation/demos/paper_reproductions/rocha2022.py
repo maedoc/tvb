@@ -190,14 +190,14 @@ def _run_gh_trial(
     rng: np.random.Generator,
 ) -> Tuple[float, float, float, float, np.ndarray]:
     n = sc_mat.shape[0]
-    state = rng.integers(-1, 1, size=n, dtype=np.int8)
+    state = rng.integers(-1, 2, size=n, dtype=np.int8)
     hist = np.zeros((n_steps - burn_in, n), dtype=np.int8)
     for step in range(n_steps):
         exc = (state == 1).astype(np.float64)
         input_sum = sc_mat @ exc
         u = rng.random(n)
         next_state = np.zeros(n, dtype=np.int8)
-        next_state[(state == 0) & ((u < P_SPONT) | (input_sum >= thr))] = 1
+        next_state[(state == 0) & ((u < P_SPONT) | (input_sum > thr))] = 1
         next_state[state == 1] = -1
         next_state[(state == -1) & (u >= P_RECOV)] = -1
         state = next_state
@@ -217,7 +217,14 @@ def run_gh_sweep(
     n_trials: int = 4,
     seed: int = 42,
 ) -> Dict[str, np.ndarray]:
-    """Multi-trial 3-state Greenberg-Hastings cellular automaton matching ``DYN.f90``."""
+    """Multi-trial 3-state Greenberg-Hastings cellular automaton adapted from ``DYN.f90``.
+
+    Divergences from upstream ``DYN.f90`` (documented explicitly):
+    - Line 193: initializes states uniformly in ``{-1, 0, +1}`` rather than all-quiescent/fixed seed.
+    - Line 200: uses strict ``input_sum > thr`` instead of ``>= thr`` so ``thr == 0.0`` does not
+      excite quiescent nodes with zero active neighbors (note: low-threshold stroke SCs can still
+      exhibit a ``T_c = 0.0`` argmax boundary peak on individual subjects).
+    """
     rng = np.random.default_rng(seed)
     n = sc_mat.shape[0]
     adj_bin = ((sc_mat + sc_mat.T) > 0.0).astype(np.int8)
@@ -271,11 +278,17 @@ def summarize_cohort_gh(
         s1_all[idx] = res["S1"]
         s2_all[idx] = res["S2"]
         tc_all[idx] = float(res["tc"])
+    s1_mean = s1_all.mean(axis=0)
+    s2_mean = s2_all.mean(axis=0)
+    nonzero = tc_all > 0.0
     return {
-        "S1_mean": s1_all.mean(axis=0),
-        "S2_mean": s2_all.mean(axis=0),
+        "S1_mean": s1_mean,
+        "S2_mean": s2_mean,
         "S2_std": s2_all.std(axis=0),
         "tc_vals": tc_all,
+        "tc_s2_mean": float(t_vals[int(np.argmax(s2_mean))]),
+        "tc_interior_mean": float(tc_all[nonzero].mean()) if np.any(nonzero) else float("nan"),
+        "n_tc_zero": int(np.sum(~nonzero)),
     }
 
 
@@ -329,13 +342,13 @@ def plot_gh_criticality(
     if np.any(ref_data["ref_ctrl_s2"] > 0):
         ax_r.plot(ref_data["ref_t"], ref_data["ref_ctrl_s2"], color="#c53030", ls=":", lw=1.6, label="S2 (published ctrl)")
     axes[0].axvline(gh_tpl["tc"], color="#718096", ls="--", lw=1.2)
-    axes[0].set_title(rf"Single Template GH (400 steps; $T_c$ = {gh_tpl['tc']:.3f})")
+    axes[0].set_title(rf"Single Template GH (800 steps, 4 trials; $T_c$ = {gh_tpl['tc']:.3f})")
     axes[0].set_xlabel("Activation threshold T")
     axes[0].set_ylabel("Largest cluster S1")
     ax_r.set_ylabel("2nd-largest cluster S2", color="#c53030")
     h1, l1 = axes[0].get_legend_handles_labels()
     h2, l2 = ax_r.get_legend_handles_labels()
-    axes[0].legend(h1 + h2, l1 + l2, loc="upper right", fontsize=7.5)
+    axes[0].legend(h1 + h2, l1 + l2, loc="lower left", fontsize=7.5, framealpha=0.9)
 
     n_pat = len(pat_3mo_coh["tc_vals"])
     axes[1].plot(t, ctrl_coh["S2_mean"], color="#2b6cb0", lw=2.0, label="Controls t1 (con_3)")
@@ -357,7 +370,7 @@ def plot_gh_criticality(
     axes[2].set_ylabel("Mean S2 cluster size")
 
     fig.suptitle(
-        "Rocha et al. (2022) — Greenberg–Hastings Criticality (Template/n=6, 400 steps vs. Published N=24, 2000 steps)",
+        "Rocha et al. (2022) — Greenberg–Hastings Criticality (Template 800 / Cohort 400 steps vs. Published N=24, 2000 steps)",
         fontsize=11.5,
         fontweight="bold",
     )

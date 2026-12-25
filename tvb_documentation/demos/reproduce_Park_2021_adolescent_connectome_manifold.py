@@ -26,7 +26,9 @@
 # 1. **Normalized-angle diffusion-map embedding**: Given the symmetric Schaefer-200 structural connectome $W$,
 #    we form the normalized-angle affinity $A_{ij} = 1 - \arccos(\hat{w}_i \cdot \hat{w}_j) / \pi$, apply
 #    symmetric anisotropic normalization ($\alpha = 0.5$), and embed parcels into the top non-trivial
-#    eigenvectors scaled by $\lambda_k^{0.5}$.
+#    eigenvectors scaled by $\lambda_k^{0.5}$ (note: demo sets `t_diff = 0.5`, whereas Park et al. Methods specify `t = 0`,
+#    i.e., BrainSpace multi-scale $\lambda_k/(1-\lambda_k)$; because $\lambda_{1\dots 5} \in [0.016, 0.026]$, both yield
+#    nearly identical alignment, $G_1$ $r = 0.400$ vs. $0.434$, and preserve $r(\mathrm{SC\_deg}, \mathrm{ecc}) \approx +0.42$).
 # 2. **Manifold eccentricity (`ManEccen.m`)**: For each parcel $i$ across the first $K = 3$ gradients,
 #    $$e_i = \left\| \mathbf{g}_i - \frac{1}{N} \sum_{j=1}^{N} \mathbf{g}_j \right\|_2.$$
 # 3. **Whole-brain TVB dynamics**: On the exact 200-parcel connectome we simulate
@@ -37,8 +39,8 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Park et al. (2021) | This Demo |
 # |---|---|---|
-# | Cohort / SC | Longitudinal NSPN (ages 14–24, controlled-access) + group scaffold | Open `MICA-MNI/micaopen` `data.mat` (40.8 KB): `SC_group (200×200)`, `SC_sctx (200×14)`, `gm_ind (200×5)` |
-# | Manifold geometry | BrainSpace diffusion-map gradients, `ManEccen.m`, `WeightedMan.m`, `WiringDist.m` | Exact NumPy/SciPy ports verified via Procrustes alignment against `gm_ind` |
+# | Cohort / SC | Longitudinal NSPN (ages 14–25 baseline / 15–26 follow-up, `n = 208`, controlled-access) + group scaffold | Open `MICA-MNI/micaopen` `data.mat` (40.8 KB): `SC_group (200×200)`, `SC_sctx (200×14)`, `gm_ind (200×5)` |
+# | Manifold geometry | BrainSpace diffusion-map gradients (`α = 0.5, t = 0`), `ManEccen.m`, `WeightedMan.m`, `WiringDist.m` | Exact NumPy/SciPy ports (`t_diff = 0.5` disclosed vs. `t = 0`; `WeightedMan` collapses 3 axes via `.mean()`) verified via Procrustes alignment against `gm_ind` |
 # | Adolescent trajectory | Individual longitudinal age regression | Controlled maturation perturbation of long-range high-eccentricity edges conserving total SC |
 # | TVB extension | Structural connectome analysis | 200-node `ReducedWongWangExcInh` + `balance_fic_analytical` + `Bold` (`nb.sweep`, 20 s burn-in trimmed) + scalar leaky Lyapunov sweep (`build_linear_leaky_jacobian`; note `SC_group` degree correlates `+0.416` with `ecc_dm0`, inverting SC–FC hierarchy vs. empirical NSPN) |
 
@@ -46,7 +48,7 @@
 # ## 1. Empirical Schaefer-200 Structural Connectome & Manifold Geometry
 #
 # We download and cache `manifold_features/data.mat`, compute the normalized-angle diffusion-map
-# embedding, align it orthogonally to `gm_ind`, and evaluate `ManEccen` and `WeightedMan` across
+# embedding (`t_diff = 0.5`, disclosed vs. Methods `t = 0`), align it orthogonally to `gm_ind`, and evaluate `ManEccen` and `WeightedMan` (collapsing the 3 weighted axes via `.mean()`) across
 # the 14 subcortical structures in `SC_sctx`.
 
 # %%

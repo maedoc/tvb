@@ -91,8 +91,8 @@ def _fallback_posterior_params() -> Dict[str, object]:
             [5.93, 0.0, 0.0, 0.0, 0.0, 0.0],
             [0.0, 4.53, 0.0, 1.71, 0.0, 0.0],
             [2.91, 0.0, 2.00, 0.0, 0.0, 0.0],
-            [0.0, 6.97, 2.00, 4.43, 0.0, 0.0],
-            [7.36, 0.0, 0.0, 0.0, 5.24, 0.0],
+            [0.0, 6.97, 0.0, 4.43, 0.0, 0.0],
+            [14.71, 0.0, 0.0, 0.0, 5.24, 0.0],
         ],
         dtype=np.float64,
     )
@@ -114,7 +114,7 @@ def _fallback_posterior_params() -> Dict[str, object]:
     ]
     rz_ext = np.array([2.118, 0.748, 0.615, 0.685, 0.370, 0.442], dtype=np.float64)
     rz_int = [
-        np.array([0.610, 0.489, 1.416, 0.150]),
+        np.array([0.610, 0.489, 0.110, 1.337]),
         np.array([1.347]),
         np.array([0.573]),
         np.array([]),
@@ -251,14 +251,14 @@ def _build_cbgt_subnet(
     if idx == 0:
         mdl = build_mmc_expr_model(params, stim_amp=stim_amp)
         ns = noise_scale * c_gain[idx] * 50.0
-        nsig = np.array([0.0, ns, 0.0, 0.0, 0.0, 0.0, 0.0, ns])
+        nsig = np.array([0.0, ns, 0.0, 0.0, 0.0, 0.0, 0.0, ns], dtype=np.float64)[:, None, None]
     else:
         g_arr = params["g_ms"][idx]
         r_arr = params["rz_int"][idx]
         g_self = float(g_arr[0]) if len(g_arr) else 0.0
         r_self = float(r_arr[0]) if len(r_arr) else 0.67
         mdl = build_bg_pop_expr_model(name, float(params["t_ms"][idx][0]), g_self, r_self)
-        nsig = np.array([0.0, noise_scale * c_gain[idx] * 50.0])
+        nsig = np.array([0.0, noise_scale * c_gain[idx] * 50.0], dtype=np.float64)[:, None, None]
     scheme = integrators.HeunStochastic(
         dt=dt_ms,
         noise=noise.Additive(nsig=nsig, random_stream=np.random.RandomState(seed + idx)),
@@ -436,7 +436,8 @@ def _simulate_cbgt_euler_with_stim(
     stim_amp: float = 0.0,
     noise_scale: float = 0.03,
     seed: int = 42,
-) -> Dict[str, np.ndarray]:
+    return_fs: bool = False,
+):
     """Fast closed-loop CBGT Euler integrator mirroring ``BAA_sim_phaseLockedStim.m``."""
     rng = np.random.default_rng(seed)
     a_ms = np.asarray(params["a_ms"], dtype=np.float64).copy()
@@ -470,6 +471,15 @@ def _simulate_cbgt_euler_with_stim(
     omega_beta = 2.0 * np.pi * 20.0
     stim_mmc = 0.0
     warmup_steps = int(0.300 / dt_s)
+    # Eq. (6) burst-gated closed-loop stimulation: 2 s baseline envelope calibration (75th pct),
+    # 500 ms stim bursts, 500 ms refractory, and 25 ms phase re-anchor with 18 Hz forward prediction.
+    cal_end = buf + int(2.0 / dt_s)
+    env_hist: List[float] = []
+    burst_thresh = np.inf
+    on_left = 0
+    ref_left = 0
+    hold_n = max(1, int(round(0.025 / dt_s)))
+    phase_pred = 0.0
 
     for k in range(buf, buf + nt - 1):
         val_bp = x[12, k]
@@ -479,10 +489,33 @@ def _simulate_cbgt_euler_with_stim(
             val_bp = b0 * v_bp + b1 * zf_bp[s_i, 0] + b2 * zf_bp[s_i, 1]
             zf_bp[s_i, 1] = zf_bp[s_i, 0]
             zf_bp[s_i, 0] = v_bp
-        if target_phase is not None and k > buf + warmup_steps:
-            dy_bp = (val_bp - y_bp_prev2) / (2.0 * dt_s)
-            phase_now = float(np.arctan2(-dy_bp / omega_beta, val_bp))
-            stim_mmc = (stim_amp * 1000.0) * float(np.cos(phase_now - target_phase))
+        dy_bp = (val_bp - y_bp_prev2) / (2.0 * dt_s)
+        env_now = float(np.hypot(val_bp, dy_bp / omega_beta))
+        phase_now = float(np.arctan2(-dy_bp / omega_beta, val_bp))
+        if target_phase is not None:
+            if warmup_steps + buf < k < cal_end:
+                env_hist.append(env_now)
+            elif k == cal_end and env_hist:
+                burst_thresh = float(np.percentile(env_hist, 75))
+                phase_pred = phase_now
+            elif k > cal_end:
+                if (k - cal_end) % hold_n == 0:
+                    phase_pred = phase_now
+                else:
+                    phase_pred += 2.0 * np.pi * 18.0 * dt_s
+                if on_left > 0:
+                    stim_mmc = (stim_amp * 1000.0) * float(np.sin(phase_pred + target_phase))
+                    on_left -= 1
+                    if on_left == 0:
+                        ref_left = int(0.500 / dt_s)
+                elif ref_left > 0:
+                    stim_mmc = 0.0
+                    ref_left -= 1
+                elif env_now > burst_thresh:
+                    on_left = int(0.500 / dt_s) - 1
+                    stim_mmc = (stim_amp * 1000.0) * float(np.sin(phase_pred + target_phase))
+                else:
+                    stim_mmc = 0.0
         y_bp_prev2 = y_bp_prev
         y_bp_prev = val_bp
         u = _cbgt_extrinsic_drive(x, k, a_s, lag, rz_ext, eff)
@@ -490,23 +523,35 @@ def _simulate_cbgt_euler_with_stim(
         # Inject noise into velocity slots matching mosaic (MMC mp/dp + all BG/THAL w slots)
         for slot, gi in ((1, 0), (7, 0), (9, 1), (11, 2), (13, 3), (15, 4), (17, 5)):
             x[slot, k + 1] += dw_noise[k, gi]
-    return {name: x[eff[i], buf::2] for i, name in enumerate(REGION_NAMES)}
+    stride = max(1, int(round(0.001 / dt_s)))
+    fs_hz = 1.0 / (dt_s * stride)
+    traces = {name: x[eff[i], buf::stride] for i, name in enumerate(REGION_NAMES)}
+    return (traces, fs_hz) if return_fs else traces
 
 
 def run_pathway_modulation_sweep(
-    params: Dict[str, object], hd_vals: np.ndarray, ps_vals: np.ndarray, seed: int = 42
+    params: Dict[str, object],
+    hd_vals: np.ndarray,
+    ps_vals: np.ndarray,
+    seed: int = 42,
+    n_seeds: int = 3,
 ) -> Dict[str, np.ndarray]:
-    """Sweep hyperdirect (``MMC->STN``) x pallidosubthalamic (``GPe->STN``) weights."""
+    """Sweep hyperdirect (``MMC->STN``) x pallidosubthalamic (``GPe->STN``) weights (multi-seed avg)."""
     beta_pow = np.zeros((len(ps_vals), len(hd_vals)), dtype=np.float64)
     beta_coh = np.zeros_like(beta_pow)
+    seeds = [seed + 17 * k for k in range(max(1, int(n_seeds)))]
     for i, ps in enumerate(ps_vals):
         for j, hd in enumerate(hd_vals):
-            tr = _simulate_cbgt_euler_with_stim(
-                params, t_end_s=3.5, hd_scale=float(hd), ps_scale=float(ps), seed=seed
-            )
-            sm = compute_cbgt_spectral_summary(tr, fs_hz=1000.0, burn_samples=1000)
-            beta_pow[i, j] = sm["stn_beta_pow"]
-            beta_coh[i, j] = sm["beta_coh"]
+            bp_runs, bc_runs = [], []
+            for sd in seeds:
+                tr, fs_hz = _simulate_cbgt_euler_with_stim(
+                    params, t_end_s=3.5, hd_scale=float(hd), ps_scale=float(ps), seed=sd, return_fs=True
+                )
+                sm = compute_cbgt_spectral_summary(tr, fs_hz=fs_hz, burn_samples=int(round(fs_hz)))
+                bp_runs.append(sm["stn_beta_pow"])
+                bc_runs.append(sm["beta_coh"])
+            beta_pow[i, j] = float(np.mean(bp_runs))
+            beta_coh[i, j] = float(np.mean(bc_runs))
     return {"hd_vals": hd_vals, "ps_vals": ps_vals, "beta_pow": beta_pow, "beta_coh": beta_coh}
 
 
@@ -515,30 +560,44 @@ def run_phase_locked_stim_sweep(
     n_phases: int = 8,
     stim_amp: float = 0.002,
     seed: int = 42,
+    n_seeds: int = 4,
 ) -> Dict[str, np.ndarray]:
-    """Run closed-loop MMC stimulation locked to sensed STN beta phase."""
-    base_tr = _simulate_cbgt_euler_with_stim(params, t_end_s=4.0, target_phase=None, seed=seed)
-    base_sm = compute_cbgt_spectral_summary(base_tr, fs_hz=1000.0, burn_samples=1000)
+    """Run closed-loop MMC stimulation locked to sensed STN beta phase averaged across seeds."""
+    seeds = [seed + 17 * k for k in range(max(1, int(n_seeds)))]
+    base_sms = []
+    for sd in seeds:
+        base_tr, fs_hz = _simulate_cbgt_euler_with_stim(
+            params, t_end_s=8.0, target_phase=None, seed=sd, return_fs=True
+        )
+        base_sms.append(compute_cbgt_spectral_summary(base_tr, fs_hz=fs_hz, burn_samples=int(round(2.0 * fs_hz))))
+    base_beta_pow = float(np.mean([s["stn_beta_pow"] for s in base_sms]))
+    base_beta_coh = float(np.mean([s["beta_coh"] for s in base_sms]))
+    base_psd = np.mean([s["psd_stn"] for s in base_sms], axis=0)
+    freqs = base_sms[0]["freqs"]
+
     phases = np.linspace(0.0, 2.0 * np.pi, n_phases, endpoint=False)
     rel_beta = np.zeros(n_phases, dtype=np.float64)
     coh_vals = np.zeros(n_phases, dtype=np.float64)
     psds = []
     for i, ph in enumerate(phases):
-        tr = _simulate_cbgt_euler_with_stim(
-            params, t_end_s=4.0, target_phase=float(ph), stim_amp=stim_amp, seed=seed
-        )
-        sm = compute_cbgt_spectral_summary(tr, fs_hz=1000.0, burn_samples=1000)
-        rel_beta[i] = sm["stn_beta_pow"] / (base_sm["stn_beta_pow"] + 1e-18)
-        coh_vals[i] = sm["beta_coh"]
-        psds.append(sm["psd_stn"])
+        sms = []
+        for sd in seeds:
+            tr, fs_hz = _simulate_cbgt_euler_with_stim(
+                params, t_end_s=8.0, target_phase=float(ph), stim_amp=stim_amp, seed=sd, return_fs=True
+            )
+            sms.append(compute_cbgt_spectral_summary(tr, fs_hz=fs_hz, burn_samples=int(round(2.0 * fs_hz))))
+        rel_beta[i] = float(np.mean([s["stn_beta_pow"] for s in sms])) / (base_beta_pow + 1e-18)
+        coh_vals[i] = float(np.mean([s["beta_coh"] for s in sms]))
+        psds.append(np.mean([s["psd_stn"] for s in sms], axis=0))
     return {
         "phases": phases,
         "rel_beta": rel_beta,
         "beta_coh": coh_vals,
-        "base_beta_coh": np.array([base_sm["beta_coh"]]),
-        "freqs": base_sm["freqs"],
-        "base_psd": base_sm["psd_stn"],
+        "base_beta_coh": np.array([base_beta_coh]),
+        "freqs": freqs,
+        "base_psd": base_psd,
         "psds": np.asarray(psds, dtype=np.float64),
+        "n_seeds": np.array([len(seeds)]),
     }
 
 

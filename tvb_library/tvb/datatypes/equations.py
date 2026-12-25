@@ -99,8 +99,14 @@ class Equation(HasTraits):
         NOTE: The symbol from the equation which varies should be named: var
         Returns the series data needed for plotting this equation.
         """
+        if min_range == max_range:
+            var = numpy.array([[min_range]], dtype=numpy.float64)
+            y = self.evaluate(var)
+            return list(zip(var.flat, y.flat)), False
         if step is None:
             step = float(max_range - min_range) / DEFAULT_PLOT_GRANULARITY
+        if step == 0.0:
+            raise ValueError("step must be non-zero when min_range != max_range")
 
         var = numpy.arange(min_range, max_range+step, step)
         var = var[numpy.newaxis, :]
@@ -336,6 +342,44 @@ class Alpha(TemporalApplicableEquation):
         label="Alpha Parameters",
         default=lambda: {"onset": 0.5, "alpha": 13.0, "beta": 42.0})
 
+    def evaluate(self, var):
+        alpha = float(self.parameters["alpha"])
+        beta = float(self.parameters["beta"])
+        onset = float(self.parameters["onset"])
+        scalar_in = numpy.ndim(var) == 0
+        x = numpy.asarray(var, dtype=numpy.float64)
+        dt = x - onset
+        nan_mask = numpy.isnan(dt) | numpy.isnan(alpha) | numpy.isnan(beta)
+        diff = beta - alpha
+        scale = max(abs(alpha), abs(beta))
+        if diff == 0.0 or (scale > 0.0 and abs(diff) <= 1e-9 * scale):
+            finite_pos = numpy.isfinite(dt) & (dt > 0.0)
+            dt_safe = numpy.where(finite_pos, dt, 0.0)
+            if diff == 0.0:
+                with numpy.errstate(over="ignore", invalid="ignore"):
+                    val = (alpha * alpha) * dt_safe * numpy.exp(-alpha * dt_safe)
+            else:
+                with numpy.errstate(over="ignore", invalid="ignore"):
+                    val = (
+                        (alpha * beta)
+                        * numpy.exp(-alpha * dt_safe)
+                        * (-numpy.expm1(-diff * dt_safe) / diff)
+                    )
+            out = numpy.where(finite_pos, val, 0.0)
+            inf_pos = numpy.isposinf(dt)
+            if numpy.any(inf_pos):
+                if (alpha > 0.0 and beta > 0.0) or alpha == 0.0 or beta == 0.0:
+                    inf_val = 0.0
+                else:
+                    inf_val = numpy.copysign(numpy.inf, alpha * beta)
+                out = numpy.where(inf_pos, inf_val, out)
+            out = numpy.where(nan_mask, numpy.nan, out)
+            return out.item() if scalar_in else out
+        res = super().evaluate(var)
+        if scalar_in and not numpy.isscalar(res):
+            return numpy.asarray(res, dtype=numpy.float64).item()
+        return res
+
 
 class PulseTrain(TemporalApplicableEquation):
     """
@@ -412,19 +456,26 @@ class Gamma(HRFKernelEquation):
         Generate a discrete representation of the equation for the space
         represented by ``var``.
 
-        .. note: numexpr doesn't support factorial yet
+        .. note: numexpr doesn't support gamma function
 
         """
-
-        # compute the factorial
-        n = int(self.parameters["n"])
-        product = 1
-        for i in range(n - 1):
-            product *= i + 1
-
-        self.parameters["factorial"] = product
-        _pattern = super().evaluate(var)
-        return (_pattern / numpy.max(_pattern)) * self.parameters["a"]
+        params = dict(self.parameters)
+        params["factorial"] = float(sp_gamma(float(params["n"])))
+        ns = {"var": var}
+        ns.update(params)
+        _pattern = numpy.asarray(RefBase.evaluate(self.equation, ns), dtype=numpy.float64)
+        nan_mask = numpy.isnan(_pattern)
+        finite_mask = numpy.isfinite(_pattern)
+        if not numpy.any(finite_mask):
+            out = numpy.where(nan_mask, numpy.nan, 0.0)
+            return out.item() if numpy.ndim(var) == 0 else out
+        pmax = numpy.max(_pattern[finite_mask])
+        if pmax == 0.0:
+            out = numpy.where(nan_mask, numpy.nan, 0.0)
+            return out.item() if numpy.ndim(var) == 0 else out
+        with numpy.errstate(invalid="ignore"):
+            out = (_pattern / pmax) * params["a"]
+        return out.item() if numpy.ndim(var) == 0 else out
 
 
 class DoubleExponential(HRFKernelEquation):
@@ -469,8 +520,19 @@ class DoubleExponential(HRFKernelEquation):
         Generate a discrete representation of the equation for the space
         represented by ``var``.
         """
-        _pattern = super().evaluate(var)
-        return (_pattern / numpy.max(_pattern)) * self.parameters["a"]
+        _pattern = numpy.asarray(super().evaluate(var), dtype=numpy.float64)
+        nan_mask = numpy.isnan(_pattern)
+        finite_mask = numpy.isfinite(_pattern)
+        if not numpy.any(finite_mask):
+            out = numpy.where(nan_mask, numpy.nan, 0.0)
+            return out.item() if numpy.ndim(var) == 0 else out
+        pmax = numpy.max(_pattern[finite_mask])
+        if pmax == 0.0:
+            out = numpy.where(nan_mask, numpy.nan, 0.0)
+            return out.item() if numpy.ndim(var) == 0 else out
+        with numpy.errstate(invalid="ignore"):
+            out = (_pattern / pmax) * self.parameters["a"]
+        return out.item() if numpy.ndim(var) == 0 else out
 
 
 class FirstOrderVolterra(HRFKernelEquation):
@@ -511,6 +573,50 @@ class FirstOrderVolterra(HRFKernelEquation):
         field_type=dict,
         label="Mixture of Gammas Parameters",
         default=lambda: {"tau_s": 0.8, "tau_f": 0.4, "k_1": 5.6, "V_0": 0.02})
+
+    def evaluate(self, var):
+        """
+        Evaluate the First Order Volterra kernel with causal support
+        (``var < 0 -> 0``) and all three discriminant branches (underdamped,
+        critically damped, overdamped), matching C++ ``tvb_equations.hpp``.
+        """
+        scalar_in = numpy.ndim(var) == 0
+        x = numpy.asarray(var, dtype=numpy.float64)
+        tau_s = float(self.parameters["tau_s"])
+        tau_f = float(self.parameters["tau_f"])
+        nan_mask = numpy.isnan(x)
+        if (
+            not numpy.isfinite(tau_s)
+            or not numpy.isfinite(tau_f)
+            or tau_s <= 0.0
+            or tau_f <= 0.0
+        ):
+            out = numpy.where(nan_mask, numpy.nan, 0.0)
+            return out.item() if scalar_in else out
+
+        valid = numpy.isfinite(x) & (x >= 0.0)
+        xs = numpy.where(valid, x, 0.0)
+        disc = 1.0 / tau_f - 1.0 / (4.0 * tau_s * tau_s)
+        decay = (1.0 / 3.0) * numpy.exp(-0.5 * (xs / tau_s))
+        if abs(disc) < 1e-24:
+            y = decay * xs
+        elif disc < 0.0:
+            # Overdamped regime: sin(i*beta*x)/(i*beta) = sinh(beta*x)/beta,
+            # evaluated in overflow-safe form since beta < 1/(2*tau_s).
+            beta = numpy.sqrt(-disc)
+            half_inv_tau_s = 0.5 / tau_s
+            y = (1.0 / (6.0 * beta)) * (
+                numpy.exp((beta - half_inv_tau_s) * xs)
+                - numpy.exp((-beta - half_inv_tau_s) * xs)
+            )
+        else:
+            omega = numpy.sqrt(disc)
+            if abs(omega) < 1e-12:
+                y = decay * xs
+            else:
+                y = decay * (numpy.sin(omega * xs) / omega)
+        out = numpy.where(nan_mask, numpy.nan, numpy.where(valid, y, 0.0))
+        return out.item() if scalar_in else out
 
 
 class MixtureOfGammas(HRFKernelEquation):
@@ -562,7 +668,7 @@ class MixtureOfGammas(HRFKernelEquation):
 
     equation = Final(
         label="Mixture of Gammas",
-        default="(l * var)**(a_1-1) * exp(-l*var) / gamma_a_1 - c * (l*var)**(a_2-1) * exp(-l*var) / gamma_a_2",
+        default="l * (l * var)**(a_1-1) * exp(-l*var) / gamma_a_1 - c * l * (l*var)**(a_2-1) * exp(-l*var) / gamma_a_2",
         doc=""":math:`\\frac{\\lambda \\,t^{a_{1} - 1} \\,\\, \\exp^{-\\lambda \\,t}}{\\Gamma(a_{1})}
         - 0.5 \\frac{\\lambda \\,t^{a_{2} - 1} \\,\\, \\exp^{-\\lambda \\,t}}{\\Gamma(a_{2})}`.""")
 
@@ -578,8 +684,9 @@ class MixtureOfGammas(HRFKernelEquation):
 
         .. note: numexpr doesn't support gamma function
         """
-        # get gamma functions
-        self.parameters["gamma_a_1"] = sp_gamma(self.parameters["a_1"])
-        self.parameters["gamma_a_2"] = sp_gamma(self.parameters["a_2"])
-
-        return super().evaluate(var)
+        params = dict(self.parameters)
+        params["gamma_a_1"] = float(sp_gamma(float(params["a_1"])))
+        params["gamma_a_2"] = float(sp_gamma(float(params["a_2"])))
+        ns = {"var": var}
+        ns.update(params)
+        return RefBase.evaluate(self.equation, ns)

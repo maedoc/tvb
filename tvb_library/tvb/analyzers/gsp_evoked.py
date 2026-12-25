@@ -36,11 +36,18 @@ import numpy as np
 
 
 def _graph_laplacian(sc: np.ndarray, normalized: bool) -> np.ndarray:
-    deg = sc.sum(axis=1)
+    if not np.all(np.isfinite(sc)):
+        return np.full(sc.shape, np.nan, dtype=np.float64)
     if not normalized:
+        deg = sc.sum(axis=1)
         return np.diag(deg) - sc
+    sc_max = float(np.max(np.abs(sc))) if sc.size else 0.0
+    if sc_max == 0.0:
+        return np.eye(sc.shape[0], dtype=np.float64)
+    sc_work = sc / sc_max
+    deg = sc_work.sum(axis=1)
     inv_sqrt = np.where(deg > 1e-15, 1.0 / np.sqrt(np.maximum(deg, 1e-15)), 0.0)
-    return np.eye(sc.shape[0], dtype=np.float64) - (inv_sqrt[:, None] * sc * inv_sqrt[None, :])
+    return np.eye(sc.shape[0], dtype=np.float64) - (inv_sqrt[:, None] * sc_work * inv_sqrt[None, :])
 
 
 def compute_structural_decoupling_index(
@@ -63,6 +70,10 @@ def compute_structural_decoupling_index(
     ts = np.asarray(timeseries, dtype=np.float64)
     if sc.ndim != 2 or sc.shape[0] != sc.shape[1]:
         raise ValueError("sc_weights must be a square 2D array")
+    if sc.shape[0] < 2:
+        raise ValueError(
+            f"sc_weights must have at least 2 nodes to compute SDI, got shape {sc.shape}."
+        )
     if ts.ndim != 2:
         raise ValueError("timeseries must be a 2D array")
     sc_sym = 0.5 * (np.maximum(sc, 0.0) + np.maximum(sc.T, 0.0))
@@ -72,23 +83,83 @@ def compute_structural_decoupling_index(
         raise ValueError(
             f"timeseries node dimension {x_nt.shape[0]} does not match sc_weights {sc_sym.shape[0]}"
         )
-    x_nt = x_nt - np.mean(x_nt, axis=1, keepdims=True)
+    n_nodes = sc_sym.shape[0]
+    if not np.all(np.isfinite(sc)):
+        nans = lambda: np.full(n_nodes, np.nan, dtype=np.float64)
+        return {
+            "sdi": nans(),
+            "low_norm": nans(),
+            "high_norm": nans(),
+            "eigvals": nans(),
+            "psd": nans(),
+            "cutoff_idx": np.array(0, dtype=np.int64),
+        }
     lap = _graph_laplacian(sc_sym, normalized_laplacian)
     eigvals, eigvecs = np.linalg.eigh(lap)
-    coeffs = eigvecs.T @ x_nt
-    psd = np.mean(coeffs ** 2, axis=1)
-    total = float(np.sum(psd))
-    if total <= 1e-18:
+    if not np.all(np.isfinite(x_nt)):
+        nans = lambda: np.full(n_nodes, np.nan, dtype=np.float64)
+        return {
+            "sdi": nans(),
+            "low_norm": nans(),
+            "high_norm": nans(),
+            "eigvals": eigvals,
+            "psd": nans(),
+            "cutoff_idx": np.array(0, dtype=np.int64),
+        }
+    raw_scale = float(np.max(np.abs(x_nt)))
+    if raw_scale == 0.0:
+        zeros = lambda: np.zeros(n_nodes, dtype=np.float64)
+        return {
+            "sdi": zeros(),
+            "low_norm": zeros(),
+            "high_norm": zeros(),
+            "eigvals": eigvals,
+            "psd": zeros(),
+            "cutoff_idx": np.array(0, dtype=np.int64),
+        }
+    x_nt = x_nt - np.mean(x_nt, axis=1, keepdims=True)
+    x_scale = float(np.max(np.abs(x_nt)))
+    if not np.isfinite(x_scale):
+        nans = lambda: np.full(n_nodes, np.nan, dtype=np.float64)
+        return {
+            "sdi": nans(),
+            "low_norm": nans(),
+            "high_norm": nans(),
+            "eigvals": eigvals,
+            "psd": nans(),
+            "cutoff_idx": np.array(0, dtype=np.int64),
+        }
+    if x_scale <= 1e-14 * raw_scale:
+        zeros = lambda: np.zeros(n_nodes, dtype=np.float64)
+        return {
+            "sdi": zeros(),
+            "low_norm": zeros(),
+            "high_norm": zeros(),
+            "eigvals": eigvals,
+            "psd": zeros(),
+            "cutoff_idx": np.array(0, dtype=np.int64),
+        }
+    x_work = x_nt / x_scale
+    coeffs = eigvecs.T @ x_work
+    psd_work = np.mean(coeffs ** 2, axis=1)
+    total = float(np.sum(psd_work))
+    if total <= 0.0:
         zeros = np.zeros(sc_sym.shape[0], dtype=np.float64)
+        with np.errstate(over="ignore", invalid="ignore"):
+            psd = (psd_work * x_scale) * x_scale
         return {"sdi": zeros, "low_norm": zeros, "high_norm": zeros, "eigvals": eigvals, "psd": psd, "cutoff_idx": np.array(0)}
-    cum = np.cumsum(psd) / total
+    cum = np.cumsum(psd_work) / total
     cut = int(np.searchsorted(cum, 0.5)) + 1
     cut = min(max(1, cut), sc_sym.shape[0] - 1)
     x_low = eigvecs[:, :cut] @ coeffs[:cut, :]
     x_high = eigvecs[:, cut:] @ coeffs[cut:, :]
-    low_norm = np.linalg.norm(x_low, axis=1)
-    high_norm = np.linalg.norm(x_high, axis=1)
-    sdi = high_norm / np.maximum(low_norm, 1e-12)
+    low_norm_w = np.linalg.norm(x_low, axis=1)
+    high_norm_w = np.linalg.norm(x_high, axis=1)
+    sdi = high_norm_w / np.maximum(low_norm_w, 1e-12)
+    low_norm = low_norm_w * x_scale
+    high_norm = high_norm_w * x_scale
+    with np.errstate(over="ignore", invalid="ignore"):
+        psd = (psd_work * x_scale) * x_scale
     return {
         "sdi": sdi,
         "low_norm": low_norm,
@@ -142,7 +213,8 @@ def extract_ccep_n1_latency(
     base = arr[:, b_mask, :]
     mu = np.mean(base, axis=1, keepdims=True)
     raw_sd = np.std(base, axis=1, keepdims=True)
-    flat_base = raw_sd <= 1e-9
+    base_scale = np.max(np.abs(base), axis=1, keepdims=True)
+    flat_base = raw_sd <= np.maximum(np.finfo(np.float64).tiny, 1e-12 * base_scale)
     sd = np.where(flat_base, 1.0, raw_sd)
     z = np.where(flat_base, 0.0, (arr - mu) / sd)
     z_n1 = z[:, n1_mask, :]

@@ -50,6 +50,25 @@ inline std::vector<uint8_t> build_discrete_param_mask(
   return is_disc;
 }
 
+template <typename Scalar>
+inline void eval_model_ad_at_time(
+    int model_id, int n_node, int n_modes, int n_parm, int n_cvar,
+    const Scalar *x, const Scalar *c, const Scalar *p, const Scalar *derived,
+    const Scalar *lc, Scalar *dx, const tvb::models::ExprProgram *expr_prog,
+    int n_lc, double t_ms) {
+  if (expr_prog != nullptr) {
+    for (int j = 0; j < n_node; ++j) {
+      for (int m = 0; m < n_modes; ++m) {
+        expr_prog->eval_scalar<Scalar>(dx, x, j, m, n_node, n_modes, c, p,
+                                       n_parm, lc, n_cvar, n_lc, t_ms);
+      }
+    }
+    return;
+  }
+  eval_model_ad<Scalar>(model_id, n_node, n_modes, n_parm, n_cvar, x, c, p,
+                        derived, lc, dx, expr_prog, n_lc);
+}
+
 }  // namespace detail
 
 /// @addtogroup tvb_models
@@ -101,6 +120,7 @@ struct ModelJacobianResult {
 /// @param rs_nu `ReducedSet*` inhibitory quadrature grid count (`>= 2`).
 /// @param rs_nv `ReducedSet*` excitatory quadrature grid count (`>= 2`).
 /// @param rs_corrected_d_p Whether `ReducedSetHindmarshRose` uses corrected `d_i`/`p_i` quadrature.
+/// @param t_ms Simulation time in milliseconds for `Op::Time`/`Op::TimeMod` `ExprProgram` models.
 /// @return @ref ModelJacobianResult containing primal `dx` and requested Jacobian tensors.
 /// @throws std::invalid_argument If `derived` is non-null but smaller than required.
 template <typename Scalar>
@@ -111,7 +131,7 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
     bool want_c, bool want_p, bool want_lc,
     const std::vector<std::string> *parm_names = nullptr,
     bool include_derived_jac = true, int rs_nu = 1500, int rs_nv = 1500,
-    bool rs_corrected_d_p = true) {
+    bool rs_corrected_d_p = true, double t_ms = 0.0) {
   constexpr int K = 8;
   using D = Dual<Scalar, K>;
 
@@ -125,6 +145,16 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
     throw std::invalid_argument(
         "compute_model_jacobians: derived array smaller than required size (" +
         std::to_string(derived_size) + " < " + std::to_string(exp_drv) + ")");
+  }
+  const bool rs_grid_ok =
+      (n_modes > 0 && rs_nu >= 2 && rs_nv >= 2 && (rs_nu % n_modes) == 0 &&
+       (rs_nv % n_modes) == 0);
+  const bool need_node_primal_drv =
+      (coupled && p != nullptr && derived == nullptr && exp_drv > 0u);
+  if (need_node_primal_drv && !rs_grid_ok) {
+    throw std::invalid_argument(
+        "compute_model_jacobians: ReducedSet* requires rs_nu >= 2, rs_nv >= 2, "
+        "and both divisible by n_modes when derived is null");
   }
 
   ModelJacobianResult<Scalar> out;
@@ -155,17 +185,23 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
 
   // Temporary single-node Dual buffers (stack-small: typically <= 64 elements).
   const size_t drv_buf_sz =
-      (exp_drv > 0u) ? std::max(derived_size, exp_drv) : derived_size;
+      (exp_drv > 0u && (derived != nullptr || need_node_primal_drv))
+          ? std::max(derived_size, exp_drv)
+          : derived_size;
   std::vector<D> x_d(sv * nm);
   std::vector<D> dx_d(sv * nm);
   std::vector<D> c_d(cv * nm);
   std::vector<D> p_d(np);
+  std::vector<D> p_primal_buf(need_node_primal_drv ? np : 0u);
   std::vector<D> drv_d(drv_buf_sz);
+  std::vector<D> drv_primal(need_node_primal_drv ? exp_drv : 0u);
   std::vector<D> lc_d(nlc * nm);
 
   const bool use_lc_ptr = (nlc > 0u && (lc != nullptr || want_lc));
   const D *drv_ptr =
-      (derived != nullptr && !drv_d.empty()) ? drv_d.data() : nullptr;
+      ((derived != nullptr || need_node_primal_drv) && !drv_d.empty())
+          ? drv_d.data()
+          : nullptr;
   const D *c_ptr = c_d.empty() ? nullptr : c_d.data();
   const D *p_ptr = p_d.empty() ? nullptr : p_d.data();
   const D *lc_ptr = use_lc_ptr ? lc_d.data() : nullptr;
@@ -180,6 +216,21 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
 
   for (int j = 0; j < n_node; ++j) {
     bool wrote_dx = false;
+    if (need_node_primal_drv) {
+      std::fill(drv_primal.begin(), drv_primal.end(), D(Scalar(0)));
+      for (size_t k = 0; k < np; ++k) {
+        p_primal_buf[k] = D(p[static_cast<size_t>(j) * np + k]);
+      }
+      const DerivedKind dk =
+          (mi != nullptr) ? mi->derived_kind : DerivedKind::None;
+      if (dk == DerivedKind::ReducedSetFHN && np >= 8u) {
+        recompute_rsfhn_derived<D>(p_primal_buf.data(), n_modes, rs_nu, rs_nv,
+                                   drv_primal.data());
+      } else if (dk == DerivedKind::ReducedSetHR && np >= 12u) {
+        recompute_rshr_derived<D>(p_primal_buf.data(), n_modes, rs_nu, rs_nv,
+                                  rs_corrected_d_p, drv_primal.data());
+      }
+    }
     auto reset_node_duals = [&]() {
       for (size_t s = 0; s < sv; ++s) {
         for (int m = 0; m < n_modes; ++m) {
@@ -200,8 +251,12 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
         p_d[k] = (p != nullptr) ? D(p[static_cast<size_t>(j) * np + k])
                                 : D(Scalar(0));
       }
-      for (size_t d = 0; d < derived_size; ++d) {
-        drv_d[d] = (derived != nullptr) ? D(derived[d]) : D(Scalar(0));
+      if (need_node_primal_drv) {
+        std::copy(drv_primal.begin(), drv_primal.end(), drv_d.begin());
+      } else {
+        for (size_t d = 0; d < derived_size; ++d) {
+          drv_d[d] = (derived != nullptr) ? D(derived[d]) : D(Scalar(0));
+        }
       }
       if (nlc > 0u) {
         for (size_t l = 0; l < nlc; ++l) {
@@ -236,9 +291,10 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
           for (int q = 0; q < chunk; ++q) {
             x_d[base + static_cast<size_t>(q)].dot[q] = Scalar(1);
           }
-          eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
-                           c_ptr, p_ptr, drv_ptr, lc_ptr, dx_d.data(),
-                           expr_prog, n_lc);
+          detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                           x_d.data(), c_ptr, p_ptr, drv_ptr,
+                                           lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                           t_ms);
           if (base == 0u) store_primal_dx();
           for (size_t r = 0; r < n_in; ++r) {
             for (int q = 0; q < chunk; ++q) {
@@ -258,9 +314,10 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
           for (int q = 0; q < chunk; ++q) {
             c_d[base + static_cast<size_t>(q)].dot[q] = Scalar(1);
           }
-          eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
-                           c_ptr, p_ptr, drv_ptr, lc_ptr, dx_d.data(),
-                           expr_prog, n_lc);
+          detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                           x_d.data(), c_ptr, p_ptr, drv_ptr,
+                                           lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                           t_ms);
           if (!wrote_dx && base == 0u) {
             store_primal_dx();
             wrote_dx = true;
@@ -287,9 +344,10 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
                   .dot[q] = Scalar(1);
             }
           }
-          eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
-                           c_ptr, p_ptr, drv_ptr, lc_ptr, dx_d.data(),
-                           expr_prog, n_lc);
+          detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                           x_d.data(), c_ptr, p_ptr, drv_ptr,
+                                           lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                           t_ms);
           if (base == 0u) store_primal_dx();
           for (int m = 0; m < n_modes; ++m) {
             for (size_t s_out = 0; s_out < sv; ++s_out) {
@@ -318,9 +376,10 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
                   .dot[q] = Scalar(1);
             }
           }
-          eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
-                           c_ptr, p_ptr, drv_ptr, lc_ptr, dx_d.data(),
-                           expr_prog, n_lc);
+          detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                           x_d.data(), c_ptr, p_ptr, drv_ptr,
+                                           lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                           t_ms);
           if (!wrote_dx && base == 0u) {
             store_primal_dx();
             wrote_dx = true;
@@ -344,9 +403,8 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
 
     if (want_p && np > 0u) {
       const bool prop_rs_drv =
-          include_derived_jac && coupled && p != nullptr &&
-          rs_nu >= 2 && rs_nv >= 2 && (rs_nu % n_modes) == 0 &&
-          (rs_nv % n_modes) == 0 && drv_buf_sz >= exp_drv && exp_drv > 0u;
+          include_derived_jac && coupled && p != nullptr && rs_grid_ok &&
+          drv_buf_sz >= exp_drv && exp_drv > 0u;
       for (size_t base = 0; base < np; base += K) {
         reset_node_duals();
         const int chunk = static_cast<int>(std::min<size_t>(K, np - base));
@@ -371,16 +429,12 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
             recompute_rshr_derived<D>(p_d.data(), n_modes, rs_nu, rs_nv,
                                       rs_corrected_d_p, drv_d.data());
           }
-          if (derived != nullptr) {
-            for (size_t d = 0; d < derived_size; ++d) {
-              drv_d[d].val = derived[d];
-            }
-          }
           p_drv_ptr = drv_d.data();
         }
-        eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
-                         c_ptr, p_ptr, p_drv_ptr, lc_ptr, dx_d.data(),
-                         expr_prog, n_lc);
+        detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                         x_d.data(), c_ptr, p_ptr, p_drv_ptr,
+                                         lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                         t_ms);
         if (!wrote_dx && base == 0u) {
           store_primal_dx();
           wrote_dx = true;
@@ -411,9 +465,10 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
                 .dot[q] = Scalar(1);
           }
         }
-        eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
-                         c_ptr, p_ptr, drv_ptr, lc_ptr, dx_d.data(),
-                         expr_prog, n_lc);
+        detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                         x_d.data(), c_ptr, p_ptr, drv_ptr,
+                                         lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                         t_ms);
         if (!wrote_dx && base == 0u) {
           store_primal_dx();
           wrote_dx = true;
@@ -436,8 +491,10 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
 
     if (!wrote_dx) {
       reset_node_duals();
-      eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(), c_ptr,
-                       p_ptr, drv_ptr, lc_ptr, dx_d.data(), expr_prog, n_lc);
+      detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                       x_d.data(), c_ptr, p_ptr, drv_ptr,
+                                       lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                       t_ms);
       store_primal_dx();
       wrote_dx = true;
     }
@@ -476,6 +533,7 @@ inline ModelJacobianResult<Scalar> compute_model_jacobians(
 /// @param rs_nu `ReducedSet*` inhibitory quadrature grid count (`>= 2`).
 /// @param rs_nv `ReducedSet*` excitatory quadrature grid count (`>= 2`).
 /// @param rs_corrected_d_p Whether `ReducedSetHindmarshRose` uses corrected `d_i`/`p_i` quadrature.
+/// @param t_ms Simulation time in milliseconds for `Op::Time`/`Op::TimeMod` `ExprProgram` models.
 /// @throws std::invalid_argument If `derived` is non-null but smaller than required.
 template <typename Scalar>
 inline void eval_model_jvp(int model_id, int n_node, int n_modes, int n_svar,
@@ -487,7 +545,8 @@ inline void eval_model_jvp(int model_id, int n_node, int n_modes, int n_svar,
                            const Scalar *tlc, Scalar *dx_out, Scalar *tdx_out,
                            const std::vector<std::string> *parm_names = nullptr,
                            bool include_derived_jac = true, int rs_nu = 1500,
-                           int rs_nv = 1500, bool rs_corrected_d_p = true) {
+                           int rs_nv = 1500, bool rs_corrected_d_p = true,
+                           double t_ms = 0.0) {
   using D = Dual<Scalar, 1>;
   const ModelInfo *mi = ModelRegistry::instance().find_any_by_id(model_id);
   const std::vector<std::string> *pnames =
@@ -507,12 +566,23 @@ inline void eval_model_jvp(int model_id, int n_node, int n_modes, int n_svar,
   const size_t np = static_cast<size_t>(n_parm);
   const size_t nlc = static_cast<size_t>(n_lc);
 
+  const bool coupled = is_mode_coupled_model(model_id);
+  const bool rs_grid_ok =
+      (n_modes > 0 && rs_nu >= 2 && rs_nv >= 2 && (rs_nu % n_modes) == 0 &&
+       (rs_nv % n_modes) == 0);
+  const bool need_node_primal_drv =
+      (coupled && p != nullptr && derived == nullptr && exp_drv > 0u);
+  if (need_node_primal_drv && !rs_grid_ok) {
+    throw std::invalid_argument(
+        "eval_model_jvp: ReducedSet* requires rs_nu >= 2, rs_nv >= 2, "
+        "and both divisible by n_modes when derived is null");
+  }
   const bool auto_rs_drv =
-      include_derived_jac && is_mode_coupled_model(model_id) && p != nullptr &&
-      tp != nullptr && t_derived == nullptr && rs_nu >= 2 && rs_nv >= 2 &&
-      (rs_nu % n_modes) == 0 && (rs_nv % n_modes) == 0 && exp_drv > 0u;
+      include_derived_jac && coupled && p != nullptr && tp != nullptr &&
+      t_derived == nullptr && rs_grid_ok && exp_drv > 0u;
+  const bool need_per_node_drv = (need_node_primal_drv || auto_rs_drv);
   const size_t drv_buf_sz =
-      auto_rs_drv ? std::max(derived_size, exp_drv) : derived_size;
+      need_per_node_drv ? std::max(derived_size, exp_drv) : derived_size;
 
   const std::vector<uint8_t> is_disc =
       detail::build_discrete_param_mask(mi, pnames, np);
@@ -549,11 +619,12 @@ inline void eval_model_jvp(int model_id, int n_node, int n_modes, int n_svar,
     }
   }
 
-  if (auto_rs_drv && !p_d.empty()) {
-    // Recompute ReducedSet* derived tangents per node so each node uses its own
-    // (p[j], tp[j]) rather than broadcasting node 0's derived tangents.
+  if (need_per_node_drv && !p_d.empty()) {
+    // Recompute ReducedSet* derived tables (and tangents when auto_rs_drv) per
+    // node so each node uses its own (p[j], tp[j]) with matching primal/dual.
     std::vector<D> x_node(sv * nm), dx_node(sv * nm);
     std::vector<D> c_node(cv * nm), lc_node(use_lc ? nlc * nm : 0u);
+    std::vector<D> p_primal(auto_rs_drv ? 0u : np);
     for (size_t j = 0; j < nn; ++j) {
       for (size_t s = 0; s < sv; ++s) {
         for (size_t m = 0; m < nm; ++m) {
@@ -573,24 +644,25 @@ inline void eval_model_jvp(int model_id, int n_node, int n_modes, int n_svar,
         }
       }
       const D *p_node = p_d.data() + j * np;
+      const D *p_drv_src = p_node;
+      if (!auto_rs_drv) {
+        for (size_t k = 0; k < np; ++k) p_primal[k] = D(p_node[k].val);
+        p_drv_src = p_primal.data();
+      }
       const DerivedKind dk =
           (mi != nullptr) ? mi->derived_kind : DerivedKind::None;
       if (dk == DerivedKind::ReducedSetFHN && np >= 8u) {
-        recompute_rsfhn_derived<D>(p_node, n_modes, rs_nu, rs_nv, drv_d.data());
+        recompute_rsfhn_derived<D>(p_drv_src, n_modes, rs_nu, rs_nv, drv_d.data());
       } else if (dk == DerivedKind::ReducedSetHR && np >= 12u) {
-        recompute_rshr_derived<D>(p_node, n_modes, rs_nu, rs_nv,
+        recompute_rshr_derived<D>(p_drv_src, n_modes, rs_nu, rs_nv,
                                   rs_corrected_d_p, drv_d.data());
       }
-      if (derived != nullptr) {
-        for (size_t i = 0; i < derived_size; ++i) {
-          drv_d[i].val = derived[i];
-        }
-      }
-      eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_node.data(),
-                       c_node.empty() ? nullptr : c_node.data(), p_node,
-                       drv_d.empty() ? nullptr : drv_d.data(),
-                       use_lc ? lc_node.data() : nullptr, dx_node.data(),
-                       expr_prog, n_lc);
+      detail::eval_model_ad_at_time<D>(
+          model_id, 1, n_modes, n_parm, n_cvar, x_node.data(),
+          c_node.empty() ? nullptr : c_node.data(), p_node,
+          drv_d.empty() ? nullptr : drv_d.data(),
+          use_lc ? lc_node.data() : nullptr, dx_node.data(), expr_prog, n_lc,
+          t_ms);
       for (size_t s = 0; s < sv; ++s) {
         for (size_t m = 0; m < nm; ++m) {
           dx_d[(s * nn + j) * nm + m] = dx_node[s * nm + m];
@@ -602,13 +674,11 @@ inline void eval_model_jvp(int model_id, int n_node, int n_modes, int n_svar,
       drv_d[i].val = (derived != nullptr) ? derived[i] : Scalar(0);
       drv_d[i].dot[0] = (t_derived != nullptr) ? t_derived[i] : Scalar(0);
     }
-    eval_model_ad<D>(model_id, n_node, n_modes, n_parm, n_cvar, x_d.data(),
-                     c_d.empty() ? nullptr : c_d.data(),
-                     p_d.empty() ? nullptr : p_d.data(),
-                     (derived != nullptr && !drv_d.empty()) ? drv_d.data()
-                                                            : nullptr,
-                     use_lc ? lc_d.data() : nullptr, dx_d.data(),
-                     expr_prog, n_lc);
+    detail::eval_model_ad_at_time<D>(
+        model_id, n_node, n_modes, n_parm, n_cvar, x_d.data(),
+        c_d.empty() ? nullptr : c_d.data(), p_d.empty() ? nullptr : p_d.data(),
+        (derived != nullptr && !drv_d.empty()) ? drv_d.data() : nullptr,
+        use_lc ? lc_d.data() : nullptr, dx_d.data(), expr_prog, n_lc, t_ms);
   }
 
   for (size_t i = 0; i < sv * nn * nm; ++i) {
@@ -641,7 +711,11 @@ inline void eval_model_jvp(int model_id, int n_node, int n_modes, int n_svar,
 /// @param adj_derived Optional float64 accumulated adjoint wrt `derived` (or `nullptr`).
 /// @param expr_prog Optional pre-fetched `ExprProgram` pointer for dynamic models (or `nullptr`).
 /// @param t_ms Simulation time in milliseconds for `Op::Time`/`Op::TimeMod` `ExprProgram` models.
-/// @throws std::invalid_argument If `derived` is non-null but smaller than required.
+/// @param include_derived_jac Propagate `ReducedSet*` derived-table chain rules into `adj_p` when `adj_derived` is null.
+/// @param rs_nu `ReducedSet*` inhibitory quadrature grid count (`>= 2`).
+/// @param rs_nv `ReducedSet*` excitatory quadrature grid count (`>= 2`).
+/// @param rs_corrected_d_p Whether `ReducedSetHindmarshRose` uses corrected `d_i`/`p_i` quadrature.
+/// @throws std::invalid_argument If `derived` is non-null but smaller than required, or if `ReducedSet*` grid is invalid when `derived` is null.
 inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
                            int n_cvar, int n_parm, int n_lc, const float *x,
                            const float *c, const float *p, const float *derived,
@@ -651,7 +725,9 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
                            const std::vector<std::string> *parm_names = nullptr,
                            double *adj_derived = nullptr,
                            const tvb::models::ExprProgram *expr_prog = nullptr,
-                           double t_ms = 0.0) {
+                           double t_ms = 0.0,
+                           bool include_derived_jac = true, int rs_nu = 1500,
+                           int rs_nv = 1500, bool rs_corrected_d_p = true) {
   constexpr size_t K = 8u;
   using D = Dual<float, 8>;
 
@@ -667,6 +743,16 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
     throw std::invalid_argument(
         "eval_model_vjp: derived array smaller than required size (" +
         std::to_string(derived_size) + " < " + std::to_string(exp_drv) + ")");
+  }
+  const bool rs_grid_ok =
+      (n_modes > 0 && rs_nu >= 2 && rs_nv >= 2 && (rs_nu % n_modes) == 0 &&
+       (rs_nv % n_modes) == 0);
+  const bool need_node_primal_drv =
+      (coupled && p != nullptr && derived == nullptr && exp_drv > 0u);
+  if (need_node_primal_drv && !rs_grid_ok) {
+    throw std::invalid_argument(
+        "eval_model_vjp: ReducedSet* requires rs_nu >= 2, rs_nv >= 2, "
+        "and both divisible by n_modes when derived is null");
   }
 
   const ModelInfo *mi = ModelRegistry::instance().find_any_by_id(model_id);
@@ -709,20 +795,44 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
 
   // Single-node Dual<float, 8> buffers via thread_local scratch: zero per-call
   // heap allocations and zero O(n_node) temporary Jacobian matrices!
-  thread_local std::vector<D> x_d, dx_d, c_d, p_d, drv_d, lc_d;
+  const size_t drv_buf_sz =
+      (exp_drv > 0u && (derived != nullptr || need_node_primal_drv))
+          ? std::max(derived_size, exp_drv)
+          : derived_size;
+  thread_local std::vector<D> x_d, dx_d, c_d, p_d, p_primal_buf, drv_d,
+      drv_primal, lc_d;
   x_d.resize(sv * nm);
   dx_d.resize(sv * nm);
   c_d.resize(cv * nm);
   p_d.resize(np);
-  drv_d.resize(derived_size);
+  p_primal_buf.resize(need_node_primal_drv ? np : 0u);
+  drv_d.resize(drv_buf_sz);
+  drv_primal.resize(need_node_primal_drv ? exp_drv : 0u);
   lc_d.resize(nlc * nm);
   const D *c_ptr = c_d.empty() ? nullptr : c_d.data();
   const D *p_ptr = p_d.empty() ? nullptr : p_d.data();
   const D *drv_ptr =
-      (derived != nullptr && !drv_d.empty()) ? drv_d.data() : nullptr;
+      ((derived != nullptr || need_node_primal_drv) && !drv_d.empty())
+          ? drv_d.data()
+          : nullptr;
   const D *lc_ptr = (nlc > 0u && (lc != nullptr || want_lc)) ? lc_d.data() : nullptr;
 
   for (int j = 0; j < n_node; ++j) {
+    if (need_node_primal_drv) {
+      std::fill(drv_primal.begin(), drv_primal.end(), D(0.0f));
+      for (size_t k = 0; k < np; ++k) {
+        p_primal_buf[k] = D(p[static_cast<size_t>(j) * np + k]);
+      }
+      const DerivedKind dk =
+          (mi != nullptr) ? mi->derived_kind : DerivedKind::None;
+      if (dk == DerivedKind::ReducedSetFHN && np >= 8u) {
+        recompute_rsfhn_derived<D>(p_primal_buf.data(), n_modes, rs_nu, rs_nv,
+                                   drv_primal.data());
+      } else if (dk == DerivedKind::ReducedSetHR && np >= 12u) {
+        recompute_rshr_derived<D>(p_primal_buf.data(), n_modes, rs_nu, rs_nv,
+                                  rs_corrected_d_p, drv_primal.data());
+      }
+    }
     auto reset_node_duals = [&]() {
       for (size_t s = 0; s < sv; ++s) {
         for (int m = 0; m < n_modes; ++m) {
@@ -743,8 +853,12 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
         p_d[k] = (p != nullptr) ? D(p[static_cast<size_t>(j) * np + k])
                                 : D(0.0f);
       }
-      for (size_t d = 0; d < derived_size; ++d) {
-        drv_d[d] = (derived != nullptr) ? D(derived[d]) : D(0.0f);
+      if (need_node_primal_drv) {
+        std::copy(drv_primal.begin(), drv_primal.end(), drv_d.begin());
+      } else {
+        for (size_t d = 0; d < derived_size; ++d) {
+          drv_d[d] = (derived != nullptr) ? D(derived[d]) : D(0.0f);
+        }
       }
       if (lc_ptr != nullptr) {
         for (size_t l = 0; l < nlc; ++l) {
@@ -767,9 +881,10 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
           for (int q = 0; q < chunk; ++q) {
             x_d[base + static_cast<size_t>(q)].dot[q] = 1.0f;
           }
-          eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
-                           c_ptr, p_ptr, drv_ptr, lc_ptr, dx_d.data(),
-                           expr_prog, n_lc);
+          detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                           x_d.data(), c_ptr, p_ptr, drv_ptr,
+                                           lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                           t_ms);
           for (int q = 0; q < chunk; ++q) {
             const size_t in_idx = base + static_cast<size_t>(q);
             const size_t s_in = in_idx / nm;
@@ -797,9 +912,10 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
                   .dot[q] = 1.0f;
             }
           }
-          eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
-                           c_ptr, p_ptr, drv_ptr, lc_ptr, dx_d.data(),
-                           expr_prog, n_lc);
+          detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                           x_d.data(), c_ptr, p_ptr, drv_ptr,
+                                           lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                           t_ms);
           for (int m = 0; m < n_modes; ++m) {
             for (int q = 0; q < chunk; ++q) {
               const size_t s_in = base + static_cast<size_t>(q);
@@ -830,9 +946,10 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
           for (int q = 0; q < chunk; ++q) {
             c_d[base + static_cast<size_t>(q)].dot[q] = 1.0f;
           }
-          eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
-                           c_ptr, p_ptr, drv_ptr, lc_ptr, dx_d.data(),
-                           expr_prog, n_lc);
+          detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                           x_d.data(), c_ptr, p_ptr, drv_ptr,
+                                           lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                           t_ms);
           for (int q = 0; q < chunk; ++q) {
             const size_t in_idx = base + static_cast<size_t>(q);
             const size_t q_in = in_idx / nm;
@@ -860,9 +977,10 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
                   .dot[q] = 1.0f;
             }
           }
-          eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
-                           c_ptr, p_ptr, drv_ptr, lc_ptr, dx_d.data(),
-                           expr_prog, n_lc);
+          detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                           x_d.data(), c_ptr, p_ptr, drv_ptr,
+                                           lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                           t_ms);
           for (int m = 0; m < n_modes; ++m) {
             for (int q = 0; q < chunk; ++q) {
               const size_t q_in = base + static_cast<size_t>(q);
@@ -884,6 +1002,9 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
     }
 
     if (want_p && np > 0u) {
+      const bool prop_rs_drv_vjp =
+          include_derived_jac && !want_drv && coupled && p != nullptr &&
+          rs_grid_ok && drv_buf_sz >= exp_drv && exp_drv > 0u;
       for (size_t base = 0; base < np; base += K) {
         reset_node_duals();
         const int chunk = static_cast<int>(std::min(K, np - base));
@@ -897,9 +1018,23 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
           any_active = true;
         }
         if (!any_active) continue;
-        eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
-                         c_ptr, p_ptr, drv_ptr, lc_ptr, dx_d.data(),
-                         expr_prog, n_lc);
+        const D *p_drv_ptr = drv_ptr;
+        if (prop_rs_drv_vjp) {
+          const DerivedKind dk =
+              (mi != nullptr) ? mi->derived_kind : DerivedKind::None;
+          if (dk == DerivedKind::ReducedSetFHN && np >= 8u) {
+            recompute_rsfhn_derived<D>(p_d.data(), n_modes, rs_nu, rs_nv,
+                                       drv_d.data());
+          } else if (dk == DerivedKind::ReducedSetHR && np >= 12u) {
+            recompute_rshr_derived<D>(p_d.data(), n_modes, rs_nu, rs_nv,
+                                      rs_corrected_d_p, drv_d.data());
+          }
+          p_drv_ptr = drv_d.data();
+        }
+        detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                         x_d.data(), c_ptr, p_ptr, p_drv_ptr,
+                                         lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                         t_ms);
         for (int m = 0; m < n_modes; ++m) {
           for (size_t s_out = 0; s_out < sv; ++s_out) {
             const double g = static_cast<double>(
@@ -926,9 +1061,10 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
                 .dot[q] = 1.0f;
           }
         }
-        eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
-                         c_ptr, p_ptr, drv_ptr, lc_ptr, dx_d.data(),
-                         expr_prog, n_lc);
+        detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                         x_d.data(), c_ptr, p_ptr, drv_ptr,
+                                         lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                         t_ms);
         for (int m = 0; m < n_modes; ++m) {
           for (int q = 0; q < chunk; ++q) {
             const size_t l_in = base + static_cast<size_t>(q);
@@ -955,9 +1091,10 @@ inline void eval_model_vjp(int model_id, int n_node, int n_modes, int n_svar,
         for (int q = 0; q < chunk; ++q) {
           drv_d[base + static_cast<size_t>(q)].dot[q] = 1.0f;
         }
-        eval_model_ad<D>(model_id, 1, n_modes, n_parm, n_cvar, x_d.data(),
-                         c_ptr, p_ptr, drv_ptr, lc_ptr, dx_d.data(),
-                         expr_prog, n_lc);
+        detail::eval_model_ad_at_time<D>(model_id, 1, n_modes, n_parm, n_cvar,
+                                         x_d.data(), c_ptr, p_ptr, drv_ptr,
+                                         lc_ptr, dx_d.data(), expr_prog, n_lc,
+                                         t_ms);
           for (size_t s = 0; s < sv; ++s) {
           for (int m = 0; m < n_modes; ++m) {
             const double g = static_cast<double>(

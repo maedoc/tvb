@@ -9,11 +9,45 @@
 // In mode 1: ostate_in = (x, s, f, v, q), ostate_out = d_state_out, od_state_in = d_state_in.
 
 fn pos_floor(u: f32) -> f32 {
-  return 0.5 * (u + sqrt(u * u + 1.0e-6)) + 1.0e-6;
+  let eps: f32 = 1.0e-6;
+  let a = abs(u);
+  if (a >= 1.0e10) {
+    if (u > 0.0) {
+      return u + eps;
+    }
+    return eps;
+  }
+  var s: f32;
+  if (a >= 1.0) {
+    s = a * sqrt(1.0 + (eps / a) / a);
+  } else {
+    s = sqrt(u * u + eps);
+  }
+  if (u < 0.0) {
+    return 0.5 * eps / (s - u) + eps;
+  }
+  return 0.5 * u + 0.5 * s + eps;
 }
 
 fn pos_floor_grad(u: f32) -> f32 {
-  return 0.5 * (1.0 + u / sqrt(u * u + 1.0e-6));
+  let eps: f32 = 1.0e-6;
+  let a = abs(u);
+  if (a >= 1.0e10) {
+    if (u > 0.0) {
+      return 1.0;
+    }
+    return 0.0;
+  }
+  var s: f32;
+  if (a >= 1.0) {
+    s = a * sqrt(1.0 + (eps / a) / a);
+  } else {
+    s = sqrt(u * u + eps);
+  }
+  if (u < 0.0) {
+    return (0.5 * eps / s) / (s - u);
+  }
+  return 0.5 * (1.0 + u / s);
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -114,13 +148,12 @@ fn main(
       g_f -= gamma * a_s;
       g_s += a_f;
 
-      let g_rho = a_q * fp * inv_E0;
       let rho_active = select(0.0, 1.0, rho_arg > -60.0 && rho_arg < 60.0);
-      let g_fp = a_v + a_q * rho_e * inv_E0 + g_rho * (exp_rho * log_1mE0 / (fp * fp)) * rho_active;
+      let g_fp = a_v + a_q * rho_e * inv_E0 + (a_q * inv_E0) * (exp_rho * log_1mE0 / fp) * rho_active;
 
       let g_vout = -a_v - a_q * (q / vp);
       let vout_active = select(0.0, 1.0, vout_arg > -60.0 && vout_arg < 60.0);
-      let g_vp = a_q * (v_out * q / (vp * vp)) + g_vout * (v_out * inv_alpha / vp) * vout_active;
+      let g_vp = a_q * ((v_out / vp) * (q / vp)) + g_vout * (v_out * inv_alpha / vp) * vout_active;
 
       g_q -= a_q * (v_out / vp);
       g_f += g_fp * pos_floor_grad(f);

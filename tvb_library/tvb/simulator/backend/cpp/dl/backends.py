@@ -25,6 +25,7 @@ import re
 import sys
 import time
 from typing import Any
+import weakref
 
 import numpy as np
 
@@ -32,6 +33,19 @@ from . import ops as O
 from .cpu import run_tape as _run_numpy
 
 _FLAGS_TOTAL_WORDS = 16
+_PACKED_CMDS_CACHE: weakref.WeakKeyDictionary[Any, tuple[Any, np.ndarray, np.ndarray]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _to_f32_bits_u32(raw: Any, *, empty_one: bool = False) -> np.ndarray:
+    arr = np.asarray(raw)
+    if arr.size == 0:
+        return np.zeros(1 if empty_one else 0, dtype=np.uint32)
+    if arr.dtype == np.uint32:
+        return np.ascontiguousarray(arr, dtype=np.uint32).reshape(-1)
+    f32 = np.ascontiguousarray(arr, dtype=np.float32).reshape(-1)
+    return np.ascontiguousarray(f32.view(np.uint32))
 
 
 def _cpp_ir():
@@ -186,7 +200,12 @@ def tape_arrays(
         mf_total,
         out_total,
     )
-    cached = getattr(tape, "_packed_cmds", None)
+    cached = None
+    can_cache = True
+    try:
+        cached = _PACKED_CMDS_CACHE.get(tape)
+    except TypeError:
+        can_cache = False
     if cached is None or cached[0] != key:
         cmds = tape.expand()
         meta, pc = O.pack_cmds(cmds)
@@ -195,14 +214,15 @@ def tape_arrays(
             np.ascontiguousarray(meta, dtype=np.uint32),
             np.ascontiguousarray(pc, dtype=np.uint32),
         )
-        tape._packed_cmds = cached
+        if can_cache:
+            try:
+                _PACKED_CMDS_CACHE[tape] = cached
+            except TypeError:
+                pass
     _, meta_u32, pc_u32 = cached
-    static_f32 = np.ascontiguousarray(tape.static, dtype=np.float32).reshape(-1)
-    if static_f32.size == 0:
-        static_f32 = np.zeros(1, dtype=np.float32)
-    sim_init_f32 = np.ascontiguousarray(tape.sim_init, dtype=np.float32).reshape(-1)
-    static_u32 = np.ascontiguousarray(static_f32.view(np.uint32))
-    sim_init_u32 = np.ascontiguousarray(sim_init_f32.view(np.uint32))
+    raw_static = tape.static_data if hasattr(tape, "static_data") else tape.static
+    static_u32 = _to_f32_bits_u32(raw_static, empty_one=True)
+    sim_init_u32 = _to_f32_bits_u32(tape.sim_init, empty_one=False)
     if sim_total < int(sim_init_u32.size):
         raise ValueError(
             f"tape.sim_total ({sim_total}) < len(tape.sim_init) ({sim_init_u32.size})"

@@ -36,6 +36,8 @@ namespace tvb::ir {
 /// @cond
 struct PointSnap {
   uint64_t m_step = 0u;
+  bool aa_init = false;
+  std::vector<double> aa_state;
 };
 
 struct WindowAvgSnap {
@@ -398,6 +400,7 @@ class AdjointRunner {
   bool spine_dirty_ = false;
   uint64_t init_abs_step_ = 0u;
   uint64_t init_stim_step_ = 0u;
+  bool init_reset_monitors_at_zero_ = false;
   mutable std::atomic<bool> busy_{false};
   uint64_t t_abs_ = 0u;
   uint64_t stim_step_ = 0u;
@@ -447,6 +450,7 @@ class AdjointRunner {
   std::vector<int> recompute_emit_cursor_;
   std::vector<bool> partial_tail_emitted_;
   std::vector<int> partial_tail_count_;
+  std::vector<mon_ad::MonitorStepRecord> partial_tail_proj_rec_;
   bool in_initial_forward_ = false;
 
   std::vector<int> root_spine_segs_;

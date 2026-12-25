@@ -39,10 +39,11 @@
 # | Connectomes | 76-node `Dconn` (excluding #37, #75) + 998-node `Hconn` | Exact 76-node `Dconn` (`connectivity_76.zip`), excluding #37 (`rCC`), #75 (`lCC`), and silenced patch |
 # | Neural mass model | TVB `models.LarterBreakspear` (`LB_DconnParams`) | Exact same `LB_DconnParams` (0 diffs across 30 params) + `HyperbolicTangent` coupling |
 # | Signal proxy | Spike-detected IFR (`V > -0.05`, 25 ms window) | Continuous excitatory sigmoid proxy `Q_V = 0.5*(1 + tanh((V - VT)/d_V))` |
-# | Integrator / duration | `dt = 0.1 ms`, `period = 1.0 ms`, `nsig = 1e-7`, long traces | `dt = 0.2 ms`, `period = 2.0 ms`, `nsig = 1e-5`, `1200 ms` spont / `900 ms` evoked |
-# | Perturbation | `PulseTrain` on 12 cortical sites × 21 conditions, 10 subsamples | `PulseTrain(amp=8.0, tau=10 ms)` on 6 cortical sites × 7 conditions (`gk_manip=3.8, k=3`, 4 matched-seed trials) |
+# | Integrator / duration | `dt = 0.1 ms`, `period = 1.0 ms`, `nsig = 1e-7`, long traces | `dt = 0.2 ms`, `period = 2.0 ms`, `nsig = 1e-7`, `1200 ms` spont / `900 ms` evoked |
+# | Local silencing | `ane = 0, ani = 0.6` on 3-node patches (Sec. 2.1.4, Table 2) | **Demo-scale proxy**: raises `gK` `2.5 → 3.8` on 4-node patches (`k = 3`, excluding isolated & overlapping stim nodes) |
+# | Perturbation | `PulseTrain` (`tau = 5 ms, amp = 1.0`) on 12 cortical sites × 21 conditions, 10 subsamples | `PulseTrain` (`tau = 10 ms, amp = 8.0`) on 6 cortical sites × 7 conditions (`4` matched-seed trials) |
 # | Parameter sweep | CPU simulations | RTX 4090 Vulkan 2D `(a, gK)` grid sweep (`144` runs, `device="vulkan:0"`) |
-# | Complexity metrics | Multivariate LZW `LZc` (`cpr`) + Casali (2013) `PCI` (LZ76) | `tvb.analyzers.complexity.compute_lzc` (C++ LZ76) + shuffle-normalized `cpr` + Casali (2013) `PCI` (with `PCIst` diagnostic) |
+# | Complexity metrics | Multivariate LZW `LZc` (`cpr`, detrended) + Casali (2013) `PCI` (LZ76) | `tvb.analyzers.complexity.compute_lzc` (C++ LZ76) + shuffle-normalized `cpr` (region-fastest `order='C'`, no detrend) + Casali (2013) `PCI` (with `PCIst` diagnostic) |
 
 # %% [markdown]
 # ## 1. Connectome Loading & Isolated-Node Inspection
@@ -68,7 +69,7 @@ print(f"Stimulation sites (right hemisphere): {list(zip(data['stim_idx'], data['
 # %% [markdown]
 # ## 2. Explicit TVB `LarterBreakspear`, Coupling, Stimulus & Monitor Construction
 #
-# Below we explicitly assemble the exact `LB_DconnParams()` neural mass model, `HyperbolicTangent` coupling (`a=0.5`, `midpoint=VT=-0.1`, `sigma=d_V=0.65`), a localized `PulseTrain` stimulus targeting the first stimulation site (`rPFCPOL`), stochastic Heun integration (`dt=0.2 ms`, `nsig=1e-5`), and a `TemporalAverage` monitor (`period=2.0 ms`).
+# Below we explicitly assemble the exact `LB_DconnParams()` neural mass model, `HyperbolicTangent` coupling (`a=0.5`, `midpoint=VT=-0.1`, `sigma=d_V=0.65`), a localized `PulseTrain` stimulus targeting the first stimulation site (`rPFCPOL`; demo uses `tau=10.0 ms, amp=8.0` vs. the paper's `5 ms, amp=1.0` square pulse), stochastic Heun integration (`dt=0.2 ms`, `nsig=1e-7`), and a `TemporalAverage` monitor (`period=2.0 ms`).
 
 # %%
 lb_params = g24.lb_dconn_params()
@@ -122,7 +123,7 @@ print(
 # %% [markdown]
 # ## 4. Spontaneous `LZc` vs. Evoked Casali `PCI` (and Comolatti `PCIst` Diagnostic)
 #
-# Each local silencing condition raises `gK` from `2.5` to `3.8` across a target region and its `3` closest Euclidean neighbors (`k=3`). Using **matched seeds** (`seed = 100 + trial`, `4` trials per condition) and **excluding nodes #37, #75, and the silenced patch**, we evaluate:
+# As a demo-scale silencing proxy (in place of the paper's `ane=0, ani=0.6` on 3-node patches in Sec. 2.1.4 / Table 2), each local silencing condition raises `gK` from `2.5` to `3.8` across a target region and its `3` closest Euclidean neighbors (`k=3`, 4 nodes). Following Sec. 2.1.4, when a silenced patch would overlap the stimulated node, that node is replaced by the next closest non-isolated, non-stimulated neighbor. Using **matched seeds** (`seed = 100 + trial`, `4` trials per condition) and **excluding nodes #37, #75, and the silenced patch**, we evaluate:
 # - **Spontaneous `LZc`**: exact C++ Kaspar–Schuster LZ76 (`tvb.analyzers.complexity.compute_lzc(..., binarize="hilbert")`) and the authors' shuffle-normalized multivariate LZW (`cpr`).
 # - **Evoked Casali (2013) `PCI`**: 2D column-major LZ76 on the thresholded matched-seed causal difference `|Q_V(evoked) - Q_V(baseline)| > 0.015` (at lower `nsig = 1e-7` to separate evoked propagation from spontaneous noise).
 # - **Comolatti (2019) `PCIst` diagnostic**: computed via `tvb.analyzers.complexity.compute_pcist` alongside retained SVD+SNR component count `n_comp`, illustrating why raw `PCIst` can invert on near-deterministic `LarterBreakspear` oscillations.
@@ -162,5 +163,5 @@ plt.show()
 # %% [markdown]
 # ## 6. Key Takeaways
 # - **Working-point sensitivity (`Panel A`)**: The baseline `Control` conductance `gK = 2.5` sits adjacent to a sharp dynamical transition around `gK ≈ 2.95`. Raising `gK` to `3.8` in a 4-node patch locally suppresses activity without driving the whole network quiescent.
-# - **Evoked metric comparison (`PCI` vs. `PCIst`)**: Lowering `nsig` to `1e-7` and setting `diff_thr = 0.015` aligns the continuous `Q_V`-proxy evoked Casali `PCI` with Gaglioti et al. (2024) Fig. 3 so local silencing **reduces** evoked `PCI` relative to Control (rather than inverting under noise-dominated `nsig = 1e-5`). Raw Comolatti `PCIst` remains an auxiliary diagnostic sensitive to tiny residual oscillations against near-zero baseline variance.
-# - **Methodological disclosures**: This fast notebook uses the continuous sigmoid proxy `Q_V` (rather than spike-detected IFR), `dt = 0.2 ms`, `period = 2.0 ms`, `nsig = 1e-7`, `diff_thr = 0.015`, and `4` matched-seed trials across `6` right-hemisphere sites, while faithfully excluding isolated nodes `#37` (`rCC`), `#75` (`lCC`), and silenced patch nodes from every complexity index.
+# - **Evoked metric comparison (`PCI` vs. `PCIst`, inverted vs. Fig. 3)**: Even after excluding isolated nodes, sparing overlapping stimulated nodes during silencing (Sec. 2.1.4), and using `nsig = 1e-7`, `diff_thr = 0.015`, the primary continuous `Q_V`-proxy evoked Casali `PCI` **inverts** relative to Gaglioti et al. (2024) Fig. 3 (`PCI ∈ [0.25, 0.57]`, all 20 manipulations decrease `PCI`): here `Control = 0.854 (p1 = 0.572) < Silenced mean = 0.873 (p1 = 0.604)`, with `5/6` silenced conditions above `Control` (`~1.01–1.05×`; only `Sil rPMCM` falls below at `~0.97×`; `r = -0.06`). By contrast, spontaneous `LZc` decreases modestly (`0.841 → 0.833`), while the secondary diagnostic debiased Decision-3 `compute_pcist` drops from inflated pre-fix values (`336.7 → 322.1`) to near-floor levels (`Control = 2.1` vs. `Silenced mean = 2.2`, while the un-floored SVD+SNR helper reports `n_comp = 21.7 → 20.6`).
+# - **Methodological disclosures**: This fast notebook uses the continuous sigmoid proxy `Q_V` (rather than spike-detected IFR), a `gK = 2.5 → 3.8` 4-node silencing proxy (rather than `ane = 0, ani = 0.6` on 3 nodes), `PulseTrain(tau = 10 ms, amp = 8.0)` (rather than `5 ms, amp = 1.0`), `dt = 0.2 ms`, `period = 2.0 ms`, `nsig = 1e-7`, `diff_thr = 0.015`, region-fastest `cpr` (`order="C"`, no `detrend`), and `4` matched-seed trials across `6` right-hemisphere sites, while faithfully excluding isolated nodes `#37` (`rCC`), `#75` (`lCC`), and silenced patch nodes from every complexity index.

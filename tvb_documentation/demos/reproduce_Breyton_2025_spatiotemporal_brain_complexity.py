@@ -40,15 +40,15 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Breyton et al. (2025) | This Demo |
 # |---|---|---|
-# | Connectome | HCP 84-region DK (cortical + subcortical) | TVB bundled `connectivity_68.zip` (symmetrized, row-sum scaled to 10 so $G$ spans $[0.2, 0.75]$) |
-# | Node model | Montbrió–Pazó–Roxin ($\bar{\eta}=-5, \Delta=1, J=15$) | `ExprModel.from_equations` matching Eqs. (2)–(4) with stability bounds (`r ∈ [0, 6]`, `V ∈ [-15, 15]`) |
-# | Parameter sweep | Dense $(G, \sigma)$ grid, 140 trials/node for sPCI | 8×5 $(G, \sigma)$ grid via `nb.sweep(..., device="cpu")` + 5-point `sPCI` slice |
+# | Connectome | HCP 84-region DK (cortical + subcortical) | TVB bundled `connectivity_68.zip` (symmetrized, row-sum scaled to `24.0` so the downstate→upstate transition aligns with $G \approx 0.56$ at true $\sigma = 0.036$) |
+# | Node model | Montbrió–Pazó–Roxin ($\bar{\eta}=-5, \Delta=1, J=15$, $\sigma \in [0.022, 0.056]$) | `ExprModel.from_equations` matching Eqs. (2)–(4) with stability bounds (`r ∈ [0, 6]`, `V ∈ [-15, 15]`) and TVB `noise.Additive(nsig = 0.5 * σ²)` on `(r, V)` (disclosed: `paper.xml` does not specify `V`-only vs. `(r, V)` noise) |
+# | Parameter sweep | Dense $(G, \sigma)$ grid, 140 trials/node for sPCI | 8×5 $(G, \sigma)$ grid via `nb.sweep(..., device="cpu")` + 6-point `sPCI` slice (3 seeds) |
 # | Empirical validation | 15 subjects TMS-EEG + resting EEG (Sarasso et al., 2015) | **Not bundled**; synthetic multi-seed drug-like regime comparison illustrates Figs. 4–5 linear separability |
 
 # %% [markdown]
 # ## 1. Connectome Loading & Inspection
 #
-# We load TVB's bundled 68-region Desikan–Killiany connectome, symmetrize it, and scale each row sum to `10.0` so that the global coupling axis $G \in [0.20, 0.75]$ maps directly onto the downstate → cascade-fluid → upstate transition reported in the paper (`G ≈ 0.56`).
+# We load TVB's bundled 68-region Desikan–Killiany connectome, symmetrize it, and scale each row sum to `24.0` so that the global coupling axis $G \in [0.27, 0.69]$ maps onto the downstate → cascade-fluid → upstate transition reported in the paper (`G ≈ 0.56`) at the true paper noise amplitude ($\sigma = 0.036$).
 
 # %%
 import numpy as np
@@ -60,7 +60,7 @@ from tvb.simulator.mosaic import Linear, NetworkSet, Subnetwork, intra
 from tvb.analyzers.complexity import compute_fluidity, compute_lzc
 from paper_reproductions import breyton2025 as br, data_utils
 
-sc = br.load_symmetric_dk68(speed_m_s=4.0, row_scale=10.0)
+sc = br.load_symmetric_dk68(speed_m_s=4.0, row_scale=24.0)
 w = sc["weights"]
 print(
     f"DK-68 symmetric SC: shape={w.shape} | row_sum range=[{w.sum(axis=1).min():.2f}, {w.sum(axis=1).max():.2f}] | "
@@ -85,35 +85,38 @@ c_builtin = np.array([[[0.3], [0.8]], [[0.3], [0.8]]], dtype=np.float64)
 diff_builtin = float(np.max(np.abs(mpr_expr.dfun(x_test, c_test) - mpr_builtin.dfun(x_test, c_builtin))))
 diff_exprvm = data_utils.verify_exprvm_parity(mpr_expr, x_test, c_test)
 
+sigma_base = 0.036  # paper Fig. 2b working-point noise std
+nsig_base = 0.5 * (sigma_base ** 2)  # TVB Additive uses g(x) = sqrt(2 * nsig) = sigma
 ctx_sn = Subnetwork(
     name="ctx",
     model=mpr_expr,
     scheme=integrators.HeunStochastic(
-        dt=0.005, noise=integrators.noise.Additive(nsig=np.array([0.015, 0.10])[:, None, None], noise_seed=42)
+        dt=0.005, noise=integrators.noise.Additive(nsig=np.array([nsig_base, nsig_base])[:, None, None], noise_seed=42)
     ),
     nnodes=w.shape[0],
 )
-ctx_sn.projections = [intra(ctx_sn, "r", "r", weights=w, lengths=sc["lengths_mm"], cv=sc["speed_m_s"], coupling=Linear(a=0.54))]
+ctx_sn.projections = [intra(ctx_sn, "r", "r", weights=w, lengths=sc["lengths_mm"], cv=sc["speed_m_s"], coupling=Linear(a=0.56))]
 net_base = NetworkSet(subnets=[ctx_sn]).configure()
 print(f"Parity — ExprModel vs built-in MPR: max|Δ|={diff_builtin:.2e} | ExprVm C++ vs NumPy: max|Δ|={diff_exprvm:.2e}")
+print(f"Noise check: target sigma={sigma_base:.3f} -> nsig=0.5*sigma^2={nsig_base:.6f} -> sqrt(2*nsig)={np.sqrt(2.0*nsig_base):.3f}")
 print(f"NetworkSet subnets: {[s.name for s in net_base.subnets]} | sweep params: {list(nb.available_sweep_params(net_base))[:6]}")
 
 # %% [markdown]
-# ## 3. Parameter Sweep Across $(G, \sigma_V)$ via `nb.sweep` (Figs. 2–3)
+# ## 3. Parameter Sweep Across $(G, \sigma)$ via `nb.sweep` (Figs. 2–3)
 #
-# We sweep an `8 × 5` grid of global coupling $G \in [0.20, 0.72]$ and membrane-potential noise $\sigma_V \in [0.04, 0.16]$ (`30,000` steps at `dt = 0.005`, `monitor_period = 30`, discarding the first `100` samples as transient). We evaluate all spontaneous metrics from the paper (with `GAP` computed on membrane potential `V`) and inspect characteristic regimes matching **Fig. 2**.
+# Because TVB's `noise.Additive` applies `g(x) = sqrt(2 * nsig)` and `ctx.noise_scale` multiplies `g(x) * sqrt(dt)` linearly, we initialize `nsig = 0.5 * 0.036² = 6.48e-4` on both `(r, V)` so the Wiener increment std is exactly $\sigma = 0.036$ at `noise_scale = 1.0`. Sweeping an `8 × 5` grid of global coupling $G \in [0.27, 0.69]$ and true noise std $\sigma \in [0.016, 0.056]$ (spanning paper Fig. 2–3 values `0.022, 0.036, 0.056`; `42,000` steps at `dt = 0.005`, `monitor_period = 30`, discarding the first `450` samples = `67.5` model units) reproduces the downstate → cascade-fluid (`G ≈ 0.51–0.57`) → saturated upstate (`G ≥ 0.63`) transition.
 #
 # > **Demo-scale metric caveats**:
 # > - **Cascades AUC**: Averaging spatially across nodes *before* z-scoring and rectifying (`|z(mean_i(r_i(t)))|`) suppresses incoherent noise and restores sensitivity to synchronized coactivation excursions relative to per-node `mean(|z_i|)`.
-# > - **Fluidity (`Var(dFC)`)**: Non-overlapping `Fluidity` agrees with TVB's `compute_fluidity` (which defaults to `exclude_overlap=True`) across this compact `(G, σ_V)` grid.
-# > - **Sustained oscillations**: In this short single-seed run, both `G = 0.50` and `G = 0.72` lock rapidly into sustained high-rate oscillations rather than lingering in intermittent cascades.
+# > - **Fluidity (`Var(dFC)`)**: Non-overlapping `Fluidity` agrees with TVB's `compute_fluidity` (which defaults to `exclude_overlap=True`) and reaches a maximum on the `σ = 0.036` slice at `G = 0.57` (`0.0009` vs. `0.0008` at `G = 0.69`).
+# > - **Noise placement**: `paper.xml` does not specify whether additive white noise enters `V` only or both `(r, V)`; applying equal `σ` to `(r, V)` enables spontaneous down→up excursions near `G = 0.52–0.57` at the paper's `σ = 0.036`.
 
 # %%
-g_vals = np.linspace(0.20, 0.72, 8)
-noise_scales = np.array([0.4, 0.7, 1.0, 1.3, 1.6])
-sig_vals = 0.10 * noise_scales
+g_vals = np.linspace(0.27, 0.69, 8)
+sig_vals = np.linspace(0.016, 0.056, 5)
+noise_scales = sig_vals / sigma_base
 ic0 = br.make_downstate_ic(w.shape[0])
-n_steps, m_period = 30000, 30
+n_steps, m_period, burn_in = 42000, 30, 450
 dt = 0.005
 
 sw = nb.sweep(
@@ -126,9 +129,9 @@ sw = nb.sweep(
     device="cpu",
 )
 # sw.tavg["ctx"] has shape (len(g_vals) * len(sig_vals), T, 2, N, 1) with voi = ("r", "V")
-traces = np.asarray(sw.tavg["ctx"][:, 100:, 0, :, 0], dtype=np.float64)
-v_traces = np.asarray(sw.tavg["ctx"][:, 100:, 1, :, 0], dtype=np.float64)
-t_arr = np.arange(traces.shape[1], dtype=np.float64) * (dt * m_period)
+traces = np.asarray(sw.tavg["ctx"][:, burn_in:, 0, :, 0], dtype=np.float64)
+v_traces = np.asarray(sw.tavg["ctx"][:, burn_in:, 1, :, 0], dtype=np.float64)
+t_arr = (np.arange(traces.shape[1], dtype=np.float64) + burn_in) * (dt * m_period)
 
 keys = ("cascades_auc", "gap", "lzc", "repertoire", "fluidity_var", "fluidity_tvb")
 grids = {k: np.zeros((len(sig_vals), len(g_vals)), dtype=np.float64) for k in keys}
@@ -139,20 +142,21 @@ for idx in range(len(g_vals) * len(sig_vals)):
     for k in keys:
         grids[k][si, gi] = m[k]
 
-mid_s = 2  # nsig_v = 0.10
+mid_s = 2  # sigma = 0.036 (nsig = 6.48e-4)
 print(f"Grid finite: {bool(np.all(np.isfinite(traces)))} | shape: {traces.shape}")
-print(f"At σ_V={sig_vals[mid_s]:.2f} — G vals: {np.round(g_vals, 2)}")
+print(f"At σ={sig_vals[mid_s]:.3f} (nsig={0.5*sig_vals[mid_s]**2:.2e}) — G vals: {np.round(g_vals, 2)}")
 print(f"  Cascades AUC:   {np.round(grids['cascades_auc'][mid_s], 3)}")
 print(f"  GAP (on V):     {np.round(grids['gap'][mid_s], 2)}")
 print(f"  Fluidity (Var): {np.round(grids['fluidity_var'][mid_s], 4)}")
 print(f"  LZC (r>0.7):    {np.round(grids['lzc'][mid_s], 3)}")
 print(f"  Repertoire:     {grids['repertoire'][mid_s].astype(int)}")
 
-# Cross-check built-in TVB analyzers on the working-point trace
-wp_idx = 4 * len(sig_vals) + mid_s
+# Cross-check built-in TVB analyzers on the working-point trace (G = 0.57, sigma = 0.036)
+wp_gi = 5
+wp_idx = wp_gi * len(sig_vals) + mid_s
 r_wp = traces[wp_idx]
 print(
-    f"Working point (G={g_vals[4]:.2f}, σ={sig_vals[mid_s]:.2f}) — "
+    f"Working point (G={g_vals[wp_gi]:.2f}, σ={sig_vals[mid_s]:.3f}) — "
     f"TVB compute_fluidity={compute_fluidity(r_wp, window_size=30, window_step=10):.4f}, "
     f"TVB compute_lzc={compute_lzc((r_wp > 0.7).astype(float).ravel(), binarize='mean'):.3f}"
 )
@@ -160,7 +164,7 @@ print(
 # Plot Fig. 2: weak, fluid working point, and strong coupling
 regime_list = [
     (f"Weak (G={g_vals[0]:.2f})", traces[0 * len(sig_vals) + mid_s]),
-    (f"Working point (G={g_vals[4]:.2f})", traces[4 * len(sig_vals) + mid_s]),
+    (f"Working point (G={g_vals[wp_gi]:.2f})", traces[wp_gi * len(sig_vals) + mid_s]),
     (f"Strong (G={g_vals[7]:.2f})", traces[7 * len(sig_vals) + mid_s]),
 ]
 fig_2 = br.plot_fig2_regimes(t_arr, regime_list)
@@ -171,24 +175,26 @@ plt.show()
 #
 # We apply a brief single-pulse current (`mosaic.single_pulse_stim`) to cortical region 10 (`V` variable) and compare post-stimulus Lempel–Ziv complexity against an identical-seed unstimulated baseline (`sPCI = LZ_stim / LZ_baseline`).
 #
-# > **Consistent sPCI formula**: At weak coupling (`G = 0.20`), baseline activity is nearly silent (`LZ_base < 0.05`), so the ratio `LZ_stim / LZ_base` is undefined/inflated. Rather than mixing an incompatible additive formula into the same curve, `compute_spci_ratio` masks points with `LZ_base < 0.05` as `NaN` (plotted with hollow markers) and prints the raw ratio and additive diagnostic separately. Each point is averaged over **3 matched seeds** (`42, 43, 44`).
+# > **Consistent sPCI formula**: At weak coupling (`G = 0.27–0.48`) and saturated upstate (`G = 0.65`), baseline activity is nearly constant (`LZ_base < 0.05`), so the ratio `LZ_stim / LZ_base` is undefined/inflated. `compute_spci_ratio` delivers the pulse **after burn-in (`stim_onset = 80.0`, `resp_window = 40.0`, `sim_len = 140.0`)** and masks points with `LZ_base < 0.05` as `NaN` (plotted with hollow markers) while printing the ratio-of-means (`raw`) and additive diagnostic separately. Each point is averaged over **3 matched seeds** (`42, 43, 44`).
 
 # %%
-g_spci = np.array([0.20, 0.35, 0.50, 0.58, 0.72])
+g_spci = np.array([0.27, 0.48, 0.54, 0.56, 0.58, 0.65])
 spci_out = [
-    br.compute_spci_ratio_multiseed(sc, g=float(gv), seeds=(42, 43, 44), nsig_r=0.015, nsig_v=0.10, stim_node=10, stim_amp=2.5)
+    br.compute_spci_ratio_multiseed(
+        sc, g=float(gv), seeds=(42, 43, 44), nsig_r=nsig_base, nsig_v=nsig_base, stim_node=10, stim_amp=2.5
+    )
     for gv in g_spci
 ]
 spci_vals = np.array([r["spci"] for r in spci_out], dtype=np.float64)
 for gv, res in zip(g_spci, spci_out):
-    guard = f" [MASKED LZ_base<0.05; raw={res['spci_raw']:.3f}, add={res['spci_additive']:.3f}]" if res["spci_guarded"] else ""
+    guard = f" [MASKED LZ_base<0.05; raw={res['spci_raw']:.3f}, add={res['spci_additive']:.3f}]" if res["spci_guarded"] else f" [ratio-of-means={res['spci_raw']:.3f}]"
     sp_str = f"{res['spci']:.3f}" if np.isfinite(res["spci"]) else "NaN"
     print(f"G={gv:.2f}: LZ_base={res['lz_base']:.3f} | LZ_stim={res['lz_stim']:.3f} | sPCI={sp_str} (±{res['spci_sem']:.3f}){guard}")
 
 fig_2s1 = br.plot_fig2s1_perturbation([
     (f"Weak (G={g_spci[0]:.2f})", spci_out[0]),
     (f"Working pt (G={g_spci[2]:.2f})", spci_out[2]),
-    (f"Strong (G={g_spci[4]:.2f})", spci_out[4]),
+    (f"Strong (G={g_spci[-1]:.2f})", spci_out[-1]),
 ])
 plt.show()
 
@@ -202,10 +208,10 @@ plt.show()
 # Empirical TMS-EEG / resting-EEG recordings from Sarasso et al. (2015) are not bundled in this repository. To illustrate the paper's core prediction (Figs. 4–5), we simulate 4 seeds per synthetic state (Wake-like fluid working point, Ketamine-like elevated noise, Propofol-like and Xenon-like subcritical coupling) and report 1D linear classification accuracies for *Conscious vs. Unconscious* and *Wake vs. Anesthesia*.
 
 # %%
-state_res = br.run_synthetic_state_classification(sc, dt=0.005, n_steps=24000, monitor_period=30, n_seeds=4)
+state_res = br.run_synthetic_state_classification(sc, dt=0.005, n_steps=36000, burn_in_samples=450, monitor_period=30, n_seeds=4)
 y_con = np.array([r["conscious"] for r in state_res["rows"]], dtype=bool)
 y_ane = np.array([r["anesthetized"] for r in state_res["rows"]], dtype=bool)
-for k in ("fluidity_var", "repertoire", "lzc", "gap"):
+for k in ("fluidity_var", "repertoire", "lzc", "gap", "lzc_z", "repertoire_z"):
     vals = np.array([r[k] for r in state_res["rows"]], dtype=np.float64)
     a_c, _ = br.best_1d_linear_accuracy(vals, y_con)
     a_a, _ = br.best_1d_linear_accuracy(vals, y_ane)

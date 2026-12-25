@@ -34,6 +34,7 @@ TODO: Fix compatibility with  Python 3 and recent numpy
 .. moduleauthor:: Marmaduke Woodman <marmaduke.woodman@univ-amu.fr>
 
 """
+import warnings
 import numpy
 
 
@@ -72,6 +73,9 @@ def sampen(y, m=2, r=None, qse=False, taus=1, info=False,
 
     """
 
+    # convert input to 1-D float64 array (supports Python lists/tuples)
+    y = numpy.asarray(y, dtype=numpy.float64).ravel()
+
     # if multiple scales given, run on each
     if isinstance(taus, (list, tuple, numpy.ndarray)):
         results = [
@@ -81,16 +85,28 @@ def sampen(y, m=2, r=None, qse=False, taus=1, info=False,
         ]
         return results if info else numpy.array(results)
 
+    m = int(m)
+    taus = int(taus)
+    if m < 1:
+        raise ValueError(f"Embedding dimension m must be >= 1, got {m}.")
+    if taus < 1:
+        raise ValueError(f"Scale factor taus must be >= 1, got {taus}.")
+
     # helper function to reformat arrays for matching
     subseq = lambda y, n: y[tile(r_[0:n], (y.size - n + 1, 1)) + r_[0:y.size - n + 1][:, na]]
 
-    # default value of r
+    # default value of r (computed on uncoarsened signal per Costa et al. 2002)
     if r is None:
         r = 0.15 * y.std()
 
     # if we have a scale factor, coarsen time series 
     if taus > 1:
         y = y[:y.shape[0] // taus * taus].reshape((-1, taus)).mean(axis=1)
+
+    if y.size <= m + 1:
+        raise ValueError(
+            f"Coarsened signal length ({y.size}) must be > m + 1 ({m + 1})."
+        )
 
     # compute embedding of signal dims m, m+1 over the same N - m templates
     Y1 = subseq(y[:-1], m)
@@ -107,7 +123,7 @@ def sampen(y, m=2, r=None, qse=False, taus=1, info=False,
 
     # ref 2, last paragraph of methods, warn inaccurate estimate
     if c2 < 5:
-        print("m+1 template match count is low, %d < 5" % c2)
+        warnings.warn("m+1 template match count is low, %d < 5" % c2, UserWarning, stacklevel=2)
 
     if c1 == 0:
         p = numpy.nan
@@ -118,6 +134,8 @@ def sampen(y, m=2, r=None, qse=False, taus=1, info=False,
     else:
         p = c2 * 1.0 / c1
         e = -log(p / (2 * r) if qse else p)
+        if e == 0.0:
+            e = numpy.float64(0.0)
 
     if info:
         return e, p, c2, c1

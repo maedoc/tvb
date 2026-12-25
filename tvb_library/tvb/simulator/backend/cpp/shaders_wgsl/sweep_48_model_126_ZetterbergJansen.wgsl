@@ -3,7 +3,7 @@
 
 fn h_sigm_zj(v_sv: f32, v_e0: f32, v_rho_1: f32, v_rho_2: f32) -> f32 {
   let v_pi: f32 = TVB_PI_F;
-  return tvb_div_one_plus_exp_f(((2.0) * (v_e0)), ((v_rho_1) * (((v_rho_2) - (v_sv)))));
+  return select(tvb_div_one_plus_exp_f(((2.0) * (v_e0)), ((v_rho_1) * (((v_rho_2) - (v_sv))))), 0.0, ((((v_rho_1) * (((v_rho_2) - (v_sv))))) > (709.0)));
 }
 
 @compute @workgroup_size(64, 1, 1)

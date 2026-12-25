@@ -334,7 +334,7 @@ class JansenRit(Model):
             w = 0.005 [s]
 
         """
-        if y.ndim == 3 and y.shape[2] > 1:
+        if y.ndim != 3 or y.shape[2] > 1:
             return self._numpy_dfun(y, c, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_jansen_rit)
         if nb_dfun is None:
@@ -570,7 +570,7 @@ class ZetterbergJansen(Model):
             (
                 "sigm_zj",
                 "sv, e0, rho_1, rho_2",
-                "(2.0 * e0) / (1.0 + exp(rho_1 * (rho_2 - sv)))",
+                "0.0 if (rho_1 * (rho_2 - sv)) > 709.0 else (2.0 * e0) / (1.0 + exp(rho_1 * (rho_2 - sv)))",
             )
         ],
     )

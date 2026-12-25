@@ -34,12 +34,24 @@ fn main(
     let y = S(ob + (i % nb));
     var r: f32 = 0.0;
     switch (op) {
-      case 0u: { r = x + alpha * y; }
-      case 1u: { r = x - alpha * y; }
+      case 0u: {
+        if (alpha == 0.0) {
+          r = x;
+        } else {
+          r = x + alpha * y;
+        }
+      }
+      case 1u: {
+        if (alpha == 0.0) {
+          r = x;
+        } else {
+          r = x - alpha * y;
+        }
+      }
       case 2u: { r = alpha * x * y; }
       case 3u: { r = alpha * x / y; }
       case 4u: { r = alpha * x * (1.0 - y * y); }
-      case 5u: { r = select(0.0, alpha * x, y > 0.0); }
+      case 5u: { r = select(select(0.0, alpha * x, y > 0.0), y, dl_isnan(y)); }
       case 6u: { r = alpha * x * gelu_grad(y); }
       case 7u: { r = alpha * x * y * (1.0 - y); }
       case 8u: {

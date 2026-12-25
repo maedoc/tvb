@@ -1804,10 +1804,11 @@ def continue_limit_cycles(
     iuz_list = list(auto_kwargs.pop("iuz", []) or [])
     vuz_list = list(auto_kwargs.pop("vuz", []) or [])
     if stop_period is not None:
-        if float(stop_period) <= 0.0:
-            raise ValueError(f"stop_period must be positive, got {stop_period!r}.")
+        sp_val = float(stop_period)
+        if not math.isfinite(sp_val) or sp_val <= 0.0:
+            raise ValueError(f"stop_period must be finite and positive, got {stop_period!r}.")
         iuz_list.append(-10)
-        vuz_list.append(float(stop_period))
+        vuz_list.append(sp_val)
     if uz is not None:
         for val in uz:
             iuz_list.append(0)
@@ -2232,6 +2233,10 @@ def continue_custom(
         ips == 2 and icp is not None and len(icp) >= 2 and int(icp[1]) != 10
     )
 
+    if param_names is None and not inferred_pnames:
+        raise ValueError(
+            "continue_custom requires non-empty start_params or explicit param_names."
+        )
     if is_2d:
         if ips == 2:
             if restart_kind in ("LPC", "BPC", "PD", "TR"):

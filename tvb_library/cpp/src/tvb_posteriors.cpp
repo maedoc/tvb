@@ -1935,6 +1935,12 @@ CppShootingPosterior::CppShootingPosterior(CppShootingPosteriorConfig cfg) : cfg
       throw std::invalid_argument(
           "CppShootingPosterior: invalid pool budget / workers");
     }
+    for (const auto &sl : cfg_.param_slots) {
+      if (sl.kind == CppFitSlotKind::InitialState) {
+        throw std::invalid_argument(
+            "CppShootingPosterior: InitialState slot is forbidden in param_slots");
+      }
+    }
 
     for (int w = 0; w < cfg_.n_windows; ++w) {
       const auto &wn = cfg_.window_nets[static_cast<size_t>(w)];
@@ -2277,6 +2283,16 @@ bool CppShootingPosterior::eval_with_context(const double *u, double &lp_out, do
       }
     }
 
+    const uint64_t base_abs = shared_cfg.initial_histories.empty()
+                                  ? uint64_t{0}
+                                  : shared_cfg.initial_histories[0].abs_step;
+    const uint64_t base_stim =
+        shared_cfg.initial_histories.empty()
+            ? uint64_t{0}
+            : shared_cfg.initial_histories[0].stim_step_init;
+    const uint64_t n_steps_u64 =
+        static_cast<uint64_t>(std::max(0, shared_cfg.n_steps));
+
     // Phase 1: Parallel forward rollouts & monitor target losses
     slot.parallel_for_windows(static_cast<size_t>(W), [&](size_t wi) {
       check_cancel();
@@ -2284,7 +2300,48 @@ bool CppShootingPosterior::eval_with_context(const double *u, double &lp_out, do
       cfg_w.collect_outputs = true;
       cfg_w.collect_final_states = true;
       cfg_w.want_grad_initial_states = want_grad;
-      if (wi != 0u) cfg_w.initial_histories.clear();
+      if (wi != 0u) {
+        cfg_w.initial_histories.clear();
+        bool win_needs_step_offset = (base_abs > 0u || base_stim > 0u);
+        if (!win_needs_step_offset) {
+          for (const auto &sn : cfg_.window_nets[wi]->subnets) {
+            if (!sn.stimuli.empty() ||
+                (sn.expr_program != nullptr &&
+                 (sn.expr_program->uses_time() ||
+                  sn.expr_program->uses_time_mod()))) {
+              win_needs_step_offset = true;
+              break;
+            }
+          }
+        }
+        if (win_needs_step_offset) {
+          if (n_steps_u64 > 0u &&
+              wi > (std::numeric_limits<uint64_t>::max() -
+                    std::max(base_abs, base_stim)) /
+                       n_steps_u64) {
+            throw std::invalid_argument(
+                "CppShootingPosterior: window step offset overflows uint64_t");
+          }
+          const uint64_t win_off = static_cast<uint64_t>(wi) * n_steps_u64;
+          const uint64_t abs_w = base_abs + win_off;
+          const uint64_t stim_w = base_stim + win_off;
+          cfg_w.initial_histories.reserve(n_sn);
+          for (size_t s = 0u; s < n_sn; ++s) {
+            tvb::ir::InitialHistoryOverride ih;
+            ih.subnet_idx = static_cast<int>(s);
+            ih.history = win_init_f32[wi][s];
+            ih.t_hist = 1;
+            ih.hist_is_cvars_only = false;
+            ih.classic_circular = false;
+            ih.hist_n_nodes = cfg_.window_nets[wi]->subnets[s].n_nodes;
+            ih.abs_step = abs_w;
+            ih.stim_step_init = stim_w;
+            ih.treat_as_init_state = true;
+            ih.reset_monitors_at_zero = true;
+            cfg_w.initial_histories.push_back(std::move(ih));
+          }
+        }
+      }
       cfg_w.initial_states = win_init_f32[wi];
 
       const tvb::ir::AdjointRunner *prev_ptr = slot.runners[wi].get();

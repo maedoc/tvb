@@ -45,8 +45,8 @@
 # | Aspect | Kasanov et al. (2025) | This Demo |
 # |---|---|---|
 # | Behavioral cohort | Exp 1 (*n* = 31), 3 tasks × 2 loads | Full OSF `v2qwc` `Exp1_behData.csv` (*n* = 31) paired verum − sham analysis |
-# | EEG finding & caveat | No theta change in rest or task; reduced **WM delay-period** alpha enhancement (25 public subj on `ds005034`) | Illustrative paired `sub-04` resting EC EEG (~174 MB cached; note `ses-verum` lacks an `eyec` marker before `eyeo` at `152.2 s`) |
-# | Mechanism | Empirical null theta + off-target alpha suppression | Native TVB **`nb.sweep`** (`monitor="raw"`, true `dt = 1.0 ms` from `sw_relax.times`) showing rapid post-stimulus relaxation (`τ ≈ 68–210 ms`) limits aftereffects even when online PLV ≈ 0.99; matching Python Euler for Arnold tongue (A) & 6-node phenomenological `adapt` circuit (C–D) |
+# | EEG finding & caveat | No theta/alpha change at rest (`n = 25`: theta `p = .285`, alpha `p = .466`, CSD Laplacian + ICA + Fz/posterior ROIs); reduced **WM delay-period** alpha (`p = .002`) & beta (`p = .015`) | Illustrative paired `sub-04` resting EC EEG all-channel avg (`116/119` good ch, no CSD/ICA/ROI selection; note `ses-verum` lacks an `eyec` marker before `eyeo` at `152.2 s`) |
+# | Mechanism | Empirical null rest + WM-delay alpha/beta suppression | Native TVB **`nb.sweep`** (`monitor="raw"`, `HeunDeterministic(dt = 0.5 ms)`, `simulation_length = 2500.0 ms`) confirming theoretical post-stimulus relaxation (`τ = 1/|a| ≈ 100–1000 ms`) limits aftereffects even when online PLV ≈ 0.99; matching Python Euler for Arnold tongue (A) & 6-node phenomenological `adapt` circuit (C–D) |
 
 # %% [markdown]
 # ## 1. Empirical Resting-State EEG & Behavioral Working-Memory Results
@@ -54,9 +54,9 @@
 # We load the paired Experiment 1 behavioral dataset (`Exp1_behData.csv`) and illustrative paired
 # `sub-04` sham vs. verum resting-state EEG (`ds005034`), compute Welch PSD and bandpower using TVB's
 # native `compute_welch_psd` / `compute_bandpower`, and examine both the null working-memory effect
-# and off-target alpha suppression. *Caveat:* Kasanov et al. (2025) reported **no change in theta
-# during rest or task** and reduced **working-memory delay-period** alpha enhancement; `sub-04`
-# `ses-verum` lacks an explicit `eyec` event marker before `eyeo` at `152.2 s`.
+# and off-target alpha suppression. *Caveat:* Kasanov et al. (2025) reported **null resting EEG** (theta `p = .285`, alpha `p = .466`,
+# `n = 25` with CSD Laplacian, ICA, and Fz/posterior ROIs) and significant suppression only during the **WM delay period**
+# (alpha `p = .002`, beta `p = .015`); here `sub-04` averages all good channels without CSD/ICA/ROIs, and `ses-verum` lacks an explicit `eyec` event marker before `eyeo` at `152.2 s`.
 
 # %%
 import matplotlib.pyplot as plt
@@ -102,9 +102,9 @@ plt.show()
 # Therefore, the critical biophysical limit is **offline persistence**, not failure of online
 # phase-locking: we run TVB's native C++ **`nb.sweep`** across subcritical Hopf bifurcation values
 # $a \in [-0.010, -0.001]\,\mathrm{ms}^{-1}$ starting from small linear radius $r_0 = 0.005$
-# ($r_0^2 = 2.5\times 10^{-5} \ll |a|$) and read `sw_relax.times` directly (`dt = 1.0 ms` raw step),
-# confirming linear exponential relaxation $\tau = 1/|a| \approx 100\text{–}1000\,\mathrm{ms}$ once
-# stimulation ends.
+# ($r_0^2 = 2.5\times 10^{-5} \ll |a|$) with `HeunDeterministic(dt = 0.5 ms)` over `2500.0 ms` and read `sw_relax.times` directly,
+# confirming linear exponential relaxation $\tau = 1/|a| \approx 100\text{–}1000\,\mathrm{ms}$ once stimulation ends
+# (avoiding the spurious Euler `dt = 1.0 ms` radial growth $0.5(\omega_0\,dt)^2 \approx +0.000711\,\mathrm{ms}^{-1}$).
 
 # %%
 freqs_hz = np.linspace(4.0, 8.0, 17)
@@ -140,7 +140,7 @@ hopf_m = models.SupHopf(
 sn_theta = Subnetwork(
     name="theta",
     model=hopf_m,
-    scheme=integrators.EulerDeterministic(dt=1.0),
+    scheme=integrators.HeunDeterministic(dt=0.5),
     nnodes=1,
     monitors=[monitors.TemporalAverage(period=5.0)],
 )
@@ -150,7 +150,7 @@ sn_theta.projections = [
 net_theta = NetworkSet(subnets=[sn_theta]).configure()
 sw_relax = nb.sweep(
     net_theta,
-    simulation_length=1500.0,
+    simulation_length=2500.0,
     burn_in_ms=0.0,
     monitor="raw",
     initial_states=[np.array([0.005, 0.0], dtype=np.float64).reshape(1, 2, 1, 1)],
@@ -184,7 +184,9 @@ print(
 # cross-band adaptation state `adapt`, while evaluating TVB `Sinusoid` and `monitors.EEG.from_region_gain.gain`),
 # we apply a dipolar `Fpz–CPz` 6 Hz `Sinusoid` drive across 3 stimulation strengths
 # (`sham = 0.0`, `weak = 0.0005`, `strong = 0.0012`) to a 6-node fronto-parietal circuit
-# (3 frontal theta hubs + 3 posterior alpha hubs).
+# (3 frontal theta hubs + 3 posterior alpha hubs). Post-stimulation EEG is average-referenced
+# (matching `monitors.EEG.sample`, with `obsnoise=None`) over a `4000 ms` window and scored with
+# `nperseg = 1000, noverlap = 500` (7 overlapping segments at `1 Hz` bin spacing).
 
 # %%
 n_nodes = 6
@@ -207,7 +209,7 @@ leadfield = np.array([
     [0.4, 0.6, 0.4, 0.4, 0.6, 0.4],
 ])
 eeg_mon = monitors.EEG.from_region_gain(leadfield, period=1.0)
-t_sim = np.arange(0.0, 8500.0, 1.0)
+t_sim = np.arange(0.0, 10000.0, 1.0)
 stim_on, stim_off = 2000, 6000
 
 
@@ -237,8 +239,9 @@ def run_frontoparietal_condition(amp_tacs: float, n_trials: int = 8, seed0: int 
             xn = xn + dt_fp * dx + 0.0008 * rr.standard_normal(n_nodes)
             yn = yn + dt_fp * dy + 0.0008 * rr.standard_normal(n_nodes)
             tr_x[k] = xn
-        eeg_post = tr_x[stim_off : stim_off + 2500] @ eeg_mon.gain.T
-        fr, psd_ch = compute_welch_psd(eeg_post, fs=1000.0, nperseg=2000, noverlap=1000, axis=0)
+        eeg_post = tr_x[stim_off : stim_off + 4000] @ eeg_mon.gain.T
+        eeg_post = eeg_post - eeg_post.mean(axis=1, keepdims=True)  # average ref matching monitors.EEG
+        fr, psd_ch = compute_welch_psd(eeg_post, fs=1000.0, nperseg=1000, noverlap=500, axis=0)
         psd_m = psd_ch.mean(axis=1)
         bp = compute_bandpower(fr, psd_m, {"theta": (4.0, 8.0), "alpha": (8.0, 13.0)}, relative=False)
         freqs_out = fr

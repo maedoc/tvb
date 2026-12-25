@@ -99,20 +99,53 @@ class EpileptorModelPlot(HasTraits):
         self.burster_parameters = dict()
         self.default_burster_parameters = dict()
         self.default_widget_values = dict()
+        self._suppress_observers = False
 
-    def show(self, burster_class='default'):
-        """ Generate the interactive Epileptor Model Simulator with the desired burster class. """
+    def show(self, burster_class='default', dstar=None, modification=None, slow=False):
+        """ Generate the interactive Epileptor Model Simulator with the desired configuration. """
 
         self.set_default_burster_parameters()
-        ui = self.create_ui(burster_class = burster_class)
-        self.configure_model(slow=False)
-        
-        if burster_class == 'default':
-            self.configure_sim()
+        self._suppress_observers = True
+        try:
+            ui = self.create_ui(burster_class=burster_class)
+            self.configure_model(slow=bool(slow))
+            if slow:
+                self.slowmod_checkbox.value = True
+                self.burster_choice.value = 'default'
+                self.burster_choice.disabled = True
+                self.simulation_length_slider.value = 14
+            elif burster_class != 'default':
+                params = self.default_burster_parameters[burster_class]
+                self.burster_parameters = params
+                A, B, c = params['A'], params['B'], params['c']
+                self.model.mu1_start = np.array([-A[1]])
+                self.model.mu2_start = np.array([A[0]])
+                self.model.nu_start = np.array([A[2]])
+                self.model.mu1_stop = np.array([-B[1]])
+                self.model.mu2_stop = np.array([B[0]])
+                self.model.nu_stop = np.array([B[2]])
+                self.model.c = np.array([c])
+                self.simulation_length_slider.value = int(params['sl'])
+            if dstar is not None:
+                d_val = float(np.asarray(dstar).ravel()[0])
+                self.dstar_checkbox.value = True
+                self.dstar_value.value = d_val
+                self.model.dstar = np.array([d_val])
+                self.burster_choice.disabled = True
+            if modification is not None:
+                m_val = bool(np.asarray(modification).ravel()[0])
+                self.mod_checkbox.value = m_val
+                self.model.modification = np.array([m_val])
+                self.burster_choice.disabled = True
+            self.sim_length = 2**int(self.simulation_length_slider.value)
+        finally:
+            self._suppress_observers = False
+
+        self.configure_sim()
+        if self.slow_model:
+            self.plot_slow_model()
         else:
-            self.update_burster_parameters(burster_class)
-        
-        self.plot_model()
+            self.plot_model()
         display(ui)
 
     def create_ui(self, burster_class):
@@ -210,22 +243,31 @@ class EpileptorModelPlot(HasTraits):
 
     def update_to_slow_model(self, val):
         """ Toggle Model to Epileptor Codim Slow Model. """
-
-        if self.slowmod_checkbox.value:
-            self.burster_choice.value = 'default'
-            self.burster_choice.disabled = True
-            self.configure_model(slow=True)
-
-            self.simulation_length_slider.value = 14
+        if self._suppress_observers:
+            return
+        self._suppress_observers = True
+        try:
+            if self.slowmod_checkbox.value:
+                self.burster_choice.value = 'default'
+                self.burster_choice.disabled = True
+                self.configure_model(slow=True)
+                self.simulation_length_slider.value = 14
+            else:
+                self.burster_choice.disabled = False
+                self.configure_model(slow=False)
+            self.sim_length = 2**int(self.simulation_length_slider.value)
+        finally:
+            self._suppress_observers = False
+        self.configure_sim()
+        if self.slow_model:
+            self.plot_slow_model()
         else:
-            self.burster_choice.disabled = False
-            self.configure_model(slow=False)
-            self.configure_sim()
             self.plot_model()
 
     def update_sim_parameters(self, val):
         """ Update Simulation Length and Simulate Model. """
-
+        if self._suppress_observers:
+            return
         self.sim_length = 2**int(self.simulation_length_slider.value)
         self.configure_sim()
         if self.slow_model:
@@ -235,42 +277,53 @@ class EpileptorModelPlot(HasTraits):
 
     def update_burster_parameters(self, val):
         """ Update the Burster Parameters of Model, configure and simulate model. """
-
+        if self._suppress_observers:
+            return
         self.burster_parameters = self.default_burster_parameters[self.burster_choice.value]
 
         A = self.burster_parameters['A']
         B = self.burster_parameters['B']
         c = self.burster_parameters['c']
-        
-        if self.burster_choice.value != 'default':
-            self.model.mu1_start=np.array([-A[1]]) 
-            self.model.mu2_start=np.array([A[0]]) 
-            self.model.nu_start=np.array([A[2]])
-            self.model.mu1_stop=np.array([-B[1]]) 
-            self.model.mu2_stop=np.array([B[0]]) 
-            self.model.nu_stop=np.array([B[2]]) 
-            self.model.c=np.array([c])
-            self.simulation_length_slider.value = int(self.burster_parameters['sl'])
-        else:
-            self.simulation_length_slider.value = 10
-            self.configure_model(slow=False)
-        
+
+        self._suppress_observers = True
+        try:
+            if self.burster_choice.value != 'default':
+                self.model.mu1_start = np.array([-A[1]])
+                self.model.mu2_start = np.array([A[0]])
+                self.model.nu_start = np.array([A[2]])
+                self.model.mu1_stop = np.array([-B[1]])
+                self.model.mu2_stop = np.array([B[0]])
+                self.model.nu_stop = np.array([B[2]])
+                self.model.c = np.array([c])
+                self.simulation_length_slider.value = int(self.burster_parameters['sl'])
+            else:
+                self.simulation_length_slider.value = 10
+                self.configure_model(slow=False)
+            self.sim_length = 2**int(self.simulation_length_slider.value)
+        finally:
+            self._suppress_observers = False
+
         self.configure_sim()
         self.plot_model()
 
     def update_model_parameters(self, val):
         """ Update Model Parameters, configure and simulate Model. """
-
+        if self._suppress_observers:
+            return
         if self.dstar_checkbox.value or self.mod_checkbox.value:
             self.burster_choice.disabled = True
-            self.model.dstar = np.array([self.dstar_value.value])
+            if self.dstar_checkbox.value:
+                self.model.dstar = np.array([self.dstar_value.value])
+            else:
+                self.model.dstar = np.array(type(self.model).dstar.default, copy=True)
             self.model.modification = np.array([self.mod_checkbox.value])
-            self.configure_sim()
-            self.plot_model()
         else:
             self.burster_choice.disabled = False
-            self.configure_model()
-            self.configure_sim()
+            self.configure_model(slow=self.slow_model)
+        self.configure_sim()
+        if self.slow_model:
+            self.plot_slow_model()
+        else:
             self.plot_model()
 
 
@@ -326,12 +379,17 @@ class EpileptorModelPlot(HasTraits):
 
     def plot_slow_model(self):
         """ Plot Slow Model Simulation Output. """
-
-        self.fig.clear()
-        
-        plt.plot(self.tavg_time, self.tavg_data[:, 0, 0, 0], label='x')
-        plt.plot(self.tavg_time, self.tavg_data[:, 1, 0, 0], label='z')
-        plt.legend()
-        plt.grid(True)
-        plt.xlabel('Time (ms)')
-        plt.ylabel("Temporal average")
+        self.op.clear_output(wait=True)
+        with plt.ioff():
+            if not self.fig:
+                self.fig = plt.figure(figsize=(9, 5))
+            self.fig.clear()
+            ax = self.fig.add_subplot(111)
+            ax.plot(self.tavg_time, self.tavg_data[:, 0, 0, 0], label='x')
+            ax.plot(self.tavg_time, self.tavg_data[:, 1, 0, 0], label='z')
+            ax.legend()
+            ax.grid(True)
+            ax.set_xlabel('Time (ms)')
+            ax.set_ylabel("Temporal average")
+            with self.op:
+                display(self.fig.canvas)

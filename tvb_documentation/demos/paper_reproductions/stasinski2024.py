@@ -358,17 +358,21 @@ def compute_mmf_score(
     *,
     tr_s: float = 0.72,
     win_samples: int = 20,
+    window_step: int = 1,
     d1: float = 1.0,
     d2: float = 0.75,
 ) -> Dict[str, float]:
-    """Compute FC correlation, ``1 - KSD_FCD``, and Multimodal Factor MMF (Eq. 6)."""
+    """Compute FC correlation, ``1 - KSD_FCD``, and Multimodal Factor MMF (Eq. 6).
+
+    ``window_step`` defaults to ``1`` to match the plotted ``compute_sw_fcd`` FCD matrices.
+    """
     fc_s = compute_fc(bold_sim)
     fc_r = compute_fc(bold_ref)
     iu = np.triu_indices(fc_s.shape[0], k=1)
     r_fc = float(np.corrcoef(fc_s[iu], fc_r[iu])[0, 1])
     r_fc = 0.0 if np.isnan(r_fc) else r_fc
-    _, fcd_s = compute_sw_fcd(bold_sim, window_size=win_samples, window_step=2, tr_s=tr_s)
-    _, fcd_r = compute_sw_fcd(bold_ref, window_size=win_samples, window_step=2, tr_s=tr_s)
+    _, fcd_s = compute_sw_fcd(bold_sim, window_size=win_samples, window_step=window_step, tr_s=tr_s)
+    _, fcd_r = compute_sw_fcd(bold_ref, window_size=win_samples, window_step=window_step, tr_s=tr_s)
     ksd = float(fcd_ks_distance(fcd_s, fcd_r)) if (fcd_s.size > 0 and fcd_r.size > 0) else 1.0
     sim_fcd = 1.0 - ksd
     mmf = (d1 * r_fc + d2 * sim_fcd) / (d1 + d2)
@@ -440,7 +444,7 @@ def plot_fig5_6_small_net(
     axes[0].set_xticks(range(len(eta_vals))); axes[0].set_xticklabels([f"{e:g}" for e in eta_vals])
     axes[0].set_yticks(range(len(tau_vals))); axes[0].set_yticklabels([f"{t:g}" for t in tau_vals])
     axes[0].set_xlabel(r"Learning rate $\eta$"); axes[0].set_ylabel(r"Window $\tau_d$ (ms)")
-    axes[0].set_title(r"A  Small-Network dFIC Error (% from $y_0^{\mathrm{target}}$)", fontweight="bold")
+    axes[0].set_title(r"A  Small-Network dFIC Error (×: $\leq$5%; paper: $\leq$1%)", fontweight="bold")
     for r_i in range(len(tau_vals)):
         for c_i in range(len(eta_vals)):
             if err_pct[r_i, c_i] <= 5.0:
@@ -476,12 +480,16 @@ def plot_fig8_psd_and_pfic(
     f_off, psd_off = compute_welch_psd(psp_off - np.mean(psp_off, axis=0, keepdims=True), fs=fs_hz, axis=0)
     fmask = (f_on >= 0.5) & (f_on <= 30.0)
     fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0))
-    axes[0].plot(t_s, y0_on.mean(axis=1), color="#1f77b4", lw=1.3, label="post-FIC")
-    axes[0].plot(t_s, y0_off.mean(axis=1), color="#111827", ls="--", lw=1.1, label="no-FIC")
+    y_on_m = y0_on.mean(axis=1)
+    y_off_m = y0_off.mean(axis=1)
+    axes[0].plot(t_s, y_on_m, color="#1f77b4", lw=1.3, label="post-FIC")
+    axes[0].plot(t_s, y_off_m, color="#111827", ls="--", lw=1.1, label="no-FIC")
     axes[0].axhline(y0_target, color="#d62728", ls=":", lw=1.1, label=r"$y_0^{\mathrm{target}}$")
+    y_hi = float(max(y_on_m.max(), y_off_m.max(), y0_target))
+    axes[0].set_ylim(0.0, y_hi * 1.24)
     axes[0].set_xlabel("Time (s)"); axes[0].set_ylabel(r"Mean $y_0$ (mV)")
     axes[0].set_title("A  Whole-Brain Activity Regulation", fontweight="bold")
-    axes[0].legend(fontsize=7.5, frameon=False); axes[0].grid(alpha=0.2)
+    axes[0].legend(fontsize=7.3, frameon=False, ncol=3, loc="upper center"); axes[0].grid(alpha=0.2)
 
     axes[1].semilogy(f_on[fmask], np.mean(psd_on[fmask], axis=1) + 1e-12, color="#1f77b4", lw=1.8, label="post-FIC")
     axes[1].semilogy(f_off[fmask], np.mean(psd_off[fmask], axis=1) + 1e-12, color="#d62728", lw=1.5, ls="--", label="no-FIC")
@@ -514,7 +522,7 @@ def plot_fig12_15_fc_poincare(
     """Figs. 12 & 15: BOLD FC/FCD comparison and Poincaré recurrence regime switching."""
     fig, axes = plt.subplots(2, 2, figsize=(11.4, 8.2))
     im0 = axes[0, 0].imshow(fc_on, cmap="RdBu_r", vmin=-1.0, vmax=1.0)
-    axes[0, 0].set_title("A  Post-FIC BOLD FC", fontweight="bold")
+    axes[0, 0].set_title("A  Post-FIC BOLD FC (GSR)", fontweight="bold")
     fig.colorbar(im0, ax=axes[0, 0], shrink=0.82)
 
     iu_on = fcd_on[np.triu_indices(fcd_on.shape[0], k=1)]
@@ -546,7 +554,7 @@ def _draw_poincare(ax: plt.Axes, pairs: Sequence[np.ndarray], indegree: np.ndarr
     ax.axvline(6.0, color="#d62728", ls="--", lw=0.9); ax.axhline(6.0, color="#d62728", ls="--", lw=0.9)
     fracs = [100.0 * np.mean(counts == k) for k in (1, 2, 3)]
     ax.text(
-        0.03, 0.96, f"Regimes (1/2/3): {fracs[0]:.0f}% / {fracs[1]:.0f}% / {fracs[2]:.0f}%",
+        0.03, 0.96, f"Regions visited (1/2/3): {fracs[0]:.0f}% / {fracs[1]:.0f}% / {fracs[2]:.0f}%",
         transform=ax.transAxes, va="top", fontsize=7.8,
         bbox={"boxstyle": "round,pad=0.25", "facecolor": "white", "alpha": 0.85},
     )

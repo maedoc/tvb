@@ -111,7 +111,8 @@ void bind_ml_submodule(nb::module_ &m) {
           },
           [](DlTape &t, nb::handle h) {
             t.static_data = extract_f32_or_u32_bits(h);
-          })
+          },
+          nb::for_getter(nb::rv_policy::automatic))
       .def_prop_rw(
           "sim_init",
           [](const DlTape &t) {
@@ -119,7 +120,8 @@ void bind_ml_submodule(nb::module_ &m) {
           },
           [](DlTape &t, nb::handle h) {
             t.sim_init = extract_f32_or_u32_bits(h);
-          })
+          },
+          nb::for_getter(nb::rv_policy::automatic))
       .def_rw("sim_total", &DlTape::sim_total)
       .def_rw("mf_total", &DlTape::mf_total)
       .def_rw("out_total", &DlTape::out_total)

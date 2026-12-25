@@ -88,6 +88,35 @@ fn h_h_gate(v_n: f32) -> f32 {
   return ((1.100000023841858) - (tvb_logistic_neg_f(((-8.0) * (((v_n) - (0.4000000059604645)))))));
 }
 
+fn h_pos_log_ratio(v_a: f32, v_b: f32) -> f32 {
+  let v_pi: f32 = TVB_PI_F;
+  let v_Cnap: f32 = 21.0;
+  let v_DCnap: f32 = 2.0;
+  let v_Ckp: f32 = 5.5;
+  let v_DCkp: f32 = 1.0;
+  let v_Cmna: f32 = -24.0;
+  let v_DCmna: f32 = 12.0;
+  let v_Chn: f32 = 0.4000000059604645;
+  let v_DChn: f32 = -8.0;
+  let v_Cnk: f32 = -19.0;
+  let v_DCnk: f32 = 18.0;
+  let v_g_Cl: f32 = 7.5;
+  let v_g_Na: f32 = 40.0;
+  let v_g_K: f32 = 22.0;
+  let v_g_Nal: f32 = 0.019999999552965164;
+  let v_g_Kl: f32 = 0.11999999731779099;
+  let v_rho: f32 = 250.0;
+  let v_w_i: f32 = 2160.0;
+  let v_w_o: f32 = 720.0;
+  let v_Na_i0: f32 = 16.0;
+  let v_Na_o0: f32 = 138.0;
+  let v_K_i0: f32 = 130.0;
+  let v_K_o0: f32 = 4.800000190734863;
+  let v_Cl_i0: f32 = 5.0;
+  let v_Cl_o0: f32 = 112.0;
+  return tvb_pos_log_ratio_f(select(v_a, select(v_a, 9.999999974752427e-07, ((((v_a) - (v_a))) == (0.0))), ((v_a) < (9.999999974752427e-07))), select(v_b, select(v_b, 9.999999974752427e-07, ((((v_b) - (v_b))) == (0.0))), ((v_b) < (9.999999974752427e-07))));
+}
+
 fn h_I_K_form(v_V: f32, v_n: f32, v_K_o: f32, v_K_i: f32) -> f32 {
   let v_pi: f32 = TVB_PI_F;
   let v_Cnap: f32 = 21.0;
@@ -114,7 +143,7 @@ fn h_I_K_form(v_V: f32, v_n: f32, v_K_o: f32, v_K_i: f32) -> f32 {
   let v_K_o0: f32 = 4.800000190734863;
   let v_Cl_i0: f32 = 5.0;
   let v_Cl_o0: f32 = 112.0;
-  return ((((v_g_Kl) + (((v_g_K) * (v_n))))) * (((v_V) - (((26.639999389648438) * (tvb_pos_log_ratio_f(v_K_o, v_K_i)))))));
+  return ((((v_g_Kl) + (((v_g_K) * (v_n))))) * (((v_V) - (((26.639999389648438) * (h_pos_log_ratio(v_K_o, v_K_i)))))));
 }
 
 fn h_I_Na_form(v_V: f32, v_Na_o: f32, v_Na_i: f32, v_n: f32) -> f32 {
@@ -143,7 +172,7 @@ fn h_I_Na_form(v_V: f32, v_Na_o: f32, v_Na_i: f32, v_n: f32) -> f32 {
   let v_K_o0: f32 = 4.800000190734863;
   let v_Cl_i0: f32 = 5.0;
   let v_Cl_o0: f32 = 112.0;
-  return ((((v_g_Nal) + (((((v_g_Na) * (h_m_inf(v_V)))) * (h_h_gate(v_n)))))) * (((v_V) - (((26.639999389648438) * (tvb_pos_log_ratio_f(v_Na_o, v_Na_i)))))));
+  return ((((v_g_Nal) + (((((v_g_Na) * (h_m_inf(v_V)))) * (h_h_gate(v_n)))))) * (((v_V) - (((26.639999389648438) * (h_pos_log_ratio(v_Na_o, v_Na_i)))))));
 }
 
 fn h_I_Cl_form(v_V: f32) -> f32 {

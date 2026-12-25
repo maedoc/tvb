@@ -191,17 +191,30 @@ inline void identity_assign_range(size_t beg, size_t end, float *dst,
 inline void rk4_predict_stage(const CompiledSubnet &sn, size_t n,
                               size_t node_modes, bool comp_f32, float step_dt,
                               const float *x, const float *comp,
-                              const float *k_in, float *xi) {
+                              const float *k_in, const float *sd, float *xi) {
   for_int_ranges(
       sn, n, node_modes,
       [&](size_t beg, size_t end) {
         if (comp_f32) {
-          for (size_t k = beg; k < end; ++k) {
-            xi[k] = tvb::math::compensated_value_f32(x[k], comp[k]) +
-                    step_dt * k_in[k];
+          if (sd != nullptr) {
+            for (size_t k = beg; k < end; ++k) {
+              xi[k] = tvb::math::compensated_value_f32(x[k], comp[k]) +
+                      step_dt * (k_in[k] + sd[k]);
+            }
+          } else {
+            for (size_t k = beg; k < end; ++k) {
+              xi[k] = tvb::math::compensated_value_f32(x[k], comp[k]) +
+                      step_dt * k_in[k];
+            }
           }
         } else {
-          for (size_t k = beg; k < end; ++k) xi[k] = x[k] + step_dt * k_in[k];
+          if (sd != nullptr) {
+            for (size_t k = beg; k < end; ++k) {
+              xi[k] = x[k] + step_dt * (k_in[k] + sd[k]);
+            }
+          } else {
+            for (size_t k = beg; k < end; ++k) xi[k] = x[k] + step_dt * k_in[k];
+          }
         }
       },
       [&](size_t beg, size_t end) { std::copy(x + beg, x + end, xi + beg); });
@@ -1564,8 +1577,9 @@ void IrRunner::init_noise_runtime(size_t s) {
 
     if (sn.noise.ntau > 0.0) {
       rt.E = std::exp(-sn.dt / sn.noise.ntau);
-      rt.sqrt_1_E2 = std::sqrt(std::max(0.0, 1.0 - rt.E * rt.E));
-      rt.dt_sqrt_lambda = sn.dt * std::sqrt(1.0 / sn.noise.ntau);
+      rt.sqrt_1_E2 =
+          std::sqrt(std::max(0.0, -std::expm1(-2.0 * sn.dt / sn.noise.ntau)));
+      rt.dt_sqrt_lambda = sn.dt * std::sqrt(0.5 / sn.noise.ntau);
       const size_t int_elems = static_cast<size_t>(sn.n_int_svar) * node_modes;
       rt.ou_eta.resize(int_elems, 0.0);
       if (!sn.noise.init_eta.empty()) {
@@ -2035,17 +2049,17 @@ void IrRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_local_st
 
         eval_dfun(s, dx, x, t0_ms);
         runner_detail::rk4_predict_stage(sn, n, node_modes, comp_f32, dt2, x,
-                                         comp, dx, xi);
+                                         comp, dx, sd, xi);
         apply_constraints(s, xi);
 
         eval_dfun(s, k2, xi, t0_ms + 0.5 * sn.dt);
         runner_detail::rk4_predict_stage(sn, n, node_modes, comp_f32, dt2, x,
-                                         comp, k2, xi);
+                                         comp, k2, sd, xi);
         apply_constraints(s, xi);
 
         eval_dfun(s, k3, xi, t0_ms + 0.5 * sn.dt);
         runner_detail::rk4_predict_stage(sn, n, node_modes, comp_f32, dt, x,
-                                         comp, k3, xi);
+                                         comp, k3, sd, xi);
         apply_constraints(s, xi);
 
         eval_dfun(s, k4, xi, t0_ms + sn.dt);
@@ -2495,7 +2509,10 @@ void IrRunner::step_monitors() {
         }
 
         if (const auto *pm = std::get_if<PointMon>(&mon_engines_[mi])) {
-          if (cm.istep > 1 &&
+          const bool aa_active =
+              (cm.kind == MonitorKind::SubSample && cm.anti_alias &&
+               cm.istep > 1);
+          if (!aa_active && cm.istep > 1 &&
               ((pm->m_step + 1u) % static_cast<uint64_t>(cm.istep)) != 0u) {
             record_monitor_engine(mon_engines_[mi], cm, nullptr,
                                   mon_outputs_[mi]);

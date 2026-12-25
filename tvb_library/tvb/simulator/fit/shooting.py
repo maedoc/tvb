@@ -13,7 +13,7 @@ from ._ext import HAS_CPP, _cpp
 
 from .params import FitParameter, ParamLayout
 from .priors import BasePrior
-from .problem import FitProblem
+from .problem import FitProblem, _clone_network_spec
 from .result import FitEvalResult
 from .targets import TrajectoryTarget
 
@@ -73,6 +73,8 @@ class ShootingProblem(ReprHTMLMixin):
             raise ValueError("ShootingProblem requires n_windows >= 2")
         if float(anchor_x0_weight) < 0.0 or not np.isfinite(float(anchor_x0_weight)):
             raise ValueError("anchor_x0_weight must be finite and >= 0")
+        if float(continuity_weight) < 0.0 or not np.isfinite(float(continuity_weight)):
+            raise ValueError("continuity_weight must be finite and >= 0")
         for fp in params:
             p_str = str(fp.path)
             if p_str == "x0" or p_str.startswith("x0."):
@@ -149,6 +151,18 @@ class ShootingProblem(ReprHTMLMixin):
                     f"ShootingProblem does not support colored OU obsnoise (ntau > 0) on monitor {mi_chk} "
                     "across multiple windows."
                 )
+        if W > 1:
+            for p_idx, pr_chk in enumerate(probe.net_spec.projections):
+                idelays_raw = getattr(pr_chk, "idelays", None)
+                if idelays_raw is not None:
+                    idelays_arr = np.asarray(idelays_raw)
+                    if idelays_arr.size > 0 and bool(np.any(idelays_arr > 0)):
+                        max_d = int(np.max(idelays_arr))
+                        raise ValueError(
+                            f"ShootingProblem does not support delayed projections (projection {p_idx} "
+                            f"has max idelay={max_d} > 0) across multiple windows (W={W}) because "
+                            "delay ring-buffer history is not continuous across window boundaries."
+                        )
 
         # Ensure steps_per_window yields exactly emit_per_window monitor emissions!
         self.base_problem = probe
@@ -168,6 +182,36 @@ class ShootingProblem(ReprHTMLMixin):
             probe.n_steps = self.steps_per_window
         else:
             self.steps_per_window = int(probe.n_steps)
+
+        # Re-lower stimuli over the full multi-window horizon so discrete_temporal
+        # stimuli active in windows >= 1 are not truncated at window 0.
+        if self._has_stimuli:
+            full_steps = W * int(self.steps_per_window)
+            full_probe = FitProblem(
+                model_or_sim,
+                targets=[],
+                params=(),
+                monitors=monitors,
+                subnet_monitors=subnet_monitors,
+                n_steps=full_steps,
+                initial_states=initial_states,
+                profile=profile,
+                pool_memory_budget_bytes=pool_memory_budget_bytes,
+                seed=seed,
+                _allow_empty=True,
+            )
+            subnets_list = list(probe.net_spec.subnets)
+            for s_i, sn_full in enumerate(full_probe.net_spec.subnets):
+                if s_i < len(subnets_list):
+                    subnets_list[s_i].stimuli = list(sn_full.stimuli)
+            probe.net_spec.subnets = subnets_list
+            probe.compiled_net = _ir.compile_network(probe.net_spec)
+            probe.monitor_plan = _ir.plan_monitors(probe.compiled_net, probe.mon_specs)
+            probe._base_net_spec = _clone_network_spec(probe.net_spec)
+            probe._seed_cache.clear()
+            probe._cpp_posterior_cache.clear()
+            self.compiled_net = probe.compiled_net
+            self.monitor_plan = probe.monitor_plan
 
         # Verify emission count on 1 window matches emit_per_window
         test_out = probe.predict(probe.initial_z())[self.monitor_idx][1]
@@ -353,21 +397,28 @@ class ShootingProblem(ReprHTMLMixin):
         derived_spec = unpacked.get("derived_recompute", self.layout.derived_recompute)
         init_hists = list(self.base_problem._initial_histories) if win_idx == 0 else []
         if self._has_stimuli and win_idx > 0:
+            base_abs = 0
+            base_stim = 0
+            if self.base_problem._initial_histories:
+                ih0 = self.base_problem._initial_histories[0]
+                base_abs = int(getattr(ih0, "abs_step", 0))
+                base_stim = int(getattr(ih0, "stim_step_init", 0))
             stim_step_off = int(win_idx) * int(self.steps_per_window)
-            for s_idx, _ in enumerate(self.compiled_net.subnets):
+            for s_idx, sn_cur in enumerate(self.compiled_net.subnets):
                 x_s = np.ascontiguousarray(x0_w[s_idx], dtype=np.float32)
-                init_hists.append(
-                    _ir.InitialHistoryOverride(
-                        subnet_idx=s_idx,
-                        history=x_s[None, ...].ravel(),
-                        t_hist=1,
-                        hist_is_cvars_only=False,
-                        classic_circular=False,
-                        hist_n_nodes=-1,
-                        abs_step=stim_step_off,
-                        stim_step_init=stim_step_off,
-                    )
+                ih = _ir.InitialHistoryOverride(
+                    subnet_idx=s_idx,
+                    history=x_s[None, ...].ravel(),
+                    t_hist=1,
+                    hist_is_cvars_only=False,
+                    classic_circular=False,
+                    hist_n_nodes=int(sn_cur.n_nodes),
+                    abs_step=base_abs + stim_step_off,
+                    stim_step_init=base_stim + stim_step_off,
                 )
+                ih.treat_as_init_state = True
+                ih.reset_monitors_at_zero = True
+                init_hists.append(ih)
         return _ir.AdjointConfig(
             n_steps=self.steps_per_window,
             segment_length=self.base_problem.segment_length,

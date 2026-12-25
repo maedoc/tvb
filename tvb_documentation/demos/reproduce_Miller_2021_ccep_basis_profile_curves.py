@@ -36,8 +36,8 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Miller et al. (2021) | This Demo |
 # |---|---|---|
-# | Empirical CCEP | `ds003708` `sub-01` full run (2.90 GB, 41 stim pairs × ~10 pulses) | **12 distinct stimulation sites** (1 middle pulse per block; single-pulse variance disclosed) via HTTP-Range (**8.31 MB**, 349× smaller); `[-4, +20] ms` blanked, SVD starts at `25 ms` |
-# | BPC extraction | Iterative NMF-like BPC clustering (no sklearn needed) | Row std-normalized, sign-aligned **SVD Basis Profile Curves** (`np.linalg.svd`) for both empirical and TVB matrices |
+# | Empirical CCEP | Human surface ECoG patient dataset ([Stanford PURL](https://purl.stanford.edu/rc201dv0636)) | Substituted public OpenNeuro `ds003708` `sub-01`: **12 distinct stimulation sites** (1 middle pulse per block; single-pulse variance disclosed) via HTTP-Range (**8.31 MB**, 349× smaller vs. 2.90 GB full run); `[-4, +20] ms` blanked, SVD starts at `25 ms` |
+# | BPC extraction | Single-trial cross-projections into significance matrix $\Xi$ + iterative NNMF clustering ($\Xi \approx WH$), then 1st PC per cluster | Row std-normalized, sign-aligned **SVD Basis Profile Curves** (`np.linalg.svd`) for both empirical and TVB matrices |
 # | Mechanistic model | Conceptual pathway decomposition | TVB DK-68 **`JansenRit`** + sequential **`PulseTrain`** from **Destrieux-mapped** source nodes (self-stim excluded) → target **`monitors.iEEG.from_region_gain`** sensor |
 
 # %% [markdown]
@@ -82,7 +82,7 @@ print(
 # and stimulate each distinct inter-regional source while recording at `tgt_node` via
 # **`monitors.iEEG.from_region_gain`**.
 #
-# *Interpretation note:* Under weakly damped `JansenRit` (`a=0.10, b=0.05, mu=0.22`), the first two
+# *Interpretation note:* Under damped `JansenRit` (`a=0.15, b=0.08, mu=0.22`), the first two
 # TVB SVD components naturally form a ~90° quadrature pair of phase-shifted 10 Hz damped eigenmodes
 # spanning conduction-delay differences across pathways. On the empirical side, each row is a single
 # pulse per block (linearly blanked over `[-4, +20] ms` before zero-phase `1–45 Hz` filtering), so

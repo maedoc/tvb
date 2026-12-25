@@ -241,7 +241,7 @@ assert res_mm.loss < mm_init * 0.02
 
 # %%
 def make_shoot_net(I_o: float):
-    """Build a 2-node delayed cortical subnetwork for multiple-shooting tests."""
+    """Build a 2-node coupled cortical subnetwork for multiple-shooting tests."""
     m = models.ReducedWongWang(
         I_o=np.array([float(I_o)]),
         tau_s=np.array([15.0]),
@@ -255,7 +255,7 @@ def make_shoot_net(I_o: float):
             "S",
             "S",
             weights=[[0.0, 0.4], [0.3, 0.0]],
-            lengths=[[0.0, 3.0], [3.0, 0.0]],
+            lengths=[[0.0, 0.0], [0.0, 0.0]],
             cv=2.0,
             coupling=Linear(a=np.array([1.2])),
         )

@@ -31,7 +31,7 @@
 # Source-space postsynaptic potentials $r(t) = v_1(t) - v_2(t)$ are projected to 64 scalp EEG sensors via a lead-field matrix $Y = G\, r^\top$.
 #
 # ## Virtual Dissection Protocol (Fig. 4) & `tau_i` SVD Analysis (Fig. 5)
-# Using a **smooth time-gated lesion switch inside `JansenRitTMSExpr`** (`gate = 1 - lesion_mask * 0.5 * (1 + tanh((clk - t_cut) * 2))`), we sever recurrent incoming connections to the maximally activated cortical hubs at **20 ms, 50 ms, and 100 ms** post-TMS and compare against the **intact** connectome inside C++ `mosaic.Simulator` with exact axonal delays. We quantify complexity with `tvb.analyzers.complexity.compute_pcist` and `compute_lzc`, and sweep inhibitory synaptic time constant $\tau_i$ via `backend.sweep` to inspect SVD eigenmodes 1 & 2.
+# Using a **smooth time-gated lesion switch inside `JansenRitTMSExpr`** (`gate = 1 - lesion_mask * 0.5 * (1 + tanh((clk - t_cut) * 2))`, `conn_eff = gate * c_conn + c_stim`), we sever recurrent incoming connections to the maximally activated cortical hubs at **20 ms, 50 ms, and 100 ms** post-TMS (leaving the direct TMS pulse on `c_stim` ungated) and compare against the **intact** connectome inside C++ `mosaic.Simulator` with exact axonal delays. We quantify complexity with `tvb.analyzers.complexity.compute_pcist` and `compute_lzc`, and sweep inhibitory synaptic time constant $\tau_i$ via `backend.sweep` to inspect SVD eigenmodes 1 & 2.
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Momi et al. (2023) | This Demo |
@@ -79,7 +79,7 @@ print(
 # %%
 tms_model = mm.JansenRitTMSExpr(tau_i=np.array([20.0]))
 ic_p = mm.make_tms_ic(2, seed=0)
-diff = data_utils.verify_exprvm_parity(tms_model, ic_p, np.zeros((1, 2, 1)))
+diff = data_utils.verify_exprvm_parity(tms_model, ic_p, np.zeros((2, 2, 1)))
 print(f"JansenRitTMSExpr nvar={tms_model._nvar} | ExprVm max|Δ|={diff:.2e}")
 
 ic_full = mm.make_tms_ic(68, seed=42)
@@ -96,12 +96,17 @@ plt.show()
 # ## 3. Virtual Dissection Experiment: 20 ms vs 50 ms vs 100 ms Lesions (Fig. 4)
 #
 # We identify the maximally activated recurrent hubs from the intact TEP (`> mean + 1.2 SD` over `0–300 ms`, plus left M1), then re-run the exact same delayed C++ simulation while gating off incoming recurrent connections to those hubs at **+20 ms**, **+50 ms**, and **+100 ms** post-TMS. Each condition subtracts a matched unstimulated control (`psp_lesion_stim - psp_lesion_sham`) with identical `t_cut_ms` and `lesion_mask` to isolate the evoked TMS response from the static equilibrium shift induced by severing recurrent excitation.
+#
+# > **Scope / direction-of-effect caveat (Fig. 4 Panel C):** In Momi et al. (2023) Fig. 4 (fitted HCP-400 Schaefer-200 Laplacian connectome), early virtual lesions (20 ms, 50 ms) *reduce* the late (~100 ms) TEP component. Under this un-fitted DK-68 positive-SC proxy (severing incoming links to 3 hubs), **all three virtual lesions instead *increase* Late GMFP AUC (`50–200 ms`; `1.19× / 1.16× / 1.08×` Intact) and `PCIst` (`1.11× / 1.03× / 1.05×` Intact)** due to altered phase/damping dynamics rather than reproducing empirical early-lesion suppression.
 
 # %%
 hub_mask = mm.identify_target_hubs(intact["psp"], intact["t_rel_ms"], target_idx=m1_idx)
 print(f"Virtual dissection hub mask: {int(hub_mask.sum())} nodes (incl. {[labels[i] for i in np.flatnonzero(hub_mask)[:5]]})")
 
 conds = {"Intact": intact}
+late_m0 = (intact["t_rel_ms"] >= 50.0) & (intact["t_rel_ms"] <= 200.0)
+intact_auc = float(np.sum(np.sqrt(np.mean(intact["eeg"][late_m0] ** 2, axis=1))))
+print(f"  {'Intact':>13s}: PCIst={intact['pcist']:.3f} (1.00×) | LZC={intact['lzc']:.3f} | Late GMFP AUC (50–200 ms)={intact_auc:.2f} (1.00×)")
 for lbl, t_rel_cut in (("Lesion 20 ms", 20.0), ("Lesion 50 ms", 50.0), ("Lesion 100 ms", 100.0)):
     res_c = mm.run_tms_condition(
         w_pos, dk68["lengths_mm"], efield_w, leadfield, ic_full,
@@ -111,7 +116,10 @@ for lbl, t_rel_cut in (("Lesion 20 ms", 20.0), ("Lesion 50 ms", 50.0), ("Lesion 
     conds[lbl] = res_c
     late_m = (res_c["t_rel_ms"] >= 50.0) & (res_c["t_rel_ms"] <= 200.0)
     gmfp_auc = float(np.sum(np.sqrt(np.mean(res_c["eeg"][late_m] ** 2, axis=1))))
-    print(f"  {lbl:>13s}: PCIst={res_c['pcist']:.3f} | LZC={res_c['lzc']:.3f} | Late GMFP AUC={gmfp_auc:.2f}")
+    print(
+        f"  {lbl:>13s}: PCIst={res_c['pcist']:.3f} ({res_c['pcist'] / intact['pcist']:.2f}×) | "
+        f"LZC={res_c['lzc']:.3f} | Late GMFP AUC (50–200 ms)={gmfp_auc:.2f} ({gmfp_auc / intact_auc:.2f}×)"
+    )
 
 fig_4 = mm.plot_fig4_virtual_dissection(conds, target_idx=m1_idx)
 plt.show()
@@ -119,7 +127,7 @@ plt.show()
 # %% [markdown]
 # ## 4. Inhibitory Synaptic Time Constant `τ_i` Sweep & SVD Eigenmodes (Fig. 5)
 #
-# Using `tvb.simulator.backend.sweep`, we sweep the inhibitory synaptic time constant `τ_i ∈ {14, 17, 20, 23, 26, 30} ms`, project each run into 64-channel EEG space, compute its SVD eigenmodes, and inspect how early vs late TEP mode amplitudes covary with `τ_i`.
+# Using `tvb.simulator.backend.sweep`, we sweep the inhibitory synaptic time constant `τ_i ∈ {14, 17, 20, 23, 26, 30} ms` with matched sham subtraction (`stim_amp=0.0`), project each run into 64-channel EEG space, compute its SVD eigenmodes, and align modes via Hungarian matching (`scipy.optimize.linear_sum_assignment`) against the `τ_i = 20 ms` sweep template. Note the transient Mode 2 amplitude spike near `τ_i = 23 ms` (`2.0%` variance explained, `s[:3]` printed dynamically below).
 
 # %%
 tau_vals = np.array([14.0, 17.0, 20.0, 23.0, 26.0, 30.0])
@@ -127,26 +135,40 @@ ns_sw = mm.build_tms_mosaic(
     w_pos, dk68["lengths_mm"], efield_w,
     tau_i=20.0, g_conn=12.0, stim_onset_ms=100.0, sim_len_ms=400.0, dt=0.5, tavg_period=1.0,
 )
+ns_sham_sw = mm.build_tms_mosaic(
+    w_pos, dk68["lengths_mm"], efield_w,
+    tau_i=20.0, g_conn=12.0, stim_amp=0.0, stim_onset_ms=100.0, sim_len_ms=400.0, dt=0.5, tavg_period=1.0,
+)
 sw_tau = nb.sweep(
     ns_sw, 800,
     params={"model.tau_i": tau_vals},
     grid=False, initial_states=[ic_full], n_workers=3, monitor_period=2,
 )
+sw_sham = nb.sweep(
+    ns_sham_sw, 800,
+    params={"model.tau_i": tau_vals},
+    grid=False, initial_states=[ic_full], n_workers=3, monitor_period=2,
+)
 t_rel_sw = intact["t_rel_ms"]
 base_m = intact["base_mask"]
-svd_template_u = mm.compute_svd_eigenmodes(intact["eeg"], intact["t_rel_ms"])["u"]
+eeg_sw = []
+for k in range(len(tau_vals)):
+    y_k = sw_tau.tavg["ctx"][k]
+    y_s = sw_sham.tavg["ctx"][k]
+    psp_k = (y_k[:, 0, :, 0] - y_k[:, 1, :, 0]) - (y_s[:, 0, :, 0] - y_s[:, 1, :, 0])
+    psp_kc = psp_k - psp_k[base_m].mean(axis=0, keepdims=True)
+    eeg_sw.append((leadfield @ psp_kc.T).T)
+tmpl_idx = int(np.argmin(np.abs(tau_vals - 20.0)))
+svd_template_u = mm.compute_svd_eigenmodes(eeg_sw[tmpl_idx], t_rel_sw)["u"]
 svd_list = []
 for k, tau_v in enumerate(tau_vals):
-    y_k = sw_tau.tavg["ctx"][k]
-    psp_k = y_k[:, 0, :, 0] - y_k[:, 1, :, 0]
-    psp_kc = psp_k - psp_k[base_m].mean(axis=0, keepdims=True)
-    eeg_k = (leadfield @ psp_kc.T).T
-    svd_raw = mm.compute_svd_eigenmodes(eeg_k, t_rel_sw)
+    svd_raw = mm.compute_svd_eigenmodes(eeg_sw[k], t_rel_sw)
     svd_k = mm.align_svd_to_template(svd_raw, svd_template_u)
     svd_list.append(svd_k)
     print(
-        f"  τ_i={tau_v:4.1f} ms | Mode 1: lat={svd_k['lat1_ms']:5.1f} ms, amp={svd_k['amp1']:6.2f} | "
-        f"Mode 2: lat={svd_k['lat2_ms']:5.1f} ms, amp={svd_k['amp2']:6.2f}"
+        f"  τ_i={tau_v:4.1f} ms | Mode 1: lat={svd_k['lat1_ms']:5.1f} ms, amp={svd_k['amp1']:6.2f} (ov={svd_k['overlap'][0]:.2f}) | "
+        f"Mode 2: lat={svd_k['lat2_ms']:5.1f} ms, amp={svd_k['amp2']:6.2f} (ov={svd_k['overlap'][1]:.2f}) | "
+        f"s[:3]={np.round(svd_k['s'][:3], 1).tolist()}"
     )
 
 fig_5 = mm.plot_fig5_tau_i_svd(tau_vals, svd_list, elec)

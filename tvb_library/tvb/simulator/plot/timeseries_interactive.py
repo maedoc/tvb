@@ -159,11 +159,11 @@ class TimeSeriesInteractive(HasTraits):
 
         # Use actual labels if they exist.
         if (isinstance(self.time_series, time_series_datatypes.TimeSeriesRegion) and
-                (not self.time_series.connectivity is None)):
+                (getattr(self.time_series, "connectivity", None) is not None)):
             self.labels = self.time_series.connectivity.region_labels
         elif (isinstance(self.time_series, (time_series_datatypes.TimeSeriesEEG,
-                                            time_series_datatypes.TimeSeriesMEG)) and (
-                      not self.time_series.sensors is None)):
+                                            time_series_datatypes.TimeSeriesMEG)) and
+              (getattr(self.time_series, "sensors", None) is not None)):
             self.labels = self.time_series.sensors.labels
         else:
             self.labels = ["channel_%0.2d" % k for k in range(self.nsrs)]
@@ -210,8 +210,9 @@ class TimeSeriesInteractive(HasTraits):
             else:
                 old_lst = list(lst)
                 while n_lst < n:
-                    lst += old_lst[0]
+                    lst.append(old_lst[0])
                     old_lst = old_lst[1:] + old_lst[:1]
+                    n_lst += 1
         return lst
 
     # ------------------------------------------------------------------------##
@@ -339,9 +340,12 @@ class TimeSeriesInteractive(HasTraits):
         """
         Add a slider to allow the time-series window length to be adjusted.
         """
-        self.window_length_slider = widgets.IntSlider(min=TIME_RESOLUTION * self.period,
-                                                      max=self.time_series_length,
-                                                      value=self.window_length,
+        slider_max = max(self.time_series_length, 0)
+        slider_min = min(TIME_RESOLUTION * self.period, slider_max)
+        slider_val = min(max(self.window_length, slider_min), slider_max)
+        self.window_length_slider = widgets.IntSlider(min=slider_min,
+                                                      max=slider_max,
+                                                      value=slider_val,
                                                       layout=widgets.Layout(width="90%"),
                                                       continuous_update=False)
         self.window_length_slider.observe(self.update_window_length, names=['value'])
@@ -497,7 +501,8 @@ class TimeSeriesInteractive(HasTraits):
 
     def update_time_series(self):
         """ Clear the axes and redraw the time-series. """
-        self.ts_ax.clear()
+        if self.ts_ax is not None:
+            self.ts_ax.clear()
         self.plot_time_series()
 
     def _plot_inner_ts(self, fig_size=(9, 5), ts_axes=[0.1, 0.05, 0.85, 0.90]):
@@ -547,7 +552,12 @@ class TimeSeriesInteractive(HasTraits):
         if num_labels:
             offset = numpy.arange(0, num_labels) * step
             self.ts_ax.set_yticks(offset)
-            self.ts_ax.set_yticklabels(self.labels[:num_labels], fontsize=10)
+            self.ts_ax.set_yticklabels(self.plot_labels, fontsize=10)
+
+            label_list = list(self.labels)
+            plot_indices = [label_list.index(lbl) for lbl in self.plot_labels if lbl in label_list]
+            if len(plot_indices) != num_labels:
+                plot_indices = list(range(min(num_labels, self.nsrs)))
 
             # Light gray guidelines
             self.ts_ax.plot([num_labels * [self.time[self.time_view[0]]],
@@ -556,7 +566,7 @@ class TimeSeriesInteractive(HasTraits):
 
             # Determine colors and linestyles for each variable of the Timeseries
             linestyle = self.ensure_list(kwargs.pop("linestyle", "-"))
-            colors = kwargs.pop("linestyle", None)
+            colors = kwargs.pop("color", None)
             if colors is not None:
                 colors = self.ensure_list(colors)
             if self.data.shape[1] > 1:
@@ -581,15 +591,16 @@ class TimeSeriesInteractive(HasTraits):
                 self.ts_view = []
                 for variable_value in range(self.data.shape[1]):
                     for sample_value in range(self.data.shape[3]):
+                        y_slice = self.data[self.time_view, variable_value, :, sample_value][:, plot_indices]
                         self.ts_view.append(self.ts_ax.plot(self.time[self.time_view],
-                                                            offset + self.data[self.time_view, variable_value, :,
-                                                                     sample_value],
+                                                            offset[:len(plot_indices)] + y_slice,
                                                             alpha=alpha, color=colors[variable_value],
                                                             linestyle=linestyle[variable_value],
                                                             **kwargs))
             else:
+                y_slice = self.data[self.time_view, 0, :, 0][:, plot_indices]
                 self.ts_view = self.ts_ax.plot(self.time[self.time_view],
-                                               offset + self.data[self.time_view, 0, :num_labels, 0])
+                                               offset[:len(plot_indices)] + y_slice)
 
             self.hereiam[0].remove()
             self.hereiam = self.whereami_ax.plot(self.time_view,
@@ -624,7 +635,7 @@ class TimeSeriesInteractivePlotter(TimeSeriesInteractive):
         # This assumes shape => (time, space)
         step = self.scaling * self.peak_to_peak
         if step == 0:
-            offset = 0.0
+            offset = numpy.zeros(self.nsrs)
         else:  # NOTE: specifying step in arange is faster, but it fence-posts.
             offset = numpy.arange(0, self.nsrs) * step
         if hasattr(self.ts_ax, 'autoscale'):
@@ -640,7 +651,7 @@ class TimeSeriesInteractivePlotter(TimeSeriesInteractive):
 
         # Determine colors and linestyles for each variable of the Timeseries
         linestyle = ensure_list(kwargs.pop("linestyle", "-"))
-        colors = kwargs.pop("linestyle", None)
+        colors = kwargs.pop("color", None)
         if colors is not None:
             colors = ensure_list(colors)
         if self.data.shape[1] > 1:

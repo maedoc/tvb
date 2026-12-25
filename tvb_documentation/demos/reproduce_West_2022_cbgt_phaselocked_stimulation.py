@@ -33,10 +33,10 @@
 # ## Paper vs. Demo Scope
 # | Aspect | West et al. (2022) | This Demo |
 # |---|---|---|
-# | Circuit & parameters | `SimModelData_M10.mat` (6 regions, 10 tracts) | **Exact posterior loaded from Zenodo `5971846`** |
+# | Circuit & parameters | `SimModelData_M10.mat` (6 regions, 10 tracts) | **Exact posterior loaded from Zenodo `5971846`** (1 sub-ms tract `0.56 ms` clamped to `2.0 ms` floor) |
 # | Simulator | Custom MATLAB `spm_fx_compile_120319.m` | **TVB `mosaic`** (`6 Subnetwork`s + delayed `inter()` + `Sigmoidal`) |
-# | Pathway sweep | Hyperdirect × pallidosubthalamic (Figs. 2–3) | 5×5 `MMC→STN` × `GPe→STN` beta-power map |
-# | Closed-loop stim | `BAA_sim_phaseLockedStim.m` (Figs. 4–5) | 8-phase closed-loop loop (matched ms→s noise scaling, 5 ms updates) |
+# | Pathway sweep | Hyperdirect × pallidosubthalamic (Figs. 2–3; HD `[0.3, 3.5]`, PS `[0.3, 1.45]`) | 5×5 `MMC→STN` (`[0.3, 3.5]`) × `GPe→STN` (`[0.3, 1.45]`) beta-power map |
+# | Closed-loop stim | `BAA_sim_phaseLockedStim.m` (Eq. 6: 75th-pct burst gate, 500 ms on/ref, 25 ms update, 12 phases) | 8-phase Eq. (6) burst-gated loop (75th-pct STN envelope, 500 ms on/ref, 25 ms re-anchor + 18 Hz phase propagation, `sin(φ_pred+Δφ)`, fixed `stim_amp=0.20`) |
 # | Spectral metrics | NPD & cross-spectra (6–68 Hz) | `analyzers.spectral` + `analyzers.node_coherence` |
 
 # %% [markdown]
@@ -73,7 +73,7 @@ for idx, name in enumerate(w22.REGION_NAMES):
     if idx == 0:
         mdl = w22.build_mmc_expr_model(params, stim_amp=0.0)
         ns = 0.03 * c_gain[idx] * 50.0
-        nsig = np.array([0.0, ns, 0.0, 0.0, 0.0, 0.0, 0.0, ns])
+        nsig = np.array([0.0, ns, 0.0, 0.0, 0.0, 0.0, 0.0, ns], dtype=np.float64)[:, None, None]
     else:
         g_arr = params["g_ms"][idx]
         r_arr = params["rz_int"][idx]
@@ -83,7 +83,7 @@ for idx, name in enumerate(w22.REGION_NAMES):
             float(g_arr[0]) if len(g_arr) else 0.0,
             float(r_arr[0]) if len(r_arr) else 0.67,
         )
-        nsig = np.array([0.0, 0.03 * c_gain[idx] * 50.0])
+        nsig = np.array([0.0, 0.03 * c_gain[idx] * 50.0], dtype=np.float64)[:, None, None]
     subnets[name] = Subnetwork(
         name=name,
         model=mdl,
@@ -131,11 +131,11 @@ plt.show()
 # TVB `mosaic` `HeunStochastic` noise variance (`1000 * sqrt(2 * nsig * dt_ms)`) exactly in seconds
 # units (and verifying baseline STN beta-power parity directly against Cell 1).
 # We sweep the **hyperdirect (`MMC → STN`)** and **pallidosubthalamic (`GPe → STN`)** coupling scales
-# around the fitted Parkinsonian operating point, then run closed-loop cortical (`MMC`) stimulation
-# phase-locked to ongoing beta-band (14–26 Hz) activity sensed in `STN` across 8 target phases $\phi^*$
-# (wrapped cleanly to `360°`) using a **causal** 2nd-order IIR biquad bandpass resonator (`14–26 Hz`)
-# with instantaneous derivative phase estimation and perturbative `stim_amp = 0.20` (avoiding the
-# nonlinear overdrive seen at `stim_amp = 1.0` where all phases amplify).
+# across the paper Fig. 2 range (`HD ∈ [0.3, 3.5]`, `PS ∈ [0.3, 1.45]`), then run closed-loop cortical (`MMC`)
+# stimulation phase-locked to ongoing beta-band (14–26 Hz) activity sensed in `STN` across 8 target phases $\Delta\phi$
+# (wrapped cleanly to `360°`) using a **causal** 2nd-order IIR biquad bandpass resonator (`14–26 Hz`),
+# Eq. (6) burst gating (2 s baseline 75th-pct envelope threshold, 500 ms stim / 500 ms refractory, 25 ms phase re-anchor with 18 Hz forward prediction,
+# `sin(φ_pred + Δφ)`), and perturbative `stim_amp = 0.20` (avoiding nonlinear overdrive at `stim_amp = 1.0`).
 
 # %%
 euler_base = w22._simulate_cbgt_euler_with_stim(params, t_end_s=4.0, target_phase=None, seed=42)
@@ -146,20 +146,20 @@ print(
     f"(ratio={euler_sum['stn_beta_pow'] / max(base_sum['stn_beta_pow'], 1e-18):.2f}x)"
 )
 
-hd_vals = np.linspace(0.5, 1.5, 5)
-ps_vals = np.linspace(0.6, 1.4, 5)
-pw_res = w22.run_pathway_modulation_sweep(params, hd_vals, ps_vals, seed=42)
+hd_vals = np.linspace(0.3, 3.5, 5)
+ps_vals = np.linspace(0.3, 1.45, 5)
+pw_res = w22.run_pathway_modulation_sweep(params, hd_vals, ps_vals, seed=42, n_seeds=3)
 print(
-    f"HD×PS sweep: beta power ratio (max/min) = "
+    f"HD×PS sweep (3-seed avg): beta power ratio (max/min) = "
     f"{pw_res['beta_pow'].max() / (pw_res['beta_pow'].min() + 1e-18):.2f}x"
 )
 
-pl_res = w22.run_phase_locked_stim_sweep(params, n_phases=8, stim_amp=0.20, seed=42)
+pl_res = w22.run_phase_locked_stim_sweep(params, n_phases=8, stim_amp=0.20, seed=42, n_seeds=4)
 pct_delta = (pl_res["rel_beta"] - 1.0) * 100.0
 best_i = int(np.argmin(pct_delta))
 worst_i = int(np.argmax(pct_delta))
 print(
-    f"Phase-locked stim (8 phases): best suppression = {pct_delta[best_i]:+.1f}% at "
+    f"Phase-locked stim (8 phases, 4-seed avg): best suppression = {pct_delta[best_i]:+.1f}% at "
     f"{np.rad2deg(pl_res['phases'][best_i]):.0f}° | max amplification = {pct_delta[worst_i]:+.1f}% at "
     f"{np.rad2deg(pl_res['phases'][worst_i]):.0f}°"
 )

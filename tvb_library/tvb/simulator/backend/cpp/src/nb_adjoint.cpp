@@ -54,7 +54,23 @@ void bind_adjoint(nanobind::module_ &m_ir) {
       }
       throw std::invalid_argument("Unknown model name: " + name);
     }
-    const int mid = nb::cast<int>(id_or_name);
+    const ModelInfo *mi_arg = nullptr;
+    if (nb::try_cast(id_or_name, mi_arg) && mi_arg != nullptr) {
+      if (mi_arg->id == 0) return nullptr;
+      const ModelInfo *mi = reg.find_by_id(mi_arg->id);
+      if (mi == nullptr) {
+        throw std::invalid_argument("Unknown model_id: " +
+                                    std::to_string(mi_arg->id));
+      }
+      return mi;
+    }
+    if (nb::isinstance<nb::bool_>(id_or_name)) {
+      throw nb::type_error("model must be int, str, or ModelInfo");
+    }
+    int mid = -1;
+    if (!nb::try_cast<int>(id_or_name, mid)) {
+      throw nb::type_error("model must be int, str, or ModelInfo");
+    }
     if (mid == 0) return nullptr;
     const ModelInfo *mi = reg.find_by_id(mid);
     if (mi == nullptr) {
@@ -99,10 +115,11 @@ void bind_adjoint(nanobind::module_ &m_ir) {
                       int model_id, int n_svar, int n_cvar, int n_parm,
                       int default_modes, int n_lc, nb::handle x_obj,
                       nb::handle c_obj, nb::handle p_obj,
-                      nb::handle drv_obj, nb::handle lc_obj, int &n_node_out,
-                      int &n_modes_out, auto &x_vec, auto &c_vec, auto &p_vec,
-                      auto &drv_vec, auto &lc_vec, int &eff_n_cvar_out,
-                      int &eff_n_parm_out) {
+                      nb::handle drv_obj, nb::handle lc_obj,
+                      int rs_nu, int rs_nv, bool /*rs_corrected_d_p*/,
+                      int &n_node_out, int &n_modes_out, auto &x_vec,
+                      auto &c_vec, auto &p_vec, auto &drv_vec, auto &lc_vec,
+                      int &eff_n_cvar_out, int &eff_n_parm_out) {
     using Scalar = decltype(scalar_tag);
     std::vector<size_t> x_shape;
     x_vec = to_fp_vec<Scalar>(x_obj, &x_shape);
@@ -218,28 +235,21 @@ void bind_adjoint(nanobind::module_ &m_ir) {
             ", got " + std::to_string(drv_vec.size()) + ")");
       }
     } else if (req_drv > 0u && !p_vec.empty()) {
-      std::vector<double> p0(static_cast<size_t>(eff_n_parm_out));
-      for (int k = 0; k < eff_n_parm_out; ++k) {
-        p0[static_cast<size_t>(k)] =
-            static_cast<double>(p_vec[static_cast<size_t>(k)]);
-      }
-      std::vector<double> drv_d(req_drv, 0.0);
       const ModelInfo *mi_drv = ModelRegistry::instance().find_by_id(model_id);
       const DerivedKind dkind =
           (mi_drv != nullptr) ? mi_drv->derived_kind : DerivedKind::None;
-      if (dkind == DerivedKind::ReducedSetFHN && eff_n_parm_out >= 8 &&
-          (1500 % n_modes_out) == 0) {
-        ad::recompute_rsfhn_derived<double>(p0.data(), n_modes_out, 1500, 1500,
-                                            drv_d.data());
-      } else if (dkind == DerivedKind::ReducedSetHR && eff_n_parm_out >= 12 &&
-                 (1500 % n_modes_out) == 0) {
-        ad::recompute_rshr_derived<double>(p0.data(), n_modes_out, 1500, 1500,
-                                           true, drv_d.data());
+      if (dkind == DerivedKind::ReducedSetFHN ||
+          dkind == DerivedKind::ReducedSetHR) {
+        if (rs_nu < 2 || rs_nv < 2 || (rs_nu % n_modes_out) != 0 ||
+            (rs_nv % n_modes_out) != 0) {
+          throw std::invalid_argument(
+              "ReducedSet* requires rs_nu >= 2, rs_nv >= 2, and both "
+              "divisible by n_modes when derived is None");
+        }
       }
-      drv_vec.resize(req_drv);
-      for (size_t i = 0u; i < req_drv; ++i) {
-        drv_vec[i] = static_cast<Scalar>(drv_d[i]);
-      }
+      // Leave drv_vec empty so tvb_model_ad.hpp recomputes per-node derived
+      // tables from each node's p[j] and (rs_nu, rs_nv, rs_corrected_d_p).
+      drv_vec.clear();
     } else {
       drv_vec.clear();
     }
@@ -293,7 +303,7 @@ void bind_adjoint(nanobind::module_ &m_ir) {
           nb::object p_obj, nb::object drv_obj, nb::object lc_obj,
           const std::string &wrt, const std::string &dtype,
           bool include_derived_jac, int rs_nu, int rs_nv,
-          bool rs_corrected_d_p) -> nb::dict {
+          bool rs_corrected_d_p, double t_ms) -> nb::dict {
         int mid = 0, n_svar = 0, n_cvar = 0, n_parm = 0, def_modes = 1,
             n_lc = 0;
         std::vector<std::string> pnames;
@@ -321,8 +331,8 @@ void bind_adjoint(nanobind::module_ &m_ir) {
           std::vector<Scalar> xv, cv, pv, drvv, lcv;
           parse_xcp(Scalar{},
               mid, n_svar, n_cvar, n_parm, def_modes, n_lc, x_obj, c_obj,
-              p_obj, drv_obj, lc_obj, nn, nm, xv, cv, pv, drvv, lcv, eff_cv,
-              eff_np);
+              p_obj, drv_obj, lc_obj, rs_nu, rs_nv, rs_corrected_d_p, nn, nm,
+              xv, cv, pv, drvv, lcv, eff_cv, eff_np);
           ad::ModelJacobianResult<Scalar> res;
           {
             nb::gil_scoped_release nogil;
@@ -333,7 +343,7 @@ void bind_adjoint(nanobind::module_ &m_ir) {
                 drvv.empty() ? nullptr : drvv.data(), drvv.size(),
                 lcv.empty() ? nullptr : lcv.data(), want_x, want_c, want_p,
                 want_lc && !lcv.empty(), &pnames, include_derived_jac, rs_nu,
-                rs_nv, rs_corrected_d_p);
+                rs_nv, rs_corrected_d_p, t_ms);
           }
           nb::dict out;
           auto dx_arr = make_owned_array<Scalar>(
@@ -421,7 +431,8 @@ void bind_adjoint(nanobind::module_ &m_ir) {
       nb::arg("lc") = nb::none(), nb::arg("wrt") = "state",
       nb::arg("dtype") = "float32",
       nb::arg("include_derived_jac") = true, nb::arg("rs_nu") = 1500,
-      nb::arg("rs_nv") = 1500, nb::arg("rs_corrected_d_p") = true);
+      nb::arg("rs_nv") = 1500, nb::arg("rs_corrected_d_p") = true,
+      nb::arg("t_ms") = 0.0);
 
   m.def(
       "eval_model_jvp",
@@ -431,7 +442,7 @@ void bind_adjoint(nanobind::module_ &m_ir) {
           nb::object tp_obj, nb::object drv_obj, nb::object t_drv_obj,
           nb::object lc_obj, nb::object tlc_obj, const std::string &dtype,
           bool include_derived_jac, int rs_nu, int rs_nv,
-          bool rs_corrected_d_p) {
+          bool rs_corrected_d_p, double t_ms) {
         int mid = 0, n_svar = 0, n_cvar = 0, n_parm = 0, def_modes = 1,
             n_lc = 0;
         std::vector<std::string> pnames;
@@ -445,8 +456,8 @@ void bind_adjoint(nanobind::module_ &m_ir) {
           std::vector<Scalar> xv, cv, pv, drvv, lcv;
           parse_xcp(Scalar{},
               mid, n_svar, n_cvar, n_parm, def_modes, n_lc, x_obj, c_obj,
-              p_obj, drv_obj, lc_obj, nn, nm, xv, cv, pv, drvv, lcv, eff_cv,
-              eff_np);
+              p_obj, drv_obj, lc_obj, rs_nu, rs_nv, rs_corrected_d_p, nn, nm,
+              xv, cv, pv, drvv, lcv, eff_cv, eff_np);
           std::vector<Scalar> tx, tc, tlc;
           if (!tx_obj.is_none()) {
             std::vector<size_t> sh;
@@ -499,6 +510,11 @@ void bind_adjoint(nanobind::module_ &m_ir) {
               throw std::invalid_argument("eval_model_jvp: tp shape mismatch");
             }
           }
+          if (!t_drv_obj.is_none() && drv_obj.is_none() &&
+              ad::expected_derived_size(mid, nm) > 0u) {
+            throw std::invalid_argument(
+                "eval_model_jvp: t_derived requires explicit derived array");
+          }
           std::vector<Scalar> t_drv = t_drv_obj.is_none()
                                           ? std::vector<Scalar>{}
                                           : to_fp_vec<Scalar>(t_drv_obj);
@@ -544,7 +560,7 @@ void bind_adjoint(nanobind::module_ &m_ir) {
                 t_drv.empty() ? nullptr : t_drv.data(),
                 tlc.empty() ? nullptr : tlc.data(), dx_arr.data(),
                 tdx_arr.data(), &pnames, include_derived_jac, rs_nu, rs_nv,
-                rs_corrected_d_p);
+                rs_corrected_d_p, t_ms);
           }
           return nb::make_tuple(nb::cast(dx_arr, nb::rv_policy::move),
                                 nb::cast(tdx_arr, nb::rv_policy::move));
@@ -559,7 +575,8 @@ void bind_adjoint(nanobind::module_ &m_ir) {
       nb::arg("lc") = nb::none(), nb::arg("tlc") = nb::none(),
       nb::arg("dtype") = "float32",
       nb::arg("include_derived_jac") = true, nb::arg("rs_nu") = 1500,
-      nb::arg("rs_nv") = 1500, nb::arg("rs_corrected_d_p") = true);
+      nb::arg("rs_nv") = 1500, nb::arg("rs_corrected_d_p") = true,
+      nb::arg("t_ms") = 0.0);
 
   m.def(
       "eval_model_vjp",
@@ -567,7 +584,8 @@ void bind_adjoint(nanobind::module_ &m_ir) {
           nb::handle id_or_name, nb::handle x_obj, nb::object c_obj,
           nb::object p_obj, nb::handle adj_dx_obj, nb::object drv_obj,
           nb::object lc_obj, bool want_x, bool want_c, bool want_p,
-          bool want_lc, bool want_derived) -> nb::dict {
+          bool want_lc, bool want_derived, bool include_derived_jac,
+          int rs_nu, int rs_nv, bool rs_corrected_d_p, double t_ms) -> nb::dict {
         int mid = 0, n_svar = 0, n_cvar = 0, n_parm = 0, def_modes = 1,
             n_lc = 0;
         std::vector<std::string> pnames;
@@ -577,7 +595,14 @@ void bind_adjoint(nanobind::module_ &m_ir) {
         std::vector<float> xv, cv, pv, drvv, lcv;
         parse_xcp(float{},
             mid, n_svar, n_cvar, n_parm, def_modes, n_lc, x_obj, c_obj, p_obj,
-            drv_obj, lc_obj, nn, nm, xv, cv, pv, drvv, lcv, eff_cv, eff_np);
+            drv_obj, lc_obj, rs_nu, rs_nv, rs_corrected_d_p, nn, nm, xv, cv,
+            pv, drvv, lcv, eff_cv, eff_np);
+        if (want_derived && drv_obj.is_none() &&
+            ad::expected_derived_size(mid, nm) > 0u) {
+          throw std::invalid_argument(
+              "eval_model_vjp: want_derived=True requires explicit derived "
+              "array");
+        }
         std::vector<size_t> adj_sh;
         std::vector<float> adj_dx = to_float_vec(adj_dx_obj, &adj_sh);
         const bool ok_adj =
@@ -608,7 +633,9 @@ void bind_adjoint(nanobind::module_ &m_ir) {
               want_x ? ax.data() : nullptr, want_c ? ac.data() : nullptr,
               want_p ? ap.data() : nullptr,
               (want_lc && !alc.empty()) ? alc.data() : nullptr, &pnames,
-              (want_derived && !adrv.empty()) ? adrv.data() : nullptr);
+              (want_derived && !adrv.empty()) ? adrv.data() : nullptr,
+              nullptr, t_ms, include_derived_jac, rs_nu, rs_nv,
+              rs_corrected_d_p);
         }
         nb::dict out;
         if (want_x) {
@@ -654,7 +681,10 @@ void bind_adjoint(nanobind::module_ &m_ir) {
       nb::arg("derived") = nb::none(), nb::arg("lc") = nb::none(),
       nb::arg("want_x") = true, nb::arg("want_c") = true,
       nb::arg("want_p") = true, nb::arg("want_lc") = false,
-      nb::arg("want_derived") = false);
+      nb::arg("want_derived") = false,
+      nb::arg("include_derived_jac") = true, nb::arg("rs_nu") = 1500,
+      nb::arg("rs_nv") = 1500, nb::arg("rs_corrected_d_p") = true,
+      nb::arg("t_ms") = 0.0);
 
   m.def(
       "eval_subnet_jvp",
@@ -1012,7 +1042,11 @@ void bind_adjoint(nanobind::module_ &m_ir) {
       .def_rw("classic_circular", &InitialHistoryOverride::classic_circular)
       .def_rw("hist_n_nodes", &InitialHistoryOverride::hist_n_nodes)
       .def_rw("abs_step", &InitialHistoryOverride::abs_step)
-      .def_rw("stim_step_init", &InitialHistoryOverride::stim_step_init);
+      .def_rw("stim_step_init", &InitialHistoryOverride::stim_step_init)
+      .def_rw("treat_as_init_state",
+              &InitialHistoryOverride::treat_as_init_state)
+      .def_rw("reset_monitors_at_zero",
+              &InitialHistoryOverride::reset_monitors_at_zero);
 
   nb::class_<AdjointMemoryEstimate>(m, "AdjointMemoryEstimate")
       .def_ro("effective_segment_length",
@@ -1523,7 +1557,7 @@ void bind_adjoint(nanobind::module_ &m_ir) {
         }
         return nb::cast(dx, nb::rv_policy::move);
       },
-      nb::arg("spec"), nb::arg("x"), nb::arg("c") = nb::none(),
+      nb::arg("spec"), nb::arg("x").noconvert(), nb::arg("c") = nb::none(),
       nb::arg("params") = nb::none(), nb::arg("lc") = nb::none());
 
   m.def(
@@ -1620,7 +1654,7 @@ void bind_adjoint(nanobind::module_ &m_ir) {
         out["adj_weights"] = nb::cast(adj_w, nb::rv_policy::move);
         return out;
       },
-      nb::arg("spec"), nb::arg("x"), nb::arg("adj_dx"),
+      nb::arg("spec"), nb::arg("x").noconvert(), nb::arg("adj_dx").noconvert(),
       nb::arg("c") = nb::none(), nb::arg("params") = nb::none(),
       nb::arg("lc") = nb::none());
 

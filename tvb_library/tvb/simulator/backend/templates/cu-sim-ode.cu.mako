@@ -26,7 +26,7 @@
 #
 */
 
-<%namespace name="cu" file="cu-defs.mako" />
+<%namespace name="cu" file="cu-defs.cu.mako" />
 
 #define M_PI_F 3.14159265358979f
 
@@ -51,17 +51,21 @@ __global__ void kernel(
 
     /* simulator constants */
     float dt = ${sim.integrator.dt}f;
-    unsigned int nt = ${int(sim.simulation_length/sim.integrator.dt)};
+    unsigned int nt = ${int(__import__('math').ceil(sim.simulation_length / sim.integrator.dt))};
 
 
-    if (threadIdx.x < n_node)
+    for (unsigned int t = 0; t < nt; t++)
     {
-        for (unsigned int t = 0; t < nt; t++)
+        __syncthreads();
+        if (threadIdx.x < n_node)
         {
-            __syncthreads();
             coupling(id, n_node, cX, weights, state);
             dfuns(id, n_node, dX, state, cX, parmat);
-
+        }
+        /* prevent WAR race between coupling() reads and in-place state updates */
+        __syncthreads();
+        if (threadIdx.x < n_node)
+        {
             /* integrate */
 % for svar in sim.model.state_variables:
             state[${loop.index}*n_node + id] += dt * dX[${loop.index}*n_node + id];
@@ -69,8 +73,8 @@ __global__ void kernel(
 
             /* monitor */
 % for svar in sim.model.state_variables:
-            trace[t*2*n_node + ${loop.index}*n_node + id] = state[${loop.index}*n_node + id];
-% endfor 
-        } 
+            trace[t*${len(sim.model.state_variables)}*n_node + ${loop.index}*n_node + id] = state[${loop.index}*n_node + id];
+% endfor
+        }
     }
 }

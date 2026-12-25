@@ -45,7 +45,7 @@ from tvb.simulator.plot.utils import generate_region_labels, ensure_list
 class BasePlotter(object):
 
     def __init__(self, config=CONFIGURED):
-        self.config = config
+        self.config = CONFIGURED if config is None else config
         self.logger = get_logger(self.__class__.__name__)
         self.print_regions_indices = True
         pyplot.rcParams["font.size"] = self.config.FONTSIZE
@@ -278,7 +278,7 @@ class BasePlotter(object):
             subplot_ind += 1
             data = data_dict["data"]
             focus_indices = data_dict.get("focus_indices")
-            if subplot_ind == 0:
+            if iS == 0:
                 if not left_ax_focus_indices:
                     left_ax_focus_indices = focus_indices
             else:
@@ -311,7 +311,7 @@ class BasePlotter(object):
             figsize = self.config.VERY_LARGE_SIZE
         if shape is None:
             shape = (1, len(data_dict))
-        fig, axes = pyplot.subplots(shape[0], shape[1], figsize=figsize)
+        fig, axes = pyplot.subplots(shape[0], shape[1], figsize=figsize, squeeze=False)
         fig.set_label(title)
         for i, key in enumerate(data_dict.keys()):
             ind = numpy.unravel_index(i, shape)
@@ -420,7 +420,7 @@ class BasePlotter(object):
             for rect, pos in zip(rects, positions):
                 height = rect.get_height()
                 if pos < 0:
-                    y = -height
+                    y = height
                     pos = 0.75 * pos
                 else:
                     y = height
@@ -444,7 +444,7 @@ class BasePlotter(object):
             data = numpy.expand_dims(data, axis=1).T
         n_groups, n_elements = data.shape
         posmax = numpy.nanmax(data)
-        negmax = numpy.nanmax(-(-data))
+        negmax = numpy.nanmin(data)
         n_groups_names = len(group_names)
         if n_groups_names != n_groups:
             if n_groups_names != 0:

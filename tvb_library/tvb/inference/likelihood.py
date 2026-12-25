@@ -262,16 +262,25 @@ def student_t_proposal(
     precision = np.linalg.inv(c_mat)
     dim = loc.size
     nu = float(df)
+    if math.isnan(nu) or nu <= 0.0:
+        raise ValueError(f"df must be positive (or +inf for Gaussian), got {df!r}.")
+    is_gauss = math.isinf(nu)
 
     def log_q(x: np.ndarray) -> np.ndarray:
         z = x - loc
-        return -0.5 * (nu + dim) * np.log1p(np.einsum("ni,ij,nj->n", z, precision, z) / nu)
+        qf = np.einsum("ni,ij,nj->n", z, precision, z)
+        if is_gauss:
+            return -0.5 * qf
+        return -0.5 * (nu + dim) * np.log1p(qf / nu)
 
     def propose(x0: np.ndarray, random: np.random.Generator) -> Tuple[np.ndarray, np.ndarray]:
         x_arr = np.atleast_2d(np.asarray(x0, dtype=np.float64))
         z = random.standard_normal(x_arr.shape) @ chol.T
-        w = random.chisquare(nu, size=x_arr.shape[0]) / nu
-        x1 = loc + z / np.sqrt(w)[:, None]
+        if is_gauss:
+            x1 = loc + z
+        else:
+            w = random.chisquare(nu, size=x_arr.shape[0]) / nu
+            x1 = loc + z / np.sqrt(w)[:, None]
         return x1, log_q(x_arr) - log_q(x1)
 
     return propose
@@ -308,11 +317,16 @@ def laplace_approximation(
         hess[i, j] = hess[j, i] = (fpp - fpm - fmp + fmm) / denom
 
     precision = -0.5 * (hess + hess.T)
-    sign, logdet = np.linalg.slogdet(precision)
-    if sign <= 0.0:
-        raise np.linalg.LinAlgError("Hessian is not negative definite at u_map.")
-    cov = np.linalg.inv(precision)
-    log_evidence = f0 + 0.5 * d * _LOG_2PI - 0.5 * float(logdet)
+    if not np.all(np.isfinite(precision)):
+        raise np.linalg.LinAlgError("Hessian contains non-finite values at u_map.")
+    try:
+        chol = np.linalg.cholesky(precision)
+    except np.linalg.LinAlgError as exc:
+        raise np.linalg.LinAlgError("Hessian is not negative definite at u_map.") from exc
+    logdet = 2.0 * float(np.sum(np.log(np.diag(chol))))
+    chol_inv = np.linalg.solve(chol, np.eye(d, dtype=np.float64))
+    cov = chol_inv.T @ chol_inv
+    log_evidence = f0 + 0.5 * d * _LOG_2PI - 0.5 * logdet
     return cov, float(log_evidence)
 
 
@@ -346,6 +360,9 @@ def importance_sampling(
     if samp.ndim != 2 or samp.shape[0] == 0:
         raise ValueError(f"proposal_samples must be non-empty 2D (M, D), got {samp.shape}.")
     m = samp.shape[0]
+    n_res = int(n_resample) if n_resample is not None else m
+    if n_res <= 0:
+        raise ValueError(f"n_resample must be positive, got {n_resample!r}.")
     lt = np.asarray(log_target(samp), dtype=np.float64).reshape(-1)
     if callable(log_proposal):
         lq = np.asarray(log_proposal(samp), dtype=np.float64).reshape(-1)
@@ -354,6 +371,11 @@ def importance_sampling(
     if lt.shape != (m,) or lq.shape != (m,):
         raise ValueError("log_target and log_proposal must return 1D arrays matching proposal_samples.")
 
+    if np.any(np.isfinite(lt) & ~np.isfinite(lq)):
+        raise ValueError(
+            "log_proposal is non-finite on points with finite log_target; "
+            "proposal does not cover target support."
+        )
     log_w = np.where(np.isfinite(lt) & np.isfinite(lq), lt - lq, -np.inf)
     if not np.any(np.isfinite(log_w)):
         raise ValueError("All importance weights are -inf; proposal has zero overlap with target.")
@@ -365,7 +387,6 @@ def importance_sampling(
     ess = 1.0 / float(np.sum(weights * weights))
 
     r = rng if rng is not None else np.random.default_rng(int(seed))
-    n_res = int(n_resample) if n_resample is not None else m
     res_idx = _systematic_resample(weights, n_res, r)
     return {
         "weights": weights,

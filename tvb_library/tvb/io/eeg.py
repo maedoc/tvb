@@ -65,10 +65,12 @@ def _parse_edf_bdf_header(fh) -> Dict[str, object]:
     _fields(80)  # prefiltering
     n_samp = np.array([int(x or 0) for x in _fields(8)], dtype=np.int64)
     _fields(32)  # reserved
+    reserved = fixed[192:236].decode("latin1").strip()
     scale = (phys_max - phys_min) / np.where(dig_max == dig_min, 1.0, dig_max - dig_min)
     offset = phys_min - dig_min * scale
     return {
         "is_bdf": is_bdf,
+        "reserved": reserved,
         "n_rec": n_rec,
         "rec_dur": rec_dur,
         "n_sig": n_sig,
@@ -117,8 +119,21 @@ def _select_edf_channels(
 ) -> Tuple[List[int], int]:
     is_non_data = ("EDF ANN", "BDF ANN", "STATUS")
     if channels is not None:
-        wanted = {str(c).strip() for c in channels}
-        cand = [i for i, lab in enumerate(labels) if lab in wanted]
+        label_map: Dict[str, int] = {}
+        for i, lab in enumerate(labels):
+            label_map.setdefault(lab.strip().upper(), i)
+        cand: List[int] = []
+        seen: set[int] = set()
+        for req in channels:
+            idx = label_map.get(str(req).strip().upper())
+            if idx is None or idx in seen:
+                continue
+            if labels[idx].upper().startswith(is_non_data):
+                raise ValueError(
+                    f"Cannot read non-data/annotation EDF/BDF channel {labels[idx]!r} as signal data"
+                )
+            seen.add(idx)
+            cand.append(idx)
     else:
         cand = [i for i, lab in enumerate(labels) if not lab.upper().startswith(is_non_data)]
     if not cand:
@@ -153,12 +168,29 @@ def read_edf_bdf(
         n_samp: np.ndarray = hdr["n_samp"]  # type: ignore[assignment]
         labels: List[str] = hdr["labels"]  # type: ignore[assignment]
         keep_idx, n_ch0 = _select_edf_channels(labels, n_samp, channels)
+        reserved = str(hdr.get("reserved", "")).upper()
+        if reserved.startswith(("EDF+D", "BDF+D")):
+            warnings.warn(
+                f"EDF+/BDF+ file {path} is discontinuous ({hdr['reserved']!r}); "
+                "reading data records contiguously without TAL timestamp alignment.",
+                UserWarning,
+                stacklevel=2,
+            )
         rec_bytes = int(np.sum(n_samp)) * bps
         rec_dur = float(hdr["rec_dur"])
+        if not np.isfinite(rec_dur) or rec_dur <= 0.0:
+            raise ValueError(f"EDF/BDF data record duration must be positive and finite, got {rec_dur}")
         n_rec = int(hdr["n_rec"])
-        if max_seconds is not None and rec_dur > 0.0:
-            n_rec = min(n_rec if n_rec > 0 else 10**9, max(1, int(np.ceil(max_seconds / rec_dur))))
-        raw_all = fh.read(rec_bytes * n_rec) if n_rec > 0 else fh.read()
+        if max_seconds is not None:
+            if max_seconds < 0.0:
+                raise ValueError(f"max_seconds must be non-negative, got {max_seconds}")
+            if max_seconds == 0.0:
+                raw_all = b""
+            else:
+                n_rec = min(n_rec if n_rec > 0 else 10**9, max(1, int(np.ceil(max_seconds / rec_dur))))
+                raw_all = fh.read(rec_bytes * n_rec)
+        else:
+            raw_all = fh.read(rec_bytes * n_rec) if n_rec > 0 else fh.read()
 
     actual_rec = len(raw_all) // max(1, rec_bytes)
     out = np.zeros((len(keep_idx), actual_rec * n_ch0), dtype=np.float64)
@@ -173,7 +205,10 @@ def read_edf_bdf(
             raw_ch = rb[s0:s1]
             seg = _decode_int24_le(raw_ch) if is_bdf else np.frombuffer(raw_ch, dtype="<i2").astype(np.float64)
             out[out_i, dst0:dst1] = seg * scale[ch_i] + offset[ch_i]
-    sfreq = n_ch0 / max(rec_dur, 1e-12)
+    sfreq = n_ch0 / rec_dur
+    if max_seconds is not None:
+        max_samples = 0 if max_seconds == 0.0 else min(out.shape[1], int(round(max_seconds * sfreq)))
+        out = out[:, :max_samples]
     return {"data": out, "sfreq": float(sfreq), "ch_names": [labels[i] for i in keep_idx]}
 
 
@@ -182,36 +217,57 @@ def _parse_vhdr(text: str) -> Dict[str, object]:
     n_chan = 0
     samp_us = 1000.0
     bin_fmt = "INT_16"
+    data_format = "BINARY"
     data_orientation = "MULTIPLEXED"
     data_file = ""
     marker_file = ""
     ch_names: List[str] = []
     resolutions: List[float] = []
-    for line in text.splitlines():
+    section: Optional[str] = None
+    for line in text.lstrip("\ufeff").splitlines():
         s = line.strip()
-        if s.startswith("NumberOfChannels="):
-            n_chan = int(s.split("=", 1)[1])
-        elif s.startswith("SamplingInterval="):
-            samp_us = float(s.split("=", 1)[1])
-        elif s.startswith("BinaryFormat="):
-            bin_fmt = s.split("=", 1)[1].strip()
-        elif s.startswith("DataOrientation="):
-            data_orientation = s.split("=", 1)[1].strip().upper()
-        elif s.startswith("DataFile="):
-            data_file = s.split("=", 1)[1].strip()
-        elif s.startswith("MarkerFile="):
-            marker_file = s.split("=", 1)[1].strip()
-        elif re.match(r"^Ch\d+=", s):
-            parts = s.split("=", 1)[1].split(",")
-            ch_names.append(parts[0].strip())
-            res = float(parts[2].strip()) if len(parts) > 2 and parts[2].strip() else 1.0
-            resolutions.append(res)
+        if not s or s.startswith(";"):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            section = s[1:-1].strip().lower()
+            continue
+        if "=" not in s:
+            continue
+        key, val = s.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        key_l = key.lower()
+        if section in (None, "common infos"):
+            if key_l == "numberofchannels":
+                n_chan = int(val)
+            elif key_l == "samplinginterval":
+                samp_us = float(val)
+            elif key_l == "binaryformat":
+                bin_fmt = val.upper()
+            elif key_l == "dataformat":
+                data_format = val.upper()
+            elif key_l == "dataorientation":
+                data_orientation = val.upper()
+            elif key_l == "datafile":
+                data_file = val
+            elif key_l == "markerfile":
+                marker_file = val
+        elif section == "binary infos":
+            if key_l == "binaryformat":
+                bin_fmt = val.upper()
+        elif section == "channel infos":
+            if re.match(r"^Ch\d+$", key, re.IGNORECASE):
+                parts = val.split(",")
+                ch_names.append(parts[0].strip())
+                res = float(parts[2].strip()) if len(parts) > 2 and parts[2].strip() else 1.0
+                resolutions.append(res)
     if not np.isfinite(samp_us) or samp_us <= 0.0:
         raise ValueError(f"BrainVision SamplingInterval must be positive, got {samp_us}")
     return {
         "n_chan": n_chan,
         "sfreq": 1e6 / samp_us,
         "bin_fmt": bin_fmt,
+        "data_format": data_format,
         "data_orientation": data_orientation,
         "data_file": data_file,
         "marker_file": marker_file,
@@ -237,14 +293,27 @@ def _parse_vmrk(text: str) -> List[Dict[str, object]]:
     return markers
 
 
-def _resolve_companion(base_path: pathlib.Path, name: str, suffix: str) -> pathlib.Path:
+def _resolve_companion(
+    base_path: pathlib.Path,
+    name: str,
+    suffix: str,
+    *,
+    required: bool = True,
+) -> pathlib.Path:
     if name:
         base_dir = base_path.parent.resolve()
         cand = (base_dir / name).resolve()
         if not cand.is_relative_to(base_dir):
             raise ValueError(f"Companion path {name!r} escapes directory {base_dir}")
-        if cand.exists():
-            return cand
+        if not cand.exists():
+            if required:
+                raise FileNotFoundError(cand)
+            warnings.warn(
+                f"Optional companion file {cand} not found; continuing without it.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return cand
     return base_path.with_suffix(suffix)
 
 
@@ -276,13 +345,18 @@ def read_brainvision(
     duration_s: Optional[float] = None,
 ) -> Dict[str, object]:
     """Read a local BrainVision ``.vhdr/.vmrk/.eeg`` recording (memmap-backed windowing)."""
+    if duration_s is not None and duration_s < 0.0:
+        raise ValueError(f"duration_s must be non-negative, got {duration_s}")
     vp = pathlib.Path(vhdr_path)
     meta = _parse_vhdr(vp.read_text(encoding="utf-8", errors="replace"))
-    mp = _resolve_companion(vp, str(meta["marker_file"]), ".vmrk")
+    mp = _resolve_companion(vp, str(meta["marker_file"]), ".vmrk", required=False)
     markers = _parse_vmrk(mp.read_text(encoding="utf-8", errors="replace")) if mp.exists() else []
     ep = _resolve_companion(vp, str(meta["data_file"]), ".eeg")
+    data_format = str(meta.get("data_format", "BINARY")).upper()
+    if data_format != "BINARY":
+        raise ValueError(f"Unsupported BrainVision DataFormat: {data_format!r} (only 'BINARY' is supported)")
     dtype_map = {"INT_16": np.dtype("<i2"), "INT_32": np.dtype("<i4"), "IEEE_FLOAT_32": np.dtype("<f4")}
-    bin_fmt = str(meta["bin_fmt"])
+    bin_fmt = str(meta["bin_fmt"]).upper()
     if bin_fmt not in dtype_map:
         raise ValueError(f"Unsupported BrainVision BinaryFormat: {bin_fmt!r}")
     orientation = str(meta.get("data_orientation", "MULTIPLEXED")).upper()
@@ -295,10 +369,14 @@ def read_brainvision(
     sfreq = float(meta["sfreq"])
     if not np.isfinite(sfreq) or sfreq <= 0.0:
         raise ValueError(f"BrainVision sampling rate must be positive, got {sfreq}")
-    mm = np.memmap(ep, dtype=dt, mode="r")
-    n_total = mm.size // n_chan
+    if ep.stat().st_size == 0:
+        mm = np.empty((0,), dtype=dt)
+        n_total = 0
+    else:
+        mm = np.memmap(ep, dtype=dt, mode="r")
+        n_total = mm.size // n_chan
     s0 = max(0, int(round(start_s * sfreq)))
-    s1 = n_total if duration_s is None else min(n_total, s0 + max(1, int(round(duration_s * sfreq))))
+    s1 = n_total if duration_s is None else min(n_total, s0 + max(0, int(round(duration_s * sfreq))))
     arr = _read_bv_slice(mm, n_chan, n_total, s0, s1, orientation)
     res = meta["res"]
     if isinstance(res, np.ndarray) and res.size == n_chan:
@@ -328,7 +406,19 @@ def _decode_scalar_str(item: object) -> str:
     return str(item)
 
 
-def _decode_h5_eeg_data(data_obj) -> object:
+def _decode_h5_char_array(data_obj) -> str:
+    raw = np.asarray(data_obj).ravel()
+    return "".join(chr(int(c)) for c in raw if int(c) != 0)
+
+
+def _is_fdt_filename_codes(raw: np.ndarray) -> bool:
+    if raw.size == 0 or np.any(raw < 0) or np.any(raw >= 0x110000):
+        return False
+    text = "".join(chr(int(c)) for c in raw if int(c) != 0).strip()
+    return text.lower().endswith(".fdt") and all(ch.isprintable() for ch in text)
+
+
+def _decode_h5_eeg_data(data_obj, *, expected_samples: Optional[int] = None) -> object:
     kind = data_obj.dtype.kind
     if kind in ("U", "S"):
         raw = np.asarray(data_obj).ravel()
@@ -339,8 +429,16 @@ def _decode_h5_eeg_data(data_obj) -> object:
             return _decode_scalar_str(val)
     is_char_vec = data_obj.ndim == 1 or (data_obj.ndim == 2 and min(data_obj.shape) == 1)
     if kind in ("u", "i") and is_char_vec:
-        raw = np.asarray(data_obj).ravel()
-        return "".join(chr(int(c)) for c in raw if int(c) != 0)
+        attrs = getattr(data_obj, "attrs", None)
+        matlab_class = attrs.get("MATLAB_class") if attrs is not None else None
+        if isinstance(matlab_class, np.ndarray) and matlab_class.size == 1:
+            matlab_class = matlab_class.ravel()[0]
+        if matlab_class in (b"char", "char"):
+            return _decode_h5_char_array(data_obj)
+        if matlab_class is None:
+            raw = np.asarray(data_obj).ravel()
+            if (expected_samples is None or data_obj.size != expected_samples) and _is_fdt_filename_codes(raw):
+                return _decode_h5_char_array(data_obj)
     return np.asarray(data_obj, dtype=np.float64)
 
 
@@ -356,7 +454,10 @@ def _is_hdf5_file(path: pathlib.Path) -> bool:
 def _decode_h5_label_item(hf, item: object, h5py_mod) -> str:
     """Decode one HDF5 channel-label element (object ref, bytes, str, or char array)."""
     if isinstance(item, h5py_mod.Reference):
-        return str(_decode_h5_eeg_data(hf[item]))
+        target = hf[item]
+        if target.dtype.kind in ("u", "i"):
+            return _decode_h5_char_array(target)
+        return str(_decode_h5_eeg_data(target))
     if isinstance(item, (bytes, np.bytes_, str)):
         return _decode_scalar_str(item)
     return str(item)
@@ -376,7 +477,7 @@ def _extract_h5_chan_names(hf, root, nbchan: int, h5py_mod) -> List[str]:
         names = [_decode_h5_label_item(hf, item, h5py_mod) for item in raw_items]
         return names if len(names) == nbchan else default
     if nbchan == 1 and labels_ds.dtype.kind in ("u", "i"):
-        return [str(_decode_h5_eeg_data(labels_ds))]
+        return [_decode_h5_char_array(labels_ds)]
     return default
 
 
@@ -393,7 +494,8 @@ def _extract_h5_eeg_meta(set_path: pathlib.Path) -> Dict[str, object]:
         nbchan = int(np.asarray(root["nbchan"]).ravel()[0])
         pnts = int(np.asarray(root["pnts"]).ravel()[0])
         trials = int(np.asarray(root["trials"]).ravel()[0]) if "trials" in root else 1
-        data_field = _decode_h5_eeg_data(root["data"])
+        expected_samples = nbchan * pnts * trials if nbchan > 0 and pnts > 0 and trials > 0 else None
+        data_field = _decode_h5_eeg_data(root["data"], expected_samples=expected_samples)
         # MATLAB v7.3 / HDF5 stores numeric arrays with reversed axes:
         # (pnts, nbchan) or (trials, pnts, nbchan) -> transpose to (nbchan, pnts[, trials]).
         if isinstance(data_field, np.ndarray) and data_field.ndim >= 2:
@@ -432,7 +534,7 @@ def _extract_mat_eeg_meta(set_path: pathlib.Path) -> Dict[str, object]:
 def _read_fdt_samples(fdt_path: pathlib.Path, nbchan: int, n_keep: Optional[int]) -> np.ndarray:
     raw = np.memmap(fdt_path, dtype="<f4", mode="r")
     n_total = raw.size // nbchan
-    n_use = min(n_total, int(n_keep)) if n_keep is not None else n_total
+    n_use = max(0, min(n_total, int(n_keep))) if n_keep is not None else n_total
     return np.asarray(raw[: n_use * nbchan], dtype=np.float64).reshape((n_use, nbchan)).T.copy()
 
 
@@ -441,21 +543,39 @@ def read_eeglab_set(
     max_seconds: Optional[float] = None,
 ) -> Dict[str, object]:
     """Read an EEGLAB ``.set`` file (embedded array or companion ``.fdt`` memmap)."""
+    if max_seconds is not None and max_seconds < 0.0:
+        raise ValueError(f"max_seconds must be non-negative, got {max_seconds}")
     sp = pathlib.Path(set_path)
     meta = _extract_mat_eeg_meta(sp)
     srate = float(meta["srate"])
     nbchan = int(meta["nbchan"])
-    n_keep = int(round(max_seconds * srate)) if max_seconds is not None else None
+    pnts = int(meta.get("pnts", 0))
+    trials = int(meta.get("trials", 1))
+    n_keep = max(0, int(round(max_seconds * srate))) if max_seconds is not None else None
     data_field = meta["data"]
     if isinstance(data_field, str):
         fdt = _resolve_companion(sp, data_field, ".fdt")
         arr = _read_fdt_samples(fdt, nbchan, n_keep)
-    elif isinstance(data_field, np.ndarray):
+    elif isinstance(data_field, (np.ndarray, int, float, np.number)):
         arr = np.asarray(data_field, dtype=np.float64)
-        if arr.ndim == 3:
-            arr = arr.reshape((arr.shape[0], -1), order="F")
-        if arr.shape[0] != nbchan and arr.shape[1] == nbchan:
-            arr = arr.T
+        if nbchan == 1:
+            if arr.ndim == 0:
+                arr = arr.reshape((1, 1))
+            elif arr.ndim == 1:
+                arr = arr.reshape((1, -1))
+            elif arr.ndim == 3:
+                arr = arr.reshape((arr.shape[0], -1), order="F")
+            elif arr.ndim == 2 and trials > 1 and arr.shape[0] != 1 and (pnts <= 0 or arr.shape == (pnts, trials)):
+                arr = arr.reshape((1, -1), order="F")
+            elif arr.ndim == 2 and arr.shape[0] != 1 and arr.shape[1] == 1:
+                arr = arr.T
+        else:
+            if arr.ndim == 3:
+                arr = arr.reshape((arr.shape[0], -1), order="F")
+            elif arr.ndim < 2:
+                raise ValueError(f"EEGLAB data shape {arr.shape} is incompatible with nbchan={nbchan}")
+            if arr.shape[0] != nbchan and arr.shape[1] == nbchan:
+                arr = arr.T
         if n_keep is not None:
             arr = arr[:, :n_keep]
     else:

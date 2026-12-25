@@ -119,22 +119,30 @@ def multiview(data, cortex, suptitle='', figsize=(15, 10), **kwds):
     tri = cortex.triangles
     rm = cortex.region_mapping
     x, y, z = vtx.T
-    lh_tri = tri[(rm[tri] < 38).any(axis=1)]
-    lh_vtx = vtx[rm < 38]
-    lh_x, lh_y, lh_z = lh_vtx.T
+    # Derive hemisphere masks from region labels when available (in connectivity_76,
+    # indices 0..37 are r* with y < 0 and 38..75 are l* with y > 0), else from y sign.
+    conn = getattr(getattr(cortex, 'region_mapping_data', None), 'connectivity', None)
+    if conn is not None and len(conn.region_labels) and all(str(lbl)[:1] in ('l', 'r') for lbl in conn.region_labels):
+        is_lh_region = numpy.array([str(lbl).startswith('l') for lbl in conn.region_labels])
+        is_lh_vtx = is_lh_region[rm]
+    else:
+        is_lh_vtx = y >= 0
+    is_rh_vtx = ~is_lh_vtx
+
+    lh_tri = tri[is_lh_vtx[tri].any(axis=1)]
     lh_tx, lh_ty, lh_tz = vtx[lh_tri].mean(axis=1).T
-    rh_tri = tri[(rm[tri] >= 38).any(axis=1)]
-    rh_vtx = vtx[rm >= 38]
-    rh_x, rh_y, rh_z = rh_vtx.T
+    rh_tri = tri[is_rh_vtx[tri].any(axis=1)]
     rh_tx, rh_ty, rh_tz = vtx[rh_tri].mean(axis=1).T
     tx, ty, tz = vtx[tri].mean(axis=1).T
 
+    # tripcolor renders in painter's order (last triangle drawn appears on top).
+    # In cortex_16384 / connectivity_76: +x=anterior, +y=left, +z=superior.
     views = {
-        'lh-lateral': Triangulation(-x, z, lh_tri[numpy.argsort(lh_ty)[::-1]]),
-        'lh-medial': Triangulation(x, z, lh_tri[numpy.argsort(lh_ty)]),
-        'rh-medial': Triangulation(-x, z, rh_tri[numpy.argsort(rh_ty)[::-1]]),
-        'rh-lateral': Triangulation(x, z, rh_tri[numpy.argsort(rh_ty)]),
-        'both-superior': Triangulation(y, x, tri[numpy.argsort(tz)]),
+        'lh-lateral': Triangulation(-x, z, lh_tri[numpy.argsort(lh_ty)]),
+        'lh-medial': Triangulation(x, z, lh_tri[numpy.argsort(lh_ty)[::-1]]),
+        'rh-medial': Triangulation(-x, z, rh_tri[numpy.argsort(rh_ty)]),
+        'rh-lateral': Triangulation(x, z, rh_tri[numpy.argsort(rh_ty)[::-1]]),
+        'both-superior': Triangulation(-y, x, tri[numpy.argsort(tz)]),
     }
 
     def plotview(i, j, k, viewkey, z=None, zlim=None, zthresh=None, suptitle='',

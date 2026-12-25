@@ -28,7 +28,7 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Xiang et al. (2024) | This Demo |
 # |---|---|---|
-# | Cohort | 71 healthy adults, 61-ch EEG (EO + EC, NS vs. SD) | OpenNeuro `ds004902` `sub-01` paired EC sessions (`ses-1` NS vs. `ses-2` SD, first 60 s each) |
+# | Cohort | 71 EO / 38 EC healthy adults, 61-ch EEG (NS vs. SD) | OpenNeuro `ds004902` `sub-01` paired EC sessions (`ses-1` NS vs. `ses-2` SD, first 60 s each) |
 # | Preprocessing | Full EEGLAB artifact rejection & ICA | Common-average reference + 1–45 Hz zero-phase Butterworth bandpass (`neuro_io.read_eeglab_set`) |
 # | TVB model | Dataset descriptor (no neural-mass model) | Whole-brain `JansenRit` on `connectivity_76.zip` + `monitors.EEG.from_region_gain` (61-ch spherical proxy) |
 # | Biomarkers | Spectral power, vigilance, sleepiness | `tvb.analyzers.spectral` (`compute_welch_psd`, `compute_peak_frequency`, `compute_bandpower`, `detrend_one_over_f`) + `analyzers.complexity` (`compute_lzc`, `compute_spectral_entropy`) |
@@ -109,7 +109,8 @@ def run_jr_eeg(b_rate: float, sim_ms: float = 8000.0, burn_ms: float = 2000.0, s
         simulation_length=sim_ms,
         backend="cpp",
     ).configure()
-    t_ms, y_out = sim.run()[0]
+    ic0 = np.zeros((6, n_reg, 1), dtype=np.float32)
+    t_ms, y_out = sim.run(initial_conditions=[ic0])[0]
     fs_sim = 1000.0 / float(np.median(np.diff(t_ms)))
     keep = t_ms >= burn_ms
     eeg_ch_t = (y_out[keep, 0, :, 0] - y_out[keep, 1, :, 0]).astype(np.float64).T
@@ -136,12 +137,12 @@ plt.show()
 # ## 3. Quantitative Interpretation & Caveats
 # - With canonical two-variable `SigmoidalJansenRit(["y1", "y2"])` coupling (`a = 30.0`, `v0 = 6.0`) and an
 #   upper-hemisphere 61-channel EEG montage, slowing inhibitory decay `b` across `0.060 → 0.050 → 0.045 → 0.040 ms⁻¹`
-#   monotonically slows the spectral peak (`7.50 → 6.91 → 5.51 → 4.83 Hz`), suppresses relative alpha
-#   (`0.42 → 0.28 → 0.16 → 0.12`), elevates relative theta (`0.31 → 0.51 → 0.58 → 0.62`), and steepens the
-#   matched `3–40 Hz` positive `1/f` exponent `χ = -slope` (`1.82 → 2.25 → 2.54 → 2.51`).
+#   slows the spectral peak (`7.50 → 6.91 → 4.88 → 4.96 Hz`), monotonically suppresses relative alpha
+#   (`0.42 → 0.28 → 0.16 → 0.12`), elevates relative theta (`0.31 → 0.51 → 0.59 → 0.62`), and steepens then plateaus the
+#   matched `3–40 Hz` positive `1/f` exponent `χ = -slope` (`1.82 → 2.25 → 2.52 → 2.52`).
 # - The simulated peak shift from `0.060 → 0.050 ms⁻¹` (`−0.59 Hz`) closely tracks single-subject `sub-01`'s empirical
 #   shift (`9.25 → 8.81 Hz`, `−0.44 Hz`), while the baseline peak sits ~1.75 Hz lower than `sub-01` (one subject from
-#   a 71-adult cohort).
+#   a 71-EO / 38-EC adult cohort).
 # - In raw uncleaned single-subject `sub-01` SD EEG (no ICA muscle-artifact removal), elevated high-frequency beta/gamma
 #   EMG power flattens the empirical `3–40 Hz` `1/f` exponent `χ = -slope` (`1.83 → 1.43`) and nudges LZC upward
-#   (`0.775 → 0.807`), whereas pure synaptic slowing steepens the simulated `1/f` exponent and reduces LZC (`0.705 → 0.548`).
+#   (`0.773 → 0.804` at matched `100 Hz / 6 s`), whereas pure synaptic slowing steepens the simulated `1/f` exponent and reduces LZC (`0.804 → 0.597` at matched `100 Hz / 6 s` via `resample_poly`). Zero initial conditions (`ic0 = 0`) ensure bit-for-bit reproducibility across runs (omitting `initial_conditions` draws unseeded C++ history).

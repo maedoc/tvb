@@ -53,7 +53,7 @@ TEN20_BRAINSTORM = (
     "F7", "F8", "T7/T3", "T8/T4", "P7/T5", "P8/T6", "Fz", "Cz", "Pz",
 )
 ANT_LABELS = ("Fp1", "Fp2", "F3", "F4", "F7", "F8", "Fz")
-POST_LABELS = ("P3", "P4", "Pz", "O1", "O2")
+POST_LABELS = ("T5", "P3", "Pz", "P4", "T6", "O1", "O2")
 BANDS = {"delta": (1.0, 4.0), "theta": (4.0, 8.0), "alpha": (8.0, 13.0), "beta": (13.0, 30.0)}
 
 
@@ -180,6 +180,10 @@ def compute_region_metrics(
 ) -> Dict[str, object]:
     """Compute Welch PSD, peak freq, 1/f exponent, bandpower, matched-window LZC, and HFD."""
     idx = _channel_indices(ch_names, region_targets)
+    if not idx:
+        raise ValueError(
+            f"No matching channels found for targets {list(region_targets)!r} in {list(ch_names)!r}"
+        )
     sub = np.asarray(data_ch_t[idx], dtype=np.float64)
     nperseg = int(min(4.0 * sfreq, sub.shape[1]))
     freqs, psd = spectral.compute_welch_psd(sub.T, fs=sfreq, nperseg=nperseg, axis=0)

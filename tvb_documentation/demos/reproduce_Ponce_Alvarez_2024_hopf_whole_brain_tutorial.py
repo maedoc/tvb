@@ -128,7 +128,9 @@ lags_s = np.linspace(0.0, 2.0, 25)
 cov_lin_full, cov_lag_full = control.lyapunov_lagged_fc(a_mat, q_mat, tau=lags_s)
 cov_lin_xx = cov_lin_full[:n, :n]
 cov_sim_xx = np.cov(sim_res["x"], rowvar=False)
-r2_cov = float(np.corrcoef(cov_lin_xx.ravel(), cov_sim_xx.ravel())[0, 1] ** 2)
+iu_cov = np.triu_indices(n, k=1)
+r2_cov_off = float(np.corrcoef(cov_lin_xx[iu_cov], cov_sim_xx[iu_cov])[0, 1] ** 2)
+r2_cov_diag = float(np.corrcoef(np.diag(cov_lin_xx), np.diag(cov_sim_xx))[0, 1] ** 2)
 err_cov = float(np.linalg.norm(cov_sim_xx - cov_lin_xx) / np.linalg.norm(cov_lin_xx))
 
 # Empirical lagged autocovariance of node 0
@@ -153,11 +155,11 @@ for i, a_s in enumerate(acc_a0):
     cl_i, _ = control.lyapunov_lagged_fc(aj, (sig ** 2) * np.eye(2 * n), tau=0.0)
     sr_i = pa.run_suphopf_sim(c_mat, av_i, w_vec, g_val, sig, sim_len_ms=150000.0, burn_in_ms=10000.0, seed=42 + i)
     cs_i = np.cov(sr_i["x"], rowvar=False)
-    acc_r2[i] = float(np.corrcoef(cl_i[:n, :n].ravel(), cs_i.ravel())[0, 1] ** 2)
+    acc_r2[i] = float(np.corrcoef(cl_i[:n, :n][iu_cov], cs_i[iu_cov])[0, 1] ** 2)
     acc_err[i] = float(np.linalg.norm(cs_i - cl_i[:n, :n]) / np.linalg.norm(cl_i[:n, :n]))
 
-print(f"Undelayed cov — R²={r2_cov:.4f} | rel_err={err_cov:.4f} | diag ratio={np.mean(np.diag(cov_sim_xx)/np.diag(cov_lin_xx)):.4f}")
-fig_3 = pa.plot_fig3_linear_vs_sim(cov_lin_xx, cov_sim_xx, lags_s, ac_sim, ac_lin, freqs_hz, psd_lin_x, psd_sim_x, acc_re, acc_r2, acc_err)
+print(f"Undelayed cov — off-diag R²={r2_cov_off:.4f} | diag R²={r2_cov_diag:.4f} | rel_err={err_cov:.4f} | diag ratio={np.mean(np.diag(cov_sim_xx)/np.diag(cov_lin_xx)):.4f}")
+fig_3 = pa.plot_fig3_linear_vs_sim(cov_lin_xx, cov_sim_xx, lags_s, ac_lin, ac_sim, freqs_hz, psd_lin_x, psd_sim_x, acc_re, acc_r2, acc_err)
 plt.show()
 
 # %% [markdown]
@@ -176,20 +178,24 @@ sim_del = pa.run_suphopf_sim(
     lengths_mm=hconn["dist_mm"], cv_m_s=v_delay, tavg_period_ms=25.0, seed=42,
 )
 f_del = np.linspace(0.05, 3.0, 120)
-d_lin = pa.delayed_linear_statistics(c_mat, delays_s, a_vec, w_vec, g_val, sig, f_del)
+# Dedicated quadrature grid [0, 10] Hz for Eq. (28) covariance integral; slice/interp onto f_del for plotting
+f_quad = np.unique(np.concatenate([np.linspace(0.0, 3.0, 241), np.linspace(3.0, 10.0, 141)]))
+d_lin = pa.delayed_linear_statistics(c_mat, delays_s, a_vec, w_vec, g_val, sig, f_quad)
+psd_del_lin = np.column_stack([np.interp(f_del, f_quad, d_lin["psd_x"][:, j]) for j in range(n)])
 cov_del_sim = np.cov(sim_del["x"], rowvar=False)
 fw_d, pw_d = signal.welch(sim_del["x"], fs=40.0, nperseg=512, axis=0)
 psd_del_sim = np.column_stack([np.interp(f_del, fw_d, pw_d[:, j]) for j in range(n)]) * 0.5
-r2_del = float(np.corrcoef(d_lin["cov_xx"].ravel(), cov_del_sim.ravel())[0, 1] ** 2)
-print(f"Delayed (v={v_delay:.3f} m/s, mean τ={delays_s[iu].mean():.2f} s) — R²={r2_del:.4f}")
-fig_4 = pa.plot_fig4_delayed(delays_s, f_del, d_lin["psd_x"], psd_del_sim, d_lin["cov_xx"], cov_del_sim)
+r2_del_off = float(np.corrcoef(d_lin["cov_xx"][iu], cov_del_sim[iu])[0, 1] ** 2)
+r2_del_diag = float(np.corrcoef(np.diag(d_lin["cov_xx"]), np.diag(cov_del_sim))[0, 1] ** 2)
+print(f"Delayed (v={v_delay:.3f} m/s, mean τ={delays_s[iu].mean():.2f} s) — off-diag R²={r2_del_off:.4f} | diag R²={r2_del_diag:.4f}")
+fig_4 = pa.plot_fig4_delayed(delays_s, f_del, psd_del_lin, psd_del_sim, d_lin["cov_xx"], cov_del_sim)
 plt.show()
 
 # %% [markdown]
 # ## 5. FC Landscape, Directed GEC Fitting & Stage 1 Analyzers (Fig. 5+)
 #
-# Finally, we map the analytical FC fit landscape across $(g / \|C\|_2, a_0)$ against a synthetic directed target (unstable parameter cells are masked as `NaN`/grey), fit directed **Generalized Effective Connectivity (GEC)** via iterative Lyapunov gradient updates, and demonstrate `tvb.analyzers.control.time_reversal_asymmetry`, `tvb.analyzers.fcd.compute_sw_fcd`, and `tvb.analyzers.waves.local_kuramoto_order`.
-# Note that `TRA(SC) ≈ TRA(GEC) ≈ 0.00293` (identical to 5 decimals) because the fitted GEC adds only a sparse cross-hemisphere asymmetry driven by the same shared noise realization (`seed = 42`) over a short 110 s post-burn-in window, so finite-sample fluctuations dominate the global scalar asymmetry. All simulated metrics are evaluated broadband on raw `SupHopf` state variables (no BOLD/HRF bandpass filtering).
+# Finally, we map the analytical FC fit landscape across $(g / \|C\|_2, a_0)$ against a synthetic directed target (using paper Fig. 5 heterogeneity $a_j \sim \mathcal{N}(a_0, 0.2)$ and $\Delta\omega = 0.1\,\mathrm{rad/s}$; unstable parameter cells are masked as `NaN`/grey), fit directed **Generalized Effective Connectivity (GEC)** via iterative Lyapunov gradient updates, and demonstrate `tvb.analyzers.control.time_reversal_asymmetry`, `tvb.analyzers.fcd.compute_sw_fcd`, and `tvb.analyzers.waves.local_kuramoto_order`.
+# Note that `TRA(SC) ≈ TRA(GEC) ≈ 0.00293` (identical to 5 decimals) because the fitted GEC adds only a sparse cross-hemisphere asymmetry driven by the same shared noise realization (`seed = 42`) over a short 100 s post-burn-in window, so finite-sample fluctuations dominate the global scalar asymmetry. All simulated metrics are evaluated broadband on raw `SupHopf` state variables (no BOLD/HRF bandpass filtering).
 
 # %%
 # Construct synthetic directed target connectome
@@ -203,13 +209,17 @@ sd_tgt = np.sqrt(np.maximum(np.diag(cov_tgt[:n, :n]), 1e-18))
 lag_fc_tgt = lag_tgt[:n, :n] / np.outer(sd_tgt, sd_tgt)
 
 # Parameter-space FC fit map (Fig. 5) using exact complex Eq. (17) solver
+# Matches paper Fig. 5 heterogeneity: a_j ~ N(a_0, 0.2), omega_j ~ N(2*pi, 0.1) rad/s
+rng_f5 = np.random.default_rng(7)
+a_z_f5 = rng_f5.standard_normal(n)
+w_f5 = 2.0 * np.pi + 0.1 * rng_f5.standard_normal(n)
 g_f = np.logspace(-1.5, 1.0, 10)
 a_f = np.linspace(-1.0, 0.2, 8)
 c_norm2 = float(np.linalg.norm(c_mat, ord=2))
 fc_map = np.full((len(a_f), len(g_f)), np.nan)
 for ia, a_v in enumerate(a_f):
     for ig, gn in enumerate(g_f):
-        cm, _ = pa.fast_hopf_cov_eq17(c_mat, np.full(n, a_v), w_vec, float(gn) * c_norm2, sigma=1.0)
+        cm, _ = pa.fast_hopf_cov_eq17(c_mat, a_v + 0.2 * a_z_f5, w_f5, float(gn) * c_norm2, sigma=1.0)
         if not np.isnan(cm[0, 0]):
             fcm = pa.cov_to_fc(cm)
             fc_map[ia, ig] = float(np.corrcoef(fcm[iu], fc_tgt[iu])[0, 1])

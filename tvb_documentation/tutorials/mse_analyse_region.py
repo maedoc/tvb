@@ -52,9 +52,9 @@ Background:
         - Directly stimulating the cortex with an arbitrary stimulus. Intensity 
           units are arbitrary.   
     
-    Finally, the stimulus is a Pulse Train with a frequency repetition of 4Hz. 
-    This low value is the frequency used for flashing stimuli.  Visual stimuli 
-    stimulate both primary visual and secondary visual areas (V1, V2)
+    Finally, the stimulus is a Pulse Train with a repetition period of 750 ms
+    (~1.33 Hz). Visual stimuli target primary/secondary visual areas (here
+    indices [35, 36] correspond to rV1 and rV2, with non-zero weight on rV1).
     
     Recordings from scalp: the mid-occipital electrode location (OZ) as in [2] and
     because we are stimulating the visual cortex.  
@@ -74,12 +74,12 @@ Objective:
 
     
 Sim Info: 
-    Node indices corresponding to left  temporal and visual cortices (30:36).
-    - assuming the Connectivity matrix is the default with 74 nodes.
+    Node indices [35, 36] correspond to right primary and secondary visual
+    cortices (rV1, rV2) in the default Connectivity dataset with 76 nodes.
 
-    EEG electrode indice corresponding to O1, O2 and Oz (8, 9, 60).
-    The EEG sensors represent 62 scalp electrodes distributed according to the 
-    10–20 system.
+    Legacy EEG electrode indices [8, 9, 60] are used below; note that in the
+    default 65-channel `eeg_brainstorm_65.txt` montage those indices correspond
+    to O2, O1, and F5 (Oz is index 30).
 
 [1] Sanz Leon P.; Woodman; M.; Knock; S.; (...); Jirsa, V. The Virtual Brain: a
     simulator of primate brain dynamics. Frontiers in Neuroinformatics.
@@ -108,6 +108,8 @@ TCi --> inferior temporal cortex
 
 """
 
+import os
+import tempfile
 import numpy
 from tvb.simulator.lab import *
 from matplotlib import pyplot
@@ -117,10 +119,10 @@ from tvb.datatypes.projections import ProjectionSurfaceEEG
 from tvb.datatypes.sensors import SensorsEEG
 from tvb.datatypes.region_mapping import RegionMapping
 
-# lV1, lV2,
+# rV1, rV2 (right hemisphere; only rV1 receives non-zero stimulus weight below)
 nodes = [35, 36]
 
-# O1, O2, Oz
+# legacy indices [8, 9, 60] (O2, O1, F5 in 65-channel eeg_brainstorm_65.txt; Oz is 30)
 eeg_nodes = [8, 9, 60]
 
 # discard transients for analysis
@@ -142,16 +144,21 @@ def configure_simulation(stimulate):
     # eeg projection matrix from regions to sensors
     LOG.info("Reading sensors info")
 
-    pr = ProjectionSurfaceEEG(load_default=True)
-    sensors = SensorsEEG(load_default=True)
-    rm = RegionMapping(load_default=True)
+    pr = ProjectionSurfaceEEG.from_file()
+    sensors = SensorsEEG.from_file()
+    rm = RegionMapping.from_file()
 
     #Initialise a Model, Connectivity, Coupling, set speed.
-    oscilator = models.Generic2dOscillator(a=-0.5, b=-10., c=0.0, d=0.02)
+    oscilator = models.Generic2dOscillator(
+        a=numpy.array([-0.5]),
+        b=numpy.array([-10.]),
+        c=numpy.array([0.0]),
+        d=numpy.array([0.02]),
+    )
 
-    white_matter = connectivity.Connectivity(load_default=True)
+    white_matter = connectivity.Connectivity.from_file()
     white_matter.speed = numpy.array([4.0])
-    white_matter_coupling = coupling.Linear(a=0.042)
+    white_matter_coupling = coupling.Linear(a=numpy.array([0.042]))
 
     #Initialise an Integrator
     hiss = noise.Additive(nsig=numpy.array([0.00]))  # nsigm 0.015
@@ -183,7 +190,7 @@ def run_simulation(sim):
     eeg_time = []
 
     for tavg, eeg in sim(simulation_length=2 ** 12):
-    # approx 4 sec
+    # approx 4 sec (4096 ms)
         if not tavg is None:
             tavg_time.append(tavg[0])
             tavg_data.append(tavg[1])
@@ -205,14 +212,14 @@ def build_stimulus(white_matter):
     # access the region indices
     white_matter.configure()
 
-    # specify weights for regions receiving stimulation  
+    # specify weights for regions receiving stimulation (rV1 only; rV2 = 0.0)
     weighting = numpy.zeros((white_matter.number_of_regions, 1))
     weighting[nodes] = numpy.array([3.5, 0.0])[:, numpy.newaxis]
 
     eqn_t = equations.PulseTrain()
     eqn_t.parameters["onset"] = 1000.0  # ms
     eqn_t.parameters["tau"] = 5.0    # ms
-    eqn_t.parameters["T"] = 750.  # ms --> 0.0015kHz repetition frequency
+    eqn_t.parameters["T"] = 750.  # ms --> ~1.33 Hz repetition frequency
 
     stimulus = patterns.StimuliRegion(temporal=eqn_t, connectivity=white_matter, weight=weighting)
     return stimulus
@@ -242,43 +249,49 @@ def compute_mse(xs_data, ys_data):
 ##----------------------------------------------------------------------------##
 
 
-def save_data(tavg_data, eeg_data, tavg_time, eeg_time, stimulus=None):
+def save_data(tavg_data, eeg_data, tavg_time, eeg_time, stimulus=None, output_dir=None):
     """
-    Save simulated data
+    Save simulated data (4096 Hz sampling) into *output_dir* (defaults to a
+    configurable ``TVB_MSE_OUTPUT_DIR`` or a fresh temporary directory).
     """
+    if output_dir is None:
+        output_dir = os.environ.get("TVB_MSE_OUTPUT_DIR") or tempfile.mkdtemp(prefix="tvb_mse_")
+    os.makedirs(output_dir, exist_ok=True)
 
     TAVG = numpy.array(tavg_data)
     EEG = numpy.array(eeg_data)
 
     if stimulus is None:
-        FILE_NAME = "rs_tavg_data_region_4s_2048Hz.npy"
+        FILE_NAME = os.path.join(output_dir, "rs_tavg_data_region_4s_4096Hz.npy")
         LOG.info("Saving array to %s..." % FILE_NAME)
         numpy.save(FILE_NAME, TAVG)
 
-        FILE_NAME = "rs_eeg_data_region_4s_2048Hz.npy"
+        FILE_NAME = os.path.join(output_dir, "rs_eeg_data_region_4s_4096Hz.npy")
         LOG.info("Saving array to %s..." % FILE_NAME)
         numpy.save(FILE_NAME, EEG)
 
     else:
-        FILE_NAME = "stim_eeg_data_region_4s_2048Hz.npy"
+        FILE_NAME = os.path.join(output_dir, "stim_eeg_data_region_4s_4096Hz.npy")
         LOG.info("Saving array to %s..." % FILE_NAME)
         numpy.save(FILE_NAME, EEG)
 
-        FILE_NAME = "stim_tavg_data_region_4s_2048Hz.npy"
+        FILE_NAME = os.path.join(output_dir, "stim_tavg_data_region_4s_4096Hz.npy")
         LOG.info("Saving array to %s..." % FILE_NAME)
         numpy.save(FILE_NAME, TAVG)
 
-        FILE_NAME = "stim_pattern_data_region_4s.npy"
+        FILE_NAME = os.path.join(output_dir, "stim_pattern_data_region_4s.npy")
         LOG.info("Saving array to %s..." % FILE_NAME)
-        numpy.save(FILE_NAME, stimulus.temporal.pattern)
+        numpy.save(FILE_NAME, stimulus.temporal_pattern)
 
-    FILE_NAME = "time_tavg_data_region_4s_2048Hz.npy"
+    FILE_NAME = os.path.join(output_dir, "time_tavg_data_region_4s_4096Hz.npy")
     LOG.info("Saving array to %s..." % FILE_NAME)
     numpy.save(FILE_NAME, numpy.array(tavg_time))
 
-    FILE_NAME = "time_eeg_data_region_4s_2048Hz.npy"
+    FILE_NAME = os.path.join(output_dir, "time_eeg_data_region_4s_4096Hz.npy")
     LOG.info("Saving array to %s..." % FILE_NAME)
     numpy.save(FILE_NAME, numpy.array(eeg_time))
+
+    return output_dir
 
     # I'm assuming both tavg and eeg time vectors have the tpts sampled at 
     # the same frequency.
@@ -311,7 +324,7 @@ def plot_figure(se_x, se_y, eeg_data, tavg_data, rseeg, rstavg, pattern, nodes, 
               'legend.fontsize': 30,
               'xtick.labelsize': 24,
               'ytick.labelsize': 24,
-              'text.usetex': True,  # False for Mac OS
+              'text.usetex': False,  # avoid requiring a local LaTeX installation
               'figure.figsize': fig_size}
     pyplot.rcParams.update(params)
     pyplot.locator_params(axis='y', nbins=4)
@@ -400,8 +413,8 @@ def plot_figure(se_x, se_y, eeg_data, tavg_data, rseeg, rstavg, pattern, nodes, 
 
         temp_oz += temp_o1.max()
 
-        ax2.plot(time[start:stop], temp_oz, 'k', lw=2, label="OZ")
-        ax2.plot(time[start:stop], temp_o1, color='0.55', lw=2, label="O1")
+        ax2.plot(time[start:stop], temp_oz, 'k', lw=2, label="F5 (idx 60)")
+        ax2.plot(time[start:stop], temp_o1, color='0.55', lw=2, label="O2 (idx 8)")
         ax2.patch.set_facecolor('red')
         ax2.patch.set_alpha(0.10)
         ax2.set_xlim([time[start], time[stop - 1]])
@@ -412,8 +425,8 @@ def plot_figure(se_x, se_y, eeg_data, tavg_data, rseeg, rstavg, pattern, nodes, 
         ax2.legend()
 
         ## zoom in 
-        ax2z.plot(time[start:stop // 2], eeg_data[start:stop // 2, 0, eeg_nodes[2], 0], 'k', lw=2, label="OZ")
-        ax2z.plot(time[start:stop // 2], eeg_data[start:stop // 2, 0, eeg_nodes[0], 0], color='0.55', lw=2, label="O1")
+        ax2z.plot(time[start:stop // 2], eeg_data[start:stop // 2, 0, eeg_nodes[2], 0], 'k', lw=2, label="F5 (idx 60)")
+        ax2z.plot(time[start:stop // 2], eeg_data[start:stop // 2, 0, eeg_nodes[0], 0], color='0.55', lw=2, label="O2 (idx 8)")
         ax2z.patch.set_facecolor('red')
         ax2z.patch.set_alpha(0.1)
         ax2z.set_xticks([1000, 1100, 1200])
@@ -431,23 +444,23 @@ def plot_figure(se_x, se_y, eeg_data, tavg_data, rseeg, rstavg, pattern, nodes, 
         ax1 = pyplot.subplot(gs[1, :])
         ax2 = pyplot.subplot(gs[2, :])
 
-        ax0.plot(time[start:stop], rseeg_data[start:stop, 0, eeg_nodes[2], 0], 'k', lw=2, label="OZ-RS")
+        ax0.plot(time[start:stop], rseeg_data[start:stop, 0, eeg_nodes[2], 0], 'k', lw=2, label="F5-RS (idx 60)")
         ax0.set_xlim([time[start], time[stop - 1]])
-        ax0.set_ylim([-25, 55])
         ax0.axes.get_xaxis().set_visible(False)
         ax0.patch.set_facecolor('green')
         ax0.legend(loc=2)
         ax0.patch.set_alpha(0.15)
 
-        pattern = (pattern * 8.) - 24.
-        ax1.plot(time[start:stop], eeg_data[start:stop, 0, eeg_nodes[2], 0], 'k', lw=2, label="OZ-ER")
-        ax1.plot(time[start:stop], pattern[start:stop], 'k', linewidth=3, alpha=0.4, label="stim")
-        ax1.set_xlim([time[start], time[stop]])
-        ax1.set_ylim([-25, 55])
+        line_er, = ax1.plot(time[start:stop], eeg_data[start:stop, 0, eeg_nodes[2], 0], 'k', lw=2, label="F5-ER (idx 60)")
+        ax1_stim = ax1.twinx()
+        line_st, = ax1_stim.plot(time[start:stop], pattern[start:stop], 'r', linewidth=2.5, alpha=0.45, label="stim")
+        ax1_stim.set_ylabel("stimulus", color='r')
+        ax1_stim.set_ylim([-0.1, max(1.0, float(numpy.max(pattern[start:stop])) * 1.15)])
+        ax1.set_xlim([time[start], time[stop - 1]])
         ax1.set_xlabel("time [ms]")
         ax1.patch.set_facecolor('blue')
         ax1.patch.set_alpha(0.15)
-        ax1.legend(loc=2)
+        ax1.legend([line_er, line_st], [line_er.get_label(), line_st.get_label()], loc=2)
 
         # sample entropy
         ax2.plot(numpy.r_[4:13], se_x, 'k--', label="resting state", linewidth=3)
@@ -476,7 +489,7 @@ def main():
     se_x, se_y = compute_mse(es, ses)
 
     # Visualize
-    pattern = stim.temporal.pattern
+    pattern = stim.temporal_pattern
     plot_figure(se_x, se_y, ses, sts, es, ts, pattern, nodes, eeg_nodes, et)
 
     return LOG.info("""Done.""")

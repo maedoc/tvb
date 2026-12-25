@@ -35,13 +35,14 @@ from matplotlib import pyplot
 from tvb.datatypes.projections import ProjectionMatrix
 from tvb.datatypes.sensors import Sensors
 from tvb.simulator.plot.base_plotter import BasePlotter
+from tvb.simulator.plot.config import CONFIGURED
 from tvb.simulator.plot.utils import compute_in_degree
 
 
 @deprecated(reason="Use tvb-widgets instead")
 class HeadPlotter(BasePlotter):
 
-    def __init__(self, config=None):
+    def __init__(self, config=CONFIGURED):
         super(HeadPlotter, self).__init__(config)
 
     def _plot_connectivity(self, connectivity, figure_name='Connectivity'):

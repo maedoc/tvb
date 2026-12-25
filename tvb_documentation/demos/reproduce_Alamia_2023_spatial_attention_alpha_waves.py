@@ -22,28 +22,30 @@
 # DOI: [10.7554/eLife.85035](https://doi.org/10.7554/eLife.85035)
 # (Paper **CC-BY 4.0**; GitHub code `artipago/Travelling-waves-EEG-2.0` **CC0-1.0**; open data on OSF [`pn784`](https://osf.io/pn784/)).
 #
-# ## Bilateral Predictive-Coding Network Equations
-# Extending the single-midline predictive-coding hierarchy of Alamia & VanRullen (2019) to **two callosally coupled hemispheres** ($h \in \{L, R\}$, each with 7 levels $i = 0 \dots 6$ from occipital `Oz` to frontal `Fz`), every node evolves via TVB's `ExprModel.from_equations`:
+# ## Bilateral 2-ODE Surrogate Equations
+# > **Paper vs. Demo Model Note**: Rather than implementing the algebraic-residual predictive-coding DDE of Alamia & VanRullen (2019) Eqs. (1)–(2) ($\tau=20\,\mathrm{ms}, \tau_D=200\,\mathrm{ms}, \Delta T=12\,\mathrm{ms}, dt=1\,\mathrm{ms}$, external sensory/prior drive), this demo extends the same **simplified 2-ODE damped-oscillator surrogate** (`y, e`) to **two callosally coupled hemispheres** ($h \in \{L, R\}$, each with 7 levels $i = 0 \dots 6$ from occipital `Oz` to frontal `Fz`) via TVB's `ExprModel.from_equations`, with $\tau = 14\,\mathrm{ms}$, $\gamma = 0.40$, $k_{\mathrm{fb}} = 1.05$, $dt = 0.5\,\mathrm{ms}$, and additive noise (`nsig = [0.015, 0.005]`, giving `σ = sqrt(2*nsig) = [0.173, 0.100]`):
 #
-# $$\tau\,\dot{y}_{h,i} = -\gamma\, y_{h,i} + e_{h,i} + g_{\mathrm{bw},h}\, y_{h,i+1}(t - d) + g_{\mathrm{cal}}\, y_{\bar{h},i}(t - d_{\mathrm{cal}}) + I_{h,i}(t),$$
-# $$\tau\,\dot{e}_{h,i} = -\gamma\, e_{h,i} - k_{\mathrm{fb}}\, y_{h,i} + g_{\mathrm{fw},h}\, y_{h,i-1}(t - d),$$
+# $$\tau\,\dot{y}_{h,i} = -\gamma\, y_{h,i} + e_{h,i} + g_{\mathrm{bw},h}\, y_{h,i+1}(t - d) + g_{\mathrm{cal}}\, y_{\bar{h},i}(t - d_{\mathrm{cal}}) + I_{h,i}(t) + \sigma_y \xi_{y,h,i}(t),$$
+# $$\tau\,\dot{e}_{h,i} = -\gamma\, e_{h,i} - k_{\mathrm{fb}}\, y_{h,i} + g_{\mathrm{fw},h}\, y_{h,i-1}(t - d) + \sigma_e \xi_{e,h,i}(t),$$
 #
-# where lateralized spatial attention shifts each hemisphere's feedforward/feedback balance asymmetrically:
+# where $I_{h,i}(t) = 0$ (no external sensory/prior drive), $\xi$ is unit Gaussian white noise with $\sigma = [0.173, 0.100]$, and lateralized spatial attention shifts each hemisphere's feedforward/feedback balance asymmetrically:
 # - **Contralateral (attended) hemisphere**: elevated bottom-up gain $g_{\mathrm{fw},c} = g_0 (1 + \beta)$ and reduced top-down inhibition $g_{\mathrm{bw},c} = g_0 (1 - \beta)$ → **forward (`Oz → Fz`) alpha waves**.
 # - **Ipsilateral (unattended) hemisphere**: elevated top-down feedback $g_{\mathrm{bw},i} = g_0 (1 + \beta)$ and suppressed ascending drive $g_{\mathrm{fw},i} = g_0 (1 - \beta)$ → **backward (`Fz → Oz`) alpha waves**.
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Alamia et al. (2023) | This Demo |
 # |---|---|---|
-# | Empirical wave data | `dataWavesAttention.mat` (`14×45×13×5×16`, 16 subj) | **Exact live OSF download** (16.0 MB) folded via `prepareWaves.m` logic |
+# | Empirical wave data | `dataWavesAttention.mat` (`14×45×13×5×16`, 16 subj); Fig. 2 RM-ANOVA `DIRECTION × LATERALITY` (`BF_10 = 31.230, η² = 0.08`) on 500-ms post-stimulus windows | **Exact live OSF download** (16.0 MB) folded via `prepareWaves.m` logic, pooled across all 13 time bins (`nanmedian`) and 5 blocks (`nanmean`) without RM-ANOVA factorization |
 # | Behavioral data | `outputBehavioral.mat` (16 subj × 10 blocks) | **Exact live OSF download** (144 KB) reporting accuracy & block duration (`timeResponse` holds `GetSecs()` wall-clock timestamps, not RT) |
-# | Bilateral model | Conceptual two-hemisphere predictive coding | Explicit two-hemisphere TVB `mosaic` (`left_hem` + `right_hem`, `intra` FW/BW + `inter` callosal delays; `tau=14 ms`, `damp=0.40`, `k_fb=1.05`, `g_base=0.45`, `g_cal=0.08`, `d=12 ms`, `d_cal=25 ms`) + symmetric EEG leadfield projection (`TemporalAverage` on C++ backend) |
-# | Wave analyzers | 2D-FFT FW/BW power vs. shuffled null (dB) | Windowed 2D-FFT log-ratio + adjacent-channel circular phase-gradient speed (`mm/s`) + `tvb.analyzers.waves.information_cascade` + `spectral.compute_peak_frequency` |
+# | Bilateral model | Conceptual two-hemisphere predictive coding (from Alamia 2019 Eqs. 1–2) | Simplified 2-ODE damped-oscillator surrogate in two-hemisphere TVB `mosaic` (`left_hem` + `right_hem`, `intra` FW/BW + `inter` callosal delays; `tau=14 ms`, `damp=0.40`, `k_fb=1.05`, `g_base=0.35`, `g_cal=0.08`, `d=12 ms`, `d_cal=25 ms`, `dt=0.5 ms`, `nsig=[0.015, 0.005]`) + symmetric EEG leadfield projection (`TemporalAverage` on C++ backend) |
+# | Wave analyzers | 2D-FFT FW/BW power vs. shuffled null `FW_ss/BW_ss` (500-ms window, 250-ms overlap) | Windowed 2D-FFT `FW/BW` power log-ratio (`win_s = 1.0 s`, no shuffled null) + adjacent-channel circular phase-gradient speed (`spacing_mm = 35 mm`, uncalibrated 1D chain) + `tvb.analyzers.waves.information_cascade` + `spectral.compute_peak_frequency` |
 
 # %% [markdown]
 # ## 1. Empirical Lateralized Alpha-Band Traveling Waves & Behavior (Figs. 2–3)
 #
 # Following `prepareWaves.m` and `plotResBlock.m` from the CC0-1.0 repository, we fold Attend-Left and Attend-Right blocks so electrode lines `1–5` correspond to the **contralateral (attended)** hemisphere, `6` to the midline, and `7–11` to the **ipsilateral (unattended)** hemisphere, then center paired hemispheres to isolate the lateralized attention effect.
+#
+# > **Why this pooled summary is attenuated vs. Paper Fig. 2 (`BF_10 = 31.230, η² = 0.08`)**: Taking `nanmedian` across all 13 time bins (`axis=2`, which spans sign-reversing late bins in BW) followed by `nanmean` across all 5 blocks (`axis=3`) collapses the time-resolved post-stimulus modulation and omits the paper's `DIRECTION × LATERALITY` RM-ANOVA factorization, producing smaller, non-significant paired `t`-tests in this quick summary.
 
 # %%
 import os
@@ -68,7 +70,7 @@ print(
     f"(trial RT unavailable: timeResponse stores GetSecs() timestamps)"
 )
 print(
-    f"Empirical centered alpha (8–12 Hz) [dB] (pair-centering enforces ipsi = -contra): "
+    f"Empirical pooled/centered alpha (8–12 Hz) [dB] (all 13 time bins, 5 blocks; attenuated vs. paper Fig. 2 RM-ANOVA BF10=31.230): "
     f"Contra FW={np.nanmean(emp['contra_fw']):+.4f} vs. Ipsi FW={np.nanmean(emp['ipsi_fw']):+.4f} "
     f"(paired t={emp['fw_ttest_t']:+.2f}, p={emp['fw_ttest_p']:.3f}) | "
     f"Contra BW={np.nanmean(emp['contra_bw']):+.4f} vs. Ipsi BW={np.nanmean(emp['ipsi_bw']):+.4f} "
@@ -93,7 +95,7 @@ BilateralPC = ExprModel.from_equations(
         "e": "(-damp * e - k_fb * y + c_e) / tau",
     },
     cvar=[0, 1],
-    coupling_terms=("c_e", "c_y"),
+    coupling_terms=("c_y", "c_e"),
     voi=["y"],
 )
 
@@ -132,7 +134,7 @@ def _make_hemi(name: str, seed: int) -> Subnetwork:
 
 def run_bilateral_attention(
     cue_bias: float,
-    g_base: float = 0.45,
+    g_base: float = 0.35,
     g_cal: float = 0.08,
     sim_ms: float = 5500.0,
     burn_ms: float = 1000.0,
@@ -146,15 +148,15 @@ def run_bilateral_attention(
     lh_fw, lh_bw = g_base * (1.0 + b), g_base * (1.0 - b)
     rh_fw, rh_bw = g_base * (1.0 - b), g_base * (1.0 + b)
 
-    # Explicit coupling_terms=("c_e", "c_y"): slot 0 (c_e) enters de/dt and slot 1 (c_y) enters dy/dt,
-    # matching the intended predictive-coding equations without emitting swap warnings.
+    # coupling_terms=("c_y", "c_e"): slot 0 (target="y", c_y) enters dy/dt (backward w_bw),
+    # and slot 1 (target="e", c_e) enters de/dt (forward w_fw), matching the equations above.
     lh.projections = [
-        intra(lh, "y", "y", weights=w_fw, lengths=d_intra, cv=1.0, coupling=Linear(a=lh_fw)),
-        intra(lh, "y", "e", weights=w_bw, lengths=d_intra, cv=1.0, coupling=Linear(a=lh_bw)),
+        intra(lh, "y", "y", weights=w_bw, lengths=d_intra, cv=1.0, coupling=Linear(a=lh_bw)),
+        intra(lh, "y", "e", weights=w_fw, lengths=d_intra, cv=1.0, coupling=Linear(a=lh_fw)),
     ]
     rh.projections = [
-        intra(rh, "y", "y", weights=w_fw, lengths=d_intra, cv=1.0, coupling=Linear(a=rh_fw)),
-        intra(rh, "y", "e", weights=w_bw, lengths=d_intra, cv=1.0, coupling=Linear(a=rh_bw)),
+        intra(rh, "y", "y", weights=w_bw, lengths=d_intra, cv=1.0, coupling=Linear(a=rh_bw)),
+        intra(rh, "y", "e", weights=w_fw, lengths=d_intra, cv=1.0, coupling=Linear(a=rh_fw)),
     ]
     callosal = [
         inter(lh, rh, "y", "y", weights=w_cal, lengths=d_cal, cv=1.0, coupling=Linear(a=g_cal)),
@@ -172,17 +174,17 @@ def run_bilateral_attention(
 
 
 fs_sim = 200.0
-t_s, lh_eeg, rh_eeg = run_bilateral_attention(cue_bias=0.55, seed=42)
+t_s, lh_eeg, rh_eeg = run_bilateral_attention(cue_bias=0.30, seed=42)
 lh_res = a23.analyze_hemisphere_wave(lh_eeg, fs_hz=fs_sim)
 rh_res = a23.analyze_hemisphere_wave(rh_eeg, fs_hz=fs_sim)
 print(
-    f"Attend Right (cue_bias=+0.55) | "
+    f"Attend Right (cue_bias=+0.30) | "
     f"Left Hem (contra): peak={lh_res['peak_f_hz']:.2f} Hz, LR={lh_res['fft']['alpha_lr_db']:+.2f} dB, "
     f"dphi={lh_res['dphi_rad']:+.3f} rad, coh={lh_res['direction_coherence']:.2f}, "
     f"v={lh_res['v_mm_s']:+.1f} mm/s, casc1={lh_res['cascade'][0]:.3f}"
 )
 print(
-    f"Attend Right (cue_bias=+0.55) | "
+    f"Attend Right (cue_bias=+0.30) | "
     f"Right Hem (ipsi):  peak={rh_res['peak_f_hz']:.2f} Hz, LR={rh_res['fft']['alpha_lr_db']:+.2f} dB, "
     f"dphi={rh_res['dphi_rad']:+.3f} rad, coh={rh_res['direction_coherence']:.2f}, "
     f"v={rh_res['v_mm_s']:+.1f} mm/s, casc1={rh_res['cascade'][0]:.3f}"
@@ -191,16 +193,20 @@ print(
 # %% [markdown]
 # ## 3. Lateralized Spatial-Attention Cue Sweep (Attend Left ↔ Neutral ↔ Attend Right)
 #
-# Sweeping the spatial cue bias from **Attend Left (`-0.60`)** through **Neutral (`0.0`)** to **Attend Right (`+0.60`)** yields a clean bilateral crossover: the hemisphere **contralateral** to the attended hemifield switches to forward (`Oz → Fz`) alpha waves, while the **ipsilateral** hemisphere flips to backward (`Fz → Oz`) alpha waves.
+# Sweeping the spatial cue bias from **Attend Left (`-0.60`)** through **Neutral (`0.0`)** to **Attend Right (`+0.60`)** (averaged over 3 seeds) reveals the overall bilateral crossover trend: the hemisphere **contralateral** to the attended hemifield shifts toward forward (`Oz → Fz`) alpha waves, while the **ipsilateral** hemisphere shifts toward backward (`Fz → Oz`) alpha waves. (Note: adjacent-gradient `v_mm_s` values above reflect an uncalibrated 1D chain spacing of `35 mm` and can exceed typical macroscopic scalp EEG speeds of `1–10 m/s`.)
 
 # %%
 bias_vals = np.linspace(-0.60, 0.60, 7)
 lh_sweep_lr = np.zeros(len(bias_vals), dtype=np.float64)
 rh_sweep_lr = np.zeros(len(bias_vals), dtype=np.float64)
 for idx, bias in enumerate(bias_vals):
-    _, l_i, r_i = run_bilateral_attention(cue_bias=float(bias), sim_ms=4500.0, burn_ms=1000.0, seed=42 + idx)
-    lh_sweep_lr[idx] = float(a23.compute_2dfft_fw_bw_db(l_i, fs_hz=fs_sim)["alpha_lr_db"])
-    rh_sweep_lr[idx] = float(a23.compute_2dfft_fw_bw_db(r_i, fs_hz=fs_sim)["alpha_lr_db"])
+    lh_vals, rh_vals = [], []
+    for sd in (42, 43, 44):
+        _, l_i, r_i = run_bilateral_attention(cue_bias=float(bias), sim_ms=4500.0, burn_ms=1000.0, seed=sd + idx * 10)
+        lh_vals.append(float(a23.compute_2dfft_fw_bw_db(l_i, fs_hz=fs_sim)["alpha_lr_db"]))
+        rh_vals.append(float(a23.compute_2dfft_fw_bw_db(r_i, fs_hz=fs_sim)["alpha_lr_db"]))
+    lh_sweep_lr[idx] = float(np.mean(lh_vals))
+    rh_sweep_lr[idx] = float(np.mean(rh_vals))
     print(f"cue_bias={bias:+.2f} -> Left Hem LR={lh_sweep_lr[idx]:+.2f} dB | Right Hem LR={rh_sweep_lr[idx]:+.2f} dB")
 
 fig_tvb = a23.plot_tvb_bilateral_attention(

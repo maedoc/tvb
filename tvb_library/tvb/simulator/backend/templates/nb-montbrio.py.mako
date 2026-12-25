@@ -52,6 +52,7 @@ def cx(t, i, N, weights, ${','.join(cvars)}, idelays):
 % endfor
     for j in range(N):
 % for cterm, cvar in zip(sim.model.coupling_terms, cvars):
+        x_i = ${cvar}[i, t]
         x_j = ${cvar}[j, t - idelays[i,j]]
         ${cterm} +=  weights[i, j]* ${sim.coupling.pre_expr}
 % endfor
@@ -148,8 +149,8 @@ def integrate(
             ${call_bound_svars([f'{ssvar}_int' for ssvar in sim.model.state_variables])}
 
 % if not compatibility_mode:
-            # coupling
-            ${cvar_symbols} = cx(i, n, N, weights, ${','.join(cvars)}, idelays)
+            # coupling (use step i-1 so delay==0 never reads noise-prefilled state[j, i])
+            ${cvar_symbols} = cx(i-1, n, N, weights, ${','.join(cvars)}, idelays)
 % endif
 % for svar in sim.model.state_variables:
             ${svar}_n = ${svar}[n,i-1] + dt*(d${svar}_0 + dx_${svar}(

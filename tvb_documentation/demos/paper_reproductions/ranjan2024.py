@@ -376,6 +376,17 @@ def run_bifurcation_sweep(
     }
 
 
+def _midpoint_edges(vals: np.ndarray) -> np.ndarray:
+    """Compute bin edges midway between possibly non-uniform grid coordinates."""
+    v = np.asarray(vals, dtype=np.float64)
+    if v.size == 1:
+        return np.array([v[0] - 0.5, v[0] + 0.5])
+    mids = 0.5 * (v[:-1] + v[1:])
+    first = v[0] - 0.5 * (v[1] - v[0])
+    last = v[-1] + 0.5 * (v[-1] - v[-2])
+    return np.concatenate([[first], mids, [last]])
+
+
 def plot_connectome_and_bifurcation(
     wb: np.ndarray,
     sweep_res: Dict[str, np.ndarray],
@@ -401,15 +412,17 @@ def plot_connectome_and_bifurcation(
     axes[1].legend(fontsize=8)
     axes[1].set_ylim(0.0, 1.0)
 
-    im2 = axes[2].imshow(
+    im2 = axes[2].pcolormesh(
+        _midpoint_edges(lam0),
+        _midpoint_edges(betas),
         r_end,
-        aspect="auto",
-        origin="lower",
-        extent=[float(lam0[0]), float(lam0[-1]), float(betas[0]), float(betas[-1])],
         cmap="magma",
         vmin=0.0,
         vmax=0.95,
+        shading="flat",
     )
+    axes[2].set_xticks(lam0)
+    axes[2].set_yticks(betas)
     axes[2].set_xlabel(r"Baseline excitability $\lambda_0$")
     axes[2].set_ylabel(r"Resource consumption $\beta$")
     axes[2].set_title(r"Phase Diagram: $R(\lambda_0, \beta)$")

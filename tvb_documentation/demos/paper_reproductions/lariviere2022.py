@@ -8,14 +8,16 @@
 # (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
 # GPL-3.0-or-later
 #
-"""Helpers for reproducing Larivière et al. (2022), Nature Communications 13:4320.
+"""ENIGMA-Epilepsy atrophy-informed companion extension to Larivière et al. (2022), Nat. Commun. 13:4320.
 
 Loads live ENIGMA-Epilepsy summary statistics (68 cortical thickness + 14
 subcortical volume ROIs across ``allepi``, ``gge``, ``tlemtsl``, ``tlemtsr``)
 paired with the matching 82x82 HCP structural and functional connectomes from
 ``MICA-MNI/ENIGMA``. Provides graph-theoretic hub/robustness metrics via
-``tvb.analyzers.graph``, epicenter neighbor-atrophy correlations, and plotting
-for the TVB ``Epileptor2D`` whole-brain model and virtual resection sweep.
+``tvb.analyzers.graph``, companion neighbor-atrophy epicenter correlations (noting
+that 13:4320 itself studies structural covariance + AHBA risk genes and Supp. Fig. 2
+shows atrophy does not explain covariance changes), and plotting for the illustrative
+TVB ``Epileptor2D`` whole-brain model and virtual resection sweep.
 """
 
 from __future__ import annotations
@@ -164,8 +166,12 @@ def compute_graph_metrics(conn: Connectivity, density: float = 0.20) -> Dict[str
     bc = np.asarray(graph.betweenness_bin(adj), dtype=np.float64)
     eff_glob = float(graph.efficiency_bin(adj))
     eff_loc = np.asarray(graph.efficiency_bin(adj, compute_local_efficiency=True), dtype=np.float64).ravel()
+    # Unthresholded (w > 0) intact baseline matching sequential_targeted_deletion's internal graph
+    adj_full = (w > 0.0).astype(np.float64)
+    np.fill_diagonal(adj_full, 0.0)
+    eff_full_0 = float(graph.efficiency_bin(adj_full))
     # Delegate directly to fixed tvb.analyzers.graph.sequential_targeted_deletion
-    # (binarizes BC adjacency and masks already-removed nodes).
+    # (binarizes BC adjacency on w > 0 and masks already-removed nodes).
     _, _, _, glob_eff_curve, lcc_curve = graph.sequential_targeted_deletion(conn, conn.number_of_regions)
     cost = np.where(w > 0.0, 1.0 / np.maximum(w, 1e-6), 0.0)
     sp_dist = shortest_path(cost, directed=False)
@@ -175,6 +181,7 @@ def compute_graph_metrics(conn: Connectivity, density: float = 0.20) -> Dict[str
         "degree": adj.sum(axis=1),
         "betweenness": bc,
         "eff_global": np.array([float(eff_glob)]),
+        "eff_global_full": np.array([eff_full_0]),
         "eff_local": np.asarray(eff_loc, dtype=np.float64),
         "sp_dist": sp_dist,
         "del_global_eff": np.asarray(glob_eff_curve, dtype=np.float64),
@@ -302,19 +309,30 @@ def plot_graph_robustness(
 ) -> plt.Figure:
     """Plot SC hubness vs atrophy and masked targeted-deletion robustness curves."""
     fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0))
-    steps = np.arange(gmetrics["del_global_eff"].shape[0])
+    n_del = gmetrics["del_global_eff"].shape[0]
+    n_nodes = len(d_tle)
+    if "eff_global_full" in gmetrics:
+        eff0 = np.full((1, 3), float(gmetrics["eff_global_full"][0]), dtype=np.float64)
+        lcc0 = np.full((1, 3), float(n_nodes), dtype=np.float64)
+        eff_plot = np.vstack([eff0, gmetrics["del_global_eff"]])
+        lcc_plot = np.vstack([lcc0, gmetrics["del_lcc"]])
+        steps = np.arange(0, n_del + 1)
+    else:
+        eff_plot = gmetrics["del_global_eff"]
+        lcc_plot = gmetrics["del_lcc"]
+        steps = np.arange(1, n_del + 1)
     for col, lbl, colr, ls, lw in [
         (0, "Strength", "#1f77b4", "-", 2.4),
         (1, "Degree", "#2ca02c", "--", 2.0),
         (2, "Betweenness", "#d62728", ":", 2.1),
     ]:
-        axes[0].plot(steps, gmetrics["del_global_eff"][:, col], lw=lw, ls=ls, label=lbl, color=colr)
-        axes[1].plot(steps, gmetrics["del_lcc"][:, col], lw=lw, ls=ls, label=lbl, color=colr)
-    axes[0].set_title("Global Efficiency Under Targeted Deletion")
+        axes[0].plot(steps, eff_plot[:, col], lw=lw, ls=ls, label=lbl, color=colr)
+        axes[1].plot(steps, lcc_plot[:, col], lw=lw, ls=ls, label=lbl, color=colr)
+    axes[0].set_title("Global Efficiency (unthresholded w > 0)")
     axes[0].set_xlabel("Nodes removed")
     axes[0].set_ylabel("Global efficiency")
     axes[0].legend(fontsize=8)
-    axes[1].set_title("Largest Connected Component")
+    axes[1].set_title("Largest Connected Component (w > 0)")
     axes[1].set_xlabel("Nodes removed")
     axes[1].set_ylabel("LCC size")
     axes[1].legend(fontsize=8)
@@ -348,9 +366,10 @@ def plot_epileptor_and_resection(
     )
     fig.colorbar(im, ax=axes[0], label=r"Fast variable $x_1$")
     axes[0].axhline(71, color="w", ls="--", lw=0.7, alpha=0.8)
-    axes[0].axhline(74, color="y", ls=":", lw=0.8, alpha=0.9)
+    axes[0].axhline(74, color="#111827", ls=":", lw=0.9, alpha=0.85)
     axes[0].text(0.15, 67.5, "Lhippo (71)", color="w", fontsize=6.5, fontweight="bold")
-    axes[0].text(0.15, 76.0, "Lthal (74)", color="y", fontsize=6.5, fontweight="bold")
+    axes[0].text(0.15, 76.0, "Lthal (74)", color="#111827", fontsize=6.5, fontweight="bold",
+                 bbox=dict(boxstyle="round,pad=0.12", facecolor="white", alpha=0.75, edgecolor="none"))
     axes[0].set_xlabel("Time (s)")
     axes[0].set_ylabel("ENIGMA ROI index (0–81)")
     axes[0].set_title("TVB Epileptor2D Spread (L-TLE, Ks=-0.10)")

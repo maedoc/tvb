@@ -51,27 +51,41 @@ fn main(
   }
   if (mode == 3u) {
     let table_V = pc.v1.y;
+    let tv_f = f32(table_V);
     for (var tid: u32 = gid.x; tid < total; tid += step_g) {
       let k = tid / dim_D;
       let d = tid - k * dim_D;
-      let idx_i = i32(round(S(src_b + k)));
+      let idx_raw = S(src_b + k);
       var v: f32 = 0.0;
-      if (idx_i >= 0 && u32(idx_i) < table_V) {
-        v = S(src_a + u32(idx_i) * dim_D + d);
+      if (dl_isfinite(idx_raw)) {
+        let idx_r = round(idx_raw);
+        if (idx_r >= 0.0 && idx_r < tv_f) {
+          let idx_u = u32(idx_r);
+          if (idx_u < table_V) {
+            v = S(src_a + idx_u * dim_D + d);
+          }
+        }
       }
       W_acc(out_off + tid, v, acc);
     }
     return;
   }
 
+  let table_V = pc.v1.y;
+  let tv_f = f32(table_V);
   for (var tid: u32 = gid.x; tid < total; tid += step_g) {
     let v = tid / dim_D;
     let d = tid - v * dim_D;
     var sum_g: f32 = 0.0;
     for (var k: u32 = 0u; k < n_elems; k += 1u) {
-      let idx_i = i32(round(S(src_b + k)));
-      if (idx_i >= 0 && u32(idx_i) == v) {
-        sum_g += S(src_a + k * dim_D + d);
+      let idx_raw = S(src_b + k);
+      if (dl_isfinite(idx_raw)) {
+        let idx_r = round(idx_raw);
+        if (idx_r >= 0.0 && idx_r < tv_f) {
+          if (u32(idx_r) == v) {
+            sum_g += S(src_a + k * dim_D + d);
+          }
+        }
       }
     }
     W_acc(out_off + tid, sum_g, acc);

@@ -37,6 +37,7 @@ Singleton logging builder.
 """
 import importlib
 import os
+import sys
 import weakref
 import logging
 import logging.config
@@ -76,11 +77,20 @@ class LoggerBuilder(object):
         return logger
 
     def set_loggers_level(self, level):
+        def _is_stdout_stream(handler):
+            if not isinstance(handler, StreamHandler):
+                return False
+            stream = getattr(handler, 'stream', None)
+            return stream is sys.stdout or getattr(stream, 'name', None) in ('stdout', '<stdout>')
+
         for logger in self._loggers.values():
             logger.setLevel(level)
             for handler in logger.handlers:
-                if isinstance(handler, StreamHandler) and handler.stream.name == 'stdout':
+                if _is_stdout_stream(handler):
                     handler.setLevel(min(level, handler.level))
+        for handler in logging.getLogger().handlers:
+            if _is_stdout_stream(handler):
+                handler.setLevel(min(level, handler.level))
 
 
 # We make sure a single instance of logger-builder is created.

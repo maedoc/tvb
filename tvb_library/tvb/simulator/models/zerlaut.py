@@ -621,7 +621,26 @@ class ZerlautAdaptationFirstOrder(Model):
         :param Vthre:threshold of neurons
         """
         # Eqns 10 from [MV_2018]
-        return sp_spec.erfc((Vthre - muV) / (numpy.sqrt(2) * sigmaV)) / (2 * Tv)
+        muV_a, sigmaV_a, Tv_a, Vthre_a = numpy.broadcast_arrays(muV, sigmaV, Tv, Vthre)
+        diff = Vthre_a - muV_a
+        zero_tv = Tv_a <= 0.0
+        zero_sig = (~zero_tv) & (sigmaV_a <= 0.0)
+        safe_tv = numpy.where(zero_tv, 1.0, Tv_a)
+        safe_sig = numpy.where(zero_tv | zero_sig, 1.0, sigmaV_a)
+        with numpy.errstate(divide="ignore", invalid="ignore"):
+            erfc_val = sp_spec.erfc(diff / (numpy.sqrt(2.0) * safe_sig))
+        sat = numpy.where(
+            numpy.isnan(diff),
+            numpy.nan,
+            numpy.where(diff > 0.0, 0.0, numpy.where(diff < 0.0, 2.0, 1.0)),
+        )
+        out = numpy.where(zero_tv, 0.0, numpy.where(zero_sig, sat, erfc_val) / (2.0 * safe_tv))
+        if (
+            numpy.ndim(muV) == 0 and numpy.ndim(sigmaV) == 0
+            and numpy.ndim(Tv) == 0 and numpy.ndim(Vthre) == 0
+        ):
+            return out.item()
+        return out
 
 
 class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
@@ -847,6 +866,10 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
         _TF_i = self.TF_inhibitory(E, I, E_input_inhibitory, I_input_inhibitory, W_i)
 
         # Derivatives taken numerically : use a central difference formula with spacing `dx`
+        # Intentional upstream TVB-AdEx compatibility scaling (R456-BUG-V2-51):
+        # keep `2 * df * 1e3` and `(df * 1e3) ** 2` to match upstream
+        # tvb_model_reference/src/Zerlaut.py:719-740 and C++ tvb_handwritten_dfuns.inc
+        # (`kInvQ = 1e-3`), which all Zerlaut2 demos and tests calibrate against.
         def _diff_fe(TF, fe, fi, fe_ext, fi_ext, W, df=1e-7):
             return (TF(fe + df, fi, fe_ext, fi_ext, W) - TF(fe - df, fi, fe_ext, fi_ext, W)) / (2 * df * 1e3)
 
@@ -904,7 +927,10 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
                          + .5 * C_ii * _diff2_fi_fi_i(E, I, E_input_inhibitory, I_input_inhibitory, W_i)
                          ) / self.T
         # Covariance excitatory-excitatory derivation
-        derivative[2] = (_TF_e * (1. / self.T - _TF_e) / N_e
+        n_e_pos = N_e > 0.0
+        safe_n_e = numpy.where(n_e_pos, N_e, 1.0)
+        shot_e = numpy.where(n_e_pos, _TF_e * (1. / self.T - _TF_e) / safe_n_e, 0.0)
+        derivative[2] = (shot_e
                          + (_TF_e - E) ** 2
                          + 2. * C_ee * _diff_fe_TF_e
                          + 2. * C_ei * _diff_fi_TF_e
@@ -919,7 +945,10 @@ class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
                          - 2. * C_ei
                          ) / self.T
         # Covariance inhibitory-inhibitory derivation
-        derivative[4] = (_TF_i * (1. / self.T - _TF_i) / N_i
+        n_i_pos = N_i > 0.0
+        safe_n_i = numpy.where(n_i_pos, N_i, 1.0)
+        shot_i = numpy.where(n_i_pos, _TF_i * (1. / self.T - _TF_i) / safe_n_i, 0.0)
+        derivative[4] = (shot_i
                          + (_TF_i - I) ** 2
                          + 2. * C_ii * _diff_fi_TF_i
                          + 2. * C_ei * _diff_fe_TF_i

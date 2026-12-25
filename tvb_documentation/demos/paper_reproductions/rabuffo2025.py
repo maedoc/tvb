@@ -189,6 +189,7 @@ def make_ion_exchange_mf_model(
     g_coupling: float = 0.0,
     r_minus: float = 0.039,
     r_plus: float = -0.088,
+    r2_scale: float = 0.1,
     c_minus: float = -72.7,
     c_plus: float = -9.5,
     v_star: float = -32.4,
@@ -201,14 +202,19 @@ def make_ion_exchange_mf_model(
     piecewise branch so the RHS compiles cleanly to C++ ``ExprVm`` and remains
     differentiable across ``V_star``.
 
-    Note on curvature rescaling:
+    Note on curvature rescaling & Eq. (38) ``r^2`` compensation:
         ``fit_cubic_nullcline_parabolas(0.1, 0.0, 0.0)`` yields
         ``R_minus = 0.3898, R_plus = -0.8772``; the default parameters
-        ``r_minus = 0.039, r_plus = -0.088`` apply an intentional **0.1×**
-        stiffness rescaling so that ``dt = 0.02–0.05 ms`` RK4 integration
-        preserves clear quiescent-to-bursting separation around ``eta_bar = -100``
-        (true unscaled curvatures push ``K_bath = 15.5 mM`` into depolarization block
-        at ``V ∈ [-12.8, +14.5] mV`` even at ``dt = 0.002 ms``).
+        ``r_minus = 0.039, r_plus = -0.088`` apply a **0.1×** stiffness
+        rescaling so that ``dt = 0.02–0.05 ms`` RK4 integration preserves clear
+        quiescent-to-bursting separation around ``eta_bar = -100``. Without
+        compensation, scaling ``R_minus`` and ``R_plus`` by ``0.1×`` inflates
+        ``-R_pm * (pi / R_minus)^2 * r^2`` by **10×** (``R_minus``: ``253.2`` vs.
+        ``25.32``; ``R_plus``: ``569.8`` vs. ``56.98``). The default ``r2_scale = 0.1``
+        cancels that inflation explicitly on both branches so the ``r^2`` damping
+        matches the unscaled Eq. (38) coefficients (``25.3`` / ``57.0``),
+        restoring depolarization block at ``K_bath = 22.0 mM`` (``V ≈ -26.1 mV``,
+        matching Eq. (1) single neuron at ``-30.5 mV``).
     """
     p = TABLE1_PARAMS
     cls = models.ExprModel.from_equations(
@@ -222,6 +228,7 @@ def make_ion_exchange_mf_model(
             "G": (g_coupling, 0.0, 500.0),
             "R_minus": (r_minus, 0.001, 2.0),
             "R_plus": (r_plus, -2.0, -0.001),
+            "r2_scale": (r2_scale, 0.01, 10.0),
             "c_minus": (c_minus, -100.0, 0.0),
             "c_plus": (c_plus, -60.0, 40.0),
             "V_star": (v_star, -70.0, 20.0),
@@ -249,7 +256,7 @@ def make_ion_exchange_mf_model(
         ),
         equations={
             "r": "R_minus * Delta / pi + 2.0 * R_pm * (V - c_pm) * r_pos - J * r_pos * r_pos",
-            "V": "-(I_Cl + I_Na + I_K + I_pump) - R_pm * (pi / R_minus) * (pi / R_minus) * r_pos * r_pos + J * r_pos * (E_syn - V) + eta_bar + G * c_r * (E_syn - V)",
+            "V": "-(I_Cl + I_Na + I_K + I_pump) - r2_scale * R_pm * (pi / R_minus) * (pi / R_minus) * r_pos * r_pos + J * r_pos * (E_syn - V) + eta_bar + G * c_r * (E_syn - V)",
             "n": "(n_inf - n) / tau_n",
             "dKi": "-(0.04 / 2160.0) * (I_K - 2.0 * I_pump)",
             "Kg": "eps * (K_bath - Ke)",
@@ -421,10 +428,10 @@ def plot_fig3_mf_regimes_and_sweep(
     colors = ["#1f77b4", "#2ca02c", "#d62728", "#9467bd"]
     for c, (kb, d) in zip(colors, mf_traces.items()):
         axes[0].plot(d["t_ms"], d["V"], lw=0.9, color=c, label=rf"$K_{{\mathrm{{bath}}}}={kb:g}$ mM")
-    axes[0].set_title("A  Mean-Field $\\bar{V}(t)$ (Eq. 38)", fontweight="bold", pad=22)
+    axes[0].set_title("A  Mean-Field $\\bar{V}(t)$ (Eq. 38)", fontweight="bold", pad=40)
     axes[0].set_xlabel("Time (ms)")
     axes[0].set_ylabel(r"$\bar{V}$ (mV)")
-    axes[0].legend(frameon=False, fontsize=7.6, ncol=2, loc="lower center", bbox_to_anchor=(0.5, 1.00))
+    axes[0].legend(frameon=False, fontsize=7.6, ncol=2, loc="lower center", bbox_to_anchor=(0.5, 1.01))
     axes[0].grid(alpha=0.2)
 
     for c, (kb, d) in zip(colors, mf_traces.items()):
@@ -440,14 +447,17 @@ def plot_fig3_mf_regimes_and_sweep(
     axes[1].grid(alpha=0.2)
 
     k_v, e_v = sweep_res["k_vals"], sweep_res["eta_vals"]
+    # Use categorical pixel centers so non-uniform (K_bath, eta_bar) coordinates align with cell ticks.
     im = axes[2].imshow(
         sweep_res["ptp_V"].T,
         origin="lower",
         aspect="auto",
-        extent=[k_v[0], k_v[-1], e_v[0], e_v[-1]],
         cmap="inferno",
     )
-    axes[2].set_yticks(e_v)
+    axes[2].set_xticks(range(len(k_v)))
+    axes[2].set_xticklabels([f"{v:g}" for v in k_v])
+    axes[2].set_yticks(range(len(e_v)))
+    axes[2].set_yticklabels([f"{v:g}" for v in e_v])
     axes[2].set_title(r"C  $(K_{\mathrm{bath}}, \bar{\eta})$ Burst Amplitude", fontweight="bold")
     axes[2].set_xlabel(r"$[K^+]_{\mathrm{bath}}$ (mM)")
     axes[2].set_ylabel(r"$\bar{\eta}$")

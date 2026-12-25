@@ -28,12 +28,16 @@
 #    $$\dot{y}_{0,i} = y_{3,i}, \quad \dot{y}_{3,i} = Aa\,S(y_{1,i}-y_{2,i}) - 2a y_{3,i} - a^2 y_{0,i},$$
 #    $$\dot{y}_{1,i} = y_{4,i}, \quad \dot{y}_{4,i} = Aa\Big[p + C_2 S(C_1 y_{0,i}) + \varepsilon \sum_j W_{ij} S(y_{1,j}-y_{2,j})\Big] - 2a y_{4,i} - a^2 y_{1,i},$$
 #    $$\dot{y}_{2,i} = y_{5,i}, \quad \dot{y}_{5,i} = Bb C_4 S(C_3 y_{0,i}) - 2b y_{5,i} - b^2 y_{2,i}.$$
-# 2. **Next-Generation NMM (`models.MontbrioPazoRoxin`, Fig. 7)**:
-#    $$\tau \dot{r}_i = \frac{\Delta}{\pi\tau} + 2 r_i V_i, \qquad \tau \dot{V}_i = V_i^2 - \pi^2 \tau^2 r_i^2 + \eta + J\tau r_i + I_{\mathrm{ext}} + K\sum_j W_{ij} r_j.$$
+# 2. **Next-Generation E-I PING NMM (`ExprModel.from_equations`, Eqs. 36–38 & Table 2, Fig. 7)**:
+#    $$\tau \dot{r}_{e,j} = \frac{\Delta}{\pi\tau} + 2 r_{e,j} v_{e,j}, \qquad \tau \dot{v}_{e,j} = \eta_e - (\pi r_{e,j} \tau)^2 + v_{e,j}^2 + \tau\big(J_{ee} r_{e,j} - J_{ie} r_{i,j} + \varepsilon \sum_k \tilde{w}_{jk} r_{e,k}\big),$$
+#    $$\tau \dot{r}_{i,j} = \frac{\Delta}{\pi\tau} + 2 r_{i,j} v_{i,j}, \qquad \tau \dot{v}_{i,j} = \eta_i - (\pi r_{i,j} \tau)^2 + v_{i,j}^2 + \tau\big(J_{ei} r_{e,j} - J_{ii} r_{i,j}\big),$$
+#    with zero axonal delay, zero noise, and Table 2 parameters $\tau = 20\text{ ms}$, $\Delta = 1$, $\eta_e = 5$, $\eta_i = -5$, $J_{ee} = 5$, $J_{ei} = 12$, $J_{ii} = 0$, $J_{ie} = 18$.
 #
 # **TVB Unit Conversion (`1 s = 1000 ms`)**: For `JansenRit`, `a = 0.1`, `b = 0.05`, `nu_max = 0.0025`,
 # `mu = p * 1e-3` ms⁻¹, `v0 = 6.0` mV, `cmax = 0.005` ms⁻¹, while coupling `ε` remains dimensionless.
-# For `MontbrioPazoRoxin`, we use dimensionless time units directly in TVB (`tau = 1.0`, `dt = 0.01`).
+# For the 4-ODE E-I PING NG-NMM, we integrate in exact dimensionless time $t' = t/\tau$ (`1 tau = 0.02 s`,
+# scaled rates $\hat{r} = \tau r$ so $r\,[\text{Hz}] = \hat{r}/0.02$, coupling $\varepsilon$ unchanged)
+# using deterministic zero-delay `RungeKutta4thOrderDeterministic(dt=0.0004)`.
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Clusella et al. (2023) | This Demo |
@@ -41,7 +45,7 @@
 # | Structural connectome | 90-node `data/sc2017.dat` (Deco et al., 2017) | **Exact cached `sc2017.dat`** (with synthetic fallback) |
 # | MSF stability (Fig. 2) | C / GSL `floquet.c` + AUTO-07p | Clean-room Python RK4 variational Floquet MSF over row-normalized `W` |
 # | Primary network (Figs. 3–5) | Custom C RK4 `JansenRit` | **Stock `models.JansenRit`** + `nb.sweep` over `ε` |
-# | NG-NMM generalization (Fig. 7) | Coupled QIF mean-field | **Stock `models.MontbrioPazoRoxin`** + `nb.sweep` over `K` |
+# | NG-NMM generalization (Fig. 7) | Deterministic zero-delay 4-ODE E-I PING QIF (Eq. 36, Table 2) | **Exact 4-ODE E-I PING `ExprModel`** (`RungeKutta4thOrderDeterministic`, zero delay, zero noise) + `nb.sweep` over `ε` |
 # | Wave / sync metrics | Global order & Lyapunov exponents | `analyzers.phase_synchrony`, `analyzers.waves`, `analyzers.spectral` |
 
 # %% [markdown]
@@ -182,93 +186,102 @@ fig_2 = cl23.plot_jr_spatiotemporal_sweep(eps_vals, jr_metrics, showcase, t_jr)
 plt.show()
 
 # %% [markdown]
-# ## 3. Generalization to Next-Generation NMM (`models.MontbrioPazoRoxin`, Fig. 7)
+# ## 3. Generalization to Next-Generation E-I PING NMM (Eqs. 36–38 & Table 2, Fig. 7)
 #
-# To verify that transverse instability-driven desynchronization and waves generalize beyond
-# phenomenological sigmoid NMMs, we repeat the 90-node `sc2017.dat` coupling sweep using the
-# exact QIF / Ott–Antonsen mean-field model `models.MontbrioPazoRoxin`.
+# To verify that transverse instability-driven desynchronization generalizes beyond phenomenological
+# sigmoid NMMs, we implement Clusella et al.'s exact deterministic, zero-delay 2-population (4-ODE)
+# E-I PING QIF model (`PingNGNMMModel` via `ExprModel.from_equations`) with Table 2 parameters
+# ($\eta_e = 5$, $\eta_i = -5$, $\Delta = 1$, $J_{ee}=5, J_{ei}=12, J_{ii}=0, J_{ie}=18$, $\tau = 20\text{ ms}$)
+# and sweep $\varepsilon$ across the Fig. 7(c–d) transition ($\varepsilon = 30$ homogeneous ~43 Hz gamma
+# vs. $\varepsilon = 40$ transverse instability and spatiotemporal chaos).
 
 # %%
-mpr_model = models.MontbrioPazoRoxin(
+ping_model = cl23.PingNGNMMModel(
     tau=np.array([1.0]),
     Delta=np.array([1.0]),
-    J=np.array([15.0]),
-    eta=np.array([-5.0]),
-    I=np.array([1.5]),
-    cr=np.array([1.0]),
-    cv=np.array([0.0]),
-    variables_of_interest=("r", "V"),
+    eta_e=np.array([5.0]),
+    eta_i=np.array([-5.0]),
+    J_ee=np.array([5.0]),
+    J_ei=np.array([12.0]),
+    J_ii=np.array([0.0]),
+    J_ie=np.array([18.0]),
+    variables_of_interest=("re", "ve", "ri", "vi"),
 )
-mpr_lengths = np.full_like(w_row, 0.5)
-np.fill_diagonal(mpr_lengths, 0.0)
-mpr_sn = Subnetwork(
+ping_sn = Subnetwork(
     name="ng",
-    model=mpr_model,
-    scheme=integrators.HeunStochastic(
-        dt=0.01,
-        noise=integrators.noise.Additive(nsig=np.array([0.0, 0.05]), noise_seed=42),
-    ),
+    model=ping_model,
+    scheme=integrators.RungeKutta4thOrderDeterministic(dt=0.0004),
     nnodes=n_nodes,
 )
-mpr_sn.projections = [
+ping_sn.projections = [
     intra(
-        mpr_sn,
-        "r",
-        "r",
+        ping_sn,
+        "re",
+        "re",
         weights=w_row,
-        lengths=mpr_lengths,
-        cv=1.0,
+        lengths=np.zeros_like(w_row),
+        cv=1000.0,
         scale=1.0,
         coupling=Linear(a=1.0),
     )
 ]
-mpr_nets = NetworkSet(subnets=[mpr_sn]).configure()
+ping_nets = NetworkSet(subnets=[ping_sn]).configure()
 
-ic_mpr = np.zeros((2, n_nodes, 1), dtype=np.float32)
-ic_mpr[0] = 0.3 + 0.4 * rng.random((n_nodes, 1)).astype(np.float32)
-ic_mpr[1] = -1.5 + 1.5 * rng.standard_normal((n_nodes, 1)).astype(np.float32)
+# Small heterogeneous perturbation around the homogeneous basin exposes transverse instability.
+ic_ping = np.zeros((4, n_nodes, 1), dtype=np.float32)
+ic_ping[0] = np.maximum(0.2 + 0.05 * rng.standard_normal((n_nodes, 1)), 0.05).astype(np.float32)
+ic_ping[1] = (-1.0 + 0.1 * rng.standard_normal((n_nodes, 1))).astype(np.float32)
+ic_ping[2] = np.maximum(0.2 + 0.05 * rng.standard_normal((n_nodes, 1)), 0.05).astype(np.float32)
+ic_ping[3] = (-1.0 + 0.1 * rng.standard_normal((n_nodes, 1))).astype(np.float32)
 
-# Note: nb.sweep *_ms kwargs inherit dimensionless tau units from MontbrioPazoRoxin (tau=1.0).
-k_vals = np.array([0.0, 0.25, 0.5, 1.0, 1.5, 2.5, 4.0], dtype=np.float64)
-mpr_sweep = nb.sweep(
-    mpr_nets,
-    simulation_length=160.0,
-    burn_in_ms=40.0,
+# Dimensionless time t' = t / tau (1 tau = 0.02 s -> 60 tau = 1.2 s total, 30 tau = 0.6 s burn-in).
+tau_s = 0.02
+eps_ping = np.array([10.0, 20.0, 30.0, 40.0, 50.0], dtype=np.float64)
+ping_sweep = nb.sweep(
+    ping_nets,
+    simulation_length=60.0,
+    burn_in_ms=30.0,
     monitor="tavg",
-    monitor_period_ms=0.2,
-    initial_states=[ic_mpr],
+    monitor_period_ms=0.05,
+    initial_states=[ic_ping],
     device="cpu",
-    **{"ng.intra.a": k_vals},
+    **{"ng.intra.scale": eps_ping},
 )
-mpr_traces = np.asarray(mpr_sweep.tavg["ng"], dtype=np.float64)
-fs_mpr = 1.0 / float(np.median(np.diff(mpr_sweep.times)))
-# Trim 15 tau units on each edge after filtfilt/Hilbert to remove boundary ringing from R(t).
-mpr_trim = int(round(15.0 * fs_mpr))
-mpr_metrics = [
-    cl23.extract_wave_sync_metrics(
-        mpr_traces[i, :, 0, :, 0],
-        w_row,
-        fs_hz=fs_mpr,
-        band=(0.05, 1.5),
-        trim_samples=mpr_trim,
+ping_traces = np.asarray(ping_sweep.tavg["ng"], dtype=np.float64)
+fs_ping_hz = 1.0 / (float(np.median(np.diff(ping_sweep.times))) * tau_s)
+ping_metrics = []
+for i, ev in enumerate(eps_ping):
+    re_hz = ping_traces[i, :, 0, :, 0] / tau_s
+    m_p = cl23.extract_wave_sync_metrics(
+        re_hz, w_row, fs_hz=fs_ping_hz, band=(20.0, 80.0), peak_band=(1.0, 80.0)
     )
-    for i in range(len(k_vals))
-]
-sync_mpr = np.array([m["synchrony"] for m in mpr_metrics])
-meta_mpr = np.array([m["metastability"] for m in mpr_metrics])
-finite_mask = np.isfinite(meta_mpr)
-coupled_mask = finite_mask & (k_vals > 0.0)
-best_i = int(np.nanargmax(np.where(coupled_mask, meta_mpr, -1.0))) if np.any(coupled_mask) else 0
-raster_trim = mpr_traces[best_i, mpr_trim:-mpr_trim, 0, :, 0]
-r_best_std = float(np.std(raster_trim))
-assert r_best_std > 1e-2, f"Expected dynamic MPR activity, got std={r_best_std:.3e}"
-t_mpr = (np.arange(mpr_traces.shape[1]) / fs_mpr)[mpr_trim:-mpr_trim]
+    ping_metrics.append(m_p)
+    print(
+        f"  PING eps={ev:4.1f} | R={m_p['synchrony']:.3f} | meta={m_p['metastability']:.3f} "
+        f"| transv_std={m_p['transverse_std']:.2f} Hz | f_peak={m_p['peak_hz']:.1f} Hz"
+    )
+
+sync_ping = np.array([m["synchrony"] for m in ping_metrics])
+meta_ping = np.array([m["metastability"] for m in ping_metrics])
+tstd_ping = np.array([m["transverse_std"] for m in ping_metrics])
+plot_idx = int(np.argmin(np.abs(eps_ping - 40.0)))
+raster_re_hz = ping_traces[plot_idx, :, 0, :, 0] / tau_s
+t_ping_s = np.arange(raster_re_hz.shape[0]) / fs_ping_hz
+assert np.all(np.isfinite(ping_traces)), "Expected finite E-I PING trajectories"
+assert ping_metrics[plot_idx]["transverse_std"] > 10.0, "Expected transverse instability at eps=40"
 print(
-    f"MPR nb.sweep elapsed: {mpr_sweep.elapsed:.2f} s | finite={int(finite_mask.sum())}/{len(k_vals)} "
-    f"| R range [{sync_mpr.min():.3f}, {sync_mpr.max():.3f}] "
-    f"| max metastability at K={k_vals[best_i]:.2f}: R={sync_mpr[best_i]:.3f}, meta={meta_mpr[best_i]:.3f}, std(r)={r_best_std:.3f}"
+    f"E-I PING nb.sweep elapsed: {ping_sweep.elapsed:.2f} s | "
+    f"eps=30 transv_std={ping_metrics[2]['transverse_std']:.2f} Hz (R={sync_ping[2]:.3f}) vs. "
+    f"eps=40 transv_std={ping_metrics[plot_idx]['transverse_std']:.2f} Hz (R={sync_ping[plot_idx]:.3f}, meta={meta_ping[plot_idx]:.3f})"
 )
-fig_3 = cl23.plot_mpr_generalization(
-    k_vals, sync_mpr, meta_mpr, raster_trim, t_mpr, mpr_metrics[best_i]["r_series"]
+fig_3 = cl23.plot_ping_ngnmm_generalization(
+    eps_ping,
+    sync_ping,
+    meta_ping,
+    raster_re_hz,
+    t_ping_s,
+    ping_metrics[plot_idx]["r_series"],
+    eps_plot=float(eps_ping[plot_idx]),
+    transv_std=tstd_ping,
 )
 plt.show()

@@ -7,8 +7,12 @@
 
 // Bit flags & exponent scale packed in mf_words[nf_base + sr_idx]:
 //   bits 0..4: NF_X=1, NF_SSQ=2, NF_M2=4, NF_M3=8, NF_M4=16
+//   bits 5..6: PREV_NZ_SIGN (0=none, 1/0x20=positive, 2/0x40=negative) for symmetric zero_crossing
+//   bits 7..8: NF_ABS=128 (0x80), NF_TX=256 (0x100) (non-finite sum_abs / sum_t_x)
 //   bit 15   : SCALE_SET = 0x8000u
 //   bits 16..31: u32(k + 16384) where k in [-90, 90] (M_p scaled by 2^(-p*k))
+// NOTE (P2-BUG-V2-05): double-float vec2<f32> retains float32 exponent ceiling (+/-3.4e38),
+// so final unscaled squared/spectral outputs overflow to inf/nan for |x| >= ~1.84e19.
 
 fn online_scale_down(v_in: fp64, mult: i32, dk: i32) -> fp64 {
   if (dk == 0 || fp64_eq(v_in, FP64_ZERO)) {
@@ -73,7 +77,7 @@ fn main(
 
     if (t_rel == 0u) {
       if (!fp64_isfinite(x)) {
-        mf_words[nf_base + sr_idx] = 31u;
+        mf_words[nf_base + sr_idx] = 0x19Fu;
         mf_store_fp64(mf_online + (0u * stride_sr + sr_idx) * 2u, x);
         mf_store_fp64(mf_online + (1u * stride_sr + sr_idx) * 2u, FP64_ZERO);
         mf_store_fp64(mf_online + (2u * stride_sr + sr_idx) * 2u, FP64_ZERO);
@@ -103,6 +107,11 @@ fn main(
       if (!fp64_isfinite(xs2)) {
         nf_word |= 2u;
       }
+      if (fp64_gt(x, FP64_ZERO)) {
+        nf_word |= 0x20u;
+      } else if (fp64_lt(x, FP64_ZERO)) {
+        nf_word |= 0x40u;
+      }
       mf_words[nf_base + sr_idx] = nf_word;
       mf_store_fp64(mf_online + (0u * stride_sr + sr_idx) * 2u, x);           // mean
       mf_store_fp64(mf_online + (1u * stride_sr + sr_idx) * 2u, FP64_ZERO);   // M2_s
@@ -119,7 +128,7 @@ fn main(
     } else {
       var nf_word: u32 = mf_words[nf_base + sr_idx];
       if ((nf_word & 1u) != 0u || !fp64_isfinite(x)) {
-        mf_words[nf_base + sr_idx] = nf_word | 31u;
+        mf_words[nf_base + sr_idx] = nf_word | 0x19Fu;
         continue;
       }
 
@@ -154,11 +163,24 @@ fn main(
         max_v = x;
       }
       sabs = fp64_add(sabs, fp64_abs(x));
+      if (!fp64_isfinite(sabs)) {
+        nf_word |= 0x80u;
+      }
       stx = fp64_fma(n0, x, stx);
-      let px_zc: fp64 = select(px, FP64_ZERO, fp64_eq(px, FP64_ZERO));
-      let x_zc: fp64 = select(x, FP64_ZERO, fp64_eq(x, FP64_ZERO));
-      if (fp64_signbit(px_zc) != fp64_signbit(x_zc)) {
-        zc = fp64_add(zc, FP64_ONE);
+      if (!fp64_isfinite(stx)) {
+        nf_word |= 0x100u;
+      }
+      let prev_nz: u32 = nf_word & 0x60u;
+      if (fp64_gt(x, FP64_ZERO)) {
+        if (prev_nz == 0x40u) {
+          zc = fp64_add(zc, FP64_ONE);
+        }
+        nf_word = (nf_word & 0xFFFFFF9Fu) | 0x20u;
+      } else if (fp64_lt(x, FP64_ZERO)) {
+        if (prev_nz == 0x20u) {
+          zc = fp64_add(zc, FP64_ONE);
+        }
+        nf_word = (nf_word & 0xFFFFFF9Fu) | 0x40u;
       }
       trapz = fp64_fma(fp64_add(px, x), half_dt, trapz);
 

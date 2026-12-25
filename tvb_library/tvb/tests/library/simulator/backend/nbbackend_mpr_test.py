@@ -496,7 +496,7 @@ def test_nb_mpr_tavg_chunked_partial_final_chunk(monkeypatch):
             monitors=[monitors.TemporalAverage(period=1.0)],
             integrator=integrators.HeunStochastic(
                 dt=0.01,
-                noise=noise.Additive(nsig=np.array([0.0, 0.0]), noise_seed=42),
+                noise=noise.Additive(nsig=np.array([[[0.0]], [[0.0]]]), noise_seed=42),
             ),
             initial_conditions=ic.copy(),
         ).configure()

@@ -70,7 +70,7 @@ ${decl_const_float('pi', np.pi)}
 
     for (unsigned int j=0; j < n_node; j++)
     {
-        float wij = ${get2d('weights', 'n_node', 'j', 'id')};
+        float wij = ${get2d('weights', 'n_node', 'id', 'j')};
         if (wij == 0.0f)
             continue;
         % for cterm in model.coupling_terms:

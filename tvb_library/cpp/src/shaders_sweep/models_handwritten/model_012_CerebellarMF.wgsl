@@ -12,8 +12,20 @@ fn crbl_threshold(muV: fp64, sigV: fp64, TvN: fp64, muGn: fp64, P: array<fp64, 5
 
 fn crbl_firing_rate(muV: fp64, sigV: fp64, TvN: fp64, Vthre: fp64,
                     Gl: fp64, Cm: fp64, alpha: fp64) -> fp64 {
+  if (fp64_le(TvN, FP64_ZERO)) {
+    return FP64_ZERO;
+  }
+  let diff: fp64 = fp64_sub(Vthre, muV);
   let pre: fp64 = fp64_mul(fp64_div(FP64_HALF, TvN), fp64_div(Gl, Cm));
-  let arg: fp64 = fp64_div(fp64_sub(Vthre, muV), fp64_mul(FP64_SQRT2, sigV));
+  if (fp64_le(sigV, FP64_ZERO)) {
+    if (fp64_isnan(diff)) {
+      return diff;
+    }
+    let sat: fp64 = select(select(FP64_ONE, FP64_TWO, fp64_lt(diff, FP64_ZERO)),
+                           FP64_ZERO, fp64_gt(diff, FP64_ZERO));
+    return fp64_mul(fp64_mul(pre, sat), alpha);
+  }
+  let arg: fp64 = fp64_div(diff, fp64_mul(FP64_SQRT2, sigV));
   return fp64_mul(fp64_mul(pre, fp64_erfc(arg)), alpha);
 }
 
@@ -49,8 +61,8 @@ fn crbl_TF_2d(Fe: fp64, Fi: fp64, Fe_ext: fp64, Fi_ext: fp64,
   let E2: fp64 = fp64_sq(FP64_E);
   let Tv_num: fp64 = fp64_mul(E2, fp64_add(fp64_mul(Ke, fp64_mul(fe, fp64_mul(fp64_sq(Ue), fp64_sq(tau_e)))),
                                            fp64_mul(Ki, fp64_mul(fi, fp64_mul(fp64_sq(Ui), fp64_sq(tau_i))))));
-  let Tv_den: fp64 = fp64_sq(fp64_add(sig_V, vec2<f32>(9.99999968e-21, 3.1734477e-28)));
-  let T_V: fp64 = fp64_mul(fp64_div(fp64_mul(FP64_HALF, Tv_num), Tv_den), fp64_div(Gl, Cm));
+  let sd: fp64 = fp64_add(sig_V, vec2<f32>(9.99999968e-21, 3.1734477e-28));
+  let T_V: fp64 = fp64_mul(fp64_div(fp64_div(fp64_mul(FP64_HALF, Tv_num), sd), sd), fp64_div(Gl, Cm));
   let Vth: fp64 = fp64_mul(crbl_threshold(mu_V, sig_V, T_V, muGn, P),
                            vec2<f32>(1000.0, 0.0));
   return crbl_firing_rate(mu_V, sig_V, T_V, Vth, Gl, Cm, alpha);
@@ -98,8 +110,8 @@ fn crbl_TF_3d(Fe: fp64, Fi: fp64, Fe_ext: fp64,
                             fp64_add(fp64_mul(Ke_ext, fp64_mul(fe_m, fp64_mul(fp64_sq(Ue_m), fp64_sq(Te_ext)))),
                                      fp64_mul(Ki, fp64_mul(fi, fp64_mul(fp64_sq(Ui), fp64_sq(Ti))))));
   let Tv_num: fp64 = fp64_mul(E2, tnum);
-  let Tv_den: fp64 = fp64_sq(fp64_add(sig_V, vec2<f32>(9.99999968e-21, 3.1734477e-28)));
-  let T_V: fp64 = fp64_mul(fp64_div(fp64_mul(FP64_HALF, Tv_num), Tv_den), fp64_div(Gl, Cm));
+  let sd: fp64 = fp64_add(sig_V, vec2<f32>(9.99999968e-21, 3.1734477e-28));
+  let T_V: fp64 = fp64_mul(fp64_div(fp64_div(fp64_mul(FP64_HALF, Tv_num), sd), sd), fp64_div(Gl, Cm));
   let Vth: fp64 = fp64_mul(crbl_threshold(mu_V, sig_V, T_V, muGn, P),
                            vec2<f32>(1000.0, 0.0));
   return crbl_firing_rate(mu_V, sig_V, T_V, Vth, Gl, Cm, alpha);

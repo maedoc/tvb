@@ -17,6 +17,7 @@ Data: OpenNeuro ds004902 (CC0).
 
 from __future__ import annotations
 
+from fractions import Fraction
 import warnings
 from typing import Dict, List, Tuple
 
@@ -104,8 +105,13 @@ def compute_eeg_summary(
     _, exp_all, _ = spectral.detrend_one_over_f(freqs, psd, fit_range=fit_range, axis=0)
     bp = spectral.compute_bandpower(freqs, psd_mean, BANDS, relative=True)
 
-    step = max(1, int(round(fs_hz / 100.0)))
-    xd = xf[:, ::step][:, :1200]
+    target_fs_hz = 100.0
+    if abs(fs_hz - target_fs_hz) > 1e-6:
+        ratio = Fraction(target_fs_hz / fs_hz).limit_denominator(1000)
+        xd = signal.resample_poly(xf, ratio.numerator, ratio.denominator, axis=1)
+    else:
+        xd = xf
+    xd = xd[:, :600]  # Exact matched 6.0 s window at 100 Hz for both empirical and simulated EEG.
     pick = np.linspace(0, xd.shape[0] - 1, min(n_lzc_ch, xd.shape[0])).astype(int)
     lzcs = [float(complexity.compute_lzc(xd[i])) for i in pick]
     spes = [float(complexity.compute_spectral_entropy(xd[i])) for i in pick]

@@ -3,6 +3,8 @@
 
 // Feature shader 14 (SweepShaderId::FeatOnlineFinalize):
 // Finalizes all 16 Tier-1 online features (`feat_code 0..15`) for slot `pc.idx0`.
+// NOTE (P2-BUG-V2-05): double-float vec2<f32> outputs share float32's +/-3.4e38 exponent ceiling
+// (var/abs_energy/average_power overflow for |x| >= ~1.84e19; CPU double supports up to 1.8e308).
 
 fn online_unscale(v_in: fp64, mult: i32, k: i32) -> fp64 {
   if (k == 0 || mult == 0 || fp64_eq(v_in, FP64_ZERO)) {
@@ -58,7 +60,7 @@ fn main(
       let e: u32 = tid / B_batch;
       let sr_idx: u32 = e * B_stride + row;
       let nf_word: u32 = mf_words[nf_base + sr_idx];
-      let nf_flags: u32 = nf_word & 31u;
+      let nf_flags: u32 = nf_word & 0x19Fu;
       let scale_set: bool = (nf_word & 0x8000u) != 0u;
       let k: i32 = select(0, clamp(i32(nf_word >> 16u) - 16384, -90, 90), scale_set);
       let bad_x: bool = (n_emit_win == 0u) || ((nf_flags & 1u) != 0u);
@@ -187,11 +189,13 @@ fn main(
           }
         }
       } else if (fc == 15u) {  // centroid
-        let s: fp64 = mf_fp64(mf_online + (6u * stride_sr + sr_idx) * 2u);
-        if (fp64_eq(s, FP64_ZERO)) {
-          res = FP64_ZERO;
-        } else {
-          res = fp64_div(mf_fp64(mf_online + (8u * stride_sr + sr_idx) * 2u), s);
+        if ((nf_flags & 0x181u) == 0u) {
+          let s: fp64 = mf_fp64(mf_online + (6u * stride_sr + sr_idx) * 2u);
+          if (fp64_eq(s, FP64_ZERO)) {
+            res = FP64_ZERO;
+          } else {
+            res = fp64_div(mf_fp64(mf_online + (8u * stride_sr + sr_idx) * 2u), s);
+          }
         }
       }
       out_store_fp64(dst, res);

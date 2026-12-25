@@ -56,6 +56,7 @@ PHENO_FILES = {
     "intensity_1d": "derivatives/phenotype/scored/followup-1day/INTENSITY.tsv",
 }
 
+# Subset of 7 of the 11 ASC-11 subscales plotted in Panel 1 (excluding anxiety, percepts, disembody, cognition).
 ASC11_DIMS = (
     ("ASC11_AUDIOVISUAL", "Audiovisual"),
     ("ASC11_ELEMENTARY", "Elementary"),
@@ -298,8 +299,8 @@ def plot_empirical_novelli2026(emp: Dict[str, object]) -> plt.Figure:
     ax.bar(xd + 0.18, s2, width=0.35, color="#7c3aed", label="Psilocybin (ses-02)")
     ax.set_xticks(xd)
     ax.set_xticklabels(dims, rotation=30, ha="right", fontsize=8)
-    ax.set_ylabel("Mean ASC-11 score")
-    ax.set_title("Cohort Subjective Experience Shift")
+    ax.set_ylabel("Mean ASC-11 score (7 of 11 dims)")
+    ax.set_title("Cohort Subjective Experience Shift (7/11 ASC-11 dims)")
     ax.legend(frameon=False, fontsize=8)
     ax.grid(axis="y", alpha=0.25)
 

@@ -346,7 +346,7 @@ class HeunStochastic(IntegratorStochastic):
             if bshape != noise.shape:
                 msg = str("Got shape %s for noise but require %s."
                           " You need to reconfigure noise after you have changed your model." % (
-                           noise_gfun.shape, (noise.shape[0], noise.shape[1])))
+                           noise_gfun.shape, noise.shape))
                 raise Exception(msg)
 
         m_dx_tn = dfun(X, coupling, local_coupling)
@@ -422,6 +422,16 @@ class EulerStochastic(IntegratorStochastic):
         noise = self.noise.generate(X.shape)
         dX = dfun(X, coupling, local_coupling) * self.dt 
         noise_gfun = self.noise.gfun(X)
+        if noise_gfun.ndim > 0 and noise_gfun.shape != (1,):
+            try:
+                bshape = numpy.broadcast_shapes(noise.shape, noise_gfun.shape)
+            except ValueError:
+                bshape = None
+            if bshape != noise.shape:
+                msg = str("Got shape %s for noise but require %s."
+                          " You need to reconfigure noise after you have changed your model." % (
+                           noise_gfun.shape, noise.shape))
+                raise Exception(msg)
         X_next = X + dX + noise_gfun * noise + self.dt * stimulus
         self.integration_bound_and_clamp(X_next)
 
@@ -460,23 +470,23 @@ class RungeKutta4thOrderDeterministic(Integrator):
         dt2 = dt / 2.0
         dt6 = dt / 6.0
 
-        k1 = dfun(X, coupling, local_coupling)
+        k1 = dfun(X, coupling, local_coupling) + stimulus
         inter_k1 = X + dt2 * k1
         self.integration_bound_and_clamp(inter_k1)
 
-        k2 = dfun(inter_k1, coupling, local_coupling)
+        k2 = dfun(inter_k1, coupling, local_coupling) + stimulus
         inter_k2 = X + dt2 * k2
         self.integration_bound_and_clamp(inter_k2)
 
-        k3 = dfun(inter_k2, coupling, local_coupling)
+        k3 = dfun(inter_k2, coupling, local_coupling) + stimulus
         inter_k3 = X + dt * k3
         self.integration_bound_and_clamp(inter_k3)
 
-        k4 = dfun(inter_k3, coupling, local_coupling)
+        k4 = dfun(inter_k3, coupling, local_coupling) + stimulus
 
         dX = dt6 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 
-        X_next = X + dX + self.dt * stimulus
+        X_next = X + dX
         self.integration_bound_and_clamp(X_next)
 
         return X_next

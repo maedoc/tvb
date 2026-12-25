@@ -173,6 +173,43 @@ MAX_TEMP_INTERMEDIATES = 4096
 MAX_HELPER_CALLS = 1024
 
 
+def _try_fold_const_complex(node: ast.AST, depth: int = 0) -> Optional[complex]:
+    """Evaluate a constant-only numeric/complex AST subtree, or return None."""
+    if depth > MAX_AST_DEPTH:
+        return None
+    if isinstance(node, ast.Constant):
+        v = node.value
+        if isinstance(v, bool) or not isinstance(v, (int, float, complex)):
+            return None
+        return complex(v)
+    if isinstance(node, ast.Attribute) and node.attr in ("real", "imag"):
+        inner = _try_fold_const_complex(node.value, depth + 1)
+        if inner is None:
+            return None
+        return complex(inner.real if node.attr == "real" else inner.imag, 0.0)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        inner = _try_fold_const_complex(node.operand, depth + 1)
+        if inner is None:
+            return None
+        return inner if isinstance(node.op, ast.UAdd) else -inner
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+        left = _try_fold_const_complex(node.left, depth + 1)
+        right = _try_fold_const_complex(node.right, depth + 1)
+        if left is None or right is None:
+            return None
+        try:
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            return left / right
+        except (ZeroDivisionError, OverflowError) as exc:
+            raise ValueError(f"invalid constant complex arithmetic in dfun: {exc}") from exc
+    return None
+
+
 class _ExprNormalizer(ast.NodeVisitor):
     """Translate Python/NumPy expression ASTs to canonical ExprVm strings."""
 
@@ -193,14 +230,30 @@ class _ExprNormalizer(ast.NodeVisitor):
         expr_key: str = "",
         coupling_terms: Tuple[str, ...] = (),
         cvar_indices: Tuple[int, ...] = (),
+        base_name_subst: Optional[dict] = None,
+        base_known: Optional[set] = None,
+        base_const_inline: Optional[dict] = None,
+        base_shadowed_consts: Optional[set] = None,
+        reserved_names: Optional[set] = None,
     ):
         self.known_names = set(known_names)
+        self.base_known = set(base_known) if base_known is not None else set(self.known_names)
         self.helpers = helpers
         self.temp_intermediates = temp_intermediates
         self.counter_box = counter_box
         self.name_subst = dict(name_subst) if name_subst else {}
+        self.base_name_subst = (
+            dict(base_name_subst) if base_name_subst is not None else dict(self.name_subst)
+        )
+        self.reserved_names = set(reserved_names) if reserved_names else set()
         self.const_inline = dict(const_inline) if const_inline else {}
+        self.base_const_inline = (
+            dict(base_const_inline) if base_const_inline is not None else dict(self.const_inline)
+        )
         self.shadowed_consts = set(shadowed_consts) if shadowed_consts else set()
+        self.base_shadowed_consts = (
+            set(base_shadowed_consts) if base_shadowed_consts is not None else set(self.shadowed_consts)
+        )
         self.active_helpers = set(active_helpers) if active_helpers else set()
         self.ast_depth = ast_depth
         self.helper_calls_box = (
@@ -266,9 +319,22 @@ class _ExprNormalizer(ast.NodeVisitor):
                 "dfun expression exceeds maximum expanded intermediate count "
                 f"({MAX_TEMP_INTERMEDIATES})"
             )
+        reserved = (
+            self.known_names
+            | self.reserved_names
+            | set(self.helpers)
+            | set(self.name_subst)
+            | set(self.name_subst.values())
+            | set(self.const_inline)
+            | {k for k, _ in self.temp_intermediates}
+            | {"pi", "e", "t"}
+        )
         idx = self.counter_box[0]
-        self.counter_box[0] = idx + 1
         tmp = f"_tvb_tmp_{idx}"
+        while tmp in reserved:
+            idx += 1
+            tmp = f"_tvb_tmp_{idx}"
+        self.counter_box[0] = idx + 1
         self.temp_intermediates.append((tmp, expr_str))
         return tmp
 
@@ -295,6 +361,11 @@ class _ExprNormalizer(ast.NodeVisitor):
             if not math.isfinite(fv):
                 raise ValueError(f"non-finite numeric constant {v!r} in dfun")
             return repr(0.0 if math.isclose(fv, 0.0, abs_tol=0.0) else fv)
+        if isinstance(v, complex):
+            raise ValueError(
+                f"{self._context_prefix()}complex literal {v!r} is not supported in ExprVm dfun "
+                "expressions; extract .real or .imag on constant complex expressions."
+            )
         raise ValueError(f"unsupported constant {v!r} in dfun")
 
     def visit_Name(self, node: ast.Name) -> str:
@@ -329,6 +400,21 @@ class _ExprNormalizer(ast.NodeVisitor):
                 return repr(math.pi) if "pi" in self.shadowed_consts else "pi"
             if node.attr == "e":
                 return repr(math.e) if "e" in self.shadowed_consts else "e"
+        if node.attr in ("real", "imag"):
+            cval = _try_fold_const_complex(base)
+            if cval is not None:
+                fr, fi = float(cval.real), float(cval.imag)
+                if not (math.isfinite(fr) and math.isfinite(fi)):
+                    raise ValueError(
+                        f"{self._context_prefix()}non-finite complex constant {cval!r} in dfun"
+                    )
+                fv = fr if node.attr == "real" else fi
+                return repr(0.0 if math.isclose(fv, 0.0, abs_tol=0.0) else fv)
+            raise ValueError(
+                f"{self._context_prefix()}non-constant complex attribute '.{node.attr}' is not "
+                "supported in ExprVm dfun expressions; only constant complex literal "
+                ".real/.imag folding is supported."
+            )
         raise ValueError(f"{self._context_prefix()}unsupported attribute {ast.dump(node)} in dfun")
 
     def visit_Subscript(self, node: ast.Subscript) -> str:
@@ -360,8 +446,13 @@ class _ExprNormalizer(ast.NodeVisitor):
             return f"({operand})"
         if isinstance(node.op, ast.USub):
             return f"(-{operand})"
-        if isinstance(node.op, (ast.Not, ast.Invert)):
+        if isinstance(node.op, ast.Not):
             return f"(not {operand})"
+        if isinstance(node.op, ast.Invert):
+            raise ValueError(
+                f"{self._context_prefix()}unsupported bitwise unary operator Invert (~); "
+                "use 'not' for boolean negation."
+            )
         raise ValueError(
             f"{self._context_prefix()}unsupported unary operator {type(node.op).__name__}; "
             "use +, -, or not."
@@ -384,15 +475,18 @@ class _ExprNormalizer(ast.NodeVisitor):
         r_str = self.visit(node.right)
         if op_type is ast.FloorDiv:
             return f"floor(({l_str}) / ({r_str}))"
-        if op_type is ast.BitAnd:
-            return f"(({l_str}) and ({r_str}))"
-        if op_type is ast.BitOr:
-            return f"(({l_str}) or ({r_str}))"
+        if op_type in (ast.BitAnd, ast.BitOr):
+            sym_b = "&" if op_type is ast.BitAnd else "|"
+            op_kw = "and" if op_type is ast.BitAnd else "or"
+            raise ValueError(
+                f"{self._context_prefix()}unsupported bitwise operator {op_type.__name__} ({sym_b}); "
+                f"use '{op_kw}' for boolean logic."
+            )
         sym = _BINOP_SYMBOLS.get(op_type)
         if sym is None:
             raise ValueError(
                 f"{self._context_prefix()}unsupported binary operator {op_type.__name__}; "
-                "use +, -, *, /, **, %, //, &, or |."
+                "use +, -, *, /, **, %, or //."
             )
         return f"({l_str} {sym} {r_str})"
 
@@ -440,13 +534,15 @@ class _ExprNormalizer(ast.NodeVisitor):
                 f"helper {fname}() expects {len(arg_names)} argument(s), "
                 f"got {len(arg_nodes)}"
             )
-        sub_map = dict(self.name_subst)
+        # Lexical scoping: build callee scope from base bindings plus callee args only.
+        sub_map = dict(self.base_name_subst)
         for aname, anode in zip(arg_names, arg_nodes):
             val_s = self.visit(anode)
             sub_map[aname] = val_s if _is_atomic_node(anode) else self.emit_temp(val_s)
-        sub_const = {k: v for k, v in self.const_inline.items() if k not in arg_names}
-        sub_shadow = self.shadowed_consts | set(arg_names)
-        sub_known = self.known_names | set(arg_names)
+        arg_set = set(arg_names)
+        sub_const = {k: v for k, v in self.base_const_inline.items() if k not in arg_set}
+        sub_shadow = self.base_shadowed_consts | arg_set
+        sub_known = self.base_known | arg_set
         sub_norm = _ExprNormalizer(
             sub_known,
             self.helpers,
@@ -462,6 +558,11 @@ class _ExprNormalizer(ast.NodeVisitor):
             expr_key=f"{self.expr_key}->{fname}" if self.expr_key else fname,
             coupling_terms=self.coupling_terms,
             cvar_indices=self.cvar_indices,
+            base_name_subst=self.base_name_subst,
+            base_known=self.base_known,
+            base_const_inline=self.base_const_inline,
+            base_shadowed_consts=self.base_shadowed_consts,
+            reserved_names=self.reserved_names,
         )
         res = sub_norm.normalize(body_expr)
         self.used_cvar_slots |= sub_norm.used_cvar_slots
@@ -480,9 +581,19 @@ class _ExprNormalizer(ast.NodeVisitor):
         if fname == "square":
             return f"({ref} * {ref})"
         if fname in ("asinh", "arcsinh"):
-            return f"log({ref} + sqrt({ref} * {ref} + 1.0))"
+            abs_ref = self.emit_temp(f"abs({ref})")
+            mag = self.emit_temp(
+                f"where({abs_ref} > 1e4, "
+                f"log({abs_ref}) + 0.6931471805599453 + where({abs_ref} > 1e8, 0.0, 0.25 / ({abs_ref} * {abs_ref})), "
+                f"log1p({abs_ref} + ({abs_ref} * {abs_ref}) / (1.0 + sqrt(1.0 + {abs_ref} * {abs_ref}))))"
+            )
+            return f"copysign({mag}, {ref})"
         if fname in ("acosh", "arccosh"):
-            return f"log({ref} + sqrt({ref} * {ref} - 1.0))"
+            return (
+                f"where({ref} > 1e4, "
+                f"log({ref}) + 0.6931471805599453 - where({ref} > 1e8, 0.0, 0.25 / ({ref} * {ref})), "
+                f"log({ref} + sqrt(({ref} - 1.0) * ({ref} + 1.0))))"
+            )
         if fname in ("atanh", "arctanh"):
             return f"(0.5 * log((1.0 + {ref}) / (1.0 - {ref})))"
         raise ValueError(f"unsupported function {fname!r}")
@@ -688,7 +799,26 @@ def _normalize_model_expressions(model, svar_names, parm_names, cvars):
     cvar_idx_tuple = tuple(int(v) for v in np.asarray(cvar_raw).ravel()) if cvar_raw is not None else ()
     cterms_tuple = tuple(cvars)
 
+    reserved_names = known | inter_names | set(helpers) | set(constants_raw) | {"pi", "e", "t"}
+    svar_set = set(svar_names)
+    parm_set = set(parm_names)
+    seen_inters: set = set()
     for raw_iname, raw_iexpr in inter_raw:
+        if raw_iname in var_shadow:
+            if raw_iname in svar_set:
+                kind = "state variable"
+            elif raw_iname in parm_set:
+                kind = "parameter"
+            else:
+                kind = "coupling term"
+            raise ValueError(
+                f"{name}: duplicate identifier {raw_iname!r} (intermediate collides with {kind})"
+            )
+        if raw_iname in seen_inters:
+            raise ValueError(
+                f"{name}: duplicate identifier {raw_iname!r} (intermediate)"
+            )
+        seen_inters.add(raw_iname)
         eff_iname = (
             f"_tvb_inter_{raw_iname}" if raw_iname in ("pi", "e") else raw_iname
         )
@@ -697,12 +827,14 @@ def _normalize_model_expressions(model, svar_names, parm_names, cvars):
             name_subst=name_subst, const_inline=const_inline, shadowed_consts=shadowed,
             model_name=name, expr_key=f"dfun_intermediates[{raw_iname!r}]",
             coupling_terms=cterms_tuple, cvar_indices=cvar_idx_tuple,
+            reserved_names=reserved_names,
         )
         norm_iexpr = norm.normalize(raw_iexpr)
         used_cvar_slots |= norm.used_cvar_slots
         used_lc_slots |= norm.used_lc_slots
         out_inters.append((eff_iname, norm_iexpr))
         known.add(eff_iname)
+        reserved_names.add(eff_iname)
         shadowed.add(raw_iname)
         if eff_iname != raw_iname:
             name_subst[raw_iname] = eff_iname
@@ -714,6 +846,7 @@ def _normalize_model_expressions(model, svar_names, parm_names, cvars):
             name_subst=name_subst, const_inline=const_inline, shadowed_consts=shadowed,
             model_name=name, expr_key=f"state_variable_dfuns[{sv!r}]",
             coupling_terms=cterms_tuple, cvar_indices=cvar_idx_tuple,
+            reserved_names=reserved_names,
         )
         dfun_exprs.append(norm.normalize(svd_raw[sv]))
         used_cvar_slots |= norm.used_cvar_slots
@@ -921,11 +1054,16 @@ def _build_numpy_math_ns(t_val: float) -> Dict[str, object]:
     }
 
 
+def _np_ieee_div(a, b):
+    dt = np.complex128 if (np.iscomplexobj(a) or np.iscomplexobj(b)) else np.float64
+    return np.true_divide(np.asanyarray(a, dtype=dt), np.asanyarray(b, dtype=dt))
+
+
 _NUMPY_BINOPS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
     ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
+    ast.Div: _np_ieee_div,
     ast.Pow: np.power,
 }
 
@@ -1056,20 +1194,64 @@ def compile_python_dfun(model) -> Callable:
     )
     inter_asts = [(name, ast.parse(expr, mode="eval").body) for name, expr in out_inters]
     dfun_asts = [ast.parse(expr, mode="eval").body for expr in dfun_exprs]
+    # Prune dead intermediates so unused divide-by-zero intermediates match C++ ExprVm.
+    inter_deps = {
+        iname: {nd.id for nd in ast.walk(iast) if isinstance(nd, ast.Name)}
+        for iname, iast in inter_asts
+    }
+    needed_inters: set = set()
+    stack = [nd.id for dast in dfun_asts for nd in ast.walk(dast) if isinstance(nd, ast.Name)]
+    while stack:
+        sym = stack.pop()
+        if sym in inter_deps and sym not in needed_inters:
+            needed_inters.add(sym)
+            stack.extend(inter_deps[sym])
+    live_inter_asts = [(iname, iast) for iname, iast in inter_asts if iname in needed_inters]
+
+    lc_spec = dfungen._LOCAL_COUPLING_SPEC.get(type(model).__name__) or {}
+    lc_n_ch = int(lc_spec.get("n_channels", 0) or 0)
+    eff_used_lc = set(used_lc) | set(range(lc_n_ch))
+    lc_add_cvar = [
+        (int(slot), ast.parse(str(expr), mode="eval").body)
+        for slot, expr in (lc_spec.get("add_cvar") or {}).items()
+    ]
+    lc_add_param = [
+        (str(pname), ast.parse(str(expr), mode="eval").body)
+        for pname, expr in (lc_spec.get("add_param") or {}).items()
+    ]
+    lc_post_dx = [
+        (svar_names.index(str(sv)), ast.parse(str(expr), mode="eval").body)
+        for sv, expr in (lc_spec.get("post_add_dx") or {}).items()
+        if str(sv) in svar_names
+    ]
 
     def _synthesized_dfun(state_variables, coupling=None, local_coupling=0.0, t_ms=0.0):
         t_val = float(t_ms)
         fns = _build_numpy_math_ns(t_val)
         ns = _populate_eval_namespace(
             model, spec_consts, state_variables, coupling, local_coupling, t_val,
-            cvars, used_cvar, used_lc, parm_names,
+            cvars, used_cvar, eff_used_lc, parm_names,
         )
-        for iname, iast in inter_asts:
-            ns[iname] = _eval_normalized_node(iast, ns, fns)
-        state_arr = np.asarray(state_variables, dtype=np.float64)
-        out = np.empty_like(state_arr, dtype=np.float64)
-        for idx, dast in enumerate(dfun_asts):
-            out[idx] = _eval_normalized_node(dast, ns, fns)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            for slot, lc_ast in lc_add_cvar:
+                delta_lc = _eval_normalized_node(lc_ast, ns, fns)
+                cvar_name = cvars[slot] if slot < len(cvars) else None
+                if cvar_name is not None:
+                    ns[cvar_name] = ns[cvar_name] + delta_lc
+                slot_name = f"c_{slot}"
+                if slot_name in ns and slot_name != cvar_name:
+                    ns[slot_name] = ns[slot_name] + delta_lc
+            for pname, lc_ast in lc_add_param:
+                if pname in ns:
+                    ns[pname] = ns[pname] + _eval_normalized_node(lc_ast, ns, fns)
+            for iname, iast in live_inter_asts:
+                ns[iname] = _eval_normalized_node(iast, ns, fns)
+            state_arr = np.asarray(state_variables, dtype=np.float64)
+            out = np.empty_like(state_arr, dtype=np.float64)
+            for idx, dast in enumerate(dfun_asts):
+                out[idx] = np.real(_eval_normalized_node(dast, ns, fns))
+            for idx, dx_ast in lc_post_dx:
+                out[idx] = out[idx] + np.real(_eval_normalized_node(dx_ast, ns, fns))
         return out
 
     return _synthesized_dfun

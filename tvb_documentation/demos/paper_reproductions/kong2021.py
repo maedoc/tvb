@@ -204,6 +204,8 @@ def simulate_bold_and_fcd(
         "fcd_vals": fcd_vals,
         "fcd_mean": fcd_mean,
         "sw_std": sw_std,
+        "win_size": int(win_size),
+        "win_step": int(win_step),
         "backend": sim.backend,
     }
 
@@ -265,8 +267,11 @@ def simulate_ensemble_fc_fcd(
         fcs.append(res["fc"])
         fv_list.append(res["fcd_vals"])
         last_res = res
+    fc_arr = np.asarray(fcs, dtype=np.float64)
+    fc_mean = np.tanh(np.arctanh(np.clip(fc_arr, -0.999999, 0.999999)).mean(axis=0))
+    np.fill_diagonal(fc_mean, 1.0)
     return {
-        "fc_mean": np.mean(fcs, axis=0),
+        "fc_mean": fc_mean,
         "fcd_vals_all": np.concatenate(fv_list),
         "sample": last_res,
     }
@@ -276,13 +281,69 @@ def _apply_state_reset_kick(
     s_cur: np.ndarray,
     targets: np.ndarray,
     s_max: float,
+    s_min: float = 0.0,
     alpha: float = 0.8,
 ) -> np.ndarray:
-    """Apply Kong et al. (2021) Methods p. 13 state reset: ``S += 0.8 * (S_max - S)``."""
+    """Apply Kong et al. (2021) Methods p. 13 bidirectional state reset.
+
+    Moves target ROIs 80% toward ``s_max`` when below midpoint (``S += 0.8*(S_max - S)``)
+    or 80% toward ``s_min`` when at/above midpoint (``S -= 0.8*(S - S_min)``).
+    """
     s_reset = np.array(s_cur, dtype=np.float64, copy=True)
+    s_mid = 0.5 * (float(s_min) + float(s_max))
     for r in targets:
-        s_reset[r] = np.clip(s_reset[r] + alpha * (s_max - s_reset[r]), 0.0, 1.0)
+        if s_reset[r] < s_mid:
+            s_reset[r] = np.clip(s_reset[r] + alpha * (s_max - s_reset[r]), 0.0, 1.0)
+        else:
+            s_reset[r] = np.clip(s_reset[r] - alpha * (s_reset[r] - s_min), 0.0, 1.0)
     return s_reset
+
+
+def _hold_state_reset_1tr(
+    dk68: Dict[str, object],
+    params: Dict[str, np.ndarray],
+    s_fork: np.ndarray,
+    s_after: np.ndarray,
+    targets: np.ndarray,
+    *,
+    G: float,
+    seed_hold: int,
+    n_steps: int = 72,
+    dt_ms: float = 10.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Advance matched CRN baseline & target-clamped perturbed branches for 1 TR (72 × 10 ms = 720 ms)."""
+    w_sc = np.asarray(dk68["weights"], dtype=np.float64)
+    w_vec = np.asarray(params["w"], dtype=np.float64)
+    io_vec = np.asarray(params["I_o"], dtype=np.float64)
+    sig_vec = np.asarray(params["sigma"], dtype=np.float64) * np.sqrt(dt_ms / 1000.0)
+    a, b, d = PMFM_CONSTANTS["a"], PMFM_CONSTANTS["b"], PMFM_CONSTANTS["d"]
+    jn, gam, tau_s = PMFM_CONSTANTS["J_N"], PMFM_CONSTANTS["gamma"], PMFM_CONSTANTS["tau_s"]
+    rng = np.random.default_rng(seed_hold)
+
+    def _step(s: np.ndarray, z: np.ndarray) -> np.ndarray:
+        x = w_vec * jn * s + float(G) * jn * (w_sc @ s) + io_vec
+        u = a * x - b
+        safe = np.abs(u) < 1e-4
+        u_s = np.where(safe, 1.0, u)
+        h = np.where(safe, 1.0 / d + 0.5 * u, u_s / (1.0 - np.exp(-np.clip(d * u_s, -50.0, 50.0))))
+        ds = -s / tau_s + (1.0 - s) * gam * h
+        return np.clip(s + dt_ms * ds + sig_vec * z, 0.0, 1.0)
+
+    n = len(s_fork)
+    s_b = np.array(s_fork, dtype=np.float64, copy=True)
+    s_p = np.array(s_fork, dtype=np.float64, copy=True)
+    s_p[targets] = s_after[targets]
+    tr_b = np.empty((n_steps, n), dtype=np.float64)
+    tr_p = np.empty((n_steps, n), dtype=np.float64)
+    for k in range(n_steps):
+        z = rng.standard_normal(n)
+        s_b = _step(s_b, z)
+        s_p = _step(s_p, z)
+        s_p[targets] = s_after[targets]
+        tr_b[k] = s_b
+        tr_p[k] = s_p
+    # Subsample 10 ms trace to 100 ms to match TemporalAverage(period=100.0)
+    return tr_b[::10], tr_p[::10]
 
 
 def run_causal_perturbation(
@@ -292,50 +353,73 @@ def run_causal_perturbation(
     *,
     G: float = 0.48,
     n_trials: int = 8,
-    pre_ms: float = 20000.0,
+    pre_ms: float = 40000.0,
     post_ms: float = 160000.0,
+    fcd_thresh: float = 0.6,
     seed_base: int = 100,
 ) -> np.ndarray:
-    """Apply Kong et al. (2021) Methods p. 13 ``0.8 * (S_max - S)`` reset with matched CRN.
+    """Apply Kong et al. (2021) Methods p. 13 bidirectional ±0.8 reset held for 1 TR (720 ms).
 
-    Baseline and perturbed branches fork symmetrically from the identical pre-kick
-    state ``s_fork`` and share the exact same post-kick noise seed (common random
-    numbers, CRN); both branches initialize the Balloon hemodynamic model and
-    delay history identically at the fork point.
+    Selects pre-kick segments in the incoherent state (``mean FCD < fcd_thresh``),
+    clamps target ROIs via bidirectional ``±0.8`` reset for ``72`` steps (`720 ms` = 1 TR)
+    using matched common random numbers (CRN), then integrates both branches freely and
+    evaluates post-kick FCD immediately (no 20-TR discard).
     """
     n = dk68["weights"].shape[0]
     deltas = np.zeros(n_trials, dtype=np.float64)
     targets = np.asarray(list(target_idx), dtype=int)
+    hold_ms = 720.0
     for k in range(n_trials):
         seed_pre = seed_base + k * 13
         seed_post = seed_pre + 1
+        # Advance pre-kick trajectory until ending in the incoherent state (mean FCD < 0.6)
         net_pre, _ = build_pmfm_mosaic(dk68, params, G=G, seed=seed_pre)
-        ic_low = np.full((1, n, 1), 0.15, dtype=np.float32)
-        sim_pre = Simulator(nets=net_pre, simulation_length=float(pre_ms), backend="cpp").configure()
-        sim_pre.run(initial_conditions=[ic_low])
-        _, y_pre = sim_pre.local_results["ctx"][0]
-        s_pre = np.asarray(y_pre[:, 0, :, 0], dtype=np.float64)
-        s_fork = s_pre[-1]
-        s_max = float(np.max(s_pre))
-        s_after = _apply_state_reset_kick(s_fork, targets, s_max=s_max, alpha=0.8)
+        ic_pre = np.full((1, n, 1), 0.15, dtype=np.float32)
+        s_chunks = []
+        chunk_ms = float(pre_ms)
+        for attempt in range(3):
+            sim_pre = Simulator(nets=net_pre, simulation_length=chunk_ms, backend="cpp").configure()
+            sim_pre.run(initial_conditions=[ic_pre])
+            _, y_pre = sim_pre.local_results["ctx"][0]
+            s_chunk = np.asarray(y_pre[:, 0, :, 0], dtype=np.float64)
+            s_chunks.append(s_chunk)
+            s_pre = np.concatenate(s_chunks, axis=0)
+            _, b_pre = apply_balloon_windkessel(s_pre, dt_ms=100.0, tr_ms=720.0, preset="stephan2007_3t", resample=True)
+            if b_pre.shape[0] >= 40:
+                fcd_m, _ = fcd.compute_sw_fcd(b_pre, window_size=min(30, b_pre.shape[0] - 6), window_step=3, tr_s=0.72, band=(0.01, 0.08))
+                if float(fcd_m[-1].mean()) < fcd_thresh:
+                    break
+            ic_pre = s_pre[-1][None, :, None].astype(np.float32)
+            chunk_ms = 15000.0
+            net_pre, _ = build_pmfm_mosaic(dk68, params, G=G, seed=seed_pre + 100 * (attempt + 1))
 
-        # Matched CRN post-kick branches sharing identical seed_post
+        s_fork = s_pre[-1]
+        s_min, s_max = float(np.min(s_pre)), float(np.max(s_pre))
+        s_after = _apply_state_reset_kick(s_fork, targets, s_max=s_max, s_min=s_min, alpha=0.8)
+
+        # Hold bidirectional reset for 72 steps (1 TR = 720 ms) with matched CRN noise
+        tr_b_hold, tr_p_hold = _hold_state_reset_1tr(
+            dk68, params, s_fork, s_after, targets, G=G, seed_hold=seed_post + 500
+        )
+
+        # Matched CRN free evolution after 1-TR hold sharing identical seed_post
+        free_ms = max(1000.0, float(post_ms) - hold_ms)
         net_b, _ = build_pmfm_mosaic(dk68, params, G=G, seed=seed_post)
-        sim_b = Simulator(nets=net_b, simulation_length=float(post_ms), backend="cpp").configure()
-        sim_b.run(initial_conditions=[s_fork[None, :, None].astype(np.float32)])
+        sim_b = Simulator(nets=net_b, simulation_length=free_ms, backend="cpp").configure()
+        sim_b.run(initial_conditions=[tr_b_hold[-1][None, :, None].astype(np.float32)])
         _, yb = sim_b.local_results["ctx"][0]
-        s_b = np.asarray(yb[:, 0, :, 0], dtype=np.float64)
+        s_b = np.concatenate([tr_b_hold, np.asarray(yb[:, 0, :, 0], dtype=np.float64)], axis=0)
 
         net_p, _ = build_pmfm_mosaic(dk68, params, G=G, seed=seed_post)
-        sim_p = Simulator(nets=net_p, simulation_length=float(post_ms), backend="cpp").configure()
-        sim_p.run(initial_conditions=[s_after[None, :, None].astype(np.float32)])
+        sim_p = Simulator(nets=net_p, simulation_length=free_ms, backend="cpp").configure()
+        sim_p.run(initial_conditions=[tr_p_hold[-1][None, :, None].astype(np.float32)])
         _, yp = sim_p.local_results["ctx"][0]
-        s_p = np.asarray(yp[:, 0, :, 0], dtype=np.float64)
+        s_p = np.concatenate([tr_p_hold, np.asarray(yp[:, 0, :, 0], dtype=np.float64)], axis=0)
 
         _, b_base = apply_balloon_windkessel(s_b, dt_ms=100.0, tr_ms=720.0, preset="stephan2007_3t", resample=True)
         _, b_pert = apply_balloon_windkessel(s_p, dt_ms=100.0, tr_ms=720.0, preset="stephan2007_3t", resample=True)
-        _, fv_b = fcd.compute_sw_fcd(b_base[20:], window_size=30, window_step=3, tr_s=0.72, band=(0.01, 0.08))
-        _, fv_p = fcd.compute_sw_fcd(b_pert[20:], window_size=30, window_step=3, tr_s=0.72, band=(0.01, 0.08))
+        _, fv_b = fcd.compute_sw_fcd(b_base, window_size=30, window_step=3, tr_s=0.72, band=(0.01, 0.08))
+        _, fv_p = fcd.compute_sw_fcd(b_pert, window_size=30, window_step=3, tr_s=0.72, band=(0.01, 0.08))
         deltas[k] = float(np.mean(fv_p) - np.mean(fv_b))
     return deltas
 
@@ -430,11 +514,18 @@ def plot_fig5_fcd_swstd(pmfm_res: Dict[str, object], fcd_std_r: np.ndarray) -> p
     ax_tc.set_title("FCD Mean vs. Regional BOLD Amplitude (SW-STD)")
 
     ax_box = fig.add_subplot(gs[:, 1])
-    coh_vals, inc_vals, _ = split_coherent_incoherent(fmean, sw_std)
-    _, p_val = stats.ttest_ind(coh_vals, inc_vals, equal_var=False)
+    win_size = int(pmfm_res.get("win_size", 50))
+    win_step = int(pmfm_res.get("win_step", 5))
+    stride = max(1, win_size // max(win_step, 1))
+    coh_vals, inc_vals, _ = split_coherent_incoherent(fmean[::stride], sw_std[::stride])
+    if len(coh_vals) >= 2 and len(inc_vals) >= 2:
+        _, p_val = stats.ttest_ind(coh_vals, inc_vals, equal_var=False)
+        p_txt = f"p = {p_val:.2e}"
+    else:
+        p_txt = "p = n/a"
     ax_box.boxplot([inc_vals, coh_vals], tick_labels=["Incoherent\n(Low FCD)", "Coherent\n(High FCD)"], patch_artist=True)
     ax_box.set_ylabel("Mean regional SW-STD")
-    ax_box.set_title(f"Fig. 5E — State Amplitude\np = {p_val:.2e}")
+    ax_box.set_title(f"Fig. 5E — State Amplitude (non-overlap, n={len(inc_vals)},{len(coh_vals)})\n{p_txt}")
     fig.suptitle("Kong et al. (2021) Fig. 5 — Amplitude Tracks FCD Transitions", fontweight="bold")
     return fig
 
@@ -465,7 +556,7 @@ def plot_fig6_7_drivers(
     axes[1].set_title(f"Fig. 7C — Gene Axis (r={r_gene:.2f}, p={p_gene:.2g})")
 
     _, p_pert = stats.ttest_ind(d_top, d_bot, equal_var=False)
-    axes[2].boxplot([d_bot, d_top], tick_labels=["Bottom-5\n(Control)", "Top-5\n(High-gradient)"], patch_artist=True)
+    axes[2].boxplot([d_bot, d_top], tick_labels=["Bottom-5\n(Control)", "Top-5\n(emp. FCD-STD)"], patch_artist=True)
     axes[2].axhline(0.0, color="k", ls="--", lw=1.0, alpha=0.6)
     axes[2].set_ylabel("Δ Mean FCD (Perturbed − Baseline)")
     axes[2].set_title(f"Fig. 6D — Causal Kick (p={p_pert:.2g})")

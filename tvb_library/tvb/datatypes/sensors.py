@@ -87,16 +87,21 @@ class Sensors(HasTraits):
     @classmethod
     def from_bytes_stream(cls, bytes_stream, content_type='.txt'):
         """Construct Sensors from source_file."""
-        result = Sensors()
+        result = cls()
 
         if content_type == '.txt.bz2':
             decompressor = bz2.BZ2Decompressor()
             bytes_stream = decompressor.decompress(bytes_stream)
 
         content_str = StringIO(bytes_stream.decode())
-        result.labels = numpy.loadtxt(content_str, dtype=numpy.str_, skiprows=0, usecols=(0,))
+        result.labels = numpy.loadtxt(content_str, dtype=numpy.str_, skiprows=0, usecols=(0,), ndmin=1)
         content_str.seek(0)
-        result.locations = numpy.loadtxt(content_str, dtype=numpy.float64, skiprows=0, usecols=(1, 2, 3))
+        result.locations = numpy.loadtxt(content_str, dtype=numpy.float64, skiprows=0, usecols=(1, 2, 3), ndmin=2)
+        if isinstance(result, SensorsMEG):
+            content_str.seek(0)
+            full_rows = numpy.loadtxt(content_str, dtype=numpy.str_, skiprows=0, ndmin=2)
+            if full_rows.shape[1] >= 7:
+                result.orientations = full_rows[:, 4:7].astype(numpy.float64)
 
         return result
 
@@ -130,42 +135,75 @@ class Sensors(HasTraits):
         Assumes coordinate systems are aligned, i.e. common x,y,z and origin.
 
         """
+        if self.number_of_sensors == 0:
+            return numpy.zeros((0, 3))
+        if surface_to_map.vertices.shape[0] == 0 or surface_to_map.triangles.shape[0] == 0:
+            raise ValueError("Cannot map sensors onto an empty surface.")
+
         # Normalize sensor and vertex locations to unit vectors
-        norm_sensors = numpy.sqrt(numpy.sum(self.locations ** 2, axis=1))
-        unit_sensors = self.locations / norm_sensors[:, numpy.newaxis]
-        norm_verts = numpy.sqrt(numpy.sum(surface_to_map.vertices ** 2, axis=1))
-        unit_vertices = surface_to_map.vertices / norm_verts[:, numpy.newaxis]
+        locs = numpy.asarray(self.locations, dtype=numpy.float64)
+        verts = numpy.asarray(surface_to_map.vertices, dtype=numpy.float64)
+        if not numpy.all(numpy.isfinite(locs)):
+            raise ValueError("Sensor locations must contain only finite values.")
+        norm_sensors = numpy.sqrt(numpy.sum(locs ** 2, axis=1))
+        if numpy.any(norm_sensors <= 0.0):
+            raise ValueError("Sensor locations must have non-zero norms.")
+        unit_sensors = locs / norm_sensors[:, numpy.newaxis]
+
+        norm_verts = numpy.sqrt(numpy.sum(verts ** 2, axis=1))
+        valid_verts = numpy.isfinite(norm_verts) & (norm_verts > 0.0)
+        if not numpy.any(valid_verts):
+            raise ValueError("Surface vertices must have non-zero finite norms.")
+        unit_vertices = numpy.zeros_like(verts, dtype=numpy.float64)
+        unit_vertices[valid_verts] = verts[valid_verts] / norm_verts[valid_verts, numpy.newaxis]
 
         sensor_locations = numpy.zeros((self.number_of_sensors, 3))
         for k in range(self.number_of_sensors):
             # Find the surface vertex most closely aligned with current sensor.
             current_sensor = unit_sensors[k]
             alignment = numpy.dot(current_sensor, unit_vertices.T)
-            one_ring = []
+            alignment[~valid_verts] = -numpy.inf
+            visited = set()
+            local_tri = []
 
-            while not one_ring:
-                closest_vertex = alignment.argmax()
+            while not local_tri:
+                closest_vertex = int(alignment.argmax())
+                if closest_vertex in visited or not numpy.isfinite(alignment[closest_vertex]):
+                    raise ValueError(
+                        "Could not find a surface vertex with triangles near sensor %d:%s."
+                        % (k, self.labels[k])
+                    )
+                visited.add(closest_vertex)
                 # Get the set of triangles in the neighbourhood of that vertex.
                 # NOTE: Intersection doesn't always fall within the 1-ring, so, all
                 #      triangles contained in the 2-ring are considered.
                 one_ring = surface_to_map.vertex_neighbours[closest_vertex]
-                if not one_ring:
-                    alignment[closest_vertex] = min(alignment)
-
-            local_tri = [surface_to_map.vertex_triangles[v] for v in one_ring]
-            local_tri = list(set([tri for subar in local_tri for tri in subar]))
+                if one_ring:
+                    cand_tri = [surface_to_map.vertex_triangles[v] for v in one_ring]
+                    local_tri = list(set([tri for subar in cand_tri for tri in subar]))
+                if not local_tri:
+                    alignment[closest_vertex] = -numpy.inf
 
             # Calculate a parametrized plane line intersection [t,u,v] for the
             # set of local triangles, which are considered as defining a plane.
-            tuv = numpy.zeros((len(local_tri), 3))
-            for i, tri in enumerate(local_tri):
-                edge_01 = (surface_to_map.vertices[surface_to_map.triangles[tri, 0]] -
-                           surface_to_map.vertices[surface_to_map.triangles[tri, 1]])
-                edge_02 = (surface_to_map.vertices[surface_to_map.triangles[tri, 0]] -
-                           surface_to_map.vertices[surface_to_map.triangles[tri, 2]])
+            tuv_list = []
+            for tri in local_tri:
+                v0 = verts[surface_to_map.triangles[tri, 0]]
+                edge_01 = v0 - verts[surface_to_map.triangles[tri, 1]]
+                edge_02 = v0 - verts[surface_to_map.triangles[tri, 2]]
                 see_mat = numpy.vstack((current_sensor, edge_01, edge_02))
-
-                tuv[i] = numpy.linalg.solve(see_mat.T, surface_to_map.vertices[surface_to_map.triangles[tri, 0].T])
+                try:
+                    sol = numpy.linalg.solve(see_mat.T, v0)
+                except numpy.linalg.LinAlgError:
+                    continue
+                if numpy.all(numpy.isfinite(sol)):
+                    tuv_list.append(sol)
+            if not tuv_list:
+                raise ValueError(
+                    "All candidate triangles near sensor %d:%s are degenerate."
+                    % (k, self.labels[k])
+                )
+            tuv = numpy.asarray(tuv_list, dtype=numpy.float64)
 
             # Find which line-plane intersection falls within its triangle
             # by imposing the condition that u, v, & u+v are contained in [0, 1]
@@ -184,8 +222,14 @@ class Sensors(HasTraits):
                 # No triangle was found in proximity. Draw the sensor somehow in the surface extension area
                 self.log.warning("Could not find a proper position on the given surface for sensor %d:%s. "
                                  "with direction %s" % (k, self.labels[k], str(self.locations[k])))
-                distances = (abs(tuv[:, 1] + tuv[:, 2]))
-                local_triangle_index = distances.argmin()
+                u = tuv[:, 1]
+                v = tuv[:, 2]
+                distances = (
+                    numpy.maximum(0.0, -u) ** 2
+                    + numpy.maximum(0.0, -v) ** 2
+                    + numpy.maximum(0.0, u + v - 1.0) ** 2
+                )
+                local_triangle_index = int(distances.argmin())
                 # Scale sensor unit vector by t so that it lies on the surface.
                 sensor_locations[k] = current_sensor * tuv[local_triangle_index, 0]
 
@@ -269,6 +313,8 @@ class SensorsInternal(Sensors):
 
     @staticmethod
     def group_sensors_to_electrodes(labels):
+        if len(labels) == 0:
+            return []
         sensor_names = SensorsInternal._split_string_text_numbers(labels)
         electrode_labels = numpy.unique(sensor_names[:, 0])
         electrode_groups = []

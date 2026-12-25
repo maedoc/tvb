@@ -50,14 +50,21 @@ LOG = get_logger(__name__)
 
 # Analyzers utils_pack:
 
-def spectral_analysis(x, fs, freq=None, method="periodogram", output="spectrum", nfft=None, window='hanning',
+def _default_freq_grid(fs, nperseg, f_low):
+    f_high = min(float(nperseg), float(fs) / 2.0)
+    lo = float(f_low) if float(f_low) < f_high else 0.0
+    n_pts = max(2, int(f_high - lo - 1))
+    return np.linspace(lo, f_high, n_pts)
+
+
+def spectral_analysis(x, fs, freq=None, method="periodogram", output="spectrum", nfft=None, window='hann',
                       nperseg=256, detrend='constant', noverlap=None, f_low=10.0, log_scale=False):
     if freq is None:
-        freq = np.linspace(f_low, nperseg, nperseg - f_low - 1)
-        df = freq[1] - freq[0]
+        freq = _default_freq_grid(fs, nperseg, f_low)
+    df = freq[1] - freq[0] if len(freq) > 1 else 1.0
     psd = []
     for iS in range(x.shape[1]):
-        if method is welch:
+        if method == "welch" or method is welch:
             f, temp_psd = welch(x[:, iS],
                                 fs=fs,  # sample rate
                                 nfft=nfft,
@@ -92,11 +99,11 @@ def spectral_analysis(x, fs, freq=None, method="periodogram", output="spectrum",
         return psd, freq
 
 
-def time_spectral_analysis(x, fs, freq=None, mode="psd", nfft=None, window='hanning', nperseg=256, detrend='constant',
+def time_spectral_analysis(x, fs, freq=None, mode="psd", nfft=None, window='hann', nperseg=256, detrend='constant',
                            noverlap=None, f_low=10.0, calculate_psd=True, log_scale=False):
     # TODO: add a Continuous Wavelet Transform implementation
     if freq is None:
-        freq = np.linspace(f_low, nperseg, nperseg - f_low - 1)
+        freq = _default_freq_grid(fs, nperseg, f_low)
     stf = []
     for iS in range(x.shape[1]):
         f, t, temp_s = spectrogram(x[:, iS], fs=fs, nperseg=nperseg, nfft=nfft, window=window, mode=mode,
@@ -175,13 +182,16 @@ def compute_in_degree(weights):
 def normalize_weights(weights, percentile=CONFIGURED.WEIGHTS_NORM_PERCENT, remove_diagonal=True, ceil=1.0):
     # Create the normalized connectivity weights:
     if len(weights) > 0:
-        normalized_w = np.array(weights)
+        normalized_w = np.array(weights, dtype=np.float64, copy=True)
         if remove_diagonal:
             # Remove diagonal elements
             n_regions = normalized_w.shape[0]
             normalized_w *= (1.0 - np.eye(n_regions))
         # Normalize with the 95th percentile
-        normalized_w = np.array(normalized_w / np.percentile(normalized_w, percentile))
+        denom = np.percentile(normalized_w, percentile)
+        if denom <= 0.0 or not np.isfinite(denom):
+            return np.zeros_like(normalized_w, dtype=np.float64)
+        normalized_w = np.array(normalized_w / denom)
         if ceil:
             if ceil is True:
                 ceil = 1.0
@@ -208,8 +218,9 @@ def rotate_n_list_elements(lst, n):
         else:
             old_lst = list(lst)
             while n_lst < n:
-                lst += old_lst[0]
+                lst.append(old_lst[0])
                 old_lst = old_lst[1:] + old_lst[:1]
+                n_lst += 1
     return lst
 
 

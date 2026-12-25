@@ -197,13 +197,14 @@ class Hopfield(Model):
                 \dot{x_{i}} &= 1 / \tau_{x} (-x_{i} + c_0) \\
         """
         x = state_variables[0, :]
-        dx = (-x + coupling[0]) / self.taux
+        taux = self._promote_spatial_param(self.taux, state_variables)
+        dx = (-x + coupling[0]) / taux
 
         # todo: display dependent hack. It returns dx twice to be compatible with dfunDyn
         # We return 2 arrays here, because we have 2 possible state Variable, even if not dynamic
         # Otherwise the phase-plane display will fail.
         derivative = numpy.array([dx, dx])
-        return derivative
+        return self._check_dfun_shape(state_variables, derivative)
 
     def dfunDyn(self, state_variables, coupling, local_coupling=0.0):
         r"""
@@ -221,8 +222,10 @@ class Hopfield(Model):
 
         x = state_variables[0, :]
         theta = state_variables[1, :]
-        dx = (-x + coupling[0]) / self.taux
-        dtheta = (-theta + coupling[1]) / self.tauT
+        taux = self._promote_spatial_param(self.taux, state_variables)
+        tauT = self._promote_spatial_param(self.tauT, state_variables)
+        dx = (-x + coupling[0]) / taux
+        dtheta = (-theta + coupling[1]) / tauT
 
         derivative = numpy.array([dx, dtheta])
-        return derivative
+        return self._check_dfun_shape(state_variables, derivative)

@@ -229,7 +229,7 @@ function [st, Z] = mt_randn(st, n_rows, n_cols, n_d3)
     if nargin < 4
         Z = reshape(g, n_rows, n_cols);
     else
-        Z = permute(reshape(g, n_d3, n_rows, n_cols), [2, 1, 3]);
+        Z = permute(reshape(g, n_cols, n_rows, n_d3), [2, 1, 3]);
     end
 end"""
 
@@ -268,7 +268,7 @@ function Z = philox_normal(seed, subnet, step, n_rows, n_cols, n_d3)
     if nargin < 6
         Z = reshape(g(1:n), n_rows, n_cols);
     else
-        Z = permute(reshape(g(1:n), n_d3, n_rows, n_cols), [2, 1, 3]);
+        Z = permute(reshape(g(1:n), n_cols, n_rows, n_d3), [2, 1, 3]);
     end
 end"""
 

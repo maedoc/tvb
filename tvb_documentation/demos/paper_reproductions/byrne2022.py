@@ -313,13 +313,24 @@ def dispersion_poly_1d(lam: complex, k: float, c: float, kv: float, eta_0: float
     return det_a * (1.0 + lam / alpha) ** 2 * q_c * q_c + 4.0 * ks * r0 * (p_c * q_c - (p_c * p_c - k * k))
 
 
-def _max_dispersion_real_part(c: float, kv: float, r0: float, v0: float, k_modes: np.ndarray) -> float:
+def _max_dispersion_real_part(
+    c: float,
+    kv: float,
+    r0: float,
+    v0: float,
+    k_modes: np.ndarray,
+    *,
+    tau: float = 15.0,
+    alpha: float = 0.5,
+    ks: float = 10.0,
+) -> float:
     """Compute max Re(lambda(k)) across ``k_modes`` for the exact degree-8 polynomial."""
     a_lin = 1.0 / c
     p_c = np.array([a_lin, 1.0], dtype=np.float64)
     p_p2 = np.polymul(p_c, p_c)
-    p_det = np.array([225.0, 15.0 * (kv - 4.0 * v0), (kv - 2.0 * v0) * (-2.0 * v0) + 4.0 * (np.pi * 15.0 * r0) ** 2])
-    p_syn = np.polymul(np.array([2.0, 1.0]), np.array([2.0, 1.0]))
+    p_det = np.array([tau * tau, tau * (kv - 4.0 * v0), (kv - 2.0 * v0) * (-2.0 * v0) + 4.0 * (np.pi * tau * r0) ** 2])
+    inv_a = 1.0 / alpha
+    p_syn = np.polymul(np.array([inv_a, 1.0]), np.array([inv_a, 1.0]))
     p_base = np.polymul(p_det, p_syn)
     best = -1e9
     for k in k_modes:
@@ -328,7 +339,7 @@ def _max_dispersion_real_part(c: float, kv: float, r0: float, v0: float, k_modes
         t1 = np.polymul(p_base, np.polymul(p_q, p_q))
         p_pq = np.polymul(p_c, p_q)
         p_diff = p_pq - np.pad(p_p2 - k2, (len(p_pq) - len(p_p2), 0))
-        t2 = 4.0 * 10.0 * r0 * p_diff
+        t2 = 4.0 * ks * r0 * p_diff
         poly = t1 + np.pad(t2, (len(t1) - len(t2), 0))
         max_r = float(np.max(np.real(np.roots(poly))))
         if max_r > best:
@@ -336,14 +347,24 @@ def _max_dispersion_real_part(c: float, kv: float, r0: float, v0: float, k_modes
     return best
 
 
-def compute_1d_turing_boundary(c_vals: Sequence[float], kv_vals: Sequence[float], n_k: int = 32) -> np.ndarray:
+def compute_1d_turing_boundary(
+    c_vals: Sequence[float],
+    kv_vals: Sequence[float],
+    n_k: int = 32,
+    *,
+    eta_0: float = 1.0,
+    ks: float = 10.0,
+    tau: float = 15.0,
+    alpha: float = 0.5,
+    gamma: float = 0.5,
+) -> np.ndarray:
     """Evaluate max Re(lambda(k)) across k in [0, 2.5] on a (c, kappa_v) grid (Fig. 8)."""
     k_modes = np.linspace(0.0, 2.5, n_k)
     out = np.zeros((len(kv_vals), len(c_vals)), dtype=np.float64)
     for i, kv in enumerate(kv_vals):
-        r0, v0 = single_pop_steady_state(float(kv), 1.0, ks=0.0, tau=15.0, gamma=0.5)
+        r0, v0 = single_pop_steady_state(float(kv), eta_0, ks=0.0, tau=tau, gamma=gamma)
         for j, c in enumerate(c_vals):
-            out[i, j] = _max_dispersion_real_part(float(c), float(kv), r0, v0, k_modes)
+            out[i, j] = _max_dispersion_real_part(float(c), float(kv), r0, v0, k_modes, tau=tau, alpha=alpha, ks=ks)
     return out
 
 
@@ -386,7 +407,7 @@ def plot_fig5_bifurcations(res: Dict[str, object]) -> plt.Figure:
         axes[0].plot(kv[osc], res["r_max"][osc], color="#16a34a", lw=1.8)
     axes[0].set_title(r"A  1D Hopf Bifurcation ($\eta_0 = 1, \gamma = 0.5$)", fontweight="bold")
     axes[0].set_xlabel(r"Gap-junction coupling $\kappa_v$")
-    axes[0].set_ylabel("Firing rate $R$ ($\\mathrm{ms}^{-1}$)\n[Fig. 5a: $\\approx 13\\times$ rescaled]")
+    axes[0].set_ylabel("Firing rate $R$ ($\\mathrm{ms}^{-1}$)\n[Fig. 5a: $15\\times$ rescaled to $\\tau R$]")
     axes[0].legend(frameon=False, fontsize=8.5)
     axes[0].grid(alpha=0.2)
 

@@ -139,7 +139,7 @@ nb::dict compute_features_impl(
 template <typename T>
 nb::dict compute_features_v2_impl(
     nb::ndarray<nb::numpy, const T, nb::ndim<4>, nb::c_contig> ts,
-    const std::vector<std::string> &names, const FeatureParams &params,
+    const std::vector<std::string> &names, nb::object params_obj,
     nb::object times_ms_obj) {
   const size_t n_outer_sz = ts.shape(0);
   const size_t n_space_sz = ts.shape(1);
@@ -160,22 +160,32 @@ nb::dict compute_features_v2_impl(
   std::vector<double> times_vec;
   if (!times_ms_obj.is_none()) {
     nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig> t_arr;
-    if (nb::try_cast(times_ms_obj, t_arr)) {
+    if (nb::try_cast(times_ms_obj, t_arr, /*convert=*/false)) {
       times_vec.assign(t_arr.data(), t_arr.data() + t_arr.size());
     } else {
-      auto np = nb::module_::import_("numpy");
-      nb::object c_arr =
-          np.attr("ascontiguousarray")(times_ms_obj, nb::arg("dtype") = "float64");
-      nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig> ca =
-          nb::cast<
-              nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig>>(
-              c_arr);
+      nb::object c_arr = ir::nb_detail::as_contig_real_fp_array(
+          times_ms_obj, "float64", "compute_features_v2");
+      nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig> ca;
+      if (!nb::try_cast(c_arr, ca, /*convert=*/false)) {
+        throw std::invalid_argument(
+            "compute_features_v2: times_ms must be a 1D real numeric array");
+      }
       times_vec.assign(ca.data(), ca.data() + ca.size());
     }
     if (times_vec.size() != n_time_sz) {
       throw std::invalid_argument(
           "compute_features_v2: times_ms length must match time axis");
     }
+  }
+
+  FeatureParams params;
+  const bool params_omitted = params_obj.is_none();
+  if (!params_omitted) {
+    params = nb::cast<FeatureParams>(params_obj);
+  }
+  if ((params_omitted || !params.fs_explicit) && times_vec.size() >= 2u) {
+    params.fs = ::tvb::detail::infer_fs_hz_from_times_ms_vec(
+        times_vec.data(), times_vec.size(), params.fs);
   }
 
   const T *ptr = ts.data();
@@ -567,7 +577,7 @@ nb::tuple apply_balloon_windkessel_batch_impl(
       k3 = 1.0 - epsilon;
     }
   }
-  if (!(tau > 0.0) || !std::isfinite(tau) || !(alpha > 0.0) ||
+  if (!(tau > 0.0) || !std::isfinite(tau) || !(alpha > 0.0 && alpha <= 1.0) ||
       !std::isfinite(alpha) || !(rho > 0.0 && rho < 1.0) ||
       !(v0 > 0.0 && v0 < 1.0) || !(kappa > 0.0) || !std::isfinite(kappa) ||
       !(gamma > 0.0) || !std::isfinite(gamma) || !std::isfinite(k1) ||
@@ -577,18 +587,32 @@ nb::tuple apply_balloon_windkessel_batch_impl(
         "apply_balloon_windkessel_batch: invalid Balloon-Windkessel parameter");
   }
 
+  if (nb::isinstance<nb::bool_>(neural_obj) ||
+      nb::isinstance<nb::str>(neural_obj) ||
+      nb::isinstance<nb::bytes>(neural_obj) ||
+      nb::isinstance<nb::bytearray>(neural_obj)) {
+    throw std::invalid_argument(
+        "apply_balloon_windkessel_batch: neural must be a real numeric array");
+  }
   auto np = nb::module_::import_("numpy");
-  nb::object arr_obj = np.attr("ascontiguousarray")(neural_obj);
-  const int ndim = nb::cast<int>(arr_obj.attr("ndim"));
+  nb::object raw_obj = np.attr("asarray")(neural_obj);
+  const std::string kind =
+      nb::cast<std::string>(raw_obj.attr("dtype").attr("kind"));
+  if (kind != "i" && kind != "u" && kind != "f") {
+    throw std::invalid_argument(
+        "apply_balloon_windkessel_batch: neural must have real numeric dtype");
+  }
+  const int ndim = nb::cast<int>(raw_obj.attr("ndim"));
   if (ndim != 2 && ndim != 3) {
     throw std::invalid_argument(
         "apply_balloon_windkessel_batch: neural must be 2D (T, N) or 3D (B, T, N)");
   }
-  const std::string dt_str = nb::cast<std::string>(arr_obj.attr("dtype").attr("name"));
+  const std::string dt_str =
+      nb::cast<std::string>(raw_obj.attr("dtype").attr("name"));
   const bool is_f32 = (dt_str == "float32");
-  if (!is_f32 && dt_str != "float64") {
-    arr_obj = np.attr("ascontiguousarray")(arr_obj, nb::arg("dtype") = "float64");
-  }
+  const char *target_dt = is_f32 ? "float32" : "float64";
+  nb::object arr_obj =
+      np.attr("ascontiguousarray")(raw_obj, nb::arg("dtype") = target_dt);
 
   size_t n_batch = 1u;
   size_t n_t = 0u;
@@ -860,11 +884,25 @@ void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
     return out;
   };
 
+  auto parse_feature_params_fs = [](nb::handle fs_h) -> double {
+    if (nb::isinstance<nb::bool_>(fs_h) || nb::isinstance<nb::str>(fs_h) ||
+        nb::isinstance<nb::bytes>(fs_h) ||
+        nb::isinstance<nb::bytearray>(fs_h) ||
+        PyComplex_Check(fs_h.ptr())) {
+      throw nb::type_error("FeatureParams: fs must be a real number");
+    }
+    double fs_val = 0.0;
+    if (!nb::try_cast<double>(fs_h, fs_val)) {
+      fs_val = nb::cast<double>(nb::builtins()["float"](fs_h));
+    }
+    return fs_val;
+  };
+
   nb::class_<tvb::FeatureParams>(m, "FeatureParams")
       .def(
           "__init__",
-          [parse_windows_ms](
-              tvb::FeatureParams *self, double fs, int bins, int order,
+          [parse_windows_ms, parse_feature_params_fs](
+              tvb::FeatureParams *self, nb::object fs, int bins, int order,
               bool has_band, double lo, double hi, double burn_in_ms,
               nb::object windows_ms, double peak_threshold,
               double peak_min_distance_ms, nb::object sc_tril,
@@ -872,9 +910,17 @@ void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
               int stft_hop_samples, double stft_f_max_hz,
               double fc_shrinkage, int welch_nperseg, int welch_noverlap,
               bool welch_log, double soft_peak_temp,
-              nb::object spatial_reduction, nb::object roi_indices) {
+              nb::object spatial_reduction, nb::object roi_indices,
+              nb::object fs_explicit) {
             tvb::FeatureParams tmp;
-            tmp.fs = fs;
+            if (!fs.is_none()) {
+              tmp.fs = parse_feature_params_fs(fs);
+              tmp.fs_explicit = true;
+            }
+            if (!fs_explicit.is_none()) {
+              tmp.fs_explicit =
+                  nb_detail::py_to_bool_safe(fs_explicit, "fs_explicit");
+            }
             tmp.bins = bins;
             tmp.order = order;
             tmp.has_band = has_band;
@@ -904,7 +950,7 @@ void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
             tvb::validate_feature_params(tmp);
             new (self) tvb::FeatureParams(std::move(tmp));
           },
-          nb::arg("fs") = 1.0, nb::arg("bins") = 20, nb::arg("order") = 4,
+          nb::arg("fs") = nb::none(), nb::arg("bins") = 20, nb::arg("order") = 4,
           nb::arg("has_band") = false, nb::arg("lo") = 0.0, nb::arg("hi") = 0.0,
           nb::arg("burn_in_ms") = 0.0, nb::arg("windows_ms") = nb::none(),
           nb::arg("peak_threshold") = 0.0,
@@ -918,8 +964,16 @@ void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
           nb::arg("welch_log") = false,
           nb::arg("soft_peak_temp") = 1.0,
           nb::arg("spatial_reduction") = nb::none(),
-          nb::arg("roi_indices") = nb::none())
-      .def_rw("fs", &tvb::FeatureParams::fs)
+          nb::arg("roi_indices") = nb::none(),
+          nb::arg("fs_explicit") = nb::none())
+      .def_prop_rw(
+          "fs",
+          [](const tvb::FeatureParams &p) { return p.fs; },
+          [parse_feature_params_fs](tvb::FeatureParams &p, nb::handle v) {
+            p.fs = parse_feature_params_fs(v);
+            p.fs_explicit = true;
+          })
+      .def_rw("fs_explicit", &tvb::FeatureParams::fs_explicit)
       .def_rw("bins", &tvb::FeatureParams::bins)
       .def_rw("order", &tvb::FeatureParams::order)
       .def_rw("has_band", &tvb::FeatureParams::has_band)
@@ -1044,8 +1098,46 @@ void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
             };
 
             auto py_to_double = [](nb::handle h) -> double {
+              if (nb::isinstance<nb::bool_>(h) || nb::isinstance<nb::str>(h) ||
+                  nb::isinstance<nb::bytes>(h) ||
+                  nb::isinstance<nb::bytearray>(h) ||
+                  PyComplex_Check(h.ptr())) {
+                throw std::invalid_argument(
+                    "FeatureParams.from_options: expected real number, not "
+                    "bool/str/bytes/complex");
+              }
+              if (PyObject *raw_dt = PyObject_GetAttrString(h.ptr(), "dtype")) {
+                nb::object dt_obj = nb::steal<nb::object>(raw_dt);
+                if (PyObject *raw_kind =
+                        PyObject_GetAttrString(dt_obj.ptr(), "kind")) {
+                  nb::object kind_obj = nb::steal<nb::object>(raw_kind);
+                  std::string kind;
+                  if (!nb::try_cast<std::string>(kind_obj, kind) ||
+                      (kind != "i" && kind != "u" && kind != "f")) {
+                    throw std::invalid_argument(
+                        "FeatureParams.from_options: expected real numeric "
+                        "scalar");
+                  }
+                } else {
+                  PyErr_Clear();
+                }
+                if (PyObject *raw_ndim =
+                        PyObject_GetAttrString(h.ptr(), "ndim")) {
+                  nb::object ndim_obj = nb::steal<nb::object>(raw_ndim);
+                  int nd = 0;
+                  if (nb::try_cast<int>(ndim_obj, nd) && nd != 0) {
+                    throw std::invalid_argument(
+                        "FeatureParams.from_options: expected scalar number, "
+                        "not array");
+                  }
+                } else {
+                  PyErr_Clear();
+                }
+              } else {
+                PyErr_Clear();
+              }
               double v = 0.0;
-              if (!nb::isinstance<nb::bool_>(h) && nb::try_cast<double>(h, v)) {
+              if (nb::try_cast<double>(h, v)) {
                 return v;
               }
               nb::object float_fn = nb::builtins()["float"];
@@ -1053,20 +1145,96 @@ void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
             };
 
             auto py_to_int = [](nb::handle h) -> int {
-              int v = 0;
-              if (!nb::isinstance<nb::bool_>(h) && nb::try_cast<int>(h, v)) {
-                return v;
+              if (nb::isinstance<nb::bool_>(h) || nb::isinstance<nb::str>(h) ||
+                  nb::isinstance<nb::bytes>(h) ||
+                  nb::isinstance<nb::bytearray>(h) ||
+                  PyComplex_Check(h.ptr())) {
+                throw std::invalid_argument(
+                    "FeatureParams.from_options: expected integer, not "
+                    "bool/str/bytes/complex");
               }
-              nb::object int_fn = nb::builtins()["int"];
-              return nb::cast<int>(int_fn(h));
+              if (PyObject *raw_dt = PyObject_GetAttrString(h.ptr(), "dtype")) {
+                nb::object dt_obj = nb::steal<nb::object>(raw_dt);
+                if (PyObject *raw_kind =
+                        PyObject_GetAttrString(dt_obj.ptr(), "kind")) {
+                  nb::object kind_obj = nb::steal<nb::object>(raw_kind);
+                  std::string kind;
+                  if (!nb::try_cast<std::string>(kind_obj, kind) ||
+                      (kind != "i" && kind != "u")) {
+                    throw std::invalid_argument(
+                        "FeatureParams.from_options: expected integer scalar");
+                  }
+                } else {
+                  PyErr_Clear();
+                }
+                if (PyObject *raw_ndim =
+                        PyObject_GetAttrString(h.ptr(), "ndim")) {
+                  nb::object ndim_obj = nb::steal<nb::object>(raw_ndim);
+                  int nd = 0;
+                  if (nb::try_cast<int>(ndim_obj, nd) && nd != 0) {
+                    throw std::invalid_argument(
+                        "FeatureParams.from_options: expected scalar integer, "
+                        "not array");
+                  }
+                } else {
+                  PyErr_Clear();
+                }
+              } else {
+                PyErr_Clear();
+              }
+              if (!PyIndex_Check(h.ptr())) {
+                throw std::invalid_argument(
+                    "FeatureParams.from_options: expected integer, got "
+                    "non-integer");
+              }
+              PyObject *idx_obj = PyNumber_Index(h.ptr());
+              if (idx_obj == nullptr) {
+                throw nb::python_error();
+              }
+              nb::object idx = nb::steal<nb::object>(idx_obj);
+              int64_t v = 0;
+              if (!nb::try_cast<int64_t>(idx, v) ||
+                  v < std::numeric_limits<int>::min() ||
+                  v > std::numeric_limits<int>::max()) {
+                throw std::out_of_range(
+                    "FeatureParams.from_options: integer value out of range");
+              }
+              return static_cast<int>(v);
             };
 
             auto py_to_bool = [](nb::handle h) -> bool {
-              bool v = false;
-              if (nb::try_cast<bool>(h, v)) return v;
-              const int r = PyObject_IsTrue(h.ptr());
-              if (r < 0) throw nb::python_error();
-              return r != 0;
+              if (nb::isinstance<nb::bool_>(h)) {
+                return nb::cast<bool>(h);
+              }
+              if (PyObject *raw_dt = PyObject_GetAttrString(h.ptr(), "dtype")) {
+                nb::object dt_obj = nb::steal<nb::object>(raw_dt);
+                if (PyObject *raw_kind =
+                        PyObject_GetAttrString(dt_obj.ptr(), "kind")) {
+                  nb::object kind_obj = nb::steal<nb::object>(raw_kind);
+                  std::string kind;
+                  int nd = 0;
+                  bool has_nd = false;
+                  if (PyObject *raw_ndim =
+                          PyObject_GetAttrString(h.ptr(), "ndim")) {
+                    nb::object ndim_obj = nb::steal<nb::object>(raw_ndim);
+                    has_nd = nb::try_cast<int>(ndim_obj, nd);
+                  } else {
+                    PyErr_Clear();
+                  }
+                  if (nb::try_cast<std::string>(kind_obj, kind) &&
+                      kind == "b" && (!has_nd || nd == 0)) {
+                    const int r = PyObject_IsTrue(h.ptr());
+                    if (r < 0) throw nb::python_error();
+                    return r != 0;
+                  }
+                } else {
+                  PyErr_Clear();
+                }
+              } else {
+                PyErr_Clear();
+              }
+              throw std::invalid_argument(
+                  "FeatureParams.from_options: expected bool value");
             };
 
             auto numeric_equal = [](double a, double b) -> bool {
@@ -1283,6 +1451,7 @@ void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
                       "constructing FeatureParams)");
                 }
                 tmp.fs = sole_fs;
+                tmp.fs_explicit = true;
               } else {
                 const double fs_val = py_to_double(fs_raw);
                 if (needs_fs && (!std::isfinite(fs_val) || fs_val <= 0.0)) {
@@ -1291,6 +1460,7 @@ void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
                       "features");
                 }
                 tmp.fs = fs_val;
+                tmp.fs_explicit = true;
               }
             }
 
@@ -1467,6 +1637,11 @@ void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
             }
             if (tv.total_elems > 0u) {
               e.times_ms = tv.ptr;
+              if ((fp_obj.is_none() || !e.params.fs_explicit) &&
+                  e.times_shared && tv.total_elems >= 2u) {
+                e.params.fs = ::tvb::detail::infer_fs_hz_from_times_ms_vec(
+                    tv.ptr, tv.total_elems, e.params.fs);
+              }
               time_views.push_back(std::move(tv));
             }
           }
@@ -1529,21 +1704,59 @@ void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
   // Registered after `tvb::FeatureParams` is in nanobind's type registry so the
   // default argument converts cleanly.
   parent.def("compute_features_v2", &::tvb::compute_features_v2_impl<float>,
-             nb::arg("ts"), nb::arg("names"),
-             nb::arg("params") = ::tvb::FeatureParams{},
+             nb::arg("ts"), nb::arg("names"), nb::arg("params") = nb::none(),
              nb::arg("times_ms") = nb::none());
   parent.def("compute_features_v2", &::tvb::compute_features_v2_impl<double>,
-             nb::arg("ts"), nb::arg("names"),
-             nb::arg("params") = ::tvb::FeatureParams{},
+             nb::arg("ts"), nb::arg("names"), nb::arg("params") = nb::none(),
              nb::arg("times_ms") = nb::none());
 
   parent.def(
       "kaspar_schuster_lz76",
       [](nb::object arr_obj) -> nb::object {
+        if (nb::isinstance<nb::bool_>(arr_obj) ||
+            nb::isinstance<nb::str>(arr_obj) ||
+            nb::isinstance<nb::bytes>(arr_obj) ||
+            nb::isinstance<nb::bytearray>(arr_obj)) {
+          throw std::invalid_argument(
+              "kaspar_schuster_lz76: expected 1D or 2D uint8/bool/integer array");
+        }
         auto np = nb::module_::import_("numpy");
+        nb::object raw = np.attr("asarray")(arr_obj);
+        nb::object dt_obj = raw.attr("dtype");
+        const std::string kind = nb::cast<std::string>(dt_obj.attr("kind"));
+        if (kind != "u" && kind != "i" && kind != "b") {
+          throw std::invalid_argument(
+              "kaspar_schuster_lz76: expected uint8/bool/integer array, got " +
+              nb::cast<std::string>(dt_obj.attr("name")));
+        }
+        const int ndim = nb::cast<int>(raw.attr("ndim"));
+        if (ndim != 1 && ndim != 2) {
+          throw std::invalid_argument(
+              "kaspar_schuster_lz76: expected 1D uint8 or 2D (T, C) uint8 array");
+        }
+        const size_t size = nb::cast<size_t>(raw.attr("size"));
+        const size_t itemsize = nb::cast<size_t>(dt_obj.attr("itemsize"));
+        if (size > 0u && (kind == "i" || (kind == "u" && itemsize > 1u))) {
+          if (kind == "i") {
+            const int64_t mn =
+                nb::cast<int64_t>(raw.attr("min")().attr("item")());
+            const int64_t mx =
+                nb::cast<int64_t>(raw.attr("max")().attr("item")());
+            if (mn < 0 || mx > 255) {
+              throw std::invalid_argument(
+                  "kaspar_schuster_lz76: integer values must lie in [0, 255]");
+            }
+          } else {
+            const uint64_t mx =
+                nb::cast<uint64_t>(raw.attr("max")().attr("item")());
+            if (mx > 255u) {
+              throw std::invalid_argument(
+                  "kaspar_schuster_lz76: integer values must lie in [0, 255]");
+            }
+          }
+        }
         nb::object c_obj =
-            np.attr("ascontiguousarray")(arr_obj, nb::arg("dtype") = "uint8");
-        const int ndim = nb::cast<int>(c_obj.attr("ndim"));
+            np.attr("ascontiguousarray")(raw, nb::arg("dtype") = "uint8");
         if (ndim == 1) {
           auto a1 = nb::cast<
               nb::ndarray<nb::numpy, const uint8_t, nb::ndim<1>, nb::c_contig>>(

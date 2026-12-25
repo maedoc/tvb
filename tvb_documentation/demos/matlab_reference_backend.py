@@ -21,7 +21,7 @@
 # **What this notebook demonstrates**
 #
 # 1. Generating a clean, model-named `.m` function (`cortex_mpr_thalamus_g2d_sim.m`) for a two-subnetwork cortex $\leftrightarrow$ thalamus Mosaic simulation with conduction delays, a pulse stimulus, global `TemporalAverage`, and a local `Raw` recorder.
-# 2. Choosing stochastic RNG style: compact native `randn` by default (`numpy_rng=False`) versus `numpy_rng=True` (or `rng_mode="philox"`) when exact draw-for-draw parity against NumPy/C++ is required.
+# 2. Choosing stochastic RNG style: compact native `randn` by default (`numpy_rng=False`) versus `numpy_rng=True` (combining with `Simulator(..., rng_mode="philox")` when Philox counter-based streams are desired) for exact draw-for-draw parity against NumPy/C++.
 # 3. Saving a portable `.m` + `*_data.mat` pair, executing it live in GNU Octave, and auditing 3-way numerical parity (`Octave float64` vs `NumPy float64` vs `C++ float32`) via `MatlabRefBackend().compare(...)`.
 # 4. Repeating the workflow on a classic `tvb.simulator.simulator.Simulator` (`JansenRit` delayed ring).
 
@@ -121,7 +121,7 @@ print("\n".join(preview_lines[:45]))
 # %% [markdown]
 # ## 2. Default builtin `randn` vs opt-in `numpy_rng=True` for stochastic models
 #
-# By default (`numpy_rng=False`), stochastic scripts use MATLAB/Octave's concise builtin `randn` (seeded via `rng(seed)` / `randn('state', seed)`), avoiding ~90 lines of inline MT19937 boilerplate. Pass `numpy_rng=True` (or use `rng_mode="philox"`) whenever you need exact draw-for-draw numerical parity with NumPy or C++.
+# By default (`numpy_rng=False`), stochastic scripts use MATLAB/Octave's concise builtin `randn` (seeded via `rng(seed)` / `randn('state', seed)`), avoiding ~90 lines of inline MT19937 boilerplate. Pass `numpy_rng=True` to `to_matlab()` (and optionally set `rng_mode="philox"` on the `Simulator(...)` constructor, not on `to_matlab()`) whenever you need exact draw-for-draw numerical parity with NumPy or C++.
 
 # %%
 sn_stoch = Subnetwork(

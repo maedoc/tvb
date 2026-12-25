@@ -72,7 +72,7 @@ class NpBackend(MakoUtilMix):
             exec(source, globals_)
         except Exception as exc:
             if not print_source:
-                print(self._insert_line_numbers(source))
+                print(self.insert_line_numbers(source))
             raise exc
         fns = [globals_[n] for n in name.split(',')]
         return fns[0] if len(fns)==1 else fns
@@ -119,7 +119,17 @@ class NpBackend(MakoUtilMix):
         # surface
         if sim.surface is not None:
             raise NotImplementedError("Surface simulation not supported.")
-        # stimulus evaluated outside the backend, no restrictions
+        # stimulus
+        if sim.stimulus is not None:
+            raise NotImplementedError("Stimulus is not supported by NpBackend/NbBackend.")
+        # colored OU noise
+        noise = getattr(sim.integrator, "noise", None)
+        if noise is not None:
+            ntau = float(np.asarray(getattr(noise, "ntau", 0.0), dtype=float).ravel()[0])
+            if ntau > 0.0:
+                raise NotImplementedError(
+                    f"Colored OU noise (ntau={ntau}) is not supported by NpBackend/NbBackend."
+                )
 
     def run_sim(self, sim, nstep=None, simulation_length=None, print_source=False):
         assert nstep is not None or simulation_length is not None or sim.simulation_length is not None
@@ -134,15 +144,18 @@ class NpBackend(MakoUtilMix):
         buf = sim.history.buffer[..., 0]
         horizon = sim.connectivity.horizon
         hist_order = (sim.current_step - np.arange(horizon)) % horizon
-        rbuf = buf[hist_order]
-        state = np.transpose(rbuf, (1, 0, 2)).astype('f')
+        rbuf = buf[hist_order]  # (horizon, len(cvar), n_node)
+        cur_state = np.asarray(sim.current_state[..., 0], dtype=np.float32)  # (n_svar, n_node)
+        n_svar, n_node = cur_state.shape
+        state = np.broadcast_to(cur_state[:, None, :], (n_svar, horizon, n_node)).copy()
+        cvar_idx = np.atleast_1d(np.asarray(sim.model.cvar, dtype=int))
+        state[cvar_idx] = np.transpose(rbuf, (1, 0, 2)).astype(np.float32)
         t = np.arange(sim.current_step + 1, sim.current_step + nstep + 1) * sim.integrator.dt
 
         template = '<%include file="np-sim.py.mako"/>'
         content = dict(sim=sim, np=np, nstep=nstep)
         kernel = self.build_py_func(template, content, print_source=print_source)
         dX = state.copy()
-        n_svar, _, n_node = state.shape
         state = state.reshape((n_svar, sim.connectivity.horizon, n_node))
 
         weights = sim.connectivity.weights.copy()
@@ -150,15 +163,21 @@ class NpBackend(MakoUtilMix):
 
         parmat = sim.model.spatial_parameter_matrix
         args = state, weights, yh, parmat
-        if isinstance(sim.integrator, integrators.IntegratorStochastic):
-            np.random.seed(sim.integrator.noise.noise_seed) 
-            if len(sim.integrator.noise.nsig.shape) > 1:
-                nsig = sim.integrator.noise.nsig[:,0] # no modes for now
-            else:
-                nsig = sim.integrator.noise.nsig
-            args = args + (nsig,)
-        if sim.connectivity.has_delays:
-            args = args + (sim.connectivity.delay_indices,)
-        kernel(*args)
+        is_stoch = isinstance(sim.integrator, integrators.IntegratorStochastic)
+        rng_state = np.random.get_state() if is_stoch else None
+        try:
+            if is_stoch:
+                np.random.seed(sim.integrator.noise.noise_seed)
+                if len(sim.integrator.noise.nsig.shape) > 1:
+                    nsig = sim.integrator.noise.nsig[:, 0]  # no modes for now
+                else:
+                    nsig = sim.integrator.noise.nsig
+                args = args + (nsig,)
+            if sim.connectivity.has_delays:
+                args = args + (sim.connectivity.delay_indices,)
+            kernel(*args)
+        finally:
+            if rng_state is not None:
+                np.random.set_state(rng_state)
 
         return (t, yh), 

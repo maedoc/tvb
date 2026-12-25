@@ -192,7 +192,17 @@ class HasTraits(object):
 
     gid = Attr(field_type=uuid.UUID)
 
-    TYPES_TO_DEEPCOPY = (RandomState, csc_matrix, spmatrix, list, tuple)
+    TYPES_TO_DEEPCOPY = (
+        RandomState,
+        numpy.random.Generator,
+        csc_matrix,
+        spmatrix,
+        numpy.ndarray,
+        list,
+        tuple,
+        dict,
+        set,
+    ) + ((__import__("scipy.sparse", fromlist=["sparray"]).sparray,) if hasattr(__import__("scipy.sparse", fromlist=["sparray"]), "sparray") else ())
 
     def __init__(self, **kwargs):
         """
@@ -314,23 +324,47 @@ class HasTraits(object):
                 ret[aname] = 'unavailable'
         return ret
 
-    def __deepcopy__(self, memodict={}):
+    def __deepcopy__(self, memodict=None):
         """
-        Method for deep copying a HasTraits object correctly, event when its attributes are of type HasTraits as well.
+        Method for deep copying a HasTraits object correctly, even when its attributes are of type HasTraits as well.
         """
+        if memodict is None:
+            memodict = {}
+        obj_id = id(self)
+        if obj_id in memodict:
+            return memodict[obj_id]
         cls = type(self)
         copied = cls()
+        memodict[obj_id] = copied
+        orig_title = getattr(self, "title", None)
+        orig_gid = getattr(self, "gid", None)
+        orig_auto_title = "{} gid: {}".format(cls.__name__, orig_gid)
+        decl = set(cls.declarative_attrs)
         for k in cls.declarative_attrs:
-            attr = getattr(self, k)
+            if k not in self.__dict__:
+                continue
+            attr = self.__dict__[k]
             if isinstance(attr, (HasTraits, self.TYPES_TO_DEEPCOPY)):
-                attr = copy.deepcopy(attr)
+                attr = copy.deepcopy(attr, memodict)
             try:
                 setattr(copied, k, attr)
             except TraitFinalAttributeError:
-                pass
-        # set title on copy with same gid as the original after deepcopy finishes
-        # (because when 'copied' is created it has a random gid and the title is set with that random gid)
-        copied.set_title()
+                copied.__dict__[k] = attr
+        # Preserve non-declarative configured state (e.g., tags, _interim_stock,
+        # Aik, _E, history, current_step, current_state, _aa_state).
+        for k, v in self.__dict__.items():
+            if k in decl or k in ("log", "title", "__weakref__"):
+                continue
+            if isinstance(v, (HasTraits, self.TYPES_TO_DEEPCOPY)) or not callable(v):
+                try:
+                    copied.__dict__[k] = copy.deepcopy(v, memodict)
+                except TypeError:
+                    copied.__dict__[k] = v
+        # Only regenerate title when the original used the auto-generated gid title
+        if orig_title is None or orig_title == orig_auto_title:
+            copied.set_title()
+        else:
+            copied.title = copy.deepcopy(orig_title, memodict)
         return copied
 
     def duplicate(self):

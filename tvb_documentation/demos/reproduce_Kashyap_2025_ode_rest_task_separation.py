@@ -23,7 +23,7 @@
 #
 # **Open Data Citation**: Because raw Human Connectome Project (HCP) scans are under restricted access, this demo streams and Desikan–Killiany (84-region; Desikan et al., 2006) parcellates open-access **OpenNeuro `ds002790` (AOMIC-PIOP2)** fMRI data (Snoek et al., 2021), paired with the normative DK-84 structural connectome (EBRAINS DOI: [10.25493/7T29-SSP](https://doi.org/10.25493/7T29-SSP)).
 #
-# > **Data-Scale & Preprocessing Caveat**: Kashyap et al. (2025) trained group ODEs on `N = 447` Rest and `N = 1,013–1,032` Task HCP scans sampled at `TR = 0.72 s` and differentiated with spectral derivatives. Here we run the same native TVB workflow on a compact **6-subject** OpenNeuro subset (`sub-0001`–`sub-0006` × Rest, WM, Stop-Signal) at **`TR = 2.0 s`**, bandpass-filtered `[0.008, 0.12] Hz`, z-scored and clipped to `[-3, 3]`, and differentiated via `estimate_time_derivatives(..., order=4)`. Paper Methods approximate the SPM HRF decay as **`-0.22`** (this demo selects **`0.21`** from its discrete grid `[0.08, 0.14, 0.21, 0.30, 0.40]`). **Paper Figs. 3–4** (large-cohort HCP localization maps) are omitted due to `N = 6`.
+# > **Data-Scale & Preprocessing Caveat**: Kashyap et al. (2025) trained group ODEs on `N = 447` Rest and `N = 1,013–1,032` Task HCP scans sampled at `TR = 0.72 s` and differentiated with spectral derivatives. Here we run the same native TVB workflow on a compact **6-subject** OpenNeuro subset (`sub-0001`–`sub-0006` × Rest, WM, Stop-Signal) at **`TR = 2.0 s`**, bandpass-filtered `[0.008, 0.12] Hz`, z-scored and clipped to `[-3, 3]`, and differentiated via `estimate_time_derivatives(..., order=4)`. Paper Methods approximate the SPM HRF decay as **`-0.22`** and paper Fig. 5A (p. 14) itself selects **`-0.21`** (matching this demo's grid choice `0.21` from `[0.08, 0.14, 0.21, 0.30, 0.40]`). **Paper Figs. 3–4** (large-cohort HCP localization maps) are omitted due to `N = 6`.
 #
 # ## Additional References
 # - Brunton, S. L., Proctor, J. L., & Kutz, J. N. (2016). *PNAS*, 113(15), 3932–3937.
@@ -85,7 +85,7 @@ print(f"SindyBoldNetworkExpr C++ ExprVm parity max |Δ| = {diff:.2e}")
 # %% [markdown]
 # ## 3. Fit Fixed-SC Baseline & Constrained Ridge SINDy (Paper Fig. 1A–G)
 #
-# We fit both the scalar-gain fixed-SC BNM baseline (`FitProblem` + `AdamWOptimizer`) and constrained ridge SINDy models (`λ = 0.21 s⁻¹`, uniform ridge `α = 350.0` across `p = 1..5`) on `sub-0001`–`sub-0004`, then evaluate out-of-sample on held-out `sub-0005` and `sub-0006`.
+# We fit both the scalar-gain fixed-SC BNM baseline (`FitProblem` + `AdamWOptimizer`) and constrained ridge SINDy models (`λ = 0.21 s⁻¹`, uniform diagonal-free ridge `α = 120.0` across `p = 1..5`) on `sub-0001`–`sub-0004`, then evaluate out-of-sample on held-out `sub-0005` and `sub-0006`.
 #
 # > **Out-of-sample `R²` vs. Pearson `r` disclosure:** While SINDy lifts held-out **Pearson `r`** above the fixed-SC baseline, **cubic `SINDy (p = 3)` yields a *negative* held-out `R²`** (`R² < 0`, exact values printed below for both `p = 1` and `p = 3`) because unregularized `x³` terms overshoot extreme spikes at `|x| ∈ [2, 3]` with `N = 4` training subjects (visible in Fig. 4d), whereas **linear `SINDy (p = 1)`** achieves higher derivative `r` and less variance overshoot. Every panel title in Fig. 1 explicitly notes its polynomial order (`p = 1`, `p = 3`, or `p = 1..5`).
 
@@ -122,7 +122,7 @@ plt.show()
 # %% [markdown]
 # ## 5. Cross-Condition Specificity & Single-Trial RT Separation (Paper Figs. 2B–D & 7B)
 #
-# Separate ODEs trained on Rest, WM, and Stop-Signal (`α = 350.0` standardized across all analyses, including LOSO trials) are cross-evaluated on held-out scans (Fig. 7B). Under strict leave-one-subject-out (LOSO) evaluation, both the peak ROI (Panel b) and the top-15 `(t, roi)` indices (Panel c) are selected strictly from the **unseparated** signal to prevent double-dipping.
+# Separate ODEs trained on Rest, WM, and Stop-Signal (`α = 120.0` diagonal-free standardized across all analyses, including LOSO trials) are cross-evaluated on held-out scans (Fig. 7B). Under strict leave-one-subject-out (LOSO) evaluation, both the peak ROI (Panel b) and the top-15 `(t, roi)` indices (Panel c) are selected strictly from the **unseparated** signal to prevent double-dipping.
 
 # %%
 res3 = k25.run_fig3_rest_task_separation_and_rt(data, runs)
@@ -174,5 +174,5 @@ plt.show()
 # ## Key Takeaways
 # - **Derivative `r` improves, but cubic `R²` is negative at `N = 4`**: moving from a scalar-gain fixed-SC BNM to constrained SINDy (`SindyBoldNetworkExpr`) raises held-out **Pearson `r`**, yet **`SINDy (p = 3)` yields negative out-of-sample `R²`** (exact value printed in Section 3) because cubic `x³` terms overshoot spikes at `|x| ∈ [2, 3]`, whereas linear `SINDy (p = 1)` avoids that overshoot.
 # - **Emergent HRFs & finite-sample limits**: `λ ≈ 0.21 s⁻¹` (paper Methods: `-0.22`) yields smooth decaying impulse responses without a multi-state post-stimulus undershoot; polynomial orders `p ≥ 3` overfit at `N = 4` training subjects.
-# - **Honest finite-cohort separation (harmonized `α = 350.0`)**: evaluating on fixed unseparated top-15 indices removes double-dipping; on `N = 6` subjects neither `StopSig` diagonal dominance nor uniform ACM superiority holds across tasks.
-# - **`NeuralODE` bonus (matched `xi_p1[0]` coupling)**: improves held-out derivative `r` and whole-brain FC `r` relative to `SINDy (p = 1)`, while `tanh` saturation + MSE training causes pronounced derivative amplitude shrinkage (`std_ratio` printed above alongside `R²` and `RMSE`).
+# - **Honest finite-cohort separation (harmonized diagonal-free `α = 120.0`, full Eq. 7 `-λx`)**: excluding self-coupling columns before the ridge solve improves held-out `R²`/`r`, and including `-λx` in `d_rest`/`d_task` keeps `(c1, c2)` evaluation faithful to Eq. (7) (canceling on ACM `c1 + c2 = 0`). At `N = 6`, `ACM` does **not** beat `Unsep` in either `WM` (`0.276 < 0.290`) or `SS` (`0.052 < 0.080`), reversing Paper Fig. 2C; in the cross-condition matrix (`Rest=0.350/0.350, WM=0.312/0.312, StopSig=0.262/0.367`), `StopSig` beats `WM` **column-wise** on held-out `StopSig` (`0.262 > 0.257`), while the `StopSig`-trained ODE scores `0.367` on `Rest`. Evaluating on fixed unseparated top-15 indices removes double-dipping.
+# - **`NeuralODE` bonus (matched `xi_p1[0]` coupling)**: slightly improves held-out derivative `r` (`0.462` vs. `0.455`) and `R²` (`0.146` vs. `0.110`) relative to `SINDy (p = 1)`, while whole-brain FC `r` is slightly **lower** (`0.638` vs. `0.691`); `tanh` saturation + MSE training also causes pronounced derivative amplitude shrinkage (`std_ratio = 0.52x`).

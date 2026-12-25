@@ -56,6 +56,7 @@ import dataclasses
 import difflib
 import os
 import platform
+import re
 import sys
 import time
 import warnings
@@ -233,7 +234,10 @@ def _raise_sweep_param_hint(exc: ValueError, target: Any, monitors=None) -> None
     )
     if target is None or not any(tok in err_l for tok in tokens):
         raise exc
-    opts = available_sweep_params(target, monitors=monitors)
+    try:
+        opts = available_sweep_params(target, monitors=monitors)
+    except Exception:
+        raise exc
     if hasattr(opts, "pretty"):
         msg = f"{exc}\nAvailable parameters:\n{opts.pretty()}"
     else:
@@ -354,6 +358,16 @@ def _check_sweep_kwarg_typos(sweeps: Mapping[str, Any]) -> None:
             raise TypeError(f"Unknown sweep kwarg {key!r}. Did you mean '{sug}'?")
 
 
+def _validate_uint64_seed(value, name: str) -> int:
+    """Validate a single non-negative integer seed within uint64 range."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"'{name}=' entries must be non-negative integers, got {type(value).__name__}: {value!r}.")
+    ival = int(value)
+    if ival < 0 or ival >= (1 << 64):
+        raise ValueError(f"'{name}=' entries must be in [0, 2**64 - 1], got {ival}.")
+    return ival
+
+
 def _resolve_seed_axis(seeds, n_seeds, seed, noise_seeds):
     """Validate and materialize ``seeds=`` / ``n_seeds=`` replicate axis."""
     if seeds is not None and n_seeds is not None:
@@ -361,16 +375,23 @@ def _resolve_seed_axis(seeds, n_seeds, seed, noise_seeds):
     if (seeds is not None or n_seeds is not None) and noise_seeds is not None:
         raise ValueError("'seeds='/'n_seeds=' cannot be combined with 'noise_seeds='.")
     if seeds is not None:
-        arr = np.asarray(list(seeds), dtype=np.int64).ravel()
-        if arr.size == 0:
+        raw = list(seeds)
+        if not raw:
             raise ValueError("'seeds=' must be non-empty.")
-        return arr, True
+        vals = [_validate_uint64_seed(s, "seeds") for s in raw]
+        return np.asarray(vals, dtype=np.uint64), True
     if n_seeds is not None:
+        if isinstance(n_seeds, (bool, np.bool_)) or not isinstance(n_seeds, (int, np.integer)):
+            raise TypeError(f"'n_seeds=' must be a positive integer, got {type(n_seeds).__name__}: {n_seeds!r}.")
         count = int(n_seeds)
         if count <= 0:
             raise ValueError(f"'n_seeds=' must be positive, got {count}.")
-        base = 0 if seed is None else int(seed)
-        return np.arange(base, base + count, dtype=np.int64), True
+        base = 0 if seed is None else _validate_uint64_seed(seed, "seed")
+        if base + count > (1 << 64):
+            raise ValueError(
+                f"'seed=' ({base}) + 'n_seeds=' ({count}) exceeds uint64 range [0, 2**64 - 1]."
+            )
+        return np.uint64(base) + np.arange(count, dtype=np.uint64), True
     return None, False
 
 
@@ -388,7 +409,10 @@ def _cross_params_with_seeds(param_map, grid_shape, grid_axes, eff_seeds, *, gri
         new_axes = dict(grid_axes or {})
         new_axes["seed"] = eff_seeds.copy()
         return new_map, eff_n_sweep, row_seeds, new_shape, new_axes
-    return new_map, eff_n_sweep, row_seeds, (n_param_rows, n_s), {"seed": eff_seeds.copy()}
+    return new_map, eff_n_sweep, row_seeds, (n_param_rows, n_s), {
+        "param_row": np.arange(n_param_rows, dtype=np.int64),
+        "seed": eff_seeds.copy(),
+    }
 
 
 def _apply_derived_params(param_map: dict, n_sweep: int, derived) -> dict:
@@ -518,34 +542,73 @@ def _split_projection_monitors(monitors):
     return base_mons, proj_mons
 
 
+def _slice_warmup_ics(initial_states):
+    """Slice 4-D batched initial_states to ``[:1]`` for single-row warmup runs."""
+    if initial_states is None:
+        return None
+    if isinstance(initial_states, np.ndarray):
+        return initial_states[:1] if initial_states.ndim == 4 else initial_states
+    if isinstance(initial_states, Mapping):
+        return {
+            k: (np.asarray(v)[:1] if (v is not None and np.asarray(v).ndim == 4) else v)
+            for k, v in initial_states.items()
+        }
+    if isinstance(initial_states, (list, tuple)):
+        sliced = [
+            (np.asarray(a)[:1] if (a is not None and np.asarray(a).ndim == 4) else a)
+            for a in initial_states
+        ]
+        return type(initial_states)(sliced)
+    return initial_states
+
+
+def _store_classic_projection_outputs(res: SweepResult, eff_monitors, mon_outputs: list) -> None:
+    from tvb.simulator.monitors import EEG, MEG, iEEG, Projection
+
+    if not eff_monitors or not mon_outputs:
+        return
+    proj_traces: dict = {}
+    proj_times: dict = {}
+    for mon, pair in zip(eff_monitors, mon_outputs):
+        if not isinstance(mon, Projection):
+            continue
+        t_arr = np.asarray(pair[0], dtype=np.float64)
+        d_arr = np.asarray(pair[1], dtype=np.float32)
+        if isinstance(mon, EEG):
+            base_key = "eeg"
+        elif isinstance(mon, MEG):
+            base_key = "meg"
+        elif isinstance(mon, iEEG):
+            base_key = "ieeg"
+        else:
+            base_key = type(mon).__name__.lower()
+        key = base_key
+        if key in proj_traces:
+            idx = 1
+            while f"{base_key}_{idx}" in proj_traces:
+                idx += 1
+            key = f"{base_key}_{idx}"
+        proj_traces[key] = d_arr
+        proj_times[key] = t_arr
+        if isinstance(mon, EEG) and res.eeg is None:
+            res.eeg = d_arr
+        elif isinstance(mon, MEG) and res.meg is None:
+            res.meg = d_arr
+        elif isinstance(mon, iEEG) and res.seeg is None:
+            res.seeg = d_arr
+    if proj_traces:
+        res.projection_traces = proj_traces
+        res.projection_times = proj_times
+
+
 def _project_sweep_traces(res: SweepResult, proj_mons: list, dt_ms: float) -> None:
     if not proj_mons or res.merged_tavg is None:
         return
-    from tvb.simulator.monitors import EEG, MEG, iEEG
-
-    traces = np.asarray(res.merged_tavg, dtype=np.float32)  # (S, T, V, N, M)
-    if traces.ndim < 4:
-        return
-    res.projection_traces = {}
-    for mon in proj_mons:
-        gain = getattr(mon, "_gain", None)
-        if gain is None and getattr(mon, "projection", None) is not None:
-            gain = getattr(mon.projection, "gain", None)
-        if gain is None:
-            continue
-        gain_arr = np.asarray(gain, dtype=np.float32)
-        if gain_arr.ndim != 2 or gain_arr.shape[1] != traces.shape[3]:
-            continue
-        # (S, T, V, N, M) -> (S, T, V, sensors, M)
-        proj = np.einsum("cn,stvnm->stvcm", gain_arr, traces, optimize=True)
-        key = type(mon).__name__.lower()
-        res.projection_traces[key] = proj
-        if isinstance(mon, EEG):
-            res.eeg = proj
-        elif isinstance(mon, MEG):
-            res.meg = proj
-        elif isinstance(mon, iEEG):
-            res.seeg = proj
+    raise NotImplementedError(
+        "Legacy raw einsum projection fallback is disabled; pass EEG/MEG/iEEG monitors "
+        "directly to sweep() so C++ ProjectionMon applies obsnoise, reference, VOI, "
+        "usable mask, and period accurately."
+    )
 
 
 def _trim_stream_by_times(times, data, t_cut: float):
@@ -678,6 +741,41 @@ def _has_nonempty_secondary_stream(res: SweepResult) -> bool:
     return bool(mon_outs and any(isinstance(e, (tuple, list)) and len(e) == 2 and np.asarray(e[0]).size > 0 for e in mon_outs))
 
 
+_PROJ_KEY_RE = re.compile(r"^(eeg|meg|ieeg)(?:_\d+)?$")
+
+
+def _trim_projection_streams(res: SweepResult, t_cut: float, keep: Optional[np.ndarray]) -> None:
+    pt_map = getattr(res, "projection_traces", None)
+    ptimes_map = getattr(res, "projection_times", None)
+    if isinstance(pt_map, dict):
+        first_by_cls: dict = {}
+        for k, v in list(pt_map.items()):
+            if not isinstance(v, np.ndarray) or v.ndim < 2:
+                continue
+            p_t = ptimes_map.get(k) if isinstance(ptimes_map, dict) else None
+            if p_t is not None and np.asarray(p_t).size == v.shape[1]:
+                new_t, new_v = _trim_stream_by_times(p_t, v, t_cut)
+                ptimes_map[k] = new_t
+                pt_map[k] = new_v
+            elif keep is not None and v.shape[1] == keep.size:
+                pt_map[k] = v[:, keep, ...]
+            if isinstance(k, str):
+                m_key = _PROJ_KEY_RE.match(k)
+                if m_key:
+                    first_by_cls.setdefault(m_key.group(1), pt_map[k])
+        if res.eeg is not None and "eeg" in first_by_cls:
+            res.eeg = first_by_cls["eeg"]
+        if res.meg is not None and "meg" in first_by_cls:
+            res.meg = first_by_cls["meg"]
+        if res.seeg is not None and "ieeg" in first_by_cls:
+            res.seeg = first_by_cls["ieeg"]
+    elif keep is not None:
+        for attr in ("eeg", "meg", "seeg"):
+            v = getattr(res, attr, None)
+            if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
+                setattr(res, attr, v[:, keep, ...])
+
+
 def _trim_primary_streams(res: SweepResult, t_cut: float) -> tuple[Optional[np.ndarray], Optional[tuple[int, float]]]:
     if res.times is None or res.times.size == 0:
         return None, None
@@ -691,11 +789,6 @@ def _trim_primary_streams(res: SweepResult, t_cut: float) -> tuple[Optional[np.n
         res.merged_tavg = res.merged_tavg[:, keep, ...]
     _trim_dict_by_mask(res.tavg, keep, label="tavg")
     _trim_dict_by_mask(getattr(res, "ctavg", None), keep, label="ctavg")
-    _trim_dict_by_mask(getattr(res, "projection_traces", None), keep, label="projection_traces")
-    for attr in ("eeg", "meg", "seeg"):
-        v = getattr(res, attr, None)
-        if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == keep.size:
-            setattr(res, attr, v[:, keep, ...])
     return keep, empty_info
 
 
@@ -739,6 +832,7 @@ def _trim_sweep_burn_in(
     # Anchor cutoff to absolute t = 0 (matching features.py burn_in_ms convention).
     t_cut = eff_ms - 1e-9
     fallback_keep, empty_primary = _trim_primary_streams(res, t_cut)
+    _trim_projection_streams(res, t_cut, fallback_keep)
     _trim_bold_stream(res, t_cut, fallback_keep)
     _trim_raw_and_bw_streams(res, t_cut)
     _trim_monitor_outputs_list(res, t_cut)
@@ -805,7 +899,14 @@ def _sweep_classic_simulator(
     if rng_mode is not None and rng_mode not in ("numpy", "philox"):
         raise ValueError(f"rng_mode must be 'numpy' or 'philox', got {rng_mode!r}")
 
-    eff_monitors, proj_mons = _split_projection_monitors(monitors)
+    if monitors is not None:
+        eff_monitors = (
+            list(monitors)
+            if hasattr(monitors, "__iter__") and not isinstance(monitors, (str, bytes))
+            else [monitors]
+        )
+    else:
+        eff_monitors = []
     dt_cl = float(sim.integrator.dt)
     if not eff_monitors and monitor is not None:
         from tvb.simulator import monitors as tvb_mon
@@ -819,10 +920,6 @@ def _sweep_classic_simulator(
             eff_monitors = [tvb_mon.Bold()]
         else:
             raise ValueError(f"Unsupported monitor shorthand {monitor!r} for classic sweep; pass monitors=[...].")
-    elif not eff_monitors and proj_mons:
-        from tvb.simulator import monitors as tvb_mon
-
-        eff_monitors = [tvb_mon.TemporalAverage(period=max(dt_cl, monitor_period * dt_cl))]
     if not eff_monitors:
         eff_monitors = None
 
@@ -874,6 +971,7 @@ def _sweep_classic_simulator(
             wk["param_grid"] = {k: v[:1] for k, v in param_map.items()}
             wk["n_sweep"] = 1 if not param_map else None
             wk["row_seeds"] = noise_seeds[:1] if noise_seeds is not None else None
+            wk["initial_states"] = _slice_warmup_ics(initial_states)
             wk["retain_traces"] = False
             try:
                 _ir_adapters.run_ir_sweep(sim, **wk)
@@ -915,12 +1013,27 @@ def _sweep_classic_simulator(
         sweep_values = np.zeros((n, 0), dtype=np.float32)
     take_mon = getattr(ir_res, "take_monitor_outputs", None)
     mon_outputs = list((take_mon() if callable(take_mon) else getattr(ir_res, "monitor_outputs", ())) or ())
+    from tvb.simulator.monitors import Projection as _ProjMonCls
+
+    primary_pair = None
     if mon_outputs and bool(retain_traces):
-        t0_arr, d0_arr = mon_outputs[0]
+        if eff_monitors:
+            for mon, pair in zip(eff_monitors, mon_outputs):
+                if not isinstance(mon, _ProjMonCls):
+                    primary_pair = pair
+                    break
+        else:
+            primary_pair = mon_outputs[0]
+    if primary_pair is not None:
+        t0_arr, d0_arr = primary_pair
         times = np.asarray(t0_arr, dtype=np.float64)
         d0 = np.asarray(d0_arr, dtype=np.float32)
         tavg = {"classic": d0}
         merged_tavg = d0
+    elif mon_outputs and bool(retain_traces):
+        times = np.asarray(mon_outputs[0][0], dtype=np.float64)
+        tavg = {}
+        merged_tavg = None
     else:
         times = np.zeros(0, dtype=np.float64)
         tavg = {}
@@ -938,6 +1051,13 @@ def _sweep_classic_simulator(
         eff_fp_nb = _ir_adapters._lower_feature_params(feature_params)
         if eff_fp_nb.windows_ms:
             fp_wins = [tuple(map(float, w)) for w in eff_fp_nb.windows_ms]
+    n_sw = int(getattr(ir_res, "n_sweep", sweep_values.shape[0]))
+    if noise_seeds is not None:
+        eff_row_seeds = np.asarray(noise_seeds, dtype=np.uint64)
+    elif seed is not None and (bool(shared_noise) or n_sw == 1):
+        eff_row_seeds = np.full(n_sw, int(seed), dtype=np.uint64)
+    else:
+        eff_row_seeds = None
     res = SweepResult(
         tavg=tavg,
         merged_tavg=merged_tavg,
@@ -953,14 +1073,15 @@ def _sweep_classic_simulator(
         grid_shape=grid_shape,
         grid_axes=grid_axes,
         warmup_seconds=float(warmup_seconds),
+        shared_noise=bool(shared_noise),
+        row_seeds=eff_row_seeds,
     )
     res.monitor_outputs = mon_outputs
-    n_sw = int(getattr(ir_res, "n_sweep", sweep_values.shape[0]))
     res.n_sweep = n_sw
     raw_n_comp = getattr(ir_res, "n_completed", None)
     res.n_completed = int(raw_n_comp) if raw_n_comp is not None else n_sw
-    if proj_mons and bool(retain_traces):
-        _project_sweep_traces(res, proj_mons, dt_cl)
+    if eff_monitors and bool(retain_traces):
+        _store_classic_projection_outputs(res, eff_monitors, mon_outputs)
     _trim_sweep_burn_in(
         res,
         burn_in_steps=burn_in_steps,
@@ -1118,7 +1239,15 @@ def _propagate_burn_in_to_feature_params(features, feature_params, burn_in_steps
         is_cpp_fp = type(feature_params).__name__ == "FeatureParams"
         if raw_existing is not None:
             existing = float(raw_existing)
-            if not (is_cpp_fp and existing == 0.0):
+            if is_cpp_fp and existing == 0.0:
+                warnings.warn(
+                    f"Overriding ir.FeatureParams.burn_in_ms=0.0 (indistinguishable from default) "
+                    f"with sweep burn_in={eff_ms} ms; pass feature_params={{'burn_in_ms': 0.0}} "
+                    "for strict conflict checking.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            else:
                 _check_burn_in_conflict(existing, eff_ms, "feature_params.burn_in_ms")
         return _clone_feature_params_with_burn_in(feature_params, eff_ms)
     return feature_params
@@ -1445,7 +1574,21 @@ def sweep(
     if use_msim_monitors:
         from . import ir_adapters as _ir_adapters
 
-        eff_monitors, proj_mons = _split_mosaic_monitors_for_proj(monitors, msim_src, monitor_period, _dt_ref)
+        if monitor_period_ms is not None:
+            raise ValueError(
+                "monitor_period_ms cannot override explicit monitors attached to "
+                "MosaicSimulator or monitors=; pass monitors=[...] with the desired period instead."
+            )
+        if monitors is not None:
+            eff_monitors = (
+                list(monitors)
+                if hasattr(monitors, "__iter__") and not isinstance(monitors, (str, bytes))
+                else [monitors]
+            )
+        elif msim_src is not None and getattr(msim_src, "monitors", None):
+            eff_monitors = list(msim_src.monitors)
+        else:
+            eff_monitors = None
         sn_mons = None
         if monitors is not None:
             if monitor is not None or bold_period is not None or bw is not None or chunk_size is not None:
@@ -1486,6 +1629,7 @@ def sweep(
             wk["progress"] = False
             wk["n_sweep"] = 1 if not param_map else None
             wk["row_seeds"] = eff_noise_seeds[:1] if eff_noise_seeds is not None else None
+            wk["initial_states"] = _slice_warmup_ics(initial_states)
             w_params = {k: v[:1] for k, v in param_map.items()}
             wk["retain_traces"] = False
             try:
@@ -1522,9 +1666,14 @@ def sweep(
             res_ir.grid_axes = grid_axes
         if isinstance(res_ir, SweepResult):
             res_ir.warmup_seconds = float(warmup_seconds)
+            res_ir.shared_noise = bool(shared_noise)
+            if eff_noise_seeds is not None:
+                res_ir.row_seeds = np.asarray(eff_noise_seeds, dtype=np.uint64)
+            elif seed is not None and (bool(shared_noise) or int(n) == 1):
+                res_ir.row_seeds = np.full(int(n), int(seed), dtype=np.uint64)
+            else:
+                res_ir.row_seeds = None
             _dt_ms = float(min(sn.scheme.dt for sn in network_set.subnets))
-            if proj_mons and bool(retain_traces):
-                _project_sweep_traces(res_ir, proj_mons, _dt_ms)
             _trim_sweep_burn_in(
                 res_ir,
                 burn_in_steps=burn_in_steps,
@@ -1585,6 +1734,7 @@ def sweep(
         wk["progress"] = False
         wk["n_sweep"] = 1 if not param_map else None
         wk["noise_seeds"] = eff_noise_seeds[:1] if eff_noise_seeds is not None else None
+        wk["initial_states"] = _slice_warmup_ics(initial_states)
         w_params = {k: v[:1] for k, v in param_map.items()}
         try:
             CppBackend().sweep(network_set, w_params, **wk)
@@ -1623,6 +1773,14 @@ def sweep(
         res_ms.grid_axes = grid_axes
     if isinstance(res_ms, SweepResult):
         res_ms.warmup_seconds = float(warmup_seconds)
+        res_ms.shared_noise = bool(shared_noise)
+        n_sw_ms = int(getattr(res_ms, "n_sweep", len(res_ms.sweep_values)))
+        if eff_noise_seeds is not None:
+            res_ms.row_seeds = np.asarray(eff_noise_seeds, dtype=np.uint64)
+        elif seed is not None and (bool(shared_noise) or n_sw_ms == 1):
+            res_ms.row_seeds = np.full(n_sw_ms, int(seed), dtype=np.uint64)
+        else:
+            res_ms.row_seeds = None
         _dt_ms = float(min(sn.scheme.dt for sn in network_set.subnets))
         _trim_sweep_burn_in(
             res_ms,
@@ -1750,7 +1908,10 @@ def paired_sweep(
     """Run paired ``[sham, stim]`` counterfactual sweeps with matched CRN noise."""
     eff_seeds, has_seed_axis = _resolve_seed_axis(seeds, n_seeds, seed, None)
     if not has_seed_axis:
-        eff_seeds = np.array([int(42 if seed is None else seed)], dtype=np.int64)
+        eff_seeds = np.array(
+            [42 if seed is None else _validate_uint64_seed(seed, "seed")],
+            dtype=np.uint64,
+        )
     n_pairs = int(eff_seeds.size)
     row_seeds = np.repeat(eff_seeds, 2).tolist()
     user_ics = sweep_kwargs.pop("initial_states", None)

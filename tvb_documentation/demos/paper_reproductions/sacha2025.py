@@ -28,7 +28,7 @@ import numpy as np
 from scipy.stats import pearsonr
 from tvb.analyzers import complexity, fcd, spectral
 from tvb.simulator import integrators, models, monitors
-from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork, intra
+from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork, intra, pulse_stim
 from tvb.simulator.mosaic.coupling import Linear
 
 from . import data_utils
@@ -92,15 +92,15 @@ STATE_CONFIGS: Dict[str, Dict[str, object]] = {
     "propofol": {
         "label": r"Propofol (high $\tau_i$)",
         "color": "#805ad5",
-        "b_e": 40.0,
-        "tau_i": 7.5,
+        "b_e": 30.0,
+        "tau_i": 7.0,
         "tau_e": 5.0,
         "iext": 0.315e-3,
     },
     "ketamine": {
         "label": r"Ketamine (low $\tau_e$)",
         "color": "#c05621",
-        "b_e": 5.0,
+        "b_e": 30.0,
         "tau_i": 5.0,
         "tau_e": 3.75,
         "iext": 0.315e-3,
@@ -303,8 +303,8 @@ def simulate_molecular_state(
     lengths_mm: np.ndarray,
     cfg: Dict[str, object],
     *,
-    sim_ms: float = 6000.0,
-    burn_in_ms: float = 1000.0,
+    sim_ms: float = 7200.0,
+    burn_in_ms: float = 2200.0,
     dt_ms: float = 0.25,
     monitor_period_ms: float = 5.0,
     seed: int = 42,
@@ -421,68 +421,55 @@ def _run_two_stage_pulse(
     cfg: Dict[str, object],
     stim_nodes: List[int],
     *,
-    stim_delta_khz: float = 0.002,
-    base_ms: float = 1200.0,
+    stim_amp_khz_per_ms: float = 0.0015,
+    pulse_width_ms: float = 40.0,
+    base_ms: float = 2400.0,
     resp_ms: float = 800.0,
     dt_ms: float = 0.25,
     monitor_period_ms: float = 4.0,
     seed: int = 42,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Run paired stim-minus-sham trajectories (matched OU noise) to cancel spontaneous slow waves."""
+    """Run paired continuous stim-minus-sham trajectories preserving the full delay ring buffer."""
     n = w_norm.shape[0]
-    model_b = build_zerlaut_model(
-        b_e=float(cfg["b_e"]),
-        tau_i=float(cfg["tau_i"]),
-        tau_e=float(cfg["tau_e"]),
-        iext=float(cfg["iext"]),
-    )
-    # Record all 8 state variables so we carry the full end state (including C_*, W_*, ou_drift).
-    model_b.variables_of_interest = tuple(models.ZerlautAdaptationSecondOrder.state_variables)
-    nets_b = make_zerlaut_network(
-        w_norm, lengths_mm, model_b, dt_ms=dt_ms, monitor_period_ms=monitor_period_ms, seed=seed
-    )
-    sim_b = Simulator(nets=nets_b, simulation_length=base_ms, backend="cpp").configure()
-    sim_b.run(initial_conditions=[default_initial_conditions(n)])
-    _, y_b = sim_b.local_results["ctx"][0]
+    sim_len = float(base_ms + resp_ms)
+    w_stim = np.zeros(n, dtype=np.float64)
+    w_stim[stim_nodes] = 1.0
+    ic = default_initial_conditions(n)
 
-    # Preserve float64 precision across the two-stage handoff for small covariance variables C_*.
-    ic_sham = np.asarray(y_b[-1], dtype=np.float64).copy()
-    ic_stim = ic_sham.copy()
-    ic_stim[0, stim_nodes, 0] += float(stim_delta_khz)
+    def _run_arm(amp: float) -> Tuple[np.ndarray, np.ndarray]:
+        model = build_zerlaut_model(
+            b_e=float(cfg["b_e"]),
+            tau_i=float(cfg["tau_i"]),
+            tau_e=float(cfg["tau_e"]),
+            iext=float(cfg["iext"]),
+        )
+        nets = make_zerlaut_network(
+            w_norm, lengths_mm, model, dt_ms=dt_ms, monitor_period_ms=monitor_period_ms, seed=seed
+        )
+        if amp != 0.0:
+            sn = nets.subnets[0]
+            sn.stimuli = [
+                pulse_stim(
+                    sn,
+                    amp=float(amp),
+                    onset=float(base_ms),
+                    period=max(sim_len * 2.0, 10000.0),
+                    width=float(pulse_width_ms),
+                    weight=w_stim,
+                    target_svar="E",
+                    simulation_length=sim_len,
+                )
+            ]
+            nets.configure()
+        sim = Simulator(nets=nets, simulation_length=sim_len, backend="cpp").configure()
+        sim.run(initial_conditions=[ic])
+        t_m, y_m = sim.local_results["ctx"][0]
+        return np.asarray(t_m, dtype=np.float64), np.asarray(y_m[:, 0, :, 0], dtype=np.float64) * 1e3
 
-    e_stim = _run_post_stage(w_norm, lengths_mm, cfg, ic_stim, resp_ms, dt_ms, monitor_period_ms, seed + 1)
-    t_r, e_sham = _run_post_stage(
-        w_norm, lengths_mm, cfg, ic_sham, resp_ms, dt_ms, monitor_period_ms, seed + 1, return_time=True
-    )
-    return t_r, e_stim - e_sham
-
-
-def _run_post_stage(
-    w_norm: np.ndarray,
-    lengths_mm: np.ndarray,
-    cfg: Dict[str, object],
-    ic: np.ndarray,
-    resp_ms: float,
-    dt_ms: float,
-    monitor_period_ms: float,
-    seed: int,
-    *,
-    return_time: bool = False,
-):
-    model_r = build_zerlaut_model(
-        b_e=float(cfg["b_e"]),
-        tau_i=float(cfg["tau_i"]),
-        tau_e=float(cfg["tau_e"]),
-        iext=float(cfg["iext"]),
-    )
-    nets_r = make_zerlaut_network(
-        w_norm, lengths_mm, model_r, dt_ms=dt_ms, monitor_period_ms=monitor_period_ms, seed=seed
-    )
-    sim_r = Simulator(nets=nets_r, simulation_length=resp_ms, backend="cpp").configure()
-    sim_r.run(initial_conditions=[ic])
-    t_r, y_r = sim_r.local_results["ctx"][0]
-    e_r = np.asarray(y_r[:, 0, :, 0], dtype=np.float64) * 1e3
-    return (t_r, e_r) if return_time else e_r
+    t_s, e_stim = _run_arm(stim_amp_khz_per_ms)
+    _, e_sham = _run_arm(0.0)
+    post = t_s >= float(base_ms)
+    return t_s[post] - float(base_ms), e_stim[post] - e_sham[post]
 
 
 def _run_pci_trial(
@@ -491,38 +478,76 @@ def _run_pci_trial(
     cfg: Dict[str, object],
     stim_nodes: List[int],
     *,
-    stim_delta_khz: float = 0.002,
-    pre_ms: float = 1600.0,
+    stim_amp_khz_per_ms: float = 0.0015,
+    pulse_width_ms: float = 40.0,
+    pre_ms: float = 2400.0,
     base_window_ms: float = 400.0,
     resp_ms: float = 600.0,
     dt_ms: float = 0.25,
     monitor_period_ms: float = 4.0,
     seed: int = 42,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Run one evoked trial returning ``(t_pos_ms, e_pre_hz, e_stim_hz)`` using true spontaneous baseline."""
+    ic_seed: int = 1000,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]:
+    """Run one continuous evoked trial with ``pulse_stim`` preserving the full 68-node delay history.
+
+    Returns ``(t_pos, e_pre, e_stim, status)`` where ``status`` is ``"ok"`` or ``"truncated"``.
+    """
     n = w_norm.shape[0]
-    model_b = build_zerlaut_model(
+    # Pad by one monitor period so bin-centered TemporalAverage timestamps always cover n_post samples.
+    sim_len = float(pre_ms + resp_ms + monitor_period_ms)
+    w_stim = np.zeros(n, dtype=np.float64)
+    w_stim[stim_nodes] = 1.0
+
+    model = build_zerlaut_model(
         b_e=float(cfg["b_e"]),
         tau_i=float(cfg["tau_i"]),
         tau_e=float(cfg["tau_e"]),
         iext=float(cfg["iext"]),
     )
-    model_b.variables_of_interest = tuple(models.ZerlautAdaptationSecondOrder.state_variables)
-    nets_b = make_zerlaut_network(
-        w_norm, lengths_mm, model_b, dt_ms=dt_ms, monitor_period_ms=monitor_period_ms, seed=seed
+    nets = make_zerlaut_network(
+        w_norm, lengths_mm, model, dt_ms=dt_ms, monitor_period_ms=monitor_period_ms, seed=seed
     )
-    sim_b = Simulator(nets=nets_b, simulation_length=pre_ms, backend="cpp").configure()
-    sim_b.run(initial_conditions=[default_initial_conditions(n)])
-    t_b, y_b = sim_b.local_results["ctx"][0]
-    e_pre = np.asarray(y_b[t_b >= (pre_ms - base_window_ms), 0, :, 0], dtype=np.float64) * 1e3
+    if stim_amp_khz_per_ms != 0.0:
+        sn = nets.subnets[0]
+        sn.stimuli = [
+            pulse_stim(
+                sn,
+                amp=float(stim_amp_khz_per_ms),
+                onset=float(pre_ms),
+                period=max(sim_len * 2.0, 10000.0),
+                width=float(pulse_width_ms),
+                weight=w_stim,
+                target_svar="E",
+                simulation_length=sim_len,
+            )
+        ]
+        nets.configure()
 
-    # Preserve float64 precision across the two-stage handoff for small covariance variables C_*.
-    ic_stim = np.asarray(y_b[-1], dtype=np.float64).copy()
-    ic_stim[0, stim_nodes, 0] += float(stim_delta_khz)
-    t_pos, e_stim = _run_post_stage(
-        w_norm, lengths_mm, cfg, ic_stim, resp_ms, dt_ms, monitor_period_ms, seed + 1, return_time=True
-    )
-    return t_pos, e_pre, e_stim
+    # Randomize per-trial adaptation IC around W_e=100 pA to break pre-stimulus phase locking.
+    rng = np.random.default_rng(ic_seed)
+    ic = default_initial_conditions(n)
+    ic[5, :, 0] += rng.uniform(-15.0, 15.0, size=n)
+
+    sim = Simulator(nets=nets, simulation_length=sim_len, backend="cpp").configure()
+    sim.run(initial_conditions=[ic])
+    t_ms, y_out = sim.local_results["ctx"][0]
+    t_ms = np.asarray(t_ms, dtype=np.float64)
+    e_hz = np.asarray(y_out[:, 0, :, 0], dtype=np.float64) * 1e3
+
+    n_pre = int(round(base_window_ms / monitor_period_ms))
+    n_post = int(round(resp_ms / monitor_period_ms))
+    i0 = int(np.searchsorted(t_ms, float(pre_ms)))
+    if i0 < n_pre or i0 + n_post > len(t_ms):
+        return (
+            np.array([], dtype=np.float64),
+            np.array([], dtype=np.float64),
+            np.array([], dtype=np.float64),
+            "truncated",
+        )
+    e_pre = e_hz[i0 - n_pre : i0]
+    e_stim = e_hz[i0 : i0 + n_post]
+    t_pos = np.arange(n_post, dtype=np.float64) * float(monitor_period_ms)
+    return t_pos, e_pre, e_stim, "ok"
 
 
 def run_pci_protocol(
@@ -530,28 +555,41 @@ def run_pci_protocol(
     lengths_mm: np.ndarray,
     stim_nodes: Optional[List[int]] = None,
     *,
-    stim_delta_khz: float = 0.002,
-    n_seeds: int = 16,
+    stim_amp_khz_per_ms: float = 0.0015,
+    pulse_width_ms: float = 40.0,
+    n_seeds: int = 24,
     seed: int = 42,
     pfp_threshold_hz: float = 150.0,
+    monitor_period_ms: float = 4.0,
 ) -> Dict[str, Dict[str, object]]:
-    """Compute trial-averaged evoked response and PCI-st against true spontaneous pre-stimulus baseline."""
+    """Compute trial-averaged evoked response and PCI-st via continuous ``pulse_stim`` trials."""
     nodes = stim_nodes if stim_nodes is not None else [2, 3, 36, 37]
     results: Dict[str, Dict[str, object]] = {}
+    stagger_ms = 9.0 * float(monitor_period_ms)  # 36.0 ms at 4.0 ms monitor period
     for s_idx, name in enumerate(STATE_ORDER):
         cfg = STATE_CONFIGS[name]
         bases, resps = [], []
         n_pfp = 0
+        n_trunc = 0
         t_pos = np.array([], dtype=np.float64)
         for k in range(n_seeds):
-            t_k, e_pre, e_stim = _run_pci_trial(
+            # Stagger pre-stimulus duration by an exact multiple of monitor_period_ms to break phase locking.
+            pre_ms_k = 2400.0 + stagger_ms * (k % 8)
+            t_k, e_pre, e_stim, status = _run_pci_trial(
                 w_norm,
                 lengths_mm,
                 cfg,
                 nodes,
-                stim_delta_khz=stim_delta_khz,
+                stim_amp_khz_per_ms=stim_amp_khz_per_ms,
+                pulse_width_ms=pulse_width_ms,
+                pre_ms=pre_ms_k,
+                monitor_period_ms=monitor_period_ms,
                 seed=seed + 100 * s_idx + 2 * k,
+                ic_seed=1000 + 100 * s_idx + k,
             )
+            if status == "truncated" or e_pre.size == 0 or e_stim.size == 0:
+                n_trunc += 1
+                continue
             if (
                 not np.isfinite(e_pre).all()
                 or not np.isfinite(e_stim).all()
@@ -564,7 +602,9 @@ def run_pci_protocol(
             bases.append(e_pre)
             resps.append(e_stim)
         if not bases:
-            raise RuntimeError(f"All {n_seeds} PCI trials hit PFP (>{pfp_threshold_hz} Hz) for state '{name}'.")
+            raise RuntimeError(
+                f"All {n_seeds} PCI trials failed for state '{name}' (pfp={n_pfp}, trunc={n_trunc})."
+            )
         base_avg = np.mean(np.stack(bases, axis=0), axis=0)
         resp_avg = np.mean(np.stack(resps, axis=0), axis=0)
         dt_mon = float(np.median(np.diff(t_pos)))
@@ -600,6 +640,7 @@ def run_pci_protocol(
             "evoked_lzc": ev_resp_lzc,
             "n_valid": len(bases),
             "n_pfp": n_pfp,
+            "n_trunc": n_trunc,
         }
     return results
 
@@ -675,7 +716,7 @@ def plot_bifurcation_heatmaps(
         ax.set_xlabel(xlabel)
         ax.set_ylabel(r"Adaptation $b_e$ (pA)")
         ax.set_title(f"Slow-Wave CV ({xlabel.split('—')[1].strip()})")
-        ax.legend(loc="lower left", fontsize=8, frameon=True, framealpha=0.88)
+        ax.legend(loc="upper right", fontsize=8, frameon=True, framealpha=0.88)
         fig.colorbar(im, ax=ax, label="Global rate CV")
     fig.suptitle(
         r"AI → UP–DOWN Transition Across Molecular Parameters vs. Precomputed $b_{\mathrm{crit}}$",
@@ -688,6 +729,7 @@ def plot_bifurcation_heatmaps(
 def plot_sc_fc_and_pci(
     state_results: Dict[str, Dict[str, object]],
     pci_results: Dict[str, Dict[str, object]],
+    sham_results: Optional[Dict[str, Dict[str, object]]] = None,
 ) -> plt.Figure:
     """Plot PSDs, SC–FC correlations, evoked traces, and PCI-st across states."""
     fig, axes = plt.subplots(2, 2, figsize=(11.8, 7.6), constrained_layout=True)
@@ -720,22 +762,40 @@ def plot_sc_fc_and_pci(
         pr = pci_results[name]
         rms = np.sqrt(np.mean(pr["evoked_dev"] ** 2, axis=0))
         axes[1, 0].plot(pr["t_rel_ms"], rms, color=str(pr["color"]), lw=1.7, label=str(pr["label"]))
+    if sham_results is not None and "wake" in sham_results:
+        sr_w = sham_results["wake"]
+        rms_sh = np.sqrt(np.mean(sr_w["evoked_dev"] ** 2, axis=0))
+        axes[1, 0].plot(sr_w["t_rel_ms"], rms_sh, color="#2b6cb0", ls=":", lw=1.4, label="Wake sham (amp=0)")
     axes[1, 0].axvline(0.0, color="#1a202c", ls="--", lw=1.0, label="Pulse onset")
     axes[1, 0].set_xlabel("Time relative to pulse (ms)")
     axes[1, 0].set_ylabel("Evoked RMS deviation (Hz)")
     axes[1, 0].set_title("Trial-Avg Evoked Response (vs. Spont. Baseline)")
-    axes[1, 0].legend(fontsize=8)
+    axes[1, 0].legend(fontsize=7.5)
 
     # (1, 1) PCI-st & evoked LZC
     pci_vals = [float(pci_results[k]["pci_st"]) for k in STATE_ORDER]
-    bars = axes[1, 1].bar(x, pci_vals, color=colors, edgecolor="#1a202c", linewidth=0.6)
-    axes[1, 1].set_ylim(0.0, max(pci_vals + [1.0]) * 1.18)
-    for bar, val in zip(bars, pci_vals):
-        axes[1, 1].text(bar.get_x() + bar.get_width() / 2, val + 0.02 * max(pci_vals + [1.0]), f"{val:.2f}", ha="center", va="bottom", fontsize=8.5)
+    ymax = max(pci_vals + [1.0])
+    if sham_results is not None:
+        sham_vals = [float(sham_results[k]["pci_st"]) for k in STATE_ORDER]
+        ymax = max(ymax, max(sham_vals))
+        w = 0.38
+        bars_e = axes[1, 1].bar(x - w / 2, pci_vals, width=w, color=colors, edgecolor="#1a202c", linewidth=0.6, label="Evoked")
+        bars_s = axes[1, 1].bar(x + w / 2, sham_vals, width=w, color="#cbd5e0", edgecolor="#4a5568", linewidth=0.6, hatch="//", label="Sham (amp=0)")
+        axes[1, 1].set_ylim(0.0, ymax * 1.24)
+        for bar, val in zip(bars_e, pci_vals):
+            axes[1, 1].text(bar.get_x() + bar.get_width() / 2, val + 0.02 * ymax, f"{val:.2f}", ha="center", va="bottom", fontsize=7.5)
+        for bar, val in zip(bars_s, sham_vals):
+            axes[1, 1].text(bar.get_x() + bar.get_width() / 2, val + 0.02 * ymax, f"{val:.2f}", ha="center", va="bottom", fontsize=7.0, color="#4a5568")
+        axes[1, 1].legend(fontsize=7.5, loc="upper right")
+    else:
+        bars = axes[1, 1].bar(x, pci_vals, color=colors, edgecolor="#1a202c", linewidth=0.6)
+        axes[1, 1].set_ylim(0.0, ymax * 1.18)
+        for bar, val in zip(bars, pci_vals):
+            axes[1, 1].text(bar.get_x() + bar.get_width() / 2, val + 0.02 * ymax, f"{val:.2f}", ha="center", va="bottom", fontsize=8.5)
     axes[1, 1].set_xticks(x)
     axes[1, 1].set_xticklabels(labels, rotation=15, ha="right", fontsize=8.5)
     axes[1, 1].set_ylabel(r"PCI$^{st}$")
-    axes[1, 1].set_title("Perturbational Complexity Index (PCI-st)")
+    axes[1, 1].set_title("Perturbational Complexity Index (Evoked vs. Sham)")
 
     fig.suptitle(
         "Spectral, Structure–Function & Perturbational Signatures Across States",

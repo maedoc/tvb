@@ -695,9 +695,22 @@ class ExprProgram {
                     ? reg[ins.b]
                     : reg[ins.c];
           break;
-        case Op::Clip:
-          dst = tvb_ad_fmin(tvb_ad_fmax(reg[ins.a], reg[ins.b]), reg[ins.c]);
+        case Op::Clip: {
+          const Scalar &xv = reg[ins.a];
+          const Scalar &lo = reg[ins.b];
+          const Scalar &hi = reg[ins.c];
+          const double px = static_cast<double>(tvb_primal(xv));
+          const double plo = static_cast<double>(tvb_primal(lo));
+          const double phi = static_cast<double>(tvb_primal(hi));
+          if (std::isnan(px)) dst = xv;
+          else if (std::isnan(plo)) dst = lo;
+          else if (std::isnan(phi)) dst = hi;
+          else if (plo >= phi) dst = hi;
+          else if (px < plo) dst = lo;
+          else if (px > phi) dst = hi;
+          else dst = xv;
           break;
+        }
         case Op::Time:
           dst = static_cast<Scalar>(t_ms);
           break;
@@ -738,9 +751,10 @@ class ExprProgram {
   template <typename DualT>
   void eval_ad(DualT *dx, const DualT *x, int node, int mode, int n_node,
                int n_modes, const DualT *c, const DualT *p, int n_parm,
-               const DualT *lc, int n_cvar = -1, int n_lc = -1) const {
+               const DualT *lc, int n_cvar = -1, int n_lc = -1,
+               double t_ms = 0.0) const {
     eval_scalar<DualT>(dx, x, node, mode, n_node, n_modes, c, p, n_parm, lc,
-                       n_cvar, n_lc);
+                       n_cvar, n_lc, t_ms);
   }
 
   /// @brief Single-pass reverse-mode VJP evaluator at `(node, mode)`.

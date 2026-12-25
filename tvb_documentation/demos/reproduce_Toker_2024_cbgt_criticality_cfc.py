@@ -37,8 +37,10 @@
 # |---|---|---|
 # | Brain states & parameters | 3 `.conf` files (`wake`, `anesthesia`, `seizure`) | **Exact parsed `.conf` files** from Figshare `24777081` |
 # | TVB model | `nftsim` C++ neural field (`Nodes=1`) | **20-ODE `EIRSBG` via `ExprModel.from_equations`** + `nb.sweep` + exact 31-dendrite delayed check |
-# | Criticality metrics | LLE + modified 0–1 chaos test $K$-statistic | 0–1 chaos test $K$ (20 s window, 40 Hz downsampling; `n_c=64`) |
-# | CFC information transfer | Signed/normalized transfer entropy (1–13 → 52–104 Hz) | Surrogate-corrected lagged MI (`bins=4` minus 30-shift null, nats; separate scale from Ref. Fig. 8) |
+# | Criticality metrics | LLE + Eq. (14) 0–1 test ($\sigma=0.5$ noise, extrema $>10\%$ prom.) | Simplified 0–1 test $K$ (20 s, 40 Hz downsampling, no $\sigma\eta_n$; `n_c=64`) |
+# | LFP & interpolation | $\sum|V_{\text{dend}}|$; Eq. (8) geometric $P_0(P_1/P_0)^D$ | Signed $\sum V_{\text{dend}}$ (`v_pop`); linear interpolation |
+# | Dendrite peak norm. | Eqs. (4)–(5) `Scaled` $H/\eta(\alpha,\beta)$, $H=31.5\text{ s}^{-1}$ | Parsed & selectable (`scale_hsyn=False` default; `True` collapses all 3 states to fixed pts — see Cell 1) |
+# | CFC information transfer | Signed/normalized transfer entropy (1–13 → 52–104 Hz) | Surrogate-corrected lagged PAC MI (`1–13 Hz` phase → `52–104 Hz` gamma amp; `bins=4` minus 30-shift null, nats; separate scale from Ref. Fig. 8) |
 # | Reference benchmark | Published Fig. 8 sweeps (51 steps each) | Direct comparison against downloaded `figure_8_data.mat` |
 
 # %% [markdown]
@@ -69,9 +71,17 @@ for name in ("wake", "anesthesia", "seizure"):
     ve = sim_res["v_pop"][sim_res["t_s"] >= 1.5, 0]
     vs = sim_res["v_pop"][sim_res["t_s"] >= 1.5, 3]
     m = t24.evaluate_state_metrics(ve, vs, float(sim_res["fs_hz"][0]), seed=42)
+    hs = [
+        ds[name]["dends"][c]["hsyn"] / t24.dendrite_eta(ds[name]["dends"][c]["alpha"], ds[name]["dends"][c]["beta"])
+        for c in t24.active_connection_ids(ds[name])
+        if ds[name]["dends"][c].get("scaled")
+    ]
+    sim_sc = t24.simulate_exact_eirs_delayed(ds[name], t_end_s=5.0, dt_s=0.0005, seed=42, scale_hsyn=True)
+    ve_sc = sim_sc["v_pop"][sim_sc["t_s"] >= 1.5, 0]
     print(
         f"  {name:10s}: std(V_e)={ve.std():.4f} | peak={m['peak_hz']:.1f} Hz "
-        f"| K={m['k_stat']:.3f} | T→C ΔMI={m['t2c_cfc']:+.4f} | SpecEnt={m['spec_ent']:.3f}"
+        f"| K={m['k_stat']:.3f} | T→C ΔMI={m['t2c_cfc']:+.4f} | SpecEnt={m['spec_ent']:.3f} "
+        f"| H/η∈[{min(hs):.3f},{max(hs):.3f}] (scaled std={ve_sc.std():.5f})"
     )
 
 fig_1 = t24.plot_state_waveforms_and_psd(state_sims)
@@ -80,8 +90,12 @@ plt.show()
 # %% [markdown]
 # *Note on `Anesthesia` waveform & noise convention*: In `simulate_exact_eirs_delayed`, external
 # stimulus noise uses the `nftsim`-style per-step Gaussian convention (`s_mean + s_std * N(0,1)`).
-# The deep hyperpolarizing excursions in `Anesthesia` (`std(V_e) ≈ 0.030`) reflect propofol-like
+# The deep hyperpolarizing excursions in `Anesthesia` (`std(V_e) ≈ 0.035`) reflect propofol-like
 # down-states arising from the parsed `.conf` parameters (elevated `theta_e = 0.0545` and `nu2`).
+# All 31 active dendrites in the `.conf` files carry `Scaled ... hsyn:31.5`; `parse_eirs_conf` parses
+# `hsyn` and supports Eq. (4)–(5) `hsyn / eta(alpha, beta)` via `scale_hsyn=True`, but keeping
+# `scale_hsyn=False` preserves oscillatory wake/anesthesia/seizure regimes because uniform `31.5/η`
+# shrinks `GPe→TRN` (conn. 12) to `0.16–0.28×` and silences `Relay`/`Excitatory` (`scaled std ≈ 0`).
 #
 # ## 2. TVB `ExprModel.from_equations` + C++ `nb.sweep` Over Cortical Threshold & Excitation
 #
@@ -90,6 +104,8 @@ plt.show()
 # verify C++ `ExprVm` vs. Python `dfun` parity, and sweep cortical threshold (`theta_e`) and
 # mean stimulus rate (`stim_mean` in `ms⁻¹`, i.e., `0..25 Hz`) using `nb.sweep(..., grid=True)`.
 # Because this deterministic, delay-free reduction collapses the 31 dendritic `(alpha, beta)` filters,
+# the 7 `Excitatory → *` `Wave` damping rates `gamma_c` (mean `gamma_e`, spanning `6.4–21.4×` across
+# configs: `23.0–232.2 s⁻¹` in `wake`, `17.1–365.3 s⁻¹` in `anesthesia`, `36.5–232.2 s⁻¹` in `seizure`),
 # axonal delays `tau`, and stochastic `s_std` drive, it maps the **steady-state excitability manifold**,
 # while Sections 1 & 3 integrate the full 31-dendrite delayed stochastic system.
 
@@ -131,8 +147,15 @@ print(f"  V_e mean range across (theta_e, stim_mean): [{tr_cpp[:, :, 0].mean(axi
 #
 # Next we linearly interpolate all 31 active connections and 9 population thresholds between
 # `wake` → `anesthesia` and `wake` → `seizure`, computing the modified 0–1 chaos test $K$-statistic
-# and bidirectional lagged cross-frequency MI (1–13 Hz → 52–104 Hz), plotted directly alongside
-# Toker et al.'s published `figure_8_data.mat` reference curves.
+# and bidirectional lagged cross-frequency **phase–amplitude** MI (`1–13 Hz` phase → `52–104 Hz`
+# gamma amplitude), plotted directly alongside Toker et al.'s published `figure_8_data.mat` reference curves.
+#
+# > **Stochastic `K` scale & outlier note**: On these short 20 s runs with exact Figshare `.conf` white-noise
+# > stimulus `s_std`, `compute_zero_one_k` (40 Hz downsampling) places `Wake` near `K ≈ 0.914`, `Anesthesia`
+# > near `K ≈ 0.978`, and early `Wake → Seizure` transition points on the chaotic branch (`K ≈ 0.99`) —
+# > well above published `nftsim` `Wake K ≈ 0.50` — because finite-length stochastic drive pushes the 0–1 test
+# > toward `1`. We keep the unmodified `.conf` parameters rather than retuning them away from Figshare `24777081`.
+# > Note also that `Seizure` retains elevated `C → T` PAC ΔMI (`+0.1635`) from sharp periodic harmonics.
 
 # %%
 fracs = np.linspace(0.0, 1.0, 11)

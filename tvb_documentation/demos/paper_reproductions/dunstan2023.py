@@ -235,11 +235,15 @@ def fit_npe_for_conditions(
     obs_ctrl: np.ndarray,
     obs_fe: np.ndarray,
     *,
-    n_epochs: int = 55,
+    estimator: str = "NSF",
+    n_epochs: int = 35,
+    validation_fraction: float = 0.15,
+    weight_decay: float = 1e-2,
+    patience: int = 6,
     n_posterior: int = 800,
     seed: int = 42,
 ) -> Dict[str, object]:
-    """Train TVB native NPE once and draw posteriors for both Control and FE EEG."""
+    """Train TVB native NPE (default bounded NSF) once and draw posteriors for Control and FE EEG."""
     valid = np.all(np.isfinite(feats_train), axis=1) & (np.linalg.norm(feats_train, axis=1) > 1e-6)
     th_v = theta_train[valid]
     x_v = feats_train[valid]
@@ -251,16 +255,26 @@ def fit_npe_for_conditions(
 
     prior_std = (PRIOR_HIGH - PRIOR_LOW) / np.sqrt(12.0)
     prior = priors.BoxUniform(low=PRIOR_LOW, high=PRIOR_HIGH)
-    est = npe.NPE(prior=prior)
-    est.fit(th_v, x_norm, n_epochs=n_epochs, seed=seed)
-    raw_ctrl = np.asarray(est.sample(obs_c_n, n_samples=n_posterior, seed=seed), dtype=np.float64)
-    raw_fe = np.asarray(est.sample(obs_f_n, n_samples=n_posterior, seed=seed + 1), dtype=np.float64)
-    oob_ctrl = np.mean((raw_ctrl < PRIOR_LOW) | (raw_ctrl > PRIOR_HIGH), axis=0)
-    oob_fe = np.mean((raw_fe < PRIOR_LOW) | (raw_fe > PRIOR_HIGH), axis=0)
-    samp_ctrl = np.clip(raw_ctrl, PRIOR_LOW, PRIOR_HIGH)
-    samp_fe = np.clip(raw_fe, PRIOR_LOW, PRIOR_HIGH)
+    est = npe.NPE(estimator=estimator, prior=prior)
+    est.fit(
+        th_v,
+        x_norm,
+        n_epochs=n_epochs,
+        validation_fraction=validation_fraction,
+        weight_decay=weight_decay,
+        patience=patience,
+        seed=seed,
+    )
+    samp_ctrl = np.asarray(est.sample(obs_c_n, n_samples=n_posterior, seed=seed), dtype=np.float64)
+    samp_fe = np.asarray(est.sample(obs_f_n, n_samples=n_posterior, seed=seed + 1), dtype=np.float64)
+    oob_ctrl = np.mean((samp_ctrl < PRIOR_LOW) | (samp_ctrl > PRIOR_HIGH), axis=0)
+    oob_fe = np.mean((samp_fe < PRIOR_LOW) | (samp_fe > PRIOR_HIGH), axis=0)
+    assert np.all(oob_ctrl == 0.0) and np.all(oob_fe == 0.0), (
+        f"BoxUniform NPE samples violated prior bounds: oob_ctrl={oob_ctrl}, oob_fe={oob_fe}"
+    )
     return {
         "backend": str(getattr(est, "backend", "cpp")),
+        "estimator": str(estimator),
         "n_valid": int(valid.sum()),
         "samp_ctrl": samp_ctrl,
         "samp_fe": samp_fe,
@@ -364,7 +378,7 @@ def plot_npe_degeneracy(npe_res: Dict[str, object]) -> plt.Figure:
     axes[4].set_ylabel(PARAM_LABELS[pj])
 
     fig.suptitle(
-        f"TVB Native NPE ({npe_res['backend'].upper()}) — Control vs. Focal Epilepsy Posterior Ridges",
+        f"TVB Native NPE {npe_res.get('estimator', 'NSF')} ({npe_res['backend'].upper()}) — Control vs. Focal Epilepsy Posterior Ridges",
         fontsize=12,
         fontweight="bold",
     )

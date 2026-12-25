@@ -172,6 +172,9 @@ inline float gelu_f32(float x) noexcept {
 /// @param x Forward input scalar.
 /// @return `d/dx gelu_f32(x)`.
 inline float gelu_grad_f32(float x) noexcept {
+  if (std::isnan(x)) return x;
+  if (x > 10.0f) return 1.0f;
+  if (x < -10.0f) return 0.0f;
   const float x2 = x * x;
   const float u = kGeluC * (x + 0.044715f * x * x2);
   const float t = std::tanh(u);
@@ -206,14 +209,49 @@ inline float softplus_f32(float x) noexcept {
 /// @param u Raw hemodynamic state value.
 /// @return `0.5 * (u + sqrt(u^2 + 1e-6)) + 1e-6`.
 inline float pos_floor_f32(float u) noexcept {
-  return 0.5f * (u + std::sqrt(u * u + 1.0e-6f)) + 1.0e-6f;
+  constexpr float kEps = 1.0e-6f;
+  const float a = std::fabs(u);
+  if (a >= 1.0e10f) {
+    return (u > 0.0f) ? (u + kEps) : kEps;
+  }
+  const float s = (a >= 1.0f) ? (a * std::sqrt(1.0f + (kEps / a) / a))
+                              : std::sqrt(u * u + kEps);
+  if (u < 0.0f) {
+    return 0.5f * kEps / (s - u) + kEps;
+  }
+  return 0.5f * u + 0.5f * s + kEps;
 }
 
 /// @brief Derivative of @ref pos_floor_f32 with respect to @p u.
 /// @param u Raw hemodynamic state value.
-/// @return `0.5 * (1 + u / sqrt(u^2 + 1e-6))`.
+/// @return `0.5 * (1 + u / sqrt(u^2 + 1e-6))` (rationalized for `u < 0`).
 inline float pos_floor_grad_f32(float u) noexcept {
-  return 0.5f * (1.0f + u / std::sqrt(u * u + 1.0e-6f));
+  constexpr float kEps = 1.0e-6f;
+  const float a = std::fabs(u);
+  if (a >= 1.0e10f) {
+    return (u > 0.0f) ? 1.0f : 0.0f;
+  }
+  const float s = (a >= 1.0f) ? (a * std::sqrt(1.0f + (kEps / a) / a))
+                              : std::sqrt(u * u + kEps);
+  if (u < 0.0f) {
+    return (0.5f * kEps / s) / (s - u);
+  }
+  return 0.5f * (1.0f + u / s);
+}
+
+/// @brief Numerically stable `expm1(d) - d` avoiding cancellation for small `|d|`.
+inline float expm1_minus_x_f32(float d) noexcept {
+  if (std::fabs(d) < 0.25f) {
+    // 7-term Horner series for d^2/2! + ... + d^8/8! (rel err < 4e-10 << f32 eps).
+    return d * d *
+           (0.5f + d * (1.0f / 6.0f +
+                        d * (1.0f / 24.0f +
+                             d * (1.0f / 120.0f +
+                                  d * (1.0f / 720.0f +
+                                       d * (1.0f / 5040.0f +
+                                            d * (1.0f / 40320.0f)))))));
+  }
+  return std::expm1(d) - d;
 }
 
 /// @brief Write or accumulate @p val into `dst[idx]` based on @p acc.
@@ -425,10 +463,10 @@ void exec_pid_bin(const uint32_t *a, std::vector<float> &arena) {
     float r = 0.0f;
     switch (op) {
       case B_ADD:
-        r = x + alpha * y;
+        r = (alpha == 0.0f) ? x : (x + alpha * y);
         break;
       case B_SUB:
-        r = x - alpha * y;
+        r = (alpha == 0.0f) ? x : (x - alpha * y);
         break;
       case B_MUL:
         r = alpha * x * y;
@@ -1431,18 +1469,37 @@ void exec_pid_fovea_polar(const uint32_t *a, std::vector<float> &arena) {
   std::vector<float> dy_off(rr_sz);
   const float inv_rings = 1.0f / static_cast<float>(n_rings);
   const float dtheta = static_cast<float>(2.0 * kPi) / static_cast<float>(n_rays);
-  const bool use_exp = std::fabs(alpha_r) > 1e-4f;
-  const float denom = use_exp ? std::expm1(alpha_r) : 1.0f;
+  const bool pos_alpha = alpha_r > 1e-4f;
+  const bool neg_alpha = alpha_r < -1e-4f;
+  const float denom = pos_alpha ? -std::expm1(-alpha_r)
+                                : (neg_alpha ? std::expm1(alpha_r) : 1.0f);
 
-  // Precompute normalized log-polar offsets; fall back to linear spacing when |alpha_r| <= 1e-4.
+  auto fovea_dir = [&](uint32_t m) -> std::pair<float, float> {
+    if ((n_rays & 3u) == 0u) {
+      const uint32_t q = n_rays >> 2u;
+      if (m == 0u) return {1.0f, 0.0f};
+      if (m == q) return {0.0f, 1.0f};
+      if (m == 2u * q) return {-1.0f, 0.0f};
+      if (m == 3u * q) return {0.0f, -1.0f};
+    } else if ((n_rays & 1u) == 0u && m == (n_rays >> 1u)) {
+      return {-1.0f, 0.0f};
+    }
+    const float ang = dtheta * static_cast<float>(m);
+    return {std::cos(ang), std::sin(ang)};
+  };
+
+  // Precompute normalized log-polar offsets; factor positive alpha_r so all exp args <= 0.
   for (uint32_t r = 0u; r < n_rings; ++r) {
     const float u = (static_cast<float>(r) + 0.5f) * inv_rings;
     const float rad =
-        use_exp ? (r_max * std::expm1(alpha_r * u) / denom) : (r_max * u);
+        pos_alpha ? (r_max * std::exp(alpha_r * (u - 1.0f)) *
+                     (-std::expm1(-alpha_r * u)) / denom)
+                  : (neg_alpha ? (r_max * std::expm1(alpha_r * u) / denom)
+                               : (r_max * u));
     for (uint32_t ray = 0u; ray < n_rays; ++ray) {
-      const float ang = dtheta * static_cast<float>(ray);
-      dx_off[static_cast<size_t>(r) * n_rays + ray] = rad * std::cos(ang);
-      dy_off[static_cast<size_t>(r) * n_rays + ray] = rad * std::sin(ang);
+      const auto [dx_u, dy_u] = fovea_dir(ray);
+      dx_off[static_cast<size_t>(r) * n_rays + ray] = rad * dx_u;
+      dy_off[static_cast<size_t>(r) * n_rays + ray] = rad * dy_u;
     }
   }
 
@@ -1576,9 +1633,12 @@ void exec_pid_conn_kl(const uint32_t *a, std::vector<float> &arena) {
       const float mu0 = (omu0 != NO_BIAS) ? arena[omu0 + i] : 0.0f;
       const float lv0 = (olv0 != NO_BIAS) ? arena[olv0 + i] : 0.0f;
       const float diff = mu - mu0;
-      const float kl =
-          scale * 0.5f *
-          ((lv0 - lv) + std::exp(lv - lv0) + diff * diff * std::exp(-lv0) - 1.0f);
+      const float d = lv - lv0;
+      const float dmu_sq_term =
+          (diff == 0.0f && std::isfinite(lv0))
+              ? 0.0f
+              : (diff * diff * std::exp(-lv0));
+      const float kl = scale * 0.5f * (expm1_minus_x_f32(d) + dmu_sq_term);
       write_or_acc(arena.data(), oout_or_odout + i, kl, acc);
     }
   } else {
@@ -1595,11 +1655,16 @@ void exec_pid_conn_kl(const uint32_t *a, std::vector<float> &arena) {
       const float dout = (oout_or_odout != NO_BIAS) ? arena[oout_or_odout + i] : 1.0f;
       const float w = scale * dout;
       if (odmu != NO_BIAS) {
-        write_or_acc(arena.data(), odmu + i, w * (mu - mu0) * std::exp(-lv0), acc);
+        const float dmu = mu - mu0;
+        const float grad_mu =
+            (dmu == 0.0f && std::isfinite(lv0) && std::isfinite(w))
+                ? 0.0f
+                : (w * dmu * std::exp(-lv0));
+        write_or_acc(arena.data(), odmu + i, grad_mu, acc);
       }
       if (odlv != NO_BIAS) {
         write_or_acc(arena.data(), odlv + i,
-                     w * 0.5f * (std::exp(lv - lv0) - 1.0f), acc);
+                     w * 0.5f * std::expm1(lv - lv0), acc);
       }
     }
   }
@@ -1696,18 +1761,25 @@ void exec_pid_expected_rt(const uint32_t *a, std::vector<float> &arena) {
   const float dt_rt = bits_f(a[7]);
   const uint32_t mode = mode_acc & 1u;
   const bool acc = (mode_acc & ACC) != 0u;
-  if (B == 0u || T == 0u) return;
+  if (B == 0u) return;
 
-  check_range(oz, static_cast<uint64_t>(B) * T, arena.size(), "PID_EXPECTED_RT z");
   if (mode == 0u) {
     check_range(oout_or_odout, B, arena.size(), "PID_EXPECTED_RT out");
+    if (T == 0u) {
+      for (uint32_t b = 0u; b < B; ++b) {
+        write_or_acc(arena.data(), oout_or_odout + b, t0_v, acc);
+      }
+      return;
+    }
   } else {
+    if (T == 0u) return;
     if (oout_or_odout != NO_BIAS) {
       check_range(oout_or_odout, B, arena.size(), "PID_EXPECTED_RT dout");
     }
     check_range(odz, static_cast<uint64_t>(B) * T, arena.size(),
                 "PID_EXPECTED_RT dz");
   }
+  check_range(oz, static_cast<uint64_t>(B) * T, arena.size(), "PID_EXPECTED_RT z");
 
   std::vector<float> h(T);
   std::vector<float> S(static_cast<size_t>(T) + 1u);
@@ -1716,8 +1788,9 @@ void exec_pid_expected_rt(const uint32_t *a, std::vector<float> &arena) {
     S[0] = 1.0f;
     float s_sum = 0.0f;
     for (uint32_t t = 0u; t < T; ++t) {
-      h[t] = sigmoid_f32(arena[z_off + t]);
-      S[t + 1u] = S[t] * (1.0f - h[t]);
+      const float z_t = arena[z_off + t];
+      h[t] = sigmoid_f32(z_t);
+      S[t + 1u] = S[t] * sigmoid_f32(-z_t);
       s_sum += S[t + 1u];
     }
     if (mode == 0u) {
@@ -1963,17 +2036,16 @@ void exec_pid_bold_step(const uint32_t *a, std::vector<float> &arena) {
       const float g_q = g_qn - a_q * (v_out / vp);
 
       // Zero subgradients when exp arguments hit the [-60, 60] clamp boundaries.
-      const float g_rho = a_q * fp * inv_E0;
       const float rho_active =
           (rho_arg > -60.0f && rho_arg < 60.0f) ? 1.0f : 0.0f;
       const float g_fp =
           a_v + a_q * rho_e * inv_E0 +
-          g_rho * (exp_rho * log_1mE0 / (fp * fp)) * rho_active;
+          (a_q * inv_E0) * (exp_rho * log_1mE0 / fp) * rho_active;
 
       const float g_vout = -a_v - a_q * (q / vp);
       const float vout_active =
           (vout_arg > -60.0f && vout_arg < 60.0f) ? 1.0f : 0.0f;
-      const float g_vp = a_q * (v_out * q / (vp * vp)) +
+      const float g_vp = a_q * ((v_out / vp) * (q / vp)) +
                          g_vout * (v_out * inv_alpha / vp) * vout_active;
 
       g_f += g_fp * pos_floor_grad_f32(f_v);

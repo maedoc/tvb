@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import warnings
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -357,15 +358,39 @@ def fit_params_from_prior(
                 raise ValueError(
                     f"Initial value {init_phys!r} for {pname!r} is below Softplus lower bound {bij.lo}."
                 )
-            if init_phys <= bij.lo + 1e-12:
+            if init_phys <= bij.lo:
+                warnings.warn(
+                    f"Initial value {init_phys!r} for {pname!r} lies on Softplus lower bound "
+                    f"{bij.lo}; nudging to {bij.lo + 1e-3!r}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
                 init_phys = bij.lo + 1e-3
+            elif init_phys <= bij.lo + bij.eps:
+                min_eps = float(np.finfo(np.float64).tiny)
+                gap = float(init_phys - bij.lo)
+                if gap < min_eps:
+                    init_phys = bij.lo + min_eps
+                    gap = float(init_phys - bij.lo)
+                bij = Softplus(lo=bij.lo, eps=max(min_eps, min(float(bij.eps), 1e-6 * gap)))
         elif isinstance(bij, Log):
             if has_explicit and init_phys < 0.0:
                 raise ValueError(
                     f"Initial value {init_phys!r} for {pname!r} is negative under Log bijector."
                 )
-            if init_phys <= 1e-12:
+            if init_phys <= 0.0:
+                warnings.warn(
+                    f"Initial value {init_phys!r} for {pname!r} is non-positive under Log bijector; "
+                    "nudging to 1e-3.",
+                    UserWarning,
+                    stacklevel=2,
+                )
                 init_phys = 1e-3
+            elif init_phys <= bij.eps:
+                min_eps = float(np.finfo(np.float64).tiny)
+                if init_phys < min_eps:
+                    init_phys = min_eps
+                bij = Log(eps=max(min_eps, min(float(bij.eps), 1e-6 * init_phys)))
 
         fit_params.append(FitParameter(path=pname, initial=init_phys, bijector=bij))
 

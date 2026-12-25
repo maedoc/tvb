@@ -395,9 +395,9 @@ def test_attn_bias_rejected_on_non_attn_estimators_and_npe(backend):
             est.sample(x[0], n_samples=4, attn_bias=bias)
 
     prior = BoxUniform([-1.5, -1.5], [1.5, 1.5], names=["a", "b"])
-    npe_bad_init = NPE("MAF", estimator_kwargs={"hidden_dims": (10, 10), "attn_bias": bias}, backend=backend)
-    with pytest.raises(ValueError, match="AttnMAF"):
-        npe_bad_init.fit(prior, theta, x, n_epochs=2, batch_size=10)
+    # P2-BUG-V4-01: unknown estimator_kwargs (e.g. AttnMAF-only attn_bias) are rejected eagerly at init.
+    with pytest.raises(TypeError, match="attn_bias"):
+        NPE("MAF", estimator_kwargs={"hidden_dims": (10, 10), "attn_bias": bias}, backend=backend)
 
     npe_maf = NPE("MAF", estimator_kwargs={"hidden_dims": (10, 10)}, backend=backend)
     with pytest.raises(ValueError, match="AttnMAF"):

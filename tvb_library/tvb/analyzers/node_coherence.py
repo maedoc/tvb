@@ -116,7 +116,7 @@ def _coherence(data, sample_rate, nfft=256, imag=False):
         .reshape((nn, ns, nm, nwin, nfft))
     wins *= _hamming(nfft)
     F = numpy.fft.fft(wins)
-    fs = numpy.fft.fftfreq(nfft, 1e3 / sample_rate)
+    fs = numpy.fft.fftfreq(nfft, 1.0 / sample_rate)
     # broadcasts to [node_i, node_j, ..., window, freq] and averages over windows
     g = (F[:, numpy.newaxis] * F.conj()).mean(axis=-2)
     dg = numpy.array([g[i, i].real for i in range(nn)])

@@ -412,6 +412,8 @@ class Generic2dOscillator(Model):
         long-range connectivity and stimulation.
 
         """
+        if vw.ndim != 3 or vw.shape[2] > 1:
+            return self._numpy_dfun(vw, c, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_g2d)
         if nb_dfun is None:
             return self._numpy_dfun(vw, c, local_coupling)

@@ -21,6 +21,7 @@ from __future__ import annotations
 import csv
 import pathlib
 import warnings
+from fractions import Fraction
 from typing import Dict, List, Tuple
 
 import matplotlib.pyplot as plt
@@ -38,8 +39,8 @@ POSTERIOR_CHS = ("O1", "O2", "Oz", "POz", "Pz", "P3", "P4", "P7", "P8")
 BANDS: Dict[str, Tuple[float, float]] = {
     "delta": (1.0, 4.0),
     "theta": (4.0, 8.0),
-    "alpha": (8.0, 13.0),
-    "beta": (13.0, 30.0),
+    "alpha": (8.0, 12.0),
+    "beta": (12.0, 30.0),
     "gamma": (30.0, 40.0),
 }
 BAND_ORDER = ("delta", "theta", "alpha", "beta", "gamma")
@@ -133,14 +134,14 @@ def _select_clean_epochs(
 
 
 def analyze_dmt_eeg(rec: Dict[str, object], fit_range: Tuple[float, float] = (3.0, 40.0)) -> Dict[str, object]:
-    """Compute CAR, unified 2–40 Hz RMS-cleaned per-epoch Welch PSD, ``1/f`` slope, bandpower, and LZC."""
+    """Compute CAR, unified 3–40 Hz RMS-cleaned per-epoch Welch PSD, ``1/f`` slope, bandpower, and LZC."""
     fs = float(rec["sfreq"])
     ch_names = list(rec["ch_names"])
     x = np.asarray(rec["data"], dtype=np.float64)
     x = x - x.mean(axis=0, keepdims=True)
-    # Single 2–40 Hz bandpass suppresses the 1 Hz drift spike in S32-DMT.bdf so
-    # relative bandpower and the clean-epoch RMS mask are unified across PSD, LZC, and SpEnt.
-    sos = signal.butter(4, [2.0, min(40.0, 0.45 * fs)], btype="bandpass", fs=fs, output="sos")
+    # Unified 3–40 Hz bandpass suppresses the 0.6/2.1 Hz blink/drift skirt in S32-DMT.bdf
+    # (aligned with the 3–40 Hz 1/f fit range) while preserving the clean-epoch RMS mask across PSD, LZC, and SpEnt.
+    sos = signal.butter(4, [3.0, min(40.0, 0.45 * fs)], btype="bandpass", fs=fs, output="sos")
     xf = signal.sosfiltfilt(sos, x, axis=1)
     eps, keep_mask = _select_clean_epochs(xf, fs, epoch_s=4.0, return_mask=True)
 
@@ -157,7 +158,7 @@ def analyze_dmt_eeg(rec: Dict[str, object], fit_range: Tuple[float, float] = (3.
         psd_epochs.append(psd_e)
     psd = np.mean(psd_epochs, axis=0)
     psd_post = psd[:, post_idx].mean(axis=1)
-    _, exp_all, _ = spectral.detrend_one_over_f(freqs, psd, fit_range=fit_range, axis=0)
+    _, exp_all, _ = spectral.detrend_one_over_f(freqs, psd[:, post_idx], fit_range=fit_range, axis=0)
     bp = spectral.compute_bandpower(freqs, psd_post, BANDS, relative=True)
 
     step = max(1, int(round(fs / 100.0)))
@@ -217,9 +218,13 @@ def analyze_tvb_eeg(
     psd_mean = psd.mean(axis=1)
     _, exp_all, _ = spectral.detrend_one_over_f(freqs, psd, fit_range=fit_range, axis=0)
     bp = spectral.compute_bandpower(freqs, psd_mean, BANDS, relative=True)
-    step = max(1, int(round(fs_hz / 125.0)))
-    lzcs = [float(complexity.compute_lzc(x[::step, i])) for i in range(x.shape[1])]
-    spes = [float(complexity.compute_spectral_entropy(x[::step, i])) for i in range(x.shape[1])]
+    if abs(fs_hz - 100.0) > 1e-6:
+        ratio = Fraction(100.0 / fs_hz).limit_denominator(100)
+        x_100 = signal.resample_poly(x, ratio.numerator, ratio.denominator, axis=0)
+    else:
+        x_100 = x
+    lzcs = [float(complexity.compute_lzc(x_100[:, i])) for i in range(x_100.shape[1])]
+    spes = [float(complexity.compute_spectral_entropy(x_100[:, i])) for i in range(x_100.shape[1])]
     return {
         "freqs": freqs,
         "psd_mean": psd_mean,
@@ -261,7 +266,7 @@ def _plot_emp_psd(ax, emp_ec: Dict[str, object], emp_dmt: Dict[str, object]) -> 
     ref = float(np.max(pe[m])) + 1e-18
     ax.semilogy(fe[m], pe[m] / ref, color="#2b6cb0", lw=2.0, label=f"EC (slope={emp_ec['one_over_f_exp']:.2f})")
     ax.semilogy(fd[m], pd[m] / ref, color="#d53f8c", lw=2.0, label=f"DMT (slope={emp_dmt['one_over_f_exp']:.2f})")
-    ax.axvspan(8.0, 13.0, color="gray", alpha=0.14)
+    ax.axvspan(8.0, 12.0, color="gray", alpha=0.14)
     ax.set_xlabel("Frequency (Hz)")
     ax.set_ylabel("Normalized posterior PSD")
     ax.set_title("Empirical S32 EC vs. DMT PSD", fontsize=10, fontweight="bold")
@@ -275,9 +280,9 @@ def _plot_emp_bands(ax, emp_ec: Dict[str, object], emp_dmt: Dict[str, object]) -
     ax.bar(x - w / 2, [emp_ec["bandpower"][k] for k in BAND_ORDER], w, color="#2b6cb0", label="EC")
     ax.bar(x + w / 2, [emp_dmt["bandpower"][k] for k in BAND_ORDER], w, color="#d53f8c", label="DMT")
     ax.set_xticks(x)
-    ax.set_xticklabels([k.capitalize() for k in BAND_ORDER], fontsize=8.5)
+    ax.set_xticklabels(["Delta*\n(3–4 Hz)" if k == "delta" else k.capitalize() for k in BAND_ORDER], fontsize=8.0)
     ax.set_ylabel("Relative posterior power")
-    ax.set_title("Empirical Band Shift (2–40 Hz, per-epoch PSD)", fontsize=9.1, fontweight="bold")
+    ax.set_title("Empirical Band Shift (3–40 Hz, per-epoch PSD)", fontsize=9.1, fontweight="bold")
     ax.legend(frameon=False, fontsize=8)
     ax.grid(axis="y", alpha=0.25)
 
@@ -287,7 +292,7 @@ def _plot_tvb_sweep_metrics(ax, s_vals: np.ndarray, sweep_metrics: List[Dict[str
     lzcs = [float(r["lzc"]) for r in sweep_metrics]
     ax.plot(s_vals, slopes, marker="o", color="#2b6cb0", lw=2.0, label="1/f slope")
     ax.set_xlabel("5-HT2A gain s")
-    ax.set_ylabel("1/f exponent (flattening ↑)", color="#2b6cb0")
+    ax.set_ylabel("1/f log-log slope (flattening ↑)", color="#2b6cb0")
     ax.set_title("TVB Zerlaut 5-HT2A Sweep", fontsize=10, fontweight="bold")
     ax2 = ax.twinx()
     ax2.plot(s_vals, lzcs, marker="s", color="#d53f8c", lw=2.0, label="LZC")

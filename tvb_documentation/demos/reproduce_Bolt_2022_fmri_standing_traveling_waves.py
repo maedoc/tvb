@@ -37,7 +37,7 @@
 # | Empirical data | HCP vertex-level CIFTI rs-fMRI (`59,412` grayordinates) | Compact open pickles from `tsb46/BOLD_WAVES/demo_files/` (`pca_complex_eigenvalues.pkl`, `pca_complex_ts.pkl`, `global_synch_results_w50.pkl`) |
 # | Manuscript figures | Published Nature Neuroscience figs | **Not copied** — empirical data plotted directly from open pickles alongside TVB outputs |
 # | Generative TVB model | Empirical spatiotemporal decomposition | Explicit 76-region `models.SupHopf` + `Difference` delayed coupling (`nb.sweep` over `(G, cv)`) + `apply_balloon_windkessel` (`TR = 0.72 s`) |
-# | Wave analyzers | CPCA, lag projections, QPPs, global synchrony | Hilbert CPCA scree, phase-delay vs. lag projection, plus `tvb.analyzers.waves.{local_kuramoto_order, amplitude_turbulence, information_cascade}` |
+# | Wave analyzers | CPCA, signed lag-covariance peak projections, QPPs, global synchrony | Hilbert CPCA scree, phase-delay vs. `|xc|`-weighted lag-centroid proxy (`extract_lag_projection`), plus `tvb.analyzers.waves.{local_kuramoto_order, amplitude_turbulence, information_cascade}` |
 
 # %% [markdown]
 # ## 1. Empirical Open CPCA Dataset (`tsb46/BOLD_WAVES/demo_files/`)
@@ -78,7 +78,7 @@ plt.show()
 # %% [markdown]
 # ## 2. Whole-Brain Delayed Infra-Slow `SupHopf` + Balloon BOLD `(G, cv)` Sweep
 #
-# We build a 76-region TVB `SupHopf` network directly in the infra-slow band ($f_0 = 0.045\text{ Hz}$, $a = -0.02\text{ s}^{-1}$) with diffusive `Difference` coupling on the empirical structural connectome and finite axonal conduction delays `lengths / cv`. Using `nb.sweep(..., grid=True)`, we sweep coupling `G` and effective propagation speed `cv` (spanning slow delayed wave propagation to near-instantaneous coupling), pass each run through `apply_balloon_windkessel` (`TR = 0.72 s`), and evaluate CPCA + TVB wave analyzers.
+# We build a 76-region TVB `SupHopf` network directly in the infra-slow band ($f_0 = 0.045\text{ Hz}$, $a = -0.02\text{ s}^{-1}$) with diffusive `Difference` coupling on the empirical structural connectome and finite axonal conduction delays `lengths / cv`. Using `nb.sweep(..., grid=False)` with paired flattened `(G, cv)` arrays (`ctx.intra#0` and `ctx.intra#1`), we sweep coupling `G` and effective propagation speed `cv` (spanning slow delayed wave propagation to near-instantaneous coupling), pass each run through `apply_balloon_windkessel` (`TR = 0.72 s`), and evaluate CPCA + TVB wave analyzers.
 
 # %%
 conn = Connectivity.from_file()
@@ -144,6 +144,8 @@ print(
 # ## 3. Complex PCA Scree, Lag Projection & `tvb.analyzers.waves` Metrics
 #
 # For every `(G, cv)` cell, we compute Balloon-Windkessel BOLD at `TR = 0.72 s` (`dt = 180 ms`), apply analytic Hilbert CPCA, and evaluate `local_kuramoto_order`, `amplitude_turbulence`, and `information_cascade`. We select the working point minimizing the normalized top-10 scree mismatch against empirical `pca_complex_eigenvalues.pkl` while maintaining non-trivial phase-delay spread.
+#
+# > **Demo-scale negative-result caveat**: On this compact `4×4` grid, the selected working point hits the upper/right boundary (`G = 1.40`, `cv = 500 mm/s`, near-instantaneous coupling), yielding near-degenerate `cPC1 ≈ cPC2` (`~30%/28%` vs. empirical `45%/14%`) and a weak, non-significant circular-linear correlation between the `|xc|`-weighted lag-centroid proxy and cPC1 phase delay (`r_cl = 0.133`, `p = 0.509` vs. vertex-level HCP `r = 0.81` in Bolt et al., 2022 Sec. 4). The high scree correlation (`r = 0.846`) is driven mainly by tail decay rather than sharp `cPC1 >> cPC2` dominance.
 
 # %%
 emp_norm = emp_eigs / emp_eigs.sum()

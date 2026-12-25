@@ -526,7 +526,7 @@ def run_core_protocols() -> Dict[str, Dict[str, np.ndarray]]:
         "2Hz-TUS": dict(onset_s=10.0, period_ms=250.0, stim_mode=0.0, dur_s=80.0, post_s=300.0, prf_hz=2.0, pulse_w_s=0.050, q_mod=0.3, amp_u=au),
         "5Hz(cTB)-TUS": dict(onset_s=10.0, period_ms=250.0, stim_mode=0.0, dur_s=80.0, post_s=300.0, prf_hz=5.0, pulse_w_s=0.020, q_mod=0.3, amp_u=au),
         "10Hz-TUS": dict(onset_s=10.0, period_ms=250.0, stim_mode=0.0, dur_s=80.0, post_s=300.0, prf_hz=10.0, pulse_w_s=0.010, q_mod=0.3, amp_u=au),
-        "30Hz-TUS": dict(onset_s=10.0, period_ms=250.0, stim_mode=0.0, dur_s=80.0, post_s=300.0, prf_hz=30.0, pulse_w_s=0.1 / 30.0, q_mod=0.3, amp_u=au),
+        "30Hz-TUS": dict(onset_s=10.0, period_ms=250.0, stim_mode=0.0, dur_s=80.0, post_s=300.0, prf_hz=30.0, pulse_w_s=0.1 / 30.0, q_mod=0.3, amp_u=au, dt_ms=1.0 / 30.0),
     }
     with ProcessPoolExecutor(max_workers=12) as ex:
         results = dict(ex.map(_run_proto_worker, list(protos.items())))
@@ -551,7 +551,9 @@ def run_fig4_tus_sweeps() -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
     for d in durs:
         jobs.append(("dur", float(d), dict(onset_s=10.0, dur_s=float(d), post_s=200.0, period_ms=500.0, stim_mode=0.0, prf_hz=5.0, pulse_w_s=0.020, q_mod=0.3, amp_u=au0)))
     for p in prfs:
-        jobs.append(("prf", float(p), dict(onset_s=10.0, dur_s=80.0, post_s=200.0, period_ms=500.0, stim_mode=0.0, prf_hz=float(p), pulse_w_s=0.1 / float(p), q_mod=0.3, amp_u=au0)))
+        # Commensurate dt_ms = 1/30 ms eliminates discrete-step aliasing at PRF = 30 Hz (1000 steps/period, 100 steps/pulse, 60 steps/carrier cycle).
+        dt_prf = 1.0 / 30.0 if float(p) == 30.0 else 0.1
+        jobs.append(("prf", float(p), dict(onset_s=10.0, dur_s=80.0, post_s=200.0, period_ms=500.0, dt_ms=dt_prf, stim_mode=0.0, prf_hz=float(p), pulse_w_s=0.1 / float(p), q_mod=0.3, amp_u=au0)))
     for dc in dcs:
         jobs.append(("dc_fixed", float(dc * 100.0), dict(onset_s=10.0, dur_s=80.0, post_s=200.0, period_ms=500.0, stim_mode=0.0, prf_hz=5.0, pulse_w_s=float(dc) / 5.0, q_mod=0.3, amp_u=au0)))
         jobs.append(("dc_energy", float(dc * 100.0), dict(onset_s=10.0, dur_s=8.0 / float(dc), post_s=200.0, period_ms=500.0, stim_mode=0.0, prf_hz=5.0, pulse_w_s=float(dc) / 5.0, q_mod=0.3, amp_u=au0)))
@@ -641,7 +643,7 @@ def plot_fig2_bars(protos: Dict[str, Dict[str, np.ndarray]]) -> plt.Figure:
     axes[1, 1].text(3 + 0.18, 5.2, "N/A", ha="center", va="bottom", fontsize=7.5, color="#666")
     axes[1, 1].axhline(0, color="#333", lw=0.8)
     axes[1, 1].set_xticks(range(4)); axes[1, 1].set_xticklabels(keys_e, fontsize=8)
-    axes[1, 1].set_ylabel("% change from baseline"); axes[1, 1].set_title("e  TUS PRF protocols (80s, 10% DC, post=300s)", fontweight="bold")
+    axes[1, 1].set_ylabel("% change from baseline"); axes[1, 1].set_title("e  TUS PRF (30 Hz replaces paper 20 Hz)", fontweight="bold")
     axes[1, 1].legend(frameon=False, fontsize=7.5)
     fig.suptitle("Tian et al. (2026) Fig. 2 — Unified TUS-TMS Plasticity Predictions", fontsize=12, fontweight="bold")
     fig.tight_layout()
@@ -681,7 +683,7 @@ def plot_supp_s1_omega() -> plt.Figure:
 
 
 def plot_supp_s3_full_traces(protos: Dict[str, Dict[str, np.ndarray]]) -> plt.Figure:
-    """Supp. Fig. S3: Complete untruncated trajectories for core cTB & rTMS protocols."""
+    """Supp. Fig. S3: Complete untruncated trajectories for the 4 core cTB protocols."""
     names = ("cTB-TUS-40s", "cTB-TUS-80s", "cTB-TMS-40s", "cTB-TMS-80s")
     fig, axes = plt.subplots(2, 2, figsize=(12.2, 6.8), sharey=False)
     for ax, name in zip(axes.ravel(), names):
@@ -731,7 +733,7 @@ def plot_fig3e_mechanistic(protos: Dict[str, Dict[str, np.ndarray]]) -> plt.Figu
         if idx == 0:
             h1, l1 = ax.get_legend_handles_labels()
             h2, l2 = ax2.get_legend_handles_labels()
-            ax2.legend(h1 + h2, l1 + l2, frameon=True, facecolor="white", framealpha=0.92, fontsize=6.5, loc="center right", ncol=2, bbox_to_anchor=(0.99, 0.56))
+            ax2.legend(h1 + h2, l1 + l2, frameon=True, facecolor="white", framealpha=0.92, fontsize=6.5, loc="lower right", ncol=2, bbox_to_anchor=(0.99, 0.08))
     fig.suptitle("Tian et al. (2026) Fig. 3e — Calcium & Plasticity Trajectories", fontsize=12, fontweight="bold")
     fig.tight_layout()
     return fig
@@ -763,9 +765,8 @@ def plot_fig4_sweeps(sweeps: Dict[str, Tuple[np.ndarray, np.ndarray]]) -> plt.Fi
             ax.plot(x[i_hi], y[i_hi], "v", color="#555555", ms=7, zorder=5, label=f"LTD min ($A_u$={x[i_hi]:.0f})")
             ax.legend(frameon=False, fontsize=7.0, loc="upper right")
         if key == "dc_energy":
-            m_fit = x >= 5.0
-            sl, ic, r, p, _ = stats.linregress(x[m_fit], y[m_fit])
-            ax.plot(x[m_fit], sl * x[m_fit] + ic, "k--", lw=1.3, label=f"k={sl:.2f}, p={p:.2g}")
+            sl, ic, r, p, _ = stats.linregress(x, y)
+            ax.plot(x, sl * x + ic, "k--", lw=1.3, label=f"all {len(x)}: k={sl:.2f}, p={p:.2g}")
             ax.legend(frameon=False, fontsize=7.5)
     axes[1, 2].axis("off")
     fig.suptitle("Tian et al. (2026) Fig. 4 — TUS Parameter Sweep Predictions (post = 200 s)", fontsize=12, fontweight="bold")

@@ -159,7 +159,8 @@ def compute_feature_pca(feat_mat: np.ndarray, myelin: np.ndarray) -> Dict[str, n
     pc1 = u[:, 0] * s[0]
     pc2 = u[:, 1] * s[1]
     pc3 = u[:, 2] * s[2]
-    # Orient PC1 so positive values reflect lower myelin (transmodal / slower end).
+    # Orient PC1 so positive values align with lower T1w/T2w myelin (ventromedial/limbic end,
+    # which shows lower autocorrelation in Shafiei et al., 2020 Fig. 3c).
     if float(np.corrcoef(pc1, myelin)[0, 1]) > 0.0:
         pc1 = -pc1
     return {"pc1": pc1, "pc2": pc2, "pc3": pc3, "var_exp": var_exp}
@@ -270,6 +271,7 @@ def plot_fig3_tvb_vs_empirical(
     r_fc_ana_ref: float,
     rww_grad_bold_ac1: np.ndarray | None = None,
     selected_g: float | None = None,
+    selected_g_homo: float | None = None,
 ) -> plt.Figure:
     """Compare homogeneous vs. myelin-graded analytical and ReducedWongWang TVB models."""
     fig, axes = plt.subplots(2, 2, figsize=(12.6, 8.6), constrained_layout=True)
@@ -287,8 +289,13 @@ def plot_fig3_tvb_vs_empirical(
     axes[0, 1].scatter(myelin, rww_grad_ac1, s=16, alpha=0.72, color="#e76f51", label="Myelin-graded (β=0.12)")
     axes[0, 1].set_xlabel("T1w/T2w cortical myelin")
     axes[0, 1].set_ylabel("Simulated RWW AC (S, τ=0.70 s)")
-    g_tag = f", G={selected_g:.2f}" if selected_g is not None else ""
-    axes[0, 1].set_title(f"(b) TVB ReducedWongWang AC vs. Myelin (nsig=1e-5{g_tag})")
+    if selected_g is not None and selected_g_homo is not None:
+        g_tag = f", G_h={selected_g_homo:.2f}, G_g={selected_g:.2f}"
+    elif selected_g is not None:
+        g_tag = f", G={selected_g:.2f}"
+    else:
+        g_tag = ""
+    axes[0, 1].set_title(f"(b) TVB ReducedWongWang AC vs. Myelin (nsig=1e-4{g_tag})")
     axes[0, 1].legend(frameon=False, fontsize=8.5)
 
     # (c) Coupling G-sweep FC correlation

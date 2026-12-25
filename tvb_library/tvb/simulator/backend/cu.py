@@ -53,9 +53,11 @@ class CuBackend(MakoUtilMix):
         source = self.render_template(template_source, content)
         if print_source:
             print(source)
+        if not pycuda_available:
+            raise RuntimeError("PyCUDA is not available; cannot build CUDA kernel.")
         try:
             module = SourceModule(source)
-        except pycuda.driver.CompileError as exc:
+        except drv.CompileError as exc:
             print(self.insert_line_numbers(source))
             raise exc
         func = module.get_function(name)

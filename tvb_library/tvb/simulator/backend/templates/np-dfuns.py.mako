@@ -24,6 +24,48 @@
 ##
 ##
 
+<%
+    import ast
+
+    class _IfExpToWhere(ast.NodeTransformer):
+        def visit_IfExp(self, node):
+            self.generic_visit(node)
+            return ast.Call(
+                func=ast.Attribute(
+                    value=ast.Name(id='np', ctx=ast.Load()),
+                    attr='where',
+                    ctx=ast.Load(),
+                ),
+                args=[node.test, node.body, node.orelse],
+                keywords=[],
+            )
+
+    def _np_expr(expr_str):
+        tree = ast.parse(expr_str, mode='eval')
+        tree = _IfExpToWhere().visit(tree)
+        ast.fix_missing_locations(tree)
+        return ast.unparse(tree)
+%>
+
+sin, cos, exp, log, where, tanh, sqrt, abs, floor, ceil, clip, minimum, maximum = (
+    np.sin, np.cos, np.exp, np.log, np.where,
+    np.tanh, np.sqrt, np.abs, np.floor, np.ceil, np.clip, np.minimum, np.maximum,
+)
+
+% if hasattr(sim.model, 'dfun_constants'):
+% for _cname, _cval in sim.model.dfun_constants.items():
+${_cname} = ${_cval}
+% endfor
+% endif
+
+% if hasattr(sim.model, 'dfun_helpers'):
+% for _fname, _fargs, _fexpr in sim.model.dfun_helpers:
+def ${_fname}(${_fargs}):
+    return ${_np_expr(_fexpr)}
+
+% endfor
+% endif
+
 def dfuns(dX, state, cX, parmat):
 
 % for par in sim.model.global_parameter_names:
@@ -37,10 +79,19 @@ def dfuns(dX, state, cX, parmat):
     pi = np.pi
 
     # unpack coupling terms and states as in dfuns
-    ${','.join(sim.model.coupling_terms)} = cX
+% if sim.model.coupling_terms:
+    ${','.join(sim.model.coupling_terms)}, = cX
+% endif
     ${','.join(sim.model.state_variables)} = state
+
+% if hasattr(sim.model, 'dfun_intermediates'):
+    # compute shared intermediates
+% for _iname, _iexpr in sim.model.dfun_intermediates:
+    ${_iname} = ${_np_expr(_iexpr)}
+% endfor
+% endif
 
     # compute dfuns
 % for svar in sim.model.state_variables:
-    dX[${loop.index}] = ${sim.model.state_variable_dfuns[svar]};
+    dX[${loop.index}] = ${_np_expr(sim.model.state_variable_dfuns[svar])};
 % endfor

@@ -70,14 +70,14 @@ print(
 )
 print(
     f"Empirical log2(SDI) range: [{emp_log2.min():.2f}, {emp_log2.max():.2f}] | "
-    f"median half-energy cutoff k={float(emp['cut_mean']):.1f} | "
+    f"mean half-energy cutoff k={float(emp['cut_mean']):.1f} (median={float(np.median(emp['cuts'])):.1f}) | "
     f"split-half r={float(emp['split_half_r']):+.3f}"
 )
 
 # %% [markdown]
 # ## 2. Analytical Diffusive Baseline (`lyapunov_lagged_fc` Cross-Check)
 #
-# For diffusive linear dynamics $\dot{x} = -(I + G L)x + \eta$ with $Q = I$, the exact stationary covariance is $C(G) = \frac{1}{2} U \operatorname{diag}\!\big((1 + G\lambda_k)^{-1}\big) U^\top$. We verify exact agreement against `tvb.analyzers.control.lyapunov_lagged_fc` at $G = 5$ and sweep $G \in [0.2, 25]$. Note that empirical `X_RS` rows are demeaned without z-scoring (faithful to Preti & Van De Ville, 2019).
+# For diffusive linear dynamics $\dot{x} = -(I + G L)x + \eta$ with $Q = I$, the exact stationary covariance is $C(G) = \frac{1}{2} U \operatorname{diag}\!\big((1 + G\lambda_k)^{-1}\big) U^\top$. We verify exact agreement against `tvb.analyzers.control.lyapunov_lagged_fc` at $G = 5$ and sweep $G \in [0.2, 1000]$ to capture the interior correlation peak. Note that empirical `X_RS` rows are demeaned without z-scoring, matching the authors' released `X_RS_10subjects.mat` file (row SDs span `[9.84, 140.50]`, median `39.16`), although the published Methods text specifies z-scoring.
 
 # %%
 g_check = 5.0
@@ -90,11 +90,13 @@ print(
     f"{np.max(np.abs(psd_lyap / psd_lyap.sum() - ana_ref['psd_norm'])):.2e}"
 )
 
-g_grid = np.logspace(-0.7, 1.4, 10)
+g_grid = np.logspace(-0.7, 3.0, 20)
 sweep_ana = preti2019.sweep_analytical_g(eigvals, eigvecs, emp_log2, g_grid)
-ana_best = preti2019.analytical_laplacian_sdi(eigvals, eigvecs, 15.0)
+i_best = int(np.argmax(sweep_ana["r_vals"]))
+g_best = float(g_grid[i_best])
+ana_best = preti2019.analytical_laplacian_sdi(eigvals, eigvecs, g_best)
 print(
-    f"Best analytical G=15.0: r(emp, ana)={float(pearsonr(emp_log2, ana_best['log2_sdi']).statistic):+.3f} "
+    f"Best analytical G={g_best:.1f}: r(emp, ana)={float(pearsonr(emp_log2, ana_best['log2_sdi']).statistic):+.3f} "
     f"| cutoff k={ana_best['cut']}"
 )
 
@@ -104,9 +106,9 @@ print(
 # We explicitly construct TVB's `models.SupHopf` on the empirical `SC_avg56` connectome (infra-slow $f = 0.04\text{ Hz}$, $a = -2\times 10^{-5}\text{ ms}^{-1}$, diffusive `Difference` coupling `g = 5.0e-3 ms^-1`, which is **250× |a|**).
 #
 # **Important apples-to-apples controls**:
-# - Cell 2 uses the **normalized** Laplacian $L_{\mathrm{norm}} = I - D^{-1/2} W D^{-1/2}$ ($r \approx +0.29$), whereas TVB's `Difference` coupling implements the **unnormalized** Laplacian $L_{\mathrm{unnorm}} = D - W$. Because empirical $\log_2(\mathrm{SDI})$ correlates strongly with raw degree ($r = -0.772$), the exact linear `L_unnorm` baseline ($J = aI - g L_{\mathrm{unnorm}}$) already matches or exceeds the homogeneous `SupHopf` correlation ($r = +0.607$ vs. $+0.573$).
+# - Cell 2 uses the **normalized** Laplacian $L_{\mathrm{norm}} = I - D^{-1/2} W D^{-1/2}$ (peaking at $r \approx +0.77$ near $G \approx 408$, $k = 3$), whereas TVB's `Difference` coupling implements the **unnormalized** Laplacian $L_{\mathrm{unnorm}} = D - W$. Because empirical $\log_2(\mathrm{SDI})$ correlates strongly with raw degree ($r = -0.772$), the exact linear `L_unnorm` baseline ($J = aI - g L_{\mathrm{unnorm}}$) already matches or exceeds the homogeneous `SupHopf` correlation ($r = +0.607$ vs. $+0.573$).
 # - Scaling `nsig` by $(0.4 + 1.4\,y_{\mathrm{norm}})^2$ introduces a **20.25× noise-variance ratio** along MNI $y$ (which already correlates $r = +0.460$ with empirical $\log_2(\mathrm{SDI})$); we compare directly against the linear `L_unnorm` baseline with that same diagonal $Q = \operatorname{diag}\!\big((0.4 + 1.4\,y_{\mathrm{norm}})^2\big)$.
-# - Empirical `X_RS` (0.01–0.10 Hz bandpass-filtered HCP BOLD) has a much steeper harmonic decay (per-subject cutoffs `k = 1–29`, mean `11.1`) than broadband unfiltered `SupHopf` state `x` (`k ≈ 99–108`, coarse `dt = 50 ms`, no Balloon-Windkessel HRF or bandpass filter).
+# - Empirical `X_RS` (0.01–0.15 Hz bandpass-filtered HCP BOLD) has a much steeper harmonic decay (per-subject cutoffs `k = 1–29`, mean `11.1`) than broadband unfiltered `SupHopf` state `x` (`k ≈ 99–108`, coarse `dt = 50 ms`, no Balloon-Windkessel HRF or bandpass filter).
 
 # %%
 sc_norm = sc / max(float(np.linalg.norm(sc, 2)), 1e-12)
@@ -174,6 +176,7 @@ print(f"Empirical per-subject cutoff range: k={int(emp['cuts'].min())}–{int(em
 fig_1 = preti2019.plot_fig1_harmonic_psd(
     eigvals, emp["psd_norm"], ana_best["psd_norm"], sdi_het["psd"],
     float(emp["cut_mean"]), float(sdi_het["cutoff_idx"]),
+    g_best=g_best,
 )
 plt.show()
 fig_2 = preti2019.plot_fig2_sdi_topography(

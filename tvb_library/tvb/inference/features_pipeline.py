@@ -333,6 +333,9 @@ def _normalize_times_spec(raw_times: Any) -> Optional[Union[np.ndarray, Dict[Any
     return np.asarray(raw_times, dtype=np.float64).ravel()
 
 
+_UNSET: Any = object()
+
+
 class FeaturePipeline(ReprHTMLMixin):
     """Unified offline + online C++ Monte Carlo feature extraction pipeline.
 
@@ -347,38 +350,34 @@ class FeaturePipeline(ReprHTMLMixin):
         feature_params: Optional[Mapping[str, Any]] = None,
         monitor_names: Optional[Union[str, Sequence[Union[str, int]]]] = None,
         voi_indices: Optional[Union[Sequence[int], Mapping[Any, Sequence[int]]]] = None,
-        burn_in_ms: float = 0.0,
-        windows_ms: Optional[Sequence[Tuple[float, float]]] = None,
-        peak_threshold: float = 0.0,
-        peak_min_distance_ms: float = 10.0,
-        sc_tril: Optional[Sequence[float]] = None,
-        fcd_win_samples: int = 10,
-        fcd_step_samples: int = 2,
-        stft_win_samples: int = 64,
-        stft_hop_samples: int = 32,
-        stft_f_max_hz: float = 60.0,
-        spatial_reduction: Optional[str] = None,
-        roi_indices: Optional[Sequence[int]] = None,
-        fs: Optional[Union[float, Mapping[Any, float]]] = None,
-        times_ms: Optional[Union[Sequence[float], np.ndarray, Mapping[Any, Any]]] = None,
-        nan_fill_value: Optional[float] = None,
-        fc_shrinkage: float = DEFAULT_FC_SHRINKAGE,
-        welch_nperseg: int = DEFAULT_WELCH_NPERSEG,
-        welch_noverlap: int = DEFAULT_WELCH_NOVERLAP,
-        welch_log: bool = DEFAULT_WELCH_LOG,
-        soft_peak_temp: float = DEFAULT_SOFT_PEAK_TEMP,
+        burn_in_ms: Any = _UNSET,
+        windows_ms: Any = _UNSET,
+        peak_threshold: Any = _UNSET,
+        peak_min_distance_ms: Any = _UNSET,
+        sc_tril: Any = _UNSET,
+        fcd_win_samples: Any = _UNSET,
+        fcd_step_samples: Any = _UNSET,
+        stft_win_samples: Any = _UNSET,
+        stft_hop_samples: Any = _UNSET,
+        stft_f_max_hz: Any = _UNSET,
+        spatial_reduction: Any = _UNSET,
+        roi_indices: Any = _UNSET,
+        fs: Any = _UNSET,
+        times_ms: Any = _UNSET,
+        nan_fill_value: Any = _UNSET,
+        fc_shrinkage: Any = _UNSET,
+        welch_nperseg: Any = _UNSET,
+        welch_noverlap: Any = _UNSET,
+        welch_log: Any = _UNSET,
+        soft_peak_temp: Any = _UNSET,
     ):
         fp = normalize_feature_options(feature_params) if feature_params is not None else {}
 
         def _pick(key: str, val, default):
-            if default is None:
-                if val is not None:
-                    return val
-                return fp.get(key, None)
-            if isinstance(val, np.ndarray) or val != default:
+            if val is not _UNSET:
                 return val
             fp_val = fp.get(key)
-            return val if fp_val is None else fp_val
+            return default if fp_val is None else fp_val
 
         self.features = (
             dict(features)
@@ -599,6 +598,7 @@ class FeaturePipeline(ReprHTMLMixin):
         entry_idx: int,
         ent: Mapping[str, Any],
         explicit_fs: Optional[Union[float, Mapping[Any, float]]] = None,
+        times_ms: Optional[Any] = None,
     ) -> float:
         mkey = ent["monitor"]
         keys = self._entry_lookup_keys(entry_idx, ent)
@@ -607,6 +607,14 @@ class FeaturePipeline(ReprHTMLMixin):
             val = self._lookup_fs_source(src, keys, allow_sole)
             if val is not None:
                 return val
+        if times_ms is not None:
+            t_arr = np.asarray(times_ms, dtype=np.float64)
+            t_1d = t_arr[0] if (t_arr.ndim == 2 and t_arr.shape[0] > 0) else t_arr
+            if t_1d.size >= 2:
+                from tvb.simulator.backend.feature_schema import infer_fs_hz_from_times_ms
+                inferred = float(infer_fs_hz_from_times_ms(t_1d, default_fs=np.nan))
+                if np.isfinite(inferred) and inferred > 0.0:
+                    return inferred
         warnings.warn(
             f"FeaturePipeline._resolve_fs_for_entry: no sampling rate found for entry "
             f"{entry_idx} (monitor={mkey!r}); falling back to default fs=1000.0 Hz. "
@@ -696,6 +704,11 @@ class FeaturePipeline(ReprHTMLMixin):
                 if t_list is not None:
                     t_map[k] = t_list
             n_sims = int(next(iter(norm_traces.values())).shape[0]) if norm_traces else 0
+            for k, arr_5d in norm_traces.items():
+                if int(arr_5d.shape[0]) != n_sims:
+                    raise ValueError(
+                        f"Trace entry {k!r} has n_sims={int(arr_5d.shape[0])}, expected {n_sims}."
+                    )
             return n_sims, None, norm_traces, (t_map if t_map else None)
         norm_single, t_list = self._normalize_trace_and_times(
             traces, batch_first, preserve_f32=preserve_f32
@@ -851,8 +864,8 @@ class FeaturePipeline(ReprHTMLMixin):
                 if not np.all(np.isfinite(ts_4d)):
                     sim_traces_finite = False
 
-                fs_ei = self._resolve_fs_for_entry(ei, ent, explicit_fs=fs)
                 t_ei = self._resolve_times_for_entry(ei, ent, i, tuple_times, times_ms)
+                fs_ei = self._resolve_fs_for_entry(ei, ent, explicit_fs=fs, times_ms=t_ei)
                 pdict_ei = self._build_params_dict(fs_ei, times_ms=t_ei)
 
                 res_pairs = feat_mod.compute_features(
@@ -923,11 +936,11 @@ class FeaturePipeline(ReprHTMLMixin):
         for ei, ent in enumerate(self._entries):
             ts_5d = self._resolve_entry_traces(ei, ent, norm_single, norm_traces)
             vois = ent["voi_indices"]
-            fs_ei = self._resolve_fs_for_entry(ei, ent, explicit_fs=fs)
             n_time = int(ts_5d.shape[1])
             t_arr, t_shared = self._resolve_entry_times_batch(
                 ei, ent, n_sims, n_time, tuple_times, times_ms
             )
+            fs_ei = self._resolve_fs_for_entry(ei, ent, explicit_fs=fs, times_ms=t_arr)
 
             segs = entry_segments[ei]
             if not any(kind == "cpp" for kind, _ in segs):

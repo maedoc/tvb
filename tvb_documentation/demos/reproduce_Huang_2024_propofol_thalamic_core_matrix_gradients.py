@@ -41,16 +41,16 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Huang et al. (2024) | This Demo |
 # |---|---|---|
-# | Cohort | Multi-subject propofol fMRI (`ds003171`) | Single-subject `sub-02CB` raw unpreprocessed BOLD (`restawake`, `restlight`, `restdeep`, CC0; no motion/slice-timing/skull-strip; `restlight` exhibits global co-fluctuation with elevated `EV1=0.411`) |
-# | Parcellation | Schaefer-400 + thalamic voxel mapping | Pure-Python `gzip`/`struct` NIfTI-1 reader (with `sform`/`qform` agreement assertion) → ~502 aligned coarse 3D parcels (`mean > p60` intensity mask) |
-# | Core–Matrix Map | `CALB1 − PVALB` (Muller et al., 2020) | Same `calb_minus_pvalb.nii` (1,787 thalamic voxels) quantile-mapped onto a deterministic anatomical DK-68 unimodal (Core) → transmodal (Matrix) hierarchy |
+# | Cohort | Univ. of Michigan 3T Philips propofol fMRI (`n = 27` rest + `n = 27` music, `TR = 1.4 s`; replications: HCP `n = 1,009`, UCLA `n = 116`, Michigan `TR = 0.8 s`, `n = 26` / `ds006623`) | Public CC0 proxy cohort: Western Univ. OpenNeuro `ds003171`, single-subject `sub-02CB` (`TR = 2.0 s`, raw unpreprocessed `restawake`, `restlight`, `restdeep`; no motion/slice-timing/skull-strip; `restlight` exhibits global co-fluctuation with elevated `EV1=0.411`) |
+# | Parcellation & Reader | Schaefer-400 + 467 overlapping thalamic core/matrix voxels | `tvb.io.read_nifti1` (`sform` with `qform` fallback) → ~502 aligned coarse 3D parcels (`mean > p60` intensity mask) |
+# | Gradient & Core–Matrix Map | Diffusion map embedding (`90%` sparsity, cosine affinity, `α = 0.5`, `t = 0`, Procrustes to HCP-217; max–min `G1` range, `13.3%` drop) + thalamocortical `GCC` + `CALB1 − PVALB` (Muller et al., 2020) | Raw FC leading eigenvector via `np.linalg.eigh` (`p95 − p5` span; no diffusion embedding or `GCC`) + all `1,787` unmasked nonzero `calb_minus_pvalb.nii` voxels quantile-mapped onto a deterministic anatomical DK-68 unimodal (Core) → transmodal (Matrix) hierarchy |
 # | Mechanistic Model | Empirical gradient/CPB analysis | TVB `ReducedWongWangExcInh` + heterogeneous `(J_i, w_p)` `nb.sweep` (`depth ∈ [0, 0.6]`, below hypersynchrony bifurcation) + `Bold` |
 
 # %% [markdown]
 # ## 1. Empirical FC Gradient Contraction (`ds003171`) & `CALB1 − PVALB` Map
 #
 # We download `sub-02CB`'s awake, light, and deep resting-state BOLD NIfTIs (`~36 MB` each, parsed with zero
-# `nibabel` dependency via pure stdlib `gzip`/`struct`), apply linear detrending, global signal regression,
+# `nibabel` dependency via `tvb.io.read_nifti1`, using `sform` with `qform` fallback), apply linear detrending, global signal regression,
 # and 0.01–0.1 Hz bandpass filtering across spatially aligned coarse parcels, and measure principal FC gradient
 # (`G1`) contraction alongside the `CALB1 − PVALB` core–matrix expression distribution.
 
@@ -88,8 +88,10 @@ plt.show()
 # Using `connectivity_68.zip` (zero-diagonal, max-normalized), we solve `balance_fic_analytical` at `G = 2.0`,
 # map the empirical `CALB1 − PVALB` quantiles onto a deterministic anatomical unimodal → transmodal DK-68 hierarchy
 # (`matrix_w ∈ [0, 1]`, with V1/A1/S1/M1 assigned to Core ≈ 0 and prefrontal/PCC/precuneus/IPL/MTG to Matrix ≈ 1),
-# and sweep both `ctx.J_i` and `ctx.w_p` across 6 propofol disruption depths via `nb.sweep` (`bold_period = 2000 ms`,
-# matching `ds003171`'s `TR = 2.0 s`, averaged over 2 noise seeds for smoother curves).
+# and sweep both `ctx.J_i` and `ctx.w_p` across 6 propofol disruption depths via `nb.sweep` (`dt = 2.0 ms`,
+# `640 s` = `301` post-burn-in TRs at `bold_period = 2000 ms`, matching `ds003171`'s `TR = 2.0 s`, Fisher-z
+# ensemble-averaged across `4` noise seeds to lower the matched-bandwidth white-noise `|FC|` floor from `0.149`
+# at `110 TRs` down to `~0.045`).
 
 # %%
 conn = Connectivity.from_file("connectivity_68.zip")
@@ -114,7 +116,7 @@ ctx_sn = Subnetwork(
     name="ctx",
     model=rww,
     scheme=integrators.EulerStochastic(
-        dt=1.0,
+        dt=2.0,
         noise=integrators.noise.Additive(nsig=np.array([5e-5, 5e-5]), noise_seed=42),
     ),
     nnodes=n_nodes,
@@ -128,14 +130,14 @@ depth_grid = np.linspace(0.0, 0.6, 6, dtype=np.float64)
 ji_sweep = np.array([ji_base * (1.0 + d * (0.05 + 0.35 * matrix_w)) for d in depth_grid], dtype=np.float64)
 wp_sweep = np.array([1.4 * (1.0 - 0.12 * d * matrix_w) for d in depth_grid], dtype=np.float64)
 
-seeds = (42, 43)
+seeds = (42, 43, 44, 45)
 bold_runs = []
 elapsed_tot = 0.0
 for sd in seeds:
     sw_i = nb.sweep(
         nets,
-        simulation_length=240000.0,
-        burn_in_ms=20000.0,
+        simulation_length=640000.0,
+        burn_in_ms=40000.0,
         monitor="bold",
         bold_period=2000.0,
         seed=sd,
@@ -151,15 +153,23 @@ print(f"nb.sweep elapsed ({len(seeds)} seeds): {elapsed_tot:.2f} s | BOLD shape:
 #
 # As matrix-weighted inhibitory gain rises and recurrent matrix coupling weakens within the stable regime
 # (`depth ∈ [0, 0.6]`), simulated BOLD is linearly detrended, global-signal regressed, and `[0.01, 0.1] Hz`
-# bandpass-filtered to match the empirical `ds003171` pipeline before averaging FC/gradient metrics across 2 noise seeds.
+# bandpass-filtered to match the empirical `ds003171` pipeline. We Fisher-z average FC across `4` noise seeds
+# (`301` TRs each) **before** taking `|FC|` and report excess `|FC|` above the matched-bandwidth Gaussian white-noise
+# surrogate floor (`~0.045`). Because this cortex-only proxy raises `J_i` without explicit thalamic matrix relays,
+# `ens r(FC, SC)` strengthens (`~0.52 → 0.64`) and excess matrix `|FC|` edges upward modestly (`~0.014 → 0.038`),
+# disclosed here as a biophysical gap relative to empirical propofol matrix-thalamic disruption.
 
 # %%
 sim_res = h24.analyze_simulated_gradients_multiseed(bold_runs, matrix_w)
+iu_sc = np.triu_indices(n_nodes, k=1)
+print(f"Matched {sim_res['n_tr']}-TR × {sim_res['n_seeds']}-seed white-noise |FC| floor = {sim_res['noise_floor']:.4f}")
 for i, d in enumerate(depth_grid):
+    r_sc = float(np.corrcoef(np.asarray(sim_res["records"][i]["fc"])[iu_sc], w[iu_sc])[0, 1])
     print(
         f"  depth={d:.2f} | seg={sim_res['segregation'][i]:.3f} | "
-        f"r(G1,awake)={sim_res['r_g1_awake'][i]:.3f} | "
-        f"core|FC|={sim_res['core_fc'][i]:.3f} | matrix|FC|={sim_res['matrix_fc'][i]:.3f}"
+        f"r(G1,awake)={sim_res['r_g1_awake'][i]:.3f} | r(FC,SC)={r_sc:.3f} | "
+        f"core|FC|={sim_res['core_fc'][i]:.4f} (ex={sim_res['core_fc_excess'][i]:+.4f}) | "
+        f"matrix|FC|={sim_res['matrix_fc'][i]:.4f} (ex={sim_res['matrix_fc_excess'][i]:+.4f})"
     )
 
 fig_sim = h24.plot_tvb_core_matrix_sweep(depth_grid, sim_res)

@@ -644,7 +644,8 @@ class CerebellarMF(Model):
 
         Tv_num = (Ke * fe * Ue ** 2 * tau_e ** 2 * numpy.e ** 2
                   + Ki * fi * Ui ** 2 * tau_i ** 2 * numpy.e ** 2)
-        Tv = 0.5 * Tv_num / ((sigma_V + 1.0e-20) ** 2)
+        sd = sigma_V + 1.0e-20
+        Tv = (0.5 * Tv_num / sd) / sd
 
         T_V = Tv * Gl / Cm
         return mu_V, sigma_V, T_V, muGn
@@ -682,7 +683,8 @@ class CerebellarMF(Model):
         Tv_num = (Ke_g * fe_g * Ue_g ** 2 * Te_g ** 2 * numpy.e ** 2
                   + Ke_ext * fe_m * Ue_m ** 2 * Te_ext ** 2 * numpy.e ** 2
                   + Ki * fi * Ui ** 2 * Ti ** 2 * numpy.e ** 2)
-        Tv = 0.5 * Tv_num / ((sigma_V + 1.0e-20) ** 2)
+        sd = sigma_V + 1.0e-20
+        Tv = (0.5 * Tv_num / sd) / sd
         T_V = Tv * Gl / Cm
         return mu_V, sigma_V, T_V, muGn
 
@@ -700,7 +702,29 @@ class CerebellarMF(Model):
     @staticmethod
     def _estimate_firing_rate(muV, sV, TvN, Vthre, Gl, Cm, alpha):
         """Firing rate from erfc (Escalón et al. 2018, Eq. 10)."""
-        return 0.5 / TvN * Gl / Cm * _erfc((Vthre - muV) / numpy.sqrt(2.0) / sV) * alpha
+        muV_a, sV_a, TvN_a, Vthre_a, Gl_a, Cm_a, alpha_a = numpy.broadcast_arrays(
+            muV, sV, TvN, Vthre, Gl, Cm, alpha
+        )
+        diff = Vthre_a - muV_a
+        zero_tv = TvN_a <= 0.0
+        zero_sig = (~zero_tv) & (sV_a <= 0.0)
+        safe_tv = numpy.where(zero_tv, 1.0, TvN_a)
+        safe_sig = numpy.where(zero_tv | zero_sig, 1.0, sV_a)
+        rate = 0.5 / safe_tv * Gl_a / Cm_a * _erfc(diff / (numpy.sqrt(2.0) * safe_sig)) * alpha_a
+        sat = numpy.where(
+            numpy.isnan(diff),
+            numpy.nan,
+            numpy.where(diff > 0.0, 0.0, numpy.where(diff < 0.0, 2.0, 1.0)),
+        )
+        step_rate = sat * (0.5 / safe_tv) * (Gl_a / Cm_a) * alpha_a
+        out = numpy.where(zero_tv, 0.0, numpy.where(zero_sig, step_rate, rate))
+        if (
+            numpy.ndim(muV) == 0 and numpy.ndim(sV) == 0 and numpy.ndim(TvN) == 0
+            and numpy.ndim(Vthre) == 0 and numpy.ndim(Gl) == 0 and numpy.ndim(Cm) == 0
+            and numpy.ndim(alpha) == 0
+        ):
+            return out.item()
+        return out
 
     # -----------------------------------------------------------------------
     # Per-population TF wrappers

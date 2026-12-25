@@ -92,7 +92,7 @@
 # $$\tau_s \dot s = -s + \tau_s r, \qquad r(t)=\tfrac1N\sum_j\sum_k \delta(t-t_{jk})$$
 # (Here $s$ is the unscaled synaptic gating variable; the synaptic strength $J$ multiplies $s$ in the membrane/rate equations, matching the code below.)
 #
-# The **spike thresholds** $\theta_i$ are drawn from a truncated Lorentzian of
+# The **spike thresholds** $\theta_i$ are drawn from a wide truncated Lorentzian ($\bar v_\theta \pm 200$ mV, retaining $>99\%$ of the Cauchy tail for $\Delta_v \le 2$ mV) of
 # half-width-at-half-maximum $\Delta_v$ centred at $\bar v_\theta$; $\Delta_v$ is the
 # **heterogeneity** parameter. RS neurons have spike-frequency adaptation $\kappa$.
 #
@@ -343,7 +343,8 @@ def simulate_snn_single(N=800, p=0.25, Delta=0.5, kappa=10.0, I_step=(31.0, 53.0
                         T=T_SIM, dt=DT, ds=DS, seed=0):
     vr, vt, C, k = RS["vr"], RS["vt"], RS["C"], RS["k"]
     b, tau_u, tau_s, g, Er = RS["b"], RS["tau_u"], RS["tau_s"], RS["g"], RS["Er"]
-    thrs = trunc_lorentz(N, vt, Delta, vr, 2 * vt - vr, seed=seed + 1).astype(np.float32)
+    # Wide truncation (±200 mV) retains >99% of Lorentzian tails (tight [vr, 2*vt-vr] clipped 6.3% at Δ=2 mV).
+    thrs = trunc_lorentz(N, vt, Delta, vt - 200.0, vt + 200.0, seed=seed + 1).astype(np.float32)
     M_T, nsrc = rand_incidence_T(N, N, p, seed=seed + 2)
     w = np.float32(1.0 / nsrc)                       # row sum = 1, g scales it
     v = np.full(N, vr, dtype=np.float32)
@@ -386,8 +387,9 @@ def simulate_snn_two(Nrs=800, Nfs=800, p=0.25, Drs=0.5, Dfs=2.0, kappa_rs=10.0,
                                        RS["b"], RS["tau_u"], RS["tau_s"])
     vr0, vt0, C0, k0, b0, tau_u0, tau_s0 = (FS["vr"], FS["vt"], FS["C"], FS["k"],
                                             FS["b"], FS["tau_u"], FS["tau_s"])
-    thr_rs = trunc_lorentz(Nrs, vt, Drs, vr, 2 * vt - vr, seed=seed + 1).astype(np.float32)
-    thr_fs = trunc_lorentz(Nfs, vt0, Dfs, vr0, 2 * vt0 - vr0, seed=seed + 2).astype(np.float32)
+    # Wide truncation (±200 mV) retains >99% of Lorentzian tails (tight [vr0, 2*vt0-vr0] clipped 8.4% at Δ_fs=2 mV).
+    thr_rs = trunc_lorentz(Nrs, vt, Drs, vt - 200.0, vt + 200.0, seed=seed + 1).astype(np.float32)
+    thr_fs = trunc_lorentz(Nfs, vt0, Dfs, vt0 - 200.0, vt0 + 200.0, seed=seed + 2).astype(np.float32)
     M_ee_T, n_ee = rand_incidence_T(Nrs, Nrs, p, seed=seed + 3)   # RS -> RS
     M_ie_T, n_ie = rand_incidence_T(Nrs, Nfs, p, seed=seed + 4)   # RS -> FS
     M_ei_T, n_ei = rand_incidence_T(Nfs, Nrs, p, seed=seed + 5)   # FS -> RS
@@ -1004,11 +1006,19 @@ plt.show()
 # * **Qualitative, not pixel-perfect.** Region boundaries come from grid-based
 #   Newton root-finding plus eigenvalue classification, not AUTO/PyCoBi
 #   continuation, and codimension-2 points are not located numerically (see section 2).
-# * **Finite, sparse spiking networks (and Panel K quasi-cycles).** The mean field is exact only for
+# * **Panel I fold sliver.** Our grid equilibrium scan finds a narrow 3-FP bistable sliver
+#   near $I_{fs} \approx 58\text{–}60$ pA, $\Delta_{rs} \in [0, 0.1]$ mV in Panel I
+#   ($\Delta_{fs}=0.2$ mV, $\kappa_{rs}=10$ pA). This is a mathematically real root triple of the
+#   exact Table 1/2/4 mean-field equations (analytical Jacobian verified against central FD to
+#   `2.18e-10`; matching TVB's `GastSollaKennedy` defaults) that falls below PyCoBi continuation
+#   in the published Panel I.
+# * **Finite, sparse spiking networks (and Panels H, K, L).** The mean field is exact only for
 #   all-to-all coupling in the large-$N$ limit; the simulated networks use
-#   $N=800$ neurons with $p=0.25$ random connectivity, integrated by explicit
-#   Euler at $dt=0.02$ ms - a source of the residual black/orange mismatch and
-#   of the need to smooth the network rate. In **Panel K** ($I_{fs}=25$ pA, $\Delta_{fs}=0.2$ mV,
+#   $N=800$ neurons with $p=0.25$ random connectivity and wide $\bar v_\theta \pm 200$ mV Lorentzian
+#   threshold truncation (restoring **Panel H**'s 3-burst count, `~18.8 Hz` vs. MF `16.7 Hz`),
+#   integrated by explicit Euler at $dt=0.02$ ms. Residual finite-size shot noise and sparsity
+#   still cause **Panel L** to burst slightly faster than the mean field (`8` vs. `6` bursts, mean
+#   `14.3` vs. `8.9 Hz`). In **Panel K** ($I_{fs}=25$ pA, $\Delta_{fs}=0.2$ mV,
 #   $\kappa_{rs}=10$ pA), the mean-field fixed point is a *weakly damped focus*
 #   ($\lambda \approx -0.016 \pm 0.139i\ \mathrm{ms}^{-1}$), so finite-size spiking shot noise
 #   excites persistent **quasi-cycle oscillations** around the flat mean-field steady state.

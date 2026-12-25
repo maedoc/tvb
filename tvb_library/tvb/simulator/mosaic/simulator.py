@@ -185,6 +185,7 @@ class Simulator(t.HasTraits):
         self._last_state = None
         self._cpp_available = False
         self._configured = False
+        self._python_buffers_initialized = False
         super().__init__(**kwargs)
         self._validate_backend_and_rng()
         if self.nets is not None:
@@ -280,9 +281,8 @@ class Simulator(t.HasTraits):
                 max(int(ix) for sn in self.nets.subnets for ix in sn.node_indices) + 1
             )
         else:
-            total_vois = sum(
-                [len(sn.model.variables_of_interest) for sn in self.nets.subnets]
-            )
+            voi_counts = [len(sn.model.variables_of_interest) for sn in self.nets.subnets]
+            total_vois = voi_counts[0] if len(set(voi_counts)) == 1 else sum(voi_counts)
             num_nodes = sum([sn.nnodes for sn in self.nets.subnets])
         for monitor in self.monitors:
             if hasattr(monitor, "_config_stock"):
@@ -321,7 +321,11 @@ class Simulator(t.HasTraits):
                     gain_arr = np.asarray(gain_mat, dtype=np.float64)
                     eff_dt = float(getattr(monitor, "dt", None) or getattr(self, "_dt0", 1.0))
                     if not getattr(monitor, "_gain_configuration_done", False):
-                        monitor._period_in_steps = max(1, int(float(monitor.period) / eff_dt))
+                        from tvb.simulator.backend.ref import ReferenceBackend
+
+                        monitor._period_in_steps = max(
+                            1, int(ReferenceBackend.iround(float(monitor.period) / eff_dt))
+                        )
                     monitor._state = np.zeros(
                         (gain_arr.shape[0], len(monitor.voi)), dtype=np.float64
                     )
@@ -467,6 +471,8 @@ class Simulator(t.HasTraits):
         # Re-validate dts and monitor stocks in case nets/monitors were mutated
         self.validate_dts()
         self.validate_vois()
+        self._python_buffers_initialized = False
+        self._last_cpp_snapshot = None
         self._configured = True
         return self
 
@@ -521,6 +527,10 @@ class Simulator(t.HasTraits):
         initial_conditions = kwargs.pop("initial_conditions", None)
         random_state = kwargs.pop("random_state", None)
         noise_seed = kwargs.pop("noise_seed", None)
+        if kwargs:
+            raise TypeError(
+                f"Simulator.run() got unexpected keyword argument(s): {sorted(kwargs)}"
+            )
 
         saved_seeds = []
         cpp_seed_override = None
@@ -554,8 +564,37 @@ class Simulator(t.HasTraits):
                 if hasattr(noise_obj, "random_stream") and prev_rs is not None:
                     noise_obj.random_stream = prev_rs
 
+    @staticmethod
+    def _capture_monitor_state(mon) -> dict:
+        inst = vars(mon)
+        state = {}
+        for attr in ("_stock", "_interim_stock", "_state", "_aa_state"):
+            val = inst.get(attr)
+            if isinstance(val, np.ndarray):
+                state[attr] = np.array(val, copy=True)
+            elif val is None and attr == "_aa_state":
+                state[attr] = None
+        return state
+
+    @staticmethod
+    def _restore_monitor_state(mon, state: dict) -> None:
+        for attr, val in state.items():
+            setattr(mon, attr, np.array(val, copy=True) if isinstance(val, np.ndarray) else val)
+
+    def _iter_all_projections(self):
+        seen = set()
+        for p in getattr(self.nets, "projections", ()) or ():
+            if id(p) not in seen:
+                seen.add(id(p))
+                yield p
+        for sn in self.nets.subnets:
+            for p in getattr(sn, "projections", ()) or ():
+                if id(p) not in seen:
+                    seen.add(id(p))
+                    yield p
+
     def snapshot(self) -> dict:
-        """Capture a lightweight snapshot of the current simulator state and model parameters."""
+        """Capture a snapshot of simulator state, delay buffers, RNG/OU state, monitors, and parameters."""
         if self.nets is None:
             raise ValueError("Simulator.nets must be set before snapshot().")
         last_state = getattr(self, "_last_state", None)
@@ -564,20 +603,56 @@ class Simulator(t.HasTraits):
         elif last_state is not None:
             last_state = [np.array(s, copy=True) for s in last_state]
         params = {}
+        noise_states = {}
         for sn in self.nets.subnets:
             sn_params = {}
             for pname in getattr(sn.model, "parameter_names", ()):
                 if hasattr(sn.model, pname):
                     sn_params[pname] = np.array(getattr(sn.model, pname), copy=True)
             params[sn.name] = sn_params
-        return {
+            nz = getattr(getattr(sn, "scheme", None), "noise", None)
+            if nz is not None:
+                ns = {}
+                rs = getattr(nz, "random_stream", None)
+                if rs is not None and hasattr(rs, "get_state"):
+                    ns["random_stream"] = rs.get_state()
+                for attr in ("dt", "_E", "_sqrt_1_E2", "_dt_sqrt_lambda", "_eta"):
+                    val = getattr(nz, attr, None)
+                    if val is not None:
+                        ns[attr] = np.array(val, copy=True) if isinstance(val, np.ndarray) else val
+                noise_states[sn.name] = ns
+        py_bufs_init = bool(getattr(self, "_python_buffers_initialized", False))
+        proj_buffers = (
+            [
+                np.array(p._history_buffer, copy=True)
+                if getattr(p, "_history_buffer", None) is not None
+                else None
+                for p in self._iter_all_projections()
+            ]
+            if py_bufs_init
+            else None
+        )
+        mon_states = [self._capture_monitor_state(m) for m in self.monitors]
+        step = int(getattr(self, "_last_step", 0))
+        dt0 = float(getattr(self, "_dt0", 0.0) or 0.0)
+        snap = {
             "states": last_state,
             "params": params,
             "simulation_length": float(self.simulation_length),
+            "step": step,
+            "time": step * dt0,
+            "proj_buffers": proj_buffers,
+            "python_buffers_initialized": py_bufs_init,
+            "monitor_states": mon_states,
+            "noise_states": noise_states,
         }
+        cpp_snap = getattr(self, "_last_cpp_snapshot", None)
+        if cpp_snap is not None:
+            snap["cpp_snapshot"] = cpp_snap
+        return snap
 
     def restore(self, snap: dict, *, reset_vars: Optional[dict] = None) -> "Simulator":
-        """Restore simulator state and parameters from :meth:`snapshot`, optionally resetting vars."""
+        """Restore simulator state, delay buffers, RNG/OU state, monitors, and parameters from :meth:`snapshot`."""
         if self.nets is None:
             raise ValueError("Simulator.nets must be set before restore().")
         saved_params = snap.get("params") or {}
@@ -586,6 +661,7 @@ class Simulator(t.HasTraits):
                 for pname, val in saved_params[sn.name].items():
                     setattr(sn.model, pname, np.array(val, copy=True))
         saved_states = snap.get("states")
+        applied_reset_vars = False
         if saved_states is not None:
             restored = [np.array(s, copy=True) for s in saved_states]
             if reset_vars:
@@ -596,24 +672,74 @@ class Simulator(t.HasTraits):
                         for sv_name, val in sv_map.items():
                             sv_i = sv_names.index(sv_name) if isinstance(sv_name, str) else int(sv_name)
                             restored[sn_idx][sv_i] = val
+                            applied_reset_vars = True
             self._last_state = restored
             if hasattr(self.nets, "states"):
                 self.nets.states = [np.array(s, copy=True) for s in restored]
+        if "step" in snap:
+            self._last_step = int(snap["step"])
+        saved_bufs = snap.get("proj_buffers")
+        if saved_bufs is not None:
+            projs = list(self._iter_all_projections())
+            if len(saved_bufs) != len(projs):
+                raise ValueError(
+                    f"Snapshot proj_buffers length ({len(saved_bufs)}) does not match "
+                    f"number of projections ({len(projs)})."
+                )
+            for p, buf in zip(projs, saved_bufs):
+                p._history_buffer = np.array(buf, copy=True) if buf is not None else None
+        if "python_buffers_initialized" in snap:
+            self._python_buffers_initialized = bool(snap["python_buffers_initialized"])
+        else:
+            self._python_buffers_initialized = (
+                saved_bufs is not None and any(b is not None for b in saved_bufs)
+            )
+        saved_mons = snap.get("monitor_states")
+        if saved_mons is not None:
+            if len(saved_mons) != len(self.monitors):
+                raise ValueError(
+                    f"Snapshot monitor_states length ({len(saved_mons)}) does not match "
+                    f"number of monitors ({len(self.monitors)})."
+                )
+            for m, ms in zip(self.monitors, saved_mons):
+                self._reset_monitor_accumulators(m)
+                self._restore_monitor_state(m, ms)
+        saved_noise = snap.get("noise_states") or {}
+        for sn in self.nets.subnets:
+            ns = saved_noise.get(sn.name)
+            nz = getattr(getattr(sn, "scheme", None), "noise", None)
+            if ns and nz is not None:
+                if "random_stream" in ns and getattr(nz, "random_stream", None) is not None:
+                    nz.random_stream.set_state(ns["random_stream"])
+                for attr in ("dt", "_E", "_sqrt_1_E2", "_dt_sqrt_lambda", "_eta"):
+                    if attr in ns:
+                        val = ns[attr]
+                        setattr(nz, attr, np.array(val, copy=True) if isinstance(val, np.ndarray) else val)
+        if "cpp_snapshot" in snap and not applied_reset_vars:
+            self._last_cpp_snapshot = snap["cpp_snapshot"]
+        else:
+            self._last_cpp_snapshot = None
         return self
 
     def continue_from(self, state_or_snap, *, simulation_length: Optional[float] = None, **kwargs):
         """Continue simulation from a prior :meth:`snapshot` dict or list of final state arrays."""
         prev_len = float(self.simulation_length)
+        prev_resume = getattr(self, "_active_resume_snap", None)
         if simulation_length is not None:
             self.simulation_length = float(simulation_length)
         try:
             if isinstance(state_or_snap, dict):
+                if not getattr(self, "_configured", False):
+                    self.configure()
                 self.restore(state_or_snap)
                 ics = state_or_snap.get("states")
+                self._active_resume_snap = state_or_snap
             else:
                 ics = [np.array(s, copy=True) for s in state_or_snap]
+                self._active_resume_snap = None
             return self.run(initial_conditions=ics, **kwargs)
         finally:
+            self._active_resume_snap = prev_resume
             self.simulation_length = prev_len
 
     def run_batch(
@@ -750,6 +876,8 @@ class Simulator(t.HasTraits):
         """Run simulation using the standalone pure-NumPy float64 reference generator."""
         from tvb.simulator.backend import numpy_ref
 
+        self._last_cpp_snapshot = None
+        self._python_buffers_initialized = False
         ics = list(self._resolve_ics(initial_conditions, random_state))
         has_recorders = any(sn.monitors for sn in self.nets.subnets)
         raw = numpy_ref.run(self, initial_conditions=ics)
@@ -812,35 +940,95 @@ class Simulator(t.HasTraits):
             buf = inst_vars.get(attr)
             if isinstance(buf, np.ndarray) and buf.ndim > 0:
                 buf.fill(0.0)
+        if "_aa_state" in inst_vars:
+            monitor._aa_state = None
+
+    def _flatten_coupling_obs(self, cs) -> np.ndarray:
+        """Flatten per-subnet afferent coupling arrays matching ``NetworkSet.observe(flat=True)``."""
+        if not self.nets.subnets:
+            return np.empty((0, 0, 0))
+        total_modes = max(int(c.shape[2]) for c in cs)
+        if self.nets._is_merged_mode():
+            n_cvars = cs[0].shape[0]
+            total_nodes = max(int(ix) for sn in self.nets.subnets for ix in sn.node_indices) + 1
+            out = np.zeros((n_cvars, total_nodes, total_modes), dtype=np.float64)
+            for sn, c in zip(self.nets.subnets, cs):
+                out[:, sn.node_indices, : c.shape[2]] = c
+            return out
+        if len({c.shape[0] for c in cs}) == 1:
+            n_cvars = cs[0].shape[0]
+            total_nodes = sum(c.shape[1] for c in cs)
+            out = np.zeros((n_cvars, total_nodes, total_modes), dtype=np.float64)
+            node_off = 0
+            for c in cs:
+                nn, nm = c.shape[1], c.shape[2]
+                out[:, node_off : node_off + nn, :nm] = c
+                node_off += nn
+            return out
+        total_cvars = sum(c.shape[0] for c in cs)
+        total_nodes = sum(c.shape[1] for c in cs)
+        out = np.zeros((total_cvars, total_nodes, total_modes), dtype=np.float64)
+        cvar_off = 0
+        node_off = 0
+        for c in cs:
+            nc, nn, nm = c.shape
+            out[cvar_off : cvar_off + nc, node_off : node_off + nn, :nm] = c
+            cvar_off += nc
+            node_off += nn
+        return out
 
     def _run_python(self, initial_conditions=None, random_state=None):
         """Run simulation using the Python NetworkSet.step loop."""
-        for mon in self.monitors:
-            self._reset_monitor_accumulators(mon)
-        for sn in self.nets.subnets:
-            for rec in sn.monitors:
-                rec.configure(self.simulation_length)
-                self._reset_monitor_accumulators(rec.monitor)
+        from tvb.simulator.monitors import AfferentCoupling
+
+        self._last_cpp_snapshot = None
+        resume_snap = getattr(self, "_active_resume_snap", None)
+        resuming = (
+            isinstance(resume_snap, dict)
+            and resume_snap.get("proj_buffers") is not None
+            and bool(resume_snap.get("python_buffers_initialized", True))
+        )
+        start_step = int(resume_snap.get("step", 0)) if resuming else 0
+
+        if not resuming:
+            for mon in self.monitors:
+                self._reset_monitor_accumulators(mon)
+            for sn in self.nets.subnets:
+                for rec in sn.monitors:
+                    rec.configure(self.simulation_length)
+                    self._reset_monitor_accumulators(rec.monitor)
 
         mts = [[] for _ in self.monitors]
         mxs = [[] for _ in self.monitors]
 
         x = self._resolve_ics(initial_conditions, random_state)
 
-        # Initialize projection history buffers with initial state
-        # to match classic TVB simulator behavior (history filled with ICs)
-        self.nets.init_projection_buffers(x)
+        if not resuming:
+            # Initialize projection history buffers with initial state
+            # to match classic TVB simulator behavior (history filled with ICs)
+            self.nets.init_projection_buffers(x)
+        self._python_buffers_initialized = True
 
+        need_aff = any(isinstance(mon, AfferentCoupling) for mon in self.monitors)
         stop = int(math.ceil(self.simulation_length / self._dt0))
-        for step in range(1, stop + 1):
-            x = self.nets.step(step, x)
+        for step in range(start_step + 1, start_step + stop + 1):
+            if need_aff:
+                cs = self.nets.cfun(step, x)
+                cox = self._flatten_coupling_obs(cs)
+                x = self.nets.step(step, x, coupling=cs)
+            else:
+                cox = None
+                x = self.nets.step(step, x)
             if self.monitors:
                 ox = self.nets.observe(x, flat=True)
                 for mt, mx, mon in zip(mts, mxs, self.monitors):
-                    maybe_tx = mon.record(step, ox)
+                    rec_in = cox if isinstance(mon, AfferentCoupling) else ox
+                    maybe_tx = mon.record(step, rec_in)
                     if maybe_tx is not None:
                         mt.append(maybe_tx[0])
                         mx.append(maybe_tx[1])
+        self._last_state = [np.array(s, copy=True) for s in x]
+        self._last_step = start_step + stop
         return [(np.array(t), np.array(x)) for t, x in zip(mts, mxs)]
 
     def _run_cpp(self, initial_conditions=None, random_state=None, *, seed=None):
@@ -857,51 +1045,107 @@ class Simulator(t.HasTraits):
 
     def _run_compiled_backend(self, be, initial_conditions=None, random_state=None, *, seed=None):
         """Run simulation using the compiled C++ backend."""
-        x = self._resolve_ics(initial_conditions, random_state)
-        ics = list(x)
+        self._python_buffers_initialized = False
+        resume_snap = getattr(self, "_active_resume_snap", None)
+        cpp_resume = resume_snap.get("cpp_snapshot") if isinstance(resume_snap, dict) else None
+        x = self._resolve_ics(initial_conditions, random_state) if cpp_resume is None else None
+        ics = list(x) if x is not None else None
         nstep = int(math.ceil(self.simulation_length / self._dt0))
         extra_kw = {"seed": int(seed)} if seed is not None else {}
 
         has_recorders = any(sn.monitors for sn in self.nets.subnets)
+        if self.monitors and any(isinstance(m, BalloonWindkessel) for m in self.monitors):
+            if any(sn.model.number_of_modes != 1 for sn in self.nets.subnets):
+                raise NotImplementedError("BalloonWindkessel requires one source mode")
+        cn = getattr(self, "_cpp_compiled_net", None)
+        if cpp_resume is not None:
+            if cn is None:
+                cn = be.compile(self.nets, width=1)
+                self._cpp_compiled_net = cn
+            if has_recorders:
+                subnet_monitors = {
+                    sn.name: [rec.monitor for rec in sn.monitors]
+                    for sn in self.nets.subnets
+                    if sn.monitors
+                }
+                raw, new_snap, subnet_results = cn.resume(
+                    cpp_resume,
+                    nstep,
+                    return_snapshot=True,
+                    monitors=self.monitors if self.monitors else None,
+                    subnet_monitors=subnet_monitors,
+                    rng_mode=self.rng_mode,
+                    **extra_kw,
+                )
+                self._last_cpp_snapshot = new_snap
+                self._last_state = [np.array(s, copy=True) for s in new_snap["states"]]
+                self._last_step = int(new_snap["step"])
+                result = self._reassemble_monitor_outputs(raw) if self.monitors else []
+                self._populate_subnet_recorders(subnet_results)
+                return result
+            raw, new_snap = cn.resume(
+                cpp_resume,
+                nstep,
+                return_snapshot=True,
+                monitors=self.monitors if self.monitors else [],
+                rng_mode=self.rng_mode,
+                **extra_kw,
+            )
+            self._last_cpp_snapshot = new_snap
+            self._last_state = [np.array(s, copy=True) for s in new_snap["states"]]
+            self._last_step = int(new_snap["step"])
+            return self._reassemble_monitor_outputs(raw) if self.monitors else []
+
+        cn = be.compile(self.nets, width=1)
+        self._cpp_compiled_net = cn
         if has_recorders:
             subnet_monitors = {
                 sn.name: [rec.monitor for rec in sn.monitors]
                 for sn in self.nets.subnets
                 if sn.monitors
             }
-            raw, subnet_results = be.run_network(
-                self.nets,
-                nstep=nstep,
-                monitors=self.monitors if self.monitors else None,
+            raw, new_snap, subnet_results = cn.run(
+                nstep,
                 initial_states=ics,
-                subnet_monitors=subnet_monitors,
+                monitors=self.monitors if self.monitors else None,
+                return_snapshot=True,
                 rng_mode=self.rng_mode,
+                subnet_monitors=subnet_monitors,
                 **extra_kw,
             )
+            self._last_cpp_snapshot = new_snap
+            self._last_state = [np.array(s, copy=True) for s in new_snap["states"]]
+            self._last_step = int(new_snap["step"])
             result = self._reassemble_monitor_outputs(raw) if self.monitors else []
             self._populate_subnet_recorders(subnet_results)
             return result
 
         if self.monitors:
-            raw = be.run_network(
-                self.nets,
-                nstep=nstep,
-                monitors=self.monitors,
+            raw, new_snap = cn.run(
+                nstep,
                 initial_states=ics,
+                monitors=self.monitors,
+                return_snapshot=True,
                 rng_mode=self.rng_mode,
                 **extra_kw,
             )
+            self._last_cpp_snapshot = new_snap
+            self._last_state = [np.array(s, copy=True) for s in new_snap["states"]]
+            self._last_step = int(new_snap["step"])
             return self._reassemble_monitor_outputs(raw)
 
         # No monitors or recorders: run and return empty list (matching Python path)
-        be.run_network(
-            self.nets,
-            nstep=nstep,
-            monitors=[],
+        _, new_snap = cn.run(
+            nstep,
             initial_states=ics,
+            monitors=[],
+            return_snapshot=True,
             rng_mode=self.rng_mode,
             **extra_kw,
         )
+        self._last_cpp_snapshot = new_snap
+        self._last_state = [np.array(s, copy=True) for s in new_snap["states"]]
+        self._last_step = int(new_snap["step"])
         return []
 
     def _populate_subnet_recorders(self, subnet_results):
@@ -993,8 +1237,18 @@ class Simulator(t.HasTraits):
                 )
                 total_vois = subnet_data[0].shape[1]
                 n_modes = max(mode_counts)
-                data = np.zeros(
-                    (len(t), total_vois, total_nodes, n_modes), dtype=np.float64
+                fill_val = 0.0
+                from tvb.simulator.monitors import Bold as _BoldMon
+
+                if isinstance(monitor, _BoldMon):
+                    from tvb.datatypes import equations as _tvb_eq
+
+                    hrf_eq = getattr(monitor, "hrf_kernel", None)
+                    if isinstance(hrf_eq, _tvb_eq.FirstOrderVolterra):
+                        hp = getattr(hrf_eq, "parameters", None) or {}
+                        fill_val = -float(hp.get("k_1", 5.6)) * float(hp.get("V_0", 0.02))
+                data = np.full(
+                    (len(t), total_vois, total_nodes, n_modes), fill_val, dtype=np.float64
                 )
                 for sn, d in zip(self.nets.subnets, subnet_data):
                     data[:, :, sn.node_indices, : d.shape[3]] = d
@@ -1007,8 +1261,18 @@ class Simulator(t.HasTraits):
                 total_vois = sum(d.shape[1] for d in subnet_data)
                 total_nodes = sum(d.shape[2] for d in subnet_data)
                 n_modes = max(mode_counts)
-                data = np.zeros(
-                    (len(t), total_vois, total_nodes, n_modes), dtype=np.float64
+                fill_val = 0.0
+                from tvb.simulator.monitors import Bold as _BoldMon
+
+                if isinstance(monitor, _BoldMon):
+                    from tvb.datatypes import equations as _tvb_eq
+
+                    hrf_eq = getattr(monitor, "hrf_kernel", None)
+                    if isinstance(hrf_eq, _tvb_eq.FirstOrderVolterra):
+                        hp = getattr(hrf_eq, "parameters", None) or {}
+                        fill_val = -float(hp.get("k_1", 5.6)) * float(hp.get("V_0", 0.02))
+                data = np.full(
+                    (len(t), total_vois, total_nodes, n_modes), fill_val, dtype=np.float64
                 )
                 voi_off = 0
                 node_off = 0

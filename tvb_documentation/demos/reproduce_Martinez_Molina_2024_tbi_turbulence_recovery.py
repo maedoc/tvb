@@ -32,8 +32,8 @@
 #
 # ## Mathematical Formulation (EDR-Coupled Hopf Model & Amplitude Turbulence)
 # Each node follows TVB's stock `models.SupHopf` in seconds ($a = -0.02$, $\omega_i = 2\pi f_i$,
-# $\sigma = 0.01$, `TR = 2.0 s`), diffusively coupled via an **Exponential Distance Rule (EDR)**
-# plus long-range structural exceptions, max-normalized to `0.2`:
+# $\sigma = 0.015$ in this demo [paper $\nu = 0.01$], `TR = 2.0 s`), diffusively coupled via an **Exponential Distance Rule (EDR)**
+# plus long-range structural exceptions (`long_range_quantile = 0.92`, i.e. top 8% SC), max-normalized to `0.2`:
 #
 # $$C_{ij} = \max\!\big(e^{-\lambda d_{ij}},\, C^{\mathrm{long}}_{ij}\big), \qquad
 # R_\lambda(t, i) = \left|\frac{\sum_j e^{-\lambda d_{ij}} e^{i \phi_j(t)}}{\sum_j e^{-\lambda d_{ij}}}\right|, \qquad
@@ -43,7 +43,7 @@
 # | Aspect | Martínez-Molina et al. (2024) | This Demo |
 # |---|---|---|
 # | Empirical rs-fMRI | Schaefer-1000 (`ds000220`, 3, 6, 12 mo TBI + HC) | Schaefer-400 empirical `.mat` (`12 HC`, `12 TBI × 3 tp`; `participants.tsv` lists 14 TBI) |
-# | Structural distance/SC | Aligned Schaefer-1000 `SchaeferCOG` + `SClongrange` | CC-BY 4.0 `hcp_group_mtrx-400.mat` (**ordering mismatch vs OpenNeuro `.mat` flagged!**) |
+# | Structural distance/SC | Aligned Schaefer-1000 `SchaeferCOG` + `SClongrange` | CC-BY 4.0 `hcp_group_mtrx-400.mat` (intentional `RuntimeWarning` safeguard flags ordering mismatch vs. OpenNeuro `.mat`!) |
 # | Turbulence metrics | Cross-scale vortex/cascade toolbox | TVB `amplitude_turbulence`, true cross-scale cascade, & `R_λ` temp. autocorr. (matched `λ=0.09`) |
 # | `SupHopf` `nb.sweep` | 1000-node HPC sweep (`G ∈ [0, 3]`) | Self-consistent `hcp_group_mtrx-400` (`N=100` sub-grid), 8-point `G` sweep + reactivity |
 
@@ -83,7 +83,7 @@ for gname, subs in data["groups"].items():
 #
 # > **Important parcellation caveat**: As the diagnostic above confirms, the within-hemisphere
 # > parcel ordering of `tseries_openneuro_*_sch400.mat` does **not** match `hcp_group_mtrx-400.mat`
-# > (`homotopic FC = 0.022` vs. `0.306`, `r = 0.168`). We therefore treat distance-kernel empirical
+# > (`homotopic FC = 0.023` vs. `0.306`, `r = 0.168`). We therefore treat distance-kernel empirical
 # > metrics as **exploratory**, while the `SupHopf` model in Sections 3–4 uses the internally aligned
 # > `hcp_group_mtrx-400.mat` distances and SC.
 # >
@@ -236,7 +236,7 @@ plt.show()
 # ## Key Takeaways
 # - **Parcel ordering check caught a real mismatch**: OpenNeuro `tseries_openneuro_*_sch400.mat` and
 #   `brain-networks/local_scfc` `hcp_group_mtrx-400.mat` share LH/RH halves but differ in within-hemisphere
-#   Schaefer-400 ordering (`homotopic FC = 0.022` vs `0.306`, `r = 0.168`). Never pair external time series
+#   Schaefer-400 ordering (`homotopic FC = 0.023` vs `0.306`, `r = 0.168`). Never pair external time series
 #   and distance matrices silently without verifying homotopic FC alignment.
 # - **Metric clarity & matched `λ`**: TVB's `waves.information_cascade` computes same-scale temporal
 #   autocorrelation of $R_\lambda(t)$ (now matched at $\lambda = 0.09$ for both empirical and simulated

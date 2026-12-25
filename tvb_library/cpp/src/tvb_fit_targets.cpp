@@ -368,6 +368,10 @@ LossVjpResult combine_feature_loss(
         "FeatureTarget weights: empty weights with non-empty shape");
   }
 
+  if (loss != LossKind::Mse && (!weights.empty() || !weights_shape.empty())) {
+    throw std::invalid_argument(
+        "FeatureTarget weights are only supported with loss='mse'");
+  }
   switch (loss) {
     case LossKind::Mse: {
       std::vector<double> w_aligned;
@@ -558,10 +562,10 @@ FeatureVjp2dResult periodogram_psd_vjp_2d(
   std::vector<double> win(T, 1.0);
   if (taper_s == "hann" && T > 1u) {
     constexpr double kPi = 3.1415926535897932384626433832795;
-    const double inv_tm1 = 1.0 / static_cast<double>(T - 1u);
+    const double inv_T_win = 1.0 / static_cast<double>(T);
     for (size_t n = 0u; n < T; ++n) {
       win[n] = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(n) *
-                                     inv_tm1));
+                                     inv_T_win));
     }
   }
   double win_sq_sum = 0.0;
@@ -599,9 +603,11 @@ FeatureVjp2dResult periodogram_psd_vjp_2d(
     rfft_forward(yw.data(), T, spec);
     for (size_t k = 0u; k < n_freqs; ++k) {
       all_spec[c * n_freqs + k] = spec[k];
+      const double one_sided =
+          (k == 0u || (k + 1u == n_freqs && (T % 2u) == 0u)) ? 1.0 : 2.0;
       const double re = spec[k].real();
       const double im = spec[k].imag();
-      P_full[k * C + c] = (re * re + im * im) / w_norm;
+      P_full[k * C + c] = one_sided * (re * re + im * im) / w_norm;
     }
   }
 
@@ -680,7 +686,10 @@ FeatureVjp2dResult periodogram_psd_vjp_2d(
   const double two_over_wn = 2.0 / w_norm;
   for (size_t c = 0u; c < C; ++c) {
     for (size_t k = 0u; k < n_freqs; ++k) {
-      gspec[k] = (gp_full[k * C + c] * two_over_wn) * all_spec[c * n_freqs + k];
+      const double one_sided =
+          (k == 0u || (k + 1u == n_freqs && (T % 2u) == 0u)) ? 1.0 : 2.0;
+      gspec[k] = (gp_full[k * C + c] * one_sided * two_over_wn) *
+                 all_spec[c * n_freqs + k];
     }
     std::fill(gyw.begin(), gyw.end(), 0.0);
     rfft_backward(gspec.data(), T, gyw.data());
@@ -2980,6 +2989,12 @@ double eval_trajectory_target_impl(const TrajectoryTargetSpec &spec,
       spec.target_data, spec.target_shape, "TrajectoryTarget.target_data");
   check_all_finite(spec.target_data,
                    "TrajectoryTarget.target_data contains non-finite values");
+
+  if (spec.loss != LossKind::Mse &&
+      (!spec.weights.empty() || !spec.weights_shape.empty())) {
+    throw std::invalid_argument(
+        "TrajectoryTarget weights are only supported with loss='mse'");
+  }
 
   const bool slice_4d =
       (spec.voi.has_value() || spec.mode.has_value()) &&

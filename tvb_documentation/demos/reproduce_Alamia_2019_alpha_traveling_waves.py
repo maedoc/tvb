@@ -21,13 +21,19 @@
 # **PLOS Biology**, 17(10), e3000487.
 # DOI: [10.1371/journal.pbio.3000487](https://doi.org/10.1371/journal.pbio.3000487) (Paper **CC-BY 4.0**; data hosted openly on OSF [`nc4rg`](https://osf.io/nc4rg/)).
 #
-# ## Predictive-Coding Equations & 2D-FFT Direction Metric
-# Each cortical level $i \in \{0,\dots,6\}$ (from occipital `Oz` to frontal `Fz`) evolves with state activity $y_i(t)$ and prediction-error state $e_i(t)$ via TVB's `ExprModel.from_equations`:
+# ## Simplified 2-ODE Surrogate Equations & 2D-FFT Direction Metric
+# > **Paper vs. Demo Model Note**: Alamia & VanRullen (2019) Eqs. (1)–(2) define a delayed residual predictive-coding
+# > hierarchy with algebraic error $x_L(t) = y_{L-1}(t) - y_L(t - \Delta T)$,
+# > $\dot{y}_L = \tau^{-1} x_L(t - \Delta T) + \tau_D^{-1}(y_{L+1}(t - \Delta T) - y_L(t))$,
+# > parameters $\tau = 20\,\mathrm{ms}$, $\tau_D = 200\,\mathrm{ms}$, $\Delta T = 12\,\mathrm{ms}$, $dt = 1\,\mathrm{ms}$,
+# > and white-noise sensory input at $L=1$ or top-level prior $y_{N+1}$.
+# > For compact whole-chain TVB `mosaic` demonstration, this demo substitutes a **simplified 2-ODE damped-oscillator surrogate**
+# > (`y, e`) with no algebraic residual, no external sensory/prior drive, additive Wiener noise (`nsig = [0.015, 0.005]`), and gain-balance coupling `(g_fw, g_bw)`:
 #
-# $$\tau\,\dot{y}_i = -\gamma\, y_i + e_i + g_{\mathrm{bw}}\, y_{i+1}(t - d) + I_i(t),$$
-# $$\tau\,\dot{e}_i = -\gamma\, e_i - k_{\mathrm{fb}}\, y_i + g_{\mathrm{fw}}\, y_{i-1}(t - d),$$
+# $$\tau\,\dot{y}_i = -\gamma\, y_i + e_i + g_{\mathrm{bw}}\, y_{i+1}(t - d) + I_i(t) + \sigma_y \xi_{y,i}(t),$$
+# $$\tau\,\dot{e}_i = -\gamma\, e_i - k_{\mathrm{fb}}\, y_i + g_{\mathrm{fw}}\, y_{i-1}(t - d) + \sigma_e \xi_{e,i}(t),$$
 #
-# with axonal delay $d = 6\,\mathrm{ms}$ (`lengths = 6 mm`, `cv = 1.0 m/s`), membrane time constant $\tau = 16\,\mathrm{ms}$, damping $\gamma = 0.40$, and feedback stiffness $k_{\mathrm{fb}} = 1.25$ yielding endogenous alpha-band resonance (**~9.4–9.6 Hz**) in both backward and forward regimes.
+# with $I_i(t) = 0$ (no external sensory/prior drive), unit Gaussian white noise $\xi$ ($\sigma = \sqrt{2\,\mathrm{nsig}} = [0.173, 0.100]$), axonal delay $d = 6\,\mathrm{ms}$ (`lengths = 6 mm`, `cv = 1.0 m/s`; half the paper's $\Delta T = 12\,\mathrm{ms}$), membrane time constant $\tau = 16\,\mathrm{ms}$ (vs. $20\,\mathrm{ms}$), damping $\gamma = 0.40$, feedback stiffness $k_{\mathrm{fb}} = 1.25$ (replacing $\tau_D = 200\,\mathrm{ms}$), and integration step $dt = 0.5\,\mathrm{ms}$ (vs. $1\,\mathrm{ms}$), yielding endogenous alpha-band resonance (**~9.4–9.6 Hz**) in both backward and forward regimes.
 #
 # The 2D-FFT traveling-wave log-ratio (in dB) separates forward (occipital→frontal, $f>0, k<0$) from backward (frontal→occipital, $f>0, k>0$) spatiotemporal power:
 #
@@ -38,8 +44,8 @@
 # |---|---|---|
 # | Empirical data | Visual echoes (`echoesData.mat`, 20 subj), eyes-closed rest (1.1 GB), active input (1.95 GB) | Live cached `echoesData.mat` (8.9 MB) + `chanLocs.mat` (5.4 KB) |
 # | Electrodes | 7 midline channels (`Oz, POz, Pz, CPz, Cz, FCz, Fz`) | Exact same 7 midline channels from `chanLocs.mat` |
-# | Hierarchy model | 7-level predictive coding with delayed reciprocal coupling | TVB `ExprModel.from_equations` + directed `intra` forward/backward delayed projections + `monitors.EEG.from_region_gain` |
-# | Wave metrics | 2D-FFT log-ratio + electrode-shuffle null | Same 2D-FFT log-ratio + `tvb.analyzers.waves.detect_phase_waves` + `spectral.compute_peak_frequency` |
+# | Hierarchy model | Eqs. (1)–(2) residual predictive coding ($\tau=20\,\mathrm{ms}, \tau_D=200\,\mathrm{ms}, \Delta T=12\,\mathrm{ms}, dt=1\,\mathrm{ms}$, white-noise input/prior) | Simplified 2-ODE damped-oscillator surrogate (`ExprModel.from_equations`: $\tau=16\,\mathrm{ms}$, $\gamma=0.40$, $k_{\mathrm{fb}}=1.25$, $d=6\,\mathrm{ms}$, $dt=0.5\,\mathrm{ms}$, additive noise `nsig=[0.015, 0.005]`, no algebraic residual/prior) + `monitors.EEG.from_region_gain` |
+# | Wave metrics | 2D-FFT log-ratio + electrode-shuffle null | Same 2D-FFT log-ratio + direct adjacent-channel circular phase-gradient speed + `spectral.compute_peak_frequency` |
 
 # %% [markdown]
 # ## 1. Empirical Human EEG Perceptual Echoes — Forward Alpha Traveling Waves (Figs. 2–3)
@@ -73,9 +79,9 @@ fig_emp = al.plot_empirical_echoes(emp_res, epochs, ds["times_s"], ds["midline_l
 plt.show()
 
 # %% [markdown]
-# ## 2. TVB Hierarchical Predictive-Coding Chain (`ExprModel.from_equations` + `monitors.EEG`)
+# ## 2. TVB 2-ODE Surrogate Chain (`ExprModel.from_equations` + `monitors.EEG`)
 #
-# We explicitly define the 7-level predictive-coding cortical chain using `ExprModel.from_equations`, wire directed ascending (`w_fw`) and descending (`w_bw`) delayed `intra` projections (12 ms inter-level axonal delay), and observe sensor-space signals through `monitors.EEG.from_region_gain` (Gaussian volume conduction along the `Oz → Fz` midline strip).
+# We explicitly define the 7-level 2-ODE damped-oscillator surrogate using `ExprModel.from_equations`, wire directed ascending (`w_fw`) and descending (`w_bw`) delayed `intra` projections (6 ms inter-level axonal delay; half the paper's 12 ms), and observe sensor-space signals through `monitors.EEG.from_region_gain` (Gaussian volume conduction along the `Oz → Fz` midline strip).
 
 # %%
 PredictiveCodingAlpha = ExprModel.from_equations(
@@ -87,7 +93,7 @@ PredictiveCodingAlpha = ExprModel.from_equations(
         "e": "(-damp * e - k_fb * y + c_e) / tau",
     },
     cvar=[0, 1],
-    coupling_terms=("c_e", "c_y"),
+    coupling_terms=("c_y", "c_e"),
     voi=["y"],
 )
 
@@ -122,11 +128,11 @@ def run_pc_chain(g_fw: float, g_bw: float, sim_ms: float = 6000.0, burn_ms: floa
         ),
         nnodes=n_levels,
     )
-    # Explicit coupling_terms=("c_e", "c_y"): slot 0 (c_e) enters de/dt and slot 1 (c_y) enters dy/dt,
-    # matching the intended predictive-coding equations without emitting swap warnings.
+    # coupling_terms=("c_y", "c_e"): slot 0 (target="y", c_y) enters dy/dt (backward w_bw),
+    # and slot 1 (target="e", c_e) enters de/dt (forward w_fw), matching the equations above.
     sn.projections = [
-        intra(sn, "y", "y", weights=w_fw, lengths=lengths_mm, cv=1.0, coupling=Linear(a=g_fw)),
-        intra(sn, "y", "e", weights=w_bw, lengths=lengths_mm, cv=1.0, coupling=Linear(a=g_bw)),
+        intra(sn, "y", "y", weights=w_bw, lengths=lengths_mm, cv=1.0, coupling=Linear(a=g_bw)),
+        intra(sn, "y", "e", weights=w_fw, lengths=lengths_mm, cv=1.0, coupling=Linear(a=g_fw)),
     ]
     eeg_mon = monitors.EEG.from_region_gain(
         eeg_gain,

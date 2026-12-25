@@ -278,24 +278,30 @@ class ReducedSetFitzHughNagumo(ReducedSetBase):
         # TODO: generalize coupling variables to a matrix form
         # c_1 = coupling[1, :] # this cv represents alpha
 
+        tau = self._promote_spatial_param(self.tau, state_variables)
+        b = self._promote_spatial_param(self.b, state_variables)
+        K11 = self._promote_spatial_param(self.K11, state_variables)
+        K12 = self._promote_spatial_param(self.K12, state_variables)
+        K21 = self._promote_spatial_param(self.K21, state_variables)
+
         derivative[0] = (
-            self.tau * (xi - self.e_i * xi**3 / 3.0 - eta)
-            + self.K11 * (numpy.dot(xi, self.Aik) - xi)
-            - self.K12 * (numpy.dot(alpha, self.Bik) - xi)
-            + self.tau * (self.IE_i + c_0 + local_coupling * xi)
+            tau * (xi - self.e_i * xi**3 / 3.0 - eta)
+            + K11 * (numpy.dot(xi, self.Aik) - xi)
+            - K12 * (numpy.dot(alpha, self.Bik) - xi)
+            + tau * (self.IE_i + c_0 + local_coupling * xi)
         )
 
-        derivative[1] = (xi - self.b * eta + self.m_i) / self.tau
+        derivative[1] = (xi - b * eta + self.m_i) / tau
 
         derivative[2] = (
-            self.tau * (alpha - self.f_i * alpha**3 / 3.0 - beta)
-            + self.K21 * (numpy.dot(xi, self.Cik) - alpha)
-            + self.tau * (self.II_i + c_0 + local_coupling * xi)
+            tau * (alpha - self.f_i * alpha**3 / 3.0 - beta)
+            + K21 * (numpy.dot(xi, self.Cik) - alpha)
+            + tau * (self.II_i + c_0 + local_coupling * xi)
         )
 
-        derivative[3] = (alpha - self.b * beta + self.n_i) / self.tau
+        derivative[3] = (alpha - b * beta + self.n_i) / tau
 
-        return derivative
+        return self._check_dfun_shape(state_variables, derivative)
 
     def update_derived_parameters(self):
         """
@@ -331,7 +337,7 @@ class ReducedSetFitzHughNagumo(ReducedSetBase):
 
         # Normalise the modes
         V = V / numpy.tile(numpy.sqrt(trapz(V * V, Zv, axis=1)), (self.nv, 1)).T
-        U = U / numpy.tile(numpy.sqrt(trapz(U * U, Zu, axis=1)), (self.nv, 1)).T
+        U = U / numpy.tile(numpy.sqrt(trapz(U * U, Zu, axis=1)), (self.nu, 1)).T
 
         # Get Normal PDF's evaluated with sampling Zv and Zu
         g1 = norm.pdf(Zv)
@@ -644,13 +650,19 @@ class ReducedSetHindmarshRose(ReducedSetBase):
         c_0 = coupling[0, :].sum(axis=1)[:, numpy.newaxis]
         # c_1 = coupling[1, :]
 
+        K11 = self._promote_spatial_param(self.K11, state_variables)
+        K12 = self._promote_spatial_param(self.K12, state_variables)
+        K21 = self._promote_spatial_param(self.K21, state_variables)
+        r = self._promote_spatial_param(self.r, state_variables)
+        s = self._promote_spatial_param(self.s, state_variables)
+
         derivative[0] = (
             eta
             - self.a_i * xi**3
             + self.b_i * xi**2
             - tau
-            + self.K11 * (numpy.dot(xi, self.Aik) - xi)
-            - self.K12 * (numpy.dot(alpha, self.Bik) - xi)
+            + K11 * (numpy.dot(xi, self.Aik) - xi)
+            - K12 * (numpy.dot(alpha, self.Bik) - xi)
             + self.IE_i
             + c_0
             + local_coupling * xi
@@ -658,14 +670,14 @@ class ReducedSetHindmarshRose(ReducedSetBase):
 
         derivative[1] = self.c_i - self.d_i * xi**2 - eta
 
-        derivative[2] = self.r * self.s * xi - self.r * tau - self.m_i
+        derivative[2] = r * s * xi - r * tau - self.m_i
 
         derivative[3] = (
             beta
             - self.e_i * alpha**3
             + self.f_i * alpha**2
             - gamma
-            + self.K21 * (numpy.dot(xi, self.Cik) - alpha)
+            + K21 * (numpy.dot(xi, self.Cik) - alpha)
             + self.II_i
             + c_0
             + local_coupling * xi
@@ -673,9 +685,9 @@ class ReducedSetHindmarshRose(ReducedSetBase):
 
         derivative[4] = self.h_i - self.p_i * alpha**2 - beta
 
-        derivative[5] = self.r * self.s * alpha - self.r * gamma - self.n_i
+        derivative[5] = r * s * alpha - r * gamma - self.n_i
 
-        return derivative
+        return self._check_dfun_shape(state_variables, derivative)
 
     def update_derived_parameters(self, corrected_d_p=True):
         """

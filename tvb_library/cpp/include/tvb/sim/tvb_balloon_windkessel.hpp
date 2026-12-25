@@ -101,13 +101,17 @@ inline bool valid_state(const State &x) {
 }
 
 inline bool valid_parameters(const Parameters &p) {
+  const bool stephan_ok =
+      (p.readout != Readout::Stephan2007) ||
+      (positive_finite(p.intravascular_ratio) &&
+       positive_finite(p.frequency_offset_hz) &&
+       positive_finite(p.relaxation_rate_per_s) &&
+       positive_finite(p.echo_time_s));
   return positive_finite(p.signal_decay_s) && positive_finite(p.flow_feedback_s2) &&
          positive_finite(p.transit_time_s) && positive_finite(p.grubb_exponent) &&
          p.grubb_exponent <= 1.0 && positive_finite(p.resting_extraction) &&
-         p.resting_extraction < 1.0 && positive_finite(p.intravascular_ratio) &&
-         positive_finite(p.frequency_offset_hz) && positive_finite(p.relaxation_rate_per_s) &&
-         positive_finite(p.echo_time_s) && positive_finite(p.resting_blood_volume) &&
-         p.resting_blood_volume < 1.0;
+         p.resting_extraction < 1.0 && stephan_ok &&
+         positive_finite(p.resting_blood_volume) && p.resting_blood_volume < 1.0;
 }
 
 inline State derivative(const State &x, const Parameters &p, double drive_per_s2,
@@ -165,7 +169,8 @@ inline AdvanceResult advance_10ms(State &state, const Parameters &p, double driv
   const double k3 = (p.readout == Readout::Obata2004)
                         ? (2.0 * p.resting_extraction - 0.2)
                         : (1.0 - p.intravascular_ratio);
-  if (!std::isfinite(outflow_exponent) || !std::isfinite(k1) || !std::isfinite(k2)) {
+  if (!std::isfinite(outflow_exponent) || !std::isfinite(k1) ||
+      !std::isfinite(k2) || !std::isfinite(k3)) {
     return AdvanceResult::domain_failure;
   }
 

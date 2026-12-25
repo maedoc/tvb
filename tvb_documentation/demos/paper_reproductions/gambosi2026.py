@@ -564,9 +564,10 @@ def _build_inter_bg_cb_weights(
     }
 
 
-def _make_noise_scheme(dt: float, nsig: float, seed: int) -> integrators.EulerStochastic:
+def _make_noise_scheme(dt: float, nsig: float | np.ndarray, seed: int) -> integrators.EulerStochastic:
     """Create a reproducible EulerStochastic integrator for mosaic subnetworks."""
-    noise = integrators.noise.Additive(nsig=np.array([nsig]))
+    nsig_arr = np.atleast_1d(np.asarray(nsig, dtype=np.float64))
+    noise = integrators.noise.Additive(nsig=nsig_arr)
     noise.noise_seed = int(seed)
     return integrators.EulerStochastic(dt=dt, noise=noise)
 
@@ -599,7 +600,8 @@ def build_mouse_pd_mosaic(
     cx = Subnetwork(
         name="cortex",
         model=_cortical_params(conn, cx_idx, G=G),
-        scheme=_make_noise_scheme(dt, nsig_cx, seed + 1),
+        # Keep auxiliary synaptic filter state rE deterministic (nsig = 0.0).
+        scheme=_make_noise_scheme(dt, np.array([nsig_cx, nsig_cx, 0.0]), seed + 1),
         nnodes=len(cx_idx),
         node_indices=cx_idx,
         monitors=[monitors.TemporalAverage(period=tavg_period, variables_of_interest=np.array([0, 1]))],
@@ -607,7 +609,8 @@ def build_mouse_pd_mosaic(
     th = Subnetwork(
         name="thalamus",
         model=GriffithsThalamicWCExpr(),
-        scheme=_make_noise_scheme(dt, nsig_th, seed + 2),
+        # Keep auxiliary synaptic filter states rS, rR deterministic (nsig = 0.0).
+        scheme=_make_noise_scheme(dt, np.array([nsig_th, nsig_th, 0.0, 0.0]), seed + 2),
         nnodes=len(th_idx),
         node_indices=th_idx,
         monitors=[monitors.TemporalAverage(period=tavg_period, variables_of_interest=np.array([0, 1]))],
@@ -615,14 +618,15 @@ def build_mouse_pd_mosaic(
     bg = Subnetwork(
         name="basal_ganglia",
         model=BasalGangliaDopamineMFExpr(dopa_depl=np.array([float(dopa_depl)])),
-        scheme=_make_noise_scheme(dt, nsig_bg, seed + 3),
+        # Keep auxiliary delay filter states u_st, u_gi deterministic (nsig = 0.0).
+        scheme=_make_noise_scheme(dt, np.array([nsig_bg] * 7 + [0.0, 0.0]), seed + 3),
         nnodes=2,
         monitors=[monitors.TemporalAverage(period=tavg_period, variables_of_interest=np.arange(7))],
     )
     cb = Subnetwork(
         name="cerebellum",
         model=CerebellarMicrozoneMFExpr(),
-        scheme=_make_noise_scheme(dt, nsig_cb, seed + 4),
+        scheme=_make_noise_scheme(dt, np.array([nsig_cb] * 6), seed + 4),
         nnodes=2,
         monitors=[monitors.TemporalAverage(period=tavg_period, variables_of_interest=np.arange(6))],
     )
@@ -1197,7 +1201,7 @@ def _collect_band_tests(
             v8 = _group_band_samples(c8, conn, grp, b)
             d0_list.append(v0)
             d8_list.append(v8)
-            _, pv = stats.mannwhitneyu(v0, v8, alternative="two-sided")
+            _, pv = stats.mannwhitneyu(v0, v8, alternative="two-sided", method="exact")
             raw_p.append(float(pv))
         cache[grp] = (d0_list, d8_list)
     adj_all = fdr_bh(raw_p)
@@ -1283,7 +1287,7 @@ def plot_fig2_multiband_dysregulation(
 
     fig.suptitle(
         f"Gambosi et al. (2026) Fig. 2 — Brain-Wide Beta Hypersynchrony & Multi-Band Dysregulation\n"
-        f"(Global BH-FDR across 24 tests, stars require |Δ|≥5%; independent seeds, n={n_tr}/group, p_min={_mw_p_min(n_tr):.4f})",
+        f"(Global BH-FDR across 24 tests, stars require |Δ|≥5%; independent seeds, n={n_tr}/group, p_min={_mw_p_min(n_tr):.2e})",
         fontsize=11.5, fontweight="bold", y=0.985,
     )
     if save_path:
@@ -1366,7 +1370,7 @@ def plot_fig3_severity_progression_and_resonance(
         b0 = _group_band_samples(intact[0.0], conn, grp, "Beta")
         for d in DOPA_LEVELS[1:]:
             bd = _group_band_samples(intact[d], conn, grp, "Beta")
-            _, pv = stats.mannwhitneyu(b0, bd, alternative="two-sided")
+            _, pv = stats.mannwhitneyu(b0, bd, alternative="two-sided", method="exact")
             raw_p.append(float(pv))
     adj_all = fdr_bh(raw_p)
     adj_rows = {
@@ -1413,7 +1417,7 @@ def plot_fig3_severity_progression_and_resonance(
 
     fig.suptitle(
         f"Gambosi et al. (2026) Fig. 3 — Dopamine-Depletion Severity & Cortico-Subcortical Beta Resonance\n"
-        f"(Global BH-FDR across 24 tests, stars require |Δ%|≥5%; independent seeds, n={n_tr}/level, p_min={_mw_p_min(n_tr):.4f})",
+        f"(Global BH-FDR across 24 tests, stars require |Δ%|≥5%; independent seeds, n={n_tr}/level, p_min={_mw_p_min(n_tr):.2e})",
         fontsize=11.5, fontweight="bold", y=0.985,
     )
     if save_path:
@@ -1492,7 +1496,7 @@ def plot_fig4_virtual_loop_ablations(
 
     fig.suptitle(
         f"Gambosi et al. (2026) Fig. 4 — Virtual Loop Ablations Isolate Closed-Loop Resonance\n"
-        f"(Panels a–c: global BH-FDR across 12 tests, stars require |Δ|≥5%; independent seeds, n={n_tr}/group, p_min={_mw_p_min(n_tr):.4f})",
+        f"(Panels a–c: global BH-FDR across 12 tests, stars require |Δ|≥5%; independent seeds, n={n_tr}/group, p_min={_mw_p_min(n_tr):.2e})",
         fontsize=11.4, fontweight="bold", y=0.985,
     )
     if save_path:

@@ -105,7 +105,14 @@ class Monitor(HasTraits):
 
     def _config_dt(self, dt):
         self.dt = dt
-        self.istep = ReferenceBackend.iround(self.period / self.dt)
+        ratio = self.period / self.dt
+        self.istep = ReferenceBackend.iround(ratio)
+        if abs(ratio - self.istep) > 1e-6:
+            self.log.warning(
+                "%s period (%g ms) is not an integer multiple of dt (%g ms); "
+                "rounding istep from %.6g to %d (effective period %.6g ms).",
+                type(self).__name__, self.period, self.dt, ratio, self.istep, self.istep * self.dt,
+            )
 
     def config_for_sim(self, simulator):
         """Configure monitor for given simulator.
@@ -193,9 +200,11 @@ class BalloonWindkessel(Monitor):
     0.04. Note: unlike Stephan (2007) multiplicative rates (κ=0.65 s⁻¹,
     γ=0.41 s⁻¹), this legacy nominal struct divides by 0.65 and 0.41.
     Python/IR ``BalloonWindkessel`` uses the built-in Stephan (2007) BOLD
-    readout (``k1 = 7*E0`` / ``k2 = 2`` / ``k3 = 2*E0 - 0.2`` with ``h = 0.005`` s,
-    two RK4 substeps per 10 ms window) and does not expose a ``readout`` switch
-    (setting ``Obata2004`` directly in C++ yields a different readout scale).
+    readout (``k1 = 4.3*nu0*E0*TE`` / ``k2 = eps*r0*E0*TE`` / ``k3 = 1 - eps``
+    with ``h = 0.005`` s, two RK4 substeps per 10 ms window; ``Obata2004`` uses
+    ``k1 = 7*E0`` / ``k2 = 2`` / ``k3 = 2*E0 - 0.2``) and does not expose a
+    ``readout`` switch (setting ``Obata2004`` directly in C++ yields a
+    different readout scale).
     Scalar overrides matching the C++ parameter names (e.g. ``transit_time_s``)
     may be set as attributes or passed when constructing the monitor;
     per-region parameter lowering is not yet supported.
@@ -208,16 +217,18 @@ class BalloonWindkessel(Monitor):
     or start a fresh run; do not retry from the failed live state.
     """
 
-    period = Float(default=None, label="Sampling period (ms)",
+    period = Float(default=None, required=False, label="Sampling period (ms)",
                    doc="A positive integer multiple of 10 ms.")
     variables_of_interest = NArray(dtype=int, label="One observed VOI index")
     drive_baseline = Float(
         default=None,
+        required=False,
         label="Neural drive baseline (observation units)",
         doc="Subtracted from the 10 ms window mean before scaling (e.g., 0.0 for zero-centered signals; required explicitly to avoid silent mis-scaling).",
     )
     drive_scale = Float(
         default=None,
+        required=False,
         label="Signed neural drive gain (s⁻² per observation unit)",
         doc="Multiplicative gain mapping (mean - drive_baseline) to s⁻² (e.g., 1.0; model-dependent, required explicitly to avoid silent mis-scaling).",
     )
@@ -260,6 +271,8 @@ class BalloonWindkessel(Monitor):
                 or numpy.float32(10.0 / (ticks + 1)) == effective_dt
                 or (ticks > 1 and numpy.float32(10.0 / (ticks - 1)) == effective_dt)):
             raise ValueError("BalloonWindkessel source dt must divide 10 ms on the native clock")
+        if self.period is None:
+            raise ValueError("BalloonWindkessel monitor requires an explicit period.")
         windows = float(self.period) / 10.0
         if numpy.isfinite(windows):
             nearest = round(windows)
@@ -367,7 +380,7 @@ class SubSample(Monitor):
     def sample(self, step, state):
         if self.anti_alias and self.istep > 1:
             obs = state[self.voi, :]
-            alpha = 1.0 / float(self.istep)
+            alpha = float(-numpy.expm1(-2.0 * numpy.pi / float(self.istep)))
             if getattr(self, "_aa_state", None) is None:
                 self._aa_state = numpy.array(obs, copy=True)
             else:
@@ -941,7 +954,7 @@ class Projection(Monitor):
 
         # attrs used for recording
         self._state = numpy.zeros((self._gain.shape[0], len(self.voi)))
-        self._period_in_steps = max(1, int(self.period / self.dt))
+        self._period_in_steps = max(1, int(self.istep))
         self._gain_configuration_done = True
         self.log.debug('State shape %s, period in steps %s', self._state.shape, self._period_in_steps)
 
@@ -1040,6 +1053,11 @@ class EEG(Projection):
 
     def config_for_sim(self, simulator):
         super(EEG, self).config_for_sim(simulator)
+        # ClassicCompat contract (P2-BUG-V1-20 / P2-BUG-V3-45): compute _ref_vec
+        # using total sensors (1/N) and _ref_vec_mask after Projection.config_for_sim
+        # zeroes unusable rows and non-finite entries, preserving upstream TVB
+        # parity (e.g. y_eeg.sum(axis=2) == 0). UnifiedV2 / MosaicLegacy in the
+        # C++ IR backend apply clean CAR over usable, finite sensors (1/n_valid).
         self._ref_vec = numpy.zeros((self.sensors.number_of_sensors,))
         if self.reference:
             if self.reference.lower() != 'average':
@@ -1223,6 +1241,22 @@ class iEEG(Projection):
             **kwargs,
         )
 
+    def config_for_sim(self, simulator):
+        super(iEEG, self).config_for_sim(simulator)
+        nsig = getattr(self.obsnoise, 'nsig', None) if self.obsnoise is not None else None
+        if nsig is not None and self._gain is not None and self._gain.size > 0:
+            row_norms = numpy.linalg.norm(self._gain, axis=1)
+            pos_norms = row_norms[row_norms > 0.0]
+            if pos_norms.size > 0:
+                med_norm = float(numpy.median(pos_norms))
+                noise_std = float(numpy.max(numpy.sqrt(2.0 * numpy.maximum(numpy.asarray(nsig, dtype=float), 0.0))))
+                if noise_std > 10.0 * med_norm:
+                    self.log.warning(
+                        'iEEG obsnoise scale (sqrt(2*nsig)=%.3e) exceeds median gain row norm (%.3e); '
+                        'pass obsnoise=None or gain-scaled Additive(nsig=...) to avoid drowning the signal.',
+                        noise_std, med_norm,
+                    )
+
     def analytic(self, loc, ori):
         r"""Compute the projection matrix -- simple distance weight for now.
         Equation 12 from sarvas1987basic (point dipole in homogeneous space):
@@ -1324,11 +1358,16 @@ class Bold(Monitor):
         Compute the hemodynamic response function.
 
         """
-        self._stock_sample_rate = 2.0 ** -2  # /ms    # NOTE: An integral multiple of dt
+        self._stock_sample_rate = 2.0 ** -2  # /ms    # Nominal 4 ms interim period
+        nominal_interim_period = 1.0 / self._stock_sample_rate  # ms
+        # Keep effective HRF duration aligned to hrf_length when dt > 4 ms.
+        self._interim_istep = max(1, int(round(nominal_interim_period / self.dt)))
+        self._interim_period = float(self._interim_istep) * float(self.dt)
+        eff_sample_rate = 1.0 / self._interim_period
         magic_number = self.hrf_length  # * 0.8      # truncates G, volterra kernel, once ~zero
-        # Length of history needed for convolution in steps @ _stock_sample_rate
-        required_history_length = self._stock_sample_rate * magic_number  # 3840 for tau_s=0.8
-        self._stock_steps = numpy.ceil(required_history_length).astype(int)
+        # Length of history needed for convolution in steps @ eff_sample_rate
+        required_history_length = eff_sample_rate * magic_number  # 3840 for tau_s=0.8
+        self._stock_steps = int(numpy.ceil(required_history_length))
         stock_time_max = magic_number / 1000.0  # [s]
         stock_time_step = stock_time_max / self._stock_steps  # [s]
         self._stock_time = numpy.arange(self._stock_steps, dtype=float) * stock_time_step  # [s]
@@ -1338,10 +1377,7 @@ class Bold(Monitor):
         # Reverse it, need it into the past for matrix-multiply of stock
         G = G[::-1]
         self.hemodynamic_response_function = G[numpy.newaxis, :]
-        # Interim stock configuration
-        self._interim_period = 1.0 / self._stock_sample_rate  # period in ms
-        self._interim_istep = int(round(self._interim_period / self.dt))  # interim period in integration time steps
-        self.log.debug('Bold HRF shape %s, interim period & istep %d & %d',
+        self.log.debug('Bold HRF shape %s, interim period & istep %g & %d',
                        self.hemodynamic_response_function.shape, self._interim_period, self._interim_istep)
 
     def _config_stock(self, num_vars, num_nodes, num_modes):

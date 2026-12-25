@@ -278,7 +278,7 @@ def _normalize_orbit_time(
     t_span = float(t_arr[-1] - t_arr[0])
     if t_span <= _ZERO_TOL:
         raise ValueError("Orbit time span must be strictly positive.")
-    if is_mesh or abs(t_span - 1.0) <= 1e-4:
+    if is_mesh:
         return (t_arr - t_arr[0]) / t_span, u_arr
 
     if _looks_half_open_orbit(t_arr, u_arr, t_span, period):
@@ -287,6 +287,9 @@ def _normalize_orbit_time(
 
     if _looks_half_open_orbit(t_arr, u_arr, t_span, 1.0):
         return np.append(t_arr - t_arr[0], 1.0), np.vstack([u_arr, u_arr[0:1]])
+
+    if abs(t_span - 1.0) <= 1e-4:
+        return (t_arr - t_arr[0]) / t_span, u_arr
 
     if abs(t_span - period) <= 0.02 * period:
         return (t_arr - t_arr[0]) / t_span, u_arr

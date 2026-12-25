@@ -474,11 +474,17 @@ class CompiledCppSim:
                 or arr.shape != (nn,)
                 or arr.dtype.kind not in "iu"
                 or np.any(arr < 0)
-                or np.any(arr >= total_nodes)
+                or np.any(arr > np.iinfo(np.int32).max)
             ):
                 raise ValueError(
                     "C++ gathered global complete windows: invalid node_indices"
                 )
+            if np.any(arr >= total_nodes):
+                if strict_for_bw:
+                    raise ValueError(
+                        "C++ gathered global complete windows: invalid node_indices"
+                    )
+                return False
             seen.update(int(v) for v in arr.tolist())
         if len(seen) != total_nodes:
             raise ValueError(
@@ -779,7 +785,10 @@ class CompiledCppSim:
         if isinstance(m, SpatialAverage):
             sm_raw = getattr(m, "spatial_mean", None)
             if sm_raw is None:
-                return True
+                sm_mask = getattr(m, "spatial_mask", None)
+                if sm_mask is None:
+                    return True
+                return np.asarray(sm_mask).ndim == 1 and int(np.asarray(sm_mask).size) == expected_nodes
             sm_arr = np.asarray(sm_raw)
             return sm_arr.ndim == 2 and sm_arr.shape[1] == expected_nodes
         if isinstance(m, Projection):
@@ -789,6 +798,36 @@ class CompiledCppSim:
             return g_arr.ndim == 2 and g_arr.shape[1] == expected_nodes
         return True
 
+    def _make_spatial_avg_from_mask_spec(self, m, scope, si: int, n_nodes: int):
+        from . import ir_adapters as _ir_adapters
+
+        mask = np.asarray(m.spatial_mask, dtype=np.intp).ravel()
+        if mask.size != n_nodes:
+            raise ValueError(
+                f"SpatialAverage spatial_mask length ({mask.size}) != n_nodes ({n_nodes})."
+            )
+        areas = np.unique(mask)
+        n_areas = int(areas.size)
+        if n_areas == 0 or not np.all(areas == np.arange(n_areas)):
+            raise ValueError(
+                "SpatialAverage spatial_mask areas must be contiguous integers starting from 0."
+            )
+        sm_sum = np.zeros((n_nodes, n_areas), dtype=np.float64)
+        sm_sum[np.arange(n_nodes), mask] = 1.0
+        sm_sum = sm_sum.T
+        sm_arr = np.ascontiguousarray(sm_sum / np.sum(sm_sum, axis=1, keepdims=True), dtype=np.float32)
+        sp = _cpp.ir.MonitorSpec()
+        sp.kind = _cpp.ir.MonitorKind.SpatialAverage
+        sp.scope = scope
+        sp.subnet_idx = si
+        sp.period = float(m.period) if getattr(m, "period", None) else self._dt0
+        sp.voi_indices = _ir_adapters._monitor_voi_indices(m)
+        sp.sample_mode = _cpp.ir.SampleMode.WindowAverage
+        sp.mode_reduction = _cpp.ir.ModeReduction.Sum
+        sp.spatial_rows, sp.spatial_cols = int(sm_arr.shape[0]), int(sm_arr.shape[1])
+        sp.spatial_mean = sm_arr.ravel()
+        return sp
+
     def _plan_merged_spatial_or_proj(
         self, state: dict, mi: int, m, rng_mode: str, profile, is_bare_proj: bool
     ) -> tuple:
@@ -796,14 +835,18 @@ class CompiledCppSim:
         from tvb.simulator.monitors import Projection, SpatialAverage
 
         n_sn = len(state["subnets"])
+        if n_sn > 1 and not state["can_global_state"]:
+            return False, False
         t_nodes = state["total_nodes"] if state["should_merge"] else self._n_nodes_list[0]
-        need_global_state = isinstance(m, Projection) and n_sn > 1 and not state["can_global_state"]
-        if not self._spatial_or_proj_matches_nodes(m, t_nodes, require_global_state=need_global_state):
+        if not self._spatial_or_proj_matches_nodes(m, t_nodes, require_global_state=False):
             return False, False
         if is_bare_proj:
             _complete_window_istep(m, self._dt0, scope="global", clock_name=("master" if n_sn > 1 else "source"))
         if isinstance(m, SpatialAverage) and getattr(m, "spatial_mean", None) is None:
-            sp = self._make_identity_spatial_avg_spec(m, _cpp.ir.MonitorScope.Global, 0, t_nodes)
+            if getattr(m, "spatial_mask", None) is not None:
+                sp = self._make_spatial_avg_from_mask_spec(m, _cpp.ir.MonitorScope.Global, 0, t_nodes)
+            else:
+                sp = self._make_identity_spatial_avg_spec(m, _cpp.ir.MonitorScope.Global, 0, t_nodes)
         else:
             subnet_hint = state["subnets"][0] if (n_sn == 1 or state["should_merge"]) else None
             sp = _ir_adapters._lower_monitor(
@@ -821,7 +864,11 @@ class CompiledCppSim:
         if isinstance(m, SpatialAverage):
             sm_raw = getattr(m, "spatial_mean", None)
             if sm_raw is None:
-                return True
+                sm_mask = getattr(m, "spatial_mask", None)
+                if sm_mask is None:
+                    return True
+                ma = np.asarray(sm_mask)
+                return ma.ndim == 1 and all(nn == int(ma.size) for nn in self._n_nodes_list)
             sm_arr = np.asarray(sm_raw)
             return sm_arr.ndim == 2 and all(nn == sm_arr.shape[1] for nn in self._n_nodes_list)
         if isinstance(m, Projection):
@@ -857,15 +904,17 @@ class CompiledCppSim:
             sidxs = []
             proj_mon = m if isinstance(m, Projection) else None
             is_id_spatial = isinstance(m, SpatialAverage) and getattr(m, "spatial_mean", None) is None
+            has_mask = is_id_spatial and getattr(m, "spatial_mask", None) is not None
             for si, sn_obj in enumerate(state["subnets"]):
-                sp = (
-                    self._make_identity_spatial_avg_spec(m, _cpp.ir.MonitorScope.Local, si, self._n_nodes_list[si])
-                    if is_id_spatial
-                    else _ir_adapters._lower_monitor(
+                if has_mask:
+                    sp = self._make_spatial_avg_from_mask_spec(m, _cpp.ir.MonitorScope.Local, si, self._n_nodes_list[si])
+                elif is_id_spatial:
+                    sp = self._make_identity_spatial_avg_spec(m, _cpp.ir.MonitorScope.Local, si, self._n_nodes_list[si])
+                else:
+                    sp = _ir_adapters._lower_monitor(
                         m, profile=profile, scope=_cpp.ir.MonitorScope.Local, subnet_idx=si,
                         mode_reduction=_cpp.ir.ModeReduction.Sum, dt_fallback=self._dt0, rng_mode=rng_mode, subnet_hint=sn_obj,
                     )
-                )
                 sidxs.append(self._append_planned_spec(state, sp, proj_mon=proj_mon))
             state["global_dispatch"][mi] = ("per_sn", sidxs)
             return True, True
@@ -1004,20 +1053,103 @@ class CompiledCppSim:
         self._record_py_global_fallback(state, mi, m)
 
     @staticmethod
-    def _validate_py_global_projections(monitors: list, py_global_indices: set) -> None:
-        from tvb.simulator.monitors import Projection
+    def _validate_py_global_projections(monitors: list, py_global_indices: set, state: dict = None) -> None:
+        from tvb.simulator.monitors import Projection, SpatialAverage
+
+        if not py_global_indices:
+            return
+        expected_global_nodes = None
+        if state is not None:
+            raw_indices = [getattr(sn, "node_indices", None) for sn in state["subnets"]]
+            if any(ix is not None for ix in raw_indices):
+                seen_global_nodes: set[int] = set()
+                max_idx = -1
+                for sn, ix in zip(state["subnets"], raw_indices):
+                    if ix is None:
+                        continue
+                    arr = np.asarray(ix)
+                    nn = int(sn.nnodes)
+                    sn_name = getattr(sn, "name", "")
+                    if arr.ndim != 1 or arr.size != nn or arr.dtype.kind not in "iu":
+                        raise ValueError(
+                            f"C++ global monitor fallback: Subnetwork '{sn_name}' "
+                            f"node_indices must be a 1-D integer array of length {nn}."
+                        )
+                    if arr.size > 0 and (
+                        int(np.min(arr)) < 0 or int(np.max(arr)) > np.iinfo(np.int32).max
+                    ):
+                        raise ValueError(
+                            f"C++ global monitor fallback: Subnetwork '{sn_name}' "
+                            "node_indices must be in [0, INT32_MAX]."
+                        )
+                    ni_list = [int(x) for x in arr.tolist()]
+                    if len(set(ni_list)) != len(ni_list):
+                        raise ValueError(
+                            f"C++ global monitor fallback: Subnetwork '{sn_name}' "
+                            "node_indices contains duplicate indices."
+                        )
+                    overlap = seen_global_nodes.intersection(ni_list)
+                    if overlap:
+                        raise ValueError(
+                            f"C++ global monitor fallback: Subnetwork '{sn_name}' "
+                            f"node_indices overlap with another subnetwork: {sorted(overlap)}."
+                        )
+                    seen_global_nodes.update(ni_list)
+                    if ni_list:
+                        max_idx = max(max_idx, max(ni_list))
+                if all(ix is not None for ix in raw_indices):
+                    expected_global_nodes = max(int(state["total_nodes"]), max_idx + 1)
+                else:
+                    has_extent_op = any(
+                        (
+                            isinstance(monitors[mi], Projection)
+                            and getattr(monitors[mi], "_gain", None) is not None
+                        )
+                        or (
+                            isinstance(monitors[mi], SpatialAverage)
+                            and (
+                                getattr(monitors[mi], "spatial_mean", None) is not None
+                                or getattr(monitors[mi], "spatial_mask", None) is not None
+                            )
+                        )
+                        for mi in py_global_indices
+                    )
+                    if has_extent_op:
+                        raise ValueError(
+                            "C++ global monitor fallback: cannot mix None and non-None "
+                            "node_indices across subnetworks with global Projection or "
+                            "SpatialAverage(spatial_mean/spatial_mask) monitors."
+                        )
 
         for mi in py_global_indices:
             m_py = monitors[mi]
-            if not isinstance(m_py, Projection):
-                continue
-            if getattr(m_py, "_gain", None) is None:
-                raise ValueError(f"Projection monitor {type(m_py).__name__} has no gain matrix configured. Set the gain matrix before running.")
-            if getattr(m_py, "obsnoise", None) is not None:
-                raise NotImplementedError(
-                    f"Host fallback for {type(m_py).__name__} does not support obsnoise; "
-                    "use native kernel monitors (enable_kernel_monitors=True) or set obsnoise=None."
-                )
+            if isinstance(m_py, Projection):
+                if getattr(m_py, "_gain", None) is None:
+                    raise ValueError(f"Projection monitor {type(m_py).__name__} has no gain matrix configured. Set the gain matrix before running.")
+                if getattr(m_py, "obsnoise", None) is not None:
+                    raise NotImplementedError(
+                        f"Host fallback for {type(m_py).__name__} does not support obsnoise; "
+                        "use native kernel monitors (enable_kernel_monitors=True) or set obsnoise=None."
+                    )
+                if expected_global_nodes is not None:
+                    g_arr = np.asarray(m_py._gain)
+                    if g_arr.ndim == 2 and g_arr.shape[1] != expected_global_nodes:
+                        raise ValueError(
+                            f"Projection {type(m_py).__name__} gain columns ({g_arr.shape[1]}) do not match global node_indices extent ({expected_global_nodes})"
+                        )
+            elif isinstance(m_py, SpatialAverage) and expected_global_nodes is not None:
+                if getattr(m_py, "spatial_mean", None) is not None:
+                    sm_arr = np.asarray(m_py.spatial_mean)
+                    if sm_arr.ndim != 2 or sm_arr.shape[1] != expected_global_nodes:
+                        raise ValueError(
+                            f"SpatialAverage spatial_mean columns ({sm_arr.shape[1] if sm_arr.ndim == 2 else sm_arr.shape}) do not match global node_indices extent ({expected_global_nodes})"
+                        )
+                elif getattr(m_py, "spatial_mask", None) is not None:
+                    sm_mask = np.asarray(m_py.spatial_mask)
+                    if sm_mask.ndim != 1 or int(sm_mask.size) != expected_global_nodes:
+                        raise ValueError(
+                            f"SpatialAverage spatial_mask length ({sm_mask.size}) do not match global node_indices extent ({expected_global_nodes})"
+                        )
 
     def _collect_checked_proj_identities(self, state: dict, monitors: list) -> None:
         from tvb.simulator.monitors import Projection
@@ -1032,7 +1164,7 @@ class CompiledCppSim:
     def _plan_global_monitors(self, state: dict, monitors: list, rng_mode: str, profile) -> None:
         for mi, m in enumerate(monitors):
             self._plan_single_global_monitor(state, mi, m, rng_mode, profile)
-        self._validate_py_global_projections(monitors, state["py_global_indices"])
+        self._validate_py_global_projections(monitors, state["py_global_indices"], state=state)
         if state["has_bw_global"] or (state["has_gathered_windows"] and state["should_merge"]):
             self._collect_checked_proj_identities(state, monitors)
 
@@ -3257,15 +3389,27 @@ class CppBackend:
 
     @staticmethod
     def _resolve_callable_feature_trace_source(
-        res: "SweepResult", monitor: str, dt0: float, cs: int, monitor_period: int, eff_bold_period: float
+        res: "SweepResult",
+        monitor: str,
+        dt0: float,
+        cs: int,
+        monitor_period: int,
+        eff_bold_period: float,
+        *,
+        chunk_size_explicit: bool = False,
     ) -> tuple:
+        dt_samp = CppBackend._resolve_sweep_v2_sampling_dt(
+            monitor, dt0, cs, monitor_period, eff_bold_period, chunk_size_explicit=chunk_size_explicit
+        )
         if monitor == "bold" and res.bold:
-            return res.bold, eff_bold_period
+            return res.bold, dt_samp
         if monitor == "subsample" and res.raw:
-            return res.raw, dt0 * int(monitor_period)
+            return res.raw, dt_samp
         if monitor == "raw" and res.raw:
-            return res.raw, dt0
-        return res.tavg, dt0 * cs
+            return res.raw, dt_samp
+        return res.tavg, CppBackend._resolve_sweep_v2_sampling_dt(
+            "tavg", dt0, cs, monitor_period, eff_bold_period, chunk_size_explicit=chunk_size_explicit
+        )
 
     @staticmethod
     def _eval_subnet_callable_features(
@@ -3296,17 +3440,18 @@ class CppBackend:
     def _eval_callable_sweep_features(
         cls, res: "SweepResult", call_feats: list, subnets: list, monitor: str,
         dt0: float, cs: int, monitor_period: int, eff_bold_period: float,
+        *, chunk_size_explicit: bool = False,
     ) -> None:
         if not call_feats:
             return
         trace_map, call_dt_samp = cls._resolve_callable_feature_trace_source(
-            res, monitor, dt0, cs, monitor_period, eff_bold_period
+            res, monitor, dt0, cs, monitor_period, eff_bold_period, chunk_size_explicit=chunk_size_explicit
         )
         if not trace_map:
             return
         if res.online_features is None:
             res.online_features = {}
-        fs_val = (1.0 / call_dt_samp) if call_dt_samp > 0.0 else 1.0
+        fs_val = (1000.0 / call_dt_samp) if call_dt_samp > 0.0 else 1.0
         for sn in subnets:
             if sn.name in trace_map:
                 cls._eval_subnet_callable_features(sn.name, trace_map[sn.name], call_feats, fs_val, res.online_features)
@@ -3332,11 +3477,38 @@ class CppBackend:
         return max(1, int(n_workers)) if n_workers is not None else 0
 
     @staticmethod
-    def _build_v2_feat_params(str_feats: list, feature_params: Optional[dict], dt_samp: float) -> Optional[dict]:
+    def _build_v2_feat_params(str_feats: list, feature_params: Optional[dict], dt_samp: float):
         if not str_feats:
             return None
-        feat_params = dict(feature_params) if feature_params is not None else {}
-        feat_params.setdefault("fs", (1.0 / dt_samp) if dt_samp > 0.0 else 1.0)
+        from collections.abc import Mapping as _MappingABC
+
+        default_fs = (1000.0 / dt_samp) if dt_samp > 0.0 else 1.0
+        if feature_params is None:
+            return {"fs": default_fs}
+        if isinstance(feature_params, _MappingABC):
+            feat_params = dict(feature_params)
+            feat_params.setdefault("fs", default_fs)
+            return feat_params
+        # Handle nanobind ir.FeatureParams (not a Mapping; dict() raises TypeError).
+        cls = type(feature_params)
+        if cls.__name__ == "FeatureParams":
+            orig_fs_explicit = bool(getattr(feature_params, "fs_explicit", False))
+            fp_copy = cls()
+            for name in dir(feature_params):
+                if name.startswith("_") or name == "fs_explicit":
+                    continue
+                val = getattr(feature_params, name)
+                if callable(val):
+                    continue
+                setattr(fp_copy, name, val)
+            if not orig_fs_explicit:
+                fp_copy.fs = default_fs
+                fp_copy.fs_explicit = False
+            else:
+                fp_copy.fs_explicit = True
+            return fp_copy
+        feat_params = dict(feature_params)
+        feat_params.setdefault("fs", default_fs)
         return feat_params
 
     def _sweep_v2(
@@ -3404,7 +3576,10 @@ class CppBackend:
         if not str(getattr(res, "backend", "")).startswith(("cpp-vulkan", "cpp-metal", "cpp-webgpu")):
             workers_disp = eff_threads if eff_threads > 0 else _default_workers()
             res.backend = f"cpp-simd(width={int(width)},workers={workers_disp})"
-        self._eval_callable_sweep_features(res, call_feats, subnets, monitor, dt0, cs, monitor_period, eff_bold_period)
+        self._eval_callable_sweep_features(
+            res, call_feats, subnets, monitor, dt0, cs, monitor_period, eff_bold_period,
+            chunk_size_explicit=cs_explicit,
+        )
         return res
 
     @staticmethod

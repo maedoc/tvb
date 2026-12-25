@@ -33,6 +33,7 @@ EpileptorRestingState model: modeling resting-state in epilepsy.
 import functools
 import numpy
 from .base import Model, _numba_param_1d, _resolve_optional_numba
+from .epileptor import _epileptor_energy_h
 from tvb.basic.neotraits.api import NArray, List, Range, Final
 
 
@@ -305,7 +306,7 @@ class EpileptorRestingState(Model):
         label=":math:`modification`",
         default=numpy.array([False]),
         doc="When modification is True, then use nonlinear influence on z. "
-             "The default value is False. Not supported by the C++ codegen path.",
+             "The default value is False.",
     )
 
     coupling_terms = Final(
@@ -328,7 +329,7 @@ class EpileptorRestingState(Model):
             # local coupling separately via projection weights.
             "x1": "tt * (y1 - z + Iext + Kvf * Coupling_Term_x1 + ((-a * x1**2 + b * x1) if x1 < 0.0 else (slope - x2 + 0.6 * (z - 4.0)**2)) * x1)",
             "y1": "tt * (c - d * x1**2 - y1)",
-            "z": "tt * (r * (4 * (x1 - x0) + (-0.1 * z**7 if z < 0.0 else 0.0) - z + Ks * Coupling_Term_x1))",
+            "z": "tt * (r * (((x0 + 3.0 / (1.0 + exp(-(x1 + 0.5) / 0.1))) if modification > 0.5 else (4.0 * (x1 - x0) + (-0.1 * z**7 if z < 0.0 else 0.0))) - z + Ks * Coupling_Term_x1))",
             "x2": "tt * (-y2 + x2 - x2**3 + Iext2 + bb * g - 0.3 * (z - 3.5) + Kf * Coupling_Term_x2)",
             "y2": "tt * ((-y2 + (0.0 if x2 < -0.25 else aa * (x2 + 0.25))) / tau)",
             "g": "tt * (-0.01 * (g - 0.1 * x1))",
@@ -402,17 +403,8 @@ class EpileptorRestingState(Model):
         ydot[1] = self.tt * (self.c - self.d * y[0] ** 2 - y[1])
 
         # energy
-        if_ydot2 = -0.1 * y[2] ** 7
-        else_ydot2 = 0
-        ydot[2] = self.tt * (
-            self.r
-            * (
-                4 * (y[0] - self.x0)
-                - y[2]
-                + where(y[2] < 0.0, if_ydot2, else_ydot2)
-                + self.Ks * c_pop1
-            )
-        )
+        h = _epileptor_energy_h(y[0], y[2], self.x0, self.modification, where=where)
+        ydot[2] = self.tt * (self.r * (h - y[2] + self.Ks * c_pop1))
 
         # population 2
         ydot[3] = self.tt * (
@@ -463,6 +455,8 @@ class EpileptorRestingState(Model):
         with respect to time.
         """
 
+        if x.ndim != 3 or x.shape[2] > 1:
+            return self._numpy_dfun(x, c, local_coupling)
         nb_dfun = _resolve_optional_numba(get_numba_dfun_epileptor_rs)
         if nb_dfun is None:
             return self._numpy_dfun(x, c, local_coupling)
@@ -500,6 +494,7 @@ class EpileptorRestingState(Model):
             _numba_param_1d(self.alpha_rs),
             _numba_param_1d(self.gamma_rs),
             _numba_param_1d(self.K_rs),
+            _numba_param_1d(self.modification).astype(numpy.float64),
             lc_1,
         )
         return deriv.T[..., numpy.newaxis]
@@ -510,7 +505,7 @@ def get_numba_dfun_epileptor_rs():
     """Return the lazily JIT-compiled Numba gufunc for ``EpileptorRestingState``."""
     from numba import guvectorize, float64
 
-    @guvectorize([(float64[:],) * 31], "(n),(m)" + ",()" * 28 + "->(n)", nopython=True)
+    @guvectorize([(float64[:],) * 32], "(n),(m)" + ",()" * 29 + "->(n)", nopython=True)
     def _numba_dfun(
         y,
         c_pop,
@@ -541,6 +536,7 @@ def get_numba_dfun_epileptor_rs():
         alpha_rs,
         gamma_rs,
         K_rs,
+        modification,
         lc_1,
         ydot,
     ):
@@ -561,11 +557,17 @@ def get_numba_dfun_epileptor_rs():
         ydot[1] = tt[0] * (c[0] - d[0] * y[0] ** 2 - y[1])
 
         # energy
-        if y[2] < 0.0:
-            ydot[2] = -0.1 * y[2] ** 7
+        if modification[0] > 0.5:
+            arg = (y[0] + 0.5) / 0.1
+            if arg > 500.0:
+                arg = 500.0
+            elif arg < -500.0:
+                arg = -500.0
+            h = x0[0] + 3.0 / (1.0 + numpy.exp(-arg))
         else:
-            ydot[2] = 0.0
-        ydot[2] = tt[0] * (r[0] * (4 * (y[0] - x0[0]) + ydot[2] - y[2] + Ks[0] * c_pop1))
+            z_term = -0.1 * y[2] ** 7 if y[2] < 0.0 else 0.0
+            h = 4.0 * (y[0] - x0[0]) + z_term
+        ydot[2] = tt[0] * (r[0] * (h - y[2] + Ks[0] * c_pop1))
 
         # population 2
         ydot[3] = tt[0] * (

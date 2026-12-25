@@ -622,13 +622,14 @@ inline bool llt_cholesky_regularized(int D, const double *A, double *L_out,
   }
   if (llt_cholesky(D, A_src, D, L_out, D)) return true;
 
-  double mean_diag = 0.0;
+  double max_abs_diag = 0.0;
   for (int i = 0; i < D; ++i) {
     const double d = A_src[static_cast<size_t>(i) * D + i];
     if (!std::isfinite(d)) return false;
-    mean_diag += d / static_cast<double>(D);
+    const double ad = std::fabs(d);
+    if (ad > max_abs_diag) max_abs_diag = ad;
   }
-  const double base = std::max(1e-12, mean_diag);
+  const double base = std::max(1e-12, max_abs_diag);
   std::vector<double> reg_A(dd);
   static constexpr double kEpsilons[5] = {1e-10, 1e-8, 1e-6, 1e-4, 1e-2};
   for (double eps : kEpsilons) {
@@ -1088,21 +1089,48 @@ inline double clip_global_grad_norm(const std::vector<T *> &grads,
     throw std::invalid_argument(
         "clip_global_grad_norm: grads and sizes length mismatch");
   }
-  double sq_sum = 0.0;
+  double max_abs = 0.0;
+  bool seen_nan = false;
+  bool seen_inf = false;
   for (size_t i = 0; i < grads.size(); ++i) {
     const T *g = grads[i];
     const size_t n = sizes[i];
-    double local = 0.0;
-    #pragma omp simd reduction(+ : local)
     for (size_t k = 0; k < n; ++k) {
       const double v = static_cast<double>(g[k]);
-      local += v * v;
+      if (std::isnan(v)) {
+        seen_nan = true;
+      } else if (!std::isfinite(v)) {
+        seen_inf = true;
+      } else {
+        const double av = std::fabs(v);
+        if (av > max_abs) max_abs = av;
+      }
     }
-    sq_sum += local;
   }
-  const double norm = std::sqrt(sq_sum);
-  if (max_norm > 0.0 && norm > max_norm && std::isfinite(norm)) {
-    const T scale = static_cast<T>(max_norm / norm);
+  if (seen_nan) return std::numeric_limits<double>::quiet_NaN();
+  if (seen_inf) return std::numeric_limits<double>::infinity();
+  double norm = 0.0;
+  double sqrt_sq = 0.0;
+  if (max_abs > 0.0) {
+    double scaled_sq = 0.0;
+    for (size_t i = 0; i < grads.size(); ++i) {
+      const T *g = grads[i];
+      const size_t n = sizes[i];
+      #pragma omp simd reduction(+ : scaled_sq)
+      for (size_t k = 0; k < n; ++k) {
+        const double q = static_cast<double>(g[k]) / max_abs;
+        scaled_sq += q * q;
+      }
+    }
+    sqrt_sq = std::sqrt(scaled_sq);
+    norm = max_abs * sqrt_sq;
+  }
+  if (max_norm > 0.0 && max_abs > 0.0 &&
+      (norm > max_norm || (!std::isfinite(norm) && sqrt_sq > 0.0))) {
+    const double scale_d = std::isfinite(norm)
+                               ? (max_norm / norm)
+                               : ((max_norm / max_abs) / sqrt_sq);
+    const T scale = static_cast<T>(scale_d);
     for (size_t i = 0; i < grads.size(); ++i) {
       T *g = grads[i];
       const size_t n = sizes[i];
@@ -1232,7 +1260,7 @@ inline void symmetric_jacobi_eigen_desc(int D, const double *A_sym,
   double scale = 0.0;
   for (size_t k = 0; k < dd; ++k) {
     const double av = std::fabs(A[k]);
-    if (std::isnan(av)) {
+    if (!std::isfinite(av)) {
       const double nan_v = std::numeric_limits<double>::quiet_NaN();
       std::fill(evals_desc, evals_desc + D, nan_v);
       std::fill(evecs_col_desc, evecs_col_desc + dd, nan_v);

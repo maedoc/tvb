@@ -42,7 +42,7 @@ from scipy import optimize, signal, stats
 
 
 def _maybe_bandpass(arr: np.ndarray, tr_s, band) -> np.ndarray:
-    """Optionally apply zero-phase Butterworth bandpass filter when ``tr_s`` and ``band`` are given."""
+    """Optionally apply zero-phase SOS Butterworth bandpass filter when ``tr_s`` and ``band`` are given."""
     if band is None or tr_s is None:
         return arr
     fs = 1.0 / float(tr_s)
@@ -50,10 +50,15 @@ def _maybe_bandpass(arr: np.ndarray, tr_s, band) -> np.ndarray:
     lo, hi = float(band[0]), float(band[1])
     if not (0.0 < lo < hi < nyq):
         raise ValueError(f"Invalid band ({lo}, {hi}) for Nyquist {nyq} Hz.")
-    b, a = signal.butter(3, [lo / nyq, hi / nyq], btype="band")
-    if arr.shape[0] <= 3 * max(len(a), len(b)):
-        return arr
-    return signal.filtfilt(b, a, arr, axis=0)
+    sos = signal.butter(3, [lo / nyq, hi / nyq], btype="band", output="sos")
+    ntaps = 2 * sos.shape[0] + 1 - min(int((sos[:, 2] == 0).sum()), int((sos[:, 5] == 0).sum()))
+    padlen = 3 * ntaps
+    if arr.shape[0] <= padlen:
+        raise ValueError(
+            f"Signal length ({arr.shape[0]}) <= sosfiltfilt padlen ({padlen}) "
+            f"for band=({lo}, {hi}); provide a longer signal."
+        )
+    return signal.sosfiltfilt(sos, arr, axis=0)
 
 
 def compute_fc(
@@ -76,14 +81,15 @@ def compute_fc(
     return_upper : bool, default=False
         When True, return the 1-D strict upper-triangular vector.
     fisher_z : bool, default=False
-        When True, apply Fisher ``arctanh`` transform to off-diagonal correlations.
+        When True, apply Fisher ``arctanh`` transform to off-diagonal correlations,
+        clipped to ``[-0.999999, 0.999999]`` for parity with C++ ``fc_tril_to_fisher_z``.
     shrinkage : float, default=0.0
         Optional off-diagonal shrinkage factor in ``[0, 1)`` scaling correlations by
         ``1 - shrinkage`` (matching C++ ``fc_tril_to_fisher_z``). Kept at ``0.0``
         by default for backward compatibility; note that C++ ``fc_fisher_z``
         defaults to ``0.05``.
     diag : float, default=1.0
-        Value placed on the diagonal when ``return_upper=False``.
+        Value placed on the diagonal for finite regions when ``return_upper=False``.
     """
     arr = np.asarray(bold_ts, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[0] < 2:
@@ -91,25 +97,37 @@ def compute_fc(
     shrink = float(shrinkage)
     if not (0.0 <= shrink < 1.0):
         raise ValueError(f"shrinkage must be in [0, 1), got {shrinkage!r}.")
+    n_reg = arr.shape[1]
+    nonfinite = ~np.all(np.isfinite(arr), axis=0)
     if method == "spearman":
         arr = stats.rankdata(arr, axis=0)
     elif method != "pearson":
         raise ValueError(f"Unknown FC method {method!r}. Expected 'pearson' or 'spearman'.")
-    centered = arr - arr.mean(axis=0, keepdims=True)
-    norms = np.linalg.norm(centered, axis=0)
-    valid = norms > 1e-12
-    n_reg = arr.shape[1]
     fc = np.zeros((n_reg, n_reg), dtype=np.float64)
-    if np.count_nonzero(valid) >= 2:
-        unit = centered[:, valid] / norms[valid]
-        corr = np.clip(unit.T @ unit, -1.0, 1.0)
-        corr = np.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0)
-        fc[np.ix_(valid, valid)] = corr
+    fin_cols = ~nonfinite
+    if np.any(fin_cols):
+        sub = arr[:, fin_cols]
+        s_max = np.max(np.abs(sub), axis=0, keepdims=True)
+        nonzero_col = s_max[0] > 0.0
+        scaled = np.where(s_max > 0.0, sub / np.where(s_max > 0.0, s_max, 1.0), 0.0)
+        c_sub = scaled - scaled.mean(axis=0, keepdims=True)
+        raw_norms = np.linalg.norm(scaled, axis=0)
+        norms = np.linalg.norm(c_sub, axis=0)
+        col_valid = nonzero_col & (norms > 1e-12 * raw_norms)
+        valid_idx = np.flatnonzero(fin_cols)[col_valid]
+        if valid_idx.size >= 2:
+            unit = c_sub[:, col_valid] / norms[col_valid]
+            corr = np.clip(unit.T @ unit, -1.0, 1.0)
+            corr = np.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0)
+            fc[np.ix_(valid_idx, valid_idx)] = corr
     if shrink > 0.0:
         fc *= (1.0 - shrink)
     if fisher_z:
-        fc = np.arctanh(np.clip(fc, -1.0 + 1e-12, 1.0 - 1e-12))
+        fc = np.arctanh(np.clip(fc, -0.999999, 0.999999))
     np.fill_diagonal(fc, float(diag))
+    if np.any(nonfinite):
+        fc[nonfinite, :] = np.nan
+        fc[:, nonfinite] = np.nan
     if return_upper:
         return fc[np.triu_indices(n_reg, k=1)]
     return fc
@@ -123,20 +141,30 @@ def _window_fc_tril_vecs(arr: np.ndarray, starts: np.ndarray, win_len: int) -> n
     n_pairs = r_idx.size
     if n_pairs == 0:
         return np.empty((n_win, 0), dtype=np.float64)
-    # Build (n_win, win_len, n_reg) view without copying full array into Python loops.
+    # Build (n_win, n_reg, win_len) view without copying full array into Python loops.
     windows = np.lib.stride_tricks.sliding_window_view(arr, win_len, axis=0)[starts]
-    # sliding_window_view yields (n_win, n_reg, win_len)
-    centered = windows - windows.mean(axis=2, keepdims=True)
+    win_nonfinite = ~np.all(np.isfinite(windows), axis=2)
+    safe_win = np.where(win_nonfinite[:, :, None], 0.0, windows)
+    s_max = np.max(np.abs(safe_win), axis=2, keepdims=True)
+    scaled = np.where(s_max > 0.0, safe_win / np.where(s_max > 0.0, s_max, 1.0), 0.0)
+    centered = scaled - scaled.mean(axis=2, keepdims=True)
+    raw_norms = np.linalg.norm(scaled, axis=2, keepdims=True)
     norms = np.linalg.norm(centered, axis=2, keepdims=True)
-    safe_norms = np.where(norms > 1e-12, norms, 1.0)
-    unit = np.where(norms > 1e-12, centered / safe_norms, 0.0)
+    valid = (~win_nonfinite[:, :, None]) & (s_max > 0.0) & (norms > 1e-12 * raw_norms)
+    safe_norms = np.where(valid, norms, 1.0)
+    unit = np.where(valid, centered / safe_norms, 0.0)
     vecs = np.empty((n_win, n_pairs), dtype=np.float64)
     chunk = max(1, min(n_win, 64))
     for i0 in range(0, n_win, chunk):
         i1 = min(n_win, i0 + chunk)
         u_blk = unit[i0:i1]
         corrs = np.matmul(u_blk, np.swapaxes(u_blk, 1, 2))
-        vecs[i0:i1] = np.clip(corrs[:, r_idx, c_idx], -1.0, 1.0)
+        blk = np.clip(corrs[:, r_idx, c_idx], -1.0, 1.0)
+        nf_blk = win_nonfinite[i0:i1]
+        pair_bad = nf_blk[:, r_idx] | nf_blk[:, c_idx]
+        if np.any(pair_bad):
+            blk = np.where(pair_bad, np.nan, blk)
+        vecs[i0:i1] = blk
     return vecs
 
 
@@ -176,15 +204,37 @@ def compute_sw_fcd(
         win_len = t_max
     vecs = _window_fc_tril_vecs(arr, starts, win_len)
     n_win = vecs.shape[0]
+    vec_nonfinite = ~np.all(np.isfinite(vecs), axis=1)
     if n_win < 2:
-        mat = np.ones((n_win, n_win), dtype=np.float64)
+        mat = np.full((n_win, n_win), np.nan if (n_win == 1 and vec_nonfinite[0]) else 1.0, dtype=np.float64)
         return mat, np.empty(0, dtype=np.float64)
-    centered = vecs - vecs.mean(axis=1, keepdims=True)
+    safe_vecs = np.where(vec_nonfinite[:, None], 0.0, vecs)
+    s_max = np.max(np.abs(safe_vecs), axis=1, keepdims=True)
+    scaled = np.where(s_max > 0.0, safe_vecs / np.where(s_max > 0.0, s_max, 1.0), 0.0)
+    centered = scaled - scaled.mean(axis=1, keepdims=True)
+    raw_norms = np.linalg.norm(scaled, axis=1, keepdims=True)
     norms = np.linalg.norm(centered, axis=1, keepdims=True)
-    unit = np.where(norms > 1e-12, centered / np.where(norms > 1e-12, norms, 1.0), 0.0)
+    valid = (~vec_nonfinite[:, None]) & (s_max > 0.0) & (norms > 1e-12 * raw_norms)
+    unit = np.where(valid, centered / np.where(valid, norms, 1.0), 0.0)
     fcd = np.clip(unit @ unit.T, -1.0, 1.0)
     np.fill_diagonal(fcd, 1.0)
+    if np.any(vec_nonfinite):
+        fcd[vec_nonfinite, :] = np.nan
+        fcd[:, vec_nonfinite] = np.nan
     return fcd, fcd[np.triu_indices(n_win, k=1)]
+
+
+def _centered_analytic_phases(arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Return Hilbert analytic phases and boolean mask of zero-variance/dead channels."""
+    raw_scale = np.max(np.abs(arr), axis=0, keepdims=True)
+    centered = arr - np.mean(arr, axis=0, keepdims=True)
+    dead = np.max(np.abs(centered), axis=0) <= 1e-12 * np.maximum(
+        raw_scale[0], np.finfo(np.float64).tiny
+    )
+    phases = np.angle(signal.hilbert(centered, axis=0))
+    if np.any(dead):
+        phases[:, dead] = np.nan
+    return phases, dead
 
 
 def compute_phase_interaction_matrix(
@@ -194,6 +244,7 @@ def compute_phase_interaction_matrix(
     """Compute Hilbert phase-interaction tensor ``(T_eff, N, N)`` (``phase_interaction_matrix.cpp``).
 
     Each entry is ``cos(|phi_i(t) - phi_j(t)|)`` computed from demeaned analytic signals.
+    Zero-variance/constant channels yield ``NaN`` off-diagonal entries (unit diagonal).
     """
     arr = np.asarray(bold_ts, dtype=np.float64)
     if arr.ndim != 2:
@@ -202,12 +253,15 @@ def compute_phase_interaction_matrix(
     off = int(discard_offset)
     if t_max <= 2 * off:
         raise ValueError(f"T={t_max} must exceed 2 * discard_offset={2 * off}.")
-    centered = arr - np.mean(arr, axis=0, keepdims=True)
-    phases = np.angle(signal.hilbert(centered, axis=0))
+    phases, dead = _centered_analytic_phases(arr)
     p_eff = phases[off : t_max - off]
     c = np.cos(p_eff)
     s = np.sin(p_eff)
-    return np.clip(c[:, :, None] * c[:, None, :] + s[:, :, None] * s[:, None, :], -1.0, 1.0)
+    mat = np.clip(c[:, :, None] * c[:, None, :] + s[:, :, None] * s[:, None, :], -1.0, 1.0)
+    if np.any(dead):
+        idx = np.flatnonzero(dead)
+        mat[:, idx, idx] = 1.0
+    return mat
 
 
 def compute_ph_fcd(
@@ -234,13 +288,22 @@ def compute_ph_fcd(
     w = max(1, int(avg_window))
     if t_eff < w:
         raise ValueError(f"Effective length {t_eff} must be >= avg_window={w}.")
-    centered = arr - np.mean(arr, axis=0, keepdims=True)
-    phases = np.angle(signal.hilbert(centered, axis=0))
+    phases, dead = _centered_analytic_phases(arr)
     p_eff = phases[off : t_max - off]
     c = np.cos(p_eff)
     s = np.sin(p_eff)
     r_idx, c_idx = np.tril_indices(n_reg, k=-1)
     tri_vecs = c[:, r_idx] * c[:, c_idx] + s[:, r_idx] * s[:, c_idx]
+    if np.any(dead):
+        # Mask pairs involving finite constant/zero-variance channels to 0.0 so non-dead
+        # pairs stay finite while genuine non-finite input channels still propagate NaN.
+        ch_finite = np.all(np.isfinite(arr), axis=0)
+        dead_finite = dead & ch_finite
+        if np.any(dead_finite):
+            pair_mask = (dead_finite[r_idx] & ch_finite[c_idx]) | (
+                dead_finite[c_idx] & ch_finite[r_idx]
+            )
+            tri_vecs = np.where(pair_mask[None, :], 0.0, tri_vecs)
 
     csum = np.empty((t_eff + 1, tri_vecs.shape[1]), dtype=np.float64)
     csum[0] = 0.0
@@ -274,10 +337,12 @@ def fcd_ks_distance(
     b = np.asarray(fcd_vals_b, dtype=np.float64).ravel()
     if a.size == 0 or b.size == 0:
         return 1.0
+    if method not in ("hist", "exact"):
+        raise ValueError(f"Unknown KS method {method!r}. Expected 'hist' or 'exact'.")
+    if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+        return float("nan")
     if method == "exact":
         return float(stats.ks_2samp(a, b).statistic)
-    if method != "hist":
-        raise ValueError(f"Unknown KS method {method!r}. Expected 'hist' or 'exact'.")
     bins = max(64, int(n_bins))
     ha, _ = np.histogram(np.clip(a, -1.0, 1.0), bins=bins, range=(-1.0, 1.0))
     hb, _ = np.histogram(np.clip(b, -1.0, 1.0), bins=bins, range=(-1.0, 1.0))

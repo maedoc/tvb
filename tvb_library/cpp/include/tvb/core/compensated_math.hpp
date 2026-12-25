@@ -78,18 +78,52 @@ inline void compensated_flush_f32(float &sum, float &comp) noexcept {
 /// @param delta Increment to add to the running sum.
 inline void compensated_add_f32(float &sum, float &comp, float delta) noexcept {
   const float t = sum + delta;
-  float err;
-  if (std::fabs(sum) >= std::fabs(delta)) {
-    err = (sum - t) + delta;
-  } else {
-    err = (delta - t) + sum;
-  }
-  comp += err;
   if (!std::isfinite(t)) {
-    comp = 0.0f;
+    if (!std::isfinite(comp) || std::isnan(t)) {
+      sum = t + comp;
+      comp = 0.0f;
+      return;
+    }
+    const float sc = sum + comp;
+    if (std::isfinite(sc)) {
+      const float t2 = sc + delta;
+      if (std::isfinite(t2)) {
+        const float err_sc = (std::fabs(sum) >= std::fabs(comp))
+                                 ? ((sum - sc) + comp)
+                                 : ((comp - sc) + sum);
+        const float err2 = (std::fabs(sc) >= std::fabs(delta))
+                               ? ((sc - t2) + delta)
+                               : ((delta - t2) + sc);
+        sum = t2;
+        comp = err_sc + err2;
+        compensated_flush_f32(sum, comp);
+        return;
+      }
+    }
+    const float cd = comp + delta;
+    if (std::isfinite(cd)) {
+      const float t2 = sum + cd;
+      if (std::isfinite(t2)) {
+        const float err_cd = (std::fabs(comp) >= std::fabs(delta))
+                                 ? ((comp - cd) + delta)
+                                 : ((delta - cd) + comp);
+        const float err2 = (std::fabs(sum) >= std::fabs(cd))
+                               ? ((sum - t2) + cd)
+                               : ((cd - t2) + sum);
+        sum = t2;
+        comp = err_cd + err2;
+        compensated_flush_f32(sum, comp);
+        return;
+      }
+    }
     sum = t;
+    comp = 0.0f;
     return;
   }
+  const float err = (std::fabs(sum) >= std::fabs(delta))
+                        ? ((sum - t) + delta)
+                        : ((delta - t) + sum);
+  comp += err;
   sum = t;
   compensated_flush_f32(sum, comp);
 }

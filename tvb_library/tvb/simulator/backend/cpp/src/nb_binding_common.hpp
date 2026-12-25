@@ -308,6 +308,24 @@ inline bool is_non_string_sequence(nb::handle h) {
 template <typename DstT>
 inline std::vector<DstT> to_integer_vec(nb::handle h);
 
+inline nb::object as_contig_real_fp_array(nb::handle h, const char *dt,
+                                          const char *ctx) {
+  if (nb::isinstance<nb::bool_>(h) || nb::isinstance<nb::str>(h) ||
+      nb::isinstance<nb::bytes>(h) || nb::isinstance<nb::bytearray>(h)) {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": expected real numeric array or sequence");
+  }
+  auto np = nb::module_::import_("numpy");
+  nb::object raw = np.attr("asarray")(h);
+  const std::string kind =
+      nb::cast<std::string>(raw.attr("dtype").attr("kind"));
+  if (kind != "i" && kind != "u" && kind != "f") {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": expected real numeric array or sequence");
+  }
+  return np.attr("ascontiguousarray")(raw, nb::arg("dtype") = dt);
+}
+
 template <typename DstT>
 inline void flatten_sequence_into(nb::handle h, std::vector<DstT> &out,
                                   int depth = 0) {
@@ -320,13 +338,12 @@ inline void flatten_sequence_into(nb::handle h, std::vector<DstT> &out,
       if (nb::ndarray_check(item)) {
         if constexpr (std::is_same_v<DstT, double> ||
                       std::is_floating_point_v<DstT>) {
-          auto np = nb::module_::import_("numpy");
           const char *dt = std::is_same_v<DstT, double> ? "float64" : "float32";
           nb::object arr_obj =
-              np.attr("ascontiguousarray")(item, nb::arg("dtype") = dt);
+              as_contig_real_fp_array(item, dt, "to_fp_vec");
           if constexpr (std::is_same_v<DstT, double>) {
             nb::ndarray<nb::numpy, const double, nb::c_contig> arr;
-            if (!nb::try_cast(arr_obj, arr)) {
+            if (!nb::try_cast(arr_obj, arr, /*convert=*/false)) {
               throw std::invalid_argument("expected numeric array or sequence");
             }
             const double *p = arr.data();
@@ -336,7 +353,7 @@ inline void flatten_sequence_into(nb::handle h, std::vector<DstT> &out,
             }
           } else {
             nb::ndarray<nb::numpy, const float, nb::c_contig> arr;
-            if (!nb::try_cast(arr_obj, arr)) {
+            if (!nb::try_cast(arr_obj, arr, /*convert=*/false)) {
               throw std::invalid_argument("expected numeric array or sequence");
             }
             const float *p = arr.data();
@@ -380,6 +397,29 @@ inline void flatten_sequence_into(nb::handle h, std::vector<DstT> &out,
         throw std::invalid_argument(
             "sequence contains incompatible element type");
       } else {
+        if (nb::isinstance<nb::bool_>(item) || nb::isinstance<nb::str>(item) ||
+            nb::isinstance<nb::bytes>(item) ||
+            nb::isinstance<nb::bytearray>(item) ||
+            PyComplex_Check(item.ptr())) {
+          throw std::invalid_argument(
+              "sequence contains incompatible element type");
+        }
+        if (PyObject *raw_dt = PyObject_GetAttrString(item.ptr(), "dtype")) {
+          nb::object dt_obj = nb::steal<nb::object>(raw_dt);
+          if (PyObject *raw_kind = PyObject_GetAttrString(dt_obj.ptr(), "kind")) {
+            nb::object kind_obj = nb::steal<nb::object>(raw_kind);
+            std::string kind;
+            if (!nb::try_cast<std::string>(kind_obj, kind) ||
+                (kind != "i" && kind != "u" && kind != "f")) {
+              throw std::invalid_argument(
+                  "sequence contains incompatible element type");
+            }
+          } else {
+            PyErr_Clear();
+          }
+        } else {
+          PyErr_Clear();
+        }
         DstT val{};
         if (!nb::try_cast(item, val)) {
           throw std::invalid_argument(
@@ -395,7 +435,7 @@ template <typename SrcT, typename DstT>
 inline bool try_copy_fp_ndarray(nb::handle h, std::vector<DstT> &out,
                                 std::vector<size_t> *shape_out) {
   nb::ndarray<nb::numpy, const SrcT> arr;
-  if (!nb::try_cast(h, arr)) return false;
+  if (!nb::try_cast(h, arr, /*convert=*/false)) return false;
   copy_ndarray_c_order<SrcT, DstT>(arr, out, shape_out);
   return true;
 }
@@ -406,11 +446,15 @@ inline std::vector<DstT> to_fp_vec(nb::handle h,
   std::vector<DstT> out;
   if (shape_out != nullptr) shape_out->clear();
   if (h.is_none()) return out;
+  if (nb::isinstance<nb::bool_>(h) || nb::isinstance<nb::str>(h) ||
+      nb::isinstance<nb::bytes>(h) || nb::isinstance<nb::bytearray>(h)) {
+    throw std::invalid_argument("expected float array or sequence");
+  }
 
-  // Fast C-contiguous paths first.
+  // Fast C-contiguous paths first (exact dtype only, no lossy coercion).
   {
     nb::ndarray<nb::numpy, const DstT, nb::c_contig> arr;
-    if (nb::try_cast(h, arr)) {
+    if (nb::try_cast(h, arr, /*convert=*/false)) {
       if (shape_out != nullptr) {
         shape_out->resize(arr.ndim());
         for (size_t d = 0; d < arr.ndim(); ++d) (*shape_out)[d] = arr.shape(d);
@@ -422,7 +466,7 @@ inline std::vector<DstT> to_fp_vec(nb::handle h,
   {
     using OtherFP = std::conditional_t<std::is_same_v<DstT, float>, double, float>;
     nb::ndarray<nb::numpy, const OtherFP, nb::c_contig> arr;
-    if (nb::try_cast(h, arr)) {
+    if (nb::try_cast(h, arr, /*convert=*/false)) {
       if (shape_out != nullptr) {
         shape_out->resize(arr.ndim());
         for (size_t d = 0; d < arr.ndim(); ++d) (*shape_out)[d] = arr.shape(d);
@@ -449,14 +493,12 @@ inline std::vector<DstT> to_fp_vec(nb::handle h,
     return out;
   }
 
-  // Fallback for exotic NumPy dtypes (e.g. float16) or shaped sequences.
+  // Fallback for exotic real NumPy dtypes (e.g. float16) or shaped sequences.
   if (nb::ndarray_check(h) || (shape_out != nullptr && is_non_string_sequence(h))) {
-    auto np = nb::module_::import_("numpy");
     const char *dt = std::is_same_v<DstT, double> ? "float64" : "float32";
-    nb::object arr_obj =
-        np.attr("ascontiguousarray")(h, nb::arg("dtype") = dt);
+    nb::object arr_obj = as_contig_real_fp_array(h, dt, "to_fp_vec");
     nb::ndarray<nb::numpy, const DstT, nb::c_contig> arr;
-    if (!nb::try_cast(arr_obj, arr)) {
+    if (!nb::try_cast(arr_obj, arr, /*convert=*/false)) {
       throw std::invalid_argument("expected float-compatible array or sequence");
     }
     if (shape_out != nullptr) {

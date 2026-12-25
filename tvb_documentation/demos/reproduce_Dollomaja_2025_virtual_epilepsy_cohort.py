@@ -90,7 +90,7 @@ print(
 # %% [markdown]
 # ## 3. Spontaneous 6D Seizure & 2D `(ez.x0, pz.x0)` Sweep (`6 s = 3 τ_z`)
 #
-# First we simulate a `12 s` spontaneous seizure on Patient 1 using the 6D `models.Epileptor` (shortened relative to `54–280 s` clinical recordings in Fig. 2) and detect ictal onset/offset via the **2–40 Hz Hilbert envelope** across EZ contacts.
+# First we simulate a `12 s` spontaneous seizure on Patient 1 using the 6D `models.Epileptor` (shortened relative to `54–280 s` clinical recordings in Fig. 2) and detect ictal onset/offset via the **2–40 Hz Hilbert envelope** across EZ contacts (marking offset as censored if activity stays above threshold at the `12 s` horizon).
 #
 # Next we sweep `ez.x0 ∈ [-2.10, -1.20]` × `pz.x0 ∈ [-2.45, -1.75]` (`256` runs × `12000` steps = **`6000 ms`**, spanning **3 slow permittivity constants** `1/r = 2000 ms`) on `vulkan:0` vs `cpu-openmp`. **Compute disclosure**: for this compact `N = 76`, `256`-run `Epileptor2D` grid, GPU kernel launch/readback overhead can exceed compute time, so `cpu-openmp` may outperform `vulkan:0`; GPU acceleration pays off at larger `N` or longer/denser grids.
 

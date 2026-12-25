@@ -84,7 +84,7 @@ plt.show()
 # - **B (`I_B = 1.532`)**: **Spontaneous reactivation** via periodic population bursts (cleared when $I_B \to 1.2$ at `t = 2.15 s`).
 # - **C (`I_B = 2.0`)**: **Persistent asynchronous activity** ($r_1 \approx 8.6$ Hz, cleared at `t = 2.15 s`).
 #
-# > **Comparison notes vs. paired ref Fig. 3**: The reference plots min–max normalized $\tilde{x}_k, \tilde{u}_k$, whereas our reproduction plots raw STP state variables $x_k, u_k \in [0, 1]$ directly. In addition, the fixed initial state settles briefly during $t < 0$, panel **A** shows elevated baseline facilitation $u_2$ (rather than near-zero), and panel **B** exhibits weakly damped oscillations at ~4–8 Hz instead of fully silent inter-burst intervals.
+# > **Comparison notes vs. paired ref Fig. 3**: The reference plots min–max normalized $\tilde{x}_k, \tilde{u}_k$, whereas our reproduction plots raw STP state variables $x_k, u_k \in [0, 1]$ directly. Each mode initializes from its true asynchronous steady state for $I_B$ (8 s relaxation pre-roll) rather than the paper's min–max normalized $(\tilde{x}, \tilde{u}) = (0.79, 0.26)$.
 
 # %%
 modes = th.simulate_fig3_three_modes(dt=0.0002)
@@ -103,7 +103,7 @@ plt.show()
 # %% [markdown]
 # ## 4. Two-Item Memory Juggling (Fig. 5)
 #
-# Shared inhibition forces two facilitated items to alternate in **anti-phase**, either driven by periodic nonspecific readout pulses ($I_B = 1.2$; `0.15 s` pulse duration + `0.40 s` inter-pulse interval = `0.55 s` onset-to-onset period per Taher et al. p. 14, with `t ∈ [2.4, 3.0] s` reserved for Item 2 cueing) or spontaneously via self-sustained population bursts ($I_B = 1.532$). For **B** (`spontaneous`), using a slightly longer second-item loading pulse ($\Delta T_2 = 0.60$ s vs. `0.35 s` in the text) places the trajectory cleanly inside the symmetric anti-phase juggling basin (with `0.35 s`, Item 2 dominates and suppresses Item 1 after $t \approx 2.1$ s). Panel **A** (`periodic`) shows weaker/more irregular Item 1 reactivations after `t = 3.0 s` than the idealized reference raster because of this skipped readout window near the bifurcation boundary.
+# Shared inhibition forces two facilitated items to alternate in **anti-phase**, either driven by periodic nonspecific readout pulses ($I_B = 1.2$; `0.15 s` pulse duration + `0.40 s` inter-pulse interval = `0.55 s` onset-to-onset period per Taher et al. p. 14, with `t ∈ [2.4, 3.0] s` reserved for Item 2 cueing) or spontaneously via self-sustained population bursts ($I_B = 1.532$). For **A** (`periodic`), readout pulse amplitude is raised slightly (`0.15` vs. `0.10` in the paper) so both items sustain alternating post-`3.0 s` reactivations across the skipped cue gap (`corr ≈ -0.32`). For **B** (`spontaneous`), using a slightly longer second-item loading pulse ($\Delta T_2 = 0.60$ s vs. `0.35 s` in the text) places the trajectory cleanly inside the symmetric anti-phase juggling basin (with `0.35 s`, Item 2 dominates and suppresses Item 1 after $t \approx 2.1$ s).
 
 # %%
 jug = th.simulate_fig5_juggling(dt=0.0002)
@@ -123,7 +123,7 @@ plt.show()
 # %% [markdown]
 # ## 5. Item Competition, 7-Item Capacity & Spectral Load (Figs. 6, 8 & 11)
 #
-# We reproduce the three competition outcomes (`Item 1 wins`, `Juggling`, `Item 2 wins`) for $\Delta T_2 \in \{0.2, 0.6, 1.2\}$ s, simulate sequential loading in the exact 7E+1I multi-item architecture ($N_L = 1, 3, 5$; extended to `t_end = 3.5 s` so Item 5 has a clearer post-load window), report the analytic capacity estimate $N_c^{\max}$ from Eqs. (22–27), and quantify $\theta, \beta, \gamma$ bandpower of $v_0$ via `tvb.analyzers.spectral.compute_bandpower`.
+# We reproduce the three competition outcomes (`Item 1 wins`, `Juggling`, `Item 2 wins`) for $\Delta T_2 \in \{0.2, 0.6, 1.2\}$ s, simulate sequential loading in the exact 7E+1I multi-item architecture ($N_L = 1, 3, 5$; Fig. 8 interval `1.25 s`, `t_end = 15.5 s`, post-load analysis on `t ≥ 5.5 s` so Item 5's `5.10–5.30 s` loading pulse is excluded; solved with tight Radau tolerances `rtol=1e-7, atol=1e-9, max_step=0.001 s`), report the analytic capacity estimate $N_c^{\max}$ from Eqs. (22–27) (note: code uses `(N_pop - 1)` vs. printed Eq. 24 `(N_pop - 2)` to match the paper's `93–126 ms / 3.6–4.8` numeric range), and quantify $\theta$ (`3–11 Hz`), $\beta$ (`11–25 Hz`), and $\gamma$ (`25–100 Hz`) bandpower of $v_0$ via `tvb.analyzers.spectral.compute_bandpower`. Note that sampling ~2.2 kHz QIF population bursts at `dt = 0.002 s` (`250 Hz` Nyquist) introduces Nyquist aliasing into the `v_0` bandpower estimates, so they should be read qualitatively alongside peak rates.
 
 # %%
 comp = th.simulate_fig6_competition(dt=0.0003)
@@ -133,11 +133,12 @@ for key, d in comp.items():
 nc_lo = th.analytic_max_capacity(n_pop=7, x_u=0.5)
 nc_mid = th.analytic_max_capacity(n_pop=7, x_u=0.75)
 nc_hi = th.analytic_max_capacity(n_pop=7, x_u=1.0)
-multi_runs = {nl: th.simulate_multi_item_7(n_load=nl, dt=0.002, t_end=3.5) for nl in (1, 3, 5)}
+multi_runs = {nl: th.simulate_multi_item_7(n_load=nl, dt=0.002, t_end=15.5) for nl in (1, 3, 5)}
 print(f"Analytic maximal WM capacity N_c^max (Eqs. 22–27): {nc_lo:.2f}–{nc_hi:.2f} items (midpoint {nc_mid:.2f}; paper: 3.6–4.8)")
-bands = {"theta": (3.0, 11.0), "beta": (12.0, 25.0), "gamma": (25.0, 60.0)}
+bands = {"theta": (3.0, 11.0), "beta": (11.0, 25.0), "gamma": (25.0, 100.0)}
 for nl, d in multi_runs.items():
-    f, psd = compute_welch_psd(d["v0"][len(d["v0"]) // 3 :], fs=float(d["fs_hz"]))
+    mask = d["t_s"] >= 5.5
+    f, psd = compute_welch_psd(d["v0"][mask], fs=float(d["fs_hz"]))
     bp = compute_bandpower(f, psd, bands)
     print(f"  N_L={nl}: theta={float(bp['theta']):.4f} | beta={float(bp['beta']):.4f} | gamma={float(bp['gamma']):.4f}")
 fig_6 = th.plot_fig6_and_capacity(comp, multi_runs)

@@ -253,24 +253,34 @@ def sweep_linear_lyapunov_fc(
 def _relax_rww_fixed_point(
     model: models.ReducedWongWangExcInh,
     sc_w: np.ndarray,
-    n_iter: int = 2500,
-    dt_step: float = 0.05,
+    n_iter: int = 50000,
+    dt_step: float = 0.5,
     tol: float = 1e-7,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Find the balanced steady state ``(S_e, S_i)`` via damped Euler relaxation."""
+    import warnings
+
     n = sc_w.shape[0]
     se = np.full(n, 0.165, dtype=np.float64)
     si = np.full(n, 0.038, dtype=np.float64)
+    max_res = np.inf
     for _ in range(n_iter):
         x = np.stack([se, si], axis=0)[:, :, None]
         c = (sc_w @ se)[None, :, None]
         dx = model.dfun(x, c)
         if dx.shape != (2, n, 1):
             raise ValueError(f"Expected dfun shape (2, {n}, 1), got {dx.shape}; reshape per-node params to (N, 1).")
+        max_res = float(np.max(np.abs(dx[:, :, 0])))
+        if max_res < tol:
+            break
         se = np.clip(se + dt_step * dx[0, :, 0], 1e-5, 0.999)
         si = np.clip(si + dt_step * dx[1, :, 0], 1e-5, 0.999)
-        if float(np.max(np.abs(dx[:, :, 0]))) < tol:
-            break
+    if max_res >= tol:
+        warnings.warn(
+            f"_relax_rww_fixed_point exited with max|dx|={max_res:.3e} >= tol={tol:.1e} after {n_iter} iterations.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return se, si
 
 

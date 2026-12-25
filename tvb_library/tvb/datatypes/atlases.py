@@ -177,8 +177,9 @@ def align_matrix_by_labels(
             f"Expected square matrix matching len(source_labels)={len(source_labels)}, got shape {src.shape}"
         )
     src_map = _build_canon_index(source_labels, "source")
-    tgt_canon = [canon_parcel_label(lbl) for lbl in target_labels]
-    tgt_set = set(tgt_canon)
+    tgt_map = _build_canon_index(target_labels, "target")
+    tgt_canon = list(tgt_map.keys())
+    tgt_set = set(tgt_map)
 
     n_tgt = len(target_labels)
     out = np.full((n_tgt, n_tgt), fill, dtype=np.float64)

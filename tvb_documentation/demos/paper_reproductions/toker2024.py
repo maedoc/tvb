@@ -133,6 +133,15 @@ def _synthetic_fallback_configs() -> Dict[str, object]:
     }
 
 
+def dendrite_eta(alpha: float, beta: float) -> float:
+    """Synaptic response peak normalization factor ``eta(alpha, beta)`` (Eq. 4)."""
+    a, b = float(alpha), float(beta)
+    if abs(a - b) < 1e-9 * max(abs(a), abs(b), 1.0):
+        return float(a * np.exp(-1.0))
+    t_pk = np.log(b / a) / (b - a)
+    return float((a * b / (b - a)) * (np.exp(-a * t_pk) - np.exp(-b * t_pk)))
+
+
 def parse_eirs_conf(text: str) -> Dict[str, dict]:
     """Parse an ``nftsim`` EIRS-BG ``.conf`` file into structured Python dicts."""
     conns = {
@@ -159,11 +168,14 @@ def parse_eirs_conf(text: str) -> Dict[str, dict]:
                 "q0": float(qm.group(1)),
             }
             for dm in re.finditer(
-                r"Dendrite\s+(\d+):.*?alpha:\s*([-\deE.+]+)\s+beta:\s*([-\deE.+]+)", blk
+                r"Dendrite\s+(\d+):\s*(Scaled|Unscaled)?[^\n]*?alpha:\s*([-\deE.+]+)\s+beta:\s*([-\deE.+]+)(?:\s+hsyn:\s*([-\deE.+]+))?",
+                blk,
             ):
                 dends[int(dm.group(1))] = {
-                    "alpha": float(dm.group(2)),
-                    "beta": float(dm.group(3)),
+                    "alpha": float(dm.group(3)),
+                    "beta": float(dm.group(4)),
+                    "scaled": dm.group(2) == "Scaled",
+                    "hsyn": float(dm.group(5)) if dm.group(5) is not None else 0.0,
                 }
         elif pid == 10:
             sm = re.search(r"Mean:\s*([-\deE.+]+)\s+StdDev:\s*([-\deE.+]+)", blk)
@@ -242,6 +254,8 @@ def interpolate_eirs_cfg(
         c: {
             "alpha": g * cfg_a["dends"][c]["alpha"] + f * cfg_b["dends"][c]["alpha"],
             "beta": g * cfg_a["dends"][c]["beta"] + f * cfg_b["dends"][c]["beta"],
+            "scaled": bool(cfg_a["dends"][c].get("scaled", False)),
+            "hsyn": g * cfg_a["dends"][c].get("hsyn", 0.0) + f * cfg_b["dends"][c].get("hsyn", 0.0),
         }
         for c in cfg_a["dends"]
     }
@@ -257,10 +271,29 @@ def interpolate_eirs_cfg(
     return {"conns": cfg_a["conns"], "pops": pops, "dends": dends, "props": props, "nus": nus}
 
 
+def _dendrite_nu_scale(dend: dict, scale_hsyn: bool) -> float:
+    if scale_hsyn and dend.get("scaled", False) and dend.get("hsyn", 0.0) > 0.0:
+        return dend["hsyn"] / dendrite_eta(dend["alpha"], dend["beta"])
+    return 1.0
+
+
 def simulate_exact_eirs_delayed(
-    cfg: Dict[str, dict], t_end_s: float = 20.0, dt_s: float = 0.0005, seed: int = 42
+    cfg: Dict[str, dict],
+    t_end_s: float = 20.0,
+    dt_s: float = 0.0005,
+    seed: int = 42,
+    scale_hsyn: bool = False,
 ) -> Dict[str, np.ndarray]:
-    """Integrate the exact 31-dendrite delayed EIRS-BG ODEs parsed from ``.conf``."""
+    """Integrate the 31-dendrite delayed EIRS-BG ODEs parsed from ``.conf``.
+
+    Notes:
+    - Records signed dendritic sum ``sum(V_dend)`` per population (paper defines LFP as
+      ``sum(|V_dend|)``).
+    - ``scale_hsyn=True`` applies Eqs. (4)–(5) peak normalization ``hsyn / eta(alpha, beta)``.
+      Default is ``False`` because in this standalone Euler solver uniform ``31.5 / eta``
+      attenuates ``GPe→TRN`` (conn. 12) to ``0.16–0.28×``, driving ``TRN`` high and silencing
+      ``Relay`` / ``Excitatory`` across all three states (see demo Cell 1).
+    """
     rng = np.random.default_rng(seed)
     active = active_connection_ids(cfg)
     p2i = {POP_NAMES[i]: i + 1 for i in range(9)}
@@ -273,7 +306,7 @@ def simulate_exact_eirs_delayed(
     dst = np.array([p2i[cfg["conns"][c][1]] - 1 for c in active])
     alp = np.array([cfg["dends"][c]["alpha"] for c in active])
     bet = np.array([cfg["dends"][c]["beta"] for c in active])
-    nu = np.array([cfg["nus"][c] for c in active])
+    nu = np.array([cfg["nus"][c] * _dendrite_nu_scale(cfg["dends"][c], scale_hsyn) for c in active])
     wave = np.array([cfg["props"][c]["kind"] == "Wave" for c in active])
     gam = np.array([cfg["props"][c]["gamma"] if cfg["props"][c]["kind"] == "Wave" else 1.0 for c in active])
     lag = np.array([int(round(cfg["props"][c]["tau"] / dt_s)) for c in active])
@@ -315,8 +348,16 @@ def simulate_exact_eirs_delayed(
     return {"t_s": np.arange(rec.shape[0]) / fs_hz, "v_pop": rec, "fs_hz": np.array([fs_hz])}
 
 
-def extract_effective_tvb_params(cfg: Dict[str, dict]) -> Dict[str, float]:
-    """Reduce a parsed EIRS-BG config to effective per-population parameters (ms units)."""
+def extract_effective_tvb_params(cfg: Dict[str, dict], scale_hsyn: bool = False) -> Dict[str, float]:
+    """Reduce a parsed EIRS-BG config to effective per-population parameters (ms units).
+
+    Collapses per-connection dendritic filter rates ``(alpha, beta)`` via unweighted
+    arithmetic mean per target population (max spreads up to ``5.2–10.9×`` for ``alpha``
+    and ``3.9–7.1×`` for ``beta`` across ``wake``/``anesthesia``/``seizure``) and collapses
+    the 7 ``Excitatory -> *`` ``Wave`` damping rates ``gamma`` into a single shared ``gamma_e``
+    (``10.1×`` spread in ``wake`` [23.0–232.2 s⁻¹], ``21.4×`` in ``anesthesia`` [17.1–365.3 s⁻¹],
+    and ``6.4×`` in ``seizure`` [36.5–232.2 s⁻¹]).
+    """
     p2i = {POP_NAMES[i]: i for i in range(9)}
     active = active_connection_ids(cfg)
     params: Dict[str, float] = {}
@@ -332,7 +373,7 @@ def extract_effective_tvb_params(cfg: Dict[str, dict]) -> Dict[str, float]:
             gam_e.append(cfg["props"][c]["gamma"])
         tag = "stim" if src == "Stimulus" else POP_SHORT[p2i[src]]
         # Convert coupling weights from V*s to V*ms (1 s = 1000 ms) to match ms^-1 firing rates
-        params[f"nu_{tag}_{POP_SHORT[di]}"] = cfg["nus"][c] * 1000.0
+        params[f"nu_{tag}_{POP_SHORT[di]}"] = cfg["nus"][c] * _dendrite_nu_scale(cfg["dends"][c], scale_hsyn) * 1000.0
     for i, s in enumerate(POP_SHORT):
         params[f"theta_{s}"] = cfg["pops"][i + 1]["theta"]
         params[f"sigma_{s}"] = cfg["pops"][i + 1]["sigma"]
@@ -344,9 +385,9 @@ def extract_effective_tvb_params(cfg: Dict[str, dict]) -> Dict[str, float]:
     return params
 
 
-def build_eirs_bg_expr_model(cfg: Dict[str, dict]) -> ExprModel:
+def build_eirs_bg_expr_model(cfg: Dict[str, dict], scale_hsyn: bool = False) -> ExprModel:
     """Build the 9-population EIRS-BG CBGT model (20 ODEs) via ``ExprModel.from_equations``."""
-    ep = extract_effective_tvb_params(cfg)
+    ep = extract_effective_tvb_params(cfg, scale_hsyn=scale_hsyn)
     constants: Dict[str, float] = {}
     params: Dict[str, np.ndarray] = {}
     sweepable = ("theta_e", "theta_s", "nu_i_e", "nu_e_s", "nu_e_e", "nu_r_s", "stim_mean")
@@ -410,7 +451,12 @@ def _bandpass(x: np.ndarray, fs_hz: float, band: Tuple[float, float]) -> np.ndar
 
 
 def compute_zero_one_k(x: np.ndarray, fs_hz: float, seed: int = 42, n_c: int = 64) -> float:
-    """Modified Gottwald–Melbourne 0–1 chaos test ``K`` on 1–13 Hz filtered activity."""
+    """Simplified Gottwald–Melbourne 0–1 chaos test ``K`` on 1–13 Hz filtered activity.
+
+    Uses 40 Hz uniform downsampling instead of the paper's local-extrema (>10% prominence)
+    discretization and omits the Dawes–Freeland ``sigma * eta_n`` (``sigma=0.5``) noise term
+    from Eq. (14).
+    """
     sig = _bandpass(np.asarray(x, dtype=np.float64), fs_hz, (1.0, 13.0))
     # 40 Hz downsampling (~3x Nyquist of 13 Hz) avoids oversampling collapse (80 Hz suppressed even white noise to K~0.27)
     step = max(1, int(round(fs_hz / 40.0)))
@@ -459,12 +505,12 @@ def compute_cfc_transfer(
     bins: int = 4,
     seed: int = 42,
 ) -> float:
-    """Surrogate-corrected lagged cross-frequency MI (1–13 Hz -> 52–104 Hz gamma envelope).
+    """Surrogate-corrected lagged cross-frequency PAC MI (1–13 Hz phase -> 52–104 Hz gamma amp).
 
     Uses ``bins=4`` and subtracts the mean circular-shift surrogate MI so finite-sample
     positive bias does not swamp genuine thalamocortical/corticothalamic transfer.
     """
-    s_low = np.abs(hilbert(_bandpass(src_ts, fs_hz, (1.0, 13.0))))
+    s_low = np.angle(hilbert(_bandpass(src_ts, fs_hz, (1.0, 13.0))))
     d_gam = np.abs(hilbert(_bandpass(dst_ts, fs_hz, (52.0, 104.0))))
     lag = max(1, int(round(lag_ms * 1e-3 * fs_hz)))
     if s_low.size <= lag + 32:
@@ -536,7 +582,7 @@ def plot_state_waveforms_and_psd(
         axes[0, idx].plot(t[win], ve[win], color=colors[name], lw=0.9)
         axes[0, idx].set_title(f"{name.capitalize()} — Cortical $V_e$")
         axes[0, idx].set_xlabel("Time (s)")
-        axes[0, idx].set_ylabel("$V_e$ (a.u.)")
+        axes[0, idx].set_ylabel("$V_e$ (V)")
         axes[0, idx].grid(alpha=0.25)
 
         keep = t >= 1.5
@@ -564,7 +610,7 @@ def plot_criticality_vs_cfc(
     axes[0, 0].scatter(sw_seiz["k_stat"], sw_seiz["t2c_cfc"], c="#2563eb", marker="^", s=55, alpha=0.85, label="Wake→Seizure")
     axes[0, 0].scatter(sw_anes["k_stat"][0], sw_anes["t2c_cfc"][0], c="#16a34a", marker="*", s=160, zorder=5, label="Wake")
     axes[0, 0].axhline(0.0, color="#64748b", ls="--", lw=0.8)
-    axes[0, 0].set_title("Simulated (20 s, surr.-corr.): Thalamocortical MI\n(bins=4 minus 30-shift null, 1–13→52–104 Hz)", fontsize=9.5)
+    axes[0, 0].set_title("Simulated (20 s, surr.-corr.): Thalamocortical PAC MI\n(phase 1–13→amp 52–104 Hz, bins=4 − 30-shift null)", fontsize=9.2)
     axes[0, 0].set_xlabel("0–1 Chaos K-statistic (20 s window, 40 Hz)")
     axes[0, 0].set_ylabel("Δ Lagged MI (obs − null, nats)")
     axes[0, 0].legend(fontsize=8)
@@ -574,7 +620,7 @@ def plot_criticality_vs_cfc(
     axes[0, 1].scatter(sw_seiz["k_stat"], sw_seiz["c2t_cfc"], c="#2563eb", marker="^", s=55, alpha=0.85)
     axes[0, 1].scatter(sw_anes["k_stat"][0], sw_anes["c2t_cfc"][0], c="#16a34a", marker="*", s=160, zorder=5)
     axes[0, 1].axhline(0.0, color="#64748b", ls="--", lw=0.8)
-    axes[0, 1].set_title("Simulated (20 s, surr.-corr.): Corticothalamic MI\n(bins=4 minus 30-shift null, 1–13→52–104 Hz)", fontsize=9.5)
+    axes[0, 1].set_title("Simulated (20 s, surr.-corr.): Corticothalamic PAC MI\n(phase 1–13→amp 52–104 Hz, bins=4 − 30-shift null)", fontsize=9.2)
     axes[0, 1].set_xlabel("0–1 Chaos K-statistic (20 s window, 40 Hz)")
     axes[0, 1].set_ylabel("Δ Lagged MI (obs − null, nats)")
     axes[0, 1].grid(alpha=0.25)

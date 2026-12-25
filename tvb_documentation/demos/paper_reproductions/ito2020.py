@@ -397,24 +397,26 @@ def relax_rww_fixed_point(
 def compute_rww_linearized_tau(
     sc_norm: np.ndarray,
     myelin_z: np.ndarray,
-    g_val: float = 0.25,
+    g_val: float = 0.05,
+    w_base: float = 0.60,
     w_grad: float = 0.10,
 ) -> Dict[str, object]:
     """Validate hierarchy with TVB ReducedWongWang linearized Jacobian and Lyapunov FC."""
     n = sc_norm.shape[0]
-    w_vec = np.clip(0.80 - w_grad * myelin_z, 0.50, 1.05)
+    w_vec = np.clip(w_base - w_grad * myelin_z, 0.35, 1.05)
     rww = models.ReducedWongWang(w=w_vec[:, None])
     x_star, ok, max_df = relax_rww_fixed_point(rww, sc_norm, coupling_a=g_val)
-    j_rww, _ = network_jacobian(rww, x_star, weights=sc_norm, coupling_a=g_val)
+    a0, a_coupling = network_jacobian(rww, x_star, weights=sc_norm, coupling_a=g_val)
+    j_rww = a0 + a_coupling
     max_re = float(np.max(np.real(np.linalg.eigvals(j_rww))))
-    cov_rww = lyapunov_fc(j_rww, np.eye(n), obs_svar=0, n_nodes=n)
+    fc_rww = lyapunov_fc(j_rww, np.eye(n), obs_svar=0, n_nodes=n)
     lags_ms = np.linspace(0.0, 8000.0, 81)
     tau_ms, _ = fast_lyapunov_tau(j_rww, lags_ms)
     return {
         "converged": bool(ok),
         "max_df": float(max_df),
         "max_re": max_re,
-        "cov": cov_rww,
+        "fc_rww": fc_rww,
         "tau_ms": tau_ms,
         "x_star": x_star[0, :, 0],
     }

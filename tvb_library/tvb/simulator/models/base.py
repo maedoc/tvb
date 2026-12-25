@@ -310,7 +310,8 @@ class Model(HasTraits):
         excluded_params = ("state_variable_range", "state_variable_boundaries", "variables_of_interest",
                            "noise", "psi_table", "nerf_table", "gid", "state_variable_dfuns",
                            "parameter_names", "coupling_terms", "observables", "state_variable_units",
-                           "dfun_constants", "dfun_helpers", "dfun_intermediates")
+                           "dfun_constants", "dfun_helpers", "dfun_intermediates",
+                           "P_e", "P_i", "P_grc", "P_goc", "P_mli", "P_pc")
         spatial_reshape = self.spatial_param_reshape
         for param in type(self).declarative_attrs:
             if param in excluded_params:

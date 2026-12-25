@@ -142,6 +142,7 @@ struct MonitorAdjointState {
   int kind_tag = 0;        ///< Engine tag (`0=Point`, `1=WindowAvg`, `2=HrfBold`, `3=Bw`, `4=Projection`).
   uint64_t m_step = 0u;    ///< Current monitor step counter during reverse traversal.
 
+  std::vector<double> adj_point_aa;       ///< Adjoint EMA state for anti-aliased `SubSample` `PointMon`.
   std::vector<double> adj_win_accum;      ///< Adjoint accumulator for `WindowAvgMon`.
   std::vector<double> adj_classic_stock;  ///< Adjoint circular stock for `ClassicZeroInitWindow`.
 
@@ -222,7 +223,9 @@ inline void capture_pre_step_monitor_undo(const MonitorEngine &eng,
   rec->did_proj_mul_nz = false;
   rec->pre_count = 0;
 
-  if (const auto *wm = std::get_if<WindowAvgMon>(&eng)) {
+  if (const auto *pm_pt = std::get_if<PointMon>(&eng)) {
+    rec->pre_count = pm_pt->aa_init ? 1 : 0;
+  } else if (const auto *wm = std::get_if<WindowAvgMon>(&eng)) {
     rec->pre_count = wm->accum_count;
   } else if (const auto *hb = std::get_if<HrfBoldMon>(&eng)) {
     rec->pre_count = hb->interim_cnt_;
@@ -336,7 +339,7 @@ inline void finalize_post_proj_mul_nz(const ProjectionMon &pm,
 
   const bool coloured = (cm.obsnoise.ntau > 0.0);
   const double dt_sqrt_lambda =
-      coloured ? (cm.clock_dt * std::sqrt(1.0 / cm.obsnoise.ntau)) : 0.0;
+      coloured ? (cm.clock_dt * std::sqrt(0.5 / cm.obsnoise.ntau)) : 0.0;
   const double sqrt_dt = coloured ? 0.0 : std::sqrt(cm.clock_dt);
 
   for (int s = 0; s < n_sensors; ++s) {
@@ -347,6 +350,59 @@ inline void finalize_post_proj_mul_nz(const ProjectionMon &pm,
         rec.proj_raw_nz[idx_sv] = dt_sqrt_lambda * pm.ou_eta[idx_sv];
       } else {
         rec.proj_raw_nz[idx_sv] = sqrt_dt * pm.noise_z_buf[idx_sv];
+      }
+    }
+  }
+}
+
+/// @brief Capture noiseless projection average and realized noise draw for a non-destructive partial-tail flush with multiplicative obsnoise.
+inline void capture_partial_tail_proj_mul_nz(const ProjectionMon &pm,
+                                             const CompiledMonitor &cm,
+                                             MonitorStepRecord &rec) {
+  rec.did_proj_mul_nz = false;
+  if (!(pm.has_obsnoise && cm.obsnoise.kind == NoiseKind::Multiplicative &&
+        pm.obs_rng_kind != RngKind::None && pm.accum_count > 0)) {
+    return;
+  }
+  const int n_voi = cm.n_voi;
+  const int n_sensors = cm.n_sensors;
+  const size_t out_elems =
+      static_cast<size_t>(n_voi) * static_cast<size_t>(n_sensors);
+  rec.did_proj_mul_nz = true;
+  rec.proj_pre_noise.resize(out_elems);
+  rec.proj_raw_nz.resize(out_elems);
+  const double inv_cnt = 1.0 / static_cast<double>(pm.accum_count);
+  for (size_t k = 0; k < out_elems; ++k) {
+    rec.proj_pre_noise[k] = pm.accum[k] * inv_cnt;
+  }
+  if (out_elems == 0u) return;
+  std::vector<double> z_buf(out_elems, 0.0);
+  if (pm.obs_rng_kind == RngKind::NumPyMT19937) {
+    tvb::NumPyMT19937 mt_local{42u};
+    mt_local.set_state(pm.mt_rng.get_state());
+    mt_local.fill_normals_f64(z_buf.data(), out_elems);
+  } else if (pm.obs_rng_kind == RngKind::Philox4x32) {
+    mon_detail::fill_philox_normals_f64(
+        z_buf.data(), out_elems, pm.philox_key, pm.philox_step,
+        0x80000000u | cm.monitor_idx);
+  }
+  const bool coloured = (cm.obsnoise.ntau > 0.0);
+  const double E = coloured ? std::exp(-cm.clock_dt / cm.obsnoise.ntau) : 0.0;
+  const double sqrt_1_E2 =
+      coloured ? std::sqrt(std::max(
+                     0.0, -std::expm1(-2.0 * cm.clock_dt / cm.obsnoise.ntau)))
+               : 0.0;
+  const double dt_sqrt_lambda =
+      coloured ? (cm.clock_dt * std::sqrt(0.5 / cm.obsnoise.ntau)) : 0.0;
+  const double sqrt_dt = coloured ? 0.0 : std::sqrt(cm.clock_dt);
+  for (int s = 0; s < n_sensors; ++s) {
+    for (int v = 0; v < n_voi; ++v) {
+      const size_t idx_sv = static_cast<size_t>(s) * n_voi + v;
+      if (coloured) {
+        const double eta = pm.ou_eta[idx_sv] * E + sqrt_1_E2 * z_buf[idx_sv];
+        rec.proj_raw_nz[idx_sv] = dt_sqrt_lambda * eta;
+      } else {
+        rec.proj_raw_nz[idx_sv] = sqrt_dt * z_buf[idx_sv];
       }
     }
   }

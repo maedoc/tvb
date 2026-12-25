@@ -28,7 +28,14 @@
 # - Companion Zenodo dataset (`neuro_WakeSleep.zip`, `source_data.zip`, `dk62_labels_YEO7.csv`):
 #   [10.5281/zenodo.24835553](https://doi.org/10.5281/zenodo.24835553) (**CC-BY 4.0**).
 #
-# ## Mathematical Formulation (Linearized Hopf / Langevin Thermodynamics)
+# ## Mathematical Formulation (Companion SupHopf Langevin vs. Published OU Analysis)
+# > **Important paper-vs-companion-dataset distinction**: The published *Cell Reports* (2026) manuscript
+# > (`STAR Methods Eqs. 1–5, 10–11`; Zenodo `20719663`) formulates a **multivariate Ornstein–Uhlenbeck (OU) process**
+# > ($\dot{x} = -B x + \eta$) and **normalized integral FDT violation** $I(t, t') = C(t, t) - C(t, t') - T\chi(t, t')$
+# > on mouse isoflurane LFP (`N = 8`), human anesthesia (`N = 15`: xenon/propofol/ketamine), and human DoC (`N = 17` non-anoxic, `N = 9` post-anoxic).
+# > This demo uses the **companion Zenodo `24835553` DK-62 Wake vs. N3 sleep `SupHopf` release** (absent from the published XML)
+# > and analyzes its linearized Hopf / Langevin dynamics and **differential** $V_{\mathrm{FDT}}(\tau)$ below.
+#
 # Near a stable focus ($a_i < 0$), TVB's stock `models.SupHopf` with diffusive coupling $C^{\mathrm{eff}}$
 # yields a $2N \times 2N$ linear Langevin system $\dot{z} = J z + \sigma \xi(t)$ with stationary covariance
 # $\Sigma$ solving the continuous Lyapunov equation $J \Sigma + \Sigma J^{\top} + Q = 0$ ($Q = 2D = \mathrm{diag}(\sigma^2)$)
@@ -43,12 +50,12 @@
 # violation $V_{\mathrm{FDT}}(\tau) \to 0$.
 #
 # ## Paper vs. Demo Scope
-# | Aspect | Berjaga-Buisan et al. (2026) | This Demo |
+# | Aspect | *Cell Reports* (2026) Published Paper | This Demo (Companion Zenodo `24835553`) |
 # |---|---|---|
-# | Cohort & states | Wakefulness, anesthesia, DOC + companion Wake/N3 | Zenodo `24835553` DK-62 Wake vs. N3 sleep (`n=15` paired) |
-# | Analytical thermo | Lyapunov EPR, asymmetry, iV-FDT | Exact TVB `control.lyapunov_lagged_fc` + symmetrized null |
-# | Perturbation FDT | Full HPC numerical SLURM FDT sweeps | Matched-seed TVB `SupHopf` `nb.sweep` Green's function + `time_reversal_asymmetry` |
-# | Equilibrium check | Linear OU / detailed-balance control | Stock TVB `models.Linear` analytical check |
+# | Cohort & states | Mouse LFP isoflurane (`N=8`), human anesthesia (`N=15`), human DoC (`N=17+9`); Zenodo `20719663` | Companion Zenodo `24835553` DK-62 Wake vs. N3 sleep (`n=15` paired; not in published XML) |
+# | Model & FDT form | Multivariate OU ($\dot{x}=-Bx+\eta$, Eqs. 1–5) + normalized integral $I(t,t')$ (Eqs. 10–11) | Companion `SupHopf` fits + linearized differential $V_{\mathrm{FDT}}(\tau)$ via TVB `control.lyapunov_lagged_fc` + symmetrized null |
+# | Perturbation FDT | Empirical / OU response framework | Matched-seed TVB `SupHopf` `nb.sweep` Green's function + `time_reversal_asymmetry` (5 seeds) |
+# | Equilibrium check | Symmetric / equilibrium OU control | Stock TVB `models.Linear` (`gamma=0.15`) analytical check (vs. `gamma=0.02` in cohort OU EPR matching `a=-0.02`) |
 
 # %% [markdown]
 # ## 1. Load DK-62 Wake vs. N3 Sleep Effective Connectivity & Companion Metrics
@@ -109,7 +116,9 @@ print(f"Published I_var_tot_RMS    : W={pub['W']['I_var_tot_RMS'].mean():.4f} | 
 print(f"  -> I_var_skew_RMS (<1%)  : W={pub['W']['I_var_skew_RMS'].mean():.5f} | N3={pub['N3']['I_var_skew_RMS'].mean():.5f} | diff={d_skew:+.5f} | p={p_skew:.4f} (n.s.)")
 print(f"  -> I_var_sym_RMS (~99%)  : W={pub['W']['I_var_sym_RMS'].mean():.4f} | N3={pub['N3']['I_var_sym_RMS'].mean():.4f} | diff={d_sym:+.4f} | p={p_sym:.4f}")
 
-# Cross-check with TVB Linear (Ornstein-Uhlenbeck) model Jacobian (no rotational frequency terms)
+# Cross-check with TVB Linear (Ornstein-Uhlenbeck) model Jacobian (no rotational frequency terms).
+# Note: gamma=0.15 matches the standalone models.Linear check below (whereas analyze_cohort_thermo
+# uses gamma=0.02 to match SupHopf damping a=-0.02).
 n_nodes = int(data["n_nodes"])
 jac_ou_w = bb26.build_ou_jacobian(c_wake_mean, gamma=0.15)
 jac_ou_sym = bb26.build_ou_jacobian(0.5 * (c_wake_mean + c_wake_mean.T), gamma=0.15)
@@ -118,7 +127,7 @@ ou_w = bb26.compute_langevin_thermo(jac_ou_w, sig_ou, (0.0, 1.0, 2.0, 4.0))
 ou_sym = bb26.compute_langevin_thermo(jac_ou_sym, sig_ou, (0.0, 1.0, 2.0, 4.0))
 print(f"TVB Linear OU check        : Wake EPR={ou_w['epr']:.6f} | SymNull EPR={ou_sym['epr']:.2e} (exact detailed balance!)")
 
-fig_th = bb26.plot_wake_vs_n3_thermodynamics(thermo, pub)
+fig_th = bb26.plot_wake_vs_n3_thermodynamics(thermo, pub, p_ou=p_epr_ou)
 plt.show()
 
 # %% [markdown]
@@ -132,7 +141,7 @@ plt.show()
 
 # %%
 def build_suphopf_net(c_eff: np.ndarray, freq_hz: np.ndarray, sigma: float = 0.05, seed: int = 42) -> NetworkSet:
-    """Build a DK-62 TVB SupHopf mosaic in seconds matching Berjaga-Buisan et al. (2026)."""
+    """Build a DK-62 TVB SupHopf mosaic in seconds from companion Zenodo 24835553 (Wake/N3; distinct from Cell Reports 2026 OU analysis)."""
     n_reg = c_eff.shape[0]
     w_mat = np.array(c_eff, dtype=np.float64)
     np.fill_diagonal(w_mat, 0.0)
@@ -212,11 +221,15 @@ for lbl, c_mat, f_vec in cond_specs:
         seeds=[42],
         device="cpu",
     )
-    tb = np.asarray(sw_b.tavg["ctx"][0, :, 0, :, 0], dtype=np.float64)
-    tp = np.asarray(sw_p.tavg["ctx"][0, :, 0, :, 0], dtype=np.float64)
+    tb_post = np.asarray(sw_b.tavg["ctx"][0, :, 0, :, 0], dtype=np.float64)
+    tp_post = np.asarray(sw_p.tavg["ctx"][0, :, 0, :, 0], dtype=np.float64)
+    # TemporalAverage(period=0.05) emits its first sample at t=0.05 s; prepend exact tau=0 initial state
+    tb = np.vstack([ic_base[0, :, 0][None, :], tb_post])
+    tp = np.vstack([ic_pert[0, :, 0][None, :], tp_post])
+    t_resp = np.concatenate([[0.0], np.asarray(sw_p.times, dtype=np.float64)])
     r_self, fdt_eq = bb26.compute_simulated_fdt_response(
         tb, tp, eps=eps, stim_idx=stim_idx, sigma=0.05,
-        dt_s=0.05, spont_trace=sp_arr, spont_dt_s=0.5,
+        dt_s=0.05, spont_trace=sp_arr, spont_dt_s=0.5, t_resp=t_resp,
     )
     resp_curves[lbl] = r_self
     if lbl == "Wake":
@@ -234,6 +247,5 @@ tra_stats = bb26.analyze_simulated_trajectories(
 for lbl, st in tra_stats.items():
     print(f"{lbl:20s} | TRA (5-seed)={st['tra']:.6f}±{st['tra_sem']:.6f} | std(x)={st['std']:.4f}")
 
-t_resp = np.arange(len(next(iter(resp_curves.values())))) * 0.05
 fig_pert = bb26.plot_perturbation_and_tra(t_resp, resp_curves, tra_stats, fdt_eq_curve=fdt_eq_wake)
 plt.show()

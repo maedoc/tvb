@@ -438,7 +438,6 @@ class DagBuilder {
       case ExprProgram::Op::Sub:
         if (cb && vb == 0.0) return a;
         if (ca && va == 0.0) return emit_unary(ExprProgram::Op::Neg, b);
-        if (a == b) return make_const(0.0);
         if (nodes_[b].op == ExprProgram::Op::Neg) {
           return emit_binary(ExprProgram::Op::Add, a, nodes_[b].a);
         }
@@ -482,13 +481,6 @@ class DagBuilder {
           if (vb == -2.0) {
             return emit_binary(ExprProgram::Op::Div, make_const(1.0),
                                emit_unary(ExprProgram::Op::Sqr, a));
-          }
-          if (vb == 0.5) {
-            return emit_unary(ExprProgram::Op::Sqrt, a);
-          }
-          if (vb == -0.5) {
-            return emit_binary(ExprProgram::Op::Div, make_const(1.0),
-                               emit_unary(ExprProgram::Op::Sqrt, a));
           }
           if (std::isfinite(vb) && std::floor(vb) == vb &&
               vb >= -8.0 && vb <= 8.0) {
@@ -4136,9 +4128,26 @@ std::string emit_expr_instr_rhs(const ExprProgram::Instr &ins, bool is_msl,
 
   using Op = ExprProgram::Op;
   switch (ins.op) {
-    case Op::Const:
-      return use_ds64 ? fmt_fp64_lit(consts_f64[ins.a], is_msl, "rz")
-                      : fmt_f32_lit(consts_f32[ins.a], is_msl, "rz");
+    case Op::Const: {
+      // Emit zero constants via opaque runtime zero `rz` so spirv-opt / GPU drivers
+      // cannot contract `inf * 0.0` or `nan * 0.0` to `0.0` while preserving `-0.0`.
+      if (use_ds64) {
+        if (consts_f64[ins.a] == 0.0) {
+          const std::string zb =
+              std::signbit(consts_f64[ins.a]) ? "(0x80000000u | rz)" : "rz";
+          return is_msl ? ("metal::float2(as_type<float>(" + zb + "), 0.0f)")
+                        : ("vec2<f32>(bitcast<f32>(" + zb + "), 0.0)");
+        }
+        return fmt_fp64_lit(consts_f64[ins.a], is_msl, "rz");
+      }
+      if (consts_f32[ins.a] == 0.0f) {
+        const std::string zb =
+            std::signbit(consts_f32[ins.a]) ? "(0x80000000u | rz)" : "rz";
+        return is_msl ? ("as_type<float>(" + zb + ")")
+                      : ("bitcast<f32>(" + zb + ")");
+      }
+      return fmt_f32_lit(consts_f32[ins.a], is_msl, "rz");
+    }
     case Op::Parm: {
       if (static_cast<int>(ins.a) >= eff_n_parm) return zero_s;
       if (point_mode) {
@@ -4363,28 +4372,35 @@ std::string emit_expr_instr_rhs(const ExprProgram::Instr &ins, bool is_msl,
       else if (ins.op == Op::Ge) { fop = ">="; dop = "fp64_ge"; }
       else if (ins.op == Op::Eq) { fop = "=="; dop = "fp64_eq"; }
       else if (ins.op == Op::Ne) { fop = "!="; dop = "fp64_ne"; }
-      const std::string c = use_ds64 ? (std::string(dop) + "(" + a + ", " + b + ")")
-                                     : ("(" + a + " " + fop + " " + b + ")");
+      const std::string c =
+          use_ds64 ? (std::string(dop) + "(" + a + ", " + b + ")")
+                   : (ins.op == Op::Ne
+                          ? ("(f32_isnan(" + a + ") || f32_isnan(" + b +
+                             ") || (" + a + " != " + b + "))")
+                          : ("(" + a + " " + fop + " " + b + ")"));
       return sel(c, one_s, zero_s);
     }
     case Op::And: {
       const std::string a = reg(ins.a), b = reg(ins.b);
       const std::string c = use_ds64
           ? ("(fp64_ne(" + a + ", FP64_ZERO) && fp64_ne(" + b + ", FP64_ZERO))")
-          : ("(" + a + " != " + zero_s + " && " + b + " != " + zero_s + ")");
+          : ("((f32_isnan(" + a + ") || (" + a + " != " + zero_s +
+             ")) && (f32_isnan(" + b + ") || (" + b + " != " + zero_s + ")))");
       return sel(c, one_s, zero_s);
     }
     case Op::Or: {
       const std::string a = reg(ins.a), b = reg(ins.b);
       const std::string c = use_ds64
           ? ("(fp64_ne(" + a + ", FP64_ZERO) || fp64_ne(" + b + ", FP64_ZERO))")
-          : ("(" + a + " != " + zero_s + " || " + b + " != " + zero_s + ")");
+          : ("((f32_isnan(" + a + ") || (" + a + " != " + zero_s +
+             ")) || (f32_isnan(" + b + ") || (" + b + " != " + zero_s + ")))");
       return sel(c, one_s, zero_s);
     }
     case Op::Where: {
       const std::string cond = reg(ins.a), t = reg(ins.b), f = reg(ins.c);
-      const std::string c = use_ds64 ? ("fp64_ne(" + cond + ", FP64_ZERO)")
-                                     : ("(" + cond + " != " + zero_s + ")");
+      const std::string c = use_ds64
+          ? ("fp64_ne(" + cond + ", FP64_ZERO)")
+          : ("(f32_isnan(" + cond + ") || (" + cond + " != " + zero_s + "))");
       return sel(c, t, f);
     }
     case Op::Clip: {
@@ -4420,7 +4436,8 @@ std::string emit_sweep_kernel_impl(const ExprProgram &prog, bool is_msl,
   const bool need_t_ms_64 = force_ds64 || uses_time_mod;
 
   const bool emit_fused_heun =
-      (eff_n_svar > 0 && eff_n_svar <= 32 && eff_n_cvar >= 0 && eff_n_cvar <= 16);
+      (eff_n_svar > 0 && eff_n_svar <= 32 && eff_n_cvar >= 0 &&
+       eff_n_cvar <= 16 && eff_n_lc == 0);
 
   std::ostringstream os;
   if (is_msl) {
@@ -4613,7 +4630,7 @@ inline float expr_philox_n1(metal::uint4 ctr_in, metal::uint2 key_in, uint lane)
             "      const uint nb = nm * B_stride + row;\n"
             "      const uint stride_sv = nm_total * B_stride;\n"
             "      const uint pk = p_base + node * n_parm_rt * B_stride + row;\n"
-            "      metal::array<float, " << p_arr_len << "> p_vals;\n";
+            "      metal::array<float, " << p_arr_len << "> p_vals{};\n";
       if (eff_n_parm > 0) {
         os << "      if (p_base != 0xFFFFFFFFu) {\n"
               "        for (uint pi = 0u; pi < " << eff_n_parm << "u; pi += 1u) {\n"
@@ -4637,7 +4654,7 @@ inline float expr_philox_n1(metal::uint4 ctr_in, metal::uint2 key_in, uint lane)
             "      }\n"
             "      for (uint sub = 0u; sub < n_sub; sub += 1u) {\n"
             "        const uint cb = (sub == 0u) ? c0_base : c1_base;\n"
-            "        metal::array<float, " << c_arr_len << "> c_vals;\n";
+            "        metal::array<float, " << c_arr_len << "> c_vals{};\n";
       if (eff_n_cvar > 0) {
         os << "        if (cb != 0xFFFFFFFFu) {\n"
               "          for (uint cv = 0u; cv < " << eff_n_cvar << "u; cv += 1u) {\n"

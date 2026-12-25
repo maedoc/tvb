@@ -234,7 +234,7 @@ def fastica(X, n_components=None, algorithm="parallel", whiten=True,
         Estimated un-mixing matrix.
         The mixing matrix can be obtained by::
 
-            w = np.dot(W, K.T)
+            w = np.dot(W, K)
             A = w.T * (w * w.T).I
 
     S : array, shape (n_samples, n_components) | None
@@ -316,7 +316,17 @@ def fastica(X, n_components=None, algorithm="parallel", whiten=True,
         u, d, _ = linalg.svd(X, full_matrices=False)
 
         del _
-        K = (u / d).T[:n_components]  # see (6.33) p.140
+        if d.size == 0 or not numpy.any(d > 0):
+            raise ValueError("Cannot whiten constant (zero-variance) input data.")
+        tol_d = max(n, p) * numpy.finfo(d.dtype).eps * d[0]
+        eff_rank = int(numpy.sum(d > tol_d))
+        if eff_rank < n_components:
+            warnings.warn(
+                "Input data is rank-deficient (effective rank %s < n_components=%s); "
+                "reducing n_components to %s." % (eff_rank, n_components, eff_rank)
+            )
+            n_components = eff_rank
+        K = (u[:, :n_components] / d[:n_components]).T  # see (6.33) p.140
         del u, d
         X1 = numpy.dot(K, X)
         # see (13.6) p.267 Here X1 is white and data

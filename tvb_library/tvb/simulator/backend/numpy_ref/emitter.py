@@ -329,7 +329,10 @@ def _emit_dfun_combined_lines(s: Dict[str, Any]) -> List[str]:
         return []
     name = s["name"]
     out = [f"    {ct} = {ct}.sum(axis=-1, keepdims=True)" for ct in s["coupling_terms"]]
-    out.extend(f"    {dn} = _{name}_{dn}[None, :]" for dn, _ in s["derived_vecs"])
+    out.extend(
+        f"    {dn} = _{name}_{dn}" if arr.ndim == 2 else f"    {dn} = _{name}_{dn}[None, :]"
+        for dn, arr in s["derived_vecs"]
+    )
     out.extend(f"    {op_name} = {op_sv} @ _{name}_{op_mat}" for op_name, op_mat, op_sv in s["derived_ops"])
     return out
 
@@ -598,6 +601,18 @@ def _emit_bw_mon_loop(m: Dict[str, Any], prefix: str, obs_var: str, indent: str)
     ]
 
 
+def _emit_subsample_mon_loop(
+    m: Dict[str, Any], prefix: str, o_sel: str, dt_expr: str, indent: str
+) -> List[str]:
+    istep = m["istep"]
+    if m.get("anti_alias") and istep > 1:
+        return [
+            f"{indent}{prefix}_aa = {o_sel}.copy() if {prefix}_aa is None else (1.0 - {prefix}_aa_alpha) * {prefix}_aa + {prefix}_aa_alpha * {o_sel}",
+            f"{indent}if {m['step_var']} % {istep} == 0: {prefix}_t.append({m['step_var']} * {dt_expr}); {prefix}_y.append({prefix}_aa.copy())",
+        ]
+    return [f"{indent}if {m['step_var']} % {istep} == 0: {prefix}_t.append({m['step_var']} * {dt_expr}); {prefix}_y.append({o_sel}.copy())"]
+
+
 def _emit_monitor_loop_lines(
     m: Dict[str, Any],
     prefix: str,
@@ -614,7 +629,7 @@ def _emit_monitor_loop_lines(
         return _emit_projection_mon_loop(m, prefix, obs_var, dt_expr, net, indent)
     dispatch = {
         "Raw": lambda: [f"{indent}{prefix}_t.append({m['step_var']} * {dt_expr}); {prefix}_y.append({o_sel}.copy())"],
-        "SubSample": lambda: [f"{indent}if {m['step_var']} % {istep} == 0: {prefix}_t.append({m['step_var']} * {dt_expr}); {prefix}_y.append({o_sel}.copy())"],
+        "SubSample": lambda: _emit_subsample_mon_loop(m, prefix, o_sel, dt_expr, indent),
         "TemporalAverage": lambda: [f"{indent}{prefix}_acc += {o_sel}", _fmt_avg_flush(indent, m, prefix, dt_expr)],
         "GlobalAverage": lambda: _emit_global_avg_loop(m, prefix, obs_var, o_sel, dt_expr, subs, net, indent),
         "SpatialAverage": lambda: _emit_spatial_avg_loop(m, prefix, o_sel, dt_expr, net, indent),
@@ -644,6 +659,10 @@ def _check_script_names(src: str) -> None:
                 a = node.args
                 defined.update(x.arg for x in a.args + a.kwonlyargs + a.posonlyargs)
                 defined.update(x.arg for x in (a.vararg, a.kwarg) if x is not None)
+        elif isinstance(node, ast.Lambda):
+            a = node.args
+            defined.update(x.arg for x in a.args + a.kwonlyargs + a.posonlyargs)
+            defined.update(x.arg for x in (a.vararg, a.kwarg) if x is not None)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             defined.add(node.id)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -816,8 +835,10 @@ def _emit_presigmoidal_classic_body(
     g0 = _build_proj_gather_expr(p, sc0, h_var, per_stage)
     g1 = _build_proj_gather_expr(p, sc1, h_var, per_stage)
     return [
-        f"    x0, x1 = {g0}, {g1}",
-        "    thr = x1[:, 0:1]" if cp["globalT"] else "    thr = x1",
+        f"    w_nz = ({w_expr} != 0.0)",
+        f"    x0 = np.where(w_nz, {g0}, 0.0)",
+        f"    x1 = np.where(w_nz, {g1}, 0.0)",
+        "    thr = x1[:, 0][None, ...]" if cp["globalT"] else "    thr = x1",
         f"    A = {cp['H']!r} * ({cp['Q']!r} + tanh({cp['G']!r} * ({cp['P']!r} * x0 - thr)))",
         f"    out[0] = ({w_expr} * A).sum(axis=0)",
         "    diag = np.diagonal(A, axis1=0, axis2=1).T",
@@ -934,16 +955,28 @@ def _emit_integrator_fns(ctx: SimpleNamespace) -> None:
     sd_arg = _SD_PARAM if has_state_stim else ""
     sd_dt = _DT_SD_TERM if has_state_stim else ""
     if "rk4" in used_integs:
-        lines.extend([
-            f"def rk4(f, x, c, dt, nz=0.0, clip=None{sd_arg}):",
-            "    clip = clip or (lambda v: v)",
-            "    k1 = f(x, *c)",
-            "    k2 = f(clip(x + 0.5 * dt * k1), *c)",
-            "    k3 = f(clip(x + 0.5 * dt * k2), *c)",
-            "    k4 = f(clip(x + dt * k3), *c)",
-            f"    return clip(x + dt / 6.0 * (k1 + 2 * k2 + 2 * k3 + k4){sd_dt})",
-            "",
-        ])
+        if has_state_stim:
+            lines.extend([
+                f"def rk4(f, x, c, dt, nz=0.0, clip=None{sd_arg}):",
+                "    clip = clip or (lambda v: v)",
+                "    k1 = f(x, *c) + sd",
+                "    k2 = f(clip(x + 0.5 * dt * k1), *c) + sd",
+                "    k3 = f(clip(x + 0.5 * dt * k2), *c) + sd",
+                "    k4 = f(clip(x + dt * k3), *c) + sd",
+                "    return clip(x + dt / 6.0 * (k1 + 2 * k2 + 2 * k3 + k4))",
+                "",
+            ])
+        else:
+            lines.extend([
+                f"def rk4(f, x, c, dt, nz=0.0, clip=None{sd_arg}):",
+                "    clip = clip or (lambda v: v)",
+                "    k1 = f(x, *c)",
+                "    k2 = f(clip(x + 0.5 * dt * k1), *c)",
+                "    k3 = f(clip(x + 0.5 * dt * k2), *c)",
+                "    k4 = f(clip(x + dt * k3), *c)",
+                "    return clip(x + dt / 6.0 * (k1 + 2 * k2 + 2 * k3 + k4))",
+                "",
+            ])
     if "identity" in used_integs:
         sd_id = " + sd" if has_state_stim else ""
         lines.extend([
@@ -1186,8 +1219,8 @@ def _emit_colored_noise_eta(s: Dict[str, Any], nz: Dict[str, Any], ctx: SimpleNa
     sn, lines, mm = s["name"], ctx.lines, ctx.mm
     lines.append(
         f"    E_{sn} = exp(-{s['dt']!r} / {nz['ntau']!r}); "
-        f"s1e2_{sn} = sqrt(max(0.0, 1.0 - E_{sn}**2)); "
-        f"dsl_{sn} = {s['dt']!r} * sqrt(1.0 / {nz['ntau']!r})"
+        f"s1e2_{sn} = sqrt(max(0.0, -np.expm1(-2.0 * {s['dt']!r} / {nz['ntau']!r}))); "
+        f"dsl_{sn} = {s['dt']!r} * sqrt(0.5 / {nz['ntau']!r})"
     )
     if nz.get("mt_state") is not None and nz["init_eta"] is not None:
         eta_arr = nz["init_eta"] if mm else nz["init_eta"][..., 0]
@@ -1249,7 +1282,13 @@ def _emit_monitor_accum_setup(m: Dict[str, Any], ctx: SimpleNamespace) -> None:
     nv_eff, nn_m, nm_tail = _resolve_monitor_obs_dims(m, ctx)
     obs_sh = (nv_eff, nn_m) + nm_tail
     lines.append(f"    {pfx}_t, {pfx}_y = [], []")
-    if k == "TemporalAverage":
+    if k == "SubSample" and m.get("anti_alias") and m["istep"] > 1:
+        aa_alpha = float(-np.expm1(-2.0 * np.pi / float(m["istep"])))
+        lines.extend([
+            f"    {pfx}_aa = None",
+            f"    {pfx}_aa_alpha = {aa_alpha!r}",
+        ])
+    elif k == "TemporalAverage":
         lines.append(f"    {pfx}_acc = np.zeros({obs_sh})")
     elif k == "GlobalAverage" and not m.get("point_sample"):
         g_cols = 1 if (m["scope"] == "local" or net["merged"] or len(subs) == 1) else len(subs)

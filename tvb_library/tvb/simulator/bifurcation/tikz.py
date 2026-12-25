@@ -31,6 +31,7 @@ from __future__ import annotations
 from pathlib import Path
 import re
 from typing import Sequence
+import warnings
 
 import numpy as np
 
@@ -74,19 +75,35 @@ def _escape_latex(text: str) -> str:
     return _LATEX_SPECIAL_RE.sub(lambda m: _LATEX_ESCAPES[m.group(1)], str(text))
 
 
-def _fmt_coords(xs: np.ndarray, ys: np.ndarray) -> str | None:
-    """Format 1D coordinate arrays into a PGFPlots ``coordinates { ... }`` block.
+def _fmt_coord_segments(xs: np.ndarray, ys: np.ndarray) -> list[str]:
+    """Split 1D arrays into contiguous finite PGFPlots ``coordinates { ... }`` segments."""
+    segments: list[str] = []
+    cur: list[str] = []
+    for x, y in zip(xs, ys):
+        if np.isfinite(x) and np.isfinite(y):
+            cur.append(f"({float(x):.6g},{float(y):.6g})")
+        else:
+            if len(cur) >= 2:
+                segments.append("coordinates {" + " ".join(cur) + "}")
+            cur = []
+    if len(cur) >= 2:
+        segments.append("coordinates {" + " ".join(cur) + "}")
+    return segments
 
-    Returns ``None`` when fewer than two finite coordinate pairs remain.
+
+def _fmt_coords(xs: np.ndarray, ys: np.ndarray) -> str | None:
+    """Format 1D coordinate arrays into PGFPlots ``coordinates { ... }`` block(s).
+
+    Non-finite entries break the curve into separate contiguous segments instead
+    of bridging across gaps. Returns ``None`` when no segment has >= 2 points.
     """
-    pairs = [
-        f"({float(x):.6g},{float(y):.6g})"
-        for x, y in zip(xs, ys)
-        if np.isfinite(x) and np.isfinite(y)
-    ]
-    if len(pairs) < 2:
+    segs = _fmt_coord_segments(xs, ys)
+    if not segs:
         return None
-    return "coordinates {" + " ".join(pairs) + "}"
+    if len(segs) == 1:
+        return segs[0]
+    inner = "\n\n".join(s[len("coordinates {") : -1] for s in segs)
+    return "coordinates {" + inner + "}"
 
 
 def export_diagram_tikz(
@@ -140,6 +157,13 @@ def export_diagram_tikz(
     elif mode == "1d":
         is_2d = False
     elif mode == "auto":
+        if branches_1d and branches_2d:
+            warnings.warn(
+                "export_diagram_tikz(mode='auto') received both 1D and 2D branches; "
+                "defaulting to 1D and omitting 2D branches. Pass mode='1d' or mode='2d' explicitly.",
+                UserWarning,
+                stacklevel=2,
+            )
         is_2d = bool(branches_2d) and not bool(branches_1d)
     else:
         raise ValueError(f"mode must be 'auto', '1d', or '2d'; got {mode!r}.")
@@ -162,10 +186,9 @@ def export_diagram_tikz(
         for br in active:
             if len(br) < 2 or br.param2 is None:
                 continue
-            coords = _fmt_coords(br.param1, br.param2)
-            if coords is not None:
-                style = _TIKZ_2D_STYLES.get(br.kind, "blue!75!black, thick, no marks")
-                plots.append(f"    \\addplot[{style}] {coords};")
+            style = _TIKZ_2D_STYLES.get(br.kind, "blue!75!black, thick, no marks")
+            for seg in _fmt_coord_segments(br.param1, br.param2):
+                plots.append(f"    \\addplot[{style}] {seg};")
             if show_special_points:
                 for sp in br.special_points_list:
                     if sp.kind.upper() in skip_set or sp.param2 is None:
@@ -204,22 +227,19 @@ def export_diagram_tikz(
                         if is_stable
                         else "orange!85!black, thick, dashed, no marks"
                     )
-                    coords_main = _fmt_coords(x_seg, y_main[sl])
-                    if coords_main is not None:
-                        plots.append(f"    \\addplot[{style}] {coords_main};")
+                    for seg in _fmt_coord_segments(x_seg, y_main[sl]):
+                        plots.append(f"    \\addplot[{style}] {seg};")
                     if y_min is not None:
-                        coords_min = _fmt_coords(x_seg, y_min[sl])
-                        if coords_min is not None:
-                            plots.append(f"    \\addplot[{style}] {coords_min};")
+                        for seg in _fmt_coord_segments(x_seg, y_min[sl]):
+                            plots.append(f"    \\addplot[{style}] {seg};")
                 else:
                     style = (
                         "blue!75!black, thick, no marks"
                         if is_stable
                         else "gray, thick, dashed, no marks"
                     )
-                    coords_main = _fmt_coords(x_seg, y_main[sl])
-                    if coords_main is not None:
-                        plots.append(f"    \\addplot[{style}] {coords_main};")
+                    for seg in _fmt_coord_segments(x_seg, y_main[sl]):
+                        plots.append(f"    \\addplot[{style}] {seg};")
 
             if show_special_points:
                 for sp in br.special_points_list:

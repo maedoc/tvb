@@ -174,7 +174,7 @@ def load_huang2026_data() -> Dict[str, object]:
 
 
 def preprocess_bold_ts(ts: np.ndarray, tr_s: float = BOLD_TR_S) -> np.ndarray:
-    """Linearly detrend, regress global signal, and bandpass-filter (0.01-0.1 Hz) to match XCP-D."""
+    """Linearly detrend, regress global signal, and bandpass-filter (0.008-0.1 Hz, 2nd-order Butterworth) to match XCP-D."""
     out = detrend(np.asarray(ts, dtype=np.float64), axis=0)
     gs = out.mean(axis=1, keepdims=True)
     gs_std = max(float(gs.std()), 1e-12)
@@ -183,22 +183,55 @@ def preprocess_bold_ts(ts: np.ndarray, tr_s: float = BOLD_TR_S) -> np.ndarray:
     out = out - (out.T @ gs).T / denom * gs
     nyq = 0.5 / tr_s
     if out.shape[0] > 21:
-        b, a = butter(3, [0.01 / nyq, min(0.1 / nyq, 0.95)], btype="band")
+        b, a = butter(2, [0.008 / nyq, min(0.1 / nyq, 0.95)], btype="band")
         out = filtfilt(b, a, out, axis=0)
     return out
+
+
+def _window_matched_metrics(
+    seg: np.ndarray,
+    match_trs: int,
+    iu: Tuple[np.ndarray, np.ndarray],
+    window_size: int,
+    window_step: int,
+    stride: int = 50,
+) -> Tuple[float, float, float, int]:
+    """Average ``(mean|FC|, fcd_med, fluidity)`` over sliding ``match_trs``-TR windows."""
+    n_t = int(seg.shape[0])
+    if n_t <= match_trs:
+        fc = compute_fc(seg)
+        _, fcd_vals = compute_sw_fcd(seg, window_size=window_size, window_step=window_step)
+        return (
+            float(np.mean(np.abs(fc[iu]))),
+            float(np.median(fcd_vals)),
+            float(compute_fluidity(fcd_vals)),
+            1,
+        )
+    starts = list(range(0, n_t - match_trs + 1, max(1, stride)))
+    mfc_list, med_list, fl_list = [], [], []
+    for s in starts:
+        sub = seg[s : s + match_trs]
+        fc_s = compute_fc(sub)
+        _, fcd_s = compute_sw_fcd(sub, window_size=window_size, window_step=window_step)
+        mfc_list.append(float(np.mean(np.abs(fc_s[iu]))))
+        med_list.append(float(np.median(fcd_s)))
+        fl_list.append(float(compute_fluidity(fcd_s)))
+    return float(np.mean(mfc_list)), float(np.mean(med_list)), float(np.mean(fl_list)), len(starts)
 
 
 def summarize_empirical_states(
     emp: Dict[str, object],
     window_size: int = 60,
     window_step: int = 10,
+    match_window_trs: int | None = None,
 ) -> List[Dict[str, object]]:
-    """Compute empirical FC, SW-FCD, and fluidity across wake -> LOR -> deep -> ROR."""
+    """Compute empirical FC, SW-FCD, and window-matched fluidity across wake -> LOR -> deep -> ROR."""
     ts = emp["ts_runs"]
     lor = int(emp["lor_tr_task2"])
     ror = int(emp["ror_tr_task3"] or 673)
     # Isolate steady deep-sedation segment (ESC >= ~2.0 ug/mL), excluding descending washout ramp.
     deep_end = min(ror, 200)
+    match_trs = int(deep_end if match_window_trs is None else match_window_trs)
     esc = emp["esc_runs"]
     specs = [
         ("Wake (rest1)", ts["rest1"], float(np.mean(esc["rest1"]))),
@@ -214,16 +247,23 @@ def summarize_empirical_states(
     for label, seg, esc_mean in specs:
         fc = compute_fc(seg)
         fcd_mat, fcd_vals = compute_sw_fcd(seg, window_size=window_size, window_step=window_step)
+        mfc_matched, fcd_med_matched, fl_matched, n_win = _window_matched_metrics(
+            seg, match_trs=match_trs, iu=iu, window_size=window_size, window_step=window_step
+        )
         out.append({
             "label": label,
             "esc_mean": esc_mean,
             "fc": fc,
-            "mean_abs_fc": float(np.mean(np.abs(fc[iu]))),
+            "mean_abs_fc": mfc_matched,
+            "mean_abs_fc_full": float(np.mean(np.abs(fc[iu]))),
             "fcd_mat": fcd_mat,
             "fcd_vals": fcd_vals,
-            "fcd_med": float(np.median(fcd_vals)),
-            "fluidity": float(compute_fluidity(fcd_vals)),
+            "fcd_med": fcd_med_matched,
+            "fluidity": fl_matched,
+            "fluidity_full": float(compute_fluidity(fcd_vals)),
             "n_tr": int(seg.shape[0]),
+            "match_trs": match_trs,
+            "n_match_windows": n_win,
         })
     return out
 
@@ -269,7 +309,8 @@ def plot_empirical_propofol(
     ax.set_xticks(x)
     ax.set_xticklabels(labels, rotation=28, ha="right", fontsize=8)
     ax.set_ylabel("FCD fluidity (var of off-diag FCD)", color="#7c3aed")
-    ax.set_title("Empirical Dynamic Fluidity & |FC| Across States")
+    match_trs = int(states[0].get("match_trs", 200))
+    ax.set_title(f"Empirical Dynamic Fluidity & |FC| ({match_trs}-TR Matched)")
     ax2 = ax.twinx()
     ax2.plot(x, mean_fc, "s--", color="#ea580c", linewidth=1.6, label="Mean |FC|")
     ax2.set_ylabel("Mean |FC|", color="#ea580c")
@@ -331,8 +372,8 @@ def plot_tvb_propofol_sweep(
     ax2.set_ylabel("FCD KS distance vs wake", color="#0f766e")
     h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, loc="best", frameon=False, fontsize=8)
-    ax.set_title("Simulated Mean |FC| & FCD Divergence")
+    ax.legend(h1 + h2, l1 + l2, loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2, frameon=False, fontsize=8)
+    ax.set_title("Simulated Mean |FC| & FCD Divergence", pad=22)
     ax.grid(alpha=0.25)
 
     ax = axes[1, 0]

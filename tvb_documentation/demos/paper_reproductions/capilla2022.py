@@ -7,7 +7,7 @@
 # (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
 # GPL-3.0-or-later
 #
-"""Pure-Python NIfTI-1 atlas loader, MEG helpers, and plotting for Capilla et al. (2022).
+"""NIfTI-1 atlas loader (``tvb.io.read_nifti1``), MEG helpers, and plotting for Capilla et al. (2022).
 
 Paper: Capilla, A., Arana, L., García-Huéscar, M., Melcón, M., Groß, J., & Campo, P. (2022).
 The natural frequencies of the resting human brain: An MEG-based atlas. *NeuroImage*, 258, 119373.
@@ -43,7 +43,7 @@ CAPILLA_FILES = {
 }
 def read_nifti1_volume(path: pathlib.Path) -> Tuple[np.ndarray, np.ndarray]:
     """Read an uncompressed or gzipped NIfTI-1 file via ``tvb.io.read_nifti1``."""
-    vol, affine, _ = read_nifti1(path)
+    vol, affine, _ = read_nifti1(path, squeeze=True)
     return np.asarray(vol, dtype=np.float64), affine
 
 
@@ -173,7 +173,8 @@ def build_meg_helmet_gain(
     disp = sensors[:, None, :] - conn_centres[None, :, :]
     dist = np.maximum(np.linalg.norm(disp, axis=-1), 10.0)
     # Scalar unipolar 1/r^2 spatial smoother (not a signed dipolar tangential MEG leadfield);
-    # in-phase positive-only mixing acts as a spatial low-pass filter, biasing sensor peaks downward.
+    # in-phase positive-only mixing pools neighboring cortical oscillators across alpha and beta
+    # rather than recovering signed regional dipoles or yielding pure frontal delta dominance.
     gain = 1.0 / (dist ** 2)
     gain = gain / np.maximum(gain.sum(axis=1, keepdims=True), 1e-12)
     return gain, sensors

@@ -116,7 +116,10 @@ def sgm_spectrum(
     zero_thr: float = 0.05,
     macro_only: bool = False,
 ) -> np.ndarray:
-    """Evaluate SGM power spectrum verbatim from ``spectrome/forward/network_transfer.py``."""
+    """Evaluate SGM power spectrum using the exact resolvent ``H_tot * (sI + Fe/tauC * L(s))^{-1}``.
+
+    ``zero_thr`` is retained for signature compatibility and is unused by the exact resolvent.
+    """
     adj = normalized_adjacency(sc)
     n = adj.shape[0]
     tau_e = float(params["tau_e"])
@@ -134,14 +137,10 @@ def sgm_spectrum(
         w = 2.0 * np.pi * float(f_hz)
         s = 1j * w
         lap = eye_n - alpha * adj * np.exp(-s * tau_mat)
-        eig_val, eig_vec = np.linalg.eig(lap)
         fe = 1.0 / (tau_e * s + 1.0) ** 2
         fi_f = 1.0 / (tau_i * s + 1.0) ** 2
         h_tot = 1.0 if macro_only else _local_htotal(s, fe, fi_f, tau_e, tau_i, gee, gei, gii)
-        q1 = s + (1.0 / tau_c) * fe * eig_val
-        q_mag = np.maximum(np.abs(q1), zero_thr * float(np.max(np.abs(q1))))
-        fresp = h_tot / (q_mag * np.exp(1j * np.angle(q1)))
-        mat = (eig_vec * fresp[None, :]) @ np.conjugate(eig_vec.T)
+        mat = h_tot * np.linalg.inv(s * eye_n + (1.0 / tau_c) * fe * lap)
         psd[fi] = float(np.mean(np.linalg.norm(mat, axis=1)) ** 2)
     return psd
 
@@ -285,10 +284,15 @@ def tvb_jacobian_stability_map(
     alpha_vals: np.ndarray,
     *,
     tau_i_s: float = 0.020,
-    g_ee: float = 0.35,
-    g_ei: float = 0.65,
+    g_ee: float = 0.0,
+    g_ei: float = 0.0,
+    g_ii: float = 0.0,
 ) -> np.ndarray:
-    """Compute max Re(lambda) (1/s) using TVB ``LinearizedMoments.network_jacobian``."""
+    """Compute max Re(lambda) (1/s) using TVB ``LinearizedMoments.network_jacobian``.
+
+    Defaults ``g_ee=g_ei=g_ii=0.0`` match the macroscopic SGM dispersion relation
+    whose dominant real pole crosses ``0`` at ``alpha_c = 1 / mu_dom``.
+    """
     model_cls = build_sgm_local_expr_model()
     model = model_cls()
     model.configure()
@@ -308,6 +312,7 @@ def tvb_jacobian_stability_map(
                     "tau_i": float(tau_i_s) * 1e3,
                     "g_ee": float(g_ee),
                     "g_ei": float(g_ei),
+                    "g_ii": float(g_ii),
                     "alpha": float(al),
                 },
             )

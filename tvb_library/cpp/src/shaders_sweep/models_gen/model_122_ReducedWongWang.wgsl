@@ -44,7 +44,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let v_S: f32 = sim_f32(x_base + 0u * stride_sv + nb);
     let v_Coupling_Term_S: f32 = ((sim_f32(c_base + 0u * stride_sv + nb)) + (v_lc_0));
     let v_x_ww: f32 = ((((((((v_w) * (v_J_N))) * (v_S))) + (v_I_o))) + (((v_J_N) * (v_Coupling_Term_S))));
-    let v_H_ww: f32 = ((((((v_a) * (v_x_ww))) - (v_b))) / ((-tvb_expm1_f((((-(v_d))) * (((((v_a) * (v_x_ww))) - (v_b))))))));
+    let v_u_ww: f32 = ((((v_a) * (v_x_ww))) - (v_b));
+    let v_H_ww: f32 = select(((v_u_ww) / ((-tvb_expm1_f((((-(v_d))) * (v_u_ww)))))), ((((1.0) / (v_d))) + (((0.5) * (v_u_ww)))), ((abs(((v_d) * (v_u_ww)))) < (9.999999747378752e-06)));
     sim_store_f32(dx_base + 0u * stride_sv + nb, (((-(((v_S) / (v_tau_s))))) + (((((((1.0) - (v_S))) * (v_H_ww))) * (v_gamma)))));
   }
 }

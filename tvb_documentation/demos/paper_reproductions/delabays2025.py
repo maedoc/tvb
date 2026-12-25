@@ -302,13 +302,23 @@ def _score_hyperedges(
 def _roc_and_auc(
     y_true: np.ndarray, y_score: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Compute ROC curve (FPR, TPR) and trapezoidal AUC without sklearn."""
-    order = np.argsort(-y_score)
+    """Compute tie-aware ROC curve (FPR, TPR) and trapezoidal AUC without sklearn."""
+    y_true = np.asarray(y_true, dtype=np.float64)
+    y_score = np.asarray(y_score, dtype=np.float64)
+    if len(y_true) == 0:
+        return np.array([0.0, 1.0]), np.array([0.0, 1.0]), 0.5
+    order = np.argsort(-y_score, kind="mergesort")
+    y_score_sorted = y_score[order]
     yt = y_true[order]
+    # Keep the last index of each distinct score so tied samples share one ROC segment.
+    distinct_idx = np.where(np.diff(y_score_sorted) != 0.0)[0]
+    threshold_idx = np.concatenate([distinct_idx, [len(yt) - 1]])
+    tps = np.cumsum(yt)[threshold_idx]
+    fps = np.cumsum(1.0 - yt)[threshold_idx]
     n_pos = max(float(yt.sum()), 1.0)
     n_neg = max(float(len(yt) - yt.sum()), 1.0)
-    tpr = np.concatenate([[0.0], np.cumsum(yt) / n_pos])
-    fpr = np.concatenate([[0.0], np.cumsum(1.0 - yt) / n_neg])
+    tpr = np.concatenate([[0.0], tps / n_pos])
+    fpr = np.concatenate([[0.0], fps / n_neg])
     return fpr, tpr, float(np.trapezoid(tpr, fpr))
 
 

@@ -465,23 +465,8 @@ def make_jax_model_dfun(
     def _resolve_drv_arg(p_np, n_modes: int, np_dt):
         if drv_const is not None:
             return np.ascontiguousarray(drv_const, dtype=np_dt)
-        if eff_name in ("ReducedSetFitzHughNagumo", "ReducedSetHindmarshRose") and (
-            eff_rs_nu != 1500
-            or eff_rs_nv != 1500
-            or (eff_name == "ReducedSetHindmarshRose" and not eff_rs_corr)
-        ):
-            p_arr = np.asarray(p_np, dtype=np.float64)
-            p0 = p_arr if p_arr.ndim == 1 else p_arr[0]
-            drv_raw = _ir.recompute_reduced_set_derived(
-                eff_name,
-                np.ascontiguousarray(p0, dtype=np.float64),
-                n_modes=int(n_modes),
-                nu=eff_rs_nu,
-                nv=eff_rs_nv,
-                corrected_d_p=eff_rs_corr,
-                with_jac=False,
-            )
-            return np.ascontiguousarray(drv_raw, dtype=np_dt)
+        # Recompute per node in C++ using (rs_nu, rs_nv, rs_corrected_d_p) when derived is None
+        # instead of collapsing to node 0's derived table across a heterogeneous batch.
         return None
 
     def _make_jac_host(with_lc: bool):

@@ -25,6 +25,7 @@
 /// @file tvb_adjoint.cpp
 /// @brief Implementation of `AdjointRunner` forward integration, checkpointed
 ///        reverse-mode (Revolve) differentiation, and stimulus VJPs.
+#include "sim_projection_helpers.hpp"
 #include "tvb/sim/network_session.hpp"
 
 #include <algorithm>
@@ -44,7 +45,10 @@ void snapshot_monitor_typed(const MonitorEngine &eng,
         using T = std::decay_t<decltype(m)>;
         if constexpr (std::is_same_v<T, PointMon>) {
           if (!std::holds_alternative<PointSnap>(dst)) dst.emplace<PointSnap>();
-          std::get<PointSnap>(dst).m_step = m.m_step;
+          auto &s = std::get<PointSnap>(dst);
+          s.m_step = m.m_step;
+          s.aa_init = m.aa_init;
+          s.aa_state.assign(m.aa_state.begin(), m.aa_state.end());
         } else if constexpr (std::is_same_v<T, WindowAvgMon>) {
           if (!std::holds_alternative<WindowAvgSnap>(dst)) {
             dst.emplace<WindowAvgSnap>();
@@ -105,7 +109,12 @@ void restore_monitor_typed(MonitorEngine &eng,
       [&](auto &m) {
         using T = std::decay_t<decltype(m)>;
         if constexpr (std::is_same_v<T, PointMon>) {
-          m.m_step = std::get<PointSnap>(src).m_step;
+          const auto &s = std::get<PointSnap>(src);
+          m.m_step = s.m_step;
+          m.aa_init = s.aa_init;
+          if (!m.aa_state.empty() || !s.aa_state.empty()) {
+            m.aa_state.assign(s.aa_state.begin(), s.aa_state.end());
+          }
         } else if constexpr (std::is_same_v<T, WindowAvgMon>) {
           const auto &s = std::get<WindowAvgSnap>(src);
           m.m_step = s.m_step;
@@ -205,18 +214,13 @@ inline uint64_t compute_proj_required_cap(
           throw std::invalid_argument(
               "AdjointRunner: proj_length_overrides must be finite and >= 0");
         }
-        const double raw_d = std::floor(
-            static_cast<double>(lv) / (static_cast<double>(cv) * dt) + 0.5);
-        if (!std::isfinite(raw_d) || raw_d < 0.0 ||
-            raw_d > static_cast<double>(1u << 26)) {
-          throw std::invalid_argument(
-              "AdjointRunner: projection delay out of supported range");
-        }
-        const uint64_t d = static_cast<uint64_t>(raw_d);
+        const uint32_t d = proj_detail::round_delay_steps_nearest(
+            static_cast<double>(lv), static_cast<double>(cv), dt,
+            kMaxHorizon - 1u, 1u);
         if (out_idelays != nullptr) {
           (*out_idelays)[nz] = static_cast<int32_t>(d);
         }
-        req_cap = std::max<uint64_t>(req_cap, d + 2ull);
+        req_cap = std::max<uint64_t>(req_cap, static_cast<uint64_t>(d) + 2ull);
       }
     } else if (!idelays.empty()) {
       for (int32_t dv : idelays) {
@@ -239,9 +243,9 @@ inline uint64_t compute_proj_required_cap(
       const double tau =
           static_cast<double>(lv) / (static_cast<double>(cv) * dt);
       if (!std::isfinite(tau) || tau < 0.0 ||
-          std::floor(tau) > static_cast<double>(1u << 26)) {
+          tau >= static_cast<double>(kMaxHorizon - margin)) {
         throw std::invalid_argument(
-            "AdjointRunner: DelayInterp tap exceeds supported range");
+            "AdjointRunner: DelayInterp tap exceeds kMaxHorizon");
       }
       const uint64_t k_max = static_cast<uint64_t>(std::floor(tau)) + margin;
       req_cap = std::max<uint64_t>(req_cap, k_max + 2ull);
@@ -1142,12 +1146,20 @@ void AdjointRunner::reset_workspace_in_place() {
     for (AdjointCheckpointSlot &slot : checkpoints_) slot.valid = false;
     std::fill(partial_tail_emitted_.begin(), partial_tail_emitted_.end(), false);
     std::fill(partial_tail_count_.begin(), partial_tail_count_.end(), 0);
+    for (auto &pr : partial_tail_proj_rec_) pr.did_proj_mul_nz = false;
     result_ = AdjointResult{};
   }
 
 void AdjointRunner::validate_and_prepare(bool allow_reuse) {
     validate_config_shapes(*base_net_, *base_plan_, cfg_,
                            &init_abs_step_, &init_stim_step_);
+    init_reset_monitors_at_zero_ = false;
+    for (const InitialHistoryOverride &ih : cfg_.initial_histories) {
+      if (ih.reset_monitors_at_zero) {
+        init_reset_monitors_at_zero_ = true;
+        break;
+      }
+    }
 
     // Clone mutable working CompiledNetwork & MonitorPlan so overrides never
     // mutate shared immutable IR graphs.
@@ -1736,6 +1748,9 @@ void AdjointRunner::allocate_working_storage() {
       mad = mon_ad::MonitorAdjointState{};
       if (std::holds_alternative<PointMon>(mon_engines_[mi])) {
         mad.kind_tag = 0;
+        if (cm.kind == MonitorKind::SubSample && cm.anti_alias && cm.istep > 1) {
+          mad.adj_point_aa.assign(s_elems, 0.0);
+        }
       } else if (std::holds_alternative<WindowAvgMon>(mon_engines_[mi])) {
         mad.kind_tag = 1;
         mad.adj_win_accum.assign(s_elems, 0.0);
@@ -1875,6 +1890,7 @@ void AdjointRunner::allocate_working_storage() {
     // Track partial tail emissions from forward pass when flush_partial_tail active.
     partial_tail_emitted_.assign(n_mon, false);
     partial_tail_count_.assign(n_mon, 0);
+    partial_tail_proj_rec_.assign(n_mon, mon_ad::MonitorStepRecord{});
     fixed_hist_slot_mask_.resize(n_sn);
     has_sd_buf_.assign(n_sn, 0u);
   }
@@ -1918,8 +1934,9 @@ void AdjointRunner::init_noise_runtime(size_t s) {
 
     if (sn.noise.ntau > 0.0) {
       rt.E = std::exp(-sn.dt / sn.noise.ntau);
-      rt.sqrt_1_E2 = std::sqrt(std::max(0.0, 1.0 - rt.E * rt.E));
-      rt.dt_sqrt_lambda = sn.dt * std::sqrt(1.0 / sn.noise.ntau);
+      rt.sqrt_1_E2 =
+          std::sqrt(std::max(0.0, -std::expm1(-2.0 * sn.dt / sn.noise.ntau)));
+      rt.dt_sqrt_lambda = sn.dt * std::sqrt(0.5 / sn.noise.ntau);
       const size_t int_elems = static_cast<size_t>(sn.n_int_svar) * nm;
       rt.ou_eta.resize(int_elems, 0.0);
       if (!sn.noise.init_eta.empty()) {
@@ -2688,10 +2705,12 @@ void AdjointRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_loc
               if (use_comp) {
                 for (size_t k = beg; k < end; ++k) {
                   xi[k] = tvb::math::compensated_value_f32(x[k], comp[k]) +
-                          dt2 * dx[k];
+                          dt2 * (dx[k] + (sd ? sd[k] : 0.0f));
                 }
               } else {
-                for (size_t k = beg; k < end; ++k) xi[k] = x[k] + dt2 * dx[k];
+                for (size_t k = beg; k < end; ++k) {
+                  xi[k] = x[k] + dt2 * (dx[k] + (sd ? sd[k] : 0.0f));
+                }
               }
             },
             copy_x_to_xi);
@@ -2708,10 +2727,12 @@ void AdjointRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_loc
               if (use_comp) {
                 for (size_t k = beg; k < end; ++k) {
                   xi[k] = tvb::math::compensated_value_f32(x[k], comp[k]) +
-                          dt2 * k2[k];
+                          dt2 * (k2[k] + (sd ? sd[k] : 0.0f));
                 }
               } else {
-                for (size_t k = beg; k < end; ++k) xi[k] = x[k] + dt2 * k2[k];
+                for (size_t k = beg; k < end; ++k) {
+                  xi[k] = x[k] + dt2 * (k2[k] + (sd ? sd[k] : 0.0f));
+                }
               }
             },
             copy_x_to_xi);
@@ -2728,10 +2749,12 @@ void AdjointRunner::integrate_subnet_once_per_step(size_t s, uint64_t subnet_loc
               if (use_comp) {
                 for (size_t k = beg; k < end; ++k) {
                   xi[k] = tvb::math::compensated_value_f32(x[k], comp[k]) +
-                          dt * k3[k];
+                          dt * (k3[k] + (sd ? sd[k] : 0.0f));
                 }
               } else {
-                for (size_t k = beg; k < end; ++k) xi[k] = x[k] + dt * k3[k];
+                for (size_t k = beg; k < end; ++k) {
+                  xi[k] = x[k] + dt * (k3[k] + (sd ? sd[k] : 0.0f));
+                }
               }
             },
             copy_x_to_xi);
@@ -3140,6 +3163,8 @@ void AdjointRunner::reverse_one_tick(
               eval_dfun_vjp(s, xi_stage, c_ptr, adj_k_out, adj_xi_[s].data(),
                             adj_coupling_[s].data(), stage_t_ms);
               ad_detail::apply_clamp_mask_adj(n, mask_stage, adj_xi_[s].data());
+              accumulate_stim_sd_masked(s, sn, sub_step_0, rec.stim_step,
+                                        adj_xi_[s].data(), nullptr, step_dt);
               ad_detail::adjoint_for_int_ranges(
                   sn, n, nm,
                   [&](size_t beg, size_t end) {
@@ -3438,6 +3463,10 @@ void AdjointRunner::run_initial_forward(const std::function<void()> &check_signa
       if (need_pool) roi_tmp_buf_.resize(hist_node_modes);
       const int n_load = std::min<int>(ih.t_hist, static_cast<int>(sn.H_cap));
       const uint64_t th = static_cast<uint64_t>(ih.t_hist);
+      const bool is_init_state_seed =
+          (ih.treat_as_init_state && ih.t_hist == 1 &&
+           !ih.hist_is_cvars_only && !ih.classic_circular &&
+           n_nodes_in == sn.n_nodes);
       float *ring = hist_rings_[s].data();
       for (int d = 0; d < n_load; ++d) {
         int h_idx = 0;
@@ -3452,7 +3481,9 @@ void AdjointRunner::run_initial_forward(const std::function<void()> &check_signa
         }
         const uint32_t ring_slot = static_cast<uint32_t>(
             (sub_step - 1u - static_cast<uint64_t>(d)) & Hm1);
-        fixed_hist_slot_mask_[s][ring_slot] = 1u;
+        if (!is_init_state_seed) {
+          fixed_hist_slot_mask_[s][ring_slot] = 1u;
+        }
         const float *t_base =
             ih.history.data() + static_cast<size_t>(h_idx) * t_stride;
         for (size_t c = 0; c < n_hc; ++c) {
@@ -3476,7 +3507,7 @@ void AdjointRunner::run_initial_forward(const std::function<void()> &check_signa
     for (size_t m = 0; m < n_mon; ++m) {
       const CompiledMonitor &cm = work_plan_.monitors[m];
       mon_engines_[m] = make_monitor_engine(cm);
-      if (init_abs_step_ > 0u) {
+      if (init_abs_step_ > 0u && !init_reset_monitors_at_zero_) {
         const uint64_t init_m_step =
             init_abs_step_ / static_cast<uint64_t>(std::max<uint32_t>(1u, cm.cadence_K));
         reset_monitor_engine(mon_engines_[m], cm, init_m_step);
@@ -3486,6 +3517,7 @@ void AdjointRunner::run_initial_forward(const std::function<void()> &check_signa
       recompute_emit_cursor_[m] = 0;
       partial_tail_emitted_[m] = false;
       partial_tail_count_[m] = 0;
+      partial_tail_proj_rec_[m].did_proj_mul_nz = false;
     }
 
     plan_root_spine_segments(root_spine_segs_);
@@ -3525,6 +3557,18 @@ void AdjointRunner::run_initial_forward(const std::function<void()> &check_signa
             partial_tail_emitted_[m] = true;
             partial_tail_count_[m] = wm->accum_count;
             post_burn_emit_counts_[m] += 1;
+            if (cfg_.collect_outputs) {
+              finalize_monitor_engine(mon_engines_[m], cm, mon_outputs_[m]);
+            }
+          }
+        } else if (const auto *pm = std::get_if<ProjectionMon>(&mon_engines_[m])) {
+          if (cm.sample_mode != SampleMode::ClassicZeroInitWindow &&
+              pm->accum_count > 0) {
+            partial_tail_emitted_[m] = true;
+            partial_tail_count_[m] = pm->accum_count;
+            post_burn_emit_counts_[m] += 1;
+            mon_ad::capture_partial_tail_proj_mul_nz(
+                *pm, cm, partial_tail_proj_rec_[m]);
             if (cfg_.collect_outputs) {
               finalize_monitor_engine(mon_engines_[m], cm, mon_outputs_[m]);
             }
@@ -3724,6 +3768,7 @@ void AdjointRunner::run_reverse_revolve(
     }
     for (size_t mi = 0; mi < n_mon; ++mi) {
       auto &mad = mon_ad_[mi];
+      std::fill(mad.adj_point_aa.begin(), mad.adj_point_aa.end(), 0.0);
       std::fill(mad.adj_win_accum.begin(), mad.adj_win_accum.end(), 0.0);
       std::fill(mad.adj_classic_stock.begin(), mad.adj_classic_stock.end(), 0.0);
       std::fill(mad.adj_hrf_stock.begin(), mad.adj_hrf_stock.end(), 0.0);
@@ -3749,8 +3794,57 @@ void AdjointRunner::run_reverse_revolve(
           const double inv = 1.0 / static_cast<double>(partial_tail_count_[mi]);
           const float *src = monitor_cotangents[mi].data() +
                              static_cast<size_t>(last_idx) * s_elems;
-          for (size_t k = 0; k < s_elems; ++k) {
-            mad.adj_win_accum[k] = static_cast<double>(src[k]) * inv;
+          if (mad.kind_tag == 4) {
+            const int n_voi = cm.n_voi;
+            const int n_sensors = cm.n_sensors;
+            adj_mon_sample_buf_.resize(s_elems);
+            for (size_t k = 0; k < s_elems; ++k) {
+              adj_mon_sample_buf_[k] = static_cast<double>(src[k]);
+            }
+            // Undo EEG reference subtraction on the flushed tail.
+            if (cm.kind == MonitorKind::EEG && cm.has_ref_vec) {
+              for (int v = 0; v < n_voi; ++v) {
+                double *sv = adj_mon_sample_buf_.data() +
+                             static_cast<size_t>(v) * n_sensors;
+                double sum_g = 0.0;
+                for (int s = 0; s < n_sensors; ++s) {
+                  if (cm.finite_row_mask[static_cast<size_t>(s)] != 0u) {
+                    sum_g += sv[s];
+                  }
+                }
+                for (int s = 0; s < n_sensors; ++s) {
+                  if (cm.finite_row_mask[static_cast<size_t>(s)] != 0u) {
+                    sv[s] -=
+                        static_cast<double>(cm.ref_vec[static_cast<size_t>(s)]) *
+                        sum_g;
+                  }
+                }
+              }
+            }
+            // Undo multiplicative obsnoise derivative if active on the flushed tail.
+            const auto &tail_rec = partial_tail_proj_rec_[mi];
+            if (tail_rec.did_proj_mul_nz) {
+              using D1 = ad::Dual<double, 1>;
+              for (int s = 0; s < n_sensors; ++s) {
+                for (int v = 0; v < n_voi; ++v) {
+                  const size_t idx_vs = static_cast<size_t>(v) * n_sensors + s;
+                  const size_t idx_sv = static_cast<size_t>(s) * n_voi + v;
+                  const double g_sig = mon_ad::projection_obsnoise_sigma(cm, s, v);
+                  D1 xd(tail_rec.proj_pre_noise[idx_vs]);
+                  xd.dot[0] = 1.0;
+                  const D1 ed = eval_equation_ad<D1>(cm.obsnoise.mul_equation, xd);
+                  adj_mon_sample_buf_[idx_vs] *=
+                      (1.0 + g_sig * ed.dot[0] * tail_rec.proj_raw_nz[idx_sv]);
+                }
+              }
+            }
+            for (size_t k = 0; k < s_elems; ++k) {
+              mad.adj_proj_accum[k] = adj_mon_sample_buf_[k] * inv;
+            }
+          } else {
+            for (size_t k = 0; k < s_elems; ++k) {
+              mad.adj_win_accum[k] = static_cast<double>(src[k]) * inv;
+            }
           }
         }
       }

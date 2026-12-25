@@ -32,8 +32,8 @@ fn main(
     } else {
       let x = S(oa + i);
       switch (op) {
-        case 1u: { r = select(x, tanh(clamp(x, -15.0, 15.0)), x == x); }
-        case 2u: { r = max(x, 0.0); }
+        case 1u: { r = select(tanh(clamp(x, -15.0, 15.0)), x, dl_isnan(x)); }
+        case 2u: { r = select(max(x, 0.0), x, dl_isnan(x)); }
         case 3u: { r = gelu_f(x); }
         case 4u: { r = sig_f(x); }
         case 5u: { r = x * sig_f(x); }

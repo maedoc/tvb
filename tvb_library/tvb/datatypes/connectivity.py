@@ -330,11 +330,23 @@ class Connectivity(HasTraits):
 
         # NOTE: Because of the conduction_speed hack for UI this must be evaluated here, even if delays
         # already has a value, otherwise setting speed in the UI has no effect...
-        self.delays = self.tract_lengths / self.speed
+        speed_arr = numpy.asarray(self.speed, dtype=numpy.float64)
+        if numpy.any(numpy.isnan(speed_arr)) or numpy.any(speed_arr <= 0.0):
+            raise ValueError("Connectivity.speed must be strictly positive (or +inf) and non-NaN.")
+        tl_arr = numpy.asarray(self.tract_lengths, dtype=numpy.float64)
+        if not numpy.all(numpy.isfinite(tl_arr)) or numpy.any(tl_arr < 0.0):
+            raise ValueError("Connectivity.tract_lengths must be finite and non-negative.")
+        delays_arr = tl_arr / speed_arr
+        if not numpy.all(numpy.isfinite(delays_arr)) or numpy.any(delays_arr < 0.0):
+            raise ValueError("Connectivity.delays must be finite and non-negative.")
+        self.delays = delays_arr
         self._warn_zero_tract_lengths()
 
-        if (self.weights.transpose() == self.weights).all():
-            self.undirected = True
+        self.undirected = bool(
+            self.weights.ndim == 2
+            and self.weights.shape[0] == self.weights.shape[1]
+            and (self.weights.transpose() == self.weights).all()
+        )
 
         self.validate()
 
@@ -459,7 +471,16 @@ class Connectivity(HasTraits):
             in integration steps.
         """
         # Express delays in integration steps
-        self.idelays = numpy.rint(self.delays / dt).astype(numpy.int32)
+        dt_f = float(dt)
+        if not numpy.isfinite(dt_f) or dt_f <= 0.0:
+            raise ValueError(f"Connectivity.set_idelays requires finite dt > 0, got {dt!r}.")
+        delays_arr = numpy.asarray(self.delays, dtype=numpy.float64)
+        if not numpy.all(numpy.isfinite(delays_arr)) or numpy.any(delays_arr < 0.0):
+            raise ValueError("Connectivity.delays must be finite and non-negative.")
+        scaled = numpy.rint(delays_arr / dt_f)
+        if not numpy.all(numpy.isfinite(scaled)) or numpy.any(scaled > numpy.iinfo(numpy.int32).max):
+            raise ValueError("Connectivity.delays / dt exceeds int32 range.")
+        self.idelays = scaled.astype(numpy.int32)
         self.has_delays = self.idelays.any()
         self._horizon = self.idelays.max() + 1
         nn = self.idelays.shape[0]
@@ -522,6 +543,9 @@ class Connectivity(HasTraits):
         If all region labels are prefixed with L or R, then compute hemisphere side with that.
         """
         if self.region_labels is not None and self.region_labels.size > 0:
+            import re
+            if all(label is not None and re.fullmatch(r"region_\d+", str(label)) for label in self.region_labels):
+                return
             hemispheres = []
             # Check if all labels are prefixed with R / L
             for label in self.region_labels:
@@ -550,9 +574,8 @@ class Connectivity(HasTraits):
         """
         Remove the values from the main diagonal (self-connections)
         """
-        nor = self.number_of_regions
-        result = copy(self.weights)
-        result = result - result * numpy.eye(nor, nor)
+        result = numpy.array(self.weights, copy=True)
+        numpy.fill_diagonal(result, 0.0)
         return result
 
     def scaled_weights(self, mode='tract'):
@@ -587,12 +610,16 @@ class Connectivity(HasTraits):
         self.log.info("Starting to normalize to mode: %s" % str(mode))
 
         normalisation_factor = None
+        finite_weights = numpy.where(numpy.isfinite(self.weights), self.weights, 0.0)
         if mode in ("tract", "edge"):
             # global scaling
-            normalisation_factor = numpy.abs(self.weights).max()
+            normalisation_factor = numpy.abs(finite_weights).max()
         elif mode in ("region", "node"):
-            # node-wise scaling
-            normalisation_factor = numpy.max(numpy.abs(self.weights.sum(axis=1)))
+            # node-wise scaling; use L1 row sum when signed entries exist to avoid E/I cancellation
+            if numpy.any(finite_weights < 0):
+                normalisation_factor = numpy.max(numpy.abs(finite_weights).sum(axis=1))
+            else:
+                normalisation_factor = numpy.max(numpy.abs(finite_weights.sum(axis=1)))
         elif mode in (None, "none"):
             normalisation_factor = 1.0
         else:
@@ -602,8 +629,14 @@ class Connectivity(HasTraits):
 
         self.log.debug("Normalization factor is: %s" % str(normalisation_factor))
         mask = self.weights != 0.0
+        finite_nz_mask = mask & numpy.isfinite(self.weights)
         result = copy(self.weights)
-        result[mask] = self.weights[mask] / normalisation_factor
+        if numpy.any(finite_nz_mask):
+            if normalisation_factor == 0.0:
+                raise ValueError(
+                    f"Cannot scale connectivity weights with mode={mode!r}: normalization factor is 0.0."
+                )
+            result[finite_nz_mask] = self.weights[finite_nz_mask] / normalisation_factor
         return result
 
     def transform_binarize_matrix(self):
@@ -612,8 +645,8 @@ class Connectivity(HasTraits):
         """
         self.log.info("Transforming weighted matrix into unweighted matrix")
 
-        result = copy(self.weights)
-        result = numpy.where(result > 0, 1, result)
+        result = numpy.zeros_like(self.weights)
+        result = numpy.where(self.weights > 0, 1, result)
         return result
 
     def motif_linear_directed(self, number_of_regions=4, max_radius=100., return_type=None):

@@ -38,10 +38,11 @@
 # | Aspect | Stasinski et al. (2024) | This Demo |
 # |---|---|---|
 # | Connectome | HCP 84-region DK (68 ctx + 16 subctx), $v=5\text{ m/s}$ | Bundled TVB `connectivity_68.zip` (DK-68), $v=5\text{ m/s}$ |
-# | Long-range coupling | Delayed $S[y_{1,j} - w_{\mathrm{FIC},j} y_{2,j}]$ | `Linear(a=a/A)` on $y_{0,j}$ (exact fixed-point mean-rate match, 10 ms filtered on LCs) |
+# | Long-range coupling | Delayed $S[y_{1,j} - w_{\mathrm{FIC},j} y_{2,j}]$ | Classic 2-cvar `SigmoidalJansenRit(a=1.0, cmin=0.0, cmax=0.005, midpoint=6.0, r=0.56)` on `("y1", "y2f")` with 2 ms low-pass state `y2f ≈ wFIC * y2` (matching Eq. 3) |
 # | Table 1 $\nu_{\max}$ | Printed `0.0025 s⁻¹` (unit typo for `ms⁻¹`) | `0.0025 ms⁻¹` ($= 2.5\text{ s}^{-1}$, consistent with $a=0.1\text{ ms}^{-1}$) |
-# | Small-net sweep (Fig. 5) | 250 s deterministic per $(\tau_d, \eta, G)$ | 12 s deterministic `nb.sweep` grid over $3 \times 3$ $(\tau_d, \eta)$ |
-# | Whole-brain runs | 4 min tune + 3 min PSP + 30 min BOLD | 20 s tune + 30 s stochastic post-FIC/no-FIC (`stephan2007_3t` BOLD, `TR=720 ms`) |
+# | Small-net sweep (Fig. 5) | 250 s deterministic per $(\tau_d, \eta, G)$, `×` at `err ≤ 1%` | 12 s deterministic `nb.sweep` grid over $3 \times 3$ $(\tau_d, \eta)$, `×` at `err ≤ 5%` |
+# | Whole-brain tuning & noise (Eq. 5B) | Deterministic tune + post-FIC `σ = 1e-7` | Noisy tune (`nsig=5e-7`, `σ=1e-3`) + post-FIC/no-FIC `nsig=1e-6` (`σ=1.41e-3`, `~14,000×` paper) — **inverts Figs. 8B & 15 directions** (see Sections 5–6) |
+# | Whole-brain runs & BOLD input | 4 min tune + 3 min PSP + 30 min BOLD from `PSP = y1 - wFIC*y2` | 20 s tune + 30 s stochastic post-FIC/no-FIC (`stephan2007_3t` BOLD, `TR=720 ms`) fed non-negative pyramidal output `y0` (not `PSP`) |
 # | Empirical HCP target | HCP Young Adult FC & FCD | Not bundled; FCD/MMF demonstrated self-consistently across post-FIC vs no-FIC |
 
 # %% [markdown]
@@ -140,9 +141,9 @@ plt.show()
 # %% [markdown]
 # ## 5. Whole-Brain DK-68 Tuning & Stochastic Post-FIC vs No-FIC (Figs. 7–8)
 #
-# We tune `w_FIC,i` deterministically across the 68-node DK connectome (`G = 11`, `y0_target = 0.01`, `μ = 0.09`, `τ_d = 400 ms`, `η = 0.005`), freeze the converged `p_FIC,i` weights, and run paired 30 s stochastic simulations (`HeunStochastic`, `nsig = 10⁻⁶`, i.e. noise amplitude $\sqrt{2\cdot 10^{-6}} \approx 1.41\times 10^{-3}$, `dt = 1 ms`) for **post-FIC** vs **no-FIC** (`p_FIC,i = 1`). We then inspect node-averaged Welch power spectra via `tvb.analyzers.spectral.compute_welch_psd`.
+# We tune `w_FIC,i` across the 68-node DK connectome in the presence of weak stochastic noise (`nsig = 5×10⁻⁷`, so nodes explore the limit-cycle regime while adapting; `G = 11`, `y0_target = 0.01`, `μ = 0.09`, `τ_d = 400 ms`, `η = 0.005`), freeze the converged `p_FIC,i` weights, and run paired 30 s stochastic simulations (`HeunStochastic`, `nsig = 10⁻⁶`, i.e. noise amplitude $\sqrt{2\cdot 10^{-6}} \approx 1.41\times 10^{-3}$, `dt = 1 ms`) for **post-FIC** vs **no-FIC** (`p_FIC,i = 1`). We then inspect node-averaged Welch power spectra via `tvb.analyzers.spectral.compute_welch_psd`.
 #
-# > **Key diagnostic**: Under this shortened deterministic tuning run (`nsig = 0`), nodes remain on the low fixed point, so `p_FIC,i` only adjusts narrowly (`[1.004, 1.096]`). Once stochastic noise is enabled, nodes jump into the oscillating limit cycle where `p_FIC ≈ 1.04` cannot hold activity at `y0_target = 0.01` — hence `post-FIC mean y0 ≈ 0.051` closely matches `no-FIC ≈ 0.055`, Welch PSDs nearly overlap, and the Poincaré regime distributions match. Full paper Figs. 7–8 / 12 & 15 require tuning in the presence of noise or a stronger coupling/target regime so `p_FIC` spans the LC threshold.
+# > **Key diagnostic & qualitative-inversion caveat (vs. Stasinski et al., 2024)**: On the bundled DK-68 connectome at `μ = 0.09, G = 11, y0_target = 0.01`, exact deterministic tuning (`nsig = 0`) followed by paper Eq. (5B) noise (`σ = 10⁻⁷`, `nsig = 0.5 × 10⁻¹⁴`) leaves both post-FIC and no-FIC locked at the low fixed point (`p_FIC ∈ [1.004, 1.096]`, `1.00` regime visited, `PSP SD = 0.0004` vs. `0.094 mV`). This demo therefore uses weak tuning noise (`nsig = 5×10⁻⁷`, `σ = 10⁻³`) and larger simulation noise (`nsig = 10⁻⁶`, `σ = 1.41×10⁻³`, **~14,000×** paper Eq. 5B `10⁻⁷`) so nodes visit the limit-cycle regime and learn heterogeneous `p_FIC,i` weights (`[1.607, 2.049]`, mean `1.821`). Consequently, `post-FIC` suppresses `mean y0` toward `0.01` (`0.0149` vs. `no-FIC = 0.0542`) — **inverting** the Fig. 8B PSD ratio relative to the paper (`post-FIC` θ/α PSD is **~8× lower** than `no-FIC`, rather than higher) and inverting Fig. 15 regime switching (Section 6).
 
 # %%
 target_wb = 0.01
@@ -150,7 +151,7 @@ g_wb = 11.0
 ic_wb = st.build_jr_dfic_ic(68, y0_init=0.008, w_init=1.0, seed=123)
 ns_tune = st.build_dfic_mosaic(
     w_dk, dk68["lengths_mm"], mu=0.09, G=g_wb, y0_target=target_wb,
-    eta=0.005, tau_d=400.0, adapt_on=1.0, dt=1.0, tavg_period=10.0,
+    eta=0.005, tau_d=400.0, adapt_on=1.0, dt=1.0, nsig=5e-7, tavg_period=10.0, seed=7,
 )
 sim_tune = Simulator(nets=ns_tune, simulation_length=20000.0, backend="cpp").configure()
 sim_tune.run(initial_conditions=[ic_wb])
@@ -194,17 +195,21 @@ plt.show()
 # %% [markdown]
 # ## 6. BOLD FC/FCD, Multimodal Factor & Poincaré Regime Switching (Figs. 12 & 15)
 #
-# We transform PSP time series into synthetic BOLD via `apply_balloon_windkessel(..., preset="stephan2007_3t", tr_ms=720.0)`, compute static FC (`compute_fc`), sliding-window FCD (`compute_sw_fcd`), and Multimodal Factor (Eq. 6), then classify Poincaré map peaks `(PSP_k, PSP_{k+1})` around `c = 6 mV` into FP, fast LC, and slow LC regimes. Consistent with the narrow deterministic `p_FIC` range above, post-FIC and no-FIC exhibit very similar BOLD FC/FCD (`KSD ≈ 0.05`) and identical Poincaré regime occupancies under this short protocol; the short 30 s unfiltered BOLD window also shifts FC predominantly positive without global signal regression.
+# We transform simulated neural activity into synthetic BOLD via `apply_balloon_windkessel(..., preset="stephan2007_3t", tr_ms=720.0)` — passing non-negative excitatory pyramidal output `y0` (rather than signed `PSP = y1 - wFIC*y2` as in paper Methods) because TVB's Balloon-Windkessel input expects non-negative drive — apply global-signal regression (across-node mean subtraction at each TR) so the short 30 s BOLD FC spans negative and positive correlations symmetrically rather than saturating uniformly positive, compute static FC (`compute_fc`), sliding-window FCD (`compute_sw_fcd`), and Multimodal Factor (Eq. 6), then classify Poincaré map peaks `(PSP_k, PSP_{k+1})` around `c = 6 mV` by how many of the three quadrants (low-low FP, high-high fast LC, alternating slow LC) each node visits (`>= 7.5%` of peaks).
+#
+# > **Fig. 15 direction caveat**: Under the demo's elevated noise (`σ = 1.41×10⁻³` vs. paper Eq. 5B `10⁻⁷`) and noisy tuning, `post-FIC` is confined primarily to the low-PSP FP (`96% / 4% / 0%`, mean `1.04` regimes) whereas `no-FIC` (`p_FIC = 1`) visits all three quadrants (`0% / 1% / 99%`, mean `2.99` regimes). This is the **opposite** direction from paper Fig. 15, where dFIC *increases* multi-regime switching relative to the best-fitting no-FIC baseline on HCP-84 over 3 min / 30 min runs.
 
 # %%
 dt_tavg_ms = float(np.median(np.diff(t_wb_ms)))
 # Pass non-negative excitatory pyramidal output y0 (not |PSP|) to Balloon-Windkessel
 _, bold_on = apply_balloon_windkessel(y_post[:, 0, :, 0], dt_ms=dt_tavg_ms, tr_ms=720.0, preset="stephan2007_3t")
 _, bold_off = apply_balloon_windkessel(y_nofic[:, 0, :, 0], dt_ms=dt_tavg_ms, tr_ms=720.0, preset="stephan2007_3t")
-fc_on, fc_off = compute_fc(bold_on[5:]), compute_fc(bold_off[5:])
-fcd_on, _ = compute_sw_fcd(bold_on[5:], window_size=12, window_step=1, tr_s=0.72)
-fcd_off, _ = compute_sw_fcd(bold_off[5:], window_size=12, window_step=1, tr_s=0.72)
-mmf_res = st.compute_mmf_score(bold_on[5:], bold_off[5:], tr_s=0.72, win_samples=12)
+bold_on_gsr = bold_on[5:] - bold_on[5:].mean(axis=1, keepdims=True)
+bold_off_gsr = bold_off[5:] - bold_off[5:].mean(axis=1, keepdims=True)
+fc_on, fc_off = compute_fc(bold_on_gsr), compute_fc(bold_off_gsr)
+fcd_on, _ = compute_sw_fcd(bold_on_gsr, window_size=12, window_step=1, tr_s=0.72)
+fcd_off, _ = compute_sw_fcd(bold_off_gsr, window_size=12, window_step=1, tr_s=0.72)
+mmf_res = st.compute_mmf_score(bold_on_gsr, bold_off_gsr, tr_s=0.72, win_samples=12, window_step=1)
 
 pairs_on = st.extract_poincare_peaks(psp_on[500:], window_pts=15)
 pairs_off = st.extract_poincare_peaks(psp_off[500:], window_pts=15)

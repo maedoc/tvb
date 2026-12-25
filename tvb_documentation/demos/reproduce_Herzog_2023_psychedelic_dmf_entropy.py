@@ -135,7 +135,7 @@ print(
 print(
     f"Linear shift r={exp_res['r_linear']:.3f} | "
     f"Strength ρ={exp_res['r_strength']:.3f} (p={exp_res['p_strength']:.2e}) | "
-    f"5-HT2A density ρ={exp_res['r_receptor']:.3f} (R²={exp_res['r_receptor_r2']:.4f}, p={exp_res['p_receptor']:.2e}) | "
+    f"5-HT2A density ρ={exp_res['r_receptor']:.3f} (Pearson R²={exp_res['r_receptor_r2']:.4f}, Spearman p={exp_res['p_receptor']:.2e}) | "
     f"Shuf 5-HT2A ρ={exp_res['r_rec_shuf']:.3f}"
 )
 print(

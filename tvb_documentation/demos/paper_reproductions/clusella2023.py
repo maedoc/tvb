@@ -20,6 +20,7 @@ from typing import Dict, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 from tvb.analyzers import phase_synchrony, spectral, waves
+from tvb.simulator.models.expr_model import ExprModel
 
 from .data_utils import cache_dir, ensure_file
 
@@ -246,6 +247,7 @@ def extract_wave_sync_metrics(
     band: Tuple[float, float] = (5.0, 20.0),
     trim_samples: int = 0,
     wave_edge_frac: float = 0.15,
+    peak_band: Tuple[float, float] = (1.0, 40.0),
 ) -> Dict[str, object]:
     """Compute Kuramoto order, metastability, transverse deviation, and graph wave flow."""
     from scipy.signal import butter, filtfilt, hilbert
@@ -277,7 +279,7 @@ def extract_wave_sync_metrics(
     freqs, psd = spectral.compute_welch_psd(
         centered_eval, fs_hz, nperseg=min(1024, max(128, len(data_eval) // 2)), axis=0
     )
-    peak_hz = float(spectral.compute_peak_frequency(freqs, psd.mean(axis=1), band=(1.0, 40.0)))
+    peak_hz = float(spectral.compute_peak_frequency(freqs, psd.mean(axis=1), band=peak_band))
     return {
         "r_series": r_series,
         "synchrony": float(sync),
@@ -378,6 +380,102 @@ def plot_jr_spatiotemporal_sweep(
         ax.set_xlabel("Time (s)")
         ax.set_ylabel("ROI index")
         fig.colorbar(im, ax=ax, shrink=0.82)
+
+    fig.tight_layout()
+    return fig
+
+
+def build_ping_ngnmm_model_cls():
+    """Return declarative 4-ODE ``ExprModel`` matching Clusella et al. (2023) Eq. (36) & Table 2.
+
+    Dimensionless time ``t' = t / tau`` (``tau = 20 ms``) with scaled firing rates ``r_hat = tau * r``,
+    so physical firing rates in Hz are ``r_hat / 0.02`` and coupling ``eps`` is identical to Eq. (37).
+    """
+    return ExprModel.from_equations(
+        "ClusellaPING2023",
+        state_vars=("re", "ve", "ri", "vi"),
+        params={
+            "tau": (1.0, 0.01, 100.0),
+            "Delta": (1.0, 0.01, 10.0),
+            "eta_e": (5.0, -20.0, 20.0),
+            "eta_i": (-5.0, -20.0, 20.0),
+            "J_ee": (5.0, 0.0, 50.0),
+            "J_ei": (12.0, 0.0, 50.0),
+            "J_ii": (0.0, 0.0, 50.0),
+            "J_ie": (18.0, 0.0, 50.0),
+        },
+        equations={
+            "re": "(Delta / (tau * 3.141592653589793) + 2.0 * re * ve) / tau",
+            "ve": "(eta_e - (3.141592653589793 * re * tau) * (3.141592653589793 * re * tau) + ve * ve + tau * (J_ee * re - J_ie * ri + coupling[0])) / tau",
+            "ri": "(Delta / (tau * 3.141592653589793) + 2.0 * ri * vi) / tau",
+            "vi": "(eta_i - (3.141592653589793 * ri * tau) * (3.141592653589793 * ri * tau) + vi * vi + tau * (J_ei * re - J_ii * ri)) / tau",
+        },
+        cvar=[0],
+        voi=["re", "ve", "ri", "vi"],
+        ranges={
+            "re": (0.0, 30.0),
+            "ve": (-30.0, 30.0),
+            "ri": (0.0, 30.0),
+            "vi": (-30.0, 30.0),
+        },
+        doc="Deterministic zero-delay 2-population E-I PING QIF NG-NMM (Clusella et al., 2023 Eq. 36).",
+    )
+
+
+PingNGNMMModel = build_ping_ngnmm_model_cls()
+
+
+def plot_ping_ngnmm_generalization(
+    eps_vals: np.ndarray,
+    sync_vals: np.ndarray,
+    meta_vals: np.ndarray,
+    raster_re_hz: np.ndarray,
+    t_s: np.ndarray,
+    r_series: np.ndarray,
+    eps_plot: float,
+    transv_std: np.ndarray | None = None,
+) -> plt.Figure:
+    """Plot Fig. 7 deterministic zero-delay E-I PING NG-NMM generalization on ``sc2017``."""
+    fig, axes = plt.subplots(1, 3, figsize=(13.4, 3.9))
+    ax = axes[0]
+    ax.plot(eps_vals, sync_vals, "o-", color="#0f766e", lw=1.8, label="Kuramoto R")
+    ax.plot(eps_vals, meta_vals, "s--", color="#e11d48", lw=1.6, label="Metastability")
+    ax.set_xlabel(r"Coupling strength $\varepsilon$")
+    ax.set_ylabel("Order Parameter")
+    ax.set_ylim(-0.04, 1.06)
+    ax.set_title("E-I PING NG-NMM vs. Coupling", pad=38)
+    if transv_std is not None:
+        ax2 = ax.twinx()
+        ax2.plot(eps_vals, transv_std, "^:", color="#7c3aed", lw=1.4, label=r"Transv. std (Hz)")
+        ax2.set_ylabel(r"Transv. std $r_e$ (Hz)", color="#7c3aed")
+        h1, l1 = ax.get_legend_handles_labels()
+        h2, l2 = ax2.get_legend_handles_labels()
+        ax.legend(h1 + h2, l1 + l2, loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2, frameon=False, fontsize=7.0)
+    else:
+        ax.legend(frameon=False, fontsize=8)
+    ax.grid(alpha=0.25)
+
+    ax = axes[1]
+    vmax = float(np.percentile(raster_re_hz, 97))
+    im = ax.imshow(
+        np.clip(raster_re_hz, 0.0, max(vmax, 1.0)).T,
+        aspect="auto",
+        origin="lower",
+        extent=[float(t_s[0]), float(t_s[-1]), 0, raster_re_hz.shape[1]],
+        cmap="magma",
+    )
+    ax.set_title(rf"E-I PING $r_{{e,i}}(t)$ at $\varepsilon={eps_plot:.0f}$ (Hz)")
+    ax.set_xlabel("Time (s)")
+    ax.set_ylabel("ROI index")
+    fig.colorbar(im, ax=ax, shrink=0.82, label="Hz (clipped 97th pct)")
+
+    ax = axes[2]
+    ax.plot(t_s, r_series, color="#0f766e", lw=1.3)
+    ax.set_ylim(0, 1.05)
+    ax.set_xlabel("Time (s)")
+    ax.set_ylabel("Kuramoto Order R(t)")
+    ax.set_title(rf"Kuramoto Order $R(t)$ at $\varepsilon={eps_plot:.0f}$")
+    ax.grid(alpha=0.25)
 
     fig.tight_layout()
     return fig

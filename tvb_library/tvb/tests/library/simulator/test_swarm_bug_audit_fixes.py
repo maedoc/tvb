@@ -46,7 +46,7 @@ def _tiny_conn(n: int = 4) -> connectivity.Connectivity:
 
 
 def _make_time_ramp_model():
-    class TimeRamp(models.Model):
+    class SwarmTimeRamp(models.Model):
         _nvar = 1
         state_variables = ["x"]
         state_variable_range = Final(default={"x": np.array([0.0, 100.0])})
@@ -58,7 +58,7 @@ def _make_time_ramp_model():
         def dfun(self, state_variables, coupling, local_coupling=0.0):
             return np.zeros_like(state_variables)
 
-    m = TimeRamp()
+    m = SwarmTimeRamp()
     m.configure()
     return m
 

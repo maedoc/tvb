@@ -108,9 +108,9 @@ LbfgsResult run_lbfgs(const PosteriorModel &model, const LbfgsConfig &cfg,
 struct PathfinderConfig {
   /// Number of independent optimization paths.
   int num_paths = 4;
-  /// Total output draws emitted after multi-path pooling/resampling.
-  int num_draws = 1000;
   /// Candidate draws generated per path for ELBO/PSIS evaluation.
+  int num_draws = 1000;
+  /// Total output draws emitted when `psis_resample == true` (when `false`, all `num_paths_succeeded * num_draws` pooled draws are returned).
   int num_psis_draws = 1000;
   /// Monte Carlo draws per iterate for quasi-Newton ELBO estimation.
   int num_elbo_draws = 25;

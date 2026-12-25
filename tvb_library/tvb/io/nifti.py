@@ -48,6 +48,26 @@ _NIFTI_DTYPES: Dict[int, str] = {
     64: "f8",    # float64
     256: "i1",   # int8
     512: "u2",   # uint16
+    768: "u4",   # uint32
+    1024: "i8",  # int64
+    1280: "u8",  # uint64
+}
+
+_NIFTI_SPACE_UNITS: Dict[int, str] = {
+    0: "unknown",
+    1: "m",
+    2: "mm",
+    3: "um",
+}
+
+_NIFTI_TIME_UNITS: Dict[int, str] = {
+    0: "unknown",
+    8: "s",
+    16: "ms",
+    24: "us",
+    32: "hz",
+    40: "ppm",
+    48: "rads",
 }
 
 
@@ -115,6 +135,7 @@ def _read_nifti1_header(raw: bytes) -> Dict[str, object]:
         raise ValueError(f"Invalid NIfTI-1 vox_offset: {vox_offset_f!r}")
     vox_offset = int(vox_offset_f)
     scl_slope, scl_inter = struct.unpack_from(f"{endian}ff", raw, 112)
+    xyzt_units = int(raw[123])
     qform_code, sform_code = struct.unpack_from(f"{endian}hh", raw, 252)
     return {
         "endian": endian,
@@ -124,6 +145,9 @@ def _read_nifti1_header(raw: bytes) -> Dict[str, object]:
         "vox_offset": vox_offset,
         "scl_slope": float(scl_slope),
         "scl_inter": float(scl_inter),
+        "xyzt_units": xyzt_units,
+        "space_unit": _NIFTI_SPACE_UNITS.get(xyzt_units & 0x07, "unknown"),
+        "time_unit": _NIFTI_TIME_UNITS.get(xyzt_units & 0x38, "unknown"),
         "qform_code": int(qform_code),
         "sform_code": int(sform_code),
     }
@@ -133,6 +157,7 @@ def _decode_nifti1_bytes(
     raw: bytes,
     *,
     apply_scaling: bool = True,
+    squeeze: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, object]]:
     """Decode uncompressed or gzipped NIfTI-1 bytes into ``(data, affine, header)``."""
     if raw[:2] == b"\x1f\x8b":
@@ -165,8 +190,9 @@ def _decode_nifti1_bytes(
         data = data.astype(np.float64) * scl_slope + scl_inter
     else:
         data = data.copy()
-    while data.ndim > 3 and data.shape[-1] == 1:
-        data = data[..., 0]
+    if squeeze:
+        while data.ndim > 3 and data.shape[-1] == 1:
+            data = data[..., 0]
     affine = _extract_affine(
         raw,
         endian,
@@ -181,6 +207,7 @@ def read_nifti1(
     path: Union[str, pathlib.Path],
     *,
     apply_scaling: bool = True,
+    squeeze: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, object]]:
     """Read an uncompressed or gzipped NIfTI-1 file in canonical ``(x, y, z[, t])`` order.
 
@@ -188,9 +215,10 @@ def read_nifti1(
     the NIfTI-1 specification. Applies ``scl_slope`` / ``scl_inter`` when
     ``apply_scaling=True``, ``scl_slope != 0`` and finite, and scaling is not the
     identity ``(slope=1, inter=0)``; uses ``sform`` with ``qform`` fallback.
+    Trailing singleton dimensions beyond 3D are preserved unless ``squeeze=True``.
     """
     raw = pathlib.Path(path).read_bytes()
-    return _decode_nifti1_bytes(raw, apply_scaling=apply_scaling)
+    return _decode_nifti1_bytes(raw, apply_scaling=apply_scaling, squeeze=squeeze)
 
 
 __all__ = ["read_nifti1", "_decode_nifti1_bytes"]

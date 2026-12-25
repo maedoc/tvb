@@ -497,10 +497,17 @@ void fc_tril_to_summary(int N, const double *fc_tril, double *out_summary_5) {
   m3 *= inv_m;
   m4 *= inv_m;
 
-  const double std_v = std::sqrt(m2 > 0.0 ? m2 : 0.0);
-  const double skew =
-      (M >= 2u && m2 > 1e-30) ? (m3 / (m2 * std::sqrt(m2))) : 0.0;
-  const double kurt = (M >= 2u && m2 > 1e-30) ? (m4 / (m2 * m2) - 3.0) : 0.0;
+  const double floor_m2 = std::max(1e-30, 1e-26 * mean * mean);
+  double std_v = 0.0;
+  double skew = 0.0;
+  double kurt = 0.0;
+  if (m2 > floor_m2) {
+    std_v = std::sqrt(m2);
+    if (M >= 2u) {
+      skew = m3 / (m2 * std_v);
+      kurt = m4 / (m2 * m2) - 3.0;
+    }
+  }
 
   std::vector<double> R(static_cast<size_t>(N) * static_cast<size_t>(N), 1.0);
   size_t p = 0u;
@@ -547,7 +554,10 @@ double fc_tril_sc_corr(int N, const double *fc_tril,
     ss_f += df * df;
     ss_s += ds * ds;
   }
-  if (!(ss_f > 0.0 && ss_s > 0.0 && std::isfinite(ss_f) && std::isfinite(ss_s))) {
+  const double floor_f = static_cast<double>(M) * (1e-26 * mu_f * mu_f);
+  const double floor_s = static_cast<double>(M) * (1e-26 * mu_s * mu_s);
+  if (!(ss_f > floor_f && ss_s > floor_s && std::isfinite(ss_f) &&
+        std::isfinite(ss_s))) {
     return nan_v;
   }
   const double denom = std::sqrt(ss_f) * std::sqrt(ss_s);
@@ -626,15 +636,19 @@ void compute_row_entropy(const double *work, int n_time, int bins, double nan_v,
     hist[static_cast<size_t>(b)] += 1;
   }
   double H = 0.0;
-  const double inv_n = 1.0 / static_cast<double>(n_time);
+  const double d_n = static_cast<double>(n_time);
   for (int b = 0; b < bins; ++b) {
     const int c = hist[static_cast<size_t>(b)];
     if (c > 0) {
-      const double p = static_cast<double>(c) * inv_n;
-      H -= p * std::log(p + 1e-15);
+      const double p = static_cast<double>(c) / d_n;
+      H -= p * std::log(p);
     }
   }
-  entropy_out = std::isfinite(H) ? H : nan_v;
+  if (std::isfinite(H)) {
+    entropy_out = (H > 0.0) ? H : 0.0;
+  } else {
+    entropy_out = nan_v;
+  }
 }
 
 void compute_row_sorted_stats(std::vector<double> &work,
@@ -1105,26 +1119,58 @@ void compute_welch_coherence_group(const double *node_traces, int n_space,
   std::vector<double> pxy_im(np_nf, 0.0);
 
   const int eff_nfft = (wp.nfft > 0) ? wp.nfft : wp.nperseg;
+  std::vector<double> chan_max_abs(N, 0.0);
+  std::vector<uint8_t> chan_is_const(N, 1u);
+  for (int c = 0; c < n_space; ++c) {
+    const double *row =
+        node_traces + static_cast<size_t>(c) * static_cast<size_t>(n_time);
+    const double x0 = row[0];
+    double mx = 0.0;
+    bool is_const = true;
+    for (int t = 0; t < n_time; ++t) {
+      const double v = row[t];
+      if (v != x0) is_const = false;
+      const double av = std::fabs(v);
+      if (av > mx) mx = av;
+    }
+    chan_max_abs[static_cast<size_t>(c)] = mx;
+    chan_is_const[static_cast<size_t>(c)] = (is_const || !(mx > 0.0)) ? 1u : 0u;
+  }
+
   for (int s = 0; s < n_seg; ++s) {
     const int t0 = s * wp.step;
     for (int c = 0; c < n_space; ++c) {
+      if (chan_is_const[static_cast<size_t>(c)]) continue;
       const double *src =
           node_traces + static_cast<size_t>(c) * static_cast<size_t>(n_time) + t0;
+      const double scale_c = chan_max_abs[static_cast<size_t>(c)];
+      double *s_re = seg_re.data() + static_cast<size_t>(c) * nf_sel;
+      double *s_im = seg_im.data() + static_cast<size_t>(c) * nf_sel;
+      bool seg_const = true;
+      const double x0 = src[0];
       double seg_mean = 0.0;
       if (wp.detrend_mean) {
-        for (int j = 0; j < wp.nperseg; ++j) seg_mean += src[j];
+        for (int j = 0; j < wp.nperseg; ++j) {
+          if (src[j] != x0) seg_const = false;
+          seg_mean += src[j] / scale_c;
+        }
         seg_mean /= static_cast<double>(wp.nperseg);
+      } else {
+        seg_const = false;
+      }
+      if (seg_const) {
+        std::fill(s_re, s_re + nf_sel, 0.0);
+        std::fill(s_im, s_im + nf_sel, 0.0);
+        continue;
       }
       for (int j = 0; j < wp.nperseg; ++j) {
         wp.seg_buf[static_cast<size_t>(j)] =
-            (src[j] - seg_mean) * wp.win[static_cast<size_t>(j)];
+            (src[j] / scale_c - seg_mean) * wp.win[static_cast<size_t>(j)];
       }
       if (eff_nfft > wp.nperseg) {
         std::fill(wp.seg_buf.begin() + wp.nperseg, wp.seg_buf.end(), 0.0);
       }
       wp.dft.rfft(wp.seg_buf.data(), wp.spec_re.data(), wp.spec_im.data());
-      double *s_re = seg_re.data() + static_cast<size_t>(c) * nf_sel;
-      double *s_im = seg_im.data() + static_cast<size_t>(c) * nf_sel;
       double *pxx_c = pxx.data() + static_cast<size_t>(c) * nf_sel;
       for (size_t ci = 0; ci < nf_sel; ++ci) {
         const size_t k = static_cast<size_t>(sel[ci]);
@@ -1139,7 +1185,9 @@ void compute_welch_coherence_group(const double *node_traces, int n_space,
     for (int i = 1; i < n_space; ++i) {
       const double *ri_row = seg_re.data() + static_cast<size_t>(i) * nf_sel;
       const double *ii_row = seg_im.data() + static_cast<size_t>(i) * nf_sel;
+      const bool skip_i = chan_is_const[static_cast<size_t>(i)] != 0u;
       for (int j = 0; j < i; ++j, ++p) {
+        if (skip_i || chan_is_const[static_cast<size_t>(j)]) continue;
         const double *rj_row = seg_re.data() + static_cast<size_t>(j) * nf_sel;
         const double *ij_row = seg_im.data() + static_cast<size_t>(j) * nf_sel;
         double *pre_row = pxy_re.data() + p * nf_sel;
@@ -1154,21 +1202,40 @@ void compute_welch_coherence_group(const double *node_traces, int n_space,
     }
   }
 
-  constexpr double kEps2 = 1e-24;
+  std::vector<double> pxx_total(N, 0.0);
+  for (size_t c = 0; c < N; ++c) {
+    const double *pxx_c = pxx.data() + c * nf_sel;
+    double tot = 0.0;
+    for (size_t ci = 0; ci < nf_sel; ++ci) tot += pxx_c[ci];
+    pxx_total[c] = tot;
+  }
+
+  constexpr double kRelEps2 = 1e-24;
   size_t p = 0u;
   for (int i = 1; i < n_space; ++i) {
     const double *pxx_i = pxx.data() + static_cast<size_t>(i) * nf_sel;
+    const double eps_i = pxx_total[static_cast<size_t>(i)] * kRelEps2;
     for (int j = 0; j < i; ++j, ++p) {
       const double *pxx_j = pxx.data() + static_cast<size_t>(j) * nf_sel;
+      const double eps_j = pxx_total[static_cast<size_t>(j)] * kRelEps2;
       const double *pre_row = pxy_re.data() + p * nf_sel;
       const double *pim_row = pxy_im.data() + p * nf_sel;
       for (size_t ci = 0; ci < nf_sel; ++ci) {
+        const double pi_raw = pxx_i[ci];
+        const double pj_raw = pxx_j[ci];
+        if (!(pi_raw > 0.0 && pj_raw > 0.0 && eps_i > 0.0 && eps_j > 0.0)) {
+          out_coh_sel[ci * n_pairs + p] = 0.0;
+          continue;
+        }
         const double re_acc = pre_row[ci];
         const double im_acc = pim_row[ci];
         const double num = re_acc * re_acc + im_acc * im_acc;
-        const double pi_reg = pxx_i[ci] + kEps2;
-        const double pj_reg = pxx_j[ci] + kEps2;
-        out_coh_sel[ci * n_pairs + p] = num / (pi_reg * pj_reg);
+        const double pi_reg = pi_raw + eps_i;
+        const double pj_reg = pj_raw + eps_j;
+        double coh = num / (pi_reg * pj_reg);
+        if (coh > 1.0) coh = 1.0;
+        if (coh < 0.0) coh = 0.0;
+        out_coh_sel[ci * n_pairs + p] = std::isfinite(coh) ? coh : 0.0;
       }
     }
   }
@@ -1184,48 +1251,119 @@ void compute_fc_tril_slice(const double *node_traces, int n_space, int stride_t,
     return;
   }
   const size_t N = static_cast<size_t>(n_space);
-  std::vector<double> mean(N, 0.0);
+  const size_t T = static_cast<size_t>(len_t);
+  std::vector<double> row_max_abs(N, 0.0);
+  std::vector<double> mu_s(N, 0.0);
+  std::vector<double> dev_max(N, 0.0);
   std::vector<double> M2(N, 0.0);
   std::vector<double> C_tril(n_pairs, 0.0);
-  std::vector<double> dx_pre(N, 0.0);
-  std::vector<double> dx_post(N, 0.0);
-  uint8_t nf = 0u;
+  std::vector<uint8_t> is_const(N, 0u);
+  const double inv_t = 1.0 / static_cast<double>(len_t);
 
-  for (int dt = 0; dt < len_t; ++dt) {
-    const int t = start_t + dt;
-    const double n0 = static_cast<double>(dt);
-    const double n1 = static_cast<double>(dt + 1);
-    const double inv_n1 = 1.0 / n1;
-    const double scale_post = n0 * inv_n1;
+  for (size_t i = 0; i < N; ++i) {
+    const double *row = node_traces + i * static_cast<size_t>(stride_t) +
+                        static_cast<size_t>(start_t);
+    const double x0 = row[0];
+    double mx = 0.0;
+    bool all_eq = true;
+    for (size_t dt = 0; dt < T; ++dt) {
+      const double x = row[dt];
+      if (!std::isfinite(x)) {
+        std::fill(out_tril, out_tril + n_pairs, nan_v);
+        return;
+      }
+      if (x != x0) all_eq = false;
+      const double ax = std::fabs(x);
+      if (ax > mx) mx = ax;
+    }
+    row_max_abs[i] = mx;
+    if (all_eq || !(mx > 0.0)) {
+      is_const[i] = 1u;
+      continue;
+    }
+    double m = 0.0;
+    for (size_t dt = 0; dt < T; ++dt) m += row[dt] / mx;
+    m *= inv_t;
+    mu_s[i] = m;
+    double dm = 0.0;
+    for (size_t dt = 0; dt < T; ++dt) {
+      const double d = std::fabs(row[dt] / mx - m);
+      if (d > dm) dm = d;
+    }
+    if (!(dm > 0.0) || !std::isfinite(dm)) {
+      is_const[i] = 1u;
+      continue;
+    }
+    dev_max[i] = dm;
+  }
+
+  constexpr size_t kMaxBufferedElems = size_t{16u} * 1024u * 1024u;
+  if (N <= kMaxBufferedElems / T) {
+    std::vector<double> Z(N * T, 0.0);
     for (size_t i = 0; i < N; ++i) {
-      const double x =
-          node_traces[i * static_cast<size_t>(stride_t) + static_cast<size_t>(t)];
-      if (!std::isfinite(x)) nf = 1u;
-      if (dt == 0) {
-        mean[i] = x;
-      } else {
-        const double pre = x - mean[i];
-        mean[i] += pre * inv_n1;
-        const double post = pre * scale_post;
-        M2[i] += pre * post;
-        dx_pre[i] = pre;
-        dx_post[i] = post;
-        if (!std::isfinite(M2[i])) nf = 1u;
+      if (is_const[i]) continue;
+      const double *row = node_traces + i * static_cast<size_t>(stride_t) +
+                          static_cast<size_t>(start_t);
+      double *zi = Z.data() + i * T;
+      const double mx = row_max_abs[i];
+      const double m = mu_s[i];
+      const double dm = dev_max[i];
+      double m2 = 0.0;
+      for (size_t dt = 0; dt < T; ++dt) {
+        const double v = (row[dt] / mx - m) / dm;
+        zi[dt] = v;
+        m2 += v * v;
+      }
+      M2[i] = m2;
+    }
+    size_t p = 0u;
+    for (size_t i = 1; i < N; ++i) {
+      const double *zi = Z.data() + i * T;
+      const bool ci = is_const[i] != 0u;
+      for (size_t j = 0; j < i; ++j, ++p) {
+        if (ci || is_const[j]) continue;
+        const double *zj = Z.data() + j * T;
+        double acc = 0.0;
+        for (size_t dt = 0; dt < T; ++dt) acc += zi[dt] * zj[dt];
+        C_tril[p] = acc;
       }
     }
-    if (dt > 0) {
-      size_t p = 0u;
-      for (size_t i = 1; i < N; ++i) {
-        const double pre_i = dx_pre[i];
-        for (size_t j = 0; j < i; ++j, ++p) {
-          C_tril[p] += pre_i * dx_post[j];
-          if (!std::isfinite(C_tril[p])) nf = 1u;
+  } else {
+    for (size_t i = 0; i < N; ++i) {
+      if (is_const[i]) continue;
+      const double *row = node_traces + i * static_cast<size_t>(stride_t) +
+                          static_cast<size_t>(start_t);
+      const double mx = row_max_abs[i];
+      const double m = mu_s[i];
+      const double dm = dev_max[i];
+      double m2 = 0.0;
+      for (size_t dt = 0; dt < T; ++dt) {
+        const double v = (row[dt] / mx - m) / dm;
+        m2 += v * v;
+      }
+      M2[i] = m2;
+    }
+    size_t p = 0u;
+    for (size_t i = 1; i < N; ++i) {
+      const double *ri = node_traces + i * static_cast<size_t>(stride_t) +
+                         static_cast<size_t>(start_t);
+      const bool ci = is_const[i] != 0u;
+      const double mxi = row_max_abs[i], mi = mu_s[i], dmi = dev_max[i];
+      for (size_t j = 0; j < i; ++j, ++p) {
+        if (ci || is_const[j]) continue;
+        const double *rj = node_traces + j * static_cast<size_t>(stride_t) +
+                           static_cast<size_t>(start_t);
+        const double mxj = row_max_abs[j], mj = mu_s[j], dmj = dev_max[j];
+        double acc = 0.0;
+        for (size_t dt = 0; dt < T; ++dt) {
+          acc += ((ri[dt] / mxi - mi) / dmi) * ((rj[dt] / mxj - mj) / dmj);
         }
+        C_tril[p] = acc;
       }
     }
   }
   compute_fc_tril_from_cov(n_space, static_cast<uint64_t>(len_t), M2.data(),
-                           C_tril.data(), nf, out_tril);
+                           C_tril.data(), 0u, out_tril);
 }
 
 /// @brief Compute sliding-window functional connectivity dynamics (FCD) summary statistics.
@@ -1309,8 +1447,9 @@ void compute_fcd_summary_group(const double *node_traces, int n_space,
   std::sort(fcd_vals.begin(), fcd_vals.end());
 
   const int nf_int = static_cast<int>(fcd_vals.size());
+  const double floor_v = std::max(1e-30, 1e-26 * mean * mean);
   out_5[0] = mean;
-  out_5[1] = std::sqrt(var > 0.0 ? var : 0.0);
+  out_5[1] = (var > floor_v) ? std::sqrt(var) : 0.0;
   out_5[2] = sorted_percentile_linear(fcd_vals.data(), nf_int, 25.0);
   out_5[3] = sorted_median(fcd_vals.data(), nf_int);
   out_5[4] = sorted_percentile_linear(fcd_vals.data(), nf_int, 75.0);
@@ -1350,19 +1489,35 @@ void compute_kuramoto_group(const double *node_traces, int n_space, int n_time,
 
   for (int i = 0; i < n_space; ++i) {
     const double *row = node_traces + static_cast<size_t>(i) * T;
-    double mu = 0.0;
-    for (int t = 0; t < n_time; ++t) mu += row[t];
-    mu *= inv_t;
-    double energy = 0.0;
+    const double x0 = row[0];
+    double row_max_abs = 0.0;
+    bool all_eq = true;
     for (int t = 0; t < n_time; ++t) {
-      const double dv = row[t] - mu;
-      centered[static_cast<size_t>(t)] = dv;
-      energy += dv * dv;
+      const double v = row[t];
+      if (v != x0) all_eq = false;
+      const double av = std::fabs(v);
+      if (av > row_max_abs) row_max_abs = av;
     }
-    const double thresh =
-        1e-30 * std::max(1.0, static_cast<double>(n_time) * mu * mu);
-    if (!(energy > thresh) || !std::isfinite(energy)) {
+    if (all_eq || !(row_max_abs > 0.0)) return;
+    double mu_s = 0.0;
+    for (int t = 0; t < n_time; ++t) mu_s += row[t] / row_max_abs;
+    mu_s *= inv_t;
+    double energy_s = 0.0;
+    double dev_max = 0.0;
+    for (int t = 0; t < n_time; ++t) {
+      const double dv = row[t] / row_max_abs - mu_s;
+      centered[static_cast<size_t>(t)] = dv;
+      energy_s += dv * dv;
+      const double adv = std::fabs(dv);
+      if (adv > dev_max) dev_max = adv;
+    }
+    const double thresh_s = 1e-30 * static_cast<double>(n_time) * mu_s * mu_s;
+    if (!(energy_s > 0.0) || !(energy_s > thresh_s) || !(dev_max > 0.0) ||
+        !std::isfinite(energy_s)) {
       return;
+    }
+    for (int t = 0; t < n_time; ++t) {
+      centered[static_cast<size_t>(t)] /= dev_max;
     }
     dft_plan.rfft(centered.data(), spec_re.data(), spec_im.data());
 
@@ -1605,8 +1760,17 @@ void allocate_batch_feature_outputs(const BatchFeaturePlan &plan,
 }
 
 struct WindowTier1Scratch {
+  static constexpr uint16_t kNfInput = 1u;
+  static constexpr uint16_t kNfSsq = 2u;
+  static constexpr uint16_t kNfM2 = 4u;
+  static constexpr uint16_t kNfM3 = 8u;
+  static constexpr uint16_t kNfM4 = 16u;
+  static constexpr uint16_t kNfTrapz = 32u;
+  static constexpr uint16_t kNfMean = 64u;
+  static constexpr uint16_t kNfAbs = 128u;
+  static constexpr uint16_t kNfTx = 256u;
   std::vector<double> mean, M2, M3, M4, min, max, abs, sq, tx, zc, trapz;
-  std::vector<uint8_t> nf;
+  std::vector<uint16_t> nf;
 };
 
 struct WindowPeakScratch {
@@ -1633,14 +1797,18 @@ void compute_window_tier1_moments(const double *wptr, size_t ns_eff, int T_w,
     const double *row = wptr + si * static_cast<size_t>(T_w);
     const double x0 = row[0];
     const double x0_sq = x0 * x0;
-    uint8_t nf =
-        static_cast<uint8_t>(!std::isfinite(x0) || !std::isfinite(x0_sq));
+    const double x0_abs = std::fabs(x0);
+    uint16_t nf =
+        !std::isfinite(x0) ? WindowTier1Scratch::kNfInput : uint16_t{0};
+    if (!std::isfinite(x0_sq)) nf |= WindowTier1Scratch::kNfSsq;
+    if (!std::isfinite(x0_abs)) nf |= WindowTier1Scratch::kNfAbs;
     double mu = x0, m2 = 0.0, m3 = 0.0, m4 = 0.0;
-    double mn = x0, mx = x0, sab = std::fabs(x0), ssq = x0_sq;
+    double mn = x0, mx = x0, sab = x0_abs, ssq = x0_sq;
     double stx = 0.0, zc = 0.0, trapz = 0.0, px = x0;
+    int8_t prev_nz = (x0 > 0.0) ? int8_t{1} : ((x0 < 0.0) ? int8_t{-1} : int8_t{0});
     for (int t = 1; t < T_w; ++t) {
       const double x = row[t];
-      if (!std::isfinite(x)) nf = 1u;
+      if (!std::isfinite(x)) nf |= WindowTier1Scratch::kNfInput;
       const double n0 = static_cast<double>(t);
       const double n1 = static_cast<double>(t + 1);
       const double delta = x - mu;
@@ -1657,16 +1825,25 @@ void compute_window_tier1_moments(const double *wptr, size_t ns_eff, int T_w,
       sab += std::fabs(x);
       ssq += x * x;
       stx += static_cast<double>(t) * x;
-      const double pxs = (px == 0.0) ? 0.0 : px;
-      const double xs = (x == 0.0) ? 0.0 : x;
-      if (std::signbit(pxs) != std::signbit(xs)) zc += 1.0;
+      const int8_t sgn = (x > 0.0) ? int8_t{1} : ((x < 0.0) ? int8_t{-1} : int8_t{0});
+      if (sgn != 0) {
+        if (prev_nz != 0 && prev_nz != sgn) zc += 1.0;
+        prev_nz = sgn;
+      }
       trapz += (px + x) * half_dt;
       px = x;
     }
-    if (!std::isfinite(m2) || !std::isfinite(m3) || !std::isfinite(m4) ||
-        !std::isfinite(ssq)) {
-      nf = 1u;
+    if (!std::isfinite(mu)) {
+      nf |= (WindowTier1Scratch::kNfMean | WindowTier1Scratch::kNfM2 |
+             WindowTier1Scratch::kNfM3 | WindowTier1Scratch::kNfM4);
     }
+    if (!std::isfinite(sab)) nf |= WindowTier1Scratch::kNfAbs;
+    if (!std::isfinite(ssq)) nf |= WindowTier1Scratch::kNfSsq;
+    if (!std::isfinite(stx)) nf |= WindowTier1Scratch::kNfTx;
+    if (!std::isfinite(m2)) nf |= WindowTier1Scratch::kNfM2;
+    if (!std::isfinite(m3)) nf |= WindowTier1Scratch::kNfM3;
+    if (!std::isfinite(m4)) nf |= WindowTier1Scratch::kNfM4;
+    if (!std::isfinite(trapz)) nf |= WindowTier1Scratch::kNfTrapz;
     sc.nf[si] = nf;
     sc.mean[si] = mu;
     sc.M2[si] = m2;
@@ -1801,37 +1978,59 @@ void write_tier1_moments_output(const std::string &name,
   if (name == "temporal_moments") {
     constexpr double kEps2 = 1e-12;
     for (size_t i = 0; i < ns_eff; ++i) {
-      if (sc.nf[i]) continue;
-      const double m2 = sc.M2[i] * inv_n;
-      const double m3 = sc.M3[i] * inv_n;
-      const double m4 = sc.M4[i] * inv_n;
-      const double v_reg = m2 + kEps2;
-      const double sig = std::sqrt(v_reg);
-      w_out[i] = sc.mean[i];
-      w_out[ns_eff + i] = sig;
-      w_out[2 * ns_eff + i] = m3 / (v_reg * sig);
-      w_out[3 * ns_eff + i] = m4 / (v_reg * v_reg) - 3.0;
-      w_out[4 * ns_eff + i] = std::log(sc.sq[i] * inv_n + kEps2);
+      const uint16_t nf = sc.nf[i];
+      const bool bad_x = (nf & WindowTier1Scratch::kNfInput) != 0u;
+      const bool bad_mean = bad_x || ((nf & WindowTier1Scratch::kNfMean) != 0u);
+      const bool bad_ssq = bad_x || ((nf & WindowTier1Scratch::kNfSsq) != 0u);
+      const bool bad_m2 = bad_mean || ((nf & WindowTier1Scratch::kNfM2) != 0u);
+      const bool bad_m3 = bad_m2 || ((nf & WindowTier1Scratch::kNfM3) != 0u);
+      const bool bad_m4 = bad_m2 || ((nf & WindowTier1Scratch::kNfM4) != 0u);
+      if (!bad_mean) w_out[i] = sc.mean[i];
+      if (!bad_m2) {
+        const double m2 = sc.M2[i] * inv_n;
+        const double v_reg = m2 + kEps2;
+        const double sig = std::sqrt(v_reg);
+        w_out[ns_eff + i] = sig;
+        if (!bad_m3) w_out[2 * ns_eff + i] = (sc.M3[i] * inv_n) / (v_reg * sig);
+        if (!bad_m4) {
+          w_out[3 * ns_eff + i] = (sc.M4[i] * inv_n) / (v_reg * v_reg) - 3.0;
+        }
+      }
+      if (!bad_ssq) w_out[4 * ns_eff + i] = std::log(sc.sq[i] * inv_n + kEps2);
     }
   } else if (name == "moments") {
     for (size_t i = 0; i < ns_eff; ++i) {
-      if (sc.nf[i]) continue;
+      const uint16_t nf = sc.nf[i];
+      const bool bad_x = (nf & WindowTier1Scratch::kNfInput) != 0u;
+      const bool bad_mean = bad_x || ((nf & WindowTier1Scratch::kNfMean) != 0u);
+      const bool bad_m2 = bad_mean || ((nf & WindowTier1Scratch::kNfM2) != 0u);
+      const bool bad_m3 = bad_m2 || ((nf & WindowTier1Scratch::kNfM3) != 0u);
+      const bool bad_m4 = bad_m2 || ((nf & WindowTier1Scratch::kNfM4) != 0u);
+      if (bad_mean) continue;
       w_out[i] = 1.0;
       if (params.order >= 1) w_out[ns_eff + i] = 0.0;
-      if (params.order >= 2) w_out[2 * ns_eff + i] = sc.M2[i] * inv_n;
-      if (params.order >= 3) w_out[3 * ns_eff + i] = sc.M3[i] * inv_n;
-      if (params.order >= 4) w_out[4 * ns_eff + i] = sc.M4[i] * inv_n;
+      if (params.order >= 2 && !bad_m2) w_out[2 * ns_eff + i] = sc.M2[i] * inv_n;
+      if (params.order >= 3 && !bad_m3) w_out[3 * ns_eff + i] = sc.M3[i] * inv_n;
+      if (params.order >= 4 && !bad_m4) w_out[4 * ns_eff + i] = sc.M4[i] * inv_n;
     }
   } else if (name == "skewness" && T_w > 1) {
     for (size_t i = 0; i < ns_eff; ++i) {
-      if (sc.nf[i]) continue;
+      if ((sc.nf[i] & (WindowTier1Scratch::kNfInput | WindowTier1Scratch::kNfMean |
+                       WindowTier1Scratch::kNfM2 | WindowTier1Scratch::kNfM3)) !=
+          0u) {
+        continue;
+      }
       const double m2 = sc.M2[i] * inv_n;
       const double thr = kSciPyRes * sc.mean[i];
       if (m2 > thr * thr) w_out[i] = (sc.M3[i] * inv_n) / (m2 * std::sqrt(m2));
     }
   } else if (name == "kurtosis" && T_w > 1) {
     for (size_t i = 0; i < ns_eff; ++i) {
-      if (sc.nf[i]) continue;
+      if ((sc.nf[i] & (WindowTier1Scratch::kNfInput | WindowTier1Scratch::kNfMean |
+                       WindowTier1Scratch::kNfM2 | WindowTier1Scratch::kNfM4)) !=
+          0u) {
+        continue;
+      }
       const double m2 = sc.M2[i] * inv_n;
       const double thr = kSciPyRes * sc.mean[i];
       if (m2 > thr * thr) w_out[i] = (sc.M4[i] * inv_n) / (m2 * m2) - 3.0;
@@ -1842,28 +2041,31 @@ void write_tier1_moments_output(const std::string &name,
 void write_tier1_stats_output(const std::string &name,
                               const WindowTier1Scratch &sc, size_t ns_eff,
                               double inv_n, double *w_out) {
+  constexpr uint16_t kBadMean =
+      WindowTier1Scratch::kNfInput | WindowTier1Scratch::kNfMean;
+  constexpr uint16_t kBadM2 = kBadMean | WindowTier1Scratch::kNfM2;
   if (name == "mean" || name == "auc") {
     for (size_t i = 0; i < ns_eff; ++i)
-      if (!sc.nf[i]) w_out[i] = sc.mean[i];
+      if ((sc.nf[i] & kBadMean) == 0u) w_out[i] = sc.mean[i];
   } else if (name == "var") {
     for (size_t i = 0; i < ns_eff; ++i)
-      if (!sc.nf[i]) w_out[i] = sc.M2[i] * inv_n;
+      if ((sc.nf[i] & kBadM2) == 0u) w_out[i] = sc.M2[i] * inv_n;
   } else if (name == "std") {
     for (size_t i = 0; i < ns_eff; ++i) {
-      if (!sc.nf[i]) {
+      if ((sc.nf[i] & kBadM2) == 0u) {
         const double v = sc.M2[i] * inv_n;
         w_out[i] = std::sqrt(v > 0.0 ? v : 0.0);
       }
     }
   } else if (name == "min") {
     for (size_t i = 0; i < ns_eff; ++i)
-      if (!sc.nf[i]) w_out[i] = sc.min[i];
+      if ((sc.nf[i] & WindowTier1Scratch::kNfInput) == 0u) w_out[i] = sc.min[i];
   } else if (name == "max") {
     for (size_t i = 0; i < ns_eff; ++i)
-      if (!sc.nf[i]) w_out[i] = sc.max[i];
+      if ((sc.nf[i] & WindowTier1Scratch::kNfInput) == 0u) w_out[i] = sc.max[i];
   } else if (name == "burstiness") {
     for (size_t i = 0; i < ns_eff; ++i) {
-      if (!sc.nf[i]) {
+      if ((sc.nf[i] & kBadM2) == 0u) {
         const double mu = sc.mean[i];
         const double v = sc.M2[i] * inv_n;
         const double sig = std::sqrt(v > 0.0 ? v : 0.0);
@@ -1877,27 +2079,36 @@ void write_tier1_stats_output(const std::string &name,
 void write_tier1_energy_output(const std::string &name,
                                const WindowTier1Scratch &sc, size_t ns_eff,
                                double inv_n, double *w_out) {
+  constexpr uint16_t kBadSsq =
+      WindowTier1Scratch::kNfInput | WindowTier1Scratch::kNfSsq;
+  constexpr uint16_t kBadTrapz =
+      WindowTier1Scratch::kNfInput | WindowTier1Scratch::kNfTrapz;
+  constexpr uint16_t kBadCentroid =
+      WindowTier1Scratch::kNfInput | WindowTier1Scratch::kNfAbs |
+      WindowTier1Scratch::kNfTx;
   if (name == "rms") {
     for (size_t i = 0; i < ns_eff; ++i)
-      if (!sc.nf[i]) w_out[i] = std::sqrt(sc.sq[i] * inv_n);
+      if ((sc.nf[i] & kBadSsq) == 0u) w_out[i] = std::sqrt(sc.sq[i] * inv_n);
   } else if (name == "abs_energy") {
     for (size_t i = 0; i < ns_eff; ++i)
-      if (!sc.nf[i]) w_out[i] = sc.sq[i];
+      if ((sc.nf[i] & kBadSsq) == 0u) w_out[i] = sc.sq[i];
   } else if (name == "average_power") {
     for (size_t i = 0; i < ns_eff; ++i)
-      if (!sc.nf[i]) w_out[i] = sc.sq[i] * inv_n;
+      if ((sc.nf[i] & kBadSsq) == 0u) w_out[i] = sc.sq[i] * inv_n;
   } else if (name == "log_power") {
     for (size_t i = 0; i < ns_eff; ++i)
-      if (!sc.nf[i]) w_out[i] = std::log(sc.sq[i] * inv_n + 1e-12);
+      if ((sc.nf[i] & kBadSsq) == 0u) {
+        w_out[i] = std::log(sc.sq[i] * inv_n + 1e-12);
+      }
   } else if (name == "auc_trapz") {
     for (size_t i = 0; i < ns_eff; ++i)
-      if (!sc.nf[i]) w_out[i] = sc.trapz[i];
+      if ((sc.nf[i] & kBadTrapz) == 0u) w_out[i] = sc.trapz[i];
   } else if (name == "zero_crossing") {
     for (size_t i = 0; i < ns_eff; ++i)
-      if (!sc.nf[i]) w_out[i] = sc.zc[i];
+      if ((sc.nf[i] & WindowTier1Scratch::kNfInput) == 0u) w_out[i] = sc.zc[i];
   } else if (name == "centroid" || name == "temporal_centroid") {
     for (size_t i = 0; i < ns_eff; ++i) {
-      if (!sc.nf[i]) {
+      if ((sc.nf[i] & kBadCentroid) == 0u) {
         const double sabs = sc.abs[i];
         w_out[i] = (sabs == 0.0) ? 0.0 : (sc.tx[i] / sabs);
       }
@@ -2591,6 +2802,15 @@ std::vector<BatchFeatureOutput> compute_pipeline_entry_row(
     row_finite = false;
   }
   const double *row_t = entry_row_times_ptr(e, row_idx);
+  if (!e.times_shared && !e.params.fs_explicit && row_t != nullptr &&
+      e.n_time >= 2) {
+    FeatureParams row_params = e.params;
+    row_params.fs = infer_fs_hz_from_times_ms_vec(
+        row_t, static_cast<size_t>(e.n_time), row_params.fs);
+    return compute_batch_features_nd<double>(
+        work_4d.empty() ? nullptr : work_4d.data(), meta.V_eff, e.n_space,
+        e.n_modes, e.n_time, e.feature_names, row_params, row_t);
+  }
   return compute_batch_features_nd<double>(
       work_4d.empty() ? nullptr : work_4d.data(), meta.V_eff, e.n_space,
       e.n_modes, e.n_time, e.feature_names, e.params, row_t);

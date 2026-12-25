@@ -1363,7 +1363,7 @@ TEST(step1_numerics_attention_ensemble_and_diagnostics) {
     const auto eb_pos8 = ess_bulk(ch_pos8.data(), 4, 8, 1);
     CHECK(eb_pos8[0] < 20.0);
 
-    // Zero posterior variance and zero prior std must clamp cleanly to 1e-12.
+    // Zero posterior variance clamps to 1e-30 and zero prior std falls back to 1.0.
     std::vector<double> const_samps(5u, 2.0);
     double th_true = 2.0, pstd = 0.0;
     std::vector<double> shr, zs;
@@ -3219,6 +3219,50 @@ TEST(group2_dl_graph_negative_dims) {
   CHECK_THROWS(g.conv2d_3x3(bad_4d, bad_w4d), std::invalid_argument);
   CHECK_THROWS(g.fovea_polar(bad_4d, bad_gaze, 2u, 2u, 1.0f, 1.0f),
                std::invalid_argument);
+}
+
+TEST(linalg_wave1_clip_jacobi_chol_regressions) {
+  using namespace tvb::cde::linalg;
+  // P3-BUG-V2-09: clip_global_grad_norm overflow-safe scaling and non-finite propagation.
+  {
+    double g1[2] = {1e200, 1e200};
+    const double n1 = clip_global_grad_norm<double>({g1}, {2u}, 1.0);
+    CHECK(std::isfinite(n1));
+    CHECK_NEAR(n1, std::sqrt(2.0) * 1e200, 1e188);
+    CHECK_NEAR(g1[0], 1.0 / std::sqrt(2.0), 1e-12);
+    CHECK_NEAR(g1[1], 1.0 / std::sqrt(2.0), 1e-12);
+
+    double g_ovf[2] = {1.5e308, 1.5e308};
+    const double n_ovf = clip_global_grad_norm<double>({g_ovf}, {2u}, 2.0);
+    CHECK(std::isinf(n_ovf) && n_ovf > 0.0);
+    CHECK_NEAR(g_ovf[0], std::sqrt(2.0), 1e-12);
+    CHECK_NEAR(g_ovf[1], std::sqrt(2.0), 1e-12);
+
+    double g_inf[2] = {1.0, std::numeric_limits<double>::infinity()};
+    const double n_inf = clip_global_grad_norm<double>({g_inf}, {2u}, 2.0);
+    CHECK(std::isinf(n_inf) && n_inf > 0.0);
+    CHECK(g_inf[0] == 1.0 && std::isinf(g_inf[1]));
+
+    double g_nan[2] = {1.0, std::numeric_limits<double>::quiet_NaN()};
+    CHECK(std::isnan(clip_global_grad_norm<double>({g_nan}, {2u}, 1.0)));
+    CHECK(g_nan[0] == 1.0);
+  }
+  // symmetric_jacobi_eigen_desc rejects +/-inf inputs with all-NaN output.
+  {
+    const double inf = std::numeric_limits<double>::infinity();
+    const double A_inf[4] = {1.0, inf, inf, 1.0};
+    double evals[2] = {0.0, 0.0};
+    double evecs[4] = {};
+    symmetric_jacobi_eigen_desc(2, A_inf, evals, evecs);
+    CHECK(std::isnan(evals[0]) && std::isnan(evals[1]));
+    for (double v : evecs) CHECK(std::isnan(v));
+  }
+  // llt_cholesky_regularized uses max_abs_diag (safe on opposite-signed diagonals).
+  {
+    const double A_indef[4] = {0.0, 1e8, 1e8, 0.0};
+    double L[4] = {};
+    CHECK(!llt_cholesky_regularized(2, A_indef, L));
+  }
 }
 
 }  // namespace

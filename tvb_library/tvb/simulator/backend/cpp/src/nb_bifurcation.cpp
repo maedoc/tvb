@@ -67,35 +67,121 @@ std::vector<double> to_f64_vec(nb::handle h) {
   if (h.is_none()) return out;
   {
     nb::ndarray<nb::numpy, const double, nb::c_contig> arr;
-    if (nb::try_cast(h, arr)) {
+    if (nb::try_cast(h, arr, /*convert=*/false)) {
       out.assign(arr.data(), arr.data() + arr.size());
       return out;
     }
   }
-  auto np = nb::module_::import_("numpy");
   nb::object arr_obj =
-      np.attr("ascontiguousarray")(h, nb::arg("dtype") = "float64");
+      nb_detail::as_contig_real_fp_array(h, "float64", "to_f64_vec");
   nb::ndarray<nb::numpy, const double, nb::c_contig> arr;
-  if (!nb::try_cast(arr_obj, arr)) {
+  if (!nb::try_cast(arr_obj, arr, /*convert=*/false)) {
     throw std::invalid_argument("expected float64-compatible array or sequence");
   }
   out.assign(arr.data(), arr.data() + arr.size());
   return out;
 }
 
+void validate_strict_int_seq(nb::handle h, int depth = 0) {
+  if (depth > 16) {
+    throw std::invalid_argument("sequence nesting depth exceeds limit");
+  }
+  if (nb::isinstance<nb::bool_>(h) || nb::isinstance<nb::str>(h) ||
+      nb::isinstance<nb::bytes>(h) || nb::isinstance<nb::bytearray>(h)) {
+    throw std::invalid_argument(
+        "expected int32-compatible array or sequence, not bool/str/bytes");
+  }
+  if (nb::ndarray_check(h)) {
+    const std::string kind = nb::cast<std::string>(
+        nb::borrow<nb::object>(h).attr("dtype").attr("kind"));
+    if (kind != "i" && kind != "u") {
+      throw std::invalid_argument("expected integer ndarray");
+    }
+    return;
+  }
+  if (nb_detail::is_non_string_sequence(h)) {
+    nb::sequence seq = nb::borrow<nb::sequence>(h);
+    for (nb::handle item : seq) {
+      validate_strict_int_seq(item, depth + 1);
+    }
+    return;
+  }
+  if (PyObject *raw_dt = PyObject_GetAttrString(h.ptr(), "dtype")) {
+    nb::object dt = nb::steal<nb::object>(raw_dt);
+    if (PyObject *raw_kind = PyObject_GetAttrString(dt.ptr(), "kind")) {
+      nb::object kind_obj = nb::steal<nb::object>(raw_kind);
+      std::string kind;
+      if (!nb::try_cast<std::string>(kind_obj, kind) ||
+          (kind != "i" && kind != "u")) {
+        throw std::invalid_argument("expected integer scalar");
+      }
+      return;
+    }
+    PyErr_Clear();
+  } else {
+    PyErr_Clear();
+  }
+  if (!PyIndex_Check(h.ptr())) {
+    throw std::invalid_argument("expected int32-compatible array or sequence");
+  }
+}
+
 std::vector<int> to_i32_vec(nb::handle h) {
   std::vector<int> out;
   if (h.is_none()) return out;
-  if (nb::try_cast(h, out)) return out;
+  {
+    nb::ndarray<nb::numpy, const int32_t, nb::c_contig> arr;
+    if (nb::try_cast(h, arr, /*convert=*/false)) {
+      out.assign(arr.data(), arr.data() + arr.size());
+      return out;
+    }
+  }
+  validate_strict_int_seq(h);
   auto np = nb::module_::import_("numpy");
+  nb::object raw = np.attr("asarray")(h);
+  if (nb::cast<size_t>(raw.attr("size")) == 0u) {
+    return out;
+  }
+  const std::string kind =
+      nb::cast<std::string>(raw.attr("dtype").attr("kind"));
+  if (kind == "O") {
+    throw std::out_of_range("int32 value out of range");
+  }
+  if (kind != "i" && kind != "u") {
+    throw std::invalid_argument("expected int32-compatible array or sequence");
+  }
+  if (kind == "i") {
+    nb::object arr_obj =
+        np.attr("ascontiguousarray")(raw, nb::arg("dtype") = "int64");
+    nb::ndarray<nb::numpy, const int64_t, nb::c_contig> arr;
+    if (!nb::try_cast(arr_obj, arr, /*convert=*/false)) {
+      throw std::invalid_argument("expected int32-compatible array or sequence");
+    }
+    out.resize(arr.size());
+    const int64_t *p = arr.data();
+    for (size_t i = 0; i < arr.size(); ++i) {
+      if (p[i] < std::numeric_limits<int>::min() ||
+          p[i] > std::numeric_limits<int>::max()) {
+        throw std::out_of_range("int32 value out of range");
+      }
+      out[i] = static_cast<int>(p[i]);
+    }
+    return out;
+  }
   nb::object arr_obj =
-      np.attr("ascontiguousarray")(h, nb::arg("dtype") = "int32");
-  nb::ndarray<nb::numpy, const int32_t, nb::c_contig> arr;
-  if (!nb::try_cast(arr_obj, arr)) {
+      np.attr("ascontiguousarray")(raw, nb::arg("dtype") = "uint64");
+  nb::ndarray<nb::numpy, const uint64_t, nb::c_contig> arr;
+  if (!nb::try_cast(arr_obj, arr, /*convert=*/false)) {
     throw std::invalid_argument("expected int32-compatible array or sequence");
   }
   out.resize(arr.size());
-  for (size_t i = 0; i < arr.size(); ++i) out[i] = static_cast<int>(arr.data()[i]);
+  const uint64_t *p = arr.data();
+  for (size_t i = 0; i < arr.size(); ++i) {
+    if (p[i] > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+      throw std::out_of_range("int32 value out of range");
+    }
+    out[i] = static_cast<int>(p[i]);
+  }
   return out;
 }
 
@@ -109,7 +195,7 @@ const ModelInfo &resolve_model_info(nb::handle name_or_id) {
     return *mi;
   }
   int mid = -1;
-  if (nb::try_cast(name_or_id, mid)) {
+  if (!nb::isinstance<nb::bool_>(name_or_id) && nb::try_cast(name_or_id, mid)) {
     const ModelInfo *mi = ModelRegistry::instance().find_by_id(mid);
     if (mi == nullptr) {
       throw std::invalid_argument("unknown model_id " + std::to_string(mid));
@@ -156,7 +242,7 @@ bool is_neural_ode_model_arg(nb::handle name_or_id) {
     return nb::cast<std::string>(name_or_id) == "NeuralODE";
   }
   int mid = -1;
-  if (nb::try_cast(name_or_id, mid)) {
+  if (!nb::isinstance<nb::bool_>(name_or_id) && nb::try_cast(name_or_id, mid)) {
     return mid == ::tvb::MOD_NEURAL_ODE;
   }
   return false;
@@ -355,7 +441,8 @@ std::vector<int> parse_active_param_indices(
       if (nb::isinstance<nb::str>(item)) {
         out.push_back(resolve_name(nb::cast<std::string>(item)));
       } else {
-        out.push_back(nb::cast<int>(item));
+        auto v = to_i32_vec(nb::make_tuple(item));
+        out.push_back(v.at(0));
       }
     }
     return out;
@@ -590,11 +677,10 @@ void bind_bifurcation_module(nanobind::module_ &parent) {
   m.def(
       "compute_real_eigenvalues",
       [](nb::handle A_h) {
-        auto np = nb::module_::import_("numpy");
-        nb::object arr_obj =
-            np.attr("ascontiguousarray")(A_h, nb::arg("dtype") = "float64");
+        nb::object arr_obj = nb_detail::as_contig_real_fp_array(
+            A_h, "float64", "compute_real_eigenvalues");
         nb::ndarray<nb::numpy, const double, nb::c_contig> arr;
-        if (!nb::try_cast(arr_obj, arr) || arr.ndim() != 2 ||
+        if (!nb::try_cast(arr_obj, arr, /*convert=*/false) || arr.ndim() != 2 ||
             arr.shape(0) != arr.shape(1)) {
           throw std::invalid_argument(
               "compute_real_eigenvalues: expected square 2D float64 matrix");
@@ -1070,7 +1156,11 @@ void bind_bifurcation_module(nanobind::module_ &parent) {
                    },
                    nb::rv_policy::move);
 
-  nb::class_<bifurcation::FixedPoint2D>(m, "FixedPoint2D")
+  nb::class_<bifurcation::FixedPoint2D>(m, "FixedPoint2D",
+                                        "Fixed point on a 2D (or 1D) phase-plane slice. "
+                                        "`eig_real`, `eig_imag`, `stable`, `residual_norm`, and `n_unstable` "
+                                        "refer to the projected slice; `full_eig_real`, `full_eig_imag`, "
+                                        "`full_residual_norm`, and `is_full_equilibrium` refer to the full N-D system.")
       .def_ro("x", &bifurcation::FixedPoint2D::x)
       .def_ro("y", &bifurcation::FixedPoint2D::y)
       .def_ro("classification", &bifurcation::FixedPoint2D::classification)
@@ -1078,7 +1168,11 @@ void bind_bifurcation_module(nanobind::module_ &parent) {
       .def_ro("eig_imag", &bifurcation::FixedPoint2D::eig_imag)
       .def_ro("stable", &bifurcation::FixedPoint2D::stable)
       .def_ro("residual_norm", &bifurcation::FixedPoint2D::residual_norm)
-      .def_ro("n_unstable", &bifurcation::FixedPoint2D::n_unstable);
+      .def_ro("n_unstable", &bifurcation::FixedPoint2D::n_unstable)
+      .def_ro("full_eig_real", &bifurcation::FixedPoint2D::full_eig_real)
+      .def_ro("full_eig_imag", &bifurcation::FixedPoint2D::full_eig_imag)
+      .def_ro("full_residual_norm", &bifurcation::FixedPoint2D::full_residual_norm)
+      .def_ro("is_full_equilibrium", &bifurcation::FixedPoint2D::is_full_equilibrium);
 
   m.def(
       "evaluate_vector_field_2d",
@@ -1113,7 +1207,11 @@ void bind_bifurcation_module(nanobind::module_ &parent) {
       nb::arg("n_seed_y") = 6, nb::arg("tol") = 1e-8, nb::arg("max_iter") = 40,
       nb::arg("params") = nb::none(), nb::arg("coupling") = nb::none(),
       nb::arg("local_coupling") = nb::none(), nb::arg("nu") = 1500,
-      nb::arg("nv") = 1500, nb::arg("neural_ode") = nb::none());
+      nb::arg("nv") = 1500, nb::arg("neural_ode") = nb::none(),
+      "Find fixed points on the 2D (or 1D) projected phase-plane slice. "
+      "Returned `FixedPoint2D.eig_real`/`eig_imag`/`stable`/`residual_norm`/`n_unstable` "
+      "report projected slice stability, while `full_eig_real`/`full_eig_imag`/"
+      "`full_residual_norm`/`is_full_equilibrium` report full N-D Jacobian eigenvalues and residual.");
 }
 
 }  // namespace tvb::ir

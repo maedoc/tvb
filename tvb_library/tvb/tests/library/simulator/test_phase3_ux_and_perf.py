@@ -446,19 +446,27 @@ def test_exprvm_time_dependent_adjoint_grad():
 def test_pcist_uniform_grid_bit_exact_and_fast():
     import time
     rng = np.random.default_rng(77)
-    eeg = rng.normal(size=(800, 32)).astype(np.float64)
+    eeg_noise = rng.normal(size=(800, 32)).astype(np.float64)
     base = np.arange(800) < 280
     resp = (np.arange(800) >= 280) & (np.arange(800) < 440)
+    assert complexity.compute_pcist(eeg_noise, base, resp, max_var=0.99, min_snr=1.1, k=1.2, n_steps=40) == 0.0
+
+    # Inject a deterministic multi-mode evoked response so _transition_curve runs on non-empty components.
+    eeg = eeg_noise.copy()
+    t_r = np.linspace(0.0, 12.0, int(resp.sum()))
+    for m in range(4):
+        eeg[resp, 2 * m : 2 * m + 2] += 8.0 * np.sin((m + 1) * 1.1 * t_r)[:, None]
     t0 = time.perf_counter()
     got = complexity.compute_pcist(eeg, base, resp, max_var=0.99, min_snr=1.1, k=1.2, n_steps=40)
     dt_ms = (time.perf_counter() - t0) * 1e3
 
     # Exact reference using np.searchsorted
-    t_b, t_r = np.flatnonzero(base), np.flatnonzero(resp)
-    comps = complexity._pcist_select_components(eeg.T, t_b, t_r, 0.99, 1.1)
+    t_b, t_r_idx = np.flatnonzero(base), np.flatnonzero(resp)
+    comps = complexity._pcist_select_components(eeg.T, t_b, t_r_idx, 0.99, 1.1)
+    assert comps.shape[0] > 0
     ref = 0.0
     for c in comps:
-        sb, sr = c[t_b], c[t_r]
+        sb, sr = c[t_b], c[t_r_idx]
         max_d = max(float(np.ptp(sb)), float(np.ptp(sr)), 1e-12)
         eg = np.linspace(0.0, max_d, 40)
         def _tc(seg):
@@ -468,7 +476,8 @@ def test_pcist_uniform_grid_bit_exact_and_fast():
             il = np.searchsorted(eg, lo, side="left")
             ih = np.searchsorted(eg, hi, side="left")
             return np.cumsum(np.bincount(il, minlength=41) - np.bincount(ih, minlength=41))[:40] / float(seg.size ** 2)
-        ref += float(max(0.0, np.max((_tc(sr) - 1.2 * _tc(sb)) * t_r.size)))
+        ref += float(max(0.0, np.max((_tc(sr) - 1.2 * _tc(sb)) * t_r_idx.size)))
+    assert got > 0.0
     np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-13)
     assert dt_ms < 50.0
 

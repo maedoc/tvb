@@ -600,8 +600,10 @@ void bind_models(nanobind::module_ &m_ir) {
         return nb::ndarray<nb::numpy, float, nb::shape<-1, -1, -1>>(
             dx, {n_svar_s, n_node_s, n_modes_s}, owner);
       },
-      nb::arg("model_id"), nb::arg("x"), nb::arg("c"), nb::arg("params"),
-      nb::arg("derived") = nb::none(), nb::arg("lc") = nb::none(),
+      nb::arg("model_id"), nb::arg("x").noconvert(), nb::arg("c").noconvert(),
+      nb::arg("params").noconvert(),
+      nb::arg("derived").noconvert() = nb::none(),
+      nb::arg("lc").noconvert() = nb::none(),
       nb::arg("t_ms") = 0.0);
 
   // -------------------------------------------------------------------------

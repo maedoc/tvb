@@ -169,7 +169,9 @@ class BaseHistory(StaticAttr):
         ax = (2, 0, 1, 3)
         pooled = numpy.zeros((nt, ns, n_reg, nm))
         backend.add_at(pooled.transpose(ax), region_mapping, arr.transpose(ax))
-        pooled /= numpy.bincount(region_mapping).reshape((-1, 1))
+        counts = numpy.bincount(region_mapping, minlength=n_reg).astype(pooled.dtype, copy=False)
+        safe = numpy.where(counts > 0, counts, 1.0)
+        pooled /= safe.reshape((-1, 1))
         return pooled
 
 

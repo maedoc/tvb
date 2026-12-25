@@ -153,7 +153,7 @@ fn main(
         }
         var g: fp64 = FP64_ONE;
         if (nsig_mode != 0u) {
-          g = fp64_sqrt(fp64_mul(FP64_TWO, fp64_from_float(ns_v)));
+          g = fp64_sqrt(fp64_mul(FP64_TWO, fp64_from_float(max(ns_v, 0.0))));
         }
         if (pc.u2 != 0xFFFFFFFFu) {
           g = fp64_mul(g, fp64_from_float(mf_f32(pc.u2 + row)));

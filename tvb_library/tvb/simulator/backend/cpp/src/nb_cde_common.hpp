@@ -74,6 +74,24 @@ nb::ndarray<nb::numpy, T> vec_to_ndarray(const std::vector<T> &vec,
   return arr;
 }
 
+inline nb::object as_contig_real_fp_array(nb::handle h, const char *dt,
+                                          const char *ctx) {
+  if (nb::isinstance<nb::bool_>(h) || nb::isinstance<nb::str>(h) ||
+      nb::isinstance<nb::bytes>(h) || nb::isinstance<nb::bytearray>(h)) {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": expected real numeric array or sequence");
+  }
+  auto np = nb::module_::import_("numpy");
+  nb::object raw = np.attr("asarray")(h);
+  const std::string kind =
+      nb::cast<std::string>(raw.attr("dtype").attr("kind"));
+  if (kind != "i" && kind != "u" && kind != "f") {
+    throw std::invalid_argument(std::string(ctx) +
+                                ": expected real numeric array or sequence");
+  }
+  return np.attr("ascontiguousarray")(raw, nb::arg("dtype") = dt);
+}
+
 template <typename T>
 std::vector<T> extract_fp_array(nb::handle h, std::vector<size_t> &shape_out) {
   shape_out.clear();
@@ -82,7 +100,7 @@ std::vector<T> extract_fp_array(nb::handle h, std::vector<size_t> &shape_out) {
 
   {
     nb::ndarray<nb::numpy, const T, nb::c_contig> arr;
-    if (nb::try_cast(h, arr)) {
+    if (nb::try_cast(h, arr, /*convert=*/false)) {
       shape_out.resize(arr.ndim());
       for (size_t d = 0; d < arr.ndim(); ++d) shape_out[d] = arr.shape(d);
       out.assign(arr.data(), arr.data() + arr.size());
@@ -92,7 +110,7 @@ std::vector<T> extract_fp_array(nb::handle h, std::vector<size_t> &shape_out) {
   {
     using OtherFP = std::conditional_t<std::is_same_v<T, float>, double, float>;
     nb::ndarray<nb::numpy, const OtherFP, nb::c_contig> arr;
-    if (nb::try_cast(h, arr)) {
+    if (nb::try_cast(h, arr, /*convert=*/false)) {
       shape_out.resize(arr.ndim());
       for (size_t d = 0; d < arr.ndim(); ++d) shape_out[d] = arr.shape(d);
       out.resize(arr.size());
@@ -102,11 +120,10 @@ std::vector<T> extract_fp_array(nb::handle h, std::vector<size_t> &shape_out) {
     }
   }
 
-  auto np = nb::module_::import_("numpy");
   const char *dt = std::is_same_v<T, double> ? "float64" : "float32";
-  nb::object arr_obj = np.attr("ascontiguousarray")(h, nb::arg("dtype") = dt);
+  nb::object arr_obj = as_contig_real_fp_array(h, dt, "extract_fp_array");
   nb::ndarray<nb::numpy, const T, nb::c_contig> arr;
-  if (!nb::try_cast(arr_obj, arr)) {
+  if (!nb::try_cast(arr_obj, arr, /*convert=*/false)) {
     throw std::invalid_argument("expected numeric array or sequence");
   }
   shape_out.resize(arr.ndim());
@@ -289,6 +306,26 @@ inline std::vector<float> extract_f32_or_u32_bits(nb::handle h) {
   {
     nb::ndarray<nb::numpy, const uint32_t, nb::c_contig> arr;
     if (nb::try_cast(h, arr, /*convert=*/false)) {
+      std::vector<float> out(arr.size());
+      if (!out.empty()) {
+        std::memcpy(out.data(), arr.data(), out.size() * sizeof(float));
+      }
+      return out;
+    }
+  }
+  if (nb::ndarray_check(h)) {
+    nb::object dt_obj = nb::borrow<nb::object>(h).attr("dtype");
+    const std::string kind = nb::cast<std::string>(dt_obj.attr("kind"));
+    const size_t itemsize = nb::cast<size_t>(dt_obj.attr("itemsize"));
+    if (kind == "u" && itemsize == 4u) {
+      auto np = nb::module_::import_("numpy");
+      nb::object arr_obj =
+          np.attr("ascontiguousarray")(h, nb::arg("dtype") = "uint32");
+      nb::ndarray<nb::numpy, const uint32_t, nb::c_contig> arr;
+      if (!nb::try_cast(arr_obj, arr, /*convert=*/false)) {
+        throw std::invalid_argument(
+            "extract_f32_or_u32_bits: expected uint32 array");
+      }
       std::vector<float> out(arr.size());
       if (!out.empty()) {
         std::memcpy(out.data(), arr.data(), out.size() * sizeof(float));

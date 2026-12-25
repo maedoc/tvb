@@ -63,7 +63,12 @@ def compute_diffusion_map(
     alpha: float = 0.5,
     t_diff: float = 0.5,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute diffusion-map embedding and non-trivial eigenvalues from a matrix."""
+    """Compute diffusion-map embedding and non-trivial eigenvalues from a matrix.
+
+    Note: defaults to ``t_diff=0.5`` (scaling eigenvectors by ``lambda^0.5``), whereas
+    Park et al. (2021) Materials & Methods specifies ``alpha=0.5, t=0`` (BrainSpace
+    multi-scale weighting ``lambda / (1 - lambda)``).
+    """
     aff = normalized_angle_affinity(mat)
     deg = np.maximum(aff.sum(axis=1), 1e-12)
     scale = np.power(deg, alpha)
@@ -352,7 +357,7 @@ def plot_empirical_manifold(
     ax.axvline(0.0, color="k", lw=0.8)
     ax.set_yticks(y_pos)
     ax.set_yticklabels(SUBCORTEX_LABELS, fontsize=8)
-    ax.set_xlabel("Subcortical-weighted manifold score")
+    ax.set_xlabel("Subcortical-weighted manifold score (3-axis mean)")
     ax.set_title("Cortico-Subcortical Manifold (SC_sctx; Acc=0 in data.mat)")
     ax.invert_yaxis()
 
@@ -419,10 +424,11 @@ def plot_adolescent_expansion_and_tvb(
     ax.plot(stages_lyap, scfc_lyap_hi, "-", color="#c84630", lw=2.0, label="Lyapunov: high-ecc")
     ax.plot(st_b, scfc_bold_lo, "o", color="#2b5c8f", ms=7, label="TVB BOLD: low-ecc")
     ax.plot(st_b, scfc_bold_hi, "s", color="#c84630", ms=7, label="TVB BOLD: high-ecc")
+    ax.set_ylim(0.20, 0.47)
     ax.set_xlabel("Adolescent maturation stage (0=early → 1=late)")
     ax.set_ylabel("Node SC–FC Spearman coupling")
     ax.set_title("SC–FC (inverted by SC_deg–ecc r=+0.42 in scaffold)")
-    ax.legend(fontsize=8)
+    ax.legend(fontsize=7.6, ncol=2, loc="lower center", frameon=True)
 
     ax = axes[1, 1]
     vmax = max(float(np.quantile(np.abs(fc_diff_ord), 0.98)), 1e-3)

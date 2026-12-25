@@ -132,11 +132,11 @@ fn main(
       if (op == 2u) {
         xi_v = xv + dt * (sim_f32(dx_base + elem) + sd) + nz;
       } else if (op == 4u) {
-        xi_v = xv + 0.5 * dt * sim_f32(dx_base + elem);
+        xi_v = xv + 0.5 * dt * (sim_f32(dx_base + elem) + sd);
       } else if (op == 5u) {
-        xi_v = xv + 0.5 * dt * sim_f32(k2_base + elem);
+        xi_v = xv + 0.5 * dt * (sim_f32(k2_base + elem) + sd);
       } else if (op == 6u) {
-        xi_v = xv + dt * sim_f32(k3_base + elem);
+        xi_v = xv + dt * (sim_f32(k3_base + elem) + sd);
       } else {  // op == 10u (Identity PerStage stage 1)
         xi_v = sim_f32(dx_base + elem) + nz + sd;
       }

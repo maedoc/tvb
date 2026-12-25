@@ -62,7 +62,7 @@ inline void eval_hpd_row(std::vector<double> &lp_draws, double lp_true,
     }
   }
   if (has_nan) {
-    for (int l = 0; l < n_lvls; ++l) out_inside[l] = 0u;
+    for (int l = 0; l < n_lvls; ++l) out_inside[l] = 2u;
     return;
   }
   std::sort(lp_draws.begin(), lp_draws.end());
@@ -97,6 +97,20 @@ inline void eval_hpd_row(std::vector<double> &lp_draws, double lp_true,
     }
     out_inside[l] = (lp_true >= thresh) ? 1u : 0u;
   }
+}
+
+inline int64_t sbc_tie_offset(int64_t eq, uint64_t row_seed, int d) {
+  if (eq <= 0) return 0;
+  const uint64_t range = static_cast<uint64_t>(eq) + 1ull;
+  const uint64_t k = tvb::philox4x32_sweep_key(
+      row_seed ^ 0x5342435449454252ull, static_cast<uint64_t>(d) + 1ull);
+  const uint64_t thresh = (uint64_t{0} - range) % range;
+  uint64_t r = k;
+  uint64_t step = 0ull;
+  while (r < thresh) {
+    r = tvb::philox4x32_sweep_key(k, ++step);
+  }
+  return static_cast<int64_t>(r % range);
 }
 
 }  // namespace infer_detail
@@ -1444,11 +1458,33 @@ inline std::vector<int64_t> sbc_ranks_parallel(
                      override_bias, override_bias_heads);
     const double *th_i = theta_true + static_cast<size_t>(i) * D;
     int64_t *r_i = ranks.data() + static_cast<size_t>(i) * D;
+    std::vector<int64_t> eq_cnt(static_cast<size_t>(D), 0);
+    std::vector<uint8_t> has_nan(static_cast<size_t>(D), 0u);
+    for (int d = 0; d < D; ++d) {
+      if (std::isnan(th_i[d])) has_nan[static_cast<size_t>(d)] = 1u;
+    }
     for (int64_t s = 0; s < n_posterior_samples; ++s) {
       const double *ds = draws.data() + static_cast<size_t>(s) * D;
       for (int d = 0; d < D; ++d) {
-        if (ds[d] < th_i[d]) ++r_i[d];
+        if (has_nan[static_cast<size_t>(d)]) continue;
+        if (std::isnan(ds[d])) {
+          has_nan[static_cast<size_t>(d)] = 1u;
+          continue;
+        }
+        if (ds[d] < th_i[d]) {
+          ++r_i[d];
+        } else if (ds[d] == th_i[d]) {
+          ++eq_cnt[static_cast<size_t>(d)];
+        }
       }
+    }
+    for (int d = 0; d < D; ++d) {
+      if (has_nan[static_cast<size_t>(d)]) {
+        r_i[d] = -1;
+        continue;
+      }
+      const int64_t eq = eq_cnt[static_cast<size_t>(d)];
+      if (eq > 0) r_i[d] += infer_detail::sbc_tie_offset(eq, row_seed, d);
     }
   });
   return ranks;
@@ -1470,6 +1506,21 @@ inline std::vector<double> central_coverage_from_ranks(
       ranks == nullptr || levels == nullptr) {
     throw std::invalid_argument("central_coverage_from_ranks: invalid inputs");
   }
+  for (int l = 0; l < n_levels; ++l) {
+    if (!(std::isfinite(levels[l]) && levels[l] > 0.0 && levels[l] < 1.0)) {
+      throw std::invalid_argument(
+          "central_coverage_from_ranks: levels must be finite and in (0, 1)");
+    }
+  }
+  for (int64_t i = 0; i < n_cal; ++i) {
+    for (int d = 0; d < dim; ++d) {
+      const int64_t rk = ranks[static_cast<size_t>(i) * dim + d];
+      if (rk < -1 || rk > n_posterior_samples) {
+        throw std::invalid_argument(
+            "central_coverage_from_ranks: ranks must be in [-1, n_posterior_samples]");
+      }
+    }
+  }
   std::vector<double> out(cde::serde_detail::checked_mul(
       static_cast<size_t>(n_levels), static_cast<size_t>(dim),
       "central_coverage_from_ranks: out"), 0.0);
@@ -1478,15 +1529,17 @@ inline std::vector<double> central_coverage_from_ranks(
     const double half_lvl = 0.5 * levels[l];
     for (int d = 0; d < dim; ++d) {
       int64_t cnt = 0;
+      int64_t valid = 0;
       for (int64_t i = 0; i < n_cal; ++i) {
-        const double q =
-            (static_cast<double>(ranks[static_cast<size_t>(i) * dim + d]) +
-             0.5) /
-            denom;
+        const int64_t rk = ranks[static_cast<size_t>(i) * dim + d];
+        if (rk < 0) continue;
+        ++valid;
+        const double q = (static_cast<double>(rk) + 0.5) / denom;
         if (std::fabs(q - 0.5) <= half_lvl) ++cnt;
       }
       out[static_cast<size_t>(l) * dim + d] =
-          static_cast<double>(cnt) / static_cast<double>(n_cal);
+          (valid > 0) ? (static_cast<double>(cnt) / static_cast<double>(valid))
+                      : std::numeric_limits<double>::quiet_NaN();
     }
   }
   return out;
@@ -1511,18 +1564,49 @@ inline std::vector<double> central_coverage(const double *samples,
       samples == nullptr || theta_true == nullptr || levels == nullptr) {
     throw std::invalid_argument("central_coverage: invalid inputs");
   }
+  for (int l = 0; l < n_levels; ++l) {
+    if (!(std::isfinite(levels[l]) && levels[l] > 0.0 && levels[l] < 1.0)) {
+      throw std::invalid_argument(
+          "central_coverage: levels must be finite and in (0, 1)");
+    }
+  }
   std::vector<int64_t> ranks(cde::serde_detail::checked_mul(
       static_cast<size_t>(n_cal), static_cast<size_t>(dim),
       "central_coverage: ranks"), 0);
+  std::vector<int64_t> eq_cnt(static_cast<size_t>(dim), 0);
+  std::vector<uint8_t> has_nan(static_cast<size_t>(dim), 0u);
   for (int64_t i = 0; i < n_cal; ++i) {
     const double *th_i = theta_true + static_cast<size_t>(i) * dim;
     int64_t *r_i = ranks.data() + static_cast<size_t>(i) * dim;
+    std::fill(eq_cnt.begin(), eq_cnt.end(), 0);
+    for (int d = 0; d < dim; ++d) {
+      has_nan[static_cast<size_t>(d)] = std::isnan(th_i[d]) ? 1u : 0u;
+    }
     for (int64_t s = 0; s < n_samples; ++s) {
       const double *ds =
           samples + (static_cast<size_t>(i) * n_samples + s) * dim;
       for (int d = 0; d < dim; ++d) {
-        if (ds[d] < th_i[d]) ++r_i[d];
+        if (has_nan[static_cast<size_t>(d)]) continue;
+        if (std::isnan(ds[d])) {
+          has_nan[static_cast<size_t>(d)] = 1u;
+          continue;
+        }
+        if (ds[d] < th_i[d]) {
+          ++r_i[d];
+        } else if (ds[d] == th_i[d]) {
+          ++eq_cnt[static_cast<size_t>(d)];
+        }
       }
+    }
+    const uint64_t row_seed = tvb::philox4x32_sweep_key(
+        0x43454E54434F5631ull, static_cast<uint64_t>(i) + 1ull);
+    for (int d = 0; d < dim; ++d) {
+      if (has_nan[static_cast<size_t>(d)]) {
+        r_i[d] = -1;
+        continue;
+      }
+      const int64_t eq = eq_cnt[static_cast<size_t>(d)];
+      if (eq > 0) r_i[d] += infer_detail::sbc_tie_offset(eq, row_seed, d);
     }
   }
   return central_coverage_from_ranks(ranks.data(), n_cal, dim, n_samples,
@@ -1578,6 +1662,27 @@ inline std::vector<double> hpd_coverage_parallel(
   infer_detail::parallel_for_index(n_cal, n_threads, [&](int64_t i) {
     const double *xi = (F > 0) ? (x_obs + static_cast<size_t>(i) * F) : nullptr;
     const double *th_i = theta_true + static_cast<size_t>(i) * D;
+    uint8_t *row_in =
+        inside.data() + static_cast<size_t>(i) * static_cast<size_t>(n_levels);
+    bool input_has_nan = false;
+    for (int d = 0; d < D; ++d) {
+      if (std::isnan(th_i[d])) {
+        input_has_nan = true;
+        break;
+      }
+    }
+    if (!input_has_nan && xi != nullptr) {
+      for (int f = 0; f < F; ++f) {
+        if (std::isnan(xi[f])) {
+          input_has_nan = true;
+          break;
+        }
+      }
+    }
+    if (input_has_nan) {
+      for (int l = 0; l < n_levels; ++l) row_in[l] = 2u;
+      return;
+    }
     std::vector<double> draws(draw_sz);
     const uint64_t row_seed =
         tvb::philox4x32_sweep_key(seed, static_cast<uint64_t>(i) + 100001ull);
@@ -1591,22 +1696,24 @@ inline std::vector<double> hpd_coverage_parallel(
     posterior.log_prob(th_i, xi, 1, true, &lp_true,
                        override_bias, override_bias_heads);
 
-    infer_detail::eval_hpd_row(
-        lp_draws, lp_true, levels, n_levels,
-        inside.data() + static_cast<size_t>(i) * static_cast<size_t>(n_levels));
+    infer_detail::eval_hpd_row(lp_draws, lp_true, levels, n_levels, row_in);
   });
 
   std::vector<double> cov(static_cast<size_t>(n_levels), 0.0);
   for (int l = 0; l < n_levels; ++l) {
     int64_t cnt = 0;
+    int64_t valid = 0;
     for (int64_t i = 0; i < n_cal; ++i) {
-      if (inside[static_cast<size_t>(i) * static_cast<size_t>(n_levels) +
-                 static_cast<size_t>(l)] != 0u) {
-        ++cnt;
-      }
+      const uint8_t flag =
+          inside[static_cast<size_t>(i) * static_cast<size_t>(n_levels) +
+                 static_cast<size_t>(l)];
+      if (flag == 2u) continue;
+      ++valid;
+      if (flag == 1u) ++cnt;
     }
     cov[static_cast<size_t>(l)] =
-        static_cast<double>(cnt) / static_cast<double>(n_cal);
+        (valid > 0) ? (static_cast<double>(cnt) / static_cast<double>(valid))
+                    : std::numeric_limits<double>::quiet_NaN();
   }
   return cov;
 }
@@ -1706,11 +1813,33 @@ inline CalibrationCoreResult evaluate_calibration_core(
                      override_bias, override_bias_heads);
 
     int64_t *r_i = res.sbc_ranks.data() + static_cast<size_t>(i) * D;
+    std::vector<int64_t> eq_cnt(static_cast<size_t>(D), 0);
+    std::vector<uint8_t> has_nan(static_cast<size_t>(D), 0u);
+    for (int d = 0; d < D; ++d) {
+      if (std::isnan(th_i[d])) has_nan[static_cast<size_t>(d)] = 1u;
+    }
     for (int64_t s = 0; s < n_samples; ++s) {
       const double *ds = draws.data() + static_cast<size_t>(s) * D;
       for (int d = 0; d < D; ++d) {
-        if (ds[d] < th_i[d]) ++r_i[d];
+        if (has_nan[static_cast<size_t>(d)]) continue;
+        if (std::isnan(ds[d])) {
+          has_nan[static_cast<size_t>(d)] = 1u;
+          continue;
+        }
+        if (ds[d] < th_i[d]) {
+          ++r_i[d];
+        } else if (ds[d] == th_i[d]) {
+          ++eq_cnt[static_cast<size_t>(d)];
+        }
       }
+    }
+    for (int d = 0; d < D; ++d) {
+      if (has_nan[static_cast<size_t>(d)]) {
+        r_i[d] = -1;
+        continue;
+      }
+      const int64_t eq = eq_cnt[static_cast<size_t>(d)];
+      if (eq > 0) r_i[d] += infer_detail::sbc_tie_offset(eq, row_seed, d);
     }
 
     for (int d = 0; d < D; ++d) {
@@ -1725,21 +1854,40 @@ inline CalibrationCoreResult evaluate_calibration_core(
         var_acc += dv * dv;
       }
       const double var_post = var_acc * inv_s;
-      const double std_post = std::max(1e-12, std::sqrt(var_post));
+      const double std_post = std::max(1e-30, std::sqrt(var_post));
       const double pstd = (prior_std[d] > 0.0) ? prior_std[d] : 1.0;
       const size_t out_idx = static_cast<size_t>(i) * D + d;
       res.shrinkage[out_idx] = 1.0 - var_post / (pstd * pstd);
       res.zscore[out_idx] = (mean - th_i[d]) / std_post;
     }
 
+    uint8_t *row_in =
+        inside.data() + static_cast<size_t>(i) * static_cast<size_t>(n_levels);
+    bool input_has_nan = false;
+    for (int d = 0; d < D; ++d) {
+      if (has_nan[static_cast<size_t>(d)] || std::isnan(th_i[d])) {
+        input_has_nan = true;
+        break;
+      }
+    }
+    if (!input_has_nan && xi != nullptr) {
+      for (int f = 0; f < F; ++f) {
+        if (std::isnan(xi[f])) {
+          input_has_nan = true;
+          break;
+        }
+      }
+    }
+    if (input_has_nan) {
+      for (int l = 0; l < n_levels; ++l) row_in[l] = 2u;
+      return;
+    }
     std::vector<double> lp_draws(static_cast<size_t>(n_samples));
     posterior.log_prob(draws.data(), xi, n_samples, true, lp_draws.data(),
                        override_bias, override_bias_heads);
     double lp_true = 0.0;
     posterior.log_prob(th_i, xi, 1, true, &lp_true,
                        override_bias, override_bias_heads);
-    uint8_t *row_in =
-        inside.data() + static_cast<size_t>(i) * static_cast<size_t>(n_levels);
     infer_detail::eval_hpd_row(lp_draws, lp_true, levels, n_levels, row_in);
   });
 
@@ -1748,14 +1896,18 @@ inline CalibrationCoreResult evaluate_calibration_core(
   res.hpd_coverage.assign(static_cast<size_t>(n_levels), 0.0);
   for (int l = 0; l < n_levels; ++l) {
     int64_t cnt = 0;
+    int64_t valid = 0;
     for (int64_t i = 0; i < n_cal; ++i) {
-      if (inside[static_cast<size_t>(i) * static_cast<size_t>(n_levels) +
-                 static_cast<size_t>(l)] != 0u) {
-        ++cnt;
-      }
+      const uint8_t flag =
+          inside[static_cast<size_t>(i) * static_cast<size_t>(n_levels) +
+                 static_cast<size_t>(l)];
+      if (flag == 2u) continue;
+      ++valid;
+      if (flag == 1u) ++cnt;
     }
     res.hpd_coverage[static_cast<size_t>(l)] =
-        static_cast<double>(cnt) / static_cast<double>(n_cal);
+        (valid > 0) ? (static_cast<double>(cnt) / static_cast<double>(valid))
+                    : std::numeric_limits<double>::quiet_NaN();
   }
   return res;
 }
@@ -1806,7 +1958,7 @@ inline void shrinkage_zscore(const double *samples, const double *theta_true,
         var_acc += dv * dv;
       }
       const double var_post = var_acc * inv_s;
-      const double std_post = std::max(1e-12, std::sqrt(var_post));
+      const double std_post = std::max(1e-30, std::sqrt(var_post));
       const double pstd = (prior_std[d] > 0.0) ? prior_std[d] : 1.0;
       const size_t out_idx = static_cast<size_t>(i) * dim + d;
       out_shrinkage[out_idx] = 1.0 - var_post / (pstd * pstd);

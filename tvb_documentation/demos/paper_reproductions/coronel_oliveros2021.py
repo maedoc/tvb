@@ -212,8 +212,14 @@ def extract_eeg_and_bold(
     return v_pyr[cut_e:], bold[cut_b:]
 
 
-def compute_pos_sfc(bold_tn: np.ndarray, fs_hz: float = 1.0, band: Tuple[float, float] = (0.02, 0.15)) -> np.ndarray:
-    """Bandpass BOLD and return positive-weighted static FC matrix (diagonal zeroed)."""
+def compute_pos_sfc(
+    bold_tn: np.ndarray,
+    fs_hz: float = 1.0,
+    band: Tuple[float, float] = (0.02, 0.15),
+    flatline_std: float = 1e-4,
+) -> np.ndarray:
+    """Bandpass BOLD and return positive-weighted static FC matrix (diagonal & flatlines zeroed)."""
+    flatline = np.std(bold_tn, axis=0) < flatline_std
     nyq = 0.5 * fs_hz
     lo, hi = max(0.01, band[0]), min(band[1], 0.48 * fs_hz)
     if lo < hi and bold_tn.shape[0] > 18:
@@ -225,6 +231,9 @@ def compute_pos_sfc(bold_tn: np.ndarray, fs_hz: float = 1.0, band: Tuple[float, 
         fc = np.corrcoef(sig.T)
     fc = np.nan_to_num(fc, nan=0.0)
     fc = np.clip(fc, 0.0, 1.0)
+    if np.any(flatline):
+        fc[flatline, :] = 0.0
+        fc[:, flatline] = 0.0
     np.fill_diagonal(fc, 0.0)
     return fc
 
@@ -329,9 +338,15 @@ def compute_clarkson_fcd(
     bold_tn: np.ndarray,
     win_s: int = 16,
     step_s: int = 2,
+    flatline_std: float = 1e-4,
 ) -> Tuple[np.ndarray, float, float]:
-    """Compute FCD matrix via Clarkson angular distance (Eq. 16), var(FCD), and d_typ."""
+    """Compute FCD matrix via Clarkson angular distance (Eq. 16), var(FCD), and d_typ.
+
+    Nodes with post-burn-in BOLD std below ``flatline_std`` are zeroed in each window FC
+    to suppress shared Balloon–Windkessel cold-start transient correlations.
+    """
     n_t, n_reg = bold_tn.shape
+    flatline = np.std(bold_tn, axis=0) < flatline_std
     iu_fc = np.triu_indices(n_reg, k=1)
     vecs = []
     for start in range(0, n_t - win_s + 1, step_s):
@@ -339,12 +354,18 @@ def compute_clarkson_fcd(
         with np.errstate(invalid="ignore", divide="ignore"):
             fc = np.corrcoef(seg.T)
         fc = np.clip(np.nan_to_num(fc, nan=0.0), 0.0, 1.0)
+        if np.any(flatline):
+            fc[flatline, :] = 0.0
+            fc[:, flatline] = 0.0
+        np.fill_diagonal(fc, 0.0)
         v = fc[iu_fc]
         norm = float(np.linalg.norm(v))
         vecs.append(v / norm if norm > 1e-12 else np.zeros_like(v))
     if len(vecs) < 4:
         return np.zeros((1, 1), dtype=np.float64), 0.0, 0.0
     u = np.asarray(vecs, dtype=np.float64)
+    if float(np.max(np.linalg.norm(u, axis=1))) <= 1e-12:
+        return np.zeros((len(vecs), len(vecs)), dtype=np.float64), 0.0, 0.0
     # Clarkson angular distance: (1/sqrt(2)) * ||u_i - u_j||_2 = sqrt(max(0, 1 - u_i . u_j))
     dots = np.clip(u @ u.T, -1.0, 1.0)
     fcd = np.sqrt(np.maximum(0.0, 1.0 - dots))
@@ -502,10 +523,27 @@ def plot_figs67_fcd(
     fig.colorbar(im_d, ax=axes[1, 1], shrink=0.82)
 
     ri = len(r0_vals) - 1
-    axes[1, 2].plot(alpha_vals, res_b04["var_fcd"].reshape(shape)[ri], "o-", color="#1f77b4", label="var(FCD)")
-    axes[1, 2].plot(alpha_vals, res_b04["d_typ"].reshape(shape)[ri], "s-", color="#d62728", label="d_typ")
-    axes[1, 2].set_title(f"C  α-Slice at r₀ = {r0_vals[ri]:.2f} mV⁻¹", fontweight="bold")
-    axes[1, 2].set_xlabel("Excitatory gain α"); axes[1, 2].legend(frameon=False); axes[1, 2].grid(alpha=0.25)
+    ax_c = axes[1, 2]
+    l1 = ax_c.plot(alpha_vals, res_b04["var_fcd"].reshape(shape)[ri], "o-", color="#1f77b4", label="var(FCD)")
+    ax_c.set_xlabel("Excitatory gain α")
+    ax_c.set_ylabel("var(FCD)", color="#1f77b4")
+    ax_c.tick_params(axis="y", labelcolor="#1f77b4")
+    ax_c2 = ax_c.twinx()
+    l2 = ax_c2.plot(alpha_vals, res_b04["d_typ"].reshape(shape)[ri], "s-", color="#d62728", label="d_typ")
+    ax_c2.set_ylabel("d_typ", color="#d62728")
+    ax_c2.tick_params(axis="y", labelcolor="#d62728")
+    ax_c.set_title(f"C  α-Slice at r₀ = {r0_vals[ri]:.2f} mV⁻¹", fontweight="bold", pad=22)
+    lines = l1 + l2
+    ax_c.legend(
+        lines,
+        [ln.get_label() for ln in lines],
+        frameon=False,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.01),
+        ncol=2,
+        fontsize=8.5,
+    )
+    ax_c.grid(alpha=0.25)
     fig.suptitle("Coronel-Oliveros et al. (2021) Figs. 6–7 — Clarkson-Distance FCD Dynamics", fontsize=12, fontweight="bold")
     fig.tight_layout(rect=[0, 0, 1, 0.94])
     return fig

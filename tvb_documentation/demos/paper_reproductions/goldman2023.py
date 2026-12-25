@@ -282,16 +282,20 @@ def _ignition_latencies(
     e_evoked: np.ndarray,
     e_unstim: np.ndarray,
     onset_ms: float = 600.0,
-    abs_thr_hz: float = 0.01,
+    z_thr: float = 4.0,
+    min_hz: float = 0.05,
 ) -> np.ndarray:
-    """Per-region causal ignition latency vs. matched-seed unstimulated baseline (|ΔE| > thr)."""
+    """Per-region causal ignition latency vs. matched-seed baseline (|ΔE| > max(z_thr * pre_stim_sd, min_hz))."""
+    base = t_ms < onset_ms
     resp = (t_ms >= onset_ms) & (t_ms <= onset_ms + 300.0)
+    pre_sd = np.std(e_unstim[base], axis=0) if np.any(base) else np.zeros(e_evoked.shape[1], dtype=np.float64)
+    thr = np.maximum(float(z_thr) * pre_sd, float(min_hz))
     diff = np.abs(e_evoked - e_unstim)
     lats = np.full(e_evoked.shape[1], np.nan, dtype=np.float64)
     t_r = t_ms[resp] - onset_ms
     d_r = diff[resp]
     for r in range(e_evoked.shape[1]):
-        hits = np.where(d_r[:, r] > abs_thr_hz)[0]
+        hits = np.where(d_r[:, r] > thr[r])[0]
         if len(hits) > 0:
             lats[r] = float(t_r[hits[0]])
     return lats

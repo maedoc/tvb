@@ -938,9 +938,9 @@ def test_rk4_stimulus_final_assembly_parity():
     dt_rk = 0.1
     n_steps = 25
 
-    # Part A: Analytic 1-step check on uncoupled Linear(gamma=-2.0), X0=0, constant S=10.
-    # If stimulus is ONLY at final assembly: k1=k2=k3=k4=0 => X1 = dt * S = 1.0 exactly.
-    # If stimulus leaked into i1..i3, k2 = -2 * (0.5*dt*S) != 0 => X1 != 1.0!
+    # Part A: Analytic 1-step check on uncoupled Linear(gamma=-2.0), X0=0, constant S=[10, -5].
+    # P2-BUG-V1-08: RK4 holds stimulus sd(t0) across all four stages k1..k4:
+    #   k1=S, k2=0.9*S, k3=0.91*S, k4=0.818*S => X1 = (0.1/6)*5.438*S.
     conn_zero = make_connectivity(
         weights=np.zeros((2, 2)), delay_steps=np.zeros((2, 2)), dt=dt_rk
     )
@@ -960,9 +960,15 @@ def test_rk4_stimulus_final_assembly_parity():
         simulation_length=dt_rk,
     ).configure()
     _, y_one = run_classic_slice(sim_one, n_steps=1)[0]
+    s_vec = np.array([10.0, -5.0])
+    k1 = s_vec
+    k2 = -2.0 * (0.5 * dt_rk * k1) + s_vec
+    k3 = -2.0 * (0.5 * dt_rk * k2) + s_vec
+    k4 = -2.0 * (dt_rk * k3) + s_vec
+    expected_rk4 = (dt_rk / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
     np.testing.assert_allclose(
         y_one[0, 0, :, 0],
-        np.array([dt_rk * 10.0, dt_rk * -5.0]),
+        expected_rk4,
         rtol=1e-6,
         atol=1e-6,
     )

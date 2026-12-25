@@ -1404,7 +1404,7 @@ def _draw_jr_period_panel(
     ax.annotate(f"LPC\n(T={lpc_sw.period:.0f} ms, {1000/lpc_sw.period:.1f} Hz)", xy=(lpc_px, lpc_sw.period), xytext=(158, 265),
                 fontsize=8.0, fontweight="bold", color="#1e8449",
                 arrowprops=dict(arrowstyle="->", color="#1e8449", lw=0.85, shrinkA=1, shrinkB=4), zorder=8)
-    ax.annotate("SNIC asymptote\n" + r"$T \propto (p - p_{\mathrm{LP1}})^{-1/2}$", xy=(1000 * lp1_pt.param1, 780), xytext=(155, 760),
+    ax.annotate("SNIC asymptote\n" + r"$T \propto (p - p_{\mathrm{LP1}})^{-1/2}$", xy=(1000 * lp1_pt.param1, 780), xytext=(155, 455),
                 fontsize=8.2, fontweight="bold", color="#7d3c98",
                 arrowprops=dict(arrowstyle="->", color="#7d3c98", lw=0.9, shrinkA=2, shrinkB=4), zorder=8)
     ax.text(210, 108, "Alpha plateau (~90–96 ms)", fontsize=8.2, color="#0e9594", fontweight="bold")
@@ -1413,7 +1413,7 @@ def _draw_jr_period_panel(
     ax.set_yticks([80, 100, 150, 200, 300, 500, 800, 1200])
     ax.get_yaxis().set_major_formatter(plt.ScalarFormatter())
     ax.set_title(f"{title_prefix}Oscillation Period & Frequency vs Input Rate", loc="left", fontweight="bold")
-    ax.legend(loc="upper right", frameon=True, framealpha=0.94, edgecolor="#dddddd")
+    ax.legend(loc="upper right", fontsize=8.0, frameon=True, framealpha=0.94, edgecolor="#dddddd")
     ax.grid(alpha=0.22, ls=":", which="both")
     ax.spines["top"].set_visible(False)
     ax_f = ax.twinx()
@@ -2289,15 +2289,28 @@ def integrate_larter_breakspear_poincare(
     return {"t": sol.t[mask_t], "y": sol.y[:, mask_t], "t_cross": te[mask_e], "y_cross": ye[mask_e]}
 
 
+_LB_SWEEP_DT = 0.05
+_LB_SWEEP_N_BURN = 20000
+_LB_SWEEP_N_REC = 22000
+_LB_SWEEP_MAX_HITS = 350
+
+
 if _HAS_NUMBA:
 
     @numba.njit
-    def _sweep_lb_numba(d_vs, params, dt=0.05, n_burn=20000, n_rec=22000, w0=0.235):
+    def _sweep_lb_numba(
+        d_vs,
+        params,
+        dt=_LB_SWEEP_DT,
+        n_burn=_LB_SWEEP_N_BURN,
+        n_rec=_LB_SWEEP_N_REC,
+        max_hits=_LB_SWEEP_MAX_HITS,
+        w0=0.235,
+    ):
         (g_ca, g_k, g_l, phi, g_na, t_k, t_ca, t_na, v_ca, v_k, v_l, v_na,
          d_k, tau_k, d_na, d_ca, aei, aie, b, ane, ani, aee, i_ext,
          r_nmda, v_t, z_t, d_z, qv_max, qz_max, t_scale) = params
         n_dv = len(d_vs)
-        max_hits = 350
         cross_v = np.full((n_dv, max_hits), np.nan)
         n_hits = np.zeros(n_dv, dtype=np.int64)
         for idx in range(n_dv):
@@ -2362,7 +2375,15 @@ def sweep_larter_breakspear_poincare(d_vs: np.ndarray, *, w0: float = 0.235) -> 
     )
     params = tuple(float(np.asarray(getattr(m, k)).ravel()[0]) for k in keys)
     if _HAS_NUMBA:
-        n_hits, cross_v = _sweep_lb_numba(d_vs, params, w0=w0)
+        n_hits, cross_v = _sweep_lb_numba(
+            d_vs,
+            params,
+            dt=_LB_SWEEP_DT,
+            n_burn=_LB_SWEEP_N_BURN,
+            n_rec=_LB_SWEEP_N_REC,
+            max_hits=_LB_SWEEP_MAX_HITS,
+            w0=w0,
+        )
         dv_pts, v_pts = [], []
         for idx, dv in enumerate(d_vs):
             nh = int(n_hits[idx])
@@ -2386,11 +2407,12 @@ def sweep_larter_breakspear_poincare(d_vs: np.ndarray, *, w0: float = 0.235) -> 
         dz = t_scale * b * (ani * i_ext + aei * v * qv)
         return dv, dw, dz
 
-    dt, n_burn, n_rec = 0.06, 20000, 30000
+    dt, n_burn, n_rec, max_hits = _LB_SWEEP_DT, _LB_SWEEP_N_BURN, _LB_SWEEP_N_REC, _LB_SWEEP_MAX_HITS
     v = np.full(len(d_vs), -0.18)
     w = np.full(len(d_vs), 0.23)
     z = np.full(len(d_vs), 0.115)
-    dv_pts, v_pts = [], []
+    n_hits = np.zeros(len(d_vs), dtype=np.int64)
+    cross_v = np.full((len(d_vs), max_hits), np.nan)
     for step in range(n_burn + n_rec):
         vp, wp = v, w
         k1v, k1w, k1z = f_vec(v, w, z)
@@ -2401,11 +2423,17 @@ def sweep_larter_breakspear_poincare(d_vs: np.ndarray, *, w0: float = 0.235) -> 
         w = w + (dt / 6.0) * (k1w + 2.0 * k2w + 2.0 * k3w + k4w)
         z = z + (dt / 6.0) * (k1z + 2.0 * k2z + 2.0 * k3z + k4z)
         if step >= n_burn:
-            hit = np.where((wp >= w0) & (w < w0))[0]
+            hit = np.where((wp >= w0) & (w < w0) & (n_hits < max_hits))[0]
             if hit.size:
                 frac = (w0 - wp[hit]) / (w[hit] - wp[hit])
-                dv_pts.append(d_vs[hit])
-                v_pts.append(vp[hit] + frac * (v[hit] - vp[hit]))
+                cross_v[hit, n_hits[hit]] = vp[hit] + frac * (v[hit] - vp[hit])
+                n_hits[hit] += 1
+    dv_pts, v_pts = [], []
+    for idx, dv in enumerate(d_vs):
+        nh = int(n_hits[idx])
+        if nh > 0:
+            dv_pts.append(np.full(nh, dv))
+            v_pts.append(cross_v[idx, :nh])
     return np.concatenate(dv_pts), np.concatenate(v_pts)
 
 

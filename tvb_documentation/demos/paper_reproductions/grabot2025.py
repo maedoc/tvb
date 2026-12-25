@@ -242,9 +242,13 @@ def complex_sensor_vector(sensor_ts: np.ndarray, times_s: np.ndarray, freq_hz: f
 
 
 def complex_r2(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
-    """Squared magnitude of complex correlation (Grabot et al., 2025 similarity metric)."""
-    denom = float(np.linalg.norm(vec_a) * np.linalg.norm(vec_b)) + 1e-30
-    return float(np.abs(np.vdot(vec_a, vec_b) / denom) ** 2)
+    """Squared magnitude of complex Pearson correlation (matching Grabot et al., 2025 ``numpy.corrcoef``)."""
+    a = np.asarray(vec_a, dtype=np.complex128)
+    b = np.asarray(vec_b, dtype=np.complex128)
+    a = a - a.mean()
+    b = b - b.mean()
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b)) + 1e-30
+    return float(np.abs(np.vdot(a, b) / denom) ** 2)
 
 
 def compute_confusion_matrix(phasors: Dict[str, np.ndarray], modes: Sequence[str] = WAVE_MODES) -> np.ndarray:
@@ -282,7 +286,7 @@ def measure_source_wave_direction(
     omega_med = float(np.median(dphi_dt))
     dx_med = float(np.median(np.diff(ecc_mm)))
     grad = dphi_med / max(dx_med, 1e-6)
-    vel_x = float(-omega_med / grad) if abs(grad) > 1e-4 else 0.0
+    vel_x = float(-omega_med / grad) if abs(dphi_med) >= 0.05 else float("nan")
     return {
         "coherence": coh,
         "dphi_rad": dphi_med,
@@ -390,7 +394,10 @@ def plot_tvb_dual_meeg(
     axes[3].set_xlabel("Conduction velocity (m/s)")
     axes[3].set_ylabel("Discriminability (diag − off-diag R²)")
     axes[3].set_title("Velocity Sweep vs. Empirical", fontsize=10, fontweight="bold")
-    axes[3].legend(frameon=False, fontsize=7.0, loc="upper right")
+    axes[3].legend(
+        frameon=True, facecolor="white", framealpha=0.90, edgecolor="none",
+        fontsize=6.8, loc="center", bbox_to_anchor=(0.50, 0.39),
+    )
     axes[3].grid(alpha=0.25)
     fig.tight_layout(rect=(0, 0, 1, 0.92))
     return fig

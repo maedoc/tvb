@@ -217,6 +217,9 @@ def test_sigmoidal_jansen_rit_forward_and_adjoint_parity():
 
 def test_shooting_problem_with_time_dependent_stimulus():
     conn = _tiny_conn(4)
+    conn.tract_lengths = np.zeros_like(conn.tract_lengths)
+    conn.speed = np.array([np.inf])
+    conn.configure()
     temporal = PulseTrain(parameters={"T": 20.0, "tau": 5.0, "onset": 5.0, "amp": 0.5})
     stim = StimuliRegion(
         temporal=temporal,

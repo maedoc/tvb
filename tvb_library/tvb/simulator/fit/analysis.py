@@ -12,6 +12,7 @@ Pille et al. (2026), *Communications AI & Computing* 1:28 (DOI: 10.1038/s44488-0
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -152,6 +153,49 @@ def _ensure_all_sv_recorded(net_builder: Callable[[], NetworkSet]) -> Callable[[
     return _wrapped
 
 
+def _prepare_f32_perturbation(
+    f1: np.ndarray,
+    direction: np.ndarray,
+    d0: float,
+    template: Sequence[np.ndarray],
+    warned: List[bool],
+) -> Tuple[List[np.ndarray], float]:
+    """Construct float32-quantized perturbed state and return its realized L2 norm."""
+    f1_scale = max(1.0, float(np.max(np.abs(f1)))) if f1.size else 1.0
+    d_min = 10.0 * float(np.finfo(np.float32).eps) * f1_scale
+    d_target = float(d0)
+    if not np.isfinite(d_target) or d_target <= 0.0:
+        raise ValueError(
+            f"maximum_lyapunov_exponent: d0 must be finite and > 0, got {d0!r}"
+        )
+    if d_target < d_min:
+        if not warned[0]:
+            warnings.warn(
+                f"maximum_lyapunov_exponent: d0={d0:.3e} is below float32 resolution floor "
+                f"{d_min:.3e} at state magnitude {f1_scale:.3e}; scaling perturbation to {d_min:.3e}.",
+                UserWarning,
+                stacklevel=3,
+            )
+            warned[0] = True
+        d_target = d_min
+    s1_q = _unflatten_states(f1, template)
+    f1_q = _flatten_states(s1_q)
+    s2 = _unflatten_states(f1_q + d_target * direction, template)
+    d0_eff = float(np.linalg.norm(_flatten_states(s2) - f1_q))
+    for _ in range(16):
+        if d0_eff > 0.0 and np.isfinite(d0_eff):
+            break
+        d_target *= 2.0
+        s2 = _unflatten_states(f1_q + d_target * direction, template)
+        d0_eff = float(np.linalg.norm(_flatten_states(s2) - f1_q))
+    if not np.isfinite(d0_eff) or d0_eff <= 0.0:
+        raise ValueError(
+            f"maximum_lyapunov_exponent: failed to construct finite positive perturbation "
+            f"from d0={d0!r} (got d0_eff={d0_eff!r})"
+        )
+    return s2, d0_eff
+
+
 def maximum_lyapunov_exponent(
     net_builder: Callable[[], NetworkSet],
     *,
@@ -184,10 +228,11 @@ def maximum_lyapunov_exponent(
     rng = np.random.default_rng(seed)
     direction = rng.normal(size=v1.size)
     direction /= max(float(np.linalg.norm(direction)), 1e-12)
+    warned = [False]
     s1 = _unflatten_states(v1, ic_cur)
-    s2 = _unflatten_states(v1 + d0 * direction, ic_cur)
+    s2, d0_eff = _prepare_f32_perturbation(_flatten_states(s1), direction, d0, ic_cur, warned)
 
-    local_exp = np.zeros(n_rescales, dtype=np.float64)
+    local_exp = np.full(n_rescales, np.nan, dtype=np.float64)
     seg_times = np.zeros(n_rescales, dtype=np.float64)
 
     for idx in range(n_rescales):
@@ -197,17 +242,22 @@ def maximum_lyapunov_exponent(
         f2 = _flatten_states(s2_next)
         diff = f2 - f1
         dist = float(np.linalg.norm(diff))
-        if not np.isfinite(dist) or dist <= 1e-30:
-            local_exp[idx] = float(np.log(1e-12 / max(d0, 1e-12))) / segment_ms
-            s2 = _unflatten_states(f1 + d0 * direction, s1_next)
+        if (
+            not np.isfinite(dist)
+            or dist <= 0.0
+            or not np.isfinite(d0_eff)
+            or d0_eff <= 0.0
+        ):
+            local_exp[idx] = float("nan")
         else:
-            local_exp[idx] = float(np.log(dist / d0)) / segment_ms
+            local_exp[idx] = float(np.log(dist / d0_eff)) / segment_ms
             direction = diff / dist
-            s2 = _unflatten_states(f1 + d0 * direction, s1_next)
         s1 = s1_next
+        s2, d0_eff = _prepare_f32_perturbation(f1, direction, d0, s1_next, warned)
         seg_times[idx] = (idx + 1) * segment_ms
 
-    lam_ms = float(np.mean(local_exp))
+    valid = np.isfinite(local_exp)
+    lam_ms = float(np.mean(local_exp[valid])) if np.any(valid) else float("nan")
     return LyapunovResult(
         lambda_max_per_ms=lam_ms,
         lambda_max_per_s=lam_ms * 1000.0,
@@ -336,12 +386,16 @@ class IdentifiabilityResult:
         return len(self.labels)
 
     def condition_number(self) -> float:
+        if self.eigenvalues.size == 0:
+            return float("nan")
         abs_ev = np.abs(self.eigenvalues)
         lo = float(abs_ev.min())
         hi = float(abs_ev.max())
         return float("inf") if lo == 0.0 else hi / lo
 
     def rank(self, rtol: float = 1e-8) -> int:
+        if self.eigenvalues.size == 0:
+            return 0
         abs_ev = np.abs(self.eigenvalues)
         return int(np.sum(abs_ev > rtol * float(abs_ev.max())))
 
@@ -360,6 +414,8 @@ class IdentifiabilityResult:
         return [self._direction(self.n_params - 1 - i) for i in range(min(n, self.n_params))]
 
     def summary(self) -> str:
+        if self.n_params == 0 or self.eigenvalues.size == 0:
+            return "IdentifiabilityResult(n_params=0)"
         sloppy = self.sloppy_directions(1)[0]
         top_load = ", ".join(f"{k}:{v:+.3f}" for k, v in list(sloppy["loadings"].items())[:4])
         return (

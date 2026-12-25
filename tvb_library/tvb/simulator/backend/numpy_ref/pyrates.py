@@ -43,8 +43,9 @@ Notes
   pads constant prehistory from ``initial_conditions``).
 - Multi-mode models (``number_of_modes > 1``), imperative Python-only models
   without ``state_variable_dfuns`` (e.g. ``CerebellarMF``, ``EpileptorCodim3``),
-  dynamic ``PreSigmoidal(dynamic=True)``, and surface ``local_coupling`` are
-  refused explicitly with :class:`NotImplementedError`.
+  dynamic ``PreSigmoidal(dynamic=True)``, surface ``local_coupling``, and
+  multi-rate subnetworks (cadence ``K > 1``) are refused explicitly with
+  :class:`NotImplementedError`.
 """
 
 from __future__ import annotations
@@ -432,6 +433,14 @@ def _compare_indicator(
             return f"(0.5 * (1.0 + sign(({rhs}) - ({lhs}))))"
         if isinstance(op, (ast.Gt, ast.GtE)):
             return f"(0.5 * (1.0 + sign(({lhs}) - ({rhs}))))"
+        if (
+            isinstance(op, ast.Eq)
+            and isinstance(cond.left, ast.BinOp)
+            and isinstance(cond.left.op, ast.Sub)
+            and ast.dump(cond.left.left) == ast.dump(cond.left.right)
+            and _eval_const_expr(cond.comparators[0], const_env) == (True, 0.0)
+        ):
+            return f"(1.0 - absv(sign(({lhs}))))"
     if isinstance(cond, ast.BoolOp):
         parts = [_compare_indicator(v, rename, const_env) for v in cond.values]
         if isinstance(cond.op, ast.And):
@@ -1259,6 +1268,11 @@ def _validate_pyrates_ir(subs: Sequence[Dict[str, Any]], projs: Sequence[Dict[st
         if sub.get("lc_mat") is not None:
             raise NotImplementedError(
                 f"PyRates export does not support surface local_coupling on subnetwork {sub['orig_name']!r}"
+            )
+        if int(sub.get("K", 1)) > 1:
+            raise NotImplementedError(
+                "PyRates export does not support multi-rate subnetworks (cadence K > 1); "
+                f"subnetwork {sub['orig_name']!r} has K={sub.get('K')}; use uniform dt."
             )
     for proj in projs:
         ckind = proj["cfun"]["kind"]

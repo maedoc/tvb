@@ -69,7 +69,7 @@ for st in ("HC", "MCI", "AD"):
 # %% [markdown]
 # ## 3. Stochastic 2D Vulkan Sweep & Modality-Matched `FitProblem` (`G_opt`)
 #
-# First we map the `12 × 12 = 144`-run stochastic `(G, a_0)` phase-FCD KS landscape on **`vulkan:0`** (auto-promoting to counter-based **Philox4x32** RNG). Next we construct a `tvb.simulator.fit.FitProblem` comparing **raw neural FC** against `targets["stages"]["HC"]["neural_fc"]` (`simulation_length = 90 s`, `burn_in = 150` samples, `L-BFGS-B`, `maxiter = 12`) and feed the resulting **`G_opt`** directly into the stage ablations.
+# First we map the `12 × 12 = 144`-run stochastic `(G, a_0)` phase-FCD KS landscape on **`vulkan:0`** (auto-promoting to counter-based **Philox4x32** RNG). Next we construct a `tvb.simulator.fit.FitProblem` comparing **isolate-pruned (74-node, dropping zero-row-sum `rCC`/`lCC`) raw neural FC** via differentiable upper-triangle FC-MSE against `targets["stages"]["HC"]["neural_fc"]` (`simulation_length = 90 s`, `burn_in = 750` samples = `15 s`, held-out `seed = 200` vs. target `seed = 100`, `L-BFGS-B`, `maxiter = 12`) and feed the resulting **`G_opt`** directly into the stage ablations.
 
 # %%
 sweep_res = p23.run_vulkan_2d_grid_sweep(data, targets)
@@ -84,7 +84,7 @@ print(
 
 prob_demo = p23.build_g_fit_problem(data, targets)
 print(
-    f"Constructed modality-matched FitProblem: target=HC neural FC, "
+    f"Constructed modality-matched FitProblem: target=pruned-74 HC neural FC MSE (rCC/lCC dropped, seed=200), "
     f"param=coupling.a in [0.15, 0.70], sim_len=90 s, dim={prob_demo.dim}"
 )
 
@@ -94,10 +94,10 @@ print(
 # Using the fitted **`G_opt`** across all variants (`Aβ + τ`, `Aβ only`, `τ only`, `Homogeneous`) and `5` independent seeds (`mean ± SD`), we evaluate `phFCD` KS distance across **HC**, **MCI**, and **AD**.
 #
 # **Results disclosure**:
-# - Using `Additive.from_sigma(0.02)` (`nsig = 2e-4`, matching fluctuation scale to `|a0| = 0.08`), `dt_ms = 20.0` (dividing `tr_ms = 720.0` evenly with zero TR rounding), and fitting `G_opt` on the `Aβ + τ` HC model:
-# - In **AD**, `Aβ + τ` uniquely achieves the lowest `phFCD` KS distance and highest FC fit (`0.179±0.066, r=0.95`, ahead of `τ only: 0.216±0.101, r=0.67`, `Aβ only: 0.230±0.010, r=0.45`, and `Homogeneous: 0.235±0.024, r=0.53`), matching Patow et al. (2023) Fig. 2F.
-# - In **MCI**, `Aβ + τ` (`0.131±0.030, r=0.89`) beats both `Homogeneous` (`0.141±0.047, r=0.73`) and `Aβ only` (`0.209±0.018, r=0.73`), while `τ only` (`0.082±0.038, r=0.88`) edges slightly lower in KS.
-# - In **HC**, all four variants sit close together (`τ only: 0.169±0.043` vs. `Aβ + τ: 0.196±0.034`, `Homogeneous: 0.232±0.050`, `Aβ only: 0.261±0.056`, `r = 0.73–0.88`) within ~1 SD.
+# - Using `Additive.from_sigma(0.02)` (`nsig = 2e-4`, matching fluctuation scale to `|a0| = 0.08`), `dt_ms = 20.0` (dividing `tr_ms = 720.0` evenly with zero TR rounding), and fitting `G_opt = 0.449` (`n_iter = 7`, `loss = 0.0000`) on the `Aβ + τ` HC model:
+# - In **AD**, `Aβ + τ` uniquely achieves the lowest `phFCD` KS distance and highest FC fit (`0.119±0.024, r=0.99`, ahead of `Homogeneous: 0.183±0.041, r=0.77`, `Aβ only: 0.240±0.033, r=0.54`, and `τ only: 0.496±0.078, r=0.62`). **Discrepancy vs. Fig. 2F**: on this synthetic proxy `τ only` (`0.496`) is by far the **worst** AD variant — opposite to Patow et al. (2023) Fig. 2F where `τ only` ties `Aβ + τ` (`~0.08–0.10`) — because the AD target is generated from `Aβ + τ` (mean `a_i ≈ -0.08`), so removing `Aβ` in `τ only` drives mean `a_i` down to `-0.13` alongside `~25%` SC loss under `W_eff`.
+# - In **MCI**, `Aβ + τ` wins (`0.083±0.049, r=0.98`), ahead of `Aβ only` (`0.099±0.019, r=0.87`), `Homogeneous` (`0.111±0.039, r=0.83`), and `τ only` (`0.184±0.067, r=0.73`).
+# - In **HC**, all four variants cluster tightly within ~1 SD (`Homogeneous: 0.175±0.064, r=0.96`; `Aβ + τ: 0.176±0.029, r=0.98`; `Aβ only: 0.181±0.049, r=0.94`; `τ only: 0.186±0.045, r=0.97` — unlike Fig. 2D where `τ only` is worst at `~0.60`).
 # - Inspect the `± SD` bars alongside the printed means. Proxy differences vs. `DMF_AD.py` (which uses a biophysically grounded Deco 2014 DMF on constant ADNI HC SC with `M_k^{E,I}` gains rather than `SupHopf` + exponential tau edge disconnection `W_eff`) explain residual HC/MCI differences.
 #
 # The paired figure below places CC-BY **Fig. 2** of Patow et al. (2023) beside our TVB reproduction.
@@ -120,6 +120,6 @@ plt.show()
 
 # %% [markdown]
 # ## Key Takeaways & Caveats
-# - **Stage-dependent ablation ordering**: On this synthetic Braak-staged `SupHopf` proxy (`Additive.from_sigma(0.02)`, `dt_ms=20.0`, `G_opt` fit on `Aβ + τ` HC), `Aβ + τ` uniquely wins **AD** (`0.179±0.066, r=0.95`), beats `Homogeneous` and `Aβ only` in **MCI** (`0.131±0.030, r=0.89`), and tracks **HC** tightly (`0.196±0.034, r=0.83`), with `τ only` slightly lower in HC/MCI KS (`0.169`/`0.082`).
-# - **Modality-matched fitting & forward BOLD**: Fitting `G_opt` on raw `Aβ + τ` HC neural FC (`FitProblem`) removes the Balloon–Windkessel modality mismatch and directly feeds `G_opt` into all stage ablations evaluated with exact `TR = 720 ms` (`dt_ms = 20 ms`, zero rounding) `stephan2007_3t` BOLD and `phFCD`.
+# - **Stage-dependent ablation ordering**: On this synthetic Braak-staged `SupHopf` proxy (`Additive.from_sigma(0.02)`, `dt_ms=20.0`, `G_opt=0.449` fit on `Aβ + τ` HC), `Aβ + τ` uniquely wins **AD** (`0.119±0.024, r=0.99`, vs. `Homogeneous 0.183`, `Aβ only 0.240`, `τ only 0.496`) and **MCI** (`0.083±0.049, r=0.98`, vs. `Aβ only 0.099`, `Homogeneous 0.111`, `τ only 0.184`), while **HC** variants cluster tightly (`0.175–0.186, r=0.94–0.98`). Note the **inversion vs. Fig. 2F**: AD `τ only` (`0.496±0.078`) is worst here (not tied with `Aβ + τ` as in Patow Fig. 2F) because dropping `Aβ` pushes mean `a_i` to `-0.13` with `~25%` `W_eff` SC loss, and HC `τ only` (`0.186`) is not elevated near `~0.60` as in Fig. 2D.
+# - **Modality-matched fitting & forward BOLD**: Fitting `G_opt` on isolate-pruned (74-node) HC neural FC MSE (`FitProblem`) removes the Balloon–Windkessel modality mismatch and directly feeds `G_opt` into all stage ablations evaluated with exact `TR = 720 ms` (`dt_ms = 20 ms`, zero rounding) `stephan2007_3t` BOLD and `phFCD`.
 # - **Proxy differences vs. `DMF_AD.py`**: Substituting stochastic `SupHopf` + exponential tau disconnection `W_eff` for the paper's `DMF_AD.py` (Deco 2014 dynamic mean-field with `M_k^{E,I}` gains on constant HC SC), plus synthetic protein maps and no shuffled null controls, accounts for residual HC/MCI differences.

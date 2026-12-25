@@ -2231,7 +2231,7 @@
       "is_complex_double": false,
       "is_handwritten": false,
       "is_inner_double": false,
-      "kernel_def_fingerprint": "04e752c7f4bcc3e44c3c3e2bace27d7a72e3a149e645eb73348ac60171483860",
+      "kernel_def_fingerprint": "9a3809ce1f2dcda7389491d12509c587e520884f88555da448dbd2ee80eb8298",
       "lc_sources": [
         [
           0,
@@ -2283,7 +2283,7 @@
       ],
       "precision": "float",
       "safe_name": "EpileptorRestingState",
-      "signature": "04e752c7f4bcc3e44c3c3e2bace27d7a72e3a149e645eb73348ac60171483860",
+      "signature": "9a3809ce1f2dcda7389491d12509c587e520884f88555da448dbd2ee80eb8298",
       "state_variable_dfuns": {
         "g": "tt * (-0.01 * (g - 0.1 * x1))",
         "x1": "tt * (y1 - z + Iext + Kvf * Coupling_Term_x1 + ((-a * x1**2 + b * x1) if x1 < 0.0 else (slope - x2 + 0.6 * (z - 4.0)**2)) * x1)",
@@ -2292,7 +2292,7 @@
         "y1": "tt * (c - d * x1**2 - y1)",
         "y2": "tt * ((-y2 + (0.0 if x2 < -0.25 else aa * (x2 + 0.25))) / tau)",
         "y_rs": "d_rs * (a_rs + b_rs * x_rs - beta_rs * y_rs) / tau_rs",
-        "z": "tt * (r * (4 * (x1 - x0) + (-0.1 * z**7 if z < 0.0 else 0.0) - z + Ks * Coupling_Term_x1))"
+        "z": "tt * (r * (((x0 + 3.0 / (1.0 + exp(-(x1 + 0.5) / 0.1))) if modification > 0.5 else (4.0 * (x1 - x0) + (-0.1 * z**7 if z < 0.0 else 0.0))) - z + Ks * Coupling_Term_x1))"
       },
       "state_variable_mask": [
         1,
@@ -3287,14 +3287,19 @@
           "1.1 - 1.0 / (1.0 + exp(-8.0 * (n - 0.4)))"
         ],
         [
+          "pos_log_ratio",
+          "a, b",
+          "log(where(a < 1.0e-6, where((a - a) == 0.0, 1.0e-6, a), a)) - log(where(b < 1.0e-6, where((b - b) == 0.0, 1.0e-6, b), b))"
+        ],
+        [
           "I_K_form",
           "V, n, K_o, K_i",
-          "(g_Kl+g_K*n)*(V - 26.64*(log(K_o)-log(K_i)))"
+          "(g_Kl+g_K*n)*(V - 26.64*pos_log_ratio(K_o, K_i))"
         ],
         [
           "I_Na_form",
           "V, Na_o, Na_i, n",
-          "(g_Nal+g_Na*m_inf(V)*h_gate(n))*(V - 26.64*(log(Na_o)-log(Na_i)))"
+          "(g_Nal+g_Na*m_inf(V)*h_gate(n))*(V - 26.64*pos_log_ratio(Na_o, Na_i))"
         ],
         [
           "I_Cl_form",
@@ -3390,7 +3395,7 @@
       "is_complex_double": false,
       "is_handwritten": false,
       "is_inner_double": false,
-      "kernel_def_fingerprint": "5207a105f760a64f83323980029bed583d89f8fa66ecfd5514d16f946714cdc9",
+      "kernel_def_fingerprint": "7c8f20c227668ee77e11ebc56e102c3b02e29163e1bfa3c649c732426ff284c2",
       "lc_sources": [
         [
           0,
@@ -3423,7 +3428,7 @@
       ],
       "precision": "float",
       "safe_name": "KIonEx",
-      "signature": "5207a105f760a64f83323980029bed583d89f8fa66ecfd5514d16f946714cdc9",
+      "signature": "7c8f20c227668ee77e11ebc56e102c3b02e29163e1bfa3c649c732426ff284c2",
       "state_variable_dfuns": {
         "DKi": "-(gamma / w_i) * (I_K - 2.0 * I_pump)",
         "Kg": "epsilon * (K_bath - K_o)",
@@ -5292,7 +5297,7 @@
         [
           "sigm_zj",
           "sv, e0, rho_1, rho_2",
-          "(2.0 * e0) / (1.0 + exp(rho_1 * (rho_2 - sv)))"
+          "0.0 if (rho_1 * (rho_2 - sv)) > 709.0 else (2.0 * e0) / (1.0 + exp(rho_1 * (rho_2 - sv)))"
         ]
       ],
       "dfun_intermediates": [
@@ -5362,7 +5367,7 @@
       "is_complex_double": false,
       "is_handwritten": false,
       "is_inner_double": false,
-      "kernel_def_fingerprint": "ac5563792e1bfb9682d2fbf74e7b313eb48c4c09412826370d1bbab67d9fea86",
+      "kernel_def_fingerprint": "21a267859a896b3218dc563c2534f3088a701cda6a65db2dc2f5f5789de64c9b",
       "lc_sources": [
         [
           0,
@@ -5399,7 +5404,7 @@
       ],
       "precision": "float",
       "safe_name": "ZetterbergJansen",
-      "signature": "ac5563792e1bfb9682d2fbf74e7b313eb48c4c09412826370d1bbab67d9fea86",
+      "signature": "21a267859a896b3218dc563c2534f3088a701cda6a65db2dc2f5f5789de64c9b",
       "state_variable_dfuns": {
         "v1": "y1",
         "v2": "y2",

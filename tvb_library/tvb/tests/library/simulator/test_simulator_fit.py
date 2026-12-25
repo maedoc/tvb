@@ -526,7 +526,7 @@ def test_fit_joint_neural_and_balloon_windkessel_and_classic_simulator():
 
 def test_shooting_problem_and_linearized_moments():
     # 1) Parallel Multiple Shooting via run_adjoint_batch
-    nets_true = _build_rww_network(dt=0.5, n_nodes=2, I_o=0.38)
+    nets_true = _build_rww_network(dt=0.5, n_nodes=2, lengths=np.zeros((2, 2)), I_o=0.38)
     for sn in nets_true.subnets:
         sn.model.tau_s = np.array([15.0])
     x0 = np.array([[[0.2], [0.3]]], dtype=np.float32)
@@ -540,7 +540,7 @@ def test_shooting_problem_and_linearized_moments():
     )
     y_true = p_ref.predict()[0][1]
 
-    nets_init = _build_rww_network(dt=0.5, n_nodes=2, I_o=0.22)
+    nets_init = _build_rww_network(dt=0.5, n_nodes=2, lengths=np.zeros((2, 2)), I_o=0.22)
     for sn in nets_init.subnets:
         sn.model.tau_s = np.array([15.0])
     shoot = ShootingProblem(
@@ -883,7 +883,7 @@ def test_review_fit_regressions():
             n_windows=2,
         )
     sh = ShootingProblem(
-        _build_rww_network(n_nodes=2),
+        _build_rww_network(n_nodes=2, lengths=np.zeros((2, 2))),
         np.ones((8, 1, 2, 1)) * 0.25,
         [FitParameter("ctx.I_o")],
         monitors=[monitors.Raw()],
@@ -899,6 +899,29 @@ def test_review_fit_regressions():
     net_sw = _build_rww_network(dt=0.5, cv=2.0)
     sres = run_ir_sweep(net_sw, 6, {"conduction_speed": [2.0, 0.4]}, monitors=[monitors.Raw()])
     assert sres.n_completed == 2
+
+
+def test_shooting_problem_rejects_delayed_multi_window():
+    """R456-BUG-V3-03: multi-window ShootingProblem must reject idelay > 0."""
+    delayed_net = _build_rww_network(dt=0.5, n_nodes=2, cv=2.0)  # lengths=4.0 -> idelay=4
+    with pytest.raises(ValueError, match="delayed|idelay|window"):
+        ShootingProblem(
+            delayed_net,
+            np.ones((8, 1, 2, 1)) * 0.25,
+            [FitParameter("ctx.I_o")],
+            monitors=[monitors.Raw()],
+            n_windows=2,
+        )
+    # Contrast: zero-delay multi-window ShootingProblem is accepted.
+    nodelay_net = _build_rww_network(dt=0.5, n_nodes=2, lengths=np.zeros((2, 2)), cv=2.0)
+    sh_ok = ShootingProblem(
+        nodelay_net,
+        np.ones((8, 1, 2, 1)) * 0.25,
+        [FitParameter("ctx.I_o")],
+        monitors=[monitors.Raw()],
+        n_windows=2,
+    )
+    assert sh_ok.n_windows == 2
 
 
 def test_api_coherence_sweep_and_fit():
@@ -1164,8 +1187,9 @@ def test_api_coherence_sweep_and_fit():
     assert af_shoot_mm["monitor"] == ["mon.0.gain"]
     assert "omitted" in af_shoot_mm.pretty()
 
+    net_alias_nodelay = _build_rww_network(dt=0.5, n_nodes=2, lengths=np.zeros((2, 2)), cv=2.0)
     sh_cat_prob = ShootingProblem(
-        net_alias,
+        net_alias_nodelay,
         np.ones((6, 1, 2, 1)) * 0.25,
         [FitParameter("ctx.I_o")],
         monitors=[monitors.Raw()],
@@ -1208,7 +1232,7 @@ def test_api_coherence_sweep_and_fit():
     with pytest.raises(ValueError, match="Specify at most one"):
         nb.sweep(net_alias, 6, n_steps=6, width=1, workers=1, coupling_scale=[0.5, 1.0])
     sh_sub = ShootingProblem(
-        net_alias,
+        net_alias_nodelay,
         np.ones((6, 1, 2, 1)) * 0.25,
         [FitParameter("ctx.I_o")],
         subnet_monitors={"ctx": [monitors.Raw()]},
@@ -1487,7 +1511,7 @@ def test_fresh_review_regressions():
         CustomTarget(lambda d: (0.0, np.zeros(2))).loss_and_cotangent(np.arange(4), np.zeros((4, 1, 2, 1)))
 
     # 3. ScipyOptimizer("least_squares") with voi + priors error + ShootingProblem continuity & frozen subspace minimize
-    net_ls = _build_rww_network(dt=0.5, n_nodes=2, I_o=0.35)
+    net_ls = _build_rww_network(dt=0.5, n_nodes=2, lengths=np.zeros((2, 2)), I_o=0.35)
     x0_ls = np.full((1, 2, 1), 0.2, dtype=np.float32)
     y_ls = FitProblem(
         net_ls,
@@ -1498,7 +1522,7 @@ def test_fresh_review_regressions():
         initial_states=[x0_ls],
     ).predict()[0][1]
     prob_ls = FitProblem(
-        _build_rww_network(dt=0.5, n_nodes=2, I_o=0.25),
+        _build_rww_network(dt=0.5, n_nodes=2, lengths=np.zeros((2, 2)), I_o=0.25),
         targets=[TrajectoryTarget(y_ls[:, 0:1, :, :], voi=0, loss="mse", weights=np.array([1.0, 2.0]).reshape(1, 1, 2, 1))],
         params=[FitParameter("ctx.I_o", bounds=(0.1, 0.6)), FitParameter("ctx.tau_s", bounds=(50.0, 150.0))],
         monitors=[monitors.Raw()],
@@ -1521,7 +1545,7 @@ def test_fresh_review_regressions():
     assert abs(float(res_lsq.params["ctx.I_o"][0]) - 0.35) < 0.05
 
     prob_ls_prior = FitProblem(
-        _build_rww_network(dt=0.5, n_nodes=2, I_o=0.25),
+        _build_rww_network(dt=0.5, n_nodes=2, lengths=np.zeros((2, 2)), I_o=0.25),
         targets=[TrajectoryTarget(y_ls)],
         params=[FitParameter("ctx.I_o")],
         priors=[GaussianPrior("ctx.I_o", mean=0.35, std=1.0)],
@@ -1542,7 +1566,7 @@ def test_fresh_review_regressions():
         initial_states=[x0_ls],
     ).predict()[0][1]
     sh_p = ShootingProblem(
-        _build_rww_network(dt=0.5, n_nodes=2, I_o=0.25),
+        _build_rww_network(dt=0.5, n_nodes=2, lengths=np.zeros((2, 2)), I_o=0.25),
         target_data=y_tavg,
         params=[FitParameter("ctx.I_o", bounds=(0.1, 0.6))],
         monitors=[monitors.TemporalAverage(period=2.0)],

@@ -33,18 +33,18 @@
 # F-TRACT directly measures heterogeneous inter-parcel axonal conduction delays $\tau_{ij}^{\mathrm{F\text{-}TRACT}}$
 # across human SEEG single-pulse stimulations, which we inject into TVB by setting effective
 # `tract_lengths` $L_{ij}^{\mathrm{eff}} = \tau_{ij}^{\mathrm{F\text{-}TRACT}} \cdot v_{\mathrm{ref}}$
-# for the **45.2%** (`2,089 / 4,624`) of directed DK-68 pairs with valid empirical delays (the
-# remaining **54.8%** retain the baseline homogeneous DK-68 lengths).
+# for the **43.7%** (`1,990 / 4,556`) of directed off-diagonal DK-68 pairs with valid empirical delays in `(0.5, 80.0)` ms (the
+# remaining **56.3%** retain the baseline homogeneous DK-68 lengths).
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Lemaréchal et al. (2022) | This Demo |
 # |---|---|---|
-# | Delay atlas | Full multi-parcellation archive (`f-tract_v2112.zip`, 915 MB) | **HTTP-Range extraction** of 7 `Lausanne2008-33` CSV matrices (**118.5 KB**); `45.2%` pair coverage (`54.8%` homogeneous backfill) |
+# | Delay atlas | Full multi-parcellation archive (`f-tract_v2112.zip`, 915 MB); main delay map on `Lausanne2008-60` (130 parcels) | **HTTP-Range extraction** of 7 `Lausanne2008-33` CSV matrices (`118.5 KB` compressed / `389.5 KB` extracted CSVs); `43.7%` off-diagonal pair coverage (`56.3%` homogeneous backfill) |
 # | Age stratification | `<15 y` vs. `≥15 y` whole-brain delay distributions | Both `ages_0_15` and `ages_15_100` delay & velocity matrices compared (`<20 m/s` shown in histogram) |
 # | Forward model | DCM-style single-edge CCEP fitting | Whole-brain TVB DK-68 **`JansenRit`** + **`PulseTrain`** + **`monitors.iEEG`** + `extract_ccep_n1_latency` (evaluated only on pairs with finite empirical F-TRACT peak latencies) |
 
 # %% [markdown]
-# ## 1. Fetch Compact F-TRACT `Lausanne2008-33` Matrices (`< 150 KB` via HTTP Range)
+# ## 1. Fetch Compact F-TRACT `Lausanne2008-33` Matrices (`~119 KB` compressed / `~390 KB` CSVs via HTTP Range)
 
 # %%
 import os
@@ -63,7 +63,7 @@ ds = l22.load_lemarechal2022_dataset(seed=42, synthetic=False)
 stats = l22.summarize_ftract_atlas(ds)
 print(
     f"Synthetic fallback: {ds['is_synthetic']} | "
-    f"Downloaded: {ds['bytes_downloaded'] / 1e3:.1f} KB (from 915 MB ZIP) | "
+    f"Downloaded: {ds['bytes_downloaded'] / 1e3:.1f} KB extracted CSVs (~118.5 KB compressed, from 915 MB ZIP) | "
     f"Valid DK-68 pairs: {int(stats['n_valid_pairs'])} ({stats['coverage_pct']:.1f}% coverage; {100.0 - stats['coverage_pct']:.1f}% homogeneous backfill)"
 )
 print(
@@ -83,11 +83,14 @@ print(
 # and extracting negative N1 trough latencies with **`tvb.analyzers.extract_ccep_n1_latency`**
 # (`polarity="neg"`). Matching identical deterministic zero initial conditions across paired
 # stimulated/baseline runs eliminates pre-stimulus relaxation artifacts. *Synaptic kernel caveat:*
-# under default `JansenRit` (`a=0.10, b=0.05 ms^-1`), the evoked impulse response has a **double
-# negative trough** (~45 ms and ~78 ms for a 10 ms axonal delay), so global argmin creates a
-# **~25–30+ ms positive offset** and bimodal horizontal banding relative to empirical F-TRACT peak
-# latencies (median synaptic delay `25.0 ms`). We therefore report **mean-centered RMSE (`cRMSE`)
-# and Pearson `r`** alongside raw RMSE to isolate the delay-matrix improvement.
+# rather than default `JansenRit` (`a=0.10, b=0.05 ms^-1`, which creates a double negative trough
+# with 45/75 ms oscillatory banding), this simulation uses a **damped working point**
+# (`a=0.15, b=0.08 ms^-1`, `mu=0.22`) for a cleaner biphasic N1 latency, leaving a **~15–20 ms
+# RMS mean positive offset** (`sqrt(21.54^2 - 15.38^2) ≈ 15.1 ms` F-TRACT; `sqrt(26.79^2 - 17.34^2)
+# ≈ 20.4 ms` Homo) relative to empirical F-TRACT peak latencies (XML reports median peak `37.0 ms`
+# minus axonal delay `10.2 ms` ≈ `26.8 ms` residual; Table 1 joint medians `35.0 − 9.5 = 25.5 ms`).
+# We therefore report **mean-centered RMSE (`cRMSE`) and Pearson `r`** alongside raw RMSE to isolate
+# the delay-matrix improvement.
 
 # %%
 v_ref = 4.1

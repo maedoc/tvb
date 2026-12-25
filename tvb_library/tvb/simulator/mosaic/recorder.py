@@ -191,7 +191,7 @@ class Recorder(t.HasTraits):
             return None
         return self.samples.shape
 
-    def to_arrays(self):
+    def to_arrays(self, *, copy: bool = True):
         """Return the recorded data trimmed to the samples actually collected.
 
         Returns
@@ -206,7 +206,11 @@ class Recorder(t.HasTraits):
                 np.zeros(0, dtype=np.float64),
                 np.zeros((0,) + (self._empty_sample_shape or ()), dtype=np.float32),
             )
-        return self.times[: self._current_idx], self.samples[: self._current_idx]
+        t_out = self.times[: self._current_idx]
+        s_out = self.samples[: self._current_idx]
+        if copy:
+            return t_out.copy(), s_out.copy()
+        return t_out, s_out
 
     def _tvb_visual_block_(self):
         """Return a declarative VisualBlock diagram for rich Jupyter display."""

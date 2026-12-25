@@ -32,12 +32,14 @@
 # H(x_k) = \frac{a x_k - b}{1 - \exp\big(-d(a x_k - b)\big)}, \qquad
 # \dot{S}_k = -\frac{S_k}{\tau_s} + \gamma_s (1 - S_k) H(x_k) + \sigma \xi_k(t).$$
 #
-# **Implementation Note**: The paper's `Step1_tDCS_HBM_V.m` sets `Si = 0.13 * V` (`V` = SimNIBS normal E-field)
-# and `MFMem_rfMRI_mfm_ode1.m` documents the external stimulation current `I` inside `x` (nA). In TVB's
-# millisecond units: `a = 0.27`, `b = 0.108`, `d = 154.0`, `gamma = 0.641`, `tau_s = 100.0`, `J_N = 0.2609`,
-# and `Linear(a=G)` coupling. We inject the biophysically consistent external current bias
-# $I_{0,k} = I_0 + \alpha V_k$ directly into `ReducedWongWang.I_o` (rather than adding `Si` per 1 ms step to $S$,
-# which appears in the upstream MATLAB loop script).
+# **Implementation Note**: **Published Paper Eq. (6)** literally adds $\theta(i) = k V_{\mathrm{tDCS}}(i)$
+# ($V_{\mathrm{tDCS}}(i) = \lambda E_{\mathrm{normal}}(i)$, with $\lambda = 0.13$, $k = 1$) directly to
+# $\dot{S}_i$ — i.e., $\dot{S}_i = -S_i/\tau_S + \gamma(1 - S_i)H(x_i) + \sigma v_i(t) + \theta(i)$
+# (matching `Step1_tDCS_HBM_V.m`'s `Si = 0.13 * V`). In TVB's millisecond units: `a = 0.27`, `b = 0.108`,
+# `d = 154.0`, `gamma = 0.641`, `tau_s = 100.0`, `J_N = 0.2609`, and `Linear(a=G)` coupling.
+# Here we **intentionally modify Paper Eq. (6)** by injecting the biophysically consistent external
+# current bias $I_{0,k} = I_0 + \alpha V_k$ directly into `ReducedWongWang.I_o` (keeping $S_k$ bounded
+# as a gating variable rather than adding $\theta(i)$ directly to $\dot{S}_i$).
 #
 # ## Paper vs. Demo Scope
 # | Aspect | Dong et al. (2025) | This Demo |
@@ -144,6 +146,16 @@ print(f"nb.sweep elapsed: {sweep_res.elapsed:.2f} s | S trace shape: {s_traces.s
 
 # %% [markdown]
 # ## 3. Balloon–Windkessel BOLD, FC Reorganization, Metastability & Complexity (Figs. 2–6)
+#
+# **Note on Figs. 3A & 4B comparison**: With single-seed 220 s runs and `I_o` current-bias injection
+# (rather than Paper Eq. 6's additive $\theta(i)$ in $\dot{S}_i$ over 30 trials × 14.4 min), `mean FC`
+# decreases relative to Sham (`0.1181 → 0.0981–0.1082` for F3 and `0.0595` for F4 `1.00`), and seed-42
+# metastability drops (`0.180 → 0.123–0.138`) — opposite in sign to Dong et al. (2025) Figs. 3A & 4B
+# (increased whole-brain FC, increased metastability, and decreased synchrony). A 5-seed check with the
+# same `I_o` formulation shows the metastability drop at seed 42 is single-seed variance (`Sham`:
+# `meta=0.126, sync=0.291` vs. nominal `F3(0.13)`: `meta=0.138, sync=0.273` and `F4(0.13)`:
+# `meta=0.131, sync=0.287`), whereas `mean FC` still drops (`0.1183 → 0.0869–0.1072`) due to the
+# `I_o` vs. Eq. (6) additive-$\dot{S}_i$ substitution and shorter 220 s horizon.
 
 # %%
 rows = d25.summarize_sweep_conditions(s_traces, conditions, fc_emp=fc_emp, sample_dt_ms=40.0, tr_s=0.72)
@@ -188,14 +200,16 @@ def run_three_epoch(alpha_dur: float, seed: int = 42):
                     noise_seed=seed + ep_idx * 1009,
                 ),
             ),
-            nnodes=n_nodes, monitors=[monitors.TemporalAverage(period=40.0)],
+            nnodes=n_nodes, monitors=[monitors.TemporalAverage(period=40.0), monitors.Raw()],
         )
         sn.projections = [intra(sn, "S", "S", weights=sc, lengths=np.zeros_like(sc), cv=1000.0, coupling=Linear(a=g_cpl))]
         sim = Simulator(nets=NetworkSet(subnets=[sn]).configure(), simulation_length=dur_ms, backend="cpp").configure()
         sim.run(initial_conditions=[cur_ic])
         _, y_out = sim.local_results["ctx"][0]
+        _, y_raw = sim.local_results["ctx"][1]
         segs.append(np.asarray(y_out[:, 0, :, 0], dtype=np.float64))
-        cur_ic = np.asarray(y_out[-1:, 0, :, :], dtype=np.float32).reshape(1, n_nodes, 1)
+        # Exact instantaneous end-of-epoch state (avoids 40 ms TemporalAverage IC bias)
+        cur_ic = np.asarray(y_raw[-1:, 0, :, :], dtype=np.float32).reshape(1, n_nodes, 1)
     return np.vstack(segs)
 
 

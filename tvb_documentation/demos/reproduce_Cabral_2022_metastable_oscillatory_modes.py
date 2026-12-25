@@ -73,7 +73,7 @@ print(
 # ## 2. Stock `models.SupHopf` + Delayed Coupling Sweep over `(K, MD)` (Figs. 2–3)
 #
 # We construct a damped 40 Hz `SupHopf` network (`a = -5 s⁻¹`, `f = 40 Hz`, `σ = 0.01`) and sweep
-# `log10(K) ∈ [-0.5, 1.5]` across mean delays `MD ∈ {0, 3, 6, 9, 12, 16, 20}` ms using TVB's C++
+# `log10(K) ∈ [-0.5, 1.35]` across mean delays `MD ∈ {0, 3, 6, 9, 12, 16, 20}` ms using TVB's C++
 # `nb.sweep` (sweeping `K` in parallel at each `MD`). We evaluate peak frequency, Kuramoto synchrony,
 # and proxy metastability against the published `Model_Spectral_Features.mat`.
 

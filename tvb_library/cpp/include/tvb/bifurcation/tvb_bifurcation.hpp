@@ -1026,7 +1026,11 @@ inline std::string decode_auto_itp(int itp) {
   if (itp == 7) return "PD";
   if (itp == 8) return "TR";
   if (itp == 9) return "EP";
+  if (itp == -21 || itp == -31) return "BT";
+  if (itp == -22) return "CP";
+  if (itp == -23 || itp == -33) return "ZH";
   if (itp == -32) return "GH";
+  if (itp == -35) return "HH";
   if (itp < 0) {
     const int base = std::abs(itp) % 10;
     if (base == 4) return "UZ";
@@ -1352,7 +1356,14 @@ inline bool compute_first_lyapunov(const EvalFFn &eval_f, int n,
   deriv2a(eval_f, n, x, p0, p1, qI, b.data());
   deriv2b(eval_f, n, x, p0, p1, qR, qI, c.data());
   for (size_t i = 0; i < N; ++i) ab_sum[i] = a[i] + b[i];
-  if (!solve_linear_system(n, J, ab_sum.data(), r.data(), 1e-14)) return false;
+  double j_inf = 0.0;
+  for (size_t i = 0; i < N * N; ++i) {
+    j_inf = std::max(j_inf, std::fabs(J[i]));
+  }
+  if (!std::isfinite(j_inf)) return false;
+  const double j_tol = std::max(1e-14, 1e-12 * j_inf);
+  const double ms_tol = std::max(1e-14, 1e-12 * (j_inf + 2.0 * omega));
+  if (!solve_linear_system(n, J, ab_sum.data(), r.data(), j_tol)) return false;
 
   std::vector<double> Ms(N2 * N2, 0.0);
   std::vector<double> rhs_s(N2, 0.0);
@@ -1368,7 +1379,7 @@ inline bool compute_first_lyapunov(const EvalFFn &eval_f, int n,
     rhs_s[N + i] = 2.0 * c[i];
   }
   if (!solve_linear_system(static_cast<int>(N2), Ms.data(), rhs_s.data(),
-                           s_vec.data(), 1e-14)) {
+                           s_vec.data(), ms_tol)) {
     return false;
   }
   const double *sR = s_vec.data();
@@ -1447,7 +1458,10 @@ inline void detect_codim2_special_points(
     double psi_bt = 0.0;
     double psi_cp = 0.0;
     double zh_prod = 1.0;
+    int n_rem_complex_pos = 0;
     bool has_complex_rem = false;
+    std::vector<double> rem_complex_wr;
+    std::vector<double> rem_complex_wi;
     double omega = 0.0;
     double abs_omega = 0.0;
     bool has_l1 = false;
@@ -1509,16 +1523,17 @@ inline void detect_codim2_special_points(
             zero_idx = i;
           }
         }
-        std::vector<size_t> rem;
+        // Track only remaining complex conjugate pairs (wi > 1e-5) so purely
+        // real neutral saddles never trigger false ZH detections or mask crossings.
+        double prod = 1.0;
         for (size_t i = 0; i < N; ++i) {
           if (i == zero_idx) continue;
-          rem.push_back(i);
-          if (wi[i] > 1e-5) d.has_complex_rem = true;
-        }
-        double prod = 1.0;
-        for (size_t a = 0; a < rem.size(); ++a) {
-          for (size_t b = a + 1u; b < rem.size(); ++b) {
-            prod *= (wr[rem[a]] + wr[rem[b]]);
+          if (wi[i] > 1e-5) {
+            d.has_complex_rem = true;
+            prod *= wr[i];
+            if (wr[i] > 0.0) ++d.n_rem_complex_pos;
+            d.rem_complex_wr.push_back(wr[i]);
+            d.rem_complex_wi.push_back(wi[i]);
           }
         }
         d.zh_prod = prod;
@@ -1577,6 +1592,22 @@ inline void detect_codim2_special_points(
     return ty == "CP" || ty == "BT" || ty == "GH" || ty == "ZH" || ty == "HH";
   };
 
+  auto codim2_itp = [is_lp2](const std::string &ty) -> int {
+    // Distinct negative codes avoid colliding with AUTO2000 positive codes (21/22/23/31/32/33)
+    // and with UZ/MX (|itp| % 10 == 4 or 9).
+    if (is_lp2) {
+      if (ty == "CP") return -22;
+      if (ty == "BT") return -21;
+      if (ty == "ZH") return -23;
+      return -23;
+    }
+    if (ty == "GH") return -32;
+    if (ty == "BT") return -31;
+    if (ty == "ZH") return -33;
+    if (ty == "HH") return -35;
+    return -33;
+  };
+
   auto upsert_codim2 = [&](const std::string &ty, const std::vector<double> &x,
                            double p0, double p1, double omega_opt) {
     SpecialPointData *best_sp = nullptr;
@@ -1594,15 +1625,32 @@ inline void detect_codim2_special_points(
     }
     const double tol = 0.05 * std::max(1.0, std::hypot(p0, p1));
     if (best_sp != nullptr && best_dist < tol) {
+      best_sp->itp = codim2_itp(ty);
       best_sp->ty = ty;
+      best_sp->par1 = p0;
+      best_sp->par2 = p1;
+      if (best_sp->par.empty()) {
+        best_sp->par = restart_sp.par;
+      }
+      if (best_sp->par.size() < static_cast<size_t>(NPARX)) {
+        best_sp->par.resize(static_cast<size_t>(NPARX), 0.0);
+      }
+      best_sp->par[slot1] = p0;
+      best_sp->par[slot2] = p1;
+      if (omega_opt > 1e-6) {
+        best_sp->period = kTwoPi / omega_opt;
+        best_sp->par[10] = best_sp->period;
+      } else {
+        best_sp->period = best_sp->par[10];
+      }
+      best_sp->u = x;
+      best_sp->u1_based.assign(N + 1u, 0.0);
+      for (size_t j = 0; j < N; ++j) best_sp->u1_based[j + 1u] = x[j];
+      best_sp->nar = static_cast<int>(N + 1u);
       return;
     }
     SpecialPointData sp;
-    if (is_lp2) {
-      sp.itp = (ty == "CP") ? 22 : 23;
-    } else {
-      sp.itp = (ty == "GH") ? 32 : (ty == "BT" ? 31 : 33);
-    }
+    sp.itp = codim2_itp(ty);
     sp.ty = ty;
     sp.lab = next_lab++;
     sp.par1 = p0;
@@ -1657,20 +1705,42 @@ inline void detect_codim2_special_points(
             (std::fabs(denom) > 1e-15) ? (-a.psi_cp / denom) : 0.5;
         interp_pt(k - 1u, k, alpha, ix, ip0, ip1);
         upsert_codim2("CP", ix, ip0, ip1, 0.0);
-      } else if (bt_cross) {
+      }
+      if (bt_cross) {
         const double denom = b.psi_bt - a.psi_bt;
         const double alpha =
             (std::fabs(denom) > 1e-15) ? (-a.psi_bt / denom) : 0.5;
         interp_pt(k - 1u, k, alpha, ix, ip0, ip1);
         upsert_codim2("BT", ix, ip0, ip1, 0.0);
       }
-      if (ndim >= 3 && a.has_complex_rem && b.has_complex_rem &&
-          a.zh_prod * b.zh_prod < 0.0) {
-        const double denom = b.zh_prod - a.zh_prod;
-        const double alpha =
-            (std::fabs(denom) > 1e-15) ? (-a.zh_prod / denom) : 0.5;
-        interp_pt(k - 1u, k, alpha, ix, ip0, ip1);
-        upsert_codim2("ZH", ix, ip0, ip1, 0.0);
+      if (ndim >= 3 && a.has_complex_rem && b.has_complex_rem) {
+        std::vector<bool> used_b(b.rem_complex_wi.size(), false);
+        for (size_t ia = 0; ia < a.rem_complex_wi.size(); ++ia) {
+          const double wia = a.rem_complex_wi[ia];
+          int best_ib = -1;
+          double best_dwi = std::numeric_limits<double>::infinity();
+          for (size_t ib = 0; ib < b.rem_complex_wi.size(); ++ib) {
+            if (used_b[ib]) continue;
+            const double dwi = std::fabs(b.rem_complex_wi[ib] - wia);
+            const double tol_wi =
+                0.5 * std::max(1.0, std::max(wia, b.rem_complex_wi[ib]));
+            if (dwi < tol_wi && dwi < best_dwi) {
+              best_dwi = dwi;
+              best_ib = static_cast<int>(ib);
+            }
+          }
+          if (best_ib < 0) continue;
+          used_b[static_cast<size_t>(best_ib)] = true;
+          const double wra = a.rem_complex_wr[ia];
+          const double wrb = b.rem_complex_wr[static_cast<size_t>(best_ib)];
+          if (wra * wrb < 0.0) {
+            const double denom = wrb - wra;
+            const double alpha =
+                (std::fabs(denom) > 1e-15) ? (-wra / denom) : 0.5;
+            interp_pt(k - 1u, k, alpha, ix, ip0, ip1);
+            upsert_codim2("ZH", ix, ip0, ip1, 0.0);
+          }
+        }
       }
     }
     for (auto &sp : special_points) {
@@ -1702,24 +1772,41 @@ inline void detect_codim2_special_points(
     for (size_t k = 1; k < num_u; ++k) {
       const Diag &a = diag[k - 1u];
       const Diag &b = diag[k];
-      if (a.omega * b.omega < 0.0) {
+      const bool bt_cross = (a.omega * b.omega < 0.0);
+      const bool zh_cross =
+          (ndim >= 3 && a.n_non_hopf_real_pos != b.n_non_hopf_real_pos &&
+           a.abs_omega > 1e-4 && b.abs_omega > 1e-4);
+      const bool hh_cross =
+          (ndim >= 4 && a.has_second_complex && b.has_second_complex &&
+           a.hh_prod * b.hh_prod < 0.0);
+      if (bt_cross) {
         const double denom = b.omega - a.omega;
         const double alpha =
             (std::fabs(denom) > 1e-15) ? (-a.omega / denom) : 0.5;
         interp_pt(k - 1u, k, alpha, ix, ip0, ip1);
         upsert_codim2("BT", ix, ip0, ip1, 0.0);
       }
-      if (a.has_l1 && b.has_l1 && a.l1 * b.l1 < 0.0) {
+      if (!bt_cross && !zh_cross && !hh_cross &&
+          a.has_l1 && b.has_l1 && a.l1 * b.l1 < 0.0) {
         const double denom = b.l1 - a.l1;
         const double alpha = (std::fabs(denom) > 1e-15) ? (-a.l1 / denom) : 0.5;
         interp_pt(k - 1u, k, alpha, ix, ip0, ip1);
         const double t_alpha = std::min(1.0, std::max(0.0, alpha));
         const double om =
             (1.0 - t_alpha) * a.abs_omega + t_alpha * b.abs_omega;
-        upsert_codim2("GH", ix, ip0, ip1, om);
+        if (om > 1e-4) {
+          eval_j(ix.data(), ip0, ip1, J.data());
+          double l1_mid = 0.0;
+          const bool mid_ok = compute_first_lyapunov(
+              eval_f, ndim, ix.data(), ip0, ip1, om, J.data(), l1_mid);
+          if (mid_ok &&
+              std::fabs(l1_mid) <
+                  0.5 * std::min(std::fabs(a.l1), std::fabs(b.l1))) {
+            upsert_codim2("GH", ix, ip0, ip1, om);
+          }
+        }
       }
-      if (ndim >= 3 && a.n_non_hopf_real_pos != b.n_non_hopf_real_pos &&
-          a.abs_omega > 1e-4 && b.abs_omega > 1e-4) {
+      if (zh_cross) {
         const double denom = b.non_hopf_det - a.non_hopf_det;
         const double alpha =
             (std::fabs(denom) > 1e-15) ? (-a.non_hopf_det / denom) : 0.5;
@@ -1729,8 +1816,7 @@ inline void detect_codim2_special_points(
             (1.0 - t_alpha) * a.abs_omega + t_alpha * b.abs_omega;
         upsert_codim2("ZH", ix, ip0, ip1, om);
       }
-      if (ndim >= 4 && a.has_second_complex && b.has_second_complex &&
-          a.hh_prod * b.hh_prod < 0.0) {
+      if (hh_cross) {
         const double denom = b.hh_prod - a.hh_prod;
         const double alpha =
             (std::fabs(denom) > 1e-15) ? (-a.hh_prod / denom) : 0.5;
@@ -2454,9 +2540,6 @@ inline ContinuationResult run_auto2000_impl(
           prep_sp = &sp;
           break;
         }
-      }
-      if (prep_sp == nullptr && !stage1.special_points.empty()) {
-        prep_sp = &stage1.special_points.back();
       }
       if (prep_sp == nullptr) {
         ContinuationResult err_res;

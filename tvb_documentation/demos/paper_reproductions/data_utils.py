@@ -671,14 +671,41 @@ def _fetch_openneuro_dk84_scan(
 
     dseg_url = f"{OPENNEURO_DS002790_BASE}/derivatives/fmriprep/{sid}/func/{sid}_task-{task}_acq-seq_space-T1w_desc-aparcaseg_dseg.nii.gz"
     bold_url = f"{OPENNEURO_DS002790_BASE}/derivatives/fmriprep/{sid}/func/{sid}_task-{task}_acq-seq_space-T1w_desc-preproc_bold.nii.gz"
-    d_arr, _, _, d_dims = _read_nifti1_header_and_data(dseg_url)
-    nvox = int(d_dims[1]) * int(d_dims[2]) * int(d_dims[3])
-    dseg_flat = d_arr[:nvox].astype(np.int32)
-
+    d_arr, d_slope, d_inter, d_dims = _read_nifti1_header_and_data(dseg_url)
+    if int(d_dims[0]) < 3:
+        raise ValueError(f"Expected 3D/4D dseg NIfTI, got dim[0]={d_dims[0]}")
+    d_is_identity = (
+        d_slope == 0.0
+        or not np.isfinite(d_slope)
+        or (d_slope == 1.0 and d_inter == 0.0)
+    )
+    if not d_is_identity:
+        raise ValueError(
+            f"Unsupported non-identity dseg NIfTI scaling (scl_slope={d_slope}, scl_inter={d_inter})"
+        )
     b_arr, slope, inter, b_dims = _read_nifti1_header_and_data(bold_url)
+    if int(b_dims[0]) < 4:
+        raise ValueError(f"Expected 4D BOLD NIfTI, got dim[0]={b_dims[0]}")
+    if tuple(d_dims[1:4]) != tuple(b_dims[1:4]):
+        raise ValueError(
+            f"dseg spatial dims {tuple(d_dims[1:4])} do not match bold spatial dims {tuple(b_dims[1:4])}"
+        )
+    nvox = int(d_dims[1]) * int(d_dims[2]) * int(d_dims[3])
     nt = int(b_dims[4])
+    if nvox <= 0 or nt <= 0:
+        raise ValueError(f"Invalid NIfTI dimensions: dseg={d_dims}, bold={b_dims}")
+    if d_arr.size < nvox:
+        raise ValueError(f"dseg payload too short ({d_arr.size} < {nvox})")
+    if b_arr.size < nvox * nt:
+        raise ValueError(f"bold payload too short ({b_arr.size} < {nvox * nt})")
+    dseg_flat = d_arr[:nvox].astype(np.int32)
     bold_tv = b_arr[: nvox * nt].reshape(nt, nvox).astype(np.float32)
-    if slope != 0.0 and np.isfinite(slope):
+    b_is_identity = (
+        slope == 0.0
+        or not np.isfinite(slope)
+        or (slope == 1.0 and inter == 0.0)
+    )
+    if not b_is_identity:
         bold_tv = bold_tv * np.float32(slope) + np.float32(inter)
 
     lut = _build_fs_lut(csv_path, region_labels, int(max(dseg_flat.max(), 2100)))
@@ -1620,57 +1647,12 @@ def compose_paired_figure(
     return fig
 
 
-def _pcist_select_components(
-    sig_tc: np.ndarray,
-    t_base: np.ndarray,
-    t_resp: np.ndarray,
-    max_var: float,
-    min_snr: float,
-) -> np.ndarray:
-    """Return SNR-filtered SVD temporal components ``(n_comp, T)`` for PCIst."""
-    centered = sig_tc - sig_tc[:, t_base].mean(axis=1, keepdims=True)
-    u_mat, s_vals, vt_mat = np.linalg.svd(centered[:, t_resp], full_matrices=False)
-    var = s_vals ** 2
-    total_var = float(np.sum(var))
-    if total_var <= 1e-18:
-        return np.zeros((0, sig_tc.shape[1]), dtype=np.float64)
-    cum = np.cumsum(var) / total_var
-    n_keep = int(np.searchsorted(cum, float(max_var))) + 1
-    n_keep = min(n_keep, u_mat.shape[1])
-    proj = u_mat[:, :n_keep].T @ centered
-    rms_base = np.sqrt(np.mean(proj[:, t_base] ** 2, axis=1) + 1e-18)
-    rms_resp = np.sqrt(np.mean(proj[:, t_resp] ** 2, axis=1) + 1e-18)
-    snr = rms_resp / rms_base
-    return proj[snr > float(min_snr)]
-
-
-def _pcist_component_delta(
-    comp: np.ndarray,
-    t_base: np.ndarray,
-    t_resp: np.ndarray,
-    k: float,
-    n_steps: int,
-) -> float:
-    """Compute max state-transition difference ``max_eps(N_resp - k * N_base)`` for 1 component."""
-    def _dist(seg: np.ndarray) -> np.ndarray:
-        return np.abs(seg[:, None] - seg[None, :])
-
-    d_base = _dist(comp[t_base])
-    d_resp = _dist(comp[t_resp])
-    max_d = float(max(np.max(d_resp), np.max(d_base), 1e-12))
-    eps_grid = np.linspace(0.0, max_d, max(8, int(n_steps)))
-    n_b = max(1, int(t_base.size))
-    n_r = max(1, int(t_resp.size))
-    best = 0.0
-    for eps in eps_grid:
-        mb = (d_base <= eps).astype(np.int8)
-        mr = (d_resp <= eps).astype(np.int8)
-        tb = float(np.sum(np.abs(np.diff(mb, axis=1)))) / (n_b * n_b)
-        tr = float(np.sum(np.abs(np.diff(mr, axis=1)))) / (n_r * n_r)
-        val = (tr - float(k) * tb) * n_r
-        if val > best:
-            best = val
-    return best
+from tvb.analyzers.complexity import (
+    _pcist_component_delta,
+    _pcist_null_snr_floor,
+    _pcist_select_components,
+    compute_pcist,
+)
 
 
 def compute_pcist_comolatti(
@@ -1685,6 +1667,10 @@ def compute_pcist_comolatti(
 ) -> float:
     """Compute Comolatti et al. (2019) SVD + SNR-filtered state-transition ``PCIst``.
 
+    Delegates directly to :func:`tvb.analyzers.complexity.compute_pcist` so demo
+    helpers stay bit-for-bit aligned with the library null-SNR floor, NaN guard,
+    and scale-invariant normalization.
+
     Parameters
     ----------
     evoked_ts : ndarray, shape ``(T, C)`` or ``(C, T)``
@@ -1693,19 +1679,14 @@ def compute_pcist_comolatti(
     baseline_mask, response_mask : bool ndarray of length ``T``
         Masks selecting baseline and post-stimulus response samples.
     """
-    arr = np.asarray(evoked_ts, dtype=np.float64)
-    b_mask = np.asarray(baseline_mask, dtype=bool)
-    r_mask = np.asarray(response_mask, dtype=bool)
-    if arr.ndim == 1:
-        arr = arr[:, None]
-    sig_tc = arr.T if arr.shape[0] == b_mask.size else arr
-    t_base = np.flatnonzero(b_mask)
-    t_resp = np.flatnonzero(r_mask)
-    if t_base.size < 4 or t_resp.size < 4:
-        return 0.0
-    comps = _pcist_select_components(sig_tc, t_base, t_resp, max_var, min_snr)
-    if comps.shape[0] == 0:
-        return 0.0
     return float(
-        sum(_pcist_component_delta(comps[i], t_base, t_resp, k, n_steps) for i in range(comps.shape[0]))
+        compute_pcist(
+            evoked_ts,
+            baseline_mask,
+            response_mask,
+            max_var=max_var,
+            min_snr=min_snr,
+            k=k,
+            n_steps=n_steps,
+        )
     )

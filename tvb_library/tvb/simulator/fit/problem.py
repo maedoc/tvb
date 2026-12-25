@@ -1242,7 +1242,16 @@ class FitProblem(ReprHTMLMixin):
                     t_vec = raw_tmap.get(sname, getattr(sweep_result, "raw_times", None))
             elif ms.kind in (_ir.MonitorKind.Bold, _ir.MonitorKind.BoldRegionROI):
                 bold_dict = getattr(sweep_result, "bold", None) or {}
-                t_vec = getattr(sweep_result, "times", None)
+                t_vec = getattr(sweep_result, "bold_times", None)
+                if t_vec is None and getattr(ms, "period", 0.0) > 0.0:
+                    cand_b = (
+                        bold_dict.get("global")
+                        if not is_local and "global" in bold_dict
+                        else (next(iter(bold_dict.values())) if not is_local and len(bold_dict) == 1 and len(self.net_spec.subnets) == 1 else (bold_dict.get(sname) if is_local and sname is not None else None))
+                    )
+                    if cand_b is not None and np.asarray(cand_b).ndim >= 2:
+                        n_b = int(np.asarray(cand_b).shape[1])
+                        t_vec = np.arange(1, n_b + 1, dtype=np.float64) * float(ms.period)
                 if not is_local and "global" in bold_dict:
                     data_5d = bold_dict["global"]
                 elif not is_local and len(bold_dict) == 1 and len(self.net_spec.subnets) == 1:
@@ -1358,6 +1367,57 @@ class FitProblem(ReprHTMLMixin):
                 UserWarning,
                 stacklevel=2,
             )
+
+        is_stoch = any(
+            sn.noise.kind != _ir.NoiseKind.Disabled for sn in self.net_spec.subnets
+        ) or any(
+            ms.obsnoise.kind != _ir.NoiseKind.Disabled for ms in self.mon_specs
+        )
+        if is_stoch:
+            grid_axes = getattr(sweep_result, "grid_axes", None) or {}
+            has_seed_axis = "seed" in grid_axes
+            all_summary_targets = bool(self.targets) and all(
+                self._is_fc_or_fcd_target(t)
+                or (
+                    isinstance(t, FeatureTarget)
+                    and str(t.feature).lower() in ("psd", "periodogram_psd", "welch_psd", "coherence", "spectral_coherence", "band_coherence")
+                )
+                for t in self.targets
+            )
+            if not has_seed_axis and not all_summary_targets:
+                snap = getattr(sweep_result, "snapshot", None)
+                snap_map = snap if isinstance(snap, Mapping) else {}
+                shared_noise_meta = getattr(sweep_result, "shared_noise", None)
+                if shared_noise_meta is None and "shared_noise" in snap_map:
+                    shared_noise_meta = snap_map["shared_noise"]
+                row_seeds_meta = getattr(sweep_result, "row_seeds", None)
+                if row_seeds_meta is None and "row_seeds" in snap_map:
+                    row_seeds_meta = snap_map["row_seeds"]
+                warn_reason: Optional[str] = None
+                if shared_noise_meta is False and n_sw > 1:
+                    warn_reason = "shared_noise=False"
+                elif row_seeds_meta is not None:
+                    rs_arr = np.asarray(row_seeds_meta).ravel()
+                    if rs_arr.size > 1 and np.unique(rs_arr).size > 1:
+                        warn_reason = "row-varying noise seeds"
+                    elif (
+                        rs_arr.size >= 1
+                        and self.seeds
+                        and int(rs_arr[0]) != int(self.seeds[0])
+                    ):
+                        warn_reason = (
+                            f"sweep seed {int(rs_arr[0])} != FitProblem.seed {int(self.seeds[0])}"
+                        )
+                elif shared_noise_meta is None and n_sw > 1:
+                    warn_reason = "sweep does not record shared_noise/CRN metadata"
+                if warn_reason is not None:
+                    warnings.warn(
+                        f"score_sweep is scoring a stochastic FitProblem against a sweep with "
+                        f"{warn_reason}; pass shared_noise=True (and matching seed=) to nb.sweep "
+                        "for common-random-numbers (CRN) loss matching.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
         losses = data_losses + prior_losses
         sort_key = np.where(np.isfinite(losses), losses, np.inf)
@@ -1861,11 +1921,15 @@ def simulate(
         coupling_schedule=coupling_schedule,
         _allow_empty=True,
     )
-    if cubic_delays:
-        updated_projs = []
-        for pr in prob.net_spec.projections:
-            pr.delay_interp = _ir.DelayInterp.CubicHermite
-            updated_projs.append(pr)
+    target_interp = _ir.DelayInterp.CubicHermite if cubic_delays else _ir.DelayInterp.Nearest
+    changed = False
+    updated_projs = []
+    for pr in prob.net_spec.projections:
+        if pr.delay_interp != target_interp:
+            pr.delay_interp = target_interp
+            changed = True
+        updated_projs.append(pr)
+    if changed:
         prob.net_spec.projections = updated_projs
         prob.compiled_net = _ir.compile_network(prob.net_spec)
         prob.monitor_plan = _ir.plan_monitors(prob.compiled_net, prob.mon_specs)

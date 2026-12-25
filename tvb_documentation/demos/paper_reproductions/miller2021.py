@@ -312,9 +312,10 @@ def map_mni_to_dk68(mni_xyz: np.ndarray, dk_centres: np.ndarray) -> np.ndarray:
     # Align MNI152 (x=L->R, y=P->A, z=I->S) to connectivity_68.zip (x=A->P, y=R->L, z=I->S)
     mni_rot = np.stack([-pts[:, 1], -pts[:, 0], pts[:, 2]], axis=1)
     # Standardize onto DK-68 anatomical bounding box so left temporal maps cleanly to l_* parcels
-    mni_min = np.array([-102.0, -78.0, -55.0], dtype=np.float64)
-    mni_max = np.array([72.0, 78.0, 82.0], dtype=np.float64)
-    mni_u = (mni_rot - mni_min) / (mni_max - mni_min)
+    # After negating y in [-102, +72], -y spans [-72, +102] (anterior -> posterior).
+    mni_min = np.array([-72.0, -78.0, -55.0], dtype=np.float64)
+    mni_max = np.array([102.0, 78.0, 82.0], dtype=np.float64)
+    mni_u = np.clip((mni_rot - mni_min) / (mni_max - mni_min), 0.0, 1.0)
     dk_min = dk.min(axis=0)
     dk_max = dk.max(axis=0)
     pts_dk = dk_min + mni_u * (dk_max - dk_min)

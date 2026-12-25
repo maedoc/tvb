@@ -1009,16 +1009,14 @@ template <typename S>
     } else if (pb == 0.0) {
       if (pe == 1.0) {
         for (int k = 0; k < S::width; ++k) {
-          r.dot[k] = is_zero_dual(e.dot[k]) ? b.dot[k] : T(0);
+          r.dot[k] = b.dot[k];
         }
       }
       return r;
     } else if (std::isfinite(pe) && std::floor(pe) == pe) {
       const T term_b = e.val * tvb_ad_pow(b.val, e.val - T(1));
       for (int k = 0; k < S::width; ++k) {
-        if (is_zero_dual(e.dot[k])) {
-          r.dot[k] = is_zero_dual(b.dot[k]) ? T(0) : (term_b * b.dot[k]);
-        }
+        r.dot[k] = is_zero_dual(b.dot[k]) ? T(0) : (term_b * b.dot[k]);
       }
     }
     return r;

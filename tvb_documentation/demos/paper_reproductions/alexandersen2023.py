@@ -32,7 +32,11 @@ REF_FIG_CANDIDATES = (
     "figures/Alexandersen_2023_ref_fig.jpg",
     "tvb_documentation/demos/figures/Alexandersen_2023_ref_fig.jpg",
 )
-OUT_FIG_PATH = "tvb_documentation/demos/figures/reproduce_Alexandersen_2023_alzheimers_oscillatory_slowing.png"
+OUT_FIG_PATH = str(
+    pathlib.Path(__file__).resolve().parents[1]
+    / "figures"
+    / "reproduce_Alexandersen_2023_alzheimers_oscillatory_slowing.png"
+)
 
 
 class AlexandersenHopfExpr(models.Model):

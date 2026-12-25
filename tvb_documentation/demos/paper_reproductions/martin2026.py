@@ -939,10 +939,10 @@ def plot_fig5_fic_and_lsd_5ht2a(res: Dict[str, object]) -> plt.Figure:
     ax.set_xlabel("Global Coupling (G)")
     ax.set_ylabel("FCD KS Distance", color="#2ca02c")
     ax_r.set_ylabel("FC Pearson r", color="#d62728")
-    ax.set_title(f"B. Placebo Fitting (Recov. G*={g_rec:.2f} vs. Target {res['g_true']:.1f})", fontsize=10.2, fontweight="bold")
+    ax.set_title(f"B. Placebo Fitting (Recov. G*={g_rec:.2f} vs. Target {res['g_true']:.1f})", fontsize=10.2, fontweight="bold", pad=42)
     h0, l0 = ax.get_legend_handles_labels()
     h1, l1 = ax_r.get_legend_handles_labels()
-    ax.legend(h0 + h1, l0 + l1, fontsize=7.4, loc="upper left", framealpha=0.92)
+    ax.legend(h0 + h1, l0 + l1, fontsize=7.0, ncol=2, loc="lower center", bbox_to_anchor=(0.5, 1.01), frameon=False)
     ax.grid(alpha=0.25)
 
     ax = axes[1, 0]
@@ -970,5 +970,5 @@ def plot_fig5_fic_and_lsd_5ht2a(res: Dict[str, object]) -> plt.Figure:
 
     fig.suptitle("Martín et al. (2026) — Figures 9 & 10: FIC Control & 5-HT2A Gain Modulation (Proxy Data)",
                  fontsize=12.5, fontweight="bold")
-    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
     return fig

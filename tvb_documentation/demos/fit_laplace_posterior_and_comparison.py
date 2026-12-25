@@ -443,8 +443,8 @@ y_sbi_noisy = sw_res.merged_tavg + np.random.default_rng(101).normal(
 ).astype(np.float32)
 x_train_sbi = extract_rww_summary(y_sbi_noisy)
 x_obs_sbi = extract_rww_summary(y_obs_3d[None, ...])[0]
-npe = NPE(prior=PRIOR_3D, estimator="MAF", seed=77)
-npe.fit(theta_sbi_bank, x_train_sbi, epochs=90, batch_size=128)
+npe = NPE(prior=PRIOR_3D, estimator="MAF")
+npe.fit(theta_sbi_bank, x_train_sbi, epochs=90, batch_size=128, seed=77)
 t0_query = time.perf_counter()
 sbi_draws = npe.sample(x_obs_sbi, n_samples=1400, seed=78)
 sbi_query_s = time.perf_counter() - t0_query

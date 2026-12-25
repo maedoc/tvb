@@ -168,21 +168,22 @@ sim_sel = Simulator(
 )
 ((_, y_sel),) = sim_sel.run(initial_conditions=[subnet_sel.zero_states()])
 
-mean_abs_v = np.abs(y_sel[:, 0, :, 0]).mean(axis=0)
-print("Mean |V| per node:", np.round(mean_abs_v, 4))
-assert mean_abs_v[0] != mean_abs_v[2]
+mean_v = y_sel[:, 0, :, 0].mean(axis=0)
+print("Mean V per node:", np.round(mean_v, 4))
+assert mean_v[0] > mean_v[2]
 
-fig, ax = plt.subplots(figsize=(7, 3.5))
+fig, ax = plt.subplots(figsize=(7, 3.8))
 colors = ["tab:red" if i < 2 else "tab:blue" for i in range(n_nodes)]
-ax.bar(range(n_nodes), mean_abs_v, color=colors)
+ax.bar(range(n_nodes), mean_v, color=colors)
+ax.axhline(0.0, color="0.4", linewidth=0.8, linestyle="--")
 ax.set_xticks(range(n_nodes))
 ax.set_xticklabels([f"Node {i}" for i in range(n_nodes)])
-ax.set_ylabel("Mean |V| (a.u.)")
-ax.set_title("Section 3 — Spatial selectivity: stimulated vs. unstimulated nodes")
+ax.set_ylabel("Mean V (a.u.)")
+ax.set_title("Section 3 — Spatial selectivity: stimulated vs. unstimulated nodes", pad=30)
 ax.legend(handles=[
     Patch(color="tab:red", label="Stimulated (nodes 0, 1)"),
     Patch(color="tab:blue", label="Unstimulated (nodes 2–4)"),
-], loc="upper right")
+], loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2, frameon=False)
 ax.grid(axis="y", alpha=0.3)
 fig.tight_layout()
 plt.show()

@@ -27,7 +27,7 @@
 #    revealed by `NPE(estimator="NSF", ensemble_size=2)` and `active_subspace`.
 # 3. **Break the degeneracy** using evoked pre/during/post `windows_ms` plus
 #    `n_peaks` inside `FeaturePipeline`, tightening posterior uncertainty on $J$
-#    by more than $4\times$.
+#    by $\approx 4\times$.
 # 4. Validate the amortized posterior via `evaluate_calibration`,
 #    `calibration_plot`, `pairplot`, and `.npz`/`.h5` roundtrip persistence.
 

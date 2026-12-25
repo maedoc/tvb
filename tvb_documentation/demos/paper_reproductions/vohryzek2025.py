@@ -246,12 +246,12 @@ def _eval_prior_multiseed(
     """Evaluate a connectome prior across multiple noise seeds at fixed (G=0.30, a=-0.02)."""
     c = _make_conn(base, w, lengths=d_euc if use_euc_lengths else None)
     fc_rs, lr_rs, ks_vals, metas, turbs, profiles = [], [], [], [], [], []
-    fc_sum = np.zeros_like(fc_gt)
+    fc_z_sum = np.zeros_like(fc_gt)
     turb_lams = None
     for sd in seeds:
         ts = _run_suphopf_sim(c, g_val=0.30, a_val=-0.02, length_ms=60_000.0, seed=sd)
         fc = _fc_matrix(ts)
-        fc_sum += fc
+        fc_z_sum += np.arctanh(np.clip(fc, -0.999999, 0.999999))
         fcd = _compute_fcd(ts)
         fcd_tri = fcd[np.triu_indices(fcd.shape[0], k=1)]
         dyn = _dynamic_metrics(ts, d_euc)
@@ -263,11 +263,13 @@ def _eval_prior_multiseed(
         profiles.append(dyn["turb_profile"])
         turb_lams = dyn["turb_lambdas"]
     prof_arr = np.asarray(profiles)
+    fc_mean = np.tanh(fc_z_sum / len(seeds))
+    np.fill_diagonal(fc_mean, 1.0)
     return {
-        "fc": fc_sum / len(seeds),
-        "fc_r": float(np.mean(fc_rs)),
+        "fc": fc_mean,
+        "fc_r": float(np.tanh(np.arctanh(np.clip(fc_rs, -0.999999, 0.999999)).mean())),
         "fc_r_sd": float(np.std(fc_rs)),
-        "fc_lr_r": float(np.mean(lr_rs)),
+        "fc_lr_r": float(np.tanh(np.arctanh(np.clip(lr_rs, -0.999999, 0.999999)).mean())),
         "fc_lr_r_sd": float(np.std(lr_rs)),
         "fcd_ks": float(np.mean(ks_vals)),
         "fcd_ks_sd": float(np.std(ks_vals)),
@@ -366,13 +368,13 @@ def run_vulkan_suphopf_sweeps(setup: Dict[str, object], n_seeds: int = 3) -> Dic
             "a_vals": a_vals,
         }
 
-    # Evaluate detailed metrics across all 6 priors (n_seeds) at fixed (G=0.30, a=-0.02).
+    # Evaluate detailed metrics across all 6 priors (n_seeds) at fixed (G=0.30, a=-0.02),
+    # using identical Euclidean centroid distances across all 6 priors to avoid confounding topology with DTI tract lengths.
     summary: Dict[str, Dict[str, object]] = {}
     for idx, (key, w) in enumerate(setup["priors"].items()):
         seeds = tuple(200 + idx * 10 + s for s in range(n_seeds))
-        use_euc = key != "Short_only"
         summary[key] = _eval_prior_multiseed(
-            base, w, d_euc, iu, lr_iu, fc_gt, fcd_gt_tri, seeds, use_euc_lengths=use_euc
+            base, w, d_euc, iu, lr_iu, fc_gt, fcd_gt_tri, seeds, use_euc_lengths=True
         )
 
     return {
@@ -478,8 +480,8 @@ def _plot_sweep_landscapes(fig: plt.Figure, gs, sweep_res: Dict[str, object]) ->
             vmax=vk_vmax,
             extent=[ginfo["a_vals"][0], ginfo["a_vals"][-1], ginfo["g_vals"][0], ginfo["g_vals"][-1]],
         )
-        ax.scatter([-0.02], [0.30], marker="o", s=38, facecolor="none", edgecolor="white", lw=1.4, label="fixed (0.30, -0.02)")
-        ax.scatter([ginfo["best_a"]], [ginfo["best_g"]], marker="*", s=80, color="lime", edgecolor="black", lw=0.5, label=f"best r={ginfo['best_lr_fc']:.2f}")
+        ax.scatter([-0.02], [0.30], marker="o", s=38, facecolor="none", edgecolor="white", lw=1.4, clip_on=False, zorder=5, label="fixed (0.30, -0.02)")
+        ax.scatter([ginfo["best_a"]], [ginfo["best_g"]], marker="*", s=80, color="lime", edgecolor="black", lw=0.5, clip_on=False, zorder=6, label=f"best r={ginfo['best_lr_fc']:.2f}")
         ax.set(title=f"Vulkan LR-FC: {key}", xlabel="Bifurcation param a", ylabel="Coupling G" if col == 1 else "")
         ax.legend(fontsize=6.0, loc="lower left", frameon=True, facecolor="black", labelcolor="white", framealpha=0.55)
         axes_bc.append(ax)

@@ -239,10 +239,10 @@ def plot_tvb_ccep_comparison(
     ax = axes[0, 0]
     colors = plt.cm.viridis(np.linspace(0.1, 0.9, len(waveforms)))
     for (spd, (t_rel, trace)), col in zip(waveforms.items(), colors):
-        m = (t_rel >= -20.0) & (t_rel <= 110.0)
+        m = (t_rel >= -20.0) & (t_rel <= 160.0)
         ax.plot(t_rel[m], trace[m], color=col, linewidth=1.8, label=f"v = {spd:.1f} m/s")
     ax.axvline(0.0, color="#64748b", linestyle="--", linewidth=1.0)
-    ax.set_xlim(-20.0, 110.0)
+    ax.set_xlim(-20.0, 160.0)
     ax.set_xlabel("Time from pulse onset (ms)")
     ax.set_ylabel("PSP difference y1 − y2 (mV)")
     title_a = "Simulated Distant Cortical CCEP Waveform"
@@ -272,17 +272,28 @@ def plot_tvb_ccep_comparison(
 
     ax = axes[1, 1]
     mono_lat = np.minimum.accumulate(sim_med_n1)
-    matched_speed = np.interp(emp_med_n1, mono_lat[::-1], speeds[::-1])
-    frac_ceil = float(np.mean(emp_med_n1 <= mono_lat[-1]))
-    ax.scatter(emp_ages, matched_speed, s=26, color="#7c3aed", alpha=0.8, label="Inferred TVB speed")
+    # Align model synaptic peak offset (tau_syn_sim from linear fit vs. 1/v) to empirical tau_syn = 10 ms.
+    _, tau_syn_sim = np.polyfit(1.0 / np.asarray(speeds, dtype=np.float64), mono_lat, 1)
+    tau_syn_emp = 10.0
+    mono_aligned = mono_lat - (float(tau_syn_sim) - tau_syn_emp)
+    matched_speed = np.interp(emp_med_n1, mono_aligned[::-1], speeds[::-1])
+    frac_ceil = float(np.mean(emp_med_n1 <= mono_aligned[-1]))
+    frac_floor = float(np.mean(emp_med_n1 >= mono_aligned[0]))
+    ax.scatter(emp_ages, matched_speed, s=26, color="#7c3aed", alpha=0.8, label="Inferred TVB speed (τ_syn-aligned)")
     coeffs = np.polyfit(emp_ages, matched_speed, deg=2)
     xg = np.linspace(float(emp_ages.min()), float(emp_ages.max()), 100)
     ax.plot(xg, np.polyval(coeffs, xg), color="#ea580c", linewidth=2.2, label="Quadratic trend")
-    ax.axhline(float(speeds[-1]), color="#64748b", linestyle=":", linewidth=1.1, label=f"Sim cap ({speeds[-1]:.0f} m/s; {100*frac_ceil:.0f}% at cap)")
+    ax.axhline(
+        float(speeds[-1]),
+        color="#64748b",
+        linestyle=":",
+        linewidth=1.1,
+        label=f"Sim cap ({speeds[-1]:.0f} m/s; {100*frac_ceil:.0f}% ceil, {100*frac_floor:.0f}% floor)",
+    )
     ax.set_xlabel("Empirical age (years)")
     ax.set_ylabel("Inferred TVB speed v (m/s)")
-    ax.set_title("Effective Myelination Trajectory Mapped to ds004080")
-    ax.legend(frameon=False, fontsize=8)
+    ax.set_title(f"Effective Myelination (τ_syn: {tau_syn_sim:.1f} → {tau_syn_emp:.0f} ms)")
+    ax.legend(frameon=False, fontsize=7.5)
     ax.grid(alpha=0.25)
 
     fig.tight_layout(rect=(0, 0, 1, 0.94))

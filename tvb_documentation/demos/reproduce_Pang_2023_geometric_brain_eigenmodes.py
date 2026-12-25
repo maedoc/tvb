@@ -36,7 +36,7 @@
 # | Cortical mesh | `fsLR_32k` midthickness LH (~32k vertices) | Bundled TVB `cortex_16384.zip` LH (`8,192` vertices) + `gdist` |
 # | Geometric modes ($N=200$) | LaPy FEM LBO (mode 200 $\approx 30\;\text{mm}$) | Stage 1 **`CorticalSurface.eigenmodes(n_modes=200)`** (mode 200 $= 40.3\;\text{mm}$) |
 # | EDR graph | Stochastic binary $P=e^{-0.12 d}$ (`1.55%` density) | Stochastic binary $P=e^{-0.12 d}$ on `cortex_16384` LH (`~1.04%` density) |
-# | Connectome & DM | Empirical (`0.10%`) vs density-matched (`1.55%`) | Empirical (`~0.10%`) vs **edge-count-matched** SC (matches EDR `nnz` exactly) |
+# | Connectome & DM | Empirical (`0.10%`) vs density-matched (`1.55%`; **DM > SC**) | Empirical (`~0.10%`) vs **edge-count-matched** SC (matches EDR `nnz`, **inverted**: `SC_DM=0.624 < SC=0.887`, disclosed below) |
 # | Dynamics | `model_neural_waves.m` (1 ms V1 pulse, $t=1\text{–}2\;\text{ms}$) | Custom TVB C++ `ExprVm` (`DampedWaveModeExpr`, **1 ms pulse**) vs calibrated `ReducedWongWang` |
 # | Hemodynamics | Balloon–Windkessel forward model | `tvb.analyzers.apply_balloon_windkessel(..., preset="stephan2007_3t", tr_ms=720.0)` |
 # | Task / FC targets | HCP resting-state (`1200 TRs`) & 47 task contrasts ($N=255$) | 7 synthetic Gaussian **blob proxy maps** & distance-weighted `fc_proxy` (`151 TRs`) |
@@ -139,8 +139,8 @@ plt.show()
 # ## 5. Traveling Waves (Per-Frame Normalized), BOLD FC & Wavelength Removal (Paper Figs. 3–4)
 #
 # Because $\gamma_s = 0.116\;\text{ms}^{-1}$ yields an amplitude decay time constant of $1/\gamma_s \approx 8.6\;\text{ms}$,
-# we mirror Pang et al. (2023) Fig. 4c by plotting **per-frame p99-normalized** snapshots at $t = 6, 16, 36, 42\;\text{ms}$
-# with each frame's absolute p99 amplitude annotated in its title.
+# we mirror Pang et al. (2023) Fig. 4c by plotting **per-frame p99-normalized** snapshots at $t \approx 5.5, 15.5, 35.5, 41.5\;\text{ms}$
+# (0.5 ms bin-center offset from `TemporalAverage`) with each frame's absolute p99 amplitude annotated in its title.
 
 # %%
 fig2 = p23.plot_waves_bold_and_spectrum(data, bases, wave_res, recon)
@@ -162,9 +162,14 @@ plt.show()
 
 # %% [markdown]
 # ## Key Takeaways & Caveats
-# - **Corrected density-matching direction**: Unlike pruning edges, matching the empirical connectome (`~0.10%` density)
+# - **Density-matching ordering inversion vs. Nature Fig. 2c**: Unlike pruning edges, matching the empirical connectome (`~0.10%` density)
 #   to the stochastic binary EDR graph (`P = exp(-0.12 d)`, `~1.04%` density on `cortex_16384` LH vs `1.55%` on `fsLR_32k`)
-#   **adds** SC-weighted inter-regional edges until both graphs share the exact same `nnz`.
+#   **adds** SC-weighted inter-regional edges until both graphs share the exact same `nnz`. However, because
+#   `_sample_sc_edges_to_count` adds `~646k` directed (`~323k` undirected) unweighted parcel-to-parcel jumps uniformly across
+#   vertices without intra-parcel distance locality, those long-range edges drown out the `49,140` local `ring1` mesh edges
+#   by `>13×` in `L_norm`. As a result, **`Connectome (density matched)` (`r = 0.624`) drops below sparse `Connectome`
+#   (`r = 0.887`)**, inverting Nature Fig. 2c (`SC_DM > SC`), and `SC (DM) ψ_20` appears as high-frequency salt-and-pepper noise
+#   (`Geometric = 0.991 ≈ EDR = 0.987 > SC = 0.887 > SC_DM = 0.624`).
 # - **Synthetic proxy targets**: The 7 task-map rows are labeled `Proxy map 1…7` (random 3D Gaussian blobs, **not**
 #   empirical HCP contrasts), `fc_proxy` is a distance-heavy synthetic matrix (`0.65·exp(-d/38) + 0.35·SC`), and the
 #   *Modal FC fit* curve measures self-reconstruction of wave-model resting activity generated in the geometric basis.

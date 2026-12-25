@@ -7,7 +7,7 @@
 # (c) 2012-2025, Baycrest Centre for Geriatric Care ("Baycrest") and others
 # GPL-3.0-or-later
 #
-"""Data loader, pure-Python NIfTI-1 gradient analysis, and plots for Huang et al. (2024).
+"""Data loader (``tvb.io.read_nifti1``), gradient analysis, and plots for Huang et al. (2024).
 
 Reference:
     Huang, Z., Mashour, G. A., & Hudetz, A. G. (2024). Propofol disrupts the
@@ -306,17 +306,80 @@ def compute_matrix_weights(
     return out
 
 
+def compute_matched_white_noise_floor(
+    n_tr: int,
+    n_nodes: int,
+    n_seeds: int,
+    *,
+    tr_s: float = BOLD_TR_S,
+    seed: int = 12345,
+) -> float:
+    """Return mean ``|FC|`` floor of ``n_seeds`` Fisher-z averaged, preprocessed white-noise runs."""
+    rng = np.random.default_rng(seed)
+    iu = np.triu_indices(n_nodes, k=1)
+    wn_z = np.zeros((n_nodes, n_nodes), dtype=np.float64)
+    for _ in range(max(n_seeds, 1)):
+        raw_wn = rng.standard_normal((n_tr, n_nodes))
+        wn = _preprocess_parcel_ts(raw_wn, tr_s=tr_s) if n_tr > 21 else detrend(raw_wn, axis=0)
+        wfc = np.corrcoef(wn.T)
+        np.fill_diagonal(wfc, 0.0)
+        wn_z += np.arctanh(np.clip(wfc, -0.999, 0.999))
+    wn_ens = np.tanh(wn_z / max(n_seeds, 1))
+    return float(np.mean(np.abs(wn_ens[iu])))
+
+
 def analyze_simulated_gradients_multiseed(
     bold_runs: List[np.ndarray],
     matrix_w: np.ndarray,
 ) -> Dict[str, object]:
-    """Average gradient, segregation, and core/matrix |FC| metrics across noise seeds."""
-    per_seed = [analyze_simulated_gradients(b, matrix_w) for b in bold_runs]
-    keys = ("span_scaled", "segregation", "r_g1_awake", "ev1_frac", "core_fc", "matrix_fc")
-    out: Dict[str, object] = {"records": per_seed[0]["records"]}
-    for k in keys:
-        out[k] = np.mean([np.asarray(ps[k], dtype=np.float64) for ps in per_seed], axis=0)
-    return out
+    """Fisher-z average FC across seeds before taking ``|FC|`` and subtract matched noise floor."""
+    n_seeds = len(bold_runs)
+    n_depth = int(bold_runs[0].shape[0])
+    n_tr = int(bold_runs[0].shape[1])
+    n_nodes = int(bold_runs[0].shape[3])
+    core_mask = matrix_w <= float(np.percentile(matrix_w, 33.3))
+    mat_mask = matrix_w >= float(np.percentile(matrix_w, 66.7))
+    iu_core = np.triu_indices(int(core_mask.sum()), k=1)
+    iu_mat = np.triu_indices(int(mat_mask.sum()), k=1)
+
+    noise_floor = compute_matched_white_noise_floor(n_tr, n_nodes, n_seeds, tr_s=BOLD_TR_S)
+    fcs_z = np.zeros((n_depth, n_nodes, n_nodes), dtype=np.float64)
+    for bold_all in bold_runs:
+        for i in range(n_depth):
+            ts = bold_all[i, :, 0, :, 0]
+            ts_f = _preprocess_parcel_ts(ts, tr_s=BOLD_TR_S) if ts.shape[0] > 21 else detrend(ts.astype(np.float64), axis=0)
+            fc = np.nan_to_num(np.corrcoef(ts_f.T), nan=0.0)
+            np.fill_diagonal(fc, 0.0)
+            fcs_z[i] += np.arctanh(np.clip(fc, -0.999, 0.999))
+    fcs_ens = np.tanh(fcs_z / max(n_seeds, 1))
+
+    g1_ref: np.ndarray | None = None
+    records: List[Dict[str, object]] = []
+    for i in range(n_depth):
+        m = _compute_gradient_metrics(fcs_ens[i], g1_ref=g1_ref)
+        if g1_ref is None:
+            g1_ref = np.asarray(m["g1"], dtype=np.float64)
+        fc_c = np.asarray(m["fc"], dtype=np.float64)
+        m["core_fc"] = float(np.mean(np.abs(fc_c[np.ix_(core_mask, core_mask)][iu_core])))
+        m["matrix_fc"] = float(np.mean(np.abs(fc_c[np.ix_(mat_mask, mat_mask)][iu_mat])))
+        m["core_fc_excess"] = m["core_fc"] - noise_floor
+        m["matrix_fc_excess"] = m["matrix_fc"] - noise_floor
+        records.append(m)
+
+    return {
+        "records": records,
+        "noise_floor": noise_floor,
+        "n_tr": n_tr,
+        "n_seeds": n_seeds,
+        "span_scaled": np.array([float(r["span_scaled"]) for r in records]),
+        "segregation": np.array([float(r["segregation"]) for r in records]),
+        "r_g1_awake": np.array([float(r["r_g1_awake"]) for r in records]),
+        "ev1_frac": np.array([float(r["ev1_frac"]) for r in records]),
+        "core_fc": np.array([float(r["core_fc"]) for r in records]),
+        "matrix_fc": np.array([float(r["matrix_fc"]) for r in records]),
+        "core_fc_excess": np.array([float(r["core_fc_excess"]) for r in records]),
+        "matrix_fc_excess": np.array([float(r["matrix_fc_excess"]) for r in records]),
+    }
 
 
 def analyze_simulated_gradients(
@@ -444,12 +507,21 @@ def plot_tvb_core_matrix_sweep(
     ax.grid(alpha=0.25)
 
     ax = axes[1]
+    noise_floor = float(sim_res.get("noise_floor", 0.0))
+    n_tr = int(sim_res.get("n_tr", 0))
+    n_seeds = int(sim_res.get("n_seeds", 1))
     ax.plot(depth_grid, sim_res["core_fc"], "o-", color="#2563eb", linewidth=2.0, label="Core / unimodal |FC|")
     ax.plot(depth_grid, sim_res["matrix_fc"], "s-", color="#dc2626", linewidth=2.0, label="Matrix / transmodal |FC|")
+    if noise_floor > 0.0:
+        ax.axhline(
+            noise_floor, color="#475569", ls="--", lw=1.4,
+            label=f"Matched noise floor ({noise_floor:.3f})",
+        )
     ax.set_xlabel("Propofol matrix-disruption depth")
-    ax.set_ylabel("Mean within-pole |FC|")
-    ax.set_title("Within-Pole |FC| (Preprocessed BOLD)")
-    ax.legend(frameon=False, fontsize=8)
+    ax.set_ylabel("Ensemble mean within-pole |FC|")
+    tag_tr = f" ({n_tr} TR × {n_seeds} seeds)" if n_tr > 0 else ""
+    ax.set_title(f"Within-Pole |FC|{tag_tr}")
+    ax.legend(frameon=False, fontsize=7.6)
     ax.grid(alpha=0.25)
 
     ax = axes[2]

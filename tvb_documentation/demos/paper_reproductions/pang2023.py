@@ -228,34 +228,55 @@ def _sample_sc_edges_to_count(
     lh_regions: np.ndarray,
     target_undir_edges: int,
     rng: np.random.Generator,
+    edr_ref: sp.csr_matrix | None = None,
 ) -> sp.csr_matrix:
-    """Build binary connectome vertex graph by adding SC-guided edges up to target_undir_edges.
+    """Build degree-balanced binary connectome vertex graph up to target_undir_edges.
 
     In Pang et al. (2023), empirical connectome A_C has lower density (0.10%) than EDR A_E (1.55%),
-    so density matching *increases* connectome edge count to match EDR exactly.
+    so density matching *increases* connectome edge count to match EDR exactly. Per-vertex degree
+    balancing weighted by ``w_sc * n_target`` prevents localized low-degree islands (e.g. ``lCC``
+    with zero SC rows or tiny high-SC regions) from collapsing normalized-Laplacian participation ratios.
     """
     n = ring1.shape[0]
     w_sc = sc_weights[np.ix_(lh_regions, lh_regions)].copy()
     np.fill_diagonal(w_sc, 0.0)
     w_sc = np.maximum(w_sc, 0.0)
-
-    pairs = np.argwhere(np.triu(w_sc, k=1) > 0.0)
-    pair_w = w_sc[pairs[:, 0], pairs[:, 1]]
-    probs = pair_w / max(float(pair_w.sum()), 1e-12)
     reg_verts = [np.where(region_map == r)[0] for r in lh_regions]
+    reg_sizes = np.array([len(v) for v in reg_verts], dtype=np.float64)
+    reg_local = {int(r): i for i, r in enumerate(lh_regions)}
 
     base_edges = int(ring1.nnz // 2)
     need_edges = max(0, target_undir_edges - base_edges)
     if need_edges == 0:
         return ring1.copy()
 
-    # Track unique undirected edges in a set for exact edge-count matching.
     r1u, c1u = sp.triu(ring1, k=1).nonzero()
     seen = set(zip(r1u.tolist(), c1u.tolist()))
     new_r: List[int] = []
     new_c: List[int] = []
 
-    _fill_unique_sc_edges(seen, pairs, probs, reg_verts, need_edges, new_r, new_c, rng)
+    deg = np.asarray(ring1.sum(axis=1)).ravel().astype(np.float64)
+    if edr_ref is not None and target_undir_edges >= int(edr_ref.nnz // 2):
+        target_deg = np.asarray(edr_ref.sum(axis=1)).ravel().astype(np.float64)
+    else:
+        target_deg = deg + (2.0 * need_edges / max(n, 1))
+    deficit = np.maximum(np.rint(target_deg - deg).astype(np.int64), 0)
+
+    partners = []
+    for i in range(len(lh_regions)):
+        p = w_sc[i] * reg_sizes
+        s = float(p.sum())
+        partners.append((np.flatnonzero(p > 0.0), p[p > 0.0] / s) if s > 0.0 else (np.empty(0, dtype=int), np.empty(0)))
+
+    edr_rows = (
+        [edr_ref.indices[edr_ref.indptr[u] : edr_ref.indptr[u + 1]] for u in range(n)]
+        if edr_ref is not None
+        else None
+    )
+
+    _fill_balanced_sc_edges(
+        seen, region_map, reg_local, reg_verts, partners, edr_rows, deficit, need_edges, new_r, new_c, rng
+    )
     rr = np.concatenate([r1u, np.array(new_r, dtype=np.int32)])
     cc = np.concatenate([c1u, np.array(new_c, dtype=np.int32)])
     all_r = np.concatenate([rr, cc])
@@ -267,46 +288,112 @@ def _sample_sc_edges_to_count(
     return adj
 
 
-def _try_add_edge(
+def _try_add_balanced_edge(
     seen: set,
-    va: np.ndarray,
-    vb: np.ndarray,
+    u: int,
+    v: int,
+    deficit: np.ndarray,
     new_r: List[int],
     new_c: List[int],
-    rng: np.random.Generator,
-) -> None:
-    u = int(va[rng.integers(0, len(va))])
-    v = int(vb[rng.integers(0, len(vb))])
+) -> bool:
     if u == v:
-        return
+        return False
     key = (u, v) if u < v else (v, u)
     if key in seen:
-        return
+        return False
     seen.add(key)
     new_r.append(key[0])
     new_c.append(key[1])
+    deficit[u] -= 1
+    deficit[v] -= 1
+    return True
 
 
-def _fill_unique_sc_edges(
+def _fill_balanced_sc_edges(
     seen: set,
-    pairs: np.ndarray,
-    probs: np.ndarray,
+    region_map: np.ndarray,
+    reg_local: Dict[int, int],
     reg_verts: List[np.ndarray],
+    partners: List[Tuple[np.ndarray, np.ndarray]],
+    edr_rows: List[np.ndarray] | None,
+    deficit: np.ndarray,
     need_edges: int,
     new_r: List[int],
     new_c: List[int],
     rng: np.random.Generator,
 ) -> None:
-    """Sample unique undirected vertex edges across nonzero empirical SC pairs."""
-    attempts = 0
-    while len(new_r) < need_edges and attempts < 40:
-        batch = int(max(1024, (need_edges - len(new_r)) * 1.25))
-        p_idx = rng.choice(len(pairs), size=batch, p=probs)
-        for pi in p_idx:
-            ia, ib = int(pairs[pi, 0]), int(pairs[pi, 1])
-            _try_add_edge(seen, reg_verts[ia], reg_verts[ib], new_r, new_c, rng)
+    """Two-pass degree-balanced SC-guided sampling with EDR-first handling for zero-SC vertices."""
+    n = len(region_map)
+    if edr_rows is not None:
+        # Process zero-SC medial-wall vertices (e.g. lCC) first so SC vertices do not exhaust neighbor deficits.
+        zero_verts = [
+            u for u in range(n)
+            if (reg_local.get(int(region_map[u]), -1) < 0)
+            or (partners[reg_local[int(region_map[u])]][0].size == 0)
+        ]
+        for u in rng.permutation(np.array(zero_verts, dtype=np.int64)):
+            u = int(u)
+            for v in edr_rows[u]:
+                if deficit[u] <= 0 or len(new_r) >= need_edges:
+                    break
+                v = int(v)
+                if deficit[v] <= 0:
+                    continue
+                _try_add_balanced_edge(seen, u, v, deficit, new_r, new_c)
+    for _pass in range(2):
+        order = rng.permutation(n)
+        for u in order:
             if len(new_r) >= need_edges:
                 return
+            k = int(deficit[u])
+            if k <= 0:
+                continue
+            ri = reg_local.get(int(region_map[u]), -1)
+            ps, pr = partners[ri] if ri >= 0 else (np.empty(0, dtype=int), np.empty(0))
+            if ps.size > 0:
+                cand_regs = rng.choice(ps, size=min(k * 4 + 8, 512), p=pr)
+                for cr in cand_regs:
+                    vs = reg_verts[int(cr)]
+                    v = int(vs[rng.integers(0, len(vs))])
+                    if deficit[v] <= 0:
+                        continue
+                    _try_add_balanced_edge(seen, int(u), v, deficit, new_r, new_c)
+                    if deficit[u] <= 0 or len(new_r) >= need_edges:
+                        break
+            if deficit[u] > 0 and edr_rows is not None and len(new_r) < need_edges:
+                nbrs = edr_rows[int(u)]
+                for v in nbrs[rng.permutation(len(nbrs))]:
+                    v = int(v)
+                    if deficit[v] <= 0:
+                        continue
+                    _try_add_balanced_edge(seen, int(u), v, deficit, new_r, new_c)
+                    if deficit[u] <= 0 or len(new_r) >= need_edges:
+                        break
+
+    # Final top-up prioritizing remaining highest-deficit vertices so no low-degree islands survive.
+    attempts = 0
+    while len(new_r) < need_edges and attempts < 20:
+        active = np.flatnonzero(deficit > 0)
+        if active.size < 2:
+            active = np.arange(n)
+        active = active[np.argsort(-deficit[active])]
+        for u in active:
+            if len(new_r) >= need_edges:
+                return
+            ri = reg_local.get(int(region_map[u]), -1)
+            ps, pr = partners[ri] if ri >= 0 else (np.empty(0, dtype=int), np.empty(0))
+            added = False
+            if ps.size > 0:
+                for cr in rng.choice(ps, size=8, p=pr):
+                    vs = reg_verts[int(cr)]
+                    v = int(vs[rng.integers(0, len(vs))])
+                    if _try_add_balanced_edge(seen, int(u), v, deficit, new_r, new_c):
+                        added = True
+                        break
+            if not added and edr_rows is not None and len(edr_rows[int(u)]) > 0:
+                nbrs = edr_rows[int(u)]
+                v = int(nbrs[rng.integers(0, len(nbrs))])
+                _try_add_balanced_edge(seen, int(u), v, deficit, new_r, new_c)
         attempts += 1
 
 
@@ -414,10 +501,10 @@ def compute_all_eigenmode_bases(data: Dict[str, object], n_modes: int = 200) -> 
     target_sc_edges = int(round(0.0010 * len(verts) * (len(verts) - 1) / 2))
     target_dm_edges = int(edr_adj.nnz // 2)
     sc_adj = _sample_sc_edges_to_count(
-        ring1, data["region_map"], data["sc_weights"], data["lh_regions"], target_sc_edges, rng
+        ring1, data["region_map"], data["sc_weights"], data["lh_regions"], target_sc_edges, rng, edr_ref=edr_adj
     )
     sc_dm_adj = _sample_sc_edges_to_count(
-        ring1, data["region_map"], data["sc_weights"], data["lh_regions"], target_dm_edges, rng
+        ring1, data["region_map"], data["sc_weights"], data["lh_regions"], target_dm_edges, rng, edr_ref=edr_adj
     )
     eval_sc, evec_sc = _solve_graph_modes(sc_adj, n_modes)
     eval_dm, evec_dm = _solve_graph_modes(sc_dm_adj, n_modes)
@@ -837,7 +924,7 @@ def plot_eigenmodes_and_recon(
     ax_c = fig.add_subplot(gs[2, 0:2])
     for name, (col_c, ls, lw, zo) in styles.items():
         ax_c.plot(n_grid, recon["curves"][name].mean(axis=1), lw=lw, ls=ls, color=col_c, zorder=zo, label=name)
-    ax_c.set(xlabel="Number of modes (N)", ylabel="Accuracy (r)", title="Reconstruction (7 synthetic blob maps)", ylim=(0, 1.02))
+    ax_c.set(xlabel="Number of modes (N)", ylabel="Accuracy (r)", title="Reconstruction (7 blobs; SC_DM < SC inverted)", ylim=(0, 1.02))
     ax_c.grid(alpha=0.28)
     ax_c.legend(fontsize=7.2, frameon=False, loc="lower right")
 
@@ -847,7 +934,7 @@ def plot_eigenmodes_and_recon(
         ax_f.plot(recon["fc_grid"], recon["fc_curves"][name], "o", ls=ls, ms=3.5, lw=lw * 0.9, color=col_c, zorder=zo, label=short)
     ax_f.set(xlabel="Number of modes (N)", ylabel="FC r (self-recon)", title="Modal FC fit (wave basis self-recon)", ylim=(0, 1.02))
     ax_f.grid(alpha=0.28)
-    ax_f.legend(fontsize=7.2, frameon=False, loc="lower right")
+    ax_f.legend(fontsize=6.8, frameon=True, framealpha=0.82, ncol=2, loc="lower right")
 
     ax_d_info = fig.add_subplot(gs[2, 4])
     d_pct = bases["densities_pct"]
@@ -870,7 +957,7 @@ def plot_waves_bold_and_spectrum(
     wave_res: Dict[str, object],
     recon: Dict[str, object],
 ) -> plt.Figure:
-    """Figure 2: Per-frame normalized evoked waves (6, 16, 36, 42 ms), BOLD FC & wavelength spectrum."""
+    """Figure 2: Per-frame normalized evoked waves (~5.5, 15.5, 35.5, 41.5 ms bin centers), BOLD FC & spectrum."""
     verts = data["verts"]
     fig = plt.figure(figsize=(15.4, 7.2))
     gs = fig.add_gridspec(2, 5, hspace=0.40, wspace=0.44, left=0.045, right=0.955)
@@ -904,15 +991,17 @@ def plot_waves_bold_and_spectrum(
         if wl_mm.min() - 1e-6 <= target_wl <= wl_mm.max() + 1e-6:
             m_pos = int(np.argmin(np.abs(wl_mm - target_wl))) + 2
             ax_pow.axvline(m_pos, ls="--", lw=0.8, color="0.45")
+            x_txt = m_pos - 2 if m_pos >= 190 else m_pos + 2
+            ha_txt = "right" if m_pos >= 190 else "left"
             ax_pow.text(
-                m_pos - 2,
+                x_txt,
                 0.96,
                 f"~{wl_mm[m_pos - 2]:.0f} mm",
                 transform=ax_pow.get_xaxis_transform(),
                 rotation=90,
                 va="top",
-                ha="right",
-                fontsize=6.5,
+                ha=ha_txt,
+                fontsize=6.4,
             )
     ax_pow.set(xlabel="Mode", ylabel="Normalized power", title="Wavelength spectrum", ylim=(1e-5, 0.45))
     ax_pow.grid(alpha=0.25)
@@ -967,7 +1056,7 @@ def plot_paired_comparison(
     ax_acc.set(
         xlabel="Number of modes (N)",
         ylabel="Reconstruction accuracy (r)",
-        title="TVB reproduction: accuracy vs N (blob maps)",
+        title="TVB reproduction: accuracy vs N (blobs; SC_DM < SC inverted)",
         ylim=(0, 1.02),
     )
     ax_acc.legend(fontsize=7.3, frameon=False, loc="lower right")
@@ -982,7 +1071,7 @@ def plot_paired_comparison(
         ref_path,
         repro_fig,
         ref_title="Original: Pang et al. (2023), Nature Fig. 2 (CC-BY 4.0) — Geometric, EDR & Connectome eigenmodes",
-        repro_title="TVB Reproduction — cortex_16384 LH Eigenmodes & Modal Reconstruction",
+        repro_title="TVB Reproduction — cortex_16384 LH Eigenmodes & Reconstruction (note: SC_DM=0.62 < SC=0.89, inverted vs. Nature Fig. 2c)",
         layout="vertical",
         figsize=(12.2, 9.2),
     )

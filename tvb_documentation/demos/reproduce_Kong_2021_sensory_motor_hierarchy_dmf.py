@@ -41,9 +41,9 @@
 # | Connectome | HCP S1200 DK-68 (train/val/test) | TVB bundled `connectivity_68.zip` (DK-68) |
 # | Spatial maps | HCP T1w/T2w, FC gradient 1, AHBA PVALB−SST | Connectome-derived structural gradient & sensory-motor myelin / PVALB−SST proxies (not bundled) |
 # | Optimization | CMA-ES (5,000 candidates, 1000 test sims) | Direct `backend.sweep` over global coupling $G$ + 4-mode gradient ablation |
-# | Hemodynamics | Stephan et al. (2007) 3T Balloon–Windkessel | `BALLOON_PRESETS["stephan2007_3t"]` at `TR = 0.72 s` |
+# | Hemodynamics & FCD | Stephan et al. (2007) 3T Balloon–Windkessel; FCD `83 TRs` (`60 s`), step `1 TR`, no extra bandpass | `BALLOON_PRESETS["stephan2007_3t"]` at `TR = 0.72 s`; FCD `win_size = 50` (`36 s`), `win_step = 5` (`3.6 s`), `band = (0.01, 0.08) Hz` |
 # | Simulation length | 16.4 min (2 min burn-in) | 10.0 min (600 s; ~43 s / 60-TR burn-in) per main run; 3.0 min (180 s) perturbation ensemble |
-# | Causal perturbation | 300 incoherent segments, top-5 vs bottom-5 ROIs (`0.8 * (S_max - S)` kick) | 8 paired CRN trials using `0.8 * (S_max - S)` state reset (symmetric Balloon/delay fork) |
+# | Causal perturbation | 300 incoherent segments, top-5 vs bottom-5 ROIs (bidirectional `±0.8` kick held 1 TR) | 8 paired CRN trials in incoherent state (`FCD < 0.6`), bidirectional `±0.8` reset held `72 × 10 ms` (1 TR), no post-kick discard |
 
 # %% [markdown]
 # ## 1. DK-68 Connectome & Cortical Hierarchy Gradient Setup
@@ -121,7 +121,7 @@ plt.show()
 # %% [markdown]
 # ## 4. Amplitude Tracks FCD Transitions & Sensory-Motor Causal Perturbation (Figs. 5–7)
 #
-# We correlate the first derivative of the cortex-wide FCD mean time course with the first derivative of each region's sliding-window BOLD standard deviation (`SW-STD`), compare `SW-STD` between coherent and incoherent states, and run a **matched-CRN `0.8 * (S_max - S)` state-reset causal perturbation** (Methods p. 13) comparing the **top-5 high-gradient FCD–STD ROIs** against the **bottom-5 control ROIs**. Both baseline and perturbed branches fork symmetrically from the same pre-kick state and share identical post-kick noise realizations (`seed_post`).
+# We correlate the first derivative of the cortex-wide FCD mean time course with the first derivative of each region's sliding-window BOLD standard deviation (`SW-STD`), compare `SW-STD` between coherent and incoherent states using non-overlapping windows (`stride = win_size // win_step`) for Welch's t-test to avoid autocorrelation FPR inflation, and run a **matched-CRN bidirectional `±0.8` state-reset causal perturbation** (Methods p. 13: incoherent-state `mean FCD < 0.6` pre-kick selection, `72 × 10 ms = 1 TR` clamp hold, no 20-TR post-kick discard) comparing the **top-5 empirical FCD–STD ROIs** against the **bottom-5 control ROIs**. Both baseline and perturbed branches share identical noise realizations across the 1-TR hold and subsequent free evolution (`seed_post`). **Important discrepancy vs. Paper Fig. 6D:** at this compact DK-68 working point, all FCD mean values stay in `[0.10, 0.25] ≪ fcd_thresh = 0.6` (no true bistable coherent/incoherent switching), the noisy single-run Top-5 contains **0 sensory-motor ROIs** (frontal/temporal/insular ROIs), and Panel c **reverses** Paper Fig. 6D (`Top-5 ≈ −0.003` vs. `Bot-5 ≈ +0.117`, opposite the paper's Top-5 sensory-motor `+ΔFCD`, `p = 6e-14`).
 
 # %%
 fcd_std_r = kg.compute_fcd_std_map(pmfm_res["fcd_mean"], pmfm_res["sw_std"])

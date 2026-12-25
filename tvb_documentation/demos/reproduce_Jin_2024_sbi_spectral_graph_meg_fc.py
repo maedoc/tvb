@@ -31,10 +31,11 @@
 # with eigenvalues $\lambda_k(\omega)$ and eigenvectors $u_k(\omega)$. Combining the macroscopic
 # transfer response $q_k(\omega) = i\omega + \tau_G^{-1} F_G(\omega)\lambda_k(\omega)$ with a
 # local cortical E/I filter $H_{\mathrm{local}}(\omega; \tau_e, \tau_i, g_{ee})$ yields both
-# node power spectra and frequency-specific functional connectivity (mirroring
-# `mypkg/forward/network_transfer_macrostable.py`):
+# node power spectra and frequency-specific functional connectivity via the exact matrix resolvent
+# (correcting the non-unitary $U\operatorname{diag}(\cdot)U^\dagger$ approximation in upstream
+# `mypkg/forward/network_transfer_macrostable.py`, function `network_transfer_local_fc_alpha`):
 #
-# $$\mathrm{FC}(\omega) \propto \left|\,U(\omega)\,\operatorname{diag}\!\left(\frac{|H_{\mathrm{local}}(\omega)|^2}{|q_k(\omega)|^2}\right)U(\omega)^\dagger\,\right|.$$
+# $$H(\omega) = H_{\mathrm{local}}(\omega)\!\left(i\omega I + \tau_G^{-1} F_G(\omega)\mathcal{L}(\omega)\right)^{-1}, \qquad \mathrm{FC}(\omega) \propto \left|\,H(\omega) H(\omega)^\dagger\,\right|.$$
 #
 # **TVB Cross-Validation & Inference**:
 # 1. We cross-check the zero-delay SGM operator directly against TVB's
@@ -49,7 +50,8 @@
 # | Structural connectomes | 36-subject DK-86 `.nc` + `mean80` template CSVs | Exact same NetCDF/CSV files loaded via `neuro_io.load_netcdf_arrays` |
 # | Empirical MEG PSD | 36-subject DK-68 cortical PSD (`2–45 Hz`) | Exact same `.nc` PSDs evaluated directly against SGM |
 # | Empirical MEG time series | External `meg_individual_tseries_reordered.nc` (not bundled) | Synthetic target SGM band-specific FC for amortized NPE recovery |
-# | SBI engine | PyTorch `sbi` SNPE on HPC | TVB native C++ `tvb.inference.npe.NPE` (`MAF`, zero PyTorch needed) |
+# | Band FC integration (Eq. 4) | Integrate unnormalized CSD over `10` freqs/band before diagonal normalization | Normalizes single-frequency FC first (canceling `|H_local|²` per frequency) then averages across `3` freqs (`2` in NPE features) |
+# | Parameterization & SBI | 3-param FC model `(τ_g ∈ [0.005, 0.03] s, v ∈ [5, 20] m/s, α ∈ [0.1, 1.0])`, 3-round NSF SNPE (logit transform, `1,000`/round) in PyTorch `sbi` | Fixed `τ_g = 0.015 s`, 5-param `(τ_e, τ_i, α ∈ [0.15, 0.95], g_ee, v ∈ [2, 10] m/s)` adding log-PSD features, 1-round TVB native C++ `tvb.inference.npe.NPE` (`MAF`, `1,600` draws) |
 
 # %% [markdown]
 # ## 1. Load DK-86 Connectomes & 36-Subject MEG PSDs (`neuro_io.load_netcdf_arrays`)
@@ -84,9 +86,12 @@ print(
 # %% [markdown]
 # ## 2. SGM Band-Specific FC & Cross-Check with TVB `LinearizedMoments` / `lyapunov_lagged_fc`
 #
-# We compute alpha (8–12 Hz) and beta (13–20 Hz) SGM FC on the DK-86 template, evaluate the
-# predicted spectrum against the 36-subject empirical MEG PSD, and cross-validate the
-# zero-delay limit against TVB's `LinearizedMoments.analytical_psd` and Lyapunov FC solver.
+# We compute alpha (8–12 Hz) and beta (13–20 Hz) SGM FC on the DK-86 template (note: matching
+# Jin et al.'s `normalized_sc`, nodes with degree `< 0.2 * mean(deg)` are pruned — `7` sparse DK-86 ROIs,
+# visible as zero stripes in the FC heatmaps), evaluate the predicted spectrum against the 36-subject
+# empirical MEG PSD (noting the `~f^-4` analytical SGM power roll-off vs. empirical `~f^-1.4`, alongside
+# `sqrt(PSD)` amplitude scaling), and cross-validate the zero-delay limit against TVB's
+# `LinearizedMoments.analytical_psd` and Lyapunov FC solver.
 
 # %%
 true_params = np.array([0.015, 0.022, 0.68, 1.15, 5.2], dtype=np.float64)
@@ -101,8 +106,9 @@ print(
 )
 print(
     f"SGM H_total vs 36-subj MEG PSD: log10 r={psd_fit['r_psd']:.3f} | linear r={psd_fit['r_psd_linear']:.3f} | "
+    f"sqrt(PSD) lin r={psd_fit['r_psd_sqrt_linear']:.3f} | "
     f"peak emp={psd_fit['emp_peak_hz']:.2f} vs SGM={psd_fit['model_peak_hz']:.2f} Hz | "
-    f"45 Hz ratio={psd_fit['ratio_45hz']:.3f}"
+    f"45 Hz ratio={psd_fit['ratio_45hz']:.4f}"
 )
 
 fig_fc = j24.plot_fc_and_tvb_validation(fc_alpha, fc_beta, tvb_cmp, psd_fit)
@@ -111,13 +117,14 @@ plt.show()
 # %% [markdown]
 # ## 3. Simulation-Based Inference with TVB Native `tvb.inference.npe.NPE`
 #
-# We draw 320 parameter vectors from a 5D `BoxUniform` prior over
-# $(\tau_e, \tau_i, \alpha, g_{ee}, v)$, evaluate the closed-form SGM forward operator to
-# build compact spectral + eigenmode-FC summary features, train TVB's C++ `NPE` density
-# estimator, and draw 800 posterior samples conditioned on the target observation.
+# We draw 1,600 parameter vectors from a 5D `BoxUniform` prior over
+# $(\tau_e, \tau_i, \alpha, g_{ee}, v)$ (up from 320 to reduce under-sampling in 5D), evaluate
+# the closed-form SGM forward operator to build compact spectral + eigenmode-FC summary features,
+# train TVB's C++ `NPE` density estimator, and draw 800 posterior samples conditioned on the target
+# observation.
 
 # %%
-sbi_data = j24.simulate_sbi_dataset(sc_mean, dist_mm, n_samples=320, n_modes=6, seed=42)
+sbi_data = j24.simulate_sbi_dataset(sc_mean, dist_mm, n_samples=1600, n_modes=6, seed=42, n_workers=8)
 sbi_data["dist_mm"] = dist_mm
 npe_res = j24.run_npe_inference(sbi_data, true_params, n_epochs=60, n_posterior=800, obs_noise=0.015, seed=42)
 

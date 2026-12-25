@@ -669,7 +669,7 @@ def test_inference_priors_pipeline_likelihood_cde_npe_and_datatypes():
     rng = np.random.default_rng(0)
     theta = rng.normal(size=(24, 2))
     x = theta @ np.array([[1.0, 0.5, -0.2], [0.0, 1.0, 0.3]]) + 0.1 * rng.normal(size=(24, 3))
-    npe.train(theta, x, max_epochs=2, batch_size=12, val_fraction=0.25, seed=0)
+    npe.train(theta, x, n_epochs=2, batch_size=12, validation_fraction=0.25, seed=0)
     trained_html = npe._repr_html_()
     assert_valid_tvb_html(trained_html)
     assert "Trained" in trained_html

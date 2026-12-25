@@ -29,7 +29,7 @@
 # | Component | Hashemi et al. (2024) `SBI-VBMs` | This TVB Reproduction |
 # |---|---|---|
 # | **Connectome & disorder masks** | **$N_n = 88$** ROI HCP SC + limbic-only $M_{\mathrm{intra}}$ | Bundled **`data/hcp_84_connectome.npz`** (`84` ROIs, no labels) + **full-hemisphere inter/intra proxy** (`m_intra_all`, **not** limbic-only) |
-# | **Whole-brain model (Fig. 4)** | `MontbrioPazoRoxin` 6D `{G,α,β,J,η,Δ}`, `240 s` BOLD, $\sigma=\sqrt{0.03}\approx 0.173$ | `MontbrioPazoRoxin` **4D `{G,J,η,Δ}`** (`α,β` omitted), **`600 ms`** raw rate (`550 ms` post-burn-in = **436× shorter**), `nsig=0.002` (**~87× smaller**), **`dt=0.02 ms`** |
+# | **Whole-brain model (Fig. 4)** | `MontbrioPazoRoxin` 6D `{G,α,β,J,η,Δ}`, `240 s` BOLD, `Difference` coupling, $\sigma=\sqrt{0.03}\approx 0.173$ in $\dot{v}_i$ only | `MontbrioPazoRoxin` **4D `{G,J,η,Δ}`** (`α,β` omitted), **`2000 ms`** raw rate (`1800 ms` post-burn-in = **133× shorter**), `coupling.Difference()`, `nsig=[0.0, 0.015]` ($\sigma=\sqrt{0.03}\approx 0.173$ in $\dot{v}_i$ only), **`dt=0.02 ms`**, **15 compact features** (10 `mean_std` spatio-temporal + 5 unreduced `84×84` `fc_summary`) |
 # | **4D Prior ranges** | $G\in[0,1], J\in[1,30], \eta\in[-6,-3.5], \Delta\in[0.1,2]$ | $G\in[0.05,2.5], J\in[8,22], \eta\in[-5.8,-3.7], \Delta\in[0.25,1.6]$ |
 # | **Epilepsy spatial inference** | Heterogeneous excitability $\eta_i$ / focus | 12-ROI **`Epileptor2D`** (`focus`: `x0=-1.48`, `healthy` prop. zone: `x0=-2.05`), **`focus_to_healthy.a`** + **`focus.x0`** |
 # | **Inference paradigms** | `sbi` PyTorch `MAF`/`NSF` (100k sims) | **`tvb.inference.NPE` (`MAF`, `ensemble_size=3`)** vs. **`StanPathfinderSampler`** & **`StanLaplaceSampler`** |
@@ -61,15 +61,12 @@ print(
 # %% [markdown]
 # ## 2. Figure 4 — Homogeneous `MontbrioPazoRoxin` Non-Identifiable Ridges (`dt = 0.02 ms`)
 #
-# Using `sample_prior_predictive(..., device=dev_id)` with **`dt = 0.02 ms`** (reducing `SimulationBank.invalid_rate`
-# from **`28.9%`** at `dt = 0.1 ms` to **`~2.0%`**!), we train `tvb.inference.NPE(estimator="MAF")` on
-# `n_train_actual` valid draws to recover $\theta = (G, J, \eta, \Delta)$ and compare **FC-only** summaries against
-# **spatio-temporal + FC** summaries (`mean`, `std`, `skewness`, `kurtosis`, `average_power`, `fc_summary`).
+# Using `sample_prior_predictive(..., device=dev_id)` with **`coupling.Difference()`**, **`dt = 0.02 ms`**, **`nsig = [0.0, 0.015]`** ($\sigma = \sqrt{2 \times 0.015} = \sqrt{0.03} \approx 0.173$ injected solely into $\dot{v}_i$, matching Hashemi et al. Eq. 2), and `2000 ms` (`1800 ms` post-burn-in), we compress the 5 spatio-temporal summaries via **`spatial_reduction="mean_std"`** (`10` features) and compute **`fc_summary`** (`5` features) separately **without** spatial reduction on the full `84×84` network (`15` compact features total instead of `425` raw node-wise features!) so unembedded `tvb.inference.NPE(estimator="MAF")` avoids the curse of dimensionality and preserves true pairwise FC statistics when inferring homogeneous $\theta = (G, J, \eta, \Delta)$. We compare **FC-only** (`5` features) against **spatio-temporal + FC** (`15` features).
 
 # %%
-mpr = h24.run_mpr_homogeneous_sbi(data, n_train=3600, n_cal=400, n_steps=30000, epochs=90)
+mpr = h24.run_mpr_homogeneous_sbi(data, n_train=3600, n_cal=400, n_steps=100000, epochs=90)
 print(
-    f"Vulkan MPR bank (dt={mpr['dt']} ms): valid={mpr['n_valid']}/{mpr['n_requested']} "
+    f"Vulkan MPR bank (dt={mpr['dt']} ms, nsig={mpr['nsig']}, {mpr['n_features']} feat.): valid={mpr['n_valid']}/{mpr['n_requested']} "
     f"(invalid_rate={100*mpr['invalid_rate']:.2f}%, n_train_actual={mpr['n_train_actual']}) "
     f"in {mpr['t_sim']:.2f}s ({mpr['n_valid']/mpr['t_sim']:.1f} sim/s)"
 )
@@ -119,7 +116,7 @@ plt.show()
 # %% [markdown]
 # ## 4. Comparison with Original Manuscript Figure
 #
-# Left: published Figure 4 from Hashemi et al. (2024), *Mach. Learn.: Sci. Technol.*
+# Left: published Figure 4 (HAL preprint Figure 5) from Hashemi et al. (2024), *Mach. Learn.: Sci. Technol.*
 # 5(3):035019 (DOI: `10.1088/2632-2153/ad6230`, CC-BY 4.0; reproduced here for visual comparison only).
 # Right: our native TVB + Vulkan GPU + `tvb.inference` reproduction.
 
@@ -129,13 +126,8 @@ plt.show()
 
 # %% [markdown]
 # ## Key Takeaways & Caveats
-# - **MPR stability fix (`dt = 0.02 ms`)**: Reducing `dt` from `0.1 ms` to `0.02 ms` cuts `SimulationBank.invalid_rate`
-#   from `28.9%` down to `~2.0%` (`2.02%`, `3919/4000` valid draws, leaving `n_train_actual = 3331` of the requested
-#   `3600` training draws after the `85/15` train/cal split), preserving nearly the entire prior support.
-# - **What Fig. 4 reproduces (and what it does not)**: At `550 ms` post-burn-in raw firing rate (`436×` shorter than
-#   the paper's `240 s` BOLD) and `nsig = 0.002` (`~87×` smaller than $\sqrt{0.03} \approx 0.173$), the `(η, Δ)`, `(J, η)`,
-#   and `(J, Δ)` degeneracy ridges are clearly recovered, whereas **global coupling `G` remains poorly shrunk** and
-#   FC/FCD matrices lack slow-BOLD structure (shown explicitly via per-parameter shrinkage).
+# - **Eq. (2) `Difference` coupling & `v`-only noise fix (`15` features, `1800 ms`, `nsig = [0.0, 0.015]`)**: Switching from `coupling.Linear()` with noise in both `r` and `v` (`nsig = [0.02, 0.02]`, `16.48%` invalid draws) to Paper Eq. (2)'s `coupling.Difference()` and `v`-only noise (`nsig = [0.0, 0.015]`, $\sigma = \sqrt{0.03} \approx 0.173$) cuts invalid draws to **`0.28%`** (`3989/4000` valid at `dt = 0.02 ms`), eliminates the upper-bound pinning on `G`, and yields spike-free low-amplitude firing-rate traces.
+# - **What VoR Fig. 4 (HAL preprint Fig. 5) reproduces (and what it does not)**: Running `fc_summary` unreduced on the full `84×84` network (separately from the `10` `mean_std` spatio-temporal features) fixes the `mean_std` FC collapse that previously yielded three dead zero columns. Even with true 5D `84×84` FC summaries, `1800 ms` raw firing rate carries minimal slow-timescale FC information (`FC-only` shrinkage: `G = -0.031, J = -0.009, η = -0.041, Δ = 0.005`; mean `-0.019`). On the `15`-feature spatio-temporal + FC summary, **`Δ` concentrates sharply** (`shrink = 0.985`) along a strong **`ρ(η, Δ) = -0.81`** ridge, while **`G`, `J`, and `η` remain nearly flat/uniform** (`shrink = -0.076, -0.036, -0.027`; mean shrinkage `0.212`). Pairwise correlations (`ρ(G,Δ)=-0.04`, `ρ(G,J)=-0.00`, `ρ(G,η)=-0.01`, `ρ(J,η)=-0.20`, `ρ(J,Δ)=-0.17`) do not recover the paper's BOLD-FCD ridges (`ρ(G,Δ)≈-0.7, ρ(G,J)≈-0.3, ρ(J,η)≈-0.9, ρ(J,Δ)≈+0.6`), because `1800 ms` raw firing rate lacks ultra-slow BOLD FCD dynamics.
 # - **Full-hemisphere `m_intra_all` caveat**: Because `hcp_84_connectome.npz` (`84` ROIs vs `N_n = 88` in Hashemi et al.)
 #   omits ROI labels, `m_intra_all` masks all intra-hemispheric connections rather than limbic-only tracts, and `(α, β)`
 #   are omitted from the 4D inference setup.

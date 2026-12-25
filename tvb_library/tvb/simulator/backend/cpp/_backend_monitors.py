@@ -149,8 +149,8 @@ def _validate_eeg_reference(m, labels) -> None:
 def _validate_regional_projection(m, n_src_v: int, n_space: int) -> None:
     """Validate regional EEG/MEG/iEEG monitor operator and sensor metadata."""
     obs = getattr(m, "obsnoise", None)
-    if obs is not None and not hasattr(getattr(_cpp, "ir", None), "ObsNoiseSpec"):
-        raise NotImplementedError("C++ EEG/MEG/iEEG require obsnoise=None when ObsNoiseSpec is unavailable")
+    if obs is not None and not hasattr(getattr(_cpp, "ir", None), "NoiseSpec"):
+        raise NotImplementedError("C++ EEG/MEG/iEEG require obsnoise=None when NoiseSpec is unavailable")
     _checked_voi_list(m, n_src_v, "EEG/MEG/iEEG")
 
     gain_raw = m._gain if getattr(m, "_gain_is_explicit", False) else None

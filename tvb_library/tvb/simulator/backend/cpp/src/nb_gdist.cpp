@@ -211,8 +211,8 @@ void bind_gdist_module(nb::module_& m) {
 
   nb::class_<GeodesicMesh>(g, "GeodesicMesh")
       .def(nb::new_(&make_mesh),
-           nb::arg("vertices"),
-           nb::arg("triangles"),
+           nb::arg("vertices").noconvert(),
+           nb::arg("triangles").noconvert(),
            nb::arg("is_one_indexed") = false)
       .def_prop_ro("num_vertices", &GeodesicMesh::num_vertices)
       .def_prop_ro("num_triangles", &GeodesicMesh::num_triangles)
@@ -220,12 +220,12 @@ void bind_gdist_module(nb::module_& m) {
       .def_prop_ro("is_one_indexed", &GeodesicMesh::is_one_indexed)
       .def("compute_gdist",
            &mesh_compute_gdist,
-           nb::arg("source_indices") = nb::none(),
-           nb::arg("target_indices") = nb::none(),
+           nb::arg("source_indices").noconvert() = nb::none(),
+           nb::arg("target_indices").noconvert() = nb::none(),
            nb::arg("max_distance") = GEODESIC_INF)
       .def("compute_gdist_columns",
            &mesh_compute_gdist_columns,
-           nb::arg("focal_indices"),
+           nb::arg("focal_indices").noconvert(),
            nb::arg("max_distance") = GEODESIC_INF,
            nb::arg("n_threads") = 0)
       .def("local_gdist_matrix_csc",
@@ -234,7 +234,7 @@ void bind_gdist_module(nb::module_& m) {
            nb::arg("n_threads") = 0)
       .def("distance_matrix_of_selected_points_csc",
            &mesh_distance_matrix_of_selected_points_csc,
-           nb::arg("points"),
+           nb::arg("points").noconvert(),
            nb::arg("max_distance") = GEODESIC_INF,
            nb::arg("n_threads") = 0);
 
@@ -250,10 +250,10 @@ void bind_gdist_module(nb::module_& m) {
         return mesh_compute_gdist(
             *mesh, source_indices, target_indices, max_distance);
       },
-      nb::arg("vertices"),
-      nb::arg("triangles"),
-      nb::arg("source_indices") = nb::none(),
-      nb::arg("target_indices") = nb::none(),
+      nb::arg("vertices").noconvert(),
+      nb::arg("triangles").noconvert(),
+      nb::arg("source_indices").noconvert() = nb::none(),
+      nb::arg("target_indices").noconvert() = nb::none(),
       nb::arg("max_distance") = GEODESIC_INF,
       nb::arg("is_one_indexed") = false);
 
@@ -269,9 +269,9 @@ void bind_gdist_module(nb::module_& m) {
         return mesh_compute_gdist_columns(
             *mesh, focal_indices, max_distance, n_threads);
       },
-      nb::arg("vertices"),
-      nb::arg("triangles"),
-      nb::arg("focal_indices"),
+      nb::arg("vertices").noconvert(),
+      nb::arg("triangles").noconvert(),
+      nb::arg("focal_indices").noconvert(),
       nb::arg("max_distance") = GEODESIC_INF,
       nb::arg("is_one_indexed") = false,
       nb::arg("n_threads") = 0);
@@ -286,8 +286,8 @@ void bind_gdist_module(nb::module_& m) {
         auto mesh = make_mesh(vertices, triangles, is_one_indexed);
         return mesh_local_gdist_matrix_csc(*mesh, max_distance, n_threads);
       },
-      nb::arg("vertices"),
-      nb::arg("triangles"),
+      nb::arg("vertices").noconvert(),
+      nb::arg("triangles").noconvert(),
       nb::arg("max_distance") = GEODESIC_INF,
       nb::arg("is_one_indexed") = false,
       nb::arg("n_threads") = 0);
@@ -304,9 +304,9 @@ void bind_gdist_module(nb::module_& m) {
         return mesh_distance_matrix_of_selected_points_csc(
             *mesh, points, max_distance, n_threads);
       },
-      nb::arg("vertices"),
-      nb::arg("triangles"),
-      nb::arg("points"),
+      nb::arg("vertices").noconvert(),
+      nb::arg("triangles").noconvert(),
+      nb::arg("points").noconvert(),
       nb::arg("max_distance") = GEODESIC_INF,
       nb::arg("is_one_indexed") = false,
       nb::arg("n_threads") = 0);

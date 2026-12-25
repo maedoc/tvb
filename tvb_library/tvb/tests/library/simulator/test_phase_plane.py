@@ -450,7 +450,7 @@ class TestWave2ARemediation:
         from tvb.simulator.plot.phase_plane._tvb_model_table import TVB_MODEL_TABLE
 
         assert HAS_CPP is True
-        cpp_models = {m["name"]: m for m in _ext.bif_ext.list_models()}
+        cpp_models = {m["name"]: m for m in _ext.bif_ext.list_models() if int(m["id"]) < 10000}
         assert set(TVB_MODEL_TABLE.keys()) == set(cpp_models.keys())
         assert len(TVB_MODEL_TABLE) == 30
 

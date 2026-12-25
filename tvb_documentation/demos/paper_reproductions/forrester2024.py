@@ -40,7 +40,7 @@ from tvb.analyzers.phase_synchrony import compute_gim_matrix
 from tvb.basic.neotraits.api import Final, List as TraitList, NArray, Range
 from tvb.simulator import backend, integrators, models, monitors
 from tvb.simulator.mosaic import NetworkSet, Simulator, Subnetwork, intra
-from tvb.simulator.mosaic.coupling import Linear
+from tvb.simulator.mosaic.coupling import Linear, SigmoidalJansenRit
 
 MEG_BANDS: List[Tuple[str, float, float]] = [
     ("δ (1–4 Hz)", 1.0, 4.0),
@@ -190,22 +190,41 @@ class NextGenQIFGapExpr(models.Model):
         ])
 
 
-def solve_homogeneous_fixed_point(k_ext: float = 0.5, kv_ee: float = 0.01, kv_ii: float = 0.025) -> np.ndarray:
+def solve_homogeneous_fixed_point(
+    k_ext: float = 0.5,
+    kv_ee: float = 0.01,
+    kv_ii: float = 0.025,
+    kv_ei: float = 0.0,
+    kv_ie: float = 0.0,
+) -> np.ndarray:
     """Solve Eqs. (22)–(24) for the homogeneous steady state ``(R_e, V_e, R_i, V_i)``."""
     def resid(u):
         re, ve, ri, vi = np.exp(u[0]), u[1], np.exp(u[2]), u[3]
         g_ee, g_ei = 0.5 * re, 0.3 * ri
         g_ie, g_ii = 0.7 * re, 0.3 * ri
         g_ext = k_ext * re
-        f1 = 2 * re * ve + 0.5 / (np.pi * 0.011) - re * (g_ee + g_ei + g_ext + kv_ee)
-        f2 = -2.5 - (np.pi * 0.011 * re) ** 2 + ve ** 2 + g_ee * (10 - ve) + g_ext * (10 - ve) + g_ei * (-10 - ve)
-        f3 = 2 * ri * vi + 0.5 / (np.pi * 0.012) - ri * (g_ie + g_ii + kv_ii)
-        f4 = 3.0 - (np.pi * 0.012 * ri) ** 2 + vi ** 2 + g_ie * (10 - vi) + g_ii * (-10 - vi)
+        f1 = 2 * re * ve + 0.5 / (np.pi * 0.011) - re * (g_ee + g_ei + g_ext + kv_ee + kv_ei)
+        f2 = (
+            -2.5 - (np.pi * 0.011 * re) ** 2 + ve ** 2
+            + kv_ei * (vi - ve)
+            + g_ee * (10 - ve) + g_ext * (10 - ve) + g_ei * (-10 - ve)
+        )
+        f3 = 2 * ri * vi + 0.5 / (np.pi * 0.012) - ri * (g_ie + g_ii + kv_ie + kv_ii)
+        f4 = (
+            3.0 - (np.pi * 0.012 * ri) ** 2 + vi ** 2
+            + kv_ie * (ve - vi)
+            + g_ie * (10 - vi) + g_ii * (-10 - vi)
+        )
         return np.array([f1, f2, f3, f4])
 
-    sol = optimize.root(resid, np.array([np.log(2.0), -1.0, np.log(3.5), -0.5]), method="hybr")
-    if sol.success and np.max(np.abs(sol.fun)) < 1e-4:
-        return np.array([np.exp(sol.x[0]), sol.x[1], np.exp(sol.x[2]), sol.x[3]], dtype=np.float64)
+    seeds = (
+        np.array([np.log(2.0), -1.0, np.log(3.5), -0.5]),
+        np.array([np.log(15.0), 8.0, np.log(16.0), 7.0]),
+    )
+    for x0 in seeds:
+        sol = optimize.root(resid, x0, method="hybr")
+        if sol.success and np.max(np.abs(sol.fun)) < 1e-4:
+            return np.array([np.exp(sol.x[0]), sol.x[1], np.exp(sol.x[2]), sol.x[3]], dtype=np.float64)
     return np.array([2.2, -1.5, 3.0, -0.6], dtype=np.float64)
 
 
@@ -222,7 +241,7 @@ def _build_local_jacobian_14(
     shunting terms (matching ``NextGenQIFGapExpr``), but omits axonal delay factors
     ``exp(-lambda * T_ij)``.
     """
-    re, ve, ri, vi = solve_homogeneous_fixed_point(k_ext, kv_ee, kv_ii)
+    re, ve, ri, vi = solve_homogeneous_fixed_point(k_ext, kv_ee, kv_ii, kv_ei=kv_ei, kv_ie=kv_ie)
     tau_e, tau_i = 0.011, 0.012
     a_ee, a_ei, a_ie, a_ii, a_ext = 50.0, 40.0, 50.0, 40.0, 40.0
     ks_ee, ks_ei, ks_ie, ks_ii = 0.5, 0.3, 0.7, 0.3
@@ -272,8 +291,16 @@ def _build_local_jacobian_14(
     return j, c_mat
 
 
-def _build_initial_state(w: np.ndarray, k_ext: float, kv_ee: float, kv_ii: float, perturb: float = 0.1) -> np.ndarray:
-    re, ve, ri, vi = solve_homogeneous_fixed_point(k_ext, kv_ee, kv_ii)
+def _build_initial_state(
+    w: np.ndarray,
+    k_ext: float,
+    kv_ee: float,
+    kv_ii: float,
+    perturb: float = 0.1,
+    kv_ei: float = 0.0,
+    kv_ie: float = 0.0,
+) -> np.ndarray:
+    re, ve, ri, vi = solve_homogeneous_fixed_point(k_ext, kv_ee, kv_ii, kv_ei=kv_ei, kv_ie=kv_ie)
     evals, evecs = np.linalg.eig(w)
     order = np.argsort(np.real(evals))[::-1]
     emode = np.real(evecs[:, order[min(6, len(order) - 1)]])
@@ -333,7 +360,7 @@ def run_qif_sim(dk68: Dict[str, object], sim_len_ms: float = 30000.0, **kwargs) 
     w_e = np.pi * 0.011 * r_e + 1j * v_e
     z_e = (1.0 - np.conj(w_e)) / (1.0 + np.conj(w_e))
     bw = BALLOON_PRESETS["stephan2007_3t"]
-    rho, v0, te = bw["E0"], 0.02, bw["TE"]
+    rho, v0, te = bw["E0"], bw["V0"], bw["TE"]
     k1 = 4.3 * bw["nu0"] * rho * te
     k2 = bw["epsilon"] * bw["r0"] * rho * te
     k3 = 1.0 - bw["epsilon"]  # Stephan 2007 3T: epsilon=0.5 => k3=0.5
@@ -557,10 +584,11 @@ def run_gap_junction_comparison(dk68: Dict[str, object], sim_len_ms: float = 300
     step_n = max(1, int(1.0 * fs))
     sc = dk68["weights"]
 
-    def _wsf_series(r_e: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        n_win = max(1, (len(r_e) - win_n) // step_n)
+    def _wsf_series(r_e: np.ndarray, burn_in_s: float = 5.0) -> Tuple[np.ndarray, np.ndarray]:
+        start0 = int(round(burn_in_s * fs)) if len(r_e) - int(round(burn_in_s * fs)) > win_n else 0
+        n_win = max(1, (len(r_e) - start0 - win_n) // step_n)
         t_centers, mat = [], np.zeros((len(MEG_BANDS), n_win))
-        for wi, start in enumerate(range(0, len(r_e) - win_n, step_n)):
+        for wi, start in enumerate(range(start0, len(r_e) - win_n, step_n)):
             if wi >= n_win:
                 break
             t_centers.append((start + win_n / 2) / fs)
@@ -625,7 +653,7 @@ def run_jansen_rit_comparison(dk68: Dict[str, object]) -> Dict[str, object]:
         nnodes=w.shape[0],
         monitors=[monitors.TemporalAverage(period=4.0)],
     )
-    sn.projections = [intra(sn, "y1", "y1", weights=w, lengths=lengths, cv=speed, coupling=Linear(a=0.0042))]
+    sn.projections = [intra(sn, ["y1", "y2"], "y1", weights=w, lengths=lengths, cv=speed, coupling=SigmoidalJansenRit(a=10.0))]
     sim = Simulator(nets=NetworkSet(subnets=[sn]).configure(), simulation_length=16000.0, backend="cpp").configure()
     rng = np.random.default_rng(42)
     ic = np.zeros((6, w.shape[0], 1), dtype=np.float32)

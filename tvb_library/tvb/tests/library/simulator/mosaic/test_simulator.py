@@ -547,10 +547,8 @@ class TestSimulator(BaseMosaicTest):
         )
         sim_py.configure()
         ((t_py, y_py),) = sim_py.run(initial_conditions=[x.copy() for x in ics])
-        n_ctx = cortex_py.nnodes
-        y_py_concat = np.concatenate(
-            [y_py[:, :2, :n_ctx, :], y_py[:, 2:4, n_ctx:, :]], axis=2
-        )
+        # R456-BUG-V2-26: unmerged identical-VOI subnets concatenate nodes only -> (10, 2, 76, 1).
+        y_py_concat = y_py
 
         _, _, _, _, _, nets_cpp = self.setup(nvois=2)
         sim_cpp = Simulator(
@@ -658,15 +656,17 @@ class TestSimulator(BaseMosaicTest):
         tc_py, yc_py = cortex_py.monitors[0].to_arrays()
         tt_py, yt_py = cortex_py.monitors[1].to_arrays()
 
-        call_count = 0
-        orig_run_network = CppBackend.run_network
+        from tvb.simulator.backend.cpp.backend import CompiledCppSim
 
-        def _spy_run_network(be_self, *args, **kwargs):
+        call_count = 0
+        orig_run = CompiledCppSim.run
+
+        def _spy_run(cn_self, *args, **kwargs):
             nonlocal call_count
             call_count += 1
-            return orig_run_network(be_self, *args, **kwargs)
+            return orig_run(cn_self, *args, **kwargs)
 
-        monkeypatch.setattr(CppBackend, "run_network", _spy_run_network)
+        monkeypatch.setattr(CompiledCppSim, "run", _spy_run)
 
         cortex_cpp, thalamus_cpp, nets_cpp = _build()
         sim_cpp = Simulator(
@@ -680,7 +680,7 @@ class TestSimulator(BaseMosaicTest):
         tc_cpp, yc_cpp = cortex_cpp.monitors[0].to_arrays()
         tt_cpp, yt_cpp = cortex_cpp.monitors[1].to_arrays()
 
-        assert call_count == 1, f"expected 1 run_network call, got {call_count}"
+        assert call_count == 1, f"expected 1 single-pass CompiledCppSim.run call, got {call_count}"
         np.testing.assert_array_equal(tg_cpp, tg_py)
         np.testing.assert_allclose(yg_cpp, yg_py, rtol=1e-3, atol=1e-4)
         np.testing.assert_allclose(tc_cpp, tc_py, rtol=1e-5, atol=1e-6)
@@ -761,15 +761,17 @@ class TestSimulator(BaseMosaicTest):
             slow_rec_only.monitors[1].to_arrays(),
         ]
 
-        call_count = 0
-        orig_run_network = CppBackend.run_network
+        from tvb.simulator.backend.cpp.backend import CompiledCppSim
 
-        def _spy_run_network(be_self, *args, **kwargs):
+        call_count = 0
+        orig_run = CompiledCppSim.run
+
+        def _spy_run(cn_self, *args, **kwargs):
             nonlocal call_count
             call_count += 1
-            return orig_run_network(be_self, *args, **kwargs)
+            return orig_run(cn_self, *args, **kwargs)
 
-        monkeypatch.setattr(CppBackend, "run_network", _spy_run_network)
+        monkeypatch.setattr(CompiledCppSim, "run", _spy_run)
 
         fast_cpp, slow_cpp, nets_cpp = _build()
         sim_cpp = Simulator(
@@ -786,7 +788,7 @@ class TestSimulator(BaseMosaicTest):
             slow_cpp.monitors[1].to_arrays(),
         ]
 
-        assert call_count == 1, f"expected 1 run_network call, got {call_count}"
+        assert call_count == 1, f"expected 1 single-pass CompiledCppSim.run call, got {call_count}"
         np.testing.assert_allclose(tg_cpp, tg_ref, rtol=1e-5, atol=1e-6)
         np.testing.assert_allclose(yg_cpp, yg_ref, rtol=1e-5, atol=1e-6)
         # Fast subnet (k=1) recorder matches fast nodes of global TemporalAverage

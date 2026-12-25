@@ -143,8 +143,10 @@ def load_herzog2023_dataset() -> Dict[str, object]:
 
     n = c_mat.shape[0]
     sort_ids = np.concatenate([np.arange(0, n, 2), np.arange(1, n, 2)[::-1]])
-    raw_pcb = emp_fc[:, :, :, 0].mean(axis=2)
-    raw_lsd = emp_fc[:, :, :, 1].mean(axis=2)
+    raw_pcb = np.tanh(np.arctanh(np.clip(emp_fc[:, :, :, 0], -0.999999, 0.999999)).mean(axis=2))
+    raw_lsd = np.tanh(np.arctanh(np.clip(emp_fc[:, :, :, 1], -0.999999, 0.999999)).mean(axis=2))
+    np.fill_diagonal(raw_pcb, 1.0)
+    np.fill_diagonal(raw_lsd, 1.0)
     emp_fc_pcb = raw_pcb[np.ix_(sort_ids, sort_ids)]
     emp_fc_lsd = raw_lsd[np.ix_(sort_ids, sort_ids)]
 
@@ -478,6 +480,11 @@ def _aggregate_entropy_stats(
     receptors = dataset["receptors"]
     r_str, p_str = spearmanr(strength, dh, nan_policy="omit")
     r_rec, p_rec = spearmanr(receptors, dh, nan_policy="omit")
+    valid_rec = np.isfinite(receptors) & np.isfinite(dh)
+    if np.sum(valid_rec) > 2:
+        r_rec_p, p_rec_p = pearsonr(receptors[valid_rec], dh[valid_rec])
+    else:
+        r_rec_p, p_rec_p = float("nan"), float("nan")
     r_rec_shuf, _ = spearmanr(receptors, dh_shuf, nan_policy="omit")
     r_lin, p_lin = pearsonr(eb_m, e5_m)
 
@@ -495,12 +502,14 @@ def _aggregate_entropy_stats(
         "p_strength": float(p_str),
         "r_receptor": float(r_rec),
         "p_receptor": float(p_rec),
-        "r_receptor_r2": float(r_rec ** 2),
+        "r_receptor_pearson": float(r_rec_p),
+        "p_receptor_pearson": float(p_rec_p),
+        "r_receptor_r2": float(r_rec_p ** 2),
         "r_rec_shuf": float(r_rec_shuf),
         "r_linear": float(r_lin),
         "p_linear": float(p_lin),
-        "fc_corr_pcb": float(np.mean(fc_pcb_list)),
-        "fc_corr_lsd": float(np.mean(fc_lsd_list)),
+        "fc_corr_pcb": float(np.tanh(np.arctanh(np.clip(fc_pcb_list, -0.999999, 0.999999)).mean())),
+        "fc_corr_lsd": float(np.tanh(np.arctanh(np.clip(fc_lsd_list, -0.999999, 0.999999)).mean())),
         "fcd_ks_pcb": float(np.mean(fcd_pcb_ks)) if fcd_pcb_ks else float("nan"),
         "fcd_ks_lsd": float(np.mean(fcd_lsd_ks)) if fcd_lsd_ks else float("nan"),
         "fcd_shape": fcd_shape,
@@ -567,7 +576,7 @@ def plot_herzog2023_main(dataset: Dict[str, object], sweep_res: Dict[str, object
 
     ax_c2.scatter(
         dataset["receptors"], exp_res["delta_h"], color="#b81d1d", alpha=0.82, s=26,
-        label=f"Real (ρ={exp_res['r_receptor']:.2f}, R²={exp_res['r_receptor_r2']:.3f})",
+        label=f"Real (ρ={exp_res['r_receptor']:.2f}, Pearson R²={exp_res['r_receptor_r2']:.3f})",
     )
     ax_c2.scatter(
         dataset["receptors"], exp_res["delta_h_shuf"], color="#888888", alpha=0.55, s=20,
@@ -634,7 +643,7 @@ def plot_herzog2023_paired_comparison(dataset: Dict[str, object], exp_res: Dict[
     ax_r.set_ylabel("Local entropy with 5-HT2A agonism (nats)")
     ax_r.set_title(
         f"TVB linear shift (r={exp_res['r_linear']:.3f}, ρ_str={exp_res['r_strength']:.2f}, "
-        f"R²_rec={exp_res['r_receptor_r2']:.3f})",
+        f"Pearson R²_rec={exp_res['r_receptor_r2']:.3f})",
         fontsize=9.2,
     )
     ax_r.grid(alpha=0.25)
@@ -648,7 +657,7 @@ def plot_herzog2023_paired_comparison(dataset: Dict[str, object], exp_res: Dict[
             f"w_gain={exp_res['w_gain']:.3f}, {exp_res['duration_s']:.0f} s)"
         ),
         layout="vertical",
-        figsize=(11.8, 12.6),
+        figsize=(11.8, 13.4),
     )
     plt.close(repro_fig)
     return fig

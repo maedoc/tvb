@@ -30,7 +30,7 @@
 # coordinate-aligned 19-channel 10–20 `monitors.EEG.from_region_gain` (using excitatory rate
 # `a = 0.12 ms^-1` vs. TVB default `0.10` to keep the baseline peak near alpha/low-beta):
 # - **Chronic inhibitory decay rate (`b`)**: $b \in [0.040, 0.088]\,\mathrm{ms}^{-1}$.
-# - **Acute dopaminergic drive (`μ`)**: $\mu \in [0.12, 0.44]\,\mathrm{mV}$.
+# - **Acute dopaminergic drive (`μ`)**: $\mu \in [0.12, 0.44]\,\mathrm{ms}^{-1}$ (kHz mean extrinsic firing rate).
 #
 # Crucially, **we compare raw relative beta (`rel_beta`) directly against aperiodic-detrended
 # periodic beta (`periodic_log`, 13–30 Hz)** to test McKeown et al.'s central methodological

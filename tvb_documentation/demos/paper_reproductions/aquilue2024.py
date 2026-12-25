@@ -227,33 +227,43 @@ def _bench_one_device(
 ) -> np.ndarray:
     """Warm up once, then measure median grid_view('mean') sweep timings across repeats."""
     b_warm = np.linspace(0.0, 120.0, 4)
-    g_warm = np.linspace(0.0, 0.02, 4)
-    res_w = nb.sweep(
-        sim, simulation_length=150.0, initial_states=[x0], grid=True,
-        device=device, monitor_period_ms=5.0, burn_in_ms=25.0, warmup=True,
-        retain_traces=False, features=("mean",), seed=99,
-        params={"model.b_e": b_warm, "coupling.a": g_warm},
-    )
-    _ = res_w.grid_view("mean")
+    g_warm = np.linspace(0.0, 0.80, 4)
+    saved_ex = sim.model.external_input_ex_ex.copy()
+    saved_in = sim.model.external_input_in_ex.copy()
+    sim.model.external_input_ex_ex = np.array([0.55e-3])
+    sim.model.external_input_in_ex = np.array([0.55e-3])
+    sim.configure()
+    try:
+        res_w = nb.sweep(
+            sim, simulation_length=150.0, initial_states=[x0], grid=True,
+            device=device, monitor_period_ms=5.0, burn_in_ms=25.0, warmup=True,
+            retain_traces=False, features=("mean",), seed=99,
+            params={"model.b_e": b_warm, "coupling.a": g_warm},
+        )
+        _ = res_w.grid_view("mean")
 
-    medians = []
-    for n_tot in sizes:
-        side = int(round(np.sqrt(n_tot)))
-        b_arr = np.linspace(0.0, 120.0, side)
-        g_arr = np.linspace(0.0, 0.02, side)
-        runs = []
-        for rep in range(n_repeats):
-            t0 = time.perf_counter()
-            res = nb.sweep(
-                sim, simulation_length=slen, initial_states=[x0], grid=True,
-                device=device, monitor_period_ms=5.0, burn_in_ms=burn, warmup=False,
-                retain_traces=False, features=("mean",), seed=2024 + rep,
-                params={"model.b_e": b_arr, "coupling.a": g_arr},
-            )
-            _ = res.grid_view("mean")
-            runs.append(time.perf_counter() - t0)
-        medians.append(float(np.median(runs)))
-    return np.array(medians)
+        medians = []
+        for n_tot in sizes:
+            side = int(round(np.sqrt(n_tot)))
+            b_arr = np.linspace(0.0, 120.0, side)
+            g_arr = np.linspace(0.0, 0.80, side)
+            runs = []
+            for rep in range(n_repeats):
+                t0 = time.perf_counter()
+                res = nb.sweep(
+                    sim, simulation_length=slen, initial_states=[x0], grid=True,
+                    device=device, monitor_period_ms=5.0, burn_in_ms=burn, warmup=False,
+                    retain_traces=False, features=("mean",), seed=2024 + rep,
+                    params={"model.b_e": b_arr, "coupling.a": g_arr},
+                )
+                _ = res.grid_view("mean")
+                runs.append(time.perf_counter() - t0)
+            medians.append(float(np.median(runs)))
+        return np.array(medians)
+    finally:
+        sim.model.external_input_ex_ex = saved_ex
+        sim.model.external_input_in_ex = saved_in
+        sim.configure()
 
 
 def run_vulkan_vs_cpu_benchmark(n_repeats: int = 3, slen_ms: float = 500.0) -> Dict[str, object]:
@@ -350,8 +360,9 @@ def plot_high_density_maps(
     for col, key in enumerate(REGIME_NAMES):
         ax = fig.add_subplot(gs[1, col])
         tr = traces[key]
-        ax.plot(tr["t_s"], tr["I"][:, :8], color="#d62728", lw=0.6, alpha=0.55)
-        ax.plot(tr["t_s"], tr["E"][:, :8], color="#2ca02c", lw=0.75, alpha=0.8)
+        top_idx = np.argsort(tr["E"].max(axis=0))[-8:]
+        ax.plot(tr["t_s"], tr["I"][:, top_idx], color="#d62728", lw=0.6, alpha=0.55)
+        ax.plot(tr["t_s"], tr["E"][:, top_idx], color="#2ca02c", lw=0.75, alpha=0.8)
         sub = f" ({tr['n_pfp_nodes']}/68 PFP)" if tr["n_pfp_nodes"] > 0 else ""
         ax.set(xlabel="Time (s)", ylabel="Rate (Hz)" if col == 0 else "", title=f"{key}{sub}\n{tr['params']}")
         ax.grid(alpha=0.22)
@@ -365,7 +376,7 @@ def plot_high_density_maps(
     ax_leg.legend(handles=leg_handles, loc="center", fontsize=8.2, frameon=True, title="Representative Traces")
     ax_leg.text(
         0.5, 0.22,
-        f"Traces: dt = 0.2 ms, window = 2.4 s\n(after 0.6 s burn-in), 8 ROIs\n\n"
+        f"Traces: dt = 0.2 ms, window = 2.4 s\n(after 0.6 s burn-in), top-8 max-E ROIs\n\n"
         f"Grid: {grids['n_axis']}×{grids['n_axis']} × 2 slices\n"
         f"dt = 0.5 ms, sim_len = {grids['sim_len_ms']/1e3:.1f} s\n"
         f"PFP rule: max($\\nu_e$) ≥ {PFP_THRESHOLD_HZ:.0f} Hz",

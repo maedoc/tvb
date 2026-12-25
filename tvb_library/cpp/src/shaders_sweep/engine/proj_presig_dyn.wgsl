@@ -78,24 +78,36 @@ fn read_edge_delay(src_s: u32, slot: u32, raw_sv: u32, node: u32, mode: u32,
   let length: fp64 = fp64_from_float(st_f32(lengths_off + nz));
   let cv: fp64 = fp64_from_float(cv_val);
   let dt_src: fp64 = fp64_from_float(bitcast<f32>(sn_desc(src_s, 22u)));
+  let max_delay: u32 = select(0u, H_cap - 1u, H_cap > 0u);
+  let max_delay_i32: i32 = i32(min(max_delay, 0x7FFFFFFFu));
+  let max_delay_f64: fp64 = fp64_from_int(max_delay_i32);
   var d_exact: fp64 = fp64_div(length, fp64_mul(cv, dt_src));
   if (fp64_lt(d_exact, FP64_ZERO) || !fp64_isfinite(d_exact)) {
     d_exact = FP64_ZERO;
+  } else if (fp64_gt(d_exact, max_delay_f64)) {
+    d_exact = max_delay_f64;
   }
   let flo: fp64 = fp64_floor(d_exact);
-  let d0: u32 = u32(i32(fp64_to_float(flo)));
+  var d0: u32 = 0u;
+  if (flo.x >= 2147483648.0) {
+    d0 = min(u32(2147483648u) - u32(max(0, -i32(flo.y))), max_delay);
+  } else {
+    d0 = min(u32(max(0, i32(flo.x) + i32(flo.y))), max_delay);
+  }
   let frac: fp64 = fp64_sub(d_exact, flo);
+  let d1: u32 = min(d0 + 1u, max_delay);
   if (delay_interp == 1u) {
     let v0: f32 = read_src_tap(src_s, slot, raw_sv, node, mode, hist_n_nodes, src_nodes, src_modes,
                                H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
                                src_xi_roi_off, d0, row, B_stride);
     let v1: f32 = read_src_tap(src_s, slot, raw_sv, node, mode, hist_n_nodes, src_nodes, src_modes,
                                H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
-                               src_xi_roi_off, d0 + 1u, row, B_stride);
+                               src_xi_roi_off, d1, row, B_stride);
     return fp64_to_float(fp64_add(fp64_mul(fp64_sub(FP64_ONE, frac), fp64_from_float(v0)),
                                   fp64_mul(frac, fp64_from_float(v1))));
   }
   let dm1: u32 = select(0u, d0 - 1u, d0 > 0u);
+  let d2: u32 = min(d0 + 2u, max_delay);
   let ym1: f32 = read_src_tap(src_s, slot, raw_sv, node, mode, hist_n_nodes, src_nodes, src_modes,
                               H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
                               src_xi_roi_off, dm1, row, B_stride);
@@ -104,10 +116,10 @@ fn read_edge_delay(src_s: u32, slot: u32, raw_sv: u32, node: u32, mode: u32,
                               src_xi_roi_off, d0, row, B_stride);
   let y1: f32  = read_src_tap(src_s, slot, raw_sv, node, mode, hist_n_nodes, src_nodes, src_modes,
                               H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
-                              src_xi_roi_off, d0 + 1u, row, B_stride);
+                              src_xi_roi_off, d1, row, B_stride);
   let y2: f32  = read_src_tap(src_s, slot, raw_sv, node, mode, hist_n_nodes, src_nodes, src_modes,
                               H_cap, src_is_roi, base_slot, stage2, mr_interp, mr_alpha,
-                              src_xi_roi_off, d0 + 2u, row, B_stride);
+                              src_xi_roi_off, d2, row, B_stride);
   let a: fp64 = frac;
   let a2: fp64 = fp64_sq(a);
   let a3: fp64 = fp64_mul(a2, a);

@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 from typing import Any, Sequence
+import warnings
 
 import numpy as np
 
@@ -170,6 +171,13 @@ def plot_diagram(
     elif mode == "1d":
         is_2d = False
     elif mode == "auto":
+        if branches_1d and branches_2d:
+            warnings.warn(
+                "plot_diagram(mode='auto') received both 1D and 2D branches; "
+                "defaulting to 1D and omitting 2D branches. Pass mode='1d' or mode='2d' explicitly.",
+                UserWarning,
+                stacklevel=2,
+            )
         is_2d = bool(branches_2d) and not bool(branches_1d)
     else:
         raise ValueError(f"mode must be 'auto', '1d', or '2d'; got {mode!r}.")

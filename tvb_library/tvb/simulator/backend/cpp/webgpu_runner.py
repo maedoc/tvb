@@ -31,6 +31,7 @@ _WGSL_CACHE: Dict[Tuple[Path, str], str] = {}
 _PROBE_CACHE: Optional[Dict[str, Any]] = None
 _COMPILED_SWEEP_PIDS: set[int] = set()
 _COMPILED_DL_HASHES: Dict[int, str] = {}
+_LAST_WORKER_GEN: Optional[int] = None
 
 _RUNNER_JS = r"""
 if (!globalThis.__tvbWebGpuRunner) {
@@ -517,12 +518,18 @@ if (!globalThis.__tvbWebGpuRunner) {
       if (nCmds === 0) return;
 
       const pcW = pcWordsPerCmd || 16;
+      const needWords = nCmds * 64;
+      const needBytes = needWords * 4;
+      if (!this.pcBuf || needBytes > this.pcBuf.size) {
+        throw new Error(
+          `uploadChunk: tvb_pc buffer too small (need ${needBytes} bytes for ${nCmds} cmds, have ${this.pcBuf ? this.pcBuf.size : 0})`
+        );
+      }
       if (pcW === 64) {
-        this.device.queue.writeBuffer(this.pcBuf, 0, pcU32, 0, nCmds * 64);
+        this.device.queue.writeBuffer(this.pcBuf, 0, pcU32, 0, needWords);
         return;
       }
 
-      const needWords = nCmds * 64;
       if (!this._pcScratch || this._pcScratch.length < needWords) {
         this._pcScratch = new Uint32Array(needWords);
       }
@@ -821,6 +828,7 @@ if (!globalThis.__tvbSyncWebGpuBridge) {
       this._pendingMetas = [];
       this._pendingPcs = [];
       this.reqId = 0;
+      this.workerGen = 0;
     }
 
     beginChunks() {
@@ -910,6 +918,7 @@ if (!globalThis.__tvbSyncWebGpuBridge) {
         this.worker = null;
         this.ready = false;
         this.cachedInfo = null;
+        this.workerGen = (this.workerGen + 1) | 0;
         throw new Error("Sync WebGPU worker timed out after " + timeoutMs + " ms");
       }
       const status = Atomics.load(ctrl, 0);
@@ -954,14 +963,16 @@ if (!globalThis.__tvbSyncWebGpuBridge) {
     ensureReadySync() {
       if (this.ready && this.cachedInfo) return this.cachedInfo;
       const info = this._rpc({ op: "init" });
+      const merged = Object.assign({}, info || {}, { workerGen: this.workerGen });
       this.ready = Boolean(info && info.available);
-      this.cachedInfo = info;
-      return info;
+      this.cachedInfo = merged;
+      return merged;
     }
 
     clearCacheSync() {
       this.ready = false;
       this.cachedInfo = null;
+      this.workerGen = (this.workerGen + 1) | 0;
       if (this.worker) {
         this._rpc({ op: "clearCache" });
       }
@@ -1246,12 +1257,13 @@ def _has_navigator_gpu(pyjs: Any) -> bool:
 
 def clear_cache() -> None:
     """Clear resolved WGSL sources, probe results, and cached GPU pipelines."""
-    global _PROBE_CACHE
+    global _PROBE_CACHE, _LAST_WORKER_GEN
     _MANIFEST_CACHE.clear()
     _WGSL_CACHE.clear()
     _PROBE_CACHE = None
     _COMPILED_SWEEP_PIDS.clear()
     _COMPILED_DL_HASHES.clear()
+    _LAST_WORKER_GEN = None
 
     if sys.platform == "emscripten":
         try:
@@ -1370,6 +1382,27 @@ def _validate_nonneg_int(val: Any, name: str) -> int:
     return iv
 
 
+def _sync_worker_gen(info: Mapping[str, Any], bridge: Any) -> None:
+    """Invalidate Python pipeline caches when the WebGPU worker generation changes."""
+    global _LAST_WORKER_GEN
+    raw_gen = info.get("workerGen")
+    if raw_gen is None:
+        try:
+            raw_gen = getattr(bridge, "workerGen", None)
+        except Exception:
+            raw_gen = None
+    if raw_gen is None:
+        return
+    try:
+        gen = int(raw_gen)
+    except (TypeError, ValueError):
+        return
+    if gen != _LAST_WORKER_GEN:
+        _COMPILED_SWEEP_PIDS.clear()
+        _COMPILED_DL_HASHES.clear()
+        _LAST_WORKER_GEN = gen
+
+
 def validate_sweep_batch_payload(
     *,
     ubo_bytes: Any,
@@ -1398,9 +1431,6 @@ def validate_sweep_batch_payload(
     mf_total = _validate_nonneg_int(mf_total_words, "mf_total_words")
     out_total = _validate_nonneg_int(out_total_words, "out_total_words")
     flags_total = _validate_nonneg_int(flags_total_words, "flags_total_words")
-    stride_b = _validate_nonneg_int(b_stride, "b_stride")
-    pids_mask = _validate_nonneg_int(used_pids_mask, "used_pids_mask")
-
     if sim_total < sim_init_u32.size:
         raise ValueError(
             f"sim_total_words ({sim_total}) < sim_init_words length ({sim_init_u32.size})"
@@ -1409,6 +1439,8 @@ def validate_sweep_batch_payload(
         raise ValueError(
             f"mf_total_words ({mf_total}) < mf_init_words length ({mf_init_u32.size})"
         )
+    stride_b = _validate_nonneg_int(b_stride, "b_stride")
+    pids_mask = _validate_nonneg_int(used_pids_mask, "used_pids_mask")
 
     norm_chunks: List[Tuple[np.ndarray, np.ndarray]] = []
     max_pc_slots = 1
@@ -1440,7 +1472,12 @@ def validate_sweep_batch_payload(
             for p in np.unique(pids):
                 inferred_pids_mask |= 1 << int(p)
             slots = meta_u32[2::_SWEEP_META_STRIDE]
-            max_slot = int(np.max(slots)) + 1
+            bad_slots = slots[slots >= n_cmds]
+            if bad_slots.size > 0:
+                raise ValueError(
+                    f"chunks[{idx}].cmd_meta contains slot {int(bad_slots[0])} >= n_cmds ({n_cmds})"
+                )
+            max_slot = max(int(np.max(slots)) + 1, n_cmds)
             if max_slot > max_pc_slots:
                 max_pc_slots = max_slot
         norm_chunks.append((meta_u32, pc_u32))
@@ -1518,6 +1555,7 @@ def run_sweep_batch(
     info = pyjs.to_py(bridge.ensureReadySync())
     if not isinstance(info, dict) or not info.get("available"):
         raise RuntimeError("WebGPU device unavailable for sweep execution")
+    _sync_worker_gen(info, bridge)
 
     missing_pids: List[str] = []
     missing_codes: List[str] = []
@@ -1539,29 +1577,33 @@ def run_sweep_batch(
             _buf_to_js_or_null(pyjs, pc_u32),
         )
 
-    bridge.runTapeSync(
-        "runBatch",
-        "sweep",
-        pyjs.to_js(missing_pids) if missing_pids else None,
-        pyjs.to_js(missing_codes) if missing_codes else None,
-        False,
-        _buf_to_js_or_null(pyjs, norm["static_u32"]),
-        _buf_to_js_or_null(pyjs, norm["sim_init_u32"]),
-        _buf_to_js_or_null(pyjs, norm["mf_init_u32"]),
-        _buf_to_js_or_null(pyjs, norm["ubo_u32"]),
-        norm["sim_total_words"],
-        mf_n,
-        out_n,
-        flags_n,
-        norm["max_pc_slots"],
-        _SWEEP_META_STRIDE,
-        _PC_COMPACT_WORDS,
-        bool(sync_per_chunk),
-        need_mf,
-        _buf_to_js_or_null(pyjs, out_words),
-        _buf_to_js_or_null(pyjs, flags_words),
-        _buf_to_js_or_null(pyjs, mf_words) if mf_words is not None else None,
-    )
+    try:
+        bridge.runTapeSync(
+            "runBatch",
+            "sweep",
+            pyjs.to_js(missing_pids) if missing_pids else None,
+            pyjs.to_js(missing_codes) if missing_codes else None,
+            False,
+            _buf_to_js_or_null(pyjs, norm["static_u32"]),
+            _buf_to_js_or_null(pyjs, norm["sim_init_u32"]),
+            _buf_to_js_or_null(pyjs, norm["mf_init_u32"]),
+            _buf_to_js_or_null(pyjs, norm["ubo_u32"]),
+            norm["sim_total_words"],
+            mf_n,
+            out_n,
+            flags_n,
+            norm["max_pc_slots"],
+            _SWEEP_META_STRIDE,
+            _PC_COMPACT_WORDS,
+            bool(sync_per_chunk),
+            need_mf,
+            _buf_to_js_or_null(pyjs, out_words),
+            _buf_to_js_or_null(pyjs, flags_words),
+            _buf_to_js_or_null(pyjs, mf_words) if mf_words is not None else None,
+        )
+    except Exception:
+        _sync_worker_gen({}, bridge)
+        raise
     _COMPILED_SWEEP_PIDS.update(new_pids)
 
     return {
@@ -1610,6 +1652,14 @@ def run_dl_tape_batch(
     mf_total = _validate_nonneg_int(mf_total_words, "mf_total_words")
     out_total = _validate_nonneg_int(out_total_words, "out_total_words")
     flags_total = _validate_nonneg_int(flags_total_words, "flags_total_words")
+    if sim_total < sim_init_u32.size:
+        raise ValueError(
+            f"sim_total_words ({sim_total}) < sim_init_words length ({sim_init_u32.size})"
+        )
+    if mf_total < mf_init_u32.size:
+        raise ValueError(
+            f"mf_total_words ({mf_total}) < mf_init_words length ({mf_init_u32.size})"
+        )
 
     norm_chunks: List[Tuple[np.ndarray, np.ndarray]] = []
     max_pc_slots = 1
@@ -1640,9 +1690,27 @@ def run_dl_tape_batch(
                 )
             used_pids.update(int(p) for p in np.unique(pids_col))
             if meta_stride == 4:
-                max_slot = int(np.max(meta_u32[2::4])) + 1
+                slots = meta_u32[2::4]
+                bad_slots = slots[slots >= n_cmds]
+                if bad_slots.size > 0:
+                    raise ValueError(
+                        f"chunks[{idx}].cmd_meta contains slot {int(bad_slots[0])} >= n_cmds ({n_cmds})"
+                    )
+                max_slot = max(int(np.max(slots)) + 1, n_cmds)
             else:
-                max_slot = int(np.max(meta_u32[2::3]) // 256) + 1
+                offs = meta_u32[2::3]
+                bad_align = offs[offs % 256 != 0]
+                if bad_align.size > 0:
+                    raise ValueError(
+                        f"chunks[{idx}].cmd_meta contains unaligned pc offset {int(bad_align[0])} (must be a multiple of 256)"
+                    )
+                slots = offs // 256
+                bad_slots = slots[slots >= n_cmds]
+                if bad_slots.size > 0:
+                    raise ValueError(
+                        f"chunks[{idx}].cmd_meta contains pc offset {int(bad_slots[0] * 256)} >= n_cmds * 256 ({n_cmds * 256})"
+                    )
+                max_slot = max(int(np.max(slots)) + 1, n_cmds)
             if max_slot > max_pc_slots:
                 max_pc_slots = max_slot
         norm_chunks.append((meta_u32, pc_u32))
@@ -1675,6 +1743,7 @@ def run_dl_tape_batch(
     info = pyjs.to_py(bridge.ensureReadySync())
     if not isinstance(info, dict) or not info.get("available"):
         raise RuntimeError("WebGPU device unavailable for dl_tape execution")
+    _sync_worker_gen(info, bridge)
 
     missing_pids: List[str] = []
     missing_codes: List[str] = []
@@ -1697,29 +1766,33 @@ def run_dl_tape_batch(
             _buf_to_js_or_null(pyjs, pc_u32),
         )
 
-    bridge.runTapeSync(
-        "dl_tape",
-        "dl",
-        pyjs.to_js(missing_pids) if missing_pids else None,
-        pyjs.to_js(missing_codes) if missing_codes else None,
-        bool(new_hashes),
-        _buf_to_js_or_null(pyjs, static_u32),
-        _buf_to_js_or_null(pyjs, sim_init_u32),
-        _buf_to_js_or_null(pyjs, mf_init_u32),
-        _buf_to_js_or_null(pyjs, ubo_u32),
-        sim_total,
-        mf_total,
-        out_total,
-        flags_total,
-        max_pc_slots,
-        meta_stride,
-        pc_words_per_cmd,
-        bool(sync_per_chunk),
-        need_mf,
-        _buf_to_js_or_null(pyjs, out_words),
-        _buf_to_js_or_null(pyjs, flags_words),
-        _buf_to_js_or_null(pyjs, mf_words) if mf_words is not None else None,
-    )
+    try:
+        bridge.runTapeSync(
+            "dl_tape",
+            "dl",
+            pyjs.to_js(missing_pids) if missing_pids else None,
+            pyjs.to_js(missing_codes) if missing_codes else None,
+            bool(new_hashes),
+            _buf_to_js_or_null(pyjs, static_u32),
+            _buf_to_js_or_null(pyjs, sim_init_u32),
+            _buf_to_js_or_null(pyjs, mf_init_u32),
+            _buf_to_js_or_null(pyjs, ubo_u32),
+            sim_total,
+            mf_total,
+            out_total,
+            flags_total,
+            max_pc_slots,
+            meta_stride,
+            pc_words_per_cmd,
+            bool(sync_per_chunk),
+            need_mf,
+            _buf_to_js_or_null(pyjs, out_words),
+            _buf_to_js_or_null(pyjs, flags_words),
+            _buf_to_js_or_null(pyjs, mf_words) if mf_words is not None else None,
+        )
+    except Exception:
+        _sync_worker_gen({}, bridge)
+        raise
     _COMPILED_DL_HASHES.update(new_hashes)
 
     return {

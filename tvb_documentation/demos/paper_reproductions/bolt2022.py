@@ -177,7 +177,9 @@ def evaluate_wave_metrics(
     ker = build_spatial_kernel(tract_lengths, lam=lam)
     lko = waves.local_kuramoto_order(phases, ker)
     turb = float(waves.amplitude_turbulence(phases, ker, is_phase=True))
-    casc = waves.information_cascade(phases, tract_lengths, lags=cascade_lags, lam=lam, is_phase=True)
+    casc = waves.information_cascade(
+        phases, tract_lengths, lags=cascade_lags, lam=lam, zero_diagonal=True, is_phase=True
+    )
     # Spectral distance between simulated and empirical shapes is computed in caller
     phi = np.asarray(cpca["p1_phase_delay_rad"], dtype=np.float64)
     circ_r = float(np.abs(np.mean(np.exp(1j * phi))))
@@ -332,7 +334,7 @@ def plot_tvb_cpca_and_waves(
     axes[0, 2].grid(alpha=0.3)
 
     for ax, grid, title, cmap in [
-        (axes[1, 0], top3_grid, "Top-3 share of Top-10 (%)", "magma"),
+        (axes[1, 0], top3_grid * 100.0, "Top-3 share of Top-10 (%)", "magma"),
         (axes[1, 1], turb_grid, "Amplitude Turbulence (R_std)", "viridis"),
         (axes[1, 2], spread_grid, "cPC1 Phase-Delay Spread (rad)", "plasma"),
     ]:

@@ -818,11 +818,13 @@ inline int precompute_monitor_schedule(const CompiledMonitor &cm, int n_steps,
        cm.kind == MonitorKind::SpatialAverage ||
        cm.kind == MonitorKind::AfferentCouplingTemporalAverage) &&
       cm.sample_mode == SampleMode::WindowAverage;
+  const bool is_proj = detail::is_projection_monitor(cm.kind);
   const bool is_bold = detail::is_bold_monitor(cm.kind);
   const bool is_bw = (cm.kind == MonitorKind::BalloonWindkessel);
 
   const uint64_t tail_rem =
-      (is_window_avg && cm.flush_partial_tail)
+      ((is_window_avg || is_proj) && cm.flush_partial_tail &&
+       cm.sample_mode != SampleMode::ClassicZeroInitWindow)
           ? (total_m_steps % static_cast<uint64_t>(cm.istep))
           : 0u;
   const bool has_partial_tail = (tail_rem > 0u);
@@ -851,15 +853,9 @@ inline int precompute_monitor_schedule(const CompiledMonitor &cm, int n_steps,
     }
   }
   if (has_partial_tail) {
-    const double dt_eff =
-        cm.mosaic_legacy_timestamps
-            ? static_cast<double>(static_cast<float>(cm.clock_dt))
-            : cm.clock_dt;
     times_out[static_cast<size_t>(n_full_emit)] =
-        (static_cast<double>(total_m_steps) -
-         0.5 * static_cast<double>(tail_rem - 1u)) *
-            dt_eff +
-        cm.t0_offset;
+        mon_detail::window_midpoint_timestamp_for_count(cm, total_m_steps,
+                                                        tail_rem);
   }
   return n_emit;
 }

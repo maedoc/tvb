@@ -22,7 +22,7 @@
 # DOI: [10.7554/eLife.62116](https://doi.org/10.7554/eLife.62116) | License: **CC-BY 4.0**.
 #
 # ## Empirical Findings & TVB Modeling Hypothesis
-# Extracting 6,441 `hctsa` time-series features from HCP resting-state BOLD across 400 Schaefer parcels reveals a dominant principal axis (**PC1 ≈ 63.6% variance**) capturing autocorrelation/temporal memory along a unimodal-to-transmodal hierarchy linked to cortical myelination (`T1w/T2w`) and functional connectivity node strength.
+# Extracting 6,441 `hctsa` time-series features from HCP resting-state BOLD across 400 Schaefer parcels reveals two distinct spatial gradients (Shafiei et al., 2020, Figs. 3–4): **PC1 (~63.6% variance)** is a **ventromedial–dorsolateral autocorrelation gradient** linked to gene expression PC1 ($r_s = 0.57$, $p_{\mathrm{spin}} = 0.03$) and *not* significantly correlated with cortical myelination under spin tests, whereas **PC2 (~11.4% variance)** is the **unimodal-to-transmodal dynamic-range gradient** linked to `T1w/T2w` myelination ($r_s = -0.57$, $p_{\mathrm{spin}} = 0.0001$), functional gradient 1 ($r_s = 0.77$), and cortical thickness ($r_s = 0.43$).
 #
 # We test how much of this intrinsic-timescale gradient arises from **connectome topology alone** versus **myelin-graded local recurrent coupling** using:
 # 1. **Analytical linearized leaky network** via `tvb.analyzers.control.lyapunov_lagged_fc`:
@@ -44,7 +44,7 @@
 # %%
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy.stats import pearsonr
+from scipy.stats import pearsonr, spearmanr
 from tvb.analyzers import control, fcd, fmri_balloon
 from tvb.simulator import integrators, models, monitors
 from tvb.simulator.backend.cpp import notebook as nb
@@ -71,7 +71,8 @@ print(
 )
 print(
     f"PC1 VE={pca['var_exp'][0]*100:.1f}% | PC2 VE={pca['var_exp'][1]*100:.1f}% | "
-    f"r(PC1, myelin)={pearsonr(pca['pc1'], myelin).statistic:+.3f} | "
+    f"r(PC1, myelin)={pearsonr(pca['pc1'], myelin).statistic:+.3f} (r_s={spearmanr(pca['pc1'], myelin).statistic:+.3f}, n.s. under spin) | "
+    f"r_s(PC2, myelin)={spearmanr(pca['pc2'], myelin).statistic:+.3f} | "
     f"r(PC1, FC_str)={pearsonr(pca['pc1'], fc_str).statistic:+.3f} | "
     f"r(PC1, SC_str)={pearsonr(pca['pc1'], sc_str).statistic:+.3f}"
 )
@@ -122,10 +123,10 @@ print(
 # %% [markdown]
 # ## 3. Biophysical 400-Node `ReducedWongWang` `nb.sweep` & Balloon-Windkessel BOLD
 #
-# We use a biophysically clean noise level (`nsig = 1e-5` at `dt = 5.0 ms`, `std/step = 0.010` — avoiding boundary clamping on `S ∈ [0, 1]`) and sweep global coupling $G \in \{0.25, 0.50, 0.75, 1.00, 1.25, 1.50\}$ comparing homogeneous ($w_i = 0.60$) vs. myelin-graded ($w_i = 0.60 - 0.12\,z_{\mathrm{myelin}, i}$) local recurrence. Both neural `S` and `fmri_balloon.apply_balloon_windkessel(..., preset="tvb_legacy_bw")` `BOLD` autocorrelations are evaluated at the **matched lag `τ ≈ 0.72 s`** (lag 7 at `Δt = 0.10 s` for `S`, lag 1 at `TR = 0.72 s` for `BOLD`).
+# We use a smooth subcritical working point (`nsig = 1e-4` at `dt = 5.0 ms`, `std/step ≈ 0.032` — avoiding both the discontinuous `nsig = 1e-5` bistable jump and boundary clamping on `S ∈ [0, 1]`) and sweep a refined global-coupling grid $G \in \{0.80, 0.90, 1.00, 1.05, 1.10, 1.15\}$ comparing homogeneous ($w_i = 0.60$) vs. myelin-graded ($w_i = 0.60 - 0.12\,z_{\mathrm{myelin}, i}$) local recurrence, selecting each arm's own optimal non-saturated coupling (`best_homo_idx`, `best_grad_idx`). Both neural `S` and `fmri_balloon.apply_balloon_windkessel(..., preset="tvb_legacy_bw")` `BOLD` autocorrelations are evaluated at the **matched lag `τ ≈ 0.72 s`** (lag 7 at `Δt = 0.10 s` for `S`, lag 1 at `TR = 0.72 s` for `BOLD`).
 
 # %%
-g_vals = np.array([0.25, 0.50, 0.75, 1.00, 1.25, 1.50])
+g_vals = np.array([0.80, 0.90, 1.00, 1.05, 1.10, 1.15])
 
 def _sweep_rww(beta: float, seed: int = 42):
     w_vec = np.clip(0.60 - beta * mz, 0.35, 0.85)
@@ -142,7 +143,7 @@ def _sweep_rww(beta: float, seed: int = 42):
         model=rww,
         scheme=integrators.EulerStochastic(
             dt=5.0,
-            noise=integrators.noise.Additive(nsig=np.array([1e-5]), noise_seed=seed),
+            noise=integrators.noise.Additive(nsig=np.array([1e-4]), noise_seed=seed),
         ),
         nnodes=n_nodes,
         monitors=[monitors.TemporalAverage(period=100.0)],
@@ -187,7 +188,6 @@ def _sweep_rww(beta: float, seed: int = 42):
 
 ac_homo_list, r_fc_homo, s_homo_ref, best_homo_idx = _sweep_rww(beta=0.0, seed=42)
 ac_grad_list, r_fc_grad, s_grad_ref, best_grad_idx = _sweep_rww(beta=0.12, seed=42)
-best_idx = best_grad_idx
 
 # Pass synaptic gating S through Balloon-Windkessel HRF (tvb_legacy_bw preset) at HCP TR = 720 ms
 _, bold_grad = fmri_balloon.apply_balloon_windkessel(
@@ -196,24 +196,30 @@ _, bold_grad = fmri_balloon.apply_balloon_windkessel(
 ac1_bold_grad = shafiei2020.compute_lag_ac(np.asarray(bold_grad[20:], dtype=np.float64), lag=1)
 
 print(
-    f"RWW Homo (best G={g_vals[best_idx]:.2f}): S_mean={s_homo_ref.mean():.3f} | "
-    f"r_FC={r_fc_homo[best_idx]:+.3f} | "
-    f"r(AC_0.7s, myelin)={pearsonr(ac_homo_list[best_idx], myelin).statistic:+.3f}"
+    f"RWW Homo (best G={g_vals[best_homo_idx]:.2f}): S_mean={s_homo_ref.mean():.3f} | "
+    f"r_FC={r_fc_homo[best_homo_idx]:+.3f} | "
+    f"r(AC_0.7s, -myelin)={pearsonr(ac_homo_list[best_homo_idx], -myelin).statistic:+.3f}"
 )
 print(
-    f"RWW Graded (best G={g_vals[best_idx]:.2f}): S_mean={s_grad_ref.mean():.3f} | "
-    f"r_FC={r_fc_grad[best_idx]:+.3f} | "
-    f"r(AC_S_0.7s, myelin)={pearsonr(ac_grad_list[best_idx], myelin).statistic:+.3f} | "
-    f"r(AC_BOLD_0.72s, myelin)={pearsonr(ac1_bold_grad, myelin).statistic:+.3f} | "
+    f"RWW Graded (best G={g_vals[best_grad_idx]:.2f}): S_mean={s_grad_ref.mean():.3f} | "
+    f"r_FC={r_fc_grad[best_grad_idx]:+.3f} | "
+    f"r(AC_S_0.7s, -myelin)={pearsonr(ac_grad_list[best_grad_idx], -myelin).statistic:+.3f} | "
+    f"r(AC_BOLD_0.72s, -myelin)={pearsonr(ac1_bold_grad, -myelin).statistic:+.3f} | "
     f"BOLD AC1=[{ac1_bold_grad.min():.2f}, {ac1_bold_grad.max():.2f}]"
 )
 
 fig_3 = shafiei2020.plot_fig3_tvb_vs_empirical(
     myelin, pca["pc1"],
     ana_homo_ac1, ana_grad_ac1,
-    ac_homo_list[best_idx], ac_grad_list[best_idx],
+    ac_homo_list[best_homo_idx], ac_grad_list[best_grad_idx],
     g_vals, r_fc_grad, r_fc_ana_grad,
     rww_grad_bold_ac1=ac1_bold_grad,
-    selected_g=float(g_vals[best_idx]),
+    selected_g=float(g_vals[best_grad_idx]),
+    selected_g_homo=float(g_vals[best_homo_idx]),
 )
 plt.show()
+
+# %% [markdown]
+# ## Key Takeaways
+# - **PC1 vs. PC2 distinction**: In Shafiei et al. (2020), PC1 (`63.6%`) tracks the ventromedial–dorsolateral autocorrelation axis (correlated with gene expression PC1; raw `r = -0.375` vs. myelin drops to `-0.287` excluding 8 low-myelin dropout parcels and is n.s. under spatial spin nulls), whereas **PC2 (`11.4%`)** captures the unimodal–transmodal dynamic-range axis strongly tied to `T1w/T2w` myelin (`r_s = -0.567`, matching published `-0.57`).
+# - **BOLD-level washout in short subcritical RWW**: While the analytical myelin-graded linear model recovers a strong lag-1 autocorrelation gradient (`r(AC1, +myelin) = -0.974`, i.e., `r(AC1, -myelin) = +0.974` in Panel d; `r_FC = +0.211`; homogeneous `r_FC = +0.242` vs. empirical `+0.237`), Balloon-Windkessel hemodynamic filtering combined with the short subcritical `ReducedWongWang` run washes out the myelin-graded autocorrelation difference at the BOLD level (`r(AC_BOLD_0.72s, -myelin) = -0.005`) and lowers `r_FC` to `+0.107` (homogeneous `+0.111`).

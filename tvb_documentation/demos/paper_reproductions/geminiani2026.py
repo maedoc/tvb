@@ -21,9 +21,10 @@
 """Pure-TVB (``CerebellarMF`` + ``ExprVm`` + ``mosaic``) reproduction of Geminiani et al. (2026).
 
 Extends TVB's Lorenzi et al. (2025) ``cMF-TVB`` demo from slow resting-state BOLD FC
-to fast millisecond sensorimotor integration (5-60 Hz, theta 6-12 Hz & gamma 25-60 Hz
-``M1-S1`` coherence during rhythmic mouse whisking), validated against empirical
-mouse LFP data from Popa et al. (2013) (Control vs. Muscimol cerebellar inactivation).
+to fast millisecond sensorimotor integration (5-47 Hz, theta 6-12 Hz & gamma 25-47 Hz
+``GAMMA_POPA_BAND`` ``M1-S1`` coherence during rhythmic mouse whisking; note Paper
+Fig. R2B defines gamma as 25-60 Hz), validated against empirical mouse LFP data
+from Popa et al. (2013) (Control vs. Muscimol cerebellar inactivation).
 
 Replaces the NEST spiking cerebellar scaffold with a multi-channel pure-TVB
 olivocerebellar engine: ``K = 8`` parallel ``models.CerebellarMF`` microzones per
@@ -102,7 +103,7 @@ TASK_NODE_LABELS = (
     "Whiskers",
     "Trigeminal",
     "Medulla",
-    "CN",
+    "cCN",
 )
 
 
@@ -476,12 +477,13 @@ def _condition_cfg(condition: str) -> Dict[str, float]:
     base = {
         "w_pc_cn": 22.0,
         "w_mf_cn": 1.85,
-        "w_cn_thal": 0.062,
+        # Applied after r_cn Hz -> kHz conversion (Linear(a=1e-3)); equivalent to 0.015 in raw Hz units.
+        "w_cn_thal": 15.0,
         "cn_i_base": 1.05,
         "q_mli_pc": 1.244,
         "mf_to_grc": 1.0,
         "mf_to_goc": 1.0,
-        "ext_grc": 0.004,
+        "ext_grc": 0.030,
         "ext_goc": 0.004,
         "e_l_pc_shift": 0.0,
         "alpha_pc": 5.0,
@@ -493,8 +495,8 @@ def _condition_cfg(condition: str) -> Dict[str, float]:
         "TVB-only": {"use_cereb_engine": 0.0, "w_cn_thal": 0.0},
         "PCtoCN": {"w_pc_cn": 0.0, "cn_i_base": -0.45},
         "MOStoCN": {"w_mf_cn": 0.0, "cn_i_base": 1.45},
-        "MLItoPC": {"q_mli_pc": 1e-6, "e_l_pc_shift": -5.0, "alpha_pc": 2.85, "cn_i_base": 0.72},
-        "GLOtoGRC": {"mf_to_grc": 0.0, "ext_grc": 0.004, "cn_i_base": 1.05},
+        "MLItoPC": {"q_mli_pc": 1e-6, "cn_i_base": 2.34},
+        "GLOtoGRC": {"mf_to_grc": 0.0, "ext_grc": 0.030, "cn_i_base": 1.05},
         "GLOtoGOL": {"mf_to_goc": 0.0, "ext_goc": 0.004, "cn_i_base": 1.05},
     }
     base.update(overrides[condition])
@@ -722,7 +724,8 @@ def build_cerebellar_engine_mosaic(
             inter(ctx_sn, crbl_sn, "rE", 0, weights=w_mf_crbl, lengths=l_mf, cv=3.0, coupling=Linear(a=0.035)),
             inter(ctx_sn, cn_sn, "rE", 0, weights=w_mf_cn, lengths=l_mf, cv=3.0, coupling=Linear(a=cfg["w_mf_cn"])),
             inter(crbl_sn, cn_sn, 3, 1, weights=w_pc_cn, lengths=l_pc, cv=3.0, coupling=Linear(a=-cfg["w_pc_cn"])),
-            inter(cn_sn, thal_sn, "r_cn", 3, weights=w_cn_thal, lengths=l_cn_th, cv=3.0, coupling=Linear(a=1.0)),
+            # Convert r_cn from Hz to kHz (1e-3) to match SensorimotorThalamicWCExpr synaptic units.
+            inter(cn_sn, thal_sn, "r_cn", 3, weights=w_cn_thal, lengths=l_cn_th, cv=3.0, coupling=Linear(a=1e-3)),
         ])
         subnets.extend([crbl_sn, cn_sn])
 
@@ -823,10 +826,11 @@ def _extract_task_signals(
         "M1-Thal": thal_s[:, part["m1thal"][hemi]],
         "Facial": ctx_e[:, part["facial"][hemi]],
         "Whiskers": ctx_e[:, part["whiskers"][hemi]],
-        # Contralateral (c_h) Trigeminal/Medulla drive S1-Thal[hemi] via w_trig.
-        "Trigeminal": ctx_e[:, part["trigeminal"][c_h]],
-        "Medulla": ctx_e[:, part["medulla"][c_h]],
-        "CN": cn_sig,
+        # Ipsilateral (hemi) Trigeminal/Medulla are wired to Whiskers[hemi] and contralateral cCN (CN[c_h]).
+        # Note: S1-Thal[hemi] itself receives contralateral Trigeminal/Medulla[c_h] via w_trig.
+        "Trigeminal": ctx_e[:, part["trigeminal"][hemi]],
+        "Medulla": ctx_e[:, part["medulla"][hemi]],
+        "cCN": cn_sig,
     }
 
 
@@ -980,7 +984,7 @@ def _calibrate_cn_ibase(
 ) -> float:
     """8-step bisection calibration of ``I_base`` to match Control CN Hz."""
     base_cfg = _condition_cfg(condition)
-    lo, hi = -2.5, 2.5
+    lo, hi = -2.5, 4.5
     best_i, best_err = base_cfg["cn_i_base"], 1e9
     for _ in range(max_steps):
         mid = 0.5 * (lo + hi)
@@ -1255,15 +1259,17 @@ def plot_fig2_cortical_coherence_popa2013(results: Dict[str, object]) -> plt.Fig
     ax.axhline(0.0, color="k", lw=0.8)
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
+    y_top = max(max(emp_diff), max(sim_diff), 0.05)
+    ax.set_ylim(0.0, y_top * 1.48)
     ax.set_ylabel("Coherence Gain (ON - OFF)")
     ax.set_title("B. Cerebellar Contribution to M1-S1 Coherence", fontsize=10.5, fontweight="bold")
     ax.text(
         0.98, 0.96,
-        f"Gain vs Popa 2013:\nθ: {sim_diff[0]:.4f} vs {emp_diff[0]:.3f}\nγ: {sim_diff[1]:.4f} vs {emp_diff[1]:.3f}\n(w_cn_thal=0.062; ≥0.14 saturates thal.)",
+        f"Gain vs Popa 2013:\nθ: {sim_diff[0]:.4f} vs {emp_diff[0]:.3f}\nγ: {sim_diff[1]:.4f} vs {emp_diff[1]:.3f}\n(r_cn Hz→kHz; w_cn_thal=15.0 unsat.)",
         transform=ax.transAxes, ha="right", va="top", fontsize=6.8,
         bbox=dict(boxstyle="round,pad=0.25", facecolor="white", edgecolor="#cccccc", alpha=0.9),
     )
-    ax.legend(fontsize=7.3, loc="upper left")
+    ax.legend(fontsize=7.1, loc="upper left", frameon=True, framealpha=0.92)
     ax.grid(axis="y", alpha=0.25)
 
     _plot_split_coh_matrix(axes[1, 0], conds["Control"]["mat_theta"], conds["CerebOFF"]["mat_theta"],

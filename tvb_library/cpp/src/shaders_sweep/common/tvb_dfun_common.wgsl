@@ -91,17 +91,30 @@ fn tvb_pow_f(b: f32, e: f32) -> f32 {
   if (e == 0.0) {
     return 1.0;
   }
-  if (f32_isnan(b) || f32_isnan(e)) {
-    return f32_nan();
-  }
   if (b == 1.0) {
     return 1.0;
   }
-  if (b == 0.0) {
-    if (e > 0.0) {
-      return 0.0;
+  if (f32_isnan(b) || f32_isnan(e)) {
+    return f32_nan();
+  }
+  if (f32_isinf(e)) {
+    let ab: f32 = abs(b);
+    if (ab == 1.0) {
+      return 1.0;
     }
-    return f32_pos_inf();
+    if (e > 0.0) {
+      return select(0.0, f32_pos_inf(), ab > 1.0);
+    }
+    return select(0.0, f32_pos_inf(), ab < 1.0);
+  }
+  if (b == 0.0) {
+    return select(f32_pos_inf(), 0.0, e > 0.0);
+  }
+  if (f32_isinf(b) && b < 0.0) {
+    let ei: f32 = round(e);
+    let odd: bool = (ei == e) && (round(ei * 0.5) != ei * 0.5);
+    let mag: f32 = select(0.0, f32_pos_inf(), e > 0.0);
+    return select(mag, -mag, odd);
   }
   if (b < 0.0) {
     let ei: f32 = round(e);

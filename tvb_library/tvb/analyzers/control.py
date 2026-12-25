@@ -37,20 +37,98 @@ def controllability_gramian(
     """
     a_mat, b_mat = _as_control_matrices(A, B)
     n = a_mat.shape[0]
-    bbt = b_mat @ b_mat.T
+    b_scale = float(np.max(np.abs(b_mat))) if b_mat.size else 0.0
     if horizon is None:
+        _check_hurwitz(a_mat, "controllability_gramian")
+        if b_scale == 0.0:
+            return np.zeros((n, n), dtype=np.float64)
+        if np.isfinite(b_scale):
+            b_norm = b_mat / b_scale
+            bbt_norm = b_norm @ b_norm.T
+            w = linalg.solve_continuous_lyapunov(a_mat, -bbt_norm)
+            w = 0.5 * (w + w.T)
+            with np.errstate(over="ignore", invalid="ignore"):
+                return (w * b_scale) * b_scale
+        bbt = b_mat @ b_mat.T
         w = linalg.solve_continuous_lyapunov(a_mat, -bbt)
         return 0.5 * (w + w.T)
     t_val = float(horizon)
-    if t_val <= 0.0:
-        raise ValueError(f"horizon must be positive, got {horizon!r}.")
+    if not np.isfinite(t_val) or t_val <= 0.0:
+        raise ValueError(f"horizon must be finite and positive, got {horizon!r}.")
+    if b_scale == 0.0:
+        return np.zeros((n, n), dtype=np.float64)
+    if not np.isfinite(b_scale):
+        return np.full((n, n), np.nan, dtype=np.float64)
+    b_norm = b_mat / b_scale
+    bbt_norm = b_norm @ b_norm.T
+    bbt_norm = 0.5 * (bbt_norm + bbt_norm.T)
+    q_scale = float(np.max(np.abs(bbt_norm)))
+    if q_scale == 0.0:
+        return np.zeros((n, n), dtype=np.float64)
+    a_norm = float(np.linalg.norm(a_mat, ord=np.inf))
+    if a_norm == 0.0:
+        with np.errstate(over="ignore", invalid="ignore"):
+            return ((bbt_norm * t_val) * b_scale) * b_scale
+    if not np.isfinite(a_norm):
+        return np.full((n, n), np.nan, dtype=np.float64)
+    q_norm = bbt_norm / q_scale
+    log_ratio = np.log2(a_norm) + np.log2(t_val) + 1.0
+    if log_ratio > 0.0:
+        k = min(int(np.ceil(log_ratio)), 1022) if np.isfinite(log_ratio) else 1022
+    else:
+        k = 0
+    dt = float(np.ldexp(t_val, -k))
     block = np.zeros((2 * n, 2 * n), dtype=np.float64)
     block[:n, :n] = -a_mat
-    block[:n, n:] = bbt
+    block[:n, n:] = q_norm
     block[n:, n:] = a_mat.T
-    e_mat = linalg.expm(block * t_val)
-    w = e_mat[n:, n:].T @ e_mat[:n, n:]
-    return 0.5 * (w + w.T)
+    with np.errstate(over="ignore", invalid="ignore"):
+        block_dt = block * dt
+    if not np.all(np.isfinite(block_dt)):
+        warnings.warn(
+            f"controllability_gramian: ||A||_inf * horizon overflowed scaling at horizon={t_val}.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return np.full((n, n), np.nan, dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        e_mat = linalg.expm(block_dt)
+    if not np.all(np.isfinite(e_mat)):
+        warnings.warn(
+            f"controllability_gramian: matrix exponential overflowed at horizon={t_val}.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return np.full((n, n), np.nan, dtype=np.float64)
+    phi = e_mat[n:, n:].T
+    w = phi @ e_mat[:n, n:]
+    w = 0.5 * (w + w.T)
+    # Van Loan doubling recursion: W(2t) = W(t) + exp(A t) W(t) exp(A^T t)
+    for step in range(k):
+        with np.errstate(over="ignore", invalid="ignore"):
+            w_next = w + phi @ w @ phi.T
+        if not np.all(np.isfinite(w_next)):
+            warnings.warn(
+                f"controllability_gramian: finite-horizon Gramian overflowed at horizon={t_val}.",
+                UserWarning,
+                stacklevel=2,
+            )
+            w = w_next
+            break
+        w = 0.5 * (w_next + w_next.T)
+        if step + 1 < k:
+            with np.errstate(over="ignore", invalid="ignore"):
+                phi = phi @ phi
+            if not np.all(np.isfinite(phi)):
+                warnings.warn(
+                    f"controllability_gramian: propagator overflowed at horizon={t_val}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                w = np.full((n, n), np.inf, dtype=np.float64)
+                break
+    with np.errstate(over="ignore", invalid="ignore"):
+        return ((0.5 * (w + w.T) * q_scale) * b_scale) * b_scale
 
 
 def average_controllability(
@@ -75,22 +153,32 @@ def _check_hurwitz(mat: np.ndarray, caller: str) -> None:
         )
 
 
-def _validate_diffusion_q(q_mat: np.ndarray, expected_shape: Tuple[int, int]) -> None:
+def _validate_diffusion_q(
+    q_mat: np.ndarray,
+    expected_shape: Tuple[int, int],
+    *,
+    caller: str = "langevin_thermodynamics",
+    warn_singular: bool = True,
+) -> None:
     if q_mat.ndim != 2 or q_mat.shape != expected_shape:
         raise ValueError(f"Q must have shape {expected_shape} matching J, got {q_mat.shape}.")
     if not bool(np.all(np.isfinite(q_mat))):
         raise ValueError("Q must contain only finite entries.")
-    if not bool(np.allclose(q_mat, q_mat.T, rtol=1e-8, atol=1e-10)):
+    q_scale = float(np.max(np.abs(q_mat)))
+    if not bool(np.allclose(q_mat, q_mat.T, rtol=1e-8, atol=1e-12 * q_scale)):
         raise ValueError("Diffusion matrix Q must be symmetric.")
     q_eigs = np.linalg.eigvalsh(0.5 * (q_mat + q_mat.T))
     min_eig = float(np.min(q_eigs))
-    if min_eig < -1e-12:
+    max_eig = float(np.max(q_eigs))
+    eig_scale = float(np.max(np.abs(q_eigs)))
+    tol = 1e-12 * eig_scale
+    if eig_scale > 0.0 and (min_eig < -tol or max_eig <= 0.0):
         raise ValueError(
             f"Diffusion matrix Q must be positive semidefinite, got min eigval={min_eig:.6g}."
         )
-    if min_eig <= 1e-12:
+    if warn_singular and (eig_scale == 0.0 or min_eig <= tol):
         warnings.warn(
-            f"langevin_thermodynamics: diffusion matrix Q is singular/rank-deficient "
+            f"{caller}: diffusion matrix Q is singular/rank-deficient "
             f"(min eigval={min_eig:.3e}); using Moore-Penrose pseudoinverse.",
             UserWarning,
             stacklevel=3,
@@ -119,12 +207,14 @@ def modal_controllability(
     a_mat = np.asarray(A, dtype=np.float64)
     if a_mat.ndim != 2 or a_mat.shape[0] != a_mat.shape[1]:
         raise ValueError(f"A must be a square 2-D matrix, got shape {a_mat.shape}.")
-    if np.allclose(a_mat, a_mat.T, rtol=1e-10, atol=1e-12):
+    tiny = np.finfo(np.float64).tiny
+    a_scale = float(np.max(np.abs(a_mat))) if a_mat.size else 0.0
+    if np.allclose(a_mat, a_mat.T, rtol=1e-10, atol=1e-12 * max(a_scale, tiny)):
         eigvals, eigvecs = linalg.eigh(0.5 * (a_mat + a_mat.T))
     else:
         eigvals, eigvecs = np.linalg.eig(a_mat.T)
         norms = np.linalg.norm(eigvecs, axis=0, keepdims=True)
-        eigvecs = eigvecs / np.where(norms > 1e-15, norms, 1.0)
+        eigvecs = eigvecs / np.where(norms > tiny, norms, 1.0)
     v_sq = np.abs(eigvecs) ** 2
     if discrete:
         weights = np.clip(1.0 - np.abs(eigvals) ** 2, 0.0, 1.0)
@@ -187,6 +277,7 @@ def lyapunov_lagged_fc(
     q_mat = np.asarray(Q, dtype=np.float64)
     if q_mat.ndim == 1:
         q_mat = np.diag(q_mat)
+    _validate_diffusion_q(q_mat, j_mat.shape, caller="lyapunov_lagged_fc", warn_singular=False)
     cov = linalg.solve_continuous_lyapunov(j_mat, -q_mat)
     cov = 0.5 * (cov + cov.T)
     tau_arr = np.asarray(tau, dtype=np.float64)
@@ -197,12 +288,20 @@ def lyapunov_lagged_fc(
 
 
 def _lagged_corr(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    ac = a - a.mean(axis=0, keepdims=True)
-    bc = b - b.mean(axis=0, keepdims=True)
+    a_scale = np.max(np.abs(a), axis=0, keepdims=True)
+    b_scale = np.max(np.abs(b), axis=0, keepdims=True)
+    a_s = a / np.where(a_scale > 0.0, a_scale, 1.0)
+    b_s = b / np.where(b_scale > 0.0, b_scale, 1.0)
+    ac = a_s - a_s.mean(axis=0, keepdims=True)
+    bc = b_s - b_s.mean(axis=0, keepdims=True)
+    raw_na = np.linalg.norm(a_s, axis=0)
+    raw_nb = np.linalg.norm(b_s, axis=0)
     na = np.linalg.norm(ac, axis=0)
     nb = np.linalg.norm(bc, axis=0)
-    ua = ac / np.where(na > 1e-12, na, 1.0)
-    ub = bc / np.where(nb > 1e-12, nb, 1.0)
+    mask_a = na > 1e-12 * raw_na
+    mask_b = nb > 1e-12 * raw_nb
+    ua = np.where(mask_a[None, :], ac / np.where(mask_a[None, :], na[None, :], 1.0), 0.0)
+    ub = np.where(mask_b[None, :], bc / np.where(mask_b[None, :], nb[None, :], 1.0), 0.0)
     return np.clip(ua.T @ ub, -1.0, 1.0)
 
 
@@ -255,6 +354,8 @@ def _compute_fdt_violation(
     tau_arr = np.asarray(taus, dtype=np.float64).ravel()
     if tau_arr.size == 0:
         return np.zeros(0, dtype=np.float64), 0.0
+    if not np.all(np.isfinite(tau_arr)) or np.any(tau_arr < 0.0):
+        raise ValueError("taus must be finite and non-negative.")
     order = (
         np.argsort(tau_arr, kind="mergesort")
         if (tau_arr.size >= 2 and np.any(np.diff(tau_arr) < 0.0))
@@ -297,7 +398,7 @@ def langevin_thermodynamics(
     js = j_mat @ cov
     flux = 0.5 * (js - js.T)
     sym_norm = float(np.linalg.norm(js + js.T, ord="fro"))
-    irrev = float(np.linalg.norm(js - js.T, ord="fro") / max(sym_norm, 1e-15))
+    irrev = float(np.linalg.norm(js - js.T, ord="fro") / sym_norm) if sym_norm > 0.0 else 0.0
     epr = float(max(0.0, -np.trace(d_inv @ j_mat @ flux)))
     out: Dict[str, Any] = {
         "cov": cov,

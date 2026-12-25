@@ -14,13 +14,15 @@
 # ---
 
 # %% [markdown]
-# # Reproducing Larivière et al. (2022): ENIGMA-Epilepsy Network Atrophy & TVB Virtual Resection
+# # ENIGMA-Epilepsy Network Atrophy & TVB Virtual Resection (Companion Extension to Larivière et al., 2022)
 #
 # **Citation**: Larivière, S., Royer, J., Rodríguez-Cruces, R., Paquola, C., Caligiuri, M. E., Gambardella, A., Concha, L., Keller, S. S., Cendes, F., Yasuda, C. L., Bonilha, L., Gleichgerrcht, E. L., Focke, N. K. N., Domin, M., von Podewils, F., Langner, S., Rummel, C., Wiest, R., Martin, P., Kotikalapudi, R., ..., Bernasconi, N., & Bernhardt, B. C. (2022).
 # *Structural network alterations in focal and generalized epilepsy assessed in a worldwide ENIGMA study follow axes of epilepsy risk gene expression*.
 # **Nature Communications**, 13, 4320.
 # DOI: [10.1038/s41467-022-31730-5](https://doi.org/10.1038/s41467-022-31730-5).
 # License: **CC-BY 4.0** (data: `MICA-MNI/ENIGMA`, BSD 3-Clause).
+#
+# > **Paper-Identity Note:** *Nat. Commun.* 13:4320 analyzes **structural covariance networks** (`578` TLE, `288` IGE, `1,328` HC; clustering, path length, small-world index at density `K = 0.08`, sweep `0.05–0.50` vs. `1,000` random nets) and **AHBA epilepsy risk-gene expression** (HS `r = 0.33, p_spin = 0.0028`; IGE `r = 0.31, p_spin = 0.0032`), and explicitly reports in **Supp. Fig. 2** that cortical atrophy does **not** explain covariance changes (`r = 0.097` TLE, `r = -0.058` IGE). The SC/FC neighbor-atrophy epicenter likelihood, hub deletion, and TVB `Epileptor2D` virtual resection below are an **illustrative atrophy-informed companion extension** on the same ENIGMA-Epilepsy 82-ROI datasets (epicenter/atrophy mapping relates to companion ENIGMA-Epilepsy papers such as Larivière et al., 2020/2021, *not* *Nat. Commun.* 13:4320).
 #
 # ## Mathematical Formulation
 # We seed TVB's whole-brain `models.Epileptor2D` on the exact 82-node cortico-subcortical HCP connectome (68 Desikan-Killiany cortical + 14 subcortical gray-matter ROIs, excluding lateral ventricles `LLatVent`/`RLatVent`):
@@ -38,10 +40,10 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Larivière et al. (2022) | This Demo |
 # |---|---|---|
-# | Cohort data | Worldwide ENIGMA-Epilepsy meta-analysis | Live `MICA-MNI/ENIGMA` CSVs (`allepi`, `gge`, `tlemtsl`, `tlemtsr`: 68 CT + 14 SubVol; note positive `d_icv` in `Lamyg`/`Ramyg` in TLE) |
-# | Connectome | HCP normative cortico-subcortical SC/FC | Exact live `strucMatrix_with_sctx.csv` & `funcMatrix_with_sctx.csv` `(82, 82)` (`lengths=0` instantaneous in Epileptor) |
-# | Graph analysis | Hub vulnerability & epicenter likelihood | `tvb.analyzers.graph` (`betweenness_bin`, `efficiency_bin`, `sequential_targeted_deletion` with binarized BC adjacency and removed-node masking) |
-# | Generative model | Static structural-genetic associations | TVB `Epileptor2D` whole-brain propagation (`4000 ms`, `period=10 ms`), matched `nb.sweep` over `Ks`, and virtual resection |
+# | Cohort data | Worldwide ENIGMA-Epilepsy structural covariance (`578` TLE, `288` IGE, `1,328` HC) | Live `MICA-MNI/ENIGMA` 82-ROI atrophy summary CSVs (`allepi`, `gge`, `tlemtsl`, `tlemtsr`: 68 CT + 14 SubVol; note positive `d_icv` in `Lamyg`/`Ramyg` in TLE) |
+# | Connectome | Subject-level structural covariance graphs (`K = 0.08`, sweep `0.05–0.50` vs. `1,000` random nets) | Normative HCP `strucMatrix_with_sctx.csv` & `funcMatrix_with_sctx.csv` `(82, 82)` (`lengths=0` instantaneous in Epileptor) |
+# | Graph & gene analysis | Clustering, path length, small-world index + AHBA risk genes (HS `r = 0.33`, IGE `r = 0.31`; Supp. Fig. 2 atrophy null `r = 0.097/-0.058`) | Companion atrophy-informed workflow: SC/FC neighbor-atrophy epicenter likelihood + `tvb.analyzers.graph` (`betweenness_bin`, `efficiency_bin`, `sequential_targeted_deletion`) |
+# | Generative model | Static structural-covariance / risk-gene associations | Illustrative TVB `Epileptor2D` whole-brain propagation (`4000 ms`, `period=10 ms`), matched `nb.sweep` over `Ks`, and virtual resection |
 
 # %% [markdown]
 # ## 1. Load Live ENIGMA-Epilepsy 82-ROI Atrophy Maps & Epicenter Correlations
@@ -75,8 +77,9 @@ plt.show()
 # %%
 gmetrics = lar.compute_graph_metrics(conn, density=0.20)
 print(
-    f"Binary global efficiency (20% density): {gmetrics['eff_global'][0]:.3f} | "
-    f"Mean local efficiency: {gmetrics['eff_local'].mean():.3f} | "
+    f"Binary global efficiency — 20% density: {gmetrics['eff_global'][0]:.3f} | "
+    f"unthresholded (w>0): {gmetrics['eff_global_full'][0]:.3f} | "
+    f"Mean local efficiency (20%): {gmetrics['eff_local'].mean():.3f} | "
     f"Top betweenness hub: {data['labels'][int(np.argmax(gmetrics['betweenness']))]}"
 )
 fig_graph = lar.plot_graph_robustness(gmetrics, data["d_icv"]["tlemtsl"])

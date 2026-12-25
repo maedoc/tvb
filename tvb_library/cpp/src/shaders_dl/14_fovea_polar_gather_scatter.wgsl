@@ -7,14 +7,52 @@
 // packed_rr: n_rings = packed_rr & 0xFFFFu, n_rays = packed_rr >> 16u.
 // mode = mode_acc & 3u (0=fwd, 1=d_gaze, 2=d_img), acc = (mode_acc & 256u) != 0u.
 
+// Evaluates expm1(x) accurately for x <= 0.0 without clamping overflow.
+fn expm1_f32(x: f32) -> f32 {
+  if (abs(x) < 0.25) {
+    // 7-term Horner Maclaurin series (|rel err| < 2e-9 << f32 eps).
+    return x * (1.0 + x * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x * (1.0 / 120.0 + x * (1.0 / 720.0 + x * (1.0 / 5040.0)))))));
+  }
+  if (x <= -20.0) {
+    return -1.0;
+  }
+  return exp(x) - 1.0;
+}
+
 fn fovea_radius(k: u32, n_rings: u32, r_max: f32, alpha_r: f32) -> f32 {
   let u_k = (f32(k) + 0.5) / f32(n_rings);
-  if (abs(alpha_r) > 1.0e-4) {
-    let den = exp(clamp(alpha_r, -60.0, 60.0)) - 1.0;
-    let num = exp(clamp(alpha_r * u_k, -60.0, 60.0)) - 1.0;
+  if (alpha_r > 1.0e-4) {
+    // Factor exp(alpha_r) so all exp/expm1 arguments are <= 0.
+    let e_arg = alpha_r * (u_k - 1.0);
+    var decay: f32 = 0.0;
+    if (e_arg >= -104.0) {
+      decay = exp(e_arg);
+    }
+    let den = -expm1_f32(-alpha_r);
+    let num = -expm1_f32(-alpha_r * u_k);
+    return r_max * decay * (num / den);
+  }
+  if (alpha_r < -1.0e-4) {
+    let den = expm1_f32(alpha_r);
+    let num = expm1_f32(alpha_r * u_k);
     return r_max * (num / den);
   }
   return r_max * u_k;
+}
+
+// Exact unit direction vectors for axis-aligned rays avoid SFU cos/sin sign flips on image borders.
+fn fovea_dir(m: u32, n_rays: u32, two_pi: f32) -> vec2<f32> {
+  if ((n_rays & 3u) == 0u) {
+    let q = n_rays >> 2u;
+    if (m == 0u) { return vec2<f32>(1.0, 0.0); }
+    if (m == q) { return vec2<f32>(0.0, 1.0); }
+    if (m == 2u * q) { return vec2<f32>(-1.0, 0.0); }
+    if (m == 3u * q) { return vec2<f32>(0.0, -1.0); }
+  } else if ((n_rays & 1u) == 0u && m == (n_rays >> 1u)) {
+    return vec2<f32>(-1.0, 0.0);
+  }
+  let theta = two_pi * f32(m) / f32(n_rays);
+  return vec2<f32>(cos(theta), sin(theta));
 }
 
 fn img_sample_zero(base: u32, iy: i32, ix: i32, H_img: u32, W_img: u32) -> f32 {
@@ -69,9 +107,9 @@ fn main(
       let gx = S(ogaze + b * 2u);
       let gy = S(ogaze + b * 2u + 1u);
       let r_k = fovea_radius(k, n_rings, r_max, alpha_r);
-      let theta = two_pi * f32(m) / f32(n_rays);
-      let sx = gx + r_k * cos(theta);
-      let sy = gy + r_k * sin(theta);
+      let d = fovea_dir(m, n_rays, two_pi);
+      let sx = gx + r_k * d.x;
+      let sy = gy + r_k * d.y;
       let px = (sx + 1.0) * w_scale;
       let py = (sy + 1.0) * h_scale;
 
@@ -112,9 +150,9 @@ fn main(
       for (var k: u32 = 0u; k < n_rings; k += 1u) {
         let r_k = fovea_radius(k, n_rings, r_max, alpha_r);
         for (var m: u32 = 0u; m < n_rays; m += 1u) {
-          let theta = two_pi * f32(m) / f32(n_rays);
-          let sx = gx + r_k * cos(theta);
-          let sy = gy + r_k * sin(theta);
+          let d = fovea_dir(m, n_rays, two_pi);
+          let sx = gx + r_k * d.x;
+          let sy = gy + r_k * d.y;
           let px = (sx + 1.0) * w_scale;
           let py = (sy + 1.0) * h_scale;
           if (px > -1.0 && px < fw && py > -1.0 && py < fh) {
@@ -161,9 +199,9 @@ fn main(
     let gx = S(ogaze + b * 2u);
     let gy = S(ogaze + b * 2u + 1u);
     let r_k = fovea_radius(k, n_rings, r_max, alpha_r);
-    let theta = two_pi * f32(m) / f32(n_rays);
-    let sx = gx + r_k * cos(theta);
-    let sy = gy + r_k * sin(theta);
+    let d = fovea_dir(m, n_rays, two_pi);
+    let sx = gx + r_k * d.x;
+    let sy = gy + r_k * d.y;
     let px = (sx + 1.0) * w_scale;
     let py = (sy + 1.0) * h_scale;
 

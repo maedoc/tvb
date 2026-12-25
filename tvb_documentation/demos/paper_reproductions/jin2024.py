@@ -118,7 +118,11 @@ def load_jin2024_data(synthetic: bool = False) -> Dict[str, object]:
 
 
 def normalized_sc(sc: np.ndarray) -> np.ndarray:
-    """Symmetrize, zero diagonal, and compute normalized adjacency D^{-1/2} C D^{-1/2}."""
+    """Symmetrize, zero diagonal, and compute normalized adjacency ``D^{-1/2} C D^{-1/2}``.
+
+    Matches Jin et al. (2024)'s preprocessing by zeroing nodes with degree below
+    ``0.2 * mean(deg)`` (pruning 7 sparse DK-86 ROIs, which yields zero rows/cols in FC).
+    """
     c = 0.5 * (np.asarray(sc, dtype=np.float64) + np.asarray(sc, dtype=np.float64).T)
     np.fill_diagonal(c, 0.0)
     deg = np.sum(c, axis=1)
@@ -171,25 +175,36 @@ def sgm_fc_at_freq(
     params: np.ndarray,
     *,
     tau_g: float = 0.015,
-    zero_thr: float = 0.01,
+    zero_thr: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Analytical SGM FC matrix and node PSD vector at a single frequency (Hz).
 
-    Mirrors ``network_transfer_local_fc_alpha`` from Jin et al. (2024) with
-    local cortical gain from ``(tau_e, tau_i, g_ee)`` and macroscopic complex
-    Laplacian from ``(alpha, speed)``.
+    Uses the exact matrix resolvent ``H(w) = H_local(w) * (i w I + F_G(w)/tau_G L(w))^{-1}``
+    and cross-spectral density ``H(w) H(w)^H`` (correcting the non-unitary ``V diag V^H``
+    approximation in upstream ``network_transfer_local_fc_alpha``). When ``zero_thr > 0``,
+    mode magnitudes are clamped relative to ``max|q_k|`` using the full similarity transform
+    ``V diag(H_local / q_clamped) V^{-1}``.
     """
     tau_e, tau_i, alpha, g_ee, speed = [float(v) for v in params]
     w = 2.0 * np.pi * float(freq_hz)
-    eig_val, eig_vec = _complex_laplacian_modes(sc_adj, dist_mm, w, alpha, speed)
+    n = sc_adj.shape[0]
     fg = 1.0 / ((1j * w * tau_g + 1.0) ** 2)
-    q1 = 1j * w + (1.0 / tau_g) * fg * eig_val
-    q_mag = np.maximum(np.abs(q1), zero_thr * float(np.max(np.abs(q1))))
     h_loc = _local_transfer_gain(w, tau_e, tau_i, g_ee)
-    # Frequency response per eigenmode
-    freq_resp = (np.abs(h_loc) ** 2) / (q_mag ** 2)
-    cov = np.abs((eig_vec * freq_resp[None, :]) @ np.conjugate(eig_vec.T))
-    diag = np.diag(cov).copy()
+    if zero_thr > 0.0:
+        eig_val, eig_vec = _complex_laplacian_modes(sc_adj, dist_mm, w, alpha, speed)
+        q1 = 1j * w + (1.0 / tau_g) * fg * eig_val
+        q_abs = np.abs(q1)
+        floor = zero_thr * float(np.max(q_abs))
+        q_clamped = np.where(q_abs < floor, np.where(q_abs > 0.0, q1 * (floor / q_abs), floor), q1)
+        h_mat = (eig_vec * (h_loc / q_clamped)[None, :]) @ np.linalg.inv(eig_vec)
+    else:
+        tau_mat = 0.001 * dist_mm / max(speed, 1e-3)
+        lap = np.eye(n, dtype=np.complex128) - alpha * sc_adj * np.exp(-1j * w * tau_mat)
+        q_mat = 1j * w * np.eye(n, dtype=np.complex128) + (1.0 / tau_g) * fg * lap
+        h_mat = h_loc * np.linalg.inv(q_mat)
+    cov_c = h_mat @ h_mat.conj().T
+    cov = np.abs(cov_c)
+    diag = np.real(np.diag(cov_c)).copy()
     inv_sd = 1.0 / np.sqrt(np.maximum(diag, 1e-18))
     fc = (inv_sd[:, None] * cov) * inv_sd[None, :]
     np.fill_diagonal(fc, 0.0)
@@ -271,7 +286,6 @@ def compare_with_tvb_linear(
         cov_sgm_1st += cov_f
         psd_sgm_1st[fi] = float(np.mean(np.diag(cov_f)))
     # Integrate exact 1st-order resolvent (analytic match to Lyapunov zero-lag covariance)
-    w_res = np.linalg.inv(-a_s)
     cov_exact = np.zeros((n, n), dtype=np.float64)
     for w in np.linspace(0.0, 2000.0, 400):
         res = np.linalg.inv(1j * w * np.eye(n) - a_s)
@@ -279,7 +293,6 @@ def compare_with_tvb_linear(
     sd_s = np.sqrt(np.maximum(np.diag(cov_exact), 1e-18))
     fc_sgm_1st = cov_exact / (sd_s[:, None] * sd_s[None, :])
     np.fill_diagonal(fc_sgm_1st, 0.0)
-    del w_res
 
     iu = np.triu_indices(n, k=1)
     r_fc = float(pearsonr(fc_lyap[iu], fc_sgm_1st[iu]).statistic)
@@ -321,12 +334,13 @@ def _extract_summary_features(
 def simulate_sbi_dataset(
     sc: np.ndarray,
     dist_mm: np.ndarray,
-    n_samples: int = 320,
+    n_samples: int = 1600,
     *,
     n_modes: int = 6,
     seed: int = 42,
+    n_workers: int = 1,
 ) -> Dict[str, object]:
-    """Generate (theta, x) training pairs from the analytical SGM forward model."""
+    """Generate ``(theta, x)`` training pairs from the analytical SGM forward model."""
     rng = np.random.default_rng(seed)
     sc_adj = normalized_sc(sc)
     lap0 = np.eye(sc_adj.shape[0]) - sc_adj
@@ -335,10 +349,45 @@ def simulate_sbi_dataset(
     freqs_feat = np.linspace(3.0, 30.0, 10)
     prior = priors.BoxUniform(low=PRIOR_LOW, high=PRIOR_HIGH)
     theta = rng.uniform(PRIOR_LOW, PRIOR_HIGH, size=(n_samples, len(PARAM_NAMES)))
-    feats = np.stack(
-        [_extract_summary_features(sc_adj, dist_mm, th, freqs_feat, eig_basis) for th in theta],
-        axis=0,
-    )
+    if n_workers > 1:
+        import multiprocessing as mp
+        import os
+        from concurrent.futures import ProcessPoolExecutor
+
+        # Use spawn with single-threaded BLAS in workers to avoid OpenBLAS oversubscription.
+        blas_keys = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+        prev_env = {k: os.environ.get(k) for k in blas_keys}
+        try:
+            for k in blas_keys:
+                os.environ[k] = "1"
+            with ProcessPoolExecutor(
+                max_workers=n_workers, mp_context=mp.get_context("spawn")
+            ) as ex:
+                feats = np.stack(
+                    list(
+                        ex.map(
+                            _extract_summary_features,
+                            [sc_adj] * n_samples,
+                            [dist_mm] * n_samples,
+                            theta,
+                            [freqs_feat] * n_samples,
+                            [eig_basis] * n_samples,
+                            chunksize=max(8, n_samples // (n_workers * 8)),
+                        )
+                    ),
+                    axis=0,
+                )
+        finally:
+            for k, val in prev_env.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
+    else:
+        feats = np.stack(
+            [_extract_summary_features(sc_adj, dist_mm, th, freqs_feat, eig_basis) for th in theta],
+            axis=0,
+        )
     return {
         "prior": prior,
         "theta": theta,
@@ -403,15 +452,23 @@ def evaluate_empirical_psd_fit(
     freqs_hz: np.ndarray,
     params: np.ndarray,
 ) -> Dict[str, object]:
-    """Compare mean SGM spectrum against real 36-subject DK-68 cortical MEG PSD."""
+    """Compare mean SGM spectrum against real 36-subject DK-68 cortical MEG PSD.
+
+    Note: ``|H_loc|^2 / |q|^2`` rolls off as ``~f^-4`` (power spectrum, ``ratio_45hz ~ 1e-3``)
+    whereas empirical MEG decays more shallowly (``~f^-1.4``), so ``r_psd_sqrt_linear``
+    (amplitude-spectrum scaling) is also reported alongside power ``log10`` and linear ``r``.
+    """
     emp_norm = psd_indiv / np.maximum(psd_indiv.mean(axis=1, keepdims=True), 1e-12)
     emp_mean = emp_norm.mean(axis=(0, 2))
     emp_sd = emp_norm.mean(axis=0).std(axis=1)
     model_psd = sgm_psd(sc_mean, dist_mm, freqs_hz, params, n_out=psd_indiv.shape[0])
-    model_mean = model_psd.mean(axis=0)
-    model_mean = model_mean / np.maximum(model_mean.mean(), 1e-12)
+    model_raw = model_psd.mean(axis=0)
+    model_mean = model_raw / np.maximum(model_raw.mean(), 1e-12)
+    model_sqrt = np.sqrt(np.maximum(model_raw, 0.0))
+    model_sqrt = model_sqrt / np.maximum(model_sqrt.mean(), 1e-12)
     r_log = float(pearsonr(np.log10(emp_mean + 1e-12), np.log10(model_mean + 1e-12)).statistic)
     r_lin = float(pearsonr(emp_mean, model_mean).statistic)
+    r_sqrt_lin = float(pearsonr(emp_mean, model_sqrt).statistic)
     emp_pk = float(freqs_hz[int(np.argmax(emp_mean))])
     mod_pk = float(freqs_hz[int(np.argmax(model_mean))])
     return {
@@ -419,8 +476,10 @@ def evaluate_empirical_psd_fit(
         "emp_mean": emp_mean,
         "emp_sd": emp_sd,
         "model_mean": model_mean,
+        "model_sqrt": model_sqrt,
         "r_psd": r_log,
         "r_psd_linear": r_lin,
+        "r_psd_sqrt_linear": r_sqrt_lin,
         "emp_peak_hz": emp_pk,
         "model_peak_hz": mod_pk,
         "ratio_45hz": float(model_mean[-1] / max(emp_mean[-1], 1e-12)),
@@ -467,8 +526,13 @@ def plot_fc_and_tvb_validation(
     axes[1, 1].plot(f, em, color="#1a202c", lw=2.0, label="Empirical MEG mean")
     axes[1, 1].plot(
         f, mm, color="#c05621", lw=2.0, ls="--",
-        label=f"SGM H_tot (log r={psd_fit['r_psd']:.3f}, lin r={psd_fit['r_psd_linear']:.3f})",
+        label=f"SGM power (log r={psd_fit['r_psd']:.3f}, lin r={psd_fit['r_psd_linear']:.3f})",
     )
+    if "model_sqrt" in psd_fit:
+        axes[1, 1].plot(
+            f, psd_fit["model_sqrt"], color="#2b6cb0", lw=1.5, ls=":",
+            label=f"SGM sqrt(PSD) (lin r={psd_fit['r_psd_sqrt_linear']:.3f})",
+        )
     axes[1, 1].set_yscale("log")
     axes[1, 1].set_xlabel("Frequency (Hz)")
     axes[1, 1].set_ylabel("Normalized PSD")
@@ -492,14 +556,23 @@ def plot_npe_posteriors(npe_res: Dict[str, object]) -> plt.Figure:
 
     fig, axes = plt.subplots(1, len(PARAM_NAMES), figsize=(14.8, 3.4), constrained_layout=True)
     for idx, ax in enumerate(axes):
-        n_bins = 40 if idx == 4 else 24
-        ax.hist(samples[:, idx], bins=n_bins, density=True, color="#4299e1", alpha=0.72, edgecolor="white", zorder=3)
+        lo, hi = float(PRIOR_LOW[idx]), float(PRIOR_HIGH[idx])
+        is_narrow = post_std[idx] < 0.08 * (hi - lo)
+        if is_narrow:
+            ax.hist(samples[:, idx], bins=24, density=True, histtype="stepfilled", color="#4299e1", alpha=0.80, edgecolor="none", zorder=3)
+            pad = max(6.0 * float(post_std[idx]), 0.05)
+            xlo = max(lo, min(float(truth[idx]), float(post_mean[idx])) - pad)
+            xhi = min(hi, max(float(truth[idx]), float(post_mean[idx])) + pad)
+            ax.set_xlim(xlo, xhi)
+            ax.set_xlabel(f"μ={post_mean[idx]:.3f} ± {post_std[idx]:.3f} (prior [{lo:g}, {hi:g}])", fontsize=8.0)
+        else:
+            ax.hist(samples[:, idx], bins=24, density=True, color="#4299e1", alpha=0.72, edgecolor="white", zorder=3)
+            ax.set_xlim(lo, hi)
+            ax.set_xlabel(f"μ={post_mean[idx]:.3f} ± {post_std[idx]:.3f}", fontsize=8.5)
         ax.axvline(truth[idx], color="#c53030", lw=1.8, label="Target", zorder=4)
         ax.axvline(post_mean[idx], color="#1a202c", lw=1.2, ls="--", label="Post. mean", zorder=5)
-        ax.set_xlim(PRIOR_LOW[idx], PRIOR_HIGH[idx])
         ax.set_ylim(0.0, ax.get_ylim()[1] * 1.18)
         ax.set_title(PARAM_LABELS[idx], fontsize=10, fontweight="bold")
-        ax.set_xlabel(f"μ={post_mean[idx]:.3f} ± {post_std[idx]:.3f}", fontsize=8.5)
         if idx == 0:
             ax.set_ylabel("Posterior density")
             ax.legend(fontsize=7.5, loc="upper right")

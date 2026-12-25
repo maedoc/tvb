@@ -547,10 +547,9 @@ def find_fixed_point(
             alpha *= 0.5
         return None
 
-    x = _clip_state(x)
-    for _ in range(max_iter):
+    def _eval_res(x_cur: np.ndarray):
         c_arr, lc_arr = _build_c_lc_arrays(
-            x,
+            x_cur,
             info,
             w_mat,
             lc_mat,
@@ -560,15 +559,28 @@ def find_fixed_point(
             coupling_b,
             p_arr=p_arr,
         )
-        res = _ir.eval_model_jacobian(
-            mname_eff, x, c_arr, p_arr, lc=lc_arr, wrt="all", dtype="float64", **rs_kwargs
+        return _ir.eval_model_jacobian(
+            mname_eff, x_cur, c_arr, p_arr, lc=lc_arr, wrt="all", dtype="float64", **rs_kwargs
         )
-        f = np.asarray(res["dx"], dtype=np.float64)[:, :, 0].ravel()
-        if not np.all(np.isfinite(f)):
-            return x, False
-        norm_f = float(np.linalg.norm(f))
-        if norm_f < tol:
-            return x, True
+
+    x = _clip_state(x)
+    res = _eval_res(x)
+    f = np.asarray(res["dx"], dtype=np.float64)[:, :, 0].ravel()
+    if not np.all(np.isfinite(f)):
+        return x, False
+    norm_f = float(np.linalg.norm(f))
+    if norm_f < tol:
+        return x, True
+
+    for it in range(max_iter):
+        if it > 0:
+            res = _eval_res(x)
+            f = np.asarray(res["dx"], dtype=np.float64)[:, :, 0].ravel()
+            if not np.all(np.isfinite(f)):
+                return x, False
+            norm_f = float(np.linalg.norm(f))
+            if norm_f < tol:
+                return x, True
 
         A0, Ac = _assemble_network_jacobians(
             res,
@@ -723,7 +735,16 @@ def lyapunov_fc(
         raise ValueError(
             f"lyapunov_fc: A is not Hurwitz stable (max Re(eig)={max_real:.6g} >= -1e-12)"
         )
-    sigma = sp_linalg.solve_continuous_lyapunov(A64, -Q64)
+    q_scale = max(float(np.max(np.abs(Q64))), float(np.finfo(float).tiny))
+    if not np.allclose(Q64, Q64.T, rtol=1e-8, atol=1e-10 * q_scale):
+        raise ValueError("lyapunov_fc: noise_cov matrix must be symmetric")
+    q_sym = 0.5 * (Q64 + Q64.T)
+    q_min_eig = float(np.linalg.eigvalsh(q_sym).min())
+    if not np.isfinite(q_min_eig) or q_min_eig < -1e-10 * q_scale:
+        raise ValueError(
+            f"lyapunov_fc: noise_cov matrix must be positive semidefinite (min eig={q_min_eig:.6g})"
+        )
+    sigma = sp_linalg.solve_continuous_lyapunov(A64, -q_sym)
     sigma = 0.5 * (sigma + sigma.T)
     i0 = obs_svar_i * N
     sub = sigma[i0 : i0 + N, i0 : i0 + N]
@@ -734,6 +755,8 @@ def lyapunov_fc(
     d = np.sqrt(np.diag(sub))
     fc = sub / np.outer(d, d)
     np.fill_diagonal(fc, 1.0)
+    if not np.all(np.isfinite(fc)) or not np.all(np.abs(fc) <= 1.0 + 1e-9):
+        raise ValueError("lyapunov_fc produced invalid correlation outside [-1, 1]")
     return fc
 
 
@@ -796,7 +819,9 @@ def analytical_psd(
     obs_svar_i = int(obs_svar)
     if obs_svar_i < 0 or obs_svar_i >= n_svar_eff:
         raise ValueError(f"obs_svar={obs_svar_i} out of range [0, {n_svar_eff})")
-    if A_delayed_edges is None:
+    delayed_edges = list(A_delayed_edges) if A_delayed_edges is not None else []
+    has_delayed_edges = len(delayed_edges) > 0
+    if not has_delayed_edges:
         A_full = A0_64 + (Ac_mat if Ac_mat is not None else 0.0)
         max_real = float(np.max(np.real(np.linalg.eigvals(A_full))))
         if not np.isfinite(max_real) or max_real >= -1e-12:
@@ -815,8 +840,8 @@ def analytical_psd(
         Aw = A0_64.copy()
         if Ac_mat is not None:
             Aw += Ac_mat
-        if A_delayed_edges is not None:
-            for row_i, col_j, gain_val, tau_val in A_delayed_edges:
+        if has_delayed_edges:
+            for row_i, col_j, gain_val, tau_val in delayed_edges:
                 Aw[row_i, col_j] += (
                     float(gain_val) * unit_scale * np.exp(-1j * w * (float(tau_val) * tau_scale))
                 )

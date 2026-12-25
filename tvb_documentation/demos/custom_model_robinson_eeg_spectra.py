@@ -490,9 +490,9 @@ p_wake_an, _ = robinson_analytic_psd(fw_r[mask_r], psi=1.0)
 ax_r.semilogy(fw_r[mask_r], pw_sleep[mask_r] / pw_wake[mask_r], "-", lw=1.8, color="#1f77b4", label="TVB DDE sleep / wake")
 ax_r.semilogy(fw_r[mask_r], p_sleep_an / p_wake_an, "--", lw=1.3, color="black", label="Eq. (21) analytic ratio")
 ax_r.axhline(1.0, color="gray", lw=0.9, ls=":")
-f_half_alpha = 1.0 / (2.0 * 0.07) * 0.59  # ~4.2 Hz empirical shift vs asymptotic pi/t0 (Fig. 5)
+f_half_alpha = 1.0 / (2.0 * 0.07) * 0.59  # ~4.21 Hz empirical shift vs asymptotic pi/t0 (Fig. 5)
 for m_harm in [1, 2, 3, 4, 5]:
-    ax_r.axvline(m_harm * 4.25, color="#888888" if m_harm % 2 == 0 else "#d62728", lw=0.8, ls="--", alpha=0.55)
+    ax_r.axvline(m_harm * f_half_alpha, color="#888888" if m_harm % 2 == 0 else "#d62728", lw=0.8, ls="--", alpha=0.55)
 ax_r.set_xlim(1.0, 38.0)
 ax_r.set_ylim(0.15, 6.0)
 ax_r.set_xlabel("Frequency f (Hz)")
@@ -604,6 +604,7 @@ prob = FitProblem(
     targets=ft_targets,
     params=[
         FitParameter("rob.psi", bounds=(-0.5, 1.10), initial=0.20),
+        # initial t0 = 55 ms (< 105 ms ring-buffer bound configured on net_base)
         FitParameter("rob.intra.cv", bounds=(70.0 / 105.0, 70.0 / 45.0), initial=70.0 / 55.0),
     ],
     priors=[
@@ -628,6 +629,7 @@ sw_fit = sweep(
     monitors=[MON_FIT],
     initial_states=[X0_FIT],
     seed=123,
+    shared_noise=True,
     params={"rob.psi": psi_grid, "rob.intra.cv": cv_grid},
     device="cpu",
 )

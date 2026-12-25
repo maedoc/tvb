@@ -218,16 +218,42 @@ def calc_median(c):
     return np.nanmedian(c, axis=-1)
 
 
+def _scale_and_const_mask(c):
+    c_f = np.asarray(c, dtype=np.float64)
+    if c_f.shape[-1] <= 1:
+        return np.zeros_like(c_f), np.ones(c_f.shape[:-1], dtype=bool)
+    max_abs = np.max(np.abs(c_f), axis=-1)
+    all_eq = np.all(c_f == c_f[..., :1], axis=-1)
+    bad_scale = ~(max_abs > 0.0) | ~np.isfinite(max_abs)
+    const_init = all_eq | bad_scale
+    scale = np.where(const_init, 1.0, max_abs)
+    scaled = np.where(const_init[..., None], 0.0, c_f / scale[..., None])
+    mu_s = np.mean(scaled, axis=-1)
+    diff_s = scaled - mu_s[..., None]
+    m2_s = np.mean(diff_s * diff_s, axis=-1)
+    thr = 1e-15 * mu_s
+    const_mask = const_init | ~(m2_s > thr * thr)
+    return scaled, const_mask
+
+
 @_safe
 def calc_skewness(c):
     from scipy import stats
-    return stats.skew(c, axis=-1, nan_policy="omit")
+    scaled, const_mask = _scale_and_const_mask(c)
+    out = np.full(const_mask.shape, np.nan, dtype=np.float64)
+    if np.any(~const_mask):
+        out[~const_mask] = stats.skew(scaled[~const_mask], axis=-1, nan_policy="omit")
+    return out
 
 
 @_safe
 def calc_kurtosis(c):
     from scipy import stats
-    return stats.kurtosis(c, axis=-1, nan_policy="omit")
+    scaled, const_mask = _scale_and_const_mask(c)
+    out = np.full(const_mask.shape, np.nan, dtype=np.float64)
+    if np.any(~const_mask):
+        out[~const_mask] = stats.kurtosis(scaled[~const_mask], axis=-1, nan_policy="omit")
+    return out
 
 
 @_safe
@@ -287,18 +313,34 @@ def temporal_moments(c):
 @_safe(component_axis=0)
 def calc_moments(c, order=4):
     """Central moments up to *order* (stacked on a new leading axis)."""
-    mom = c.mean(axis=-1, keepdims=True)
-    center = c - mom
-    out = [np.ones_like(c[..., 0])]
+    with np.errstate(over="ignore", invalid="ignore"):
+        mom = c.mean(axis=-1, keepdims=True)
+    bad_mean = ~np.isfinite(mom[..., 0])
+    with np.errstate(invalid="ignore"):
+        center = np.where(bad_mean[..., None], np.nan, c - mom)
+    out = [np.where(bad_mean, np.nan, 1.0)]
     for k in range(1, int(order) + 1):
-        out.append(np.nanmean(center ** k, axis=-1))
+        if k == 1:
+            out.append(np.where(bad_mean, np.nan, 0.0))
+        else:
+            with np.errstate(over="ignore", invalid="ignore"):
+                mk = np.mean(center ** k, axis=-1)
+            out.append(np.where(bad_mean | ~np.isfinite(mk), np.nan, mk))
     return np.stack(out, axis=0)
 
 
 @_safe
 def zero_crossing(c):
-    signs = np.signbit(c[..., :-1]) != np.signbit(c[..., 1:])
-    return np.sum(signs, axis=-1).astype(np.float64)
+    # Symmetric: exact +/-0.0 is neutral; count strict sign flips between consecutive nonzero samples.
+    s = np.where(c > 0.0, np.int8(1), np.where(c < 0.0, np.int8(-1), np.int8(0)))
+    if s.shape[-1] < 2:
+        return np.zeros(s.shape[:-1], dtype=np.float64)
+    nz = s != 0
+    idx = np.where(nz, np.arange(s.shape[-1]), -1)
+    last_nz_idx = np.maximum.accumulate(idx, axis=-1)
+    prev_nz = np.take_along_axis(s, np.maximum(last_nz_idx, 0), axis=-1)
+    flips = nz[..., 1:] & (last_nz_idx[..., :-1] >= 0) & (s[..., 1:] != prev_nz[..., :-1])
+    return np.sum(flips, axis=-1).astype(np.float64)
 
 
 @_safe
@@ -380,19 +422,36 @@ def _compute_welch_coherence_2d(mat_n_t, fs, nperseg, noverlap, sel, nfft=None):
             2.0 * np.pi * np.arange(eff_np, dtype=np.float64) / float(eff_np)
         )
     sel_arr = np.asarray(sel, dtype=np.intp)
-    specs = np.empty((n_seg, N, n_sel), dtype=np.complex128)
+    chan_max_abs = np.max(np.abs(mat_n_t), axis=1)
+    chan_is_const = np.all(mat_n_t == mat_n_t[:, :1], axis=1) | ~(chan_max_abs > 0.0)
+    scale_c = np.where(chan_is_const, 1.0, chan_max_abs)
+    specs = np.zeros((n_seg, N, n_sel), dtype=np.complex128)
     for s_idx in range(n_seg):
         t0 = s_idx * step
         seg_raw = mat_n_t[:, t0 : t0 + eff_np]
-        seg = (seg_raw - np.mean(seg_raw, axis=1, keepdims=True)) * win[None, :]
-        specs[s_idx] = np.fft.rfft(seg, n=eff_nfft, axis=1)[:, sel_arr]
+        seg_const = chan_is_const | np.all(seg_raw == seg_raw[:, :1], axis=1)
+        active = ~seg_const
+        if np.any(active):
+            seg_s = seg_raw[active] / scale_c[active, None]
+            seg = (seg_s - np.mean(seg_s, axis=1, keepdims=True)) * win[None, :]
+            specs[s_idx, active] = np.fft.rfft(seg, n=eff_nfft, axis=1)[:, sel_arr]
     pxx = np.sum(specs.real ** 2 + specs.imag ** 2, axis=0)
+    pxx_total = np.sum(pxx, axis=1)
     idx_i, idx_j = np.tril_indices(N, -1)
     pxy = np.sum(specs[:, idx_i, :] * np.conj(specs[:, idx_j, :]), axis=0)
-    eps2 = 1e-24
+    k_rel_eps2 = 1e-24
     num = pxy.real ** 2 + pxy.imag ** 2
-    denom = (pxx[idx_i, :] + eps2) * (pxx[idx_j, :] + eps2)
-    return (num / denom).T
+    pi_raw = pxx[idx_i, :]
+    pj_raw = pxx[idx_j, :]
+    eps_i = pxx_total[idx_i, None] * k_rel_eps2
+    eps_j = pxx_total[idx_j, None] * k_rel_eps2
+    valid = (pi_raw > 0.0) & (pj_raw > 0.0) & (eps_i > 0.0) & (eps_j > 0.0)
+    coh = np.zeros_like(num, dtype=np.float64)
+    if np.any(valid):
+        denom = (pi_raw + eps_i) * (pj_raw + eps_j)
+        np.divide(num, denom, out=coh, where=valid)
+        coh = np.where(np.isfinite(coh), np.clip(coh, 0.0, 1.0), 0.0)
+    return coh.T
 
 
 def _spec_apply(fn, ts, fs=1.0, indices=None):
@@ -515,15 +574,24 @@ def _unpack_time_first_layout(ts, indices=None, space_axis=None):
     leading = moved.shape[:-1]
     n_time = moved.shape[-1]
     if had_4d:
-        if space_axis is None or int(space_axis) == 2:
+        sa = 2 if space_axis is None else int(space_axis)
+        if sa < 0:
+            sa += arr.ndim
+        if sa < 1 or sa >= arr.ndim:
+            raise ValueError(
+                f"space_axis={space_axis!r} out of range for {arr.ndim}-D time-first input "
+                f"(valid: 1..{arr.ndim - 1})"
+            )
+        if sa == 2:
             # (n_voi, n_space, n_modes)
             outer_shape = (leading[0],)
             n_space = int(leading[1])
             n_modes = int(leading[2])
         else:
-            # Treat last leading axis as space: (*outer, n_space) with n_modes=1
-            outer_shape = leading[:-1]
-            n_space = int(leading[-1])
+            sa_l = sa - 1
+            moved = np.moveaxis(moved, sa_l, -2)
+            outer_shape = leading[:sa_l] + leading[sa_l + 1:]
+            n_space = int(leading[sa_l])
             n_modes = 1
             moved = moved[..., None, :]
     else:
@@ -540,6 +608,17 @@ def _unpack_time_first_layout(ts, indices=None, space_axis=None):
 def _opt_val(params, key, default):
     val = params.get(key)
     return default if val is None else val
+
+
+def _resolve_fs_param(params, default_fs: float = 1.0) -> float:
+    fs_raw = params.get("fs", None)
+    if fs_raw is not None:
+        return float(fs_raw)
+    times_ms = params.get("times_ms", None)
+    if times_ms is not None:
+        from ..feature_schema import infer_fs_hz_from_times_ms
+        return float(infer_fs_hz_from_times_ms(times_ms, default_fs=default_fs))
+    return float(default_fs)
 
 
 def _resolve_win_bounds(params, burn_in_ms: float) -> tuple[list[tuple[float, float]], bool]:
@@ -593,7 +672,7 @@ def _reduce_spatial_block(sub: np.ndarray, sr: str, roi_idx: np.ndarray | None) 
 def _apply_window_and_spatial_reduction_4d(arr_4d, times_ms, params):
     """Extract per-window spatially reduced `(n_outer, n_space_eff, n_modes, T_w)` blocks."""
     _, n_space, _, n_time = arr_4d.shape
-    fs = float(_opt_val(params, "fs", 1.0))
+    fs = _resolve_fs_param(params, 1.0)
     burn_in_ms = float(_opt_val(params, "burn_in_ms", 0.0))
     if not np.isfinite(burn_in_ms) or burn_in_ms < 0.0:
         raise ValueError("burn_in_ms must be finite and >= 0")
@@ -658,17 +737,29 @@ def _fc_tril_matrix_2d(mat_n_t):
     n_pairs = N * (N - 1) // 2 if N >= 2 else 0
     if N < 2 or T < 2 or not np.all(np.isfinite(mat_n_t)):
         return np.full(n_pairs, np.nan, dtype=np.float64)
-    centered = mat_n_t - mat_n_t.mean(axis=1, keepdims=True)
-    m2 = np.sum(centered * centered, axis=1)
-    cov = centered @ centered.T
-    denom2 = np.outer(m2, m2)
+    row_max_abs = np.max(np.abs(mat_n_t), axis=1)
+    all_eq = np.all(mat_n_t == mat_n_t[:, :1], axis=1)
+    const_row = all_eq | ~(row_max_abs > 0.0)
+    scale = np.where(const_row, 1.0, row_max_abs)
+    scaled = np.where(const_row[:, None], 0.0, mat_n_t / scale[:, None])
+    mu_s = scaled.mean(axis=1, keepdims=True)
+    centered = scaled - mu_s
+    dev_max = np.max(np.abs(centered), axis=1)
+    valid_row = (~const_row) & (dev_max > 0.0) & np.isfinite(dev_max)
+    z = np.where(
+        valid_row[:, None],
+        centered / np.where(valid_row, dev_max, 1.0)[:, None],
+        0.0,
+    )
+    m2 = np.sum(z * z, axis=1)
+    cov = z @ z.T
     tril_i, tril_j = np.tril_indices(N, k=-1)
     c_l = cov[tril_i, tril_j]
-    d2_l = denom2[tril_i, tril_j]
-    valid = (m2[tril_i] > 0.0) & (m2[tril_j] > 0.0) & np.isfinite(d2_l)
+    denom = np.sqrt(m2[tril_i]) * np.sqrt(m2[tril_j])
+    valid = valid_row[tril_i] & valid_row[tril_j] & (denom > 0.0) & np.isfinite(denom)
     out = np.full(n_pairs, np.nan, dtype=np.float64)
     if np.any(valid):
-        out[valid] = np.clip(c_l[valid] / np.sqrt(d2_l[valid]), -1.0, 1.0)
+        out[valid] = np.clip(c_l[valid] / denom[valid], -1.0, 1.0)
     return out
 
 
@@ -681,9 +772,10 @@ def _fc_summary_from_tril(N, tril):
     m2 = float(np.mean(d * d))
     m3 = float(np.mean(d * d * d))
     m4 = float(np.mean((d * d) ** 2))
-    sd = float(np.sqrt(max(m2, 0.0)))
-    skew = float(m3 / (m2 * np.sqrt(m2))) if (M >= 2 and m2 > 1e-30) else 0.0
-    kurt = float(m4 / (m2 * m2) - 3.0) if (M >= 2 and m2 > 1e-30) else 0.0
+    floor_m2 = max(1e-30, 1e-26 * mu * mu)
+    sd = float(np.sqrt(m2)) if m2 > floor_m2 else 0.0
+    skew = float(m3 / (m2 * sd)) if (M >= 2 and m2 > floor_m2) else 0.0
+    kurt = float(m4 / (m2 * m2) - 3.0) if (M >= 2 and m2 > floor_m2) else 0.0
     R = np.eye(N, dtype=np.float64)
     tril_i, tril_j = np.tril_indices(N, k=-1)
     R[tril_i, tril_j] = tril
@@ -700,13 +792,25 @@ def _fc_sc_corr_from_tril(tril, sc_tril):
         return np.nan
     if not (np.all(np.isfinite(tril)) and np.all(np.isfinite(sc))):
         return np.nan
-    df = tril - np.mean(tril)
-    ds = sc - np.mean(sc)
+    mu_f = float(np.mean(tril))
+    mu_s = float(np.mean(sc))
+    df = tril - mu_f
+    ds = sc - mu_s
     ssf = float(np.sum(df * df))
     sss = float(np.sum(ds * ds))
-    if not (ssf > 0.0 and sss > 0.0):
+    # Pure relative floor matching tvb_features.cpp:fc_tril_sc_corr (preserves tiny 1e-100 inputs).
+    m_pairs = float(tril.size)
+    floor_f = m_pairs * (1e-26 * mu_f * mu_f)
+    floor_s = m_pairs * (1e-26 * mu_s * mu_s)
+    if not (ssf > floor_f and sss > floor_s and np.isfinite(ssf) and np.isfinite(sss)):
         return np.nan
-    return float(np.clip(np.sum(df * ds) / np.sqrt(ssf * sss), -1.0, 1.0))
+    denom = float(np.sqrt(ssf) * np.sqrt(sss))
+    if not (denom > 0.0 and np.isfinite(denom)):
+        return np.nan
+    r = float(np.sum(df * ds)) / denom
+    if not np.isfinite(r):
+        return np.nan
+    return float(np.clip(r, -1.0, 1.0))
 
 
 def _fcd_summary_2d(mat_n_t, win_samples, step_samples):
@@ -722,18 +826,24 @@ def _fcd_summary_2d(mat_n_t, win_samples, step_samples):
         v = _fc_tril_matrix_2d(mat_n_t[:, s : s + win_samples])
         if not np.all(np.isfinite(v)):
             return np.full(5, np.nan, dtype=np.float64)
-        dv = v - np.mean(v)
+        mu_v = float(np.mean(v))
+        dv = v - mu_v
         ss = float(np.sum(dv * dv))
-        if not (ss > 1e-30 and np.isfinite(ss)):
+        floor_ss = float(dv.size) * max(1e-30, 1e-26 * mu_v * mu_v)
+        if not (ss > floor_ss and np.isfinite(ss)):
             return np.full(5, np.nan, dtype=np.float64)
         fc_vecs.append(dv / np.sqrt(ss))
     fc_mat = np.stack(fc_vecs, axis=0)
     corr_mat = np.clip(fc_mat @ fc_mat.T, -1.0, 1.0)
     li, lj = np.tril_indices(n_win, k=-1)
     vals = corr_mat[li, lj]
+    mean_v = float(np.mean(vals))
+    var_v = float(np.var(vals, ddof=0))
+    floor_v = max(1e-30, 1e-26 * mean_v * mean_v)
+    std_v = float(np.sqrt(var_v)) if var_v > floor_v else 0.0
     return np.array([
-        float(np.mean(vals)),
-        float(np.std(vals, ddof=0)),
+        mean_v,
+        std_v,
         float(np.percentile(vals, 25.0)),
         float(np.median(vals)),
         float(np.percentile(vals, 75.0)),
@@ -744,14 +854,26 @@ def _kuramoto_sync_2d(mat_n_t):
     N, T = mat_n_t.shape
     if N < 2 or T < 2 or not np.all(np.isfinite(mat_n_t)):
         return np.full(2, np.nan, dtype=np.float64)
-    mu = mat_n_t.mean(axis=1, keepdims=True)
-    centered = mat_n_t - mu
-    energy = np.sum(centered * centered, axis=1)
-    thresh = 1e-30 * np.maximum(1.0, float(T) * (mu[:, 0] ** 2))
-    if not (np.all(np.isfinite(energy)) and np.all(energy > thresh)):
+    row_max_abs = np.max(np.abs(mat_n_t), axis=1)
+    all_eq = np.all(mat_n_t == mat_n_t[:, :1], axis=1)
+    if np.any(all_eq) or not np.all(row_max_abs > 0.0):
         return np.full(2, np.nan, dtype=np.float64)
+    scaled = mat_n_t / row_max_abs[:, None]
+    mu_s = scaled.mean(axis=1, keepdims=True)
+    centered = scaled - mu_s
+    energy_s = np.sum(centered * centered, axis=1)
+    dev_max = np.max(np.abs(centered), axis=1)
+    thresh = 1e-30 * float(T) * (mu_s[:, 0] ** 2)
+    if not (
+        np.all(np.isfinite(energy_s))
+        and np.all(energy_s > 0.0)
+        and np.all(energy_s > thresh)
+        and np.all(dev_max > 0.0)
+    ):
+        return np.full(2, np.nan, dtype=np.float64)
+    normed = centered / dev_max[:, None]
     # Exact Discrete Hilbert Transform matching scipy.signal.hilbert without mandatory SciPy
-    Xf = np.fft.fft(centered, axis=1)
+    Xf = np.fft.fft(normed, axis=1)
     h = np.zeros(T, dtype=np.float64)
     if T % 2 == 0:
         h[0] = h[T // 2] = 1.0
@@ -1118,20 +1240,21 @@ def _resolve_band_bounds(params):
 
 
 def _compute_basic_features_py(ts, feat_list, params, lo, hi):
+    fs = _resolve_fs_param(params, 1.0)
+    eff_params = params if params.get("fs") is not None else {**params, "fs": fs}
     n_spec = sum(1 for k in feat_list if isinstance(k, str) and k in _SPECTRAL_FEATURES)
     if n_spec <= 1:
-        return [(k, _compute_feature_py(ts, k, **params)) for k in feat_list]
-    fs = float(_opt_val(params, "fs", 1.0))
-    d = _as_timeremoved(ts, params.get("indices", None))
+        return [(k, _compute_feature_py(ts, k, **eff_params)) for k in feat_list]
+    d = _as_timeremoved(ts, eff_params.get("indices", None))
     spec_cache = None if d is None else _spec(d, fs)
-    order = int(_opt_val(params, "order", 4))
+    order = int(_opt_val(eff_params, "order", 4))
     out = []
     for k in feat_list:
         if isinstance(k, str) and k in _SPECTRAL_FEATURES:
             val = _eval_cached_spectral(k, spec_cache, lo, hi, order)
             out.append((k, np.asarray(val, dtype=np.float64)))
         else:
-            out.append((k, _compute_feature_py(ts, k, **params)))
+            out.append((k, _compute_feature_py(ts, k, **eff_params)))
     return out
 
 
@@ -1159,7 +1282,7 @@ def _extract_ext_opts(params, lo, hi) -> dict:
         DEFAULT_WELCH_NPERSEG,
     )
     return {
-        "fs": float(_opt_val(params, "fs", 1.0)),
+        "fs": _resolve_fs_param(params, 1.0),
         "order": int(_opt_val(params, "order", 4)),
         "peak_thr": float(_opt_val(params, "peak_threshold", 0.0)),
         "peak_dist": float(_opt_val(params, "peak_min_distance_ms", 10.0)),
@@ -1483,7 +1606,7 @@ def _try_compute_features_cpp_v1(ts, feat_list, params, lo, hi, bins: int, order
         return None
     dtype = np.float32 if arr.dtype == np.float32 else np.float64
     flat = np.ascontiguousarray(moved, dtype=dtype).reshape(n_series, n_time)
-    raw = cpp_fn(flat, feat_list, fs=float(_opt_val(params, "fs", 1.0)), bins=bins, order=order, lo=lo, hi=hi)
+    raw = cpp_fn(flat, feat_list, fs=_resolve_fs_param(params, 1.0), bins=bins, order=order, lo=lo, hi=hi)
     raw_map = raw if isinstance(raw, dict) else dict(raw)
     out = []
     for k in feat_list:
@@ -1501,6 +1624,8 @@ def _try_compute_features_cpp_v1(ts, feat_list, params, lo, hi, bins: int, order
 
 def _try_compute_features_cpp_v2(ts, feat_list, params):
     cpp_v2 = _get_cpp_compute_features_v2()
+    if params.get("fs") is None and params.get("times_ms") is not None:
+        params = {**params, "fs": _resolve_fs_param(params, 1.0)}
     fp = _build_cpp_feature_params(params) if cpp_v2 is not None else None
     if cpp_v2 is None or fp is None:
         return None

@@ -131,11 +131,11 @@ class TimeSeries(HasTraits):
         try:
             sv_index = numpy.where(self.variables_labels == sv_label)[0][0]
         except KeyError:
-            self.logger.error("There are no state variables defined for this instance. Its shape is: %s",
-                              self.data.shape)
+            self.log.error("There are no state variables defined for this instance. Its shape is: %s",
+                           self.data.shape)
             raise
         except IndexError:
-            self.logger.error("Cannot access index of state variable label: %s. Existing state variables: %s" % (
+            self.log.error("Cannot access index of state variable label: %s. Existing state variables: %s" % (
                 sv_label, self.variables_labels))
             raise
         return sv_index
@@ -153,9 +153,9 @@ class TimeSeries(HasTraits):
         for label in list_of_labels:
             try:
                 space_index = numpy.where(self.space_labels == label)[0][0]
-            except ValueError:
-                self.logger.error("Cannot access index of space label: %s. Existing space labels: %s" %
-                                  (label, self.space_labels))
+            except IndexError:
+                self.log.error("Cannot access index of space label: %s. Existing space labels: %s" %
+                               (label, self.space_labels))
                 raise
             list_of_indices_for_labels.append(space_index)
         return list_of_indices_for_labels
@@ -186,9 +186,9 @@ class TimeSeries(HasTraits):
 
     def _get_index_for_slice_label(self, slice_label, slice_idx):
         if slice_idx == 1:
-            return self._get_indices_for_labels([slice_label])[0]
-        if slice_idx == 2:
             return self._get_index_of_state_variable(slice_label)
+        if slice_idx == 2:
+            return self._get_indices_for_labels([slice_label])[0]
 
     @property
     def shape(self):
@@ -215,7 +215,7 @@ class TimeSeries(HasTraits):
 
     @classmethod
     def from_bytes_stream(cls, bytes_stream, content_type=".npz"):
-        result = TimeSeries()
+        result = cls()
 
         if content_type == '.npz':
             ts_data = numpy.load(BytesIO(bytes_stream))

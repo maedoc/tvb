@@ -15,6 +15,7 @@ LZW ``cpr``), evoked Casali (2013) ``PCI``, and Comolatti (2019) ``PCIst``
 from __future__ import annotations
 
 import os
+import pathlib
 from typing import Sequence
 
 import matplotlib.pyplot as plt
@@ -40,7 +41,11 @@ REF_FIG_CANDIDATES = (
     "figures/Gaglioti_2024_ref_fig.jpg",
     "tvb_documentation/demos/figures/Gaglioti_2024_ref_fig.jpg",
 )
-OUT_FIG_PATH = "tvb_documentation/demos/figures/reproduce_Gaglioti_2024_spontaneous_evoked_complexity.png"
+OUT_FIG_PATH = str(
+    pathlib.Path(__file__).resolve().parents[1]
+    / "figures"
+    / "reproduce_Gaglioti_2024_spontaneous_evoked_complexity.png"
+)
 
 # Isolated zero-degree corpus callosum nodes in connectivity_76.zip (row_sum = col_sum = 0).
 ISOLATED_DCONN_NODES = (37, 75)
@@ -101,11 +106,18 @@ def load_dconn_connectome() -> dict:
     }
 
 
-def _nearest_patch(conn, center_node: int, k: int = 3) -> np.ndarray:
-    """Select ``center_node`` plus its ``k`` closest Euclidean neighbors in the right hemisphere."""
+def _nearest_patch(
+    conn,
+    center_node: int,
+    k: int = 3,
+    exclude: Sequence[int] = (),
+) -> np.ndarray:
+    """Select ``center_node`` (unless excluded) plus its closest Euclidean neighbors in the right hemisphere."""
     c = conn.centres[:38]
     dists = np.linalg.norm(c - c[center_node], axis=1)
-    return np.argsort(dists)[: k + 1]
+    excl = {int(i) for i in exclude}
+    ordered = [int(i) for i in np.argsort(dists) if int(i) not in excl]
+    return np.asarray(ordered[: k + 1], dtype=int)
 
 
 def _valid_node_indices(n_nodes: int, exclude_nodes: Sequence[int] | np.ndarray) -> np.ndarray:
@@ -151,7 +163,7 @@ def compute_multivariate_lzc_cpr(
     x = x - x.mean(axis=0, keepdims=True)
     env = np.abs(hilbert(x, axis=0))
     bits = (env > env.mean(axis=0, keepdims=True)).astype(np.uint8)
-    # Column-by-column concatenation: iterate time then region (matching str_col).
+    # Region-fastest concatenation across time (matching upstream func_complexity.py:245-246 str_col).
     flat = bits.ravel(order="C")
     sc = "".join(map(str, flat.tolist()))
     rng = np.random.default_rng(seed)
@@ -392,12 +404,14 @@ def _eval_evoked_site(
     ev_list = [_run_qv_proxy(data, mnodes, gk_manip, snode, stim_amp, sd)[1] for sd in seeds]
     ev_full = np.stack([arr[skip:] for arr in ev_list], axis=0)
     bs_full = np.stack([arr[skip:] for arr in base_list], axis=0)
-    diffs = np.abs(ev_full - bs_full)  # (n_trials, T, C)
+    signed_diff = ev_full - bs_full  # (n_trials, T, C)
+    diffs = np.abs(signed_diff)
     mean_abs_diff = diffs.mean(axis=0).mean(axis=1)
     sd_abs_diff = diffs.mean(axis=2).std(axis=0)
 
-    # Casali (2013) PCI on matched-seed post-stimulus causal difference, excluding isolated + silenced nodes.
-    bin_post = (diffs[:, base_len:, keep_nodes].mean(axis=0) > diff_thr).astype(np.uint8)
+    # Casali (2013) PCI on trial-averaged signed causal difference (allowing noise cancellation before |.|),
+    # excluding isolated + silenced nodes.
+    bin_post = (np.abs(signed_diff[:, base_len:, keep_nodes].mean(axis=0)) > diff_thr).astype(np.uint8)
     casali_pci, active_p1 = compute_casali_pci(bin_post)
 
     # Secondary diagnostic: Comolatti (2019) PCIst on trial-averaged evoked Q_V.
@@ -418,10 +432,14 @@ def _eval_condition_trials(
     gk_manip: float,
     stim_amp: float,
     collect_example: bool,
+    center_node: int | None = None,
+    k_patch: int = 3,
 ) -> dict:
     """Evaluate spontaneous ``LZc`` and evoked ``PCI`` / ``PCIst`` with matched seeds."""
     seeds = [100 + tr for tr in range(n_trials)]
-    excl = np.union1d(np.asarray(data.get("isolated_nodes", ISOLATED_DCONN_NODES), dtype=int), mnodes)
+    iso_nodes = tuple(int(i) for i in data.get("isolated_nodes", ISOLATED_DCONN_NODES))
+    iso_arr = np.asarray(iso_nodes, dtype=int)
+    excl = np.union1d(iso_arr, mnodes)
     keep_nodes = _valid_node_indices(data["n_regions"], excl)
 
     lzc_trials, cpr_trials, mfr_trials = [], [], []
@@ -445,8 +463,15 @@ def _eval_condition_trials(
     ncomp_col = np.zeros(n_s, dtype=np.int32)
     ex_mean, ex_sd = None, None
     for si, snode in enumerate(stim_idx):
+        # Sec. 2.1.4: spare stimulated node by replacing any overlapping silenced node with next nearest.
+        if center_node is not None and snode in mnodes:
+            mnodes_ev = _nearest_patch(data["conn"], center_node, k=k_patch, exclude=(*iso_nodes, snode))
+            keep_ev = _valid_node_indices(data["n_regions"], np.union1d(iso_arr, mnodes_ev))
+            base_ev = [_run_qv_proxy(data, mnodes_ev, gk_manip, None, 0.0, sd)[1] for sd in seeds]
+        else:
+            mnodes_ev, keep_ev, base_ev = mnodes, keep_nodes, base_list
         cp, p1, pst, ncp, md, sd = _eval_evoked_site(
-            data, mnodes, keep_nodes, snode, seeds, gk_manip, stim_amp, base_list, skip=skip
+            data, mnodes_ev, keep_ev, snode, seeds, gk_manip, stim_amp, base_ev, skip=skip
         )
         pci_col[si], p1_col[si], pcist_col[si], ncomp_col[si] = cp, p1, pst, ncp
         if collect_example and si == 0:
@@ -480,7 +505,10 @@ def run_local_manipulation_study(
     stim_idx = data["stim_idx"]
     stim_names = data["stim_names"]
     cond_names = ["Control"] + [f"Sil {n}" for n in stim_names]
-    manip_sets = [np.array([], dtype=int)] + [_nearest_patch(conn, idx, k=k_patch) for idx in stim_idx]
+    iso_nodes = tuple(int(i) for i in data.get("isolated_nodes", ISOLATED_DCONN_NODES))
+    manip_sets = [np.array([], dtype=int)] + [
+        _nearest_patch(conn, idx, k=k_patch, exclude=iso_nodes) for idx in stim_idx
+    ]
 
     n_c = len(cond_names)
     lzc_vals, lzc_stds = np.zeros(n_c), np.zeros(n_c)
@@ -494,7 +522,15 @@ def run_local_manipulation_study(
 
     for ci, mnodes in enumerate(manip_sets):
         res = _eval_condition_trials(
-            data, mnodes, stim_idx, n_trials, gk_manip, stim_amp, collect_example=(ci in (0, 1))
+            data,
+            mnodes,
+            stim_idx,
+            n_trials,
+            gk_manip,
+            stim_amp,
+            collect_example=(ci in (0, 1)),
+            center_node=(stim_idx[ci - 1] if ci > 0 else None),
+            k_patch=k_patch,
         )
         lzc_vals[ci], lzc_stds[ci] = res["lzc_mean"], res["lzc_sd"]
         cpr_vals[ci], cpr_stds[ci] = res["cpr_mean"], res["cpr_sd"]
@@ -546,12 +582,12 @@ def _plot_vulkan_lzc_map(ax, sweep_res: dict) -> None:
     speedup = sweep_res["cpu_s"] / max(1e-6, sweep_res["gpu_s"])
     badge = f"{sweep_res['device_used']}: {sweep_res['gpu_s']:.2f}s vs CPU {sweep_res['cpu_s']:.2f}s ({speedup:.1f}×)"
     ax.text(
-        1.0, 1.015, badge, transform=ax.transAxes, ha="right", va="bottom", fontsize=6.6,
-        color="white", bbox=dict(boxstyle="round,pad=0.20", fc="#0f172a", alpha=0.88),
+        1.0, 1.045, badge, transform=ax.transAxes, ha="right", va="bottom", fontsize=6.6,
+        color="white", bbox=dict(boxstyle="round,pad=0.22", fc="#0f172a", alpha=0.88),
     )
     ax.set_xlabel("Local K⁺ conductance $g_K$")
     ax.set_ylabel("Global coupling $a$")
-    ax.set_title("A. Spontaneous LZc Sweep", fontsize=10, fontweight="bold", loc="left", pad=16)
+    ax.set_title("A. Spontaneous LZc Sweep", fontsize=10, fontweight="bold", loc="left", pad=24)
 
 
 def _plot_evoked_response(ax, study: dict) -> None:
@@ -573,11 +609,15 @@ def _plot_evoked_response(ax, study: dict) -> None:
     ax.grid(alpha=0.25)
 
 
-def _plot_pci_heatmap(ax, study: dict) -> None:
-    # Keep Control leftmost; sort silencing columns by mean Casali PCI descending.
+def _pci_column_order(study: dict) -> np.ndarray:
+    """Keep Control leftmost; sort silencing columns descending by mean Casali PCI."""
     pci_means = study["pci_mat"].mean(axis=0)
     sil_order = 1 + np.argsort(pci_means[1:])[::-1]
-    order = np.concatenate([[0], sil_order])
+    return np.concatenate([[0], sil_order])
+
+
+def _plot_pci_heatmap(ax, study: dict) -> None:
+    order = _pci_column_order(study)
     mat_sorted = study["pci_mat"][:, order]
     labels_sorted = [study["cond_names"][i] for i in order]
     im = ax.imshow(mat_sorted, aspect="auto", cmap="turbo")
@@ -590,15 +630,17 @@ def _plot_pci_heatmap(ax, study: dict) -> None:
 
 
 def _plot_lzc_vs_pci(ax, study: dict) -> None:
-    pci_mean = study["pci_mat"].mean(axis=0)
-    pci_sd = study["pci_mat"].std(axis=0)
-    lzc = study["lzc_vals"]
-    lzc_sd = study["lzc_stds"]
+    order = _pci_column_order(study)
+    pci_mean = study["pci_mat"].mean(axis=0)[order]
+    pci_sd = study["pci_mat"].std(axis=0)[order]
+    lzc = study["lzc_vals"][order]
+    lzc_sd = study["lzc_stds"][order]
+    labels_sorted = [study["cond_names"][i] for i in order]
     lzc_rel = lzc / (lzc[0] + 1e-12)
     lzc_err = lzc_sd / (lzc[0] + 1e-12)
     pci_rel = pci_mean / (pci_mean[0] + 1e-12)
     pci_err = pci_sd / (pci_mean[0] + 1e-12)
-    x = np.arange(len(study["cond_names"]))
+    x = np.arange(len(labels_sorted))
     ax.errorbar(
         x, lzc_rel, yerr=lzc_err, fmt="-o", color="#dc2626", lw=2.0, capsize=3,
         label=f"Spontaneous LZc (n={study.get('n_trials', 4)} trials)",
@@ -613,7 +655,7 @@ def _plot_lzc_vs_pci(ax, study: dict) -> None:
     pad = max(0.06, 0.14 * (hi - lo))
     ax.set_ylim(max(0.0, lo - pad), hi + pad)
     ax.set_xticks(x)
-    ax.set_xticklabels(study["cond_names"], rotation=32, ha="right", fontsize=7.5)
+    ax.set_xticklabels(labels_sorted, rotation=32, ha="right", fontsize=7.5)
     ax.set_ylabel("Relative complexity (Control = 1.0)")
     r_val = float(pearsonr(lzc, pci_mean).statistic) if np.std(lzc) > 1e-9 and np.std(pci_mean) > 1e-9 else 0.0
     ax.set_title(f"D. Spontaneous LZc vs. Evoked PCI (r = {r_val:.2f})", fontsize=10, fontweight="bold")

@@ -75,8 +75,11 @@ class PrincipalComponents(HasTraits):
 
     def compute_norm_source(self):
         """Normalised source time-series."""
-        self.norm_source = ((self.source.data - self.source.data.mean(axis=0)) /
-                            self.source.data.std(axis=0))
+        data = self.source.data
+        centered = data - data.mean(axis=0)
+        std = data.std(axis=0)
+        safe_std = numpy.where(std > 0.0, std, 1.0)
+        self.norm_source = numpy.where(std > 0.0, centered / safe_std, 0.0)
         # self.trait["norm_source"].log_debug(owner=self.__class__.__name__)
 
     # TODO: ??? Any value in making this a TimeSeries datatypes ???
@@ -146,8 +149,11 @@ class IndependentComponents(HasTraits):
 
     def compute_norm_source(self):
         """Normalised source time-series."""
-        self.norm_source = ((self.source.data - self.source.data.mean(axis=0)) /
-                            self.source.data.std(axis=0))
+        data = self.source.data
+        centered = data - data.mean(axis=0)
+        std = data.std(axis=0)
+        safe_std = numpy.where(std > 0.0, std, 1.0)
+        self.norm_source = numpy.where(std > 0.0, centered / safe_std, 0.0)
 
     def compute_component_time_series(self):
         ts_shape = self.source.data.shape
@@ -185,8 +191,8 @@ class IndependentComponents(HasTraits):
             for mode in range(ts_shape[3]):
                 w = self.unmixing_matrix[:, :, var, mode]
                 k = self.prewhitening_matrix[:, :, var, mode]
-                temp = numpy.matrix(numpy.dot(w, k))
-                mixing_matrix[:, :, var, mode] = numpy.array(numpy.dot(temp.T, (numpy.dot(temp, temp.T)).T))
+                m_mat = numpy.dot(w, k)
+                mixing_matrix[:, :, var, mode] = numpy.linalg.pinv(m_mat)
         self.mixing_matrix = mixing_matrix
 
     def summary_info(self):

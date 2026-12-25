@@ -150,24 +150,46 @@ class HeterogeneousDecoBalloonExpr(models.Model):
     def dfun(self, state_variables, coupling, local_coupling=0.0):
         """NumPy reference RHS matching ``state_variable_dfuns``."""
         s, f0, f1, f2, f3, t_ms = state_variables[:6]
+
+        def _bp(val):
+            arr = np.asarray(val, dtype=np.float64)
+            if arr.ndim == 1 and s.ndim >= 2 and arr.size == s.shape[0]:
+                return np.reshape(arr, (s.shape[0],) + (1,) * (s.ndim - 1))
+            return arr
+
         c_sc = np.reshape(coupling[0], np.shape(s))
-        x_tot = self.J_N * (self.w * s + np.abs(self.G) * c_sc) + self.I_bg
-        u = self.a_act * x_tot - self.b_act
+        w = _bp(self.w)
+        i_bg = _bp(self.I_bg)
+        g_val = _bp(self.G)
+        j_n = _bp(self.J_N)
+        tau_s = _bp(self.tau_S)
+        gamma = _bp(self.gamma)
+        a_act, b_act, d_act = _bp(self.a_act), _bp(self.b_act), _bp(self.d_act)
+        bw_kappa, bw_gamma = _bp(self.bw_kappa), _bp(self.bw_gamma)
+        bw_tau, bw_alpha, bw_rho = _bp(self.bw_tau), _bp(self.bw_alpha), _bp(self.bw_rho)
+        node_idx = _bp(self.node_idx)
+        stim_target = _bp(self.stim_target)
+        stim_onset_ms = _bp(self.stim_onset_ms)
+        stim_amp = _bp(self.stim_amp)
+        dt_step_ms = _bp(self.dt_step_ms)
+
+        x_tot = j_n * (w * s + np.abs(g_val) * c_sc) + i_bg
+        u = a_act * x_tot - b_act
         du_safe = np.where(np.abs(u) <= 0.1, 1.0, u)
-        h_mid = du_safe / (1.0 - np.exp(-np.clip(self.d_act * du_safe, -60.0, 60.0)))
-        h_quad = (self.d_act / 12.0) * u * u + 0.5 * u + 1.0 / self.d_act
+        h_mid = du_safe / (1.0 - np.exp(-np.clip(d_act * du_safe, -60.0, 60.0)))
+        h_quad = (d_act / 12.0) * u * u + 0.5 * u + 1.0 / d_act
         h_rate = np.where(np.abs(u) <= 0.1, h_quad, np.where(np.abs(u) < 500.0, h_mid, np.maximum(0.0, u)))
-        on_node = (self.stim_target >= 0.0) & (np.abs(self.node_idx - self.stim_target) < 0.25)
-        on_time = (t_ms >= self.stim_onset_ms - 0.25) & (t_ms < self.stim_onset_ms + 0.25)
-        pulse = np.where(on_node & on_time, self.stim_amp / self.dt_step_ms, 0.0)
+        on_node = (stim_target >= 0.0) & (np.abs(node_idx - stim_target) < 0.25)
+        on_time = (t_ms >= stim_onset_ms - 0.25) & (t_ms < stim_onset_ms + 0.25)
+        pulse = np.where(on_node & on_time, stim_amp / dt_step_ms, 0.0)
         f1_s, f2_s = np.maximum(f1, 1e-3), np.maximum(f2, 1e-3)
-        ds = 0.001 * (-s / self.tau_S + self.gamma * (1.0 - s) * h_rate) + pulse
-        df0 = 0.001 * (s - self.bw_kappa * f0 - self.bw_gamma * (f1 - 1.0))
+        ds = 0.001 * (-s / tau_s + gamma * (1.0 - s) * h_rate) + pulse
+        df0 = 0.001 * (s - bw_kappa * f0 - bw_gamma * (f1 - 1.0))
         df1 = 0.001 * f0
-        df2 = (0.001 / self.bw_tau) * (f1 - np.power(f2_s, 1.0 / self.bw_alpha))
-        df3 = (0.001 / self.bw_tau) * (
-            (f1_s / self.bw_rho) * (1.0 - np.power(1.0 - self.bw_rho, 1.0 / f1_s))
-            - f3 * np.power(f2_s, 1.0 / self.bw_alpha - 1.0)
+        df2 = (0.001 / bw_tau) * (f1 - np.power(f2_s, 1.0 / bw_alpha))
+        df3 = (0.001 / bw_tau) * (
+            (f1_s / bw_rho) * (1.0 - np.power(1.0 - bw_rho, 1.0 / f1_s))
+            - f3 * np.power(f2_s, 1.0 / bw_alpha - 1.0)
         )
         return np.array([ds, df0, df1, df2, df3, np.ones_like(t_ms)])
 
@@ -295,6 +317,7 @@ def _make_deco_mosaic(
     sigma: np.ndarray | None = None,
     seed: int = 42,
     stim_target: float = -1.0,
+    stim_onset_ms: float = 250.0,
 ) -> NetworkSet:
     n = sc.shape[0]
     model = HeterogeneousDecoBalloonExpr(
@@ -303,6 +326,7 @@ def _make_deco_mosaic(
         I_bg=np.broadcast_to(np.asarray(i_bg, dtype=np.float64), (n,)).copy(),
         node_idx=np.arange(n, dtype=np.float64),
         stim_target=np.array([float(stim_target)]),
+        stim_onset_ms=np.array([float(stim_onset_ms)]),
         dt_step_ms=np.array([float(dt)]),
         variables_of_interest=voi,
     )
@@ -432,13 +456,19 @@ def run_tvb_bptt_recovery_demo(sc_68: np.ndarray, n_nodes: int = 12, n_iters: in
     rng = np.random.default_rng(7)
     w_true = -16.0 + rng.normal(0.0, 5.0, size=n_nodes)
     i_fixed = np.full(n_nodes, 1.0)
-    ns_true = _make_deco_mosaic(sc_sub, 1.2, w_true, i_fixed, dt=0.5, tavg_period=0.5, voi=("S",), stim_target=0.0)
+    ns_true = _make_deco_mosaic(
+        sc_sub, 1.2, w_true, i_fixed, dt=0.5, tavg_period=0.5, voi=("S",),
+        stim_target=0.0, stim_onset_ms=10.0,
+    )
     x0 = [_make_ic(np.full(n_nodes, 0.25), t_ms=0.0)]
     sim_t = Simulator(nets=ns_true, simulation_length=80.0, backend="cpp").configure()
     sim_t.run(initial_conditions=x0)
     y_true = sim_t.local_results["ctx"][0][1].astype(np.float32)
 
-    ns_init = _make_deco_mosaic(sc_sub, 1.2, np.full(n_nodes, -16.0), i_fixed, dt=0.5, tavg_period=0.5, voi=("S",), stim_target=0.0)
+    ns_init = _make_deco_mosaic(
+        sc_sub, 1.2, np.full(n_nodes, -16.0), i_fixed, dt=0.5, tavg_period=0.5, voi=("S",),
+        stim_target=0.0, stim_onset_ms=10.0,
+    )
     prob = FitProblem(
         ns_init,
         targets=[TrajectoryTarget(y_true)],
@@ -650,9 +680,10 @@ def plot_fig1_empirical_edges(data: Dict[str, object]) -> plt.Figure:
     """Fig. 1A-C: Edge-level relationships among empirical SC, EC, and FC."""
     sc, ec, fc = data["sc"], data["emp_ec"], data["emp_fc"]
     off = ~np.eye(68, dtype=bool)
+    triu = np.triu(np.ones((68, 68), dtype=bool), k=1)
     fig, axes = plt.subplots(1, 5, figsize=(14.0, 3.3), gridspec_kw={"width_ratios": [1, 2.2, 1, 2.2, 2.2]})
     m_ec = off & np.isfinite(ec)
-    m_fc = off & np.isfinite(fc)
+    m_fc = triu & np.isfinite(fc)
     for ax_b, ax_s, vals, mask, name in ((axes[0], axes[1], ec, m_ec, "EC"), (axes[2], axes[3], fc, m_fc, "FC")):
         g0 = vals[mask & (sc == 0)]
         g1 = vals[mask & (sc > 0)]
@@ -900,7 +931,8 @@ def plot_fig5_optimal_tvb_connectomes(data: Dict[str, object], opt_tvb: Dict[str
     axes[1, 0].set_title(f"E  Edge EC Fit (r={r_ec_all:.3f}, {_fmt_p(p_ec_all)})", fontsize=9.0, fontweight="bold")
     axes[1, 0].legend(frameon=False, fontsize=7)
 
-    m_fc = np.isfinite(emp_fc) & np.isfinite(mod_fc)
+    triu = np.triu(np.ones(emp_fc.shape, dtype=bool), k=1)
+    m_fc = triu & np.isfinite(emp_fc) & np.isfinite(mod_fc)
     _add_reg_scatter(axes[1, 1], mod_fc[m_fc & (sc == 0)], emp_fc[m_fc & (sc == 0)], "#4c72b0", "SC=0", alpha=0.3)
     _add_reg_scatter(axes[1, 1], mod_fc[m_fc & (sc > 0)], emp_fc[m_fc & (sc > 0)], "#dd8452", "SC>0", alpha=0.35)
     r_fc_all, p_fc_all = stats.pearsonr(mod_fc[m_fc], emp_fc[m_fc])

@@ -27,6 +27,7 @@
 """
 This private module implements concrete declarative attributes
 """
+import copy
 import inspect
 import numpy
 import types
@@ -172,6 +173,8 @@ class Attr(_Attr):
                 default = self.default()
             else:
                 default = self.default
+                if self.final and isinstance(default, (dict, list, set, numpy.ndarray)):
+                    default = copy.deepcopy(default)
 
             # Unless we store the default on the instance, this will keep returning self.default()
             # when the default is a function. So if the default is mutable, any changes to it are
@@ -683,6 +686,8 @@ class Range(object):
         return self.lo <= item < self.hi
 
     def to_array(self):
+        if self.lo == self.hi:
+            return numpy.array([self.lo])
         return numpy.arange(self.lo, self.hi, self.step)
 
     def __repr__(self):
@@ -702,7 +707,7 @@ class LinspaceRange(object):
 
     def __contains__(self, item):
         """ true if item between lo and high. ignores the step"""
-        return self.lo <= item < self.hi
+        return self.lo <= item <= self.hi
 
     def to_array(self):
         return numpy.linspace(self.lo, self.hi, self.npoints)

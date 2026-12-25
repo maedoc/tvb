@@ -23,7 +23,9 @@ from scipy.signal import butter, filtfilt, hilbert
 from tvb.analyzers import spectral
 from tvb.simulator.models.expr_model import ExprModel
 
-# Exact parameters from dsb-lab/LaNMM/main/lanmm.py converted to ms^-1 where rate-valued.
+# Healthy baseline from Paper Table 1 / Fig. 10a (C_7 = C_{PV->P2} = 550; Fig. 10b early-AD /
+# upstream lanmm.py uses 300.0). C1 = 33.75 follows upstream lanmm.py (vs. Table 1 C_2 = 33.7, 0.15%).
+# Rate constants converted to ms^-1 where rate-valued.
 LANMM_PARAMS_SEC: Dict[str, float] = {
     "a_AMPA": 100.0,
     "a_GABAs": 50.0,
@@ -41,7 +43,7 @@ LANMM_PARAMS_SEC: Dict[str, float] = {
     "C3": 135.0,
     "C4": 33.75,
     "C5": 70.0,
-    "C6": 300.0,
+    "C6": 550.0,
     "C7": 1.0,
     "C8": 200.0,
     "C9": 100.0,
@@ -52,7 +54,7 @@ LANMM_PARAMS_SEC: Dict[str, float] = {
     "p4": 90.0,
 }
 
-REGIME_LABELS = ("Low-amp / Fixed pt", "Sub-gamma / Beta", "Delta-Gamma", "Theta-Gamma", "Alpha-Gamma")
+REGIME_LABELS = ("Low-amp / Fixed pt", "No sig. PAC / Sub-gamma", "Delta-Gamma", "Theta-Gamma", "Alpha-Gamma")
 REGIME_COLORS = ("#cbd5e1", "#eab308", "#7c3aed", "#0ea5e9", "#f97316")
 
 
@@ -126,7 +128,7 @@ def build_lanmm_expr_model(
         coupling_terms=["c0"],
         cvar=[0],
         voi=["s0", "s1", "s2", "s3", "s4"],
-        ranges={"p1": [0.0, 0.45], "p4": [0.0, 0.30], "g_ext": [0.0, 2.0]},
+        ranges={"p1": [0.0, 0.45], "p4": [0.0, 0.35], "g_ext": [0.0, 2.0]},
         doc="de Palma Aristides et al. (2026) 10-ODE Laminar Neural Mass Model (ms units).",
     )
     return cls(
@@ -136,16 +138,22 @@ def build_lanmm_expr_model(
     )
 
 
-def compute_pyramidal_potentials(s_traj: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def compute_pyramidal_potentials(
+    s_traj: np.ndarray, c6_override: float | None = None
+) -> Tuple[np.ndarray, np.ndarray]:
     """Compute pyramidal membrane potentials ``(v_P1, v_P2)`` from synaptic states ``s0..s4``."""
     p = LANMM_PARAMS_SEC
+    c6 = p["C6"] if c6_override is None else float(c6_override)
     v_p1 = p["C0"] * s_traj[..., 1] + p["C1"] * s_traj[..., 2] + p["C10"] * s_traj[..., 3]
-    v_p2 = p["C5"] * s_traj[..., 3] + p["C6"] * s_traj[..., 4] + p["C11"] * s_traj[..., 0]
+    v_p2 = p["C5"] * s_traj[..., 3] + c6 * s_traj[..., 4] + p["C11"] * s_traj[..., 0]
     return v_p1, v_p2
 
 
-def _lanmm_rhs_sec(u: np.ndarray, p1_hz: float, p4_hz: float) -> np.ndarray:
+def _lanmm_rhs_sec(
+    u: np.ndarray, p1_hz: float, p4_hz: float, c6_override: float | None = None
+) -> np.ndarray:
     p = LANMM_PARAMS_SEC
+    c6 = p["C6"] if c6_override is None else float(c6_override)
     s = u[:5]
     z = u[5:]
     gain = p["A_AMPA"] / p["a_AMPA"]
@@ -154,7 +162,7 @@ def _lanmm_rhs_sec(u: np.ndarray, p1_hz: float, p4_hz: float) -> np.ndarray:
             p["C0"] * s[1] + p["C1"] * s[2] + p["C10"] * s[3] + p["C2"] * gain * p1_hz,
             p["C3"] * s[0],
             p["C4"] * s[0],
-            p["C5"] * s[3] + p["C6"] * s[4] + p["C11"] * s[0] + gain * p4_hz,
+            p["C5"] * s[3] + c6 * s[4] + p["C11"] * s[0] + gain * p4_hz,
             p["C8"] * s[3] + p["C9"] * s[4] + p["C12"] * s[0],
         ],
         dtype=np.float64,
@@ -173,12 +181,13 @@ def solve_reference_scipy(
     u0: np.ndarray | None = None,
     t_end_s: float = 8.0,
     fs_hz: float = 1000.0,
+    c6_override: float | None = None,
 ) -> Dict[str, np.ndarray]:
     """Integrate the exact reference ``lanmm.py`` ODEs in seconds via ``solve_ivp``."""
     init = np.zeros(10, dtype=np.float64) if u0 is None else np.asarray(u0, dtype=np.float64)
     t_eval = np.arange(0.0, t_end_s, 1.0 / fs_hz)
     sol = solve_ivp(
-        lambda _t, y: _lanmm_rhs_sec(y, p1_hz, p4_hz),
+        lambda _t, y: _lanmm_rhs_sec(y, p1_hz, p4_hz, c6_override=c6_override),
         (0.0, t_end_s),
         init,
         method="RK45",
@@ -187,7 +196,7 @@ def solve_reference_scipy(
         atol=1e-9,
     )
     s_traj = sol.y[:5].T
-    v_p1, v_p2 = compute_pyramidal_potentials(s_traj)
+    v_p1, v_p2 = compute_pyramidal_potentials(s_traj, c6_override=c6_override)
     return {"t_s": sol.t, "s": s_traj, "v_p1": v_p1, "v_p2": v_p2}
 
 
@@ -209,7 +218,11 @@ def compute_pac_modulation_index(
     fast_band: Tuple[float, float] = (30.0, 80.0),
     n_bins: int = 18,
 ) -> Tuple[float, np.ndarray, np.ndarray]:
-    """Compute Tort et al. (2010) KL-divergence phase-amplitude Modulation Index."""
+    """Compute Tort et al. (2010) KL-divergence phase-amplitude Modulation Index.
+
+    Uses a single broadband window (``1–14 Hz`` vs. ``30–80 Hz``) rather than
+    separate paper Sec. 3.2 ``delta(2–4)/theta(4–8)/alpha(8–13)`` vs. ``gamma(30–100 Hz)`` bands.
+    """
     s_sig = _bandpass(np.asarray(v_slow, dtype=np.float64), fs_hz, slow_band)
     f_sig = _bandpass(np.asarray(v_fast, dtype=np.float64), fs_hz, fast_band)
     phase = np.angle(hilbert(s_sig))
@@ -273,11 +286,20 @@ def compute_pac_surrogate_threshold(
     return float(nulls.mean()), float(nulls.max())
 
 
-def classify_cfc_regime(f_p1: float, f_p2: float, amp_p1: float, amp_p2: float) -> int:
-    """Classify laminar regime: 0=low-amp, 1=sub-gamma/beta, 2=delta-gamma, 3=theta-gamma, 4=alpha-gamma."""
+def classify_cfc_regime(
+    f_p1: float,
+    f_p2: float,
+    amp_p1: float,
+    amp_p2: float,
+    pac_mi: float | None = None,
+    pac_thresh: float = 0.0,
+) -> int:
+    """Classify laminar regime: 0=low-amp, 1=no sig. PAC / sub-gamma, 2=delta-gamma, 3=theta-gamma, 4=alpha-gamma."""
     if amp_p1 < 0.25 or amp_p2 < 0.25:
         return 0
     if f_p2 < 30.0:
+        return 1
+    if pac_mi is not None and pac_mi <= pac_thresh:
         return 1
     if 0.5 <= f_p1 < 4.0:
         return 2
@@ -312,6 +334,7 @@ def summarize_sweep_grid(
     a_p1 = np.zeros((n1, n4), dtype=np.float64)
     a_p2 = np.zeros((n1, n4), dtype=np.float64)
     pac_mi = np.zeros((n1, n4), dtype=np.float64)
+    pac_thresh = np.zeros((n1, n4), dtype=np.float64)
     regime = np.zeros((n1, n4), dtype=np.int32)
     nperseg = min(2048, max(256, arr.shape[1] // 2))
 
@@ -324,12 +347,19 @@ def summarize_sweep_grid(
             fr1, ps1 = spectral.compute_welch_psd(vp1 - vp1.mean(), fs_hz, nperseg=nperseg)
             fr2, ps2 = spectral.compute_welch_psd(vp2 - vp2.mean(), fs_hz, nperseg=nperseg)
             fp1 = float(spectral.compute_peak_frequency(fr1, ps1, band=(0.5, 25.0)))
-            fp2 = float(spectral.compute_peak_frequency(fr2, ps2, band=(15.0, 90.0)))
+            # Search gamma band (30-90 Hz) so slow P1 feedthrough harmonics (~20-25 Hz) do not mask PING gamma.
+            fp2 = float(spectral.compute_peak_frequency(fr2, ps2, band=(30.0, 90.0)))
             f_p1[i, j] = fp1
             f_p2[i, j] = fp2
             if a_p1[i, j] >= 0.25 and a_p2[i, j] >= 0.25:
                 pac_mi[i, j], _, _ = compute_pac_modulation_index(vp1, vp2, fs_hz)
-            regime[i, j] = classify_cfc_regime(fp1, fp2, a_p1[i, j], a_p2[i, j])
+                _, pac_thresh[i, j] = compute_pac_surrogate_threshold(
+                    vp1, vp2, fs_hz, n_surr=30, seed=42 + idx
+                )
+            regime[i, j] = classify_cfc_regime(
+                fp1, fp2, a_p1[i, j], a_p2[i, j],
+                pac_mi=pac_mi[i, j], pac_thresh=pac_thresh[i, j],
+            )
     return {
         "p1_vals": p1_vals,
         "p4_vals": p4_vals,
@@ -338,6 +368,7 @@ def summarize_sweep_grid(
         "amp_p1": a_p1,
         "amp_p2": a_p2,
         "pac_mi": pac_mi,
+        "pac_thresh": pac_thresh,
         "regime": regime,
     }
 
@@ -368,7 +399,7 @@ def plot_single_column_multifrequency(
     ax = axes[0, 1]
     ax.plot(t_w, vp2_tvb[mask], color="#FF470E", lw=1.4, label=r"TVB $v_{P_2}$")
     ax.plot(ref_scipy["t_s"][rm], ref_scipy["v_p2"][rm], color="#1e293b", ls="--", lw=0.9, label="SciPy ref")
-    ax.set_title(r"Fast Column $v_{P_2}$ (1:5 locked to $v_{P_1}$)", pad=22)
+    ax.set_title(r"Fast Column $v_{P_2}$ (~40 Hz, healthy $C_7=550$)", pad=22)
     ax.set_xlabel("Time (s)")
     ax.set_ylabel("Potential (mV)")
     ax.legend(frameon=False, fontsize=8, ncol=2, loc="lower center", bbox_to_anchor=(0.5, 1.00))
@@ -417,7 +448,7 @@ def plot_parameter_space_maps(summary: Dict[str, np.ndarray]) -> plt.Figure:
 
     panels = [
         (axes[0, 0], summary["f_p1"], r"$v_{P_1}$ Slow Peak Freq (Hz)", "viridis", (0, 20)),
-        (axes[0, 1], summary["f_p2"], r"$v_{P_2}$ Fast Peak Freq (Hz)", "plasma", (15, 75)),
+        (axes[0, 1], summary["f_p2"], r"$v_{P_2}$ Gamma Peak Freq (Hz)", "plasma", (30, 75)),
         (axes[1, 0], summary["pac_mi"], "PAC Modulation Index (KL)", "magma", (0, max(0.05, float(summary["pac_mi"].max())))),
     ]
     for ax, mat, title, cmap, clim in panels:
@@ -430,7 +461,7 @@ def plot_parameter_space_maps(summary: Dict[str, np.ndarray]) -> plt.Figure:
     ax = axes[1, 1]
     cmap_reg = ListedColormap(REGIME_COLORS)
     ax.imshow(summary["regime"], origin="lower", aspect="auto", extent=extent, cmap=cmap_reg, vmin=-0.5, vmax=len(REGIME_LABELS) - 0.5)
-    ax.set_title("Cross-Frequency Coupling Regime Map (Fig. 8)")
+    ax.set_title("Cross-Frequency Coupling Regime Map (Fig. 7)")
     ax.set_xlabel(r"$p_4$ drive to $P_2$ (Hz)")
     ax.set_ylabel(r"$p_1$ drive to $P_1$ (Hz)")
     handles = [Patch(facecolor=c, edgecolor="#334155", label=lab) for c, lab in zip(REGIME_COLORS, REGIME_LABELS)]
@@ -476,7 +507,7 @@ def plot_coupled_column_asymmetry(
     ax.axhline(30.0, color="#64748b", ls="--", lw=0.9, label="Beta/Gamma (30 Hz)")
     ax.set_xlabel(r"Regional $v_{P_1}$ peak (Hz)")
     ax.set_ylabel(r"Regional $v_{P_2}$ peak (Hz)")
-    ax.set_title("Regional 1:5 Locking (Beta vs. Gamma)")
+    ax.set_title("Regional Slow–Fast Locking (Beta vs. Gamma)")
     ax.legend(frameon=False, fontsize=7.5)
     ax.grid(alpha=0.25)
 

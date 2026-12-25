@@ -327,6 +327,27 @@ class Subnetwork(t.HasTraits):
                 )
 
         self.model.configure()
+        # Spatialize 1D (nnodes,) model parameters to model.spatial_param_reshape
+        # (matching classic Simulator._spatialize_model_parameters) while skipping
+        # non-spatial lookup/table arrays (e.g. Zerlaut P_e/P_i, CerebellarMF P_*/Q_*).
+        _non_spatial = frozenset({
+            "P_e", "P_i", "P_grc", "P_goc", "P_mli", "P_pc",
+            "Q_mf_grc", "Q_goc_grc", "Q_mf_goc", "Q_grc_goc", "Q_goc_goc",
+            "Q_grc_mli", "Q_mli_mli", "Q_grc_pc", "Q_mli_pc",
+            "psi_table", "nerf_table", "cvar", "stvar", "state_variable_mask",
+        })
+        _param_names = tuple(getattr(self.model, "parameter_names", ()) or ())
+        _spatial_reshape = getattr(self.model, "spatial_param_reshape", (-1, 1))
+        _derived_changed = False
+        for _pname in _param_names:
+            if _pname in _non_spatial:
+                continue
+            _pval = getattr(self.model, _pname, None)
+            if isinstance(_pval, np.ndarray) and _pval.ndim == 1 and _pval.size == self.nnodes and self.nnodes > 1:
+                setattr(self.model, _pname, _pval.reshape(_spatial_reshape))
+                _derived_changed = True
+        if _derived_changed and hasattr(self.model, "update_derived_parameters"):
+            self.model.update_derived_parameters()
         self.scheme._clamped_integration_state_variable_indices = (
             self.scheme.clamped_state_variable_indices
         )
@@ -825,6 +846,15 @@ class Subnetwork(t.HasTraits):
         from . import stimulus_utils
 
         if isinstance(stimulus, Stim):
+            if stimulus_cvar is not None or kwargs:
+                unexpected = []
+                if stimulus_cvar is not None:
+                    unexpected.append("stimulus_cvar")
+                unexpected.extend(sorted(kwargs))
+                raise TypeError(
+                    "Subnetwork.add_stimulus() received unexpected argument(s) "
+                    f"{unexpected} for pre-built Stim instance."
+                )
             if stimulus.target is None:
                 stimulus.target = self
             elif stimulus.target is not self:

@@ -118,7 +118,15 @@ def compute_continuous_wavelet_transform(time_series, frequencies, sample_period
     nt = int(numpy.ceil(ts_shape[0] / temporal_step))
 
     if not isinstance(q_ratio, numpy.ndarray):
-        new_q_ratio = q_ratio * numpy.ones((1, nf))
+        new_q_ratio = float(q_ratio) * numpy.ones((1, nf), dtype=float)
+    else:
+        q_arr = numpy.asarray(q_ratio, dtype=float)
+        try:
+            new_q_ratio = numpy.broadcast_to(q_arr, (1, nf)).copy()
+        except ValueError as exc:
+            raise ValueError(
+                f"q_ratio array with shape {q_arr.shape} cannot be broadcast to (1, {nf})"
+            ) from exc
 
     if numpy.nanmin(new_q_ratio) < 5:
         msg = "q_ratio must be not lower than 5 !"
@@ -170,13 +178,18 @@ def compute_continuous_wavelet_transform(time_series, frequencies, sample_period
     log.debug("coef")
     log.debug(narray_describe(coef))
 
+    q_ratio_scalar = (
+        float(q_ratio)
+        if not isinstance(q_ratio, numpy.ndarray)
+        else float(numpy.nanmean(new_q_ratio))
+    )
     spectra = spectral.WaveletCoefficients(
         source=time_series,
         mother=mother,
         sample_period=sample_period,
         frequencies=frequencies.to_array(),
         normalisation=normalisation,
-        q_ratio=q_ratio,
+        q_ratio=q_ratio_scalar,
         array_data=coef)
 
     return spectra

@@ -361,22 +361,24 @@ def _check_classic_stimulus_hooks(stim) -> Optional[str]:
 
 def _reshape_nsig_for_broadcast(arr: np.ndarray, n_svar: int, n_nodes: int, n_modes: int) -> np.ndarray:
     if arr.ndim == 1:
-        shape_map = {
-            n_svar: (n_svar, 1, 1),
-            n_nodes: (1, n_nodes, 1),
-            n_modes: (1, 1, n_modes),
-        }
-        new_shape = shape_map.get(arr.shape[0])
-        return arr.reshape(new_shape) if new_shape is not None else arr
+        for dim, new_shape in (
+            (n_svar, (n_svar, 1, 1)),
+            (n_nodes, (1, n_nodes, 1)),
+            (n_modes, (1, 1, n_modes)),
+        ):
+            if arr.shape[0] == dim:
+                return arr.reshape(new_shape)
+        return arr
     if arr.ndim == 2:
-        shape_map_2d = {
-            (n_svar, n_nodes): (n_svar, n_nodes, 1),
-            (n_svar, 1): (n_svar, 1, 1),
-            (1, n_nodes): (1, n_nodes, 1),
-            (n_nodes, n_modes): (1, n_nodes, n_modes),
-        }
-        new_shape = shape_map_2d.get(arr.shape)
-        return arr.reshape(new_shape) if new_shape is not None else arr
+        for shp, new_shape in (
+            ((n_svar, n_nodes), (n_svar, n_nodes, 1)),
+            ((n_svar, 1), (n_svar, 1, 1)),
+            ((1, n_nodes), (1, n_nodes, 1)),
+            ((n_nodes, n_modes), (1, n_nodes, n_modes)),
+        ):
+            if arr.shape == shp:
+                return arr.reshape(new_shape)
+        return arr
     return arr
 
 
@@ -818,7 +820,12 @@ def _pack_mosaic_coupling(cfun, n_src_cvars: int = 1) -> Tuple[ir.CouplingKind, 
         return ir.CouplingKind.SigmoidalJansenRitLegacy, params
     if cfun_name == "PreSigmoidal":
         is_dynamic = bool(np.asarray(getattr(cfun, "dynamic", 0)).ravel()[0])
-        if is_dynamic and int(n_src_cvars) >= 2:
+        if is_dynamic:
+            if int(n_src_cvars) < 2:
+                raise ValueError(
+                    f"PreSigmoidal(dynamic=True) requires at least 2 source coupling variables "
+                    f"(cvar), got {int(n_src_cvars)}."
+                )
             return ir.CouplingKind.PreSigmoidalMosaicDynamic, params
         return ir.CouplingKind.PreSigmoidal, params[:5].copy()
     raise NotImplementedError(f"Unsupported mosaic coupling class {cfun_name!r} for TVB C++ IR.")
@@ -1125,6 +1132,12 @@ def _lower_classic_derived_and_masks(sn: ir.SubnetSpec, model, model_info, n_nod
     if expected_derived > 0:
         packed_derived = np.ascontiguousarray(dfungen.pack_derived_data(model), dtype=np.float32).ravel()
         if packed_derived.size != expected_derived:
+            if str(model_info.name) in ("ReducedSetFitzHughNagumo", "ReducedSetHindmarshRose"):
+                raise ValueError(
+                    f"{model_info.name}: node-varying derived-matrix parameters are not yet supported "
+                    f"in C++ IR (packed derived_data size {packed_derived.size} != expected {expected_derived} "
+                    f"for number_of_modes={n_modes}). Use scalar parameters or Python/numpy_ref backend."
+                )
             raise ValueError(
                 f"{model_info.name}: packed derived_data size ({packed_derived.size}) "
                 f"!= expected ({expected_derived}) for number_of_modes={n_modes}."
@@ -2796,9 +2809,10 @@ def _check_proj_period_and_gain(
     if p_steps is None or int(p_steps) < 1:
         reasons.append(f"Monitor {m_name}._period_in_steps is not configured (got {p_steps!r})")
     elif dt_val is not None and m_period is not None and math.isfinite(float(m_period)) and float(m_period) > 0.0:
-        exp_p = int(float(m_period) / dt_val)
-        if exp_p >= 1 and int(p_steps) != exp_p:
-            reasons.append(f"Monitor {m_name}._period_in_steps ({int(p_steps)}) != int(period / dt) ({exp_p}); re-run sim.configure()")
+        from tvb.simulator.backend.ref import ReferenceBackend
+        exp_p = max(1, int(ReferenceBackend.iround(float(m_period) / dt_val)))
+        if int(p_steps) != exp_p:
+            reasons.append(f"Monitor {m_name}._period_in_steps ({int(p_steps)}) != iround(period / dt) ({exp_p}); re-run sim.configure()")
     proj_state = getattr(mon, "_state", None)
     if proj_state is None:
         reasons.append(f"Monitor {m_name}._state is not configured")
@@ -3671,13 +3685,40 @@ def _lower_mosaic_local_coupling(sn_spec: ir.SubnetSpec, sn, model_info) -> None
         )
 
 
-def _lower_mosaic_subnet_surface_and_idx(sn_spec: ir.SubnetSpec, sn, model_info, n_nodes: int) -> None:
+def _lower_mosaic_subnet_surface_and_idx(
+    sn_spec: ir.SubnetSpec,
+    sn,
+    model_info,
+    n_nodes: int,
+    seen_global_nodes: Optional[set] = None,
+) -> None:
     node_idx = getattr(sn, "node_indices", None)
     if node_idx is not None:
         raw = np.asarray(node_idx)
-        in_i32 = raw.size == 0 or (int(np.min(raw)) >= np.iinfo(np.int32).min and int(np.max(raw)) <= np.iinfo(np.int32).max)
-        if raw.dtype.kind in "iu" and raw.size == n_nodes and in_i32:
-            sn_spec.node_indices = np.ascontiguousarray(raw, dtype=np.int32).ravel()
+        sn_name = getattr(sn, "name", "")
+        if raw.ndim != 1 or raw.size != n_nodes or raw.dtype.kind not in "iu":
+            raise ValueError(
+                f"Subnetwork '{sn_name}' node_indices must be a 1-D integer array of length {n_nodes}."
+            )
+        if raw.size > 0:
+            i32_max = np.iinfo(np.int32).max
+            if int(np.min(raw)) < 0 or int(np.max(raw)) > i32_max:
+                raise ValueError(
+                    f"Subnetwork '{sn_name}' node_indices must be in [0, {i32_max}]."
+                )
+            ni_list = [int(x) for x in raw.tolist()]
+            if len(set(ni_list)) != len(ni_list):
+                raise ValueError(
+                    f"Subnetwork '{sn_name}' node_indices contains duplicate indices."
+                )
+            if seen_global_nodes is not None:
+                overlap = seen_global_nodes.intersection(ni_list)
+                if overlap:
+                    raise ValueError(
+                        f"Subnetwork '{sn_name}' node_indices overlap with another subnetwork: {sorted(overlap)}."
+                    )
+                seen_global_nodes.update(ni_list)
+        sn_spec.node_indices = np.ascontiguousarray(raw, dtype=np.int32).ravel()
     sn_rm = getattr(sn, "surface_region_mapping", None)
     sn_n_rois = int(getattr(sn, "n_rois", 0) or 0)
     sn_n_vertices = int(getattr(sn, "n_vertices", 0) or 0)
@@ -3817,7 +3858,13 @@ def _lower_accum_mode(accum_mode: Optional[str]):
     return mapping[key]
 
 
-def _lower_mosaic_subnet(sn, dt0: float, nstep: Optional[int], rng_mode: str) -> ir.SubnetSpec:
+def _lower_mosaic_subnet(
+    sn,
+    dt0: float,
+    nstep: Optional[int],
+    rng_mode: str,
+    seen_global_nodes: Optional[set] = None,
+) -> ir.SubnetSpec:
     model = sn.model
     model_info = _lookup_model_info(model, allow_custom=True)
     n_nodes, n_modes = int(sn.nnodes), int(getattr(model, "number_of_modes", 1))
@@ -3833,7 +3880,9 @@ def _lower_mosaic_subnet(sn, dt0: float, nstep: Optional[int], rng_mode: str) ->
     sn_spec.params = _pack_model_params(model, n_nodes, model_info).ravel()
     _lower_mosaic_subnet_derived_and_masks(sn_spec, sn, model, model_info, n_nodes, n_modes, rng_mode)
     sn_spec.voi_specs = _extract_voi_specs(model)
-    _lower_mosaic_subnet_surface_and_idx(sn_spec, sn, model_info, n_nodes)
+    _lower_mosaic_subnet_surface_and_idx(
+        sn_spec, sn, model_info, n_nodes, seen_global_nodes=seen_global_nodes
+    )
     stims_in = list(getattr(sn, "stimuli", None) or ())
     if stims_in:
         sn_spec.stimuli = [_lower_mosaic_single_stim(st, sn, model_info, n_nodes, dt0, nstep) for st in stims_in]
@@ -3861,7 +3910,16 @@ def _channel_target_scale(tsc: Optional[np.ndarray], ch_i: int) -> float:
     return float(tsc[0]) if tsc.size == 1 else 1.0
 
 
-def _resolve_tgt_state_cvar(tgt_model_cvar: np.ndarray, tgt: int) -> int:
+def _resolve_tgt_state_cvar(tgt_model_cvar: np.ndarray, tgt: int, tgt_model=None) -> int:
+    if tgt_model is not None:
+        from tvb.simulator.mosaic.cvar_utils import model_coupling_slot_count
+
+        n_slots = model_coupling_slot_count(tgt_model)
+        if tgt < 0 or tgt >= n_slots:
+            raise ValueError(
+                f"Invalid target cvar index {tgt} for model {type(tgt_model).__name__}. "
+                f"Model has {n_slots} coupling term(s) (slots 0-{max(0, n_slots - 1)})."
+            )
     if tgt < 0 or tgt >= tgt_model_cvar.size:
         raise ValueError(
             f"Projection target coupling slot {tgt} is outside valid range "
@@ -3878,7 +3936,7 @@ def _mosaic_proj_channels(p, src_cvars_list, tgt_cvars_list, tgt_model, coupling
     tsc = _target_scales_raw(p)
     if len(tgt_cvars_list) == 1:
         tgt = tgt_cvars_list[0]
-        tgt_sv = _resolve_tgt_state_cvar(tgt_model_cvar, tgt)
+        tgt_sv = _resolve_tgt_state_cvar(tgt_model_cvar, tgt, tgt_model)
         ts = _channel_target_scale(tsc, 0)
         if is_collapsing or len(src_cvars_list) == 1:
             return [ir.ChannelSpec(list(src_cvars_list), tgt, ts, tgt_sv)]
@@ -3886,7 +3944,7 @@ def _mosaic_proj_channels(p, src_cvars_list, tgt_cvars_list, tgt_model, coupling
     channels: List[ir.ChannelSpec] = []
     for ch_i, tgt in enumerate(tgt_cvars_list):
         srcs = list(src_cvars_list) if (is_collapsing or len(src_cvars_list) == 1) else [src_cvars_list[ch_i]]
-        tgt_sv = _resolve_tgt_state_cvar(tgt_model_cvar, tgt)
+        tgt_sv = _resolve_tgt_state_cvar(tgt_model_cvar, tgt, tgt_model)
         channels.append(ir.ChannelSpec(srcs, tgt, _channel_target_scale(tsc, ch_i), tgt_sv))
     return channels
 
@@ -4124,7 +4182,11 @@ def lower_mosaic_network(
     subnet_index = {sn.name: i for i, sn in enumerate(subnets_in)}
     dt0 = min(float(sn.scheme.dt) for sn in subnets_in)
 
-    subnet_specs = [_lower_mosaic_subnet(sn, dt0, nstep, rng_mode) for sn in subnets_in]
+    seen_global_nodes: set = set()
+    subnet_specs = [
+        _lower_mosaic_subnet(sn, dt0, nstep, rng_mode, seen_global_nodes=seen_global_nodes)
+        for sn in subnets_in
+    ]
     models_by_name = {sn.name: sn.model for sn in subnets_in}
     reg = _build_projection_registry(network_set) if proj_registry is None else proj_registry
     proj_specs = [

@@ -288,6 +288,10 @@ class CppAdamW {
   /// @param indices Zero-based parameter indices to unfreeze.
   void unfreeze(const std::vector<size_t> &indices);
 
+  /// @brief Set per-parameter learning-rate multipliers (empty clears to all `1.0`).
+  /// @param lr_multipliers Vector of length `dim()` with finite entries `>= 0`.
+  void set_lr_multipliers(std::vector<double> lr_multipliers);
+
   /// @brief Perform one in-place step from raw @p grad buffer (zero heap allocation).
   /// @param grad Input gradient buffer `[dim()]`.
   /// @param len Length of @p grad (must equal `dim()`).
@@ -302,6 +306,7 @@ class CppAdamW {
   std::vector<double> v_;
   std::vector<uint64_t> param_steps_;
   std::vector<uint8_t> frozen_;
+  std::vector<double> lr_multipliers_;
   double lr_;
   double beta1_;
   double beta2_;
@@ -601,7 +606,7 @@ struct CppAdamWRunConfig {
   bool restore_best = true;
   /// Relative objective convergence tolerance.
   double tol = 1e-9;
-  /// Optional per-parameter gradient/LR multipliers `[dim]`.
+  /// Optional per-parameter learning-rate multipliers `[dim]` (each finite `>= 0`).
   std::vector<double> lr_multipliers;
 };
 
@@ -646,24 +651,19 @@ inline CppAdamWRunResult run_adamw_on_model(
 
   std::vector<double> cur_z(z0, z0 + dim);
   std::vector<double> grad(dim, 0.0);
-  std::vector<double> mult(dim, 1.0);
-  if (!cfg.lr_multipliers.empty()) {
-    if (cfg.lr_multipliers.size() != dim) {
-      throw std::invalid_argument(
-          "run_adamw_on_model: lr_multipliers length mismatch");
-    }
-    mult = cfg.lr_multipliers;
-  }
 
   CppAdamW opt(cur_z, cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, cfg.weight_decay,
                cfg.max_grad_norm, static_cast<uint64_t>(std::max(0, cfg.warmup_steps)),
                static_cast<uint64_t>(std::max(0, eff_total)));
+  if (!cfg.lr_multipliers.empty()) {
+    opt.set_lr_multipliers(cfg.lr_multipliers);
+  }
 
   CppAdamWRunResult res;
   double best_loss = std::numeric_limits<double>::infinity();
   std::vector<double> best_z = cur_z;
   bool took_step = false;
-  double last_loss = 0.0;
+  double last_loss = std::numeric_limits<double>::infinity();
 
   for (int step_i = 0; step_i < cfg.n_steps; ++step_i) {
     if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
@@ -698,9 +698,6 @@ inline CppAdamWRunResult run_adamw_on_model(
           break;
         }
       }
-    }
-    if (!cfg.lr_multipliers.empty()) {
-      for (size_t d = 0u; d < dim; ++d) grad[d] *= mult[d];
     }
     const auto step_ret = opt.step_raw(grad.data(), dim);
     res.history_grad_norm.push_back(step_ret.first);

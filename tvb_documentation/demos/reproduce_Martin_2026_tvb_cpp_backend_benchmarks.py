@@ -102,7 +102,7 @@ plt.show()
 # %% [markdown]
 # ## 4. Tables 1–3 & Figure 8 — Speedups, Node-Count Scaling & CPU-OpenMP vs. Vulkan GPU Sweeps
 #
-# We benchmark native `tvb_library` C++ against `TVB-Python` on Tables 1–3 workload families, fit empirical log-log scaling slopes vs. the $\mathcal{O}(N^2)$ reference (note: at `2 s, dt = 0.2 ms`, per-step dispatch vs. memory-bandwidth overhead shifts the empirical slopes away from ideal quadratic — `~0.52` Python / `~2.40` C++ on this run, printed dynamically below), and sweep `cpu-openmp` vs. `vulkan` (`backend.sweep`).
+# We benchmark native `tvb_library` C++ against `TVB-Python` on Tables 1–3 workload families, fit empirical log-log scaling slopes vs. the $\mathcal{O}(N^2)$ reference (note: at `2 s, dt = 0.2 ms`, per-step dispatch vs. memory-bandwidth overhead shifts the empirical slopes away from ideal quadratic; exact slopes are printed dynamically below), and sweep `cpu-openmp` vs. `vulkan` (`backend.sweep`).
 #
 # > **Benchmark comparability caveat**: Shorter deterministic demo horizons (`2–30 s`) and local hardware produce total sweep wall times ~`20,000×` shorter than Paper Fig. 8's `~11.5 min` dispatch regime.
 
@@ -140,7 +140,7 @@ plt.show()
 # %% [markdown]
 # ## 5. Figure 6 — Mean-Field AdEx (`Zerlaut` / di Volo et al., 2019)
 #
-# We reproduce the 379-ROI `ZerlautAdaptationFirstOrder` Python vs. C++ check (**Fig. 6a**; note that `0.193 kHz` = `193 Hz` sits on the **non-physiological upper saturation branch** over this 3 s tonic window, in contrast to the physiological `1–12 Hz` stationary rates in Panels C–D below), `ZerlautAdaptationSecondOrder` rates vs. $b_e \in [0, 150]\text{ pA}$ (**Fig. 6b**), and Gaussian rate distributions at $b_e = 60\text{ pA}$ (**Fig. 6c**).
+# We reproduce the 379-ROI `ZerlautAdaptationFirstOrder` Python vs. C++ check (**Fig. 6a**; note that `~0.195 kHz` = `~195 Hz` sits on the **non-physiological upper saturation branch** over this 3 s tonic window, in contrast to the physiological `1–12 Hz` stationary rates in Panels C–D below), `ZerlautAdaptationSecondOrder` rates vs. $b_e \in [0, 150]\text{ pA}$ (**Fig. 6b**), and Gaussian rate distributions at $b_e = 60\text{ pA}$ (**Fig. 6c**).
 
 # %%
 res_fig3 = m26.run_fig3_zerlaut_adex(data)
@@ -168,7 +168,7 @@ plt.show()
 #
 # Using `tvb.analyzers.fcd` (`balance_fic_analytical`, `compute_fc`, `compute_ph_fcd`, `fcd_ks_distance`) and `ReceptorModulatedBEIExpr` on `Human_66.npz`:
 # - **Panel A (Fig. 9)**: Analytical FIC clamps maximum excitatory firing rate near `~3 Hz` up to high coupling $G$, preventing `E–E` runaway.
-# - **Panels B–D (Fig. 10)**: Two-stage Placebo fitting ($G^*$) and LSD `5-HT2A` gain sweep ($s^*$) using **common random numbers** (fixed seed `300` across `G` and `400` across `s` to smooth per-point jitter). Because `b_lsd_ref` uses a distinct realization (`seed = 202`) on a short `96 s` BOLD window, the resulting **single-seed FCD KS offset** shifts the empirical minimum to **`s* = 0.03` vs. target `0.20`** (`KS ≈ 0.37` at `s = 0.20`). Panel D shows `n = 10` virtual participants per condition (paper Fig. 10c uses `n = 15`).
+# - **Panels B–D (Fig. 10)**: Two-stage Placebo fitting ($G^*$) and LSD `5-HT2A` gain sweep ($s^*$). Panel B uses common random numbers (`seed = 300` vs. Placebo `seed = 101`, recovering $G^* = 1.92$ vs. target `1.80`). Panel C pools **`n_pool = 5` realizations per $s$-value** (`seeds 400–404` vs. pooled `101–105` Placebo and `202–206` LSD references across `96 s` BOLD windows), reducing finite-sample FCD KS variance so the minimum recovers **`s* = 0.23` vs. target `0.20`** (`KS ≈ 0.08` at `s = 0.20`, `≈ 0.06` at `s = 0.23`). Panel D shows `n = 10` virtual participants per condition (paper Fig. 10c uses `n = 15`).
 
 # %%
 j_check = balance_fic_analytical(data["sc_66"], 1.8)
@@ -180,7 +180,7 @@ print(
     f"FIC max rate at G=5.5: E-E={res_fig5['ee_rates'][-1]:.1f} Hz vs FIC={res_fig5['fic_rates'][-1]:.1f} Hz | "
     f"Recovered G*={res_fig5['g_fit'][i_best_g]:.2f} (target {res_fig5['g_true']:.2f}) | "
     f"Recovered LSD s*={res_fig5['s_grid'][i_best_s]:.2f} (target {res_fig5['s_true']:.2f}; "
-    f"single-seed 96 s FCD offset vs ref seed=202)"
+    f"5-seed pooled 96 s FCD offset vs ref seeds 202–206)"
 )
 fig5 = m26.plot_fig5_fic_and_lsd_5ht2a(res_fig5)
 plt.show()

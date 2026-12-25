@@ -237,17 +237,21 @@ struct Nullclines2DResult {
   NullclineSegments y_nullcline; ///< Nullcline segments where `dx_{y_var}/dt = 0`.
 };
 
-/// @brief Fixed point located on a 2D phase-plane slice with linear stability classification.
+/// @brief Fixed point located on a 2D (or 1D) phase-plane slice with linear stability classification.
 struct FixedPoint2D {
   double x = 0.0;                  ///< Equilibrium coordinate in `x_var`.
   double y = 0.0;                  ///< Equilibrium coordinate in `y_var`.
-  std::string classification;      ///< Stability label (e.g. `"stable_node"`, `"saddle"`).
-  std::vector<double> eig_real;    ///< Real parts of full Jacobian eigenvalues.
-  std::vector<double> eig_imag;    ///< Imaginary parts of full Jacobian eigenvalues.
-  bool stable = false;             ///< True when `n_unstable == 0`.
-  std::vector<double> u;           ///< Full equilibrium state vector (`ndim`).
-  double residual_norm = 0.0;      ///< Euclidean norm `||f(u)||_2`.
-  int n_unstable = 0;              ///< Number of eigenvalues with positive real part.
+  std::string classification;      ///< Projected slice stability label (e.g. `"stable_node"`, `"saddle"`).
+  std::vector<double> eig_real;    ///< Real parts of 2D/1D projected slice Jacobian eigenvalues (not full N-D when `ndim > 2`).
+  std::vector<double> eig_imag;    ///< Imaginary parts of 2D/1D projected slice Jacobian eigenvalues (not full N-D when `ndim > 2`).
+  bool stable = false;             ///< True when projected slice `n_unstable == 0`.
+  std::vector<double> u;           ///< Full state vector (`ndim`) with frozen non-plotted coordinates.
+  double residual_norm = 0.0;      ///< Euclidean norm of projected slice residual `||[f_{x_var}, f_{y_var}]||_2`.
+  int n_unstable = 0;              ///< Number of projected slice eigenvalues with positive real part.
+  std::vector<double> full_eig_real; ///< Real parts of full N-D Jacobian eigenvalues evaluated at `u`.
+  std::vector<double> full_eig_imag; ///< Imaginary parts of full N-D Jacobian eigenvalues evaluated at `u`.
+  double full_residual_norm = 0.0;   ///< Euclidean norm of full N-D residual `||f(u)||_2`.
+  bool is_full_equilibrium = false;  ///< True when `full_residual_norm <= root_tol * 10.0`.
 };
 
 /// @brief Evaluate the 2D projected vector field on the uniform `(nx, ny)` grid defined by @p cfg.
@@ -771,6 +775,61 @@ inline std::vector<FixedPoint2D> find_fixed_points_2d(
       }
       const StabilitySummary st = classify_equilibrium_stability(wr, wi);
 
+      // Compute full N-D residual and Jacobian eigenvalues separately so slice
+      // classification remains unambiguous for frozen slices when ndim > 2.
+      std::vector<double> full_wr, full_wi;
+      double full_res_sq = 0.0;
+      bool full_finite = true;
+      for (size_t i = 0; i < N; ++i) {
+        const double fi = dx_d[i].val;
+        if (!std::isfinite(fi)) {
+          full_finite = false;
+        } else {
+          full_res_sq += fi * fi;
+        }
+      }
+      const double full_res =
+          full_finite ? std::sqrt(full_res_sq)
+                      : std::numeric_limits<double>::quiet_NaN();
+      if ((has_y && N <= 2u) || (!has_y && N <= 1u)) {
+        full_wr = wr;
+        full_wi = wi;
+      } else if (full_finite) {
+        std::vector<double> J_full(N * N, 0.0);
+        bool j_ok = true;
+        for (size_t base = 0; base < N; base += 8u) {
+          for (size_t i = 0; i < N; ++i) x_d[i] = D(base_u[i]);
+          x_d[six] = D(xv);
+          if (has_y) x_d[siy] = D(yv);
+          const int chunk = static_cast<int>(std::min<size_t>(8u, N - base));
+          for (int q = 0; q < chunk; ++q) {
+            x_d[base + static_cast<size_t>(q)].dot[q] = 1.0;
+          }
+          if (is_neural_ode) {
+            const D *c_ptr =
+                (ev.ctx.n_cvar > 0 && !c_d.empty()) ? c_d.data() : nullptr;
+            ::tvb::neural_ode_dfun_ad<D, double>(
+                &ev.ctx.neural_ode.desc, ev.ctx.neural_ode.weights.data(), 1,
+                ev.ctx.n_modes, x_d.data(), c_ptr, p_ptr, lc_ptr, dx_d.data());
+          } else {
+            ad::eval_model_ad<D>(ev.ctx.model_id, 1, ev.ctx.n_modes,
+                                 ev.ctx.n_parm, ev.ctx.n_cvar, x_d.data(),
+                                 c_d.data(), p_ptr, drv_ptr, lc_ptr,
+                                 dx_d.data());
+          }
+          for (size_t r = 0; r < N; ++r) {
+            for (int q = 0; q < chunk; ++q) {
+              const double jv = dx_d[r].dot[q];
+              if (!std::isfinite(jv)) j_ok = false;
+              J_full[r * N + base + static_cast<size_t>(q)] = jv;
+            }
+          }
+        }
+        if (j_ok) {
+          compute_real_eigenvalues(ndim, J_full.data(), full_wr, full_wi);
+        }
+      }
+
       FixedPoint2D fp;
       fp.x = xv;
       fp.y = has_y ? yv : 0.0;
@@ -783,6 +842,10 @@ inline std::vector<FixedPoint2D> find_fixed_points_2d(
       if (has_y) fp.u[siy] = yv;
       fp.residual_norm = final_res;
       fp.n_unstable = st.n_unstable;
+      fp.full_eig_real = std::move(full_wr);
+      fp.full_eig_imag = std::move(full_wi);
+      fp.full_residual_norm = full_res;
+      fp.is_full_equilibrium = (full_finite && full_res <= root_tol * 10.0);
 
       if (dup_idx >= 0) {
         fps[static_cast<size_t>(dup_idx)] = std::move(fp);

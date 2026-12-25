@@ -38,7 +38,7 @@
 # | Cohort | 27 HC + 96 sub-acute stroke patients (WashU, restricted) | Synthetic cohort: 8 HC + 12 focal-lesion stroke patients with asymmetric ground-truth `C_true` |
 # | Connectome | 234-parcel Schaefer-200 + AAL-34 SC (max = 0.2) | Bundled TVB `connectivity_68.zip` (DK-68, max = 0.2) |
 # | GEC optimization | Stochastic Hopf, `ε = 0.001` | Exact linearized `lyapunov_lagged_fc` (`ε = 0.05`, 50 iters) + C++ `SupHopf` verification |
-# | Graph & FC metrics | Global efficiency (Eq. 6), FC entropy (Eq. 7), avg degree (Eq. 8) | Exact Eqs. (6)–(8) + INSIDEOUT `time_reversal_asymmetry` |
+# | Graph & FC metrics | Global efficiency (Eq. 6), FC entropy (Eq. 7), avg degree (Eq. 8) | Exact Eqs. (6)–(8) + INSIDEOUT `time_reversal_asymmetry` (`DAN–DMN`, `modularity`, and `avg_degree` computed in `idesis2024.py` but omitted from Figs. 2B/2E–F) |
 
 # %% [markdown]
 # ## 1. Connectome Setup & Synthetic Healthy + Stroke Cohort (Fig. 1A)
@@ -81,12 +81,18 @@ gec_hc, gec_errs = id24.fit_gec_eq5(
 )
 fc_hc_fit, _ = id24.analytical_hopf_fc_fs(gec_hc, omega, g=0.75)
 iu = np.triu_indices(68, k=1)
-r_sc_true = float(np.corrcoef(sc_base[iu], cohort["c_true"][iu])[0, 1])
+r_sc_iu = float(np.corrcoef(sc_base[iu], cohort["c_true"][iu])[0, 1])
+r_gec_iu = float(np.corrcoef(gec_hc[iu], cohort["c_true"][iu])[0, 1])
+r_sc_true = float(np.corrcoef(sc_base.ravel()[nz_mask.ravel()], cohort["c_true"].ravel()[nz_mask.ravel()])[0, 1])
 r_gec_true = float(np.corrcoef(gec_hc.ravel()[nz_mask.ravel()], cohort["c_true"].ravel()[nz_mask.ravel()])[0, 1])
 print(
     f"GEC MSE: {gec_errs[0]:.5f} → {gec_errs[-1]:.5f} | max|GEC − GECᵀ|: {np.max(np.abs(gec_hc - gec_hc.T)):.4f}"
 )
-print(f"Directed recovery vs ground-truth C_true — SC: r={r_sc_true:.3f} | learned GEC: r={r_gec_true:.3f}")
+print(
+    f"Directed recovery vs ground-truth C_true — "
+    f"nz mask: SC r={r_sc_true:.3f} vs GEC r={r_gec_true:.3f} | "
+    f"upper-tri (incl. zeros): SC r={r_sc_iu:.3f} vs GEC r={r_gec_iu:.3f}"
+)
 fig_1 = id24.plot_fig1_gec_fit(sc_base, gec_hc, gec_errs, cohort["hc_fc_mean"], fc_hc_fit)
 plt.show()
 
@@ -118,7 +124,7 @@ print(f"Nonlinear C++ SupHopf (600 s) vs Lyapunov FC: r={r_nl_ana:.3f} | time-re
 # %% [markdown]
 # ## 4. Out-of-Population Stroke Prediction & Model Comparisons (Figs. 2–4)
 #
-# Applying each patient's SDC mask directly to `gec_hc` with **zero patient fMRI**, we evaluate the **Full Predictive**, **No-Mask**, **Surrogate-Mask**, **G-DSC (no GEC)**, and **Non-Predictive Patient-Specific** models across all 12 patients, along with stroke FC markers, z-scored abnormality correlations, graph metrics (Eqs. 6–8), and direct vs indirect edge accuracy. Because the synthetic patients share the exact linearized Lyapunov generator with mild Gaussian noise, expect a high-correlation ceiling across models compared with empirical WashU stroke data.
+# Applying each patient's SDC mask directly to `gec_hc` with **zero patient fMRI**, we evaluate the **Full Predictive**, **No-Mask**, **Surrogate-Mask**, **G-DSC (no GEC)**, and **Non-Predictive Patient-Specific** models across all 12 patients, along with stroke FC markers, z-scored abnormality correlations, graph metrics (Eqs. 6–8), and direct vs indirect edge accuracy. Because the synthetic patients share the exact linearized Lyapunov generator with multiplicative SC noise (`0.08` HC, `0.07` patients), `0.02` additive FC/FS noise on HC only, and **zero patient observation noise**, a narrow `0.0008` ceiling spread (`r ∈ [0.9958, 0.9966]` at `n_pat = 12`) reverses several manuscript signs and orderings relative to Idesis et al. (2024): Fig. 2D Disconnection `r = +0.55` (paper Fig. 3A `-0.58`), Fig. 2E Efficiency `r = -0.67` (paper Fig. 3B `+0.54`), Fig. 2F Entropy `r = -0.64` (paper Fig. 3B `+0.30`), Fig. 3A `No-Mask (0.985) > Surrogate (0.975)` (paper Fig. 4C reversed), and Fig. 3B `Direct (0.998) > Indirect (0.985)` (paper Fig. 4D reversed).
 
 # %%
 eval_res = id24.evaluate_stroke_models(sc_base, gec_hc, cohort, omega, dan_idx, dmn_idx, g=0.75)

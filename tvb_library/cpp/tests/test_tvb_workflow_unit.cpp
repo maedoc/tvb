@@ -1030,6 +1030,200 @@ TEST(group2_rsfhn_heterogeneous_override_rejected) {
   CHECK(threw);
 }
 
+TEST(wave1_adamw_and_shooting_regressions) {
+  using namespace tvb::ir;
+  using namespace tvb::fit::optim;
+  using namespace tvb::fit::feat;
+  using namespace tvb::fit::bayes;
+
+  // 1) P3-BUG-V2-02 & P3-BUG-V2-06: run_adamw_on_model lr_multipliers & n_steps=0.
+  {
+    struct QuadModel {
+      int dim() const { return 2; }
+      bool eval_log_prob(const double *z, double &lp) const {
+        lp = -0.5 * (z[0] * z[0] + z[1] * z[1]);
+        return true;
+      }
+      bool eval_log_prob_and_grad(const double *z, double &lp,
+                                  double *g) const {
+        lp = -0.5 * (z[0] * z[0] + z[1] * z[1]);
+        g[0] = -z[0];
+        g[1] = -z[1];
+        return true;
+      }
+    } model;
+    struct FailModel {
+      int dim() const { return 2; }
+      bool eval_log_prob(const double *, double &) const { return false; }
+      bool eval_log_prob_and_grad(const double *, double &, double *) const {
+        return false;
+      }
+    } fail_model;
+    const double z0[2] = {1.0, -0.5};
+
+    CppAdamWRunConfig cfg0;
+    cfg0.n_steps = 0;
+    const auto r0 = run_adamw_on_model(fail_model, cfg0, z0, 2u);
+    CHECK(std::isinf(r0.loss) && r0.loss > 0.0);
+    CHECK(!r0.success && r0.n_iter == 0);
+
+    CppAdamWRunConfig cfg_base;
+    cfg_base.lr = 0.05;
+    cfg_base.n_steps = 5;
+    cfg_base.total_steps = 5;
+    cfg_base.lr_multipliers = {1.0, 1.0};
+    const auto r_base = run_adamw_on_model(model, cfg_base, z0, 2u);
+
+    CppAdamWRunConfig cfg_frz = cfg_base;
+    cfg_frz.lr_multipliers = {1.0, 0.0};
+    const auto r_frz = run_adamw_on_model(model, cfg_frz, z0, 2u);
+    CHECK_NEAR(r_frz.z_opt[0], r_base.z_opt[0], 1e-12);
+    CHECK_NEAR(r_frz.z_opt[1], -0.5, 1e-12);
+
+    CppAdamWRunConfig cfg_bad = cfg_base;
+    cfg_bad.lr_multipliers = {1.0, -1.0};
+    bool threw_neg = false;
+    try {
+      (void)run_adamw_on_model(model, cfg_bad, z0, 2u);
+    } catch (const std::invalid_argument &) {
+      threw_neg = true;
+    }
+    CHECK(threw_neg);
+  }
+
+  // 2) P3-BUG-V2-01 (P0) & P3-BUG-V2-11: CppShootingPosterior InitialState rejection
+  //    and multi-window discrete_temporal stimulus + cw!=0 AD-vs-FD parity.
+  {
+    NetworkSpec ns;
+    SubnetSpec sn;
+    sn.name = "lin";
+    sn.model_name = "Linear";
+    sn.n_nodes = 2;
+    sn.n_modes = 1;
+    sn.dt = 0.5;
+    sn.integrator = IntegratorKind::Heun;
+    sn.params = {-0.35f};
+
+    StimSpec st;
+    st.target = StimTarget::StateDerivative;
+    st.target_indices = {0};
+    st.spatial_weights = {1.0f, -0.5f};
+    st.discrete_temporal.resize(16u, 0.0f);
+    for (size_t t = 0u; t < st.discrete_temporal.size(); ++t) {
+      st.discrete_temporal[t] = (t >= 6u) ? 2.5f : 0.0f;
+    }
+    sn.stimuli.push_back(st);
+    ns.subnets.push_back(sn);
+
+    ProjectionSpec pr;
+    pr.src_subnet = 0;
+    pr.tgt_subnet = 0;
+    pr.indptr = {0, 1, 2};
+    pr.indices = {1, 0};
+    pr.weights = {0.8f, 0.6f};
+    pr.idelays = {0, 1};
+    pr.channels = {ChannelSpec{{0}, 0, 1.0f, 0}};
+    pr.coupling_kind = CouplingKind::Linear;
+    pr.coupling_params = {1.0f, 0.0f};
+    ns.projections.push_back(pr);
+
+    auto net = compile_network(ns);
+    MonitorSpec ms;
+    ms.kind = MonitorKind::Raw;
+    ms.scope = MonitorScope::Global;
+    ms.subnet_idx = 0;
+    ms.period = 0.5;
+    auto plan = plan_monitors(net, {ms});
+
+    AdjointConfig acfg;
+    acfg.n_steps = 6;
+    acfg.collect_outputs = true;
+    acfg.initial_states = {{0.8f, -0.4f}};
+    const auto fwd0 = AdjointRunner(net, plan, acfg).forward();
+    AdjointConfig acfg1 = acfg;
+    InitialHistoryOverride ih1;
+    ih1.subnet_idx = 0;
+    ih1.history = {0.2f, 0.3f};
+    ih1.t_hist = 1;
+    ih1.hist_is_cvars_only = false;
+    ih1.classic_circular = false;
+    ih1.hist_n_nodes = 2;
+    ih1.abs_step = 6u;
+    ih1.stim_step_init = 6u;
+    acfg1.initial_states = {{0.2f, 0.3f}};
+    acfg1.initial_histories = {ih1};
+    const auto fwd1 = AdjointRunner(net, plan, acfg1).forward();
+
+    auto make_tgt = [](const auto &out, double shift) {
+      TrajectoryTargetSpec ts;
+      ts.monitor_idx = 0;
+      ts.loss = LossKind::Mse;
+      ts.weight = 10.0;
+      ts.target_data.assign(out.data.begin(), out.data.end());
+      ts.target_data[0] += shift;
+      ts.target_shape = {
+          static_cast<size_t>(out.n_emit), static_cast<size_t>(out.n_voi),
+          static_cast<size_t>(out.n_space), static_cast<size_t>(out.n_modes)};
+      return std::vector<FitTargetVariant>{ts};
+    };
+
+    CppFitSlotSpec s_gamma;
+    s_gamma.kind = CppFitSlotKind::SubnetParam;
+    s_gamma.sub_idx = 0;
+    s_gamma.node_idx = -1;
+    s_gamma.z_start = 0;
+    s_gamma.z_stop = 1;
+    s_gamma.bijectors = {BijectorSpec{BijectorKind::Identity, 0.0, 0.0, 1.0}};
+
+    CppShootingPosteriorConfig scfg;
+    scfg.base_config = acfg;
+    scfg.window_nets = {net, net};
+    scfg.window_plans = {plan, plan};
+    scfg.window_targets = {make_tgt(fwd0.outputs[0], 0.2),
+                           make_tgt(fwd1.outputs[0], -0.15)};
+    scfg.param_slots = {s_gamma};
+    scfg.param_theta_dim = 1;
+    scfg.n_windows = 2;
+    scfg.state_flat_dim = 2;
+    scfg.subnet_state_sizes = {2};
+    scfg.continuity_weight = 5.0;
+
+    // P3-BUG-V2-11: InitialState slot forbidden in CppShootingPosterior.
+    {
+      auto bad = scfg;
+      bad.param_slots[0].kind = CppFitSlotKind::InitialState;
+      bool threw = false;
+      try {
+        CppShootingPosterior p(bad);
+      } catch (const std::invalid_argument &) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
+
+    CppShootingPosterior post(scfg);
+    CHECK(post.dim() == 5);
+    double u[5] = {-0.35, 0.8, -0.4, 0.2, 0.3};
+    double lp = 0.0;
+    double grad[5] = {};
+    CHECK(post.eval_log_prob_and_grad(u, lp, grad));
+    CHECK(std::isfinite(lp));
+    const double eps = 1e-4;
+    for (int d = 0; d < 5; ++d) {
+      double up[5] = {u[0], u[1], u[2], u[3], u[4]};
+      double um[5] = {u[0], u[1], u[2], u[3], u[4]};
+      up[d] += eps;
+      um[d] -= eps;
+      double lpp = 0.0, lpm = 0.0;
+      CHECK(post.eval_log_prob(up, lpp));
+      CHECK(post.eval_log_prob(um, lpm));
+      const double fd = (lpp - lpm) / (2.0 * eps);
+      CHECK(std::isfinite(grad[d]));
+      CHECK_NEAR(grad[d], fd, 5e-3);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {

@@ -675,7 +675,7 @@ def test_local_bw_keeps_global_sweep_and_topology_guards(cpp):
     be, bw = cpp.CppBackend(), _bw_monitor()
     two = _bw_network(_bw_subnet(node_indices=(0, 1, 2)),
                    _bw_subnet("other", node_indices=(2, 4, 5)))
-    with pytest.raises(ValueError, match="disjoint"):
+    with pytest.raises(ValueError, match="disjoint|overlap"):
         be.run_network(two, 1, monitors=[bw])
     with pytest.raises(NotImplementedError, match="not supported in sweeps"):
         be.sweep(_bw_network(), params={}, monitor=bw)
@@ -1438,7 +1438,7 @@ def test_bw_rejects_missing_or_nonfinite_calibration(cpp, calibration):
 
 @pytest.mark.parametrize("indices", [(1, 1, 0), (0, 1, 3), (0, 1, 2**32 + 2)])
 def test_bw_rejects_invalid_regional_node_indices(cpp, indices):
-    with pytest.raises(ValueError, match="full regional node permutation"):
+    with pytest.raises(ValueError, match="full regional node permutation|duplicate indices|must be in"):
         cpp.CppBackend().run_network(_pub_bw_network(indices=indices), 1, monitors=[_pub_bw_monitor()])
 
 
@@ -1456,7 +1456,7 @@ def test_bw_rejects_non_integer_node_indices_and_voi_dtypes(cpp, monkeypatch, ba
     monkeypatch.setitem(
         net.subnets[0].__dict__, "node_indices", np.array([0, 1], dtype=bad_dtype),
     )
-    with pytest.raises(ValueError, match="full regional node permutation"):
+    with pytest.raises(ValueError, match="full regional node permutation|duplicate indices|1-D integer array"):
         cpp.CppBackend().run_network(net, 1, monitors=[_pub_bw_monitor()])
 
     bw = _pub_bw_monitor()
@@ -1469,7 +1469,7 @@ def test_bw_rejects_non_integer_node_indices_and_voi_dtypes(cpp, monkeypatch, ba
 
 @pytest.mark.parametrize("indices,error", [
     (None, "compatible regional sources"),
-    ((2, 0, 1), "complete, disjoint node_indices"),
+    ((2, 0, 1), "complete, disjoint node_indices|overlap with another subnetwork"),
 ], ids=["unmapped", "overlapping"])
 def test_bw_rejects_invalid_multi_source_mappings(cpp, indices, error):
     net = _pub_bw_network(indices=indices)

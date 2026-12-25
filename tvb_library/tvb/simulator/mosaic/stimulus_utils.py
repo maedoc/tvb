@@ -34,6 +34,8 @@ matrices, and constructing a ready-to-configure :class:`Stim`.
 
 import numpy as np
 from scipy import sparse as sp
+from tvb.basic.neotraits.api import Attr, Final
+from tvb.datatypes import equations as eqs
 from tvb.datatypes.patterns import SpatioTemporalPattern
 
 from .stimulus import Stim
@@ -255,23 +257,36 @@ def constant_stim(
     )
 
 
+class _InclusivePulseTrain(eqs.PulseTrain):
+    """PulseTrain variant that fires inclusively on ``t == onset``."""
+
+    equation = Final(
+        label="Inclusive Pulse Train",
+        default="where((var>=onset)&(((var-onset) % T) < tau), amp, 0)",
+        doc=r"Inclusive-onset pulse train: ``amp`` when ``var >= onset`` and ``(var - onset) % T < tau``, else ``0``.",
+    )
+
+
+class _BurstTemporal(eqs.TemporalApplicableEquation):
+    """Finite burst of ``n_pulses`` rectangular pulses separated by ``isi`` ms."""
+
+    equation = Attr(
+        field_type=str,
+        default="0",
+        label="Burst Pulse Train",
+        doc="Declarative disjunction of ``n_pulses`` inclusive-onset rectangular pulse windows.",
+    )
+
+    parameters = Attr(
+        field_type=dict,
+        default=lambda: {"onset": 0.0, "isi": 10.0, "tau": 1.0, "amp": 1.0},
+        label="Burst Parameters",
+    )
+
+
 def _make_pulse_train_temporal(onset: float, period: float, width: float, amp: float, *, inclusive_onset: bool = False):
     """Build a PulseTrain temporal equation, optionally firing inclusively on ``t == onset``."""
-    from tvb.datatypes import equations as eqs
-
-    if not inclusive_onset:
-        temporal = eqs.PulseTrain()
-    else:
-        class _InclusivePulseTrain(eqs.PulseTrain):
-            def evaluate(self, var):
-                t_arr = np.asarray(var, dtype=np.float64)
-                on = float(self.parameters["onset"])
-                per = float(self.parameters["T"])
-                tau = float(self.parameters["tau"])
-                a = float(self.parameters["amp"])
-                return np.where((t_arr >= on) & (np.mod(t_arr - on, per) < tau), a, 0.0)
-
-        temporal = _InclusivePulseTrain()
+    temporal = _InclusivePulseTrain() if inclusive_onset else eqs.PulseTrain()
     temporal.parameters["onset"] = float(onset)
     temporal.parameters["T"] = float(period)
     temporal.parameters["tau"] = float(width)
@@ -417,20 +432,20 @@ def burst_stim(
     if float(isi) <= 0.0:
         raise ValueError(f"isi must be positive, got {isi}")
 
-    class _BurstTemporal(eqs.TemporalApplicableEquation):
-        def evaluate(self, var):
-            t_arr = np.asarray(var, dtype=np.float64)
-            out = np.zeros_like(t_arr, dtype=np.float64)
-            on = float(onset)
-            w = float(eff_width)
-            step = float(isi)
-            a = float(eff_amp)
-            for k in range(int(n_pulses)):
-                t0 = on + k * step
-                out = np.where((t_arr >= t0) & (t_arr < t0 + w), a, out)
-            return out
-
-    temporal = _BurstTemporal()
+    n = int(n_pulses)
+    clauses = "|".join(
+        f"((var>={k}*isi+onset)&(var<{k}*isi+onset+tau))"
+        for k in range(n)
+    )
+    temporal = _BurstTemporal(
+        equation=f"where({clauses}, amp, 0)",
+        parameters={
+            "onset": float(onset),
+            "isi": float(isi),
+            "tau": float(eff_width),
+            "amp": float(eff_amp),
+        },
+    )
     return _build_region_stim(
         subnet,
         temporal,

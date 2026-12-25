@@ -29,6 +29,7 @@ Reference:
 
 from __future__ import annotations
 
+import warnings
 from typing import Dict, List, Sequence, Tuple
 
 import matplotlib.pyplot as plt
@@ -172,7 +173,7 @@ class HomeostaticDMFExpr(models.Model):
             "wgain_dyn": "where(use_dyn_gain > 0.5, -(wgain_dyn - wg_mean) / tau_wg, 0.0)",
             "bw_s": "0.001 * (0.5 * z_nvc - bw_kappa * bw_s - bw_gamma * (bw_f - 1.0))",
             "bw_f": "0.001 * bw_s",
-            "bw_v": "(0.001 / 0.98) * (bw_f - pow(fv, 1.0 / 0.32))",
+            "bw_v": f"(0.001 / {float(BW_STEPHAN['tau_o'])}) * (bw_f - pow(fv, 1.0 / {float(BW_STEPHAN['alpha'])}))",
             "bw_q": (
                 f"(0.001 / {float(BW_STEPHAN['tau_o'])}) * (ff * (1.0 - pow(1.0 - {BW_E0}, 1.0 / ff)) / {BW_E0} "
                 f"- pow(fv, 1.0 / {float(BW_STEPHAN['alpha'])} - 1.0) * bw_q)"
@@ -207,7 +208,7 @@ class HomeostaticDMFExpr(models.Model):
         dwg = np.where(self.use_dyn_gain > 0.5, -(wg_d - self.wg_mean) / self.tau_wg, 0.0)
         dbw_s = 0.001 * (0.5 * z_nvc - self.bw_kappa * bw_s - self.bw_gamma * (bw_f - 1.0))
         dbw_f = 0.001 * bw_s
-        dbw_v = (0.001 / 0.98) * (bw_f - np.power(fv, 1.0 / 0.32))
+        dbw_v = (0.001 / float(BW_STEPHAN["tau_o"])) * (bw_f - np.power(fv, 1.0 / float(BW_STEPHAN["alpha"])))
         dbw_q = (0.001 / float(BW_STEPHAN["tau_o"])) * (
             ff * (1.0 - np.power(1.0 - BW_E0, 1.0 / ff)) / BW_E0
             - np.power(fv, 1.0 / float(BW_STEPHAN["alpha"]) - 1.0) * bw_q
@@ -249,6 +250,12 @@ def filter_bold_bandpass(bold_tn: np.ndarray, tr_s: float = 2.0, flp: float = 0.
     b, a = signal.butter(2, [flp / (0.5 / tr_s), fhp / (0.5 / tr_s)], btype="band")
     det = signal.detrend(bold_tn, axis=0)
     if det.shape[0] < 18:
+        warnings.warn(
+            f"filter_bold_bandpass skipped 0.01-0.10 Hz bandpass (n_tr={det.shape[0]} < 18); "
+            "returning detrended z-scored BOLD instead.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         std = np.std(det, axis=0, keepdims=True)
         return np.where(std > 1e-12, (det - np.mean(det, axis=0, keepdims=True)) / np.maximum(std, 1e-12), 0.0)
     filt = signal.filtfilt(b, a, det, axis=0)
@@ -572,7 +579,8 @@ def _sweep_fmri_grid(sc: np.ndarray, emp_fc: np.ndarray, emp_fcd: np.ndarray, is
     for si, sval in enumerate(sec):
         for gi, gv in enumerate(gs):
             kw = dict(g_val=float(gv), lr=float(sval)) if is_hdmf else dict(g_val=float(gv), alpha=float(sval), with_plasticity=False)
-            r = run_hdmf_once(sc, sim_len_ms=48000.0, dt=1.0, tavg_period=2000.0, **kw)
+            # 56 s at TR=2.0 s gives 28 TRs -> 20 post-burn-in TRs (>= 18 so bandpass runs consistently).
+            r = run_hdmf_once(sc, sim_len_ms=56000.0, dt=1.0, tavg_period=2000.0, **kw)
             r_fc, ks, _, _ = _eval_fc_fcd(r["bold"], emp_fc, emp_fcd)
             fc_mat[si, gi], ks_mat[si, gi] = r_fc, ks
             f_pk, _ = _peak_freq_power(r["r_e"][8:], fs=0.5, max_hz=0.25)
@@ -628,20 +636,20 @@ def run_fig6_fmri_fit(data: Dict[str, np.ndarray]) -> Dict[str, object]:
 def run_supplemental_experiments(data: Dict[str, np.ndarray]) -> Dict[str, object]:
     """Supp. Figs. S1, S2, S4, S6, S8."""
     sc = data["sc"]
-    # S1: alternative target rates
-    s1 = {rho: run_hdmf_once(sc, g_val=2.5, lr=3.5, obj_rate=rho, sim_len_ms=10000.0, dt=0.4, tavg_period=40.0)
+    # S1: alternative target rates (LR=35, 20 s horizon, with_decay=True; exhibits oscillatory tracking & decay-balance lag)
+    s1 = {rho: run_hdmf_once(sc, g_val=2.5, lr=35.0, obj_rate=rho, sim_len_ms=20000.0, dt=0.4, tavg_period=40.0)
           for rho in (1.5, 5.0, 6.88)}
-    # S2: with vs without decay
-    s2_with = run_hdmf_once(sc, g_val=2.5, lr=3.5, with_decay=True, sim_len_ms=15000.0, dt=0.4, tavg_period=40.0)
-    s2_no = run_hdmf_once(sc, g_val=2.5, lr=3.5, with_decay=False, sim_len_ms=15000.0, dt=0.4, tavg_period=40.0)
+    # S2: with vs without decay (20 s horizon at LR=3.5)
+    s2_with = run_hdmf_once(sc, g_val=2.5, lr=3.5, with_decay=True, sim_len_ms=20000.0, dt=0.4, tavg_period=40.0)
+    s2_no = run_hdmf_once(sc, g_val=2.5, lr=3.5, with_decay=False, sim_len_ms=20000.0, dt=0.4, tavg_period=40.0)
     # S4: positive-mean OU dynamic gain comparing HDMF vs Static DMF under the same trajectory
     s4 = run_hdmf_once(
         sc, g_val=2.55, lr=35.0, d_rec=data["receptor_5ht2a"],
-        use_dyn_gain=True, wg_mean=0.25, sigma_wg=0.004, sim_len_ms=12000.0, dt=0.4, tavg_period=40.0, seed=42,
+        use_dyn_gain=True, wg_mean=0.25, sigma_wg=0.004, sim_len_ms=16000.0, dt=0.4, tavg_period=40.0, seed=42,
     )
     s4_sta = run_hdmf_once(
         sc, g_val=2.55, with_plasticity=False, d_rec=data["receptor_5ht2a"],
-        use_dyn_gain=True, wg_mean=0.25, sigma_wg=0.004, sim_len_ms=12000.0, dt=0.4, tavg_period=40.0, seed=42,
+        use_dyn_gain=True, wg_mean=0.25, sigma_wg=0.004, sim_len_ms=16000.0, dt=0.4, tavg_period=40.0, seed=42,
     )
     # S6: alternative 68-region connectome calibration
     conn68 = Connectivity.from_file("connectivity_68.zip"); conn68.configure()
@@ -649,10 +657,13 @@ def run_supplemental_experiments(data: Dict[str, np.ndarray]) -> Dict[str, objec
     w68 = 0.2 * (w68 / w68.max())
     lrs68, taus68 = np.logspace(0.0, 2.0, 10), np.logspace(3.0, 5.5, 10)
     mm68, _ = _sweep_grid_mismatch(w68, lrs68, taus68, np.array([1.0, 3.0, 5.0]))
-    # S8: heterogeneous target rates rho_i (use faster LR=35 and 20 s horizon with lower noise to reduce Jensen bias in reconstructed tavg rates)
+    # S8: heterogeneous target rates rho_i with decay disabled (with_decay=False).
+    # With decay enabled, dj_g = 0 produces a steady-state decay-balance offset
+    # r_e - obj_rate = J / (tau_j * lr * r_i * 1e-6) (~+0.92 Hz at LR=35, tau_j=9.3 s, J=1.5, r_i=5 Hz),
+    # NOT Jensen bias; disabling decay eliminates that offset so achieved rates track rho_i.
     rng = np.random.default_rng(12)
     rho_vec = np.clip(3.44 + rng.normal(0.0, 0.8, size=sc.shape[0]), 1.5, 6.0)
-    s8_ns = build_hdmf_mosaic(sc, g_val=2.0, lr=35.0, obj_rate=rho_vec, with_decay=True, dt=0.4, tavg_period=40.0, seed=42)
+    s8_ns = build_hdmf_mosaic(sc, g_val=2.0, lr=35.0, obj_rate=rho_vec, with_decay=False, dt=0.4, tavg_period=40.0, seed=42)
     s8_ns.subnets[0].scheme = _hdmf_scheme(dt=0.4, sigma=0.003, seed=42)
     s8_sim = Simulator(nets=s8_ns, simulation_length=20000.0, backend="cpp").configure()
     j_init_s8 = 0.75 * 2.0 * sc.sum(axis=1) + 1.0
@@ -990,7 +1001,7 @@ def plot_supplemental_figs(supp: Dict[str, object]) -> plt.Figure:
     ax2.set_ylabel(r"$w_{\mathrm{gain}}(t)$", color="#d95f02", fontsize=8)
     ax.set_title("S4  Dynamic OU Neuromodulation"); ax.set_xlabel("Time (s)")
     h1, l1 = ax.get_legend_handles_labels(); h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, fontsize=6.5, frameon=True, facecolor="white", framealpha=0.88, loc="center right", bbox_to_anchor=(0.98, 0.52))
+    ax.legend(h1 + h2, l1 + l2, loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=2, fontsize=6.5, frameon=True, facecolor="white", framealpha=0.95)
 
     ax = axes[1, 0]
     im = ax.pcolormesh(supp["lrs68"], supp["taus68"], supp["mm68"], cmap="seismic", vmin=-100, vmax=100, shading="auto")
@@ -1009,7 +1020,7 @@ def plot_supplemental_figs(supp: Dict[str, object]) -> plt.Figure:
     lims = [1.0, 6.5]
     ax.plot(lims, lims, "k--", lw=1.0)
     ax.set_xlabel(r"Target $\rho_i$ (Hz)"); ax.set_ylabel(r"Achieved $r_i^{(E)}$ (Hz)")
-    ax.set_title(r"S8  Heterogeneous Targets $\rho_i$")
+    ax.set_title(r"S8  Heterogeneous Targets $\rho_i$ (no decay)")
 
     axes[1, 2].axis("off")
     axes[1, 2].text(0.5, 0.5, "Supp. Fig. S5 (LSD fMRI)\nEmpirical LSD fMRI cohort\nis not publicly released in\nfastHDMF-code.",

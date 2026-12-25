@@ -30,7 +30,7 @@
 # | **Whole-brain models** | MPR, RWW, Epileptor/VEP, JR, WC, SL | **`MontbrioPazoRoxin`** (`dt=0.02` ms for stability), **`ReducedWongWang`**, **`Epileptor2D`** |
 # | **Simulation length** | MPR `150 s` BOLD (eLife Fig. 7) | MPR **`800 ms`** raw rate (`750 ms` post-burn-in = **200× shorter**, no BOLD) |
 # | **Simulation backend** | C++ / CuPy / PyTorch / Numba | Native **`tvb.simulator.backend` Vulkan GPU (`vulkan:0`)** vs CPU OpenMP |
-# | **Feature taxonomy** | Spectral, temporal, connectivity, statistical | **`tvb.inference.FeaturePipeline`** (`mean`, `std`, `max`, `average_power`, `fc_summary`) |
+# | **Feature taxonomy** | Spectral, temporal, connectivity, statistical | **`tvb.inference.FeaturePipeline`** (`mean`, `std`, `max`, `average_power`, `fc_summary`; MPR compressed from 341 raw → 19 log-scaled coupling-informative features) |
 # | **Density estimators** | `sbi` PyTorch `MAF` / `NSF` | Pure-NumPy/C++ **`tvb.inference.NPE`** (`MAF` & `NSF`, `ensemble_size=3, epochs=45`) |
 # | **Calibration diagnostics** | Posterior shrinkage, z-score, SBC | **`evaluate_calibration`** (`mean_abs_z`, `mean_z_bias`, `hpd_at(0.9)`), **`sbc_ranks`** |
 # | **Connectome & data** | 84–90 ROI AAL/HCP cohort templates | Bundled **`data/hcp_84_connectome.npz`** (84 ROIs) |
@@ -139,10 +139,10 @@ plt.show()
 #   report `mean(|z|)` consistently alongside `PosteriorCalibrationReport.mean_abs_z`, `mean_z_bias`, and `hpd_at(0.9)`.
 #   Previously, plot titles reported `|mean(z)|`, allowing opposite-signed biases to cancel artificially.
 # - **Reduced MPR divergence via `dt = 0.02 ms`**: Lowering MPR's integration step from `0.1 ms` to `0.02 ms` cuts
-#   `SimulationBank.invalid_rate` sharply compared with the prior `~9%` truncation (reported explicitly per batch above).
+#   `SimulationBank.invalid_rate` modestly (from `~9%` to `~6.1–7.0%`, reported explicitly per batch above).
 # - **Honest calibration & identifiability limits**: At this compact simulation budget (`3,000` train sims, `epochs=45`),
-#   `HPD90` coverage can sit below nominal `0.90` and `min KS p` can indicate residual miscalibration (especially for
-#   `MPR` bimodality and `Epileptor2D` coupling `G`, which remains weakly identifiable under short sub-threshold rollouts).
+#   `HPD90` coverage shows mild over-coverage (`0.93–0.97` vs. nominal `0.90`) while `min KS p` indicates residual
+#   miscalibration (`0.00` on `MPR_NSF` and `Epileptor2D`, where coupling `G` remains weakly identifiable under short sub-threshold rollouts).
 # - **200× duration gap vs. eLife Fig. 7**: Our MPR rollout simulates `750 ms` post-burn-in raw firing rate rather than
 #   `150 s` hemodynamic BOLD, explaining why FC/FCD matrices lack empirical slow-BOLD block structure. Panel E uses an
 #   explicitly labeled analytic steady-state proxy for the 12 group excitabilities.

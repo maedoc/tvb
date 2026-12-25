@@ -103,7 +103,7 @@ struct TrainConfig {
   std::vector<int> hidden_dims;  // empty => keep estimator's configured dims
   /// Maximum number of training epochs.
   int n_epochs = 200;
-  /// Minibatch size.
+  /// Minibatch size (`>= 1`).
   int batch_size = 256;
   /// Adam learning rate.
   double learning_rate = 1e-3;
@@ -547,6 +547,9 @@ inline TrainHistory fit_estimator_loop(Est &est, const T *theta, const T *x,
   if (cfg.weight_decay < 0.0 || !std::isfinite(cfg.weight_decay)) {
     throw std::invalid_argument("CDE::fit: weight_decay must be >= 0");
   }
+  if (cfg.batch_size <= 0) {
+    throw std::invalid_argument("CDE::fit: batch_size must be >= 1");
+  }
 
   const int D = est.param_dim();
   // Filter non-finite rows.
@@ -654,8 +657,7 @@ inline TrainHistory fit_estimator_loop(Est &est, const T *theta, const T *x,
     v_ptrs[ti] = v_bufs[ti].data();
   }
 
-  const int64_t bs =
-      (cfg.batch_size <= 0 || cfg.batch_size >= n_train) ? n_train : cfg.batch_size;
+  const int64_t bs = (cfg.batch_size >= n_train) ? n_train : cfg.batch_size;
   const bool full_batch = (bs == n_train);
 
   std::vector<int64_t> order(static_cast<size_t>(n_train));

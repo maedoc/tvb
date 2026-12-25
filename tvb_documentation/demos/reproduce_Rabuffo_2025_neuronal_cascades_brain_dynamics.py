@@ -39,7 +39,7 @@
 # | Aspect | Rabuffo et al. (eLife 104249) | This Demo |
 # |---|---|---|
 # | Biophysical params (Table 1) | Exact $C_m, \tau_n, g_{\mathrm{Na/K/Cl}}, \rho, \gamma, \omega_i, \varepsilon$ | Exact Table 1 values (units are physiological `mM`; eLife Table 1 prints `mmol/m³` as a typo) |
-# | Parabola coeffs $(R_\pm, c_\pm, V^\star)$ | `elife-104249-supp1.docx` (not in cached XML) | Fit directly from Table 1 cubic nullcline; curvatures scaled $\times 0.1$ ($R_-=0.039, R_+=-0.088$) |
+# | Parabola coeffs $(R_\pm, c_\pm, V^\star)$ | `elife-104249-supp1.docx` (not in cached XML) | Fit directly from Table 1 cubic nullcline; curvatures scaled $\times 0.1$ ($R_-=0.039, R_+=-0.088$) with explicit `r2_scale=0.1` canceling the $10\times$ $(\pi/R_-)^2$ inflation |
 # | Single-neuron / MF durations | Multi-second / minutes | 400–800 ms (fast demo runtime, preserves spiking/bursting & slow $K^+$ drift) |
 # | Excitability $\bar{\eta}$ | Per-figure `supp1.docx` | $\bar{\eta} = -100$ so $K_{\mathrm{bath}}=5.5$ mM is quiescent and $15.5$ mM bursts |
 # | 6-node network (Fig. 6) | Random weights, node D pathological, $G=0$ vs $100$ | Symmetric 6-node SC, node D at $15.5$ mM, $G=0$ vs $G=1.0$ in TVB `mosaic` C++ (`dt=0.02 ms`, `ic_V=-60 mV`) |
@@ -98,7 +98,7 @@ print(f"IonExchangeMFExpr state_vars={mf_model.state_variables} | ExprVm parity 
 # %% [markdown]
 # ## 3. Single-Mass Regimes Across $[K^+]_{\mathrm{bath}}$ & 2D `backend.sweep` (Figs. 3 & 5)
 #
-# We compare mean-field traces at $K_{\mathrm{bath}} \in \{5.5, 9.5, 15.5, 22.0\}$ mM via TVB's C++ `mosaic.Simulator` (where pathological `15.5 mM` bursts strongly near `~150 Hz` and high `22.0 mM` slows down toward `~90 Hz`), compute Welch PSDs with `tvb.analyzers.spectral`, and execute a parallel 2D `backend.sweep` across $(K_{\mathrm{bath}}, \bar{\eta})$ with bath-matched initial $[K^+]_g(0) = \max(K_{\mathrm{bath}} - 4.8, 0)$. Along $\bar{\eta} = -100$ (used in Section 4), increasing $K_{\mathrm{bath}}$ cleanly transitions the population from quiescent ($\le 9$ mM) to high-amplitude spontaneous bursting ($\ge 12$ mM); at stronger drive $\bar{\eta} = -90$, a narrow quiescent/bistable pocket appears near $K_{\mathrm{bath}} = 9$ mM under the fixed initial state $V_0 = -60$ mV.
+# We compare mean-field traces at $K_{\mathrm{bath}} \in \{5.5, 9.5, 15.5, 22.0\}$ mM via TVB's C++ `mosaic.Simulator` (using `r2_scale=0.1` so the `-R_pm (π/R_-)^2 r^2` damping matches the unscaled Eq. (38) coefficients `25.3` / `57.0` rather than `10×`-inflated `253.2` / `569.8`; pathological `15.5 mM` bursts strongly while `22.0 mM` enters depolarization block near `-26 mV`, matching the single neuron Eq. (1) at `-30.5 mV`), compute Welch PSDs with `tvb.analyzers.spectral`, and execute a parallel 2D `backend.sweep` across $(K_{\mathrm{bath}}, \bar{\eta})$ with bath-matched initial $[K^+]_g(0) = \max(K_{\mathrm{bath}} - 4.8, 0)$. Along $\bar{\eta} = -100$ (used in Section 4), increasing $K_{\mathrm{bath}}$ transitions the population from quiescent ($\le 9$ mM) to spontaneous bursting (`15.5–19 mM`) before entering depolarization block at `22 mM`.
 
 # %%
 mf_traces = {}

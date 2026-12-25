@@ -37,6 +37,7 @@ from six import string_types
 from tvb.basic.logger.builder import get_logger
 from tvb.datatypes.time_series import TimeSeries
 from tvb.simulator.plot.base_plotter import BasePlotter
+from tvb.simulator.plot.config import CONFIGURED
 from tvb.simulator.plot.timeseries_interactive import TimeSeriesInteractivePlotter
 from tvb.simulator.plot.power_spectra_interactive import PowerSpectraInteractive
 from tvb.simulator.plot.utils import ensure_string, generate_region_labels, ensure_list, isequal_string, \
@@ -45,11 +46,21 @@ from tvb.simulator.plot.utils import ensure_string, generate_region_labels, ensu
 LOGGER = get_logger(__name__)
 
 
+def _interactive_backends():
+    backends_mod = getattr(matplotlib, "backends", None)
+    registry = getattr(backends_mod, "backend_registry", None)
+    backend_filter = getattr(backends_mod, "BackendFilter", None)
+    if registry is not None and backend_filter is not None:
+        return {b.lower() for b in registry.list_builtin(backend_filter.INTERACTIVE)}
+    rcsetup = getattr(matplotlib, "rcsetup", None)
+    return {b.lower() for b in getattr(rcsetup, "interactive_bk", ())}
+
+
 def assert_time(time, n_times, time_unit="ms", logger=None):
-    if time_unit.find("ms"):
-        dt = 0.001
-    else:
+    if "ms" in str(time_unit).lower():
         dt = 1.0
+    else:
+        dt = 0.001
     try:
         time = numpy.array(time).flatten()
         n_time = len(time)
@@ -82,12 +93,12 @@ class TimeSeriesPlotter(BasePlotter):
     tick_font_size = 12
     print_ts_indices = True
 
-    def __init__(self, config=None):
+    def __init__(self, config=CONFIGURED):
         super(TimeSeriesPlotter, self).__init__(config)
         self.interactive_plotter = None
         self.print_ts_indices = self.print_regions_indices
         self.HighlightingDataCursor = lambda *args, **kwargs: None
-        if matplotlib.get_backend() in matplotlib.rcsetup.interactive_bk and self.config.MOUSE_HOOVER:
+        if matplotlib.get_backend().lower() in _interactive_backends() and self.config.MOUSE_HOOVER:
             try:
                 from mpldatacursor import HighlightingDataCursor
                 self.HighlightingDataCursor = HighlightingDataCursor
@@ -106,6 +117,7 @@ class TimeSeriesPlotter(BasePlotter):
     def _ts_plot(self, time, n_vars, nTS, n_times, time_unit, subplots, offset=0.0, data_lims=[]):
 
         time_unit = ensure_string(time_unit)
+        time = assert_time(time, n_times, time_unit, self.logger)
         data_fun = lambda data, time, icol: (data[icol], time, icol)
 
         def plot_ts(x, iTS, colors, labels):
@@ -329,7 +341,7 @@ class TimeSeriesPlotter(BasePlotter):
             colors[special_idx] = \
                 numpy.array([numpy.array([1.0, 0, 0, 1.0]) for _ in range(n_special_idx)]).reshape((n_special_idx, 4))
         else:
-            cmap = matplotlib.cm.get_cmap('jet')
+            cmap = matplotlib.colormaps['jet']
             colors = numpy.array([cmap(0.5 * iTS / nTS) for iTS in range(nTS)])
             colors[special_idx] = \
                 numpy.array([cmap(1.0 - 0.25 * iTS / nTS) for iTS in range(n_special_idx)]).reshape((n_special_idx, 4))
@@ -444,11 +456,11 @@ class TimeSeriesPlotter(BasePlotter):
         elif isinstance(time_series, numpy.ndarray):
             self.plot_tvb_time_series_interactive(TimeSeries(data=time_series), first_n, **kwargs)
         elif isinstance(time_series, (list, tuple)):
-            self.plot_tvb_time_series_interactive(TimeSeries(data=TimeSeries(data=numpy.stack(time_series, axis=1))),
+            self.plot_tvb_time_series_interactive(TimeSeries(data=numpy.stack(time_series, axis=1)),
                                                   first_n, **kwargs)
         elif isinstance(time_series, dict):
-            ts = numpy.stack(time_series.values(), axis=1)
-            time_series = TimeSeries(data=ts, labels_dimensions={"State Variable": time_series.keys()})
+            ts = numpy.stack(list(time_series.values()), axis=1)
+            time_series = TimeSeries(data=ts, labels_dimensions={"State Variable": list(time_series.keys())})
             self.plot_tvb_time_series_interactive(time_series, first_n, **kwargs)
         else:
             raise_value_error("Input time_series: %s \n" "is not on of one of the following types: [TimeSeries "
@@ -460,10 +472,11 @@ class TimeSeriesPlotter(BasePlotter):
         interactive_plotters = PowerSpectraInteractive(time_series=time_series, **spectral_props)
         interactive_plotters.configure()
         block = kwargs.pop("block", True)
-        interactive_plotters.show(blocl=block, **kwargs)
+        interactive_plotters.show(block=block, **kwargs)
 
     def plot_power_spectra_interactive(self, time_series, spectral_props, **kwargs):
-        self.plot_tvb_power_spectra_interactive(self, time_series._tvb, spectral_props, **kwargs)
+        tvb_ts = time_series._tvb if hasattr(time_series, "_tvb") else time_series
+        self.plot_tvb_power_spectra_interactive(tvb_ts, spectral_props, **kwargs)
 
     # TODO: refactor to not have the plot commands here
     def _plot_ts_spectral_analysis_raster(self, data, time=None, var_label="", time_unit="ms",
@@ -511,7 +524,7 @@ class TimeSeriesPlotter(BasePlotter):
                                                       freq=freq,
                                                       mode=mode,
                                                       nfft=spectral_options.get("nfft"),
-                                                      window=spectral_options.get("window", 'hanning'),
+                                                      window=spectral_options.get("window", 'hann'),
                                                       nperseg=spectral_options.get("nperseg", int(numpy.round(fs / 4))),
                                                       detrend=spectral_options.get("detrend", 'constant'),
                                                       noverlap=spectral_options.get("noverlap"),
@@ -522,19 +535,18 @@ class TimeSeriesPlotter(BasePlotter):
         if nS > 2:
             figsize = self.config.VERY_LARGE_SIZE
         if len(var_label):
-            title += ": " % var_label
+            title += ": %s" % var_label
         fig = pyplot.figure(title, figsize=figsize)
         fig.suptitle(title)
         gs = gridspec.GridSpec(nS, 23)
         ax = numpy.empty((nS, 2), dtype="O")
         img = numpy.empty((nS,), dtype="O")
         line = numpy.empty((nS,), dtype="O")
-        for iS in range(nS, -1, -1):
+        for iS in range(nS - 1, -1, -1):
             if iS < nS - 1:
-                ax[iS, 0] = pyplot.subplot(gs[iS, :20], sharex=ax[iS, 0])
-                ax[iS, 1] = pyplot.subplot(gs[iS, 20:22], sharex=ax[iS, 1], sharey=ax[iS, 0])
+                ax[iS, 0] = pyplot.subplot(gs[iS, :20], sharex=ax[nS - 1, 0])
+                ax[iS, 1] = pyplot.subplot(gs[iS, 20:22], sharex=ax[nS - 1, 1], sharey=ax[iS, 0])
             else:
-                # TODO: find and correct bug here
                 ax[iS, 0] = pyplot.subplot(gs[iS, :20])
                 ax[iS, 1] = pyplot.subplot(gs[iS, 20:22], sharey=ax[iS, 0])
             img[iS] = ax[iS, 0].imshow(numpy.squeeze(stf[:, :, iS]).T, cmap=pyplot.set_cmap('jet'),

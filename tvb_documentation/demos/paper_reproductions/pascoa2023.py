@@ -78,7 +78,9 @@ WilsonCowanHomeoExpr = models.ExprModel.from_equations(
     voi=("rE", "rI", "cEI"),
     doc=(
         "Wilson-Cowan cortical model with local inhibitory synaptic scaling (E-I homeostasis), "
-        "Eqs. (1)-(3) of Páscoa dos Santos et al. (2023, PLOS Comp Biol 19:e1011279)."
+        "Eqs. (1)-(3) of Páscoa dos Santos et al. (2023, PLOS Comp Biol 19:e1011279). "
+        "Note: HeunStochastic applies TVB Additive noise outside F(...) on (rE, rI), "
+        "whereas paper Eq. (1) places xi(t) inside F[... + xi(t)]."
     ),
 )
 
@@ -143,6 +145,7 @@ def build_wc_homeo_mosaic(
     if noise_std > 0.0:
         # TVB Additive uses g(x) = sqrt(2 * nsig) => nsig = 0.5 * noise_std^2
         # Paper variance 0.01 (noise_std=0.1) maps to nsig = 0.005.
+        # Note: applied outside sigmoid F(...) on rE, rI rather than inside F[... + xi(t)] (Eq. 1).
         d_var = 0.5 * (noise_std ** 2)
         nsig = np.array([d_var, d_var, 0.0])[:, None, None]
         scheme = integrators.HeunStochastic(
@@ -329,7 +332,7 @@ def fit_exp_decay(dists: np.ndarray, delta_cei_pct: np.ndarray) -> Tuple[np.ndar
             dists,
             y,
             p0=[p0_a, 0.03],
-            bounds=([-np.inf, 0.0], [np.inf, 1.0]),
+            bounds=([-np.inf, 0.0], [np.inf, 0.15]),
             maxfev=4000,
         )
         pred = popt[0] * np.exp(-popt[1] * dists)
@@ -349,15 +352,21 @@ def plot_fig2_sweep(
     fc_t0: np.ndarray,
 ) -> plt.Figure:
     """Fig. 2: (C, rho) parameter exploration of synchrony, metastability, criticality, and T0 FC."""
-    ext = [c_vals[0], c_vals[-1], rho_vals[0], rho_vals[-1]]
     fig, axes = plt.subplots(1, 4, figsize=(14.4, 3.6))
     specs = (
         (sync_grid, "viridis", "A  Synchrony (mean R)"),
         (meta_grid, "plasma", "B  Metastability (std R)"),
         (kappa_grid, "coolwarm", r"C  Criticality $\kappa$"),
     )
+    c_labels = [f"{v:g}" if abs(v - round(v, 1)) > 1e-6 else f"{v:.1f}" for v in c_vals]
+    rho_labels = [f"{v:.2f}" for v in rho_vals]
     for ax, mat, cmap, title in zip(axes[:3], [s[0] for s in specs], [s[1] for s in specs], [s[2] for s in specs]):
-        im = ax.imshow(mat, origin="lower", aspect="auto", cmap=cmap, extent=ext)
+        # Use categorical ticks so non-uniform c_vals=[1.5, 4.07, 7.0] align with pixel centers.
+        im = ax.imshow(mat, origin="lower", aspect="auto", cmap=cmap)
+        ax.set_xticks(range(len(c_vals)))
+        ax.set_xticklabels(c_labels)
+        ax.set_yticks(range(len(rho_vals)))
+        ax.set_yticklabels(rho_labels)
         ax.set_xlabel("Global coupling C"); ax.set_ylabel(r"Target rate $\rho$")
         ax.set_title(title, fontweight="bold", fontsize=9.5)
         fig.colorbar(im, ax=ax, shrink=0.82)
@@ -445,12 +454,17 @@ def plot_fig5_6_excitability(
         order = np.argsort(dists)
         curve, r2 = fit_exp_decay(dists, d_cei)
         axes[0].scatter(dists, d_cei, s=16, color=col, alpha=0.55)
-        axes[0].plot(dists[order], curve[order], color=col, lw=1.6, label=f"{res['name']} (R²={r2:.2f})")
+        if r2 >= 0.20:
+            axes[0].plot(dists[order], curve[order], color=col, lw=1.6, label=f"{res['name']} (R²={r2:.2f})")
+        else:
+            axes[0].plot([], [], "o", color=col, ms=4, alpha=0.7, label=f"{res['name']} (no fit, R²={r2:.2f})")
         axes[1].scatter(sc[mask, idx], d_cei, s=18, color=col, alpha=0.65, label=res["name"])
     axes[0].axhline(0, color="#888", ls="--", lw=0.8)
+    axes[0].set_ylim(-44.0, 13.5)
     axes[0].set_xlabel("Euclidean distance to lesion (mm)"); axes[0].set_ylabel(r"$\Delta c_{EI}$ (%)")
     axes[0].set_title("A  Excitability vs Lesion Distance", fontweight="bold", fontsize=9.5)
-    axes[0].legend(fontsize=7.2, frameon=False, loc="lower right"); axes[0].grid(alpha=0.2)
+    axes[0].legend(fontsize=6.4, frameon=True, framealpha=0.92, edgecolor="#d1d5db", loc="lower right", handletextpad=0.35)
+    axes[0].grid(alpha=0.2)
 
     axes[1].axhline(0, color="#888", ls="--", lw=0.8)
     axes[1].set_xlabel(r"Structural weight $W_{ij}$ to lesion"); axes[1].set_ylabel(r"$\Delta c_{EI}$ (%)")

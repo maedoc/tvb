@@ -31,6 +31,12 @@
 # $$\dot{\tau}_i = r\, f_d(\tau_i) - \lambda_A M_i\, f_m(\tau_i), \qquad
 # \dot{r} = r\,\lambda_H(\bar{\tau}_{\text{nom}} - \langle\tau\rangle).$$
 #
+# > **Kernel Substitution Disclosure**: Paper Eqs. (7)–(8) and (19)–(20) define the OL transient as a
+# > difference of two exponentials $R(t) = (2/\tau_G) e^{-t/\tau_G}(1 - e^{-t/\tau_G})$ ($a_g = 2/\tau_G,
+# > b_g = 1/\tau_G, c_g = 2/\tau_G^2$, peak at $\tau_G \ln 2$). This demo instead integrates a **critically
+# > damped alpha kernel** $G(t) = (q_a/\tau_g^2)\,t\,e^{-t/\tau_g}$ ($a_g = b_g = 1/\tau_g$, peak at $\tau_g$)
+# > for a compact Jordan-block exact propagator (leaving helper `omp_release_coeffs()` unused).
+# >
 # > **TVB Architectural Note (Fixed-Delay Ring Buffer)**: Stock TVB `Simulator` compiles axonal
 # > conduction delays into a fixed integer-step history ring buffer (`Connectivity.tract_lengths / speed / dt`)
 # > at `configure()` time. To represent adaptive conduction-delay plasticity cleanly without modifying TVB
@@ -40,14 +46,14 @@
 # ## Paper vs. Demo Scope
 # | Aspect | Pajevic et al. (2023) | This Demo |
 # |---|---|---|
-# | Plasticity equations | `omp1` passive OL-feedback ODEs | **Clean-room Python `omp1` implementation** matching `DefaultValues.txt` |
-# | Delay convergence | Correlated bundle (Fig. 2, `nax=10, nol=5`) | 36 epochs × 10 s showing $\sigma_\tau$ collapse |
-# | Selective sync | Mixed correlated/uncorrelated bundle (Fig. 3) | 5 correlated + 5 uncorrelated axons |
-# | Robustness sweep | $\tau_g$ × jitter sweep (Fig. 4) | 4×4 $\tau_g \times \sigma_{\text{jit}}$ ratio heatmap |
+# | Plasticity equations | `omp1` passive OL-feedback ODEs (two-exp kernel, Eqs. 7–8/19–20) | **Clean-room Python `omp1` implementation** matching `DefaultValues.txt` (critically damped alpha kernel substitution; see note above) |
+# | Delay convergence | Correlated bundle (*eLife* Fig. 3, `nax=10, nol=5`) | 36 epochs × 10 s showing $\sigma_\tau$ collapse (`cf. Fig. 3`) |
+# | Selective sync | Mixed correlated/uncorrelated bundle (*eLife* Fig. 4) | 5 correlated + 5 uncorrelated axons (`cf. Fig. 4`) |
+# | Robustness sweep | $\tau_g$ × jitter sweep (cf. *eLife* Fig. 3E) | Custom 4×4 $\tau_g \times \sigma_{\text{jit}}$ ratio heatmap |
 # | Network synchrony | Spike-train arrival spread $\sigma_\tau$ | **TVB `Kuramoto`** + epoch-updated `Connectivity.tract_lengths` + `metric_kuramoto_index` |
 
 # %% [markdown]
-# ## 1. Correlated & Selective Synchronization (Figs. 2–3)
+# ## 1. Correlated & Selective Synchronization (cf. *eLife* Figs. 3–4)
 #
 # We load the published default parameters from `pajevic/OMPmodel` (`DefaultValues.txt`), then simulate
 # (a) 10 correlated axons myelinated by 5 chained OLs (`taug=30 ms`, `jitter=1 ms`), and
@@ -83,20 +89,20 @@ mixed_res = p23.run_omp_experiment(
 )
 
 print(
-    f"Fig. 2 (correlated n=10): σ_τ {corr_res['spread_all'][0]:.2f} → {corr_res['spread_all'][-1]:.2f} ms "
+    f"cf. Fig. 3 (correlated n=10): σ_τ {corr_res['spread_all'][0]:.2f} → {corr_res['spread_all'][-1]:.2f} ms "
     f"({100.0 * (1.0 - corr_res['spread_all'][-1] / corr_res['spread_all'][0]):.1f}% reduction; "
-    f"mean delay {corr_res['delays_ms'][0].mean():.1f} → {corr_res['delays_ms'][-1].mean():.1f} ms "
-    "due to mild lamh overshoot above taunom=50 ms)"
+    f"mean delay {corr_res['delays_ms'][0].mean():.1f} → {corr_res['delays_ms'][-1].mean():.1f} ms, "
+    "transient undershoot below taunom=50 ms gradually recovering under lamh homeostasis)"
 )
 print(
-    f"Fig. 3 (mixed 5+5, single seed): corr σ_τ {mixed_res['spread_corr'][0]:.2f} → {mixed_res['spread_corr'][-1]:.2f} ms "
+    f"cf. Fig. 4 (mixed 5+5, single seed): corr σ_τ {mixed_res['spread_corr'][0]:.2f} → {mixed_res['spread_corr'][-1]:.2f} ms "
     f"| uncorr σ_τ {mixed_res['spread_uncorr'][0]:.2f} → {mixed_res['spread_uncorr'][-1]:.2f} ms"
 )
 fig_1 = p23.plot_omp_sync_and_selective(corr_res, mixed_res)
 plt.show()
 
 # %% [markdown]
-# ## 2. Parameter Robustness Sweep (Fig. 4) & TVB `Kuramoto` Epoch-Based Adaptive Delays
+# ## 2. Custom Robustness Sweep (cf. *eLife* Fig. 3E) & TVB `Kuramoto` Epoch-Based Adaptive Delays
 #
 # We sweep the oligodendrocyte transient response constant $\tau_g \in [10, 20, 30, 50]\text{ ms}$
 # and input jitter $\sigma_{\text{jit}} \in [1, 3, 5, 10]\text{ ms}$, then embed the evolving axonal
@@ -111,7 +117,7 @@ from tvb.simulator import coupling, integrators, models, monitors, simulator
 taug_vals = np.array([10.0, 20.0, 30.0, 50.0])
 jitter_vals = np.array([1.0, 3.0, 5.0, 10.0])
 sw_res = p23.sweep_omp_robustness(taug_vals, jitter_vals, seed=42)
-print(f"Fig. 4 sweep: min ratio={sw_res['spread_ratio'].min():.2f}, max ratio={sw_res['spread_ratio'].max():.2f}")
+print(f"Custom tau_g x jitter sweep (cf. Fig. 3E): min ratio={sw_res['spread_ratio'].min():.2f}, max ratio={sw_res['spread_ratio'].max():.2f}")
 
 # Epoch-based TVB Kuramoto wrapper updating Connectivity.tract_lengths = delays * speed.
 # Note: symmetrized pairwise delays 0.5*(τ_i + τ_j) scale delay std by 1/√2 relative to
