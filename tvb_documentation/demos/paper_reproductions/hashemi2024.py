@@ -19,6 +19,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.gridspec import GridSpec
 
+from tvb.analyzers import fcd as fcd_mod
 from tvb.inference import (
     NPE,
     BoxUniform,
@@ -109,28 +110,14 @@ def summarize_disorder_lesions(data: dict[str, Any]) -> dict[str, float]:
 
 
 def _compute_fc(ts_tn: np.ndarray) -> np.ndarray:
-    c = ts_tn - ts_tn.mean(axis=0, keepdims=True)
-    z = c / (c.std(axis=0, keepdims=True) + 1e-8)
-    fc = (z.T @ z) / max(ts_tn.shape[0], 1)
-    np.fill_diagonal(fc, 1.0)
-    return np.clip(fc, -1.0, 1.0)
+    return fcd_mod.compute_fc(ts_tn)
 
 
 def _compute_fcd(ts_tn: np.ndarray, win: int = 24, step: int = 4) -> np.ndarray:
-    n_t, n_n = ts_tn.shape
-    iu = np.triu_indices(n_n, 1)
-    vecs = []
-    for start in range(0, max(n_t - win + 1, 1), step):
-        seg = ts_tn[start : start + win]
-        if seg.shape[0] < 4:
-            break
-        v = _compute_fc(seg)[iu]
-        vecs.append(v - v.mean())
-    if len(vecs) < 2:
-        return np.eye(2)
-    m = np.stack(vecs, axis=0)
-    m /= np.linalg.norm(m, axis=1, keepdims=True) + 1e-8
-    return np.clip(m @ m.T, -1.0, 1.0)
+    fcd_mat, _ = fcd_mod.compute_sw_fcd(ts_tn, window_size=win, window_step=step)
+    if fcd_mat.shape[0] < 2:
+        return np.eye(2, dtype=np.float64)
+    return fcd_mat
 
 
 def _build_mpr_net(

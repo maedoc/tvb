@@ -155,6 +155,7 @@ uint32_t feature_code_from_name(const std::string &fn) {
       {"fc_summary", 27u},
       {"fc_sc_corr", 28u},
       {"fcd_summary", 29u},
+      {"fc_eigenspectrum", 30u},
   };
   const auto it = kCodeTable.find(fn);
   return (it != kCodeTable.end()) ? it->second : 0xFFFFFFFFu;
@@ -1026,10 +1027,11 @@ void build_feature_slot_entries(const CompiledMonitor &fm,
     meta.fi = static_cast<uint32_t>(fi);
     meta.fc = feature_code_from_name(fn);
     const bool is_welch_code = (meta.fc >= 21u && meta.fc <= 24u);
-    // fc_summary GPU kernel limits spatial dimension to 128 nodes.
-    const bool is_fc_summary_ok = (meta.fc != 27u) || (fm.n_space <= 128);
+    // fc_summary & fc_eigenspectrum GPU Jacobi kernels limit spatial dimension to 128 nodes.
+    const bool is_fc_jacobi_ok =
+        (meta.fc != 27u && meta.fc != 30u) || (fm.n_space <= 128);
     meta.on_gpu = gpu_common_params_ok &&
-                  (!is_welch_code || gpu_welch_params_ok) && is_fc_summary_ok &&
+                  (!is_welch_code || gpu_welch_params_ok) && is_fc_jacobi_ok &&
                   sweep_detail::is_vulkan_gpu_feature(fn) &&
                   (meta.fc != 0xFFFFFFFFu);
     if (!meta.on_gpu) {
@@ -1076,7 +1078,7 @@ void build_feature_slot_entries(const CompiledMonitor &fm,
         fsl.order_mask |= (1u << (meta.fc - 16u));
       } else if (meta.fc <= 24u) {
         fsl.has_welch = true;
-      } else if (meta.fc <= 28u) {
+      } else if (meta.fc <= 28u || meta.fc == 30u) {
         fsl.has_fc = true;
         fsl.fc_fcd_flags_mask |= (1u << (meta.fc - 25u));
       } else if (meta.fc == 29u) {
@@ -1142,7 +1144,9 @@ void pack_fc_fcd_static(const SweepConfig &cfg, FeatSlotLayout &fsl,
   if (!fsl.has_fc && !fsl.has_fcd) return;
   const bool has_fc_sc_corr = ((fsl.fc_fcd_flags_mask & (1u << 3)) != 0u);
   const bool has_fc_summary = ((fsl.fc_fcd_flags_mask & (1u << 2)) != 0u);
-  const bool need_fc_tril_scratch = has_fc_summary || has_fc_sc_corr;
+  const bool has_fc_eig = ((fsl.fc_fcd_flags_mask & (1u << 5)) != 0u);
+  const bool need_fc_tril_scratch =
+      has_fc_summary || has_fc_sc_corr || has_fc_eig;
   if (has_fc_sc_corr && fsl.n_pairs > 0u &&
       cfg.feature_params.sc_tril.size() == static_cast<size_t>(fsl.n_pairs)) {
     // Align SC lower-triangle buffer to 2 words before pushing fp64 (u32x2) entries.
@@ -1174,7 +1178,7 @@ void pack_fc_fcd_static(const SweepConfig &cfg, FeatSlotLayout &fsl,
                          "fc_scratch tril"),
           "fc_scratch");
     }
-    if (has_fc_summary) {
+    if (has_fc_summary || has_fc_eig) {
       fc_str = checked_add_sz(
           fc_str,
           checked_mul_sz(checked_mul_sz(static_cast<size_t>(fsl.n_space),
@@ -4300,7 +4304,7 @@ struct SweepTapeRecorder {
           dispatch_core(49u, pc1, total_pairs);
           compute_barrier();
         }
-        if ((fsl.fc_fcd_flags_mask & ((1u << 2) | (1u << 3))) != 0u) {
+        if ((fsl.fc_fcd_flags_mask & ((1u << 2) | (1u << 3) | (1u << 5))) != 0u) {
           PushConstants pc2{};
           pc2.idx0 = static_cast<uint32_t>(slot);
           pc2.u0 = 2u;

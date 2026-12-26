@@ -1,16 +1,17 @@
 // @include "common/tvb_fp64.wgsl"
 // @include "common/tvb_arena.wgsl"
 
-// Feature shader 49: Functional Connectivity (FC) statistics (`feat_code 25..28`):
-//   25: fc_tril     (`(row, n_voi, n_pairs, n_out_modes)`)
-//   26: fc_fisher_z (`(row, n_voi, n_pairs, n_out_modes)`)
-//   27: fc_summary  (`[mean, std, skew, kurt, lam_max / N]` in `(row, 5, n_groups)`, N <= 128)
-//   28: fc_sc_corr  (`(row, n_groups)`)
+// Feature shader 49: Functional Connectivity (FC) statistics (`feat_code 25..28, 30`):
+//   25: fc_tril          (`(row, n_voi, n_pairs, n_out_modes)`)
+//   26: fc_fisher_z      (`(row, n_voi, n_pairs, n_out_modes)`)
+//   27: fc_summary       (`[mean, std, skew, kurt, lam_max / N]` in `(row, 5, n_groups)`, N <= 128)
+//   28: fc_sc_corr       (`(row, n_groups)`)
+//   30: fc_eigenspectrum (ascending eigenvalues in `(row, n_voi, n_space, n_modes)`, N <= 128)
 //
 // Dispatch phases via `pc.u0`:
 //   pc.u0 == 0u: 1 workgroup (64 threads) per `(row, group)` computes node mean[N], M2[N], nf_group
 //   pc.u0 == 1u: 1 thread per `(row, group, p)` computes Pearson r, writes fc_tril / fc_fisher_z / tril scratch
-//   pc.u0 == 2u: 1 workgroup (64 threads) per `(row, group)` computes fc_sc_corr and/or fc_summary
+//   pc.u0 == 2u: 1 workgroup (64 threads) per `(row, group)` computes fc_sc_corr, fc_summary, and/or fc_eigenspectrum
 
 var<workgroup> wg_cnt: array<u32, 64>;
 var<workgroup> wg_u32: array<u32, 64>;
@@ -133,7 +134,7 @@ fn main(
         out_fz_off = static_words[ent_base1 + ei * 4u + 1u];
       }
     }
-    let need_tril_scratch: bool = ((flags1 & ((1u << 2u) | (1u << 3u))) != 0u) && (mf_fc_scratch1 != 0xFFFFFFFFu);
+    let need_tril_scratch: bool = ((flags1 & ((1u << 2u) | (1u << 3u) | (1u << 5u))) != 0u) && (mf_fc_scratch1 != 0xFFFFFFFFu);
     let one_minus_shrink: fp64 = fp64_sub(FP64_ONE, shrink1);
     let total_pairs: u32 = total_grp1 * n_pairs1;
     let step_g: u32 = nwg.x * 64u;
@@ -221,6 +222,7 @@ fn main(
     var str0: u32 = 0u;
     var osum0: u32 = 0xFFFFFFFFu;
     var osc0: u32 = 0xFFFFFFFFu;
+    var oeig0: u32 = 0xFFFFFFFFu;
     if (fc_d0 != 0xFFFFFFFFu) {
       nv0 = static_words[fc_d0 + 0u];
       n0 = static_words[fc_d0 + 1u];
@@ -238,6 +240,8 @@ fn main(
               osum0 = static_words[eb0 + ei * 4u + 1u];
             } else if (fc == 28u) {
               osc0 = static_words[eb0 + ei * 4u + 1u];
+            } else if (fc == 30u) {
+              oeig0 = static_words[eb0 + ei * 4u + 1u];
             }
           }
         }
@@ -252,6 +256,7 @@ fn main(
     wg_hdr[12] = str0;
     wg_hdr[13] = osum0;
     wg_hdr[14] = osc0;
+    wg_hdr[15] = oeig0;
   }
 
   let n_series: u32 = workgroupUniformLoad(&wg_hdr[0]);
@@ -268,6 +273,7 @@ fn main(
   let fc_scratch_stride: u32 = workgroupUniformLoad(&wg_hdr[12]);
   let out_sum_off: u32 = workgroupUniformLoad(&wg_hdr[13]);
   let out_sc_off: u32 = workgroupUniformLoad(&wg_hdr[14]);
+  let out_eig_off: u32 = workgroupUniformLoad(&wg_hdr[15]);
 
   if (fc_desc == 0xFFFFFFFFu || ent_cnt == 0u || B_batch == 0u) {
     return;
@@ -377,10 +383,11 @@ fn main(
     return;
   }
 
-  // ---- Phase 2 (op == 2u): fc_sc_corr and/or fc_summary ----
+  // ---- Phase 2 (op == 2u): fc_sc_corr, fc_summary, and/or fc_eigenspectrum ----
   let do_sum: bool = (out_sum_off != 0xFFFFFFFFu);
   let do_sc: bool = (out_sc_off != 0xFFFFFFFFu);
-  if (!do_sum && !do_sc) {
+  let do_eig: bool = (out_eig_off != 0xFFFFFFFFu);
+  if (!do_sum && !do_sc && !do_eig) {
     return;
   }
 
@@ -393,6 +400,8 @@ fn main(
   for (var rg: u32 = wgid.x; rg < total_grp; rg += nwg.x) {
     let row: u32 = rg / n_groups;
     let g: u32 = rg - row * n_groups;
+    let v_g: u32 = g / n_modes;
+    let m_g: u32 = g - v_g * n_modes;
 
     if (N < 2u || n_pairs == 0u || w_len < 2u || mf_fc_scratch_off == 0xFFFFFFFFu) {
       if (do_sum && ltid < 5u) {
@@ -400,6 +409,11 @@ fn main(
       }
       if (do_sc && ltid == 0u) {
         out_store_fp64(out_sc_off + (row * n_groups + g) * 2u, nan_v);
+      }
+      if (do_eig) {
+        for (var i: u32 = ltid; i < N; i += 64u) {
+          out_store_fp64(out_eig_off + (((row * n_voi + v_g) * N + i) * n_modes + m_g) * 2u, nan_v);
+        }
       }
       workgroupBarrier();
       continue;
@@ -428,6 +442,11 @@ fn main(
       }
       if (do_sc && ltid == 0u) {
         out_store_fp64(out_sc_off + (row * n_groups + g) * 2u, nan_v);
+      }
+      if (do_eig) {
+        for (var i: u32 = ltid; i < N; i += 64u) {
+          out_store_fp64(out_eig_off + (((row * n_voi + v_g) * N + i) * n_modes + m_g) * 2u, nan_v);
+        }
       }
       workgroupBarrier();
       continue;
@@ -529,59 +548,61 @@ fn main(
       }
     }
 
-    // 2b. fc_summary (N <= 128)
-    if (do_sum) {
-      var s1: fp64 = FP64_ZERO;
-      for (var p: u32 = ltid; p < n_pairs; p += 64u) {
-        s1 = fp64_add(s1, mf_fp64(tril_off + p * 2u));
-      }
-      wg_mu[ltid] = s1;
-      workgroupBarrier();
-      wg_reduce_sum_f64(ltid);
-      let mean_v: fp64 = fp64_div(wg_mu[0], n_pairs_f);
-
-      var s2: fp64 = FP64_ZERO;
-      var s3: fp64 = FP64_ZERO;
-      var s4: fp64 = FP64_ZERO;
-      for (var p: u32 = ltid; p < n_pairs; p += 64u) {
-        let d: fp64 = fp64_sub(mf_fp64(tril_off + p * 2u), mean_v);
-        let d2: fp64 = fp64_sq(d);
-        s2 = fp64_add(s2, d2);
-        s3 = fp64_fma(d2, d, s3);
-        s4 = fp64_fma(d2, d2, s4);
-      }
-      wg_m2[ltid] = s2;
-      wg_m3[ltid] = s3;
-      wg_m4[ltid] = s4;
-      workgroupBarrier();
-      for (var stride: u32 = 32u; stride > 0u; stride >>= 1u) {
-        if (ltid < stride) {
-          wg_m2[ltid] = fp64_add(wg_m2[ltid], wg_m2[ltid + stride]);
-          wg_m3[ltid] = fp64_add(wg_m3[ltid], wg_m3[ltid + stride]);
-          wg_m4[ltid] = fp64_add(wg_m4[ltid], wg_m4[ltid + stride]);
+    // 2b. fc_summary and/or fc_eigenspectrum (N <= 128)
+    if (do_sum || do_eig) {
+      if (do_sum) {
+        var s1: fp64 = FP64_ZERO;
+        for (var p: u32 = ltid; p < n_pairs; p += 64u) {
+          s1 = fp64_add(s1, mf_fp64(tril_off + p * 2u));
         }
+        wg_mu[ltid] = s1;
         workgroupBarrier();
-      }
+        wg_reduce_sum_f64(ltid);
+        let mean_v: fp64 = fp64_div(wg_mu[0], n_pairs_f);
 
-      if (ltid == 0u) {
-        let m2: fp64 = fp64_div(wg_m2[0], n_pairs_f);
-        let m3: fp64 = fp64_div(wg_m3[0], n_pairs_f);
-        let m4: fp64 = fp64_div(wg_m4[0], n_pairs_f);
-        let floor_m2: fp64 = fp64_fmax_nan_safe(eps_floor, fp64_mul(eps_rel, fp64_sq(mean_v)));
-        var std_v: fp64 = FP64_ZERO;
-        var skew_v: fp64 = FP64_ZERO;
-        var kurt_v: fp64 = FP64_ZERO;
-        if (fp64_gt(m2, floor_m2)) {
-          std_v = fp64_sqrt(m2);
-          if (n_pairs >= 2u) {
-            skew_v = fp64_div(m3, fp64_mul(m2, std_v));
-            kurt_v = fp64_sub(fp64_div(m4, fp64_sq(m2)), vec2<f32>(3.0, 0.0));
-          }
+        var s2: fp64 = FP64_ZERO;
+        var s3: fp64 = FP64_ZERO;
+        var s4: fp64 = FP64_ZERO;
+        for (var p: u32 = ltid; p < n_pairs; p += 64u) {
+          let d: fp64 = fp64_sub(mf_fp64(tril_off + p * 2u), mean_v);
+          let d2: fp64 = fp64_sq(d);
+          s2 = fp64_add(s2, d2);
+          s3 = fp64_fma(d2, d, s3);
+          s4 = fp64_fma(d2, d2, s4);
         }
-        out_store_fp64(out_sum_off + ((row * 5u + 0u) * n_groups + g) * 2u, mean_v);
-        out_store_fp64(out_sum_off + ((row * 5u + 1u) * n_groups + g) * 2u, std_v);
-        out_store_fp64(out_sum_off + ((row * 5u + 2u) * n_groups + g) * 2u, skew_v);
-        out_store_fp64(out_sum_off + ((row * 5u + 3u) * n_groups + g) * 2u, kurt_v);
+        wg_m2[ltid] = s2;
+        wg_m3[ltid] = s3;
+        wg_m4[ltid] = s4;
+        workgroupBarrier();
+        for (var stride: u32 = 32u; stride > 0u; stride >>= 1u) {
+          if (ltid < stride) {
+            wg_m2[ltid] = fp64_add(wg_m2[ltid], wg_m2[ltid + stride]);
+            wg_m3[ltid] = fp64_add(wg_m3[ltid], wg_m3[ltid + stride]);
+            wg_m4[ltid] = fp64_add(wg_m4[ltid], wg_m4[ltid + stride]);
+          }
+          workgroupBarrier();
+        }
+
+        if (ltid == 0u) {
+          let m2: fp64 = fp64_div(wg_m2[0], n_pairs_f);
+          let m3: fp64 = fp64_div(wg_m3[0], n_pairs_f);
+          let m4: fp64 = fp64_div(wg_m4[0], n_pairs_f);
+          let floor_m2: fp64 = fp64_fmax_nan_safe(eps_floor, fp64_mul(eps_rel, fp64_sq(mean_v)));
+          var std_v: fp64 = FP64_ZERO;
+          var skew_v: fp64 = FP64_ZERO;
+          var kurt_v: fp64 = FP64_ZERO;
+          if (fp64_gt(m2, floor_m2)) {
+            std_v = fp64_sqrt(m2);
+            if (n_pairs >= 2u) {
+              skew_v = fp64_div(m3, fp64_mul(m2, std_v));
+              kurt_v = fp64_sub(fp64_div(m4, fp64_sq(m2)), vec2<f32>(3.0, 0.0));
+            }
+          }
+          out_store_fp64(out_sum_off + ((row * 5u + 0u) * n_groups + g) * 2u, mean_v);
+          out_store_fp64(out_sum_off + ((row * 5u + 1u) * n_groups + g) * 2u, std_v);
+          out_store_fp64(out_sum_off + ((row * 5u + 2u) * n_groups + g) * 2u, skew_v);
+          out_store_fp64(out_sum_off + ((row * 5u + 3u) * n_groups + g) * 2u, kurt_v);
+        }
       }
 
       // Populate symmetric N x N correlation matrix R in mf_fc_scratch
@@ -697,29 +718,57 @@ fn main(
         workgroupBarrier();
       }
 
-      // Max diagonal eigenvalue
-      var local_max: fp64 = mf_fp64(R_off);
-      for (var i: u32 = ltid; i < N; i += 64u) {
-        let d_ii: fp64 = mf_fp64(R_off + (i * N + i) * 2u);
-        if (fp64_gt(d_ii, local_max)) {
-          local_max = d_ii;
-        }
-      }
-      wg_mu[ltid] = local_max;
-      workgroupBarrier();
-      for (var stride: u32 = 32u; stride > 0u; stride >>= 1u) {
-        if (ltid < stride) {
-          if (fp64_gt(wg_mu[ltid + stride], wg_mu[ltid])) {
-            wg_mu[ltid] = wg_mu[ltid + stride];
+      if (do_sum) {
+        // Max diagonal eigenvalue
+        var local_max: fp64 = mf_fp64(R_off);
+        for (var i: u32 = ltid; i < N; i += 64u) {
+          let d_ii: fp64 = mf_fp64(R_off + (i * N + i) * 2u);
+          if (fp64_gt(d_ii, local_max)) {
+            local_max = d_ii;
           }
+        }
+        wg_mu[ltid] = local_max;
+        workgroupBarrier();
+        for (var stride: u32 = 32u; stride > 0u; stride >>= 1u) {
+          if (ltid < stride) {
+            if (fp64_gt(wg_mu[ltid + stride], wg_mu[ltid])) {
+              wg_mu[ltid] = wg_mu[ltid + stride];
+            }
+          }
+          workgroupBarrier();
+        }
+        if (ltid == 0u) {
+          let lam_over_n: fp64 = fp64_div(wg_mu[0], fp64_from_int(i32(N)));
+          out_store_fp64(out_sum_off + ((row * 5u + 4u) * n_groups + g) * 2u, lam_over_n);
         }
         workgroupBarrier();
       }
-      if (ltid == 0u) {
-        let lam_over_n: fp64 = fp64_div(wg_mu[0], fp64_from_int(i32(N)));
-        out_store_fp64(out_sum_off + ((row * 5u + 4u) * n_groups + g) * 2u, lam_over_n);
+
+      if (do_eig) {
+        workgroupBarrier();
+        if (ltid == 0u) {
+          // Compact diagonal R[i, i] into R_off[0..N-1] (safe: i*N+i >= i) and sort ascending.
+          for (var i: u32 = 0u; i < N; i += 1u) {
+            mf_store_fp64(R_off + i * 2u, mf_fp64(R_off + (i * N + i) * 2u));
+          }
+          for (var i: u32 = 1u; i < N; i += 1u) {
+            let key: fp64 = mf_fp64(R_off + i * 2u);
+            var j: u32 = i;
+            while (j > 0u && fp64_gt(mf_fp64(R_off + (j - 1u) * 2u), key)) {
+              mf_store_fp64(R_off + j * 2u, mf_fp64(R_off + (j - 1u) * 2u));
+              j -= 1u;
+            }
+            mf_store_fp64(R_off + j * 2u, key);
+          }
+        }
+        workgroupBarrier();
+        for (var i: u32 = ltid; i < N; i += 64u) {
+          out_store_fp64(
+              out_eig_off + (((row * n_voi + v_g) * N + i) * n_modes + m_g) * 2u,
+              mf_fp64(R_off + i * 2u));
+        }
+        workgroupBarrier();
       }
-      workgroupBarrier();
     }
   }
 }

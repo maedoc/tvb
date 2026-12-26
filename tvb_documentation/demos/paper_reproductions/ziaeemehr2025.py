@@ -23,6 +23,7 @@ import matplotlib.ticker as mticker
 import numpy as np
 from matplotlib.gridspec import GridSpec
 
+from tvb.analyzers import fcd as fcd_mod
 from tvb.inference import (
     NPE,
     BoxUniform,
@@ -30,7 +31,6 @@ from tvb.inference import (
     evaluate_calibration,
     infer_posterior,
     sample_prior_predictive,
-    sbc_ranks,
     shrinkage_zscore,
 )
 from tvb.simulator import coupling, integrators, models, monitors, mosaic, noise
@@ -301,30 +301,15 @@ def _simulate_single(
 
 def _compute_fc(ts_tn: np.ndarray) -> np.ndarray:
     """Compute correlation matrix FC from a (T, N) time series."""
-    centered = ts_tn - ts_tn.mean(axis=0, keepdims=True)
-    std = centered.std(axis=0, keepdims=True) + 1e-8
-    z = centered / std
-    fc = (z.T @ z) / max(ts_tn.shape[0], 1)
-    np.fill_diagonal(fc, 1.0)
-    return np.clip(fc, -1.0, 1.0)
+    return fcd_mod.compute_fc(ts_tn)
 
 
 def _compute_fcd(ts_tn: np.ndarray, win: int = 24, step: int = 4) -> np.ndarray:
-    """Compute sliding-window cosine/Pearson FCD matrix from (T, N)."""
-    n_t, n_n = ts_tn.shape
-    tril_i, tril_j = np.tril_indices(n_n, -1)
-    vecs = []
-    for start in range(0, max(n_t - win + 1, 1), step):
-        seg = ts_tn[start : start + win]
-        if seg.shape[0] < 4:
-            break
-        v = _compute_fc(seg)[tril_i, tril_j]
-        vecs.append(v - v.mean())
-    if len(vecs) < 2:
-        return np.eye(2)
-    mat = np.stack(vecs, axis=0)
-    mat = mat / (np.linalg.norm(mat, axis=1, keepdims=True) + 1e-8)
-    return np.clip(mat @ mat.T, -1.0, 1.0)
+    """Compute sliding-window Pearson FCD matrix from (T, N)."""
+    fcd_mat, _ = fcd_mod.compute_sw_fcd(ts_tn, window_size=win, window_step=step)
+    if fcd_mat.shape[0] < 2:
+        return np.eye(2, dtype=np.float64)
+    return fcd_mat
 
 
 def _train_and_eval_model(
@@ -404,9 +389,7 @@ def _train_and_eval_model(
     cal_report = evaluate_calibration(
         npe, cfg["prior"], th_cal[:cal_n], x_cal[:cal_n], n_posterior_samples=150, seed=seed
     )
-    ranks = sbc_ranks(
-        npe, th_cal[:cal_n], x_cal[:cal_n], n_posterior_samples=150, seed=seed
-    )
+    ranks = cal_report.sbc_ranks
     shrink, zsc = shrinkage_zscore(
         post.samples[None, :, :],
         th_obs[None, :],
@@ -449,11 +432,12 @@ def _simulate_pair(
     obs_p = {k: float(v) for k, v in zip(p_names, res["theta_true"])}
     pred_p = {k: float(v) for k, v in zip(p_names, np.median(res["samples"], axis=0))}
     burn_idx = int(round(res["burn_in_ms"] / max(res["period"], 1e-6)))
+    device = res["device"]
     ts_obs = _simulate_single(
-        res["net"], res["n_steps"], obs_p, period=res["period"], seed=seed_obs
+        res["net"], res["n_steps"], obs_p, period=res["period"], seed=seed_obs, device=device
     )[burn_idx:, 0, :]
     ts_pred = _simulate_single(
-        res["net"], res["n_steps"], pred_p, period=res["period"], seed=seed_pred
+        res["net"], res["n_steps"], pred_p, period=res["period"], seed=seed_pred, device=device
     )[burn_idx:, 0, :]
     return ts_obs, ts_pred
 

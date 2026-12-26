@@ -76,6 +76,25 @@ def _lzc_1d(b: np.ndarray, normalize: bool, cpp_fn) -> float:
     return float(count / norm) if norm > 1e-12 else 0.0
 
 
+def _binarize_2d(x_mat: np.ndarray, binarize: str) -> np.ndarray:
+    """Vectorized column-wise binarization for finite 2-D arrays of shape ``(T, C)``."""
+    if binarize == "median":
+        thr = np.median(x_mat, axis=0, keepdims=True)
+        return (x_mat > thr).astype(np.uint8)
+    if binarize == "mean":
+        thr = np.mean(x_mat, axis=0, keepdims=True)
+        return (x_mat > thr).astype(np.uint8)
+    if binarize == "hilbert":
+        centered = x_mat - np.mean(x_mat, axis=0, keepdims=True)
+        env = np.abs(signal.hilbert(centered, axis=0))
+        mean_env = np.mean(env, axis=0, keepdims=True)
+        ptp_env = np.ptp(env, axis=0, keepdims=True)
+        tiny = np.finfo(np.float64).tiny
+        flat_env = ptp_env <= 1e-8 * np.maximum(mean_env, tiny)
+        return np.where(flat_env, 0, env > mean_env).astype(np.uint8)
+    raise ValueError(f"Unknown binarize mode {binarize!r}. Expected 'median', 'mean', or 'hilbert'.")
+
+
 def compute_lzc(
     sig: np.ndarray,
     binarize: str = "median",
@@ -84,11 +103,12 @@ def compute_lzc(
 ) -> Union[float, np.ndarray]:
     """Compute exact bit-level Kaspar-Schuster (1987) LZ76 complexity.
 
-    Uses ``_cpp.kaspar_schuster_lz76`` when available, falling back to a fast
-    exact ``bytes.find`` implementation. Constant signals return ``0.0``
-    (note: the raw ``_cpp.kaspar_schuster_lz76`` binding implements the unguarded
-    Kaspar-Schuster recurrence whose raw phrase count is always ``>= 1``, so it
-    returns ``log2(n) / n`` on constant arrays).
+    Uses ``_cpp.kaspar_schuster_lz76`` when available (dispatching all finite,
+    non-constant columns in a single multi-threaded ``(T, C)`` call), falling
+    back to a fast exact ``bytes.find`` implementation. Constant signals return
+    ``0.0`` (note: the raw ``_cpp.kaspar_schuster_lz76`` binding implements the
+    unguarded Kaspar-Schuster recurrence whose raw phrase count is always
+    ``>= 1``, so it returns ``log2(n) / n`` on constant arrays).
     """
     if binarize not in ("median", "mean", "hilbert"):
         raise ValueError(f"Unknown binarize mode {binarize!r}. Expected 'median', 'mean', or 'hilbert'.")
@@ -101,16 +121,40 @@ def compute_lzc(
             return float("nan")
         return _lzc_1d(_binarize_1d(arr, binarize), normalize, cpp_fn)
     moved = np.moveaxis(arr, axis, 0)
-    if moved.shape[0] < 2:
+    n_t = moved.shape[0]
+    if n_t < 2:
         return np.full(moved.shape[1:], np.nan, dtype=np.float64)
-    flat = moved.reshape(moved.shape[0], -1)
-    out = np.empty(flat.shape[1], dtype=np.float64)
-    for col in range(flat.shape[1]):
-        x_col = flat[:, col]
-        if not np.all(np.isfinite(x_col)):
-            out[col] = np.nan
-        else:
-            out[col] = _lzc_1d(_binarize_1d(x_col, binarize), normalize, cpp_fn)
+    flat = moved.reshape(n_t, -1)
+    out = np.full(flat.shape[1], np.nan, dtype=np.float64)
+    finite_cols = np.all(np.isfinite(flat), axis=0)
+    if np.any(finite_cols):
+        b_mat = _binarize_2d(flat[:, finite_cols], binarize)
+        p1 = np.mean(b_mat, axis=0)
+        p0 = 1.0 - p1
+        nonconst = (p1 > 1e-12) & (p0 > 1e-12)
+        fin_out = np.zeros(p1.size, dtype=np.float64)
+        if np.any(nonconst):
+            b_nc = np.ascontiguousarray(b_mat[:, nonconst], dtype=np.uint8)
+            log2_n = np.log2(float(n_t))
+            if cpp_fn is not None:
+                cpp_norm = np.asarray(cpp_fn(b_nc), dtype=np.float64)
+                counts = np.rint(cpp_norm * float(n_t) / log2_n)
+            else:
+                counts = np.array(
+                    [float(_lz76_count_bytes(b_nc[:, c].tobytes())) for c in range(b_nc.shape[1])],
+                    dtype=np.float64,
+                )
+            if normalize:
+                p1_nc = p1[nonconst]
+                p0_nc = p0[nonconst]
+                h = -p1_nc * np.log2(p1_nc) - p0_nc * np.log2(p0_nc)
+                norm = (float(n_t) * h) / log2_n
+                safe = norm > 1e-12
+                vals = np.where(safe, counts / np.where(safe, norm, 1.0), 0.0)
+            else:
+                vals = counts
+            fin_out[nonconst] = vals
+        out[finite_cols] = fin_out
     return out.reshape(moved.shape[1:])
 
 

@@ -36,6 +36,7 @@ import numpy as np
 from scipy import signal
 from scipy.sparse import csgraph
 
+from tvb.analyzers.fcd import compute_fc
 from tvb.analyzers.fmri_balloon import apply_balloon_windkessel
 from tvb.analyzers.phase_synchrony import compute_kuramoto_order
 from tvb.analyzers.spectral import compute_welch_psd
@@ -359,26 +360,25 @@ def compute_clarkson_fcd(
     to suppress shared Balloon–Windkessel cold-start transient correlations.
     """
     n_t, n_reg = bold_tn.shape
+    starts = range(0, n_t - win_s + 1, step_s)
+    if len(starts) < 4:
+        return np.zeros((1, 1), dtype=np.float64), 0.0, 0.0
+    if win_s < 2:
+        return np.zeros((len(starts), len(starts)), dtype=np.float64), 0.0, 0.0
     flatline = np.std(bold_tn, axis=0) < flatline_std
     iu_fc = np.triu_indices(n_reg, k=1)
-    vecs = []
-    for start in range(0, n_t - win_s + 1, step_s):
-        seg = bold_tn[start : start + win_s]
-        with np.errstate(invalid="ignore", divide="ignore"):
-            fc = np.corrcoef(seg.T)
-        fc = np.clip(np.nan_to_num(fc, nan=0.0), 0.0, 1.0)
-        if np.any(flatline):
-            fc[flatline, :] = 0.0
-            fc[:, flatline] = 0.0
-        np.fill_diagonal(fc, 0.0)
-        v = fc[iu_fc]
-        norm = float(np.linalg.norm(v))
-        vecs.append(v / norm if norm > 1e-12 else np.zeros_like(v))
-    if len(vecs) < 4:
-        return np.zeros((1, 1), dtype=np.float64), 0.0, 0.0
-    u = np.asarray(vecs, dtype=np.float64)
-    if float(np.max(np.linalg.norm(u, axis=1))) <= 1e-12:
-        return np.zeros((len(vecs), len(vecs)), dtype=np.float64), 0.0, 0.0
+    pair_flat = flatline[iu_fc[0]] | flatline[iu_fc[1]]
+    vecs = np.empty((len(starts), iu_fc[0].size), dtype=np.float64)
+    for idx, start in enumerate(starts):
+        v = compute_fc(bold_tn[start : start + win_s], return_upper=True)
+        v = np.clip(np.nan_to_num(v, nan=0.0), 0.0, 1.0)
+        if np.any(pair_flat):
+            v[pair_flat] = 0.0
+        vecs[idx] = v
+    norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+    if float(np.max(norms)) <= 1e-12:
+        return np.zeros((len(starts), len(starts)), dtype=np.float64), 0.0, 0.0
+    u = np.where(norms > 1e-12, vecs / np.where(norms > 1e-12, norms, 1.0), 0.0)
     # Clarkson angular distance: (1/sqrt(2)) * ||u_i - u_j||_2 = sqrt(max(0, 1 - u_i . u_j))
     dots = np.clip(u @ u.T, -1.0, 1.0)
     fcd = np.sqrt(np.maximum(0.0, 1.0 - dots))

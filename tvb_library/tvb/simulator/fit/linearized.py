@@ -413,19 +413,29 @@ def _assemble_network_jacobians(
         j_lc, lc_mat, n_lc_channels, cvar_indices, n_svar, info, x_cur, p_arr
     )
     c_scale = coupling_scale * coupling_a
-    for j in range(n_nodes):
-        for r in range(n_svar):
-            row_idx = r * n_nodes + j
-            a0[row_idx, j::n_nodes] = j_x[j, 0, r, :]
-            for q in range(n_c_active):
-                jc_val = float(j_c[j, 0, r, q]) * c_scale
-                if abs(jc_val) > 0.0:
-                    sv_q = cvar_indices[q]
-                    ac[row_idx, sv_q * n_nodes : (sv_q + 1) * n_nodes] += jc_val * w_mat[j, :]
-            if lc_sources:
-                _add_local_coupling_row(
-                    a0[row_idx], j_lc[j, 0, r, :], lc_mat[j, :], lc_sources, lb_dqv_dv, n_nodes
-                )
+    a0_view = a0.reshape(n_svar, n_nodes, n_svar, n_nodes)
+    idx_n = np.arange(n_nodes)
+    a0_view[:, idx_n, :, idx_n] = j_x[:, 0, :n_svar, :n_svar]
+    if n_c_active > 0:
+        ac_view = ac.reshape(n_svar, n_nodes, n_svar, n_nodes)
+        for q in range(n_c_active):
+            sv_q = cvar_indices[q]
+            jc_q = j_c[:, 0, :n_svar, q] * c_scale
+            if np.any(jc_q):
+                ac_view[:, :, sv_q, :] += jc_q.T[:, :, None] * w_mat[None, :, :]
+    if lc_sources:
+        for q, (kind, sv_a, sv_b) in enumerate(lc_sources):
+            jlc_q = j_lc[:, 0, :n_svar, q]
+            if not np.any(jlc_q):
+                continue
+            if kind == "diff":
+                contrib = jlc_q.T[:, :, None] * lc_mat[None, :, :]
+                a0_view[:, :, sv_a, :] += contrib
+                a0_view[:, :, sv_b, :] -= contrib
+            elif kind == "lb_qv" and lb_dqv_dv is not None:
+                a0_view[:, :, sv_a, :] += jlc_q.T[:, :, None] * (lc_mat * lb_dqv_dv[None, :])[None, :, :]
+            else:
+                a0_view[:, :, sv_a, :] += jlc_q.T[:, :, None] * lc_mat[None, :, :]
     return a0, ac
 
 
@@ -710,6 +720,7 @@ def lyapunov_fc(
     *,
     obs_svar: int = 0,
     n_nodes: Optional[int] = None,
+    _max_real_eig: Optional[float] = None,
 ) -> np.ndarray:
     """Solve ``A Sigma + Sigma A^T + Q = 0`` and return normalized FC matrix."""
     A64 = np.ascontiguousarray(A, dtype=np.float64)
@@ -730,7 +741,11 @@ def lyapunov_fc(
     obs_svar_i = int(obs_svar)
     if obs_svar_i < 0 or obs_svar_i >= n_svar_eff:
         raise ValueError(f"obs_svar={obs_svar_i} out of range [0, {n_svar_eff})")
-    max_real = float(np.max(np.real(np.linalg.eigvals(A64))))
+    max_real = (
+        float(np.max(np.real(np.linalg.eigvals(A64))))
+        if _max_real_eig is None
+        else float(_max_real_eig)
+    )
     if not np.isfinite(max_real) or max_real >= -1e-12:
         raise ValueError(
             f"lyapunov_fc: A is not Hurwitz stable (max Re(eig)={max_real:.6g} >= -1e-12)"
@@ -821,9 +836,12 @@ def analytical_psd(
         raise ValueError(f"obs_svar={obs_svar_i} out of range [0, {n_svar_eff})")
     delayed_edges = list(A_delayed_edges) if A_delayed_edges is not None else []
     has_delayed_edges = len(delayed_edges) > 0
+    A_full = A0_64 + (Ac_mat if Ac_mat is not None else 0.0)
+    eigvals = None
+    V = None
     if not has_delayed_edges:
-        A_full = A0_64 + (Ac_mat if Ac_mat is not None else 0.0)
-        max_real = float(np.max(np.real(np.linalg.eigvals(A_full))))
+        eigvals, V = np.linalg.eig(A_full)
+        max_real = float(np.max(np.real(eigvals)))
         if not np.isfinite(max_real) or max_real >= -1e-12:
             raise ValueError(
                 f"analytical_psd: system Jacobian is not Hurwitz stable (max Re(eig)={max_real:.6g} >= -1e-12)"
@@ -834,21 +852,40 @@ def analytical_psd(
         raise ValueError("analytical_psd: freqs_hz must contain finite values")
     eye = np.eye(dim, dtype=np.complex128)
     psd = np.zeros((freqs.size, N), dtype=np.float64)
+    if freqs.size == 0:
+        return psd
+    w_all = 2.0 * np.pi * freqs
 
-    for fi, f in enumerate(freqs):
-        w = 2.0 * np.pi * float(f)
-        Aw = A0_64.copy()
-        if Ac_mat is not None:
-            Aw += Ac_mat
+    if not has_delayed_edges and V is not None and eigvals is not None:
+        cond_v = float(np.linalg.cond(V))
+        if np.isfinite(cond_v) and cond_v < 1e4:
+            Vinv = np.linalg.solve(V, eye)
+            Q_tilde = Vinv @ Q64 @ Vinv.conj().T
+            V_obs = V[i0 : i0 + N, :]
+            chunk = max(1, (8 * 1024 * 1024) // max(1, N * dim * 16))
+            for s in range(0, w_all.size, chunk):
+                e = min(w_all.size, s + chunk)
+                d_chunk = 1.0 / ((1j * w_all[s:e, None]) - eigvals[None, :])
+                wd = V_obs[None, :, :] * d_chunk[:, None, :]
+                psd[s:e, :] = np.real(np.sum((wd @ Q_tilde) * wd.conj(), axis=2))
+            return psd
+
+    chunk = max(1, (8 * 1024 * 1024) // max(1, dim * dim * 16))
+    for s in range(0, w_all.size, chunk):
+        e = min(w_all.size, s + chunk)
+        w_chunk = w_all[s:e]
+        fc = int(w_chunk.size)
+        Aw = np.broadcast_to(A_full, (fc, dim, dim)).copy()
         if has_delayed_edges:
             for row_i, col_j, gain_val, tau_val in delayed_edges:
-                Aw[row_i, col_j] += (
-                    float(gain_val) * unit_scale * np.exp(-1j * w * (float(tau_val) * tau_scale))
+                Aw[:, row_i, col_j] += (
+                    float(gain_val) * unit_scale * np.exp(-1j * w_chunk * (float(tau_val) * tau_scale))
                 )
-        R = (1j * w) * eye - Aw
-        Rinv = np.linalg.solve(R, eye)
-        Sxx = Rinv @ Q64 @ Rinv.conj().T
-        psd[fi, :] = np.real(np.diag(Sxx))[i0 : i0 + N]
+        R_batch = (1j * w_chunk[:, None, None]) * eye[None, :, :] - Aw
+        rhs = np.broadcast_to(eye, (fc, dim, dim)).copy()
+        Rinv = np.linalg.solve(R_batch, rhs)
+        Rinv_obs = Rinv[:, i0 : i0 + N, :]
+        psd[s:e, :] = np.real(np.sum((Rinv_obs @ Q64) * Rinv_obs.conj(), axis=2))
     return psd
 
 
@@ -1008,7 +1045,9 @@ def warmstart_fc(
             max_real = float(np.max(np.real(evals)))
             if not np.isfinite(max_real) or max_real >= -1e-4:
                 return 1e6 + 1e3 * float(max(0.0, max_real + 1e-4) if np.isfinite(max_real) else 0.0)
-            fc = lyapunov_fc(A, Q_fixed, obs_svar=obs_svar_i, n_nodes=N)
+            fc = lyapunov_fc(
+                A, Q_fixed, obs_svar=obs_svar_i, n_nodes=N, _max_real_eig=max_real
+            )
             diff = fc[tril] - tgt_vec
             loss_val = float(np.mean(diff * diff))
             if not np.isfinite(loss_val):

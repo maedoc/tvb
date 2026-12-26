@@ -29,8 +29,7 @@ Reference:
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor
-import multiprocessing as mp
+from concurrent.futures import ThreadPoolExecutor
 import os
 from typing import Dict, List, Sequence, Tuple
 
@@ -560,6 +559,17 @@ def run_protocol(
     }
 
 
+def _warm_expr_models() -> None:
+    """Register ``CaDPCorticothalamicPopExpr`` once on the main thread before spawning workers."""
+    try:
+        from tvb.simulator.backend.cpp import expr_compiler
+    except Exception:
+        return
+    m = _make_pop_model("cortex_e")
+    m.configure()
+    expr_compiler.ensure_custom_expr_model(m)
+
+
 def _run_proto_worker(args: Tuple[str, Dict[str, float]]) -> Tuple[str, Dict[str, np.ndarray]]:
     name, cfg = args
     return name, run_protocol(**cfg)
@@ -623,7 +633,8 @@ def _run_tagged_job(item: Tuple[str, str, float, Dict[str, float]]):
 
 
 def run_suite_parallel() -> Tuple[Dict[str, Dict[str, np.ndarray]], Dict[str, Dict[str, np.ndarray]], Dict[str, Tuple[np.ndarray, np.ndarray]]]:
-    """Run all core protocols, Supp. S2 traces, and Fig. 4 sweeps in a single LPT-scheduled fork pool."""
+    """Run all core protocols, Supp. S2 traces, and Fig. 4 sweeps in a single LPT-scheduled thread pool."""
+    _warm_expr_models()
     protos = _core_protocol_specs()
     s2 = _s2_protocol_specs()
     sweep_jobs = _fig4_sweep_jobs()
@@ -640,7 +651,7 @@ def run_suite_parallel() -> Tuple[Dict[str, Dict[str, np.ndarray]], Dict[str, Di
     core_out: Dict[str, Dict[str, np.ndarray]] = {}
     s2_out: Dict[str, Dict[str, np.ndarray]] = {}
     buckets: Dict[str, List[Tuple[float, float]]] = {k: [] for k in ("amp", "dur", "prf", "dc_fixed", "dc_energy")}
-    with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("fork")) as ex:
+    with ThreadPoolExecutor(max_workers=n_workers) as ex:
         for group, name, xv, payload in ex.map(_run_tagged_job, tasks):
             if group == "core":
                 core_out[name] = payload
@@ -661,9 +672,10 @@ def run_suite_parallel() -> Tuple[Dict[str, Dict[str, np.ndarray]], Dict[str, Di
 
 def run_core_protocols() -> Dict[str, Dict[str, np.ndarray]]:
     """Run all Fig. 2 and Fig. 3e protocols (TUS, TMS, iTB, rTMS, PRFs)."""
+    _warm_expr_models()
     protos = _core_protocol_specs()
     n_workers = min(len(protos), max(1, (os.cpu_count() or 1) - 2))
-    with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("fork")) as ex:
+    with ThreadPoolExecutor(max_workers=n_workers) as ex:
         results = dict(ex.map(_run_proto_worker, list(protos.items())))
     return {name: results[name] for name in protos}
 
@@ -675,10 +687,11 @@ def _run_sweep_job(job: Tuple[str, float, Dict[str, float]]) -> Tuple[str, float
 
 def run_fig4_tus_sweeps() -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
     """Run all five TUS parameter sweeps of Fig. 4a-e in parallel."""
+    _warm_expr_models()
     jobs = _fig4_sweep_jobs()
     buckets: Dict[str, List[Tuple[float, float]]] = {k: [] for k in ("amp", "dur", "prf", "dc_fixed", "dc_energy")}
     n_workers = min(len(jobs), 16, max(1, (os.cpu_count() or 1) - 2))
-    with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("fork")) as ex:
+    with ThreadPoolExecutor(max_workers=n_workers) as ex:
         for key, xv, yv in ex.map(_run_sweep_job, jobs):
             buckets[key].append((xv, yv))
     out: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
@@ -898,12 +911,13 @@ def plot_fig4_sweeps(sweeps: Dict[str, Tuple[np.ndarray, np.ndarray]]) -> plt.Fi
 
 def run_supp_s2_highres() -> Dict[str, Dict[str, np.ndarray]]:
     """Run high-resolution (5 ms sampling) cTB-TUS-40s and cTB-TMS-40s for Supp. Fig. S2."""
+    _warm_expr_models()
     au = equivalent_tus_amplitude()
     protos = {
         "cTB-TUS-40s": dict(onset_s=10.0, dur_s=40.0, post_s=2.0, period_ms=5.0, stim_mode=0.0, prf_hz=5.0, pulse_w_s=0.020, q_mod=0.3, amp_u=au),
         "cTB-TMS-40s": dict(onset_s=10.0, dur_s=40.0, post_s=2.0, period_ms=5.0, stim_mode=1.0, prf_hz=5.0, n_burst=3.0, pulse_w_s=0.0005, ipi_s=0.020, amp_m=40.0),
     }
-    with ProcessPoolExecutor(max_workers=2, mp_context=mp.get_context("fork")) as ex:
+    with ThreadPoolExecutor(max_workers=2) as ex:
         results = dict(ex.map(_run_proto_worker, list(protos.items())))
     return {name: results[name] for name in protos}
 

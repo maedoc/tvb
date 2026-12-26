@@ -790,7 +790,8 @@ void bind_bifurcation_module(nanobind::module_ &parent) {
          nb::handle initial_guesses_h, int n_starts, int max_iter, double tol,
          double merge_tol, uint64_t seed, nb::handle coupling_h,
          nb::handle local_coupling_h, int nu, int nv,
-         nb::handle neural_ode_h) {
+         nb::handle neural_ode_h, nb::handle active_indices_h,
+         nb::handle template_state_h) {
         ad::NodeEvalContext ctx =
             build_node_ctx(model_id, params_h, coupling_h, local_coupling_h, nu,
                            nv, neural_ode_h);
@@ -800,6 +801,21 @@ void bind_bifurcation_module(nanobind::module_ &parent) {
         opts.tol = tol;
         opts.merge_tol = merge_tol;
         opts.seed = seed;
+        if (!active_indices_h.is_none()) {
+          nb::sequence aseq = nb::cast<nb::sequence>(active_indices_h);
+          opts.active_indices.reserve(nb::len(aseq));
+          for (nb::handle item : aseq) {
+            if (nb::isinstance<nb::bool_>(item) ||
+                !nb::isinstance<nb::int_>(item)) {
+              throw std::invalid_argument(
+                  "find_equilibria: active_indices elements must be integers (not bool)");
+            }
+            opts.active_indices.push_back(nb::cast<int>(item));
+          }
+        }
+        if (!template_state_h.is_none()) {
+          opts.template_state = to_f64_vec(template_state_h);
+        }
 
         if (!bounds_h.is_none()) {
           nb::sequence bseq = nb::cast<nb::sequence>(bounds_h);
@@ -855,6 +871,8 @@ void bind_bifurcation_module(nanobind::module_ &parent) {
       nb::arg("coupling") = nb::none(), nb::arg("local_coupling") = nb::none(),
       nb::arg("nu") = 1500, nb::arg("nv") = 1500,
       nb::arg("neural_ode") = nb::none(),
+      nb::arg("active_indices") = nb::none(),
+      nb::arg("template_state") = nb::none(),
       "Find equilibria of a single TVB model node using multi-start damped "
       "Newton with exact Dual<double> Jacobians.");
 

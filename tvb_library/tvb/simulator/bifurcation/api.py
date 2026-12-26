@@ -2578,6 +2578,27 @@ def _find_equilibria_frozen(
     guesses = [np.asarray(g, dtype=np.float64).ravel() for g in (initial_guesses or ())]
     guesses.extend(_halton_starts(sample_b, int(n_starts), int(seed)))
 
+    if spec.use_cpp:
+        raw_eqs = bif_ext.find_equilibria(
+            spec.model_name,
+            spec.params_vec,
+            bounds=hard_b,
+            initial_guesses=[g.tolist() if hasattr(g, "tolist") else list(g) for g in guesses],
+            n_starts=0,
+            max_iter=int(max_iter),
+            tol=float(tol),
+            merge_tol=float(merge_tol),
+            seed=int(seed),
+            coupling=spec.coupling_cpp,
+            local_coupling=spec.local_coupling_cpp,
+            nu=spec.nu,
+            nv=spec.nv,
+            neural_ode=spec.neural_ode_spec,
+            active_indices=act.tolist(),
+            template_state=tmpl.tolist(),
+        )
+        return _convert_cpp_equilibria(raw_eqs, red_spec)
+
     def _f(u_red: np.ndarray) -> np.ndarray:
         uf = tmpl.copy()
         uf[act] = u_red
@@ -2661,11 +2682,19 @@ def _continue_equilibria_frozen(
         _, dfdu, dfdp = _eval_full_jac(sp_cur, uf, active_params=[param])
         return dfdu[np.ix_(act, act)], dfdp[act, :1]
 
+    if uz is not None:
+        uz_vals = [float(v) for v in np.atleast_1d(np.asarray(uz, dtype=np.float64)).ravel()]
+        auto_kwargs = dict(auto_kwargs)
+        iuz_existing = list(auto_kwargs.pop("iuz", []) or [])
+        vuz_existing = list(auto_kwargs.pop("vuz", []) or [])
+        auto_kwargs["iuz"] = iuz_existing + [0] * len(uz_vals)
+        auto_kwargs["vuz"] = vuz_existing + uz_vals
+
     return continue_custom(
         int(act.size),
         _func,
         start_u=u0,
-        par0=[p0],
+        start_params=[p0],
         rl0=rl0,
         rl1=rl1,
         jac=_jac if spec.use_cpp else None,
@@ -2674,7 +2703,6 @@ def _continue_equilibria_frozen(
         dsmax=dsmax,
         nmx=nmx,
         bidirectional=bidirectional,
-        uz=uz,
         param_names=(param,),
         state_names=act_names,
         **auto_kwargs,

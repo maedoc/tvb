@@ -798,7 +798,8 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
         .value("ZscoreMse", LossKind::ZscoreMse)
         .value("Pearson", LossKind::Pearson)
         .value("Cosine", LossKind::Cosine)
-        .value("EnvelopePhase", LossKind::EnvelopePhase);
+        .value("EnvelopePhase", LossKind::EnvelopePhase)
+        .value("Rmse", LossKind::Rmse);
 
     fit.def("parse_loss_kind", &tvb::fit::feat::parse_loss_kind,
             nb::arg("name"));
@@ -1145,7 +1146,8 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
                 nb::object target_value, nb::object target_shape,
                 int monitor_idx, nb::object loss, double weight,
                 nb::object options, nb::object voi_indices,
-                std::optional<int64_t> mode, nb::object voi) {
+                std::optional<int64_t> mode, nb::object voi,
+                nb::object voi_weights) {
               FeatureTargetSpec tmp;
               tmp.feature = std::move(feature);
               if (!target_value.is_none()) {
@@ -1173,6 +1175,9 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
               } else if (!voi.is_none()) {
                 tmp.voi_indices = parse_voi_indices(voi);
               }
+              if (!voi_weights.is_none()) {
+                tmp.voi_weights = to_double_vec(voi_weights);
+              }
               tmp.mode = mode;
               new (self) FeatureTargetSpec(std::move(tmp));
             },
@@ -1181,7 +1186,7 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
             nb::arg("loss") = LossKind::Mse, nb::arg("weight") = 1.0,
             nb::arg("options") = nb::none(),
             nb::arg("voi_indices") = nb::none(), nb::arg("mode") = nb::none(),
-            nb::arg("voi") = nb::none())
+            nb::arg("voi") = nb::none(), nb::arg("voi_weights") = nb::none())
         .def_rw("feature", &FeatureTargetSpec::feature)
         .def_prop_rw(
             "target_value",
@@ -1215,6 +1220,13 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
             [parse_voi_indices](FeatureTargetSpec &s, nb::handle v) {
               s.voi_indices = parse_voi_indices(v);
             })
+        .def_prop_rw(
+            "voi_weights",
+            [](const FeatureTargetSpec &s) { return s.voi_weights; },
+            [](FeatureTargetSpec &s, nb::handle v) {
+              s.voi_weights = v.is_none() ? std::vector<double>{} : to_double_vec(v);
+            },
+            nb::for_setter(nb::arg("value").none()))
         .def_prop_rw(
             "voi",
             [](const FeatureTargetSpec &s) -> nb::object {
@@ -1792,6 +1804,51 @@ void bind_fit_optim(nanobind::module_ &parent, nanobind::module_ &m_ir) {
             [](CppAdamWRunConfig &c, nb::handle v) {
               c.lr_multipliers = to_double_vec(v);
             });
+
+    using tvb::fit::optim::CppAdaBeliefRunConfig;
+    using tvb::fit::optim::CppRMSPropRunConfig;
+    nb::class_<CppAdaBeliefRunConfig>(fit, "CppAdaBeliefRunConfig")
+        .def(nb::init<>())
+        .def_rw("lr", &CppAdaBeliefRunConfig::lr)
+        .def_rw("beta1", &CppAdaBeliefRunConfig::beta1)
+        .def_rw("beta2", &CppAdaBeliefRunConfig::beta2)
+        .def_rw("eps", &CppAdaBeliefRunConfig::eps)
+        .def_rw("weight_decay", &CppAdaBeliefRunConfig::weight_decay)
+        .def_rw("max_grad_norm", &CppAdaBeliefRunConfig::max_grad_norm)
+        .def_rw("warmup_steps", &CppAdaBeliefRunConfig::warmup_steps)
+        .def_rw("total_steps", &CppAdaBeliefRunConfig::total_steps)
+        .def_rw("n_steps", &CppAdaBeliefRunConfig::n_steps)
+        .def_rw("restore_best", &CppAdaBeliefRunConfig::restore_best)
+        .def_rw("tol", &CppAdaBeliefRunConfig::tol)
+        .def_prop_rw(
+            "lr_multipliers",
+            [](const CppAdaBeliefRunConfig &c) { return c.lr_multipliers; },
+            [](CppAdaBeliefRunConfig &c, nb::handle v) {
+              c.lr_multipliers = v.is_none() ? std::vector<double>{} : to_double_vec(v);
+            },
+            nb::for_setter(nb::arg("value").none()));
+
+    nb::class_<CppRMSPropRunConfig>(fit, "CppRMSPropRunConfig")
+        .def(nb::init<>())
+        .def_rw("lr", &CppRMSPropRunConfig::lr)
+        .def_rw("rho", &CppRMSPropRunConfig::rho)
+        .def_rw("eps", &CppRMSPropRunConfig::eps)
+        .def_rw("momentum", &CppRMSPropRunConfig::momentum)
+        .def_rw("centered", &CppRMSPropRunConfig::centered)
+        .def_rw("weight_decay", &CppRMSPropRunConfig::weight_decay)
+        .def_rw("max_grad_norm", &CppRMSPropRunConfig::max_grad_norm)
+        .def_rw("warmup_steps", &CppRMSPropRunConfig::warmup_steps)
+        .def_rw("total_steps", &CppRMSPropRunConfig::total_steps)
+        .def_rw("n_steps", &CppRMSPropRunConfig::n_steps)
+        .def_rw("restore_best", &CppRMSPropRunConfig::restore_best)
+        .def_rw("tol", &CppRMSPropRunConfig::tol)
+        .def_prop_rw(
+            "lr_multipliers",
+            [](const CppRMSPropRunConfig &c) { return c.lr_multipliers; },
+            [](CppRMSPropRunConfig &c, nb::handle v) {
+              c.lr_multipliers = v.is_none() ? std::vector<double>{} : to_double_vec(v);
+            },
+            nb::for_setter(nb::arg("value").none()));
 
     nb::class_<CppAdamWRunResult>(fit, "CppAdamWRunResult")
         .def_prop_ro("z_opt",

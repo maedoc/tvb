@@ -36,7 +36,7 @@ WaveletSpectrum datatype.
 """
 
 import numpy
-import scipy.signal as signal
+import scipy.fft as sp_fft
 import tvb.datatypes.spectral as spectral
 from tvb.basic.logger.builder import get_logger
 from tvb.basic.neotraits.api import HasTraits, Attr, Range, Float, narray_describe
@@ -154,26 +154,39 @@ def compute_continuous_wavelet_transform(time_series, frequencies, sample_period
     log.debug("coef")
     log.debug(narray_describe(coef))
 
-    scales = numpy.arange(0, nf, 1)
-    for i in scales:
+    n_sig = ts_shape[0]
+    sig_2d = numpy.asarray(time_series.data).reshape(n_sig, -1)
+    n_ch = sig_2d.shape[1]
+
+    wvlts = []
+    max_wlen = 0
+    for i in range(nf):
         f0 = freqs[i]
         SDt = sigma_t[(0, i)]
         A = Amp[(0, i)]
         x = numpy.arange(0, 4.0 * SDt * sample_rate, 1) / sample_rate
         wvlt = A * numpy.exp(-x ** 2 / (2.0 * SDt ** 2)) * numpy.exp(2j * numpy.pi * f0 * x)
         wvlt = numpy.hstack((numpy.conjugate(wvlt[-1:0:-1]), wvlt))
-        # util.self.log_debug_array(self.log, wvlt, "wvlt")
+        wvlts.append(wvlt)
+        if wvlt.size > max_wlen:
+            max_wlen = wvlt.size
 
-        for var in range(ts_shape[1]):
-            for node in range(ts_shape[2]):
-                for mode in range(ts_shape[3]):
-                    data = time_series.data[:, var, node, mode]
-                    wt = signal.convolve(data, wvlt, 'same')
-                    # util.self.log_debug_array(self.log, wt, "wt")
-                    res = wt[0::temporal_step]
-                    # NOTE: this is a horrible horrible quick hack (alas, a solution) to avoid broadcasting errors
-                    # when using dt and sample periods which are not powers of 2.
-                    coef[i, :, var, node, mode] = res if len(res) == nt else res[:coef.shape[1]]
+    if n_ch > 0 and n_sig > 0 and max_wlen > 0:
+        n_fft = sp_fft.next_fast_len(n_sig + max_wlen - 1)
+        sig_fft = sp_fft.fft(sig_2d, n=n_fft, axis=0)
+        coef_flat = coef.reshape(nf, nt, n_ch)
+        for i, wvlt in enumerate(wvlts):
+            wlen = wvlt.size
+            if wlen == 0:
+                continue
+            w_fft = sp_fft.fft(wvlt, n=n_fft)
+            conv_full = sp_fft.ifft(sig_fft * w_fft[:, numpy.newaxis], axis=0)
+            n_full = n_sig + wlen - 1
+            out_len = n_sig
+            start = (n_full - out_len) // 2
+            wt_same = conv_full[start : start + out_len]
+            res = wt_same[0::temporal_step]
+            coef_flat[i] = res if res.shape[0] == nt else res[:nt]
 
     log.debug("coef")
     log.debug(narray_describe(coef))

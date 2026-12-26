@@ -44,6 +44,7 @@ enum class LossKind : int32_t {
   Pearson = 4,        ///< `1 - Pearson correlation`.
   Cosine = 5,         ///< `1 - cosine similarity`.
   EnvelopePhase = 6,  ///< Hilbert envelope + instantaneous phase loss.
+  Rmse = 7,           ///< Root mean squared error (`sqrt(max(mse, 0) + 1e-16)`).
 };
 
 /// @brief Parse a case-insensitive loss name (e.g., `"mse"`, `"huber"`, `"pearson"`).
@@ -211,6 +212,8 @@ struct FeatureTargetSpec {
   FeatureOptions options{};
   /// Optional variable-of-interest indices (`empty` selects all VOIs).
   std::vector<int64_t> voi_indices;  // empty => all VOIs
+  /// Optional linear-combination weights aligned with @ref voi_indices (collapses selected VOIs into one channel).
+  std::vector<double> voi_weights;
   /// Optional mode slice index.
   std::optional<int64_t> mode;
 };

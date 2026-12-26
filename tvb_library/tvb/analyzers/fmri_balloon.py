@@ -148,12 +148,14 @@ class BalloonModel(HasTraits):
 
     The haemodynamic model parameters based on constants for a 1.5 T scanner.
 
-    .. note::
-        For new code, prefer :func:`apply_balloon_windkessel` (e.g.
-        ``preset="stephan2007_3t"``), which uses fractional ``V0=0.04`` and
-        Stephan (2007) rate constants ``kappa=0.65 s^-1, gamma=0.41 s^-1``
-        instead of the legacy :class:`BalloonModel` defaults (``V0=4.0``
-        percent, ``tau_f=1.44 s``).
+    .. deprecated::
+        Legacy analyzer retained for backward compatibility with existing
+        ``TimeSeries`` workflows. For new code, prefer
+        :func:`apply_balloon_windkessel` (e.g. ``preset="stephan2007_3t"``),
+        which uses fractional ``V0=0.04`` and Stephan (2007) rate constants
+        ``kappa=0.65 s^-1, gamma=0.41 s^-1`` (and optional C++ batch
+        acceleration) instead of the legacy :class:`BalloonModel` defaults
+        (``V0=4.0`` percent, ``tau_f=1.44 s``).
 
     """
 
@@ -321,12 +323,99 @@ class BalloonModel(HasTraits):
         if self.normalize_neural_input:
             neural_activity = neural_activity - neural_activity.mean(axis=0)[numpy.newaxis, :]
 
-        # solve equations
-        for step in range(1, t_int.shape[0]):
-            state[step, :] = scheme(state[step - 1, :], self.balloon_dfun,
-                                    neural_activity[step - 1, :], local_coupling, stimulus)
-            if numpy.isnan(state[step, :]).any():
-                self.log.warning("NaNs detected...")
+        # solve equations (vectorized across (nodes, modes) with cached scalars)
+        inv_tau_s = 1.0 / float(self.tau_s)
+        inv_tau_f = 1.0 / float(self.tau_f)
+        inv_tau_o = 1.0 / float(self.tau_o)
+        inv_alpha = 1.0 / float(self.alpha)
+        e0 = float(self.E0)
+        inv_e0 = 1.0 / e0
+        one_minus_e0 = 1.0 - e0
+        dt = float(self.integrator.dt)
+        n_steps = int(t_int.shape[0])
+        n_nodes, n_modes = input_shape[2], input_shape[3]
+        buf_df = numpy.empty((balloon_nvar, n_nodes, n_modes), dtype=numpy.float64)
+
+        def _dfun_fast(sv, ni, lc=0.0):
+            s_c = sv[0]
+            f_c = numpy.maximum(sv[1], 1e-6)
+            v_c = numpy.maximum(sv[2], 1e-6)
+            q_c = sv[3]
+            v_pow = v_c ** inv_alpha
+            buf_df[0] = ni[0] - inv_tau_s * s_c - inv_tau_f * (f_c - 1.0)
+            buf_df[1] = s_c
+            buf_df[2] = inv_tau_o * (f_c - v_pow)
+            buf_df[3] = inv_tau_o * (
+                f_c * (1.0 - one_minus_e0 ** (1.0 / f_c)) * inv_e0 - v_pow * (q_c / v_c)
+            )
+            return buf_df.copy()
+
+        integ_type = type(self.integrator)
+        x_in = neural_activity[:, 0, :, :]
+        if integ_type is integrators_module.HeunDeterministic and one_minus_e0 > 0.0:
+            s_c = state[0, 0].copy()
+            f_c = state[0, 1].copy()
+            v_c = state[0, 2].copy()
+            q_c = state[0, 3].copy()
+            half_dt = 0.5 * dt
+            log_unex = math.log(one_minus_e0)
+            for step in range(1, n_steps):
+                u = x_in[step - 1]
+                fc = numpy.maximum(f_c, 1e-6)
+                vc = numpy.maximum(v_c, 1e-6)
+                vp = numpy.exp(inv_alpha * numpy.log(vc))
+                k1s = u - inv_tau_s * s_c - inv_tau_f * (fc - 1.0)
+                k1f = s_c
+                k1v = inv_tau_o * (fc - vp)
+                k1q = inv_tau_o * (fc * (-numpy.expm1(log_unex / fc)) * inv_e0 - vp * (q_c / vc))
+                sp = s_c + dt * k1s
+                fp = numpy.maximum(f_c + dt * k1f, 1e-6)
+                vp_in = numpy.maximum(v_c + dt * k1v, 1e-6)
+                qp = q_c + dt * k1q
+                vp2 = numpy.exp(inv_alpha * numpy.log(vp_in))
+                k2s = u - inv_tau_s * sp - inv_tau_f * (fp - 1.0)
+                k2f = sp
+                k2v = inv_tau_o * (fp - vp2)
+                k2q = inv_tau_o * (fp * (-numpy.expm1(log_unex / fp)) * inv_e0 - vp2 * (qp / vp_in))
+                s_new = s_c + half_dt * (k1s + k2s)
+                f_c = f_c + half_dt * (k1f + k2f)
+                v_c = v_c + half_dt * (k1v + k2v)
+                q_c = q_c + half_dt * (k1q + k2q)
+                s_c = s_new
+                state[step, 0] = s_c
+                state[step, 1] = f_c
+                state[step, 2] = v_c
+                state[step, 3] = q_c
+        elif integ_type is integrators_module.EulerDeterministic and one_minus_e0 > 0.0:
+            s_c = state[0, 0].copy()
+            f_c = state[0, 1].copy()
+            v_c = state[0, 2].copy()
+            q_c = state[0, 3].copy()
+            log_unex = math.log(one_minus_e0)
+            for step in range(1, n_steps):
+                u = x_in[step - 1]
+                fc = numpy.maximum(f_c, 1e-6)
+                vc = numpy.maximum(v_c, 1e-6)
+                vp = numpy.exp(inv_alpha * numpy.log(vc))
+                ds = u - inv_tau_s * s_c - inv_tau_f * (fc - 1.0)
+                df = s_c
+                dv = inv_tau_o * (fc - vp)
+                dq = inv_tau_o * (fc * (-numpy.expm1(log_unex / fc)) * inv_e0 - vp * (q_c / vc))
+                s_new = s_c + dt * ds
+                f_c = f_c + dt * df
+                v_c = v_c + dt * dv
+                q_c = q_c + dt * dq
+                s_c = s_new
+                state[step, 0] = s_c
+                state[step, 1] = f_c
+                state[step, 2] = v_c
+                state[step, 3] = q_c
+        else:
+            for step in range(1, n_steps):
+                state[step, :] = scheme(state[step - 1, :], _dfun_fast,
+                                        neural_activity[step - 1, :], local_coupling, stimulus)
+        if numpy.isnan(state).any():
+            self.log.warning("NaNs detected...")
 
         # NOTE: just for the sake of clarity, define the variables used in the BOLD model
         s = state[:, 0, :]

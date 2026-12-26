@@ -32,6 +32,7 @@
 #include "tvb/core/execution_context.hpp"
 #include "tvb/sim/mosaic_builder.hpp"
 #include "tvb/sim/network_session.hpp"
+#include "tvb/sim/tvb_sweep_types.hpp"
 #include "tvb_compiled_network.hpp"
 #include "tvb_enums.hpp"
 #include "tvb_ir_specs.hpp"
@@ -1471,7 +1472,118 @@ void bind_sim(nanobind::module_ &m_ir) {
           },
           nb::arg("n_steps"))
       .def("snapshot", &NetworkSession::snapshot)
-      .def("restore", &NetworkSession::restore, nb::arg("ckpt"));
+      .def("restore", &NetworkSession::restore, nb::arg("ckpt"))
+      .def(
+          "sweep",
+          [](NetworkSession &self, const SweepConfig &cfg) {
+            nb::gil_scoped_release nogil;
+            return self.sweep(cfg);
+          },
+          nb::arg("config"));
+
+  m.def(
+      "run_sessions",
+      [](nb::sequence sessions_seq, nb::object n_steps_obj, int n_threads) {
+        const size_t n = nb::len(sessions_seq);
+        std::vector<NetworkSession *> sessions;
+        sessions.reserve(n);
+        for (nb::handle item : sessions_seq) {
+          NetworkSession *ptr = nb::cast<NetworkSession *>(item);
+          if (ptr == nullptr) {
+            throw std::invalid_argument("run_sessions: null NetworkSession");
+          }
+          sessions.push_back(ptr);
+        }
+        std::vector<int> steps;
+        if (nb::isinstance<nb::bool_>(n_steps_obj)) {
+          throw std::invalid_argument(
+              "run_sessions: n_steps must be an int or sequence of ints (not bool)");
+        }
+        if (nb::isinstance<nb::int_>(n_steps_obj)) {
+          steps.assign(n, nb::cast<int>(n_steps_obj));
+        } else {
+          nb::sequence st_seq = nb::cast<nb::sequence>(n_steps_obj);
+          if (nb::len(st_seq) != n) {
+            throw std::invalid_argument(
+                "run_sessions: n_steps length must match sessions length");
+          }
+          steps.reserve(n);
+          for (nb::handle s : st_seq) {
+            if (nb::isinstance<nb::bool_>(s) || !nb::isinstance<nb::int_>(s)) {
+              throw std::invalid_argument(
+                  "run_sessions: n_steps elements must be ints (not bool)");
+            }
+            steps.push_back(nb::cast<int>(s));
+          }
+        }
+        std::vector<std::vector<DrainOutput>> results;
+        {
+          nb::gil_scoped_release nogil;
+          results = run_sessions_batch(
+              tvb::Span<NetworkSession *const>(sessions.data(), sessions.size()),
+              tvb::Span<const int>(steps.data(), steps.size()), n_threads);
+        }
+        nb::list out;
+        for (auto &r : results) {
+          out.append(drain_to_py(std::move(r)));
+        }
+        return out;
+      },
+      nb::arg("sessions"), nb::arg("n_steps"), nb::arg("n_threads") = 0,
+      "Advance multiple independent NetworkSession instances concurrently on "
+      "the C++ ThreadPool without the GIL.");
+
+  m.def(
+      "run_ir_runners",
+      [](nb::sequence runners_seq, nb::object n_steps_obj, int n_threads) {
+        const size_t n = nb::len(runners_seq);
+        std::vector<IrRunner *> runners;
+        runners.reserve(n);
+        for (nb::handle item : runners_seq) {
+          IrRunner *ptr = nb::cast<IrRunner *>(item);
+          if (ptr == nullptr) {
+            throw std::invalid_argument("run_ir_runners: null IrRunner");
+          }
+          runners.push_back(ptr);
+        }
+        std::vector<int> steps;
+        if (nb::isinstance<nb::bool_>(n_steps_obj)) {
+          throw std::invalid_argument(
+              "run_ir_runners: n_steps must be an int or sequence of ints (not bool)");
+        }
+        if (nb::isinstance<nb::int_>(n_steps_obj)) {
+          steps.assign(n, nb::cast<int>(n_steps_obj));
+        } else {
+          nb::sequence st_seq = nb::cast<nb::sequence>(n_steps_obj);
+          if (nb::len(st_seq) != n) {
+            throw std::invalid_argument(
+                "run_ir_runners: n_steps length must match runners length");
+          }
+          steps.reserve(n);
+          for (nb::handle s : st_seq) {
+            if (nb::isinstance<nb::bool_>(s) || !nb::isinstance<nb::int_>(s)) {
+              throw std::invalid_argument(
+                  "run_ir_runners: n_steps elements must be ints (not bool)");
+            }
+            steps.push_back(nb::cast<int>(s));
+          }
+        }
+        std::vector<std::vector<DrainOutput>> results;
+        {
+          nb::gil_scoped_release nogil;
+          results = run_ir_runners_batch(
+              tvb::Span<IrRunner *const>(runners.data(), runners.size()),
+              tvb::Span<const int>(steps.data(), steps.size()), n_threads);
+        }
+        nb::list out;
+        for (auto &r : results) {
+          out.append(drain_to_py(std::move(r)));
+        }
+        return out;
+      },
+      nb::arg("runners"), nb::arg("n_steps"), nb::arg("n_threads") = 0,
+      "Advance multiple independent IrRunner instances concurrently on the "
+      "C++ ThreadPool without the GIL.");
 
 }
 

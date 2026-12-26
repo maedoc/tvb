@@ -49,9 +49,6 @@ else:
 
 def _is_builtin_cpp_target(tgt: BaseTarget) -> bool:
     """Return ``True`` if *tgt* executes natively via ``_cpp.fit`` without Python overrides."""
-    loss_attr = getattr(tgt, "loss", None)
-    if isinstance(loss_attr, str) and loss_attr.strip().lower() == "rmse":
-        return False
     inst_dict = getattr(tgt, "__dict__", None)
     if inst_dict is not None and (
         "loss_and_cotangent" in inst_dict or "to_cpp_spec" in inst_dict
@@ -70,6 +67,8 @@ def _is_builtin_cpp_target(tgt: BaseTarget) -> bool:
             cls.loss_and_cotangent is FeatureTarget.loss_and_cotangent
             and cls.to_cpp_spec is FeatureTarget.to_cpp_spec
         )
+    if callable(getattr(tgt, "_cpp_spec_builder", None)):
+        return True
     return False
 
 
@@ -764,21 +763,91 @@ class FitProblem(ReprHTMLMixin):
                 return self._seed_cache[sd]
         return self.compiled_net, self.monitor_plan
 
-    def _all_cpp_targets(self) -> bool:
-        return bool(self.targets) and all(_is_builtin_cpp_target(t) for t in self.targets)
+    def _estimate_monitor_times(self, mi_idx: int) -> Optional[np.ndarray]:
+        cm = self.monitor_plan.monitors[mi_idx]
+        if cm.kind == _ir.MonitorKind.BalloonWindkessel:
+            cad_k = max(1, int(getattr(cm, "cadence_K", 1) or 1))
+            bw_d = max(1, int(getattr(cm, "bw_drive_steps", 0) or 1))
+            bw_b = max(1, int(getattr(cm, "bw_bold_steps", 0) or 1))
+            pticks = cad_k * bw_d * bw_b
+        else:
+            pticks = max(1, int(getattr(cm, "cadence_K", 1) or 1)) * max(
+                1, int(getattr(cm, "istep", 1) or 1)
+            )
+        if getattr(cm, "flush_partial_tail", False) and (self.n_steps % pticks) != 0:
+            return None
+        close_steps = np.arange(pticks, self.n_steps + 1, pticks, dtype=np.int64)
+        close_steps = close_steps[close_steps > int(self.burn_in_steps)]
+        if close_steps.size == 0:
+            return np.zeros(0, dtype=np.float64)
+        base_abs = (
+            int(getattr(self._initial_histories[0], "abs_step", 0))
+            if self._initial_histories
+            else 0
+        )
+        t0_off = float(getattr(cm, "t0_offset", 0.0) or 0.0)
+        ms_spec = (
+            self._base_mon_specs[mi_idx]
+            if hasattr(self, "_base_mon_specs") and mi_idx < len(self._base_mon_specs)
+            else None
+        )
+        legacy_ts = bool(
+            getattr(cm, "mosaic_legacy_timestamps", False)
+            or (ms_spec is not None and getattr(ms_spec, "mosaic_legacy_timestamps", False))
+        )
+        dt_eff = float(np.float32(self.dt0)) if legacy_ts else float(self.dt0)
+        midpoint_kinds = {
+            _ir.MonitorKind.TemporalAverage,
+            _ir.MonitorKind.GlobalAverage,
+            _ir.MonitorKind.SpatialAverage,
+            _ir.MonitorKind.BalloonWindkessel,
+            _ir.MonitorKind.Projection,
+            _ir.MonitorKind.EEG,
+            _ir.MonitorKind.MEG,
+            _ir.MonitorKind.iEEG,
+        }
+        if cm.kind in midpoint_kinds:
+            offset = 0.5 * (float(pticks) - 1.0) if legacy_ts else 0.5 * float(pticks)
+        else:
+            offset = 0.0
+        return (close_steps.astype(np.float64) + float(base_abs) - offset) * dt_eff + t0_off
 
-    def _build_cpp_target_specs(self) -> List[Any]:
+    def _build_cpp_target_specs_or_none(self) -> Optional[List[Any]]:
+        if not self.targets:
+            return None
         specs: List[Any] = []
+        mon_times_cache: Dict[int, Optional[np.ndarray]] = {}
         for tgt in self.targets:
+            if not _is_builtin_cpp_target(tgt):
+                return None
             if isinstance(tgt, TrajectoryTarget):
                 specs.append(tgt.to_cpp_spec())
             elif isinstance(tgt, FeatureTarget):
                 # Leave fs unset unless configured in options so C++ infers it from monitor times.
                 specs.append(tgt.to_cpp_spec(auto_fs=False))
             else:
-                raise TypeError(
-                    f"Target {type(tgt).__name__} cannot be lowered to a C++ target spec"
-                )
+                builder = getattr(tgt, "_cpp_spec_builder", None)
+                if not callable(builder):
+                    return None
+                mi = int(tgt.monitor_idx)
+                if mi not in mon_times_cache:
+                    mon_times_cache[mi] = self._estimate_monitor_times(mi)
+                spec = builder(mon_times_cache[mi])
+                if spec is None:
+                    return None
+                specs.append(spec)
+        return specs
+
+    def _all_cpp_targets(self) -> bool:
+        return self._build_cpp_target_specs_or_none() is not None
+
+    def _build_cpp_target_specs(self) -> List[Any]:
+        specs = self._build_cpp_target_specs_or_none()
+        if specs is None:
+            bad = [type(t).__name__ for t in self.targets if not _is_builtin_cpp_target(t)]
+            raise TypeError(
+                f"Target(s) {bad or [type(t).__name__ for t in self.targets]} cannot be lowered to C++ target specs"
+            )
         return specs
 
     def _coerce_z_arg(self, z: Optional[Union[np.ndarray, Mapping[str, Any], Any]]) -> np.ndarray:
@@ -894,8 +963,8 @@ class FitProblem(ReprHTMLMixin):
         seed_list = self.seeds if (self.seeds is not None and len(self.seeds) > 0) else [None]
         n_seeds = len(seed_list)
 
-        if self._all_cpp_targets():
-            cpp_targets = self._build_cpp_target_specs()
+        cpp_targets = self._build_cpp_target_specs_or_none()
+        if cpp_targets is not None:
             tasks: List[Any] = []
             per_w = 1
             for si, sd in enumerate(seed_list):
@@ -1285,7 +1354,12 @@ class FitProblem(ReprHTMLMixin):
     ) -> Dict[str, Any]:
         """Evaluate ``FitProblem`` targets (and optional priors) across every row of a sweep."""
         tbl_info = self._sweep_param_table(sweep_result, param_grid)
-        if isinstance(sweep_result, _ir.SweepResult) and self._all_cpp_targets():
+        cpp_targets = (
+            self._build_cpp_target_specs_or_none()
+            if isinstance(sweep_result, _ir.SweepResult)
+            else None
+        )
+        if cpp_targets is not None:
             n_sw_raw = int(getattr(sweep_result, "n_sweep", 0))
             n_comp = int(getattr(sweep_result, "n_completed", n_sw_raw))
             n_sw = min(n_sw_raw, n_comp)
@@ -1295,7 +1369,6 @@ class FitProblem(ReprHTMLMixin):
                 raise ValueError(
                     "score_sweep(..., include_priors=True) with priors requires param_keys on SweepResult or explicit param_grid=..."
                 )
-            cpp_targets = self._build_cpp_target_specs()
             sw_score = _fit.score_targets_on_sweep(
                 sweep_result,
                 cpp_targets,

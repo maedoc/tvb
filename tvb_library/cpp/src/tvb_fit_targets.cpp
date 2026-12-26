@@ -55,6 +55,7 @@ LossKind parse_loss_kind(const std::string &name) {
   if (low == "pearson") return LossKind::Pearson;
   if (low == "cosine") return LossKind::Cosine;
   if (low == "envelope_phase") return LossKind::EnvelopePhase;
+  if (low == "rmse") return LossKind::Rmse;
   throw std::invalid_argument("Unsupported loss kind '" + name + "'");
 }
 
@@ -368,20 +369,38 @@ LossVjpResult combine_feature_loss(
         "FeatureTarget weights: empty weights with non-empty shape");
   }
 
-  if (loss != LossKind::Mse && (!weights.empty() || !weights_shape.empty())) {
+  if (loss != LossKind::Mse && loss != LossKind::Rmse &&
+      (!weights.empty() || !weights_shape.empty())) {
     throw std::invalid_argument(
-        "FeatureTarget weights are only supported with loss='mse'");
+        "FeatureTarget weights are only supported with loss='mse' or loss='rmse'");
   }
   switch (loss) {
-    case LossKind::Mse: {
+    case LossKind::Mse:
+    case LossKind::Rmse: {
       std::vector<double> w_aligned;
       const double *w_ptr = nullptr;
       if (!weights.empty() || !weights_shape.empty()) {
         w_aligned = broadcast_weights(weights, weights_shape, feat_shape,
                                       "FeatureTarget weights");
+        if (loss == LossKind::Rmse) {
+          for (double wv : w_aligned) {
+            if (!std::isfinite(wv) || wv < 0.0) {
+              throw std::invalid_argument(
+                  "FeatureTarget loss='rmse' requires finite non-negative weights");
+            }
+          }
+        }
         w_ptr = w_aligned.data();
       }
-      return loss_mse_vjp(feat.data(), t.data(), T_loss, C_loss, w_ptr);
+      LossVjpResult r =
+          loss_mse_vjp(feat.data(), t.data(), T_loss, C_loss, w_ptr);
+      if (loss == LossKind::Rmse) {
+        const double rmse = std::sqrt(std::max(r.loss, 0.0) + 1e-16);
+        const double sc = 0.5 / rmse;
+        r.loss = rmse;
+        for (double &g : r.grad) g *= sc;
+      }
+      return r;
     }
     case LossKind::L1:
       return loss_l1_vjp(feat.data(), t.data(), T_loss, C_loss, eps);
@@ -2037,6 +2056,7 @@ struct Sliced2dPayload {
   size_t M_raw = 1u;
   std::vector<size_t> t_idx;
   std::vector<size_t> v_idx;
+  std::vector<double> voi_weights;
   std::vector<size_t> m_idx;
   size_t V_eff = 1u;
   size_t S_eff = 1u;
@@ -2170,6 +2190,21 @@ Sliced2dPayload<DataT> slice_input_to_2d(
       std::iota(out.m_idx.begin(), out.m_idx.end(), size_t{0});
     }
     out.V_eff = out.v_idx.size();
+    if (!spec.voi_weights.empty()) {
+      if (spec.voi_indices.empty() ||
+          spec.voi_weights.size() != out.v_idx.size()) {
+        throw std::invalid_argument(
+            "FeatureTarget voi_weights length must match voi_indices length");
+      }
+      for (double vw : spec.voi_weights) {
+        if (!std::isfinite(vw)) {
+          throw std::invalid_argument(
+              "FeatureTarget voi_weights entries must be finite");
+        }
+      }
+      out.voi_weights = spec.voi_weights;
+      out.V_eff = 1u;
+    }
     out.M_eff = out.m_idx.size();
     if (is_spatial_feature(spec.feature) &&
         (out.V_eff > 1u || out.M_eff > 1u)) {
@@ -2178,6 +2213,10 @@ Sliced2dPayload<DataT> slice_input_to_2d(
           "') requires single VOI and single mode");
     }
   } else {
+    if (!spec.voi_weights.empty()) {
+      throw std::invalid_argument(
+          "FeatureTarget voi_weights requires 4D (T, V, S, M) data");
+    }
     out.v_idx = {0u};
     out.m_idx = {0u};
     out.V_eff = 1u;
@@ -2227,16 +2266,28 @@ Sliced2dPayload<DataT> slice_input_to_2d(
     }
     return static_cast<double>(data[ti * S_raw + si]);
   };
+  auto read_v = [&](size_t ti, size_t v_pos, size_t si, size_t mi) -> double {
+    if (!out.voi_weights.empty()) {
+      double acc = 0.0;
+      for (size_t k = 0u; k < out.voi_weights.size(); ++k) {
+        const double wk = out.voi_weights[k];
+        if (wk != 0.0) {
+          acc += wk * read_src(ti, out.v_idx[k], si, mi);
+        }
+      }
+      return acc;
+    }
+    return read_src(ti, out.v_idx[v_pos], si, mi);
+  };
 
   if (out.sr == SpatialReduction::None) {
     for (size_t t = 0u; t < out.T_sel; ++t) {
       const size_t ti = out.t_idx[t];
       for (size_t v = 0u; v < out.V_eff; ++v) {
-        const size_t vi = out.v_idx[v];
         for (size_t s = 0u; s < S_raw; ++s) {
           for (size_t m = 0u; m < out.M_eff; ++m) {
             const size_t c = (v * out.S_eff + s) * out.M_eff + m;
-            out.y_2d[t * out.C_eff + c] = read_src(ti, vi, s, out.m_idx[m]);
+            out.y_2d[t * out.C_eff + c] = read_v(ti, v, s, out.m_idx[m]);
           }
         }
       }
@@ -2245,12 +2296,11 @@ Sliced2dPayload<DataT> slice_input_to_2d(
     for (size_t t = 0u; t < out.T_sel; ++t) {
       const size_t ti = out.t_idx[t];
       for (size_t v = 0u; v < out.V_eff; ++v) {
-        const size_t vi = out.v_idx[v];
         for (size_t ri = 0u; ri < out.S_eff; ++ri) {
           const size_t si = out.roi_idx[ri];
           for (size_t m = 0u; m < out.M_eff; ++m) {
             const size_t c = (v * out.S_eff + ri) * out.M_eff + m;
-            out.y_2d[t * out.C_eff + c] = read_src(ti, vi, si, out.m_idx[m]);
+            out.y_2d[t * out.C_eff + c] = read_v(ti, v, si, out.m_idx[m]);
           }
         }
       }
@@ -2260,11 +2310,10 @@ Sliced2dPayload<DataT> slice_input_to_2d(
     for (size_t t = 0u; t < out.T_sel; ++t) {
       const size_t ti = out.t_idx[t];
       for (size_t v = 0u; v < out.V_eff; ++v) {
-        const size_t vi = out.v_idx[v];
         for (size_t m = 0u; m < out.M_eff; ++m) {
           const size_t mi = out.m_idx[m];
           double acc = 0.0;
-          for (size_t s = 0u; s < S_raw; ++s) acc += read_src(ti, vi, s, mi);
+          for (size_t s = 0u; s < S_raw; ++s) acc += read_v(ti, v, s, mi);
           const size_t c = v * out.M_eff + m;
           out.y_2d[t * out.C_eff + c] = acc * inv_S;
         }
@@ -2282,16 +2331,15 @@ Sliced2dPayload<DataT> slice_input_to_2d(
     for (size_t t = 0u; t < out.T_sel; ++t) {
       const size_t ti = out.t_idx[t];
       for (size_t v = 0u; v < out.V_eff; ++v) {
-        const size_t vi = out.v_idx[v];
         for (size_t m = 0u; m < out.M_eff; ++m) {
           const size_t mi = out.m_idx[m];
           double mu = 0.0;
-          for (size_t s = 0u; s < S_raw; ++s) mu += read_src(ti, vi, s, mi);
+          for (size_t s = 0u; s < S_raw; ++s) mu += read_v(ti, v, s, mi);
           mu *= inv_S;
           double var = 0.0;
           const size_t base_tvm = (t * out.V_eff + v) * out.M_eff + m;
           for (size_t s = 0u; s < S_raw; ++s) {
-            const double d = read_src(ti, vi, s, mi) - mu;
+            const double d = read_v(ti, v, s, mi) - mu;
             const size_t sub_i =
                 ((t * out.V_eff + v) * S_raw + s) * out.M_eff + m;
             out.mean_std_diff[sub_i] = d;
@@ -2335,16 +2383,27 @@ void embed_cotan_2d_to_raw(const Sliced2dPayload<DataT> &meta,
       cot_out[ti * S_raw + si] += fval;
     }
   };
+  auto add_v = [&](size_t ti, size_t v_pos, size_t si, size_t mi, double val) {
+    if (!meta.voi_weights.empty()) {
+      for (size_t k = 0u; k < meta.voi_weights.size(); ++k) {
+        const double wk = meta.voi_weights[k];
+        if (wk != 0.0) {
+          add_dst(ti, meta.v_idx[k], si, mi, val * wk);
+        }
+      }
+      return;
+    }
+    add_dst(ti, meta.v_idx[v_pos], si, mi, val);
+  };
 
   if (meta.sr == SpatialReduction::None) {
     for (size_t t = 0u; t < meta.T_sel; ++t) {
       const size_t ti = meta.t_idx[t];
       for (size_t v = 0u; v < meta.V_eff; ++v) {
-        const size_t vi = meta.v_idx[v];
         for (size_t s = 0u; s < S_raw; ++s) {
           for (size_t m = 0u; m < meta.M_eff; ++m) {
             const size_t c = (v * meta.S_eff + s) * meta.M_eff + m;
-            add_dst(ti, vi, s, meta.m_idx[m], weight * gy[t * meta.C_eff + c]);
+            add_v(ti, v, s, meta.m_idx[m], weight * gy[t * meta.C_eff + c]);
           }
         }
       }
@@ -2373,12 +2432,11 @@ void embed_cotan_2d_to_raw(const Sliced2dPayload<DataT> &meta,
     for (size_t t = 0u; t < meta.T_sel; ++t) {
       const size_t ti = meta.t_idx[t];
       for (size_t v = 0u; v < meta.V_eff; ++v) {
-        const size_t vi = meta.v_idx[v];
         for (size_t s = 0u; s < S_raw; ++s) {
           for (size_t m = 0u; m < meta.M_eff; ++m) {
             const size_t sub_i =
                 ((t * meta.V_eff + v) * S_raw + s) * meta.M_eff + m;
-            add_dst(ti, vi, s, meta.m_idx[m], g_sub[sub_i]);
+            add_v(ti, v, s, meta.m_idx[m], g_sub[sub_i]);
           }
         }
       }
@@ -2388,13 +2446,12 @@ void embed_cotan_2d_to_raw(const Sliced2dPayload<DataT> &meta,
     for (size_t t = 0u; t < meta.T_sel; ++t) {
       const size_t ti = meta.t_idx[t];
       for (size_t v = 0u; v < meta.V_eff; ++v) {
-        const size_t vi = meta.v_idx[v];
         for (size_t m = 0u; m < meta.M_eff; ++m) {
           const size_t c = v * meta.M_eff + m;
           const double g_val = weight * gy[t * meta.C_eff + c] * inv_S;
           const size_t mi = meta.m_idx[m];
           for (size_t s = 0u; s < S_raw; ++s) {
-            add_dst(ti, vi, s, mi, g_val);
+            add_v(ti, v, s, mi, g_val);
           }
         }
       }
@@ -2404,7 +2461,6 @@ void embed_cotan_2d_to_raw(const Sliced2dPayload<DataT> &meta,
     for (size_t t = 0u; t < meta.T_sel; ++t) {
       const size_t ti = meta.t_idx[t];
       for (size_t v = 0u; v < meta.V_eff; ++v) {
-        const size_t vi = meta.v_idx[v];
         for (size_t m = 0u; m < meta.M_eff; ++m) {
           const size_t mi = meta.m_idx[m];
           const size_t c_mu = (v * 2u + 0u) * meta.M_eff + m;
@@ -2416,7 +2472,7 @@ void embed_cotan_2d_to_raw(const Sliced2dPayload<DataT> &meta,
           for (size_t s = 0u; s < S_raw; ++s) {
             const size_t sub_i =
                 ((t * meta.V_eff + v) * S_raw + s) * meta.M_eff + m;
-            add_dst(ti, vi, s, mi, g_mu + g_sd * meta.mean_std_diff[sub_i]);
+            add_v(ti, v, s, mi, g_mu + g_sd * meta.mean_std_diff[sub_i]);
           }
         }
       }
@@ -3007,10 +3063,10 @@ double eval_trajectory_target_impl(const TrajectoryTargetSpec &spec,
   check_all_finite(spec.target_data,
                    "TrajectoryTarget.target_data contains non-finite values");
 
-  if (spec.loss != LossKind::Mse &&
+  if (spec.loss != LossKind::Mse && spec.loss != LossKind::Rmse &&
       (!spec.weights.empty() || !spec.weights_shape.empty())) {
     throw std::invalid_argument(
-        "TrajectoryTarget weights are only supported with loss='mse'");
+        "TrajectoryTarget weights are only supported with loss='mse' or loss='rmse'");
   }
 
   const bool slice_4d =
@@ -3164,7 +3220,23 @@ double eval_trajectory_target_impl(const TrajectoryTargetSpec &spec,
   LossVjpResult lres;
   switch (spec.loss) {
     case LossKind::Mse:
+    case LossKind::Rmse:
+      if (spec.loss == LossKind::Rmse && w_ptr != nullptr) {
+        const size_t n_elem = T_raw * C_eff;
+        for (size_t i = 0u; i < n_elem; ++i) {
+          if (!std::isfinite(w_ptr[i]) || w_ptr[i] < 0.0) {
+            throw std::invalid_argument(
+                "TrajectoryTarget loss='rmse' requires finite non-negative weights");
+          }
+        }
+      }
       lres = loss_mse_vjp(y_flat.data(), tgt_flat.data(), T_raw, C_eff, w_ptr);
+      if (spec.loss == LossKind::Rmse) {
+        const double rmse = std::sqrt(std::max(lres.loss, 0.0) + 1e-16);
+        const double sc = 0.5 / rmse;
+        lres.loss = rmse;
+        for (double &g : lres.grad) g *= sc;
+      }
       break;
     case LossKind::L1:
       lres = loss_l1_vjp(y_flat.data(), tgt_flat.data(), T_raw, C_eff, spec.eps);

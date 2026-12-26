@@ -39,6 +39,12 @@ from tvb.basic.logger.builder import get_logger
 from tvb.basic.neotraits.info import narray_describe
 
 SUPPORTED_WINDOWING_FUNCTIONS = ("hamming", "bartlett", "blackman", "hanning")
+_WINDOW_FUNCTIONS = {
+    "hamming": numpy.hamming,
+    "bartlett": numpy.bartlett,
+    "blackman": numpy.blackman,
+    "hanning": numpy.hanning,
+}
 
 log = get_logger(__name__)
 
@@ -175,88 +181,85 @@ def calculate_complex_cross_coherence(time_series, epoch_length, segment_length,
 
     # Apply windowing function
     if window_function is not None:
-        if window_function not in SUPPORTED_WINDOWING_FUNCTIONS:
+        window_func = _WINDOW_FUNCTIONS.get(window_function)
+        if window_func is None:
             log.error("Windowing function is: %s" % window_function)
             log.error("Must be in: %s" % str(SUPPORTED_WINDOWING_FUNCTIONS))
-
-        window_func = eval("".join(("numpy.", window_function)))
+            raise ValueError(
+                f"Unsupported window_function {window_function!r}. "
+                f"Must be one of {SUPPORTED_WINDOWING_FUNCTIONS}."
+            )
         win = window_func(seg_tpts)
-        window_mask = (numpy.kron(numpy.ones((time_series_data.shape[1], 1)), win)).T
     else:
-        window_mask = 1.0
+        win = None
 
-    nave = 0
-
-    for j in numpy.arange(nepochs):
-        data = time_series_data[j * epoch_tpts:(j + 1) * epoch_tpts, :]
-
-        for i in numpy.arange(nseg):  # average over all segments;
-            ts = data[i * seg_shift_tpts: i * seg_shift_tpts + seg_tpts, :]
-
-            if detrend_ts:
-                ts = sp_signal.detrend(ts, axis=0)
-
-            datalocfft = numpy.fft.fft(ts * window_mask, axis=0)
-
-            for f in numpy.arange(nfreq):  # for all frequencies
-                if npat == 1:
-                    if not average_segments:
-                        cs[:, :, f, i] += numpy.outer(datalocfft[f, :], datalocfft[f, :].conj())
-                        av[:, f, i] += datalocfft[f, :]
-                    else:
-                        cs[:, :, f] += numpy.outer(datalocfft[f, :], datalocfft[f, :].conj())
-                        av[:, f] += datalocfft[f, :]
+    nchan = time_series_data.shape[1]
+    if npat == 1 and nepochs > 0 and nseg > 0:
+        epochs = time_series_data[:nepochs * epoch_tpts].reshape(nepochs, epoch_tpts, nchan)
+        segs_view = numpy.lib.stride_tricks.sliding_window_view(epochs, seg_tpts, axis=1)
+        segs = segs_view[:, ::seg_shift_tpts, :, :][:, :nseg, :, :].transpose(0, 1, 3, 2)
+        if detrend_ts:
+            segs = sp_signal.detrend(segs, axis=2)
+        if win is not None:
+            segs = segs * win[numpy.newaxis, numpy.newaxis, :, numpy.newaxis]
+        ffts = numpy.fft.fft(segs, axis=2)[:, :, :nfreq, :]  # (nepochs, nseg, nfreq, nchan)
+        if not average_segments:
+            # (nseg, nfreq, nchan, nepochs) @ (nseg, nfreq, nepochs, nchan) -> (nseg, nfreq, nchan, nchan)
+            f_mat = ffts.transpose(1, 2, 3, 0)
+            cs_sf = numpy.matmul(f_mat, f_mat.conj().swapaxes(-1, -2)) / float(nepochs)
+            cs = cs_sf.transpose(2, 3, 1, 0)
+            av = ffts.mean(axis=0).transpose(2, 1, 0)
+            if subtract_epoch_average:
+                av_sf = av.transpose(2, 1, 0)  # (nseg, nfreq, nchan)
+                cs -= (av_sf[:, :, :, numpy.newaxis] * av_sf[:, :, numpy.newaxis, :].conj()).transpose(2, 3, 1, 0)
+        else:
+            nave = float(nepochs * nseg)
+            # (nfreq, nchan, nepochs*nseg) @ (nfreq, nepochs*nseg, nchan) -> (nfreq, nchan, nchan)
+            f_mat = ffts.reshape(nepochs * nseg, nfreq, nchan).transpose(1, 2, 0)
+            cs = numpy.matmul(f_mat, f_mat.conj().swapaxes(-1, -2)).transpose(1, 2, 0) / nave
+            av = ffts.mean(axis=(0, 1)).T
+            if subtract_epoch_average:
+                cs -= av[:, numpy.newaxis, :] * av[numpy.newaxis, :, :].conj()
+    elif npat != 1:
+        window_mask = win[:, numpy.newaxis] if win is not None else 1.0
+        nave = 0.0
+        for j in range(nepochs):
+            data = time_series_data[j * epoch_tpts:(j + 1) * epoch_tpts, :]
+            for i in range(nseg):
+                ts = data[i * seg_shift_tpts: i * seg_shift_tpts + seg_tpts, :]
+                if detrend_ts:
+                    ts = sp_signal.detrend(ts, axis=0)
+                datalocfft = numpy.fft.fft(ts * window_mask, axis=0)[:nfreq, :]
+                outer = datalocfft[:, :, numpy.newaxis] * datalocfft[:, numpy.newaxis, :].conj()
+                outer = outer.transpose(1, 2, 0)
+                if not average_segments:
+                    cs[:, :, :, j, i] = outer
+                    av[:, :, j, i] = datalocfft.T
                 else:
-                    if not average_segments:
-                        cs[:, :, f, j, i] = numpy.outer(datalocfft[f, :], datalocfft[f, :].conj())
-                        av[:, f, j, i] = datalocfft[f, :]
-                    else:
-                        cs[:, :, f, j] += numpy.outer(datalocfft[f, :], datalocfft[f, :].conj())
-                        av[:, f, j] += datalocfft[f, :]
-            del datalocfft
-
-        nave += 1.0
-
-    # End of FORs
-    if not average_segments:
-        cs = cs / nave
-        av = av / nave
-    else:
-        nave = nave * nseg
-        cs = cs / nave
-        av = av / nave
-
-    # Subtract average
-    for f in numpy.arange(nfreq):
+                    cs[:, :, :, j] += outer
+                    av[:, :, j] += datalocfft.T
+            nave += 1.0
+        denom_ave = nave if not average_segments else nave * nseg
+        cs = cs / denom_ave
+        av = av / denom_ave
         if subtract_epoch_average:
-            if npat == 1:
-                if not average_segments:
-                    for i in numpy.arange(nseg):
-                        cs[:, :, f, i] = cs[:, :, f, i] - numpy.outer(av[:, f, i], av[:, f, i].conj())
-                else:
-                    cs[:, :, f] = cs[:, :, f] - numpy.outer(av[:, f], av[:, f].conj())
+            if not average_segments:
+                cs -= av[:, numpy.newaxis, :, :, :] * av[numpy.newaxis, :, :, :, :].conj()
             else:
-                if not average_segments:
-                    for i in numpy.arange(nseg):
-                        for j in numpy.arange(nepochs):
-                            cs[:, :, f, j, i] = cs[:, :, f, j, i] - numpy.outer(av[:, f, j, i], av[:, f, j, i].conj())
-
-                else:
-                    for j in numpy.arange(nepochs):
-                        cs[:, :, f, j] = cs[:, :, f, j] - numpy.outer(av[:, f, j], av[:, f, j].conj())
+                cs -= av[:, numpy.newaxis, :, :] * av[numpy.newaxis, :, :, :].conj()
+    else:
+        cs[:] = numpy.nan
 
     # Compute Complex Coherence
-    ndim = len(cs.shape)
+    ndim = cs.ndim
     if ndim == 3:
-        for i in numpy.arange(cs.shape[2]):
-            power = cs[:, :, i].diagonal().real
-            coh[:, :, i] = cs[:, :, i] / numpy.sqrt(numpy.outer(power, power))
-
+        power = numpy.diagonal(cs, axis1=0, axis2=1).real  # (nfreq, nchan)
+        denom = numpy.sqrt(power[:, :, numpy.newaxis] * power[:, numpy.newaxis, :]).transpose(1, 2, 0)
+        coh = cs / denom
     elif ndim == 4:
-        for i in numpy.arange(cs.shape[2]):
-            for j in numpy.arange(cs.shape[3]):
-                power = cs[:, :, i, j].diagonal().real
-                coh[:, :, i, j] = cs[:, :, i, j] / numpy.sqrt(numpy.outer(power, power))
+        power = numpy.diagonal(cs, axis1=0, axis2=1).real  # (nfreq, nseg, nchan)
+        denom = numpy.sqrt(power[:, :, :, numpy.newaxis] * power[:, :, numpy.newaxis, :]).transpose(2, 3, 0, 1)
+        coh = cs / denom
 
     log.debug("result")
     log.debug(narray_describe(cs))

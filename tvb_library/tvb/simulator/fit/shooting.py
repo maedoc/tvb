@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import threading
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -300,6 +301,59 @@ class ShootingProblem(ReprHTMLMixin):
         if self._freeze_x0_active:
             self._frozen_indices.update(range(self.param_dim, self.param_dim + self.state_flat_dim))
         self._cpp_shooting_posterior_cache: Dict[Any, Any] = {}
+        self._runner_lock = threading.Lock()
+        self._runner_pool: Dict[Tuple[Any, ...], List[List[Any]]] = {}
+
+    def _runner_pool_key(
+        self,
+        *,
+        with_grad_checkpoints: bool,
+        collect_outputs: bool,
+        collect_final_states: bool,
+    ) -> Tuple[Any, ...]:
+        return (
+            self.n_windows,
+            int(self.steps_per_window),
+            bool(with_grad_checkpoints),
+            bool(collect_outputs),
+            bool(collect_final_states),
+            int(self.base_problem.segment_length),
+            int(self.base_problem.max_checkpoints),
+            int(self.base_problem.worker_scratch_budget_bytes),
+            tuple((id(net), id(plan)) for net, plan in self._window_net_plans),
+        )
+
+    def _acquire_runners(
+        self,
+        cfgs: Sequence[AdjointConfig],
+        *,
+        with_grad_checkpoints: bool,
+        collect_outputs: bool,
+        collect_final_states: bool,
+    ) -> Tuple[Tuple[Any, ...], List[Any]]:
+        key = self._runner_pool_key(
+            with_grad_checkpoints=with_grad_checkpoints,
+            collect_outputs=collect_outputs,
+            collect_final_states=collect_final_states,
+        )
+        with self._runner_lock:
+            bucket = self._runner_pool.get(key)
+            runners = bucket.pop() if bucket else None
+        if runners is None:
+            runners = [
+                _ir.AdjointRunner(self._window_net_plans[w][0], self._window_net_plans[w][1], cfgs[w])
+                for w in range(self.n_windows)
+            ]
+        else:
+            for w in range(self.n_windows):
+                runners[w].reset_with_config(cfgs[w])
+        return key, runners
+
+    def _release_runners(self, key: Tuple[Any, ...], runners: List[Any]) -> None:
+        with self._runner_lock:
+            bucket = self._runner_pool.setdefault(key, [])
+            if len(bucket) < 4:
+                bucket.append(runners)
 
     def initial_z(self) -> np.ndarray:
         z = np.zeros(self.dim, dtype=np.float64)
@@ -481,132 +535,159 @@ class ShootingProblem(ReprHTMLMixin):
                 for w in range(self.n_windows)
             ]
 
-        runners = [
-            _ir.AdjointRunner(self._window_net_plans[w][0], self._window_net_plans[w][1], cfgs_fwd[w])
-            for w in range(self.n_windows)
-        ]
-        if n_workers > 1:
-            with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                fwd_results = list(pool.map(lambda r: r.forward(), runners))
-        else:
-            fwd_results = [r.forward() for r in runners]
-
-        fwd_outputs: List[Any] = []
-        fwd_finals: List[List[np.ndarray]] = []
-        data_loss = 0.0
-        win_data_cotans: List[List[np.ndarray]] = []
-
-        for w, fr in enumerate(fwd_results):
-            fwd_outputs.append(fr.outputs)
-            fwd_finals.append([np.asarray(fs, dtype=np.float64) for fs in fr.final_states])
-            times_w, data_w = fr.outputs[self.monitor_idx]
-            lw, cot_w = self._win_targets[w].loss_and_cotangent(
-                times_w, data_w, compute_grad=compute_grad
-            )
-            data_loss += float(lw)
-            mc = [
-                cot_w if mi == self.monitor_idx else np.zeros_like(fr.outputs[mi][1], dtype=np.float32)
-                for mi in range(len(fr.outputs))
-            ]
-            win_data_cotans.append(mc)
-
-        # Continuity defect + optional window-0 x0 anchor
-        cont_loss = 0.0
-        grad_z = np.zeros(self.dim, dtype=np.float64)
-        final_cotans_per_win: List[List[np.ndarray]] = [
-            [np.zeros(sh, dtype=np.float32) for sh in self.state_shapes]
-            for _ in range(self.n_windows)
-        ]
-
-        for w in range(self.n_windows - 1):
-            off_next = self.param_dim + (w + 1) * self.state_flat_dim
-            for s, _ in enumerate(self.state_shapes):
-                diff = fwd_finals[w][s] - win_x0[w + 1][s].astype(np.float64)
-                cont_loss += self.continuity_weight * float(np.sum(diff * diff))
-                if compute_grad:
-                    g_diff = 2.0 * self.continuity_weight * diff
-                    final_cotans_per_win[w][s] = np.ascontiguousarray(g_diff, dtype=np.float32)
-                    grad_z[off_next : off_next + diff.size] -= g_diff.ravel()
-                off_next += diff.size
-
-        if self.anchor_x0_weight > 0.0 and self._x0_anchor:
-            off_0 = self.param_dim
-            for s, x_ref in enumerate(self._x0_anchor):
-                diff0 = win_x0[0][s].astype(np.float64) - x_ref
-                cont_loss += self.anchor_x0_weight * float(np.sum(diff0 * diff0))
-                if compute_grad:
-                    grad_z[off_0 : off_0 + diff0.size] += (2.0 * self.anchor_x0_weight * diff0).ravel()
-                off_0 += diff0.size
-
-        if compute_grad:
-            if retain_fwd_for_bwd:
-                if n_workers > 1:
-                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                        b_res = list(
-                            pool.map(
-                                lambda args: args[0].backward_from_forward(args[1], args[2]),
-                                zip(runners, final_cotans_per_win, win_data_cotans),
-                            )
-                        )
-                else:
-                    b_res = [
-                        runners[w].backward_from_forward(final_cotans_per_win[w], win_data_cotans[w])
-                        for w in range(self.n_windows)
-                    ]
+        fwd_key, runners = self._acquire_runners(
+            cfgs_fwd,
+            with_grad_checkpoints=retain_fwd_for_bwd,
+            collect_outputs=True,
+            collect_final_states=True,
+        )
+        fwd_ok = False
+        try:
+            if n_workers > 1:
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    fwd_results = list(pool.map(lambda r: r.forward(), runners))
             else:
-                if getattr(self, "_has_noise", False):
-                    def _run_win_adj(w_idx: int):
-                        cfg_w = self._build_win_config(
-                            unpacked,
-                            win_x0[w_idx],
+                fwd_results = [r.forward() for r in runners]
+
+            fwd_outputs: List[Any] = []
+            fwd_finals: List[List[np.ndarray]] = []
+            data_loss = 0.0
+            win_data_cotans: List[List[np.ndarray]] = []
+
+            for w, fr in enumerate(fwd_results):
+                fwd_outputs.append(fr.outputs)
+                fwd_finals.append([np.asarray(fs, dtype=np.float64) for fs in fr.final_states])
+                times_w, data_w = fr.outputs[self.monitor_idx]
+                lw, cot_w = self._win_targets[w].loss_and_cotangent(
+                    times_w, data_w, compute_grad=compute_grad
+                )
+                data_loss += float(lw)
+                mc = [
+                    cot_w if mi == self.monitor_idx else np.zeros_like(fr.outputs[mi][1], dtype=np.float32)
+                    for mi in range(len(fr.outputs))
+                ]
+                win_data_cotans.append(mc)
+
+            # Continuity defect + optional window-0 x0 anchor
+            cont_loss = 0.0
+            grad_z = np.zeros(self.dim, dtype=np.float64)
+            final_cotans_per_win: List[List[np.ndarray]] = [
+                [np.zeros(sh, dtype=np.float32) for sh in self.state_shapes]
+                for _ in range(self.n_windows)
+            ]
+
+            for w in range(self.n_windows - 1):
+                off_next = self.param_dim + (w + 1) * self.state_flat_dim
+                for s, _ in enumerate(self.state_shapes):
+                    diff = fwd_finals[w][s] - win_x0[w + 1][s].astype(np.float64)
+                    cont_loss += self.continuity_weight * float(np.sum(diff * diff))
+                    if compute_grad:
+                        g_diff = 2.0 * self.continuity_weight * diff
+                        final_cotans_per_win[w][s] = np.ascontiguousarray(g_diff, dtype=np.float32)
+                        grad_z[off_next : off_next + diff.size] -= g_diff.ravel()
+                    off_next += diff.size
+
+            if self.anchor_x0_weight > 0.0 and self._x0_anchor:
+                off_0 = self.param_dim
+                for s, x_ref in enumerate(self._x0_anchor):
+                    diff0 = win_x0[0][s].astype(np.float64) - x_ref
+                    cont_loss += self.anchor_x0_weight * float(np.sum(diff0 * diff0))
+                    if compute_grad:
+                        grad_z[off_0 : off_0 + diff0.size] += (2.0 * self.anchor_x0_weight * diff0).ravel()
+                    off_0 += diff0.size
+
+            if compute_grad:
+                if retain_fwd_for_bwd:
+                    if n_workers > 1:
+                        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                            b_res = list(
+                                pool.map(
+                                    lambda args: args[0].backward_from_forward(args[1], args[2]),
+                                    zip(runners, final_cotans_per_win, win_data_cotans),
+                                )
+                            )
+                    else:
+                        b_res = [
+                            runners[w].backward_from_forward(final_cotans_per_win[w], win_data_cotans[w])
+                            for w in range(self.n_windows)
+                        ]
+                else:
+                    if getattr(self, "_has_noise", False):
+                        cfgs_bwd = [
+                            self._build_win_config(
+                                unpacked,
+                                win_x0[w_idx],
+                                with_grad_checkpoints=True,
+                                win_idx=w_idx,
+                                collect_outputs=False,
+                                collect_final_states=False,
+                            )
+                            for w_idx in range(self.n_windows)
+                        ]
+                        bwd_key, bwd_runners = self._acquire_runners(
+                            cfgs_bwd,
                             with_grad_checkpoints=True,
-                            win_idx=w_idx,
                             collect_outputs=False,
                             collect_final_states=False,
                         )
-                        net_w, plan_w = self._window_net_plans[w_idx]
-                        return _ir.AdjointRunner(net_w, plan_w, cfg_w).run_adjoint(
-                            final_cotans_per_win[w_idx], win_data_cotans[w_idx]
-                        )
-
-                    if n_workers > 1:
-                        with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                            b_res = list(pool.map(_run_win_adj, range(self.n_windows)))
+                        bwd_ok = False
+                        try:
+                            if n_workers > 1:
+                                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                                    b_res = list(
+                                        pool.map(
+                                            lambda args: args[0].run_adjoint(args[1], args[2]),
+                                            zip(bwd_runners, final_cotans_per_win, win_data_cotans),
+                                        )
+                                    )
+                            else:
+                                b_res = [
+                                    bwd_runners[w_idx].run_adjoint(
+                                        final_cotans_per_win[w_idx], win_data_cotans[w_idx]
+                                    )
+                                    for w_idx in range(self.n_windows)
+                                ]
+                            bwd_ok = True
+                        finally:
+                            if bwd_ok:
+                                self._release_runners(bwd_key, bwd_runners)
                     else:
-                        b_res = [_run_win_adj(w_idx) for w_idx in range(self.n_windows)]
-                else:
-                    tasks = [
-                        _ir.AdjointBatchTask(
-                            self._build_win_config(
-                                unpacked,
-                                win_x0[w],
-                                with_grad_checkpoints=True,
-                                win_idx=w,
-                                collect_outputs=False,
-                                collect_final_states=False,
-                            ),
-                            final_cotans_per_win[w],
-                            win_data_cotans[w],
+                        tasks = [
+                            _ir.AdjointBatchTask(
+                                self._build_win_config(
+                                    unpacked,
+                                    win_x0[w],
+                                    with_grad_checkpoints=True,
+                                    win_idx=w,
+                                    collect_outputs=False,
+                                    collect_final_states=False,
+                                ),
+                                final_cotans_per_win[w],
+                                win_data_cotans[w],
+                            )
+                            for w in range(self.n_windows)
+                        ]
+                        b_cfg = _ir.AdjointBatchConfig(
+                            pool_memory_budget_bytes=self.pool_memory_budget_bytes,
+                            max_workers=self.max_workers,
                         )
-                        for w in range(self.n_windows)
-                    ]
-                    b_cfg = _ir.AdjointBatchConfig(
-                        pool_memory_budget_bytes=self.pool_memory_budget_bytes,
-                        max_workers=self.max_workers,
-                    )
-                    b_res = _ir.run_adjoint_batch(
-                        self.compiled_net, self.monitor_plan, tasks, b_cfg
-                    )
+                        b_res = _ir.run_adjoint_batch(
+                            self.compiled_net, self.monitor_plan, tasks, b_cfg
+                        )
 
-            for w, ar in enumerate(b_res):
-                grad_z[: self.param_dim] += self.layout.pack_grad_z(ar, unpacked)
-                off_w = self.param_dim + w * self.state_flat_dim
-                for s, sh in enumerate(self.state_shapes):
-                    sz = int(np.prod(sh))
-                    grad_z[off_w : off_w + sz] += np.asarray(
-                        ar.grad_initial_states[s], dtype=np.float64
-                    ).ravel()
-                    off_w += sz
+                for w, ar in enumerate(b_res):
+                    grad_z[: self.param_dim] += self.layout.pack_grad_z(ar, unpacked)
+                    off_w = self.param_dim + w * self.state_flat_dim
+                    for s, sh in enumerate(self.state_shapes):
+                        sz = int(np.prod(sh))
+                        grad_z[off_w : off_w + sz] += np.asarray(
+                            ar.grad_initial_states[s], dtype=np.float64
+                        ).ravel()
+                        off_w += sz
+            fwd_ok = True
+        finally:
+            if fwd_ok:
+                self._release_runners(fwd_key, runners)
 
         prior_loss, grad_prior_theta = self.base_problem._eval_priors(unpacked["theta"])
         if compute_grad:

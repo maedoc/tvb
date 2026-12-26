@@ -322,8 +322,6 @@ _COMMON_FIT_KWARGS = frozenset({
 })
 
 _ESTIMATOR_KNOWN_KEYS: Dict[str, set[str]] = {
-    # Note: diag_floor and log_diag_limit are forwarded to MDNEstimator on backend="numpy";
-    # C++ infer.EstimatorParams (nb_sbi.cpp) does not yet expose them and uses its defaults.
     "MDN": {
         "n_components", "hidden_dims", "hidden_units", "n_hidden_layers",
         "diag_floor", "log_diag_limit", "backend",
@@ -536,19 +534,11 @@ class NPE(ReprHTMLMixin):
             "n_heads",
             "ffn_mult",
             "attn_type",
+            "diag_floor",
+            "log_diag_limit",
         )
         known_keys = _ESTIMATOR_KNOWN_KEYS[self.estimator_kind]
         self._validate_estimator_kwargs(kw, known_keys)
-        if self.estimator_kind == "MDN":
-            ignored_mdn = [k for k in ("diag_floor", "log_diag_limit") if kw.get(k) is not None]
-            if ignored_mdn:
-                warnings.warn(
-                    f"NPE C++ backend EstimatorParams does not expose MDN parameter(s) "
-                    f"{ignored_mdn!r}; C++ defaults will be used. Pass backend='numpy' "
-                    f"or use MDNEstimator directly to customize them.",
-                    UserWarning,
-                    stacklevel=3,
-                )
         for k in direct_keys:
             if k in kw and kw[k] is not None:
                 v = kw[k]
@@ -556,6 +546,10 @@ class NPE(ReprHTMLMixin):
                     v = 16 if v else 0
                 elif k == "hidden_dims":
                     v = [int(h) for h in v]
+                elif k in ("diag_floor", "log_diag_limit"):
+                    if isinstance(v, bool):
+                        raise TypeError(f"{k} must be a real number, not bool")
+                    v = float(v)
                 ep_kwargs[k] = v
 
         # Alias mappings between CDE constructors and C++ EstimatorParams

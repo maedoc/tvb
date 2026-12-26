@@ -30,8 +30,10 @@
 #include <cmath>
 #include <functional>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
+#include "tvb/core/thread_pool.hpp"
 #include "sim_projection_helpers.hpp"
 #include "tvb/models/tvb_model_registry.hpp"
 #include "tvb/sim/tvb_compiled_network.hpp"
@@ -909,6 +911,100 @@ SweepResult NetworkSession::sweep(const SweepConfig &cfg) {
             sr.available_gpu_name() + "' is available");
   }
   return res;
+}
+
+/// @brief Advance multiple independent @ref NetworkSession instances concurrently on @ref tvb::core::ThreadPool.
+std::vector<std::vector<DrainOutput>> run_sessions_batch(
+    tvb::Span<NetworkSession *const> sessions,
+    tvb::Span<const int> n_steps,
+    int n_threads) {
+  if (sessions.size() != n_steps.size()) {
+    throw std::invalid_argument(
+        "run_sessions_batch: sessions and n_steps length mismatch");
+  }
+  const size_t n = sessions.size();
+  std::vector<std::vector<DrainOutput>> results(n);
+  if (n == 0u) return results;
+
+  std::unordered_set<const NetworkSession *> seen;
+  seen.reserve(n);
+  for (size_t i = 0u; i < n; ++i) {
+    if (sessions[i] == nullptr) {
+      throw std::invalid_argument("run_sessions_batch: null NetworkSession");
+    }
+    if (n_steps[i] < 0) {
+      throw std::invalid_argument("run_sessions_batch: n_steps must be >= 0");
+    }
+    if (!seen.insert(sessions[i]).second) {
+      throw std::invalid_argument(
+          "run_sessions_batch: duplicate NetworkSession instance in batch");
+    }
+  }
+  // Pre-compile sequentially so any shared registry/diagnostics run safely.
+  for (size_t i = 0u; i < n; ++i) {
+    sessions[i]->ensure_compiled();
+  }
+  const int pool_threads = tvb::core::ThreadPool::global_default().num_threads();
+  const int eff_threads = static_cast<int>(std::min<size_t>(
+      n, static_cast<size_t>(std::max(1, n_threads > 0 ? n_threads : pool_threads))));
+  if (eff_threads > 1 && n > 1u) {
+    tvb::core::ThreadPool::global_default().parallel_for(
+        static_cast<int64_t>(n), eff_threads,
+        [&](int64_t idx) {
+          const size_t i = static_cast<size_t>(idx);
+          results[i] = sessions[i]->run(n_steps[i]);
+        });
+  } else {
+    for (size_t i = 0u; i < n; ++i) {
+      results[i] = sessions[i]->run(n_steps[i]);
+    }
+  }
+  return results;
+}
+
+/// @brief Advance multiple independent @ref IrRunner instances concurrently on @ref tvb::core::ThreadPool.
+std::vector<std::vector<DrainOutput>> run_ir_runners_batch(
+    tvb::Span<IrRunner *const> runners,
+    tvb::Span<const int> n_steps,
+    int n_threads) {
+  if (runners.size() != n_steps.size()) {
+    throw std::invalid_argument(
+        "run_ir_runners_batch: runners and n_steps length mismatch");
+  }
+  const size_t n = runners.size();
+  std::vector<std::vector<DrainOutput>> results(n);
+  if (n == 0u) return results;
+
+  std::unordered_set<const IrRunner *> seen;
+  seen.reserve(n);
+  for (size_t i = 0u; i < n; ++i) {
+    if (runners[i] == nullptr) {
+      throw std::invalid_argument("run_ir_runners_batch: null IrRunner");
+    }
+    if (n_steps[i] < 0) {
+      throw std::invalid_argument("run_ir_runners_batch: n_steps must be >= 0");
+    }
+    if (!seen.insert(runners[i]).second) {
+      throw std::invalid_argument(
+          "run_ir_runners_batch: duplicate IrRunner instance in batch");
+    }
+  }
+  const int pool_threads = tvb::core::ThreadPool::global_default().num_threads();
+  const int eff_threads = static_cast<int>(std::min<size_t>(
+      n, static_cast<size_t>(std::max(1, n_threads > 0 ? n_threads : pool_threads))));
+  if (eff_threads > 1 && n > 1u) {
+    tvb::core::ThreadPool::global_default().parallel_for(
+        static_cast<int64_t>(n), eff_threads,
+        [&](int64_t idx) {
+          const size_t i = static_cast<size_t>(idx);
+          results[i] = runners[i]->run(n_steps[i]);
+        });
+  } else {
+    for (size_t i = 0u; i < n; ++i) {
+      results[i] = runners[i]->run(n_steps[i]);
+    }
+  }
+  return results;
 }
 
 }  // namespace tvb::ir

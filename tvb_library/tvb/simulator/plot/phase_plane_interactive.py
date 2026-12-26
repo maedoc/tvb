@@ -694,22 +694,74 @@ class PhasePlaneInteractive(HasTraits):
         svy_ind = self.model.state_variables.index(self.svy)
 
         # Calculate the vector field discretely sampled at a grid of points
-        grid_point = self.default_sv.copy()
         self.U = numpy.zeros((NUMBEROFGRIDPOINTS, NUMBEROFGRIDPOINTS,
                               self.model.number_of_modes))
         self.V = numpy.zeros((NUMBEROFGRIDPOINTS, NUMBEROFGRIDPOINTS,
                               self.model.number_of_modes))
-        for ii in range(NUMBEROFGRIDPOINTS):
-            grid_point[svy_ind] = self.Y[ii]
-            for jj in range(NUMBEROFGRIDPOINTS):
-                # import pdb; pdb.set_trace()
-                grid_point[svx_ind] = self.X[jj]
+        used_cpp = False
+        if self.model.number_of_modes == 1 and svx_ind != svy_ind and self.X.size > 0 and self.Y.size > 0:
+            try:
+                from tvb.simulator.bifurcation._ext import HAS_CPP, bif_ext
+                from tvb.simulator.bifurcation.api import _extract_model_spec
 
-                d = self.model.dfun(grid_point, self.no_coupling)
+                spec = _extract_model_spec(self.model) if HAS_CPP else None
+            except (ImportError, ValueError, TypeError, AttributeError):
+                spec = None
+            uniform_x = self.X.size < 2 or bool(
+                numpy.allclose(numpy.diff(self.X), (self.X[-1] - self.X[0]) / (self.X.size - 1), rtol=1e-9, atol=1e-12)
+            )
+            uniform_y = self.Y.size < 2 or bool(
+                numpy.allclose(numpy.diff(self.Y), (self.Y[-1] - self.Y[0]) / (self.Y.size - 1), rtol=1e-9, atol=1e-12)
+            )
+            if (
+                spec is not None
+                and spec.use_cpp
+                and uniform_x
+                and uniform_y
+                and numpy.isfinite(self.X[0])
+                and numpy.isfinite(self.X[-1])
+                and numpy.isfinite(self.Y[0])
+                and numpy.isfinite(self.Y[-1])
+                and float(self.X[-1]) != float(self.X[0])
+                and float(self.Y[-1]) != float(self.Y[0])
+            ):
+                cfg = bif_ext.VectorField2DConfig()
+                cfg.x_var = int(svx_ind)
+                cfg.y_var = int(svy_ind)
+                cfg.x_min = float(self.X[0])
+                cfg.x_max = float(self.X[-1])
+                cfg.nx = int(self.X.size)
+                cfg.y_min = float(self.Y[0])
+                cfg.y_max = float(self.Y[-1])
+                cfg.ny = int(self.Y.size)
+                cfg.fixed_state = numpy.asarray(self.default_sv[:, 0, 0], dtype=numpy.float64).ravel().tolist()
+                vfr = bif_ext.evaluate_vector_field_2d(
+                    spec.model_name,
+                    cfg,
+                    spec.params_vec,
+                    coupling=spec.coupling_cpp,
+                    local_coupling=spec.local_coupling_cpp,
+                    nu=spec.nu,
+                    nv=spec.nv,
+                    neural_ode=spec.neural_ode_spec,
+                )
+                ny_n, nx_n = int(self.Y.size), int(self.X.size)
+                self.U[:, :, 0] = numpy.asarray(vfr.u, dtype=numpy.float64).reshape(ny_n, nx_n)
+                self.V[:, :, 0] = numpy.asarray(vfr.v, dtype=numpy.float64).reshape(ny_n, nx_n)
+                used_cpp = True
 
-                for kk in range(self.model.number_of_modes):
-                    self.U[ii, jj, kk] = d[svx_ind, 0, kk]
-                    self.V[ii, jj, kk] = d[svy_ind, 0, kk]
+        if not used_cpp:
+            grid_point = self.default_sv.copy()
+            for ii in range(NUMBEROFGRIDPOINTS):
+                grid_point[svy_ind] = self.Y[ii]
+                for jj in range(NUMBEROFGRIDPOINTS):
+                    grid_point[svx_ind] = self.X[jj]
+
+                    d = self.model.dfun(grid_point, self.no_coupling)
+
+                    for kk in range(self.model.number_of_modes):
+                        self.U[ii, jj, kk] = d[svx_ind, 0, kk]
+                        self.V[ii, jj, kk] = d[svy_ind, 0, kk]
 
         # Colours for the vector field quivers
         # self.UVmag = numpy.sqrt(self.U**2 + self.V**2)

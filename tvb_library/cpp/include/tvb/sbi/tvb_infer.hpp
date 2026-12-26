@@ -555,6 +555,10 @@ struct Standardizer {
 struct EstimatorParams {
   /// Number of Gaussian mixture components (MDN only).
   int n_components = 5;
+  /// Minimum diagonal covariance floor (MDN only).
+  double diag_floor = 1e-4;
+  /// Log-diagonal covariance clamping bound (MDN only).
+  double log_diag_limit = 20.0;
   /// Number of autoregressive flow blocks (MAF / NSF / AttnMAF).
   int n_blocks = 5;
   /// Hidden layer widths per MLP / MADE conditioner.
@@ -760,7 +764,8 @@ class NpePosterior {
         case cde::CdeKind::MDN:
           trained_members[static_cast<size_t>(m)] =
               cde::CdeModel<float>(cde::MdnEstimator<float>(
-                  D, F_in, est_params.n_components, est_params.hidden_dims));
+                  D, F_in, est_params.n_components, est_params.hidden_dims,
+                  est_params.diag_floor, est_params.log_diag_limit));
           break;
         case cde::CdeKind::MAF:
           trained_members[static_cast<size_t>(m)] =

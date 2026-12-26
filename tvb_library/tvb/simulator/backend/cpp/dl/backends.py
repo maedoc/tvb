@@ -70,6 +70,13 @@ def _cpp_ml():
 
 def _run_cpu_tape(tape) -> dict[str, Any]:
     ml = _cpp_ml()
+    if ml is not None and hasattr(ml, "DlTape") and isinstance(tape, ml.DlTape) and hasattr(ml, "run_tape_cpu"):
+        res = ml.run_tape_cpu(tape)
+        return {
+            "out": np.asarray(res["out"], dtype=np.float32),
+            "device_used": "cpu",
+            "device_name": str(res.get("device_name", "cpp-cpu")),
+        }
     run_cpu = getattr(ml, "run_dl_tape_cpu", None) if ml is not None else None
     if run_cpu is not None:
         static_u32, sim_init_u32, _, meta_u32, pc_u32, sim_total, mf_total, out_total, _ = (
@@ -234,7 +241,25 @@ def tape_arrays(
         can_cache = False
     if cached is None or cached[0] != key:
         cmds = expanded_cmds if expanded_cmds is not None else tape.expand()
-        meta, pc = O.pack_cmds(cmds)
+        ml = _cpp_ml()
+        pack_cpp = getattr(ml, "pack_cmds", None) if ml is not None else None
+        cmd_cls = getattr(ml, "Cmd", None) if ml is not None else None
+        if pack_cpp is not None and cmd_cls is not None and (
+            not cmds
+            or all(isinstance(c, cmd_cls) for c in cmds)
+            or all(getattr(c, "patch", None) is None for c in cmds)
+        ):
+            cpp_cmds = (
+                cmds
+                if (not cmds or all(isinstance(c, cmd_cls) for c in cmds))
+                else [
+                    c if isinstance(c, cmd_cls) else cmd_cls(int(c.pid), c.args, int(c.total))
+                    for c in cmds
+                ]
+            )
+            meta, pc = pack_cpp(cpp_cmds)
+        else:
+            meta, pc = O.pack_cmds(cmds)
         cached = (
             key,
             np.ascontiguousarray(meta, dtype=np.uint32),

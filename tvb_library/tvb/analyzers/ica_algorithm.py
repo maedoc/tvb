@@ -47,8 +47,6 @@ import warnings
 import numpy
 from scipy import linalg
 from scipy._lib._util import check_random_state
-from six import moves
-from six import string_types
 
 
 def _sym_decorrelation(W):
@@ -78,7 +76,7 @@ def _ica_def(X, tol, g, fun_args, max_iter, w_init):
         w = w_init[j, :].copy()
         w /= numpy.sqrt((w ** 2).sum())
         i = None
-        for i in moves.xrange(max_iter):
+        for i in range(max_iter):
             gwtx, g_wtx = g(numpy.dot(w.T, X), fun_args)
 
             w1 = (X * gwtx).mean(axis=1) - g_wtx.mean() * w
@@ -110,7 +108,7 @@ def _ica_par(X, tol, g, fun_args, max_iter, w_init):
     del w_init
     p_ = float(X.shape[1])
     ii = None
-    for ii in moves.xrange(max_iter):
+    for ii in range(max_iter):
         gwtx, g_wtx = g(numpy.dot(W, X), fun_args)
         W1 = _sym_decorrelation(numpy.dot(gwtx, X.T) / p_
                                 - g_wtx[:, numpy.newaxis] * W)
@@ -129,14 +127,10 @@ def _ica_par(X, tol, g, fun_args, max_iter, w_init):
 
 # Some standard non-linear functions.
 def _logcosh(x, fun_args=None):
-    alpha = fun_args.get('alpha', 1.0)  # comment it out?
-
+    alpha = (fun_args or {}).get('alpha', 1.0)
     x *= alpha
-    gx = numpy.tanh(x, x)  # apply the tanh inplace
-    g_x = numpy.empty(x.shape[0])
-    # XXX compute in chunks to avoid extra allocation
-    for i, gx_i in enumerate(gx):  # please don't vectorize.
-        g_x[i] = (alpha * (1 - gx_i ** 2)).mean()
+    gx = numpy.tanh(x, out=x)  # apply the tanh inplace
+    g_x = alpha * (1.0 - gx ** 2).mean(axis=-1)
     return gx, g_x
 
 
@@ -289,7 +283,7 @@ def fastica(X, n_components=None, algorithm="parallel", whiten=True,
         def g(x, fun_args):
             return fun(x, **fun_args)
     else:
-        exc = ValueError if isinstance(fun, string_types) else TypeError
+        exc = ValueError if isinstance(fun, str) else TypeError
         raise exc("Unknown function %r;"
                   " should be one of 'logcosh', 'exp', 'cube' or callable"
                   % fun)

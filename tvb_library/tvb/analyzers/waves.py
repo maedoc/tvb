@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy import signal, stats
+from scipy.spatial import cKDTree
 
 
 def _ensure_phases(phases_or_amp: np.ndarray, is_phase: bool) -> np.ndarray:
@@ -233,23 +234,41 @@ def _estimate_spatial_grad(
     grad = np.zeros((n_t, n_nodes, dim), dtype=np.float64)
     if k_eff == 0:
         return grad
-    dists = np.linalg.norm(coords[:, None, :] - coords[None, :, :], axis=-1)
+    if not np.all(np.isfinite(coords)):
+        return grad
+    center = np.mean(coords, axis=0)
+    r_max = float(np.max(np.linalg.norm(coords - center, axis=-1)))
+    if not np.isfinite(r_max) or r_max <= 0.0:
+        return grad
+    # Exact per-row max distance lies in [r_max, 2 * r_max] around centroid radius.
+    dist_tol = 1e-12 * r_max
+    tree = cKDTree(coords)
+    k_init = min(k_eff + 1, n_nodes)
+    d_all, idx_all = tree.query(coords, k=k_init)
+    if k_init == 1:
+        d_all = d_all[:, None]
+        idx_all = idx_all[:, None]
     abs_dphi_samples = []
     for i in range(n_nodes):
-        d_row = dists[i]
-        row_scale = float(np.max(d_row))
-        if not np.isfinite(row_scale) or row_scale <= 0.0:
-            continue
-        dist_tol = 1e-12 * row_scale
-        cand = np.argsort(d_row, kind="mergesort")
-        nbrs = np.array(
-            [j for j in cand if j != i and d_row[j] > dist_tol][:k_eff],
-            dtype=np.intp,
-        )
+        d_row = d_all[i]
+        idx_row = idx_all[i]
+        mask = (idx_row != i) & (d_row > dist_tol)
+        if np.count_nonzero(mask) < k_eff and k_init < n_nodes:
+            k_more = k_init
+            while k_more < n_nodes:
+                k_more = min(n_nodes, max(2 * k_more, k_eff + 16))
+                d_row, idx_row = tree.query(coords[i], k=k_more)
+                d_row = np.atleast_1d(d_row)
+                idx_row = np.atleast_1d(idx_row)
+                mask = (idx_row != i) & (d_row > dist_tol)
+                if np.count_nonzero(mask) >= k_eff:
+                    break
+        nbrs = np.asarray(idx_row[mask][:k_eff], dtype=np.intp)
+        d_nbr = np.asarray(d_row[mask][:k_eff], dtype=np.float64)
         if nbrs.size == 0:
             continue
         pinv_dx, w = _weighted_pinv_and_weights(
-            coords[nbrs] - coords[i], d_row[nbrs], distance_weighted
+            coords[nbrs] - coords[i], d_nbr, distance_weighted
         )
         dphi = _wrap_angle(phi[:, nbrs] - phi[:, i : i + 1])
         abs_dphi_samples.append(np.abs(dphi))

@@ -633,6 +633,10 @@ struct FindEquilibriaOptions {
   double tol = 1e-10;         ///< Residual convergence tolerance `||f(u)||_2`.
   double merge_tol = 1e-5;    ///< Euclidean deduplication distance between equilibria.
   uint64_t seed = 42;         ///< Deterministic PRNG seed for multi-start sampling.
+  /// Optional subset of active state indices when freezing variables (empty = all active).
+  std::vector<int> active_indices;
+  /// Full template state vector (length `ctx.ndim()`) supplying values for frozen variables.
+  std::vector<double> template_state;
 };
 
 /// @brief Linearized stability classification summary from Jacobian eigenvalues.
@@ -759,11 +763,73 @@ inline bool damped_newton_step_lm(int n, const double *J, const double *f,
 /// @throws std::invalid_argument If `ndim <= 0` or `opts` dimensions mismatch.
 inline std::vector<EquilibriumPoint> find_equilibria_node(
     const ad::NodeEvalContext &ctx, const FindEquilibriaOptions &opts = {}) {
-  const int ndim = ctx.ndim();
-  if (ndim <= 0) {
+  const int full_ndim = ctx.ndim();
+  if (full_ndim <= 0) {
     throw std::invalid_argument("find_equilibria_node: ndim must be > 0");
   }
+  const bool has_freeze = !opts.active_indices.empty();
+  std::vector<size_t> act_idx;
+  std::vector<double> tmpl;
+  if (!opts.template_state.empty()) {
+    if (opts.template_state.size() != static_cast<size_t>(full_ndim)) {
+      throw std::invalid_argument(
+          "find_equilibria_node: template_state length must equal ctx.ndim()");
+    }
+    for (double tv : opts.template_state) {
+      if (!std::isfinite(tv)) {
+        throw std::invalid_argument(
+            "find_equilibria_node: template_state values must be finite");
+      }
+    }
+  }
+  if (has_freeze) {
+    if (opts.template_state.size() != static_cast<size_t>(full_ndim)) {
+      throw std::invalid_argument(
+          "find_equilibria_node: template_state length must equal ctx.ndim()");
+    }
+    tmpl = opts.template_state;
+    act_idx.reserve(opts.active_indices.size());
+    std::vector<uint8_t> seen(static_cast<size_t>(full_ndim), 0u);
+    for (int ai : opts.active_indices) {
+      if (ai < 0 || ai >= full_ndim || seen[static_cast<size_t>(ai)]) {
+        throw std::invalid_argument(
+            "find_equilibria_node: active_indices must be unique and in [0, ndim)");
+      }
+      seen[static_cast<size_t>(ai)] = 1u;
+      act_idx.push_back(static_cast<size_t>(ai));
+    }
+  }
+  const int ndim = has_freeze ? static_cast<int>(act_idx.size()) : full_ndim;
   const size_t N = static_cast<size_t>(ndim);
+  const size_t full_N = static_cast<size_t>(full_ndim);
+  std::vector<double> u_full(full_N), f_full(full_N), J_full(full_N * full_N);
+  auto eval_f_red = [&](const double *u_red, double *f_out) {
+    if (!has_freeze) {
+      ad::eval_single_node_f(ctx, u_red, nullptr, f_out);
+      return;
+    }
+    std::copy(tmpl.begin(), tmpl.end(), u_full.begin());
+    for (size_t i = 0; i < N; ++i) u_full[act_idx[i]] = u_red[i];
+    ad::eval_single_node_f(ctx, u_full.data(), nullptr, f_full.data());
+    for (size_t i = 0; i < N; ++i) f_out[i] = f_full[act_idx[i]];
+  };
+  auto eval_jac_red = [&](const double *u_red, double *f_out, double *J_out) {
+    if (!has_freeze) {
+      ad::eval_single_node_jac(ctx, u_red, nullptr, nullptr, 0, f_out, J_out,
+                               nullptr);
+      return;
+    }
+    std::copy(tmpl.begin(), tmpl.end(), u_full.begin());
+    for (size_t i = 0; i < N; ++i) u_full[act_idx[i]] = u_red[i];
+    ad::eval_single_node_jac(ctx, u_full.data(), nullptr, nullptr, 0,
+                             f_full.data(), J_full.data(), nullptr);
+    for (size_t i = 0; i < N; ++i) {
+      f_out[i] = f_full[act_idx[i]];
+      for (size_t j = 0; j < N; ++j) {
+        J_out[i * N + j] = J_full[act_idx[i] * full_N + act_idx[j]];
+      }
+    }
+  };
 
   // Build effective bounds (actual constraints) and finite sampling box.
   std::vector<double> lo_bound(N, -std::numeric_limits<double>::infinity());
@@ -873,8 +939,7 @@ inline std::vector<EquilibriumPoint> find_equilibria_node(
 
     for (int it = 0; it < max_iter; ++it) {
       try {
-        ad::eval_single_node_jac(ctx, u.data(), nullptr, nullptr, 0, f.data(),
-                                 J.data(), nullptr);
+        eval_jac_red(u.data(), f.data(), J.data());
       } catch (...) {
         break;
       }
@@ -918,7 +983,7 @@ inline std::vector<EquilibriumPoint> find_equilibria_node(
         clamp_to_bounds(u_trial);
         bool eval_ok = true;
         try {
-          ad::eval_single_node_f(ctx, u_trial.data(), nullptr, f_trial.data());
+          eval_f_red(u_trial.data(), f_trial.data());
         } catch (...) {
           eval_ok = false;
         }
@@ -945,8 +1010,7 @@ inline std::vector<EquilibriumPoint> find_equilibria_node(
 
     // Final exact verification & Jacobian evaluation at converged root
     try {
-      ad::eval_single_node_jac(ctx, u.data(), nullptr, nullptr, 0, f.data(),
-                               J.data(), nullptr);
+      eval_jac_red(u.data(), f.data(), J.data());
     } catch (...) {
       continue;
     }

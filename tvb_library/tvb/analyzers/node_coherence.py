@@ -33,8 +33,6 @@ Compute cross coherence between all nodes in a time series.
 """
 
 import numpy
-import matplotlib.mlab as mlab
-from matplotlib.pylab import detrend_linear
 import tvb.datatypes.spectral as spectral
 from tvb.basic.logger.builder import get_logger
 from tvb.basic.neotraits.api import narray_describe
@@ -67,22 +65,35 @@ def _hamming(M, sym=True):
 
 
 def _coherence_mlab_slice(slice_data, sample_rate, nfft, out):
-    nnode = slice_data.shape[1]
+    nt, nnode = slice_data.shape
+    if nt < 2 * nfft:
+        raise ValueError(
+            "Coherence is calculated by averaging over *NFFT* length "
+            "segments.  Your signal is too short for your choice of *NFFT*."
+        )
     centered = slice_data.astype(numpy.float64, copy=True)
     centered -= centered.mean(axis=0)[numpy.newaxis, :]
-    freq = None
-    for n1 in range(nnode):
-        for n2 in range(nnode):
-            cxy, freq = mlab.cohere(
-                centered[:, n1],
-                centered[:, n2],
-                NFFT=nfft,
-                Fs=sample_rate,
-                detrend=detrend_linear,
-                window=mlab.window_none,
-            )
-            out[:, n1, n2] = cxy
-    return freq
+    nseg = nt // nfft
+    segs = centered[: nseg * nfft].reshape(nseg, nfft, nnode)
+    # Match mlab.cohere(..., detrend=detrend_linear, window=mlab.window_none, noverlap=0)
+    x = numpy.arange(nfft, dtype=numpy.float64)
+    x_mean = x.mean()
+    xc = x - x_mean
+    denom = float(numpy.dot(xc, xc))
+    y_mean = segs.mean(axis=1, keepdims=True)
+    if denom > 0.0:
+        slope = numpy.sum(xc[numpy.newaxis, :, numpy.newaxis] * (segs - y_mean), axis=1, keepdims=True) / denom
+        segs = segs - (slope * x[numpy.newaxis, :, numpy.newaxis] + (y_mean - slope * x_mean))
+    else:
+        segs = segs - y_mean
+    spec = numpy.fft.rfft(segs, n=nfft, axis=1)  # (nseg, nfreq, nnode)
+    # Onesided normalization factors cancel identically in |Pxy|^2 / (Pxx * Pyy).
+    pxy = numpy.einsum("sfi,sfj->fij", spec, spec.conj()) / float(nseg)
+    pxx = numpy.sum(spec.real * spec.real + spec.imag * spec.imag, axis=0) / float(nseg)
+    mag2 = pxy.real * pxy.real + pxy.imag * pxy.imag
+    with numpy.errstate(divide="ignore", invalid="ignore"):
+        out[:] = mag2 / (pxx[:, :, numpy.newaxis] * pxx[:, numpy.newaxis, :])
+    return numpy.fft.rfftfreq(nfft, 1.0 / sample_rate)
 
 
 def coherence_mlab(data, sample_rate, nfft=256):

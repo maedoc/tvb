@@ -89,7 +89,12 @@ void bind_ml_submodule(nb::module_ &m) {
            nb::arg("off"), nb::arg("shape"), nb::arg("rg") = false,
            nb::arg("name") = std::string{})
       .def_prop_ro("off", &DlTensor::off)
-      .def_prop_ro("shape", &DlTensor::shape)
+      .def_prop_ro("shape", [](const DlTensor &t) {
+        const auto &sh = t.shape();
+        nb::list out;
+        for (int64_t d : sh) out.append(d);
+        return nb::tuple(out);
+      })
       .def_prop_ro("size", &DlTensor::size)
       .def_prop_ro("rg", &DlTensor::rg)
       .def_prop_ro("name", &DlTensor::name)
@@ -98,14 +103,27 @@ void bind_ml_submodule(nb::module_ &m) {
         return t.grad();
       });
 
-  nb::class_<DlTape>(ml_m, "DlTape")
-      .def(nb::init<>())
+  nb::class_<DlTape>(ml_m, "DlTape", nb::dynamic_attr())
+      .def(
+          "__init__",
+          [](DlTape *self) {
+            new (self) DlTape();
+          })
       .def_rw("pre", &DlTape::pre)
       .def_rw("iter_cmds", &DlTape::iter_cmds)
       .def_rw("post", &DlTape::post)
       .def_rw("n_iter", &DlTape::n_iter)
       .def_prop_rw(
           "static_data",
+          [](const DlTape &t) {
+            return vec_to_ndarray(t.static_data, {t.static_data.size()});
+          },
+          [](DlTape &t, nb::handle h) {
+            t.static_data = extract_f32_or_u32_bits(h);
+          },
+          nb::for_getter(nb::rv_policy::automatic))
+      .def_prop_rw(
+          "static",
           [](const DlTape &t) {
             return vec_to_ndarray(t.static_data, {t.static_data.size()});
           },
@@ -146,7 +164,7 @@ void bind_ml_submodule(nb::module_ &m) {
       },
       nb::arg("tape"));
 
-  nb::class_<DlGraph>(ml_m, "DlGraph")
+  nb::class_<DlGraph>(ml_m, "DlGraph", nb::dynamic_attr())
       .def(nb::init<>())
       .def_prop_ro("cur", &DlGraph::cur)
       .def_prop_ro("P", &DlGraph::P)
@@ -284,8 +302,13 @@ void bind_ml_submodule(nb::module_ &m) {
       .def("backward", &DlGraph::backward, nb::arg("loss") = nb::none())
       .def(
           "adam",
-          [](DlGraph &g, nb::handle lr_h, std::pair<float, float> betas,
-             float eps, float wd) {
+          [](nb::handle self_h, nb::handle lr_h,
+             std::pair<float, float> betas, float eps, float wd) {
+            DlGraph &g = nb::cast<DlGraph &>(self_h);
+            if (nb::isinstance<nb::bool_>(lr_h)) {
+              throw std::invalid_argument(
+                  "DlGraph.adam: lr_fn must be a float or callable, not bool");
+            }
             float scalar_lr = 0.0f;
             if (nb::try_cast(lr_h, scalar_lr)) {
               g.adam(scalar_lr, betas.first, betas.second, eps, wd);
@@ -295,21 +318,64 @@ void bind_ml_submodule(nb::module_ &m) {
               throw std::invalid_argument(
                   "DlGraph.adam: lr_fn must be a float or callable");
             }
+            auto py_obj_deleter = [](nb::object *p) {
+#if defined(PY_VERSION_HEX) && PY_VERSION_HEX >= 0x030D0000 && \
+    (!defined(Py_LIMITED_API) || Py_LIMITED_API >= 0x030D0000)
+              const bool py_alive =
+                  Py_IsInitialized() && !Py_IsFinalizing();
+#else
+              const bool py_alive = (Py_IsInitialized() != 0);
+#endif
+              if (py_alive) {
+                nb::gil_scoped_acquire gil;
+                delete p;
+              } else {
+                p->release().ptr();
+                delete p;
+              }
+            };
+            // Store callable in Python __dict__ so cyclic GC can break
+            // graph/tape <-> closure/__globals__ reference cycles.
+            PyObject *raw_wref = PyWeakref_NewRef(lr_h.ptr(), nullptr);
+            bool use_weak = (raw_wref != nullptr);
+            if (!use_weak) {
+              PyErr_Clear();
+            } else {
+              nb::list fn_list;
+              if (nb::hasattr(self_h, "_py_adam_fns")) {
+                fn_list = nb::cast<nb::list>(nb::getattr(self_h, "_py_adam_fns"));
+              } else {
+                nb::setattr(self_h, "_py_adam_fns", fn_list);
+              }
+              fn_list.append(lr_h);
+            }
             auto fn_ptr = std::shared_ptr<nb::object>(
-                new nb::object(nb::borrow<nb::object>(lr_h)),
-                [](nb::object *p) {
-                  if (Py_IsInitialized()) {
-                    nb::gil_scoped_acquire gil;
-                    delete p;
-                  } else {
-                    p->release().ptr();
-                    delete p;
-                  }
-                });
+                use_weak ? new nb::object(nb::steal<nb::object>(raw_wref))
+                         : new nb::object(nb::borrow<nb::object>(lr_h)),
+                py_obj_deleter);
             g.adam(
-                [fn_ptr](uint32_t k) -> float {
+                [fn_ptr, use_weak](uint32_t k) -> float {
                   nb::gil_scoped_acquire gil;
-                  return nb::cast<float>((*fn_ptr)(k));
+                  nb::object fn_obj;
+                  if (use_weak) {
+                    PyObject *target = PyWeakref_GetObject(fn_ptr->ptr());
+                    if (target == nullptr || target == Py_None) {
+                      throw std::runtime_error(
+                          "DlGraph.adam: lr_fn expired after graph/tape was "
+                          "destroyed");
+                    }
+                    fn_obj = nb::borrow<nb::object>(target);
+                  } else {
+                    fn_obj = *fn_ptr;
+                  }
+                  nb::object val = fn_obj(k);
+                  float out = 0.0f;
+                  if (nb::isinstance<nb::bool_>(val) ||
+                      !nb::try_cast(val, out)) {
+                    throw std::invalid_argument(
+                        "DlGraph.adam: lr_fn must return a float");
+                  }
+                  return out;
                 },
                 betas.first, betas.second, eps, wd);
           },
@@ -319,8 +385,9 @@ void bind_ml_submodule(nb::module_ &m) {
       .def("log_loss", &DlGraph::log_loss, nb::arg("loss"))
       .def(
           "build",
-          [](DlGraph &g, nb::handle blocks_h, uint32_t n_iter,
+          [](nb::handle self_h, nb::handle blocks_h, uint32_t n_iter,
              std::optional<DlTensor> final_out, bool store_params) {
+            DlGraph &g = nb::cast<DlGraph &>(self_h);
             std::vector<std::map<std::string, std::vector<float>>> blocks;
             if (!blocks_h.is_none()) {
               for (nb::handle blk_h : nb::iter(blocks_h)) {
@@ -338,7 +405,23 @@ void bind_ml_submodule(nb::module_ &m) {
                 blocks.push_back(std::move(blk));
               }
             }
-            return g.build(blocks, n_iter, final_out, store_params);
+            DlTape tp = g.build(blocks, n_iter, final_out, store_params);
+            nb::object py_tp = nb::cast(std::move(tp));
+            if (nb::hasattr(self_h, "_py_adam_fns")) {
+              nb::list src_fns =
+                  nb::cast<nb::list>(nb::getattr(self_h, "_py_adam_fns"));
+              nb::list dst_fns;
+              for (nb::handle f : src_fns) dst_fns.append(f);
+              nb::setattr(py_tp, "_py_adam_fns", dst_fns);
+            }
+            nb::dict meta;
+            meta["P"] = g.P();
+            meta["n_iter"] = n_iter;
+            if (final_out.has_value()) {
+              meta["final_out_off"] = nb::cast<DlTape &>(py_tp).final_out_off;
+            }
+            nb::setattr(py_tp, "meta", meta);
+            return py_tp;
           },
           nb::arg("static_blocks"), nb::arg("n_iter"),
           nb::arg("final_out") = nb::none(), nb::arg("store_params") = true);

@@ -1797,13 +1797,16 @@ void bind_features(nanobind::module_ &parent, nanobind::module_ &m_ir) {
             if (n_c == 1u) {
               out[0] = ::tvb::ks_lz76_norm_1d(src, n_t);
             } else {
-              std::vector<uint8_t> col(n_t);
-              for (size_t c = 0u; c < n_c; ++c) {
-                for (size_t t = 0u; t < n_t; ++t) {
-                  col[t] = src[t * n_c + c];
-                }
-                out[c] = ::tvb::ks_lz76_norm_1d(col.data(), n_t);
-              }
+              ::tvb::core::parallel_for_index(
+                  static_cast<int64_t>(n_c), 0,
+                  [&](int64_t ci) {
+                    const size_t c = static_cast<size_t>(ci);
+                    std::vector<uint8_t> col(n_t);
+                    for (size_t t = 0u; t < n_t; ++t) {
+                      col[t] = src[t * n_c + c];
+                    }
+                    out[c] = ::tvb::ks_lz76_norm_1d(col.data(), n_t);
+                  });
             }
           }
           return nb::cast(make_owned_ndarray<double>(std::move(out), {n_c}),

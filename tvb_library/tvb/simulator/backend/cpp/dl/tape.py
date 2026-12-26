@@ -213,7 +213,7 @@ class Graph:
     def param(self, name: str, shape: Sequence[int], init) -> T:
         if self.P is not None:
             raise RuntimeError("params must precede seal()")
-        t = T(self._alloc(int(np.prod(shape))), shape, True, name)
+        t = _PY_TENSOR(self._alloc(int(np.prod(shape))), shape, True, name)
         self.params.append(t)
         arr = np.asarray(init, np.float32).reshape(-1)
         if arr.size != t.size:
@@ -227,12 +227,12 @@ class Graph:
         self.P = self.cur
         self.cur += self.P  # param-grad block [P, 2P)
         for p in self.params:
-            p.grad = T(p.off + self.P, p.shape, False, p.name + ".g")
+            p.grad = _PY_TENSOR(p.off + self.P, p.shape, False, p.name + ".g")
 
     def tensor(self, shape: Sequence[int], name: str = "", rg: bool = False) -> T:
         if self.P is None:
             raise RuntimeError("seal() must be called before allocating activations/tensors")
-        return T(self._alloc(int(np.prod(shape))), shape, rg, name)
+        return _PY_TENSOR(self._alloc(int(np.prod(shape))), shape, rg, name)
 
     def data(self, name: str, shape: Sequence[int]) -> T:
         t = self.tensor(shape, name, False)
@@ -281,12 +281,12 @@ class Graph:
 
     def _g(self, t: T) -> T:
         if t.grad is None:
-            t.grad = T(self._alloc(t.size), t.shape, False, t.name + ".g")
+            t.grad = _PY_TENSOR(self._alloc(t.size), t.shape, False, t.name + ".g")
         return t.grad
 
     # ---- structural / data movement --------------------------------------
     def view(self, t: T, elem_off: int, shape: Sequence[int]) -> T:
-        v = T(t.off + elem_off, shape, t.rg, t.name + ".view")
+        v = _PY_TENSOR(t.off + elem_off, shape, t.rg, t.name + ".view")
         if elem_off < 0 or elem_off + v.size > t.size:
             raise ValueError(f"view [{elem_off}:{elem_off + v.size}] out of bounds for size {t.size}")
         if t.rg:
@@ -966,7 +966,7 @@ class Graph:
                     self.zero(t.grad.off, t.grad.size)
             self.fill(self._g(loss).off, loss.size, 1.0)
             return
-        if any(isinstance(t.grad, T) for t, _ in self.nodes):
+        if any(isinstance(t.grad, _PY_TENSOR) for t, _ in self.nodes):
             return
         target = self._find_scalar_target()
         if target is not None:
@@ -1050,3 +1050,38 @@ class Graph:
         tp.out_total = max(out_total, 1)
         tp.meta.update(P=self.P, n_iter=n_iter)
         return tp
+
+
+def _load_cpp_ml():
+    try:
+        from .. import _cpp
+
+        return getattr(_cpp, "ml", None)
+    except Exception:
+        return None
+
+
+_CPP_ML = _load_cpp_ml()
+_PY_GRAPH = Graph
+_PY_TENSOR = T
+
+# Tape remains the Python container so direct raw construction with Python
+# ``ops.Cmd`` objects and ``patch=`` callbacks continues to work seamlessly.
+# ``Graph.build(...)`` returns ``_cpp.ml.DlTape`` when ``_cpp.ml`` is present,
+# enabling zero-copy execution via ``_cpp.ml.run_tape_cpu``.
+if (
+    _CPP_ML is not None
+    and hasattr(_CPP_ML, "DlGraph")
+    and hasattr(_CPP_ML, "DlTape")
+    and hasattr(_CPP_ML, "DlTensor")
+):
+    T = _CPP_ML.DlTensor  # type: ignore[misc,assignment]
+    Tensor = T
+
+    class Graph(_CPP_ML.DlGraph):  # type: ignore[no-redef,misc]
+        """C++-backed imperative tape graph recorder (``_cpp.ml.DlGraph``)."""
+
+        def _g(self, t):
+            if t.grad is None:
+                raise ValueError(f"Tensor {getattr(t, 'name', '')!r} has no allocated gradient")
+            return t.grad

@@ -387,45 +387,52 @@ class Surface(HasTraits):
     def compute_vertex_normals(self):
         """
         Estimates vertex normals, based on triangle normals weighted by the
-        angle they subtend at each vertex...
+        angle they subtend at each vertex (vectorized via ``np.add.at``).
         """
-        vert_norms = numpy.zeros((self.number_of_vertices, 3), dtype=numpy.float64)
-        bad_normal_count = 0
-        tri_angles_all = self.triangle_angles
-        for k in range(self.number_of_vertices):
-            tri_list = list(self.vertex_triangles[k])
-            vn = None
-            if tri_list:
-                tri_idx = numpy.asarray(tri_list, dtype=numpy.int64)
-                angle_mask = self.triangles[tri_idx, :] == k
-                angle_vals = numpy.where(angle_mask, tri_angles_all[tri_idx, :], 0.0).sum(axis=1)
-                tri_norms = self.triangle_normals[tri_idx, :]
-                valid = (
-                    numpy.isfinite(angle_vals)
-                    & (angle_vals > 0.0)
-                    & numpy.all(numpy.isfinite(tri_norms), axis=1)
-                    & (numpy.sum(tri_norms ** 2, axis=1) > 0.0)
-                )
-                if numpy.any(valid):
-                    w = angle_vals[valid]
-                    w_sum = float(numpy.sum(w))
-                    if w_sum > 0.0 and numpy.isfinite(w_sum):
-                        cand = numpy.sum((w / w_sum)[:, numpy.newaxis] * tri_norms[valid], axis=0)
-                        cand_norm = float(numpy.sqrt(numpy.sum(cand ** 2)))
-                        if cand_norm > 0.0 and numpy.isfinite(cand_norm):
-                            vn = cand / cand_norm
-            if vn is None:
-                # If incident triangles are degenerate/absent or cancel, fall back to unit position vector
-                pos = self.vertices[k]
-                pos_norm = float(numpy.sqrt(numpy.dot(pos, pos)))
-                if pos_norm > 0.0 and numpy.isfinite(pos_norm):
-                    vert_norms[k, :] = pos / pos_norm
-                else:
-                    vert_norms[k, :] = 0.0
-                bad_normal_count += 1
-            else:
-                vert_norms[k, :] = vn
+        n_v = self.number_of_vertices or self.vertices.shape[0]
+        tris = numpy.asarray(self.triangles, dtype=numpy.int64)
+        tri_angles = numpy.asarray(self.triangle_angles, dtype=numpy.float64)
+        tri_norms = numpy.asarray(self.triangle_normals, dtype=numpy.float64)
+        if tri_norms.size == 0 or tri_norms.shape != (tris.shape[0], 3):
+            self.compute_triangle_normals()
+            tri_norms = numpy.asarray(self.triangle_normals, dtype=numpy.float64)
+
+        vert_norms = numpy.zeros((n_v, 3), dtype=numpy.float64)
+        w_sum = numpy.zeros(n_v, dtype=numpy.float64)
+        if tris.size > 0:
+            tn_valid = (
+                numpy.all(numpy.isfinite(tri_norms), axis=1)
+                & (numpy.sum(tri_norms * tri_norms, axis=1) > 0.0)
+            )
+            w_corners = numpy.where(
+                tn_valid[:, numpy.newaxis] & numpy.isfinite(tri_angles) & (tri_angles > 0.0),
+                tri_angles,
+                0.0,
+            )
+            flat_v = tris.ravel()
+            flat_w = w_corners.ravel()
+            numpy.add.at(w_sum, flat_v, flat_w)
+            valid_c = flat_w > 0.0
+            if numpy.any(valid_c):
+                tri_rep = numpy.repeat(tri_norms, 3, axis=0)
+                numpy.add.at(vert_norms, flat_v[valid_c], tri_rep[valid_c] * flat_w[valid_c, numpy.newaxis])
+
+        good_w = numpy.isfinite(w_sum) & (w_sum > 0.0)
+        vert_norms[good_w] /= w_sum[good_w, numpy.newaxis]
+        vn_len = numpy.sqrt(numpy.sum(vert_norms * vert_norms, axis=1))
+        good_n = good_w & numpy.isfinite(vn_len) & (vn_len > 0.0)
+        vert_norms[good_n] /= vn_len[good_n, numpy.newaxis]
+
+        bad_mask = ~good_n
+        bad_normal_count = int(numpy.count_nonzero(bad_mask))
         if bad_normal_count:
+            # If incident triangles are degenerate/absent or cancel, fall back to unit position vector
+            pos = numpy.asarray(self.vertices[bad_mask], dtype=numpy.float64)
+            pos_norm = numpy.sqrt(numpy.sum(pos * pos, axis=1))
+            pos_ok = numpy.isfinite(pos_norm) & (pos_norm > 0.0)
+            fallback = numpy.zeros_like(pos, dtype=numpy.float64)
+            fallback[pos_ok] = pos[pos_ok] / pos_norm[pos_ok, numpy.newaxis]
+            vert_norms[bad_mask] = fallback
             self.log.warning(" %d vertices have bad normals" % bad_normal_count)
         self.vertex_normals = vert_norms
         self.log.debug("vertex_normals")
@@ -657,22 +664,37 @@ class Surface(HasTraits):
 
         """
 
-        from math import exp, pi
-
-        assert fv.shape[0] == self.vertices.shape[0]
+        fv_arr = numpy.asarray(fv, dtype=numpy.float64)
+        assert fv_arr.shape[0] == self.vertices.shape[0]
         assert hasattr(self, 'geodesic_distance_matrix')
 
-        lbo = numpy.zeros(fv.shape, dtype=numpy.float64)
+        n_v = self.vertices.shape[0]
+        tris = numpy.asarray(self.triangles, dtype=numpy.int64)
+        areas = numpy.asarray(self.triangle_areas, dtype=numpy.float64).ravel()
+        v_area = numpy.zeros(n_v, dtype=numpy.float64)
+        if tris.size > 0:
+            numpy.add.at(v_area, tris.ravel(), numpy.repeat(areas / 3.0, 3))
+
         gd = self.geodesic_distance_matrix
-        for w in range(len(self.vertices)):
-            mesh_sum = 0.0
-            for t in range(len(self.triangles)):
-                face_sum = 0.0
-                for p in self.triangles[t]:
-                    face_sum += exp(-gd[w, p] ** 2 / (4 * h)) * (fv[p] - fv[w])
-                face_sum *= float(numpy.asarray(self.triangle_areas[t]).item()) / 3.0
-                mesh_sum += face_sum
-            lbo[w] = mesh_sum / (4.0 * pi * h ** 2)
+        is_sparse = scipy.sparse.issparse(gd)
+        inv_4h = -1.0 / (4.0 * float(h))
+        inv_norm = 1.0 / (4.0 * numpy.pi * float(h) ** 2)
+        lbo = numpy.empty((n_v,) + fv_arr.shape[1:], dtype=numpy.float64)
+        chunk = 512
+        for w0 in range(0, n_v, chunk):
+            w1 = min(n_v, w0 + chunk)
+            gd_blk = gd[w0:w1, :].toarray() if is_sparse else gd[w0:w1, :]
+            gd_blk = numpy.asarray(gd_blk, dtype=numpy.float64)
+            wk = numpy.exp(gd_blk * gd_blk * inv_4h) * v_area[numpy.newaxis, :]
+            row_sum = wk.sum(axis=1)
+            if fv_arr.ndim == 1:
+                lbo[w0:w1] = (wk @ fv_arr - row_sum * fv_arr[w0:w1]) * inv_norm
+            else:
+                rs_shape = (row_sum.shape[0],) + (1,) * (fv_arr.ndim - 1)
+                lbo[w0:w1] = (
+                    numpy.tensordot(wk, fv_arr, axes=([1], [0]))
+                    - row_sum.reshape(rs_shape) * fv_arr[w0:w1]
+                ) * inv_norm
 
         return lbo
 

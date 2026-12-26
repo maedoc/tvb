@@ -94,6 +94,9 @@ def _run_cpp_adamw(
     rcfg.n_steps = int(n_steps)
     rcfg.restore_best = bool(opt.restore_best)
     rcfg.tol = opt.tol
+    if opt.lr_multipliers:
+        mult = _build_lr_mult_vec(problem, init_z.size, opt.lr_multipliers)
+        rcfg.lr_multipliers = mult[active].tolist()
     try:
         rres = _cpp_fit.run_adamw_cpp(cpp_post, rcfg, u0)
     except RuntimeError as exc:
@@ -237,7 +240,7 @@ class AdamWOptimizer(ReprHTMLMixin):
         init_z = _resolve_init_z(problem, z0)
         total_sched = int(self.total_steps) if self.total_steps is not None else int(n_steps)
         use_groups = bool(self.lr_multipliers)
-        if callback is None and not use_groups:
+        if callback is None:
             res = _run_cpp_adamw(self, problem, init_z, total_sched, int(n_steps), t0)
             if res is not None:
                 return res
@@ -975,6 +978,134 @@ def _run_adaptive_loop(
     )
 
 
+def _run_cpp_adaptive(
+    cpp_runner: Callable[[Any, Any, np.ndarray], Any],
+    rcfg: Any,
+    problem: Any,
+    init_z: np.ndarray,
+    mult: np.ndarray,
+    has_lr_mult: bool,
+    message: str,
+    abort_prefix: str,
+    t0: float,
+) -> Optional[FitResult]:
+    cpp_bundle = _try_cpp_z_posterior(problem, init_z)
+    if cpp_bundle is None:
+        return None
+    cpp_post, u0, active = cpp_bundle
+    if has_lr_mult:
+        rcfg.lr_multipliers = mult[active].tolist()
+    try:
+        rres = cpp_runner(cpp_post, rcfg, u0)
+    except RuntimeError as exc:
+        ev0 = problem.evaluate(init_z, compute_grad=False)
+        return FitResult(
+            params=problem.params_dict(init_z),
+            theta=ev0.theta,
+            z=init_z.copy(),
+            loss=ev0.loss,
+            data_loss=ev0.data_loss,
+            prior_loss=ev0.prior_loss,
+            success=False,
+            n_iter=0,
+            message=f"{abort_prefix}: {exc}",
+            history_loss=[float(ev0.loss)] if np.isfinite(ev0.loss) else [],
+            history_grad_norm=[],
+            outputs=ev0.outputs,
+            elapsed_seconds=time.perf_counter() - t0,
+        )
+    z_final = init_z.copy()
+    z_final[active] = np.asarray(rres.z_opt, dtype=np.float64)
+    final_ev = problem.evaluate(z_final, compute_grad=False)
+    return FitResult(
+        params=problem.params_dict(z_final),
+        theta=final_ev.theta,
+        z=z_final,
+        loss=final_ev.loss,
+        data_loss=final_ev.data_loss,
+        prior_loss=final_ev.prior_loss,
+        success=bool(rres.success and np.isfinite(final_ev.loss)),
+        n_iter=int(rres.n_iter),
+        message=message,
+        history_loss=[float(v) for v in rres.history_loss],
+        history_grad_norm=[float(v) for v in rres.history_grad_norm],
+        outputs=final_ev.outputs,
+        elapsed_seconds=time.perf_counter() - t0,
+        best_iter=int(rres.best_iter),
+        restored_best=bool(rres.restored_best),
+        final_loss=float(rres.final_loss),
+    )
+
+
+def _run_cpp_adabelief(
+    opt: AdaBeliefOptimizer,
+    problem: Any,
+    init_z: np.ndarray,
+    mult: np.ndarray,
+    total_sched: int,
+    n_steps: int,
+    t0: float,
+) -> Optional[FitResult]:
+    rcfg = _cpp_fit.CppAdaBeliefRunConfig()
+    rcfg.lr = opt.lr
+    rcfg.beta1 = opt.beta1
+    rcfg.beta2 = opt.beta2
+    rcfg.eps = opt.eps
+    rcfg.weight_decay = opt.weight_decay
+    rcfg.max_grad_norm = opt.max_grad_norm
+    rcfg.warmup_steps = int(opt.warmup_steps)
+    rcfg.total_steps = total_sched
+    rcfg.n_steps = int(n_steps)
+    rcfg.restore_best = bool(opt.restore_best)
+    rcfg.tol = opt.tol
+    return _run_cpp_adaptive(
+        _cpp_fit.run_adabelief_cpp,
+        rcfg,
+        problem,
+        init_z,
+        mult,
+        bool(opt.lr_multipliers),
+        "AdaBelief completed",
+        "CppAdaBelief aborted",
+        t0,
+    )
+
+
+def _run_cpp_rmsprop(
+    opt: RMSPropOptimizer,
+    problem: Any,
+    init_z: np.ndarray,
+    mult: np.ndarray,
+    total_sched: int,
+    n_steps: int,
+    t0: float,
+) -> Optional[FitResult]:
+    rcfg = _cpp_fit.CppRMSPropRunConfig()
+    rcfg.lr = opt.lr
+    rcfg.rho = opt.rho
+    rcfg.eps = opt.eps
+    rcfg.momentum = opt.momentum
+    rcfg.centered = bool(opt.centered)
+    rcfg.weight_decay = opt.weight_decay
+    rcfg.max_grad_norm = opt.max_grad_norm
+    rcfg.warmup_steps = int(opt.warmup_steps)
+    rcfg.total_steps = total_sched
+    rcfg.n_steps = int(n_steps)
+    rcfg.restore_best = bool(opt.restore_best)
+    rcfg.tol = opt.tol
+    return _run_cpp_adaptive(
+        _cpp_fit.run_rmsprop_cpp,
+        rcfg,
+        problem,
+        init_z,
+        mult,
+        bool(opt.lr_multipliers),
+        "RMSProp completed",
+        "CppRMSProp aborted",
+        t0,
+    )
+
+
 class AdaBeliefOptimizer(ReprHTMLMixin):
     """AdaBelief adaptive optimizer (Zhuang et al. 2020; Pille et al. 2026 Eq. 13)."""
 
@@ -1019,9 +1150,15 @@ class AdaBeliefOptimizer(ReprHTMLMixin):
     ) -> FitResult:
         init_z = _resolve_init_z(problem, z0)
         mult = _build_lr_mult_vec(problem, init_z.size, self.lr_multipliers)
+        total_sched = int(self.total_steps) if self.total_steps is not None else 0
+        if callback is None:
+            res = _run_cpp_adabelief(
+                self, problem, init_z, mult, total_sched, int(n_steps), time.perf_counter()
+            )
+            if res is not None:
+                return res
         m = np.zeros_like(init_z)
         s = np.zeros_like(init_z)
-        total_sched = int(self.total_steps) if self.total_steps is not None else 0
 
         def _step(z: np.ndarray, g: np.ndarray, lr_t: float, t: int) -> np.ndarray:
             nonlocal m, s
@@ -1104,10 +1241,16 @@ class RMSPropOptimizer(ReprHTMLMixin):
     ) -> FitResult:
         init_z = _resolve_init_z(problem, z0)
         mult = _build_lr_mult_vec(problem, init_z.size, self.lr_multipliers)
+        total_sched = int(self.total_steps) if self.total_steps is not None else 0
+        if callback is None:
+            res = _run_cpp_rmsprop(
+                self, problem, init_z, mult, total_sched, int(n_steps), time.perf_counter()
+            )
+            if res is not None:
+                return res
         v = np.zeros_like(init_z)
         g_avg = np.zeros_like(init_z)
         buf = np.zeros_like(init_z)
-        total_sched = int(self.total_steps) if self.total_steps is not None else 0
 
         def _step(z: np.ndarray, g: np.ndarray, lr_t: float, _t: int) -> np.ndarray:
             nonlocal v, g_avg, buf

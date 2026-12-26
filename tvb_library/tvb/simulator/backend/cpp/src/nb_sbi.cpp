@@ -917,9 +917,11 @@ void bind_infer_submodule(nb::module_ &m) {
              nb::object permute, int n_bins, double tail_bound, int d_model,
              int n_heads, int enc_n_blocks, int ffn_mult, nb::object attn_type,
              int seq_len, int token_dim, nb::object attn_bias,
-             int ensemble_size) {
+             int ensemble_size, double diag_floor, double log_diag_limit) {
             EstimatorParams ep;
             ep.n_components = n_components;
+            ep.diag_floor = diag_floor;
+            ep.log_diag_limit = log_diag_limit;
             ep.n_blocks = n_blocks;
             ep.hidden_dims = parse_hidden_dims(hidden_dims, hidden_units,
                                                n_hidden_layers, {32, 32});
@@ -956,8 +958,11 @@ void bind_infer_submodule(nb::module_ &m) {
           nb::arg("n_heads") = 2, nb::arg("enc_n_blocks") = 2,
           nb::arg("ffn_mult") = 2, nb::arg("attn_type") = nb::none(),
           nb::arg("seq_len") = 0, nb::arg("token_dim") = 0,
-          nb::arg("attn_bias") = nb::none(), nb::arg("ensemble_size") = 1)
+          nb::arg("attn_bias") = nb::none(), nb::arg("ensemble_size") = 1,
+          nb::arg("diag_floor") = 1e-4, nb::arg("log_diag_limit") = 20.0)
       .def_rw("n_components", &EstimatorParams::n_components)
+      .def_rw("diag_floor", &EstimatorParams::diag_floor)
+      .def_rw("log_diag_limit", &EstimatorParams::log_diag_limit)
       .def_rw("n_blocks", &EstimatorParams::n_blocks)
       .def_rw("hidden_dims", &EstimatorParams::hidden_dims)
       .def_rw("context_units", &EstimatorParams::context_units)

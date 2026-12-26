@@ -37,9 +37,8 @@ Reference:
 from __future__ import annotations
 
 import math
-import multiprocessing as mp
 import os
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Sequence, Tuple
 
 import matplotlib.patches as mpatches
@@ -944,17 +943,28 @@ def _run_condition(
     }
 
 
-_FORK_CONN: Dict[str, object] | None = None
+def _warm_expr_models() -> None:
+    """Register all 4 custom ExprVm models once on the main thread before spawning workers."""
+    try:
+        from tvb.simulator.backend.cpp import expr_compiler
+    except Exception:
+        return
+    for m in (
+        GriffithsCorticalWCExpr(),
+        GriffithsThalamicWCExpr(),
+        BasalGangliaDopamineMFExpr(),
+        CerebellarMicrozoneMFExpr(),
+    ):
+        m.configure()
+        expr_compiler.ensure_custom_expr_model(m)
 
 
 def _run_single_trial_worker(
     task: Tuple[str, float, bool, bool, bool, float, float, int],
+    conn: Dict[str, object],
 ) -> Tuple[str, Dict[str, object]]:
-    """Fork-pool worker running one stochastic C++ mosaic trial + spectral/PLV analysis."""
+    """Thread-pool worker running one stochastic C++ mosaic trial + spectral/PLV analysis."""
     cond_key, dopa_depl, bg_conn, connect_snr_thal, connect_dcn_thal, sim_length_ms, transient_ms, seed = task
-    conn = _FORK_CONN
-    if conn is None:
-        raise RuntimeError("_FORK_CONN was not initialized before forking worker pool.")
     tr = _simulate_single_trial(
         conn,
         dopa_depl=dopa_depl,
@@ -981,11 +991,10 @@ def run_gambosi2026_study(
 ) -> Dict[str, object]:
     """Run the full intact DA-depletion sweep and virtual loop ablation suite.
 
-    Uses a shared POSIX ``fork`` worker pool across all unique ``(condition, trial)``
-    jobs so 9 conditions × 9 trials finish in ~12–20 s on multicore CPUs while
-    preserving exact deterministic per-trial seeds.
+    Uses a GIL-free thread pool across all unique ``(condition, trial)`` jobs
+    so 9 conditions × 9 trials run concurrently over C++ kernels while
+    preserving exact deterministic per-trial seeds and ordering.
     """
-    global _FORK_CONN
     if conn is None:
         conn = load_gambosi2026_mouse_connectome()
 
@@ -1009,16 +1018,11 @@ def run_gambosi2026_study(
         max_workers = min(16, n_cpu, len(tasks))
 
     grouped: Dict[str, List[Dict[str, object]]] = {ckey: [] for ckey, *_ in cond_specs}
-    use_fork = max_workers > 1 and hasattr(os, "fork") and "fork" in mp.get_all_start_methods()
-    if use_fork:
-        _FORK_CONN = conn
-        try:
-            ctx = mp.get_context("fork")
-            with ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx) as ex:
-                for ckey, tr in ex.map(_run_single_trial_worker, tasks):
-                    grouped[ckey].append(tr)
-        finally:
-            _FORK_CONN = None
+    if max_workers > 1 and len(tasks) > 1:
+        _warm_expr_models()
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            for ckey, tr in ex.map(lambda t: _run_single_trial_worker(t, conn), tasks):
+                grouped[ckey].append(tr)
     else:
         for ckey, d, bg, snr, dcn, s0 in cond_specs:
             cond = _run_condition(conn, d, bg, snr, dcn, n_trials, sim_length_ms, transient_ms, s0)

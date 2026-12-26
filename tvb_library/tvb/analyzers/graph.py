@@ -32,7 +32,7 @@ Useful graph analyses.
 """
 
 import numpy
-import networkx
+from scipy.sparse import csgraph, csr_matrix
 
 
 def betweenness_bin(A):
@@ -63,40 +63,43 @@ def betweenness_bin(A):
     
     """
     arr = numpy.asarray(A, dtype=float)
-    G = ((arr != 0.0) & numpy.isfinite(arr)).astype(float)
-    n   = len(G)
-    I   = numpy.eye(n)        # logical ID matrix                                        
-    d   = 1                   # path length
-    number_of_paths_d         = G.copy()           # number of paths of length |d|
-    number_of_shortest_paths_d= G.copy()           # number of shortest paths of length |d|
-    number_of_shortest_paths  = G.copy()           # number of shortest paths of any length
-    length_of_shortest_paths  = G.copy()           # length of shortest paths
-        
-    number_of_shortest_paths[numpy.where(I)] = 1
-    length_of_shortest_paths[numpy.where(I)] = 1
+    G_bool = (arr != 0.0) & numpy.isfinite(arr)
+    n = G_bool.shape[0]
+    if n == 0:
+        return numpy.zeros(0, dtype=float)
+    if n <= 2:
+        return numpy.zeros(n, dtype=float)
+    G_off = G_bool.copy()
+    numpy.fill_diagonal(G_off, False)
+    G_csr = csr_matrix(G_off.astype(float))
+    # Compute exact unweighted shortest-path distances via SciPy Cython BFS
+    dist = csgraph.shortest_path(G_csr, directed=True, unweighted=True)
+    finite_off = numpy.isfinite(dist) & (dist > 0.0)
+    if not numpy.any(finite_off):
+        return numpy.zeros(n, dtype=float)
+    diam = int(numpy.max(dist[finite_off]))
+    if diam < 2:
+        return numpy.zeros(n, dtype=float)
+    # Count shortest paths layer-by-layer (only advancing along dist == d; avoids walk overflow)
+    use_sparse = (G_csr.nnz < 0.25 * n * n) and (n >= 64)
+    G_op = G_csr if use_sparse else G_off.astype(float)
+    G_op_T = G_csr.T.tocsr() if use_sparse else G_op.T
+    layer = (dist == 1.0).astype(float)
+    number_of_shortest_paths = layer.copy()
+    numpy.fill_diagonal(number_of_shortest_paths, 1.0)
+    for d in range(2, diam + 1):
+        layer = (layer @ G_op) * (dist == d)
+        number_of_shortest_paths += layer
 
-    #compute the number of shortest paths and their lengths
-    while numpy.any(number_of_shortest_paths_d):
-        d += 1
-        number_of_paths_d          = numpy.dot(number_of_paths_d, G)
-        number_of_shortest_paths_d = number_of_paths_d * (length_of_shortest_paths == 0)
-        number_of_shortest_paths  += number_of_shortest_paths_d
-        length_of_shortest_paths   = length_of_shortest_paths + d * (number_of_shortest_paths_d != 0)
-
-    length_of_shortest_paths[length_of_shortest_paths == 0] = numpy.inf       # length for disconnected vertices is inf
-    length_of_shortest_paths[numpy.where(I)] = 0.0
-    number_of_shortest_paths[number_of_shortest_paths == 0] = 1.0  # number of shortest paths for disconn vertices is 1
-
-    dependency = numpy.zeros((n, n))  # node on node dependency
-    diam = d - 1                      # graph diameter
-    
-    #calculate dependency
+    number_of_shortest_paths[number_of_shortest_paths == 0.0] = 1.0
+    dependency = numpy.zeros((n, n), dtype=float)
     for d in range(diam, 1, -1):
-        temp = (numpy.dot(((length_of_shortest_paths == d) * (1 + dependency) / number_of_shortest_paths), G.T)
-                * ((length_of_shortest_paths == (d - 1)) * number_of_shortest_paths))
-                #temp: dependencies on vertices |d-1| from source
+        mask_d = dist == d
+        mask_prev = dist == (d - 1)
+        src_dep = (mask_d * (1.0 + dependency)) / number_of_shortest_paths
+        temp = (src_dep @ G_op_T) * (mask_prev * number_of_shortest_paths)
         dependency += temp
-                
+
     return dependency.sum(axis=0)
 
 
@@ -185,26 +188,15 @@ def distance_inv(G):
     :returns: D: matrix of inverse distances
     """
     arr = numpy.asarray(G, dtype=float)
-    G_bin = ((arr != 0.0) & numpy.isfinite(arr)).astype(float)
+    G_bin = (arr != 0.0) & numpy.isfinite(arr)
     n_nodes = G_bin.shape[0]
     if n_nodes == 0:
         return numpy.zeros((0, 0), dtype=float)
-    numpy.fill_diagonal(G_bin, 0.0)
-    L = numpy.zeros(G_bin.shape)
-    D = numpy.eye(n_nodes)
-    n = 1
-    nPATH = G_bin.copy()                 # n-path reachability matrix
-    L[nPATH != 0] = 1.                   # shortest n-path matrix
-
-    while L.sum() != 0:
-        D += n * L
-        n += 1
-        nPATH = (numpy.dot(nPATH, G_bin) > 0).astype(float)
-        L = (nPATH > 0) * (D == 0)
-
-    D[D == 0] = numpy.inf
-    D = 1 / D                                # invert distance
-    D = D - numpy.eye(n_nodes)
+    numpy.fill_diagonal(G_bin, False)
+    dist = csgraph.shortest_path(csr_matrix(G_bin), directed=True, unweighted=True)
+    with numpy.errstate(divide="ignore"):
+        D = numpy.where(numpy.isfinite(dist) & (dist > 0.0), 1.0 / dist, 0.0)
+    numpy.fill_diagonal(D, 0.0)
     return D
 
 
@@ -244,12 +236,13 @@ def get_components_sizes(A):
         return 0
 
     # Binarize without modifying the original matrix (in case A is weighted or signed)
-    temp_A = ((A != 0.0) & numpy.isfinite(A)).astype(float)
-    numpy.fill_diagonal(temp_A, 1.0)
-
-    # Build a NetworkX graph and return the size of the largest connected component.
-    components = networkx.connected_components(networkx.from_numpy_array(temp_A))
-    return max((len(x) for x in components), default=0)
+    temp_A = (A != 0.0) & numpy.isfinite(A)
+    _, labels = csgraph.connected_components(
+        csr_matrix(temp_A), directed=False, return_labels=True
+    )
+    if labels.size == 0:
+        return 0
+    return int(numpy.bincount(labels).max())
 
 
 

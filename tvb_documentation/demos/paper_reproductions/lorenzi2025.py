@@ -29,9 +29,8 @@ Reference:
 
 from __future__ import annotations
 
-import multiprocessing as mp
 import os
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Sequence, Tuple, TypeVar
 
 import matplotlib.patches as mpatches
@@ -106,11 +105,21 @@ LR_VERMIS_PAIRS = [
 
 _T = TypeVar("_T")
 _R = TypeVar("_R")
-_WORKER_CTX: Dict[str, object] = {}
+
+
+def _warm_expr_models(instances: Sequence[models.Model]) -> None:
+    """Register custom ExprVm models once on the main thread before spawning workers."""
+    try:
+        from tvb.simulator.backend.cpp import expr_compiler
+    except Exception:
+        return
+    for m in instances:
+        m.configure()
+        expr_compiler.ensure_custom_expr_model(m)
 
 
 def _parallel_map(fn: Callable[[_T], _R], tasks: Sequence[_T], max_workers: int | None = None) -> List[_R]:
-    """Run *fn* over *tasks* using a fork pool (fallback to sequential if unavailable)."""
+    """Run *fn* over *tasks* using a GIL-free thread pool over C++ kernels."""
     n_tasks = len(tasks)
     if n_tasks <= 1:
         return [fn(t) for t in tasks]
@@ -118,29 +127,8 @@ def _parallel_map(fn: Callable[[_T], _R], tasks: Sequence[_T], max_workers: int 
     n_workers = min(n_workers, n_tasks)
     if n_workers <= 1:
         return [fn(t) for t in tasks]
-    try:
-        ctx = mp.get_context("fork")
-    except ValueError:
-        return [fn(t) for t in tasks]
-    # Keep single OpenMP thread per forked worker to avoid core oversubscription.
-    prev_omp = os.environ.get("OMP_NUM_THREADS")
-    prev_blas = os.environ.get("OPENBLAS_NUM_THREADS")
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    try:
-        with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
-            return list(ex.map(fn, tasks))
-    except (OSError, PermissionError):
-        return [fn(t) for t in tasks]
-    finally:
-        if prev_omp is None:
-            os.environ.pop("OMP_NUM_THREADS", None)
-        else:
-            os.environ["OMP_NUM_THREADS"] = prev_omp
-        if prev_blas is None:
-            os.environ.pop("OPENBLAS_NUM_THREADS", None)
-        else:
-            os.environ["OPENBLAS_NUM_THREADS"] = prev_blas
+    with ThreadPoolExecutor(max_workers=n_workers) as ex:
+        return list(ex.map(fn, tasks))
 
 
 class DecoWongWangDualChannelExpr(models.Model):
@@ -494,9 +482,8 @@ def build_homogeneous_tvb_mosaic(
     return NetworkSet(subnets=[wb]).configure(), [_ww_initial_state(126)]
 
 
-def _open_loop_worker(task: Tuple[int, str]) -> Dict[str, object]:
+def _open_loop_worker(task: Tuple[int, str], ctx: Dict[str, object]) -> Dict[str, object]:
     idx, mname = task
-    ctx = _WORKER_CTX
     sid = ctx["sids"][idx]  # type: ignore[index]
     sub = ctx["subjects"][sid]  # type: ignore[index]
     sim_len_ms = float(ctx["sim_len_ms"])  # type: ignore[arg-type]
@@ -560,19 +547,15 @@ def run_open_loop_study(
     models_list = ("crbl_mf", "ww", "wc", "go")
     tasks = [(idx, mname) for idx in range(len(sids)) for mname in models_list]
 
-    _WORKER_CTX.clear()
-    _WORKER_CTX.update({
+    ctx: Dict[str, object] = {
         "sids": sids,
         "subjects": subjects,
         "sim_len_ms": sim_len_ms,
         "dt": dt,
         "ext_mossy_khz": ext_mossy_khz,
         "intra_crbl_gain": intra_crbl_gain,
-    })
-    try:
-        rows = _parallel_map(_open_loop_worker, tasks, max_workers=max_workers)
-    finally:
-        _WORKER_CTX.clear()
+    }
+    rows = _parallel_map(lambda task: _open_loop_worker(task, ctx), tasks, max_workers=max_workers)
 
     mae_z: Dict[str, List[np.ndarray]] = {m: [] for m in models_list}
     mae_norm: Dict[str, List[np.ndarray]] = {m: [] for m in models_list}
@@ -670,9 +653,8 @@ def _extract_closed_loop_fcs(sim: Simulator) -> Tuple[np.ndarray, np.ndarray, np
     return fc_crbl, fc_dcn, fc_wb, b_crbl[:, 0, :, 0]
 
 
-def _closed_loop_worker(task: Tuple[int, str]) -> Dict[str, object]:
+def _closed_loop_worker(task: Tuple[int, str], ctx: Dict[str, object]) -> Dict[str, object]:
     idx, kind = task
-    ctx = _WORKER_CTX
     sid = ctx["sids"][idx]  # type: ignore[index]
     sub = ctx["subjects"][sid]  # type: ignore[index]
     sim_len_ms = float(ctx["sim_len_ms"])  # type: ignore[arg-type]
@@ -740,8 +722,8 @@ def run_closed_loop_study(
     subjects: Dict[str, Dict[str, np.ndarray]] = dataset["subjects"]
     tasks = [(idx, kind) for idx in range(len(sids)) for kind in ("cmf", "tvb")]
 
-    _WORKER_CTX.clear()
-    _WORKER_CTX.update({
+    _warm_expr_models([DecoWongWangDualChannelExpr(G=np.array([2.0]))])
+    ctx: Dict[str, object] = {
         "sids": sids,
         "subjects": subjects,
         "sim_len_ms": sim_len_ms,
@@ -749,11 +731,8 @@ def run_closed_loop_study(
         "ext_mossy_khz": ext_mossy_khz,
         "intra_crbl_gain": intra_crbl_gain,
         "pc_dcn_gain": pc_dcn_gain,
-    })
-    try:
-        raw_rows = _parallel_map(_closed_loop_worker, tasks, max_workers=max_workers)
-    finally:
-        _WORKER_CTX.clear()
+    }
+    raw_rows = _parallel_map(lambda task: _closed_loop_worker(task, ctx), tasks, max_workers=max_workers)
 
     cmf_by_idx = {int(r["idx"]): r for r in raw_rows if r["kind"] == "cmf"}
     tvb_by_idx = {int(r["idx"]): r for r in raw_rows if r["kind"] == "tvb"}

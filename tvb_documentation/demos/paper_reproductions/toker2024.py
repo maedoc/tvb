@@ -526,19 +526,26 @@ def compute_zero_one_k(
     n_cut = max(5, n // 10)
     lags = np.arange(1, n_cut + 1, dtype=np.float64)
     eta = rng.uniform(-0.5, 0.5, size=(n_c, n_cut)) if sig_eff > 0.0 else None
-    ks = []
-    for ci, c in enumerate(cs):
-        p = np.cumsum(xs * np.cos(t_idx * c))
-        q = np.cumsum(xs * np.sin(t_idx * c))
-        msd = np.array(
-            [np.mean((p[j:] - p[:-j]) ** 2 + (q[j:] - q[:-j]) ** 2) for j in range(1, n_cut + 1)]
-        )
-        if eta is not None:
-            msd = msd + sig_eff * eta[ci]
-        r = np.corrcoef(lags, msd)[0, 1]
-        if np.isfinite(r):
-            ks.append(r)
-    return float(np.median(ks)) if ks else float("nan")
+    theta = np.outer(cs, t_idx)
+    p = np.cumsum(xs[None, :] * np.cos(theta), axis=1)
+    q = np.cumsum(xs[None, :] * np.sin(theta), axis=1)
+    msd = np.empty((n_c, n_cut), dtype=np.float64)
+    for j in range(1, n_cut + 1):
+        dp = p[:, j:] - p[:, :-j]
+        dq = q[:, j:] - q[:, :-j]
+        msd[:, j - 1] = np.mean(dp * dp + dq * dq, axis=1)
+    if eta is not None:
+        msd += sig_eff * eta
+    lc = lags - lags.mean()
+    l_norm = float(np.linalg.norm(lc))
+    mc = msd - msd.mean(axis=1, keepdims=True)
+    m_norm = np.linalg.norm(mc, axis=1)
+    valid = (m_norm > 0.0) & np.isfinite(m_norm) & (l_norm > 0.0)
+    if not np.any(valid):
+        return float("nan")
+    rs = (mc[valid] @ lc) / (m_norm[valid] * l_norm)
+    rs = rs[np.isfinite(rs)]
+    return float(np.median(rs)) if rs.size else float("nan")
 
 
 def compute_rosenstein_lle(
@@ -563,28 +570,30 @@ def compute_rosenstein_lle(
     theiler = max(2, int(round(0.25 * fs_d / stride)))
     k_q = min(mat.shape[0], 2 * theiler + 4)
     _, nn_idx = tree.query(mat, k=k_q)
-    divs = np.zeros(max_step, dtype=np.float64)
-    counts = np.zeros(max_step, dtype=np.float64)
-    for i in range(mat.shape[0]):
-        j_cand = nn_idx[i]
-        far = j_cand[np.abs(j_cand - i) > theiler]
-        if far.size == 0:
-            continue
-        j = int(far[0])
-        ti = idx_base[i]
-        tj = idx_base[j]
-        for s in range(1, max_step):
-            a = xs[ti + s : ti + s + emb_dim * tau : tau]
-            b = xs[tj + s : tj + s + emb_dim * tau : tau]
-            dist = float(np.linalg.norm(a - b))
-            if dist > 1e-10:
-                divs[s] += np.log(dist)
-                counts[s] += 1.0
-    valid = (np.arange(max_step) >= 1) & (counts > 10)
+    i_grid = np.arange(mat.shape[0])[:, None]
+    far_mask = np.abs(nn_idx - i_grid) > theiler
+    has_far = np.any(far_mask, axis=1)
+    if not np.any(has_far):
+        return float("nan")
+    sel_i = np.flatnonzero(has_far)
+    first_pos = np.argmax(far_mask[sel_i], axis=1)
+    sel_j = nn_idx[sel_i, first_pos]
+    ti = idx_base[sel_i]
+    tj = idx_base[sel_j]
+    s_arr = np.arange(1, max_step, dtype=np.intp)
+    k_arr = np.arange(emb_dim, dtype=np.intp) * tau
+    a_idx = ti[:, None, None] + s_arr[None, :, None] + k_arr[None, None, :]
+    b_idx = tj[:, None, None] + s_arr[None, :, None] + k_arr[None, None, :]
+    dist = np.linalg.norm(xs[a_idx] - xs[b_idx], axis=-1)
+    valid_d = dist > 1e-10
+    log_d = np.where(valid_d, np.log(np.where(valid_d, dist, 1.0)), 0.0)
+    divs_s = np.sum(log_d, axis=0)
+    counts_s = np.sum(valid_d, axis=0).astype(np.float64)
+    valid = counts_s > 10
     if valid.sum() < 6:
         return float("nan")
-    t_ax = np.arange(max_step, dtype=np.float64)[valid] / fs_d
-    y_ax = divs[valid] / counts[valid]
+    t_ax = s_arr[valid].astype(np.float64) / fs_d
+    y_ax = divs_s[valid] / counts_s[valid]
     fit_n = min(12, t_ax.size)
     slope = np.polyfit(t_ax[:fit_n], y_ax[:fit_n], 1)[0]
     return float(slope)

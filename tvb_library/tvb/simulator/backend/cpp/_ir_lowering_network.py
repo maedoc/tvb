@@ -1260,10 +1260,13 @@ def _classic_lengths_and_cv(sim, indices: np.ndarray, indptr: np.ndarray, n_rois
     conn_obj = getattr(sim, "connectivity", None)
     tl = getattr(conn_obj, "tract_lengths", None)
     if tl is not None and tl.ndim == 2 and tl.shape[0] == n_rois and w_size > 0:
-        l_chunks = [np.asarray(tl[r_idx, indices[indptr[r_idx] : indptr[r_idx + 1]]], dtype=np.float32)
-                    for r_idx in range(n_rois) if indptr[r_idx + 1] > indptr[r_idx]]
-        if l_chunks:
-            lengths_data = np.ascontiguousarray(np.concatenate(l_chunks), dtype=np.float32)
+        row_start = int(indptr[0])
+        counts = np.diff(indptr[: n_rois + 1])
+        row_idx = np.repeat(np.arange(n_rois, dtype=np.intp), counts)
+        if row_idx.size > 0 and indices.size >= row_start + row_idx.size:
+            lengths_data = np.ascontiguousarray(
+                tl[row_idx, indices[row_start : row_start + row_idx.size]], dtype=np.float32
+            )
     sp_raw = getattr(conn_obj, "speed", None) if conn_obj is not None else None
     if sp_raw is not None:
         sp_val = float(np.asarray(sp_raw).ravel()[0])

@@ -160,33 +160,12 @@ _NON_DIFFERENTIABLE_VBI_HINTS = {
 }
 
 
-def _is_rmse_loss(loss: Any) -> bool:
-    """Return True when *loss* requests root-mean-square error (Pille et al. Eq. 10)."""
-    return isinstance(loss, str) and loss.strip().lower() == "rmse"
-
-
 def _parse_loss_kind(loss: Any) -> Any:
     if isinstance(loss, _cpp_fit.LossKind):
         return loss
     if isinstance(loss, str):
-        if _is_rmse_loss(loss):
-            return _cpp_fit.LossKind.Mse
         return _cpp_fit.parse_loss_kind(loss)
     raise ValueError(f"Unsupported loss kind {loss!r}")
-
-
-def _mse_to_rmse_output(
-    mse_val: float,
-    cot_mse: Any,
-    weight: float,
-    compute_grad: bool,
-) -> Tuple[float, Optional[np.ndarray]]:
-    rmse_val = math.sqrt(max(float(mse_val), 0.0) + 1e-16)
-    loss_out = float(weight) * rmse_val
-    if not compute_grad:
-        return loss_out, None
-    scale = float(weight) / (2.0 * rmse_val)
-    return loss_out, np.asarray(np.asarray(cot_mse, dtype=np.float64) * scale, dtype=np.float32)
 
 
 def _canonicalize_fit_feature(feature: str) -> str:
@@ -448,10 +427,10 @@ class TrajectoryTarget(BaseTarget):
             raise ValueError("TrajectoryTarget.target_data contains non-finite values")
         if not np.isfinite(float(self.weight)):
             raise ValueError(f"TrajectoryTarget.weight must be finite, got {self.weight!r}")
-        _parse_loss_kind(self.loss)
-        if self.weights is not None and self.loss != "mse":
+        loss_kind = _parse_loss_kind(self.loss)
+        if self.weights is not None and loss_kind not in (_cpp_fit.LossKind.Mse, _cpp_fit.LossKind.Rmse):
             raise ValueError(
-                f"TrajectoryTarget.weights is only supported with loss='mse', got loss={self.loss!r}"
+                f"TrajectoryTarget.weights is only supported with loss='mse' or 'rmse', got loss={self.loss!r}"
             )
 
     def to_cpp_spec(self) -> Any:
@@ -468,9 +447,9 @@ class TrajectoryTarget(BaseTarget):
         w_arg = None
         w_shape = None
         if self.weights is not None:
-            if self.loss != "mse":
+            if loss_kind not in (_cpp_fit.LossKind.Mse, _cpp_fit.LossKind.Rmse):
                 raise ValueError(
-                    f"TrajectoryTarget.weights is only supported with loss='mse', got loss={self.loss!r}"
+                    f"TrajectoryTarget.weights is only supported with loss='mse' or 'rmse', got loss={self.loss!r}"
                 )
             w_arr = np.ascontiguousarray(self.weights, dtype=np.float64)
             if w_arr.size == 0:
@@ -514,12 +493,7 @@ class TrajectoryTarget(BaseTarget):
         arr = np.ascontiguousarray(data)
         if arr.dtype not in (np.float32, np.float64):
             arr = arr.astype(np.float64)
-        if _is_rmse_loss(self.loss):
-            spec.weight = 1.0
-            mse_val, cot = _cpp_fit.eval_trajectory_target(spec, arr, compute_grad=bool(compute_grad))
-            l_val, cot = _mse_to_rmse_output(mse_val, cot, float(self.weight), bool(compute_grad))
-        else:
-            l_val, cot = _cpp_fit.eval_trajectory_target(spec, arr, compute_grad=bool(compute_grad))
+        l_val, cot = _cpp_fit.eval_trajectory_target(spec, arr, compute_grad=bool(compute_grad))
         if not compute_grad:
             return float(l_val), None
         return float(l_val), np.asarray(cot, dtype=np.float32)
@@ -571,6 +545,7 @@ class FeatureTarget(BaseTarget):
     options: Dict[str, Any] = field(default_factory=dict)
     voi: Optional[Union[int, Sequence[int]]] = None
     mode: Optional[int] = None
+    voi_weights: Optional[Sequence[float]] = None
 
     def __post_init__(self):
         self.feature = _canonicalize_fit_feature(self.feature)
@@ -593,10 +568,17 @@ class FeatureTarget(BaseTarget):
         if (
             self.options.get("weights", None) is not None
             or self.options.get("loss_weights", None) is not None
-        ) and self.loss != "mse":
+        ) and lk not in (_cpp_fit.LossKind.Mse, _cpp_fit.LossKind.Rmse):
             raise ValueError(
-                f"FeatureTarget options['weights'] is only supported with loss='mse', got loss={self.loss!r}"
+                f"FeatureTarget options['weights'] is only supported with loss='mse' or 'rmse', got loss={self.loss!r}"
             )
+        if self.voi_weights is not None:
+            v_sel = self.voi if self.voi is not None else self.options.get("voi", None)
+            voi_tuple, _ = _normalize_voi_combination(v_sel, self.voi_weights, "FeatureTarget")
+            if any(v is None for v in voi_tuple):
+                raise ValueError(
+                    "FeatureTarget.voi_weights requires explicit integer voi indices."
+                )
 
     def to_cpp_spec(
         self, *, times: Optional[np.ndarray] = None, auto_fs: bool = True
@@ -620,9 +602,9 @@ class FeatureTarget(BaseTarget):
         if (
             opt.get("weights", None) is not None
             or opt.get("loss_weights", None) is not None
-        ) and self.loss != "mse":
+        ) and loss_kind not in (_cpp_fit.LossKind.Mse, _cpp_fit.LossKind.Rmse):
             raise ValueError(
-                f"FeatureTarget options['weights'] is only supported with loss='mse', got loss={self.loss!r}"
+                f"FeatureTarget options['weights'] is only supported with loss='mse' or 'rmse', got loss={self.loss!r}"
             )
         cpp_opts = _build_feature_options(
             opt, feature=eff_feature, times=times, auto_fs=auto_fs
@@ -648,6 +630,16 @@ class FeatureTarget(BaseTarget):
                     "FeatureTarget.voi sequence must not be empty (use None for all VOIs)"
                 )
 
+        voi_weights_arg: Optional[List[float]] = None
+        if self.voi_weights is not None:
+            voi_tuple, w_tuple = _normalize_voi_combination(v_sel, self.voi_weights, "FeatureTarget")
+            if any(v is None for v in voi_tuple):
+                raise ValueError(
+                    "FeatureTarget.voi_weights requires explicit integer voi indices."
+                )
+            voi_indices = [int(v) for v in voi_tuple]
+            voi_weights_arg = list(w_tuple)
+
         m_sel = self.mode if self.mode is not None else opt.get("mode", None)
         if isinstance(m_sel, (bool, np.bool_)):
             raise ValueError(f"FeatureTarget.mode cannot be bool, got {m_sel!r}")
@@ -662,6 +654,7 @@ class FeatureTarget(BaseTarget):
             weight=float(self.weight),
             options=cpp_opts,
             voi_indices=voi_indices,
+            voi_weights=voi_weights_arg,
             mode=mode_val,
         )
 
@@ -694,12 +687,6 @@ class FeatureTarget(BaseTarget):
         if d_arr.dtype not in (np.float32, np.float64):
             d_arr = d_arr.astype(np.float64)
         spec = self.to_cpp_spec(times=t_arr, auto_fs=True)
-        if _is_rmse_loss(self.loss):
-            spec.weight = 1.0
-            mse_val, cot = _cpp_fit.eval_feature_target(
-                spec, t_arr, d_arr, compute_grad=bool(compute_grad)
-            )
-            return _mse_to_rmse_output(mse_val, cot, float(self.weight), bool(compute_grad))
         l_val, cot = _cpp_fit.eval_feature_target(
             spec, t_arr, d_arr, compute_grad=bool(compute_grad)
         )
@@ -1218,6 +1205,8 @@ class FeatureTarget(BaseTarget):
         }
         if self.voi is not None:
             details["voi"] = format_value(self.voi)
+        if self.voi_weights is not None:
+            details["voi_weights"] = format_value(self.voi_weights)
         if self.mode is not None:
             details["mode"] = self.mode
         if self.options:
@@ -1481,7 +1470,41 @@ def FCPearsonTarget(
         return loss, g_full
 
     _fn.__name__ = "fc_pearson"
-    return CustomTarget(fn=_fn, monitor_idx=monitor_idx, weight=weight)
+    tgt_obj = CustomTarget(fn=_fn, monitor_idx=monitor_idx, weight=weight)
+
+    def _cpp_spec_builder(mon_times: Optional[np.ndarray]) -> Optional[Any]:
+        if isinstance(voi, (bool, np.bool_)) or isinstance(mode, (bool, np.bool_)):
+            return None
+        voi_eff = 0 if voi is None else int(voi)
+        if voi_eff < 0 or not math.isfinite(float(tgt_obj.weight)):
+            return None
+        if emp.ndim != 2 or emp.shape[0] < 2 or emp.shape[0] != emp.shape[1]:
+            return None
+        if not np.all(np.isfinite(emp)) or not np.allclose(emp, emp.T, rtol=1e-12, atol=1e-12):
+            return None
+        t_start: Optional[float] = None
+        if b > 0:
+            if mon_times is None:
+                return None
+            t_arr = np.asarray(mon_times, dtype=np.float64).ravel()
+            if t_arr.size <= b or not np.all(np.isfinite(t_arr)) or not np.all(np.diff(t_arr) > 0.0):
+                return None
+            t_start = float(t_arr[b])
+        emp_tril = np.ascontiguousarray(emp[np.tril_indices(emp.shape[0], k=-1)], dtype=np.float64)
+        return _cpp_fit.FeatureTargetSpec(
+            feature="fc_tril",
+            target_value=emp_tril,
+            target_shape=list(emp_tril.shape),
+            monitor_idx=int(tgt_obj.monitor_idx),
+            loss=_cpp_fit.LossKind.Pearson,
+            weight=float(tgt_obj.weight),
+            options=_cpp_fit.FeatureOptions(t_start=t_start, loss_eps=1e-12),
+            voi_indices=[voi_eff],
+            mode=int(mode),
+        )
+
+    tgt_obj._cpp_spec_builder = _cpp_spec_builder
+    return tgt_obj
 
 
 def FCMSETarget(
@@ -1849,7 +1872,8 @@ def PSDPearsonTarget(
                 stacklevel=2,
             )
         n_seg, starts = _welch_psd_windows(n_t, nperseg, noverlap)
-        win = np.hanning(n_seg) if n_seg > 1 else np.ones(1, dtype=np.float64)
+        # Periodic Hann window matches scipy.signal.welch(fftbins=True) and C++ welch_psd.
+        win = np.hanning(n_seg + 1)[:-1] if n_seg > 1 else np.ones(1, dtype=np.float64)
         sc = 1.0 / max(fs_f * float(np.sum(win * win)), 1e-30)
         n_win = len(starts)
         is_even = (n_seg % 2) == 0
@@ -1919,4 +1943,85 @@ def PSDPearsonTarget(
         return loss, g_sub
 
     _fn.__name__ = "psd_pearson"
-    return CustomTarget(fn=_fn, monitor_idx=monitor_idx, weight=weight)
+    tgt_obj = CustomTarget(fn=_fn, monitor_idx=monitor_idx, weight=weight)
+    if not log_psd:
+        def _cpp_spec_builder(mon_times: Optional[np.ndarray]) -> Optional[Any]:
+            if isinstance(mode, (bool, np.bool_)) or not math.isfinite(float(tgt_obj.weight)):
+                return None
+            if any(v is not None and int(v) < 0 for v in voi_tuple):
+                return None
+            if mon_times is None:
+                return None
+            t_arr = np.asarray(mon_times, dtype=np.float64).ravel()
+            if t_arr.size <= b or not np.all(np.isfinite(t_arr)):
+                return None
+            if b > 0 and not np.all(np.diff(t_arr) > 0.0):
+                return None
+            n_t = int(t_arr.size) - b
+            if n_t < 2:
+                return None
+            if nperseg is not None and n_t < int(nperseg):
+                return None
+            n_seg, _ = _welch_psd_windows(n_t, nperseg, noverlap)
+            if n_seg < 2:
+                return None
+            freqs = np.fft.rfftfreq(n_seg, d=1.0 / fs_f)
+            fmask = np.ones(freqs.size, dtype=bool)
+            if lo is not None:
+                fmask &= freqs >= float(lo)
+            if hi is not None:
+                fmask &= freqs <= float(hi)
+            if np.count_nonzero(fmask) < 2:
+                return None
+            sim_f = freqs[fmask]
+            try:
+                tgt_eff = _align_psd_target(
+                    tgt, tgt_f, sim_f, n_t=n_t, n_seg=n_seg, fs_f=fs_f, lo=lo, hi=hi
+                )
+            except ValueError:
+                return None
+            if tgt_f is not None and not warned_flags[1] and (sim_f[0] < tgt_f[0] or sim_f[-1] > tgt_f[-1]):
+                warned_flags[1] = True
+                warnings.warn(
+                    f"PSDPearsonTarget: simulated frequency band [{sim_f[0]:.4g}, {sim_f[-1]:.4g}] Hz "
+                    f"extends outside target_freqs [{tgt_f[0]:.4g}, {tgt_f[-1]:.4g}] Hz; clamping endpoints.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            tgt_eff_arr = np.ascontiguousarray(tgt_eff, dtype=np.float64)
+            nov_eff = (
+                0
+                if n_seg == n_t
+                else ((n_seg // 2) if noverlap is None else min(max(0, int(noverlap)), n_seg - 1))
+            )
+            cpp_opts = _cpp_fit.FeatureOptions(
+                fs=fs_f,
+                lo=(float(lo) if lo is not None else None),
+                hi=(float(hi) if hi is not None else None),
+                nperseg=int(n_seg),
+                noverlap=int(nov_eff),
+                log_psd=False,
+                t_start=(float(t_arr[b]) if b > 0 else None),
+                loss_eps=1e-12,
+            )
+            voi_indices = [0 if v is None else int(v) for v in voi_tuple]
+            cpp_voi_weights = (
+                []
+                if (len(voi_tuple) == 1 and weights_tuple[0] == 1.0)
+                else list(weights_tuple)
+            )
+            return _cpp_fit.FeatureTargetSpec(
+                feature="welch_psd",
+                target_value=tgt_eff_arr,
+                target_shape=list(tgt_eff_arr.shape),
+                monitor_idx=int(tgt_obj.monitor_idx),
+                loss=_cpp_fit.LossKind.Pearson,
+                weight=float(tgt_obj.weight),
+                options=cpp_opts,
+                voi_indices=voi_indices,
+                voi_weights=cpp_voi_weights,
+                mode=int(mode),
+            )
+
+        tgt_obj._cpp_spec_builder = _cpp_spec_builder
+    return tgt_obj

@@ -2645,18 +2645,40 @@ class CompiledCppSim:
         done_steps = int(nstep)
         r0 = runners[0]
         try:
-            for lane, r in enumerate(runners):
-                t_before = int(r.t_abs)
-                step_target = int(nstep) if lane == 0 else done_steps
-                finalize_flag = (done_steps == int(nstep)) if lane > 0 else True
-                lane_streams.append(
-                    self._advance_wide_lane(
-                        r, lane_cnets[lane], lane, step_target, nstep, finalize_flag, resuming,
-                        live_numpy_rng, saved_py_mt, saved_py_eta, cb_progress, rng_mode, seed, noise_seeds, progress,
+            if cb_progress is None and len(runners) > 1 and hasattr(_cpp.ir, "run_ir_runners"):
+                for lane, r in enumerate(runners):
+                    if not resuming:
+                        if live_numpy_rng:
+                            for si, mt_st in saved_py_mt.items():
+                                r.set_mt_state(si, mt_st)
+                            for si, eta_arr in saved_py_eta.items():
+                                r.set_ou_eta(si, eta_arr)
+                        else:
+                            lane_seed = None
+                            if noise_seeds is not None:
+                                lane_seed = int(np.asarray(noise_seeds).ravel()[lane])
+                            elif seed is not None:
+                                lane_seed = int(seed)
+                            self._seed_runner_rng_states(
+                                r, lane_cnets[lane], rng_mode, lane_seed, 0,
+                                saved_py_eta if lane_seed is None else None,
+                            )
+                t_before_0 = int(r0.t_abs)
+                lane_streams = list(_cpp.ir.run_ir_runners(runners, int(nstep)))
+                done_steps = int(r0.t_abs) - t_before_0
+            else:
+                for lane, r in enumerate(runners):
+                    t_before = int(r.t_abs)
+                    step_target = int(nstep) if lane == 0 else done_steps
+                    finalize_flag = (done_steps == int(nstep)) if lane > 0 else True
+                    lane_streams.append(
+                        self._advance_wide_lane(
+                            r, lane_cnets[lane], lane, step_target, nstep, finalize_flag, resuming,
+                            live_numpy_rng, saved_py_mt, saved_py_eta, cb_progress, rng_mode, seed, noise_seeds, progress,
+                        )
                     )
-                )
-                if lane == 0:
-                    done_steps = int(r.t_abs) - t_before
+                    if lane == 0:
+                        done_steps = int(r.t_abs) - t_before
         finally:
             if seed is None and noise_seeds is None:
                 self._sync_runner_back_to_py(r0, lane_cnets[0], rng_mode, proj_spec_monitors)
@@ -3089,6 +3111,10 @@ class CppBackend:
             profile=profile,
             rng_mode=rng_mode,
         )
+
+    def run_sessions(self, sessions: Sequence[Any], n_steps, n_threads: int = 0) -> list:
+        """Advance disjoint ``NetworkSession`` instances concurrently on the C++ pool without the GIL."""
+        return _cpp.ir.run_sessions(sessions, n_steps, int(n_threads))
 
     def compile(
         self,

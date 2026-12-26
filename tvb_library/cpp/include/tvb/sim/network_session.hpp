@@ -318,6 +318,26 @@ class NetworkSession {
   uint64_t compile_count_ = 0u;
 };
 
+/// @brief Advance multiple independent @ref NetworkSession instances concurrently on @ref tvb::core::ThreadPool.
+/// @param sessions Disjoint non-null session pointers (`duplicates` throw `std::invalid_argument`).
+/// @param n_steps Per-session master tick counts (`n_steps.size() == sessions.size()`, each `>= 0`).
+/// @param n_threads Maximum worker threads (`<= 0` uses the global pool default).
+/// @return Per-session drained monitor outputs aligned with @p sessions.
+std::vector<std::vector<DrainOutput>> run_sessions_batch(
+    tvb::Span<NetworkSession *const> sessions,
+    tvb::Span<const int> n_steps,
+    int n_threads = 0);
+
+/// @brief Advance multiple independent @ref IrRunner instances concurrently on @ref tvb::core::ThreadPool.
+/// @param runners Disjoint non-null runner pointers (`duplicates` throw `std::invalid_argument`).
+/// @param n_steps Per-runner master tick counts (`n_steps.size() == runners.size()`, each `>= 0`).
+/// @param n_threads Maximum worker threads (`<= 0` uses the global pool default).
+/// @return Per-runner drained monitor outputs aligned with @p runners.
+std::vector<std::vector<DrainOutput>> run_ir_runners_batch(
+    tvb::Span<IrRunner *const> runners,
+    tvb::Span<const int> n_steps,
+    int n_threads = 0);
+
 /// @}
 
 }  // namespace tvb::ir

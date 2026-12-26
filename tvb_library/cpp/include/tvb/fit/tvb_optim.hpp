@@ -741,6 +741,250 @@ inline CppAdamWRunResult run_adamw_on_model(
   return res;
 }
 
+// ---------------------------------------------------------------------------
+// 7. GIL-Free C++ AdaBelief & RMSProp Optimization Loops over PosteriorModel
+// ---------------------------------------------------------------------------
+
+/// @brief Shared adaptive LR schedule (linear warmup + optional cosine decay).
+inline double scheduled_lr_cosine(double base_lr, int step_i, int warmup_steps,
+                                  int total_steps) {
+  if (warmup_steps > 0 && step_i < warmup_steps) {
+    return base_lr * static_cast<double>(step_i + 1) /
+           static_cast<double>(warmup_steps);
+  }
+  if (total_steps <= warmup_steps) {
+    return base_lr;
+  }
+  constexpr double kPi = 3.14159265358979323846;
+  const double prog = std::clamp(
+      static_cast<double>(step_i - warmup_steps) /
+          static_cast<double>(std::max(1, total_steps - warmup_steps)),
+      0.0, 1.0);
+  return base_lr * 0.5 * (1.0 + std::cos(kPi * prog));
+}
+
+/// @brief Configuration for GIL-free C++ AdaBelief optimization via @ref run_adabelief_on_model.
+struct CppAdaBeliefRunConfig {
+  double lr = 1e-2;
+  double beta1 = 0.9;
+  double beta2 = 0.999;
+  double eps = 1e-16;
+  double weight_decay = 0.0;
+  double max_grad_norm = 10.0;
+  int warmup_steps = 0;
+  int total_steps = 0;
+  int n_steps = 100;
+  bool restore_best = true;
+  double tol = 1e-9;
+  std::vector<double> lr_multipliers;
+};
+
+/// @brief Configuration for GIL-free C++ RMSProp optimization via @ref run_rmsprop_on_model.
+struct CppRMSPropRunConfig {
+  double lr = 1e-3;
+  double rho = 0.9;
+  double eps = 1e-8;
+  double momentum = 0.0;
+  bool centered = false;
+  double weight_decay = 0.0;
+  double max_grad_norm = 10.0;
+  int warmup_steps = 0;
+  int total_steps = 0;
+  int n_steps = 100;
+  bool restore_best = true;
+  double tol = 1e-9;
+  std::vector<double> lr_multipliers;
+};
+
+template <typename ModelT, typename StepFn>
+inline CppAdamWRunResult run_adaptive_on_model_impl(
+    const ModelT &model, int n_steps, double base_lr, int warmup_steps,
+    int total_steps, double max_grad_norm, bool restore_best, double tol,
+    const std::vector<double> &lr_multipliers, const double *z0, size_t z0_len,
+    const std::atomic<bool> *cancel_flag, const char *ctx_name,
+    StepFn &&step_fn) {
+  const size_t dim = static_cast<size_t>(model.dim());
+  if (dim == 0u || z0 == nullptr || z0_len != dim) {
+    throw std::invalid_argument(std::string(ctx_name) + ": invalid dim or z0");
+  }
+  if (n_steps < 0) {
+    throw std::invalid_argument(std::string(ctx_name) + ": n_steps must be >= 0");
+  }
+  std::vector<double> mult(dim, 1.0);
+  if (!lr_multipliers.empty()) {
+    if (lr_multipliers.size() != dim) {
+      throw std::invalid_argument(std::string(ctx_name) +
+                                  ": lr_multipliers length mismatch");
+    }
+    for (size_t d = 0u; d < dim; ++d) {
+      if (!std::isfinite(lr_multipliers[d]) || lr_multipliers[d] < 0.0) {
+        throw std::invalid_argument(std::string(ctx_name) +
+                                    ": lr_multipliers must be finite and >= 0");
+      }
+      mult[d] = lr_multipliers[d];
+    }
+  }
+  std::vector<double> cur_z(z0, z0 + dim);
+  std::vector<double> grad(dim, 0.0);
+  CppAdamWRunResult res;
+  double best_loss = std::numeric_limits<double>::infinity();
+  std::vector<double> best_z = cur_z;
+  int best_iter = -1;
+  bool took_step = false;
+  double last_loss = std::numeric_limits<double>::infinity();
+
+  for (int step_i = 0; step_i < n_steps; ++step_i) {
+    if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+      throw tvb::CancelledError(std::string(ctx_name) + ": cancelled");
+    }
+    double lp = 0.0;
+    const bool ok = model.eval_log_prob_and_grad(cur_z.data(), lp, grad.data());
+    if (!ok || !std::isfinite(lp)) {
+      throw std::runtime_error(std::string(ctx_name) +
+                               ": non-finite objective during optimization");
+    }
+    const double loss = -lp;
+    last_loss = loss;
+    for (size_t d = 0u; d < dim; ++d) {
+      const double gd = -grad[d];
+      grad[d] = std::isfinite(gd) ? gd : 0.0;
+    }
+    res.history_loss.push_back(loss);
+    if (loss < best_loss) {
+      best_loss = loss;
+      best_z = cur_z;
+      best_iter = step_i;
+    }
+    double gsq = 0.0;
+    for (double gi : grad) gsq += gi * gi;
+    const double gn = std::sqrt(gsq);
+    if (res.history_loss.size() >= 2u) {
+      const double prev_l = res.history_loss[res.history_loss.size() - 2u];
+      if (std::fabs(loss - prev_l) <= tol * std::max(1.0, std::fabs(loss)) &&
+          gn < 1e-6) {
+        res.history_grad_norm.push_back(gn);
+        break;
+      }
+    }
+    if (max_grad_norm > 0.0 && std::isfinite(gn) && gn > max_grad_norm) {
+      const double clip = max_grad_norm / gn;
+      for (double &gi : grad) gi *= clip;
+    }
+    const double lr_t =
+        scheduled_lr_cosine(base_lr, step_i, warmup_steps, total_steps);
+    step_fn(cur_z, grad, mult, lr_t, step_i + 1);
+    res.history_grad_norm.push_back(gn);
+    took_step = true;
+  }
+
+  if (took_step || res.history_loss.empty()) {
+    double lp_post = 0.0;
+    if (model.eval_log_prob(cur_z.data(), lp_post) && std::isfinite(lp_post)) {
+      const double loss_post = -lp_post;
+      last_loss = loss_post;
+      if (loss_post < best_loss) {
+        best_loss = loss_post;
+        best_z = cur_z;
+        best_iter = static_cast<int>(res.history_loss.size());
+      }
+    } else {
+      last_loss = std::numeric_limits<double>::infinity();
+    }
+  }
+  const bool has_best = (std::isfinite(best_loss) && best_iter >= 0);
+  res.restored_best = (restore_best && has_best && last_loss > best_loss);
+  res.z_opt = (restore_best && has_best) ? best_z : cur_z;
+  res.loss = (restore_best && has_best) ? best_loss : last_loss;
+  res.final_loss = last_loss;
+  res.best_iter = best_iter;
+  res.n_iter = static_cast<int>(res.history_loss.size());
+  res.success = std::isfinite(res.loss);
+  return res;
+}
+
+template <typename ModelT>
+inline CppAdamWRunResult run_adabelief_on_model(
+    const ModelT &model, const CppAdaBeliefRunConfig &cfg, const double *z0,
+    size_t z0_len, const std::atomic<bool> *cancel_flag = nullptr) {
+  if (!(cfg.lr >= 0.0 && std::isfinite(cfg.lr)) ||
+      !(cfg.beta1 >= 0.0 && cfg.beta1 < 1.0 && std::isfinite(cfg.beta1)) ||
+      !(cfg.beta2 >= 0.0 && cfg.beta2 < 1.0 && std::isfinite(cfg.beta2)) ||
+      !(cfg.eps > 0.0 && std::isfinite(cfg.eps)) ||
+      !(cfg.weight_decay >= 0.0 && std::isfinite(cfg.weight_decay)) ||
+      !(cfg.max_grad_norm >= 0.0 && std::isfinite(cfg.max_grad_norm))) {
+    throw std::invalid_argument("run_adabelief_on_model: invalid hyperparameters");
+  }
+  const size_t dim = static_cast<size_t>(model.dim());
+  std::vector<double> m(dim, 0.0);
+  std::vector<double> s(dim, 0.0);
+  return run_adaptive_on_model_impl(
+      model, cfg.n_steps, cfg.lr, cfg.warmup_steps, cfg.total_steps,
+      cfg.max_grad_norm, cfg.restore_best, cfg.tol, cfg.lr_multipliers, z0,
+      z0_len, cancel_flag, "run_adabelief_on_model",
+      [&](std::vector<double> &z, const std::vector<double> &g,
+          const std::vector<double> &mult, double lr_t, int t) {
+        const double inv_bc1 = 1.0 / (1.0 - std::pow(cfg.beta1, t));
+        const double inv_bc2 = 1.0 / (1.0 - std::pow(cfg.beta2, t));
+        const double one_m_b1 = 1.0 - cfg.beta1;
+        const double one_m_b2 = 1.0 - cfg.beta2;
+        for (size_t d = 0u; d < z.size(); ++d) {
+          m[d] = cfg.beta1 * m[d] + one_m_b1 * g[d];
+          const double diff = g[d] - m[d];
+          s[d] = cfg.beta2 * s[d] + one_m_b2 * (diff * diff) + cfg.eps;
+          const double m_hat = m[d] * inv_bc1;
+          const double s_hat = s[d] * inv_bc2;
+          double upd = m_hat / (std::sqrt(std::max(s_hat, 0.0)) + cfg.eps);
+          if (cfg.weight_decay > 0.0) {
+            upd += cfg.weight_decay * z[d];
+          }
+          z[d] -= (lr_t * mult[d]) * upd;
+        }
+      });
+}
+
+template <typename ModelT>
+inline CppAdamWRunResult run_rmsprop_on_model(
+    const ModelT &model, const CppRMSPropRunConfig &cfg, const double *z0,
+    size_t z0_len, const std::atomic<bool> *cancel_flag = nullptr) {
+  if (!(cfg.lr >= 0.0 && std::isfinite(cfg.lr)) ||
+      !(cfg.rho >= 0.0 && cfg.rho < 1.0 && std::isfinite(cfg.rho)) ||
+      !(cfg.eps > 0.0 && std::isfinite(cfg.eps)) ||
+      !(cfg.momentum >= 0.0 && std::isfinite(cfg.momentum)) ||
+      !(cfg.weight_decay >= 0.0 && std::isfinite(cfg.weight_decay)) ||
+      !(cfg.max_grad_norm >= 0.0 && std::isfinite(cfg.max_grad_norm))) {
+    throw std::invalid_argument("run_rmsprop_on_model: invalid hyperparameters");
+  }
+  const size_t dim = static_cast<size_t>(model.dim());
+  std::vector<double> v(dim, 0.0);
+  std::vector<double> g_avg(dim, 0.0);
+  std::vector<double> buf(dim, 0.0);
+  return run_adaptive_on_model_impl(
+      model, cfg.n_steps, cfg.lr, cfg.warmup_steps, cfg.total_steps,
+      cfg.max_grad_norm, cfg.restore_best, cfg.tol, cfg.lr_multipliers, z0,
+      z0_len, cancel_flag, "run_rmsprop_on_model",
+      [&](std::vector<double> &z, const std::vector<double> &g,
+          const std::vector<double> &mult, double lr_t, int) {
+        const double one_m_rho = 1.0 - cfg.rho;
+        for (size_t d = 0u; d < z.size(); ++d) {
+          v[d] = cfg.rho * v[d] + one_m_rho * (g[d] * g[d]);
+          double denom = 0.0;
+          if (cfg.centered) {
+            g_avg[d] = cfg.rho * g_avg[d] + one_m_rho * g[d];
+            denom = std::sqrt(std::max(v[d] - g_avg[d] * g_avg[d], 0.0) +
+                              cfg.eps);
+          } else {
+            denom = std::sqrt(std::max(v[d], 0.0) + cfg.eps);
+          }
+          const double raw_step = g[d] / denom;
+          buf[d] = cfg.momentum * buf[d] + raw_step;
+          const double upd = (cfg.weight_decay > 0.0)
+                                 ? (buf[d] + cfg.weight_decay * z[d])
+                                 : buf[d];
+          z[d] -= (lr_t * mult[d]) * upd;
+        }
+      });
+}
+
 /// @}
 
 }  // namespace tvb::fit::optim

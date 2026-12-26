@@ -1264,6 +1264,42 @@ void bind_fit_bayes(nanobind::module_ &parent, nanobind::module_ &m_ir) {
           nb::arg("posterior"), nb::arg("config") = CppAdamWRunConfig{},
           nb::arg("z0"));
       fit.def(
+          "run_adabelief_cpp",
+          [req_f64_expected, run_interruptible_cpp](
+              const PostT &post,
+              const tvb::fit::optim::CppAdaBeliefRunConfig &cfg,
+              nb::handle z0_h) {
+            auto z0 = req_f64_expected(
+                z0_h, static_cast<size_t>(post.dim()), "run_adabelief_cpp z0");
+            return run_interruptible_cpp(
+                post, 1,
+                [&](const auto &view, const std::atomic<bool> *cf) {
+                  return tvb::fit::optim::run_adabelief_on_model(
+                      view, cfg, z0.data(), z0.size(), cf);
+                });
+          },
+          nb::arg("posterior"),
+          nb::arg("config") = tvb::fit::optim::CppAdaBeliefRunConfig{},
+          nb::arg("z0"));
+      fit.def(
+          "run_rmsprop_cpp",
+          [req_f64_expected, run_interruptible_cpp](
+              const PostT &post,
+              const tvb::fit::optim::CppRMSPropRunConfig &cfg,
+              nb::handle z0_h) {
+            auto z0 = req_f64_expected(
+                z0_h, static_cast<size_t>(post.dim()), "run_rmsprop_cpp z0");
+            return run_interruptible_cpp(
+                post, 1,
+                [&](const auto &view, const std::atomic<bool> *cf) {
+                  return tvb::fit::optim::run_rmsprop_on_model(
+                      view, cfg, z0.data(), z0.size(), cf);
+                });
+          },
+          nb::arg("posterior"),
+          nb::arg("config") = tvb::fit::optim::CppRMSPropRunConfig{},
+          nb::arg("z0"));
+      fit.def(
           "run_lbfgs_cpp",
           [req_f64_expected, run_interruptible_cpp](
               const PostT &post, const LbfgsConfig &cfg, nb::handle u_init_h) {
